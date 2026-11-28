@@ -28,10 +28,10 @@ const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive
 const BACKLOG_LIMIT := 200
 const BACKLOG_LINE_STEP := 24
 const MILESTONE_VARS := [40, 42, 44, 53, 503, 531, 550]
-const SAVE_ARCHIVE_MAX_BYTES := SaveTransferArchive.SAVE_ARCHIVE_MAX_BYTES
-const SAVE_ARCHIVE_MAX_ENTRIES := SaveTransferArchive.SAVE_ARCHIVE_MAX_ENTRIES
-const SAVE_ARCHIVE_MAX_ENTRY_BYTES := SaveTransferArchive.SAVE_ARCHIVE_MAX_ENTRY_BYTES
-const URI_COPY_CHUNK_BYTES := SaveTransferArchive.URI_COPY_CHUNK_BYTES
+const SAVE_ARCHIVE_MAX_BYTES := _SaveTransferArchive.SAVE_ARCHIVE_MAX_BYTES
+const SAVE_ARCHIVE_MAX_ENTRIES := _SaveTransferArchive.SAVE_ARCHIVE_MAX_ENTRIES
+const SAVE_ARCHIVE_MAX_ENTRY_BYTES := _SaveTransferArchive.SAVE_ARCHIVE_MAX_ENTRY_BYTES
+const URI_COPY_CHUNK_BYTES := _SaveTransferArchive.URI_COPY_CHUNK_BYTES
 
 var _toast_label: Label
 var _toast_until := 0

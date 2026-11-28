@@ -32,6 +32,8 @@ EXPORT_FATAL_PATTERNS = (
     re.compile(r"Export \.NET Project: Failed"),
     re.compile(r"\bERROR:\s+Cannot export\b"),
     re.compile(r"\bERROR:\s+Failed to export\b"),
+    re.compile(r"\bSCRIPT ERROR:"),
+    re.compile(r"\bParse Error:"),
 )
 ANDROID_SETTING_KEYS = (
     "export/android/android_sdk_path",

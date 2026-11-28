@@ -46,8 +46,6 @@ const BAND_ORDER: Array[int] = [
 const SCREEN_SIZE := Vector2(1024, 576)
 const UNCHANGED := -1000000
 const FADE_MAX := 600
-const GAUGE_GLYPHS := _PictureTextLayout.GAUGE_GLYPHS
-const PictureTextLabel := _PictureTextLayout.PictureTextLabel
 
 var assets: AssetDB
 ## z_index -> band Control, in BAND_ORDER order.
@@ -870,7 +868,7 @@ func _build_picture(number: int, file: String, text: String, args: Array, anchor
 	elif not text.is_empty():
 		var layout := _measure_text(text)
 		size = layout["size"]
-		var label := PictureTextLabel.new()
+		var label := _PictureTextLayout.PictureTextLabel.new()
 		label.text = layout["text"]
 		label.runs = layout["runs"]
 		label.position = Vector2.ZERO
@@ -1477,9 +1475,9 @@ func _update_text_picture(holder: Control, text: String) -> bool:
 	if holder.get_child_count() != 1:
 		return false
 	var child := holder.get_child(0)
-	if not (child is PictureTextLabel):
+	if not (child is _PictureTextLayout.PictureTextLabel):
 		return false
-	var label := child as PictureTextLabel
+	var label := child as _PictureTextLayout.PictureTextLabel
 	var layout := _measure_text(text)
 	var size: Vector2 = layout["size"]
 	label.text = layout["text"]

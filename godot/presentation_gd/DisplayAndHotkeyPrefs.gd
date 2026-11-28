@@ -256,7 +256,7 @@ func apply_scaling_mode(host: Node) -> void:
 			win.canvas_item_default_texture_filter = Viewport.DEFAULT_CANVAS_ITEM_TEXTURE_FILTER_LINEAR
 
 
-func save_display_settings(assets: AssetDB) -> void:
+func save_display_settings(assets: Object) -> void:
 	if is_headless():
 		return
 	var cfg := ConfigFile.new()
@@ -275,7 +275,7 @@ func save_display_settings(assets: AssetDB) -> void:
 	cfg.save(DISPLAY_SETTINGS_PATH)
 
 
-func load_display_settings(host: Node, assets: AssetDB) -> void:
+func load_display_settings(host: Node, assets: Object) -> void:
 	if is_headless():
 		return
 	var cfg := ConfigFile.new()
@@ -332,7 +332,7 @@ func center_window(win_size: Vector2i) -> void:
 		clampi(pos.y, usable.position.y, maxi(usable.position.y, usable.end.y - win_size.y))))
 
 
-func apply_windowed_size(host: Node, desired: Vector2i, overlays: PlayOverlays, assets: AssetDB) -> void:
+func apply_windowed_size(host: Node, desired: Vector2i, overlays: Control, assets: Object) -> void:
 	var usable := DisplayServer.screen_get_usable_rect()
 	var fitted := clamp_window_size(fit_window_size(desired, usable), usable)
 	DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
@@ -345,7 +345,7 @@ func apply_windowed_size(host: Node, desired: Vector2i, overlays: PlayOverlays, 
 	save_display_settings(assets)
 
 
-func enter_fullscreen(assets: AssetDB) -> void:
+func enter_fullscreen(assets: Object) -> void:
 	windowed_position = DisplayServer.window_get_position()
 	windowed_size = DisplayServer.window_get_size()
 	DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_FULLSCREEN)
@@ -353,7 +353,7 @@ func enter_fullscreen(assets: AssetDB) -> void:
 	save_display_settings(assets)
 
 
-func apply_safe_area(host: Node, overlays: PlayOverlays) -> void:
+func apply_safe_area(host: Node, overlays: Control) -> void:
 	if overlays == null:
 		return
 	if is_headless():
@@ -375,7 +375,7 @@ func apply_safe_area(host: Node, overlays: PlayOverlays) -> void:
 	overlays.apply_safe_area(safe_area_insets(win_size, safe, base, integer_stretch))
 
 
-func poll_safe_area_and_title_fps(delta: float, host: Node, overlays: PlayOverlays) -> void:
+func poll_safe_area_and_title_fps(delta: float, host: Node, overlays: Control) -> void:
 	if not is_headless():
 		safe_area_poll_timer += delta
 		if safe_area_poll_timer >= 0.5:

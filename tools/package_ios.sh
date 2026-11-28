@@ -244,7 +244,13 @@ if [ ! -f "$SLN" ]; then
   "$DOTNET_BIN" sln "$SLN" add "$ROOT/godot/Lwsmf.csproj" >/dev/null
 fi
 
+echo "== building C# core library (-c Release) =="
+"$DOTNET_BIN" build "$ROOT/godot/Lwsmf.csproj" -c Release -v:minimal
+
 echo "== importing & exporting Godot iOS project =="
+mkdir -p "$ROOT/work/out"
+IOS_IMPORT_LOG="$ROOT/work/out/package_ios_import.log"
+IOS_EXPORT_LOG="$ROOT/work/out/package_ios_export.log"
 EXPORT_TARGET="$OUT_DIR/Lwsmf.xcodeproj"
 "$PYTHON_BIN" "$ROOT/tools/run_godot_headless.py" \
   --godot "$GODOT_BIN" \
@@ -252,7 +258,8 @@ EXPORT_TARGET="$OUT_DIR/Lwsmf.xcodeproj"
   --project "$ROOT/godot" \
   --mode import \
   --timeout 60 \
-  --quiet || true
+  --log "$IOS_IMPORT_LOG" \
+  --quiet
 "$PYTHON_BIN" "$ROOT/tools/run_godot_headless.py" \
   --godot "$GODOT_BIN" \
   --dotnet "$DOTNET" \
@@ -261,7 +268,13 @@ EXPORT_TARGET="$OUT_DIR/Lwsmf.xcodeproj"
   --timeout 300 \
   --preserve-templates \
   --expect-file "$EXPORT_TARGET" \
+  --log "$IOS_EXPORT_LOG" \
   -- --export-release "iOS" "$EXPORT_TARGET"
+
+if grep -qE "SCRIPT ERROR:|Parse Error:|no solution file was found|Sdk not found|Export \.NET Project: Failed" "$IOS_EXPORT_LOG"; then
+  echo "ERROR: iOS export log reports script/build errors (see $IOS_EXPORT_LOG)" >&2
+  exit 1
+fi
 
 XCODEPROJ="$(find "$OUT_DIR" -maxdepth 3 -type d -name '*.xcodeproj' | head -n1 || true)"
 [ -n "$XCODEPROJ" ] || { echo "ERROR: .xcodeproj not found under $OUT_DIR" >&2; exit 1; }

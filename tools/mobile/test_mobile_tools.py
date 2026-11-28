@@ -2045,6 +2045,11 @@ class MobileToolsTest(unittest.TestCase):
             self.assertIn("run_godot_headless.py", script_text)
             self.assertIn("trap cleanup EXIT INT TERM", script_text)
 
+        ios_script = (REPO_ROOT / "tools/package_ios.sh").read_text(encoding="utf-8")
+        self.assertIn('build "$ROOT/godot/Lwsmf.csproj" -c Release', ios_script)
+        self.assertIn("SCRIPT ERROR:|Parse Error:", ios_script)
+        self.assertNotIn("--mode import \\\n  --timeout 60 \\\n  --quiet || true", ios_script)
+
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             isolated = run_godot_headless._prepare_isolated_config(
@@ -2111,6 +2116,24 @@ class MobileToolsTest(unittest.TestCase):
                 quiet=True,
             )
             self.assertNotEqual(rc_miss, 0)
+
+            script_err = (
+                "import pathlib, time; "
+                f"pathlib.Path({str(out_bin)!r}).write_bytes(b'MZ'); "
+                "print('SCRIPT ERROR: Compile Error: Could not resolve class', flush=True); "
+                "time.sleep(0.1)"
+            )
+            rc_script, _, reason_script = run_godot_headless._run_with_teardown_guard(
+                [sys.executable, "-c", script_err],
+                env=os.environ.copy(),
+                mode="export",
+                timeout_sec=10.0,
+                shutdown_grace_sec=0.3,
+                expect_files=[out_bin],
+                quiet=True,
+            )
+            self.assertNotEqual(rc_script, 0)
+            self.assertIn("SCRIPT ERROR:", reason_script)
 
 
 if __name__ == "__main__":

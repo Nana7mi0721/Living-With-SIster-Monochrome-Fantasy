@@ -14,19 +14,31 @@ const _WolfConst := preload("res://presentation_gd/WolfConst.gd")
 const _PlayOverlays := preload("res://presentation_gd/PlayOverlays.gd")
 const _DisplayAndHotkeyPrefs := preload("res://presentation_gd/DisplayAndHotkeyPrefs.gd")
 
-const SCALE_MODES: Array[String] = _DisplayAndHotkeyPrefs.SCALE_MODES
+const SCALE_MODES: Array[String] = ["Integer", "Fit-Nearest", "Fit-Linear"]
 # Action/skill picture slots polled for execution in Map1005 Ev8 battle click logic.
 const BATTLE_TOUCH_ACTION_SLOTS: Array[int] = [3090, 3200, 3201, 3202, 3203, 3204, 3205, 3206]
-const PERF_FPS_LEVELS: Array[int] = _DisplayAndHotkeyPrefs.PERF_FPS_LEVELS
-const PERF_FPS_LABELS: Array[String] = _DisplayAndHotkeyPrefs.PERF_FPS_LABELS
-const BASE_WINDOW_SIZE: Vector2i = _DisplayAndHotkeyPrefs.BASE_WINDOW_SIZE
-const DESKTOP_WINDOW_TITLE: String = _DisplayAndHotkeyPrefs.DESKTOP_WINDOW_TITLE
+const PERF_FPS_LEVELS: Array[int] = [60, 30, 15]
+const PERF_FPS_LABELS: Array[String] = ["高 (60 fps)", "中 (30 fps)", "低 (15 fps)"]
+const BASE_WINDOW_SIZE := Vector2i(1024, 576)
+const DESKTOP_WINDOW_TITLE := "妹相随～黑白世界的缤纷冒险～"
 const WINDOW_DOCKBAR_ICON := "res://assets/boot/generated/icon_pc_dockbar.bin"
 const WINDOW_CORNER_ICON := "res://assets/boot/generated/icon_pc_corner.bin"
-const DISPLAY_SETTINGS_PATH: String = _DisplayAndHotkeyPrefs.DISPLAY_SETTINGS_PATH
-const HOTKEYS_SETTINGS_PATH: String = _DisplayAndHotkeyPrefs.HOTKEYS_SETTINGS_PATH
-const HOTKEYS_CONFIG_VERSION: int = _DisplayAndHotkeyPrefs.HOTKEYS_CONFIG_VERSION
-const DEFAULT_HOTKEYS: Dictionary = _DisplayAndHotkeyPrefs.DEFAULT_HOTKEYS
+const DISPLAY_SETTINGS_PATH := "user://display_settings.cfg"
+const HOTKEYS_SETTINGS_PATH := "user://hotkeys.cfg"
+const HOTKEYS_CONFIG_VERSION := 2
+const DEFAULT_HOTKEYS: Dictionary = {
+	"stats": KEY_F2,
+	"debug": KEY_F3,
+	"window_size": KEY_F4,
+	"frame_rate": KEY_F5,
+	"quick_save": KEY_F6,
+	"quick_load": KEY_F7,
+	"save_transfer": KEY_F8,
+	"backlog": KEY_F9,
+	"diag_snapshot": KEY_F10,
+	"fullscreen": KEY_F11,
+	"return_to_title": KEY_F12,
+}
 const SESSION_PHASE_NAMES: Array[String] = ["boot", "title", "newgame", "bedroom", "failed"]
 
 
@@ -1266,6 +1278,7 @@ func _notification(what: int) -> void:
 			Engine.max_fps = 5
 		return
 	if what == NOTIFICATION_APPLICATION_FOCUS_IN or what == NOTIFICATION_WM_WINDOW_FOCUS_IN:
+		_app_paused = false
 		_window_focused = true
 		if router != null:
 			router.reconcile_pointer_buttons(true)
