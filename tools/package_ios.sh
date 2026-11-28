@@ -247,18 +247,23 @@ XCODEPROJ="$(find "$OUT_DIR" -maxdepth 3 -type d -name '*.xcodeproj' | head -n1 
 echo "== patching iOS Info.plist display name =="
 "$PYTHON_BIN" - "$OUT_DIR" <<'PY'
 import plistlib
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
 out_dir = Path(sys.argv[1])
+excluded_suffixes = (".xcframework", ".framework", ".xcodeproj", ".xcassets")
 plists = [
     p for p in out_dir.rglob("*.plist")
     if p.is_file() and (p.name == "Info.plist" or p.name.endswith("-Info.plist"))
     and "DerivedData" not in p.parts
+    and not any(part.endswith(excluded_suffixes) for part in p.parts)
 ]
 if not plists:
     print(f"ERROR: no Info.plist found under {out_dir}", file=sys.stderr)
     raise SystemExit(1)
+plutil_bin = shutil.which("plutil")
 for plist_path in plists:
     raw = plist_path.read_bytes()
     fmt = plistlib.FMT_BINARY if raw.startswith(b"bplist") else plistlib.FMT_XML
@@ -269,13 +274,10 @@ for plist_path in plists:
     data["CFBundleDisplayName"] = "妹相随"
     data["CFBundleName"] = "妹相随"
     plist_path.write_bytes(plistlib.dumps(data, fmt=fmt))
+    if plutil_bin:
+        subprocess.run([plutil_bin, "-lint", str(plist_path)], check=True)
     print(f"IOS_PLIST_PATCH_OK path={plist_path}")
 PY
-if command -v plutil >/dev/null 2>&1; then
-  while IFS= read -r -d '' _plist; do
-    plutil -lint "$_plist"
-  done < <(find "$OUT_DIR" -maxdepth 3 -type f \( -name 'Info.plist' -o -name '*-Info.plist' \) -print0)
-fi
 
 echo "== verifying iOS launch screen SplashImage.imageset =="
 SPLASH_SET="$(find "$OUT_DIR" -type d -name 'SplashImage.imageset' | head -n1 || true)"

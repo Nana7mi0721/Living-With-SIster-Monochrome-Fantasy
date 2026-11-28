@@ -100,7 +100,17 @@ internal sealed class SaveSlotStore
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                state = null;
+                // Do not populate _saveReadCache on transient I/O errors so later op221 probes retry.
+                return new CachedSaveEntry
+                {
+                    Exists = false,
+                    MainLength = mainLen,
+                    MainWriteTicks = mainTicks,
+                    BakLength = bakLen,
+                    BakWriteTicks = bakTicks,
+                    State = null,
+                    OverlayIndex = null,
+                };
             }
         }
 

@@ -106,7 +106,7 @@ proxy = ""          # ★ 关键：不清空会走 Windows 系统代理 127.0.0.
 
 ## 5. 已实测的编译基线
 
-`tools/wgpusmoke/`（保留作回归用）：
+`tools/wgpusmoke/`（历史基线记录；原型目录后续已归档移除）：
 `wgpu 30.0.1` + `winit 0.30.13` + `glyphon 0.12.0` + `kira 0.12.5` + `pollster` + `glam` + `bytemuck`
 
 ```
@@ -147,7 +147,7 @@ OFFSCREEN RENDER OK
 - `PollType::Wait { submission_index, timeout }` 是 **struct variant**，不是常量
 - `InstanceDescriptor` 没有 `Default`，用 `new_without_display_handle()`
 
-`tools/smoke/`：`binrw 0.15.2` + `serde_json` —— 二进制解析层可用。
+`tools/smoke/`（原型目录后续已归档移除）：`binrw 0.15.2` + `serde_json` —— 二进制解析层可用。
 
 ## 6. 两个「本机特有问题」（下次别再踩）
 

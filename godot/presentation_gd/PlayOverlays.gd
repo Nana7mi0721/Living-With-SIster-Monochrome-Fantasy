@@ -794,9 +794,9 @@ func _create_modal_shell(
 		dim_alpha: float,
 		panel_half_size: Vector2,
 		use_card_style: bool,
-		margins: Array[int],
+		margins: Array,
 		separation: int,
-		full_rect_margins: Array[int] = []
+		full_rect_margins: Array = []
 	) -> Dictionary:
 	var root := Control.new()
 	root.name = modal_name

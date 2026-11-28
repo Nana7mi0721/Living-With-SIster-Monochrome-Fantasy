@@ -67,6 +67,7 @@ internal sealed class RetailSaveTransfer
         var state = new SaveState
         {
             SavedAt = DateTime.UtcNow.ToString("o"),
+            // Preserve raw uint so ValidateSaveJson rejects > int.MaxValue retail saves.
             PlayFrames = data.PlayTime.Frames,
             MapId = map1?.Id ?? 1005,
             MapFile = map1?.File ?? "SampleMapA.mps",
@@ -179,6 +180,7 @@ internal sealed class RetailSaveTransfer
         var state = new SaveState
         {
             SavedAt = DateTime.UtcNow.ToString("o"),
+            // Preserve raw uint so ValidateSaveJson rejects > int.MaxValue retail saves.
             PlayFrames = data.PlayTime.Frames,
             Vars = BuildRetailVarsList(data),
             StrVars = new List<string>(data.StringVars),

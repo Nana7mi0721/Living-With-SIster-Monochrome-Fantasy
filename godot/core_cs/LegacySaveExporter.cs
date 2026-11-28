@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Text;
 
 namespace Lwsmf.Core;
@@ -214,8 +213,8 @@ public static class LegacySaveExporter
         for (int i = 0; i < 3; i++) bw.Write(0u); // vars72_74
 
         // bgm (file_version >= 108): channel 0 BGM and channel 1 BGS.
-        SavedAudio? bgm = state.Audio?.FirstOrDefault(a => a != null && a.Channel == 0 && !string.IsNullOrEmpty(a.File));
-        SavedAudio? bgs = state.Audio?.FirstOrDefault(a => a != null && a.Channel == 1 && !string.IsNullOrEmpty(a.File));
+        SavedAudio? bgm = FindAudioSlot(state.Audio, 0);
+        SavedAudio? bgs = FindAudioSlot(state.Audio, 1);
         WriteAudioSlot(bw, bgm);
         WriteAudioSlot(bw, bgs);
 
@@ -772,5 +771,18 @@ public static class LegacySaveExporter
                 throw new ArgumentOutOfRangeException(nameof(sizeWidth));
         }
         if (payload.Length > 0) bw.Write(payload);
+    }
+
+    private static SavedAudio? FindAudioSlot(List<SavedAudio>? audio, int channel)
+    {
+        if (audio == null) return null;
+        foreach (SavedAudio entry in audio)
+        {
+            if (entry != null && entry.Channel == channel && !string.IsNullOrEmpty(entry.File))
+            {
+                return entry;
+            }
+        }
+        return null;
     }
 }

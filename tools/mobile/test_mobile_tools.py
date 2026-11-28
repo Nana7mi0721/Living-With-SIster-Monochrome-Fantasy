@@ -844,6 +844,11 @@ class MobileToolsTest(unittest.TestCase):
             self.assertIn("custom_template/release", script_text)
             self.assertIn("--format sln", script_text)
 
+        ios_script = (REPO_ROOT / "tools/package_ios.sh").read_text(encoding="utf-8")
+        for bundle_suffix in (".xcframework", ".framework", ".xcodeproj", ".xcassets"):
+            self.assertIn(bundle_suffix, ios_script)
+        self.assertIn("plutil", ios_script)
+
         rel_script = (REPO_ROOT / "tools/package_release.sh").read_text(encoding="utf-8")
         iss_tmpl = (REPO_ROOT / "tools/installer/lwsmf.iss.tmpl").read_text(encoding="utf-8")
         self.assertIn("--version", rel_script)
