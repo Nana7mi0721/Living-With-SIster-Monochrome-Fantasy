@@ -260,7 +260,11 @@ ICON_STAGE_CREATED=false
 SLN="$ROOT/godot/Lwsmf.sln"
 SLN_CREATED=false
 
+CLEANED_UP=false
 cleanup() {
+  [ "$CLEANED_UP" = true ] && return 0
+  CLEANED_UP=true
+  set +e
   rm -rf "$STAGE_DIR"
   if [ -f "$PRESET_BAK" ]; then
     cp -f "$PRESET_BAK" "$PRESET_FILE"
@@ -274,7 +278,7 @@ cleanup() {
     rm -f "$SLN" "$ROOT/godot/Lwsmf.slnx"
   fi
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 echo "== Android preflight check =="
 GODOT_BIN="$(to_win_path "$GODOT_BIN")" DOTNET_BIN="$(to_win_path "$DOTNET_BIN")" \
@@ -306,6 +310,10 @@ GODOT_BIN="$(to_win_path "$GODOT_BIN")" DOTNET_BIN="$(to_win_path "$DOTNET_BIN")
 export DOTNET="$(to_win_path "$DOTNET_BIN")"
 export DOTNET_ROOT="${ANDROID_DOTNET_ROOT:-$(to_win_path "$(dirname "$DOTNET_BIN")")}"
 export PATH="$(dirname "$DOTNET_BIN"):$PATH"
+export DOTNET_CLI_TELEMETRY_OPTOUT=1
+export DOTNET_NOLOGO=1
+export UseSharedCompilation=false
+export MSBUILDDISABLENODEREUSE=1
 
 if [ -e "$APK_OUT" ] && [ "$FORCE" != true ]; then
   echo "ERROR: APK already exists (pass --force): $APK_OUT" >&2
@@ -396,12 +404,22 @@ if [ "$BUILD_MODE" = "release" ]; then
   EXPORT_FLAG="--export-release"
 fi
 "$DOTNET_BIN" build "$(to_win_path "$ROOT/godot/Lwsmf.csproj")" -c "$DOTNET_CFG" -p:GodotTargetPlatform=android -v:minimal
-if command -v timeout >/dev/null 2>&1; then
-  timeout 30 "$GODOT_BIN" --headless --path "$(to_win_path "$ROOT/godot")" --import --quit >/dev/null 2>&1 || true
-else
-  "$GODOT_BIN" --headless --path "$(to_win_path "$ROOT/godot")" --import --quit >/dev/null 2>&1 || true
-fi
-"$GODOT_BIN" --headless --path "$(to_win_path "$ROOT/godot")" "$EXPORT_FLAG" "Android" "$(to_win_path "$APK_OUT")"
+"$PYTHON_BIN" "$(to_win_path "$ROOT/tools/run_godot_headless.py")" \
+  --godot "$(to_win_path "$GODOT_BIN")" \
+  --dotnet "$DOTNET" \
+  --project "$(to_win_path "$ROOT/godot")" \
+  --mode import \
+  --timeout 30 \
+  --quiet || true
+"$PYTHON_BIN" "$(to_win_path "$ROOT/tools/run_godot_headless.py")" \
+  --godot "$(to_win_path "$GODOT_BIN")" \
+  --dotnet "$DOTNET" \
+  --project "$(to_win_path "$ROOT/godot")" \
+  --mode export \
+  --timeout 300 \
+  --preserve-templates \
+  --expect-file "$(to_win_path "$APK_OUT")" \
+  -- "$EXPORT_FLAG" "Android" "$(to_win_path "$APK_OUT")"
 
 echo "== verifying exported APK =="
 "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/mobile/android_data.py")" verify-apk "$(to_win_path "$APK_OUT")"

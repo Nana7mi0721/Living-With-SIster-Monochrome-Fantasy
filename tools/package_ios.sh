@@ -134,9 +134,13 @@ fi
 "$PYTHON_BIN" "$ROOT/tools/mobile/env_check.py" --target ios --strict
 [ -n "$GODOT_BIN" ] && [ -x "$GODOT_BIN" ] || { echo "ERROR: Godot 4.7.2 Mono not found" >&2; exit 2; }
 [ -n "$DOTNET_BIN" ] && [ -x "$DOTNET_BIN" ] || { echo "ERROR: dotnet 8 not found" >&2; exit 2; }
-export DOTNET="${DOTNET:-$DOTNET_BIN}"
-export DOTNET_ROOT="${DOTNET_ROOT:-$(dirname "$DOTNET_BIN")}"
+export DOTNET="$DOTNET_BIN"
+export DOTNET_ROOT="$(dirname "$DOTNET_BIN")"
 export PATH="$(dirname "$DOTNET_BIN"):$PATH"
+export DOTNET_CLI_TELEMETRY_OPTOUT=1
+export DOTNET_NOLOGO=1
+export UseSharedCompilation=false
+export MSBUILDDISABLENODEREUSE=1
 
 "$PYTHON_BIN" - "$ROOT" "$OUT_DIR" <<'PY'
 import sys
@@ -179,7 +183,11 @@ PRESET_BAK="$OUT_DIR/export_presets.ios.$$.cfg"
 ICON_OUT="$ROOT/work/out/release_icons.ios.$$"
 ICON_STAGE="$ROOT/godot/assets/boot/generated"
 ICON_STAGE_CREATED=false
+CLEANED_UP=false
 cleanup() {
+  [ "$CLEANED_UP" = true ] && return 0
+  CLEANED_UP=true
+  set +e
   if [ -f "$PRESET_BAK" ]; then
     cp -f "$PRESET_BAK" "$PRESET_FILE"
     rm -f "$PRESET_BAK"
@@ -192,7 +200,7 @@ cleanup() {
     rm -f "$SLN" "$ROOT/godot/Lwsmf.slnx"
   fi
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 VERSION_CODE="$("$PYTHON_BIN" - "$VERSION" <<'PY'
 import re
@@ -237,9 +245,23 @@ if [ ! -f "$SLN" ]; then
 fi
 
 echo "== importing & exporting Godot iOS project =="
-"$GODOT_BIN" --headless --path "$ROOT/godot" --import --quit || true
 EXPORT_TARGET="$OUT_DIR/Lwsmf.xcodeproj"
-"$GODOT_BIN" --headless --path "$ROOT/godot" --export-release "iOS" "$EXPORT_TARGET"
+"$PYTHON_BIN" "$ROOT/tools/run_godot_headless.py" \
+  --godot "$GODOT_BIN" \
+  --dotnet "$DOTNET" \
+  --project "$ROOT/godot" \
+  --mode import \
+  --timeout 60 \
+  --quiet || true
+"$PYTHON_BIN" "$ROOT/tools/run_godot_headless.py" \
+  --godot "$GODOT_BIN" \
+  --dotnet "$DOTNET" \
+  --project "$ROOT/godot" \
+  --mode export \
+  --timeout 300 \
+  --preserve-templates \
+  --expect-file "$EXPORT_TARGET" \
+  -- --export-release "iOS" "$EXPORT_TARGET"
 
 XCODEPROJ="$(find "$OUT_DIR" -maxdepth 3 -type d -name '*.xcodeproj' | head -n1 || true)"
 [ -n "$XCODEPROJ" ] || { echo "ERROR: .xcodeproj not found under $OUT_DIR" >&2; exit 1; }

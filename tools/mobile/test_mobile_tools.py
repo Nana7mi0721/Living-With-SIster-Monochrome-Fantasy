@@ -36,6 +36,7 @@ import pack_media  # noqa: E402
 import postprocess_android_apk  # noqa: E402
 import release_audit  # noqa: E402
 import release_tui  # noqa: E402
+import run_godot_headless  # noqa: E402
 import run_godot_test  # noqa: E402
 import strip_android_static_libs  # noqa: E402
 import sync_boot_assets  # noqa: E402
@@ -2037,6 +2038,79 @@ class MobileToolsTest(unittest.TestCase):
             "GodotTargetPlatform=android",
         ):
             self.assertIn(target, ci_wf)
+
+    def test_run_godot_headless_isolation_and_teardown_recovery(self) -> None:
+        for rel_sh in ("tools/package_release.sh", "tools/package_android.sh", "tools/package_ios.sh"):
+            script_text = (REPO_ROOT / rel_sh).read_text(encoding="utf-8")
+            self.assertIn("run_godot_headless.py", script_text)
+            self.assertIn("trap cleanup EXIT INT TERM", script_text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            isolated = run_godot_headless._prepare_isolated_config(
+                t / "iso",
+                os.environ.copy(),
+                preserve_templates=False,
+            )
+            self.assertEqual(Path(isolated["APPDATA"]).resolve(), (t / "iso/appdata").resolve())
+            self.assertEqual(Path(isolated["LOCALAPPDATA"]).resolve(), (t / "iso/localappdata").resolve())
+            cfg_dir = (Path(isolated["APPDATA"]) / "Godot") if os.name == "nt" else (Path(isolated["XDG_CONFIG_HOME"]) / "godot")
+            settings_text = (cfg_dir / "editor_settings-4.7.tres").read_text(encoding="utf-8")
+            self.assertIn("network/connection/network_mode = 0", settings_text)
+            self.assertIn("export/android/shutdown_adb_on_exit = false", settings_text)
+
+            out_bin = t / "Lwsmf.exe"
+            # Teardown hang after export output exists and shutdown_adb_on_exit prints recovers cleanly.
+            hang_script = (
+                "import pathlib, sys, time; "
+                f"pathlib.Path({str(out_bin)!r}).write_bytes(b'MZ'); "
+                "print('[ DONE ] savepack', flush=True); "
+                "print('ERROR: EditorSettings not instantiated yet when getting setting \"export/android/shutdown_adb_on_exit\".', flush=True); "
+                "time.sleep(30)"
+            )
+            rc, lines, reason = run_godot_headless._run_with_teardown_guard(
+                [sys.executable, "-c", hang_script],
+                env=os.environ.copy(),
+                mode="export",
+                timeout_sec=10.0,
+                shutdown_grace_sec=0.3,
+                expect_files=[out_bin],
+                quiet=True,
+            )
+            self.assertEqual(rc, 0, f"expected teardown hang recovery rc=0, got rc={rc} reason={reason} lines={lines}")
+
+            # Fatal export error still fails even if output file exists and shutdown_adb_on_exit appears.
+            fatal_script = (
+                "import pathlib, time; "
+                f"pathlib.Path({str(out_bin)!r}).write_bytes(b'MZ'); "
+                "print('Export .NET Project: Failed', flush=True); "
+                "print('ERROR: EditorSettings not instantiated yet when getting setting \"export/android/shutdown_adb_on_exit\".', flush=True); "
+                "time.sleep(30)"
+            )
+            rc_fail, _, reason_fail = run_godot_headless._run_with_teardown_guard(
+                [sys.executable, "-c", fatal_script],
+                env=os.environ.copy(),
+                mode="export",
+                timeout_sec=10.0,
+                shutdown_grace_sec=0.3,
+                expect_files=[out_bin],
+                quiet=True,
+            )
+            self.assertNotEqual(rc_fail, 0)
+            self.assertIn("Export .NET Project: Failed", reason_fail)
+
+            # Missing expected output after teardown hang must not silently succeed.
+            missing_out = t / "missing.exe"
+            rc_miss, _, _ = run_godot_headless._run_with_teardown_guard(
+                [sys.executable, "-c", "import time; print('export/android/shutdown_adb_on_exit', flush=True); time.sleep(30)"],
+                env=os.environ.copy(),
+                mode="export",
+                timeout_sec=10.0,
+                shutdown_grace_sec=0.3,
+                expect_files=[missing_out],
+                quiet=True,
+            )
+            self.assertNotEqual(rc_miss, 0)
 
 
 if __name__ == "__main__":

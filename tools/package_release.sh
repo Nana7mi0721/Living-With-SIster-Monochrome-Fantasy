@@ -68,7 +68,7 @@ if [ -z "$PYTHON_BIN" ] || ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
 fi
 
 export DOTNET="$(to_win_path "$DOTNET_BIN")"
-export DOTNET_ROOT="${DOTNET_ROOT:-$(to_win_path "$(dirname "$DOTNET_BIN")")}"
+export DOTNET_ROOT="$(to_win_path "$(dirname "$DOTNET_BIN")")"
 export PATH="$(dirname "$DOTNET_BIN"):$PATH"
 export DOTNET_CLI_TELEMETRY_OPTOUT=1
 export DOTNET_NOLOGO=1
@@ -184,7 +184,11 @@ ICON_STAGE="$ROOT/godot/assets/boot/generated"
 ICON_STAGE_CREATED=false
 MEDIA_OVERLAY="$LOG_DIR/media_overlay.win.$$"
 
+CLEANED_UP=false
 cleanup() {
+  [ "$CLEANED_UP" = true ] && return 0
+  CLEANED_UP=true
+  set +e
   if [ -n "${STAGE:-}" ] && [ -d "$STAGE" ]; then
     rm -rf "$STAGE"
   fi
@@ -204,7 +208,7 @@ cleanup() {
     rm -f "$SLN" "$ROOT/godot/Lwsmf.slnx"
   fi
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 for required in game_data work/all; do
   if [ ! -d "$ROOT/$required" ]; then
@@ -317,17 +321,27 @@ fi
   "${PATCH_SETS[@]}"
 
 echo "== Godot release export =="
-if command -v timeout >/dev/null 2>&1; then
-  timeout 60 "$GODOT_BIN" --headless --path "$ROOT/godot" --import --quit \
-    >"$LOG_DIR/package_release_import.log" 2>&1 \
-    || echo "WARN: Godot import prewarm did not exit cleanly; continuing (log: $LOG_DIR/package_release_import.log)" >&2
-else
-  "$GODOT_BIN" --headless --path "$ROOT/godot" --import --quit \
-    >"$LOG_DIR/package_release_import.log" 2>&1 || true
-fi
+"$PYTHON_BIN" "$(to_win_path "$ROOT/tools/run_godot_headless.py")" \
+  --godot "$(to_win_path "$GODOT_BIN")" \
+  --dotnet "$DOTNET" \
+  --project "$(to_win_path "$ROOT/godot")" \
+  --mode import \
+  --timeout 60 \
+  --log "$(to_win_path "$LOG_DIR/package_release_import.log")" \
+  --quiet \
+  || echo "WARN: Godot import prewarm did not exit cleanly; continuing (log: $LOG_DIR/package_release_import.log)" >&2
 rm -rf "$EXPORT_DIR"
 mkdir -p "$EXPORT_DIR"
-"$GODOT_BIN" --headless --path "$ROOT/godot" --export-release "Windows Desktop" 2>&1 | tee "$EXPORT_LOG"
+"$PYTHON_BIN" "$(to_win_path "$ROOT/tools/run_godot_headless.py")" \
+  --godot "$(to_win_path "$GODOT_BIN")" \
+  --dotnet "$DOTNET" \
+  --project "$(to_win_path "$ROOT/godot")" \
+  --mode export \
+  --timeout 300 \
+  --preserve-templates \
+  --expect-file "$(to_win_path "$EXPORT_DIR/Lwsmf.exe")" \
+  --log "$(to_win_path "$EXPORT_LOG")" \
+  -- --export-release "Windows Desktop"
 
 if [ ! -f "$EXPORT_DIR/Lwsmf.exe" ]; then
   echo "ERROR: export did not produce $EXPORT_DIR/Lwsmf.exe" >&2
