@@ -820,6 +820,7 @@ func _ready() -> void:
 	_test_assetdb_dir_priority_and_tiebreak()
 	_test_draw_opacity_and_inplace_text_update()
 	_test_audit_remediation_regressions(stage)
+	_test_text_outline_and_vertical_layout(stage)
 
 	await get_tree().process_frame
 	await get_tree().process_frame
@@ -1016,6 +1017,59 @@ func _test_audit_remediation_regressions(stage: PictureStage) -> void:
 	if frame_node != null:
 		frame_node.free()
 	stage.clear_pictures()
+
+
+func _test_text_outline_and_vertical_layout(stage: PictureStage) -> void:
+	var f := UiSkin.font()
+	var metric_parts: PackedStringArray = []
+	for px in [16, 18, 20, 22, 24]:
+		metric_parts.append("px=%d(asc=%.2f,desc=%.2f,h=%.2f,base=%.2f)" % [
+			px, f.get_ascent(px), f.get_descent(px), f.get_height(px), PictureTextLayout.baseline_ascent(f, px)
+		])
+	print("[PictureStateTest] font_metrics %s" % " ".join(metric_parts))
+
+	# Adaptive outline thickness stays in 3..5 across typical font sizes and never alters block_w.
+	check(PictureTextLayout.outline_size_for_px(14) == 3, "outline_size_for_px(14) must be 3")
+	check(PictureTextLayout.outline_size_for_px(18) == 4, "outline_size_for_px(18) must be 4")
+	check(PictureTextLayout.outline_size_for_px(22) == 4, "outline_size_for_px(22) must be 4")
+	check(PictureTextLayout.outline_size_for_px(28) == 5, "outline_size_for_px(28) must be 5")
+	for px in [12, 14, 16, 18, 20, 22, 24, 28]:
+		var ow := PictureTextLayout.outline_size_for_px(px)
+		check(ow >= 3 and ow <= 5, "outline_size_for_px(%d) stays in 3..5 (got %d)" % [px, ow])
+	var plain_status: Dictionary = stage._measure_text("\\f[16]状态完美")
+	var outlined_status: Dictionary = stage._measure_text("\\E\\f[16]状态完美")
+	check(is_equal_approx((plain_status["size"] as Vector2).x, (outlined_status["size"] as Vector2).x),
+		"\\E outline must not alter measured block width")
+
+	# 5-line text height tightens via LINE_PITCH_RATIO without trailing phantom slack.
+	for px in [16, 18]:
+		var five_line: Dictionary = stage._measure_text("\\f[%d]第一行\n第二行\n第三行\n第四行\n第五行" % px)
+		var five_size: Vector2 = five_line["size"]
+		var five_runs: Array = five_line["runs"]
+		var legacy_h := 5.0 * ceilf(float(px) * 1.3)
+		var expected_step := ceilf(float(px) * PictureTextLayout.LINE_PITCH_RATIO)
+		var expected_h := 4.0 * expected_step + float(px)
+		check(five_size.y < legacy_h - 10.0 and is_equal_approx(five_size.y, expected_h),
+			"5-line px=%d height tightens to %.1f (< %.1f, got %.1f)" % [px, expected_h, legacy_h, five_size.y])
+		check(five_runs.size() == 5 and is_equal_approx((five_runs[1]["pos"] as Vector2).y - (five_runs[0]["pos"] as Vector2).y, expected_step),
+			"5-line px=%d baseline step matches LINE_PITCH_RATIO (%.1f)" % [px, expected_step])
+
+	# Single-line text omits 0.3*px trailing slack and clamps excessive TTF ascent to WOLF top-origin baseline.
+	for sample in [[12, "\\f[12]100/120"], [16, "\\f[16]★★★☆☆☆"], [18, "\\f[18]548"], [20, "\\E\\f[20]1988"]]:
+		var px: int = sample[0]
+		var measured: Dictionary = stage._measure_text(sample[1])
+		var sz: Vector2 = measured["size"]
+		var runs: Array = measured["runs"]
+		var baseline_y: float = (runs[0]["pos"] as Vector2).y if not runs.is_empty() else 0.0
+		var raw_ascent := f.get_ascent(px)
+		var clamped_ascent := PictureTextLayout.baseline_ascent(f, px)
+		check(is_equal_approx(sz.y, float(px)) and sz.y < ceilf(float(px) * 1.3),
+			"single-line px=%d height equals em height %.1f without trailing slack (got %.1f)" % [px, float(px), sz.y])
+		check(is_equal_approx(baseline_y, clamped_ascent) and baseline_y <= float(px) * PictureTextLayout.BASELINE_ASCENT_RATIO + 0.01,
+			"single-line px=%d baseline stays clamped at <= %.2f (got %.2f)" % [px, float(px) * PictureTextLayout.BASELINE_ASCENT_RATIO, baseline_y])
+		if raw_ascent > float(px) * PictureTextLayout.BASELINE_ASCENT_RATIO + 0.5:
+			check(baseline_y < raw_ascent - 0.5,
+				"single-line px=%d lifts baseline above raw TTF ascent %.2f (got %.2f)" % [px, raw_ascent, baseline_y])
 
 
 func _remove_dir_recursive(path: String) -> void:

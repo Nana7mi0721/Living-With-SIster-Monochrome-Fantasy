@@ -26,6 +26,8 @@ const TOUCH_PULSE_TTL_FRAMES := 4
 const WHEEL_PULSE_TTL_FRAMES := 12
 const CONFIRM_HOLD_DELAY_FRAMES := 21
 const CONFIRM_HOLD_REPEAT_FRAMES := 3
+const CONFIRM_HOLD_GAP_GRACE_FRAMES := 15
+const CONFIRM_HOLD_PULSE_TTL_FRAMES := 2
 const TOUCH_POINTER_HOLD_DELAY_FRAMES := 12
 const TOUCH_HOLD_CANCEL_DIST := 32.0
 const TOUCH_ORPHAN_TIMEOUT_MS := 15000
@@ -218,14 +220,16 @@ var _wheel_pulse_ttl := 0
 ## A newly entered event must not consume the click/key that opened it.
 var _action_entry_suppressed := false
 var _touch_session := TouchSession.new()
+var _touch_down_hover_only := false
 var _last_blank_tap_ms := -1
 var _last_blank_tap_pos := Vector2.ZERO
 var _last_blank_tap_empirical := false
-## Dedicated hold-to-advance state for dialogue fast-forward (decoupled from VM edge latches).
+## Dedicated hold-to-advance state for dialogue and playback fast-forward.
 var _hold_action_keys: Dictionary = {}
 var _hold_mouse_left := false
 var _confirm_hold_frames := 0
 var _confirm_hold_cooldown := 0
+var _confirm_hold_gap_frames := 0
 var _confirm_hold_engaged := false
 var _confirm_hold_blocked := false
 
@@ -253,6 +257,14 @@ func trigger_action_pulse(source: String = "touch") -> void:
 	_click_latch = true
 	if source == "touch":
 		_touch_ok_ttl = TOUCH_PULSE_TTL_FRAMES
+	action_pressed.emit()
+
+
+## Emit an edge click pulse for non-dialogue playback fast-forward without altering hover_position.
+func emit_confirm_hold_pulse() -> void:
+	last_input_source = "touch"
+	_click_latch = true
+	_touch_ok_ttl = CONFIRM_HOLD_PULSE_TTL_FRAMES
 	action_pressed.emit()
 
 
@@ -321,6 +333,7 @@ func reset_double_tap_state() -> void:
 
 func clear_touch_state() -> void:
 	_touch_session.reset()
+	_touch_down_hover_only = false
 
 
 func clear_confirm_hold() -> void:
@@ -329,6 +342,7 @@ func clear_confirm_hold() -> void:
 	_touch_session.cancel_confirm_hold()
 	_confirm_hold_frames = 0
 	_confirm_hold_cooldown = 0
+	_confirm_hold_gap_frames = 0
 	_confirm_hold_engaged = false
 	_confirm_hold_blocked = false
 
@@ -370,15 +384,16 @@ func step_touch_pointer_hold(eligible: bool) -> void:
 		reset_double_tap_state()
 
 
-## Step fixed-rate (60Hz) hold-to-confirm for dialogue fast-forward on PC and mobile.
-## Returns true on frames where the open MessageWindow should advance.
-func step_confirm_hold(dialogue_eligible: bool, stop_barrier: bool) -> bool:
+## Step fixed-rate (60Hz) hold-to-confirm for dialogue and event/battle playback fast-forward.
+## Returns true on frames that should advance the open MessageWindow or emit a playback pulse.
+func step_confirm_hold(hold_eligible: bool, stop_barrier: bool) -> bool:
 	_reconcile_pointer_buttons()
 	var pc_held := _hold_mouse_left or not _hold_action_keys.is_empty()
 	var touch_steady := _is_touch_hold_steady()
 	if not pc_held and not touch_steady:
 		_confirm_hold_frames = 0
 		_confirm_hold_cooldown = 0
+		_confirm_hold_gap_frames = 0
 		_confirm_hold_engaged = false
 		_confirm_hold_blocked = false
 		_touch_session.cancel_confirm_hold()
@@ -388,14 +403,27 @@ func step_confirm_hold(dialogue_eligible: bool, stop_barrier: bool) -> bool:
 		_confirm_hold_engaged = false
 		_confirm_hold_frames = 0
 		_confirm_hold_cooldown = 0
+		_confirm_hold_gap_frames = 0
+		if _touch_session.is_confirm_held():
+			_click_latch = false
+			_touch_ok_ttl = 0
 		_touch_session.cancel_confirm_hold()
 		return false
 	if _confirm_hold_blocked:
 		return false
-	if not _confirm_hold_engaged:
-		if not dialogue_eligible:
+	if not hold_eligible:
+		# Short inter-line transitions pause without resetting or blocking; longer gaps reset cleanly.
+		_confirm_hold_gap_frames += 1
+		if _confirm_hold_gap_frames > CONFIRM_HOLD_GAP_GRACE_FRAMES:
 			_confirm_hold_frames = 0
-			return false
+			_confirm_hold_cooldown = 0
+			_confirm_hold_engaged = false
+			_touch_session.cancel_confirm_hold()
+		elif _confirm_hold_engaged:
+			_confirm_hold_cooldown = 0
+		return false
+	_confirm_hold_gap_frames = 0
+	if not _confirm_hold_engaged:
 		_confirm_hold_frames += 1
 		if _confirm_hold_frames >= CONFIRM_HOLD_DELAY_FRAMES:
 			_confirm_hold_engaged = true
@@ -405,9 +433,6 @@ func step_confirm_hold(dialogue_eligible: bool, stop_barrier: bool) -> bool:
 				last_input_source = "touch"
 				reset_double_tap_state()
 			return true
-		return false
-	if not dialogue_eligible:
-		_confirm_hold_cooldown = 0
 		return false
 	_confirm_hold_cooldown -= 1
 	if _confirm_hold_cooldown <= 0:
@@ -560,9 +585,14 @@ func _handle_screen_touch(st: InputEventScreenTouch) -> bool:
 			if not _hold_mouse_left and _hold_action_keys.is_empty():
 				_confirm_hold_frames = 0
 				_confirm_hold_cooldown = 0
+				_confirm_hold_gap_frames = 0
 				_confirm_hold_engaged = false
 				_confirm_hold_blocked = false
+			# Snapshot before updating hover_position so buttons revealed mid-tap cannot misfire on release.
+			_touch_down_hover_only = touch_tap_hover_only_predicate.is_valid() \
+				and bool(touch_tap_hover_only_predicate.call(clamped))
 		else:
+			_touch_down_hover_only = false
 			reset_double_tap_state()
 		if _touch_session.points.size() == 1:
 			hover_position = clamped
@@ -596,6 +626,8 @@ func _handle_screen_touch(st: InputEventScreenTouch) -> bool:
 
 
 func _dispatch_single_finger_tap(clamped: Vector2, now_ms: int) -> void:
+	var was_down_hover_only := _touch_down_hover_only
+	_touch_down_hover_only = false
 	var is_det_blank: bool = mobile_double_tap_cancel_enabled and blank_space_predicate.is_valid() and bool(blank_space_predicate.call(clamped))
 	if is_det_blank:
 		if _last_blank_tap_ms >= 0 and not _last_blank_tap_empirical and (now_ms - _last_blank_tap_ms) <= TOUCH_DOUBLE_TAP_MAX_MS and clamped.distance_to(_last_blank_tap_pos) <= TOUCH_DOUBLE_TAP_MAX_DIST:
@@ -624,7 +656,7 @@ func _dispatch_single_finger_tap(clamped: Vector2, now_ms: int) -> void:
 	mouse_seen = true
 	last_input_source = "touch"
 	# Two-step battle touch: tapping outside active skill buttons moves hover only.
-	if touch_tap_hover_only_predicate.is_valid() and bool(touch_tap_hover_only_predicate.call(clamped)):
+	if was_down_hover_only or (touch_tap_hover_only_predicate.is_valid() and bool(touch_tap_hover_only_predicate.call(clamped))):
 		return
 	var arm_empirical := false
 	if mobile_double_tap_cancel_enabled and touch_action_tap_recorder.is_valid():

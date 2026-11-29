@@ -191,6 +191,7 @@ var _active_msg_pos_mode: int = _WolfConst.MSG_POS_BOTTOM
 var _clean_scene_image: Image
 var _action_input_pending := false
 var _empirical_blank := EmpiricalBlankTracker.new()
+var _battle_skill1_prev_visible := {3200: false, 3202: false}
 
 var phase := "boot"
 var frames := 0
@@ -627,20 +628,27 @@ func advance_frame() -> void:
 		router.release_action_suppression_if_free()
 	# Pause the deterministic clock while a modal overlay (backlog/title confirm) is open.
 	if _modal_window_open():
+		_reset_battle_skill1_prev_visible()
 		return
 	if auto_advance and message.is_open() and not message.choice_attached():
 		message.confirm()
 	elif not auto_advance and not session.ScriptedInput and router != null:
 		var dialogue_eligible := not faulted and not _modal_window_open() \
 			and message.is_open() and not message.choice_attached() and not choice.is_open
+		var event_battle_hold_eligible := _is_event_battle_confirm_hold_eligible()
+		var hold_eligible := dialogue_eligible or event_battle_hold_eligible
 		var stop_barrier := faulted or _modal_window_open() or choice.is_open \
 			or _save_load_ui_active() \
-			or (not dialogue_eligible and (phase == "title" or session.GetForegroundStackSignature().is_empty()))
-		if router.step_confirm_hold(dialogue_eligible, stop_barrier):
-			_advance_held_message()
+			or (not dialogue_eligible and (phase == "title" or _battle_action_buttons_visible()))
+		if router.step_confirm_hold(hold_eligible, stop_barrier):
+			if dialogue_eligible:
+				_advance_held_message()
+			elif event_battle_hold_eligible:
+				_modal_release_guard = false
+				router.emit_confirm_hold_pulse()
 		var pointer_hold_eligible := not faulted and not _modal_window_open() \
 			and not choice.is_open and not message.is_open() and not _save_load_ui_active() \
-			and phase != "title"
+			and phase != "title" and not event_battle_hold_eligible
 		router.step_touch_pointer_hold(pointer_hold_eligible)
 	# Pointer starts at (-1,-1) before any mouse event so slots cannot hover at (0,0).
 	var pointer := router.hover_position if router.mouse_seen else Vector2(-1, -1)
@@ -720,6 +728,7 @@ func advance_frame() -> void:
 			router.consume_touch_cancel()
 		if vm.ConsumeWheelObserved() or not _save_load_ui_active():
 			router.consume_wheel_pulse()
+	_step_battle_skill1_meter_hover_nudge()
 	router.clear_frame_latches()
 	_action_input_pending = false
 
@@ -1048,6 +1057,73 @@ func is_battle_touch_hover_only(point: Vector2) -> bool:
 	return not stage.has_visible_hit_in_slots(BATTLE_TOUCH_ACTION_SLOTS, point)
 
 
+func _battle_action_buttons_visible() -> bool:
+	if vm == null or stage == null or vm.GetVar(340) != 1:
+		return false
+	for slot in BATTLE_TOUCH_ACTION_SLOTS:
+		if stage.is_picture_visible(slot):
+			return true
+	return false
+
+
+func _is_event_battle_confirm_hold_eligible() -> bool:
+	if router == null or not router.touch_mode:
+		return false
+	if faulted or vm == null or session == null or stage == null:
+		return false
+	if _modal_window_open() or _save_load_ui_active() or phase == "title":
+		return false
+	if (message != null and message.is_open()) or (choice != null and choice.is_open):
+		return false
+	if vm.GetVar(340) == 1:
+		return not _battle_action_buttons_visible() \
+			and (vm.GetVar(350) != 0 or not stage.has_active_hit_polls())
+	return not session.GetForegroundStackSignature().is_empty() and not stage.has_active_hit_polls()
+
+
+func _reset_battle_skill1_prev_visible() -> void:
+	_battle_skill1_prev_visible[3200] = false
+	_battle_skill1_prev_visible[3202] = false
+
+
+## On touch, nudge hover onto newly revealed Brother (3200) or Kana (3202) Skill 1 so Map1005 Ev30 runs its meter.
+func _step_battle_skill1_meter_hover_nudge() -> void:
+	if faulted or vm == null or stage == null or router == null \
+			or _modal_window_open() or _save_load_ui_active() or phase == "title" \
+			or vm.GetVar(340) != 1:
+		_reset_battle_skill1_prev_visible()
+		return
+	var vis_3200 := stage.is_picture_visible(3200)
+	var vis_3202 := stage.is_picture_visible(3202)
+	if not router.touch_mode or vm.GetVar(350) != 0 \
+			or (message != null and message.is_open()) \
+			or (choice != null and choice.is_open):
+		_battle_skill1_prev_visible[3200] = vis_3200
+		_battle_skill1_prev_visible[3202] = vis_3202
+		return
+	if not vis_3200:
+		_battle_skill1_prev_visible[3200] = false
+	if not vis_3202:
+		_battle_skill1_prev_visible[3202] = false
+	# Wait until the touch lifts so release-time hover update cannot overwrite the nudged target.
+	if router.has_active_touches():
+		return
+	if vis_3200 and not bool(_battle_skill1_prev_visible[3200]):
+		if vm.GetVar(495) != 2 and vm.GetVar(345) >= 1 and (vm.GetVar(598) != 1 or vm.GetVar(344) >= 4):
+			var rect_3200 := stage.picture_rect(3200)
+			if rect_3200.size.x > 0.0 and rect_3200.size.y > 0.0:
+				router.hover_position = rect_3200.get_center()
+				router.mouse_seen = true
+	elif vis_3202 and not bool(_battle_skill1_prev_visible[3202]):
+		if vm.GetVar(346) >= 1:
+			var rect_3202 := stage.picture_rect(3202)
+			if rect_3202.size.x > 0.0 and rect_3202.size.y > 0.0:
+				router.hover_position = rect_3202.get_center()
+				router.mouse_seen = true
+	_battle_skill1_prev_visible[3200] = vis_3200
+	_battle_skill1_prev_visible[3202] = vis_3202
+
+
 func _on_transition(kind: int, flags: int) -> void:
 	_mark_empirical_tap_dirty()
 	_flush_pending_pictures()
@@ -1280,6 +1356,8 @@ func _notification(what: int) -> void:
 	if what == NOTIFICATION_APPLICATION_FOCUS_IN or what == NOTIFICATION_WM_WINDOW_FOCUS_IN:
 		_app_paused = false
 		_window_focused = true
+		if audio != null:
+			audio.resume_from_background()
 		if router != null:
 			router.reconcile_pointer_buttons(true)
 		_arm_modal_release_guard()
@@ -1399,6 +1477,7 @@ func _reset_presentation_transient_state() -> void:
 		overlays.clear_backlog()
 	_clear_transition_overlays()
 	_clean_scene_image = null
+	_reset_battle_skill1_prev_visible()
 	if stage != null:
 		stage.reset_screen_tint()
 	if router != null:

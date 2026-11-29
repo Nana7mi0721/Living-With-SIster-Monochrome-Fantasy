@@ -897,6 +897,126 @@ func _ready() -> void:
 	_router.clear_pointer_latches()
 	_router.clear_frame_latches()
 
+	# 35. Battle press-time hover-only snapshot prevents mid-tap revealed skill buttons from misfiring.
+	var skill_visible := [false]
+	_router.touch_tap_hover_only_predicate = func(_pt: Vector2) -> bool:
+		return not bool(skill_visible[0])
+	var snap_actions_before := _action
+	_router.handle_event(_touch(0, Vector2(380, 320), true))
+	# Simulate Map1005 Ev7 drawing skill slot 3200 under the finger before release.
+	skill_visible[0] = true
+	_router.handle_event(_touch(0, Vector2(380, 320), false))
+	if _action != snap_actions_before or _router.click_latched() or (_router.held_mask() & InputRouter.MASK_OK) != 0:
+		failures.append("tap pressed while hover-only must not confirm when skill button appears before release")
+	if not _router.hover_position.is_equal_approx(Vector2(380, 320)) or _router.touch_phase() != InputRouter.TouchSession.Phase.IDLE:
+		failures.append("mid-tap hover-only release must still keep hover_position and return to IDLE")
+	_router.clear_frame_latches()
+	# Second tap when skill button is already visible at press-down confirms normally.
+	_tap_once(Vector2(380, 320))
+	if _action != snap_actions_before + 1 or not _router.click_latched():
+		failures.append("tap pressed while skill button is already visible must emit action_pressed and latch click")
+	_router.consume_touch_ok()
+	_router.clear_frame_latches()
+	# Multi-touch and clear_touch_state reset press-time snapshot cleanly.
+	skill_visible[0] = false
+	_router.handle_event(_touch(0, Vector2(380, 320), true))
+	_router.handle_event(_touch(1, Vector2(420, 320), true))
+	_router.handle_event(_touch(0, Vector2(380, 320), false))
+	_router.handle_event(_touch(1, Vector2(420, 320), false))
+	_router.consume_touch_cancel()
+	_router.clear_frame_latches()
+	skill_visible[0] = true
+	var after_multi_actions := _action
+	_tap_once(Vector2(380, 320))
+	if _action != after_multi_actions + 1:
+		failures.append("multi-touch must reset press-time hover-only snapshot for subsequent taps")
+	_router.touch_tap_hover_only_predicate = Callable()
+	_router.clear_pointer_latches()
+	_router.clear_frame_latches()
+
+	# 36. Confirm-hold transition-frame grace period pauses without resetting or locking;
+	#     long gaps (>15 frames) reset cleanly without locking; genuine stop_barrier still locks.
+	_router.clear_pointer_latches()
+	_router.clear_frame_latches()
+	_router.handle_event(_touch(0, Vector2(400, 300), true))
+	# Hold 10 frames before a 5-frame inter-line gap; must resume from 10 and fire after 11 more frames.
+	for _f in range(10):
+		if _router.step_confirm_hold(true, false):
+			failures.append("confirm hold must not fire during initial 10 frames")
+	for _g in range(5):
+		if _router.step_confirm_hold(false, false):
+			failures.append("confirm hold must not fire during 5-frame transition gap")
+	var resume_tick := -1
+	for f in range(1, 15):
+		if _router.step_confirm_hold(true, false):
+			resume_tick = f
+			break
+	if resume_tick != 11 or not _router.is_touch_hold_active():
+		failures.append("5-frame pre-engage gap must preserve confirm-hold progress and fire on frame 11 (got %d active=%s)" % [resume_tick, str(_router.is_touch_hold_active())])
+	# After engaging, a 5-frame gap pauses and seamlessly resumes on the first eligible frame.
+	for _g in range(5):
+		if _router.step_confirm_hold(false, false):
+			failures.append("engaged confirm hold must pause during 5-frame transition gap")
+	if not _router.is_touch_hold_active() or not _router.step_confirm_hold(true, false):
+		failures.append("engaged confirm hold must stay active and resume immediately after 5-frame gap")
+	# Genuine stop_barrier halts, clears confirm-hold click pulse TTL, and locks until release.
+	_router.emit_confirm_hold_pulse()
+	if _router.step_confirm_hold(true, true):
+		failures.append("stop_barrier must immediately halt active confirm hold")
+	if _router.is_touch_hold_active() or _router.click_latched() or _router.left_frame_pressed():
+		failures.append("stop_barrier during active touch confirm hold must cancel hold and clear pulse latch")
+	if _router.step_confirm_hold(true, false):
+		failures.append("confirm hold must stay locked after stop_barrier until release")
+	_router.handle_event(_touch(0, Vector2(400, 300), false))
+	_router.clear_pointer_latches()
+	_router.clear_frame_latches()
+
+	# Long non-eligible gap (>15 frames) without stop_barrier resets count without permanently blocking.
+	_router.handle_event(_key(KEY_ENTER))
+	for _f in range(10):
+		_router.step_confirm_hold(true, false)
+	for _g in range(InputRouter.CONFIRM_HOLD_GAP_GRACE_FRAMES + 1):
+		_router.step_confirm_hold(false, false)
+	var after_long_gap_tick := -1
+	for f in range(1, InputRouter.CONFIRM_HOLD_DELAY_FRAMES + 5):
+		if _router.step_confirm_hold(true, false):
+			after_long_gap_tick = f
+			break
+	if after_long_gap_tick != InputRouter.CONFIRM_HOLD_DELAY_FRAMES:
+		failures.append("gap >15 frames without stop_barrier must reset count without locking (got %d)" % after_long_gap_tick)
+	var gap_enter_up := _key(KEY_ENTER)
+	gap_enter_up.pressed = false
+	_router.handle_event(gap_enter_up)
+	_router.step_confirm_hold(false, false)
+	_router.clear_pointer_latches()
+	_router.clear_frame_latches()
+
+	# 37. emit_confirm_hold_pulse emits action_pressed with 2-frame TTL (2->1->0) without moving hover_position.
+	bridge.ResetPointer()
+	_router.hover_position = Vector2(123, 234)
+	_router.mouse_seen = true
+	var pulse_actions_before := _action
+	_router.emit_confirm_hold_pulse()
+	if _action != pulse_actions_before + 1 or _router.last_input_source != "touch" or not _router.click_latched():
+		failures.append("emit_confirm_hold_pulse must emit action_pressed, set touch source, and latch click")
+	if not _router.hover_position.is_equal_approx(Vector2(123, 234)):
+		failures.append("emit_confirm_hold_pulse must not alter hover_position (got %s)" % str(_router.hover_position))
+	bridge.SetPointerPressed(_router.left_frame_pressed())
+	bridge.BeginFrameInput()
+	var pulse_es7_1: int = bridge.EngineStateBridge(7)
+	_router.clear_frame_latches()
+	bridge.SetPointerPressed(_router.left_frame_pressed())
+	bridge.BeginFrameInput()
+	var pulse_es7_2: int = bridge.EngineStateBridge(7)
+	_router.clear_frame_latches()
+	bridge.SetPointerPressed(_router.left_frame_pressed())
+	bridge.BeginFrameInput()
+	var pulse_es7_3: int = bridge.EngineStateBridge(7)
+	if pulse_es7_1 != 2 or pulse_es7_2 != 1 or pulse_es7_3 != 0:
+		failures.append("emit_confirm_hold_pulse must deliver EngineState(7) 2->1->0 across 2-frame TTL (got %d,%d,%d)" % [pulse_es7_1, pulse_es7_2, pulse_es7_3])
+	_router.clear_pointer_latches()
+	_router.clear_frame_latches()
+
 	bridge.free()
 	_report(failures, "INPUT_ROUTER_TEST_OK")
 

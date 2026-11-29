@@ -7,9 +7,21 @@ const _UiSkin := preload("res://presentation_gd/UiSkin.gd")
 
 const GAUGE_GLYPHS := "■□◆◇●○★☆"
 const MEASURE_CACHE_MAX := 256
+const LINE_PITCH_RATIO := 1.16
+const BASELINE_ASCENT_RATIO := 0.85
 
 var _measure_cache: Dictionary = {}  # source String -> layout Dictionary (LRU at tail)
 var _cached_font: Font = null
+
+
+## Adaptive stroke width keeps \E text legible on light panels without changing layout width.
+static func outline_size_for_px(px: int) -> int:
+	return clampi(roundi(float(px) * 0.2), 3, 5)
+
+
+## Clamp TTF internal leading (e.g. Lolita.ttf hhea ascent ~1.02*px) to WOLF's top-origin baseline.
+static func baseline_ascent(draw_font: Font, px: int) -> float:
+	return minf(draw_font.get_ascent(px), float(px) * BASELINE_ASCENT_RATIO)
 
 
 static func contains_gauge_glyph(text: String) -> bool:
@@ -65,18 +77,18 @@ class PictureTextLabel:
 	extends Label
 
 	var runs: Array = []  # Array of {text, pos, size, color, has_color, outline}
-	var line_pitch_ratio := 1.3
 
 	func _paint_span(draw_font: Font, pos: Vector2, text: String, px: int, col: Color, has_outline: bool, outline_color: Color) -> void:
 		if has_outline:
-			draw_string_outline(draw_font, pos, text, HORIZONTAL_ALIGNMENT_LEFT, -1, px, 2, outline_color)
+			var outline_px := PictureTextLayout.outline_size_for_px(px)
+			draw_string_outline(draw_font, pos, text, HORIZONTAL_ALIGNMENT_LEFT, -1, px, outline_px, outline_color)
 		draw_string(draw_font, pos, text, HORIZONTAL_ALIGNMENT_LEFT, -1, px, col)
 
 	func _paint_square_gauge(draw_font: Font, x_cursor: float, baseline_y: float, px: int, filled: bool, col: Color, has_outline: bool, outline_color: Color) -> void:
 		var cell := float(px)
 		var inset := maxf(1.0, floorf(cell * 0.12))
 		var side := maxf(2.0, cell - inset * 2.0)
-		var cell_top := baseline_y - draw_font.get_ascent(px)
+		var cell_top := baseline_y - PictureTextLayout.baseline_ascent(draw_font, px)
 		var rect := Rect2(x_cursor + (cell - side) * 0.5, cell_top + (cell - side) * 0.5, side, side)
 		if filled:
 			if has_outline:
@@ -133,7 +145,7 @@ class PictureTextLabel:
 
 
 ## Strip text-formatting tokens and lay out multi-run spans with per-run font size,
-## SystemDB colour, outline, baseline alignment, <C>/<R> alignment, and 1.3x line pitch.
+## SystemDB colour, outline, clamped top-origin baseline, <C>/<R> alignment, and LINE_PITCH_RATIO pitch.
 func measure_text(source: String) -> Dictionary:
 	var draw_font := _UiSkin.font()
 	if draw_font != _cached_font:
@@ -180,11 +192,13 @@ func measure_text(source: String) -> Dictionary:
 
 	var placed_runs: Array = []
 	var y_cursor := 0.0
-	for li in lines.size():
+	var total_h := 0.0
+	var line_count := lines.size()
+	for li in line_count:
 		var line: Dictionary = lines[li]
 		var chunks: Array = line["chunks"]
 		var max_px: int = line_max_px[li]
-		var max_ascent := draw_font.get_ascent(max_px)
+		var max_ascent := baseline_ascent(draw_font, max_px)
 		var tail_from: int = int(line["tail_from"])
 		var line_align: int = int(line["align"])
 		var line_w: float = line_widths[li]
@@ -216,12 +230,15 @@ func measure_text(source: String) -> Dictionary:
 				"color": _UiSkin.color_for_index(idx) if idx >= 0 else Color.WHITE,
 				"outline": bool(c["outline"]),
 			})
-		y_cursor += ceilf(float(max_px) * 1.3)
+		if li < line_count - 1:
+			y_cursor += ceilf(float(max_px) * LINE_PITCH_RATIO)
+		else:
+			total_h = y_cursor + float(max_px)
 
 	var result := {
 		"text": plain,
 		"font_size": font_px,
-		"size": Vector2(ceilf(maxf(1.0, block_w)) + 2.0, ceilf(maxf(1.0, y_cursor))),
+		"size": Vector2(ceilf(maxf(1.0, block_w)) + 2.0, ceilf(maxf(1.0, total_h))),
 		"runs": placed_runs,
 	}
 	_measure_cache[source] = result
