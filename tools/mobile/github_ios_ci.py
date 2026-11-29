@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -32,6 +34,14 @@ from typing import Any
 API_BASE = "https://api.github.com"
 DEFAULT_WORKFLOW = "ios-unsigned.yml"
 USER_AGENT = "lwsmf-release-packager"
+RETRYABLE_HTTP_STATUS = frozenset((429, 500, 502, 503, 504))
+RETRYABLE_TRANSPORT_ERRORS = (
+    http.client.IncompleteRead,
+    http.client.RemoteDisconnected,
+    ConnectionResetError,
+    TimeoutError,
+    ssl.SSLError,
+)
 
 
 class GitHubCIError(RuntimeError):
@@ -202,9 +212,18 @@ def save_local_github_token(repo_root: Path, token: str) -> Path:
 
 
 class GitHubActionsClient:
-    def __init__(self, repo: str, token: str | None) -> None:
+    def __init__(
+        self,
+        repo: str,
+        token: str | None,
+        *,
+        max_attempts: int = 4,
+        retry_base_delay: float = 0.75,
+    ) -> None:
         self.repo = repo
         self.token = token
+        self.max_attempts = max(1, max_attempts)
+        self.retry_base_delay = max(0.0, retry_base_delay)
         self._opener = urllib.request.build_opener(_NoAuthCrossHostRedirectHandler)
 
     def _headers(self, accept: str = "application/vnd.github+json") -> dict[str, str]:
@@ -217,43 +236,112 @@ class GitHubActionsClient:
             headers["Authorization"] = f"Bearer {self.token}"
         return headers
 
+    def _retry_delay(self, attempt: int, retry_after: str | None = None) -> None:
+        delay = min(8.0, self.retry_base_delay * (2 ** (attempt - 1)))
+        if retry_after:
+            try:
+                delay = max(delay, min(30.0, float(retry_after)))
+            except ValueError:
+                pass
+        if delay > 0:
+            time.sleep(delay)
+
+    @staticmethod
+    def _http_error_message(method: str, path: str, exc: urllib.error.HTTPError) -> str:
+        try:
+            detail = exc.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            detail = ""
+        msg = f"GitHub API {method} {path} failed (HTTP {exc.code})"
+        if detail:
+            try:
+                parsed = json.loads(detail)
+                if isinstance(parsed, dict) and parsed.get("message"):
+                    msg += f": {parsed['message']}"
+            except ValueError:
+                msg += f": {detail[:200]}"
+        if exc.code in (401, 403):
+            msg += " (check GITHUB_TOKEN / GH_TOKEN permissions: actions:write + actions:read)"
+        return msg
+
     def request_json(self, method: str, path: str, body: dict[str, Any] | None = None) -> tuple[int, Any]:
         url = path if path.startswith("http") else f"{API_BASE}{path}"
         data = json.dumps(body).encode("utf-8") if body is not None else None
         headers = self._headers()
         if data is not None:
             headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        try:
-            with self._opener.open(req, timeout=30) as resp:
-                raw = resp.read()
-                parsed = json.loads(raw.decode("utf-8")) if raw else {}
-                return resp.status, parsed
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace").strip()
-            msg = f"GitHub API {method} {path} failed (HTTP {exc.code})"
-            if detail:
-                try:
-                    j = json.loads(detail)
-                    if isinstance(j, dict) and j.get("message"):
-                        msg += f": {j['message']}"
-                except ValueError:
-                    msg += f": {detail[:200]}"
-            if exc.code in (401, 403):
-                msg += " (check GITHUB_TOKEN / GH_TOKEN permissions: actions:write + actions:read)"
-            raise GitHubCIError(msg) from exc
-        except urllib.error.URLError as exc:
-            raise GitHubCIError(f"GitHub API network error ({path}): {exc.reason}") from exc
+        attempts = self.max_attempts if method.upper() in ("GET", "HEAD") else 1
+        for attempt in range(1, attempts + 1):
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            try:
+                with self._opener.open(req, timeout=30) as resp:
+                    raw = resp.read()
+                    parsed = json.loads(raw.decode("utf-8")) if raw else {}
+                    return resp.status, parsed
+            except urllib.error.HTTPError as exc:
+                retryable = exc.code in RETRYABLE_HTTP_STATUS
+                if retryable and attempt < attempts:
+                    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                    exc.close()
+                    self._retry_delay(attempt, retry_after)
+                    continue
+                raise GitHubCIError(self._http_error_message(method, path, exc)) from exc
+            except RETRYABLE_TRANSPORT_ERRORS as exc:
+                if attempt < attempts:
+                    self._retry_delay(attempt)
+                    continue
+                raise GitHubCIError(
+                    f"GitHub API network error ({path}): {type(exc).__name__}: {exc} "
+                    f"after {attempts} attempts"
+                ) from exc
+            except urllib.error.URLError as exc:
+                if attempt < attempts:
+                    self._retry_delay(attempt)
+                    continue
+                raise GitHubCIError(
+                    f"GitHub API network error ({path}): {exc.reason} after {attempts} attempts"
+                ) from exc
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                if attempt < attempts:
+                    self._retry_delay(attempt)
+                    continue
+                raise GitHubCIError(f"GitHub API returned an incomplete JSON response ({path}): {exc}") from exc
 
     def download_file(self, url: str, dest: Path) -> None:
-        req = urllib.request.Request(url, headers=self._headers(), method="GET")
-        try:
-            with self._opener.open(req, timeout=180) as resp, dest.open("wb") as out:
-                shutil.copyfileobj(resp, out, length=1 << 20)
-        except urllib.error.HTTPError as exc:
-            raise GitHubCIError(f"Failed to download artifact (HTTP {exc.code})") from exc
-        except urllib.error.URLError as exc:
-            raise GitHubCIError(f"Network error downloading artifact: {exc.reason}") from exc
+        for attempt in range(1, self.max_attempts + 1):
+            req = urllib.request.Request(url, headers=self._headers(), method="GET")
+            try:
+                with self._opener.open(req, timeout=180) as resp, dest.open("wb") as out:
+                    expected_raw = resp.headers.get("Content-Length") if resp.headers else None
+                    expected = int(expected_raw) if expected_raw and expected_raw.isdigit() else None
+                    copied = 0
+                    while True:
+                        chunk = resp.read(1 << 20)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        copied += len(chunk)
+                    if expected is not None and copied != expected:
+                        raise http.client.IncompleteRead(b"", max(0, expected - copied))
+                return
+            except urllib.error.HTTPError as exc:
+                retryable = exc.code in RETRYABLE_HTTP_STATUS
+                if retryable and attempt < self.max_attempts:
+                    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                    exc.close()
+                    self._retry_delay(attempt, retry_after)
+                    continue
+                raise GitHubCIError(f"Failed to download artifact (HTTP {exc.code})") from exc
+            except (*RETRYABLE_TRANSPORT_ERRORS, urllib.error.URLError) as exc:
+                dest.unlink(missing_ok=True)
+                if attempt < self.max_attempts:
+                    self._retry_delay(attempt)
+                    continue
+                reason = getattr(exc, "reason", str(exc))
+                raise GitHubCIError(
+                    f"Network error downloading artifact: {type(exc).__name__}: {reason} "
+                    f"after {self.max_attempts} attempts"
+                ) from exc
 
     def canonicalize_repo(self) -> str:
         """Follow GitHub repository rename redirects so POST workflow_dispatch hits the canonical repo."""

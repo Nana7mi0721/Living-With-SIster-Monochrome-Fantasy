@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import plistlib
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 import zipfile
 from pathlib import Path
 from unittest import mock
@@ -1972,6 +1974,91 @@ class MobileToolsTest(unittest.TestCase):
             self.assertIn("LWSMF-0.2.0-ios-arm64", stderr_buf.getvalue())
             self.assertIn("LWSMF-0.1.0-ios-arm64", stderr_buf.getvalue())
 
+    def test_github_ios_ci_retries_truncated_responses_and_downloads(self) -> None:
+        class FakeResponse:
+            def __init__(
+                self,
+                *,
+                status: int = 200,
+                body: bytes = b"",
+                headers: dict[str, str] | None = None,
+                read_error: Exception | None = None,
+                chunks: list[bytes] | None = None,
+            ) -> None:
+                self.status = status
+                self.body = body
+                self.headers = headers or {}
+                self.read_error = read_error
+                self.chunks = list(chunks or [])
+
+            def __enter__(self) -> "FakeResponse":
+                return self
+
+            def __exit__(self, *args: object) -> bool:
+                return False
+
+            def read(self, _amt: int | None = None) -> bytes:
+                if self.read_error is not None:
+                    error = self.read_error
+                    self.read_error = None
+                    raise error
+                if self.chunks:
+                    return self.chunks.pop(0)
+                return self.body
+
+        client = github_ios_ci.GitHubActionsClient(
+            "org/repo",
+            "token",
+            max_attempts=3,
+            retry_base_delay=0.001,
+        )
+        bad_json = FakeResponse(read_error=http.client.IncompleteRead(b"partial", 20))
+        good_json = FakeResponse(body=b'{"ok":true}')
+        with (
+            mock.patch.object(client._opener, "open", side_effect=[bad_json, good_json]) as open_mock,
+            mock.patch.object(github_ios_ci.time, "sleep") as sleep_mock,
+        ):
+            status, payload = client.request_json("GET", "/repos/org/repo")
+        self.assertEqual((status, payload), (200, {"ok": True}))
+        self.assertEqual(open_mock.call_count, 2)
+        self.assertEqual(sleep_mock.call_count, 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "artifact.zip"
+            dest.write_bytes(b"old")
+            bad_download = FakeResponse(
+                headers={"Content-Length": "10"},
+                read_error=http.client.IncompleteRead(b"PK", 8),
+            )
+            good_download = FakeResponse(
+                headers={"Content-Length": "3"},
+                chunks=[b"PK\x03", b""],
+            )
+            with (
+                mock.patch.object(client._opener, "open", side_effect=[bad_download, good_download]) as dl_mock,
+                mock.patch.object(github_ios_ci.time, "sleep") as dl_sleep,
+            ):
+                client.download_file("https://example/artifact.zip", dest)
+            self.assertEqual(dest.read_bytes(), b"PK\x03")
+            self.assertEqual(dl_mock.call_count, 2)
+            self.assertEqual(dl_sleep.call_count, 1)
+
+        not_found = urllib.error.HTTPError(
+            "https://api.github.com/repos/org/repo",
+            404,
+            "Not Found",
+            {},
+            None,
+        )
+        with (
+            mock.patch.object(client._opener, "open", side_effect=not_found) as missing_mock,
+            mock.patch.object(github_ios_ci.time, "sleep") as missing_sleep,
+        ):
+            with self.assertRaises(github_ios_ci.GitHubCIError):
+                client.request_json("GET", "/repos/org/repo")
+        self.assertEqual(missing_mock.call_count, 1)
+        self.assertEqual(missing_sleep.call_count, 0)
+
     def test_run_godot_test_detects_fatal_in_drained_tail_output(self) -> None:
         self.assertIsNotNone(run_godot_test.match_fatal_line("SCRIPT ERROR: Nil base"))
         self.assertIsNone(run_godot_test.match_fatal_line("ALL_TESTS_OK"))
@@ -2047,6 +2134,11 @@ class MobileToolsTest(unittest.TestCase):
 
         ios_script = (REPO_ROOT / "tools/package_ios.sh").read_text(encoding="utf-8")
         self.assertIn('build "$ROOT/godot/Lwsmf.csproj" -c Release', ios_script)
+        self.assertIn('build "$ROOT/godot/Lwsmf.csproj" -c Debug', ios_script)
+        self.assertLess(
+            ios_script.index('build "$ROOT/godot/Lwsmf.csproj" -c Debug'),
+            ios_script.index("--mode import"),
+        )
         self.assertIn("SCRIPT ERROR:|Parse Error:", ios_script)
         self.assertNotIn("--mode import \\\n  --timeout 60 \\\n  --quiet || true", ios_script)
 

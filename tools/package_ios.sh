@@ -247,6 +247,10 @@ fi
 echo "== building C# core library (-c Release) =="
 "$DOTNET_BIN" build "$ROOT/godot/Lwsmf.csproj" -c Release -v:minimal
 
+# Godot's headless editor import discovers C# global classes from the Debug assembly.
+echo "== building C# core library (-c Debug) for headless import =="
+"$DOTNET_BIN" build "$ROOT/godot/Lwsmf.csproj" -c Debug -v:minimal
+
 echo "== importing & exporting Godot iOS project =="
 mkdir -p "$ROOT/work/out"
 IOS_IMPORT_LOG="$ROOT/work/out/package_ios_import.log"
