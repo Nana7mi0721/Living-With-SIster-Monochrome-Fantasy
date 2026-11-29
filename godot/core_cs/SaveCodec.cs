@@ -228,13 +228,21 @@ public sealed class SavedDbOverlays
     [JsonPropertyName("texts")] public List<SavedDbTextCell> Texts { get; set; } = new();
 }
 
+/// <summary>Structured loss report recorded on cross-version or cross-engine save imports.</summary>
+public sealed class SaveLossManifest
+{
+    [JsonPropertyName("categories")] public List<string> Categories { get; set; } = new();
+    [JsonPropertyName("details")] public List<string> Details { get; set; } = new();
+}
+
 /// <summary>
-/// Remake save slot written under user://. Schema v2 adds sparse op250 database overlays.
+/// Remake save slot written under user://. Schema v3 adds optional multi-version provenance,
+/// opaque WOLF Part1 bitmap / Part2 trailer preservation, opaque template payload, and loss manifest.
 /// </summary>
 public sealed class SaveState
 {
     public const string SchemaName = "lwsmf.save";
-    public const int SchemaVersionNumber = 2;
+    public const int SchemaVersionNumber = 3;
 
     [JsonPropertyName("schema")] public string Schema { get; set; } = SchemaName;
     [JsonPropertyName("schema_version")] public int SchemaVersion { get; set; } = SchemaVersionNumber;
@@ -261,6 +269,36 @@ public sealed class SaveState
     [JsonPropertyName("audio")] public List<SavedAudio> Audio { get; set; } = new();
     [JsonPropertyName("dialogue")] public SavedDialogue? Dialogue { get; set; }
     [JsonPropertyName("db_overlays")] public SavedDbOverlays? DbOverlays { get; set; }
+
+    /// <summary>Opaque WOLF SavePart1 <c>m_vars2New</c> words (preserved verbatim, never conflated with bool switches).</summary>
+    [JsonPropertyName("part1_bitmap_words")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public uint[]? Part1BitmapWords { get; set; }
+
+    /// <summary>Raw WOLF SavePart2 version trailer bytes (272 B for 0x8D, 276 B for 0x8E), Base64-encoded.</summary>
+    [JsonPropertyName("part2_trailer_base64")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Part2TrailerBase64 { get; set; }
+
+    /// <summary>Origin save format identifier (steam.wolf / dlsite.wolf / hbox.rmmv / native.json).</summary>
+    [JsonPropertyName("source_format")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SourceFormat { get; set; }
+
+    /// <summary>Origin engine/file format version (e.g. 0x008C=140, 0x008D=141, 0x008E=142, MV 161).</summary>
+    [JsonPropertyName("source_version")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? SourceVersion { get; set; }
+
+    /// <summary>Format-specific opaque template payload (e.g. HBOX JsonEx UTF-8 bytes), Base64-encoded.</summary>
+    [JsonPropertyName("opaque_payload_base64")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? OpaquePayloadBase64 { get; set; }
+
+    /// <summary>Structured loss manifest captured on cross-format import.</summary>
+    [JsonPropertyName("loss_manifest")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SaveLossManifest? LossManifest { get; set; }
 }
 
 /// <summary>Which file supplied a decoded slot: the main slot or its .bak rotation.</summary>
@@ -309,6 +347,11 @@ public static class SaveCodec
     public const int MaxPictures = 256;
     /// <summary>Exactly one BGM, one BGS and one SE track can be live.</summary>
     public const int MaxAudio = 3;
+    public const int MaxPart1BitmapWords = 65_536;
+    public const int MaxPart2TrailerBytes = 4096;
+    public const int MaxSourceFormatLength = 64;
+    public const int MaxLossEntries = 256;
+    public const int MaxLossEntryLength = 256;
 
     // Invalid UTF-8 must fail the read instead of silently decoding replacement chars.
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
@@ -464,6 +507,50 @@ public static class SaveCodec
                 if (cell == null || cell.Container is < 0 or > 2 || cell.Type is < 0 or > 4096 || cell.Row is < 0 or > 100_000 || cell.Column is < 0 or > 4096) return false;
                 if (cell.Value == null || cell.Value.Length > MaxDialogue) return false;
             }
+        }
+        if (state.Part1BitmapWords is { Length: > MaxPart1BitmapWords }) return false;
+        if (state.Part2TrailerBase64 != null && !TryDecodeBase64Bounded(state.Part2TrailerBase64, MaxPart2TrailerBytes, out _)) return false;
+        if (state.OpaquePayloadBase64 != null && !TryDecodeBase64Bounded(state.OpaquePayloadBase64, MaxSaveBytes, out _)) return false;
+        if (state.SourceFormat is { Length: > MaxSourceFormatLength }) return false;
+        if (state.LossManifest != null)
+        {
+            if (state.LossManifest.Categories == null || state.LossManifest.Categories.Count > MaxLossEntries) return false;
+            if (state.LossManifest.Details == null || state.LossManifest.Details.Count > MaxLossEntries) return false;
+            foreach (string? cat in state.LossManifest.Categories)
+            {
+                if (cat == null || cat.Length > MaxLossEntryLength) return false;
+            }
+            foreach (string? detail in state.LossManifest.Details)
+            {
+                if (detail == null || detail.Length > MaxLossEntryLength) return false;
+            }
+        }
+        return true;
+    }
+
+    /// <summary>Decode Base64 strictly within <paramref name="maxDecodedBytes"/> without unbounded allocation.</summary>
+    public static bool TryDecodeBase64Bounded(string? base64, int maxDecodedBytes, out byte[] decoded)
+    {
+        decoded = Array.Empty<byte>();
+        if (base64 == null || maxDecodedBytes < 0) return false;
+        if (base64.Length == 0) return true;
+        // Quick upper-bound check allowing whitespace before allocating.
+        long maxEncodedEstimate = ((long)(maxDecodedBytes + 2) / 3) * 4 + 64;
+        if (base64.Length > maxEncodedEstimate && base64.Length > MaxSaveBytes * 2L) return false;
+        int bufLen = Math.Min(maxDecodedBytes, (int)Math.Min(int.MaxValue, ((long)base64.Length + 3) / 4 * 3));
+        byte[] buffer = bufLen > 0 ? new byte[bufLen] : Array.Empty<byte>();
+        if (!Convert.TryFromBase64String(base64, buffer, out int written) || written > maxDecodedBytes)
+        {
+            return false;
+        }
+        if (written == buffer.Length)
+        {
+            decoded = buffer;
+        }
+        else
+        {
+            decoded = new byte[written];
+            Buffer.BlockCopy(buffer, 0, decoded, 0, written);
         }
         return true;
     }

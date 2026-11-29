@@ -1174,6 +1174,30 @@ func _test_ux_and_multiplatform(script, failures: Array[String]) -> void:
 		failures.append("is_valid_save_archive_entry must accept valid save_NN.json and System.json")
 	if not PlayOverlays.is_valid_save_archive_entry("SaveData01.sav") or not PlayOverlays.is_valid_save_archive_entry("System.sav") or not PlayOverlays.is_valid_save_archive_entry("Save/system2.sav") or not PlayOverlays.is_valid_save_archive_entry("system2.json"):
 		failures.append("is_valid_save_archive_entry must accept retail SaveDataNN.sav, System.sav, system2.sav and system2.json")
+	if PlayOverlays._retail_sav_slot_from_name("SaveData00.sav") != -1 \
+			or PlayOverlays._retail_sav_slot_from_name("SaveData100.sav") != -1 \
+			or PlayOverlays._retail_sav_slot_from_name("SaveData99.sav") != 99:
+		failures.append("retail_sav_slot_from_name must reject 00/100 and accept 1..99")
+	if PlayOverlays.is_valid_save_archive_entry("SaveData00.sav") \
+			or PlayOverlays.is_valid_save_archive_entry("SaveData100.sav") \
+			or PlayOverlays.is_valid_save_archive_entry("save_00.json") \
+			or PlayOverlays.is_valid_save_archive_entry("save_100.json") \
+			or PlayOverlays.is_valid_save_archive_entry("file0.rpgsave"):
+		failures.append("is_valid_save_archive_entry must reject out-of-range slot 00 and 100")
+	if not PlayOverlays.is_valid_save_archive_entry("file1.rpgsave") \
+			or not PlayOverlays.is_valid_save_archive_entry("global.rpgsave") \
+			or not PlayOverlays.is_valid_save_archive_entry("common.rpgsave") \
+			or not PlayOverlays.is_valid_save_archive_entry("config.rpgsave") \
+			or not PlayOverlays.is_valid_save_archive_entry("hbox_localstorage.json") \
+			or not PlayOverlays.is_valid_save_archive_entry("system.sav"):
+		failures.append("is_valid_save_archive_entry must accept HBOX .rpgsave/localStorage entries and lowercase system.sav")
+	if not PlayOverlays.is_valid_jpeg_bytes(PackedByteArray([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9])) \
+			or PlayOverlays.is_valid_jpeg_bytes("NOT_A_JPEG".to_utf8_buffer()):
+		failures.append("is_valid_jpeg_bytes must accept valid JPEG signatures and reject fake bytes")
+	if PlayOverlays.thumbnail_slot_from_name("save5.jpg") != 5 \
+			or PlayOverlays.thumbnail_slot_from_name("save00.jpg") != -1 \
+			or PlayOverlays.thumbnail_slot_from_name("save100.jpg") != -1:
+		failures.append("thumbnail_slot_from_name must parse 1..99 and reject 0/100")
 	var splash_script := load("res://presentation_gd/BootSplashOverlay.gd")
 	if splash_script == null:
 		failures.append("BootSplashOverlay.gd did not load")
@@ -1405,11 +1429,83 @@ func _test_ux_and_multiplatform(script, failures: Array[String]) -> void:
 	if bool(PlayOverlays.inspect_save_zip(only_sidecar_zip, save_dir, root.session).get("ok", false)):
 		failures.append("inspect_save_zip must reject archives with only metadata sidecars and no save files")
 
+	# Content-first detect_import_kind must not misclassify RPG Maker MV Base64 text as WOLF .sav.
+	var rpg_sample := transfer_dir.path_join("file1.rpgsave")
+	var rpg_f := FileAccess.open(rpg_sample, FileAccess.WRITE)
+	if rpg_f != null:
+		rpg_f.store_string("N4IgxgTg9gJgZgQwJYBsCmAnA9gMwA5oB2AxgMYDGAJgM4CGAZgBYBOAtgJYDWAxgDYB2A")
+		rpg_f.close()
+	var rpg_kind := PlayOverlays._detect_import_kind(rpg_sample)
+	if rpg_kind == "sav":
+		failures.append("detect_import_kind must not classify .rpgsave Base64 text as WOLF sav (got %s)" % rpg_kind)
+	var staged_rpg := PlayOverlays.stage_uri_to_temp_file(rpg_sample, transfer_dir.path_join("cache"))
+	if not staged_rpg.ends_with(".rpgsave"):
+		failures.append("stage_uri_to_temp_file must preserve .rpgsave extension (got %s)" % staged_rpg)
+	elif FileAccess.file_exists(staged_rpg):
+		DirAccess.remove_absolute(staged_rpg)
+
+	# Single-save + valid JPEG thumbnail ZIP must inspect as single mode and rename thumbnail to target slot.
+	var single_thumb_dir := transfer_dir.path_join("single_thumb_target")
+	DirAccess.make_dir_recursive_absolute(single_thumb_dir)
+	var single_thumb_zip := transfer_dir.path_join("single_with_thumb.zip")
+	var valid_jpg := PackedByteArray([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0xFF, 0xD9])
+	var zp_st := ZIPPacker.new()
+	if zp_st.open(single_thumb_zip) == OK:
+		zp_st.start_file("save_02.json")
+		zp_st.write_file("{\"schema\":\"lwsmf.save\",\"schema_version\":2,\"vars\":[0,77]}".to_utf8_buffer())
+		zp_st.close_file()
+		zp_st.start_file("save2.jpg")
+		zp_st.write_file(valid_jpg)
+		zp_st.close_file()
+		zp_st.close()
+	var st_info := PlayOverlays.inspect_import_file(single_thumb_zip, root.session, single_thumb_dir)
+	if not bool(st_info.get("ok", false)) or str(st_info.get("mode", "")) != "single" or int(st_info.get("thumbnail_count", 0)) != 1:
+		failures.append("inspect_import_file must detect single save + thumbnail ZIP as single mode (got %s)" % str(st_info))
+	else:
+		var st_apply := PlayOverlays.apply_single_import_to_slot(st_info, single_thumb_zip, 17, single_thumb_dir, root.session)
+		if not bool(st_apply.get("ok", false)) or not bool(st_apply.get("thumbnail_imported", false)) \
+				or not FileAccess.file_exists(single_thumb_dir.path_join("save_17.json")) \
+				or not FileAccess.file_exists(single_thumb_dir.path_join("save17.jpg")):
+			failures.append("apply_single_import_to_slot must import save_17.json and rename thumbnail to save17.jpg (res=%s)" % str(st_apply))
+
+	# Transactional apply_save_zip must roll back touched slots on mid-batch failure and keep backup_path.
+	var rb_dir := transfer_dir.path_join("rollback_saves")
+	DirAccess.make_dir_recursive_absolute(rb_dir)
+	var rb_orig := FileAccess.open(rb_dir.path_join("save_01.json"), FileAccess.WRITE)
+	if rb_orig != null:
+		rb_orig.store_string("{\"schema\":\"lwsmf.save\",\"schema_version\":2,\"vars\":[0,111]}")
+		rb_orig.close()
+	var rb_zip := transfer_dir.path_join("mid_batch_fail.zip")
+	var zp_rb := ZIPPacker.new()
+	if zp_rb.open(rb_zip) == OK:
+		zp_rb.start_file("save_01.json")
+		zp_rb.write_file("{\"schema\":\"lwsmf.save\",\"schema_version\":2,\"vars\":[0,222]}".to_utf8_buffer())
+		zp_rb.close_file()
+		zp_rb.start_file("save_02.json")
+		zp_rb.write_file("{\"schema\":\"lwsmf.save\",\"schema_version\":2,\"vars\":[0,333]}".to_utf8_buffer())
+		zp_rb.close_file()
+		var dummy_sav := PackedByteArray()
+		dummy_sav.resize(32)
+		zp_rb.start_file("SaveData03.sav")
+		zp_rb.write_file(dummy_sav)
+		zp_rb.close_file()
+		zp_rb.close()
+	var rb_res := PlayOverlays.apply_save_zip(rb_zip, rb_dir, backup_dir, null)
+	var rb_slot1_after := FileAccess.get_file_as_string(rb_dir.path_join("save_01.json"))
+	var rb_backup := str(rb_res.get("backup_path", ""))
+	if bool(rb_res.get("ok", true)) or not bool(rb_res.get("rolled_back", false)) \
+			or rb_backup.is_empty() or not FileAccess.file_exists(rb_backup) \
+			or FileAccess.file_exists(rb_dir.path_join("save_02.json")) \
+			or not rb_slot1_after.contains("111"):
+		failures.append("apply_save_zip must roll back on mid-batch failure with intact backup_path (res=%s slot1=%s)" % [str(rb_res), rb_slot1_after])
+
+	# Two-button SaveTransfer Wizard modal transitions and visual card parity.
 	root.overlays.open_save_transfer(save_dir, root.session)
-	if not root.overlays.save_transfer_open():
-		failures.append("open_save_transfer must open SaveTransferModal")
-	if root.overlays._transfer_slot_spin == null or int(root.overlays._transfer_slot_spin.max_value) < 99:
-		failures.append("SaveTransferModal slot spin must allow up to slot 99 for SaveData17+ single-file imports")
+	if not root.overlays.save_transfer_open() or root.overlays.save_transfer_view() != "main":
+		failures.append("open_save_transfer must open SaveTransferModal in main view")
+	if root.overlays._transfer_import_btn == null or root.overlays._transfer_import_btn.text != "导入存档" \
+			or root.overlays._transfer_export_btn == null or root.overlays._transfer_export_btn.text != "导出存档":
+		failures.append("SaveTransferModal must expose two primary buttons: 导入存档 / 导出存档")
 	var transfer_panel := root.overlays._transfer_root.get_child(1) as PanelContainer
 	var title_panel := root.overlays._title_confirm_root.get_child(1) as PanelContainer
 	if transfer_panel == null or title_panel == null:
@@ -1419,7 +1515,31 @@ func _test_ux_and_multiplatform(script, failures: Array[String]) -> void:
 		var c_sb := title_panel.get_theme_stylebox("panel") as StyleBoxFlat
 		if t_sb == null or c_sb == null or not t_sb.bg_color.is_equal_approx(Color(0.106, 0.114, 0.145, 0.96)) or not c_sb.bg_color.is_equal_approx(Color(0.106, 0.114, 0.145, 0.96)):
 			failures.append("TitleConfirm and SaveTransfer cards must share save confirm dark-slate style")
+	root.overlays._open_export_step1()
+	if root.overlays.save_transfer_view() != "export_step1":
+		failures.append("export button must transition SaveTransferModal to export_step1")
+	root.overlays._open_export_step2("all", 1)
+	if root.overlays.save_transfer_view() != "export_step2" \
+			or root.overlays._transfer_fmt_steam_btn == null \
+			or root.overlays._transfer_fmt_dlsite_btn == null \
+			or root.overlays._transfer_fmt_hbox_btn == null:
+		failures.append("export_step2 must display Steam / DLsite / HBOX target format choices")
+	root.overlays._file_dialog_mode = "import_any"
+	root.overlays._on_transfer_file_selected(single_thumb_zip)
+	if root.overlays.save_transfer_view() != "import_slot_pick":
+		failures.append("selecting a single-save ZIP must open import_slot_pick view (got %s)" % root.overlays.save_transfer_view())
+	root.overlays._select_import_slot(17)
+	if root.overlays._transfer_slot_confirm_btn == null or root.overlays._transfer_slot_confirm_btn.text != "确认导入到栏位 17":
+		failures.append("selecting slot 17 must update import slot confirm button text")
+	root.overlays._file_dialog_mode = "import_any"
+	root.overlays._on_transfer_file_selected(steam_sidecar_zip)
+	if root.overlays.save_transfer_view() != "import_batch_confirm" \
+			or root.overlays._transfer_batch_warn == null \
+			or not root.overlays._transfer_batch_warn.text.contains("覆盖当前已有存档"):
+		failures.append("selecting a multi-item/system ZIP must open import_batch_confirm with overwrite warning")
 	root.overlays.close_save_transfer()
+	if root.overlays.save_transfer_open() or root.overlays.save_transfer_view() != "main":
+		failures.append("close_save_transfer must close modal and reset view to main")
 	root._modal_release_guard = false
 	_remove_test_tree(transfer_dir)
 
@@ -2017,6 +2137,171 @@ func _test_ci_and_ux_fixes_regression(script, failures: Array[String]) -> void:
 		failures.append("15 FPS tier must run 4 VM steps per 15fps delta for 60Hz parity (ran %d)" % [root.frames - fps15_frames_before])
 	while root.target_fps() != 60:
 		root.cycle_performance_tier()
+
+	# 6. Battle Skill 1 auto-hover nudge (Brother 3200 & Kana 3202) and mobile battle playback confirm-hold.
+	root.choice.close()
+	root.message.close()
+	root.phase = "bedroom"
+	root.faulted = false
+	root._app_paused = false
+	root.router.touch_mode = true
+	root.vm.SetVar(340, 1)
+	root.vm.SetVar(350, 0)
+	root.vm.SetVar(495, 0)
+	root.vm.SetVar(598, 0)
+	root.vm.SetVar(345, 1)
+	root.vm.SetVar(346, 1)
+	for s in range(3200, 3207):
+		root.stage.draw_picture(s, 2, "", "", [0], 0, 0)
+	root.stage.draw_picture(3090, 2, "", "", [0], 0, 0)
+	root._battle_skill1_prev_visible = {3200: false, 3202: false}
+	root.router.hover_position = Vector2(395, 360)
+
+	# Reveal Brother Skill 1 (3200) while finger is still down: nudge must defer until finger lifts.
+	var hold_down := InputEventScreenTouch.new()
+	hold_down.index = 0
+	hold_down.position = Vector2(395, 360)
+	hold_down.pressed = true
+	root.router.handle_event(hold_down)
+	root.stage.draw_picture(3200, 0, "", "", [0, 138, 68, 1, 255, 380, 320, 100, 0, 0, 0, 0, 100, 100, 100], 1, 3)
+	root._step_battle_skill1_meter_hover_nudge()
+	if not root.router.hover_position.is_equal_approx(Vector2(395, 360)):
+		failures.append("battle Skill 1 nudge must defer while finger is pressed")
+	var hold_up := InputEventScreenTouch.new()
+	hold_up.index = 0
+	hold_up.position = Vector2(395, 360)
+	hold_up.pressed = false
+	root.router.handle_event(hold_up)
+	root.router.clear_frame_latches()
+	root._step_battle_skill1_meter_hover_nudge()
+	var center_3200: Vector2 = root.stage.picture_rect(3200).get_center()
+	if not root.router.hover_position.is_equal_approx(center_3200):
+		failures.append("Brother Skill 1 reveal must nudge hover_position to 3200 center (got %s vs %s)" % [str(root.router.hover_position), str(center_3200)])
+	if root.router.click_latched():
+		failures.append("battle Skill 1 auto-hover nudge must not emit a click pulse")
+
+	# Moving hover to Skill 2 on next frame must NOT be stolen back by 3200.
+	root.router.hover_position = Vector2(380, 390)
+	root._step_battle_skill1_meter_hover_nudge()
+	if not root.router.hover_position.is_equal_approx(Vector2(380, 390)):
+		failures.append("battle Skill 1 nudge must fire only on reveal edge and never steal hover from Skill 2")
+
+	# Reveal Kana Skill 1 (3202): must nudge hover_position to 3202 center.
+	root.stage.draw_picture(3200, 2, "", "", [0], 0, 0)
+	root._step_battle_skill1_meter_hover_nudge()
+	root.stage.draw_picture(3202, 0, "", "", [0, 138, 68, 1, 255, 210, 290, 100, 0, 0, 0, 0, 100, 100, 100], 1, 3)
+	root._step_battle_skill1_meter_hover_nudge()
+	var center_3202: Vector2 = root.stage.picture_rect(3202).get_center()
+	if not root.router.hover_position.is_equal_approx(center_3202):
+		failures.append("Kana Skill 1 reveal must nudge hover_position to 3202 center (got %s vs %s)" % [str(root.router.hover_position), str(center_3202)])
+
+	# Battle playback long-press eligibility: blocked when 3202 is visible, eligible when action slots hidden & v350 == 1.
+	if not root._battle_action_buttons_visible():
+		failures.append("_battle_action_buttons_visible must be true while slot 3202 is visible")
+	if root._is_event_battle_confirm_hold_eligible():
+		failures.append("battle confirm-hold must be ineligible while skill action buttons are visible")
+	for s in range(3200, 3207):
+		root.stage.draw_picture(s, 2, "", "", [0], 0, 0)
+	root.stage.draw_picture(3090, 2, "", "", [0], 0, 0)
+	root.vm.SetVar(350, 1)
+	if not root._is_event_battle_confirm_hold_eligible():
+		failures.append("battle playback (v340=1, v350=1, no action buttons) must be confirm-hold eligible on touch")
+	root.vm.SetVar(340, 0)
+	root.vm.SetVar(350, 0)
+
+	# 7. End-to-end C# <-> GDScript multi-version save probe/export/import (Steam 140, DLsite 142, HBOX MV).
+	var mv_dir := "user://test_multiver_e2e"
+	var mv_abs := ProjectSettings.globalize_path(mv_dir)
+	_remove_test_tree(mv_abs)
+	DirAccess.make_dir_recursive_absolute(mv_abs)
+	var seed_path := mv_abs.path_join("seed_slot15.json")
+	var seed_vars: Array[int] = []
+	seed_vars.resize(800)
+	seed_vars.fill(0)
+	seed_vars[4] = 18
+	seed_vars[5] = 30
+	seed_vars[7] = 4321
+	seed_vars[13] = 60
+	seed_vars[14] = 60
+	seed_vars[160] = 12
+	seed_vars[519] = 77
+	var seed_save := {
+		"schema": "lwsmf.save",
+		"schema_version": 3,
+		"saved_at": "2026-11-29T12:00:00Z",
+		"play_frames": 3600,
+		"map_id": 1005,
+		"map_file": "SampleMapA.mps",
+		"leader_x": 0,
+		"leader_y": 0,
+		"facing": 2,
+		"vars": seed_vars,
+		"str_vars": [],
+		"sys_vars": [],
+		"sys_str_vars": [],
+		"self_vars": [],
+		"common_self": [],
+		"rng_state": 1,
+		"rng_event_state": 1,
+		"rng_event_seed": 1,
+		"rng_draws": 0,
+		"map_events": [],
+		"instances": [],
+		"pictures": [],
+		"audio": [],
+		"dialogue": null,
+		"db_overlays": null
+	}
+	var seed_f := FileAccess.open(seed_path, FileAccess.WRITE)
+	if seed_f != null:
+		seed_f.store_string(JSON.stringify(seed_save))
+		seed_f.close()
+	if not root.session.ImportSaveFileToSlot(seed_path, 15):
+		failures.append("e2e multiver: ImportSaveFileToSlot(seed -> 15) failed: %s" % root.session.LastError)
+	else:
+		var slots_json: String = root.session.GetExistingSlotsJson()
+		var slots_parsed: Variant = JSON.parse_string(slots_json)
+		if typeof(slots_parsed) != TYPE_ARRAY or (slots_parsed as Array).is_empty():
+			failures.append("GetExistingSlotsJson must list saved slot 15 (got %s)" % slots_json)
+
+		var dlsite_path := mv_abs.path_join("SaveData15_dlsite.sav")
+		if not root.session.ExportSlotToFormat(15, "dlsite.wolf", dlsite_path):
+			failures.append("ExportSlotToFormat(dlsite.wolf) failed: %s" % root.session.LastError)
+		else:
+			var dlsite_inspect: Dictionary = PlayOverlays.inspect_import_file(dlsite_path, root.session)
+			if not bool(dlsite_inspect.get("ok", false)) or str(dlsite_inspect.get("format_id", "")) != "dlsite.wolf" or int(dlsite_inspect.get("source_version", 0)) != 142 or str(dlsite_inspect.get("mode", "")) != "single":
+				failures.append("inspect_import_file(dlsite 142) mismatch: %s" % str(dlsite_inspect))
+			if not root.session.ImportSaveFileToSlot(dlsite_path, 16):
+				failures.append("ImportSaveFileToSlot(dlsite 142 -> 16) failed: %s" % root.session.LastError)
+
+		var hbox_path := mv_abs.path_join("file15.rpgsave")
+		if not root.session.ExportSlotToFormat(15, "hbox.rmmv", hbox_path):
+			failures.append("ExportSlotToFormat(hbox.rmmv) failed: %s" % root.session.LastError)
+		else:
+			var hbox_inspect: Dictionary = PlayOverlays.inspect_import_file(hbox_path, root.session)
+			if not bool(hbox_inspect.get("ok", false)) or str(hbox_inspect.get("format_id", "")) != "hbox.rmmv" or str(hbox_inspect.get("mode", "")) != "single":
+				failures.append("inspect_import_file(hbox.rmmv) mismatch: %s" % str(hbox_inspect))
+			if not root.session.ImportSaveFileToSlot(hbox_path, 18):
+				failures.append("ImportSaveFileToSlot(hbox.rmmv -> 18) failed: %s" % root.session.LastError)
+
+		var dlsite_zip := mv_abs.path_join("export_dlsite.zip")
+		var zip_res: Dictionary = PlayOverlays.export_format_zip("dlsite.wolf", dlsite_zip, root.session, false)
+		if not bool(zip_res.get("ok", false)) or not FileAccess.file_exists(dlsite_zip):
+			failures.append("export_format_zip(dlsite.wolf) failed: %s" % str(zip_res))
+
+		var hbox_zip := mv_abs.path_join("export_hbox.zip")
+		var hbox_zip_res: Dictionary = PlayOverlays.export_format_zip("hbox.rmmv", hbox_zip, root.session, false)
+		if not bool(hbox_zip_res.get("ok", false)) or not FileAccess.file_exists(hbox_zip):
+			failures.append("export_format_zip(hbox.rmmv) failed: %s" % str(hbox_zip_res))
+
+		for s_clean in [15, 16, 18]:
+			var sp: String = root.session.SlotSavePath(s_clean)
+			if FileAccess.file_exists(sp):
+				DirAccess.remove_absolute(sp)
+		root.session.InvalidateSaveCache()
+
+	_remove_test_tree(mv_abs)
+	DirAccess.remove_absolute(mv_abs)
 
 	root.queue_free()
 

@@ -1,6 +1,7 @@
 class_name SaveTransferArchive
 extends RefCounted
-## Cross-platform save archive validation, ZIP pack/unpack, URI staging, and atomic file writes.
+## Cross-platform save archive validation, content-first inspection, transactional
+## ZIP pack/unpack, URI staging, and atomic file writes.
 
 const SAVE_ARCHIVE_MAX_BYTES := 256 * 1024 * 1024
 const SAVE_ARCHIVE_MAX_ENTRIES := 256
@@ -56,6 +57,16 @@ static func write_text_atomic(target_path: String, content: String) -> bool:
 	return true
 
 
+static func _is_ascii_digits(text: String) -> bool:
+	if text.is_empty():
+		return false
+	for i in range(text.length()):
+		var c := text.unicode_at(i)
+		if c < 48 or c > 57:
+			return false
+	return true
+
+
 static func is_safe_save_archive_path(entry_name: String) -> bool:
 	var norm := entry_name.replace("\\", "/").strip_edges()
 	if norm.is_empty() or norm.begins_with("/") or norm.ends_with("/"):
@@ -99,31 +110,110 @@ static func retail_system_target_name(file_name: String) -> String:
 			return ""
 
 
-static func is_valid_save_archive_entry(entry_name: String) -> bool:
-	if not is_safe_save_archive_path(entry_name):
-		return false
-	var parts := entry_name.replace("\\", "/").strip_edges().split("/", false)
-	var file_name := parts[-1].to_lower()
-	if file_name == "quicksave.json" or not retail_system_target_name(file_name).is_empty():
-		return true
-	if file_name.begins_with("save_") and file_name.ends_with(".json") and file_name.length() == 12:
-		var digits := file_name.substr(5, 2)
-		return digits.is_valid_int()
-	if file_name.begins_with("savedata") and file_name.ends_with(".sav") and file_name.length() == 14:
-		var sav_digits := file_name.substr(8, 2)
-		return sav_digits.is_valid_int()
-	if file_name.begins_with("save") and (file_name.ends_with(".jpg") or file_name.ends_with(".jpeg")):
-		return true
-	return false
+static func is_system_entry_name(file_name: String) -> bool:
+	var lower := file_name.get_file().to_lower()
+	return not retail_system_target_name(lower).is_empty() or lower == "common.rpgsave"
 
 
 static func retail_sav_slot_from_name(file_name: String) -> int:
 	var lower := file_name.get_file().to_lower()
 	if lower.begins_with("savedata") and lower.ends_with(".sav") and lower.length() == 14:
 		var digits := lower.substr(8, 2)
-		if digits.is_valid_int():
-			return clampi(int(digits), 1, 99)
+		if _is_ascii_digits(digits):
+			var slot := int(digits)
+			if slot >= 1 and slot <= 99:
+				return slot
 	return -1
+
+
+static func slot_from_entry_name(file_name: String) -> int:
+	var lower := file_name.get_file().to_lower()
+	var sav_slot := retail_sav_slot_from_name(lower)
+	if sav_slot > 0:
+		return sav_slot
+	if lower.begins_with("save_") and lower.ends_with(".json") and lower.length() == 12:
+		var j_digits := lower.substr(5, 2)
+		if _is_ascii_digits(j_digits):
+			var j_slot := int(j_digits)
+			if j_slot >= 1 and j_slot <= 99:
+				return j_slot
+	if lower.begins_with("file") and lower.ends_with(".rpgsave"):
+		var r_digits := lower.substr(4, lower.length() - 12)
+		if r_digits.length() >= 1 and r_digits.length() <= 2 and _is_ascii_digits(r_digits):
+			var r_slot := int(r_digits)
+			if r_slot >= 1 and r_slot <= 99:
+				return r_slot
+	return -1
+
+
+static func thumbnail_slot_from_name(file_name: String) -> int:
+	var lower := file_name.get_file().to_lower()
+	var ext_len := 0
+	if lower.ends_with(".jpeg"):
+		ext_len = 5
+	elif lower.ends_with(".jpg"):
+		ext_len = 4
+	else:
+		return -1
+	if not lower.begins_with("save"):
+		return -1
+	var digits := lower.substr(4, lower.length() - 4 - ext_len)
+	if digits.length() < 1 or digits.length() > 2 or not _is_ascii_digits(digits):
+		return -1
+	var slot := int(digits)
+	return slot if slot >= 1 and slot <= 99 else -1
+
+
+static func is_valid_jpeg_bytes(data: PackedByteArray) -> bool:
+	if data.size() < 4:
+		return false
+	if data[0] != 0xFF or data[1] != 0xD8 or data[2] != 0xFF:
+		return false
+	var end := data.size() - 1
+	while end >= 3 and data[end] == 0x00:
+		end -= 1
+	return end >= 3 and data[end - 1] == 0xFF and data[end] == 0xD9
+
+
+static func is_valid_save_archive_entry(entry_name: String) -> bool:
+	if not is_safe_save_archive_path(entry_name):
+		return false
+	var parts := entry_name.replace("\\", "/").strip_edges().split("/", false)
+	var file_name := parts[-1].to_lower()
+	if file_name == "quicksave.json" or is_system_entry_name(file_name):
+		return true
+	if file_name in ["global.rpgsave", "config.rpgsave", "hbox_localstorage.json"]:
+		return true
+	if slot_from_entry_name(file_name) > 0:
+		return true
+	if thumbnail_slot_from_name(file_name) > 0:
+		return true
+	return false
+
+
+static func _is_pure_base64_or_text(buf: PackedByteArray) -> bool:
+	if buf.is_empty():
+		return false
+	for b in buf:
+		var is_alnum := (b >= 0x30 and b <= 0x39) or (b >= 0x41 and b <= 0x5A) or (b >= 0x61 and b <= 0x7A)
+		var is_b64_sym := b == 0x2B or b == 0x2F or b == 0x3D or b == 0x2D or b == 0x5F
+		var is_ws := b == 0x20 or b == 0x09 or b == 0x0A or b == 0x0D
+		if not (is_alnum or is_b64_sym or is_ws):
+			return false
+	return true
+
+
+static func _looks_like_wolf_sav_head(head: PackedByteArray) -> bool:
+	if head.size() <= 0x14 or _is_pure_base64_or_text(head):
+		return false
+	# WOLF .sav encrypts byte 0x14 (StartByte = 0x19) via 3 LCG passes seeded by raw[0], raw[3], raw[9].
+	var dec20: int = int(head[0x14])
+	var seeds: Array[int] = [int(head[0]), int(head[3]), int(head[9])]
+	for seed_byte: int in seeds:
+		var state: int = (seed_byte * 214013 + 2531011) & 0xFFFFFFFF
+		var rand_val: int = (state >> 16) & 0x7FFF
+		dec20 ^= (rand_val >> 12) & 0xFF
+	return dec20 == 0x19
 
 
 static func detect_import_kind(file_path: String) -> String:
@@ -132,15 +222,24 @@ static func detect_import_kind(file_path: String) -> String:
 		return "unknown"
 	var head := f.get_buffer(64)
 	f.close()
+	if head.is_empty():
+		return "unknown"
 	if head.size() >= 2 and head[0] == 0x50 and head[1] == 0x4B:
 		return "zip"
-	for b in head:
-		if b == 0x20 or b == 0x09 or b == 0x0A or b == 0x0D or b == 0xEF or b == 0xBB or b == 0xBF:
+	var i := 0
+	if head.size() >= 3 and head[0] == 0xEF and head[1] == 0xBB and head[2] == 0xBF:
+		i = 3
+	while i < head.size():
+		var b := head[i]
+		if b == 0x20 or b == 0x09 or b == 0x0A or b == 0x0D:
+			i += 1
 			continue
 		if b == 0x7B: # '{'
 			return "json"
 		break
-	return "sav"
+	if _looks_like_wolf_sav_head(head):
+		return "sav"
+	return "binary_or_text"
 
 
 static func remove_dir_recursive(dir_path: String) -> void:
@@ -178,6 +277,83 @@ static func save_transfer_files(save_dir: String) -> PackedStringArray:
 	return result
 
 
+static func _default_format_label(format_id: String) -> String:
+	match format_id:
+		"steam.wolf":
+			return "Steam 版（WOLF .sav）"
+		"dlsite.wolf":
+			return "DLsite 日文版（WOLF .sav）"
+		"hbox.rmmv":
+			return "HBOX 安卓版（RPG Maker MV）"
+		"native.json":
+			return "重制版原生存档（JSON）"
+		"mixed":
+			return "混合格式存档包"
+		_:
+			return "未知格式"
+
+
+static func _to_string_array(raw: Variant) -> Array[String]:
+	var out: Array[String] = []
+	if raw is Array:
+		for item in raw:
+			var s := str(item).strip_edges()
+			if not s.is_empty() and not out.has(s):
+				out.append(s)
+	return out
+
+
+static func _to_int_array(raw: Variant) -> Array[int]:
+	var out: Array[int] = []
+	if raw is Array:
+		for item in raw:
+			var n := int(item)
+			if n >= 1 and n <= 99 and not out.has(n):
+				out.append(n)
+	out.sort()
+	return out
+
+
+static func _append_unique_strings(dst: Array[String], src: Array[String]) -> void:
+	for s in src:
+		if not s.is_empty() and not dst.has(s):
+			dst.append(s)
+
+
+static func _probe_via_session(file_path: String, session_ctrl: Object) -> Dictionary:
+	if session_ctrl == null or not session_ctrl.has_method("ProbeSaveFile"):
+		return {}
+	var raw := str(session_ctrl.call("ProbeSaveFile", file_path))
+	if raw.is_empty():
+		return {}
+	var parsed: Variant = JSON.parse_string(raw)
+	if parsed is Dictionary:
+		return parsed
+	return {}
+
+
+static func _is_hbox_bundle_dict(d: Dictionary) -> bool:
+	for k in d.keys():
+		var ks := str(k)
+		if ks.begins_with("RPG File") or ks == "RPG Global" or ks == "RPG Common" or ks == "RPG Config":
+			return true
+	return false
+
+
+static func _hbox_bundle_slots(d: Dictionary) -> Array[int]:
+	var slots: Array[int] = []
+	for k in d.keys():
+		var ks := str(k)
+		if ks.begins_with("RPG File") and not ks.ends_with("bak"):
+			var num_str := ks.substr(8)
+			if _is_ascii_digits(num_str):
+				var n := int(num_str)
+				if n >= 1 and n <= 99 and not slots.has(n):
+					slots.append(n)
+	slots.sort()
+	return slots
+
+
 static func export_retail_sav_zip(dest_zip: String, session_ctrl: Object) -> Dictionary:
 	if session_ctrl == null or not session_ctrl.has_method("ExportAllToRetailSavDir"):
 		return {"ok": false, "error": "当前会话不支持原版 .sav 导出", "count": 0, "path": ""}
@@ -190,6 +366,26 @@ static func export_retail_sav_zip(dest_zip: String, session_ctrl: Object) -> Dic
 	var zip_res := export_saves_zip(stage_dir, dest_zip)
 	remove_dir_recursive(stage_dir)
 	return zip_res
+
+
+static func export_format_zip(format_id: String, dest_zip_path: String, session_ctrl: Object, include_thumbnails: bool = true) -> Dictionary:
+	if session_ctrl != null and session_ctrl.has_method("ExportAllToFormatDir"):
+		var stage_dir := ProjectSettings.globalize_path("user://cache/format_export_%d" % Time.get_ticks_usec())
+		var exported_count := int(session_ctrl.call("ExportAllToFormatDir", format_id, stage_dir, include_thumbnails))
+		if exported_count <= 0:
+			var err := str(session_ctrl.get("LastError"))
+			remove_dir_recursive(stage_dir)
+			return {"ok": false, "error": err if not err.is_empty() else "当前存档目录没有可导出的槽位", "count": 0, "path": ""}
+		var zip_res := export_saves_zip(stage_dir, dest_zip_path)
+		remove_dir_recursive(stage_dir)
+		return zip_res
+	if format_id == "steam.wolf":
+		return export_retail_sav_zip(dest_zip_path, session_ctrl)
+	if format_id == "native.json" and session_ctrl != null:
+		var save_dir := str(session_ctrl.get("SaveDirectory"))
+		if not save_dir.is_empty():
+			return export_saves_zip(save_dir, dest_zip_path)
+	return {"ok": false, "error": "当前会话不支持 %s 格式导出" % _default_format_label(format_id), "count": 0, "path": ""}
 
 
 static func stage_uri_to_temp_file(src_path: String, temp_dir: String) -> String:
@@ -206,7 +402,7 @@ static func stage_uri_to_temp_file(src_path: String, temp_dir: String) -> String
 		src.close()
 		return ""
 	var ext := src_path.get_extension().to_lower()
-	if ext != "zip" and ext != "sav":
+	if ext not in ["zip", "sav", "rpgsave", "json"]:
 		ext = "bin"
 	var dst_path := temp_dir.path_join("transfer_%d.%s" % [Time.get_ticks_usec(), ext])
 	var dst := FileAccess.open(dst_path, FileAccess.WRITE)
@@ -294,7 +490,22 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 
 	var valid_names := PackedStringArray()
 	var conflicts := PackedStringArray()
+	var slots: Array[int] = []
+	var slot_entries: Array[String] = []
+	var system_entries: Array[String] = []
+	var thumbnail_entries: Array[String] = []
+	var metadata_entries: Array[String] = []
+	var detected_formats: Array[String] = []
+	var detected_format_label := ""
+	var detected_version := 0
+	var losses: Array[String] = []
+	var issues: Array[String] = []
+	var summary := ""
+	var has_hbox_bundle := false
+	var has_quicksave := false
+	var seen_targets: Dictionary = {}
 	var total_uncompressed := 0
+
 	for entry_name in entries:
 		if entry_name.ends_with("/") or is_ignorable_save_archive_entry(entry_name):
 			continue
@@ -311,6 +522,122 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 			return {"ok": false, "error": "解压总大小超过 256 MiB 上限"}
 		var leaf := entry_name.replace("\\", "/").get_file()
 		var leaf_lower := leaf.to_lower()
+
+		var thumb_slot := thumbnail_slot_from_name(leaf_lower)
+		if thumb_slot > 0:
+			if not is_valid_jpeg_bytes(data):
+				issues.append("忽略无效缩略图：%s" % leaf)
+				continue
+			thumbnail_entries.append(entry_name)
+			valid_names.append(leaf)
+			var thumb_target := "save%d.jpg" % thumb_slot
+			if seen_targets.has(thumb_target):
+				issues.append("压缩包内存在重复缩略图目标：%s" % thumb_target)
+			seen_targets[thumb_target] = true
+			if not save_dir.is_empty() and FileAccess.file_exists(save_dir.path_join(thumb_target)) and not conflicts.has(thumb_target):
+				conflicts.append(thumb_target)
+			continue
+
+		if leaf_lower == "hbox_localstorage.json":
+			var tmp_bundle := ProjectSettings.globalize_path("user://cache/inspect_hbox_%d.json" % Time.get_ticks_usec())
+			var bundle_probe: Dictionary = {}
+			if write_bytes_atomic(tmp_bundle, data):
+				bundle_probe = _probe_via_session(tmp_bundle, session_ctrl)
+				DirAccess.remove_absolute(tmp_bundle)
+			if not bundle_probe.is_empty():
+				if not bool(bundle_probe.get("ok", false)):
+					reader.close()
+					return {"ok": false, "error": "%s 校验失败：%s" % [leaf, str(bundle_probe.get("error", "无效 HBOX 存档包"))]}
+				has_hbox_bundle = true
+				for bs in _to_int_array(bundle_probe.get("bundle_slots", [])):
+					if not slots.has(bs):
+						slots.append(bs)
+				if bool(bundle_probe.get("is_system", false)):
+					system_entries.append(entry_name)
+				var bf := str(bundle_probe.get("format_id", "hbox.rmmv"))
+				if not detected_formats.has(bf):
+					detected_formats.append(bf)
+				if detected_format_label.is_empty():
+					detected_format_label = str(bundle_probe.get("format_label", _default_format_label(bf)))
+				_append_unique_strings(losses, _to_string_array(bundle_probe.get("losses", [])))
+				_append_unique_strings(issues, _to_string_array(bundle_probe.get("issues", [])))
+				if summary.is_empty():
+					summary = str(bundle_probe.get("summary", ""))
+			else:
+				var parsed_bundle: Variant = JSON.parse_string(data.get_string_from_utf8())
+				if not (parsed_bundle is Dictionary) or not _is_hbox_bundle_dict(parsed_bundle):
+					reader.close()
+					return {"ok": false, "error": "%s 不是有效的 HBOX localStorage 存档包" % leaf}
+				has_hbox_bundle = true
+				for bs in _hbox_bundle_slots(parsed_bundle):
+					if not slots.has(bs):
+						slots.append(bs)
+				if parsed_bundle.has("RPG Common"):
+					system_entries.append(entry_name)
+				if not detected_formats.has("hbox.rmmv"):
+					detected_formats.append("hbox.rmmv")
+			valid_names.append(leaf)
+			continue
+
+		if leaf_lower.ends_with(".rpgsave"):
+			if leaf_lower in ["global.rpgsave", "config.rpgsave"]:
+				if data.is_empty():
+					reader.close()
+					return {"ok": false, "error": "%s 为空文件" % leaf}
+				metadata_entries.append(entry_name)
+				valid_names.append(leaf)
+				if not detected_formats.has("hbox.rmmv"):
+					detected_formats.append("hbox.rmmv")
+				continue
+			var tmp_rpg := ProjectSettings.globalize_path("user://cache/inspect_%d.rpgsave" % Time.get_ticks_usec())
+			var rpg_probe: Dictionary = {}
+			if write_bytes_atomic(tmp_rpg, data):
+				rpg_probe = _probe_via_session(tmp_rpg, session_ctrl)
+				DirAccess.remove_absolute(tmp_rpg)
+			if not rpg_probe.is_empty():
+				if not bool(rpg_probe.get("ok", false)):
+					reader.close()
+					return {"ok": false, "error": "%s 校验失败：%s" % [leaf, str(rpg_probe.get("error", "无效 .rpgsave"))]}
+				var rf := str(rpg_probe.get("format_id", "hbox.rmmv"))
+				if not detected_formats.has(rf):
+					detected_formats.append(rf)
+				if detected_format_label.is_empty():
+					detected_format_label = str(rpg_probe.get("format_label", _default_format_label(rf)))
+				if detected_version == 0:
+					detected_version = int(rpg_probe.get("source_version", 0))
+				_append_unique_strings(losses, _to_string_array(rpg_probe.get("losses", [])))
+				_append_unique_strings(issues, _to_string_array(rpg_probe.get("issues", [])))
+				if summary.is_empty():
+					summary = str(rpg_probe.get("summary", ""))
+			elif data.is_empty() or not _is_pure_base64_or_text(data.slice(0, mini(64, data.size()))):
+				reader.close()
+				return {"ok": false, "error": "%s 不是有效的 RPG Maker MV 存档" % leaf}
+			else:
+				if not detected_formats.has("hbox.rmmv"):
+					detected_formats.append("hbox.rmmv")
+
+			if leaf_lower == "common.rpgsave":
+				system_entries.append(entry_name)
+				valid_names.append(leaf)
+				if not save_dir.is_empty() and FileAccess.file_exists(save_dir.path_join("System.json")) and not conflicts.has("System.json"):
+					conflicts.append("System.json")
+			else:
+				var r_slot := slot_from_entry_name(leaf_lower)
+				if r_slot <= 0:
+					reader.close()
+					return {"ok": false, "error": "不支持的 HBOX 存档槽位名：%s" % leaf}
+				slot_entries.append(entry_name)
+				if not slots.has(r_slot):
+					slots.append(r_slot)
+				valid_names.append(leaf)
+				var r_target := "save_%02d.json" % r_slot
+				if seen_targets.has(r_target):
+					issues.append("压缩包内存在重复槽位目标：%s" % r_target)
+				seen_targets[r_target] = true
+				if not save_dir.is_empty() and FileAccess.file_exists(save_dir.path_join(r_target)) and not conflicts.has(r_target):
+					conflicts.append(r_target)
+			continue
+
 		if leaf_lower.ends_with(".json"):
 			var json_text := data.get_string_from_utf8()
 			if session_ctrl != null and session_ctrl.has_method("ValidateSaveJson"):
@@ -321,33 +648,429 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 			elif not (JSON.parse_string(json_text) is Dictionary):
 				reader.close()
 				return {"ok": false, "error": "%s 不是有效 JSON" % leaf}
-		elif leaf_lower.ends_with(".sav"):
+			if not detected_formats.has("native.json"):
+				detected_formats.append("native.json")
+			if detected_format_label.is_empty():
+				detected_format_label = _default_format_label("native.json")
+			var sys_json_target := retail_system_target_name(leaf_lower)
+			var j_target := leaf
+			if not sys_json_target.is_empty():
+				system_entries.append(entry_name)
+				j_target = sys_json_target
+			elif leaf_lower == "quicksave.json":
+				has_quicksave = true
+			else:
+				var j_slot := slot_from_entry_name(leaf_lower)
+				if j_slot > 0:
+					slot_entries.append(entry_name)
+					if not slots.has(j_slot):
+						slots.append(j_slot)
+					j_target = "save_%02d.json" % j_slot
+			if seen_targets.has(j_target):
+				issues.append("压缩包内存在重复目标文件：%s" % j_target)
+			seen_targets[j_target] = true
+			valid_names.append(leaf)
+			if not save_dir.is_empty() and FileAccess.file_exists(save_dir.path_join(j_target)) and not conflicts.has(j_target):
+				conflicts.append(j_target)
+			continue
+
+		if leaf_lower.ends_with(".sav"):
 			if data.size() <= 0x14:
 				reader.close()
 				return {"ok": false, "error": "%s 体积过小，不是有效的原版存档" % leaf}
-			if session_ctrl != null and session_ctrl.has_method("ValidateRetailSave"):
-				var tmp_sav := ProjectSettings.globalize_path("user://cache/inspect_%d.sav" % Time.get_ticks_usec())
-				if write_bytes_atomic(tmp_sav, data):
+			var tmp_sav := ProjectSettings.globalize_path("user://cache/inspect_%d.sav" % Time.get_ticks_usec())
+			var sav_probe: Dictionary = {}
+			if write_bytes_atomic(tmp_sav, data):
+				sav_probe = _probe_via_session(tmp_sav, session_ctrl)
+				if sav_probe.is_empty() and session_ctrl != null and session_ctrl.has_method("ValidateRetailSave"):
 					var sav_err := str(session_ctrl.call("ValidateRetailSave", tmp_sav))
 					DirAccess.remove_absolute(tmp_sav)
 					if not sav_err.is_empty():
 						reader.close()
 						return {"ok": false, "error": "%s 校验失败：%s" % [leaf, sav_err]}
-		valid_names.append(leaf)
-		var conflict_target := leaf
-		var sys_target := retail_system_target_name(leaf_lower)
-		if not sys_target.is_empty():
-			conflict_target = sys_target
-		elif leaf_lower.ends_with(".sav"):
-			var sav_slot := retail_sav_slot_from_name(leaf_lower)
-			if sav_slot > 0:
-				conflict_target = "save_%02d.json" % sav_slot
-		if not save_dir.is_empty() and FileAccess.file_exists(save_dir.path_join(conflict_target)):
-			conflicts.append(conflict_target)
+				else:
+					DirAccess.remove_absolute(tmp_sav)
+			if not sav_probe.is_empty():
+				if not bool(sav_probe.get("ok", false)):
+					reader.close()
+					return {"ok": false, "error": "%s 校验失败：%s" % [leaf, str(sav_probe.get("error", "原版存档校验失败"))]}
+				var sf := str(sav_probe.get("format_id", "steam.wolf"))
+				if not detected_formats.has(sf):
+					detected_formats.append(sf)
+				if detected_format_label.is_empty():
+					detected_format_label = str(sav_probe.get("format_label", _default_format_label(sf)))
+				if detected_version == 0:
+					detected_version = int(sav_probe.get("source_version", 0))
+				_append_unique_strings(losses, _to_string_array(sav_probe.get("losses", [])))
+				_append_unique_strings(issues, _to_string_array(sav_probe.get("issues", [])))
+				if summary.is_empty():
+					summary = str(sav_probe.get("summary", ""))
+			else:
+				if not detected_formats.has("steam.wolf"):
+					detected_formats.append("steam.wolf")
+				if detected_format_label.is_empty():
+					detected_format_label = _default_format_label("steam.wolf")
+
+			var sys_sav_target := retail_system_target_name(leaf_lower)
+			var sav_target := leaf
+			if not sys_sav_target.is_empty():
+				system_entries.append(entry_name)
+				sav_target = sys_sav_target
+			else:
+				var sav_slot := retail_sav_slot_from_name(leaf_lower)
+				if sav_slot <= 0:
+					reader.close()
+					return {"ok": false, "error": "不支持的原版存档槽位名：%s" % leaf}
+				slot_entries.append(entry_name)
+				if not slots.has(sav_slot):
+					slots.append(sav_slot)
+				sav_target = "save_%02d.json" % sav_slot
+			if seen_targets.has(sav_target):
+				issues.append("压缩包内存在重复目标文件：%s" % sav_target)
+			seen_targets[sav_target] = true
+			valid_names.append(leaf)
+			if not save_dir.is_empty() and FileAccess.file_exists(save_dir.path_join(sav_target)) and not conflicts.has(sav_target):
+				conflicts.append(sav_target)
+
 	reader.close()
-	if valid_names.is_empty():
+	var has_any_save := not slot_entries.is_empty() or not system_entries.is_empty() or has_hbox_bundle or has_quicksave
+	if valid_names.is_empty() or not has_any_save:
 		return {"ok": false, "error": "压缩包内未找到有效存档文件"}
-	return {"ok": true, "error": "", "files": valid_names, "conflicts": conflicts}
+	slots.sort()
+	var format_id := "unknown"
+	if detected_formats.size() == 1:
+		format_id = detected_formats[0]
+		if detected_format_label.is_empty():
+			detected_format_label = _default_format_label(format_id)
+	elif detected_formats.size() > 1:
+		format_id = "mixed"
+		detected_format_label = _default_format_label("mixed")
+	return {
+		"ok": true,
+		"error": "",
+		"files": valid_names,
+		"conflicts": conflicts,
+		"slots": slots,
+		"slot_entries": slot_entries,
+		"system_entries": system_entries,
+		"thumbnail_entries": thumbnail_entries,
+		"metadata_entries": metadata_entries,
+		"has_hbox_bundle": has_hbox_bundle,
+		"has_quicksave": has_quicksave,
+		"format_id": format_id,
+		"format_label": detected_format_label,
+		"source_version": detected_version,
+		"losses": losses,
+		"issues": issues,
+		"summary": summary,
+	}
+
+
+static func inspect_import_file(path: String, session_ctrl: Object = null, save_dir: String = "", orig_name: String = "") -> Dictionary:
+	if path.is_empty() or not FileAccess.file_exists(path):
+		return {"ok": false, "error": "无法读取所选存档文件"}
+	var kind := detect_import_kind(path)
+	if kind == "zip":
+		var zip_info := inspect_save_zip(path, save_dir, session_ctrl)
+		if not bool(zip_info.get("ok", false)):
+			return {
+				"ok": false,
+				"error": str(zip_info.get("error", "ZIP 校验失败")),
+				"mode": "",
+				"source_kind": "zip",
+				"zip_info": zip_info,
+			}
+		var slot_entries: Array = zip_info.get("slot_entries", [])
+		var system_entries: Array = zip_info.get("system_entries", [])
+		var thumb_entries: Array = zip_info.get("thumbnail_entries", [])
+		var meta_entries: Array = zip_info.get("metadata_entries", [])
+		var has_hbox_bundle := bool(zip_info.get("has_hbox_bundle", false))
+		var has_quicksave := bool(zip_info.get("has_quicksave", false))
+		var slots: Array[int] = _to_int_array(zip_info.get("slots", []))
+		var mode := "batch"
+		var single_entry := ""
+		var single_thumb := ""
+		var suggested_slot := -1
+		if slot_entries.size() == 1 and system_entries.is_empty() and not has_hbox_bundle \
+				and not has_quicksave and meta_entries.is_empty() and thumb_entries.size() <= 1:
+			mode = "single"
+			single_entry = str(slot_entries[0])
+			if thumb_entries.size() == 1:
+				single_thumb = str(thumb_entries[0])
+			suggested_slot = slots[0] if not slots.is_empty() else slot_from_entry_name(single_entry)
+		elif slot_entries.is_empty() and system_entries.size() == 1 and not has_hbox_bundle \
+				and not has_quicksave and thumb_entries.is_empty():
+			mode = "system_only"
+			single_entry = str(system_entries[0])
+		return {
+			"ok": true,
+			"error": "",
+			"mode": mode,
+			"source_kind": "zip",
+			"format_id": str(zip_info.get("format_id", "unknown")),
+			"format_label": str(zip_info.get("format_label", _default_format_label("unknown"))),
+			"source_version": int(zip_info.get("source_version", 0)),
+			"slot_count": slots.size(),
+			"slots": slots,
+			"suggested_slot": suggested_slot,
+			"has_system": not system_entries.is_empty(),
+			"thumbnail_count": thumb_entries.size(),
+			"single_entry_name": single_entry,
+			"single_thumbnail_entry": single_thumb,
+			"summary": str(zip_info.get("summary", "")),
+			"losses": _to_string_array(zip_info.get("losses", [])),
+			"issues": _to_string_array(zip_info.get("issues", [])),
+			"zip_info": zip_info,
+		}
+
+	var leaf_for_hint := orig_name.get_file().to_lower() if not orig_name.is_empty() else path.get_file().to_lower()
+	var probe := _probe_via_session(path, session_ctrl)
+	if not probe.is_empty():
+		if not bool(probe.get("ok", false)):
+			return {
+				"ok": false,
+				"error": str(probe.get("error", "无法识别的存档文件格式")),
+				"mode": "",
+				"source_kind": "file",
+				"zip_info": {},
+			}
+		var fmt_id := str(probe.get("format_id", "unknown"))
+		var fmt_label := str(probe.get("format_label", _default_format_label(fmt_id)))
+		if fmt_label.is_empty():
+			fmt_label = _default_format_label(fmt_id)
+		var src_ver := int(probe.get("source_version", 0))
+		var is_sys := bool(probe.get("is_system", false)) or is_system_entry_name(leaf_for_hint)
+		var is_bundle := bool(probe.get("is_bundle", false))
+		var bundle_slots := _to_int_array(probe.get("bundle_slots", []))
+		var losses := _to_string_array(probe.get("losses", []))
+		var issues := _to_string_array(probe.get("issues", []))
+		var summary := str(probe.get("summary", ""))
+		if is_bundle:
+			return {
+				"ok": true,
+				"error": "",
+				"mode": "batch",
+				"source_kind": "hbox_bundle",
+				"format_id": fmt_id,
+				"format_label": fmt_label,
+				"source_version": src_ver,
+				"slot_count": bundle_slots.size(),
+				"slots": bundle_slots,
+				"suggested_slot": -1,
+				"has_system": is_sys,
+				"thumbnail_count": 0,
+				"single_entry_name": "",
+				"single_thumbnail_entry": "",
+				"summary": summary,
+				"losses": losses,
+				"issues": issues,
+				"zip_info": {},
+			}
+		if is_sys:
+			var empty_slots: Array[int] = []
+			return {
+				"ok": true,
+				"error": "",
+				"mode": "system_only",
+				"source_kind": "file",
+				"format_id": fmt_id,
+				"format_label": fmt_label,
+				"source_version": src_ver,
+				"slot_count": 0,
+				"slots": empty_slots,
+				"suggested_slot": -1,
+				"has_system": true,
+				"thumbnail_count": 0,
+				"single_entry_name": leaf_for_hint,
+				"single_thumbnail_entry": "",
+				"summary": summary,
+				"losses": losses,
+				"issues": issues,
+				"zip_info": {},
+			}
+		var sug := slot_from_entry_name(leaf_for_hint)
+		var single_slots: Array[int] = []
+		if sug > 0:
+			single_slots.append(sug)
+		return {
+			"ok": true,
+			"error": "",
+			"mode": "single",
+			"source_kind": "file",
+			"format_id": fmt_id,
+			"format_label": fmt_label,
+			"source_version": src_ver,
+			"slot_count": 1,
+			"slots": single_slots,
+			"suggested_slot": sug,
+			"has_system": false,
+			"thumbnail_count": 0,
+			"single_entry_name": leaf_for_hint,
+			"single_thumbnail_entry": "",
+			"summary": summary,
+			"losses": losses,
+			"issues": issues,
+			"zip_info": {},
+		}
+
+	# Fallback when session does not expose ProbeSaveFile.
+	if kind == "json":
+		var text := FileAccess.get_file_as_string(path)
+		var parsed: Variant = JSON.parse_string(text)
+		if not (parsed is Dictionary):
+			return {"ok": false, "error": "JSON 存档格式无效"}
+		if _is_hbox_bundle_dict(parsed):
+			var b_slots := _hbox_bundle_slots(parsed)
+			var empty_l: Array[String] = []
+			var empty_i: Array[String] = []
+			return {
+				"ok": true,
+				"error": "",
+				"mode": "batch",
+				"source_kind": "hbox_bundle",
+				"format_id": "hbox.rmmv",
+				"format_label": _default_format_label("hbox.rmmv"),
+				"source_version": 0,
+				"slot_count": b_slots.size(),
+				"slots": b_slots,
+				"suggested_slot": -1,
+				"has_system": parsed.has("RPG Common"),
+				"thumbnail_count": 0,
+				"single_entry_name": "",
+				"single_thumbnail_entry": "",
+				"summary": "",
+				"losses": empty_l,
+				"issues": empty_i,
+				"zip_info": {},
+			}
+		if session_ctrl != null and session_ctrl.has_method("ValidateSaveJson"):
+			var jerr := str(session_ctrl.call("ValidateSaveJson", text))
+			if not jerr.is_empty():
+				return {"ok": false, "error": "JSON 存档校验失败：" + jerr}
+		var is_sys_j := is_system_entry_name(leaf_for_hint)
+		var sug_j := slot_from_entry_name(leaf_for_hint)
+		var j_slots: Array[int] = []
+		if not is_sys_j and sug_j > 0:
+			j_slots.append(sug_j)
+		var empty_l2: Array[String] = []
+		var empty_i2: Array[String] = []
+		return {
+			"ok": true,
+			"error": "",
+			"mode": "system_only" if is_sys_j else "single",
+			"source_kind": "file",
+			"format_id": "native.json",
+			"format_label": _default_format_label("native.json"),
+			"source_version": int(parsed.get("schema_version", 1)),
+			"slot_count": 0 if is_sys_j else 1,
+			"slots": j_slots,
+			"suggested_slot": -1 if is_sys_j else sug_j,
+			"has_system": is_sys_j,
+			"thumbnail_count": 0,
+			"single_entry_name": leaf_for_hint,
+			"single_thumbnail_entry": "",
+			"summary": "",
+			"losses": empty_l2,
+			"issues": empty_i2,
+			"zip_info": {},
+		}
+
+	if kind == "sav":
+		if session_ctrl != null and session_ctrl.has_method("ValidateRetailSave"):
+			var serr := str(session_ctrl.call("ValidateRetailSave", path))
+			if not serr.is_empty():
+				return {"ok": false, "error": "原版 .sav 校验失败：" + serr}
+		var is_sys_s := is_system_entry_name(leaf_for_hint)
+		var sug_s := retail_sav_slot_from_name(leaf_for_hint)
+		var s_slots: Array[int] = []
+		if not is_sys_s and sug_s > 0:
+			s_slots.append(sug_s)
+		var empty_l3: Array[String] = []
+		var empty_i3: Array[String] = []
+		return {
+			"ok": true,
+			"error": "",
+			"mode": "system_only" if is_sys_s else "single",
+			"source_kind": "file",
+			"format_id": "steam.wolf",
+			"format_label": _default_format_label("steam.wolf"),
+			"source_version": 140,
+			"slot_count": 0 if is_sys_s else 1,
+			"slots": s_slots,
+			"suggested_slot": -1 if is_sys_s else sug_s,
+			"has_system": is_sys_s,
+			"thumbnail_count": 0,
+			"single_entry_name": leaf_for_hint,
+			"single_thumbnail_entry": "",
+			"summary": "",
+			"losses": empty_l3,
+			"issues": empty_i3,
+			"zip_info": {},
+		}
+
+	return {"ok": false, "error": "无法识别的存档文件格式"}
+
+
+static func _snapshot_save_dir(save_dir: String) -> Dictionary:
+	var snap_dir := ProjectSettings.globalize_path("user://cache/rollback_%d" % Time.get_ticks_usec())
+	DirAccess.make_dir_recursive_absolute(snap_dir)
+	var existing := save_transfer_files(save_dir)
+	var ok := true
+	for name in existing:
+		var raw := FileAccess.get_file_as_bytes(save_dir.path_join(name))
+		if not write_bytes_atomic(snap_dir.path_join(name), raw):
+			ok = false
+			break
+	return {"ok": ok, "dir": snap_dir, "files": existing}
+
+
+static func _rollback_save_dir(save_dir: String, snap: Dictionary) -> void:
+	var snap_dir := str(snap.get("dir", ""))
+	var orig_files: PackedStringArray = snap.get("files", PackedStringArray())
+	var current_files := save_transfer_files(save_dir)
+	for cur_name in current_files:
+		if not orig_files.has(cur_name):
+			DirAccess.remove_absolute(save_dir.path_join(cur_name))
+	for orig_name in orig_files:
+		var src := snap_dir.path_join(orig_name)
+		if FileAccess.file_exists(src):
+			var raw := FileAccess.get_file_as_bytes(src)
+			write_bytes_atomic(save_dir.path_join(orig_name), raw)
+	if not snap_dir.is_empty():
+		remove_dir_recursive(snap_dir)
+
+
+static func _session_matches_save_dir(session_ctrl: Object, save_dir: String) -> bool:
+	if session_ctrl == null:
+		return false
+	var sess_dir := str(session_ctrl.get("SaveDirectory"))
+	if sess_dir.is_empty():
+		return false
+	return sess_dir.replace("\\", "/").rstrip("/") == save_dir.replace("\\", "/").rstrip("/")
+
+
+static func _import_slot_file_via_session(tmp_path: String, slot_num: int, is_sav: bool, session_ctrl: Object) -> Dictionary:
+	if session_ctrl != null and session_ctrl.has_method("ImportSaveFileToSlot"):
+		var ok := bool(session_ctrl.call("ImportSaveFileToSlot", tmp_path, slot_num))
+		return {"ok": ok, "error": str(session_ctrl.get("LastError")), "notice": str(session_ctrl.get("LastImportNotice"))}
+	if is_sav and session_ctrl != null and session_ctrl.has_method("ImportRetailSaveToSlot"):
+		var ok_r := bool(session_ctrl.call("ImportRetailSaveToSlot", tmp_path, slot_num))
+		return {"ok": ok_r, "error": str(session_ctrl.get("LastError")), "notice": str(session_ctrl.get("LastImportNotice"))}
+	return {"ok": false, "error": "当前会话不支持该存档格式导入", "notice": ""}
+
+
+static func _import_system_file_via_session(tmp_path: String, orig_leaf_lower: String, target_name: String, session_ctrl: Object) -> Dictionary:
+	if session_ctrl != null and session_ctrl.has_method("ImportSystemSaveFile"):
+		var ok := bool(session_ctrl.call("ImportSystemSaveFile", tmp_path, target_name))
+		return {"ok": ok, "error": str(session_ctrl.get("LastError")), "notice": str(session_ctrl.get("LastImportNotice"))}
+	if orig_leaf_lower.ends_with(".sav"):
+		if target_name == "System.json" and session_ctrl != null and session_ctrl.has_method("ImportRetailSystemSave"):
+			var ok1 := bool(session_ctrl.call("ImportRetailSystemSave", tmp_path))
+			return {"ok": ok1, "error": str(session_ctrl.get("LastError")), "notice": str(session_ctrl.get("LastImportNotice"))}
+		if session_ctrl != null and session_ctrl.has_method("ImportRetailSystemSaveTo"):
+			var ok2 := bool(session_ctrl.call("ImportRetailSystemSaveTo", tmp_path, orig_leaf_lower))
+			return {"ok": ok2, "error": str(session_ctrl.get("LastError")), "notice": str(session_ctrl.get("LastImportNotice"))}
+	return {"ok": false, "error": "当前会话不支持系统档导入", "notice": ""}
 
 
 static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: String, session_ctrl: Object = null) -> Dictionary:
@@ -361,61 +1084,264 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 		if bool(bak_res.get("ok", false)):
 			backup_path = str(bak_res.get("path", ""))
 
+	var snap := _snapshot_save_dir(save_dir)
+	var snap_dir := str(snap.get("dir", ""))
+	var stage_dir := save_dir.path_join(".import_stage_%d" % Time.get_ticks_usec())
+	DirAccess.make_dir_recursive_absolute(stage_dir)
+
 	var reader := ZIPReader.new()
 	if reader.open(zip_path) != OK:
-		return {"ok": false, "error": "无法重开 ZIP 压缩包"}
-	# Import save slots & thumbnails first, then System.sav/system2.sav last so authoritative
-	# retail system variables (NG+ var550, clear unlocks) are never overwritten by slot syncs.
+		remove_dir_recursive(stage_dir)
+		remove_dir_recursive(snap_dir)
+		return {"ok": false, "error": "无法重开 ZIP 压缩包", "imported": 0, "backup_path": backup_path}
+
+	# Import regular slot saves and thumbnails first, then system saves last so authoritative
+	# system variables (NG+ var550, clear unlocks) are never overwritten by slot syncs.
 	var regular_entries: Array[String] = []
 	var system_entries: Array[String] = []
 	for entry_name in reader.get_files():
 		if entry_name.ends_with("/") or is_ignorable_save_archive_entry(entry_name) or not is_valid_save_archive_entry(entry_name):
 			continue
 		var leaf_lower := entry_name.replace("\\", "/").get_file().to_lower()
-		if not retail_system_target_name(leaf_lower).is_empty():
+		if is_system_entry_name(leaf_lower):
 			system_entries.append(entry_name)
 		else:
 			regular_entries.append(entry_name)
+
 	var ordered_entries: Array[String] = []
 	ordered_entries.append_array(regular_entries)
 	ordered_entries.append_array(system_entries)
+
 	var imported := 0
+	var issues: Array[String] = _to_string_array(check.get("issues", []))
+	var fail_error := ""
+
 	for entry_name in ordered_entries:
 		var data := reader.read_file(entry_name)
 		var leaf := entry_name.replace("\\", "/").get_file()
 		var leaf_lower := leaf.to_lower()
-		if leaf_lower.ends_with(".sav"):
-			var tmp_sav := ProjectSettings.globalize_path("user://cache/apply_%d_%d.sav" % [Time.get_ticks_usec(), imported])
-			if not write_bytes_atomic(tmp_sav, data):
-				reader.close()
-				return {"ok": false, "error": "暂存原版存档失败：%s" % leaf, "imported": imported, "backup_path": backup_path}
-			var sav_ok := false
-			var sav_err := "当前会话不支持原版 .sav 导入"
-			var sys_target := retail_system_target_name(leaf_lower)
-			if sys_target == "System.json":
-				if session_ctrl != null and session_ctrl.has_method("ImportRetailSystemSave"):
-					sav_ok = bool(session_ctrl.call("ImportRetailSystemSave", tmp_sav))
-					sav_err = str(session_ctrl.get("LastError"))
-			elif not sys_target.is_empty():
-				if session_ctrl != null and session_ctrl.has_method("ImportRetailSystemSaveTo"):
-					sav_ok = bool(session_ctrl.call("ImportRetailSystemSaveTo", tmp_sav, leaf_lower))
-					sav_err = str(session_ctrl.get("LastError"))
-			else:
-				var slot_num := retail_sav_slot_from_name(leaf_lower)
-				if slot_num > 0 and session_ctrl != null and session_ctrl.has_method("ImportRetailSaveToSlot"):
-					sav_ok = bool(session_ctrl.call("ImportRetailSaveToSlot", tmp_sav, slot_num))
-					sav_err = str(session_ctrl.get("LastError"))
-			DirAccess.remove_absolute(tmp_sav)
-			if not sav_ok:
-				reader.close()
-				return {"ok": false, "error": "导入原版存档 %s 失败：%s" % [leaf, sav_err], "imported": imported, "backup_path": backup_path}
+
+		var thumb_slot := thumbnail_slot_from_name(leaf_lower)
+		if thumb_slot > 0:
+			if not is_valid_jpeg_bytes(data):
+				issues.append("跳过无效缩略图：%s" % leaf)
+				continue
+			var thumb_name := "save%d.jpg" % thumb_slot
+			var staged_thumb := stage_dir.path_join(thumb_name)
+			if not write_bytes_atomic(staged_thumb, data) or not write_bytes_atomic(save_dir.path_join(thumb_name), data):
+				fail_error = "写入缩略图失败：%s" % thumb_name
+				break
 			imported += 1
 			continue
-		var sys_target := retail_system_target_name(leaf_lower)
-		var target_leaf := sys_target if not sys_target.is_empty() else leaf
-		if not write_bytes_atomic(save_dir.path_join(target_leaf), data):
-			reader.close()
-			return {"ok": false, "error": "写入存档文件失败：%s" % target_leaf, "imported": imported, "backup_path": backup_path}
+
+		if leaf_lower in ["global.rpgsave", "config.rpgsave"]:
+			continue
+
+		if leaf_lower == "hbox_localstorage.json":
+			var tmp_bundle := stage_dir.path_join("bundle_%d.json" % imported)
+			if not write_bytes_atomic(tmp_bundle, data):
+				fail_error = "暂存 HBOX 存档包失败：%s" % leaf
+				break
+			if session_ctrl == null or not session_ctrl.has_method("ImportHboxBundleToSaveDir"):
+				fail_error = "当前会话不支持 HBOX 存档包导入"
+				break
+			var b_cnt := int(session_ctrl.call("ImportHboxBundleToSaveDir", tmp_bundle))
+			if b_cnt < 0:
+				var b_err := str(session_ctrl.get("LastError"))
+				fail_error = "导入 HBOX 存档包失败：%s" % (b_err if not b_err.is_empty() else leaf)
+				break
+			imported += b_cnt
+			continue
+
+		if leaf_lower.ends_with(".sav") or leaf_lower.ends_with(".rpgsave"):
+			var ext := "sav" if leaf_lower.ends_with(".sav") else "rpgsave"
+			var tmp_file := stage_dir.path_join("apply_%d.%s" % [imported, ext])
+			if not write_bytes_atomic(tmp_file, data):
+				fail_error = "暂存存档失败：%s" % leaf
+				break
+			var res: Dictionary
+			if is_system_entry_name(leaf_lower):
+				var sys_target := retail_system_target_name(leaf_lower)
+				if sys_target.is_empty():
+					sys_target = "System.json"
+				res = _import_system_file_via_session(tmp_file, leaf_lower, sys_target, session_ctrl)
+			else:
+				var slot_num := slot_from_entry_name(leaf_lower)
+				if slot_num <= 0:
+					res = {"ok": false, "error": "非法存档槽位号：%s" % leaf}
+				else:
+					res = _import_slot_file_via_session(tmp_file, slot_num, ext == "sav", session_ctrl)
+			DirAccess.remove_absolute(tmp_file)
+			if not bool(res.get("ok", false)):
+				fail_error = "导入存档 %s 失败：%s" % [leaf, str(res.get("error", "未知错误"))]
+				break
+			imported += 1
+			continue
+
+		var sys_json := retail_system_target_name(leaf_lower)
+		var target_leaf := sys_json if not sys_json.is_empty() else leaf
+		var staged_json := stage_dir.path_join(target_leaf)
+		if not write_bytes_atomic(staged_json, data) or not write_bytes_atomic(save_dir.path_join(target_leaf), data):
+			fail_error = "写入存档文件失败：%s" % target_leaf
+			break
 		imported += 1
+
 	reader.close()
-	return {"ok": true, "error": "", "imported": imported, "backup_path": backup_path}
+	remove_dir_recursive(stage_dir)
+
+	if not fail_error.is_empty():
+		_rollback_save_dir(save_dir, snap)
+		return {
+			"ok": false,
+			"error": fail_error,
+			"imported": 0,
+			"backup_path": backup_path,
+			"rolled_back": true,
+			"issues": issues,
+		}
+
+	remove_dir_recursive(snap_dir)
+	return {
+		"ok": true,
+		"error": "",
+		"imported": imported,
+		"backup_path": backup_path,
+		"rolled_back": false,
+		"issues": issues,
+	}
+
+
+static func apply_single_import_to_slot(inspect_info: Dictionary, path: String, target_slot: int, save_dir: String, session_ctrl: Object = null) -> Dictionary:
+	if target_slot < 1 or target_slot > 99:
+		return {"ok": false, "error": "目标栏位必须在 1..99 之间", "imported": 0}
+	var snap := _snapshot_save_dir(save_dir)
+	var snap_dir := str(snap.get("dir", ""))
+	var source_kind := str(inspect_info.get("source_kind", "file"))
+	var issues: Array[String] = []
+	var notice := ""
+	var thumb_imported := false
+	var target_json := "save_%02d.json" % target_slot
+
+	if source_kind == "zip":
+		var entry_name := str(inspect_info.get("single_entry_name", ""))
+		var thumb_entry := str(inspect_info.get("single_thumbnail_entry", ""))
+		if entry_name.is_empty():
+			remove_dir_recursive(snap_dir)
+			return {"ok": false, "error": "压缩包缺少单存档条目", "imported": 0}
+		var reader := ZIPReader.new()
+		if reader.open(path) != OK:
+			remove_dir_recursive(snap_dir)
+			return {"ok": false, "error": "无法打开压缩包", "imported": 0}
+		var save_bytes := reader.read_file(entry_name)
+		var thumb_bytes := reader.read_file(thumb_entry) if not thumb_entry.is_empty() else PackedByteArray()
+		reader.close()
+
+		var leaf_lower := entry_name.replace("\\", "/").get_file().to_lower()
+		var ok := false
+		var err := ""
+		if leaf_lower.ends_with(".json"):
+			if _session_matches_save_dir(session_ctrl, save_dir) and session_ctrl.has_method("ImportSaveFileToSlot"):
+				var tmp_j := ProjectSettings.globalize_path("user://cache/single_%d.json" % Time.get_ticks_usec())
+				if write_bytes_atomic(tmp_j, save_bytes):
+					var jres := _import_slot_file_via_session(tmp_j, target_slot, false, session_ctrl)
+					DirAccess.remove_absolute(tmp_j)
+					ok = bool(jres.get("ok", false))
+					err = str(jres.get("error", ""))
+					notice = str(jres.get("notice", ""))
+				else:
+					err = "暂存 JSON 存档失败"
+			else:
+				ok = not save_bytes.is_empty() and write_bytes_atomic(save_dir.path_join(target_json), save_bytes)
+				if not ok:
+					err = "写入 JSON 存档失败"
+		else:
+			var ext := leaf_lower.get_extension()
+			if ext.is_empty():
+				ext = "bin"
+			var tmp_s := ProjectSettings.globalize_path("user://cache/single_%d.%s" % [Time.get_ticks_usec(), ext])
+			if write_bytes_atomic(tmp_s, save_bytes):
+				var sres := _import_slot_file_via_session(tmp_s, target_slot, ext == "sav", session_ctrl)
+				DirAccess.remove_absolute(tmp_s)
+				ok = bool(sres.get("ok", false))
+				err = str(sres.get("error", ""))
+				notice = str(sres.get("notice", ""))
+			else:
+				err = "暂存存档文件失败"
+		if not ok:
+			_rollback_save_dir(save_dir, snap)
+			return {"ok": false, "error": err if not err.is_empty() else "单存档导入失败", "imported": 0}
+		if not thumb_bytes.is_empty():
+			if is_valid_jpeg_bytes(thumb_bytes):
+				var thumb_target := save_dir.path_join("save%d.jpg" % target_slot)
+				if write_bytes_atomic(thumb_target, thumb_bytes):
+					thumb_imported = true
+				else:
+					issues.append("缩略图写入失败，已保留存档本体")
+			else:
+				issues.append("包内缩略图不是有效 JPEG，已跳过")
+		remove_dir_recursive(snap_dir)
+		return {
+			"ok": true,
+			"error": "",
+			"imported": 1,
+			"slot": target_slot,
+			"thumbnail_imported": thumb_imported,
+			"notice": notice,
+			"issues": issues,
+		}
+
+	var fmt_id := str(inspect_info.get("format_id", ""))
+	var is_json := fmt_id == "native.json" or detect_import_kind(path) == "json"
+	var ok_file := false
+	var err_file := ""
+	if is_json and not (_session_matches_save_dir(session_ctrl, save_dir) and session_ctrl.has_method("ImportSaveFileToSlot")):
+		var raw_bytes := FileAccess.get_file_as_bytes(path)
+		ok_file = not raw_bytes.is_empty() and write_bytes_atomic(save_dir.path_join(target_json), raw_bytes)
+		if not ok_file:
+			err_file = "写入 JSON 存档失败"
+	else:
+		var is_sav := fmt_id == "steam.wolf" or fmt_id == "dlsite.wolf" or path.to_lower().ends_with(".sav")
+		var fres := _import_slot_file_via_session(path, target_slot, is_sav, session_ctrl)
+		ok_file = bool(fres.get("ok", false))
+		err_file = str(fres.get("error", ""))
+		notice = str(fres.get("notice", ""))
+
+	if not ok_file:
+		_rollback_save_dir(save_dir, snap)
+		return {"ok": false, "error": err_file if not err_file.is_empty() else "导入存档失败", "imported": 0}
+	remove_dir_recursive(snap_dir)
+	return {
+		"ok": true,
+		"error": "",
+		"imported": 1,
+		"slot": target_slot,
+		"thumbnail_imported": false,
+		"notice": notice,
+		"issues": issues,
+	}
+
+
+static func apply_system_import(path: String, orig_leaf: String, save_dir: String, session_ctrl: Object = null, inspect_info: Dictionary = {}) -> Dictionary:
+	var source_kind := str(inspect_info.get("source_kind", "file"))
+	if source_kind == "zip":
+		return apply_save_zip(path, save_dir, ProjectSettings.globalize_path("user://cache/backup"), session_ctrl)
+	var leaf_lower := orig_leaf.get_file().to_lower() if not orig_leaf.is_empty() else path.get_file().to_lower()
+	var sys_target := retail_system_target_name(leaf_lower)
+	if sys_target.is_empty():
+		sys_target = "System.json"
+	var fmt_id := str(inspect_info.get("format_id", ""))
+	if fmt_id == "native.json" or detect_import_kind(path) == "json":
+		if _session_matches_save_dir(session_ctrl, save_dir) and session_ctrl.has_method("ImportSystemSaveFile"):
+			var sres := _import_system_file_via_session(path, leaf_lower, sys_target, session_ctrl)
+			return {"ok": bool(sres.get("ok", false)), "error": str(sres.get("error", "")), "imported": 1 if bool(sres.get("ok", false)) else 0, "target": sys_target, "notice": str(sres.get("notice", ""))}
+		var raw := FileAccess.get_file_as_bytes(path)
+		var ok := not raw.is_empty() and write_bytes_atomic(save_dir.path_join(sys_target), raw)
+		return {"ok": ok, "error": "" if ok else "写入系统档失败", "imported": 1 if ok else 0, "target": sys_target, "notice": ""}
+	var res := _import_system_file_via_session(path, leaf_lower, sys_target, session_ctrl)
+	return {
+		"ok": bool(res.get("ok", false)),
+		"error": str(res.get("error", "")),
+		"imported": 1 if bool(res.get("ok", false)) else 0,
+		"target": sys_target,
+		"notice": str(res.get("notice", "")),
+	}

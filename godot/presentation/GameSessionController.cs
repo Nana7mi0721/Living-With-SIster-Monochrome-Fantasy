@@ -253,6 +253,77 @@ public partial class GameSessionController : Node
         LastError = ok ? "" : error;
         return ok ? count : -1;
     }
+
+    /// <summary>Probe any supported save file by content and return a JSON probe report.</summary>
+    public string ProbeSaveFile(string path) => GameSession.ProbeSaveFile(path);
+
+    /// <summary>Content-first auto-detect import into save_NN.json without altering the live session.</summary>
+    public bool ImportSaveFileToSlot(string path, int slot)
+    {
+        if (_session == null)
+        {
+            LastError = "session not initialized";
+            return false;
+        }
+        bool ok = _session.ImportSaveFileToSlot(path, slot, out string error);
+        LastError = ok ? "" : error;
+        return ok;
+    }
+
+    /// <summary>Content-first auto-detect system save import (Steam/DLsite WOLF, Native JSON, or HBOX RPG Common).</summary>
+    public bool ImportSystemSaveFile(string path, string targetFileName = "System.json")
+    {
+        if (_session == null)
+        {
+            LastError = "session not initialized";
+            return false;
+        }
+        bool ok = _session.ImportSystemSaveFile(path, targetFileName, out string error);
+        LastError = ok ? "" : error;
+        return ok;
+    }
+
+    /// <summary>Import a multi-slot HBOX localStorage JSON dump into the save directory; returns imported count or -1 on error.</summary>
+    public int ImportHboxBundleToSaveDir(string path)
+    {
+        if (_session == null)
+        {
+            LastError = "session not initialized";
+            return -1;
+        }
+        bool ok = _session.ImportHboxBundleToSaveDir(path, out int count, out string error);
+        LastError = ok ? "" : error;
+        return ok ? count : -1;
+    }
+
+    /// <summary>Export one 1-based slot to a target format (steam.wolf, dlsite.wolf, hbox.rmmv, native.json).</summary>
+    public bool ExportSlotToFormat(int slot, string formatId, string destPath)
+    {
+        if (_session == null)
+        {
+            LastError = "session not initialized";
+            return false;
+        }
+        bool ok = _session.ExportSlotToFormat(slot, formatId, destPath, out string error);
+        LastError = ok ? "" : error;
+        return ok;
+    }
+
+    /// <summary>Export all existing slots into destDir in a target format; returns file count or -1 on error.</summary>
+    public int ExportAllToFormatDir(string formatId, string destDir, bool includeThumbnails = true)
+    {
+        if (_session == null)
+        {
+            LastError = "session not initialized";
+            return -1;
+        }
+        bool ok = _session.ExportAllToFormatDir(formatId, destDir, includeThumbnails, out int count, out string error);
+        LastError = ok ? "" : error;
+        return ok ? count : -1;
+    }
+
+    /// <summary>Return a JSON array summarizing all existing save_01..99.json slots.</summary>
+    public string GetExistingSlotsJson() => _session?.GetExistingSlotsJson() ?? "[]";
     public void MoveLeader(int dx, int dy, int facing) => _session?.MoveLeader(dx, dy, facing);
     public void PressActionKey() => _session?.PressActionKey();
     public void PickChoice(int index) => _session?.PickChoice(index);

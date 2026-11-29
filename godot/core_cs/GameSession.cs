@@ -1101,6 +1101,36 @@ public sealed class GameSession
     public bool ExportAllToRetailSavDir(string destDir, bool includeThumbnails, out int exportedCount, out string error) =>
         _retailTransfer.ExportAllToRetailSavDir(destDir, includeThumbnails, out exportedCount, out error);
 
+    /// <summary>Probe a save file by content and return a JSON-serialized <see cref="SaveProbeOutputDto"/>.</summary>
+    public static string ProbeSaveFile(string path) => RetailSaveTransfer.ProbeSaveFileJson(path);
+
+    /// <summary>Auto-detect format by content and import a save file into <c>save_NN.json</c> without altering the live session.</summary>
+    public bool ImportSaveFileToSlot(string path, int slot, out string error)
+    {
+        bool ok = _retailTransfer.ImportSaveFileToSlot(path, slot, out SaveAuditReport? audit, out error);
+        if (ok && audit != null) LastSaveAudit = audit;
+        return ok;
+    }
+
+    /// <summary>Auto-detect format by content and import a system save (Steam/DLsite WOLF, Native JSON, or HBOX RPG Common).</summary>
+    public bool ImportSystemSaveFile(string path, string targetFileName, out string error) =>
+        _retailTransfer.ImportSystemSaveFile(path, targetFileName, out error);
+
+    /// <summary>Import a multi-slot HBOX localStorage JSON dump into the save directory.</summary>
+    public bool ImportHboxBundleToSaveDir(string path, out int importedCount, out string error) =>
+        _retailTransfer.ImportHboxBundleToSaveDir(path, out importedCount, out error);
+
+    /// <summary>Export one 1-based JSON slot to any supported format (<c>steam.wolf</c>, <c>dlsite.wolf</c>, <c>hbox.rmmv</c>, <c>native.json</c>).</summary>
+    public bool ExportSlotToFormat(int slot, string formatId, string destPath, out string error) =>
+        _retailTransfer.ExportSlotToFormat(slot, formatId, destPath, out error);
+
+    /// <summary>Export all existing slots into a directory in the requested format.</summary>
+    public bool ExportAllToFormatDir(string formatId, string destDir, bool includeThumbnails, out int exportedCount, out string error) =>
+        _retailTransfer.ExportAllToFormatDir(formatId, destDir, includeThumbnails, out exportedCount, out error);
+
+    /// <summary>Return a JSON array of existing <c>save_01..99.json</c> slot summaries.</summary>
+    public string GetExistingSlotsJson() => _retailTransfer.GetExistingSlotsJson();
+
     /// <summary>
     /// Load a retail <c>.sav</c> into a live bedroom session. The save's 800 normal variables,
     /// common-event self banks (Part3), picture layer (Part5) and 250 DB overlay cells are

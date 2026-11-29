@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
+using System.Text.Json;
 using Godot;
 using Lwsmf.Core;
 using Lwsmf.Presentation;
@@ -63,6 +65,18 @@ public partial class SaveImportTest : Node
         if (!TryRetailExportRoundtrip(rootDir, saveDir))
         {
             GetTree().Quit(7);
+            return;
+        }
+
+        if (!TryMultiVersionWolfTests(rootDir))
+        {
+            GetTree().Quit(8);
+            return;
+        }
+
+        if (!TryHboxRmmvTests(rootDir))
+        {
+            GetTree().Quit(9);
             return;
         }
 
@@ -1166,6 +1180,648 @@ public partial class SaveImportTest : Node
         }
 
         GD.Print("RETAIL_EXPORT_ROUNDTRIP_OK");
+        return true;
+    }
+
+    /// <summary>W1..W10: Steam 140 / 0x8D / DLsite 142 trailers, 2376-word bitmap, trailing-byte rejection, cross-conversion.</summary>
+    private bool TryMultiVersionWolfTests(string rootDir)
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"lwsmf_wolf_mv_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string dataPath = Path.GetFullPath(Path.Combine(rootDir, "..", "game_data", "programs.json"));
+        var controllerUi = new Godot.Control();
+        AddChild(controllerUi);
+        var controllerVm = new VmController { Name = "WolfMvCtrlVm" };
+        AddChild(controllerVm);
+        controllerVm.LoadPrograms(dataPath);
+        var controller = new GameSessionController();
+        AddChild(controller);
+
+        try
+        {
+            // W1: Steam 140 (0x008C) default title, no trailer, 800 vars + 26 strings + 13 sys vars.
+            var baseState = new SaveState
+            {
+                PlayFrames = 54321,
+                MapId = 1005,
+                MapFile = "SampleMapA.mps",
+                Vars = new List<int>(new int[800]),
+                StrVars = new List<string>(26),
+                SysVars = [1, 2, 3, 512, 240, 5, 6, 7, 8, 9, 10, 11, 12],
+                Audio =
+                [
+                    new SavedAudio { Channel = 0, File = "BGM/home.ogg", Volume = 75, Loop = true, Tempo = 100 },
+                    new SavedAudio { Channel = 1, File = "BGM/wind.ogg", Volume = 45, Loop = true, Tempo = 100 }
+                ]
+            };
+            for (int i = 0; i < 26; i++) baseState.StrVars.Add($"str_{i:D2}");
+            baseState.Vars[4] = 18;
+            baseState.Vars[5] = 30;
+            baseState.Vars[7] = 3145;
+            baseState.Vars[160] = 12;
+
+            byte[] steam140 = LegacySaveExporter.ExportSaveState(baseState, null, "", LegacySaveExporter.SteamFileVersion);
+            var parsed140 = LegacySaveImporter.ImportBytes(steam140, 1, rejectBadChecksum: true, "SaveData01.sav");
+            if (parsed140.FileVersion != LegacySaveExporter.SteamFileVersion
+                || parsed140.Recovered.Part2Trailer != null
+                || parsed140.Recovered.SaveName != LegacySaveExporter.DefaultSteamTitle
+                || parsed140.Recovered.Part1BitmapWords.Length != 192
+                || parsed140.Recovered.Variables.Count != 800
+                || parsed140.Recovered.StringVars.Count != 26
+                || parsed140.Recovered.SysVars.Length != 13
+                || parsed140.Recovered.Variables["7"] != 3145
+                || parsed140.Recovered.Variables["160"] != 12)
+            {
+                GD.PrintErr("WOLF_MV_FAILED: W1 Steam 140 roundtrip mismatch");
+                return false;
+            }
+            var (probeAdapter140, probeRes140) = SaveFormatRegistry.Probe(steam140, new SaveProbeContext { FileName = "SaveData01.sav" });
+            if (probeAdapter140?.FormatId != SaveFormatIds.SteamWolf || probeRes140.SourceVersion != 0x008C)
+            {
+                GD.PrintErr($"WOLF_MV_FAILED: W1 probe mismatch format={probeAdapter140?.FormatId} ver={probeRes140.SourceVersion}");
+                return false;
+            }
+
+            // W2: DLsite 142 (0x008E) synthetic 276 B trailer with non-all-1 custom bytes preserved verbatim.
+            byte[] custom276 = new byte[LegacySaveExporter.TrailerLen142];
+            for (int i = 0; i < custom276.Length; i++) custom276[i] = (byte)((i * 37 + 13) & 0xFF);
+            var state142 = new SaveState
+            {
+                PlayFrames = 4800,
+                MapId = 1005,
+                MapFile = "SampleMapA.mps",
+                Vars = new List<int>(baseState.Vars),
+                StrVars = new List<string>(baseState.StrVars),
+                SysVars = new List<int>(baseState.SysVars),
+                Part2TrailerBase64 = Convert.ToBase64String(custom276)
+            };
+            byte[] dlsite142 = LegacySaveExporter.ExportSaveState(state142, null, "", LegacySaveExporter.DlsiteFileVersion);
+            var parsed142 = LegacySaveImporter.ImportBytes(dlsite142, 2, rejectBadChecksum: true, "SaveData02.sav");
+            if (parsed142.FileVersion != LegacySaveExporter.DlsiteFileVersion
+                || parsed142.Recovered.SaveName != LegacySaveExporter.DefaultDlsiteTitle
+                || parsed142.Recovered.Part2Trailer == null
+                || parsed142.Recovered.Part2Trailer.Length != 276
+                || !parsed142.Recovered.Part2Trailer.AsSpan().SequenceEqual(custom276)
+                || parsed142.Recovered.Variables["7"] != 3145)
+            {
+                GD.PrintErr("WOLF_MV_FAILED: W2 DLsite 142 custom 276B trailer mismatch");
+                return false;
+            }
+            var (probeAdapter142, probeRes142) = SaveFormatRegistry.Probe(dlsite142, new SaveProbeContext { FileName = "SaveData02.sav" });
+            if (probeAdapter142?.FormatId != SaveFormatIds.DlsiteWolf || probeRes142.SourceVersion != 0x008E)
+            {
+                GD.PrintErr($"WOLF_MV_FAILED: W2 probe mismatch format={probeAdapter142?.FormatId} ver={probeRes142.SourceVersion}");
+                return false;
+            }
+
+            // W3: 0x008D synthetic 272 B trailer (no m_var123, clean 0x19 EOF).
+            byte[] custom272 = new byte[LegacySaveExporter.TrailerLen141];
+            for (int i = 0; i < custom272.Length; i++) custom272[i] = (byte)((i * 53 + 7) & 0xFF);
+            var state141 = new SaveState
+            {
+                PlayFrames = 1200,
+                MapId = 1005,
+                MapFile = "SampleMapA.mps",
+                Vars = new List<int>(baseState.Vars),
+                Part2TrailerBase64 = Convert.ToBase64String(custom272)
+            };
+            byte[] wolf141 = LegacySaveExporter.ExportSaveState(state141, null, "", LegacySaveExporter.Dlsite141FileVersion);
+            var parsed141 = LegacySaveImporter.ImportBytes(wolf141, 3, rejectBadChecksum: true, "SaveData03.sav");
+            if (parsed141.FileVersion != LegacySaveExporter.Dlsite141FileVersion
+                || parsed141.Recovered.Part2Trailer == null
+                || parsed141.Recovered.Part2Trailer.Length != 272
+                || !parsed141.Recovered.Part2Trailer.AsSpan().SequenceEqual(custom272))
+            {
+                GD.PrintErr("WOLF_MV_FAILED: W3 0x8D 272B trailer mismatch");
+                return false;
+            }
+            var (probeAdapter141, probeRes141) = SaveFormatRegistry.Probe(wolf141, new SaveProbeContext { FileName = "SaveData03.sav" });
+            if (probeAdapter141?.FormatId != SaveFormatIds.DlsiteWolf || probeRes141.SourceVersion != 0x008D)
+            {
+                GD.PrintErr($"WOLF_MV_FAILED: W3 probe mismatch format={probeAdapter141?.FormatId} ver={probeRes141.SourceVersion}");
+                return false;
+            }
+
+            // W4/W5/W6: 2,376-word Part1BitmapWords on Steam 0x8C (NO trailer!) and DLsite 0x8E system.sav.
+            uint[] words2376 = new uint[2376];
+            words2376[0] = 15u;
+            words2376[191] = 768u;
+            words2376[2375] = 0x1234_5678u;
+            var steamBigBitmap = new SaveState
+            {
+                PlayFrames = 9000,
+                MapId = 1005,
+                MapFile = "SampleMapA.mps",
+                Vars = new List<int>(baseState.Vars),
+                Part1BitmapWords = words2376,
+                Part2TrailerBase64 = Convert.ToBase64String(custom276) // Must be ignored for 0x8C!
+            };
+            byte[] steam2376Bytes = LegacySaveExporter.ExportSaveState(steamBigBitmap, null, "", LegacySaveExporter.SteamFileVersion);
+            var parsedSteam2376 = LegacySaveImporter.ImportBytes(steam2376Bytes, 15, rejectBadChecksum: true, "SaveData15.sav");
+            if (parsedSteam2376.FileVersion != 0x008C
+                || parsedSteam2376.Recovered.Part2Trailer != null
+                || parsedSteam2376.Recovered.Part1BitmapWords.Length != 2376
+                || parsedSteam2376.Recovered.Part1BitmapWords[0] != 15u
+                || parsedSteam2376.Recovered.Part1BitmapWords[191] != 768u
+                || parsedSteam2376.Recovered.Part1BitmapWords[2375] != 0x1234_5678u)
+            {
+                GD.PrintErr("WOLF_MV_FAILED: W6 Steam 0x8C 2376-word bitmap wrote trailer or corrupted words");
+                return false;
+            }
+
+            byte[] dlsiteSysBytes = LegacySaveExporter.ExportSystemState(steamBigBitmap, "", LegacySaveExporter.DlsiteFileVersion);
+            var parsedDlsiteSys = LegacySaveImporter.ImportBytes(dlsiteSysBytes, 0, rejectBadChecksum: true, "system.sav");
+            if (parsedDlsiteSys.FileVersion != 0x008E
+                || parsedDlsiteSys.Recovered.Part2Trailer is not { Length: 276 }
+                || !parsedDlsiteSys.Recovered.Part2Trailer.AsSpan().SequenceEqual(custom276)
+                || parsedDlsiteSys.Recovered.Part1BitmapWords.Length != 2376
+                || parsedDlsiteSys.Recovered.PictureStates.Count != 0)
+            {
+                GD.PrintErr("WOLF_MV_FAILED: W5 DLsite 0x8E system.sav mismatch");
+                return false;
+            }
+
+            // W9: Trailing garbage bytes after final 0x19 must be strictly rejected even with valid recomputed checksum.
+            byte[] decrypted140 = LegacySaveImporter.Decrypt(steam140);
+            byte[] withTrailing = new byte[decrypted140.Length + 2];
+            Buffer.BlockCopy(decrypted140, 0, withTrailing, 0, decrypted140.Length);
+            withTrailing[^2] = 0xAA;
+            withTrailing[^1] = 0x19;
+            byte trailingSum = 0;
+            for (int i = 0x14; i < withTrailing.Length; i++) trailingSum = unchecked((byte)(trailingSum + withTrailing[i]));
+            withTrailing[2] = trailingSum;
+            byte[] encTrailing = LegacySaveImporter.Decrypt(withTrailing);
+            bool trailingThrew = false;
+            try { _ = LegacySaveImporter.ImportBytes(encTrailing, 1, rejectBadChecksum: true); }
+            catch (InvalidDataException) { trailingThrew = true; }
+            if (!trailingThrew)
+            {
+                GD.PrintErr("WOLF_MV_FAILED: W9 trailing bytes after final 0x19 were not rejected");
+                return false;
+            }
+
+            // W7/W8/W10: Case-insensitive System.sav/system.sav/SYSTEM.SAV, slot 0/99/100 bounds, and 140 <-> 142 conversion via controller.
+            string saveDir = Path.Combine(tempDir, "saves");
+            Directory.CreateDirectory(saveDir);
+            controller.Setup(controllerVm, controllerUi, Path.Combine(saveDir, "save_01.json"));
+
+            foreach (string sysName in new[] { "System.sav", "system.sav", "SYSTEM.SAV" })
+            {
+                string sysFile = Path.Combine(tempDir, sysName);
+                File.WriteAllBytes(sysFile, dlsiteSysBytes);
+                if (!controller.ImportSystemSaveFile(sysFile, "System.json") || controller.LastError.Length != 0)
+                {
+                    GD.PrintErr($"WOLF_MV_FAILED: W7 ImportSystemSaveFile failed for {sysName}: {controller.LastError}");
+                    return false;
+                }
+            }
+
+            string dlsiteSlotFile = Path.Combine(tempDir, "SaveData02_142.sav");
+            File.WriteAllBytes(dlsiteSlotFile, LegacySaveExporter.ExportSaveState(steamBigBitmap, null, "", LegacySaveExporter.DlsiteFileVersion));
+            if (controller.ImportSaveFileToSlot(dlsiteSlotFile, 0) || controller.ImportSaveFileToSlot(dlsiteSlotFile, 100))
+            {
+                GD.PrintErr("WOLF_MV_FAILED: W8 slot 0 or 100 must be rejected");
+                return false;
+            }
+            if (!controller.ImportSaveFileToSlot(dlsiteSlotFile, 99) || controller.LastError.Length != 0)
+            {
+                GD.PrintErr($"WOLF_MV_FAILED: W8 slot 99 import failed: {controller.LastError}");
+                return false;
+            }
+
+            // W10: 142 -> 140 drops 276 B trailer while preserving 2,376 bitmap words; 140 -> 142 writes 276 B default trailer.
+            string converted140Path = Path.Combine(tempDir, "converted_140.sav");
+            if (!controller.ExportSlotToFormat(99, SaveFormatIds.SteamWolf, converted140Path))
+            {
+                GD.PrintErr($"WOLF_MV_FAILED: W10 142->140 export failed: {controller.LastError}");
+                return false;
+            }
+            var parsedConv140 = LegacySaveImporter.ImportFile(converted140Path, 99, rejectBadChecksum: true);
+            if (parsedConv140.FileVersion != 0x008C
+                || parsedConv140.Recovered.Part2Trailer != null
+                || parsedConv140.Recovered.Part1BitmapWords.Length != 2376
+                || parsedConv140.Recovered.Part1BitmapWords[2375] != 0x1234_5678u)
+            {
+                GD.PrintErr("WOLF_MV_FAILED: W10 142->140 did not drop trailer or lost 2376 bitmap words");
+                return false;
+            }
+
+            if (!controller.ImportSaveFileToSlot(converted140Path, 10))
+            {
+                GD.PrintErr($"WOLF_MV_FAILED: W10 re-import 140 failed: {controller.LastError}");
+                return false;
+            }
+            string converted142Path = Path.Combine(tempDir, "converted_142.sav");
+            if (!controller.ExportSlotToFormat(10, SaveFormatIds.DlsiteWolf, converted142Path))
+            {
+                GD.PrintErr($"WOLF_MV_FAILED: W10 140->142 export failed: {controller.LastError}");
+                return false;
+            }
+            var parsedConv142 = LegacySaveImporter.ImportFile(converted142Path, 10, rejectBadChecksum: true);
+            if (parsedConv142.FileVersion != 0x008E
+                || parsedConv142.Recovered.Part2Trailer is not { Length: 276 }
+                || parsedConv142.Recovered.Part2Trailer[0] != 0x01
+                || parsedConv142.Recovered.Part2Trailer[272] != 0x01
+                || parsedConv142.Recovered.Part2Trailer[273] != 0x00
+                || parsedConv142.Recovered.Part2Trailer[275] != 0x00
+                || parsedConv142.Recovered.Part1BitmapWords.Length != 2376)
+            {
+                GD.PrintErr("WOLF_MV_FAILED: W10 140->142 default trailer or 2376 bitmap mismatch");
+                return false;
+            }
+
+            // ExportAllToFormatDir for dlsite.wolf must emit lowercase system.sav.
+            string dlsiteOutDir = Path.Combine(tempDir, "out_dlsite");
+            int dlsiteCount = controller.ExportAllToFormatDir(SaveFormatIds.DlsiteWolf, dlsiteOutDir, false);
+            if (dlsiteCount < 2 || !File.Exists(Path.Combine(dlsiteOutDir, "system.sav"))
+                || !File.Exists(Path.Combine(dlsiteOutDir, "SaveData99.sav")))
+            {
+                GD.PrintErr($"WOLF_MV_FAILED: ExportAllToFormatDir(dlsite.wolf) failed count={dlsiteCount} err={controller.LastError}");
+                return false;
+            }
+
+            // Verify ProbeSaveFile & GetExistingSlotsJson JSON bridge contracts.
+            string probeJson = controller.ProbeSaveFile(dlsiteSlotFile);
+            using (JsonDocument pdoc = JsonDocument.Parse(probeJson))
+            {
+                if (!pdoc.RootElement.GetProperty("ok").GetBoolean()
+                    || pdoc.RootElement.GetProperty("format_id").GetString() != SaveFormatIds.DlsiteWolf
+                    || pdoc.RootElement.GetProperty("source_version").GetInt32() != 0x008E
+                    || pdoc.RootElement.GetProperty("losses").GetArrayLength() < 10)
+                {
+                    GD.PrintErr($"WOLF_MV_FAILED: ProbeSaveFile JSON contract mismatch: {probeJson}");
+                    return false;
+                }
+            }
+            string slotsJson = controller.GetExistingSlotsJson();
+            using (JsonDocument sdoc = JsonDocument.Parse(slotsJson))
+            {
+                if (sdoc.RootElement.ValueKind != JsonValueKind.Array || sdoc.RootElement.GetArrayLength() < 2)
+                {
+                    GD.PrintErr($"WOLF_MV_FAILED: GetExistingSlotsJson unexpected result: {slotsJson}");
+                    return false;
+                }
+            }
+        }
+        finally
+        {
+            controller.QueueFree();
+            controllerVm.QueueFree();
+            controllerUi.QueueFree();
+            try { Directory.Delete(tempDir, true); } catch (IOException) { }
+        }
+
+        GD.Print("WOLF_MULTI_VERSION_OK W1-W10");
+        return true;
+    }
+
+    /// <summary>H1..H9: LZString parity, JsonEx metadata transplant, 0-based &amp; high-slot alias mapping, RPG Global/Common, bundle &amp; probing.</summary>
+    private bool TryHboxRmmvTests(string rootDir)
+    {
+        // H1: LZString exact parity vectors against APK js/libs/lz-string.js.
+        (string Plain, string ExpectedB64)[] vectors =
+        [
+            ("", "QAA="),
+            ("hello", "BYUwNmD2QAA="),
+            ("妹相随", "p2ag+3TxaUA="),
+            ("\uD800", "gAbQAA=="),
+            ("{\"system\":{\"_saveCount\":3},\"player\":{\"_x\":12,\"_y\":8}}",
+             "N4IgzgnmAuCmC2IBcoD6YCGA3WBhA9gK4B20yAzAL4A0IADgDYYSwBOyaAHsgIwBMtVBGQAOSpSAAA==")
+        ];
+        foreach (var (plain, expected) in vectors)
+        {
+            string actual = LzStringCodec.CompressToBase64(plain);
+            string? roundtrip = LzStringCodec.DecompressFromBase64(actual);
+            if (actual != expected || roundtrip != plain)
+            {
+                GD.PrintErr($"HBOX_FAILED: H1 LZString mismatch len={plain.Length} expected='{expected}' actual='{actual}'");
+                return false;
+            }
+        }
+        foreach (string badB64 in new[] { "", "!!!not-base64!!!", "QAA", "AAAA", "BYUwNm" })
+        {
+            if (LzStringCodec.DecompressFromBase64(badB64) != null)
+            {
+                GD.PrintErr($"HBOX_FAILED: H1 corrupted/truncated Base64 '{badB64}' was not rejected");
+                return false;
+            }
+        }
+
+        // H4/H9: Verify unmapped 519..631 slots and alias bijection (no duplicate HBOX targets, 565 -> 1566).
+        foreach (int unmapped in new[] { 0, 507, 508, 509, 559, 564, 585, 590, 591, 592, 593, 597, 599, 632, 799 })
+        {
+            if (HboxVariableMap.TryWolfToHbox(unmapped, out int unexpectedTarget))
+            {
+                GD.PrintErr($"HBOX_FAILED: H4 unmapped WOLF var {unmapped} unexpectedly mapped to {unexpectedTarget}");
+                return false;
+            }
+        }
+        if (HboxVariableMap.WolfToHboxAliasTable.Count != 96
+            || HboxVariableMap.HboxToWolfAliasTable.Count != 96
+            || !HboxVariableMap.TryWolfToHbox(519, out int a519) || a519 != 1289
+            || !HboxVariableMap.TryWolfToHbox(520, out int a520) || a520 != 1290
+            || !HboxVariableMap.TryWolfToHbox(529, out int a529) || a529 != 1399
+            || !HboxVariableMap.TryWolfToHbox(530, out int a530) || a530 != 1400
+            || !HboxVariableMap.TryWolfToHbox(565, out int a565) || a565 != 1566)
+        {
+            GD.PrintErr("HBOX_FAILED: H4/H9 alias table invariant check failed");
+            return false;
+        }
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"lwsmf_hbox_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string dataPath = Path.GetFullPath(Path.Combine(rootDir, "..", "game_data", "programs.json"));
+        var controllerUi = new Godot.Control();
+        AddChild(controllerUi);
+        var controllerVm = new VmController { Name = "HboxCtrlVm" };
+        AddChild(controllerVm);
+        controllerVm.LoadPrograms(dataPath);
+        var controller = new GameSessionController();
+        AddChild(controller);
+
+        try
+        {
+            // Build a realistic HBOX JsonEx slot using @a array wrapper, @c/@/@r metadata, low-slot titles/face animations,
+            // high-slot aliases, and custom unknown plugin fields (H2, H3, H7, H9).
+            string BuildRealisticHboxSlotJson(int goldVar7, int partyGold, int day160)
+            {
+                var sb = new StringBuilder();
+                sb.Append("{\"system\":{\"@\":\"Game_System\",\"@c\":2,\"_framesOnSave\":24420,\"_bgmOnSave\":{\"name\":\"home_bgm\",\"volume\":70,\"pitch\":100,\"pan\":0}},");
+                sb.Append("\"screen\":{\"@\":\"Game_Screen\",\"@c\":3,\"_pictures\":[null]},");
+                sb.Append("\"timer\":{\"@\":\"Game_Timer\",\"@c\":4,\"_frames\":0,\"_working\":false},");
+                sb.Append("\"switches\":{\"@\":\"Game_Switches\",\"@c\":5,\"_data\":{\"@a\":[null,true,false],\"@c\":6}},");
+                sb.Append("\"variables\":{\"@\":\"Game_Variables\",\"@c\":7,\"_data\":{\"@a\":[");
+                for (int i = 0; i < HboxVariableMap.HboxVariableSlotCount; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    switch (i)
+                    {
+                        case 0: sb.Append("null"); break;
+                        case 1: sb.Append("111"); break;
+                        case 4: sb.Append("18"); break;
+                        case 5: sb.Append("30"); break;
+                        case 7: sb.Append(goldVar7); break;
+                        case 13: sb.Append("60"); break;
+                        case 14: sb.Append("55"); break;
+                        case 160: sb.Append(day160); break;
+                        case 507: sb.Append("[\"title_a\"]"); break;
+                        case 510: sb.Append("77"); break;
+                        case 519: sb.Append("\"沟通障碍\""); break;
+                        case 520: sb.Append("\"水滴石穿的\""); break;
+                        case 529: sb.Append("99"); break;
+                        case 530: sb.Append("88"); break;
+                        case 650: sb.Append("444"); break;
+                        case 1289: sb.Append("21"); break; // WOLF 519
+                        case 1290: sb.Append("22"); break; // WOLF 520
+                        case 1399: sb.Append("29"); break; // WOLF 529
+                        case 1400: sb.Append("30"); break; // WOLF 530
+                        case 1550: sb.Append("1"); break;  // WOLF 558 DLC編
+                        case 1552: sb.Append("999"); break; // Unused duplicate for 565
+                        case 1566: sb.Append("65"); break;  // WOLF 565 カスミ復帰
+                        default: sb.Append("null"); break;
+                    }
+                }
+                sb.Append("],\"@c\":8}},");
+                sb.Append("\"selfSwitches\":{\"@\":\"Game_SelfSwitches\",\"@c\":9,\"_data\":{}},");
+                sb.Append("\"actors\":{\"@\":\"Game_Actors\",\"@c\":10,\"_data\":[null]},");
+                sb.Append($"\"party\":{{\"@\":\"Game_Party\",\"@c\":11,\"_gold\":{partyGold},\"_ref\":{{\"@r\":2}}}},");
+                sb.Append("\"map\":{\"@\":\"Game_Map\",\"@c\":12,\"_mapId\":1},");
+                sb.Append("\"player\":{\"@\":\"Game_Player\",\"@c\":13,\"_x\":8,\"_y\":6},");
+                sb.Append("\"customPluginData\":{\"keepMe\":\"verbatim\",\"nested\":{\"@c\":99}},");
+                sb.Append("\"@c\":1}");
+                return sb.ToString();
+            }
+
+            string hboxJson = BuildRealisticHboxSlotJson(goldVar7: 2398, partyGold: 9999, day160: 7);
+            string hboxCompressed = LzStringCodec.CompressToBase64(hboxJson);
+            byte[] hboxBytes = Encoding.ASCII.GetBytes(hboxCompressed);
+
+            // H8: .rpgsave probing never falls into WOLF, even if disguised with a .sav extension!
+            var (disguisedAdapter, disguisedProbe) = SaveFormatRegistry.Probe(hboxBytes, new SaveProbeContext { FileName = "SaveData01.sav" });
+            if (disguisedAdapter?.FormatId != SaveFormatIds.HboxRmmv || disguisedProbe.Match != SaveMatch.Exact)
+            {
+                GD.PrintErr($"HBOX_FAILED: H8 disguised .rpgsave fell into {disguisedAdapter?.FormatId ?? "null"}");
+                return false;
+            }
+
+            // H2/H3/H4/H9: Import HBOX slot and verify direct 1..506/510..518, high-slot 519..631, low-slot protection, party._gold mismatch warning.
+            SaveImportResult impRes = SaveFormatRegistry.HboxRmmv.Import(hboxBytes, new SaveImportContext { SlotIndex = 0, FileName = "file1.rpgsave" });
+            if (!impRes.Ok || impRes.State == null)
+            {
+                GD.PrintErr($"HBOX_FAILED: HBOX slot import failed: {impRes.Error}");
+                return false;
+            }
+            SaveState hState = impRes.State;
+            if (hState.Vars[0] != 0
+                || hState.Vars[1] != 111
+                || hState.Vars[7] != 2398
+                || hState.Vars[160] != 7
+                || hState.Vars[507] != 0
+                || hState.Vars[510] != 77
+                || hState.Vars[519] != 21
+                || hState.Vars[520] != 22
+                || hState.Vars[529] != 29
+                || hState.Vars[530] != 30
+                || hState.Vars[558] != 1
+                || hState.Vars[565] != 65
+                || hState.Vars[650] != 0
+                || hState.PlayFrames != 24420
+                || hState.MapId != 1005
+                || hState.SourceFormat != SaveFormatIds.HboxRmmv
+                || !impRes.Issues.Exists(i => i.Field == "party._gold"))
+            {
+                GD.PrintErr($"HBOX_FAILED: H3/H4/H9 imported variable mapping mismatch (519={hState.Vars[519]} 529={hState.Vars[529]} 565={hState.Vars[565]})");
+                return false;
+            }
+
+            // H2/H7/H9: Mutate WOLF vars and export back via template transplant -> unknown fields & @/@c/@a/@r preserved, low slots untouched!
+            hState.Vars[0] = 999; // Must NOT be written to _data[0]!
+            hState.Vars[7] = 5555;
+            hState.Vars[519] = 321;
+            hState.Vars[520] = 322;
+            hState.Vars[529] = 329;
+            hState.Vars[530] = 330;
+            hState.Vars[565] = 365;
+            hState.PlayFrames = 30000;
+            SaveExportResult expRes = SaveFormatRegistry.HboxRmmv.Export(hState, new SaveExportContext { SlotNumber = 1 });
+            if (!expRes.Ok)
+            {
+                GD.PrintErr($"HBOX_FAILED: H7 template export failed: {expRes.Error}");
+                return false;
+            }
+            string? transplantedJson = LzStringCodec.DecompressFromBase64(Encoding.ASCII.GetString(expRes.Payload));
+            if (string.IsNullOrEmpty(transplantedJson))
+            {
+                GD.PrintErr("HBOX_FAILED: H7 transplanted payload failed LZString decode");
+                return false;
+            }
+            using (JsonDocument tdoc = JsonDocument.Parse(transplantedJson))
+            {
+                JsonElement root = tdoc.RootElement;
+                JsonElement dataArr = root.GetProperty("variables").GetProperty("_data").GetProperty("@a");
+                if (root.GetProperty("@c").GetInt32() != 1
+                    || root.GetProperty("party").GetProperty("_ref").GetProperty("@r").GetInt32() != 2
+                    || root.GetProperty("party").GetProperty("_gold").GetInt32() != 5555
+                    || root.GetProperty("system").GetProperty("_framesOnSave").GetInt64() != 30000
+                    || root.GetProperty("customPluginData").GetProperty("keepMe").GetString() != "verbatim"
+                    || dataArr[0].ValueKind != JsonValueKind.Null
+                    || dataArr[7].GetInt32() != 5555
+                    || dataArr[519].GetString() != "沟通障碍"
+                    || dataArr[520].GetString() != "水滴石穿的"
+                    || dataArr[529].GetInt32() != 99
+                    || dataArr[530].GetInt32() != 88
+                    || dataArr[1289].GetInt32() != 321
+                    || dataArr[1290].GetInt32() != 322
+                    || dataArr[1399].GetInt32() != 329
+                    || dataArr[1400].GetInt32() != 330
+                    || dataArr[1552].GetInt32() != 999
+                    || dataArr[1566].GetInt32() != 365)
+                {
+                    GD.PrintErr("HBOX_FAILED: H2/H7/H9 template transplant corrupted metadata, unknown fields, or low slots");
+                    return false;
+                }
+            }
+
+            // Minimal export without template must produce 1661 vars / 651 switches and valid JsonEx.
+            var freshWolfState = new SaveState { Vars = new List<int>(new int[800]), PlayFrames = 3600 };
+            freshWolfState.Vars[1] = 42;
+            freshWolfState.Vars[7] = 1000;
+            freshWolfState.Vars[519] = 5;
+            freshWolfState.Vars[565] = 9;
+            SaveExportResult freshExp = SaveFormatRegistry.HboxRmmv.Export(freshWolfState, new SaveExportContext { SlotNumber = 1 });
+            string? freshJson = freshExp.Ok ? LzStringCodec.DecompressFromBase64(Encoding.ASCII.GetString(freshExp.Payload)) : null;
+            if (string.IsNullOrEmpty(freshJson))
+            {
+                GD.PrintErr("HBOX_FAILED: H4 minimal HBOX export failed");
+                return false;
+            }
+            using (JsonDocument fdoc = JsonDocument.Parse(freshJson))
+            {
+                JsonElement vArr = fdoc.RootElement.GetProperty("variables").GetProperty("_data");
+                JsonElement sArr = fdoc.RootElement.GetProperty("switches").GetProperty("_data");
+                if (vArr.GetArrayLength() < HboxVariableMap.HboxVariableSlotCount
+                    || sArr.GetArrayLength() < HboxVariableMap.HboxSwitchSlotCount
+                    || vArr[0].ValueKind != JsonValueKind.Null
+                    || vArr[1].GetInt32() != 42
+                    || vArr[519].ValueKind != JsonValueKind.Null
+                    || vArr[1289].GetInt32() != 5
+                    || vArr[1566].GetInt32() != 9)
+                {
+                    GD.PrintErr("HBOX_FAILED: H4 minimal HBOX array length or mapping mismatch");
+                    return false;
+                }
+            }
+
+            // H5/H6: RPG Common strips @c/@a/@r/@ keys & merges 1425..1441, 1450..1463; RPG Global is plain JSON (no @c).
+            string commonJsonEx = "{\"gameSwitches\":{\"@c\":2},\"gameVariables\":{\"1425\":3,\"1441\":7,\"1450\":1,\"1463\":9,\"@c\":3,\"@a\":[],\"@r\":1,\"@\":\"Object\"},\"@c\":1}";
+            if (!HboxVariableMap.TryParseCommonVariables(commonJsonEx, out Dictionary<int, int> commonParsed, out int strippedMeta)
+                || strippedMeta != 4
+                || commonParsed.Count != 4
+                || commonParsed[1425] != 3
+                || commonParsed[1450] != 1
+                || commonParsed[1463] != 9)
+            {
+                GD.PrintErr($"HBOX_FAILED: H6 RPG Common parsing/stripping mismatch count={commonParsed.Count} stripped={strippedMeta}");
+                return false;
+            }
+
+            string commonCompressed = LzStringCodec.CompressToBase64(commonJsonEx);
+            string globalJsonPlain = HboxRmmvSaveAdapter.BuildGlobalJson(new Dictionary<int, SaveState> { [1] = hState });
+            if (globalJsonPlain.Contains("\"@c\"", StringComparison.Ordinal) || globalJsonPlain.Contains("\"@\"", StringComparison.Ordinal))
+            {
+                GD.PrintErr($"HBOX_FAILED: H5 RPG Global must use plain JSON without JsonEx metadata: {globalJsonPlain}");
+                return false;
+            }
+            string globalCompressed = LzStringCodec.CompressToBase64(globalJsonPlain);
+
+            // End-to-end controller test: ImportHboxBundleToSaveDir + ExportAllToFormatDir("hbox.rmmv") + ImportSystemSaveFile(common.rpgsave).
+            string saveDir = Path.Combine(tempDir, "saves");
+            Directory.CreateDirectory(saveDir);
+            controller.Setup(controllerVm, controllerUi, Path.Combine(saveDir, "save_01.json"));
+
+            string bundlePath = Path.Combine(tempDir, "hbox_bundle.json");
+            var bundleObj = new Dictionary<string, string>
+            {
+                ["RPG File1"] = hboxCompressed,
+                ["RPG File1bak"] = hboxCompressed,
+                ["RPG Global"] = globalCompressed,
+                ["RPG Common"] = commonCompressed
+            };
+            File.WriteAllText(bundlePath, JsonSerializer.Serialize(bundleObj, LwsmfJsonContext.SaveIndented.DictionaryStringString));
+
+            string bundleProbeJson = controller.ProbeSaveFile(bundlePath);
+            using (JsonDocument bp = JsonDocument.Parse(bundleProbeJson))
+            {
+                if (!bp.RootElement.GetProperty("ok").GetBoolean()
+                    || bp.RootElement.GetProperty("format_id").GetString() != SaveFormatIds.HboxRmmv
+                    || !bp.RootElement.GetProperty("is_bundle").GetBoolean()
+                    || bp.RootElement.GetProperty("bundle_slots").GetArrayLength() != 1
+                    || bp.RootElement.GetProperty("bundle_slots")[0].GetInt32() != 1)
+                {
+                    GD.PrintErr($"HBOX_FAILED: H8 bundle ProbeSaveFile mismatch: {bundleProbeJson}");
+                    return false;
+                }
+            }
+
+            int bundleImported = controller.ImportHboxBundleToSaveDir(bundlePath);
+            if (bundleImported != 2 || controller.LastError.Length != 0)
+            {
+                GD.PrintErr($"HBOX_FAILED: H6 ImportHboxBundleToSaveDir expected 2 (common+slot1), got {bundleImported} err={controller.LastError}");
+                return false;
+            }
+            // Verify RPG Common var 1450=1 was merged into slot 1's preserved HBOX template.
+            SaveState? slot1AfterBundle = SaveCodec.Read(Path.Combine(saveDir, "save_01.json"));
+            if (slot1AfterBundle == null
+                || !SaveCodec.TryDecodeBase64Bounded(slot1AfterBundle.OpaquePayloadBase64, SaveCodec.MaxSaveBytes, out byte[] slot1Template))
+            {
+                GD.PrintErr("HBOX_FAILED: H6 slot 1 template missing after bundle import");
+                return false;
+            }
+            using (JsonDocument s1Doc = JsonDocument.Parse(slot1Template))
+            {
+                JsonElement arr = s1Doc.RootElement.GetProperty("variables").GetProperty("_data").GetProperty("@a");
+                if (arr[1450].GetInt32() != 1 || arr[1463].GetInt32() != 9)
+                {
+                    GD.PrintErr("HBOX_FAILED: H6 RPG Common shared variables not merged into slot 1 template");
+                    return false;
+                }
+            }
+
+            string hboxExportDir = Path.Combine(tempDir, "hbox_out");
+            int hboxOutCount = controller.ExportAllToFormatDir(SaveFormatIds.HboxRmmv, hboxExportDir, false);
+            if (hboxOutCount < 4
+                || !File.Exists(Path.Combine(hboxExportDir, "file1.rpgsave"))
+                || !File.Exists(Path.Combine(hboxExportDir, "global.rpgsave"))
+                || !File.Exists(Path.Combine(hboxExportDir, "common.rpgsave"))
+                || !File.Exists(Path.Combine(hboxExportDir, "hbox_localstorage.json")))
+            {
+                GD.PrintErr($"HBOX_FAILED: ExportAllToFormatDir(hbox.rmmv) failed count={hboxOutCount} err={controller.LastError}");
+                return false;
+            }
+
+            // Verify exported common.rpgsave imports cleanly via ImportSystemSaveFile.
+            if (!controller.ImportSystemSaveFile(Path.Combine(hboxExportDir, "common.rpgsave"), "System.json"))
+            {
+                GD.PrintErr($"HBOX_FAILED: H6 ImportSystemSaveFile(common.rpgsave) failed: {controller.LastError}");
+                return false;
+            }
+            // Verify exported global.rpgsave decompresses to plain JSON array (no @c).
+            string? exportedGlobalText = LzStringCodec.DecompressFromBase64(File.ReadAllText(Path.Combine(hboxExportDir, "global.rpgsave")));
+            if (string.IsNullOrEmpty(exportedGlobalText) || exportedGlobalText.Contains("\"@c\"", StringComparison.Ordinal))
+            {
+                GD.PrintErr("HBOX_FAILED: H5 exported global.rpgsave is invalid or contains JsonEx @c");
+                return false;
+            }
+        }
+        finally
+        {
+            controller.QueueFree();
+            controllerVm.QueueFree();
+            controllerUi.QueueFree();
+            try { Directory.Delete(tempDir, true); } catch (IOException) { }
+        }
+
+        GD.Print("HBOX_RMMV_OK H1-H9");
         return true;
     }
 }

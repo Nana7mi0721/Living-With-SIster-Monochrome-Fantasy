@@ -23,11 +23,18 @@ public sealed class LegacySaveImporter
 
     public static readonly string[] NotRecoverableFields =
     [
+        "map_position",
         "event_instances",
         "pc",
         "call_stack",
         "wait",
-        "audio_phase"
+        "dialogue",
+        "rng",
+        "part1_bitmap_semantics",
+        "sys_vars_tail",
+        "picture_effects",
+        "audio_phase",
+        "se"
     ];
 
     public sealed class SaveReader(byte[] buffer, int position = 0, List<string>? warnings = null, bool isUtf8 = true)
@@ -177,6 +184,12 @@ public sealed class LegacySaveImporter
         [JsonIgnore] public int BgsVolume { get; set; } = 100;
         [JsonIgnore] public int BgsTempo { get; set; } = 100;
         [JsonIgnore] public int BgsLoopPoint { get; set; } = 0;
+        [JsonIgnore] public ushort FileVersion { get; set; }
+        [JsonIgnore] public string SaveName { get; set; } = "";
+        /// <summary>Raw SavePart1 <c>m_vars2New</c> bitmap words (opaque; bit semantics unconfirmed).</summary>
+        [JsonIgnore] public uint[] Part1BitmapWords { get; set; } = Array.Empty<uint>();
+        /// <summary>Raw SavePart2 version trailer bytes (272 B for 0x8D, 276 B for 0x8E).</summary>
+        [JsonIgnore] public byte[]? Part2Trailer { get; set; }
     }
 
     public sealed class DatabaseCell
@@ -199,11 +212,13 @@ public sealed class LegacySaveImporter
     {
         [JsonPropertyName("index")] public int Index { get; set; }
         [JsonPropertyName("file")] public string File { get; set; } = "";
+        [JsonPropertyName("file_version")] public ushort FileVersion { get; set; }
         [JsonPropertyName("bytes")] public long Bytes { get; set; }
         [JsonPropertyName("checksum_ok")] public bool ChecksumOk { get; set; }
         [JsonPropertyName("encoding_warnings")] public List<string> EncodingWarnings { get; set; } = [];
         [JsonPropertyName("recovered")] public RecoveredData Recovered { get; set; } = new();
         [JsonPropertyName("not_recoverable")] public string[] NotRecoverable { get; set; } = NotRecoverableFields;
+        [JsonIgnore] public SaveLossManifest LossManifest { get; set; } = new();
     }
 
     public sealed class ImportReport
@@ -247,6 +262,16 @@ public sealed class LegacySaveImporter
             throw new InvalidDataException($"Save file too large: {info.Length} bytes (max {SaveCodec.MaxSaveBytes})");
         }
         byte[] raw = File.ReadAllBytes(path);
+        return ImportBytes(raw, slotIndex, rejectBadChecksum, Path.GetFileName(path));
+    }
+
+    /// <summary>Decode an in-memory WOLF <c>.sav</c> payload (0x8C Steam, 0x8D, 0x8E DLsite).</summary>
+    public static SlotResult ImportBytes(byte[] raw, int slotIndex, bool rejectBadChecksum = true, string fileName = "")
+    {
+        if (raw == null || raw.Length <= CryptStart)
+        {
+            throw new InvalidDataException($"Save payload too small: {raw?.Length ?? 0} bytes");
+        }
         if (raw.Length > SaveCodec.MaxSaveBytes)
         {
             throw new InvalidDataException($"Save file too large: {raw.Length} bytes (max {SaveCodec.MaxSaveBytes})");
@@ -299,11 +324,13 @@ public sealed class LegacySaveImporter
         }
         string chipImage = r.ReadMemDataString(4, "chip_image");
         for (int i = 0; i < 31; i++) r.ReadMemData(4);
-        int vars2Count = ReadBoundedCount(r, 4, 1_000_000, "vars2_count");
+        int vars2Count = ReadBoundedCount(r, 4, SaveCodec.MaxPart1BitmapWords, "vars2_count");
+        var part1BitmapWords = vars2Count > 0 ? new uint[vars2Count] : Array.Empty<uint>();
         var switches = new Dictionary<string, bool>();
         for (int i = 0; i < vars2Count; i++)
         {
             uint word = r.ReadU32();
+            part1BitmapWords[i] = word;
             if (word != 0)
             {
                 switches[i.ToString()] = true;
@@ -379,6 +406,15 @@ public sealed class LegacySaveImporter
         r.ReadMemData(4);
         int mds2Count = ReadBoundedCount(r, 4, 100_000, "mds2_count");
         for (int i = 0; i < mds2Count; i++) r.ReadMemData(4);
+
+        // SavePart2.h version trailer: >= 0x8D appends 272 B (m_var107..120 + m_bytes[256] + m_var121..122);
+        // >= 0x8E appends 4 B (m_var123) for 276 B total.
+        byte[]? part2Trailer = null;
+        if (fileVersion >= 0x008D)
+        {
+            int trailerLen = fileVersion >= 0x008E ? 276 : 272;
+            part2Trailer = r.ReadBytes(trailerLen);
+        }
 
         // SavePart3
         r.ReadU32();
@@ -643,7 +679,11 @@ public sealed class LegacySaveImporter
         byte finalEndByte = r.ReadU8();
         if (finalEndByte != EndByte)
         {
-            throw new InvalidDataException($"Expected final byte 0x19, got 0x{finalEndByte:X2}");
+            throw new InvalidDataException($"Expected final byte 0x19 at 0x{r.Position - 1:X}, got 0x{finalEndByte:X2}");
+        }
+        if (r.Remaining != 0)
+        {
+            throw new InvalidDataException($"Trailing {r.Remaining} byte(s) after final 0x19 marker at 0x{r.Position:X}");
         }
 
         uint secs = playTimeFrames / 60;
@@ -651,15 +691,32 @@ public sealed class LegacySaveImporter
         uint m = (secs / 60) % 60;
         uint h = secs / 3600;
 
+        var lossManifest = new SaveLossManifest
+        {
+            Categories = new List<string>(NotRecoverableFields),
+            Details =
+            [
+                "map_position: cross-engine import lands in safe bedroom (1005/SampleMapA.mps 0,0)",
+                $"part1_bitmap_semantics: {part1BitmapWords.Length} opaque u32 word(s) preserved verbatim",
+                "sys_vars_tail: only sys_vars[0..12] restored from SavePart2",
+                "picture_effects: active transitions/fades omitted; static picture snapshot restored"
+            ]
+        };
+
         return new SlotResult
         {
             Index = slotIndex,
-            File = Path.GetFileName(path),
+            File = fileName,
+            FileVersion = fileVersion,
             Bytes = raw.Length,
             ChecksumOk = checksumOk,
             EncodingWarnings = warnings,
             Recovered = new RecoveredData
             {
+                FileVersion = fileVersion,
+                SaveName = saveName,
+                Part1BitmapWords = part1BitmapWords,
+                Part2Trailer = part2Trailer,
                 Variables = normalVars,
                 Switches = switches,
                 Pictures = pictures,
@@ -696,7 +753,8 @@ public sealed class LegacySaveImporter
                 BgsTempo = bgsTempo,
                 BgsLoopPoint = bgsLoop
             },
-            NotRecoverable = NotRecoverableFields
+            NotRecoverable = NotRecoverableFields,
+            LossManifest = lossManifest
         };
     }
 

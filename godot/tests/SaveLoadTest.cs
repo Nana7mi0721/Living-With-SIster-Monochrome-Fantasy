@@ -1039,13 +1039,66 @@ public partial class SaveLoadTest : Node
               && auditedState.Vars[60] == 1 && auditedState.Vars[127] == 4,
             "SaveAuditReport suspicious lock inspection must stay strictly read-only and never mutate game vars");
         string auditSummary = audit.FormatSummary();
-        Check(auditSummary.Contains("source=NativeMain") && auditSummary.Contains("schema=1->2")
+        Check(auditSummary.Contains("source=NativeMain") && auditSummary.Contains($"schema=1->{SaveState.SchemaVersionNumber}")
               && auditSummary.Contains("stripped_pics=2") && auditSummary.Contains("stripped_eye=true")
               && auditSummary.Contains("stripped_se=1") && auditSummary.Contains("post_load_trigger=true")
               && auditSummary.Contains("encoding_warnings=1") && auditSummary.Contains("var[545]=3")
               && auditSummary.Contains("var[439]=1") && auditSummary.Contains("var[464]=2")
               && auditSummary.Contains("var[60]=1,var[127]=4"),
             $"FormatSummary missing expected fields: {auditSummary}");
+
+        // Schema v3 backward compatibility (v2 -> v3 migration, v4 rejection) and v3 optional field bounds.
+        var v2Audit = new SaveAuditReport { SourceKind = SaveAuditSource.NativeMain };
+        SaveState? migratedV2 = SaveCodec.FromJson(savedJson.Replace(currentSchemaToken, "\"schema_version\": 2"), v2Audit);
+        Check(migratedV2 != null && migratedV2.SchemaVersion == SaveState.SchemaVersionNumber && v2Audit.MigratedFromSchema == 2,
+            "schema_version 2 must migrate cleanly to schema_version 3");
+        Check(SaveCodec.FromJson(savedJson.Replace(currentSchemaToken, "\"schema_version\": 4")) == null,
+            "schema_version 4 (above current) must be rejected");
+
+        var v3Probe = new SaveState
+        {
+            MapId = 1005,
+            MapFile = "SampleMapA.mps",
+            Part1BitmapWords = [0u, 15u, 768u],
+            Part2TrailerBase64 = Convert.ToBase64String(new byte[276]),
+            SourceFormat = SaveFormatIds.DlsiteWolf,
+            SourceVersion = 0x008E,
+            OpaquePayloadBase64 = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes("{\"@c\":1}")),
+            LossManifest = new SaveLossManifest
+            {
+                Categories = ["map_position", "rng"],
+                Details = ["safe bedroom landing"]
+            }
+        };
+        SaveState? v3Roundtrip = SaveCodec.FromJson(SaveCodec.ToJson(v3Probe));
+        Check(v3Roundtrip != null
+              && v3Roundtrip.SchemaVersion == 3
+              && v3Roundtrip.Part1BitmapWords is { Length: 3 } && v3Roundtrip.Part1BitmapWords[2] == 768u
+              && v3Roundtrip.Part2TrailerBase64 == v3Probe.Part2TrailerBase64
+              && v3Roundtrip.SourceFormat == SaveFormatIds.DlsiteWolf
+              && v3Roundtrip.SourceVersion == 0x008E
+              && v3Roundtrip.OpaquePayloadBase64 == v3Probe.OpaquePayloadBase64
+              && v3Roundtrip.LossManifest is { Categories.Count: 2, Details.Count: 1 },
+            "schema v3 optional fields must round-trip cleanly");
+
+        v3Probe.Part1BitmapWords = new uint[SaveCodec.MaxPart1BitmapWords + 1];
+        Check(SaveCodec.FromJson(SaveCodec.ToJson(v3Probe)) == null,
+            "Part1BitmapWords exceeding MaxPart1BitmapWords must be rejected");
+        v3Probe.Part1BitmapWords = null;
+        v3Probe.Part2TrailerBase64 = Convert.ToBase64String(new byte[SaveCodec.MaxPart2TrailerBytes + 1]);
+        Check(SaveCodec.FromJson(SaveCodec.ToJson(v3Probe)) == null,
+            "Part2TrailerBase64 exceeding MaxPart2TrailerBytes must be rejected");
+        v3Probe.Part2TrailerBase64 = "!!!not-base64!!!";
+        Check(SaveCodec.FromJson(SaveCodec.ToJson(v3Probe)) == null,
+            "invalid Base64 in Part2TrailerBase64 must be rejected");
+        v3Probe.Part2TrailerBase64 = null;
+        v3Probe.OpaquePayloadBase64 = "!!!not-base64!!!";
+        Check(SaveCodec.FromJson(SaveCodec.ToJson(v3Probe)) == null,
+            "invalid Base64 in OpaquePayloadBase64 must be rejected");
+        v3Probe.OpaquePayloadBase64 = null;
+        v3Probe.SourceFormat = new string('x', SaveCodec.MaxSourceFormatLength + 1);
+        Check(SaveCodec.FromJson(SaveCodec.ToJson(v3Probe)) == null,
+            "oversized SourceFormat must be rejected");
 
         // Night-raid lock requires both var[60]!=0 and var[127]!=0; var[60]!=0 alone must not flag.
         var nightOnly = new List<int>(new int[600]);

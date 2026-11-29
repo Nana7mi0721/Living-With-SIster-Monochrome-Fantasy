@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text.Json;
 
 namespace Lwsmf.Core;
 
@@ -77,6 +78,13 @@ internal sealed class RetailSaveTransfer
             Vars = numbers,
             StrVars = new List<string>(data.StringVars),
             SysVars = sysVars,
+            Part1BitmapWords = data.Part1BitmapWords.Length > 0 ? data.Part1BitmapWords : null,
+            Part2TrailerBase64 = data.Part2Trailer is { Length: > 0 } trailer ? Convert.ToBase64String(trailer) : null,
+            SourceFormat = imported.FileVersion >= LegacySaveExporter.Dlsite141FileVersion
+                ? SaveFormatIds.DlsiteWolf
+                : SaveFormatIds.SteamWolf,
+            SourceVersion = imported.FileVersion,
+            LossManifest = imported.LossManifest,
         };
 
         foreach (KeyValuePair<int, SelfVars> bank in BuildCommonSelfFromRetail(data))
@@ -186,6 +194,13 @@ internal sealed class RetailSaveTransfer
             StrVars = new List<string>(data.StringVars),
             SysVars = BuildRetailSysVarsList(data),
             DbOverlays = BuildRetailDbOverlays(data),
+            Part1BitmapWords = data.Part1BitmapWords.Length > 0 ? data.Part1BitmapWords : null,
+            Part2TrailerBase64 = data.Part2Trailer is { Length: > 0 } trailer ? Convert.ToBase64String(trailer) : null,
+            SourceFormat = parsed.FileVersion >= LegacySaveExporter.Dlsite141FileVersion
+                ? SaveFormatIds.DlsiteWolf
+                : SaveFormatIds.SteamWolf,
+            SourceVersion = parsed.FileVersion,
+            LossManifest = parsed.LossManifest,
         };
         foreach (KeyValuePair<int, SelfVars> bank in BuildCommonSelfFromRetail(data))
         {
@@ -450,7 +465,7 @@ internal sealed class RetailSaveTransfer
         return result;
     }
 
-    private static void ApplyRetailMapEventSelfVars(SaveState state, LegacySaveImporter.RecoveredData data)
+    public static void ApplyRetailMapEventSelfVars(SaveState state, LegacySaveImporter.RecoveredData data)
     {
         Dictionary<int, SelfVars>? mapSelf = BuildRetailMapSelfVars(data);
         if (mapSelf != null)
@@ -475,13 +490,16 @@ internal sealed class RetailSaveTransfer
         });
     }
 
-    private SavedDbOverlays? BuildRetailDbOverlays(LegacySaveImporter.RecoveredData data)
+    private SavedDbOverlays? BuildRetailDbOverlays(LegacySaveImporter.RecoveredData data) =>
+        BuildRetailDbOverlays(data, _vm.DatabaseStore);
+
+    public static SavedDbOverlays? BuildRetailDbOverlays(LegacySaveImporter.RecoveredData data, GameDatabase? db)
     {
         if (data.DatabaseRowCounts.Count == 0 && data.DatabaseCells.Count == 0 && data.DatabaseTextCells.Count == 0)
             return null;
-        if (_vm.DatabaseStore != null)
+        if (db != null)
         {
-            return _vm.DatabaseStore.BuildSparseOverlays(data.DatabaseRowCounts, data.DatabaseCells, data.DatabaseTextCells);
+            return db.BuildSparseOverlays(data.DatabaseRowCounts, data.DatabaseCells, data.DatabaseTextCells);
         }
         var overlays = new SavedDbOverlays();
         foreach (var rc in data.DatabaseRowCounts)
@@ -514,6 +532,620 @@ internal sealed class RetailSaveTransfer
             });
         }
         return overlays;
+    }
+
+    /// <summary>Probe a save file by content and return a JSON-serialized <see cref="SaveProbeOutputDto"/>.</summary>
+    public static string ProbeSaveFileJson(string path) =>
+        JsonSerializer.Serialize(SaveFormatRegistry.ProbeFile(path), LwsmfJsonContext.Default.SaveProbeOutputDto);
+
+    /// <summary>Auto-detect format by content and import a save file into <c>save_NN.json</c> without altering the live VM.</summary>
+    public bool ImportSaveFileToSlot(string path, int slot, out SaveAuditReport? auditResult, out string error)
+    {
+        LastImportNotice = "";
+        auditResult = null;
+        if (slot < 1 || slot > 99)
+        {
+            error = $"save slot {slot} out of range (must be 1..99)";
+            return false;
+        }
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            error = $"save file not found: {path}";
+            return false;
+        }
+
+        byte[] raw;
+        try
+        {
+            var info = new FileInfo(path);
+            if (info.Length <= 0)
+            {
+                error = "save file is empty";
+                return false;
+            }
+            if (info.Length > SaveCodec.MaxSaveBytes)
+            {
+                error = $"save file exceeds {SaveCodec.MaxSaveBytes} bytes";
+                return false;
+            }
+            raw = File.ReadAllBytes(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            error = "failed to read save file: " + ex.Message;
+            return false;
+        }
+
+        string fileName = Path.GetFileName(path);
+        var (adapter, probe) = SaveFormatRegistry.Probe(raw, new SaveProbeContext { FileName = fileName });
+        if (adapter == null || probe.Match == SaveMatch.None)
+        {
+            error = string.IsNullOrEmpty(probe.Reason) ? "unrecognized save format" : probe.Reason;
+            return false;
+        }
+        if (probe.IsBundle)
+        {
+            error = "file is a multi-slot HBOX bundle; use ImportHboxBundleToSaveDir";
+            return false;
+        }
+        if (adapter.FormatId == SaveFormatIds.HboxRmmv && probe.IsSystem)
+        {
+            error = "HBOX system/metadata file cannot be imported into a gameplay slot";
+            return false;
+        }
+
+        (int mapId, string mapFile) = ResolveSafeBedroomMap();
+        Dictionary<int, int>? commonVars = adapter.FormatId == SaveFormatIds.HboxRmmv
+            ? TryReadHboxCommonFromSystemJson()
+            : null;
+
+        SaveImportResult imported = adapter.Import(raw, new SaveImportContext
+        {
+            Database = _vm.DatabaseStore,
+            SlotIndex = Math.Max(0, slot - 1),
+            IsSystem = false,
+            MapId = mapId,
+            MapFile = mapFile,
+            FileName = fileName,
+            CommonVariables = commonVars
+        });
+        if (!imported.Ok || imported.State == null)
+        {
+            error = string.IsNullOrEmpty(imported.Error) ? "save import failed" : imported.Error;
+            return false;
+        }
+
+        if (!WriteImportedSlotAndSyncSystem(imported.State, slot, out error))
+        {
+            return false;
+        }
+
+        if (adapter.FormatId == SaveFormatIds.HboxRmmv && imported.Losses.Categories.Count > 0)
+        {
+            LastImportNotice = $"HBOX import: {imported.Losses.Categories.Count} non-transferable categories (safe bedroom landing)";
+        }
+        else if (imported.Issues.Count > 0)
+        {
+            LastImportNotice = imported.Issues[0].ToString();
+        }
+
+        auditResult = imported.Audit;
+        error = "";
+        return true;
+    }
+
+    /// <summary>Auto-detect format by content and import a system save (Steam/DLsite WOLF, Native JSON, or HBOX RPG Common).</summary>
+    public bool ImportSystemSaveFile(string path, string targetFileName, out string error)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            error = "system save file not found";
+            return false;
+        }
+
+        byte[] raw;
+        try
+        {
+            var info = new FileInfo(path);
+            if (info.Length <= 0 || info.Length > SaveCodec.MaxSaveBytes)
+            {
+                error = $"system save file size invalid ({info.Length} bytes)";
+                return false;
+            }
+            raw = File.ReadAllBytes(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            error = "failed to read system save file: " + ex.Message;
+            return false;
+        }
+
+        string fileName = Path.GetFileName(path);
+        var (adapter, probe) = SaveFormatRegistry.Probe(raw, new SaveProbeContext { FileName = fileName });
+        if (adapter == null || probe.Match == SaveMatch.None)
+        {
+            error = string.IsNullOrEmpty(probe.Reason) ? "unrecognized system save format" : probe.Reason;
+            return false;
+        }
+        if (probe.IsBundle)
+        {
+            error = "file is a multi-slot HBOX bundle; use ImportHboxBundleToSaveDir";
+            return false;
+        }
+        if (adapter.FormatId == SaveFormatIds.HboxRmmv && !probe.IsSystem)
+        {
+            error = "HBOX gameplay slot cannot be imported as a system save";
+            return false;
+        }
+
+        SaveImportResult imported = adapter.Import(raw, new SaveImportContext
+        {
+            Database = _vm.DatabaseStore,
+            SlotIndex = 0,
+            IsSystem = true,
+            FileName = fileName
+        });
+        if (!imported.Ok || imported.State == null)
+        {
+            error = string.IsNullOrEmpty(imported.Error) ? "system save import failed" : imported.Error;
+            return false;
+        }
+
+        string cleanLeaf = Path.GetFileName((targetFileName ?? "").Replace('\\', '/'));
+        string saveTarget = cleanLeaf.Equals("system2.sav", StringComparison.OrdinalIgnoreCase)
+            || cleanLeaf.Equals("system2.json", StringComparison.OrdinalIgnoreCase)
+            ? "save/system2.sav"
+            : "Save/System.sav";
+
+        string systemPath = _saveStore.ResolveSaveTarget(new SaveTarget(saveTarget));
+        SaveState finalState = imported.State;
+        if (adapter.FormatId == SaveFormatIds.HboxRmmv)
+        {
+            // Preserve existing System.json progress while storing HBOX RPG Common payload.
+            SaveState? existing = SaveCodec.Read(systemPath);
+            if (existing != null)
+            {
+                existing.OpaquePayloadBase64 = imported.State.OpaquePayloadBase64;
+                existing.SourceFormat = imported.State.SourceFormat;
+                existing.SourceVersion = imported.State.SourceVersion;
+                existing.SavedAt = DateTime.UtcNow.ToString("o");
+                finalState = existing;
+            }
+        }
+
+        if (!SaveSlotStore.ValidateSaveJson(SaveCodec.ToJson(finalState), out string validationError))
+        {
+            error = "converted system save failed validation: " + validationError;
+            return false;
+        }
+
+        try
+        {
+            SaveCodec.Write(systemPath, finalState);
+            _saveStore.InvalidateSaveCache(systemPath);
+            error = "";
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            error = "system save write failed: " + ex.Message;
+            return false;
+        }
+    }
+
+    /// <summary>Import a multi-slot HBOX <c>localStorage</c> JSON dump (<c>RPG File1..20</c>, <c>RPG Common</c>) into the save directory.</summary>
+    public bool ImportHboxBundleToSaveDir(string path, out int importedCount, out string error)
+    {
+        importedCount = 0;
+        LastImportNotice = "";
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            error = "HBOX bundle file not found";
+            return false;
+        }
+
+        string jsonText;
+        try
+        {
+            var info = new FileInfo(path);
+            if (info.Length <= 0 || info.Length > SaveCodec.MaxSaveBytes)
+            {
+                error = $"HBOX bundle file size invalid ({info.Length} bytes)";
+                return false;
+            }
+            jsonText = File.ReadAllText(path, AtomicFileIo.Utf8NoBom);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            error = "failed to read HBOX bundle: " + ex.Message;
+            return false;
+        }
+
+        if (!HboxRmmvSaveAdapter.TryParseBundle(jsonText, out Dictionary<int, string> slotPayloads, out string? commonPayload))
+        {
+            error = "file is not a valid HBOX localStorage bundle";
+            return false;
+        }
+
+        Dictionary<int, int>? commonVars = null;
+        if (!string.IsNullOrEmpty(commonPayload))
+        {
+            string? decCommon = LzStringCodec.DecompressFromBase64(commonPayload);
+            if (!string.IsNullOrEmpty(decCommon)
+                && HboxVariableMap.TryParseCommonVariables(decCommon, out Dictionary<int, int> parsedCommon, out _))
+            {
+                commonVars = parsedCommon;
+                SaveImportResult commonImport = SaveFormatRegistry.HboxRmmv.ImportCommonJson(decCommon, new SaveImportContext
+                {
+                    IsSystem = true,
+                    FileName = "RPG Common"
+                });
+                if (commonImport.Ok && commonImport.State != null)
+                {
+                    string systemPath = _saveStore.ResolveSaveTarget(new SaveTarget("Save/System.sav"));
+                    SaveState systemState = SaveCodec.Read(systemPath) ?? commonImport.State;
+                    systemState.OpaquePayloadBase64 = commonImport.State.OpaquePayloadBase64;
+                    systemState.SourceFormat = SaveFormatIds.HboxRmmv;
+                    systemState.SourceVersion = HboxRmmvSaveAdapter.RmmvVersionNumber;
+                    systemState.SavedAt = DateTime.UtcNow.ToString("o");
+                    SaveCodec.Write(systemPath, systemState);
+                    _saveStore.InvalidateSaveCache(systemPath);
+                    importedCount++;
+                }
+            }
+        }
+
+        (int mapId, string mapFile) = ResolveSafeBedroomMap();
+        var sortedSlots = new List<int>(slotPayloads.Keys);
+        sortedSlots.Sort();
+        foreach (int slot in sortedSlots)
+        {
+            string? decSlot = LzStringCodec.DecompressFromBase64(slotPayloads[slot]);
+            if (string.IsNullOrEmpty(decSlot))
+            {
+                error = $"HBOX bundle slot {slot} failed LZString decompression";
+                return false;
+            }
+            SaveImportResult slotRes = SaveFormatRegistry.HboxRmmv.ImportSlotJson(decSlot, new SaveImportContext
+            {
+                Database = _vm.DatabaseStore,
+                SlotIndex = slot - 1,
+                IsSystem = false,
+                MapId = mapId,
+                MapFile = mapFile,
+                FileName = $"RPG File{slot}",
+                CommonVariables = commonVars
+            });
+            if (!slotRes.Ok || slotRes.State == null)
+            {
+                error = $"HBOX bundle slot {slot}: {slotRes.Error}";
+                return false;
+            }
+            if (!WriteImportedSlotAndSyncSystem(slotRes.State, slot, out error))
+            {
+                return false;
+            }
+            importedCount++;
+        }
+
+        if (importedCount == 0)
+        {
+            error = "HBOX bundle contained no importable slots or RPG Common";
+            return false;
+        }
+        LastImportNotice = $"Imported {importedCount} HBOX item(s)";
+        error = "";
+        return true;
+    }
+
+    /// <summary>Export one 1-based JSON slot to any supported format (<c>steam.wolf</c>, <c>dlsite.wolf</c>, <c>hbox.rmmv</c>, <c>native.json</c>).</summary>
+    public bool ExportSlotToFormat(int slot, string formatId, string destPath, out string error)
+    {
+        if (slot < 1 || slot > 99)
+        {
+            error = $"slot {slot} out of range (1..99)";
+            return false;
+        }
+        if (string.IsNullOrWhiteSpace(destPath))
+        {
+            error = "destination path is empty";
+            return false;
+        }
+        ISaveFormatAdapter? adapter = SaveFormatRegistry.GetById(formatId);
+        if (adapter == null)
+        {
+            error = $"unsupported export format: {formatId}";
+            return false;
+        }
+
+        string srcPath = _saveStore.SlotSavePath(slot);
+        SaveState? state = SaveCodec.Read(srcPath);
+        if (state == null)
+        {
+            error = $"save slot {slot:00} not found or unreadable";
+            return false;
+        }
+
+        SaveExportResult exported = adapter.Export(state, new SaveExportContext
+        {
+            Database = _vm.DatabaseStore,
+            SlotNumber = slot,
+            IsSystem = false,
+            Title = ""
+        });
+        if (!exported.Ok)
+        {
+            error = string.IsNullOrEmpty(exported.Error) ? "export failed" : exported.Error;
+            return false;
+        }
+
+        try
+        {
+            AtomicFileIo.WriteBytes(destPath, exported.Payload);
+            error = "";
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            error = "export write failed: " + ex.Message;
+            return false;
+        }
+    }
+
+    /// <summary>Export all existing slots (and system saves/thumbnails) to a directory in the requested format.</summary>
+    public bool ExportAllToFormatDir(string formatId, string destDir, bool includeThumbnails, out int exportedCount, out string error)
+    {
+        exportedCount = 0;
+        if (string.IsNullOrWhiteSpace(destDir))
+        {
+            error = "destination directory is empty";
+            return false;
+        }
+        ISaveFormatAdapter? adapter = SaveFormatRegistry.GetById(formatId);
+        if (adapter == null)
+        {
+            error = $"unsupported export format: {formatId}";
+            return false;
+        }
+        string saveDir = Path.GetDirectoryName(_saveStore.SavePath) ?? ".";
+        if (!Directory.Exists(saveDir))
+        {
+            error = "save directory does not exist";
+            return false;
+        }
+
+        try
+        {
+            Directory.CreateDirectory(destDir);
+            if (adapter.FormatId == SaveFormatIds.HboxRmmv)
+            {
+                return ExportAllToHboxDir(destDir, out exportedCount, out error);
+            }
+            if (adapter.FormatId == SaveFormatIds.NativeJson)
+            {
+                return ExportAllToNativeDir(saveDir, destDir, includeThumbnails, out exportedCount, out error);
+            }
+
+            bool isDlsite = adapter.FormatId == SaveFormatIds.DlsiteWolf;
+            ushort targetVer = isDlsite ? LegacySaveExporter.DlsiteFileVersion : LegacySaveExporter.SteamFileVersion;
+            for (int slot = 1; slot <= 99; slot++)
+            {
+                string srcPath = _saveStore.SlotSavePath(slot);
+                if (!SaveCodec.Exists(srcPath)) continue;
+                string outSav = Path.Combine(destDir, $"SaveData{slot:00}.sav");
+                if (!ExportSlotToFormat(slot, adapter.FormatId, outSav, out string slotErr))
+                {
+                    error = slotErr;
+                    return false;
+                }
+                exportedCount++;
+                if (includeThumbnails)
+                {
+                    exportedCount += CopySlotThumbnailIfPresent(saveDir, destDir, slot);
+                }
+            }
+
+            string sys1OutName = isDlsite ? "system.sav" : "System.sav";
+            foreach (var (sysTarget, outLeaf) in new[]
+            {
+                ("Save/System.sav", sys1OutName),
+                ("save/system2.sav", "system2.sav")
+            })
+            {
+                string systemPath = _saveStore.ResolveSaveTarget(new SaveTarget(sysTarget));
+                SaveState? sysState = SaveCodec.Exists(systemPath) ? SaveCodec.Read(systemPath) : null;
+                if (sysState == null) continue;
+                byte[] encoded = LegacySaveExporter.ExportSystemState(sysState, "", targetVer);
+                AtomicFileIo.WriteBytes(Path.Combine(destDir, outLeaf), encoded);
+                exportedCount++;
+            }
+
+            if (exportedCount == 0)
+            {
+                error = "no save slots found to export";
+                return false;
+            }
+            error = "";
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            error = "batch format export failed: " + ex.Message;
+            return false;
+        }
+    }
+
+    /// <summary>Return a JSON array of existing <c>save_01..99.json</c> slot summaries.</summary>
+    public string GetExistingSlotsJson()
+    {
+        var list = new List<SaveSlotSummaryDto>();
+        for (int slot = 1; slot <= 99; slot++)
+        {
+            string path = _saveStore.SlotSavePath(slot);
+            if (!SaveCodec.Exists(path)) continue;
+            SaveState? state = SaveCodec.Read(path);
+            if (state == null) continue;
+            list.Add(new SaveSlotSummaryDto
+            {
+                Slot = slot,
+                Summary = SaveFormatRegistry.FormatProgressSummary(state.Vars, state.PlayFrames),
+                SourceFormat = string.IsNullOrEmpty(state.SourceFormat) ? SaveFormatIds.NativeJson : state.SourceFormat,
+                SavedAt = state.SavedAt ?? ""
+            });
+        }
+        return JsonSerializer.Serialize(list, LwsmfJsonContext.Default.ListSaveSlotSummaryDto);
+    }
+
+    private bool ExportAllToHboxDir(string destDir, out int exportedCount, out string error)
+    {
+        exportedCount = 0;
+        var slots = new Dictionary<int, SaveState>();
+        for (int slot = 1; slot <= 20; slot++)
+        {
+            string srcPath = _saveStore.SlotSavePath(slot);
+            if (!SaveCodec.Exists(srcPath)) continue;
+            SaveState? state = SaveCodec.Read(srcPath);
+            if (state == null) continue;
+            slots[slot] = state;
+            SaveExportResult res = SaveFormatRegistry.HboxRmmv.Export(state, new SaveExportContext
+            {
+                SlotNumber = slot,
+                IsSystem = false
+            });
+            if (!res.Ok)
+            {
+                error = res.Error;
+                return false;
+            }
+            AtomicFileIo.WriteBytes(Path.Combine(destDir, $"file{slot}.rpgsave"), res.Payload);
+            exportedCount++;
+        }
+
+        string systemPath = _saveStore.ResolveSaveTarget(new SaveTarget("Save/System.sav"));
+        SaveState? systemState = SaveCodec.Exists(systemPath) ? SaveCodec.Read(systemPath) : null;
+        if (slots.Count == 0 && systemState == null)
+        {
+            error = "no save slots found to export";
+            return false;
+        }
+
+        string globalPayload = HboxRmmvSaveAdapter.EncodeGlobalPayload(slots);
+        AtomicFileIo.WriteText(Path.Combine(destDir, "global.rpgsave"), globalPayload);
+        exportedCount++;
+
+        string commonPayload = HboxRmmvSaveAdapter.EncodeCommonPayload(systemState);
+        AtomicFileIo.WriteText(Path.Combine(destDir, "common.rpgsave"), commonPayload);
+        exportedCount++;
+
+        string bundleJson = HboxRmmvSaveAdapter.BuildLocalStorageBundleJson(slots, systemState, out _);
+        AtomicFileIo.WriteText(Path.Combine(destDir, "hbox_localstorage.json"), bundleJson);
+        exportedCount++;
+
+        error = "";
+        return true;
+    }
+
+    private bool ExportAllToNativeDir(string saveDir, string destDir, bool includeThumbnails, out int exportedCount, out string error)
+    {
+        exportedCount = 0;
+        for (int slot = 1; slot <= 99; slot++)
+        {
+            string srcPath = _saveStore.SlotSavePath(slot);
+            if (!SaveCodec.Exists(srcPath)) continue;
+            SaveState? state = SaveCodec.Read(srcPath);
+            if (state == null) continue;
+            AtomicFileIo.WriteBytes(Path.Combine(destDir, $"save_{slot:00}.json"), SaveCodec.ToBytes(state));
+            exportedCount++;
+            if (includeThumbnails)
+            {
+                exportedCount += CopySlotThumbnailIfPresent(saveDir, destDir, slot);
+            }
+        }
+        foreach (var (sysTarget, outLeaf) in new[]
+        {
+            ("Save/System.sav", "System.json"),
+            ("save/system2.sav", "system2.json")
+        })
+        {
+            string systemPath = _saveStore.ResolveSaveTarget(new SaveTarget(sysTarget));
+            SaveState? sysState = SaveCodec.Exists(systemPath) ? SaveCodec.Read(systemPath) : null;
+            if (sysState == null) continue;
+            AtomicFileIo.WriteBytes(Path.Combine(destDir, outLeaf), SaveCodec.ToBytes(sysState));
+            exportedCount++;
+        }
+        if (exportedCount == 0)
+        {
+            error = "no save slots found to export";
+            return false;
+        }
+        error = "";
+        return true;
+    }
+
+    private static int CopySlotThumbnailIfPresent(string saveDir, string destDir, int slot)
+    {
+        string thumbName = $"save{slot}.jpg";
+        string? thumbSrc = ResolveExistingFileCaseInsensitive(saveDir, thumbName);
+        if (thumbSrc == null) return 0;
+        File.Copy(thumbSrc, Path.Combine(destDir, thumbName), overwrite: true);
+        return 1;
+    }
+
+    private (int MapId, string MapFile) ResolveSafeBedroomMap()
+    {
+        string mapPath = _vm.MapPath(1);
+        MapDefinition? map1 = mapPath.Length > 0
+            ? ProgramLoader.LoadMap(_dataPath, mapPath, null)
+            : ProgramLoader.LoadMap(_dataPath, "SampleMapA.mps", 1005);
+        return (map1?.Id ?? 1005, map1?.File ?? "SampleMapA.mps");
+    }
+
+    private Dictionary<int, int>? TryReadHboxCommonFromSystemJson()
+    {
+        string systemPath = _saveStore.ResolveSaveTarget(new SaveTarget("Save/System.sav"));
+        SaveState? sys = SaveCodec.Read(systemPath);
+        if (sys == null || string.IsNullOrEmpty(sys.OpaquePayloadBase64)) return null;
+        if (!SaveCodec.TryDecodeBase64Bounded(sys.OpaquePayloadBase64, SaveCodec.MaxSaveBytes, out byte[] raw)
+            || raw.Length == 0)
+        {
+            return null;
+        }
+        string rawJson = AtomicFileIo.Utf8NoBom.GetString(raw);
+        return HboxVariableMap.TryParseCommonVariables(rawJson, out Dictionary<int, int> vars, out _)
+            ? vars
+            : null;
+    }
+
+    private bool WriteImportedSlotAndSyncSystem(SaveState state, int slot, out string error)
+    {
+        string dir = Path.GetDirectoryName(_saveStore.SavePath) ?? ".";
+        int normalizedSlot = slot <= 1 ? 1 : slot;
+        string targetPath = Path.Combine(dir, $"save_{normalizedSlot:00}.json");
+        try
+        {
+            SaveCodec.Write(targetPath, state);
+            _saveStore.InvalidateSaveCache(targetPath);
+
+            string systemPath = _saveStore.ResolveSaveTarget(new SaveTarget("Save/System.sav"));
+            SaveState systemState = SaveCodec.Read(systemPath) ?? new SaveState();
+            SaveSlotStore.WriteSaveAddress(systemState, new SaveOp { Opcode = 222, Address = Magic.VarBase + 0, Value = normalizedSlot });
+            SaveSlotStore.WriteSaveAddress(systemState, new SaveOp { Opcode = 222, Address = Magic.VarBase + 546, Value = normalizedSlot });
+            SaveSlotStore.MergeMaxSaveVar(systemState, 626, SaveSlotStore.GetVarOrDefault(state.Vars, 531));
+            SaveSlotStore.MergeMaxSaveVar(systemState, 550, SaveSlotStore.GetVarOrDefault(state.Vars, 550));
+            SaveSlotStore.MergeMaxSaveVar(systemState, 503, SaveSlotStore.GetVarOrDefault(state.Vars, 503));
+            SaveSlotStore.MergeMaxSaveVar(systemState, 300, SaveSlotStore.GetVarOrDefault(state.Vars, 300));
+            for (int v = 80; v <= 87; v++) SaveSlotStore.MergeMaxSaveVar(systemState, v, SaveSlotStore.GetVarOrDefault(state.Vars, v));
+            for (int v = 324; v <= 328; v++) SaveSlotStore.MergeMaxSaveVar(systemState, v, SaveSlotStore.GetVarOrDefault(state.Vars, v));
+            SaveCodec.Write(systemPath, systemState);
+            _saveStore.InvalidateSaveCache(systemPath);
+            error = "";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = "save write failed: " + ex.Message;
+            return false;
+        }
     }
 
     public static void AddRetailAudio(List<SavedAudio> target, LegacySaveImporter.RecoveredData data)

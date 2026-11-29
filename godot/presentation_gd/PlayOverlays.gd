@@ -73,18 +73,48 @@ var _save_bar_in_title := false
 var _save_bar_last_sig := ""
 
 var _transfer_root: Control
+var _transfer_title: Label
 var _transfer_status: Label
 var _transfer_list: Label
-var _transfer_slot_spin: SpinBox
-var _transfer_confirm_btn: Button
-var _transfer_cancel_import_btn: Button
+var _transfer_import_btn: Button
+var _transfer_export_btn: Button
+var _transfer_main_view: VBoxContainer
+var _transfer_batch_view: VBoxContainer
+var _transfer_batch_info: Label
+var _transfer_batch_warn: Label
+var _transfer_batch_confirm_btn: Button
+var _transfer_batch_cancel_btn: Button
+var _transfer_slot_pick_view: VBoxContainer
+var _transfer_slot_pick_info: Label
+var _transfer_slot_page_lbl: Label
+var _transfer_slot_prev_btn: Button
+var _transfer_slot_next_btn: Button
+var _transfer_slot_list_box: VBoxContainer
+var _transfer_slot_confirm_btn: Button
+var _transfer_slot_cancel_btn: Button
+var _transfer_export_step1_view: VBoxContainer
+var _transfer_export_all_btn: Button
+var _transfer_export_slot_list: VBoxContainer
+var _transfer_export_step2_view: VBoxContainer
+var _transfer_export_scope_lbl: Label
+var _transfer_fmt_steam_btn: Button
+var _transfer_fmt_dlsite_btn: Button
+var _transfer_fmt_hbox_btn: Button
+var _transfer_fmt_native_btn: Button
 var _transfer_open := false
+var _transfer_view := "main"
 var _transfer_save_dir := ""
 var _transfer_session: Object = null
-var _pending_import_zip := ""
+var _transfer_selected_slot := 1
+var _transfer_slot_page := 0
+var _transfer_existing_slots_cache: Dictionary = {}
+var _export_scope := "all"
+var _export_slot := 1
+var _export_format_id := "steam.wolf"
+var _pending_import_path := ""
 var _pending_import_is_temp := false
-var _pending_sav_path := ""
 var _pending_orig_leaf := ""
+var _pending_import_info: Dictionary = {}
 var _file_dialog: FileDialog
 var _file_dialog_mode := ""
 
@@ -442,6 +472,7 @@ func close_non_fault_modals() -> void:
 	if _quit_confirm_root != null:
 		_quit_confirm_root.visible = false
 	_transfer_open = false
+	_transfer_view = "main"
 	_clear_pending_import()
 	if _transfer_root != null:
 		_transfer_root.visible = false
@@ -1270,7 +1301,7 @@ func toggle_drawer() -> void:
 		open_drawer()
 
 
-# ---- Cross-Platform Save Transfer (.zip / .sav) --------------------------
+# ---- Cross-Platform Save Transfer Wizard ---------------------------------
 
 static func _retail_system_target_name(file_name: String) -> String:
 	return _SaveTransferArchive.retail_system_target_name(file_name)
@@ -1288,8 +1319,20 @@ static func _detect_import_kind(file_path: String) -> String:
 	return _SaveTransferArchive.detect_import_kind(file_path)
 
 
+static func is_valid_jpeg_bytes(data: PackedByteArray) -> bool:
+	return _SaveTransferArchive.is_valid_jpeg_bytes(data)
+
+
+static func thumbnail_slot_from_name(file_name: String) -> int:
+	return _SaveTransferArchive.thumbnail_slot_from_name(file_name)
+
+
 static func export_retail_sav_zip(dest_zip: String, session_ctrl: Object) -> Dictionary:
 	return _SaveTransferArchive.export_retail_sav_zip(dest_zip, session_ctrl)
+
+
+static func export_format_zip(format_id: String, dest_zip_path: String, session_ctrl: Object, include_thumbnails: bool = true) -> Dictionary:
+	return _SaveTransferArchive.export_format_zip(format_id, dest_zip_path, session_ctrl, include_thumbnails)
 
 
 static func _save_transfer_files(save_dir: String) -> PackedStringArray:
@@ -1312,138 +1355,366 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 	return _SaveTransferArchive.inspect_save_zip(zip_path, save_dir, session_ctrl)
 
 
+static func inspect_import_file(path: String, session_ctrl: Object = null, save_dir: String = "", orig_name: String = "") -> Dictionary:
+	return _SaveTransferArchive.inspect_import_file(path, session_ctrl, save_dir, orig_name)
+
+
 static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: String, session_ctrl: Object = null) -> Dictionary:
 	return _SaveTransferArchive.apply_save_zip(zip_path, save_dir, backup_dir, session_ctrl)
+
+
+static func apply_single_import_to_slot(inspect_info: Dictionary, path: String, target_slot: int, save_dir: String, session_ctrl: Object = null) -> Dictionary:
+	return _SaveTransferArchive.apply_single_import_to_slot(inspect_info, path, target_slot, save_dir, session_ctrl)
+
+
+static func _format_display_name(format_id: String) -> String:
+	match format_id:
+		"steam.wolf":
+			return "Steam 版（WOLF .sav · 140）"
+		"dlsite.wolf":
+			return "DLsite 日文版（WOLF .sav · 142）"
+		"hbox.rmmv":
+			return "HBOX 安卓版（RPG Maker MV .rpgsave）"
+		"native.json":
+			return "重制版原生备份（JSON）"
+		_:
+			return format_id
+
+
+func _make_info_card() -> Dictionary:
+	var card := PanelContainer.new()
+	var card_style := _make_modal_style(Color(0.075, 0.082, 0.106, 0.92), Color(0.32, 0.35, 0.42, 0.75))
+	card_style.set_content_margin_all(10)
+	card.add_theme_stylebox_override("panel", card_style)
+	var scroll := ScrollContainer.new()
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	card.add_child(scroll)
+	var lbl := Label.new()
+	lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	lbl.add_theme_font_override("font", UiSkin.font())
+	lbl.add_theme_font_size_override("font_size", 15)
+	lbl.add_theme_color_override("font_color", Color(0.84, 0.86, 0.90, 1.0))
+	scroll.add_child(lbl)
+	return {"card": card, "label": lbl}
 
 
 func _build_save_transfer() -> void:
 	if _transfer_root != null:
 		return
-	var shell := _create_modal_shell("SaveTransferModal", 132, 0.72, Vector2(356.0, 252.0), true, [28, 22, 28, 22], 12)
+	var shell := _create_modal_shell("SaveTransferModal", 132, 0.72, Vector2(380.0, 256.0), true, [26, 20, 26, 20], 10)
 	_transfer_root = shell["root"]
 	var col: VBoxContainer = shell["column"]
-
-	var title := Label.new()
-	title.text = "跨端存档导入 / 导出"
-	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	title.add_theme_font_override("font", UiSkin.bold_font())
-	title.add_theme_font_size_override("font_size", 24)
-	title.add_theme_color_override("font_color", Color(0.96, 0.97, 0.99, 1.0))
-	col.add_child(title)
-
-	var list_card := PanelContainer.new()
-	var list_style := _make_modal_style(Color(0.075, 0.082, 0.106, 0.92), Color(0.32, 0.35, 0.42, 0.75))
-	list_style.set_content_margin_all(10)
-	list_card.add_theme_stylebox_override("panel", list_style)
-	col.add_child(list_card)
-
-	_transfer_list = Label.new()
-	_transfer_list.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_transfer_list.custom_minimum_size = Vector2(0, 100)
-	_transfer_list.add_theme_font_override("font", UiSkin.font())
-	_transfer_list.add_theme_font_size_override("font_size", 15)
-	_transfer_list.add_theme_color_override("font_color", Color(0.84, 0.86, 0.90, 1.0))
-	list_card.add_child(_transfer_list)
-
 	var boxes := _modal_button_boxes()
 
-	var slot_row := HBoxContainer.new()
-	slot_row.add_theme_constant_override("separation", 12)
-	slot_row.alignment = BoxContainer.ALIGNMENT_CENTER
-	col.add_child(slot_row)
-	var slot_lbl := Label.new()
-	slot_lbl.text = "目标 / 导出槽位："
-	slot_lbl.add_theme_font_override("font", UiSkin.font())
-	slot_lbl.add_theme_font_size_override("font_size", 16)
-	slot_lbl.add_theme_color_override("font_color", Color(0.90, 0.92, 0.96, 1.0))
-	slot_row.add_child(slot_lbl)
-	_transfer_slot_spin = SpinBox.new()
-	_transfer_slot_spin.min_value = 1
-	_transfer_slot_spin.max_value = 99
-	_transfer_slot_spin.step = 1
-	_transfer_slot_spin.value = 1
-	_transfer_slot_spin.custom_minimum_size = Vector2(108, 36)
-	var spin_edit := _transfer_slot_spin.get_line_edit()
-	if spin_edit != null:
-		spin_edit.add_theme_font_override("font", UiSkin.font())
-		spin_edit.add_theme_font_size_override("font_size", 16)
-		spin_edit.add_theme_color_override("font_color", Color(0.92, 0.94, 0.98, 1.0))
-		spin_edit.add_theme_stylebox_override("normal", boxes["normal"])
-		spin_edit.add_theme_stylebox_override("focus", boxes["hover"])
-	slot_row.add_child(_transfer_slot_spin)
+	_transfer_title = Label.new()
+	_transfer_title.text = "跨端存档导入 / 导出"
+	_transfer_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_transfer_title.add_theme_font_override("font", UiSkin.bold_font())
+	_transfer_title.add_theme_font_size_override("font_size", 23)
+	_transfer_title.add_theme_color_override("font_color", Color(0.96, 0.97, 0.99, 1.0))
+	col.add_child(_transfer_title)
 
-	var primary_actions := HBoxContainer.new()
-	primary_actions.add_theme_constant_override("separation", 12)
-	primary_actions.alignment = BoxContainer.ALIGNMENT_CENTER
-	col.add_child(primary_actions)
+	# --- View 1: Main two-button hub ---
+	_transfer_main_view = VBoxContainer.new()
+	_transfer_main_view.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_transfer_main_view.add_theme_constant_override("separation", 14)
+	col.add_child(_transfer_main_view)
 
-	var exp_retail_zip_btn := Button.new()
-	exp_retail_zip_btn.text = "导出原版存档包 (.zip)"
-	_style_modal_button(exp_retail_zip_btn, boxes, Vector2(216, 40), 15)
-	exp_retail_zip_btn.pressed.connect(_on_transfer_export_retail_zip_pressed)
-	primary_actions.add_child(exp_retail_zip_btn)
+	var list_pack := _make_info_card()
+	var list_card: PanelContainer = list_pack["card"]
+	list_card.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	list_card.custom_minimum_size = Vector2(0, 180)
+	_transfer_list = list_pack["label"]
+	_transfer_main_view.add_child(list_card)
 
-	var exp_slot_sav_btn := Button.new()
-	exp_slot_sav_btn.text = "导出当前槽位 (.sav)"
-	_style_modal_button(exp_slot_sav_btn, boxes, Vector2(200, 40), 15)
-	exp_slot_sav_btn.pressed.connect(_on_transfer_export_slot_sav_pressed)
-	primary_actions.add_child(exp_slot_sav_btn)
+	var main_actions := HBoxContainer.new()
+	main_actions.add_theme_constant_override("separation", 24)
+	main_actions.alignment = BoxContainer.ALIGNMENT_CENTER
+	_transfer_main_view.add_child(main_actions)
 
-	var secondary_actions := HBoxContainer.new()
-	secondary_actions.add_theme_constant_override("separation", 12)
-	secondary_actions.alignment = BoxContainer.ALIGNMENT_CENTER
-	col.add_child(secondary_actions)
+	_transfer_import_btn = Button.new()
+	_transfer_import_btn.text = "导入存档"
+	_style_modal_button(_transfer_import_btn, boxes, Vector2(228, 48), 18)
+	_transfer_import_btn.pressed.connect(_on_transfer_import_pressed)
+	main_actions.add_child(_transfer_import_btn)
 
-	var imp_any_btn := Button.new()
-	imp_any_btn.text = "智能导入 (.sav/.zip/.json)"
-	_style_modal_button(imp_any_btn, boxes, Vector2(226, 40), 15)
-	imp_any_btn.pressed.connect(_on_transfer_import_any_pressed)
-	secondary_actions.add_child(imp_any_btn)
+	_transfer_export_btn = Button.new()
+	_transfer_export_btn.text = "导出存档"
+	_style_modal_button(_transfer_export_btn, boxes, Vector2(228, 48), 18)
+	_transfer_export_btn.pressed.connect(_open_export_step1)
+	main_actions.add_child(_transfer_export_btn)
 
-	var exp_json_btn := Button.new()
-	exp_json_btn.text = "导出重制版完整备份 (JSON .zip)"
-	_style_modal_button(exp_json_btn, boxes, Vector2(248, 40), 15)
-	exp_json_btn.pressed.connect(_on_transfer_export_pressed)
-	secondary_actions.add_child(exp_json_btn)
+	var main_footer := HBoxContainer.new()
+	main_footer.alignment = BoxContainer.ALIGNMENT_CENTER
+	_transfer_main_view.add_child(main_footer)
 
+	var close_btn := Button.new()
+	close_btn.text = "关闭（Esc）"
+	_style_modal_button(close_btn, boxes, Vector2(168, 40), 16)
+	close_btn.pressed.connect(close_save_transfer)
+	main_footer.add_child(close_btn)
+
+	# --- View 2: Batch / System overwrite confirm ---
+	_transfer_batch_view = VBoxContainer.new()
+	_transfer_batch_view.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_transfer_batch_view.add_theme_constant_override("separation", 12)
+	_transfer_batch_view.visible = false
+	col.add_child(_transfer_batch_view)
+
+	var batch_pack := _make_info_card()
+	var batch_card: PanelContainer = batch_pack["card"]
+	batch_card.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	batch_card.custom_minimum_size = Vector2(0, 210)
+	_transfer_batch_info = batch_pack["label"]
+	_transfer_batch_view.add_child(batch_card)
+
+	_transfer_batch_warn = Label.new()
+	_transfer_batch_warn.text = "确认后将覆盖当前已有存档（写入前会自动保留旧档备份）"
+	_transfer_batch_warn.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_transfer_batch_warn.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_transfer_batch_warn.add_theme_font_override("font", UiSkin.bold_font())
+	_transfer_batch_warn.add_theme_font_size_override("font_size", 16)
+	_transfer_batch_warn.add_theme_color_override("font_color", Color(1.0, 0.72, 0.42, 1.0))
+	_transfer_batch_view.add_child(_transfer_batch_warn)
+
+	var batch_footer := HBoxContainer.new()
+	batch_footer.add_theme_constant_override("separation", 20)
+	batch_footer.alignment = BoxContainer.ALIGNMENT_CENTER
+	_transfer_batch_view.add_child(batch_footer)
+
+	_transfer_batch_confirm_btn = Button.new()
+	_transfer_batch_confirm_btn.text = "确认覆盖"
+	_style_modal_button(_transfer_batch_confirm_btn, boxes, Vector2(176, 44), 17)
+	_transfer_batch_confirm_btn.pressed.connect(_confirm_batch_import)
+	batch_footer.add_child(_transfer_batch_confirm_btn)
+
+	_transfer_batch_cancel_btn = Button.new()
+	_transfer_batch_cancel_btn.text = "取消"
+	_style_modal_button(_transfer_batch_cancel_btn, boxes, Vector2(156, 44), 17)
+	_transfer_batch_cancel_btn.pressed.connect(_cancel_pending_import)
+	batch_footer.add_child(_transfer_batch_cancel_btn)
+
+	# --- View 3: Single save target slot picker (1..99 paginated) ---
+	_transfer_slot_pick_view = VBoxContainer.new()
+	_transfer_slot_pick_view.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_transfer_slot_pick_view.add_theme_constant_override("separation", 8)
+	_transfer_slot_pick_view.visible = false
+	col.add_child(_transfer_slot_pick_view)
+
+	_transfer_slot_pick_info = Label.new()
+	_transfer_slot_pick_info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_transfer_slot_pick_info.add_theme_font_override("font", UiSkin.font())
+	_transfer_slot_pick_info.add_theme_font_size_override("font_size", 14)
+	_transfer_slot_pick_info.add_theme_color_override("font_color", Color(0.86, 0.90, 0.96, 1.0))
+	_transfer_slot_pick_view.add_child(_transfer_slot_pick_info)
+
+	var page_bar := HBoxContainer.new()
+	page_bar.add_theme_constant_override("separation", 12)
+	page_bar.alignment = BoxContainer.ALIGNMENT_CENTER
+	_transfer_slot_pick_view.add_child(page_bar)
+
+	_transfer_slot_prev_btn = Button.new()
+	_transfer_slot_prev_btn.text = "上一页"
+	_style_modal_button(_transfer_slot_prev_btn, boxes, Vector2(104, 34), 14)
+	_transfer_slot_prev_btn.pressed.connect(func() -> void: _set_import_slot_page(_transfer_slot_page - 1))
+	page_bar.add_child(_transfer_slot_prev_btn)
+
+	_transfer_slot_page_lbl = Label.new()
+	_transfer_slot_page_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_transfer_slot_page_lbl.custom_minimum_size = Vector2(220, 0)
+	_transfer_slot_page_lbl.add_theme_font_override("font", UiSkin.font())
+	_transfer_slot_page_lbl.add_theme_font_size_override("font_size", 15)
+	_transfer_slot_page_lbl.add_theme_color_override("font_color", Color(0.92, 0.94, 0.98, 1.0))
+	page_bar.add_child(_transfer_slot_page_lbl)
+
+	_transfer_slot_next_btn = Button.new()
+	_transfer_slot_next_btn.text = "下一页"
+	_style_modal_button(_transfer_slot_next_btn, boxes, Vector2(104, 34), 14)
+	_transfer_slot_next_btn.pressed.connect(func() -> void: _set_import_slot_page(_transfer_slot_page + 1))
+	page_bar.add_child(_transfer_slot_next_btn)
+
+	var slot_scroll := ScrollContainer.new()
+	slot_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	slot_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	slot_scroll.custom_minimum_size = Vector2(0, 200)
+	_transfer_slot_pick_view.add_child(slot_scroll)
+
+	_transfer_slot_list_box = VBoxContainer.new()
+	_transfer_slot_list_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_transfer_slot_list_box.add_theme_constant_override("separation", 6)
+	slot_scroll.add_child(_transfer_slot_list_box)
+
+	var slot_footer := HBoxContainer.new()
+	slot_footer.add_theme_constant_override("separation", 20)
+	slot_footer.alignment = BoxContainer.ALIGNMENT_CENTER
+	_transfer_slot_pick_view.add_child(slot_footer)
+
+	_transfer_slot_confirm_btn = Button.new()
+	_transfer_slot_confirm_btn.text = "确认导入到栏位 01"
+	_style_modal_button(_transfer_slot_confirm_btn, boxes, Vector2(224, 42), 16)
+	_transfer_slot_confirm_btn.pressed.connect(_confirm_single_slot_import)
+	slot_footer.add_child(_transfer_slot_confirm_btn)
+
+	_transfer_slot_cancel_btn = Button.new()
+	_transfer_slot_cancel_btn.text = "取消"
+	_style_modal_button(_transfer_slot_cancel_btn, boxes, Vector2(140, 42), 16)
+	_transfer_slot_cancel_btn.pressed.connect(_cancel_pending_import)
+	slot_footer.add_child(_transfer_slot_cancel_btn)
+
+	# --- View 4: Export Step 1 (scope selection) ---
+	_transfer_export_step1_view = VBoxContainer.new()
+	_transfer_export_step1_view.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_transfer_export_step1_view.add_theme_constant_override("separation", 10)
+	_transfer_export_step1_view.visible = false
+	col.add_child(_transfer_export_step1_view)
+
+	var exp_all_row := HBoxContainer.new()
+	exp_all_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	_transfer_export_step1_view.add_child(exp_all_row)
+
+	_transfer_export_all_btn = Button.new()
+	_transfer_export_all_btn.text = "导出全部存档（含缩略图与系统档，.zip）"
+	_style_modal_button(_transfer_export_all_btn, boxes, Vector2(420, 44), 16)
+	_transfer_export_all_btn.pressed.connect(func() -> void: _open_export_step2("all", 1))
+	exp_all_row.add_child(_transfer_export_all_btn)
+
+	var single_hdr := Label.new()
+	single_hdr.text = "导出单个存档（点击下方已有栏位进入格式选择）："
+	single_hdr.add_theme_font_override("font", UiSkin.font())
+	single_hdr.add_theme_font_size_override("font_size", 15)
+	single_hdr.add_theme_color_override("font_color", Color(0.88, 0.90, 0.95, 1.0))
+	_transfer_export_step1_view.add_child(single_hdr)
+
+	var exp_slot_scroll := ScrollContainer.new()
+	exp_slot_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	exp_slot_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	exp_slot_scroll.custom_minimum_size = Vector2(0, 180)
+	_transfer_export_step1_view.add_child(exp_slot_scroll)
+
+	_transfer_export_slot_list = VBoxContainer.new()
+	_transfer_export_slot_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_transfer_export_slot_list.add_theme_constant_override("separation", 6)
+	exp_slot_scroll.add_child(_transfer_export_slot_list)
+
+	var step1_footer := HBoxContainer.new()
+	step1_footer.alignment = BoxContainer.ALIGNMENT_CENTER
+	_transfer_export_step1_view.add_child(step1_footer)
+
+	var step1_back_btn := Button.new()
+	step1_back_btn.text = "返回"
+	_style_modal_button(step1_back_btn, boxes, Vector2(156, 40), 16)
+	step1_back_btn.pressed.connect(func() -> void: _set_transfer_view("main"))
+	step1_footer.add_child(step1_back_btn)
+
+	# --- View 5: Export Step 2 (target format selection) ---
+	_transfer_export_step2_view = VBoxContainer.new()
+	_transfer_export_step2_view.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_transfer_export_step2_view.add_theme_constant_override("separation", 10)
+	_transfer_export_step2_view.visible = false
+	col.add_child(_transfer_export_step2_view)
+
+	_transfer_export_scope_lbl = Label.new()
+	_transfer_export_scope_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_transfer_export_scope_lbl.add_theme_font_override("font", UiSkin.bold_font())
+	_transfer_export_scope_lbl.add_theme_font_size_override("font_size", 16)
+	_transfer_export_scope_lbl.add_theme_color_override("font_color", Color(0.90, 0.94, 1.0, 1.0))
+	_transfer_export_step2_view.add_child(_transfer_export_scope_lbl)
+
+	var fmt_col := VBoxContainer.new()
+	fmt_col.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	fmt_col.alignment = BoxContainer.ALIGNMENT_CENTER
+	fmt_col.add_theme_constant_override("separation", 10)
+	_transfer_export_step2_view.add_child(fmt_col)
+
+	_transfer_fmt_steam_btn = Button.new()
+	_transfer_fmt_steam_btn.text = "Steam 版（WOLF .sav · 140）"
+	_style_modal_button(_transfer_fmt_steam_btn, boxes, Vector2(440, 44), 16)
+	_transfer_fmt_steam_btn.pressed.connect(func() -> void: _on_export_format_chosen("steam.wolf"))
+	fmt_col.add_child(_transfer_fmt_steam_btn)
+
+	_transfer_fmt_dlsite_btn = Button.new()
+	_transfer_fmt_dlsite_btn.text = "DLsite 日文版（WOLF .sav · 142）"
+	_style_modal_button(_transfer_fmt_dlsite_btn, boxes, Vector2(440, 44), 16)
+	_transfer_fmt_dlsite_btn.pressed.connect(func() -> void: _on_export_format_chosen("dlsite.wolf"))
+	fmt_col.add_child(_transfer_fmt_dlsite_btn)
+
+	_transfer_fmt_hbox_btn = Button.new()
+	_transfer_fmt_hbox_btn.text = "HBOX 安卓版（RPG Maker MV .rpgsave）"
+	_style_modal_button(_transfer_fmt_hbox_btn, boxes, Vector2(440, 44), 16)
+	_transfer_fmt_hbox_btn.pressed.connect(func() -> void: _on_export_format_chosen("hbox.rmmv"))
+	fmt_col.add_child(_transfer_fmt_hbox_btn)
+
+	_transfer_fmt_native_btn = Button.new()
+	_transfer_fmt_native_btn.text = "重制版原生备份（JSON）"
+	_style_modal_button(_transfer_fmt_native_btn, boxes, Vector2(440, 40), 15)
+	_transfer_fmt_native_btn.pressed.connect(func() -> void: _on_export_format_chosen("native.json"))
+	fmt_col.add_child(_transfer_fmt_native_btn)
+
+	var step2_footer := HBoxContainer.new()
+	step2_footer.add_theme_constant_override("separation", 20)
+	step2_footer.alignment = BoxContainer.ALIGNMENT_CENTER
+	_transfer_export_step2_view.add_child(step2_footer)
+
+	var step2_prev_btn := Button.new()
+	step2_prev_btn.text = "上一步"
+	_style_modal_button(step2_prev_btn, boxes, Vector2(148, 40), 16)
+	step2_prev_btn.pressed.connect(_open_export_step1)
+	step2_footer.add_child(step2_prev_btn)
+
+	var step2_cancel_btn := Button.new()
+	step2_cancel_btn.text = "取消"
+	_style_modal_button(step2_cancel_btn, boxes, Vector2(148, 40), 16)
+	step2_cancel_btn.pressed.connect(func() -> void: _set_transfer_view("main"))
+	step2_footer.add_child(step2_cancel_btn)
+
+	# --- Shared status bar ---
 	_transfer_status = Label.new()
 	_transfer_status.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_transfer_status.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	_transfer_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_transfer_status.custom_minimum_size = Vector2(0, 44)
+	_transfer_status.custom_minimum_size = Vector2(0, 38)
 	_transfer_status.add_theme_font_override("font", UiSkin.font())
-	_transfer_status.add_theme_font_size_override("font_size", 15)
+	_transfer_status.add_theme_font_size_override("font_size", 14)
 	_transfer_status.add_theme_color_override("font_color", Color(0.84, 0.86, 0.90, 1.0))
 	col.add_child(_transfer_status)
-
-	var footer := HBoxContainer.new()
-	footer.add_theme_constant_override("separation", 16)
-	footer.alignment = BoxContainer.ALIGNMENT_CENTER
-	col.add_child(footer)
-
-	_transfer_confirm_btn = Button.new()
-	_transfer_confirm_btn.text = "确认写入覆盖"
-	_style_modal_button(_transfer_confirm_btn, boxes, Vector2(168, 42), 16)
-	_transfer_confirm_btn.visible = false
-	_transfer_confirm_btn.pressed.connect(_commit_pending_import)
-	footer.add_child(_transfer_confirm_btn)
-
-	_transfer_cancel_import_btn = Button.new()
-	_transfer_cancel_import_btn.text = "放弃待导入文件"
-	_style_modal_button(_transfer_cancel_import_btn, boxes, Vector2(168, 42), 16)
-	_transfer_cancel_import_btn.visible = false
-	_transfer_cancel_import_btn.pressed.connect(_cancel_pending_import)
-	footer.add_child(_transfer_cancel_import_btn)
-
-	var close_btn := Button.new()
-	close_btn.text = "关闭（Esc）"
-	_style_modal_button(close_btn, boxes, Vector2(148, 42), 16)
-	close_btn.pressed.connect(close_save_transfer)
-	footer.add_child(close_btn)
 
 
 func save_transfer_open() -> bool:
 	return _transfer_open
+
+
+func save_transfer_view() -> String:
+	return _transfer_view
+
+
+func _set_transfer_view(view_name: String) -> void:
+	_transfer_view = view_name
+	if _transfer_main_view != null:
+		_transfer_main_view.visible = view_name == "main"
+	if _transfer_batch_view != null:
+		_transfer_batch_view.visible = view_name == "import_batch_confirm"
+	if _transfer_slot_pick_view != null:
+		_transfer_slot_pick_view.visible = view_name == "import_slot_pick"
+	if _transfer_export_step1_view != null:
+		_transfer_export_step1_view.visible = view_name == "export_step1"
+	if _transfer_export_step2_view != null:
+		_transfer_export_step2_view.visible = view_name == "export_step2"
+	if _transfer_title != null:
+		match view_name:
+			"import_batch_confirm":
+				var is_sys := str(_pending_import_info.get("mode", "")) == "system_only"
+				_transfer_title.text = "系统档覆盖确认" if is_sys else "批量覆盖确认"
+			"import_slot_pick":
+				_transfer_title.text = "选择目标存档栏位"
+			"export_step1":
+				_transfer_title.text = "导出存档 · 步骤 1：选择导出范围"
+			"export_step2":
+				_transfer_title.text = "导出存档 · 步骤 2：选择导出存档格式"
+			_:
+				_transfer_title.text = "跨端存档导入 / 导出"
 
 
 func open_save_transfer(save_dir: String, session_ctrl: Object = null) -> void:
@@ -1452,8 +1723,9 @@ func open_save_transfer(save_dir: String, session_ctrl: Object = null) -> void:
 	_transfer_session = session_ctrl
 	_clear_pending_import()
 	_refresh_transfer_listing()
+	_set_transfer_view("main")
 	if _transfer_status != null:
-		_transfer_status.text = "默认导出兼容原版 Game.exe 的 .sav 存档；智能导入自动识别 .sav / System.sav / .zip / .json。"
+		_transfer_status.text = "支持 Steam / DLsite（.sav）、HBOX（.rpgsave）、重制版 JSON 与存档压缩包（.zip）。"
 	if _transfer_root != null:
 		_transfer_root.visible = true
 	_transfer_open = true
@@ -1464,6 +1736,7 @@ func close_save_transfer() -> void:
 		return
 	_transfer_open = false
 	_clear_pending_import()
+	_set_transfer_view("main")
 	if _transfer_root != null:
 		_transfer_root.visible = false
 	save_transfer_closed.emit()
@@ -1477,31 +1750,67 @@ func _refresh_transfer_listing() -> void:
 	_transfer_list.text = "存档目录：%s\n现有文件 (%d)：%s" % [_transfer_save_dir, files.size(), file_line]
 
 
+func _get_existing_slots() -> Array[Dictionary]:
+	var by_slot: Dictionary = {}
+	var use_session := _transfer_session != null and _transfer_session.has_method("GetExistingSlotsJson")
+	if use_session and not _transfer_save_dir.is_empty():
+		var sess_dir := str(_transfer_session.get("SaveDirectory"))
+		if not sess_dir.is_empty() and sess_dir.replace("\\", "/").rstrip("/") != _transfer_save_dir.replace("\\", "/").rstrip("/"):
+			use_session = false
+	if use_session:
+		var raw := str(_transfer_session.call("GetExistingSlotsJson"))
+		var parsed: Variant = JSON.parse_string(raw) if not raw.is_empty() else null
+		if parsed is Array:
+			for item in parsed:
+				if item is Dictionary:
+					var slot := int(item.get("slot", -1))
+					if slot >= 1 and slot <= 99:
+						by_slot[slot] = {
+							"slot": slot,
+							"summary": str(item.get("summary", "")),
+							"source_format": str(item.get("source_format", "")),
+							"saved_at": str(item.get("saved_at", "")),
+						}
+	if by_slot.is_empty() and not _transfer_save_dir.is_empty():
+		for name in _save_transfer_files(_transfer_save_dir):
+			var lower := name.to_lower()
+			if lower.begins_with("save_") and lower.ends_with(".json"):
+				var slot := _SaveTransferArchive.slot_from_entry_name(lower)
+				if slot >= 1 and slot <= 99:
+					by_slot[slot] = {
+						"slot": slot,
+						"summary": "",
+						"source_format": "native.json",
+						"saved_at": "",
+					}
+	var keys := by_slot.keys()
+	keys.sort()
+	var out: Array[Dictionary] = []
+	for k in keys:
+		out.append(by_slot[k])
+	return out
+
+
 func _clear_pending_import() -> void:
-	if _pending_import_is_temp and not _pending_import_zip.is_empty() and FileAccess.file_exists(_pending_import_zip):
-		DirAccess.remove_absolute(_pending_import_zip)
-	if not _pending_sav_path.is_empty() and _pending_sav_path.begins_with(ProjectSettings.globalize_path("user://cache")) and FileAccess.file_exists(_pending_sav_path):
-		DirAccess.remove_absolute(_pending_sav_path)
-	_pending_import_zip = ""
+	if _pending_import_is_temp and not _pending_import_path.is_empty() and FileAccess.file_exists(_pending_import_path):
+		DirAccess.remove_absolute(_pending_import_path)
+	_pending_import_path = ""
 	_pending_import_is_temp = false
-	_pending_sav_path = ""
 	_pending_orig_leaf = ""
-	if _transfer_confirm_btn != null:
-		_transfer_confirm_btn.visible = false
-	if _transfer_cancel_import_btn != null:
-		_transfer_cancel_import_btn.visible = false
+	_pending_import_info = {}
 
 
 func _cancel_pending_import() -> void:
 	_clear_pending_import()
+	_set_transfer_view("main")
 	if _transfer_status != null:
 		_transfer_status.text = "已取消待写入的导入操作。"
 
 
 func _open_file_dialog(mode: String, filters: PackedStringArray, default_name: String = "") -> void:
+	_file_dialog_mode = mode
 	if DisplayServer.get_name() == "headless":
 		return
-	_file_dialog_mode = mode
 	var is_save := mode.begins_with("export_")
 	if DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG_FILE):
 		var native_mode := DisplayServer.FILE_DIALOG_MODE_SAVE_FILE if is_save else DisplayServer.FILE_DIALOG_MODE_OPEN_FILE
@@ -1532,71 +1841,284 @@ func _open_file_dialog(mode: String, filters: PackedStringArray, default_name: S
 	_file_dialog.popup_centered_ratio(0.75)
 
 
-func _on_transfer_export_retail_zip_pressed() -> void:
-	var stamp := Time.get_datetime_string_from_system().replace(":", "").replace("-", "").replace("T", "_")
-	var default_name := "lwsmf_retail_saves_%s.zip" % stamp
-	if OS.has_feature("mobile") and not DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG_FILE):
-		var dest := ProjectSettings.globalize_path("user://exports").path_join(default_name)
-		var res := export_retail_sav_zip(dest, _transfer_session)
-		if _transfer_status != null:
-			_transfer_status.text = "已导出原版存档包（%d 个文件）：%s" % [int(res["count"]), str(res["path"])] if bool(res["ok"]) else str(res["error"])
+func _on_transfer_import_pressed() -> void:
+	_open_file_dialog(
+		"import_any",
+		PackedStringArray(["*.sav, *.rpgsave, *.json, *.zip ; 存档文件 (*.sav, *.rpgsave, *.json, *.zip)"])
+	)
+
+
+func _open_export_step1() -> void:
+	if _transfer_root == null:
 		return
-	_open_file_dialog("export_retail_zip", PackedStringArray(["*.zip ; ZIP Archive"]), default_name)
-
-
-func _on_transfer_export_slot_sav_pressed() -> void:
-	var slot := maxi(1, int(_transfer_slot_spin.value) if _transfer_slot_spin != null else 1)
-	var default_name := "SaveData%02d.sav" % slot
-	if OS.has_feature("mobile") and not DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG_FILE):
-		var dest := ProjectSettings.globalize_path("user://exports").path_join(default_name)
-		_export_single_slot_sav(slot, dest)
-		return
-	_open_file_dialog("export_slot_sav", PackedStringArray(["*.sav ; WOLF Retail Save"]), default_name)
-
-
-func _export_single_slot_sav(slot: int, dest_path: String) -> void:
-	if _transfer_session == null or not _transfer_session.has_method("ExportSlotToRetailSav"):
-		if _transfer_status != null:
-			_transfer_status.text = "当前会话不支持原版 .sav 导出。"
-		return
-	var ok := bool(_transfer_session.call("ExportSlotToRetailSav", slot, dest_path))
-	var err := str(_transfer_session.get("LastError"))
+	var existing := _get_existing_slots()
+	var all_files := _save_transfer_files(_transfer_save_dir)
+	if _transfer_export_all_btn != null:
+		_transfer_export_all_btn.disabled = all_files.is_empty() and existing.is_empty()
+	if _transfer_export_slot_list != null:
+		for child in _transfer_export_slot_list.get_children():
+			child.queue_free()
+		var boxes := _modal_button_boxes()
+		if existing.is_empty():
+			var empty_lbl := Label.new()
+			empty_lbl.text = "当前存档目录没有可导出的单个槽位。"
+			empty_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+			empty_lbl.add_theme_font_override("font", UiSkin.font())
+			empty_lbl.add_theme_font_size_override("font_size", 15)
+			empty_lbl.add_theme_color_override("font_color", Color(0.68, 0.72, 0.78, 1.0))
+			_transfer_export_slot_list.add_child(empty_lbl)
+		else:
+			for entry in existing:
+				var slot := int(entry.get("slot", 0))
+				var summary := str(entry.get("summary", ""))
+				var btn := Button.new()
+				btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
+				btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				btn.text = "栏位 %02d · %s" % [slot, summary] if not summary.is_empty() else ("栏位 %02d（已有存档）" % slot)
+				_style_modal_button(btn, boxes, Vector2(0, 38), 15)
+				btn.pressed.connect(func() -> void: _open_export_step2("single", slot))
+				_transfer_export_slot_list.add_child(btn)
+	_set_transfer_view("export_step1")
 	if _transfer_status != null:
-		_transfer_status.text = "已导出槽位 %02d 为原版存档：%s" % [slot, dest_path] if ok else ("导出失败：" + err)
+		_transfer_status.text = "请选择要导出全部存档，或选择一个已有栏位导出单档。"
 
 
-func _on_transfer_export_pressed() -> void:
+func _open_export_step2(scope: String, slot: int = 1) -> void:
+	_export_scope = "single" if scope == "single" else "all"
+	_export_slot = clampi(slot, 1, 99)
+	if _transfer_export_scope_lbl != null:
+		_transfer_export_scope_lbl.text = ("导出范围：单存档：栏位 %02d" % _export_slot) \
+			if _export_scope == "single" \
+			else "导出范围：全部存档（含缩略图与系统档，.zip）"
+	_set_transfer_view("export_step2")
+	if _transfer_status != null:
+		_transfer_status.text = "请选择目标版本存档格式。"
+
+
+func _on_export_format_chosen(format_id: String) -> void:
+	_export_format_id = format_id
 	var stamp := Time.get_datetime_string_from_system().replace(":", "").replace("-", "").replace("T", "_")
-	var default_name := "lwsmf_json_backup_%s.zip" % stamp
+	var default_name := ""
+	var filters := PackedStringArray()
+	var dialog_mode := "export_wizard_all"
+	if _export_scope == "single":
+		dialog_mode = "export_wizard_single"
+		match format_id:
+			"steam.wolf", "dlsite.wolf":
+				default_name = "SaveData%02d.sav" % _export_slot
+				filters = PackedStringArray(["*.sav ; WOLF 存档 (*.sav)"])
+			"hbox.rmmv":
+				default_name = "file%d.rpgsave" % _export_slot
+				filters = PackedStringArray(["*.rpgsave ; RPG Maker MV 存档 (*.rpgsave)"])
+			_:
+				default_name = "save_%02d.json" % _export_slot
+				filters = PackedStringArray(["*.json ; 重制版原生 JSON (*.json)"])
+	else:
+		var tag := format_id.replace(".", "_")
+		default_name = "lwsmf_%s_%s.zip" % [tag, stamp]
+		filters = PackedStringArray(["*.zip ; ZIP 存档包 (*.zip)"])
+
 	if OS.has_feature("mobile") and not DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG_FILE):
 		var dest := ProjectSettings.globalize_path("user://exports").path_join(default_name)
-		var res := export_saves_zip(_transfer_save_dir, dest)
-		if _transfer_status != null:
-			_transfer_status.text = "已导出 %d 个文件至：%s" % [int(res["count"]), str(res["path"])] if bool(res["ok"]) else str(res["error"])
+		if _export_scope == "single":
+			_execute_single_export(_export_slot, format_id, dest)
+		else:
+			_execute_all_export(format_id, dest)
 		return
-	_open_file_dialog("export_zip", PackedStringArray(["*.zip ; ZIP Archive"]), default_name)
+	_open_file_dialog(dialog_mode, filters, default_name)
 
 
-func _on_transfer_import_any_pressed() -> void:
-	_open_file_dialog("import_any", PackedStringArray(["*.sav, *.zip, *.json ; Save Files (*.sav, *.zip, *.json)"]))
+func _execute_single_export(slot: int, format_id: String, dest_path: String) -> void:
+	var ok := false
+	var err := ""
+	if _transfer_session != null and _transfer_session.has_method("ExportSlotToFormat"):
+		ok = bool(_transfer_session.call("ExportSlotToFormat", slot, format_id, dest_path))
+		err = str(_transfer_session.get("LastError"))
+	elif format_id == "native.json":
+		var src := _transfer_save_dir.path_join("save_%02d.json" % slot)
+		var raw := FileAccess.get_file_as_bytes(src) if FileAccess.file_exists(src) else PackedByteArray()
+		ok = not raw.is_empty() and _write_file_atomic(dest_path, raw)
+		if not ok:
+			err = "未找到栏位 %02d 或写入失败" % slot
+	elif format_id == "steam.wolf" and _transfer_session != null and _transfer_session.has_method("ExportSlotToRetailSav"):
+		ok = bool(_transfer_session.call("ExportSlotToRetailSav", slot, dest_path))
+		err = str(_transfer_session.get("LastError"))
+	else:
+		err = "当前会话不支持 %s 格式导出" % _format_display_name(format_id)
+
+	_set_transfer_view("main")
+	if _transfer_status != null:
+		_transfer_status.text = "已导出栏位 %02d（%s）：%s" % [slot, _format_display_name(format_id), dest_path] \
+			if ok else ("导出失败：" + err)
+	if ok:
+		show_toast("存档导出成功")
+
+
+func _execute_all_export(format_id: String, dest_path: String) -> void:
+	var res: Dictionary
+	if format_id == "native.json" and (_transfer_session == null or not _transfer_session.has_method("ExportAllToFormatDir")):
+		res = export_saves_zip(_transfer_save_dir, dest_path)
+	else:
+		res = export_format_zip(format_id, dest_path, _transfer_session, true)
+	var ok := bool(res.get("ok", false))
+	_set_transfer_view("main")
+	if _transfer_status != null:
+		_transfer_status.text = "已导出全部存档（%s，共 %d 个文件）：%s" % [
+			_format_display_name(format_id),
+			int(res.get("count", 0)),
+			str(res.get("path", dest_path)),
+		] if ok else ("导出失败：" + str(res.get("error", "未知错误")))
+	if ok:
+		show_toast("全部存档导出成功")
+
+
+func _open_import_batch_confirm(info: Dictionary) -> void:
+	var fmt_label := str(info.get("format_label", "未知格式"))
+	var src_ver := int(info.get("source_version", 0))
+	var ver_str := "（版本 %d）" % src_ver if src_ver > 0 else ""
+	var slots: Array = info.get("slots", [])
+	var slot_strs := PackedStringArray()
+	for s in slots:
+		slot_strs.append("%02d" % int(s))
+	var lines := PackedStringArray()
+	lines.append("来源格式：%s%s" % [fmt_label, ver_str])
+	if str(info.get("mode", "")) == "system_only":
+		lines.append("导入类型：系统存档（全局进度 / 通关解锁）")
+	else:
+		var slot_list_txt := "、".join(slot_strs) if not slot_strs.is_empty() else "无"
+		lines.append("包含槽位：%d 个（%s）" % [int(info.get("slot_count", slots.size())), slot_list_txt])
+		lines.append("系统档：%s    缩略图：%d 张" % [
+			"包含" if bool(info.get("has_system", false)) else "无",
+			int(info.get("thumbnail_count", 0)),
+		])
+	var summary := str(info.get("summary", ""))
+	if not summary.is_empty():
+		lines.append("摘要：%s" % summary)
+	var losses: Array = info.get("losses", [])
+	if not losses.is_empty():
+		var loss_strs := PackedStringArray()
+		for l in losses:
+			loss_strs.append(str(l))
+		lines.append("跨格式无法保留项：%s" % "、".join(loss_strs))
+	var issues: Array = info.get("issues", [])
+	if not issues.is_empty():
+		var issue_strs := PackedStringArray()
+		for it in issues:
+			issue_strs.append(str(it))
+		lines.append("提示：%s" % "；".join(issue_strs))
+	if _transfer_batch_info != null:
+		_transfer_batch_info.text = "\n".join(lines)
+	_set_transfer_view("import_batch_confirm")
+	if _transfer_status != null:
+		_transfer_status.text = "请核对以上导入详情后决定是否覆盖当前存档。"
+
+
+func _open_import_slot_picker(info: Dictionary) -> void:
+	_transfer_existing_slots_cache.clear()
+	for item in _get_existing_slots():
+		_transfer_existing_slots_cache[int(item.get("slot", 0))] = item
+
+	var suggested := int(info.get("suggested_slot", -1))
+	_transfer_selected_slot = clampi(suggested, 1, 99) if suggested >= 1 and suggested <= 99 else 1
+	_transfer_slot_page = int((_transfer_selected_slot - 1) / 10)
+
+	var fmt_label := str(info.get("format_label", "未知格式"))
+	var src_ver := int(info.get("source_version", 0))
+	var ver_str := "（版本 %d）" % src_ver if src_ver > 0 else ""
+	var parts := PackedStringArray(["来源：%s%s" % [fmt_label, ver_str]])
+	if int(info.get("thumbnail_count", 0)) > 0:
+		parts.append("含缩略图（将自动随目标栏位重命名）")
+	var summary := str(info.get("summary", ""))
+	if not summary.is_empty():
+		parts.append("摘要：%s" % summary)
+	var losses: Array = info.get("losses", [])
+	if not losses.is_empty():
+		var loss_strs := PackedStringArray()
+		for l in losses:
+			loss_strs.append(str(l))
+		parts.append("无法保留项：%s" % "、".join(loss_strs))
+	if _transfer_slot_pick_info != null:
+		_transfer_slot_pick_info.text = " | ".join(parts)
+
+	_rebuild_import_slot_page()
+	_set_transfer_view("import_slot_pick")
+	if _transfer_status != null:
+		_transfer_status.text = "请选择目标栏位（1..99），已有存档的栏位将被覆盖。"
+
+
+func _set_import_slot_page(page_idx: int) -> void:
+	_transfer_slot_page = clampi(page_idx, 0, 9)
+	_rebuild_import_slot_page()
+
+
+func _select_import_slot(slot: int) -> void:
+	_transfer_selected_slot = clampi(slot, 1, 99)
+	var target_page := int((_transfer_selected_slot - 1) / 10)
+	if target_page != _transfer_slot_page:
+		_transfer_slot_page = target_page
+	_rebuild_import_slot_page()
+
+
+func _rebuild_import_slot_page() -> void:
+	if _transfer_slot_list_box == null:
+		return
+	for child in _transfer_slot_list_box.get_children():
+		child.queue_free()
+	var start_slot := _transfer_slot_page * 10 + 1
+	var end_slot := mini(99, start_slot + 9)
+	if _transfer_slot_page_lbl != null:
+		_transfer_slot_page_lbl.text = "第 %d / 10 页（栏位 %02d - %02d）" % [_transfer_slot_page + 1, start_slot, end_slot]
+	if _transfer_slot_prev_btn != null:
+		_transfer_slot_prev_btn.disabled = _transfer_slot_page <= 0
+	if _transfer_slot_next_btn != null:
+		_transfer_slot_next_btn.disabled = _transfer_slot_page >= 9
+
+	var boxes := _modal_button_boxes()
+	var occupied_normal := _make_modal_style(Color(0.18, 0.16, 0.14, 0.95), Color(0.82, 0.62, 0.34, 0.85))
+	var selected_style := _make_modal_style(Color(0.24, 0.34, 0.50, 1.0), Color(0.96, 0.98, 1.0, 1.0))
+
+	for slot in range(start_slot, end_slot + 1):
+		var btn := Button.new()
+		btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		var occ: Variant = _transfer_existing_slots_cache.get(slot, null)
+		if occ is Dictionary:
+			var sum_txt := str(occ.get("summary", ""))
+			btn.text = "栏位 %02d（已有存档，将被覆盖）· %s" % [slot, sum_txt] \
+				if not sum_txt.is_empty() else ("栏位 %02d（已有存档，将被覆盖）" % slot)
+		else:
+			btn.text = "栏位 %02d（空）" % slot
+		_style_modal_button(btn, boxes, Vector2(0, 34), 14)
+		if slot == _transfer_selected_slot:
+			btn.add_theme_stylebox_override("normal", selected_style)
+			btn.add_theme_stylebox_override("hover", selected_style)
+		elif occ is Dictionary:
+			btn.add_theme_stylebox_override("normal", occupied_normal)
+		btn.pressed.connect(func() -> void: _select_import_slot(slot))
+		_transfer_slot_list_box.add_child(btn)
+
+	if _transfer_slot_confirm_btn != null:
+		_transfer_slot_confirm_btn.text = "确认导入到栏位 %02d" % _transfer_selected_slot
 
 
 func _on_transfer_file_selected(path: String) -> void:
 	if not _transfer_open or path.is_empty():
 		return
-	if _file_dialog_mode == "export_retail_zip":
-		var res := export_retail_sav_zip(path, _transfer_session)
-		if _transfer_status != null:
-			_transfer_status.text = "原版存档包导出成功（%d 个文件）：%s" % [int(res["count"]), str(res["path"])] if bool(res["ok"]) else str(res["error"])
+	if _file_dialog_mode == "export_wizard_single":
+		_execute_single_export(_export_slot, _export_format_id, path)
 		return
-	if _file_dialog_mode == "export_slot_sav":
-		var slot := maxi(1, int(_transfer_slot_spin.value) if _transfer_slot_spin != null else 1)
-		_export_single_slot_sav(slot, path)
+	if _file_dialog_mode == "export_wizard_all":
+		_execute_all_export(_export_format_id, path)
+		return
+	if _file_dialog_mode == "export_retail_zip":
+		var res_r := export_retail_sav_zip(path, _transfer_session)
+		if _transfer_status != null:
+			_transfer_status.text = "原版存档包导出成功（%d 个文件）：%s" % [int(res_r["count"]), str(res_r["path"])] if bool(res_r["ok"]) else str(res_r["error"])
 		return
 	if _file_dialog_mode == "export_zip":
-		var res := export_saves_zip(_transfer_save_dir, path)
+		var res_z := export_saves_zip(_transfer_save_dir, path)
 		if _transfer_status != null:
-			_transfer_status.text = "重制版备份导出成功（%d 个文件）：%s" % [int(res["count"]), str(res["path"])] if bool(res["ok"]) else str(res["error"])
+			_transfer_status.text = "重制版备份导出成功（%d 个文件）：%s" % [int(res_z["count"]), str(res_z["path"])] if bool(res_z["ok"]) else str(res_z["error"])
 		return
 
 	_clear_pending_import()
@@ -1611,140 +2133,109 @@ func _on_transfer_file_selected(path: String) -> void:
 			return
 		is_temp = true
 
-	var kind := _detect_import_kind(resolved_path)
-	if _file_dialog_mode == "import_zip" or (_file_dialog_mode == "import_any" and kind == "zip"):
-		var check := inspect_save_zip(resolved_path, _transfer_save_dir, _transfer_session)
-		if not bool(check.get("ok", false)):
-			if is_temp and FileAccess.file_exists(resolved_path):
-				DirAccess.remove_absolute(resolved_path)
-			if _transfer_status != null:
-				_transfer_status.text = str(check.get("error", "校验失败"))
-			return
-		_pending_import_zip = resolved_path
-		_pending_import_is_temp = is_temp
-		var files: PackedStringArray = check.get("files", PackedStringArray())
-		var conflicts: PackedStringArray = check.get("conflicts", PackedStringArray())
+	var orig_leaf := path.get_file().uri_decode().get_file()
+	var info := inspect_import_file(resolved_path, _transfer_session, _transfer_save_dir, orig_leaf)
+	if not bool(info.get("ok", false)):
+		if is_temp and FileAccess.file_exists(resolved_path):
+			DirAccess.remove_absolute(resolved_path)
 		if _transfer_status != null:
-			_transfer_status.text = "校验通过，将导入 %d 个文件（将覆盖：%s）。导入前会自动创建备份。" % [
-				files.size(),
-				"、".join(conflicts) if not conflicts.is_empty() else "无",
-			]
-		if _transfer_confirm_btn != null:
-			_transfer_confirm_btn.visible = true
-		if _transfer_cancel_import_btn != null:
-			_transfer_cancel_import_btn.visible = true
+			_transfer_status.text = str(info.get("error", "存档校验失败"))
 		return
 
-	if _file_dialog_mode == "import_any" and kind == "json":
-		var json_text := FileAccess.get_file_as_string(resolved_path)
-		if _transfer_session != null and _transfer_session.has_method("ValidateSaveJson"):
-			var jerr := str(_transfer_session.call("ValidateSaveJson", json_text))
-			if not jerr.is_empty():
-				if is_temp and FileAccess.file_exists(resolved_path):
-					DirAccess.remove_absolute(resolved_path)
-				if _transfer_status != null:
-					_transfer_status.text = "JSON 存档校验失败：" + jerr
-				return
-		_pending_sav_path = resolved_path
-		_pending_orig_leaf = path.get_file().uri_decode().get_file().to_lower()
-		var leaf_lower := _pending_orig_leaf
-		var target_slot := maxi(1, int(_transfer_slot_spin.value) if _transfer_slot_spin != null else 1)
-		var sys_target := _retail_system_target_name(leaf_lower)
-		var target_name := sys_target if not sys_target.is_empty() else ("save_%02d.json" % target_slot)
-		var exists := FileAccess.file_exists(_transfer_save_dir.path_join(target_name))
-		if _transfer_status != null:
-			_transfer_status.text = "已选择 JSON 存档 %s -> %s%s" % [path.get_file(), target_name, "（将覆盖现有文件！）" if exists else ""]
-		if _transfer_confirm_btn != null:
-			_transfer_confirm_btn.visible = true
-		if _transfer_cancel_import_btn != null:
-			_transfer_cancel_import_btn.visible = true
-		return
+	_pending_import_path = resolved_path
+	_pending_import_is_temp = is_temp
+	_pending_orig_leaf = orig_leaf
+	_pending_import_info = info
 
-	# Retail .sav (SaveDataNN.sav, System.sav or system2.sav)
-	if _transfer_session != null and _transfer_session.has_method("ValidateRetailSave"):
-		var sav_err := str(_transfer_session.call("ValidateRetailSave", resolved_path))
-		if not sav_err.is_empty():
-			if is_temp and FileAccess.file_exists(resolved_path):
-				DirAccess.remove_absolute(resolved_path)
-			if _transfer_status != null:
-				_transfer_status.text = "原版 .sav 校验失败：" + sav_err
-			return
-	_pending_sav_path = resolved_path
-	_pending_orig_leaf = path.get_file().uri_decode().get_file().to_lower()
-	var orig_leaf := _pending_orig_leaf
-	var sav_sys_target := _retail_system_target_name(orig_leaf)
-	if not sav_sys_target.is_empty():
-		var sys_exists := FileAccess.file_exists(_transfer_save_dir.path_join(sav_sys_target))
-		if _transfer_status != null:
-			_transfer_status.text = "已选择原版系统档 %s -> %s%s" % [path.get_file(), sav_sys_target, "（将覆盖现有系统档！）" if sys_exists else ""]
+	var mode := str(info.get("mode", "batch"))
+	if mode == "single":
+		_open_import_slot_picker(info)
 	else:
-		var detected_slot := _retail_sav_slot_from_name(orig_leaf)
-		if detected_slot > 0 and _transfer_slot_spin != null:
-			_transfer_slot_spin.value = clampi(detected_slot, int(_transfer_slot_spin.min_value), int(_transfer_slot_spin.max_value))
-		var target_slot := maxi(1, int(_transfer_slot_spin.value) if _transfer_slot_spin != null else 1)
-		var target_name := "save_%02d.json" % target_slot
-		var exists := FileAccess.file_exists(_transfer_save_dir.path_join(target_name))
-		if _transfer_status != null:
-			_transfer_status.text = "已选择原版存档 %s -> %s%s" % [
-				path.get_file(),
-				target_name,
-				"（将覆盖现有槽位！）" if exists else "",
-			]
-	if _transfer_confirm_btn != null:
-		_transfer_confirm_btn.visible = true
-	if _transfer_cancel_import_btn != null:
-		_transfer_cancel_import_btn.visible = true
+		_open_import_batch_confirm(info)
 
 
-func _commit_pending_import() -> void:
-	if not _pending_import_zip.is_empty():
-		var backup_dir := ProjectSettings.globalize_path("user://cache/backup")
-		var res := apply_save_zip(_pending_import_zip, _transfer_save_dir, backup_dir, _transfer_session)
-		_clear_pending_import()
-		_refresh_transfer_listing()
-		var ok_zip := bool(res.get("ok", false))
-		var zip_count := int(res.get("imported", 0))
-		if ok_zip:
-			if _transfer_session != null and _transfer_session.has_method("InvalidateSaveCache"):
-				_transfer_session.call("InvalidateSaveCache")
-			save_transfer_imported.emit(zip_count)
-		if _transfer_status != null:
-			_transfer_status.text = "导入完成，共写入 %d 个文件。" % zip_count if ok_zip else str(res.get("error", "导入失败"))
+func _confirm_batch_import() -> void:
+	if _pending_import_path.is_empty():
+		_set_transfer_view("main")
 		return
-	if not _pending_sav_path.is_empty():
-		var kind := _detect_import_kind(_pending_sav_path)
-		var leaf_lower := _pending_orig_leaf if not _pending_orig_leaf.is_empty() else _pending_sav_path.get_file().to_lower()
-		var slot := maxi(1, int(_transfer_slot_spin.value) if _transfer_slot_spin != null else 1)
-		var ok := false
-		var err := "无法调用导入接口"
-		var success_msg := ""
-		var sys_target := _retail_system_target_name(leaf_lower)
-		if kind == "json":
-			var target_name := sys_target if not sys_target.is_empty() else ("save_%02d.json" % slot)
-			var raw_bytes := FileAccess.get_file_as_bytes(_pending_sav_path)
-			ok = not raw_bytes.is_empty() and _write_file_atomic(_transfer_save_dir.path_join(target_name), raw_bytes)
-			err = "写入 JSON 存档失败"
-			success_msg = "已将 JSON 存档导入至 %s。" % target_name
-		elif sys_target == "System.json":
-			if _transfer_session != null and _transfer_session.has_method("ImportRetailSystemSave"):
-				ok = bool(_transfer_session.call("ImportRetailSystemSave", _pending_sav_path))
+	var source_kind := str(_pending_import_info.get("source_kind", "zip"))
+	var mode := str(_pending_import_info.get("mode", "batch"))
+	var backup_dir := ProjectSettings.globalize_path("user://cache/backup")
+	var ok := false
+	var count := 0
+	var err := ""
+	var backup_path := ""
+
+	if source_kind == "zip":
+		var res := apply_save_zip(_pending_import_path, _transfer_save_dir, backup_dir, _transfer_session)
+		ok = bool(res.get("ok", false))
+		count = int(res.get("imported", 0))
+		err = str(res.get("error", "导入失败"))
+		backup_path = str(res.get("backup_path", ""))
+	elif source_kind == "hbox_bundle":
+		if not _save_transfer_files(_transfer_save_dir).is_empty():
+			var bak := export_saves_zip(_transfer_save_dir, backup_dir.path_join("pre_import_backup_%d.zip" % int(Time.get_unix_time_from_system())))
+			if bool(bak.get("ok", false)):
+				backup_path = str(bak.get("path", ""))
+		if _transfer_session != null and _transfer_session.has_method("ImportHboxBundleToSaveDir"):
+			count = int(_transfer_session.call("ImportHboxBundleToSaveDir", _pending_import_path))
+			ok = count >= 0
+			if not ok:
 				err = str(_transfer_session.get("LastError"))
-			success_msg = "已将原版系统档导入至 System.json。"
-		elif not sys_target.is_empty():
-			if _transfer_session != null and _transfer_session.has_method("ImportRetailSystemSaveTo"):
-				ok = bool(_transfer_session.call("ImportRetailSystemSaveTo", _pending_sav_path, leaf_lower))
-				err = str(_transfer_session.get("LastError"))
-			success_msg = "已将原版系统档导入至 %s。" % sys_target
 		else:
-			if _transfer_session != null and _transfer_session.has_method("ImportRetailSaveToSlot"):
-				ok = bool(_transfer_session.call("ImportRetailSaveToSlot", _pending_sav_path, slot))
-				err = str(_transfer_session.get("LastError"))
-			success_msg = "已将原版存档导入至 save_%02d.json。" % slot
-		_clear_pending_import()
-		_refresh_transfer_listing()
-		if ok:
-			if _transfer_session != null and _transfer_session.has_method("InvalidateSaveCache"):
-				_transfer_session.call("InvalidateSaveCache")
-			save_transfer_imported.emit(1)
+			err = "当前会话不支持 HBOX 存档包导入"
+	elif mode == "system_only":
+		var sres := _SaveTransferArchive.apply_system_import(_pending_import_path, _pending_orig_leaf, _transfer_save_dir, _transfer_session, _pending_import_info)
+		ok = bool(sres.get("ok", false))
+		count = int(sres.get("imported", 0))
+		err = str(sres.get("error", "系统档导入失败"))
+	else:
+		err = "不支持的批量导入来源"
+
+	_clear_pending_import()
+	_refresh_transfer_listing()
+	_set_transfer_view("main")
+	if ok:
+		if _transfer_session != null and _transfer_session.has_method("InvalidateSaveCache"):
+			_transfer_session.call("InvalidateSaveCache")
+		save_transfer_imported.emit(maxi(1, count))
+		var bak_note := "（已备份旧档）" if not backup_path.is_empty() else ""
 		if _transfer_status != null:
-			_transfer_status.text = success_msg if ok else ("存档导入失败：" + err)
+			_transfer_status.text = "导入完成，共写入 %d 个存档项%s。" % [count, bak_note]
+		show_toast("存档导入成功")
+	else:
+		var bak_hint := "（旧档备份保留于：%s）" % backup_path if not backup_path.is_empty() else ""
+		if _transfer_status != null:
+			_transfer_status.text = "导入失败：%s%s" % [err, bak_hint]
+
+
+func _confirm_single_slot_import() -> void:
+	if _pending_import_path.is_empty():
+		_set_transfer_view("main")
+		return
+	var target_slot := clampi(_transfer_selected_slot, 1, 99)
+	var res := apply_single_import_to_slot(_pending_import_info, _pending_import_path, target_slot, _transfer_save_dir, _transfer_session)
+	var ok := bool(res.get("ok", false))
+	var err := str(res.get("error", "导入失败"))
+	var thumb_ok := bool(res.get("thumbnail_imported", false))
+	var notice := str(res.get("notice", ""))
+	if notice.is_empty() and _transfer_session != null:
+		var sess_notice: Variant = _transfer_session.get("LastImportNotice")
+		if sess_notice != null:
+			notice = str(sess_notice)
+
+	_clear_pending_import()
+	_refresh_transfer_listing()
+	_set_transfer_view("main")
+	if ok:
+		if _transfer_session != null and _transfer_session.has_method("InvalidateSaveCache"):
+			_transfer_session.call("InvalidateSaveCache")
+		save_transfer_imported.emit(1)
+		var thumb_note := "（含缩略图 save%d.jpg）" % target_slot if thumb_ok else ""
+		var notice_note := " " + notice if not notice.is_empty() else ""
+		if _transfer_status != null:
+			_transfer_status.text = "已导入至栏位 %02d%s。%s" % [target_slot, thumb_note, notice_note]
+		show_toast("已导入至栏位 %02d" % target_slot)
+	else:
+		if _transfer_status != null:
+			_transfer_status.text = "存档导入失败：" + err

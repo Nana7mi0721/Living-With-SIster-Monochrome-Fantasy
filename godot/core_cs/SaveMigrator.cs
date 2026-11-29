@@ -164,6 +164,11 @@ public static class SaveMigrator
             state.DbOverlays ??= new SavedDbOverlays();
             if (report != null) report.MigratedFromSchema = originalSchema;
         }
+        else if (state.SchemaVersion == 2)
+        {
+            state.SchemaVersion = SaveState.SchemaVersionNumber;
+            if (report != null) report.MigratedFromSchema = originalSchema;
+        }
         if (state.PlayFrames < 0) state.PlayFrames = 0;
         if (state.MapId < 0) state.MapId = 0;
 
@@ -214,6 +219,11 @@ public static class SaveMigrator
             {
                 if (text != null) text.Value ??= "";
             }
+        }
+        if (state.LossManifest != null)
+        {
+            state.LossManifest.Categories ??= new List<string>();
+            state.LossManifest.Details ??= new List<string>();
         }
 
         int strippedPics = state.Pictures.RemoveAll(p => p != null && IsTransientUiPicture(p.Number));

@@ -6,6 +6,11 @@ using System.Text.Json.Serialization;
 namespace Lwsmf.Core;
 
 [JsonSerializable(typeof(SaveState))]
+[JsonSerializable(typeof(SaveLossManifest))]
+[JsonSerializable(typeof(SaveProbeOutputDto))]
+[JsonSerializable(typeof(SaveSlotSummaryDto))]
+[JsonSerializable(typeof(List<SaveSlotSummaryDto>))]
+[JsonSerializable(typeof(Dictionary<string, string>))]
 [JsonSerializable(typeof(IReadOnlyList<SavedPicture>))]
 [JsonSerializable(typeof(List<SavedPicture>))]
 [JsonSerializable(typeof(IReadOnlyList<SavedAudio>))]

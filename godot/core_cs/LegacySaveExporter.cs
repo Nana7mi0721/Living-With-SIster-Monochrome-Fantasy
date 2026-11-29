@@ -6,16 +6,23 @@ using System.Text;
 namespace Lwsmf.Core;
 
 /// <summary>
-/// Serializes a <see cref="SaveState"/> into a retail WOLF RPG Editor v2.20+ (<c>0x008C</c>)
-/// encrypted <c>.sav</c> binary compatible with <c>crates/wolf-save</c> and original <c>Game.exe</c>.
+/// Serializes a <see cref="SaveState"/> into a retail WOLF RPG Editor encrypted <c>.sav</c> binary
+/// supporting Steam <c>0x008C</c> (140), <c>0x008D</c> (141), and DLsite <c>0x008E</c> (142).
 /// </summary>
 public static class LegacySaveExporter
 {
+    public const ushort SteamFileVersion = 0x008C;
+    public const ushort Dlsite141FileVersion = 0x008D;
+    public const ushort DlsiteFileVersion = 0x008E;
+    public const int TrailerLen141 = 272;
+    public const int TrailerLen142 = 276;
+    public const string DefaultSteamTitle = "妹相随～黑白世界的缤纷冒险～";
+    public const string DefaultDlsiteTitle = "妹！せいかつ　～ファンタジー～";
+
     private const int HeaderLen = 0x14;
     private const byte StartByte = 0x19;
     private const byte EndByte = 0x19;
     private const byte Utf8Flag = 0x55;
-    private const ushort FileVersion = 0x008C;
     private const int NormalVarCount = 800;
     private const int EventGroups = 550;
     private const int SelfNumCount = 100;
@@ -28,19 +35,34 @@ public static class LegacySaveExporter
     private static readonly uint[] Part1TailVars = [0, 0, 0, 0, 100, 100, 0, 0, 0, 0, 100];
 
     /// <summary>Encode a slot <see cref="SaveState"/> into encrypted retail <c>.sav</c> bytes.</summary>
-    public static byte[] ExportSaveState(SaveState state, GameDatabase? db = null, string title = "LWSMF Save")
+    public static byte[] ExportSaveState(SaveState state, GameDatabase? db = null, string title = "",
+        ushort targetFileVersion = SteamFileVersion)
     {
         ArgumentNullException.ThrowIfNull(state);
-        byte[] plain = BuildPlaintext(state, db, title, includePictures: true, includeVarDb: true);
+        byte[] plain = BuildPlaintext(state, db, ResolveTitle(title, targetFileVersion),
+            targetFileVersion, includePictures: true, includeVarDb: true);
         return LegacySaveImporter.Decrypt(plain);
     }
 
     /// <summary>Encode a system <see cref="SaveState"/> into encrypted retail <c>System.sav</c> bytes.</summary>
-    public static byte[] ExportSystemState(SaveState systemState, string title = "LWSMF System")
+    public static byte[] ExportSystemState(SaveState systemState, string title = "",
+        ushort targetFileVersion = SteamFileVersion)
     {
         ArgumentNullException.ThrowIfNull(systemState);
-        byte[] plain = BuildPlaintext(systemState, null, title, includePictures: false, includeVarDb: false);
+        byte[] plain = BuildPlaintext(systemState, null, ResolveTitle(title, targetFileVersion),
+            targetFileVersion, includePictures: false, includeVarDb: false);
         return LegacySaveImporter.Decrypt(plain);
+    }
+
+    private static string ResolveTitle(string title, ushort targetFileVersion)
+    {
+        if (!string.IsNullOrWhiteSpace(title)
+            && !string.Equals(title, "LWSMF Save", StringComparison.Ordinal)
+            && !string.Equals(title, "LWSMF System", StringComparison.Ordinal))
+        {
+            return title;
+        }
+        return targetFileVersion >= Dlsite141FileVersion ? DefaultDlsiteTitle : DefaultSteamTitle;
     }
 
     /// <summary>Atomically write encrypted <c>.sav</c> bytes via temporary file replacement.</summary>
@@ -108,7 +130,7 @@ public static class LegacySaveExporter
     }
 
     private static byte[] BuildPlaintext(SaveState state, GameDatabase? db, string title,
-        bool includePictures, bool includeVarDb)
+        ushort targetFileVersion, bool includePictures, bool includeVarDb)
     {
         using var ms = new MemoryStream(64 * 1024);
         using var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
@@ -122,11 +144,11 @@ public static class LegacySaveExporter
         bw.Write(header);
 
         bw.Write(StartByte);
-        WriteMemDataString(bw, string.IsNullOrEmpty(title) ? "LWSMF Save" : title, 2, alwaysNul: true);
-        bw.Write(FileVersion);
+        WriteMemDataString(bw, title, 2, alwaysNul: true);
+        bw.Write(targetFileVersion);
 
-        WritePart1(bw);
-        WritePart2(bw, state);
+        WritePart1(bw, state);
+        WritePart2(bw, state, targetFileVersion);
         WritePart3(bw, state, db);
         WritePart4(bw);
         WritePart5(bw, includePictures ? state.Pictures : null);
@@ -147,7 +169,7 @@ public static class LegacySaveExporter
         return plain;
     }
 
-    private static void WritePart1(BinaryWriter bw)
+    private static void WritePart1(BinaryWriter bw, SaveState state)
     {
         bw.Write(1u);
         bw.Write(0u);
@@ -157,14 +179,22 @@ public static class LegacySaveExporter
         bw.Write(uint.MaxValue); // No map snapshot sentinel.
         bw.Write(0u); // Empty chip_image MemData<u32>.
         for (int i = 0; i < 31; i++) bw.Write(0u); // 31 empty auto_tiles.
-        bw.Write(192u);
-        for (int i = 0; i < 192; i++) bw.Write(0u); // 192-word switch table.
+        if (state.Part1BitmapWords is { Length: > 0 } bitmapWords)
+        {
+            bw.Write((uint)bitmapWords.Length);
+            for (int i = 0; i < bitmapWords.Length; i++) bw.Write(bitmapWords[i]);
+        }
+        else
+        {
+            bw.Write(192u);
+            for (int i = 0; i < 192; i++) bw.Write(0u);
+        }
         bw.Write(0u); // 0 objects.
         for (int i = 0; i < Part1TailVars.Length; i++) bw.Write(Part1TailVars[i]);
         bw.Write(0u); // 0 vars3.
     }
 
-    private static void WritePart2(BinaryWriter bw, SaveState state)
+    private static void WritePart2(BinaryWriter bw, SaveState state, ushort targetFileVersion)
     {
         bw.Write((byte)0);
         bw.Write((byte)0);
@@ -234,6 +264,42 @@ public static class LegacySaveExporter
         for (int i = 0; i < 4; i++) bw.Write(0u);
         bw.Write(0u); // md10
         bw.Write(0u); // mds2 count
+
+        // SavePart2.h version trailer: written strictly according to targetFileVersion, never Part1 bitmap length.
+        if (targetFileVersion == Dlsite141FileVersion)
+        {
+            if (SaveCodec.TryDecodeBase64Bounded(state.Part2TrailerBase64, SaveCodec.MaxPart2TrailerBytes, out byte[] savedTrailer)
+                && savedTrailer.Length >= TrailerLen141)
+            {
+                bw.Write(savedTrailer, 0, TrailerLen141);
+            }
+            else
+            {
+                byte[] default141 = new byte[TrailerLen141];
+                Array.Fill(default141, (byte)0x01);
+                bw.Write(default141);
+            }
+        }
+        else if (targetFileVersion >= DlsiteFileVersion)
+        {
+            if (SaveCodec.TryDecodeBase64Bounded(state.Part2TrailerBase64, SaveCodec.MaxPart2TrailerBytes, out byte[] savedTrailer)
+                && savedTrailer.Length >= TrailerLen142)
+            {
+                bw.Write(savedTrailer, 0, TrailerLen142);
+            }
+            else if (savedTrailer.Length >= TrailerLen141)
+            {
+                bw.Write(savedTrailer, 0, TrailerLen141);
+                bw.Write(1u); // m_var123 default
+            }
+            else
+            {
+                // Retail DLsite 0x8E default: 273 * 0x01 + 3 * 0x00 (m_var107..122 all 1, m_var123 = u32(1)).
+                byte[] default142 = new byte[TrailerLen142];
+                Array.Fill(default142, (byte)0x01, 0, 273);
+                bw.Write(default142);
+            }
+        }
     }
 
     private static void WriteAudioSlot(BinaryWriter bw, SavedAudio? audio)
