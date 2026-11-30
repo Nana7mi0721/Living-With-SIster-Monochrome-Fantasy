@@ -7,6 +7,11 @@ on:
         description: 'Package version'
         required: false
         default: '0.1.0'
+      use_custom_template:
+        description: 'Use cached custom 2D GLES3+Mono iOS template when available'
+        required: false
+        type: boolean
+        default: true
 
 env:
   DOTNET_CLI_TELEMETRY_OPTOUT: 1
@@ -65,15 +70,31 @@ jobs:
           cp -R "$TOOLS_DIR/templates/templates/." "$TEMPLATE_DIR/"
           test -f "$TEMPLATE_DIR/ios.zip"
 
+      - name: Restore custom iOS 2D/GLES3+Mono template cache
+        if: ${{ inputs.use_custom_template != false }}
+        id: custom-ios-tpl
+        uses: actions/cache/restore@v5
+        with:
+          path: dist/templates/ios
+          key: custom-tpl-${{ env.GODOT_RELEASE }}-ios-arm64-${{ hashFiles('tools/templates/build_custom_template.py', 'tools/templates/custom_2d_mono.py') }}
+          restore-keys: |
+            custom-tpl-${{ env.GODOT_RELEASE }}-ios-arm64-
+
       - name: Build engine-only unsigned IPA
         env:
           PACKAGE_VERSION: ${{ github.event.inputs.version }}
+          USE_CUSTOM_TEMPLATE: ${{ inputs.use_custom_template != false }}
         run: |
-          bash tools/package_ios.sh \
-            --version "$PACKAGE_VERSION" \
-            --unsigned \
-            --allow-placeholder \
+          ARGS=(
+            --version "$PACKAGE_VERSION"
+            --unsigned
+            --allow-placeholder
             --force
+          )
+          if [ "$USE_CUSTOM_TEMPLATE" = "false" ]; then
+            ARGS+=(--official-template)
+          fi
+          bash tools/package_ios.sh "${ARGS[@]}"
 
       - name: Upload engine-only IPA artifact
         uses: actions/upload-artifact@v4

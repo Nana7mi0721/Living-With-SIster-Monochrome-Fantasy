@@ -35,7 +35,7 @@ graph LR
 | 文档 | 状态 | 内容与定位 |
 | :--- | :---: | :--- |
 | [godot/README.md](godot/README.md) | **现行 · 先读** | **Godot 重制阶段唯一规范入口**：环境基线、当前完成状态与维护约定 |
-| [godot/DECISIONS.md](godot/DECISIONS.md) | **现行 · 权威** | **定稿架构决策（D-01..D-110）**：确定采用纯 C# 确定性事件内核 + GDScript 呈现层 |
+| [godot/DECISIONS.md](godot/DECISIONS.md) | **现行 · 权威** | **定稿架构决策（D-01..D-111）**：确定采用纯 C# 确定性事件内核 + GDScript 呈现层 |
 | [godot/PLAN.md](godot/PLAN.md) | **现行 · 权威** | Godot 阶段总体演进路线与 M0–M5 各阶段退出标准 |
 | [BASELINE.json](BASELINE.json) | **现行 · 权威** | 自动化测试与一致性校验基线（包含 Game.dat 字段、公共事件、地图事件统计） |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | **现行 · 权威** | 全局架构设计方案（数据转换管线、运行时状态机、渲染层级） |
@@ -60,7 +60,7 @@ graph LR
 Godot 4.7.2 Mono 架构、视口呈现与运行时交互规范：
 
 - [godot/README.md](godot/README.md) — Godot 重制阶段权威入口与环境基线
-- [godot/DECISIONS.md](godot/DECISIONS.md) — 拍板决策集合（D-01..D-110：确定采用纯 C# 确定性事件内核 + GDScript 呈现层）
+- [godot/DECISIONS.md](godot/DECISIONS.md) — 拍板决策集合（D-01..D-111：确定采用纯 C# 确定性事件内核 + GDScript 呈现层）
 - [godot/PLAN.md](godot/PLAN.md) — Godot 阶段总体演进路线与 M0–M5 各阶段退出标准
 - [godot/DATA_CONTRACT.md](godot/DATA_CONTRACT.md) — 离线转换数据契约（`programs.json`、`database.json`、`manifest.json`）
 - [godot/M0_HANDOFF.md](godot/M0_HANDOFF.md) — M0 验收交接：环境门限、数据对账与 Oracle 对拍机制
@@ -98,6 +98,7 @@ Godot 4.7.2 Mono 架构、视口呈现与运行时交互规范：
 系统性代码审查（Code Review）、跨仓库审计与缺陷追踪记录：
 
 - [reviews/README.md](reviews/README.md) — 代码审查台账总览索引
+- [reviews/ios_build_fix_and_custom_template_review_81d01390_2026_11_30.md](reviews/ios_build_fix_and_custom_template_review_81d01390_2026_11_30.md) — **现行·闭环**：iOS 动态库 `DirectPInvoke` 构建根因修复、MSBuild 诊断转储、Windows 烟测临时解决方案与 iOS 定制模板缓存复用（见 D-111）
 - [reviews/consolidated_audit_and_fix_plan_db8d6491_2026_11_30.md](reviews/consolidated_audit_and_fix_plan_db8d6491_2026_11_30.md) — **现行·闭环**：`db8d6491` 验收复审与多端深度优化（2 P0 / 7 P1 / 9 P2）全项收口（见 D-110）
 - [reviews/review_c571da01_and_ios_ux_fix_plan_2026_11_30.md](reviews/review_c571da01_and_ios_ux_fix_plan_2026_11_30.md) — **现行·闭环**：`c571da01` 审阅收口（FIX-1..3 / REV-1..4）与 iOS 后台防杀、系统文件选择器、单指滑动方向及多端校验闭环（见 D-109）
 - [reviews/ios_ci_cold_import_and_github_retry_fix_2026_11_29.md](reviews/ios_ci_cold_import_and_github_retry_fix_2026_11_29.md) — **现行·闭环**：iOS CI 干净缓存 `VmController` 冷导入失败与 GitHub `IncompleteRead` 拉取失败根因、修复及回归结果

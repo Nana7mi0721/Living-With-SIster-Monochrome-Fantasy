@@ -2118,6 +2118,19 @@ class MobileToolsTest(unittest.TestCase):
 
         ios_wf = (REPO_ROOT / ".github/workflows/ios-unsigned.yml").read_text(encoding="utf-8")
         self.assertIn("--allow-placeholder", ios_wf)
+        self.assertIn("use_custom_template:", ios_wf)
+        self.assertIn("actions/cache/restore@v5", ios_wf)
+        self.assertIn("path: dist/templates/ios", ios_wf)
+        self.assertIn(
+            "custom-tpl-${{ env.GODOT_RELEASE }}-ios-arm64-${{ hashFiles('tools/templates/build_custom_template.py', 'tools/templates/custom_2d_mono.py') }}",
+            ios_wf,
+        )
+        self.assertIn("--official-template", ios_wf)
+
+        csproj_text = (REPO_ROOT / "godot/Lwsmf.csproj").read_text(encoding="utf-8")
+        self.assertNotIn("DirectPInvoke", csproj_text)
+        mm_text = (REPO_ROOT / "godot/platform/ios/LwsmfIosFilePicker.mm").read_text(encoding="utf-8")
+        self.assertIn("LWSMF_IOS_EXPORT", mm_text)
 
         tpl_wf = (REPO_ROOT / ".github/workflows/custom-templates.yml").read_text(encoding="utf-8")
         self.assertIn("scons pillow", tpl_wf)
@@ -2127,6 +2140,8 @@ class MobileToolsTest(unittest.TestCase):
         self.assertIn('cygpath -m "$(pwd)"', tpl_wf)
         self.assertIn("dotnet build godot/Lwsmf.csproj -c Debug", tpl_wf)
         self.assertIn("python tools/run_godot_headless.py", tpl_wf)
+        self.assertIn("new sln --format sln --name Lwsmf --output godot", tpl_wf)
+        self.assertIn("rm -f godot/Lwsmf.sln godot/Lwsmf.slnx", tpl_wf)
         self.assertNotIn("--import --quit || true", tpl_wf)
 
         ci_wf = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
@@ -2203,6 +2218,8 @@ class MobileToolsTest(unittest.TestCase):
             )
             (real_mac_home / ".nuget/NuGet").mkdir(parents=True)
             (real_mac_home / ".nuget/NuGet/NuGet.Config").write_text("<configuration/>\n", encoding="utf-8")
+            (real_mac_home / ".dotnet/packs").mkdir(parents=True)
+            (real_mac_home / ".dotnet/packs/marker.txt").write_text("ios-workload\n", encoding="utf-8")
             mac_base_env = {k: v for k, v in os.environ.items() if k not in ("NUGET_PACKAGES", "DOTNET_CLI_HOME")}
             mac_base_env["HOME"] = str(real_mac_home)
             with mock.patch.object(sys, "platform", "darwin"):
@@ -2218,6 +2235,7 @@ class MobileToolsTest(unittest.TestCase):
             self.assertTrue((mac_godot_dir / "editor_settings-4.7.tres").is_file())
             self.assertTrue((mac_godot_dir / "export_templates/4.7.2.stable.mono/version.txt").is_file())
             self.assertTrue((t / "iso_mac/mac_home/.nuget/NuGet/NuGet.Config").is_file())
+            self.assertTrue((t / "iso_mac/mac_home/.dotnet/packs/marker.txt").is_file())
 
             out_bin = t / "Lwsmf.exe"
             # Teardown hang after export output exists and shutdown_adb_on_exit prints recovers cleanly.
@@ -2289,6 +2307,68 @@ class MobileToolsTest(unittest.TestCase):
             )
             self.assertNotEqual(rc_script, 0)
             self.assertIn("SCRIPT ERROR:", reason_script)
+
+    def test_run_godot_headless_dumps_msbuild_log_on_failure(self) -> None:
+        import io as _io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_proj = t / "proj"
+            fake_proj.mkdir()
+            build_dir = t / "appdata/Godot/mono/build_logs/hash_ExportRelease"
+            build_dir.mkdir(parents=True)
+            body_lines = [f"step line {i}" for i in range(1, 105)]
+            body_lines.insert(5, "Undefined symbols for architecture arm64: _lwsmf_ios_present_import_picker")
+            body_lines.insert(6, "clang: error: linker command failed with exit code 1")
+            body_lines.append("Build FAILED.")
+            (build_dir / "msbuild_log.txt").write_text("\n".join(body_lines) + "\n", encoding="utf-8")
+
+            diag = run_godot_headless._collect_msbuild_diagnostics(t)
+            joined = "\n".join(diag)
+            self.assertIn("Undefined symbols for architecture arm64", joined)
+            self.assertIn("clang: error: linker command failed", joined)
+            self.assertIn("Build FAILED.", joined)
+            self.assertIn("step line 104", joined)
+            self.assertNotIn("step line 1\n", joined)
+
+            # Verify run_godot_headless.main dumps isolated msbuild_log.txt before TemporaryDirectory cleanup.
+            log_out = t / "export_fail.log"
+            stderr_buf = _io.StringIO()
+
+            def fake_run_guard(cmd: list[str], *, env: dict[str, str], **_kwargs: object) -> tuple[int, list[str], str]:
+                del cmd
+                cfg_root = Path(env["APPDATA"]) / "Godot/mono/build_logs/deadbeef_ExportRelease"
+                cfg_root.mkdir(parents=True, exist_ok=True)
+                (cfg_root / "msbuild_log.txt").write_text(
+                    "Build started\nld: error: undefined symbol\nBuild FAILED.\n",
+                    encoding="utf-8",
+                )
+                return 1, ["Export .NET Project: Failed"], "fatal export line"
+
+            with (
+                mock.patch.object(run_godot_headless.run_godot_test, "_find_godot", return_value="godot"),
+                mock.patch.object(run_godot_headless, "_resolve_dotnet_exe", return_value="dotnet"),
+                mock.patch.object(run_godot_headless, "_run_with_teardown_guard", side_effect=fake_run_guard),
+                mock.patch.object(sys, "stderr", stderr_buf),
+            ):
+                rc = run_godot_headless.main(
+                    [
+                        "--project",
+                        str(fake_proj),
+                        "--mode",
+                        "export",
+                        "--log",
+                        str(log_out),
+                        "--quiet",
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn("ld: error: undefined symbol", stderr_buf.getvalue())
+            self.assertIn("Build FAILED.", stderr_buf.getvalue())
+            log_text = log_out.read_text(encoding="utf-8")
+            self.assertIn("Export .NET Project: Failed", log_text)
+            self.assertIn("ld: error: undefined symbol", log_text)
+            self.assertIn("Build FAILED.", log_text)
 
 
 if __name__ == "__main__":

@@ -35,6 +35,7 @@ EXPORT_FATAL_PATTERNS = (
     re.compile(r"\bSCRIPT ERROR:"),
     re.compile(r"\bParse Error:"),
 )
+MSBUILD_ERROR_LINE_RE = re.compile(r"(?:error[: ]|Undefined symbols|FAILED|symbol\(s\) not found)")
 ANDROID_SETTING_KEYS = (
     "export/android/android_sdk_path",
     "export/android/java_sdk_path",
@@ -122,6 +123,8 @@ def _prepare_isolated_config(
         env.setdefault("DOTNET_CLI_HOME", str(real_home))
         if (real_home / ".nuget/NuGet").is_dir():
             _link_or_copy_dir(real_home / ".nuget/NuGet", darwin_home / ".nuget/NuGet")
+        if (real_home / ".dotnet").is_dir():
+            _link_or_copy_dir(real_home / ".dotnet", darwin_home / ".dotnet")
         env["HOME"] = str(darwin_home)
     elif os.name == "nt":
         host_appdata = base_env.get("APPDATA", "").strip() or str(Path.home() / "AppData/Roaming")
@@ -299,6 +302,64 @@ def _run_with_teardown_guard(
     return 0, lines, ""
 
 
+def _host_msbuild_log_roots(base_env: dict[str, str]) -> list[Path]:
+    if sys.platform == "darwin":
+        real_home = Path(base_env.get("HOME", "").strip() or str(Path.home()))
+        return [real_home / "Library/Application Support/Godot/mono/build_logs"]
+    if os.name == "nt":
+        host_appdata = base_env.get("APPDATA", "").strip() or str(Path.home() / "AppData/Roaming")
+        return [Path(host_appdata) / "Godot/mono/build_logs"]
+    host_cfg = base_env.get("XDG_CONFIG_HOME", "").strip() or str(Path.home() / ".config")
+    host_data = base_env.get("XDG_DATA_HOME", "").strip() or str(Path.home() / ".local/share")
+    return [Path(host_cfg) / "godot/mono/build_logs", Path(host_data) / "godot/mono/build_logs"]
+
+
+def _collect_msbuild_diagnostics(
+    temp_root: Path,
+    extra_roots: list[Path] | None = None,
+    *,
+    min_mtime: float = 0.0,
+    tail_lines: int = 80,
+    max_error_lines: int = 120,
+) -> list[str]:
+    candidates: list[tuple[float, Path]] = []
+    if temp_root.is_dir():
+        for p in temp_root.rglob("msbuild_log.txt"):
+            if p.is_file():
+                candidates.append((p.stat().st_mtime, p))
+    for root in extra_roots or ():
+        if not root.is_dir():
+            continue
+        for p in root.rglob("msbuild_log.txt"):
+            if not p.is_file():
+                continue
+            mtime = p.stat().st_mtime
+            if mtime >= min_mtime:
+                candidates.append((mtime, p))
+    if not candidates:
+        return []
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    _, latest = candidates[0]
+    raw_lines = latest.read_text(encoding="utf-8", errors="replace").splitlines()
+    if not raw_lines:
+        return [f"=== msbuild_log diagnostics ({latest}): empty file ==="]
+
+    error_lines = [line for line in raw_lines if MSBUILD_ERROR_LINE_RE.search(line)]
+    if len(error_lines) > max_error_lines:
+        error_lines = error_lines[-max_error_lines:]
+    tail = raw_lines[-tail_lines:] if tail_lines > 0 else []
+
+    out: list[str] = [f"=== msbuild_log diagnostics ({latest}) ==="]
+    if error_lines:
+        out.append(f"--- key error lines ({len(error_lines)}) ---")
+        out.extend(error_lines)
+    out.append(f"--- tail {len(tail)} lines ---")
+    out.extend(tail)
+    out.append("=== end msbuild_log diagnostics ===")
+    return out
+
+
 def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[str]]:
     parser = argparse.ArgumentParser(description="Run headless Godot import/export cleanly.")
     parser.add_argument("--godot", default=None, help="Godot console executable path")
@@ -348,6 +409,8 @@ def main(argv: list[str] | None = None) -> int:
 
     expect_files = [Path(p) for p in args.expect_file]
     log_path = Path(args.log) if args.log else None
+    host_log_roots = _host_msbuild_log_roots(env)
+    run_started_epoch = time.time() - 2.0
 
     with tempfile.TemporaryDirectory(prefix="lwsmf_godot_headless_") as tmp:
         isolated_env = _prepare_isolated_config(
@@ -364,6 +427,15 @@ def main(argv: list[str] | None = None) -> int:
             expect_files=expect_files,
             quiet=args.quiet,
         )
+        if rc != 0:
+            diag_lines = _collect_msbuild_diagnostics(
+                Path(tmp),
+                extra_roots=[project_dir / ".godot/mono/build_logs", *host_log_roots],
+                min_mtime=run_started_epoch,
+            )
+            for diag_line in diag_lines:
+                print(diag_line, file=sys.stderr, flush=True)
+            lines.extend(diag_lines)
 
     if log_path is not None:
         log_path.parent.mkdir(parents=True, exist_ok=True)

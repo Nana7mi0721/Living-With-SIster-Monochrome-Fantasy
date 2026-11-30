@@ -95,8 +95,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          SLN_CREATED=false
+          cleanup() {
+            rm -rf godot/assets/boot/generated
+            cp -f "$RUNNER_TEMP/export_presets.bak" godot/export_presets.cfg
+            if [ "$SLN_CREATED" = true ]; then
+              rm -f godot/Lwsmf.sln godot/Lwsmf.slnx
+            fi
+          }
           cp godot/export_presets.cfg "$RUNNER_TEMP/export_presets.bak"
-          trap 'cp -f "$RUNNER_TEMP/export_presets.bak" godot/export_presets.cfg' EXIT
+          trap cleanup EXIT INT TERM
           python tools/mobile/export_preset_template.py \
             --preset-file godot/export_presets.cfg \
             --preset "Windows Desktop" \
@@ -106,8 +114,13 @@ jobs:
             --out-dir "$RUNNER_TEMP/release_icons" \
             --stage-res godot/assets/boot/generated \
             --allow-placeholder
-          trap 'rm -rf godot/assets/boot/generated; cp -f "$RUNNER_TEMP/export_presets.bak" godot/export_presets.cfg' EXIT
           DOTNET_BIN="${DOTNET:-$(command -v dotnet)}"
+          if [ ! -f godot/Lwsmf.sln ]; then
+            "$DOTNET_BIN" new sln --format sln --name Lwsmf --output godot >/dev/null 2>&1 \
+              || "$DOTNET_BIN" new sln --name Lwsmf --output godot >/dev/null
+            SLN_CREATED=true
+            "$DOTNET_BIN" sln godot/Lwsmf.sln add godot/Lwsmf.csproj >/dev/null
+          fi
           dotnet build godot/Lwsmf.csproj -c ExportRelease
           dotnet build godot/Lwsmf.csproj -c Debug
           python tools/run_godot_headless.py \
