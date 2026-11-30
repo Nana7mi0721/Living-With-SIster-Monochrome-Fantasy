@@ -1328,7 +1328,7 @@ public partial class SaveLoadTest : Node
         }
 
         // 3. SaveSlotStore strict separation of CommonSelf vs SelfVars on op221/op222.
-        string selfSepPath = session.SlotSavePath(8);
+        string selfSepPath = session.SlotSavePath(98);
         var selfSepState = new SaveState
         {
             MapId = 1005,
@@ -1337,11 +1337,13 @@ public partial class SaveLoadTest : Node
             CommonSelf = [new EventSelfVars { Id = 1, NumMap = new Dictionary<int, int> { [600] = 222 } }]
         };
         SaveCodec.Write(selfSepPath, selfSepState);
-        Check(session.HandleSaveLoad(new SaveOp { Opcode = 221, File = new SaveTarget(8), Owner = 1, OwnerIsCommon = false, Address = Magic.SelfBase + 100 }) == 111
-              && session.HandleSaveLoad(new SaveOp { Opcode = 221, File = new SaveTarget(8), Owner = 1, OwnerIsCommon = true, Address = Magic.SelfBase + 600 }) == 222
-              && session.HandleSaveLoad(new SaveOp { Opcode = 221, File = new SaveTarget(8), Owner = 1, OwnerIsCommon = true, Address = Magic.SelfBase + 100 }) == 0,
+        int addrMap100 = Magic.SelfBase + 1 * Magic.SelfGroupStride;
+        int addrCe600 = Magic.SelfBase + 6 * Magic.SelfGroupStride;
+        Check(session.HandleSaveLoad(new SaveOp { Opcode = 221, File = new SaveTarget(98), Owner = 1, OwnerIsCommon = false, Address = addrMap100 }) == 111
+              && session.HandleSaveLoad(new SaveOp { Opcode = 221, File = new SaveTarget(98), Owner = 1, OwnerIsCommon = true, Address = addrCe600 }) == 222
+              && session.HandleSaveLoad(new SaveOp { Opcode = 221, File = new SaveTarget(98), Owner = 1, OwnerIsCommon = true, Address = addrMap100 }) == 0,
             "op221 must isolate CommonSelf from SelfVars for matching owner ID");
-        session.HandleSaveLoad(new SaveOp { Opcode = 222, File = new SaveTarget(8), Owner = 2, OwnerIsCommon = true, Address = Magic.SelfBase + 600, Value = 333 });
+        session.HandleSaveLoad(new SaveOp { Opcode = 222, File = new SaveTarget(98), Owner = 2, OwnerIsCommon = true, Address = addrCe600, Value = 333 });
         var afterWriteSep = SaveCodec.Read(selfSepPath);
         Check(afterWriteSep != null
               && afterWriteSep.CommonSelf.Any(b => b.Id == 2)
@@ -1363,8 +1365,8 @@ public partial class SaveLoadTest : Node
 
         // 5. SaveSlotStore cache key normalization across relative/dot path variants.
         var storeNorm = new SaveSlotStore(vm, view, Path.Combine(saveDir, ".", "save_01.json"));
-        string nonCanonicalSlot8 = Path.Combine(saveDir, ".", "save_08.json");
-        Check(storeNorm.ReadCachedSave(nonCanonicalSlot8).Exists,
+        string nonCanonicalSlot98 = Path.Combine(saveDir, ".", "save_98.json");
+        Check(storeNorm.ReadCachedSave(nonCanonicalSlot98).Exists,
             "ReadCachedSave must resolve non-canonical path");
         storeNorm.InvalidateSaveCache(Path.GetFullPath(selfSepPath));
         storeNorm.InvalidateSaveCache(Path.Combine(saveDir, ".", "save_01.json"));

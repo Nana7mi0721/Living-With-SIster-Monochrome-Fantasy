@@ -2077,7 +2077,7 @@ public partial class SaveImportTest : Node
             || !bigRes.Losses.Categories.Contains("opaque_template_omitted")
             || bigRes.Issues.Count < 2)
         {
-            GD.PrintErr($"HARDENING_FAILED: CORE-P1-3 HBOX template cap / long BGS skip mismatch ok={bigRes.Ok} err={bigRes.Error}");
+            GD.PrintErr($"HARDENING_FAILED: HBOX template cap / long BGS skip mismatch ok={bigRes.Ok} err={bigRes.Error}");
             return false;
         }
 
@@ -2091,7 +2091,10 @@ public partial class SaveImportTest : Node
         }
 
         // 4. RPG Global must probe as IsImportable == false and fail ImportSaveFileToSlot/ImportSystemSaveFile.
-        string globalJson = HboxRmmvSaveAdapter.BuildGlobalJson(new Dictionary<int, SaveState>());
+        string globalJson = HboxRmmvSaveAdapter.BuildGlobalJson(new Dictionary<int, SaveState>
+        {
+            [1] = new SaveState { MapId = 1005, PlayFrames = 120 }
+        });
         byte[] globalBytes = Encoding.ASCII.GetBytes(LzStringCodec.CompressToBase64(globalJson));
         var (globalAdapter, globalProbe) = SaveFormatRegistry.Probe(globalBytes, new SaveProbeContext { FileName = "global.rpgsave" });
         if (globalAdapter == null || globalProbe.Match != SaveMatch.Exact || globalProbe.IsImportable)
