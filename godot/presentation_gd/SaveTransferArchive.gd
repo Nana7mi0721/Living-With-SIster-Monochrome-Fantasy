@@ -1146,9 +1146,10 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 				fail_error = "当前会话不支持 HBOX 存档包导入"
 				break
 			var b_cnt := int(matched_session.call("ImportHboxBundleToSaveDir", tmp_bundle))
-			if b_cnt < 0:
-				var b_err := str(matched_session.get("LastError"))
-				fail_error = "导入 HBOX 存档包失败：%s" % (b_err if not b_err.is_empty() else leaf)
+			if b_cnt <= 0:
+				var raw_err = matched_session.get("LastError")
+				var b_err := str(raw_err) if raw_err != null else ""
+				fail_error = "导入 HBOX 存档包失败：%s" % (b_err if not b_err.is_empty() else "HBOX 存档包内没有可导入的有效存档")
 				break
 			imported += b_cnt
 			continue

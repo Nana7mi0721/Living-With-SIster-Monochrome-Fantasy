@@ -112,7 +112,7 @@ public partial class TerrainBridge : Godot.Node
         if (_terrain == null || _width <= 0 || _height <= 0) return Array.Empty<byte>();
         int w = _width;
         int h = _height;
-        var masks = new byte[w * h];
+        var masks = new byte[checked(w * h)];
         for (int y = 0; y < h; y++)
         {
             int row = y * w;

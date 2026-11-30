@@ -24,4 +24,8 @@
   <ItemGroup Condition="'$(Configuration)' == 'ExportRelease' Or '$(Configuration)' == 'Release'">
     <Compile Remove="tests/**/*.cs" />
   </ItemGroup>
+
+  <ItemGroup Condition="'$(PublishAot)' == 'true' And $([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('ios'))">
+    <DirectPInvoke Include="__Internal" />
+  </ItemGroup>
 </Project>

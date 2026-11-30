@@ -443,6 +443,19 @@ func _ready() -> void:
 	var prompt_rect := bottom_prompt.bubble_rect()
 	if avoided_rect.intersects(prompt_rect) or avoided_rect.end.y > prompt_rect.position.y - 8.0 + 0.1 or avoided_rect.position.y < 48.0:
 		failures.append("tall touch choice must stay above open bottom MessageWindow (choice=%s msg=%s)" % [str(avoided_rect), str(prompt_rect)])
+	bottom_prompt.set_bottom_safe_inset(24.0)
+	var lifted_prompt_rect := bottom_prompt.bubble_rect()
+	var lifted_choice_rect := choice.window_rect()
+	if not is_equal_approx(lifted_prompt_rect.end.y, MessageWindow.BUBBLE_BOTTOM - 24.0):
+		failures.append("bottom_safe_inset(24) must lift bubble bottom by 24px (got %.1f)" % lifted_prompt_rect.end.y)
+	if lifted_choice_rect.intersects(lifted_prompt_rect) or lifted_choice_rect.end.y > lifted_prompt_rect.position.y - 8.0 + 0.1:
+		failures.append("choice bottom_limit_provider must clear lifted MessageWindow (choice=%s msg=%s)" % [str(lifted_choice_rect), str(lifted_prompt_rect)])
+	bottom_prompt.set_bottom_safe_inset(100.0)
+	if not is_equal_approx(bottom_prompt.bubble_rect().end.y, MessageWindow.BUBBLE_BOTTOM - 64.0):
+		failures.append("bottom_safe_inset must clamp at 64px (got %.1f)" % bottom_prompt.bubble_rect().end.y)
+	bottom_prompt.set_bottom_safe_inset(0.0)
+	if not is_equal_approx(bottom_prompt.bubble_rect().end.y, MessageWindow.BUBBLE_BOTTOM):
+		failures.append("bottom_safe_inset(0) must restore BUBBLE_BOTTOM (got %.1f)" % bottom_prompt.bubble_rect().end.y)
 	choice.open(PackedStringArray(["是", "否"]), Vector2(512, 220), true, 0)
 	if not is_equal_approx(choice.window_rect().get_center().y, 288.0):
 		failures.append("short choice with open bottom MessageWindow must keep center y=288 (got %s)" % str(choice.window_rect()))
@@ -452,6 +465,20 @@ func _ready() -> void:
 		failures.append("tall choice with centered MessageWindow must keep center y=288 (got %s)" % str(choice.window_rect()))
 	choice.bottom_limit_provider = Callable()
 	bottom_prompt.close()
+	choice.close()
+	choice.set_touch_mode(false)
+
+	# Changing touch_mode while ChoiceWindow is open is deferred until the next open().
+	choice.open(PackedStringArray(["Opt A", "Opt B"]), Vector2(260, 220), true, 0)
+	var desktop_lh := choice.line_height()
+	var desktop_rect := choice.window_rect()
+	choice.set_touch_mode(true)
+	if not is_equal_approx(choice.line_height(), desktop_lh) or not choice.window_rect().is_equal_approx(desktop_rect):
+		failures.append("set_touch_mode while open must not shift line_height or window_rect mid-choice (lh=%.1f rect=%s)" % [choice.line_height(), str(choice.window_rect())])
+	choice.open(PackedStringArray(["Opt A", "Opt B"]), Vector2(260, 220), true, 0)
+	if not is_equal_approx(choice.line_height(), ChoiceWindow.TOUCH_LINE_HEIGHT) or choice.window_rect().size.y <= desktop_rect.size.y:
+		failures.append("deferred touch_mode must apply on next ChoiceWindow.open() (lh=%.1f rect=%s)" % [choice.line_height(), str(choice.window_rect())])
+	choice.close()
 	choice.set_touch_mode(false)
 
 	# Large \f[32] glyphs expand bubble height without clipping, and confirm fast-forward stops at next \! wait.
@@ -498,6 +525,10 @@ func _ready() -> void:
 	if overlays.backlog_open():
 		failures.append("open_backlog must stay blocked while title_confirm is open")
 	overlays.cancel_title_confirm()
+	var prefs_probe := DisplayAndHotkeyPrefs.new()
+	var safe_insets: Dictionary = prefs_probe.apply_safe_area(self, overlays)
+	if DisplayServer.get_name() == "headless" and not safe_insets.is_empty():
+		failures.append("apply_safe_area must return empty Dictionary in headless mode (got %s)" % str(safe_insets))
 
 	# 4d. TextStyleEngine core rules, MessageWindow \N/\E outline state, and ChoiceWindow unexpanded tokens.
 	var engine_align := _TextStyleEngine.parse_lines("<C>Mid<L>\nLeftNext", {

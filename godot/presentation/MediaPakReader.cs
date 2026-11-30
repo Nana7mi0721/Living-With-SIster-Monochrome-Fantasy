@@ -375,6 +375,19 @@ public partial class MediaPakReader : RefCounted
         }
     }
 
+    /// <summary>Returns the uncompressed byte size of an entry, or 0 when absent or closed.</summary>
+    public long GetEntrySize(string name)
+    {
+        lock (_gate)
+        {
+            if (_file == null || !TryFind(name, out Entry? entry) || entry == null)
+            {
+                return 0;
+            }
+            return entry.Size > long.MaxValue ? 0 : (long)entry.Size;
+        }
+    }
+
     /// <summary>
     /// Reads one file by path. Returns null when absent or damaged; a damaged body
     /// sets <see cref="LastError"/> instead of being returned silently.
@@ -431,42 +444,13 @@ public partial class MediaPakReader : RefCounted
     {
         lock (_gate)
         {
-            if (_file == null)
+            if (!TryReadPooledEntryLocked(name, out Entry entry, out byte[] rented, out int size))
             {
-                _lastError = "media pack is not open";
                 return null;
             }
-            if (!TryFind(name, out Entry? entry) || entry == null)
-            {
-                _lastError = "";
-                return null;
-            }
-            if (entry.Size > MaxEntryBytes || entry.Size > (ulong)_file.Length)
-            {
-                _lastError = $"{entry.Path} exceeds maximum readable entry size";
-                return null;
-            }
-            int size = (int)entry.Size;
-            if (size <= 0)
-            {
-                _lastError = $"media pack entry {entry.Path} is empty";
-                return null;
-            }
-
-            byte[] rented = ArrayPool<byte>.Shared.Rent(size);
             try
             {
-                _file.Position = (long)entry.Offset;
                 Span<byte> span = rented.AsSpan(0, size);
-                _file.ReadExactly(span);
-                XorBytes(span, entry.Offset);
-                uint actual = Crc32(span);
-                if (actual != entry.Crc)
-                {
-                    _lastError = $"media pack CRC mismatch for {entry.Path}: expected {entry.Crc:X8}, got {actual:X8}";
-                    return null;
-                }
-
                 string format = SniffImageFormat(span, Path.GetExtension(entry.Path));
                 var image = new Image();
                 Error err = format switch
@@ -487,16 +471,127 @@ public partial class MediaPakReader : RefCounted
                 _lastError = "";
                 return image;
             }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            finally
             {
-                _lastError = error.Message;
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Decodes one packed audio entry directly via a pooled byte buffer so large BGM tracks
+    /// do not churn the .NET LOH or cross the GDScript boundary as PackedByteArray copies.
+    /// </summary>
+    public AudioStream? ReadAudioStream(string name)
+    {
+        lock (_gate)
+        {
+            if (!TryReadPooledEntryLocked(name, out Entry entry, out byte[] rented, out int size))
+            {
                 return null;
+            }
+            try
+            {
+                ReadOnlySpan<byte> span = rented.AsSpan(0, size);
+                string format = SniffAudioFormat(span, Path.GetExtension(entry.Path));
+                AudioStream? stream = format switch
+                {
+                    "ogg" => AudioStreamOggVorbis.LoadFromBuffer(span),
+                    "mp3" => AudioStreamMP3.LoadFromBuffer(span),
+                    "wav" => AudioStreamWav.LoadFromBuffer(span.ToArray()),
+                    _ => null
+                };
+                if (stream == null)
+                {
+                    _lastError = $"failed to decode audio {entry.Path} ({format})";
+                    return null;
+                }
+                _lastError = "";
+                return stream;
             }
             finally
             {
                 ArrayPool<byte>.Shared.Return(rented);
             }
         }
+    }
+
+    private bool TryReadPooledEntryLocked(string name, out Entry entry, out byte[] rented, out int size)
+    {
+        entry = null!;
+        rented = Array.Empty<byte>();
+        size = 0;
+
+        if (_file == null)
+        {
+            _lastError = "media pack is not open";
+            return false;
+        }
+        if (!TryFind(name, out Entry? found) || found == null)
+        {
+            _lastError = "";
+            return false;
+        }
+        if (found.Size > MaxEntryBytes || found.Size > (ulong)_file.Length)
+        {
+            _lastError = $"{found.Path} exceeds maximum readable entry size";
+            return false;
+        }
+        size = (int)found.Size;
+        if (size <= 0)
+        {
+            _lastError = $"media pack entry {found.Path} is empty";
+            return false;
+        }
+
+        byte[] buf = ArrayPool<byte>.Shared.Rent(size);
+        try
+        {
+            _file.Position = (long)found.Offset;
+            Span<byte> span = buf.AsSpan(0, size);
+            _file.ReadExactly(span);
+            XorBytes(span, found.Offset);
+            uint actual = Crc32(span);
+            if (actual != found.Crc)
+            {
+                ArrayPool<byte>.Shared.Return(buf);
+                _lastError = $"media pack CRC mismatch for {found.Path}: expected {found.Crc:X8}, got {actual:X8}";
+                return false;
+            }
+            entry = found;
+            rented = buf;
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+            _lastError = error.Message;
+            return false;
+        }
+    }
+
+    private static string SniffAudioFormat(ReadOnlySpan<byte> bytes, string fallbackExtension)
+    {
+        if (bytes.Length >= 4
+            && bytes[0] == 0x4F && bytes[1] == 0x67 && bytes[2] == 0x67 && bytes[3] == 0x53)
+        {
+            return "ogg";
+        }
+        if (bytes.Length >= 12
+            && bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46
+            && bytes[8] == 0x57 && bytes[9] == 0x41 && bytes[10] == 0x56 && bytes[11] == 0x45)
+        {
+            return "wav";
+        }
+        if (bytes.Length >= 3 && bytes[0] == 0x49 && bytes[1] == 0x44 && bytes[2] == 0x33)
+        {
+            return "mp3";
+        }
+        if (bytes.Length >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+        {
+            return "mp3";
+        }
+        return fallbackExtension.TrimStart('.').ToLowerInvariant();
     }
 
     private static string SniffImageFormat(ReadOnlySpan<byte> bytes, string fallbackExtension)

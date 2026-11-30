@@ -86,14 +86,10 @@ echo "[2/38] build core library"
 # class cache has to exist before any tests_gd scene runs in parallel.
 # Isolate editor config dirs so host EditorSettings (update checks, ADB, concurrent editor runs) cannot block --quit.
 echo "[13/38] gdscript class cache"
-mkdir -p "$ROOT_TEMP/appdata" "$ROOT_TEMP/localappdata" "$ROOT_TEMP/xdg_cfg" "$ROOT_TEMP/xdg_data"
-APPDATA="$ROOT_TEMP/appdata" LOCALAPPDATA="$ROOT_TEMP/localappdata" \
-  XDG_CONFIG_HOME="$ROOT_TEMP/xdg_cfg" XDG_DATA_HOME="$ROOT_TEMP/xdg_data" \
-  "$PYTHON" "$IMO/tools/run_godot_test.py" \
-  --godot "$GODOT" --project "$IMO/godot" \
-  --timeout 60 --quit-after 0 --no-check-only --quiet-pass \
-  --log "$IMO/reports/gd_class_cache.log" \
-  -- --import --quit
+"$PYTHON" "$IMO/tools/run_godot_headless.py" \
+  --godot "$GODOT" --dotnet "$DOTNET" --project "$IMO/godot" \
+  --mode import --timeout 60 --quiet \
+  --log "$IMO/reports/gd_class_cache.log"
 
 run_godot_marker() {
   local label="$1"

@@ -8,6 +8,7 @@
 
 | 文档 | 审查日期 | 范围与主题 | 关键结论与状态 |
 | :--- | :---: | :--- | :--- |
+| [consolidated_audit_and_fix_plan_db8d6491_2026_11_30.md](consolidated_audit_and_fix_plan_db8d6491_2026_11_30.md) | 2026-11-30 | **`db8d6491` 验收复审与多端深度优化统一整改** | 收口 2 P0 / 7 P1 / 9 P2（iOS 桥接实例调用与 AOT 符号保护、防重入、零分配轮询、分级 GC、`ReadAudioStream`、`AssetDB` 真实像素记账与 BGM 2 槽缓存、iOS 15 `UTType`/安全区、Android `ACCESS_USERDATA`、长按震动与提示卡、Windows CI 同步等，见 D-110） |
 | [review_c571da01_and_ios_ux_fix_plan_2026_11_30.md](review_c571da01_and_ios_ux_fix_plan_2026_11_30.md) | 2026-11-30 | **`c571da01` 审阅收口与三项移动端/iOS 新需求整改** | 收口 FIX-1..3 与 REV-1..4（iOS 后台停绘/`TrimManagedMemory`、原生 `UIDocumentPickerViewController` 静态库桥接、选项页触控滑动取反、Win/Android 冷导入与 HBOX 事务/编解码加固，见 D-109） |
 | [ios_ci_cold_import_and_github_retry_fix_2026_11_29.md](ios_ci_cold_import_and_github_retry_fix_2026_11_29.md) | 2026-11-29 | **iOS CI 冷导入与 GitHub 拉取重试修复** | 定位 `VmController` 冷导入失败源于干净 CI 缺少 Debug 程序集，补齐 Release+Debug 双构建；GitHub `IncompleteRead`/超时/5xx 增加有限重试与下载长度校验 |
 | [review_dfc5e89c_conflict_free_fix_plan_2026_11_28.md](review_dfc5e89c_conflict_free_fix_plan_2026_11_28.md) | 2026-11-28 | **Commit `dfc5e89c` 增量 Review 与无冲突修复方案** | 逐条核实并无冲突收口 7 P1 / 10 P2 / 5 P3（启动遮罩输入/帧阻塞、存档 ZIP 大小写规范化、旧档 `mds1Count` OOM 守卫、`Sys24` 损坏档回退、`WindowIcons` 句柄安全、CI Pillow/venv、密钥脱敏、`ChoiceWindow` 底部防撞与描边、`_slots_in_span`、热键迁移、`MapEventSelfVars` 回写等），补齐三端单测并通过门禁校验 |

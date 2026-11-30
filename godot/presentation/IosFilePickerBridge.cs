@@ -14,11 +14,14 @@ public partial class IosFilePickerBridge : RefCounted
 {
     private const int PathBufferBytes = 4096;
 
-    [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
-    private static extern void lwsmf_ios_present_import_picker();
+    private readonly byte[] _pollBuf = new byte[PathBufferBytes];
+    private readonly Godot.Collections.Dictionary _emptyResult = new();
 
     [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
-    private static extern void lwsmf_ios_present_export_picker(
+    private static extern int lwsmf_ios_present_import_picker();
+
+    [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int lwsmf_ios_present_export_picker(
         [MarshalAs(UnmanagedType.LPUTF8Str)] string sourcePath,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string suggestedName);
 
@@ -28,7 +31,7 @@ public partial class IosFilePickerBridge : RefCounted
         int bufLen,
         out int outStatus);
 
-    public static bool IsAvailable() => OperatingSystem.IsIOS();
+    public bool IsAvailable() => OperatingSystem.IsIOS();
 
     public bool PickImportFile()
     {
@@ -36,8 +39,7 @@ public partial class IosFilePickerBridge : RefCounted
         {
             return false;
         }
-        lwsmf_ios_present_import_picker();
-        return true;
+        return lwsmf_ios_present_import_picker() != 0;
     }
 
     public bool ExportFile(string sourcePath, string suggestedName)
@@ -46,29 +48,28 @@ public partial class IosFilePickerBridge : RefCounted
         {
             return false;
         }
-        lwsmf_ios_present_export_picker(sourcePath, suggestedName ?? "");
-        return true;
+        return lwsmf_ios_present_export_picker(sourcePath, suggestedName ?? "") != 0;
     }
 
     public Godot.Collections.Dictionary PollResult()
     {
-        var result = new Godot.Collections.Dictionary();
         if (!OperatingSystem.IsIOS())
         {
-            return result;
+            return _emptyResult;
         }
 
-        byte[] buf = new byte[PathBufferBytes];
-        if (lwsmf_ios_poll_picker_result(buf, buf.Length, out int status) == 0)
+        if (lwsmf_ios_poll_picker_result(_pollBuf, _pollBuf.Length, out int status) == 0)
         {
-            return result;
+            return _emptyResult;
         }
 
-        int nulIndex = Array.IndexOf(buf, (byte)0);
-        int byteCount = nulIndex >= 0 ? nulIndex : buf.Length;
-        string path = byteCount > 0 ? Encoding.UTF8.GetString(buf, 0, byteCount) : "";
-        result["status"] = status;
-        result["path"] = path;
-        return result;
+        int nulIndex = Array.IndexOf(_pollBuf, (byte)0);
+        int byteCount = nulIndex >= 0 ? nulIndex : _pollBuf.Length;
+        string path = byteCount > 0 ? Encoding.UTF8.GetString(_pollBuf, 0, byteCount) : "";
+        return new Godot.Collections.Dictionary
+        {
+            ["status"] = status,
+            ["path"] = path,
+        };
     }
 }

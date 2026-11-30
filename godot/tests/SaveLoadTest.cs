@@ -1234,6 +1234,39 @@ public partial class SaveLoadTest : Node
                 $"MediaPakReader 8-byte XorBytes involution mismatch at length {len}");
         }
 
+        var iosPicker = new IosFilePickerBridge();
+        if (!OperatingSystem.IsIOS())
+        {
+            Check(!iosPicker.IsAvailable(), "IosFilePickerBridge.IsAvailable() must be false on non-iOS hosts");
+            Check(!iosPicker.PickImportFile(), "IosFilePickerBridge.PickImportFile() must return false on non-iOS hosts");
+            Check(!iosPicker.ExportFile(savePath, "save.zip"), "IosFilePickerBridge.ExportFile() must return false on non-iOS hosts");
+            Check(iosPicker.PollResult().Count == 0, "IosFilePickerBridge.PollResult() must return an empty dictionary on non-iOS hosts");
+        }
+
+        using (var pakAudioReader = new MediaPakReader())
+        {
+            Check(pakAudioReader.Open("res://tests/fixtures/media_pack_tiny.pak"),
+                "MediaPakReader must open tiny fixture pack for audio/size checks");
+            if (pakAudioReader.IsOpen)
+            {
+                Check(pakAudioReader.GetEntrySize("SE/test.wav") > 0,
+                    "MediaPakReader.GetEntrySize must return positive byte length for SE/test.wav");
+                Check(pakAudioReader.GetEntrySize("no/such.wav") == 0,
+                    "MediaPakReader.GetEntrySize must return 0 for absent entry");
+                using AudioStream? wavStream = pakAudioReader.ReadAudioStream("SE/test.wav");
+                Check(wavStream is AudioStreamWav,
+                    $"MediaPakReader.ReadAudioStream must decode SE/test.wav to AudioStreamWav (got {wavStream?.GetType().Name ?? "null"} err={pakAudioReader.LastError})");
+                Check(pakAudioReader.ReadAudioStream("no/such.wav") == null,
+                    "MediaPakReader.ReadAudioStream must return null for absent entry");
+            }
+        }
+
+        var trimProbe = new GameSessionController();
+        trimProbe.TrimManagedMemory(false);
+        trimProbe.TrimManagedMemory(true);
+        trimProbe.Free();
+        Check(true, "GameSessionController.TrimManagedMemory(false/true) completed cleanly");
+
         try { Directory.Delete(saveDir, true); }
         catch (IOException) { }
 

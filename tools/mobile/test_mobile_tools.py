@@ -651,11 +651,19 @@ class MobileToolsTest(unittest.TestCase):
         ios_script = (REPO_ROOT / "tools/package_ios.sh").read_text(encoding="utf-8")
         for flag in (
             "STRIP_INSTALLED_PRODUCT=YES",
+            "STRIP_STYLE=non-global",
             "DEPLOYMENT_POSTPROCESSING=YES",
             "COPY_PHASE_STRIP=YES",
             "DEBUG_INFORMATION_FORMAT=dwarf",
+            "$(PROJECT_DIR)/native/liblwsmf_ios_picker.a",
+            "UniformTypeIdentifiers",
+            "xcrun nm -gU",
+            "dyld_info -exports",
+            "--extra-root",
         ):
             self.assertIn(flag, ios_script)
+        self.assertNotIn('rm -rf "$STAGE_DIR" "$DERIVED_DATA" "$IOS_NATIVE_DIR"', ios_script)
+        self.assertIn('rm -rf "$STAGE_DIR" "$DERIVED_DATA"', ios_script)
 
         iss_tmpl = (REPO_ROOT / "tools/installer/lwsmf.iss.tmpl").read_text(encoding="utf-8")
         self.assertIn("Compression=lzma2/ultra64", iss_tmpl)
@@ -2116,6 +2124,10 @@ class MobileToolsTest(unittest.TestCase):
         self.assertIn('VENV_DIR="$RUNNER_TEMP/pyvenv"', tpl_wf)
         self.assertIn('echo "PYTHON_BIN=$VENV_DIR/bin/python" >> "$GITHUB_ENV"', tpl_wf)
         self.assertIn("--allow-placeholder", tpl_wf)
+        self.assertIn('cygpath -m "$(pwd)"', tpl_wf)
+        self.assertIn("dotnet build godot/Lwsmf.csproj -c Debug", tpl_wf)
+        self.assertIn("python tools/run_godot_headless.py", tpl_wf)
+        self.assertNotIn("--import --quit || true", tpl_wf)
 
         ci_wf = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         for target in (
@@ -2162,8 +2174,13 @@ class MobileToolsTest(unittest.TestCase):
             and_script.index('build "$(to_win_path "$ROOT/godot/Lwsmf.csproj")" -c Debug'),
             and_script.index("--mode import"),
         )
+        self.assertIn("--timeout 60", and_script)
+        self.assertNotRegex(and_script, r"--timeout 30\b")
         self.assertNotIn("--quiet || true", and_script)
         self.assertIn("SCRIPT ERROR:|Parse Error:", and_script)
+
+        godot_check = (REPO_ROOT / "tools/godot_check.sh").read_text(encoding="utf-8")
+        self.assertIn("run_godot_headless.py", godot_check)
 
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -2184,6 +2201,8 @@ class MobileToolsTest(unittest.TestCase):
             (real_mac_home / "Library/Application Support/Godot/export_templates/4.7.2.stable.mono/version.txt").write_text(
                 "4.7.2.stable.mono\n", encoding="utf-8"
             )
+            (real_mac_home / ".nuget/NuGet").mkdir(parents=True)
+            (real_mac_home / ".nuget/NuGet/NuGet.Config").write_text("<configuration/>\n", encoding="utf-8")
             mac_base_env = {k: v for k, v in os.environ.items() if k not in ("NUGET_PACKAGES", "DOTNET_CLI_HOME")}
             mac_base_env["HOME"] = str(real_mac_home)
             with mock.patch.object(sys, "platform", "darwin"):
@@ -2198,6 +2217,7 @@ class MobileToolsTest(unittest.TestCase):
             mac_godot_dir = t / "iso_mac/mac_home/Library/Application Support/Godot"
             self.assertTrue((mac_godot_dir / "editor_settings-4.7.tres").is_file())
             self.assertTrue((mac_godot_dir / "export_templates/4.7.2.stable.mono/version.txt").is_file())
+            self.assertTrue((t / "iso_mac/mac_home/.nuget/NuGet/NuGet.Config").is_file())
 
             out_bin = t / "Lwsmf.exe"
             # Teardown hang after export output exists and shutdown_adb_on_exit prints recovers cleanly.

@@ -120,6 +120,8 @@ def _prepare_isolated_config(
         target_data_dir = godot_cfg_dir
         env.setdefault("NUGET_PACKAGES", str(real_home / ".nuget/packages"))
         env.setdefault("DOTNET_CLI_HOME", str(real_home))
+        if (real_home / ".nuget/NuGet").is_dir():
+            _link_or_copy_dir(real_home / ".nuget/NuGet", darwin_home / ".nuget/NuGet")
         env["HOME"] = str(darwin_home)
     elif os.name == "nt":
         host_appdata = base_env.get("APPDATA", "").strip() or str(Path.home() / "AppData/Roaming")

@@ -413,7 +413,7 @@ ANDROID_EXPORT_LOG="$ROOT/work/out/package_android_export.log"
   --dotnet "$DOTNET" \
   --project "$(to_win_path "$ROOT/godot")" \
   --mode import \
-  --timeout 30 \
+  --timeout 60 \
   --log "$(to_win_path "$ANDROID_IMPORT_LOG")" \
   --quiet
 "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/run_godot_headless.py")" \

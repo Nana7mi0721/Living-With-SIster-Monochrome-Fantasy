@@ -310,6 +310,53 @@ func _ready() -> void:
 		failures.append("AssetDB must reuse an injected shared MediaPakReader")
 	AssetDB.release_shared_media_pak(pack_path)
 
+	# 9. Pixel-format byte accounting (L8 = 1 byte/px vs RGBA8 = 4 bytes/px).
+	var fmt_dir := base.path_join("fmt_probe")
+	DirAccess.make_dir_recursive_absolute(fmt_dir)
+	var l8_img := Image.create(16, 16, false, Image.FORMAT_L8)
+	l8_img.fill(Color(0.5, 0.5, 0.5, 1.0))
+	l8_img.save_png(fmt_dir.path_join("gray_16.png"))
+	var rgba8_img := Image.create(16, 16, false, Image.FORMAT_RGBA8)
+	rgba8_img.fill(Color(0.5, 0.5, 0.5, 1.0))
+	rgba8_img.save_png(fmt_dir.path_join("rgba_16.png"))
+	if AssetDB._image_byte_size(l8_img) != 16 * 16 or AssetDB._image_byte_size(rgba8_img) != 16 * 16 * 4:
+		failures.append("_image_byte_size must account L8 at 1 B/px and RGBA8 at 4 B/px")
+	var l8_db := AssetDB.new(fmt_dir)
+	var rgba8_db := AssetDB.new(fmt_dir)
+	if l8_db.texture("gray_16.png") == null or rgba8_db.texture("rgba_16.png") == null:
+		failures.append("pixel-format probe textures should load")
+	elif l8_db.used_bytes != 16 * 16 or l8_db.used_bytes >= rgba8_db.used_bytes:
+		failures.append("L8 texture used_bytes (%d) must equal w*h (%d) and stay below RGBA8 (%d)" % [l8_db.used_bytes, 16 * 16, rgba8_db.used_bytes])
+
+	# 10. Long-audio 2-slot MRU cache isolates BGM/BGS from texture byte budget, and on_low_memory clears both.
+	var bgm_dir := base.path_join("bgm_probe")
+	DirAccess.make_dir_recursive_absolute(bgm_dir.path_join("BGM"))
+	DirAccess.make_dir_recursive_absolute(bgm_dir.path_join("Picture"))
+	var pic_img := Image.create(32, 32, false, Image.FORMAT_RGBA8)
+	pic_img.fill(Color.WHITE)
+	pic_img.save_png(bgm_dir.path_join("Picture/keep.png"))
+	for i in range(1, 4):
+		_write_silence_wav(bgm_dir.path_join("BGM/bgm_%d.wav" % i), 16)
+	var bgm_only_db := AssetDB.new(bgm_dir, AssetDB.MemoryPolicy.new("ios", 4096, 0.0, false))
+	if bgm_only_db.audio("BGM/bgm_1.wav") == null or bgm_only_db.audio("BGM/bgm_2.wav") == null or bgm_only_db.audio("BGM/bgm_3.wav") == null:
+		failures.append("BGM wav files should decode")
+	elif bgm_only_db.used_bytes != 0:
+		failures.append("BGM/BGS tracks must not add to main cache used_bytes (got %d)" % bgm_only_db.used_bytes)
+	if bgm_only_db.has_cached("BGM/bgm_1.wav", "audio") or not bgm_only_db.has_cached("BGM/bgm_2.wav", "audio") or not bgm_only_db.has_cached("BGM/bgm_3.wav", "audio"):
+		failures.append("2-slot long audio cache must evict oldest entry and keep latest 2")
+
+	var mix_db := AssetDB.new(bgm_dir, AssetDB.MemoryPolicy.new("ios", 4096, 0.0, false))
+	if mix_db.texture("Picture/keep.png") == null:
+		failures.append("Picture/keep.png should load")
+	var tex_bytes_before_bgm := mix_db.used_bytes
+	for i in range(1, 4):
+		mix_db.audio("BGM/bgm_%d.wav" % i)
+	if not mix_db.has_cached("Picture/keep.png", "texture") or mix_db.used_bytes != tex_bytes_before_bgm:
+		failures.append("loading 3 BGM tracks must not evict pre-cached textures or change used_bytes")
+	var cleared_total := mix_db.on_low_memory()
+	if cleared_total != 3 or mix_db.used_bytes != 0 or mix_db.has_cached("Picture/keep.png", "texture") or mix_db.has_cached("BGM/bgm_2.wav", "audio") or mix_db.has_cached("BGM/bgm_3.wav", "audio"):
+		failures.append("on_low_memory must clear both _cache and _long_audio_cache (evicted=%d used=%d)" % [cleared_total, mix_db.used_bytes])
+
 	if failures.is_empty():
 		print("ASSETDB_TEST_OK")
 		get_tree().quit(0)

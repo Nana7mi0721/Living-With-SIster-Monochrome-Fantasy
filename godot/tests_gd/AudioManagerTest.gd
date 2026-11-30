@@ -209,6 +209,25 @@ func _ready() -> void:
 	_expect(mixer.player_for(AudioManager.CHANNEL_BGM).stream == assets.audio("Sound/stub.wav"),
 		"idle BGS lets BGM reuse cached stream without duplicating")
 
+	# 14. Background resume still calls play() if OS stopped underlying playback while stream_paused remained true.
+	mixer.reset()
+	_expect(mixer.play(AudioManager.CHANNEL_BGM, "Sound/stub.wav", 80, 0, 120, 0), "bgm play before interruption")
+	mixer.pause_for_background()
+	var interrupted_player := mixer.player_for(AudioManager.CHANNEL_BGM)
+	mixer._paused_playing[AudioManager.CHANNEL_BGM] = true
+	mixer._paused_positions[AudioManager.CHANNEL_BGM] = 0.25
+	interrupted_player.stop()
+	interrupted_player.stream_paused = true
+	mixer.set_master_volumes(50, 100, 100)
+	mixer.resume_from_background()
+	_expect(not interrupted_player.stream_paused, "resume_from_background clears stream_paused after interruption")
+	_expect(interrupted_player.playing, "resume_from_background restarts playback when player stopped despite stream_paused")
+	_expect(is_equal_approx(interrupted_player.volume_db, mixer._channel_volume_db(AudioManager.CHANNEL_BGM, 80)),
+		"resume_from_background recalibrates volume_db on interrupted stream")
+	_expect(is_equal_approx(interrupted_player.pitch_scale, 1.2),
+		"resume_from_background recalibrates pitch_scale on interrupted stream")
+	mixer.set_master_volumes(100, 100, 100)
+
 	mixer.reset()
 	if failures == 0:
 		print("AUDIO_MANAGER_TEST_OK checks=%d" % checks)

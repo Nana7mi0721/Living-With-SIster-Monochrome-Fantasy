@@ -77,6 +77,7 @@ var hover_enabled := false
 var paused := false
 var _choice_attached := false
 var position_mode: int = _WolfConst.MSG_POS_BOTTOM
+var bottom_safe_inset := 0.0
 
 var _chars: Array = []        # [{ch, color, x, y, size, line, outline, instant}]
 var _draw_batches: Array = [] # [{start, count, text, x, y, size, color, outline}]
@@ -320,6 +321,17 @@ func set_position_mode(mode: int) -> void:
 		queue_redraw()
 
 
+func set_bottom_safe_inset(inset_px: float) -> void:
+	var clamped := clampf(inset_px, 0.0, 64.0)
+	if is_equal_approx(bottom_safe_inset, clamped):
+		return
+	bottom_safe_inset = clamped
+	if visible_window:
+		_layout()
+		_sync_backing_nodes()
+		queue_redraw()
+
+
 func bubble_rect() -> Rect2:
 	if position_mode == _WolfConst.MSG_POS_CENTER:
 		var max_h := CENTER_SAFE_BOTTOM - CENTER_SAFE_TOP
@@ -330,7 +342,7 @@ func bubble_rect() -> Rect2:
 	var pad_y := _bubble_padding_y()
 	var step := float(FONT_SIZE) + _effective_line_gap()
 	var content_h := maxf(float(maxi(1, _lines)) * step, _bubble_content_height)
-	var bottom := BUBBLE_BOTTOM
+	var bottom := BUBBLE_BOTTOM - bottom_safe_inset
 	var max_bubble_h := maxf(WINDOW_SIZE.y, content_h + pad_y * 2.0 + BUBBLE_CURSOR_RESERVE)
 	var height := clampf(
 		maxf(BUBBLE_MIN_HEIGHT, content_h + pad_y * 2.0 + BUBBLE_CURSOR_RESERVE),

@@ -945,6 +945,7 @@ func _ready() -> void:
 	_test_mobile_4issues_regression(script, failures)
 	_test_ci_and_ux_fixes_regression(script, failures)
 	_test_ios_background_picker_and_hbox_regression(script, failures)
+	_test_ios_plat_ux_p2_regression(script, failures)
 
 	if failures.is_empty():
 		print("GAME_ROOT_TEST_OK")
@@ -2309,11 +2310,20 @@ func _test_ci_and_ux_fixes_regression(script, failures: Array[String]) -> void:
 
 class _TestStubIosPicker extends RefCounted:
 	var next_result: Dictionary = {}
+	var poll_calls := 0
 
 	func PollResult() -> Dictionary:
+		poll_calls += 1
 		var res := next_result
 		next_result = {}
 		return res
+
+
+class _TestStubEventSource extends RefCounted:
+	var active_events: Array[int] = []
+
+	func HasEvent(event_id: int) -> bool:
+		return event_id in active_events
 
 
 class _TestStubHboxSession extends RefCounted:
@@ -2499,6 +2509,163 @@ func _test_ios_background_picker_and_hbox_regression(script, failures: Array[Str
 
 	root.overlays.close_save_transfer()
 	_remove_test_tree(test_abs)
+	remove_child(root)
+	root.queue_free()
+
+
+func _test_ios_plat_ux_p2_regression(script, failures: Array[String]) -> void:
+	# 1. PlayOverlays.SAVE_ARCHIVE_MAX_BYTES must match SaveTransferArchive.SAVE_ARCHIVE_MAX_BYTES (256 MiB).
+	if PlayOverlays.SAVE_ARCHIVE_MAX_BYTES != 256 * 1024 * 1024 \
+			or PlayOverlays.SAVE_ARCHIVE_MAX_BYTES != SaveTransferArchive.SAVE_ARCHIVE_MAX_BYTES:
+		failures.append("PlayOverlays.SAVE_ARCHIVE_MAX_BYTES must equal 256 MiB and match SaveTransferArchive")
+
+	# 2. IosFilePickerBridge GDScript instantiation & instance IsAvailable/PollResult contract.
+	var picker_script := preload("res://presentation/IosFilePickerBridge.cs")
+	var bridge: Object = picker_script.new()
+	if bridge == null:
+		failures.append("IosFilePickerBridge.new() must return a valid instance")
+	else:
+		if not bridge.has_method("IsAvailable"):
+			failures.append("IosFilePickerBridge must expose instance IsAvailable()")
+		else:
+			var avail := bool(bridge.call("IsAvailable"))
+			if not OS.has_feature("ios") and avail:
+				failures.append("IosFilePickerBridge.IsAvailable() must return false on non-iOS")
+		if not bridge.has_method("PollResult"):
+			failures.append("IosFilePickerBridge must expose instance PollResult()")
+		else:
+			var polled: Variant = bridge.call("PollResult")
+			if not (polled is Dictionary):
+				failures.append("IosFilePickerBridge.PollResult() must return Dictionary")
+
+	var root = script.new()
+	add_child(root)
+
+	if not OS.has_feature("ios") and root.overlays._ensure_ios_picker() != null:
+		failures.append("PlayOverlays._ensure_ios_picker() must return null safely on non-iOS")
+
+	# 3. poll_ios_file_picker() with empty _ios_picker_mode must not call PollResult(); RESUMED must poll it when active.
+	var stub_picker := _TestStubIosPicker.new()
+	root.overlays._ios_picker = stub_picker
+	root.overlays._ios_picker_mode = ""
+	root.overlays.poll_ios_file_picker()
+	if stub_picker.poll_calls != 0:
+		failures.append("poll_ios_file_picker() must skip PollResult() when _ios_picker_mode is empty (calls=%d)" % stub_picker.poll_calls)
+
+	root.overlays._ios_picker_mode = "export"
+	stub_picker.next_result = {"status": 1, "path": ""}
+	root._notification(Node.NOTIFICATION_APPLICATION_RESUMED)
+	if stub_picker.poll_calls != 1 or not root.overlays._ios_picker_mode.is_empty():
+		failures.append("NOTIFICATION_APPLICATION_RESUMED must poll overlays.poll_ios_file_picker() (calls=%d mode=%s)" % [stub_picker.poll_calls, root.overlays._ios_picker_mode])
+
+	# Busy guard rejects concurrent iOS picker requests cleanly.
+	root.overlays.open_save_transfer(ProjectSettings.globalize_path("user://test_busy_guard_tmp"), null)
+	root.overlays._ios_picker_mode = "import"
+	if not root.overlays.is_ios_picker_active() or not root.overlays._reject_if_ios_picker_busy():
+		failures.append("PlayOverlays busy guard must reject concurrent picker start while _ios_picker_mode is active")
+	elif root.overlays._transfer_status == null or not root.overlays._transfer_status.text.contains("请先完成或取消"):
+		failures.append("PlayOverlays busy guard must report active picker prompt")
+	root.overlays._ios_picker_mode = ""
+	root.overlays.close_save_transfer()
+	root.overlays._ios_picker = null
+
+	# 4. Drawer gesture guide card visibility & dismissal persistence on isolated test path.
+	var test_hints_path := "user://test_mobile_hints_regression.cfg"
+	var test_hints_abs := ProjectSettings.globalize_path(test_hints_path)
+	if FileAccess.file_exists(test_hints_abs):
+		DirAccess.remove_absolute(test_hints_abs)
+	root.overlays.set_mobile_hints_path(test_hints_path)
+	root.overlays.set_touch_ui_enabled(true)
+	root.overlays.open_drawer()
+	if root.overlays._drawer_gesture_card == null or not root.overlays.gesture_guide_visible():
+		failures.append("Mobile quick drawer must show gesture guide card on touch UI by default")
+	root.overlays.hide_gesture_guide_card()
+	if root.overlays.gesture_guide_visible():
+		failures.append("hide_gesture_guide_card() must hide gesture guide card immediately")
+	var verify_overlays := PlayOverlays.new()
+	verify_overlays.set_mobile_hints_path(test_hints_path)
+	verify_overlays.set_touch_ui_enabled(true)
+	verify_overlays.open_drawer()
+	if verify_overlays.gesture_guide_visible():
+		failures.append("Dismissed gesture guide card state must persist across PlayOverlays instances")
+	verify_overlays.close_drawer()
+	verify_overlays.free()
+	root.overlays.close_drawer()
+	if FileAccess.file_exists(test_hints_abs):
+		DirAccess.remove_absolute(test_hints_abs)
+
+	# 5. Choice bottom limit respects bottom safe inset when message is closed.
+	root.message.close()
+	root._bottom_safe_inset = 0.0
+	root.overlays.apply_safe_area({"bottom": 24.0})
+	if absf(root._choice_bottom_limit_y() - (576.0 - 24.0 - 8.0)) > 0.1:
+		failures.append("_choice_bottom_limit_y must avoid bottom safe inset when message is closed (got %s)" % str(root._choice_bottom_limit_y()))
+	root.overlays.apply_safe_area({})
+	root._bottom_safe_inset = 0.0
+
+	# 6. _can_use_low_processor_mode() covers static menus/choices/finished messages and blocks active animations/typewriter/ios_picker.
+	if DisplayServer.get_name() == "headless" and root._can_use_low_processor_mode():
+		failures.append("_can_use_low_processor_mode() must remain false in headless mode")
+	root._window_focused = true
+	root.faulted = false
+	root.auto_advance = false
+	root._transition_frames = 0
+	root._transition_freeze_active = false
+	root.overlays._ios_picker_mode = ""
+	root.overlays.close_non_fault_modals()
+	root.message.close()
+	root.choice.close()
+	root.phase = "title"
+	if not root._can_use_low_processor_mode(true):
+		failures.append("_can_use_low_processor_mode(true) must allow idle title phase")
+	root.choice.open(PackedStringArray(["Start", "Load"]), Vector2(300, 220), false, 0)
+	if not root._can_use_low_processor_mode(true):
+		failures.append("_can_use_low_processor_mode(true) must allow static open ChoiceWindow")
+	root.choice.close()
+	root.phase = "bedroom"
+	if not root._can_use_low_processor_mode(true):
+		failures.append("_can_use_low_processor_mode(true) must allow idle bedroom phase")
+	root.message.open("typewriter active test")
+	if root._can_use_low_processor_mode(true):
+		failures.append("_can_use_low_processor_mode(true) must block while message typewriter is still revealing")
+	root.message.confirm()
+	if not root.message.finished or not root._can_use_low_processor_mode(true):
+		failures.append("_can_use_low_processor_mode(true) must allow finished static message")
+	root.message.close()
+	root._transition_frames = 2
+	if root._can_use_low_processor_mode(true):
+		failures.append("_can_use_low_processor_mode(true) must block during active transition frames")
+	root._transition_frames = 0
+	root.overlays._ios_picker_mode = "import"
+	if root._can_use_low_processor_mode(true):
+		failures.append("_can_use_low_processor_mode(true) must block while iOS picker is active")
+	root.overlays._ios_picker_mode = ""
+
+	# 7. _step_mobile_hover_toast() fires once per category (shop CE 35/84 and status CE 234) on touch UI.
+	var stub_ev := _TestStubEventSource.new()
+	root.phase = "bedroom"
+	root.faulted = false
+	root.router.touch_mode = true
+	root._mobile_hover_toast_shown = {"shop": false, "status": false}
+	root.overlays._toast_until = 0
+	root.overlays._toast_label.text = ""
+	stub_ev.active_events = [35]
+	root._step_mobile_hover_toast(stub_ev)
+	if not bool(root._mobile_hover_toast_shown["shop"]) or root.overlays._toast_label.text != "长按拖动可查看说明，短按确认":
+		failures.append("_step_mobile_hover_toast must show toast on first touch shop entry (CE 35)")
+	root.overlays._toast_label.text = ""
+	root._step_mobile_hover_toast(stub_ev)
+	if not root.overlays._toast_label.text.is_empty():
+		failures.append("_step_mobile_hover_toast must not repeat shop toast on subsequent frames")
+	stub_ev.active_events = [234]
+	root._step_mobile_hover_toast(stub_ev)
+	if not bool(root._mobile_hover_toast_shown["status"]) or root.overlays._toast_label.text != "长按拖动可查看说明，短按确认":
+		failures.append("_step_mobile_hover_toast must show toast on first touch stats/skill entry (CE 234)")
+	root.overlays._toast_label.text = ""
+	root._step_mobile_hover_toast(stub_ev)
+	if not root.overlays._toast_label.text.is_empty():
+		failures.append("_step_mobile_hover_toast must not repeat status toast on subsequent frames")
+
 	remove_child(root)
 	root.queue_free()
 

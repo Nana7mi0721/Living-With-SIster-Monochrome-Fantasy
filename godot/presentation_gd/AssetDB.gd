@@ -10,15 +10,17 @@ const MEDIA_PREFIX := "media://"
 ## pack without loading them eagerly, and caches decoded textures/audio in an LRU bounded
 ## by a byte budget (default 512 MB).
 ##
-## Textures are accounted at RGBA8 size (w*h*4) because that is what the GPU holds after
-## ImageTexture.create_from_image; audio is accounted by source byte length. Eviction drops
-## only this cache's reference so textures attached to live nodes stay alive.
+## Textures are accounted by decoded pixel-format byte size; short SE audio is accounted by
+## source byte length, while long BGM/BGS tracks live in a separate 2-slot MRU cache so
+## streaming music never evicts textures from the mobile budget. Eviction drops only this
+## cache's reference so assets attached to live nodes stay alive.
 
 const DEFAULT_BUDGET_BYTES := 512 * 1024 * 1024
 const ANDROID_BUDGET_BYTES := 128 * 1024 * 1024
 # 64 MB keeps texture memory well under Jetsam limits on 3 GB RAM iOS devices.
 const IOS_BUDGET_BYTES := 64 * 1024 * 1024
 const MOBILE_BUDGET_BYTES := ANDROID_BUDGET_BYTES
+const LONG_AUDIO_CACHE_CAPACITY := 2
 const DESKTOP_BACKGROUND_TRIM_RATIO := 1.0
 const MOBILE_BACKGROUND_TRIM_RATIO := 0.25
 # iOS Jetsam treats backgrounded processes aggressively; drop cached non-active entries on pause.
@@ -201,6 +203,7 @@ var _hd_failed: Dictionary = {}             # HD pack path -> true when it faile
 var _hd_verified: Dictionary = {}           # HD pack path -> true once it decoded
 var _cache: Dictionary = {}                 # normalized key -> Resource (insertion-ordered MRU at tail)
 var _sizes: Dictionary = {}                 # normalized key -> bytes
+var _long_audio_cache: Dictionary = {}      # normalized key -> AudioStream (2-slot MRU at tail)
 var _logged_misses: Dictionary = {}
 var _explicit_root := false
 var _injected_media_pak = null
@@ -362,6 +365,46 @@ static func _tex_cache_key(logical: String) -> String:
 
 static func _audio_cache_key(logical: String) -> String:
 	return "aud:" + _norm_key(logical)
+
+
+static func _is_long_audio_key(logical: String) -> bool:
+	var norm := _norm_key(logical)
+	return norm.begins_with("bgm/") or norm.begins_with("bgs/") or norm.contains("/bgm/") or norm.contains("/bgs/")
+
+
+func _is_long_audio_path(resolved_path: String) -> bool:
+	var rel := resolved_path
+	if rel.begins_with(MEDIA_PREFIX):
+		rel = rel.substr(MEDIA_PREFIX.length())
+	elif not root_dir.is_empty() and rel.begins_with(root_dir):
+		rel = rel.substr(root_dir.length())
+	return _is_long_audio_key(rel)
+
+
+static func _image_byte_size(image: Image) -> int:
+	if image == null:
+		return 0
+	if not image.has_mipmaps():
+		var bpp := 0
+		match image.get_format():
+			Image.FORMAT_L8, Image.FORMAT_R8:
+				bpp = 1
+			Image.FORMAT_LA8, Image.FORMAT_RG8:
+				bpp = 2
+			Image.FORMAT_RGB8:
+				bpp = 3
+			Image.FORMAT_RGBA8, Image.FORMAT_RF:
+				bpp = 4
+			Image.FORMAT_RGF:
+				bpp = 8
+			Image.FORMAT_RGBF:
+				bpp = 12
+			Image.FORMAT_RGBAF:
+				bpp = 16
+		if bpp > 0:
+			return image.get_width() * image.get_height() * bpp
+	var data := image.get_data()
+	return data.size() if data.size() > 0 else image.get_width() * image.get_height() * 4
 
 
 func set_save_dir(path: String) -> void:
@@ -532,7 +575,7 @@ func texture(logical: String) -> Texture2D:
 	var hd_image := _image_from_hd(hd_path(logical))
 	if hd_image != null:
 		var hd_tex := ImageTexture.create_from_image(hd_image)
-		_store(key, hd_tex, hd_image.get_width() * hd_image.get_height() * 4)
+		_store(key, hd_tex, _image_byte_size(hd_image))
 		return hd_tex
 	var path := resolve(logical, "texture")
 	if path.is_empty():
@@ -547,12 +590,16 @@ func texture(logical: String) -> Texture2D:
 		_record_miss(logical)
 		return null
 	var tex := ImageTexture.create_from_image(image)
-	_store(key, tex, image.get_width() * image.get_height() * 4)
+	_store(key, tex, _image_byte_size(image))
 	return tex
 
 
 func audio(logical: String) -> AudioStream:
 	var key := _audio_cache_key(logical)
+	if _long_audio_cache.has(key) and _long_audio_cache[key] is AudioStream:
+		hits += 1
+		_touch_dict(_long_audio_cache, key)
+		return _long_audio_cache[key]
 	if _cache.has(key) and _cache[key] is AudioStream:
 		hits += 1
 		_touch(key)
@@ -562,15 +609,25 @@ func audio(logical: String) -> AudioStream:
 	if path.is_empty():
 		_record_miss(logical)
 		return null
+	var is_long := _is_long_audio_key(logical) or _is_long_audio_path(path)
 	var stream: AudioStream = null
 	var size := 0
 	if path.begins_with(MEDIA_PREFIX):
-		var bytes := _bytes_from_media(path)
-		if bytes.is_empty():
-			_record_miss(logical)
-			return null
-		stream = _audio_from_bytes(bytes, path.get_extension())
-		size = bytes.size()
+		var media_rel := path.substr(MEDIA_PREFIX.length())
+		if media_pak != null and media_pak.has_method("ReadAudioStream"):
+			stream = media_pak.ReadAudioStream(media_rel)
+			if stream == null:
+				_record_miss(logical)
+				return null
+			if not is_long and media_pak.has_method("GetEntrySize"):
+				size = maxi(0, int(media_pak.GetEntrySize(media_rel)))
+		else:
+			var bytes := _bytes_from_media(path)
+			if bytes.is_empty():
+				_record_miss(logical)
+				return null
+			stream = _audio_from_bytes(bytes, path.get_extension())
+			size = bytes.size()
 	else:
 		var file := FileAccess.open(path, FileAccess.READ)
 		var header := PackedByteArray()
@@ -598,7 +655,10 @@ func audio(logical: String) -> AudioStream:
 		stream.set("loop", false)
 	if "loop_mode" in stream and stream is AudioStreamWAV:
 		(stream as AudioStreamWAV).loop_mode = AudioStreamWAV.LOOP_DISABLED
-	_store(key, stream, size)
+	if is_long:
+		_store_long_audio(key, stream)
+	else:
+		_store(key, stream, size)
 	return stream
 
 
@@ -892,9 +952,10 @@ static func _audio_from_bytes(bytes: PackedByteArray, fallback_ext: String) -> A
 func has_cached(logical: String, media_kind: String = "any") -> bool:
 	if media_kind == "texture":
 		return _cache.has(_tex_cache_key(logical))
+	var aud_key := _audio_cache_key(logical)
 	if media_kind == "audio":
-		return _cache.has(_audio_cache_key(logical))
-	return _cache.has(_tex_cache_key(logical)) or _cache.has(_audio_cache_key(logical))
+		return _cache.has(aud_key) or _long_audio_cache.has(aud_key)
+	return _cache.has(_tex_cache_key(logical)) or _cache.has(aud_key) or _long_audio_cache.has(aud_key)
 
 
 func _erase_cache_key(key: String) -> void:
@@ -907,7 +968,9 @@ func _erase_cache_key(key: String) -> void:
 ## Drop one logical path after a screenshot is rewritten or deleted.
 func invalidate(logical: String) -> void:
 	_erase_cache_key(_tex_cache_key(logical))
-	_erase_cache_key(_audio_cache_key(logical))
+	var aud_key := _audio_cache_key(logical)
+	_erase_cache_key(aud_key)
+	_long_audio_cache.erase(aud_key)
 	_logged_misses.erase(_norm_key(logical))
 
 
@@ -918,6 +981,7 @@ func invalidate_path(logical: String) -> void:
 func clear() -> void:
 	_cache.clear()
 	_sizes.clear()
+	_long_audio_cache.clear()
 	_logged_misses.clear()
 	miss_paths.clear()
 	used_bytes = 0
@@ -933,11 +997,29 @@ func _store(key: String, resource: Resource, size_bytes: int) -> void:
 	_evict()
 
 
+func _store_long_audio(key: String, stream: AudioStream) -> void:
+	_long_audio_cache.erase(key)
+	_long_audio_cache[key] = stream
+	while _long_audio_cache.size() > LONG_AUDIO_CACHE_CAPACITY:
+		var oldest := ""
+		for k in _long_audio_cache:
+			oldest = str(k)
+			break
+		if oldest.is_empty():
+			break
+		_long_audio_cache.erase(oldest)
+		evictions += 1
+
+
+static func _touch_dict(dict: Dictionary, key: String) -> void:
+	if dict.has(key):
+		var value = dict[key]
+		dict.erase(key)
+		dict[key] = value
+
+
 func _touch(key: String) -> void:
-	if _cache.has(key):
-		var resource = _cache[key]
-		_cache.erase(key)
-		_cache[key] = resource
+	_touch_dict(_cache, key)
 
 
 func _evict_to(target_bytes: int, min_entries: int) -> int:
@@ -970,12 +1052,22 @@ func trim_to(target_bytes: int) -> int:
 	return _evict_to(target_bytes, 0)
 
 
+func _clear_long_audio_cache() -> int:
+	var extra := _long_audio_cache.size()
+	if extra > 0:
+		_long_audio_cache.clear()
+		evictions += extra
+	return extra
+
+
 ## Trim cache according to the active platform MemoryPolicy when the app enters background.
 func on_app_paused() -> int:
 	if memory_policy == null or memory_policy.background_trim_ratio >= 1.0:
 		return 0
 	var target := memory_policy.background_target_bytes(budget_bytes)
 	var evicted := trim_to(target)
+	if target == 0:
+		evicted += _clear_long_audio_cache()
 	if evicted > 0:
 		background_trims += 1
 	return evicted
@@ -983,7 +1075,7 @@ func on_app_paused() -> int:
 
 ## Drop all cache references under OS memory pressure while keeping live RefCounted users valid.
 func on_low_memory() -> int:
-	return trim_to(0)
+	return trim_to(0) + _clear_long_audio_cache()
 
 
 func memory_stats() -> Dictionary:
@@ -995,6 +1087,7 @@ func memory_stats() -> Dictionary:
 		"background_trims": background_trims,
 		"background_trim_ratio": memory_policy.background_trim_ratio if memory_policy != null else DESKTOP_BACKGROUND_TRIM_RATIO,
 		"cached_entries": _cache.size(),
+		"long_audio_entries": _long_audio_cache.size(),
 	}
 
 

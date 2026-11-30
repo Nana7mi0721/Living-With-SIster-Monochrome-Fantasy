@@ -1,8 +1,11 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #include <stdint.h>
 #include <string.h>
+
+#define LWSMF_IOS_EXPORT __attribute__((visibility("default"))) __attribute__((used))
 
 @class LwsmfDocumentPickerDelegate;
 
@@ -169,7 +172,7 @@ static void LwsmfFinishGeneration(uint64_t generation, int status, NSString *pat
     NSString *destPath = [tempDir stringByAppendingPathComponent:safeName];
     NSURL *destUrl = [NSURL fileURLWithPath:destPath];
 
-    // UIDocumentPickerModeImport may provide either a security-scoped URL or an inbox copy.
+    // Opening with asCopy:YES may still provide either a security-scoped URL or an inbox copy.
     BOOL scoped = [pickedUrl startAccessingSecurityScopedResource];
     BOOL copied = NO;
     NSError *copyErr = nil;
@@ -201,11 +204,11 @@ static void LwsmfFinishGeneration(uint64_t generation, int status, NSString *pat
 
 extern "C" {
 
-void lwsmf_ios_present_import_picker(void) {
+LWSMF_IOS_EXPORT int lwsmf_ios_present_import_picker(void) {
     uint64_t gen = 0;
     @synchronized(LwsmfPickerLock()) {
         if (sActive) {
-            return;
+            return 0;
         }
         sActive = YES;
         sPresentationFinished = NO;
@@ -230,12 +233,9 @@ void lwsmf_ios_present_import_picker(void) {
             return;
         }
 
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
         UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
-            initWithDocumentTypes:@[@"public.data", @"public.item", @"public.zip-archive", @"public.json"]
-                           inMode:UIDocumentPickerModeImport];
-#pragma clang diagnostic pop
+            initForOpeningContentTypes:@[UTTypeData, UTTypeItem, UTTypeJSON, UTTypeZIP]
+                                asCopy:YES];
         if (picker == nil) {
             LwsmfFinishGeneration(gen, 2, @"");
             return;
@@ -267,13 +267,18 @@ void lwsmf_ios_present_import_picker(void) {
                               }
                           }];
     });
+    return 1;
 }
 
-void lwsmf_ios_present_export_picker(const char *source_path, const char *suggested_name) {
+LWSMF_IOS_EXPORT int lwsmf_ios_present_export_picker(const char *source_path, const char *suggested_name) {
+    if (source_path == nullptr || source_path[0] == '\0') {
+        return 0;
+    }
     // Copy C strings before dispatching asynchronously so caller buffers may be freed immediately.
-    NSString *sourcePath = (source_path != nullptr && source_path[0] != '\0')
-        ? [NSString stringWithUTF8String:source_path]
-        : nil;
+    NSString *sourcePath = [NSString stringWithUTF8String:source_path];
+    if (sourcePath == nil || sourcePath.length == 0) {
+        return 0;
+    }
     NSString *suggestedName = (suggested_name != nullptr && suggested_name[0] != '\0')
         ? [NSString stringWithUTF8String:suggested_name]
         : nil;
@@ -281,7 +286,7 @@ void lwsmf_ios_present_export_picker(const char *source_path, const char *sugges
     uint64_t gen = 0;
     @synchronized(LwsmfPickerLock()) {
         if (sActive) {
-            return;
+            return 0;
         }
         sActive = YES;
         sPresentationFinished = NO;
@@ -302,7 +307,7 @@ void lwsmf_ios_present_export_picker(const char *source_path, const char *sugges
 
         NSFileManager *fm = [NSFileManager defaultManager];
         BOOL isDir = NO;
-        if (sourcePath == nil || ![fm fileExistsAtPath:sourcePath isDirectory:&isDir] || isDir) {
+        if (![fm fileExistsAtPath:sourcePath isDirectory:&isDir] || isDir) {
             LwsmfFinishGeneration(gen, 2, @"");
             return;
         }
@@ -330,12 +335,9 @@ void lwsmf_ios_present_export_picker(const char *source_path, const char *sugges
             return;
         }
 
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
         UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
-            initWithURL:[NSURL fileURLWithPath:stagedPath]
-                 inMode:UIDocumentPickerModeExportToService];
-#pragma clang diagnostic pop
+            initForExportingURLs:@[[NSURL fileURLWithPath:stagedPath]]
+                          asCopy:YES];
         if (picker == nil) {
             [fm removeItemAtPath:stagingDir error:nil];
             LwsmfFinishGeneration(gen, 2, @"");
@@ -369,9 +371,10 @@ void lwsmf_ios_present_export_picker(const char *source_path, const char *sugges
                               }
                           }];
     });
+    return 1;
 }
 
-int lwsmf_ios_poll_picker_result(char *out_buf, int buf_len, int *out_status) {
+LWSMF_IOS_EXPORT int lwsmf_ios_poll_picker_result(char *out_buf, int buf_len, int *out_status) {
     @synchronized(LwsmfPickerLock()) {
         if (sResultReady) {
             int status = sResultStatus;

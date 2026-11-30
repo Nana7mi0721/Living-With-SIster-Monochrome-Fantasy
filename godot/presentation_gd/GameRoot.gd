@@ -13,6 +13,7 @@ const AppPaths := preload("res://presentation_gd/AppPaths.gd")
 const _WolfConst := preload("res://presentation_gd/WolfConst.gd")
 const _PlayOverlays := preload("res://presentation_gd/PlayOverlays.gd")
 const _DisplayAndHotkeyPrefs := preload("res://presentation_gd/DisplayAndHotkeyPrefs.gd")
+const _WindowIconsScript := preload("res://presentation/WindowIcons.cs")
 
 const SCALE_MODES: Array[String] = ["Integer", "Fit-Nearest", "Fit-Linear"]
 # Action/skill picture slots polled for execution in Map1005 Ev8 battle click logic.
@@ -166,7 +167,8 @@ var _prefs := _DisplayAndHotkeyPrefs.new()
 var _modal_release_guard := false
 var _window_focused := true
 var _app_paused := false
-var _window_icons: WindowIcons
+var _window_icons: RefCounted = null
+var _bottom_safe_inset := 0.0
 var _save_arrow_hover_slot := 0
 var _ios_override: int = -1
 var _last_restart_ok := false
@@ -192,6 +194,7 @@ var _clean_scene_image: Image
 var _action_input_pending := false
 var _empirical_blank := EmpiricalBlankTracker.new()
 var _battle_skill1_prev_visible := {3200: false, 3202: false}
+var _mobile_hover_toast_shown := {"shop": false, "status": false}
 
 var phase := "boot"
 var frames := 0
@@ -213,12 +216,14 @@ func _ready() -> void:
 		phase = "bootstrap"
 		var bootstrap = MobileDataBootstrapScript.new()
 		bootstrap.name = "MobileDataBootstrap"
+		bootstrap.process_mode = Node.PROCESS_MODE_PAUSABLE
 		bootstrap.completed.connect(_on_mobile_data_bootstrap_completed)
 		add_child(bootstrap)
 		return
 	if _should_use_boot_splash():
 		_boot_splash = BootSplashOverlayScript.new()
 		_boot_splash.name = "BootSplashOverlay"
+		_boot_splash.process_mode = Node.PROCESS_MODE_PAUSABLE
 		add_child(_boot_splash)
 		_boot_splash.call("set_progress", 0.10, true)
 		call_deferred("_start_game", true)
@@ -269,6 +274,7 @@ func _start_game(staged: bool = false) -> void:
 		phase = "setup"
 		var wizard = SetupWizardScript.new()
 		wizard.name = "SetupWizard"
+		wizard.process_mode = Node.PROCESS_MODE_PAUSABLE
 		wizard.setup_completed.connect(_on_setup_completed)
 		add_child(wizard)
 		return
@@ -452,30 +458,30 @@ func _on_mobile_data_bootstrap_completed(ok: bool) -> void:
 
 
 func _exit_tree() -> void:
-	if _window_icons != null:
-		_window_icons.Release()
+	if _window_icons != null and _window_icons.has_method("Release"):
+		_window_icons.call("Release")
 	if not _is_headless():
 		OS.low_processor_usage_mode = false
 		if is_desktop_platform():
 			DisplayServer.cursor_set_shape(DisplayServer.CURSOR_ARROW)
 
 
-func _can_use_low_processor_mode() -> bool:
-	if _is_headless() or not _window_focused or faulted:
+func _can_use_low_processor_mode(allow_headless: bool = false) -> bool:
+	if (not allow_headless and _is_headless()) or not _window_focused or faulted:
 		return false
-	if phase == "boot" or phase == "setup" or phase == "bootstrap" or phase == "failed":
+	if phase in ["boot", "setup", "bootstrap", "failed"]:
 		return false
 	if auto_advance or _modal_window_open():
 		return false
 	if _transition_frames > 0 or _transition_freeze_active:
 		return false
-	if message == null or not message.is_open() or not message.finished:
+	if overlays != null and overlays.is_ios_picker_active():
 		return false
-	if choice != null and choice.is_open:
+	if message != null and message.is_open() and not message.finished:
 		return false
 	if stage != null and stage.has_active_animations():
 		return false
-	if router != null and router.is_confirm_hold_candidate():
+	if router != null and (router.is_confirm_hold_candidate() or router.is_touch_pointer_held() or router.has_active_touches()):
 		return false
 	return true
 
@@ -732,6 +738,7 @@ func advance_frame() -> void:
 		if vm.ConsumeWheelObserved() or not _save_load_ui_active():
 			router.consume_wheel_pulse()
 	_step_battle_skill1_meter_hover_nudge()
+	_step_mobile_hover_toast()
 	router.clear_frame_latches()
 	_action_input_pending = false
 
@@ -951,6 +958,11 @@ func _on_message_options_changed(_window_id: int, pos_mode: int, _face_id: int, 
 func _choice_bottom_limit_y() -> float:
 	if message != null and message.is_open() and message.position_mode == _WolfConst.MSG_POS_BOTTOM:
 		return message.bubble_rect().position.y - 8.0
+	var bottom_inset := _bottom_safe_inset
+	if bottom_inset <= 0.0 and overlays != null and overlays.has_method("bottom_safe_inset"):
+		bottom_inset = overlays.bottom_safe_inset()
+	if bottom_inset > 0.0:
+		return 576.0 - bottom_inset - 8.0
 	return -1.0
 
 
@@ -1126,6 +1138,25 @@ func _step_battle_skill1_meter_hover_nudge() -> void:
 				router.mouse_seen = true
 	_battle_skill1_prev_visible[3200] = vis_3200
 	_battle_skill1_prev_visible[3202] = vis_3202
+
+
+func _step_mobile_hover_toast(event_source: Object = null) -> void:
+	if router == null or not router.touch_mode or faulted \
+			or _modal_window_open() or phase == "title" \
+			or (message != null and message.is_open()) \
+			or (choice != null and choice.is_open):
+		return
+	if bool(_mobile_hover_toast_shown["shop"]) and bool(_mobile_hover_toast_shown["status"]):
+		return
+	var src: Object = event_source if event_source != null else session
+	if src == null:
+		return
+	if not bool(_mobile_hover_toast_shown["shop"]) and (bool(src.call("HasEvent", 35)) or bool(src.call("HasEvent", 84))):
+		_mobile_hover_toast_shown["shop"] = true
+		_show_toast("长按拖动可查看说明，短按确认")
+	elif not bool(_mobile_hover_toast_shown["status"]) and bool(src.call("HasEvent", 234)):
+		_mobile_hover_toast_shown["status"] = true
+		_show_toast("长按拖动可查看说明，短按确认")
 
 
 func _on_transition(kind: int, flags: int) -> void:
@@ -1334,7 +1365,7 @@ func _notification(what: int) -> void:
 		if assets != null:
 			assets.on_app_paused()
 		if session != null and session.has_method("TrimManagedMemory"):
-			session.call("TrimManagedMemory")
+			session.call("TrimManagedMemory", false)
 		# Stop GPU submissions and tree ticks on mobile background to avoid iOS GPU/watchdog termination.
 		if OS.has_feature("ios") or OS.has_feature("android"):
 			if not _is_headless():
@@ -1349,7 +1380,7 @@ func _notification(what: int) -> void:
 		if assets != null:
 			assets.on_low_memory()
 		if session != null and session.has_method("TrimManagedMemory"):
-			session.call("TrimManagedMemory")
+			session.call("TrimManagedMemory", true)
 		return
 	if what == NOTIFICATION_APPLICATION_RESUMED:
 		_restore_render_and_tree()
@@ -1360,6 +1391,8 @@ func _notification(what: int) -> void:
 		if audio != null:
 			audio.resume_from_background()
 		_apply_safe_area()
+		if overlays != null:
+			overlays.poll_ios_file_picker()
 		_apply_performance_tier()
 		return
 	if what == NOTIFICATION_WM_SIZE_CHANGED:
@@ -1759,7 +1792,7 @@ func _save_display_settings() -> void:
 
 
 func _apply_windows_window_icons() -> void:
-	if _is_headless() or OS.get_name() != "Windows":
+	if _is_headless() or not OS.has_feature("windows") or OS.get_name() != "Windows":
 		return
 	if not FileAccess.file_exists(WINDOW_DOCKBAR_ICON) or not FileAccess.file_exists(WINDOW_CORNER_ICON):
 		return
@@ -1767,24 +1800,25 @@ func _apply_windows_window_icons() -> void:
 	if hwnd == 0:
 		return
 	if _window_icons == null:
-		_window_icons = WindowIcons.new()
-	var ok: bool = _window_icons.Apply(
+		_window_icons = _WindowIconsScript.new()
+	var ok: bool = bool(_window_icons.call(
+		"Apply",
 		hwnd,
 		FileAccess.get_file_as_bytes(WINDOW_DOCKBAR_ICON),
 		FileAccess.get_file_as_bytes(WINDOW_CORNER_ICON)
-	)
+	))
 	if not ok:
 		push_warning("Windows taskbar/window icon application failed")
 
 
 func _refresh_windows_window_icons(delay: float) -> void:
-	if _is_headless() or OS.get_name() != "Windows" or _window_icons == null or not is_inside_tree():
+	if _is_headless() or not OS.has_feature("windows") or OS.get_name() != "Windows" or _window_icons == null or not is_inside_tree():
 		return
 	await get_tree().create_timer(delay).timeout
 	if not is_inside_tree():
 		return
 	var hwnd := DisplayServer.window_get_native_handle(DisplayServer.WINDOW_HANDLE)
-	if hwnd == 0 or not _window_icons.Refresh(hwnd):
+	if hwnd == 0 or not bool(_window_icons.call("Refresh", hwnd)):
 		return
 
 
@@ -2222,7 +2256,11 @@ func _load_hotkeys() -> void:
 
 
 func _apply_safe_area() -> void:
-	_prefs.apply_safe_area(self, overlays)
+	var insets: Dictionary = _prefs.apply_safe_area(self, overlays)
+	var bottom_inset := float(insets.get("bottom", 0.0))
+	_bottom_safe_inset = bottom_inset
+	if message != null:
+		message.set_bottom_safe_inset(bottom_inset)
 
 
 static func safe_area_insets(win_size: Vector2i, safe: Rect2i, base: Vector2i, integer_stretch: bool = false) -> Dictionary:

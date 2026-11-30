@@ -350,11 +350,13 @@ def pbx_quote(value: str) -> str:
 
 extra_items = [
     '"-force_load"',
-    pbx_quote(picker_lib),
+    pbx_quote("$(PROJECT_DIR)/native/liblwsmf_ios_picker.a"),
     '"-framework"',
     '"UIKit"',
     '"-framework"',
     '"Foundation"',
+    '"-framework"',
+    '"UniformTypeIdentifiers"',
 ]
 
 
@@ -547,6 +549,7 @@ xcodebuild \
   CODE_SIGN_IDENTITY="" \
   DEVELOPMENT_TEAM="" \
   STRIP_INSTALLED_PRODUCT=YES \
+  STRIP_STYLE=non-global \
   DEPLOYMENT_POSTPROCESSING=YES \
   COPY_PHASE_STRIP=YES \
   DEBUG_INFORMATION_FORMAT=dwarf \
@@ -554,6 +557,21 @@ xcodebuild \
 
 APP_SRC="$(find "$DERIVED_DATA/Build/Products" -type d -name '*.app' | head -n1 || true)"
 [ -n "$APP_SRC" ] || { echo "ERROR: .app build output missing" >&2; exit 1; }
+
+APP_BIN_NAME=""
+if [ -x /usr/libexec/PlistBuddy ] && [ -f "$APP_SRC/Info.plist" ]; then
+  APP_BIN_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_SRC/Info.plist" 2>/dev/null || true)"
+fi
+[ -n "$APP_BIN_NAME" ] || APP_BIN_NAME="Lwsmf"
+APP_BIN="$APP_SRC/$APP_BIN_NAME"
+[ -f "$APP_BIN" ] || { echo "ERROR: .app executable missing: $APP_BIN" >&2; exit 1; }
+IOS_EXPORT_SYMS="$({ xcrun nm -gU "$APP_BIN" 2>/dev/null || true; xcrun dyld_info -exports "$APP_BIN" 2>/dev/null || true; })"
+for _sym in lwsmf_ios_present_import_picker lwsmf_ios_present_export_picker lwsmf_ios_poll_picker_result; do
+  if ! printf '%s\n' "$IOS_EXPORT_SYMS" | grep -q "$_sym"; then
+    echo "ERROR: iOS binary missing exported picker symbol: $_sym ($APP_BIN)" >&2
+    exit 1
+  fi
+done
 
 STAGE_DIR="$OUT_DIR/ipa-stage"
 rm -rf "$STAGE_DIR"
@@ -564,7 +582,7 @@ IPA_NAME="LWSMF-${VERSION}-ios-arm64.ipa"
 IPA_PATH="$OUT_DIR/$IPA_NAME"
 rm -f "$IPA_PATH"
 (cd "$STAGE_DIR" && ditto -c -k --sequesterRsrc --keepParent "Payload" "$IPA_PATH")
-rm -rf "$STAGE_DIR" "$DERIVED_DATA" "$IOS_NATIVE_DIR"
+rm -rf "$STAGE_DIR" "$DERIVED_DATA"
 
 if [ -n "$GAME_DATA_DIR" ] && [ -n "$WORK_ALL_DIR" ]; then
   INJ_OUT="$OUT_DIR/LWSMF-${VERSION}-ios-arm64-full.ipa"
@@ -577,7 +595,16 @@ if [ -n "$GAME_DATA_DIR" ] && [ -n "$WORK_ALL_DIR" ]; then
     INJ_ARGS+=(--lossless)
   elif [ "$SLIM" = true ]; then
     SLIM_PAK="$OUT_DIR/media-slim.pak"
-    "$PYTHON_BIN" "$ROOT/tools/pack_media.py" --from-pak "$WORK_ALL_DIR/media.pak" --out "$SLIM_PAK" --slim
+    SLIM_PACK_ARGS=(--from-pak "$WORK_ALL_DIR/media.pak" --out "$SLIM_PAK" --slim)
+    SLIM_OVERLAY="$OUT_DIR/media-overlay"
+    if [ -d "$WORK_ALL_DIR/SystemFile" ]; then
+      rm -rf "$SLIM_OVERLAY"
+      mkdir -p "$SLIM_OVERLAY/SystemFile"
+      cp -a "$WORK_ALL_DIR/SystemFile/." "$SLIM_OVERLAY/SystemFile/"
+      SLIM_PACK_ARGS+=(--extra-root "$SLIM_OVERLAY")
+    fi
+    "$PYTHON_BIN" "$ROOT/tools/pack_media.py" "${SLIM_PACK_ARGS[@]}"
+    rm -rf "$SLIM_OVERLAY"
     INJ_ARGS+=(--media-pak "$SLIM_PAK")
   fi
   [ -n "$FONT_OPT" ] && INJ_ARGS+=(--font "$FONT_OPT")

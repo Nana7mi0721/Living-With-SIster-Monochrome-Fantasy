@@ -115,12 +115,20 @@ public partial class GameSessionController : Node
         return true;
     }
 
-    public void TrimManagedMemory()
+    public void TrimManagedMemory(bool aggressive = false)
     {
+        if (!aggressive)
+        {
+            long threshold = (OperatingSystem.IsIOS() || OperatingSystem.IsAndroid())
+                ? 64L * 1024L * 1024L
+                : 256L * 1024L * 1024L;
+            if (GC.GetTotalMemory(false) <= threshold) return;
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false);
+            return;
+        }
+
         System.Runtime.GCSettings.LargeObjectHeapCompactionMode =
             System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-        GC.WaitForPendingFinalizers();
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
     }
 

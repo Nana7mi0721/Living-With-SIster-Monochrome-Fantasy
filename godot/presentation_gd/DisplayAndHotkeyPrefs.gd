@@ -353,18 +353,18 @@ func enter_fullscreen(assets: Object) -> void:
 	save_display_settings(assets)
 
 
-func apply_safe_area(host: Node, overlays: Control) -> void:
+func apply_safe_area(host: Node, overlays: Control) -> Dictionary:
 	if overlays == null:
-		return
+		return {}
 	if is_headless():
 		overlays.apply_safe_area({})
-		return
+		return {}
 	var win_size := DisplayServer.window_get_size()
 	var safe := DisplayServer.get_display_safe_area()
 	last_safe_area = safe
 	if win_size.x <= 0 or win_size.y <= 0 or safe.size.x <= 0 or safe.size.y <= 0:
 		overlays.apply_safe_area({})
-		return
+		return {}
 	var base := Vector2i(1024, 576)
 	var integer_stretch := false
 	var win := host.get_window() if host != null and host.is_inside_tree() else null
@@ -372,7 +372,9 @@ func apply_safe_area(host: Node, overlays: Control) -> void:
 		if win.content_scale_size.x > 0 and win.content_scale_size.y > 0:
 			base = win.content_scale_size
 		integer_stretch = win.content_scale_stretch == Window.CONTENT_SCALE_STRETCH_INTEGER
-	overlays.apply_safe_area(safe_area_insets(win_size, safe, base, integer_stretch))
+	var insets := safe_area_insets(win_size, safe, base, integer_stretch)
+	overlays.apply_safe_area(insets)
+	return insets
 
 
 func poll_safe_area_and_title_fps(delta: float, host: Node, overlays: Control) -> void:

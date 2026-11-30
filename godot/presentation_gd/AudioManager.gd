@@ -275,7 +275,7 @@ func resume_from_background() -> void:
 				player.pitch_scale = _tempo_scale(_normalized_tempo(int(track.get("tempo", 100))))
 				if player.stream_paused:
 					player.stream_paused = false
-				elif not player.playing:
+				if not player.playing:
 					player.play(_paused_positions[channel])
 		_paused_playing[channel] = false
 

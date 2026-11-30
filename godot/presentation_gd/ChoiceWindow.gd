@@ -28,6 +28,8 @@ var position_hint := Vector2(260, 220)
 ## When true the last option may be cancelled with the cancel key (arg bit 4 clear).
 var allow_cancel := true
 var touch_mode := false
+var _has_pending_touch_mode := false
+var _pending_touch_mode := false
 
 var _hover := -1
 var _last_unexpanded_tokens: Array[String] = []
@@ -58,12 +60,14 @@ func line_height() -> float:
 
 
 func set_touch_mode(active: bool) -> void:
-	if touch_mode == active:
-		return
-	touch_mode = active
+	# Defer height changes while open so keyboard/touch transitions do not shift rows mid-choice.
 	if is_open:
-		_rebuild_option_cache()
-		queue_redraw()
+		_pending_touch_mode = active
+		_has_pending_touch_mode = true
+		return
+	_has_pending_touch_mode = false
+	if touch_mode != active:
+		touch_mode = active
 
 
 func hits_any_row(point: Vector2) -> bool:
@@ -147,6 +151,9 @@ func _visible_indices() -> Array[int]:
 
 
 func open(p_options: PackedStringArray, p_position: Vector2, p_allow_cancel: bool = true, p_selected: int = 0) -> void:
+	if _has_pending_touch_mode:
+		touch_mode = _pending_touch_mode
+		_has_pending_touch_mode = false
 	options = p_options
 	position_hint = p_position
 	allow_cancel = p_allow_cancel

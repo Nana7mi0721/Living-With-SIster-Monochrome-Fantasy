@@ -382,6 +382,8 @@ func step_touch_pointer_hold(eligible: bool) -> void:
 		_touch_session.phase = TouchSession.Phase.POINTER_HOLD
 		last_input_source = "touch"
 		reset_double_tap_state()
+		if OS.has_feature("mobile"):
+			Input.vibrate_handheld(18)
 
 
 ## Step fixed-rate (60Hz) hold-to-confirm for dialogue and event/battle playback fast-forward.

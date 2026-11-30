@@ -29,10 +29,11 @@ const _IosFilePickerBridge := preload("res://presentation/IosFilePickerBridge.cs
 const BACKLOG_LIMIT := 200
 const BACKLOG_LINE_STEP := 24
 const MILESTONE_VARS := [40, 42, 44, 53, 503, 531, 550]
-const SAVE_ARCHIVE_MAX_BYTES := 64 * 1024 * 1024
+const SAVE_ARCHIVE_MAX_BYTES := 256 * 1024 * 1024
 const SAVE_ARCHIVE_MAX_ENTRIES := 256
 const SAVE_ARCHIVE_MAX_ENTRY_BYTES := 32 * 1024 * 1024
 const URI_COPY_CHUNK_BYTES := 1024 * 1024
+const MOBILE_HINTS_PATH := "user://mobile_hints.cfg"
 
 var _toast_label: Label
 var _toast_until := 0
@@ -134,6 +135,10 @@ var _drawer_open := false
 var _touch_ui_enabled := false
 var _drawer_tab_context := "hidden"
 var _drawer_last_sig := ""
+var _drawer_gesture_card: PanelContainer
+var _drawer_gesture_dismissed := false
+var _mobile_hints_path := MOBILE_HINTS_PATH
+var _mobile_hints_loaded := false
 
 var _fault_root: Control
 var _fault_reason: Label
@@ -522,6 +527,10 @@ func apply_safe_area(insets: Dictionary) -> void:
 	_layout_hud_overlays()
 	_layout_save_page_bar()
 	_layout_drawer()
+
+
+func bottom_safe_inset() -> float:
+	return float(_safe_insets.get("bottom", 0.0))
 
 
 func _layout_backlog_overlay() -> void:
@@ -1165,17 +1174,27 @@ func _build_drawer() -> void:
 
 	var margin := MarginContainer.new()
 	for side in ["left", "top", "right", "bottom"]:
-		margin.add_theme_constant_override("margin_" + side, 12)
+		margin.add_theme_constant_override("margin_" + side, 10)
 	_drawer_panel.add_child(margin)
 
+	var scroll := ScrollContainer.new()
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
+	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	margin.add_child(scroll)
+
 	var col := VBoxContainer.new()
-	col.add_theme_constant_override("separation", 8)
-	margin.add_child(col)
+	col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	col.add_theme_constant_override("separation", 5)
+	scroll.add_child(col)
 
 	var header := Label.new()
 	header.text = "快捷菜单"
 	header.add_theme_font_size_override("font_size", 18)
 	col.add_child(header)
+
+	_build_drawer_gesture_card(col)
 
 	var backlog_btn := Button.new()
 	backlog_btn.text = "消息回顾"
@@ -1246,8 +1265,100 @@ func set_touch_ui_enabled(enabled: bool) -> void:
 	_drawer_last_sig = ""
 	if enabled and _drawer_root == null:
 		_build_drawer()
+	_sync_gesture_guide_visibility()
 	_sync_touch_hint_labels()
 	_layout_drawer()
+
+
+func _build_drawer_gesture_card(parent_col: VBoxContainer) -> void:
+	_load_mobile_hints()
+	_drawer_gesture_card = PanelContainer.new()
+	_drawer_gesture_card.name = "DrawerGestureGuideCard"
+	var card_style := StyleBoxFlat.new()
+	card_style.bg_color = Color(0.14, 0.16, 0.21, 0.92)
+	card_style.border_color = Color(0.36, 0.42, 0.52, 0.85)
+	card_style.set_border_width_all(1)
+	card_style.set_corner_radius_all(6)
+	_drawer_gesture_card.add_theme_stylebox_override("panel", card_style)
+	parent_col.add_child(_drawer_gesture_card)
+
+	var card_margin := MarginContainer.new()
+	for side in ["left", "right"]:
+		card_margin.add_theme_constant_override("margin_" + side, 8)
+	for side in ["top", "bottom"]:
+		card_margin.add_theme_constant_override("margin_" + side, 6)
+	_drawer_gesture_card.add_child(card_margin)
+
+	var card_col := VBoxContainer.new()
+	card_col.add_theme_constant_override("separation", 3)
+	card_margin.add_child(card_col)
+
+	for tip in [
+		"单点：确认 / 对话推进",
+		"双指轻点 / 空白双击：取消 / 返回",
+		"长按：快进 / 长按学技能",
+		"双指下滑：开关快捷菜单",
+	]:
+		var lbl := Label.new()
+		lbl.text = tip
+		lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		lbl.add_theme_font_size_override("font_size", 12)
+		lbl.add_theme_color_override("font_color", Color(0.86, 0.90, 0.96, 1.0))
+		card_col.add_child(lbl)
+
+	var dismiss_btn := Button.new()
+	dismiss_btn.text = "收起提示"
+	dismiss_btn.custom_minimum_size = Vector2(0, 24)
+	dismiss_btn.add_theme_font_size_override("font_size", 12)
+	dismiss_btn.pressed.connect(hide_gesture_guide_card)
+	card_col.add_child(dismiss_btn)
+	_sync_gesture_guide_visibility()
+
+
+func _load_mobile_hints() -> void:
+	if _mobile_hints_loaded:
+		return
+	_mobile_hints_loaded = true
+	var cfg := ConfigFile.new()
+	if cfg.load(_mobile_hints_path) == OK:
+		_drawer_gesture_dismissed = bool(cfg.get_value("hints", "drawer_gesture_dismissed", false))
+	else:
+		_drawer_gesture_dismissed = false
+
+
+func _save_mobile_hints() -> void:
+	var cfg := ConfigFile.new()
+	cfg.load(_mobile_hints_path)
+	cfg.set_value("hints", "drawer_gesture_dismissed", _drawer_gesture_dismissed)
+	cfg.save(_mobile_hints_path)
+
+
+func _sync_gesture_guide_visibility() -> void:
+	if _drawer_gesture_card != null:
+		_drawer_gesture_card.visible = _touch_ui_enabled and not _drawer_gesture_dismissed
+
+
+func set_mobile_hints_path(path: String) -> void:
+	_mobile_hints_path = path if not path.is_empty() else MOBILE_HINTS_PATH
+	_mobile_hints_loaded = false
+	_load_mobile_hints()
+	_sync_gesture_guide_visibility()
+
+
+func gesture_guide_visible() -> bool:
+	return _drawer_gesture_card != null and _drawer_gesture_card.visible
+
+
+func set_gesture_guide_dismissed(dismissed: bool, persist: bool = true) -> void:
+	_mobile_hints_loaded = true
+	_drawer_gesture_dismissed = dismissed
+	_sync_gesture_guide_visibility()
+	if persist:
+		_save_mobile_hints()
+
+
+func hide_gesture_guide_card() -> void:
+	set_gesture_guide_dismissed(true, true)
 
 
 func update_drawer_state(in_title: bool, can_quick: bool, perf_label: String, scale_label: String, tab_context: Variant = "hidden") -> void:
@@ -1284,6 +1395,7 @@ func drawer_open() -> bool:
 
 func open_drawer() -> void:
 	_build_drawer()
+	_sync_gesture_guide_visibility()
 	if _drawer_root != null:
 		_drawer_root.visible = true
 	_drawer_open = true
@@ -1831,19 +1943,32 @@ func _cleanup_ios_export_temp() -> void:
 		_ios_export_temp_dir = ""
 
 
+func is_ios_picker_active() -> bool:
+	return not _ios_picker_mode.is_empty()
+
+
+func _reject_if_ios_picker_busy() -> bool:
+	if _ios_picker_mode.is_empty():
+		return false
+	if _transfer_status != null:
+		_transfer_status.text = "请先完成或取消当前系统文件选择。"
+	return true
+
+
 func _ensure_ios_picker() -> Object:
 	if _ios_picker != null:
 		return _ios_picker
 	if not OS.has_feature("ios") or _IosFilePickerBridge == null:
 		return null
-	if not bool(_IosFilePickerBridge.IsAvailable()):
+	var bridge: Object = _IosFilePickerBridge.new()
+	if bridge == null or not bridge.has_method("IsAvailable") or not bool(bridge.call("IsAvailable")):
 		return null
-	_ios_picker = _IosFilePickerBridge.new()
+	_ios_picker = bridge
 	return _ios_picker
 
 
 func poll_ios_file_picker() -> void:
-	if _ios_picker_mode.is_empty() and _ios_picker == null:
+	if _ios_picker_mode.is_empty():
 		return
 	if _ios_picker == null or not _ios_picker.has_method("PollResult"):
 		return
@@ -1922,22 +2047,30 @@ func _open_file_dialog(mode: String, filters: PackedStringArray, default_name: S
 		if err == OK:
 			return
 	if not is_save:
+		if _reject_if_ios_picker_busy():
+			return
 		var ios_picker := _ensure_ios_picker()
 		if ios_picker != null and bool(ios_picker.call("PickImportFile")):
 			_ios_picker_mode = "import"
 			if _transfer_status != null:
 				_transfer_status.text = "请在“文件”应用中选择要导入的存档..."
 			return
+	var is_android := OS.has_feature("android")
 	if _file_dialog == null:
 		_file_dialog = FileDialog.new()
-		_file_dialog.access = FileDialog.ACCESS_FILESYSTEM
+		_file_dialog.access = FileDialog.ACCESS_USERDATA if is_android else FileDialog.ACCESS_FILESYSTEM
 		_file_dialog.use_native_dialog = true
 		_file_dialog.theme = theme
-		var user_dir := OS.get_user_data_dir()
-		if not user_dir.is_empty() and DirAccess.dir_exists_absolute(user_dir):
-			_file_dialog.current_dir = user_dir
+		if is_android:
+			_file_dialog.current_dir = "user://"
+		else:
+			var user_dir := OS.get_user_data_dir()
+			if not user_dir.is_empty() and DirAccess.dir_exists_absolute(user_dir):
+				_file_dialog.current_dir = user_dir
 		_file_dialog.file_selected.connect(_on_transfer_file_selected)
 		add_child(_file_dialog)
+	if is_android and _transfer_status != null:
+		_transfer_status.text = "Android 回退目录为应用私有目录，或请优先通过系统文件选择器选择存档。"
 	_file_dialog.filters = filters
 	if is_save:
 		_file_dialog.file_mode = FileDialog.FILE_MODE_SAVE_FILE
@@ -2026,6 +2159,8 @@ func _on_export_format_chosen(format_id: String) -> void:
 		filters = PackedStringArray(["*.zip ; ZIP 存档包 (*.zip)"])
 
 	if OS.has_feature("mobile") and not DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG_FILE):
+		if _reject_if_ios_picker_busy():
+			return
 		var ios_picker := _ensure_ios_picker()
 		if ios_picker != null:
 			_cleanup_ios_export_temp()
