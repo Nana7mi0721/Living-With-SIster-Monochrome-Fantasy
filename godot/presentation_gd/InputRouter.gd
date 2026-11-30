@@ -66,6 +66,7 @@ class TouchSession extends RefCounted:
 		DRAGGING,
 		POINTER_HOLD,
 		CONFIRM_HOLD,
+		HOVER_DRAG,
 		CONSUMED,
 	}
 
@@ -123,7 +124,7 @@ class TouchSession extends RefCounted:
 			pointer_hold_frames = 0
 		else:
 			max_fingers = maxi(max_fingers, points.size())
-			if is_hold_phase():
+			if is_hold_phase() or phase == Phase.HOVER_DRAG:
 				phase = Phase.CONSUMED
 				pointer_hold_frames = 0
 		return first_finger
@@ -303,6 +304,11 @@ func trigger_wheel_pulse(page_direction: int, ttl_frames: int = WHEEL_PULSE_TTL_
 func consume_wheel_pulse() -> void:
 	_wheel_pulse_dir = 0
 	_wheel_pulse_ttl = 0
+
+
+func clear_wheel_latches() -> void:
+	_wheel_bits = 0
+	_wheel_dir = 0
 
 
 func has_active_touches() -> bool:
@@ -686,8 +692,11 @@ func _handle_screen_drag(sd: InputEventScreenDrag) -> bool:
 	if _touch_session.points.size() > 1 or pt.max_dist >= TOUCH_TAP_MAX_DIST:
 		reset_double_tap_state()
 	if _touch_session.is_hold_phase() and _touch_session.peak_dist >= TOUCH_HOLD_CANCEL_DIST:
+		var was_pointer_hold := _touch_session.is_pointer_held()
 		_touch_session.cancel_active_hold()
 		_confirm_hold_blocked = true
+		if was_pointer_hold and _touch_session.points.size() == 1:
+			_touch_session.phase = TouchSession.Phase.HOVER_DRAG
 
 	# Two-finger vertical swipe opens/closes quick drawer without conflicting with Android left-edge back.
 	if _touch_session.points.size() == 2 and _touch_session.phase == TouchSession.Phase.TRACKING:
@@ -710,17 +719,18 @@ func _handle_screen_drag(sd: InputEventScreenDrag) -> bool:
 			return true
 
 	if _touch_session.points.size() == 1 and _touch_session.phase != TouchSession.Phase.CONSUMED:
-		if _touch_session.phase == TouchSession.Phase.TRACKING:
+		if _touch_session.phase == TouchSession.Phase.TRACKING or _touch_session.phase == TouchSession.Phase.HOVER_DRAG:
 			hover_position = clamped
 			mouse_seen = true
 			last_input_source = "touch"
-			var dx := clamped.x - pt.start.x
-			var dy := clamped.y - pt.start.y
-			if sidebar_open_hint and dx <= -TOUCH_SWIPE_MIN_DX and absf(dx) > absf(dy) * 1.25:
-				_touch_session.phase = TouchSession.Phase.CONSUMED
-				reset_double_tap_state()
-				touch_sidebar_swipe.emit(false)
-				return true
+			if _touch_session.phase == TouchSession.Phase.TRACKING:
+				var dx := clamped.x - pt.start.x
+				var dy := clamped.y - pt.start.y
+				if sidebar_open_hint and dx <= -TOUCH_SWIPE_MIN_DX and absf(dx) > absf(dy) * 1.25:
+					_touch_session.phase = TouchSession.Phase.CONSUMED
+					reset_double_tap_state()
+					touch_sidebar_swipe.emit(false)
+					return true
 		if touch_scroll_enabled and (_touch_session.phase == TouchSession.Phase.TRACKING or _touch_session.phase == TouchSession.Phase.DRAGGING):
 			var step_dy := pt.pos.y - pt.prev_pos.y
 			_touch_session.scroll_accum += step_dy

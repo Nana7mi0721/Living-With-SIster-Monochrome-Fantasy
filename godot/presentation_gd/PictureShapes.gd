@@ -10,6 +10,11 @@ var _sysgraphic_cache: Dictionary = {}  # "KEY|w|h" -> Texture2D
 var _sysgraphic_lru: Array[String] = []
 
 
+func clear_cache() -> void:
+	_sysgraphic_cache.clear()
+	_sysgraphic_lru.clear()
+
+
 ## Parse WOLF <SQUARE>, <LINE>, <CIRCLE>, <TRI-*>, <GRADX*>, and <GRADY*> tags.
 static func parse_sysgraphic(raw_name: String) -> Dictionary:
 	var s := raw_name.strip_edges().to_upper()

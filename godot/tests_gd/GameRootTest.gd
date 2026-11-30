@@ -946,6 +946,7 @@ func _ready() -> void:
 	_test_ci_and_ux_fixes_regression(script, failures)
 	_test_ios_background_picker_and_hbox_regression(script, failures)
 	_test_ios_plat_ux_p2_regression(script, failures)
+	_test_deep_review_gd_p0_p1_p2(script, failures)
 
 	if failures.is_empty():
 		print("GAME_ROOT_TEST_OK")
@@ -2689,3 +2690,347 @@ static func _remove_test_tree(path: String) -> void:
 		entry = dir.get_next()
 	dir.list_dir_end()
 	DirAccess.remove_absolute(path)
+
+
+static func _write_u16le(buf: PackedByteArray, off: int, val: int) -> void:
+	buf[off] = val & 0xFF
+	buf[off + 1] = (val >> 8) & 0xFF
+
+
+static func _write_u32le(buf: PackedByteArray, off: int, val: int) -> void:
+	buf[off] = val & 0xFF
+	buf[off + 1] = (val >> 8) & 0xFF
+	buf[off + 2] = (val >> 16) & 0xFF
+	buf[off + 3] = (val >> 24) & 0xFF
+
+
+static func _build_crafted_cd_zip(entries: Array) -> PackedByteArray:
+	var cd := PackedByteArray()
+	for item in entries:
+		var name_bytes: PackedByteArray = str(item["name"]).to_utf8_buffer()
+		var rec := PackedByteArray()
+		rec.resize(46 + name_bytes.size())
+		rec[0] = 0x50; rec[1] = 0x4B; rec[2] = 0x01; rec[3] = 0x02
+		_write_u32le(rec, 20, int(item.get("comp", 16)))
+		_write_u32le(rec, 24, int(item.get("uncomp", 16)))
+		_write_u16le(rec, 28, name_bytes.size())
+		for i in range(name_bytes.size()):
+			rec[46 + i] = name_bytes[i]
+		cd.append_array(rec)
+	var eocd := PackedByteArray()
+	eocd.resize(22)
+	eocd[0] = 0x50; eocd[1] = 0x4B; eocd[2] = 0x05; eocd[3] = 0x06
+	_write_u16le(eocd, 8, entries.size())
+	_write_u16le(eocd, 10, entries.size())
+	_write_u32le(eocd, 12, cd.size())
+	_write_u32le(eocd, 16, 0)
+	var out := PackedByteArray()
+	out.append_array(cd)
+	out.append_array(eocd)
+	return out
+
+
+class _TestStubSystemSession extends RefCounted:
+	var SaveDirectory := ""
+	var LastError := ""
+	var LastImportNotice := ""
+	var import_ok := false
+	var corrupt_file := ""
+
+	func ImportSystemSaveFile(_path: String, _target_name: String) -> bool:
+		if not corrupt_file.is_empty():
+			var f := FileAccess.open(SaveDirectory.path_join(corrupt_file), FileAccess.WRITE)
+			if f != null:
+				f.store_string("corrupted_system")
+				f.close()
+		return import_ok
+
+	func ImportSaveFileToSlot(_path: String, _slot: int) -> bool:
+		return import_ok
+
+
+func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
+	var root = script.new()
+	add_child(root)
+
+	var test_dir := "user://test_deep_review_gd"
+	var test_abs := ProjectSettings.globalize_path(test_dir)
+	_remove_test_tree(test_abs)
+	DirAccess.make_dir_recursive_absolute(test_abs)
+
+	# 1. SaveTransferArchive.commit_staged_file_to_uri streams staged file to destination URI.
+	var staged_src := test_abs.path_join("staged_export.json")
+	var staged_payload := "{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"vars\":[1,2,3]}".to_utf8_buffer()
+	if not SaveTransferArchive.write_bytes_atomic(staged_src, staged_payload):
+		failures.append("write_bytes_atomic must succeed writing staged file")
+	var uri_dest := "user://test_deep_review_gd/uri_committed.json"
+	if not SaveTransferArchive.commit_staged_file_to_uri(staged_src, uri_dest):
+		failures.append("commit_staged_file_to_uri must write staged file to virtual URI")
+	elif FileAccess.get_file_as_bytes(ProjectSettings.globalize_path(uri_dest)) != staged_payload:
+		failures.append("commit_staged_file_to_uri output bytes must match source exactly")
+	if SaveTransferArchive.commit_staged_file_to_uri(test_abs.path_join("missing.bin"), uri_dest):
+		failures.append("commit_staged_file_to_uri must return false for missing staged file")
+
+	# 2. write_bytes_atomic / write_text_atomic overwrite existing targets cleanly without leaving .bak/.part.
+	var atomic_target := test_abs.path_join("atomic_overwrite.txt")
+	if not SaveTransferArchive.write_text_atomic(atomic_target, "first") \
+			or not SaveTransferArchive.write_text_atomic(atomic_target, "second") \
+			or FileAccess.get_file_as_string(atomic_target) != "second" \
+			or FileAccess.file_exists(atomic_target + ".bak") \
+			or FileAccess.file_exists(atomic_target + ".part"):
+		failures.append("write_text_atomic overwrite must atomically replace target without leaving .bak/.part")
+
+	# 3. ZIP Central Directory preflight blocks Zip Bombs (>32 MiB entry or >256 MiB total) before read_file().
+	var bomb_entry_zip := test_abs.path_join("bomb_entry.zip")
+	SaveTransferArchive.write_bytes_atomic(bomb_entry_zip, _build_crafted_cd_zip([
+		{"name": "save_01.json", "comp": 16, "uncomp": SaveTransferArchive.SAVE_ARCHIVE_MAX_ENTRY_BYTES + 1},
+	]))
+	var bomb_entry_res := SaveTransferArchive.inspect_save_zip(bomb_entry_zip, "", root.session)
+	if bool(bomb_entry_res.get("ok", true)) or not str(bomb_entry_res.get("error", "")).contains("32 MiB"):
+		failures.append("inspect_save_zip CD preflight must reject >32 MiB entry before decompression (got %s)" % str(bomb_entry_res))
+
+	var bomb_total_entries: Array = []
+	for i in range(9):
+		bomb_total_entries.append({
+			"name": "save_%02d.json" % (i + 1),
+			"comp": 16,
+			"uncomp": 30 * 1024 * 1024, # 9 * 30 MiB = 270 MiB > 256 MiB
+		})
+	var bomb_total_zip := test_abs.path_join("bomb_total.zip")
+	SaveTransferArchive.write_bytes_atomic(bomb_total_zip, _build_crafted_cd_zip(bomb_total_entries))
+	var bomb_total_res := SaveTransferArchive.inspect_save_zip(bomb_total_zip, "", root.session)
+	if bool(bomb_total_res.get("ok", true)) or not str(bomb_total_res.get("error", "")).contains("256 MiB"):
+		failures.append("inspect_save_zip CD preflight must reject >256 MiB total uncompressed size (got %s)" % str(bomb_total_res))
+
+	# Non-ZIP 0-byte and oversized files rejected before read.
+	var empty_file := test_abs.path_join("empty.json")
+	var ef := FileAccess.open(empty_file, FileAccess.WRITE)
+	if ef != null:
+		ef.close()
+	if bool(SaveTransferArchive.inspect_import_file(empty_file).get("ok", true)):
+		failures.append("inspect_import_file must reject 0-byte non-ZIP file")
+	if bool(SaveTransferArchive.apply_single_import_to_slot({"source_kind": "file"}, empty_file, 1, test_abs).get("ok", true)):
+		failures.append("apply_single_import_to_slot must reject 0-byte non-ZIP file")
+	if bool(SaveTransferArchive.apply_system_import(empty_file, "System.json", test_abs).get("ok", true)):
+		failures.append("apply_system_import must reject 0-byte non-ZIP file")
+
+	# 4. Native slot JSON case normalization & apply_system_import rollback & _session_matches_save_dir guard.
+	var norm_dir := test_abs.path_join("norm_saves")
+	DirAccess.make_dir_recursive_absolute(norm_dir)
+	var norm_zip := test_abs.path_join("norm_case.zip")
+	var zp_norm := ZIPPacker.new()
+	if zp_norm.open(norm_zip) == OK:
+		zp_norm.start_file("Save/Save_03.JSON")
+		zp_norm.write_file("{\"schema\":\"lwsmf.save\",\"schema_version\":2,\"vars\":[0,9]}".to_utf8_buffer())
+		zp_norm.close_file()
+		zp_norm.close()
+	var norm_res := SaveTransferArchive.apply_save_zip(norm_zip, norm_dir, "", null)
+	var norm_files := DirAccess.get_files_at(norm_dir)
+	if not bool(norm_res.get("ok", false)) or not norm_files.has("save_03.json"):
+		failures.append("apply_save_zip must normalize native slot JSON filenames to lowercase (res=%s files=%s)" % [str(norm_res), str(norm_files)])
+
+	var sys_dir := test_abs.path_join("sys_rb")
+	DirAccess.make_dir_recursive_absolute(sys_dir)
+	var orig_sys_path := sys_dir.path_join("System.json")
+	SaveTransferArchive.write_text_atomic(orig_sys_path, "{\"schema\":\"lwsmf.save\",\"vars\":[42]}")
+	var bad_sys_src := test_abs.path_join("System_in.json")
+	SaveTransferArchive.write_text_atomic(bad_sys_src, "{\"schema\":\"lwsmf.save\",\"vars\":[99]}")
+	var stub_sys_sess := _TestStubSystemSession.new()
+	stub_sys_sess.SaveDirectory = sys_dir
+	stub_sys_sess.import_ok = false
+	stub_sys_sess.LastError = "simulated system failure"
+	stub_sys_sess.corrupt_file = "System.json"
+	var sys_rb_res := SaveTransferArchive.apply_system_import(bad_sys_src, "System.json", sys_dir, stub_sys_sess, {"source_kind": "file", "format_id": "native.json"})
+	if bool(sys_rb_res.get("ok", true)) or FileAccess.get_file_as_string(orig_sys_path) != "{\"schema\":\"lwsmf.save\",\"vars\":[42]}":
+		failures.append("apply_system_import must roll back System.json on session failure (res=%s)" % str(sys_rb_res))
+
+	var mismatch_dir := test_abs.path_join("mismatch_dir")
+	DirAccess.make_dir_recursive_absolute(mismatch_dir)
+	var dummy_sav := test_abs.path_join("SaveData01.sav")
+	var ds_bytes := PackedByteArray()
+	ds_bytes.resize(32)
+	SaveTransferArchive.write_bytes_atomic(dummy_sav, ds_bytes)
+	stub_sys_sess.import_ok = true
+	var mm_res := SaveTransferArchive.apply_single_import_to_slot({"source_kind": "file", "format_id": "steam.wolf"}, dummy_sav, 1, mismatch_dir, stub_sys_sess)
+	if bool(mm_res.get("ok", true)):
+		failures.append("apply_single_import_to_slot must ignore mismatched session SaveDirectory")
+
+	# 5. Closing save transfer while iOS picker is active transitions to "abandoned" and defers temp cleanup until poll.
+	var stub_picker := _TestStubIosPicker.new()
+	var abandon_exp_dir := test_abs.path_join("abandoned_export")
+	DirAccess.make_dir_recursive_absolute(abandon_exp_dir)
+	SaveTransferArchive.write_text_atomic(abandon_exp_dir.path_join("save_01.json"), "{}")
+	root.overlays.open_save_transfer(sys_dir, null)
+	root.overlays._ios_picker = stub_picker
+	root.overlays._ios_picker_mode = "export"
+	root.overlays._ios_export_temp_dir = abandon_exp_dir
+	root.overlays.close_save_transfer()
+	if root.overlays._ios_picker_mode != "abandoned" or not DirAccess.dir_exists_absolute(abandon_exp_dir):
+		failures.append("close_save_transfer with active iOS picker must mark mode=abandoned and defer staging cleanup")
+	stub_picker.next_result = {"status": 0, "path": ""}
+	root.overlays.poll_ios_file_picker()
+	if not root.overlays._ios_picker_mode.is_empty() or DirAccess.dir_exists_absolute(abandon_exp_dir):
+		failures.append("poll_ios_file_picker must consume abandoned result and clean up deferred export temp dir")
+	root.overlays._ios_picker = null
+
+	# 6. Battle mode POINTER_HOLD gate blocks non-button hover areas and allows active skill slots.
+	root.phase = "bedroom"
+	root.faulted = false
+	root._app_paused = false
+	root.choice.close()
+	root.message.close()
+	root.router.clear_pointer_latches()
+	root.router.clear_frame_latches()
+	root.router.touch_mode = true
+	root.vm.SetVar(340, 1)
+	for s in range(3200, 3207):
+		root.stage.draw_picture(s, 2, "", "", [0], 0, 0)
+	root.stage.draw_picture(3090, 2, "", "", [0], 0, 0)
+	root.stage.draw_picture(3200, 0, "", "", [0, 138, 68, 1, 255, 380, 320, 100, 0, 0, 0, 0, 100, 100, 100], 1, 3)
+	var btn_center: Vector2 = root.stage.picture_rect(3200).get_center()
+	var blank_pos := Vector2(40, 40)
+	var touch_blank := InputEventScreenTouch.new()
+	touch_blank.index = 0
+	touch_blank.position = blank_pos
+	touch_blank.pressed = true
+	root.router.handle_event(touch_blank)
+	for _f in range(InputRouter.TOUCH_POINTER_HOLD_DELAY_FRAMES + 2):
+		root.advance_frame()
+	if root.router.is_touch_pointer_held():
+		failures.append("battle touch hold on non-button area must be blocked by is_battle_touch_hover_only")
+	var touch_blank_up := InputEventScreenTouch.new()
+	touch_blank_up.index = 0
+	touch_blank_up.position = blank_pos
+	touch_blank_up.pressed = false
+	root.router.handle_event(touch_blank_up)
+	root.router.clear_frame_latches()
+
+	var touch_btn := InputEventScreenTouch.new()
+	touch_btn.index = 0
+	touch_btn.position = btn_center
+	touch_btn.pressed = true
+	root.router.handle_event(touch_btn)
+	for _f in range(InputRouter.TOUCH_POINTER_HOLD_DELAY_FRAMES + 1):
+		root.advance_frame()
+	if not root.router.is_touch_pointer_held():
+		failures.append("battle touch hold directly on active skill slot 3200 must engage POINTER_HOLD")
+	var touch_btn_up := InputEventScreenTouch.new()
+	touch_btn_up.index = 0
+	touch_btn_up.position = btn_center
+	touch_btn_up.pressed = false
+	root.router.handle_event(touch_btn_up)
+	root.router.clear_pointer_latches()
+	root.router.clear_frame_latches()
+
+	# 7. Simultaneous 3200 (unmet) + 3202 (met) reveal still nudges hover to 3202.
+	root.vm.SetVar(350, 0)
+	root.vm.SetVar(345, 0)
+	root.vm.SetVar(346, 1)
+	root._battle_skill1_prev_visible = {3200: false, 3202: false}
+	root.router.hover_position = Vector2(50, 50)
+	root.stage.draw_picture(3202, 0, "", "", [0, 138, 68, 1, 255, 210, 290, 100, 0, 0, 0, 0, 100, 100, 100], 1, 3)
+	root._step_battle_skill1_meter_hover_nudge()
+	if not root.router.hover_position.is_equal_approx(root.stage.picture_rect(3202).get_center()):
+		failures.append("unmet 3200 condition must not swallow simultaneous 3202 hover nudge")
+	for s in range(3200, 3207):
+		root.stage.draw_picture(s, 2, "", "", [0], 0, 0)
+	root.vm.SetVar(340, 0)
+
+	# 8. _on_wheel in touch mode clears wheel latches after consuming choice swipe.
+	root.choice.open(PackedStringArray(["A", "B", "C"]), Vector2(260, 220), false, 1)
+	root.router.touch_scroll_enabled = true
+	var sw_down := InputEventScreenTouch.new()
+	sw_down.index = 0
+	sw_down.position = Vector2(300, 300)
+	sw_down.pressed = true
+	root.router.handle_event(sw_down)
+	var sw_drag := InputEventScreenDrag.new()
+	sw_drag.index = 0
+	sw_drag.position = Vector2(300, 300 - InputRouter.TOUCH_WHEEL_STEP_PX - 4.0)
+	root.router.handle_event(sw_drag)
+	root._on_wheel(1)
+	if root.router.wheel_notch() != 0 or (root.router.held_mask() & (InputRouter.MASK_UP | InputRouter.MASK_DOWN)) != 0:
+		failures.append("_on_wheel on open choice in touch mode must clear wheel latches for the frame")
+	var sw_up := InputEventScreenTouch.new()
+	sw_up.index = 0
+	sw_up.position = Vector2(300, 240)
+	sw_up.pressed = false
+	root.router.handle_event(sw_up)
+	root.router.touch_scroll_enabled = false
+	root.choice.close()
+	root.router.clear_pointer_latches()
+	root.router.clear_frame_latches()
+
+	# 9. _can_use_low_processor_mode blocks active Toast and pending delayed SE.
+	root._window_focused = true
+	root.faulted = false
+	root.auto_advance = false
+	root._transition_frames = 0
+	root._transition_freeze_active = false
+	root.overlays.close_non_fault_modals()
+	root.message.close()
+	root.choice.close()
+	root.phase = "bedroom"
+	root.overlays.show_toast("toast busy check")
+	if root._can_use_low_processor_mode(true):
+		failures.append("_can_use_low_processor_mode(true) must block while Toast is active")
+	root.overlays._toast_label.visible = false
+	root.audio._se_pending[0] = true
+	if root._can_use_low_processor_mode(true):
+		failures.append("_can_use_low_processor_mode(true) must block while delayed SE is pending")
+	root.audio._se_pending[0] = false
+
+	# 10. MobileDataBootstrap completion while backgrounded defers reload until RESUMED.
+	root._app_paused = true
+	root._pending_bootstrap_reload = false
+	root._on_mobile_data_bootstrap_completed(true)
+	if not root._pending_bootstrap_reload:
+		failures.append("_on_mobile_data_bootstrap_completed(true) while paused must defer reload")
+	root._pending_bootstrap_reload = false
+	root._app_paused = false
+
+	# 11. MessageWindow bottom safe inset bubble_rect clampf never inverts min/max; multi-frame cursor ticks at 8 Hz.
+	root.message.set_bottom_safe_inset(64.0)
+	var long_lines: Array[String] = []
+	for _l in range(25):
+		long_lines.append("测试长对话自动换高一行内容")
+	root.message.open("\n".join(long_lines))
+	var tall_rect: Rect2 = root.message.bubble_rect()
+	if tall_rect.position.y < 45.9 or tall_rect.end.y > MessageWindow.BUBBLE_BOTTOM - 64.0 + 0.1:
+		failures.append("MessageWindow bubble_rect under bottom safe inset must stay within [46, bottom] (got %s)" % str(tall_rect))
+	root.message.close()
+	root.message.set_bottom_safe_inset(0.0)
+
+	var mf_assets := AssetDB.new(AssetDB.fallback_root())
+	var mf_img := Image.create(16, 96, false, Image.FORMAT_RGBA8) # 6 frames -> cursor_frame_count == 6
+	var mf_tex := ImageTexture.create_from_image(mf_img)
+	mf_assets._cache[mf_assets._tex_cache_key(MessageWindow.CURSOR_TEXTURE)] = mf_tex
+	var mf_msg := MessageWindow.new(mf_assets)
+	add_child(mf_msg)
+	mf_msg.open("cursor hz")
+	mf_msg.confirm()
+	mf_msg._cursor_time = 0.0
+	mf_msg._last_blink_phase = 0
+	var phase_changes := 0
+	for _s in range(8):
+		mf_msg._process(0.0625) # 8 * 0.0625 = 0.5s; at 8 Hz -> phases 1,2,3,4
+		if mf_msg._last_blink_phase == phase_changes + 1:
+			phase_changes += 1
+	if phase_changes != 4:
+		failures.append("multi-frame MessageWindow cursor must advance at 8 Hz (got %d phases in 0.5s)" % phase_changes)
+	mf_msg.close()
+	remove_child(mf_msg)
+	mf_msg.queue_free()
+
+	# 12. PictureStage.clear_sysgraphic_cache empties PictureShapes cache.
+	var spec := PictureShapes.parse_sysgraphic("<SQUARE>")
+	var sq_tex: Texture2D = root.stage._shapes.sysgraphic_texture(spec, 32, 32)
+	if sq_tex == null or root.stage._shapes._sysgraphic_cache.is_empty():
+		failures.append("sysgraphic_texture must populate _sysgraphic_cache")
+	root.stage.clear_sysgraphic_cache()
+	if not root.stage._shapes._sysgraphic_cache.is_empty() or not root.stage._shapes._sysgraphic_lru.is_empty():
+		failures.append("clear_sysgraphic_cache must empty _sysgraphic_cache and _sysgraphic_lru")
+
+	_remove_test_tree(test_abs)
+	remove_child(root)
+	root.queue_free()

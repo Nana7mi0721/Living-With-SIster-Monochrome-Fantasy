@@ -12,6 +12,7 @@ const CHANNEL_BGS := 1
 const CHANNEL_SE := 2
 const CHANNEL_COUNT := 3
 const SE_VOICE_COUNT := 6
+const SE_UNLOOP_CACHE_MAX := 16
 const SILENT_DB := -80.0
 
 var _assets: AssetDB
@@ -32,6 +33,7 @@ var _prev_master_muted := false
 var _paused_positions: Array[float] = [0.0, 0.0]
 var _paused_playing: Array[bool] = [false, false]
 var _se_unloop_cache: Dictionary = {}  # file -> {src: AudioStream, stream: AudioStream}
+var _se_unloop_lru: Array[String] = []
 
 
 func _init(assets: AssetDB) -> void:
@@ -158,6 +160,8 @@ func _play_se(file: String, volume: int, tempo: int, frames: int) -> bool:
 	if needs_unloop:
 		var cached_entry: Variant = _se_unloop_cache.get(file, null)
 		if cached_entry is Dictionary and (cached_entry as Dictionary).get("src", null) == cached:
+			_se_unloop_lru.erase(file)
+			_se_unloop_lru.append(file)
 			stream = (cached_entry as Dictionary).get("stream", cached)
 		else:
 			var dup := cached.duplicate() as AudioStream
@@ -165,6 +169,11 @@ func _play_se(file: String, volume: int, tempo: int, frames: int) -> bool:
 			_apply_loop(stream, false, 0)
 			if dup != null:
 				_se_unloop_cache[file] = {"src": cached, "stream": dup}
+				_se_unloop_lru.erase(file)
+				_se_unloop_lru.append(file)
+				while _se_unloop_lru.size() > SE_UNLOOP_CACHE_MAX:
+					var oldest: String = _se_unloop_lru.pop_front()
+					_se_unloop_cache.erase(oldest)
 	var voice := _take_se_voice()
 	var player := _se_players[voice]
 	_invalidate_se_voice(voice)
@@ -218,6 +227,7 @@ func reset() -> void:
 	_paused_playing = [false, false]
 	_paused_positions = [0.0, 0.0]
 	_se_unloop_cache.clear()
+	_se_unloop_lru.clear()
 	for voice in _se_players.size():
 		_invalidate_se_voice(voice)
 	for channel in _players.size():
@@ -226,6 +236,37 @@ func reset() -> void:
 		_players[channel].stop()
 	for channel in CHANNEL_COUNT:
 		_tracks[channel] = {}
+
+
+func has_active_fades_or_pending_se() -> bool:
+	for tween in _tweens:
+		if tween != null and tween.is_valid() and tween.is_running():
+			return true
+	for tween in _se_tweens:
+		if tween != null and tween.is_valid() and tween.is_running():
+			return true
+	for pending in _se_pending:
+		if pending:
+			return true
+	return false
+
+
+## Drop cached unlooped SE streams and idle player references while preserving paused background tracks.
+func trim_for_memory_pressure() -> void:
+	_se_unloop_cache.clear()
+	_se_unloop_lru.clear()
+	for channel in _players.size():
+		var player := _players[channel]
+		if player.playing or player.stream_paused:
+			continue
+		if channel < _paused_playing.size() and _paused_playing[channel]:
+			continue
+		player.stream = null
+	for voice in _se_players.size():
+		var se_player := _se_players[voice]
+		if se_player.playing or se_player.stream_paused or _se_pending[voice]:
+			continue
+		se_player.stream = null
 
 
 func is_background_paused() -> bool:

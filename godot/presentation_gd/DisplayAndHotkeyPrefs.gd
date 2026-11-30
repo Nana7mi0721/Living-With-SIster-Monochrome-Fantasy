@@ -272,7 +272,7 @@ func save_display_settings(assets: Object) -> void:
 	if win_size.x > 0 and win_size.y > 0:
 		cfg.set_value("display", "window_width", win_size.x)
 		cfg.set_value("display", "window_height", win_size.y)
-	cfg.save(DISPLAY_SETTINGS_PATH)
+	_SaveTransferArchive.write_text_atomic(DISPLAY_SETTINGS_PATH, cfg.encode_to_text())
 
 
 func load_display_settings(host: Node, assets: Object) -> void:

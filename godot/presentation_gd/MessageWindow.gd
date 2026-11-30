@@ -89,6 +89,8 @@ var _pause_timer := 0.0
 var _char_timer := 0.0
 var _cursor_time := 0.0
 var _last_blink_phase: int = -1
+var _cursor_frame_count := 1
+var _cursor_frame_count_resolved := false
 var _center_content_height := CENTER_LINE_HEIGHT
 var _bubble_content_height := float(LINE_HEIGHT)
 var _boundary_events: Array = []
@@ -160,6 +162,8 @@ func open(text: String, p_face: int = 0) -> void:
 	_pause_timer = 0.0
 	_char_timer = 0.0
 	_last_blink_phase = -1
+	_cursor_frame_count = 1
+	_cursor_frame_count_resolved = false
 	_layout()
 	_dispatch_boundary_events(0)
 	_sync_backing_nodes()
@@ -172,6 +176,8 @@ func close() -> void:
 	waiting_for_continue = false
 	finished = false
 	_choice_attached = false
+	_cursor_frame_count = 1
+	_cursor_frame_count_resolved = false
 	_chars.clear()
 	_draw_batches.clear()
 	_char_speeds.clear()
@@ -239,7 +245,8 @@ func _process(delta: float) -> void:
 		return
 	_cursor_time += delta
 	if finished or waiting_for_continue:
-		var blink_phase := int(floor(_cursor_time * 4.0))
+		var blink_hz := 8.0 if (visible_window and _resolve_cursor_frame_count() > 1) else 4.0
+		var blink_phase := int(floor(_cursor_time * blink_hz))
 		if blink_phase != _last_blink_phase:
 			_last_blink_phase = blink_phase
 			queue_redraw()
@@ -343,13 +350,14 @@ func bubble_rect() -> Rect2:
 	var step := float(FONT_SIZE) + _effective_line_gap()
 	var content_h := maxf(float(maxi(1, _lines)) * step, _bubble_content_height)
 	var bottom := BUBBLE_BOTTOM - bottom_safe_inset
-	var max_bubble_h := maxf(WINDOW_SIZE.y, content_h + pad_y * 2.0 + BUBBLE_CURSOR_RESERVE)
+	var avail_h := maxf(BUBBLE_MIN_HEIGHT, bottom - 46.0)
+	var max_bubble_h := minf(maxf(WINDOW_SIZE.y, content_h + pad_y * 2.0 + BUBBLE_CURSOR_RESERVE), minf(480.0, avail_h))
 	var height := clampf(
 		maxf(BUBBLE_MIN_HEIGHT, content_h + pad_y * 2.0 + BUBBLE_CURSOR_RESERVE),
 		BUBBLE_MIN_HEIGHT,
-		minf(max_bubble_h, 480.0)
+		maxf(BUBBLE_MIN_HEIGHT, max_bubble_h)
 	)
-	var top := 46.0 if position_mode == _WolfConst.MSG_POS_TOP else clampf(bottom - height, 46.0, bottom - height)
+	var top := 46.0 if position_mode == _WolfConst.MSG_POS_TOP else clampf(bottom - height, 46.0, maxf(46.0, bottom - height))
 	return Rect2(BUBBLE_X, top, BUBBLE_WIDTH, height)
 
 
@@ -600,23 +608,50 @@ func draw_face_on(target: CanvasItem) -> void:
 		HORIZONTAL_ALIGNMENT_LEFT, -1, 16, Color(0.75, 0.78, 0.85))
 
 
-## Compute cursor destination rect, frame count, and source region in texture pixels.
-static func cursor_layout(tex_size: Vector2, art_scale: float, bubble: Rect2, cursor_time: float) -> Dictionary:
+static func cursor_frame_count(tex_size: Vector2, art_scale: float) -> int:
 	var scale := maxf(art_scale, 1.0)
 	var cw := tex_size.x / scale
 	var ch := tex_size.y / scale
 	var lw := maxi(1, int(roundf(cw)))
 	var lh := maxi(1, int(roundf(ch)))
-	var frame_count := 1
-	var fh := ch
 	if ch > cw * 1.5 and lh % 6 == 0 and lh % lw != 0:
-		frame_count = 6
+		return 6
+	if ch > cw * 1.5 and lh % lw == 0:
+		return maxi(1, lh / lw)
+	if ch > 15.0 * 1.5 and lh % 15 == 0:
+		return maxi(1, lh / 15)
+	return 1
+
+
+func _resolve_cursor_frame_count() -> int:
+	if _cursor_frame_count_resolved:
+		return _cursor_frame_count
+	_cursor_frame_count_resolved = true
+	_cursor_frame_count = 1
+	if assets == null:
+		return 1
+	var cursor: Texture2D = assets.texture(CURSOR_TEXTURE)
+	var cursor_path := CURSOR_TEXTURE if cursor != null else ""
+	if cursor == null:
+		cursor = assets.texture(CURSOR_FALLBACK_TEXTURE)
+		cursor_path = CURSOR_FALLBACK_TEXTURE if cursor != null else ""
+	if cursor != null:
+		_cursor_frame_count = cursor_frame_count(cursor.get_size(), assets.hd_scale(cursor_path))
+	return _cursor_frame_count
+
+
+## Compute cursor destination rect, frame count, and source region in texture pixels.
+static func cursor_layout(tex_size: Vector2, art_scale: float, bubble: Rect2, cursor_time: float) -> Dictionary:
+	var scale := maxf(art_scale, 1.0)
+	var cw := tex_size.x / scale
+	var ch := tex_size.y / scale
+	var frame_count := cursor_frame_count(tex_size, scale)
+	var fh := ch
+	if frame_count == 6 and maxi(1, int(roundf(ch))) % maxi(1, int(roundf(cw))) != 0:
 		fh = floorf(ch / 6.0)
-	elif ch > cw * 1.5 and lh % lw == 0:
-		frame_count = maxi(1, lh / lw)
+	elif frame_count > 1 and maxi(1, int(roundf(ch))) % maxi(1, int(roundf(cw))) == 0:
 		fh = cw
-	elif ch > 15.0 * 1.5 and lh % 15 == 0:
-		frame_count = maxi(1, lh / 15)
+	elif frame_count > 1:
 		fh = 15.0
 	var y_offset := 2.0
 	var bob := sin(cursor_time * 4.5) * 1.5 if frame_count == 1 else 0.0
@@ -644,12 +679,16 @@ func _draw_cursor(bubble: Rect2) -> void:
 	if cursor != null:
 		var art_scale := assets.hd_scale(cursor_path) if assets != null and not cursor_path.is_empty() else 1.0
 		var layout := cursor_layout(cursor.get_size(), art_scale, bubble, _cursor_time)
+		_cursor_frame_count = int(layout["frame_count"])
+		_cursor_frame_count_resolved = true
 		var dst_rect: Rect2 = layout["dst_rect"]
 		if int(layout["frame_count"]) > 1:
 			draw_texture_rect_region(cursor, dst_rect, layout["src_rect"])
 		else:
 			draw_texture_rect(cursor, dst_rect, false)
 	else:
+		_cursor_frame_count = 1
+		_cursor_frame_count_resolved = true
 		var pos := Vector2(bubble.position.x + bubble.size.x * 0.5 - 6.0, bubble.end.y - 14.0)
 		draw_colored_polygon(PackedVector2Array([
 			pos,

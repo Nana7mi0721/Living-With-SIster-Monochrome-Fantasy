@@ -162,11 +162,13 @@ var _transition_mode := 0
 var _transition_frames := 0
 var _transition_elapsed := 0
 var _boot_splash: Control = null
+var _boot_splash_fading: Control = null
 
 var _prefs := _DisplayAndHotkeyPrefs.new()
 var _modal_release_guard := false
 var _window_focused := true
 var _app_paused := false
+var _pending_bootstrap_reload := false
 var _window_icons: RefCounted = null
 var _bottom_safe_inset := 0.0
 var _save_arrow_hover_slot := 0
@@ -265,6 +267,8 @@ func _dismiss_boot_splash(duration: float = 0.25) -> void:
 		router.clear_frame_latches()
 		_arm_modal_release_guard()
 	if is_instance_valid(splash):
+		if duration > 0.0 and splash.is_inside_tree():
+			_boot_splash_fading = splash
 		splash.call("fade_out_and_free", duration)
 
 
@@ -453,8 +457,13 @@ func _on_setup_completed() -> void:
 
 
 func _on_mobile_data_bootstrap_completed(ok: bool) -> void:
-	if ok:
-		get_tree().call_deferred("reload_current_scene")
+	if not ok:
+		return
+	if _app_paused or not _window_focused:
+		_pending_bootstrap_reload = true
+		return
+	_pending_bootstrap_reload = false
+	get_tree().call_deferred("reload_current_scene")
 
 
 func _exit_tree() -> void:
@@ -475,7 +484,11 @@ func _can_use_low_processor_mode(allow_headless: bool = false) -> bool:
 		return false
 	if _transition_frames > 0 or _transition_freeze_active:
 		return false
-	if overlays != null and overlays.is_ios_picker_active():
+	if _boot_splash != null or (_boot_splash_fading != null and is_instance_valid(_boot_splash_fading) and not _boot_splash_fading.is_queued_for_deletion()):
+		return false
+	if audio != null and audio.has_active_fades_or_pending_se():
+		return false
+	if overlays != null and (overlays.is_ios_picker_active() or overlays.is_toast_active()):
 		return false
 	if message != null and message.is_open() and not message.finished:
 		return false
@@ -657,7 +670,8 @@ func advance_frame() -> void:
 				router.emit_confirm_hold_pulse()
 		var pointer_hold_eligible := not faulted and not _modal_window_open() \
 			and not choice.is_open and not message.is_open() and not _save_load_ui_active() \
-			and phase != "title" and not event_battle_hold_eligible
+			and phase != "title" and not event_battle_hold_eligible \
+			and not is_battle_touch_hover_only(router.hover_position)
 		router.step_touch_pointer_hold(pointer_hold_eligible)
 	# Pointer starts at (-1,-1) before any mouse event so slots cannot hover at (0,0).
 	var pointer := router.hover_position if router.mouse_seen else Vector2(-1, -1)
@@ -858,16 +872,21 @@ func _on_wheel(direction: int) -> void:
 	if _is_boot_splash_blocking() or faulted or _modal_window_open():
 		return
 	if choice.is_open:
-		var effective_dir := -direction if (router != null and router.last_input_source == "touch") else direction
+		var is_touch := router != null and router.last_input_source == "touch"
+		var effective_dir := -direction if is_touch else direction
 		var bit := 0
 		if effective_dir < 0:
 			bit = 16
 		elif effective_dir > 0:
 			bit = 32
 		if bit != 0 and (int(session.BasicAllDeny) & bit) != 0:
+			if is_touch:
+				router.clear_wheel_latches()
 			return
 		choice.move(effective_dir)
 		_choice_hover_lock_pos = router.hover_position if router.mouse_seen else Vector2(-1, -1)
+		if is_touch:
+			router.clear_wheel_latches()
 	elif message.is_open() and direction < 0:
 		open_backlog()
 
@@ -1124,13 +1143,15 @@ func _step_battle_skill1_meter_hover_nudge() -> void:
 	# Wait until the touch lifts so release-time hover update cannot overwrite the nudged target.
 	if router.has_active_touches():
 		return
+	var nudged := false
 	if vis_3200 and not bool(_battle_skill1_prev_visible[3200]):
 		if vm.GetVar(495) != 2 and vm.GetVar(345) >= 1 and (vm.GetVar(598) != 1 or vm.GetVar(344) >= 4):
 			var rect_3200 := stage.picture_rect(3200)
 			if rect_3200.size.x > 0.0 and rect_3200.size.y > 0.0:
 				router.hover_position = rect_3200.get_center()
 				router.mouse_seen = true
-	elif vis_3202 and not bool(_battle_skill1_prev_visible[3202]):
+				nudged = true
+	if not nudged and vis_3202 and not bool(_battle_skill1_prev_visible[3202]):
 		if vm.GetVar(346) >= 1:
 			var rect_3202 := stage.picture_rect(3202)
 			if rect_3202.size.x > 0.0 and rect_3202.size.y > 0.0:
@@ -1362,6 +1383,9 @@ func _notification(what: int) -> void:
 		_clear_held_input()
 		if audio != null:
 			audio.pause_for_background()
+			audio.trim_for_memory_pressure()
+		if stage != null:
+			stage.clear_sysgraphic_cache()
 		if assets != null:
 			assets.on_app_paused()
 		if session != null and session.has_method("TrimManagedMemory"):
@@ -1377,6 +1401,10 @@ func _notification(what: int) -> void:
 			Engine.max_fps = 5
 		return
 	if what == NOTIFICATION_OS_MEMORY_WARNING:
+		if audio != null:
+			audio.trim_for_memory_pressure()
+		if stage != null:
+			stage.clear_sysgraphic_cache()
 		if assets != null:
 			assets.on_low_memory()
 		if session != null and session.has_method("TrimManagedMemory"):
@@ -1394,6 +1422,9 @@ func _notification(what: int) -> void:
 		if overlays != null:
 			overlays.poll_ios_file_picker()
 		_apply_performance_tier()
+		if _pending_bootstrap_reload:
+			_pending_bootstrap_reload = false
+			get_tree().call_deferred("reload_current_scene")
 		return
 	if what == NOTIFICATION_WM_SIZE_CHANGED:
 		if not _is_headless() and DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_MINIMIZED:
@@ -1411,6 +1442,9 @@ func _notification(what: int) -> void:
 			router.reconcile_pointer_buttons(true)
 		_arm_modal_release_guard()
 		_apply_performance_tier()
+		if _pending_bootstrap_reload:
+			_pending_bootstrap_reload = false
+			get_tree().call_deferred("reload_current_scene")
 		return
 	if what != NOTIFICATION_APPLICATION_FOCUS_OUT and what != NOTIFICATION_WM_WINDOW_FOCUS_OUT:
 		return

@@ -228,6 +228,36 @@ func _ready() -> void:
 		"resume_from_background recalibrates pitch_scale on interrupted stream")
 	mixer.set_master_volumes(100, 100, 100)
 
+	# 15. _se_unloop_cache enforces LRU cap and trim_for_memory_pressure preserves stream_paused tracks.
+	mixer.reset()
+	var base_wav := assets.audio("Sound/stub.wav") as AudioStreamWAV
+	if base_wav != null:
+		for i in range(AudioManager.SE_UNLOOP_CACHE_MAX + 4):
+			var loop_se := base_wav.duplicate() as AudioStreamWAV
+			loop_se.loop_mode = AudioStreamWAV.LOOP_FORWARD
+			var se_key := "Sound/se_unloop_test_%d.wav" % i
+			assets._cache[assets._audio_cache_key(se_key)] = loop_se
+			_expect(mixer.play(AudioManager.CHANNEL_SE, se_key, 90, 0, 100, 0), "play looping SE %d" % i)
+		_expect(mixer._se_unloop_cache.size() <= AudioManager.SE_UNLOOP_CACHE_MAX,
+			"_se_unloop_cache size must stay capped at %d (got %d)" % [AudioManager.SE_UNLOOP_CACHE_MAX, mixer._se_unloop_cache.size()])
+		_expect(not mixer._se_unloop_cache.has("Sound/se_unloop_test_0.wav"),
+			"_se_unloop_cache must evict oldest entries on LRU overflow")
+
+	mixer.reset()
+	_expect(mixer.play(AudioManager.CHANNEL_BGM, "Sound/stub.wav", 80, 0, 100, 0), "bgm play before memory trim")
+	_expect(mixer.play(AudioManager.CHANNEL_BGS, "Sound/stub.wav", 50, 0, 100, 0), "bgs play before stop")
+	mixer.stop(AudioManager.CHANNEL_BGS, 0)
+	mixer.pause_for_background()
+	var bgm_paused := mixer.player_for(AudioManager.CHANNEL_BGM)
+	var bgs_idle := mixer.player_for(AudioManager.CHANNEL_BGS)
+	mixer.trim_for_memory_pressure()
+	_expect(mixer._se_unloop_cache.is_empty(), "trim_for_memory_pressure must clear _se_unloop_cache")
+	_expect(bgs_idle.stream == null, "trim_for_memory_pressure must clear stopped/idle player stream")
+	_expect(bgm_paused.stream != null and bgm_paused.stream_paused,
+		"trim_for_memory_pressure must preserve stream_paused background BGM for resume")
+	mixer.resume_from_background()
+	_expect(not bgm_paused.stream_paused, "resume_from_background succeeds after trim_for_memory_pressure")
+
 	mixer.reset()
 	if failures == 0:
 		print("AUDIO_MANAGER_TEST_OK checks=%d" % checks)

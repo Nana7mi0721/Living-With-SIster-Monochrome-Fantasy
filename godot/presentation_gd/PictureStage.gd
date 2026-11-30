@@ -1634,6 +1634,11 @@ func dump_pictures(write_file: bool = true) -> String:
 	return text
 
 
+func clear_sysgraphic_cache() -> void:
+	if _shapes != null:
+		_shapes.clear_cache()
+
+
 func clear_pictures() -> void:
 	for number in _pictures.keys():
 		var node: Control = _pictures[number]

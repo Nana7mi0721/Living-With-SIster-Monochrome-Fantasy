@@ -734,14 +734,25 @@ func _ready() -> void:
 	if _router.is_touch_pointer_held() or (_router.held_mask() & InputRouter.MASK_OK) != 0 or bridge.EngineStateBridge(7) != 0 or _action != ptr_hold_actions:
 		failures.append("releasing touch pointer hold must stop MASK_OK/EngineState(7) without firing a release tap")
 
-	# Drag >= TOUCH_HOLD_CANCEL_DIST must cancel an active touch pointer hold.
+	# Drag >= TOUCH_HOLD_CANCEL_DIST must cancel an active touch pointer hold into HOVER_DRAG,
+	# keeping hover_position live on subsequent drags without emitting clicks.
+	var hover_drag_actions := _action
 	_router.handle_event(_touch(0, Vector2(640, 280), true))
 	for _f in range(InputRouter.TOUCH_POINTER_HOLD_DELAY_FRAMES):
 		_router.step_touch_pointer_hold(true)
-	_router.handle_event(_drag(0, Vector2(640 + InputRouter.TOUCH_HOLD_CANCEL_DIST + 4.0, 280)))
-	if _router.is_touch_pointer_held():
-		failures.append("dragging past TOUCH_HOLD_CANCEL_DIST must cancel touch pointer hold")
-	_router.handle_event(_touch(0, Vector2(640 + InputRouter.TOUCH_HOLD_CANCEL_DIST + 4.0, 280), false))
+	var cancel_drag_pos := Vector2(640 + InputRouter.TOUCH_HOLD_CANCEL_DIST + 4.0, 280)
+	_router.handle_event(_drag(0, cancel_drag_pos))
+	if _router.is_touch_pointer_held() or _router.touch_phase() != InputRouter.TouchSession.Phase.HOVER_DRAG:
+		failures.append("dragging past TOUCH_HOLD_CANCEL_DIST must transition POINTER_HOLD to HOVER_DRAG (held=%s phase=%d)" % [str(_router.is_touch_pointer_held()), _router.touch_phase()])
+	if not _router.hover_position.is_equal_approx(cancel_drag_pos) or (_router.held_mask() & InputRouter.MASK_OK) != 0 or _router.left_frame_pressed():
+		failures.append("HOVER_DRAG transition must update hover_position without holding OK")
+	var follow_drag_pos := Vector2(720, 310)
+	_router.handle_event(_drag(0, follow_drag_pos))
+	if not _router.hover_position.is_equal_approx(follow_drag_pos) or _router.touch_phase() != InputRouter.TouchSession.Phase.HOVER_DRAG:
+		failures.append("HOVER_DRAG must keep updating hover_position on subsequent drags (pos=%s phase=%d)" % [str(_router.hover_position), _router.touch_phase()])
+	_router.handle_event(_touch(0, follow_drag_pos, false))
+	if _action != hover_drag_actions or _router.touch_phase() != InputRouter.TouchSession.Phase.IDLE:
+		failures.append("releasing HOVER_DRAG must return to IDLE without emitting a click (actions=%d phase=%d)" % [_action - hover_drag_actions, _router.touch_phase()])
 	_router.clear_pointer_latches()
 	_router.clear_frame_latches()
 
@@ -1014,6 +1025,20 @@ func _ready() -> void:
 	var pulse_es7_3: int = bridge.EngineStateBridge(7)
 	if pulse_es7_1 != 2 or pulse_es7_2 != 1 or pulse_es7_3 != 0:
 		failures.append("emit_confirm_hold_pulse must deliver EngineState(7) 2->1->0 across 2-frame TTL (got %d,%d,%d)" % [pulse_es7_1, pulse_es7_2, pulse_es7_3])
+	_router.clear_pointer_latches()
+	_router.clear_frame_latches()
+
+	# 38. clear_wheel_latches clears frame wheel bits and notch immediately.
+	_router.touch_scroll_enabled = true
+	_router.handle_event(_touch(0, Vector2(500, 300), true))
+	_router.handle_event(_drag(0, Vector2(500, 300 - InputRouter.TOUCH_WHEEL_STEP_PX - 4.0)))
+	if _router.wheel_notch() == 0 or (_router.held_mask() & (InputRouter.MASK_UP | InputRouter.MASK_DOWN)) == 0:
+		failures.append("test setup must latch wheel bits on touch scroll drag")
+	_router.clear_wheel_latches()
+	if _router.wheel_notch() != 0 or (_router.held_mask() & (InputRouter.MASK_UP | InputRouter.MASK_DOWN)) != 0:
+		failures.append("clear_wheel_latches must clear wheel_notch and wheel mask bits for the current frame")
+	_router.handle_event(_touch(0, Vector2(500, 240), false))
+	_router.touch_scroll_enabled = false
 	_router.clear_pointer_latches()
 	_router.clear_frame_latches()
 

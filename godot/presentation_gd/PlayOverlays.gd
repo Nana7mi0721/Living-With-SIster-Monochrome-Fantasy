@@ -200,6 +200,10 @@ func tick_toast() -> void:
 		_toast_label.visible = false
 
 
+func is_toast_active() -> bool:
+	return _toast_label != null and _toast_label.visible
+
+
 # ---- F9 Backlog ----------------------------------------------------------
 
 func _build_backlog_overlay() -> void:
@@ -482,8 +486,10 @@ func close_non_fault_modals() -> void:
 		_quit_confirm_root.visible = false
 	_transfer_open = false
 	_transfer_view = "main"
-	_ios_picker_mode = ""
-	_cleanup_ios_export_temp()
+	if not _ios_picker_mode.is_empty():
+		_ios_picker_mode = "abandoned"
+	else:
+		_cleanup_ios_export_temp()
 	_clear_pending_import()
 	if _transfer_root != null:
 		_transfer_root.visible = false
@@ -1465,6 +1471,10 @@ static func stage_uri_to_temp_file(src_path: String, temp_dir: String) -> String
 	return _SaveTransferArchive.stage_uri_to_temp_file(src_path, temp_dir)
 
 
+static func commit_staged_file_to_uri(staged_abs: String, dest_uri: String) -> bool:
+	return _SaveTransferArchive.commit_staged_file_to_uri(staged_abs, dest_uri)
+
+
 static func export_saves_zip(save_dir: String, dest_zip: String) -> Dictionary:
 	return _SaveTransferArchive.export_saves_zip(save_dir, dest_zip)
 
@@ -1853,8 +1863,10 @@ func close_save_transfer() -> void:
 	if not _transfer_open:
 		return
 	_transfer_open = false
-	_ios_picker_mode = ""
-	_cleanup_ios_export_temp()
+	if not _ios_picker_mode.is_empty():
+		_ios_picker_mode = "abandoned"
+	else:
+		_cleanup_ios_export_temp()
 	_clear_pending_import()
 	_set_transfer_view("main")
 	if _transfer_root != null:
@@ -2200,20 +2212,43 @@ func _on_export_format_chosen(format_id: String) -> void:
 func _execute_single_export(slot: int, format_id: String, dest_path: String, present_success: bool = true) -> bool:
 	var ok := false
 	var err := ""
-	if _transfer_session != null and _transfer_session.has_method("ExportSlotToFormat"):
-		ok = bool(_transfer_session.call("ExportSlotToFormat", slot, format_id, dest_path))
-		err = str(_transfer_session.get("LastError"))
-	elif format_id == "native.json":
-		var src := _transfer_save_dir.path_join("save_%02d.json" % slot)
-		var raw := FileAccess.get_file_as_bytes(src) if FileAccess.file_exists(src) else PackedByteArray()
-		ok = not raw.is_empty() and _write_file_atomic(dest_path, raw)
-		if not ok:
-			err = "未找到栏位 %02d 或写入失败" % slot
-	elif format_id == "steam.wolf" and _transfer_session != null and _transfer_session.has_method("ExportSlotToRetailSav"):
-		ok = bool(_transfer_session.call("ExportSlotToRetailSav", slot, dest_path))
-		err = str(_transfer_session.get("LastError"))
-	else:
-		err = "当前会话不支持 %s 格式导出" % _format_display_name(format_id)
+	var is_content_uri := dest_path.begins_with("content://")
+	var write_target := dest_path
+	if is_content_uri:
+		var transfer_dir := ProjectSettings.globalize_path("user://cache/transfer")
+		if DirAccess.make_dir_recursive_absolute(transfer_dir) != OK:
+			err = "无法创建导出缓存目录"
+			write_target = ""
+		else:
+			var ext := "sav" if (format_id == "steam.wolf" or format_id == "dlsite.wolf") else ("rpgsave" if format_id == "hbox.rmmv" else "json")
+			write_target = transfer_dir.path_join("single_export_%d.%s" % [Time.get_ticks_usec(), ext])
+
+	if not write_target.is_empty():
+		if _transfer_session != null and _transfer_session.has_method("ExportSlotToFormat"):
+			ok = bool(_transfer_session.call("ExportSlotToFormat", slot, format_id, write_target))
+			err = str(_transfer_session.get("LastError"))
+		elif format_id == "native.json":
+			var src := _transfer_save_dir.path_join("save_%02d.json" % slot)
+			var f_src := FileAccess.open(src, FileAccess.READ)
+			var raw := f_src.get_buffer(f_src.get_length()) if f_src != null else PackedByteArray()
+			if f_src != null:
+				f_src.close()
+			ok = not raw.is_empty() and _write_file_atomic(write_target, raw)
+			if not ok:
+				err = "未找到栏位 %02d 或写入失败" % slot
+		elif format_id == "steam.wolf" and _transfer_session != null and _transfer_session.has_method("ExportSlotToRetailSav"):
+			ok = bool(_transfer_session.call("ExportSlotToRetailSav", slot, write_target))
+			err = str(_transfer_session.get("LastError"))
+		else:
+			err = "当前会话不支持 %s 格式导出" % _format_display_name(format_id)
+
+	if is_content_uri and not write_target.is_empty():
+		if ok:
+			ok = _SaveTransferArchive.commit_staged_file_to_uri(write_target, dest_path)
+			if not ok and err.is_empty():
+				err = "无法写入目标导出路径"
+		if FileAccess.file_exists(write_target):
+			DirAccess.remove_absolute(write_target)
 
 	if ok and not present_success:
 		return true
@@ -2387,16 +2422,6 @@ func _on_transfer_file_selected(path: String) -> void:
 	if _file_dialog_mode == "export_wizard_all":
 		_execute_all_export(_export_format_id, path)
 		return
-	if _file_dialog_mode == "export_retail_zip":
-		var res_r := export_retail_sav_zip(path, _transfer_session)
-		if _transfer_status != null:
-			_transfer_status.text = "原版存档包导出成功（%d 个文件）：%s" % [int(res_r["count"]), str(res_r["path"])] if bool(res_r["ok"]) else str(res_r["error"])
-		return
-	if _file_dialog_mode == "export_zip":
-		var res_z := export_saves_zip(_transfer_save_dir, path)
-		if _transfer_status != null:
-			_transfer_status.text = "重制版备份导出成功（%d 个文件）：%s" % [int(res_z["count"]), str(res_z["path"])] if bool(res_z["ok"]) else str(res_z["error"])
-		return
 
 	_clear_pending_import()
 	var resolved_path := path
@@ -2455,19 +2480,23 @@ func _confirm_batch_import() -> void:
 			if bool(bak.get("ok", false)):
 				backup_path = str(bak.get("path", ""))
 		var hbox_snap := _SaveTransferArchive._snapshot_save_dir(_transfer_save_dir)
-		if _transfer_session != null and _transfer_session.has_method("ImportHboxBundleToSaveDir"):
-			count = int(_transfer_session.call("ImportHboxBundleToSaveDir", _pending_import_path))
-			ok = count > 0
-			if not ok:
-				err = str(_transfer_session.get("LastError"))
-				if err.is_empty():
-					err = "存档包中未包含有效槽位"
-		else:
-			err = "当前会话不支持 HBOX 存档包导入"
-		if ok:
+		if not bool(hbox_snap.get("ok", false)):
 			_SaveTransferArchive.remove_dir_recursive(str(hbox_snap.get("dir", "")))
+			err = "无法创建存档回滚快照"
 		else:
-			_SaveTransferArchive._rollback_save_dir(_transfer_save_dir, hbox_snap)
+			if _transfer_session != null and _transfer_session.has_method("ImportHboxBundleToSaveDir"):
+				count = int(_transfer_session.call("ImportHboxBundleToSaveDir", _pending_import_path))
+				ok = count > 0
+				if not ok:
+					err = str(_transfer_session.get("LastError"))
+					if err.is_empty():
+						err = "存档包中未包含有效槽位"
+			else:
+				err = "当前会话不支持 HBOX 存档包导入"
+			if ok:
+				_SaveTransferArchive.remove_dir_recursive(str(hbox_snap.get("dir", "")))
+			else:
+				_SaveTransferArchive._rollback_save_dir(_transfer_save_dir, hbox_snap)
 	elif mode == "system_only":
 		var sres := _SaveTransferArchive.apply_system_import(_pending_import_path, _pending_orig_leaf, _transfer_save_dir, _transfer_session, _pending_import_info)
 		ok = bool(sres.get("ok", false))
