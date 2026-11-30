@@ -85,7 +85,7 @@ def find_built_binary(bin_dir: Path, platform_name: str) -> Path:
 
 
 def inject_ios_static_lib(base_ios_zip: Path, custom_lib_a: Path, out_ios_zip: Path) -> int:
-    """Replace release arm64 libgodot*.a entries inside an official ios.zip template."""
+    """Replace the release arm64 iOS engine archive inside an official ios.zip template."""
     if not base_ios_zip.is_file() or not zipfile.is_zipfile(base_ios_zip):
         raise FileNotFoundError(f"base ios.zip not found or invalid: {base_ios_zip}")
     if not custom_lib_a.is_file():
@@ -122,6 +122,9 @@ def inject_ios_static_lib(base_ios_zip: Path, custom_lib_a: Path, out_ios_zip: P
                     and ("arm64" in low or "ios-arm64" in low)
                     and "simulator" not in low
                     and "libgodot" in low
+                    and "libgodot_camera" not in low
+                    and "visionos" not in low
+                    and "xros" not in low
                 )
                 if is_release_arm64_lib:
                     zout.writestr(clone, lib_bytes)
@@ -129,8 +132,10 @@ def inject_ios_static_lib(base_ios_zip: Path, custom_lib_a: Path, out_ios_zip: P
                 else:
                     zout.writestr(clone, zin.read(info))
 
-        if replaced == 0:
-            raise RuntimeError(f"No release arm64 libgodot*.a entry matched inside {base_ios_zip}")
+        if replaced != 1:
+            raise RuntimeError(
+                f"Expected exactly one release arm64 libgodot.a entry inside {base_ios_zip}, matched {replaced}"
+            )
         os.replace(tmp_zip, out_ios_zip)
     finally:
         if tmp_zip.exists():

@@ -811,6 +811,8 @@ class MobileToolsTest(unittest.TestCase):
                 zf.writestr("ios_xcode/libgodot.ios.release.arm64.a", b"OLD_RELEASE")
                 zf.writestr("ios_xcode/libgodot.ios.debug.arm64.a", b"KEEP_DEBUG")
                 zf.writestr("ios_xcode/libgodot.ios.release.arm64-simulator.a", b"KEEP_SIM")
+                zf.writestr("ios_xcode/libgodot_camera.ios.release.arm64.a", b"KEEP_CAMERA")
+                zf.writestr("ios_xcode/libgodot.visionos.release.arm64.a", b"KEEP_VISION")
                 zf.writestr("ios_xcode/Info.plist", b"KEEP_PLIST")
 
             out_zip = root / "out" / "ios.zip"
@@ -820,6 +822,8 @@ class MobileToolsTest(unittest.TestCase):
                 self.assertEqual(zf.read("ios_xcode/libgodot.ios.release.arm64.a"), b"NEW_ARM64_ARCHIVE")
                 self.assertEqual(zf.read("ios_xcode/libgodot.ios.debug.arm64.a"), b"KEEP_DEBUG")
                 self.assertEqual(zf.read("ios_xcode/libgodot.ios.release.arm64-simulator.a"), b"KEEP_SIM")
+                self.assertEqual(zf.read("ios_xcode/libgodot_camera.ios.release.arm64.a"), b"KEEP_CAMERA")
+                self.assertEqual(zf.read("ios_xcode/libgodot.visionos.release.arm64.a"), b"KEEP_VISION")
                 self.assertEqual(zf.read("ios_xcode/Info.plist"), b"KEEP_PLIST")
 
             bad_zip = root / "bad_ios.zip"
@@ -827,6 +831,12 @@ class MobileToolsTest(unittest.TestCase):
                 zf.writestr("ios_xcode/Info.plist", b"ONLY_PLIST")
             with self.assertRaises(RuntimeError):
                 builder.inject_ios_static_lib(bad_zip, ios_bin, root / "out" / "bad.zip")
+
+            camera_only_zip = root / "camera_only_ios.zip"
+            with zipfile.ZipFile(camera_only_zip, "w") as zf:
+                zf.writestr("ios_xcode/libgodot_camera.ios.release.arm64.a", b"CAMERA")
+            with self.assertRaises(RuntimeError):
+                builder.inject_ios_static_lib(camera_only_zip, ios_bin, root / "out" / "camera_only.zip")
 
             self.assertEqual(
                 builder.main([
@@ -845,6 +855,7 @@ class MobileToolsTest(unittest.TestCase):
             "build-ios:",
             "tools/templates/build_custom_template.py",
             "lib/arm64-v8a/libgodot_android.so",
+            "IOS_TEMPLATE_VERIFY_OK",
         ):
             self.assertIn(needle, wf_text)
         self.assertNotIn("godot-src/bin", wf_text)

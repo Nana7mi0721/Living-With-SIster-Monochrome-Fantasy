@@ -352,6 +352,31 @@ jobs:
             --base-ios-zip "$BASE_IOS_ZIP" \
             --out dist/templates/ios
 
+      - name: Verify iOS custom template structure
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PYTHON_BIN" - <<'PY'
+          import zipfile
+          from pathlib import Path
+
+          template = Path("dist/templates/ios/ios.zip")
+          main_lib = "libgodot.ios.release.xcframework/ios-arm64/libgodot.a"
+          camera_lib = "libgodot_camera.ios.release.xcframework/ios-arm64/libgodot_camera.a"
+          with zipfile.ZipFile(template) as zf:
+              names = set(zf.namelist())
+              if main_lib not in names or camera_lib not in names:
+                  raise SystemExit(f"ERROR: missing iOS template archives: {main_lib} / {camera_lib}")
+              main_bytes = zf.getinfo(main_lib).file_size
+              camera_bytes = zf.getinfo(camera_lib).file_size
+              if camera_bytes >= main_bytes or zf.read(main_lib) == zf.read(camera_lib):
+                  raise SystemExit("ERROR: iOS engine archive was injected into the camera slot")
+          print(
+              f"IOS_TEMPLATE_VERIFY_OK template={template} bytes={template.stat().st_size} "
+              f"engine={main_bytes} camera={camera_bytes}"
+          )
+          PY
+
       - name: Smoke-build unsigned iOS IPA with custom template
         run: |
           bash tools/package_ios.sh \
