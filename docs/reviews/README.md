@@ -8,7 +8,7 @@
 
 | 文档 | 审查日期 | 范围与主题 | 关键结论与状态 |
 | :--- | :---: | :--- | :--- |
-| [ios_custom_template_slot_fix_2026_11_30.md](ios_custom_template_slot_fix_2026_11_30.md) | 2026-11-30 | **iOS 定制模板相机槽位误注入修复与模板生成** | 收窄 `ios.zip` 主引擎注入条件并强制恰好命中一个条目；新增 CI 结构门禁与回归测试，生成 `198,143,520 B` 的可复用 iOS 定制模板 |
+| [ios_custom_template_slot_fix_2026_11_30.md](ios_custom_template_slot_fix_2026_11_30.md) | 2026-11-30 | **iOS 定制模板相机槽位误注入修复与模板生成** | 收窄 `ios.zip` 主引擎注入条件并强制恰好命中一个条目；新增 CI 结构门禁与回归测试，生成 `198,141,201 B` 模板，并将 iOS 引擎壳缩至 `22,891,997 B` |
 | [lwsmf_4eeca0f7_deep_review_and_packager_upgrade.md](lwsmf_4eeca0f7_deep_review_and_packager_upgrade.md) | 2026-11-30 | **基线 `4eeca0f7` 全仓深度代码审查与 `release_packager` 升级方案** | 完成历史冲突核验与全量收口（11 P0 / 22 P1 / 28 P2 及 `toolchain_env.py`/`release_tui.py`/`release_packager.bat` 升级），通过三端编译、Oracle 100% 一致、核心与 GDScript 回归及 65 项工具单测（见 D-112） |
 | [ios_build_fix_and_custom_template_review_81d01390_2026_11_30.md](ios_build_fix_and_custom_template_review_81d01390_2026_11_30.md) | 2026-11-30 | **iOS 构建报错根因定位与 Mono iOS 定制模板方案审查** | 移除 `Lwsmf.csproj` iOS `<DirectPInvoke>` 恢复动态 `dlsym` 解析；失败时转储 `msbuild_log.txt` 并软链 `~/.dotnet`；Windows 定制模板烟测补齐临时 `Lwsmf.sln`；`ios-unsigned.yml` 按需复用定制模板缓存（见 D-111） |
 | [consolidated_audit_and_fix_plan_db8d6491_2026_11_30.md](consolidated_audit_and_fix_plan_db8d6491_2026_11_30.md) | 2026-11-30 | **`db8d6491` 验收复审与多端深度优化统一整改** | 收口 2 P0 / 7 P1 / 9 P2（iOS 桥接实例调用与 AOT 符号保护、防重入、零分配轮询、分级 GC、`ReadAudioStream`、`AssetDB` 真实像素记账与 BGM 2 槽缓存、iOS 15 `UTType`/安全区、Android `ACCESS_USERDATA`、长按震动与提示卡、Windows CI 同步等，见 D-110） |

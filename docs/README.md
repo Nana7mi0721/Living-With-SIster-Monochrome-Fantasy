@@ -98,7 +98,7 @@ Godot 4.7.2 Mono 架构、视口呈现与运行时交互规范：
 系统性代码审查（Code Review）、跨仓库审计与缺陷追踪记录：
 
 - [reviews/README.md](reviews/README.md) — 代码审查台账总览索引
-- [reviews/ios_custom_template_slot_fix_2026_11_30.md](reviews/ios_custom_template_slot_fix_2026_11_30.md) — **现行·闭环**：iOS 定制模板误注入相机槽位的根因修复、CI 结构门禁与 `198,143,520 B` 模板生成验真
+- [reviews/ios_custom_template_slot_fix_2026_11_30.md](reviews/ios_custom_template_slot_fix_2026_11_30.md) — **现行·闭环**：iOS 定制模板误注入相机槽位的根因修复、CI 结构门禁与 `198,141,201 B` 模板生成验真
 - [reviews/lwsmf_4eeca0f7_deep_review_and_packager_upgrade.md](reviews/lwsmf_4eeca0f7_deep_review_and_packager_upgrade.md) — **现行·闭环**：基线 `4eeca0f7` 全仓深度代码审查（11 P0 / 22 P1 / 28 P2）与 `release_packager` 体系升级收口（见 D-112）
 - [reviews/ios_build_fix_and_custom_template_review_81d01390_2026_11_30.md](reviews/ios_build_fix_and_custom_template_review_81d01390_2026_11_30.md) — **现行·闭环**：iOS 动态库 `DirectPInvoke` 构建根因修复、MSBuild 诊断转储、Windows 烟测临时解决方案与 iOS 定制模板缓存复用（见 D-111）
 - [reviews/consolidated_audit_and_fix_plan_db8d6491_2026_11_30.md](reviews/consolidated_audit_and_fix_plan_db8d6491_2026_11_30.md) — **现行·闭环**：`db8d6491` 验收复审与多端深度优化（2 P0 / 7 P1 / 9 P2）全项收口（见 D-110）

@@ -24,20 +24,22 @@
 - `custom-templates.yml` 新增产物结构门禁，校验主引擎库与相机库均存在、尺寸关系合理且内容不相同。
 - `test_mobile_tools.py` 增加相机库、visionOS 条目保持原样以及仅含相机库时必须失败的回归用例。
 
-## 4. 本地生成与验真
+## 4. 生成与验真
 
-使用同一份 CI 主引擎库与官方 `4.7.2.stable.mono/ios.zip` 基础模板重新注入：
+推送修复后，`custom-templates.yml` Run [`#46456123862`](https://github.com/Nana7mi0721/Living-With-SIster-Monochrome-Fantasy/actions/runs/46456123862) 的 iOS job 通过，日志包含 `IOS_TEMPLATE_VERIFY_OK`，随后 iOS 定制模板烟测成功。最终产物：
 
-- 修正后 `ios.zip`：`198,143,520 B`
-- SHA-256：`9728d8604e3f3d7a8395f0967217fec1802ae01caac0a2218d618a481b6625cb`
+- `ios.zip`：`198,141,201 B`
+- SHA-256：`d3b4763fb273cc01ab4d613dde0da4b220f619749f7e52183baabde9d4d6484e`
 - 主引擎库：`144,122,904 B`，已替换
 - 相机库：`84,240 B`，与官方模板逐字节一致
 - ZIP：92 个条目，CRC 检查通过
-- 相对官方模板缩小 `11,076,393 B`；相对错误产物缩小 `36,184,031 B`
+- 相对官方模板缩小 `11,078,712 B`；相对错误产物缩小 `36,186,350 B`
 
-`python tools/release_tui.py --check` 已显示 `定制 2D Mono 模板 = OK` 且 `iOS: 188.96 MiB`。
+随后 `ios-unsigned.yml` Run [`#46459691526`](https://github.com/Nana7mi0721/Living-With-SIster-Monochrome-Fantasy/actions/runs/46459691526) 成功：
 
-## 5. 后续门禁
+- `custom-ios-tpl` 精确缓存命中 `cache-hit=true`
+- 日志确认 `auto-detected custom iOS template`
+- 新引擎壳：`22,891,997 B`，SHA-256 `a243ae75ed6a9ddc953594929ecea1813e7e6c64663fd49a667e970c175d5164`
+- 相比旧官方模板引擎壳 `31,178,723 B` 缩小 `8,286,726 B`（约 26.6%）
 
-- 推送修复后重新运行 `custom-templates.yml`，确认 `IOS_TEMPLATE_VERIFY_OK` 与 iOS 烟测通过。
-- 再触发 `ios-unsigned.yml`，确认 iOS 引擎壳缓存命中修正后的定制模板，并完成最终 IPA 注入验真。
+`python tools/release_tui.py --check` 现显示 `定制 2D Mono 模板 = OK`、`iOS: 188.96 MiB`，且 iOS 引擎壳指向本次定制模板产物。
