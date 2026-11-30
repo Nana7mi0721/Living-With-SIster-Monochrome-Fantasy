@@ -75,34 +75,39 @@ public static class LegacySaveExporter
     public static byte[] EncodePictureText(string text)
     {
         using var ms = new MemoryStream(Math.Max(16, text.Length * 2));
+        Span<byte> escapeBuf = stackalloc byte[8];
+        Span<byte> utf8Buf = stackalloc byte[4];
         int i = 0;
         while (i < text.Length)
         {
-            if (text[i] == '\\' && TryEncodeEscape(text, i, out int consumed, out byte[]? escapeBytes))
+            if (text[i] == '\\' && TryEncodeEscape(text, i, escapeBuf, out int consumed, out int writtenEscape))
             {
-                ms.Write(escapeBytes!, 0, escapeBytes!.Length);
+                ms.Write(escapeBuf[..writtenEscape]);
                 i += consumed;
                 continue;
             }
             int charLen = char.IsHighSurrogate(text[i]) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]) ? 2 : 1;
-            byte[] utf8 = Encoding.UTF8.GetBytes(text.AsSpan(i, charLen).ToString());
-            ms.Write(utf8, 0, utf8.Length);
+            int writtenUtf8 = Encoding.UTF8.GetBytes(text.AsSpan(i, charLen), utf8Buf);
+            ms.Write(utf8Buf[..writtenUtf8]);
             i += charLen;
         }
         ms.WriteByte(0);
         return ms.ToArray();
     }
 
-    private static bool TryEncodeEscape(string text, int index, out int consumed, out byte[]? bytes)
+    private static bool TryEncodeEscape(string text, int index, Span<byte> dst, out int consumed, out int written)
     {
         consumed = 0;
-        bytes = null;
+        written = 0;
         if (index + 1 >= text.Length) return false;
         char kind = text[index + 1];
         if (kind == 'E')
         {
             consumed = 2;
-            bytes = [1, 2, 5];
+            dst[0] = 1;
+            dst[1] = 2;
+            dst[2] = 5;
+            written = 3;
             return true;
         }
         if ((kind == 'f' || kind == 'c') && index + 2 < text.Length && text[index + 2] == '[')
@@ -121,9 +126,27 @@ public static class LegacySaveExporter
             if (code is < 1 or > 255)
                 return false;
             consumed = (end + 1) - index;
-            bytes = kind == 'f'
-                ? [1, 5, 3, 0x0E, (byte)code, 1]
-                : [1, 6, 2, 0x0E, 0x0E, (byte)code, 1];
+            if (kind == 'f')
+            {
+                dst[0] = 1;
+                dst[1] = 5;
+                dst[2] = 3;
+                dst[3] = 0x0E;
+                dst[4] = (byte)code;
+                dst[5] = 1;
+                written = 6;
+            }
+            else
+            {
+                dst[0] = 1;
+                dst[1] = 6;
+                dst[2] = 2;
+                dst[3] = 0x0E;
+                dst[4] = 0x0E;
+                dst[5] = (byte)code;
+                dst[6] = 1;
+                written = 7;
+            }
             return true;
         }
         return false;
@@ -685,7 +708,14 @@ public static class LegacySaveExporter
             return;
         }
 
+        const long MaxVarDbCells = SaveCodec.MaxSaveBytes / sizeof(int);
         int typeCount = maxType + 1;
+        long totalCells = 0;
+        long estimatedBytes = checked((long)typeCount * 16L);
+        if (estimatedBytes > SaveCodec.MaxSaveBytes)
+        {
+            throw new InvalidDataException($"VarDb header exceeds safe save size limit ({estimatedBytes} bytes).");
+        }
         bw.Write((uint)typeCount);
 
         for (int t = 0; t < typeCount; t++)
@@ -733,6 +763,31 @@ public static class LegacySaveExporter
 
             int fieldCount = Math.Max(0, maxCol + 1);
             int rowCount = Math.Max(0, maxRow + 1);
+            long tableCells;
+            try
+            {
+                tableCells = checked((long)rowCount * fieldCount);
+                totalCells = checked(totalCells + tableCells);
+                int strFieldCount = 0;
+                for (int k = 0; k < fieldCount; k++)
+                {
+                    if (k < schemaStrings.Length ? schemaStrings[k] : textCols.Contains(k))
+                    {
+                        strFieldCount++;
+                    }
+                }
+                long tableBytes = checked((long)fieldCount * sizeof(uint) + tableCells * sizeof(int) + (long)rowCount * strFieldCount);
+                estimatedBytes = checked(estimatedBytes + tableBytes);
+            }
+            catch (OverflowException ex)
+            {
+                throw new InvalidDataException($"VarDb table {t} dimensions overflow safe export bounds ({rowCount}x{fieldCount}).", ex);
+            }
+            if (tableCells > MaxVarDbCells || totalCells > MaxVarDbCells || estimatedBytes > SaveCodec.MaxSaveBytes)
+            {
+                throw new InvalidDataException(
+                    $"VarDb table {t} exceeds safe export limit ({rowCount}x{fieldCount}={tableCells} cells, total={totalCells}, estimatedBytes={estimatedBytes}).");
+            }
             uint[] cfg = new uint[fieldCount];
             for (int k = 0; k < fieldCount; k++)
             {

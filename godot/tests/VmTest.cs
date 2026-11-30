@@ -65,6 +65,7 @@ public static class VmTest
         TestMalformedSlotBoundsAndCallStrings();
         TestGameSessionRestoreAndReset();
         TestPersistReuseHasEvent131AndHudCache();
+        TestDomainIsolationAndSaveOpOwner();
         DatabaseTest.Run();
         AutoEventsTest.Run();
         BattleCommandTest.Run();
@@ -2203,6 +2204,64 @@ public static class VmTest
         public IReadOnlyList<SavedAudio> SnapshotAudio() => Array.Empty<SavedAudio>();
         public bool HasMessage => false;
         public string MessageText => "";
+    }
+
+    private static void TestDomainIsolationAndSaveOpOwner()
+    {
+        Console.WriteLine("  Testing common/map domain isolation, StopCommonEvents, HasCommonEvent, and SaveOp.OwnerIsCommon...");
+        var vm = new EventVm();
+        var ce131 = Program.FromSlots(131, "ce-131", new List<Slot> { Slot.Command(180, [5]) });
+        var ce94 = Program.FromSlots(94, "ce-94", new List<Slot> { Slot.Command(180, [5]) });
+        var ceChild = Program.FromSlots(95, "ce-child", new List<Slot> { Slot.Command(180, [5]) });
+        vm.RegisterProgram(ce131);
+        vm.RegisterProgram(ce94);
+        vm.RegisterProgram(ceChild);
+
+        var mapProg131 = Program.FromSlots(131, "map-131", new List<Slot> { Slot.Command(180, [5]) });
+        mapProg131.SelfBase = Program.MapSelfBase;
+        var mapProg94 = Program.FromSlots(94, "map-94", new List<Slot> { Slot.Command(180, [5]) });
+        mapProg94.SelfBase = Program.MapSelfBase;
+
+        var mapInst131 = vm.CreateInstance(mapProg131)!;
+        var mapInst94 = vm.CreateInstance(mapProg94)!;
+        if (mapInst131.IsCommonEvent || vm.HasSaveUi131 || vm.HasCommonEvent(131) || !vm.HasEvent(131))
+            throw new Exception("map event 131 must not trigger HasSaveUi131 or HasCommonEvent(131)");
+
+        var ceInst131 = vm.CreateInstance(131)!;
+        if (!ceInst131.IsCommonEvent || !vm.HasSaveUi131 || !vm.HasCommonEvent(131))
+            throw new Exception("common event 131 must trigger HasSaveUi131 and HasCommonEvent(131)");
+
+        vm.StopInstance(mapInst131.Id);
+        if (!vm.HasSaveUi131 || !vm.HasCommonEvent(131))
+            throw new Exception("stopping map event 131 must not decrement _saveUi131Count");
+
+        var ce94a = vm.CreateInstance(94)!;
+        var ce94aChild = vm.CreateInstance(95, parentId: ce94a.Id)!;
+        var ce94b = vm.CreateInstance(94)!;
+        vm.StopCommonEvents(94);
+        if (vm.HasCommonEvent(94) || vm.FindInstance(ce94a.Id) != null || vm.FindInstance(ce94aChild.Id) != null
+            || vm.FindInstance(ce94b.Id) != null || vm.FindInstance(mapInst94.Id) == null)
+        {
+            throw new Exception("StopCommonEvents(94) must kill all CE94 + descendants while preserving map event 94");
+        }
+
+        // Verify op222 populates SaveOp.OwnerIsCommon according to program domain.
+        var saveOps = new List<SaveOp>();
+        var opVm = new EventVm { Host = new DelegateSaveHost(op => { saveOps.Add(op); return null; }) };
+        var ce1 = Program.FromSlots(1, "ce-1", new List<Slot> { Slot.Command(222, [0, 1, Magic.SelfBase + 0]), Slot.Command(172) });
+        var map1 = Program.FromSlots(1, "map-1", new List<Slot> { Slot.Command(222, [0, 1, Magic.SelfBase + 0]), Slot.Command(172) });
+        map1.SelfBase = Program.MapSelfBase;
+        opVm.RegisterProgram(ce1);
+        opVm.CreateInstance(ce1);
+        opVm.CreateInstance(map1);
+        opVm.StepFrame();
+        if (saveOps.Count != 2 || !saveOps[0].OwnerIsCommon || saveOps[1].OwnerIsCommon)
+            throw new Exception($"SaveOp.OwnerIsCommon mismatch: count={saveOps.Count}");
+    }
+
+    private sealed class DelegateSaveHost(Func<SaveOp, int?> handler) : NullHost
+    {
+        public override int? SaveLoad(SaveOp op) => handler(op);
     }
 
     private sealed class DelegateDbHost(Func<DbOp, DbValue?> handler) : NullHost

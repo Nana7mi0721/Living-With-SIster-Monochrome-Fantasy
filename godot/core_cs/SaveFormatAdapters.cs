@@ -85,13 +85,14 @@ public sealed class SaveProbeResult
     public int? SourceVersion { get; init; }
     public bool IsSystem { get; init; }
     public bool IsBundle { get; init; }
+    public bool IsImportable { get; init; } = true;
     public int[] BundleSlots { get; init; } = Array.Empty<int>();
     public string Summary { get; init; } = "";
     public List<string> Losses { get; init; } = new();
     public List<SaveIssue> Issues { get; init; } = new();
     public string Reason { get; init; } = "";
 
-    public static SaveProbeResult None(string reason = "") => new() { Match = SaveMatch.None, Reason = reason };
+    public static SaveProbeResult None(string reason = "") => new() { Match = SaveMatch.None, IsImportable = false, Reason = reason };
 }
 
 public sealed class SaveImportContext
@@ -158,6 +159,7 @@ public sealed class SaveProbeOutputDto
     [JsonPropertyName("source_version")] public int? SourceVersion { get; set; }
     [JsonPropertyName("is_system")] public bool IsSystem { get; set; }
     [JsonPropertyName("is_bundle")] public bool IsBundle { get; set; }
+    [JsonPropertyName("is_importable")] public bool IsImportable { get; set; } = true;
     [JsonPropertyName("bundle_slots")] public int[] BundleSlots { get; set; } = Array.Empty<int>();
     [JsonPropertyName("summary")] public string Summary { get; set; } = "";
     [JsonPropertyName("losses")] public string[] Losses { get; set; } = Array.Empty<string>();
@@ -231,9 +233,24 @@ public static class SaveFormatRegistry
 
         ISaveFormatAdapter? bestAdapter = null;
         SaveProbeResult bestResult = SaveProbeResult.None("unrecognized save format");
+        bool wolfDecoded = false;
+        LegacySaveImporter.SlotResult? wolfParsed = null;
         for (int i = 0; i < Adapters.Length; i++)
         {
-            SaveProbeResult res = Adapters[i].Probe(payload, ctx);
+            SaveProbeResult res;
+            if (Adapters[i] is WolfSaveAdapterBase wolf)
+            {
+                if (!wolfDecoded)
+                {
+                    wolfDecoded = true;
+                    wolfParsed = WolfSaveAdapterBase.TryDecodeForProbe(payload, ctx);
+                }
+                res = wolfParsed != null ? wolf.ProbeParsed(wolfParsed, ctx) : SaveProbeResult.None();
+            }
+            else
+            {
+                res = Adapters[i].Probe(payload, ctx);
+            }
             if (res.Match == SaveMatch.Exact)
             {
                 return (Adapters[i], res);
@@ -288,6 +305,7 @@ public static class SaveFormatRegistry
                 SourceVersion = result.SourceVersion,
                 IsSystem = result.IsSystem,
                 IsBundle = result.IsBundle,
+                IsImportable = result.IsImportable,
                 BundleSlots = result.BundleSlots,
                 Summary = result.Summary,
                 Losses = result.Losses.ToArray(),
@@ -471,59 +489,68 @@ public abstract class WolfSaveAdapterBase : ISaveFormatAdapter
 
     public SaveProbeResult Probe(ReadOnlySpan<byte> payload, SaveProbeContext ctx)
     {
+        LegacySaveImporter.SlotResult? parsed = TryDecodeForProbe(payload, ctx);
+        return parsed != null ? ProbeParsed(parsed, ctx) : SaveProbeResult.None();
+    }
+
+    internal static LegacySaveImporter.SlotResult? TryDecodeForProbe(ReadOnlySpan<byte> payload, SaveProbeContext ctx)
+    {
         if (payload.Length <= 0x15 || payload.Length > ctx.MaxBytes)
         {
-            return SaveProbeResult.None();
+            return null;
         }
         try
         {
-            LegacySaveImporter.SlotResult parsed = LegacySaveImporter.ImportBytes(
-                payload.ToArray(), 0, rejectBadChecksum: true, ctx.FileName);
-            if (!MatchesVersion(parsed.FileVersion))
-            {
-                return SaveProbeResult.None();
-            }
-
-            List<int> vars = RetailSaveTransfer.BuildRetailVarsList(parsed.Recovered);
-            bool isSystem = SaveFormatRegistry.IsSystemFileName(ctx.FileName);
-            string label = parsed.FileVersion switch
-            {
-                <= LegacySaveExporter.SteamFileVersion => $"Steam WOLF ({parsed.FileVersion})",
-                LegacySaveExporter.Dlsite141FileVersion => "DLsite WOLF (141)",
-                _ => $"DLsite WOLF ({parsed.FileVersion})"
-            };
-            string summary = isSystem
-                ? $"System save (WOLF {parsed.FileVersion}, {parsed.Recovered.Part1BitmapWords.Length} bitmap words)"
-                : SaveFormatRegistry.FormatProgressSummary(vars, parsed.Recovered.PlayTime.Frames);
-
-            var issues = new List<SaveIssue>();
-            foreach (string warn in parsed.EncodingWarnings)
-            {
-                issues.Add(new SaveIssue
-                {
-                    Kind = SaveIssueKind.BadEncoding,
-                    Severity = SaveIssueSeverity.Warning,
-                    Recoverable = true,
-                    Message = warn
-                });
-            }
-
-            return new SaveProbeResult
-            {
-                Match = SaveMatch.Exact,
-                FormatId = FormatId,
-                FormatLabel = label,
-                SourceVersion = parsed.FileVersion,
-                IsSystem = isSystem,
-                Summary = summary,
-                Losses = new List<string>(parsed.LossManifest.Categories),
-                Issues = issues
-            };
+            return LegacySaveImporter.ImportBytes(payload.ToArray(), 0, rejectBadChecksum: true, ctx.FileName);
         }
         catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException)
         {
+            return null;
+        }
+    }
+
+    internal SaveProbeResult ProbeParsed(LegacySaveImporter.SlotResult parsed, SaveProbeContext ctx)
+    {
+        if (!MatchesVersion(parsed.FileVersion))
+        {
             return SaveProbeResult.None();
         }
+
+        List<int> vars = RetailSaveTransfer.BuildRetailVarsList(parsed.Recovered);
+        bool isSystem = SaveFormatRegistry.IsSystemFileName(ctx.FileName);
+        string label = parsed.FileVersion switch
+        {
+            <= LegacySaveExporter.SteamFileVersion => $"Steam WOLF ({parsed.FileVersion})",
+            LegacySaveExporter.Dlsite141FileVersion => "DLsite WOLF (141)",
+            _ => $"DLsite WOLF ({parsed.FileVersion})"
+        };
+        string summary = isSystem
+            ? $"System save (WOLF {parsed.FileVersion}, {parsed.Recovered.Part1BitmapWords.Length} bitmap words)"
+            : SaveFormatRegistry.FormatProgressSummary(vars, parsed.Recovered.PlayTime.Frames);
+
+        var issues = new List<SaveIssue>();
+        foreach (string warn in parsed.EncodingWarnings)
+        {
+            issues.Add(new SaveIssue
+            {
+                Kind = SaveIssueKind.BadEncoding,
+                Severity = SaveIssueSeverity.Warning,
+                Recoverable = true,
+                Message = warn
+            });
+        }
+
+        return new SaveProbeResult
+        {
+            Match = SaveMatch.Exact,
+            FormatId = FormatId,
+            FormatLabel = label,
+            SourceVersion = parsed.FileVersion,
+            IsSystem = isSystem,
+            Summary = summary,
+            Losses = new List<string>(parsed.LossManifest.Categories),
+            Issues = issues
+        };
     }
 
     public SaveImportResult Import(ReadOnlyMemory<byte> payload, SaveImportContext ctx)
@@ -602,7 +629,7 @@ public abstract class WolfSaveAdapterBase : ISaveFormatAdapter
         }
         SaveMigrator.InspectSuspiciousLocks(state.Vars, audit);
 
-        if (!SaveSlotStore.ValidateSaveJson(SaveCodec.ToJson(state), out string validationError))
+        if (!SaveSlotStore.ValidateSaveState(state, out string validationError))
         {
             return SaveImportResult.Fail("converted WOLF save failed validation: " + validationError, SaveIssueKind.ValidationFailed);
         }
@@ -689,6 +716,7 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
 {
     public const int RmmvVersionNumber = 161;
     public const string DefaultHboxTitle = "妹相随～黑白世界的缤纷冒险～彼梦精翻&彩绘";
+    public const int MaxOpaqueTemplateBytes = 5 * 1024 * 1024;
 
     public static readonly string[] HboxLossCategories =
     [
@@ -796,10 +824,11 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
                     FormatId = FormatId,
                     FormatLabel = $"{FormatLabel} (RPG Global)",
                     SourceVersion = RmmvVersionNumber,
-                    IsSystem = true,
+                    IsSystem = false,
                     IsBundle = false,
+                    IsImportable = false,
                     Summary = "HBOX RPG Global slot index metadata",
-                    Reason = "HBOX RPG Global contains display metadata only"
+                    Reason = "HBOX RPG Global contains display metadata only and cannot be imported"
                 };
             }
         }
@@ -865,9 +894,27 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
         }
 
         byte[] rawUtf8 = AtomicFileIo.Utf8NoBom.GetBytes(jsonEx);
-        if (rawUtf8.Length > SaveCodec.MaxSaveBytes)
+        bool templateOmitted = rawUtf8.Length > MaxOpaqueTemplateBytes;
+        string? opaqueBase64 = templateOmitted ? null : Convert.ToBase64String(rawUtf8);
+
+        var losses = new SaveLossManifest
         {
-            return SaveImportResult.Fail("HBOX RPG Common exceeds max save size", SaveIssueKind.ValidationFailed);
+            Categories = ["hbox_switches", "hbox_vars_unmapped"],
+            Details = [$"common_vars_extracted={commonVars.Count}", $"jsonex_metadata_stripped={strippedMeta}"]
+        };
+        var issues = new List<SaveIssue>();
+        if (templateOmitted)
+        {
+            losses.Categories.Add("opaque_template_omitted");
+            losses.Details.Add($"opaque_template_omitted: payload {rawUtf8.Length} bytes exceeds {MaxOpaqueTemplateBytes} byte cap");
+            issues.Add(new SaveIssue
+            {
+                Kind = SaveIssueKind.ValidationFailed,
+                Field = "opaque_payload_base64",
+                Severity = SaveIssueSeverity.Warning,
+                Recoverable = true,
+                Message = $"opaque template ({rawUtf8.Length} bytes) exceeded {MaxOpaqueTemplateBytes} byte cap and was omitted"
+            });
         }
 
         var state = new SaveState
@@ -876,12 +923,8 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
             Vars = new List<int>(new int[WolfIds.VarPollMax]),
             SourceFormat = FormatId,
             SourceVersion = RmmvVersionNumber,
-            OpaquePayloadBase64 = Convert.ToBase64String(rawUtf8),
-            LossManifest = new SaveLossManifest
-            {
-                Categories = ["hbox_switches", "hbox_vars_unmapped"],
-                Details = [$"common_vars_extracted={commonVars.Count}", $"jsonex_metadata_stripped={strippedMeta}"]
-            }
+            OpaquePayloadBase64 = opaqueBase64,
+            LossManifest = losses
         };
 
         foreach (KeyValuePair<int, int> pair in commonVars)
@@ -897,8 +940,9 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
         {
             Ok = true,
             State = state,
-            OpaquePayload = rawUtf8,
-            Losses = state.LossManifest,
+            OpaquePayload = templateOmitted ? null : rawUtf8,
+            Issues = issues,
+            Losses = losses,
             Provenance = new SaveProvenance
             {
                 FormatId = FormatId,
@@ -1022,9 +1066,10 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
         }
 
         byte[] templateBytes = AtomicFileIo.Utf8NoBom.GetBytes(workingJson);
-        string? opaqueBase64 = templateBytes.Length <= SaveCodec.MaxSaveBytes
-            ? Convert.ToBase64String(templateBytes)
-            : null;
+        bool templateOmitted = templateBytes.Length > MaxOpaqueTemplateBytes;
+        string? opaqueBase64 = templateOmitted
+            ? null
+            : Convert.ToBase64String(templateBytes);
 
         var losses = new SaveLossManifest
         {
@@ -1036,6 +1081,19 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
                 "map_position: cross-engine import lands in safe bedroom (1005/SampleMapA.mps 0,0)"
             ]
         };
+        if (templateOmitted)
+        {
+            losses.Categories.Add("opaque_template_omitted");
+            losses.Details.Add($"opaque_template_omitted: payload {templateBytes.Length} bytes exceeds {MaxOpaqueTemplateBytes} byte cap");
+            issues.Add(new SaveIssue
+            {
+                Kind = SaveIssueKind.ValidationFailed,
+                Field = "opaque_payload_base64",
+                Severity = SaveIssueSeverity.Warning,
+                Recoverable = true,
+                Message = $"opaque template ({templateBytes.Length} bytes) exceeded {MaxOpaqueTemplateBytes} byte cap and was omitted"
+            });
+        }
 
         var state = new SaveState
         {
@@ -1071,7 +1129,7 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
         SaveMigrator.ApplyRetailPostLoadTriggerIfNeeded(state, audit);
         SaveMigrator.InspectSuspiciousLocks(state.Vars, audit);
 
-        if (!SaveSlotStore.ValidateSaveJson(SaveCodec.ToJson(state), out string validationError))
+        if (!SaveSlotStore.ValidateSaveState(state, out string validationError))
         {
             return SaveImportResult.Fail("converted HBOX save failed validation: " + validationError, SaveIssueKind.ValidationFailed);
         }
@@ -1278,18 +1336,32 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
         SaveState? systemState,
         out int exportedSlotCount)
     {
-        var bundle = new Dictionary<string, string>(slots.Count + 2);
-        exportedSlotCount = 0;
+        var compressedSlots = new Dictionary<int, string>(slots.Count);
         foreach (KeyValuePair<int, SaveState> pair in slots)
         {
             if (pair.Key is < 1 or > 20 || pair.Value == null) continue;
-            string slotJson = BuildSlotJson(pair.Value);
-            bundle[$"RPG File{pair.Key}"] = LzStringCodec.CompressToBase64(slotJson);
-            exportedSlotCount++;
+            compressedSlots[pair.Key] = LzStringCodec.CompressToBase64(BuildSlotJson(pair.Value));
         }
         Dictionary<int, int> commonOverrides = CollectCommonOverrides(slots);
-        bundle["RPG Global"] = EncodeGlobalPayload(slots);
-        bundle["RPG Common"] = EncodeCommonPayload(systemState, commonOverrides);
+        string globalPayload = EncodeGlobalPayload(slots);
+        string commonPayload = EncodeCommonPayload(systemState, commonOverrides);
+        exportedSlotCount = compressedSlots.Count;
+        return BuildLocalStorageBundleJsonFromCompressed(compressedSlots, globalPayload, commonPayload);
+    }
+
+    internal static string BuildLocalStorageBundleJsonFromCompressed(
+        IReadOnlyDictionary<int, string> compressedSlots,
+        string compressedGlobal,
+        string compressedCommon)
+    {
+        var bundle = new Dictionary<string, string>(compressedSlots.Count + 2);
+        foreach (KeyValuePair<int, string> pair in compressedSlots)
+        {
+            if (pair.Key is < 1 or > 20 || string.IsNullOrEmpty(pair.Value)) continue;
+            bundle[$"RPG File{pair.Key}"] = pair.Value;
+        }
+        bundle["RPG Global"] = compressedGlobal;
+        bundle["RPG Common"] = compressedCommon;
         return JsonSerializer.Serialize(bundle, LwsmfJsonContext.SaveIndented.DictionaryStringString);
     }
 
@@ -1809,8 +1881,11 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
         string? name = nameProp.GetString();
         if (string.IsNullOrWhiteSpace(name)) return;
 
-        string candidate = name.Contains('/') || name.Contains('\\') ? name : $"BGM/{name}";
-        if (!SaveCodec.IsSafeAssetPath(candidate))
+        // Retail data stores both BGM (channel 0) and BGS (channel 1) under BGM/; no BGS/ folder exists,
+        // and AssetDB falls back to basename lookup when an ambient track lives under SE/.
+        string defaultFolder = channel == (int)SoundChannel.Se ? "SE" : "BGM";
+        string candidate = name.Contains('/') || name.Contains('\\') ? name : $"{defaultFolder}/{name}";
+        if (candidate.Length > 260 || !SaveCodec.IsSafeAssetPath(candidate))
         {
             issues.Add(new SaveIssue
             {
@@ -1818,7 +1893,9 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
                 Field = $"system.{propName}.name",
                 Severity = SaveIssueSeverity.Warning,
                 Recoverable = true,
-                Message = $"unsafe audio path '{name}' ignored"
+                Message = candidate.Length > 260
+                    ? $"overly long audio path ({candidate.Length} chars) skipped"
+                    : $"unsafe audio path '{name}' ignored"
             });
             return;
         }

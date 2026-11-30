@@ -1267,6 +1267,110 @@ public partial class SaveLoadTest : Node
         trimProbe.Free();
         Check(true, "GameSessionController.TrimManagedMemory(false/true) completed cleanly");
 
+        // Domain isolation, RefreshSaveUiForSlot, SelfVars/CommonSelf op221/222, Base64 folding, and cache key normalization checks.
+        // 1. Live Map Event #14 must be persisted (not mistaken for CE14) and load back cleanly.
+        if (session.LoadGame())
+        {
+            var mapProg14 = Program.FromSlots(14, "map-ev-14", new List<Slot> { Slot.Command(180, [10]) });
+            mapProg14.SelfBase = Program.MapSelfBase;
+            var mapEv14 = vm.Vm.CreateInstance(mapProg14)!;
+            var existingMap14 = session.MapRuntime?.Find(14);
+            bool addedTempMap14 = existingMap14 == null;
+            int? prevMap14Inst = existingMap14?.InstanceId;
+            int? prevMap14Active = existingMap14?.Active;
+            var mapState14 = existingMap14 ?? new MapEventState { Def = new MapEventDef { Id = 14, Name = "ev14" } };
+            mapState14.Active = 0;
+            mapState14.InstanceId = mapEv14.Id;
+            if (addedTempMap14) session.MapRuntime?.Events.Add(mapState14);
+
+            var map14Save = session.BuildSaveState();
+            Check(map14Save != null
+                  && map14Save.Instances.Any(i => i.Id == mapEv14.Id && i.Kind == "map")
+                  && map14Save.MapEvents.Any(e => e.Id == 14 && e.InstanceId == mapEv14.Id),
+                "BuildSaveState must retain live Map Event #14 and its InstanceId");
+            if (map14Save != null)
+            {
+                Check(SaveCodec.FromJson(SaveCodec.ToJson(map14Save)) != null,
+                    "SaveState with live Map Event #14 must pass SaveCodec validation");
+            }
+
+            if (addedTempMap14) session.MapRuntime?.Events.Remove(mapState14);
+            else
+            {
+                mapState14.Active = prevMap14Active;
+                mapState14.InstanceId = prevMap14Inst;
+            }
+            vm.Vm.StopInstance(mapEv14.Id);
+
+            // 2. RefreshSaveUiForSlot stops CE94 + descendants safely and skips map event 94.
+            var ce131Prog = vm.Vm.GetProgram(131);
+            var ce94Prog = vm.Vm.GetProgram(94);
+            if (ce131Prog != null && ce94Prog != null)
+            {
+                var ce131Inst = vm.Vm.CreateInstance(131)!;
+                var ce94a = vm.Vm.CreateInstance(94)!;
+                var ce94b = vm.Vm.CreateInstance(94)!;
+                var ce94Child = vm.Vm.CreateInstance(94, parentId: ce94a.Id)!;
+                var map94Prog = Program.FromSlots(94, "map-ev-94", new List<Slot> { Slot.Command(180, [10]) });
+                map94Prog.SelfBase = Program.MapSelfBase;
+                var map94Inst = vm.Vm.CreateInstance(map94Prog)!;
+                session.RefreshSaveUiForSlot(2);
+                Check(vm.Vm.FindInstance(map94Inst.Id) != null
+                      && vm.Vm.FindInstance(ce94a.Id) == null
+                      && vm.Vm.FindInstance(ce94Child.Id) == null
+                      && vm.Vm.FindInstance(ce94b.Id) == null
+                      && vm.Vm.HasCommonEvent(94),
+                    "RefreshSaveUiForSlot must stop old CE94+children, restart CE94, and preserve map event 94");
+                vm.Vm.StopInstance(ce131Inst.Id);
+                vm.Vm.StopCommonEvents(94);
+                vm.Vm.StopInstance(map94Inst.Id);
+            }
+        }
+
+        // 3. SaveSlotStore strict separation of CommonSelf vs SelfVars on op221/op222.
+        string selfSepPath = session.SlotSavePath(8);
+        var selfSepState = new SaveState
+        {
+            MapId = 1005,
+            MapFile = "SampleMapA.mps",
+            SelfVars = [new EventSelfVars { Id = 1, NumMap = new Dictionary<int, int> { [100] = 111 } }],
+            CommonSelf = [new EventSelfVars { Id = 1, NumMap = new Dictionary<int, int> { [600] = 222 } }]
+        };
+        SaveCodec.Write(selfSepPath, selfSepState);
+        Check(session.HandleSaveLoad(new SaveOp { Opcode = 221, File = new SaveTarget(8), Owner = 1, OwnerIsCommon = false, Address = Magic.SelfBase + 100 }) == 111
+              && session.HandleSaveLoad(new SaveOp { Opcode = 221, File = new SaveTarget(8), Owner = 1, OwnerIsCommon = true, Address = Magic.SelfBase + 600 }) == 222
+              && session.HandleSaveLoad(new SaveOp { Opcode = 221, File = new SaveTarget(8), Owner = 1, OwnerIsCommon = true, Address = Magic.SelfBase + 100 }) == 0,
+            "op221 must isolate CommonSelf from SelfVars for matching owner ID");
+        session.HandleSaveLoad(new SaveOp { Opcode = 222, File = new SaveTarget(8), Owner = 2, OwnerIsCommon = true, Address = Magic.SelfBase + 600, Value = 333 });
+        var afterWriteSep = SaveCodec.Read(selfSepPath);
+        Check(afterWriteSep != null
+              && afterWriteSep.CommonSelf.Any(b => b.Id == 2)
+              && !afterWriteSep.SelfVars.Any(b => b.Id == 2),
+            "op222 with OwnerIsCommon=true must write to CommonSelf instead of SelfVars");
+
+        // 4. Folded multi-line Base64 within maxDecodedBytes and SaveCodec.Validate(SaveState).
+        byte[] foldedPayload = new byte[128];
+        new Random(77).NextBytes(foldedPayload);
+        string rawB64 = Convert.ToBase64String(foldedPayload);
+        string foldedB64 = string.Join("\r\n", Enumerable.Range(0, (rawB64.Length + 75) / 76)
+            .Select(idx => rawB64.Substring(idx * 76, Math.Min(76, rawB64.Length - idx * 76))));
+        Check(SaveCodec.TryDecodeBase64Bounded(foldedB64, 128, out byte[] foldedDecoded)
+              && foldedDecoded.AsSpan().SequenceEqual(foldedPayload),
+            "SaveCodec.TryDecodeBase64Bounded must accept folded multi-line Base64");
+        Check(SaveCodec.Validate(new SaveState { MapId = 1005, MapFile = "SampleMapA.mps" })
+              && !SaveCodec.Validate(new SaveState { PlayFrames = (long)int.MaxValue + 1 }),
+            "SaveCodec.Validate(SaveState) must validate in-memory state directly");
+
+        // 5. SaveSlotStore cache key normalization across relative/dot path variants.
+        var storeNorm = new SaveSlotStore(vm, view, Path.Combine(saveDir, ".", "save_01.json"));
+        string nonCanonicalSlot8 = Path.Combine(saveDir, ".", "save_08.json");
+        Check(storeNorm.ReadCachedSave(nonCanonicalSlot8).Exists,
+            "ReadCachedSave must resolve non-canonical path");
+        storeNorm.InvalidateSaveCache(Path.GetFullPath(selfSepPath));
+        storeNorm.InvalidateSaveCache(Path.Combine(saveDir, ".", "save_01.json"));
+        Check(storeNorm.HasSave == SaveCodec.Exists(savePath),
+            "InvalidateSaveCache must normalize cache keys against _savePath");
+
         try { Directory.Delete(saveDir, true); }
         catch (IOException) { }
 

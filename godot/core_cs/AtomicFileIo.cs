@@ -15,7 +15,7 @@ internal static class AtomicFileIo
     internal static void WriteText(string path, string content)
     {
         EnsureParentDirectory(path);
-        string temp = path + ".tmp";
+        string temp = CreateTempPath(path);
         try
         {
             using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
@@ -37,7 +37,7 @@ internal static class AtomicFileIo
     internal static void WriteBytes(string path, ReadOnlySpan<byte> data)
     {
         EnsureParentDirectory(path);
-        string temp = path + ".tmp";
+        string temp = CreateTempPath(path);
         try
         {
             using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
@@ -53,6 +53,9 @@ internal static class AtomicFileIo
             throw;
         }
     }
+
+    private static string CreateTempPath(string path) =>
+        $"{path}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
 
     private static void EnsureParentDirectory(string path)
     {

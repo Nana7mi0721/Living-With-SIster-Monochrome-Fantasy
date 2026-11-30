@@ -84,8 +84,15 @@ public sealed class GameDatabase
         public List<Row> Rows { get; init; } = new();
     }
 
+    private sealed class ProjectLabelIndex
+    {
+        public Dictionary<string, int> TypeByLabel { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, int>?[] FieldByLabel { get; init; } = Array.Empty<Dictionary<string, int>?>();
+    }
+
     private readonly Dictionary<DbContainer, List<Table>> _tables = new();
     private readonly Dictionary<DbContainer, WolfProjectParser.ProjectType?[]> _projects = new();
+    private readonly Dictionary<DbContainer, ProjectLabelIndex> _projectLabelIndices = new();
     private readonly Dictionary<(DbContainer, int), int> _rowCounts = new();
     private readonly Dictionary<(DbContainer, int, int, int), int> _cells = new();
     private readonly Dictionary<(DbContainer, int, int, int), string> _texts = new();
@@ -209,8 +216,39 @@ public sealed class GameDatabase
         if (!File.Exists(path)) return;
         try
         {
-            var parsed = WolfProjectParser.Parse(File.ReadAllBytes(path), TableCount(container));
-            if (parsed != null) _projects[container] = parsed;
+            int tableCount = TableCount(container);
+            var parsed = WolfProjectParser.Parse(File.ReadAllBytes(path), tableCount);
+            if (parsed == null) return;
+            _projects[container] = parsed;
+            if (container != DbContainer.Sys && _tables.TryGetValue(container, out var tables))
+            {
+                var fieldMaps = new Dictionary<string, int>?[Math.Min(parsed.Length, tables.Count)];
+                var labelIndex = new ProjectLabelIndex { FieldByLabel = fieldMaps };
+                for (int i = 0; i < fieldMaps.Length; i++)
+                {
+                    var record = parsed[i];
+                    if (record == null) continue;
+                    string normType = NormaliseLabel(record.Name);
+                    if (normType.Length > 0)
+                    {
+                        labelIndex.TypeByLabel.TryAdd(normType, i);
+                    }
+                    if (record.Fields.Count == tables[i].Fields.Length)
+                    {
+                        var fieldMap = new Dictionary<string, int>(record.Fields.Count, StringComparer.Ordinal);
+                        for (int f = 0; f < record.Fields.Count; f++)
+                        {
+                            string normField = NormaliseLabel(record.Fields[f]);
+                            if (normField.Length > 0)
+                            {
+                                fieldMap.TryAdd(normField, f);
+                            }
+                        }
+                        fieldMaps[i] = fieldMap;
+                    }
+                }
+                _projectLabelIndices[container] = labelIndex;
+            }
         }
         catch (Exception ex)
         {
@@ -324,11 +362,12 @@ public sealed class GameDatabase
         {
             if (cell.Container is < 0 or > 2 || cell.Type < 0 || cell.Row < 0 || cell.Column < 0) continue;
             var container = (DbContainer)cell.Container;
-            if (TryTableNum(container, cell.Type, cell.Row, cell.Column, out int baseNum) && baseNum == cell.Value)
+            var key = (container, cell.Type, cell.Row, cell.Column);
+            if (!_engineCells.ContainsKey(key) && !_engineTexts.ContainsKey(key)
+                && TryTableNum(container, cell.Type, cell.Row, cell.Column, out int baseNum) && baseNum == cell.Value)
             {
                 continue;
             }
-            var key = (container, cell.Type, cell.Row, cell.Column);
             _cells[key] = cell.Value;
             _texts.Remove(key);
         }
@@ -337,12 +376,13 @@ public sealed class GameDatabase
             if (cell.Container is < 0 or > 2 || cell.Type < 0 || cell.Row < 0 || cell.Column < 0) continue;
             var container = (DbContainer)cell.Container;
             string textVal = cell.Value ?? "";
-            if (TryTableText(container, cell.Type, cell.Row, cell.Column, out string baseText)
+            var key = (container, cell.Type, cell.Row, cell.Column);
+            if (!_engineCells.ContainsKey(key) && !_engineTexts.ContainsKey(key)
+                && TryTableText(container, cell.Type, cell.Row, cell.Column, out string baseText)
                 && string.Equals(baseText, textVal, StringComparison.Ordinal))
             {
                 continue;
             }
-            var key = (container, cell.Type, cell.Row, cell.Column);
             _texts[key] = textVal;
             _cells.Remove(key);
         }
@@ -707,30 +747,22 @@ public sealed class GameDatabase
         DbContainer container, int dbType, int column, string? typeLabel, string? fieldLabel)
     {
         if (container == DbContainer.Sys) return (dbType, column);
-        if (!_tables.TryGetValue(container, out var tables)) return (dbType, column);
-        if (!_projects.TryGetValue(container, out var project)) return (dbType, column);
+        if (string.IsNullOrEmpty(typeLabel) && string.IsNullOrEmpty(fieldLabel)) return (dbType, column);
+        if (!_projectLabelIndices.TryGetValue(container, out var index)) return (dbType, column);
 
         string wantedType = NormaliseLabel(typeLabel);
-        if (wantedType.Length > 0)
+        if (wantedType.Length > 0 && index.TypeByLabel.TryGetValue(wantedType, out int resolvedType))
         {
-            for (int i = 0; i < project.Length && i < tables.Count; i++)
-            {
-                if (NormaliseLabel(project[i]?.Name) == wantedType)
-                {
-                    dbType = i;
-                    break;
-                }
-            }
+            dbType = resolvedType;
         }
 
         string wantedField = NormaliseLabel(fieldLabel);
         if (wantedField.Length == 0) return (dbType, column);
-        if (dbType < 0 || dbType >= tables.Count || dbType >= project.Length) return (dbType, column);
-        var record = project[dbType];
-        if (record == null || record.Fields.Count != tables[dbType].Fields.Length) return (dbType, column);
-        for (int i = 0; i < record.Fields.Count; i++)
+        if (dbType < 0 || dbType >= index.FieldByLabel.Length) return (dbType, column);
+        var fieldMap = index.FieldByLabel[dbType];
+        if (fieldMap != null && fieldMap.TryGetValue(wantedField, out int resolvedColumn))
         {
-            if (NormaliseLabel(record.Fields[i]) == wantedField) return (dbType, i);
+            return (dbType, resolvedColumn);
         }
         return (dbType, column);
     }

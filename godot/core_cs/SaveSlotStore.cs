@@ -35,6 +35,8 @@ internal sealed class SaveSlotStore
     private readonly IVmSession _vm;
     private readonly IGameSessionView _view;
     private readonly string _savePath;
+    private readonly string _normalizedSavePath;
+    private readonly string _normalizedSaveBakPath;
     private readonly Dictionary<string, CachedSaveEntry> _saveReadCache = new(PathComparer);
     private bool? _hasSaveCache;
 
@@ -43,6 +45,15 @@ internal sealed class SaveSlotStore
         _vm = vm;
         _view = view;
         _savePath = savePath;
+        _normalizedSavePath = NormalizeCacheKey(savePath);
+        _normalizedSaveBakPath = string.IsNullOrEmpty(savePath) ? "" : NormalizeCacheKey(savePath + ".bak");
+    }
+
+    private static string NormalizeCacheKey(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return path;
+        try { return Path.GetFullPath(path); }
+        catch { return path; }
     }
 
     public string SavePath => _savePath;
@@ -64,9 +75,10 @@ internal sealed class SaveSlotStore
             _hasSaveCache = null;
             return;
         }
-        _saveReadCache.Remove(path);
-        if (string.Equals(path, _savePath, PathComparison)
-            || string.Equals(path, _savePath + ".bak", PathComparison))
+        string key = NormalizeCacheKey(path);
+        _saveReadCache.Remove(key);
+        if (string.Equals(key, _normalizedSavePath, PathComparison)
+            || string.Equals(key, _normalizedSaveBakPath, PathComparison))
         {
             _hasSaveCache = null;
         }
@@ -74,10 +86,11 @@ internal sealed class SaveSlotStore
 
     public CachedSaveEntry ReadCachedSave(string path)
     {
-        TryReadFileStamp(path, out bool mainExists, out long mainLen, out long mainTicks);
-        TryReadFileStamp(path + ".bak", out bool bakExists, out long bakLen, out long bakTicks);
+        string key = NormalizeCacheKey(path);
+        TryReadFileStamp(key, out bool mainExists, out long mainLen, out long mainTicks);
+        TryReadFileStamp(key + ".bak", out bool bakExists, out long bakLen, out long bakTicks);
 
-        if (_saveReadCache.TryGetValue(path, out CachedSaveEntry? cached)
+        if (_saveReadCache.TryGetValue(key, out CachedSaveEntry? cached)
             && cached.MainLength == mainLen
             && cached.MainWriteTicks == mainTicks
             && cached.BakLength == bakLen
@@ -96,7 +109,7 @@ internal sealed class SaveSlotStore
         {
             try
             {
-                state = SaveCodec.Read(path);
+                state = SaveCodec.Read(key);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -124,7 +137,7 @@ internal sealed class SaveSlotStore
             State = state,
             OverlayIndex = state != null ? GameDatabase.OverlayIndex.Build(state.DbOverlays) : null,
         };
-        _saveReadCache[path] = entry;
+        _saveReadCache[key] = entry;
         return entry;
     }
 
@@ -154,7 +167,7 @@ internal sealed class SaveSlotStore
     public bool SlotExists(int slot)
     {
         string path = SlotSavePath(slot);
-        if (string.Equals(path, _savePath, PathComparison))
+        if (string.Equals(NormalizeCacheKey(path), _normalizedSavePath, PathComparison))
         {
             return HasSave;
         }
@@ -398,7 +411,7 @@ internal sealed class SaveSlotStore
             }
             case MagicKind.SelfVar:
             {
-                EventSelfVars? bank = FindSelfBank(state, op.Owner);
+                EventSelfVars? bank = FindSelfBank(state, op.Owner, op.OwnerIsCommon);
                 int index = (int)magic.Index;
                 if (magic.IsStringSlot)
                 {
@@ -463,11 +476,11 @@ internal sealed class SaveSlotStore
             {
                 int index = (int)magic.Index;
                 if (index < 0 || index >= SelfVars.TotalSlots) return false;
-                EventSelfVars? bank = FindSelfBank(state, op.Owner);
+                EventSelfVars? bank = FindSelfBank(state, op.Owner, op.OwnerIsCommon);
                 if (bank == null)
                 {
                     bank = new EventSelfVars { Id = op.Owner };
-                    state.SelfVars.Add(bank);
+                    (op.OwnerIsCommon ? state.CommonSelf : state.SelfVars).Add(bank);
                 }
                 if (magic.IsStringSlot || op.IsString)
                 {
@@ -507,10 +520,10 @@ internal sealed class SaveSlotStore
         }
     }
 
-    private static EventSelfVars? FindSelfBank(SaveState state, int owner)
+    private static EventSelfVars? FindSelfBank(SaveState state, int owner, bool isCommon)
     {
-        foreach (var bank in state.SelfVars) if (bank.Id == owner) return bank;
-        foreach (var bank in state.CommonSelf) if (bank.Id == owner) return bank;
+        List<EventSelfVars> banks = isCommon ? state.CommonSelf : state.SelfVars;
+        foreach (var bank in banks) if (bank.Id == owner) return bank;
         return null;
     }
 
@@ -560,6 +573,33 @@ internal sealed class SaveSlotStore
         {
             WriteSaveAddress(systemState, new SaveOp { Opcode = 222, Address = Magic.VarBase + varIndex, Value = candidate });
         }
+    }
+
+    /// <summary>Validate an in-memory <see cref="SaveState"/> without a redundant JSON serialize/parse round-trip.</summary>
+    public static bool ValidateSaveState(SaveState? state, out string error)
+    {
+        if (state == null)
+        {
+            error = "save state is null";
+            return false;
+        }
+        if (state.Schema != SaveState.SchemaName)
+        {
+            error = $"missing or invalid save schema (expected {SaveState.SchemaName})";
+            return false;
+        }
+        if (state.SchemaVersion < 1 || state.SchemaVersion > SaveState.SchemaVersionNumber)
+        {
+            error = $"unsupported save schema_version {state.SchemaVersion}";
+            return false;
+        }
+        if (!SaveCodec.Validate(state))
+        {
+            error = "save state failed schema or semantic validation";
+            return false;
+        }
+        error = "";
+        return true;
     }
 
     /// <summary>Validate remake save JSON against the SaveCodec schema and semantic constraints.</summary>

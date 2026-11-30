@@ -93,10 +93,22 @@ public sealed partial class EventVm
     /// <summary>True while an instance of the specified event id is live.</summary>
     public bool HasEvent(int eventId)
     {
-        if (eventId == 131) return _saveUi131Count > 0;
+        if (eventId == 131 && _saveUi131Count > 0) return true;
         for (int i = 0; i < Instances.Count; i++)
         {
             if (Instances[i].EventId == eventId) return true;
+        }
+        return false;
+    }
+
+    /// <summary>True while a common-event instance of the specified event id is live.</summary>
+    public bool HasCommonEvent(int eventId)
+    {
+        if (eventId == 131) return _saveUi131Count > 0;
+        for (int i = 0; i < Instances.Count; i++)
+        {
+            var inst = Instances[i];
+            if (inst.IsCommonEvent && inst.EventId == eventId) return true;
         }
         return false;
     }
@@ -159,7 +171,7 @@ public sealed partial class EventVm
     public void RestoreInstance(Instance inst)
     {
         Instances.Add(inst);
-        if (inst.EventId == 131) _saveUi131Count++;
+        if (inst.IsCommonEvent && inst.EventId == 131) _saveUi131Count++;
         if (inst.Id >= _nextInstanceId) _nextInstanceId = inst.Id + 1;
     }
 
@@ -190,7 +202,7 @@ public sealed partial class EventVm
             inst.Self.CopyFrom(bank);
         }
         Instances.Add(inst);
-        if (program.Id == 131) _saveUi131Count++;
+        if (inst.IsCommonEvent && program.Id == 131) _saveUi131Count++;
         return inst;
     }
 
@@ -543,6 +555,27 @@ public sealed partial class EventVm
         // and leaving the chain alive leaks a whole story event into the next page.
         _stopDoomed.Clear();
         _stopDoomed.Add(id);
+        StopDoomedSet();
+    }
+
+    /// <summary>Kill all live common-event coroutines with <paramref name="eventId"/> and their descendants.</summary>
+    public void StopCommonEvents(int eventId)
+    {
+        _stopDoomed.Clear();
+        for (int i = 0; i < Instances.Count; i++)
+        {
+            var inst = Instances[i];
+            if (inst.IsCommonEvent && inst.EventId == eventId)
+            {
+                _stopDoomed.Add(inst.Id);
+            }
+        }
+        if (_stopDoomed.Count == 0) return;
+        StopDoomedSet();
+    }
+
+    private void StopDoomedSet()
+    {
         bool grew = true;
         while (grew)
         {
@@ -571,7 +604,7 @@ public sealed partial class EventVm
             {
                 _enteredInstanceIds.Remove(other.Id);
                 _autoKeysDelivered.Remove(other.Id);
-                if (other.EventId == 131 && _saveUi131Count > 0) _saveUi131Count--;
+                if (other.IsCommonEvent && other.EventId == 131 && _saveUi131Count > 0) _saveUi131Count--;
                 Instances.RemoveAt(i);
             }
         }
@@ -714,7 +747,7 @@ public sealed partial class EventVm
                     woken++;
                 }
 
-                if (inst.EventId == 131 && _saveUi131Count > 0) _saveUi131Count--;
+                if (inst.IsCommonEvent && inst.EventId == 131 && _saveUi131Count > 0) _saveUi131Count--;
                 Instances.RemoveAt(i);
             }
         }

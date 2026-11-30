@@ -144,6 +144,18 @@ public static class DatabaseTest
         Check(ovText is { IsString: true } && ovText.Str == "txt",
             $"ReadWithOverlay(wantsText) expected txt, got {Describe(ovText)}");
 
+        // RestoreOverlays must not prune overrides on _engineCells/_engineTexts shadowed cells even when matching base .dat.
+        var engineShadowOverlays = new SavedDbOverlays
+        {
+            Nums = [new SavedDbNumCell { Container = (int)DbContainer.CData, Type = 18, Row = 97, Column = 0, Value = 0 }],
+            Texts = [new SavedDbTextCell { Container = (int)DbContainer.Data, Type = 18, Row = 0, Column = 24, Value = store.Read(ReadOp(DbContainer.Data, 18, 0, 24, Magic.StrBase))?.Str ?? "" }]
+        };
+        store.RestoreOverlays(engineShadowOverlays);
+        var restoredScaleX = store.Read(ReadOp(DbContainer.CData, 18, 97, 0, Magic.VarBase));
+        Check(restoredScaleX is { IsString: false } && restoredScaleX.Num == 0,
+            $"RestoreOverlays must preserve override on _engineCells cell (18,97,0), got {Describe(restoredScaleX)}");
+        store.ClearOverlays();
+
         // WolfProjectParser must reject truncated/crafted counts without OOM or long loops.
         byte[] craftedProj = new byte[32];
         System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(craftedProj.AsSpan(0, 4), 1u); // typeCount = 1

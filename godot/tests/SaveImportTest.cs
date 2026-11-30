@@ -80,6 +80,12 @@ public partial class SaveImportTest : Node
             return;
         }
 
+        if (!TryHardeningAndPerfTests())
+        {
+            GetTree().Quit(10);
+            return;
+        }
+
         GD.Print($"SAVE_IMPORT_OK 8/8 retail saves verified and exported to {reportPath}");
         GetTree().Quit(0);
     }
@@ -1759,6 +1765,15 @@ public partial class SaveImportTest : Node
             Directory.CreateDirectory(saveDir);
             controller.Setup(controllerVm, controllerUi, Path.Combine(saveDir, "save_01.json"));
 
+            // Verify standalone RPG Global is rejected by both ImportSaveFileToSlot and ImportSystemSaveFile.
+            string globalFile = Path.Combine(tempDir, "global.rpgsave");
+            File.WriteAllText(globalFile, globalCompressed);
+            if (controller.ImportSaveFileToSlot(globalFile, 2) || controller.ImportSystemSaveFile(globalFile, "System.json"))
+            {
+                GD.PrintErr("HBOX_FAILED: standalone RPG Global must be rejected as non-importable");
+                return false;
+            }
+
             string bundlePath = Path.Combine(tempDir, "hbox_bundle.json");
             var bundleObj = new Dictionary<string, string>
             {
@@ -1949,6 +1964,154 @@ public partial class SaveImportTest : Node
         }
 
         GD.Print("HBOX_RMMV_OK H1-H9");
+        return true;
+    }
+
+    private static bool TryHardeningAndPerfTests()
+    {
+        // 1. WriteVarDb bounds check must throw InvalidDataException instead of OOMing.
+        var sparseBombState = new SaveState
+        {
+            MapId = 1005,
+            MapFile = "SampleMapA.mps",
+            DbOverlays = new SavedDbOverlays
+            {
+                Nums =
+                [
+                    new SavedDbNumCell
+                    {
+                        Container = (int)DbContainer.CData,
+                        Type = 0,
+                        Row = 100_000,
+                        Column = 4096,
+                        Value = 1
+                    }
+                ]
+            }
+        };
+        bool threwVarDbLimit = false;
+        try
+        {
+            LegacySaveExporter.ExportSaveState(sparseBombState);
+        }
+        catch (InvalidDataException)
+        {
+            threwVarDbLimit = true;
+        }
+        if (!threwVarDbLimit)
+        {
+            GD.PrintErr("HARDENING_FAILED: WriteVarDb did not reject 100000x4096 sparse DbOverlays");
+            return false;
+        }
+
+        // 2. SaveBatchTransaction must roll back committed files in reverse and invalidate caches on failure.
+        string txDir = Path.Combine(Path.GetTempPath(), "lwsmf_tx_test_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(txDir);
+        try
+        {
+            string fileA = Path.Combine(txDir, "save_01.json");
+            string fileB = Path.Combine(txDir, "System.json");
+            var originalA = new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", LeaderX = 11 };
+            SaveCodec.Write(fileA, originalA);
+
+            var nextA = new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", LeaderX = 99 };
+            var nextB = new SaveState { MapId = 0, MapFile = "", PlayFrames = 555 };
+            var invalidated = new List<string>();
+            var tx = new SaveBatchTransaction();
+            tx.StageSave(fileA, nextA);
+            tx.StageSave(fileB, nextB);
+
+            bool txThrew = false;
+            try
+            {
+                tx.Commit(
+                    p => invalidated.Add(p),
+                    target =>
+                    {
+                        if (string.Equals(target, Path.GetFullPath(fileB), StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new IOException("simulated commit failure on System.json");
+                        }
+                    });
+            }
+            catch (IOException)
+            {
+                txThrew = true;
+            }
+            if (!txThrew)
+            {
+                GD.PrintErr("HARDENING_FAILED: SaveBatchTransaction did not propagate simulated failure");
+                return false;
+            }
+            SaveState? rolledBackA = SaveCodec.Read(fileA);
+            if (rolledBackA == null || rolledBackA.LeaderX != 11 || File.Exists(fileB))
+            {
+                GD.PrintErr("HARDENING_FAILED: SaveBatchTransaction did not roll back save_01.json / delete System.json");
+                return false;
+            }
+            if (Directory.GetFiles(txDir, "*.stage.*").Length != 0 || Directory.GetFiles(txDir, "*.txbak.*").Length != 0)
+            {
+                GD.PrintErr("HARDENING_FAILED: SaveBatchTransaction left staging/backup temp files behind");
+                return false;
+            }
+            if (invalidated.Count == 0)
+            {
+                GD.PrintErr("HARDENING_FAILED: SaveBatchTransaction did not invoke cache invalidation during rollback");
+                return false;
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(txDir, true); } catch (IOException) { }
+        }
+
+        // 3. OpaquePayloadBase64 > 5 MiB omitted into LossManifest, and > 260 char BGS skipped with warning.
+        string bigFiller = new string('x', HboxRmmvSaveAdapter.MaxOpaqueTemplateBytes + 4096);
+        string bigSlotJson = "{\"system\":{\"@\":\"Game_System\",\"_framesOnSave\":120,\"_bgsOnSave\":{\"name\":\""
+            + new string('b', 270) + "\",\"volume\":50,\"pitch\":100}},\"variables\":{\"_data\":[null,42]},\"big\":\""
+            + bigFiller + "\"}";
+        SaveImportResult bigRes = SaveFormatRegistry.HboxRmmv.ImportSlotJson(bigSlotJson, new SaveImportContext());
+        if (!bigRes.Ok || bigRes.State == null
+            || bigRes.State.OpaquePayloadBase64 != null
+            || bigRes.State.Audio.Count != 0
+            || !bigRes.Losses.Categories.Contains("opaque_template_omitted")
+            || bigRes.Issues.Count < 2)
+        {
+            GD.PrintErr($"HARDENING_FAILED: CORE-P1-3 HBOX template cap / long BGS skip mismatch ok={bigRes.Ok} err={bigRes.Error}");
+            return false;
+        }
+
+        string normalBgsJson = "{\"system\":{\"@\":\"Game_System\",\"_framesOnSave\":120,\"_bgsOnSave\":{\"name\":\"se_akimusi2.ogg\",\"volume\":60,\"pitch\":100}},\"variables\":{\"_data\":[null,1]}}";
+        SaveImportResult bgsRes = SaveFormatRegistry.HboxRmmv.ImportSlotJson(normalBgsJson, new SaveImportContext());
+        if (!bgsRes.Ok || bgsRes.State == null || bgsRes.State.Audio.Count != 1
+            || bgsRes.State.Audio[0].Channel != 1 || bgsRes.State.Audio[0].File != "BGM/se_akimusi2.ogg")
+        {
+            GD.PrintErr("HARDENING_FAILED: HBOX BGS track should resolve under BGM/ retail audio folder");
+            return false;
+        }
+
+        // 4. RPG Global must probe as IsImportable == false and fail ImportSaveFileToSlot/ImportSystemSaveFile.
+        string globalJson = HboxRmmvSaveAdapter.BuildGlobalJson(new Dictionary<int, SaveState>());
+        byte[] globalBytes = Encoding.ASCII.GetBytes(LzStringCodec.CompressToBase64(globalJson));
+        var (globalAdapter, globalProbe) = SaveFormatRegistry.Probe(globalBytes, new SaveProbeContext { FileName = "global.rpgsave" });
+        if (globalAdapter == null || globalProbe.Match != SaveMatch.Exact || globalProbe.IsImportable)
+        {
+            GD.PrintErr("HARDENING_FAILED: RPG Global must probe as Match.Exact with IsImportable == false");
+            return false;
+        }
+
+        // 5. stackalloc EncodePictureText parity.
+        byte[] encodedPic = LegacySaveExporter.EncodePictureText("\\E\\f[20]\\c[3]Aあ😀");
+        byte[] expectedPrefix = [1, 2, 5, 1, 5, 3, 0x0E, 34, 1, 1, 6, 2, 0x0E, 0x0E, 17, 1, (byte)'A'];
+        if (encodedPic.Length < expectedPrefix.Length + 1
+            || !encodedPic.AsSpan(0, expectedPrefix.Length).SequenceEqual(expectedPrefix)
+            || encodedPic[^1] != 0)
+        {
+            GD.PrintErr("HARDENING_FAILED: EncodePictureText stackalloc output mismatch");
+            return false;
+        }
+
+        GD.Print("HARDENING_AND_PERF_OK");
         return true;
     }
 }

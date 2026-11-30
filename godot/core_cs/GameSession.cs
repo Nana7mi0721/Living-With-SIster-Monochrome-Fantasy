@@ -700,6 +700,14 @@ public sealed class GameSession
                 persistedIds.Add(inst.Id);
             }
         }
+        // Keep referential integrity when a map event references an omitted coroutine.
+        for (int i = 0; i < state.MapEvents.Count; i++)
+        {
+            if (state.MapEvents[i].InstanceId is int iid && !persistedIds.Contains(iid))
+            {
+                state.MapEvents[i].InstanceId = null;
+            }
+        }
 
         var mapInstOwners = new Dictionary<int, MapEventState>();
         foreach (var evState in _mapRuntime.Events)
@@ -783,13 +791,17 @@ public sealed class GameSession
 
     private static bool IsSaveUiEvent(int eventId) => eventId is 14 or 94 or 131;
 
+    private static bool IsSaveUiEvent(Instance inst) => inst.IsCommonEvent && IsSaveUiEvent(inst.EventId);
+
+    private static bool IsSaveUiEvent(SavedInstance inst) => inst.Kind == "ce" && IsSaveUiEvent(inst.EventId);
+
     private static bool HasSaveUiAncestor(Instance inst, IReadOnlyDictionary<int, Instance> byId)
     {
         var seen = new HashSet<int>();
         Instance? current = inst;
         while (current != null && seen.Add(current.Id))
         {
-            if (IsSaveUiEvent(current.EventId)) return true;
+            if (IsSaveUiEvent(current)) return true;
             current = current.ParentId is int parent && byId.TryGetValue(parent, out Instance? found)
                 ? found
                 : null;
@@ -803,7 +815,7 @@ public sealed class GameSession
         SavedInstance? current = inst;
         while (current != null && seen.Add(current.Id))
         {
-            if (IsSaveUiEvent(current.EventId)) return true;
+            if (IsSaveUiEvent(current)) return true;
             current = current.ParentId is int parent && byId.TryGetValue(parent, out SavedInstance? found)
                 ? found
                 : null;
@@ -871,7 +883,7 @@ public sealed class GameSession
         Instance? ce131 = null;
         foreach (Instance inst in _vm.Vm.Instances)
         {
-            if (inst.EventId == 131)
+            if (inst.IsCommonEvent && inst.EventId == 131)
             {
                 ce131 = inst;
                 break;
@@ -888,13 +900,7 @@ public sealed class GameSession
         ce131.Self.Set(Magic.SelfArgBase + 11, page);
         ce131.Self.Set(Magic.SelfArgBase + 12, clamped);
 
-        for (int i = _vm.Vm.Instances.Count - 1; i >= 0; i--)
-        {
-            if (_vm.Vm.Instances[i].EventId == 94)
-            {
-                _vm.Vm.StopInstance(_vm.Vm.Instances[i].Id);
-            }
-        }
+        _vm.Vm.StopCommonEvents(94);
         int mode = ce131.Self.Get(Magic.SelfArgBase + 0) != 0 ? 1 : 0;
         _vm.Vm.StartEventWithArgs(94, new[] { mode, row, page }, Array.Empty<string>(), parallel: true);
     }

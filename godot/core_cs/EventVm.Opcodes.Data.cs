@@ -462,7 +462,8 @@ public sealed partial class EventVm
                     StringValue = strVal,
                     IsString = isStr222,
                     Flag = flag,
-                    Owner = inst.EventId
+                    Owner = inst.EventId,
+                    OwnerIsCommon = inst.IsCommonEvent
                 };
                 int? loaded = Host.SaveLoad(saveOp);
                 if (saveOp.LoadedString != null)

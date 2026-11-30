@@ -118,7 +118,7 @@ internal sealed class RetailSaveTransfer
         SaveMigrator.ApplyRetailPostLoadTriggerIfNeeded(state, audit);
         SaveMigrator.InspectSuspiciousLocks(state.Vars, audit);
 
-        if (!SaveSlotStore.ValidateSaveJson(SaveCodec.ToJson(state), out string validationError))
+        if (!SaveSlotStore.ValidateSaveState(state, out string validationError))
         {
             error = "converted save failed validation: " + validationError;
             return false;
@@ -185,7 +185,7 @@ internal sealed class RetailSaveTransfer
         }
 
         SaveMigrator.Normalize(state);
-        if (!SaveSlotStore.ValidateSaveJson(SaveCodec.ToJson(state), out string validationError))
+        if (!SaveSlotStore.ValidateSaveState(state, out string validationError))
         {
             error = "converted system save failed validation: " + validationError;
             return false;
@@ -560,6 +560,11 @@ internal sealed class RetailSaveTransfer
             error = string.IsNullOrEmpty(probe.Reason) ? "unrecognized save format" : probe.Reason;
             return false;
         }
+        if (!probe.IsImportable)
+        {
+            error = string.IsNullOrEmpty(probe.Reason) ? "save file is metadata-only and cannot be imported" : probe.Reason;
+            return false;
+        }
         if (probe.IsBundle)
         {
             error = "file is a multi-slot HBOX bundle; use ImportHboxBundleToSaveDir";
@@ -644,6 +649,11 @@ internal sealed class RetailSaveTransfer
             error = string.IsNullOrEmpty(probe.Reason) ? "unrecognized system save format" : probe.Reason;
             return false;
         }
+        if (!probe.IsImportable)
+        {
+            error = string.IsNullOrEmpty(probe.Reason) ? "system save file is metadata-only and cannot be imported" : probe.Reason;
+            return false;
+        }
         if (probe.IsBundle)
         {
             error = "file is a multi-slot HBOX bundle; use ImportHboxBundleToSaveDir";
@@ -690,7 +700,7 @@ internal sealed class RetailSaveTransfer
             }
         }
 
-        if (!SaveSlotStore.ValidateSaveJson(SaveCodec.ToJson(finalState), out string validationError))
+        if (!SaveSlotStore.ValidateSaveState(finalState, out string validationError))
         {
             error = "converted system save failed validation: " + validationError;
             return false;
@@ -776,7 +786,7 @@ internal sealed class RetailSaveTransfer
             pendingSystemState.SourceFormat = SaveFormatIds.HboxRmmv;
             pendingSystemState.SourceVersion = HboxRmmvSaveAdapter.RmmvVersionNumber;
             pendingSystemState.SavedAt = DateTime.UtcNow.ToString("o");
-            if (!SaveSlotStore.ValidateSaveJson(SaveCodec.ToJson(pendingSystemState), out string sysValError))
+            if (!SaveSlotStore.ValidateSaveState(pendingSystemState, out string sysValError))
             {
                 error = "HBOX bundle RPG Common failed validation: " + sysValError;
                 return false;
@@ -810,7 +820,7 @@ internal sealed class RetailSaveTransfer
                 error = $"HBOX bundle slot {slot}: {slotRes.Error}";
                 return false;
             }
-            if (!SaveSlotStore.ValidateSaveJson(SaveCodec.ToJson(slotRes.State), out string slotValError))
+            if (!SaveSlotStore.ValidateSaveState(slotRes.State, out string slotValError))
             {
                 error = $"HBOX bundle slot {slot} failed validation: " + slotValError;
                 return false;
@@ -834,37 +844,34 @@ internal sealed class RetailSaveTransfer
                 int normalizedSlot = slot <= 1 ? 1 : slot;
                 SyncSystemMarkers(finalSystemState, state, normalizedSlot);
             }
-            if (!SaveSlotStore.ValidateSaveJson(SaveCodec.ToJson(finalSystemState), out string finalSysErr))
+            if (!SaveSlotStore.ValidateSaveState(finalSystemState, out string finalSysErr))
             {
                 error = "HBOX bundle system sync failed validation: " + finalSysErr;
                 return false;
             }
         }
 
-        // Persist validated slots and System.json only after all entries succeed in memory.
+        // Persist validated slots and System.json atomically only after all entries succeed in memory.
         string dir = Path.GetDirectoryName(_saveStore.SavePath) ?? ".";
+        var tx = new SaveBatchTransaction();
         try
         {
             foreach (var (slot, state) in preparedSlots)
             {
                 int normalizedSlot = slot <= 1 ? 1 : slot;
                 string targetPath = Path.Combine(dir, $"save_{normalizedSlot:00}.json");
-                SaveCodec.Write(targetPath, state);
-                _saveStore.InvalidateSaveCache(targetPath);
-                importedCount++;
+                tx.StageSave(targetPath, state);
             }
             if (finalSystemState != null)
             {
-                SaveCodec.Write(systemPath, finalSystemState);
-                _saveStore.InvalidateSaveCache(systemPath);
-                if (pendingSystemState != null)
-                {
-                    importedCount++;
-                }
+                tx.StageSave(systemPath, finalSystemState);
             }
+            tx.Commit(_saveStore.InvalidateSaveCache);
+            importedCount = preparedSlots.Count + (pendingSystemState != null ? 1 : 0);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            importedCount = 0;
             error = "HBOX bundle write failed: " + ex.Message;
             return false;
         }
@@ -1036,6 +1043,7 @@ internal sealed class RetailSaveTransfer
     {
         exportedCount = 0;
         var slots = new Dictionary<int, SaveState>();
+        var compressedSlots = new Dictionary<int, string>();
         for (int slot = 1; slot <= 20; slot++)
         {
             string srcPath = _saveStore.SlotSavePath(slot);
@@ -1053,6 +1061,7 @@ internal sealed class RetailSaveTransfer
                 error = res.Error;
                 return false;
             }
+            compressedSlots[slot] = System.Text.Encoding.ASCII.GetString(res.Payload);
             AtomicFileIo.WriteBytes(Path.Combine(destDir, $"file{slot}.rpgsave"), res.Payload);
             exportedCount++;
         }
@@ -1074,7 +1083,8 @@ internal sealed class RetailSaveTransfer
         AtomicFileIo.WriteText(Path.Combine(destDir, "common.rpgsave"), commonPayload);
         exportedCount++;
 
-        string bundleJson = HboxRmmvSaveAdapter.BuildLocalStorageBundleJson(slots, systemState, out _);
+        string bundleJson = HboxRmmvSaveAdapter.BuildLocalStorageBundleJsonFromCompressed(
+            compressedSlots, globalPayload, commonPayload);
         AtomicFileIo.WriteText(Path.Combine(destDir, "hbox_localstorage.json"), bundleJson);
         exportedCount++;
 
@@ -1172,15 +1182,15 @@ internal sealed class RetailSaveTransfer
         string targetPath = Path.Combine(dir, $"save_{normalizedSlot:00}.json");
         try
         {
-            SaveCodec.Write(targetPath, state);
-            _saveStore.InvalidateSaveCache(targetPath);
-
             // Sync System.json slot markers & monotonic progression without downgrading existing System.sav data.
             string systemPath = _saveStore.ResolveSaveTarget(new SaveTarget("Save/System.sav"));
             SaveState systemState = SaveCodec.Read(systemPath) ?? new SaveState();
             SyncSystemMarkers(systemState, state, normalizedSlot);
-            SaveCodec.Write(systemPath, systemState);
-            _saveStore.InvalidateSaveCache(systemPath);
+
+            var tx = new SaveBatchTransaction();
+            tx.StageSave(targetPath, state);
+            tx.StageSave(systemPath, systemState);
+            tx.Commit(_saveStore.InvalidateSaveCache);
             error = "";
             return true;
         }

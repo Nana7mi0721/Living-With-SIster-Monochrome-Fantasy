@@ -149,6 +149,7 @@ public sealed class AutoEvents
         for (int i = 0; i < instances.Count; i++)
         {
             var inst = instances[i];
+            if (!inst.IsCommonEvent) continue;
             if (inst.IsParallel && _rebindEventIds.Contains(inst.EventId))
             {
                 _running.TryAdd(inst.EventId, inst.Id);
@@ -264,6 +265,7 @@ public sealed class AutoEvents
         for (int i = 0; i < instances.Count; i++)
         {
             var inst = instances[i];
+            if (!inst.IsCommonEvent) continue;
             _liveInstanceIds.Add(inst.Id);
             if (inst.Pc < inst.Program.Len || inst.Wait.Kind != WaitStateKind.None)
             {

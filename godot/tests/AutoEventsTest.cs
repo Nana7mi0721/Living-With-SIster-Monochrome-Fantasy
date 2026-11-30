@@ -225,6 +225,28 @@ public static class AutoEventsTest
         Check(orphanStop.Stopped == 2 && orphanStop.Running == 0 && orphanVm.Instances.Count == 0,
             $"orphan cleanup must stop all parallel instances (stopped={orphanStop.Stopped}, running={orphanStop.Running}, inst={orphanVm.Instances.Count})");
 
+        // Domain isolation: a parallel map event sharing an EventId with a parallel CE must not
+        // block CE startup, be rebound as the CE, or be killed when the CE condition turns false.
+        var domainVm = new EventVm();
+        AddLoopProg(domainVm, 14, 2, 2_000_003, 1);
+        var domainAuto = AutoEvents.FromPrograms(domainVm.Programs.Values);
+        var mapProg14 = Program.FromSlots(14, "map-ev-14", new List<Slot> { Slot.Command(180, [10]), Slot.Command(104) });
+        mapProg14.SelfBase = Program.MapSelfBase;
+        var mapInst14 = domainVm.CreateInstance(mapProg14)!;
+        mapInst14.IsParallel = true;
+        Check(!mapInst14.IsCommonEvent, "map event 14 must report IsCommonEvent == false");
+
+        domainVm.Vars.Set(3, 1);
+        domainAuto.RebindRunning(domainVm);
+        Check(!domainAuto.IsRunning(domainVm, 14), "RebindRunning must ignore parallel map event sharing CE ID");
+        var domainStart = domainAuto.Sync(domainVm);
+        Check(domainStart.Started == 1 && domainAuto.IsRunning(domainVm, 14),
+            $"Sync must still start CE14 when parallel map event 14 is live (started={domainStart.Started})");
+        domainVm.Vars.Set(3, 0);
+        var domainStop = domainAuto.Sync(domainVm);
+        Check(domainStop.Stopped == 1 && domainVm.FindInstance(mapInst14.Id) != null,
+            "Sync must stop CE14 without killing parallel map event 14");
+
         Console.WriteLine($"AUTO_EVENTS_TEST_OK count={auto.EventCount} start={opened.Started} resume={replayed.Started} gated={gated.Started}");
     }
 

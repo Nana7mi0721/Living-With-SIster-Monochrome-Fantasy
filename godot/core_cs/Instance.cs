@@ -107,4 +107,7 @@ public sealed class Instance
     public bool JustResumedFromChild { get; set; }
 
     public bool IsRunnable => Wait.Kind == WaitStateKind.None;
+
+    /// <summary>True for common events; map events use SelfBase == MapSelfBase and share 0..N numeric IDs.</summary>
+    public bool IsCommonEvent => Program?.SelfBase == Program.CommonSelfBase;
 }

@@ -391,8 +391,11 @@ public static class SaveCodec
     /// Semantic gate that runs before any state reaches the runtime: a malformed slot
     /// must fall back to .bak, never expand keys or index past a 1000-slot bank.
     /// </summary>
-    private static bool Validate(SaveState state)
+    public static bool Validate(SaveState state)
     {
+        if (state == null) return false;
+        if (state.Schema != SaveState.SchemaName) return false;
+        if (state.SchemaVersion < 1 || state.SchemaVersion > SaveState.SchemaVersionNumber) return false;
         if (!ValidVars(state.Vars, state.StrVars)) return false;
         if (!ValidVars(state.SysVars, state.SysStrVars)) return false;
         if (!ValidBanks(state.SelfVars) || !ValidBanks(state.CommonSelf)) return false;
@@ -534,8 +537,9 @@ public static class SaveCodec
         decoded = Array.Empty<byte>();
         if (base64 == null || maxDecodedBytes < 0) return false;
         if (base64.Length == 0) return true;
-        // Quick upper-bound check allowing whitespace before allocating.
-        long maxEncodedEstimate = (((long)maxDecodedBytes + 2L) / 3L) * 4L + 64L;
+        // Quick upper-bound check allowing folded-line whitespace before allocating.
+        long base64Chars = (((long)maxDecodedBytes + 2L) / 3L) * 4L;
+        long maxEncodedEstimate = base64Chars + (base64Chars / 8L) + 64L;
         if (base64.Length > maxEncodedEstimate || base64.Length > MaxSaveBytes * 2L) return false;
         int bufLen = Math.Min(maxDecodedBytes, (int)Math.Min(int.MaxValue, ((long)base64.Length + 3) / 4 * 3));
         byte[] buffer = bufLen > 0 ? new byte[bufLen] : Array.Empty<byte>();
@@ -672,7 +676,7 @@ public static class SaveCodec
         return text == null ? null : FromJson(text, report);
     }
 
-    private static string? TryReadText(string path)
+    internal static string? TryReadText(string path)
     {
         try
         {

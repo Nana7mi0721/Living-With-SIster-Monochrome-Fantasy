@@ -153,6 +153,7 @@ public sealed class SaveOp
     public bool IsString { get; init; }
     public int Flag { get; init; }
     public int Owner { get; init; }
+    public bool OwnerIsCommon { get; init; }
     /// <summary>Populated by 221 when reading a string cell (e.g., CData string field).</summary>
     public string? LoadedString { get; set; }
 }
