@@ -17,10 +17,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-REQUIRED_MONO_TEMPLATES = {
-    "android": ("android_debug.apk", "android_release.apk", "android_source.zip"),
-    "ios": ("ios.zip",),
-}
+TOOLS_DIR = Path(__file__).resolve().parents[1]
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import toolchain_env  # noqa: E402
+
+REQUIRED_MONO_TEMPLATES = toolchain_env.REQUIRED_MONO_TEMPLATES
 REQUIRED_GAME_DATA = ("manifest.json", "programs.json", "database.json", "map_tiles.json")
 REQUIRED_PROJECTS = ("CDataBase.project", "DataBase.project", "SysDatabase.project")
 
@@ -30,61 +33,15 @@ def find_repo_root() -> Path:
 
 
 def find_godot_bin() -> str | None:
-    for var in ("GODOT_BIN", "GODOT"):
-        val = os.environ.get(var, "").strip()
-        if val and Path(val).is_file():
-            return val
-    for name in (
-        "godot",
-        "Godot",
-        "Godot_v4.7.2-stable_mono_win64_console.exe",
-        "Godot_v4.7.2-stable_mono_win64.exe",
-    ):
-        found = shutil.which(name)
-        if found:
-            return found
-    return None
+    return toolchain_env.find_godot_bin(find_repo_root())
 
 
 def find_dotnet_bin() -> str | None:
-    for var in ("DOTNET_BIN", "DOTNET"):
-        val = os.environ.get(var, "").strip()
-        if val and Path(val).is_file():
-            return val
-    root = os.environ.get("DOTNET_ROOT", "").strip()
-    if root:
-        for exe in ("dotnet.exe", "dotnet"):
-            cand = Path(root) / exe
-            if cand.is_file():
-                return str(cand)
-    return shutil.which("dotnet")
+    return toolchain_env.find_dotnet_bin(find_repo_root())
 
 
 def godot_templates_dir() -> Path | None:
-    override = os.environ.get("GODOT_TEMPLATES_DIR", "").strip()
-    if override and Path(override).is_dir():
-        return Path(override)
-    system = platform.system()
-    candidates: list[Path] = []
-    if system == "Windows":
-        appdata = os.environ.get("APPDATA", "")
-        if appdata:
-            candidates.append(Path(appdata) / "Godot/export_templates")
-        candidates.append(Path.home() / "AppData/Roaming/Godot/export_templates")
-    elif system == "Darwin":
-        candidates.append(Path.home() / "Library/Application Support/Godot/export_templates")
-    else:
-        xdg = os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))
-        candidates.append(Path(xdg) / "godot/export_templates")
-
-    for base in candidates:
-        mono = base / "4.7.2.stable.mono"
-        if mono.is_dir():
-            return mono
-        stable = base / "4.7.2.stable"
-        if stable.is_dir():
-            return stable
-    return None
+    return toolchain_env.godot_templates_dir()
 
 
 def dotnet_workloads(dotnet_bin: str | None) -> tuple[set[str], str]:
@@ -121,35 +78,7 @@ def dotnet_workloads(dotnet_bin: str | None) -> tuple[set[str], str]:
 
 
 def dotnet_sdk_versions(dotnet_bin: str | None) -> tuple[list[str], str]:
-    if not dotnet_bin:
-        return [], "dotnet not found"
-    env = os.environ.copy()
-    env.setdefault("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
-    env.setdefault("DOTNET_NOLOGO", "1")
-    if "DOTNET_ROOT" not in env:
-        env["DOTNET_ROOT"] = str(Path(dotnet_bin).resolve().parent)
-    try:
-        proc = subprocess.run(
-            [dotnet_bin, "--list-sdks"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-            env=env,
-            check=False,
-        )
-    except Exception as exc:  # noqa: BLE001
-        return [], str(exc)
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()
-        return [], err or f"dotnet --list-sdks exited with {proc.returncode}"
-    versions: list[str] = []
-    for line in (proc.stdout or "").splitlines():
-        token = line.strip().split(" ", 1)[0]
-        if re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", token):
-            versions.append(token)
-    return versions, ""
+    return toolchain_env.dotnet_sdk_versions(dotnet_bin, runner=subprocess.run)
 
 
 def godot_editor_settings_files() -> list[Path]:
@@ -438,9 +367,14 @@ def check_environment(
     add("OK" if proj_ok else "WARN", "payload:projects", "3/3 *.project present" if proj_ok else "BasicData/*.project incomplete")
     try:
         import PIL  # noqa: F401
-        add("OK", "python:Pillow", "available for --slim WebP")
+        add("OK", "python:Pillow", "available (required for lossless WebP & release icons)")
     except ImportError:
-        add("WARN", "python:Pillow", "not installed (--slim WebP disabled)")
+        add(
+            "MISSING",
+            "python:Pillow",
+            "not installed (required for lossless WebP & release icons; pip install pillow)",
+            blocker=True,
+        )
 
     return rows, blockers
 

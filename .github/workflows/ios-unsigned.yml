@@ -80,9 +80,14 @@ jobs:
           restore-keys: |
             custom-tpl-${{ env.GODOT_RELEASE }}-ios-arm64-
 
+      - name: Log custom iOS template cache status
+        if: ${{ inputs.use_custom_template != false }}
+        run: |
+          echo "custom-ios-tpl cache-hit=${{ steps.custom-ios-tpl.outputs.cache-hit }} cache-matched-key=${{ steps.custom-ios-tpl.outputs.cache-matched-key }}"
+
       - name: Build engine-only unsigned IPA
         env:
-          PACKAGE_VERSION: ${{ github.event.inputs.version }}
+          PACKAGE_VERSION: ${{ inputs.version }}
           USE_CUSTOM_TEMPLATE: ${{ inputs.use_custom_template != false }}
         run: |
           ARGS=(
@@ -99,9 +104,9 @@ jobs:
       - name: Upload engine-only IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LWSMF-${{ github.event.inputs.version }}-ios-arm64
+          name: LWSMF-${{ inputs.version }}-ios-arm64
           path: |
-            dist/ios/${{ github.event.inputs.version }}/LWSMF-${{ github.event.inputs.version }}-ios-arm64.ipa
-            dist/ios/${{ github.event.inputs.version }}/SHA256SUMS.txt
+            dist/ios/${{ inputs.version }}/LWSMF-${{ inputs.version }}-ios-arm64.ipa
+            dist/ios/${{ inputs.version }}/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14

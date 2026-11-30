@@ -152,7 +152,7 @@ if [ -n "$MEDIA_PAK_OPT" ] && { [ "$SLIM" = true ] || [ "$LOSSLESS" = true ]; };
   echo "ERROR: --media-pak cannot be combined with --slim or --lossless" >&2
   exit 2
 fi
-if [ -n "$MEDIA_PAK_OPT" ] && [ ! -f "$MEDIA_PAK_OPT" ]; then
+if [ -n "$MEDIA_PAK_OPT" ] && [ ! -f "$(to_posix_path "$MEDIA_PAK_OPT")" ] && [ ! -f "$MEDIA_PAK_OPT" ]; then
   echo "ERROR: media.pak not found: $MEDIA_PAK_OPT" >&2
   exit 2
 fi
@@ -216,7 +216,7 @@ for required in game_data work/all; do
     exit 2
   fi
 done
-if [ ! -f "$ROOT/work/all/media.pak" ]; then
+if [ -z "$MEDIA_PAK_OPT" ] && [ ! -f "$ROOT/work/all/media.pak" ]; then
   echo "ERROR: work/all/media.pak not found." >&2
   exit 2
 fi
@@ -277,6 +277,7 @@ PY
 echo "== preparing Windows icons and installer artwork =="
 [ ! -d "$ICON_STAGE" ] && ICON_STAGE_CREATED=true
 ICON_ARGS=(
+  --platform windows
   --source-dir "$(to_win_path "${LWSMF_PUBLISH_DIR:-$ROOT/work/all/_publish}")"
   --out-dir "$(to_win_path "$ICON_OUT")"
   --stage-res "$(to_win_path "$ICON_STAGE")"
@@ -439,7 +440,7 @@ MEDIA_EXTRA_ARGS=(--extra-root "$(to_win_path "$MEDIA_OVERLAY")")
 
 if [ -n "$MEDIA_PAK_OPT" ]; then
   echo "== copying prebuilt media.pak ($MEDIA_PAK_OPT) =="
-  cp -a "$MEDIA_PAK_OPT" "$STAGE/work/all/media.pak"
+  cp -a "$(to_posix_path "$MEDIA_PAK_OPT")" "$STAGE/work/all/media.pak"
 elif [ "$LOSSLESS" = true ]; then
   echo "== building true-lossless media.pak =="
   "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/pack_media.py")" \
@@ -704,7 +705,7 @@ PY
   "$ISCC_BIN" "$ISS_WIN"
   echo "INSTALLER_OK exe=$ROOT/dist/${SETUP_BASE}.exe"
   if [ -f "$ROOT/dist/${SETUP_BASE}.exe" ]; then
-    SETUP_SHA="$("$PYTHON_BIN" - "$ROOT/dist/${SETUP_BASE}.exe" <<'PY'
+    SETUP_SHA="$("$PYTHON_BIN" - "$(to_win_path "$ROOT/dist/${SETUP_BASE}.exe")" <<'PY'
 import hashlib
 import sys
 from pathlib import Path

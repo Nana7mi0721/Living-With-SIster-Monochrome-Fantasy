@@ -244,13 +244,28 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("apk", type=Path)
     parser.add_argument("--keystore", required=True, type=Path)
     parser.add_argument("--ks-user", default="androiddebugkey")
-    parser.add_argument("--ks-pass", default="android")
-    parser.add_argument("--key-pass", default=None)
+    parser.add_argument(
+        "--ks-pass",
+        default=None,
+        help="Keystore password (or set LWSMF_ANDROID_KS_PASS; default: android)",
+    )
+    parser.add_argument(
+        "--key-pass",
+        default=None,
+        help="Private-key password (or set LWSMF_ANDROID_KEY_PASS; default: same as keystore password)",
+    )
     parser.add_argument("--java", default=None)
     parser.add_argument("--android-sdk", type=Path, default=None)
     parser.add_argument("--build-tools", type=Path, default=None)
     parser.add_argument("--keep-work", action="store_true")
     args = parser.parse_args(argv)
+
+    ks_pass = args.ks_pass if args.ks_pass is not None else os.environ.get("LWSMF_ANDROID_KS_PASS")
+    if not ks_pass:
+        ks_pass = "android"
+    key_pass = args.key_pass if args.key_pass is not None else os.environ.get("LWSMF_ANDROID_KEY_PASS")
+    if key_pass == "":
+        key_pass = None
 
     zipalign, apksigner_jar = find_build_tools(args.android_sdk, args.build_tools)
     java = find_java(args.java)
@@ -258,8 +273,8 @@ def main(argv: list[str] | None = None) -> int:
         apk=args.apk,
         keystore=args.keystore,
         ks_user=args.ks_user,
-        ks_pass=args.ks_pass,
-        key_pass=args.key_pass,
+        ks_pass=ks_pass,
+        key_pass=key_pass,
         java=java,
         zipalign=zipalign,
         apksigner_jar=apksigner_jar,

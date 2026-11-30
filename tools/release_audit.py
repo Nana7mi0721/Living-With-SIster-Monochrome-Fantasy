@@ -270,12 +270,25 @@ def audit_program_assets(programs_json: Path, pak_paths: set[str]) -> tuple[int,
 def repo_scan(repo_root: Path) -> list[str]:
     """Scan tracked production, build, tool, and core godot doc files for leaks."""
     errors: list[str] = []
-    proc = subprocess.run(
-        ["git", "-C", str(repo_root), "ls-files"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    candidates: list[str] = []
+    if (repo_root / ".git").exists():
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "ls-files"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            candidates = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if not candidates:
+        skip_dirs = {".git", ".godot", "work", "dist", "target", "build", "__pycache__", "node_modules"}
+        for p in sorted(repo_root.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(repo_root).as_posix()
+            if any(part in skip_dirs for part in p.relative_to(repo_root).parts[:-1]):
+                continue
+            candidates.append(rel)
     include_prefixes = (
         "AGENTS.md",
         "Cargo.toml",
@@ -312,8 +325,7 @@ def repo_scan(repo_root: Path) -> list[str]:
         ".cs", ".gd", ".py", ".sh", ".ps1", ".cfg", ".godot", ".csproj",
         ".yml", ".yaml", ".md", ".txt", ".bat", ".tscn", ".rs", ".toml", ".json",
     }
-    for line in proc.stdout.splitlines():
-        rel = line.strip()
+    for rel in candidates:
         if not rel or rel in skip_exact:
             continue
         if not rel.startswith(include_prefixes):

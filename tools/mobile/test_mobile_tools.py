@@ -1626,10 +1626,30 @@ class MobileToolsTest(unittest.TestCase):
             and_cmd, and_env, and_warns = release_tui.build_platform_plan("android", cfg, fake_env, REPO_ROOT)
             self.assertIn("--lossless", and_cmd)
             self.assertIn("--brotli", and_cmd)
-            self.assertIn("--template", and_cmd)
+            self.assertIn("--debug", and_cmd)
+            self.assertNotIn("--template", and_cmd)
             self.assertNotIn("--slim", and_cmd)
             self.assertEqual(and_warns, [])
             self.assertEqual(and_env["ANDROID_DOTNET"], "/fake/dotnet9")
+
+            and_rel_cfg = release_tui.ReleaseConfig(
+                version="0.2.0",
+                media_mode="lossless",
+                brotli=True,
+                android_mode="release",
+                android_keystore=str(t / "rel.keystore"),
+                android_ks_pass="ks-secret",
+                android_key_pass="key-secret",
+            )
+            and_rel_cmd, and_rel_env, and_rel_warns = release_tui.build_platform_plan("android", and_rel_cfg, fake_env, REPO_ROOT)
+            self.assertIn("--release", and_rel_cmd)
+            self.assertIn("--template", and_rel_cmd)
+            self.assertNotIn("--ks-pass", and_rel_cmd)
+            self.assertNotIn("--key-pass", and_rel_cmd)
+            self.assertNotIn("ks-secret", and_rel_cmd)
+            self.assertEqual(and_rel_env["LWSMF_ANDROID_KS_PASS"], "ks-secret")
+            self.assertEqual(and_rel_env["LWSMF_ANDROID_KEY_PASS"], "key-secret")
+            self.assertEqual(and_rel_warns, [])
 
             ios_cmd, _, ios_warns = release_tui.build_platform_plan("ios", cfg, fake_env, REPO_ROOT)
             self.assertIn("--lossless", ios_cmd)
@@ -2369,6 +2389,176 @@ class MobileToolsTest(unittest.TestCase):
             self.assertIn("Export .NET Project: Failed", log_text)
             self.assertIn("ld: error: undefined symbol", log_text)
             self.assertIn("Build FAILED.", log_text)
+
+    def test_sync_release_icons_per_platform_modes(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            mobile_only = t / "mobile_pub"
+            mobile_only.mkdir()
+            Image.new("RGB", (64, 64), (30, 40, 50)).save(mobile_only / "icon_mobile.jpg", format="JPEG")
+
+            and_out = t / "and_out"
+            rc_and = sync_release_icons.main(
+                ["--platform", "android", "--source-dir", str(mobile_only), "--out-dir", str(and_out)]
+            )
+            self.assertEqual(rc_and, 0)
+            and_manifest = json.loads((and_out / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(and_manifest["platform"], "android")
+            self.assertEqual(len(and_manifest["files"]), 3)
+            self.assertTrue((and_out / "res/android_icon_192.png").is_file())
+            self.assertFalse((and_out / "res/ios_icon_1024.png").exists())
+
+            ios_out = t / "ios_out"
+            rc_ios = sync_release_icons.main(
+                ["--platform", "ios", "--source-dir", str(mobile_only), "--out-dir", str(ios_out)]
+            )
+            self.assertEqual(rc_ios, 0)
+            ios_manifest = json.loads((ios_out / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(ios_manifest["platform"], "ios")
+            self.assertEqual(list(ios_manifest["files"].keys()), ["res/ios_icon_1024.png"])
+
+            win_only = t / "win_pub"
+            win_only.mkdir()
+            for name in ("icon_pc.png", "icon_pc_dock.png", "icon_pc_corner.png"):
+                Image.new("RGBA", (128, 128), (200, 200, 200, 255)).save(win_only / name, format="PNG")
+            Image.new("RGB", (1536, 864), (80, 120, 180)).save(win_only / "setup_welcome.png", format="PNG")
+            Image.new("RGBA", (904, 1174), (80, 120, 180, 255)).save(win_only / "setup_finish.png", format="PNG")
+
+            win_out = t / "win_out"
+            rc_win = sync_release_icons.main(
+                ["--platform", "windows", "--source-dir", str(win_only), "--out-dir", str(win_out)]
+            )
+            self.assertEqual(rc_win, 0)
+            win_manifest = json.loads((win_out / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(win_manifest["platform"], "windows")
+            self.assertEqual(len(win_manifest["files"]), 10)
+            self.assertFalse((win_out / "res/android_icon_192.png").exists())
+
+    def test_github_ci_custom_template_switch_and_artifact_download(self) -> None:
+        client = github_ios_ci.GitHubActionsClient("org/repo", "tok")
+        with mock.patch.object(client, "request_json", return_value=(204, {})) as req_mock:
+            client.dispatch_workflow("ios-unsigned.yml", "master", "0.3.0", use_custom_template=False)
+        req_mock.assert_called_once_with(
+            "POST",
+            "/repos/org/repo/actions/workflows/ios-unsigned.yml/dispatches",
+            {"ref": "master", "inputs": {"version": "0.3.0", "use_custom_template": False}},
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            art_zip = t / "win_tpl.zip"
+            with zipfile.ZipFile(art_zip, "w") as zf:
+                zf.writestr("windows_release_x86_64.exe", b"MZ_CUSTOM_TPL")
+
+            fake_client = mock.Mock()
+            fake_client.repo = "org/repo"
+            fake_client.list_workflow_runs.return_value = [{"id": 77, "conclusion": "success"}]
+            fake_client.list_run_artifacts.return_value = [
+                {
+                    "name": "lwsmf-custom-template-windows-x86_64",
+                    "archive_download_url": "https://example/win_tpl.zip",
+                    "size_in_bytes": 13,
+                }
+            ]
+            fake_client.download_file.side_effect = lambda _url, dest: shutil.copy2(art_zip, dest)
+
+            out_root = t / "templates"
+            downloaded, run_id = github_ios_ci.fetch_latest_custom_templates(
+                fake_client, out_root, platform="windows"
+            )
+            self.assertEqual(run_id, 77)
+            self.assertEqual(downloaded["windows"], out_root / "windows/windows_release_x86_64.exe")
+            self.assertEqual(downloaded["windows"].read_bytes(), b"MZ_CUSTOM_TPL")
+
+    def test_postprocess_android_apk_env_passwords_and_env_check_pillow(self) -> None:
+        import builtins
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            apk = t / "app.apk"
+            ks = t / "rel.keystore"
+            ks.write_bytes(b"ks")
+            apk.write_bytes(b"stub")
+            zipalign = t / "zipalign"
+            apksigner = t / "apksigner.jar"
+            zipalign.write_bytes(b"")
+            apksigner.write_bytes(b"")
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"LWSMF_ANDROID_KS_PASS": "env_ks_pw", "LWSMF_ANDROID_KEY_PASS": "env_key_pw"},
+                    clear=False,
+                ),
+                mock.patch.object(postprocess_android_apk, "find_build_tools", return_value=(zipalign, apksigner)),
+                mock.patch.object(postprocess_android_apk, "find_java", return_value="java"),
+                mock.patch.object(postprocess_android_apk, "postprocess", return_value=0) as pp_mock,
+            ):
+                rc = postprocess_android_apk.main([str(apk), "--keystore", str(ks)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(pp_mock.call_args.kwargs["ks_pass"], "env_ks_pw")
+            self.assertEqual(pp_mock.call_args.kwargs["key_pass"], "env_key_pw")
+
+            # Missing Pillow is reported as MISSING blocker in env_check.
+            real_import = builtins.__import__
+
+            def block_pil(name: str, *args: object, **kwargs: object) -> object:
+                if name == "PIL" or name.startswith("PIL."):
+                    raise ImportError("No module named 'PIL'")
+                return real_import(name, *args, **kwargs)
+
+            with (
+                mock.patch.object(builtins, "__import__", side_effect=block_pil),
+                mock.patch.object(env_check, "find_godot_bin", return_value="godot"),
+                mock.patch.object(env_check, "godot_templates_dir", return_value=None),
+                mock.patch.object(env_check, "find_dotnet_bin", return_value=None),
+            ):
+                rows, _ = env_check.check_environment(t, target="ios")
+                by_label = {label: (status, detail) for status, label, detail in rows}
+                self.assertEqual(by_label["python:Pillow"][0], "MISSING")
+                self.assertIn("required", by_label["python:Pillow"][1])
+
+    def test_release_audit_non_git_dir_and_workflow_script_hardening(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tools").mkdir()
+            (root / "tools/clean.py").write_text("print('ok')\n", encoding="utf-8")
+            self.assertEqual(release_audit.repo_scan(root), [])
+            leak_prefix = "E:" + "/Study/"
+            (root / "tools/leak.py").write_text(f"PATH = '{leak_prefix}secret'\n", encoding="utf-8")
+            leaks = release_audit.repo_scan(root)
+            self.assertEqual(len(leaks), 1)
+
+        ios_wf = (REPO_ROOT / ".github/workflows/ios-unsigned.yml").read_text(encoding="utf-8")
+        tpl_wf = (REPO_ROOT / ".github/workflows/custom-templates.yml").read_text(encoding="utf-8")
+        self.assertNotIn("github.event.inputs", ios_wf)
+        self.assertNotIn("github.event.inputs", tpl_wf)
+        self.assertIn("inputs.version", ios_wf)
+        self.assertIn("inputs.platform", tpl_wf)
+        self.assertIn("cache-hit", ios_wf)
+        self.assertIn("cache-matched-key", ios_wf)
+        self.assertIn("cache-hit", tpl_wf)
+        self.assertIn("cache-matched-key", tpl_wf)
+
+        and_sh = (REPO_ROOT / "tools/package_android.sh").read_text(encoding="utf-8")
+        self.assertLess(and_sh.index("to_win_path()"), and_sh.index("DOTNET_BIN="))
+        self.assertIn("--platform android", and_sh)
+        self.assertIn("cannot pass release template", and_sh)
+        self.assertIn("LWSMF_ANDROID_KS_PASS", and_sh)
+
+        ios_sh = (REPO_ROOT / "tools/package_ios.sh").read_text(encoding="utf-8")
+        self.assertLess(
+            ios_sh.index('if [ "$SLIM" = true ] && [ "$LOSSLESS" = true ]; then'),
+            ios_sh.index('if [ "$HOST_OS" != "Darwin" ]; then'),
+        )
+        self.assertIn("--platform ios", ios_sh)
+
+        rel_sh = (REPO_ROOT / "tools/package_release.sh").read_text(encoding="utf-8")
+        self.assertIn("--platform windows", rel_sh)
+        self.assertIn('if [ -z "$MEDIA_PAK_OPT" ] && [ ! -f "$ROOT/work/all/media.pak" ]; then', rel_sh)
+        self.assertIn('$(to_win_path "$ROOT/dist/${SETUP_BASE}.exe")', rel_sh)
 
 
 if __name__ == "__main__":

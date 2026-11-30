@@ -79,6 +79,10 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+if [ "$SLIM" = true ] && [ "$LOSSLESS" = true ]; then
+  echo "ERROR: --lossless and --slim are mutually exclusive" >&2
+  exit 2
+fi
 if [ -n "$TEMPLATE_OPT" ] && [ "$OFFICIAL_TEMPLATE" = true ]; then
   echo "ERROR: --template and --official-template are mutually exclusive" >&2
   exit 2
@@ -214,6 +218,7 @@ PY
 echo "== preparing iOS icons =="
 [ ! -d "$ICON_STAGE" ] && ICON_STAGE_CREATED=true
 ICON_ARGS=(
+  --platform ios
   --source-dir "${LWSMF_PUBLISH_DIR:-$ROOT/work/all/_publish}"
   --out-dir "$ICON_OUT"
   --stage-res "$ICON_STAGE"
@@ -587,10 +592,6 @@ rm -rf "$STAGE_DIR" "$DERIVED_DATA"
 if [ -n "$GAME_DATA_DIR" ] && [ -n "$WORK_ALL_DIR" ]; then
   INJ_OUT="$OUT_DIR/LWSMF-${VERSION}-ios-arm64-full.ipa"
   INJ_ARGS=("$IPA_PATH" --game-data "$GAME_DATA_DIR" --work-all "$WORK_ALL_DIR" --out "$INJ_OUT" --force)
-  if [ "$LOSSLESS" = true ] && [ "$SLIM" = true ]; then
-    echo "ERROR: --lossless and --slim are mutually exclusive" >&2
-    exit 2
-  fi
   if [ "$LOSSLESS" = true ]; then
     INJ_ARGS+=(--lossless)
   elif [ "$SLIM" = true ]; then

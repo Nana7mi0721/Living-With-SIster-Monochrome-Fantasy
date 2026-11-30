@@ -33,6 +33,12 @@ from typing import Any
 
 API_BASE = "https://api.github.com"
 DEFAULT_WORKFLOW = "ios-unsigned.yml"
+CUSTOM_TEMPLATES_WORKFLOW = "custom-templates.yml"
+CUSTOM_TEMPLATE_ARTIFACTS: dict[str, tuple[str, str]] = {
+    "windows": ("lwsmf-custom-template-windows-x86_64", "windows_release_x86_64.exe"),
+    "android": ("lwsmf-custom-template-android-arm64", "android_release.apk"),
+    "ios": ("lwsmf-custom-template-ios-arm64", "ios.zip"),
+}
 USER_AGENT = "lwsmf-release-packager"
 RETRYABLE_HTTP_STATUS = frozenset((429, 500, 502, 503, 504))
 RETRYABLE_TRANSPORT_ERRORS = (
@@ -368,11 +374,24 @@ class GitHubActionsClient:
         runs = data.get("workflow_runs") if isinstance(data, dict) else []
         return [r for r in runs if isinstance(r, dict)]
 
-    def dispatch_workflow(self, workflow: str, ref: str, version: str) -> None:
+    def dispatch_workflow(
+        self,
+        workflow: str,
+        ref: str,
+        version: str = "0.1.0",
+        *,
+        use_custom_template: bool = True,
+        inputs: dict[str, Any] | None = None,
+    ) -> None:
+        payload_inputs = (
+            dict(inputs)
+            if inputs is not None
+            else {"version": version, "use_custom_template": bool(use_custom_template)}
+        )
         status, _ = self.request_json(
             "POST",
             f"/repos/{self.repo}/actions/workflows/{workflow}/dispatches",
-            {"ref": ref, "inputs": {"version": version}},
+            {"ref": ref, "inputs": payload_inputs},
         )
         if status not in (200, 201, 204):
             raise GitHubCIError(f"Unexpected status dispatching {workflow}: HTTP {status}")
@@ -518,20 +537,19 @@ def fetch_latest_ios_ipa(
     )
 
 
-def trigger_and_download_ios_ipa(
+def _dispatch_and_wait_workflow(
     client: GitHubActionsClient,
+    workflow: str,
     ref: str,
-    version: str,
-    out_dir: Path,
-    workflow: str = DEFAULT_WORKFLOW,
+    *,
+    dispatch_fn: Any,
     poll_interval: int = 15,
     timeout_seconds: int = 3600,
-) -> tuple[Path, int]:
+) -> tuple[int, str]:
     client.canonicalize_repo()
     existing_ids = {int(r["id"]) for r in client.list_workflow_runs(workflow, event="workflow_dispatch", per_page=10)}
     started_utc = datetime.now(timezone.utc)
-    print(f"Dispatching {workflow} on {client.repo}@{ref} (version={version})...", flush=True)
-    client.dispatch_workflow(workflow, ref, version)
+    dispatch_fn()
 
     run_id: int | None = None
     run_url = ""
@@ -567,10 +585,164 @@ def trigger_and_download_ios_ipa(
                 failed_steps = client.describe_failed_steps(run_id)
                 step_note = f" | failed step(s): {'; '.join(failed_steps)}" if failed_steps else ""
                 raise GitHubCIError(f"Workflow run #{run_id} finished with conclusion={conclusion}{step_note}: {run_url}")
-            ipa = download_run_ipa(client, run_id, version, out_dir)
-            return ipa, run_id
+            return run_id, run_url
 
     raise GitHubCIError(f"Timed out after {timeout_seconds}s waiting for {workflow} run #{run_id}: {run_url}")
+
+
+def trigger_and_download_ios_ipa(
+    client: GitHubActionsClient,
+    ref: str,
+    version: str,
+    out_dir: Path,
+    workflow: str = DEFAULT_WORKFLOW,
+    poll_interval: int = 15,
+    timeout_seconds: int = 3600,
+    use_custom_template: bool = True,
+) -> tuple[Path, int]:
+    def _dispatch() -> None:
+        print(
+            f"Dispatching {workflow} on {client.repo}@{ref} "
+            f"(version={version}, use_custom_template={use_custom_template})...",
+            flush=True,
+        )
+        client.dispatch_workflow(workflow, ref, version, use_custom_template=use_custom_template)
+
+    run_id, _ = _dispatch_and_wait_workflow(
+        client,
+        workflow,
+        ref,
+        dispatch_fn=_dispatch,
+        poll_interval=poll_interval,
+        timeout_seconds=timeout_seconds,
+    )
+    ipa = download_run_ipa(client, run_id, version, out_dir)
+    return ipa, run_id
+
+
+def extract_template_from_artifact_zip(artifact_zip: Path, expected_filename: str, out_dir: Path) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    extracted: Path | None = None
+    with zipfile.ZipFile(artifact_zip, "r") as zf:
+        bad = zf.testzip()
+        if bad is not None:
+            raise GitHubCIError(f"Downloaded template artifact ZIP failed CRC check at {bad}")
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            name = Path(info.filename).name
+            if name != expected_filename:
+                continue
+            dest = out_dir / expected_filename
+            tmp = dest.with_name(dest.name + ".tmp")
+            with zf.open(info, "r") as src, tmp.open("wb") as dst:
+                shutil.copyfileobj(src, dst, length=1 << 20)
+            os.replace(tmp, dest)
+            extracted = dest
+            break
+    if extracted is None or not extracted.is_file() or extracted.stat().st_size <= 0:
+        raise GitHubCIError(f"Template artifact ZIP did not contain {expected_filename}")
+    return extracted
+
+
+def _normalize_template_platforms(platform: str) -> tuple[str, ...]:
+    if platform == "all":
+        return ("windows", "android", "ios")
+    if platform not in CUSTOM_TEMPLATE_ARTIFACTS:
+        raise ValueError(f"unsupported template platform: {platform}")
+    return (platform,)
+
+
+def download_custom_templates(
+    client: GitHubActionsClient,
+    run_id: int,
+    out_root: Path,
+    platforms: tuple[str, ...] = ("windows", "android", "ios"),
+) -> dict[str, Path]:
+    arts = client.list_run_artifacts(run_id)
+    by_name = {str(a.get("name") or ""): a for a in arts}
+    downloaded: dict[str, Path] = {}
+    for plat in platforms:
+        art_name, filename = CUSTOM_TEMPLATE_ARTIFACTS[plat]
+        chosen = by_name.get(art_name)
+        if chosen is None:
+            continue
+        dl_url = str(chosen.get("archive_download_url") or "")
+        if not dl_url:
+            raise GitHubCIError(f"Artifact {art_name} has no archive_download_url")
+        size_mb = int(chosen.get("size_in_bytes") or 0) / (1024 * 1024)
+        print(f"Downloading custom template {art_name} ({size_mb:.2f} MiB) from run #{run_id}...", flush=True)
+        with tempfile.TemporaryDirectory(prefix=f"lwsmf-tpl-{plat}-") as tmp:
+            art_zip = Path(tmp) / "artifact.zip"
+            client.download_file(dl_url, art_zip)
+            downloaded[plat] = extract_template_from_artifact_zip(art_zip, filename, out_root / plat)
+    if not downloaded:
+        raise GitHubCIError(f"Workflow run #{run_id} has no downloadable custom template artifacts for {platforms}")
+    return downloaded
+
+
+def fetch_latest_custom_templates(
+    client: GitHubActionsClient,
+    out_root: Path,
+    platform: str = "all",
+    workflow: str = CUSTOM_TEMPLATES_WORKFLOW,
+) -> tuple[dict[str, Path], int]:
+    client.canonicalize_repo()
+    wanted = _normalize_template_platforms(platform)
+    runs = client.list_workflow_runs(workflow, status="completed", per_page=20)
+    downloaded: dict[str, Path] = {}
+    latest_run_id = 0
+
+    for run in runs:
+        if run.get("conclusion") != "success":
+            continue
+        remaining = tuple(p for p in wanted if p not in downloaded)
+        if not remaining:
+            break
+        run_id = int(run["id"])
+        arts = client.list_run_artifacts(run_id)
+        if not arts:
+            continue
+        present_names = {str(a.get("name") or "") for a in arts}
+        match_plats = tuple(p for p in remaining if CUSTOM_TEMPLATE_ARTIFACTS[p][0] in present_names)
+        if not match_plats:
+            continue
+        downloaded.update(download_custom_templates(client, run_id, out_root, match_plats))
+        if latest_run_id == 0:
+            latest_run_id = run_id
+
+    if not downloaded:
+        raise GitHubCIError(
+            f"No completed successful {workflow} run with active custom template artifacts found in {client.repo}."
+        )
+    return downloaded, latest_run_id
+
+
+def trigger_and_download_custom_templates(
+    client: GitHubActionsClient,
+    ref: str,
+    out_root: Path,
+    platform: str = "all",
+    workflow: str = CUSTOM_TEMPLATES_WORKFLOW,
+    poll_interval: int = 15,
+    timeout_seconds: int = 5400,
+) -> tuple[dict[str, Path], int]:
+    wanted = _normalize_template_platforms(platform)
+
+    def _dispatch() -> None:
+        print(f"Dispatching {workflow} on {client.repo}@{ref} (platform={platform})...", flush=True)
+        client.dispatch_workflow(workflow, ref, inputs={"platform": platform})
+
+    run_id, _ = _dispatch_and_wait_workflow(
+        client,
+        workflow,
+        ref,
+        dispatch_fn=_dispatch,
+        poll_interval=poll_interval,
+        timeout_seconds=timeout_seconds,
+    )
+    downloaded = download_custom_templates(client, run_id, out_root, wanted)
+    return downloaded, run_id
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -581,22 +753,24 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--fetch-latest", action="store_true", help="Download the latest successful ios-unsigned.yml IPA artifact")
     mode.add_argument("--trigger", action="store_true", help="Trigger ios-unsigned.yml on GitHub Actions, wait, and download IPA")
+    mode.add_argument("--fetch-templates", action="store_true", help="Download latest custom-templates.yml artifacts")
+    mode.add_argument("--trigger-templates", action="store_true", help="Trigger custom-templates.yml, wait, and download artifacts")
     mode.add_argument("--status", action="store_true", help="Show detected repo/branch/token source and recent workflow runs")
     parser.add_argument("--repo", default=detected_repo or "", help="GitHub repository owner/name (default: git origin)")
-    parser.add_argument("--ref", default=detected_branch, help="Branch or tag ref for --trigger")
+    parser.add_argument("--ref", default=detected_branch, help="Branch or tag ref for --trigger / --trigger-templates")
     parser.add_argument("--version", default="0.1.0", help="Package version input / expected artifact version")
+    parser.add_argument("--official-template", action="store_true", help="Pass use_custom_template=false to ios-unsigned.yml")
+    parser.add_argument("--template-platform", choices=("all", "windows", "android", "ios"), default="all", help="Target platform(s) for custom-templates.yml")
     parser.add_argument("--workflow", default=DEFAULT_WORKFLOW, help="Workflow file name")
-    parser.add_argument("--out-dir", type=Path, default=None, help="Output directory (default: work/out/ios_ci/<version>)")
+    parser.add_argument("--out-dir", type=Path, default=None, help="Output directory (default: work/out/ios_ci/<version> or work/out/templates)")
     parser.add_argument("--token", default="", help="Optional GitHub token (otherwise auto-detected)")
-    parser.add_argument("--poll-interval", type=int, default=15, help="Polling interval in seconds for --trigger")
-    parser.add_argument("--timeout", type=int, default=3600, help="Max wait seconds for --trigger")
+    parser.add_argument("--poll-interval", type=int, default=15, help="Polling interval in seconds")
+    parser.add_argument("--timeout", type=int, default=3600, help="Max wait seconds")
     args = parser.parse_args(argv)
 
     if not args.repo:
         print("ERROR: unable to detect GitHub repository from git origin; pass --repo owner/name", file=sys.stderr)
         return 2
-
-    out_dir = args.out_dir or (repo_root / "work/out/ios_ci" / args.version)
 
     try:
         client, source = select_working_client(args.repo, repo_root, args.token)
@@ -610,6 +784,28 @@ def main(argv: list[str] | None = None) -> int:
                 )
             return 0
 
+        if args.fetch_templates or args.trigger_templates:
+            tpl_root = args.out_dir or (repo_root / "work/out/templates")
+            tpl_wf = CUSTOM_TEMPLATES_WORKFLOW if args.workflow == DEFAULT_WORKFLOW else args.workflow
+            if args.fetch_templates:
+                downloaded, run_id = fetch_latest_custom_templates(
+                    client, tpl_root, platform=args.template_platform, workflow=tpl_wf
+                )
+            else:
+                downloaded, run_id = trigger_and_download_custom_templates(
+                    client,
+                    args.ref,
+                    tpl_root,
+                    platform=args.template_platform,
+                    workflow=tpl_wf,
+                    poll_interval=max(5, args.poll_interval),
+                    timeout_seconds=max(60, args.timeout),
+                )
+            for plat, dest in sorted(downloaded.items()):
+                print(f"CUSTOM_TEMPLATE_CI_OK platform={plat} path={dest} run_id={run_id} bytes={dest.stat().st_size}")
+            return 0
+
+        out_dir = args.out_dir or (repo_root / "work/out/ios_ci" / args.version)
         if args.fetch_latest:
             ipa, run_id = fetch_latest_ios_ipa(client, args.version, out_dir, workflow=args.workflow)
         else:
@@ -621,6 +817,7 @@ def main(argv: list[str] | None = None) -> int:
                 workflow=args.workflow,
                 poll_interval=max(5, args.poll_interval),
                 timeout_seconds=max(60, args.timeout),
+                use_custom_template=not args.official_template,
             )
     except GitHubCIError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

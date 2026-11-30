@@ -22,7 +22,7 @@ env:
 jobs:
   build-windows:
     name: Build Windows x86_64 2D/GLES3+Mono Template
-    if: github.event_name == 'push' || github.event.inputs.platform == 'all' || github.event.inputs.platform == 'windows'
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'windows'
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
@@ -56,6 +56,11 @@ jobs:
           key: custom-tpl-${{ env.GODOT_RELEASE }}-windows-x86_64-${{ hashFiles('tools/templates/build_custom_template.py', 'tools/templates/custom_2d_mono.py') }}
           restore-keys: |
             custom-tpl-${{ env.GODOT_RELEASE }}-windows-x86_64-
+
+      - name: Log custom template cache status
+        shell: bash
+        run: |
+          echo "tpl-cache (windows) cache-hit=${{ steps.tpl-cache.outputs.cache-hit }} cache-matched-key=${{ steps.tpl-cache.outputs.cache-matched-key }}"
 
       - name: Checkout Godot 4.7.2-stable source
         if: steps.tpl-cache.outputs.cache-hit != 'true'
@@ -154,7 +159,7 @@ jobs:
 
   build-android:
     name: Build Android arm64 2D/GLES3+Mono Template
-    if: github.event_name == 'push' || github.event.inputs.platform == 'all' || github.event.inputs.platform == 'android'
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'android'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -213,6 +218,11 @@ jobs:
           restore-keys: |
             custom-tpl-${{ env.GODOT_RELEASE }}-android-arm64-
 
+      - name: Log custom template cache status
+        shell: bash
+        run: |
+          echo "tpl-cache (android) cache-hit=${{ steps.tpl-cache.outputs.cache-hit }} cache-matched-key=${{ steps.tpl-cache.outputs.cache-matched-key }}"
+
       - name: Checkout Godot 4.7.2-stable source
         if: steps.tpl-cache.outputs.cache-hit != 'true'
         uses: actions/checkout@v5
@@ -262,7 +272,7 @@ jobs:
 
   build-ios:
     name: Build iOS arm64 2D/GLES3+Mono Template
-    if: github.event_name == 'push' || github.event.inputs.platform == 'all' || github.event.inputs.platform == 'ios'
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'ios'
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
@@ -300,6 +310,11 @@ jobs:
           key: custom-tpl-${{ env.GODOT_RELEASE }}-ios-arm64-${{ hashFiles('tools/templates/build_custom_template.py', 'tools/templates/custom_2d_mono.py') }}
           restore-keys: |
             custom-tpl-${{ env.GODOT_RELEASE }}-ios-arm64-
+
+      - name: Log custom template cache status
+        shell: bash
+        run: |
+          echo "tpl-cache (ios) cache-hit=${{ steps.tpl-cache.outputs.cache-hit }} cache-matched-key=${{ steps.tpl-cache.outputs.cache-matched-key }}"
 
       - name: Download official Godot 4.7.2 Mono editor & base ios.zip
         run: |

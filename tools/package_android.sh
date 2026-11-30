@@ -14,8 +14,8 @@ BROTLI=false
 BUILD_MODE="debug"
 KEYSTORE_OPT=""
 KS_USER_OPT="androiddebugkey"
-KS_PASS_OPT="android"
-KEY_PASS_OPT=""
+KS_PASS_OPT="${LWSMF_ANDROID_KS_PASS:-android}"
+KEY_PASS_OPT="${LWSMF_ANDROID_KEY_PASS:-}"
 FONT_OPT=""
 TEMPLATE_OPT=""
 OFFICIAL_TEMPLATE=false
@@ -41,6 +41,23 @@ to_posix_path() {
   fi
 }
 
+to_win_path() {
+  local input="$1"
+  if [ -z "$input" ]; then
+    return 0
+  fi
+  if [[ "$input" != /* && ! "$input" =~ ^[A-Za-z]:[/\\] ]]; then
+    input="$ROOT/$input"
+  fi
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -m "$input"
+  elif [[ "$input" =~ ^/([a-zA-Z])/(.*)$ ]]; then
+    printf '%s:/%s' "${BASH_REMATCH[1]^^}" "${BASH_REMATCH[2]}"
+  else
+    printf '%s' "$input"
+  fi
+}
+
 PYTHON_BIN="${PYTHON_BIN:-${PYTHON:-$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)}}"
 
 _LOCAL_GODOT=""
@@ -56,7 +73,7 @@ fi
 GODOT_BIN="$(to_posix_path "${GODOT_BIN:-${GODOT:-${_LOCAL_GODOT:-$(command -v godot 2>/dev/null || command -v Godot_v4.7.2-stable_mono_win64_console.exe 2>/dev/null || true)}}}")"
 DOTNET_BIN="$(to_posix_path "${DOTNET_BIN:-${ANDROID_DOTNET:-}}")"
 if [ -z "$DOTNET_BIN" ] && [ -n "$PYTHON_BIN" ] && command -v "$PYTHON_BIN" >/dev/null 2>&1; then
-  DOTNET_BIN="$(to_posix_path "$("$PYTHON_BIN" - "$ROOT/tools" "$_LOCAL_DOTNET" <<'PY'
+  DOTNET_BIN="$(to_posix_path "$("$PYTHON_BIN" - "$(to_win_path "$ROOT/tools")" "$(to_win_path "$_LOCAL_DOTNET")" <<'PY'
 import os, shutil, sys
 from pathlib import Path
 
@@ -139,23 +156,6 @@ need_arg() {
   fi
 }
 
-to_win_path() {
-  local input="$1"
-  if [ -z "$input" ]; then
-    return 0
-  fi
-  if [[ "$input" != /* && ! "$input" =~ ^[A-Za-z]:[/\\] ]]; then
-    input="$ROOT/$input"
-  fi
-  if command -v cygpath >/dev/null 2>&1; then
-    cygpath -m "$input"
-  elif [[ "$input" =~ ^/([a-zA-Z])/(.*)$ ]]; then
-    printf '%s:/%s' "${BASH_REMATCH[1]^^}" "${BASH_REMATCH[2]}"
-  else
-    printf '%s' "$input"
-  fi
-}
-
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --version)  need_arg "$@"; VERSION="$2"; shift 2 ;;
@@ -190,6 +190,17 @@ if [ -n "$TEMPLATE_OPT" ] && [ "$OFFICIAL_TEMPLATE" = true ]; then
   echo "ERROR: --template and --official-template are mutually exclusive" >&2
   exit 2
 fi
+if [ "$BUILD_MODE" = "debug" ] && [ -n "$TEMPLATE_OPT" ]; then
+  case "$(basename "$TEMPLATE_OPT" | tr '[:upper:]' '[:lower:]')" in
+    *release*)
+      echo "ERROR: cannot pass release template ($TEMPLATE_OPT) in --debug mode; use --release or omit --template" >&2
+      exit 2
+      ;;
+    *)
+      echo "WARN: custom --template ($TEMPLATE_OPT) passed in --debug mode; ensure it matches target=template_debug" >&2
+      ;;
+  esac
+fi
 if [ "$BUILD_MODE" = "release" ] && [ -z "$TEMPLATE_OPT" ] && [ "$OFFICIAL_TEMPLATE" != true ] && [ "${LWSMF_OFFICIAL_TEMPLATE:-0}" != "1" ]; then
   for _tpl in \
     "$ROOT/work/out/templates/android/android_release.apk" \
@@ -207,7 +218,7 @@ if { [ "$SLIM" = true ] || [ "$LOSSLESS" = true ]; } && [ -n "$MEDIA_PAK_OPT" ];
   echo "ERROR: --slim/--lossless and --media-pak are mutually exclusive" >&2
   exit 2
 fi
-if [ -n "$MEDIA_PAK_OPT" ] && [ ! -f "$(to_win_path "$MEDIA_PAK_OPT")" ]; then
+if [ -n "$MEDIA_PAK_OPT" ] && [ ! -f "$(to_posix_path "$MEDIA_PAK_OPT")" ] && [ ! -f "$(to_win_path "$MEDIA_PAK_OPT")" ]; then
   echo "ERROR: media.pak not found: $MEDIA_PAK_OPT" >&2
   exit 2
 fi
@@ -360,11 +371,12 @@ echo "== preparing Android icons =="
 [ ! -d "$ICON_STAGE" ] && ICON_STAGE_CREATED=true
 PUBLISH_SRC="${LWSMF_PUBLISH_DIR:-$ROOT/work/all/_publish}"
 ICON_ARGS=(
+  --platform android
   --source-dir "$(to_win_path "$PUBLISH_SRC")"
   --out-dir "$(to_win_path "$ICON_OUT")"
   --stage-res "$(to_win_path "$ICON_STAGE")"
 )
-if [ "$ALLOW_PLACEHOLDER" = true ] || [ "${LWSMF_ALLOW_PLACEHOLDER_ICONS:-0}" = "1" ] || { [ "$BUILD_MODE" = "debug" ] && [ ! -d "$PUBLISH_SRC" ]; }; then
+if [ "$ALLOW_PLACEHOLDER" = true ] || [ "${LWSMF_ALLOW_PLACEHOLDER_ICONS:-0}" = "1" ] || { [ "$BUILD_MODE" = "debug" ] && [ ! -f "$PUBLISH_SRC/icon_mobile.jpg" ]; }; then
   ICON_ARGS+=(--allow-placeholder)
 fi
 "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/sync_release_icons.py")" "${ICON_ARGS[@]}"
@@ -439,10 +451,9 @@ POSTPROCESS_ARGS=(
   "$(to_win_path "$APK_OUT")"
   --keystore "$(to_win_path "$SIGN_KS")"
   --ks-user "$KS_USER_OPT"
-  --ks-pass "$KS_PASS_OPT"
 )
-[ -n "$KEY_PASS_OPT" ] && POSTPROCESS_ARGS+=(--key-pass "$KEY_PASS_OPT")
-"$PYTHON_BIN" "$(to_win_path "$ROOT/tools/mobile/postprocess_android_apk.py")" "${POSTPROCESS_ARGS[@]}"
+LWSMF_ANDROID_KS_PASS="$KS_PASS_OPT" LWSMF_ANDROID_KEY_PASS="${KEY_PASS_OPT:-$KS_PASS_OPT}" \
+  "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/mobile/postprocess_android_apk.py")" "${POSTPROCESS_ARGS[@]}"
 
 echo "== verifying postprocessed APK =="
 "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/mobile/android_data.py")" verify-apk "$(to_win_path "$APK_OUT")"

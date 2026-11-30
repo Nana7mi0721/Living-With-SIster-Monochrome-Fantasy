@@ -14,11 +14,15 @@ import io
 import json
 import os
 import plistlib
+import queue
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import zipfile
 from dataclasses import dataclass
@@ -35,6 +39,7 @@ for _p in (str(TOOLS_DIR), str(MOBILE_DIR)):
 import env_check  # noqa: E402
 import github_ios_ci  # noqa: E402
 import pack_media  # noqa: E402
+import toolchain_env  # noqa: E402
 
 try:
     from rich import box
@@ -42,7 +47,6 @@ try:
     from rich.panel import Panel
     from rich.rule import Rule
     from rich.table import Table
-    from rich.text import Text
 
     HAS_RICH = True
 except ImportError:  # pragma: no cover - graceful fallback without rich
@@ -50,18 +54,33 @@ except ImportError:  # pragma: no cover - graceful fallback without rich
     Console = None  # type: ignore[assignment]
 
 CONFIG_PATH = REPO_ROOT / "work/out/release_tui_config.json"
-PUBLISH_FILES = (
-    "icon_mobile.jpg",
-    "icon_pc.png",
-    "icon_pc_dock.png",
-    "icon_pc_corner.png",
-    "setup_welcome.png",
-    "setup_finish.png",
-)
+LOG_DIR = REPO_ROOT / "work/out/release_tui_logs"
+PUBLISH_FILES = toolchain_env.PUBLISH_FILES
 VALID_MEDIA_MODES = ("lossless", "copy")
 VALID_ANDROID_MODES = ("debug", "release")
 SECRET_CONFIG_FIELDS = frozenset({"android_ks_pass", "android_key_pass"})
 SENSITIVE_CLI_FLAGS = frozenset({"--ks-pass", "--key-pass", "--token"})
+VERSION_RE = re.compile(r"^\d+(?:\.\d+){1,3}(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$")
+
+# Thin re-exports from toolchain_env for callers importing these helpers from release_tui.
+parse_local_env_sh = toolchain_env.parse_local_env_sh
+to_bash_path = toolchain_env.to_bash_path
+find_bash_bin = toolchain_env.find_bash_bin
+find_inno_setup = toolchain_env.find_inno_setup
+find_custom_templates = toolchain_env.find_custom_templates
+
+
+def find_dotnet_by_major(local_env: dict[str, str], min_major: int, exact_major: int | None = None) -> tuple[str | None, list[str]]:
+    return toolchain_env.find_dotnet_by_major(
+        local_env,
+        min_major,
+        exact_major,
+        versions_fn=env_check.dotnet_sdk_versions,
+    )
+
+
+def inspect_publish_dir(repo_root: Path, platform_name: str = "all") -> tuple[Path, list[str], list[str]]:
+    return toolchain_env.inspect_publish_dir(repo_root, platform_name=platform_name)
 
 
 @dataclass
@@ -72,6 +91,9 @@ class ReleaseConfig:
     win_installer: bool = True
     include_hd: bool = False
     use_custom_templates: bool = True
+    win_template: str = ""
+    android_template: str = ""
+    media_pak: str = ""
     android_mode: str = "debug"
     android_keystore: str = ""
     android_ks_user: str = "androiddebugkey"
@@ -91,6 +113,9 @@ class ReleaseConfig:
             win_installer=bool(self.win_installer),
             include_hd=bool(self.include_hd),
             use_custom_templates=bool(self.use_custom_templates),
+            win_template=self.win_template.strip(),
+            android_template=self.android_template.strip(),
+            media_pak=self.media_pak.strip(),
             android_mode=am,
             android_keystore=self.android_keystore.strip(),
             android_ks_user=self.android_ks_user.strip() or "androiddebugkey",
@@ -99,6 +124,43 @@ class ReleaseConfig:
             ios_engine_ipa=self.ios_engine_ipa.strip(),
             allow_placeholder_icons=bool(self.allow_placeholder_icons),
         )
+
+
+def is_valid_version(version: str) -> bool:
+    v = version.strip()
+    return bool(v and ".." not in v and VERSION_RE.fullmatch(v))
+
+
+def validate_config(cfg: ReleaseConfig) -> list[str]:
+    """Return validation error messages for invalid version or conflicting options."""
+    errors: list[str] = []
+    if not is_valid_version(cfg.version):
+        errors.append(
+            f"无效版本号 {cfg.version!r}：仅允许数字与点分段（可选 -suffix，如 0.1.0 / 0.1.0-rc1），禁止路径字符"
+        )
+    if not cfg.use_custom_templates and (cfg.win_template or cfg.android_template):
+        errors.append("--official-templates 不能与 --win-template 或 --android-template 同时使用")
+    if cfg.media_pak and not Path(cfg.media_pak).is_file():
+        errors.append(f"指定的 --media-pak 文件不存在: {cfg.media_pak}")
+    if cfg.win_template and not Path(cfg.win_template).is_file():
+        errors.append(f"指定的 --win-template 文件不存在: {cfg.win_template}")
+    if cfg.android_template and not Path(cfg.android_template).is_file():
+        errors.append(f"指定的 --android-template 文件不存在: {cfg.android_template}")
+    return errors
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with tmp.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
 
 
 def load_config(path: Path = CONFIG_PATH) -> ReleaseConfig:
@@ -120,205 +182,12 @@ def load_config(path: Path = CONFIG_PATH) -> ReleaseConfig:
 
 
 def save_config(cfg: ReleaseConfig, path: Path = CONFIG_PATH) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         k: v
         for k, v in dataclasses.asdict(cfg.normalized()).items()
         if k not in SECRET_CONFIG_FIELDS
     }
-    path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-
-
-def parse_local_env_sh(repo_root: Path) -> dict[str, str]:
-    """Read untracked tools/local.env.sh exports (GODOT, DOTNET, etc.)."""
-    env_file = repo_root / "tools/local.env.sh"
-    if not env_file.is_file():
-        return {}
-    result: dict[str, str] = {}
-    pat = re.compile(r'^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?)\s*$')
-    for line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        m = pat.match(line)
-        if not m:
-            continue
-        key, val = m.group(1), m.group(2).strip().strip('"').strip("'")
-        result[key] = _msys_to_native_path(val)
-    return result
-
-
-def _msys_to_native_path(value: str) -> str:
-    if os.name == "nt":
-        m = re.match(r"^/([a-zA-Z])/(.*)$", value)
-        if m:
-            return f"{m.group(1).upper()}:/{m.group(2)}"
-    return value
-
-
-def to_bash_path(path: Path | str) -> str:
-    raw = str(path).replace("\\", "/")
-    if os.name == "nt":
-        m = re.match(r"^([a-zA-Z]):/(.*)$", raw)
-        if m:
-            return f"/{m.group(1).lower()}/{m.group(2)}"
-    return raw
-
-
-def find_bash_bin() -> str | None:
-    if os.name == "nt":
-        for cand in (
-            Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")) / "Git/bin/bash.exe",
-            Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")) / "Git/bin/bash.exe",
-            Path(os.environ.get("LOCALAPPDATA", "")) / "Programs/Git/bin/bash.exe",
-        ):
-            if cand.is_file():
-                return str(cand)
-        found = shutil.which("bash")
-        if found and "system32" not in found.lower():
-            return found
-        return found
-    return shutil.which("bash")
-
-
-def find_inno_setup(repo_root: Path) -> tuple[Path | None, Path | None]:
-    """Return (ISCC.exe, ChineseSimplified.isl) if installed or staged locally."""
-    iscc: Path | None = None
-    env_iscc = os.environ.get("ISCC_BIN", "").strip()
-    if env_iscc and Path(env_iscc).is_file():
-        iscc = Path(env_iscc)
-
-    if iscc is None:
-        inno_root = repo_root / "work/out/inno"
-        if inno_root.is_dir():
-            for cand in sorted(inno_root.glob("tool-*/ISCC.exe"), reverse=True):
-                if cand.is_file():
-                    iscc = cand
-                    break
-
-    if iscc is None:
-        which_iscc = shutil.which("ISCC.exe") or shutil.which("iscc")
-        if which_iscc:
-            iscc = Path(which_iscc)
-
-    if iscc is None and os.name == "nt":
-        local_app = os.environ.get("LOCALAPPDATA", "")
-        for cand in (
-            Path(local_app) / "Programs/Inno Setup 6/ISCC.exe" if local_app else None,
-            Path(local_app) / "InnoSetup6/ISCC.exe" if local_app else None,
-            Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"),
-            Path(r"C:\Program Files\Inno Setup 6\ISCC.exe"),
-            Path(r"C:\Program Files (x86)\Inno Setup 7\ISCC.exe"),
-            Path(r"C:\Program Files\Inno Setup 7\ISCC.exe"),
-        ):
-            if cand and cand.is_file():
-                iscc = cand
-                break
-
-    isl: Path | None = None
-    isl_candidates: list[Path] = []
-    env_isl = os.environ.get("LWSMF_INNO_CHINESE_ISL", "").strip()
-    if env_isl:
-        isl_candidates.append(Path(env_isl))
-    if iscc is not None:
-        isl_candidates.extend([
-            iscc.parent / "Languages/ChineseSimplified.isl",
-            iscc.parent / "ChineseSimplified.isl",
-        ])
-    isl_candidates.append(repo_root / "work/out/inno/ChineseSimplified.isl")
-    for cand in isl_candidates:
-        if cand.is_file():
-            isl = cand
-            break
-    return iscc, isl
-
-
-def find_custom_templates(repo_root: Path) -> dict[str, Path | None]:
-    win_candidates = [
-        repo_root / "work/out/templates/windows/windows_release_x86_64.exe",
-        repo_root / "dist/templates/windows/windows_release_x86_64.exe",
-    ]
-    android_candidates = [
-        repo_root / "work/out/templates/android/android_release.apk",
-        repo_root / "work/out/android-mono-template/android_monoRelease.apk",
-        repo_root / "dist/templates/android/android_release.apk",
-    ]
-    ios_candidates = [
-        repo_root / "work/out/templates/ios/ios.zip",
-        repo_root / "dist/templates/ios/ios.zip",
-    ]
-
-    def first_existing(paths: list[Path]) -> Path | None:
-        for p in paths:
-            if p.is_file() and p.stat().st_size > 0:
-                return p
-        return None
-
-    return {
-        "windows": first_existing(win_candidates),
-        "android": first_existing(android_candidates),
-        "ios": first_existing(ios_candidates),
-    }
-
-
-def find_dotnet_by_major(local_env: dict[str, str], min_major: int, exact_major: int | None = None) -> tuple[str | None, list[str]]:
-    """Locate a dotnet binary matching the requested SDK major version."""
-    candidates: list[str] = []
-    for key in ("ANDROID_DOTNET", "DOTNET_BIN", "DOTNET"):
-        val = os.environ.get(key, "").strip()
-        if val:
-            candidates.append(val)
-    which_dn = shutil.which("dotnet")
-    if which_dn:
-        candidates.append(which_dn)
-    if local_env.get("DOTNET"):
-        candidates.append(local_env["DOTNET"])
-        # Also probe sibling dotnet9/dotnet8 directories beside local.env.sh DOTNET if present.
-        parent_parent = Path(local_env["DOTNET"]).resolve().parent.parent
-        for sibling in ("dotnet9", "dotnet8", "dotnet10", "dotnet11"):
-            for exe in ("dotnet.exe", "dotnet"):
-                cand = parent_parent / sibling / exe
-                if cand.is_file():
-                    candidates.append(str(cand))
-
-    seen: set[str] = set()
-    best: tuple[str, list[str]] | None = None
-    for raw in candidates:
-        p = Path(raw)
-        if not p.is_file() and os.name == "nt" and not raw.lower().endswith(".exe"):
-            p = Path(raw + ".exe")
-        if not p.is_file():
-            continue
-        key = str(p.resolve()).lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        versions, _ = env_check.dotnet_sdk_versions(str(p))
-        if not versions:
-            continue
-        majors = [int(v.split(".", 1)[0]) for v in versions]
-        if exact_major is not None and exact_major in majors:
-            return str(p), versions
-        if any(m >= min_major for m in majors):
-            if best is None:
-                best = (str(p), versions)
-    if best is not None:
-        return best
-    return None, []
-
-
-def inspect_publish_dir(repo_root: Path) -> tuple[Path, list[str], list[str]]:
-    publish_dir = Path(os.environ.get("LWSMF_PUBLISH_DIR", str(repo_root / "work/all/_publish")))
-    present: list[str] = []
-    missing: list[str] = []
-    for name in PUBLISH_FILES:
-        if (publish_dir / name).is_file():
-            present.append(name)
-        else:
-            missing.append(name)
-    return publish_dir, present, missing
+    _write_text_atomic(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 
 def inspect_media_pak(pak_path: Path) -> dict[str, Any]:
@@ -337,14 +206,26 @@ def inspect_media_pak(pak_path: Path) -> dict[str, Any]:
         return {"exists": True, "bytes": pak_path.stat().st_size, "entries": 0, "error": str(exc)}
 
 
-def discover_ios_engine_ipas(repo_root: Path) -> list[Path]:
+def discover_ios_engine_ipas(repo_root: Path, version: str = "") -> list[Path]:
+    """Discover engine-only .ipa candidates sorted by matching version first, then mtime desc."""
     found: list[Path] = []
     for base in (repo_root / "work/out", repo_root / "dist/ios"):
         if not base.is_dir():
             continue
-        for ipa in sorted(base.rglob("*.ipa")):
+        for ipa in base.rglob("*.ipa"):
             if ipa.is_file() and not ipa.name.endswith("-full.ipa"):
                 found.append(ipa)
+    ver_tag = f"LWSMF-{version}-ios-" if version else ""
+
+    def _sort_key(path: Path) -> tuple[int, float, str]:
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        matches_ver = 0 if (ver_tag and ver_tag in path.name) else 1
+        return (matches_ver, -mtime, str(path))
+
+    found.sort(key=_sort_key)
     return found
 
 
@@ -372,8 +253,8 @@ def inspect_git_info(repo_root: Path) -> dict[str, Any]:
     return info
 
 
-def collect_environment(repo_root: Path) -> dict[str, Any]:
-    local_env = parse_local_env_sh(repo_root)
+def collect_environment(repo_root: Path, version: str = "") -> dict[str, Any]:
+    local_env = toolchain_env.parse_local_env_sh(repo_root)
     godot = env_check.find_godot_bin()
     if not godot and local_env.get("GODOT") and Path(local_env["GODOT"]).is_file():
         godot = local_env["GODOT"]
@@ -383,10 +264,10 @@ def collect_environment(repo_root: Path) -> dict[str, Any]:
     if dotnet_android is None:
         dotnet_android, dotnet_android_vers = find_dotnet_by_major(local_env, min_major=9)
 
-    iscc, chinese_isl = find_inno_setup(repo_root)
+    iscc, chinese_isl = toolchain_env.find_inno_setup(repo_root)
     templates_dir = env_check.godot_templates_dir()
-    custom_templates = find_custom_templates(repo_root)
-    publish_dir, publish_present, publish_missing = inspect_publish_dir(repo_root)
+    custom_templates = toolchain_env.find_custom_templates(repo_root)
+    publish_dir, publish_present, publish_missing = toolchain_env.inspect_publish_dir(repo_root)
     media_info = inspect_media_pak(repo_root / "work/all/media.pak")
 
     gd_ok = all((repo_root / "game_data" / f).is_file() for f in env_check.REQUIRED_GAME_DATA)
@@ -417,7 +298,7 @@ def collect_environment(repo_root: Path) -> dict[str, Any]:
 
     return {
         "git": inspect_git_info(repo_root),
-        "bash": find_bash_bin(),
+        "bash": toolchain_env.find_bash_bin(),
         "godot": godot,
         "templates_dir": templates_dir,
         "dotnet_win": dotnet_win,
@@ -442,7 +323,7 @@ def collect_environment(repo_root: Path) -> dict[str, Any]:
         "hd_ready": hd_ready,
         "loose_media_ready": loose_media_ready,
         "pillow_ok": pillow_ok,
-        "ios_engine_ipas": discover_ios_engine_ipas(repo_root),
+        "ios_engine_ipas": discover_ios_engine_ipas(repo_root, version=version),
         "github_repo": gh_repo,
         "github_branch": gh_branch,
         "github_token_sources": gh_token_sources,
@@ -461,6 +342,90 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def shared_lossless_media_pak_path(repo_root: Path) -> Path:
+    return repo_root / "work/out/release_shared/media-lossless.pak"
+
+
+def compute_lossless_media_fingerprint(repo_root: Path) -> str:
+    """Compute content SHA-256 fingerprint across work/all/media.pak and work/all/SystemFile/*."""
+    src_pak = repo_root / "work/all/media.pak"
+    digest = hashlib.sha256()
+    if src_pak.is_file():
+        digest.update(b"media.pak\0")
+        digest.update(sha256_file(src_pak).encode("ascii"))
+    else:
+        digest.update(b"media.pak\0missing")
+    sys_dir = repo_root / "work/all/SystemFile"
+    if sys_dir.is_dir():
+        for p in sorted(sys_dir.rglob("*")):
+            if p.is_file():
+                rel = p.relative_to(sys_dir).as_posix()
+                digest.update(f"\0sys:{rel}\0".encode("utf-8"))
+                digest.update(sha256_file(p).encode("ascii"))
+    return digest.hexdigest()
+
+
+def ensure_shared_lossless_media_pak(repo_root: Path, ui: "UI") -> Path | None:
+    """Build or reuse cached lossless media.pak for multi-target runs."""
+    shared_pak = shared_lossless_media_pak_path(repo_root)
+    meta_path = shared_pak.with_name(shared_pak.name + ".meta.json")
+    fp = compute_lossless_media_fingerprint(repo_root)
+
+    if shared_pak.is_file() and shared_pak.stat().st_size > 0 and meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if meta.get("fingerprint") == fp and meta.get("pak_sha256") == sha256_file(shared_pak):
+                pack_media.read_pak_index(shared_pak)
+                ui.print(
+                    f"[green]✓ 命中三端共享无损媒体缓存: {shared_pak} ({fmt_mb(shared_pak.stat().st_size)})[/green]"
+                    if HAS_RICH
+                    else f"Cache hit shared lossless media.pak: {shared_pak}"
+                )
+                return shared_pak
+        except (OSError, ValueError):
+            pass
+
+    src_pak = repo_root / "work/all/media.pak"
+    with tempfile.TemporaryDirectory(prefix="lwsmf-shared-media-") as tmp:
+        overlay = Path(tmp) / "overlay"
+        sys_dst = overlay / "SystemFile"
+        sys_dst.mkdir(parents=True, exist_ok=True)
+        sys_src = repo_root / "work/all/SystemFile"
+        if sys_src.is_dir():
+            shutil.copytree(sys_src, sys_dst, dirs_exist_ok=True)
+        cmd = [
+            sys.executable,
+            str(TOOLS_DIR / "pack_media.py"),
+            "--from-pak",
+            str(src_pak),
+            "--out",
+            str(shared_pak),
+            "--lossless",
+            "--extra-root",
+            str(overlay),
+        ]
+        rc, _ = run_streaming_command(cmd, {}, repo_root, "生成三端共享无损 media.pak", ui)
+        if rc != 0 or not shared_pak.is_file():
+            return None
+
+    _write_text_atomic(
+        meta_path,
+        json.dumps({"fingerprint": fp, "pak_sha256": sha256_file(shared_pak)}, indent=2) + "\n",
+    )
+    return shared_pak
+
+
+def write_sha256sums(out_dir: Path, pattern: str = "*.ipa") -> Path | None:
+    """Write SHA256SUMS.txt matching package_ios.sh format for files in out_dir."""
+    files = sorted(p for p in out_dir.glob(pattern) if p.is_file())
+    if not files:
+        return None
+    lines = [f"{sha256_file(p)}  {p.name}" for p in files]
+    dest = out_dir / "SHA256SUMS.txt"
+    _write_text_atomic(dest, "\n".join(lines) + "\n")
+    return dest
+
+
 def build_rebuild_media_command(repo_root: Path, media_mode: str = "lossless") -> list[str]:
     cmd = [
         sys.executable,
@@ -475,6 +440,14 @@ def build_rebuild_media_command(repo_root: Path, media_mode: str = "lossless") -
     if media_mode == "lossless":
         cmd.append("--lossless")
     return cmd
+
+
+def _sanitize_text(text: str, secrets: list[str] | tuple[str, ...] = ()) -> str:
+    cleaned = text
+    for secret in secrets:
+        if secret and len(secret) >= 2:
+            cleaned = cleaned.replace(secret, "***")
+    return cleaned
 
 
 def format_cmd(cmd: list[str]) -> str:
@@ -528,7 +501,9 @@ def build_platform_plan(
             extra_env["LWSMF_INNO_CHINESE_ISL"] = to_bash_path(env_info["chinese_isl"])
 
         args = [bash, "tools/package_release.sh", "--version", cfg.version]
-        if cfg.media_mode == "lossless":
+        if cfg.media_pak:
+            args.extend(["--media-pak", to_bash_path(cfg.media_pak)])
+        elif cfg.media_mode == "lossless":
             args.append("--lossless")
         if cfg.brotli:
             args.append("--brotli")
@@ -539,7 +514,9 @@ def build_platform_plan(
                 args.append("--installer")
             else:
                 warnings.append("未检测到完整的 Inno Setup 或 ChineseSimplified.isl，本次仅生成便携 ZIP")
-        win_tpl = env_info["custom_templates"].get("windows") if cfg.use_custom_templates else None
+        win_tpl: Path | None = None
+        if cfg.use_custom_templates:
+            win_tpl = Path(cfg.win_template) if cfg.win_template else env_info["custom_templates"].get("windows")
         if win_tpl:
             args.extend(["--template", to_bash_path(win_tpl)])
         elif not cfg.use_custom_templates:
@@ -564,26 +541,32 @@ def build_platform_plan(
             if cfg.android_keystore:
                 args.extend(["--keystore", to_bash_path(cfg.android_keystore)])
             args.extend(["--ks-user", cfg.android_ks_user])
+            # Pass keystore passwords only via child process environment, never CLI args.
             ks_pass = cfg.android_ks_pass or os.environ.get("LWSMF_ANDROID_KS_PASS", "")
             key_pass = cfg.android_key_pass or os.environ.get("LWSMF_ANDROID_KEY_PASS", "")
             if ks_pass:
-                args.extend(["--ks-pass", ks_pass])
+                extra_env["LWSMF_ANDROID_KS_PASS"] = ks_pass
             if key_pass:
-                args.extend(["--key-pass", key_pass])
+                extra_env["LWSMF_ANDROID_KEY_PASS"] = key_pass
         else:
             args.append("--debug")
 
-        if cfg.media_mode == "lossless":
+        if cfg.media_pak:
+            args.extend(["--media-pak", to_bash_path(cfg.media_pak)])
+        elif cfg.media_mode == "lossless":
             args.append("--lossless")
         if cfg.brotli:
             args.append("--brotli")
-        and_tpl = env_info["custom_templates"].get("android") if cfg.use_custom_templates else None
-        if and_tpl:
-            args.extend(["--template", to_bash_path(and_tpl)])
+
+        # Android custom template is built with target=template_release and only applies to release mode.
+        if cfg.android_mode == "release" and cfg.use_custom_templates:
+            and_tpl = Path(cfg.android_template) if cfg.android_template else env_info["custom_templates"].get("android")
+            if and_tpl:
+                args.extend(["--template", to_bash_path(and_tpl)])
+            else:
+                warnings.append("未找到 Android 定制 2D Mono 模板，将使用官方 Mono 模板")
         elif not cfg.use_custom_templates:
             args.append("--official-template")
-        else:
-            warnings.append("未找到 Android 定制 2D Mono 模板，将使用官方 Mono 模板")
         if cfg.allow_placeholder_icons:
             args.append("--allow-placeholder")
         return args, extra_env, warnings
@@ -604,11 +587,13 @@ def build_platform_plan(
             str(out_ipa),
             "--force",
         ]
-        if cfg.media_mode == "lossless":
+        if cfg.media_pak:
+            args.extend(["--media-pak", str(cfg.media_pak)])
+        elif cfg.media_mode == "lossless":
             args.append("--lossless")
         if env_info.get("ios_icon_path"):
             args.extend(["--icon", str(env_info["ios_icon_path"])])
-        elif not cfg.allow_placeholder_icons:
+        elif cfg.allow_placeholder_icons:
             warnings.append("缺失 icon_mobile.jpg，iOS 将保留云端占位图标")
         if env_info.get("font_path"):
             args.extend(["--font", str(env_info["font_path"])])
@@ -627,24 +612,27 @@ def validate_target_readiness(
     env_info: dict[str, Any],
 ) -> list[str]:
     blockers: list[str] = []
+    blockers.extend(validate_config(cfg))
     if not env_info["game_data_ok"]:
         blockers.append("game_data/*.json 不完整")
     if not env_info["projects_ok"]:
         blockers.append("work/all/BasicData/*.project 不完整")
-    if not env_info["media_pak"]["exists"] or env_info["media_pak"]["error"]:
+    if not cfg.media_pak and (not env_info["media_pak"]["exists"] or env_info["media_pak"]["error"]):
         blockers.append("work/all/media.pak 缺失或损坏（可在菜单 [6] 一键按活体清单无损重建）")
+
+    req_pub = toolchain_env.PLATFORM_PUBLISH_FILES.get(target, PUBLISH_FILES)
+    pub_missing = [name for name in env_info.get("publish_missing", []) if name in req_pub]
 
     if target in ("windows", "android"):
         if not env_info["bash"]:
-            blockers.append("未检测到 Git Bash / bash")
+            blockers.append("未检测到 Git Bash / MSYS2 bash（已排除 WSL System32\\bash.exe）")
         if not env_info["godot"]:
             blockers.append("未检测到 Godot 4.7.2 Mono 控制台程序")
         if not env_info["templates_dir"]:
             blockers.append("未检测到 Godot 4.7.2.stable.mono 官方导出模板目录")
-        if env_info["publish_missing"] and not cfg.allow_placeholder_icons:
+        if pub_missing and not cfg.allow_placeholder_icons:
             blockers.append(
-                f"发布美术母版缺失 ({len(env_info['publish_missing'])}/{len(PUBLISH_FILES)}): "
-                + ", ".join(env_info["publish_missing"])
+                f"发布美术母版缺失 ({len(pub_missing)}/{len(req_pub)}): " + ", ".join(pub_missing)
             )
 
     if target == "windows":
@@ -704,7 +692,6 @@ class UI:
 
         self.console.print(Panel(title_str, style="bold cyan", box=box.ROUNDED))
 
-        # Status grid (Toolchain + Assets)
         status_table = Table(box=box.SIMPLE_HEAVY, expand=True, show_header=True, header_style="bold white")
         status_table.add_column("检查项", style="cyan", width=22)
         status_table.add_column("状态", width=10)
@@ -743,13 +730,15 @@ class UI:
 
         win_tpl = env_info["custom_templates"].get("windows")
         and_tpl = env_info["custom_templates"].get("android")
+        ios_tpl = env_info["custom_templates"].get("ios")
         tpl_detail = (
             f"Win: {fmt_mb(win_tpl.stat().st_size) if win_tpl else '官方模板'}  |  "
-            f"Android: {fmt_mb(and_tpl.stat().st_size) if and_tpl else '官方模板'}"
+            f"Android: {fmt_mb(and_tpl.stat().st_size) if and_tpl else '官方模板'} (Debug 固定用官方模板)  |  "
+            f"iOS: {fmt_mb(ios_tpl.stat().st_size) if ios_tpl else '官方模板'}"
         )
         status_table.add_row(
             "定制 2D Mono 模板",
-            badge(bool(win_tpl and and_tpl), warn=True),
+            badge(bool(win_tpl and and_tpl and ios_tpl), warn=True),
             tpl_detail,
         )
 
@@ -789,7 +778,6 @@ class UI:
         )
         self.console.print(status_table)
 
-        # Current Config Summary
         mode_label = "真无损 WebP 压缩（标准版，无损像素校验）" if cfg.media_mode == "lossless" else "原字节直通（不重编码）"
         cfg_lines = (
             f"[bold]版本:[/bold] [green]{cfg.version}[/green]   "
@@ -811,9 +799,10 @@ class UI:
             ("4", "iOS arm64 打包（一键触发/拉取 GitHub Actions 引擎壳 + 真无损数据与正式图标注入）", "cyan"),
             ("5", "修改发包配置（版本号 / 无损或直通 / Brotli / Setup / 模板 / 签名 / 占位图标）", "yellow"),
             ("6", "从零按活体清单剪枝并重建真无损 work/all/media.pak", "magenta"),
-            ("7", "环境与素材深度体检（env_check + 隐私扫描 + _publish 文件清单）", "white"),
-            ("8", "校验与查看 dist/ 产物（PE/Setup 烟测 + APK 图标/16KB 验真 + SHA-256）", "white"),
-            ("9", "修复工作区 NTFS 完整性级别（Medium IL）", "dim"),
+            ("7", "环境与素材深度体检（env_check + 隐私扫描 + 跨平台素材一致性 + _publish 清单）", "white"),
+            ("8", "校验与查看 dist/ 产物（PE/Setup 烟测 + APK 图标/16KB + ZIP CRC + 三端哈希）", "white"),
+            ("9", "修复工作区 NTFS 完整性级别（Medium IL，支持目录选择与提权重试）", "dim"),
+            ("T", "拉取或触发三端定制 2D Mono 模板（custom-templates.yml -> work/out/templates）", "cyan"),
             ("0", "退出", "dim"),
         ]
         if self.console:
@@ -828,25 +817,181 @@ class UI:
                 print(f"  [{k}] {desc}")
 
 
-def run_streaming_command(cmd: list[str], extra_env: dict[str, str], cwd: Path, label: str, ui: UI) -> tuple[int, float]:
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    try:
+        proc.wait(timeout=3.0)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=2.0)
+
+
+def extract_failure_diagnostics(lines: list[str]) -> list[str]:
+    """Extract RUN_GODOT_HEADLESS_FAIL and msbuild_log diagnostic blocks from captured output."""
+    diag: list[str] = []
+    in_msbuild = False
+    for line in lines:
+        if "=== msbuild_log diagnostics" in line:
+            in_msbuild = True
+            diag.append(line)
+            continue
+        if in_msbuild:
+            diag.append(line)
+            if "=== end msbuild_log diagnostics ===" in line:
+                in_msbuild = False
+            continue
+        if "RUN_GODOT_HEADLESS_FAIL" in line:
+            diag.append(line)
+    if diag:
+        return diag
+    return [line for line in lines if re.search(r"(?:^ERROR:|SCRIPT ERROR:|Parse Error:|Build FAILED)", line)][-20:]
+
+
+def _collect_env_secrets(extra_env: dict[str, str]) -> list[str]:
+    secrets: list[str] = []
+    for key in ("LWSMF_ANDROID_KS_PASS", "LWSMF_ANDROID_KEY_PASS"):
+        for src in (extra_env.get(key, ""), os.environ.get(key, "")):
+            if src:
+                secrets.append(src)
+    return secrets
+
+
+def run_streaming_command(
+    cmd: list[str],
+    extra_env: dict[str, str],
+    cwd: Path,
+    label: str,
+    ui: UI,
+    *,
+    log_dir: Path | None = None,
+) -> tuple[int, float]:
     merged_env = os.environ.copy()
     merged_env.update(extra_env)
     merged_env.setdefault("PYTHONUTF8", "1")
+    secrets = _collect_env_secrets(extra_env)
+
     ui.print(Rule(f"执行: {label}") if HAS_RICH else f"\n=== 执行: {label} ===")
-    cmd_str = format_cmd(cmd)
+    cmd_str = _sanitize_text(format_cmd(cmd), secrets)
     ui.print(f"[dim]$ {cmd_str}[/dim]" if HAS_RICH else f"$ {cmd_str}")
+
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    safe_label = re.sub(r"[^0-9A-Za-z._-]+", "_", label).strip("_") or "step"
+    target_log_dir = log_dir or (cwd / "work/out/release_tui_logs")
+    target_log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = target_log_dir / f"{ts}_{safe_label}.log"
+
     t0 = time.monotonic()
-    proc = subprocess.run(cmd, cwd=str(cwd), env=merged_env, check=False)
+    popen_kwargs: dict[str, Any] = {}
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        env=merged_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        **popen_kwargs,
+    )
+    assert proc.stdout is not None
+    line_q: queue.Queue[str | None] = queue.Queue()
+
+    def _reader() -> None:
+        assert proc.stdout is not None
+        try:
+            for raw in proc.stdout:
+                line_q.put(raw.rstrip("\r\n"))
+        finally:
+            line_q.put(None)
+
+    thread = threading.Thread(target=_reader, daemon=True)
+    thread.start()
+
+    captured: list[str] = []
+    interrupted = False
+    try:
+        with log_path.open("w", encoding="utf-8", newline="\n") as log_file:
+            log_file.write(f"$ {cmd_str}\n")
+            eof = False
+            while not eof:
+                try:
+                    item = line_q.get(timeout=0.1)
+                except queue.Empty:
+                    if proc.poll() is not None and not thread.is_alive():
+                        eof = True
+                    continue
+                if item is None:
+                    eof = True
+                    break
+                sanitized = _sanitize_text(item, secrets)
+                captured.append(sanitized)
+                print(sanitized, flush=True)
+                log_file.write(sanitized + "\n")
+                log_file.flush()
+    except KeyboardInterrupt:
+        interrupted = True
+        ui.print(
+            "[yellow]检测到中断 (Ctrl+C)，等待子进程执行 cleanup（最多 5s）...[/yellow]"
+            if HAS_RICH
+            else "Interrupted (Ctrl+C), waiting up to 5s for child cleanup..."
+        )
+        if os.name != "nt" and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGINT)
+            except ProcessLookupError:
+                pass
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc)
+        ui.print(
+            "[yellow]提示: 若中断发生在导出途中，请执行 `git status` 检查 godot/export_presets.cfg 或 godot/project.godot 是否已还原。[/yellow]"
+            if HAS_RICH
+            else "NOTE: Check `git status` to confirm godot/export_presets.cfg and godot/project.godot are clean."
+        )
+    finally:
+        thread.join(timeout=1.5)
+        if proc.stdout is not None:
+            proc.stdout.close()
+
+    rc = 130 if interrupted else proc.wait()
     elapsed = time.monotonic() - t0
-    if proc.returncode == 0:
-        ui.print(f"[bold green]✓ {label} 完成 ({elapsed:.1f}s)[/bold green]" if HAS_RICH else f"OK: {label} ({elapsed:.1f}s)")
+    if rc == 0:
+        ui.print(
+            f"[bold green]✓ {label} 完成 ({elapsed:.1f}s) · 日志: {log_path}[/bold green]"
+            if HAS_RICH
+            else f"OK: {label} ({elapsed:.1f}s) log={log_path}"
+        )
     else:
         ui.print(
-            f"[bold red]✗ {label} 失败 (exit={proc.returncode}, {elapsed:.1f}s)[/bold red]"
+            f"[bold red]✗ {label} 失败 (exit={rc}, {elapsed:.1f}s) · 日志: {log_path}[/bold red]"
             if HAS_RICH
-            else f"FAIL: {label} (exit={proc.returncode}, {elapsed:.1f}s)"
+            else f"FAIL: {label} (exit={rc}, {elapsed:.1f}s) log={log_path}"
         )
-    return proc.returncode, elapsed
+        diag = extract_failure_diagnostics(captured)
+        if diag:
+            ui.print("[bold yellow]--- 失败诊断摘要 ---[/bold yellow]" if HAS_RICH else "--- Failure diagnostics ---")
+            for dline in diag:
+                ui.print(f"  {dline}")
+    return rc, elapsed
 
 
 def prompt_text(label: str, default: str = "") -> str:
@@ -876,6 +1021,26 @@ def prompt_yes_no(label: str, default: bool = True) -> bool:
     return ans in ("y", "yes", "1", "true", "是")
 
 
+def _prompt_ios_ipa_candidate(discovered: list[Path], current: str, ui: UI) -> str:
+    if discovered:
+        ui.print("已发现的本地 iOS 引擎壳候选（按当前版本优先、时间倒序）：")
+        for idx, cand in enumerate(discovered, 1):
+            try:
+                st = cand.stat()
+                mtime = time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))
+                meta = f"{fmt_mb(st.st_size)}, {mtime}"
+            except OSError:
+                meta = "?"
+            ui.print(f"  [{idx}] {cand} ({meta})")
+    default_ipa = current or (str(discovered[0]) if discovered else "")
+    entered = prompt_text("输入序号或无签名引擎 IPA 路径（清空可输入 -）", default_ipa)
+    if entered == "-":
+        return ""
+    if entered.isdigit() and 1 <= int(entered) <= len(discovered):
+        return str(discovered[int(entered) - 1])
+    return entered
+
+
 def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI) -> ReleaseConfig:
     while True:
         ui.print(Rule("配置发包参数") if HAS_RICH else "\n--- 配置发包参数 ---")
@@ -900,7 +1065,11 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
             save_config(cfg)
             return cfg
         if choice == "1":
-            cfg.version = prompt_text("输入语义化版本号（如 0.1.0 / 0.1.1）", cfg.version)
+            entered = prompt_text("输入语义化版本号（如 0.1.0 / 0.1.1）", cfg.version)
+            if is_valid_version(entered):
+                cfg.version = entered
+            else:
+                ui.print("[red]无效版本号，仅允许数字点分段及可选 -suffix。[/red]" if HAS_RICH else "Invalid version format.")
         elif choice == "2":
             cfg.media_mode = "copy" if cfg.media_mode == "lossless" else "lossless"
         elif choice == "3":
@@ -924,10 +1093,7 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
                     cfg.android_key_pass = key_pass
         elif choice == "8":
             discovered = env_info.get("ios_engine_ipas") or []
-            default_ipa = cfg.ios_engine_ipa or (str(discovered[0]) if discovered else "")
-            cfg.ios_engine_ipa = prompt_text("输入无签名引擎 IPA 路径（清空可输入 -）", default_ipa)
-            if cfg.ios_engine_ipa == "-":
-                cfg.ios_engine_ipa = ""
+            cfg.ios_engine_ipa = _prompt_ios_ipa_candidate(discovered, cfg.ios_engine_ipa, ui)
         elif choice == "9":
             cfg.allow_placeholder_icons = not cfg.allow_placeholder_icons
         cfg = cfg.normalized()
@@ -952,6 +1118,8 @@ def acquire_ios_ipa_via_ci(
     ]
     if ref:
         cmd.extend(["--ref", ref])
+    if mode == "trigger" and not cfg.use_custom_templates:
+        cmd.append("--official-template")
     label = (
         f"GitHub Actions 触发并等待 ios-unsigned.yml ({cfg.version})"
         if mode == "trigger"
@@ -974,13 +1142,20 @@ def acquire_ios_ipa_via_ci(
         errors="replace",
     )
     assert proc.stdout is not None
-    for line in proc.stdout:
-        stripped = line.rstrip("\r\n")
-        print(stripped, flush=True)
-        m = re.match(r"^IOS_CI_IPA_OK\s+path=(.+?)\s+run_id=", stripped)
-        if m:
-            ipa_path = Path(m.group(1).strip())
-    rc = proc.wait()
+    try:
+        for line in proc.stdout:
+            stripped = line.rstrip("\r\n")
+            print(stripped, flush=True)
+            m = re.match(r"^IOS_CI_IPA_OK\s+path=(.+?)\s+run_id=", stripped)
+            if m:
+                ipa_path = Path(m.group(1).strip())
+        rc = proc.wait()
+    except KeyboardInterrupt:
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc)
+        return None
     elapsed = time.monotonic() - t0
     if rc == 0 and ipa_path is not None and ipa_path.is_file():
         ui.print(
@@ -997,6 +1172,76 @@ def acquire_ios_ipa_via_ci(
     return None
 
 
+def acquire_custom_templates_via_ci(
+    repo_root: Path,
+    ui: UI,
+    *,
+    mode: str,
+    platform: str = "all",
+    ref: str = "",
+) -> dict[str, Path]:
+    """Fetch or trigger+download custom-templates.yml artifacts into work/out/templates/<plat>/."""
+    cmd = [
+        sys.executable,
+        str(repo_root / "tools/mobile/github_ios_ci.py"),
+        "--trigger-templates" if mode == "trigger" else "--fetch-templates",
+        "--template-platform",
+        platform,
+        "--out-dir",
+        str(repo_root / "work/out/templates"),
+    ]
+    if ref:
+        cmd.extend(["--ref", ref])
+    label = (
+        f"GitHub Actions 触发并拉取 custom-templates.yml ({platform})"
+        if mode == "trigger"
+        else f"GitHub Actions 拉取最新 custom-templates.yml ({platform})"
+    )
+    ui.print(Rule(f"执行: {label}") if HAS_RICH else f"\n=== 执行: {label} ===")
+    ui.print(f"[dim]$ {format_cmd(cmd)}[/dim]" if HAS_RICH else f"$ {format_cmd(cmd)}")
+    env = os.environ.copy()
+    env.setdefault("PYTHONUTF8", "1")
+    downloaded: dict[str, Path] = {}
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(repo_root),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert proc.stdout is not None
+    try:
+        for line in proc.stdout:
+            stripped = line.rstrip("\r\n")
+            print(stripped, flush=True)
+            m = re.match(r"^CUSTOM_TEMPLATE_CI_OK\s+platform=(\S+)\s+path=(.+?)\s+run_id=", stripped)
+            if m:
+                downloaded[m.group(1)] = Path(m.group(2).strip())
+        rc = proc.wait()
+    except KeyboardInterrupt:
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc)
+        return {}
+    if rc == 0 and downloaded:
+        ui.print(
+            f"[bold green]✓ 已更新 {len(downloaded)} 个定制模板 -> work/out/templates/[/bold green]"
+            if HAS_RICH
+            else f"OK: downloaded {len(downloaded)} templates"
+        )
+        return downloaded
+    ui.print(
+        f"[bold red]✗ 获取定制模板失败 (exit={rc})[/bold red]"
+        if HAS_RICH
+        else f"FAIL: custom templates CI (exit={rc})"
+    )
+    return {}
+
+
 def resolve_ios_engine_ipa_interactive(
     cfg: ReleaseConfig,
     env_info: dict[str, Any],
@@ -1006,17 +1251,18 @@ def resolve_ios_engine_ipa_interactive(
     allow_skip: bool,
 ) -> str:
     """Interactive selector for obtaining or reusing the iOS engine-only IPA."""
+    discovered: list[Path] = env_info.get("ios_engine_ipas") or []
     existing = cfg.ios_engine_ipa if (cfg.ios_engine_ipa and Path(cfg.ios_engine_ipa).is_file()) else ""
-    if not existing and env_info["ios_engine_ipas"]:
-        existing = str(env_info["ios_engine_ipas"][0])
+    if not existing and discovered:
+        existing = str(discovered[0])
     default_branch = env_info.get("github_branch") or "master"
 
     while True:
         ui.print(Rule("iOS 引擎壳 (.ipa) 来源选择") if HAS_RICH else "\n--- iOS 引擎壳来源选择 ---")
-        ui.print(f"  [1] 从 GitHub Actions 拉取最近一次成功的 ios-unsigned.yml 引擎壳")
+        ui.print("  [1] 从 GitHub Actions 拉取最近一次成功的 ios-unsigned.yml 引擎壳")
         ui.print(f"  [2] 立即触发 GitHub Actions ios-unsigned.yml（分支: {default_branch}，等待构建并下载）")
-        ui.print(f"  [3] 使用本地已有引擎壳 .ipa（当前: {existing or '无'}）")
-        ui.print(f"  [4] 配置/更新 GitHub Token（仅保存到忽略目录 work/out/github_token.txt）")
+        ui.print(f"  [3] 使用本地已有引擎壳 .ipa（候选: {len(discovered)} 个，默认: {existing or '无'}）")
+        ui.print("  [4] 配置/更新 GitHub Token（仅保存到忽略目录 work/out/github_token.txt）")
         ui.print(f"  [0] {'跳过 iOS，继续其余平台' if allow_skip else '取消返回主菜单'}")
         default_pick = "3" if existing else "1"
         pick = prompt_text("请选择 iOS 引擎壳获取方式", default_pick)
@@ -1037,7 +1283,7 @@ def resolve_ios_engine_ipa_interactive(
                 save_config(cfg)
                 return str(got)
         elif pick == "3":
-            entered = prompt_text("输入本地引擎壳 .ipa 路径", existing)
+            entered = _prompt_ios_ipa_candidate(discovered, existing, ui)
             if entered and Path(entered).is_file():
                 cfg.ios_engine_ipa = entered
                 save_config(cfg)
@@ -1060,22 +1306,27 @@ def execute_targets(
     auto_yes: bool = False,
     *,
     prompt_ios_source: bool = False,
+    keep_going: bool = False,
 ) -> int:
-    env_info = collect_environment(repo_root)
+    env_info = collect_environment(repo_root, version=cfg.version)
     run_cfg = dataclasses.replace(cfg)
 
-    # Auto-bind discovered iOS engine IPA if user didn't configure one explicitly.
     if "ios" in targets and not run_cfg.ios_engine_ipa and env_info["ios_engine_ipas"]:
         run_cfg.ios_engine_ipa = str(env_info["ios_engine_ipas"][0])
 
-    # Check missing _publish interactively if not headless.
-    if any(t in ("windows", "android") for t in targets) and env_info["publish_missing"] and not run_cfg.allow_placeholder_icons:
+    # Unified 3-platform missing _publish confirmation across windows, android, and ios.
+    required_pub = toolchain_env.required_publish_files_for_targets(targets)
+    missing_pub = [name for name in env_info["publish_missing"] if name in required_pub]
+    if "ios" in targets and not env_info.get("ios_icon_path") and "icon_mobile.jpg" not in missing_pub:
+        missing_pub.append("icon_mobile.jpg")
+
+    if missing_pub and not run_cfg.allow_placeholder_icons:
         ui.print(
-            f"[bold yellow]检测到 {env_info['publish_dir']} 缺少 {len(env_info['publish_missing'])} 个发行素材：[/bold yellow]"
+            f"[bold yellow]检测到 {env_info['publish_dir']} 缺少 {len(missing_pub)}/{len(required_pub)} 个目标平台发行素材：[/bold yellow]"
             if HAS_RICH
-            else f"Missing {len(env_info['publish_missing'])} publish assets in {env_info['publish_dir']}:"
+            else f"Missing {len(missing_pub)}/{len(required_pub)} publish assets in {env_info['publish_dir']}:"
         )
-        for name in env_info["publish_missing"]:
+        for name in missing_pub:
             ui.print(f"  - {name}")
         if not auto_yes:
             if prompt_yes_no("是否仅在本次构建中临时使用占位图标继续？（正式发布请选择 n 并先放入 _publish 素材）", default=False):
@@ -1084,7 +1335,6 @@ def execute_targets(
                 ui.print("已取消本次构建。")
                 return 1
 
-    # Interactive GitHub Actions CI / local IPA selection for iOS.
     ios_missing = "ios" in targets and (not run_cfg.ios_engine_ipa or not Path(run_cfg.ios_engine_ipa).is_file())
     if "ios" in targets and not auto_yes and (ios_missing or prompt_ios_source):
         selected_ipa = resolve_ios_engine_ipa_interactive(
@@ -1098,7 +1348,7 @@ def execute_targets(
             run_cfg.ios_engine_ipa = selected_ipa
             cfg.ios_engine_ipa = selected_ipa
             save_config(cfg)
-            env_info = collect_environment(repo_root)
+            env_info = collect_environment(repo_root, version=cfg.version)
         elif len(targets) > 1:
             ui.print("[yellow]已跳过 iOS，继续其余平台。[/yellow]" if HAS_RICH else "Skipping iOS.")
             targets = [t for t in targets if t != "ios"]
@@ -1108,15 +1358,13 @@ def execute_targets(
     if not targets:
         return 1
 
-    # Prompt for Android release keystore passwords in memory when not supplied via env/session.
     if "android" in targets and run_cfg.android_mode == "release" and not auto_yes:
         if not (run_cfg.android_ks_pass or os.environ.get("LWSMF_ANDROID_KS_PASS", "")):
             run_cfg.android_ks_pass = prompt_secret("请输入 Android Release Keystore Password（仅存内存不落盘）")
         if run_cfg.android_ks_pass and not (run_cfg.android_key_pass or os.environ.get("LWSMF_ANDROID_KEY_PASS", "")):
             run_cfg.android_key_pass = prompt_secret("请输入 Key Password（留空同 Keystore Password）")
 
-    # Validate blockers and prepare plans.
-    plans: list[tuple[str, list[str], dict[str, str]]] = []
+    # Validate blockers before potentially building shared lossless media.pak.
     for t in targets:
         blockers = validate_target_readiness(t, run_cfg, env_info)
         if blockers:
@@ -1124,6 +1372,15 @@ def execute_targets(
             for b in blockers:
                 ui.print(f"  - {b}")
             return 2
+
+    if len(targets) >= 2 and run_cfg.media_mode == "lossless" and not run_cfg.media_pak:
+        shared_pak = ensure_shared_lossless_media_pak(repo_root, ui)
+        if shared_pak is None:
+            return 1
+        run_cfg.media_pak = str(shared_pak)
+
+    plans: list[tuple[str, list[str], dict[str, str]]] = []
+    for t in targets:
         cmd, extra_env, warns = build_platform_plan(t, run_cfg, env_info, repo_root)
         for w in warns:
             ui.print(f"[yellow]WARN ({t}): {w}[/yellow]" if HAS_RICH else f"WARN ({t}): {w}")
@@ -1142,12 +1399,13 @@ def execute_targets(
     for t, cmd, extra_env in plans:
         rc, dt = run_streaming_command(cmd, extra_env, repo_root, f"{t.upper()} 发包", ui)
         results.append((t, rc, dt))
-        if rc != 0:
+        if rc == 0 and t == "ios":
+            write_sha256sums(repo_root / "dist/ios" / run_cfg.version, pattern="*.ipa")
+        if rc == 130 or (rc != 0 and not keep_going):
             break
 
-    # Summary
     ui.print(Rule("发包结果汇总") if HAS_RICH else "\n=== 发包结果汇总 ===")
-    all_ok = all(rc == 0 for _, rc, _ in results)
+    all_ok = bool(results) and all(rc == 0 for _, rc, _ in results)
     for t, rc, dt in results:
         tag = "[bold green]成功[/bold green]" if rc == 0 else f"[bold red]失败 (exit={rc})[/bold red]"
         ui.print(f"  {t.upper():10s}: {tag if HAS_RICH else ('OK' if rc == 0 else f'FAIL({rc})')}  ({dt:.1f}s)")
@@ -1171,7 +1429,6 @@ def show_dist_artifacts(repo_root: Path, ui: UI) -> None:
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
-    # Keep top-level dist outputs + android/<ver> + ios/<ver> outputs.
     filtered = [p for p in artifacts if len(p.relative_to(dist_dir).parts) <= 3]
     if not filtered:
         ui.print("[dim]dist/ 尚无归档文件。[/dim]" if HAS_RICH else "No release archives in dist/.")
@@ -1361,6 +1618,30 @@ def verify_ios_ipa_icons(ipa_path: Path) -> tuple[list[str], dict[str, Any]]:
     return issues, meta
 
 
+def verify_sha256_manifest(manifest_path: Path, base_dir: Path) -> list[str]:
+    """Verify every `<sha256>  <relpath>` line in a .sha256 or SHA256SUMS.txt file."""
+    issues: list[str] = []
+    if not manifest_path.is_file():
+        return [f"missing hash manifest: {manifest_path}"]
+    lines = [ln.strip() for ln in manifest_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    if not lines:
+        return [f"empty hash manifest: {manifest_path}"]
+    for line in lines:
+        match = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+)$", line)
+        if not match:
+            issues.append(f"malformed hash line in {manifest_path.name}: {line}")
+            continue
+        expected_hash, rel = match.group(1).lower(), match.group(2).strip()
+        target = base_dir / rel
+        if not target.is_file():
+            issues.append(f"hashed file missing ({manifest_path.name}): {rel}")
+            continue
+        actual_hash = sha256_file(target)
+        if actual_hash != expected_hash:
+            issues.append(f"SHA-256 mismatch for {rel}: expected {expected_hash} != {actual_hash}")
+    return issues
+
+
 def windows_dist_paths(repo_root: Path, cfg: ReleaseConfig) -> tuple[Path, Path]:
     """Return (dist_dir, setup_exe) matching package_release.sh naming for cfg."""
     cfg = cfg.normalized()
@@ -1370,44 +1651,91 @@ def windows_dist_paths(repo_root: Path, cfg: ReleaseConfig) -> tuple[Path, Path]
 
 
 def verify_dist_artifacts(repo_root: Path, cfg: ReleaseConfig, ui: UI, smoke_setup: bool = False) -> int:
-    """Run unified post-build verification across existing dist/ artifacts."""
+    """Run unified post-build verification across existing dist/ artifacts and write summary."""
     cfg = cfg.normalized()
     rc_all = 0
     checked_any = False
+    summary_lines: list[str] = [
+        f"LWSMF Release Verification Summary (version={cfg.version})",
+        f"timestamp={time.strftime('%Y-%m-%d %H:%M:%S')}",
+        f"media_mode={cfg.media_mode} brotli={cfg.brotli} include_hd={cfg.include_hd}",
+        "",
+    ]
 
     win_dir, win_setup = windows_dist_paths(repo_root, cfg)
-    if win_dir.is_dir():
+    win_zip = win_dir.with_name(f"{win_dir.name}.zip")
+    if win_dir.is_dir() or win_zip.is_file() or win_setup.is_file():
         checked_any = True
-        rc1, _ = run_streaming_command(
-            [sys.executable, str(repo_root / "tools/release_audit.py"), "--dist", str(win_dir)],
-            {},
-            repo_root,
-            "Windows 发布包审计 (release_audit --dist)",
-            ui,
-        )
-        if rc1 != 0:
-            rc_all = 1
-        win_exe = win_dir / "game/Lwsmf.exe"
-        if win_exe.is_file():
-            rc2, _ = run_streaming_command(
-                [sys.executable, str(repo_root / "tools/mobile/windows_pe.py"), "--check", str(win_exe)],
+        win_ok = True
+        if win_dir.is_dir():
+            rc1, _ = run_streaming_command(
+                [sys.executable, str(repo_root / "tools/release_audit.py"), "--dist", str(win_dir)],
                 {},
                 repo_root,
-                "Windows PE 版本语言与校验和验真 (windows_pe --check)",
+                "Windows 发布包审计 (release_audit --dist)",
                 ui,
             )
-            if rc2 != 0:
+            if rc1 != 0:
                 rc_all = 1
-            tpl_tag = "定制 2D Mono 模板" if win_exe.stat().st_size < 70 * 1024 * 1024 else "官方 Mono 模板"
-            ui.print(f"  Windows Lwsmf.exe: {fmt_mb(win_exe.stat().st_size)} ({tpl_tag})")
+                win_ok = False
+            win_exe = win_dir / "game/Lwsmf.exe"
+            if win_exe.is_file():
+                rc2, _ = run_streaming_command(
+                    [sys.executable, str(repo_root / "tools/mobile/windows_pe.py"), "--check", str(win_exe)],
+                    {},
+                    repo_root,
+                    "Windows PE 版本语言与校验和验真 (windows_pe --check)",
+                    ui,
+                )
+                if rc2 != 0:
+                    rc_all = 1
+                    win_ok = False
+                tpl_tag = "定制 2D Mono 模板" if win_exe.stat().st_size < 70 * 1024 * 1024 else "官方 Mono 模板"
+                ui.print(f"  Windows Lwsmf.exe: {fmt_mb(win_exe.stat().st_size)} ({tpl_tag})")
+                summary_lines.append(f"[windows.exe] path={win_exe} bytes={win_exe.stat().st_size} template={tpl_tag}")
+        if win_zip.is_file():
+            with zipfile.ZipFile(win_zip, "r") as zf:
+                bad_zip = zf.testzip()
+            if bad_zip is not None:
+                rc_all = 1
+                win_ok = False
+                ui.print(f"[bold red]✗ Windows ZIP CRC 校验失败: {bad_zip}[/bold red]" if HAS_RICH else f"FAIL ZIP CRC: {bad_zip}")
+            else:
+                ui.print(f"[green]✓ Windows ZIP CRC 校验通过: {win_zip.name}[/green]" if HAS_RICH else f"OK ZIP CRC: {win_zip.name}")
+            zip_sha_file = win_zip.with_name(f"{win_zip.name}.sha256")
+            if zip_sha_file.is_file():
+                hash_issues = verify_sha256_manifest(zip_sha_file, win_zip.parent)
+                if hash_issues:
+                    rc_all = 1
+                    win_ok = False
+                    for issue in hash_issues:
+                        ui.print(f"[bold red]✗ {issue}[/bold red]" if HAS_RICH else f"FAIL: {issue}")
+                else:
+                    ui.print(f"[green]✓ Windows ZIP SHA-256 清单核验通过 ({zip_sha_file.name})[/green]" if HAS_RICH else f"OK: {zip_sha_file.name}")
+            summary_lines.append(f"[windows.zip] path={win_zip} bytes={win_zip.stat().st_size} sha256={sha256_file(win_zip)}")
+        if win_setup.is_file():
+            setup_sha_file = win_setup.with_name(f"{win_setup.name}.sha256")
+            if setup_sha_file.is_file():
+                hash_issues = verify_sha256_manifest(setup_sha_file, win_setup.parent)
+                if hash_issues:
+                    rc_all = 1
+                    win_ok = False
+                    for issue in hash_issues:
+                        ui.print(f"[bold red]✗ {issue}[/bold red]" if HAS_RICH else f"FAIL: {issue}")
+                else:
+                    ui.print(f"[green]✓ Windows Setup SHA-256 清单核验通过 ({setup_sha_file.name})[/green]" if HAS_RICH else f"OK: {setup_sha_file.name}")
+            summary_lines.append(f"[windows.setup] path={win_setup} bytes={win_setup.stat().st_size} sha256={sha256_file(win_setup)}")
         if smoke_setup and win_setup.is_file():
             rc_s = run_windows_setup_smoke(win_setup, win_dir / "work/all/media.pak", repo_root, ui)
             if rc_s != 0:
                 rc_all = 1
+                win_ok = False
+        summary_lines.append(f"[windows.status] {'PASS' if win_ok else 'FAIL'}")
 
     apk_path = repo_root / "dist/android" / cfg.version / f"LWSMF-{cfg.version}-android-arm64.apk"
     if apk_path.is_file():
         checked_any = True
+        and_ok = True
         rc3, _ = run_streaming_command(
             [sys.executable, str(repo_root / "tools/mobile/android_data.py"), "verify-apk", str(apk_path)],
             {},
@@ -1417,6 +1745,7 @@ def verify_dist_artifacts(repo_root: Path, cfg: ReleaseConfig, ui: UI, smoke_set
         )
         if rc3 != 0:
             rc_all = 1
+            and_ok = False
         icon_issues, meta = verify_android_apk_icons(apk_path)
         so_tag = "定制 2D Mono 模板" if 0 < meta["libgodot_bytes"] < 60 * 1024 * 1024 else "官方 Mono 模板"
         ui.print(
@@ -1426,14 +1755,30 @@ def verify_dist_artifacts(repo_root: Path, cfg: ReleaseConfig, ui: UI, smoke_set
         )
         if icon_issues:
             rc_all = 1
+            and_ok = False
             for issue in icon_issues:
                 ui.print(f"[bold red]✗ Android 图标验真失败: {issue}[/bold red]" if HAS_RICH else f"FAIL: {issue}")
         else:
             ui.print("[bold green]✓ Android 自适应图标验真通过（无启动器黑边）[/bold green]" if HAS_RICH else "OK: Android adaptive icon verified")
+        and_sums = apk_path.parent / "SHA256SUMS.txt"
+        if and_sums.is_file():
+            hash_issues = verify_sha256_manifest(and_sums, apk_path.parent)
+            if hash_issues:
+                rc_all = 1
+                and_ok = False
+                for issue in hash_issues:
+                    ui.print(f"[bold red]✗ {issue}[/bold red]" if HAS_RICH else f"FAIL: {issue}")
+            else:
+                ui.print("[green]✓ Android SHA256SUMS.txt 核验通过[/green]" if HAS_RICH else "OK: Android SHA256SUMS.txt")
+        summary_lines.append(
+            f"[android.apk] path={apk_path} bytes={apk_path.stat().st_size} "
+            f"sha256={sha256_file(apk_path)} status={'PASS' if and_ok else 'FAIL'}"
+        )
 
     ios_ipa = repo_root / "dist/ios" / cfg.version / f"LWSMF-{cfg.version}-ios-arm64-full.ipa"
     if ios_ipa.is_file():
         checked_any = True
+        ios_ok = True
         with zipfile.ZipFile(ios_ipa, "r") as zf:
             bad = zf.testzip()
             names = zf.namelist()
@@ -1441,6 +1786,7 @@ def verify_dist_artifacts(repo_root: Path, cfg: ReleaseConfig, ui: UI, smoke_set
         ios_icon_issues, ios_meta = verify_ios_ipa_icons(ios_ipa)
         if bad is not None or not has_pak:
             rc_all = 1
+            ios_ok = False
             ui.print(f"[bold red]✗ iOS IPA 校验失败: bad={bad} has_pak={has_pak}[/bold red]" if HAS_RICH else f"FAIL iOS IPA: bad={bad}")
         else:
             ui.print(
@@ -1450,13 +1796,38 @@ def verify_dist_artifacts(repo_root: Path, cfg: ReleaseConfig, ui: UI, smoke_set
             )
             if ios_icon_issues:
                 rc_all = 1
+                ios_ok = False
                 for issue in ios_icon_issues:
                     ui.print(f"[bold red]✗ iOS 图标验真失败: {issue}[/bold red]" if HAS_RICH else f"FAIL iOS icon: {issue}")
             else:
                 ui.print("[bold green]✓ iOS IPA ZIP CRC、媒体包与正式 AppIcon 验真通过[/bold green]" if HAS_RICH else "OK: iOS IPA verified")
+        ios_sums = ios_ipa.parent / "SHA256SUMS.txt"
+        if ios_sums.is_file():
+            hash_issues = verify_sha256_manifest(ios_sums, ios_ipa.parent)
+            if hash_issues:
+                rc_all = 1
+                ios_ok = False
+                for issue in hash_issues:
+                    ui.print(f"[bold red]✗ {issue}[/bold red]" if HAS_RICH else f"FAIL: {issue}")
+            else:
+                ui.print("[green]✓ iOS SHA256SUMS.txt 核验通过[/green]" if HAS_RICH else "OK: iOS SHA256SUMS.txt")
+        summary_lines.append(
+            f"[ios.ipa] path={ios_ipa} bytes={ios_ipa.stat().st_size} "
+            f"sha256={sha256_file(ios_ipa)} status={'PASS' if ios_ok else 'FAIL'}"
+        )
 
     if not checked_any:
         ui.print("[yellow]未在 dist/ 中找到当前版本号的导出产物。[/yellow]" if HAS_RICH else "No dist artifacts found for current version.")
+        return rc_all
+
+    summary_lines.extend(["", f"OVERALL={'PASS' if rc_all == 0 else 'FAIL'}"])
+    summary_path = repo_root / "dist" / f"RELEASE_SUMMARY_{cfg.version}.txt"
+    _write_text_atomic(summary_path, "\n".join(summary_lines) + "\n")
+    ui.print(
+        f"[cyan]已生成发包验真摘要: {summary_path}[/cyan]"
+        if HAS_RICH
+        else f"Wrote release summary: {summary_path}"
+    )
     return rc_all
 
 
@@ -1482,13 +1853,66 @@ def run_deep_diagnostics(repo_root: Path, ui: UI) -> int:
         "仓库隐私与路径审计 (--repo-scan)",
         ui,
     )
+    rc3, _ = run_streaming_command(
+        [sys.executable, str(repo_root / "tools/audit_cross_platform_assets.py"), "--allow-missing-references"],
+        {},
+        repo_root,
+        "跨平台素材与字体一致性审计 (audit_cross_platform_assets)",
+        ui,
+    )
 
-    pub_dir, present, missing = inspect_publish_dir(repo_root)
+    pub_dir, present, _ = inspect_publish_dir(repo_root)
     ui.print(f"\n[bold]_publish 素材目录:[/bold] {pub_dir}" if HAS_RICH else f"\n_publish dir: {pub_dir}")
     for name in PUBLISH_FILES:
         mark = "[green]✓[/green]" if name in present else "[red]✗ 缺失[/red]"
         ui.print(f"  {mark if HAS_RICH else ('OK' if name in present else 'MISSING'):10s} {name}")
-    return 0 if (rc1 == 0 and rc2 == 0) else 1
+    return 0 if (rc1 == 0 and rc2 == 0 and rc3 == 0) else 1
+
+
+def find_powershell_bin() -> str | None:
+    for cand in ("pwsh.exe", "pwsh", "powershell.exe", "powershell"):
+        found = shutil.which(cand)
+        if found:
+            return found
+    return None
+
+
+def run_integrity_repair(repo_root: Path, ui: UI, target_dir: Path | None = None, *, interactive: bool = True) -> int:
+    if os.name != "nt":
+        ui.print("NTFS 完整性修复仅适用于 Windows。")
+        return 0
+    ps_bin = find_powershell_bin()
+    if not ps_bin:
+        ui.print("[bold red]✗ 未找到 powershell.exe 或 pwsh.exe。[/bold red]" if HAS_RICH else "ERROR: powershell/pwsh not found")
+        return 2
+
+    chosen = target_dir
+    if chosen is None and interactive:
+        ui.print("选择需要修复 NTFS Medium IL 的目标目录：")
+        ui.print(f"  [1] 整个仓库 ({repo_root})")
+        ui.print(f"  [2] 发布输出 ({repo_root / 'dist'})")
+        ui.print(f"  [3] 工作临时目录 ({repo_root / 'work/out'})")
+        ui.print("  [4] 自定义目录")
+        pick = prompt_text("请选择目标目录", "1")
+        if pick == "2":
+            chosen = repo_root / "dist"
+        elif pick == "3":
+            chosen = repo_root / "work/out"
+        elif pick == "4":
+            custom = prompt_text("输入自定义目录路径", str(repo_root))
+            chosen = Path(custom)
+        else:
+            chosen = repo_root
+    elif chosen is None:
+        chosen = repo_root
+
+    script = repo_root / "tools/fix_integrity_level.ps1"
+    cmd = [ps_bin, "-ExecutionPolicy", "Bypass", "-File", str(script), "-Path", str(chosen)]
+    rc, _ = run_streaming_command(cmd, {}, repo_root, f"修复 NTFS Medium IL ({chosen})", ui)
+    if rc != 0 and (not interactive or prompt_yes_no("常规权限修复失败，是否追加 -GrantCurrentUser 重试？", default=True)):
+        retry_cmd = [*cmd, "-GrantCurrentUser"]
+        rc, _ = run_streaming_command(retry_cmd, {}, repo_root, f"修复 NTFS Medium IL (-GrantCurrentUser: {chosen})", ui)
+    return rc
 
 
 def interactive_loop(repo_root: Path) -> int:
@@ -1496,10 +1920,10 @@ def interactive_loop(repo_root: Path) -> int:
     cfg = load_config()
     while True:
         ui.clear()
-        env_info = collect_environment(repo_root)
+        env_info = collect_environment(repo_root, version=cfg.version)
         ui.render_dashboard(cfg, env_info)
         ui.render_menu()
-        choice = prompt_text("请输入操作编号", "1")
+        choice = prompt_text("请输入操作编号", "1").strip().lower()
         if choice == "0":
             ui.print("再见！")
             return 0
@@ -1524,23 +1948,28 @@ def interactive_loop(repo_root: Path) -> int:
             run_deep_diagnostics(repo_root, ui)
         elif choice == "8":
             show_dist_artifacts(repo_root, ui)
-            if prompt_yes_no("是否对当前版本 dist/ 产物执行统一验真（release_audit + PE + APK 图标）？", default=True):
+            if prompt_yes_no("是否对当前版本 dist/ 产物执行统一验真（release_audit + PE + APK 图标 + 哈希）？", default=True):
                 do_smoke = os.name == "nt" and prompt_yes_no("是否同时执行 Windows Setup 静默安装/卸载烟测？", default=False)
                 verify_dist_artifacts(repo_root, cfg, ui, smoke_setup=do_smoke)
             if os.name == "nt" and (repo_root / "dist").is_dir():
                 if prompt_yes_no("是否在资源管理器打开 dist/ 目录？", default=False):
                     os.startfile(str(repo_root / "dist"))  # type: ignore[attr-defined]
         elif choice == "9":
-            if os.name == "nt":
-                run_streaming_command(
-                    ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(repo_root / "tools/fix_integrity_level.ps1")],
-                    {},
-                    repo_root,
-                    "修复工作区 NTFS Medium Integrity Level",
-                    ui,
-                )
-            else:
-                ui.print("NTFS 完整性修复仅适用于 Windows。")
+            run_integrity_repair(repo_root, ui, interactive=True)
+        elif choice in ("t", "10"):
+            ui.print("  [1] 拉取最近一次成功的 custom-templates.yml 三端定制模板")
+            ui.print("  [2] 触发 custom-templates.yml 并等待下载")
+            ui.print("  [0] 返回")
+            sub = prompt_text("请选择模板操作", "1")
+            if sub in ("1", "2"):
+                plat = prompt_text("目标平台 (all / windows / android / ios)", "all")
+                if plat not in ("all", "windows", "android", "ios"):
+                    ui.print(f"[yellow]无效平台: {plat}[/yellow]" if HAS_RICH else f"Invalid platform: {plat}")
+                elif sub == "1":
+                    acquire_custom_templates_via_ci(repo_root, ui, mode="fetch", platform=plat)
+                else:
+                    ref = prompt_text("触发分支或 Tag", env_info.get("github_branch") or "master")
+                    acquire_custom_templates_via_ci(repo_root, ui, mode="trigger", platform=plat, ref=ref)
         else:
             ui.print(f"[yellow]无效选项: {choice}[/yellow]" if HAS_RICH else f"Invalid choice: {choice}")
 
@@ -1555,20 +1984,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--check", action="store_true", help="打印环境与素材状态仪表盘后退出")
     parser.add_argument("--plan", action="store_true", help="仅打印解析后的构建命令，不实际执行")
     parser.add_argument("--build", default="", help="非交互批量构建目标，逗号分隔：windows,android,ios")
-    parser.add_argument("--verify", action="store_true", help="对当前版本 dist/ 产物执行统一验真（PE + audit + APK 图标/16KB）")
+    parser.add_argument("--verify", action="store_true", help="对当前版本 dist/ 产物执行统一验真（PE + audit + APK 图标/16KB + 哈希）")
     parser.add_argument("--smoke-setup", action="store_true", help="与 --verify 或 --build 联用：执行 Windows Setup 静默装卸烟测")
     parser.add_argument("--rebuild-media", action="store_true", help="按活体清单剪枝并重建真无损 work/all/media.pak")
     parser.add_argument("--version", default="", help="覆盖版本号（如 0.1.0）")
     parser.add_argument("--media-mode", choices=VALID_MEDIA_MODES, default="", help="媒体模式: lossless 或 copy")
+    parser.add_argument("--media-pak", default="", help="指定预构建的 media.pak 路径")
     parser.add_argument("--android-mode", choices=VALID_ANDROID_MODES, default="", help="Android 签名模式: debug 或 release")
+    parser.add_argument("--android-keystore", default="", help="Android Release Keystore 路径")
+    parser.add_argument("--android-ks-user", default="", help="Android Keystore Alias")
     parser.add_argument("--no-brotli", action="store_true", help="关闭 game_data Brotli 压缩")
     parser.add_argument("--no-installer", action="store_true", help="关闭 Windows Inno Setup 安装包")
     parser.add_argument("--official-templates", action="store_true", help="强制使用官方模板而非定制 2D Mono 模板")
+    parser.add_argument("--win-template", default="", help="显式指定 Windows 定制模板路径")
+    parser.add_argument("--android-template", default="", help="显式指定 Android Release 定制模板路径")
     parser.add_argument("--hd", action="store_true", help="附加 2× HD 媒体包（Windows）")
     parser.add_argument("--ios-ipa", default="", help="指定无签名 iOS 引擎壳 .ipa 路径")
     parser.add_argument("--ios-ci-fetch", action="store_true", help="从 GitHub Actions 拉取最近一次成功的 ios-unsigned.yml 引擎壳")
     parser.add_argument("--ios-ci-trigger", action="store_true", help="触发 GitHub Actions ios-unsigned.yml 并等待拉取引擎壳")
-    parser.add_argument("--ios-ci-ref", default="", help="配合 --ios-ci-trigger 使用的分支/Tag（默认当前分支）")
+    parser.add_argument("--ios-ci-ref", default="", help="配合 --ios-ci-trigger / --trigger-templates 使用的分支/Tag")
+    parser.add_argument("--fetch-templates", action="store_true", help="从 GitHub Actions 拉取最近一次成功的 custom-templates.yml 定制模板")
+    parser.add_argument("--trigger-templates", action="store_true", help="触发 GitHub Actions custom-templates.yml 并等待下载定制模板")
+    parser.add_argument("--template-platform", choices=("all", "windows", "android", "ios"), default="all", help="配合 --fetch-templates / --trigger-templates 指定平台")
+    parser.add_argument("--keep-going", action="store_true", help="批量构建时单个平台失败仍继续其余平台")
     parser.add_argument("--allow-placeholder", action="store_true", help="允许在缺失 _publish 时使用占位图标")
     parser.add_argument("--yes", action="store_true", help="跳过交互确认直接执行")
     return parser.parse_args(argv)
@@ -1582,14 +2020,24 @@ def main(argv: list[str] | None = None) -> int:
         cfg.version = args.version
     if args.media_mode:
         cfg.media_mode = args.media_mode
+    if args.media_pak:
+        cfg.media_pak = args.media_pak
     if args.android_mode:
         cfg.android_mode = args.android_mode
+    if args.android_keystore:
+        cfg.android_keystore = args.android_keystore
+    if args.android_ks_user:
+        cfg.android_ks_user = args.android_ks_user
     if args.no_brotli:
         cfg.brotli = False
     if args.no_installer:
         cfg.win_installer = False
     if args.official_templates:
         cfg.use_custom_templates = False
+    if args.win_template:
+        cfg.win_template = args.win_template
+    if args.android_template:
+        cfg.android_template = args.android_template
     if args.hd:
         cfg.include_hd = True
     if args.ios_ipa:
@@ -1601,9 +2049,31 @@ def main(argv: list[str] | None = None) -> int:
     if args.ios_ci_fetch and args.ios_ci_trigger:
         print("ERROR: --ios-ci-fetch and --ios-ci-trigger are mutually exclusive", file=sys.stderr)
         return 2
+    if args.fetch_templates and args.trigger_templates:
+        print("ERROR: --fetch-templates and --trigger-templates are mutually exclusive", file=sys.stderr)
+        return 2
+    cfg_errors = validate_config(cfg)
+    if cfg_errors:
+        for err in cfg_errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+        return 2
+
+    if args.fetch_templates or args.trigger_templates:
+        mode = "trigger" if args.trigger_templates else "fetch"
+        downloaded = acquire_custom_templates_via_ci(
+            REPO_ROOT,
+            ui,
+            mode=mode,
+            platform=args.template_platform,
+            ref=args.ios_ci_ref,
+        )
+        if not downloaded:
+            return 1
+        if not args.check and not args.build and not args.plan and not args.verify and not args.ios_ci_fetch and not args.ios_ci_trigger:
+            return 0
 
     if args.check:
-        env_info = collect_environment(REPO_ROOT)
+        env_info = collect_environment(REPO_ROOT, version=cfg.version)
         ui.render_dashboard(cfg, env_info)
         return 0
 
@@ -1631,11 +2101,15 @@ def main(argv: list[str] | None = None) -> int:
         if invalid:
             print(f"ERROR: unknown target(s): {', '.join(invalid)}", file=sys.stderr)
             return 2
-        env_info = collect_environment(REPO_ROOT)
+        env_info = collect_environment(REPO_ROOT, version=cfg.version)
         if args.plan:
             ui.render_dashboard(cfg, env_info)
+            plan_cfg = dataclasses.replace(cfg)
+            if len(targets) >= 2 and plan_cfg.media_mode == "lossless" and not plan_cfg.media_pak:
+                plan_cfg.media_pak = str(shared_lossless_media_pak_path(REPO_ROOT))
+                print(f"PLAN SHARED_MEDIA: {plan_cfg.media_pak}")
             for t in targets:
-                cmd, _, warns = build_platform_plan(t, cfg, env_info, REPO_ROOT)
+                cmd, _, warns = build_platform_plan(t, plan_cfg, env_info, REPO_ROOT)
                 blockers = validate_target_readiness(t, cfg, env_info)
                 print(f"PLAN {t}: {format_cmd(cmd)}")
                 for w in warns:
@@ -1643,12 +2117,22 @@ def main(argv: list[str] | None = None) -> int:
                 for b in blockers:
                     print(f"  BLOCKER: {b}")
             return 0
-        rc = execute_targets(targets, cfg, REPO_ROOT, ui, auto_yes=args.yes)
+        rc = execute_targets(
+            targets,
+            cfg,
+            REPO_ROOT,
+            ui,
+            auto_yes=args.yes,
+            keep_going=args.keep_going,
+        )
         if rc == 0 and (args.verify or args.smoke_setup):
-            return verify_dist_artifacts(REPO_ROOT, cfg, ui, smoke_setup=args.smoke_setup)
+            return verify_dist_artifacts(repo_root=REPO_ROOT, cfg=cfg, ui=ui, smoke_setup=args.smoke_setup)
         return rc
 
-    return interactive_loop(REPO_ROOT)
+    try:
+        return interactive_loop(REPO_ROOT)
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":

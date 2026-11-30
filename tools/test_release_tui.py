@@ -1,0 +1,423 @@
+#!/usr/bin/env python3
+"""Unit tests for toolchain_env, release_packager.bat, and release_tui upgrades."""
+from __future__ import annotations
+
+import io
+import json
+import os
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+TOOLS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TOOLS_DIR.parent
+MOBILE_DIR = TOOLS_DIR / "mobile"
+for _p in (str(TOOLS_DIR), str(MOBILE_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import pack_media  # noqa: E402
+import release_tui  # noqa: E402
+import toolchain_env  # noqa: E402
+
+
+class ToolchainEnvTest(unittest.TestCase):
+    def test_parse_local_env_and_path_conversion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tools").mkdir()
+            (root / "tools/local.env.sh").write_text(
+                '# comment\nexport GODOT="/c/Tools/Godot.exe"\nDOTNET=\'/d/sdks/dotnet/dotnet.exe\'\n',
+                encoding="utf-8",
+            )
+            parsed = toolchain_env.parse_local_env_sh(root)
+            if os.name == "nt":
+                self.assertEqual(parsed["GODOT"], "C:/Tools/Godot.exe")
+                self.assertEqual(parsed["DOTNET"], "D:/sdks/dotnet/dotnet.exe")
+                self.assertEqual(toolchain_env.to_bash_path(r"E:\Work\out.pak"), "/e/Work/out.pak")
+                self.assertEqual(toolchain_env.to_win_path("/e/Work/out.pak"), "E:/Work/out.pak")
+            else:
+                self.assertEqual(parsed["GODOT"], "/c/Tools/Godot.exe")
+
+    def test_find_bash_bin_excludes_wsl_system32(self) -> None:
+        with mock.patch.object(toolchain_env.os, "name", "nt"):
+            with (
+                mock.patch.dict(os.environ, {"BASH_BIN": ""}, clear=False),
+                mock.patch.object(toolchain_env.Path, "is_file", return_value=False),
+                mock.patch.object(toolchain_env.shutil, "which", return_value=r"C:\Windows\System32\bash.exe"),
+            ):
+                self.assertIsNone(toolchain_env.find_bash_bin())
+
+            with tempfile.TemporaryDirectory() as tmp:
+                msys_bash = Path(tmp) / "usr/bin/bash.exe"
+                msys_bash.parent.mkdir(parents=True)
+                msys_bash.write_bytes(b"stub")
+                with (
+                    mock.patch.dict(os.environ, {"BASH_BIN": str(msys_bash)}, clear=False),
+                    mock.patch.object(toolchain_env.shutil, "which", return_value=r"C:\Windows\System32\bash.exe"),
+                ):
+                    self.assertEqual(toolchain_env.find_bash_bin(), str(msys_bash))
+
+    def test_per_platform_publish_checks_and_custom_templates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pub = root / "work/all/_publish"
+            pub.mkdir(parents=True)
+            (pub / "icon_mobile.jpg").write_bytes(b"jpg")
+
+            with mock.patch.dict(os.environ, {"LWSMF_PUBLISH_DIR": str(pub)}, clear=False):
+                _, present_and, miss_and = toolchain_env.inspect_publish_dir(root, "android")
+                _, present_ios, miss_ios = toolchain_env.inspect_publish_dir(root, "ios")
+                _, present_win, miss_win = toolchain_env.inspect_publish_dir(root, "windows")
+                self.assertEqual(present_and, ["icon_mobile.jpg"])
+                self.assertEqual(miss_and, [])
+                self.assertEqual(present_ios, ["icon_mobile.jpg"])
+                self.assertEqual(miss_ios, [])
+                self.assertEqual(present_win, [])
+                self.assertEqual(len(miss_win), 5)
+
+            for rel in (
+                "work/out/templates/windows/windows_release_x86_64.exe",
+                "work/out/templates/android/android_release.apk",
+                "work/out/templates/ios/ios.zip",
+            ):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"tpl")
+            found = toolchain_env.find_custom_templates(root)
+            self.assertIsNotNone(found["windows"])
+            self.assertIsNotNone(found["android"])
+            self.assertIsNotNone(found["ios"])
+
+
+class ReleasePackagerBatTest(unittest.TestCase):
+    def test_release_packager_bat_structure_and_crlf(self) -> None:
+        bat_path = REPO_ROOT / "tools/release_packager.bat"
+        raw = bat_path.read_bytes()
+        self.assertIn(b"\r\n", raw)
+        text = raw.decode("utf-8")
+        for needle in (
+            "EnableExtensions EnableDelayedExpansion",
+            "chcp 65001",
+            "PYTHONUTF8=1",
+            "PYTHONIOENCODING=utf-8",
+            'pushd "%ROOT%"',
+            "sys.version_info >= (3, 10)",
+            "PYTHON_BIN",
+            "py -3",
+            "python3",
+            "!errorlevel!",
+            'if not "!RC!"=="0" pause',
+        ):
+            self.assertIn(needle, text)
+
+    @unittest.skipUnless(os.name == "nt", "batch execution test requires Windows cmd.exe")
+    def test_release_packager_bat_python_probe_and_exit_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "fake_bad_py.bat"
+            fake_bin.write_text("@echo off\r\nexit /b 9009\r\n", encoding="utf-8")
+            env = os.environ.copy()
+            env["PYTHON_BIN"] = str(fake_bin)
+            proc = subprocess.run(
+                ["cmd", "/c", str(REPO_ROOT / "tools/release_packager.bat"), "--version", "bad/../ver"],
+                input="\n",
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2)
+
+
+class ReleaseTuiUpgradeTest(unittest.TestCase):
+    def test_version_validation_mutex_and_atomic_save(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            self.assertTrue(release_tui.is_valid_version("0.1.0"))
+            self.assertTrue(release_tui.is_valid_version("0.2.1-rc1"))
+            self.assertFalse(release_tui.is_valid_version("../evil"))
+            self.assertFalse(release_tui.is_valid_version("0.1.0;rm -rf"))
+
+            bad_cfg = release_tui.ReleaseConfig(version="bad/ver", use_custom_templates=False, win_template="foo.exe")
+            errs = release_tui.validate_config(bad_cfg)
+            self.assertTrue(any("无效版本号" in e for e in errs))
+            self.assertTrue(any("--official-templates" in e for e in errs))
+            self.assertTrue(any("--win-template" in e for e in errs))
+
+            cfg_path = t / "cfg/release_tui_config.json"
+            release_tui.save_config(release_tui.ReleaseConfig(version="1.2.3", android_ks_pass="secret"), cfg_path)
+            self.assertEqual([p.name for p in cfg_path.parent.iterdir()], ["release_tui_config.json"])
+            self.assertNotIn("secret", cfg_path.read_text(encoding="utf-8"))
+
+            self.assertEqual(release_tui.main(["--fetch-templates", "--trigger-templates"]), 2)
+            self.assertEqual(release_tui.main(["--version", "bad/../1"]), 2)
+
+    def test_discover_ios_engine_ipas_sorts_version_then_mtime(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_match = root / "work/out/ios_ci/old/LWSMF-0.2.0-ios-arm64.ipa"
+            new_match = root / "work/out/ios_ci/new/LWSMF-0.2.0-ios-arm64.ipa"
+            newer_other = root / "dist/ios/0.3.0/LWSMF-0.3.0-ios-arm64.ipa"
+            ignored_full = root / "dist/ios/0.2.0/LWSMF-0.2.0-ios-arm64-full.ipa"
+            for p in (old_match, new_match, newer_other, ignored_full):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"ipa")
+
+            os.utime(old_match, (1000, 1000))
+            os.utime(new_match, (2000, 2000))
+            os.utime(newer_other, (3000, 3000))
+
+            found = release_tui.discover_ios_engine_ipas(root, version="0.2.0")
+            self.assertEqual(found, [new_match, old_match, newer_other])
+
+    def test_shared_lossless_media_pak_cache_and_multi_target_plan(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "work/all/SystemFile").mkdir(parents=True)
+            img_buf = io.BytesIO()
+            Image.new("RGBA", (32, 32), (10, 20, 30, 255)).save(img_buf, format="PNG")
+            pack_media.write_pak([("Picture/cg.png", img_buf.getvalue()), ("Lolita.ttf", b"TTF")], root / "work/all/media.pak")
+            (root / "work/all/SystemFile/ui.png").write_bytes(img_buf.getvalue())
+
+            ui = release_tui.UI()
+            with mock.patch.object(ui, "print"):
+                pak1 = release_tui.ensure_shared_lossless_media_pak(root, ui)
+                self.assertIsNotNone(pak1)
+                assert pak1 is not None
+                self.assertTrue(pak1.is_file())
+
+                with mock.patch.object(release_tui, "run_streaming_command") as run_mock:
+                    pak2 = release_tui.ensure_shared_lossless_media_pak(root, ui)
+                self.assertEqual(pak2, pak1)
+                run_mock.assert_not_called()
+
+                (root / "work/all/SystemFile/ui2.png").write_bytes(img_buf.getvalue())
+                with mock.patch.object(release_tui, "run_streaming_command", wraps=release_tui.run_streaming_command) as run_mock2:
+                    pak3 = release_tui.ensure_shared_lossless_media_pak(root, ui)
+                self.assertEqual(pak3, pak1)
+                self.assertEqual(run_mock2.call_count, 1)
+
+    def test_execute_targets_ios_publish_prompt_keep_going_and_sha256sums(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "work/all").mkdir(parents=True)
+            ipa = root / "engine.ipa"
+            ipa.write_bytes(b"ipa")
+            out_ipa = root / "dist/ios/0.2.0/LWSMF-0.2.0-ios-arm64-full.ipa"
+            out_ipa.parent.mkdir(parents=True)
+            out_ipa.write_bytes(b"full-ipa")
+
+            fake_env = {
+                "bash": "bash",
+                "godot": "/fake/godot",
+                "templates_dir": root,
+                "dotnet_win": "/fake/dotnet8",
+                "dotnet_win_vers": ["8.0.1"],
+                "dotnet_android": "/fake/dotnet9",
+                "dotnet_android_vers": ["9.0.1"],
+                "java": "/fake/java",
+                "keytool": "/fake/keytool",
+                "android_sdk": "/fake/sdk",
+                "debug_keystore": True,
+                "iscc": None,
+                "chinese_isl": None,
+                "custom_templates": {"windows": None, "android": None, "ios": None},
+                "publish_dir": root / "_publish",
+                "publish_present": [],
+                "publish_missing": list(release_tui.PUBLISH_FILES),
+                "ios_icon_path": None,
+                "media_pak": {"exists": True, "bytes": 100, "entries": 1, "has_mapchip": False, "error": ""},
+                "game_data_ok": True,
+                "projects_ok": True,
+                "font_path": None,
+                "hd_ready": False,
+                "loose_media_ready": True,
+                "pillow_ok": True,
+                "ios_engine_ipas": [ipa],
+                "github_repo": "org/repo",
+                "github_branch": "master",
+                "github_token_sources": [],
+            }
+            cfg = release_tui.ReleaseConfig(version="0.2.0", media_mode="copy", ios_engine_ipa=str(ipa))
+            ui = release_tui.UI()
+
+            # Single-target iOS missing icon_mobile.jpg triggers placeholder prompt and continues when confirmed.
+            with (
+                mock.patch.object(release_tui, "collect_environment", return_value=fake_env),
+                mock.patch.object(release_tui, "prompt_yes_no", side_effect=[True, True]) as prompt_mock,
+                mock.patch.object(release_tui, "run_streaming_command", return_value=(0, 0.1)) as run_mock,
+                mock.patch.object(ui, "print"),
+            ):
+                rc = release_tui.execute_targets(["ios"], cfg, root, ui, auto_yes=False)
+            self.assertEqual(rc, 0)
+            self.assertEqual(prompt_mock.call_count, 2)
+            self.assertEqual(run_mock.call_count, 1)
+            sums = (out_ipa.parent / "SHA256SUMS.txt").read_text(encoding="utf-8")
+            self.assertIn("LWSMF-0.2.0-ios-arm64-full.ipa", sums)
+
+            # keep_going=True runs second target even when first fails.
+            fake_env_ok = dict(fake_env)
+            fake_env_ok["publish_missing"] = []
+            fake_env_ok["ios_icon_path"] = ipa
+            with (
+                mock.patch.object(release_tui, "collect_environment", return_value=fake_env_ok),
+                mock.patch.object(release_tui, "run_streaming_command", side_effect=[(1, 0.1), (0, 0.1)]) as run_mock2,
+                mock.patch.object(ui, "print"),
+            ):
+                rc_kg = release_tui.execute_targets(["windows", "android"], cfg, root, ui, auto_yes=True, keep_going=True)
+            self.assertEqual(rc_kg, 1)
+            self.assertEqual(run_mock2.call_count, 2)
+
+    def test_run_streaming_command_tee_diagnostics_and_ctrl_c(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ui = release_tui.UI()
+            script = (
+                "import sys; "
+                "print('hello secret_pw_123'); "
+                "print('=== msbuild_log diagnostics (x) ==='); "
+                "print('error CS0001: boom'); "
+                "print('=== end msbuild_log diagnostics ==='); "
+                "print('RUN_GODOT_HEADLESS_FAIL cmd=x rc=1 reason=fail'); "
+                "sys.exit(1)"
+            )
+            printed: list[str] = []
+            with mock.patch.object(ui, "print", side_effect=lambda *a, **kw: printed.append(" ".join(str(x) for x in a))):
+                rc, _ = release_tui.run_streaming_command(
+                    [sys.executable, "-c", script],
+                    {"LWSMF_ANDROID_KS_PASS": "secret_pw_123"},
+                    root,
+                    "diag_step",
+                    ui,
+                )
+            self.assertEqual(rc, 1)
+            logs = list((root / "work/out/release_tui_logs").glob("*_diag_step.log"))
+            self.assertEqual(len(logs), 1)
+            log_text = logs[0].read_text(encoding="utf-8")
+            self.assertNotIn("secret_pw_123", log_text)
+            self.assertIn("hello ***", log_text)
+            joined_ui = "\n".join(printed)
+            self.assertIn("error CS0001: boom", joined_ui)
+            self.assertIn("RUN_GODOT_HEADLESS_FAIL", joined_ui)
+
+            # KeyboardInterrupt waits up to 5s then kills process tree cleanly.
+            fake_proc = mock.Mock()
+            fake_proc.pid = 99999
+            fake_proc.stdout = io.StringIO("line1\n")
+            fake_proc.poll.return_value = None
+            fake_proc.wait.side_effect = subprocess.TimeoutExpired(cmd="x", timeout=5.0)
+            with (
+                mock.patch.object(release_tui.subprocess, "Popen", return_value=fake_proc),
+                mock.patch.object(release_tui, "_kill_process_tree") as kill_mock,
+                mock.patch.object(release_tui.queue.Queue, "get", side_effect=KeyboardInterrupt),
+                mock.patch.object(ui, "print"),
+            ):
+                rc_int, _ = release_tui.run_streaming_command([sys.executable, "-V"], {}, root, "int_step", ui)
+            self.assertEqual(rc_int, 130)
+            kill_mock.assert_called_once_with(fake_proc)
+
+    def test_verify_dist_artifacts_summary_and_hash_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dist = root / "dist"
+            win_zip = dist / "LWSMF-0.1.0-windows-x64.zip"
+            win_zip.parent.mkdir(parents=True)
+            with zipfile.ZipFile(win_zip, "w") as zf:
+                zf.writestr("LWSMF-0.1.0-windows-x64/README.txt", "ok")
+            sha_win = release_tui.sha256_file(win_zip)
+            win_zip.with_name(win_zip.name + ".sha256").write_text(
+                f"{sha_win}  {win_zip.name}\n", encoding="utf-8"
+            )
+
+            ios_dir = dist / "ios/0.1.0"
+            ios_dir.mkdir(parents=True)
+            ios_ipa = ios_dir / "LWSMF-0.1.0-ios-arm64-full.ipa"
+            plist = {
+                "CFBundleIcons": {"CFBundlePrimaryIcon": {"CFBundleIconFiles": ["AppIcon60x60"]}},
+                "CFBundleIcons~ipad": {"CFBundlePrimaryIcon": {"CFBundleIconFiles": ["AppIcon76x76"]}},
+            }
+            with zipfile.ZipFile(ios_ipa, "w") as zf:
+                zf.writestr("Payload/Lwsmf.app/work/all/media.pak", b"WOLFMPK1")
+                zf.writestr("Payload/Lwsmf.app/Info.plist", plistlib.dumps(plist, fmt=plistlib.FMT_BINARY))
+                for fname in (
+                    "AppIcon60x60@2x.png",
+                    "AppIcon60x60@3x.png",
+                    "AppIcon76x76@2x~ipad.png",
+                    "AppIcon1024x1024.png",
+                ):
+                    from PIL import Image
+
+                    buf = io.BytesIO()
+                    dim = 1024 if "1024" in fname else (180 if "3x" in fname else (152 if "ipad" in fname else 120))
+                    Image.new("RGB", (dim, dim), (10, 20, 30)).save(buf, format="PNG")
+                    zf.writestr(f"Payload/Lwsmf.app/{fname}", buf.getvalue())
+            release_tui.write_sha256sums(ios_dir, "*.ipa")
+
+            cfg = release_tui.ReleaseConfig(version="0.1.0")
+            ui = release_tui.UI()
+            with mock.patch.object(ui, "print"):
+                rc = release_tui.verify_dist_artifacts(root, cfg, ui)
+            self.assertEqual(rc, 0)
+            summary = dist / "RELEASE_SUMMARY_0.1.0.txt"
+            self.assertTrue(summary.is_file())
+            self.assertIn("OVERALL=PASS", summary.read_text(encoding="utf-8"))
+
+            # Tampered hash manifest fails verification.
+            win_zip.with_name(win_zip.name + ".sha256").write_text(f"{'0' * 64}  {win_zip.name}\n", encoding="utf-8")
+            with mock.patch.object(ui, "print"):
+                rc_bad = release_tui.verify_dist_artifacts(root, cfg, ui)
+            self.assertEqual(rc_bad, 1)
+
+    def test_ci_forwarding_and_integrity_repair_helpers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ui = release_tui.UI()
+            cfg = release_tui.ReleaseConfig(version="0.5.0", use_custom_templates=False)
+
+            seen_cmds: list[list[str]] = []
+
+            class FakePopen:
+                def __init__(self, cmd: list[str], **_kw: object) -> None:
+                    seen_cmds.append(cmd)
+                    ipa = root / "work/out/ios_ci/0.5.0/LWSMF-0.5.0-ios-arm64.ipa"
+                    ipa.parent.mkdir(parents=True, exist_ok=True)
+                    ipa.write_bytes(b"ipa")
+                    self.stdout = io.StringIO(f"IOS_CI_IPA_OK path={ipa} run_id=123\n")
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return 0
+
+            with (
+                mock.patch.object(release_tui.subprocess, "Popen", side_effect=FakePopen),
+                mock.patch.object(ui, "print"),
+            ):
+                got = release_tui.acquire_ios_ipa_via_ci(root, cfg, ui, mode="trigger")
+            self.assertIsNotNone(got)
+            self.assertIn("--official-template", seen_cmds[0])
+
+            # Integrity repair supports pwsh and retries with -GrantCurrentUser.
+            if os.name == "nt":
+                with (
+                    mock.patch.object(release_tui, "find_powershell_bin", return_value="pwsh.exe"),
+                    mock.patch.object(release_tui, "run_streaming_command", side_effect=[(1, 0.1), (0, 0.1)]) as run_ps,
+                    mock.patch.object(ui, "print"),
+                ):
+                    rc_rep = release_tui.run_integrity_repair(root, ui, target_dir=root / "dist", interactive=False)
+                self.assertEqual(rc_rep, 0)
+                self.assertEqual(run_ps.call_count, 2)
+                self.assertIn("-GrantCurrentUser", run_ps.call_args_list[1].args[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
