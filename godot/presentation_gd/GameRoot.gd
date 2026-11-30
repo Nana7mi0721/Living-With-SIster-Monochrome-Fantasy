@@ -668,10 +668,7 @@ func advance_frame() -> void:
 			elif event_battle_hold_eligible:
 				_modal_release_guard = false
 				router.emit_confirm_hold_pulse()
-		var pointer_hold_eligible := not faulted and not _modal_window_open() \
-			and not choice.is_open and not message.is_open() and not _save_load_ui_active() \
-			and phase != "title" and not event_battle_hold_eligible \
-			and not is_battle_touch_hover_only(router.hover_position)
+		var pointer_hold_eligible := _is_pointer_hold_eligible(event_battle_hold_eligible)
 		router.step_touch_pointer_hold(pointer_hold_eligible)
 	# Pointer starts at (-1,-1) before any mouse event so slots cannot hover at (0,0).
 	var pointer := router.hover_position if router.mouse_seen else Vector2(-1, -1)
@@ -1099,6 +1096,16 @@ func _battle_action_buttons_visible() -> bool:
 		if stage.is_picture_visible(slot):
 			return true
 	return false
+
+
+func _is_pointer_hold_eligible(event_battle_hold_eligible: bool = false) -> bool:
+	if faulted or _modal_window_open() or _save_load_ui_active() or phase == "title" or event_battle_hold_eligible:
+		return false
+	if (choice != null and choice.is_open) or (message != null and message.is_open()):
+		return false
+	if router != null and is_battle_touch_hover_only(router.hover_position):
+		return false
+	return true
 
 
 func _is_event_battle_confirm_hold_eligible() -> bool:

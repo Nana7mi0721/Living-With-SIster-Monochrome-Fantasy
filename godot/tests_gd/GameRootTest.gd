@@ -2874,7 +2874,14 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	root.overlays._ios_picker = null
 
 	# 6. Battle mode POINTER_HOLD gate blocks non-button hover areas and allows active skill slots.
-	root.phase = "bedroom"
+	root.session.SetScriptedInput(true)
+	var boot_guard := 0
+	while (root.phase != "bedroom" or not root.session.GetForegroundStackSignature().is_empty()) and boot_guard < 1200:
+		root.advance_frame()
+		boot_guard += 1
+	root.session.SetScriptedInput(false)
+	if root.phase != "bedroom":
+		failures.append("deep review setup failed to reach bedroom phase (got %s)" % root.phase)
 	root.faulted = false
 	root._app_paused = false
 	root.choice.close()
@@ -2894,6 +2901,8 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	touch_blank.position = blank_pos
 	touch_blank.pressed = true
 	root.router.handle_event(touch_blank)
+	if root._is_pointer_hold_eligible(root._is_event_battle_confirm_hold_eligible()):
+		failures.append("_is_pointer_hold_eligible must return false on non-button battle hover area")
 	for _f in range(InputRouter.TOUCH_POINTER_HOLD_DELAY_FRAMES + 2):
 		root.advance_frame()
 	if root.router.is_touch_pointer_held():
@@ -2905,13 +2914,18 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	root.router.handle_event(touch_blank_up)
 	root.router.clear_frame_latches()
 
+	root.phase = "bedroom"
+	root.choice.close()
+	root.message.close()
+	root.vm.SetVar(340, 1)
 	var touch_btn := InputEventScreenTouch.new()
 	touch_btn.index = 0
 	touch_btn.position = btn_center
 	touch_btn.pressed = true
 	root.router.handle_event(touch_btn)
-	for _f in range(InputRouter.TOUCH_POINTER_HOLD_DELAY_FRAMES + 1):
-		root.advance_frame()
+	root.stage.draw_picture(3200, 0, "", "", [0, 138, 68, 1, 255, 380, 320, 100, 0, 0, 0, 0, 100, 100, 100], 1, 3)
+	for _f in range(InputRouter.TOUCH_POINTER_HOLD_DELAY_FRAMES):
+		root.router.step_touch_pointer_hold(root._is_pointer_hold_eligible(root._is_event_battle_confirm_hold_eligible()))
 	if not root.router.is_touch_pointer_held():
 		failures.append("battle touch hold directly on active skill slot 3200 must engage POINTER_HOLD")
 	var touch_btn_up := InputEventScreenTouch.new()
@@ -2923,11 +2937,16 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	root.router.clear_frame_latches()
 
 	# 7. Simultaneous 3200 (unmet) + 3202 (met) reveal still nudges hover to 3202.
+	for s in range(3200, 3207):
+		root.stage.draw_picture(s, 2, "", "", [0], 0, 0)
 	root.vm.SetVar(350, 0)
+	root.vm.SetVar(495, 0)
+	root.vm.SetVar(598, 0)
 	root.vm.SetVar(345, 0)
 	root.vm.SetVar(346, 1)
 	root._battle_skill1_prev_visible = {3200: false, 3202: false}
 	root.router.hover_position = Vector2(50, 50)
+	root.stage.draw_picture(3200, 0, "", "", [0, 138, 68, 1, 255, 380, 320, 100, 0, 0, 0, 0, 100, 100, 100], 1, 3)
 	root.stage.draw_picture(3202, 0, "", "", [0, 138, 68, 1, 255, 210, 290, 100, 0, 0, 0, 0, 100, 100, 100], 1, 3)
 	root._step_battle_skill1_meter_hover_nudge()
 	if not root.router.hover_position.is_equal_approx(root.stage.picture_rect(3202).get_center()):
