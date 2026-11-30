@@ -112,18 +112,28 @@ def _prepare_isolated_config(
             android_settings[key] = val
 
     host_godot_data: Path | None = None
-    if os.name == "nt":
+    if sys.platform == "darwin":
+        real_home = Path(base_env.get("HOME", "").strip() or str(Path.home()))
+        host_godot_data = real_home / "Library/Application Support/Godot"
+        darwin_home = temp_root / "mac_home"
+        godot_cfg_dir = darwin_home / "Library/Application Support/Godot"
+        target_data_dir = godot_cfg_dir
+        env.setdefault("NUGET_PACKAGES", str(real_home / ".nuget/packages"))
+        env.setdefault("DOTNET_CLI_HOME", str(real_home))
+        env["HOME"] = str(darwin_home)
+    elif os.name == "nt":
         host_appdata = base_env.get("APPDATA", "").strip() or str(Path.home() / "AppData/Roaming")
         host_godot_data = Path(host_appdata) / "Godot"
         godot_cfg_dir = app_dir / "Godot"
+        target_data_dir = godot_cfg_dir
     else:
         host_xdg = base_env.get("XDG_DATA_HOME", "").strip() or str(Path.home() / ".local/share")
         host_godot_data = Path(host_xdg) / "godot"
         godot_cfg_dir = xdg_cfg / "godot"
+        target_data_dir = xdg_data / "godot"
     godot_cfg_dir.mkdir(parents=True, exist_ok=True)
 
     if preserve_templates and host_godot_data is not None and host_godot_data.is_dir():
-        target_data_dir = (app_dir / "Godot") if os.name == "nt" else (xdg_data / "godot")
         for sub in ("export_templates", "keystores"):
             _link_or_copy_dir(host_godot_data / sub, target_data_dir / sub)
 

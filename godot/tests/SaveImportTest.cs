@@ -1376,6 +1376,21 @@ public partial class SaveImportTest : Node
                 }
             }
 
+            // System saves (both System.sav and System.json) must be rejected when targeted at a gameplay slot.
+            string systemSavProbe = Path.Combine(tempDir, "System.sav");
+            string systemJsonProbe = Path.Combine(tempDir, "System.json");
+            File.WriteAllBytes(systemJsonProbe, SaveCodec.ToBytes(new SaveState { MapId = 0, MapFile = "" }));
+            if (controller.ImportSaveFileToSlot(systemSavProbe, 1) || string.IsNullOrEmpty(controller.LastError))
+            {
+                GD.PrintErr("WOLF_MV_FAILED: ImportSaveFileToSlot must reject System.sav");
+                return false;
+            }
+            if (controller.ImportSaveFileToSlot(systemJsonProbe, 1) || string.IsNullOrEmpty(controller.LastError))
+            {
+                GD.PrintErr("WOLF_MV_FAILED: ImportSaveFileToSlot must reject System.json");
+                return false;
+            }
+
             string dlsiteSlotFile = Path.Combine(tempDir, "SaveData02_142.sav");
             File.WriteAllBytes(dlsiteSlotFile, LegacySaveExporter.ExportSaveState(steamBigBitmap, null, "", LegacySaveExporter.DlsiteFileVersion));
             if (controller.ImportSaveFileToSlot(dlsiteSlotFile, 0) || controller.ImportSaveFileToSlot(dlsiteSlotFile, 100))
@@ -1498,13 +1513,18 @@ public partial class SaveImportTest : Node
                 return false;
             }
         }
-        foreach (string badB64 in new[] { "", "!!!not-base64!!!", "QAA", "AAAA", "BYUwNm" })
+        foreach (string badB64 in new[] { "", "!!!not-base64!!!", "QAA", "AAAA", "BYUwNm", "ILbbMQ==" })
         {
             if (LzStringCodec.DecompressFromBase64(badB64) != null)
             {
                 GD.PrintErr($"HBOX_FAILED: H1 corrupted/truncated Base64 '{badB64}' was not rejected");
                 return false;
             }
+        }
+        if (LzStringCodec.DecompressFromBase64(new string('A', SaveCodec.MaxSaveBytes * 2 + 4)) != null)
+        {
+            GD.PrintErr("HBOX_FAILED: H1 oversized Base64 payload was not rejected");
+            return false;
         }
 
         // H4/H9: Verify unmapped 519..631 slots and alias bijection (no duplicate HBOX targets, 565 -> 1566).
@@ -1787,6 +1807,104 @@ public partial class SaveImportTest : Node
                 }
             }
 
+            // Verify System.json retains both HBOX RPG Common metadata and synced slot markers.
+            SaveState? sysAfterBundle = SaveCodec.Read(Path.Combine(saveDir, "System.json"));
+            if (sysAfterBundle == null
+                || sysAfterBundle.SourceFormat != SaveFormatIds.HboxRmmv
+                || string.IsNullOrEmpty(sysAfterBundle.OpaquePayloadBase64)
+                || sysAfterBundle.Vars.Count <= 546
+                || sysAfterBundle.Vars[0] != 1
+                || sysAfterBundle.Vars[546] != 1)
+            {
+                GD.PrintErr("HBOX_FAILED: H6 System.json missing HBOX metadata or synced slot markers after bundle import");
+                return false;
+            }
+
+            // Atomic failure: corrupt slot 2 or corrupt RPG Common must fail without writing slot 1 or System.json.
+            string atomicDir = Path.Combine(tempDir, "atomic_saves");
+            Directory.CreateDirectory(atomicDir);
+            var atomicCtrl = new GameSessionController();
+            AddChild(atomicCtrl);
+            try
+            {
+                atomicCtrl.Setup(controllerVm, controllerUi, Path.Combine(atomicDir, "save_01.json"));
+                string badSlot2Bundle = Path.Combine(tempDir, "bad_slot2_bundle.json");
+                var badSlot2Obj = new Dictionary<string, string>
+                {
+                    ["RPG File1"] = hboxCompressed,
+                    ["RPG File2"] = "ILbbMQ==",
+                    ["RPG Common"] = commonCompressed
+                };
+                File.WriteAllText(badSlot2Bundle, JsonSerializer.Serialize(badSlot2Obj, LwsmfJsonContext.SaveIndented.DictionaryStringString));
+                if (atomicCtrl.ImportHboxBundleToSaveDir(badSlot2Bundle) != -1
+                    || string.IsNullOrEmpty(atomicCtrl.LastError)
+                    || File.Exists(Path.Combine(atomicDir, "save_01.json"))
+                    || File.Exists(Path.Combine(atomicDir, "save_02.json"))
+                    || File.Exists(Path.Combine(atomicDir, "System.json")))
+                {
+                    GD.PrintErr("HBOX_FAILED: ImportHboxBundleToSaveDir wrote partial files when slot 2 was corrupt");
+                    return false;
+                }
+
+                string badCommonBundle = Path.Combine(tempDir, "bad_common_bundle.json");
+                var badCommonObj = new Dictionary<string, string>
+                {
+                    ["RPG File1"] = hboxCompressed,
+                    ["RPG Common"] = "ILbbMQ=="
+                };
+                File.WriteAllText(badCommonBundle, JsonSerializer.Serialize(badCommonObj, LwsmfJsonContext.SaveIndented.DictionaryStringString));
+                if (atomicCtrl.ImportHboxBundleToSaveDir(badCommonBundle) != -1
+                    || string.IsNullOrEmpty(atomicCtrl.LastError)
+                    || File.Exists(Path.Combine(atomicDir, "save_01.json"))
+                    || File.Exists(Path.Combine(atomicDir, "System.json")))
+                {
+                    GD.PrintErr("HBOX_FAILED: ImportHboxBundleToSaveDir wrote partial files when RPG Common was corrupt");
+                    return false;
+                }
+
+                // Verify ExportAllToHboxDir common.rpgsave matches hbox_localstorage.json["RPG Common"] including slot commonOverrides.
+                var slotStateOverride = SaveCodec.Read(Path.Combine(saveDir, "save_01.json"))!;
+                string slotTplJson = Encoding.UTF8.GetString(Convert.FromBase64String(slotStateOverride.OpaquePayloadBase64!));
+                var rootNode = System.Text.Json.Nodes.JsonNode.Parse(slotTplJson)!.AsObject();
+                var dataNode = rootNode["variables"]!["_data"]!["@a"]!.AsArray();
+                dataNode[1450] = 77;
+                string patchedTpl = rootNode.ToJsonString();
+                slotStateOverride.OpaquePayloadBase64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(patchedTpl));
+                SaveCodec.Write(Path.Combine(atomicDir, "save_01.json"), slotStateOverride);
+
+                string overrideOutDir = Path.Combine(tempDir, "hbox_override_out");
+                int overrideCount = atomicCtrl.ExportAllToFormatDir(SaveFormatIds.HboxRmmv, overrideOutDir, false);
+                if (overrideCount < 4)
+                {
+                    GD.PrintErr($"HBOX_FAILED: ExportAllToFormatDir with slot commonOverrides failed: {atomicCtrl.LastError}");
+                    return false;
+                }
+                string exportedCommonFile = File.ReadAllText(Path.Combine(overrideOutDir, "common.rpgsave"));
+                string bundleTextOut = File.ReadAllText(Path.Combine(overrideOutDir, "hbox_localstorage.json"));
+                using (JsonDocument outBundleDoc = JsonDocument.Parse(bundleTextOut))
+                {
+                    string? bundleCommon = outBundleDoc.RootElement.GetProperty("RPG Common").GetString();
+                    if (exportedCommonFile != bundleCommon)
+                    {
+                        GD.PrintErr("HBOX_FAILED: exported common.rpgsave does not match hbox_localstorage.json[\"RPG Common\"]");
+                        return false;
+                    }
+                }
+                string? decExportedCommon = LzStringCodec.DecompressFromBase64(exportedCommonFile);
+                if (string.IsNullOrEmpty(decExportedCommon)
+                    || !HboxVariableMap.TryParseCommonVariables(decExportedCommon, out Dictionary<int, int> expCommonVars, out _)
+                    || !expCommonVars.TryGetValue(1450, out int v1450)
+                    || v1450 != 77)
+                {
+                    GD.PrintErr("HBOX_FAILED: exported common.rpgsave did not include slot commonOverrides (1450=77)");
+                    return false;
+                }
+            }
+            finally
+            {
+                atomicCtrl.QueueFree();
+            }
+
             string hboxExportDir = Path.Combine(tempDir, "hbox_out");
             int hboxOutCount = controller.ExportAllToFormatDir(SaveFormatIds.HboxRmmv, hboxExportDir, false);
             if (hboxOutCount < 4
@@ -1797,6 +1915,15 @@ public partial class SaveImportTest : Node
             {
                 GD.PrintErr($"HBOX_FAILED: ExportAllToFormatDir(hbox.rmmv) failed count={hboxOutCount} err={controller.LastError}");
                 return false;
+            }
+            string rawCommonRpgsave = File.ReadAllText(Path.Combine(hboxExportDir, "common.rpgsave"));
+            using (JsonDocument bOut = JsonDocument.Parse(File.ReadAllText(Path.Combine(hboxExportDir, "hbox_localstorage.json"))))
+            {
+                if (rawCommonRpgsave != bOut.RootElement.GetProperty("RPG Common").GetString())
+                {
+                    GD.PrintErr("HBOX_FAILED: common.rpgsave and hbox_localstorage.json[\"RPG Common\"] diverged");
+                    return false;
+                }
             }
 
             // Verify exported common.rpgsave imports cleanly via ImportSystemSaveFile.

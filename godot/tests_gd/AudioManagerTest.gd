@@ -169,11 +169,18 @@ func _ready() -> void:
 		"SE voices should share cached non-looping AudioStream without per-play deep duplicate")
 	mixer.pause_for_background()
 	_expect(mixer.is_background_paused(), "pause_for_background marks background pause active")
-	_expect(not mixer.player_for(AudioManager.CHANNEL_BGM).playing, "pause_for_background stops active BGM playback")
+	var bgm_paused_player := mixer.player_for(AudioManager.CHANNEL_BGM)
+	_expect(bgm_paused_player.stream_paused or not bgm_paused_player.playing,
+		"pause_for_background pauses active BGM playback")
+	_expect(not mixer.play(AudioManager.CHANNEL_SE, "Sound/stub.wav", 100, 0, 100, 0),
+		"play rejects SE while background paused")
+	_expect(not mixer.play(AudioManager.CHANNEL_BGM, "Sound/stub.wav", 100, 0, 100, 0),
+		"play rejects BGM while background paused")
 	if AudioServer.get_bus_count() > 0:
 		_expect(AudioServer.is_bus_mute(0), "pause_for_background mutes master bus")
 	mixer.resume_from_background()
 	_expect(not mixer.is_background_paused(), "resume_from_background clears background pause")
+	_expect(not bgm_paused_player.stream_paused, "resume_from_background clears stream_paused")
 	if AudioServer.get_bus_count() > 0:
 		_expect(not AudioServer.is_bus_mute(0), "resume_from_background unmutes master bus")
 

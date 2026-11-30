@@ -8,6 +8,7 @@
 
 | 文档 | 审查日期 | 范围与主题 | 关键结论与状态 |
 | :--- | :---: | :--- | :--- |
+| [review_c571da01_and_ios_ux_fix_plan_2026_11_30.md](review_c571da01_and_ios_ux_fix_plan_2026_11_30.md) | 2026-11-30 | **`c571da01` 审阅收口与三项移动端/iOS 新需求整改** | 收口 FIX-1..3 与 REV-1..4（iOS 后台停绘/`TrimManagedMemory`、原生 `UIDocumentPickerViewController` 静态库桥接、选项页触控滑动取反、Win/Android 冷导入与 HBOX 事务/编解码加固，见 D-109） |
 | [ios_ci_cold_import_and_github_retry_fix_2026_11_29.md](ios_ci_cold_import_and_github_retry_fix_2026_11_29.md) | 2026-11-29 | **iOS CI 冷导入与 GitHub 拉取重试修复** | 定位 `VmController` 冷导入失败源于干净 CI 缺少 Debug 程序集，补齐 Release+Debug 双构建；GitHub `IncompleteRead`/超时/5xx 增加有限重试与下载长度校验 |
 | [review_dfc5e89c_conflict_free_fix_plan_2026_11_28.md](review_dfc5e89c_conflict_free_fix_plan_2026_11_28.md) | 2026-11-28 | **Commit `dfc5e89c` 增量 Review 与无冲突修复方案** | 逐条核实并无冲突收口 7 P1 / 10 P2 / 5 P3（启动遮罩输入/帧阻塞、存档 ZIP 大小写规范化、旧档 `mds1Count` OOM 守卫、`Sys24` 损坏档回退、`WindowIcons` 句柄安全、CI Pillow/venv、密钥脱敏、`ChoiceWindow` 底部防撞与描边、`_slots_in_span`、热键迁移、`MapEventSelfVars` 回写等），补齐三端单测并通过门禁校验 |
 | [asset_animation_audit_2026_11_27.md](asset_animation_audit_2026_11_27.md) | 2026-11-27 | **原版素材出现／消失动画审计与 `150 Picture` 语义修复** | 从零售字节码、官方手册、`Game.exe` 反汇编与解析器确认 `Show/Move/Erase/Delay Reset`、`Process Time`、`Delay`、`Angle` 语义；修复按 picture ID 的延迟队列、范围取消、占用槽 Show 与旋转，`PICTURE_STATE_TEST_OK checks=236`，并记录 CE270 消息路径等残余（见 D-102/D-104） |

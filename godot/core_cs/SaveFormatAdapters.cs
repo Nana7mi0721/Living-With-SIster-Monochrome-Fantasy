@@ -1260,6 +1260,18 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
     public static string EncodeCommonPayload(SaveState? systemState, IReadOnlyDictionary<int, int>? overrides = null) =>
         LzStringCodec.CompressToBase64(BuildCommonJson(systemState, overrides));
 
+    /// <summary>Collect shared <c>RPG Common</c> variable overrides (1425..1463) across slots 1..20.</summary>
+    internal static Dictionary<int, int> CollectCommonOverrides(IReadOnlyDictionary<int, SaveState> slots)
+    {
+        var commonOverrides = new Dictionary<int, int>();
+        foreach (KeyValuePair<int, SaveState> pair in slots)
+        {
+            if (pair.Key is < 1 or > 20 || pair.Value == null) continue;
+            ExtractCommonVarsFromSlotTemplate(pair.Value, commonOverrides);
+        }
+        return commonOverrides;
+    }
+
     /// <summary>Build a multi-slot <c>hbox_localstorage.json</c> bundle string containing RPG FileN, RPG Global, and RPG Common.</summary>
     public static string BuildLocalStorageBundleJson(
         IReadOnlyDictionary<int, SaveState> slots,
@@ -1268,15 +1280,14 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
     {
         var bundle = new Dictionary<string, string>(slots.Count + 2);
         exportedSlotCount = 0;
-        var commonOverrides = new Dictionary<int, int>();
         foreach (KeyValuePair<int, SaveState> pair in slots)
         {
             if (pair.Key is < 1 or > 20 || pair.Value == null) continue;
             string slotJson = BuildSlotJson(pair.Value);
             bundle[$"RPG File{pair.Key}"] = LzStringCodec.CompressToBase64(slotJson);
             exportedSlotCount++;
-            ExtractCommonVarsFromSlotTemplate(pair.Value, commonOverrides);
         }
+        Dictionary<int, int> commonOverrides = CollectCommonOverrides(slots);
         bundle["RPG Global"] = EncodeGlobalPayload(slots);
         bundle["RPG Common"] = EncodeCommonPayload(systemState, commonOverrides);
         return JsonSerializer.Serialize(bundle, LwsmfJsonContext.SaveIndented.DictionaryStringString);

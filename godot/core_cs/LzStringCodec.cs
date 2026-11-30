@@ -35,6 +35,7 @@ public static class LzStringCodec
     public static string? DecompressFromBase64(string? base64, int maxOutputChars = DefaultMaxOutputChars)
     {
         if (string.IsNullOrEmpty(base64) || maxOutputChars <= 0) return null;
+        if (base64.Length > SaveCodec.MaxSaveBytes * 2L) return null;
 
         // Strip ASCII whitespace while strictly rejecting any non-Base64 character.
         var cleanChars = new char[base64.Length];
@@ -190,6 +191,7 @@ public static class LzStringCodec
     {
         if (units.Length == 0) return null;
 
+        const int MaxDictionaryEntries = 512 * 1024;
         var dictionary = new List<string?>(256) { null, null, null };
         int enlargeIn = 4;
         int numBits = 3;
@@ -197,6 +199,7 @@ public static class LzStringCodec
         int position = 32768;
         int index = 1;
         int current = units[0];
+        bool overread = false;
 
         int ReadBits(int count)
         {
@@ -204,14 +207,18 @@ public static class LzStringCodec
             int power = 1;
             for (int i = 0; i < count; i++)
             {
-                int bit = (current & position) != 0 ? 1 : 0;
-                position >>= 1;
                 if (position == 0)
                 {
+                    if (index >= units.Length)
+                    {
+                        overread = true;
+                        return 0;
+                    }
+                    current = units[index++];
                     position = 32768;
-                    current = index < units.Length ? units[index] : 0;
-                    index++;
                 }
+                int bit = (current & position) != 0 ? 1 : 0;
+                position >>= 1;
                 value |= bit * power;
                 power <<= 1;
             }
@@ -219,14 +226,19 @@ public static class LzStringCodec
         }
 
         int code = ReadBits(2);
+        if (overread) return null;
         string entry;
         if (code == 0)
         {
-            entry = ((char)ReadBits(8)).ToString();
+            int ch = ReadBits(8);
+            if (overread) return null;
+            entry = ((char)ch).ToString();
         }
         else if (code == 1)
         {
-            entry = ((char)ReadBits(16)).ToString();
+            int ch = ReadBits(16);
+            if (overread) return null;
+            entry = ((char)ch).ToString();
         }
         else if (code == 2)
         {
@@ -243,18 +255,23 @@ public static class LzStringCodec
 
         while (true)
         {
-            if (index > units.Length || numBits > 30) return null;
+            if (numBits > 30) return null;
             code = ReadBits(numBits);
+            if (overread) return null;
             if (code == 0)
             {
-                entry = ((char)ReadBits(8)).ToString();
+                int ch = ReadBits(8);
+                if (overread || dictionary.Count >= MaxDictionaryEntries) return null;
+                entry = ((char)ch).ToString();
                 dictionary.Add(entry);
                 code = dictionary.Count - 1;
                 enlargeIn--;
             }
             else if (code == 1)
             {
-                entry = ((char)ReadBits(16)).ToString();
+                int ch = ReadBits(16);
+                if (overread || dictionary.Count >= MaxDictionaryEntries) return null;
+                entry = ((char)ch).ToString();
                 dictionary.Add(entry);
                 code = dictionary.Count - 1;
                 enlargeIn--;
@@ -283,8 +300,9 @@ public static class LzStringCodec
                 return null;
             }
 
-            if (result.Length + entry.Length > maxOutputChars) return null;
+            if (entry.Length > maxOutputChars - result.Length) return null;
             result.Append(entry);
+            if (dictionary.Count >= MaxDictionaryEntries) return null;
             dictionary.Add(w + entry[0]);
             enlargeIn--;
             w = entry;

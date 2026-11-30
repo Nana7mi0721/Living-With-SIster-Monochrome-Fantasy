@@ -1236,7 +1236,7 @@ class MobileToolsTest(unittest.TestCase):
         self.assertEqual(presets["iOS"]["icons/icon_1024x1024"], "res://assets/boot/generated/ios_icon_1024.png")
         self.assertNotIn("CFBundleDisplayName", presets["iOS"]["application/additional_plist_content"])
         self.assertNotIn("CFBundleName", presets["iOS"]["application/additional_plist_content"])
-        self.assertEqual(presets["iOS"]["entitlements/increased_memory_limit"], "true")
+        self.assertEqual(presets["iOS"]["entitlements/increased_memory_limit"], "false")
         self.assertEqual(presets["iOS"]["storyboard/use_launch_screen_storyboard"], "true")
         self.assertEqual(presets["iOS"]["storyboard/image_scale_mode"], "1")
         self.assertEqual(presets["iOS"]["storyboard/custom_image@2x"], "res://assets/boot/splash_static.png")
@@ -2141,6 +2141,29 @@ class MobileToolsTest(unittest.TestCase):
         )
         self.assertIn("SCRIPT ERROR:|Parse Error:", ios_script)
         self.assertNotIn("--mode import \\\n  --timeout 60 \\\n  --quiet || true", ios_script)
+        self.assertIn("LwsmfIosFilePicker.mm", ios_script)
+        self.assertIn("liblwsmf_ios_picker.a", ios_script)
+        self.assertIn("-force_load", ios_script)
+        self.assertIn("project.pbxproj", ios_script)
+
+        rel_script = (REPO_ROOT / "tools/package_release.sh").read_text(encoding="utf-8")
+        self.assertIn('build "$ROOT/godot/Lwsmf.csproj" -c Release', rel_script)
+        self.assertIn('build "$ROOT/godot/Lwsmf.csproj" -c Debug', rel_script)
+        self.assertLess(
+            rel_script.index('build "$ROOT/godot/Lwsmf.csproj" -c Debug'),
+            rel_script.index("--mode import"),
+        )
+        self.assertNotIn("WARN: Godot import prewarm", rel_script)
+        self.assertNotIn("--quiet || true", rel_script)
+
+        and_script = (REPO_ROOT / "tools/package_android.sh").read_text(encoding="utf-8")
+        self.assertIn('build "$(to_win_path "$ROOT/godot/Lwsmf.csproj")" -c Debug', and_script)
+        self.assertLess(
+            and_script.index('build "$(to_win_path "$ROOT/godot/Lwsmf.csproj")" -c Debug'),
+            and_script.index("--mode import"),
+        )
+        self.assertNotIn("--quiet || true", and_script)
+        self.assertIn("SCRIPT ERROR:|Parse Error:", and_script)
 
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -2155,6 +2178,26 @@ class MobileToolsTest(unittest.TestCase):
             settings_text = (cfg_dir / "editor_settings-4.7.tres").read_text(encoding="utf-8")
             self.assertIn("network/connection/network_mode = 0", settings_text)
             self.assertIn("export/android/shutdown_adb_on_exit = false", settings_text)
+
+            real_mac_home = t / "real_mac_home"
+            (real_mac_home / "Library/Application Support/Godot/export_templates/4.7.2.stable.mono").mkdir(parents=True)
+            (real_mac_home / "Library/Application Support/Godot/export_templates/4.7.2.stable.mono/version.txt").write_text(
+                "4.7.2.stable.mono\n", encoding="utf-8"
+            )
+            mac_base_env = {k: v for k, v in os.environ.items() if k not in ("NUGET_PACKAGES", "DOTNET_CLI_HOME")}
+            mac_base_env["HOME"] = str(real_mac_home)
+            with mock.patch.object(sys, "platform", "darwin"):
+                mac_isolated = run_godot_headless._prepare_isolated_config(
+                    t / "iso_mac",
+                    mac_base_env,
+                    preserve_templates=True,
+                )
+            self.assertEqual(Path(mac_isolated["HOME"]).resolve(), (t / "iso_mac/mac_home").resolve())
+            self.assertEqual(Path(mac_isolated["NUGET_PACKAGES"]).resolve(), (real_mac_home / ".nuget/packages").resolve())
+            self.assertEqual(Path(mac_isolated["DOTNET_CLI_HOME"]).resolve(), real_mac_home.resolve())
+            mac_godot_dir = t / "iso_mac/mac_home/Library/Application Support/Godot"
+            self.assertTrue((mac_godot_dir / "editor_settings-4.7.tres").is_file())
+            self.assertTrue((mac_godot_dir / "export_templates/4.7.2.stable.mono/version.txt").is_file())
 
             out_bin = t / "Lwsmf.exe"
             # Teardown hang after export output exists and shutdown_adb_on_exit prints recovers cleanly.

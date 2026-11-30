@@ -233,8 +233,8 @@ func _ready() -> void:
 		failures.append("desktop MemoryPolicy must use 512 MiB, ratio 1.0, hd_enabled=true")
 	if android_policy.budget_bytes != AssetDB.ANDROID_BUDGET_BYTES or not is_equal_approx(android_policy.background_trim_ratio, 0.25) or android_policy.hd_enabled:
 		failures.append("Android MemoryPolicy must use 128 MiB, ratio 0.25, hd_enabled=false")
-	if ios_policy.budget_bytes != AssetDB.IOS_BUDGET_BYTES or not is_equal_approx(ios_policy.background_trim_ratio, 0.25) or ios_policy.hd_enabled:
-		failures.append("iOS MemoryPolicy must use 64 MiB, ratio 0.25, hd_enabled=false")
+	if ios_policy.budget_bytes != AssetDB.IOS_BUDGET_BYTES or not is_equal_approx(ios_policy.background_trim_ratio, 0.0) or ios_policy.hd_enabled:
+		failures.append("iOS MemoryPolicy must use 64 MiB, ratio 0.0, hd_enabled=false")
 
 	var desktop_db := AssetDB.new(base, AssetDB.MemoryPolicy.new("desktop", 16384, 1.0, true))
 	for i in 4:
@@ -259,11 +259,17 @@ func _ready() -> void:
 	if android_db.on_app_paused() != 0 or android_db.background_trims != 1:
 		failures.append("mobile on_app_paused at/below target must not increment background_trims again")
 
-	var ios_db := AssetDB.new(base, AssetDB.MemoryPolicy.new("ios", 16384, 0.25, false))
+	var ios_db := AssetDB.new(base, AssetDB.MemoryPolicy.new("ios", 16384, 0.0, false))
+	var ios_live_tex: Texture2D = null
 	for i in 4:
-		ios_db.texture("probe_%d.png" % i)
-	if ios_db.on_app_paused() != 3 or ios_db.used_bytes > 4096 or ios_db.background_trims != 1:
-		failures.append("iOS on_app_paused must trim cache to <=25%% budget and increment background_trims")
+		var t := ios_db.texture("probe_%d.png" % i)
+		if i == 0:
+			ios_live_tex = t
+	var ios_evicted := ios_db.on_app_paused()
+	if ios_evicted != 4 or ios_db.used_bytes != 0 or ios_db.background_trims != 1:
+		failures.append("iOS on_app_paused must trim cache to 0 bytes and increment background_trims (evicted=%d used=%d trims=%d)" % [ios_evicted, ios_db.used_bytes, ios_db.background_trims])
+	if ios_live_tex == null or not is_instance_valid(ios_live_tex) or ios_live_tex.get_width() != 32:
+		failures.append("iOS on_app_paused must keep externally referenced Texture2D valid via RefCounted")
 
 	var live_rect := TextureRect.new()
 	live_rect.texture = live_tex

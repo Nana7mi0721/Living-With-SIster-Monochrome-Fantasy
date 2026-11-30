@@ -536,7 +536,7 @@ public static class SaveCodec
         if (base64.Length == 0) return true;
         // Quick upper-bound check allowing whitespace before allocating.
         long maxEncodedEstimate = ((long)(maxDecodedBytes + 2) / 3) * 4 + 64;
-        if (base64.Length > maxEncodedEstimate && base64.Length > MaxSaveBytes * 2L) return false;
+        if (base64.Length > maxEncodedEstimate || base64.Length > MaxSaveBytes * 2L) return false;
         int bufLen = Math.Min(maxDecodedBytes, (int)Math.Min(int.MaxValue, ((long)base64.Length + 3) / 4 * 3));
         byte[] buffer = bufLen > 0 ? new byte[bufLen] : Array.Empty<byte>();
         if (!Convert.TryFromBase64String(base64, buffer, out int written) || written > maxDecodedBytes)

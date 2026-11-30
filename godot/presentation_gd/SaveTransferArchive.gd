@@ -1115,6 +1115,7 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 	var imported := 0
 	var issues: Array[String] = _to_string_array(check.get("issues", []))
 	var fail_error := ""
+	var matched_session: Object = session_ctrl if _session_matches_save_dir(session_ctrl, save_dir) else null
 
 	for entry_name in ordered_entries:
 		var data := reader.read_file(entry_name)
@@ -1127,8 +1128,7 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 				issues.append("跳过无效缩略图：%s" % leaf)
 				continue
 			var thumb_name := "save%d.jpg" % thumb_slot
-			var staged_thumb := stage_dir.path_join(thumb_name)
-			if not write_bytes_atomic(staged_thumb, data) or not write_bytes_atomic(save_dir.path_join(thumb_name), data):
+			if not write_bytes_atomic(save_dir.path_join(thumb_name), data):
 				fail_error = "写入缩略图失败：%s" % thumb_name
 				break
 			imported += 1
@@ -1142,12 +1142,12 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 			if not write_bytes_atomic(tmp_bundle, data):
 				fail_error = "暂存 HBOX 存档包失败：%s" % leaf
 				break
-			if session_ctrl == null or not session_ctrl.has_method("ImportHboxBundleToSaveDir"):
+			if matched_session == null or not matched_session.has_method("ImportHboxBundleToSaveDir"):
 				fail_error = "当前会话不支持 HBOX 存档包导入"
 				break
-			var b_cnt := int(session_ctrl.call("ImportHboxBundleToSaveDir", tmp_bundle))
+			var b_cnt := int(matched_session.call("ImportHboxBundleToSaveDir", tmp_bundle))
 			if b_cnt < 0:
-				var b_err := str(session_ctrl.get("LastError"))
+				var b_err := str(matched_session.get("LastError"))
 				fail_error = "导入 HBOX 存档包失败：%s" % (b_err if not b_err.is_empty() else leaf)
 				break
 			imported += b_cnt
@@ -1164,13 +1164,13 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 				var sys_target := retail_system_target_name(leaf_lower)
 				if sys_target.is_empty():
 					sys_target = "System.json"
-				res = _import_system_file_via_session(tmp_file, leaf_lower, sys_target, session_ctrl)
+				res = _import_system_file_via_session(tmp_file, leaf_lower, sys_target, matched_session)
 			else:
 				var slot_num := slot_from_entry_name(leaf_lower)
 				if slot_num <= 0:
 					res = {"ok": false, "error": "非法存档槽位号：%s" % leaf}
 				else:
-					res = _import_slot_file_via_session(tmp_file, slot_num, ext == "sav", session_ctrl)
+					res = _import_slot_file_via_session(tmp_file, slot_num, ext == "sav", matched_session)
 			DirAccess.remove_absolute(tmp_file)
 			if not bool(res.get("ok", false)):
 				fail_error = "导入存档 %s 失败：%s" % [leaf, str(res.get("error", "未知错误"))]
@@ -1180,8 +1180,7 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 
 		var sys_json := retail_system_target_name(leaf_lower)
 		var target_leaf := sys_json if not sys_json.is_empty() else leaf
-		var staged_json := stage_dir.path_join(target_leaf)
-		if not write_bytes_atomic(staged_json, data) or not write_bytes_atomic(save_dir.path_join(target_leaf), data):
+		if not write_bytes_atomic(save_dir.path_join(target_leaf), data):
 			fail_error = "写入存档文件失败：%s" % target_leaf
 			break
 		imported += 1

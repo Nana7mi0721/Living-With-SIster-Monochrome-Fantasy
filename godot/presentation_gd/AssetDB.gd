@@ -21,6 +21,8 @@ const IOS_BUDGET_BYTES := 64 * 1024 * 1024
 const MOBILE_BUDGET_BYTES := ANDROID_BUDGET_BYTES
 const DESKTOP_BACKGROUND_TRIM_RATIO := 1.0
 const MOBILE_BACKGROUND_TRIM_RATIO := 0.25
+# iOS Jetsam treats backgrounded processes aggressively; drop cached non-active entries on pause.
+const IOS_BACKGROUND_TRIM_RATIO := 0.0
 
 
 ## Platform cache budget and background-trim policy.
@@ -268,7 +270,7 @@ static func platform_memory_policy(
 		is_mobile: bool = OS.has_feature("mobile")
 	) -> MemoryPolicy:
 	if is_ios:
-		return MemoryPolicy.new("ios", IOS_BUDGET_BYTES, MOBILE_BACKGROUND_TRIM_RATIO, false)
+		return MemoryPolicy.new("ios", IOS_BUDGET_BYTES, IOS_BACKGROUND_TRIM_RATIO, false)
 	if is_android or is_mobile:
 		return MemoryPolicy.new("android", ANDROID_BUDGET_BYTES, MOBILE_BACKGROUND_TRIM_RATIO, false)
 	return MemoryPolicy.new("desktop", DEFAULT_BUDGET_BYTES, DESKTOP_BACKGROUND_TRIM_RATIO, true)

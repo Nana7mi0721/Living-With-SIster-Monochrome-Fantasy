@@ -24,14 +24,15 @@ signal save_page_transfer_requested
 signal drawer_action_requested(action: String)
 
 const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive.gd")
+const _IosFilePickerBridge := preload("res://presentation/IosFilePickerBridge.cs")
 
 const BACKLOG_LIMIT := 200
 const BACKLOG_LINE_STEP := 24
 const MILESTONE_VARS := [40, 42, 44, 53, 503, 531, 550]
-const SAVE_ARCHIVE_MAX_BYTES := _SaveTransferArchive.SAVE_ARCHIVE_MAX_BYTES
-const SAVE_ARCHIVE_MAX_ENTRIES := _SaveTransferArchive.SAVE_ARCHIVE_MAX_ENTRIES
-const SAVE_ARCHIVE_MAX_ENTRY_BYTES := _SaveTransferArchive.SAVE_ARCHIVE_MAX_ENTRY_BYTES
-const URI_COPY_CHUNK_BYTES := _SaveTransferArchive.URI_COPY_CHUNK_BYTES
+const SAVE_ARCHIVE_MAX_BYTES := 64 * 1024 * 1024
+const SAVE_ARCHIVE_MAX_ENTRIES := 256
+const SAVE_ARCHIVE_MAX_ENTRY_BYTES := 32 * 1024 * 1024
+const URI_COPY_CHUNK_BYTES := 1024 * 1024
 
 var _toast_label: Label
 var _toast_until := 0
@@ -117,6 +118,9 @@ var _pending_orig_leaf := ""
 var _pending_import_info: Dictionary = {}
 var _file_dialog: FileDialog
 var _file_dialog_mode := ""
+var _ios_picker: Object = null
+var _ios_picker_mode := ""
+var _ios_export_temp_dir := ""
 
 var _drawer_root: Control
 var _drawer_panel: PanelContainer
@@ -473,6 +477,8 @@ func close_non_fault_modals() -> void:
 		_quit_confirm_root.visible = false
 	_transfer_open = false
 	_transfer_view = "main"
+	_ios_picker_mode = ""
+	_cleanup_ios_export_temp()
 	_clear_pending_import()
 	if _transfer_root != null:
 		_transfer_root.visible = false
@@ -1735,11 +1741,19 @@ func close_save_transfer() -> void:
 	if not _transfer_open:
 		return
 	_transfer_open = false
+	_ios_picker_mode = ""
+	_cleanup_ios_export_temp()
 	_clear_pending_import()
 	_set_transfer_view("main")
 	if _transfer_root != null:
 		_transfer_root.visible = false
 	save_transfer_closed.emit()
+
+
+func _exit_tree() -> void:
+	_ios_picker_mode = ""
+	_cleanup_ios_export_temp()
+	_clear_pending_import()
 
 
 func _refresh_transfer_listing() -> void:
@@ -1791,9 +1805,92 @@ func _get_existing_slots() -> Array[Dictionary]:
 	return out
 
 
+static func _is_ios_import_temp_path(file_path: String) -> bool:
+	if file_path.is_empty():
+		return false
+	var norm := file_path.replace("\\", "/")
+	if norm.get_base_dir().get_file().begins_with("Lwsmf-import-"):
+		return true
+	var temp_dir := OS.get_temp_dir().replace("\\", "/").rstrip("/")
+	return not temp_dir.is_empty() and norm.begins_with(temp_dir + "/")
+
+
+static func _cleanup_temp_import_file(file_path: String) -> void:
+	if file_path.is_empty():
+		return
+	var parent_dir := file_path.get_base_dir()
+	if parent_dir.replace("\\", "/").get_file().begins_with("Lwsmf-import-"):
+		_SaveTransferArchive.remove_dir_recursive(parent_dir)
+	elif FileAccess.file_exists(file_path):
+		DirAccess.remove_absolute(file_path)
+
+
+func _cleanup_ios_export_temp() -> void:
+	if not _ios_export_temp_dir.is_empty():
+		_SaveTransferArchive.remove_dir_recursive(_ios_export_temp_dir)
+		_ios_export_temp_dir = ""
+
+
+func _ensure_ios_picker() -> Object:
+	if _ios_picker != null:
+		return _ios_picker
+	if not OS.has_feature("ios") or _IosFilePickerBridge == null:
+		return null
+	if not bool(_IosFilePickerBridge.IsAvailable()):
+		return null
+	_ios_picker = _IosFilePickerBridge.new()
+	return _ios_picker
+
+
+func poll_ios_file_picker() -> void:
+	if _ios_picker_mode.is_empty() and _ios_picker == null:
+		return
+	if _ios_picker == null or not _ios_picker.has_method("PollResult"):
+		return
+	var res_var: Variant = _ios_picker.call("PollResult")
+	if not (res_var is Dictionary):
+		return
+	var res: Dictionary = res_var
+	if res.is_empty():
+		return
+	var mode := _ios_picker_mode
+	_ios_picker_mode = ""
+	var status := int(res.get("status", 2))
+	var path := str(res.get("path", ""))
+	if mode == "import":
+		if status == 0 and not path.is_empty():
+			if _transfer_open:
+				_on_transfer_file_selected(path)
+			elif _is_ios_import_temp_path(path):
+				_cleanup_temp_import_file(path)
+		elif status == 1:
+			if _transfer_status != null:
+				_transfer_status.text = "已取消选择导入文件。"
+		else:
+			if _transfer_status != null:
+				_transfer_status.text = "无法从“文件”应用读取所选存档。"
+	elif mode == "export":
+		_cleanup_ios_export_temp()
+		_set_transfer_view("main")
+		if status == 0:
+			if _transfer_status != null:
+				_transfer_status.text = "已通过系统“文件”应用导出存档。"
+			show_toast("存档导出成功")
+		elif status == 1:
+			if _transfer_status != null:
+				_transfer_status.text = "已取消导出存档。"
+		else:
+			if _transfer_status != null:
+				_transfer_status.text = "系统“文件”应用导出失败。"
+	else:
+		_cleanup_ios_export_temp()
+		if _is_ios_import_temp_path(path):
+			_cleanup_temp_import_file(path)
+
+
 func _clear_pending_import() -> void:
-	if _pending_import_is_temp and not _pending_import_path.is_empty() and FileAccess.file_exists(_pending_import_path):
-		DirAccess.remove_absolute(_pending_import_path)
+	if _pending_import_is_temp and not _pending_import_path.is_empty():
+		_cleanup_temp_import_file(_pending_import_path)
 	_pending_import_path = ""
 	_pending_import_is_temp = false
 	_pending_orig_leaf = ""
@@ -1824,11 +1921,21 @@ func _open_file_dialog(mode: String, filters: PackedStringArray, default_name: S
 		)
 		if err == OK:
 			return
+	if not is_save:
+		var ios_picker := _ensure_ios_picker()
+		if ios_picker != null and bool(ios_picker.call("PickImportFile")):
+			_ios_picker_mode = "import"
+			if _transfer_status != null:
+				_transfer_status.text = "请在“文件”应用中选择要导入的存档..."
+			return
 	if _file_dialog == null:
 		_file_dialog = FileDialog.new()
 		_file_dialog.access = FileDialog.ACCESS_FILESYSTEM
 		_file_dialog.use_native_dialog = true
 		_file_dialog.theme = theme
+		var user_dir := OS.get_user_data_dir()
+		if not user_dir.is_empty() and DirAccess.dir_exists_absolute(user_dir):
+			_file_dialog.current_dir = user_dir
 		_file_dialog.file_selected.connect(_on_transfer_file_selected)
 		add_child(_file_dialog)
 	_file_dialog.filters = filters
@@ -1919,6 +2026,33 @@ func _on_export_format_chosen(format_id: String) -> void:
 		filters = PackedStringArray(["*.zip ; ZIP 存档包 (*.zip)"])
 
 	if OS.has_feature("mobile") and not DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG_FILE):
+		var ios_picker := _ensure_ios_picker()
+		if ios_picker != null:
+			_cleanup_ios_export_temp()
+			var temp_dir := ProjectSettings.globalize_path("user://cache/transfer/ios_export_%d" % Time.get_ticks_usec())
+			DirAccess.make_dir_recursive_absolute(temp_dir)
+			var temp_path := temp_dir.path_join(default_name)
+			var export_ok := _execute_single_export(_export_slot, format_id, temp_path, false) \
+				if _export_scope == "single" \
+				else _execute_all_export(format_id, temp_path, false)
+			if not export_ok or not FileAccess.file_exists(temp_path):
+				_SaveTransferArchive.remove_dir_recursive(temp_dir)
+				if export_ok:
+					_set_transfer_view("main")
+					if _transfer_status != null:
+						_transfer_status.text = "导出失败：未能生成待导出文件。"
+				return
+			if bool(ios_picker.call("ExportFile", temp_path, default_name)):
+				_ios_picker_mode = "export"
+				_ios_export_temp_dir = temp_dir
+				if _transfer_status != null:
+					_transfer_status.text = "请在“文件”应用中选择导出保存位置..."
+			else:
+				_SaveTransferArchive.remove_dir_recursive(temp_dir)
+				_set_transfer_view("main")
+				if _transfer_status != null:
+					_transfer_status.text = "无法打开系统“文件”应用进行导出。"
+			return
 		var dest := ProjectSettings.globalize_path("user://exports").path_join(default_name)
 		if _export_scope == "single":
 			_execute_single_export(_export_slot, format_id, dest)
@@ -1928,7 +2062,7 @@ func _on_export_format_chosen(format_id: String) -> void:
 	_open_file_dialog(dialog_mode, filters, default_name)
 
 
-func _execute_single_export(slot: int, format_id: String, dest_path: String) -> void:
+func _execute_single_export(slot: int, format_id: String, dest_path: String, present_success: bool = true) -> bool:
 	var ok := false
 	var err := ""
 	if _transfer_session != null and _transfer_session.has_method("ExportSlotToFormat"):
@@ -1946,21 +2080,28 @@ func _execute_single_export(slot: int, format_id: String, dest_path: String) -> 
 	else:
 		err = "当前会话不支持 %s 格式导出" % _format_display_name(format_id)
 
+	if ok and not present_success:
+		return true
+
 	_set_transfer_view("main")
 	if _transfer_status != null:
 		_transfer_status.text = "已导出栏位 %02d（%s）：%s" % [slot, _format_display_name(format_id), dest_path] \
 			if ok else ("导出失败：" + err)
 	if ok:
 		show_toast("存档导出成功")
+	return ok
 
 
-func _execute_all_export(format_id: String, dest_path: String) -> void:
+func _execute_all_export(format_id: String, dest_path: String, present_success: bool = true) -> bool:
 	var res: Dictionary
 	if format_id == "native.json" and (_transfer_session == null or not _transfer_session.has_method("ExportAllToFormatDir")):
 		res = export_saves_zip(_transfer_save_dir, dest_path)
 	else:
 		res = export_format_zip(format_id, dest_path, _transfer_session, true)
 	var ok := bool(res.get("ok", false))
+	if ok and not present_success:
+		return true
+
 	_set_transfer_view("main")
 	if _transfer_status != null:
 		_transfer_status.text = "已导出全部存档（%s，共 %d 个文件）：%s" % [
@@ -1970,6 +2111,7 @@ func _execute_all_export(format_id: String, dest_path: String) -> void:
 		] if ok else ("导出失败：" + str(res.get("error", "未知错误")))
 	if ok:
 		show_toast("全部存档导出成功")
+	return ok
 
 
 func _open_import_batch_confirm(info: Dictionary) -> void:
@@ -2123,7 +2265,7 @@ func _on_transfer_file_selected(path: String) -> void:
 
 	_clear_pending_import()
 	var resolved_path := path
-	var is_temp := false
+	var is_temp := _is_ios_import_temp_path(path)
 	if path.begins_with("content://") or path.begins_with("res://") or path.begins_with("user://"):
 		var cache_dir := ProjectSettings.globalize_path("user://cache/transfer")
 		resolved_path = stage_uri_to_temp_file(path, cache_dir)
@@ -2136,8 +2278,8 @@ func _on_transfer_file_selected(path: String) -> void:
 	var orig_leaf := path.get_file().uri_decode().get_file()
 	var info := inspect_import_file(resolved_path, _transfer_session, _transfer_save_dir, orig_leaf)
 	if not bool(info.get("ok", false)):
-		if is_temp and FileAccess.file_exists(resolved_path):
-			DirAccess.remove_absolute(resolved_path)
+		if is_temp:
+			_cleanup_temp_import_file(resolved_path)
 		if _transfer_status != null:
 			_transfer_status.text = str(info.get("error", "存档校验失败"))
 		return
@@ -2177,13 +2319,20 @@ func _confirm_batch_import() -> void:
 			var bak := export_saves_zip(_transfer_save_dir, backup_dir.path_join("pre_import_backup_%d.zip" % int(Time.get_unix_time_from_system())))
 			if bool(bak.get("ok", false)):
 				backup_path = str(bak.get("path", ""))
+		var hbox_snap := _SaveTransferArchive._snapshot_save_dir(_transfer_save_dir)
 		if _transfer_session != null and _transfer_session.has_method("ImportHboxBundleToSaveDir"):
 			count = int(_transfer_session.call("ImportHboxBundleToSaveDir", _pending_import_path))
-			ok = count >= 0
+			ok = count > 0
 			if not ok:
 				err = str(_transfer_session.get("LastError"))
+				if err.is_empty():
+					err = "存档包中未包含有效槽位"
 		else:
 			err = "当前会话不支持 HBOX 存档包导入"
+		if ok:
+			_SaveTransferArchive.remove_dir_recursive(str(hbox_snap.get("dir", "")))
+		else:
+			_SaveTransferArchive._rollback_save_dir(_transfer_save_dir, hbox_snap)
 	elif mode == "system_only":
 		var sres := _SaveTransferArchive.apply_system_import(_pending_import_path, _pending_orig_leaf, _transfer_save_dir, _transfer_session, _pending_import_info)
 		ok = bool(sres.get("ok", false))

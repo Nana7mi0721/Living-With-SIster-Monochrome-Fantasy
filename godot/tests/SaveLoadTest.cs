@@ -1181,6 +1181,14 @@ public partial class SaveLoadTest : Node
               && !SaveCodec.IsSafeAssetPath("C:/evil.png"),
             "SaveCodec.IsSafeAssetPath must enforce relative path invariants");
 
+        Check(!SaveCodec.TryDecodeBase64Bounded(new string('A', 200), 16, out _),
+            "SaveCodec.TryDecodeBase64Bounded must reject inputs exceeding maxEncodedEstimate even below MaxSaveBytes");
+        Check(SaveCodec.TryDecodeBase64Bounded("AQID", 3, out byte[] boundedOk)
+              && boundedOk.Length == 3 && boundedOk[0] == 1 && boundedOk[1] == 2 && boundedOk[2] == 3,
+            "SaveCodec.TryDecodeBase64Bounded must decode valid bounded Base64");
+        Check(!SaveCodec.TryDecodeBase64Bounded("AQIDBA==", 3, out _),
+            "SaveCodec.TryDecodeBase64Bounded must reject decoded payload exceeding maxDecodedBytes");
+
         string bomCheckPath = Path.Combine(saveDir, "atomic_nobom.json");
         SaveCodec.Write(bomCheckPath, new SaveState { MapId = 1005, MapFile = "SampleMapA.mps" });
         byte[] writtenBytes = File.ReadAllBytes(bomCheckPath);

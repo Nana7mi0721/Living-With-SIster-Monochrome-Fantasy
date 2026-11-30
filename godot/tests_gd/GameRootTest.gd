@@ -944,6 +944,7 @@ func _ready() -> void:
 	_test_ux_and_multiplatform(script, failures)
 	_test_mobile_4issues_regression(script, failures)
 	_test_ci_and_ux_fixes_regression(script, failures)
+	_test_ios_background_picker_and_hbox_regression(script, failures)
 
 	if failures.is_empty():
 		print("GAME_ROOT_TEST_OK")
@@ -2303,6 +2304,202 @@ func _test_ci_and_ux_fixes_regression(script, failures: Array[String]) -> void:
 	_remove_test_tree(mv_abs)
 	DirAccess.remove_absolute(mv_abs)
 
+	root.queue_free()
+
+
+class _TestStubIosPicker extends RefCounted:
+	var next_result: Dictionary = {}
+
+	func PollResult() -> Dictionary:
+		var res := next_result
+		next_result = {}
+		return res
+
+
+class _TestStubHboxSession extends RefCounted:
+	var SaveDirectory := ""
+	var LastError := ""
+	var LastImportNotice := ""
+	var return_count := 0
+	var write_file_name := ""
+	var write_file_content := ""
+
+	func GetExistingSlotsJson() -> String:
+		return "[]"
+
+	func InvalidateSaveCache() -> void:
+		pass
+
+	func ImportHboxBundleToSaveDir(_path: String) -> int:
+		if not write_file_name.is_empty():
+			var f := FileAccess.open(SaveDirectory.path_join(write_file_name), FileAccess.WRITE)
+			if f != null:
+				f.store_string(write_file_content)
+				f.close()
+		return return_count
+
+
+func _test_ios_background_picker_and_hbox_regression(script, failures: Array[String]) -> void:
+	var root = script.new()
+	add_child(root)
+
+	if root.process_mode != Node.PROCESS_MODE_ALWAYS:
+		failures.append("GameRoot must set process_mode=PROCESS_MODE_ALWAYS to receive resume while tree is paused")
+
+	# RESUMED and FOCUS_IN must clear SceneTree.paused set on mobile backgrounding.
+	get_tree().paused = true
+	root._notification(Node.NOTIFICATION_APPLICATION_RESUMED)
+	if get_tree().paused:
+		failures.append("NOTIFICATION_APPLICATION_RESUMED must clear get_tree().paused")
+	get_tree().paused = true
+	root._notification(Node.NOTIFICATION_APPLICATION_FOCUS_IN)
+	if get_tree().paused:
+		failures.append("NOTIFICATION_APPLICATION_FOCUS_IN must clear get_tree().paused")
+	get_tree().paused = false
+
+	# Opening backlog alone must not enable InputRouter single-finger touch scroll.
+	if root.choice != null:
+		root.choice.close()
+	root.open_backlog()
+	root._sync_mobile_and_overlay_state(0.016)
+	if root.router.touch_scroll_enabled:
+		failures.append("_sync_mobile_and_overlay_state must not enable touch_scroll_enabled merely for backlog")
+	root.close_backlog()
+	root._release_modal_guard_if_free()
+
+	# Choice wheel direction: touch inverts wheel direction (swipe up -> choice up), mouse keeps normal direction.
+	if root.choice != null:
+		root.choice.open(PackedStringArray(["A", "B", "C"]), Vector2(260, 220), false, 1)
+		root.router.last_input_source = "touch"
+		root._on_wheel(1)
+		if root.choice.selected != 0:
+			failures.append("touch _on_wheel(+1, finger up) on open choice must move selection up to 0 (got %d)" % root.choice.selected)
+		root._on_wheel(-1)
+		if root.choice.selected != 1:
+			failures.append("touch _on_wheel(-1, finger down) on open choice must move selection down to 1 (got %d)" % root.choice.selected)
+		root.router.last_input_source = "mouse"
+		root._on_wheel(1)
+		if root.choice.selected != 2:
+			failures.append("mouse _on_wheel(+1) on open choice must keep moving selection down to 2 (got %d)" % root.choice.selected)
+		root._on_wheel(-1)
+		if root.choice.selected != 1:
+			failures.append("mouse _on_wheel(-1) on open choice must keep moving selection up to 1 (got %d)" % root.choice.selected)
+		root.choice.close()
+
+	var test_abs := ProjectSettings.globalize_path("user://test_ios_picker_hbox")
+	_remove_test_tree(test_abs)
+	DirAccess.make_dir_recursive_absolute(test_abs)
+
+	var save_dir := test_abs.path_join("saves")
+	DirAccess.make_dir_recursive_absolute(save_dir)
+	var stub_picker := _TestStubIosPicker.new()
+	root.overlays.open_save_transfer(save_dir, null)
+	root.overlays._ios_picker = stub_picker
+
+	# Rejecting an invalid file inside Lwsmf-import-* must remove the file and parent dir immediately.
+	var bad_import_dir := test_abs.path_join("Lwsmf-import-invalid")
+	DirAccess.make_dir_recursive_absolute(bad_import_dir)
+	var bad_import_file := bad_import_dir.path_join("corrupt.sav")
+	var bad_f := FileAccess.open(bad_import_file, FileAccess.WRITE)
+	if bad_f != null:
+		bad_f.store_string("not-a-valid-save")
+		bad_f.close()
+	root.overlays._ios_picker_mode = "import"
+	stub_picker.next_result = {"status": 0, "path": bad_import_file}
+	root.overlays.poll_ios_file_picker()
+	if DirAccess.dir_exists_absolute(bad_import_dir):
+		failures.append("invalid iOS import must delete parent Lwsmf-import-* directory")
+
+	# Cancelling a valid pending import inside Lwsmf-import-* must clean up the parent dir.
+	var valid_import_dir := test_abs.path_join("Lwsmf-import-valid")
+	DirAccess.make_dir_recursive_absolute(valid_import_dir)
+	var valid_import_file := valid_import_dir.path_join("save_01.json")
+	var valid_payload := {"schema": "lwsmf.save", "schema_version": 3, "vars": [0], "map_id": 1005}
+	var valid_f := FileAccess.open(valid_import_file, FileAccess.WRITE)
+	if valid_f != null:
+		valid_f.store_string(JSON.stringify(valid_payload))
+		valid_f.close()
+	root.overlays._ios_picker_mode = "import"
+	stub_picker.next_result = {"status": 0, "path": valid_import_file}
+	root.overlays.poll_ios_file_picker()
+	if not root.overlays._pending_import_is_temp or root.overlays.save_transfer_view() != "import_slot_pick":
+		failures.append("valid iOS import must stage temp flag and enter import_slot_pick")
+	root.overlays._cancel_pending_import()
+	if DirAccess.dir_exists_absolute(valid_import_dir):
+		failures.append("_cancel_pending_import must remove parent Lwsmf-import-* directory")
+
+	# Export completion and cancellation must remove the staged iOS export directory.
+	for export_status in [0, 1]:
+		var exp_dir := test_abs.path_join("ios_export_%d" % export_status)
+		DirAccess.make_dir_recursive_absolute(exp_dir)
+		var exp_f := FileAccess.open(exp_dir.path_join("save_01.json"), FileAccess.WRITE)
+		if exp_f != null:
+			exp_f.store_string("{}")
+			exp_f.close()
+		root.overlays._ios_picker_mode = "export"
+		root.overlays._ios_export_temp_dir = exp_dir
+		stub_picker.next_result = {"status": export_status, "path": ""}
+		root.overlays.poll_ios_file_picker()
+		if DirAccess.dir_exists_absolute(exp_dir) or not root.overlays._ios_export_temp_dir.is_empty():
+			failures.append("poll_ios_file_picker export status %d must clean up _ios_export_temp_dir" % export_status)
+
+	# Late import result arriving after save transfer closes must still clean up Lwsmf-import-*.
+	root.overlays.close_save_transfer()
+	var late_import_dir := test_abs.path_join("Lwsmf-import-late")
+	DirAccess.make_dir_recursive_absolute(late_import_dir)
+	var late_import_file := late_import_dir.path_join("save_01.json")
+	var late_f := FileAccess.open(late_import_file, FileAccess.WRITE)
+	if late_f != null:
+		late_f.store_string("{}")
+		late_f.close()
+	root.overlays._ios_picker_mode = "import"
+	stub_picker.next_result = {"status": 0, "path": late_import_file}
+	root.overlays.poll_ios_file_picker()
+	if DirAccess.dir_exists_absolute(late_import_dir):
+		failures.append("late iOS import while transfer modal is closed must delete Lwsmf-import-* dir")
+	root.overlays._ios_picker = null
+	root.overlays._ios_picker_mode = ""
+
+	# HBOX batch import: count == 0 must fail and roll back any files written into save_dir.
+	var orig_save := save_dir.path_join("save_01.json")
+	var orig_f := FileAccess.open(orig_save, FileAccess.WRITE)
+	if orig_f != null:
+		orig_f.store_string("original_save_data")
+		orig_f.close()
+	var hbox_bundle_path := test_abs.path_join("hbox_localstorage.json")
+	var hb_f := FileAccess.open(hbox_bundle_path, FileAccess.WRITE)
+	if hb_f != null:
+		hb_f.store_string("{\"RPG Common\":\"x\"}")
+		hb_f.close()
+
+	var stub_hbox := _TestStubHboxSession.new()
+	stub_hbox.SaveDirectory = save_dir
+	root.overlays.open_save_transfer(save_dir, stub_hbox)
+	root.overlays._pending_import_path = hbox_bundle_path
+	root.overlays._pending_import_is_temp = false
+	root.overlays._pending_import_info = {"ok": true, "mode": "batch", "source_kind": "hbox_bundle"}
+	stub_hbox.return_count = 0
+	stub_hbox.write_file_name = "save_02.json"
+	stub_hbox.write_file_content = "partial_slot"
+	root.overlays._confirm_batch_import()
+	if FileAccess.file_exists(save_dir.path_join("save_02.json")):
+		failures.append("HBOX batch import with count == 0 must fail and roll back newly written files")
+	if not root.overlays._transfer_status.text.begins_with("导入失败："):
+		failures.append("HBOX batch import with count == 0 must report failure status (got %s)" % root.overlays._transfer_status.text)
+
+	root.overlays._pending_import_path = hbox_bundle_path
+	root.overlays._pending_import_info = {"ok": true, "mode": "batch", "source_kind": "hbox_bundle"}
+	stub_hbox.return_count = -1
+	stub_hbox.LastError = "simulated hbox failure"
+	stub_hbox.write_file_name = "save_01.json"
+	stub_hbox.write_file_content = "corrupted_save_data"
+	root.overlays._confirm_batch_import()
+	if FileAccess.get_file_as_string(orig_save) != "original_save_data":
+		failures.append("failed HBOX batch import must roll back overwritten files in save_dir")
+
+	root.overlays.close_save_transfer()
+	_remove_test_tree(test_abs)
+	remove_child(root)
 	root.queue_free()
 
 

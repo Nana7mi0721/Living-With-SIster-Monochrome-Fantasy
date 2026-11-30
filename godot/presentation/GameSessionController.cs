@@ -115,6 +115,15 @@ public partial class GameSessionController : Node
         return true;
     }
 
+    public void TrimManagedMemory()
+    {
+        System.Runtime.GCSettings.LargeObjectHeapCompactionMode =
+            System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        GC.WaitForPendingFinalizers();
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+    }
+
     public void SetScriptedInput(bool value)
     {
         if (_session != null) _session.ScriptedInput = value;

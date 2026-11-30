@@ -283,6 +283,164 @@ fi
 XCODEPROJ="$(find "$OUT_DIR" -maxdepth 3 -type d -name '*.xcodeproj' | head -n1 || true)"
 [ -n "$XCODEPROJ" ] || { echo "ERROR: .xcodeproj not found under $OUT_DIR" >&2; exit 1; }
 
+IOS_PICKER_SRC="$ROOT/godot/platform/ios/LwsmfIosFilePicker.mm"
+[ -f "$IOS_PICKER_SRC" ] || { echo "ERROR: iOS file picker source missing: $IOS_PICKER_SRC" >&2; exit 1; }
+IOS_NATIVE_DIR="$OUT_DIR/native"
+IOS_PICKER_OBJ="$IOS_NATIVE_DIR/LwsmfIosFilePicker.o"
+IOS_PICKER_LIB="$IOS_NATIVE_DIR/liblwsmf_ios_picker.a"
+mkdir -p "$IOS_NATIVE_DIR"
+echo "== compiling iOS native file picker static library =="
+xcrun -sdk iphoneos clang++ -arch arm64 -mios-version-min=15.0 -fobjc-arc -std=c++17 \
+  -c "$IOS_PICKER_SRC" -o "$IOS_PICKER_OBJ"
+xcrun -sdk iphoneos ar rcs "$IOS_PICKER_LIB" "$IOS_PICKER_OBJ"
+
+echo "== patching Xcode project OTHER_LDFLAGS for static iOS picker =="
+"$PYTHON_BIN" - "$XCODEPROJ/project.pbxproj" "$IOS_PICKER_LIB" <<'PY'
+import re
+import shlex
+import sys
+from pathlib import Path
+
+pbxproj_path = Path(sys.argv[1])
+picker_lib = sys.argv[2]
+if not pbxproj_path.is_file():
+    print(f"ERROR: project.pbxproj not found: {pbxproj_path}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def find_matching_delim(text: str, start_idx: int, open_ch: str, close_ch: str) -> int:
+    depth = 0
+    i = start_idx
+    n = len(text)
+    in_quote = False
+    while i < n:
+        ch = text[i]
+        if in_quote:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_quote = False
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end_c = text.find("*/", i + 2)
+            i = (end_c + 2) if end_c != -1 else n
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            end_l = text.find("\n", i + 2)
+            i = (end_l + 1) if end_l != -1 else n
+            continue
+        if ch == '"':
+            in_quote = True
+        elif ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    raise ValueError(f"Unclosed {open_ch} starting at {start_idx}")
+
+
+def pbx_quote(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+extra_items = [
+    '"-force_load"',
+    pbx_quote(picker_lib),
+    '"-framework"',
+    '"UIKit"',
+    '"-framework"',
+    '"Foundation"',
+]
+
+
+def patch_build_settings(body: str) -> str:
+    indent_match = re.search(r"(?m)^([ \t]+)[A-Za-z0-9_]+\s*=", body)
+    indent = indent_match.group(1) if indent_match else "\t\t\t\t"
+    item_indent = indent + "\t"
+    formatted_extra = "\n".join(f"{item_indent}{item}," for item in extra_items)
+
+    arr_match = re.search(r"(?m)^([ \t]*)OTHER_LDFLAGS\s*=\s*\(", body)
+    if arr_match:
+        open_paren = arr_match.end() - 1
+        close_paren = find_matching_delim(body, open_paren, "(", ")")
+        semi_match = re.match(r"\s*;", body[close_paren + 1 :])
+        if not semi_match:
+            raise ValueError("Malformed OTHER_LDFLAGS array in project.pbxproj")
+        inner = body[open_paren + 1 : close_paren]
+        stripped = inner.rstrip()
+        if stripped:
+            if not stripped.endswith(","):
+                stripped += ","
+            new_inner = f"{stripped}\n{formatted_extra}\n{arr_match.group(1)}"
+        else:
+            new_inner = f"\n{formatted_extra}\n{arr_match.group(1)}"
+        return body[: open_paren + 1] + new_inner + body[close_paren:]
+
+    scalar_match = re.search(r"(?m)^([ \t]*)OTHER_LDFLAGS\s*=\s*([^\n;]+);", body)
+    if scalar_match:
+        key_indent = scalar_match.group(1)
+        val_indent = key_indent + "\t"
+        raw_val = scalar_match.group(2).strip()
+        if len(raw_val) >= 2 and raw_val.startswith('"') and raw_val.endswith('"'):
+            unquoted = raw_val[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        else:
+            unquoted = raw_val
+        tokens = shlex.split(unquoted) if unquoted else []
+        all_items = [pbx_quote(tok) for tok in tokens] + extra_items
+        items_block = "\n".join(f"{val_indent}{item}," for item in all_items)
+        replacement = f"{key_indent}OTHER_LDFLAGS = (\n{items_block}\n{key_indent});"
+        return body[: scalar_match.start()] + replacement + body[scalar_match.end() :]
+
+    add_block = (
+        f'{indent}OTHER_LDFLAGS = (\n'
+        f'{item_indent}"$(inherited)",\n'
+        f"{formatted_extra}\n"
+        f"{indent});\n"
+    )
+    tail_match = re.search(r"[ \t]*$", body)
+    insert_at = tail_match.start() if tail_match else len(body)
+    prefix = body[:insert_at]
+    if prefix and not prefix.endswith("\n"):
+        prefix += "\n"
+    return prefix + add_block + body[insert_at:]
+
+
+text = pbxproj_path.read_text(encoding="utf-8")
+replacements: list[tuple[int, int, str]] = []
+for isa_match in re.finditer(r"isa\s*=\s*XCBuildConfiguration\s*;", text):
+    bs_match = re.search(r"buildSettings\s*=\s*\{", text[isa_match.end() :])
+    if not bs_match:
+        continue
+    between = text[isa_match.end() : isa_match.end() + bs_match.start()]
+    if "}" in between:
+        continue
+    open_brace = isa_match.end() + bs_match.end() - 1
+    close_brace = find_matching_delim(text, open_brace, "{", "}")
+    body = text[open_brace + 1 : close_brace]
+    if not re.search(r"(?m)^\s*(?:INFOPLIST_FILE|PRODUCT_NAME)\s*=", body):
+        continue
+    replacements.append((open_brace + 1, close_brace, patch_build_settings(body)))
+
+if not replacements:
+    print(f"ERROR: matched 0 target XCBuildConfiguration blocks in {pbxproj_path}", file=sys.stderr)
+    raise SystemExit(1)
+
+out_parts: list[str] = []
+cursor = 0
+for start, end, new_body in replacements:
+    out_parts.append(text[cursor:start])
+    out_parts.append(new_body)
+    cursor = end
+out_parts.append(text[cursor:])
+pbxproj_path.write_text("".join(out_parts), encoding="utf-8")
+print(f"IOS_PBXPROJ_PATCH_OK configs={len(replacements)} lib={picker_lib}")
+PY
+
 echo "== patching iOS Info.plist display name =="
 "$PYTHON_BIN" - "$OUT_DIR" <<'PY'
 import plistlib
@@ -406,7 +564,7 @@ IPA_NAME="LWSMF-${VERSION}-ios-arm64.ipa"
 IPA_PATH="$OUT_DIR/$IPA_NAME"
 rm -f "$IPA_PATH"
 (cd "$STAGE_DIR" && ditto -c -k --sequesterRsrc --keepParent "Payload" "$IPA_PATH")
-rm -rf "$STAGE_DIR" "$DERIVED_DATA"
+rm -rf "$STAGE_DIR" "$DERIVED_DATA" "$IOS_NATIVE_DIR"
 
 if [ -n "$GAME_DATA_DIR" ] && [ -n "$WORK_ALL_DIR" ]; then
   INJ_OUT="$OUT_DIR/LWSMF-${VERSION}-ios-arm64-full.ipa"

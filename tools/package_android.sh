@@ -404,13 +404,18 @@ if [ "$BUILD_MODE" = "release" ]; then
   EXPORT_FLAG="--export-release"
 fi
 "$DOTNET_BIN" build "$(to_win_path "$ROOT/godot/Lwsmf.csproj")" -c "$DOTNET_CFG" -p:GodotTargetPlatform=android -v:minimal
+# Godot's headless editor import discovers C# global classes from the host Debug assembly.
+"$DOTNET_BIN" build "$(to_win_path "$ROOT/godot/Lwsmf.csproj")" -c Debug -v:minimal
+ANDROID_IMPORT_LOG="$ROOT/work/out/package_android_import.log"
+ANDROID_EXPORT_LOG="$ROOT/work/out/package_android_export.log"
 "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/run_godot_headless.py")" \
   --godot "$(to_win_path "$GODOT_BIN")" \
   --dotnet "$DOTNET" \
   --project "$(to_win_path "$ROOT/godot")" \
   --mode import \
   --timeout 30 \
-  --quiet || true
+  --log "$(to_win_path "$ANDROID_IMPORT_LOG")" \
+  --quiet
 "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/run_godot_headless.py")" \
   --godot "$(to_win_path "$GODOT_BIN")" \
   --dotnet "$DOTNET" \
@@ -419,7 +424,12 @@ fi
   --timeout 300 \
   --preserve-templates \
   --expect-file "$(to_win_path "$APK_OUT")" \
+  --log "$(to_win_path "$ANDROID_EXPORT_LOG")" \
   -- "$EXPORT_FLAG" "Android" "$(to_win_path "$APK_OUT")"
+if grep -qE "SCRIPT ERROR:|Parse Error:|no solution file was found|Sdk not found|Export \.NET Project: Failed" "$ANDROID_EXPORT_LOG"; then
+  echo "ERROR: Android export log reports script/build errors (see $ANDROID_EXPORT_LOG)" >&2
+  exit 1
+fi
 
 echo "== verifying exported APK =="
 "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/mobile/android_data.py")" verify-apk "$(to_win_path "$APK_OUT")"

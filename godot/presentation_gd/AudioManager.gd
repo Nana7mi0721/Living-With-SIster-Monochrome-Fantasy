@@ -60,6 +60,8 @@ func _init(assets: AssetDB) -> void:
 func play(channel: int, file: String, volume: int, loop_point: int = 0, tempo: int = 100, frames: int = 0) -> bool:
 	if channel < 0 or channel >= CHANNEL_COUNT:
 		return false
+	if _app_paused:
+		return false
 	if file.is_empty():
 		stop(channel, frames)
 		return false
@@ -77,6 +79,7 @@ func _play_long(channel: int, file: String, volume: int, loop_point: int, tempo:
 		and int(track.get("loop_point", 0)) == loop_point \
 		and player.stream != null
 	if same_track:
+		player.stream_paused = false
 		player.pitch_scale = _tempo_scale(norm_tempo)
 		_apply_long_volume(channel, volume, frames)
 		if not player.playing:
@@ -116,6 +119,7 @@ func _play_long(channel: int, file: String, volume: int, loop_point: int, tempo:
 	var fade := maxf(float(frames) / 60.0, 0.0)
 	var use_fade := fade > 0.0 and is_inside_tree()
 	_kill_tween(channel)
+	player.stream_paused = false
 	player.stop()
 	var target_db := _channel_volume_db(channel, volume)
 	if use_fade:
@@ -196,11 +200,12 @@ func stop(channel: int, frames: int = 0) -> void:
 		_stop_all_se(frames)
 		return
 	var player := _players[channel]
-	if not player.playing:
+	if not player.playing and not player.stream_paused:
 		return
 	var fade := maxf(float(frames) / 60.0, 0.0)
 	_kill_tween(channel)
-	if fade <= 0.0 or not is_inside_tree():
+	if fade <= 0.0 or not is_inside_tree() or player.stream_paused:
+		player.stream_paused = false
 		player.stop()
 		return
 	var tween := create_tween()
@@ -217,6 +222,7 @@ func reset() -> void:
 		_invalidate_se_voice(voice)
 	for channel in _players.size():
 		_kill_tween(channel)
+		_players[channel].stream_paused = false
 		_players[channel].stop()
 	for channel in CHANNEL_COUNT:
 		_tracks[channel] = {}
@@ -239,15 +245,18 @@ func pause_for_background() -> void:
 		var track: Dictionary = _tracks[channel]
 		if track.is_empty():
 			_paused_playing[channel] = false
+			player.stream_paused = false
 			player.stop()
 			continue
 		player.volume_db = _channel_volume_db(channel, int(track.get("volume", 100)))
 		if player.playing:
 			_paused_positions[channel] = player.get_playback_position()
 			_paused_playing[channel] = true
-			player.stop()
+			# Pause via stream_paused so iOS resume avoids re-opening and decoding the stream.
+			player.stream_paused = true
 		else:
 			_paused_playing[channel] = false
+			player.stream_paused = false
 	_stop_all_se(0)
 
 
@@ -264,7 +273,10 @@ func resume_from_background() -> void:
 			if player.stream != null:
 				player.volume_db = _channel_volume_db(channel, int(track.get("volume", 100)))
 				player.pitch_scale = _tempo_scale(_normalized_tempo(int(track.get("tempo", 100))))
-				player.play(_paused_positions[channel])
+				if player.stream_paused:
+					player.stream_paused = false
+				elif not player.playing:
+					player.play(_paused_positions[channel])
 		_paused_playing[channel] = false
 
 
@@ -367,7 +379,7 @@ func set_master_volumes(bgm: int, bgs: int, se: int) -> void:
 		if track.is_empty():
 			continue
 		var player := _players[channel]
-		if not player.playing:
+		if not player.playing and not player.stream_paused:
 			continue
 		var target_db := _channel_volume_db(channel, int(track.get("volume", 100)))
 		var tween: Tween = _tweens[channel]

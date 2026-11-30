@@ -203,6 +203,8 @@ var _recent_logs: Array[String] = []
 
 
 func _ready() -> void:
+	# Keep GameRoot active while SceneTree is paused in mobile background so resume notifications arrive.
+	process_mode = Node.PROCESS_MODE_ALWAYS
 	PhysicsServer2D.set_active(false)
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	# GameRoot spans the full 1024x576 viewport; IGNORE lets mouse events reach InputRouter.
@@ -481,6 +483,7 @@ func _can_use_low_processor_mode() -> bool:
 func _process(delta: float) -> void:
 	if overlays != null:
 		overlays.tick_toast()
+		overlays.poll_ios_file_picker()
 	if message != null:
 		message.paused = _app_paused or _modal_window_open()
 	if _app_paused:
@@ -848,14 +851,15 @@ func _on_wheel(direction: int) -> void:
 	if _is_boot_splash_blocking() or faulted or _modal_window_open():
 		return
 	if choice.is_open:
+		var effective_dir := -direction if (router != null and router.last_input_source == "touch") else direction
 		var bit := 0
-		if direction < 0:
+		if effective_dir < 0:
 			bit = 16
-		elif direction > 0:
+		elif effective_dir > 0:
 			bit = 32
 		if bit != 0 and (int(session.BasicAllDeny) & bit) != 0:
 			return
-		choice.move(direction)
+		choice.move(effective_dir)
 		_choice_hover_lock_pos = router.hover_position if router.mouse_seen else Vector2(-1, -1)
 	elif message.is_open() and direction < 0:
 		open_backlog()
@@ -1329,15 +1333,26 @@ func _notification(what: int) -> void:
 			audio.pause_for_background()
 		if assets != null:
 			assets.on_app_paused()
-		if not _is_headless():
+		if session != null and session.has_method("TrimManagedMemory"):
+			session.call("TrimManagedMemory")
+		# Stop GPU submissions and tree ticks on mobile background to avoid iOS GPU/watchdog termination.
+		if OS.has_feature("ios") or OS.has_feature("android"):
+			if not _is_headless():
+				RenderingServer.render_loop_enabled = false
+			if is_inside_tree():
+				get_tree().paused = true
+		elif not _is_headless():
 			OS.low_processor_usage_mode = false
 			Engine.max_fps = 5
 		return
 	if what == NOTIFICATION_OS_MEMORY_WARNING:
 		if assets != null:
 			assets.on_low_memory()
+		if session != null and session.has_method("TrimManagedMemory"):
+			session.call("TrimManagedMemory")
 		return
 	if what == NOTIFICATION_APPLICATION_RESUMED:
+		_restore_render_and_tree()
 		_app_paused = false
 		_window_focused = true
 		_clear_held_input()
@@ -1354,6 +1369,7 @@ func _notification(what: int) -> void:
 			Engine.max_fps = 5
 		return
 	if what == NOTIFICATION_APPLICATION_FOCUS_IN or what == NOTIFICATION_WM_WINDOW_FOCUS_IN:
+		_restore_render_and_tree()
 		_app_paused = false
 		_window_focused = true
 		if audio != null:
@@ -1367,9 +1383,16 @@ func _notification(what: int) -> void:
 		return
 	_window_focused = false
 	_clear_held_input()
-	if not _is_headless():
+	if not _is_headless() and is_desktop_platform():
 		OS.low_processor_usage_mode = false
 		Engine.max_fps = 5 if DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_MINIMIZED else 10
+
+
+func _restore_render_and_tree() -> void:
+	if not _is_headless() and not RenderingServer.render_loop_enabled:
+		RenderingServer.render_loop_enabled = true
+	if is_inside_tree() and get_tree().paused:
+		get_tree().paused = false
 
 
 func _clear_held_input() -> void:
@@ -1755,7 +1778,7 @@ func _apply_windows_window_icons() -> void:
 
 
 func _refresh_windows_window_icons(delay: float) -> void:
-	if _is_headless() or OS.get_name() != "Windows" or _window_icons == null:
+	if _is_headless() or OS.get_name() != "Windows" or _window_icons == null or not is_inside_tree():
 		return
 	await get_tree().create_timer(delay).timeout
 	if not is_inside_tree():
@@ -2210,7 +2233,7 @@ func _sync_mobile_and_overlay_state(delta: float) -> void:
 	var save_ui := _save_load_ui_active()
 	_sync_save_arrow_hover(save_ui)
 	if router != null:
-		router.touch_scroll_enabled = (choice != null and choice.is_open) or save_ui or backlog_open()
+		router.touch_scroll_enabled = (choice != null and choice.is_open) or save_ui
 		router.sidebar_open_hint = overlays != null and overlays.drawer_open()
 	if overlays != null:
 		overlays.update_save_page_bar(save_ui and not _modal_window_open(), phase == "title")

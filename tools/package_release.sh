@@ -261,6 +261,10 @@ normalize_integrity() {
 echo "== dotnet build (-c Release) =="
 "$DOTNET_BIN" build "$ROOT/godot/Lwsmf.csproj" -c Release -v:minimal 2>&1 | tee "$BUILD_LOG"
 
+# Godot's headless editor import discovers C# global classes from the Debug assembly.
+echo "== building C# core library (-c Debug) for headless import =="
+"$DOTNET_BIN" build "$ROOT/godot/Lwsmf.csproj" -c Debug -v:minimal 2>&1 | tee -a "$BUILD_LOG"
+
 WIN_VERSION="$("$PYTHON_BIN" - "$VERSION" <<'PY'
 import re
 import sys
@@ -328,8 +332,7 @@ echo "== Godot release export =="
   --mode import \
   --timeout 60 \
   --log "$(to_win_path "$LOG_DIR/package_release_import.log")" \
-  --quiet \
-  || echo "WARN: Godot import prewarm did not exit cleanly; continuing (log: $LOG_DIR/package_release_import.log)" >&2
+  --quiet
 rm -rf "$EXPORT_DIR"
 mkdir -p "$EXPORT_DIR"
 "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/run_godot_headless.py")" \
@@ -347,7 +350,7 @@ if [ ! -f "$EXPORT_DIR/Lwsmf.exe" ]; then
   echo "ERROR: export did not produce $EXPORT_DIR/Lwsmf.exe" >&2
   exit 1
 fi
-if grep -qE "no solution file was found|Sdk not found|Export .NET Project: Failed" "$EXPORT_LOG"; then
+if grep -qE "SCRIPT ERROR:|Parse Error:|no solution file was found|Sdk not found|Export \.NET Project: Failed" "$EXPORT_LOG"; then
   echo "ERROR: export log reports a .NET export failure; cannot produce a C# release." >&2
   exit 1
 fi

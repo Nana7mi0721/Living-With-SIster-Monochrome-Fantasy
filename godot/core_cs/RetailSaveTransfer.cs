@@ -124,31 +124,8 @@ internal sealed class RetailSaveTransfer
             return false;
         }
 
-        string dir = Path.GetDirectoryName(_saveStore.SavePath) ?? ".";
-        int normalizedSlot = slot <= 1 ? 1 : slot;
-        string targetPath = Path.Combine(dir, $"save_{normalizedSlot:00}.json");
-        try
+        if (!WriteImportedSlotAndSyncSystem(state, slot, out error))
         {
-            SaveCodec.Write(targetPath, state);
-            _saveStore.InvalidateSaveCache(targetPath);
-            // Sync System.json slot markers & monotonic progression (NG+ var550 / clear flags)
-            // without downgrading existing System.sav data.
-            string systemPath = _saveStore.ResolveSaveTarget(new SaveTarget("Save/System.sav"));
-            SaveState systemState = SaveCodec.Read(systemPath) ?? new SaveState();
-            SaveSlotStore.WriteSaveAddress(systemState, new SaveOp { Opcode = 222, Address = Magic.VarBase + 0, Value = normalizedSlot });
-            SaveSlotStore.WriteSaveAddress(systemState, new SaveOp { Opcode = 222, Address = Magic.VarBase + 546, Value = normalizedSlot });
-            SaveSlotStore.MergeMaxSaveVar(systemState, 626, SaveSlotStore.GetVarOrDefault(state.Vars, 531));
-            SaveSlotStore.MergeMaxSaveVar(systemState, 550, SaveSlotStore.GetVarOrDefault(state.Vars, 550));
-            SaveSlotStore.MergeMaxSaveVar(systemState, 503, SaveSlotStore.GetVarOrDefault(state.Vars, 503));
-            SaveSlotStore.MergeMaxSaveVar(systemState, 300, SaveSlotStore.GetVarOrDefault(state.Vars, 300));
-            for (int v = 80; v <= 87; v++) SaveSlotStore.MergeMaxSaveVar(systemState, v, SaveSlotStore.GetVarOrDefault(state.Vars, v));
-            for (int v = 324; v <= 328; v++) SaveSlotStore.MergeMaxSaveVar(systemState, v, SaveSlotStore.GetVarOrDefault(state.Vars, v));
-            SaveCodec.Write(systemPath, systemState);
-            _saveStore.InvalidateSaveCache(systemPath);
-        }
-        catch (Exception ex)
-        {
-            error = "save write failed: " + ex.Message;
             return false;
         }
 
@@ -588,9 +565,9 @@ internal sealed class RetailSaveTransfer
             error = "file is a multi-slot HBOX bundle; use ImportHboxBundleToSaveDir";
             return false;
         }
-        if (adapter.FormatId == SaveFormatIds.HboxRmmv && probe.IsSystem)
+        if (probe.IsSystem)
         {
-            error = "HBOX system/metadata file cannot be imported into a gameplay slot";
+            error = "system save file cannot be imported into a gameplay slot; use ImportSystemSaveFile";
             return false;
         }
 
@@ -767,37 +744,49 @@ internal sealed class RetailSaveTransfer
             return false;
         }
 
+        string systemPath = _saveStore.ResolveSaveTarget(new SaveTarget("Save/System.sav"));
+        SaveState? pendingSystemState = null;
         Dictionary<int, int>? commonVars = null;
         if (!string.IsNullOrEmpty(commonPayload))
         {
             string? decCommon = LzStringCodec.DecompressFromBase64(commonPayload);
-            if (!string.IsNullOrEmpty(decCommon)
-                && HboxVariableMap.TryParseCommonVariables(decCommon, out Dictionary<int, int> parsedCommon, out _))
+            if (string.IsNullOrEmpty(decCommon))
             {
-                commonVars = parsedCommon;
-                SaveImportResult commonImport = SaveFormatRegistry.HboxRmmv.ImportCommonJson(decCommon, new SaveImportContext
-                {
-                    IsSystem = true,
-                    FileName = "RPG Common"
-                });
-                if (commonImport.Ok && commonImport.State != null)
-                {
-                    string systemPath = _saveStore.ResolveSaveTarget(new SaveTarget("Save/System.sav"));
-                    SaveState systemState = SaveCodec.Read(systemPath) ?? commonImport.State;
-                    systemState.OpaquePayloadBase64 = commonImport.State.OpaquePayloadBase64;
-                    systemState.SourceFormat = SaveFormatIds.HboxRmmv;
-                    systemState.SourceVersion = HboxRmmvSaveAdapter.RmmvVersionNumber;
-                    systemState.SavedAt = DateTime.UtcNow.ToString("o");
-                    SaveCodec.Write(systemPath, systemState);
-                    _saveStore.InvalidateSaveCache(systemPath);
-                    importedCount++;
-                }
+                error = "HBOX bundle RPG Common failed LZString decompression";
+                return false;
+            }
+            if (!HboxVariableMap.TryParseCommonVariables(decCommon, out Dictionary<int, int> parsedCommon, out _))
+            {
+                error = "HBOX bundle RPG Common missing valid gameVariables object";
+                return false;
+            }
+            commonVars = parsedCommon;
+            SaveImportResult commonImport = SaveFormatRegistry.HboxRmmv.ImportCommonJson(decCommon, new SaveImportContext
+            {
+                IsSystem = true,
+                FileName = "RPG Common"
+            });
+            if (!commonImport.Ok || commonImport.State == null)
+            {
+                error = $"HBOX bundle RPG Common: {commonImport.Error}";
+                return false;
+            }
+            pendingSystemState = SaveCodec.Read(systemPath) ?? commonImport.State;
+            pendingSystemState.OpaquePayloadBase64 = commonImport.State.OpaquePayloadBase64;
+            pendingSystemState.SourceFormat = SaveFormatIds.HboxRmmv;
+            pendingSystemState.SourceVersion = HboxRmmvSaveAdapter.RmmvVersionNumber;
+            pendingSystemState.SavedAt = DateTime.UtcNow.ToString("o");
+            if (!SaveSlotStore.ValidateSaveJson(SaveCodec.ToJson(pendingSystemState), out string sysValError))
+            {
+                error = "HBOX bundle RPG Common failed validation: " + sysValError;
+                return false;
             }
         }
 
         (int mapId, string mapFile) = ResolveSafeBedroomMap();
         var sortedSlots = new List<int>(slotPayloads.Keys);
         sortedSlots.Sort();
+        var preparedSlots = new List<(int Slot, SaveState State)>(sortedSlots.Count);
         foreach (int slot in sortedSlots)
         {
             string? decSlot = LzStringCodec.DecompressFromBase64(slotPayloads[slot]);
@@ -821,18 +810,65 @@ internal sealed class RetailSaveTransfer
                 error = $"HBOX bundle slot {slot}: {slotRes.Error}";
                 return false;
             }
-            if (!WriteImportedSlotAndSyncSystem(slotRes.State, slot, out error))
+            if (!SaveSlotStore.ValidateSaveJson(SaveCodec.ToJson(slotRes.State), out string slotValError))
             {
+                error = $"HBOX bundle slot {slot} failed validation: " + slotValError;
                 return false;
             }
-            importedCount++;
+            preparedSlots.Add((slot, slotRes.State));
         }
 
-        if (importedCount == 0)
+        int plannedCount = (pendingSystemState != null ? 1 : 0) + preparedSlots.Count;
+        if (plannedCount == 0)
         {
             error = "HBOX bundle contained no importable slots or RPG Common";
             return false;
         }
+
+        SaveState? finalSystemState = pendingSystemState;
+        if (preparedSlots.Count > 0)
+        {
+            finalSystemState ??= SaveCodec.Read(systemPath) ?? new SaveState();
+            foreach (var (slot, state) in preparedSlots)
+            {
+                int normalizedSlot = slot <= 1 ? 1 : slot;
+                SyncSystemMarkers(finalSystemState, state, normalizedSlot);
+            }
+            if (!SaveSlotStore.ValidateSaveJson(SaveCodec.ToJson(finalSystemState), out string finalSysErr))
+            {
+                error = "HBOX bundle system sync failed validation: " + finalSysErr;
+                return false;
+            }
+        }
+
+        // Persist validated slots and System.json only after all entries succeed in memory.
+        string dir = Path.GetDirectoryName(_saveStore.SavePath) ?? ".";
+        try
+        {
+            foreach (var (slot, state) in preparedSlots)
+            {
+                int normalizedSlot = slot <= 1 ? 1 : slot;
+                string targetPath = Path.Combine(dir, $"save_{normalizedSlot:00}.json");
+                SaveCodec.Write(targetPath, state);
+                _saveStore.InvalidateSaveCache(targetPath);
+                importedCount++;
+            }
+            if (finalSystemState != null)
+            {
+                SaveCodec.Write(systemPath, finalSystemState);
+                _saveStore.InvalidateSaveCache(systemPath);
+                if (pendingSystemState != null)
+                {
+                    importedCount++;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            error = "HBOX bundle write failed: " + ex.Message;
+            return false;
+        }
+
         LastImportNotice = $"Imported {importedCount} HBOX item(s)";
         error = "";
         return true;
@@ -1033,7 +1069,8 @@ internal sealed class RetailSaveTransfer
         AtomicFileIo.WriteText(Path.Combine(destDir, "global.rpgsave"), globalPayload);
         exportedCount++;
 
-        string commonPayload = HboxRmmvSaveAdapter.EncodeCommonPayload(systemState);
+        Dictionary<int, int> commonOverrides = HboxRmmvSaveAdapter.CollectCommonOverrides(slots);
+        string commonPayload = HboxRmmvSaveAdapter.EncodeCommonPayload(systemState, commonOverrides);
         AtomicFileIo.WriteText(Path.Combine(destDir, "common.rpgsave"), commonPayload);
         exportedCount++;
 
@@ -1116,6 +1153,18 @@ internal sealed class RetailSaveTransfer
             : null;
     }
 
+    private static void SyncSystemMarkers(SaveState systemState, SaveState state, int normalizedSlot)
+    {
+        SaveSlotStore.WriteSaveAddress(systemState, new SaveOp { Opcode = 222, Address = Magic.VarBase + 0, Value = normalizedSlot });
+        SaveSlotStore.WriteSaveAddress(systemState, new SaveOp { Opcode = 222, Address = Magic.VarBase + 546, Value = normalizedSlot });
+        SaveSlotStore.MergeMaxSaveVar(systemState, 626, SaveSlotStore.GetVarOrDefault(state.Vars, 531));
+        SaveSlotStore.MergeMaxSaveVar(systemState, 550, SaveSlotStore.GetVarOrDefault(state.Vars, 550));
+        SaveSlotStore.MergeMaxSaveVar(systemState, 503, SaveSlotStore.GetVarOrDefault(state.Vars, 503));
+        SaveSlotStore.MergeMaxSaveVar(systemState, 300, SaveSlotStore.GetVarOrDefault(state.Vars, 300));
+        for (int v = 80; v <= 87; v++) SaveSlotStore.MergeMaxSaveVar(systemState, v, SaveSlotStore.GetVarOrDefault(state.Vars, v));
+        for (int v = 324; v <= 328; v++) SaveSlotStore.MergeMaxSaveVar(systemState, v, SaveSlotStore.GetVarOrDefault(state.Vars, v));
+    }
+
     private bool WriteImportedSlotAndSyncSystem(SaveState state, int slot, out string error)
     {
         string dir = Path.GetDirectoryName(_saveStore.SavePath) ?? ".";
@@ -1126,22 +1175,16 @@ internal sealed class RetailSaveTransfer
             SaveCodec.Write(targetPath, state);
             _saveStore.InvalidateSaveCache(targetPath);
 
+            // Sync System.json slot markers & monotonic progression without downgrading existing System.sav data.
             string systemPath = _saveStore.ResolveSaveTarget(new SaveTarget("Save/System.sav"));
             SaveState systemState = SaveCodec.Read(systemPath) ?? new SaveState();
-            SaveSlotStore.WriteSaveAddress(systemState, new SaveOp { Opcode = 222, Address = Magic.VarBase + 0, Value = normalizedSlot });
-            SaveSlotStore.WriteSaveAddress(systemState, new SaveOp { Opcode = 222, Address = Magic.VarBase + 546, Value = normalizedSlot });
-            SaveSlotStore.MergeMaxSaveVar(systemState, 626, SaveSlotStore.GetVarOrDefault(state.Vars, 531));
-            SaveSlotStore.MergeMaxSaveVar(systemState, 550, SaveSlotStore.GetVarOrDefault(state.Vars, 550));
-            SaveSlotStore.MergeMaxSaveVar(systemState, 503, SaveSlotStore.GetVarOrDefault(state.Vars, 503));
-            SaveSlotStore.MergeMaxSaveVar(systemState, 300, SaveSlotStore.GetVarOrDefault(state.Vars, 300));
-            for (int v = 80; v <= 87; v++) SaveSlotStore.MergeMaxSaveVar(systemState, v, SaveSlotStore.GetVarOrDefault(state.Vars, v));
-            for (int v = 324; v <= 328; v++) SaveSlotStore.MergeMaxSaveVar(systemState, v, SaveSlotStore.GetVarOrDefault(state.Vars, v));
+            SyncSystemMarkers(systemState, state, normalizedSlot);
             SaveCodec.Write(systemPath, systemState);
             _saveStore.InvalidateSaveCache(systemPath);
             error = "";
             return true;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             error = "save write failed: " + ex.Message;
             return false;
