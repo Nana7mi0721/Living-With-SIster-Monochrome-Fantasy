@@ -22,24 +22,7 @@ public partial class TerrainBridge : Godot.Node
     private int _tilesetId;
     private List<uint[]> _layers = new();
 
-    public bool LoadForMap(int mapId, string programsPath)
-    {
-        if (string.IsNullOrWhiteSpace(programsPath))
-        {
-            _terrain = null;
-            _width = 0;
-            _height = 0;
-            return false;
-        }
-        MapDefinition? map = ProgramLoader.LoadMap(programsPath, "", mapId);
-        MapTileData? tiles = MapTileData.LoadAlongside(programsPath);
-        _terrain = (map != null && tiles != null) ? tiles.BuildTerrain(map) : null;
-        _width = _terrain?.Width ?? 0;
-        _height = _terrain?.Height ?? 0;
-        return _terrain != null;
-    }
-
-    public bool LoadMapFromTiles(int mapId, string mapTilesPath, string programsPath)
+    public void ResetState()
     {
         _terrain = null;
         _width = 0;
@@ -49,37 +32,74 @@ public partial class TerrainBridge : Godot.Node
         _mapHeight = 0;
         _tilesetId = 0;
         _layers = new List<uint[]>();
+    }
 
-        if (string.IsNullOrWhiteSpace(mapTilesPath)) return false;
-        MapTileData? tiles = MapTileData.Load(mapTilesPath);
-        MapTileEntry? entry = tiles?.Find(mapId);
-        if (tiles == null || entry == null) return false;
+    public bool LoadForMap(int mapId, string programsPath)
+    {
+        ResetState();
+        if (string.IsNullOrWhiteSpace(programsPath))
+            return false;
 
-        bool hasTileset = false;
-        foreach (MapTileset candidate in tiles.Tilesets)
-        {
-            if (candidate.Index == entry.TilesetId)
-            {
-                hasTileset = true;
-                break;
-            }
-        }
-        if (!hasTileset) return false;
-
-        _mapFile = entry.File;
-        _mapWidth = entry.Width;
-        _mapHeight = entry.Height;
-        _tilesetId = entry.TilesetId;
-        _layers = entry.Layers;
-
-        if (!string.IsNullOrWhiteSpace(programsPath))
+        try
         {
             MapDefinition? map = ProgramLoader.LoadMap(programsPath, "", mapId);
-            _terrain = map != null ? tiles.BuildTerrain(map) : null;
+            MapTileData? tiles = MapTileData.LoadAlongside(programsPath);
+            _terrain = (map != null && tiles != null) ? tiles.BuildTerrain(map) : null;
             _width = _terrain?.Width ?? 0;
             _height = _terrain?.Height ?? 0;
+            return _terrain != null;
         }
-        return true;
+        catch (Exception ex)
+        {
+            ResetState();
+            GD.PushError($"[TerrainBridge] LoadForMap({mapId}) failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    public bool LoadMapFromTiles(int mapId, string mapTilesPath, string programsPath)
+    {
+        ResetState();
+        if (string.IsNullOrWhiteSpace(mapTilesPath)) return false;
+
+        try
+        {
+            MapTileData? tiles = MapTileData.Load(mapTilesPath);
+            MapTileEntry? entry = tiles?.Find(mapId);
+            if (tiles == null || entry == null) return false;
+
+            bool hasTileset = false;
+            foreach (MapTileset candidate in tiles.Tilesets)
+            {
+                if (candidate.Index == entry.TilesetId)
+                {
+                    hasTileset = true;
+                    break;
+                }
+            }
+            if (!hasTileset) return false;
+
+            _mapFile = entry.File;
+            _mapWidth = entry.Width;
+            _mapHeight = entry.Height;
+            _tilesetId = entry.TilesetId;
+            _layers = entry.Layers;
+
+            if (!string.IsNullOrWhiteSpace(programsPath))
+            {
+                MapDefinition? map = ProgramLoader.LoadMap(programsPath, "", mapId);
+                _terrain = map != null ? tiles.BuildTerrain(map) : null;
+                _width = _terrain?.Width ?? 0;
+                _height = _terrain?.Height ?? 0;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            ResetState();
+            GD.PushError($"[TerrainBridge] LoadMapFromTiles({mapId}) failed: {ex.Message}");
+            return false;
+        }
     }
 
     public int Width => _width;

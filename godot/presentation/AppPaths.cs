@@ -21,7 +21,8 @@ public static class AppPaths
             return PackageRoot();
         if (OS.HasFeature("template"))
         {
-            return Path.GetDirectoryName(OS.GetExecutablePath()) ?? "";
+            string? dir = Path.GetDirectoryName(OS.GetExecutablePath());
+            return string.IsNullOrWhiteSpace(dir) ? "" : dir;
         }
         return ProjectSettings.GlobalizePath("res://").TrimEnd('/', '\\');
     }
@@ -33,11 +34,15 @@ public static class AppPaths
         // iOS bundles inject game_data/ and work/all/ directly inside Payload/<App>.app/.
         if (IsIos && OS.HasFeature("template"))
             return ResourceRoot();
-        return Path.GetFullPath(Path.Combine(ResourceRoot(), ".."));
+        string root = ResourceRoot();
+        if (string.IsNullOrWhiteSpace(root))
+            return "";
+        return Path.GetFullPath(Path.Combine(root, ".."));
     }
 
     public static string GameDataDir()
     {
-        return Path.Combine(PackageRoot(), "game_data");
+        string root = PackageRoot();
+        return string.IsNullOrWhiteSpace(root) ? "" : Path.Combine(root, "game_data");
     }
 }

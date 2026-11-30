@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Threading;
 using Godot;
 
 namespace Lwsmf.Presentation;
@@ -26,10 +27,16 @@ public partial class MediaPakReader : RefCounted
     private const int IndexFixed = 22;
     private const ulong DataAlignment = 16;
     private const int StreamBlockSize = 64;
-    private const int GodotReadChunkSize = 64 * 1024;
+    private const int GodotReadChunkSize = 512 * 1024;
+    private const int SharedPoolMaxBytes = 1024 * 1024;
+    private const int LargePoolMaxBytes = 16 * 1024 * 1024;
+    private const int LargePoolMaxSlots = 2;
     private const ulong MaxIndexBytes = 64UL * 1024 * 1024;
     private const ulong MaxEntryBytes = 256UL * 1024 * 1024;
     private const ulong Golden = 0x9E3779B97F4A7C15UL;
+
+    private static readonly object LargePoolGate = new();
+    private static readonly byte[]?[] LargePoolSlots = new byte[LargePoolMaxSlots][];
 
     private static readonly byte[] Magic = "WOLFMPK1"u8.ToArray();
     private static readonly byte[] Seed =
@@ -56,7 +63,6 @@ public partial class MediaPakReader : RefCounted
         long Length { get; }
         long Position { set; }
         void ReadExactly(Span<byte> destination);
-        byte[] ReadBytes(int length);
     }
 
     private sealed class FileStreamAdapter : IPakReaderStream
@@ -76,13 +82,6 @@ public partial class MediaPakReader : RefCounted
         }
 
         public void ReadExactly(Span<byte> destination) => _stream.ReadExactly(destination);
-
-        public byte[] ReadBytes(int length)
-        {
-            byte[] bytes = new byte[length];
-            _stream.ReadExactly(bytes);
-            return bytes;
-        }
 
         public void Dispose() => _stream.Dispose();
     }
@@ -104,9 +103,7 @@ public partial class MediaPakReader : RefCounted
             ulong rawLength = file.GetLength();
             if (rawLength > long.MaxValue)
             {
-                _file.Close();
-                _file.Dispose();
-                _file = null;
+                Dispose();
                 throw new IOException($"File '{path}' exceeds maximum supported length");
             }
             _length = (long)rawLength;
@@ -118,24 +115,24 @@ public partial class MediaPakReader : RefCounted
         {
             set
             {
-                if (_file == null)
-                    throw new IOException("Media pack stream is disposed");
+                Godot.FileAccess file = Volatile.Read(ref _file)
+                    ?? throw new IOException("Media pack stream is disposed");
                 if (value < 0)
                     throw new ArgumentOutOfRangeException(nameof(value));
-                _file.Seek((ulong)value);
+                file.Seek((ulong)value);
             }
         }
 
         public void ReadExactly(Span<byte> destination)
         {
-            if (_file == null)
-                throw new IOException("Media pack stream is disposed");
+            Godot.FileAccess file = Volatile.Read(ref _file)
+                ?? throw new IOException("Media pack stream is disposed");
             int remaining = destination.Length;
             int offset = 0;
             while (remaining > 0)
             {
                 int toRead = Math.Min(remaining, GodotReadChunkSize);
-                byte[] chunk = _file.GetBuffer(toRead);
+                byte[] chunk = file.GetBuffer(toRead);
                 if (chunk.Length != toRead)
                 {
                     throw new EndOfStreamException(
@@ -147,32 +144,14 @@ public partial class MediaPakReader : RefCounted
             }
         }
 
-        public byte[] ReadBytes(int length)
-        {
-            if (_file == null)
-                throw new IOException("Media pack stream is disposed");
-            if (length <= 0)
-                return Array.Empty<byte>();
-            if (length <= GodotReadChunkSize)
-            {
-                byte[] chunk = _file.GetBuffer(length);
-                if (chunk.Length != length)
-                {
-                    throw new EndOfStreamException(
-                        $"Unexpected EOF reading media pack: expected {length} bytes, got {chunk.Length}");
-                }
-                return chunk;
-            }
-            byte[] bytes = new byte[length];
-            ReadExactly(bytes);
-            return bytes;
-        }
-
         public void Dispose()
         {
-            _file?.Close();
-            _file?.Dispose();
-            _file = null;
+            Godot.FileAccess? file = Interlocked.Exchange(ref _file, null);
+            if (file != null && GodotObject.IsInstanceValid(file))
+            {
+                file.Close();
+                file.Dispose();
+            }
         }
     }
 
@@ -183,10 +162,7 @@ public partial class MediaPakReader : RefCounted
     private string _lastError = "";
 
     /// <summary>True after a successful <see cref="Open"/>.</summary>
-    public bool IsOpen
-    {
-        get { lock (_gate) return _file != null; }
-    }
+    public bool IsOpen => Volatile.Read(ref _file) != null;
 
     /// <summary>Number of indexed files.</summary>
     public int Count
@@ -211,6 +187,11 @@ public partial class MediaPakReader : RefCounted
         if (disposing)
         {
             Close();
+        }
+        else
+        {
+            IPakReaderStream? file = Interlocked.Exchange(ref _file, null);
+            file?.Dispose();
         }
         base.Dispose(disposing);
     }
@@ -303,7 +284,7 @@ public partial class MediaPakReader : RefCounted
                     ArrayPool<byte>.Shared.Return(rentedIndex);
                 }
 
-                _file = stream;
+                Volatile.Write(ref _file, stream);
                 _packPath = path;
                 opened = true;
                 return true;
@@ -319,7 +300,7 @@ public partial class MediaPakReader : RefCounted
                 {
                     _entries.Clear();
                     _packPath = "";
-                    _file = null;
+                    Volatile.Write(ref _file, null);
                     stream?.Dispose();
                 }
             }
@@ -344,10 +325,11 @@ public partial class MediaPakReader : RefCounted
 
     private void CloseLocked()
     {
-        _file?.Dispose();
-        _file = null;
+        IPakReaderStream? file = Interlocked.Exchange(ref _file, null);
+        file?.Dispose();
         _entries.Clear();
         _packPath = "";
+        ClearLargeBufferPool();
     }
 
     /// <summary>Canonical paths in index order.</summary>
@@ -394,6 +376,8 @@ public partial class MediaPakReader : RefCounted
     /// </summary>
     public byte[]? Read(string name)
     {
+        Entry entry;
+        byte[] bytes;
         lock (_gate)
         {
             if (_file == null)
@@ -401,39 +385,40 @@ public partial class MediaPakReader : RefCounted
                 _lastError = "media pack is not open";
                 return null;
             }
-            if (!TryFind(name, out Entry? entry) || entry == null)
+            if (!TryFind(name, out Entry? found) || found == null)
             {
                 _lastError = "";
                 return null;
             }
-            if (entry.Size > MaxEntryBytes || entry.Size > (ulong)_file.Length)
+            if (!IsEntryWithinFile(found, _file.Length))
             {
-                _lastError = $"{entry.Path} exceeds maximum readable entry size";
+                _lastError = $"{found.Path} exceeds maximum readable entry size";
                 return null;
             }
 
             try
             {
-                _file.Position = (long)entry.Offset;
-                int size = (int)entry.Size;
-                byte[] bytes = new byte[size];
+                _file.Position = (long)found.Offset;
+                bytes = new byte[(int)found.Size];
                 _file.ReadExactly(bytes);
-                XorBytes(bytes, entry.Offset);
-                uint actual = Crc32(bytes);
-                if (actual != entry.Crc)
-                {
-                    _lastError = $"media pack CRC mismatch for {entry.Path}: expected {entry.Crc:X8}, got {actual:X8}";
-                    return null;
-                }
-                _lastError = "";
-                return bytes;
+                entry = found;
             }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ObjectDisposedException)
             {
                 _lastError = error.Message;
                 return null;
             }
         }
+
+        XorBytes(bytes, entry.Offset);
+        uint actual = Crc32(bytes);
+        if (actual != entry.Crc)
+        {
+            SetLastError($"media pack CRC mismatch for {entry.Path}: expected {entry.Crc:X8}, got {actual:X8}");
+            return null;
+        }
+        SetLastError("");
+        return bytes;
     }
 
     /// <summary>
@@ -442,39 +427,38 @@ public partial class MediaPakReader : RefCounted
     /// </summary>
     public Image? ReadImage(string name)
     {
-        lock (_gate)
+        byte[]? rented = null;
+        try
         {
-            if (!TryReadPooledEntryLocked(name, out Entry entry, out byte[] rented, out int size))
+            if (!TryReadAndDecodeEntry(name, out Entry entry, out rented, out int size))
             {
                 return null;
             }
-            try
+
+            Span<byte> span = rented.AsSpan(0, size);
+            string format = SniffImageFormat(span, Path.GetExtension(entry.Path));
+            var image = new Image();
+            Error err = format switch
             {
-                Span<byte> span = rented.AsSpan(0, size);
-                string format = SniffImageFormat(span, Path.GetExtension(entry.Path));
-                var image = new Image();
-                Error err = format switch
-                {
-                    "png" => image.LoadPngFromBuffer(span),
-                    "jpg" or "jpeg" => image.LoadJpgFromBuffer(span),
-                    "webp" => image.LoadWebpFromBuffer(span),
-                    "bmp" => image.LoadBmpFromBuffer(span),
-                    "tga" => image.LoadTgaFromBuffer(span),
-                    _ => Error.FileUnrecognized
-                };
-                if (err != Error.Ok)
-                {
-                    image.Dispose();
-                    _lastError = $"failed to decode image {entry.Path} ({format}): {err}";
-                    return null;
-                }
-                _lastError = "";
-                return image;
-            }
-            finally
+                "png" => image.LoadPngFromBuffer(span),
+                "jpg" or "jpeg" => image.LoadJpgFromBuffer(span),
+                "webp" => image.LoadWebpFromBuffer(span),
+                "bmp" => image.LoadBmpFromBuffer(span),
+                "tga" => image.LoadTgaFromBuffer(span),
+                _ => Error.FileUnrecognized
+            };
+            if (err != Error.Ok)
             {
-                ArrayPool<byte>.Shared.Return(rented);
+                image.Dispose();
+                SetLastError($"failed to decode image {entry.Path} ({format}): {err}");
+                return null;
             }
+            SetLastError("");
+            return image;
+        }
+        finally
+        {
+            ReturnBuffer(rented);
         }
     }
 
@@ -484,89 +468,194 @@ public partial class MediaPakReader : RefCounted
     /// </summary>
     public AudioStream? ReadAudioStream(string name)
     {
-        lock (_gate)
+        byte[]? rented = null;
+        try
         {
-            if (!TryReadPooledEntryLocked(name, out Entry entry, out byte[] rented, out int size))
+            if (!TryReadAndDecodeEntry(name, out Entry entry, out rented, out int size))
             {
                 return null;
             }
-            try
+
+            ReadOnlySpan<byte> span = rented.AsSpan(0, size);
+            string format = SniffAudioFormat(span, Path.GetExtension(entry.Path));
+            AudioStream? stream = format switch
             {
-                ReadOnlySpan<byte> span = rented.AsSpan(0, size);
-                string format = SniffAudioFormat(span, Path.GetExtension(entry.Path));
-                AudioStream? stream = format switch
-                {
-                    "ogg" => AudioStreamOggVorbis.LoadFromBuffer(span),
-                    "mp3" => AudioStreamMP3.LoadFromBuffer(span),
-                    "wav" => AudioStreamWav.LoadFromBuffer(span.ToArray()),
-                    _ => null
-                };
-                if (stream == null)
-                {
-                    _lastError = $"failed to decode audio {entry.Path} ({format})";
-                    return null;
-                }
-                _lastError = "";
-                return stream;
+                "ogg" => AudioStreamOggVorbis.LoadFromBuffer(span),
+                "mp3" => AudioStreamMP3.LoadFromBuffer(span),
+                "wav" => AudioStreamWav.LoadFromBuffer(span, null!),
+                _ => null
+            };
+            if (stream == null)
+            {
+                SetLastError($"failed to decode audio {entry.Path} ({format})");
+                return null;
             }
-            finally
+            SetLastError("");
+            return stream;
+        }
+        finally
+        {
+            ReturnBuffer(rented);
+        }
+    }
+
+    private bool TryReadAndDecodeEntry(string name, out Entry entry, out byte[]? rented, out int size)
+    {
+        entry = null!;
+        rented = null;
+        size = 0;
+
+        byte[]? buf = null;
+        try
+        {
+            lock (_gate)
             {
-                ArrayPool<byte>.Shared.Return(rented);
+                if (_file == null)
+                {
+                    _lastError = "media pack is not open";
+                    return false;
+                }
+                if (!TryFind(name, out Entry? found) || found == null)
+                {
+                    _lastError = "";
+                    return false;
+                }
+                if (!IsEntryWithinFile(found, _file.Length))
+                {
+                    _lastError = $"{found.Path} exceeds maximum readable entry size";
+                    return false;
+                }
+                size = (int)found.Size;
+                if (size <= 0)
+                {
+                    _lastError = $"media pack entry {found.Path} is empty";
+                    return false;
+                }
+
+                buf = RentBuffer(size);
+                _file.Position = (long)found.Offset;
+                _file.ReadExactly(buf.AsSpan(0, size));
+                entry = found;
+            }
+
+            Span<byte> span = buf.AsSpan(0, size);
+            XorBytes(span, entry.Offset);
+            uint actual = Crc32(span);
+            if (actual != entry.Crc)
+            {
+                SetLastError($"media pack CRC mismatch for {entry.Path}: expected {entry.Crc:X8}, got {actual:X8}");
+                return false;
+            }
+
+            rented = buf;
+            buf = null;
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ObjectDisposedException or ArgumentException)
+        {
+            SetLastError(error.Message);
+            return false;
+        }
+        finally
+        {
+            ReturnBuffer(buf);
+        }
+    }
+
+    private void SetLastError(string error)
+    {
+        lock (_gate)
+        {
+            _lastError = error;
+        }
+    }
+
+    private static bool IsEntryWithinFile(Entry entry, long fileLength)
+    {
+        if (fileLength < 0)
+            return false;
+        ulong len = (ulong)fileLength;
+        return entry.Size <= MaxEntryBytes && entry.Offset <= len && entry.Size <= len - entry.Offset;
+    }
+
+    private static byte[] RentBuffer(int size)
+    {
+        if (size <= SharedPoolMaxBytes)
+            return ArrayPool<byte>.Shared.Rent(size);
+
+        if (size <= LargePoolMaxBytes)
+        {
+            lock (LargePoolGate)
+            {
+                int bestIndex = -1;
+                int bestLen = int.MaxValue;
+                for (int i = 0; i < LargePoolSlots.Length; i++)
+                {
+                    byte[]? candidate = LargePoolSlots[i];
+                    if (candidate != null && candidate.Length >= size && candidate.Length < bestLen)
+                    {
+                        bestIndex = i;
+                        bestLen = candidate.Length;
+                    }
+                }
+                if (bestIndex >= 0)
+                {
+                    byte[] reused = LargePoolSlots[bestIndex]!;
+                    LargePoolSlots[bestIndex] = null;
+                    return reused;
+                }
+            }
+        }
+        return new byte[size];
+    }
+
+    private static void ReturnBuffer(byte[]? buf)
+    {
+        if (buf == null || buf.Length == 0)
+            return;
+        if (buf.Length <= SharedPoolMaxBytes)
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+            return;
+        }
+        if (buf.Length <= LargePoolMaxBytes)
+        {
+            lock (LargePoolGate)
+            {
+                int emptyIndex = -1;
+                int smallestIndex = -1;
+                int smallestLen = int.MaxValue;
+                for (int i = 0; i < LargePoolSlots.Length; i++)
+                {
+                    byte[]? slot = LargePoolSlots[i];
+                    if (slot == null)
+                    {
+                        emptyIndex = i;
+                        break;
+                    }
+                    if (slot.Length < smallestLen)
+                    {
+                        smallestLen = slot.Length;
+                        smallestIndex = i;
+                    }
+                }
+                if (emptyIndex >= 0)
+                {
+                    LargePoolSlots[emptyIndex] = buf;
+                }
+                else if (smallestIndex >= 0 && buf.Length > smallestLen)
+                {
+                    LargePoolSlots[smallestIndex] = buf;
+                }
             }
         }
     }
 
-    private bool TryReadPooledEntryLocked(string name, out Entry entry, out byte[] rented, out int size)
+    private static void ClearLargeBufferPool()
     {
-        entry = null!;
-        rented = Array.Empty<byte>();
-        size = 0;
-
-        if (_file == null)
+        lock (LargePoolGate)
         {
-            _lastError = "media pack is not open";
-            return false;
-        }
-        if (!TryFind(name, out Entry? found) || found == null)
-        {
-            _lastError = "";
-            return false;
-        }
-        if (found.Size > MaxEntryBytes || found.Size > (ulong)_file.Length)
-        {
-            _lastError = $"{found.Path} exceeds maximum readable entry size";
-            return false;
-        }
-        size = (int)found.Size;
-        if (size <= 0)
-        {
-            _lastError = $"media pack entry {found.Path} is empty";
-            return false;
-        }
-
-        byte[] buf = ArrayPool<byte>.Shared.Rent(size);
-        try
-        {
-            _file.Position = (long)found.Offset;
-            Span<byte> span = buf.AsSpan(0, size);
-            _file.ReadExactly(span);
-            XorBytes(span, found.Offset);
-            uint actual = Crc32(span);
-            if (actual != found.Crc)
-            {
-                ArrayPool<byte>.Shared.Return(buf);
-                _lastError = $"media pack CRC mismatch for {found.Path}: expected {found.Crc:X8}, got {actual:X8}";
-                return false;
-            }
-            entry = found;
-            rented = buf;
-            return true;
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-            ArrayPool<byte>.Shared.Return(buf);
-            _lastError = error.Message;
-            return false;
+            Array.Clear(LargePoolSlots, 0, LargePoolSlots.Length);
         }
     }
 

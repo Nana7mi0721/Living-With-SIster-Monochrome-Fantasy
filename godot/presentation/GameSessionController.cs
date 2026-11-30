@@ -86,19 +86,30 @@ public partial class GameSessionController : Node
         return _endFrameSessionPacked;
     }
 
+    private const long MaxCrashLogBytes = 512L * 1024L;
+
     /// <summary>Wire the session to the live VM and the GDScript root. Call before StartTitle.</summary>
     public void Setup(VmController vm, Godot.Control ui) => Setup(vm, ui, "");
 
     public void Setup(VmController vm, Godot.Control ui, string savePath)
     {
-        _vm = vm;
-        _ui = ui;
-        LastError = "";
-        _faultReported = false;
-        _savePath = savePath.Length > 0 ? savePath : DefaultSavePath();
-        _session = new GameSession(vm, new CallableView(ui), DefaultDataPath(), _savePath);
-        vm.SaveDirectory = Path.GetDirectoryName(_session.SavePath) ?? "";
-        Generation++;
+        try
+        {
+            _vm = vm;
+            _ui = ui;
+            LastError = "";
+            _faultReported = false;
+            _savePath = savePath.Length > 0 ? savePath : DefaultSavePath();
+            _session = new GameSession(vm, new CallableView(ui), DefaultDataPath(), _savePath);
+            vm.SaveDirectory = Path.GetDirectoryName(_session.SavePath) ?? "";
+            Generation++;
+        }
+        catch (Exception ex)
+        {
+            _session = null;
+            LastError = ex.Message;
+            WriteCrashLog(ex.ToString());
+        }
     }
 
     /// <summary>
@@ -108,11 +119,20 @@ public partial class GameSessionController : Node
     public bool Rebuild()
     {
         if (_vm == null || _ui == null) return false;
-        LastError = "";
-        _faultReported = false;
-        _vm.ResetSessionState();
-        Setup(_vm, _ui, _savePath);
-        return true;
+        try
+        {
+            LastError = "";
+            _faultReported = false;
+            _vm.ResetSessionState();
+            Setup(_vm, _ui, _savePath);
+            return _session != null;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            WriteCrashLog(ex.ToString());
+            return false;
+        }
     }
 
     public void TrimManagedMemory(bool aggressive = false)
@@ -142,11 +162,11 @@ public partial class GameSessionController : Node
         if (_session != null) _session.AutoPickChoice = value;
     }
 
-    public bool StartTitle() => _session?.StartTitle() ?? false;
+    public bool StartTitle() => TrySessionBool(s => s.StartTitle());
 
     /// <summary>CE43 draws the title rows; the view drives it through this pair.</summary>
-    public bool SetTitleMenuVisible(bool visible) => _session?.SetTitleMenuVisible(visible) ?? false;
-    public void RestartTitleMenu() => _session?.RestartTitleMenu();
+    public bool SetTitleMenuVisible(bool visible) => TrySessionBool(s => s.SetTitleMenuVisible(visible));
+    public void RestartTitleMenu() => TrySessionAction(s => s.RestartTitleMenu());
     public void AdvanceFrame()
     {
         if (_session == null) return;
@@ -177,183 +197,220 @@ public partial class GameSessionController : Node
             }
         }
     }
-    public bool SaveGame() => _session?.SaveGame() ?? false;
-    public bool SaveGameToSlot(int slot, bool refreshUi = true) => _session?.SaveGameToSlot(slot, refreshUi) ?? false;
-    public void RefreshSaveUiForSlot(int slot) => _session?.RefreshSaveUiForSlot(slot);
-    public void InvalidateSaveCache() => _session?.InvalidateSaveCache();
-    public bool LoadGame() => _session?.LoadGame() ?? false;
-    public bool LoadGameFrom(string path) => _session?.LoadGameFrom(path) ?? false;
-    public bool LoadGameFromSlot(int slot) => _session?.LoadGameFromSlot(slot) ?? false;
-    public bool SaveQuick() => _session?.SaveGameTo(QuickSavePath()) ?? false;
-    public bool LoadQuick() => _session?.LoadGameFrom(QuickSavePath()) ?? false;
+    public bool SaveGame() => TrySessionBool(s => s.SaveGame());
+    public bool SaveGameToSlot(int slot, bool refreshUi = true) => TrySessionBool(s => s.SaveGameToSlot(slot, refreshUi));
+    public void RefreshSaveUiForSlot(int slot) => TrySessionAction(s => s.RefreshSaveUiForSlot(slot));
+    public void InvalidateSaveCache() => TrySessionAction(s => s.InvalidateSaveCache());
+    public bool LoadGame() => TrySessionBool(s => s.LoadGame());
+    public bool LoadGameFrom(string path) => TrySessionBool(s => s.LoadGameFrom(path));
+    public bool LoadGameFromSlot(int slot) => TrySessionBool(s => s.LoadGameFromSlot(slot));
+    public bool SaveQuick() => TrySessionBool(s => s.SaveGameTo(QuickSavePath()));
+    public bool LoadQuick() => TrySessionBool(s => s.LoadGameFrom(QuickSavePath()));
     /// <summary>Same load entry point, kept distinct for callers that want the status line.</summary>
-    public bool LoadGameWithStatus() => _session?.LoadGame() ?? false;
+    public bool LoadGameWithStatus() => TrySessionBool(s => s.LoadGame());
     /// <summary>True when the last successful load came from the .bak rotation.</summary>
     public bool LoadedFromBackup => _session?.LoadedFromBackup ?? false;
     /// <summary>"main", "backup" or "none" for the last load attempt.</summary>
     public string LoadedFrom => _session?.LoadedFromName ?? "none";
     public bool LoadRetailSave(string path, int slotIndex = 0) =>
-        _session?.LoadRetailSave(path, slotIndex) ?? false;
+        TrySessionBool(s => s.LoadRetailSave(path, slotIndex));
 
     /// <summary>Validate save JSON and return an empty string on success or an error message.</summary>
-    public string ValidateSaveJson(string json) =>
-        GameSession.ValidateSaveJson(json, out string error) ? "" : error;
+    public string ValidateSaveJson(string json)
+    {
+        try
+        {
+            return GameSession.ValidateSaveJson(json, out string error) ? "" : error;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return ex.Message;
+        }
+    }
 
     /// <summary>Import a retail .sav file into save_NN.json without altering the live session.</summary>
-    public bool ImportRetailSaveToSlot(string savPath, int targetSlot)
-    {
-        if (_session == null)
-        {
-            LastError = "session not initialized";
-            return false;
-        }
-        bool ok = _session.ImportRetailSaveToSlot(savPath, targetSlot, out string error);
-        LastError = ok ? "" : error;
-        return ok;
-    }
+    public bool ImportRetailSaveToSlot(string savPath, int targetSlot) =>
+        TrySessionTransfer((GameSession s, out string error) => s.ImportRetailSaveToSlot(savPath, targetSlot, out error));
 
     /// <summary>Import a retail System.sav file into System.json without altering the live session.</summary>
     public bool ImportRetailSystemSave(string savPath) => ImportRetailSystemSaveTo(savPath, "System.sav");
 
     /// <summary>Import a retail System.sav or system2.sav file into its matching JSON file without altering the live session.</summary>
-    public bool ImportRetailSystemSaveTo(string savPath, string targetFileName)
-    {
-        if (_session == null)
-        {
-            LastError = "session not initialized";
-            return false;
-        }
-        bool ok = _session.ImportRetailSystemSaveTo(savPath, targetFileName, out string error);
-        LastError = ok ? "" : error;
-        return ok;
-    }
+    public bool ImportRetailSystemSaveTo(string savPath, string targetFileName) =>
+        TrySessionTransfer((GameSession s, out string error) => s.ImportRetailSystemSaveTo(savPath, targetFileName, out error));
 
     /// <summary>Validate a retail .sav file and return an empty string on success or an error message.</summary>
-    public string ValidateRetailSave(string savPath) =>
-        GameSession.ValidateRetailSave(savPath, out string error) ? "" : error;
+    public string ValidateRetailSave(string savPath)
+    {
+        try
+        {
+            return GameSession.ValidateRetailSave(savPath, out string error) ? "" : error;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return ex.Message;
+        }
+    }
 
     /// <summary>Export one 1-based slot into a retail WOLF .sav file.</summary>
-    public bool ExportSlotToRetailSav(int slot, string destPath)
-    {
-        if (_session == null)
-        {
-            LastError = "session not initialized";
-            return false;
-        }
-        bool ok = _session.ExportSlotToRetailSav(slot, destPath, out string error);
-        LastError = ok ? "" : error;
-        return ok;
-    }
+    public bool ExportSlotToRetailSav(int slot, string destPath) =>
+        TrySessionTransfer((GameSession s, out string error) => s.ExportSlotToRetailSav(slot, destPath, out error));
 
     /// <summary>Export System.json into a retail WOLF System.sav file.</summary>
-    public bool ExportSystemToRetailSav(string destPath)
-    {
-        if (_session == null)
-        {
-            LastError = "session not initialized";
-            return false;
-        }
-        bool ok = _session.ExportSystemToRetailSav(destPath, out string error);
-        LastError = ok ? "" : error;
-        return ok;
-    }
+    public bool ExportSystemToRetailSav(string destPath) =>
+        TrySessionTransfer((GameSession s, out string error) => s.ExportSystemToRetailSav(destPath, out error));
 
     /// <summary>Export all slots and optional thumbnails as retail .sav files into destDir; returns count or -1 on error.</summary>
-    public int ExportAllToRetailSavDir(string destDir, bool includeThumbnails = true)
-    {
-        if (_session == null)
-        {
-            LastError = "session not initialized";
-            return -1;
-        }
-        bool ok = _session.ExportAllToRetailSavDir(destDir, includeThumbnails, out int count, out string error);
-        LastError = ok ? "" : error;
-        return ok ? count : -1;
-    }
+    public int ExportAllToRetailSavDir(string destDir, bool includeThumbnails = true) =>
+        TrySessionCountTransfer((GameSession s, out int count, out string error) =>
+            s.ExportAllToRetailSavDir(destDir, includeThumbnails, out count, out error));
 
     /// <summary>Probe any supported save file by content and return a JSON probe report.</summary>
-    public string ProbeSaveFile(string path) => GameSession.ProbeSaveFile(path);
+    public string ProbeSaveFile(string path)
+    {
+        try
+        {
+            return GameSession.ProbeSaveFile(path);
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            WriteCrashLog(ex.ToString());
+            return "{\"ok\":false,\"error\":\"" + ex.Message.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"}";
+        }
+    }
 
     /// <summary>Content-first auto-detect import into save_NN.json without altering the live session.</summary>
-    public bool ImportSaveFileToSlot(string path, int slot)
-    {
-        if (_session == null)
-        {
-            LastError = "session not initialized";
-            return false;
-        }
-        bool ok = _session.ImportSaveFileToSlot(path, slot, out string error);
-        LastError = ok ? "" : error;
-        return ok;
-    }
+    public bool ImportSaveFileToSlot(string path, int slot) =>
+        TrySessionTransfer((GameSession s, out string error) => s.ImportSaveFileToSlot(path, slot, out error));
 
     /// <summary>Content-first auto-detect system save import (Steam/DLsite WOLF, Native JSON, or HBOX RPG Common).</summary>
-    public bool ImportSystemSaveFile(string path, string targetFileName = "System.json")
-    {
-        if (_session == null)
-        {
-            LastError = "session not initialized";
-            return false;
-        }
-        bool ok = _session.ImportSystemSaveFile(path, targetFileName, out string error);
-        LastError = ok ? "" : error;
-        return ok;
-    }
+    public bool ImportSystemSaveFile(string path, string targetFileName = "System.json") =>
+        TrySessionTransfer((GameSession s, out string error) => s.ImportSystemSaveFile(path, targetFileName, out error));
 
     /// <summary>Import a multi-slot HBOX localStorage JSON dump into the save directory; returns imported count or -1 on error.</summary>
-    public int ImportHboxBundleToSaveDir(string path)
-    {
-        if (_session == null)
-        {
-            LastError = "session not initialized";
-            return -1;
-        }
-        bool ok = _session.ImportHboxBundleToSaveDir(path, out int count, out string error);
-        LastError = ok ? "" : error;
-        return ok ? count : -1;
-    }
+    public int ImportHboxBundleToSaveDir(string path) =>
+        TrySessionCountTransfer((GameSession s, out int count, out string error) =>
+            s.ImportHboxBundleToSaveDir(path, out count, out error));
 
     /// <summary>Export one 1-based slot to a target format (steam.wolf, dlsite.wolf, hbox.rmmv, native.json).</summary>
-    public bool ExportSlotToFormat(int slot, string formatId, string destPath)
+    public bool ExportSlotToFormat(int slot, string formatId, string destPath) =>
+        TrySessionTransfer((GameSession s, out string error) => s.ExportSlotToFormat(slot, formatId, destPath, out error));
+
+    /// <summary>Export all existing slots into destDir in a target format; returns file count or -1 on error.</summary>
+    public int ExportAllToFormatDir(string formatId, string destDir, bool includeThumbnails = true) =>
+        TrySessionCountTransfer((GameSession s, out int count, out string error) =>
+            s.ExportAllToFormatDir(formatId, destDir, includeThumbnails, out count, out error));
+
+    /// <summary>Return a JSON array summarizing all existing save_01..99.json slots.</summary>
+    public string GetExistingSlotsJson()
+    {
+        if (_session == null) return "[]";
+        try
+        {
+            return _session.GetExistingSlotsJson();
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            WriteCrashLog(ex.ToString());
+            return "[]";
+        }
+    }
+
+    public void MoveLeader(int dx, int dy, int facing) => TrySessionAction(s => s.MoveLeader(dx, dy, facing));
+    public void PressActionKey() => TrySessionAction(s => s.PressActionKey());
+    public void PickChoice(int index) => TrySessionAction(s => s.PickChoice(index));
+    public void SelectTitleChoice(int index) => TrySessionAction(s => s.SelectTitleChoice(index));
+    public void CancelChoice() => TrySessionAction(s => s.CancelChoice());
+    public void DismissMessage() => TrySessionAction(s => s.DismissMessage());
+    public void ShowMessage(string text, int face) => TrySessionAction(s => s.ShowMessage(text, face));
+    public void NotifyMessageClosed() => TrySessionAction(s => s.NotifyMessageClosed());
+    public void ShowChoices(string[] options) => TrySessionAction(s => s.ShowChoices(options));
+    public void QueueTeleport(int target, int map, int x, int y, int options) =>
+        TrySessionAction(s => s.QueueTeleport(target, map, x, y, options));
+
+    public void Fail(string reason) => TrySessionAction(s => s.Fail(reason));
+
+    private delegate bool SessionTransferCall(GameSession session, out string error);
+    private delegate bool SessionCountTransferCall(GameSession session, out int count, out string error);
+
+    private bool TrySessionBool(Func<GameSession, bool> action)
     {
         if (_session == null)
         {
             LastError = "session not initialized";
             return false;
         }
-        bool ok = _session.ExportSlotToFormat(slot, formatId, destPath, out string error);
-        LastError = ok ? "" : error;
-        return ok;
+        try
+        {
+            return action(_session);
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            WriteCrashLog(ex.ToString());
+            return false;
+        }
     }
 
-    /// <summary>Export all existing slots into destDir in a target format; returns file count or -1 on error.</summary>
-    public int ExportAllToFormatDir(string formatId, string destDir, bool includeThumbnails = true)
+    private void TrySessionAction(Action<GameSession> action)
+    {
+        if (_session == null) return;
+        try
+        {
+            action(_session);
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            WriteCrashLog(ex.ToString());
+        }
+    }
+
+    private bool TrySessionTransfer(SessionTransferCall action)
+    {
+        if (_session == null)
+        {
+            LastError = "session not initialized";
+            return false;
+        }
+        try
+        {
+            bool ok = action(_session, out string error);
+            LastError = ok ? "" : error;
+            return ok;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            WriteCrashLog(ex.ToString());
+            return false;
+        }
+    }
+
+    private int TrySessionCountTransfer(SessionCountTransferCall action)
     {
         if (_session == null)
         {
             LastError = "session not initialized";
             return -1;
         }
-        bool ok = _session.ExportAllToFormatDir(formatId, destDir, includeThumbnails, out int count, out string error);
-        LastError = ok ? "" : error;
-        return ok ? count : -1;
+        try
+        {
+            bool ok = action(_session, out int count, out string error);
+            LastError = ok ? "" : error;
+            return ok ? count : -1;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            WriteCrashLog(ex.ToString());
+            return -1;
+        }
     }
-
-    /// <summary>Return a JSON array summarizing all existing save_01..99.json slots.</summary>
-    public string GetExistingSlotsJson() => _session?.GetExistingSlotsJson() ?? "[]";
-    public void MoveLeader(int dx, int dy, int facing) => _session?.MoveLeader(dx, dy, facing);
-    public void PressActionKey() => _session?.PressActionKey();
-    public void PickChoice(int index) => _session?.PickChoice(index);
-    public void SelectTitleChoice(int index) => _session?.SelectTitleChoice(index);
-    public void CancelChoice() => _session?.CancelChoice();
-    public void DismissMessage() => _session?.DismissMessage();
-    public void ShowMessage(string text, int face) => _session?.ShowMessage(text, face);
-    public void NotifyMessageClosed() => _session?.NotifyMessageClosed();
-    public void ShowChoices(string[] options) => _session?.ShowChoices(options);
-    public void QueueTeleport(int target, int map, int x, int y, int options) =>
-        _session?.QueueTeleport(target, map, x, y, options);
-
-    public void Fail(string reason) => _session?.Fail(reason);
 
     private static string DefaultDataPath() => Path.Combine(AppPaths.GameDataDir(), "programs.json");
 
@@ -362,6 +419,11 @@ public partial class GameSessionController : Node
         try
         {
             string path = ProjectSettings.GlobalizePath("user://crash.log");
+            var info = new FileInfo(path);
+            if (info.Exists && info.Length >= MaxCrashLogBytes)
+            {
+                File.Move(path, path + ".1", overwrite: true);
+            }
             File.AppendAllText(path,
                 $"[{DateTime.UtcNow:O}] {detail}{System.Environment.NewLine}{System.Environment.NewLine}");
         }
@@ -406,7 +468,7 @@ public partial class GameSessionController : Node
 
         private static bool TryGetInt(Godot.Collections.Dictionary dict, string key, out int value)
         {
-            if (dict.TryGetValue(key, out Variant raw) && raw.VariantType != Variant.Type.Nil)
+            if (dict.TryGetValue(key, out Variant raw) && raw.VariantType == Variant.Type.Int)
             {
                 value = raw.AsInt32();
                 return true;
@@ -419,71 +481,72 @@ public partial class GameSessionController : Node
             TryGetInt(dict, key, out int value) ? value : fallback;
 
         private static string GetString(Godot.Collections.Dictionary dict, string key, string fallback) =>
-            dict.TryGetValue(key, out Variant raw) && raw.VariantType != Variant.Type.Nil
+            dict.TryGetValue(key, out Variant raw)
+            && (raw.VariantType == Variant.Type.String || raw.VariantType == Variant.Type.StringName)
                 ? raw.AsString()
                 : fallback;
 
         private static bool GetBool(Godot.Collections.Dictionary dict, string key, bool fallback) =>
-            dict.TryGetValue(key, out Variant raw) && raw.VariantType != Variant.Type.Nil
+            dict.TryGetValue(key, out Variant raw) && raw.VariantType == Variant.Type.Bool
                 ? raw.AsBool()
                 : fallback;
 
-        public void SetStatus(string line)
+        private void CallHost(StringName method, params Variant[] args)
         {
-            if (HostAlive) _host.Call("_on_session_status", line);
+            if (!HostAlive) return;
+            try
+            {
+                _host.Call(method, args);
+            }
+            catch (Exception ex)
+            {
+                GD.PushError($"[GameSessionController] host call '{method}' failed: {ex.Message}");
+            }
         }
 
-        public void SetMapHud(int x, int y, string text)
+        private bool TryCallHost(StringName method, out Variant result)
         {
-            if (HostAlive) _host.Call("_on_session_hud", x, y, text);
+            result = default;
+            if (!HostAlive) return false;
+            try
+            {
+                result = _host.Call(method);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                GD.PushError($"[GameSessionController] host call '{method}' failed: {ex.Message}");
+                return false;
+            }
         }
 
-        public void ShowMap(MapDefinition map, MapRuntime runtime, int leaderX, int leaderY)
-        {
-            if (HostAlive) _host.Call("_on_session_map", map.Id, leaderX, leaderY);
-        }
+        public void SetStatus(string line) => CallHost("_on_session_status", line);
 
-        public void ShowMessage(string text, int face)
-        {
-            if (HostAlive) _host.Call("_on_message", text, face);
-        }
+        public void SetMapHud(int x, int y, string text) => CallHost("_on_session_hud", x, y, text);
 
-        public void HideMessage()
-        {
-            if (HostAlive) _host.Call("_on_message_closed");
-        }
+        public void ShowMap(MapDefinition map, MapRuntime runtime, int leaderX, int leaderY) =>
+            CallHost("_on_session_map", map.Id, leaderX, leaderY);
 
-        public void ShowChoices(string[] options, int selected)
-        {
-            if (HostAlive) _host.Call("_on_choices", options, selected);
-        }
+        public void ShowMessage(string text, int face) => CallHost("_on_message", text, face);
 
-        public void HideChoices()
-        {
-            if (HostAlive) _host.Call("_on_choices_closed");
-        }
+        public void HideMessage() => CallHost("_on_message_closed");
 
-        public void OnLoadCompleted()
-        {
-            if (HostAlive) _host.Call("_on_load_completed");
-        }
+        public void ShowChoices(string[] options, int selected) => CallHost("_on_choices", options, selected);
 
-        public void ClearPictures()
-        {
-            if (HostAlive) _host.Call("_on_clear_pictures");
-        }
+        public void HideChoices() => CallHost("_on_choices_closed");
 
-        public void RestorePictures(IReadOnlyList<SavedPicture> pictures)
-        {
-            if (HostAlive) _host.Call("_on_restore_pictures", JsonSerializer.Serialize(pictures, LwsmfJsonContext.Default.IReadOnlyListSavedPicture));
-        }
+        public void OnLoadCompleted() => CallHost("_on_load_completed");
+
+        public void ClearPictures() => CallHost("_on_clear_pictures");
+
+        public void RestorePictures(IReadOnlyList<SavedPicture> pictures) =>
+            CallHost("_on_restore_pictures", JsonSerializer.Serialize(pictures, LwsmfJsonContext.Default.IReadOnlyListSavedPicture));
 
         public IReadOnlyList<SavedPicture> SnapshotPictures()
         {
             var result = new List<SavedPicture>();
-            if (!HostAlive) return result;
-            Variant raw = _host.Call("_on_snapshot_pictures");
-            if (raw.VariantType != Variant.Type.Array) return result;
+            if (!TryCallHost("_on_snapshot_pictures", out Variant raw) || raw.VariantType != Variant.Type.Array)
+                return result;
             foreach (var item in raw.AsGodotArray())
             {
                 if (item.VariantType != Variant.Type.Dictionary) continue;
@@ -502,7 +565,7 @@ public partial class GameSessionController : Node
                 {
                     foreach (var arg in argsVar.AsGodotArray())
                     {
-                        saved.Args.Add(arg.AsInt32());
+                        saved.Args.Add(arg.VariantType == Variant.Type.Int ? arg.AsInt32() : 0);
                     }
                 }
                 if (entry.TryGetValue("flags", out Variant flagsVar) && flagsVar.VariantType == Variant.Type.Dictionary)
@@ -524,17 +587,14 @@ public partial class GameSessionController : Node
             return result;
         }
 
-        public void RestoreAudio(IReadOnlyList<SavedAudio> audio)
-        {
-            if (HostAlive) _host.Call("_on_restore_audio", JsonSerializer.Serialize(audio, LwsmfJsonContext.Default.IReadOnlyListSavedAudio));
-        }
+        public void RestoreAudio(IReadOnlyList<SavedAudio> audio) =>
+            CallHost("_on_restore_audio", JsonSerializer.Serialize(audio, LwsmfJsonContext.Default.IReadOnlyListSavedAudio));
 
         public IReadOnlyList<SavedAudio> SnapshotAudio()
         {
             var result = new List<SavedAudio>();
-            if (!HostAlive) return result;
-            Variant raw = _host.Call("_on_snapshot_audio");
-            if (raw.VariantType != Variant.Type.Array) return result;
+            if (!TryCallHost("_on_snapshot_audio", out Variant raw) || raw.VariantType != Variant.Type.Array)
+                return result;
             foreach (var item in raw.AsGodotArray())
             {
                 if (item.VariantType != Variant.Type.Dictionary) continue;
@@ -554,8 +614,13 @@ public partial class GameSessionController : Node
             return result;
         }
 
-        public bool HasMessage => HostAlive && _host.Call("_on_has_message").AsBool();
+        public bool HasMessage =>
+            TryCallHost("_on_has_message", out Variant raw) && raw.VariantType == Variant.Type.Bool && raw.AsBool();
 
-        public string MessageText => HostAlive ? _host.Call("_on_message_text").AsString() : "";
+        public string MessageText =>
+            TryCallHost("_on_message_text", out Variant raw)
+            && (raw.VariantType == Variant.Type.String || raw.VariantType == Variant.Type.StringName)
+                ? raw.AsString()
+                : "";
     }
 }

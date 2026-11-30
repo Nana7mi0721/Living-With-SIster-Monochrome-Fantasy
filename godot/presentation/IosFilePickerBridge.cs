@@ -55,12 +55,12 @@ public partial class IosFilePickerBridge : RefCounted
     {
         if (!OperatingSystem.IsIOS())
         {
-            return _emptyResult;
+            return EmptyResult();
         }
 
         if (lwsmf_ios_poll_picker_result(_pollBuf, _pollBuf.Length, out int status) == 0)
         {
-            return _emptyResult;
+            return EmptyResult();
         }
 
         int nulIndex = Array.IndexOf(_pollBuf, (byte)0);
@@ -71,5 +71,14 @@ public partial class IosFilePickerBridge : RefCounted
             ["status"] = status,
             ["path"] = path,
         };
+    }
+
+    private Godot.Collections.Dictionary EmptyResult()
+    {
+        if (_emptyResult.Count > 0)
+        {
+            _emptyResult.Clear();
+        }
+        return _emptyResult;
     }
 }

@@ -145,6 +145,11 @@ public partial class VmController : Node, IHost, IVmSession
     /// <summary>Last human-readable load failure on this bridge.</summary>
     public string LastError { get; private set; } = "";
 
+    public VmController()
+    {
+        Vm.Host = this;
+    }
+
     public override void _Ready()
     {
         Vm.Host = this;
@@ -518,6 +523,7 @@ public partial class VmController : Node, IHost, IVmSession
 
     private const int PicJsonBuilderInitialCapacity = 4096;
     private const int PicJsonBuilderMaxCapacity = 64 * 1024;
+    private const int MaxPictureQueueSize = 4096;
     private readonly System.Collections.Generic.List<PictureCmd> _pictureQueue = new();
     private readonly System.Text.StringBuilder _picJsonSb = new(PicJsonBuilderInitialCapacity);
     private readonly List<int> _pictureKeysToRemove = new();
@@ -591,8 +597,27 @@ public partial class VmController : Node, IHost, IVmSession
     {
         if (value == null) { sb.Append("\"\""); return; }
         sb.Append('"');
-        foreach (char c in value)
+        for (int i = 0; i < value.Length; i++)
         {
+            char c = value[i];
+            if (char.IsHighSurrogate(c))
+            {
+                if (i + 1 < value.Length && char.IsLowSurrogate(value[i + 1]))
+                {
+                    sb.Append(c);
+                    sb.Append(value[++i]);
+                }
+                else
+                {
+                    sb.Append('\uFFFD');
+                }
+                continue;
+            }
+            if (char.IsLowSurrogate(c))
+            {
+                sb.Append('\uFFFD');
+                continue;
+            }
             switch (c)
             {
                 case '"': sb.Append("\\\""); break;
@@ -664,6 +689,10 @@ public partial class VmController : Node, IHost, IVmSession
             return;
         if (QueuePictureSignals)
         {
+            if (_pictureQueue.Count >= MaxPictureQueueSize)
+            {
+                _pictureQueue.RemoveRange(0, MaxPictureQueueSize / 2);
+            }
             _pictureQueue.Add(cmd);
             return;
         }
@@ -775,7 +804,7 @@ public partial class VmController : Node, IHost, IVmSession
     {
         if (_pictureStateTarget == null || !GodotObject.IsInstanceValid(_pictureStateTarget)) return null;
         Variant answer = _pictureStateTarget.Call(_pictureStateMethod, number, field, new Vector2(PointerX, PointerY));
-        if (answer.VariantType == Variant.Type.Nil) return null;
+        if (answer.VariantType != Variant.Type.Int) return null;
         return answer.AsInt32();
     }
 
@@ -1111,7 +1140,8 @@ public partial class VmController : Node, IHost, IVmSession
         int code;
         if (_keyStateTarget != null && GodotObject.IsInstanceValid(_keyStateTarget))
         {
-            code = _keyStateTarget.Call(_keyStateMethod, (long)mask, (long)autoKeys).AsInt32();
+            Variant raw = _keyStateTarget.Call(_keyStateMethod, (long)mask, (long)autoKeys);
+            code = raw.VariantType == Variant.Type.Int ? raw.AsInt32() : 0;
         }
         else
         {
@@ -1156,10 +1186,20 @@ public partial class VmController : Node, IHost, IVmSession
 
     /// <summary>
     /// A rebuilt session must not inherit the previous run's 250 overlays,
-    /// variables, input policy, or UI/picture state. AutoEvents is session-scoped; these live on the VM.
+    /// variables, input policy, or UI/picture state.
     /// </summary>
     public void ResetSessionState()
     {
+        Vm.StopAll();
+        Vm.ResetDiagnostics();
+        Vm.CommonSelf.Clear();
+        _autoEvents = null;
+        Map = null;
+        ActionKeyRequested = false;
+        TriggeredPages = 0;
+        LeaderX = 0;
+        LeaderY = 0;
+        LeaderFacing = 2;
         Vm.Vars.Clear();
         Vm.ResetInputPermissions();
         DatabaseStore?.ClearOverlays();
@@ -1222,6 +1262,8 @@ public partial class VmController : Node, IHost, IVmSession
     public void ProFeature(int kind, int milliseconds, string path) =>
         EmitSignal(SignalName.ProFeatureRequested, kind, milliseconds, path ?? "");
 
+    private string? _cachedPackageRoot;
+
     /// <summary>Directory holding runtime saves and thumbnail JPGs for GET_FILE_EXIST.</summary>
     public string SaveDirectory { get; set; } = "";
 
@@ -1258,10 +1300,20 @@ public partial class VmController : Node, IHost, IVmSession
             if (segments.Count == 2 && ExistsInSaveDirectoryCaseInsensitive(SaveDirectory, segments[1])) return true;
         }
 
-        string pkgRoot = AppPaths.PackageRoot();
+        string pkgRoot = GetCachedPackageRoot();
         if (!string.IsNullOrEmpty(pkgRoot) && ExistsWithinRoot(pkgRoot, relPath)) return true;
         if (MediaPak != null && MediaPak.IsOpen && MediaPak.Has(string.Join('/', segments))) return true;
         return false;
+    }
+
+    private string GetCachedPackageRoot()
+    {
+        if (_cachedPackageRoot != null)
+            return _cachedPackageRoot;
+        string root = AppPaths.PackageRoot();
+        if (!string.IsNullOrEmpty(root))
+            _cachedPackageRoot = root;
+        return root;
     }
 
     private static bool ExistsInSaveDirectoryCaseInsensitive(string saveDir, string fileName)
@@ -1273,6 +1325,25 @@ public partial class VmController : Node, IHost, IVmSession
                 ? Path.ChangeExtension(fileName, ".json")
                 : null;
             string? jsonBakName = jsonName != null ? jsonName + ".bak" : null;
+
+            string lowerFileName = fileName.ToLowerInvariant();
+            if (!string.Equals(lowerFileName, fileName, StringComparison.Ordinal)
+                && ExistsWithinRoot(saveDir, lowerFileName))
+            {
+                return true;
+            }
+            if (jsonName != null)
+            {
+                if (ExistsWithinRoot(saveDir, jsonName) || ExistsWithinRoot(saveDir, jsonBakName!))
+                    return true;
+                string lowerJson = jsonName.ToLowerInvariant();
+                if (!string.Equals(lowerJson, jsonName, StringComparison.Ordinal)
+                    && (ExistsWithinRoot(saveDir, lowerJson) || ExistsWithinRoot(saveDir, lowerJson + ".bak")))
+                {
+                    return true;
+                }
+            }
+
             foreach (string existing in Directory.EnumerateFiles(saveDir))
             {
                 string existingName = Path.GetFileName(existing);
