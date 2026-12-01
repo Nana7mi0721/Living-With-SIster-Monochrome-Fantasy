@@ -156,7 +156,6 @@ public partial class MediaPakReader : RefCounted
     private readonly object _largePoolGate = new();
     private readonly byte[]?[] _largeBufferPool = new byte[LargePoolMaxSlots][];
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.OrdinalIgnoreCase);
-    private Godot.Collections.Dictionary? _emptyWavOptions;
     private IPakReaderStream? _file;
     private string _packPath = "";
     private string _lastError = "";
@@ -187,11 +186,6 @@ public partial class MediaPakReader : RefCounted
         if (disposing)
         {
             Close();
-            lock (_gate)
-            {
-                _emptyWavOptions?.Dispose();
-                _emptyWavOptions = null;
-            }
         }
         else
         {
@@ -493,7 +487,7 @@ public partial class MediaPakReader : RefCounted
             {
                 "ogg" => AudioStreamOggVorbis.LoadFromBuffer(span),
                 "mp3" => AudioStreamMP3.LoadFromBuffer(span),
-                "wav" => AudioStreamWav.LoadFromBuffer(span, GetEmptyWavOptions()),
+                "wav" => LoadWavFromBuffer(span),
                 _ => null
             };
             if (stream == null)
@@ -589,12 +583,11 @@ public partial class MediaPakReader : RefCounted
         return entry.Size <= MaxEntryBytes && entry.Offset <= len && entry.Size <= len - entry.Offset;
     }
 
-    private Godot.Collections.Dictionary GetEmptyWavOptions()
+    private static AudioStream? LoadWavFromBuffer(ReadOnlySpan<byte> span)
     {
-        lock (_gate)
-        {
-            return _emptyWavOptions ??= new Godot.Collections.Dictionary();
-        }
+        // Local options dictionary avoids racing with Dispose() on another thread.
+        using var options = new Godot.Collections.Dictionary();
+        return AudioStreamWav.LoadFromBuffer(span, options);
     }
 
     private byte[] RentBuffer(int size)

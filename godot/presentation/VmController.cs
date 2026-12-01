@@ -267,6 +267,7 @@ public partial class VmController : Node, IHost, IVmSession
         if (!Vm.ReturnToTitleRequested && !Vm.EndGameRequested)
         {
             Map?.StartPending(Vm);
+            TickDelayedPictures();
         }
         _wheelDelta = 0;
     }
@@ -527,8 +528,25 @@ public partial class VmController : Node, IHost, IVmSession
     private const int PicJsonBuilderInitialCapacity = 4096;
     private const int PicJsonBuilderMaxCapacity = 64 * 1024;
     private const int MaxPictureQueueSize = 4096;
+    private const int MaxPictureSpanExpand = 256;
     private const int PictureUnchanged = -1000000;
+
+    private struct DelayedPictureEntry
+    {
+        public int Slot;
+        public PictureCmd Cmd;
+        public int Remaining;
+
+        public DelayedPictureEntry(int slot, PictureCmd cmd, int remaining)
+        {
+            Slot = slot;
+            Cmd = cmd;
+            Remaining = remaining;
+        }
+    }
+
     private readonly System.Collections.Generic.List<PictureCmd> _pictureQueue = new();
+    private readonly List<DelayedPictureEntry> _delayedPictures = new();
     private readonly System.Text.StringBuilder _picJsonSb = new(PicJsonBuilderInitialCapacity);
     private readonly List<int> _pictureKeysToRemove = new();
     private int _pictureQueueCompactThreshold = MaxPictureQueueSize;
@@ -644,71 +662,14 @@ public partial class VmController : Node, IHost, IVmSession
     {
         _lastPictureAnchor = cmd.Anchor;
         _lastPictureKind = cmd.Kind;
-        switch (cmd.Action)
+        int delay = GetPictureDelay(cmd);
+        if (cmd.Action != PictureAction.DelayReset && delay > 0)
         {
-            case PictureAction.Draw:
-            case PictureAction.Set:
-                _pictures[cmd.Number] = cmd;
-                break;
-            case PictureAction.Move:
-                if (cmd.HasSpan && TryGetSpanRange(cmd, out int moveLo, out int moveHi))
-                {
-                    _pictureKeysToRemove.Clear();
-                    foreach (int key in _pictures.Keys)
-                    {
-                        if (key >= moveLo && key <= moveHi) _pictureKeysToRemove.Add(key);
-                    }
-                    for (int i = 0; i < _pictureKeysToRemove.Count; i++)
-                    {
-                        int slot = _pictureKeysToRemove[i];
-                        _pictures[slot] = MergeMoveIntoPicture(_pictures[slot], cmd, slot);
-                    }
-                    _pictureKeysToRemove.Clear();
-                }
-                else if (_pictures.TryGetValue(cmd.Number, out PictureCmd? existing))
-                {
-                    _pictures[cmd.Number] = MergeMoveIntoPicture(existing, cmd, cmd.Number);
-                }
-                break;
-            case PictureAction.Erase:
-                if (cmd.HasSpan)
-                {
-                    int? endpoint = cmd.Args is { Length: > 3 } ? cmd.Args[3] : null;
-                    if (endpoint.HasValue)
-                    {
-                        int lo = Math.Min(cmd.Number, endpoint.Value);
-                        int hi = Math.Max(cmd.Number, endpoint.Value);
-                        if ((long)hi - lo <= 256)
-                        {
-                            for (long n = lo; n <= hi; n++) _pictures.Remove((int)n);
-                        }
-                        else
-                        {
-                            _pictureKeysToRemove.Clear();
-                            foreach (int key in _pictures.Keys)
-                            {
-                                if (key >= lo && key <= hi) _pictureKeysToRemove.Add(key);
-                            }
-                            for (int i = 0; i < _pictureKeysToRemove.Count; i++)
-                            {
-                                _pictures.Remove(_pictureKeysToRemove[i]);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        _pictures.Remove(cmd.Number);
-                    }
-                }
-                else
-                {
-                    _pictures.Remove(cmd.Number);
-                }
-                break;
-            case PictureAction.DelayReset:
-                // Wire 3 is Delay Reset: PictureStage cancels queued commands, but the
-                // slot that is already visible remains untouched.
-                break;
+            EnqueueDelayedPicture(cmd, delay);
+        }
+        else
+        {
+            ApplyPictureImmediate(cmd, cancelPendingOnErase: true);
         }
         if (!EmitPictureSignals)
             return;
@@ -728,6 +689,253 @@ public partial class VmController : Node, IHost, IVmSession
         EmitSignal(SignalName.PictureRequested, cmd.Number, (int)cmd.Action,
             cmd.File ?? string.Empty, cmd.Text ?? string.Empty,
             cmd.Args ?? System.Array.Empty<int>());
+    }
+
+    private void ApplyPictureImmediate(PictureCmd cmd, bool cancelPendingOnErase)
+    {
+        switch (cmd.Action)
+        {
+            case PictureAction.Draw:
+            case PictureAction.Set:
+                if (TryGetSpanRange(cmd, out int drawLo, out int drawHi))
+                {
+                    if ((long)drawHi - drawLo <= MaxPictureSpanExpand)
+                    {
+                        for (long n = drawLo; n <= drawHi; n++)
+                        {
+                            int slot = (int)n;
+                            _pictures[slot] = ClonePictureForSlot(cmd, slot, overrideDelay: 0, clearRelative: true);
+                        }
+                    }
+                    else
+                    {
+                        _pictureKeysToRemove.Clear();
+                        bool sawPrimary = false;
+                        foreach (int key in _pictures.Keys)
+                        {
+                            if (key >= drawLo && key <= drawHi)
+                            {
+                                _pictureKeysToRemove.Add(key);
+                                if (key == cmd.Number) sawPrimary = true;
+                            }
+                        }
+                        if (!sawPrimary) _pictureKeysToRemove.Add(cmd.Number);
+                        for (int i = 0; i < _pictureKeysToRemove.Count; i++)
+                        {
+                            int slot = _pictureKeysToRemove[i];
+                            _pictures[slot] = ClonePictureForSlot(cmd, slot, overrideDelay: 0, clearRelative: true);
+                        }
+                        _pictureKeysToRemove.Clear();
+                    }
+                }
+                else
+                {
+                    _pictures[cmd.Number] = (GetPictureDelay(cmd) > 0 || cmd.HasSpan)
+                        ? ClonePictureForSlot(cmd, cmd.Number, overrideDelay: 0, clearRelative: true)
+                        : cmd;
+                }
+                break;
+            case PictureAction.Move:
+                if (TryGetSpanRange(cmd, out int moveLo, out int moveHi))
+                {
+                    _pictureKeysToRemove.Clear();
+                    foreach (int key in _pictures.Keys)
+                    {
+                        if (key >= moveLo && key <= moveHi) _pictureKeysToRemove.Add(key);
+                    }
+                    for (int i = 0; i < _pictureKeysToRemove.Count; i++)
+                    {
+                        int slot = _pictureKeysToRemove[i];
+                        _pictures[slot] = MergeMoveIntoPicture(_pictures[slot], cmd, slot);
+                    }
+                    _pictureKeysToRemove.Clear();
+                }
+                else if (_pictures.TryGetValue(cmd.Number, out PictureCmd? existing))
+                {
+                    _pictures[cmd.Number] = MergeMoveIntoPicture(existing, cmd, cmd.Number);
+                }
+                break;
+            case PictureAction.Erase:
+                if (TryGetSpanRange(cmd, out int eraseLo, out int eraseHi))
+                {
+                    if (cancelPendingOnErase)
+                    {
+                        CancelDelayedPictures(eraseLo, eraseHi);
+                    }
+                    if ((long)eraseHi - eraseLo <= MaxPictureSpanExpand)
+                    {
+                        for (long n = eraseLo; n <= eraseHi; n++) _pictures.Remove((int)n);
+                    }
+                    else
+                    {
+                        _pictureKeysToRemove.Clear();
+                        foreach (int key in _pictures.Keys)
+                        {
+                            if (key >= eraseLo && key <= eraseHi) _pictureKeysToRemove.Add(key);
+                        }
+                        for (int i = 0; i < _pictureKeysToRemove.Count; i++)
+                        {
+                            _pictures.Remove(_pictureKeysToRemove[i]);
+                        }
+                        _pictureKeysToRemove.Clear();
+                    }
+                }
+                else
+                {
+                    if (cancelPendingOnErase)
+                    {
+                        CancelDelayedPictures(cmd.Number, cmd.Number);
+                    }
+                    _pictures.Remove(cmd.Number);
+                }
+                break;
+            case PictureAction.DelayReset:
+                // Wire 3 cancels pending delayed commands without mutating visible slots.
+                if (TryGetSpanRange(cmd, out int resetLo, out int resetHi))
+                {
+                    CancelDelayedPictures(resetLo, resetHi);
+                }
+                else
+                {
+                    CancelDelayedPictures(cmd.Number, cmd.Number);
+                }
+                break;
+        }
+    }
+
+    private void EnqueueDelayedPicture(PictureCmd cmd, int delay)
+    {
+        // Match PictureDelayQueue: the command's frame runs before tick, so Delay=N fires on the N-th next tick.
+        int remaining = delay < int.MaxValue ? delay + 1 : int.MaxValue;
+        if (TryGetSpanRange(cmd, out int lo, out int hi))
+        {
+            if ((long)hi - lo <= MaxPictureSpanExpand)
+            {
+                for (long n = lo; n <= hi; n++)
+                {
+                    int slot = (int)n;
+                    _delayedPictures.Add(new DelayedPictureEntry(
+                        slot,
+                        ClonePictureForSlot(cmd, slot, overrideDelay: delay),
+                        remaining));
+                }
+                return;
+            }
+            _pictureKeysToRemove.Clear();
+            foreach (int key in _pictures.Keys)
+            {
+                if (key >= lo && key <= hi) _pictureKeysToRemove.Add(key);
+            }
+            int existingDelayedCount = _delayedPictures.Count;
+            for (int i = 0; i < existingDelayedCount; i++)
+            {
+                int slot = _delayedPictures[i].Slot;
+                if (slot >= lo && slot <= hi) _pictureKeysToRemove.Add(slot);
+            }
+            if (cmd.Action is PictureAction.Draw or PictureAction.Set && cmd.Number >= lo && cmd.Number <= hi)
+            {
+                _pictureKeysToRemove.Add(cmd.Number);
+            }
+            _pictureKeysToRemove.Sort();
+            int prevSlot = 0;
+            for (int i = 0; i < _pictureKeysToRemove.Count; i++)
+            {
+                int slot = _pictureKeysToRemove[i];
+                if (i > 0 && slot == prevSlot) continue;
+                prevSlot = slot;
+                _delayedPictures.Add(new DelayedPictureEntry(
+                    slot,
+                    ClonePictureForSlot(cmd, slot, overrideDelay: delay),
+                    remaining));
+            }
+            _pictureKeysToRemove.Clear();
+            return;
+        }
+
+        _delayedPictures.Add(new DelayedPictureEntry(cmd.Number, cmd, remaining));
+    }
+
+    private void CancelDelayedPictures(int lo, int hi)
+    {
+        if (_delayedPictures.Count == 0) return;
+        int write = 0;
+        for (int i = 0; i < _delayedPictures.Count; i++)
+        {
+            DelayedPictureEntry entry = _delayedPictures[i];
+            if (entry.Slot >= lo && entry.Slot <= hi)
+                continue;
+            _delayedPictures[write++] = entry;
+        }
+        if (write < _delayedPictures.Count)
+        {
+            _delayedPictures.RemoveRange(write, _delayedPictures.Count - write);
+        }
+    }
+
+    private void TickDelayedPictures()
+    {
+        if (_delayedPictures.Count == 0) return;
+        int write = 0;
+        for (int i = 0; i < _delayedPictures.Count; i++)
+        {
+            DelayedPictureEntry entry = _delayedPictures[i];
+            entry.Remaining--;
+            if (entry.Remaining <= 0)
+            {
+                // A delayed Erase firing on schedule must not cancel later delayed commands queued behind it.
+                ApplyPictureImmediate(entry.Cmd, cancelPendingOnErase: false);
+            }
+            else
+            {
+                _delayedPictures[write++] = entry;
+            }
+        }
+        if (write < _delayedPictures.Count)
+        {
+            _delayedPictures.RemoveRange(write, _delayedPictures.Count - write);
+        }
+    }
+
+    private static PictureCmd ClonePictureForSlot(
+        PictureCmd cmd,
+        int slot,
+        int? overrideDelay = null,
+        bool clearRelative = false,
+        bool forceDrawIfMove = false)
+    {
+        int[] args = cmd.Args ?? Array.Empty<int>();
+        if (overrideDelay.HasValue)
+        {
+            int delayIndex = cmd.Action == PictureAction.Erase ? 1 : 11;
+            if (args.Length > delayIndex && args[delayIndex] != overrideDelay.Value)
+            {
+                args = (int[])args.Clone();
+                args[delayIndex] = overrideDelay.Value;
+            }
+        }
+        int[] animate = cmd.Animate ?? Array.Empty<int>();
+        if (overrideDelay.HasValue && cmd.Action is PictureAction.Draw or PictureAction.Move
+            && animate.Length > 0 && animate[0] != overrideDelay.Value)
+        {
+            animate = (int[])animate.Clone();
+            animate[0] = overrideDelay.Value;
+        }
+        return new PictureCmd
+        {
+            Number = slot,
+            Kind = cmd.Kind,
+            Action = (forceDrawIfMove && cmd.Action == PictureAction.Move) ? PictureAction.Draw : cmd.Action,
+            File = cmd.File,
+            Text = cmd.Text,
+            Args = args,
+            Anchor = cmd.Anchor,
+            Animate = animate,
+            ScaleMode = cmd.ScaleMode,
+            BlendMode = cmd.BlendMode,
+            KeepShift = cmd.KeepShift,
+            Relative = clearRelative ? false : cmd.Relative,
+            HasSpan = false,
+        };
     }
 
     private static int GetPictureDelay(PictureCmd cmd)
@@ -762,7 +970,7 @@ public partial class VmController : Node, IHost, IVmSession
         if (!cmd.HasSpan || cmd.Args == null) return false;
         int? endpoint = cmd.Action switch
         {
-            PictureAction.Draw or PictureAction.Move => cmd.Args.Length > 12 ? cmd.Args[12] : null,
+            PictureAction.Draw or PictureAction.Set or PictureAction.Move => cmd.Args.Length > 12 ? cmd.Args[12] : null,
             PictureAction.Erase => cmd.Args.Length > 3 ? cmd.Args[3] : null,
             PictureAction.DelayReset => cmd.Args.Length > 0 ? cmd.Args[0] : null,
             _ => null,
@@ -967,12 +1175,12 @@ public partial class VmController : Node, IHost, IVmSession
         }
     }
 
-    // Emit a full-stage Erase followed by all live snapshots from _pictures so PictureStage
-    // converges to the authoritative C# state instead of silently losing head commands.
+    // Emit a full-stage Erase followed by all live snapshots and pending delayed commands
+    // so PictureStage converges to the authoritative C# state instead of dropping head commands.
     private void RebuildPictureQueueFromAuthoritativeState()
     {
         GD.PushWarning(
-            $"[VmController] picture queue reached {_pictureQueue.Count} entries after compaction; rebuilding from {_pictures.Count} live picture(s).");
+            $"[VmController] picture queue reached {_pictureQueue.Count} entries after compaction; rebuilding from {_pictures.Count} live picture(s) and {_delayedPictures.Count} pending delayed command(s).");
         _pictureQueue.Clear();
         _pictureQueue.Add(new PictureCmd
         {
@@ -992,30 +1200,19 @@ public partial class VmController : Node, IHost, IVmSession
             for (int i = 0; i < _pictureKeysToRemove.Count; i++)
             {
                 PictureCmd snap = _pictures[_pictureKeysToRemove[i]];
-                if (GetPictureDelay(snap) > 0 || snap.HasSpan || snap.Action == PictureAction.Move)
+                if (GetPictureDelay(snap) > 0 || snap.HasSpan || snap.Action == PictureAction.Move || snap.Relative)
                 {
-                    int[] args = snap.Args != null ? (int[])snap.Args.Clone() : Array.Empty<int>();
-                    if (args.Length > 11 && args[11] > 0) args[11] = 0;
-                    snap = new PictureCmd
-                    {
-                        Number = snap.Number,
-                        Kind = snap.Kind,
-                        Action = snap.Action == PictureAction.Move ? PictureAction.Draw : snap.Action,
-                        File = snap.File,
-                        Text = snap.Text,
-                        Args = args,
-                        Anchor = snap.Anchor,
-                        Animate = snap.Animate,
-                        ScaleMode = snap.ScaleMode,
-                        BlendMode = snap.BlendMode,
-                        KeepShift = snap.KeepShift,
-                        Relative = false,
-                        HasSpan = false,
-                    };
+                    snap = ClonePictureForSlot(snap, snap.Number, overrideDelay: 0, clearRelative: true, forceDrawIfMove: true);
                 }
                 _pictureQueue.Add(snap);
             }
             _pictureKeysToRemove.Clear();
+        }
+        for (int i = 0; i < _delayedPictures.Count; i++)
+        {
+            DelayedPictureEntry entry = _delayedPictures[i];
+            int emitDelay = Math.Max(1, entry.Remaining - 1);
+            _pictureQueue.Add(ClonePictureForSlot(entry.Cmd, entry.Slot, overrideDelay: emitDelay));
         }
         _pictureQueueCompactThreshold = Math.Max(MaxPictureQueueSize, _pictureQueue.Count + MaxPictureQueueSize / 2);
     }
@@ -1498,6 +1695,7 @@ public partial class VmController : Node, IHost, IVmSession
         Vm.StopAll();
         ResetDialogueState();
         _pictures.Clear();
+        _delayedPictures.Clear();
         _pictureQueue.Clear();
         _pictureQueueCompactThreshold = MaxPictureQueueSize;
         _reservedEvents.Clear();
@@ -1534,6 +1732,7 @@ public partial class VmController : Node, IHost, IVmSession
         _messageDismissed = true;
         _currentChoices = Array.Empty<string>();
         _pictures.Clear();
+        _delayedPictures.Clear();
         _pictureQueue.Clear();
         _pictureQueueCompactThreshold = MaxPictureQueueSize;
         Vm.ReturnToTitleRequested = false;

@@ -13,6 +13,7 @@ namespace {
 
 static constexpr uint64_t kLwsmfMaxImportBytes = 256ULL * 1024ULL * 1024ULL;
 static constexpr NSTimeInterval kLwsmfPresentWatchdogSeconds = 1.2;
+static constexpr NSTimeInterval kLwsmfDetachedDebounceSeconds = 0.45;
 static constexpr NSTimeInterval kLwsmfExpiredTempSeconds = 300.0;
 
 static id LwsmfPickerLock() {
@@ -28,7 +29,7 @@ static BOOL sActive = NO;
 static BOOL sPresentationFinished = NO;
 static BOOL sImportCopyInFlight = NO;
 static BOOL sDismissCheckPending = NO;
-static int sConsecutiveDetachedTicks = 0;
+static NSTimeInterval sDetachedSinceUptime = 0.0;
 static BOOL sResultReady = NO;
 static int sResultStatus = 0;
 static NSString *sResultPath = nil;
@@ -164,7 +165,7 @@ static BOOL LwsmfFinishGenerationWithImportDir(uint64_t generation, int status, 
         sPresentationFinished = NO;
         sImportCopyInFlight = NO;
         sDismissCheckPending = NO;
-        sConsecutiveDetachedTicks = 0;
+        sDetachedSinceUptime = 0.0;
         sActiveDelegate = nil;
         sActivePicker = nil;
         sPresentingRoot = nil;
@@ -299,7 +300,7 @@ static void LwsmfScheduleTempCleanupOnce() {
         }
         sImportCopyInFlight = YES;
         sDismissCheckPending = NO;
-        sConsecutiveDetachedTicks = 0;
+        sDetachedSinceUptime = 0.0;
         sActivePicker = nil;
         sActiveDelegate = nil;
         sPresentingRoot = nil;
@@ -426,7 +427,7 @@ LWSMF_IOS_EXPORT int lwsmf_ios_present_import_picker(void) {
             sPresentationFinished = NO;
             sImportCopyInFlight = NO;
             sDismissCheckPending = NO;
-            sConsecutiveDetachedTicks = 0;
+            sDetachedSinceUptime = 0.0;
             sResultReady = NO;
             sResultStatus = 0;
             sResultPath = nil;
@@ -514,7 +515,7 @@ LWSMF_IOS_EXPORT int lwsmf_ios_present_export_picker(const char *source_path, co
             sPresentationFinished = NO;
             sImportCopyInFlight = NO;
             sDismissCheckPending = NO;
-            sConsecutiveDetachedTicks = 0;
+            sDetachedSinceUptime = 0.0;
             sResultReady = NO;
             sResultStatus = 0;
             sResultPath = nil;
@@ -669,16 +670,20 @@ LWSMF_IOS_EXPORT int lwsmf_ios_poll_picker_result(char *out_buf, int buf_len, in
                             (root != nil && root.presentedViewController != picker &&
                              picker.presentingViewController == nil));
                         BOOL shouldFinish = NO;
+                        // Debounce detached state with monotonic uptime so slow remote XPC picker
+                        // callbacks are not misclassified as user cancellation.
+                        NSTimeInterval nowUptime = [[NSProcessInfo processInfo] systemUptime];
                         @synchronized(LwsmfPickerLock()) {
                             if (sActive && sGeneration == gen && !sImportCopyInFlight && sActivePicker == picker) {
                                 sDismissCheckPending = NO;
                                 if (detached) {
-                                    sConsecutiveDetachedTicks += 1;
-                                    if (sConsecutiveDetachedTicks >= 2) {
+                                    if (sDetachedSinceUptime <= 0.0) {
+                                        sDetachedSinceUptime = nowUptime;
+                                    } else if ((nowUptime - sDetachedSinceUptime) >= kLwsmfDetachedDebounceSeconds) {
                                         shouldFinish = YES;
                                     }
                                 } else {
-                                    sConsecutiveDetachedTicks = 0;
+                                    sDetachedSinceUptime = 0.0;
                                 }
                             }
                         }
