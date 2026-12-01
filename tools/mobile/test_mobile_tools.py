@@ -2592,6 +2592,8 @@ class MobileToolsTest(unittest.TestCase):
             ios_sh.index('if [ "$HOST_OS" != "Darwin" ]; then'),
         )
         self.assertIn("--platform ios", ios_sh)
+        self.assertNotIn('printf \'%s\\n\' "$IOS_EXPORT_SYMS" | grep -q', ios_sh)
+        self.assertIn('grep -Fq -- "$_sym" "$IOS_EXPORT_SYMS_FILE"', ios_sh)
 
         rel_sh = (REPO_ROOT / "tools/package_release.sh").read_text(encoding="utf-8")
         self.assertIn("--platform windows", rel_sh)

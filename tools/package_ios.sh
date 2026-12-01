@@ -570,13 +570,18 @@ fi
 [ -n "$APP_BIN_NAME" ] || APP_BIN_NAME="Lwsmf"
 APP_BIN="$APP_SRC/$APP_BIN_NAME"
 [ -f "$APP_BIN" ] || { echo "ERROR: .app executable missing: $APP_BIN" >&2; exit 1; }
-IOS_EXPORT_SYMS="$({ xcrun nm -gU "$APP_BIN" 2>/dev/null || true; xcrun dyld_info -exports "$APP_BIN" 2>/dev/null || true; })"
+# Write symbol dump to a file instead of piping into `grep -q` so large official-template
+# symbol tables cannot trigger SIGPIPE (exit 141) under `set -o pipefail`.
+IOS_EXPORT_SYMS_FILE="$OUT_DIR/.ios_export_syms.txt"
+{ xcrun nm -gU "$APP_BIN" 2>/dev/null || true; xcrun dyld_info -exports "$APP_BIN" 2>/dev/null || true; } > "$IOS_EXPORT_SYMS_FILE"
 for _sym in lwsmf_ios_present_import_picker lwsmf_ios_present_export_picker lwsmf_ios_poll_picker_result; do
-  if ! printf '%s\n' "$IOS_EXPORT_SYMS" | grep -q "$_sym"; then
+  if ! grep -Fq -- "$_sym" "$IOS_EXPORT_SYMS_FILE"; then
+    rm -f "$IOS_EXPORT_SYMS_FILE"
     echo "ERROR: iOS binary missing exported picker symbol: $_sym ($APP_BIN)" >&2
     exit 1
   fi
 done
+rm -f "$IOS_EXPORT_SYMS_FILE"
 
 STAGE_DIR="$OUT_DIR/ipa-stage"
 rm -rf "$STAGE_DIR"
