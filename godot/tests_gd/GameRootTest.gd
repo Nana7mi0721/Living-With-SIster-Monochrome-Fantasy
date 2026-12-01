@@ -2323,7 +2323,7 @@ class _TestStubIosPicker extends RefCounted:
 class _TestStubEventSource extends RefCounted:
 	var active_events: Array[int] = []
 
-	func HasEvent(event_id: int) -> bool:
+	func HasCommonEvent(event_id: int) -> bool:
 		return event_id in active_events
 
 
@@ -2641,6 +2641,13 @@ func _test_ios_plat_ux_p2_regression(script, failures: Array[String]) -> void:
 	if root._can_use_low_processor_mode(true):
 		failures.append("_can_use_low_processor_mode(true) must block while iOS picker is active")
 	root.overlays._ios_picker_mode = ""
+	var fading_ctrl := Control.new()
+	root._boot_splash_fading = fading_ctrl
+	if root._can_use_low_processor_mode(true):
+		failures.append("_can_use_low_processor_mode(true) must block while _boot_splash_fading is valid")
+	fading_ctrl.free()
+	if not root._can_use_low_processor_mode(true) or root._boot_splash_fading != null:
+		failures.append("_can_use_low_processor_mode(true) must clear freed _boot_splash_fading to null")
 
 	# 7. _step_mobile_hover_toast() fires once per category (shop CE 35/84 and status CE 234) on touch UI.
 	var stub_ev := _TestStubEventSource.new()
@@ -2704,6 +2711,49 @@ static func _write_u32le(buf: PackedByteArray, off: int, val: int) -> void:
 	buf[off + 3] = (val >> 24) & 0xFF
 
 
+static func _write_u64le(buf: PackedByteArray, off: int, val: int) -> void:
+	for i in range(8):
+		buf[off + i] = (val >> (i * 8)) & 0xFF
+
+
+static func _build_crafted_zip64(z64_off_override: int, cd_total: int, cd_size: int, cd_offset: int, pre_pad: int = 128) -> PackedByteArray:
+	var out := PackedByteArray()
+	if pre_pad < 0:
+		# Compact ZIP64 layout with eocd_pos < 76 (only 20 B Locator + 22 B EOCD).
+		out.resize(42)
+		out[0] = 0x50; out[1] = 0x4B; out[2] = 0x06; out[3] = 0x07
+		out[20] = 0x50; out[21] = 0x4B; out[22] = 0x05; out[23] = 0x06
+		_write_u16le(out, 28, 0xFFFF)
+		_write_u16le(out, 30, 0xFFFF)
+		_write_u32le(out, 32, 0xFFFFFFFF)
+		_write_u32le(out, 36, 0xFFFFFFFF)
+		return out
+	out.resize(pre_pad + 56 + 20 + 22)
+	if pre_pad >= 4:
+		out[0] = 0x50; out[1] = 0x4B; out[2] = 0x03; out[3] = 0x04
+	var z64_pos := pre_pad
+	out[z64_pos] = 0x50; out[z64_pos + 1] = 0x4B; out[z64_pos + 2] = 0x06; out[z64_pos + 3] = 0x06
+	_write_u64le(out, z64_pos + 4, 44)
+	_write_u32le(out, z64_pos + 16, 0)
+	_write_u32le(out, z64_pos + 20, 0)
+	_write_u64le(out, z64_pos + 24, cd_total)
+	_write_u64le(out, z64_pos + 32, cd_total)
+	_write_u64le(out, z64_pos + 40, cd_size)
+	_write_u64le(out, z64_pos + 48, cd_offset)
+	var loc_pos := pre_pad + 56
+	out[loc_pos] = 0x50; out[loc_pos + 1] = 0x4B; out[loc_pos + 2] = 0x06; out[loc_pos + 3] = 0x07
+	_write_u32le(out, loc_pos + 4, 0)
+	_write_u64le(out, loc_pos + 8, z64_pos if z64_off_override < 0 else z64_off_override)
+	_write_u32le(out, loc_pos + 16, 1)
+	var eocd_pos := pre_pad + 76
+	out[eocd_pos] = 0x50; out[eocd_pos + 1] = 0x4B; out[eocd_pos + 2] = 0x05; out[eocd_pos + 3] = 0x06
+	_write_u16le(out, eocd_pos + 8, 0xFFFF)
+	_write_u16le(out, eocd_pos + 10, 0xFFFF)
+	_write_u32le(out, eocd_pos + 12, 0xFFFFFFFF)
+	_write_u32le(out, eocd_pos + 16, 0xFFFFFFFF)
+	return out
+
+
 static func _build_crafted_cd_zip(entries: Array) -> PackedByteArray:
 	var cd := PackedByteArray()
 	for item in entries:
@@ -2748,6 +2798,14 @@ class _TestStubSystemSession extends RefCounted:
 	func ImportSaveFileToSlot(_path: String, _slot: int) -> bool:
 		return import_ok
 
+	func ExportSlotToFormat(_slot: int, _format_id: String, dest_path: String) -> bool:
+		var f := FileAccess.open(dest_path, FileAccess.WRITE)
+		if f == null:
+			return false
+		f.store_string("{\"schema\":\"lwsmf.save\",\"vars\":[1]}")
+		f.close()
+		return true
+
 
 func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	var root = script.new()
@@ -2771,7 +2829,7 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	if SaveTransferArchive.commit_staged_file_to_uri(test_abs.path_join("missing.bin"), uri_dest):
 		failures.append("commit_staged_file_to_uri must return false for missing staged file")
 
-	# 2. write_bytes_atomic / write_text_atomic overwrite existing targets cleanly without leaving .bak/.part.
+	# 2. write_bytes_atomic / write_text_atomic and swap fallback preserve pre-existing .bak files.
 	var atomic_target := test_abs.path_join("atomic_overwrite.txt")
 	if not SaveTransferArchive.write_text_atomic(atomic_target, "first") \
 			or not SaveTransferArchive.write_text_atomic(atomic_target, "second") \
@@ -2779,8 +2837,33 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 			or FileAccess.file_exists(atomic_target + ".bak") \
 			or FileAccess.file_exists(atomic_target + ".part"):
 		failures.append("write_text_atomic overwrite must atomically replace target without leaving .bak/.part")
+	var bak_dir := test_abs.path_join("bak_preserve")
+	DirAccess.make_dir_recursive_absolute(bak_dir)
+	var bak_target := bak_dir.path_join("save_01.json")
+	var bak_file := bak_target + ".bak"
+	SaveTransferArchive.write_text_atomic(bak_target, "{\"v\":1}")
+	SaveTransferArchive.write_text_atomic(bak_file, "{\"backup\":\"keep\"}")
+	if not SaveTransferArchive.write_text_atomic(bak_target, "{\"v\":2}") \
+			or FileAccess.get_file_as_string(bak_target) != "{\"v\":2}" \
+			or not FileAccess.file_exists(bak_file) \
+			or FileAccess.get_file_as_string(bak_file) != "{\"backup\":\"keep\"}":
+		failures.append("write_text_atomic must preserve an existing .bak file")
+	var swap_part := bak_target + ".part"
+	var sp_f := FileAccess.open(swap_part, FileAccess.WRITE)
+	if sp_f != null:
+		sp_f.store_string("{\"v\":3}")
+		sp_f.close()
+	if not SaveTransferArchive._swap_commit_part_file(swap_part, bak_target) \
+			or FileAccess.get_file_as_string(bak_target) != "{\"v\":3}" \
+			or not FileAccess.file_exists(bak_file) \
+			or FileAccess.get_file_as_string(bak_file) != "{\"backup\":\"keep\"}" \
+			or FileAccess.file_exists(swap_part):
+		failures.append("_swap_commit_part_file must replace target while keeping existing .bak intact")
+	for rem in DirAccess.get_files_at(bak_dir):
+		if str(rem).contains(".swap."):
+			failures.append("_swap_commit_part_file left stale swap temp file: %s" % str(rem))
 
-	# 3. ZIP Central Directory preflight blocks Zip Bombs (>32 MiB entry or >256 MiB total) before read_file().
+	# 3. ZIP Central Directory preflight blocks Zip Bombs, ZIP64 int64 overflow, Locator overlap, and empty archives.
 	var bomb_entry_zip := test_abs.path_join("bomb_entry.zip")
 	SaveTransferArchive.write_bytes_atomic(bomb_entry_zip, _build_crafted_cd_zip([
 		{"name": "save_01.json", "comp": 16, "uncomp": SaveTransferArchive.SAVE_ARCHIVE_MAX_ENTRY_BYTES + 1},
@@ -2801,6 +2884,51 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	var bomb_total_res := SaveTransferArchive.inspect_save_zip(bomb_total_zip, "", root.session)
 	if bool(bomb_total_res.get("ok", true)) or not str(bomb_total_res.get("error", "")).contains("256 MiB"):
 		failures.append("inspect_save_zip CD preflight must reject >256 MiB total uncompressed size (got %s)" % str(bomb_total_res))
+
+	var z64_overflow_zip := test_abs.path_join("z64_off_overflow.zip")
+	SaveTransferArchive.write_bytes_atomic(z64_overflow_zip, _build_crafted_zip64(0x7FFFFFFFFFFFFFFF, 1, 64, 0))
+	var z64_overflow_res := SaveTransferArchive.inspect_save_zip(z64_overflow_zip, "", root.session)
+	if bool(z64_overflow_res.get("ok", true)) or not str(z64_overflow_res.get("error", "")).contains("ZIP64"):
+		failures.append("ZIP64 preflight must reject z64_off near INT64_MAX without overflow (got %s)" % str(z64_overflow_res))
+
+	var z64_overlap_zip := test_abs.path_join("z64_locator_overlap.zip")
+	# eocd_pos = 128 + 76 = 204; eocd_pos - 60 = 144 overlaps the 20-byte Locator at [184, 204).
+	SaveTransferArchive.write_bytes_atomic(z64_overlap_zip, _build_crafted_zip64(144, 1, 64, 0, 128))
+	var z64_overlap_res := SaveTransferArchive.inspect_save_zip(z64_overlap_zip, "", root.session)
+	if bool(z64_overlap_res.get("ok", true)) or not str(z64_overlap_res.get("error", "")).contains("ZIP64"):
+		failures.append("ZIP64 preflight must reject z64_off overlapping the 20-byte Locator (got %s)" % str(z64_overlap_res))
+
+	var z64_short_zip := test_abs.path_join("z64_short.zip")
+	SaveTransferArchive.write_bytes_atomic(z64_short_zip, _build_crafted_zip64(-1, 1, 64, 0, -1))
+	var z64_short_res := SaveTransferArchive.inspect_save_zip(z64_short_zip, "", root.session)
+	if bool(z64_short_res.get("ok", true)) or not str(z64_short_res.get("error", "")).contains("ZIP64"):
+		failures.append("ZIP64 preflight must reject eocd_pos < 76 (got %s)" % str(z64_short_res))
+
+	var z64_cd_off_ovf_zip := test_abs.path_join("z64_cd_off_overflow.zip")
+	SaveTransferArchive.write_bytes_atomic(z64_cd_off_ovf_zip, _build_crafted_zip64(-1, 1, 64, 0x7FFFFFFFFFFFFFE0))
+	var z64_cd_off_ovf_res := SaveTransferArchive.inspect_save_zip(z64_cd_off_ovf_zip, "", root.session)
+	if bool(z64_cd_off_ovf_res.get("ok", true)) or not str(z64_cd_off_ovf_res.get("error", "")).contains("边界无效"):
+		failures.append("ZIP64 preflight must reject cd_offset+cd_size int64 overflow (got %s)" % str(z64_cd_off_ovf_res))
+
+	var z64_cd_size_ovf_zip := test_abs.path_join("z64_cd_size_overflow.zip")
+	SaveTransferArchive.write_bytes_atomic(z64_cd_size_ovf_zip, _build_crafted_zip64(-1, 1, 0x7FFFFFFFFFFFFFF8, 16))
+	var z64_cd_size_ovf_res := SaveTransferArchive.inspect_save_zip(z64_cd_size_ovf_zip, "", root.session)
+	if bool(z64_cd_size_ovf_res.get("ok", true)) or not str(z64_cd_size_ovf_res.get("error", "")).contains("边界无效"):
+		failures.append("ZIP64 preflight must reject huge cd_size overflow (got %s)" % str(z64_cd_size_ovf_res))
+
+	var empty_zip := test_abs.path_join("empty_archive.zip")
+	SaveTransferArchive.write_bytes_atomic(empty_zip, _build_crafted_cd_zip([]))
+	var empty_zip_res := SaveTransferArchive.inspect_save_zip(empty_zip, "", root.session)
+	var empty_zip_err := str(empty_zip_res.get("error", ""))
+	if bool(empty_zip_res.get("ok", true)) or not empty_zip_err.contains("为空") or empty_zip_err.contains("256"):
+		failures.append("empty ZIP must report empty-archive error distinct from >256 entries (got %s)" % str(empty_zip_res))
+
+	var too_many_zip := test_abs.path_join("too_many_entries.zip")
+	SaveTransferArchive.write_bytes_atomic(too_many_zip, _build_crafted_zip64(-1, SaveTransferArchive.SAVE_ARCHIVE_MAX_ENTRIES + 1, 64, 0))
+	var too_many_res := SaveTransferArchive.inspect_save_zip(too_many_zip, "", root.session)
+	var too_many_err := str(too_many_res.get("error", ""))
+	if bool(too_many_res.get("ok", true)) or not too_many_err.contains("256") or too_many_err == empty_zip_err:
+		failures.append("ZIP with >256 entries must report entry-limit error distinct from empty ZIP (got %s)" % str(too_many_res))
 
 	# Non-ZIP 0-byte and oversized files rejected before read.
 	var empty_file := test_abs.path_join("empty.json")
@@ -2855,7 +2983,8 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	if bool(mm_res.get("ok", true)):
 		failures.append("apply_single_import_to_slot must ignore mismatched session SaveDirectory")
 
-	# 5. Closing save transfer while iOS picker is active transitions to "abandoned" and defers temp cleanup until poll.
+	# 5. Closing save transfer while iOS picker is active transitions to "abandoned", defers temp cleanup,
+	# and _reject_if_ios_picker_busy() drains a completed abandoned result immediately on retry.
 	var stub_picker := _TestStubIosPicker.new()
 	var abandon_exp_dir := test_abs.path_join("abandoned_export")
 	DirAccess.make_dir_recursive_absolute(abandon_exp_dir)
@@ -2867,11 +2996,22 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	root.overlays.close_save_transfer()
 	if root.overlays._ios_picker_mode != "abandoned" or not DirAccess.dir_exists_absolute(abandon_exp_dir):
 		failures.append("close_save_transfer with active iOS picker must mark mode=abandoned and defer staging cleanup")
+	stub_picker.next_result = {}
+	if not root.overlays._reject_if_ios_picker_busy() or root.overlays._ios_picker_mode != "abandoned":
+		failures.append("_reject_if_ios_picker_busy must reject while abandoned picker has no result yet")
 	stub_picker.next_result = {"status": 0, "path": ""}
-	root.overlays.poll_ios_file_picker()
-	if not root.overlays._ios_picker_mode.is_empty() or DirAccess.dir_exists_absolute(abandon_exp_dir):
-		failures.append("poll_ios_file_picker must consume abandoned result and clean up deferred export temp dir")
+	if root.overlays._reject_if_ios_picker_busy() or not root.overlays._ios_picker_mode.is_empty() or DirAccess.dir_exists_absolute(abandon_exp_dir):
+		failures.append("_reject_if_ios_picker_busy must drain completed abandoned result, clean temp dir, and allow retry")
 	root.overlays._ios_picker = null
+
+	# Single-slot export URI write failure must overwrite stale session LastError.
+	stub_sys_sess.LastError = "stale_previous_error"
+	root.overlays.open_save_transfer(sys_dir, stub_sys_sess)
+	var stale_uri_ok: bool = root.overlays._execute_single_export(1, "native.json", "content://invalid/lwsmf_test.json", true)
+	var stale_status: String = root.overlays._transfer_status.text if root.overlays._transfer_status != null else ""
+	if stale_uri_ok or not stale_status.contains("无法写入目标导出路径") or stale_status.contains("stale_previous_error"):
+		failures.append("_execute_single_export URI write failure must overwrite stale LastError (ok=%s status=%s)" % [str(stale_uri_ok), stale_status])
+	root.overlays.close_save_transfer()
 
 	# 6. Battle mode POINTER_HOLD gate blocks non-button hover areas and allows active skill slots.
 	root.session.SetScriptedInput(true)

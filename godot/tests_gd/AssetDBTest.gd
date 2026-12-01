@@ -6,6 +6,18 @@ const AppPaths := preload("res://presentation_gd/AppPaths.gd")
 const MediaPakReader := preload("res://presentation/MediaPakReader.cs")
 
 
+class _StubTrimMediaPak extends RefCounted:
+	var IsOpen := true
+	var PackPath := ""
+	var trim_calls := 0
+
+	func Paths() -> Array:
+		return []
+
+	func TrimBufferPool() -> void:
+		trim_calls += 1
+
+
 func _ready() -> void:
 	print("ASSETDB_TEST_START")
 	var failures: Array[String] = []
@@ -356,6 +368,16 @@ func _ready() -> void:
 	var cleared_total := mix_db.on_low_memory()
 	if cleared_total != 3 or mix_db.used_bytes != 0 or mix_db.has_cached("Picture/keep.png", "texture") or mix_db.has_cached("BGM/bgm_2.wav", "audio") or mix_db.has_cached("BGM/bgm_3.wav", "audio"):
 		failures.append("on_low_memory must clear both _cache and _long_audio_cache (evicted=%d used=%d)" % [cleared_total, mix_db.used_bytes])
+
+	# 11. on_app_paused (target==0) and on_low_memory invoke media_pak.TrimBufferPool().
+	var trim_pak := _StubTrimMediaPak.new()
+	var trim_db := AssetDB.new(bgm_dir, AssetDB.MemoryPolicy.new("ios", 4096, 0.0, false), trim_pak)
+	trim_db.on_app_paused()
+	if trim_pak.trim_calls != 1:
+		failures.append("iOS on_app_paused must invoke media_pak.TrimBufferPool() (calls=%d)" % trim_pak.trim_calls)
+	trim_db.on_low_memory()
+	if trim_pak.trim_calls != 2:
+		failures.append("on_low_memory must invoke media_pak.TrimBufferPool() (calls=%d)" % trim_pak.trim_calls)
 
 	if failures.is_empty():
 		print("ASSETDB_TEST_OK")

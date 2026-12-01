@@ -484,7 +484,11 @@ func _can_use_low_processor_mode(allow_headless: bool = false) -> bool:
 		return false
 	if _transition_frames > 0 or _transition_freeze_active:
 		return false
-	if _boot_splash != null or (_boot_splash_fading != null and is_instance_valid(_boot_splash_fading) and not _boot_splash_fading.is_queued_for_deletion()):
+	if _boot_splash_fading != null:
+		if is_instance_valid(_boot_splash_fading) and not _boot_splash_fading.is_queued_for_deletion():
+			return false
+		_boot_splash_fading = null
+	if _boot_splash != null:
 		return false
 	if audio != null and audio.has_active_fades_or_pending_se():
 		return false
@@ -1179,10 +1183,10 @@ func _step_mobile_hover_toast(event_source: Object = null) -> void:
 	var src: Object = event_source if event_source != null else session
 	if src == null:
 		return
-	if not bool(_mobile_hover_toast_shown["shop"]) and (bool(src.call("HasEvent", 35)) or bool(src.call("HasEvent", 84))):
+	if not bool(_mobile_hover_toast_shown["shop"]) and (bool(src.call("HasCommonEvent", 35)) or bool(src.call("HasCommonEvent", 84))):
 		_mobile_hover_toast_shown["shop"] = true
 		_show_toast("长按拖动可查看说明，短按确认")
-	elif not bool(_mobile_hover_toast_shown["status"]) and bool(src.call("HasEvent", 234)):
+	elif not bool(_mobile_hover_toast_shown["status"]) and bool(src.call("HasCommonEvent", 234)):
 		_mobile_hover_toast_shown["status"] = true
 		_show_toast("长按拖动可查看说明，短按确认")
 
@@ -2442,7 +2446,7 @@ func _trigger_quick_load() -> void:
 func _save_load_ui_active() -> bool:
 	if session == null or stage == null:
 		return false
-	return session.HasEvent(131) and _system_ui_visible()
+	return session.HasCommonEvent(131) and _system_ui_visible()
 
 
 func _save_load_hit_slot(pointer: Vector2) -> int:
@@ -2693,7 +2697,7 @@ func handle_back_request() -> String:
 			router.trigger_cancel_pulse("touch")
 		return "submenu_cancel"
 	if session != null and phase != "title" and (int(session.BasicAllDeny) & 2) == 0 \
-			and (session.HasEvent(245) or session.HasEvent(251) or session.HasEvent(310)):
+			and (session.HasCommonEvent(245) or session.HasCommonEvent(251) or session.HasCommonEvent(310)):
 		if router != null:
 			router.trigger_cancel_pulse("touch")
 		return "submenu_cancel"

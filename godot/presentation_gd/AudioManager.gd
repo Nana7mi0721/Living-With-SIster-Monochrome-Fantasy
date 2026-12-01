@@ -230,10 +230,12 @@ func reset() -> void:
 	_se_unloop_lru.clear()
 	for voice in _se_players.size():
 		_invalidate_se_voice(voice)
+		_se_players[voice].stream = null
 	for channel in _players.size():
 		_kill_tween(channel)
 		_players[channel].stream_paused = false
 		_players[channel].stop()
+		_players[channel].stream = null
 	for channel in CHANNEL_COUNT:
 		_tracks[channel] = {}
 

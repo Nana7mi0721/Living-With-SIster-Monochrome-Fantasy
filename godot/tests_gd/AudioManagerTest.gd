@@ -96,9 +96,13 @@ func _ready() -> void:
 		"oversized loop_point clamps loop_begin < loop_end")
 	mixer.play(AudioManager.CHANNEL_BGS, "Sound/stub.wav", 40, 30, 100, 0)
 
-	# 5. Reset then restore reproduces the live set.
+	# 5. Reset then restore reproduces the live set and releases player streams.
 	mixer.reset()
 	_expect(mixer.track_count() == 0, "reset clears")
+	_expect(mixer.player_for(AudioManager.CHANNEL_BGM).stream == null and mixer.player_for(AudioManager.CHANNEL_BGS).stream == null,
+		"reset clears BGM/BGS player streams")
+	for se_p in mixer._se_players:
+		_expect(se_p.stream == null, "reset clears SE player stream")
 	_expect(mixer.restore(snap), "restore accepted")
 	_expect(mixer.track_count() == 2, "restored two")
 	_expect(mixer.current_file(AudioManager.CHANNEL_BGS).ends_with("Sound/stub.wav"), "restored bgs file")

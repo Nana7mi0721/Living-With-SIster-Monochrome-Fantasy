@@ -1960,6 +1960,8 @@ func is_ios_picker_active() -> bool:
 
 
 func _reject_if_ios_picker_busy() -> bool:
+	if _ios_picker_mode == "abandoned":
+		poll_ios_file_picker()
 	if _ios_picker_mode.is_empty():
 		return false
 	if _transfer_status != null:
@@ -2245,7 +2247,7 @@ func _execute_single_export(slot: int, format_id: String, dest_path: String, pre
 	if is_content_uri and not write_target.is_empty():
 		if ok:
 			ok = _SaveTransferArchive.commit_staged_file_to_uri(write_target, dest_path)
-			if not ok and err.is_empty():
+			if not ok:
 				err = "无法写入目标导出路径"
 		if FileAccess.file_exists(write_target):
 			DirAccess.remove_absolute(write_target)

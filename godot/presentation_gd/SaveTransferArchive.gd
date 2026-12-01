@@ -9,26 +9,31 @@ const SAVE_ARCHIVE_MAX_ENTRY_BYTES := 32 * 1024 * 1024
 const URI_COPY_CHUNK_BYTES := 1024 * 1024
 
 
+static func _swap_commit_part_file(part_abs: String, target_abs: String) -> bool:
+	# Fallback for filesystems where rename_absolute cannot overwrite an existing target directly;
+	# isolate the swap suffix so disaster-recovery .bak files are never touched.
+	var swap_abs := "%s.swap.%d.tmp" % [target_abs, Time.get_ticks_usec()]
+	if FileAccess.file_exists(swap_abs):
+		DirAccess.remove_absolute(swap_abs)
+	if DirAccess.rename_absolute(target_abs, swap_abs) != OK:
+		DirAccess.remove_absolute(part_abs)
+		return false
+	if DirAccess.rename_absolute(part_abs, target_abs) != OK:
+		DirAccess.rename_absolute(swap_abs, target_abs)
+		DirAccess.remove_absolute(part_abs)
+		return false
+	if FileAccess.file_exists(swap_abs):
+		DirAccess.remove_absolute(swap_abs)
+	return true
+
+
 static func _commit_part_file(part_abs: String, target_abs: String) -> bool:
 	if DirAccess.rename_absolute(part_abs, target_abs) == OK:
 		return true
 	if not FileAccess.file_exists(target_abs):
 		DirAccess.remove_absolute(part_abs)
 		return false
-	# Fallback for filesystems where rename_absolute cannot overwrite an existing target directly.
-	var bak_abs := target_abs + ".bak"
-	if FileAccess.file_exists(bak_abs):
-		DirAccess.remove_absolute(bak_abs)
-	if DirAccess.rename_absolute(target_abs, bak_abs) != OK:
-		DirAccess.remove_absolute(part_abs)
-		return false
-	if DirAccess.rename_absolute(part_abs, target_abs) != OK:
-		DirAccess.rename_absolute(bak_abs, target_abs)
-		DirAccess.remove_absolute(part_abs)
-		return false
-	if FileAccess.file_exists(bak_abs):
-		DirAccess.remove_absolute(bak_abs)
-	return true
+	return _swap_commit_part_file(part_abs, target_abs)
 
 
 static func write_bytes_atomic(target_path: String, bytes: PackedByteArray) -> bool:
@@ -476,10 +481,16 @@ static func commit_staged_file_to_uri(staged_abs: String, dest_uri: String) -> b
 			break
 		if src.eof_reached():
 			break
+	if ok:
+		dst.flush()
 	if dst.get_error() != OK:
 		ok = false
 	dst.close()
 	src.close()
+	if not ok and not dest_uri.begins_with("content://"):
+		var dest_abs := ProjectSettings.globalize_path(dest_uri) if dest_uri.contains("://") else dest_uri
+		if FileAccess.file_exists(dest_abs):
+			DirAccess.remove_absolute(dest_abs)
 	return ok
 
 
@@ -559,7 +570,7 @@ static func _preflight_zip_central_directory(zip_path: String) -> Dictionary:
 	var search_start := file_bytes - search_len
 	f.seek(search_start)
 	var tail := f.get_buffer(search_len)
-	if tail.size() < 22:
+	if tail.size() != search_len:
 		f.close()
 		return {"ok": false, "error": "无效的 ZIP 压缩包目录"}
 	var eocd_tail_off := -1
@@ -579,22 +590,24 @@ static func _preflight_zip_central_directory(zip_path: String) -> Dictionary:
 	var cd_total := _u16le(tail, eocd_tail_off + 10)
 	var cd_size := _u32le(tail, eocd_tail_off + 12)
 	var cd_offset := _u32le(tail, eocd_tail_off + 16)
+	var cd_limit := eocd_pos
 	if disk_num == 0xFFFF or cd_disk == 0xFFFF or cd_total == 0xFFFF or cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF:
-		if eocd_pos < 20:
+		# ZIP64 EOCD (56 B) precedes the 20 B Locator right before EOCD.
+		if eocd_pos < 76:
 			f.close()
 			return {"ok": false, "error": "无效的 ZIP64 目录"}
 		f.seek(eocd_pos - 20)
 		var loc := f.get_buffer(20)
-		if loc.size() < 20 or loc[0] != 0x50 or loc[1] != 0x4B or loc[2] != 0x06 or loc[3] != 0x07:
+		if loc.size() != 20 or loc[0] != 0x50 or loc[1] != 0x4B or loc[2] != 0x06 or loc[3] != 0x07:
 			f.close()
 			return {"ok": false, "error": "无效的 ZIP64 定位器"}
 		var z64_off := _u64le(loc, 8)
-		if z64_off < 0 or z64_off + 56 > eocd_pos:
+		if z64_off < 0 or z64_off > eocd_pos - 76:
 			f.close()
 			return {"ok": false, "error": "无效的 ZIP64 偏移"}
 		f.seek(z64_off)
 		var z64 := f.get_buffer(56)
-		if z64.size() < 56 or z64[0] != 0x50 or z64[1] != 0x4B or z64[2] != 0x06 or z64[3] != 0x06:
+		if z64.size() != 56 or z64[0] != 0x50 or z64[1] != 0x4B or z64[2] != 0x06 or z64[3] != 0x06:
 			f.close()
 			return {"ok": false, "error": "无效的 ZIP64 EOCD"}
 		disk_num = _u32le(z64, 16)
@@ -602,13 +615,17 @@ static func _preflight_zip_central_directory(zip_path: String) -> Dictionary:
 		cd_total = _u64le(z64, 32)
 		cd_size = _u64le(z64, 40)
 		cd_offset = _u64le(z64, 48)
+		cd_limit = z64_off
 	if disk_num != 0 or cd_disk != 0:
 		f.close()
 		return {"ok": false, "error": "不支持分卷 ZIP 压缩包"}
-	if cd_total <= 0 or cd_total > SAVE_ARCHIVE_MAX_ENTRIES:
+	if cd_total == 0:
+		f.close()
+		return {"ok": false, "error": "压缩包为空"}
+	if cd_total < 0 or cd_total > SAVE_ARCHIVE_MAX_ENTRIES:
 		f.close()
 		return {"ok": false, "error": "压缩包内文件数量超过上限（256 项）"}
-	if cd_size <= 0 or cd_offset < 0 or cd_offset + cd_size > eocd_pos or cd_size > SAVE_ARCHIVE_MAX_BYTES:
+	if cd_size <= 0 or cd_offset < 0 or cd_offset > cd_limit or cd_size > cd_limit - cd_offset or cd_size > SAVE_ARCHIVE_MAX_BYTES:
 		f.close()
 		return {"ok": false, "error": "ZIP 中央目录边界无效"}
 	f.seek(cd_offset)

@@ -1060,6 +1060,13 @@ func _clear_long_audio_cache() -> int:
 	return extra
 
 
+func _trim_pak_buffer_pools() -> void:
+	if media_pak != null and media_pak.has_method("TrimBufferPool"):
+		media_pak.call("TrimBufferPool")
+	if hd_pak != null and hd_pak.has_method("TrimBufferPool"):
+		hd_pak.call("TrimBufferPool")
+
+
 ## Trim cache according to the active platform MemoryPolicy when the app enters background.
 func on_app_paused() -> int:
 	if memory_policy == null or memory_policy.background_trim_ratio >= 1.0:
@@ -1068,6 +1075,7 @@ func on_app_paused() -> int:
 	var evicted := trim_to(target)
 	if target == 0:
 		evicted += _clear_long_audio_cache()
+		_trim_pak_buffer_pools()
 	if evicted > 0:
 		background_trims += 1
 	return evicted
@@ -1075,7 +1083,9 @@ func on_app_paused() -> int:
 
 ## Drop all cache references under OS memory pressure while keeping live RefCounted users valid.
 func on_low_memory() -> int:
-	return trim_to(0) + _clear_long_audio_cache()
+	var evicted := trim_to(0) + _clear_long_audio_cache()
+	_trim_pak_buffer_pools()
+	return evicted
 
 
 func memory_stats() -> Dictionary:
