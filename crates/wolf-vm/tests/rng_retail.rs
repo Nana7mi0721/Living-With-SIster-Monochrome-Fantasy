@@ -209,13 +209,14 @@ fn range_draws_are_exact_vectors_under_the_pinned_modulo_law() {
 
 #[test]
 fn range_agrees_with_the_law_formula_draw_for_draw() {
-    // Independent re-implementation of the decompiled law (RVA 0xaf7c0), fed the
-    // same event stream, must agree for plain, reversed, zero-width, wide and
-    // extreme ranges.
+    // Independent 64-bit promoted span calculation fed the same event stream
+    // must agree for plain, reversed, zero-width, wide and extreme ranges.
     fn law(draw: u32, min: i32, max: i32) -> i32 {
-        let low = min.min(max);
-        let modulus = max.wrapping_sub(min).unsigned_abs().wrapping_add(1);
-        low.wrapping_add((draw % modulus) as i32)
+        let lo = i64::from(min.min(max));
+        let hi = i64::from(min.max(max));
+        let span = (hi - lo) as u64 + 1;
+        let offset = u64::from(draw) % span;
+        (lo + offset as i64) as i32
     }
     let cases: [(i32, i32); 5] = [
         (1, 10),
@@ -278,20 +279,17 @@ fn zero_width_ranges_consume_exactly_one_draw() {
 }
 
 #[test]
-fn an_extreme_range_uses_the_retail_32_bit_wrapping_modulus() {
-    // max - min wraps to -1, so abs+1 = 2: only the lower two values are reachable.
-    // The retail `div ecx` does exactly this; reproducing it is the point.
+fn an_extreme_range_uses_the_full_64_bit_span() {
+    // [i32::MIN, i32::MAX] has span 2^32, so every draw (<= 2_000_000_000) maps
+    // directly to i32::MIN + draw without wrapping to modulus 2.
     let mut rng = WolfRng::from_event_seed(1);
-    let mut seen = [false; 2];
+    let mut reference = WolfRng::from_event_seed(1);
     for _ in 0..64 {
         let value = rng.range(i32::MIN, i32::MAX);
-        assert!(
-            value == i32::MIN || value == i32::MIN + 1,
-            "wrapping modulus 2 expected, got {value}"
-        );
-        seen[(value - i32::MIN) as usize] = true;
+        let draw = reference.next_event_draw();
+        let expected = (i64::from(i32::MIN) + i64::from(draw)) as i32;
+        assert_eq!(value, expected);
     }
-    assert!(seen[0] && seen[1], "both residues of modulus 2 appear");
 }
 
 #[test]

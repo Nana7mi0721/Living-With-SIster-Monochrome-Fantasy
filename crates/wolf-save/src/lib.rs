@@ -62,10 +62,7 @@ pub const PART3_ID: u32 = 2;
 /// Word 0 is the play time in frames.
 pub const PART2_VARS3_OFFSET: usize = 2;
 
-/// Highest `file_version` whose layout this crate implements.
-///
-/// WolfSave refuses anything above 0x8E. This game writes 0x8C, so the 0x8D and
-/// 0x8E branches are implemented from the source but never exercised here.
+/// Highest `file_version` whose layout this crate implements (0x8C Steam, 0x8D, 0x8E DLsite).
 pub const HIGHEST_SUPPORTED_VERSION: u16 = 0x8E;
 
 /// Decrypt a save file, returning a fresh buffer.
@@ -238,7 +235,7 @@ impl SaveFile {
         }
 
         let name_raw = mem_data(&mut r, 2)?;
-        let name = String::from_utf8_lossy(strip_nul(&name_raw)).into_owned();
+        let name = mem_string(&name_raw, is_utf8);
 
         let fv_pos = r.pos();
         let file_version = r.u16()?;
@@ -532,6 +529,8 @@ impl SaveFile {
                 md10: Vec::new(),
                 mds2: Vec::new(),
             }),
+            block8d: None,
+            var123: 0,
         };
 
         let part3 = SavePart3 {
@@ -1263,16 +1262,20 @@ pub(crate) fn strip_nul(bytes: &[u8]) -> &[u8] {
     }
 }
 
-/// A `MemData` body decoded as text the way the game displays it.
+/// Decode a `MemData` body as text using UTF-8 when `is_utf8` is true, or CP932 otherwise.
 ///
-/// WolfSave returns an empty string for bodies of length 0 or 1, because those
-/// hold at most a bare terminator.
+/// Bodies of length 0 or 1 hold at most a bare NUL terminator and return an empty string.
 #[must_use]
-pub fn mem_string(bytes: &[u8]) -> String {
+pub fn mem_string(bytes: &[u8], is_utf8: bool) -> String {
     if bytes.len() <= 1 {
         return String::new();
     }
-    String::from_utf8_lossy(strip_nul(bytes)).into_owned()
+    let payload = strip_nul(bytes);
+    if is_utf8 {
+        String::from_utf8_lossy(payload).into_owned()
+    } else {
+        wolf_format::dxarchive::decode_cp932(payload)
+    }
 }
 
 /// Interpret a count field the way the C++ does: `if ((int)m_varX > 0)`.
@@ -1461,5 +1464,70 @@ mod tests {
         assert_eq!(save.part7.var1, 0);
         assert!(save.part7.entries.is_empty());
         assert_eq!(save.chunk(PART7_ID).expect("part 7").len, 1);
+    }
+
+    #[test]
+    fn mem_string_decodes_shift_jis_when_is_utf8_is_false() {
+        // CP932 "セーブ" + NUL: 0x83 0x5A, 0x81 0x5B, 0x83 0x75, 0x00.
+        let sjis = [0x83, 0x5A, 0x81, 0x5B, 0x83, 0x75, 0x00];
+        assert_eq!(mem_string(&sjis, false), "セーブ");
+        assert_eq!(mem_string(&[0], false), "");
+        assert_eq!(mem_string(&[], false), "");
+        assert_eq!(mem_string(b"save\0", true), "save");
+    }
+
+    #[test]
+    fn save_file_parse_respects_shift_jis_header_flag_for_name() {
+        let mut save = SaveFile::new_game_template();
+        save.header.raw[6] = 0x00;
+        // Build decrypted bytes with a CP932 save name ("あ\0" = 0x82, 0xA0, 0x00).
+        let sjis_name = [0x82u8, 0xA0, 0x00];
+        let mut plain = Vec::new();
+        plain.extend_from_slice(&save.header.raw);
+        plain.push(save.header.start_byte);
+        plain.extend_from_slice(&(sjis_name.len() as u16).to_le_bytes());
+        plain.extend_from_slice(&sjis_name);
+        plain.extend_from_slice(&save.file_version.to_le_bytes());
+        plain.extend_from_slice(&save.part1.to_bytes(save.file_version).unwrap());
+        plain.extend_from_slice(&save.part2.to_bytes(save.file_version).unwrap());
+        plain.extend_from_slice(&save.part3.to_bytes_with_version(save.file_version).unwrap());
+        plain.extend_from_slice(&save.part4.to_bytes(save.file_version).unwrap());
+        plain.extend_from_slice(&save.part5.to_bytes(save.file_version).unwrap());
+        plain.extend_from_slice(&save.vardb.to_bytes().unwrap());
+        plain.push(save.part7.var1);
+        plain.push(END_BYTE);
+        plain[2] = plain[CRYPT_START..]
+            .iter()
+            .fold(0u8, |acc, b| acc.wrapping_add(*b));
+
+        let encrypted = encrypt(&plain).expect("encrypt");
+        let parsed = SaveFile::parse(&encrypted).expect("parse CP932 save");
+        assert!(!parsed.is_utf8);
+        assert_eq!(parsed.name, "あ");
+    }
+
+    #[test]
+    fn save_file_parse_and_rebuild_round_trip_versions_8d_and_8e() {
+        for version in [0x8Du16, 0x8Eu16] {
+            let mut save = SaveFile::new_game_template();
+            save.file_version = version;
+            save.part2.block8d = Some(part2::SavePart2Block8D {
+                vars107_120: [1; 14],
+                bytes: [1; 256],
+                vars121_122: [1, 1],
+            });
+            save.part2.var123 = if version >= 0x8E { 1 } else { 0 };
+
+            let encrypted = save.to_bytes_rebuilt().expect("encode versioned save");
+            let parsed = SaveFile::parse(&encrypted).expect("parse versioned save");
+            assert!(parsed.checksum_ok());
+            assert_eq!(parsed.file_version, version);
+            assert_eq!(parsed.part2.block8d, save.part2.block8d);
+            assert_eq!(parsed.part2.var123, save.part2.var123);
+            assert_eq!(
+                parsed.to_bytes_rebuilt().expect("re-encode versioned save"),
+                encrypted
+            );
+        }
     }
 }

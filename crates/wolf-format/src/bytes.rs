@@ -26,10 +26,22 @@ impl<'a> Reader<'a> {
         self.pos
     }
 
-    /// Move to an absolute offset. Subsequent reads fail cleanly if it is past
-    /// the end, so this is safe to expose.
+    /// Move to an absolute offset, clamped to the buffer length so `pos <= len`.
     pub fn set_pos(&mut self, pos: usize) {
+        self.pos = pos.min(self.buf.len());
+    }
+
+    /// Move to an absolute offset, failing if `pos` lies past the end of the buffer.
+    pub fn try_set_pos(&mut self, pos: usize) -> Result<()> {
+        if pos > self.buf.len() {
+            return Err(Error::field(
+                "reader offset",
+                pos,
+                format!("offset {pos} exceeds buffer length {}", self.buf.len()),
+            ));
+        }
         self.pos = pos;
+        Ok(())
     }
 
     /// Total length of the underlying buffer.
@@ -45,13 +57,13 @@ impl<'a> Reader<'a> {
     /// Bytes left after the cursor.
     #[must_use]
     pub const fn remaining(&self) -> usize {
-        self.buf.len() - self.pos
+        self.buf.len().saturating_sub(self.pos)
     }
 
-    /// Whether the cursor sits exactly at the end.
+    /// Whether the cursor sits at or past the end.
     #[must_use]
     pub const fn at_end(&self) -> bool {
-        self.pos == self.buf.len()
+        self.pos >= self.buf.len()
     }
 
     /// The whole underlying buffer.
@@ -123,7 +135,8 @@ impl<'a> Reader<'a> {
     pub fn u32_array(&mut self, n: usize) -> Result<Vec<u32>> {
         // Guard the allocation against a corrupt length field.
         if n > self.remaining() / 4 {
-            return Err(Error::eof(self.pos, n * 4, self.remaining()));
+            let need = n.saturating_mul(4);
+            return Err(Error::eof(self.pos, need, self.remaining()));
         }
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
@@ -135,7 +148,8 @@ impl<'a> Reader<'a> {
     /// Read `n` little-endian `i32`s.
     pub fn i32_array(&mut self, n: usize) -> Result<Vec<i32>> {
         if n > self.remaining() / 4 {
-            return Err(Error::eof(self.pos, n * 4, self.remaining()));
+            let need = n.saturating_mul(4);
+            return Err(Error::eof(self.pos, need, self.remaining()));
         }
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
@@ -196,7 +210,8 @@ impl<'a> Reader<'a> {
     pub fn t_str_array(&mut self) -> Result<Vec<String>> {
         let n = self.u32()? as usize;
         if n > self.remaining() / 4 {
-            return Err(Error::eof(self.pos, n * 4, self.remaining()));
+            let need = n.saturating_mul(4);
+            return Err(Error::eof(self.pos, need, self.remaining()));
         }
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
@@ -232,5 +247,50 @@ impl<'a> Reader<'a> {
         } else {
             Err(Error::trailing(self.pos, self.remaining()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Reader;
+    use crate::error::Error;
+
+    #[test]
+    fn out_of_bounds_set_pos_clamps_and_try_set_pos_rejects() {
+        let mut r = Reader::new(&[1, 2, 3, 4]);
+        assert!(matches!(r.try_set_pos(5), Err(Error::Field { pos: 5, .. })));
+        assert_eq!(r.pos(), 0);
+        assert!(r.try_set_pos(4).is_ok());
+        assert_eq!(r.remaining(), 0);
+        assert!(r.at_end());
+
+        r.set_pos(usize::MAX);
+        assert_eq!(r.pos(), 4);
+        assert_eq!(r.remaining(), 0);
+        assert!(r.at_end());
+        assert!(matches!(r.u8(), Err(Error::Eof { .. })));
+    }
+
+    #[test]
+    fn array_readers_handle_count_overflow_without_panicking() {
+        let mut r = Reader::new(&[0u8; 4]);
+        assert!(matches!(
+            r.u32_array(usize::MAX),
+            Err(Error::Eof {
+                want: usize::MAX,
+                ..
+            })
+        ));
+        assert!(matches!(
+            r.i32_array((usize::MAX / 4) + 1),
+            Err(Error::Eof {
+                want: usize::MAX,
+                ..
+            })
+        ));
+
+        let buf = u32::MAX.to_le_bytes();
+        let mut r = Reader::new(&buf);
+        assert!(matches!(r.t_str_array(), Err(Error::Eof { .. })));
     }
 }

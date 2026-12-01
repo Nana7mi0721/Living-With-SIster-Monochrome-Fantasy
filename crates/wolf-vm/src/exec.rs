@@ -1825,14 +1825,14 @@ fn compound(kind: i32, current: i32, value: i32) -> i32 {
             if value == 0 {
                 current
             } else {
-                current / value
+                current.wrapping_div(value)
             }
         }
         0x500 => {
             if value == 0 {
                 current
             } else {
-                current % value
+                current.wrapping_rem(value)
             }
         }
         // 0x600/0x700/0x800 are UNARY transforms of the target's CURRENT value
@@ -1841,7 +1841,7 @@ fn compound(kind: i32, current: i32, value: i32) -> i32 {
         // dead-count accumulator to 1 regardless of the CE176 status read.
         0x600 => current,
         0x700 => current,
-        0x800 => current.abs(),
+        0x800 => current.saturating_abs(),
         0x900 => {
             // Angle from slope, in tenths of a degree.
             let deg = (value as f64).atan2(current as f64).to_degrees();
@@ -4941,5 +4941,16 @@ mod tests {
         vm.step_frame(&mut host);
         assert!(host.titled);
         assert_eq!(vm.instances().len(), 0);
+    }
+
+    #[test]
+    fn compound_handles_i32_min_boundaries_without_panicking() {
+        assert_eq!(compound(0x400, i32::MIN, -1), i32::MIN);
+        assert_eq!(compound(0x400, i32::MIN, 0), i32::MIN);
+        assert_eq!(compound(0x500, i32::MIN, -1), 0);
+        assert_eq!(compound(0x500, i32::MIN, 0), i32::MIN);
+        assert_eq!(compound(0x800, i32::MIN, 0), i32::MAX);
+        assert_eq!(compound(0x800, -42, 0), 42);
+        assert_eq!(compound(0x800, 42, 0), 42);
     }
 }

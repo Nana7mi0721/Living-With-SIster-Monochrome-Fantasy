@@ -62,6 +62,13 @@ pub(super) fn decode(src: &[u8], what: &'static str) -> Result<Vec<u8>> {
     while coded_size > 0 {
         let byte = *src.get(sp).ok_or_else(|| Error::eof(sp, 1, 0))?;
         if byte != keycode {
+            if out.len() >= dest_size {
+                return Err(Error::field(
+                    what,
+                    sp,
+                    format!("LZ literal overflows declared output size {dest_size}"),
+                ));
+            }
             out.push(byte);
             sp += 1;
             coded_size -= 1;
@@ -69,6 +76,13 @@ pub(super) fn decode(src: &[u8], what: &'static str) -> Result<Vec<u8>> {
         }
         let next = *src.get(sp + 1).ok_or_else(|| Error::eof(sp + 1, 1, 0))?;
         if next == keycode {
+            if out.len() >= dest_size {
+                return Err(Error::field(
+                    what,
+                    sp,
+                    format!("LZ escaped literal overflows declared output size {dest_size}"),
+                ));
+            }
             out.push(keycode);
             sp += 2;
             coded_size = coded_size.saturating_sub(2);
@@ -134,6 +148,15 @@ pub(super) fn decode(src: &[u8], what: &'static str) -> Result<Vec<u8>> {
                 ),
             ));
         }
+        if out.len().saturating_add(length) > dest_size {
+            return Err(Error::field(
+                what,
+                sp,
+                format!(
+                    "LZ back-reference of {length} byte(s) overflows declared output size {dest_size}"
+                ),
+            ));
+        }
         // Byte by byte on purpose: the run may overlap itself.
         for _ in 0..length {
             let byte = out[out.len() - index];
@@ -177,5 +200,30 @@ mod tests {
             decode(&block, "test").unwrap(),
             b"ab\xFFb\xFFb\xFFb\xFFb\xFF"
         );
+    }
+
+    #[test]
+    fn back_reference_overflowing_dest_size_returns_error() {
+        // dest_size = 4, but the stream writes "ab" (2 bytes) then requests a
+        // back-reference of 8 bytes (total 10 > 4).
+        let mut block = Vec::new();
+        block.extend_from_slice(&4u32.to_le_bytes());
+        block.extend_from_slice(&14u32.to_le_bytes()); // 9-byte header + 5 coded bytes
+        block.push(0xFF);
+        block.extend_from_slice(b"ab");
+        block.push(0xFF);
+        block.push(32); // length = (32 >> 3) + 4 = 8
+        block.push(1); // distance = 2
+        assert!(decode(&block, "test").is_err());
+    }
+
+    #[test]
+    fn literal_overflowing_dest_size_returns_error() {
+        let mut block = Vec::new();
+        block.extend_from_slice(&2u32.to_le_bytes());
+        block.extend_from_slice(&12u32.to_le_bytes()); // 9-byte header + 3 coded bytes
+        block.push(0xFF);
+        block.extend_from_slice(b"abc");
+        assert!(decode(&block, "test").is_err());
     }
 }

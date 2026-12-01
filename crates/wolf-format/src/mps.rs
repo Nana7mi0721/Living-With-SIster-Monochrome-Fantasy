@@ -138,14 +138,42 @@ impl Map {
         let first_pixel = r.u32()?;
         let (has_tile_data, layers) = if first_pixel == Self::EMPTY_TILE {
             (false, Vec::new())
+        } else if width == 0 || height == 0 {
+            (true, vec![Vec::new(); LAYER_COUNT])
         } else {
-            let pixels = (width as u64) * (height as u64) * (LAYER_COUNT as u64) * 4;
+            let per_layer_u64 =
+                u64::from(width)
+                    .checked_mul(u64::from(height))
+                    .ok_or_else(|| {
+                        Error::field(
+                            "map dimensions",
+                            r.pos() - 4,
+                            format!("map dimensions {width}x{height} overflow"),
+                        )
+                    })?;
+            let total_bytes = per_layer_u64
+                .checked_mul(LAYER_COUNT as u64)
+                .and_then(|cells| cells.checked_mul(4))
+                .ok_or_else(|| {
+                    Error::field(
+                        "map dimensions",
+                        r.pos() - 4,
+                        format!("map tile byte size for {width}x{height} overflows u64"),
+                    )
+                })?;
             // The first word has already been consumed above.
-            let needed = pixels.saturating_sub(4);
+            let needed = total_bytes - 4;
             if needed > r.remaining() as u64 {
-                return Err(Error::eof(r.pos(), needed as usize, r.remaining()));
+                let needed_usize = usize::try_from(needed).unwrap_or(usize::MAX);
+                return Err(Error::eof(r.pos(), needed_usize, r.remaining()));
             }
-            let per_layer = (width as usize) * (height as usize);
+            let per_layer = usize::try_from(per_layer_u64).map_err(|_| {
+                Error::field(
+                    "map dimensions",
+                    r.pos() - 4,
+                    format!("map dimensions {width}x{height} do not fit in usize"),
+                )
+            })?;
             let mut layers = Vec::with_capacity(LAYER_COUNT);
             for layer in 0..LAYER_COUNT {
                 let mut values = Vec::with_capacity(per_layer);
@@ -758,5 +786,53 @@ mod tests {
             pages: vec![page([0x21, 0x20, 0x20, 0x20], [100, 0, 0, 0], [1, 0, 0, 0])],
         };
         assert_eq!(conditional.active_page_index(|_| 0), None);
+    }
+
+    fn synthetic_map_bytes(width: u32, height: u32, first_pixel: u32) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&Map::MAGIC);
+        buf.push(0x55);
+        buf.extend_from_slice(&Map::MAGIC2);
+        buf.extend_from_slice(&Map::UNKNOWN1.to_le_bytes());
+        buf.push(0x66);
+        // Empty t_str name
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        // tileset_index
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&width.to_le_bytes());
+        buf.extend_from_slice(&height.to_le_bytes());
+        // event_count = 0
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&first_pixel.to_le_bytes());
+        buf.push(Map::FOOTER);
+        buf
+    }
+
+    #[test]
+    fn overflow_dimensions_return_format_error() {
+        // u32::MAX * u32::MAX * 3 * 4 overflows u64.
+        let bytes = synthetic_map_bytes(u32::MAX, u32::MAX, 0);
+        assert!(matches!(
+            Map::parse(&bytes),
+            Err(Error::Field {
+                what: "map dimensions",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn zero_dimensions_produce_equal_length_tile_layers() {
+        let bytes = synthetic_map_bytes(0, 5, 0);
+        let map = Map::parse(&bytes).expect("zero-width map parses cleanly");
+        assert!(map.has_tile_data);
+        assert_eq!(map.layers.len(), LAYER_COUNT);
+        assert!(map.layers.iter().all(|layer| layer.is_empty()));
+
+        let bytes = synthetic_map_bytes(5, 0, 42);
+        let map = Map::parse(&bytes).expect("zero-height map parses cleanly");
+        assert!(map.has_tile_data);
+        assert_eq!(map.layers.len(), LAYER_COUNT);
+        assert!(map.layers.iter().all(|layer| layer.is_empty()));
     }
 }

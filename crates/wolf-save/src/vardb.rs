@@ -178,10 +178,35 @@ impl VariableType {
         }
 
         let row_count = r.u32()?;
-        // Every row costs at least one number per numeric field.
+        // Each numeric field consumes 4 bytes (i32) and each string field
+        // consumes at least its 4-byte length prefix; an empty schema still
+        // bounds row_count by remaining bytes so corrupt counts cannot OOM.
         let numeric = config.iter().filter(|def| **def < 2000).count();
-        ensure_fits(r, row_count as usize, numeric * 4, "VariableType rows")?;
-        let mut rows = Vec::with_capacity(row_count as usize);
+        let string_cols = config.len() - numeric;
+        let min_row_bytes = numeric
+            .checked_mul(4)
+            .and_then(|n| string_cols.checked_mul(4).and_then(|s| n.checked_add(s)))
+            .ok_or_else(|| {
+                Error::field(
+                    "VariableType row size",
+                    r.pos(),
+                    format!("{} field(s) overflow row size calculation", config.len()),
+                )
+            })?;
+        ensure_fits(
+            r,
+            row_count as usize,
+            min_row_bytes.max(1),
+            "VariableType rows",
+        )?;
+        let mut rows = Vec::new();
+        rows.try_reserve(row_count as usize).map_err(|_| {
+            Error::field(
+                "VariableType rows",
+                r.pos(),
+                format!("cannot allocate {row_count} row(s)"),
+            )
+        })?;
         for index in 0..row_count {
             rows.push(VariableRow::parse(r, &config, index)?);
         }
@@ -405,11 +430,23 @@ impl VariableDatabase {
             .string(u32::try_from(field_index).ok()?)
     }
 
-    /// The string body of one cell decoded the way the game shows it.
+    /// The string body of one cell decoded as UTF-8.
     #[must_use]
     pub fn text(&self, type_index: usize, row_index: usize, field_index: usize) -> Option<String> {
+        self.text_with_encoding(type_index, row_index, field_index, true)
+    }
+
+    /// The string body of one cell decoded as UTF-8 when `is_utf8` is true, or CP932 otherwise.
+    #[must_use]
+    pub fn text_with_encoding(
+        &self,
+        type_index: usize,
+        row_index: usize,
+        field_index: usize,
+        is_utf8: bool,
+    ) -> Option<String> {
         self.string(type_index, row_index, field_index)
-            .map(crate::mem_string)
+            .map(|bytes| crate::mem_string(bytes, is_utf8))
     }
 
     /// Whether the config entry for this field says "numeric".
@@ -514,5 +551,47 @@ impl VariableRow {
                 self.fields.insert(at, VariableField { id, value });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_huge_row_count_on_string_only_schema_returns_error() {
+        // 1 type: unknown = 1 (one field), config = [2000] (string-only), row_count = u32::MAX.
+        let mut buf = Vec::new();
+        buf.push(0x6F); // unknown
+        buf.extend_from_slice(&1u32.to_le_bytes()); // type_count = 1
+        buf.extend_from_slice(&1i32.to_le_bytes()); // unknown = 1 field
+        buf.extend_from_slice(&2000u32.to_le_bytes()); // string field
+        buf.extend_from_slice(&u32::MAX.to_le_bytes()); // row_count
+        assert!(matches!(
+            parse_bytes(&buf),
+            Err(Error::Field {
+                what: "VariableType rows",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn malformed_huge_row_count_on_empty_schema_returns_error() {
+        // 1 type: unknown = -2, dis = 0, field_count = 0 (empty schema), row_count = u32::MAX.
+        let mut buf = Vec::new();
+        buf.push(0x6F); // unknown
+        buf.extend_from_slice(&1u32.to_le_bytes()); // type_count = 1
+        buf.extend_from_slice(&(-2i32).to_le_bytes()); // unknown = -2
+        buf.extend_from_slice(&0i32.to_le_bytes()); // dis = 0
+        buf.extend_from_slice(&0u32.to_le_bytes()); // field_count = 0
+        buf.extend_from_slice(&u32::MAX.to_le_bytes()); // row_count
+        assert!(matches!(
+            parse_bytes(&buf),
+            Err(Error::Field {
+                what: "VariableType rows",
+                ..
+            })
+        ));
     }
 }

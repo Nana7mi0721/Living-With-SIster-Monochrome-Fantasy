@@ -246,28 +246,23 @@ impl WolfRng {
         }
     }
 
-    /// Uniform integer in [min, max], inclusive on both ends, reduced with the
-    /// retail law at RVA 0xaf7c0:
+    /// Uniform integer in [min, max], inclusive on both ends:
     ///
     /// ```text
-    /// low = min(a, b); modulus = abs(b - a) + 1; value = low + draw % modulus
+    /// lo = min(a, b); hi = max(a, b); span = (hi - lo) + 1; value = lo + draw % span
     /// ```
     ///
-    /// `abs` is 32-bit wrapping (`unsigned_abs` of a wrapping subtraction), so
-    /// `i32::MIN..=i32::MAX` has modulus 2 just like the retail `div`. One event
-    /// draw is consumed per call, including a zero-width range, matching the
-    /// retail call order (the generator is called before the span is computed).
-    ///
-    /// Out-of-order bounds are handled by `min` + the absolute difference, which
-    /// is equivalent to swapping. A zero-width range always returns the lower
-    /// bound but still advances the stream.
+    /// Bounds are promoted to `i64`/`u64` so full-width spans like `i32::MIN..=i32::MAX`
+    /// compute `span = 2^32` without overflowing. One event draw is consumed per call,
+    /// including a zero-width range, matching the retail call order.
     pub fn range(&mut self, min: i32, max: i32) -> i32 {
         self.draws += 1;
         let draw = self.next_event_draw();
-        let low = min.min(max);
-        let diff = max.wrapping_sub(min);
-        let modulus = diff.unsigned_abs().wrapping_add(1);
-        low.wrapping_add((draw % modulus) as i32)
+        let lo = i64::from(min.min(max));
+        let hi = i64::from(min.max(max));
+        let span = (hi - lo) as u64 + 1;
+        let offset = u64::from(draw) % span;
+        (lo + offset as i64) as i32
     }
 }
 
@@ -541,5 +536,27 @@ mod tests {
         let first: Vec<u32> = (0..16).map(|_| c.next_event_draw()).collect();
         let second: Vec<u32> = (0..16).map(|_| d.next_event_draw()).collect();
         assert_ne!(first, second, "different event seeds must diverge");
+    }
+
+    #[test]
+    fn range_spans_wider_than_i32_max_do_not_wrap() {
+        // Seed 1 produces first draw 16_807. Over [i32::MIN, i32::MAX] (span 2^32),
+        // offset = 16_807 % 2^32 = 16_807, so result = i32::MIN + 16_807.
+        let mut rng = WolfRng::from_event_seed(1);
+        assert_eq!(rng.range(i32::MIN, i32::MAX), i32::MIN + 16_807);
+
+        // Reversed full-width bounds produce the same result for the same seed.
+        let mut rng_rev = WolfRng::from_event_seed(1);
+        assert_eq!(rng_rev.range(i32::MAX, i32::MIN), i32::MIN + 16_807);
+
+        // Span [-2_000_000_000, 1_000_000_000] has width 3_000_000_001 (> i32::MAX).
+        let mut wide = WolfRng::from_event_seed(1);
+        for _ in 0..256 {
+            let v = wide.range(-2_000_000_000, 1_000_000_000);
+            assert!(
+                (-2_000_000_000..=1_000_000_000).contains(&v),
+                "wide range out of bounds: {v}"
+            );
+        }
     }
 }

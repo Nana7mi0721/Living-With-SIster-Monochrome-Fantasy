@@ -25,6 +25,12 @@ use crate::bytes::Reader;
 use crate::error::{Error, Result};
 use key::{key_conv, key_create, KEY_BYTES};
 
+/// Decode CP932 (Shift-JIS) bytes into a `String`, mapping undefined sequences to U+FFFD.
+#[must_use]
+pub fn decode_cp932(bytes: &[u8]) -> String {
+    sjis::decode(bytes)
+}
+
 /// Size of the plaintext `DARC_HEAD` that starts every archive.
 pub const HEADER_SIZE: usize = 64;
 
@@ -329,10 +335,24 @@ impl DxArchive {
                     ));
                 }
                 let middle_len = coded_size - whole_block * 2;
-                let mut rebuilt = vec![0u8; coded_size];
-                rebuilt[..whole_block].copy_from_slice(&decoded[..whole_block]);
-                rebuilt[whole_block..whole_block + middle_len]
-                    .copy_from_slice(self.body(entry.data_offset + huff, middle_len as u64)?);
+                let middle_offset = entry.data_offset.checked_add(huff).ok_or_else(|| {
+                    Error::field(
+                        "DXArchive file data",
+                        size_of(entry.data_offset).unwrap_or(usize::MAX),
+                        "file body offset overflows u64",
+                    )
+                })?;
+                let middle = self.body(middle_offset, middle_len as u64)?;
+                let mut rebuilt = Vec::new();
+                rebuilt.try_reserve_exact(coded_size).map_err(|_| {
+                    Error::field(
+                        "DXArchive file data",
+                        size_of(entry.data_offset).unwrap_or(usize::MAX),
+                        format!("cannot allocate {coded_size} byte(s) for split LZ stream"),
+                    )
+                })?;
+                rebuilt.extend_from_slice(&decoded[..whole_block]);
+                rebuilt.extend_from_slice(middle);
                 if let Some(key) = key.as_ref() {
                     key_conv(
                         &mut rebuilt[whole_block..whole_block + middle_len],
@@ -340,8 +360,7 @@ impl DxArchive {
                         entry.size.wrapping_add(huff),
                     );
                 }
-                rebuilt[coded_size - whole_block..]
-                    .copy_from_slice(&decoded[whole_block..whole_block * 2]);
+                rebuilt.extend_from_slice(&decoded[whole_block..whole_block * 2]);
                 rebuilt
             } else {
                 if decoded.len() < coded_size {
@@ -398,10 +417,24 @@ impl DxArchive {
                     ));
                 }
                 let middle_len = dest_size - whole_block * 2;
-                let mut rebuilt = vec![0u8; dest_size];
-                rebuilt[..whole_block].copy_from_slice(&decoded[..whole_block]);
-                rebuilt[whole_block..whole_block + middle_len]
-                    .copy_from_slice(self.body(entry.data_offset + huff, middle_len as u64)?);
+                let middle_offset = entry.data_offset.checked_add(huff).ok_or_else(|| {
+                    Error::field(
+                        "DXArchive file data",
+                        size_of(entry.data_offset).unwrap_or(usize::MAX),
+                        "file body offset overflows u64",
+                    )
+                })?;
+                let middle = self.body(middle_offset, middle_len as u64)?;
+                let mut rebuilt = Vec::new();
+                rebuilt.try_reserve_exact(dest_size).map_err(|_| {
+                    Error::field(
+                        "DXArchive file data",
+                        size_of(entry.data_offset).unwrap_or(usize::MAX),
+                        format!("cannot allocate {dest_size} byte(s) for split Huffman stream"),
+                    )
+                })?;
+                rebuilt.extend_from_slice(&decoded[..whole_block]);
+                rebuilt.extend_from_slice(middle);
                 if let Some(key) = key.as_ref() {
                     key_conv(
                         &mut rebuilt[whole_block..whole_block + middle_len],
@@ -409,31 +442,41 @@ impl DxArchive {
                         entry.size.wrapping_add(huff),
                     );
                 }
-                rebuilt[dest_size - whole_block..]
-                    .copy_from_slice(&decoded[whole_block..whole_block * 2]);
+                rebuilt.extend_from_slice(&decoded[whole_block..whole_block * 2]);
                 return Ok(rebuilt);
             }
             return expect_size(decoded, dest_size, "DXArchive file data", entry.data_offset);
         }
 
-        // Stored: copy in buffer-sized chunks. The phase advances with the
-        // bytes already written, so a chunk boundary anywhere still works.
-        let mut out = Vec::with_capacity(dest_size);
+        // Stored: validate full bounds before reserving output memory, then copy
+        // in buffer-sized chunks so per-chunk key phase matches DXA_BUFFERSIZE.
+        let raw = self.body(entry.data_offset, entry.size)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(dest_size).map_err(|_| {
+            Error::field(
+                "DXArchive file data",
+                size_of(entry.data_offset).unwrap_or(usize::MAX),
+                format!("cannot allocate {dest_size} byte(s) for stored file"),
+            )
+        })?;
         let mut written = 0usize;
         while written < dest_size {
             let chunk = (dest_size - written).min(COPY_CHUNK);
-            let start = entry
-                .data_offset
-                .checked_add(written as u64)
-                .ok_or_else(|| {
-                    Error::field("DXArchive file data", 0, "file body offset overflows u64")
-                })?;
-            let mut piece = self.body(start, chunk as u64)?.to_vec();
+            let end = written.checked_add(chunk).ok_or_else(|| {
+                Error::field("DXArchive file data", written, "chunk end overflows usize")
+            })?;
+            let slice = raw
+                .get(written..end)
+                .ok_or_else(|| Error::eof(written, chunk, raw.len().saturating_sub(written)))?;
+            out.extend_from_slice(slice);
             if let Some(key) = key.as_ref() {
-                key_conv(&mut piece, key, entry.size.wrapping_add(written as u64));
+                key_conv(
+                    &mut out[written..end],
+                    key,
+                    entry.size.wrapping_add(written as u64),
+                );
             }
-            out.extend_from_slice(&piece);
-            written += chunk;
+            written = end;
         }
         Ok(out)
     }
@@ -730,10 +773,8 @@ fn slice_of<'a>(data: &'a [u8], start: usize, len: usize, what: &'static str) ->
     let end = start
         .checked_add(len)
         .ok_or_else(|| Error::field(what, start, "slice length overflows usize"))?;
-    if end > data.len() {
-        return Err(Error::eof(start, len, data.len().saturating_sub(start)));
-    }
-    Ok(&data[start..end])
+    data.get(start..end)
+        .ok_or_else(|| Error::eof(start, len, data.len().saturating_sub(start)))
 }
 
 /// Narrow an archive offset or size to `usize`.
@@ -760,4 +801,70 @@ fn expect_size(out: Vec<u8>, expected: usize, what: &'static str, at: u64) -> Re
         ));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_archive(data: Vec<u8>, huffman_encode_kb: u8) -> DxArchive {
+        DxArchive {
+            data,
+            head: DarcHead {
+                version: VERSION,
+                head_size: DIRECTORY_SIZE as u32,
+                data_start_address: HEADER_SIZE as u64,
+                file_name_table_start_address: 0,
+                file_table_start_address: 0,
+                directory_table_start_address: 0,
+                char_code_format: 932,
+                flags: FLAG_NO_KEY | FLAG_NO_HEAD_PRESS,
+                huffman_encode_kb,
+            },
+            crypt_version: 0,
+            key_string: Vec::new(),
+            no_key: true,
+            entries: Vec::new(),
+        }
+    }
+
+    fn dummy_entry(
+        data_offset: u64,
+        size: u64,
+        press_size: u64,
+        huff_press_size: u64,
+    ) -> ArchiveEntry {
+        ArchiveEntry {
+            name: "bad.bin".to_string(),
+            directory: String::new(),
+            data_offset,
+            size,
+            press_size,
+            huff_press_size,
+            is_compressed: press_size != NO_COMPRESSION || huff_press_size != NO_COMPRESSION,
+            upper_name: b"BAD.BIN".to_vec(),
+            ancestor_names: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn stored_entry_with_oversized_dest_size_fails_without_allocating() {
+        let archive = dummy_archive(vec![0u8; 64], HUFFMAN_KB_WHOLE);
+        let entry = dummy_entry(0, u64::from(u32::MAX), NO_COMPRESSION, NO_COMPRESSION);
+        assert!(matches!(archive.read(&entry), Err(Error::Eof { .. })));
+    }
+
+    #[test]
+    fn stored_entry_with_overflowing_offset_returns_error() {
+        let archive = dummy_archive(vec![0u8; 64], HUFFMAN_KB_WHOLE);
+        let entry = dummy_entry(u64::MAX - 4, 16, NO_COMPRESSION, NO_COMPRESSION);
+        assert!(archive.read(&entry).is_err());
+    }
+
+    #[test]
+    fn huffman_entry_with_overflowing_offset_or_size_returns_error() {
+        let archive = dummy_archive(vec![0u8; 64], 1);
+        let entry = dummy_entry(u64::MAX - 2, 4096, NO_COMPRESSION, 16);
+        assert!(archive.read(&entry).is_err());
+    }
 }

@@ -82,6 +82,16 @@ impl GameDat {
         let _unknown_size = r.u32()?;
 
         let u16_len = r.u32()? as usize;
+        if u16_len > r.remaining() / 2 {
+            return Err(Error::field(
+                "Game.dat u16_settings_len",
+                r.pos() - 4,
+                format!(
+                    "{u16_len} u16 entries do not fit in {} bytes",
+                    r.remaining()
+                ),
+            ));
+        }
         let mut u16_settings = Vec::with_capacity(u16_len);
         for _ in 0..u16_len {
             u16_settings.push(r.u16()?);
@@ -340,5 +350,36 @@ impl GameDat {
     #[must_use]
     pub fn screen_size(&self) -> (u16, u16) {
         (self.screen_width(), self.screen_height())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GameDat;
+    use crate::error::Error;
+
+    #[test]
+    fn oversized_u16_len_fails_before_allocation() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&GameDat::MAGIC);
+        buf.push(0x55); // version_header
+        buf.extend_from_slice(&0u32.to_le_bytes()); // u8_len = 0
+        buf.extend_from_slice(&0u32.to_le_bytes()); // string_count = 0
+        let recorded_size_pos = buf.len();
+        buf.extend_from_slice(&0u32.to_le_bytes()); // recorded_size placeholder
+        buf.extend_from_slice(&0u32.to_le_bytes()); // unknown_size
+        buf.extend_from_slice(&u32::MAX.to_le_bytes()); // huge u16_len
+        buf.push(GameDat::FOOTER);
+
+        let recorded_size = (buf.len() - 1) as u32;
+        buf[recorded_size_pos..recorded_size_pos + 4].copy_from_slice(&recorded_size.to_le_bytes());
+
+        assert!(matches!(
+            GameDat::parse(&buf),
+            Err(Error::Field {
+                what: "Game.dat u16_settings_len",
+                ..
+            })
+        ));
     }
 }

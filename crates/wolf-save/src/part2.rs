@@ -75,6 +75,17 @@ pub struct SavePart2Block8A {
     pub mds2: Vec<Vec<u8>>,
 }
 
+/// The `file_version >= 0x8D` block (272 bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavePart2Block8D {
+    /// `m_var107` .. `m_var120`.
+    pub vars107_120: [u8; 14],
+    /// `m_bytes` — 256 raw bytes.
+    pub bytes: [u8; 256],
+    /// `m_var121`, `m_var122`.
+    pub vars121_122: [u8; 2],
+}
+
 /// The global settings snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavePart2 {
@@ -156,6 +167,10 @@ pub struct SavePart2 {
     pub block137: Option<SavePart2Block137>,
     /// `file_version >= 0x8A` block.
     pub block8a: Option<SavePart2Block8A>,
+    /// `file_version >= 0x8D` block (272 bytes).
+    pub block8d: Option<SavePart2Block8D>,
+    /// `m_var123` — `file_version >= 0x8E`.
+    pub var123: u32,
 }
 
 fn array_u32(r: &mut Reader<'_>, len: usize, what: &'static str) -> Result<Vec<u32>> {
@@ -223,7 +238,7 @@ pub(crate) fn parse(r: &mut Reader<'_>, file_version: u16) -> Result<SavePart2> 
         let var55 = r.u32()?;
         let var56 = r.u8()?;
         let count = signed_count(r.u32()?);
-        ensure_fits(r, count, 2, "SavePart2 vars1")?;
+        ensure_fits(r, count, 4, "SavePart2 vars1")?;
         let mut vars1 = Vec::with_capacity(count);
         for _ in 0..count {
             vars1.push(mem_data(r, 4)?);
@@ -359,7 +374,7 @@ pub(crate) fn parse(r: &mut Reader<'_>, file_version: u16) -> Result<SavePart2> 
         let vars102_105 = fixed_u32::<4>(r, "SavePart2 vars102_105")?;
         let md10 = mem_data(r, 4)?;
         let count = signed_count(r.u32()?);
-        ensure_fits(r, count, 2, "SavePart2 mds2")?;
+        ensure_fits(r, count, 4, "SavePart2 mds2")?;
         let mut mds2 = Vec::with_capacity(count);
         for _ in 0..count {
             mds2.push(mem_data(r, 4)?);
@@ -369,6 +384,26 @@ pub(crate) fn parse(r: &mut Reader<'_>, file_version: u16) -> Result<SavePart2> 
             md10,
             mds2,
         });
+    }
+
+    let mut block8d = None;
+    if file_version >= 0x8D {
+        let mut vars107_120 = [0u8; 14];
+        vars107_120.copy_from_slice(r.take(14)?);
+        let mut bytes = [0u8; 256];
+        bytes.copy_from_slice(r.take(256)?);
+        let mut vars121_122 = [0u8; 2];
+        vars121_122.copy_from_slice(r.take(2)?);
+        block8d = Some(SavePart2Block8D {
+            vars107_120,
+            bytes,
+            vars121_122,
+        });
+    }
+
+    let mut var123 = 0;
+    if file_version >= 0x8E {
+        var123 = r.u32()?;
     }
 
     Ok(SavePart2 {
@@ -411,6 +446,8 @@ pub(crate) fn parse(r: &mut Reader<'_>, file_version: u16) -> Result<SavePart2> 
         var97,
         block137,
         block8a,
+        block8d,
+        var123,
     })
 }
 
@@ -640,6 +677,63 @@ impl SavePart2 {
             }
         }
 
+        if file_version >= 0x8D {
+            match &self.block8d {
+                Some(block) => {
+                    out.extend_from_slice(&block.vars107_120);
+                    out.extend_from_slice(&block.bytes);
+                    out.extend_from_slice(&block.vars121_122);
+                }
+                None => {
+                    out.extend_from_slice(&[0u8; 272]);
+                }
+            }
+        }
+
+        if file_version >= 0x8E {
+            push_u32(&mut out, self.var123);
+        }
+
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SaveFile;
+
+    #[test]
+    fn version_8d_and_8e_trailers_round_trip() {
+        let base = SaveFile::new_game_template().part2;
+        let base_8c_len = base.to_bytes(0x8C).expect("encode 0x8C").len();
+
+        let mut part_8d = base.clone();
+        part_8d.block8d = Some(SavePart2Block8D {
+            vars107_120: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+            bytes: core::array::from_fn(|i| i as u8),
+            vars121_122: [0xAA, 0x55],
+        });
+        part_8d.var123 = 0x1234_5678;
+
+        // 0x8D appends exactly 272 bytes and ignores var123.
+        let raw_8d = part_8d.to_bytes(0x8D).expect("encode 0x8D");
+        assert_eq!(raw_8d.len(), base_8c_len + 272);
+        let mut r = Reader::new(&raw_8d);
+        let parsed_8d = parse(&mut r, 0x8D).expect("parse 0x8D");
+        r.expect_end().expect("consumed all 0x8D bytes");
+        assert_eq!(parsed_8d.block8d, part_8d.block8d);
+        assert_eq!(parsed_8d.var123, 0);
+        assert_eq!(parsed_8d.to_bytes(0x8D).expect("re-encode 0x8D"), raw_8d);
+
+        // 0x8E appends 276 bytes (272 + 4 for var123).
+        let raw_8e = part_8d.to_bytes(0x8E).expect("encode 0x8E");
+        assert_eq!(raw_8e.len(), base_8c_len + 276);
+        let mut r = Reader::new(&raw_8e);
+        let parsed_8e = parse(&mut r, 0x8E).expect("parse 0x8E");
+        r.expect_end().expect("consumed all 0x8E bytes");
+        assert_eq!(parsed_8e.block8d, part_8d.block8d);
+        assert_eq!(parsed_8e.var123, 0x1234_5678);
+        assert_eq!(parsed_8e.to_bytes(0x8E).expect("re-encode 0x8E"), raw_8e);
     }
 }
