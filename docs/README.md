@@ -35,7 +35,7 @@ graph LR
 | 文档 | 状态 | 内容与定位 |
 | :--- | :---: | :--- |
 | [godot/README.md](godot/README.md) | **现行 · 先读** | **Godot 重制阶段唯一规范入口**：环境基线、当前完成状态与维护约定 |
-| [godot/DECISIONS.md](godot/DECISIONS.md) | **现行 · 权威** | **定稿架构决策（D-01..D-112）**：确定采用纯 C# 确定性事件内核 + GDScript 呈现层 |
+| [godot/DECISIONS.md](godot/DECISIONS.md) | **现行 · 权威** | **定稿架构决策（D-01..D-113）**：确定采用纯 C# 确定性事件内核 + GDScript 呈现层 |
 | [godot/PLAN.md](godot/PLAN.md) | **现行 · 权威** | Godot 阶段总体演进路线与 M0–M5 各阶段退出标准 |
 | [BASELINE.json](BASELINE.json) | **现行 · 权威** | 自动化测试与一致性校验基线（包含 Game.dat 字段、公共事件、地图事件统计） |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | **现行 · 权威** | 全局架构设计方案（数据转换管线、运行时状态机、渲染层级） |
@@ -60,7 +60,7 @@ graph LR
 Godot 4.7.2 Mono 架构、视口呈现与运行时交互规范：
 
 - [godot/README.md](godot/README.md) — Godot 重制阶段权威入口与环境基线
-- [godot/DECISIONS.md](godot/DECISIONS.md) — 拍板决策集合（D-01..D-112：确定采用纯 C# 确定性事件内核 + GDScript 呈现层）
+- [godot/DECISIONS.md](godot/DECISIONS.md) — 拍板决策集合（D-01..D-113：确定采用纯 C# 确定性事件内核 + GDScript 呈现层）
 - [godot/PLAN.md](godot/PLAN.md) — Godot 阶段总体演进路线与 M0–M5 各阶段退出标准
 - [godot/DATA_CONTRACT.md](godot/DATA_CONTRACT.md) — 离线转换数据契约（`programs.json`、`database.json`、`manifest.json`）
 - [godot/M0_HANDOFF.md](godot/M0_HANDOFF.md) — M0 验收交接：环境门限、数据对账与 Oracle 对拍机制
@@ -98,6 +98,7 @@ Godot 4.7.2 Mono 架构、视口呈现与运行时交互规范：
 系统性代码审查（Code Review）、跨仓库审计与缺陷追踪记录：
 
 - [reviews/README.md](reviews/README.md) — 代码审查台账总览索引
+- [reviews/lwsmf_0c694b10_acceptance_and_review.md](reviews/lwsmf_0c694b10_acceptance_and_review.md) — **现行·闭环**：提交 `0c694b10` 全面验收与增量深度审查（1 P0 / 15 P1 / 11 P2）全量收口与回归验证（见 D-113）
 - [reviews/ios_custom_template_slot_fix_2026_11_30.md](reviews/ios_custom_template_slot_fix_2026_11_30.md) — **现行·闭环**：iOS 定制模板误注入相机槽位的根因修复、CI 结构门禁与 `198,141,201 B` 模板生成验真
 - [reviews/lwsmf_4eeca0f7_deep_review_and_packager_upgrade.md](reviews/lwsmf_4eeca0f7_deep_review_and_packager_upgrade.md) — **现行·闭环**：基线 `4eeca0f7` 全仓深度代码审查（11 P0 / 22 P1 / 28 P2）与 `release_packager` 体系升级收口（见 D-112）
 - [reviews/ios_build_fix_and_custom_template_review_81d01390_2026_11_30.md](reviews/ios_build_fix_and_custom_template_review_81d01390_2026_11_30.md) — **现行·闭环**：iOS 动态库 `DirectPInvoke` 构建根因修复、MSBuild 诊断转储、Windows 烟测临时解决方案与 iOS 定制模板缓存复用（见 D-111）
