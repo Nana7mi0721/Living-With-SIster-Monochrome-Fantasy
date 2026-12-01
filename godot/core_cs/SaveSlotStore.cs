@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using System.Text.Json;
 
 namespace Lwsmf.Core;
@@ -31,6 +32,8 @@ internal sealed class SaveSlotStore
     private static readonly StringComparison PathComparison = OperatingSystem.IsWindows()
         ? StringComparison.OrdinalIgnoreCase
         : StringComparison.Ordinal;
+
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
     private readonly IVmSession _vm;
     private readonly IGameSessionView _view;
@@ -244,9 +247,15 @@ internal sealed class SaveSlotStore
 
     public void SaveSystemData(string path, int frames)
     {
+        SaveState state = BuildSystemState(frames);
+        if (!ValidateSaveState(state, out byte[] payload, out string error))
+        {
+            _view.SetStatus("system save failed: " + error);
+            return;
+        }
         try
         {
-            SaveCodec.Write(path, BuildSystemState(frames));
+            SaveCodec.WriteSerialized(path, payload);
             InvalidateSaveCache(path);
         }
         catch (Exception ex)
@@ -269,9 +278,14 @@ internal sealed class SaveSlotStore
 
     public bool WriteSlot(string path, int slot, SaveState state)
     {
+        if (!ValidateSaveState(state, out byte[] payload, out string error))
+        {
+            _view.SetStatus("save failed: " + error);
+            return false;
+        }
         try
         {
-            SaveCodec.Write(path, state);
+            SaveCodec.WriteSerialized(path, payload);
             InvalidateSaveCache(path);
             return true;
         }
@@ -291,7 +305,12 @@ internal sealed class SaveSlotStore
             WriteSaveAddress(systemState, new SaveOp { Opcode = 222, Address = Magic.VarBase + 0, Value = clampedSlot });
             WriteSaveAddress(systemState, new SaveOp { Opcode = 222, Address = Magic.VarBase + 626, Value = _vm.Vm.Vars.Get(531) });
             WriteSaveAddress(systemState, new SaveOp { Opcode = 222, Address = Magic.VarBase + 546, Value = clampedSlot });
-            SaveCodec.Write(systemPath, systemState);
+            if (!ValidateSaveState(systemState, out byte[] payload, out string error))
+            {
+                _view.SetStatus("system save failed: " + error);
+                return;
+            }
+            SaveCodec.WriteSerialized(systemPath, payload);
             InvalidateSaveCache(systemPath);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException
@@ -347,9 +366,14 @@ internal sealed class SaveSlotStore
                 SaveState state = SaveCodec.Read(path) ?? new SaveState();
                 if (WriteSaveAddress(state, op))
                 {
+                    if (!ValidateSaveState(state, out byte[] payload, out string error))
+                    {
+                        _view.SetStatus("save write failed: " + error);
+                        return null;
+                    }
                     try
                     {
-                        SaveCodec.Write(path, state);
+                        SaveCodec.WriteSerialized(path, payload);
                         InvalidateSaveCache(path);
                     }
                     catch (Exception ex)
@@ -575,9 +599,17 @@ internal sealed class SaveSlotStore
         }
     }
 
-    /// <summary>Validate an in-memory <see cref="SaveState"/> without a redundant JSON serialize/parse round-trip.</summary>
-    public static bool ValidateSaveState(SaveState? state, out string error)
+    /// <summary>Validate an in-memory <see cref="SaveState"/> against schema, semantic, strict UTF-8, and size limits.</summary>
+    public static bool ValidateSaveState(SaveState? state, out string error) =>
+        ValidateSaveState(state, out _, out error);
+
+    /// <summary>
+    /// Validate an in-memory <see cref="SaveState"/> and output its serialized UTF-8 JSON bytes
+    /// so writers can persist the validated payload without serializing twice.
+    /// </summary>
+    public static bool ValidateSaveState(SaveState? state, out byte[] serializedBytes, out string error)
     {
+        serializedBytes = Array.Empty<byte>();
         if (state == null)
         {
             error = "save state is null";
@@ -593,13 +625,17 @@ internal sealed class SaveSlotStore
             error = $"unsupported save schema_version {state.SchemaVersion}";
             return false;
         }
+        if (SaveCodec.HasLoneSurrogates(state))
+        {
+            error = "save state contains invalid lone UTF-16 surrogate";
+            return false;
+        }
         if (!SaveCodec.Validate(state))
         {
             error = "save state failed schema or semantic validation";
             return false;
         }
-        error = "";
-        return true;
+        return SaveCodec.TryToBytes(state, out serializedBytes, out error);
     }
 
     /// <summary>Validate remake save JSON against the SaveCodec schema and semantic constraints.</summary>
@@ -612,7 +648,7 @@ internal sealed class SaveSlotStore
         }
         try
         {
-            if (new System.Text.UTF8Encoding(false, true).GetByteCount(json) > SaveCodec.MaxSaveBytes)
+            if (StrictUtf8.GetByteCount(json) > SaveCodec.MaxSaveBytes)
             {
                 error = $"save JSON exceeds {SaveCodec.MaxSaveBytes} bytes";
                 return false;
@@ -637,7 +673,7 @@ internal sealed class SaveSlotStore
                 return false;
             }
         }
-        catch (Exception ex) when (ex is JsonException or ArgumentException or System.Text.EncoderFallbackException)
+        catch (Exception ex) when (ex is JsonException or ArgumentException or EncoderFallbackException)
         {
             error = "malformed save JSON: " + ex.Message;
             return false;

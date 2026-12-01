@@ -204,6 +204,9 @@ public sealed class GameSession
     /// <summary>True while a VM instance for the event is resident (test telemetry).</summary>
     public bool HasEvent(int eventId) => _vm.Vm.HasEvent(eventId);
 
+    /// <summary>True while a common-event VM instance for the event is resident.</summary>
+    public bool HasCommonEvent(int eventId) => _vm.Vm.HasCommonEvent(eventId);
+
     /// <summary>Test-only: compact live instance list (event:id@pc,parent,wait).</summary>
     public string DescribeEvent(int eventId)
     {
@@ -325,18 +328,7 @@ public sealed class GameSession
         return true;
     }
 
-    private void StopTitleMenuInstances()
-    {
-        var instances = _vm.Vm.Instances;
-        for (int i = instances.Count - 1; i >= 0; i--)
-        {
-            if (instances[i].EventId == WolfIds.TitleMenu)
-            {
-                _vm.Vm.StopInstance(instances[i].Id);
-                i = Math.Min(i, instances.Count);
-            }
-        }
-    }
+    private void StopTitleMenuInstances() => _vm.Vm.StopCommonEvents(WolfIds.TitleMenu);
 
     /// <summary>Re-run CE43 so its Sys20 branch repaints the highlighted row.</summary>
     public void RestartTitleMenu()

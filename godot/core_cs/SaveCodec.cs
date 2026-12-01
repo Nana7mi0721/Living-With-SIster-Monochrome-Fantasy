@@ -396,6 +396,7 @@ public static class SaveCodec
         if (state == null) return false;
         if (state.Schema != SaveState.SchemaName) return false;
         if (state.SchemaVersion < 1 || state.SchemaVersion > SaveState.SchemaVersionNumber) return false;
+        if (HasLoneSurrogates(state)) return false;
         if (!ValidVars(state.Vars, state.StrVars)) return false;
         if (!ValidVars(state.SysVars, state.SysStrVars)) return false;
         if (!ValidBanks(state.SelfVars) || !ValidBanks(state.CommonSelf)) return false;
@@ -614,6 +615,21 @@ public static class SaveCodec
 
     public static void Write(string path, SaveState state)
     {
+        if (!TryToBytes(state, out byte[] payload, out string error))
+        {
+            throw new IOException(error);
+        }
+        WriteSerialized(path, payload);
+    }
+
+    /// <summary>Persist pre-validated UTF-8 save JSON bytes atomically with valid-slot <c>.bak</c> rotation.</summary>
+    internal static void WriteSerialized(string path, byte[] payload)
+    {
+        ArgumentNullException.ThrowIfNull(payload);
+        if (payload.Length == 0 || payload.Length > MaxSaveBytes)
+        {
+            throw new IOException($"save JSON size out of bounds ({payload.Length} bytes, max {MaxSaveBytes})");
+        }
         string? dir = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
@@ -635,7 +651,7 @@ public static class SaveCodec
             }
         }
 
-        AtomicFileIo.WriteText(path, ToJson(state));
+        AtomicFileIo.WriteBytes(path, payload);
     }
 
     /// <summary>
@@ -702,7 +718,233 @@ public static class SaveCodec
         }
     }
 
-    public static byte[] ToBytes(SaveState state) => AtomicFileIo.Utf8NoBom.GetBytes(ToJson(state));
+    /// <summary>
+    /// Serialize <paramref name="state"/> to strict UTF-8 JSON bytes within <see cref="MaxSaveBytes"/>,
+    /// rejecting lone UTF-16 surrogates and oversized payloads without unbounded buffering.
+    /// </summary>
+    public static bool TryToBytes(SaveState? state, out byte[] bytes, out string error)
+    {
+        bytes = Array.Empty<byte>();
+        if (state == null)
+        {
+            error = "save state is null";
+            return false;
+        }
+        if (HasLoneSurrogates(state))
+        {
+            error = "save state contains invalid lone UTF-16 surrogate";
+            return false;
+        }
+        try
+        {
+            using var bounded = new BoundedMemoryStream(MaxSaveBytes);
+            JsonSerializer.Serialize(bounded, state, LwsmfJsonContext.SaveIndented.SaveState);
+            byte[] utf8 = bounded.ToArray();
+            _ = StrictUtf8.GetCharCount(utf8);
+            bytes = utf8;
+            error = "";
+            return true;
+        }
+        catch (SaveSizeLimitExceededException)
+        {
+            error = $"save JSON exceeds {MaxSaveBytes} bytes";
+            return false;
+        }
+        catch (Exception ex) when (ex is JsonException or NotSupportedException or ArgumentException
+                                   or EncoderFallbackException or DecoderFallbackException)
+        {
+            error = "failed to serialize save state: " + ex.Message;
+            return false;
+        }
+    }
+
+    public static byte[] ToBytes(SaveState state)
+    {
+        if (!TryToBytes(state, out byte[] bytes, out string error))
+        {
+            throw new InvalidDataException(error);
+        }
+        return bytes;
+    }
+
+    /// <summary>True when any string field inside <paramref name="state"/> contains an unpaired UTF-16 surrogate.</summary>
+    internal static bool HasLoneSurrogates(SaveState state)
+    {
+        if (HasLoneSurrogate(state.Schema) || HasLoneSurrogate(state.SavedAt)
+            || HasLoneSurrogate(state.MapFile) || HasLoneSurrogate(state.Part2TrailerBase64)
+            || HasLoneSurrogate(state.SourceFormat) || HasLoneSurrogate(state.OpaquePayloadBase64))
+        {
+            return true;
+        }
+        if (HasLoneSurrogates(state.StrVars) || HasLoneSurrogates(state.SysStrVars)) return true;
+        if (HasLoneSurrogates(state.SelfVars) || HasLoneSurrogates(state.CommonSelf)) return true;
+        if (state.MapEvents != null)
+        {
+            for (int i = 0; i < state.MapEvents.Count; i++)
+            {
+                if (HasLoneSurrogates(state.MapEvents[i]?.Self)) return true;
+            }
+        }
+        if (state.Instances != null)
+        {
+            for (int i = 0; i < state.Instances.Count; i++)
+            {
+                SavedInstance? inst = state.Instances[i];
+                if (inst != null && (HasLoneSurrogate(inst.Kind) || HasLoneSurrogates(inst.Self))) return true;
+            }
+        }
+        if (state.Pictures != null)
+        {
+            for (int i = 0; i < state.Pictures.Count; i++)
+            {
+                SavedPicture? pic = state.Pictures[i];
+                if (pic == null) continue;
+                if (HasLoneSurrogate(pic.File) || HasLoneSurrogate(pic.Text)) return true;
+                if (pic.Flags != null)
+                {
+                    foreach (string key in pic.Flags.Keys)
+                    {
+                        if (HasLoneSurrogate(key)) return true;
+                    }
+                }
+            }
+        }
+        if (state.Audio != null)
+        {
+            for (int i = 0; i < state.Audio.Count; i++)
+            {
+                if (HasLoneSurrogate(state.Audio[i]?.File)) return true;
+            }
+        }
+        if (state.Dialogue != null)
+        {
+            if (HasLoneSurrogate(state.Dialogue.Message) || HasLoneSurrogates(state.Dialogue.Choices)) return true;
+        }
+        if (state.DbOverlays?.Texts != null)
+        {
+            for (int i = 0; i < state.DbOverlays.Texts.Count; i++)
+            {
+                if (HasLoneSurrogate(state.DbOverlays.Texts[i]?.Value)) return true;
+            }
+        }
+        if (state.LossManifest != null)
+        {
+            if (HasLoneSurrogates(state.LossManifest.Categories) || HasLoneSurrogates(state.LossManifest.Details)) return true;
+        }
+        return false;
+    }
+
+    private static bool HasLoneSurrogates(List<string>? values)
+    {
+        if (values == null) return false;
+        for (int i = 0; i < values.Count; i++)
+        {
+            if (HasLoneSurrogate(values[i])) return true;
+        }
+        return false;
+    }
+
+    private static bool HasLoneSurrogates(List<EventSelfVars>? banks)
+    {
+        if (banks == null) return false;
+        for (int i = 0; i < banks.Count; i++)
+        {
+            if (HasLoneSurrogates(banks[i])) return true;
+        }
+        return false;
+    }
+
+    private static bool HasLoneSurrogates(EventSelfVars? bank)
+    {
+        if (bank == null) return false;
+        if (bank.Strings != null)
+        {
+            for (int i = 0; i < bank.Strings.Length; i++)
+            {
+                if (HasLoneSurrogate(bank.Strings[i])) return true;
+            }
+        }
+        if (bank.StrMap != null)
+        {
+            foreach (string value in bank.StrMap.Values)
+            {
+                if (HasLoneSurrogate(value)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool HasLoneSurrogate(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return false;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (char.IsHighSurrogate(c))
+            {
+                if (i + 1 >= text.Length || !char.IsLowSurrogate(text[i + 1])) return true;
+                i++;
+            }
+            else if (char.IsLowSurrogate(c))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private sealed class SaveSizeLimitExceededException : Exception { }
+
+    private sealed class BoundedMemoryStream : Stream
+    {
+        private readonly MemoryStream _inner = new();
+        private readonly int _maxBytes;
+
+        public BoundedMemoryStream(int maxBytes) => _maxBytes = maxBytes;
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => _inner.Length;
+        public override long Position
+        {
+            get => _inner.Position;
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() { }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            if (count < 0) throw new ArgumentOutOfRangeException(nameof(count));
+            if (_inner.Length + count > _maxBytes) throw new SaveSizeLimitExceededException();
+            _inner.Write(buffer, offset, count);
+        }
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            if (_inner.Length + buffer.Length > _maxBytes) throw new SaveSizeLimitExceededException();
+            _inner.Write(buffer);
+        }
+
+        public override void WriteByte(byte value)
+        {
+            if (_inner.Length + 1 > _maxBytes) throw new SaveSizeLimitExceededException();
+            _inner.WriteByte(value);
+        }
+
+        public byte[] ToArray() => _inner.ToArray();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) _inner.Dispose();
+            base.Dispose(disposing);
+        }
+    }
 
     public static SaveState? FromBytes(byte[]? bytes, SaveAuditReport? report = null)
     {

@@ -776,7 +776,23 @@ public static class LegacySaveExporter
                         strFieldCount++;
                     }
                 }
-                long tableBytes = checked((long)fieldCount * sizeof(uint) + tableCells * sizeof(int) + (long)rowCount * strFieldCount);
+                long textPayloadBytes = 0;
+                if (tTexts != null)
+                {
+                    foreach (string? val in tTexts.Values)
+                    {
+                        if (string.IsNullOrEmpty(val)) continue;
+                        if (val.Length > SaveCodec.MaxSaveBytes)
+                        {
+                            throw new InvalidDataException(
+                                $"VarDb table {t} text cell exceeds safe export limit ({val.Length} chars).");
+                        }
+                        textPayloadBytes = checked(textPayloadBytes + Encoding.UTF8.GetByteCount(val));
+                    }
+                }
+                long tableBytes = checked(
+                    16L + (long)fieldCount * sizeof(uint) + tableCells * sizeof(int)
+                    + (long)rowCount * strFieldCount + textPayloadBytes);
                 estimatedBytes = checked(estimatedBytes + tableBytes);
             }
             catch (OverflowException ex)

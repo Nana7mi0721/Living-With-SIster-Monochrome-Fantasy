@@ -468,7 +468,10 @@ public sealed class NativeJsonSaveAdapter : ISaveFormatAdapter
     public SaveExportResult Export(SaveState state, SaveExportContext ctx)
     {
         ArgumentNullException.ThrowIfNull(state);
-        byte[] bytes = SaveCodec.ToBytes(state);
+        if (!SaveCodec.TryToBytes(state, out byte[] bytes, out string error))
+        {
+            return SaveExportResult.Fail(error);
+        }
         return new SaveExportResult
         {
             Ok = true,
@@ -1141,7 +1144,7 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
             Audit = audit,
             Issues = issues,
             Losses = losses,
-            OpaquePayload = templateBytes,
+            OpaquePayload = templateOmitted ? null : templateBytes,
             Provenance = new SaveProvenance
             {
                 FormatId = FormatId,

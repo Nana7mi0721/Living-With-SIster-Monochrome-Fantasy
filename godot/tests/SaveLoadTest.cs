@@ -1373,6 +1373,181 @@ public partial class SaveLoadTest : Node
         Check(storeNorm.HasSave == SaveCodec.Exists(savePath),
             "InvalidateSaveCache must normalize cache keys against _savePath");
 
+        // 6. SaveBatchTransaction stages rollback backups before commit and preserves .txbak when rollback fails.
+        string txStageDir = Path.Combine(saveDir, "tx_stage_atomic");
+        Directory.CreateDirectory(txStageDir);
+        string txFileA = Path.Combine(txStageDir, "save_01.json");
+        string txFileB = Path.Combine(txStageDir, "System.json");
+        SaveCodec.Write(txFileA, new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", LeaderX = 21 });
+        var txAtomic = new SaveBatchTransaction();
+        txAtomic.StageSave(txFileA, new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", LeaderX = 42 });
+        txAtomic.StageSave(txFileB, new SaveState { MapId = 0, MapFile = "", PlayFrames = 123 });
+        bool sawLiveTargetAndBackupBeforeCommit = false;
+        txAtomic.Commit(
+            null,
+            target =>
+            {
+                if (string.Equals(target, Path.GetFullPath(txFileA), StringComparison.OrdinalIgnoreCase))
+                {
+                    string[] baks = Directory.GetFiles(txStageDir, "*.txbak.*");
+                    SaveState? liveBefore = SaveCodec.Read(txFileA);
+                    SaveState? bakContent = baks.Length == 1 ? SaveCodec.FromJson(File.ReadAllText(baks[0])) : null;
+                    sawLiveTargetAndBackupBeforeCommit = File.Exists(txFileA)
+                        && liveBefore?.LeaderX == 21
+                        && bakContent?.LeaderX == 21;
+                }
+            });
+        Check(sawLiveTargetAndBackupBeforeCommit,
+            "SaveBatchTransaction must flush .txbak during staging while keeping target intact until atomic replace");
+        Check(SaveCodec.Read(txFileA)?.LeaderX == 42 && File.Exists(txFileB)
+              && Directory.GetFiles(txStageDir, "*.stage.*").Length == 0
+              && Directory.GetFiles(txStageDir, "*.txbak.*").Length == 0,
+            "SaveBatchTransaction must commit atomically and clean up stage/backup files on success");
+
+        string txRollbackFailDir = Path.Combine(saveDir, "tx_rollback_fail");
+        Directory.CreateDirectory(txRollbackFailDir);
+        string rbFileA = Path.Combine(txRollbackFailDir, "save_01.json");
+        string rbFileB = Path.Combine(txRollbackFailDir, "System.json");
+        SaveCodec.Write(rbFileA, new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", LeaderX = 33 });
+        var txRollbackFail = new SaveBatchTransaction();
+        txRollbackFail.StageSave(rbFileA, new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", LeaderX = 88 });
+        txRollbackFail.StageSave(rbFileB, new SaveState { MapId = 0, MapFile = "", PlayFrames = 456 });
+        bool rbThrew = false;
+        try
+        {
+            txRollbackFail.Commit(
+                null,
+                target =>
+                {
+                    if (string.Equals(target, Path.GetFullPath(rbFileB), StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Replace committed target file with a directory so restoring .txbak fails cross-platform.
+                        File.Delete(rbFileA);
+                        Directory.CreateDirectory(rbFileA);
+                        throw new IOException("simulated commit failure after save_01.json committed");
+                    }
+                });
+        }
+        catch (IOException)
+        {
+            rbThrew = true;
+        }
+        string[] preservedTxbaks = Directory.GetFiles(txRollbackFailDir, "*.txbak.*");
+        Check(rbThrew
+              && Directory.GetFiles(txRollbackFailDir, "*.stage.*").Length == 0
+              && preservedTxbaks.Length == 1
+              && SaveCodec.FromJson(File.ReadAllText(preservedTxbaks[0]))?.LeaderX == 33,
+            "SaveBatchTransaction must keep .txbak intact with original save data when rollback restore fails");
+
+        // 7. SaveSlotStore / SaveCodec / SaveBatchTransaction reject lone UTF-16 surrogates and > MaxSaveBytes before overwriting.
+        string guardPath = Path.Combine(saveDir, "save_97.json");
+        SaveCodec.Write(guardPath, new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", LeaderX = 55 });
+
+        var loneSurrogateState = new SaveState
+        {
+            MapId = 1005,
+            MapFile = "SampleMapA.mps",
+            StrVars = ["valid", "broken\uD800tail"]
+        };
+        Check(!SaveSlotStore.ValidateSaveState(loneSurrogateState, out _, out string surrogateStateErr)
+              && surrogateStateErr.Length > 0,
+            "ValidateSaveState must reject lone UTF-16 surrogates");
+        Check(!storeNorm.WriteSlot(guardPath, 97, loneSurrogateState)
+              && SaveCodec.Read(guardPath)?.LeaderX == 55,
+            "WriteSlot must reject lone UTF-16 surrogates without overwriting existing slot");
+        bool codecSurrogateThrew = false;
+        try { SaveCodec.Write(guardPath, loneSurrogateState); }
+        catch (IOException) { codecSurrogateThrew = true; }
+        bool txSurrogateThrew = false;
+        try { new SaveBatchTransaction().StageSave(guardPath, loneSurrogateState); }
+        catch (IOException) { txSurrogateThrew = true; }
+        Check(codecSurrogateThrew && txSurrogateThrew && SaveCodec.Read(guardPath)?.LeaderX == 55,
+            "SaveCodec.Write and SaveBatchTransaction.StageSave must reject lone surrogates before overwriting");
+
+        var validPairState = new SaveState
+        {
+            MapId = 1005,
+            MapFile = "SampleMapA.mps",
+            StrVars = ["ok-\uD83D\uDE00"]
+        };
+        Check(SaveSlotStore.ValidateSaveState(validPairState, out byte[] validPairBytes, out string pairErr)
+              && validPairBytes.Length > 0 && pairErr.Length == 0,
+            "ValidateSaveState must accept valid UTF-16 surrogate pairs and return serialized bytes");
+
+        var oversizedState = new SaveState { MapId = 1005, MapFile = "SampleMapA.mps" };
+        string oneMegChunk = new string('a', 1_000_000);
+        for (int i = 0; i < 9; i++) oversizedState.StrVars.Add(oneMegChunk);
+        Check(!SaveSlotStore.ValidateSaveState(oversizedState, out _, out string oversizedStateErr)
+              && oversizedStateErr.Length > 0,
+            "ValidateSaveState must reject SaveState exceeding SaveCodec.MaxSaveBytes");
+        Check(!storeNorm.WriteSlot(guardPath, 97, oversizedState)
+              && SaveCodec.Read(guardPath)?.LeaderX == 55,
+            "WriteSlot must reject oversized SaveState without overwriting existing slot");
+        bool codecOversizeThrew = false;
+        try { SaveCodec.Write(guardPath, oversizedState); }
+        catch (IOException) { codecOversizeThrew = true; }
+        bool txOversizeThrew = false;
+        try { new SaveBatchTransaction().StageSave(guardPath, oversizedState); }
+        catch (IOException) { txOversizeThrew = true; }
+        Check(codecOversizeThrew && txOversizeThrew && SaveCodec.Read(guardPath)?.LeaderX == 55,
+            "SaveCodec.Write and SaveBatchTransaction.StageSave must reject oversized saves before overwriting");
+
+        // 8. GameSession.HasCommonEvent and SetTitleMenuVisible preserve map-event domain isolation.
+        var mapProg131 = Program.FromSlots(131, "map-ev-131", new List<Slot> { Slot.Command(180, [10]) });
+        mapProg131.SelfBase = Program.MapSelfBase;
+        Instance mapInst131 = vm.Vm.CreateInstance(mapProg131)!;
+        Check(session.HasEvent(131) && !session.HasCommonEvent(131),
+            "GameSession.HasCommonEvent(131) must ignore map event 131");
+        Instance? ceInst131 = vm.Vm.CreateInstance(131);
+        Check(ceInst131 != null && session.HasCommonEvent(131),
+            "GameSession.HasCommonEvent(131) must report live CE131");
+        if (ceInst131 != null) vm.Vm.StopInstance(ceInst131.Id);
+        vm.Vm.StopInstance(mapInst131.Id);
+
+        var mapProgTitle = Program.FromSlots(WolfIds.TitleMenu, "map-ev-43", new List<Slot> { Slot.Command(180, [10]) });
+        mapProgTitle.SelfBase = Program.MapSelfBase;
+        Instance mapInstTitle = vm.Vm.CreateInstance(mapProgTitle)!;
+        Check(session.SetTitleMenuVisible(true) && session.HasCommonEvent(WolfIds.TitleMenu),
+            "SetTitleMenuVisible(true) must start CE43");
+        Check(session.SetTitleMenuVisible(false)
+              && !session.HasCommonEvent(WolfIds.TitleMenu)
+              && vm.Vm.FindInstance(mapInstTitle.Id) != null,
+            "SetTitleMenuVisible(false) must stop CE43 via StopCommonEvents while preserving map event 43");
+        vm.Vm.StopInstance(mapInstTitle.Id);
+
+        // 9. HboxRmmvSaveAdapter.ImportSlotJson clears OpaquePayload when oversized template is omitted.
+        string hboxBigSlot = "{\"system\":{\"@\":\"Game_System\",\"_framesOnSave\":60},\"variables\":{\"_data\":[null,7]},\"pad\":\""
+            + new string('z', HboxRmmvSaveAdapter.MaxOpaqueTemplateBytes + 2048) + "\"}";
+        SaveImportResult hboxBigRes = SaveFormatRegistry.HboxRmmv.ImportSlotJson(hboxBigSlot, new SaveImportContext());
+        Check(hboxBigRes.Ok && hboxBigRes.State != null
+              && hboxBigRes.State.OpaquePayloadBase64 == null
+              && hboxBigRes.OpaquePayload == null,
+            "ImportSlotJson must clear both OpaquePayloadBase64 and OpaquePayload when oversized template is omitted");
+
+        // 10. LegacySaveExporter.WriteVarDb counts tTexts UTF-8 payload bytes against SaveCodec.MaxSaveBytes.
+        var bigVarDbTextState = new SaveState
+        {
+            MapId = 1005,
+            MapFile = "SampleMapA.mps",
+            DbOverlays = new SavedDbOverlays()
+        };
+        for (int row = 0; row < 9; row++)
+        {
+            bigVarDbTextState.DbOverlays.Texts.Add(new SavedDbTextCell
+            {
+                Container = (int)DbContainer.CData,
+                Type = 0,
+                Row = row,
+                Column = 0,
+                Value = oneMegChunk
+            });
+        }
+        bool varDbTextThrew = false;
+        try { LegacySaveExporter.ExportSaveState(bigVarDbTextState); }
+        catch (InvalidDataException) { varDbTextThrew = true; }
+        Check(varDbTextThrew,
+            "LegacySaveExporter.WriteVarDb must reject text overlays whose UTF-8 byte budget exceeds MaxSaveBytes");
+
         try { Directory.Delete(saveDir, true); }
         catch (IOException) { }
 
