@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Text.Json;
@@ -219,7 +220,7 @@ internal sealed class SaveSlotStore
         string fileName = Path.GetFileName(path);
         if (fileName.StartsWith("save_", StringComparison.OrdinalIgnoreCase)
             && fileName.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
-            && int.TryParse(fileName.AsSpan(5, fileName.Length - 10), out int slot))
+            && int.TryParse(fileName.AsSpan(5, fileName.Length - 10), NumberStyles.Integer, CultureInfo.InvariantCulture, out int slot))
         {
             return $"slot {slot:00}";
         }

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text.Json;
 
@@ -393,14 +394,14 @@ internal sealed class RetailSaveTransfer
         int count = WolfIds.VarPollMax;
         foreach (string key in data.Variables.Keys)
         {
-            if (int.TryParse(key, out int idx) && idx >= count && idx < Variables.MaxSlots)
+            if (int.TryParse(key, NumberStyles.Integer, CultureInfo.InvariantCulture, out int idx) && idx >= count && idx < Variables.MaxSlots)
                 count = idx + 1;
         }
         var numbers = new List<int>(count);
         for (int i = 0; i < count; i++) numbers.Add(0);
         foreach (KeyValuePair<string, int> pair in data.Variables)
         {
-            if (int.TryParse(pair.Key, out int index) && index >= 0 && index < numbers.Count)
+            if (int.TryParse(pair.Key, NumberStyles.Integer, CultureInfo.InvariantCulture, out int index) && index >= 0 && index < numbers.Count)
             {
                 numbers[index] = pair.Value;
             }

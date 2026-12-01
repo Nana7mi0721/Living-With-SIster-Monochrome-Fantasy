@@ -806,7 +806,15 @@ public sealed class LegacySaveImporter
                 {
                     byte b = bytes[i];
                     bool sjisLead = (b is >= 0x81 and <= 0x9F) || (b is >= 0xE0 and <= 0xFC);
-                    len = sjisLead && i + 1 < bytes.Length && bytes[i + 1] != 0 ? 2 : 1;
+                    len = 1;
+                    if (sjisLead && i + 1 < bytes.Length)
+                    {
+                        byte b2 = bytes[i + 1];
+                        if ((b2 is >= 0x40 and <= 0x7E) || (b2 is >= 0x80 and <= 0xFC))
+                        {
+                            len = 2;
+                        }
+                    }
                     sb.Append(ShiftJisEncoding.GetString(bytes, i, len));
                     i += len;
                     continue;

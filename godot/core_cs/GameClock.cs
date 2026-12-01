@@ -68,11 +68,12 @@ public static class GameClock
     public static string FormatTime(EventVm vm)
     {
         var clock = Read(vm);
-        return clock.Minute switch
+        int minute = Math.Max(0, clock.Minute);
+        return minute switch
         {
             0 => $"{clock.Hour}:00",
-            < 10 => $"{clock.Hour}:0{clock.Minute}",
-            _ => $"{clock.Hour}:{clock.Minute}"
+            < 10 => $"{clock.Hour}:0{minute}",
+            _ => $"{clock.Hour}:{minute}"
         };
     }
 

@@ -1623,6 +1623,44 @@ public partial class SaveLoadTest : Node
         }
         session.ReseedRngOnLoad = false;
 
+        // 12. Silent retail .sav load must clear previously playing audio and reset RNG in deterministic mode.
+        SaveState? silentRetailState = session.BuildSaveState();
+        Check(silentRetailState != null, "BuildSaveState must succeed before silent retail export");
+        if (silentRetailState != null)
+        {
+            silentRetailState.Audio.Clear();
+            string silentRetailSavPath = Path.Combine(saveDir, "silent_retail.sav");
+            LegacySaveExporter.WriteAtomic(
+                silentRetailSavPath,
+                LegacySaveExporter.ExportSaveState(silentRetailState, vm.DatabaseStore));
+            view.RestoreAudio(new List<SavedAudio>
+            {
+                new() { Channel = (int)SoundChannel.Bgm, File = "BGM/title.ogg", Volume = 80, Tempo = 100 }
+            });
+            Check(view.SnapshotAudio().Count == 1, "stale BGM must be live before silent retail load");
+            vm.Vm.Rng.RestoreState(55555u, 44444u, 33333u, 19UL);
+            session.ScriptedInput = true;
+            session.ReseedRngOnLoad = false;
+            Check(session.LoadRetailSave(silentRetailSavPath), "loading silent retail .sav must succeed");
+            Check(view.SnapshotAudio().Count == 0,
+                $"silent retail .sav load must clear previously playing audio (got {view.SnapshotAudio().Count})");
+            Check(vm.Vm.Rng.State == WolfRng.DefaultSeed
+                  && vm.Vm.Rng.EventState == WolfRng.EventSeedDefault
+                  && vm.Vm.Rng.EventSeed == WolfRng.EventSeedDefault
+                  && vm.Vm.Rng.Draws == 0UL,
+                $"deterministic retail load must reset RNG to default state (got s={vm.Vm.Rng.State}, es={vm.Vm.Rng.EventState}, seed={vm.Vm.Rng.EventSeed}, d={vm.Vm.Rng.Draws})");
+        }
+
+        // 13. Shift-JIS picture text decoding must not swallow 0x01 control escapes as trail bytes.
+        byte[] strayLeadBeforeEscape = [0x82, 0x01, 0x02, 0x05, 0x00];
+        string decodedStray = LegacySaveImporter.DecodePictureText(strayLeadBeforeEscape, isUtf8: false);
+        Check(decodedStray.EndsWith("\\E", StringComparison.Ordinal),
+            $"Shift-JIS stray lead byte must not swallow 0x01 control escape (got '{decodedStray}')");
+        byte[] validSjisBeforeEscape = [0x82, 0xA0, 0x01, 0x02, 0x05, 0x00];
+        string decodedValid = LegacySaveImporter.DecodePictureText(validSjisBeforeEscape, isUtf8: false);
+        Check(decodedValid == "あ\\E",
+            $"valid Shift-JIS char followed by \\E must decode cleanly (got '{decodedValid}')");
+
         try { Directory.Delete(saveDir, true); }
         catch (IOException) { }
 

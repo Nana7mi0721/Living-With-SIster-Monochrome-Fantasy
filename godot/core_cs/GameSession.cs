@@ -1019,9 +1019,8 @@ public sealed class GameSession
         }
         else if (!isRollback && !ScriptedInput && state.RngEventState == 0 && state.RngEventSeed == 0)
         {
+            // Keep the live event RNG cursor for zero-RNG imports so ReseedRngOnLoad=false does not lock to seed 1.
             _vm.Vm.Rng.SetRawState(state.RngState);
-            if (_vm.Vm.Rng.EventState == 0)
-                _vm.Vm.Rng.ReseedEventFromClock();
         }
         else
         {
@@ -1170,6 +1169,12 @@ public sealed class GameSession
             return false;
         }
 
+        if (!CanEnterMap(1))
+        {
+            _view.SetStatus("retail load failed: map 1 missing from programs.json");
+            return false;
+        }
+
         LegacySaveImporter.RecoveredData data = slot.Recovered;
         _vm.StopAll();
         _vm.ResetSessionState();
@@ -1191,6 +1196,7 @@ public sealed class GameSession
         SaveMigrator.InspectSuspiciousLocks(numbers, audit);
         List<int> sysVars = RetailSaveTransfer.BuildRetailSysVarsList(data);
         _vm.Vm.Vars.Restore(numbers, data.StringVars, sysVars, null);
+        _vm.Vm.Rng.RestoreState(WolfRng.DefaultSeed, WolfRng.EventSeedDefault, WolfRng.EventSeedDefault, 0UL);
         if (ReseedRngOnLoad && !ScriptedInput)
         {
             _vm.Vm.Rng.ReseedEventFromClock();
@@ -1219,7 +1225,7 @@ public sealed class GameSession
         _view.RestorePictures(SaveMigrator.SanitizeRestoredPictures(data.PictureStates, audit));
         var retailAudio = new List<SavedAudio>();
         RetailSaveTransfer.AddRetailAudio(retailAudio, data);
-        if (retailAudio.Count > 0) _view.RestoreAudio(retailAudio);
+        _view.RestoreAudio(retailAudio);
         _view.OnLoadCompleted();
         LastSaveAudit = audit;
         _started = true;

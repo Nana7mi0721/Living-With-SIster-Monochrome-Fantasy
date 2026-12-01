@@ -54,14 +54,28 @@ public sealed class Variables
 
     public void Restore(List<int>? nums, List<string>? strings, List<int>? sysNums, List<string>? sysStrings)
     {
-        _nums.Clear();
-        if (nums != null) _nums.AddRange(nums);
-        _strings.Clear();
-        if (strings != null) _strings.AddRange(strings);
-        _sysNums.Clear();
-        if (sysNums != null) _sysNums.AddRange(sysNums);
-        _sysStrings.Clear();
-        if (sysStrings != null) _sysStrings.AddRange(sysStrings);
+        RestoreInts(_nums, nums);
+        RestoreStrings(_strings, strings);
+        RestoreInts(_sysNums, sysNums);
+        RestoreStrings(_sysStrings, sysStrings);
+    }
+
+    private static void RestoreInts(List<int> target, List<int>? source)
+    {
+        target.Clear();
+        if (source == null) return;
+        int n = Math.Min(source.Count, MaxSlots);
+        target.EnsureCapacity(n);
+        for (int i = 0; i < n; i++) target.Add(source[i]);
+    }
+
+    private static void RestoreStrings(List<string> target, List<string>? source)
+    {
+        target.Clear();
+        if (source == null) return;
+        int n = Math.Min(source.Count, MaxSlots);
+        target.EnsureCapacity(n);
+        for (int i = 0; i < n; i++) target.Add(source[i] ?? "");
     }
 
     public string GetSysStr(int index) => index >= 0 && index < _sysStrings.Count ? _sysStrings[index] : "";

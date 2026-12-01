@@ -127,7 +127,7 @@ public sealed class MapTileData
             }
             return data;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or FormatException or InvalidOperationException or KeyNotFoundException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or JsonException or FormatException or InvalidOperationException or KeyNotFoundException)
         {
             Console.Error.WriteLine($"[MapTileData] failed to load {path}: {ex.Message}");
             return null;

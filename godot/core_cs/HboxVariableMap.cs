@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Text.Json;
 
 namespace Lwsmf.Core;
@@ -213,7 +214,7 @@ public static class HboxVariableMap
                     strippedMetadataKeys++;
                     continue;
                 }
-                if (!int.TryParse(prop.Name, out int id) || id <= 0) continue;
+                if (!int.TryParse(prop.Name, NumberStyles.Integer, CultureInfo.InvariantCulture, out int id) || id <= 0) continue;
                 if (TryReadJsonInt(prop.Value, out int val))
                 {
                     variables[id] = val;

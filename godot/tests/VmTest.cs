@@ -66,6 +66,9 @@ public static class VmTest
         TestGameSessionRestoreAndReset();
         TestPersistReuseHasEvent131AndHudCache();
         TestDomainIsolationAndSaveOpOwner();
+        TestTextExpanderUnderscoreEscapes();
+        TestVariablesRestoreClampingAndNulls();
+        TestGameClockNegativeMinutes();
         DatabaseTest.Run();
         AutoEventsTest.Run();
         BattleCommandTest.Run();
@@ -2275,6 +2278,81 @@ public static class VmTest
         opVm.StepFrame();
         if (saveOps.Count != 2 || !saveOps[0].OwnerIsCommon || saveOps[1].OwnerIsCommon)
             throw new Exception($"SaveOp.OwnerIsCommon mismatch: count={saveOps.Count}");
+    }
+
+    private static void TestTextExpanderUnderscoreEscapes()
+    {
+        Console.WriteLine("  Testing TextExpander \\cself_s[n], \\self_s[n], and underscore text...");
+        var vm = new EventVm();
+        var ceProg = Program.FromSlots(100, "CeExpand", new List<Slot>());
+        vm.RegisterProgram(ceProg);
+        var ceInst = vm.CreateInstance(100)!;
+        ceInst.Self.SetStr(605, "sister");
+        ceInst.Self.Set(600, 42);
+
+        string ceExpanded = TextExpander.Expand(
+            "foo_bar \\cself_s[5] \\cself_s[0] <\\cself_s[7]> \\n_keep \\unknown_key[1] \\_[0]",
+            ceInst, vm.Vars);
+        if (ceExpanded != "foo_bar sister 42 <> \\n_keep \\unknown_key[1] \\_[0]")
+            throw new Exception($"\\cself_s expansion mismatch: '{ceExpanded}'");
+
+        var mapProg = Program.FromSlots(200, "MapExpand", new List<Slot>());
+        mapProg.SelfBase = Program.MapSelfBase;
+        var mapInst = vm.CreateInstance(mapProg)!;
+        mapInst.Self.SetStr(106, "bedroom");
+        string mapExpanded = TextExpander.Expand("pre_\\self_s[6]_post", mapInst, vm.Vars);
+        if (mapExpanded != "pre_bedroom_post")
+            throw new Exception($"\\self_s expansion mismatch: '{mapExpanded}'");
+    }
+
+    private static void TestVariablesRestoreClampingAndNulls()
+    {
+        Console.WriteLine("  Testing Variables.Restore MaxSlots clamping and null string normalization...");
+        int overCount = Variables.MaxSlots + 8;
+        var nums = new List<int>(overCount);
+        var strs = new List<string>(overCount);
+        var sysNums = new List<int>(overCount);
+        var sysStrs = new List<string>(overCount);
+        for (int i = 0; i < overCount; i++)
+        {
+            nums.Add(i + 1);
+            strs.Add(i == 1 ? null! : "s" + i);
+            sysNums.Add(i + 10);
+            sysStrs.Add(i == 2 ? null! : "sys" + i);
+        }
+
+        var vars = new Variables();
+        vars.Restore(nums, strs, sysNums, sysStrs);
+        if (vars.NumsSpan.Length != Variables.MaxSlots || vars.StringsSpan.Length != Variables.MaxSlots
+            || vars.SysNumsSpan.Length != Variables.MaxSlots || vars.SysStringsSpan.Length != Variables.MaxSlots)
+        {
+            throw new Exception("Variables.Restore must clamp all four banks to MaxSlots");
+        }
+        if (vars.Get(0) != 1 || vars.Get(Variables.MaxSlots - 1) != Variables.MaxSlots || vars.Get(Variables.MaxSlots) != 0)
+            throw new Exception("Variables.Restore int clamping bounds mismatch");
+        if (vars.StringsSpan[1] != "" || vars.GetStr(1) != "" || vars.SysStringsSpan[2] != "" || vars.GetSysStr(2) != "")
+            throw new Exception("Variables.Restore must normalize null strings to empty");
+        if (vars.GetStr(Variables.MaxSlots - 1) != "s" + (Variables.MaxSlots - 1) || vars.GetStr(Variables.MaxSlots) != "")
+            throw new Exception("Variables.Restore string clamping bounds mismatch");
+    }
+
+    private static void TestGameClockNegativeMinutes()
+    {
+        Console.WriteLine("  Testing GameClock.FormatTime negative minute guard...");
+        var vm = new EventVm();
+        vm.Vars.Set(GameClock.VarHour, 12);
+        vm.Vars.Set(GameClock.VarMinute, -5);
+        string negativeFmt = GameClock.FormatTime(vm);
+        if (negativeFmt != "12:00")
+            throw new Exception($"GameClock.FormatTime negative minute expected '12:00', got '{negativeFmt}'");
+
+        vm.Vars.Set(GameClock.VarMinute, 5);
+        if (GameClock.FormatTime(vm) != "12:05")
+            throw new Exception($"GameClock.FormatTime single-digit minute mismatch: '{GameClock.FormatTime(vm)}'");
+
+        vm.Vars.Set(GameClock.VarMinute, 70);
+        if (GameClock.FormatTime(vm) != "12:70")
+            throw new Exception($"GameClock.FormatTime carry quirk mismatch: '{GameClock.FormatTime(vm)}'");
     }
 
     private sealed class DelegateSaveHost(Func<SaveOp, int?> handler) : NullHost

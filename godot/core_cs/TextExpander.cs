@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Text;
 
 namespace Lwsmf.Core;
@@ -57,7 +58,7 @@ public static class TextExpander
         replacement = "";
 
         int j = start + 1;
-        while (j < text.Length && char.IsAsciiLetter(text[j]))
+        while (j < text.Length && (char.IsAsciiLetter(text[j]) || text[j] == '_'))
         {
             j++;
         }
@@ -84,7 +85,7 @@ public static class TextExpander
             return true;
         }
 
-        if (!int.TryParse(body.Trim(), out int index)) return false;
+        if (!int.TryParse(body.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int index)) return false;
 
         if (name.Equals("s", StringComparison.OrdinalIgnoreCase)
             || name.Equals("corgs", StringComparison.OrdinalIgnoreCase))
@@ -169,10 +170,10 @@ public static class TextExpander
         {
             if (!slice.Contains('\\'))
             {
-                return int.TryParse(slice.Trim(), out int direct) ? direct : 0;
+                return int.TryParse(slice.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int direct) ? direct : 0;
             }
             string field = Expand(slice.ToString(), inst, vars, readDb).Trim();
-            return int.TryParse(field, out int value) ? value : 0;
+            return int.TryParse(field, NumberStyles.Integer, CultureInfo.InvariantCulture, out int value) ? value : 0;
         }
 
         int c0 = fieldCount > 0 ? Coord(body.Slice(start0, len0)) : 0;

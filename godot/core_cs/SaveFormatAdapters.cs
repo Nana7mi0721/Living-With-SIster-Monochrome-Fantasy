@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Text.Encodings.Web;
@@ -1779,7 +1780,7 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
         {
             if (suffix[i] is < '0' or > '9') return false;
         }
-        return int.TryParse(suffix, out slot) && slot is >= 1 and <= 20;
+        return int.TryParse(suffix, NumberStyles.Integer, CultureInfo.InvariantCulture, out slot) && slot is >= 1 and <= 20;
     }
 
     private static bool TryDecodeAsciiPayload(ReadOnlySpan<byte> span, out string text)

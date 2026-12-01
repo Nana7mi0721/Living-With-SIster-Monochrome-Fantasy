@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 
 namespace Lwsmf.Core;
 
@@ -37,7 +38,7 @@ public sealed partial class EventVm
                     {
                         end++;
                     }
-                    if (int.TryParse(expanded.AsSpan(1, end - 1), out int parsedFace))
+                    if (int.TryParse(expanded.AsSpan(1, end - 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedFace))
                     {
                         face = parsedFace;
                     }
@@ -306,8 +307,8 @@ public sealed partial class EventVm
             return (raw.TrimEnd('\r'), null, null);
         string[] lines = raw.Replace("\r\n", "\n").Split('\n');
         string file = lines[0].TrimEnd();
-        int? vol = lines.Length > 1 && int.TryParse(lines[1].Trim(), out int v) ? v : null;
-        int? tempo = lines.Length > 2 && int.TryParse(lines[2].Trim(), out int t) ? t : null;
+        int? vol = lines.Length > 1 && int.TryParse(lines[1].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int v) ? v : null;
+        int? tempo = lines.Length > 2 && int.TryParse(lines[2].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int t) ? t : null;
         return (file, vol, tempo);
     }
 }
