@@ -98,6 +98,7 @@ Godot 4.7.2 Mono 架构、视口呈现与运行时交互规范：
 系统性代码审查（Code Review）、跨仓库审计与缺陷追踪记录：
 
 - [reviews/README.md](reviews/README.md) — 代码审查台账总览索引
+- [reviews/lwsmf_38f2d3bf_acceptance_review.md](reviews/lwsmf_38f2d3bf_acceptance_review.md) — **现行·验收通过**：提交 `38f2d3bf`（`D-115`）全量验收二审报告（14/14 P1、17/17 P2、6/6 优化全项 PASS，0 新缺陷）
 - [reviews/lwsmf_8fd768c8_full_static_review.md](reviews/lwsmf_8fd768c8_full_static_review.md) — **现行·闭环**：基线 `8fd768c8` 全量静态代码审查（0 P0 / 14 P1 / 17 P2 / 6 优化）全项收口与跨端回归（见 D-115）
 - [reviews/lwsmf_d7158c40_rng_and_random_events_audit.md](reviews/lwsmf_d7158c40_rng_and_random_events_audit.md) — **现行·闭环**：基线 `d7158c40` 随机数与随机事件审计整改（实机读档高精度时钟重播与 `op121` 批量独立掷骰，见 D-114）
 - [reviews/lwsmf_0c694b10_acceptance_and_review.md](reviews/lwsmf_0c694b10_acceptance_and_review.md) — **现行·闭环**：提交 `0c694b10` 全面验收与增量深度审查（1 P0 / 15 P1 / 11 P2）全量收口与回归验证（见 D-113）

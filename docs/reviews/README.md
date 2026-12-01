@@ -8,6 +8,7 @@
 
 | 文档 | 审查日期 | 范围与主题 | 关键结论与状态 |
 | :--- | :---: | :--- | :--- |
+| [lwsmf_38f2d3bf_acceptance_review.md](lwsmf_38f2d3bf_acceptance_review.md) | 2026-12-01 | **提交 `38f2d3bf`（`D-115`）全量验收二审报告** | **验收通过（PASS）**：14/14 P1、17/17 P2 与 6/6 优化建议全项落位，0 新引入缺陷，全部 `D-01..D-115` 红线完好；顺手补齐 `VmController._delayedPictures` 上限保护 |
 | [lwsmf_8fd768c8_full_static_review.md](lwsmf_8fd768c8_full_static_review.md) | 2026-12-01 | **基线 `8fd768c8`（`D-114`）全量静态代码审查与根治方案** | 全部历史红线零回归；全量收口 14 项 P1、17 项 P2 与 6 项优化（覆盖 Core CS、Bridge/iOS、GDScript 与 Rust 引擎解析器），4 组 C# 构建、Rust `fmt`/`clippy`/单测、Oracle 100% 一致与 OpenGL3 严格性能门禁全绿（见 D-115） |
 | [lwsmf_d7158c40_rng_and_random_events_audit.md](lwsmf_d7158c40_rng_and_random_events_audit.md) | 2026-12-01 | **基线 `d7158c40` 随机数与随机事件审计与整改方案** | 落地实机读档高精度时钟 RNG 重播（覆盖全事件 SL 与零值导入档不锁死 `seed=1`、回滚/无头保持确定性）及 `op121` 批量范围每格独立掷骰，4 组构建、Oracle 100% 一致与单测全绿（见 D-114） |
 | [lwsmf_0c694b10_acceptance_and_review.md](lwsmf_0c694b10_acceptance_and_review.md) | 2026-12-01 | **提交 `0c694b10`（`D-112`）全面验收与增量深度审查** | 全部历史红线零冲突通过；全量收口 1 项新 P0（iOS 后台拷贝 `detached` 误杀）、15 项 P1 与 11 项 P2，通过 4 组 C# 编译、Oracle 100% 一致、OpenGL3 严格性能门禁与 66 项工具链单测（见 D-113） |
