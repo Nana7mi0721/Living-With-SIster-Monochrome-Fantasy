@@ -8,6 +8,7 @@
 
 | 文档 | 审查日期 | 范围与主题 | 关键结论与状态 |
 | :--- | :---: | :--- | :--- |
+| [lwsmf_8fd768c8_full_static_review.md](lwsmf_8fd768c8_full_static_review.md) | 2026-12-01 | **基线 `8fd768c8`（`D-114`）全量静态代码审查与根治方案** | 全部历史红线零回归；全量收口 14 项 P1、17 项 P2 与 6 项优化（覆盖 Core CS、Bridge/iOS、GDScript 与 Rust 引擎解析器），4 组 C# 构建、Rust `fmt`/`clippy`/单测、Oracle 100% 一致与 OpenGL3 严格性能门禁全绿（见 D-115） |
 | [lwsmf_d7158c40_rng_and_random_events_audit.md](lwsmf_d7158c40_rng_and_random_events_audit.md) | 2026-12-01 | **基线 `d7158c40` 随机数与随机事件审计与整改方案** | 落地实机读档高精度时钟 RNG 重播（覆盖全事件 SL 与零值导入档不锁死 `seed=1`、回滚/无头保持确定性）及 `op121` 批量范围每格独立掷骰，4 组构建、Oracle 100% 一致与单测全绿（见 D-114） |
 | [lwsmf_0c694b10_acceptance_and_review.md](lwsmf_0c694b10_acceptance_and_review.md) | 2026-12-01 | **提交 `0c694b10`（`D-112`）全面验收与增量深度审查** | 全部历史红线零冲突通过；全量收口 1 项新 P0（iOS 后台拷贝 `detached` 误杀）、15 项 P1 与 11 项 P2，通过 4 组 C# 编译、Oracle 100% 一致、OpenGL3 严格性能门禁与 66 项工具链单测（见 D-113） |
 | [ios_custom_template_slot_fix_2026_11_30.md](ios_custom_template_slot_fix_2026_11_30.md) | 2026-11-30 | **iOS 定制模板相机槽位误注入修复与模板生成** | 收窄 `ios.zip` 主引擎注入条件并强制恰好命中一个条目；新增 CI 结构门禁与回归测试，生成 `198,141,201 B` 模板，并将 iOS 引擎壳缩至 `22,891,997 B` |
