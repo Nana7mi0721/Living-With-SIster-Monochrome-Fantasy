@@ -528,6 +528,7 @@ public partial class VmController : Node, IHost, IVmSession
     private const int PicJsonBuilderInitialCapacity = 4096;
     private const int PicJsonBuilderMaxCapacity = 64 * 1024;
     private const int MaxPictureQueueSize = 4096;
+    private const int MaxDelayedPictures = MaxPictureQueueSize;
     private const int MaxPictureSpanExpand = 256;
     private const int PictureUnchanged = -1000000;
 
@@ -814,7 +815,7 @@ public partial class VmController : Node, IHost, IVmSession
                 for (long n = lo; n <= hi; n++)
                 {
                     int slot = (int)n;
-                    _delayedPictures.Add(new DelayedPictureEntry(
+                    AppendDelayedPicture(new DelayedPictureEntry(
                         slot,
                         ClonePictureForSlot(cmd, slot, overrideDelay: delay),
                         remaining));
@@ -843,7 +844,7 @@ public partial class VmController : Node, IHost, IVmSession
                 int slot = _pictureKeysToRemove[i];
                 if (i > 0 && slot == prevSlot) continue;
                 prevSlot = slot;
-                _delayedPictures.Add(new DelayedPictureEntry(
+                AppendDelayedPicture(new DelayedPictureEntry(
                     slot,
                     ClonePictureForSlot(cmd, slot, overrideDelay: delay),
                     remaining));
@@ -852,7 +853,19 @@ public partial class VmController : Node, IHost, IVmSession
             return;
         }
 
-        _delayedPictures.Add(new DelayedPictureEntry(cmd.Number, cmd, remaining));
+        AppendDelayedPicture(new DelayedPictureEntry(cmd.Number, cmd, remaining));
+    }
+
+    private void AppendDelayedPicture(DelayedPictureEntry entry)
+    {
+        if (_delayedPictures.Count >= MaxDelayedPictures)
+        {
+            int dropCount = MaxDelayedPictures / 4;
+            GD.PushWarning(
+                $"[VmController] delayed picture queue reached {MaxDelayedPictures} entries; dropping oldest {dropCount} entries.");
+            _delayedPictures.RemoveRange(0, dropCount);
+        }
+        _delayedPictures.Add(entry);
     }
 
     private void CancelDelayedPictures(int lo, int hi)
