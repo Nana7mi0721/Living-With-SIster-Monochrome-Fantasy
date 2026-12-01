@@ -1548,6 +1548,81 @@ public partial class SaveLoadTest : Node
         Check(varDbTextThrew,
             "LegacySaveExporter.WriteVarDb must reject text overlays whose UTF-8 byte budget exceeds MaxSaveBytes");
 
+        // 11. Event RNG reload policy: deterministic by default, clock-reseeded when ReseedRngOnLoad=true,
+        // and rollback preserves the pre-failure RNG state.
+        string rngSlotPath = Path.Combine(saveDir, "save_rng_policy.json");
+        vm.Vm.Rng.RestoreState(12345u, 77777u, 55555u, 42UL);
+        Check(session.SaveGameTo(rngSlotPath), "save_rng_policy slot write must succeed");
+
+        session.ScriptedInput = false;
+        session.ReseedRngOnLoad = false;
+        vm.Vm.Rng.RestoreState(99999u, 88888u, 66666u, 9UL);
+        Check(session.LoadGameFrom(rngSlotPath), "deterministic reload with ReseedRngOnLoad=false must succeed");
+        Check(vm.Vm.Rng.State == 12345u && vm.Vm.Rng.EventState == 77777u
+              && vm.Vm.Rng.EventSeed == 55555u && vm.Vm.Rng.Draws == 42UL,
+            $"ReseedRngOnLoad=false must restore exact RNG state (got s={vm.Vm.Rng.State}, es={vm.Vm.Rng.EventState}, seed={vm.Vm.Rng.EventSeed}, d={vm.Vm.Rng.Draws})");
+
+        session.ReseedRngOnLoad = true;
+        Check(session.LoadGameFrom(rngSlotPath), "first live SL reload must succeed");
+        uint liveState1 = vm.Vm.Rng.EventState;
+        Check(liveState1 != 0u && liveState1 != 77777u && vm.Vm.Rng.State == 12345u,
+            $"first live SL reload must reseed event RNG while preserving raw state (es={liveState1}, s={vm.Vm.Rng.State})");
+        Check(session.LoadGameFrom(rngSlotPath), "second live SL reload must succeed");
+        uint liveState2 = vm.Vm.Rng.EventState;
+        Check(liveState2 != 0u && liveState2 != liveState1,
+            $"consecutive live SL reloads must yield distinct non-zero RNG states ({liveState1} vs {liveState2})");
+
+        // Imported save with zeroed RNG fields must not lock onto fixed seed 1.
+        SaveState? importedZeroRng = SaveCodec.Read(rngSlotPath);
+        Check(importedZeroRng != null, "rngSlotPath must deserialize cleanly");
+        if (importedZeroRng != null)
+        {
+            importedZeroRng.RngEventState = 0u;
+            importedZeroRng.RngEventSeed = 0u;
+            string zeroRngPath = Path.Combine(saveDir, "save_zero_rng_import.json");
+            SaveCodec.Write(zeroRngPath, importedZeroRng);
+
+            // Even with ReseedRngOnLoad=false (live non-scripted session), a zero-RNG import keeps live RNG rather than resetting to seed=1.
+            session.ReseedRngOnLoad = false;
+            vm.Vm.Rng.SetEventSeed(919191u);
+            Check(session.LoadGameFrom(zeroRngPath), "loading zero-RNG imported save with ReseedRngOnLoad=false must succeed");
+            Check(vm.Vm.Rng.EventState == 919191u,
+                $"zero-RNG import with ReseedRngOnLoad=false must preserve live RNG instead of resetting to 1 (got {vm.Vm.Rng.EventState})");
+
+            session.ReseedRngOnLoad = true;
+            Check(session.LoadGameFrom(zeroRngPath), "loading zero-RNG imported save with ReseedRngOnLoad=true must succeed");
+            uint importedLive1 = vm.Vm.Rng.EventState;
+            Check(session.LoadGameFrom(zeroRngPath), "second reload of zero-RNG imported save must succeed");
+            uint importedLive2 = vm.Vm.Rng.EventState;
+            Check(importedLive1 != 0u && importedLive2 != 0u && importedLive1 != importedLive2
+                  && !(importedLive1 == WolfRng.EventReseed && importedLive2 == WolfRng.EventReseed),
+                $"zero-RNG import under ReseedRngOnLoad=true must reseed cleanly without locking to seed=1 ({importedLive1}, {importedLive2})");
+
+            // Failed load rollback must preserve exact RNG state instead of reseeding.
+            importedZeroRng.MapId = 999999;
+            importedZeroRng.MapFile = "MissingMap_RollbackCheck.mps";
+            string badMapPath = Path.Combine(saveDir, "save_bad_map_rollback.json");
+            SaveCodec.Write(badMapPath, importedZeroRng);
+            vm.Vm.Rng.RestoreState(54321u, 33333u, 44444u, 77UL);
+            Check(!session.LoadGameFrom(badMapPath), "loading a save with missing map must fail cleanly");
+            Check(vm.Vm.Rng.State == 54321u && vm.Vm.Rng.EventState == 33333u
+                  && vm.Vm.Rng.EventSeed == 44444u && vm.Vm.Rng.Draws == 77UL,
+                $"failed load must leave prior RNG intact (got s={vm.Vm.Rng.State}, es={vm.Vm.Rng.EventState}, seed={vm.Vm.Rng.EventSeed}, d={vm.Vm.Rng.Draws})");
+
+            // Explicit RestoreAfterFailedLoad (isRollback: true) must restore snapshot RNG exactly even when ReseedRngOnLoad=true.
+            SaveState? rollbackSnap = SaveCodec.Read(rngSlotPath);
+            Check(rollbackSnap != null, "rngSlotPath snapshot must deserialize for rollback test");
+            if (rollbackSnap != null)
+            {
+                vm.Vm.Rng.RestoreState(11111u, 22222u, 33333u, 5UL);
+                Check(session.RestoreAfterFailedLoad(rollbackSnap), "RestoreAfterFailedLoad must succeed");
+                Check(vm.Vm.Rng.State == 12345u && vm.Vm.Rng.EventState == 77777u
+                      && vm.Vm.Rng.EventSeed == 55555u && vm.Vm.Rng.Draws == 42UL,
+                    $"RestoreAfterFailedLoad must restore snapshot RNG without reseeding (got s={vm.Vm.Rng.State}, es={vm.Vm.Rng.EventState}, seed={vm.Vm.Rng.EventSeed}, d={vm.Vm.Rng.Draws})");
+            }
+        }
+        session.ReseedRngOnLoad = false;
+
         try { Directory.Delete(saveDir, true); }
         catch (IOException) { }
 

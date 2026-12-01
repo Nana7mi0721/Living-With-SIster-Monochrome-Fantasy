@@ -20,12 +20,21 @@ public partial class GameSessionController : Node
     private Godot.Control? _ui;
     private string _savePath = "";
     private bool _faultReported;
+    private bool _reseedRngOnLoad;
 
     public bool Valid => _session != null;
     public string LastError { get; private set; } = "";
     /// <summary>Increments whenever a fresh GameSession (and fresh AutoEvents) is constructed.</summary>
     public int Generation { get; private set; }
     public bool ScriptedInput => _session?.ScriptedInput ?? false;
+    public bool ReseedRngOnLoad => _session?.ReseedRngOnLoad ?? _reseedRngOnLoad;
+
+    /// <summary>Enable or disable clock-based event RNG reseeding on save load; persists across Rebuild.</summary>
+    public void SetReseedRngOnLoad(bool enabled)
+    {
+        _reseedRngOnLoad = enabled;
+        if (_session != null) _session.ReseedRngOnLoad = enabled;
+    }
     public string Phase => _session?.Phase ?? "boot";
     public int Frames => _session?.Frames ?? 0;
     public bool HasSave => _session?.HasSave ?? false;
@@ -102,6 +111,7 @@ public partial class GameSessionController : Node
             _faultReported = false;
             _savePath = savePath.Length > 0 ? savePath : DefaultSavePath();
             _session = new GameSession(vm, new CallableView(ui), DefaultDataPath(), _savePath);
+            _session.ReseedRngOnLoad = _reseedRngOnLoad;
             vm.SaveDirectory = Path.GetDirectoryName(_session.SavePath) ?? "";
             Generation++;
         }

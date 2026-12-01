@@ -203,7 +203,7 @@ public sealed partial class EventVm
         int b = (bits & 0x08) != 0 ? args[2] : EvalNum(args[2], inst);
         byte bin = (byte)((bits >> 12) & 0x0F);
 
-        int result = bin == 6 ? Rng.Range(a, b) : BinaryOp(bin, a, b);
+        int fixedResult = bin == 6 ? 0 : BinaryOp(bin, a, b);
 
         int lastOffset = 0;
         if ((bits & 0x10000) != 0 && args.Length >= 5)
@@ -216,6 +216,7 @@ public sealed partial class EventVm
         {
             for (int offset = 0; offset <= lastOffset; offset++)
             {
+                int result = bin == 6 ? Rng.Range(a, b) : fixedResult;
                 int slot = target + offset;
                 int current = EvalNum(slot, inst);
                 int value = Compound((int)(bits & 0x0FFF), current, result);

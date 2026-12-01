@@ -1,4 +1,6 @@
 using System;
+using System.Diagnostics;
+using System.Threading;
 
 namespace Lwsmf.Core;
 
@@ -13,6 +15,8 @@ public sealed class WolfRng
     private const ulong ParkMillerMultiplier = 16807;
     private const ulong ParkMillerModulus = 0x7FFFFFFF;
     private const ulong EventCeiling = 2_000_000_000;
+
+    private static long _clockReseedCounter;
 
     private uint _state;
     private uint _eventState;
@@ -58,11 +62,27 @@ public sealed class WolfRng
         _eventState = _eventSeed;
     }
 
+    public void SetRawState(uint state) => _state = state;
+
+    /// <summary>Reseed the event RNG cursor from a high-resolution clock mix for live reload variance.</summary>
+    public void ReseedEventFromClock()
+    {
+        ulong seq = unchecked((ulong)Interlocked.Increment(ref _clockReseedCounter));
+        ulong mixed = unchecked((ulong)Stopwatch.GetTimestamp())
+            ^ (unchecked((ulong)Environment.TickCount64) << 17)
+            ^ unchecked(_draws * 0x9E3779B9UL)
+            ^ unchecked(seq * 0x9E3779B97F4A7C15UL);
+        uint seed = NormaliseEventSeed(unchecked((uint)(mixed ^ (mixed >> 32))));
+        if (seed == _eventState)
+            seed = NormaliseEventSeed(unchecked(seed ^ 0x9E3779B9u));
+        SetEventSeed(seed);
+    }
+
     /// <summary>Restore the exact generator state stored in a save slot.</summary>
     public void RestoreState(uint state, uint eventState, uint eventSeed, ulong draws)
     {
         _state = state;
-        _eventState = eventState;
+        _eventState = NormaliseEventSeed(eventState);
         _eventSeed = NormaliseEventSeed(eventSeed);
         _draws = draws;
     }

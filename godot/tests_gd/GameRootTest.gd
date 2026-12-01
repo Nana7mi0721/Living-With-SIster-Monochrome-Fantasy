@@ -3190,6 +3190,21 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	if not root.stage._shapes._sysgraphic_cache.is_empty() or not root.stage._shapes._sysgraphic_lru.is_empty():
 		failures.append("clear_sysgraphic_cache must empty _sysgraphic_cache and _sysgraphic_lru")
 
+	# 13. ReseedRngOnLoad stays false in headless mode, and SetReseedRngOnLoad(true) survives Rebuild().
+	if DisplayServer.get_name() == "headless":
+		if bool(root.session.ReseedRngOnLoad):
+			failures.append("headless mode must keep session.ReseedRngOnLoad=false")
+	root.session.SetReseedRngOnLoad(true)
+	if not bool(root.session.ReseedRngOnLoad):
+		failures.append("SetReseedRngOnLoad(true) must enable ReseedRngOnLoad on active session")
+	if not root.session.Rebuild():
+		failures.append("session.Rebuild() must succeed during ReseedRngOnLoad persistence test")
+	elif not bool(root.session.ReseedRngOnLoad):
+		failures.append("ReseedRngOnLoad=true must persist across session.Rebuild()")
+	root.session.SetReseedRngOnLoad(false)
+	if bool(root.session.ReseedRngOnLoad):
+		failures.append("SetReseedRngOnLoad(false) must restore ReseedRngOnLoad=false")
+
 	_remove_test_tree(test_abs)
 	remove_child(root)
 	root.queue_free()

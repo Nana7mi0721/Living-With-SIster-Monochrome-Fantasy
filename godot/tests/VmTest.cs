@@ -268,6 +268,24 @@ public static class VmTest
         // Slot 626 must be untouched (0)
         if (inst.Self.Get(626) != 0)
             throw new Exception("TC-121-04 wrote beyond range!");
+
+        // Batch random range write (bits: 0x10000 | 0x6000 | 0x0C, arg4 = 9 -> 10 slots [0, 9]).
+        // Each slot must draw independently so Rng.Draws advances by 10 and values are not all identical.
+        ulong drawsBefore = vm.Rng.Draws;
+        vm.ExecuteSetVariable([1_600_033, 0, 9, 0x1600C, 9], inst);
+        ulong drawsDelta = vm.Rng.Draws - drawsBefore;
+        if (drawsDelta != 10UL)
+            throw new Exception($"TC-121-04 batch random expected 10 RNG draws, got {drawsDelta}");
+        var distinct = new HashSet<int>();
+        for (int i = 0; i < 10; i++)
+        {
+            int slotVal = inst.Self.Get(633 + i);
+            if (slotVal < 0 || slotVal > 9)
+                throw new Exception($"TC-121-04 batch random out of bounds at slot {633 + i}: {slotVal}");
+            distinct.Add(slotVal);
+        }
+        if (distinct.Count <= 1)
+            throw new Exception("TC-121-04 batch random produced identical values across all 10 slots");
     }
 
     private static void TestOpcode111ConditionAndEscape()

@@ -1955,6 +1955,8 @@ func _reset_session_for_rebuild(clear_title_menu: bool = true) -> void:
 	_reset_presentation_transient_state()
 	if clear_title_menu:
 		session.SetTitleMenuVisible(false)
+	if session != null and session.has_method("SetReseedRngOnLoad"):
+		session.SetReseedRngOnLoad(_is_live_rng_enabled())
 	stage.clear_pictures()
 	audio.reset()
 	map_view.visible = false
@@ -1979,9 +1981,17 @@ func restart_title() -> bool:
 	return true
 
 
+## True when live clock RNG is active (windowed play unless opted out via WOLF_LIVE_RNG=0).
+func _is_live_rng_enabled() -> bool:
+	return DisplayServer.get_name() != "headless" and OS.get_environment("WOLF_LIVE_RNG") != "0"
+
+
 ## Windowed play seeds live event RNG; headless/CI keeps deterministic stream unless opted in.
 func _seed_live_rng_if_windowed() -> void:
-	if DisplayServer.get_name() == "headless" or OS.get_environment("WOLF_LIVE_RNG") == "0":
+	var live := _is_live_rng_enabled()
+	if session != null and session.has_method("SetReseedRngOnLoad"):
+		session.SetReseedRngOnLoad(live)
+	if not live:
 		return
 	var seed := int(Time.get_unix_time_from_system() * 1000.0) ^ Time.get_ticks_usec()
 	vm.SetEventSeed(seed & 0xFFFFFFFF)
@@ -1989,7 +1999,7 @@ func _seed_live_rng_if_windowed() -> void:
 
 ## Windowed play mirrors wall-clock seconds into Sys82; headless runs keep Sys82 at 0.
 func _live_wall_second_or_neg1() -> int:
-	if DisplayServer.get_name() == "headless" or OS.get_environment("WOLF_LIVE_RNG") == "0":
+	if not _is_live_rng_enabled():
 		return -1
 	var dt := Time.get_datetime_dict_from_system()
 	return int(dt.get("second", 0))

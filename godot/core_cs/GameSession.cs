@@ -254,6 +254,8 @@ public sealed class GameSession
             _vm.Vm.ResumeOnChildReturn = !value;
         }
     }
+    /// <summary>When true in live windowed play, loading a save reseeds event RNG from the clock.</summary>
+    public bool ReseedRngOnLoad { get; set; }
     public bool AutoPickChoice { get; set; } = true;
     public bool HasSave => _saveStore.HasSave;
     /// <summary>File that supplied the last successful <see cref="LoadGame"/> call.</summary>
@@ -995,7 +997,7 @@ public sealed class GameSession
         _saveStore.HandleSaveLoad(op, Frames, _queueGameLoadCallback, _queueSystemLoadCallback, _saveGameToCallback);
 
     /// <summary>Apply a slot that already passed the codec gates and the map-file check.</summary>
-    private bool ApplyLoadedState(SaveState state, SaveAuditReport? audit = null)
+    private bool ApplyLoadedState(SaveState state, SaveAuditReport? audit = null, bool isRollback = false)
     {
         _vm.StopAll();
         ResetTransientSessionState();
@@ -1010,7 +1012,21 @@ public sealed class GameSession
         SaveMigrator.ApplyRetailPostLoadTriggerIfNeeded(state, audit);
         SaveMigrator.InspectSuspiciousLocks(state.Vars, audit);
         _vm.Vm.Vars.Restore(state.Vars, state.StrVars, state.SysVars, state.SysStrVars);
-        _vm.Vm.Rng.RestoreState(state.RngState, state.RngEventState, state.RngEventSeed, state.RngDraws);
+        if (!isRollback && ReseedRngOnLoad && !ScriptedInput)
+        {
+            _vm.Vm.Rng.SetRawState(state.RngState);
+            _vm.Vm.Rng.ReseedEventFromClock();
+        }
+        else if (!isRollback && !ScriptedInput && state.RngEventState == 0 && state.RngEventSeed == 0)
+        {
+            _vm.Vm.Rng.SetRawState(state.RngState);
+            if (_vm.Vm.Rng.EventState == 0)
+                _vm.Vm.Rng.ReseedEventFromClock();
+        }
+        else
+        {
+            _vm.Vm.Rng.RestoreState(state.RngState, state.RngEventState, state.RngEventSeed, state.RngDraws);
+        }
         _vm.RestoreDbOverlays(state.DbOverlays);
         _vm.Vm.CommonSelf.Clear();
         foreach (var saved in state.CommonSelf)
@@ -1042,10 +1058,10 @@ public sealed class GameSession
     }
 
     /// <summary>Best-effort rollback after a late load failure; diagnostics must not latch.</summary>
-    private bool RestoreAfterFailedLoad(SaveState snapshot)
+    internal bool RestoreAfterFailedLoad(SaveState snapshot)
     {
         _vm.ResetDiagnostics();
-        return ApplyLoadedState(snapshot, audit: null);
+        return ApplyLoadedState(snapshot, audit: null, isRollback: true);
     }
 
     /// <summary>Resolve a SystemDB map row or artifact id into its MapDefinition.</summary>
@@ -1175,6 +1191,10 @@ public sealed class GameSession
         SaveMigrator.InspectSuspiciousLocks(numbers, audit);
         List<int> sysVars = RetailSaveTransfer.BuildRetailSysVarsList(data);
         _vm.Vm.Vars.Restore(numbers, data.StringVars, sysVars, null);
+        if (ReseedRngOnLoad && !ScriptedInput)
+        {
+            _vm.Vm.Rng.ReseedEventFromClock();
+        }
 
         _vm.Vm.CommonSelf.Clear();
         foreach (KeyValuePair<int, SelfVars> bank in RetailSaveTransfer.BuildCommonSelfFromRetail(data))
