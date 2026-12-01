@@ -629,7 +629,7 @@ func _base_size_for(number: int, cmd: Dictionary = {}) -> Vector2:
 		if not sys_kind.is_empty() and str(sys_kind.get("shape", "")) == "LINE" and bw > 0 and bh == 0:
 			bh = 1
 		return Vector2(bw, bh)
-	if (kind == 3 or kind == 4) and _arg(args, 1, 0) > 0 and _arg(args, 2, 0) > 0:
+	if kind == 3 and _arg(args, 1, 0) > 0 and _arg(args, 2, 0) > 0:
 		return Vector2(_arg(args, 1, 0), _arg(args, 2, 0))
 	var holder: Control = _pictures.get(number)
 	if holder != null:
@@ -1743,9 +1743,6 @@ func restore_pictures(entries: Array) -> void:
 				var fxd: Dictionary = fx_state
 				if fxd.get("color_corr", null) is Array:
 					st["color_corr"] = (fxd["color_corr"] as Array).duplicate()
-					if bool(st.get("zero_tone_hidden", false)):
-						var cc: Array = st["color_corr"]
-						st["hidden"] = (int(cc[0]) <= 0 and int(cc[1]) <= 0 and int(cc[2]) <= 0)
 					changed = true
 				if fxd.get("shift", null) is Array:
 					st["shift"] = (fxd["shift"] as Array).duplicate()
@@ -1757,6 +1754,8 @@ func restore_pictures(entries: Array) -> void:
 				if fxd.get("effects", null) is Array:
 					st["effects"] = (fxd["effects"] as Array).duplicate(true)
 					changed = true
+				if changed:
+					_PictureEffects.sync_zero_tone_visibility(st)
 			if changed:
 				_states[number] = st
 				_sync_animating_slot(number)

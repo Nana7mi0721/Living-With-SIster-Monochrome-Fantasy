@@ -773,16 +773,15 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 			if write_bytes_atomic(tmp_bundle, data):
 				bundle_probe = _probe_via_session(tmp_bundle, session_ctrl)
 				DirAccess.remove_absolute(tmp_bundle)
+			var bundle_slots: Array[int] = []
+			var bundle_has_system := false
 			if not bundle_probe.is_empty():
 				if not bool(bundle_probe.get("ok", false)):
 					reader.close()
 					return {"ok": false, "error": "%s 校验失败：%s" % [leaf, str(bundle_probe.get("error", "无效 HBOX 存档包"))]}
 				has_hbox_bundle = true
-				for bs in _to_int_array(bundle_probe.get("bundle_slots", [])):
-					if not slots.has(bs):
-						slots.append(bs)
-				if bool(bundle_probe.get("is_system", false)):
-					system_entries.append(entry_name)
+				bundle_slots = _to_int_array(bundle_probe.get("bundle_slots", []))
+				bundle_has_system = bool(bundle_probe.get("is_system", false))
 				var bf := str(bundle_probe.get("format_id", "hbox.rmmv"))
 				if not detected_formats.has(bf):
 					detected_formats.append(bf)
@@ -798,13 +797,23 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 					reader.close()
 					return {"ok": false, "error": "%s 不是有效的 HBOX localStorage 存档包" % leaf}
 				has_hbox_bundle = true
-				for bs in _hbox_bundle_slots(parsed_bundle):
-					if not slots.has(bs):
-						slots.append(bs)
-				if parsed_bundle.has("RPG Common"):
-					system_entries.append(entry_name)
+				bundle_slots = _hbox_bundle_slots(parsed_bundle)
+				bundle_has_system = parsed_bundle.has("RPG Common")
 				if not detected_formats.has("hbox.rmmv"):
 					detected_formats.append("hbox.rmmv")
+			for bs in bundle_slots:
+				if not slots.has(bs):
+					slots.append(bs)
+				var b_target := "save_%02d.json" % bs
+				if seen_targets.has(b_target):
+					issues.append("压缩包内存在重复槽位目标：%s" % b_target)
+				seen_targets[b_target] = true
+				if not save_dir.is_empty() and FileAccess.file_exists(save_dir.path_join(b_target)) and not conflicts.has(b_target):
+					conflicts.append(b_target)
+			if bundle_has_system:
+				system_entries.append(entry_name)
+				if not save_dir.is_empty() and FileAccess.file_exists(save_dir.path_join("System.json")) and not conflicts.has("System.json"):
+					conflicts.append("System.json")
 			valid_names.append(leaf)
 			continue
 

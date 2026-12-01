@@ -229,7 +229,7 @@ func fit_window_to_usable_area() -> void:
 
 
 func apply_scaling_mode(host: Node) -> void:
-	if is_headless() or host == null or not host.is_inside_tree():
+	if is_headless() or host == null or not is_instance_valid(host) or not host.is_inside_tree():
 		return
 	var win := host.get_window()
 	if win == null:
@@ -287,29 +287,30 @@ func load_display_settings(host: Node, assets: Object) -> void:
 	scale_mode_idx = clampi(int(cfg.get_value("display", "scale_mode", scale_mode_idx)), 0, SCALE_MODES.size() - 1)
 	perf_tier = clampi(int(cfg.get_value("display", "perf_tier", 0)), 0, PERF_FPS_LEVELS.size() - 1)
 	show_title_fps = bool(cfg.get_value("display", "show_title_fps", false))
-	apply_scaling_mode(host)
 	apply_performance_tier()
 	if assets != null and cfg.has_section_key("display", "hd_textures"):
 		assets.set_hd_enabled(bool(cfg.get_value("display", "hd_textures", assets.hd_enabled)))
-	if not is_desktop_platform():
-		return
-	var w := int(cfg.get_value("display", "window_width", 0))
-	var h := int(cfg.get_value("display", "window_height", 0))
-	var want_fs := bool(cfg.get_value("display", "fullscreen", false))
-	if w > 0 and h > 0:
-		var usable := DisplayServer.screen_get_usable_rect()
-		var clamped := clamp_window_size(Vector2i(w, h), usable)
-		windowed_size = clamped
-		if not want_fs:
-			DisplayServer.window_set_size(clamped)
-	elif not want_fs:
-		fit_window_to_usable_area()
-	if want_fs:
-		windowed_position = DisplayServer.window_get_position()
-		if windowed_size == Vector2i.ZERO:
-			windowed_size = BASE_WINDOW_SIZE
-		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_FULLSCREEN)
-		fullscreen = true
+	if is_desktop_platform():
+		var w := int(cfg.get_value("display", "window_width", 0))
+		var h := int(cfg.get_value("display", "window_height", 0))
+		var want_fs := bool(cfg.get_value("display", "fullscreen", false))
+		if w > 0 and h > 0:
+			var usable := DisplayServer.screen_get_usable_rect()
+			var clamped := clamp_window_size(Vector2i(w, h), usable)
+			windowed_size = clamped
+			if not want_fs:
+				DisplayServer.window_set_size(clamped)
+		elif not want_fs:
+			fit_window_to_usable_area()
+		if want_fs:
+			windowed_position = DisplayServer.window_get_position()
+			if windowed_size == Vector2i.ZERO:
+				windowed_size = BASE_WINDOW_SIZE
+			DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_FULLSCREEN)
+			fullscreen = true
+	apply_scaling_mode(host)
+	if is_desktop_platform() and host != null and is_instance_valid(host):
+		apply_scaling_mode.call_deferred(host)
 
 
 func display_is_fullscreen() -> bool:

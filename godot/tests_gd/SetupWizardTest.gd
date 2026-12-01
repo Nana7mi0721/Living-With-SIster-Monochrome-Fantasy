@@ -52,6 +52,9 @@ func _ready() -> void:
 		)
 		if posix_args.size() < 9 or posix_args[1].contains("pwned") or posix_args[1].contains("whoami"):
 			failures.append("posix args must pass paths positionally without interpolating into bash script")
+		var escaped_bb: String = script._escape_bbcode("D:/Games/[RPG]/Data [color=red]err[/color]")
+		if escaped_bb != "D:/Games/[lb]RPG]/Data [lb]color=red]err[lb]/color]":
+			failures.append("_escape_bbcode must escape '[' to '[lb]' (got %s)" % escaped_bb)
 		var wizard = script.new()
 		add_child(wizard)
 		await get_tree().process_frame

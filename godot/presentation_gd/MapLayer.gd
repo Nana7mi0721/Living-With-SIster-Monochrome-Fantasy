@@ -121,7 +121,7 @@ func is_blocked(x: int, y: int, step: int) -> bool:
 	if step < 0 or step > 3:
 		return false
 	if x < 0 or y < 0 or x >= map_width or y >= map_height:
-		return false
+		return true
 	return (terrain_bits(x, y) & (1 << step)) != 0
 
 func is_solid_cell(x: int, y: int) -> bool:

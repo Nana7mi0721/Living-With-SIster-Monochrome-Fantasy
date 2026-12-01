@@ -80,6 +80,25 @@ func apply_blend(node: Control, blend: int) -> void:
 	node.material = _blend_materials[mode]
 
 
+## True when an active FLASH (kind=0) or BLINK (kind=5) effect can lift a zero-tone slot.
+static func has_visible_tone_effect(state: Dictionary) -> bool:
+	for effect in state.get("effects", []):
+		if effect is Dictionary:
+			var fx_kind := int(effect.get("kind", -1))
+			if fx_kind == 0 or fx_kind == 5:
+				return true
+	return false
+
+
+## Recompute hidden state for blend=0 zero-tone slots from color_corr and active FLASH/BLINK effects.
+static func sync_zero_tone_visibility(state: Dictionary) -> void:
+	if not bool(state.get("zero_tone_hidden", false)):
+		return
+	var corr: Array = state.get("color_corr", [0, 0, 0])
+	var has_pos_corr := corr.size() >= 3 and (int(corr[0]) > 0 or int(corr[1]) > 0 or int(corr[2]) > 0)
+	state["hidden"] = not (has_pos_corr or has_visible_tone_effect(state))
+
+
 func apply_effect(state: Dictionary, kind: int, duration: int, args: Array) -> void:
 	var v := [
 		int(args[4]) if args.size() > 4 else 0,
@@ -90,25 +109,20 @@ func apply_effect(state: Dictionary, kind: int, duration: int, args: Array) -> v
 		0, 5:
 			if duration <= 0 or (v[0] == 0 and v[1] == 0 and v[2] == 0):
 				state["effects"] = []
-				if bool(state.get("zero_tone_hidden", false)):
-					var corr: Array = state.get("color_corr", [0, 0, 0])
-					if int(corr[0]) <= 0 and int(corr[1]) <= 0 and int(corr[2]) <= 0:
-						state["hidden"] = true
+				sync_zero_tone_visibility(state)
 			else:
-				if bool(state.get("zero_tone_hidden", false)):
-					state["hidden"] = false
 				state["effects"] = [{
 					"kind": kind,
 					"duration": maxi(1, duration),
 					"target": v.duplicate(),
 					"age": 0,
 				}]
+				sync_zero_tone_visibility(state)
 		1:
 			# COLOR_CORRECT: shifts channel percentages by v[0..2]; when blend=0 uses the
-			# zero_tone_hidden fallback, positive correction unhides the slot.
+			# zero_tone_hidden fallback, positive correction or active FLASH/BLINK keeps it visible.
 			state["color_corr"] = [clampi(v[0], -200, 200), clampi(v[1], -200, 200), clampi(v[2], -200, 200)]
-			if bool(state.get("zero_tone_hidden", false)):
-				state["hidden"] = (v[0] <= 0 and v[1] <= 0 and v[2] <= 0)
+			sync_zero_tone_visibility(state)
 		2:
 			state["shift"] = [v[0], v[1]]
 		3:
@@ -180,10 +194,8 @@ func tick_effects(state: Dictionary) -> void:
 			continue
 		kept.append(fx)
 	state["effects"] = kept
-	if expired_flash and kept.is_empty() and bool(state.get("zero_tone_hidden", false)):
-		var corr: Array = state.get("color_corr", [0, 0, 0])
-		if int(corr[0]) <= 0 and int(corr[1]) <= 0 and int(corr[2]) <= 0:
-			state["hidden"] = true
+	if expired_flash and kept.is_empty():
+		sync_zero_tone_visibility(state)
 	var shake: Variant = state.get("shake", null)
 	if shake != null:
 		var sh: Dictionary = shake

@@ -207,9 +207,12 @@ func _ready() -> void:
 	var thumb_dir := base.path_join("save_thumbs")
 	DirAccess.make_dir_recursive_absolute(thumb_dir)
 	img_a.save_png(thumb_dir.path_join("save1.jpg"))
+	img_a.save_png(thumb_dir.path_join("SaveData03.jpg"))
 	harden_db.set_save_dir(thumb_dir)
 	if harden_db.resolve("../save/save1.jpg", "texture").is_empty():
 		failures.append("../save/ relative thumbnail path must resolve against save_dir")
+	if harden_db.resolve("Save/savedata03.jpg", "texture").is_empty() or harden_db.resolve("Save/SaveData03.jpg", "texture").is_empty():
+		failures.append("Save/ thumbnail lookup must resolve mixed-case filenames case-insensitively")
 	if harden_db.texture("../save/save1.jpg") == null:
 		failures.append("../save/ relative thumbnail texture must decode")
 	var bytes_before_inv := harden_db.used_bytes

@@ -367,16 +367,16 @@ func _start_game(staged: bool = false) -> void:
 	assets.set_save_dir(session.SaveDirectory)
 	_build_overlays()
 	_load_hotkeys()
-	_load_display_settings()
-	_apply_safe_area()
-	_apply_windows_window_icons()
-	_refresh_windows_window_icons.call_deferred(0.25)
-	_refresh_windows_window_icons.call_deferred(1.0)
 	if not _is_headless():
 		DisplayServer.window_set_title(DESKTOP_WINDOW_TITLE if is_desktop_platform() else "妹相随")
 		var win := get_window()
 		if win != null and not win.size_changed.is_connected(_on_window_size_changed):
 			win.size_changed.connect(_on_window_size_changed)
+	_load_display_settings()
+	_apply_safe_area()
+	_apply_windows_window_icons()
+	_refresh_windows_window_icons.call_deferred(0.25)
+	_refresh_windows_window_icons.call_deferred(1.0)
 
 	vm.connect("SoundRequested", _on_sound)
 	vm.connect("MessageOptionsChanged", _on_message_options_changed)
@@ -1275,7 +1275,8 @@ func _on_pro_feature(kind: int, _milliseconds: int, path: String) -> void:
 	var logical := path.replace("\\", "/").strip_edges()
 	if not logical.to_lower().begins_with("save/"):
 		return
-	var file_name := logical.get_file()
+	var raw_name := logical.get_file()
+	var file_name := raw_name.to_lower()
 	if file_name.is_empty():
 		return
 	var directory: String = session.SaveDirectory
@@ -1309,6 +1310,13 @@ func _on_pro_feature(kind: int, _milliseconds: int, path: String) -> void:
 				if delete_error != OK:
 					status("save thumbnail delete failed: %s" % error_string(delete_error))
 					return
+			if raw_name != file_name:
+				var raw_target: String = directory.path_join(raw_name)
+				if FileAccess.file_exists(raw_target):
+					var raw_delete_error := DirAccess.remove_absolute(raw_target)
+					if raw_delete_error != OK:
+						status("save thumbnail delete failed: %s" % error_string(raw_delete_error))
+						return
 			if assets != null:
 				assets.invalidate_path(logical)
 				assets.invalidate_path("save/" + file_name)

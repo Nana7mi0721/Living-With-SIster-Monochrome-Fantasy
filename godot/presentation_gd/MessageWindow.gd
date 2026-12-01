@@ -84,7 +84,6 @@ var _draw_batches: Array = [] # [{start, count, text, x, y, size, color, outline
 var _char_speeds: Array[float] = []
 var _lines: int = 0
 var _line_align: Array[int] = []
-var _instant_index := -1
 var _pause_timer := 0.0
 var _char_timer := 0.0
 var _cursor_time := 0.0
@@ -164,7 +163,7 @@ func open(text: String, p_face: int = 0) -> void:
 	_last_blink_phase = -1
 	_cursor_frame_count = 1
 	_cursor_frame_count_resolved = false
-	_layout()
+	_layout(false)
 	_dispatch_boundary_events(0)
 	_sync_backing_nodes()
 	queue_redraw()
@@ -213,6 +212,7 @@ func confirm() -> void:
 		return
 	if waiting_for_continue:
 		waiting_for_continue = false
+		_char_timer = 0.0
 		_last_blink_phase = -1
 		if int(revealed) >= _chars.size():
 			_finish_reveal()
@@ -258,18 +258,18 @@ func _process(delta: float) -> void:
 	var prev_waiting := waiting_for_continue
 	_char_timer += delta
 	while int(revealed) < _chars.size() and not waiting_for_continue and _pause_timer <= 0.0:
-		var speed := _speed_for_index(int(revealed))
-		if speed <= 0.0:
-			revealed = float(_chars.size())
-			_dispatch_boundary_events(_chars.size())
-			break
+		var idx := int(revealed)
+		var is_instant: bool = bool(_chars[idx].get("instant", false))
+		var speed := _speed_for_index(idx)
+		if is_instant or speed <= 0.0:
+			revealed = minf(revealed + 1.0, float(_chars.size()))
+			_dispatch_boundary_events(int(revealed))
+			continue
 		var step := 1.0 / speed
 		if _char_timer < step:
 			break
 		_char_timer -= step
 		revealed = minf(revealed + 1.0, float(_chars.size()))
-		if _instant_index >= 0 and int(revealed) >= _instant_index:
-			revealed = float(_chars.size())
 		_dispatch_boundary_events(int(revealed))
 	if int(revealed) >= _chars.size() and not waiting_for_continue:
 		_finish_reveal()
@@ -293,8 +293,10 @@ func _dispatch_boundary_events(frontier: int) -> void:
 		match String(event["kind"]):
 			"pause":
 				_pause_timer = maxf(_pause_timer, float(event["value"]))
+				_char_timer = 0.0
 			"wait":
 				waiting_for_continue = true
+				_char_timer = 0.0
 		_event_cursor += 1
 
 
@@ -323,7 +325,7 @@ func set_position_mode(mode: int) -> void:
 		return
 	position_mode = mode
 	if visible_window:
-		_layout()
+		_layout(true)
 		_sync_backing_nodes()
 		queue_redraw()
 
@@ -334,7 +336,7 @@ func set_bottom_safe_inset(inset_px: float) -> void:
 		return
 	bottom_safe_inset = clamped
 	if visible_window:
-		_layout()
+		_layout(true)
 		_sync_backing_nodes()
 		queue_redraw()
 
@@ -362,13 +364,12 @@ func bubble_rect() -> Rect2:
 
 
 ## Lay every paintable character out in screen space (bottom/top bar or centered 2005).
-func _layout() -> void:
+func _layout(preserve_progress: bool = false) -> void:
 	_chars.clear()
 	_char_speeds.clear()
 	_boundary_events.clear()
 	_event_cursor = 0
 	_line_align.clear()
-	_instant_index = -1
 	var font := UiSkin.bold_font()
 	var is_center := position_mode == _WolfConst.MSG_POS_CENTER
 	var base_size := CENTER_FONT_SIZE if is_center else FONT_SIZE
@@ -390,7 +391,13 @@ func _layout() -> void:
 	})
 	_TextStyleEngine.warn_unexpanded("MessageWindow", full_text, parsed["unexpanded_tokens"])
 	_boundary_events = parsed["boundary_events"]
-	_instant_index = int(parsed["instant_index"])
+	if preserve_progress:
+		if finished:
+			_event_cursor = _boundary_events.size()
+		else:
+			var revealed_count := int(revealed)
+			while _event_cursor < _boundary_events.size() and int(_boundary_events[_event_cursor]["index"]) <= revealed_count:
+				_event_cursor += 1
 	var parsed_lines: Array = parsed["lines"]
 	var row_size := base_size
 	_lines = 1

@@ -96,6 +96,16 @@ func _ready() -> void:
 		root._on_pro_feature(3, 0, "Save/" + thumb_name)
 		if FileAccess.file_exists(thumb_path):
 			failures.append("ProFeature kind 3 must delete the save thumbnail")
+		var mixed_thumb_lower: String = root.session.SaveDirectory.path_join("save98.jpg")
+		DirAccess.remove_absolute(mixed_thumb_lower)
+		root._on_pro_feature(0, 0, "Save/Save98.JPG")
+		if not FileAccess.file_exists(mixed_thumb_lower):
+			failures.append("ProFeature kind 0 must normalize written Save/ thumbnail filename to lowercase")
+		elif root.assets.resolve("Save/Save98.JPG", "texture").is_empty():
+			failures.append("AssetDB must resolve normalized lowercase Save/ thumbnail from mixed-case query")
+		root._on_pro_feature(3, 0, "Save/Save98.JPG")
+		if FileAccess.file_exists(mixed_thumb_lower):
+			failures.append("ProFeature kind 3 must delete normalized lowercase Save/ thumbnail")
 		root.stage.clear_pictures()
 		if not root.assets.using_fallback:
 			for tip_index in range(13):
@@ -1543,6 +1553,57 @@ func _test_ux_and_multiplatform(script, failures: Array[String]) -> void:
 	root.overlays.close_save_transfer()
 	if root.overlays.save_transfer_open() or root.overlays.save_transfer_view() != "main":
 		failures.append("close_save_transfer must close modal and reset view to main")
+
+	# inspect_save_zip must report conflicts for hbox_localstorage.json slots & System.json,
+	# and _confirm_batch_import hbox_bundle must reject mismatched session SaveDirectory.
+	var hbox_conflict_dir := transfer_dir.path_join("hbox_conflict_saves")
+	DirAccess.make_dir_recursive_absolute(hbox_conflict_dir)
+	var hc_slot := FileAccess.open(hbox_conflict_dir.path_join("save_01.json"), FileAccess.WRITE)
+	if hc_slot != null:
+		hc_slot.store_string("{}")
+		hc_slot.close()
+	var hc_sys := FileAccess.open(hbox_conflict_dir.path_join("System.json"), FileAccess.WRITE)
+	if hc_sys != null:
+		hc_sys.store_string("{}")
+		hc_sys.close()
+	var hbox_zip := transfer_dir.path_join("hbox_bundle.zip")
+	var zp_hb := ZIPPacker.new()
+	if zp_hb.open(hbox_zip) == OK:
+		zp_hb.start_file("hbox_localstorage.json")
+		zp_hb.write_file("{\"RPG File1\":\"stub\",\"RPG Common\":\"stub\"}".to_utf8_buffer())
+		zp_hb.close_file()
+		zp_hb.close()
+	var hb_insp: Dictionary = PlayOverlays.inspect_save_zip(hbox_zip, hbox_conflict_dir, null)
+	var hb_conflicts: PackedStringArray = hb_insp.get("conflicts", PackedStringArray())
+	if not bool(hb_insp.get("ok", false)) or not hb_conflicts.has("save_01.json") or not hb_conflicts.has("System.json"):
+		failures.append("inspect_save_zip must report conflicts for hbox_localstorage.json slots and System.json (got %s)" % str(hb_insp))
+	var hbox_raw_file := transfer_dir.path_join("hbox_localstorage.json")
+	var hbf := FileAccess.open(hbox_raw_file, FileAccess.WRITE)
+	if hbf != null:
+		hbf.store_string("{\"RPG File1\":\"stub\"}")
+		hbf.close()
+	root.overlays.open_save_transfer(hbox_conflict_dir, root.session)
+	root.overlays._pending_import_path = hbox_raw_file
+	root.overlays._pending_import_is_temp = false
+	root.overlays._pending_import_info = {"source_kind": "hbox_bundle", "mode": "batch"}
+	root.overlays._confirm_batch_import()
+	if root.overlays._transfer_status == null or not root.overlays._transfer_status.text.contains("当前会话不支持 HBOX 存档包导入"):
+		failures.append("hbox_bundle batch import must guard against mismatched session SaveDirectory (status=%s)" % (
+			root.overlays._transfer_status.text if root.overlays._transfer_status != null else ""))
+	root.overlays.close_save_transfer()
+
+	# _save_mobile_hints writes atomically without leaving a .part file behind.
+	var hints_probe_path := transfer_dir.path_join("mobile_hints_atomic.cfg")
+	var prev_hints_path: String = str(root.overlays._mobile_hints_path)
+	root.overlays.set_mobile_hints_path(hints_probe_path)
+	root.overlays.set_gesture_guide_dismissed(true, true)
+	if not FileAccess.file_exists(hints_probe_path) or FileAccess.file_exists(hints_probe_path + ".part"):
+		failures.append("_save_mobile_hints must write atomically without leftover .part file")
+	root.overlays.set_mobile_hints_path(hints_probe_path)
+	if not root.overlays._drawer_gesture_dismissed:
+		failures.append("reloading atomically saved mobile hints must preserve drawer_gesture_dismissed")
+	root.overlays.set_mobile_hints_path(prev_hints_path)
+
 	root._modal_release_guard = false
 	_remove_test_tree(transfer_dir)
 

@@ -257,6 +257,10 @@ func _build_ui() -> void:
 	column.add_child(_detail)
 
 
+static func _escape_bbcode(text: String) -> String:
+	return text.replace("[", "[lb]")
+
+
 func _refresh_data_status() -> void:
 	var missing := missing_data_files()
 	if missing.is_empty():
@@ -265,10 +269,11 @@ func _refresh_data_status() -> void:
 		return
 	_status.text = "缺少 %d 个文件：%s" % [missing.size(), ", ".join(missing.map(func(p): return p.get_file()))]
 	if is_mobile_platform():
-		_detail.text = "数据目录：%s" % data_dir()
+		_detail.text = "数据目录：%s" % _escape_bbcode(data_dir())
 	else:
 		_detail.text = "转换后目标目录：%s\n\n手动命令：\n[code]%s[/code]" % [
-			data_dir(), build_convert_command(_root_edit.text if _root_edit != null else "")
+			_escape_bbcode(data_dir()),
+			_escape_bbcode(build_convert_command(_root_edit.text if _root_edit != null else "")),
 		]
 
 
@@ -373,11 +378,11 @@ func _process(_delta: float) -> void:
 			log_tail = FileAccess.get_file_as_string(_log_file).right(1200)
 		if code == "0" and data_ready():
 			_status.text = "转换完成，game_data 已就绪。正在重新载入…"
-			_detail.text = "[code]%s[/code]" % log_tail
+			_detail.text = "[code]%s[/code]" % _escape_bbcode(log_tail)
 			setup_completed.emit()
 		else:
 			_status.text = "转换失败（exit %s）。请查看日志。" % code
-			_detail.text = "[code]%s[/code]" % log_tail
+			_detail.text = "[code]%s[/code]" % _escape_bbcode(log_tail)
 	elif not OS.is_process_running(_pid):
 		# The shell vanished without writing a status file.
 		_pid = -1

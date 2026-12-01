@@ -124,7 +124,7 @@ static func tokenize(source: String) -> Array:
 				var name := source.substr(i + 1, j - i - 1)
 				var body := ""
 				var end := j
-				if j < n and (source[j] == "+" or source[j] == "-") and j + 1 < n and source[j + 1] == "[":
+				if name == "f" and j < n and (source[j] == "+" or source[j] == "-") and j + 1 < n and source[j + 1] == "[":
 					# \f+[n] / \f-[n] keep the sign inside the token.
 					var close := _find_bracket(source, j + 1)
 					if close < 0:

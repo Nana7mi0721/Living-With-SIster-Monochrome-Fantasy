@@ -34,6 +34,12 @@ func _ready() -> void:
 		failures.append("\\\\f+[8] should be a relative +8 size step (got %s)" % str(rel))
 	if TextTokenizer.to_source(rel) != "\\f+[8]":
 		failures.append("\\\\f+[8] must round-trip")
+	var rel_neg := TextTokenizer.tokenize("\\f-[4]")
+	if rel_neg.size() != 1 or rel_neg[0].kind != TextTokenizer.Kind.FONT_SIZE_RELATIVE or rel_neg[0].number != -4:
+		failures.append("\\\\f-[4] should be a relative -4 size step (got %s)" % str(rel_neg))
+	var non_f_rel := TextTokenizer.tokenize("\\x+[8]")
+	if non_f_rel.is_empty() or non_f_rel[0].kind == TextTokenizer.Kind.FONT_SIZE_RELATIVE or TextTokenizer.to_source(non_f_rel) != "\\x+[8]":
+		failures.append("non-f escape before +[n] must not parse as FONT_SIZE_RELATIVE (got %s)" % str(non_f_rel))
 	var spacing := TextTokenizer.tokenize("\\-[1]x\\+[2]y")
 	if TextTokenizer.plain_text(spacing) != "xy":
 		failures.append("letter-spacing codes must not leak glyphs (got %s)" % TextTokenizer.plain_text(spacing))
@@ -501,6 +507,78 @@ func _ready() -> void:
 	if not wait_ff.finished:
 		failures.append("subsequent confirm after \\! wait must finish remaining text")
 
+	# Relayout while open must not replay already-passed pauses/waits or clear active waits,
+	# while fresh open() still fires index-0 boundary events.
+	var lead_pause := MessageWindow.new(assets)
+	add_child(lead_pause)
+	lead_pause.open("\\.ab")
+	if lead_pause._pause_timer <= 0.0:
+		failures.append("fresh open() must dispatch index-0 \\. pause immediately")
+	lead_pause.set_bottom_safe_inset(16.0)
+	lead_pause._process(0.30)
+	lead_pause._process(0.03)
+	if int(lead_pause.revealed) != 1 or lead_pause._pause_timer > 0.0:
+		failures.append("relayout during index-0 pause must not replay index-0 pause (revealed=%d pause=%.2f)" % [
+			int(lead_pause.revealed), lead_pause._pause_timer])
+
+	var relayout_win := MessageWindow.new(assets)
+	add_child(relayout_win)
+	relayout_win.open("a\\.b\\!c")
+	relayout_win._process(0.03)
+	if int(relayout_win.revealed) != 1 or relayout_win._pause_timer <= 0.0:
+		failures.append("relayout probe must hit initial \\. pause")
+	relayout_win._process(0.30)
+	relayout_win.set_bottom_safe_inset(24.0)
+	relayout_win._process(0.03)
+	if int(relayout_win.revealed) != 2 or relayout_win._pause_timer > 0.0 or not relayout_win.waiting_for_continue:
+		failures.append("set_bottom_safe_inset must not replay passed \\. pause (revealed=%d pause=%.2f wait=%s)" % [
+			int(relayout_win.revealed), relayout_win._pause_timer, str(relayout_win.waiting_for_continue)])
+	relayout_win.set_position_mode(WolfConst.MSG_POS_CENTER)
+	if not relayout_win.waiting_for_continue:
+		failures.append("set_position_mode must preserve active \\! waiting_for_continue state")
+	relayout_win.confirm()
+	relayout_win._process(0.03)
+	if not relayout_win.finished or relayout_win._pause_timer > 0.0:
+		failures.append("confirming after relayout must finish without replaying \\. or \\! (fin=%s pause=%.2f)" % [
+			str(relayout_win.finished), relayout_win._pause_timer])
+
+	# Per-char instant reveal honors \< (instant off) and stops on \. / \! events inside \> blocks.
+	var inst_off := MessageWindow.new(assets)
+	add_child(inst_off)
+	inst_off.open("ab\\>cde\\<fg")
+	inst_off._process(0.03)
+	if int(inst_off.revealed) != 1:
+		failures.append("chars before \\> must still typewrite normally (got %d)" % int(inst_off.revealed))
+	inst_off._process(0.025)
+	if int(inst_off.revealed) != 5 or inst_off.finished:
+		failures.append("\\> must reveal cde in one frame and \\< must stop before fg (revealed=%d fin=%s)" % [
+			int(inst_off.revealed), str(inst_off.finished)])
+	inst_off._process(0.03)
+	if int(inst_off.revealed) != 6 or inst_off.finished:
+		failures.append("chars after \\< must resume normal typewriter pacing (revealed=%d fin=%s)" % [
+			int(inst_off.revealed), str(inst_off.finished)])
+
+	var inst_events := MessageWindow.new(assets)
+	add_child(inst_events)
+	inst_events.open("\\>ab\\.cd\\!ef\\<gh")
+	inst_events._process(0.016)
+	if int(inst_events.revealed) != 2 or inst_events._pause_timer <= 0.0:
+		failures.append("\\> block must stop at mid-block \\. pause (revealed=%d pause=%.2f)" % [
+			int(inst_events.revealed), inst_events._pause_timer])
+	inst_events._process(0.30)
+	inst_events._process(0.016)
+	if int(inst_events.revealed) != 4 or not inst_events.waiting_for_continue:
+		failures.append("\\> block must resume after \\. and stop at \\! wait (revealed=%d wait=%s)" % [
+			int(inst_events.revealed), str(inst_events.waiting_for_continue)])
+	inst_events.confirm()
+	inst_events._process(0.016)
+	if int(inst_events.revealed) != 6 or inst_events.finished:
+		failures.append("after \\! confirm, remaining \\> chars must reveal instantly and stop at \\< (revealed=%d fin=%s)" % [
+			int(inst_events.revealed), str(inst_events.finished)])
+	inst_events._process(1.0)
+	if not inst_events.finished:
+		failures.append("remaining chars after \\< must finish when time advances")
+
 	# 4c. Backlog uses the shared UI font, supports key echo scrolling, and yields to title confirm.
 	var overlays := PlayOverlays.new()
 	add_child(overlays)
@@ -525,6 +603,13 @@ func _ready() -> void:
 	if overlays.backlog_open():
 		failures.append("open_backlog must stay blocked while title_confirm is open")
 	overlays.cancel_title_confirm()
+	overlays._build_save_transfer()
+	if overlays._transfer_close_btn == null or overlays._transfer_close_btn.text != "关闭（Esc）":
+		failures.append("desktop save transfer close button should show Esc hint")
+	overlays.set_touch_ui_enabled(true)
+	if overlays._transfer_close_btn.text != "关闭":
+		failures.append("touch mode save transfer close button must hide Esc suffix (got %s)" % overlays._transfer_close_btn.text)
+	overlays.set_touch_ui_enabled(false)
 	var prefs_probe := DisplayAndHotkeyPrefs.new()
 	var safe_insets: Dictionary = prefs_probe.apply_safe_area(self, overlays)
 	if DisplayServer.get_name() == "headless" and not safe_insets.is_empty():

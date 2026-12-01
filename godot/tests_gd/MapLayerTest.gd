@@ -47,6 +47,8 @@ func _run() -> void:
 	layer._debug_visuals = false
 	layer._build_tiles()
 	_check(layer.is_solid_cell(-1, 0) and not layer.is_blocked(0, 0, 0), "bounds semantics")
+	_check(layer.is_blocked(-1, 0, 0) and layer.is_blocked(64, 0, 1) and layer.is_blocked(0, -1, 2) and layer.is_blocked(0, 36, 3),
+		"out-of-bounds coordinates report blocked matching terrain_bits/is_solid_cell")
 
 	var click: Array = [Vector2i(-1, -1)]
 	layer.cell_clicked.connect(func(cell: Vector2i) -> void: click[0] = cell)

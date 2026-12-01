@@ -75,11 +75,13 @@ func sysgraphic_texture(spec: Dictionary, w: int, h: int) -> Texture2D:
 	var shape := str(spec.get("shape", ""))
 	if shape == "LINE" and h == 0:
 		h = 1
-	if h <= 0 or w > SYSGRAPHIC_MAX_SIDE or h > SYSGRAPHIC_MAX_SIDE or w * h > SYSGRAPHIC_MAX_PIXELS:
+	if h <= 0:
 		return null
 	var spec_key := str(spec.get("key", shape))
 	var cache_w := 1 if (shape == "SQUARE" or shape == "LINE" or shape == "GRADY") else w
 	var cache_h := 1 if (shape == "SQUARE" or shape == "LINE" or shape == "GRADX") else h
+	if cache_w > SYSGRAPHIC_MAX_SIDE or cache_h > SYSGRAPHIC_MAX_SIDE or cache_w * cache_h > SYSGRAPHIC_MAX_PIXELS:
+		return null
 	var cache_key := "%s|%d|%d" % [spec_key, cache_w, cache_h]
 	if _sysgraphic_cache.has(cache_key):
 		_sysgraphic_lru.erase(cache_key)

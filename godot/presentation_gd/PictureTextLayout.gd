@@ -185,7 +185,7 @@ func measure_text(source: String) -> Dictionary:
 			lw += run_w
 			max_px = maxi(max_px, px)
 		if max_px <= 0:
-			max_px = font_px
+			max_px = int(line.get("start_font_px", font_px))
 		line_widths.append(lw)
 		line_max_px.append(max_px)
 		block_w = maxf(block_w, lw)

@@ -80,6 +80,7 @@ var _transfer_status: Label
 var _transfer_list: Label
 var _transfer_import_btn: Button
 var _transfer_export_btn: Button
+var _transfer_close_btn: Button
 var _transfer_main_view: VBoxContainer
 var _transfer_batch_view: VBoxContainer
 var _transfer_batch_info: Label
@@ -469,6 +470,8 @@ func _sync_touch_hint_labels() -> void:
 		_backlog_close_btn.text = "关闭" if _touch_ui_enabled else "关闭（F9/Esc）"
 	if _fault_close_button != null:
 		_fault_close_button.text = "隐藏（返回键重开）" if _touch_ui_enabled else "隐藏（Esc/F12/返回键 重开）"
+	if _transfer_close_btn != null:
+		_transfer_close_btn.text = "关闭" if _touch_ui_enabled else "关闭（Esc）"
 
 
 func close_non_fault_modals() -> void:
@@ -1336,7 +1339,7 @@ func _save_mobile_hints() -> void:
 	var cfg := ConfigFile.new()
 	cfg.load(_mobile_hints_path)
 	cfg.set_value("hints", "drawer_gesture_dismissed", _drawer_gesture_dismissed)
-	cfg.save(_mobile_hints_path)
+	_SaveTransferArchive.write_text_atomic(_mobile_hints_path, cfg.encode_to_text())
 
 
 func _sync_gesture_guide_visibility() -> void:
@@ -1580,7 +1583,8 @@ func _build_save_transfer() -> void:
 	_transfer_main_view.add_child(main_footer)
 
 	var close_btn := Button.new()
-	close_btn.text = "关闭（Esc）"
+	_transfer_close_btn = close_btn
+	close_btn.text = "关闭" if _touch_ui_enabled else "关闭（Esc）"
 	_style_modal_button(close_btn, boxes, Vector2(168, 40), 16)
 	close_btn.pressed.connect(close_save_transfer)
 	main_footer.add_child(close_btn)
@@ -2486,11 +2490,13 @@ func _confirm_batch_import() -> void:
 			_SaveTransferArchive.remove_dir_recursive(str(hbox_snap.get("dir", "")))
 			err = "无法创建存档回滚快照"
 		else:
-			if _transfer_session != null and _transfer_session.has_method("ImportHboxBundleToSaveDir"):
-				count = int(_transfer_session.call("ImportHboxBundleToSaveDir", _pending_import_path))
+			var matched_session: Object = _transfer_session if _SaveTransferArchive._session_matches_save_dir(_transfer_session, _transfer_save_dir) else null
+			if matched_session != null and matched_session.has_method("ImportHboxBundleToSaveDir"):
+				count = int(matched_session.call("ImportHboxBundleToSaveDir", _pending_import_path))
 				ok = count > 0
 				if not ok:
-					err = str(_transfer_session.get("LastError"))
+					var raw_err: Variant = matched_session.get("LastError")
+					err = str(raw_err) if raw_err != null else ""
 					if err.is_empty():
 						err = "存档包中未包含有效槽位"
 			else:

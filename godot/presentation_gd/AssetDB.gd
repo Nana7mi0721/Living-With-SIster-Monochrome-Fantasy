@@ -485,6 +485,25 @@ static func _dir_rank(logical: String) -> int:
 	return index if index >= 0 else DIR_PRIORITY.size()
 
 
+## Case-insensitive lookup for pre-existing Save/ thumbnails on case-sensitive filesystems.
+static func _find_save_dir_file_ci(base_save_dir: String, lower_file_name: String) -> String:
+	if base_save_dir.is_empty() or lower_file_name.is_empty():
+		return ""
+	for dir_path in [base_save_dir, base_save_dir.path_join("Save")]:
+		var dir := DirAccess.open(dir_path)
+		if dir == null:
+			continue
+		dir.list_dir_begin()
+		var entry := dir.get_next()
+		while entry != "":
+			if not dir.current_is_dir() and entry.to_lower() == lower_file_name:
+				dir.list_dir_end()
+				return dir_path.path_join(entry)
+			entry = dir.get_next()
+		dir.list_dir_end()
+	return ""
+
+
 ## Resolve a WOLF logical path to an absolute file (or media:// path), or "" when absent.
 ## media_kind may be "texture", "audio", or "any".
 func resolve(logical: String, media_kind: String = "any") -> String:
@@ -505,12 +524,20 @@ func resolve(logical: String, media_kind: String = "any") -> String:
 	# immutable retail/pack index and must win over any stale basename match.
 	if allow_tex and key.begins_with("save/") and not save_dir.is_empty():
 		var file_name := key.get_file()
-		for candidate in [
+		var raw_name := logical.replace("\\", "/").strip_edges().get_file()
+		var candidates: Array[String] = [
 			save_dir.path_join(file_name),
 			save_dir.path_join("Save").path_join(file_name),
-		]:
+		]
+		if not raw_name.is_empty() and raw_name != "." and raw_name != ".." and raw_name != file_name:
+			candidates.append(save_dir.path_join(raw_name))
+			candidates.append(save_dir.path_join("Save").path_join(raw_name))
+		for candidate in candidates:
 			if FileAccess.file_exists(candidate):
 				return candidate
+		var matched := _find_save_dir_file_ci(save_dir, file_name)
+		if not matched.is_empty():
+			return matched
 
 	if _loose_index.files.has(key):
 		if (allow_tex and not _has_ext(key, AUDIO_EXTENSIONS)) or (allow_audio and not _has_ext(key, TEXTURE_EXTENSIONS)):

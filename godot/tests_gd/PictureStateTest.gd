@@ -634,6 +634,22 @@ func _ready() -> void:
 	for _t in 3:
 		stage.tick()
 	check(bool(stage._states[1383].get("hidden", false)), "expired FLASH must restore hidden=true on zero_tone_hidden slot")
+
+	# Zero COLOR_CORRECT during active BLINK keeps zero_tone_hidden slot visible, and snapshot/restore preserves visibility.
+	stage.effect(5, 8, [0, 8, 1383, 1383, 80, 80, 80])
+	check(not bool(stage._states[1383].get("hidden", true)), "BLINK reveals zero_tone_hidden slot")
+	stage.effect(1, 0, [0, 0, 1383, 1383, 0, 0, 0])
+	check(not bool(stage._states[1383].get("hidden", true)),
+		"COLOR_CORRECT(0,0,0) must not hide zero_tone_hidden slot while BLINK is active")
+	var snap_blink := stage.picture_snapshots()
+	stage.clear_pictures()
+	stage.restore_pictures(snap_blink)
+	check(stage._states.has(1383) and not bool(stage._states[1383].get("hidden", true)),
+		"restore_pictures must keep zero_tone_hidden slot visible when active BLINK is restored")
+	stage.effect(5, 0, [0, 0, 1383, 1383, 0, 0, 0])
+	check(bool(stage._states[1383].get("hidden", false)),
+		"stopping restored BLINK must restore hidden=true on zero_tone_hidden slot")
+
 	stage.draw_picture(1384, 0, "SystemFile/WindowBase.png", "", [0, 100, 50, 0, 255, 100, 100, 100, 0], 0, 3)
 	stage.effect(7, 10, [0, 10, 1384, 1384, -200, -200, 0])
 	for _nb in 5:
@@ -1009,13 +1025,33 @@ func _test_audit_remediation_regressions(stage: PictureStage) -> void:
 	check(layout_probe._measure_cache.size() <= PictureTextLayout.MEASURE_CACHE_MAX,
 		"PictureTextLayout measure cache stays bounded at %d" % PictureTextLayout.MEASURE_CACHE_MAX)
 
-	# 5. PictureShapes builds SQUARE_FRAME as a vector Control (not TextureRect).
+	# 5. PictureShapes builds SQUARE_FRAME as a vector Control (not TextureRect),
+	#    and checks pixel budget after folding SQUARE/GRADX/GRADY cache dimensions.
 	var shapes := PictureShapes.new()
 	var frame_node := shapes.build_window_node(PictureShapes.parse_sysgraphic("<SQUARE><FRAME>"), null, [0, 320, 180], null)
 	check(frame_node != null and not (frame_node is TextureRect) and frame_node.size == Vector2(320, 180),
 		"SQUARE_FRAME builds a vector Control at requested size")
 	if frame_node != null:
 		frame_node.free()
+	var big_sq := shapes.sysgraphic_texture(PictureShapes.parse_sysgraphic("<SQUARE>"), 2048, 2048)
+	var big_gx := shapes.sysgraphic_texture(PictureShapes.parse_sysgraphic("<GRADX-999-000>"), 2048, 2048)
+	var big_gy := shapes.sysgraphic_texture(PictureShapes.parse_sysgraphic("<GRADY-999-000>"), 2048, 2048)
+	var big_circle := shapes.sysgraphic_texture(PictureShapes.parse_sysgraphic("<CIRCLE>"), 2048, 2048)
+	check(big_sq != null and big_sq.get_size() == Vector2(1, 1),
+		"<SQUARE> 2048x2048 folds to 1x1 before SYSGRAPHIC_MAX_PIXELS check")
+	check(big_gx != null and big_gx.get_size() == Vector2(2048, 1),
+		"<GRADX> 2048x2048 folds to 2048x1 before SYSGRAPHIC_MAX_PIXELS check")
+	check(big_gy != null and big_gy.get_size() == Vector2(1, 2048),
+		"<GRADY> 2048x2048 folds to 1x2048 before SYSGRAPHIC_MAX_PIXELS check")
+	check(big_circle == null,
+		"<CIRCLE> 2048x2048 still exceeds SYSGRAPHIC_MAX_PIXELS and returns null")
+
+	# 6. Empty line height fallback uses start_font_px instead of trailing font_px.
+	var empty_line_meas: Dictionary = layout_probe.measure_text("\\f[32]A\n\n\\f[12]B")
+	var expected_empty_h := ceilf(32.0 * PictureTextLayout.LINE_PITCH_RATIO) * 2.0 + 12.0
+	check(is_equal_approx((empty_line_meas["size"] as Vector2).y, expected_empty_h),
+		"empty line must use line start_font_px (32) rather than trailing font_px (12) (got %.1f want %.1f)" % [
+			(empty_line_meas["size"] as Vector2).y, expected_empty_h])
 	stage.clear_pictures()
 
 
