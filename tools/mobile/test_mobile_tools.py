@@ -289,8 +289,12 @@ class MobileToolsTest(unittest.TestCase):
             zipalign.write_bytes(b"")
             apksigner_jar.write_bytes(b"")
 
-            def fake_run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            captured_sign_cmds: list[tuple[list[str], dict[str, str] | None]] = []
+
+            def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
                 if "sign" in command:
+                    env_arg = kwargs.get("env")
+                    captured_sign_cmds.append((list(command), dict(env_arg) if isinstance(env_arg, dict) else None))
                     shutil.copy2(command[-1], command[-2])
                 elif "-f" in command:
                     shutil.copy2(command[-2], command[-1])
@@ -301,13 +305,23 @@ class MobileToolsTest(unittest.TestCase):
                     apk=apk,
                     keystore=keystore,
                     ks_user="androiddebugkey",
-                    ks_pass="android",
-                    key_pass=None,
+                    ks_pass="secret_ks_pw",
+                    key_pass="secret_key_pw",
                     java="java",
                     zipalign=zipalign,
                     apksigner_jar=apksigner_jar,
                 )
             self.assertEqual(rc, 0)
+            self.assertEqual(len(captured_sign_cmds), 1)
+            sign_cmd, sign_env = captured_sign_cmds[0]
+            self.assertIn("--ks-pass=env:LWSMF_KS_PASS", sign_cmd)
+            self.assertIn("--key-pass=env:LWSMF_KEY_PASS", sign_cmd)
+            self.assertFalse(any("pass:" in arg for arg in sign_cmd), sign_cmd)
+            self.assertNotIn("secret_ks_pw", " ".join(sign_cmd))
+            self.assertNotIn("secret_key_pw", " ".join(sign_cmd))
+            assert sign_env is not None
+            self.assertEqual(sign_env.get("LWSMF_KS_PASS"), "secret_ks_pw")
+            self.assertEqual(sign_env.get("LWSMF_KEY_PASS"), "secret_key_pw")
             with zipfile.ZipFile(apk, "r") as zf:
                 names = zf.namelist()
                 self.assertNotIn("lib/arm64-v8a/libmonosgen-2.0.a", names)
@@ -2156,6 +2170,9 @@ class MobileToolsTest(unittest.TestCase):
             "custom-tpl-${{ env.GODOT_RELEASE }}-ios-arm64-${{ hashFiles('tools/templates/build_custom_template.py', 'tools/templates/custom_2d_mono.py') }}",
             ios_wf,
         )
+        self.assertNotIn("restore-keys:", ios_wf)
+        self.assertIn("IOS_TEMPLATE_VERIFY_OK", ios_wf)
+        self.assertIn("template.unlink(missing_ok=True)", ios_wf)
         self.assertIn("--official-template", ios_wf)
 
         csproj_text = (REPO_ROOT / "godot/Lwsmf.csproj").read_text(encoding="utf-8")
@@ -2482,6 +2499,16 @@ class MobileToolsTest(unittest.TestCase):
             self.assertEqual(run_id, 77)
             self.assertEqual(downloaded["windows"], out_root / "windows/windows_release_x86_64.exe")
             self.assertEqual(downloaded["windows"].read_bytes(), b"MZ_CUSTOM_TPL")
+            fake_client.list_run_artifacts.assert_called_once_with(77)
+
+            # Partial .tmp file is cleaned up if extraction fails mid-write.
+            fail_out = t / "fail_tpl"
+            with mock.patch.object(github_ios_ci.shutil, "copyfileobj", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    github_ios_ci.extract_template_from_artifact_zip(
+                        art_zip, "windows_release_x86_64.exe", fail_out
+                    )
+            self.assertFalse((fail_out / "windows_release_x86_64.exe.tmp").exists())
 
     def test_postprocess_android_apk_env_passwords_and_env_check_pillow(self) -> None:
         import builtins
@@ -2569,6 +2596,7 @@ class MobileToolsTest(unittest.TestCase):
         rel_sh = (REPO_ROOT / "tools/package_release.sh").read_text(encoding="utf-8")
         self.assertIn("--platform windows", rel_sh)
         self.assertIn('if [ -z "$MEDIA_PAK_OPT" ] && [ ! -f "$ROOT/work/all/media.pak" ]; then', rel_sh)
+        self.assertIn('PAK_WIN="$(to_win_path "${MEDIA_PAK_OPT:-$ROOT/work/all/media.pak}")"', rel_sh)
         self.assertIn('$(to_win_path "$ROOT/dist/${SETUP_BASE}.exe")', rel_sh)
 
 

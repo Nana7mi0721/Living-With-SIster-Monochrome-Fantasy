@@ -458,9 +458,13 @@ def extract_ipa_from_artifact_zip(artifact_zip: Path, out_dir: Path) -> Path:
             if name.lower().endswith(".ipa") or name == "SHA256SUMS.txt":
                 dest = out_dir / name
                 tmp = dest.with_name(dest.name + ".tmp")
-                with zf.open(info, "r") as src, tmp.open("wb") as dst:
-                    shutil.copyfileobj(src, dst, length=1 << 20)
-                os.replace(tmp, dest)
+                try:
+                    with zf.open(info, "r") as src, tmp.open("wb") as dst:
+                        shutil.copyfileobj(src, dst, length=1 << 20)
+                    os.replace(tmp, dest)
+                finally:
+                    if tmp.exists():
+                        tmp.unlink(missing_ok=True)
                 if name.lower().endswith(".ipa"):
                     extracted_ipa = dest
     if extracted_ipa is None or not extracted_ipa.is_file():
@@ -476,9 +480,11 @@ def download_run_ipa(
     run_id: int,
     version: str,
     out_dir: Path,
+    *,
+    artifacts: list[dict[str, Any]] | None = None,
 ) -> Path:
-    artifacts = client.list_run_artifacts(run_id)
-    chosen = _select_ipa_artifact(artifacts, version)
+    arts = artifacts if artifacts is not None else client.list_run_artifacts(run_id)
+    chosen = _select_ipa_artifact(arts, version)
     if chosen is None:
         raise GitHubCIError(f"Workflow run {run_id} has no downloadable (unexpired) iOS IPA artifact")
 
@@ -504,6 +510,7 @@ def fetch_latest_ios_ipa(
     runs = client.list_workflow_runs(workflow, status="completed", per_page=20)
     expected = f"LWSMF-{version}-ios-arm64"
     fallback_run_id: int | None = None
+    fallback_arts: list[dict[str, Any]] | None = None
     fallback_art_name = ""
 
     for run in runs:
@@ -514,10 +521,11 @@ def fetch_latest_ios_ipa(
         if not arts:
             continue
         if any(a.get("name") == expected for a in arts):
-            ipa = download_run_ipa(client, run_id, version, out_dir)
+            ipa = download_run_ipa(client, run_id, version, out_dir, artifacts=arts)
             return ipa, run_id
         if fallback_run_id is None:
             fallback_run_id = run_id
+            fallback_arts = arts
             chosen = _select_ipa_artifact(arts, version)
             fallback_art_name = str(chosen.get("name") or "") if chosen else ""
 
@@ -528,7 +536,7 @@ def fetch_latest_ios_ipa(
             file=sys.stderr,
             flush=True,
         )
-        ipa = download_run_ipa(client, fallback_run_id, version, out_dir)
+        ipa = download_run_ipa(client, fallback_run_id, version, out_dir, artifacts=fallback_arts)
         return ipa, fallback_run_id
 
     raise GitHubCIError(
@@ -635,9 +643,13 @@ def extract_template_from_artifact_zip(artifact_zip: Path, expected_filename: st
                 continue
             dest = out_dir / expected_filename
             tmp = dest.with_name(dest.name + ".tmp")
-            with zf.open(info, "r") as src, tmp.open("wb") as dst:
-                shutil.copyfileobj(src, dst, length=1 << 20)
-            os.replace(tmp, dest)
+            try:
+                with zf.open(info, "r") as src, tmp.open("wb") as dst:
+                    shutil.copyfileobj(src, dst, length=1 << 20)
+                os.replace(tmp, dest)
+            finally:
+                if tmp.exists():
+                    tmp.unlink(missing_ok=True)
             extracted = dest
             break
     if extracted is None or not extracted.is_file() or extracted.stat().st_size <= 0:
@@ -658,8 +670,10 @@ def download_custom_templates(
     run_id: int,
     out_root: Path,
     platforms: tuple[str, ...] = ("windows", "android", "ios"),
+    *,
+    artifacts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Path]:
-    arts = client.list_run_artifacts(run_id)
+    arts = artifacts if artifacts is not None else client.list_run_artifacts(run_id)
     by_name = {str(a.get("name") or ""): a for a in arts}
     downloaded: dict[str, Path] = {}
     for plat in platforms:
@@ -707,7 +721,7 @@ def fetch_latest_custom_templates(
         match_plats = tuple(p for p in remaining if CUSTOM_TEMPLATE_ARTIFACTS[p][0] in present_names)
         if not match_plats:
             continue
-        downloaded.update(download_custom_templates(client, run_id, out_root, match_plats))
+        downloaded.update(download_custom_templates(client, run_id, out_root, match_plats, artifacts=arts))
         if latest_run_id == 0:
             latest_run_id = run_id
 

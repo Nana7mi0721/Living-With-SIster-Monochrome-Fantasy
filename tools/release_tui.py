@@ -131,6 +131,11 @@ def is_valid_version(version: str) -> bool:
     return bool(v and ".." not in v and VERSION_RE.fullmatch(v))
 
 
+def _normalize_native_path(value: str) -> str:
+    stripped = value.strip()
+    return toolchain_env.msys_to_native_path(stripped) if stripped else ""
+
+
 def validate_config(cfg: ReleaseConfig) -> list[str]:
     """Return validation error messages for invalid version or conflicting options."""
     errors: list[str] = []
@@ -140,11 +145,11 @@ def validate_config(cfg: ReleaseConfig) -> list[str]:
         )
     if not cfg.use_custom_templates and (cfg.win_template or cfg.android_template):
         errors.append("--official-templates 不能与 --win-template 或 --android-template 同时使用")
-    if cfg.media_pak and not Path(cfg.media_pak).is_file():
+    if cfg.media_pak and not Path(_normalize_native_path(cfg.media_pak)).is_file():
         errors.append(f"指定的 --media-pak 文件不存在: {cfg.media_pak}")
-    if cfg.win_template and not Path(cfg.win_template).is_file():
+    if cfg.win_template and not Path(_normalize_native_path(cfg.win_template)).is_file():
         errors.append(f"指定的 --win-template 文件不存在: {cfg.win_template}")
-    if cfg.android_template and not Path(cfg.android_template).is_file():
+    if cfg.android_template and not Path(_normalize_native_path(cfg.android_template)).is_file():
         errors.append(f"指定的 --android-template 文件不存在: {cfg.android_template}")
     return errors
 
@@ -163,13 +168,14 @@ def _write_text_atomic(path: Path, text: str) -> None:
             tmp.unlink(missing_ok=True)
 
 
-def load_config(path: Path = CONFIG_PATH) -> ReleaseConfig:
+def load_config(path: Path | None = None) -> ReleaseConfig:
+    target = CONFIG_PATH if path is None else path
     env_ks_pass = os.environ.get("LWSMF_ANDROID_KS_PASS", "")
     env_key_pass = os.environ.get("LWSMF_ANDROID_KEY_PASS", "")
-    if not path.is_file():
+    if not target.is_file():
         return ReleaseConfig(android_ks_pass=env_ks_pass, android_key_pass=env_key_pass).normalized()
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(target.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return ReleaseConfig(android_ks_pass=env_ks_pass, android_key_pass=env_key_pass).normalized()
         allowed_fields = {f.name for f in dataclasses.fields(ReleaseConfig)} - SECRET_CONFIG_FIELDS
@@ -181,13 +187,21 @@ def load_config(path: Path = CONFIG_PATH) -> ReleaseConfig:
         return ReleaseConfig(android_ks_pass=env_ks_pass, android_key_pass=env_key_pass).normalized()
 
 
-def save_config(cfg: ReleaseConfig, path: Path = CONFIG_PATH) -> None:
+def save_config(cfg: ReleaseConfig, path: Path | None = None) -> None:
+    target = CONFIG_PATH if path is None else path
     payload = {
         k: v
         for k, v in dataclasses.asdict(cfg.normalized()).items()
         if k not in SECRET_CONFIG_FIELDS
     }
-    _write_text_atomic(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    _write_text_atomic(target, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def _persist_ios_engine_ipa(ipa_path: str, path: Path | None = None) -> None:
+    """Update only ios_engine_ipa in the persisted config without saving transient CLI overrides."""
+    persisted = load_config(path)
+    persisted.ios_engine_ipa = ipa_path
+    save_config(persisted, path)
 
 
 def inspect_media_pak(pak_path: Path) -> dict[str, Any]:
@@ -347,14 +361,22 @@ def shared_lossless_media_pak_path(repo_root: Path) -> Path:
 
 
 def compute_lossless_media_fingerprint(repo_root: Path) -> str:
-    """Compute content SHA-256 fingerprint across work/all/media.pak and work/all/SystemFile/*."""
-    src_pak = repo_root / "work/all/media.pak"
+    """Compute content SHA-256 fingerprint across pack_media.py, work/all/media.pak, and work/all/SystemFile/*."""
     digest = hashlib.sha256()
+    packer_script = repo_root / "tools/pack_media.py"
+    if not packer_script.is_file():
+        packer_script = TOOLS_DIR / "pack_media.py"
+    if packer_script.is_file():
+        digest.update(b"pack_media.py\0")
+        digest.update(sha256_file(packer_script).encode("ascii"))
+    else:
+        digest.update(b"pack_media.py\0missing")
+    src_pak = repo_root / "work/all/media.pak"
     if src_pak.is_file():
-        digest.update(b"media.pak\0")
+        digest.update(b"\0media.pak\0")
         digest.update(sha256_file(src_pak).encode("ascii"))
     else:
-        digest.update(b"media.pak\0missing")
+        digest.update(b"\0media.pak\0missing")
     sys_dir = repo_root / "work/all/SystemFile"
     if sys_dir.is_dir():
         for p in sorted(sys_dir.rglob("*")):
@@ -647,12 +669,12 @@ def validate_target_readiness(
             blockers.append("未检测到 JDK (java/keytool)")
         if not env_info["android_sdk"]:
             blockers.append("未检测到 Android SDK (platform-tools & build-tools)")
-        if cfg.android_mode == "release" and (not cfg.android_keystore or not Path(cfg.android_keystore).is_file()):
+        if cfg.android_mode == "release" and (not cfg.android_keystore or not Path(_normalize_native_path(cfg.android_keystore)).is_file()):
             blockers.append("Android Release 模式需要有效的 --keystore 文件路径")
         if cfg.android_mode == "release" and not (cfg.android_ks_pass or os.environ.get("LWSMF_ANDROID_KS_PASS", "")):
             blockers.append("Android Release 模式需要 Keystore 密码（设置 LWSMF_ANDROID_KS_PASS 或交互输入）")
     elif target == "ios":
-        ipa_path = Path(cfg.ios_engine_ipa) if cfg.ios_engine_ipa else None
+        ipa_path = Path(_normalize_native_path(cfg.ios_engine_ipa)) if cfg.ios_engine_ipa else None
         if ipa_path is None or not ipa_path.is_file():
             blockers.append("未提供 macOS CI 生成的 iOS 无签名引擎壳 .ipa 文件（可用 --ios-ci-fetch / --ios-ci-trigger 自动获取）")
         if not env_info.get("ios_icon_path") and not cfg.allow_placeholder_icons:
@@ -831,8 +853,11 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
     else:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        except (ProcessLookupError, PermissionError):
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
     try:
         proc.wait(timeout=3.0)
     except subprocess.TimeoutExpired:
@@ -956,7 +981,7 @@ def run_streaming_command(
         if os.name != "nt" and proc.poll() is None:
             try:
                 os.killpg(proc.pid, signal.SIGINT)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
         try:
             proc.wait(timeout=5.0)
@@ -1131,6 +1156,9 @@ def acquire_ios_ipa_via_ci(
     env.setdefault("PYTHONUTF8", "1")
     t0 = time.monotonic()
     ipa_path: Path | None = None
+    popen_kwargs: dict[str, Any] = {}
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
     proc = subprocess.Popen(
         cmd,
         cwd=str(repo_root),
@@ -1140,6 +1168,7 @@ def acquire_ios_ipa_via_ci(
         text=True,
         encoding="utf-8",
         errors="replace",
+        **popen_kwargs,
     )
     assert proc.stdout is not None
     try:
@@ -1151,11 +1180,19 @@ def acquire_ios_ipa_via_ci(
                 ipa_path = Path(m.group(1).strip())
         rc = proc.wait()
     except KeyboardInterrupt:
+        if os.name != "nt" and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGINT)
+            except (ProcessLookupError, PermissionError):
+                pass
         try:
             proc.wait(timeout=5.0)
         except subprocess.TimeoutExpired:
             _kill_process_tree(proc)
         return None
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
     elapsed = time.monotonic() - t0
     if rc == 0 and ipa_path is not None and ipa_path.is_file():
         ui.print(
@@ -1202,6 +1239,9 @@ def acquire_custom_templates_via_ci(
     env = os.environ.copy()
     env.setdefault("PYTHONUTF8", "1")
     downloaded: dict[str, Path] = {}
+    popen_kwargs: dict[str, Any] = {}
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
     proc = subprocess.Popen(
         cmd,
         cwd=str(repo_root),
@@ -1211,6 +1251,7 @@ def acquire_custom_templates_via_ci(
         text=True,
         encoding="utf-8",
         errors="replace",
+        **popen_kwargs,
     )
     assert proc.stdout is not None
     try:
@@ -1222,11 +1263,19 @@ def acquire_custom_templates_via_ci(
                 downloaded[m.group(1)] = Path(m.group(2).strip())
         rc = proc.wait()
     except KeyboardInterrupt:
+        if os.name != "nt" and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGINT)
+            except (ProcessLookupError, PermissionError):
+                pass
         try:
             proc.wait(timeout=5.0)
         except subprocess.TimeoutExpired:
             _kill_process_tree(proc)
         return {}
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
     if rc == 0 and downloaded:
         ui.print(
             f"[bold green]✓ 已更新 {len(downloaded)} 个定制模板 -> work/out/templates/[/bold green]"
@@ -1273,20 +1322,20 @@ def resolve_ios_engine_ipa_interactive(
             got = acquire_ios_ipa_via_ci(repo_root, cfg, ui, mode="fetch")
             if got:
                 cfg.ios_engine_ipa = str(got)
-                save_config(cfg)
+                _persist_ios_engine_ipa(str(got))
                 return str(got)
         elif pick == "2":
             ref = prompt_text("触发分支或 Tag", default_branch)
             got = acquire_ios_ipa_via_ci(repo_root, cfg, ui, mode="trigger", ref=ref)
             if got:
                 cfg.ios_engine_ipa = str(got)
-                save_config(cfg)
+                _persist_ios_engine_ipa(str(got))
                 return str(got)
         elif pick == "3":
             entered = _prompt_ios_ipa_candidate(discovered, existing, ui)
-            if entered and Path(entered).is_file():
+            if entered and Path(_normalize_native_path(entered)).is_file():
                 cfg.ios_engine_ipa = entered
-                save_config(cfg)
+                _persist_ios_engine_ipa(entered)
                 return entered
             ui.print(f"[yellow]文件不存在: {entered}[/yellow]" if HAS_RICH else f"File not found: {entered}")
         elif pick == "4":
@@ -1335,7 +1384,9 @@ def execute_targets(
                 ui.print("已取消本次构建。")
                 return 1
 
-    ios_missing = "ios" in targets and (not run_cfg.ios_engine_ipa or not Path(run_cfg.ios_engine_ipa).is_file())
+    ios_missing = "ios" in targets and (
+        not run_cfg.ios_engine_ipa or not Path(_normalize_native_path(run_cfg.ios_engine_ipa)).is_file()
+    )
     if "ios" in targets and not auto_yes and (ios_missing or prompt_ios_source):
         selected_ipa = resolve_ios_engine_ipa_interactive(
             run_cfg,
@@ -1347,7 +1398,7 @@ def execute_targets(
         if selected_ipa:
             run_cfg.ios_engine_ipa = selected_ipa
             cfg.ios_engine_ipa = selected_ipa
-            save_config(cfg)
+            _persist_ios_engine_ipa(selected_ipa)
             env_info = collect_environment(repo_root, version=cfg.version)
         elif len(targets) > 1:
             ui.print("[yellow]已跳过 iOS，继续其余平台。[/yellow]" if HAS_RICH else "Skipping iOS.")
@@ -2052,11 +2103,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.fetch_templates and args.trigger_templates:
         print("ERROR: --fetch-templates and --trigger-templates are mutually exclusive", file=sys.stderr)
         return 2
+    if args.version and not is_valid_version(args.version):
+        print(
+            f"ERROR: 无效版本号 {args.version!r}：仅允许数字与点分段（可选 -suffix，如 0.1.0 / 0.1.0-rc1），禁止路径字符",
+            file=sys.stderr,
+        )
+        return 2
     cfg_errors = validate_config(cfg)
     if cfg_errors:
+        if args.build or args.plan:
+            for err in cfg_errors:
+                print(f"ERROR: {err}", file=sys.stderr)
+            return 2
         for err in cfg_errors:
-            print(f"ERROR: {err}", file=sys.stderr)
-        return 2
+            print(f"WARN: {err}", file=sys.stderr)
 
     if args.fetch_templates or args.trigger_templates:
         mode = "trigger" if args.trigger_templates else "fetch"
@@ -2088,7 +2148,7 @@ def main(argv: list[str] | None = None) -> int:
         if not got_ipa:
             return 1
         cfg.ios_engine_ipa = str(got_ipa)
-        save_config(cfg)
+        _persist_ios_engine_ipa(str(got_ipa))
         if not args.build and not args.plan and not args.verify:
             return 0
 

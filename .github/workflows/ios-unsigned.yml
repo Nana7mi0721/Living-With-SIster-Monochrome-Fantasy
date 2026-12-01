@@ -77,13 +77,44 @@ jobs:
         with:
           path: dist/templates/ios
           key: custom-tpl-${{ env.GODOT_RELEASE }}-ios-arm64-${{ hashFiles('tools/templates/build_custom_template.py', 'tools/templates/custom_2d_mono.py') }}
-          restore-keys: |
-            custom-tpl-${{ env.GODOT_RELEASE }}-ios-arm64-
 
-      - name: Log custom iOS template cache status
+      - name: Log and verify custom iOS template cache
         if: ${{ inputs.use_custom_template != false }}
         run: |
+          set -euo pipefail
           echo "custom-ios-tpl cache-hit=${{ steps.custom-ios-tpl.outputs.cache-hit }} cache-matched-key=${{ steps.custom-ios-tpl.outputs.cache-matched-key }}"
+          if [ -f dist/templates/ios/ios.zip ]; then
+            "$PYTHON_BIN" - <<'PY'
+          import zipfile
+          from pathlib import Path
+
+          template = Path("dist/templates/ios/ios.zip")
+          main_lib = "libgodot.ios.release.xcframework/ios-arm64/libgodot.a"
+          camera_lib = "libgodot_camera.ios.release.xcframework/ios-arm64/libgodot_camera.a"
+          invalid_reason = ""
+          try:
+              with zipfile.ZipFile(template) as zf:
+                  names = set(zf.namelist())
+                  if main_lib not in names or camera_lib not in names:
+                      invalid_reason = f"missing iOS template archives: {main_lib} / {camera_lib}"
+                  else:
+                      main_bytes = zf.getinfo(main_lib).file_size
+                      camera_bytes = zf.getinfo(camera_lib).file_size
+                      if camera_bytes >= main_bytes or zf.read(main_lib) == zf.read(camera_lib):
+                          invalid_reason = "iOS engine archive was injected into the camera slot"
+          except (OSError, zipfile.BadZipFile) as exc:
+              invalid_reason = f"corrupt archive: {exc}"
+
+          if invalid_reason:
+              print(f"::warning::Discarding invalid cached {template} ({invalid_reason}); falling back to official template.")
+              template.unlink(missing_ok=True)
+          else:
+              print(
+                  f"IOS_TEMPLATE_VERIFY_OK template={template} bytes={template.stat().st_size} "
+                  f"engine={main_bytes} camera={camera_bytes}"
+              )
+          PY
+          fi
 
       - name: Build engine-only unsigned IPA
         env:

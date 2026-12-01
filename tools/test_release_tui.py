@@ -46,23 +46,44 @@ class ToolchainEnvTest(unittest.TestCase):
                 self.assertEqual(parsed["GODOT"], "/c/Tools/Godot.exe")
 
     def test_find_bash_bin_excludes_wsl_system32(self) -> None:
-        with mock.patch.object(toolchain_env.os, "name", "nt"):
-            with (
-                mock.patch.dict(os.environ, {"BASH_BIN": ""}, clear=False),
-                mock.patch.object(toolchain_env.Path, "is_file", return_value=False),
-                mock.patch.object(toolchain_env.shutil, "which", return_value=r"C:\Windows\System32\bash.exe"),
-            ):
-                self.assertIsNone(toolchain_env.find_bash_bin())
+        with tempfile.TemporaryDirectory() as tmp:
+            msys_bash = Path(tmp) / "usr/bin/bash.exe"
+            msys_bash.parent.mkdir(parents=True)
+            msys_bash.write_bytes(b"stub")
+            msys_bash_str = str(msys_bash)
 
-            with tempfile.TemporaryDirectory() as tmp:
-                msys_bash = Path(tmp) / "usr/bin/bash.exe"
-                msys_bash.parent.mkdir(parents=True)
-                msys_bash.write_bytes(b"stub")
+            checked_paths: list[str] = []
+
+            def record_missing(path: str) -> bool:
+                checked_paths.append(path)
+                return False
+
+            with mock.patch.object(toolchain_env.os, "name", "nt"):
                 with (
-                    mock.patch.dict(os.environ, {"BASH_BIN": str(msys_bash)}, clear=False),
+                    mock.patch.dict(
+                        os.environ,
+                        {
+                            "BASH_BIN": "",
+                            "PROGRAMFILES": "",
+                            "PROGRAMFILES(X86)": "",
+                            "LOCALAPPDATA": "",
+                            "USERPROFILE": "",
+                            "MSYS2_ROOT": "",
+                        },
+                        clear=False,
+                    ),
+                    mock.patch.object(toolchain_env.os.path, "isfile", side_effect=record_missing),
                     mock.patch.object(toolchain_env.shutil, "which", return_value=r"C:\Windows\System32\bash.exe"),
                 ):
-                    self.assertEqual(toolchain_env.find_bash_bin(), str(msys_bash))
+                    self.assertIsNone(toolchain_env.find_bash_bin())
+                # Empty env vars must not produce relative candidate paths in CWD.
+                self.assertTrue(all(p.startswith("C:\\") for p in checked_paths), checked_paths)
+
+                with (
+                    mock.patch.dict(os.environ, {"BASH_BIN": msys_bash_str}, clear=False),
+                    mock.patch.object(toolchain_env.shutil, "which", return_value=r"C:\Windows\System32\bash.exe"),
+                ):
+                    self.assertEqual(toolchain_env.find_bash_bin(), msys_bash_str)
 
     def test_per_platform_publish_checks_and_custom_templates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -70,6 +91,15 @@ class ToolchainEnvTest(unittest.TestCase):
             pub = root / "work/all/_publish"
             pub.mkdir(parents=True)
             (pub / "icon_mobile.jpg").write_bytes(b"jpg")
+
+            # Empty LWSMF_PUBLISH_DIR falls back to repo_root/work/all/_publish.
+            with mock.patch.dict(os.environ, {"LWSMF_PUBLISH_DIR": "   "}, clear=False):
+                pub_dir, present_empty, _ = toolchain_env.inspect_publish_dir(root, "android")
+                pub_dir_t, present_t, _ = toolchain_env.inspect_publish_for_targets(root, ["ios"])
+                self.assertEqual(pub_dir, pub)
+                self.assertEqual(pub_dir_t, pub)
+                self.assertEqual(present_empty, ["icon_mobile.jpg"])
+                self.assertEqual(present_t, ["icon_mobile.jpg"])
 
             with mock.patch.dict(os.environ, {"LWSMF_PUBLISH_DIR": str(pub)}, clear=False):
                 _, present_and, miss_and = toolchain_env.inspect_publish_dir(root, "android")
@@ -81,6 +111,13 @@ class ToolchainEnvTest(unittest.TestCase):
                 self.assertEqual(miss_ios, [])
                 self.assertEqual(present_win, [])
                 self.assertEqual(len(miss_win), 5)
+
+            if os.name == "nt":
+                msys_pub = toolchain_env.to_bash_path(pub)
+                with mock.patch.dict(os.environ, {"LWSMF_PUBLISH_DIR": msys_pub}, clear=False):
+                    resolved_pub, present_msys, _ = toolchain_env.inspect_publish_dir(root, "android")
+                    self.assertEqual(resolved_pub.resolve(), pub.resolve())
+                    self.assertEqual(present_msys, ["icon_mobile.jpg"])
 
             for rel in (
                 "work/out/templates/windows/windows_release_x86_64.exe",
@@ -116,6 +153,12 @@ class ReleasePackagerBatTest(unittest.TestCase):
             'if not "!RC!"=="0" pause',
         ):
             self.assertIn(needle, text)
+        self.assertLess(
+            text.index('pushd "%ROOT%"'),
+            text.index("EnableExtensions EnableDelayedExpansion"),
+        )
+        self.assertIn('"!CAND_PY!" "tools\\release_tui.py" %*', text)
+        self.assertIn('if /i "!CAND_EXT!"==".bat" goto :try_python_bin_batch', text)
 
     @unittest.skipUnless(os.name == "nt", "batch execution test requires Windows cmd.exe")
     def test_release_packager_bat_python_probe_and_exit_code(self) -> None:
@@ -207,6 +250,15 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                     pak3 = release_tui.ensure_shared_lossless_media_pak(root, ui)
                 self.assertEqual(pak3, pak1)
                 self.assertEqual(run_mock2.call_count, 1)
+
+                # Changing tools/pack_media.py invalidates the shared lossless fingerprint.
+                (root / "tools").mkdir(exist_ok=True)
+                packer = root / "tools/pack_media.py"
+                packer.write_text("# v1\n", encoding="utf-8")
+                fp1 = release_tui.compute_lossless_media_fingerprint(root)
+                packer.write_text("# v2\n", encoding="utf-8")
+                fp2 = release_tui.compute_lossless_media_fingerprint(root)
+                self.assertNotEqual(fp1, fp2)
 
     def test_execute_targets_ios_publish_prompt_keep_going_and_sha256sums(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -386,14 +438,18 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             cfg = release_tui.ReleaseConfig(version="0.5.0", use_custom_templates=False)
 
             seen_cmds: list[list[str]] = []
+            seen_kwargs: list[dict[str, object]] = []
+            seen_streams: list[io.StringIO] = []
 
             class FakePopen:
-                def __init__(self, cmd: list[str], **_kw: object) -> None:
+                def __init__(self, cmd: list[str], **kw: object) -> None:
                     seen_cmds.append(cmd)
+                    seen_kwargs.append(dict(kw))
                     ipa = root / "work/out/ios_ci/0.5.0/LWSMF-0.5.0-ios-arm64.ipa"
                     ipa.parent.mkdir(parents=True, exist_ok=True)
                     ipa.write_bytes(b"ipa")
                     self.stdout = io.StringIO(f"IOS_CI_IPA_OK path={ipa} run_id=123\n")
+                    seen_streams.append(self.stdout)
 
                 def wait(self, timeout: float | None = None) -> int:
                     return 0
@@ -405,6 +461,22 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                 got = release_tui.acquire_ios_ipa_via_ci(root, cfg, ui, mode="trigger")
             self.assertIsNotNone(got)
             self.assertIn("--official-template", seen_cmds[0])
+            self.assertTrue(seen_streams[0].closed)
+            if os.name != "nt":
+                self.assertTrue(seen_kwargs[0].get("start_new_session"))
+
+            # Verify POSIX start_new_session=True and PermissionError fallback in _kill_process_tree.
+            fake_proc = mock.Mock()
+            fake_proc.pid = 4242
+            fake_proc.poll.return_value = None
+            fake_proc.wait.return_value = 0
+            with (
+                mock.patch.object(release_tui.os, "name", "posix"),
+                mock.patch.object(release_tui.os, "killpg", create=True, side_effect=PermissionError("denied")),
+                mock.patch.object(release_tui.signal, "SIGKILL", create=True, new=9),
+            ):
+                release_tui._kill_process_tree(fake_proc)
+            fake_proc.kill.assert_called_once()
 
             # Integrity repair supports pwsh and retries with -GrantCurrentUser.
             if os.name == "nt":
@@ -417,6 +489,74 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                 self.assertEqual(rc_rep, 0)
                 self.assertEqual(run_ps.call_count, 2)
                 self.assertIn("-GrantCurrentUser", run_ps.call_args_list[1].args[0])
+
+    def test_validate_config_msys_nonblocking_check_and_ios_ci_fetch_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "release_tui_config.json"
+
+            # validate_config normalizes MSYS drive paths through msys_to_native_path.
+            existing_pak = root / "prebuilt.pak"
+            existing_pak.write_bytes(b"WOLFMPK1")
+            msys_pak = toolchain_env.to_bash_path(existing_pak) if os.name == "nt" else str(existing_pak)
+            self.assertEqual(
+                release_tui.validate_config(release_tui.ReleaseConfig(version="0.2.0", media_pak=msys_pak)),
+                [],
+            )
+
+            # Saved config with stale path warns on --check (non-blocking) but hard-blocks --plan/--build.
+            stale_cfg = release_tui.ReleaseConfig(
+                version="0.2.0",
+                brotli=True,
+                use_custom_templates=True,
+                win_template=str(root / "deleted_template.exe"),
+            )
+            release_tui.save_config(stale_cfg, cfg_path)
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(release_tui, "CONFIG_PATH", cfg_path),
+                mock.patch.object(release_tui, "collect_environment", return_value={"git": {"branch": "m", "commit": "1", "dirty": 0}}),
+                mock.patch.object(release_tui.UI, "render_dashboard") as render_mock,
+                mock.patch.object(sys, "stderr", stderr_buf),
+            ):
+                rc_check = release_tui.main(["--check"])
+            self.assertEqual(rc_check, 0)
+            self.assertIn("WARN:", stderr_buf.getvalue())
+            render_mock.assert_called_once()
+
+            stderr_plan = io.StringIO()
+            with (
+                mock.patch.object(release_tui, "CONFIG_PATH", cfg_path),
+                mock.patch.object(sys, "stderr", stderr_plan),
+            ):
+                rc_plan = release_tui.main(["--plan"])
+            self.assertEqual(rc_plan, 2)
+            self.assertIn("ERROR:", stderr_plan.getvalue())
+
+            # --ios-ci-fetch persists only ios_engine_ipa without writing transient CLI overrides.
+            base_cfg = release_tui.ReleaseConfig(
+                version="0.2.0",
+                brotli=True,
+                win_installer=True,
+                use_custom_templates=True,
+            )
+            release_tui.save_config(base_cfg, cfg_path)
+            fetched_ipa = root / "fetched.ipa"
+            fetched_ipa.write_bytes(b"ipa")
+            with (
+                mock.patch.object(release_tui, "CONFIG_PATH", cfg_path),
+                mock.patch.object(release_tui, "acquire_ios_ipa_via_ci", return_value=fetched_ipa),
+            ):
+                rc_fetch = release_tui.main(
+                    ["--ios-ci-fetch", "--version", "9.9.9", "--no-brotli", "--no-installer", "--official-templates"]
+                )
+            self.assertEqual(rc_fetch, 0)
+            reloaded = release_tui.load_config(cfg_path)
+            self.assertEqual(reloaded.ios_engine_ipa, str(fetched_ipa))
+            self.assertEqual(reloaded.version, "0.2.0")
+            self.assertTrue(reloaded.brotli)
+            self.assertTrue(reloaded.win_installer)
+            self.assertTrue(reloaded.use_custom_templates)
 
 
 if __name__ == "__main__":

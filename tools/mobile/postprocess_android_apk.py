@@ -76,7 +76,7 @@ def find_java(java: str | None = None) -> str:
     raise AssertionError("unreachable")
 
 
-def _run(command: list[str], label: str) -> None:
+def _run(command: list[str], label: str, *, env: dict[str, str] | None = None) -> None:
     try:
         proc = subprocess.run(
             command,
@@ -84,6 +84,7 @@ def _run(command: list[str], label: str) -> None:
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=env,
             check=False,
         )
     except OSError as exc:
@@ -182,6 +183,9 @@ def postprocess(
         )
 
         print("== signing APK (v2/v3) ==")
+        sign_env = os.environ.copy()
+        sign_env["LWSMF_KS_PASS"] = ks_pass
+        sign_env["LWSMF_KEY_PASS"] = password
         _run(
             [
                 java,
@@ -192,8 +196,8 @@ def postprocess(
                 str(keystore),
                 "--ks-key-alias",
                 ks_user,
-                f"--ks-pass=pass:{ks_pass}",
-                f"--key-pass=pass:{password}",
+                "--ks-pass=env:LWSMF_KS_PASS",
+                "--key-pass=env:LWSMF_KEY_PASS",
                 "--v1-signing-enabled",
                 "false",
                 "--v2-signing-enabled",
@@ -207,6 +211,7 @@ def postprocess(
                 str(aligned),
             ],
             "apksigner sign",
+            env=sign_env,
         )
         _run(
             [java, "-jar", str(apksigner_jar), "verify", "--verbose", "--print-certs", str(signed)],

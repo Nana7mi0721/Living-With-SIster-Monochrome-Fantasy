@@ -408,7 +408,7 @@ fi
 if [ -n "$FOUND_FONT" ]; then
   cp -a "$FOUND_FONT" "$STAGE/work/all/Lolita.ttf"
 else
-  PAK_WIN="$(to_win_path "$ROOT/work/all/media.pak")"
+  PAK_WIN="$(to_win_path "${MEDIA_PAK_OPT:-$ROOT/work/all/media.pak}")"
   TOOLS_WIN="$(to_win_path "$ROOT/tools")"
   HAS_PAK_FONT="$("$PYTHON_BIN" - "$PAK_WIN" "$TOOLS_WIN" <<'PY'
 import sys

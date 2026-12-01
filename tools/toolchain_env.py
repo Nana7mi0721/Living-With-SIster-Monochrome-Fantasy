@@ -99,29 +99,33 @@ def find_bash_bin() -> str | None:
     env_bash = os.environ.get("BASH_BIN", "").strip()
     if env_bash:
         native = msys_to_native_path(env_bash)
-        cand = Path(native)
-        if cand.is_file() and not _is_wsl_bash_shim(str(cand)):
-            return str(cand)
+        if os.path.isfile(native) and not _is_wsl_bash_shim(native):
+            return native
 
     if os.name == "nt":
-        candidates: list[Path] = [
-            Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")) / "Git/bin/bash.exe",
-            Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")) / "Git/bin/bash.exe",
-            Path(os.environ.get("LOCALAPPDATA", "")) / "Programs/Git/bin/bash.exe",
-        ]
+        candidates: list[str] = []
+        prog_files = os.environ.get("PROGRAMFILES", r"C:\Program Files").strip()
+        if prog_files:
+            candidates.append(os.path.join(prog_files, "Git", "bin", "bash.exe"))
+        prog_files_x86 = os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)").strip()
+        if prog_files_x86:
+            candidates.append(os.path.join(prog_files_x86, "Git", "bin", "bash.exe"))
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            candidates.append(os.path.join(local_app, "Programs", "Git", "bin", "bash.exe"))
         user_profile = os.environ.get("USERPROFILE", "").strip()
         if user_profile:
-            candidates.append(Path(user_profile) / "scoop/apps/git/current/bin/bash.exe")
+            candidates.append(os.path.join(user_profile, "scoop", "apps", "git", "current", "bin", "bash.exe"))
         msys_root = os.environ.get("MSYS2_ROOT", "").strip()
         if msys_root:
-            candidates.append(Path(msys_root) / "usr/bin/bash.exe")
+            candidates.append(os.path.join(msys_root, "usr", "bin", "bash.exe"))
         candidates.extend([
-            Path(r"C:\msys64\usr\bin\bash.exe"),
-            Path(r"C:\msys32\usr\bin\bash.exe"),
+            r"C:\msys64\usr\bin\bash.exe",
+            r"C:\msys32\usr\bin\bash.exe",
         ])
         for cand in candidates:
-            if cand.is_file() and not _is_wsl_bash_shim(str(cand)):
-                return str(cand)
+            if os.path.isfile(cand) and not _is_wsl_bash_shim(cand):
+                return cand
         found = shutil.which("bash")
         if found and not _is_wsl_bash_shim(found):
             return found
@@ -384,6 +388,13 @@ def required_publish_files_for_targets(targets: list[str] | tuple[str, ...]) -> 
     return tuple(ordered)
 
 
+def _resolve_publish_dir(repo_root: Path) -> Path:
+    env_dir = os.environ.get("LWSMF_PUBLISH_DIR", "").strip()
+    if env_dir:
+        return Path(msys_to_native_path(env_dir))
+    return repo_root / "work/all/_publish"
+
+
 def inspect_publish_dir(
     repo_root: Path = REPO_ROOT,
     platform_name: str = "all",
@@ -391,7 +402,7 @@ def inspect_publish_dir(
     """Return (publish_dir, present_files, missing_files) for the given platform scope."""
     if platform_name not in PLATFORM_PUBLISH_FILES:
         raise ValueError(f"unsupported publish platform: {platform_name}")
-    publish_dir = Path(os.environ.get("LWSMF_PUBLISH_DIR", str(repo_root / "work/all/_publish")))
+    publish_dir = _resolve_publish_dir(repo_root)
     required = PLATFORM_PUBLISH_FILES[platform_name]
     present = [name for name in required if (publish_dir / name).is_file()]
     missing = [name for name in required if not (publish_dir / name).is_file()]
@@ -403,7 +414,7 @@ def inspect_publish_for_targets(
     targets: list[str] | tuple[str, ...],
 ) -> tuple[Path, list[str], list[str]]:
     """Return (publish_dir, present_files, missing_files) across all requested targets."""
-    publish_dir = Path(os.environ.get("LWSMF_PUBLISH_DIR", str(repo_root / "work/all/_publish")))
+    publish_dir = _resolve_publish_dir(repo_root)
     required = required_publish_files_for_targets(targets)
     present = [name for name in required if (publish_dir / name).is_file()]
     missing = [name for name in required if not (publish_dir / name).is_file()]
