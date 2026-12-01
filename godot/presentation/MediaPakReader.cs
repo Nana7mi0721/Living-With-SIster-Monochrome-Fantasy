@@ -35,9 +35,6 @@ public partial class MediaPakReader : RefCounted
     private const ulong MaxEntryBytes = 256UL * 1024 * 1024;
     private const ulong Golden = 0x9E3779B97F4A7C15UL;
 
-    private static readonly object LargePoolGate = new();
-    private static readonly byte[]?[] LargePoolSlots = new byte[LargePoolMaxSlots][];
-
     private static readonly byte[] Magic = "WOLFMPK1"u8.ToArray();
     private static readonly byte[] Seed =
     {
@@ -156,7 +153,10 @@ public partial class MediaPakReader : RefCounted
     }
 
     private readonly object _gate = new();
+    private readonly object _largePoolGate = new();
+    private readonly byte[]?[] _largeBufferPool = new byte[LargePoolMaxSlots][];
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.OrdinalIgnoreCase);
+    private Godot.Collections.Dictionary? _emptyWavOptions;
     private IPakReaderStream? _file;
     private string _packPath = "";
     private string _lastError = "";
@@ -187,6 +187,11 @@ public partial class MediaPakReader : RefCounted
         if (disposing)
         {
             Close();
+            lock (_gate)
+            {
+                _emptyWavOptions?.Dispose();
+                _emptyWavOptions = null;
+            }
         }
         else
         {
@@ -314,6 +319,12 @@ public partial class MediaPakReader : RefCounted
         {
             CloseLocked();
         }
+    }
+
+    /// <summary>Releases retained large scratch buffers to lower peak managed memory.</summary>
+    public void TrimBufferPool()
+    {
+        ClearLargeBufferPool();
     }
 
     private static bool IsVirtualGodotPath(string path) =>
@@ -482,7 +493,7 @@ public partial class MediaPakReader : RefCounted
             {
                 "ogg" => AudioStreamOggVorbis.LoadFromBuffer(span),
                 "mp3" => AudioStreamMP3.LoadFromBuffer(span),
-                "wav" => AudioStreamWav.LoadFromBuffer(span, null!),
+                "wav" => AudioStreamWav.LoadFromBuffer(span, GetEmptyWavOptions()),
                 _ => null
             };
             if (stream == null)
@@ -578,20 +589,28 @@ public partial class MediaPakReader : RefCounted
         return entry.Size <= MaxEntryBytes && entry.Offset <= len && entry.Size <= len - entry.Offset;
     }
 
-    private static byte[] RentBuffer(int size)
+    private Godot.Collections.Dictionary GetEmptyWavOptions()
+    {
+        lock (_gate)
+        {
+            return _emptyWavOptions ??= new Godot.Collections.Dictionary();
+        }
+    }
+
+    private byte[] RentBuffer(int size)
     {
         if (size <= SharedPoolMaxBytes)
             return ArrayPool<byte>.Shared.Rent(size);
 
         if (size <= LargePoolMaxBytes)
         {
-            lock (LargePoolGate)
+            lock (_largePoolGate)
             {
                 int bestIndex = -1;
                 int bestLen = int.MaxValue;
-                for (int i = 0; i < LargePoolSlots.Length; i++)
+                for (int i = 0; i < _largeBufferPool.Length; i++)
                 {
-                    byte[]? candidate = LargePoolSlots[i];
+                    byte[]? candidate = _largeBufferPool[i];
                     if (candidate != null && candidate.Length >= size && candidate.Length < bestLen)
                     {
                         bestIndex = i;
@@ -600,8 +619,8 @@ public partial class MediaPakReader : RefCounted
                 }
                 if (bestIndex >= 0)
                 {
-                    byte[] reused = LargePoolSlots[bestIndex]!;
-                    LargePoolSlots[bestIndex] = null;
+                    byte[] reused = _largeBufferPool[bestIndex]!;
+                    _largeBufferPool[bestIndex] = null;
                     return reused;
                 }
             }
@@ -609,7 +628,7 @@ public partial class MediaPakReader : RefCounted
         return new byte[size];
     }
 
-    private static void ReturnBuffer(byte[]? buf)
+    private void ReturnBuffer(byte[]? buf)
     {
         if (buf == null || buf.Length == 0)
             return;
@@ -620,14 +639,14 @@ public partial class MediaPakReader : RefCounted
         }
         if (buf.Length <= LargePoolMaxBytes)
         {
-            lock (LargePoolGate)
+            lock (_largePoolGate)
             {
                 int emptyIndex = -1;
                 int smallestIndex = -1;
                 int smallestLen = int.MaxValue;
-                for (int i = 0; i < LargePoolSlots.Length; i++)
+                for (int i = 0; i < _largeBufferPool.Length; i++)
                 {
-                    byte[]? slot = LargePoolSlots[i];
+                    byte[]? slot = _largeBufferPool[i];
                     if (slot == null)
                     {
                         emptyIndex = i;
@@ -641,21 +660,21 @@ public partial class MediaPakReader : RefCounted
                 }
                 if (emptyIndex >= 0)
                 {
-                    LargePoolSlots[emptyIndex] = buf;
+                    _largeBufferPool[emptyIndex] = buf;
                 }
                 else if (smallestIndex >= 0 && buf.Length > smallestLen)
                 {
-                    LargePoolSlots[smallestIndex] = buf;
+                    _largeBufferPool[smallestIndex] = buf;
                 }
             }
         }
     }
 
-    private static void ClearLargeBufferPool()
+    private void ClearLargeBufferPool()
     {
-        lock (LargePoolGate)
+        lock (_largePoolGate)
         {
-            Array.Clear(LargePoolSlots, 0, LargePoolSlots.Length);
+            Array.Clear(_largeBufferPool, 0, _largeBufferPool.Length);
         }
     }
 

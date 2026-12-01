@@ -52,6 +52,7 @@ public partial class GameSessionController : Node
     public bool BattleSawDispatch => _session?.BattleWiring.SawDispatch ?? false;
     public bool BattleSawCaller => _session?.BattleWiring.SawCaller ?? false;
     public bool HasEvent(int eventId) => _session?.HasEvent(eventId) ?? false;
+    public bool HasCommonEvent(int eventId) => _session?.HasCommonEvent(eventId) ?? false;
 
     public string DescribeEvent(int eventId) => _session?.DescribeEvent(eventId) ?? "missing";
     public string DescribeInstances() => _session?.DescribeInstances() ?? "";
@@ -67,7 +68,7 @@ public partial class GameSessionController : Node
     /// <summary>
     /// Packed end-of-frame session query:
     /// [0]=Frames, [1]=PhaseCode (0=boot, 1=title, 2=newgame, 3=bedroom, 4=failed),
-    /// [2]=HasEvent(131), [3]=BasicAllDeny.
+    /// [2]=HasCommonEvent(131), [3]=BasicAllDeny.
     /// </summary>
     public int[] EndFrameSessionPacked()
     {
@@ -81,7 +82,7 @@ public partial class GameSessionController : Node
             "failed" => 4,
             _ => -1,
         };
-        _endFrameSessionPacked[2] = (_session != null && _session.HasEvent(131)) ? 1 : 0;
+        _endFrameSessionPacked[2] = (_session != null && _session.HasCommonEvent(131)) ? 1 : 0;
         _endFrameSessionPacked[3] = unchecked((int)(_session?.BasicAllDeny ?? 0u));
         return _endFrameSessionPacked;
     }
@@ -278,7 +279,7 @@ public partial class GameSessionController : Node
         {
             LastError = ex.Message;
             WriteCrashLog(ex.ToString());
-            return "{\"ok\":false,\"error\":\"" + ex.Message.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"}";
+            return "{\"ok\":false,\"error\":\"" + JsonEncodedText.Encode(ex.Message ?? "").Value + "\"}";
         }
     }
 

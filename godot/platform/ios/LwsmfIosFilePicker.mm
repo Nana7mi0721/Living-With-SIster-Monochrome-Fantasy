@@ -26,6 +26,7 @@ static id LwsmfPickerLock() {
 
 static BOOL sActive = NO;
 static BOOL sPresentationFinished = NO;
+static BOOL sImportCopyInFlight = NO;
 static BOOL sDismissCheckPending = NO;
 static int sConsecutiveDetachedTicks = 0;
 static BOOL sResultReady = NO;
@@ -161,6 +162,7 @@ static BOOL LwsmfFinishGenerationWithImportDir(uint64_t generation, int status, 
         }
         sActive = NO;
         sPresentationFinished = NO;
+        sImportCopyInFlight = NO;
         sDismissCheckPending = NO;
         sConsecutiveDetachedTicks = 0;
         sActiveDelegate = nil;
@@ -185,7 +187,7 @@ static void LwsmfSchedulePresentWatchdog(uint64_t gen, UIDocumentPickerViewContr
             @autoreleasepool {
                 BOOL shouldFail = NO;
                 @synchronized(LwsmfPickerLock()) {
-                    if (sActive && sGeneration == gen && !sPresentationFinished) {
+                    if (sActive && sGeneration == gen && !sPresentationFinished && !sImportCopyInFlight && sActivePicker == picker) {
                         if (!picker.isBeingPresented && picker.presentingViewController == nil) {
                             shouldFail = YES;
                         }
@@ -198,81 +200,77 @@ static void LwsmfSchedulePresentWatchdog(uint64_t gen, UIDocumentPickerViewContr
         });
 }
 
+// Caller holds any required security-scoped access for pickedUrl.
 static BOOL LwsmfValidateImportUrl(NSURL *pickedUrl, NSString **outName) {
     if (pickedUrl == nil || !pickedUrl.isFileURL) {
         return NO;
     }
-    BOOL scoped = [pickedUrl startAccessingSecurityScopedResource];
-    @try {
-        NSNumber *isDirNum = nil;
-        if ([pickedUrl getResourceValue:&isDirNum forKey:NSURLIsDirectoryKey error:nil] && [isDirNum boolValue]) {
-            return NO;
-        }
-        NSFileManager *fm = [NSFileManager defaultManager];
-        NSString *path = pickedUrl.path;
-        BOOL isDir = NO;
-        if (path != nil && [fm fileExistsAtPath:path isDirectory:&isDir] && isDir) {
-            return NO;
-        }
-        uint64_t fileSize = 0;
-        NSNumber *sizeNum = nil;
-        if ([pickedUrl getResourceValue:&sizeNum forKey:NSURLFileSizeKey error:nil] && sizeNum != nil) {
-            fileSize = [sizeNum unsignedLongLongValue];
-        } else if (path != nil) {
-            NSDictionary<NSFileAttributeKey, id> *attrs = [fm attributesOfItemAtPath:path error:nil];
-            NSNumber *attrSize = attrs[NSFileSize];
-            if (attrSize == nil) {
-                return NO;
-            }
-            fileSize = [attrSize unsignedLongLongValue];
-        } else {
-            return NO;
-        }
-        if (fileSize > kLwsmfMaxImportBytes) {
-            return NO;
-        }
-        if (outName != nullptr) {
-            *outName = LwsmfSanitizeFilename(pickedUrl.lastPathComponent, @"imported_file");
-        }
-        return YES;
-    } @finally {
-        if (scoped) {
-            [pickedUrl stopAccessingSecurityScopedResource];
-        }
+    NSNumber *isDirNum = nil;
+    if ([pickedUrl getResourceValue:&isDirNum forKey:NSURLIsDirectoryKey error:nil] && [isDirNum boolValue]) {
+        return NO;
     }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *path = pickedUrl.path;
+    BOOL isDir = NO;
+    if (path != nil && [fm fileExistsAtPath:path isDirectory:&isDir] && isDir) {
+        return NO;
+    }
+    uint64_t fileSize = 0;
+    NSNumber *sizeNum = nil;
+    if ([pickedUrl getResourceValue:&sizeNum forKey:NSURLFileSizeKey error:nil] && sizeNum != nil) {
+        fileSize = [sizeNum unsignedLongLongValue];
+    } else if (path != nil) {
+        NSDictionary<NSFileAttributeKey, id> *attrs = [fm attributesOfItemAtPath:path error:nil];
+        NSNumber *attrSize = attrs[NSFileSize];
+        if (attrSize == nil) {
+            return NO;
+        }
+        fileSize = [attrSize unsignedLongLongValue];
+    } else {
+        return NO;
+    }
+    if (fileSize > kLwsmfMaxImportBytes) {
+        return NO;
+    }
+    if (outName != nullptr) {
+        *outName = LwsmfSanitizeFilename(pickedUrl.lastPathComponent, @"imported_file");
+    }
+    return YES;
 }
 
-__attribute__((constructor))
-static void LwsmfScheduleColdStartTempCleanup() {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
-        @autoreleasepool {
-            NSString *tmpRoot = NSTemporaryDirectory();
-            if (tmpRoot == nil || tmpRoot.length == 0) {
-                return;
-            }
-            NSFileManager *fm = [NSFileManager defaultManager];
-            NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:tmpRoot error:nil];
-            if (entries == nil) {
-                return;
-            }
-            NSDate *now = [NSDate date];
-            for (NSString *name in entries) {
-                if (![name hasPrefix:@"Lwsmf-import-"] && ![name hasPrefix:@"Lwsmf-export-src-"]) {
-                    continue;
+static void LwsmfScheduleTempCleanupOnce() {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
+            @autoreleasepool {
+                NSString *tmpRoot = NSTemporaryDirectory();
+                if (tmpRoot == nil || tmpRoot.length == 0) {
+                    return;
                 }
-                NSString *fullPath = [tmpRoot stringByAppendingPathComponent:name];
-                @synchronized(LwsmfPickerLock()) {
-                    if ([fullPath isEqualToString:sPendingImportDir] || [fullPath isEqualToString:sExportStagingDir]) {
+                NSFileManager *fm = [[NSFileManager alloc] init];
+                NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:tmpRoot error:nil];
+                if (entries == nil) {
+                    return;
+                }
+                NSDate *now = [NSDate date];
+                for (NSString *name in entries) {
+                    if (![name hasPrefix:@"Lwsmf-import-"] && ![name hasPrefix:@"Lwsmf-export-src-"]) {
                         continue;
                     }
-                }
-                NSDictionary<NSFileAttributeKey, id> *attrs = [fm attributesOfItemAtPath:fullPath error:nil];
-                NSDate *mtime = attrs[NSFileModificationDate] ?: attrs[NSFileCreationDate];
-                if (mtime != nil && [now timeIntervalSinceDate:mtime] >= kLwsmfExpiredTempSeconds) {
-                    [fm removeItemAtPath:fullPath error:nil];
+                    NSString *fullPath = [tmpRoot stringByAppendingPathComponent:name];
+                    @synchronized(LwsmfPickerLock()) {
+                        if ([fullPath isEqualToString:sPendingImportDir] || [fullPath isEqualToString:sExportStagingDir]) {
+                            continue;
+                        }
+                    }
+                    NSDictionary<NSFileAttributeKey, id> *attrs = [fm attributesOfItemAtPath:fullPath error:nil];
+                    NSDate *mtime = attrs[NSFileModificationDate] ?: attrs[NSFileCreationDate];
+                    if (mtime != nil && [now timeIntervalSinceDate:mtime] >= kLwsmfExpiredTempSeconds) {
+                        [fm removeItemAtPath:fullPath error:nil];
+                    }
                 }
             }
-        }
+        });
     });
 }
 
@@ -287,69 +285,127 @@ static void LwsmfScheduleColdStartTempCleanup() {
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller
     didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    uint64_t gen = self.generation;
     if (self.isExport) {
-        LwsmfFinishGeneration(self.generation, 0, urls.firstObject.path ?: @"");
+        LwsmfFinishGeneration(gen, 0, urls.firstObject.path ?: @"");
         return;
+    }
+
+    // Detach the picker and mark import copy in-flight immediately so 60 Hz dismiss polling
+    // cannot treat sheet dismissal as a user cancellation while the file is being transferred.
+    @synchronized(LwsmfPickerLock()) {
+        if (!sActive || sGeneration != gen) {
+            return;
+        }
+        sImportCopyInFlight = YES;
+        sDismissCheckPending = NO;
+        sConsecutiveDetachedTicks = 0;
+        sActivePicker = nil;
+        sActiveDelegate = nil;
+        sPresentingRoot = nil;
     }
 
     NSURL *pickedUrl = urls.firstObject;
-    NSString *safeName = nil;
-    if (!LwsmfValidateImportUrl(pickedUrl, &safeName)) {
-        LwsmfFinishGeneration(self.generation, 2, @"");
+    if (pickedUrl == nil || !pickedUrl.isFileURL) {
+        LwsmfFinishGeneration(gen, 2, @"");
         return;
     }
 
-    uint64_t gen = self.generation;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        @autoreleasepool {
-            @synchronized(LwsmfPickerLock()) {
-                if (!sActive || sGeneration != gen) {
-                    return;
-                }
-            }
-
-            NSString *tempDir = [NSTemporaryDirectory()
-                stringByAppendingPathComponent:[NSString stringWithFormat:@"Lwsmf-import-%@", NSUUID.UUID.UUIDString]];
-            NSFileManager *fm = [NSFileManager defaultManager];
-            NSError *dirErr = nil;
-            if (![fm createDirectoryAtPath:tempDir withIntermediateDirectories:YES attributes:nil error:&dirErr]) {
-                LwsmfFinishGeneration(gen, 2, @"");
-                return;
-            }
-
-            NSString *destPath = [tempDir stringByAppendingPathComponent:safeName];
-            NSURL *destUrl = [NSURL fileURLWithPath:destPath];
-
-            // Opening with asCopy:YES may still provide either a security-scoped URL or an inbox copy.
-            BOOL scoped = [pickedUrl startAccessingSecurityScopedResource];
-            BOOL copied = NO;
-            NSError *copyErr = nil;
-            @try {
-                copied = [fm copyItemAtURL:pickedUrl toURL:destUrl error:&copyErr];
-            } @finally {
-                if (scoped) {
-                    [pickedUrl stopAccessingSecurityScopedResource];
-                }
-            }
-
-            if (copied) {
-                if (!LwsmfFinishGenerationWithImportDir(gen, 0, destPath, tempDir)) {
-                    [fm removeItemAtPath:tempDir error:nil];
-                }
-            } else {
-                [fm removeItemAtPath:tempDir error:nil];
-                LwsmfFinishGeneration(gen, 2, @"");
-            }
+    // Hold one security-scoped token across validation and transfer so iOS cannot reclaim
+    // the temporary inbox copy before move/copy starts.
+    BOOL scoped = [pickedUrl startAccessingSecurityScopedResource];
+    BOOL transferredScopeToAsync = NO;
+    @try {
+        NSString *safeName = nil;
+        if (!LwsmfValidateImportUrl(pickedUrl, &safeName)) {
+            LwsmfFinishGeneration(gen, 2, @"");
+            return;
         }
-    });
+
+        NSString *tempDir = [NSTemporaryDirectory()
+            stringByAppendingPathComponent:[NSString stringWithFormat:@"Lwsmf-import-%@", NSUUID.UUID.UUIDString]];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSError *dirErr = nil;
+        if (![fm createDirectoryAtPath:tempDir withIntermediateDirectories:YES attributes:nil error:&dirErr]) {
+            LwsmfFinishGeneration(gen, 2, @"");
+            return;
+        }
+
+        NSString *destPath = [tempDir stringByAppendingPathComponent:safeName];
+        NSURL *destUrl = [NSURL fileURLWithPath:destPath];
+        NSURL *tempDirUrl = [NSURL fileURLWithPath:tempDir isDirectory:YES];
+
+        // Guard moveItemAtURL with a same-volume check so it stays an instant rename and never
+        // falls back to a synchronous cross-volume copy on the main thread.
+        id srcVol = nil;
+        id dstVol = nil;
+        BOOL sameVolume = [pickedUrl getResourceValue:&srcVol forKey:NSURLVolumeIdentifierKey error:nil]
+            && [tempDirUrl getResourceValue:&dstVol forKey:NSURLVolumeIdentifierKey error:nil]
+            && srcVol != nil && [srcVol isEqual:dstVol];
+        NSError *moveErr = nil;
+        if (sameVolume && [fm moveItemAtURL:pickedUrl toURL:destUrl error:&moveErr]) {
+            if (!LwsmfFinishGenerationWithImportDir(gen, 0, destPath, tempDir)) {
+                [fm removeItemAtPath:tempDir error:nil];
+            }
+            return;
+        }
+
+        transferredScopeToAsync = YES;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                @try {
+                    BOOL activeForGen = NO;
+                    @synchronized(LwsmfPickerLock()) {
+                        activeForGen = (sActive && sGeneration == gen);
+                    }
+                    NSFileManager *bgFm = [[NSFileManager alloc] init];
+                    if (!activeForGen) {
+                        [bgFm removeItemAtPath:tempDir error:nil];
+                        return;
+                    }
+
+                    NSError *copyErr = nil;
+                    BOOL copied = [bgFm copyItemAtURL:pickedUrl toURL:destUrl error:&copyErr];
+                    if (copied) {
+                        if (!LwsmfFinishGenerationWithImportDir(gen, 0, destPath, tempDir)) {
+                            [bgFm removeItemAtPath:tempDir error:nil];
+                        }
+                    } else {
+                        [bgFm removeItemAtPath:tempDir error:nil];
+                        LwsmfFinishGeneration(gen, 2, @"");
+                    }
+                } @finally {
+                    if (scoped) {
+                        [pickedUrl stopAccessingSecurityScopedResource];
+                    }
+                }
+            }
+        });
+    } @finally {
+        if (scoped && !transferredScopeToAsync) {
+            [pickedUrl stopAccessingSecurityScopedResource];
+        }
+    }
 }
 
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
-    LwsmfFinishGeneration(self.generation, 1, @"");
+    uint64_t gen = self.generation;
+    @synchronized(LwsmfPickerLock()) {
+        if (sActive && sGeneration == gen && sImportCopyInFlight) {
+            return;
+        }
+    }
+    LwsmfFinishGeneration(gen, 1, @"");
 }
 
 - (void)presentationControllerDidDismiss:(UIPresentationController *)presentationController {
-    LwsmfFinishGeneration(self.generation, 1, @"");
+    uint64_t gen = self.generation;
+    @synchronized(LwsmfPickerLock()) {
+        if (sActive && sGeneration == gen && sImportCopyInFlight) {
+            return;
+        }
+    }
+    LwsmfFinishGeneration(gen, 1, @"");
 }
 
 @end
@@ -358,6 +414,7 @@ extern "C" {
 
 LWSMF_IOS_EXPORT int lwsmf_ios_present_import_picker(void) {
     @autoreleasepool {
+        LwsmfScheduleTempCleanupOnce();
         uint64_t gen = 0;
         @synchronized(LwsmfPickerLock()) {
             if (sActive) {
@@ -367,6 +424,7 @@ LWSMF_IOS_EXPORT int lwsmf_ios_present_import_picker(void) {
             LwsmfCleanupPendingImportDirLocked();
             sActive = YES;
             sPresentationFinished = NO;
+            sImportCopyInFlight = NO;
             sDismissCheckPending = NO;
             sConsecutiveDetachedTicks = 0;
             sResultReady = NO;
@@ -432,6 +490,7 @@ LWSMF_IOS_EXPORT int lwsmf_ios_present_import_picker(void) {
 
 LWSMF_IOS_EXPORT int lwsmf_ios_present_export_picker(const char *source_path, const char *suggested_name) {
     @autoreleasepool {
+        LwsmfScheduleTempCleanupOnce();
         if (source_path == nullptr || source_path[0] == '\0') {
             return 0;
         }
@@ -453,6 +512,7 @@ LWSMF_IOS_EXPORT int lwsmf_ios_present_export_picker(const char *source_path, co
             LwsmfCleanupPendingImportDirLocked();
             sActive = YES;
             sPresentationFinished = NO;
+            sImportCopyInFlight = NO;
             sDismissCheckPending = NO;
             sConsecutiveDetachedTicks = 0;
             sResultReady = NO;
@@ -462,7 +522,7 @@ LWSMF_IOS_EXPORT int lwsmf_ios_present_export_picker(const char *source_path, co
             gen = sGeneration;
         }
 
-        dispatch_async(dispatch_get_main_queue(), ^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             @autoreleasepool {
                 @synchronized(LwsmfPickerLock()) {
                     if (!sActive || sGeneration != gen) {
@@ -470,7 +530,7 @@ LWSMF_IOS_EXPORT int lwsmf_ios_present_export_picker(const char *source_path, co
                     }
                 }
 
-                NSFileManager *fm = [NSFileManager defaultManager];
+                NSFileManager *fm = [[NSFileManager alloc] init];
                 BOOL isDir = NO;
                 if (![fm fileExistsAtPath:sourcePath isDirectory:&isDir] || isDir) {
                     LwsmfFinishGeneration(gen, 2, @"");
@@ -493,49 +553,68 @@ LWSMF_IOS_EXPORT int lwsmf_ios_present_export_picker(const char *source_path, co
                     return;
                 }
 
-                UIViewController *topVC = LwsmfTopViewController();
-                if (!LwsmfCanPresentFrom(topVC)) {
-                    [fm removeItemAtPath:stagingDir error:nil];
-                    LwsmfFinishGeneration(gen, 2, @"");
-                    return;
-                }
-
-                UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
-                    initForExportingURLs:@[[NSURL fileURLWithPath:stagedPath]]
-                                  asCopy:YES];
-                if (picker == nil) {
-                    [fm removeItemAtPath:stagingDir error:nil];
-                    LwsmfFinishGeneration(gen, 2, @"");
-                    return;
-                }
-
-                LwsmfDocumentPickerDelegate *delegate = [[LwsmfDocumentPickerDelegate alloc] init];
-                delegate.generation = gen;
-                delegate.isExport = YES;
-                picker.delegate = delegate;
-                picker.presentationController.delegate = delegate;
-
+                BOOL stillActive = NO;
                 @synchronized(LwsmfPickerLock()) {
-                    if (!sActive || sGeneration != gen) {
-                        [fm removeItemAtPath:stagingDir error:nil];
-                        return;
+                    stillActive = (sActive && sGeneration == gen);
+                    if (stillActive) {
+                        LwsmfCleanupStagingDirLocked();
+                        sExportStagingDir = stagingDir;
                     }
-                    sExportStagingDir = stagingDir;
-                    sActiveDelegate = delegate;
-                    sActivePicker = picker;
-                    sPresentingRoot = topVC;
+                }
+                if (!stillActive) {
+                    [fm removeItemAtPath:stagingDir error:nil];
+                    return;
                 }
 
-                [topVC presentViewController:picker
-                                    animated:YES
-                                  completion:^{
-                                      @synchronized(LwsmfPickerLock()) {
-                                          if (sActive && sGeneration == gen) {
-                                              sPresentationFinished = YES;
-                                          }
-                                      }
-                                  }];
-                LwsmfSchedulePresentWatchdog(gen, picker);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    @autoreleasepool {
+                        @synchronized(LwsmfPickerLock()) {
+                            if (!sActive || sGeneration != gen) {
+                                return;
+                            }
+                        }
+
+                        UIViewController *topVC = LwsmfTopViewController();
+                        if (!LwsmfCanPresentFrom(topVC)) {
+                            LwsmfFinishGeneration(gen, 2, @"");
+                            return;
+                        }
+
+                        UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
+                            initForExportingURLs:@[[NSURL fileURLWithPath:stagedPath]]
+                                          asCopy:YES];
+                        if (picker == nil) {
+                            LwsmfFinishGeneration(gen, 2, @"");
+                            return;
+                        }
+
+                        LwsmfDocumentPickerDelegate *delegate = [[LwsmfDocumentPickerDelegate alloc] init];
+                        delegate.generation = gen;
+                        delegate.isExport = YES;
+                        picker.delegate = delegate;
+                        picker.presentationController.delegate = delegate;
+
+                        @synchronized(LwsmfPickerLock()) {
+                            if (!sActive || sGeneration != gen) {
+                                return;
+                            }
+                            sActiveDelegate = delegate;
+                            sActivePicker = picker;
+                            sPresentingRoot = topVC;
+                        }
+
+                        [topVC presentViewController:picker
+                                            animated:YES
+                                          completion:^{
+                                              @synchronized(LwsmfPickerLock()) {
+                                                  if (sActive && sGeneration == gen) {
+                                                      sPresentationFinished = YES;
+                                                  }
+                                              }
+                                          }];
+                        LwsmfSchedulePresentWatchdog(gen, picker);
+                    }
+                });
             }
         });
         return 1;
@@ -575,7 +654,7 @@ LWSMF_IOS_EXPORT int lwsmf_ios_poll_picker_result(char *out_buf, int buf_len, in
                 return 1;
             }
 
-            if (sActive && sPresentationFinished && !sDismissCheckPending && sActivePicker != nil) {
+            if (sActive && sPresentationFinished && !sImportCopyInFlight && !sDismissCheckPending && sActivePicker != nil) {
                 sDismissCheckPending = YES;
                 uint64_t gen = sGeneration;
                 UIDocumentPickerViewController *picker = sActivePicker;
@@ -591,7 +670,7 @@ LWSMF_IOS_EXPORT int lwsmf_ios_poll_picker_result(char *out_buf, int buf_len, in
                              picker.presentingViewController == nil));
                         BOOL shouldFinish = NO;
                         @synchronized(LwsmfPickerLock()) {
-                            if (sActive && sGeneration == gen) {
+                            if (sActive && sGeneration == gen && !sImportCopyInFlight && sActivePicker == picker) {
                                 sDismissCheckPending = NO;
                                 if (detached) {
                                     sConsecutiveDetachedTicks += 1;

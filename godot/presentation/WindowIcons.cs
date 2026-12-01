@@ -32,12 +32,20 @@ public partial class WindowIcons : RefCounted
     private readonly struct SavedWindowHandles
     {
         public IntPtr Hwnd { get; init; }
-        public IntPtr OrigClassBig { get; init; }
-        public IntPtr OrigClassSmall { get; init; }
         public IntPtr OrigMsgSmall { get; init; }
         public IntPtr OrigMsgSmall2 { get; init; }
         public IntPtr OrigMsgBig { get; init; }
-        public bool HasClassCapture { get; init; }
+        public bool Captured { get; init; }
+    }
+
+    // Stored separately from per-window message handles so a shared WNDCLASS can still be
+    // restored via the surviving HWND when either target or root is destroyed first.
+    private readonly struct SavedClassHandles
+    {
+        public IntPtr PrimaryHwnd { get; init; }
+        public IntPtr FallbackHwnd { get; init; }
+        public IntPtr OrigClassBig { get; init; }
+        public IntPtr OrigClassSmall { get; init; }
         public bool Captured { get; init; }
     }
 
@@ -52,6 +60,8 @@ public partial class WindowIcons : RefCounted
 
         public SavedWindowHandles Target { get; }
         public SavedWindowHandles Root { get; }
+        public SavedClassHandles TargetClass { get; }
+        public SavedClassHandles RootClass { get; }
         public IntPtr ExpectedRoot { get; }
 
         public IconHandleSet(
@@ -60,6 +70,8 @@ public partial class WindowIcons : RefCounted
             IntPtr big,
             SavedWindowHandles target,
             SavedWindowHandles root,
+            SavedClassHandles targetClass,
+            SavedClassHandles rootClass,
             IntPtr expectedRoot)
         {
             _smallIcon = small;
@@ -67,6 +79,8 @@ public partial class WindowIcons : RefCounted
             _bigIcon = big;
             Target = target;
             Root = root;
+            TargetClass = targetClass;
+            RootClass = rootClass;
             ExpectedRoot = expectedRoot;
         }
 
@@ -84,9 +98,31 @@ public partial class WindowIcons : RefCounted
             {
                 if (OperatingSystem.IsWindows() && Interlocked.Exchange(ref _restored, 1) == 0)
                 {
-                    RestoreWindowHandles(Target, small, taskbar, big);
-                    if (Root.Captured && Root.Hwnd != Target.Hwnd)
-                        RestoreWindowHandles(Root, small, taskbar, big);
+                    bool targetAlive = RestoreWindowMessageHandles(Target, small, taskbar, big);
+                    bool rootAlive = Root.Captured
+                        && Root.Hwnd != Target.Hwnd
+                        && RestoreWindowMessageHandles(Root, small, taskbar, big);
+
+                    RestoreClassHandles(TargetClass, small, taskbar, big, out IntPtr targetClassHwnd);
+                    RestoreClassHandles(RootClass, small, taskbar, big, out IntPtr rootClassHwnd);
+
+                    if (targetAlive)
+                        RefreshWindow(Target.Hwnd);
+                    if (rootAlive)
+                        RefreshWindow(Root.Hwnd);
+                    if (targetClassHwnd != IntPtr.Zero
+                        && (!targetAlive || targetClassHwnd != Target.Hwnd)
+                        && (!rootAlive || targetClassHwnd != Root.Hwnd))
+                    {
+                        RefreshWindow(targetClassHwnd);
+                    }
+                    if (rootClassHwnd != IntPtr.Zero
+                        && (!targetAlive || rootClassHwnd != Target.Hwnd)
+                        && (!rootAlive || rootClassHwnd != Root.Hwnd)
+                        && rootClassHwnd != targetClassHwnd)
+                    {
+                        RefreshWindow(rootClassHwnd);
+                    }
                 }
                 DestroyIcons();
             }
@@ -185,15 +221,39 @@ public partial class WindowIcons : RefCounted
             {
                 // Keep the original pre-override window/class handles when replacing icons on the same HWND/Root pair.
                 ApplyIconsWithoutCapture(hwnd, small, taskbar, big);
-                _handles = new IconHandleSet(small, taskbar, big, previous.Target, previous.Root, root);
+                _handles = new IconHandleSet(
+                    small,
+                    taskbar,
+                    big,
+                    previous.Target,
+                    previous.Root,
+                    previous.TargetClass,
+                    previous.RootClass,
+                    root);
                 previous.DestroyWithoutRestore();
                 return true;
             }
 
             _handles = null;
             previous?.Release(restoreWindow: true);
-            ApplyIconsAndCapture(hwnd, small, taskbar, big, out SavedWindowHandles targetSaved, out SavedWindowHandles rootSaved);
-            _handles = new IconHandleSet(small, taskbar, big, targetSaved, rootSaved, root);
+            ApplyIconsAndCapture(
+                hwnd,
+                small,
+                taskbar,
+                big,
+                out SavedWindowHandles targetSaved,
+                out SavedWindowHandles rootSaved,
+                out SavedClassHandles targetClassSaved,
+                out SavedClassHandles rootClassSaved);
+            _handles = new IconHandleSet(
+                small,
+                taskbar,
+                big,
+                targetSaved,
+                rootSaved,
+                targetClassSaved,
+                rootClassSaved,
+                root);
             return true;
         }
     }
@@ -234,26 +294,53 @@ public partial class WindowIcons : RefCounted
         IntPtr taskbar,
         IntPtr big,
         out SavedWindowHandles targetSaved,
-        out SavedWindowHandles rootSaved)
+        out SavedWindowHandles rootSaved,
+        out SavedClassHandles targetClassSaved,
+        out SavedClassHandles rootClassSaved)
     {
         IntPtr root = RootWindow(hwnd);
         bool sameClass = root != hwnd && SameWindowClass(hwnd, root);
-        targetSaved = ApplyOneAndCapture(hwnd, small, taskbar, big, captureClass: true);
-        rootSaved = root != hwnd
-            ? ApplyOneAndCapture(root, small, taskbar, big, captureClass: !sameClass)
-            : default;
+        ApplyOneAndCapture(
+            hwnd,
+            small,
+            taskbar,
+            big,
+            captureClass: true,
+            fallbackClassHwnd: sameClass ? root : IntPtr.Zero,
+            out targetSaved,
+            out targetClassSaved);
+        if (root != hwnd)
+        {
+            ApplyOneAndCapture(
+                root,
+                small,
+                taskbar,
+                big,
+                captureClass: !sameClass,
+                fallbackClassHwnd: IntPtr.Zero,
+                out rootSaved,
+                out rootClassSaved);
+        }
+        else
+        {
+            rootSaved = default;
+            rootClassSaved = default;
+        }
 
         RefreshWindow(root);
         if (root != hwnd)
             RefreshWindow(hwnd);
     }
 
-    private static SavedWindowHandles ApplyOneAndCapture(
+    private static void ApplyOneAndCapture(
         IntPtr hwnd,
         IntPtr small,
         IntPtr taskbar,
         IntPtr big,
-        bool captureClass)
+        bool captureClass,
+        IntPtr fallbackClassHwnd,
+        out SavedWindowHandles windowSaved,
+        out SavedClassHandles classSaved)
     {
         IntPtr origClassBig = IntPtr.Zero;
         IntPtr origClassSmall = IntPtr.Zero;
@@ -281,17 +368,24 @@ public partial class WindowIcons : RefCounted
         if (origClassSmall == taskbar || origClassSmall == small || origClassSmall == big)
             origClassSmall = IntPtr.Zero;
 
-        return new SavedWindowHandles
+        windowSaved = new SavedWindowHandles
         {
             Hwnd = hwnd,
-            OrigClassBig = origClassBig,
-            OrigClassSmall = origClassSmall,
             OrigMsgSmall = origMsgSmall,
             OrigMsgSmall2 = origMsgSmall2,
             OrigMsgBig = origMsgBig,
-            HasClassCapture = captureClass,
             Captured = true,
         };
+        classSaved = captureClass
+            ? new SavedClassHandles
+            {
+                PrimaryHwnd = hwnd,
+                FallbackHwnd = fallbackClassHwnd,
+                OrigClassBig = origClassBig,
+                OrigClassSmall = origClassSmall,
+                Captured = true,
+            }
+            : default;
     }
 
     private static void ApplyIconsWithoutCapture(IntPtr hwnd, IntPtr small, IntPtr taskbar, IntPtr big)
@@ -310,14 +404,14 @@ public partial class WindowIcons : RefCounted
             RefreshWindow(hwnd);
     }
 
-    private static void RestoreWindowHandles(
+    private static bool RestoreWindowMessageHandles(
         SavedWindowHandles saved,
         IntPtr appliedSmall,
         IntPtr appliedTaskbar,
         IntPtr appliedBig)
     {
         if (!saved.Captured || saved.Hwnd == IntPtr.Zero || !IsWindow(saved.Hwnd))
-            return;
+            return false;
 
         if (!IsAppliedHandle(saved.OrigMsgSmall2, appliedSmall, appliedTaskbar, appliedBig))
             SendMessage(saved.Hwnd, WmSetIcon, new IntPtr(IconSmall2), saved.OrigMsgSmall2);
@@ -325,14 +419,38 @@ public partial class WindowIcons : RefCounted
             SendMessage(saved.Hwnd, WmSetIcon, new IntPtr(IconSmall), saved.OrigMsgSmall);
         if (!IsAppliedHandle(saved.OrigMsgBig, appliedSmall, appliedTaskbar, appliedBig))
             SendMessage(saved.Hwnd, WmSetIcon, new IntPtr(IconBig), saved.OrigMsgBig);
-        if (saved.HasClassCapture)
-        {
-            if (!IsAppliedHandle(saved.OrigClassBig, appliedSmall, appliedTaskbar, appliedBig))
-                SetClassLongPtrCompat(saved.Hwnd, GclpHicon, saved.OrigClassBig);
-            if (!IsAppliedHandle(saved.OrigClassSmall, appliedSmall, appliedTaskbar, appliedBig))
-                SetClassLongPtrCompat(saved.Hwnd, GclpHiconSm, saved.OrigClassSmall);
-        }
-        RefreshWindow(saved.Hwnd);
+        return true;
+    }
+
+    private static void RestoreClassHandles(
+        SavedClassHandles saved,
+        IntPtr appliedSmall,
+        IntPtr appliedTaskbar,
+        IntPtr appliedBig,
+        out IntPtr restoredHwnd)
+    {
+        restoredHwnd = IntPtr.Zero;
+        if (!saved.Captured)
+            return;
+
+        IntPtr hwnd = FindAliveWindow(saved.PrimaryHwnd, saved.FallbackHwnd);
+        if (hwnd == IntPtr.Zero)
+            return;
+
+        if (!IsAppliedHandle(saved.OrigClassBig, appliedSmall, appliedTaskbar, appliedBig))
+            SetClassLongPtrCompat(hwnd, GclpHicon, saved.OrigClassBig);
+        if (!IsAppliedHandle(saved.OrigClassSmall, appliedSmall, appliedTaskbar, appliedBig))
+            SetClassLongPtrCompat(hwnd, GclpHiconSm, saved.OrigClassSmall);
+        restoredHwnd = hwnd;
+    }
+
+    private static IntPtr FindAliveWindow(IntPtr primary, IntPtr fallback)
+    {
+        if (primary != IntPtr.Zero && IsWindow(primary))
+            return primary;
+        if (fallback != IntPtr.Zero && IsWindow(fallback))
+            return fallback;
+        return IntPtr.Zero;
     }
 
     private static bool IsAppliedHandle(IntPtr handle, IntPtr small, IntPtr taskbar, IntPtr big) =>
