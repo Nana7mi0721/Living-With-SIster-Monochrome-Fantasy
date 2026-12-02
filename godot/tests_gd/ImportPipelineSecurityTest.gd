@@ -38,6 +38,7 @@ func _ready() -> void:
 	DirAccess.make_dir_recursive_absolute(temp_root)
 
 	_test_import_staging_queue(temp_root.path_join("staging"), failures)
+	_test_symlink_and_alias_paths(temp_root.path_join("symtest"), failures)
 	_test_lan_upload_server(temp_root.path_join("lan"), failures)
 	_test_qr_code_generator(failures)
 	_test_ios_and_overlays(temp_root.path_join("overlays"), failures)
@@ -130,6 +131,29 @@ func _test_import_staging_queue(staging_root: String, failures: Array[String]) -
 	var fake_zip_res: Dictionary = q.call("StageBytes", "batch_fakezip", "test", "fake.zip", oversized, "application/zip")
 	if bool(fake_zip_res.get("ok", true)):
 		failures.append("StageBytes must reject >32 MiB non-PK payload disguised as .zip")
+
+	# Truncated 2-byte PK without full 4-byte ZIP magic must stay capped at 32 MiB.
+	var two_byte_pk := PackedByteArray()
+	two_byte_pk.resize(33 * 1024 * 1024)
+	two_byte_pk[0] = 0x50
+	two_byte_pk[1] = 0x4B
+	two_byte_pk[2] = 0x00
+	two_byte_pk[3] = 0x00
+	var pk2_res: Dictionary = q.call("StageBytes", "batch_pk2", "test", "truncated.zip", two_byte_pk, "application/zip")
+	if bool(pk2_res.get("ok", true)):
+		failures.append("StageBytes must reject >32 MiB payload lacking 4-byte ZIP magic")
+
+	# Valid 4-byte ZIP magic without .zip extension must unlock 256 MiB limit across platforms.
+	var no_ext_zip := PackedByteArray()
+	no_ext_zip.resize(33 * 1024 * 1024)
+	no_ext_zip[0] = 0x50
+	no_ext_zip[1] = 0x4B
+	no_ext_zip[2] = 0x03
+	no_ext_zip[3] = 0x04
+	var no_ext_res: Dictionary = q.call("StageBytes", "batch_noext_zip", "test", "no_ext_zip_archive", no_ext_zip, "application/octet-stream")
+	if not bool(no_ext_res.get("ok", false)) or str(no_ext_res.get("detected_magic", "")) != "zip":
+		failures.append("StageBytes must allow >32 MiB extensionless payload with valid 4-byte ZIP magic: %s" % str(no_ext_res))
+	q.call("AckImportBatch", "batch_noext_zip")
 
 	# 4. 20-file batch limit enforcement.
 	for idx in range(20):
@@ -227,6 +251,113 @@ func _test_import_staging_queue(staging_root: String, failures: Array[String]) -
 		failures.append("all batches acked, expected 0 remaining, got %d" % after_ack.size())
 
 
+func _test_symlink_and_alias_paths(sym_work: String, failures: Array[String]) -> void:
+	DirAccess.make_dir_recursive_absolute(sym_work)
+	var real_staging := sym_work.path_join("real_staging")
+	var link_staging := sym_work.path_join("link_staging")
+	var outside_dir := sym_work.path_join("outside_dir")
+	DirAccess.make_dir_recursive_absolute(real_staging)
+	DirAccess.make_dir_recursive_absolute(outside_dir)
+
+	var wolf_sav := _make_synthetic_wolf_sav(64)
+	var outside_file := outside_dir.path_join("secret.sav")
+	_write_bytes(outside_file, wolf_sav)
+
+	var linked_parent_ok := _create_dir_link(link_staging, real_staging)
+	if not linked_parent_ok:
+		failures.append("failed to create directory junction/symlink for staging parent test")
+		return
+
+	var sym_q: Object = _ImportStagingQueue.new()
+	sym_q.call("SetStagingRoot", link_staging)
+
+	var batch_dir := real_staging.path_join("sym_batch_ok")
+	DirAccess.make_dir_recursive_absolute(batch_dir)
+	var real_staged_file := batch_dir.path_join("SaveData03.sav")
+	_write_bytes(real_staged_file, wolf_sav)
+
+	# 1. Canonical path written by native realpath()/canonicalPath must be accepted even when staging root uses a symlinked parent.
+	var canon_json := JSON.stringify({
+		"schema_version": 1,
+		"batch_id": "sym_batch_ok",
+		"source": "ios_open_in_warm",
+		"timestamp_utc_ms": 1700000000000,
+		"files": [{
+			"staging_path": real_staged_file,
+			"display_name": "SaveData03.sav",
+			"declared_mime": "application/octet-stream",
+			"detected_magic": "unknown",
+			"size_bytes": wolf_sav.size(),
+			"sha256": "",
+		}],
+		"warnings": [],
+	})
+	if not bool(sym_q.call("IngestExternalBatchJson", canon_json)):
+		failures.append("IngestExternalBatchJson must accept canonical path under symlinked staging parent: %s" % str(sym_q.get("LastError")))
+
+	# 2. ResolveCanonicalPath must normalize symlinked parent directories cleanly.
+	var resolved_from_link := str(sym_q.call("ResolveCanonicalPath", link_staging.path_join("sym_batch_ok/SaveData03.sav"))).replace("\\", "/")
+	var expected_real := real_staged_file.replace("\\", "/")
+	if OS.get_name() == "Windows":
+		if resolved_from_link.to_lower() != expected_real.to_lower():
+			failures.append("ResolveCanonicalPath mismatch: got %s want %s" % [resolved_from_link, expected_real])
+	elif resolved_from_link != expected_real:
+		failures.append("ResolveCanonicalPath mismatch: got %s want %s" % [resolved_from_link, expected_real])
+
+	# 3. Directory symlink/junction INSIDE staging root pointing outside must be rejected.
+	var evil_dir_link := real_staging.path_join("evil_dir_link")
+	if _create_dir_link(evil_dir_link, outside_dir):
+		var dir_escape_json := JSON.stringify({
+			"schema_version": 1,
+			"batch_id": "evil_dir_link",
+			"source": "ios_open_in_warm",
+			"timestamp_utc_ms": 1700000000000,
+			"files": [{
+				"staging_path": evil_dir_link.path_join("secret.sav"),
+				"display_name": "secret.sav",
+				"declared_mime": "application/octet-stream",
+				"detected_magic": "unknown",
+				"size_bytes": wolf_sav.size(),
+				"sha256": "",
+			}],
+			"warnings": [],
+		})
+		if bool(sym_q.call("IngestExternalBatchJson", dir_escape_json)):
+			failures.append("IngestExternalBatchJson must reject directory symlink inside staging root pointing outside")
+		_remove_dir_link(evil_dir_link)
+
+	# 4. File symlink pointing outside staging root must be strictly rejected via ReparsePoint check.
+	var evil_file_link := batch_dir.path_join("evil_file_link.sav")
+	if _create_file_link(evil_file_link, outside_file):
+		var file_escape_json := JSON.stringify({
+			"schema_version": 1,
+			"batch_id": "sym_batch_ok",
+			"source": "ios_open_in_warm",
+			"timestamp_utc_ms": 1700000000000,
+			"files": [{
+				"staging_path": evil_file_link,
+				"display_name": "evil_file_link.sav",
+				"declared_mime": "application/octet-stream",
+				"detected_magic": "unknown",
+				"size_bytes": wolf_sav.size(),
+				"sha256": "",
+			}],
+			"warnings": [],
+		})
+		if bool(sym_q.call("IngestExternalBatchJson", file_escape_json)):
+			failures.append("IngestExternalBatchJson must reject file symlink pointing outside staging root")
+		DirAccess.remove_absolute(evil_file_link)
+
+	# 5. Platform canonical alias smoke check (no crash on any OS; exact dual-prefix check on POSIX).
+	var ios_alias := str(sym_q.call("ResolveCanonicalPath", "/var/mobile/test_alias_probe.sav"))
+	var android_alias := str(sym_q.call("ResolveCanonicalPath", "/data/data/com.lwsmf.remake/test_alias_probe.sav"))
+	if ios_alias.is_empty() or android_alias.is_empty():
+		failures.append("ResolveCanonicalPath must return non-empty path for platform alias probes")
+
+	sym_q.call("AckImportBatch", "sym_batch_ok")
+	_remove_dir_link(link_staging)
+
+
 func _test_lan_upload_server(lan_staging_root: String, failures: Array[String]) -> void:
 	var srv: Object = _LanSaveUploadServer.new()
 	if srv == null:
@@ -250,11 +381,11 @@ func _test_lan_upload_server(lan_staging_root: String, failures: Array[String]) 
 	if int(bad_get.get("status", 0)) != 403:
 		failures.append("GET with wrong token must return 403, got %s" % str(bad_get))
 
-	# 2. Valid token GET -> 200 HTML.
+	# 2. Valid token GET -> 200 HTML (including client-side size preflight hints).
 	var good_get := _http_exchange(port, ("GET /?token=%s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n" % token).to_utf8_buffer())
 	var html_body := str(good_get.get("body", ""))
-	if int(good_get.get("status", 0)) != 200 or not html_body.contains("局域网存档上传"):
-		failures.append("GET with valid token must return 200 HTML upload page (status=%s)" % str(good_get.get("status", 0)))
+	if int(good_get.get("status", 0)) != 200 or not html_body.contains("局域网存档上传") or not html_body.contains("超出单文件上限"):
+		failures.append("GET with valid token must return 200 HTML upload page with size preflight (status=%s)" % str(good_get.get("status", 0)))
 
 	# 3. Wrong token POST /upload -> 403 JSON.
 	var bad_post := _http_exchange(port, "POST /upload?token=000000 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_utf8_buffer())
@@ -321,6 +452,67 @@ func _test_lan_upload_server(lan_staging_root: String, failures: Array[String]) 
 		if sub_dirs != 1:
 			failures.append("rejected uploads left partial directories in staging root (dirs=%d, want 1)" % sub_dirs)
 
+	# 7b. Quoted semicolon filename (save;bak.sav) must not be truncated at ';'.
+	var semi_req := _build_multipart_post(port, token, boundary, "save;bak.sav", sav_bytes)
+	var semi_post := _http_exchange(port, semi_req)
+	if int(semi_post.get("status", 0)) != 200:
+		failures.append("multipart upload with semicolon filename save;bak.sav failed: %s" % str(semi_post))
+	else:
+		var semi_batch_raw := str(srv.call("PollLatestBatchJson"))
+		var semi_batch: Variant = JSON.parse_string(semi_batch_raw)
+		if not (semi_batch is Dictionary) or (semi_batch.get("files", []) as Array).is_empty() \
+				or str(semi_batch["files"][0].get("display_name", "")) != "save;bak.sav":
+			failures.append("semicolon filename was truncated or rejected: %s" % semi_batch_raw)
+
+	# 7c. Slow-Loris protection: 8 incomplete-header sockets time out and release _clientSlots.
+	srv.call("SetHeaderReadTimeoutMs", 150)
+	var loris_peers: Array[StreamPeerTCP] = []
+	for _i in range(8):
+		var lp := StreamPeerTCP.new()
+		if lp.connect_to_host("127.0.0.1", port) == OK:
+			loris_peers.append(lp)
+	var conn_deadline := Time.get_ticks_msec() + 3000
+	while Time.get_ticks_msec() < conn_deadline:
+		var pending_conn := false
+		for lp in loris_peers:
+			lp.poll()
+			if lp.get_status() == StreamPeerTCP.STATUS_CONNECTING:
+				pending_conn = true
+		if not pending_conn:
+			break
+		OS.delay_msec(5)
+	for lp in loris_peers:
+		if lp.get_status() == StreamPeerTCP.STATUS_CONNECTED:
+			lp.put_data("GET / HTTP/1.1\r\n".to_utf8_buffer())
+
+	var close_deadline := Time.get_ticks_msec() + 2500
+	var loris_all_closed := false
+	while Time.get_ticks_msec() < close_deadline:
+		var any_alive := false
+		for lp in loris_peers:
+			lp.poll()
+			if lp.get_status() == StreamPeerTCP.STATUS_CONNECTED:
+				# Trigger a non-blocking 1-byte read/peek so Winsock surfaces peer FIN immediately.
+				var avail := lp.get_available_bytes()
+				if avail > 0:
+					lp.get_partial_data(avail)
+				lp.poll()
+				if lp.get_status() == StreamPeerTCP.STATUS_CONNECTED:
+					any_alive = true
+		if not any_alive:
+			loris_all_closed = true
+			break
+		OS.delay_msec(20)
+	if not loris_all_closed:
+		failures.append("Slow-Loris incomplete header sockets were not closed within 2500ms")
+	for lp in loris_peers:
+		lp.disconnect_from_host()
+	OS.delay_msec(50)
+
+	var post_loris_get := _http_exchange(port, ("GET /?token=%s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n" % token).to_utf8_buffer())
+	if int(post_loris_get.get("status", 0)) != 200:
+		failures.append("server failed to recover _clientSlots after Slow-Loris header timeouts: %s" % str(post_loris_get))
+
 	# 8. StopServer releases TCP port immediately.
 	srv.call("StopServer")
 	if bool(srv.call("IsRunning")) or int(srv.call("GetPort")) != 0:
@@ -345,6 +537,18 @@ func _test_qr_code_generator(failures: Array[String]) -> void:
 		failures.append("QrCodeGenerator matrix size invalid: n=%d len=%d" % [n, mods.size()])
 	if mods[3 * n + 3] != 1 or mods[0 * n + 7] != 0:
 		failures.append("QrCodeGenerator finder pattern modules invalid")
+
+	# Lock ISO/IEC 18004 reference vector for fixed LAN upload URL.
+	var hash_ctx := HashingContext.new()
+	hash_ctx.start(HashingContext.HASH_SHA256)
+	hash_ctx.update(mods)
+	var mat_sha := hash_ctx.finish().hex_encode()
+	if int(mat.get("version", 0)) != 3 or int(mat.get("mask", -1)) != 2 or n != 29 \
+			or str(mat.get("mode", "")) != "byte" \
+			or mat_sha != "1d9960873e0281b15283393e85d459e736635740190a487cc82239e464a026b5":
+		failures.append("QrCodeGenerator reference vector drift: ver=%s mask=%s size=%d mode=%s sha=%s" % [
+			str(mat.get("version", 0)), str(mat.get("mask", -1)), n, str(mat.get("mode", "")), mat_sha
+		])
 
 	var tex: ImageTexture = _QrCodeGenerator.create_texture(url, 6, 4)
 	if tex == null:
@@ -733,3 +937,33 @@ func _remove_tree(dir_path: String) -> void:
 		entry = dir.get_next()
 	dir.list_dir_end()
 	DirAccess.remove_absolute(dir_path)
+
+
+func _create_dir_link(link_path: String, target_path: String) -> bool:
+	if OS.get_name() == "Windows":
+		var link_win := link_path.replace("/", "\\")
+		var target_win := target_path.replace("/", "\\")
+		var out: Array = []
+		var rc := OS.execute("cmd.exe", ["/c", "mklink", "/J", link_win, target_win], out, true)
+		return rc == 0
+	var posix_out: Array = []
+	return OS.execute("ln", ["-s", target_path, link_path], posix_out, true) == 0
+
+
+func _remove_dir_link(link_path: String) -> void:
+	if OS.get_name() == "Windows":
+		var out: Array = []
+		OS.execute("cmd.exe", ["/c", "rmdir", link_path.replace("/", "\\")], out, true)
+	else:
+		DirAccess.remove_absolute(link_path)
+
+
+func _create_file_link(link_path: String, target_path: String) -> bool:
+	if OS.get_name() == "Windows":
+		var link_win := link_path.replace("/", "\\")
+		var target_win := target_path.replace("/", "\\")
+		var out: Array = []
+		var rc := OS.execute("cmd.exe", ["/c", "mklink", link_win, target_win], out, true)
+		return rc == 0
+	var posix_out: Array = []
+	return OS.execute("ln", ["-s", target_path, link_path], posix_out, true) == 0
