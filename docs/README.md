@@ -98,7 +98,7 @@ Godot 4.7.2 Mono 架构、视口呈现与运行时交互规范：
 系统性代码审查（Code Review）、跨仓库审计与缺陷追踪记录：
 
 - [reviews/README.md](reviews/README.md) — 代码审查台账总览索引
-- [reviews/lwsmf_04cb0860_full_review.md](reviews/lwsmf_04cb0860_full_review.md) — **现行·审查**：提交 `04cb0860`（`D-116`–`D-118`）全量整改审查（1 P0 跨端符号链接规范路径 / 4 P1 / 3 P2 根因定位与修复方案）
+- [reviews/lwsmf_04cb0860_full_review.md](reviews/lwsmf_04cb0860_full_review.md) — **现行·闭环**：提交 `04cb0860`（`D-116`–`D-118`）全量整改审查（`19cba50` / `edb6e90` 已闭环 1 P0 / 4 P1 / 3 P2 / 2 OPT 并通过全量静态与门禁验收）
 - [reviews/lwsmf_unified_roadmap_decisions_and_import_plan.md](reviews/lwsmf_unified_roadmap_decisions_and_import_plan.md) — **现行·总规划**：基线 `38f2d3bf` 历史决策全量清算、iOS 原生桥接修复、跨端 Staging/扫码上传与 Android 去 SAF 统一架构蓝图（`D-116`–`D-118`）
 - [reviews/lwsmf_38f2d3bf_acceptance_review.md](reviews/lwsmf_38f2d3bf_acceptance_review.md) — **现行·验收通过**：提交 `38f2d3bf`（`D-115`）全量验收二审报告（14/14 P1、17/17 P2、6/6 优化全项 PASS，0 新缺陷）
 - [reviews/lwsmf_8fd768c8_full_static_review.md](reviews/lwsmf_8fd768c8_full_static_review.md) — **现行·闭环**：基线 `8fd768c8` 全量静态代码审查（0 P0 / 14 P1 / 17 P2 / 6 优化）全项收口与跨端回归（见 D-115）
