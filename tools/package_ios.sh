@@ -448,8 +448,10 @@ pbxproj_path.write_text("".join(out_parts), encoding="utf-8")
 print(f"IOS_PBXPROJ_PATCH_OK configs={len(replacements)} lib={picker_lib}")
 PY
 
-echo "== patching iOS Info.plist display name =="
-"$PYTHON_BIN" - "$OUT_DIR" <<'PY'
+echo "== patching iOS Info.plist & PrivacyInfo.xcprivacy =="
+PRIVACY_STAGE_FILE="$OUT_DIR/.generated_PrivacyInfo.xcprivacy"
+rm -f "$PRIVACY_STAGE_FILE"
+"$PYTHON_BIN" - "$OUT_DIR" "$PRIVACY_STAGE_FILE" <<'PY'
 import plistlib
 import shutil
 import subprocess
@@ -457,6 +459,7 @@ import sys
 from pathlib import Path
 
 out_dir = Path(sys.argv[1])
+privacy_stage = Path(sys.argv[2])
 excluded_suffixes = (".xcframework", ".framework", ".xcodeproj", ".xcassets")
 plists = [
     p for p in out_dir.rglob("*.plist")
@@ -467,7 +470,55 @@ plists = [
 if not plists:
     print(f"ERROR: no Info.plist found under {out_dir}", file=sys.stderr)
     raise SystemExit(1)
+
 plutil_bin = shutil.which("plutil")
+
+wolf_uti = {
+    "UTTypeIdentifier": "com.lwsmf.remake.wolf-save",
+    "UTTypeDescription": "WOLF RPG Save File",
+    "UTTypeConformsTo": ["public.data"],
+    "UTTypeTagSpecification": {
+        "public.filename-extension": ["sav"],
+        "public.mime-type": ["application/octet-stream"],
+    },
+}
+hbox_uti = {
+    "UTTypeIdentifier": "com.lwsmf.remake.hbox-save",
+    "UTTypeDescription": "HBOX RPG Maker MV Save File",
+    "UTTypeConformsTo": ["public.data"],
+    "UTTypeTagSpecification": {
+        "public.filename-extension": ["rpgsave"],
+        "public.mime-type": ["application/octet-stream"],
+    },
+}
+managed_utis = {
+    "com.lwsmf.remake.wolf-save",
+    "com.lwsmf.remake.hbox-save",
+}
+managed_doc_content_types = managed_utis | {"public.zip-archive", "public.json"}
+required_doc_types = [
+    {
+        "CFBundleTypeName": "WOLF RPG Save File",
+        "LSHandlerRank": "Owner",
+        "LSItemContentTypes": ["com.lwsmf.remake.wolf-save"],
+    },
+    {
+        "CFBundleTypeName": "HBOX RPG Maker MV Save File",
+        "LSHandlerRank": "Owner",
+        "LSItemContentTypes": ["com.lwsmf.remake.hbox-save"],
+    },
+    {
+        "CFBundleTypeName": "Save Archive (ZIP)",
+        "LSHandlerRank": "Alternate",
+        "LSItemContentTypes": ["public.zip-archive"],
+    },
+    {
+        "CFBundleTypeName": "LWSMF Save JSON",
+        "LSHandlerRank": "Alternate",
+        "LSItemContentTypes": ["public.json"],
+    },
+]
+
 for plist_path in plists:
     raw = plist_path.read_bytes()
     fmt = plistlib.FMT_BINARY if raw.startswith(b"bplist") else plistlib.FMT_XML
@@ -475,12 +526,95 @@ for plist_path in plists:
     if not isinstance(data, dict):
         print(f"ERROR: plist root is not a dictionary: {plist_path}", file=sys.stderr)
         raise SystemExit(1)
+
     data["CFBundleDisplayName"] = "妹相随"
     data["CFBundleName"] = "妹相随"
+    data["LSSupportsOpeningDocumentsInPlace"] = True
+    data["UIFileSharingEnabled"] = True
+
+    existing_utis = [
+        item for item in data.get("UTExportedTypeDeclarations", [])
+        if isinstance(item, dict) and item.get("UTTypeIdentifier") not in managed_utis
+    ]
+    data["UTExportedTypeDeclarations"] = [wolf_uti, hbox_uti] + existing_utis
+
+    existing_docs = []
+    for item in data.get("CFBundleDocumentTypes", []):
+        if not isinstance(item, dict):
+            continue
+        item_types = set(item.get("LSItemContentTypes") or [])
+        if item_types & managed_doc_content_types:
+            continue
+        existing_docs.append(item)
+    data["CFBundleDocumentTypes"] = required_doc_types + existing_docs
+
     plist_path.write_bytes(plistlib.dumps(data, fmt=fmt))
     if plutil_bin:
         subprocess.run([plutil_bin, "-lint", str(plist_path)], check=True)
     print(f"IOS_PLIST_PATCH_OK path={plist_path}")
+
+
+def merge_privacy_dict(data: dict) -> dict:
+    if "NSPrivacyTracking" not in data:
+        data["NSPrivacyTracking"] = False
+    if not isinstance(data.get("NSPrivacyTrackingDomains"), list):
+        data["NSPrivacyTrackingDomains"] = []
+    if not isinstance(data.get("NSPrivacyCollectedDataTypes"), list):
+        data["NSPrivacyCollectedDataTypes"] = []
+    api_types = data.get("NSPrivacyAccessedAPITypes")
+    if not isinstance(api_types, list):
+        api_types = []
+    target_cat = "NSPrivacyAccessedAPICategoryFileTimestamp"
+    target_entry = None
+    for entry in api_types:
+        if isinstance(entry, dict) and entry.get("NSPrivacyAccessedAPIType") == target_cat:
+            target_entry = entry
+            break
+    if target_entry is None:
+        target_entry = {
+            "NSPrivacyAccessedAPIType": target_cat,
+            "NSPrivacyAccessedAPITypeReasons": [],
+        }
+        api_types.append(target_entry)
+    reasons = target_entry.get("NSPrivacyAccessedAPITypeReasons")
+    if not isinstance(reasons, list):
+        reasons = []
+    for code in ("C617.1", "3B52.1"):
+        if code not in reasons:
+            reasons.append(code)
+    target_entry["NSPrivacyAccessedAPITypeReasons"] = reasons
+    data["NSPrivacyAccessedAPITypes"] = api_types
+    return data
+
+
+existing_privacy = [
+    p for p in out_dir.rglob("PrivacyInfo.xcprivacy")
+    if p.is_file()
+    and "DerivedData" not in p.parts
+    and not any(part.endswith(excluded_suffixes) for part in p.parts)
+]
+if existing_privacy:
+    for priv_path in existing_privacy:
+        raw_priv = priv_path.read_bytes()
+        fmt_priv = plistlib.FMT_BINARY if raw_priv.startswith(b"bplist") else plistlib.FMT_XML
+        priv_data = plistlib.loads(raw_priv)
+        if not isinstance(priv_data, dict):
+            print(f"ERROR: PrivacyInfo.xcprivacy root is not a dictionary: {priv_path}", file=sys.stderr)
+            raise SystemExit(1)
+        merged = merge_privacy_dict(priv_data)
+        priv_path.write_bytes(plistlib.dumps(merged, fmt=fmt_priv))
+        if plutil_bin:
+            subprocess.run([plutil_bin, "-lint", str(priv_path)], check=True)
+        print(f"IOS_PRIVACY_MERGE_OK path={priv_path}")
+else:
+    target_priv = plists[0].parent / "PrivacyInfo.xcprivacy"
+    merged = merge_privacy_dict({})
+    payload = plistlib.dumps(merged, fmt=plistlib.FMT_XML)
+    target_priv.write_bytes(payload)
+    privacy_stage.write_bytes(payload)
+    if plutil_bin:
+        subprocess.run([plutil_bin, "-lint", str(target_priv)], check=True)
+    print(f"IOS_PRIVACY_CREATE_OK path={target_priv}")
 PY
 
 echo "== verifying iOS launch screen SplashImage.imageset =="
@@ -574,7 +708,7 @@ APP_BIN="$APP_SRC/$APP_BIN_NAME"
 # symbol tables cannot trigger SIGPIPE (exit 141) under `set -o pipefail`.
 IOS_EXPORT_SYMS_FILE="$OUT_DIR/.ios_export_syms.txt"
 { xcrun nm -gU "$APP_BIN" 2>/dev/null || true; xcrun dyld_info -exports "$APP_BIN" 2>/dev/null || true; } > "$IOS_EXPORT_SYMS_FILE"
-for _sym in lwsmf_ios_present_import_picker lwsmf_ios_present_export_picker lwsmf_ios_poll_picker_result; do
+for _sym in lwsmf_ios_present_import_picker lwsmf_ios_present_export_picker lwsmf_ios_poll_picker_result lwsmf_ios_poll_pending_batch lwsmf_ios_ack_pending_batch; do
   if ! grep -Fq -- "$_sym" "$IOS_EXPORT_SYMS_FILE"; then
     rm -f "$IOS_EXPORT_SYMS_FILE"
     echo "ERROR: iOS binary missing exported picker symbol: $_sym ($APP_BIN)" >&2
@@ -582,6 +716,15 @@ for _sym in lwsmf_ios_present_import_picker lwsmf_ios_present_export_picker lwsm
   fi
 done
 rm -f "$IOS_EXPORT_SYMS_FILE"
+
+if [ ! -f "$APP_SRC/PrivacyInfo.xcprivacy" ] && [ -f "$PRIVACY_STAGE_FILE" ]; then
+  cp -f "$PRIVACY_STAGE_FILE" "$APP_SRC/PrivacyInfo.xcprivacy"
+fi
+rm -f "$PRIVACY_STAGE_FILE"
+if [ ! -f "$APP_SRC/PrivacyInfo.xcprivacy" ]; then
+  echo "ERROR: PrivacyInfo.xcprivacy missing from built .app: $APP_SRC" >&2
+  exit 1
+fi
 
 STAGE_DIR="$OUT_DIR/ipa-stage"
 rm -rf "$STAGE_DIR"

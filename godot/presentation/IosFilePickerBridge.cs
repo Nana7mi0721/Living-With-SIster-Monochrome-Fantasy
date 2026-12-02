@@ -1,4 +1,5 @@
 using System;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using Godot;
@@ -6,16 +7,109 @@ using Godot;
 namespace Lwsmf.Presentation;
 
 /// <summary>
-/// Managed bridge to the iOS static-library UIDocumentPickerViewController wrapper.
-/// All native P/Invokes are guarded behind OperatingSystem.IsIOS().
+/// Managed bridge to the iOS static-library UIDocumentPickerViewController and URL-staging wrapper.
+/// Resolves "__Internal" explicitly via NativeLibrary.GetMainProgramHandle() without DirectPInvoke.
 /// </summary>
 [GlobalClass]
 public partial class IosFilePickerBridge : RefCounted
 {
     private const int PathBufferBytes = 4096;
+    private const int PendingBatchBufferBytes = 65536;
+    private const int MaxPendingBatchBufferBytes = 4 * 1024 * 1024;
+
+    private static readonly nint MainProgramHandle;
+    private static readonly string StaticInitError = "";
+    private static readonly bool PickerExportsAvailable;
+    private static readonly string PickerProbeError = "";
+    private static readonly bool PendingBatchExportsAvailable;
+    private static readonly string PendingBatchProbeError = "";
 
     private readonly byte[] _pollBuf = new byte[PathBufferBytes];
+    private readonly byte[] _batchBuf = new byte[PendingBatchBufferBytes];
     private readonly Godot.Collections.Dictionary _emptyResult = new();
+
+    /// <summary>Last native interop or presentation error message, empty when the last operation succeeded.</summary>
+    public string LastError { get; private set; } = "";
+
+    static IosFilePickerBridge()
+    {
+        if (!OperatingSystem.IsIOS())
+        {
+            return;
+        }
+
+        try
+        {
+            MainProgramHandle = NativeLibrary.GetMainProgramHandle();
+        }
+        catch (Exception ex) when (ex is PlatformNotSupportedException or DllNotFoundException or InvalidOperationException)
+        {
+            MainProgramHandle = IntPtr.Zero;
+            StaticInitError = ex.Message;
+        }
+
+        // NativeAOT on iOS does not treat "__Internal" as a built-in keyword without DirectPInvoke;
+        // map it once to the main executable handle so statically linked symbols resolve at runtime.
+        if (MainProgramHandle != IntPtr.Zero)
+        {
+            try
+            {
+                NativeLibrary.SetDllImportResolver(typeof(IosFilePickerBridge).Assembly, ResolveNativeLibrary);
+            }
+            catch (InvalidOperationException)
+            {
+                // Ignore if a resolver was already registered for this assembly.
+            }
+        }
+
+        if (MainProgramHandle == IntPtr.Zero)
+        {
+            string reason = string.IsNullOrEmpty(StaticInitError)
+                ? "NativeLibrary.GetMainProgramHandle returned null handle."
+                : $"Failed to obtain main program handle: {StaticInitError}";
+            PickerExportsAvailable = false;
+            PickerProbeError = reason;
+            PendingBatchExportsAvailable = false;
+            PendingBatchProbeError = reason;
+            return;
+        }
+
+        PickerExportsAvailable = TryProbeExports(
+            MainProgramHandle,
+            out PickerProbeError,
+            "lwsmf_ios_present_import_picker",
+            "lwsmf_ios_present_export_picker",
+            "lwsmf_ios_poll_picker_result");
+
+        PendingBatchExportsAvailable = TryProbeExports(
+            MainProgramHandle,
+            out PendingBatchProbeError,
+            "lwsmf_ios_poll_pending_batch",
+            "lwsmf_ios_ack_pending_batch");
+    }
+
+    private static nint ResolveNativeLibrary(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
+    {
+        if (string.Equals(libraryName, "__Internal", StringComparison.Ordinal) && MainProgramHandle != IntPtr.Zero)
+        {
+            return MainProgramHandle;
+        }
+        return IntPtr.Zero;
+    }
+
+    private static bool TryProbeExports(nint handle, out string error, params string[] symbolNames)
+    {
+        for (int i = 0; i < symbolNames.Length; i++)
+        {
+            if (!NativeLibrary.TryGetExport(handle, symbolNames[i], out _))
+            {
+                error = $"Missing native export symbol: {symbolNames[i]}";
+                return false;
+            }
+        }
+        error = "";
+        return true;
+    }
 
     [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
     private static extern int lwsmf_ios_present_import_picker();
@@ -31,46 +125,205 @@ public partial class IosFilePickerBridge : RefCounted
         int bufLen,
         out int outStatus);
 
-    public bool IsAvailable() => OperatingSystem.IsIOS();
+    [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int lwsmf_ios_poll_pending_batch(
+        byte[] outBuf,
+        int bufLen);
 
+    [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int lwsmf_ios_ack_pending_batch(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string batchId);
+
+    /// <summary>Returns true when running on iOS and all picker native exports are resolved.</summary>
+    public bool IsAvailable()
+    {
+        if (!OperatingSystem.IsIOS())
+        {
+            return false;
+        }
+        if (!PickerExportsAvailable)
+        {
+            LastError = PickerProbeError;
+            return false;
+        }
+        return true;
+    }
+
+    /// <summary>Presents the iOS UIDocumentPickerViewController for importing a save file.</summary>
     public bool PickImportFile()
     {
-        if (!OperatingSystem.IsIOS())
+        if (!IsAvailable())
         {
+            if (string.IsNullOrEmpty(LastError))
+            {
+                LastError = "iOS native file picker is unavailable on this platform.";
+            }
             return false;
         }
-        return lwsmf_ios_present_import_picker() != 0;
+
+        try
+        {
+            int ok = lwsmf_ios_present_import_picker();
+            if (ok == 0)
+            {
+                LastError = "Native picker is busy or could not be presented.";
+                return false;
+            }
+            LastError = "";
+            return true;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            LastError = ex.Message;
+            return false;
+        }
     }
 
+    /// <summary>Presents the iOS UIDocumentPickerViewController for exporting a staged save file.</summary>
     public bool ExportFile(string sourcePath, string suggestedName)
     {
-        if (!OperatingSystem.IsIOS() || string.IsNullOrEmpty(sourcePath))
+        if (!IsAvailable())
         {
+            if (string.IsNullOrEmpty(LastError))
+            {
+                LastError = "iOS native file picker is unavailable on this platform.";
+            }
             return false;
         }
-        return lwsmf_ios_present_export_picker(sourcePath, suggestedName ?? "") != 0;
+        if (string.IsNullOrEmpty(sourcePath))
+        {
+            LastError = "Export source path is empty.";
+            return false;
+        }
+
+        try
+        {
+            int ok = lwsmf_ios_present_export_picker(sourcePath, suggestedName ?? "");
+            if (ok == 0)
+            {
+                LastError = "Native picker is busy or export source could not be prepared.";
+                return false;
+            }
+            LastError = "";
+            return true;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            LastError = ex.Message;
+            return false;
+        }
     }
 
+    /// <summary>Polls the active picker state; returns an empty shared dictionary when idle.</summary>
     public Godot.Collections.Dictionary PollResult()
+    {
+        if (!IsAvailable())
+        {
+            return EmptyResult();
+        }
+
+        try
+        {
+            if (lwsmf_ios_poll_picker_result(_pollBuf, _pollBuf.Length, out int status) == 0)
+            {
+                return EmptyResult();
+            }
+
+            int nulIndex = Array.IndexOf(_pollBuf, (byte)0);
+            int byteCount = nulIndex >= 0 ? nulIndex : _pollBuf.Length;
+            string path = byteCount > 0 ? Encoding.UTF8.GetString(_pollBuf, 0, byteCount) : "";
+            LastError = "";
+            return new Godot.Collections.Dictionary
+            {
+                ["status"] = status,
+                ["path"] = path,
+            };
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            LastError = ex.Message;
+            return EmptyResult();
+        }
+    }
+
+    /// <summary>Returns the oldest pending iOS Open-In batch JSON payload, or empty string when none exists.</summary>
+    public string PollPendingBatchJson()
+    {
+        if (!OperatingSystem.IsIOS() || !PendingBatchExportsAvailable)
+        {
+            return "";
+        }
+
+        try
+        {
+            int rc = lwsmf_ios_poll_pending_batch(_batchBuf, _batchBuf.Length);
+            if (rc == 0)
+            {
+                return "";
+            }
+
+            byte[] activeBuf = _batchBuf;
+            if (rc < 0)
+            {
+                int needed = -rc;
+                if (needed <= 0 || needed > MaxPendingBatchBufferBytes)
+                {
+                    LastError = $"Pending iOS import batch exceeds buffer limit ({needed} bytes).";
+                    return "";
+                }
+                activeBuf = new byte[needed];
+                rc = lwsmf_ios_poll_pending_batch(activeBuf, activeBuf.Length);
+                if (rc <= 0)
+                {
+                    return "";
+                }
+            }
+
+            int nulIndex = Array.IndexOf(activeBuf, (byte)0);
+            int byteCount = nulIndex >= 0 ? nulIndex : activeBuf.Length;
+            LastError = "";
+            return byteCount > 0 ? Encoding.UTF8.GetString(activeBuf, 0, byteCount) : "";
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            LastError = ex.Message;
+            return "";
+        }
+    }
+
+    /// <summary>Acknowledges and deletes a staged iOS Open-In batch by its batch_id.</summary>
+    public bool AckPendingBatch(string batchId)
     {
         if (!OperatingSystem.IsIOS())
         {
-            return EmptyResult();
+            return false;
+        }
+        if (!PendingBatchExportsAvailable)
+        {
+            LastError = PendingBatchProbeError;
+            return false;
+        }
+        if (string.IsNullOrWhiteSpace(batchId))
+        {
+            LastError = "Batch id is empty.";
+            return false;
         }
 
-        if (lwsmf_ios_poll_picker_result(_pollBuf, _pollBuf.Length, out int status) == 0)
+        try
         {
-            return EmptyResult();
+            int ok = lwsmf_ios_ack_pending_batch(batchId);
+            if (ok != 0)
+            {
+                LastError = "";
+                return true;
+            }
+            return false;
         }
-
-        int nulIndex = Array.IndexOf(_pollBuf, (byte)0);
-        int byteCount = nulIndex >= 0 ? nulIndex : _pollBuf.Length;
-        string path = byteCount > 0 ? Encoding.UTF8.GetString(_pollBuf, 0, byteCount) : "";
-        return new Godot.Collections.Dictionary
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
         {
-            ["status"] = status,
-            ["path"] = path,
-        };
+            LastError = ex.Message;
+            return false;
+        }
     }
 
     private Godot.Collections.Dictionary EmptyResult()

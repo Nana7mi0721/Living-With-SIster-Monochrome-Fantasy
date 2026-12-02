@@ -1,20 +1,35 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <CommonCrypto/CommonDigest.h>
+#import <objc/runtime.h>
 
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define LWSMF_IOS_EXPORT __attribute__((visibility("default"))) __attribute__((used))
+
+extern "C" LWSMF_IOS_EXPORT void lwsmf_ios_handle_open_url(NSURL *url, BOOL isColdStart);
 
 @class LwsmfDocumentPickerDelegate;
 
 namespace {
 
 static constexpr uint64_t kLwsmfMaxImportBytes = 256ULL * 1024ULL * 1024ULL;
+static constexpr uint64_t kLwsmfMaxSingleSaveBytes = 32ULL * 1024ULL * 1024ULL;
+static constexpr NSUInteger kLwsmfMaxBatchFiles = 20;
+static constexpr size_t kLwsmfStreamChunkBytes = 65536;
 static constexpr NSTimeInterval kLwsmfPresentWatchdogSeconds = 1.2;
 static constexpr NSTimeInterval kLwsmfDetachedDebounceSeconds = 0.45;
 static constexpr NSTimeInterval kLwsmfExpiredTempSeconds = 300.0;
+static constexpr NSTimeInterval kLwsmfOrphanStagingSeconds = 24.0 * 3600.0;
+static constexpr NSTimeInterval kLwsmfUrlDedupWindowSeconds = 3.0;
 
 static id LwsmfPickerLock() {
     static NSObject *lockObj = nil;
@@ -23,6 +38,33 @@ static id LwsmfPickerLock() {
         lockObj = [[NSObject alloc] init];
     });
     return lockObj;
+}
+
+static id LwsmfStagingLock() {
+    static NSObject *lockObj = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        lockObj = [[NSObject alloc] init];
+    });
+    return lockObj;
+}
+
+static id LwsmfHookLock() {
+    static NSObject *lockObj = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        lockObj = [[NSObject alloc] init];
+    });
+    return lockObj;
+}
+
+static dispatch_queue_t LwsmfStagingWorkQueue() {
+    static dispatch_queue_t queue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        queue = dispatch_queue_create("com.lwsmf.remake.ios.import_staging", DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
 }
 
 static BOOL sActive = NO;
@@ -40,6 +82,12 @@ static __weak UIViewController *sPresentingRoot = nil;
 static NSString *sExportStagingDir = nil;
 static NSString *sPendingImportDir = nil;
 
+static NSMutableArray<NSDictionary *> *sPendingBatches = nil;
+static BOOL sPendingBatchesLoaded = NO;
+static NSMutableDictionary<NSString *, NSNumber *> *sRecentHandledUrls = nil;
+static NSMutableDictionary<NSString *, NSValue *> *sOriginalImps = nil;
+static NSMutableSet<NSString *> *sHookedClassSelectors = nil;
+
 static NSString *LwsmfSanitizeFilename(NSString *rawName, NSString *fallback) {
     if (rawName == nil || rawName.length == 0) {
         return fallback;
@@ -53,7 +101,7 @@ static NSString *LwsmfSanitizeFilename(NSString *rawName, NSString *fallback) {
     NSCharacterSet *controlChars = [NSCharacterSet controlCharacterSet];
     for (NSUInteger i = 0; i < leaf.length; i++) {
         unichar ch = [leaf characterAtIndex:i];
-        if ([controlChars characterIsMember:ch]) {
+        if ([controlChars characterIsMember:ch] || ch == 0) {
             continue;
         }
         if (ch == '/' || ch == '\\' || ch == ':') {
@@ -63,10 +111,865 @@ static NSString *LwsmfSanitizeFilename(NSString *rawName, NSString *fallback) {
         }
     }
     NSString *trimmed = [cleaned stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    while ([trimmed containsString:@".."]) {
+        trimmed = [trimmed stringByReplacingOccurrencesOfString:@".." withString:@"_"];
+    }
     if (trimmed.length == 0 || [trimmed isEqualToString:@"."] || [trimmed isEqualToString:@".."]) {
         return fallback;
     }
+    if (trimmed.length > 200) {
+        NSString *ext = trimmed.pathExtension;
+        NSString *stem = [trimmed stringByDeletingPathExtension];
+        if (ext.length > 0 && ext.length < 32) {
+            NSUInteger maxStem = 200 - 1 - ext.length;
+            NSString *cutStem = stem.length > maxStem ? [stem substringToIndex:maxStem] : stem;
+            trimmed = [NSString stringWithFormat:@"%@.%@", cutStem, ext];
+        } else {
+            trimmed = [trimmed substringToIndex:200];
+        }
+    }
     return trimmed;
+}
+
+static BOOL LwsmfIsSafeBatchId(NSString *batchId) {
+    if (batchId == nil || batchId.length == 0 || batchId.length > 128) {
+        return NO;
+    }
+    if ([batchId isEqualToString:@"."] || [batchId isEqualToString:@".."] || [batchId containsString:@".."]) {
+        return NO;
+    }
+    if ([batchId containsString:@"/"] || [batchId containsString:@"\\"] || [batchId containsString:@":"]) {
+        return NO;
+    }
+    return YES;
+}
+
+static NSString *LwsmfCanonicalizePath(NSString *path) {
+    if (path == nil || path.length == 0) {
+        return nil;
+    }
+    char resolved[PATH_MAX];
+    if (realpath(path.fileSystemRepresentation, resolved) != nullptr) {
+        return [NSString stringWithUTF8String:resolved];
+    }
+    return path.stringByStandardizingPath;
+}
+
+static NSString *LwsmfStagingRootDir() {
+    NSArray<NSString *> *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+    NSString *cachesDir = caches.firstObject;
+    if (cachesDir == nil || cachesDir.length == 0) {
+        return nil;
+    }
+    return [cachesDir stringByAppendingPathComponent:@"ImportStaging"];
+}
+
+static NSString *LwsmfDocumentsInboxDir() {
+    NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *docsDir = docs.firstObject;
+    if (docsDir == nil || docsDir.length == 0) {
+        return nil;
+    }
+    return LwsmfCanonicalizePath([docsDir stringByAppendingPathComponent:@"Inbox"]);
+}
+
+static NSString *LwsmfPendingManifestPath(NSString *stagingRoot) {
+    if (stagingRoot == nil || stagingRoot.length == 0) {
+        return nil;
+    }
+    return [stagingRoot stringByAppendingPathComponent:@"pending_imports.json"];
+}
+
+static void LwsmfLoadPendingBatchesLocked() {
+    if (sPendingBatchesLoaded) {
+        return;
+    }
+    sPendingBatchesLoaded = YES;
+    sPendingBatches = [NSMutableArray array];
+
+    NSString *manifestPath = LwsmfPendingManifestPath(LwsmfStagingRootDir());
+    if (manifestPath == nil) {
+        return;
+    }
+    NSData *data = [NSData dataWithContentsOfFile:manifestPath];
+    if (data == nil || data.length == 0) {
+        return;
+    }
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    NSArray *items = nil;
+    if ([parsed isKindOfClass:[NSArray class]]) {
+        items = (NSArray *)parsed;
+    } else if ([parsed isKindOfClass:[NSDictionary class]]) {
+        id batchesObj = ((NSDictionary *)parsed)[@"batches"];
+        if ([batchesObj isKindOfClass:[NSArray class]]) {
+            items = (NSArray *)batchesObj;
+        }
+    }
+    if (items == nil) {
+        return;
+    }
+    for (id entry in items) {
+        if (![entry isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        NSDictionary *dict = (NSDictionary *)entry;
+        id batchId = dict[@"batch_id"];
+        if ([batchId isKindOfClass:[NSString class]] && LwsmfIsSafeBatchId((NSString *)batchId)) {
+            [sPendingBatches addObject:dict];
+        }
+    }
+}
+
+static BOOL LwsmfSavePendingBatchesLocked() {
+    NSString *stagingRoot = LwsmfStagingRootDir();
+    NSString *manifestPath = LwsmfPendingManifestPath(stagingRoot);
+    if (stagingRoot == nil || manifestPath == nil) {
+        return NO;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm createDirectoryAtPath:stagingRoot withIntermediateDirectories:YES attributes:nil error:nil]) {
+        return NO;
+    }
+
+    NSDictionary *envelope = @{
+        @"schema_version": @(1),
+        @"batches": sPendingBatches ?: @[],
+    };
+    NSError *jsonErr = nil;
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:envelope
+                                                       options:NSJSONWritingWithoutEscapingSlashes
+                                                         error:&jsonErr];
+    if (jsonData == nil || jsonErr != nil) {
+        return NO;
+    }
+
+    NSString *tmpPath = [stagingRoot stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"pending_imports.json.tmp.%@", NSUUID.UUID.UUIDString]];
+    int fd = open(tmpPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        return NO;
+    }
+    const uint8_t *ptr = (const uint8_t *)jsonData.bytes;
+    size_t remaining = (size_t)jsonData.length;
+    BOOL writeOk = YES;
+    while (remaining > 0) {
+        ssize_t written = write(fd, ptr, remaining);
+        if (written < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            writeOk = NO;
+            break;
+        }
+        ptr += written;
+        remaining -= (size_t)written;
+    }
+    if (writeOk) {
+        (void)fsync(fd);
+    }
+    close(fd);
+
+    if (!writeOk || rename(tmpPath.fileSystemRepresentation, manifestPath.fileSystemRepresentation) != 0) {
+        unlink(tmpPath.fileSystemRepresentation);
+        return NO;
+    }
+    return YES;
+}
+
+static void LwsmfScheduleStagingOrphanCleanupOnce() {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
+            @autoreleasepool {
+                NSString *stagingRoot = LwsmfStagingRootDir();
+                if (stagingRoot == nil || stagingRoot.length == 0) {
+                    return;
+                }
+                NSMutableSet<NSString *> *activeBatchIds = [NSMutableSet set];
+                @synchronized(LwsmfStagingLock()) {
+                    LwsmfLoadPendingBatchesLocked();
+                    for (NSDictionary *batch in sPendingBatches) {
+                        id bid = batch[@"batch_id"];
+                        if ([bid isKindOfClass:[NSString class]]) {
+                            [activeBatchIds addObject:(NSString *)bid];
+                        }
+                    }
+                }
+
+                NSFileManager *fm = [[NSFileManager alloc] init];
+                NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:stagingRoot error:nil];
+                if (entries == nil) {
+                    return;
+                }
+                NSDate *now = [NSDate date];
+                for (NSString *name in entries) {
+                    if ([name isEqualToString:@"pending_imports.json"] || [name hasPrefix:@"pending_imports.json.tmp."]) {
+                        continue;
+                    }
+                    if ([activeBatchIds containsObject:name]) {
+                        continue;
+                    }
+                    NSString *fullPath = [stagingRoot stringByAppendingPathComponent:name];
+                    NSDictionary<NSFileAttributeKey, id> *attrs = [fm attributesOfItemAtPath:fullPath error:nil];
+                    NSDate *mtime = attrs[NSFileModificationDate] ?: attrs[NSFileCreationDate];
+                    if (mtime != nil && [now timeIntervalSinceDate:mtime] >= kLwsmfOrphanStagingSeconds) {
+                        [fm removeItemAtPath:fullPath error:nil];
+                    }
+                }
+            }
+        });
+    });
+}
+
+static BOOL LwsmfCheckAvailableDiskSpace(NSString *dirPath, uint64_t fileBytes) {
+    uint64_t required = 0;
+    if (fileBytes > (UINT64_MAX / 5ULL)) {
+        return NO;
+    }
+    required = (fileBytes * 5ULL + 1ULL) / 2ULL;
+
+    NSURL *dirUrl = [NSURL fileURLWithPath:dirPath isDirectory:YES];
+    NSNumber *availNum = nil;
+    if ([dirUrl getResourceValue:&availNum forKey:NSURLVolumeAvailableCapacityForImportantUsageKey error:nil] && availNum != nil) {
+        return [availNum unsignedLongLongValue] >= required;
+    }
+    if ([dirUrl getResourceValue:&availNum forKey:NSURLVolumeAvailableCapacityKey error:nil] && availNum != nil) {
+        return [availNum unsignedLongLongValue] >= required;
+    }
+    NSDictionary<NSFileAttributeKey, id> *fsAttrs = [[NSFileManager defaultManager] attributesOfFileSystemForPath:dirPath error:nil];
+    NSNumber *freeNum = fsAttrs[NSFileSystemFreeSize];
+    if (freeNum != nil) {
+        return [freeNum unsignedLongLongValue] >= required;
+    }
+    return NO;
+}
+
+static NSString *LwsmfDetectMagic(const uint8_t *header, size_t headerLen, uint64_t totalRead, NSString *fileName) {
+    if (header == nullptr || headerLen == 0 || totalRead == 0) {
+        return @"unknown";
+    }
+
+    if (headerLen >= 4 && header[0] == 'P' && header[1] == 'K' &&
+        ((header[2] == 0x03 && header[3] == 0x04) || (header[2] == 0x05 && header[3] == 0x06))) {
+        return @"zip";
+    }
+
+    size_t pos = 0;
+    if (headerLen >= 3 && header[0] == 0xEF && header[1] == 0xBB && header[2] == 0xBF) {
+        pos = 3;
+    }
+    while (pos < headerLen && (header[pos] == ' ' || header[pos] == '\t' || header[pos] == '\r' || header[pos] == '\n')) {
+        pos++;
+    }
+    if (pos < headerLen && (header[pos] == '{' || header[pos] == '[')) {
+        return @"json_text";
+    }
+
+    if (totalRead > 0x15 && headerLen > 0x15) {
+        uint8_t dec[64];
+        size_t decLen = headerLen < sizeof(dec) ? headerLen : sizeof(dec);
+        memcpy(dec, header, decLen);
+        const uint32_t seeds[3] = { dec[0], dec[3], dec[9] };
+        const size_t steps[3] = { 1, 2, 5 };
+        for (int pass = 0; pass < 3; pass++) {
+            uint32_t state = seeds[pass];
+            size_t step = steps[pass];
+            for (size_t at = 0x14; at < decLen; at += step) {
+                state = state * 214013u + 2531011u;
+                uint32_t rnd = (state >> 16) & 0x7FFFu;
+                dec[at] ^= (uint8_t)((rnd >> 12) & 0xFFu);
+            }
+        }
+        if (dec[0x14] == 0x19) {
+            if (decLen < 0x17) {
+                return @"wolf_sav";
+            }
+            uint16_t nameLen = (uint16_t)(dec[0x15] | ((uint16_t)dec[0x16] << 8));
+            if (nameLen <= 1024) {
+                return @"wolf_sav";
+            }
+        }
+    }
+
+    if (pos < headerLen) {
+        BOOL allBase64 = YES;
+        size_t nonWsCount = 0;
+        for (size_t i = pos; i < headerLen; i++) {
+            uint8_t c = header[i];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                continue;
+            }
+            BOOL isB64 = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                || c == '+' || c == '/' || c == '=';
+            if (!isB64) {
+                allBase64 = NO;
+                break;
+            }
+            nonWsCount++;
+        }
+        if (allBase64 && nonWsCount > 0) {
+            NSString *ext = fileName.pathExtension.lowercaseString ?: @"";
+            BOOL startsLzJson = (pos + 1 < headerLen && header[pos] == 'N' &&
+                (header[pos + 1] == '4' || header[pos + 1] == 'o'));
+            if ([ext isEqualToString:@"rpgsave"] || startsLzJson) {
+                return @"hbox_rpgsave";
+            }
+        }
+    }
+
+    return @"unknown";
+}
+
+static NSString *LwsmfUniqueNameInDir(NSString *dirPath, NSString *baseName) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *candidate = baseName;
+    if (![fm fileExistsAtPath:[dirPath stringByAppendingPathComponent:candidate]]) {
+        return candidate;
+    }
+    NSString *ext = baseName.pathExtension;
+    NSString *stem = [baseName stringByDeletingPathExtension];
+    for (int i = 1; i <= 1000; i++) {
+        candidate = (ext.length > 0)
+            ? [NSString stringWithFormat:@"%@_%d.%@", stem, i, ext]
+            : [NSString stringWithFormat:@"%@_%d", stem, i];
+        if (![fm fileExistsAtPath:[dirPath stringByAppendingPathComponent:candidate]]) {
+            return candidate;
+        }
+    }
+    return [NSString stringWithFormat:@"%@_%@", NSUUID.UUID.UUIDString.lowercaseString, baseName];
+}
+
+static BOOL LwsmfShouldSkipDuplicateUrl(NSURL *url) {
+    NSString *key = url.absoluteString ?: url.path;
+    if (key == nil || key.length == 0) {
+        return YES;
+    }
+    NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
+    @synchronized(LwsmfStagingLock()) {
+        if (sRecentHandledUrls == nil) {
+            sRecentHandledUrls = [NSMutableDictionary dictionary];
+        }
+        NSArray<NSString *> *existingKeys = [sRecentHandledUrls allKeys];
+        for (NSString *k in existingKeys) {
+            NSTimeInterval prev = [sRecentHandledUrls[k] doubleValue];
+            if ((now - prev) > kLwsmfUrlDedupWindowSeconds) {
+                [sRecentHandledUrls removeObjectForKey:k];
+            }
+        }
+        NSNumber *lastSeen = sRecentHandledUrls[key];
+        if (lastSeen != nil && (now - [lastSeen doubleValue]) <= kLwsmfUrlDedupWindowSeconds) {
+            return YES;
+        }
+        sRecentHandledUrls[key] = @(now);
+        return NO;
+    }
+}
+
+static BOOL LwsmfStreamStageSingleUrl(
+    NSURL *sourceUrl,
+    NSString *batchDir,
+    NSString *canonicalBatchDir,
+    NSString *canonicalStagingRoot,
+    NSString *canonicalInboxDir,
+    NSMutableArray<NSDictionary *> *stagedFiles,
+    NSMutableArray<NSString *> *warnings)
+{
+    NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+    __block NSError *coordErr = nil;
+    __block BOOL stagedOk = NO;
+
+    [coordinator coordinateReadingItemAtURL:sourceUrl
+                                  options:0
+                                    error:&coordErr
+                               byAccessor:^(NSURL *newURL) {
+        NSNumber *isDirNum = nil;
+        if ([newURL getResourceValue:&isDirNum forKey:NSURLIsDirectoryKey error:nil] && [isDirNum boolValue]) {
+            [warnings addObject:@"skipped directory url"];
+            return;
+        }
+
+        NSString *srcPath = newURL.path;
+        if (srcPath == nil || srcPath.length == 0) {
+            [warnings addObject:@"skipped url without local path"];
+            return;
+        }
+
+        NSString *canonicalSrc = LwsmfCanonicalizePath(srcPath);
+        if (canonicalStagingRoot != nil && canonicalSrc != nil &&
+            [canonicalSrc hasPrefix:[canonicalStagingRoot stringByAppendingString:@"/"]]) {
+            [warnings addObject:@"rejected self-staging url"];
+            return;
+        }
+
+        NSString *declaredMime = @"application/octet-stream";
+        UTType *utType = nil;
+        if ([newURL getResourceValue:&utType forKey:NSURLContentTypeKey error:nil] && utType != nil) {
+            if (utType.preferredMIMEType != nil && utType.preferredMIMEType.length > 0) {
+                declaredMime = utType.preferredMIMEType;
+            }
+        }
+
+        NSString *rawName = newURL.lastPathComponent ?: sourceUrl.lastPathComponent;
+        NSString *safeBase = LwsmfSanitizeFilename(rawName, @"imported_file");
+        NSString *uniqueName = LwsmfUniqueNameInDir(batchDir, safeBase);
+        if ([uniqueName containsString:@"/"] || [uniqueName containsString:@"\\"] || [uniqueName containsString:@".."]) {
+            [warnings addObject:@"rejected unsafe filename"];
+            return;
+        }
+
+        NSString *destPath = [batchDir stringByAppendingPathComponent:uniqueName];
+        NSString *destParentCanon = LwsmfCanonicalizePath(destPath.stringByDeletingLastPathComponent);
+        if (destParentCanon == nil || ![destParentCanon isEqualToString:canonicalBatchDir]) {
+            [warnings addObject:@"rejected path traversal target"];
+            return;
+        }
+
+        uint64_t expectedBytes = 0;
+        NSNumber *sizeNum = nil;
+        if ([newURL getResourceValue:&sizeNum forKey:NSURLFileSizeKey error:nil] && sizeNum != nil) {
+            expectedBytes = [sizeNum unsignedLongLongValue];
+        } else {
+            struct stat st {};
+            if (stat(srcPath.fileSystemRepresentation, &st) == 0) {
+                if (S_ISDIR(st.st_mode)) {
+                    [warnings addObject:@"skipped directory file"];
+                    return;
+                }
+                expectedBytes = (uint64_t)st.st_size;
+            }
+        }
+
+        BOOL extIsZip = [uniqueName.pathExtension.lowercaseString isEqualToString:@"zip"];
+        if (expectedBytes > kLwsmfMaxImportBytes) {
+            [warnings addObject:[NSString stringWithFormat:@"rejected oversized file (%llu bytes): %@",
+                (unsigned long long)expectedBytes, uniqueName]];
+            return;
+        }
+        uint64_t spaceCheckSize = expectedBytes > 0 ? expectedBytes : (4ULL * 1024ULL * 1024ULL);
+        if (!LwsmfCheckAvailableDiskSpace(batchDir, spaceCheckSize)) {
+            [warnings addObject:[NSString stringWithFormat:@"insufficient disk space for %@", uniqueName]];
+            return;
+        }
+
+        int srcFd = open(srcPath.fileSystemRepresentation, O_RDONLY);
+        if (srcFd < 0) {
+            [warnings addObject:[NSString stringWithFormat:@"failed to open source stream for %@", uniqueName]];
+            return;
+        }
+        int dstFd = open(destPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (dstFd < 0) {
+            close(srcFd);
+            [warnings addObject:[NSString stringWithFormat:@"failed to create staging file for %@", uniqueName]];
+            return;
+        }
+
+        uint8_t *chunk = (uint8_t *)malloc(kLwsmfStreamChunkBytes);
+        if (chunk == nullptr) {
+            close(srcFd);
+            close(dstFd);
+            unlink(destPath.fileSystemRepresentation);
+            [warnings addObject:@"out of memory allocating stream buffer"];
+            return;
+        }
+
+        CC_SHA256_CTX shaCtx;
+        CC_SHA256_Init(&shaCtx);
+        uint8_t header[64];
+        size_t headerLen = 0;
+        uint64_t totalRead = 0;
+        uint64_t hardLimit = kLwsmfMaxImportBytes;
+        BOOL limitResolved = NO;
+        BOOL streamOk = YES;
+
+        while (true) {
+            ssize_t nread = read(srcFd, chunk, kLwsmfStreamChunkBytes);
+            if (nread < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                streamOk = NO;
+                break;
+            }
+            if (nread == 0) {
+                break;
+            }
+
+            if (headerLen < sizeof(header)) {
+                size_t toCopy = sizeof(header) - headerLen;
+                if ((size_t)nread < toCopy) {
+                    toCopy = (size_t)nread;
+                }
+                memcpy(header + headerLen, chunk, toCopy);
+                headerLen += toCopy;
+            }
+
+            if (!limitResolved && headerLen >= 4) {
+                BOOL isZipMagic = (header[0] == 'P' && header[1] == 'K' &&
+                    ((header[2] == 0x03 && header[3] == 0x04) || (header[2] == 0x05 && header[3] == 0x06)));
+                hardLimit = (isZipMagic || extIsZip) ? kLwsmfMaxImportBytes : kLwsmfMaxSingleSaveBytes;
+                limitResolved = YES;
+            }
+
+            totalRead += (uint64_t)nread;
+            if (totalRead > hardLimit) {
+                streamOk = NO;
+                [warnings addObject:[NSString stringWithFormat:@"stream exceeded size limit (%llu bytes): %@",
+                    (unsigned long long)hardLimit, uniqueName]];
+                break;
+            }
+
+            CC_SHA256_Update(&shaCtx, chunk, (CC_LONG)nread);
+
+            const uint8_t *wptr = chunk;
+            size_t wrem = (size_t)nread;
+            while (wrem > 0) {
+                ssize_t nwritten = write(dstFd, wptr, wrem);
+                if (nwritten < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    streamOk = NO;
+                    break;
+                }
+                wptr += nwritten;
+                wrem -= (size_t)nwritten;
+            }
+            if (!streamOk) {
+                break;
+            }
+        }
+
+        free(chunk);
+        close(srcFd);
+        if (streamOk) {
+            (void)fsync(dstFd);
+        }
+        close(dstFd);
+
+        if (!streamOk || totalRead == 0) {
+            unlink(destPath.fileSystemRepresentation);
+            if (totalRead == 0 && streamOk) {
+                [warnings addObject:[NSString stringWithFormat:@"rejected empty file: %@", uniqueName]];
+            }
+            return;
+        }
+
+        if (expectedBytes == 0 && !LwsmfCheckAvailableDiskSpace(batchDir, totalRead)) {
+            unlink(destPath.fileSystemRepresentation);
+            [warnings addObject:[NSString stringWithFormat:@"insufficient disk space after copy for %@", uniqueName]];
+            return;
+        }
+
+        NSString *destCanon = LwsmfCanonicalizePath(destPath);
+        if (destCanon == nil || ![destCanon hasPrefix:[canonicalBatchDir stringByAppendingString:@"/"]]) {
+            unlink(destPath.fileSystemRepresentation);
+            [warnings addObject:@"canonical staging path invariant failed"];
+            return;
+        }
+
+        uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256_Final(digest, &shaCtx);
+        NSMutableString *shaHex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+        for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+            [shaHex appendFormat:@"%02x", digest[i]];
+        }
+
+        NSString *magic = LwsmfDetectMagic(header, headerLen, totalRead, uniqueName);
+        [stagedFiles addObject:@{
+            @"staging_path": destCanon,
+            @"display_name": uniqueName,
+            @"declared_mime": declaredMime,
+            @"detected_magic": magic,
+            @"size_bytes": @(totalRead),
+            @"sha256": shaHex,
+        }];
+        stagedOk = YES;
+
+        // Clean redundant iOS /Documents/Inbox/ copies once safely staged.
+        if (canonicalInboxDir != nil && canonicalSrc != nil &&
+            [canonicalSrc hasPrefix:[canonicalInboxDir stringByAppendingString:@"/"]]) {
+            [[NSFileManager defaultManager] removeItemAtPath:canonicalSrc error:nil];
+        }
+    }];
+
+    if (coordErr != nil && !stagedOk) {
+        [warnings addObject:[NSString stringWithFormat:@"file coordination failed: %@", coordErr.localizedDescription ?: @"unknown"]];
+    }
+    return stagedOk;
+}
+
+static void LwsmfHandleOpenURLs(NSArray<NSURL *> *urls, BOOL isColdStart) {
+    if (urls == nil || urls.count == 0) {
+        return;
+    }
+
+    LwsmfScheduleStagingOrphanCleanupOnce();
+
+    NSMutableArray<NSDictionary *> *accepted = [NSMutableArray array];
+    NSMutableArray<NSString *> *initialWarnings = [NSMutableArray array];
+    for (NSURL *url in urls) {
+        if (![url isKindOfClass:[NSURL class]] || !url.isFileURL) {
+            continue;
+        }
+        if (LwsmfShouldSkipDuplicateUrl(url)) {
+            continue;
+        }
+        if (accepted.count >= kLwsmfMaxBatchFiles) {
+            [initialWarnings addObject:@"batch truncated at 20 files limit"];
+            break;
+        }
+        BOOL scoped = [url startAccessingSecurityScopedResource];
+        [accepted addObject:@{
+            @"url": url,
+            @"scoped": @(scoped),
+        }];
+    }
+
+    if (accepted.count == 0) {
+        return;
+    }
+
+    dispatch_async(LwsmfStagingWorkQueue(), ^{
+        @autoreleasepool {
+            @try {
+                NSString *stagingRoot = LwsmfStagingRootDir();
+                if (stagingRoot == nil || stagingRoot.length == 0) {
+                    return;
+                }
+                NSFileManager *fm = [[NSFileManager alloc] init];
+                if (![fm createDirectoryAtPath:stagingRoot withIntermediateDirectories:YES attributes:nil error:nil]) {
+                    return;
+                }
+                NSString *canonicalStagingRoot = LwsmfCanonicalizePath(stagingRoot);
+                NSString *canonicalInboxDir = LwsmfDocumentsInboxDir();
+
+                NSString *batchId = NSUUID.UUID.UUIDString.lowercaseString;
+                NSString *batchDir = [stagingRoot stringByAppendingPathComponent:batchId];
+                if (![fm createDirectoryAtPath:batchDir withIntermediateDirectories:YES attributes:nil error:nil]) {
+                    return;
+                }
+                NSString *canonicalBatchDir = LwsmfCanonicalizePath(batchDir);
+                if (canonicalBatchDir == nil) {
+                    [fm removeItemAtPath:batchDir error:nil];
+                    return;
+                }
+
+                NSMutableArray<NSDictionary *> *stagedFiles = [NSMutableArray array];
+                NSMutableArray<NSString *> *warnings = [NSMutableArray arrayWithArray:initialWarnings];
+                for (NSDictionary *item in accepted) {
+                    NSURL *url = item[@"url"];
+                    LwsmfStreamStageSingleUrl(
+                        url,
+                        batchDir,
+                        canonicalBatchDir,
+                        canonicalStagingRoot,
+                        canonicalInboxDir,
+                        stagedFiles,
+                        warnings);
+                }
+
+                if (stagedFiles.count == 0) {
+                    [fm removeItemAtPath:batchDir error:nil];
+                    return;
+                }
+
+                NSDictionary *batchPayload = @{
+                    @"schema_version": @(1),
+                    @"batch_id": batchId,
+                    @"source": isColdStart ? @"ios_open_in_cold" : @"ios_open_in_warm",
+                    @"timestamp_utc_ms": @((int64_t)([[NSDate date] timeIntervalSince1970] * 1000.0)),
+                    @"files": stagedFiles,
+                    @"warnings": warnings,
+                };
+
+                @synchronized(LwsmfStagingLock()) {
+                    LwsmfLoadPendingBatchesLocked();
+                    [sPendingBatches addObject:batchPayload];
+                    if (!LwsmfSavePendingBatchesLocked()) {
+                        [sPendingBatches removeLastObject];
+                        [fm removeItemAtPath:batchDir error:nil];
+                    }
+                }
+            } @finally {
+                for (NSDictionary *item in accepted) {
+                    if ([item[@"scoped"] boolValue]) {
+                        NSURL *url = item[@"url"];
+                        [url stopAccessingSecurityScopedResource];
+                    }
+                }
+            }
+        }
+    });
+}
+
+static NSString *LwsmfMethodKey(Class cls, SEL sel) {
+    return [NSString stringWithFormat:@"%p:%s", (__bridge void *)cls, sel_getName(sel)];
+}
+
+static IMP LwsmfFindOriginalImp(id self, SEL _cmd) {
+    @synchronized(LwsmfHookLock()) {
+        if (sOriginalImps == nil) {
+            return nullptr;
+        }
+        Class cls = object_getClass(self);
+        while (cls != Nil) {
+            NSValue *val = sOriginalImps[LwsmfMethodKey(cls, _cmd)];
+            if (val != nil) {
+                return (IMP)[val pointerValue];
+            }
+            cls = class_getSuperclass(cls);
+        }
+        return nullptr;
+    }
+}
+
+static void LwsmfInstallMethodHook(Class cls, SEL sel, IMP newImp, const char *fallbackTypes) {
+    if (cls == Nil || sel == nullptr || newImp == nullptr) {
+        return;
+    }
+    @synchronized(LwsmfHookLock()) {
+        if (sHookedClassSelectors == nil) {
+            sHookedClassSelectors = [NSMutableSet set];
+        }
+        if (sOriginalImps == nil) {
+            sOriginalImps = [NSMutableDictionary dictionary];
+        }
+        NSString *key = LwsmfMethodKey(cls, sel);
+        if ([sHookedClassSelectors containsObject:key]) {
+            return;
+        }
+        [sHookedClassSelectors addObject:key];
+
+        Method m = class_getInstanceMethod(cls, sel);
+        const char *encoding = (m != nullptr) ? method_getTypeEncoding(m) : fallbackTypes;
+        if (class_addMethod(cls, sel, newImp, encoding)) {
+            if (m != nullptr) {
+                IMP superImp = method_getImplementation(m);
+                if (superImp != nullptr && superImp != newImp) {
+                    sOriginalImps[key] = [NSValue valueWithPointer:(const void *)superImp];
+                }
+            }
+        } else if (m != nullptr) {
+            IMP origImp = method_setImplementation(m, newImp);
+            if (origImp != nullptr && origImp != newImp) {
+                sOriginalImps[key] = [NSValue valueWithPointer:(const void *)origImp];
+            }
+        }
+    }
+}
+
+static BOOL lwsmf_application_didFinishLaunching(
+    id self, SEL _cmd, UIApplication *application, NSDictionary *launchOptions)
+{
+    id launchUrl = launchOptions[UIApplicationLaunchOptionsURLKey];
+    if ([launchUrl isKindOfClass:[NSURL class]]) {
+        lwsmf_ios_handle_open_url((NSURL *)launchUrl, YES);
+    }
+    IMP orig = LwsmfFindOriginalImp(self, _cmd);
+    if (orig != nullptr) {
+        return ((BOOL (*)(id, SEL, UIApplication *, NSDictionary *))orig)(self, _cmd, application, launchOptions);
+    }
+    return YES;
+}
+
+static BOOL lwsmf_application_openURL_options(
+    id self, SEL _cmd, UIApplication *app, NSURL *url, NSDictionary<UIApplicationOpenURLOptionsKey, id> *options)
+{
+    if ([url isKindOfClass:[NSURL class]]) {
+        lwsmf_ios_handle_open_url(url, NO);
+    }
+    IMP orig = LwsmfFindOriginalImp(self, _cmd);
+    if (orig != nullptr) {
+        return ((BOOL (*)(id, SEL, UIApplication *, NSURL *, NSDictionary *))orig)(self, _cmd, app, url, options);
+    }
+    return YES;
+}
+
+static void lwsmf_scene_willConnectToSession(
+    id self, SEL _cmd, UIScene *scene, UISceneSession *session, UISceneConnectionOptions *connectionOptions)
+{
+    if (connectionOptions != nil && connectionOptions.URLContexts.count > 0) {
+        NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithCapacity:connectionOptions.URLContexts.count];
+        for (UIOpenURLContext *ctx in connectionOptions.URLContexts) {
+            if (ctx.URL != nil) {
+                [urls addObject:ctx.URL];
+            }
+        }
+        LwsmfHandleOpenURLs(urls, YES);
+    }
+    IMP orig = LwsmfFindOriginalImp(self, _cmd);
+    if (orig != nullptr) {
+        ((void (*)(id, SEL, UIScene *, UISceneSession *, UISceneConnectionOptions *))orig)(
+            self, _cmd, scene, session, connectionOptions);
+    }
+}
+
+static void lwsmf_scene_openURLContexts(
+    id self, SEL _cmd, UIScene *scene, NSSet<UIOpenURLContext *> *URLContexts)
+{
+    if (URLContexts != nil && URLContexts.count > 0) {
+        NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithCapacity:URLContexts.count];
+        for (UIOpenURLContext *ctx in URLContexts) {
+            if (ctx.URL != nil) {
+                [urls addObject:ctx.URL];
+            }
+        }
+        LwsmfHandleOpenURLs(urls, NO);
+    }
+    IMP orig = LwsmfFindOriginalImp(self, _cmd);
+    if (orig != nullptr) {
+        ((void (*)(id, SEL, UIScene *, NSSet<UIOpenURLContext *> *))orig)(self, _cmd, scene, URLContexts);
+    }
+}
+
+static void LwsmfHookApplicationDelegate(id delegate) {
+    if (delegate == nil) {
+        return;
+    }
+    Class cls = [delegate class];
+    LwsmfInstallMethodHook(
+        cls,
+        @selector(application:didFinishLaunchingWithOptions:),
+        (IMP)lwsmf_application_didFinishLaunching,
+        "B@:@@");
+    LwsmfInstallMethodHook(
+        cls,
+        @selector(application:openURL:options:),
+        (IMP)lwsmf_application_openURL_options,
+        "B@:@@@");
+}
+
+static void LwsmfHookSceneDelegate(id delegate) {
+    if (delegate == nil) {
+        return;
+    }
+    Class cls = [delegate class];
+    LwsmfInstallMethodHook(
+        cls,
+        @selector(scene:willConnectToSession:options:),
+        (IMP)lwsmf_scene_willConnectToSession,
+        "v@:@@@");
+    LwsmfInstallMethodHook(
+        cls,
+        @selector(scene:openURLContexts:),
+        (IMP)lwsmf_scene_openURLContexts,
+        "v@:@@");
+}
+
+static void lwsmf_UIApplication_setDelegate(id self, SEL _cmd, id<UIApplicationDelegate> delegate) {
+    LwsmfHookApplicationDelegate(delegate);
+    IMP orig = LwsmfFindOriginalImp(self, _cmd);
+    if (orig != nullptr) {
+        ((void (*)(id, SEL, id<UIApplicationDelegate>))orig)(self, _cmd, delegate);
+    }
+}
+
+static void lwsmf_UIScene_setDelegate(id self, SEL _cmd, id<UISceneDelegate> delegate) {
+    LwsmfHookSceneDelegate(delegate);
+    IMP orig = LwsmfFindOriginalImp(self, _cmd);
+    if (orig != nullptr) {
+        ((void (*)(id, SEL, id<UISceneDelegate>))orig)(self, _cmd, delegate);
+    }
 }
 
 static UIViewController *LwsmfFindRootViewController() {
@@ -277,6 +1180,31 @@ static void LwsmfScheduleTempCleanupOnce() {
 
 }  // namespace
 
+@interface LwsmfIosUrlHook : NSObject
+@end
+
+@implementation LwsmfIosUrlHook
+
++ (void)load {
+    // Hook UIApplication/UIScene setDelegate: early so cold-start and warm-start Open-In URLs
+    // are captured regardless of Godot's internal delegate class name.
+    LwsmfInstallMethodHook(
+        [UIApplication class],
+        @selector(setDelegate:),
+        (IMP)lwsmf_UIApplication_setDelegate,
+        "v@:@");
+    Class sceneCls = NSClassFromString(@"UIScene");
+    if (sceneCls != Nil) {
+        LwsmfInstallMethodHook(
+            sceneCls,
+            @selector(setDelegate:),
+            (IMP)lwsmf_UIScene_setDelegate,
+            "v@:@");
+    }
+}
+
+@end
+
 @interface LwsmfDocumentPickerDelegate : NSObject <UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate>
 @property (nonatomic, assign) uint64_t generation;
 @property (nonatomic, assign) BOOL isExport;
@@ -412,6 +1340,96 @@ static void LwsmfScheduleTempCleanupOnce() {
 @end
 
 extern "C" {
+
+LWSMF_IOS_EXPORT void lwsmf_ios_handle_open_url(NSURL *url, BOOL isColdStart) {
+    @autoreleasepool {
+        if (url != nil) {
+            LwsmfHandleOpenURLs(@[url], isColdStart);
+        }
+    }
+}
+
+LWSMF_IOS_EXPORT int lwsmf_ios_poll_pending_batch(char *out_buf, int buf_len) {
+    @autoreleasepool {
+        LwsmfScheduleStagingOrphanCleanupOnce();
+        if (out_buf == nullptr || buf_len <= 0) {
+            return 0;
+        }
+        out_buf[0] = '\0';
+
+        @synchronized(LwsmfStagingLock()) {
+            LwsmfLoadPendingBatchesLocked();
+            if (sPendingBatches == nil || sPendingBatches.count == 0) {
+                return 0;
+            }
+
+            NSDictionary *firstBatch = sPendingBatches.firstObject;
+            NSError *err = nil;
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:firstBatch
+                                                               options:NSJSONWritingWithoutEscapingSlashes
+                                                                 error:&err];
+            if (jsonData == nil || err != nil) {
+                [sPendingBatches removeObjectAtIndex:0];
+                LwsmfSavePendingBatchesLocked();
+                return 0;
+            }
+
+            size_t len = (size_t)jsonData.length;
+            if (len + 1 > (size_t)buf_len) {
+                if (len + 1 > (size_t)INT_MAX) {
+                    return 0;
+                }
+                return -(int)(len + 1);
+            }
+
+            memcpy(out_buf, jsonData.bytes, len);
+            out_buf[len] = '\0';
+            return 1;
+        }
+    }
+}
+
+LWSMF_IOS_EXPORT int lwsmf_ios_ack_pending_batch(const char *batch_id) {
+    @autoreleasepool {
+        if (batch_id == nullptr || batch_id[0] == '\0') {
+            return 0;
+        }
+        NSString *batchId = [NSString stringWithUTF8String:batch_id];
+        if (!LwsmfIsSafeBatchId(batchId)) {
+            return 0;
+        }
+
+        BOOL removed = NO;
+        @synchronized(LwsmfStagingLock()) {
+            LwsmfLoadPendingBatchesLocked();
+            if (sPendingBatches != nil) {
+                for (NSUInteger i = 0; i < sPendingBatches.count; i++) {
+                    id entryId = sPendingBatches[i][@"batch_id"];
+                    if ([entryId isKindOfClass:[NSString class]] && [(NSString *)entryId isEqualToString:batchId]) {
+                        [sPendingBatches removeObjectAtIndex:i];
+                        removed = YES;
+                        break;
+                    }
+                }
+                if (removed) {
+                    LwsmfSavePendingBatchesLocked();
+                }
+            }
+        }
+
+        NSString *stagingRoot = LwsmfStagingRootDir();
+        if (stagingRoot != nil && stagingRoot.length > 0) {
+            NSString *batchDir = [stagingRoot stringByAppendingPathComponent:batchId];
+            NSFileManager *fm = [NSFileManager defaultManager];
+            if ([fm fileExistsAtPath:batchDir]) {
+                [fm removeItemAtPath:batchDir error:nil];
+                removed = YES;
+            }
+        }
+
+        return removed ? 1 : 0;
+    }
+}
 
 LWSMF_IOS_EXPORT int lwsmf_ios_present_import_picker(void) {
     @autoreleasepool {
