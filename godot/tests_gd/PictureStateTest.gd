@@ -837,6 +837,7 @@ func _ready() -> void:
 	_test_draw_opacity_and_inplace_text_update()
 	_test_audit_remediation_regressions(stage)
 	_test_text_outline_and_vertical_layout(stage)
+	_test_ce94_save_sd_swap_rebase(stage)
 
 	await get_tree().process_frame
 	await get_tree().process_frame
@@ -1106,6 +1107,78 @@ func _test_text_outline_and_vertical_layout(stage: PictureStage) -> void:
 		if raw_ascent > float(px) * PictureTextLayout.BASELINE_ASCENT_RATIO + 0.5:
 			check(baseline_y < raw_ascent - 0.5,
 				"single-line px=%d lifts baseline above raw TTF ascent %.2f (got %.2f)" % [px, raw_ascent, baseline_y])
+
+
+func _test_ce94_save_sd_swap_rebase(stage: PictureStage) -> void:
+	# CE94 swaps DLC_data/save_SD_* onto a slot whose 115px fit scale was measured from an earlier portrait.
+	stage.clear_pictures()
+	var slot := 12054
+	stage.draw_picture(slot, 0, "CharaChip/[Chara]Hero3_USM.png", "",
+		[0, 1, 1, 1, 0, 288, 136, 0, 0], 0, 1)
+	var measured_w := int(stage.picture_state(slot, 2))
+	var measured_h := int(stage.picture_state(slot, 3))
+	check(measured_w == 84 and measured_h == 76,
+		"probe chara portrait reports 84x76 base size (got %dx%d)" % [measured_w, measured_h])
+
+	stage.draw_picture(slot, 0, "CharaChip/[Chara]Hero3_USM.png", "",
+		[0, 1, 1, 1, 0, 288, 136, 136, 0, 0, 0, 0, 0, 100, 100, 100, 151],
+		0, 1, [], {"scale_mode": 3})
+	stage.draw_picture(slot, 0, "DLC_data/save_SD_start.png", "",
+		[0, 1, 1, 1, 0, 288, 136, 136, 0, 0, 0, 0, 0, 100, 100, 100, 151],
+		0, 0, [], {"scale_mode": 3})
+	stage.draw_picture(slot, 1, "", "",
+		[0, PictureStage.UNCHANGED, PictureStage.UNCHANGED, PictureStage.UNCHANGED, 255,
+			PictureStage.UNCHANGED, PictureStage.UNCHANGED, PictureStage.UNCHANGED, 0],
+		0, 0, [], {"scale_mode": 4})
+
+	var sd_rect := stage.picture_rect(slot)
+	var sd_state: Dictionary = stage._states.get(slot, {}).get("current", {})
+	check(int(sd_state.get("scale", -1)) == 57 and int(sd_state.get("scale_y", -1)) == 57,
+		"save_SD swap rebases scale from 136,151 (84x76) to 57,57 (200x200) (got %s,%s)" % [
+			str(sd_state.get("scale", -1)), str(sd_state.get("scale_y", -1))])
+	check(sd_rect.size.is_equal_approx(Vector2(114.0, 114.0)),
+		"save_SD slot renders at 114x114 instead of 272x302 (got %s)" % str(sd_rect.size))
+	var dump_text := stage.dump_pictures(false)
+	check(dump_text.contains("DLC_data/save_SD_start.png | 200x200 | 1.00 | 1x1 | 200x200 | 57,57"),
+		"dump_pictures reports 200x200 base and 57,57 scale after save_SD swap")
+
+	# Headless track_picture path matches draw_picture normalization.
+	stage.clear_pictures()
+	stage.track_picture(slot, 0, "CharaChip/[Chara]Hero3_USM.png", "",
+		[0, 1, 1, 1, 0, 288, 136, 136, 0, 0, 0, 0, 0, 100, 100, 100, 151],
+		0, 1, [], {"scale_mode": 3})
+	stage.track_picture(slot, 0, "DLC_data/save_SD_start.png", "",
+		[0, 1, 1, 1, 0, 288, 136, 136, 0, 0, 0, 0, 0, 100, 100, 100, 151],
+		0, 0, [], {"scale_mode": 3})
+	var tracked_state: Dictionary = stage._states.get(slot, {}).get("current", {})
+	check(int(tracked_state.get("scale", -1)) == 57 and int(tracked_state.get("scale_y", -1)) == 57,
+		"track_picture rebases save_SD swap to 57,57 (got %s,%s)" % [
+			str(tracked_state.get("scale", -1)), str(tracked_state.get("scale_y", -1))])
+
+	# Guards: same-size swap keeps 57,57; fresh slot and save_SD->save_SD preserve explicit scale.
+	stage.clear_pictures()
+	stage.draw_picture(12074, 0, "SystemFile/charicon.png", "",
+		[0, 1, 1, 1, 255, 288, 251, 57, 0, 0, 0, 0, 0, 100, 100, 100, 57],
+		0, 1, [], {"scale_mode": 3})
+	stage.draw_picture(12074, 0, "DLC_data/save_SD_start.png", "",
+		[0, 1, 1, 1, 255, 288, 251, 57, 0, 0, 0, 0, 0, 100, 100, 100, 57],
+		0, 0, [], {"scale_mode": 3})
+	var same_size_state: Dictionary = stage._states.get(12074, {}).get("current", {})
+	check(int(same_size_state.get("scale", -1)) == 57 and int(same_size_state.get("scale_y", -1)) == 57,
+		"200x200 charicon -> save_SD swap preserves 57,57")
+
+	stage.draw_picture(12114, 0, "DLC_data/save_SD_start.png", "",
+		[0, 1, 1, 1, 255, 288, 481, 120, 0, 0, 0, 0, 0, 100, 100, 100, 120],
+		0, 0, [], {"scale_mode": 3})
+	var direct_state: Dictionary = stage._states.get(12114, {}).get("current", {})
+	check(int(direct_state.get("scale", -1)) == 120 and int(direct_state.get("scale_y", -1)) == 120,
+		"direct save_SD draw onto empty slot preserves explicit 120,120 scale")
+	stage.draw_picture(12114, 0, "DLC_data/save_SD_start.png", "",
+		[0, 1, 1, 1, 255, 288, 481, 120, 0, 0, 0, 0, 0, 100, 100, 100, 120],
+		0, 0, [], {"scale_mode": 3})
+	var sd_to_sd_state: Dictionary = stage._states.get(12114, {}).get("current", {})
+	check(int(sd_to_sd_state.get("scale", -1)) == 120 and int(sd_to_sd_state.get("scale_y", -1)) == 120,
+		"save_SD -> save_SD redraw preserves explicit 120,120 scale")
 
 
 func _remove_dir_recursive(path: String) -> void:

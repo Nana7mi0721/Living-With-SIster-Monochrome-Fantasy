@@ -6,6 +6,7 @@ extends RefCounted
 const SAVE_ARCHIVE_MAX_BYTES := 256 * 1024 * 1024
 const SAVE_ARCHIVE_MAX_ENTRIES := 256
 const SAVE_ARCHIVE_MAX_ENTRY_BYTES := 32 * 1024 * 1024
+const MAX_VISIBLE_SAVE_SLOTS := 32
 const URI_COPY_CHUNK_BYTES := 1024 * 1024
 
 
@@ -729,6 +730,7 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 	var detected_version := 0
 	var losses: Array[String] = []
 	var issues: Array[String] = []
+	var skipped_over_limit: Array[String] = []
 	var summary := ""
 	var has_hbox_bundle := false
 	var has_quicksave := false
@@ -754,6 +756,10 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 
 		var thumb_slot := thumbnail_slot_from_name(leaf_lower)
 		if thumb_slot > 0:
+			if thumb_slot > MAX_VISIBLE_SAVE_SLOTS:
+				var skip_thumb := "save%d.jpg" % thumb_slot
+				_append_unique_strings(issues, ["已跳过超出 %d 槽显示上限的缩略图 %s" % [MAX_VISIBLE_SAVE_SLOTS, skip_thumb]])
+				continue
 			if not is_valid_jpeg_bytes(data):
 				issues.append("忽略无效缩略图：%s" % leaf)
 				continue
@@ -802,9 +808,15 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 				if not detected_formats.has("hbox.rmmv"):
 					detected_formats.append("hbox.rmmv")
 			for bs in bundle_slots:
+				var b_target := "save_%02d.json" % bs
+				if bs > MAX_VISIBLE_SAVE_SLOTS:
+					var b_label := "save_%02d" % bs
+					_append_unique_strings(issues, ["已跳过超出 %d 槽显示上限的存档 %s" % [MAX_VISIBLE_SAVE_SLOTS, b_label]])
+					if not skipped_over_limit.has(b_label):
+						skipped_over_limit.append(b_label)
+					continue
 				if not slots.has(bs):
 					slots.append(bs)
-				var b_target := "save_%02d.json" % bs
 				if seen_targets.has(b_target):
 					issues.append("压缩包内存在重复槽位目标：%s" % b_target)
 				seen_targets[b_target] = true
@@ -864,6 +876,12 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 				if r_slot <= 0:
 					reader.close()
 					return {"ok": false, "error": "不支持的 HBOX 存档槽位名：%s" % leaf}
+				if r_slot > MAX_VISIBLE_SAVE_SLOTS:
+					var r_label := "save_%02d" % r_slot
+					_append_unique_strings(issues, ["已跳过超出 %d 槽显示上限的存档 %s" % [MAX_VISIBLE_SAVE_SLOTS, r_label]])
+					if not skipped_over_limit.has(r_label):
+						skipped_over_limit.append(r_label)
+					continue
 				slot_entries.append(entry_name)
 				if not slots.has(r_slot):
 					slots.append(r_slot)
@@ -899,6 +917,12 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 				has_quicksave = true
 			else:
 				var j_slot := slot_from_entry_name(leaf_lower)
+				if j_slot > MAX_VISIBLE_SAVE_SLOTS:
+					var j_label := "save_%02d" % j_slot
+					_append_unique_strings(issues, ["已跳过超出 %d 槽显示上限的存档 %s" % [MAX_VISIBLE_SAVE_SLOTS, j_label]])
+					if not skipped_over_limit.has(j_label):
+						skipped_over_limit.append(j_label)
+					continue
 				if j_slot > 0:
 					slot_entries.append(entry_name)
 					if not slots.has(j_slot):
@@ -959,6 +983,12 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 				if sav_slot <= 0:
 					reader.close()
 					return {"ok": false, "error": "不支持的原版存档槽位名：%s" % leaf}
+				if sav_slot > MAX_VISIBLE_SAVE_SLOTS:
+					var s_label := "save_%02d" % sav_slot
+					_append_unique_strings(issues, ["已跳过超出 %d 槽显示上限的存档 %s" % [MAX_VISIBLE_SAVE_SLOTS, s_label]])
+					if not skipped_over_limit.has(s_label):
+						skipped_over_limit.append(s_label)
+					continue
 				slot_entries.append(entry_name)
 				if not slots.has(sav_slot):
 					slots.append(sav_slot)
@@ -973,6 +1003,10 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 	reader.close()
 	var has_any_save := not slot_entries.is_empty() or not system_entries.is_empty() or has_hbox_bundle or has_quicksave
 	if valid_names.is_empty() or not has_any_save:
+		if not skipped_over_limit.is_empty():
+			return {"ok": false, "error": "已跳过超出 %d 槽显示上限的存档 %s，未找到可导入的 1..%d 槽存档" % [
+				MAX_VISIBLE_SAVE_SLOTS, "、".join(skipped_over_limit), MAX_VISIBLE_SAVE_SLOTS
+			]}
 		return {"ok": false, "error": "压缩包内未找到有效存档文件"}
 	slots.sort()
 	var format_id := "unknown"
@@ -1368,11 +1402,14 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 	# system variables (NG+ var550, clear unlocks) are never overwritten by slot syncs.
 	var regular_entries: Array[String] = []
 	var system_entries: Array[String] = []
+	var global_rpgsave_entry := ""
 	for entry_name in reader.get_files():
 		if entry_name.ends_with("/") or is_ignorable_save_archive_entry(entry_name) or not is_valid_save_archive_entry(entry_name):
 			continue
 		var leaf_lower := entry_name.replace("\\", "/").get_file().to_lower()
-		if is_system_entry_name(leaf_lower):
+		if leaf_lower == "global.rpgsave":
+			global_rpgsave_entry = entry_name
+		elif is_system_entry_name(leaf_lower):
 			system_entries.append(entry_name)
 		else:
 			regular_entries.append(entry_name)
@@ -1385,6 +1422,10 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 	var issues: Array[String] = _to_string_array(check.get("issues", []))
 	var fail_error := ""
 	var matched_session: Object = session_ctrl if _session_matches_save_dir(session_ctrl, save_dir) else null
+	if not global_rpgsave_entry.is_empty():
+		var global_bytes := reader.read_file(global_rpgsave_entry)
+		if not global_bytes.is_empty() and global_bytes.size() <= SAVE_ARCHIVE_MAX_ENTRY_BYTES:
+			write_bytes_atomic(stage_dir.path_join("global.rpgsave"), global_bytes)
 
 	for entry_name in ordered_entries:
 		var data := reader.read_file(entry_name)
@@ -1393,6 +1434,9 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 
 		var thumb_slot := thumbnail_slot_from_name(leaf_lower)
 		if thumb_slot > 0:
+			if thumb_slot > MAX_VISIBLE_SAVE_SLOTS:
+				_append_unique_strings(issues, ["已跳过超出 %d 槽显示上限的缩略图 save%d.jpg" % [MAX_VISIBLE_SAVE_SLOTS, thumb_slot]])
+				continue
 			if not is_valid_jpeg_bytes(data):
 				issues.append("跳过无效缩略图：%s" % leaf)
 				continue
@@ -1424,8 +1468,15 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 			continue
 
 		if leaf_lower.ends_with(".sav") or leaf_lower.ends_with(".rpgsave"):
+			if not is_system_entry_name(leaf_lower):
+				var pre_slot := slot_from_entry_name(leaf_lower)
+				if pre_slot > MAX_VISIBLE_SAVE_SLOTS:
+					_append_unique_strings(issues, ["已跳过超出 %d 槽显示上限的存档 save_%02d" % [MAX_VISIBLE_SAVE_SLOTS, pre_slot]])
+					continue
 			var ext := "sav" if leaf_lower.ends_with(".sav") else "rpgsave"
-			var tmp_file := stage_dir.path_join("apply_%d.%s" % [imported, ext])
+			var slot_num := -1 if is_system_entry_name(leaf_lower) else slot_from_entry_name(leaf_lower)
+			var tmp_name := ("file%d.rpgsave" % slot_num) if (ext == "rpgsave" and slot_num > 0) else ("apply_%d.%s" % [imported, ext])
+			var tmp_file := stage_dir.path_join(tmp_name)
 			if not write_bytes_atomic(tmp_file, data):
 				fail_error = "暂存存档失败：%s" % leaf
 				break
@@ -1436,7 +1487,6 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 					sys_target = "System.json"
 				res = _import_system_file_via_session(tmp_file, leaf_lower, sys_target, matched_session)
 			else:
-				var slot_num := slot_from_entry_name(leaf_lower)
 				if slot_num <= 0:
 					res = {"ok": false, "error": "非法存档槽位号：%s" % leaf}
 				else:
@@ -1449,6 +1499,11 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 			continue
 
 		var sys_json := retail_system_target_name(leaf_lower)
+		if sys_json.is_empty() and leaf_lower != "quicksave.json":
+			var json_slot := slot_from_entry_name(leaf_lower)
+			if json_slot > MAX_VISIBLE_SAVE_SLOTS:
+				_append_unique_strings(issues, ["已跳过超出 %d 槽显示上限的存档 save_%02d" % [MAX_VISIBLE_SAVE_SLOTS, json_slot]])
+				continue
 		var target_leaf := sys_json if not sys_json.is_empty() else leaf_lower
 		if not write_bytes_atomic(save_dir.path_join(target_leaf), data):
 			fail_error = "写入存档文件失败：%s" % target_leaf
@@ -1481,8 +1536,8 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 
 
 static func apply_single_import_to_slot(inspect_info: Dictionary, path: String, target_slot: int, save_dir: String, session_ctrl: Object = null) -> Dictionary:
-	if target_slot < 1 or target_slot > 99:
-		return {"ok": false, "error": "目标栏位必须在 1..99 之间", "imported": 0}
+	if target_slot < 1 or target_slot > MAX_VISIBLE_SAVE_SLOTS:
+		return {"ok": false, "error": "目标栏位必须在 1..%d 之间" % MAX_VISIBLE_SAVE_SLOTS, "imported": 0}
 	var source_kind := str(inspect_info.get("source_kind", "file"))
 	if source_kind == "zip":
 		var cd_check := _preflight_zip_central_directory(path)
@@ -1515,8 +1570,15 @@ static func apply_single_import_to_slot(inspect_info: Dictionary, path: String, 
 			return {"ok": false, "error": "无法打开压缩包", "imported": 0}
 		var save_bytes := reader.read_file(entry_name)
 		var thumb_bytes := reader.read_file(thumb_entry) if not thumb_entry.is_empty() else PackedByteArray()
+		var global_bytes := PackedByteArray()
+		for z_entry in reader.get_files():
+			if not z_entry.ends_with("/") and is_valid_save_archive_entry(z_entry) \
+					and z_entry.replace("\\", "/").get_file().to_lower() == "global.rpgsave":
+				global_bytes = reader.read_file(z_entry)
+				break
 		reader.close()
-		if save_bytes.size() > SAVE_ARCHIVE_MAX_ENTRY_BYTES or thumb_bytes.size() > SAVE_ARCHIVE_MAX_ENTRY_BYTES:
+		if save_bytes.size() > SAVE_ARCHIVE_MAX_ENTRY_BYTES or thumb_bytes.size() > SAVE_ARCHIVE_MAX_ENTRY_BYTES \
+				or global_bytes.size() > SAVE_ARCHIVE_MAX_ENTRY_BYTES:
 			remove_dir_recursive(snap_dir)
 			return {"ok": false, "error": "单个文件超过 32 MiB 上限", "imported": 0}
 
@@ -1542,15 +1604,21 @@ static func apply_single_import_to_slot(inspect_info: Dictionary, path: String, 
 			var ext := leaf_lower.get_extension()
 			if ext.is_empty():
 				ext = "bin"
-			var tmp_s := ProjectSettings.globalize_path("user://cache/single_%d.%s" % [Time.get_ticks_usec(), ext])
+			var tmp_dir := ProjectSettings.globalize_path("user://cache/single_stage_%d" % Time.get_ticks_usec())
+			DirAccess.make_dir_recursive_absolute(tmp_dir)
+			var src_slot := slot_from_entry_name(leaf_lower)
+			var staged_name := ("file%d.rpgsave" % src_slot) if (ext == "rpgsave" and src_slot > 0) else ("single.%s" % ext)
+			var tmp_s := tmp_dir.path_join(staged_name)
+			if not global_bytes.is_empty():
+				write_bytes_atomic(tmp_dir.path_join("global.rpgsave"), global_bytes)
 			if write_bytes_atomic(tmp_s, save_bytes):
 				var sres := _import_slot_file_via_session(tmp_s, target_slot, ext == "sav", matched_session)
-				DirAccess.remove_absolute(tmp_s)
 				ok = bool(sres.get("ok", false))
 				err = str(sres.get("error", ""))
 				notice = str(sres.get("notice", ""))
 			else:
 				err = "暂存存档文件失败"
+			remove_dir_recursive(tmp_dir)
 		if not ok:
 			_rollback_save_dir(save_dir, snap)
 			return {"ok": false, "error": err if not err.is_empty() else "单存档导入失败", "imported": 0}

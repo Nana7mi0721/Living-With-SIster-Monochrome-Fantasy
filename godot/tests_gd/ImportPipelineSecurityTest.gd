@@ -43,6 +43,7 @@ func _ready() -> void:
 	_test_qr_code_generator(failures)
 	_test_ios_and_overlays(temp_root.path_join("overlays"), failures)
 	_test_save_transfer_archive_zip_security(temp_root.path_join("zipsec"), failures)
+	await _test_modal_touch_scroll_and_32_slot_limit(temp_root.path_join("bug2_4"), failures)
 
 	_remove_tree(temp_root)
 
@@ -691,6 +692,163 @@ func _test_save_transfer_archive_zip_security(zip_dir: String, failures: Array[S
 	var bomb_res: Dictionary = SaveTransferArchive.inspect_save_zip(bomb_zip, save_dir, null)
 	if bool(bomb_res.get("ok", true)):
 		failures.append("SaveTransferArchive.inspect_save_zip must reject >32 MiB Zip Bomb entry")
+
+
+func _test_modal_touch_scroll_and_32_slot_limit(work_dir: String, failures: Array[String]) -> void:
+	DirAccess.make_dir_recursive_absolute(work_dir)
+	var save_dir := work_dir.path_join("saves")
+	DirAccess.make_dir_recursive_absolute(save_dir)
+	_write_bytes(save_dir.path_join("save_01.json"), "{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"vars\":[0]}".to_utf8_buffer())
+
+	if _PlayOverlays.MAX_VISIBLE_SAVE_SLOTS != 32 or SaveTransferArchive.MAX_VISIBLE_SAVE_SLOTS != 32:
+		failures.append("MAX_VISIBLE_SAVE_SLOTS must be 32 across PlayOverlays and SaveTransferArchive")
+
+	# 1. PlayOverlays 32-slot pagination (4 pages x 8 slots) & >32 single-slot remapping.
+	var overlays = _PlayOverlays.new()
+	add_child(overlays)
+	overlays.open_save_transfer(save_dir, null)
+	overlays._open_import_slot_picker({"format_label": "Steam 版", "suggested_slot": 50})
+	if overlays._transfer_selected_slot != 2:
+		failures.append("single-file suggested_slot=50 with slot 01 occupied must remap to empty slot 2 (got %d)" % overlays._transfer_selected_slot)
+	if overlays._transfer_slot_page_lbl == null or overlays._transfer_slot_page_lbl.text != "第 1 / 4 页（栏位 01 - 08）":
+		failures.append("slot picker page 1 label mismatch: %s" % (overlays._transfer_slot_page_lbl.text if overlays._transfer_slot_page_lbl != null else "null"))
+	overlays._set_import_slot_page(9)
+	if overlays._transfer_slot_page != 3 or overlays._transfer_slot_page_lbl.text != "第 4 / 4 页（栏位 25 - 32）":
+		failures.append("slot picker page must clamp to 0..3 with 25-32 on page 4 (page=%d lbl=%s)" % [
+			overlays._transfer_slot_page, overlays._transfer_slot_page_lbl.text if overlays._transfer_slot_page_lbl != null else ""
+		])
+	if overlays._transfer_slot_next_btn == null or not overlays._transfer_slot_next_btn.disabled:
+		failures.append("slot picker next button must be disabled on page 4")
+	overlays._select_import_slot(50)
+	if overlays._transfer_selected_slot != 32:
+		failures.append("_select_import_slot(50) must clamp to 32 (got %d)" % overlays._transfer_selected_slot)
+
+	# Full 1..32 occupied fallback still stays in 1..32.
+	var full_cache: Dictionary = {}
+	for s in range(1, 33):
+		full_cache[s] = {"slot": s}
+	var full_remap: Dictionary = _PlayOverlays._resolve_suggested_import_slot(50, full_cache)
+	if int(full_remap.get("slot", 0)) < 1 or int(full_remap.get("slot", 0)) > 32:
+		failures.append("full 1..32 fallback must stay in 1..32 (got %s)" % str(full_remap))
+
+	# 2. Native touch drag scrolling in modal ScrollContainer without firing button release.
+	overlays._set_import_slot_page(0)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var slot_scroll: ScrollContainer = overlays._transfer_slot_scroll
+	if slot_scroll == null or overlays._transfer_slot_list_box == null or overlays._transfer_slot_list_box.get_child_count() != 8:
+		failures.append("slot picker must expose 8 buttons per page inside _transfer_slot_scroll")
+	else:
+		var scroll_rect: Rect2 = slot_scroll.get_global_rect()
+		var touch_pos: Vector2 = scroll_rect.get_center()
+		var initial_v: int = slot_scroll.scroll_vertical
+		var selected_before: int = overlays._transfer_selected_slot
+
+		var t_down := InputEventScreenTouch.new()
+		t_down.index = 0
+		t_down.pressed = true
+		t_down.position = touch_pos
+		overlays._input(t_down)
+
+		var t_drag := InputEventScreenDrag.new()
+		t_drag.index = 0
+		t_drag.position = touch_pos + Vector2(0.0, -48.0)
+		overlays._input(t_drag)
+
+		if slot_scroll.scroll_vertical <= initial_v:
+			failures.append("InputEventScreenDrag inside _transfer_slot_scroll must advance scroll_vertical (before=%d after=%d rect=%s)" % [
+				initial_v, slot_scroll.scroll_vertical, str(scroll_rect)
+			])
+
+		var t_up := InputEventScreenTouch.new()
+		t_up.index = 0
+		t_up.pressed = false
+		t_up.position = t_drag.position
+		var release_consumed: bool = overlays._handle_modal_touch_scroll(t_up)
+		if not release_consumed:
+			failures.append("drag release must be consumed to prevent accidental Button.pressed")
+		if overlays._transfer_selected_slot != selected_before:
+			failures.append("touch drag must not change selected slot")
+
+		# Light tap (<12 px) must NOT consume release, and slot button click still selects slot.
+		var tap_down := InputEventScreenTouch.new()
+		tap_down.index = 0
+		tap_down.pressed = true
+		tap_down.position = touch_pos
+		overlays._input(tap_down)
+		var tap_up := InputEventScreenTouch.new()
+		tap_up.index = 0
+		tap_up.pressed = false
+		tap_up.position = touch_pos + Vector2(0.0, 4.0)
+		if overlays._handle_modal_touch_scroll(tap_up):
+			failures.append("light tap without drag must not consume release event")
+		var btn3 := overlays._transfer_slot_list_box.get_child(2) as Button
+		if btn3 != null:
+			btn3.pressed.emit()
+		if overlays._transfer_selected_slot != 3:
+			failures.append("tapping slot 03 button must still select slot 3 (got %d)" % overlays._transfer_selected_slot)
+
+	# 3. SaveTransferArchive rejects >32 target slot and skips >32 entries in batch ZIPs.
+	var valid_single := work_dir.path_join("SaveData50.sav")
+	_write_bytes(valid_single, _make_synthetic_wolf_sav(64))
+	var rej_33: Dictionary = SaveTransferArchive.apply_single_import_to_slot({"source_kind": "file", "format_id": "steam.wolf"}, valid_single, 33, save_dir, null)
+	if bool(rej_33.get("ok", true)) or not str(rej_33.get("error", "")).contains("1..32"):
+		failures.append("apply_single_import_to_slot must reject target_slot > 32: %s" % str(rej_33))
+
+	var mixed_zip := work_dir.path_join("mixed_over32.zip")
+	var zp := ZIPPacker.new()
+	if zp.open(mixed_zip) == OK:
+		zp.start_file("save_02.json")
+		zp.write_file("{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"vars\":[0]}".to_utf8_buffer())
+		zp.close_file()
+		zp.start_file("save_50.json")
+		zp.write_file("{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"vars\":[0]}".to_utf8_buffer())
+		zp.close_file()
+		zp.start_file("save50.jpg")
+		zp.write_file(PackedByteArray([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9]))
+		zp.close_file()
+		zp.close()
+	var insp_mix: Dictionary = SaveTransferArchive.inspect_save_zip(mixed_zip, save_dir, null)
+	var mix_issues: Array = insp_mix.get("issues", [])
+	var mix_slots: Array = insp_mix.get("slots", [])
+	if not bool(insp_mix.get("ok", false)) or mix_slots != [2]:
+		failures.append("inspect_save_zip must keep 1..32 slots and skip >32 slots (got %s)" % str(insp_mix))
+	var saw_skip_msg := false
+	for msg in mix_issues:
+		if str(msg).contains("已跳过超出 32 槽显示上限的存档 save_50"):
+			saw_skip_msg = true
+	if not saw_skip_msg:
+		failures.append("inspect_save_zip must emit Chinese skip issue for save_50 (issues=%s)" % str(mix_issues))
+	var apply_mix: Dictionary = SaveTransferArchive.apply_save_zip(mixed_zip, save_dir, work_dir.path_join("bak"), null)
+	if not bool(apply_mix.get("ok", false)) or not FileAccess.file_exists(save_dir.path_join("save_02.json")) \
+			or FileAccess.file_exists(save_dir.path_join("save_50.json")) or FileAccess.file_exists(save_dir.path_join("save50.jpg")):
+		failures.append("apply_save_zip must write save_02.json and never write save_50.json/save50.jpg (res=%s)" % str(apply_mix))
+
+	var only_50_zip := work_dir.path_join("only_50.zip")
+	_write_single_entry_zip(only_50_zip, "save_50.json", "{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"vars\":[0]}".to_utf8_buffer())
+	var only_50_res: Dictionary = SaveTransferArchive.inspect_save_zip(only_50_zip, save_dir, null)
+	if bool(only_50_res.get("ok", true)) or not str(only_50_res.get("error", "")).contains("已跳过超出 32 槽显示上限的存档 save_50"):
+		failures.append("inspect_save_zip on >32-only ZIP must fail cleanly with Chinese skip message (got %s)" % str(only_50_res))
+
+	# 4. Multi-file batch skips >32 slots and preserves global.rpgsave sibling metadata.
+	var batch_s03 := work_dir.path_join("save_03.json")
+	var batch_s50 := work_dir.path_join("save_50.json")
+	var batch_global := work_dir.path_join("global.rpgsave")
+	_write_bytes(batch_s03, "{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"vars\":[0]}".to_utf8_buffer())
+	_write_bytes(batch_s50, "{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"vars\":[0]}".to_utf8_buffer())
+	_write_bytes(batch_global, "N4IgLgngDgpiBcIYA0ICCAaKBGAXBA".to_utf8_buffer())
+	var multi_res: Dictionary = overlays._inspect_multi_batch_files([
+		{"staging_path": batch_global, "display_name": "global.rpgsave"},
+		{"staging_path": batch_s03, "display_name": "save_03.json"},
+		{"staging_path": batch_s50, "display_name": "save_50.json"},
+	], [])
+	if not bool(multi_res.get("ok", false)) or (multi_res["info"].get("slots", []) as Array) != [3]:
+		failures.append("_inspect_multi_batch_files must accept global.rpgsave + save_03 while skipping save_50 (got %s)" % str(multi_res))
+
+	overlays.close_save_transfer()
+	if overlays._touch_scroll_target != null or overlays._touch_scroll_finger != -1 or overlays._touch_scroll_dragging:
+		failures.append("close_save_transfer must reset touch scroll state")
+	overlays.queue_free()
 
 
 func _make_synthetic_wolf_sav(size_bytes: int) -> PackedByteArray:

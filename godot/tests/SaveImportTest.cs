@@ -86,6 +86,12 @@ public partial class SaveImportTest : Node
             return;
         }
 
+        if (!TryPlaytimeAndSlotLimitTests(rootDir))
+        {
+            GetTree().Quit(11);
+            return;
+        }
+
         GD.Print($"SAVE_IMPORT_OK 8/8 retail saves verified and exported to {reportPath}");
         GetTree().Quit(0);
     }
@@ -1399,25 +1405,27 @@ public partial class SaveImportTest : Node
 
             string dlsiteSlotFile = Path.Combine(tempDir, "SaveData02_142.sav");
             File.WriteAllBytes(dlsiteSlotFile, LegacySaveExporter.ExportSaveState(steamBigBitmap, null, "", LegacySaveExporter.DlsiteFileVersion));
-            if (controller.ImportSaveFileToSlot(dlsiteSlotFile, 0) || controller.ImportSaveFileToSlot(dlsiteSlotFile, 100))
+            if (controller.ImportSaveFileToSlot(dlsiteSlotFile, 0)
+                || controller.ImportSaveFileToSlot(dlsiteSlotFile, 33)
+                || controller.ImportSaveFileToSlot(dlsiteSlotFile, 100))
             {
-                GD.PrintErr("WOLF_MV_FAILED: W8 slot 0 or 100 must be rejected");
+                GD.PrintErr("WOLF_MV_FAILED: W8 slot 0, 33, or 100 must be rejected");
                 return false;
             }
-            if (!controller.ImportSaveFileToSlot(dlsiteSlotFile, 99) || controller.LastError.Length != 0)
+            if (!controller.ImportSaveFileToSlot(dlsiteSlotFile, 32) || controller.LastError.Length != 0)
             {
-                GD.PrintErr($"WOLF_MV_FAILED: W8 slot 99 import failed: {controller.LastError}");
+                GD.PrintErr($"WOLF_MV_FAILED: W8 slot 32 import failed: {controller.LastError}");
                 return false;
             }
 
             // W10: 142 -> 140 drops 276 B trailer while preserving 2,376 bitmap words; 140 -> 142 writes 276 B default trailer.
             string converted140Path = Path.Combine(tempDir, "converted_140.sav");
-            if (!controller.ExportSlotToFormat(99, SaveFormatIds.SteamWolf, converted140Path))
+            if (!controller.ExportSlotToFormat(32, SaveFormatIds.SteamWolf, converted140Path))
             {
                 GD.PrintErr($"WOLF_MV_FAILED: W10 142->140 export failed: {controller.LastError}");
                 return false;
             }
-            var parsedConv140 = LegacySaveImporter.ImportFile(converted140Path, 99, rejectBadChecksum: true);
+            var parsedConv140 = LegacySaveImporter.ImportFile(converted140Path, 32, rejectBadChecksum: true);
             if (parsedConv140.FileVersion != 0x008C
                 || parsedConv140.Recovered.Part2Trailer != null
                 || parsedConv140.Recovered.Part1BitmapWords.Length != 2376
@@ -1455,7 +1463,7 @@ public partial class SaveImportTest : Node
             string dlsiteOutDir = Path.Combine(tempDir, "out_dlsite");
             int dlsiteCount = controller.ExportAllToFormatDir(SaveFormatIds.DlsiteWolf, dlsiteOutDir, false);
             if (dlsiteCount < 2 || !File.Exists(Path.Combine(dlsiteOutDir, "system.sav"))
-                || !File.Exists(Path.Combine(dlsiteOutDir, "SaveData99.sav")))
+                || !File.Exists(Path.Combine(dlsiteOutDir, "SaveData32.sav")))
             {
                 GD.PrintErr($"WOLF_MV_FAILED: ExportAllToFormatDir(dlsite.wolf) failed count={dlsiteCount} err={controller.LastError}");
                 return false;
@@ -2115,6 +2123,164 @@ public partial class SaveImportTest : Node
         }
 
         GD.Print("HARDENING_AND_PERF_OK");
+        return true;
+    }
+
+    private bool TryPlaytimeAndSlotLimitTests(string rootDir)
+    {
+        string dataPath = Path.GetFullPath(Path.Combine(rootDir, "..", "game_data", "programs.json"));
+        string tempDir = Path.Combine(Path.GetTempPath(), "lwsmf_playtime_test_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+
+        var controllerVm = new VmController { Name = "PlaytimeCtrlVm" };
+        AddChild(controllerVm);
+        controllerVm.LoadPrograms(dataPath);
+        var controllerUi = new Godot.Control();
+        AddChild(controllerUi);
+        var controller = new GameSessionController();
+        AddChild(controller);
+        SessionHarness? harness = null;
+        try
+        {
+            string saveDir = Path.Combine(tempDir, "saves");
+            Directory.CreateDirectory(saveDir);
+            string slot1Path = Path.Combine(saveDir, "save_01.json");
+            controller.Setup(controllerVm, controllerUi, slot1Path);
+            if (!controller.Valid)
+            {
+                GD.PrintErr($"PLAYTIME_SLOT_FAILED: GameSessionController.Setup failed: {controller.LastError}");
+                return false;
+            }
+
+            // 1. system._playtime (HH:MM:SS and numeric seconds) and root playtime fallbacks when _framesOnSave is missing or 0.
+            string sysPlaytimeJson = "{\"system\":{\"@\":\"Game_System\",\"_framesOnSave\":0,\"_playtime\":\"01:23:45\"},\"variables\":{\"_data\":[null,1,2,3,10,30,1,500]}}";
+            SaveImportResult sysPtRes = SaveFormatRegistry.HboxRmmv.ImportSlotJson(sysPlaytimeJson, new SaveImportContext());
+            if (!sysPtRes.Ok || sysPtRes.State == null || sysPtRes.State.PlayFrames != 5025L * 60L)
+            {
+                GD.PrintErr($"PLAYTIME_SLOT_FAILED: system._playtime string fallback mismatch (got {sysPtRes.State?.PlayFrames})");
+                return false;
+            }
+
+            string rootPlaytimeJson = "{\"playtime\":1234,\"system\":{\"@\":\"Game_System\"},\"variables\":{\"_data\":[null,1,2,3,10,30,1,500]}}";
+            SaveImportResult rootPtRes = SaveFormatRegistry.HboxRmmv.ImportSlotJson(rootPlaytimeJson, new SaveImportContext());
+            if (!rootPtRes.Ok || rootPtRes.State == null || rootPtRes.State.PlayFrames != 1234L * 60L)
+            {
+                GD.PrintErr($"PLAYTIME_SLOT_FAILED: root playtime numeric fallback mismatch (got {rootPtRes.State?.PlayFrames})");
+                return false;
+            }
+
+            // 2. Sibling global.rpgsave backfill for single-slot file3.rpgsave missing _framesOnSave, plus load -> step -> autosave monotonicity.
+            string hboxStageDir = Path.Combine(tempDir, "hbox_stage");
+            Directory.CreateDirectory(hboxStageDir);
+            string zeroFramesSlotJson = "{\"system\":{\"@\":\"Game_System\",\"_framesOnSave\":0},\"variables\":{\"_data\":[null,1,2,3,12,0,1,777]}}";
+            string file3Path = Path.Combine(hboxStageDir, "file3.rpgsave");
+            File.WriteAllText(file3Path, LzStringCodec.CompressToBase64(zeroFramesSlotJson), AtomicFileIo.Utf8NoBom);
+
+            string globalJson = "[null,null,{\"globalId\":\"RPGMV\",\"playtime\":\"00:10:00\"},{\"globalId\":\"RPGMV\",\"playtime\":\"01:23:45\"}]";
+            string globalCompressed = LzStringCodec.CompressToBase64(globalJson);
+            File.WriteAllText(Path.Combine(hboxStageDir, "global.rpgsave"), globalCompressed, AtomicFileIo.Utf8NoBom);
+
+            if (!controller.ImportSaveFileToSlot(file3Path, 1))
+            {
+                GD.PrintErr($"PLAYTIME_SLOT_FAILED: ImportSaveFileToSlot(file3.rpgsave -> 1) failed: {controller.LastError}");
+                return false;
+            }
+
+            SaveState? importedSlot1 = SaveCodec.Read(slot1Path);
+            if (importedSlot1 == null || importedSlot1.PlayFrames != 5025L * 60L)
+            {
+                GD.PrintErr($"PLAYTIME_SLOT_FAILED: expected save_01.json play_frames == {5025L * 60L}, got {importedSlot1?.PlayFrames}");
+                return false;
+            }
+
+            // Load slot 1 into live SessionHarness, advance 120 frames, and trigger SaveGameToSlot(1) -> must increase monotonically.
+            harness = new SessionHarness(this, dataPath, slot1Path);
+            if (!harness.Session.LoadGame())
+            {
+                GD.PrintErr("PLAYTIME_SLOT_FAILED: LoadGame after HBOX import failed");
+                return false;
+            }
+            for (int f = 0; f < 120; f++)
+            {
+                harness.Session.AdvanceFrame();
+            }
+            if (!harness.Session.SaveGameToSlot(1, refreshUi: false))
+            {
+                GD.PrintErr("PLAYTIME_SLOT_FAILED: SaveGameToSlot(1) after load failed");
+                return false;
+            }
+            SaveState? resavedSlot1 = SaveCodec.Read(slot1Path);
+            if (resavedSlot1 == null || resavedSlot1.PlayFrames < 5025L * 60L + 120L)
+            {
+                GD.PrintErr($"PLAYTIME_SLOT_FAILED: post-load autosave play_frames did not increase monotonically (got {resavedSlot1?.PlayFrames})");
+                return false;
+            }
+
+            // 3. HBOX localStorage bundle backfill from "RPG Global".
+            string bundlePath = Path.Combine(tempDir, "hbox_localstorage.json");
+            var bundleObj = new Dictionary<string, string>
+            {
+                ["RPG File2"] = LzStringCodec.CompressToBase64(zeroFramesSlotJson),
+                ["RPG Global"] = globalCompressed,
+            };
+            File.WriteAllText(bundlePath, JsonSerializer.Serialize(bundleObj, LwsmfJsonContext.SaveIndented.DictionaryStringString), AtomicFileIo.Utf8NoBom);
+            if (controller.ImportHboxBundleToSaveDir(bundlePath) <= 0)
+            {
+                GD.PrintErr($"PLAYTIME_SLOT_FAILED: ImportHboxBundleToSaveDir failed: {controller.LastError}");
+                return false;
+            }
+            SaveState? importedSlot2 = SaveCodec.Read(Path.Combine(saveDir, "save_02.json"));
+            if (importedSlot2 == null || importedSlot2.PlayFrames != 600L * 60L)
+            {
+                GD.PrintErr($"PLAYTIME_SLOT_FAILED: expected bundle slot 2 play_frames == 36000, got {importedSlot2?.PlayFrames}");
+                return false;
+            }
+
+            // 4. MaxVisibleSaveSlots == 32 enforcement across import/export/listing.
+            int maxVisibleSlots = RetailSaveTransfer.MaxVisibleSaveSlots;
+            if (maxVisibleSlots != 32)
+            {
+                GD.PrintErr($"PLAYTIME_SLOT_FAILED: MaxVisibleSaveSlots must be 32, got {maxVisibleSlots}");
+                return false;
+            }
+            if (controller.ImportSaveFileToSlot(file3Path, 33)
+                || controller.ExportSlotToFormat(33, SaveFormatIds.NativeJson, Path.Combine(tempDir, "out33.json"))
+                || controller.ExportSlotToRetailSav(33, Path.Combine(tempDir, "out33.sav")))
+            {
+                GD.PrintErr("PLAYTIME_SLOT_FAILED: slot 33 must be rejected by import/export APIs");
+                return false;
+            }
+            if (!controller.ImportSaveFileToSlot(file3Path, 32))
+            {
+                GD.PrintErr($"PLAYTIME_SLOT_FAILED: slot 32 import failed: {controller.LastError}");
+                return false;
+            }
+
+            // Even if a legacy save_35.json exists on disk, GetExistingSlotsJson must only surface 1..32.
+            SaveCodec.Write(Path.Combine(saveDir, "save_35.json"), importedSlot1);
+            using (JsonDocument slotsDoc = JsonDocument.Parse(controller.GetExistingSlotsJson()))
+            {
+                foreach (JsonElement elem in slotsDoc.RootElement.EnumerateArray())
+                {
+                    int slotNum = elem.GetProperty("slot").GetInt32();
+                    if (slotNum < 1 || slotNum > 32)
+                    {
+                        GD.PrintErr($"PLAYTIME_SLOT_FAILED: GetExistingSlotsJson surfaced out-of-range slot {slotNum}");
+                        return false;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            harness?.Vm.QueueFree();
+            controller.QueueFree();
+            controllerVm.QueueFree();
+            controllerUi.QueueFree();
+            try { Directory.Delete(tempDir, true); } catch (IOException) { }
+        }
+
+        GD.Print("PLAYTIME_AND_SLOT_LIMIT_OK");
         return true;
     }
 }

@@ -12,6 +12,8 @@ namespace Lwsmf.Core;
 /// </summary>
 internal sealed class RetailSaveTransfer
 {
+    public const int MaxVisibleSaveSlots = 32;
+
     private readonly IVmSession _vm;
     private readonly string _dataPath;
     private readonly SaveSlotStore _saveStore;
@@ -29,9 +31,9 @@ internal sealed class RetailSaveTransfer
     {
         LastImportNotice = "";
         auditResult = null;
-        if (slot < 1 || slot > 99)
+        if (slot < 1 || slot > MaxVisibleSaveSlots)
         {
-            error = $"save slot {slot} out of range (must be 1..99)";
+            error = $"save slot {slot} out of range (must be 1..{MaxVisibleSaveSlots})";
             return false;
         }
         if (string.IsNullOrWhiteSpace(savPath) || !File.Exists(savPath))
@@ -210,9 +212,9 @@ internal sealed class RetailSaveTransfer
 
     public bool ExportSlotToRetailSav(int slot, string destPath, out string error)
     {
-        if (slot < 1 || slot > 99)
+        if (slot < 1 || slot > MaxVisibleSaveSlots)
         {
-            error = $"slot {slot} out of range (1..99)";
+            error = $"slot {slot} out of range (1..{MaxVisibleSaveSlots})";
             return false;
         }
         if (string.IsNullOrWhiteSpace(destPath))
@@ -287,7 +289,7 @@ internal sealed class RetailSaveTransfer
         try
         {
             Directory.CreateDirectory(destDir);
-            for (int slot = 1; slot <= 99; slot++)
+            for (int slot = 1; slot <= MaxVisibleSaveSlots; slot++)
             {
                 string srcPath = _saveStore.SlotSavePath(slot);
                 if (!SaveCodec.Exists(srcPath)) continue;
@@ -521,9 +523,9 @@ internal sealed class RetailSaveTransfer
     {
         LastImportNotice = "";
         auditResult = null;
-        if (slot < 1 || slot > 99)
+        if (slot < 1 || slot > MaxVisibleSaveSlots)
         {
-            error = $"save slot {slot} out of range (must be 1..99)";
+            error = $"save slot {slot} out of range (must be 1..{MaxVisibleSaveSlots})";
             return false;
         }
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
@@ -596,6 +598,11 @@ internal sealed class RetailSaveTransfer
         {
             error = string.IsNullOrEmpty(imported.Error) ? "save import failed" : imported.Error;
             return false;
+        }
+
+        if (adapter.FormatId == SaveFormatIds.HboxRmmv && imported.State.PlayFrames <= 0)
+        {
+            TryBackfillPlayFramesFromSiblingGlobal(path, fileName, slot, imported.State);
         }
 
         if (!WriteImportedSlotAndSyncSystem(imported.State, slot, out error))
@@ -749,11 +756,12 @@ internal sealed class RetailSaveTransfer
             return false;
         }
 
-        if (!HboxRmmvSaveAdapter.TryParseBundle(jsonText, out Dictionary<int, string> slotPayloads, out string? commonPayload))
+        if (!HboxRmmvSaveAdapter.TryParseBundle(jsonText, out Dictionary<int, string> slotPayloads, out string? commonPayload, out string? globalPayload))
         {
             error = "file is not a valid HBOX localStorage bundle";
             return false;
         }
+        Dictionary<int, long> globalPlaytimes = HboxRmmvSaveAdapter.ParseGlobalPlaytimeSeconds(globalPayload);
 
         string systemPath = _saveStore.ResolveSaveTarget(new SaveTarget("Save/System.sav"));
         SaveState? pendingSystemState = null;
@@ -821,6 +829,12 @@ internal sealed class RetailSaveTransfer
                 error = $"HBOX bundle slot {slot}: {slotRes.Error}";
                 return false;
             }
+            if (slotRes.State.PlayFrames <= 0
+                && globalPlaytimes.TryGetValue(slot, out long globalSecs)
+                && globalSecs > 0)
+            {
+                slotRes.State.PlayFrames = HboxRmmvSaveAdapter.SecondsToClampedFrames(globalSecs);
+            }
             if (!SaveSlotStore.ValidateSaveState(slotRes.State, out string slotValError))
             {
                 error = $"HBOX bundle slot {slot} failed validation: " + slotValError;
@@ -885,9 +899,9 @@ internal sealed class RetailSaveTransfer
     /// <summary>Export one 1-based JSON slot to any supported format (<c>steam.wolf</c>, <c>dlsite.wolf</c>, <c>hbox.rmmv</c>, <c>native.json</c>).</summary>
     public bool ExportSlotToFormat(int slot, string formatId, string destPath, out string error)
     {
-        if (slot < 1 || slot > 99)
+        if (slot < 1 || slot > MaxVisibleSaveSlots)
         {
-            error = $"slot {slot} out of range (1..99)";
+            error = $"slot {slot} out of range (1..{MaxVisibleSaveSlots})";
             return false;
         }
         if (string.IsNullOrWhiteSpace(destPath))
@@ -972,7 +986,7 @@ internal sealed class RetailSaveTransfer
 
             bool isDlsite = adapter.FormatId == SaveFormatIds.DlsiteWolf;
             ushort targetVer = isDlsite ? LegacySaveExporter.DlsiteFileVersion : LegacySaveExporter.SteamFileVersion;
-            for (int slot = 1; slot <= 99; slot++)
+            for (int slot = 1; slot <= MaxVisibleSaveSlots; slot++)
             {
                 string srcPath = _saveStore.SlotSavePath(slot);
                 if (!SaveCodec.Exists(srcPath)) continue;
@@ -1019,11 +1033,11 @@ internal sealed class RetailSaveTransfer
         }
     }
 
-    /// <summary>Return a JSON array of existing <c>save_01..99.json</c> slot summaries.</summary>
+    /// <summary>Return a JSON array of existing <c>save_01..32.json</c> slot summaries.</summary>
     public string GetExistingSlotsJson()
     {
         var list = new List<SaveSlotSummaryDto>();
-        for (int slot = 1; slot <= 99; slot++)
+        for (int slot = 1; slot <= MaxVisibleSaveSlots; slot++)
         {
             string path = _saveStore.SlotSavePath(slot);
             if (!SaveCodec.Exists(path)) continue;
@@ -1096,7 +1110,7 @@ internal sealed class RetailSaveTransfer
     private bool ExportAllToNativeDir(string saveDir, string destDir, bool includeThumbnails, out int exportedCount, out string error)
     {
         exportedCount = 0;
-        for (int slot = 1; slot <= 99; slot++)
+        for (int slot = 1; slot <= MaxVisibleSaveSlots; slot++)
         {
             string srcPath = _saveStore.SlotSavePath(slot);
             if (!SaveCodec.Exists(srcPath)) continue;
@@ -1162,6 +1176,57 @@ internal sealed class RetailSaveTransfer
         return HboxVariableMap.TryParseCommonVariables(rawJson, out Dictionary<int, int> vars, out _)
             ? vars
             : null;
+    }
+
+    private static void TryBackfillPlayFramesFromSiblingGlobal(string filePath, string fileName, int targetSlot, SaveState state)
+    {
+        if (state.PlayFrames > 0) return;
+        string? dir = Path.GetDirectoryName(filePath);
+        if (string.IsNullOrEmpty(dir)) return;
+
+        string? globalPath = ResolveExistingFileCaseInsensitive(dir, "global.rpgsave");
+        if (globalPath == null) return;
+
+        try
+        {
+            var info = new FileInfo(globalPath);
+            if (info.Length <= 0 || info.Length > SaveCodec.MaxSaveBytes) return;
+            string rawGlobal = File.ReadAllText(globalPath, AtomicFileIo.Utf8NoBom);
+            Dictionary<int, long> playtimes = HboxRmmvSaveAdapter.ParseGlobalPlaytimeSeconds(rawGlobal);
+            if (playtimes.Count == 0) return;
+
+            int sourceSlot = TryParseHboxSlotNumberFromFileName(fileName);
+            if (sourceSlot > 0 && playtimes.TryGetValue(sourceSlot, out long srcSecs) && srcSecs > 0)
+            {
+                state.PlayFrames = HboxRmmvSaveAdapter.SecondsToClampedFrames(srcSecs);
+                return;
+            }
+            if (playtimes.TryGetValue(targetSlot, out long tgtSecs) && tgtSecs > 0)
+            {
+                state.PlayFrames = HboxRmmvSaveAdapter.SecondsToClampedFrames(tgtSecs);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+        }
+    }
+
+    internal static int TryParseHboxSlotNumberFromFileName(string? fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName)) return 0;
+        string leaf = Path.GetFileName(fileName.Replace('\\', '/'));
+        if (leaf.StartsWith("file", StringComparison.OrdinalIgnoreCase)
+            && leaf.EndsWith(".rpgsave", StringComparison.OrdinalIgnoreCase))
+        {
+            ReadOnlySpan<char> digits = leaf.AsSpan(4, leaf.Length - 12);
+            if (digits.Length is >= 1 and <= 2
+                && int.TryParse(digits, NumberStyles.Integer, CultureInfo.InvariantCulture, out int slot)
+                && slot is >= 1 and <= 99)
+            {
+                return slot;
+            }
+        }
+        return 0;
     }
 
     private static void SyncSystemMarkers(SaveState systemState, SaveState state, int normalizedSlot)

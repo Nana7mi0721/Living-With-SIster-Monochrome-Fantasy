@@ -1160,10 +1160,21 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
     /// <summary>
     /// Parse an HBOX <c>localStorage</c> JSON dump (<c>RPG File1..20</c>, <c>RPG Common</c>, <c>RPG Global</c>).
     /// </summary>
-    public static bool TryParseBundle(string jsonText, out Dictionary<int, string> slotPayloads, out string? commonPayload)
+    public static bool TryParseBundle(string jsonText, out Dictionary<int, string> slotPayloads, out string? commonPayload) =>
+        TryParseBundle(jsonText, out slotPayloads, out commonPayload, out _);
+
+    /// <summary>
+    /// Parse an HBOX <c>localStorage</c> JSON dump including optional <c>RPG Global</c> payload.
+    /// </summary>
+    public static bool TryParseBundle(
+        string jsonText,
+        out Dictionary<int, string> slotPayloads,
+        out string? commonPayload,
+        out string? globalPayload)
     {
         slotPayloads = new Dictionary<int, string>();
         commonPayload = null;
+        globalPayload = null;
         if (string.IsNullOrWhiteSpace(jsonText)) return false;
 
         try
@@ -1184,6 +1195,7 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
                 }
                 else if (prop.Name.Equals("RPG Global", StringComparison.Ordinal))
                 {
+                    globalPayload = value;
                     sawAnyRpgKey = true;
                 }
                 else if (TryParseRpgFileSlotKey(prop.Name, out int slot))
@@ -1198,6 +1210,53 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
         {
             return false;
         }
+    }
+
+    /// <summary>Parse LZString-compressed (or raw JSON) <c>global.rpgsave</c> / <c>RPG Global</c> into a 1-based slot -> playtime seconds map.</summary>
+    public static Dictionary<int, long> ParseGlobalPlaytimeSeconds(string? globalPayload)
+    {
+        if (string.IsNullOrWhiteSpace(globalPayload)) return new Dictionary<int, long>();
+        string trimmed = globalPayload.Trim();
+        string? json = LzStringCodec.DecompressFromBase64(trimmed);
+        if (string.IsNullOrEmpty(json) && (trimmed[0] == '[' || trimmed[0] == '{'))
+        {
+            json = trimmed;
+        }
+        return ParseGlobalPlaytimeSecondsFromJson(json);
+    }
+
+    internal static Dictionary<int, long> ParseGlobalPlaytimeSecondsFromJson(string? globalJson)
+    {
+        var result = new Dictionary<int, long>();
+        if (string.IsNullOrWhiteSpace(globalJson)) return result;
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(globalJson);
+            JsonElement arrayElem = doc.RootElement;
+            if (arrayElem.ValueKind == JsonValueKind.Object && arrayElem.TryGetProperty("@a", out JsonElement wrapped))
+            {
+                arrayElem = wrapped;
+            }
+            if (arrayElem.ValueKind != JsonValueKind.Array) return result;
+
+            int idx = 0;
+            foreach (JsonElement elem in arrayElem.EnumerateArray())
+            {
+                if (idx >= 1
+                    && elem.ValueKind == JsonValueKind.Object
+                    && elem.TryGetProperty("playtime", out JsonElement ptProp)
+                    && TryParsePlaytimeSeconds(ptProp, out long secs)
+                    && secs > 0)
+                {
+                    result[idx] = secs;
+                }
+                idx++;
+            }
+        }
+        catch (JsonException)
+        {
+        }
+        return result;
     }
 
     /// <summary>
@@ -1861,17 +1920,87 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
             ? val
             : 0;
 
+    internal static long SecondsToClampedFrames(long seconds)
+    {
+        if (seconds <= 0) return 0;
+        const long maxSeconds = int.MaxValue / 60L;
+        return seconds >= maxSeconds ? int.MaxValue : seconds * 60L;
+    }
+
+    internal static bool TryParsePlaytimeSeconds(JsonElement elem, out long seconds)
+    {
+        seconds = 0;
+        if (elem.ValueKind == JsonValueKind.Number)
+        {
+            if (elem.TryGetInt64(out long intVal) && intVal >= 0)
+            {
+                seconds = intVal;
+                return true;
+            }
+            if (elem.TryGetDouble(out double dblVal) && dblVal >= 0 && !double.IsNaN(dblVal) && !double.IsInfinity(dblVal))
+            {
+                seconds = dblVal >= int.MaxValue ? int.MaxValue : (long)Math.Floor(dblVal);
+                return true;
+            }
+            return false;
+        }
+
+        if (elem.ValueKind != JsonValueKind.String) return false;
+        string? raw = elem.GetString();
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        string trimmed = raw.Trim();
+
+        int firstColon = trimmed.IndexOf(':');
+        if (firstColon >= 0)
+        {
+            string[] parts = trimmed.Split(':');
+            if (parts.Length != 3) return false;
+            if (!long.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out long hours) || hours < 0)
+                return false;
+            if (!int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int mins) || mins is < 0 or > 59)
+                return false;
+            if (!int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out int secs) || secs is < 0 or > 59)
+                return false;
+            const long maxHours = int.MaxValue / 3600L;
+            seconds = hours >= maxHours ? int.MaxValue : hours * 3600L + mins * 60L + secs;
+            return true;
+        }
+
+        if (long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out long plainSecs) && plainSecs >= 0)
+        {
+            seconds = plainSecs;
+            return true;
+        }
+        return false;
+    }
+
     private static long ReadFramesOnSave(JsonElement root)
     {
-        if (root.TryGetProperty("system", out JsonElement sys)
-            && sys.ValueKind == JsonValueKind.Object
-            && sys.TryGetProperty("_framesOnSave", out JsonElement framesProp)
-            && framesProp.ValueKind == JsonValueKind.Number
-            && framesProp.TryGetInt64(out long frames)
-            && frames >= 0)
+        if (root.TryGetProperty("system", out JsonElement sys) && sys.ValueKind == JsonValueKind.Object)
         {
-            return Math.Min(frames, int.MaxValue);
+            if (sys.TryGetProperty("_framesOnSave", out JsonElement framesProp)
+                && framesProp.ValueKind == JsonValueKind.Number
+                && framesProp.TryGetInt64(out long frames)
+                && frames > 0)
+            {
+                return Math.Min(frames, int.MaxValue);
+            }
+
+            if (sys.TryGetProperty("_playtime", out JsonElement sysPlaytime)
+                && TryParsePlaytimeSeconds(sysPlaytime, out long sysSecs)
+                && sysSecs > 0)
+            {
+                return SecondsToClampedFrames(sysSecs);
+            }
         }
+
+        if (root.TryGetProperty("playtime", out JsonElement rootPlaytime)
+            && TryParsePlaytimeSeconds(rootPlaytime, out long rootSecs)
+            && rootSecs > 0)
+        {
+            return SecondsToClampedFrames(rootSecs);
+        }
+
         return 0;
     }
 

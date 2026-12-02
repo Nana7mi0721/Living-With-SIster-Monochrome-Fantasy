@@ -302,6 +302,7 @@ func draw_picture(number: int, action: int, file: String, text: String, args: Ar
 
 	var prev_state: Dictionary = _states.get(number, {}).duplicate()
 	var prev_cmd: Dictionary = _cmds.get(number, {})
+	var prev_base: Vector2 = _base_sizes.get(number, prev_state.get("base_size", Vector2.ZERO))
 	# Only identical kind/file/text redraws directly; kind=2 text changes update in place when reusable.
 	var same_asset := not prev_cmd.is_empty() \
 		and int(prev_cmd.get("kind", -1)) == kind \
@@ -322,6 +323,7 @@ func draw_picture(number: int, action: int, file: String, text: String, args: Ar
 				_sync_system_ui_slot(number)
 				return existing
 
+	args = _normalize_save_sd_swap_args(file, kind, args, flags, prev_cmd, prev_base, _preview_picture_base_size(file, kind, args))
 	_free_picture(number)
 	var node := _build_picture(number, file, text, args, anchor, kind, flags)
 	if node == null:
@@ -674,6 +676,64 @@ func _texture_cell_size_from(full: Vector2, columns: int, rows: int) -> Vector2:
 	return cell
 
 
+static func _is_save_sd_portrait_path(file: String) -> bool:
+	var norm := file.strip_edges().replace("\\", "/").to_lower()
+	while norm.begins_with("./") or norm.begins_with("../"):
+		norm = norm.substr(2) if norm.begins_with("./") else norm.substr(3)
+	return norm.begins_with("dlc_data/save_sd_")
+
+
+func _preview_picture_base_size(file: String, kind: int, args: Array) -> Vector2:
+	if (kind != 0 and kind != 1) or file.is_empty() or assets == null or not _is_save_sd_portrait_path(file):
+		return Vector2.ZERO
+	var tex := assets.texture(file)
+	if tex == null:
+		return Vector2.ZERO
+	return _texture_cell_size(tex, maxi(1, _arg(args, 1, 1)), maxi(1, _arg(args, 2, 1)), assets.hd_scale(file))
+
+
+## CE94 measures cself[7] with op124(2/3) to compute 115px fit scales before replacing the
+## same slot with DLC_data/save_SD_*.png (200x200). When a save stores hero 0 (84x76),
+## those pre-computed percentages would blow the 200x200 SD portrait up to 272x302 unless
+## rebased to preserve the measured target box.
+func _normalize_save_sd_swap_args(
+		file: String,
+		kind: int,
+		args: Array,
+		flags: Dictionary,
+		prev_cmd: Dictionary,
+		prev_base: Vector2,
+		new_base: Vector2
+	) -> Array:
+	if (kind != 0 and kind != 1) or args.size() <= 7 or prev_cmd.is_empty():
+		return args
+	var prev_kind := int(prev_cmd.get("kind", -1))
+	if (prev_kind != 0 and prev_kind != 1) or not _is_save_sd_portrait_path(file):
+		return args
+	var prev_file := str(prev_cmd.get("file", ""))
+	if prev_file.is_empty() or prev_file == file or _is_save_sd_portrait_path(prev_file):
+		return args
+	if prev_base.x <= 0.0 or prev_base.y <= 0.0 or new_base.x <= 0.0 or new_base.y <= 0.0:
+		return args
+	if absf(prev_base.x - new_base.x) <= 1.0 and absf(prev_base.y - new_base.y) <= 1.0:
+		return args
+	var raw_sx := int(args[7])
+	if raw_sx == UNCHANGED or raw_sx == 0:
+		return args
+	var sx := UiSkin.unit(raw_sx)
+	if sx == 0:
+		return args
+	var out := args.duplicate()
+	var rebased_sx := maxi(1, int(round(absf(float(sx)) * prev_base.x / new_base.x)))
+	out[7] = -rebased_sx if sx < 0 else rebased_sx
+	if int(flags.get("scale_mode", 0)) == 3 and out.size() > 16:
+		var raw_sy := int(out[16])
+		if raw_sy != UNCHANGED and raw_sy != 0:
+			var rebased_sy := maxi(1, int(round(absf(float(raw_sy)) * prev_base.y / new_base.y)))
+			out[16] = -rebased_sy if raw_sy < 0 else rebased_sy
+	return out
+
+
 func picture_rect(number: int) -> Rect2:
 	if not _cmds.has(number):
 		return Rect2()
@@ -795,6 +855,8 @@ func track_picture(number: int, action: int, file: String, text: String, args: A
 		return
 	kind = int(dispatch["kind"])
 	var prev_state: Dictionary = _states.get(number, {}).duplicate()
+	var prev_cmd: Dictionary = _cmds.get(number, {})
+	var prev_base: Vector2 = _base_sizes.get(number, prev_state.get("base_size", Vector2.ZERO))
 	var base := Vector2.ZERO
 	var sys_track := _PictureShapes.parse_sysgraphic(file) if (kind == 3 or kind == 4) else {}
 	if kind == 3 or kind == 4:
@@ -809,6 +871,7 @@ func track_picture(number: int, action: int, file: String, text: String, args: A
 		base = _measure_text(text)["size"]
 	else:
 		base = Vector2(420, 140)
+	args = _normalize_save_sd_swap_args(file, kind, args, flags, prev_cmd, prev_base, base)
 	# Store the new command only after _begin_draw compares against the previous slot state.
 	_base_sizes[number] = base
 	_begin_draw(number, file, text, args, anchor, kind, animate, flags, prev_state)

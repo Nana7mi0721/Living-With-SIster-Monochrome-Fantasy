@@ -35,6 +35,10 @@ const MILESTONE_VARS := [40, 42, 44, 53, 503, 531, 550]
 const SAVE_ARCHIVE_MAX_BYTES := 256 * 1024 * 1024
 const SAVE_ARCHIVE_MAX_ENTRIES := 256
 const SAVE_ARCHIVE_MAX_ENTRY_BYTES := 32 * 1024 * 1024
+const MAX_VISIBLE_SAVE_SLOTS := 32
+const IMPORT_SLOT_PAGE_SIZE := 8
+const IMPORT_SLOT_PAGE_COUNT := 4
+const TOUCH_SCROLL_DRAG_THRESHOLD_PX := 12.0
 const URI_COPY_CHUNK_BYTES := 1024 * 1024
 const MOBILE_HINTS_PATH := "user://mobile_hints.cfg"
 
@@ -106,11 +110,15 @@ var _transfer_slot_page_lbl: Label
 var _transfer_slot_prev_btn: Button
 var _transfer_slot_next_btn: Button
 var _transfer_slot_list_box: VBoxContainer
+var _transfer_slot_scroll: ScrollContainer
 var _transfer_slot_confirm_btn: Button
 var _transfer_slot_cancel_btn: Button
 var _transfer_export_step1_view: VBoxContainer
 var _transfer_export_all_btn: Button
 var _transfer_export_slot_list: VBoxContainer
+var _transfer_export_slot_scroll: ScrollContainer
+var _transfer_list_scroll: ScrollContainer
+var _transfer_batch_scroll: ScrollContainer
 var _transfer_export_step2_view: VBoxContainer
 var _transfer_export_scope_lbl: Label
 var _transfer_fmt_steam_btn: Button
@@ -148,9 +156,15 @@ var _lan_server_active := false
 var _lan_urls: PackedStringArray = PackedStringArray()
 var _lan_url_index := 0
 var _lan_staging_root_override := ""
+var _touch_scroll_target: ScrollContainer = null
+var _touch_scroll_finger: int = -1
+var _touch_scroll_start_y: float = 0.0
+var _touch_scroll_last_y: float = 0.0
+var _touch_scroll_dragging := false
 
 var _drawer_root: Control
 var _drawer_panel: PanelContainer
+var _drawer_scroll: ScrollContainer
 var _drawer_tab: Button
 var _drawer_perf_btn: Button
 var _drawer_scale_btn: Button
@@ -316,6 +330,7 @@ func close_backlog() -> void:
 	if not _backlog_open:
 		return
 	_backlog_open = false
+	_reset_touch_scroll()
 	if _backlog_root != null:
 		_backlog_root.visible = false
 	backlog_closed.emit()
@@ -339,8 +354,80 @@ func scroll_backlog_lines(direction: int) -> void:
 		_backlog_scroll.scroll_vertical + direction * BACKLOG_LINE_STEP, 0, max_val)
 
 
+func _reset_touch_scroll() -> void:
+	_touch_scroll_target = null
+	_touch_scroll_finger = -1
+	_touch_scroll_start_y = 0.0
+	_touch_scroll_last_y = 0.0
+	_touch_scroll_dragging = false
+
+
+func _modal_scroll_containers() -> Array[ScrollContainer]:
+	var out: Array[ScrollContainer] = []
+	for candidate in [
+		_transfer_slot_scroll,
+		_transfer_export_slot_scroll,
+		_transfer_batch_scroll,
+		_transfer_list_scroll,
+		_drawer_scroll,
+		_backlog_scroll,
+	]:
+		if candidate != null and is_instance_valid(candidate) and candidate.is_visible_in_tree():
+			out.append(candidate)
+	return out
+
+
+func _handle_modal_touch_scroll(event: InputEvent) -> bool:
+	if event is InputEventScreenTouch:
+		var touch := event as InputEventScreenTouch
+		if touch.pressed:
+			if _touch_scroll_finger == -1:
+				for scroll in _modal_scroll_containers():
+					if scroll.get_global_rect().has_point(touch.position):
+						_touch_scroll_target = scroll
+						_touch_scroll_finger = touch.index
+						_touch_scroll_start_y = touch.position.y
+						_touch_scroll_last_y = touch.position.y
+						_touch_scroll_dragging = false
+						break
+			return false
+		if touch.index == _touch_scroll_finger:
+			var was_dragging := _touch_scroll_dragging
+			_reset_touch_scroll()
+			if was_dragging:
+				if is_inside_tree() and get_viewport() != null:
+					get_viewport().set_input_as_handled()
+				return true
+		return false
+	if event is InputEventScreenDrag:
+		var drag := event as InputEventScreenDrag
+		if drag.index != _touch_scroll_finger:
+			return false
+		if _touch_scroll_target == null or not is_instance_valid(_touch_scroll_target) or not _touch_scroll_target.is_visible_in_tree():
+			_reset_touch_scroll()
+			return false
+		if not _touch_scroll_dragging and absf(drag.position.y - _touch_scroll_start_y) >= TOUCH_SCROLL_DRAG_THRESHOLD_PX:
+			_touch_scroll_dragging = true
+		if _touch_scroll_dragging:
+			var delta_y := drag.position.y - _touch_scroll_last_y
+			_touch_scroll_last_y = drag.position.y
+			var vbar := _touch_scroll_target.get_v_scroll_bar()
+			var max_v := maxi(0, int(ceil(vbar.max_value - vbar.page))) if vbar != null else 0
+			_touch_scroll_target.scroll_vertical = clampi(
+				_touch_scroll_target.scroll_vertical - int(round(delta_y)),
+				0,
+				max_v
+			)
+			if is_inside_tree() and get_viewport() != null:
+				get_viewport().set_input_as_handled()
+			return true
+	return false
+
+
 func _input(event: InputEvent) -> void:
 	if is_modal_open():
+		if _handle_modal_touch_scroll(event):
+			return
 		if event is InputEventMouseButton:
 			var mb := event as InputEventMouseButton
 			if mb.button_index == MOUSE_BUTTON_RIGHT and mb.pressed:
@@ -500,6 +587,7 @@ func _sync_touch_hint_labels() -> void:
 
 
 func close_non_fault_modals() -> void:
+	_reset_touch_scroll()
 	_backlog_open = false
 	if _backlog_root != null:
 		_backlog_root.visible = false
@@ -1218,6 +1306,7 @@ func _build_drawer() -> void:
 	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	margin.add_child(scroll)
+	_drawer_scroll = scroll
 
 	var col := VBoxContainer.new()
 	col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -1441,6 +1530,7 @@ func close_drawer() -> void:
 	if not _drawer_open:
 		return
 	_drawer_open = false
+	_reset_touch_scroll()
 	if _drawer_root != null:
 		_drawer_root.visible = false
 	_layout_drawer()
@@ -1555,7 +1645,7 @@ func _make_info_card() -> Dictionary:
 	lbl.add_theme_font_size_override("font_size", 15)
 	lbl.add_theme_color_override("font_color", Color(0.84, 0.86, 0.90, 1.0))
 	scroll.add_child(lbl)
-	return {"card": card, "label": lbl}
+	return {"card": card, "label": lbl, "scroll": scroll}
 
 
 func _build_save_transfer() -> void:
@@ -1585,6 +1675,7 @@ func _build_save_transfer() -> void:
 	list_card.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	list_card.custom_minimum_size = Vector2(0, 160)
 	_transfer_list = list_pack["label"]
+	_transfer_list_scroll = list_pack["scroll"]
 	_transfer_main_view.add_child(list_card)
 
 	var main_actions := HBoxContainer.new()
@@ -1724,6 +1815,7 @@ func _build_save_transfer() -> void:
 	batch_card.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	batch_card.custom_minimum_size = Vector2(0, 210)
 	_transfer_batch_info = batch_pack["label"]
+	_transfer_batch_scroll = batch_pack["scroll"]
 	_transfer_batch_view.add_child(batch_card)
 
 	_transfer_batch_warn = Label.new()
@@ -1752,7 +1844,7 @@ func _build_save_transfer() -> void:
 	_transfer_batch_cancel_btn.pressed.connect(_cancel_pending_import)
 	batch_footer.add_child(_transfer_batch_cancel_btn)
 
-	# --- View 3: Single save target slot picker (1..99 paginated) ---
+	# --- View 3: Single save target slot picker (1..32 paginated) ---
 	_transfer_slot_pick_view = VBoxContainer.new()
 	_transfer_slot_pick_view.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_transfer_slot_pick_view.add_theme_constant_override("separation", 8)
@@ -1795,6 +1887,7 @@ func _build_save_transfer() -> void:
 	slot_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	slot_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	slot_scroll.custom_minimum_size = Vector2(0, 200)
+	_transfer_slot_scroll = slot_scroll
 	_transfer_slot_pick_view.add_child(slot_scroll)
 
 	_transfer_slot_list_box = VBoxContainer.new()
@@ -1847,6 +1940,7 @@ func _build_save_transfer() -> void:
 	exp_slot_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	exp_slot_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	exp_slot_scroll.custom_minimum_size = Vector2(0, 180)
+	_transfer_export_slot_scroll = exp_slot_scroll
 	_transfer_export_step1_view.add_child(exp_slot_scroll)
 
 	_transfer_export_slot_list = VBoxContainer.new()
@@ -1946,6 +2040,7 @@ func save_transfer_view() -> String:
 
 
 func _set_transfer_view(view_name: String) -> void:
+	_reset_touch_scroll()
 	if _transfer_view == "lan_qr" and view_name != "lan_qr" and _lan_server_active:
 		stop_lan_upload_server()
 	_transfer_view = view_name
@@ -2010,6 +2105,7 @@ func close_save_transfer() -> void:
 	if not _transfer_open:
 		return
 	_transfer_open = false
+	_reset_touch_scroll()
 	stop_lan_upload_server()
 	if not _ios_picker_mode.is_empty():
 		_ios_picker_mode = "abandoned"
@@ -2023,6 +2119,7 @@ func close_save_transfer() -> void:
 
 
 func _exit_tree() -> void:
+	_reset_touch_scroll()
 	stop_lan_upload_server()
 	_ios_picker_mode = ""
 	_cleanup_ios_export_temp()
@@ -2030,6 +2127,7 @@ func _exit_tree() -> void:
 
 
 func on_app_paused() -> void:
+	_reset_touch_scroll()
 	if _lan_server_active:
 		stop_lan_upload_server("应用已切入后台，局域网扫码传档服务已停止，请重新开启。")
 
@@ -2228,7 +2326,7 @@ func _get_existing_slots() -> Array[Dictionary]:
 			for item in parsed:
 				if item is Dictionary:
 					var slot := int(item.get("slot", -1))
-					if slot >= 1 and slot <= 99:
+					if slot >= 1 and slot <= MAX_VISIBLE_SAVE_SLOTS:
 						by_slot[slot] = {
 							"slot": slot,
 							"summary": str(item.get("summary", "")),
@@ -2240,7 +2338,7 @@ func _get_existing_slots() -> Array[Dictionary]:
 			var lower := name.to_lower()
 			if lower.begins_with("save_") and lower.ends_with(".json"):
 				var slot := _SaveTransferArchive.slot_from_entry_name(lower)
-				if slot >= 1 and slot <= 99:
+				if slot >= 1 and slot <= MAX_VISIBLE_SAVE_SLOTS:
 					by_slot[slot] = {
 						"slot": slot,
 						"summary": "",
@@ -2527,7 +2625,7 @@ func _open_export_step1() -> void:
 
 func _open_export_step2(scope: String, slot: int = 1) -> void:
 	_export_scope = "single" if scope == "single" else "all"
-	_export_slot = clampi(slot, 1, 99)
+	_export_slot = clampi(slot, 1, MAX_VISIBLE_SAVE_SLOTS)
 	if _transfer_export_scope_lbl != null:
 		_transfer_export_scope_lbl.text = ("导出范围：单存档：栏位 %02d" % _export_slot) \
 			if _export_scope == "single" \
@@ -2720,19 +2818,35 @@ func _open_import_batch_confirm(info: Dictionary) -> void:
 		_transfer_status.text = "请核对以上导入详情后决定是否覆盖当前存档。"
 
 
+static func _resolve_suggested_import_slot(raw_suggested: int, existing_cache: Dictionary) -> Dictionary:
+	if raw_suggested >= 1 and raw_suggested <= MAX_VISIBLE_SAVE_SLOTS:
+		return {"slot": raw_suggested, "remapped_from": -1}
+	if raw_suggested > MAX_VISIBLE_SAVE_SLOTS:
+		for candidate in range(1, MAX_VISIBLE_SAVE_SLOTS + 1):
+			if not existing_cache.has(candidate):
+				return {"slot": candidate, "remapped_from": raw_suggested}
+		return {"slot": 1, "remapped_from": raw_suggested}
+	return {"slot": 1, "remapped_from": -1}
+
+
 func _open_import_slot_picker(info: Dictionary) -> void:
 	_transfer_existing_slots_cache.clear()
 	for item in _get_existing_slots():
 		_transfer_existing_slots_cache[int(item.get("slot", 0))] = item
 
 	var suggested := int(info.get("suggested_slot", -1))
-	_transfer_selected_slot = clampi(suggested, 1, 99) if suggested >= 1 and suggested <= 99 else 1
-	_transfer_slot_page = int((_transfer_selected_slot - 1) / 10)
+	var resolved := _resolve_suggested_import_slot(suggested, _transfer_existing_slots_cache)
+	_transfer_selected_slot = int(resolved["slot"])
+	@warning_ignore("integer_division")
+	_transfer_slot_page = int((_transfer_selected_slot - 1) / IMPORT_SLOT_PAGE_SIZE)
 
 	var fmt_label := str(info.get("format_label", "未知格式"))
 	var src_ver := int(info.get("source_version", 0))
 	var ver_str := "（版本 %d）" % src_ver if src_ver > 0 else ""
 	var parts := PackedStringArray(["来源：%s%s" % [fmt_label, ver_str]])
+	var remapped_from := int(resolved["remapped_from"])
+	if remapped_from > MAX_VISIBLE_SAVE_SLOTS:
+		parts.append("原档栏位 %02d 超出 %d 槽上限，已自动建议栏位 %02d" % [remapped_from, MAX_VISIBLE_SAVE_SLOTS, _transfer_selected_slot])
 	if int(info.get("thumbnail_count", 0)) > 0:
 		parts.append("含缩略图（将自动随目标栏位重命名）")
 	var summary := str(info.get("summary", ""))
@@ -2750,17 +2864,18 @@ func _open_import_slot_picker(info: Dictionary) -> void:
 	_rebuild_import_slot_page()
 	_set_transfer_view("import_slot_pick")
 	if _transfer_status != null:
-		_transfer_status.text = "请选择目标栏位（1..99），已有存档的栏位将被覆盖。"
+		_transfer_status.text = "请选择目标栏位（1..%d），已有存档的栏位将被覆盖。" % MAX_VISIBLE_SAVE_SLOTS
 
 
 func _set_import_slot_page(page_idx: int) -> void:
-	_transfer_slot_page = clampi(page_idx, 0, 9)
+	_transfer_slot_page = clampi(page_idx, 0, IMPORT_SLOT_PAGE_COUNT - 1)
 	_rebuild_import_slot_page()
 
 
 func _select_import_slot(slot: int) -> void:
-	_transfer_selected_slot = clampi(slot, 1, 99)
-	var target_page := int((_transfer_selected_slot - 1) / 10)
+	_transfer_selected_slot = clampi(slot, 1, MAX_VISIBLE_SAVE_SLOTS)
+	@warning_ignore("integer_division")
+	var target_page := int((_transfer_selected_slot - 1) / IMPORT_SLOT_PAGE_SIZE)
 	if target_page != _transfer_slot_page:
 		_transfer_slot_page = target_page
 	_rebuild_import_slot_page()
@@ -2771,14 +2886,14 @@ func _rebuild_import_slot_page() -> void:
 		return
 	for child in _transfer_slot_list_box.get_children():
 		child.queue_free()
-	var start_slot := _transfer_slot_page * 10 + 1
-	var end_slot := mini(99, start_slot + 9)
+	var start_slot := _transfer_slot_page * IMPORT_SLOT_PAGE_SIZE + 1
+	var end_slot := mini(MAX_VISIBLE_SAVE_SLOTS, start_slot + IMPORT_SLOT_PAGE_SIZE - 1)
 	if _transfer_slot_page_lbl != null:
-		_transfer_slot_page_lbl.text = "第 %d / 10 页（栏位 %02d - %02d）" % [_transfer_slot_page + 1, start_slot, end_slot]
+		_transfer_slot_page_lbl.text = "第 %d / %d 页（栏位 %02d - %02d）" % [_transfer_slot_page + 1, IMPORT_SLOT_PAGE_COUNT, start_slot, end_slot]
 	if _transfer_slot_prev_btn != null:
 		_transfer_slot_prev_btn.disabled = _transfer_slot_page <= 0
 	if _transfer_slot_next_btn != null:
-		_transfer_slot_next_btn.disabled = _transfer_slot_page >= 9
+		_transfer_slot_next_btn.disabled = _transfer_slot_page >= IMPORT_SLOT_PAGE_COUNT - 1
 
 	var boxes := _modal_button_boxes()
 	var occupied_normal := _make_modal_style(Color(0.18, 0.16, 0.14, 0.95), Color(0.82, 0.62, 0.34, 0.85))
@@ -2901,6 +3016,7 @@ func _inspect_multi_batch_files(files: Array, batch_warnings: Array[String]) -> 
 	var has_system := false
 	var thumb_count := 0
 	var save_item_count := 0
+	var skipped_over_limit: Array[String] = []
 
 	for raw_entry in files:
 		if not (raw_entry is Dictionary):
@@ -2911,8 +3027,13 @@ func _inspect_multi_batch_files(files: Array, batch_warnings: Array[String]) -> 
 		if staged_path.is_empty() or not FileAccess.file_exists(staged_path):
 			return {"ok": false, "error": "待导入文件不存在：%s" % orig_leaf}
 		var leaf_lower := orig_leaf.to_lower()
+		if leaf_lower in ["global.rpgsave", "config.rpgsave"]:
+			continue
 		var thumb_slot := thumbnail_slot_from_name(leaf_lower)
 		if thumb_slot > 0:
+			if thumb_slot > MAX_VISIBLE_SAVE_SLOTS:
+				_SaveTransferArchive._append_unique_strings(issues, ["已跳过超出 %d 槽显示上限的缩略图 save%d.jpg" % [MAX_VISIBLE_SAVE_SLOTS, thumb_slot]])
+				continue
 			var tf := FileAccess.open(staged_path, FileAccess.READ)
 			var tbytes := tf.get_buffer(tf.get_length()) if tf != null else PackedByteArray()
 			if tf != null:
@@ -2946,7 +3067,7 @@ func _inspect_multi_batch_files(files: Array, batch_warnings: Array[String]) -> 
 			if bool(info.get("has_system", false)):
 				has_system = true
 			for zs in _SaveTransferArchive._to_int_array(info.get("slots", [])):
-				if not slots.has(zs):
+				if zs <= MAX_VISIBLE_SAVE_SLOTS and not slots.has(zs):
 					slots.append(zs)
 			items.append({"kind": "zip", "path": staged_path, "leaf": orig_leaf, "info": info})
 		elif source_kind == "hbox_bundle":
@@ -2954,7 +3075,7 @@ func _inspect_multi_batch_files(files: Array, batch_warnings: Array[String]) -> 
 			if bool(info.get("has_system", false)):
 				has_system = true
 			for hs in _SaveTransferArchive._to_int_array(info.get("slots", [])):
-				if not slots.has(hs):
+				if hs <= MAX_VISIBLE_SAVE_SLOTS and not slots.has(hs):
 					slots.append(hs)
 			items.append({"kind": "hbox_bundle", "path": staged_path, "leaf": orig_leaf, "info": info})
 		elif item_mode == "system_only":
@@ -2963,14 +3084,24 @@ func _inspect_multi_batch_files(files: Array, batch_warnings: Array[String]) -> 
 			items.append({"kind": "system", "path": staged_path, "leaf": orig_leaf, "info": info})
 		else:
 			var sug := int(info.get("suggested_slot", -1))
-			if sug < 1 or sug > 99:
+			if sug < 1:
 				return {"ok": false, "error": "多文件导入中的「%s」无法识别目标栏位号，请单独导入后手动选择栏位。" % orig_leaf}
+			if sug > MAX_VISIBLE_SAVE_SLOTS:
+				var skip_label := "save_%02d" % sug
+				_SaveTransferArchive._append_unique_strings(issues, ["已跳过超出 %d 槽显示上限的存档 %s" % [MAX_VISIBLE_SAVE_SLOTS, skip_label]])
+				if not skipped_over_limit.has(skip_label):
+					skipped_over_limit.append(skip_label)
+				continue
 			save_item_count += 1
 			if not slots.has(sug):
 				slots.append(sug)
 			items.append({"kind": "slot", "path": staged_path, "leaf": orig_leaf, "slot": sug, "info": info})
 
 	if save_item_count == 0 and thumb_count == 0:
+		if not skipped_over_limit.is_empty():
+			return {"ok": false, "error": "已跳过超出 %d 槽显示上限的存档 %s，未找到可导入的 1..%d 槽存档" % [
+				MAX_VISIBLE_SAVE_SLOTS, "、".join(skipped_over_limit), MAX_VISIBLE_SAVE_SLOTS
+			]}
 		return {"ok": false, "error": "批量文件中未找到有效存档"}
 	slots.sort()
 	var final_fmt_label := format_label if formats.size() <= 1 and not format_label.is_empty() else "混合格式多文件批次"
@@ -3129,6 +3260,7 @@ func _confirm_batch_import() -> void:
 	var count := 0
 	var err := ""
 	var backup_path := ""
+	var batch_issues: Array[String] = _SaveTransferArchive._to_string_array(_pending_import_info.get("issues", []))
 
 	if source_kind == "zip":
 		var res := apply_save_zip(_pending_import_path, _transfer_save_dir, backup_dir, _transfer_session)
@@ -3136,6 +3268,7 @@ func _confirm_batch_import() -> void:
 		count = int(res.get("imported", 0))
 		err = str(res.get("error", "导入失败"))
 		backup_path = str(res.get("backup_path", ""))
+		_SaveTransferArchive._append_unique_strings(batch_issues, _SaveTransferArchive._to_string_array(res.get("issues", [])))
 	elif source_kind == "hbox_bundle":
 		if not _save_transfer_files(_transfer_save_dir).is_empty():
 			var bak := export_saves_zip(_transfer_save_dir, backup_dir.path_join("pre_import_backup_%d.zip" % int(Time.get_unix_time_from_system())))
@@ -3183,8 +3316,13 @@ func _confirm_batch_import() -> void:
 			_transfer_session.call("InvalidateSaveCache")
 		save_transfer_imported.emit(maxi(1, count))
 		var bak_note := "（已备份旧档）" if not backup_path.is_empty() else ""
+		var skip_note := ""
+		for bi in batch_issues:
+			if bi.begins_with("已跳过超出"):
+				skip_note = "；" + bi
+				break
 		if _transfer_status != null:
-			_transfer_status.text = "导入完成，共写入 %d 个存档项%s。" % [count, bak_note]
+			_transfer_status.text = "导入完成，共写入 %d 个存档项%s%s。" % [count, bak_note, skip_note]
 		show_toast("存档导入成功")
 	else:
 		var bak_hint := "（旧档备份保留于：%s）" % backup_path if not backup_path.is_empty() else ""
@@ -3196,7 +3334,7 @@ func _confirm_single_slot_import() -> void:
 	if _pending_import_path.is_empty():
 		_set_transfer_view("main")
 		return
-	var target_slot := clampi(_transfer_selected_slot, 1, 99)
+	var target_slot := clampi(_transfer_selected_slot, 1, MAX_VISIBLE_SAVE_SLOTS)
 	var res := apply_single_import_to_slot(_pending_import_info, _pending_import_path, target_slot, _transfer_save_dir, _transfer_session)
 	var ok := bool(res.get("ok", false))
 	var err := str(res.get("error", "导入失败"))
