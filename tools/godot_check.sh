@@ -250,6 +250,7 @@ job_user_dir_lane() {
   # Optional 2x pack contract; reports OK immediately when LWsmf_HD_PAK is unset.
   run_godot_marker "HD pack" "res://tests_gd/HDPackTest.tscn" HD_PACK_TEST_OK "$IMO/reports/gd_HDPackTest.log"
   run_godot_marker "36/38" "res://tests_gd/SetupWizardTest.tscn" SETUP_WIZARD_TEST_OK "$IMO/reports/gd_SetupWizardTest.log"
+  run_godot_marker "import security" "res://tests_gd/ImportPipelineSecurityTest.tscn" IMPORT_PIPELINE_SECURITY_TEST_OK "$IMO/reports/gd_ImportPipelineSecurityTest.log"
 }
 
 run_job_wrapper() {

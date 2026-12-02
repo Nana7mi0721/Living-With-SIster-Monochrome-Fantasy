@@ -1,0 +1,735 @@
+extends Node
+## Regression & security suite covering V-01/V-02/V-04/V-07:
+## ImportStagingQueue, LanSaveUploadServer, QrCodeGenerator, IosFilePickerBridge,
+## PlayOverlays iOS no-FileDialog fallback, Android guidance, and SaveTransferArchive Zip Slip/Bomb.
+
+const _ImportStagingQueue := preload("res://presentation/ImportStagingQueue.cs")
+const _LanSaveUploadServer := preload("res://presentation/LanSaveUploadServer.cs")
+const _IosFilePickerBridge := preload("res://presentation/IosFilePickerBridge.cs")
+const _PlayOverlays := preload("res://presentation_gd/PlayOverlays.gd")
+const _QrCodeGenerator := preload("res://presentation_gd/QrCodeGenerator.gd")
+
+
+class MockAndroidImporter:
+	extends Object
+	var next_picker_result: bool = false
+	var picker_calls: int = 0
+	var batches_json: String = "[]"
+	var acked_ids: Array[String] = []
+	signal import_batch_ready(batch_id: String)
+
+	func launch_smart_file_picker() -> bool:
+		picker_calls += 1
+		return next_picker_result
+
+	func poll_pending_batches() -> String:
+		return batches_json
+
+	func ack_batch(batch_id: String) -> bool:
+		acked_ids.append(batch_id)
+		return true
+
+
+func _ready() -> void:
+	print("IMPORT_PIPELINE_SECURITY_TEST_START")
+	var failures: Array[String] = []
+	var temp_root := ProjectSettings.globalize_path("user://import_pipeline_sec_test_%d" % Time.get_ticks_usec())
+	_remove_tree(temp_root)
+	DirAccess.make_dir_recursive_absolute(temp_root)
+
+	_test_import_staging_queue(temp_root.path_join("staging"), failures)
+	_test_lan_upload_server(temp_root.path_join("lan"), failures)
+	_test_qr_code_generator(failures)
+	_test_ios_and_overlays(temp_root.path_join("overlays"), failures)
+	_test_save_transfer_archive_zip_security(temp_root.path_join("zipsec"), failures)
+
+	_remove_tree(temp_root)
+
+	print("IMPORT_PIPELINE_SECURITY_TEST_" + ("OK" if failures.is_empty() else "FAILED"))
+	for msg in failures:
+		print("FAIL: " + msg)
+	get_tree().quit(0 if failures.is_empty() else 1)
+
+
+func _test_import_staging_queue(staging_root: String, failures: Array[String]) -> void:
+	var q: Object = _ImportStagingQueue.new()
+	if q == null:
+		failures.append("ImportStagingQueue.new() returned null")
+		return
+	q.call("SetStagingRoot", staging_root)
+	if str(q.call("GetStagingRoot")).replace("\\", "/").rstrip("/") != staging_root.replace("\\", "/").rstrip("/"):
+		failures.append("SetStagingRoot/GetStagingRoot mismatch")
+
+	# 1. Stage multiple formats and verify magic detection + schema_version=1 + SHA-256.
+	var wolf_sav := _make_synthetic_wolf_sav(64)
+	var res_sav: Dictionary = q.call("StageBytes", "batch_magic_01", "lan_http_upload", "SaveData01.sav", wolf_sav, "application/octet-stream")
+	if not bool(res_sav.get("ok", false)) or str(res_sav.get("detected_magic", "")) != "wolf_sav":
+		failures.append("wolf_sav magic probing failed: %s" % str(res_sav))
+
+	var rpg_bytes := "N4IgLgngDgpiBcIYA0ICCAaKBGAXBA".to_utf8_buffer()
+	var res_rpg: Dictionary = q.call("StageBytes", "batch_magic_01", "lan_http_upload", "file1.rpgsave", rpg_bytes, "text/plain")
+	if not bool(res_rpg.get("ok", false)) or str(res_rpg.get("detected_magic", "")) != "hbox_rpgsave":
+		failures.append("hbox_rpgsave magic probing failed: %s" % str(res_rpg))
+
+	var json_bytes := "{\"schema\":\"lwsmf.save\",\"schema_version\":2}".to_utf8_buffer()
+	var res_json: Dictionary = q.call("StageBytes", "batch_magic_01", "lan_http_upload", "save_01.json", json_bytes, "application/json")
+	if not bool(res_json.get("ok", false)) or str(res_json.get("detected_magic", "")) != "json_text":
+		failures.append("json_text magic probing failed: %s" % str(res_json))
+
+	var zip_bytes := _make_valid_zip_bytes(staging_root.path_join("_tmp_make.zip"), "save_01.json", json_bytes)
+	var res_zip: Dictionary = q.call("StageBytes", "batch_magic_01", "lan_http_upload", "bundle.zip", zip_bytes, "application/zip")
+	if not bool(res_zip.get("ok", false)) or str(res_zip.get("detected_magic", "")) != "zip":
+		failures.append("zip magic probing failed: %s" % str(res_zip))
+
+	var unk_bytes := PackedByteArray([0x01, 0x02, 0x03, 0x04, 0xFE, 0xED])
+	var res_unk: Dictionary = q.call("StageBytes", "batch_magic_01", "lan_http_upload", "weird.bin", unk_bytes, "application/octet-stream")
+	if not bool(res_unk.get("ok", false)) or str(res_unk.get("detected_magic", "")) != "unknown":
+		failures.append("unknown magic probing failed: %s" % str(res_unk))
+	if str(res_sav.get("sha256", "")).length() != 64:
+		failures.append("StageBytes must compute 64-char sha256 hex")
+
+	var pending_arr: Array = q.call("PollPendingBatches")
+	if pending_arr.size() != 1:
+		failures.append("expected 1 pending batch, got %d" % pending_arr.size())
+	else:
+		var b: Dictionary = pending_arr[0]
+		if int(b.get("schema_version", 0)) != 1 or str(b.get("batch_id", "")) != "batch_magic_01":
+			failures.append("pending batch schema/id mismatch: %s" % str(b))
+		var files_list: Array = b.get("files", [])
+		if files_list.size() != 5:
+			failures.append("expected 5 staged files in batch_magic_01, got %d" % files_list.size())
+
+	var pending_json_str := str(q.call("PollPendingBatchesJson"))
+	var parsed_idx: Variant = JSON.parse_string(pending_json_str)
+	if not (parsed_idx is Dictionary) or int(parsed_idx.get("schema_version", 0)) != 1:
+		failures.append("PollPendingBatchesJson must return schema_version=1 envelope")
+
+	# 2. Path traversal, reserved names, control chars, empty payload rejections.
+	for bad_name in ["../evil.sav", "sub/evil.sav", "sub\\evil.sav", "..", ".", "CON.sav", "bad\u0001.sav", "trail."]:
+		var bad_res: Dictionary = q.call("StageBytes", "batch_bad_names", "test", bad_name, wolf_sav, "application/octet-stream")
+		if bool(bad_res.get("ok", true)):
+			failures.append("StageBytes must reject malicious filename: %s" % bad_name)
+	if DirAccess.dir_exists_absolute(staging_root.path_join("batch_bad_names")):
+		failures.append("rejected bad filenames must not leave batch_bad_names dir behind")
+
+	var empty_res: Dictionary = q.call("StageBytes", "batch_empty", "test", "empty.sav", PackedByteArray(), "application/octet-stream")
+	if bool(empty_res.get("ok", true)) or DirAccess.dir_exists_absolute(staging_root.path_join("batch_empty")):
+		failures.append("StageBytes must reject 0-byte payload and clean up dir")
+
+	# 3. 32 MiB regular-file limit enforcement & partial cleanup.
+	var oversized := PackedByteArray()
+	oversized.resize(32 * 1024 * 1024 + 1)
+	oversized[0] = 0x55
+	var over_res: Dictionary = q.call("StageBytes", "batch_oversize", "test", "huge.sav", oversized, "application/octet-stream")
+	if bool(over_res.get("ok", true)):
+		failures.append("StageBytes must reject >32 MiB regular save file")
+	if DirAccess.dir_exists_absolute(staging_root.path_join("batch_oversize")):
+		failures.append("oversized regular file rejection must clean up partial dir")
+
+	# Non-ZIP disguised with .zip extension must also hit 32 MiB limit (not 256 MiB).
+	var fake_zip_res: Dictionary = q.call("StageBytes", "batch_fakezip", "test", "fake.zip", oversized, "application/zip")
+	if bool(fake_zip_res.get("ok", true)):
+		failures.append("StageBytes must reject >32 MiB non-PK payload disguised as .zip")
+
+	# 4. 20-file batch limit enforcement.
+	for idx in range(20):
+		var r20: Dictionary = q.call("StageBytes", "batch_cap20", "test", "slot_%02d.json" % idx, json_bytes, "application/json")
+		if not bool(r20.get("ok", false)):
+			failures.append("20-file batch failed early at item %d: %s" % [idx, str(r20)])
+			break
+	var r21: Dictionary = q.call("StageBytes", "batch_cap20", "test", "slot_20.json", json_bytes, "application/json")
+	if bool(r21.get("ok", true)):
+		failures.append("StageBytes must reject 21st file in a single batch")
+
+	# 5. IngestExternalBatchJson security: reject outside staging_path and bad display_name; accept valid inside root.
+	var valid_ext_dir := staging_root.path_join("ext_valid")
+	DirAccess.make_dir_recursive_absolute(valid_ext_dir)
+	var valid_ext_file := valid_ext_dir.path_join("SaveData02.sav")
+	_write_bytes(valid_ext_file, wolf_sav)
+	var valid_ext_json := JSON.stringify({
+		"schema_version": 1,
+		"batch_id": "ext_valid",
+		"source": "lan_http_upload",
+		"timestamp_utc_ms": 1700000000000,
+		"files": [{
+			"staging_path": valid_ext_file,
+			"display_name": "SaveData02.sav",
+			"declared_mime": "application/octet-stream",
+			"detected_magic": "unknown",
+			"size_bytes": wolf_sav.size(),
+			"sha256": "",
+		}],
+		"warnings": [],
+	})
+	if not bool(q.call("IngestExternalBatchJson", valid_ext_json)):
+		failures.append("IngestExternalBatchJson rejected valid batch: %s" % str(q.get("LastError")))
+
+	var escape_json := JSON.stringify({
+		"schema_version": 1,
+		"batch_id": "ext_escape",
+		"source": "lan_http_upload",
+		"timestamp_utc_ms": 1700000000000,
+		"files": [{
+			"staging_path": staging_root.get_base_dir().path_join("outside.sav"),
+			"display_name": "outside.sav",
+			"declared_mime": "application/octet-stream",
+			"detected_magic": "unknown",
+			"size_bytes": 10,
+			"sha256": "",
+		}],
+		"warnings": [],
+	})
+	if bool(q.call("IngestExternalBatchJson", escape_json)):
+		failures.append("IngestExternalBatchJson must reject staging_path outside staging root")
+
+	var bad_disp_json := JSON.stringify({
+		"schema_version": 1,
+		"batch_id": "ext_baddisp",
+		"source": "lan_http_upload",
+		"timestamp_utc_ms": 1700000000000,
+		"files": [{
+			"staging_path": valid_ext_file,
+			"display_name": "../evil.sav",
+			"declared_mime": "application/octet-stream",
+			"detected_magic": "unknown",
+			"size_bytes": wolf_sav.size(),
+			"sha256": "",
+		}],
+		"warnings": [],
+	})
+	if bool(q.call("IngestExternalBatchJson", bad_disp_json)):
+		failures.append("IngestExternalBatchJson must reject ../evil.sav display_name")
+
+	# 6. Orphan cleanup preserves active batches and sweeps unindexed orphan dirs.
+	var orphan_dir := staging_root.path_join("orphan_dir_999")
+	DirAccess.make_dir_recursive_absolute(orphan_dir)
+	_write_bytes(orphan_dir.path_join("junk.bin"), unk_bytes)
+	var fresh_swept := int(q.call("CleanupOrphanStagingDirs", 24))
+	if fresh_swept != 0 or not DirAccess.dir_exists_absolute(orphan_dir):
+		failures.append("CleanupOrphanStagingDirs(24) must not delete brand-new orphan dirs before 24h")
+	var age0_swept := int(q.call("CleanupOrphanStagingDirs", 0))
+	if age0_swept < 1 or DirAccess.dir_exists_absolute(orphan_dir):
+		failures.append("CleanupOrphanStagingDirs(0) must delete unindexed orphan_dir_999")
+	if not DirAccess.dir_exists_absolute(staging_root.path_join("batch_magic_01")):
+		failures.append("CleanupOrphanStagingDirs must preserve active indexed batch_magic_01")
+
+	# 7. ACK removes batch directory and index entry, and rejects unsafe batch_id.
+	if bool(q.call("AckImportBatch", "../bad")):
+		failures.append("AckImportBatch must reject ../bad")
+	if not bool(q.call("AckImportBatch", "batch_magic_01")):
+		failures.append("AckImportBatch(batch_magic_01) failed")
+	if DirAccess.dir_exists_absolute(staging_root.path_join("batch_magic_01")):
+		failures.append("AckImportBatch must delete batch_magic_01 directory")
+	q.call("AckImportBatch", "batch_cap20")
+	q.call("AckImportBatch", "ext_valid")
+	var after_ack: Array = q.call("PollPendingBatches")
+	if not after_ack.is_empty():
+		failures.append("all batches acked, expected 0 remaining, got %d" % after_ack.size())
+
+
+func _test_lan_upload_server(lan_staging_root: String, failures: Array[String]) -> void:
+	var srv: Object = _LanSaveUploadServer.new()
+	if srv == null:
+		failures.append("LanSaveUploadServer.new() returned null")
+		return
+	srv.call("SetStagingRoot", lan_staging_root)
+	var start_res: Dictionary = srv.call("StartServer")
+	if not bool(start_res.get("ok", false)):
+		failures.append("LanSaveUploadServer.StartServer failed: %s" % str(start_res))
+		return
+
+	var port := int(start_res.get("port", 0))
+	var token := str(start_res.get("token", ""))
+	if port <= 1024 or token.length() != 6 or not token.is_valid_int():
+		failures.append("StartServer must bind port > 1024 and 6-digit token (port=%d token=%s)" % [port, token])
+	if not bool(srv.call("IsRunning")) or int(srv.call("GetPort")) != port or str(srv.call("GetToken")) != token:
+		failures.append("StartServer accessors mismatch")
+
+	# 1. Wrong token GET -> 403.
+	var bad_get := _http_exchange(port, "GET /?token=000000 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".to_utf8_buffer())
+	if int(bad_get.get("status", 0)) != 403:
+		failures.append("GET with wrong token must return 403, got %s" % str(bad_get))
+
+	# 2. Valid token GET -> 200 HTML.
+	var good_get := _http_exchange(port, ("GET /?token=%s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n" % token).to_utf8_buffer())
+	var html_body := str(good_get.get("body", ""))
+	if int(good_get.get("status", 0)) != 200 or not html_body.contains("局域网存档上传"):
+		failures.append("GET with valid token must return 200 HTML upload page (status=%s)" % str(good_get.get("status", 0)))
+
+	# 3. Wrong token POST /upload -> 403 JSON.
+	var bad_post := _http_exchange(port, "POST /upload?token=000000 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_utf8_buffer())
+	if int(bad_post.get("status", 0)) != 403:
+		failures.append("POST /upload with wrong token must return 403, got %s" % str(bad_post))
+
+	# 4. Valid streaming multipart upload -> 200 + PollLatestBatchJson().
+	var sav_bytes := _make_synthetic_wolf_sav(128)
+	var boundary := "----LwsmfTestBoundary12345"
+	var mp_req := _build_multipart_post(port, token, boundary, "SaveData01.sav", sav_bytes)
+	var ok_post := _http_exchange(port, mp_req)
+	if int(ok_post.get("status", 0)) != 200:
+		failures.append("valid multipart upload failed: %s" % str(ok_post))
+	else:
+		var post_json: Variant = JSON.parse_string(str(ok_post.get("body", "")))
+		if not (post_json is Dictionary) or not bool(post_json.get("ok", false)) or int(post_json.get("file_count", 0)) != 1:
+			failures.append("upload response JSON mismatch: %s" % str(ok_post.get("body", "")))
+
+	var batch_raw := str(srv.call("PollLatestBatchJson"))
+	var batch_dict: Variant = JSON.parse_string(batch_raw)
+	if not (batch_dict is Dictionary) or str(batch_dict.get("source", "")) != "lan_http_upload":
+		failures.append("PollLatestBatchJson must return lan_http_upload batch (got %s)" % batch_raw)
+	else:
+		var files_arr: Array = batch_dict.get("files", [])
+		if files_arr.size() != 1 or str(files_arr[0].get("detected_magic", "")) != "wolf_sav":
+			failures.append("uploaded batch file magic/count mismatch: %s" % str(files_arr))
+
+	# 5. Malicious filename ../evil.sav -> 400 + zero leftover batch.
+	var evil_req := _build_multipart_post(port, token, boundary, "../evil.sav", sav_bytes)
+	var evil_post := _http_exchange(port, evil_req)
+	if int(evil_post.get("status", 0)) != 400:
+		failures.append("multipart upload with ../evil.sav must return 400, got %s" % str(evil_post))
+	if not str(srv.call("PollLatestBatchJson")).is_empty():
+		failures.append("rejected ../evil.sav upload must not enqueue a batch")
+
+	# 6. Oversized Content-Length header -> 413.
+	var huge_hdr := (
+		"POST /upload?token=%s HTTP/1.1\r\n" % token
+		+ "Host: 127.0.0.1\r\n"
+		+ "Content-Type: multipart/form-data; boundary=%s\r\n" % boundary
+		+ "Content-Length: 600000000\r\n"
+		+ "Connection: close\r\n\r\n"
+	).to_utf8_buffer()
+	var huge_res := _http_exchange(port, huge_hdr)
+	if int(huge_res.get("status", 0)) != 413:
+		failures.append("oversized Content-Length must return 413, got %s" % str(huge_res))
+
+	# 7. Streaming >32 MiB .sav payload -> 413 + partial staging dir cleaned up.
+	var stream_over_res := _http_stream_oversize_sav(port, token, boundary, 32 * 1024 * 1024 + 65536)
+	if int(stream_over_res.get("status", 0)) != 413:
+		failures.append("streaming >32 MiB .sav must return 413, got %s" % str(stream_over_res))
+	if not str(srv.call("PollLatestBatchJson")).is_empty():
+		failures.append("oversized streaming upload must not enqueue a batch")
+	var dir := DirAccess.open(lan_staging_root)
+	if dir != null:
+		dir.list_dir_begin()
+		var sub_dirs := 0
+		var entry := dir.get_next()
+		while entry != "":
+			if entry != "." and entry != ".." and dir.current_is_dir():
+				sub_dirs += 1
+			entry = dir.get_next()
+		dir.list_dir_end()
+		if sub_dirs != 1:
+			failures.append("rejected uploads left partial directories in staging root (dirs=%d, want 1)" % sub_dirs)
+
+	# 8. StopServer releases TCP port immediately.
+	srv.call("StopServer")
+	if bool(srv.call("IsRunning")) or int(srv.call("GetPort")) != 0:
+		failures.append("StopServer must clear IsRunning and GetPort")
+	var rebind := TCPServer.new()
+	var bind_err := rebind.listen(port, "127.0.0.1")
+	if bind_err != OK:
+		failures.append("TCP port %d was not released after StopServer (listen err=%d)" % [port, bind_err])
+	else:
+		rebind.stop()
+
+
+func _test_qr_code_generator(failures: Array[String]) -> void:
+	var url := "http://192.168.1.42:54321/?token=123456"
+	var mat: Dictionary = _QrCodeGenerator.encode_matrix(url)
+	if not bool(mat.get("ok", false)):
+		failures.append("QrCodeGenerator.encode_matrix failed: %s" % str(mat))
+		return
+	var n := int(mat.get("size", 0))
+	var mods: PackedByteArray = mat.get("modules", PackedByteArray())
+	if n < 21 or mods.size() != n * n:
+		failures.append("QrCodeGenerator matrix size invalid: n=%d len=%d" % [n, mods.size()])
+	if mods[3 * n + 3] != 1 or mods[0 * n + 7] != 0:
+		failures.append("QrCodeGenerator finder pattern modules invalid")
+
+	var tex: ImageTexture = _QrCodeGenerator.create_texture(url, 6, 4)
+	if tex == null:
+		failures.append("QrCodeGenerator.create_texture returned null")
+	else:
+		var expected_px := (n + 8) * 6
+		if tex.get_width() != expected_px or tex.get_height() != expected_px:
+			failures.append("QrCodeGenerator texture dimension mismatch: %dx%d vs %d" % [tex.get_width(), tex.get_height(), expected_px])
+
+	var empty_mat: Dictionary = _QrCodeGenerator.encode_matrix("")
+	if bool(empty_mat.get("ok", true)):
+		failures.append("QrCodeGenerator must reject empty string")
+	var huge_text := "A".repeat(2000)
+	if _QrCodeGenerator.create_texture(huge_text, 4, 4) != null:
+		failures.append("QrCodeGenerator must return null cleanly when exceeding Version 10 capacity")
+
+
+func _test_ios_and_overlays(work_dir: String, failures: Array[String]) -> void:
+	DirAccess.make_dir_recursive_absolute(work_dir)
+
+	# 1. IosFilePickerBridge non-iOS safety & LastError contract.
+	var bridge: Object = _IosFilePickerBridge.new()
+	if bridge == null:
+		failures.append("IosFilePickerBridge.new() returned null")
+	else:
+		if bool(bridge.call("IsAvailable")):
+			failures.append("IosFilePickerBridge.IsAvailable() must be false on non-iOS")
+		if bool(bridge.call("PickImportFile")):
+			failures.append("IosFilePickerBridge.PickImportFile() must return false on non-iOS")
+		if bool(bridge.call("ExportFile", work_dir.path_join("none.sav"), "none.sav")):
+			failures.append("IosFilePickerBridge.ExportFile() must return false on non-iOS")
+		var pr: Variant = bridge.call("PollResult")
+		if not (pr is Dictionary) or not (pr as Dictionary).is_empty():
+			failures.append("IosFilePickerBridge.PollResult() must return empty Dictionary")
+		if not str(bridge.call("PollPendingBatchJson")).is_empty():
+			failures.append("IosFilePickerBridge.PollPendingBatchJson() must return empty string on non-iOS")
+		if bool(bridge.call("AckPendingBatch", "b1")):
+			failures.append("IosFilePickerBridge.AckPendingBatch() must return false on non-iOS")
+		if not (bridge.get("LastError") is String):
+			failures.append("IosFilePickerBridge.LastError must be a String")
+
+	# 2. PlayOverlays iOS override: never creates FileDialog on import or export failure.
+	var overlays = _PlayOverlays.new()
+	add_child(overlays)
+	var save_dir := work_dir.path_join("saves")
+	DirAccess.make_dir_recursive_absolute(save_dir)
+	overlays._ios_feature_override = 1
+	overlays.open_save_transfer(save_dir, null)
+	overlays._open_file_dialog("import_any", PackedStringArray(["*.sav ; Save"]))
+	if overlays._file_dialog != null:
+		failures.append("iOS import must NEVER fall back to FileDialog")
+	if overlays._transfer_status == null or not overlays._transfer_status.text.contains("无法打开系统“文件”应用进行导入"):
+		failures.append("iOS failed import must surface LastError guidance (got %s)" % (overlays._transfer_status.text if overlays._transfer_status != null else "null"))
+
+	overlays._open_file_dialog("export_wizard_all", PackedStringArray(["*.zip ; ZIP"]))
+	if overlays._file_dialog != null:
+		failures.append("iOS export dialog must NEVER fall back to FileDialog")
+	overlays._on_export_format_chosen("native.json")
+	if overlays._file_dialog != null:
+		failures.append("iOS _on_export_format_chosen must NEVER fall back to FileDialog")
+	if overlays._transfer_status == null or not overlays._transfer_status.text.contains("无法打开系统“文件”应用进行导出"):
+		failures.append("iOS failed export must surface LastError guidance (got %s)" % (overlays._transfer_status.text if overlays._transfer_status != null else "null"))
+
+	# 3. PlayOverlays Android override with failing picker guides to QR / Open-In instead of FileDialog.
+	var mock_android := MockAndroidImporter.new()
+	mock_android.next_picker_result = false
+	overlays._ios_feature_override = 0
+	overlays._android_feature_override = 1
+	overlays._android_importer_override = mock_android
+	overlays._open_file_dialog("import_any", PackedStringArray(["*.sav ; Save"]))
+	if mock_android.picker_calls != 1 or overlays._file_dialog != null:
+		failures.append("Android failing Anti-SAF picker must not fall back to FileDialog")
+	if overlays._transfer_status == null or not overlays._transfer_status.text.contains("局域网扫码传档"):
+		failures.append("Android failing picker must guide user to QR upload / Open-In")
+
+	# 4. PlayOverlays LAN QR view + on_app_paused server shutdown.
+	overlays._ios_feature_override = 0
+	overlays._android_feature_override = 0
+	overlays._lan_staging_root_override = work_dir.path_join("overlay_lan_staging")
+	overlays.open_lan_qr_transfer()
+	if not overlays.is_lan_upload_active():
+		failures.append("open_lan_qr_transfer must start LanSaveUploadServer")
+	overlays.on_app_paused()
+	if overlays.is_lan_upload_active():
+		failures.append("on_app_paused must stop LanSaveUploadServer immediately")
+
+	# 5. Batch wizard requires player confirmation and emits import_batch_acknowledged on cancel.
+	var acked := [""]
+	overlays.import_batch_acknowledged.connect(func(bid: String) -> void: acked[0] = bid)
+	var batch_file := work_dir.path_join("staged_save.json")
+	_write_bytes(batch_file, "{\"schema\":\"lwsmf.save\",\"schema_version\":2}".to_utf8_buffer())
+	overlays.open_save_transfer_for_batch({
+		"schema_version": 1,
+		"batch_id": "ui_batch_01",
+		"source": "lan_http_upload",
+		"timestamp_utc_ms": 1700000000000,
+		"files": [{
+			"staging_path": batch_file,
+			"display_name": "save_01.json",
+			"declared_mime": "application/json",
+			"detected_magic": "json_text",
+			"size_bytes": FileAccess.get_file_as_string(batch_file).length(),
+			"sha256": "",
+		}],
+		"warnings": [],
+	}, save_dir, null)
+	if overlays.save_transfer_view() != "import_slot_pick":
+		failures.append("single save batch must open import_slot_pick wizard (got %s)" % overlays.save_transfer_view())
+	if FileAccess.file_exists(save_dir.path_join("save_01.json")):
+		failures.append("opening batch wizard must NEVER overwrite save slots without user confirmation")
+	overlays._cancel_pending_import()
+	if acked[0] != "ui_batch_01":
+		failures.append("cancelling pending import must emit import_batch_acknowledged('ui_batch_01'), got '%s'" % acked[0])
+
+	overlays.close_save_transfer()
+	overlays.queue_free()
+	mock_android.free()
+
+
+func _test_save_transfer_archive_zip_security(zip_dir: String, failures: Array[String]) -> void:
+	DirAccess.make_dir_recursive_absolute(zip_dir)
+	var save_dir := zip_dir.path_join("save_out")
+	DirAccess.make_dir_recursive_absolute(save_dir)
+
+	# 1. Real ZIP file containing Zip Slip path traversal entry.
+	var slip_zip := zip_dir.path_join("zip_slip.zip")
+	_write_single_entry_zip(slip_zip, "../evil.json", "{\"bad\":1}".to_utf8_buffer())
+	var slip_res: Dictionary = SaveTransferArchive.inspect_save_zip(slip_zip, save_dir, null)
+	if bool(slip_res.get("ok", true)):
+		failures.append("SaveTransferArchive.inspect_save_zip must reject ../evil.json Zip Slip")
+	if FileAccess.file_exists(zip_dir.path_join("evil.json")):
+		failures.append("Zip Slip test wrote outside save_out")
+
+	# 2. Zip Bomb: Central Directory claiming uncompressed entry > 32 MiB.
+	var bomb_zip := zip_dir.path_join("zip_bomb.zip")
+	var bomb_bytes := _build_crafted_cd_zip("save_01.json", 32, SaveTransferArchive.SAVE_ARCHIVE_MAX_ENTRY_BYTES + 4096)
+	_write_bytes(bomb_zip, bomb_bytes)
+	var bomb_res: Dictionary = SaveTransferArchive.inspect_save_zip(bomb_zip, save_dir, null)
+	if bool(bomb_res.get("ok", true)):
+		failures.append("SaveTransferArchive.inspect_save_zip must reject >32 MiB Zip Bomb entry")
+
+
+func _make_synthetic_wolf_sav(size_bytes: int) -> PackedByteArray:
+	var buf := PackedByteArray()
+	buf.resize(maxi(size_bytes, 32))
+	buf.fill(0)
+	buf[0] = 0x11
+	buf[3] = 0x22
+	buf[9] = 0x33
+	var start_byte := 0x19
+	for seed_b: int in [int(buf[0]), int(buf[3]), int(buf[9])]:
+		var state: int = (seed_b * 214013 + 2531011) & 0xFFFFFFFF
+		var rnd: int = (state >> 16) & 0x7FFF
+		start_byte ^= (rnd >> 12) & 0xFF
+	buf[0x14] = start_byte
+	return buf
+
+
+func _make_valid_zip_bytes(tmp_path: String, entry_name: String, content: PackedByteArray) -> PackedByteArray:
+	_write_single_entry_zip(tmp_path, entry_name, content)
+	var f := FileAccess.open(tmp_path, FileAccess.READ)
+	var out := f.get_buffer(f.get_length()) if f != null else PackedByteArray()
+	if f != null:
+		f.close()
+	DirAccess.remove_absolute(tmp_path)
+	return out
+
+
+func _write_single_entry_zip(zip_path: String, entry_name: String, data: PackedByteArray) -> void:
+	var packer := ZIPPacker.new()
+	if packer.open(zip_path) == OK:
+		if packer.start_file(entry_name) == OK:
+			packer.write_file(data)
+			packer.close_file()
+		packer.close()
+
+
+func _build_crafted_cd_zip(entry_name: String, comp_size: int, uncomp_size: int) -> PackedByteArray:
+	var name_bytes := entry_name.to_utf8_buffer()
+	var cd := PackedByteArray()
+	cd.append_array(PackedByteArray([0x50, 0x4B, 0x01, 0x02]))
+	cd.append_array(_u16le(20))
+	cd.append_array(_u16le(20))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u16le(8))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u32le(0))
+	cd.append_array(_u32le(comp_size))
+	cd.append_array(_u32le(uncomp_size))
+	cd.append_array(_u16le(name_bytes.size()))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u32le(0))
+	cd.append_array(_u32le(0))
+	cd.append_array(name_bytes)
+
+	var eocd := PackedByteArray()
+	eocd.append_array(PackedByteArray([0x50, 0x4B, 0x05, 0x06]))
+	eocd.append_array(_u16le(0))
+	eocd.append_array(_u16le(0))
+	eocd.append_array(_u16le(1))
+	eocd.append_array(_u16le(1))
+	eocd.append_array(_u32le(cd.size()))
+	eocd.append_array(_u32le(0))
+	eocd.append_array(_u16le(0))
+	var out := PackedByteArray()
+	out.append_array(cd)
+	out.append_array(eocd)
+	return out
+
+
+func _u16le(v: int) -> PackedByteArray:
+	return PackedByteArray([v & 0xFF, (v >> 8) & 0xFF])
+
+
+func _u32le(v: int) -> PackedByteArray:
+	return PackedByteArray([v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF, (v >> 24) & 0xFF])
+
+
+func _build_multipart_post(port: int, token: String, boundary: String, filename: String, payload: PackedByteArray) -> PackedByteArray:
+	var head := (
+		"--%s\r\n" % boundary
+		+ "Content-Disposition: form-data; name=\"files\"; filename=\"%s\"\r\n" % filename
+		+ "Content-Type: application/octet-stream\r\n\r\n"
+	).to_utf8_buffer()
+	var tail := ("\r\n--%s--\r\n" % boundary).to_utf8_buffer()
+	var total_len := head.size() + payload.size() + tail.size()
+	var req_hdr := (
+		"POST /upload?token=%s HTTP/1.1\r\n" % token
+		+ "Host: 127.0.0.1:%d\r\n" % port
+		+ "Content-Type: multipart/form-data; boundary=%s\r\n" % boundary
+		+ "Content-Length: %d\r\n" % total_len
+		+ "Connection: close\r\n\r\n"
+	).to_utf8_buffer()
+	var full := PackedByteArray()
+	full.append_array(req_hdr)
+	full.append_array(head)
+	full.append_array(payload)
+	full.append_array(tail)
+	return full
+
+
+func _http_exchange(port: int, req_bytes: PackedByteArray) -> Dictionary:
+	var peer := StreamPeerTCP.new()
+	if peer.connect_to_host("127.0.0.1", port) != OK:
+		return {"status": 0, "body": "connect_failed"}
+	var deadline := Time.get_ticks_msec() + 5000
+	while Time.get_ticks_msec() < deadline:
+		peer.poll()
+		var st := peer.get_status()
+		if st == StreamPeerTCP.STATUS_CONNECTED:
+			break
+		if st == StreamPeerTCP.STATUS_ERROR or st == StreamPeerTCP.STATUS_NONE:
+			return {"status": 0, "body": "connect_error"}
+		OS.delay_msec(5)
+	if peer.get_status() != StreamPeerTCP.STATUS_CONNECTED:
+		return {"status": 0, "body": "connect_timeout"}
+
+	var put_err := peer.put_data(req_bytes)
+	if put_err != OK:
+		return {"status": 0, "body": "put_data_failed_%d" % put_err}
+	return _read_http_response(peer, 5000)
+
+
+func _http_stream_oversize_sav(port: int, token: String, boundary: String, body_bytes: int) -> Dictionary:
+	var peer := StreamPeerTCP.new()
+	if peer.connect_to_host("127.0.0.1", port) != OK:
+		return {"status": 0, "body": "connect_failed"}
+	var deadline := Time.get_ticks_msec() + 5000
+	while Time.get_ticks_msec() < deadline:
+		peer.poll()
+		if peer.get_status() == StreamPeerTCP.STATUS_CONNECTED:
+			break
+		OS.delay_msec(5)
+	if peer.get_status() != StreamPeerTCP.STATUS_CONNECTED:
+		return {"status": 0, "body": "connect_timeout"}
+
+	var part_head := (
+		"--%s\r\n" % boundary
+		+ "Content-Disposition: form-data; name=\"files\"; filename=\"huge_stream.sav\"\r\n"
+		+ "Content-Type: application/octet-stream\r\n\r\n"
+	).to_utf8_buffer()
+	var part_tail := ("\r\n--%s--\r\n" % boundary).to_utf8_buffer()
+	var total_len := part_head.size() + body_bytes + part_tail.size()
+	var req_hdr := (
+		"POST /upload?token=%s HTTP/1.1\r\n" % token
+		+ "Host: 127.0.0.1:%d\r\n" % port
+		+ "Content-Type: multipart/form-data; boundary=%s\r\n" % boundary
+		+ "Content-Length: %d\r\n" % total_len
+		+ "Connection: close\r\n\r\n"
+	).to_utf8_buffer()
+	peer.put_data(req_hdr)
+	peer.put_data(part_head)
+
+	var chunk := PackedByteArray()
+	chunk.resize(65536)
+	chunk.fill(0x41)
+	var sent := 0
+	while sent < body_bytes:
+		peer.poll()
+		if peer.get_available_bytes() > 0 or peer.get_status() != StreamPeerTCP.STATUS_CONNECTED:
+			break
+		var step := mini(chunk.size(), body_bytes - sent)
+		var slice := chunk if step == chunk.size() else chunk.slice(0, step)
+		var res := peer.put_partial_data(slice)
+		if int(res[0]) != OK:
+			break
+		var written := int(res[1])
+		if written == 0:
+			OS.delay_msec(2)
+		sent += written
+	if sent >= body_bytes and peer.get_status() == StreamPeerTCP.STATUS_CONNECTED:
+		peer.put_partial_data(part_tail)
+
+	return _read_http_response(peer, 8000)
+
+
+func _read_http_response(peer: StreamPeerTCP, timeout_ms: int) -> Dictionary:
+	var raw := PackedByteArray()
+	var deadline := Time.get_ticks_msec() + timeout_ms
+	var expected_total := -1
+	while Time.get_ticks_msec() < deadline:
+		peer.poll()
+		var st := peer.get_status()
+		if st == StreamPeerTCP.STATUS_NONE or st == StreamPeerTCP.STATUS_ERROR:
+			break
+		var avail := peer.get_available_bytes()
+		if avail > 0:
+			var got := peer.get_data(avail)
+			if int(got[0]) == OK:
+				raw.append_array(got[1] as PackedByteArray)
+				if expected_total < 0:
+					var text_so_far := raw.get_string_from_utf8()
+					var hdr_end := text_so_far.find("\r\n\r\n")
+					if hdr_end >= 0:
+						var hdr_block := text_so_far.substr(0, hdr_end)
+						for line in hdr_block.split("\r\n"):
+							if line.to_lower().begins_with("content-length:"):
+								var cl := int(line.substr(15).strip_edges())
+								expected_total = hdr_block.to_utf8_buffer().size() + 4 + cl
+								break
+				if expected_total > 0 and raw.size() >= expected_total:
+					break
+		elif peer.get_status() != StreamPeerTCP.STATUS_CONNECTED:
+			break
+		else:
+			OS.delay_msec(5)
+	peer.disconnect_from_host()
+
+	var full_text := raw.get_string_from_utf8()
+	var split_idx := full_text.find("\r\n\r\n")
+	if split_idx < 0:
+		return {"status": 0, "body": full_text}
+	var hdrs := full_text.substr(0, split_idx)
+	var body := full_text.substr(split_idx + 4)
+	var first_line := hdrs.split("\r\n")[0]
+	var parts := first_line.split(" ", false)
+	var code := int(parts[1]) if parts.size() >= 2 else 0
+	return {"status": code, "body": body}
+
+
+func _write_bytes(path: String, data: PackedByteArray) -> void:
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f != null:
+		f.store_buffer(data)
+		f.close()
+
+
+func _remove_tree(dir_path: String) -> void:
+	var dir := DirAccess.open(dir_path)
+	if dir == null:
+		return
+	dir.include_hidden = true
+	dir.list_dir_begin()
+	var entry := dir.get_next()
+	while entry != "":
+		if entry != "." and entry != "..":
+			var child := dir_path.path_join(entry)
+			if dir.current_is_dir():
+				_remove_tree(child)
+			else:
+				DirAccess.remove_absolute(child)
+		entry = dir.get_next()
+	dir.list_dir_end()
+	DirAccess.remove_absolute(dir_path)
