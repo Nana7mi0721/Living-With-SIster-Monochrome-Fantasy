@@ -11,6 +11,7 @@ val godotLibAarFile = godotLibAarProp?.let { file(it) }
 android {
     namespace = "com.lwsmf.remake.importer"
     compileSdk = 36
+    buildToolsVersion = "36.1.0"
 
     defaultConfig {
         minSdk = 24

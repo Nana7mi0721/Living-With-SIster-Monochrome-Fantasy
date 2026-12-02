@@ -557,36 +557,73 @@ p.write_text(text, encoding="utf-8", newline="\n")
 PY
 }
 
-synthesize_custom_android_source_zip() {
+prepare_gradle_android_source_zip() {
   local base_zip="$1"
   local custom_tpl_apk="$2"
   local out_zip="$3"
-  "$PYTHON_BIN" - "$(to_win_path "$base_zip")" "$(to_win_path "$custom_tpl_apk")" "$(to_win_path "$out_zip")" <<'PY'
+  local gradle_jdk="$4"
+  "$PYTHON_BIN" - "$(to_win_path "$base_zip")" "$(to_win_path "$custom_tpl_apk")" "$(to_win_path "$out_zip")" "$(to_win_path "$gradle_jdk")" <<'PY'
 import io, os, sys, zipfile
 from pathlib import Path
+from urllib.parse import urlparse
 
 base_zip = Path(sys.argv[1])
-custom_apk = Path(sys.argv[2])
+custom_apk = Path(sys.argv[2]) if sys.argv[2] else None
 out_zip = Path(sys.argv[3])
+gradle_jdk = sys.argv[4].replace("\\", "/")
 out_zip.parent.mkdir(parents=True, exist_ok=True)
 tmp_zip = out_zip.with_name(out_zip.name + ".tmp")
 
-with zipfile.ZipFile(custom_apk, "r") as apk_zf:
-    custom_so = apk_zf.read("lib/arm64-v8a/libgodot_android.so")
+custom_so = None
+if custom_apk and custom_apk.is_file():
+    with zipfile.ZipFile(custom_apk, "r") as apk_zf:
+        custom_so = apk_zf.read("lib/arm64-v8a/libgodot_android.so")
 
 def patch_godot_aar(aar_bytes: bytes) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(io.BytesIO(aar_bytes), "r") as ain, zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as aout:
         for info in ain.infolist():
-            data = custom_so if info.filename == "jni/arm64-v8a/libgodot_android.so" else ain.read(info)
+            data = custom_so if (custom_so is not None and info.filename == "jni/arm64-v8a/libgodot_android.so") else ain.read(info)
             aout.writestr(info, data)
     return buf.getvalue()
+
+extra_props = [
+    "android.suppressUnsupportedCompileSdk=36",
+    "org.gradle.daemon=false",
+    "org.gradle.vfs.watch=false",
+]
+if gradle_jdk:
+    extra_props.append(f"org.gradle.java.home={gradle_jdk}")
+for scheme, env_keys in (("http", ("HTTP_PROXY", "http_proxy")), ("https", ("HTTPS_PROXY", "https_proxy"))):
+    raw_proxy = next((os.environ.get(k, "").strip() for k in env_keys if os.environ.get(k, "").strip()), "")
+    if raw_proxy:
+        parsed = urlparse(raw_proxy if "://" in raw_proxy else f"{scheme}://{raw_proxy}")
+        if parsed.hostname and parsed.port:
+            extra_props.append(f"systemProp.{scheme}.proxyHost={parsed.hostname}")
+            extra_props.append(f"systemProp.{scheme}.proxyPort={parsed.port}")
+
+mirror_repos = [r.strip() for r in os.environ.get("LWSMF_GRADLE_MIRROR_REPOS", "").split("|") if r.strip()]
+mirror_groovy = "\n".join(f'        maven {{ url "{r}" }}' for r in mirror_repos)
 
 with zipfile.ZipFile(base_zip, "r") as zin, zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
     for info in zin.infolist():
         data = zin.read(info)
-        if info.filename == "libs/release/godot-lib.template_release.aar":
+        if custom_so is not None and info.filename == "libs/release/godot-lib.template_release.aar":
             data = patch_godot_aar(data)
+        elif info.filename == "gradle.properties":
+            text = data.decode("utf-8", errors="replace").rstrip("\n")
+            data = (text + "\n" + "\n".join(extra_props) + "\n").encode("utf-8")
+        elif info.filename == "build.gradle":
+            text = data.decode("utf-8", errors="replace")
+            if "noCompress" not in text:
+                text = text.replace("aaptOptions {\n", "aaptOptions {\n            noCompress 'cfb'\n", 1)
+            if mirror_groovy:
+                text = text.replace("repositories {\n", f"repositories {{\n{mirror_groovy}\n")
+            data = text.encode("utf-8")
+        elif mirror_groovy and info.filename == "settings.gradle":
+            text = data.decode("utf-8", errors="replace")
+            text = text.replace("repositories {\n", f"repositories {{\n{mirror_groovy}\n")
+            data = text.encode("utf-8")
         zout.writestr(info, data)
 os.replace(tmp_zip, out_zip)
 PY
@@ -635,9 +672,12 @@ export DOTNET_NOLOGO=1
 export UseSharedCompilation=false
 export MSBUILDDISABLENODEREUSE=1
 
-if [ -e "$APK_OUT" ] && [ "$FORCE" != true ]; then
-  echo "ERROR: APK already exists (pass --force): $APK_OUT" >&2
-  exit 2
+if [ -e "$APK_OUT" ]; then
+  if [ "$FORCE" != true ]; then
+    echo "ERROR: APK already exists (pass --force): $APK_OUT" >&2
+    exit 2
+  fi
+  rm -f "$APK_OUT"
 fi
 
 PAK_ARG=()
@@ -709,6 +749,17 @@ if [ "$GRADLE_BUILD" = true ]; then
   [ ! -d "$ANDROID_BUILD_DIR" ] && ANDROID_BUILD_CREATED=true
   GRADLE_JDK="$(find_gradle_java_home || true)"
   [ -n "$GRADLE_JDK" ] && export JAVA_HOME="$(to_win_path "$GRADLE_JDK")"
+  GRADLE_SDK_DIR="$("$PYTHON_BIN" - "$(to_win_path "$ROOT/tools/mobile")" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import env_check
+print(env_check.find_android_sdk() or "")
+PY
+)"
+  if [ -n "$GRADLE_SDK_DIR" ]; then
+    export ANDROID_HOME="$(to_win_path "$GRADLE_SDK_DIR")"
+    export ANDROID_SDK_ROOT="$(to_win_path "$GRADLE_SDK_DIR")"
+  fi
   PATCH_SETS+=(
     --set-raw "gradle_build/use_gradle_build=true"
     --set-raw "gradle_build/export_format=0"
@@ -716,8 +767,7 @@ if [ "$GRADLE_BUILD" = true ]; then
     --set-raw "gradle_build/min_sdk=24"
     --set-raw "gradle_build/target_sdk=36"
   )
-  if [ "$BUILD_MODE" = "release" ] && [ -n "$TEMPLATE_OPT" ] && [ "$OFFICIAL_TEMPLATE" != true ]; then
-    TPL_DIR="$("$PYTHON_BIN" - "$(to_win_path "$ROOT/tools/mobile")" <<'PY'
+  TPL_DIR="$("$PYTHON_BIN" - "$(to_win_path "$ROOT/tools/mobile")" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 import env_check
@@ -725,10 +775,32 @@ tpl = env_check.godot_templates_dir()
 print(str(tpl) if tpl else "")
 PY
 )"
-    if [ -n "$TPL_DIR" ] && [ -f "$TPL_DIR/android_source.zip" ]; then
+  if [ -n "$TPL_DIR" ] && [ -f "$TPL_DIR/android_source.zip" ]; then
+    CUSTOM_TPL_FOR_ZIP=""
+    if [ "$BUILD_MODE" = "release" ] && [ -n "$TEMPLATE_OPT" ] && [ "$OFFICIAL_TEMPLATE" != true ]; then
       echo "== synthesizing custom android_source.zip with D-85 template =="
-      synthesize_custom_android_source_zip "$TPL_DIR/android_source.zip" "$TEMPLATE_OPT" "$CUSTOM_ANDROID_SRC_ZIP"
-      PATCH_SETS+=(--set "gradle_build/android_source_template=$(to_win_path "$CUSTOM_ANDROID_SRC_ZIP")")
+      CUSTOM_TPL_FOR_ZIP="$TEMPLATE_OPT"
+    fi
+    prepare_gradle_android_source_zip "$TPL_DIR/android_source.zip" "$CUSTOM_TPL_FOR_ZIP" "$CUSTOM_ANDROID_SRC_ZIP" "${GRADLE_JDK:-}"
+    PATCH_SETS+=(--set "gradle_build/android_source_template=$(to_win_path "$CUSTOM_ANDROID_SRC_ZIP")")
+    if [ ! -f "$ANDROID_BUILD_DIR/.build_version" ]; then
+      echo "== installing temporary Android Gradle build template into godot/android/build =="
+      "$PYTHON_BIN" - "$(to_win_path "$CUSTOM_ANDROID_SRC_ZIP")" "$(to_win_path "$ANDROID_BUILD_DIR/build")" <<'PY'
+import hashlib, sys, zipfile
+from pathlib import Path
+
+src_zip = Path(sys.argv[1])
+dest_dir = Path(sys.argv[2])
+dest_dir.mkdir(parents=True, exist_ok=True)
+with zipfile.ZipFile(src_zip, "r") as zf:
+    zf.extractall(dest_dir)
+gw = dest_dir / "gradlew"
+if gw.is_file():
+    gw.chmod(0o755)
+md5_hex = hashlib.md5(src_zip.read_bytes()).hexdigest()
+zip_fwd = str(src_zip).replace("\\", "/")
+(dest_dir.parent / ".build_version").write_text(f"{zip_fwd} [{md5_hex}]\n", encoding="utf-8", newline="\n")
+PY
     fi
   fi
 else
@@ -784,7 +856,7 @@ ANDROID_EXPORT_LOG="$ROOT/work/out/package_android_export.log"
   --expect-file "$(to_win_path "$APK_OUT")" \
   --log "$(to_win_path "$ANDROID_EXPORT_LOG")" \
   -- "$EXPORT_FLAG" "Android" "$(to_win_path "$APK_OUT")"
-if grep -qE "SCRIPT ERROR:|Parse Error:|no solution file was found|Sdk not found|Export \.NET Project: Failed" "$ANDROID_EXPORT_LOG"; then
+if grep -qE "SCRIPT ERROR:|Parse Error:|no solution file was found|Sdk not found|Export \.NET Project: Failed|ERROR: Project export for preset|ERROR: 导出:|BUILD FAILED" "$ANDROID_EXPORT_LOG"; then
   echo "ERROR: Android export log reports script/build errors (see $ANDROID_EXPORT_LOG)" >&2
   exit 1
 fi
