@@ -24,6 +24,12 @@ OUT_DIR=""
 DRY_RUN=false
 FORCE=false
 ALLOW_PLACEHOLDER=false
+GRADLE_BUILD=false
+if [ "${LWSMF_ANDROID_GRADLE_BUILD:-0}" = "1" ]; then
+  GRADLE_BUILD=true
+fi
+BUILD_PLUGIN_ONLY=false
+SKIP_PLUGIN_BUILD=false
 
 to_posix_path() {
   local input="$1"
@@ -141,6 +147,9 @@ Usage: tools/package_android.sh [options]
   --font FILE       optional Lolita.ttf to bundle into mobile_data
   --template FILE   optional custom Android APK template (auto-detected if present)
   --official-template  force Godot's official Android template even if a custom template exists
+  --gradle-build    enable Godot Gradle build and bundle LwsmfAndroidImporter v2 plugin
+  --build-android-plugin  compile LwsmfAndroidImporter AARs + run Kotlin JVM unit tests, then exit
+  --skip-plugin-build     reuse prebuilt AARs in godot/addons/lwsmf_android_importer/bin/
   --out-dir DIR     output directory (default: dist/android/<ver> or dist/android-slim/<ver>)
   --dry-run         run preflight env check + payload plan only (no APK build)
   --force           replace existing output APK
@@ -171,6 +180,9 @@ while [ "$#" -gt 0 ]; do
     --font)     need_arg "$@"; FONT_OPT="$2"; shift 2 ;;
     --template) need_arg "$@"; TEMPLATE_OPT="$2"; shift 2 ;;
     --official-template) OFFICIAL_TEMPLATE=true; shift ;;
+    --gradle-build) GRADLE_BUILD=true; shift ;;
+    --build-android-plugin) BUILD_PLUGIN_ONLY=true; shift ;;
+    --skip-plugin-build) SKIP_PLUGIN_BUILD=true; shift ;;
     --media-pak) need_arg "$@"; MEDIA_PAK_OPT="$2"; shift 2 ;;
     --out-dir)  need_arg "$@"; OUT_DIR="$2"; shift 2 ;;
     --dry-run)  DRY_RUN=true; shift ;;
@@ -262,6 +274,14 @@ PY
 STAGE_DIR="$ROOT/godot/mobile_data"
 PRESET_FILE="$ROOT/godot/export_presets.cfg"
 PRESET_BAK="$ROOT/work/out/export_presets.android.$$.cfg"
+PROJECT_FILE="$ROOT/godot/project.godot"
+PROJECT_BAK="$ROOT/work/out/project.android.$$.godot"
+PLUGIN_DIR="$ROOT/godot/addons/lwsmf_android_importer"
+PLUGIN_GRADLE_DIR="$PLUGIN_DIR/android_plugin"
+PLUGIN_BOOTSTRAP_DIR="$ROOT/work/out/android/plugin_gradle_bootstrap"
+CUSTOM_ANDROID_SRC_ZIP="$ROOT/work/out/android/custom_android_source.$$.zip"
+ANDROID_BUILD_DIR="$ROOT/godot/android"
+ANDROID_BUILD_CREATED=false
 SLIM_PAK="$ROOT/work/out/android/media-slim.pak"
 LOSSLESS_PAK="$ROOT/work/out/android/media-lossless.pak"
 MEDIA_OVERLAY="$ROOT/work/out/android/media_overlay.$$"
@@ -281,15 +301,302 @@ cleanup() {
     cp -f "$PRESET_BAK" "$PRESET_FILE"
     rm -f "$PRESET_BAK"
   fi
+  if [ -f "$PROJECT_BAK" ]; then
+    cp -f "$PROJECT_BAK" "$PROJECT_FILE"
+    rm -f "$PROJECT_BAK"
+  fi
+  if [ "$ANDROID_BUILD_CREATED" = true ]; then
+    rm -rf "$ANDROID_BUILD_DIR"
+  fi
   if [ "$ICON_STAGE_CREATED" = true ]; then
     rm -rf "$ICON_STAGE"
   fi
-  rm -rf "$ICON_OUT" "$MEDIA_OVERLAY"
+  rm -rf "$ICON_OUT" "$MEDIA_OVERLAY" "$CUSTOM_ANDROID_SRC_ZIP"
   if [ "$SLN_CREATED" = true ]; then
     rm -f "$SLN" "$ROOT/godot/Lwsmf.slnx"
   fi
 }
 trap cleanup EXIT INT TERM
+
+find_gradle_java_home() {
+  "$PYTHON_BIN" - <<'PY'
+import os, re, shutil, subprocess
+from pathlib import Path
+
+def java_major(java_exe: Path) -> int:
+    try:
+        proc = subprocess.run([str(java_exe), "-version"], capture_output=True, text=True, timeout=10, check=False)
+        text = (proc.stderr or "") + "\n" + (proc.stdout or "")
+        m = re.search(r'version\s+"(\d+)(?:\.(\d+))?', text)
+        if not m:
+            return 0
+        major = int(m.group(1))
+        if major == 1 and m.group(2):
+            major = int(m.group(2))
+        return major
+    except Exception:
+        return 0
+
+candidates: list[Path] = []
+for env_name in ("GRADLE_JAVA_HOME", "JAVA_HOME"):
+    raw = os.environ.get(env_name, "").strip()
+    if raw:
+        candidates.append(Path(raw))
+
+for root_str in (
+    "D:/Program Files/Java",
+    "C:/Program Files/Java",
+    "C:/Program Files/Eclipse Adoptium",
+    "D:/Program/Java",
+    "/usr/lib/jvm",
+    "/Library/Java/JavaVirtualMachines",
+):
+    root = Path(root_str)
+    if root.is_dir():
+        for child in sorted(root.iterdir(), reverse=True):
+            candidates.append(child / "Contents/Home" if (child / "Contents/Home").is_dir() else child)
+
+which_java = shutil.which("java")
+if which_java:
+    candidates.append(Path(which_java).resolve().parent.parent)
+
+fallback = ""
+seen: set[str] = set()
+for cand in candidates:
+    key = str(cand).lower()
+    if key in seen:
+        continue
+    seen.add(key)
+    exe = cand / "bin" / ("java.exe" if os.name == "nt" else "java")
+    if not exe.is_file():
+        continue
+    maj = java_major(exe)
+    if 17 <= maj <= 23:
+        print(str(cand))
+        raise SystemExit(0)
+    if maj >= 17 and not fallback:
+        fallback = str(cand)
+
+if fallback:
+    print(fallback)
+PY
+}
+
+build_android_importer_plugin() {
+  echo "== building LwsmfAndroidImporter Android v2 plugin (Gradle + Kotlin tests) =="
+  local tpl_dir
+  tpl_dir="$("$PYTHON_BIN" - "$(to_win_path "$ROOT/tools/mobile")" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import env_check
+tpl = env_check.godot_templates_dir()
+print(str(tpl) if tpl else "")
+PY
+)"
+  local android_src_zip="$tpl_dir/android_source.zip"
+  [ -f "$(to_posix_path "$android_src_zip")" ] || [ -f "$android_src_zip" ] || {
+    echo "ERROR: Godot android_source.zip not found under templates dir ($tpl_dir)" >&2
+    exit 2
+  }
+
+  local sdk_dir
+  sdk_dir="$("$PYTHON_BIN" - "$(to_win_path "$ROOT/tools/mobile")" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import env_check
+sdk = env_check.find_android_sdk()
+print(sdk or "")
+PY
+)"
+  [ -n "$sdk_dir" ] || { echo "ERROR: Android SDK not found (set ANDROID_HOME)" >&2; exit 2; }
+
+  local gradle_java
+  gradle_java="$(find_gradle_java_home)"
+  [ -n "$gradle_java" ] || { echo "ERROR: JDK 17+ not found for Gradle plugin build" >&2; exit 2; }
+
+  local java_ver_ok
+  java_ver_ok="$("$PYTHON_BIN" - "$gradle_java" <<'PY'
+import os, re, subprocess, sys
+from pathlib import Path
+exe = Path(sys.argv[1]) / "bin" / ("java.exe" if os.name == "nt" else "java")
+proc = subprocess.run([str(exe), "-version"], capture_output=True, text=True, check=False)
+m = re.search(r'version\s+"(\d+)', (proc.stderr or "") + (proc.stdout or ""))
+maj = int(m.group(1)) if m else 0
+print(f"{maj}:{'ok' if 17 <= maj <= 23 else 'warn'}")
+PY
+)"
+  echo "  plugin Gradle JAVA_HOME: $gradle_java (JDK ${java_ver_ok%%:*})"
+  if [ "${java_ver_ok#*:}" != "ok" ]; then
+    echo "WARN: Gradle 8.11.1 supports JDK 17..23; detected JDK ${java_ver_ok%%:*} may fail." >&2
+  fi
+
+  "$PYTHON_BIN" - "$(to_win_path "$android_src_zip")" "$(to_win_path "$PLUGIN_BOOTSTRAP_DIR")" <<'PY'
+import sys, zipfile
+from pathlib import Path
+
+src = Path(sys.argv[1])
+out = Path(sys.argv[2])
+out.mkdir(parents=True, exist_ok=True)
+members = (
+    "gradlew",
+    "gradlew.bat",
+    "gradle/wrapper/gradle-wrapper.jar",
+    "gradle/wrapper/gradle-wrapper.properties",
+    "libs/debug/godot-lib.template_debug.aar",
+    "libs/release/godot-lib.template_release.aar",
+)
+with zipfile.ZipFile(src, "r") as zf:
+    for m in members:
+        dst = out / m
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(zf.read(m))
+        if m == "gradlew":
+            dst.chmod(0o755)
+PY
+
+  local rel_aar="$PLUGIN_BOOTSTRAP_DIR/libs/release/godot-lib.template_release.aar"
+  "$PYTHON_BIN" - \
+    "$(to_win_path "$gradle_java")" \
+    "$(to_win_path "$sdk_dir")" \
+    "$(to_win_path "$PLUGIN_BOOTSTRAP_DIR")" \
+    "$(to_win_path "$PLUGIN_GRADLE_DIR")" \
+    "$(to_win_path "$rel_aar")" <<'PY'
+import os, shlex, subprocess, sys
+from pathlib import Path
+from urllib.parse import urlparse
+
+java_home = Path(sys.argv[1])
+sdk_dir = sys.argv[2]
+bootstrap_dir = Path(sys.argv[3])
+plugin_dir = sys.argv[4]
+rel_aar = sys.argv[5]
+
+java_exe = java_home / "bin" / ("java.exe" if os.name == "nt" else "java")
+wrapper_jar = bootstrap_dir / "gradle" / "wrapper" / "gradle-wrapper.jar"
+extra_opts = shlex.split(os.environ.get("GRADLE_OPTS", ""))
+gradle_cli_args = shlex.split(os.environ.get("LWSMF_GRADLE_ARGS", ""))
+
+proxy_init_lines = []
+for scheme, env_keys in (("http", ("HTTP_PROXY", "http_proxy")), ("https", ("HTTPS_PROXY", "https_proxy"))):
+    raw_proxy = next((os.environ.get(k, "").strip() for k in env_keys if os.environ.get(k, "").strip()), "")
+    if raw_proxy:
+        parsed = urlparse(raw_proxy if "://" in raw_proxy else f"{scheme}://{raw_proxy}")
+        if parsed.hostname and parsed.port:
+            proxy_init_lines.append(f'System.setProperty("{scheme}.proxyHost", "{parsed.hostname}")')
+            proxy_init_lines.append(f'System.setProperty("{scheme}.proxyPort", "{parsed.port}")')
+if proxy_init_lines:
+    init_script = bootstrap_dir / "proxy.init.gradle"
+    init_script.write_text("\n".join(proxy_init_lines) + "\n", encoding="utf-8")
+    gradle_cli_args.extend(["--init-script", str(init_script)])
+
+env = os.environ.copy()
+env["JAVA_HOME"] = str(java_home)
+env["ANDROID_HOME"] = sdk_dir
+env["ANDROID_SDK_ROOT"] = sdk_dir
+
+cmd = [
+    str(java_exe),
+    "-Xmx64m",
+    "-Xms64m",
+    *extra_opts,
+    "-Dorg.gradle.appname=gradlew",
+    "-classpath",
+    str(wrapper_jar),
+    "org.gradle.wrapper.GradleWrapperMain",
+    "-p",
+    plugin_dir,
+    f"-PgodotLibAar={rel_aar}",
+    "--console=plain",
+    *gradle_cli_args,
+    "test",
+    "assembleDebug",
+    "assembleRelease",
+    "--no-daemon",
+]
+rc = subprocess.call(cmd, cwd=str(bootstrap_dir), env=env)
+if rc != 0:
+    raise SystemExit(rc)
+PY
+
+  mkdir -p "$PLUGIN_DIR/bin/debug" "$PLUGIN_DIR/bin/release"
+  local aar_out_dir="$PLUGIN_GRADLE_DIR/build/outputs/aar"
+  local dbg_aar="" rel_out_aar=""
+  for cand in "$aar_out_dir"/*-debug.aar; do [ -f "$cand" ] && dbg_aar="$cand" && break; done
+  for cand in "$aar_out_dir"/*-release.aar; do [ -f "$cand" ] && rel_out_aar="$cand" && break; done
+  [ -n "$dbg_aar" ] && [ -n "$rel_out_aar" ] || {
+    echo "ERROR: expected debug/release AARs missing in $aar_out_dir" >&2
+    exit 2
+  }
+  cp -f "$dbg_aar" "$PLUGIN_DIR/bin/debug/lwsmf_android_importer-debug.aar"
+  cp -f "$rel_out_aar" "$PLUGIN_DIR/bin/release/lwsmf_android_importer-release.aar"
+  echo "  staged AARs: bin/debug/lwsmf_android_importer-debug.aar, bin/release/lwsmf_android_importer-release.aar"
+}
+
+enable_android_importer_in_project_godot() {
+  "$PYTHON_BIN" - "$(to_win_path "$PROJECT_FILE")" <<'PY'
+import re, sys
+from pathlib import Path
+
+cfg = "res://addons/lwsmf_android_importer/plugin.cfg"
+p = Path(sys.argv[1])
+text = p.read_text(encoding="utf-8")
+if cfg in text:
+    raise SystemExit(0)
+
+if "[editor_plugins]" in text:
+    m = re.search(r'(?m)^enabled=PackedStringArray\(([^)]*)\)', text)
+    if m:
+        inner = m.group(1).strip()
+        new_inner = f'{inner}, "{cfg}"' if inner else f'"{cfg}"'
+        text = text[:m.start(1)] + new_inner + text[m.end(1):]
+    else:
+        text = text.replace("[editor_plugins]\n", f'[editor_plugins]\n\nenabled=PackedStringArray("{cfg}")\n', 1)
+else:
+    text = text.rstrip("\n") + f'\n\n[editor_plugins]\n\nenabled=PackedStringArray("{cfg}")\n'
+p.write_text(text, encoding="utf-8", newline="\n")
+PY
+}
+
+synthesize_custom_android_source_zip() {
+  local base_zip="$1"
+  local custom_tpl_apk="$2"
+  local out_zip="$3"
+  "$PYTHON_BIN" - "$(to_win_path "$base_zip")" "$(to_win_path "$custom_tpl_apk")" "$(to_win_path "$out_zip")" <<'PY'
+import io, os, sys, zipfile
+from pathlib import Path
+
+base_zip = Path(sys.argv[1])
+custom_apk = Path(sys.argv[2])
+out_zip = Path(sys.argv[3])
+out_zip.parent.mkdir(parents=True, exist_ok=True)
+tmp_zip = out_zip.with_name(out_zip.name + ".tmp")
+
+with zipfile.ZipFile(custom_apk, "r") as apk_zf:
+    custom_so = apk_zf.read("lib/arm64-v8a/libgodot_android.so")
+
+def patch_godot_aar(aar_bytes: bytes) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(aar_bytes), "r") as ain, zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as aout:
+        for info in ain.infolist():
+            data = custom_so if info.filename == "jni/arm64-v8a/libgodot_android.so" else ain.read(info)
+            aout.writestr(info, data)
+    return buf.getvalue()
+
+with zipfile.ZipFile(base_zip, "r") as zin, zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+    for info in zin.infolist():
+        data = zin.read(info)
+        if info.filename == "libs/release/godot-lib.template_release.aar":
+            data = patch_godot_aar(data)
+        zout.writestr(info, data)
+os.replace(tmp_zip, out_zip)
+PY
+}
+
+if [ "$BUILD_PLUGIN_ONLY" = true ]; then
+  build_android_importer_plugin
+  echo "ANDROID_PLUGIN_BUILD_OK"
+  exit 0
+fi
 
 echo "== Android preflight check =="
 GODOT_BIN="$(to_win_path "$GODOT_BIN")" DOTNET_BIN="$(to_win_path "$DOTNET_BIN")" \
@@ -300,6 +607,8 @@ WA_WIN="$(to_win_path "$ROOT/work/all")"
 
 if [ "$DRY_RUN" = true ]; then
   echo "== Android data plan (--dry-run) =="
+  echo "  track=$([ "$GRADLE_BUILD" = true ] && echo "gradle+lwsmf_android_importer" || echo "zero-gradle-template")"
+  echo "  gradle_jdk=$(find_gradle_java_home || echo "none")"
   PLAN_ARGS=(plan --game-data "$GD_WIN" --work-all "$WA_WIN")
   if [ "$SLIM" = true ]; then
     echo "NOTE: --slim --dry-run estimates from existing media.pak; pack_media.py --slim runs on full build."
@@ -388,7 +697,44 @@ PATCH_SETS=(
   --set "version/name=$VERSION"
   --set-raw "version/code=$VERSION_CODE"
 )
-[ -n "$TEMPLATE_OPT" ] && PATCH_SETS+=(--set "custom_template/${BUILD_MODE}=$(to_win_path "$TEMPLATE_OPT")")
+if [ "$GRADLE_BUILD" = true ]; then
+  if [ "$SKIP_PLUGIN_BUILD" = true ]; then
+    PLUGIN_AAR="$PLUGIN_DIR/bin/${BUILD_MODE}/lwsmf_android_importer-${BUILD_MODE}.aar"
+    [ -f "$PLUGIN_AAR" ] || { echo "ERROR: prebuilt plugin AAR not found (--skip-plugin-build): $PLUGIN_AAR" >&2; exit 2; }
+  else
+    build_android_importer_plugin
+  fi
+  cp -f "$PROJECT_FILE" "$PROJECT_BAK"
+  enable_android_importer_in_project_godot
+  [ ! -d "$ANDROID_BUILD_DIR" ] && ANDROID_BUILD_CREATED=true
+  GRADLE_JDK="$(find_gradle_java_home || true)"
+  [ -n "$GRADLE_JDK" ] && export JAVA_HOME="$(to_win_path "$GRADLE_JDK")"
+  PATCH_SETS+=(
+    --set-raw "gradle_build/use_gradle_build=true"
+    --set-raw "gradle_build/export_format=0"
+    --set-raw "gradle_build/compress_native_libraries=false"
+    --set-raw "gradle_build/min_sdk=24"
+    --set-raw "gradle_build/target_sdk=36"
+  )
+  if [ "$BUILD_MODE" = "release" ] && [ -n "$TEMPLATE_OPT" ] && [ "$OFFICIAL_TEMPLATE" != true ]; then
+    TPL_DIR="$("$PYTHON_BIN" - "$(to_win_path "$ROOT/tools/mobile")" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import env_check
+tpl = env_check.godot_templates_dir()
+print(str(tpl) if tpl else "")
+PY
+)"
+    if [ -n "$TPL_DIR" ] && [ -f "$TPL_DIR/android_source.zip" ]; then
+      echo "== synthesizing custom android_source.zip with D-85 template =="
+      synthesize_custom_android_source_zip "$TPL_DIR/android_source.zip" "$TEMPLATE_OPT" "$CUSTOM_ANDROID_SRC_ZIP"
+      PATCH_SETS+=(--set "gradle_build/android_source_template=$(to_win_path "$CUSTOM_ANDROID_SRC_ZIP")")
+    fi
+  fi
+else
+  PATCH_SETS+=(--set-raw "gradle_build/use_gradle_build=false")
+  [ -n "$TEMPLATE_OPT" ] && PATCH_SETS+=(--set "custom_template/${BUILD_MODE}=$(to_win_path "$TEMPLATE_OPT")")
+fi
 if [ "$BUILD_MODE" = "debug" ]; then
   SIGN_KS="${KEYSTORE_OPT:-$ROOT/work/out/android/debug.keystore}"
   PATCH_SETS+=(--set "keystore/debug=$(to_win_path "$SIGN_KS")" --set "keystore/debug_user=$KS_USER_OPT" --set "keystore/debug_password=$KS_PASS_OPT")

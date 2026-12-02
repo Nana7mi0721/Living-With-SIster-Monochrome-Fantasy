@@ -303,6 +303,7 @@ def repo_scan(repo_root: Path) -> list[str]:
         "docs/engine/",
         "docs/godot/",
         "docs/release/",
+        "godot/addons/",
         "godot/core_cs/",
         "godot/presentation/",
         "godot/presentation_gd/",
@@ -324,6 +325,7 @@ def repo_scan(repo_root: Path) -> list[str]:
     text_exts = {
         ".cs", ".gd", ".py", ".sh", ".ps1", ".cfg", ".godot", ".csproj",
         ".yml", ".yaml", ".md", ".txt", ".bat", ".tscn", ".rs", ".toml", ".json",
+        ".kt", ".kts", ".xml", ".properties", ".pro",
     }
     for rel in candidates:
         if not rel or rel in skip_exact:

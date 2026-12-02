@@ -1,0 +1,397 @@
+package com.lwsmf.remake.importer
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.Locale
+
+internal object StagingSecurityPolicy {
+    const val SCHEMA_VERSION = 1
+    const val MAX_BATCH_FILES = 20
+    const val MAX_SINGLE_SAVE_BYTES = 32L * 1024L * 1024L
+    const val MAX_SINGLE_ZIP_BYTES = 256L * 1024L * 1024L
+    const val MAX_BATCH_BYTES = 256L * 1024L * 1024L
+    const val MIN_FREE_BYTES_UNKNOWN_SIZE = 64L * 1024L * 1024L
+
+    data class StagedFileEntry(
+        val stagingPath: String,
+        val displayName: String,
+        val declaredMime: String,
+        val detectedMagic: String,
+        val sizeBytes: Long,
+        val sha256: String,
+    )
+
+    data class ImportBatchPayload(
+        val schemaVersion: Int = SCHEMA_VERSION,
+        val batchId: String,
+        val source: String,
+        val timestampUtcMs: Long,
+        val files: List<StagedFileEntry>,
+        val warnings: List<String>,
+    )
+
+    fun sanitizeDisplayName(
+        rawName: String?,
+        fallbackIndex: Int,
+        mimeType: String? = null,
+    ): String {
+        val fallbackExt = extensionForMime(mimeType)
+        val fallback = "imported_${fallbackIndex + 1}$fallbackExt"
+        if (rawName.isNullOrBlank()) {
+            return fallback
+        }
+
+        val normalized = rawName.replace('\\', '/')
+        val rawSegments = normalized.split('/').filter { it.isNotEmpty() }
+        if (rawSegments.isEmpty()) {
+            return fallback
+        }
+        // Reject explicit traversal payloads rather than silently extracting a sibling leaf.
+        if (rawSegments.any { it == ".." || it.contains("..") }) {
+            return fallback
+        }
+
+        var leaf = rawSegments.last().trim()
+        if (leaf.contains(':')) {
+            val afterColon = leaf.substringAfterLast(':').trim()
+            if (afterColon.isNotEmpty()) {
+                leaf = afterColon
+            }
+        }
+
+        val cleanedBuilder = StringBuilder(leaf.length)
+        for (ch in leaf) {
+            val code = ch.code
+            if (code < 0x20 || code == 0x7F || ch in "<>:\"/\\|?*") {
+                cleanedBuilder.append('_')
+            } else {
+                cleanedBuilder.append(ch)
+            }
+        }
+        var cleaned = cleanedBuilder.toString().trim().trim('.')
+        if (cleaned.isEmpty() || cleaned == "." || cleaned == ".." || cleaned.contains("..")) {
+            return fallback
+        }
+
+        if (cleaned.length > 120) {
+            val dotIdx = cleaned.lastIndexOf('.')
+            if (dotIdx in 1 until cleaned.length - 1) {
+                val ext = cleaned.substring(dotIdx)
+                val stemMax = (120 - ext.length).coerceAtLeast(16)
+                cleaned = cleaned.substring(0, stemMax) + ext
+            } else {
+                cleaned = cleaned.substring(0, 120)
+            }
+        }
+        return cleaned
+    }
+
+    private fun extensionForMime(mimeType: String?): String {
+        val lower = mimeType?.lowercase(Locale.ROOT)?.trim().orEmpty()
+        return when {
+            lower == "application/zip" || lower == "application/x-zip-compressed" -> ".zip"
+            lower == "application/json" || lower == "text/json" -> ".json"
+            else -> ".dat"
+        }
+    }
+
+    fun isWithinDirectory(candidateFile: File, rootDir: File): Boolean {
+        return try {
+            val rootCanonical = rootDir.canonicalFile
+            val candidateCanonical = candidateFile.canonicalFile
+            val rootPath = rootCanonical.toPath().normalize()
+            val candidatePath = candidateCanonical.toPath().normalize()
+            candidatePath != rootPath && candidatePath.startsWith(rootPath)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun isUriBlocked(
+        scheme: String?,
+        authority: String?,
+        path: String?,
+        packageName: String,
+        selfAuthorities: Set<String>,
+        privateRoots: List<File>,
+    ): String? {
+        val lowerScheme = scheme?.lowercase(Locale.ROOT)?.trim().orEmpty()
+        if (lowerScheme != "content" && lowerScheme != "file") {
+            return "unsupported_scheme"
+        }
+
+        if (lowerScheme == "content") {
+            val lowerAuth = authority?.lowercase(Locale.ROOT)?.trim().orEmpty()
+            val lowerPkg = packageName.lowercase(Locale.ROOT).trim()
+            if (lowerAuth.isEmpty()) {
+                return "empty_authority"
+            }
+            if (lowerPkg.isNotEmpty() && (lowerAuth == lowerPkg || lowerAuth.startsWith("$lowerPkg."))) {
+                return "self_provider_uri"
+            }
+            if (selfAuthorities.any { it.lowercase(Locale.ROOT).trim() == lowerAuth }) {
+                return "self_provider_uri"
+            }
+            return null
+        }
+
+        if (path.isNullOrBlank()) {
+            return "empty_file_path"
+        }
+        return try {
+            val targetPath = File(path).canonicalFile.toPath().normalize()
+            for (root in privateRoots) {
+                val rootPath = root.canonicalFile.toPath().normalize()
+                if (targetPath == rootPath || targetPath.startsWith(rootPath)) {
+                    return "private_data_dir_uri"
+                }
+            }
+            null
+        } catch (_: Exception) {
+            "unresolvable_file_path"
+        }
+    }
+
+    fun maxBytesForFile(displayName: String, declaredMime: String? = null): Long {
+        val lowerName = displayName.lowercase(Locale.ROOT)
+        val lowerMime = declaredMime?.lowercase(Locale.ROOT).orEmpty()
+        return if (lowerName.endsWith(".zip") || lowerMime == "application/zip" || lowerMime == "application/x-zip-compressed") {
+            MAX_SINGLE_ZIP_BYTES
+        } else {
+            MAX_SINGLE_SAVE_BYTES
+        }
+    }
+
+    fun hasEnoughDiskSpace(availableBytes: Long, declaredSizeBytes: Long): Boolean {
+        if (availableBytes < 0L) {
+            return false
+        }
+        if (declaredSizeBytes <= 0L) {
+            return availableBytes >= MIN_FREE_BYTES_UNKNOWN_SIZE
+        }
+        val required = (declaredSizeBytes / 2L) * 5L + if (declaredSizeBytes % 2L == 1L) 3L else 0L
+        return availableBytes >= required
+    }
+
+    fun detectMagic(head: ByteArray, displayName: String): String {
+        if (head.isEmpty()) {
+            return "unknown"
+        }
+        if (head.size >= 2 && head[0] == 0x50.toByte() && head[1] == 0x4B.toByte()) {
+            return "zip"
+        }
+
+        var idx = 0
+        if (head.size >= 3 &&
+            head[0] == 0xEF.toByte() &&
+            head[1] == 0xBB.toByte() &&
+            head[2] == 0xBF.toByte()
+        ) {
+            idx = 3
+        }
+        while (idx < head.size) {
+            val b = head[idx].toInt() and 0xFF
+            if (b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D) {
+                idx++
+                continue
+            }
+            if (b == 0x7B || b == 0x5B) {
+                return "json_text"
+            }
+            break
+        }
+
+        if (looksLikeWolfSavHead(head)) {
+            return "wolf_sav"
+        }
+
+        val lowerName = displayName.lowercase(Locale.ROOT)
+        if (isPureBase64OrText(head)) {
+            val asciiHead = String(head, Charsets.US_ASCII).trimStart()
+            if (lowerName.endsWith(".rpgsave") || asciiHead.startsWith("N4Ig")) {
+                return "hbox_rpgsave"
+            }
+        }
+        return "unknown"
+    }
+
+    private fun isPureBase64OrText(buf: ByteArray): Boolean {
+        if (buf.isEmpty()) {
+            return false
+        }
+        for (raw in buf) {
+            val b = raw.toInt() and 0xFF
+            val isAlnum = (b in 0x30..0x39) || (b in 0x41..0x5A) || (b in 0x61..0x7A)
+            val isB64Sym = b == 0x2B || b == 0x2F || b == 0x3D || b == 0x2D || b == 0x5F
+            val isWs = b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D
+            if (!isAlnum && !isB64Sym && !isWs) {
+                return false
+            }
+        }
+        return true
+    }
+
+    // WOLF .sav encrypts byte 0x14 (StartByte = 0x19) via 3 LCG passes seeded by raw[0], raw[3], raw[9].
+    private fun looksLikeWolfSavHead(head: ByteArray): Boolean {
+        if (head.size <= 0x14 || isPureBase64OrText(head)) {
+            return false
+        }
+        var dec20 = head[0x14].toInt() and 0xFF
+        val seeds = intArrayOf(
+            head[0].toInt() and 0xFF,
+            head[3].toInt() and 0xFF,
+            head[9].toInt() and 0xFF,
+        )
+        for (seedByte in seeds) {
+            val state = (seedByte.toLong() * 214013L + 2531011L) and 0xFFFFFFFFL
+            val randVal = ((state ushr 16) and 0x7FFFL).toInt()
+            dec20 = dec20 xor ((randVal ushr 12) and 0xFF)
+        }
+        return dec20 == 0x19
+    }
+
+    fun batchToJsonObject(batch: ImportBatchPayload): JSONObject {
+        val obj = JSONObject()
+        obj.put("schema_version", batch.schemaVersion)
+        obj.put("batch_id", batch.batchId)
+        obj.put("source", batch.source)
+        obj.put("timestamp_utc_ms", batch.timestampUtcMs)
+
+        val filesArr = JSONArray()
+        for (entry in batch.files) {
+            val fObj = JSONObject()
+            fObj.put("staging_path", entry.stagingPath)
+            fObj.put("display_name", entry.displayName)
+            fObj.put("declared_mime", entry.declaredMime)
+            fObj.put("detected_magic", entry.detectedMagic)
+            fObj.put("size_bytes", entry.sizeBytes)
+            fObj.put("sha256", entry.sha256)
+            filesArr.put(fObj)
+        }
+        obj.put("files", filesArr)
+
+        val warningsArr = JSONArray()
+        for (warning in batch.warnings) {
+            warningsArr.put(warning)
+        }
+        obj.put("warnings", warningsArr)
+        return obj
+    }
+
+    fun batchesToJsonArrayString(batches: List<ImportBatchPayload>): String {
+        val arr = JSONArray()
+        for (batch in batches) {
+            arr.put(batchToJsonObject(batch))
+        }
+        return arr.toString()
+    }
+
+    fun parseBatchesJson(rawJson: String): MutableList<ImportBatchPayload> {
+        val result = mutableListOf<ImportBatchPayload>()
+        val trimmed = rawJson.trim()
+        if (trimmed.isEmpty()) {
+            return result
+        }
+        val arr = when {
+            trimmed.startsWith("[") -> JSONArray(trimmed)
+            trimmed.startsWith("{") -> {
+                val root = JSONObject(trimmed)
+                root.optJSONArray("batches") ?: JSONArray().apply { put(root) }
+            }
+            else -> return result
+        }
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val batchId = obj.optString("batch_id", "").trim()
+            if (batchId.isEmpty()) {
+                continue
+            }
+            val files = mutableListOf<StagedFileEntry>()
+            val filesArr = obj.optJSONArray("files")
+            if (filesArr != null) {
+                for (j in 0 until filesArr.length()) {
+                    val fObj = filesArr.optJSONObject(j) ?: continue
+                    files.add(
+                        StagedFileEntry(
+                            stagingPath = fObj.optString("staging_path", ""),
+                            displayName = fObj.optString("display_name", ""),
+                            declaredMime = fObj.optString("declared_mime", "application/octet-stream"),
+                            detectedMagic = fObj.optString("detected_magic", "unknown"),
+                            sizeBytes = fObj.optLong("size_bytes", 0L),
+                            sha256 = fObj.optString("sha256", ""),
+                        )
+                    )
+                }
+            }
+            val warnings = mutableListOf<String>()
+            val warnArr = obj.optJSONArray("warnings")
+            if (warnArr != null) {
+                for (k in 0 until warnArr.length()) {
+                    val w = warnArr.optString(k, "")
+                    if (w.isNotEmpty()) {
+                        warnings.add(w)
+                    }
+                }
+            }
+            result.add(
+                ImportBatchPayload(
+                    schemaVersion = obj.optInt("schema_version", SCHEMA_VERSION),
+                    batchId = batchId,
+                    source = obj.optString("source", "unknown"),
+                    timestampUtcMs = obj.optLong("timestamp_utc_ms", 0L),
+                    files = files,
+                    warnings = warnings,
+                )
+            )
+        }
+        return result
+    }
+
+    fun isSafeBatchId(batchId: String): Boolean {
+        if (batchId.isBlank() || batchId.length > 96) {
+            return false
+        }
+        if (batchId == "." || batchId == ".." || batchId.contains("..")) {
+            return false
+        }
+        for (ch in batchId) {
+            val ok = (ch in 'a'..'z') || (ch in 'A'..'Z') || (ch in '0'..'9') || ch == '-' || ch == '_'
+            if (!ok) {
+                return false
+            }
+        }
+        return true
+    }
+
+    fun atomicWriteText(targetFile: File, content: String) {
+        val parent = targetFile.parentFile
+        if (parent != null && !parent.exists()) {
+            parent.mkdirs()
+        }
+        val tmpFile = File(targetFile.parentFile, "${targetFile.name}.tmp.${System.nanoTime()}")
+        try {
+            tmpFile.writeText(content, Charsets.UTF_8)
+            try {
+                Files.move(
+                    tmpFile.toPath(),
+                    targetFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: Exception) {
+                Files.move(
+                    tmpFile.toPath(),
+                    targetFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+        } finally {
+            if (tmpFile.exists()) {
+                tmpFile.delete()
+            }
+        }
+    }
+}

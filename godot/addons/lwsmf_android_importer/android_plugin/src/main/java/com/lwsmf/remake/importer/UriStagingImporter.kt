@@ -1,0 +1,495 @@
+package com.lwsmf.remake.importer
+
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.StatFs
+import android.provider.OpenableColumns
+import android.util.Log
+import androidx.core.content.IntentCompat
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.UUID
+
+internal object UriStagingImporter {
+    private const val TAG = "LwsmfUriStaging"
+    private const val STAGING_ROOT_NAME = "import_staging"
+    private const val QUEUE_INDEX_FILE = "pending_imports.json"
+    private const val STREAM_BUFFER_SIZE = 64 * 1024
+    private const val MAGIC_HEAD_BYTES = 64
+
+    private val queueLock = Any()
+
+    fun extractUrisFromIntent(intent: Intent): List<Uri> {
+        val collected = LinkedHashSet<Uri>()
+
+        val clip = intent.clipData
+        if (clip != null) {
+            for (i in 0 until clip.itemCount) {
+                val itemUri = clip.getItemAt(i)?.uri
+                if (itemUri != null) {
+                    collected.add(itemUri)
+                }
+            }
+        }
+
+        if (collected.isEmpty()) {
+            when (intent.action) {
+                Intent.ACTION_SEND -> {
+                    val extraUri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                    if (extraUri != null) {
+                        collected.add(extraUri)
+                    }
+                }
+                Intent.ACTION_SEND_MULTIPLE -> {
+                    val extraUris = IntentCompat.getParcelableArrayListExtra(
+                        intent,
+                        Intent.EXTRA_STREAM,
+                        Uri::class.java,
+                    )
+                    if (extraUris != null) {
+                        for (uri in extraUris) {
+                            if (uri != null) {
+                                collected.add(uri)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (collected.isEmpty()) {
+            intent.data?.let { collected.add(it) }
+        }
+        return collected.toList()
+    }
+
+    fun importFromIntent(
+        context: Context,
+        intent: Intent,
+        source: String,
+    ): StagingSecurityPolicy.ImportBatchPayload? {
+        val rawUris = extractUrisFromIntent(intent)
+        if (rawUris.isEmpty()) {
+            return null
+        }
+
+        val appCtx = context.applicationContext
+        val stagingRoot = File(appCtx.cacheDir, STAGING_ROOT_NAME)
+        if (!stagingRoot.exists()) {
+            stagingRoot.mkdirs()
+        }
+
+        val batchId = UUID.randomUUID().toString()
+        val batchDir = File(stagingRoot, batchId)
+        if (!batchDir.mkdirs() && !batchDir.isDirectory) {
+            Log.e(TAG, "Failed to create staging batch directory: ${batchDir.absolutePath}")
+            return null
+        }
+        if (!StagingSecurityPolicy.isWithinDirectory(batchDir, stagingRoot)) {
+            batchDir.deleteRecursively()
+            return null
+        }
+
+        val selfAuthorities = collectSelfAuthorities(appCtx)
+        val privateRoots = collectPrivateRoots(appCtx)
+        val pkgName = appCtx.packageName.orEmpty()
+
+        val warnings = mutableListOf<String>()
+        val stagedFiles = mutableListOf<StagingSecurityPolicy.StagedFileEntry>()
+        var batchBytes = 0L
+
+        val urisToProcess = if (rawUris.size > StagingSecurityPolicy.MAX_BATCH_FILES) {
+            warnings.add("文件数量超过单批上限 ${StagingSecurityPolicy.MAX_BATCH_FILES}，仅保留前 ${StagingSecurityPolicy.MAX_BATCH_FILES} 个文件")
+            rawUris.take(StagingSecurityPolicy.MAX_BATCH_FILES)
+        } else {
+            rawUris
+        }
+
+        for ((index, uri) in urisToProcess.withIndex()) {
+            val blockReason = StagingSecurityPolicy.isUriBlocked(
+                scheme = uri.scheme,
+                authority = uri.authority,
+                path = uri.path,
+                packageName = pkgName,
+                selfAuthorities = selfAuthorities,
+                privateRoots = privateRoots,
+            )
+            if (blockReason != null) {
+                warnings.add("已拦截非法来源 URI ($blockReason)")
+                continue
+            }
+
+            val entry = stageSingleUri(
+                context = appCtx,
+                uri = uri,
+                intentMime = intent.type,
+                index = index,
+                stagingRoot = stagingRoot,
+                batchDir = batchDir,
+                currentBatchBytes = batchBytes,
+                warnings = warnings,
+            )
+            if (entry != null) {
+                stagedFiles.add(entry)
+                batchBytes += entry.sizeBytes
+            }
+        }
+
+        if (stagedFiles.isEmpty()) {
+            batchDir.deleteRecursively()
+            return null
+        }
+
+        val payload = StagingSecurityPolicy.ImportBatchPayload(
+            schemaVersion = StagingSecurityPolicy.SCHEMA_VERSION,
+            batchId = batchId,
+            source = source,
+            timestampUtcMs = System.currentTimeMillis(),
+            files = stagedFiles,
+            warnings = warnings,
+        )
+
+        synchronized(queueLock) {
+            val indexFile = File(stagingRoot, QUEUE_INDEX_FILE)
+            val existing = readBatchesLocked(indexFile)
+            existing.add(payload)
+            StagingSecurityPolicy.atomicWriteText(
+                indexFile,
+                StagingSecurityPolicy.batchesToJsonArrayString(existing),
+            )
+        }
+        return payload
+    }
+
+    fun pollPendingBatchesJson(context: Context): String {
+        val stagingRoot = File(context.applicationContext.cacheDir, STAGING_ROOT_NAME)
+        val indexFile = File(stagingRoot, QUEUE_INDEX_FILE)
+        synchronized(queueLock) {
+            val batches = readBatchesLocked(indexFile)
+            return StagingSecurityPolicy.batchesToJsonArrayString(batches)
+        }
+    }
+
+    fun ackBatch(context: Context, batchId: String): Boolean {
+        val cleanId = batchId.trim()
+        if (!StagingSecurityPolicy.isSafeBatchId(cleanId)) {
+            return false
+        }
+        val stagingRoot = File(context.applicationContext.cacheDir, STAGING_ROOT_NAME)
+        val indexFile = File(stagingRoot, QUEUE_INDEX_FILE)
+        val batchDir = File(stagingRoot, cleanId)
+
+        val removed = synchronized(queueLock) {
+            val existing = readBatchesLocked(indexFile)
+            val before = existing.size
+            val remaining = existing.filter { it.batchId != cleanId }
+            if (remaining.size != before) {
+                StagingSecurityPolicy.atomicWriteText(
+                    indexFile,
+                    StagingSecurityPolicy.batchesToJsonArrayString(remaining),
+                )
+                true
+            } else {
+                false
+            }
+        }
+
+        if (batchDir.exists() && StagingSecurityPolicy.isWithinDirectory(batchDir, stagingRoot)) {
+            batchDir.deleteRecursively()
+        }
+        return removed
+    }
+
+    fun cleanupOrphanStagingDirs(context: Context, maxAgeHours: Int = 24): Int {
+        val stagingRoot = File(context.applicationContext.cacheDir, STAGING_ROOT_NAME)
+        if (!stagingRoot.isDirectory) {
+            return 0
+        }
+        val maxAgeMs = maxAgeHours.coerceAtLeast(1).toLong() * 3600L * 1000L
+        val cutoffMs = System.currentTimeMillis() - maxAgeMs
+
+        var deleted = 0
+        synchronized(queueLock) {
+            val indexFile = File(stagingRoot, QUEUE_INDEX_FILE)
+            val activeIds = readBatchesLocked(indexFile).map { it.batchId }.toSet()
+            val children = stagingRoot.listFiles() ?: return 0
+            for (child in children) {
+                if (child.name == QUEUE_INDEX_FILE) {
+                    continue
+                }
+                if (child.name.startsWith("$QUEUE_INDEX_FILE.tmp.") && child.lastModified() < cutoffMs) {
+                    if (child.delete()) {
+                        deleted++
+                    }
+                    continue
+                }
+                if (child.isDirectory && child.name !in activeIds && child.lastModified() < cutoffMs) {
+                    if (StagingSecurityPolicy.isWithinDirectory(child, stagingRoot) && child.deleteRecursively()) {
+                        deleted++
+                    }
+                }
+            }
+        }
+        return deleted
+    }
+
+    private fun readBatchesLocked(indexFile: File): MutableList<StagingSecurityPolicy.ImportBatchPayload> {
+        if (!indexFile.isFile) {
+            return mutableListOf()
+        }
+        return try {
+            val raw = indexFile.readText(Charsets.UTF_8)
+            StagingSecurityPolicy.parseBatchesJson(raw)
+        } catch (e: Exception) {
+            Log.w(TAG, "Corrupt pending_imports.json reset", e)
+            mutableListOf()
+        }
+    }
+
+    private data class UriMetadata(val displayName: String?, val declaredSize: Long)
+
+    private fun queryUriMetadata(context: Context, uri: Uri): UriMetadata {
+        var displayName: String? = null
+        var declaredSize = -1L
+        try {
+            context.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                        displayName = cursor.getString(nameIdx)
+                    }
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        declaredSize = cursor.getLong(sizeIdx)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // MIUI 14+ or restricted document providers may return null or throw on OpenableColumns query.
+        }
+        if (displayName.isNullOrBlank()) {
+            displayName = uri.lastPathSegment
+        }
+        return UriMetadata(displayName = displayName, declaredSize = declaredSize)
+    }
+
+    private fun stageSingleUri(
+        context: Context,
+        uri: Uri,
+        intentMime: String?,
+        index: Int,
+        stagingRoot: File,
+        batchDir: File,
+        currentBatchBytes: Long,
+        warnings: MutableList<String>,
+    ): StagingSecurityPolicy.StagedFileEntry? {
+        val resolver = context.contentResolver
+        val declaredMime = try {
+            resolver.getType(uri)?.takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
+        } ?: intentMime?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+
+        val meta = queryUriMetadata(context, uri)
+        val safeName = StagingSecurityPolicy.sanitizeDisplayName(meta.displayName, index, declaredMime)
+        val maxFileBytes = StagingSecurityPolicy.maxBytesForFile(safeName, declaredMime)
+        val remainingBatchBudget = StagingSecurityPolicy.MAX_BATCH_BYTES - currentBatchBytes
+
+        if (meta.declaredSize > maxFileBytes) {
+            warnings.add("文件 $safeName 超过单文件大小上限 (${maxFileBytes / (1024 * 1024)} MiB)")
+            return null
+        }
+        if (meta.declaredSize > 0L && meta.declaredSize > remainingBatchBudget) {
+            warnings.add("文件 $safeName 超出单批次 256 MiB 总额限制")
+            return null
+        }
+
+        val availableBytes = try {
+            StatFs(stagingRoot.absolutePath).availableBytes
+        } catch (_: Exception) {
+            -1L
+        }
+        if (!StagingSecurityPolicy.hasEnoughDiskSpace(availableBytes, meta.declaredSize)) {
+            warnings.add("设备可用存储空间不足（需 >= 2.5 倍文件大小）")
+            return null
+        }
+
+        val destFile = resolveUniqueDestFile(batchDir, safeName)
+        if (!StagingSecurityPolicy.isWithinDirectory(destFile, batchDir)) {
+            warnings.add("拦截非法目标路径: $safeName")
+            return null
+        }
+
+        var afdToClose: android.content.res.AssetFileDescriptor? = null
+        val inputStream: InputStream = try {
+            resolver.openInputStream(uri)
+        } catch (_: Exception) {
+            null
+        } ?: try {
+            // vivo/Funtouch providers sometimes reject openInputStream while allowing AssetFileDescriptor.
+            afdToClose = resolver.openAssetFileDescriptor(uri, "r")
+            afdToClose?.createInputStream()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to open AssetFileDescriptor for URI", e)
+            null
+        } ?: run {
+            afdToClose?.let { runCatching { it.close() } }
+            warnings.add("无法读取所选文件流: $safeName")
+            return null
+        }
+
+        try {
+            val afdLen = afdToClose?.length ?: -1L
+            if (meta.declaredSize <= 0L && afdLen > 0L) {
+                if (afdLen > maxFileBytes || afdLen > remainingBatchBudget) {
+                    warnings.add("文件 $safeName 超过大小限制")
+                    return null
+                }
+                if (!StagingSecurityPolicy.hasEnoughDiskSpace(availableBytes, afdLen)) {
+                    warnings.add("设备可用存储空间不足（需 >= 2.5 倍文件大小）")
+                    return null
+                }
+            }
+
+            val buffer = ByteArray(STREAM_BUFFER_SIZE)
+            val digest = MessageDigest.getInstance("SHA-256")
+            val headCapture = ByteArray(MAGIC_HEAD_BYTES)
+            var headLen = 0
+            var totalBytes = 0L
+            var enforcedFileLimit = maxFileBytes
+            var magicLimitChecked = false
+
+            FileOutputStream(destFile).use { out ->
+                while (true) {
+                    val read = inputStream.read(buffer)
+                    if (read <= 0) {
+                        break
+                    }
+                    if (headLen < MAGIC_HEAD_BYTES) {
+                        val copyLen = minOf(read, MAGIC_HEAD_BYTES - headLen)
+                        System.arraycopy(buffer, 0, headCapture, headLen, copyLen)
+                        headLen += copyLen
+                    }
+                    if (!magicLimitChecked && headLen >= 2) {
+                        val isZipHeader = headCapture[0] == 0x50.toByte() && headCapture[1] == 0x4B.toByte()
+                        if (!isZipHeader) {
+                            enforcedFileLimit = StagingSecurityPolicy.MAX_SINGLE_SAVE_BYTES
+                        }
+                        magicLimitChecked = true
+                    }
+                    totalBytes += read.toLong()
+                    if (totalBytes > enforcedFileLimit || totalBytes > remainingBatchBudget) {
+                        throw LimitExceededException("exceeded_size_cap")
+                    }
+                    digest.update(buffer, 0, read)
+                    out.write(buffer, 0, read)
+                }
+                out.fd.sync()
+            }
+
+            if (totalBytes <= 0L) {
+                destFile.delete()
+                warnings.add("跳过空文件: $safeName")
+                return null
+            }
+
+            val headSlice = if (headLen == MAGIC_HEAD_BYTES) headCapture else headCapture.copyOf(headLen)
+            val magic = StagingSecurityPolicy.detectMagic(headSlice, destFile.name)
+            val shaHex = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
+            return StagingSecurityPolicy.StagedFileEntry(
+                stagingPath = destFile.canonicalPath,
+                displayName = destFile.name,
+                declaredMime = declaredMime,
+                detectedMagic = magic,
+                sizeBytes = totalBytes,
+                sha256 = shaHex,
+            )
+        } catch (_: LimitExceededException) {
+            destFile.delete()
+            warnings.add("文件 $safeName 超过 256 MiB / 32 MiB 大小限制，已中止并清理半成品")
+            return null
+        } catch (e: Exception) {
+            destFile.delete()
+            Log.w(TAG, "Failed staging URI $safeName", e)
+            warnings.add("拷贝文件失败，已清理半成品: $safeName")
+            return null
+        } finally {
+            runCatching { inputStream.close() }
+            afdToClose?.let { runCatching { it.close() } }
+        }
+    }
+
+    private fun resolveUniqueDestFile(batchDir: File, fileName: String): File {
+        var candidate = File(batchDir, fileName)
+        if (!candidate.exists()) {
+            return candidate
+        }
+        val dotIdx = fileName.lastIndexOf('.')
+        val stem = if (dotIdx > 0) fileName.substring(0, dotIdx) else fileName
+        val ext = if (dotIdx > 0) fileName.substring(dotIdx) else ""
+        var counter = 1
+        while (candidate.exists()) {
+            candidate = File(batchDir, "${stem}_${counter}$ext")
+            counter++
+        }
+        return candidate
+    }
+
+    private fun collectSelfAuthorities(context: Context): Set<String> {
+        val authorities = HashSet<String>()
+        val pkgName = context.packageName.orEmpty()
+        if (pkgName.isNotEmpty()) {
+            authorities.add(pkgName)
+            authorities.add("$pkgName.fileprovider")
+        }
+        try {
+            val pm = context.packageManager
+            val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(
+                    pkgName,
+                    PackageManager.PackageInfoFlags.of(PackageManager.GET_PROVIDERS.toLong()),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(pkgName, PackageManager.GET_PROVIDERS)
+            }
+            pkgInfo.providers?.forEach { provider ->
+                provider.authority?.split(';')?.forEach { auth ->
+                    val trimmed = auth.trim()
+                    if (trimmed.isNotEmpty()) {
+                        authorities.add(trimmed)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Keep default packageName.fileprovider guard even if PackageManager query fails.
+        }
+        return authorities
+    }
+
+    private fun collectPrivateRoots(context: Context): List<File> {
+        val roots = ArrayList<File>(5)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            context.dataDir?.let { roots.add(it) }
+        }
+        context.filesDir?.let { roots.add(it) }
+        context.cacheDir?.let { roots.add(it) }
+        context.codeCacheDir?.let { roots.add(it) }
+        context.noBackupFilesDir?.let { roots.add(it) }
+        return roots
+    }
+
+    private class LimitExceededException(message: String) : Exception(message)
+}

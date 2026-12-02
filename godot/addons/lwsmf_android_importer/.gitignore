@@ -1,0 +1,6 @@
+.gradle/
+android_plugin/.gradle/
+android_plugin/build/
+android_plugin/libs/
+android_plugin/local.properties
+bin/

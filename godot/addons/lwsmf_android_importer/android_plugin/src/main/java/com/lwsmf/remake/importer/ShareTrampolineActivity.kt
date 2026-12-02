@@ -1,0 +1,106 @@
+package com.lwsmf.remake.importer
+
+import android.app.Activity
+import android.content.ComponentName
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.view.Gravity
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.ProgressBar
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+class ShareTrampolineActivity : Activity() {
+    private val worker = Executors.newSingleThreadExecutor()
+    private val started = AtomicBoolean(false)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val currentIntent = intent
+        if (currentIntent == null ||
+            (currentIntent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        ) {
+            finish()
+            return
+        }
+
+        val action = currentIntent.action
+        if (action != Intent.ACTION_VIEW &&
+            action != Intent.ACTION_SEND &&
+            action != Intent.ACTION_SEND_MULTIPLE
+        ) {
+            finish()
+            return
+        }
+
+        val container = FrameLayout(this).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+        val spinner = ProgressBar(this).apply {
+            isIndeterminate = true
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER,
+            )
+        }
+        container.addView(spinner)
+        setContentView(container)
+
+        if (started.compareAndSet(false, true)) {
+            val appCtx = applicationContext
+            worker.execute {
+                runCatching {
+                    UriStagingImporter.importFromIntent(appCtx, currentIntent, "android_share_trampoline")
+                }
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        launchMainGameActivity()
+                        finish()
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        worker.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun launchMainGameActivity() {
+        // Explicit ACTION_MAIN + CATEGORY_LAUNCHER scoped to packageName satisfies Android 15+ Safer Intents.
+        val launchIntent = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
+            setPackage(packageName)
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+            )
+        }
+        val resolved = packageManager.resolveActivity(launchIntent, PackageManager.MATCH_DEFAULT_ONLY)
+        val activityInfo = resolved?.activityInfo
+        if (activityInfo != null && activityInfo.packageName == packageName) {
+            launchIntent.component = ComponentName(activityInfo.packageName, activityInfo.name)
+            runCatching { startActivity(launchIntent) }
+            return
+        }
+        val fallback = packageManager.getLaunchIntentForPackage(packageName)
+        if (fallback != null) {
+            fallback.addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+            )
+            runCatching { startActivity(fallback) }
+        }
+    }
+}
