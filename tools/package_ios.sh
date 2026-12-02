@@ -617,6 +617,189 @@ else:
     print(f"IOS_PRIVACY_CREATE_OK path={target_priv}")
 PY
 
+echo "== registering PrivacyInfo.xcprivacy in Xcode project.pbxproj =="
+"$PYTHON_BIN" - "$XCODEPROJ/project.pbxproj" "$OUT_DIR" <<'PY'
+import hashlib
+import re
+import sys
+from pathlib import Path
+
+pbxproj_path = Path(sys.argv[1])
+out_dir = Path(sys.argv[2]).resolve()
+if not pbxproj_path.is_file():
+    print(f"ERROR: project.pbxproj not found: {pbxproj_path}", file=sys.stderr)
+    raise SystemExit(1)
+
+excluded_suffixes = (".xcframework", ".framework", ".xcodeproj", ".xcassets")
+privacy_files = sorted(
+    p for p in out_dir.rglob("PrivacyInfo.xcprivacy")
+    if p.is_file()
+    and "DerivedData" not in p.parts
+    and not any(part.endswith(excluded_suffixes) for part in p.parts)
+)
+if not privacy_files:
+    print(f"ERROR: PrivacyInfo.xcprivacy not found under {out_dir}", file=sys.stderr)
+    raise SystemExit(1)
+
+project_root = pbxproj_path.parent.parent.resolve()
+rel_path = privacy_files[0].resolve().relative_to(project_root).as_posix()
+text = pbxproj_path.read_text(encoding="utf-8")
+
+
+def find_matching_delim(src: str, start_idx: int, open_ch: str, close_ch: str) -> int:
+    depth = 0
+    i = start_idx
+    n = len(src)
+    in_quote = False
+    while i < n:
+        ch = src[i]
+        if in_quote:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_quote = False
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            end_c = src.find("*/", i + 2)
+            i = (end_c + 2) if end_c != -1 else n
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            end_l = src.find("\n", i + 2)
+            i = (end_l + 1) if end_l != -1 else n
+            continue
+        if ch == '"':
+            in_quote = True
+        elif ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    raise ValueError(f"Unclosed {open_ch} starting at {start_idx}")
+
+
+def pbx_quote(value: str) -> str:
+    if re.fullmatch(r"[A-Za-z0-9_./-]+", value):
+        return value
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def alloc_pbx_id(seed: str, existing_text: str) -> str:
+    counter = 0
+    while True:
+        digest = hashlib.sha256(f"{seed}:{counter}".encode("utf-8")).hexdigest()[:24].upper()
+        if digest not in existing_text:
+            return digest
+        counter += 1
+
+
+changed = False
+
+ref_match = re.search(
+    r"(?m)^\s*([A-Za-z0-9_]+)(?:\s*/\*[^*]*\*/)?\s*=\s*\{[^}]*\bisa\s*=\s*PBXFileReference\b[^}]*PrivacyInfo\.xcprivacy",
+    text,
+)
+if ref_match:
+    fileref_id = ref_match.group(1)
+else:
+    fileref_id = alloc_pbx_id("lwsmf:PrivacyInfo.xcprivacy:fileref", text)
+    sec_match = re.search(r"(?m)^/\* Begin PBXFileReference section \*/\r?\n", text)
+    if not sec_match:
+        print("ERROR: PBXFileReference section not found in project.pbxproj", file=sys.stderr)
+        raise SystemExit(1)
+    ref_line = (
+        f"\t\t{fileref_id} /* PrivacyInfo.xcprivacy */ = "
+        f"{{isa = PBXFileReference; lastKnownFileType = text.xml; name = PrivacyInfo.xcprivacy; "
+        f"path = {pbx_quote(rel_path)}; sourceTree = SOURCE_ROOT; }};\n"
+    )
+    text = text[: sec_match.end()] + ref_line + text[sec_match.end() :]
+    changed = True
+
+    group_id_match = re.search(r"(?m)^\s*mainGroup\s*=\s*([A-Za-z0-9_]+)\b", text)
+    group_inserted = False
+    if group_id_match:
+        mg_id = group_id_match.group(1)
+        mg_match = re.search(rf"(?m)^\s*{re.escape(mg_id)}(?:\s*/\*[^*]*\*/)?\s*=\s*\{{", text)
+        if mg_match:
+            mg_open = mg_match.end() - 1
+            mg_close = find_matching_delim(text, mg_open, "{", "}")
+            mg_body = text[mg_open : mg_close + 1]
+            ch_match = re.search(r"\bchildren\s*=\s*\(", mg_body)
+            if ch_match:
+                ch_open = mg_open + ch_match.end() - 1
+                ch_close = find_matching_delim(text, ch_open, "(", ")")
+                ch_inner = text[ch_open + 1 : ch_close]
+                if fileref_id not in ch_inner:
+                    child_line = f"\n\t\t\t\t{fileref_id} /* PrivacyInfo.xcprivacy */,"
+                    text = text[: ch_open + 1] + child_line + text[ch_open + 1 :]
+                group_inserted = True
+    if not group_inserted:
+        first_grp = re.search(r"isa\s*=\s*PBXGroup\s*;[^}]*\bchildren\s*=\s*\(", text)
+        if first_grp:
+            ch_open = first_grp.end() - 1
+            ch_close = find_matching_delim(text, ch_open, "(", ")")
+            ch_inner = text[ch_open + 1 : ch_close]
+            if fileref_id not in ch_inner:
+                child_line = f"\n\t\t\t\t{fileref_id} /* PrivacyInfo.xcprivacy */,"
+                text = text[: ch_open + 1] + child_line + text[ch_open + 1 :]
+
+bf_match = re.search(
+    rf"(?m)^\s*([A-Za-z0-9_]+)(?:\s*/\*[^*]*\*/)?\s*=\s*\{{[^}}]*\bisa\s*=\s*PBXBuildFile\b[^}}]*\bfileRef\s*=\s*{re.escape(fileref_id)}\b",
+    text,
+)
+if bf_match:
+    build_id = bf_match.group(1)
+else:
+    build_id = alloc_pbx_id("lwsmf:PrivacyInfo.xcprivacy:buildfile", text)
+    bf_sec = re.search(r"(?m)^/\* Begin PBXBuildFile section \*/\r?\n", text)
+    if not bf_sec:
+        print("ERROR: PBXBuildFile section not found in project.pbxproj", file=sys.stderr)
+        raise SystemExit(1)
+    bf_line = (
+        f"\t\t{build_id} /* PrivacyInfo.xcprivacy in Resources */ = "
+        f"{{isa = PBXBuildFile; fileRef = {fileref_id} /* PrivacyInfo.xcprivacy */; }};\n"
+    )
+    text = text[: bf_sec.end()] + bf_line + text[bf_sec.end() :]
+    changed = True
+
+phase_updates: list[tuple[int, str]] = []
+for res_match in re.finditer(r"isa\s*=\s*PBXResourcesBuildPhase\s*;", text):
+    files_match = re.search(r"\bfiles\s*=\s*\(", text[res_match.end() :])
+    if not files_match:
+        continue
+    between = text[res_match.end() : res_match.end() + files_match.start()]
+    if "}" in between:
+        continue
+    files_open = res_match.end() + files_match.end() - 1
+    files_close = find_matching_delim(text, files_open, "(", ")")
+    files_inner = text[files_open + 1 : files_close]
+    if build_id in files_inner or "PrivacyInfo.xcprivacy" in files_inner:
+        continue
+    indent_match = re.search(r"(?m)^([ \t]+)[A-Za-z0-9_]+", files_inner)
+    entry_indent = indent_match.group(1) if indent_match else "\t\t\t\t"
+    prefix = "" if files_inner.endswith("\n") else "\n"
+    phase_updates.append((files_close, f"{prefix}{entry_indent}{build_id} /* PrivacyInfo.xcprivacy in Resources */,\n"))
+
+if phase_updates:
+    parts: list[str] = []
+    cursor = 0
+    for insert_at, snippet in phase_updates:
+        parts.append(text[cursor:insert_at])
+        parts.append(snippet)
+        cursor = insert_at
+    parts.append(text[cursor:])
+    text = "".join(parts)
+    changed = True
+
+if changed:
+    pbxproj_path.write_text(text, encoding="utf-8")
+print(f"IOS_PBXPROJ_PRIVACY_OK changed={int(changed)} rel={rel_path} phases={len(phase_updates)}")
+PY
+
 echo "== verifying iOS launch screen SplashImage.imageset =="
 SPLASH_SET="$(find "$OUT_DIR" -type d -name 'SplashImage.imageset' | head -n1 || true)"
 if [ -z "$SPLASH_SET" ]; then
@@ -717,6 +900,8 @@ for _sym in lwsmf_ios_present_import_picker lwsmf_ios_present_export_picker lwsm
 done
 rm -f "$IOS_EXPORT_SYMS_FILE"
 
+# PrivacyInfo.xcprivacy is registered in project.pbxproj for Xcode Archive; keep a post-build
+# copy fallback in case a custom export template omits PBXResourcesBuildPhase.
 if [ ! -f "$APP_SRC/PrivacyInfo.xcprivacy" ] && [ -f "$PRIVACY_STAGE_FILE" ]; then
   cp -f "$PRIVACY_STAGE_FILE" "$APP_SRC/PrivacyInfo.xcprivacy"
 fi

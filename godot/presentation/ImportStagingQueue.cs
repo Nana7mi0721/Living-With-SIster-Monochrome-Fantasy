@@ -472,13 +472,10 @@ public partial class ImportStagingQueue : RefCounted
             return false;
         }
 
-        bool hasZipExtension = Path.GetExtension(safeName).Equals(".zip", StringComparison.OrdinalIgnoreCase);
-        long preflightLimit = hasZipExtension ? MaxZipFileBytes : MaxRegularFileBytes;
+        long preflightLimit = MaxZipFileBytes;
         if (expectedBytes > preflightLimit)
         {
-            error = hasZipExtension
-                ? $"ZIP 文件超过 {MaxZipFileBytes / (1024 * 1024)} MiB 上限"
-                : $"常规存档文件超过 {MaxRegularFileBytes / (1024 * 1024)} MiB 上限";
+            error = $"文件超过 {MaxZipFileBytes / (1024 * 1024)} MiB 上限";
             return false;
         }
 
@@ -529,7 +526,7 @@ public partial class ImportStagingQueue : RefCounted
 
                     if (!limitEvaluated && headLen >= 4)
                     {
-                        maxAllowedBytes = hasZipExtension && IsZipMagic(headBuf.AsSpan(0, headLen))
+                        maxAllowedBytes = IsZipMagic(headBuf.AsSpan(0, headLen))
                             ? MaxZipFileBytes
                             : MaxRegularFileBytes;
                         limitEvaluated = true;
@@ -989,10 +986,12 @@ public partial class ImportStagingQueue : RefCounted
                 return false;
             }
 
+            string lexicalFilePath;
             string canonicalFilePath;
             try
             {
-                canonicalFilePath = Path.GetFullPath(file.StagingPath);
+                lexicalFilePath = Path.GetFullPath(file.StagingPath);
+                canonicalFilePath = ResolveCanonicalPath(lexicalFilePath);
             }
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
             {
@@ -1000,18 +999,23 @@ public partial class ImportStagingQueue : RefCounted
                 return false;
             }
 
-            bool insideAllowed = false;
-            foreach (string root in allowedRoots)
-            {
-                if (IsPathInsideDirectory(canonicalFilePath, root))
-                {
-                    insideAllowed = true;
-                    break;
-                }
-            }
-            if (!insideAllowed)
+            string? matchedRoot = FindContainingRoot(canonicalFilePath, allowedRoots);
+            if (matchedRoot == null)
             {
                 error = "staging_path 越界，不在允许的 Staging 目录内";
+                return false;
+            }
+
+            if (HasReparsePointInsideRoot(matchedRoot, canonicalFilePath))
+            {
+                error = "拒绝 Staging 目录内的符号链接路径";
+                return false;
+            }
+
+            string? matchedLexicalRoot = FindContainingRoot(lexicalFilePath, allowedRoots);
+            if (matchedLexicalRoot != null && HasReparsePointInsideRoot(matchedLexicalRoot, lexicalFilePath))
+            {
+                error = "拒绝 Staging 目录内的符号链接路径";
                 return false;
             }
 
@@ -1034,8 +1038,7 @@ public partial class ImportStagingQueue : RefCounted
             }
 
             byte[] head = ReadHeadBytes(canonicalFilePath, MagicHeadBufferBytes);
-            bool hasZipExt = Path.GetExtension(safeName).Equals(".zip", StringComparison.OrdinalIgnoreCase);
-            long limit = hasZipExt && IsZipMagic(head) ? MaxZipFileBytes : MaxRegularFileBytes;
+            long limit = IsZipMagic(head) ? MaxZipFileBytes : MaxRegularFileBytes;
             if (info.Length > limit)
             {
                 error = $"Staging 文件 {safeName} 超出大小上限";
@@ -1074,23 +1077,195 @@ public partial class ImportStagingQueue : RefCounted
         return true;
     }
 
+    public static string ResolveCanonicalPath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return "";
+        }
+
+        string fullPath = Path.GetFullPath(path);
+        if (Directory.Exists(fullPath))
+        {
+            return ResolveDirectorySegments(fullPath);
+        }
+
+        // Resolve only ancestor directories so the final target file retains its ReparsePoint attribute for rejection.
+        string? parentDir = Path.GetDirectoryName(fullPath);
+        string fileName = Path.GetFileName(fullPath);
+        if (string.IsNullOrEmpty(parentDir) || string.IsNullOrEmpty(fileName))
+        {
+            return fullPath;
+        }
+
+        string resolvedParent = ResolveDirectorySegments(parentDir);
+        return Path.GetFullPath(Path.Combine(resolvedParent, fileName));
+    }
+
+    private static string ResolveDirectorySegments(string fullDirPath)
+    {
+        string normalized = Path.GetFullPath(fullDirPath);
+        string? root = Path.GetPathRoot(normalized);
+        if (string.IsNullOrEmpty(root))
+        {
+            return normalized;
+        }
+
+        string remainder = normalized[root.Length..];
+        string[] segments = remainder.Split(
+            [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+            StringSplitOptions.RemoveEmptyEntries);
+
+        string current = root;
+        for (int i = 0; i < segments.Length; i++)
+        {
+            string next = Path.Combine(current, segments[i]);
+            if (Directory.Exists(next))
+            {
+                try
+                {
+                    FileSystemInfo? target = Directory.ResolveLinkTarget(next, returnFinalTarget: true);
+                    current = target != null ? Path.GetFullPath(target.FullName) : next;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+                {
+                    current = next;
+                }
+            }
+            else
+            {
+                for (int j = i; j < segments.Length; j++)
+                {
+                    current = Path.Combine(current, segments[j]);
+                }
+                return Path.GetFullPath(current);
+            }
+        }
+        return Path.GetFullPath(current);
+    }
+
+    private static string? FindContainingRoot(string candidatePath, List<string> allowedRoots)
+    {
+        foreach (string root in allowedRoots)
+        {
+            if (IsPathInsideDirectory(candidatePath, root))
+            {
+                return root;
+            }
+        }
+        return null;
+    }
+
+    private static bool HasReparsePointInsideRoot(string matchedRoot, string candidateFilePath)
+    {
+        StringComparison cmp = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        string rootTrimmed = Path.GetFullPath(matchedRoot)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string? cur = Path.GetDirectoryName(Path.GetFullPath(candidateFilePath));
+
+        while (!string.IsNullOrEmpty(cur))
+        {
+            string curTrimmed = cur.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.Equals(curTrimmed, rootTrimmed, cmp))
+            {
+                return false;
+            }
+
+            if (Directory.Exists(cur))
+            {
+                try
+                {
+                    if ((File.GetAttributes(cur) & FileAttributes.ReparsePoint) != 0)
+                    {
+                        return true;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    return true;
+                }
+            }
+            cur = Path.GetDirectoryName(cur);
+        }
+        return false;
+    }
+
     private List<string> GetAllowedStagingRoots(string primaryStagingRoot, string? source)
     {
-        var roots = new List<string> { Path.GetFullPath(primaryStagingRoot) };
+        var roots = new List<string>();
+        AddAllowedRootWithAliases(roots, primaryStagingRoot);
+
         string userDir = OS.GetUserDataDir();
         if (!string.IsNullOrWhiteSpace(userDir))
         {
             string src = source ?? "";
             if (OperatingSystem.IsIOS() || src.StartsWith("ios_", StringComparison.OrdinalIgnoreCase))
             {
-                roots.Add(Path.GetFullPath(Path.Combine(userDir, "..", "Library", "Caches", "ImportStaging")));
+                AddAllowedRootWithAliases(roots, Path.Combine(userDir, "..", "Library", "Caches", "ImportStaging"));
             }
             if (OperatingSystem.IsAndroid() || src.StartsWith("android_", StringComparison.OrdinalIgnoreCase))
             {
-                roots.Add(Path.GetFullPath(Path.Combine(userDir, "..", "cache", "import_staging")));
+                AddAllowedRootWithAliases(roots, Path.Combine(userDir, "..", "cache", "import_staging"));
             }
         }
         return roots;
+    }
+
+    private static void AddAllowedRootWithAliases(List<string> roots, string rawRoot)
+    {
+        if (string.IsNullOrWhiteSpace(rawRoot))
+        {
+            return;
+        }
+
+        string lexical = Path.GetFullPath(rawRoot);
+        string canonical = ResolveCanonicalPath(lexical);
+        AddUniqueRoot(roots, canonical);
+        AddUniqueRoot(roots, lexical);
+        ExpandPlatformSymlinkAliases(roots, canonical);
+        ExpandPlatformSymlinkAliases(roots, lexical);
+    }
+
+    private static void ExpandPlatformSymlinkAliases(List<string> roots, string path)
+    {
+        // On iOS /var symlinks to /private/var and on Android /data/data symlinks to /data/user/0;
+        // register both spellings so validation succeeds even before the native staging directory exists.
+        if (path.StartsWith("/var/", StringComparison.Ordinal))
+        {
+            AddUniqueRoot(roots, "/private" + path);
+        }
+        else if (path.StartsWith("/private/var/", StringComparison.Ordinal))
+        {
+            AddUniqueRoot(roots, path["/private".Length..]);
+        }
+
+        if (path.StartsWith("/data/data/", StringComparison.Ordinal))
+        {
+            AddUniqueRoot(roots, "/data/user/0/" + path["/data/data/".Length..]);
+        }
+        else if (path.StartsWith("/data/user/0/", StringComparison.Ordinal))
+        {
+            AddUniqueRoot(roots, "/data/data/" + path["/data/user/0/".Length..]);
+        }
+    }
+
+    private static void AddUniqueRoot(List<string> roots, string candidate)
+    {
+        StringComparison cmp = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        string normalized = Path.GetFullPath(candidate)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        for (int i = 0; i < roots.Count; i++)
+        {
+            if (string.Equals(roots[i], normalized, cmp))
+            {
+                return;
+            }
+        }
+        roots.Add(normalized);
     }
 
     private static List<ImportBatchPayload>? ParseBatchInputJson(string rawJson)

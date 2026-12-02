@@ -3,8 +3,8 @@ package com.lwsmf.remake.importer
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.util.Locale
 
 internal object StagingSecurityPolicy {
@@ -98,13 +98,16 @@ internal object StagingSecurityPolicy {
         }
     }
 
+    // Pure java.io.File keeps compatibility with minSdk = 24 without core-library desugaring.
     fun isWithinDirectory(candidateFile: File, rootDir: File): Boolean {
         return try {
-            val rootCanonical = rootDir.canonicalFile
-            val candidateCanonical = candidateFile.canonicalFile
-            val rootPath = rootCanonical.toPath().normalize()
-            val candidatePath = candidateCanonical.toPath().normalize()
-            candidatePath != rootPath && candidatePath.startsWith(rootPath)
+            val rootPath = rootDir.canonicalPath.trimEnd(File.separatorChar)
+            val candPath = candidateFile.canonicalPath
+            if (rootPath.isEmpty()) {
+                candPath.startsWith(File.separator) && candPath.length > 1
+            } else {
+                candPath.startsWith(rootPath + File.separator)
+            }
         } catch (_: Exception) {
             false
         }
@@ -142,10 +145,12 @@ internal object StagingSecurityPolicy {
             return "empty_file_path"
         }
         return try {
-            val targetPath = File(path).canonicalFile.toPath().normalize()
+            val targetPath = File(path).canonicalPath.trimEnd(File.separatorChar)
             for (root in privateRoots) {
-                val rootPath = root.canonicalFile.toPath().normalize()
-                if (targetPath == rootPath || targetPath.startsWith(rootPath)) {
+                val rootPath = root.canonicalPath.trimEnd(File.separatorChar)
+                if (targetPath == rootPath ||
+                    (rootPath.isNotEmpty() && targetPath.startsWith(rootPath + File.separator))
+                ) {
                     return "private_data_dir_uri"
                 }
             }
@@ -155,14 +160,21 @@ internal object StagingSecurityPolicy {
         }
     }
 
-    fun maxBytesForFile(displayName: String, declaredMime: String? = null): Long {
-        val lowerName = displayName.lowercase(Locale.ROOT)
-        val lowerMime = declaredMime?.lowercase(Locale.ROOT).orEmpty()
-        return if (lowerName.endsWith(".zip") || lowerMime == "application/zip" || lowerMime == "application/x-zip-compressed") {
-            MAX_SINGLE_ZIP_BYTES
-        } else {
-            MAX_SINGLE_SAVE_BYTES
+    fun isZipMagic(head: ByteArray): Boolean {
+        if (head.size < 4) {
+            return false
         }
+        if (head[0] != 0x50.toByte() || head[1] != 0x4B.toByte()) {
+            return false
+        }
+        val b2 = head[2].toInt() and 0xFF
+        val b3 = head[3].toInt() and 0xFF
+        return (b2 == 0x03 && b3 == 0x04) || (b2 == 0x05 && b3 == 0x06) || (b2 == 0x07 && b3 == 0x08)
+    }
+
+    // Only verified 4-byte ZIP magic unlocks the 256 MiB cap; untrusted MIME/extensions stay capped at 32 MiB.
+    fun maxBytesForHead(head: ByteArray): Long {
+        return if (isZipMagic(head)) MAX_SINGLE_ZIP_BYTES else MAX_SINGLE_SAVE_BYTES
     }
 
     fun hasEnoughDiskSpace(availableBytes: Long, declaredSizeBytes: Long): Boolean {
@@ -180,7 +192,7 @@ internal object StagingSecurityPolicy {
         if (head.isEmpty()) {
             return "unknown"
         }
-        if (head.size >= 2 && head[0] == 0x50.toByte() && head[1] == 0x4B.toByte()) {
+        if (isZipMagic(head)) {
             return "zip"
         }
 
@@ -373,20 +385,27 @@ internal object StagingSecurityPolicy {
         }
         val tmpFile = File(targetFile.parentFile, "${targetFile.name}.tmp.${System.nanoTime()}")
         try {
-            tmpFile.writeText(content, Charsets.UTF_8)
-            try {
-                Files.move(
-                    tmpFile.toPath(),
-                    targetFile.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE,
-                )
-            } catch (_: Exception) {
-                Files.move(
-                    tmpFile.toPath(),
-                    targetFile.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                )
+            FileOutputStream(tmpFile).use { fos ->
+                fos.write(content.toByteArray(Charsets.UTF_8))
+                fos.fd.sync()
+            }
+            if (!tmpFile.renameTo(targetFile)) {
+                if (targetFile.exists()) {
+                    targetFile.delete()
+                }
+                if (!tmpFile.renameTo(targetFile)) {
+                    FileInputStream(tmpFile).use { input ->
+                        FileOutputStream(targetFile).use { out ->
+                            val buf = ByteArray(8192)
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                out.write(buf, 0, read)
+                            }
+                            out.fd.sync()
+                        }
+                    }
+                }
             }
         } finally {
             if (tmpFile.exists()) {

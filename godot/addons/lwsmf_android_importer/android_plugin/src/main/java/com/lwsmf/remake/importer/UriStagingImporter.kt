@@ -304,11 +304,11 @@ internal object UriStagingImporter {
 
         val meta = queryUriMetadata(context, uri)
         val safeName = StagingSecurityPolicy.sanitizeDisplayName(meta.displayName, index, declaredMime)
-        val maxFileBytes = StagingSecurityPolicy.maxBytesForFile(safeName, declaredMime)
+        val preflightUpperBound = StagingSecurityPolicy.MAX_SINGLE_ZIP_BYTES
         val remainingBatchBudget = StagingSecurityPolicy.MAX_BATCH_BYTES - currentBatchBytes
 
-        if (meta.declaredSize > maxFileBytes) {
-            warnings.add("文件 $safeName 超过单文件大小上限 (${maxFileBytes / (1024 * 1024)} MiB)")
+        if (meta.declaredSize > preflightUpperBound) {
+            warnings.add("文件 $safeName 超过单文件大小上限 (${preflightUpperBound / (1024 * 1024)} MiB)")
             return null
         }
         if (meta.declaredSize > 0L && meta.declaredSize > remainingBatchBudget) {
@@ -353,7 +353,7 @@ internal object UriStagingImporter {
         try {
             val afdLen = afdToClose?.length ?: -1L
             if (meta.declaredSize <= 0L && afdLen > 0L) {
-                if (afdLen > maxFileBytes || afdLen > remainingBatchBudget) {
+                if (afdLen > preflightUpperBound || afdLen > remainingBatchBudget) {
                     warnings.add("文件 $safeName 超过大小限制")
                     return null
                 }
@@ -368,7 +368,7 @@ internal object UriStagingImporter {
             val headCapture = ByteArray(MAGIC_HEAD_BYTES)
             var headLen = 0
             var totalBytes = 0L
-            var enforcedFileLimit = maxFileBytes
+            var enforcedFileLimit = StagingSecurityPolicy.MAX_SINGLE_SAVE_BYTES
             var magicLimitChecked = false
 
             FileOutputStream(destFile).use { out ->
@@ -382,12 +382,13 @@ internal object UriStagingImporter {
                         System.arraycopy(buffer, 0, headCapture, headLen, copyLen)
                         headLen += copyLen
                     }
-                    if (!magicLimitChecked && headLen >= 2) {
-                        val isZipHeader = headCapture[0] == 0x50.toByte() && headCapture[1] == 0x4B.toByte()
-                        if (!isZipHeader) {
-                            enforcedFileLimit = StagingSecurityPolicy.MAX_SINGLE_SAVE_BYTES
-                        }
+                    if (!magicLimitChecked && headLen >= 4) {
+                        val headPrefix = headCapture.copyOf(4)
+                        enforcedFileLimit = StagingSecurityPolicy.maxBytesForHead(headPrefix)
                         magicLimitChecked = true
+                        if (meta.declaredSize > enforcedFileLimit || afdLen > enforcedFileLimit) {
+                            throw LimitExceededException("exceeded_size_cap")
+                        }
                     }
                     totalBytes += read.toLong()
                     if (totalBytes > enforcedFileLimit || totalBytes > remainingBatchBudget) {

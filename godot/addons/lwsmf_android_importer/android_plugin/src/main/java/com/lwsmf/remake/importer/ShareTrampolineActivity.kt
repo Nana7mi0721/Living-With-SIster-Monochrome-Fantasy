@@ -15,6 +15,18 @@ import java.util.concurrent.atomic.AtomicBoolean
 class ShareTrampolineActivity : Activity() {
     private val worker = Executors.newSingleThreadExecutor()
     private val started = AtomicBoolean(false)
+    @Volatile
+    private var isActivityVisible: Boolean = false
+
+    override fun onStart() {
+        super.onStart()
+        isActivityVisible = true
+    }
+
+    override fun onStop() {
+        isActivityVisible = false
+        super.onStop()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -61,7 +73,10 @@ class ShareTrampolineActivity : Activity() {
                 }
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
-                        launchMainGameActivity()
+                        // Avoid Android 15/16 BAL violations or stealing focus if user backgrounded mid-copy.
+                        if (isActivityVisible) {
+                            launchMainGameActivity()
+                        }
                         finish()
                     }
                 }

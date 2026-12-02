@@ -49,7 +49,7 @@ public partial class LanSaveUploadServer : RefCounted
     private const int MaxConcurrentClients = 8;
     private const int MaxBoundaryBytes = 128;
     private const long MaxHttpRequestBytes = 512L * 1024L * 1024L + 4L * 1024L * 1024L;
-    private const int SocketIoTimeoutMs = 60_000;
+    private const int SocketIoTimeoutMs = 15_000;
 
     private static readonly string[] VirtualAdapterKeywords =
     [
@@ -74,6 +74,7 @@ public partial class LanSaveUploadServer : RefCounted
     private int _uploadedCount;
     private long _lastActivityUtcMs;
     private long _idleTimeoutMs = DefaultIdleTimeoutSeconds * 1000L;
+    private int _headerReadTimeoutMs = SocketIoTimeoutMs;
     private bool _timedOut;
 
     public string LastError { get; private set; } = "";
@@ -87,6 +88,12 @@ public partial class LanSaveUploadServer : RefCounted
     {
         int clamped = Math.Max(1, seconds);
         Interlocked.Exchange(ref _idleTimeoutMs, clamped * 1000L);
+    }
+
+    public void SetHeaderReadTimeoutMs(int timeoutMs)
+    {
+        int clamped = Math.Max(10, timeoutMs);
+        Interlocked.Exchange(ref _headerReadTimeoutMs, clamped);
     }
 
     public bool IsRunning()
@@ -353,8 +360,8 @@ public partial class LanSaveUploadServer : RefCounted
             client.ReceiveTimeout = SocketIoTimeoutMs;
             client.SendTimeout = SocketIoTimeoutMs;
             using NetworkStream stream = client.GetStream();
-            await HandleHttpRequestAsync(stream, ct).ConfigureAwait(false);
-            if (!ct.IsCancellationRequested)
+            bool sentResponse = await HandleHttpRequestAsync(stream, ct).ConfigureAwait(false);
+            if (sentResponse && !ct.IsCancellationRequested)
             {
                 await LingeringCloseDrainAsync(client, stream, ct).ConfigureAwait(false);
             }
@@ -407,31 +414,19 @@ public partial class LanSaveUploadServer : RefCounted
         }
     }
 
-    private async Task HandleHttpRequestAsync(NetworkStream stream, CancellationToken ct)
+    private async Task<bool> HandleHttpRequestAsync(NetworkStream stream, CancellationToken ct)
     {
         byte[] headerBuf = new byte[MaxHeaderBytes];
-        int filled = 0;
-        int headerEnd = -1;
-
-        while (filled < MaxHeaderBytes)
+        (int filled, int headerEnd) = await ReadHttpHeadersAsync(stream, headerBuf, ct).ConfigureAwait(false);
+        if (filled < 0)
         {
-            int read = await stream.ReadAsync(headerBuf.AsMemory(filled, MaxHeaderBytes - filled), ct).ConfigureAwait(false);
-            if (read <= 0)
-            {
-                return;
-            }
-            filled += read;
-            headerEnd = FindHeaderTerminator(headerBuf.AsSpan(0, filled));
-            if (headerEnd >= 0)
-            {
-                break;
-            }
+            return false;
         }
 
         if (headerEnd < 0)
         {
             await WriteTextResponseAsync(stream, 431, "Request Header Fields Too Large", "请求头过大", ct).ConfigureAwait(false);
-            return;
+            return true;
         }
 
         string headerText = Encoding.ASCII.GetString(headerBuf, 0, headerEnd);
@@ -441,7 +436,7 @@ public partial class LanSaveUploadServer : RefCounted
         if (!TryParseHttpHeaders(headerText, out string method, out string path, out string queryToken, out Dictionary<string, string> headers))
         {
             await WriteTextResponseAsync(stream, 400, "Bad Request", "HTTP 请求格式无效", ct).ConfigureAwait(false);
-            return;
+            return true;
         }
 
         string providedToken = !string.IsNullOrEmpty(queryToken)
@@ -468,7 +463,7 @@ public partial class LanSaveUploadServer : RefCounted
             {
                 await WriteTextResponseAsync(stream, 403, "Forbidden", "403 Forbidden: 上传口令无效或已过期", ct).ConfigureAwait(false);
             }
-            return;
+            return true;
         }
 
         TouchActivity();
@@ -477,22 +472,48 @@ public partial class LanSaveUploadServer : RefCounted
         {
             string html = BuildUploadPageHtml(activeToken);
             await WriteHtmlResponseAsync(stream, 200, "OK", html, ct).ConfigureAwait(false);
-            return;
+            return true;
         }
 
         if (string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase) && string.Equals(path, "/upload", StringComparison.Ordinal))
         {
             await HandleUploadPostAsync(stream, headers, initialBody, ct).ConfigureAwait(false);
-            return;
+            return true;
         }
 
         if (string.Equals(path, "/", StringComparison.Ordinal) || string.Equals(path, "/upload", StringComparison.Ordinal))
         {
             await WriteTextResponseAsync(stream, 405, "Method Not Allowed", "不支持的请求方法", ct).ConfigureAwait(false);
-            return;
+            return true;
         }
 
         await WriteTextResponseAsync(stream, 404, "Not Found", "404 Not Found", ct).ConfigureAwait(false);
+        return true;
+    }
+
+    private async Task<(int Filled, int HeaderEnd)> ReadHttpHeadersAsync(NetworkStream stream, byte[] headerBuf, CancellationToken ct)
+    {
+        // NetworkStream.ReadAsync ignores Socket.ReceiveTimeout, so enforce a linked CTS to bound slow-loris headers.
+        int timeoutMs = Volatile.Read(ref _headerReadTimeoutMs);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(timeoutMs);
+
+        int filled = 0;
+        while (filled < MaxHeaderBytes)
+        {
+            int read = await stream.ReadAsync(headerBuf.AsMemory(filled, MaxHeaderBytes - filled), timeoutCts.Token).ConfigureAwait(false);
+            if (read <= 0)
+            {
+                return (-1, -1);
+            }
+            filled += read;
+            int headerEnd = FindHeaderTerminator(headerBuf.AsSpan(0, filled));
+            if (headerEnd >= 0)
+            {
+                return (filled, headerEnd);
+            }
+        }
+        return (filled, -1);
     }
 
     private async Task HandleUploadPostAsync(
@@ -812,24 +833,20 @@ public partial class LanSaveUploadServer : RefCounted
             return false;
         }
 
-        string[] segments = contentType.Split(';');
-        if (segments.Length == 0 || !segments[0].Trim().Equals("multipart/form-data", StringComparison.OrdinalIgnoreCase))
+        List<string> segments = SplitHeaderParameters(contentType);
+        if (segments.Count == 0 || !segments[0].Trim().Equals("multipart/form-data", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
 
-        for (int i = 1; i < segments.Length; i++)
+        for (int i = 1; i < segments.Count; i++)
         {
             string seg = segments[i].Trim();
             if (!seg.StartsWith("boundary=", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
-            string raw = seg["boundary=".Length..].Trim();
-            if (raw.Length >= 2 && raw[0] == '"' && raw[^1] == '"')
-            {
-                raw = raw[1..^1];
-            }
+            string raw = UnquoteHeaderValue(seg["boundary=".Length..].Trim());
             if (raw.Length > 0 && raw.Length <= MaxBoundaryBytes && IsAsciiNoControl(raw))
             {
                 boundary = raw;
@@ -858,8 +875,8 @@ public partial class LanSaveUploadServer : RefCounted
             return false;
         }
 
-        string[] parts = headerValue.Split(';');
-        if (parts.Length == 0 || !parts[0].Trim().Equals("form-data", StringComparison.OrdinalIgnoreCase))
+        List<string> parts = SplitHeaderParameters(headerValue);
+        if (parts.Count == 0 || !parts[0].Trim().Equals("form-data", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
@@ -867,7 +884,7 @@ public partial class LanSaveUploadServer : RefCounted
         string? quotedFileName = null;
         string? extFileName = null;
 
-        for (int i = 1; i < parts.Length; i++)
+        for (int i = 1; i < parts.Count; i++)
         {
             string seg = parts[i].Trim();
             if (seg.StartsWith("filename*=", StringComparison.OrdinalIgnoreCase))
@@ -882,11 +899,7 @@ public partial class LanSaveUploadServer : RefCounted
             {
                 hasFilename = true;
                 string raw = seg["filename=".Length..].Trim();
-                if (raw.Length >= 2 && raw[0] == '"' && raw[^1] == '"')
-                {
-                    raw = raw[1..^1];
-                }
-                quotedFileName = raw;
+                quotedFileName = UnquoteHeaderValue(raw);
             }
         }
 
@@ -895,6 +908,71 @@ public partial class LanSaveUploadServer : RefCounted
             fileName = !string.IsNullOrEmpty(extFileName) ? extFileName : (quotedFileName ?? "");
         }
         return true;
+    }
+
+    private static List<string> SplitHeaderParameters(string headerValue)
+    {
+        var result = new List<string>();
+        bool inQuotes = false;
+        bool escaped = false;
+        int start = 0;
+
+        for (int i = 0; i < headerValue.Length; i++)
+        {
+            char c = headerValue[i];
+            if (inQuotes)
+            {
+                if (escaped)
+                {
+                    escaped = false;
+                }
+                else if (c == '\\')
+                {
+                    escaped = true;
+                }
+                else if (c == '"')
+                {
+                    inQuotes = false;
+                }
+            }
+            else
+            {
+                if (c == '"')
+                {
+                    inQuotes = true;
+                }
+                else if (c == ';')
+                {
+                    result.Add(headerValue[start..i]);
+                    start = i + 1;
+                }
+            }
+        }
+        result.Add(headerValue[start..]);
+        return result;
+    }
+
+    private static string UnquoteHeaderValue(string raw)
+    {
+        if (raw.Length < 2 || raw[0] != '"' || raw[^1] != '"')
+        {
+            return raw;
+        }
+
+        var sb = new StringBuilder(raw.Length - 2);
+        for (int i = 1; i < raw.Length - 1; i++)
+        {
+            char c = raw[i];
+            if (c == '\\' && i + 1 < raw.Length - 1)
+            {
+                sb.Append(raw[++i]);
+            }
+            else
+            {
+                sb.Append(c);
+            }
+        }
+        return sb.ToString();
     }
 
     private static List<string> GetPreferredLanIpv4Addresses()
@@ -1105,19 +1183,36 @@ public partial class LanSaveUploadServer : RefCounted
   }
 
   function renderFiles(files) {
+    var MAX_REGULAR_BYTES = 32 * 1024 * 1024;
+    var MAX_ZIP_BYTES = 256 * 1024 * 1024;
     selectedFiles = [];
     fileList.innerHTML = "";
+    var sizeWarning = "";
     for (var i = 0; i < files.length; i++) {
-      selectedFiles.push(files[i]);
+      var f = files[i];
+      selectedFiles.push(f);
+      var lowerName = (f.name || "").toLowerCase();
+      var isZipExt = lowerName.length >= 4 && lowerName.slice(-4) === ".zip";
+      var limit = isZipExt ? MAX_ZIP_BYTES : MAX_REGULAR_BYTES;
       var div = document.createElement("div");
       div.className = "file-item";
-      var kb = (files[i].size / 1024).toFixed(1);
-      div.textContent = files[i].name + " (" + kb + " KB)";
+      var sizeText = f.size >= 1048576
+        ? ((f.size / 1048576).toFixed(2) + " MiB")
+        : ((f.size / 1024).toFixed(1) + " KB");
+      div.textContent = f.name + " (" + sizeText + ")";
+      if (f.size <= 0 && !sizeWarning) {
+        sizeWarning = f.name + " 为空文件（0 字节），无法导入。";
+      } else if (f.size > limit && !sizeWarning) {
+        sizeWarning = f.name + " 超出单文件上限（" + (isZipExt ? "256 MiB" : "32 MiB") + "），请检查后再上传。";
+      }
       fileList.appendChild(div);
     }
     uploadBtn.disabled = selectedFiles.length === 0;
     if (selectedFiles.length > 20) {
       setStatus("单次最多上传 20 个文件，请减少选择数量。", "err");
+      uploadBtn.disabled = true;
+    } else if (sizeWarning) {
+      setStatus(sizeWarning, "err");
       uploadBtn.disabled = true;
     } else if (selectedFiles.length > 0) {
       setStatus("已选择 " + selectedFiles.length + " 个文件，点击下方按钮开始上传。", "");

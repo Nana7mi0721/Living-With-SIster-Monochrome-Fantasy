@@ -32,6 +32,10 @@ class StagingSecurityPolicyTest {
         assertTrue(StagingSecurityPolicy.isWithinDirectory(inside, root))
         assertFalse(StagingSecurityPolicy.isWithinDirectory(root, root))
         assertFalse(StagingSecurityPolicy.isWithinDirectory(File(root, "../outside.sav"), root))
+        // Guard against sibling prefix collision (e.g. staging_evil vs staging).
+        val siblingPrefix = File(root.parentFile, "staging_evil/SaveData01.sav")
+        siblingPrefix.parentFile?.mkdirs()
+        assertFalse(StagingSecurityPolicy.isWithinDirectory(siblingPrefix, root))
     }
 
     @Test
@@ -79,6 +83,10 @@ class StagingSecurityPolicyTest {
     @Test
     fun detectMagicMatchesZipJsonWolfSavAndHboxRpgsave() {
         assertEquals("zip", StagingSecurityPolicy.detectMagic(byteArrayOf(0x50, 0x4B, 0x03, 0x04), "pack.zip"))
+        assertEquals("zip", StagingSecurityPolicy.detectMagic(byteArrayOf(0x50, 0x4B, 0x05, 0x06), "empty.dat"))
+        assertEquals("zip", StagingSecurityPolicy.detectMagic(byteArrayOf(0x50, 0x4B, 0x07, 0x08), "spanned"))
+        assertEquals("unknown", StagingSecurityPolicy.detectMagic(byteArrayOf(0x50, 0x4B), "short_pk.zip"))
+        assertEquals("unknown", StagingSecurityPolicy.detectMagic(byteArrayOf(0x50, 0x4B, 0x01, 0x02), "fake.zip"))
         assertEquals("json_text", StagingSecurityPolicy.detectMagic("  {\"slot\":1}".toByteArray(), "save_01.json"))
         assertEquals("hbox_rpgsave", StagingSecurityPolicy.detectMagic("N4Igrgdg".toByteArray(), "file1.rpgsave"))
 
@@ -100,12 +108,27 @@ class StagingSecurityPolicyTest {
 
     @Test
     fun diskSpaceAndSizeCapsMatchContract() {
-        assertEquals(32L * 1024L * 1024L, StagingSecurityPolicy.maxBytesForFile("SaveData01.sav"))
-        assertEquals(256L * 1024L * 1024L, StagingSecurityPolicy.maxBytesForFile("backup.zip"))
+        val zipHeader = byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00)
+        val fakeZipHeader = "NOT_A_ZIP_ARCHIVE".toByteArray()
+        assertEquals(256L * 1024L * 1024L, StagingSecurityPolicy.maxBytesForHead(zipHeader))
+        assertEquals(32L * 1024L * 1024L, StagingSecurityPolicy.maxBytesForHead(fakeZipHeader))
+        assertEquals(32L * 1024L * 1024L, StagingSecurityPolicy.maxBytesForHead(byteArrayOf(0x50, 0x4B)))
         assertTrue(StagingSecurityPolicy.hasEnoughDiskSpace(2500L, 1000L))
         assertFalse(StagingSecurityPolicy.hasEnoughDiskSpace(2499L, 1000L))
         assertTrue(StagingSecurityPolicy.hasEnoughDiskSpace(64L * 1024L * 1024L, -1L))
         assertFalse(StagingSecurityPolicy.hasEnoughDiskSpace(63L * 1024L * 1024L, -1L))
+    }
+
+    @Test
+    fun atomicWriteTextReplacesTargetWithoutResidualTempFiles() {
+        val dir = tempFolder.newFolder("atomic")
+        val target = File(dir, "pending_imports.json")
+        StagingSecurityPolicy.atomicWriteText(target, "{\"v\":1}")
+        assertEquals("{\"v\":1}", target.readText(Charsets.UTF_8))
+        StagingSecurityPolicy.atomicWriteText(target, "{\"v\":2}")
+        assertEquals("{\"v\":2}", target.readText(Charsets.UTF_8))
+        val leftover = dir.listFiles()?.filter { it.name.contains(".tmp.") }.orEmpty()
+        assertTrue(leftover.isEmpty())
     }
 
     @Test

@@ -344,13 +344,21 @@ static BOOL LwsmfCheckAvailableDiskSpace(NSString *dirPath, uint64_t fileBytes) 
     return NO;
 }
 
+static BOOL LwsmfIsZipMagic(const uint8_t *header, size_t headerLen) {
+    if (header == nullptr || headerLen < 4 || header[0] != 'P' || header[1] != 'K') {
+        return NO;
+    }
+    return (header[2] == 0x03 && header[3] == 0x04)
+        || (header[2] == 0x05 && header[3] == 0x06)
+        || (header[2] == 0x07 && header[3] == 0x08);
+}
+
 static NSString *LwsmfDetectMagic(const uint8_t *header, size_t headerLen, uint64_t totalRead, NSString *fileName) {
     if (header == nullptr || headerLen == 0 || totalRead == 0) {
         return @"unknown";
     }
 
-    if (headerLen >= 4 && header[0] == 'P' && header[1] == 'K' &&
-        ((header[2] == 0x03 && header[3] == 0x04) || (header[2] == 0x05 && header[3] == 0x06))) {
+    if (LwsmfIsZipMagic(header, headerLen)) {
         return @"zip";
     }
 
@@ -539,7 +547,8 @@ static BOOL LwsmfStreamStageSingleUrl(
             }
         }
 
-        BOOL extIsZip = [uniqueName.pathExtension.lowercaseString isEqualToString:@"zip"];
+        // Allow up to 256 MiB prior to reading the first 4 bytes so renamed/extensionless ZIPs
+        // are not rejected before magic inspection; non-ZIP streams are capped at 32 MiB below.
         if (expectedBytes > kLwsmfMaxImportBytes) {
             [warnings addObject:[NSString stringWithFormat:@"rejected oversized file (%llu bytes): %@",
                 (unsigned long long)expectedBytes, uniqueName]];
@@ -604,10 +613,14 @@ static BOOL LwsmfStreamStageSingleUrl(
             }
 
             if (!limitResolved && headerLen >= 4) {
-                BOOL isZipMagic = (header[0] == 'P' && header[1] == 'K' &&
-                    ((header[2] == 0x03 && header[3] == 0x04) || (header[2] == 0x05 && header[3] == 0x06)));
-                hardLimit = (isZipMagic || extIsZip) ? kLwsmfMaxImportBytes : kLwsmfMaxSingleSaveBytes;
+                hardLimit = LwsmfIsZipMagic(header, headerLen) ? kLwsmfMaxImportBytes : kLwsmfMaxSingleSaveBytes;
                 limitResolved = YES;
+                if (expectedBytes > hardLimit) {
+                    streamOk = NO;
+                    [warnings addObject:[NSString stringWithFormat:@"rejected oversized file (%llu bytes): %@",
+                        (unsigned long long)expectedBytes, uniqueName]];
+                    break;
+                }
             }
 
             totalRead += (uint64_t)nread;
