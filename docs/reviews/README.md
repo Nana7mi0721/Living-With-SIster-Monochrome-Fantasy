@@ -8,6 +8,7 @@
 
 | 文档 | 审查日期 | 范围与主题 | 关键结论与状态 |
 | :--- | :---: | :--- | :--- |
+| [lwsmf_ingame_bugs_and_sysnet_research_brief.md](lwsmf_ingame_bugs_and_sysnet_research_brief.md) | 2026-12-03 | **基线 `edb6e906` 实机 4 项游戏内 Bug 审查与系统/网络 Deep Research 调研清单** | **第一部分已闭环（见 D-119）**：4 项游戏内修复（SD 缩放重基准、弹窗触控拖拽、HBOX 游玩时长、32 槽上限）已全量落地并通过双模式门禁验收；**第二部分待调研**：系统/网络专题待外部 Deep Research 调研 |
 | [lwsmf_04cb0860_full_review.md](lwsmf_04cb0860_full_review.md) | 2026-12-02 | **提交 `04cb0860`（`D-116`–`D-118`）全量整改审查报告** | **已闭环（`19cba50` / `edb6e90`）**：全项完成 1 P0（跨端符号链接规范路径）、4 P1（Android API 24 纯 `File`、BAL 可见性守卫、Slow-Loris 超时、三端统一 4 字节 ZIP 魔数）、3 P2（`pbxproj` 幂等注册、引号感知分号文件名、`ImportPipelineSecurityTest` 回归）与 2 优化整改，通过全量静态与双模式门禁验收 |
 | [lwsmf_unified_roadmap_decisions_and_import_plan.md](lwsmf_unified_roadmap_decisions_and_import_plan.md) | 2026-12-02 | **历史决策清算、iOS 原生修复与跨端导入 / 去 SAF 统一规划总报告** | **已落地（`D-116`–`D-118`）**：完成 `D-01`–`D-115` 12 项历史口径清算、iOS `NativeLibrary.GetMainProgramHandle()` 显式解析与禁 `FileDialog` 回退、跨端 Staging 沙盒与局域网扫码上传及 Android Godot v2 插件方案 |
 | [lwsmf_38f2d3bf_acceptance_review.md](lwsmf_38f2d3bf_acceptance_review.md) | 2026-12-01 | **提交 `38f2d3bf`（`D-115`）全量验收二审报告** | **验收通过（PASS）**：14/14 P1、17/17 P2 与 6/6 优化建议全项落位，0 新引入缺陷，全部 `D-01..D-115` 红线完好；顺手补齐 `VmController._delayedPictures` 上限保护 |

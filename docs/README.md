@@ -35,7 +35,7 @@ graph LR
 | 文档 | 状态 | 内容与定位 |
 | :--- | :---: | :--- |
 | [godot/README.md](godot/README.md) | **现行 · 先读** | **Godot 重制阶段唯一规范入口**：环境基线、当前完成状态与维护约定 |
-| [godot/DECISIONS.md](godot/DECISIONS.md) | **现行 · 权威** | **定稿架构决策（D-01..D-118）**：确定采用纯 C# 确定性事件内核 + GDScript 呈现层 |
+| [godot/DECISIONS.md](godot/DECISIONS.md) | **现行 · 权威** | **定稿架构决策（D-01..D-119）**：确定采用纯 C# 确定性事件内核 + GDScript 呈现层 |
 | [godot/PLAN.md](godot/PLAN.md) | **现行 · 权威** | Godot 阶段总体演进路线与 M0–M5 各阶段退出标准 |
 | [BASELINE.json](BASELINE.json) | **现行 · 权威** | 自动化测试与一致性校验基线（包含 Game.dat 字段、公共事件、地图事件统计） |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | **现行 · 权威** | 全局架构设计方案（数据转换管线、运行时状态机、渲染层级） |
@@ -60,7 +60,7 @@ graph LR
 Godot 4.7.2 Mono 架构、视口呈现与运行时交互规范：
 
 - [godot/README.md](godot/README.md) — Godot 重制阶段权威入口与环境基线
-- [godot/DECISIONS.md](godot/DECISIONS.md) — 拍板决策集合（D-01..D-118：确定采用纯 C# 确定性事件内核 + GDScript 呈现层）
+- [godot/DECISIONS.md](godot/DECISIONS.md) — 拍板决策集合（D-01..D-119：确定采用纯 C# 确定性事件内核 + GDScript 呈现层）
 - [godot/PLAN.md](godot/PLAN.md) — Godot 阶段总体演进路线与 M0–M5 各阶段退出标准
 - [godot/DATA_CONTRACT.md](godot/DATA_CONTRACT.md) — 离线转换数据契约（`programs.json`、`database.json`、`manifest.json`）
 - [godot/M0_HANDOFF.md](godot/M0_HANDOFF.md) — M0 验收交接：环境门限、数据对账与 Oracle 对拍机制
@@ -98,6 +98,7 @@ Godot 4.7.2 Mono 架构、视口呈现与运行时交互规范：
 系统性代码审查（Code Review）、跨仓库审计与缺陷追踪记录：
 
 - [reviews/README.md](reviews/README.md) — 代码审查台账总览索引
+- [reviews/lwsmf_ingame_bugs_and_sysnet_research_brief.md](reviews/lwsmf_ingame_bugs_and_sysnet_research_brief.md) — **现行·部分闭环**：基线 `edb6e906` 实机 4 项游戏内 Bug（已落地闭环，见 D-119）与系统/网络专题调研清单（待外部 Deep Research 调研）
 - [reviews/lwsmf_04cb0860_full_review.md](reviews/lwsmf_04cb0860_full_review.md) — **现行·闭环**：提交 `04cb0860`（`D-116`–`D-118`）全量整改审查（`19cba50` / `edb6e90` 已闭环 1 P0 / 4 P1 / 3 P2 / 2 OPT 并通过全量静态与门禁验收）
 - [reviews/lwsmf_unified_roadmap_decisions_and_import_plan.md](reviews/lwsmf_unified_roadmap_decisions_and_import_plan.md) — **现行·总规划**：基线 `38f2d3bf` 历史决策全量清算、iOS 原生桥接修复、跨端 Staging/扫码上传与 Android 去 SAF 统一架构蓝图（`D-116`–`D-118`）
 - [reviews/lwsmf_38f2d3bf_acceptance_review.md](reviews/lwsmf_38f2d3bf_acceptance_review.md) — **现行·验收通过**：提交 `38f2d3bf`（`D-115`）全量验收二审报告（14/14 P1、17/17 P2、6/6 优化全项 PASS，0 新缺陷）
