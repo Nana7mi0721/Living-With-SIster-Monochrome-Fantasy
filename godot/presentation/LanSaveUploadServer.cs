@@ -1148,6 +1148,7 @@ public partial class LanSaveUploadServer : RefCounted
   .progress-bar { width: 0%; height: 100%; background: #4ea1ff; transition: width 0.1s; }
   .status { margin-top: 12px; font-size: 14px; text-align: center; min-height: 22px; color: #b7c3d9; }
   .status.ok { color: #67d992; }
+  .status.warn { color: #ffd166; }
   .status.err { color: #ff7b7b; }
 </style>
 </head>
@@ -1176,49 +1177,99 @@ public partial class LanSaveUploadServer : RefCounted
   var progressBar = document.getElementById("progressBar");
   var statusEl = document.getElementById("status");
   var selectedFiles = [];
+  var renderToken = 0;
 
   function setStatus(msg, cls) {
     statusEl.textContent = msg;
     statusEl.className = "status" + (cls ? " " + cls : "");
   }
 
+  function isZipMagicBytes(buf) {
+    if (!buf || buf.byteLength < 4) return false;
+    var b = new Uint8Array(buf);
+    if (b[0] !== 0x50 || b[1] !== 0x4B) return false;
+    return (b[2] === 0x03 && b[3] === 0x04)
+      || (b[2] === 0x05 && b[3] === 0x06)
+      || (b[2] === 0x07 && b[3] === 0x08);
+  }
+
   function renderFiles(files) {
     var MAX_REGULAR_BYTES = 32 * 1024 * 1024;
     var MAX_ZIP_BYTES = 256 * 1024 * 1024;
+    renderToken += 1;
+    var myToken = renderToken;
     selectedFiles = [];
     fileList.innerHTML = "";
-    var sizeWarning = "";
+    var hardError = "";
+    var midSizeFiles = [];
     for (var i = 0; i < files.length; i++) {
       var f = files[i];
       selectedFiles.push(f);
-      var lowerName = (f.name || "").toLowerCase();
-      var isZipExt = lowerName.length >= 4 && lowerName.slice(-4) === ".zip";
-      var limit = isZipExt ? MAX_ZIP_BYTES : MAX_REGULAR_BYTES;
       var div = document.createElement("div");
       div.className = "file-item";
       var sizeText = f.size >= 1048576
         ? ((f.size / 1048576).toFixed(2) + " MiB")
         : ((f.size / 1024).toFixed(1) + " KB");
       div.textContent = f.name + " (" + sizeText + ")";
-      if (f.size <= 0 && !sizeWarning) {
-        sizeWarning = f.name + " 为空文件（0 字节），无法导入。";
-      } else if (f.size > limit && !sizeWarning) {
-        sizeWarning = f.name + " 超出单文件上限（" + (isZipExt ? "256 MiB" : "32 MiB") + "），请检查后再上传。";
+      if (f.size <= 0 && !hardError) {
+        hardError = f.name + " 为空文件（0 字节），无法导入。";
+      } else if (f.size > MAX_ZIP_BYTES && !hardError) {
+        hardError = f.name + " 超出单文件上限（256 MiB），请检查后再上传。";
+      } else if (f.size > MAX_REGULAR_BYTES && f.size <= MAX_ZIP_BYTES) {
+        midSizeFiles.push(f);
       }
       fileList.appendChild(div);
     }
-    uploadBtn.disabled = selectedFiles.length === 0;
-    if (selectedFiles.length > 20) {
-      setStatus("单次最多上传 20 个文件，请减少选择数量。", "err");
+    if (selectedFiles.length === 0) {
       uploadBtn.disabled = true;
-    } else if (sizeWarning) {
-      setStatus(sizeWarning, "err");
-      uploadBtn.disabled = true;
-    } else if (selectedFiles.length > 0) {
-      setStatus("已选择 " + selectedFiles.length + " 个文件，点击下方按钮开始上传。", "");
-    } else {
       setStatus("尚未选择文件", "");
+      return;
     }
+    if (selectedFiles.length > 20) {
+      uploadBtn.disabled = true;
+      setStatus("单次最多上传 20 个文件，请减少选择数量。", "err");
+      return;
+    }
+    if (hardError) {
+      uploadBtn.disabled = true;
+      setStatus(hardError, "err");
+      return;
+    }
+    if (midSizeFiles.length === 0) {
+      uploadBtn.disabled = false;
+      setStatus("已选择 " + selectedFiles.length + " 个文件，点击下方按钮开始上传。", "");
+      return;
+    }
+
+    var canProbeMagic = typeof Promise === "function" && typeof Uint8Array === "function"
+      && midSizeFiles[0] && typeof midSizeFiles[0].slice === "function"
+      && typeof Blob !== "undefined" && Blob.prototype && typeof Blob.prototype.arrayBuffer === "function";
+    if (!canProbeMagic) {
+      uploadBtn.disabled = false;
+      setStatus("非 .zip 后缀且超过 32 MiB，将由服务端按文件头魔数裁决。", "warn");
+      return;
+    }
+
+    uploadBtn.disabled = true;
+    setStatus("正在校验大文件魔数头...", "");
+    Promise.all(midSizeFiles.map(function(file) {
+      return file.slice(0, 4).arrayBuffer().then(isZipMagicBytes);
+    })).then(function(results) {
+      if (myToken !== renderToken) return;
+      for (var k = 0; k < results.length; k++) {
+        if (!results[k]) {
+          uploadBtn.disabled = true;
+          setStatus(midSizeFiles[k].name + " 非 ZIP 格式且超出常规 32 MiB 上限，请检查后再上传。", "err");
+          return;
+        }
+      }
+      uploadBtn.disabled = false;
+      setStatus("检测到 ZIP 魔数，适用 256 MiB 上限，点击下方按钮开始上传。", "ok");
+    }).catch(function() {
+      if (myToken !== renderToken) return;
+      uploadBtn.disabled = false;
+      setStatus("非 .zip 后缀且超过 32 MiB，将由服务端按文件头魔数裁决。", "warn");
+    });
   }
 
   dropzone.addEventListener("click", function() { fileInput.click(); });

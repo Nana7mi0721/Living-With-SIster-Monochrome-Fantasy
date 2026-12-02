@@ -381,11 +381,13 @@ func _test_lan_upload_server(lan_staging_root: String, failures: Array[String]) 
 	if int(bad_get.get("status", 0)) != 403:
 		failures.append("GET with wrong token must return 403, got %s" % str(bad_get))
 
-	# 2. Valid token GET -> 200 HTML (including client-side size preflight hints).
+	# 2. Valid token GET -> 200 HTML (including client-side size & ZIP magic preflight).
 	var good_get := _http_exchange(port, ("GET /?token=%s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n" % token).to_utf8_buffer())
 	var html_body := str(good_get.get("body", ""))
 	if int(good_get.get("status", 0)) != 200 or not html_body.contains("局域网存档上传") or not html_body.contains("超出单文件上限"):
 		failures.append("GET with valid token must return 200 HTML upload page with size preflight (status=%s)" % str(good_get.get("status", 0)))
+	if not html_body.contains(".status.warn") or not html_body.contains("slice(0, 4)") or not html_body.contains("arrayBuffer") or not html_body.contains("renderToken"):
+		failures.append("Upload HTML must include async 4-byte ZIP magic preflight (.status.warn / slice(0, 4) / arrayBuffer / renderToken)")
 
 	# 3. Wrong token POST /upload -> 403 JSON.
 	var bad_post := _http_exchange(port, "POST /upload?token=000000 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_utf8_buffer())
