@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Lwsmf.Presentation;
 
 namespace Lwsmf.Core;
 
@@ -19,6 +20,11 @@ namespace Lwsmf.Core;
 [JsonSerializable(typeof(LegacySaveImporter.ImportReport))]
 [JsonSerializable(typeof(List<string>))]
 [JsonSerializable(typeof(string))]
+[JsonSerializable(typeof(ImportBatchFilePayload))]
+[JsonSerializable(typeof(ImportBatchPayload))]
+[JsonSerializable(typeof(List<ImportBatchPayload>))]
+[JsonSerializable(typeof(PendingImportsIndex))]
+[JsonSerializable(typeof(LanUploadResponseDto))]
 internal sealed partial class LwsmfJsonContext : JsonSerializerContext
 {
     internal static LwsmfJsonContext SaveIndented { get; } = new(new JsonSerializerOptions

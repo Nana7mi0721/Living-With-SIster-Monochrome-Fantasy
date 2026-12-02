@@ -1,0 +1,1301 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Godot;
+using Lwsmf.Core;
+
+namespace Lwsmf.Presentation;
+
+public sealed class ImportBatchFilePayload
+{
+    [JsonPropertyName("staging_path")]
+    public string StagingPath { get; set; } = "";
+
+    [JsonPropertyName("display_name")]
+    public string DisplayName { get; set; } = "";
+
+    [JsonPropertyName("declared_mime")]
+    public string DeclaredMime { get; set; } = "application/octet-stream";
+
+    [JsonPropertyName("detected_magic")]
+    public string DetectedMagic { get; set; } = "unknown";
+
+    [JsonPropertyName("size_bytes")]
+    public long SizeBytes { get; set; }
+
+    [JsonPropertyName("sha256")]
+    public string Sha256 { get; set; } = "";
+}
+
+public sealed class ImportBatchPayload
+{
+    [JsonPropertyName("schema_version")]
+    public int SchemaVersion { get; set; } = ImportStagingQueue.CurrentSchemaVersion;
+
+    [JsonPropertyName("batch_id")]
+    public string BatchId { get; set; } = "";
+
+    [JsonPropertyName("source")]
+    public string Source { get; set; } = "";
+
+    [JsonPropertyName("timestamp_utc_ms")]
+    public long TimestampUtcMs { get; set; }
+
+    [JsonPropertyName("files")]
+    public List<ImportBatchFilePayload> Files { get; set; } = new();
+
+    [JsonPropertyName("warnings")]
+    public List<string> Warnings { get; set; } = new();
+}
+
+public sealed class PendingImportsIndex
+{
+    [JsonPropertyName("schema_version")]
+    public int SchemaVersion { get; set; } = ImportStagingQueue.CurrentSchemaVersion;
+
+    [JsonPropertyName("batches")]
+    public List<ImportBatchPayload> Batches { get; set; } = new();
+}
+
+/// <summary>
+/// Cross-platform sandboxed staging queue at user://cache/import_staging/ with atomic
+/// pending_imports.json persistence, streaming quota enforcement, path confinement, and magic probing.
+/// </summary>
+[GlobalClass]
+public partial class ImportStagingQueue : RefCounted
+{
+    public const int CurrentSchemaVersion = 1;
+    public const long MaxRegularFileBytes = 32L * 1024L * 1024L;
+    public const long MaxZipFileBytes = 256L * 1024L * 1024L;
+    public const int MaxFilesPerBatch = 20;
+    public const double DiskSpaceSafetyMultiplier = 2.5;
+    public const int DefaultOrphanMaxAgeHours = 24;
+    public const string IndexFileName = "pending_imports.json";
+
+    private const int StreamCopyBufferBytes = 65536;
+    private const int MagicHeadBufferBytes = 4096;
+    private const int MaxFileNameLength = 180;
+    private const long DiskRecheckIntervalBytes = 1024L * 1024L;
+    private const long MinimumDiskHeadroomBytes = 4096L;
+
+    internal static readonly object QueueLock = new();
+
+    private static readonly HashSet<string> WindowsReservedNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    };
+
+    private string? _customStagingRoot;
+
+    public string LastError { get; private set; } = "";
+
+    public void SetStagingRoot(string rootPath)
+    {
+        if (string.IsNullOrWhiteSpace(rootPath))
+        {
+            _customStagingRoot = null;
+            return;
+        }
+        _customStagingRoot = Path.GetFullPath(rootPath);
+        Directory.CreateDirectory(_customStagingRoot);
+    }
+
+    public string GetStagingRoot()
+    {
+        if (!string.IsNullOrEmpty(_customStagingRoot))
+        {
+            return _customStagingRoot;
+        }
+
+        string userDir = OS.GetUserDataDir();
+        if (!string.IsNullOrWhiteSpace(userDir))
+        {
+            return Path.GetFullPath(Path.Combine(userDir, "cache", "import_staging"));
+        }
+
+        string fallback = ProjectSettings.GlobalizePath("user://cache/import_staging");
+        if (!string.IsNullOrWhiteSpace(fallback) && !fallback.Contains("://", StringComparison.Ordinal))
+        {
+            return Path.GetFullPath(fallback);
+        }
+
+        return Path.GetFullPath(Path.Combine(Path.GetTempPath(), "lwsmf_import_staging"));
+    }
+
+    public Godot.Collections.Array PollPendingBatches()
+    {
+        LastError = "";
+        PendingImportsIndex index = LoadValidIndex();
+        var result = new Godot.Collections.Array();
+        foreach (ImportBatchPayload batch in index.Batches)
+        {
+            result.Add(BatchToGodotDictionary(batch));
+        }
+        return result;
+    }
+
+    public string PollPendingBatchesJson()
+    {
+        LastError = "";
+        PendingImportsIndex index = LoadValidIndex();
+        return JsonSerializer.Serialize(index, LwsmfJsonContext.SaveIndented.PendingImportsIndex);
+    }
+
+    public bool IngestExternalBatchJson(string rawJson)
+    {
+        LastError = "";
+        if (string.IsNullOrWhiteSpace(rawJson))
+        {
+            return true;
+        }
+
+        List<ImportBatchPayload>? parsedBatches;
+        try
+        {
+            parsedBatches = ParseBatchInputJson(rawJson);
+        }
+        catch (JsonException ex)
+        {
+            LastError = $"外部导入批次 JSON 解析失败: {ex.Message}";
+            return false;
+        }
+
+        if (parsedBatches == null || parsedBatches.Count == 0)
+        {
+            return true;
+        }
+
+        string stagingRoot = GetStagingRoot();
+        var validated = new List<ImportBatchPayload>(parsedBatches.Count);
+        foreach (ImportBatchPayload candidate in parsedBatches)
+        {
+            if (!ValidateExternalBatch(candidate, stagingRoot, out ImportBatchPayload? cleanBatch, out string err))
+            {
+                LastError = err;
+                return false;
+            }
+            if (cleanBatch != null)
+            {
+                validated.Add(cleanBatch);
+            }
+        }
+
+        lock (QueueLock)
+        {
+            PendingImportsIndex index = ReadIndexUnsafe(stagingRoot);
+            foreach (ImportBatchPayload cleanBatch in validated)
+            {
+                UpsertBatch(index, cleanBatch);
+            }
+            WriteIndexUnsafe(stagingRoot, index);
+        }
+
+        return true;
+    }
+
+    public bool AckImportBatch(string batchId)
+    {
+        LastError = "";
+        if (!TryValidateBatchId(batchId, out string safeBatchId, out string idErr))
+        {
+            LastError = idErr;
+            return false;
+        }
+
+        string stagingRoot = GetStagingRoot();
+        string batchDir = Path.GetFullPath(Path.Combine(stagingRoot, safeBatchId));
+        if (!IsPathInsideDirectory(batchDir, stagingRoot))
+        {
+            LastError = "批次目录越界，拒绝清理";
+            return false;
+        }
+
+        lock (QueueLock)
+        {
+            PendingImportsIndex index = ReadIndexUnsafe(stagingRoot);
+            index.Batches.RemoveAll(b => string.Equals(b.BatchId, safeBatchId, StringComparison.Ordinal));
+            if (Directory.Exists(stagingRoot) || index.Batches.Count > 0)
+            {
+                WriteIndexUnsafe(stagingRoot, index);
+            }
+
+            if (Directory.Exists(batchDir))
+            {
+                TryDeleteDirectory(batchDir);
+            }
+        }
+
+        return true;
+    }
+
+    public int CleanupOrphanStagingDirs(int maxAgeHours = DefaultOrphanMaxAgeHours)
+    {
+        LastError = "";
+        string stagingRoot = GetStagingRoot();
+        if (!Directory.Exists(stagingRoot))
+        {
+            return 0;
+        }
+
+        int removedCount = 0;
+        DateTime cutoffUtc = maxAgeHours <= 0
+            ? DateTime.MaxValue
+            : DateTime.UtcNow - TimeSpan.FromHours(maxAgeHours);
+
+        lock (QueueLock)
+        {
+            PendingImportsIndex index = ReadIndexUnsafe(stagingRoot);
+            var activeIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (ImportBatchPayload batch in index.Batches)
+            {
+                if (!string.IsNullOrEmpty(batch.BatchId))
+                {
+                    activeIds.Add(batch.BatchId);
+                }
+            }
+
+            foreach (string subDir in Directory.EnumerateDirectories(stagingRoot))
+            {
+                string dirName = Path.GetFileName(subDir);
+                if (activeIds.Contains(dirName))
+                {
+                    continue;
+                }
+                if (!IsPathInsideDirectory(subDir, stagingRoot))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    var info = new DirectoryInfo(subDir);
+                    DateTime stamp = info.LastWriteTimeUtc;
+                    if (maxAgeHours <= 0 || stamp <= cutoffUtc)
+                    {
+                        info.Delete(recursive: true);
+                        removedCount++;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Best-effort cleanup; active handles on another platform thread are skipped safely.
+                }
+            }
+
+            foreach (string filePath in Directory.EnumerateFiles(stagingRoot))
+            {
+                string name = Path.GetFileName(filePath);
+                if (string.Equals(name, IndexFileName, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                if (!name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                try
+                {
+                    var info = new FileInfo(filePath);
+                    if (maxAgeHours <= 0 || info.LastWriteTimeUtc <= cutoffUtc)
+                    {
+                        info.Delete();
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+
+        return removedCount;
+    }
+
+    public Godot.Collections.Dictionary StageBytes(
+        string batchId,
+        string source,
+        string rawFileName,
+        byte[] data,
+        string declaredMime = "application/octet-stream")
+    {
+        LastError = "";
+        if (data == null)
+        {
+            LastError = "待写入字节数组为空";
+            return new Godot.Collections.Dictionary { ["ok"] = false, ["error"] = LastError };
+        }
+
+        if (!TryValidateBatchId(batchId, out string safeBatchId, out string idErr))
+        {
+            LastError = idErr;
+            return new Godot.Collections.Dictionary { ["ok"] = false, ["error"] = LastError };
+        }
+
+        string cleanSource = string.IsNullOrWhiteSpace(source) ? "local_stage" : source.Trim();
+        string stagingRoot = GetStagingRoot();
+
+        lock (QueueLock)
+        {
+            PendingImportsIndex index = ReadIndexUnsafe(stagingRoot);
+            ImportBatchPayload? existingBatch = index.Batches.Find(b =>
+                string.Equals(b.BatchId, safeBatchId, StringComparison.Ordinal));
+            if (existingBatch != null && existingBatch.Files.Count >= MaxFilesPerBatch)
+            {
+                LastError = $"单批次最多允许 {MaxFilesPerBatch} 个文件";
+                return new Godot.Collections.Dictionary { ["ok"] = false, ["error"] = LastError };
+            }
+
+            using var ms = new MemoryStream(data, writable: false);
+            if (!StageStream(
+                ms,
+                stagingRoot,
+                safeBatchId,
+                rawFileName,
+                declaredMime,
+                data.LongLength,
+                out ImportBatchFilePayload? stagedFile,
+                out string err) || stagedFile == null)
+            {
+                LastError = err;
+                return new Godot.Collections.Dictionary { ["ok"] = false, ["error"] = err };
+            }
+
+            if (existingBatch == null)
+            {
+                existingBatch = new ImportBatchPayload
+                {
+                    SchemaVersion = CurrentSchemaVersion,
+                    BatchId = safeBatchId,
+                    Source = cleanSource,
+                    TimestampUtcMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                };
+                index.Batches.Add(existingBatch);
+            }
+
+            existingBatch.Files.Add(stagedFile);
+            WriteIndexUnsafe(stagingRoot, index);
+
+            return new Godot.Collections.Dictionary
+            {
+                ["ok"] = true,
+                ["batch_id"] = safeBatchId,
+                ["staging_path"] = stagedFile.StagingPath,
+                ["display_name"] = stagedFile.DisplayName,
+                ["detected_magic"] = stagedFile.DetectedMagic,
+                ["size_bytes"] = stagedFile.SizeBytes,
+                ["sha256"] = stagedFile.Sha256,
+                ["error"] = "",
+            };
+        }
+    }
+
+    public bool EnqueueBatch(ImportBatchPayload batch)
+    {
+        LastError = "";
+        if (batch == null)
+        {
+            LastError = "导入批次为空";
+            return false;
+        }
+        if (!TryValidateBatchId(batch.BatchId, out string safeBatchId, out string idErr))
+        {
+            LastError = idErr;
+            return false;
+        }
+        if (batch.Files.Count == 0 || batch.Files.Count > MaxFilesPerBatch)
+        {
+            LastError = $"批次文件数量无效（允许 1..{MaxFilesPerBatch}，实际 {batch.Files.Count}）";
+            return false;
+        }
+
+        batch.SchemaVersion = CurrentSchemaVersion;
+        batch.BatchId = safeBatchId;
+        if (batch.TimestampUtcMs <= 0)
+        {
+            batch.TimestampUtcMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        }
+
+        string stagingRoot = GetStagingRoot();
+        lock (QueueLock)
+        {
+            PendingImportsIndex index = ReadIndexUnsafe(stagingRoot);
+            UpsertBatch(index, batch);
+            WriteIndexUnsafe(stagingRoot, index);
+        }
+        return true;
+    }
+
+    public static bool StageStream(
+        Stream sourceStream,
+        string stagingRoot,
+        string batchId,
+        string rawFileName,
+        string declaredMime,
+        long expectedBytes,
+        out ImportBatchFilePayload? stagedFile,
+        out string error)
+    {
+        stagedFile = null;
+        error = "";
+
+        if (sourceStream == null || !sourceStream.CanRead)
+        {
+            error = "输入流不可读";
+            return false;
+        }
+        if (string.IsNullOrWhiteSpace(stagingRoot))
+        {
+            error = "Staging 根目录不能为空";
+            return false;
+        }
+        if (!TryValidateBatchId(batchId, out string safeBatchId, out error))
+        {
+            return false;
+        }
+        if (!TrySanitizeFileName(rawFileName, out string safeName, out error))
+        {
+            return false;
+        }
+
+        string canonicalRoot = Path.GetFullPath(stagingRoot);
+        Directory.CreateDirectory(canonicalRoot);
+
+        string batchDir = Path.GetFullPath(Path.Combine(canonicalRoot, safeBatchId));
+        if (!IsPathInsideDirectory(batchDir, canonicalRoot))
+        {
+            error = "批次目录路径越界";
+            return false;
+        }
+
+        bool hasZipExtension = Path.GetExtension(safeName).Equals(".zip", StringComparison.OrdinalIgnoreCase);
+        long preflightLimit = hasZipExtension ? MaxZipFileBytes : MaxRegularFileBytes;
+        if (expectedBytes > preflightLimit)
+        {
+            error = hasZipExtension
+                ? $"ZIP 文件超过 {MaxZipFileBytes / (1024 * 1024)} MiB 上限"
+                : $"常规存档文件超过 {MaxRegularFileBytes / (1024 * 1024)} MiB 上限";
+            return false;
+        }
+
+        long spaceCheckBytes = expectedBytes > 0 ? expectedBytes : MinimumDiskHeadroomBytes;
+        if (!TryCheckDiskSpace(canonicalRoot, spaceCheckBytes, out _, out error))
+        {
+            return false;
+        }
+
+        bool createdBatchDir = !Directory.Exists(batchDir);
+        Directory.CreateDirectory(batchDir);
+
+        string targetPath = ResolveUniqueTargetPath(batchDir, safeName);
+        if (!IsPathInsideDirectory(targetPath, batchDir))
+        {
+            error = "目标文件路径越界";
+            if (createdBatchDir) CleanupEmptyDir(batchDir);
+            return false;
+        }
+
+        byte[] buffer = new byte[StreamCopyBufferBytes];
+        byte[] headBuf = new byte[MagicHeadBufferBytes];
+        int headLen = 0;
+        long totalWritten = 0;
+        long nextDiskCheckAt = DiskRecheckIntervalBytes;
+        long maxAllowedBytes = MaxRegularFileBytes;
+        bool limitEvaluated = false;
+
+        try
+        {
+            using var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            using (var fs = new FileStream(targetPath, FileMode.CreateNew, System.IO.FileAccess.Write, FileShare.None))
+            {
+                while (true)
+                {
+                    int read = sourceStream.Read(buffer, 0, buffer.Length);
+                    if (read <= 0)
+                    {
+                        break;
+                    }
+
+                    if (headLen < MagicHeadBufferBytes)
+                    {
+                        int toHead = Math.Min(read, MagicHeadBufferBytes - headLen);
+                        Buffer.BlockCopy(buffer, 0, headBuf, headLen, toHead);
+                        headLen += toHead;
+                    }
+
+                    if (!limitEvaluated && headLen >= 4)
+                    {
+                        maxAllowedBytes = hasZipExtension && IsZipMagic(headBuf.AsSpan(0, headLen))
+                            ? MaxZipFileBytes
+                            : MaxRegularFileBytes;
+                        limitEvaluated = true;
+                    }
+
+                    if (totalWritten + read > maxAllowedBytes)
+                    {
+                        throw new InvalidDataException(
+                            maxAllowedBytes == MaxZipFileBytes
+                                ? $"ZIP 文件超过 {MaxZipFileBytes / (1024 * 1024)} MiB 上限"
+                                : $"文件超过 {MaxRegularFileBytes / (1024 * 1024)} MiB 上限");
+                    }
+
+                    if (totalWritten + read >= nextDiskCheckAt)
+                    {
+                        long remainingExpected = expectedBytes > totalWritten
+                            ? expectedBytes - totalWritten
+                            : read;
+                        if (!TryCheckDiskSpace(canonicalRoot, remainingExpected, out _, out string spaceErr))
+                        {
+                            throw new IOException(spaceErr);
+                        }
+                        nextDiskCheckAt = totalWritten + read + DiskRecheckIntervalBytes;
+                    }
+
+                    fs.Write(buffer, 0, read);
+                    sha256.AppendData(buffer, 0, read);
+                    totalWritten += read;
+                }
+
+                fs.Flush(flushToDisk: true);
+            }
+
+            if (totalWritten <= 0)
+            {
+                TryDeleteFile(targetPath);
+                if (createdBatchDir) CleanupEmptyDir(batchDir);
+                error = "文件内容为空（0 字节）";
+                return false;
+            }
+
+            string sha256Hex = Convert.ToHexString(sha256.GetHashAndReset()).ToLowerInvariant();
+            string detectedMagic = DetectMagic(headBuf.AsSpan(0, headLen), safeName);
+            string mime = string.IsNullOrWhiteSpace(declaredMime) ? "application/octet-stream" : declaredMime.Trim();
+
+            stagedFile = new ImportBatchFilePayload
+            {
+                StagingPath = targetPath,
+                DisplayName = safeName,
+                DeclaredMime = mime,
+                DetectedMagic = detectedMagic,
+                SizeBytes = totalWritten,
+                Sha256 = sha256Hex,
+            };
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            TryDeleteFile(targetPath);
+            if (createdBatchDir) CleanupEmptyDir(batchDir);
+            error = ex.Message;
+            return false;
+        }
+    }
+
+    public static bool TrySanitizeFileName(string? rawName, out string safeName, out string error)
+    {
+        safeName = "";
+        error = "";
+        if (string.IsNullOrWhiteSpace(rawName))
+        {
+            error = "文件名不能为空";
+            return false;
+        }
+
+        for (int i = 0; i < rawName.Length; i++)
+        {
+            char c = rawName[i];
+            if (c < 0x20 || c == 0x7F)
+            {
+                error = "文件名包含非法控制字符";
+                return false;
+            }
+            if (c is '/' or '\\' or ':' or '<' or '>' or '"' or '|' or '?' or '*')
+            {
+                error = "文件名包含非法路径分隔符或保留字符";
+                return false;
+            }
+        }
+
+        if (rawName.Contains("..", StringComparison.Ordinal))
+        {
+            error = "文件名包含非法的路径遍历序列 (..)";
+            return false;
+        }
+
+        string candidate = rawName.Trim();
+        if (candidate.Length == 0 || candidate.Length > MaxFileNameLength)
+        {
+            error = $"文件名长度无效（允许 1..{MaxFileNameLength} 字符）";
+            return false;
+        }
+
+        if (candidate is "." or ".." || candidate.EndsWith('.'))
+        {
+            error = "文件名不能为 . / .. 或以点号结尾";
+            return false;
+        }
+
+        string baseOnly = Path.GetFileNameWithoutExtension(candidate);
+        if (WindowsReservedNames.Contains(baseOnly))
+        {
+            error = "文件名使用了系统保留设备名";
+            return false;
+        }
+
+        if (!string.Equals(Path.GetFileName(candidate), candidate, StringComparison.Ordinal))
+        {
+            error = "文件名未通过基名一致性校验";
+            return false;
+        }
+
+        safeName = candidate;
+        return true;
+    }
+
+    public static bool TryValidateBatchId(string? batchId, out string safeBatchId, out string error)
+    {
+        safeBatchId = "";
+        error = "";
+        if (string.IsNullOrWhiteSpace(batchId))
+        {
+            error = "batch_id 不能为空";
+            return false;
+        }
+
+        string trimmed = batchId.Trim();
+        if (trimmed.Length == 0 || trimmed.Length > 64)
+        {
+            error = "batch_id 长度必须在 1..64 之间";
+            return false;
+        }
+
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            char c = trimmed[i];
+            bool ok = (c >= 'a' && c <= 'z')
+                || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9')
+                || c == '-'
+                || c == '_';
+            if (!ok)
+            {
+                error = "batch_id 包含非法字符（仅允许 ASCII 字母、数字、-、_）";
+                return false;
+            }
+        }
+
+        safeBatchId = trimmed;
+        return true;
+    }
+
+    public static bool IsPathInsideDirectory(string candidatePath, string baseDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(candidatePath) || string.IsNullOrWhiteSpace(baseDirectory))
+        {
+            return false;
+        }
+
+        try
+        {
+            string baseFull = Path.GetFullPath(baseDirectory)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string candFull = Path.GetFullPath(candidatePath);
+            StringComparison cmp = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+
+            if (string.Equals(candFull.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), baseFull, cmp))
+            {
+                return false;
+            }
+
+            string baseWithSep = baseFull + Path.DirectorySeparatorChar;
+            return candFull.StartsWith(baseWithSep, cmp);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
+
+    public static bool TryCheckDiskSpace(
+        string directoryPath,
+        long expectedBytes,
+        out long availableBytes,
+        out string error)
+    {
+        availableBytes = 0;
+        error = "";
+        if (expectedBytes < 0)
+        {
+            expectedBytes = 0;
+        }
+
+        try
+        {
+            string fullPath = Path.GetFullPath(directoryPath);
+            string? driveTarget = OperatingSystem.IsWindows()
+                ? Path.GetPathRoot(fullPath)
+                : FindExistingAncestorDirectory(fullPath);
+            if (string.IsNullOrEmpty(driveTarget))
+            {
+                error = "无法解析目标磁盘卷";
+                return false;
+            }
+
+            var drive = new DriveInfo(driveTarget);
+            availableBytes = drive.AvailableFreeSpace;
+
+            double requiredDouble = Math.Ceiling(expectedBytes * DiskSpaceSafetyMultiplier);
+            if (requiredDouble >= long.MaxValue)
+            {
+                error = "请求大小超出磁盘可用空间上限";
+                return false;
+            }
+
+            long requiredBytes = Math.Max(MinimumDiskHeadroomBytes, (long)requiredDouble);
+            if (availableBytes < requiredBytes)
+            {
+                error = $"磁盘剩余空间不足（可用 {availableBytes / (1024.0 * 1024.0):F1} MiB，需要 >= {requiredBytes / (1024.0 * 1024.0):F1} MiB）";
+                return false;
+            }
+
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            error = $"无法检查磁盘剩余空间: {ex.Message}";
+            return false;
+        }
+    }
+
+    private static string? FindExistingAncestorDirectory(string path)
+    {
+        string? cur = path;
+        while (!string.IsNullOrEmpty(cur))
+        {
+            if (Directory.Exists(cur))
+            {
+                return cur;
+            }
+            cur = Path.GetDirectoryName(cur);
+        }
+        return null;
+    }
+
+    public static bool IsZipMagic(ReadOnlySpan<byte> headBytes)
+    {
+        if (headBytes.Length < 4)
+        {
+            return false;
+        }
+        if (headBytes[0] != 0x50 || headBytes[1] != 0x4B)
+        {
+            return false;
+        }
+        return (headBytes[2] == 0x03 && headBytes[3] == 0x04)
+            || (headBytes[2] == 0x05 && headBytes[3] == 0x06)
+            || (headBytes[2] == 0x07 && headBytes[3] == 0x08);
+    }
+
+    public static string DetectMagic(ReadOnlySpan<byte> headBytes, string? fileName = null)
+    {
+        if (headBytes.Length == 0)
+        {
+            return "unknown";
+        }
+
+        if (IsZipMagic(headBytes))
+        {
+            return "zip";
+        }
+
+        ReadOnlySpan<byte> trimmed = SkipBomAndWhitespace(headBytes);
+        if (trimmed.Length > 0 && (trimmed[0] == (byte)'{' || trimmed[0] == (byte)'['))
+        {
+            if (LooksLikeValidUtf8Text(trimmed))
+            {
+                return "json_text";
+            }
+        }
+
+        if (IsPureBase64OrWhitespace(headBytes))
+        {
+            if (trimmed.Length >= 2)
+            {
+                bool startsLikeLzJson = (trimmed[0] == (byte)'N' && trimmed[1] == (byte)'4')
+                    || (trimmed.Length >= 3 && trimmed[0] == (byte)'N' && trimmed[1] == (byte)'o' && trimmed[2] == (byte)'b');
+                bool hasRpgExt = !string.IsNullOrEmpty(fileName)
+                    && fileName.EndsWith(".rpgsave", StringComparison.OrdinalIgnoreCase);
+                if (startsLikeLzJson || (hasRpgExt && trimmed.Length >= 4))
+                {
+                    return "hbox_rpgsave";
+                }
+            }
+            return "unknown";
+        }
+
+        if (LooksLikeWolfSav(headBytes))
+        {
+            return "wolf_sav";
+        }
+
+        return "unknown";
+    }
+
+    private static bool LooksLikeWolfSav(ReadOnlySpan<byte> head)
+    {
+        // WOLF .sav obfuscates StartByte (0x19) at offset 0x14 using three MSVC LCG passes seeded by bytes 0, 3, and 9.
+        if (head.Length <= 0x14)
+        {
+            return false;
+        }
+
+        int dec20 = head[0x14];
+        ReadOnlySpan<byte> seeds = [head[0], head[3], head[9]];
+        for (int i = 0; i < seeds.Length; i++)
+        {
+            uint state = unchecked((uint)seeds[i] * 214013u + 2531011u);
+            uint randVal = (state >> 16) & 0x7FFFu;
+            dec20 ^= (int)((randVal >> 12) & 0xFFu);
+        }
+        return dec20 == 0x19;
+    }
+
+    private static bool IsPureBase64OrWhitespace(ReadOnlySpan<byte> span)
+    {
+        bool sawNonWs = false;
+        for (int i = 0; i < span.Length; i++)
+        {
+            byte b = span[i];
+            if (b is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')
+            {
+                continue;
+            }
+            bool isB64 = (b >= (byte)'0' && b <= (byte)'9')
+                || (b >= (byte)'A' && b <= (byte)'Z')
+                || (b >= (byte)'a' && b <= (byte)'z')
+                || b is (byte)'+' or (byte)'/' or (byte)'=' or (byte)'-' or (byte)'_';
+            if (!isB64)
+            {
+                return false;
+            }
+            sawNonWs = true;
+        }
+        return sawNonWs;
+    }
+
+    private static bool LooksLikeValidUtf8Text(ReadOnlySpan<byte> span)
+    {
+        for (int i = 0; i < span.Length; i++)
+        {
+            if (span[i] == 0)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static ReadOnlySpan<byte> SkipBomAndWhitespace(ReadOnlySpan<byte> span)
+    {
+        int i = 0;
+        if (span.Length >= 3 && span[0] == 0xEF && span[1] == 0xBB && span[2] == 0xBF)
+        {
+            i = 3;
+        }
+        while (i < span.Length && span[i] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')
+        {
+            i++;
+        }
+        return span[i..];
+    }
+
+    private PendingImportsIndex LoadValidIndex()
+    {
+        string stagingRoot = GetStagingRoot();
+        lock (QueueLock)
+        {
+            PendingImportsIndex raw = ReadIndexUnsafe(stagingRoot);
+            if (raw.Batches.Count == 0)
+            {
+                return raw;
+            }
+
+            var cleaned = new PendingImportsIndex { SchemaVersion = CurrentSchemaVersion };
+            bool changed = false;
+            foreach (ImportBatchPayload batch in raw.Batches)
+            {
+                if (ValidateExternalBatch(batch, stagingRoot, out ImportBatchPayload? validBatch, out _) && validBatch != null)
+                {
+                    cleaned.Batches.Add(validBatch);
+                }
+                else
+                {
+                    changed = true;
+                }
+            }
+
+            if (changed)
+            {
+                WriteIndexUnsafe(stagingRoot, cleaned);
+            }
+            return cleaned;
+        }
+    }
+
+    private bool ValidateExternalBatch(
+        ImportBatchPayload candidate,
+        string stagingRoot,
+        out ImportBatchPayload? validated,
+        out string error)
+    {
+        validated = null;
+        error = "";
+        if (candidate == null)
+        {
+            error = "批次对象为空";
+            return false;
+        }
+        if (!TryValidateBatchId(candidate.BatchId, out string safeBatchId, out error))
+        {
+            return false;
+        }
+        if (candidate.Files == null || candidate.Files.Count == 0 || candidate.Files.Count > MaxFilesPerBatch)
+        {
+            error = $"批次 {safeBatchId} 文件数越界（允许 1..{MaxFilesPerBatch}）";
+            return false;
+        }
+
+        List<string> allowedRoots = GetAllowedStagingRoots(stagingRoot, candidate.Source);
+        var cleanFiles = new List<ImportBatchFilePayload>(candidate.Files.Count);
+        foreach (ImportBatchFilePayload file in candidate.Files)
+        {
+            if (file == null || string.IsNullOrWhiteSpace(file.StagingPath))
+            {
+                error = "批次文件缺少 staging_path";
+                return false;
+            }
+
+            string rawName = string.IsNullOrWhiteSpace(file.DisplayName)
+                ? Path.GetFileName(file.StagingPath)
+                : file.DisplayName;
+            if (!TrySanitizeFileName(rawName, out string safeName, out error))
+            {
+                return false;
+            }
+
+            string canonicalFilePath;
+            try
+            {
+                canonicalFilePath = Path.GetFullPath(file.StagingPath);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                error = $"非法路径: {ex.Message}";
+                return false;
+            }
+
+            bool insideAllowed = false;
+            foreach (string root in allowedRoots)
+            {
+                if (IsPathInsideDirectory(canonicalFilePath, root))
+                {
+                    insideAllowed = true;
+                    break;
+                }
+            }
+            if (!insideAllowed)
+            {
+                error = "staging_path 越界，不在允许的 Staging 目录内";
+                return false;
+            }
+
+            if (!File.Exists(canonicalFilePath))
+            {
+                error = $"Staging 文件不存在: {safeName}";
+                return false;
+            }
+
+            var info = new FileInfo(canonicalFilePath);
+            if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                error = "拒绝链接文件进入 Staging 队列";
+                return false;
+            }
+            if (info.Length <= 0)
+            {
+                error = $"Staging 文件为空: {safeName}";
+                return false;
+            }
+
+            byte[] head = ReadHeadBytes(canonicalFilePath, MagicHeadBufferBytes);
+            bool hasZipExt = Path.GetExtension(safeName).Equals(".zip", StringComparison.OrdinalIgnoreCase);
+            long limit = hasZipExt && IsZipMagic(head) ? MaxZipFileBytes : MaxRegularFileBytes;
+            if (info.Length > limit)
+            {
+                error = $"Staging 文件 {safeName} 超出大小上限";
+                return false;
+            }
+
+            string magic = string.IsNullOrWhiteSpace(file.DetectedMagic) || file.DetectedMagic == "unknown"
+                ? DetectMagic(head, safeName)
+                : file.DetectedMagic;
+            string sha = string.IsNullOrWhiteSpace(file.Sha256)
+                ? ComputeFileSha256(canonicalFilePath)
+                : file.Sha256.ToLowerInvariant();
+
+            cleanFiles.Add(new ImportBatchFilePayload
+            {
+                StagingPath = canonicalFilePath,
+                DisplayName = safeName,
+                DeclaredMime = string.IsNullOrWhiteSpace(file.DeclaredMime) ? "application/octet-stream" : file.DeclaredMime.Trim(),
+                DetectedMagic = magic,
+                SizeBytes = info.Length,
+                Sha256 = sha,
+            });
+        }
+
+        validated = new ImportBatchPayload
+        {
+            SchemaVersion = candidate.SchemaVersion > 0 ? candidate.SchemaVersion : CurrentSchemaVersion,
+            BatchId = safeBatchId,
+            Source = string.IsNullOrWhiteSpace(candidate.Source) ? "external" : candidate.Source.Trim(),
+            TimestampUtcMs = candidate.TimestampUtcMs > 0
+                ? candidate.TimestampUtcMs
+                : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            Files = cleanFiles,
+            Warnings = candidate.Warnings != null ? new List<string>(candidate.Warnings) : new List<string>(),
+        };
+        return true;
+    }
+
+    private List<string> GetAllowedStagingRoots(string primaryStagingRoot, string? source)
+    {
+        var roots = new List<string> { Path.GetFullPath(primaryStagingRoot) };
+        string userDir = OS.GetUserDataDir();
+        if (!string.IsNullOrWhiteSpace(userDir))
+        {
+            string src = source ?? "";
+            if (OperatingSystem.IsIOS() || src.StartsWith("ios_", StringComparison.OrdinalIgnoreCase))
+            {
+                roots.Add(Path.GetFullPath(Path.Combine(userDir, "..", "Library", "Caches", "ImportStaging")));
+            }
+            if (OperatingSystem.IsAndroid() || src.StartsWith("android_", StringComparison.OrdinalIgnoreCase))
+            {
+                roots.Add(Path.GetFullPath(Path.Combine(userDir, "..", "cache", "import_staging")));
+            }
+        }
+        return roots;
+    }
+
+    private static List<ImportBatchPayload>? ParseBatchInputJson(string rawJson)
+    {
+        string trimmed = rawJson.Trim();
+        if (trimmed.Length == 0)
+        {
+            return null;
+        }
+        if (trimmed[0] == '[')
+        {
+            return JsonSerializer.Deserialize(trimmed, LwsmfJsonContext.Default.ListImportBatchPayload);
+        }
+
+        using JsonDocument doc = JsonDocument.Parse(trimmed);
+        if (doc.RootElement.ValueKind != JsonValueKind.Object)
+        {
+            throw new JsonException("JSON root must be an object or array.");
+        }
+
+        if (doc.RootElement.TryGetProperty("batches", out _))
+        {
+            PendingImportsIndex? idx = JsonSerializer.Deserialize(trimmed, LwsmfJsonContext.Default.PendingImportsIndex);
+            return idx?.Batches;
+        }
+
+        ImportBatchPayload? single = JsonSerializer.Deserialize(trimmed, LwsmfJsonContext.Default.ImportBatchPayload);
+        return single != null ? [single] : null;
+    }
+
+    private static PendingImportsIndex ReadIndexUnsafe(string stagingRoot)
+    {
+        string indexPath = Path.Combine(stagingRoot, IndexFileName);
+        if (!File.Exists(indexPath))
+        {
+            return new PendingImportsIndex { SchemaVersion = CurrentSchemaVersion };
+        }
+
+        try
+        {
+            string raw = File.ReadAllText(indexPath, AtomicFileIo.Utf8NoBom).Trim();
+            if (raw.Length == 0)
+            {
+                return new PendingImportsIndex { SchemaVersion = CurrentSchemaVersion };
+            }
+
+            if (raw[0] == '[')
+            {
+                List<ImportBatchPayload>? list = JsonSerializer.Deserialize(raw, LwsmfJsonContext.Default.ListImportBatchPayload);
+                return new PendingImportsIndex
+                {
+                    SchemaVersion = CurrentSchemaVersion,
+                    Batches = list ?? new List<ImportBatchPayload>(),
+                };
+            }
+
+            PendingImportsIndex? index = JsonSerializer.Deserialize(raw, LwsmfJsonContext.Default.PendingImportsIndex);
+            if (index != null)
+            {
+                index.Batches ??= new List<ImportBatchPayload>();
+                if (index.SchemaVersion <= 0) index.SchemaVersion = CurrentSchemaVersion;
+                return index;
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+        {
+        }
+
+        return new PendingImportsIndex { SchemaVersion = CurrentSchemaVersion };
+    }
+
+    private static void WriteIndexUnsafe(string stagingRoot, PendingImportsIndex index)
+    {
+        Directory.CreateDirectory(stagingRoot);
+        string indexPath = Path.Combine(stagingRoot, IndexFileName);
+        string json = JsonSerializer.Serialize(index, LwsmfJsonContext.SaveIndented.PendingImportsIndex);
+        AtomicFileIo.WriteText(indexPath, json);
+    }
+
+    private static void UpsertBatch(PendingImportsIndex index, ImportBatchPayload batch)
+    {
+        int existingIdx = index.Batches.FindIndex(b =>
+            string.Equals(b.BatchId, batch.BatchId, StringComparison.Ordinal));
+        if (existingIdx >= 0)
+        {
+            index.Batches[existingIdx] = batch;
+        }
+        else
+        {
+            index.Batches.Add(batch);
+        }
+    }
+
+    private static Godot.Collections.Dictionary BatchToGodotDictionary(ImportBatchPayload batch)
+    {
+        var filesArr = new Godot.Collections.Array();
+        foreach (ImportBatchFilePayload file in batch.Files)
+        {
+            filesArr.Add(new Godot.Collections.Dictionary
+            {
+                ["staging_path"] = file.StagingPath,
+                ["display_name"] = file.DisplayName,
+                ["declared_mime"] = file.DeclaredMime,
+                ["detected_magic"] = file.DetectedMagic,
+                ["size_bytes"] = file.SizeBytes,
+                ["sha256"] = file.Sha256,
+            });
+        }
+
+        var warnArr = new Godot.Collections.Array();
+        foreach (string w in batch.Warnings)
+        {
+            warnArr.Add(w);
+        }
+
+        return new Godot.Collections.Dictionary
+        {
+            ["schema_version"] = batch.SchemaVersion,
+            ["batch_id"] = batch.BatchId,
+            ["source"] = batch.Source,
+            ["timestamp_utc_ms"] = batch.TimestampUtcMs,
+            ["files"] = filesArr,
+            ["warnings"] = warnArr,
+        };
+    }
+
+    private static string ResolveUniqueTargetPath(string batchDir, string safeName)
+    {
+        string candidate = Path.GetFullPath(Path.Combine(batchDir, safeName));
+        if (!File.Exists(candidate))
+        {
+            return candidate;
+        }
+
+        string stem = Path.GetFileNameWithoutExtension(safeName);
+        string ext = Path.GetExtension(safeName);
+        for (int n = 1; n <= 999; n++)
+        {
+            string numbered = $"{stem}_{n}{ext}";
+            string next = Path.GetFullPath(Path.Combine(batchDir, numbered));
+            if (!File.Exists(next))
+            {
+                return next;
+            }
+        }
+        return Path.GetFullPath(Path.Combine(batchDir, $"{stem}_{Guid.NewGuid():N}{ext}"));
+    }
+
+    private static byte[] ReadHeadBytes(string path, int maxBytes)
+    {
+        using var fs = new FileStream(path, FileMode.Open, System.IO.FileAccess.Read, FileShare.Read);
+        int toRead = (int)Math.Min(maxBytes, fs.Length);
+        byte[] buf = new byte[toRead];
+        int offset = 0;
+        while (offset < toRead)
+        {
+            int r = fs.Read(buf, offset, toRead - offset);
+            if (r <= 0) break;
+            offset += r;
+        }
+        return offset == toRead ? buf : buf.AsSpan(0, offset).ToArray();
+    }
+
+    private static string ComputeFileSha256(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, System.IO.FileAccess.Read, FileShare.Read);
+        byte[] hash = SHA256.HashData(fs);
+        return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static void TryDeleteDirectory(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path)) Directory.Delete(path, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static void CleanupEmptyDir(string dirPath)
+    {
+        try
+        {
+            if (!Directory.Exists(dirPath)) return;
+            using var enumerator = Directory.EnumerateFileSystemEntries(dirPath).GetEnumerator();
+            if (!enumerator.MoveNext())
+            {
+                Directory.Delete(dirPath, recursive: false);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+}

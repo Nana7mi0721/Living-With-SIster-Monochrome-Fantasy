@@ -14,6 +14,8 @@ const _WolfConst := preload("res://presentation_gd/WolfConst.gd")
 const _PlayOverlays := preload("res://presentation_gd/PlayOverlays.gd")
 const _DisplayAndHotkeyPrefs := preload("res://presentation_gd/DisplayAndHotkeyPrefs.gd")
 const _WindowIconsScript := preload("res://presentation/WindowIcons.cs")
+const _ImportStagingQueue := preload("res://presentation/ImportStagingQueue.cs")
+const _IosFilePickerBridge := preload("res://presentation/IosFilePickerBridge.cs")
 
 const SCALE_MODES: Array[String] = ["Integer", "Fit-Nearest", "Fit-Linear"]
 # Action/skill picture slots polled for execution in Map1005 Ev8 battle click logic.
@@ -175,6 +177,13 @@ var _save_arrow_hover_slot := 0
 var _ios_override: int = -1
 var _last_restart_ok := false
 var _pending_post_import_refresh := false
+var _import_staging_queue: Object = null
+var _ios_import_bridge: Object = null
+var _android_importer_override: Object = null
+var _android_importer_signal_connected := false
+var _pending_import_batches: Array[Dictionary] = []
+var _active_import_batch_id := ""
+var _orphan_cleanup_task_id: int = -1
 var _use_packed_vm_bridge := false
 var _use_o1_sys_ui := false
 var _stage_has_defer_render := false
@@ -425,6 +434,7 @@ func _start_game(staged: bool = false) -> void:
 	phase = session.Phase
 	if _boot_splash != null:
 		_boot_splash.call("set_progress", 1.0)
+	call_deferred("_on_startup_import_init")
 
 
 func _build_overlays() -> void:
@@ -441,6 +451,7 @@ func _build_overlays() -> void:
 	overlays.quit_cancelled.connect(func() -> void: _arm_modal_release_guard())
 	overlays.save_transfer_closed.connect(_on_save_transfer_closed)
 	overlays.save_transfer_imported.connect(_on_save_transfer_imported)
+	overlays.import_batch_acknowledged.connect(ack_import_batch)
 	overlays.save_page_return_title_requested.connect(request_return_to_title)
 	overlays.save_page_transfer_requested.connect(open_save_transfer)
 	overlays.drawer_action_requested.connect(_on_drawer_action)
@@ -467,6 +478,9 @@ func _on_mobile_data_bootstrap_completed(ok: bool) -> void:
 
 
 func _exit_tree() -> void:
+	if _orphan_cleanup_task_id >= 0:
+		WorkerThreadPool.wait_for_task_completion(_orphan_cleanup_task_id)
+		_orphan_cleanup_task_id = -1
 	if _window_icons != null and _window_icons.has_method("Release"):
 		_window_icons.call("Release")
 	if not _is_headless():
@@ -492,7 +506,7 @@ func _can_use_low_processor_mode(allow_headless: bool = false) -> bool:
 		return false
 	if audio != null and audio.has_active_fades_or_pending_se():
 		return false
-	if overlays != null and (overlays.is_ios_picker_active() or overlays.is_toast_active()):
+	if overlays != null and (overlays.is_ios_picker_active() or overlays.is_lan_upload_active() or overlays.is_toast_active()):
 		return false
 	if message != null and message.is_open() and not message.finished:
 		return false
@@ -507,6 +521,7 @@ func _process(delta: float) -> void:
 	if overlays != null:
 		overlays.tick_toast()
 		overlays.poll_ios_file_picker()
+		overlays.poll_lan_upload_server()
 	if message != null:
 		message.paused = _app_paused or _modal_window_open()
 	if _app_paused:
@@ -547,6 +562,8 @@ func _process(delta: float) -> void:
 	if _boot_splash != null and frames >= 1 and bool(_boot_splash.call("is_reveal_complete")):
 		_dismiss_boot_splash(0.25)
 	_sync_mobile_and_overlay_state(delta)
+	if not _pending_import_batches.is_empty():
+		_try_present_pending_import_batch()
 	if overlays != null:
 		if overlays.stats_open():
 			overlays.refresh_stats(vm)
@@ -1400,6 +1417,8 @@ func _notification(what: int) -> void:
 		_window_focused = false
 		_save_display_settings()
 		_clear_held_input()
+		if overlays != null:
+			overlays.on_app_paused()
 		if audio != null:
 			audio.pause_for_background()
 			audio.trim_for_memory_pressure()
@@ -1444,6 +1463,8 @@ func _notification(what: int) -> void:
 		if _pending_bootstrap_reload:
 			_pending_bootstrap_reload = false
 			get_tree().call_deferred("reload_current_scene")
+			return
+		poll_pending_import_batches()
 		return
 	if what == NOTIFICATION_WM_SIZE_CHANGED:
 		if not _is_headless() and DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_MINIMIZED:
@@ -1464,6 +1485,8 @@ func _notification(what: int) -> void:
 		if _pending_bootstrap_reload:
 			_pending_bootstrap_reload = false
 			get_tree().call_deferred("reload_current_scene")
+			return
+		poll_pending_import_batches()
 		return
 	if what != NOTIFICATION_APPLICATION_FOCUS_OUT and what != NOTIFICATION_WM_WINDOW_FOCUS_OUT:
 		return
@@ -2221,6 +2244,8 @@ func restart_after_fault() -> bool:
 	phase = "title"
 	_arm_modal_release_guard()
 	status("fault recovery: returned to title")
+	if not _pending_import_batches.is_empty():
+		_try_present_pending_import_batch()
 	return true
 
 
@@ -2255,6 +2280,8 @@ func recover_to_last_save() -> bool:
 	phase = session.Phase
 	_arm_modal_release_guard()
 	status("fault recovery: loaded last save")
+	if not _pending_import_batches.is_empty():
+		_try_present_pending_import_batch()
 	return true
 
 
@@ -2416,17 +2443,163 @@ func _on_save_transfer_imported(_count: int) -> void:
 
 func _on_save_transfer_closed() -> void:
 	_arm_modal_release_guard()
-	if not _pending_post_import_refresh:
+	_active_import_batch_id = ""
+	if _pending_post_import_refresh:
+		_pending_post_import_refresh = false
+		if session != null:
+			session.InvalidateSaveCache()
+			if _save_load_ui_active():
+				var cur_slot := maxi(1, int(session.GetCommonEventSelf(131, 12)))
+				session.RefreshSaveUiForSlot(cur_slot)
+			elif phase == "title":
+				restart_title()
+	if not _pending_import_batches.is_empty() or _has_external_import_sources():
+		call_deferred("poll_pending_import_batches")
+
+
+func _on_startup_import_init() -> void:
+	_connect_android_importer_signal()
+	_run_startup_orphan_cleanup()
+	poll_pending_import_batches()
+
+
+func _ensure_import_staging_queue() -> Object:
+	if _import_staging_queue == null and _ImportStagingQueue != null:
+		_import_staging_queue = _ImportStagingQueue.new()
+	return _import_staging_queue
+
+
+func _ensure_ios_import_bridge() -> Object:
+	if _ios_import_bridge != null:
+		return _ios_import_bridge
+	if overlays != null and overlays._ios_picker != null:
+		return overlays._ios_picker
+	if not is_ios_platform() or _IosFilePickerBridge == null:
+		return null
+	_ios_import_bridge = _IosFilePickerBridge.new()
+	return _ios_import_bridge
+
+
+func _get_android_importer() -> Object:
+	if _android_importer_override != null:
+		return _android_importer_override
+	if Engine.has_singleton("LwsmfAndroidImporter"):
+		return Engine.get_singleton("LwsmfAndroidImporter")
+	return null
+
+
+func _has_external_import_sources() -> bool:
+	return _ensure_ios_import_bridge() != null or _get_android_importer() != null
+
+
+func _connect_android_importer_signal() -> void:
+	if _android_importer_signal_connected:
 		return
+	var imp := _get_android_importer()
+	if imp != null and imp.has_signal("import_batch_ready"):
+		imp.connect("import_batch_ready", Callable(self, "_on_android_import_batch_ready"))
+		_android_importer_signal_connected = true
+
+
+func _on_android_import_batch_ready(_batch_id: String) -> void:
+	poll_pending_import_batches()
+
+
+func _run_startup_orphan_cleanup() -> void:
+	var q := _ensure_import_staging_queue()
+	if q == null or not q.has_method("CleanupOrphanStagingDirs"):
+		return
+	var staging_root := str(q.call("GetStagingRoot")) if q.has_method("GetStagingRoot") else ""
+	if _is_headless():
+		q.call("CleanupOrphanStagingDirs", 24)
+		return
+	_orphan_cleanup_task_id = WorkerThreadPool.add_task(func() -> void:
+		var bg_q: Object = _ImportStagingQueue.new()
+		if not staging_root.is_empty() and bg_q.has_method("SetStagingRoot"):
+			bg_q.call("SetStagingRoot", staging_root)
+		bg_q.call("CleanupOrphanStagingDirs", 24)
+	)
+
+
+func poll_pending_import_batches() -> Array[Dictionary]:
+	var queue := _ensure_import_staging_queue()
+	if queue == null:
+		return []
+
+	var ios_bridge := _ensure_ios_import_bridge()
+	if ios_bridge != null and ios_bridge.has_method("PollPendingBatchJson"):
+		var ios_json := str(ios_bridge.call("PollPendingBatchJson"))
+		if not ios_json.is_empty() and queue.has_method("IngestExternalBatchJson"):
+			queue.call("IngestExternalBatchJson", ios_json)
+
+	_connect_android_importer_signal()
+	var android_imp := _get_android_importer()
+	if android_imp != null and android_imp.has_method("poll_pending_batches"):
+		var android_json := str(android_imp.call("poll_pending_batches"))
+		if not android_json.is_empty() and android_json != "[]" and queue.has_method("IngestExternalBatchJson"):
+			queue.call("IngestExternalBatchJson", android_json)
+
+	var next_batches: Array[Dictionary] = []
+	if queue.has_method("PollPendingBatches"):
+		var raw_var: Variant = queue.call("PollPendingBatches")
+		if raw_var is Array:
+			for item in raw_var:
+				if item is Dictionary:
+					next_batches.append(item)
+	_pending_import_batches = next_batches
+	_try_present_pending_import_batch()
+	return _pending_import_batches
+
+
+func _can_present_pending_import_batch() -> bool:
+	if faulted or session == null or overlays == null:
+		return false
+	if phase in ["boot", "bootstrap", "setup", "failed", "faulted"]:
+		return false
+	if _app_paused or _is_boot_splash_blocking():
+		return false
+	if _transition_frames > 0 or _transition_freeze_active:
+		return false
+	if overlays.is_modal_open() or overlays.fault_modal_visible():
+		return false
+	if not _active_import_batch_id.is_empty():
+		return false
+	return true
+
+
+func _try_present_pending_import_batch() -> void:
+	if _pending_import_batches.is_empty() or not _can_present_pending_import_batch():
+		return
+	var next_batch: Dictionary = _pending_import_batches[0]
+	var batch_id := str(next_batch.get("batch_id", "")).strip_edges()
+	_active_import_batch_id = batch_id
 	_pending_post_import_refresh = false
-	if session == null:
-		return
-	session.InvalidateSaveCache()
-	if _save_load_ui_active():
-		var cur_slot := maxi(1, int(session.GetCommonEventSelf(131, 12)))
-		session.RefreshSaveUiForSlot(cur_slot)
-	elif phase == "title":
-		restart_title()
+	overlays.open_save_transfer_for_batch(next_batch, session.SaveDirectory, session)
+
+
+func ack_import_batch(batch_id: String) -> bool:
+	var clean_id := batch_id.strip_edges()
+	if clean_id.is_empty():
+		return false
+	if _active_import_batch_id == clean_id:
+		_active_import_batch_id = ""
+	var remaining: Array[Dictionary] = []
+	for item in _pending_import_batches:
+		if str(item.get("batch_id", "")) != clean_id:
+			remaining.append(item)
+	_pending_import_batches = remaining
+
+	var ok := true
+	var queue := _ensure_import_staging_queue()
+	if queue != null and queue.has_method("AckImportBatch"):
+		ok = bool(queue.call("AckImportBatch", clean_id)) and ok
+	var ios_bridge := _ensure_ios_import_bridge()
+	if ios_bridge != null and ios_bridge.has_method("AckPendingBatch"):
+		ios_bridge.call("AckPendingBatch", clean_id)
+	var android_imp := _get_android_importer()
+	if android_imp != null and android_imp.has_method("ack_batch"):
+		android_imp.call("ack_batch", clean_id)
+	return ok
 
 
 func _trigger_quick_save() -> void:

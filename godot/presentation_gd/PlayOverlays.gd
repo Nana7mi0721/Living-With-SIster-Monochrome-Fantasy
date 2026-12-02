@@ -19,12 +19,15 @@ signal quit_confirmed
 signal quit_cancelled
 signal save_transfer_closed
 signal save_transfer_imported(count: int)
+signal import_batch_acknowledged(batch_id: String)
 signal save_page_return_title_requested
 signal save_page_transfer_requested
 signal drawer_action_requested(action: String)
 
 const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive.gd")
+const _QrCodeGenerator := preload("res://presentation_gd/QrCodeGenerator.gd")
 const _IosFilePickerBridge := preload("res://presentation/IosFilePickerBridge.cs")
+const _LanSaveUploadServer := preload("res://presentation/LanSaveUploadServer.cs")
 
 const BACKLOG_LIMIT := 200
 const BACKLOG_LINE_STEP := 24
@@ -80,8 +83,18 @@ var _transfer_status: Label
 var _transfer_list: Label
 var _transfer_import_btn: Button
 var _transfer_export_btn: Button
+var _transfer_lan_qr_btn: Button
 var _transfer_close_btn: Button
 var _transfer_main_view: VBoxContainer
+var _transfer_lan_qr_view: VBoxContainer
+var _lan_qr_texture_rect: TextureRect
+var _lan_guide_label: Label
+var _lan_url_label: Label
+var _lan_nic_label: Label
+var _lan_copy_btn: Button
+var _lan_switch_nic_btn: Button
+var _lan_retry_btn: Button
+var _lan_back_btn: Button
 var _transfer_batch_view: VBoxContainer
 var _transfer_batch_info: Label
 var _transfer_batch_warn: Label
@@ -118,11 +131,23 @@ var _pending_import_path := ""
 var _pending_import_is_temp := false
 var _pending_orig_leaf := ""
 var _pending_import_info: Dictionary = {}
+var _pending_import_batch_id := ""
+var _pending_import_source := ""
+var _pending_multi_items: Array[Dictionary] = []
 var _file_dialog: FileDialog
 var _file_dialog_mode := ""
 var _ios_picker: Object = null
 var _ios_picker_mode := ""
+var _ios_picker_last_error := ""
 var _ios_export_temp_dir := ""
+var _ios_feature_override: int = -1
+var _android_feature_override: int = -1
+var _android_importer_override: Object = null
+var _lan_server: Object = null
+var _lan_server_active := false
+var _lan_urls: PackedStringArray = PackedStringArray()
+var _lan_url_index := 0
+var _lan_staging_root_override := ""
 
 var _drawer_root: Control
 var _drawer_panel: PanelContainer
@@ -489,6 +514,7 @@ func close_non_fault_modals() -> void:
 		_quit_confirm_root.visible = false
 	_transfer_open = false
 	_transfer_view = "main"
+	stop_lan_upload_server()
 	if not _ios_picker_mode.is_empty():
 		_ios_picker_mode = "abandoned"
 	else:
@@ -1557,26 +1583,32 @@ func _build_save_transfer() -> void:
 	var list_pack := _make_info_card()
 	var list_card: PanelContainer = list_pack["card"]
 	list_card.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	list_card.custom_minimum_size = Vector2(0, 180)
+	list_card.custom_minimum_size = Vector2(0, 160)
 	_transfer_list = list_pack["label"]
 	_transfer_main_view.add_child(list_card)
 
 	var main_actions := HBoxContainer.new()
-	main_actions.add_theme_constant_override("separation", 24)
+	main_actions.add_theme_constant_override("separation", 16)
 	main_actions.alignment = BoxContainer.ALIGNMENT_CENTER
 	_transfer_main_view.add_child(main_actions)
 
 	_transfer_import_btn = Button.new()
 	_transfer_import_btn.text = "导入存档"
-	_style_modal_button(_transfer_import_btn, boxes, Vector2(228, 48), 18)
+	_style_modal_button(_transfer_import_btn, boxes, Vector2(180, 46), 17)
 	_transfer_import_btn.pressed.connect(_on_transfer_import_pressed)
 	main_actions.add_child(_transfer_import_btn)
 
 	_transfer_export_btn = Button.new()
 	_transfer_export_btn.text = "导出存档"
-	_style_modal_button(_transfer_export_btn, boxes, Vector2(228, 48), 18)
+	_style_modal_button(_transfer_export_btn, boxes, Vector2(180, 46), 17)
 	_transfer_export_btn.pressed.connect(_open_export_step1)
 	main_actions.add_child(_transfer_export_btn)
+
+	_transfer_lan_qr_btn = Button.new()
+	_transfer_lan_qr_btn.text = "局域网扫码传档"
+	_style_modal_button(_transfer_lan_qr_btn, boxes, Vector2(204, 46), 17)
+	_transfer_lan_qr_btn.pressed.connect(open_lan_qr_transfer)
+	main_actions.add_child(_transfer_lan_qr_btn)
 
 	var main_footer := HBoxContainer.new()
 	main_footer.alignment = BoxContainer.ALIGNMENT_CENTER
@@ -1588,6 +1620,97 @@ func _build_save_transfer() -> void:
 	_style_modal_button(close_btn, boxes, Vector2(168, 40), 16)
 	close_btn.pressed.connect(close_save_transfer)
 	main_footer.add_child(close_btn)
+
+	# --- View 1b: LAN QR upload ---
+	_transfer_lan_qr_view = VBoxContainer.new()
+	_transfer_lan_qr_view.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_transfer_lan_qr_view.add_theme_constant_override("separation", 10)
+	_transfer_lan_qr_view.visible = false
+	col.add_child(_transfer_lan_qr_view)
+
+	var lan_row := HBoxContainer.new()
+	lan_row.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	lan_row.add_theme_constant_override("separation", 18)
+	lan_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	_transfer_lan_qr_view.add_child(lan_row)
+
+	var qr_frame := PanelContainer.new()
+	qr_frame.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	qr_frame.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	var qr_style := _make_modal_style(Color(1.0, 1.0, 1.0, 1.0), Color(0.85, 0.88, 0.94, 0.95))
+	qr_style.set_content_margin_all(6)
+	qr_frame.add_theme_stylebox_override("panel", qr_style)
+	lan_row.add_child(qr_frame)
+
+	_lan_qr_texture_rect = TextureRect.new()
+	_lan_qr_texture_rect.custom_minimum_size = Vector2(216, 216)
+	_lan_qr_texture_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_lan_qr_texture_rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	_lan_qr_texture_rect.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+	qr_frame.add_child(_lan_qr_texture_rect)
+
+	var lan_info_col := VBoxContainer.new()
+	lan_info_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	lan_info_col.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	lan_info_col.alignment = BoxContainer.ALIGNMENT_CENTER
+	lan_info_col.add_theme_constant_override("separation", 10)
+	lan_row.add_child(lan_info_col)
+
+	_lan_guide_label = Label.new()
+	_lan_guide_label.text = "用电脑或另一台手机浏览器扫码上传（保持当前页面前台常驻）"
+	_lan_guide_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_lan_guide_label.add_theme_font_override("font", UiSkin.bold_font())
+	_lan_guide_label.add_theme_font_size_override("font_size", 16)
+	_lan_guide_label.add_theme_color_override("font_color", Color(0.95, 0.97, 1.0, 1.0))
+	lan_info_col.add_child(_lan_guide_label)
+
+	_lan_url_label = Label.new()
+	_lan_url_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_lan_url_label.add_theme_font_override("font", UiSkin.bold_font())
+	_lan_url_label.add_theme_font_size_override("font_size", 18)
+	_lan_url_label.add_theme_color_override("font_color", Color(0.55, 0.90, 1.0, 1.0))
+	lan_info_col.add_child(_lan_url_label)
+
+	_lan_nic_label = Label.new()
+	_lan_nic_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_lan_nic_label.add_theme_font_override("font", UiSkin.font())
+	_lan_nic_label.add_theme_font_size_override("font_size", 13)
+	_lan_nic_label.add_theme_color_override("font_color", Color(0.76, 0.80, 0.88, 1.0))
+	lan_info_col.add_child(_lan_nic_label)
+
+	var lan_btns := HBoxContainer.new()
+	lan_btns.add_theme_constant_override("separation", 12)
+	lan_info_col.add_child(lan_btns)
+
+	_lan_copy_btn = Button.new()
+	_lan_copy_btn.text = "一键复制地址"
+	_style_modal_button(_lan_copy_btn, boxes, Vector2(148, 40), 15)
+	_lan_copy_btn.pressed.connect(_copy_lan_url)
+	lan_btns.add_child(_lan_copy_btn)
+
+	_lan_switch_nic_btn = Button.new()
+	_lan_switch_nic_btn.text = "切换网卡"
+	_style_modal_button(_lan_switch_nic_btn, boxes, Vector2(124, 40), 15)
+	_lan_switch_nic_btn.visible = false
+	_lan_switch_nic_btn.pressed.connect(_cycle_lan_url)
+	lan_btns.add_child(_lan_switch_nic_btn)
+
+	_lan_retry_btn = Button.new()
+	_lan_retry_btn.text = "重新开启"
+	_style_modal_button(_lan_retry_btn, boxes, Vector2(124, 40), 15)
+	_lan_retry_btn.visible = false
+	_lan_retry_btn.pressed.connect(_start_lan_qr_session)
+	lan_btns.add_child(_lan_retry_btn)
+
+	var lan_footer := HBoxContainer.new()
+	lan_footer.alignment = BoxContainer.ALIGNMENT_CENTER
+	_transfer_lan_qr_view.add_child(lan_footer)
+
+	_lan_back_btn = Button.new()
+	_lan_back_btn.text = "关闭扫码并返回"
+	_style_modal_button(_lan_back_btn, boxes, Vector2(180, 40), 16)
+	_lan_back_btn.pressed.connect(close_lan_qr_view)
+	lan_footer.add_child(_lan_back_btn)
 
 	# --- View 2: Batch / System overwrite confirm ---
 	_transfer_batch_view = VBoxContainer.new()
@@ -1823,9 +1946,13 @@ func save_transfer_view() -> String:
 
 
 func _set_transfer_view(view_name: String) -> void:
+	if _transfer_view == "lan_qr" and view_name != "lan_qr" and _lan_server_active:
+		stop_lan_upload_server()
 	_transfer_view = view_name
 	if _transfer_main_view != null:
 		_transfer_main_view.visible = view_name == "main"
+	if _transfer_lan_qr_view != null:
+		_transfer_lan_qr_view.visible = view_name == "lan_qr"
 	if _transfer_batch_view != null:
 		_transfer_batch_view.visible = view_name == "import_batch_confirm"
 	if _transfer_slot_pick_view != null:
@@ -1836,6 +1963,8 @@ func _set_transfer_view(view_name: String) -> void:
 		_transfer_export_step2_view.visible = view_name == "export_step2"
 	if _transfer_title != null:
 		match view_name:
+			"lan_qr":
+				_transfer_title.text = "局域网扫码传档"
 			"import_batch_confirm":
 				var is_sys := str(_pending_import_info.get("mode", "")) == "system_only"
 				_transfer_title.text = "系统档覆盖确认" if is_sys else "批量覆盖确认"
@@ -1853,6 +1982,7 @@ func open_save_transfer(save_dir: String, session_ctrl: Object = null) -> void:
 	_build_save_transfer()
 	_transfer_save_dir = save_dir
 	_transfer_session = session_ctrl
+	stop_lan_upload_server()
 	_clear_pending_import()
 	_refresh_transfer_listing()
 	_set_transfer_view("main")
@@ -1863,10 +1993,24 @@ func open_save_transfer(save_dir: String, session_ctrl: Object = null) -> void:
 	_transfer_open = true
 
 
+func open_save_transfer_for_batch(batch: Dictionary, save_dir: String, session_ctrl: Object = null) -> void:
+	_build_save_transfer()
+	_transfer_save_dir = save_dir
+	_transfer_session = session_ctrl
+	stop_lan_upload_server()
+	_clear_pending_import()
+	_refresh_transfer_listing()
+	if _transfer_root != null:
+		_transfer_root.visible = true
+	_transfer_open = true
+	present_import_batch(batch)
+
+
 func close_save_transfer() -> void:
 	if not _transfer_open:
 		return
 	_transfer_open = false
+	stop_lan_upload_server()
 	if not _ios_picker_mode.is_empty():
 		_ios_picker_mode = "abandoned"
 	else:
@@ -1879,9 +2023,187 @@ func close_save_transfer() -> void:
 
 
 func _exit_tree() -> void:
+	stop_lan_upload_server()
 	_ios_picker_mode = ""
 	_cleanup_ios_export_temp()
 	_clear_pending_import()
+
+
+func on_app_paused() -> void:
+	if _lan_server_active:
+		stop_lan_upload_server("应用已切入后台，局域网扫码传档服务已停止，请重新开启。")
+
+
+func is_lan_upload_active() -> bool:
+	return _lan_server_active
+
+
+func open_lan_qr_transfer() -> void:
+	_build_save_transfer()
+	if _reject_if_ios_picker_busy():
+		return
+	_clear_pending_import()
+	_set_transfer_view("lan_qr")
+	if _transfer_root != null:
+		_transfer_root.visible = true
+	_transfer_open = true
+	_start_lan_qr_session()
+
+
+func close_lan_qr_view() -> void:
+	stop_lan_upload_server()
+	_set_transfer_view("main")
+	if _transfer_status != null:
+		_transfer_status.text = "已关闭局域网扫码传档。"
+
+
+func _ensure_lan_server() -> Object:
+	if _lan_server == null and _LanSaveUploadServer != null:
+		_lan_server = _LanSaveUploadServer.new()
+	if _lan_server != null and not _lan_staging_root_override.is_empty() and _lan_server.has_method("SetStagingRoot"):
+		_lan_server.call("SetStagingRoot", _lan_staging_root_override)
+	return _lan_server
+
+
+func _start_lan_qr_session() -> void:
+	var srv := _ensure_lan_server()
+	if srv == null or not srv.has_method("StartServer"):
+		_lan_server_active = false
+		_sync_lan_qr_no_ip("无法初始化局域网上传服务。")
+		return
+	var res_var: Variant = srv.call("StartServer")
+	var res: Dictionary = res_var if res_var is Dictionary else {}
+	var ok := bool(res.get("ok", false))
+	var has_lan := bool(res.get("has_lan_ip", false))
+	var err := str(res.get("error", ""))
+	var urls := PackedStringArray()
+	var raw_urls: Variant = res.get("all_urls", [])
+	if raw_urls is Array:
+		for item in raw_urls:
+			var s := str(item).strip_edges()
+			if not s.is_empty() and not urls.has(s):
+				urls.append(s)
+	var primary := str(res.get("url", "")).strip_edges()
+	if not primary.is_empty() and not urls.has(primary):
+		urls.insert(0, primary)
+
+	_lan_urls = urls
+	_lan_url_index = 0
+	if not ok:
+		_lan_server_active = false
+		_sync_lan_qr_no_ip("无法启动局域网传档服务：%s" % (err if not err.is_empty() else "端口绑定失败"))
+		return
+	_lan_server_active = true
+	if not has_lan or _lan_urls.is_empty():
+		_sync_lan_qr_no_ip("未检测到可用的局域网 IP（请确认设备已连接同一 Wi-Fi 后点击「重新开启」）。")
+		return
+	if _lan_retry_btn != null:
+		_lan_retry_btn.visible = false
+	_apply_selected_lan_url()
+	if _transfer_status != null:
+		_transfer_status.text = "服务已启动：请用电脑或另一台手机浏览器扫码或访问上方地址上传存档。"
+
+
+func _sync_lan_qr_no_ip(message: String) -> void:
+	if _lan_qr_texture_rect != null:
+		_lan_qr_texture_rect.texture = null
+	if _lan_url_label != null:
+		_lan_url_label.text = message
+	if _lan_nic_label != null:
+		_lan_nic_label.text = "支持 .sav / .rpgsave / .json / .zip（单次最多 20 个文件）"
+	if _lan_copy_btn != null:
+		_lan_copy_btn.disabled = true
+	if _lan_switch_nic_btn != null:
+		_lan_switch_nic_btn.visible = false
+	if _lan_retry_btn != null:
+		_lan_retry_btn.visible = true
+	if _transfer_status != null:
+		_transfer_status.text = message
+
+
+func _apply_selected_lan_url() -> void:
+	if _lan_urls.is_empty():
+		_sync_lan_qr_no_ip("未检测到可用的局域网 IP。")
+		return
+	_lan_url_index = clampi(_lan_url_index, 0, _lan_urls.size() - 1)
+	var cur_url := _lan_urls[_lan_url_index]
+	if _lan_qr_texture_rect != null:
+		_lan_qr_texture_rect.texture = _QrCodeGenerator.create_texture(cur_url, 6, 4)
+	if _lan_url_label != null:
+		_lan_url_label.text = cur_url
+	if _lan_nic_label != null:
+		if _lan_urls.size() > 1:
+			_lan_nic_label.text = "检测到 %d 个局域网地址（当前 %d/%d），若扫码无法访问请点击「切换网卡」" % [_lan_urls.size(), _lan_url_index + 1, _lan_urls.size()]
+		else:
+			_lan_nic_label.text = "支持 .sav / .rpgsave / .json / .zip（5 分钟无操作自动关闭）"
+	if _lan_copy_btn != null:
+		_lan_copy_btn.disabled = false
+	if _lan_switch_nic_btn != null:
+		_lan_switch_nic_btn.visible = _lan_urls.size() > 1
+
+
+func _cycle_lan_url() -> void:
+	if _lan_urls.size() <= 1:
+		return
+	_lan_url_index = (_lan_url_index + 1) % _lan_urls.size()
+	_apply_selected_lan_url()
+
+
+func _copy_lan_url() -> void:
+	if _lan_urls.is_empty():
+		return
+	var cur_url := _lan_urls[clampi(_lan_url_index, 0, _lan_urls.size() - 1)]
+	if DisplayServer.get_name() != "headless":
+		DisplayServer.clipboard_set(cur_url)
+	if _transfer_status != null:
+		_transfer_status.text = "已复制上传地址：%s" % cur_url
+	show_toast("已复制局域网地址")
+
+
+func stop_lan_upload_server(reason_status: String = "") -> void:
+	if _lan_server != null and _lan_server_active and _lan_server.has_method("StopServer"):
+		_lan_server.call("StopServer")
+	_lan_server_active = false
+	_lan_urls = PackedStringArray()
+	_lan_url_index = 0
+	if _lan_qr_texture_rect != null:
+		_lan_qr_texture_rect.texture = null
+	if _lan_copy_btn != null:
+		_lan_copy_btn.disabled = true
+	if _lan_switch_nic_btn != null:
+		_lan_switch_nic_btn.visible = false
+	if _lan_retry_btn != null:
+		_lan_retry_btn.visible = (_transfer_view == "lan_qr")
+	if not reason_status.is_empty():
+		if _lan_url_label != null and _transfer_view == "lan_qr":
+			_lan_url_label.text = "服务已停止"
+		if _transfer_status != null:
+			_transfer_status.text = reason_status
+
+
+func poll_lan_upload_server() -> void:
+	if not _lan_server_active or _lan_server == null:
+		return
+	var batch_json := str(_lan_server.call("PollLatestBatchJson")) if _lan_server.has_method("PollLatestBatchJson") else ""
+	if not batch_json.is_empty():
+		stop_lan_upload_server()
+		var parsed: Variant = JSON.parse_string(batch_json)
+		if parsed is Dictionary:
+			present_import_batch(parsed)
+		else:
+			_set_transfer_view("main")
+			if _transfer_status != null:
+				_transfer_status.text = "收到局域网上传数据，但批次格式无效。"
+		return
+	if _lan_server.has_method("PollServerStatus"):
+		var st_var: Variant = _lan_server.call("PollServerStatus")
+		if st_var is Dictionary:
+			var st: Dictionary = st_var
+			if bool(st.get("timed_out", false)):
+				stop_lan_upload_server("局域网扫码传档已超时关闭（5 分钟无操作），请点击「重新开启」继续。")
+			elif not bool(st.get("running", false)):
+				var err := str(st.get("last_error", ""))
+				stop_lan_upload_server("局域网扫码传档服务已停止" + (("：" + err) if not err.is_empty() else "。"))
 
 
 func _refresh_transfer_listing() -> void:
@@ -1973,14 +2295,50 @@ func _reject_if_ios_picker_busy() -> bool:
 	return true
 
 
+func _is_ios_platform() -> bool:
+	if _ios_feature_override >= 0:
+		return _ios_feature_override == 1
+	return OS.has_feature("ios")
+
+
+func _is_android_platform() -> bool:
+	if _android_feature_override >= 0:
+		return _android_feature_override == 1
+	return OS.has_feature("android")
+
+
+func _get_android_importer() -> Object:
+	if _android_importer_override != null:
+		return _android_importer_override
+	if Engine.has_singleton("LwsmfAndroidImporter"):
+		return Engine.get_singleton("LwsmfAndroidImporter")
+	return null
+
+
+static func _read_ios_picker_error(picker: Object, fallback: String = "") -> String:
+	if picker != null:
+		var raw_err: Variant = picker.get("LastError")
+		if raw_err != null:
+			var msg := str(raw_err).strip_edges()
+			if not msg.is_empty():
+				return msg
+	return fallback if not fallback.is_empty() else "原生桥接不可用"
+
+
 func _ensure_ios_picker() -> Object:
 	if _ios_picker != null:
 		return _ios_picker
-	if not OS.has_feature("ios") or _IosFilePickerBridge == null:
+	if not _is_ios_platform() or _IosFilePickerBridge == null:
+		_ios_picker_last_error = ""
 		return null
 	var bridge: Object = _IosFilePickerBridge.new()
-	if bridge == null or not bridge.has_method("IsAvailable") or not bool(bridge.call("IsAvailable")):
+	if bridge == null:
+		_ios_picker_last_error = "无法初始化系统文件选择器桥接"
 		return null
+	if not bridge.has_method("IsAvailable") or not bool(bridge.call("IsAvailable")):
+		_ios_picker_last_error = _read_ios_picker_error(bridge, "系统文件选择器符号不可用")
+		return null
+	_ios_picker_last_error = ""
 	_ios_picker = bridge
 	return _ios_picker
 
@@ -2038,6 +2396,12 @@ func _clear_pending_import() -> void:
 	_pending_import_is_temp = false
 	_pending_orig_leaf = ""
 	_pending_import_info = {}
+	_pending_multi_items.clear()
+	_pending_import_source = ""
+	if not _pending_import_batch_id.is_empty():
+		var ack_id := _pending_import_batch_id
+		_pending_import_batch_id = ""
+		import_batch_acknowledged.emit(ack_id)
 
 
 func _cancel_pending_import() -> void:
@@ -2049,9 +2413,38 @@ func _cancel_pending_import() -> void:
 
 func _open_file_dialog(mode: String, filters: PackedStringArray, default_name: String = "") -> void:
 	_file_dialog_mode = mode
+	var is_save := mode.begins_with("export_")
+	if _is_ios_platform():
+		if is_save:
+			var exp_picker := _ensure_ios_picker()
+			var exp_err := _read_ios_picker_error(exp_picker, _ios_picker_last_error)
+			if _transfer_status != null:
+				_transfer_status.text = "无法打开系统“文件”应用进行导出（%s）" % exp_err
+			return
+		if _reject_if_ios_picker_busy():
+			return
+		var ios_picker := _ensure_ios_picker()
+		if ios_picker != null and bool(ios_picker.call("PickImportFile")):
+			_ios_picker_mode = "import"
+			if _transfer_status != null:
+				_transfer_status.text = "请在“文件”应用中选择要导入的存档..."
+			return
+		var imp_err := _read_ios_picker_error(ios_picker, _ios_picker_last_error)
+		if _transfer_status != null:
+			_transfer_status.text = "无法打开系统“文件”应用进行导入（%s）" % imp_err
+		return
+	if not is_save and _is_android_platform():
+		var android_importer := _get_android_importer()
+		if android_importer != null:
+			if android_importer.has_method("launch_smart_file_picker") and bool(android_importer.call("launch_smart_file_picker")):
+				if _transfer_status != null:
+					_transfer_status.text = "请在文件管理器中选择要导入的存档..."
+				return
+			if _transfer_status != null:
+				_transfer_status.text = "当前设备未检测到可用的文件选择器，请使用上方「局域网扫码传档」，或在微信/QQ 中选择存档“用其他应用打开”直接导入。"
+			return
 	if DisplayServer.get_name() == "headless":
 		return
-	var is_save := mode.begins_with("export_")
 	if DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG_FILE):
 		var native_mode := DisplayServer.FILE_DIALOG_MODE_SAVE_FILE if is_save else DisplayServer.FILE_DIALOG_MODE_OPEN_FILE
 		var title := "导出存档" if is_save else "选择存档文件"
@@ -2063,15 +2456,6 @@ func _open_file_dialog(mode: String, filters: PackedStringArray, default_name: S
 					_on_transfer_file_selected(selected_paths[0])
 		)
 		if err == OK:
-			return
-	if not is_save:
-		if _reject_if_ios_picker_busy():
-			return
-		var ios_picker := _ensure_ios_picker()
-		if ios_picker != null and bool(ios_picker.call("PickImportFile")):
-			_ios_picker_mode = "import"
-			if _transfer_status != null:
-				_transfer_status.text = "请在“文件”应用中选择要导入的存档..."
 			return
 	var is_android := OS.has_feature("android")
 	if _file_dialog == null:
@@ -2088,7 +2472,7 @@ func _open_file_dialog(mode: String, filters: PackedStringArray, default_name: S
 		_file_dialog.file_selected.connect(_on_transfer_file_selected)
 		add_child(_file_dialog)
 	if is_android and _transfer_status != null:
-		_transfer_status.text = "Android 回退目录为应用私有目录，或请优先通过系统文件选择器选择存档。"
+		_transfer_status.text = "Android 回退目录为应用私有目录，或请优先通过「局域网扫码传档」或系统分享导入。"
 	_file_dialog.filters = filters
 	if is_save:
 		_file_dialog.file_mode = FileDialog.FILE_MODE_SAVE_FILE
@@ -2176,11 +2560,16 @@ func _on_export_format_chosen(format_id: String) -> void:
 		default_name = "lwsmf_%s_%s.zip" % [tag, stamp]
 		filters = PackedStringArray(["*.zip ; ZIP 存档包 (*.zip)"])
 
-	if OS.has_feature("mobile") and not DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG_FILE):
-		if _reject_if_ios_picker_busy():
-			return
-		var ios_picker := _ensure_ios_picker()
-		if ios_picker != null:
+	if _is_ios_platform() or (OS.has_feature("mobile") and not DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG_FILE)):
+		if _is_ios_platform():
+			if _reject_if_ios_picker_busy():
+				return
+			var ios_picker := _ensure_ios_picker()
+			if ios_picker == null:
+				_set_transfer_view("main")
+				if _transfer_status != null:
+					_transfer_status.text = "无法打开系统“文件”应用进行导出（%s）" % _read_ios_picker_error(null, _ios_picker_last_error)
+				return
 			_cleanup_ios_export_temp()
 			var temp_dir := ProjectSettings.globalize_path("user://cache/transfer/ios_export_%d" % Time.get_ticks_usec())
 			DirAccess.make_dir_recursive_absolute(temp_dir)
@@ -2204,7 +2593,7 @@ func _on_export_format_chosen(format_id: String) -> void:
 				_SaveTransferArchive.remove_dir_recursive(temp_dir)
 				_set_transfer_view("main")
 				if _transfer_status != null:
-					_transfer_status.text = "无法打开系统“文件”应用进行导出。"
+					_transfer_status.text = "无法打开系统“文件”应用进行导出（%s）" % _read_ios_picker_error(ios_picker, "调用系统导出选择器失败")
 			return
 		var dest := ProjectSettings.globalize_path("user://exports").path_join(default_name)
 		if _export_scope == "single":
@@ -2419,6 +2808,273 @@ func _rebuild_import_slot_page() -> void:
 		_transfer_slot_confirm_btn.text = "确认导入到栏位 %02d" % _transfer_selected_slot
 
 
+static func _format_batch_source_hint(source: String) -> String:
+	match source:
+		"ios_open_in_cold", "ios_open_in_warm":
+			return "收到系统分享的存档，请核对后确认导入。"
+		"lan_http_upload":
+			return "已通过局域网扫码收到存档，请核对后确认导入。"
+		"android_share_trampoline":
+			return "收到其他应用分享的存档，请核对后确认导入。"
+		"android_oem_picker":
+			return "已从文件管理器选取存档，请核对后确认导入。"
+		_:
+			return "收到待导入存档，请核对后确认导入。"
+
+
+func present_import_batch(batch: Dictionary) -> void:
+	_build_save_transfer()
+	_clear_pending_import()
+	var batch_id := str(batch.get("batch_id", "")).strip_edges()
+	var source := str(batch.get("source", ""))
+	var files_var: Variant = batch.get("files", [])
+	var files: Array = files_var if files_var is Array else []
+	var warnings: Array[String] = _SaveTransferArchive._to_string_array(batch.get("warnings", []))
+
+	if files.is_empty():
+		_set_transfer_view("main")
+		if _transfer_status != null:
+			_transfer_status.text = "待导入批次中未包含有效存档文件。"
+		if not batch_id.is_empty():
+			import_batch_acknowledged.emit(batch_id)
+		return
+
+	if files.size() == 1:
+		var entry: Dictionary = files[0] if files[0] is Dictionary else {}
+		var staged_path := str(entry.get("staging_path", ""))
+		var orig_leaf := str(entry.get("display_name", "")).get_file()
+		var info := inspect_import_file(staged_path, _transfer_session, _transfer_save_dir, orig_leaf)
+		if not bool(info.get("ok", false)):
+			_set_transfer_view("main")
+			if _transfer_status != null:
+				_transfer_status.text = str(info.get("error", "存档校验失败"))
+			if not batch_id.is_empty():
+				import_batch_acknowledged.emit(batch_id)
+			return
+		if not warnings.is_empty():
+			var merged_issues: Array[String] = _SaveTransferArchive._to_string_array(info.get("issues", []))
+			_SaveTransferArchive._append_unique_strings(merged_issues, warnings)
+			info["issues"] = merged_issues
+		_pending_import_batch_id = batch_id
+		_pending_import_source = source
+		_pending_import_path = staged_path
+		_pending_import_is_temp = false
+		_pending_orig_leaf = orig_leaf
+		_pending_import_info = info
+		if str(info.get("mode", "batch")) == "single":
+			_open_import_slot_picker(info)
+		else:
+			_open_import_batch_confirm(info)
+		if _transfer_status != null and not source.is_empty():
+			_transfer_status.text = _format_batch_source_hint(source)
+		return
+
+	var multi := _inspect_multi_batch_files(files, warnings)
+	if not bool(multi.get("ok", false)):
+		_set_transfer_view("main")
+		if _transfer_status != null:
+			_transfer_status.text = str(multi.get("error", "批量存档校验失败"))
+		if not batch_id.is_empty():
+			import_batch_acknowledged.emit(batch_id)
+		return
+
+	_pending_import_batch_id = batch_id
+	_pending_import_source = source
+	_pending_import_path = "__multi_batch__"
+	_pending_import_is_temp = false
+	_pending_orig_leaf = ""
+	_pending_import_info = multi["info"]
+	_pending_multi_items = multi["items"]
+	_open_import_batch_confirm(_pending_import_info)
+	if _transfer_status != null and not source.is_empty():
+		_transfer_status.text = _format_batch_source_hint(source)
+
+
+func _inspect_multi_batch_files(files: Array, batch_warnings: Array[String]) -> Dictionary:
+	var items: Array[Dictionary] = []
+	var slots: Array[int] = []
+	var formats: Array[String] = []
+	var format_label := ""
+	var losses: Array[String] = []
+	var issues: Array[String] = batch_warnings.duplicate()
+	var summaries := PackedStringArray()
+	var has_system := false
+	var thumb_count := 0
+	var save_item_count := 0
+
+	for raw_entry in files:
+		if not (raw_entry is Dictionary):
+			continue
+		var entry: Dictionary = raw_entry
+		var staged_path := str(entry.get("staging_path", ""))
+		var orig_leaf := str(entry.get("display_name", "")).get_file()
+		if staged_path.is_empty() or not FileAccess.file_exists(staged_path):
+			return {"ok": false, "error": "待导入文件不存在：%s" % orig_leaf}
+		var leaf_lower := orig_leaf.to_lower()
+		var thumb_slot := thumbnail_slot_from_name(leaf_lower)
+		if thumb_slot > 0:
+			var tf := FileAccess.open(staged_path, FileAccess.READ)
+			var tbytes := tf.get_buffer(tf.get_length()) if tf != null else PackedByteArray()
+			if tf != null:
+				tf.close()
+			if not is_valid_jpeg_bytes(tbytes):
+				issues.append("忽略无效缩略图：%s" % orig_leaf)
+				continue
+			thumb_count += 1
+			items.append({"kind": "thumbnail", "path": staged_path, "slot": thumb_slot, "leaf": orig_leaf})
+			continue
+
+		var info := inspect_import_file(staged_path, _transfer_session, _transfer_save_dir, orig_leaf)
+		if not bool(info.get("ok", false)):
+			return {"ok": false, "error": "%s：%s" % [orig_leaf, str(info.get("error", "校验失败"))]}
+		var fmt_id := str(info.get("format_id", "unknown"))
+		if fmt_id != "unknown" and not formats.has(fmt_id):
+			formats.append(fmt_id)
+		if format_label.is_empty():
+			format_label = str(info.get("format_label", ""))
+		_SaveTransferArchive._append_unique_strings(losses, _SaveTransferArchive._to_string_array(info.get("losses", [])))
+		_SaveTransferArchive._append_unique_strings(issues, _SaveTransferArchive._to_string_array(info.get("issues", [])))
+		var item_sum := str(info.get("summary", ""))
+		if not item_sum.is_empty() and summaries.size() < 4:
+			summaries.append(item_sum)
+
+		var source_kind := str(info.get("source_kind", "file"))
+		var item_mode := str(info.get("mode", "batch"))
+		if source_kind == "zip":
+			save_item_count += 1
+			thumb_count += int(info.get("thumbnail_count", 0))
+			if bool(info.get("has_system", false)):
+				has_system = true
+			for zs in _SaveTransferArchive._to_int_array(info.get("slots", [])):
+				if not slots.has(zs):
+					slots.append(zs)
+			items.append({"kind": "zip", "path": staged_path, "leaf": orig_leaf, "info": info})
+		elif source_kind == "hbox_bundle":
+			save_item_count += 1
+			if bool(info.get("has_system", false)):
+				has_system = true
+			for hs in _SaveTransferArchive._to_int_array(info.get("slots", [])):
+				if not slots.has(hs):
+					slots.append(hs)
+			items.append({"kind": "hbox_bundle", "path": staged_path, "leaf": orig_leaf, "info": info})
+		elif item_mode == "system_only":
+			save_item_count += 1
+			has_system = true
+			items.append({"kind": "system", "path": staged_path, "leaf": orig_leaf, "info": info})
+		else:
+			var sug := int(info.get("suggested_slot", -1))
+			if sug < 1 or sug > 99:
+				return {"ok": false, "error": "多文件导入中的「%s」无法识别目标栏位号，请单独导入后手动选择栏位。" % orig_leaf}
+			save_item_count += 1
+			if not slots.has(sug):
+				slots.append(sug)
+			items.append({"kind": "slot", "path": staged_path, "leaf": orig_leaf, "slot": sug, "info": info})
+
+	if save_item_count == 0 and thumb_count == 0:
+		return {"ok": false, "error": "批量文件中未找到有效存档"}
+	slots.sort()
+	var final_fmt_label := format_label if formats.size() <= 1 and not format_label.is_empty() else "混合格式多文件批次"
+	return {
+		"ok": true,
+		"items": items,
+		"info": {
+			"ok": true,
+			"mode": "batch",
+			"source_kind": "multi_batch",
+			"format_id": formats[0] if formats.size() == 1 else "mixed",
+			"format_label": final_fmt_label,
+			"source_version": 0,
+			"slot_count": slots.size(),
+			"slots": slots,
+			"has_system": has_system,
+			"thumbnail_count": thumb_count,
+			"summary": "；".join(summaries),
+			"losses": losses,
+			"issues": issues,
+		},
+	}
+
+
+func _apply_multi_batch_items(items: Array[Dictionary], backup_dir: String) -> Dictionary:
+	var backup_path := ""
+	if not _save_transfer_files(_transfer_save_dir).is_empty() and not backup_dir.is_empty():
+		var bak := export_saves_zip(_transfer_save_dir, backup_dir.path_join("pre_import_backup_%d.zip" % int(Time.get_unix_time_from_system())))
+		if bool(bak.get("ok", false)):
+			backup_path = str(bak.get("path", ""))
+
+	var snap := _SaveTransferArchive._snapshot_save_dir(_transfer_save_dir)
+	if not bool(snap.get("ok", false)):
+		_SaveTransferArchive.remove_dir_recursive(str(snap.get("dir", "")))
+		return {"ok": false, "count": 0, "error": "无法创建存档回滚快照", "backup_path": backup_path}
+
+	# Apply slots, bundles, and thumbnails before system saves so authoritative system flags are preserved.
+	var regular_items: Array[Dictionary] = []
+	var system_items: Array[Dictionary] = []
+	for item in items:
+		if str(item.get("kind", "")) == "system":
+			system_items.append(item)
+		else:
+			regular_items.append(item)
+
+	var ordered: Array[Dictionary] = []
+	ordered.append_array(regular_items)
+	ordered.append_array(system_items)
+
+	var imported := 0
+	var fail_err := ""
+	var matched_session: Object = _transfer_session if _SaveTransferArchive._session_matches_save_dir(_transfer_session, _transfer_save_dir) else null
+	for item in ordered:
+		var kind := str(item.get("kind", ""))
+		var path := str(item.get("path", ""))
+		var leaf := str(item.get("leaf", ""))
+		match kind:
+			"thumbnail":
+				var tf := FileAccess.open(path, FileAccess.READ)
+				var tbytes := tf.get_buffer(tf.get_length()) if tf != null else PackedByteArray()
+				if tf != null:
+					tf.close()
+				var thumb_target := _transfer_save_dir.path_join("save%d.jpg" % int(item.get("slot", 0)))
+				if not is_valid_jpeg_bytes(tbytes) or not _write_file_atomic(thumb_target, tbytes):
+					fail_err = "写入缩略图失败：%s" % leaf
+					break
+				imported += 1
+			"slot":
+				var sres := apply_single_import_to_slot(item.get("info", {}), path, int(item.get("slot", 0)), _transfer_save_dir, _transfer_session)
+				if not bool(sres.get("ok", false)):
+					fail_err = "%s：%s" % [leaf, str(sres.get("error", "导入失败"))]
+					break
+				imported += int(sres.get("imported", 1))
+			"zip":
+				var zres := apply_save_zip(path, _transfer_save_dir, "", _transfer_session)
+				if not bool(zres.get("ok", false)):
+					fail_err = "%s：%s" % [leaf, str(zres.get("error", "ZIP 导入失败"))]
+					break
+				imported += int(zres.get("imported", 0))
+			"hbox_bundle":
+				if matched_session == null or not matched_session.has_method("ImportHboxBundleToSaveDir"):
+					fail_err = "当前会话不支持 HBOX 存档包导入"
+					break
+				var h_cnt := int(matched_session.call("ImportHboxBundleToSaveDir", path))
+				if h_cnt <= 0:
+					var raw_herr: Variant = matched_session.get("LastError")
+					fail_err = str(raw_herr) if raw_herr != null and not str(raw_herr).is_empty() else "存档包中未包含有效槽位"
+					break
+				imported += h_cnt
+			"system":
+				var sys_res := _SaveTransferArchive.apply_system_import(path, leaf, _transfer_save_dir, _transfer_session, item.get("info", {}))
+				if not bool(sys_res.get("ok", false)):
+					fail_err = "%s：%s" % [leaf, str(sys_res.get("error", "系统档导入失败"))]
+					break
+				imported += int(sys_res.get("imported", 1))
+
+	if not fail_err.is_empty():
+		_SaveTransferArchive._rollback_save_dir(_transfer_save_dir, snap)
+		return {"ok": false, "count": 0, "error": fail_err, "backup_path": backup_path}
+
+	_SaveTransferArchive.remove_dir_recursive(str(snap.get("dir", "")))
+	return {"ok": true, "count": imported, "error": "", "backup_path": backup_path}
+
+
 func _on_transfer_file_selected(path: String) -> void:
 	if not _transfer_open or path.is_empty():
 		return
@@ -2510,6 +3166,12 @@ func _confirm_batch_import() -> void:
 		ok = bool(sres.get("ok", false))
 		count = int(sres.get("imported", 0))
 		err = str(sres.get("error", "系统档导入失败"))
+	elif source_kind == "multi_batch":
+		var mres := _apply_multi_batch_items(_pending_multi_items, backup_dir)
+		ok = bool(mres.get("ok", false))
+		count = int(mres.get("count", 0))
+		err = str(mres.get("error", "批量导入失败"))
+		backup_path = str(mres.get("backup_path", ""))
 	else:
 		err = "不支持的批量导入来源"
 
