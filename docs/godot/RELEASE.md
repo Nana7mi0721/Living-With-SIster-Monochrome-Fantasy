@@ -12,7 +12,7 @@
 
 - 自 D-53 起发布包自带 `game_data/`（紧凑 JSON）与 `work/all/media.pak`（加密归档）及 `BasicData/*.project`，玩家解压即可直接运行 `game\Lwsmf.exe`，无需安装 Python，也无需预先手动转换。
 - 打包脚本：`tools/package_release.sh [--demo] [--slim|--lossless] [--media-pak FILE] [--hd] [--brotli] [--installer] [--template FILE|--official-template] [--allow-placeholder]`，自动从环境变量、`tools/local.env.sh` 或 `PATH` 探测 `godot`、`dotnet`、Inno Setup 与本地定制 2D Mono 模板（`work/out/templates/windows/windows_release_x86_64.exe`，零本机硬编码路径；传 `--official-template` 可强制回退官方模板），先对 `$STAGE` 执行 `release_audit.py`，通过后再交换进入 `dist/LWSMF-<版本>-windows-x64[-slim][-hd]/` 并生成同名 `.zip` 与独立的 `.zip.sha256`；`--installer` 另行产出同名 `-setup.exe` 与独立的 `-setup.exe.sha256`。若 `work/all/_publish/` 缺省（如 `--demo` 或纯离线构建），可传 `--allow-placeholder` 或 `LWSMF_ALLOW_PLACEHOLDER_ICONS=1` 生成占位图标。
-- 交互式发包界面：`python tools/release_tui.py`（或 Windows 直接双击 `tools/release_packager.bat`），与底层打包脚本共用同一套工具链与模板解析规则，默认以**真无损压缩（`--lossless` + `--brotli`）**作为三端标准版本（不包含有损 slim 档），支持交互切换版本号、导出平台、定制/官方模板、Inno Setup、iOS 数据注入与统一产物验真（`--verify` / `--smoke-setup`）。
+- 交互式发包界面：`python tools/release_tui.py`（或 Windows 直接双击 `tools/release_packager.bat`），与底层打包脚本共用同一套工具链与模板解析规则，默认以**真无损压缩（`--lossless` + `--brotli`）**作为三端标准版本（不包含有损 slim 档）；其中 Android 默认启用 `Gradle + LwsmfAndroidImporter v2` 插件完整打包（按需自动继承操作系统代理，支持 `--no-android-gradle-build` / 菜单 `[10]` / `LWSMF_ANDROID_GRADLE_BUILD=0` 回退零 Gradle 快轨），支持交互切换版本号、导出平台、定制/官方模板、Inno Setup、iOS 数据注入与统一产物验真（`--verify` / `--smoke-setup`）。
 - 发布审计：`tools/release_audit.py --dist <dir>` 与 `tools/release_audit.py --repo-scan`，校验程序集、紧凑 JSON、`media.pak` CRC/资产覆盖、0 `.pdb`、0 `addons/`/`tests/` 渗透以及 0 隐私/本机绝对路径泄露。
 
 ## 2. 工具链与导出模板
