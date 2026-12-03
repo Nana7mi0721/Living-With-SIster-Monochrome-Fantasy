@@ -1,6 +1,6 @@
 # M5 收口与发布交接
 
-> 按 [`HANDOFF_TEMPLATE.md`](HANDOFF_TEMPLATE.md) 结构填写；记录 M5 实际结果。
+> 按 [`HANDOFF_TEMPLATE.md`](../HANDOFF_TEMPLATE.md) 结构填写；记录 M5 实际结果。
 
 ## 1. 状态
 
@@ -48,7 +48,7 @@
 | 性能帧（headless） | `godot/tests_gd/PerformanceFrameProbe.tscn` | `PERFORMANCE_FRAME_OK frames=300 avg_ms=6.924 p95_ms=6.906 max_ms=12.418 fps=144.4`（headless 主循环地板） |
 | 性能帧（strict 窗口） | `LWsmf_PERF_STRICT=1 godot --path godot --rendering-driver opengl3 res://tests_gd/PerformanceFrameProbe.tscn` | `PERFORMANCE_FRAME_STRICT_OK avg_ms=4.166 p95=4.167 fps=240.0`（RTX 5060 Laptop，OpenGL 3.3） |
 | 90 天 soak | `LWsmf_SOAK_DAYS=90 godot --headless --path godot res://tests/SleepSoakTest.tscn` | `SLEEP_SOAK_TEST_OK days=90 checks=181`；day83→100 剧情跳天按合法时钟校验 |
-| 发布打包（2026-11-18 旧无素材包证据） | `bash tools/package_release.sh` | `EXPORT_PRESET_OK`、`COPYRIGHT_AUDIT_OK files=206 bytes=189666077 forbidden=0`、`RELEASE_PACKAGE_OK`；`Lwsmf.exe`=109,372,928 B、`Lwsmf.pck`=84,588 B、`data_Lwsmf_windows_x86_64/`=186 files（含 `Lwsmf.dll`=237,056 B）；详见 [`RELEASE.md`](RELEASE.md) |
+| 发布打包（2026-11-18 旧无素材包证据） | `bash tools/package_release.sh` | `EXPORT_PRESET_OK`、`COPYRIGHT_AUDIT_OK files=206 bytes=189666077 forbidden=0`、`RELEASE_PACKAGE_OK`；`Lwsmf.exe`=109,372,928 B、`Lwsmf.pck`=84,588 B、`data_Lwsmf_windows_x86_64/`=186 files（含 `Lwsmf.dll`=237,056 B）；详见 [`RELEASE.md`](../RELEASE.md) |
 | 发布审计（2026-11-19 起） | `python tools/release_audit.py --dist dist/Lwsmf-win64` | 校验必需程序、`game_data/`、`work/all/` 与 manifest 全部 assets；旧版权审计夹具随 D-53 退役，新包数字待重新打包后记录 |
 | 门禁 | `bash tools/godot_check.sh`；`LWsmf_RENDER=1 bash tools/godot_check.sh` | 双跑均 `GODOT_GATE_OK` 38/38；headless 30 天 `SLEEP_SOAK_TEST_OK days=30 checks=61`，headless 帧 `PERFORMANCE_FRAME_OK avg_ms=6.895 p95_ms=6.944 fps=145.0`；窗口 strict `PERFORMANCE_FRAME_STRICT_OK avg_ms=4.205 p95_ms=4.545 fps=237.8` |
 
@@ -71,4 +71,4 @@
 ## 5. 下一步
 
 1. 发布包分发时确认 `dist/Lwsmf-win64/game/data_Lwsmf_windows_x86_64/` 与 exe 同目录；确认 `game_data/` 与 `work/all/media.pak`（及 `BasicData/*.project`）已随包，发布 README 已写明正常游玩无需 Python。
-2. 发版收尾打包与验证见 [`RELEASE.md`](RELEASE.md) 与 [`PRE_RELEASE_ORCHESTRATOR_AUDIT.md`](PRE_RELEASE_ORCHESTRATOR_AUDIT.md)，文档统一以 [docs/README.md](../README.md) 为全局索引。
+2. 发版收尾打包与验证见 [`RELEASE.md`](../RELEASE.md) 与 [`PRE_RELEASE_ORCHESTRATOR_AUDIT.md`](../../archive/PRE_RELEASE_ORCHESTRATOR_AUDIT.md)，文档统一以 [docs/README.md](../../README.md) 为全局索引。

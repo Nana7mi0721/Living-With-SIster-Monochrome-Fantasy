@@ -1,6 +1,6 @@
 # M10 交接：opcode 111 引用语义落地、战斗重基线、残项收口
 
-> **历史证据（2026-11-14 冻结）**：Godot 阶段入口见 [`godot/README.md`](godot/README.md)；本文件不再追加“下一步”。
+> **历史证据（2026-11-14 冻结）**：Godot 阶段入口见 [`godot/README.md`](../../godot/README.md)；本文件不再追加“下一步”。
 >
 > 仓库：`E:\Study\github program\imoto life`
 > 阅读顺序：本文件（M10 最新）→ `docs/README.md`（文档总索引）→ `PLAN.md`（当前路线图）；历史 M9/M8/M7/M6/M4/M3 交接已标为历史归档，需要追溯时从索引进入。

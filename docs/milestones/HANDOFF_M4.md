@@ -1,6 +1,6 @@
 # M4 交接说明（音频后端 + 接线完成）
 
-> **历史证据（2026-11-14 冻结）**：Godot 阶段入口见 [`godot/README.md`](godot/README.md)；本文件不再追加“下一步”。
+> **历史证据（2026-11-14 冻结）**：Godot 阶段入口见 [`godot/README.md`](../../godot/README.md)；本文件不再追加“下一步”。
 >
 > 仓库：`E:\Study\github program\imoto life`
 > 基线 HEAD：`270ab37 M4: wire the audio engine into Game and add --audio`

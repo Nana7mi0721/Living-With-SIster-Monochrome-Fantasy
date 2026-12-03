@@ -9,7 +9,7 @@
 本仓库采用“离线转换 + 确定性 C# 内核 + Godot 呈现层”的现代化混合分工体系：
 
 - `converter/`：Python 离线转换器（解析 WOLF 二进制数据，生成 `game_data/*.json`）
-- `godot/core_cs/`：C# 8.0 确定性虚拟机调度器与游戏状态机（无帧率依赖，纯逻辑流转）
+- `godot/core_cs/`：C# 12（.NET 8 / 9）确定性虚拟机调度器与游戏状态机（无帧率依赖，纯逻辑流转）
 - `godot/presentation_gd/`：Godot 4.7.2 GDScript 呈现层（视口管理、复合立绘层级、文本排版、音效混音）
 - `crates/`：Rust 验证原型与 Oracle 对拍基线（用于开发期行为精度对账）
 - `docs/`：全量技术契约、Opcode 规格、审查台账与研发记录
@@ -19,9 +19,9 @@
 
 ## 2. 环境准备
 
-1. **.NET SDK**：.NET 8.0 SDK（推荐 x64）。
+1. **.NET SDK**：Windows / iOS 使用 .NET 8.0 SDK（推荐 x64）；Android 构建需要 .NET 9.0 SDK；macOS 构建 iOS 需安装 `dotnet workload install ios`。
 2. **Godot 引擎**：Godot 4.7.2 stable Mono（.NET 支持版）。
-3. **Python 环境**：Python 3.10+（用于运行数据转换流水线）。
+3. **Python 环境**：Python 3.10+（运行打包/超分/定制模板另需 `pillow`、`numpy`、`scons`）。
 4. **Rust 工具链**（可选，仅用于维护 Oracle）：Rust Stable（参考 `rust-toolchain.toml`）。
 
 ---
@@ -42,12 +42,12 @@ bash tools/godot_check.sh
 
 ### 3.3 数据转换流水线（若更新了原始数据）
 ```bash
-python converter/main.py --data-root <path_to_unpacked_wolf_data> --output game_data/
+python -m converter all --root work/all --out game_data --reports reports
 ```
 
 ### 3.4 Rust Oracle 验证（开发期对账）
 ```bash
-source tools/env.sh
+source tools/dev/env.sh
 cargo test -q --workspace
 ```
 

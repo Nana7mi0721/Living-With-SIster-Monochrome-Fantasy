@@ -581,7 +581,7 @@ glam          = "0.34.1"
 
 > ✅ **本表已实测编译通过**（本次工具安装阶段）：`tools/wgpusmoke/` 用 `wgpu 30.0.1 + winit 0.30.13 + glyphon 0.12.0 + kira 0.12.5` 编出可执行文件，
 > 并在真机上**离屏渲染到 1024×576 成功**。实测适配器：RTX 5060 Laptop（Vulkan，driver NVIDIA 610.88）/ 同卡 Dx12（32.0.16.1088）/ GL 4.6 / Microsoft Basic Render Driver(CPU)，共 5 个；
-> `max_texture_dimension_2d = 32768`、`max_buffer_size = 4095 MiB`。可复现命令见 [TOOLING.md](TOOLING.md) §5。
+> `max_texture_dimension_2d = 32768`、`max_buffer_size = 4095 MiB`。可复现命令见 [TOOLING.md](release/TOOLING.md) §5。
 > 上表最后 5 行是本次真正编译后才暴露出来的、原稿未记录的错误。
 
 **`CurrentSurfaceTexture` 的标准处理循环**（wgpu 30 与 0.19/0.20 差异最大的地方）：

@@ -1,14 +1,28 @@
 #!/usr/bin/env python3
-"""Lint docs/godot/DECISIONS.md numbering/section placement and docs/README.md links."""
+"""Lint docs/godot/DECISIONS.md and active Markdown links across the repository."""
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import unquote
 
 ROW_RE = re.compile(r"^\|\s*`?(D-(\d+))`?\s*\|")
 MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+INLINE_CODE_RE = re.compile(r"``.*?``|`[^`]+`")
+LINK_TITLE_RE = re.compile(r'^(\S+)\s+["\'].*["\']$')
+
+EXCLUDED_PREFIXES = (
+    "docs/archive/",
+    "crates/",
+    ".godot/",
+    "work/",
+    "dist/",
+)
+EXCLUDED_FILES = {
+    "docs/milestones/lwsmf_session_handoff_edb6e906.md",
+}
 
 
 def lint_decisions(decisions_path: Path) -> list[str]:
@@ -19,13 +33,17 @@ def lint_decisions(decisions_path: Path) -> list[str]:
     seen: dict[str, int] = {}
     prev_num = 0
     prev_id = ""
-    in_fence = False
+    fence_char = ""
     for lineno, line in enumerate(decisions_path.read_text(encoding="utf-8").splitlines(), 1):
         stripped = line.strip()
-        if stripped.startswith("```"):
-            in_fence = not in_fence
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            ch = stripped[0]
+            if not fence_char:
+                fence_char = ch
+            elif fence_char == ch:
+                fence_char = ""
             continue
-        if in_fence:
+        if fence_char:
             continue
         if stripped.startswith("## "):
             section = stripped
@@ -48,31 +66,83 @@ def lint_decisions(decisions_path: Path) -> list[str]:
     return errors
 
 
-def lint_readme_links(readme_path: Path) -> list[str]:
-    errors: list[str] = []
-    if not readme_path.is_file():
-        return [f"missing {readme_path}"]
-    in_fence = False
-    for lineno, line in enumerate(readme_path.read_text(encoding="utf-8").splitlines(), 1):
-        if line.strip().startswith("```"):
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            continue
-        for target in MD_LINK_RE.findall(line):
-            clean = target.split("#", 1)[0].strip()
-            if not clean or "://" in clean or clean.startswith("mailto:"):
+def _is_excluded_rel(rel_posix: str) -> bool:
+    if rel_posix in EXCLUDED_FILES:
+        return True
+    return any(rel_posix.startswith(prefix) for prefix in EXCLUDED_PREFIXES)
+
+
+def collect_active_markdown_files(repo_root: Path) -> list[Path]:
+    """Return tracked and non-ignored active Markdown files under repo_root."""
+    candidates: list[Path] = []
+    try:
+        proc = subprocess.run(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.md"],
+            cwd=repo_root,
+            capture_output=True,
+            check=True,
+        )
+        raw_items = [item.decode("utf-8", errors="replace") for item in proc.stdout.split(b"\0") if item]
+        for rel_posix in raw_items:
+            if _is_excluded_rel(rel_posix):
                 continue
-            resolved = (readme_path.parent / unquote(clean)).resolve()
+            path = repo_root / rel_posix
+            if path.is_file():
+                candidates.append(path)
+    except (OSError, subprocess.CalledProcessError):
+        for path in repo_root.rglob("*.md"):
+            rel_posix = path.relative_to(repo_root).as_posix()
+            if rel_posix.startswith(".git/") or _is_excluded_rel(rel_posix):
+                continue
+            if path.is_file():
+                candidates.append(path)
+    return sorted(set(candidates))
+
+
+def lint_markdown_links(md_path: Path, repo_root: Path | None = None) -> list[str]:
+    errors: list[str] = []
+    if not md_path.is_file():
+        return [f"missing {md_path}"]
+    label = md_path.relative_to(repo_root).as_posix() if repo_root is not None else md_path.name
+    fence_char = ""
+    for lineno, line in enumerate(md_path.read_text(encoding="utf-8").splitlines(), 1):
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            ch = stripped[0]
+            if not fence_char:
+                fence_char = ch
+            elif fence_char == ch:
+                fence_char = ""
+            continue
+        if fence_char:
+            continue
+        scrubbed = INLINE_CODE_RE.sub("", line)
+        for raw_target in MD_LINK_RE.findall(scrubbed):
+            target = raw_target.strip()
+            if target.startswith("<") and target.endswith(">"):
+                target = target[1:-1].strip()
+            else:
+                m_title = LINK_TITLE_RE.match(target)
+                if m_title:
+                    target = m_title.group(1)
+            clean = target.split("#", 1)[0].strip()
+            if not clean or "://" in clean or clean.startswith(("mailto:", "javascript:", "data:")):
+                continue
+            resolved = (md_path.parent / unquote(clean)).resolve()
             if not resolved.exists():
-                errors.append(f"{readme_path.name}:{lineno}: broken link '{target}' -> {resolved}")
+                errors.append(f"{label}:{lineno}: broken link '{raw_target}' -> {resolved}")
     return errors
+
+
+def lint_readme_links(readme_path: Path) -> list[str]:
+    return lint_markdown_links(readme_path)
 
 
 def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     errors = lint_decisions(repo_root / "docs" / "godot" / "DECISIONS.md")
-    errors.extend(lint_readme_links(repo_root / "docs" / "README.md"))
+    for md_path in collect_active_markdown_files(repo_root):
+        errors.extend(lint_markdown_links(md_path, repo_root=repo_root))
     if errors:
         print("DECISIONS_LINT_FAIL")
         for err in errors:

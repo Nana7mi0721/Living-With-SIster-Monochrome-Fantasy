@@ -3,7 +3,7 @@
 > 状态：**现行风险登记册**
 >
 > 来源：Gemini 对 Rust workspace 的静态审计（2026-11-14）；原始证据和 22 项完整表在
-> [`audit/GEMINI_AUDIT_AND_PLAN_2026-11-14.md`](audit/GEMINI_AUDIT_AND_PLAN_2026-11-14.md)。
+> [`../archive/GEMINI_AUDIT_AND_PLAN_2026-11-14.md`](../archive/GEMINI_AUDIT_AND_PLAN_2026-11-14.md)。
 >
 > 注意：原始审计的“纯 GDScript”技术栈段落已过时；本文件按
 > [`DECISIONS.md`](DECISIONS.md) 的 C# 核心 + GDScript 表现层重述迁移动作。

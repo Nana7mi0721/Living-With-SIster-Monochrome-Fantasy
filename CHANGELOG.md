@@ -4,32 +4,40 @@
 
 ---
 
-## [Unreleased]
+## [0.1.0] - 2026-12-03
 
-### 新增与调整
+### 跨端架构与发版基线（2026-11-28 至 2026-12-03）
+- **150 图片延迟与渲染精度收口（D-102–D-105）**：还原 `150` `Process Time`/`Delay`/`Delay Reset`/旋转角语义，仅对先前不可见槽位置 `0` 透明度消除闪屏；收窄 UI 染色白名单区间；落地 `op160` 空操作与移动端战斗两段触控；修复同帧子调用返回与 H 场景读档并行动画/色调恢复。
+- **全仓解耦与三端无头隔离（D-106–D-107）**：拆分 `EventVm.Opcodes.*`、`SaveSlotStore`、`RetailSaveTransfer`、`PictureTextLayout`、`PictureDelayQueue`、`DisplayAndHotkeyPrefs`、`SaveTransferArchive`；新增 `tools/run_godot_headless.py` 统一隔离三端无头导出配置并自愈退出挂起。
+- **多版本存档互通与两按钮向导（D-108）**：`SaveState` 升级至 `schema_version = 3`；支持 Steam（`0x8C`）/ DLsite（`0x8E`）`.sav`、Android HBOX `.rpgsave`（含 `LzStringCodec` 与 `HboxVariableMap`）与原生 `.json`/`.zip` 双向互导及事务回滚；收口 `PictureTextLayout` 自适应描边与行距基线。
+- **iOS 原生修复、跨端 Staging 与局域网扫码传档（D-109–D-117）**：`IosFilePickerBridge` 改用 `NativeLibrary.GetMainProgramHandle()` + `SetDllImportResolver` 修复 iOS NativeAOT P/Invoke 断链并彻底禁止回退桌面 `FileDialog`；打通 iOS Open-In 反向导入（`UTExportedTypeDeclarations` + `PrivacyInfo.xcprivacy` 幂等注入 `pbxproj`）；落地统一跨端 `ImportStagingQueue` 与纯 .NET `LanSaveUploadServer` + 纯 GDScript `QrCodeGenerator`（含 `18080..18120` 双栈端口扫描、Slow-Loris 超时、微信 UA 遮罩与 4 字节 ZIP 魔数）。
+- **Android 原生插件与三端可靠连接（D-118–D-123）**：新增 `LwsmfAndroidImporter` Godot v2 插件（`ShareTrampolineActivity` 透明中转、`LwsmfSaveFileProvider` 系统分享与本地保存双轨、4 级 DocumentsUI 直达导入调度、`AndroidLanIpResolver` 穿透 VPN 解析与 `JNISingleton` 假阴性绕过）；`release_tui.py` / `release_packager.bat` 默认开启完整 Android Gradle 构筑并继承系统代理；补齐实机 `CE 94` `save_SD_*` 同槽缩放重基准与 `save1自动存档` 局部偏移、弹窗原生触控拖拽滚动、HBOX `global.rpgsave` 游玩时长恢复、32 槽位可见上限、`op161` 转场超时兜底、iOS 故障弹窗防软锁、移动端缓冲池收窄与切后台统一裁剪、`release_audit.py` 去 PII 化及全仓活跃文档零死链收口。
+- **随机数重播与全量静态收口（D-112–D-115）**：实机 SL 读档支持高精度时钟 RNG 重播（零值导入档不锁死 `seed=1`）并修复 `op121` 批量独立掷骰，保持 Oracle 100% 一致。
+
+### 桌面端与打包调整（2026-11-24 至 2026-11-27）
 - **Windows 快捷键按功能重排**：`F4` 窗口倍增、`Shift+F4` 缩放过滤、`F5` 帧率切换、`Shift+F5` 标题栏 FPS、`F6/F7/F8` 存/读/导入导出、`F9/F10` 回顾/诊断、`F11` 全屏↔最小窗口；`W` 保持移动/回顾滚动，不绑定帧率。
 - **发布包内置按键说明**：Windows 包新增 `按键说明.txt`，并由发布审计强制校验。
 - **多端发行资源与发行信息**：Windows 主程序/安装器、任务栏、窗口角标与 Android/iOS 应用图标改由本地 `_publish` 素材派生；移动端显示名为 `妹相随`，Windows 产品名为 `妹相随～黑白世界的缤纷冒险～`，发布者与版权方为 `Inusuku`。
 - **Windows 首次启动任务栏图标修复**：`ICON_SMALL` 使用窗口角标、`ICON_SMALL2` 使用任务栏图标、`ICON_BIG` 使用大图标；除 `WM_SETICON` 外同步写入 `GCLP_HICON/GCLP_HICONSM` 窗口类图标，并在窗口注册后补发图标消息，消除 Explorer 缓存或类图标回退显示 Godot 通用图标的问题。
-- **Android 自适应图标铺满修复**：前景由 `62%` 提升到 `72%`，覆盖系统可见区；背景由纯黑改为从源图四角派生的浅色，消除启动器图标黑边。新版 Debug APK `573,075,046 B`，SHA-256 `36c917ec102c37213efd7df3f595e0267ee61731d81e816d6cfc545cb42fd15c`，前景不透明区 `60..371`、背景 `#E8E8E6`。
+- **Android 自适应图标铺满修复**：前景由 `62%` 提升到 `72%`，覆盖系统可见区；背景由纯黑改为从源图四角派生的浅色，消除启动器图标黑边。
 - **统一发布包名**：三端输出统一为 `LWSMF-<版本>-<系统>-<指令集>[-slim]`；Windows 安装器使用完整中文产品名，向导素材不裁切、不启用整窗背景。
-- **Windows 真无损安装包**：新增 `pack_media.py --lossless`（PNG/BMP 转像素级无损 WebP，JPG/MP3/OGG/WAV 原字节保留）与 `package_release.sh --lossless --brotli --installer`；使用原版 1× 媒体，不带 `-slim` 后缀。上一轮指纹为 `583,384,556 B` / `4c0b3c6bdd86a5cf79d5fd668bf8e72bd75133ce3e58169c8cd72aca9e97ae25`，后续因完成页/图标修复重建，最终指纹见下一条。
-- **发行素材重接与紧凑安装向导**：母版目录改为 `work/all/_publish`，使用 `icon_pc_dock.png`、`setup_welcome.png` 与 `setup_finish.png`；欢迎页和完成页原字节直通，完成页按 `1807×2348` 实际比例布局而非固定 1:2。流程固定为欢迎页→目标位置→安装进度→完成页，仅简体中文、始终显示自定义路径页，并补上 Godot 预导入超时保护。`TitleGraphic.jpg` 已从 `media.pak` 原字节恢复；Git Bash `/setintegritylevel` 路径转换修复保留。
-- **完成页比例与任务栏类图标修复重建**：安装器 `LayoutFinishPage()` 改回完成页真实控件 `WizardBitmapImage2`，清空默认锚点后按 `setup_finish.png` 的 `1807×2348` 比例居中；150% DPI 实测槽位 `320×613`、海报 `320×415`。正式包重建为 Windows 目录 `722,232,528 B`、ZIP `600,994,281 B`（SHA-256 `0ccbcc020b748583f25496eb6462e848f90c39b3ee5d746f4e76d358b8ea59da`）、Setup `583,393,280 B`（SHA-256 `44b7d76a7bfeaf30cea010bb0966431395795507207ae3bfbd537230acfcd301`）；静默安装/卸载烟测通过。
+- **Windows 真无损安装包**：新增 `pack_media.py --lossless`（PNG/BMP 转像素级无损 WebP，JPG/MP3/OGG/WAV 原字节保留）与 `package_release.sh --lossless --brotli --installer`；使用原版 1× 媒体，不带 `-slim` 后缀。
+- **发行素材重接与紧凑安装向导**：母版目录改为 `work/all/_publish`，使用 `icon_pc_dock.png`、`setup_welcome.png` 与 `setup_finish.png`；欢迎页和完成页原字节直通，完成页按 `1807×2348` 实际比例布局而非固定 1:2。流程固定为欢迎页→目标位置→安装进度→完成页，仅简体中文、始终显示自定义路径页，并补上 Godot 预导入超时保护。
+- **完成页比例与任务栏类图标修复重建**：安装器 `LayoutFinishPage()` 改回完成页真实控件 `WizardBitmapImage2`，清空默认锚点后按 `setup_finish.png` 的 `1807×2348` 比例居中；静默安装/卸载烟测通过。
 
 ---
 
-## [0.5.0] - 2026-11-20 (M5 发布预览阶段)
+## [0.1.0-m5] - 2026-11-20 (M5 里程碑快照)
 
 ### 优化与缺陷审查（Audit & Inspection）
 - **核心交互与输入系统审计**：深入排查并定位鼠标右键 Cancel 映射遗漏、空格键误映射 Action、以及 ChoiceWindow 鼠标悬停抢占滚轮选择等 3 层输入缺陷。
 - **媒体素材供应链审计**：定位到 `work/all/media.pak` 错用前作素材导致 97.4% 图片缺失的致命问题，并完成原版 23 个 `.wolf` 数据包的全景审计。
 - **文本展开器与排版对齐**：定位选项框裸绘控制码、自变量空值误填充 `"0"`、`\E` 描边指令误判等 8 项核心文本缺陷。
-- **仓库工程结构全面规范化**：建立对齐 AstrBot 与 Magpie 开源标准的工程文档体系、CI 流水线、Issue/PR 模版与 `.editorconfig` 规范。
+- **仓库工程结构全面规范化**：建立工程文档体系、CI 流水线、Issue/PR 模版与 `.editorconfig` 规范。
 
 ---
 
-## [0.4.0] - 2026-11-18 (M4 长程 Soak 与 Oracle 对齐)
+## [0.1.0-m4] - 2026-11-18 (M4 长程 Soak 与 Oracle 对齐)
 
 ### 新增与重构
 - **长程 Soak 自动化浸泡**：完成 90 天游戏主流程自动化无头运行验证，验证内存无泄漏与状态机确定性。
@@ -38,7 +46,7 @@
 
 ---
 
-## [0.3.0] - 2026-11-16 (M3 战斗系统与全事件接入)
+## [0.1.0-m3] - 2026-11-16 (M3 战斗系统与全事件接入)
 
 ### 新增与完善
 - **战斗系统全状态机**：完成回合制战斗逻辑调度、指令菜单、队伍技能与动态数值结算。
@@ -47,7 +55,7 @@
 
 ---
 
-## [0.2.0] - 2026-11-15 (M2 主循环与日常交互)
+## [0.1.0-m2] - 2026-11-15 (M2 主循环与日常交互)
 
 ### 新增
 - **日常日程系统**：支持室内外地图切换、昼夜交替、时间流动与角色作息循环。
@@ -56,7 +64,7 @@
 
 ---
 
-## [0.1.0] - 2026-11-14 (M1 启动与数据切片)
+## [0.1.0-m1] - 2026-11-14 (M1 启动与数据切片)
 
 ### 新增
 - **Godot 4.7.2 Mono 架构建立**：确立以 C# 确定性核心 + GDScript 呈现层的混合架构。

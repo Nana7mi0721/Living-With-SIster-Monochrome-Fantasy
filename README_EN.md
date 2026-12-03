@@ -8,7 +8,7 @@
   <a href="https://dotnet.microsoft.com/"><img src="https://img.shields.io/badge/Language-.NET%208.0%20C%23%20%7C%20GDScript-purple.svg" alt="Language"></a>
   <a href="https://godotengine.org/"><img src="https://img.shields.io/badge/Engine-Godot%204.7.2%20Mono-blue.svg" alt="Engine"></a>
   <a href="#"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Android%20%7C%20iOS-brightgreen.svg" alt="Platform"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-M5%20Preview-blueviolet.svg" alt="Version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.0-blueviolet.svg" alt="Version"></a>
   <a href="tools/godot_check.sh"><img src="https://img.shields.io/badge/Quality%20Gates-38%2F38%20Passed-success.svg" alt="Gates"></a>
   <a href="DISCLAIMER.md"><img src="https://img.shields.io/badge/License-Proprietary%20%2F%20Non--Commercial-red.svg" alt="License"></a>
   <a href="docs/README.md"><img src="https://img.shields.io/badge/Docs-Comprehensive-orange.svg" alt="Docs"></a>
@@ -48,7 +48,7 @@ Powered by **Godot 4.7.2 Mono** with a **.NET 8 C# deterministic Event VM** and 
 - **📱 Cross-Platform Modernization & Touch Controls**
   - Native builds for **Windows Desktop**, **Android**, and **iOS**.
   - Mobile touch UX: Double-tap cancel, 7-level back navigation, long-press fast forward, and save-page arrow hitboxes.
-  - Desktop controls: Unified **Right-Click / Esc / Space** back action, **Mouse Wheel / Clickable Page Arrows** for option preview and save slot paging.
+  - Desktop controls: Unified **Enter / Z / Space** confirm and **Right-Click / Esc / X / Backspace** back/cancel action, **Mouse Wheel / Clickable Page Arrows** for option preview and save slot paging.
 - **💾 Seamless Bi-directional Save Migration**
   - Full bidirectional compatibility with original `.sav` binary files and variable databases.
   - Atomic persistence snapshot architecture (VM state, dialogue history, 3-track audio) preventing corrupted states.
@@ -103,12 +103,12 @@ Living-With-Sister-Monochrome-Fantasy/
 ├── crates/                  # Rust format parsers & Oracle verification baseline
 ├── docs/                    # Complete technical specifications & audit reports
 │   ├── engine/              # WOLF opcode specifications & low-level contracts
-│   ├── godot/               # Authoritative Godot documentation & D-01..D-93 decisions
+│   ├── godot/               # Authoritative Godot documentation & D-01..D-123 decisions (incl. handoffs/)
 │   ├── milestones/          # M1 to M13 milestone progress and delivery logs
-│   ├── plans/               # High-level architecture plans and RFCs
-│   ├── release/             # Asset audit and packaging guides
+│   ├── archive/             # Archived legacy roadmaps, Rust strategy, and superseded audits
+│   ├── release/             # Asset audits, release notes, save transfer guide, and packaging docs
 │   ├── research/            # Reverse engineering experimental notes
-│   └── reviews/             # Systematic code review reports and bug audit records (44 reports)
+│   └── reviews/             # Systematic code review reports and bug audit records
 ├── game_data/               # Converted JSON bytecode & databases (assets excluded)
 ├── godot/                   # Godot 4.7.2 Mono project root
 │   ├── core_cs/             # .NET 8 C# deterministic Event VM and state machines
@@ -136,18 +136,19 @@ Living-With-Sister-Monochrome-Fantasy/
 ## 🎮 Player Quick Start & Asset Setup
 
 ### 1. Download Release
-Download the latest release for your platform from the [Releases Page](https://github.com/Nana7mi0721/Living-With-Sister-Monochrome-Fantasy/releases).
+Download the latest release (`0.1.0`) for your platform from the [Releases Page](https://github.com/Nana7mi0721/Living-With-Sister-Monochrome-Fantasy/releases):
 
-- **Windows Portable**: Extract `LWSMF-Remake-windows-x64.zip` to any local non-ASCII folder.
-- **Android APK**: Install `LWSMF-Remake-android.apk` on your device.
+- **Windows Portable / Installer**: Extract `LWSMF-0.1.0-windows-x64.zip` to an **ASCII-only path** and run `game\Lwsmf.exe`, or run `LWSMF-0.1.0-windows-x64-setup.exe`.
+- **Android APK**: Install `LWSMF-0.1.0-android-arm64.apk` on your Android 7.0+ (arm64-v8a) device.
+- **iOS IPA**: Sideload `LWSMF-0.1.0-ios-arm64-full.ipa` on iOS 15.0+ using your preferred signing/sideloading tool.
+
+See [Release Notes (v0.1.0)](docs/release/RELEASE_NOTES_0.1.0.md) and [Cross-Platform Save Transfer Guide](docs/release/SAVE_TRANSFER_GUIDE.md).
 
 ### 2. Prepare Game Assets
-> **Notice**: To respect copyright and asset isolation principles, this repository provides only the engine runtime. **No commercial graphics or audio files are distributed**.
+> **Notice**: To respect copyright and asset isolation principles, this **source repository** distributes only the engine runtime and tools. **No commercial graphics or audio files are committed or distributed in Git**.
 
-Before running the game:
-1. Ensure you have legitimately purchased and installed the original game via Steam (`SteamLibrary/steamapps/common/Living With SIster Monochrome Fantasy`).
-2. Run the offline converter to extract media and generate the local runtime data pack.
-3. Launch `LWSMF.exe` to enjoy the modernized remake.
+- **Pre-built Release Packages (`0.1.0`)**: Official release packages bundle offline-converted `game_data/` and lossless `media.pak` and run out of the box **without Python**.
+- **Building from Source**: Ensure you have legitimately purchased and installed the original game via Steam (`SteamLibrary/steamapps/common/Living With SIster Monochrome Fantasy`), run `python -m converter all` to generate `game_data/`, and then launch the project.
 
 ---
 
@@ -155,9 +156,9 @@ Before running the game:
 
 ### Prerequisites
 - **OS**: Windows 10/11 x64, macOS, or Linux
-- **.NET SDK**: [.NET 8.0 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)
+- **.NET SDK**: [.NET 8.0 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) for Windows / iOS; **.NET 9.0 SDK** for Android builds; **`dotnet workload install ios`** on macOS for iOS builds
 - **Godot Engine**: [Godot 4.7.2 stable Mono](https://godotengine.org/download)
-- **Python**: Python 3.10+
+- **Python**: Python 3.10+ (install `pillow`, `numpy`, and `scons` for packaging, upscaling, and custom export templates)
 - **Rust Toolchain** (Optional): Stable (for the Oracle verification baseline)
 
 ### Build from Source
@@ -184,7 +185,7 @@ For exhaustive technical references, see the **[Global Documentation Map (docs/R
 
 | Category | Document | Description |
 | :--- | :--- | :--- |
-| **Decisions** | [docs/godot/DECISIONS.md](docs/godot/DECISIONS.md) | Authoritative architectural decisions D-01 through D-93 |
+| **Decisions** | [docs/godot/DECISIONS.md](docs/godot/DECISIONS.md) | Authoritative architectural decisions D-01 through D-123 |
 | **Execution Plan** | [docs/godot/PLAN.md](docs/godot/PLAN.md) | M0 to M5 roadmap and release criteria |
 | **Engine Specs** | [docs/engine/README.md](docs/engine/README.md) | WOLF opcode semantics, binary formats, and subsystems |
 | **Review Ledger** | [docs/reviews/README.md](docs/reviews/README.md) | Code reviews, full-project audits, and platform remediation reports |

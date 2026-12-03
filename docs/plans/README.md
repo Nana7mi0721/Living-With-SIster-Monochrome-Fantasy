@@ -8,4 +8,4 @@
 
 | 文档 | 状态 | 内容与定位 |
 | :--- | :---: | :--- |
-| [PLAN.md](PLAN.md) | **现行 · 纲领** | **工程总体演进路线图**：涵盖 Rust Oracle 原型验证期至纯 Godot Mono (.NET 8 C# + GDScript) 全流程里程碑划分与验收标准 |
+| [../archive/PLAN.md](../archive/PLAN.md) | **已归档** | 历史总体演进路线图（含 Rust Oracle 至 Godot 早期规划；现行 Godot 路线以 [../godot/PLAN.md](../godot/PLAN.md) 为准） |

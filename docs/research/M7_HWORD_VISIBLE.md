@@ -25,7 +25,7 @@
   `let frames = u32::try_from(*cmd.animate.first()?).ok()?;` —— 尾巴为空直接 `?` 返回 `None`。
 - `Screen::apply` 的 `PictureAction::Move`（旧 ~1113-1154）：`None` 分支
   `picture.transition = None`，即把 `merge_args` 之后的最终字段（opacity 0）**直接落地**。
-  又因 `merge_args` 把 raw[2](=100) 写进 `picture.fade`，而 `alpha() = opacity/255 * min(age/fade,1)`
+  又因 `merge_args` 把 `raw[2]`(=100) 写进 `picture.fade`，而 `alpha() = opacity/255 * min(age/fade,1)`
   里 opacity 已经=0，alpha 恒 0。
 - 结果：CE350 在 frame0 内依次执行 pc26→pc27→pc28，渲染时 slot 4000 已是 opacity 0。
   **旧行为实测：slot 4000 的 `hword/word_effect38.png` 在整个 200 帧运行中 max alpha = 0.000。**

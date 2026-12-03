@@ -11,15 +11,15 @@
 
 | 顺序 | 文档 | 用途 |
 | --- | --- | --- |
-| 1 | [`DECISIONS.md`](DECISIONS.md) | 已拍板决策（D-01..D-93）、`.sav` 边界、技术栈口径 |
+| 1 | [`DECISIONS.md`](DECISIONS.md) | 已拍板决策（D-01..D-123）、`.sav` 边界、技术栈口径 |
 | 2 | [`PLAN.md`](PLAN.md) | M0–M5 总体路线、当前阶段任务与退出标准 |
-| 3 | [`M1_HANDOFF.md`](M1_HANDOFF.md) | **M1 验收交接**：切片运行链、存读档续跑、证据与边界 |
-| 4 | [`M0_HANDOFF.md`](M0_HANDOFF.md) | **M0 验收交接文档**：环境门禁、对账证据、`.sav` 导入、Oracle 对拍 |
+| 3 | [`handoffs/M1_HANDOFF.md`](handoffs/M1_HANDOFF.md) | **M1 验收交接**：切片运行链、存读档续跑、证据与边界 |
+| 4 | [`handoffs/M0_HANDOFF.md`](handoffs/M0_HANDOFF.md) | **M0 验收交接文档**：环境门禁、对账证据、`.sav` 导入、Oracle 对拍 |
 | 5 | [`DATA_CONTRACT.md`](DATA_CONTRACT.md) | 离线转换数据契约（manifest / programs / database / save） |
 | 6 | [`OPCODE_TEST_PLAN.md`](OPCODE_TEST_PLAN.md) | Top 5 高频 opcode（`401, 210, 121, 111, 180`）测试与执行规约 |
 | 7 | [`LEGACY_RUST_AUDIT.md`](LEGACY_RUST_AUDIT.md) | 22 项旧 Rust 缺陷与 Godot 护栏 |
 | 8 | [`../../oracle/TRACE_CONTRACT.md`](../../oracle/TRACE_CONTRACT.md) | Rust Oracle 与 Godot EventVM 对拍格式规范 |
-| 9 | [`M5_HANDOFF.md`](M5_HANDOFF.md) | **M5 收口交接**：转换引导、发布包、性能证据、存档回退与 90 天 soak |
+| 9 | [`handoffs/M5_HANDOFF.md`](handoffs/M5_HANDOFF.md) | **M5 收口交接**：转换引导、发布包、性能证据、存档回退与 90 天 soak |
 | 10 | [`RELEASE.md`](RELEASE.md) | **M5-A 发布说明**：导出预设、打包脚本、发布审计与实测记录 |
 | 11 | [`UI_UX_GROUND_TRUTH_SPEC.md`](UI_UX_GROUND_TRUTH_SPEC.md) | **UI/UX 真相规格书**：系统字体、窗口皮肤、槽位层级、动效模式与代码审计 |
 | 12 | [`HOTKEYS.md`](HOTKEYS.md) | Windows 桌面版快捷键、窗口倍增/全屏与帧率切换 |
@@ -40,7 +40,7 @@
 
 **已完成（M0–M4，历史摘要）**
 
-- M0：Godot 4.7.2 .NET 骨架、Python 数据管道 550/73/169,831 对账、8 槽 `.sav` 导入、Oracle 契约与 CE42 对拍、172 项 SHA256。详见 [`M0_HANDOFF.md`](M0_HANDOFF.md)。
+- M0：Godot 4.7.2 .NET 骨架、Python 数据管道 550/73/169,831 对账、8 槽 `.sav` 导入、Oracle 契约与 CE42 对拍、172 项 SHA256。详见 [`handoffs/M0_HANDOFF.md`](handoffs/M0_HANDOFF.md)。
 - M1：C# EventVM、MINSTD PRNG、事件调度/等待/调用栈、地图事件页运行、101/102 消息选择、地图行走/碰撞/PlayerTouch。
 - M1 切片：标题 CE42 → 新游戏 → map 3 → SampleMapA（artifact 1005），418 帧进入可操作地图；旧 map 1 口径见 D-39。
 - M1 存档：JSON `lwsmf.save` v1，保存变量/地图事件/VM 实例 pc/wait/loops/self/CommonSelf/RNG/对话；Self 槽位稀疏编码，schema 校验与 `.bak` 回退，临时文件+fsync+原子替换；消息与选择中读档不重放；SampleMapA 实测约 14.7 KB。
@@ -80,7 +80,7 @@
 - 第七轮 P2 与 D-35 审计（2026-11-15）：故障返回标题由 `GameSessionController.Rebuild()` 重建会话与 AutoEvents，`GameRootTest` 断言 `Generation+1` 且重开新游戏后 event 38 重启；`AudioManager` 仅 BGM/BGS 复制流，SE 用缓存；`EventVm` 未知 soundType 每站点只告警一次。`converter/validate.py` 增写 `reports/database_schema_audit.json`，`DATABASE_SCHEMA_AUDIT_OK fields=18 rows=44 findings=3 needs_retail=0`（§4.29，D-36）；随后零售 `BasicData.wolf` 四文件哈希与 `work/all` 全等，关闭 D-31（D-37）。
 
 - C# 条件注入内容矩阵（2026-11-17）：`ContentMatrixTest` 按 Rust `m13_random_events_injected.rs` 表驱动 18 条运行时用例（16 个 DLC 随机事件 + 特4 海豹）与 15 条 op111 静态门，输出 `CONTENT_MATRIX_TEST_OK cases=18 unique=17 gates=15 external=5`；5 条 DLC 外部门显式登记；111 自然随机池与九结局已于 2026-11-18 由 `M13RandomEventsTest`/`M13AllEndingsTest` 迁入 C#（`M13_RANDOM_EVENTS_TEST_OK cases=23 gates=8 sweep=38 checked=19624 dynamic=12 allowed=8`、`M13_ALL_ENDINGS_TEST_OK cases=15 gates=7`），Rust 矩阵仅保留为 Oracle（§4.40/§4.42，D-50/D-52）。
-- 38 道门槛全绿（M5 新增 setup wizard + 两个性能探针）（`GODOT_GATE_OK`，headless 与 `LWsmf_RENDER=1` 双模式）；`SAVE_LOAD_TEST_OK 107/107`、`SAVE_IMPORT_OK 8/8`、`SAVE_IMPORT_VALIDATION_OK`、`AUDIO_MANAGER_TEST_OK checks=32`、`CLOCK_TEST_OK checks=11`、`SLEEP_SOAK_TEST_OK days=30 checks=61`、`MAP_RUNTIME_TEST_OK 56/56`、`MAP_MESSAGE_TEST_OK 14/14`、`PICTURE_ROUNDTRIP_TEST_OK`、`TERRAIN_TEST_OK`、`MAP_LAYER_TEST_OK`、`SESSION_PARITY_TEST_OK checks=10`、`TRACE_DIFF_OK 2461/2461`、`ROUTE_DIFF_OK 149247/149247`、`PICTURE_STATE_TEST_OK checks=37`、`DAY_MENU_TEST_OK checks=13`、`WEEKEND_MENU_TEST_OK checks=9`、`DATABASE_TEST_OK .../vm-250`、`BATTLE_COMMAND_TEST_OK control_real=0 seeded_real=1`、`AUTO_EVENTS_TEST_OK count=4 start=3 resume=2 gated=1`、`BATTLE_WIRING_TEST_OK rounds=1 result=-1 ce242_pc=415`、`BATTLE_TARGET_TEST_OK selected=1 control_pc=49 enemy_hp=100`、`BATTLE_SKILL_TARGET_TEST_OK selected=1 no_target=1 no_enemy_pc=50`、`H_EVENT_GATE_TEST_OK gates=37 boundaries=59 data_only=1`、`CONTENT_MATRIX_TEST_OK cases=18 unique=17 gates=15 external=5`、`BATTLE_MENU_BRIDGE_TEST_OK rows=8 real=2 rounds=4 turns=3 result=1 pcs=338,645,792,996 pools=3,2,3,2 save_vars=800 save_cells=16800`、`BATTLE_MATRIX_TEST_OK win=1 loss=-1 incap=-2 win_rounds=4 loss_rounds=10`、`BATTLE_ESCAPE_TEST_OK saw191=1 escape=1 saw192=0 ce157=0 rounds=0 v352=0`、`H_SCENE_TEST_OK checks=92 messages=7`、`GAME_ROOT_TEST_OK`、`SIGNAL_STRESS_TEST_OK choices=500 effects=500`、`DATABASE_SCHEMA_AUDIT_OK fields=18 rows=44 findings=3 needs_retail=0`、`COLD_START_DAY_TEST_OK day=2 hour=8 minute=30 weekday=1 pictures=60`、`CE253_DAY_ROUTE_TEST_OK day=5 hour=8 minute=30 rounds=2 turns=1 result=1 seeded=34`、`M13_ALL_ENDINGS_TEST_OK cases=15 gates=7`、`M13_RANDOM_EVENTS_TEST_OK cases=23 gates=8 sweep=38 checked=19624 dynamic=12 allowed=8`、`OP150_NEGATIVE_SCALE_SCAN_OK total=20425 sentinel=474 negative=63 draw=57 move=6 text=0 m100=53 m200=7 m1300=3`、`M4_FULL_ROUTE_TRACE_TEST_OK steps=939630 day=5 hour=8 minute=30 save_load=ok map=1005`、`ROUTE_DIFF_OK 939630/939630`。详见 [`M1_HANDOFF.md`](M1_HANDOFF.md)。
+- 38 道门槛全绿（M5 新增 setup wizard + 两个性能探针）（`GODOT_GATE_OK`，headless 与 `LWsmf_RENDER=1` 双模式）；`SAVE_LOAD_TEST_OK 107/107`、`SAVE_IMPORT_OK 8/8`、`SAVE_IMPORT_VALIDATION_OK`、`AUDIO_MANAGER_TEST_OK checks=32`、`CLOCK_TEST_OK checks=11`、`SLEEP_SOAK_TEST_OK days=30 checks=61`、`MAP_RUNTIME_TEST_OK 56/56`、`MAP_MESSAGE_TEST_OK 14/14`、`PICTURE_ROUNDTRIP_TEST_OK`、`TERRAIN_TEST_OK`、`MAP_LAYER_TEST_OK`、`SESSION_PARITY_TEST_OK checks=10`、`TRACE_DIFF_OK 2461/2461`、`ROUTE_DIFF_OK 149247/149247`、`PICTURE_STATE_TEST_OK checks=37`、`DAY_MENU_TEST_OK checks=13`、`WEEKEND_MENU_TEST_OK checks=9`、`DATABASE_TEST_OK .../vm-250`、`BATTLE_COMMAND_TEST_OK control_real=0 seeded_real=1`、`AUTO_EVENTS_TEST_OK count=4 start=3 resume=2 gated=1`、`BATTLE_WIRING_TEST_OK rounds=1 result=-1 ce242_pc=415`、`BATTLE_TARGET_TEST_OK selected=1 control_pc=49 enemy_hp=100`、`BATTLE_SKILL_TARGET_TEST_OK selected=1 no_target=1 no_enemy_pc=50`、`H_EVENT_GATE_TEST_OK gates=37 boundaries=59 data_only=1`、`CONTENT_MATRIX_TEST_OK cases=18 unique=17 gates=15 external=5`、`BATTLE_MENU_BRIDGE_TEST_OK rows=8 real=2 rounds=4 turns=3 result=1 pcs=338,645,792,996 pools=3,2,3,2 save_vars=800 save_cells=16800`、`BATTLE_MATRIX_TEST_OK win=1 loss=-1 incap=-2 win_rounds=4 loss_rounds=10`、`BATTLE_ESCAPE_TEST_OK saw191=1 escape=1 saw192=0 ce157=0 rounds=0 v352=0`、`H_SCENE_TEST_OK checks=92 messages=7`、`GAME_ROOT_TEST_OK`、`SIGNAL_STRESS_TEST_OK choices=500 effects=500`、`DATABASE_SCHEMA_AUDIT_OK fields=18 rows=44 findings=3 needs_retail=0`、`COLD_START_DAY_TEST_OK day=2 hour=8 minute=30 weekday=1 pictures=60`、`CE253_DAY_ROUTE_TEST_OK day=5 hour=8 minute=30 rounds=2 turns=1 result=1 seeded=34`、`M13_ALL_ENDINGS_TEST_OK cases=15 gates=7`、`M13_RANDOM_EVENTS_TEST_OK cases=23 gates=8 sweep=38 checked=19624 dynamic=12 allowed=8`、`OP150_NEGATIVE_SCALE_SCAN_OK total=20425 sentinel=474 negative=63 draw=57 move=6 text=0 m100=53 m200=7 m1300=3`、`M4_FULL_ROUTE_TRACE_TEST_OK steps=939630 day=5 hour=8 minute=30 save_load=ok map=1005`、`ROUTE_DIFF_OK 939630/939630`。详见 [`handoffs/M1_HANDOFF.md`](handoffs/M1_HANDOFF.md)。
 
 **M5 收口（已完成，2026-11-18）**
 
@@ -90,7 +90,7 @@
 - 发布（2026-11-18 旧无素材包证据；2026-11-19 已改为自带素材）：`tools/package_release.sh` 已 staging `dist/Lwsmf-win64/`（`Lwsmf.exe` 109,372,928 B、`Lwsmf.pck` 84,588 B、`data_Lwsmf_windows_x86_64/` 186 files，总计 206 files / 189,666,077 bytes）；`RELEASE_PACKAGE_OK`、`COPYRIGHT_AUDIT_OK`；发布程序集已剔除 C# 测试类型（`Lwsmf.dll`=237,056 B，测试符号 0）。
 - 90 天 soak：修复 day83 CE305→CE239 战斗链，`SLEEP_SOAK_TEST_OK days=90 checks=181`。
 - 发布策略（2026-11-19）：取消“发布包不含原版素材”限制；`tools/package_release.sh` staging `game_data/` 与 `work/all/`（不含 `save/`），`tools/release_audit.py` 校验必需程序、数据和 manifest 全部 assets；本批未重新打包，`dist/` 仍是旧包。
-- 证据与边界详见 [`M5_HANDOFF.md`](M5_HANDOFF.md)。
+- 证据与边界详见 [`handoffs/M5_HANDOFF.md`](handoffs/M5_HANDOFF.md)。
 
 **历史任务清单（M2/M3，已完成）**
 

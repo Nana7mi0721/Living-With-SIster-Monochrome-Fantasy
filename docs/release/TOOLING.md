@@ -194,10 +194,10 @@ Plan token（`-Plan` 参数）：`w<ms>` 等待 / `c[name]` 整窗抓帧裁客�
 
 ## 9. 相关文档
 
-- [PLAN.md](../PLAN.md) — 当前重写路线图（旧稿见 [docs/archive/PLAN_2026-10-26.md](archive/PLAN_2026-10-26.md)）
-- [docs/FORMAT_SPEC.md](FORMAT_SPEC.md) — 二进制格式规格
-- [docs/OPCODE_SPEC.md](OPCODE_SPEC.md) — 50 条 opcode 语义
-- [docs/ARCHITECTURE.md](ARCHITECTURE.md) — crate 架构与依赖表
-- [docs/BASELINE.json](BASELINE.json) — 机器可校验的基线 oracle（`jq` 已实测可读：550 / 73 / 169831）
-- [docs/research/wolf-decompile-feasibility.md](research/wolf-decompile-feasibility.md) — 逆向可行性调研（2026-10）
-- [docs/research/wolf-bytecode-crosscheck.md](research/wolf-bytecode-crosscheck.md) — 事件字节码语义交叉验证（官方手册 > wolfrpg-map-parser > WolfTL / rpg-maker-clone）
+- [godot/PLAN.md](../godot/PLAN.md) — Godot 阶段重写路线图（历史总体路线图见 [docs/archive/PLAN.md](../archive/PLAN.md)，早期草案见 [docs/archive/PLAN_2026-10-26.md](../archive/PLAN_2026-10-26.md)）
+- [docs/engine/FORMAT_SPEC.md](../engine/FORMAT_SPEC.md) — 二进制格式规格
+- [docs/engine/OPCODE_SPEC.md](../engine/OPCODE_SPEC.md) — 50 条 opcode 语义
+- [docs/ARCHITECTURE.md](../ARCHITECTURE.md) — crate 架构与依赖表
+- [docs/BASELINE.json](../BASELINE.json) — 机器可校验的基线 oracle（`jq` 已实测可读：550 / 73 / 169831）
+- [docs/research/wolf-decompile-feasibility.md](../research/wolf-decompile-feasibility.md) — 逆向可行性调研（2026-10）
+- [docs/research/wolf-bytecode-crosscheck.md](../research/wolf-bytecode-crosscheck.md) — 事件字节码语义交叉验证（官方手册 > wolfrpg-map-parser > WolfTL / rpg-maker-clone）

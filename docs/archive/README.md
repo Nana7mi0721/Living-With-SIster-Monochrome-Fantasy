@@ -10,6 +10,10 @@
 | 文件 | 原位置 | 归档原因 |
 | --- | --- | --- |
 | [`PLAN_2026-10-26.md`](PLAN_2026-10-26.md) | `docs/archive/` | 项目开工前可行性研究与 M0–M5 旧规划 |
+| [`PLAN.md`](PLAN.md) | `docs/plans/PLAN.md` | 早期 Rust Oracle 至 Godot 过渡总路线图（已由 `docs/godot/PLAN.md` 接替） |
+| [`PRE_RELEASE_ORCHESTRATOR_AUDIT.md`](PRE_RELEASE_ORCHESTRATOR_AUDIT.md) | `docs/godot/PRE_RELEASE_ORCHESTRATOR_AUDIT.md` | `9f36abb` 发版前旧审计（已被后续整改与 `lwsmf_prerelease_full_audit_e3c991e5.md` 取代） |
+| [`GEMINI_AUDIT_AND_PLAN_2026-11-14.md`](GEMINI_AUDIT_AND_PLAN_2026-11-14.md) | `docs/godot/audit/` | 2026-11-14 Rust 工作区初始迁移审计底稿 |
+| [`lwsmf_orchestrator_pre_release_tasklist.md`](lwsmf_orchestrator_pre_release_tasklist.md) | `docs/reviews/` | `9f36abb` 发版前任务清单历史出处（已取代） |
 | [`PLAN_RUST_2026-11-04.md`](PLAN_RUST_2026-11-04.md) | 根 `PLAN.md` | Rust 阶段最终路线图与项目终止说明 |
 | [`rust/ENGINE_STRATEGY_2026-11-04.md`](rust/ENGINE_STRATEGY_2026-11-04.md) | `docs/ENGINE_STRATEGY.md` | “暂不迁 Godot”的旧决策，已被 2026-11-14 定稿覆盖 |
 | [`rust/UI_BUG_BACKLOG_2026-11-04.md`](rust/UI_BUG_BACKLOG_2026-11-04.md) | `docs/UI_BUG_BACKLOG.md` | 旧 Rust UI 修复清单；现在只作迁移风险证据 |

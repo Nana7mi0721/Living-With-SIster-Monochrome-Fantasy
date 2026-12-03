@@ -8,6 +8,7 @@
 
 | 文档 | 审查日期 | 范围与主题 | 关键结论与状态 |
 | :--- | :---: | :--- | :--- |
+| [lwsmf_prerelease_full_audit_e3c991e5.md](lwsmf_prerelease_full_audit_e3c991e5.md) | 2026-12-03 | **基线 `e3c991e5` 发版前全量审查与工具链/文档疏通报告** | **正在整改**：覆盖核心 VM/呈现/工具链/CI/283 份文档，检出 3 P0、12 P1（含 `save1自动存档`）、11 P2 与 72 处文档死链 |
 | [lwsmf_final_acceptance_review_b089c073.md](lwsmf_final_acceptance_review_b089c073.md) | 2026-12-03 | **提交 `b089c073`（`D-119`–`D-121`）终审验收与整改报告** | **已闭环**：检出的 `0 P0 / 1 P1 + 3 P2`（Android Sharesheet UUID 子目录保名与递归清理、导出并发单飞守卫、Android LAN IP 预热/锁幂等与 iOS TN3179 全广播网卡探测）均已在本轮整改并通过全量静态与门禁验收；真机 `needs-runtime` 项待侧载实测 |
 | [lwsmf_unified_remediation_plan_4faf3892.md](lwsmf_unified_remediation_plan_4faf3892.md) | 2026-12-03 | **基线 `4faf3892` 轨道 A + 轨道 B 统一无冲突整改执行清单** | **已闭环（`D-119`–`D-121`）**：结合跨端 Deep Research 调研落地轨道 A（4 项游戏内修复）与轨道 B（T1/T2/T3 局域网传档可靠连接、Android 独立 FileProvider 双轨导出/去包名降级、iOS TN3179 触发）全量整改并过门禁 |
 | [lwsmf_acceptance_review_08ebcba0.md](lwsmf_acceptance_review_08ebcba0.md) | 2026-12-03 | **提交 `08ebcba0` 整改验收审查报告（轨道 A / 轨道 B）** | **已闭环（见 `D-120`/`D-121`）**：补齐轨道 A `ImportHboxBundleToSaveDir` `>32` 槽过滤（P1-1）、多跳过提示合并（P2-1）、拖拽按钮焦点释放（P2-2）、文档台账同步（P2-3）及轨道 B（T1–T3）全部交付物 |
@@ -99,4 +100,4 @@
 
 | 文档 | 状态 | 说明 |
 | :--- | :---: | :--- |
-| [lwsmf_orchestrator_pre_release_tasklist.md](lwsmf_orchestrator_pre_release_tasklist.md) | 已取代 | 仅保留为 [PRE_RELEASE_ORCHESTRATOR_AUDIT.md](../godot/PRE_RELEASE_ORCHESTRATOR_AUDIT.md) 的任务清单出处；不再作为执行依据 |
+| [../archive/lwsmf_orchestrator_pre_release_tasklist.md](../archive/lwsmf_orchestrator_pre_release_tasklist.md) | 已归档 | 仅保留为 [PRE_RELEASE_ORCHESTRATOR_AUDIT.md](../archive/PRE_RELEASE_ORCHESTRATOR_AUDIT.md) 的任务清单出处；不再作为执行依据 |

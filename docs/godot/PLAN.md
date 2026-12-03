@@ -86,7 +86,7 @@ oracle/                    # Rust trace/夹具/对拍脚本；开发期
 
 ## 4. M1 首个纵向切片（已完成）
 
-> 交接证据与边界：[`M1_HANDOFF.md`](M1_HANDOFF.md)
+> 交接证据与边界：[`M1_HANDOFF.md`](handoffs/M1_HANDOFF.md)
 
 切片范围固定为：
 
@@ -162,7 +162,7 @@ oracle/                    # Rust trace/夹具/对拍脚本；开发期
 
 ## 4.5 M5 收口与发布（2026-11-18，2026-11-19 调整发布策略）
 
-> 交接证据与边界：[M5_HANDOFF.md](M5_HANDOFF.md)
+> 交接证据与边界：[M5_HANDOFF.md](handoffs/M5_HANDOFF.md)
 
 - [x] 转换器一键入口：`converter/cli.py` 的 `stage all` 严格按 manifest → programs → database → map-tiles → validate 执行，任一阶段失败立即停止；`converter/convert.bat` 自动定位仓库根。`python -m pytest converter/tests -q` = 38 passed / 54 subtests；真实 `work/all` 转换输出 `CONVERT_ALL_OK files=18 assets=276`，validate 69/69。
 - [x] 安装引导：`godot/presentation_gd/SetupWizard.gd` 检查 7 个 BasicData 文件与 MapData 至少一个 `.mps`，支持路径选择、后台调用 converter 与状态轮询；`GameRoot._ready()` 在数据缺失时进入 `setup` 阶段，完成后 deferred reload。`SETUP_WIZARD_TEST_OK`、`GAME_ROOT_TEST_OK`。

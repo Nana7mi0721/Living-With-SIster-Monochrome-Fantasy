@@ -1,6 +1,6 @@
 # 中文双轨方案（官方校对轨 + 彼梦精翻轨）草案
 
-> 2026-11-02 起草。背景：用户引入安卓彼梦精翻仓库（ArchiDreamZ/Living_With_Sister-Monochrome_Fantasy-Android-Chinese_localization，分支 Archi），语料已抽取到 work/translation/（见 [work/translation/REPORT.md](../../work/translation/REPORT.md)）。本文只给方案，未改源码。用户原话要点（m00888）：
+> 2026-11-02 起草。背景：用户引入安卓彼梦精翻仓库（ArchiDreamZ/Living_With_Sister-Monochrome_Fantasy-Android-Chinese_localization，分支 Archi），语料已抽取到 `work/translation/`（本地索引 `work/translation/REPORT.md`，已由 `.gitignore` 隔离）。本文只给方案，未改源码。用户原话要点（m00888）：
 > - 保留**两套中文**：一套**官方**（神乐/Kagura，需校对，官方也可能有误），一套**彼梦精翻**。
 > - **文字贴图**：若安卓精翻仓库给的是压缩后图片、质量不如官方，则**贴图内名词采用官方中文**。
 > - **台词**：使用**彼梦精翻**；但若台词里指向了某张文字贴图的文字，则**替换为官方的标准用词**（与贴图保持一致的术语）。

@@ -10,7 +10,7 @@
 
 ## 推荐入口（想快速了解某个结论）
 
-- 最新综合：[`../HANDOFF_M13.md`](../HANDOFF_M13.md)
+- 最新综合：[`../milestones/HANDOFF_M13.md`](../milestones/HANDOFF_M13.md)
 - 完整路线：[`M9_FULL_ROUTE.md`](M9_FULL_ROUTE.md)（标题→day5 08:30）
 - opcode 111 落地：[`M10_OPCODE_111_LANDING.md`](M10_OPCODE_111_LANDING.md)、[`M10_REBASELINE_REVIEW.md`](M10_REBASELINE_REVIEW.md)
 - 战斗/H/地图边界：[`M9_BATTLE_ROUND_GAP.md`](M9_BATTLE_ROUND_GAP.md)、[`M9_BATTLE_LIVE_BRIDGE.md`](M9_BATTLE_LIVE_BRIDGE.md)、[`M9_HSCENE_LOOP.md`](M9_HSCENE_LOOP.md)
