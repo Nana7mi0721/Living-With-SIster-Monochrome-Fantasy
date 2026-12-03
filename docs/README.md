@@ -98,6 +98,7 @@ Godot 4.7.2 Mono 架构、视口呈现与运行时交互规范：
 系统性代码审查（Code Review）、跨仓库审计与缺陷追踪记录：
 
 - [reviews/README.md](reviews/README.md) — 代码审查台账总览索引
+- [reviews/lwsmf_final_acceptance_review_b089c073.md](reviews/lwsmf_final_acceptance_review_b089c073.md) — **现行·闭环**：提交 `b089c073`（`D-119`–`D-121`）终审验收（`0 P0 / 1 P1 + 3 P2` 均已在本轮整改闭环，真机 `needs-runtime` 项待侧载/真机实测）
 - [reviews/lwsmf_unified_remediation_plan_4faf3892.md](reviews/lwsmf_unified_remediation_plan_4faf3892.md) — **现行·闭环**：基线 `4faf3892` 轨道 A + 轨道 B（T1/T2/T3）统一无冲突整改执行清单（已全部落地，见 `D-119`–`D-121`）
 - [reviews/lwsmf_acceptance_review_08ebcba0.md](reviews/lwsmf_acceptance_review_08ebcba0.md) — **现行·闭环**：提交 `08ebcba0` 验收审查与轨道 A（P1-1/P2-1..3）+ 轨道 B（T1–T3）补齐闭环报告（见 `D-120`–`D-121`）
 - [reviews/lwsmf_ingame_bugs_and_sysnet_research_brief.md](reviews/lwsmf_ingame_bugs_and_sysnet_research_brief.md) — **现行·已转化闭环**：基线 `edb6e906` 实机 4 项游戏内 Bug（轨道 A 已落盘 `D-119`）与系统/网络专题（经 Deep Research 转化为轨道 B 并已落盘 `D-120`/`D-121`）

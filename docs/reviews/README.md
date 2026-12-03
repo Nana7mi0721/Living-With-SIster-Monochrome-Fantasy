@@ -8,6 +8,7 @@
 
 | 文档 | 审查日期 | 范围与主题 | 关键结论与状态 |
 | :--- | :---: | :--- | :--- |
+| [lwsmf_final_acceptance_review_b089c073.md](lwsmf_final_acceptance_review_b089c073.md) | 2026-12-03 | **提交 `b089c073`（`D-119`–`D-121`）终审验收与整改报告** | **已闭环**：检出的 `0 P0 / 1 P1 + 3 P2`（Android Sharesheet UUID 子目录保名与递归清理、导出并发单飞守卫、Android LAN IP 预热/锁幂等与 iOS TN3179 全广播网卡探测）均已在本轮整改并通过全量静态与门禁验收；真机 `needs-runtime` 项待侧载实测 |
 | [lwsmf_unified_remediation_plan_4faf3892.md](lwsmf_unified_remediation_plan_4faf3892.md) | 2026-12-03 | **基线 `4faf3892` 轨道 A + 轨道 B 统一无冲突整改执行清单** | **已闭环（`D-119`–`D-121`）**：结合跨端 Deep Research 调研落地轨道 A（4 项游戏内修复）与轨道 B（T1/T2/T3 局域网传档可靠连接、Android 独立 FileProvider 双轨导出/去包名降级、iOS TN3179 触发）全量整改并过门禁 |
 | [lwsmf_acceptance_review_08ebcba0.md](lwsmf_acceptance_review_08ebcba0.md) | 2026-12-03 | **提交 `08ebcba0` 整改验收审查报告（轨道 A / 轨道 B）** | **已闭环（见 `D-120`/`D-121`）**：补齐轨道 A `ImportHboxBundleToSaveDir` `>32` 槽过滤（P1-1）、多跳过提示合并（P2-1）、拖拽按钮焦点释放（P2-2）、文档台账同步（P2-3）及轨道 B（T1–T3）全部交付物 |
 | [lwsmf_ingame_bugs_and_sysnet_research_brief.md](lwsmf_ingame_bugs_and_sysnet_research_brief.md) | 2026-12-03 | **基线 `edb6e906` 实机 4 项游戏内 Bug 审查与系统/网络 Deep Research 调研清单** | **已全项转化闭环**：第一部分轨道 A 4 项游戏内修复已落盘 `D-119`；第二部分系统/网络专题经 Deep Research 转化为 `lwsmf_unified_remediation_plan_4faf3892.md` 轨道 B 方案并已落盘 `D-120` / `D-121` |
