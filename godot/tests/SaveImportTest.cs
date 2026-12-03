@@ -92,6 +92,12 @@ public partial class SaveImportTest : Node
             return;
         }
 
+        if (!TryLanUploadServerTests())
+        {
+            GetTree().Quit(12);
+            return;
+        }
+
         GD.Print($"SAVE_IMPORT_OK 8/8 retail saves verified and exported to {reportPath}");
         GetTree().Quit(0);
     }
@@ -2221,12 +2227,26 @@ public partial class SaveImportTest : Node
             var bundleObj = new Dictionary<string, string>
             {
                 ["RPG File2"] = LzStringCodec.CompressToBase64(zeroFramesSlotJson),
+                ["RPG File35"] = LzStringCodec.CompressToBase64(zeroFramesSlotJson),
                 ["RPG Global"] = globalCompressed,
             };
             File.WriteAllText(bundlePath, JsonSerializer.Serialize(bundleObj, LwsmfJsonContext.SaveIndented.DictionaryStringString), AtomicFileIo.Utf8NoBom);
             if (controller.ImportHboxBundleToSaveDir(bundlePath) <= 0)
             {
                 GD.PrintErr($"PLAYTIME_SLOT_FAILED: ImportHboxBundleToSaveDir failed: {controller.LastError}");
+                return false;
+            }
+            if (File.Exists(Path.Combine(saveDir, "save_35.json")))
+            {
+                GD.PrintErr("PLAYTIME_SLOT_FAILED: out-of-range RPG File35 must not write save_35.json");
+                return false;
+            }
+            SaveState? sysAfterBundle = SaveCodec.Read(Path.Combine(saveDir, "System.json"));
+            if (sysAfterBundle != null
+                && ((sysAfterBundle.Vars.Count > 0 && sysAfterBundle.Vars[0] == 35)
+                    || (sysAfterBundle.Vars.Count > 546 && sysAfterBundle.Vars[546] == 35)))
+            {
+                GD.PrintErr("PLAYTIME_SLOT_FAILED: System.json marker polluted by out-of-range slot 35");
                 return false;
             }
             SaveState? importedSlot2 = SaveCodec.Read(Path.Combine(saveDir, "save_02.json"));
@@ -2281,6 +2301,143 @@ public partial class SaveImportTest : Node
         }
 
         GD.Print("PLAYTIME_AND_SLOT_LIMIT_OK");
+        return true;
+    }
+
+    private bool TryLanUploadServerTests()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"lwsmf_lan_test_{System.Environment.ProcessId}");
+        var server = new LanSaveUploadServer();
+        try
+        {
+            server.SetStagingRoot(tempDir);
+
+            // 1. Virtual, cellular, loopback, and link-local NIC filtering + Android/iOS weighting.
+            var androidMix = new[]
+            {
+                new LanSaveUploadServer.LanAdapterDescriptor("rmnet0", "Cellular", "10.120.0.5", true, false, false, false, true),
+                new LanSaveUploadServer.LanAdapterDescriptor("ccmni0", "MediaTek", "10.120.0.6", true, false, false, false, false),
+                new LanSaveUploadServer.LanAdapterDescriptor("pdp_ip0", "Cellular", "10.120.0.7", true, false, false, false, false),
+                new LanSaveUploadServer.LanAdapterDescriptor("ap1", "Virtual AP1", "192.168.49.1", true, false, true, false, false),
+                new LanSaveUploadServer.LanAdapterDescriptor("ipsec0", "IPSec", "10.8.0.2", true, false, false, false, false),
+                new LanSaveUploadServer.LanAdapterDescriptor("ppp0", "PPP", "10.9.0.2", true, false, false, false, false),
+                new LanSaveUploadServer.LanAdapterDescriptor("ap0", "SoftAP", "192.168.43.1", true, false, true, false, false),
+                new LanSaveUploadServer.LanAdapterDescriptor("wlan0", "Wi-Fi", "192.168.1.88", true, false, true, false, false),
+                new LanSaveUploadServer.LanAdapterDescriptor("eth9", "LinkLocal", "169.254.12.3", true, false, false, true, false),
+                new LanSaveUploadServer.LanAdapterDescriptor("eth8", "Down", "192.168.1.99", false, false, false, true, false),
+            };
+            var androidPicked = LanSaveUploadServer.SelectPreferredLanCandidates(androidMix, isAndroid: true, isIos: false);
+            if (androidPicked.Count != 2
+                || androidPicked[0].Ip != "192.168.1.88" || androidPicked[0].Source != "wifi"
+                || androidPicked[1].Ip != "192.168.43.1" || androidPicked[1].Source != "hotspot")
+            {
+                GD.PrintErr($"LAN_UPLOAD_TEST_FAILED: Android NIC weighting/filtering mismatch (count={androidPicked.Count})");
+                return false;
+            }
+
+            var iosMix = new[]
+            {
+                new LanSaveUploadServer.LanAdapterDescriptor("awdl0", "AWDL", "192.168.99.1", true, false, true, false, false),
+                new LanSaveUploadServer.LanAdapterDescriptor("llw0", "LLW", "192.168.99.2", true, false, true, false, false),
+                new LanSaveUploadServer.LanAdapterDescriptor("anpi0", "ANPI", "192.168.99.3", true, false, false, true, false),
+                new LanSaveUploadServer.LanAdapterDescriptor("utun0", "VPN", "10.10.0.1", true, false, false, false, false),
+                new LanSaveUploadServer.LanAdapterDescriptor("pdp_ip0", "WWAN", "10.10.0.2", true, false, false, false, false),
+                new LanSaveUploadServer.LanAdapterDescriptor("bridge100", "Hotspot", "172.20.10.1", true, false, false, true, false),
+                new LanSaveUploadServer.LanAdapterDescriptor("en0", "Wi-Fi", "192.168.2.42", true, false, true, false, false),
+            };
+            var iosPicked = LanSaveUploadServer.SelectPreferredLanCandidates(iosMix, isAndroid: false, isIos: true);
+            if (iosPicked.Count != 2
+                || iosPicked[0].Ip != "192.168.2.42" || iosPicked[0].Source != "wifi"
+                || iosPicked[1].Ip != "172.20.10.1" || iosPicked[1].Source != "hotspot")
+            {
+                GD.PrintErr($"LAN_UPLOAD_TEST_FAILED: iOS NIC weighting/filtering mismatch (count={iosPicked.Count})");
+                return false;
+            }
+
+            // 2. External LAN candidates injection: iOS object + Android array + empty fallback.
+            server.SetExternalLanCandidatesJson("{\"wifi\":\"192.168.1.50\",\"hotspot\":\"172.20.10.1\"}");
+            Godot.Collections.Dictionary iosStart = server.StartServer();
+            if (!iosStart["ok"].AsBool()
+                || iosStart["error_code"].AsString() != ""
+                || iosStart["lan_source"].AsString() != "wifi"
+                || !iosStart["has_lan_ip"].AsBool()
+                || !iosStart["url"].AsString().StartsWith("http://192.168.1.50:", StringComparison.Ordinal))
+            {
+                GD.PrintErr($"LAN_UPLOAD_TEST_FAILED: StartServer iOS external candidates mismatch: error={iosStart["error"].AsString()}");
+                return false;
+            }
+            int boundPort = iosStart["port"].AsInt32();
+            if (boundPort <= 0)
+            {
+                GD.PrintErr($"LAN_UPLOAD_TEST_FAILED: invalid bound port {boundPort}");
+                return false;
+            }
+            var urls = iosStart["all_urls"].AsGodotArray();
+            var urlSources = iosStart["url_sources"].AsGodotArray();
+            if (urls.Count != 2 || urlSources.Count != 2
+                || urlSources[0].AsString() != "wifi"
+                || urlSources[1].AsString() != "hotspot"
+                || !urls[1].AsString().Contains("172.20.10.1", StringComparison.Ordinal))
+            {
+                GD.PrintErr("LAN_UPLOAD_TEST_FAILED: iOS external candidate order/sources mismatch");
+                return false;
+            }
+            server.StopServer();
+
+            server.SetExternalLanCandidatesJson("[\"10.0.0.8\",\"127.0.0.1\",\"169.254.1.2\"]");
+            Godot.Collections.Dictionary androidStart = server.StartServer();
+            if (!androidStart["ok"].AsBool()
+                || androidStart["lan_source"].AsString() != "native"
+                || androidStart["all_urls"].AsGodotArray().Count != 1
+                || !androidStart["url"].AsString().StartsWith("http://10.0.0.8:", StringComparison.Ordinal))
+            {
+                GD.PrintErr("LAN_UPLOAD_TEST_FAILED: Android external candidates mismatch");
+                return false;
+            }
+            server.StopServer();
+
+            server.SetExternalLanCandidatesJson("");
+            Godot.Collections.Dictionary fallbackStart = server.StartServer();
+            if (!fallbackStart["ok"].AsBool() || fallbackStart["error_code"].AsString() != "")
+            {
+                GD.PrintErr($"LAN_UPLOAD_TEST_FAILED: empty candidate fallback failed: {fallbackStart["error"].AsString()}");
+                return false;
+            }
+            server.StopServer();
+
+            // 3. WeChat in-app browser overlay + copy link fallback in generated HTML.
+            string html = LanSaveUploadServer.BuildUploadPageHtml("123456");
+            if (!html.Contains("MicroMessenger", StringComparison.Ordinal)
+                || !html.Contains("wechatMask", StringComparison.Ordinal)
+                || !html.Contains("copyUrlBtn", StringComparison.Ordinal)
+                || !html.Contains("navigator.clipboard", StringComparison.Ordinal)
+                || !html.Contains("execCommand", StringComparison.Ordinal)
+                || !html.Contains("window.prompt", StringComparison.Ordinal))
+            {
+                GD.PrintErr("LAN_UPLOAD_TEST_FAILED: upload HTML missing WeChat overlay or copy fallback");
+                return false;
+            }
+
+            // 4. Binary download response headers for save export/download safety.
+            string dlHeaders = LanSaveUploadServer.BuildBinaryDownloadHeaders("my ../save\\test.sav", 42);
+            if (!dlHeaders.Contains("Content-Type: application/octet-stream\r\n", StringComparison.Ordinal)
+                || !dlHeaders.Contains("Content-Disposition: attachment; filename=\"", StringComparison.Ordinal)
+                || !dlHeaders.Contains("filename*=UTF-8''", StringComparison.Ordinal)
+                || !dlHeaders.Contains("X-Content-Type-Options: nosniff\r\n", StringComparison.Ordinal)
+                || !dlHeaders.Contains("Content-Length: 42\r\n", StringComparison.Ordinal)
+                || dlHeaders.Contains("..", StringComparison.Ordinal))
+            {
+                GD.PrintErr("LAN_UPLOAD_TEST_FAILED: binary download headers validation failed");
+                return false;
+            }
+        }
+        finally
+        {
+            try { server.StopServer(); } catch { }
+            try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch (IOException) { }
+        }
+
+        GD.Print("LAN_UPLOAD_SERVER_TESTS_OK");
         return true;
     }
 }

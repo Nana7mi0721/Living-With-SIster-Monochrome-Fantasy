@@ -121,10 +121,16 @@ var _transfer_list_scroll: ScrollContainer
 var _transfer_batch_scroll: ScrollContainer
 var _transfer_export_step2_view: VBoxContainer
 var _transfer_export_scope_lbl: Label
+var _transfer_export_fmt_col: VBoxContainer
 var _transfer_fmt_steam_btn: Button
 var _transfer_fmt_dlsite_btn: Button
 var _transfer_fmt_hbox_btn: Button
 var _transfer_fmt_native_btn: Button
+var _transfer_android_export_box: VBoxContainer
+var _transfer_android_export_label: Label
+var _transfer_android_share_btn: Button
+var _transfer_android_local_btn: Button
+var _transfer_android_fallback_hint: Label
 var _transfer_open := false
 var _transfer_view := "main"
 var _transfer_save_dir := ""
@@ -135,6 +141,9 @@ var _transfer_existing_slots_cache: Dictionary = {}
 var _export_scope := "all"
 var _export_slot := 1
 var _export_format_id := "steam.wolf"
+var _pending_android_export_name := ""
+var _pending_android_export_filters: PackedStringArray = PackedStringArray()
+var _android_export_temp_dir := ""
 var _pending_import_path := ""
 var _pending_import_is_temp := false
 var _pending_orig_leaf := ""
@@ -145,16 +154,21 @@ var _pending_multi_items: Array[Dictionary] = []
 var _file_dialog: FileDialog
 var _file_dialog_mode := ""
 var _ios_picker: Object = null
+var _ios_lan_bridge: Object = null
+var _ios_lan_bridge_override: Object = null
 var _ios_picker_mode := ""
 var _ios_picker_last_error := ""
 var _ios_export_temp_dir := ""
 var _ios_feature_override: int = -1
 var _android_feature_override: int = -1
+var _native_file_dialog_override: int = -1
 var _android_importer_override: Object = null
 var _lan_server: Object = null
 var _lan_server_active := false
+var _lan_android_monitoring := false
 var _lan_urls: PackedStringArray = PackedStringArray()
 var _lan_url_index := 0
+var _lan_ip_labels: Dictionary = {}
 var _lan_staging_root_override := ""
 var _touch_scroll_target: ScrollContainer = null
 var _touch_scroll_finger: int = -1
@@ -377,6 +391,28 @@ func _modal_scroll_containers() -> Array[ScrollContainer]:
 	return out
 
 
+func _clear_touch_scroll_child_press_state(target: Control) -> void:
+	if target == null or not is_instance_valid(target):
+		return
+	if is_inside_tree() and get_viewport() != null:
+		var focus_owner := get_viewport().gui_get_focus_owner()
+		if focus_owner != null and (focus_owner == target or target.is_ancestor_of(focus_owner)):
+			focus_owner.release_focus()
+	var stack: Array[Node] = [target]
+	while not stack.is_empty():
+		var node: Node = stack.pop_back()
+		for child in node.get_children():
+			stack.append(child)
+		if node is BaseButton:
+			var btn := node as BaseButton
+			if btn.has_focus():
+				btn.release_focus()
+			btn.notification(Control.NOTIFICATION_MOUSE_EXIT)
+			if not btn.toggle_mode and not btn.disabled:
+				btn.disabled = true
+				btn.disabled = false
+
+
 func _handle_modal_touch_scroll(event: InputEvent) -> bool:
 	if event is InputEventScreenTouch:
 		var touch := event as InputEventScreenTouch
@@ -408,6 +444,7 @@ func _handle_modal_touch_scroll(event: InputEvent) -> bool:
 			return false
 		if not _touch_scroll_dragging and absf(drag.position.y - _touch_scroll_start_y) >= TOUCH_SCROLL_DRAG_THRESHOLD_PX:
 			_touch_scroll_dragging = true
+			_clear_touch_scroll_child_press_state(_touch_scroll_target)
 		if _touch_scroll_dragging:
 			var delta_y := drag.position.y - _touch_scroll_last_y
 			_touch_scroll_last_y = drag.position.y
@@ -1748,7 +1785,7 @@ func _build_save_transfer() -> void:
 	lan_row.add_child(lan_info_col)
 
 	_lan_guide_label = Label.new()
-	_lan_guide_label.text = "用电脑或另一台手机浏览器扫码上传（保持当前页面前台常驻）"
+	_lan_guide_label.text = "请使用系统相机 / Safari / 系统浏览器扫码上传（避免微信内置浏览器拦截，保持当前页面前台常驻）；若开启全局代理/VPN 请绕过局域网段"
 	_lan_guide_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_lan_guide_label.add_theme_font_override("font", UiSkin.bold_font())
 	_lan_guide_label.add_theme_font_size_override("font_size", 16)
@@ -1976,6 +2013,7 @@ func _build_save_transfer() -> void:
 	fmt_col.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	fmt_col.alignment = BoxContainer.ALIGNMENT_CENTER
 	fmt_col.add_theme_constant_override("separation", 10)
+	_transfer_export_fmt_col = fmt_col
 	_transfer_export_step2_view.add_child(fmt_col)
 
 	_transfer_fmt_steam_btn = Button.new()
@@ -2002,6 +2040,43 @@ func _build_save_transfer() -> void:
 	_transfer_fmt_native_btn.pressed.connect(func() -> void: _on_export_format_chosen("native.json"))
 	fmt_col.add_child(_transfer_fmt_native_btn)
 
+	_transfer_android_export_box = VBoxContainer.new()
+	_transfer_android_export_box.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_transfer_android_export_box.alignment = BoxContainer.ALIGNMENT_CENTER
+	_transfer_android_export_box.add_theme_constant_override("separation", 12)
+	_transfer_android_export_box.visible = false
+	_transfer_export_step2_view.add_child(_transfer_android_export_box)
+
+	_transfer_android_export_label = Label.new()
+	_transfer_android_export_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_transfer_android_export_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_transfer_android_export_label.add_theme_font_override("font", UiSkin.font())
+	_transfer_android_export_label.add_theme_font_size_override("font_size", 15)
+	_transfer_android_export_label.add_theme_color_override("font_color", Color(0.88, 0.92, 0.98, 1.0))
+	_transfer_android_export_box.add_child(_transfer_android_export_label)
+
+	_transfer_android_share_btn = Button.new()
+	_transfer_android_share_btn.text = "系统分享（微信 / QQ / 其他应用）"
+	_style_modal_button(_transfer_android_share_btn, boxes, Vector2(440, 48), 16)
+	_transfer_android_share_btn.pressed.connect(_execute_android_sharesheet_export)
+	_transfer_android_export_box.add_child(_transfer_android_share_btn)
+
+	_transfer_android_local_btn = Button.new()
+	_transfer_android_local_btn.text = "保存到手机目录"
+	_style_modal_button(_transfer_android_local_btn, boxes, Vector2(440, 48), 16)
+	_transfer_android_local_btn.pressed.connect(_execute_android_local_export)
+	_transfer_android_export_box.add_child(_transfer_android_local_btn)
+
+	_transfer_android_fallback_hint = Label.new()
+	_transfer_android_fallback_hint.text = "当前未启用完整导出插件，「系统分享」已隐藏；请直接点击「保存到手机目录」或使用「局域网扫码传档」。"
+	_transfer_android_fallback_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_transfer_android_fallback_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_transfer_android_fallback_hint.add_theme_font_override("font", UiSkin.font())
+	_transfer_android_fallback_hint.add_theme_font_size_override("font_size", 13)
+	_transfer_android_fallback_hint.add_theme_color_override("font_color", Color(0.86, 0.78, 0.56, 1.0))
+	_transfer_android_fallback_hint.visible = false
+	_transfer_android_export_box.add_child(_transfer_android_fallback_hint)
+
 	var step2_footer := HBoxContainer.new()
 	step2_footer.add_theme_constant_override("separation", 20)
 	step2_footer.alignment = BoxContainer.ALIGNMENT_CENTER
@@ -2010,7 +2085,7 @@ func _build_save_transfer() -> void:
 	var step2_prev_btn := Button.new()
 	step2_prev_btn.text = "上一步"
 	_style_modal_button(step2_prev_btn, boxes, Vector2(148, 40), 16)
-	step2_prev_btn.pressed.connect(_open_export_step1)
+	step2_prev_btn.pressed.connect(_on_export_step2_back)
 	step2_footer.add_child(step2_prev_btn)
 
 	var step2_cancel_btn := Button.new()
@@ -2111,6 +2186,7 @@ func close_save_transfer() -> void:
 		_ios_picker_mode = "abandoned"
 	else:
 		_cleanup_ios_export_temp()
+	_cleanup_android_export_temp()
 	_clear_pending_import()
 	_set_transfer_view("main")
 	if _transfer_root != null:
@@ -2123,6 +2199,7 @@ func _exit_tree() -> void:
 	stop_lan_upload_server()
 	_ios_picker_mode = ""
 	_cleanup_ios_export_temp()
+	_cleanup_android_export_temp()
 	_clear_pending_import()
 
 
@@ -2130,6 +2207,8 @@ func on_app_paused() -> void:
 	_reset_touch_scroll()
 	if _lan_server_active:
 		stop_lan_upload_server("应用已切入后台，局域网扫码传档服务已停止，请重新开启。")
+	else:
+		_stop_android_lan_monitor()
 
 
 func is_lan_upload_active() -> bool:
@@ -2163,17 +2242,87 @@ func _ensure_lan_server() -> Object:
 	return _lan_server
 
 
+func _get_ios_lan_bridge() -> Object:
+	if _ios_lan_bridge_override != null:
+		return _ios_lan_bridge_override
+	if _ios_picker != null:
+		return _ios_picker
+	if not _is_ios_platform() or _IosFilePickerBridge == null:
+		return null
+	if _ios_lan_bridge == null:
+		_ios_lan_bridge = _IosFilePickerBridge.new()
+	return _ios_lan_bridge
+
+
+func _stop_android_lan_monitor() -> void:
+	if not _lan_android_monitoring:
+		return
+	_lan_android_monitoring = false
+	var android_importer := _get_android_importer()
+	if android_importer != null and android_importer.has_method("stop_lan_ip_monitor"):
+		android_importer.call("stop_lan_ip_monitor")
+
+
+static func _extract_url_host(url: String) -> String:
+	var s := url.strip_edges()
+	var scheme_idx := s.find("://")
+	if scheme_idx >= 0:
+		s = s.substr(scheme_idx + 3)
+	var slash_idx := s.find("/")
+	if slash_idx >= 0:
+		s = s.substr(0, slash_idx)
+	var colon_idx := s.rfind(":")
+	if colon_idx > 0 and not s.begins_with("["):
+		s = s.substr(0, colon_idx)
+	return s.strip_edges()
+
+
 func _start_lan_qr_session() -> void:
+	_stop_android_lan_monitor()
+	_lan_ip_labels.clear()
 	var srv := _ensure_lan_server()
 	if srv == null or not srv.has_method("StartServer"):
 		_lan_server_active = false
 		_sync_lan_qr_no_ip("无法初始化局域网上传服务。")
 		return
+	if srv.has_method("SetExternalLanCandidatesJson"):
+		srv.call("SetExternalLanCandidatesJson", "")
+	if _is_android_platform():
+		var android_importer := _get_android_importer()
+		if android_importer != null:
+			if android_importer.has_method("start_lan_ip_monitor"):
+				android_importer.call("start_lan_ip_monitor")
+				_lan_android_monitoring = true
+			if android_importer.has_method("get_lan_ipv4_list"):
+				var cand_json := str(android_importer.call("get_lan_ipv4_list")).strip_edges()
+				if not cand_json.is_empty() and srv.has_method("SetExternalLanCandidatesJson"):
+					srv.call("SetExternalLanCandidatesJson", cand_json)
+	elif _is_ios_platform():
+		var ios_bridge := _get_ios_lan_bridge()
+		if ios_bridge != null:
+			if ios_bridge.has_method("TriggerLocalNetworkPrivacyAlert"):
+				ios_bridge.call("TriggerLocalNetworkPrivacyAlert")
+			if ios_bridge.has_method("GetClassifiedLanIpsJson"):
+				var ios_ips_json := str(ios_bridge.call("GetClassifiedLanIpsJson")).strip_edges()
+				var parsed_ips: Variant = JSON.parse_string(ios_ips_json) if not ios_ips_json.is_empty() else null
+				if parsed_ips is Dictionary:
+					var d_ips: Dictionary = parsed_ips
+					var wifi_ip := str(d_ips.get("wifi", "")).strip_edges()
+					var hotspot_ip := str(d_ips.get("hotspot", "")).strip_edges()
+					if not wifi_ip.is_empty():
+						_lan_ip_labels[wifi_ip] = "（Wi-Fi）"
+					if not hotspot_ip.is_empty():
+						_lan_ip_labels[hotspot_ip] = "（个人热点）"
+					if (not wifi_ip.is_empty() or not hotspot_ip.is_empty()) and srv.has_method("SetExternalLanCandidatesJson"):
+						srv.call("SetExternalLanCandidatesJson", ios_ips_json)
+
 	var res_var: Variant = srv.call("StartServer")
 	var res: Dictionary = res_var if res_var is Dictionary else {}
 	var ok := bool(res.get("ok", false))
 	var has_lan := bool(res.get("has_lan_ip", false))
 	var err := str(res.get("error", ""))
+	var err_code := str(res.get("error_code", "")).strip_edges()
+	var lan_source := str(res.get("lan_source", "")).strip_edges()
 	var urls := PackedStringArray()
 	var raw_urls: Variant = res.get("all_urls", [])
 	if raw_urls is Array:
@@ -2189,8 +2338,19 @@ func _start_lan_qr_session() -> void:
 	_lan_url_index = 0
 	if not ok:
 		_lan_server_active = false
-		_sync_lan_qr_no_ip("无法启动局域网传档服务：%s" % (err if not err.is_empty() else "端口绑定失败"))
+		_stop_android_lan_monitor()
+		if err_code == "EACCES":
+			_sync_lan_qr_no_ip("网络权限被拒（EACCES）：当前应用缺少局域网监听权限（INTERNET），请确认使用完整权限版本或检查系统网络权限设置。")
+		else:
+			_sync_lan_qr_no_ip("无法启动局域网传档服务：%s" % (err if not err.is_empty() else "端口绑定失败"))
 		return
+	if not primary.is_empty():
+		var primary_host := _extract_url_host(primary)
+		if not primary_host.is_empty() and not _lan_ip_labels.has(primary_host):
+			if lan_source == "wifi":
+				_lan_ip_labels[primary_host] = "（Wi-Fi）"
+			elif lan_source == "hotspot":
+				_lan_ip_labels[primary_host] = "（个人热点）"
 	_lan_server_active = true
 	if not has_lan or _lan_urls.is_empty():
 		_sync_lan_qr_no_ip("未检测到可用的局域网 IP（请确认设备已连接同一 Wi-Fi 后点击「重新开启」）。")
@@ -2199,7 +2359,7 @@ func _start_lan_qr_session() -> void:
 		_lan_retry_btn.visible = false
 	_apply_selected_lan_url()
 	if _transfer_status != null:
-		_transfer_status.text = "服务已启动：请用电脑或另一台手机浏览器扫码或访问上方地址上传存档。"
+		_transfer_status.text = "服务已启动：请使用系统相机 / Safari / 系统浏览器扫码上传（若开 VPN 请绕过局域网段）。"
 
 
 func _sync_lan_qr_no_ip(message: String) -> void:
@@ -2225,13 +2385,17 @@ func _apply_selected_lan_url() -> void:
 		return
 	_lan_url_index = clampi(_lan_url_index, 0, _lan_urls.size() - 1)
 	var cur_url := _lan_urls[_lan_url_index]
+	var cur_host := _extract_url_host(cur_url)
+	var source_tag := str(_lan_ip_labels.get(cur_host, ""))
 	if _lan_qr_texture_rect != null:
 		_lan_qr_texture_rect.texture = _QrCodeGenerator.create_texture(cur_url, 6, 4)
 	if _lan_url_label != null:
-		_lan_url_label.text = cur_url
+		_lan_url_label.text = cur_url + (("  " + source_tag) if not source_tag.is_empty() else "")
 	if _lan_nic_label != null:
 		if _lan_urls.size() > 1:
-			_lan_nic_label.text = "检测到 %d 个局域网地址（当前 %d/%d），若扫码无法访问请点击「切换网卡」" % [_lan_urls.size(), _lan_url_index + 1, _lan_urls.size()]
+			_lan_nic_label.text = "检测到 %d 个局域网地址（当前 %d/%d%s），若扫码无法访问请点击「切换网卡」" % [_lan_urls.size(), _lan_url_index + 1, _lan_urls.size(), source_tag]
+		elif not source_tag.is_empty():
+			_lan_nic_label.text = "当前通道：%s · 支持 .sav / .rpgsave / .json / .zip（5 分钟无操作自动关闭）" % source_tag.trim_prefix("（").trim_suffix("）")
 		else:
 			_lan_nic_label.text = "支持 .sav / .rpgsave / .json / .zip（5 分钟无操作自动关闭）"
 	if _lan_copy_btn != null:
@@ -2259,11 +2423,13 @@ func _copy_lan_url() -> void:
 
 
 func stop_lan_upload_server(reason_status: String = "") -> void:
+	_stop_android_lan_monitor()
 	if _lan_server != null and _lan_server_active and _lan_server.has_method("StopServer"):
 		_lan_server.call("StopServer")
 	_lan_server_active = false
 	_lan_urls = PackedStringArray()
 	_lan_url_index = 0
+	_lan_ip_labels.clear()
 	if _lan_qr_texture_rect != null:
 		_lan_qr_texture_rect.texture = null
 	if _lan_copy_btn != null:
@@ -2626,6 +2792,10 @@ func _open_export_step1() -> void:
 func _open_export_step2(scope: String, slot: int = 1) -> void:
 	_export_scope = "single" if scope == "single" else "all"
 	_export_slot = clampi(slot, 1, MAX_VISIBLE_SAVE_SLOTS)
+	if _transfer_export_fmt_col != null:
+		_transfer_export_fmt_col.visible = true
+	if _transfer_android_export_box != null:
+		_transfer_android_export_box.visible = false
 	if _transfer_export_scope_lbl != null:
 		_transfer_export_scope_lbl.text = ("导出范围：单存档：栏位 %02d" % _export_slot) \
 			if _export_scope == "single" \
@@ -2633,6 +2803,158 @@ func _open_export_step2(scope: String, slot: int = 1) -> void:
 	_set_transfer_view("export_step2")
 	if _transfer_status != null:
 		_transfer_status.text = "请选择目标版本存档格式。"
+
+
+func _on_export_step2_back() -> void:
+	if _transfer_android_export_box != null and _transfer_android_export_box.visible:
+		_transfer_android_export_box.visible = false
+		if _transfer_export_fmt_col != null:
+			_transfer_export_fmt_col.visible = true
+		if _transfer_status != null:
+			_transfer_status.text = "请选择目标版本存档格式。"
+		return
+	_open_export_step1()
+
+
+func _has_android_export_plugin() -> bool:
+	var android_importer := _get_android_importer()
+	return android_importer != null \
+		and android_importer.has_method("export_via_sharesheet") \
+		and android_importer.has_method("export_to_local_storage")
+
+
+func _refresh_android_export_options() -> void:
+	var has_plugin := _has_android_export_plugin()
+	if _transfer_android_export_label != null:
+		_transfer_android_export_label.text = "已选择格式：%s\n文件：%s" % [
+			_format_display_name(_export_format_id),
+			_pending_android_export_name,
+		]
+	if _transfer_android_share_btn != null:
+		_transfer_android_share_btn.visible = has_plugin
+	if _transfer_android_fallback_hint != null:
+		_transfer_android_fallback_hint.visible = not has_plugin
+	if _transfer_status != null:
+		_transfer_status.text = "请选择「系统分享」或「保存到手机目录」完成导出。" \
+			if has_plugin \
+			else "当前未启用完整导出插件，「系统分享」已隐藏，请点击「保存到手机目录」。"
+
+
+func _cleanup_android_export_temp() -> void:
+	if not _android_export_temp_dir.is_empty():
+		_SaveTransferArchive.remove_dir_recursive(_android_export_temp_dir)
+		_android_export_temp_dir = ""
+
+
+func _connect_android_export_signals(importer: Object) -> void:
+	if importer == null or not is_instance_valid(importer):
+		return
+	if importer.has_signal("save_exported"):
+		var cb_ok := Callable(self, "_on_android_save_exported")
+		if not importer.is_connected("save_exported", cb_ok):
+			importer.connect("save_exported", cb_ok)
+	if importer.has_signal("save_export_failed"):
+		var cb_fail := Callable(self, "_on_android_save_export_failed")
+		if not importer.is_connected("save_export_failed", cb_fail):
+			importer.connect("save_export_failed", cb_fail)
+
+
+func _prepare_android_export_temp_file(format_id: String, default_name: String) -> String:
+	_cleanup_android_export_temp()
+	var temp_dir := ProjectSettings.globalize_path("user://cache/transfer/android_export_%d" % Time.get_ticks_usec())
+	DirAccess.make_dir_recursive_absolute(temp_dir)
+	var temp_path := temp_dir.path_join(default_name)
+	var export_ok := _execute_single_export(_export_slot, format_id, temp_path, false) \
+		if _export_scope == "single" \
+		else _execute_all_export(format_id, temp_path, false)
+	if not export_ok or not FileAccess.file_exists(temp_path):
+		_SaveTransferArchive.remove_dir_recursive(temp_dir)
+		if export_ok and _transfer_status != null:
+			_transfer_status.text = "导出失败：未能生成待导出文件。"
+		return ""
+	_android_export_temp_dir = temp_dir
+	return temp_path
+
+
+func _execute_android_sharesheet_export() -> void:
+	var android_importer := _get_android_importer()
+	if android_importer == null or not android_importer.has_method("export_via_sharesheet"):
+		if _transfer_status != null:
+			_transfer_status.text = "当前未启用完整导出插件，请改用「保存到手机目录」或「局域网扫码传档」。"
+		return
+	_connect_android_export_signals(android_importer)
+	var default_name := _pending_android_export_name
+	var temp_path := _prepare_android_export_temp_file(_export_format_id, default_name)
+	if temp_path.is_empty():
+		return
+	if bool(android_importer.call("export_via_sharesheet", temp_path, default_name, "分享存档：%s" % default_name)):
+		if _transfer_status != null:
+			_transfer_status.text = "正在调起系统分享面板..."
+	else:
+		_cleanup_android_export_temp()
+		if _transfer_status != null:
+			_transfer_status.text = "无法打开系统分享面板，请尝试「保存到手机目录」或「局域网扫码传档」。"
+
+
+func _has_native_file_dialog() -> bool:
+	if _native_file_dialog_override >= 0:
+		return _native_file_dialog_override == 1
+	if _android_feature_override >= 0 and not OS.has_feature("android"):
+		return false
+	return DisplayServer.get_name() != "headless" and DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG_FILE)
+
+
+func _execute_android_local_export() -> void:
+	var default_name := _pending_android_export_name
+	var android_importer := _get_android_importer()
+	if android_importer != null and android_importer.has_method("export_to_local_storage"):
+		_connect_android_export_signals(android_importer)
+		var temp_path := _prepare_android_export_temp_file(_export_format_id, default_name)
+		if temp_path.is_empty():
+			return
+		if bool(android_importer.call("export_to_local_storage", temp_path, default_name)):
+			if _transfer_status != null:
+				_transfer_status.text = "请在系统文件管理器中选择保存目录..."
+		else:
+			_cleanup_android_export_temp()
+			if _transfer_status != null:
+				_transfer_status.text = "无法调起系统目录保存，请尝试「局域网扫码传档」。"
+		return
+	if _has_native_file_dialog():
+		_file_dialog_mode = "export_wizard_single" if _export_scope == "single" else "export_wizard_all"
+		var err := DisplayServer.file_dialog_show(
+			"保存到手机目录", "", default_name, false, DisplayServer.FILE_DIALOG_MODE_SAVE_FILE, _pending_android_export_filters,
+			func(status: bool, selected_paths: PackedStringArray, _filter_idx: int) -> void:
+				if status and not selected_paths.is_empty():
+					_on_transfer_file_selected(selected_paths[0])
+		)
+		if err == OK:
+			if _transfer_status != null:
+				_transfer_status.text = "请在系统文件选择器中选择保存位置..."
+			return
+	var exports_dir := ProjectSettings.globalize_path("user://exports")
+	DirAccess.make_dir_recursive_absolute(exports_dir)
+	var dest := exports_dir.path_join(default_name)
+	if _export_scope == "single":
+		_execute_single_export(_export_slot, _export_format_id, dest)
+	else:
+		_execute_all_export(_export_format_id, dest)
+
+
+func _on_android_save_exported(detail: String) -> void:
+	_cleanup_android_export_temp()
+	_set_transfer_view("main")
+	if _transfer_status != null:
+		var clean_detail := detail.strip_edges()
+		_transfer_status.text = "导出成功：%s" % clean_detail if not clean_detail.is_empty() else "存档导出成功。"
+	show_toast("存档导出成功")
+
+
+func _on_android_save_export_failed(reason: String) -> void:
+	_cleanup_android_export_temp()
+	if _transfer_status != null:
+		var clean_reason := reason.strip_edges()
+		_transfer_status.text = "导出未完成：%s" % clean_reason if not clean_reason.is_empty() else "导出失败，请重试或使用「局域网扫码传档」。"
 
 
 func _on_export_format_chosen(format_id: String) -> void:
@@ -2658,42 +2980,55 @@ func _on_export_format_chosen(format_id: String) -> void:
 		default_name = "lwsmf_%s_%s.zip" % [tag, stamp]
 		filters = PackedStringArray(["*.zip ; ZIP 存档包 (*.zip)"])
 
-	if _is_ios_platform() or (OS.has_feature("mobile") and not DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG_FILE)):
-		if _is_ios_platform():
-			if _reject_if_ios_picker_busy():
-				return
-			var ios_picker := _ensure_ios_picker()
-			if ios_picker == null:
-				_set_transfer_view("main")
-				if _transfer_status != null:
-					_transfer_status.text = "无法打开系统“文件”应用进行导出（%s）" % _read_ios_picker_error(null, _ios_picker_last_error)
-				return
-			_cleanup_ios_export_temp()
-			var temp_dir := ProjectSettings.globalize_path("user://cache/transfer/ios_export_%d" % Time.get_ticks_usec())
-			DirAccess.make_dir_recursive_absolute(temp_dir)
-			var temp_path := temp_dir.path_join(default_name)
-			var export_ok := _execute_single_export(_export_slot, format_id, temp_path, false) \
-				if _export_scope == "single" \
-				else _execute_all_export(format_id, temp_path, false)
-			if not export_ok or not FileAccess.file_exists(temp_path):
-				_SaveTransferArchive.remove_dir_recursive(temp_dir)
-				if export_ok:
-					_set_transfer_view("main")
-					if _transfer_status != null:
-						_transfer_status.text = "导出失败：未能生成待导出文件。"
-				return
-			if bool(ios_picker.call("ExportFile", temp_path, default_name)):
-				_ios_picker_mode = "export"
-				_ios_export_temp_dir = temp_dir
-				if _transfer_status != null:
-					_transfer_status.text = "请在“文件”应用中选择导出保存位置..."
-			else:
-				_SaveTransferArchive.remove_dir_recursive(temp_dir)
-				_set_transfer_view("main")
-				if _transfer_status != null:
-					_transfer_status.text = "无法打开系统“文件”应用进行导出（%s）" % _read_ios_picker_error(ios_picker, "调用系统导出选择器失败")
+	if _is_ios_platform():
+		if _reject_if_ios_picker_busy():
 			return
-		var dest := ProjectSettings.globalize_path("user://exports").path_join(default_name)
+		var ios_picker := _ensure_ios_picker()
+		if ios_picker == null:
+			_set_transfer_view("main")
+			if _transfer_status != null:
+				_transfer_status.text = "无法打开系统“文件”应用进行导出（%s）" % _read_ios_picker_error(null, _ios_picker_last_error)
+			return
+		_cleanup_ios_export_temp()
+		var temp_dir := ProjectSettings.globalize_path("user://cache/transfer/ios_export_%d" % Time.get_ticks_usec())
+		DirAccess.make_dir_recursive_absolute(temp_dir)
+		var temp_path := temp_dir.path_join(default_name)
+		var export_ok := _execute_single_export(_export_slot, format_id, temp_path, false) \
+			if _export_scope == "single" \
+			else _execute_all_export(format_id, temp_path, false)
+		if not export_ok or not FileAccess.file_exists(temp_path):
+			_SaveTransferArchive.remove_dir_recursive(temp_dir)
+			if export_ok:
+				_set_transfer_view("main")
+				if _transfer_status != null:
+					_transfer_status.text = "导出失败：未能生成待导出文件。"
+			return
+		if bool(ios_picker.call("ExportFile", temp_path, default_name)):
+			_ios_picker_mode = "export"
+			_ios_export_temp_dir = temp_dir
+			if _transfer_status != null:
+				_transfer_status.text = "请在“文件”应用中选择导出保存位置..."
+		else:
+			_SaveTransferArchive.remove_dir_recursive(temp_dir)
+			_set_transfer_view("main")
+			if _transfer_status != null:
+				_transfer_status.text = "无法打开系统“文件”应用进行导出（%s）" % _read_ios_picker_error(ios_picker, "调用系统导出选择器失败")
+		return
+
+	if _is_android_platform():
+		_pending_android_export_name = default_name
+		_pending_android_export_filters = filters
+		if _transfer_export_fmt_col != null:
+			_transfer_export_fmt_col.visible = false
+		if _transfer_android_export_box != null:
+			_transfer_android_export_box.visible = true
+		_refresh_android_export_options()
+		return
+
+	if OS.has_feature("mobile") and not DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG_FILE):
+		var exports_dir := ProjectSettings.globalize_path("user://exports")
+		DirAccess.make_dir_recursive_absolute(exports_dir)
+		var dest := exports_dir.path_join(default_name)
 		if _export_scope == "single":
 			_execute_single_export(_export_slot, format_id, dest)
 		else:
@@ -3316,11 +3651,11 @@ func _confirm_batch_import() -> void:
 			_transfer_session.call("InvalidateSaveCache")
 		save_transfer_imported.emit(maxi(1, count))
 		var bak_note := "（已备份旧档）" if not backup_path.is_empty() else ""
-		var skip_note := ""
+		var skip_notes := PackedStringArray()
 		for bi in batch_issues:
-			if bi.begins_with("已跳过超出"):
-				skip_note = "；" + bi
-				break
+			if bi.begins_with("已跳过超出") and not skip_notes.has(bi):
+				skip_notes.append(bi)
+		var skip_note := ("；" + "；".join(skip_notes)) if not skip_notes.is_empty() else ""
 		if _transfer_status != null:
 			_transfer_status.text = "导入完成，共写入 %d 个存档项%s%s。" % [count, bak_note, skip_note]
 		show_toast("存档导入成功")

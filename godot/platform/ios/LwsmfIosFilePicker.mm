@@ -2,15 +2,22 @@
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <CommonCrypto/CommonDigest.h>
+#import <Network/Network.h>
 #import <objc/runtime.h>
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <limits.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #define LWSMF_IOS_EXPORT __attribute__((visibility("default"))) __attribute__((used))
@@ -1726,6 +1733,282 @@ LWSMF_IOS_EXPORT int lwsmf_ios_poll_picker_result(char *out_buf, int buf_len, in
             }
             return 0;
         }
+    }
+}
+
+static id LwsmfNetLock() {
+    static NSObject *lockObj = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        lockObj = [[NSObject alloc] init];
+    });
+    return lockObj;
+}
+
+static dispatch_queue_t LwsmfNetMonitorQueue() {
+    static dispatch_queue_t queue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        queue = dispatch_queue_create("com.lwsmf.remake.ios.nw_monitor", DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
+}
+
+static BOOL LwsmfIsExcludedNetworkInterface(NSString *ifName) {
+    if (ifName == nil || ifName.length == 0) {
+        return YES;
+    }
+    static NSArray<NSString *> *kExcludedPrefixes = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        kExcludedPrefixes = @[@"lo", @"pdp_ip", @"utun", @"ipsec", @"ppp", @"awdl", @"llw", @"anpi", @"ap"];
+    });
+    for (NSString *prefix in kExcludedPrefixes) {
+        if ([ifName hasPrefix:prefix]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL LwsmfIsUsableLanIpv4(uint32_t hostAddr) {
+    uint8_t b0 = (uint8_t)((hostAddr >> 24) & 0xFFu);
+    uint8_t b1 = (uint8_t)((hostAddr >> 16) & 0xFFu);
+    if (hostAddr == 0 || b0 == 127 || b0 >= 224) {
+        return NO;
+    }
+    if (b0 == 169 && b1 == 254) {
+        return NO;
+    }
+    return YES;
+}
+
+static void LwsmfSnapshotPathInterfaces(NSSet<NSString *> **outWifi, NSSet<NSString *> **outWired) {
+    static nw_path_monitor_t sMonitor = nullptr;
+    static NSMutableSet<NSString *> *sWifiIfs = nil;
+    static NSMutableSet<NSString *> *sWiredIfs = nil;
+    static dispatch_semaphore_t sInitialSem = nil;
+    static BOOL sInitialReady = NO;
+    static BOOL sInitialWaitConsumed = NO;
+    static dispatch_once_t onceToken;
+
+    dispatch_once(&onceToken, ^{
+        sWifiIfs = [NSMutableSet set];
+        sWiredIfs = [NSMutableSet set];
+        sInitialSem = dispatch_semaphore_create(0);
+        sMonitor = nw_path_monitor_create();
+        if (sMonitor != nullptr) {
+            nw_path_monitor_set_queue(sMonitor, LwsmfNetMonitorQueue());
+            nw_path_monitor_set_update_handler(sMonitor, ^(nw_path_t path) {
+                NSMutableSet<NSString *> *wifi = [NSMutableSet set];
+                NSMutableSet<NSString *> *wired = [NSMutableSet set];
+                if (path != nullptr) {
+                    nw_path_enumerate_interfaces(path, ^bool(nw_interface_t iface) {
+                        const char *cname = nw_interface_get_name(iface);
+                        if (cname != nullptr && cname[0] != '\0') {
+                            NSString *name = [NSString stringWithUTF8String:cname];
+                            nw_interface_type_t itype = nw_interface_get_type(iface);
+                            if (itype == nw_interface_type_wifi) {
+                                [wifi addObject:name];
+                            } else if (itype == nw_interface_type_wired) {
+                                [wired addObject:name];
+                            }
+                        }
+                        return true;
+                    });
+                }
+                BOOL shouldSignal = NO;
+                @synchronized(LwsmfNetLock()) {
+                    sWifiIfs = wifi;
+                    sWiredIfs = wired;
+                    if (!sInitialReady) {
+                        sInitialReady = YES;
+                        shouldSignal = YES;
+                    }
+                }
+                if (shouldSignal) {
+                    dispatch_semaphore_signal(sInitialSem);
+                }
+            });
+            nw_path_monitor_start(sMonitor);
+        } else {
+            sInitialReady = YES;
+        }
+    });
+
+    BOOL needWait = NO;
+    @synchronized(LwsmfNetLock()) {
+        if (!sInitialReady && !sInitialWaitConsumed) {
+            sInitialWaitConsumed = YES;
+            needWait = YES;
+        }
+    }
+    if (needWait && sInitialSem != nil) {
+        // Wait briefly on the background monitor queue so the main thread cannot deadlock.
+        dispatch_semaphore_wait(sInitialSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)));
+    }
+
+    @synchronized(LwsmfNetLock()) {
+        if (outWifi != nullptr) {
+            *outWifi = [sWifiIfs copy] ?: [NSSet set];
+        }
+        if (outWired != nullptr) {
+            *outWired = [sWiredIfs copy] ?: [NSSet set];
+        }
+    }
+}
+
+LWSMF_IOS_EXPORT int lwsmf_ios_trigger_local_network_privacy_alert(void) {
+    @autoreleasepool {
+        // Apple TN3179: connected UDP socket to link-local fe80::1%<ifIndex>:9 triggers the local
+        // network permission prompt without emitting network packets or needing multicast entitlement.
+        struct ifaddrs *ifap = nullptr;
+        if (getifaddrs(&ifap) != 0 || ifap == nullptr) {
+            return 0;
+        }
+
+        int triggered = 0;
+        NSMutableSet<NSString *> *seen = [NSMutableSet set];
+        for (struct ifaddrs *ifa = ifap; ifa != nullptr; ifa = ifa->ifa_next) {
+            if (ifa->ifa_name == nullptr || ifa->ifa_name[0] == '\0') {
+                continue;
+            }
+            unsigned int flags = ifa->ifa_flags;
+            if ((flags & (IFF_UP | IFF_RUNNING | IFF_BROADCAST)) != (IFF_UP | IFF_RUNNING | IFF_BROADCAST)) {
+                continue;
+            }
+            if ((flags & IFF_LOOPBACK) != 0) {
+                continue;
+            }
+            NSString *ifName = [NSString stringWithUTF8String:ifa->ifa_name];
+            if (ifName == nil || [seen containsObject:ifName] || LwsmfIsExcludedNetworkInterface(ifName)) {
+                continue;
+            }
+            [seen addObject:ifName];
+
+            unsigned int ifIndex = if_nametoindex(ifa->ifa_name);
+            if (ifIndex == 0) {
+                continue;
+            }
+
+            struct sockaddr_in6 addr {};
+            addr.sin6_len = sizeof(addr);
+            addr.sin6_family = AF_INET6;
+            addr.sin6_port = htons(9);
+            addr.sin6_scope_id = ifIndex;
+            if (inet_pton(AF_INET6, "fe80::1", &addr.sin6_addr) != 1) {
+                continue;
+            }
+
+            int sock = socket(AF_INET6, SOCK_DGRAM, 0);
+            if (sock < 0) {
+                continue;
+            }
+            int rc = connect(sock, reinterpret_cast<const struct sockaddr *>(&addr), sizeof(addr));
+            close(sock);
+            if (rc == 0) {
+                triggered = 1;
+                break;
+            }
+        }
+        freeifaddrs(ifap);
+        return triggered;
+    }
+}
+
+LWSMF_IOS_EXPORT int lwsmf_ios_get_classified_lan_ips(char *out_buf, int buf_len) {
+    @autoreleasepool {
+        if (out_buf == nullptr || buf_len <= 0) {
+            return 0;
+        }
+        out_buf[0] = '\0';
+
+        NSSet<NSString *> *wifiIfs = nil;
+        NSSet<NSString *> *wiredIfs = nil;
+        LwsmfSnapshotPathInterfaces(&wifiIfs, &wiredIfs);
+
+        struct ifaddrs *ifap = nullptr;
+        if (getifaddrs(&ifap) != 0 || ifap == nullptr) {
+            return 0;
+        }
+
+        NSString *wifiDirect = nil;
+        NSString *wiredDirect = nil;
+        NSString *enFallback = nil;
+        NSString *hotspotIp = nil;
+
+        for (struct ifaddrs *ifa = ifap; ifa != nullptr; ifa = ifa->ifa_next) {
+            if (ifa->ifa_name == nullptr || ifa->ifa_addr == nullptr || ifa->ifa_addr->sa_family != AF_INET) {
+                continue;
+            }
+            unsigned int flags = ifa->ifa_flags;
+            if ((flags & IFF_UP) == 0 || (flags & IFF_LOOPBACK) != 0) {
+                continue;
+            }
+            NSString *ifName = [NSString stringWithUTF8String:ifa->ifa_name];
+            if (LwsmfIsExcludedNetworkInterface(ifName)) {
+                continue;
+            }
+
+            const struct sockaddr_in *sin = reinterpret_cast<const struct sockaddr_in *>(ifa->ifa_addr);
+            uint32_t hostAddr = ntohl(sin->sin_addr.s_addr);
+            if (!LwsmfIsUsableLanIpv4(hostAddr)) {
+                continue;
+            }
+
+            char ipStr[INET_ADDRSTRLEN] = {};
+            if (inet_ntop(AF_INET, &sin->sin_addr, ipStr, sizeof(ipStr)) == nullptr) {
+                continue;
+            }
+            NSString *ip = [NSString stringWithUTF8String:ipStr];
+            if (ip == nil || ip.length == 0) {
+                continue;
+            }
+
+            if ([wifiIfs containsObject:ifName]) {
+                if (wifiDirect == nil) {
+                    wifiDirect = ip;
+                }
+            } else if ([wiredIfs containsObject:ifName]) {
+                if (wiredDirect == nil) {
+                    wiredDirect = ip;
+                }
+            } else if ([ifName hasPrefix:@"bridge"]) {
+                if (hotspotIp == nil) {
+                    hotspotIp = ip;
+                }
+            } else if ([ifName hasPrefix:@"en"]) {
+                if (enFallback == nil) {
+                    enFallback = ip;
+                }
+            }
+        }
+        freeifaddrs(ifap);
+
+        NSString *selectedWifi = wifiDirect ?: wiredDirect ?: enFallback ?: @"";
+        NSString *selectedHotspot = hotspotIp ?: @"";
+
+        NSDictionary *payload = @{
+            @"wifi": selectedWifi,
+            @"hotspot": selectedHotspot,
+        };
+        NSError *err = nil;
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload
+                                                           options:NSJSONWritingWithoutEscapingSlashes
+                                                             error:&err];
+        if (jsonData == nil || err != nil) {
+            return 0;
+        }
+        size_t len = (size_t)jsonData.length;
+        if (len + 1 > (size_t)buf_len) {
+            if (len + 1 > (size_t)INT_MAX) {
+                return 0;
+            }
+            return -(int)(len + 1);
+        }
+        memcpy(out_buf, jsonData.bytes, len);
+        out_buf[len] = '\0';
+        return 1;
     }
 }
 

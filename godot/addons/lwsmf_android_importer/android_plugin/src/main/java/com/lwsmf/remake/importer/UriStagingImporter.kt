@@ -408,6 +408,14 @@ internal object UriStagingImporter {
 
             val headSlice = if (headLen == MAGIC_HEAD_BYTES) headCapture else headCapture.copyOf(headLen)
             val magic = StagingSecurityPolicy.detectMagic(headSlice, destFile.name)
+            if (magic == "zip") {
+                val zipErr = StagingSecurityPolicy.validateZipArchiveSafety(destFile)
+                if (zipErr != null) {
+                    destFile.delete()
+                    warnings.add("压缩包安全校验未通过 ($zipErr): $safeName")
+                    return null
+                }
+            }
             val shaHex = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
             return StagingSecurityPolicy.StagedFileEntry(
                 stagingPath = destFile.canonicalPath,
@@ -454,6 +462,7 @@ internal object UriStagingImporter {
         if (pkgName.isNotEmpty()) {
             authorities.add(pkgName)
             authorities.add("$pkgName.fileprovider")
+            authorities.add("$pkgName.saveshare.fileprovider")
         }
         try {
             val pm = context.packageManager

@@ -9,6 +9,9 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.FileOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 class StagingSecurityPolicyTest {
     @Rule
@@ -32,14 +35,13 @@ class StagingSecurityPolicyTest {
         assertTrue(StagingSecurityPolicy.isWithinDirectory(inside, root))
         assertFalse(StagingSecurityPolicy.isWithinDirectory(root, root))
         assertFalse(StagingSecurityPolicy.isWithinDirectory(File(root, "../outside.sav"), root))
-        // Guard against sibling prefix collision (e.g. staging_evil vs staging).
         val siblingPrefix = File(root.parentFile, "staging_evil/SaveData01.sav")
         siblingPrefix.parentFile?.mkdirs()
         assertFalse(StagingSecurityPolicy.isWithinDirectory(siblingPrefix, root))
     }
 
     @Test
-    fun isUriBlockedRejectsSelfProviderAndPrivateDataDir() {
+    fun isUriBlockedRejectsSelfProvidersIncludingSaveShareAndPrivateDataDir() {
         val dataDir = tempFolder.newFolder("appdata")
         val cacheFile = File(dataDir, "cache/secret.sav")
         cacheFile.parentFile?.mkdirs()
@@ -51,7 +53,19 @@ class StagingSecurityPolicyTest {
                 authority = "com.lwsmf.remake.fileprovider",
                 path = "/shared/SaveData01.sav",
                 packageName = "com.lwsmf.remake",
-                selfAuthorities = setOf("com.lwsmf.remake.fileprovider"),
+                selfAuthorities = setOf("com.lwsmf.remake.fileprovider", "com.lwsmf.remake.saveshare.fileprovider"),
+                privateRoots = listOf(dataDir),
+            ),
+        )
+
+        assertEquals(
+            "self_provider_uri",
+            StagingSecurityPolicy.isUriBlocked(
+                scheme = "content",
+                authority = "com.lwsmf.remake.saveshare.fileprovider",
+                path = "/save_exports/SaveData01.sav",
+                packageName = "com.lwsmf.remake",
+                selfAuthorities = setOf("com.lwsmf.remake.fileprovider", "com.lwsmf.remake.saveshare.fileprovider"),
                 privateRoots = listOf(dataDir),
             ),
         )
@@ -74,7 +88,7 @@ class StagingSecurityPolicyTest {
                 authority = "com.android.externalstorage.documents",
                 path = "/document/primary:SaveData01.sav",
                 packageName = "com.lwsmf.remake",
-                selfAuthorities = setOf("com.lwsmf.remake.fileprovider"),
+                selfAuthorities = setOf("com.lwsmf.remake.fileprovider", "com.lwsmf.remake.saveshare.fileprovider"),
                 privateRoots = listOf(dataDir),
             ),
         )
@@ -107,7 +121,7 @@ class StagingSecurityPolicyTest {
     }
 
     @Test
-    fun diskSpaceAndSizeCapsMatchContract() {
+    fun diskSpaceCapsAndMimeMappingMatchContract() {
         val zipHeader = byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00)
         val fakeZipHeader = "NOT_A_ZIP_ARCHIVE".toByteArray()
         assertEquals(256L * 1024L * 1024L, StagingSecurityPolicy.maxBytesForHead(zipHeader))
@@ -117,6 +131,77 @@ class StagingSecurityPolicyTest {
         assertFalse(StagingSecurityPolicy.hasEnoughDiskSpace(2499L, 1000L))
         assertTrue(StagingSecurityPolicy.hasEnoughDiskSpace(64L * 1024L * 1024L, -1L))
         assertFalse(StagingSecurityPolicy.hasEnoughDiskSpace(63L * 1024L * 1024L, -1L))
+
+        assertEquals("application/json", StagingSecurityPolicy.mimeTypeForExportName("save_01.json"))
+        assertEquals("application/zip", StagingSecurityPolicy.mimeTypeForExportName("saves.ZIP"))
+        assertEquals("application/octet-stream", StagingSecurityPolicy.mimeTypeForExportName("SaveData01.sav"))
+        assertEquals("application/octet-stream", StagingSecurityPolicy.mimeTypeForExportName("file1.rpgsave"))
+        assertEquals("application/octet-stream", StagingSecurityPolicy.mimeTypeForExportName("unknown.bin"))
+    }
+
+    @Test
+    fun validateZipArchiveSafetyBlocksZipSlipTooManyEntriesAndAllowsSafeZip() {
+        val safeZip = tempFolder.newFile("safe.zip")
+        ZipOutputStream(FileOutputStream(safeZip)).use { zos ->
+            zos.putNextEntry(ZipEntry("SaveData01.sav"))
+            zos.write(ByteArray(128) { 0x41 })
+            zos.closeEntry()
+        }
+        assertNull(StagingSecurityPolicy.validateZipArchiveSafety(safeZip))
+
+        val slipZip = tempFolder.newFile("slip.zip")
+        ZipOutputStream(FileOutputStream(slipZip)).use { zos ->
+            zos.putNextEntry(ZipEntry("../../evil.sav"))
+            zos.write(ByteArray(32) { 0x42 })
+            zos.closeEntry()
+        }
+        assertEquals("zip_slip_path", StagingSecurityPolicy.validateZipArchiveSafety(slipZip))
+
+        val manyZip = tempFolder.newFile("many.zip")
+        ZipOutputStream(FileOutputStream(manyZip)).use { zos ->
+            for (i in 0 until 1025) {
+                zos.putNextEntry(ZipEntry("f_$i.txt"))
+                zos.write(0x61)
+                zos.closeEntry()
+            }
+        }
+        assertEquals("zip_entry_count_exceeded", StagingSecurityPolicy.validateZipArchiveSafety(manyZip))
+
+        // Verify pure path safety guard rejects absolute paths and NUL bytes.
+        val probeRoot = tempFolder.newFolder("zip_probe")
+        assertFalse(StagingSecurityPolicy.isSafeZipEntryPath("/etc/passwd", probeRoot, false))
+        assertFalse(StagingSecurityPolicy.isSafeZipEntryPath("C:\\evil.sav", probeRoot, false))
+        assertFalse(StagingSecurityPolicy.isSafeZipEntryPath("a\u0000b.sav", probeRoot, false))
+        assertTrue(StagingSecurityPolicy.isSafeZipEntryPath("sub/save_01.json", probeRoot, false))
+    }
+
+    @Test
+    fun androidLanIpResolverFiltersVirtualInterfacesAndPrioritizesBuckets() {
+        assertTrue(AndroidLanIpResolver.isAllowedFallbackInterfaceName("wlan0"))
+        assertTrue(AndroidLanIpResolver.isAllowedFallbackInterfaceName("ap0"))
+        assertTrue(AndroidLanIpResolver.isAllowedFallbackInterfaceName("softap0"))
+        assertTrue(AndroidLanIpResolver.isAllowedFallbackInterfaceName("swlan0"))
+        assertTrue(AndroidLanIpResolver.isAllowedFallbackInterfaceName("eth0"))
+        assertFalse(AndroidLanIpResolver.isAllowedFallbackInterfaceName("rmnet_data0"))
+        assertFalse(AndroidLanIpResolver.isAllowedFallbackInterfaceName("ccmni0"))
+        assertFalse(AndroidLanIpResolver.isAllowedFallbackInterfaceName("pdp_ip0"))
+        assertFalse(AndroidLanIpResolver.isAllowedFallbackInterfaceName("tun0"))
+        assertFalse(AndroidLanIpResolver.isAllowedFallbackInterfaceName("lo"))
+
+        assertTrue(AndroidLanIpResolver.isRfc1918PrivateIpv4("192.168.1.42"))
+        assertTrue(AndroidLanIpResolver.isRfc1918PrivateIpv4("172.20.10.1"))
+        assertTrue(AndroidLanIpResolver.isRfc1918PrivateIpv4("10.0.0.5"))
+        assertFalse(AndroidLanIpResolver.isRfc1918PrivateIpv4("100.64.0.1"))
+        assertFalse(AndroidLanIpResolver.isRfc1918PrivateIpv4("169.254.1.2"))
+        assertFalse(AndroidLanIpResolver.isRfc1918PrivateIpv4("127.0.0.1"))
+
+        val merged = AndroidLanIpResolver.mergePrioritizedIpv4(
+            activeNonVpnIps = listOf("192.168.1.10"),
+            callbackCachedIps = listOf("192.168.1.10", "192.168.2.20"),
+            legacyWifiIps = listOf("192.168.3.30"),
+            hotspotFallbackIps = listOf("192.168.43.1", "100.64.0.5"),
+        )
+        assertEquals(listOf("192.168.1.10", "192.168.2.20", "192.168.3.30", "192.168.43.1"), merged)
     }
 
     @Test

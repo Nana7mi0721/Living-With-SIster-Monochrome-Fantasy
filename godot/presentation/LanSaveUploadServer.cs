@@ -50,19 +50,38 @@ public partial class LanSaveUploadServer : RefCounted
     private const int MaxBoundaryBytes = 128;
     private const long MaxHttpRequestBytes = 512L * 1024L * 1024L + 4L * 1024L * 1024L;
     private const int SocketIoTimeoutMs = 15_000;
+    private const int ScanPortStart = 18080;
+    private const int ScanPortEnd = 18120;
 
     private static readonly string[] VirtualAdapterKeywords =
     [
         "vethernet", "vmware", "virtualbox", "vbox", "wsl", "hyper-v",
-        "docker", "br-", "veth", "tailscale", "zerotier", "utun",
-        "tun", "tap", "hamachi", "loopback", "teredo", "isatap", "pseudo",
+        "docker", "br-", "veth", "tailscale", "zerotier", "utun", "wintun",
+        "hamachi", "loopback", "teredo", "isatap", "pseudo",
+        "rmnet", "ccmni", "pdp_ip", "awdl", "llw", "anpi", "ipsec",
     ];
+
+    private static readonly string[] VirtualAdapterTokenKeywords =
+    [
+        "tun", "tap", "ppp", "ap1",
+    ];
+
+    internal readonly record struct LanAdapterDescriptor(
+        string Name,
+        string Description,
+        string Ip,
+        bool IsOperational,
+        bool IsLoopbackOrTunnel,
+        bool IsWireless,
+        bool IsEthernet,
+        bool HasGateway);
 
     private readonly object _lifecycleLock = new();
     private readonly ImportStagingQueue _stagingQueue = new();
     private readonly ConcurrentQueue<ImportBatchPayload> _completedBatches = new();
     private readonly ConcurrentDictionary<int, TcpClient> _activeClients = new();
     private readonly SemaphoreSlim _clientSlots = new(MaxConcurrentClients, MaxConcurrentClients);
+    private readonly List<(string Ip, string Source)> _externalLanCandidates = new();
 
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
@@ -94,6 +113,16 @@ public partial class LanSaveUploadServer : RefCounted
     {
         int clamped = Math.Max(10, timeoutMs);
         Interlocked.Exchange(ref _headerReadTimeoutMs, clamped);
+    }
+
+    public void SetExternalLanCandidatesJson(string candidatesJson)
+    {
+        var parsed = ParseExternalLanCandidatesJson(candidatesJson);
+        lock (_lifecycleLock)
+        {
+            _externalLanCandidates.Clear();
+            _externalLanCandidates.AddRange(parsed);
+        }
     }
 
     public bool IsRunning()
@@ -134,11 +163,15 @@ public partial class LanSaveUploadServer : RefCounted
             TcpListener? listener = null;
             try
             {
-                listener = new TcpListener(IPAddress.Any, 0);
-                listener.Start();
+                if (!TryBindBestListener(out listener, out int boundPort, out string errorCode, out string bindError)
+                    || listener == null)
+                {
+                    LastError = bindError;
+                    return BuildStartFailureResult(LastError, errorCode);
+                }
 
-                int boundPort = ((IPEndPoint)listener.LocalEndpoint).Port;
-                string token = System.Security.Cryptography.RandomNumberGenerator.GetInt32(0, 1_000_000).ToString("D6", CultureInfo.InvariantCulture);
+                string token = System.Security.Cryptography.RandomNumberGenerator.GetInt32(0, 1_000_000)
+                    .ToString("D6", CultureInfo.InvariantCulture);
 
                 var cts = new CancellationTokenSource();
                 _listener = listener;
@@ -150,13 +183,16 @@ public partial class LanSaveUploadServer : RefCounted
                 _acceptTask = Task.Run(() => AcceptLoopAsync(listener, cts.Token));
                 _watchdogTask = Task.Run(() => WatchdogLoopAsync(cts.Token));
 
-                List<string> ips = GetPreferredLanIpv4Addresses();
+                List<(string Ip, string Source)> candidates = GetEffectiveLanCandidatesUnsafe();
                 var allUrls = new Godot.Collections.Array();
-                foreach (string ip in ips)
+                var urlSources = new Godot.Collections.Array();
+                foreach ((string ip, string source) in candidates)
                 {
                     allUrls.Add($"http://{ip}:{boundPort}/?token={token}");
+                    urlSources.Add(source);
                 }
                 string primaryUrl = allUrls.Count > 0 ? allUrls[0].AsString() : "";
+                string primarySource = urlSources.Count > 0 ? urlSources[0].AsString() : "none";
 
                 return new Godot.Collections.Dictionary
                 {
@@ -165,27 +201,151 @@ public partial class LanSaveUploadServer : RefCounted
                     ["token"] = token,
                     ["port"] = boundPort,
                     ["all_urls"] = allUrls,
+                    ["url_sources"] = urlSources,
                     ["has_lan_ip"] = !string.IsNullOrEmpty(primaryUrl),
+                    ["lan_source"] = primarySource,
+                    ["error_code"] = "",
                     ["error"] = "",
                 };
             }
-            catch (Exception ex) when (ex is SocketException or InvalidOperationException)
+            catch (SocketException ex)
             {
+                StopServerUnsafe();
+                try { listener?.Stop(); } catch { }
+                string code = IsAccessDeniedSocketError(ex) ? "EACCES" : "SOCKET_ERROR";
+                LastError = code == "EACCES"
+                    ? "缺少网络监听权限（EACCES），请确认已授予 INTERNET 网络权限"
+                    : $"无法启动局域网上传服务: {ex.Message}";
+                return BuildStartFailureResult(LastError, code);
+            }
+            catch (Exception ex)
+            {
+                StopServerUnsafe();
                 try { listener?.Stop(); } catch { }
                 LastError = $"无法启动局域网上传服务: {ex.Message}";
-                return new Godot.Collections.Dictionary
-                {
-                    ["ok"] = false,
-                    ["url"] = "",
-                    ["token"] = "",
-                    ["port"] = 0,
-                    ["all_urls"] = new Godot.Collections.Array(),
-                    ["has_lan_ip"] = false,
-                    ["error"] = LastError,
-                };
+                return BuildStartFailureResult(LastError, "START_FAILED");
             }
         }
     }
+
+    private static Godot.Collections.Dictionary BuildStartFailureResult(string error, string errorCode)
+    {
+        return new Godot.Collections.Dictionary
+        {
+            ["ok"] = false,
+            ["url"] = "",
+            ["token"] = "",
+            ["port"] = 0,
+            ["all_urls"] = new Godot.Collections.Array(),
+            ["url_sources"] = new Godot.Collections.Array(),
+            ["has_lan_ip"] = false,
+            ["lan_source"] = "none",
+            ["error_code"] = errorCode,
+            ["error"] = error,
+        };
+    }
+
+    private static bool TryBindBestListener(
+        out TcpListener? listener,
+        out int boundPort,
+        out string errorCode,
+        out string errorMessage)
+    {
+        listener = null;
+        boundPort = 0;
+        errorCode = "";
+        errorMessage = "";
+
+        SocketException? lastSocketEx = null;
+        for (int i = 0; i <= (ScanPortEnd - ScanPortStart) + 1; i++)
+        {
+            int candidatePort = i <= (ScanPortEnd - ScanPortStart) ? ScanPortStart + i : 0;
+            if (TryBindSinglePort(candidatePort, out TcpListener? cand, out SocketException? sockEx) && cand != null)
+            {
+                listener = cand;
+                boundPort = ((IPEndPoint)cand.LocalEndpoint).Port;
+                return true;
+            }
+            if (sockEx != null)
+            {
+                lastSocketEx = sockEx;
+                if (IsAccessDeniedSocketError(sockEx))
+                {
+                    errorCode = "EACCES";
+                    errorMessage = "缺少网络监听权限（EACCES），请确认已授予 INTERNET 网络权限";
+                    return false;
+                }
+            }
+        }
+
+        errorCode = "BIND_FAILED";
+        errorMessage = lastSocketEx != null
+            ? $"无法启动局域网上传服务（端口绑定失败）: {lastSocketEx.Message}"
+            : "无法启动局域网上传服务（端口绑定失败）";
+        return false;
+    }
+
+    private static bool TryBindSinglePort(int port, out TcpListener? listener, out SocketException? socketError)
+    {
+        listener = null;
+        socketError = null;
+
+        TcpListener? dualCandidate = null;
+        try
+        {
+            dualCandidate = TcpListener.Create(port);
+            dualCandidate.Server.DualMode = true;
+            if (!OperatingSystem.IsWindows())
+            {
+                dualCandidate.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            }
+            dualCandidate.Start();
+            listener = dualCandidate;
+            return true;
+        }
+        catch (SocketException ex)
+        {
+            try { dualCandidate?.Stop(); } catch { }
+            if (IsAccessDeniedSocketError(ex))
+            {
+                socketError = ex;
+                return false;
+            }
+            socketError = ex;
+        }
+        catch (Exception ex) when (ex is PlatformNotSupportedException or NotSupportedException or InvalidOperationException)
+        {
+            try { dualCandidate?.Stop(); } catch { }
+        }
+
+        TcpListener? v4Candidate = null;
+        try
+        {
+            v4Candidate = new TcpListener(IPAddress.Any, port);
+            if (!OperatingSystem.IsWindows())
+            {
+                v4Candidate.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            }
+            v4Candidate.Start();
+            listener = v4Candidate;
+            socketError = null;
+            return true;
+        }
+        catch (SocketException ex)
+        {
+            try { v4Candidate?.Stop(); } catch { }
+            socketError = ex;
+            return false;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or PlatformNotSupportedException)
+        {
+            try { v4Candidate?.Stop(); } catch { }
+            return false;
+        }
+    }
+
+    private static bool IsAccessDeniedSocketError(SocketException ex) =>
+        ex.SocketErrorCode == SocketError.AccessDenied || ex.ErrorCode == 13 || ex.NativeErrorCode == 13;
 
     public void StopServer()
     {
@@ -975,82 +1135,311 @@ public partial class LanSaveUploadServer : RefCounted
         return sb.ToString();
     }
 
-    private static List<string> GetPreferredLanIpv4Addresses()
+    private List<(string Ip, string Source)> GetEffectiveLanCandidatesUnsafe()
     {
-        var candidates = new List<(int Score, string Ip)>();
+        if (_externalLanCandidates.Count > 0)
+        {
+            return new List<(string Ip, string Source)>(_externalLanCandidates);
+        }
+
+        bool isAndroid = OperatingSystem.IsAndroid();
+        bool isIos = OperatingSystem.IsIOS();
+        var descriptors = new List<LanAdapterDescriptor>();
         try
         {
             foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
             {
-                if (nic.OperationalStatus != OperationalStatus.Up)
+                bool isOperational = nic.OperationalStatus == OperationalStatus.Up
+                    || (isAndroid && nic.OperationalStatus == OperationalStatus.Unknown);
+                bool isLoopbackOrTunnel = nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel;
+                bool isWireless = nic.NetworkInterfaceType == NetworkInterfaceType.Wireless80211;
+                bool isEthernet = nic.NetworkInterfaceType == NetworkInterfaceType.Ethernet;
+
+                IPInterfaceProperties props;
+                try
+                {
+                    props = nic.GetIPProperties();
+                }
+                catch (NetworkInformationException)
                 {
                     continue;
                 }
-                if (nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)
-                {
-                    continue;
-                }
-                if (IsVirtualAdapter(nic.Name) || IsVirtualAdapter(nic.Description))
+                catch (PlatformNotSupportedException)
                 {
                     continue;
                 }
 
-                IPInterfaceProperties props = nic.GetIPProperties();
+                // Android 11+ throws PlatformNotSupportedException on netlink gateway enumeration.
                 bool hasGateway = false;
-                foreach (GatewayIPAddressInformation gw in props.GatewayAddresses)
+                if (!isAndroid)
                 {
-                    if (gw.Address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(gw.Address))
+                    try
                     {
-                        hasGateway = true;
-                        break;
+                        foreach (GatewayIPAddressInformation gw in props.GatewayAddresses)
+                        {
+                            if (gw.Address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(gw.Address))
+                            {
+                                hasGateway = true;
+                                break;
+                            }
+                        }
+                    }
+                    catch (PlatformNotSupportedException)
+                    {
+                        hasGateway = false;
+                    }
+                    catch (NetworkInformationException)
+                    {
+                        hasGateway = false;
                     }
                 }
 
-                int nicScore = 0;
-                if (hasGateway) nicScore += 100;
-                if (nic.NetworkInterfaceType == NetworkInterfaceType.Wireless80211) nicScore += 40;
-                else if (nic.NetworkInterfaceType == NetworkInterfaceType.Ethernet) nicScore += 35;
-
-                foreach (UnicastIPAddressInformation uni in props.UnicastAddresses)
+                UnicastIPAddressInformationCollection unicastAddresses;
+                try
                 {
-                    IPAddress ip = uni.Address;
-                    if (ip.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(ip))
+                    unicastAddresses = props.UnicastAddresses;
+                }
+                catch (NetworkInformationException)
+                {
+                    continue;
+                }
+                catch (PlatformNotSupportedException)
+                {
+                    continue;
+                }
+
+                foreach (UnicastIPAddressInformation uni in unicastAddresses)
+                {
+                    if (uni.Address.AddressFamily != AddressFamily.InterNetwork)
                     {
                         continue;
                     }
 
-                    byte[] bytes = ip.GetAddressBytes();
-                    if (bytes.Length != 4) continue;
-                    // Exclude unspecified (0.0.0.0), link-local (169.254.0.0/16), and multicast/reserved (>=224).
-                    if (bytes[0] == 0 || (bytes[0] == 169 && bytes[1] == 254) || bytes[0] >= 224)
-                    {
-                        continue;
-                    }
-
-                    int addrScore = nicScore;
-                    if (bytes[0] == 192 && bytes[1] == 168) addrScore += 30;
-                    else if (bytes[0] == 10) addrScore += 20;
-                    else if (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) addrScore += 15;
-
-                    candidates.Add((addrScore, ip.ToString()));
+                    descriptors.Add(new LanAdapterDescriptor(
+                        nic.Name ?? "",
+                        nic.Description ?? "",
+                        uni.Address.ToString(),
+                        isOperational,
+                        isLoopbackOrTunnel,
+                        isWireless,
+                        isEthernet,
+                        hasGateway));
                 }
             }
         }
         catch (NetworkInformationException)
         {
         }
+        catch (PlatformNotSupportedException)
+        {
+        }
 
-        candidates.Sort((a, b) => b.Score.CompareTo(a.Score));
+        return SelectPreferredLanCandidates(descriptors, isAndroid, isIos);
+    }
+
+    internal static List<(string Ip, string Source)> SelectPreferredLanCandidates(
+        IEnumerable<LanAdapterDescriptor> adapters,
+        bool isAndroid,
+        bool isIos)
+    {
+        var scored = new List<(int Score, string Ip, string Source)>();
+        foreach (LanAdapterDescriptor nic in adapters)
+        {
+            if (!nic.IsOperational || nic.IsLoopbackOrTunnel)
+            {
+                continue;
+            }
+            if (IsVirtualAdapter(nic.Name) || IsVirtualAdapter(nic.Description))
+            {
+                continue;
+            }
+            if (!TryNormalizeLanIpv4(nic.Ip, out string normalizedIp, out byte[] bytes))
+            {
+                continue;
+            }
+
+            int nicScore = nic.HasGateway ? 100 : 0;
+            string nameLower = (nic.Name ?? "").ToLowerInvariant();
+            string source = "fallback";
+
+            if (isAndroid)
+            {
+                if (nameLower.StartsWith("wlan", StringComparison.Ordinal) || nameLower.StartsWith("eth", StringComparison.Ordinal))
+                {
+                    nicScore += 50;
+                    source = "wifi";
+                }
+                else if (nameLower.StartsWith("ap", StringComparison.Ordinal)
+                    || nameLower.StartsWith("softap", StringComparison.Ordinal)
+                    || nameLower.StartsWith("swlan", StringComparison.Ordinal))
+                {
+                    nicScore += 25;
+                    source = "hotspot";
+                }
+                else if (nic.IsWireless)
+                {
+                    nicScore += 40;
+                    source = "wifi";
+                }
+                else if (nic.IsEthernet)
+                {
+                    nicScore += 35;
+                }
+            }
+            else if (isIos)
+            {
+                if (nameLower.StartsWith("en", StringComparison.Ordinal))
+                {
+                    nicScore += 50;
+                    source = "wifi";
+                }
+                else if (nameLower.StartsWith("bridge", StringComparison.Ordinal))
+                {
+                    nicScore += 25;
+                    source = "hotspot";
+                }
+                else if (nic.IsWireless)
+                {
+                    nicScore += 40;
+                    source = "wifi";
+                }
+                else if (nic.IsEthernet)
+                {
+                    nicScore += 35;
+                }
+            }
+            else
+            {
+                if (nic.IsWireless)
+                {
+                    nicScore += 40;
+                    source = "wifi";
+                }
+                else if (nic.IsEthernet)
+                {
+                    nicScore += 35;
+                }
+            }
+
+            int addrScore = nicScore;
+            if (bytes[0] == 192 && bytes[1] == 168) addrScore += 30;
+            else if (bytes[0] == 10) addrScore += 20;
+            else if (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) addrScore += 15;
+
+            scored.Add((addrScore, normalizedIp, source));
+        }
+
+        scored.Sort((a, b) =>
+        {
+            int cmp = b.Score.CompareTo(a.Score);
+            return cmp != 0 ? cmp : string.CompareOrdinal(a.Ip, b.Ip);
+        });
+
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        var result = new List<string>(candidates.Count);
-        foreach ((_, string ip) in candidates)
+        var result = new List<(string Ip, string Source)>(scored.Count);
+        foreach ((_, string ip, string source) in scored)
         {
             if (seen.Add(ip))
             {
-                result.Add(ip);
+                result.Add((ip, source));
             }
         }
         return result;
+    }
+
+    internal static List<(string Ip, string Source)> ParseExternalLanCandidatesJson(string? candidatesJson)
+    {
+        var result = new List<(string Ip, string Source)>();
+        if (string.IsNullOrWhiteSpace(candidatesJson))
+        {
+            return result;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(candidatesJson);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+
+            void TryAdd(string? rawIp, string source)
+            {
+                if (TryNormalizeLanIpv4(rawIp, out string normalizedIp, out _) && seen.Add(normalizedIp))
+                {
+                    result.Add((normalizedIp, source));
+                }
+            }
+
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement elem in root.EnumerateArray())
+                {
+                    if (elem.ValueKind == JsonValueKind.String)
+                    {
+                        TryAdd(elem.GetString(), "native");
+                    }
+                }
+            }
+            else if (root.ValueKind == JsonValueKind.Object)
+            {
+                if (root.TryGetProperty("wifi", out JsonElement wifiEl) && wifiEl.ValueKind == JsonValueKind.String)
+                {
+                    TryAdd(wifiEl.GetString(), "wifi");
+                }
+                if (root.TryGetProperty("hotspot", out JsonElement hotspotEl) && hotspotEl.ValueKind == JsonValueKind.String)
+                {
+                    TryAdd(hotspotEl.GetString(), "hotspot");
+                }
+                foreach (JsonProperty prop in root.EnumerateObject())
+                {
+                    if (string.Equals(prop.Name, "wifi", StringComparison.Ordinal)
+                        || string.Equals(prop.Name, "hotspot", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                    if (prop.Value.ValueKind == JsonValueKind.String)
+                    {
+                        TryAdd(prop.Value.GetString(), "native");
+                    }
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            result.Clear();
+        }
+
+        return result;
+    }
+
+    private static bool TryNormalizeLanIpv4(string? rawIp, out string normalizedIp, out byte[] bytes)
+    {
+        normalizedIp = "";
+        bytes = Array.Empty<byte>();
+        if (string.IsNullOrWhiteSpace(rawIp))
+        {
+            return false;
+        }
+        if (!IPAddress.TryParse(rawIp.Trim(), out IPAddress? ip)
+            || ip.AddressFamily != AddressFamily.InterNetwork
+            || IPAddress.IsLoopback(ip))
+        {
+            return false;
+        }
+
+        byte[] rawBytes = ip.GetAddressBytes();
+        if (rawBytes.Length != 4)
+        {
+            return false;
+        }
+        // Exclude unspecified (0.0.0.0), link-local (169.254.0.0/16), and multicast/reserved (>=224).
+        if (rawBytes[0] == 0 || (rawBytes[0] == 169 && rawBytes[1] == 254) || rawBytes[0] >= 224)
+        {
+            return false;
+        }
+
+        bytes = rawBytes;
+        normalizedIp = ip.ToString();
+        return true;
     }
 
     private static bool IsVirtualAdapter(string? text)
@@ -1062,6 +1451,38 @@ public partial class LanSaveUploadServer : RefCounted
             {
                 return true;
             }
+        }
+        foreach (string token in VirtualAdapterTokenKeywords)
+        {
+            if (ContainsAdapterToken(text, token))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool ContainsAdapterToken(string text, string token)
+    {
+        int start = 0;
+        while (start < text.Length)
+        {
+            int idx = text.IndexOf(token, start, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0)
+            {
+                return false;
+            }
+
+            bool prevOk = idx == 0 || !char.IsLetter(text[idx - 1]);
+            int afterIdx = idx + token.Length;
+            bool nextOk = afterIdx >= text.Length
+                || (!char.IsLetter(text[afterIdx]) && !(char.IsDigit(token[^1]) && char.IsDigit(text[afterIdx])));
+            if (prevOk && nextOk)
+            {
+                return true;
+            }
+
+            start = idx + 1;
         }
         return false;
     }
@@ -1083,6 +1504,57 @@ public partial class LanSaveUploadServer : RefCounted
         string json = JsonSerializer.Serialize(dto, LwsmfJsonContext.Default.LanUploadResponseDto);
         byte[] body = AtomicFileIo.Utf8NoBom.GetBytes(json);
         await WriteRawResponseAsync(stream, statusCode, reason, "application/json; charset=utf-8", body, ct).ConfigureAwait(false);
+    }
+
+    internal static string BuildBinaryDownloadHeaders(string fileName, long contentLength)
+    {
+        string raw = fileName ?? "";
+        int lastSep = raw.LastIndexOfAny(['/', '\\']);
+        string leaf = lastSep >= 0 ? raw[(lastSep + 1)..] : raw;
+        if (!ImportStagingQueue.TrySanitizeFileName(leaf, out string safeName, out _) || string.IsNullOrEmpty(safeName))
+        {
+            safeName = "save_export.bin";
+        }
+
+        var asciiBuilder = new StringBuilder(safeName.Length);
+        foreach (char c in safeName)
+        {
+            if (c >= 0x20 && c <= 0x7E && c != '"' && c != '\\' && c != ';')
+            {
+                asciiBuilder.Append(c);
+            }
+            else
+            {
+                asciiBuilder.Append('_');
+            }
+        }
+        string asciiName = asciiBuilder.ToString();
+        string utf8EncodedName = Uri.EscapeDataString(safeName);
+
+        return
+            "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: application/octet-stream\r\n" +
+            $"Content-Disposition: attachment; filename=\"{asciiName}\"; filename*=UTF-8''{utf8EncodedName}\r\n" +
+            $"Content-Length: {Math.Max(0, contentLength)}\r\n" +
+            "Cache-Control: no-store\r\n" +
+            "X-Content-Type-Options: nosniff\r\n" +
+            "Connection: close\r\n\r\n";
+    }
+
+    private static async Task WriteBinaryDownloadResponseAsync(
+        NetworkStream stream,
+        string fileName,
+        byte[] body,
+        CancellationToken ct)
+    {
+        string header = BuildBinaryDownloadHeaders(fileName, body.Length);
+        byte[] headerBytes = Encoding.ASCII.GetBytes(header);
+        await stream.WriteAsync(headerBytes, ct).ConfigureAwait(false);
+        if (body.Length > 0)
+        {
+            await stream.WriteAsync(body, ct).ConfigureAwait(false);
+        }
+        await stream.FlushAsync(ct).ConfigureAwait(false);
     }
 
     private static async Task WriteRawResponseAsync(
@@ -1109,7 +1581,7 @@ public partial class LanSaveUploadServer : RefCounted
         await stream.FlushAsync(ct).ConfigureAwait(false);
     }
 
-    private static string BuildUploadPageHtml(string token)
+    internal static string BuildUploadPageHtml(string token)
     {
         return $$"""
 <!DOCTYPE html>
@@ -1150,9 +1622,32 @@ public partial class LanSaveUploadServer : RefCounted
   .status.ok { color: #67d992; }
   .status.warn { color: #ffd166; }
   .status.err { color: #ff7b7b; }
+  .wechat-mask {
+    position: fixed; inset: 0; background: rgba(12, 15, 22, 0.94); z-index: 9999;
+    display: none; align-items: center; justify-content: center; padding: 20px;
+  }
+  .wechat-mask.active { display: flex; }
+  .wechat-box {
+    width: 100%; max-width: 440px; background: #1e2330; border: 1px solid #4a5a7a;
+    border-radius: 14px; padding: 22px; text-align: center; box-shadow: 0 14px 36px rgba(0,0,0,0.6);
+  }
+  .wechat-arrow { font-size: 24px; color: #ffd166; margin-bottom: 8px; }
+  .wechat-box h2 { margin: 0 0 10px; font-size: 18px; color: #fff; }
+  .wechat-box p { margin: 0 0 14px; font-size: 14px; color: #cfd7e6; line-height: 1.6; text-align: left; }
+  .wechat-copy-hint { margin-top: 10px; font-size: 13px; color: #9aa7bd; min-height: 18px; }
+  .btn-secondary { background: #2c3548; border: 1px solid #4a5a7a; margin-top: 10px; font-size: 14px; padding: 10px; }
 </style>
 </head>
 <body>
+<div id="wechatMask" class="wechat-mask" role="dialog" aria-modal="true" aria-labelledby="wechatTitle">
+  <div class="wechat-box">
+    <div class="wechat-arrow">↗ 请点击右上角「···」</div>
+    <h2 id="wechatTitle">请在系统浏览器中打开</h2>
+    <p>微信内置浏览器会限制本地文件选择与局域网上传。请点击右上角 <strong>···</strong> 菜单，选择<strong>「在默认浏览器中打开」</strong>或<strong>「在 Safari 中打开」</strong>。</p>
+    <button id="copyUrlBtn" type="button">复制本页链接</button>
+    <div id="wechatCopyHint" class="wechat-copy-hint"></div>
+  </div>
+</div>
 <div class="card">
   <h1>局域网存档上传</h1>
   <p class="hint">支持拖拽或选择 .sav / .rpgsave / .json / .zip 存档（单档上限 32 MiB，ZIP 上限 256 MiB，最多 20 个文件）。请保持游戏停留在扫码页面。</p>
@@ -1326,6 +1821,56 @@ public partial class LanSaveUploadServer : RefCounted
     };
     xhr.send(formData);
   });
+
+  var wechatMask = document.getElementById("wechatMask");
+  var copyUrlBtn = document.getElementById("copyUrlBtn");
+  var wechatCopyHint = document.getElementById("wechatCopyHint");
+  if (/MicroMessenger/i.test(navigator.userAgent || "") && wechatMask) {
+    wechatMask.classList.add("active");
+  }
+  function copyTextFallback(text) {
+    try {
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.select();
+      var copied = document.execCommand("copy");
+      document.body.removeChild(ta);
+      if (copied) return true;
+    } catch (e) {}
+    return false;
+  }
+  if (copyUrlBtn) {
+    copyUrlBtn.addEventListener("click", function() {
+      var currentUrl = window.location.href;
+      function markCopied(ok) {
+        if (!wechatCopyHint) return;
+        wechatCopyHint.textContent = ok
+          ? "链接已复制，请切换至系统浏览器粘贴打开。"
+          : "请长按或手动复制弹窗中的链接，并在系统浏览器中打开。";
+      }
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        navigator.clipboard.writeText(currentUrl).then(function() {
+          markCopied(true);
+        }, function() {
+          if (copyTextFallback(currentUrl)) {
+            markCopied(true);
+          } else {
+            window.prompt("请复制下方链接并在系统浏览器中打开：", currentUrl);
+            markCopied(false);
+          }
+        });
+      } else if (copyTextFallback(currentUrl)) {
+        markCopied(true);
+      } else {
+        window.prompt("请复制下方链接并在系统浏览器中打开：", currentUrl);
+        markCopied(false);
+      }
+    });
+  }
 })();
 </script>
 </body>

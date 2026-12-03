@@ -2601,6 +2601,84 @@ class MobileToolsTest(unittest.TestCase):
         self.assertIn('PAK_WIN="$(to_win_path "${MEDIA_PAK_OPT:-$ROOT/work/all/media.pak}")"', rel_sh)
         self.assertIn('$(to_win_path "$ROOT/dist/${SETUP_BASE}.exe")', rel_sh)
 
+    def test_package_ios_local_network_plist_and_entitlement_guards(self) -> None:
+        import re
+
+        ios_sh = (REPO_ROOT / "tools/package_ios.sh").read_text(encoding="utf-8")
+        self.assertIn('"Network"', ios_sh)
+        self.assertIn("lwsmf_ios_trigger_local_network_privacy_alert", ios_sh)
+        self.assertIn("lwsmf_ios_get_classified_lan_ips", ios_sh)
+
+        presets_text = (REPO_ROOT / "godot/export_presets.cfg").read_text(encoding="utf-8")
+        self.assertNotIn("NSAllowsArbitraryLoads", presets_text)
+        self.assertNotIn("com.apple.developer.networking.multicast", presets_text)
+
+        blocks = re.findall(r"<<'PY'\n(.*?)\nPY", ios_sh, re.S)
+        self.assertGreaterEqual(len(blocks), 7)
+        plist_block = blocks[3]
+        verify_block = blocks[6]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            app_dir = t / "Lwsmf"
+            app_dir.mkdir()
+            info_plist = app_dir / "Info.plist"
+            info_plist.write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.lwsmf.remake"}, fmt=plistlib.FMT_XML))
+            priv_stage = t / ".generated_PrivacyInfo.xcprivacy"
+
+            subprocess.run(
+                [sys.executable, "-c", plist_block, str(t), str(priv_stage)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+            patched = plistlib.loads(info_plist.read_bytes())
+            self.assertEqual(
+                patched.get("NSLocalNetworkUsageDescription"),
+                "用于在局域网内启动临时存档传输服务，供您的电脑或其他设备扫码导入导出游戏存档。",
+            )
+            self.assertNotIn("NSAppTransportSecurity", patched)
+            utis = {u["UTTypeIdentifier"]: u for u in patched["UTExportedTypeDeclarations"]}
+            self.assertEqual(utis["com.lwsmf.remake.wolf-save"]["UTTypeConformsTo"], ["public.data"])
+            self.assertEqual(utis["com.lwsmf.remake.hbox-save"]["UTTypeConformsTo"], ["public.data"])
+
+            # Post-build verification passes on clean app bundle.
+            built_app = t / "Built/Lwsmf.app"
+            built_app.mkdir(parents=True)
+            (built_app / "Info.plist").write_bytes(info_plist.read_bytes())
+            subprocess.run(
+                [sys.executable, "-c", verify_block, str(built_app), str(t)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+            # Forbidden NSAllowsArbitraryLoads=True must fail patcher.
+            bad_plist = t / "Bad/Info.plist"
+            bad_plist.parent.mkdir()
+            bad_plist.write_bytes(
+                plistlib.dumps({"NSAppTransportSecurity": {"NSAllowsArbitraryLoads": True}}, fmt=plistlib.FMT_XML)
+            )
+            bad_res = subprocess.run(
+                [sys.executable, "-c", plist_block, str(bad_plist.parent), str(priv_stage)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_res.returncode, 0)
+
+            # Forbidden multicast entitlement must fail post-build verification.
+            ent_file = t / "Lwsmf.entitlements"
+            ent_file.write_bytes(
+                plistlib.dumps({"com.apple.developer.networking.multicast": True}, fmt=plistlib.FMT_XML)
+            )
+            ent_res = subprocess.run(
+                [sys.executable, "-c", verify_block, str(built_app), str(t)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(ent_res.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

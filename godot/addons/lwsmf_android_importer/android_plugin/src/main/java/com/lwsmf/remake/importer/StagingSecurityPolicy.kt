@@ -2,10 +2,12 @@ package com.lwsmf.remake.importer
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.Locale
+import java.util.zip.ZipInputStream
 
 internal object StagingSecurityPolicy {
     const val SCHEMA_VERSION = 1
@@ -13,6 +15,8 @@ internal object StagingSecurityPolicy {
     const val MAX_SINGLE_SAVE_BYTES = 32L * 1024L * 1024L
     const val MAX_SINGLE_ZIP_BYTES = 256L * 1024L * 1024L
     const val MAX_BATCH_BYTES = 256L * 1024L * 1024L
+    const val MAX_ZIP_ENTRIES = 1024
+    const val MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES = 256L * 1024L * 1024L
     const val MIN_FREE_BYTES_UNKNOWN_SIZE = 64L * 1024L * 1024L
 
     data class StagedFileEntry(
@@ -175,6 +179,79 @@ internal object StagingSecurityPolicy {
     // Only verified 4-byte ZIP magic unlocks the 256 MiB cap; untrusted MIME/extensions stay capped at 32 MiB.
     fun maxBytesForHead(head: ByteArray): Long {
         return if (isZipMagic(head)) MAX_SINGLE_ZIP_BYTES else MAX_SINGLE_SAVE_BYTES
+    }
+
+    fun mimeTypeForExportName(displayName: String): String {
+        val lower = displayName.lowercase(Locale.ROOT).trim()
+        return when {
+            lower.endsWith(".json") -> "application/json"
+            lower.endsWith(".zip") -> "application/zip"
+            lower.endsWith(".sav") || lower.endsWith(".rpgsave") -> "application/octet-stream"
+            else -> "application/octet-stream"
+        }
+    }
+
+    // CERT IDS04-J preflight: verify entry count, canonical containment, and true streamed uncompressed bytes.
+    fun validateZipArchiveSafety(zipFile: File): String? {
+        if (!zipFile.isFile) {
+            return "zip_file_missing"
+        }
+        val virtualRoot = File(zipFile.parentFile ?: File("."), "__zip_probe__")
+        val buffer = ByteArray(16 * 1024)
+        var entryCount = 0
+        var totalUncompressed = 0L
+
+        return try {
+            ZipInputStream(BufferedInputStream(FileInputStream(zipFile))).use { zis ->
+                while (true) {
+                    val entry = zis.nextEntry ?: break
+                    entryCount++
+                    if (entryCount > MAX_ZIP_ENTRIES) {
+                        return "zip_entry_count_exceeded"
+                    }
+                    val rawEntryName = entry.name.orEmpty()
+                    if (!isSafeZipEntryPath(rawEntryName, virtualRoot, entry.isDirectory)) {
+                        return "zip_slip_path"
+                    }
+                    while (true) {
+                        val read = zis.read(buffer)
+                        if (read <= 0) {
+                            break
+                        }
+                        totalUncompressed += read.toLong()
+                        if (totalUncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES) {
+                            return "zip_bomb_uncompressed_limit"
+                        }
+                    }
+                    zis.closeEntry()
+                }
+            }
+            if (entryCount == 0) "zip_empty_archive" else null
+        } catch (_: Exception) {
+            "zip_invalid_archive"
+        }
+    }
+
+    internal fun isSafeZipEntryPath(rawName: String, virtualRoot: File, isDirectory: Boolean): Boolean {
+        if (rawName.isEmpty() || rawName.indexOf('\u0000') >= 0) {
+            return false
+        }
+        if (rawName.startsWith("/") || rawName.startsWith("\\")) {
+            return false
+        }
+        if (rawName.length >= 2 && rawName[1] == ':') {
+            return false
+        }
+        val normalized = rawName.replace('\\', '/')
+        val segments = normalized.split('/')
+        if (segments.any { it == ".." }) {
+            return false
+        }
+        val probe = File(virtualRoot, normalized)
+        if (isDirectory && probe.canonicalPath.trimEnd(File.separatorChar) == virtualRoot.canonicalPath.trimEnd(File.separatorChar)) {
+            return false
+        }
+        return isWithinDirectory(probe, virtualRoot)
     }
 
     fun hasEnoughDiskSpace(availableBytes: Long, declaredSizeBytes: Long): Boolean {

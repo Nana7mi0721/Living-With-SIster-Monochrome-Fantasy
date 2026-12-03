@@ -16,7 +16,16 @@ class MockAndroidImporter:
 	var picker_calls: int = 0
 	var batches_json: String = "[]"
 	var acked_ids: Array[String] = []
+	var lan_monitor_starts: int = 0
+	var lan_monitor_stops: int = 0
+	var lan_ipv4_json: String = "[]"
+	var next_share_result: bool = true
+	var next_local_export_result: bool = true
+	var share_calls: Array[Dictionary] = []
+	var local_export_calls: Array[Dictionary] = []
 	signal import_batch_ready(batch_id: String)
+	signal save_exported(detail: String)
+	signal save_export_failed(reason: String)
 
 	func launch_smart_file_picker() -> bool:
 		picker_calls += 1
@@ -28,6 +37,72 @@ class MockAndroidImporter:
 	func ack_batch(batch_id: String) -> bool:
 		acked_ids.append(batch_id)
 		return true
+
+	func start_lan_ip_monitor() -> void:
+		lan_monitor_starts += 1
+
+	func stop_lan_ip_monitor() -> void:
+		lan_monitor_stops += 1
+
+	func get_lan_ipv4_list() -> String:
+		return lan_ipv4_json
+
+	func export_via_sharesheet(source_path: String, display_name: String, chooser_title: String) -> bool:
+		share_calls.append({
+			"source_path": source_path,
+			"display_name": display_name,
+			"chooser_title": chooser_title,
+			"existed": FileAccess.file_exists(source_path),
+		})
+		return next_share_result
+
+	func export_to_local_storage(source_path: String, display_name: String) -> bool:
+		local_export_calls.append({
+			"source_path": source_path,
+			"display_name": display_name,
+			"existed": FileAccess.file_exists(source_path),
+		})
+		return next_local_export_result
+
+
+class MockIosLanBridge:
+	extends Object
+	var privacy_alert_calls: int = 0
+	var classified_json: String = ""
+
+	func TriggerLocalNetworkPrivacyAlert() -> bool:
+		privacy_alert_calls += 1
+		return true
+
+	func GetClassifiedLanIpsJson() -> String:
+		return classified_json
+
+
+class MockLanServer:
+	extends Object
+	var last_external_candidates: String = ""
+	var start_calls: int = 0
+	var stop_calls: int = 0
+	var next_start_result: Dictionary = {"ok": true, "has_lan_ip": true, "url": "http://192.168.1.20:18080/?token=1", "all_urls": ["http://192.168.1.20:18080/?token=1"], "error": "", "error_code": "", "lan_source": "native"}
+
+	func SetStagingRoot(_path: String) -> void:
+		pass
+
+	func SetExternalLanCandidatesJson(candidates_json: String) -> void:
+		last_external_candidates = candidates_json
+
+	func StartServer() -> Dictionary:
+		start_calls += 1
+		return next_start_result
+
+	func StopServer() -> void:
+		stop_calls += 1
+
+	func PollLatestBatchJson() -> String:
+		return ""
+
+	func PollServerStatus() -> Dictionary:
+		return {"running": true, "timed_out": false, "last_error": ""}
 
 
 func _ready() -> void:
@@ -44,6 +119,7 @@ func _ready() -> void:
 	_test_ios_and_overlays(temp_root.path_join("overlays"), failures)
 	_test_save_transfer_archive_zip_security(temp_root.path_join("zipsec"), failures)
 	await _test_modal_touch_scroll_and_32_slot_limit(temp_root.path_join("bug2_4"), failures)
+	await _test_track_b_lan_export_and_review_fixes(temp_root.path_join("track_b"), failures)
 
 	_remove_tree(temp_root)
 
@@ -743,6 +819,9 @@ func _test_modal_touch_scroll_and_32_slot_limit(work_dir: String, failures: Arra
 		var touch_pos: Vector2 = scroll_rect.get_center()
 		var initial_v: int = slot_scroll.scroll_vertical
 		var selected_before: int = overlays._transfer_selected_slot
+		var btn0 := overlays._transfer_slot_list_box.get_child(0) as Button
+		if btn0 != null:
+			btn0.grab_focus()
 
 		var t_down := InputEventScreenTouch.new()
 		t_down.index = 0
@@ -755,6 +834,8 @@ func _test_modal_touch_scroll_and_32_slot_limit(work_dir: String, failures: Arra
 		t_drag.position = touch_pos + Vector2(0.0, -48.0)
 		overlays._input(t_drag)
 
+		if btn0 != null and btn0.has_focus():
+			failures.append("drag scroll activation must clear child Button focus to prevent stuck highlight")
 		if slot_scroll.scroll_vertical <= initial_v:
 			failures.append("InputEventScreenDrag inside _transfer_slot_scroll must advance scroll_vertical (before=%d after=%d rect=%s)" % [
 				initial_v, slot_scroll.scroll_vertical, str(scroll_rect)
@@ -849,6 +930,184 @@ func _test_modal_touch_scroll_and_32_slot_limit(work_dir: String, failures: Arra
 	if overlays._touch_scroll_target != null or overlays._touch_scroll_finger != -1 or overlays._touch_scroll_dragging:
 		failures.append("close_save_transfer must reset touch scroll state")
 	overlays.queue_free()
+
+
+func _test_track_b_lan_export_and_review_fixes(work_dir: String, failures: Array[String]) -> void:
+	DirAccess.make_dir_recursive_absolute(work_dir)
+	var save_dir := work_dir.path_join("saves")
+	DirAccess.make_dir_recursive_absolute(save_dir)
+	_write_bytes(save_dir.path_join("save_01.json"), "{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"vars\":[0]}".to_utf8_buffer())
+
+	# 1. Batch import combines ALL >32 skip notices instead of stopping at the first.
+	var multi_over_zip := work_dir.path_join("multi_over32.zip")
+	var zp := ZIPPacker.new()
+	if zp.open(multi_over_zip) == OK:
+		zp.start_file("save_02.json")
+		zp.write_file("{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"vars\":[0]}".to_utf8_buffer())
+		zp.close_file()
+		zp.start_file("save_03.json")
+		zp.write_file("{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"vars\":[0]}".to_utf8_buffer())
+		zp.close_file()
+		zp.start_file("save_50.json")
+		zp.write_file("{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"vars\":[0]}".to_utf8_buffer())
+		zp.close_file()
+		zp.start_file("save_60.json")
+		zp.write_file("{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"vars\":[0]}".to_utf8_buffer())
+		zp.close_file()
+		zp.close()
+	var overlays = _PlayOverlays.new()
+	add_child(overlays)
+	overlays.open_save_transfer(save_dir, null)
+	overlays._on_transfer_file_selected(multi_over_zip)
+	if overlays.save_transfer_view() != "import_batch_confirm":
+		failures.append("multi_over32.zip must open import_batch_confirm")
+	else:
+		overlays._confirm_batch_import()
+		var st_txt: String = overlays._transfer_status.text if overlays._transfer_status != null else ""
+		if not st_txt.contains("save_50") or not st_txt.contains("save_60"):
+			failures.append("batch import status must combine all skipped >32 notices (got: %s)" % st_txt)
+
+	# 2. Android & iOS LAN QR external IP candidate injection, labels, monitor lifecycle, and EACCES.
+	var mock_srv := MockLanServer.new()
+	var mock_android := MockAndroidImporter.new()
+	mock_android.lan_ipv4_json = "[\"192.168.50.8\"]"
+	mock_srv.next_start_result = {
+		"ok": true,
+		"has_lan_ip": true,
+		"url": "http://192.168.50.8:18080/?token=and1",
+		"all_urls": ["http://192.168.50.8:18080/?token=and1"],
+		"error": "",
+		"error_code": "",
+		"lan_source": "native",
+	}
+	overlays._lan_server = mock_srv
+	overlays._ios_feature_override = 0
+	overlays._android_feature_override = 1
+	overlays._android_importer_override = mock_android
+	overlays.open_lan_qr_transfer()
+	if mock_android.lan_monitor_starts != 1:
+		failures.append("Android LAN QR must call start_lan_ip_monitor() once (got %d)" % mock_android.lan_monitor_starts)
+	if mock_srv.last_external_candidates != "[\"192.168.50.8\"]":
+		failures.append("Android LAN QR must inject get_lan_ipv4_list() JSON (got %s)" % mock_srv.last_external_candidates)
+	if overlays._lan_guide_label == null or not overlays._lan_guide_label.text.contains("系统相机") or not overlays._lan_guide_label.text.contains("VPN"):
+		failures.append("LAN guide label must include system camera / Safari / VPN bypass guidance")
+	overlays.on_app_paused()
+	if mock_android.lan_monitor_stops < 1:
+		failures.append("on_app_paused must call stop_lan_ip_monitor() on Android")
+
+	# EACCES error code surfaces explicit INTERNET permission diagnostic and stops monitor.
+	var stops_before_eacces := mock_android.lan_monitor_stops
+	mock_srv.next_start_result = {
+		"ok": false,
+		"has_lan_ip": false,
+		"url": "",
+		"all_urls": [],
+		"error": "SocketException EACCES",
+		"error_code": "EACCES",
+		"lan_source": "",
+	}
+	overlays._start_lan_qr_session()
+	if overlays.is_lan_upload_active() or mock_android.lan_monitor_stops <= stops_before_eacces:
+		failures.append("failed StartServer with EACCES must stop monitor and leave server inactive")
+	if overlays._transfer_status == null or not overlays._transfer_status.text.contains("EACCES") or not overlays._transfer_status.text.contains("INTERNET"):
+		failures.append("EACCES start failure must surface INTERNET permission diagnostic (got %s)" % (overlays._transfer_status.text if overlays._transfer_status != null else ""))
+
+	# iOS TN3179 trigger + classified Wi-Fi / Hotspot labels.
+	var mock_ios := MockIosLanBridge.new()
+	mock_ios.classified_json = "{\"wifi\":\"192.168.1.88\",\"hotspot\":\"172.20.10.1\"}"
+	mock_srv.next_start_result = {
+		"ok": true,
+		"has_lan_ip": true,
+		"url": "http://192.168.1.88:18080/?token=ios1",
+		"all_urls": [
+			"http://192.168.1.88:18080/?token=ios1",
+			"http://172.20.10.1:18080/?token=ios1",
+		],
+		"error": "",
+		"error_code": "",
+		"lan_source": "wifi",
+	}
+	overlays._android_feature_override = 0
+	overlays._ios_feature_override = 1
+	overlays._ios_lan_bridge_override = mock_ios
+	overlays._start_lan_qr_session()
+	if mock_ios.privacy_alert_calls != 1:
+		failures.append("iOS LAN QR must call TriggerLocalNetworkPrivacyAlert() once (got %d)" % mock_ios.privacy_alert_calls)
+	if mock_srv.last_external_candidates != mock_ios.classified_json:
+		failures.append("iOS LAN QR must inject classified LAN IPs JSON (got %s)" % mock_srv.last_external_candidates)
+	if overlays._lan_url_label == null or not overlays._lan_url_label.text.contains("（Wi-Fi）"):
+		failures.append("iOS primary Wi-Fi URL must be labeled （Wi-Fi） (got %s)" % (overlays._lan_url_label.text if overlays._lan_url_label != null else ""))
+	overlays._cycle_lan_url()
+	if not overlays._lan_url_label.text.contains("（个人热点）"):
+		failures.append("iOS secondary hotspot URL must be labeled （个人热点） (got %s)" % overlays._lan_url_label.text)
+	overlays.stop_lan_upload_server()
+	overlays._ios_lan_bridge_override = null
+
+	# 3. Android Export Step 2 dual-track UI (plugin present vs plugin absent).
+	overlays._ios_feature_override = 0
+	overlays._android_feature_override = 1
+	overlays._android_importer_override = mock_android
+	overlays.open_save_transfer(save_dir, null)
+	overlays._open_export_step2("single", 1)
+	overlays._on_export_format_chosen("native.json")
+	if overlays._transfer_android_export_box == null or not overlays._transfer_android_export_box.visible:
+		failures.append("Android _on_export_format_chosen must show dual-track destination options")
+	if overlays._transfer_android_share_btn == null or not overlays._transfer_android_share_btn.visible \
+			or overlays._transfer_android_share_btn.text != "系统分享（微信 / QQ / 其他应用）":
+		failures.append("Android share button must be visible with pure Chinese label")
+	if overlays._transfer_android_local_btn == null or not overlays._transfer_android_local_btn.visible \
+			or overlays._transfer_android_local_btn.text != "保存到手机目录":
+		failures.append("Android local save button must be visible with pure Chinese label")
+
+	overlays._execute_android_sharesheet_export()
+	if mock_android.share_calls.size() != 1 or not bool(mock_android.share_calls[0].get("existed", false)):
+		failures.append("Android sharesheet export must generate temp file and call export_via_sharesheet (got %s)" % str(mock_android.share_calls))
+	var share_temp_dir := str(overlays._android_export_temp_dir)
+	mock_android.save_exported.emit("已分享")
+	await get_tree().process_frame
+	if not overlays._android_export_temp_dir.is_empty() or DirAccess.dir_exists_absolute(share_temp_dir):
+		failures.append("save_exported signal must clean up temporary Android export directory")
+	if overlays.save_transfer_view() != "main" or not overlays._transfer_status.text.contains("已分享"):
+		failures.append("save_exported signal must return to main view and display detail")
+
+	overlays._open_export_step2("all", 1)
+	overlays._on_export_format_chosen("native.json")
+	overlays._execute_android_local_export()
+	if mock_android.local_export_calls.size() != 1 or not bool(mock_android.local_export_calls[0].get("existed", false)):
+		failures.append("Android local export must generate temp file and call export_to_local_storage")
+	var local_temp_dir := str(overlays._android_export_temp_dir)
+	mock_android.save_export_failed.emit("用户取消保存")
+	await get_tree().process_frame
+	if not overlays._android_export_temp_dir.is_empty() or DirAccess.dir_exists_absolute(local_temp_dir):
+		failures.append("save_export_failed signal must clean up temporary Android export directory")
+	if not overlays._transfer_status.text.contains("用户取消保存"):
+		failures.append("save_export_failed signal must surface failure reason (got %s)" % overlays._transfer_status.text)
+
+	# Plugin absent (zero-Gradle fast track): hides sharesheet button and falls back cleanly.
+	overlays._android_importer_override = null
+	overlays._native_file_dialog_override = 0
+	overlays._open_export_step2("single", 1)
+	overlays._on_export_format_chosen("native.json")
+	if overlays._transfer_android_share_btn.visible:
+		failures.append("when LwsmfAndroidImporter is absent, sharesheet button must be hidden")
+	if overlays._transfer_android_fallback_hint == null or not overlays._transfer_android_fallback_hint.visible:
+		failures.append("when LwsmfAndroidImporter is absent, fallback hint must be visible")
+	var export_file_fallback: String = ProjectSettings.globalize_path("user://exports").path_join(overlays._pending_android_export_name)
+	if FileAccess.file_exists(export_file_fallback):
+		DirAccess.remove_absolute(export_file_fallback)
+	overlays._execute_android_local_export()
+	if not FileAccess.file_exists(export_file_fallback):
+		failures.append("Android local export fallback without native dialog must write to user://exports cleanly")
+	else:
+		DirAccess.remove_absolute(export_file_fallback)
+	overlays._native_file_dialog_override = -1
+
+	overlays._lan_server = null
+	overlays.close_save_transfer()
+	overlays.queue_free()
+	mock_srv.free()
+	mock_ios.free()
+	mock_android.free()
 
 
 func _make_synthetic_wolf_sav(size_bytes: int) -> PackedByteArray:

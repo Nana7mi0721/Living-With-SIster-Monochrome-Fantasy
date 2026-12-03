@@ -362,6 +362,8 @@ extra_items = [
     '"Foundation"',
     '"-framework"',
     '"UniformTypeIdentifiers"',
+    '"-framework"',
+    '"Network"',
 ]
 
 
@@ -531,6 +533,14 @@ for plist_path in plists:
     data["CFBundleName"] = "妹相随"
     data["LSSupportsOpeningDocumentsInPlace"] = True
     data["UIFileSharingEnabled"] = True
+    data["NSLocalNetworkUsageDescription"] = (
+        "用于在局域网内启动临时存档传输服务，供您的电脑或其他设备扫码导入导出游戏存档。"
+    )
+
+    ats = data.get("NSAppTransportSecurity")
+    if isinstance(ats, dict) and ats.get("NSAllowsArbitraryLoads") is True:
+        print(f"ERROR: forbidden NSAllowsArbitraryLoads=True in {plist_path}", file=sys.stderr)
+        raise SystemExit(1)
 
     existing_utis = [
         item for item in data.get("UTExportedTypeDeclarations", [])
@@ -891,7 +901,14 @@ APP_BIN="$APP_SRC/$APP_BIN_NAME"
 # symbol tables cannot trigger SIGPIPE (exit 141) under `set -o pipefail`.
 IOS_EXPORT_SYMS_FILE="$OUT_DIR/.ios_export_syms.txt"
 { xcrun nm -gU "$APP_BIN" 2>/dev/null || true; xcrun dyld_info -exports "$APP_BIN" 2>/dev/null || true; } > "$IOS_EXPORT_SYMS_FILE"
-for _sym in lwsmf_ios_present_import_picker lwsmf_ios_present_export_picker lwsmf_ios_poll_picker_result lwsmf_ios_poll_pending_batch lwsmf_ios_ack_pending_batch; do
+for _sym in \
+  lwsmf_ios_present_import_picker \
+  lwsmf_ios_present_export_picker \
+  lwsmf_ios_poll_picker_result \
+  lwsmf_ios_poll_pending_batch \
+  lwsmf_ios_ack_pending_batch \
+  lwsmf_ios_trigger_local_network_privacy_alert \
+  lwsmf_ios_get_classified_lan_ips; do
   if ! grep -Fq -- "$_sym" "$IOS_EXPORT_SYMS_FILE"; then
     rm -f "$IOS_EXPORT_SYMS_FILE"
     echo "ERROR: iOS binary missing exported picker symbol: $_sym ($APP_BIN)" >&2
@@ -899,6 +916,44 @@ for _sym in lwsmf_ios_present_import_picker lwsmf_ios_present_export_picker lwsm
   fi
 done
 rm -f "$IOS_EXPORT_SYMS_FILE"
+
+"$PYTHON_BIN" - "$APP_SRC" "$OUT_DIR" <<'PY'
+import plistlib
+import sys
+from pathlib import Path
+
+app_src = Path(sys.argv[1])
+out_dir = Path(sys.argv[2])
+info_path = app_src / "Info.plist"
+if not info_path.is_file():
+    print(f"ERROR: built Info.plist missing: {info_path}", file=sys.stderr)
+    raise SystemExit(1)
+info = plistlib.loads(info_path.read_bytes())
+if not isinstance(info.get("NSLocalNetworkUsageDescription"), str) or not info["NSLocalNetworkUsageDescription"].strip():
+    print(f"ERROR: built Info.plist missing NSLocalNetworkUsageDescription: {info_path}", file=sys.stderr)
+    raise SystemExit(1)
+ats = info.get("NSAppTransportSecurity")
+if isinstance(ats, dict) and ats.get("NSAllowsArbitraryLoads") is True:
+    print(f"ERROR: built Info.plist must not enable NSAllowsArbitraryLoads: {info_path}", file=sys.stderr)
+    raise SystemExit(1)
+for ent_path in list(out_dir.rglob("*.entitlements")) + list(app_src.rglob("*.xcent")):
+    if not ent_path.is_file():
+        continue
+    try:
+        ent = plistlib.loads(ent_path.read_bytes())
+    except Exception:
+        continue
+    if not isinstance(ent, dict):
+        continue
+    for forbidden_key in (
+        "com.apple.developer.networking.multicast",
+        "com.apple.developer.kernel.increased-memory-limit",
+    ):
+        if ent.get(forbidden_key) is True:
+            print(f"ERROR: forbidden paid/sideload entitlement {forbidden_key}=True in {ent_path}", file=sys.stderr)
+            raise SystemExit(1)
+print(f"IOS_APP_SECURITY_VERIFY_OK app={app_src}")
+PY
 
 # PrivacyInfo.xcprivacy is registered in project.pbxproj for Xcode Archive; keep a post-build
 # copy fallback in case a custom export template omits PBXResourcesBuildPhase.

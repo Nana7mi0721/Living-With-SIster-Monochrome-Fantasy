@@ -1,28 +1,78 @@
 package com.lwsmf.remake.importer
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import androidx.core.content.FileProvider
 import org.godotengine.godot.Godot
 import org.godotengine.godot.plugin.GodotPlugin
 import org.godotengine.godot.plugin.SignalInfo
 import org.godotengine.godot.plugin.UsedByGodot
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
     companion object {
         private const val PLUGIN_NAME = "LwsmfAndroidImporter"
         private const val REQUEST_CODE_PICK_FILE = 41072
+        private const val REQUEST_CODE_EXPORT_SAF = 41073
         private const val ORPHAN_MAX_AGE_HOURS = 24
+        private const val SAVE_EXPORTS_DIR_NAME = "save_exports"
+        private const val SAVE_EXPORTS_MAX_AGE_MS = 3600L * 1000L
+        private const val STREAM_BUFFER_SIZE = 64 * 1024
+
         private val IMPORT_BATCH_READY_SIGNAL = SignalInfo("import_batch_ready", String::class.java)
+        private val SAVE_EXPORTED_SIGNAL = SignalInfo("save_exported", String::class.java)
+        private val SAVE_EXPORT_FAILED_SIGNAL = SignalInfo("save_export_failed", String::class.java)
     }
+
+    private data class PendingLocalExport(
+        val sourcePath: String,
+        val safeName: String,
+        val mimeType: String,
+    )
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val orphanSweepScheduled = AtomicBoolean(false)
+    private val pendingLocalExport = AtomicReference<PendingLocalExport?>(null)
 
     override fun getPluginName(): String = PLUGIN_NAME
 
-    override fun getPluginSignals(): Set<SignalInfo> = setOf(IMPORT_BATCH_READY_SIGNAL)
+    override fun getPluginSignals(): Set<SignalInfo> = setOf(
+        IMPORT_BATCH_READY_SIGNAL,
+        SAVE_EXPORTED_SIGNAL,
+        SAVE_EXPORT_FAILED_SIGNAL,
+    )
+
+    @UsedByGodot
+    fun start_lan_ip_monitor() {
+        val ctx = activity?.applicationContext ?: context ?: return
+        AndroidLanIpResolver.startMonitor(ctx)
+    }
+
+    @UsedByGodot
+    fun stop_lan_ip_monitor() {
+        val ctx = activity?.applicationContext ?: context ?: return
+        AndroidLanIpResolver.stopMonitor(ctx)
+    }
+
+    @UsedByGodot
+    fun get_lan_ipv4_list(): String {
+        val ctx = activity?.applicationContext ?: context ?: return "[]"
+        return AndroidLanIpResolver.getLanIpv4ListJson(ctx)
+    }
 
     @UsedByGodot
     fun launch_smart_file_picker(): Boolean {
@@ -49,27 +99,258 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
         return UriStagingImporter.ackBatch(ctx, batchId)
     }
 
-    override fun onMainActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (requestCode != REQUEST_CODE_PICK_FILE) {
-            super.onMainActivityResult(requestCode, resultCode, data)
-            return
+    @UsedByGodot
+    fun export_via_sharesheet(sourcePath: String, displayName: String, chooserTitle: String): Boolean {
+        val currentActivity = activity
+        if (currentActivity == null) {
+            emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "Android Activity 不可用")
+            return false
         }
-        if (resultCode != Activity.RESULT_OK || data == null) {
-            return
+        val sourceFile = File(sourcePath)
+        if (!sourceFile.isFile || sourceFile.length() <= 0L) {
+            emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "导出源文件不存在或为空")
+            return false
         }
-        val ctx = activity?.applicationContext ?: context ?: return
+
+        val appCtx = currentActivity.applicationContext
+        val safeName = StagingSecurityPolicy.sanitizeDisplayName(displayName, 0, null)
+        val mimeType = StagingSecurityPolicy.mimeTypeForExportName(safeName)
+        val title = chooserTitle.ifBlank { "分享存档" }
+
         ioExecutor.execute {
-            val batch = runCatching {
-                UriStagingImporter.importFromIntent(ctx, data, "android_oem_picker")
-            }.getOrNull()
-            if (batch != null) {
-                emitSignal(IMPORT_BATCH_READY_SIGNAL, batch.batchId)
+            try {
+                val exportsDir = File(appCtx.cacheDir, SAVE_EXPORTS_DIR_NAME)
+                if (!exportsDir.exists()) {
+                    exportsDir.mkdirs()
+                }
+                cleanupExpiredSaveExports(exportsDir)
+
+                val stagedFile = File(exportsDir, "${UUID.randomUUID()}_$safeName")
+                if (!StagingSecurityPolicy.isWithinDirectory(stagedFile, exportsDir)) {
+                    emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "导出路径越界")
+                    return@execute
+                }
+                copyFileStream(sourceFile, stagedFile)
+
+                val authority = "${appCtx.packageName}.saveshare.fileprovider"
+                val contentUri = FileProvider.getUriForFile(appCtx, authority, stagedFile)
+
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = mimeType
+                    putExtra(Intent.EXTRA_STREAM, contentUri)
+                    putExtra(Intent.EXTRA_SUBJECT, safeName)
+                    clipData = ClipData.newRawUri(safeName, contentUri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                val chooserIntent = Intent.createChooser(sendIntent, title).apply {
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+
+                currentActivity.runOnUiThread {
+                    try {
+                        currentActivity.startActivity(chooserIntent)
+                        emitSignal(SAVE_EXPORTED_SIGNAL, "已打开系统分享面板：$safeName")
+                    } catch (e: Exception) {
+                        emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "打开系统分享面板失败：${e.message ?: "unknown"}")
+                    }
+                }
+            } catch (e: Exception) {
+                emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "准备分享文件失败：${e.message ?: "unknown"}")
+            }
+        }
+        return true
+    }
+
+    @UsedByGodot
+    fun export_to_local_storage(sourcePath: String, displayName: String): Boolean {
+        val currentActivity = activity
+        if (currentActivity == null) {
+            emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "Android Activity 不可用")
+            return false
+        }
+        val sourceFile = File(sourcePath)
+        if (!sourceFile.isFile || sourceFile.length() <= 0L) {
+            emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "导出源文件不存在或为空")
+            return false
+        }
+
+        val appCtx = currentActivity.applicationContext
+        val safeName = StagingSecurityPolicy.sanitizeDisplayName(displayName, 0, null)
+        val mimeType = StagingSecurityPolicy.mimeTypeForExportName(safeName)
+        val pending = PendingLocalExport(sourceFile.canonicalPath, safeName, mimeType)
+        pendingLocalExport.set(pending)
+
+        val createDocIntent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = mimeType
+            putExtra(Intent.EXTRA_TITLE, safeName)
+        }
+
+        return try {
+            currentActivity.startActivityForResult(createDocIntent, REQUEST_CODE_EXPORT_SAF)
+            true
+        } catch (_: ActivityNotFoundException) {
+            pendingLocalExport.compareAndSet(pending, null)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ioExecutor.execute {
+                    exportViaMediaStoreDownloads(appCtx, pending)
+                }
+                true
+            } else {
+                emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "当前系统不支持文档保存器")
+                false
+            }
+        } catch (e: SecurityException) {
+            pendingLocalExport.compareAndSet(pending, null)
+            emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "无法启动文档保存器：${e.message ?: "SecurityException"}")
+            false
+        }
+    }
+
+    override fun onMainActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQUEST_CODE_PICK_FILE) {
+            if (resultCode != Activity.RESULT_OK || data == null) {
+                return
+            }
+            val ctx = activity?.applicationContext ?: context ?: return
+            ioExecutor.execute {
+                val batch = runCatching {
+                    UriStagingImporter.importFromIntent(ctx, data, "android_oem_picker")
+                }.getOrNull()
+                if (batch != null) {
+                    emitSignal(IMPORT_BATCH_READY_SIGNAL, batch.batchId)
+                }
+            }
+            return
+        }
+
+        if (requestCode == REQUEST_CODE_EXPORT_SAF) {
+            val pending = pendingLocalExport.getAndSet(null)
+            if (resultCode != Activity.RESULT_OK || data?.data == null) {
+                emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "已取消保存")
+                return
+            }
+            if (pending == null) {
+                emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "导出上下文已失效")
+                return
+            }
+            val destUri = data.data!!
+            val ctx = activity?.applicationContext ?: context ?: return
+            ioExecutor.execute {
+                writeExportToContentUri(ctx, pending, destUri)
+            }
+            return
+        }
+
+        super.onMainActivityResult(requestCode, resultCode, data)
+    }
+
+    override fun onMainDestroy() {
+        val ctx = activity?.applicationContext ?: context
+        if (ctx != null) {
+            AndroidLanIpResolver.stopMonitor(ctx)
+        }
+        pendingLocalExport.set(null)
+        ioExecutor.shutdownNow()
+        super.onMainDestroy()
+    }
+
+    private fun writeExportToContentUri(context: Context, pending: PendingLocalExport, destUri: Uri) {
+        val sourceFile = File(pending.sourcePath)
+        if (!sourceFile.isFile) {
+            emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "导出源文件不存在")
+            return
+        }
+        try {
+            val resolver = context.contentResolver
+            val out = resolver.openOutputStream(destUri, "wt")
+                ?: resolver.openOutputStream(destUri, "w")
+                ?: throw IllegalStateException("openOutputStream returned null")
+            out.use { target ->
+                FileInputStream(sourceFile).use { input ->
+                    val buf = ByteArray(STREAM_BUFFER_SIZE)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        target.write(buf, 0, read)
+                    }
+                }
+                target.flush()
+            }
+            emitSignal(SAVE_EXPORTED_SIGNAL, "已保存到手机目录：${pending.safeName}")
+        } catch (e: Exception) {
+            emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "写入目标文件失败：${e.message ?: "unknown"}")
+        }
+    }
+
+    private fun exportViaMediaStoreDownloads(context: Context, pending: PendingLocalExport) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "MediaStore 下载回退仅支持 Android 10+")
+            return
+        }
+        val sourceFile = File(pending.sourcePath)
+        if (!sourceFile.isFile) {
+            emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "导出源文件不存在")
+            return
+        }
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, pending.safeName)
+            put(MediaStore.MediaColumns.MIME_TYPE, pending.mimeType)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/LWSMF")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        var insertedUri: Uri? = null
+        try {
+            insertedUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("MediaStore insert returned null")
+            val out = resolver.openOutputStream(insertedUri, "w")
+                ?: throw IllegalStateException("MediaStore openOutputStream returned null")
+            out.use { target ->
+                FileInputStream(sourceFile).use { input ->
+                    val buf = ByteArray(STREAM_BUFFER_SIZE)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        target.write(buf, 0, read)
+                    }
+                }
+                target.flush()
+            }
+            val publishValues = ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            resolver.update(insertedUri, publishValues, null, null)
+            emitSignal(SAVE_EXPORTED_SIGNAL, "已保存至下载目录 Downloads/LWSMF：${pending.safeName}")
+        } catch (e: Exception) {
+            if (insertedUri != null) {
+                runCatching { resolver.delete(insertedUri, null, null) }
+            }
+            emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "保存至下载目录失败：${e.message ?: "unknown"}")
+        }
+    }
+
+    private fun copyFileStream(sourceFile: File, destFile: File) {
+        FileInputStream(sourceFile).use { input ->
+            FileOutputStream(destFile).use { out ->
+                val buf = ByteArray(STREAM_BUFFER_SIZE)
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    out.write(buf, 0, read)
+                }
+                out.fd.sync()
             }
         }
     }
 
-    override fun onMainDestroy() {
-        ioExecutor.shutdownNow()
-        super.onMainDestroy()
+    private fun cleanupExpiredSaveExports(exportsDir: File) {
+        val cutoff = System.currentTimeMillis() - SAVE_EXPORTS_MAX_AGE_MS
+        val children = exportsDir.listFiles() ?: return
+        for (child in children) {
+            if (child.isFile && child.lastModified() < cutoff) {
+                runCatching { child.delete() }
+            }
+        }
     }
 }

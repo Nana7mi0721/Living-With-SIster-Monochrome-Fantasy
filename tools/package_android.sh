@@ -876,6 +876,104 @@ LWSMF_ANDROID_KS_PASS="$KS_PASS_OPT" LWSMF_ANDROID_KEY_PASS="${KEY_PASS_OPT:-$KS
 echo "== verifying postprocessed APK =="
 "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/mobile/android_data.py")" verify-apk "$(to_win_path "$APK_OUT")"
 
+echo "== verifying APK manifest & permissions via aapt2 =="
+"$PYTHON_BIN" - "$(to_win_path "$APK_OUT")" "$(to_win_path "$ROOT/tools/mobile")" "$GRADLE_BUILD" <<'PY'
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+apk_path = Path(sys.argv[1])
+tools_mobile = Path(sys.argv[2])
+gradle_build = sys.argv[3] == "true"
+
+sys.path.insert(0, str(tools_mobile))
+import env_check  # noqa: E402
+
+
+def find_aapt2() -> Path:
+    sdk_dir = env_check.find_android_sdk()
+    if not sdk_dir:
+        raise SystemExit("ERROR: Android SDK not found; cannot locate aapt2 for APK manifest check.")
+    build_tools = Path(sdk_dir) / "build-tools"
+    if not build_tools.is_dir():
+        raise SystemExit(f"ERROR: build-tools directory missing under {sdk_dir}")
+    exe_name = "aapt2.exe" if os.name == "nt" else "aapt2"
+    candidates = [p for p in build_tools.iterdir() if p.is_dir() and (p / exe_name).is_file()]
+    candidates.sort(
+        key=lambda p: tuple(int(tok) for tok in re.split(r"[^0-9]+", p.name) if tok),
+        reverse=True,
+    )
+    if not candidates:
+        raise SystemExit(f"ERROR: {exe_name} not found under {build_tools}")
+    return candidates[0] / exe_name
+
+
+aapt2 = find_aapt2()
+perms_proc = subprocess.run(
+    [str(aapt2), "dump", "permissions", str(apk_path)],
+    capture_output=True,
+    text=True,
+    encoding="utf-8",
+    errors="replace",
+    check=False,
+)
+if perms_proc.returncode != 0:
+    raise SystemExit(f"ERROR: aapt2 dump permissions failed ({perms_proc.returncode}): {perms_proc.stderr}")
+
+perms_out = perms_proc.stdout
+required_perms = (
+    "android.permission.INTERNET",
+    "android.permission.ACCESS_NETWORK_STATE",
+)
+for perm in required_perms:
+    if perm not in perms_out:
+        raise SystemExit(f"ERROR: required permission missing from APK: {perm}")
+
+forbidden_perms = (
+    "android.permission.MANAGE_EXTERNAL_STORAGE",
+    "android.permission.QUERY_ALL_PACKAGES",
+)
+for perm in forbidden_perms:
+    if perm in perms_out:
+        raise SystemExit(f"ERROR: forbidden permission present in APK: {perm}")
+
+if gradle_build:
+    xml_proc = subprocess.run(
+        [str(aapt2), "dump", "xmltree", str(apk_path), "--file", "AndroidManifest.xml"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if xml_proc.returncode != 0:
+        raise SystemExit(f"ERROR: aapt2 dump xmltree failed ({xml_proc.returncode}): {xml_proc.stderr}")
+    manifest_tree = xml_proc.stdout
+    for required_token in (
+        "com.lwsmf.remake.importer.LwsmfSaveFileProvider",
+        ".saveshare.fileprovider",
+        "android.intent.action.CREATE_DOCUMENT",
+    ):
+        if required_token not in manifest_tree:
+            raise SystemExit(f"ERROR: Gradle APK AndroidManifest missing required entry: {required_token}")
+    forbidden_oem_pkgs = (
+        "com.android.fileexplorer",
+        "com.mi.android.globalFileexplorer",
+        "com.huawei.filemanager",
+        "com.hihonor.filemanager",
+        "com.coloros.filemanager",
+        "com.android.filemanager",
+        "com.sec.android.app.myfiles",
+    )
+    for pkg in forbidden_oem_pkgs:
+        if pkg in manifest_tree:
+            raise SystemExit(f"ERROR: hardcoded OEM package query forbidden in APK manifest: {pkg}")
+
+print(f"AAPT2_VERIFY_OK aapt2={aapt2} gradle_build={gradle_build}")
+PY
+
 "$PYTHON_BIN" - "$(to_win_path "$APK_OUT")" <<'PY'
 import hashlib, sys
 from pathlib import Path

@@ -2,6 +2,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
     <!-- Guardrails: block high-risk permissions that trigger sideload warnings or store rejection. -->
     <uses-permission
         android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
@@ -21,19 +24,27 @@
             <category android:name="android.intent.category.OPENABLE" />
             <data android:mimeType="*/*" />
         </intent>
-        <package android:name="com.android.fileexplorer" />
-        <package android:name="com.mi.android.globalFileexplorer" />
-        <package android:name="com.huawei.filemanager" />
-        <package android:name="com.hihonor.filemanager" />
-        <package android:name="com.coloros.filemanager" />
-        <package android:name="com.android.filemanager" />
-        <package android:name="com.sec.android.app.myfiles" />
+        <intent>
+            <action android:name="android.intent.action.CREATE_DOCUMENT" />
+            <category android:name="android.intent.category.OPENABLE" />
+            <data android:mimeType="*/*" />
+        </intent>
     </queries>
 
     <application>
         <meta-data
             android:name="org.godotengine.plugin.v2.LwsmfAndroidImporter"
             android:value="com.lwsmf.remake.importer.LwsmfAndroidImporter" />
+
+        <provider
+            android:name="com.lwsmf.remake.importer.LwsmfSaveFileProvider"
+            android:authorities="${applicationId}.saveshare.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/lwsmf_save_export_paths" />
+        </provider>
 
         <!-- Translucent trampoline keeps foreground window alive for temporary URI grants and Android 15+ BAL. -->
         <!-- Never declare android:screenOrientation here to avoid Android 8.0 translucent crash. -->

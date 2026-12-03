@@ -16,6 +16,8 @@ public partial class IosFilePickerBridge : RefCounted
     private const int PathBufferBytes = 4096;
     private const int PendingBatchBufferBytes = 65536;
     private const int MaxPendingBatchBufferBytes = 4 * 1024 * 1024;
+    private const int LanIpBufferBytes = 1024;
+    private const int MaxLanIpBufferBytes = 65536;
 
     private static readonly nint MainProgramHandle;
     private static readonly string StaticInitError = "";
@@ -23,9 +25,14 @@ public partial class IosFilePickerBridge : RefCounted
     private static readonly string PickerProbeError = "";
     private static readonly bool PendingBatchExportsAvailable;
     private static readonly string PendingBatchProbeError = "";
+    private static readonly bool LocalNetworkTriggerExportAvailable;
+    private static readonly string LocalNetworkTriggerProbeError = "";
+    private static readonly bool LanIpQueryExportAvailable;
+    private static readonly string LanIpQueryProbeError = "";
 
     private readonly byte[] _pollBuf = new byte[PathBufferBytes];
     private readonly byte[] _batchBuf = new byte[PendingBatchBufferBytes];
+    private readonly byte[] _lanIpBuf = new byte[LanIpBufferBytes];
     private readonly Godot.Collections.Dictionary _emptyResult = new();
 
     /// <summary>Last native interop or presentation error message, empty when the last operation succeeded.</summary>
@@ -71,6 +78,10 @@ public partial class IosFilePickerBridge : RefCounted
             PickerProbeError = reason;
             PendingBatchExportsAvailable = false;
             PendingBatchProbeError = reason;
+            LocalNetworkTriggerExportAvailable = false;
+            LocalNetworkTriggerProbeError = reason;
+            LanIpQueryExportAvailable = false;
+            LanIpQueryProbeError = reason;
             return;
         }
 
@@ -86,6 +97,16 @@ public partial class IosFilePickerBridge : RefCounted
             out PendingBatchProbeError,
             "lwsmf_ios_poll_pending_batch",
             "lwsmf_ios_ack_pending_batch");
+
+        LocalNetworkTriggerExportAvailable = TryProbeExports(
+            MainProgramHandle,
+            out LocalNetworkTriggerProbeError,
+            "lwsmf_ios_trigger_local_network_privacy_alert");
+
+        LanIpQueryExportAvailable = TryProbeExports(
+            MainProgramHandle,
+            out LanIpQueryProbeError,
+            "lwsmf_ios_get_classified_lan_ips");
     }
 
     private static nint ResolveNativeLibrary(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
@@ -133,6 +154,14 @@ public partial class IosFilePickerBridge : RefCounted
     [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
     private static extern int lwsmf_ios_ack_pending_batch(
         [MarshalAs(UnmanagedType.LPUTF8Str)] string batchId);
+
+    [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int lwsmf_ios_trigger_local_network_privacy_alert();
+
+    [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int lwsmf_ios_get_classified_lan_ips(
+        byte[] outBuf,
+        int bufLen);
 
     /// <summary>Returns true when running on iOS and all picker native exports are resolved.</summary>
     public bool IsAvailable()
@@ -323,6 +352,81 @@ public partial class IosFilePickerBridge : RefCounted
         {
             LastError = ex.Message;
             return false;
+        }
+    }
+
+    /// <summary>Triggers the iOS local network privacy authorization prompt without sending packets.</summary>
+    public bool TriggerLocalNetworkPrivacyAlert()
+    {
+        if (!OperatingSystem.IsIOS())
+        {
+            return false;
+        }
+        if (!LocalNetworkTriggerExportAvailable)
+        {
+            LastError = LocalNetworkTriggerProbeError;
+            return false;
+        }
+
+        try
+        {
+            int ok = lwsmf_ios_trigger_local_network_privacy_alert();
+            if (ok != 0)
+            {
+                LastError = "";
+                return true;
+            }
+            return false;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            LastError = ex.Message;
+            return false;
+        }
+    }
+
+    /// <summary>Returns classified iOS LAN IPv4 JSON (wifi and hotspot) or empty string when unavailable.</summary>
+    public string GetClassifiedLanIpsJson()
+    {
+        if (!OperatingSystem.IsIOS() || !LanIpQueryExportAvailable)
+        {
+            return "";
+        }
+
+        try
+        {
+            int rc = lwsmf_ios_get_classified_lan_ips(_lanIpBuf, _lanIpBuf.Length);
+            if (rc == 0)
+            {
+                return "";
+            }
+
+            byte[] activeBuf = _lanIpBuf;
+            if (rc < 0)
+            {
+                int needed = -rc;
+                if (needed <= 0 || needed > MaxLanIpBufferBytes)
+                {
+                    LastError = $"Classified LAN IP payload exceeds buffer limit ({needed} bytes).";
+                    return "";
+                }
+                activeBuf = new byte[needed];
+                rc = lwsmf_ios_get_classified_lan_ips(activeBuf, activeBuf.Length);
+                if (rc <= 0)
+                {
+                    return "";
+                }
+            }
+
+            int nulIndex = Array.IndexOf(activeBuf, (byte)0);
+            int byteCount = nulIndex >= 0 ? nulIndex : activeBuf.Length;
+            LastError = "";
+            return byteCount > 0 ? Encoding.UTF8.GetString(activeBuf, 0, byteCount) : "";
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            LastError = ex.Message;
+            return "";
         }
     }
 

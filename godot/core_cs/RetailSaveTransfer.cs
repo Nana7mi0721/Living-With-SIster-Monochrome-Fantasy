@@ -806,8 +806,14 @@ internal sealed class RetailSaveTransfer
         var sortedSlots = new List<int>(slotPayloads.Keys);
         sortedSlots.Sort();
         var preparedSlots = new List<(int Slot, SaveState State)>(sortedSlots.Count);
+        var skippedSlots = new List<int>();
         foreach (int slot in sortedSlots)
         {
+            if (slot < 1 || slot > MaxVisibleSaveSlots)
+            {
+                skippedSlots.Add(slot);
+                continue;
+            }
             string? decSlot = LzStringCodec.DecompressFromBase64(slotPayloads[slot]);
             if (string.IsNullOrEmpty(decSlot))
             {
@@ -846,7 +852,9 @@ internal sealed class RetailSaveTransfer
         int plannedCount = (pendingSystemState != null ? 1 : 0) + preparedSlots.Count;
         if (plannedCount == 0)
         {
-            error = "HBOX bundle contained no importable slots or RPG Common";
+            error = skippedSlots.Count > 0
+                ? $"HBOX bundle contained no importable slots within 1..{MaxVisibleSaveSlots} (skipped: {string.Join(", ", skippedSlots)})"
+                : "HBOX bundle contained no importable slots or RPG Common";
             return false;
         }
 
@@ -891,7 +899,9 @@ internal sealed class RetailSaveTransfer
             return false;
         }
 
-        LastImportNotice = $"Imported {importedCount} HBOX item(s)";
+        LastImportNotice = skippedSlots.Count > 0
+            ? $"Imported {importedCount} HBOX item(s); skipped out-of-range slot(s): {string.Join(", ", skippedSlots)}"
+            : $"Imported {importedCount} HBOX item(s)";
         error = "";
         return true;
     }
