@@ -18,7 +18,6 @@ import org.godotengine.godot.plugin.UsedByGodot
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -120,14 +119,15 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
         ioExecutor.execute {
             try {
                 val exportsDir = File(appCtx.cacheDir, SAVE_EXPORTS_DIR_NAME)
-                if (!exportsDir.exists()) {
-                    exportsDir.mkdirs()
+                if (!exportsDir.exists() && !exportsDir.mkdirs() && !exportsDir.isDirectory) {
+                    emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "创建分享暂存根目录失败")
+                    return@execute
                 }
                 cleanupExpiredSaveExports(exportsDir)
 
-                val stagedFile = File(exportsDir, "${UUID.randomUUID()}_$safeName")
-                if (!StagingSecurityPolicy.isWithinDirectory(stagedFile, exportsDir)) {
-                    emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "导出路径越界")
+                val stagedFile = StagingSecurityPolicy.prepareSharesheetStagedFile(exportsDir, safeName)
+                if (stagedFile == null) {
+                    emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "创建分享暂存批次目录失败或路径越界")
                     return@execute
                 }
                 copyFileStream(sourceFile, stagedFile)
@@ -345,12 +345,6 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
     }
 
     private fun cleanupExpiredSaveExports(exportsDir: File) {
-        val cutoff = System.currentTimeMillis() - SAVE_EXPORTS_MAX_AGE_MS
-        val children = exportsDir.listFiles() ?: return
-        for (child in children) {
-            if (child.isFile && child.lastModified() < cutoff) {
-                runCatching { child.delete() }
-            }
-        }
+        StagingSecurityPolicy.cleanupExpiredSaveExports(exportsDir, SAVE_EXPORTS_MAX_AGE_MS)
     }
 }

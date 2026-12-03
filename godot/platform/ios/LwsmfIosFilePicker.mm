@@ -1867,7 +1867,9 @@ LWSMF_IOS_EXPORT int lwsmf_ios_trigger_local_network_privacy_alert(void) {
             return 0;
         }
 
-        int triggered = 0;
+        // Probe every qualifying interface without early break so secondary interfaces
+        // (e.g. bridge100) listed earlier in getifaddrs() do not skip primary Wi-Fi (en0).
+        BOOL anyConnected = NO;
         NSMutableSet<NSString *> *seen = [NSMutableSet set];
         for (struct ifaddrs *ifa = ifap; ifa != nullptr; ifa = ifa->ifa_next) {
             if (ifa->ifa_name == nullptr || ifa->ifa_name[0] == '\0') {
@@ -1907,12 +1909,11 @@ LWSMF_IOS_EXPORT int lwsmf_ios_trigger_local_network_privacy_alert(void) {
             int rc = connect(sock, reinterpret_cast<const struct sockaddr *>(&addr), sizeof(addr));
             close(sock);
             if (rc == 0) {
-                triggered = 1;
-                break;
+                anyConnected = YES;
             }
         }
         freeifaddrs(ifap);
-        return triggered;
+        return anyConnected ? 1 : 0;
     }
 }
 

@@ -144,6 +144,9 @@ var _export_format_id := "steam.wolf"
 var _pending_android_export_name := ""
 var _pending_android_export_filters: PackedStringArray = PackedStringArray()
 var _android_export_temp_dir := ""
+var _android_retired_export_dirs: Array[String] = []
+var _android_export_seq: int = 0
+var _android_export_in_flight := false
 var _pending_import_path := ""
 var _pending_import_is_temp := false
 var _pending_orig_leaf := ""
@@ -2153,6 +2156,7 @@ func open_save_transfer(save_dir: String, session_ctrl: Object = null) -> void:
 	_transfer_save_dir = save_dir
 	_transfer_session = session_ctrl
 	stop_lan_upload_server()
+	_start_android_lan_monitor()
 	_clear_pending_import()
 	_refresh_transfer_listing()
 	_set_transfer_view("main")
@@ -2186,7 +2190,14 @@ func close_save_transfer() -> void:
 		_ios_picker_mode = "abandoned"
 	else:
 		_cleanup_ios_export_temp()
-	_cleanup_android_export_temp()
+	if _android_export_in_flight:
+		# Defer deleting the active temp directory so a running native background copy is never truncated.
+		if not _android_export_temp_dir.is_empty():
+			_android_retired_export_dirs.append(_android_export_temp_dir)
+			_android_export_temp_dir = ""
+		_android_export_in_flight = false
+	else:
+		_cleanup_android_export_temp()
 	_clear_pending_import()
 	_set_transfer_view("main")
 	if _transfer_root != null:
@@ -2199,7 +2210,9 @@ func _exit_tree() -> void:
 	stop_lan_upload_server()
 	_ios_picker_mode = ""
 	_cleanup_ios_export_temp()
+	_android_export_in_flight = false
 	_cleanup_android_export_temp()
+	_cleanup_retired_android_export_dirs()
 	_clear_pending_import()
 
 
@@ -2254,6 +2267,15 @@ func _get_ios_lan_bridge() -> Object:
 	return _ios_lan_bridge
 
 
+func _start_android_lan_monitor() -> void:
+	if _lan_android_monitoring or not _is_android_platform():
+		return
+	var android_importer := _get_android_importer()
+	if android_importer != null and android_importer.has_method("start_lan_ip_monitor"):
+		android_importer.call("start_lan_ip_monitor")
+		_lan_android_monitoring = true
+
+
 func _stop_android_lan_monitor() -> void:
 	if not _lan_android_monitoring:
 		return
@@ -2278,7 +2300,6 @@ static func _extract_url_host(url: String) -> String:
 
 
 func _start_lan_qr_session() -> void:
-	_stop_android_lan_monitor()
 	_lan_ip_labels.clear()
 	var srv := _ensure_lan_server()
 	if srv == null or not srv.has_method("StartServer"):
@@ -2288,15 +2309,12 @@ func _start_lan_qr_session() -> void:
 	if srv.has_method("SetExternalLanCandidatesJson"):
 		srv.call("SetExternalLanCandidatesJson", "")
 	if _is_android_platform():
+		_start_android_lan_monitor()
 		var android_importer := _get_android_importer()
-		if android_importer != null:
-			if android_importer.has_method("start_lan_ip_monitor"):
-				android_importer.call("start_lan_ip_monitor")
-				_lan_android_monitoring = true
-			if android_importer.has_method("get_lan_ipv4_list"):
-				var cand_json := str(android_importer.call("get_lan_ipv4_list")).strip_edges()
-				if not cand_json.is_empty() and srv.has_method("SetExternalLanCandidatesJson"):
-					srv.call("SetExternalLanCandidatesJson", cand_json)
+		if android_importer != null and android_importer.has_method("get_lan_ipv4_list"):
+			var cand_json := str(android_importer.call("get_lan_ipv4_list")).strip_edges()
+			if not cand_json.is_empty() and srv.has_method("SetExternalLanCandidatesJson"):
+				srv.call("SetExternalLanCandidatesJson", cand_json)
 	elif _is_ios_platform():
 		var ios_bridge := _get_ios_lan_bridge()
 		if ios_bridge != null:
@@ -2846,6 +2864,21 @@ func _cleanup_android_export_temp() -> void:
 		_android_export_temp_dir = ""
 
 
+func _cleanup_retired_android_export_dirs() -> void:
+	while not _android_retired_export_dirs.is_empty():
+		var dir_path: String = _android_retired_export_dirs.pop_front()
+		if not dir_path.is_empty():
+			_SaveTransferArchive.remove_dir_recursive(dir_path)
+
+
+func _reject_if_android_export_busy() -> bool:
+	if not _android_export_in_flight:
+		return false
+	if _transfer_status != null:
+		_transfer_status.text = "正在导出存档，请等待当前导出完成..."
+	return true
+
+
 func _connect_android_export_signals(importer: Object) -> void:
 	if importer == null or not is_instance_valid(importer):
 		return
@@ -2861,7 +2894,8 @@ func _connect_android_export_signals(importer: Object) -> void:
 
 func _prepare_android_export_temp_file(format_id: String, default_name: String) -> String:
 	_cleanup_android_export_temp()
-	var temp_dir := ProjectSettings.globalize_path("user://cache/transfer/android_export_%d" % Time.get_ticks_usec())
+	_android_export_seq += 1
+	var temp_dir := ProjectSettings.globalize_path("user://cache/transfer/android_export_%d_%d" % [Time.get_ticks_usec(), _android_export_seq])
 	DirAccess.make_dir_recursive_absolute(temp_dir)
 	var temp_path := temp_dir.path_join(default_name)
 	var export_ok := _execute_single_export(_export_slot, format_id, temp_path, false) \
@@ -2877,6 +2911,8 @@ func _prepare_android_export_temp_file(format_id: String, default_name: String) 
 
 
 func _execute_android_sharesheet_export() -> void:
+	if _reject_if_android_export_busy():
+		return
 	var android_importer := _get_android_importer()
 	if android_importer == null or not android_importer.has_method("export_via_sharesheet"):
 		if _transfer_status != null:
@@ -2887,10 +2923,12 @@ func _execute_android_sharesheet_export() -> void:
 	var temp_path := _prepare_android_export_temp_file(_export_format_id, default_name)
 	if temp_path.is_empty():
 		return
+	_android_export_in_flight = true
 	if bool(android_importer.call("export_via_sharesheet", temp_path, default_name, "分享存档：%s" % default_name)):
 		if _transfer_status != null:
 			_transfer_status.text = "正在调起系统分享面板..."
 	else:
+		_android_export_in_flight = false
 		_cleanup_android_export_temp()
 		if _transfer_status != null:
 			_transfer_status.text = "无法打开系统分享面板，请尝试「保存到手机目录」或「局域网扫码传档」。"
@@ -2905,6 +2943,8 @@ func _has_native_file_dialog() -> bool:
 
 
 func _execute_android_local_export() -> void:
+	if _reject_if_android_export_busy():
+		return
 	var default_name := _pending_android_export_name
 	var android_importer := _get_android_importer()
 	if android_importer != null and android_importer.has_method("export_to_local_storage"):
@@ -2912,10 +2952,12 @@ func _execute_android_local_export() -> void:
 		var temp_path := _prepare_android_export_temp_file(_export_format_id, default_name)
 		if temp_path.is_empty():
 			return
+		_android_export_in_flight = true
 		if bool(android_importer.call("export_to_local_storage", temp_path, default_name)):
 			if _transfer_status != null:
 				_transfer_status.text = "请在系统文件管理器中选择保存目录..."
 		else:
+			_android_export_in_flight = false
 			_cleanup_android_export_temp()
 			if _transfer_status != null:
 				_transfer_status.text = "无法调起系统目录保存，请尝试「局域网扫码传档」。"
@@ -2942,7 +2984,16 @@ func _execute_android_local_export() -> void:
 
 
 func _on_android_save_exported(detail: String) -> void:
+	if not _android_retired_export_dirs.is_empty() and _android_export_in_flight and not _android_export_temp_dir.is_empty():
+		var retired_dir: String = _android_retired_export_dirs.pop_front()
+		if not retired_dir.is_empty():
+			_SaveTransferArchive.remove_dir_recursive(retired_dir)
+		return
+	_android_export_in_flight = false
 	_cleanup_android_export_temp()
+	_cleanup_retired_android_export_dirs()
+	if not _transfer_open:
+		return
 	_set_transfer_view("main")
 	if _transfer_status != null:
 		var clean_detail := detail.strip_edges()
@@ -2951,7 +3002,16 @@ func _on_android_save_exported(detail: String) -> void:
 
 
 func _on_android_save_export_failed(reason: String) -> void:
+	if not _android_retired_export_dirs.is_empty() and _android_export_in_flight and not _android_export_temp_dir.is_empty():
+		var retired_dir: String = _android_retired_export_dirs.pop_front()
+		if not retired_dir.is_empty():
+			_SaveTransferArchive.remove_dir_recursive(retired_dir)
+		return
+	_android_export_in_flight = false
 	_cleanup_android_export_temp()
+	_cleanup_retired_android_export_dirs()
+	if not _transfer_open:
+		return
 	if _transfer_status != null:
 		var clean_reason := reason.strip_edges()
 		_transfer_status.text = "导出未完成：%s" % clean_reason if not clean_reason.is_empty() else "导出失败，请重试或使用「局域网扫码传档」。"

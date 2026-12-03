@@ -12,11 +12,10 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
 
 internal object AndroidLanIpResolver {
     private val cachedWifiAddresses = ConcurrentHashMap<String, List<String>>()
-    private val callbackRegistered = AtomicBoolean(false)
+    private val monitorLock = Any()
     @Volatile
     private var activeCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -28,48 +27,59 @@ internal object AndroidLanIpResolver {
     fun startMonitor(context: Context) {
         val appCtx = context.applicationContext
         val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        if (!callbackRegistered.compareAndSet(false, true)) {
-            return
-        }
+        synchronized(monitorLock) {
+            if (activeCallback != null) {
+                return
+            }
 
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                val ipv4s = extractUsableIpv4FromLinkProperties(linkProperties)
-                if (ipv4s.isNotEmpty()) {
-                    cachedWifiAddresses[network.toString()] = ipv4s
-                } else {
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    if (activeCallback !== this) {
+                        return
+                    }
+                    val ipv4s = extractUsableIpv4FromLinkProperties(linkProperties)
+                    if (ipv4s.isNotEmpty()) {
+                        cachedWifiAddresses[network.toString()] = ipv4s
+                    } else {
+                        cachedWifiAddresses.remove(network.toString())
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    if (activeCallback !== this) {
+                        return
+                    }
                     cachedWifiAddresses.remove(network.toString())
                 }
             }
 
-            override fun onLost(network: Network) {
-                cachedWifiAddresses.remove(network.toString())
+            try {
+                // Removing NET_CAPABILITY_INTERNET lets ConnectivityManager match local-only Wi-Fi LANs and bypass VPNs.
+                val request = NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build()
+                activeCallback = callback
+                cm.registerNetworkCallback(request, callback)
+            } catch (_: Exception) {
+                if (activeCallback === callback) {
+                    activeCallback = null
+                }
+                cachedWifiAddresses.clear()
             }
-        }
-
-        try {
-            // Removing NET_CAPABILITY_INTERNET lets ConnectivityManager match local-only Wi-Fi LANs and bypass VPNs.
-            val request = NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
-            cm.registerNetworkCallback(request, callback)
-            activeCallback = callback
-        } catch (_: Exception) {
-            callbackRegistered.set(false)
-            activeCallback = null
         }
     }
 
     fun stopMonitor(context: Context) {
         val appCtx = context.applicationContext
         val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        val cb = activeCallback
-        activeCallback = null
-        callbackRegistered.set(false)
-        cachedWifiAddresses.clear()
-        if (cm != null && cb != null) {
-            runCatching { cm.unregisterNetworkCallback(cb) }
+        synchronized(monitorLock) {
+            val cb = activeCallback
+            activeCallback = null
+            cachedWifiAddresses.clear()
+            if (cm != null && cb != null) {
+                runCatching { cm.unregisterNetworkCallback(cb) }
+            }
         }
     }
 

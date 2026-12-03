@@ -246,4 +246,52 @@ class StagingSecurityPolicyTest {
         assertEquals("wolf_sav", restored?.files?.first()?.detectedMagic)
         assertEquals(listOf("sample warning"), restored?.warnings)
     }
+
+    @Test
+    fun prepareSharesheetStagedFileUsesUuidSubdirAndPreservesExactFilename() {
+        val exportsDir = tempFolder.newFolder("save_exports")
+        val first = StagingSecurityPolicy.prepareSharesheetStagedFile(exportsDir, "SaveData01.sav")
+        val second = StagingSecurityPolicy.prepareSharesheetStagedFile(exportsDir, "SaveData01.sav")
+        assertNotNull(first)
+        assertNotNull(second)
+        assertEquals("SaveData01.sav", first!!.name)
+        assertEquals("SaveData01.sav", second!!.name)
+        assertEquals(exportsDir.canonicalFile, first.parentFile?.parentFile?.canonicalFile)
+        assertEquals(exportsDir.canonicalFile, second.parentFile?.parentFile?.canonicalFile)
+        assertTrue(first.parentFile!!.isDirectory)
+        assertTrue(second.parentFile!!.isDirectory)
+        assertFalse(first.parentFile!!.name == second.parentFile!!.name)
+        assertNull(StagingSecurityPolicy.prepareSharesheetStagedFile(exportsDir, "SaveData01.sav", "../escape"))
+        assertNull(StagingSecurityPolicy.prepareSharesheetStagedFile(exportsDir, "../SaveData01.sav", "batch-1"))
+    }
+
+    @Test
+    fun cleanupExpiredSaveExportsDeletesExpiredSubdirsAndPreservesFreshItems() {
+        val exportsDir = tempFolder.newFolder("save_exports_cleanup")
+        val nowMs = 200_000_000L
+        val maxAgeMs = 86_400_000L
+
+        val expiredBatchDir = File(exportsDir, "11111111-1111-4111-8111-111111111111").apply { mkdirs() }
+        val expiredNestedFile = File(expiredBatchDir, "SaveData01.sav").apply { writeText("old-save") }
+        expiredNestedFile.setLastModified(nowMs - maxAgeMs - 10_000L)
+        expiredBatchDir.setLastModified(nowMs - maxAgeMs - 10_000L)
+
+        val expiredLegacyFile = File(exportsDir, "legacy.sav").apply {
+            writeText("legacy")
+            setLastModified(nowMs - maxAgeMs - 5_000L)
+        }
+
+        val freshBatchDir = File(exportsDir, "22222222-2222-4222-8222-222222222222").apply { mkdirs() }
+        val freshNestedFile = File(freshBatchDir, "SaveData02.sav").apply { writeText("fresh-save") }
+        freshNestedFile.setLastModified(nowMs - 1_000L)
+        freshBatchDir.setLastModified(nowMs - 1_000L)
+
+        StagingSecurityPolicy.cleanupExpiredSaveExports(exportsDir, maxAgeMs, nowMs)
+
+        assertFalse(expiredBatchDir.exists())
+        assertFalse(expiredNestedFile.exists())
+        assertFalse(expiredLegacyFile.exists())
+        assertTrue(freshBatchDir.isDirectory)
+        assertTrue(freshNestedFile.isFile)
+    }
 }

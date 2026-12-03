@@ -7,6 +7,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.Locale
+import java.util.UUID
 import java.util.zip.ZipInputStream
 
 internal object StagingSecurityPolicy {
@@ -487,6 +488,51 @@ internal object StagingSecurityPolicy {
         } finally {
             if (tmpFile.exists()) {
                 tmpFile.delete()
+            }
+        }
+    }
+
+    /** Isolates each sharesheet export under a UUID directory so FileProvider preserves the exact DISPLAY_NAME. */
+    internal fun prepareSharesheetStagedFile(
+        exportsDir: File,
+        safeName: String,
+        batchId: String = UUID.randomUUID().toString(),
+    ): File? {
+        if (!isSafeBatchId(batchId)) {
+            return null
+        }
+        if (!exportsDir.exists() && !exportsDir.mkdirs() && !exportsDir.isDirectory) {
+            return null
+        }
+        val exportBatchDir = File(exportsDir, batchId)
+        if (!isWithinDirectory(exportBatchDir, exportsDir)) {
+            return null
+        }
+        if (!exportBatchDir.mkdirs() && !exportBatchDir.isDirectory) {
+            return null
+        }
+        val stagedFile = File(exportBatchDir, safeName)
+        if (!isWithinDirectory(stagedFile, exportBatchDir)) {
+            return null
+        }
+        return stagedFile
+    }
+
+    internal fun cleanupExpiredSaveExports(
+        exportsDir: File,
+        maxAgeMs: Long,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        val cutoff = nowMs - maxAgeMs
+        val children = exportsDir.listFiles() ?: return
+        for (child in children) {
+            if (child.lastModified() >= cutoff) {
+                continue
+            }
+            if (child.isDirectory) {
+                runCatching { child.deleteRecursively() }
+            } else if (child.isFile) {
+                runCatching { child.delete() }
             }
         }
     }

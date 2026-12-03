@@ -1043,10 +1043,28 @@ func _test_track_b_lan_export_and_review_fixes(work_dir: String, failures: Array
 	overlays.stop_lan_upload_server()
 	overlays._ios_lan_bridge_override = null
 
-	# 3. Android Export Step 2 dual-track UI (plugin present vs plugin absent).
+	# 3. Android Export Step 2 dual-track UI (plugin present vs plugin absent) + pre-warmed LAN monitor & re-entry guard.
 	overlays._ios_feature_override = 0
 	overlays._android_feature_override = 1
 	overlays._android_importer_override = mock_android
+	var prewarm_starts_before: int = mock_android.lan_monitor_starts
+	var prewarm_stops_before: int = mock_android.lan_monitor_stops
+	overlays.open_save_transfer(save_dir, null)
+	if mock_android.lan_monitor_starts != prewarm_starts_before + 1:
+		failures.append("open_save_transfer on Android must pre-start LAN IP monitor (before=%d after=%d)" % [prewarm_starts_before, mock_android.lan_monitor_starts])
+	overlays.open_lan_qr_transfer()
+	if mock_android.lan_monitor_starts != prewarm_starts_before + 1 or mock_android.lan_monitor_stops != prewarm_stops_before:
+		failures.append("open_lan_qr_transfer after open_save_transfer must reuse pre-warmed LAN monitor without restarting it")
+	overlays.close_save_transfer()
+	if mock_android.lan_monitor_stops != prewarm_stops_before + 1:
+		failures.append("close_save_transfer must stop pre-warmed Android LAN IP monitor")
+
+	overlays.open_save_transfer(save_dir, null)
+	overlays.on_app_paused()
+	if mock_android.lan_monitor_stops != prewarm_stops_before + 2:
+		failures.append("on_app_paused must stop pre-warmed Android LAN IP monitor even when LAN QR view is not active")
+	overlays.close_save_transfer()
+
 	overlays.open_save_transfer(save_dir, null)
 	overlays._open_export_step2("single", 1)
 	overlays._on_export_format_chosen("native.json")
@@ -1063,12 +1081,31 @@ func _test_track_b_lan_export_and_review_fixes(work_dir: String, failures: Array
 	if mock_android.share_calls.size() != 1 or not bool(mock_android.share_calls[0].get("existed", false)):
 		failures.append("Android sharesheet export must generate temp file and call export_via_sharesheet (got %s)" % str(mock_android.share_calls))
 	var share_temp_dir := str(overlays._android_export_temp_dir)
+	# Concurrent re-entry attempts while export is in flight must be rejected without deleting temp source.
+	overlays._execute_android_sharesheet_export()
+	overlays._execute_android_local_export()
+	if mock_android.share_calls.size() != 1 or not mock_android.local_export_calls.is_empty():
+		failures.append("in-flight Android export must block concurrent share/local clicks (share=%d local=%d)" % [mock_android.share_calls.size(), mock_android.local_export_calls.size()])
+	if not DirAccess.dir_exists_absolute(share_temp_dir):
+		failures.append("blocked concurrent export click must never delete active temp directory")
+	if not str(overlays._transfer_status.text).contains("正在导出存档"):
+		failures.append("blocked concurrent export click must surface busy status (got %s)" % str(overlays._transfer_status.text))
+
 	mock_android.save_exported.emit("已分享")
 	await get_tree().process_frame
 	if not overlays._android_export_temp_dir.is_empty() or DirAccess.dir_exists_absolute(share_temp_dir):
 		failures.append("save_exported signal must clean up temporary Android export directory")
 	if overlays.save_transfer_view() != "main" or not overlays._transfer_status.text.contains("已分享"):
 		failures.append("save_exported signal must return to main view and display detail")
+
+	# Synchronous failure must clear in-flight guard so subsequent exports proceed.
+	mock_android.next_share_result = false
+	overlays._open_export_step2("single", 1)
+	overlays._on_export_format_chosen("native.json")
+	overlays._execute_android_sharesheet_export()
+	if bool(overlays._android_export_in_flight):
+		failures.append("failed export_via_sharesheet must reset _android_export_in_flight to false")
+	mock_android.next_share_result = true
 
 	overlays._open_export_step2("all", 1)
 	overlays._on_export_format_chosen("native.json")
@@ -1082,6 +1119,20 @@ func _test_track_b_lan_export_and_review_fixes(work_dir: String, failures: Array
 		failures.append("save_export_failed signal must clean up temporary Android export directory")
 	if not overlays._transfer_status.text.contains("用户取消保存"):
 		failures.append("save_export_failed signal must surface failure reason (got %s)" % overlays._transfer_status.text)
+
+	# Closing modal mid-flight defers temp cleanup until async signal completes without reopening modal.
+	overlays._open_export_step2("single", 1)
+	overlays._on_export_format_chosen("native.json")
+	overlays._execute_android_sharesheet_export()
+	var midflight_dir := str(overlays._android_export_temp_dir)
+	overlays.close_save_transfer()
+	if bool(overlays._android_export_in_flight) or not DirAccess.dir_exists_absolute(midflight_dir):
+		failures.append("closing modal mid-flight must reset busy flag and preserve temp dir until native copy finishes")
+	mock_android.save_exported.emit("后台完成")
+	await get_tree().process_frame
+	if DirAccess.dir_exists_absolute(midflight_dir) or overlays.save_transfer_open():
+		failures.append("late save_exported after modal close must clean retired temp dir without reopening modal")
+	overlays.open_save_transfer(save_dir, null)
 
 	# Plugin absent (zero-Gradle fast track): hides sharesheet button and falls back cleanly.
 	overlays._android_importer_override = null
