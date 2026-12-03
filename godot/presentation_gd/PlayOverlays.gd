@@ -420,6 +420,8 @@ func _handle_modal_touch_scroll(event: InputEvent) -> bool:
 	if event is InputEventScreenTouch:
 		var touch := event as InputEventScreenTouch
 		if touch.pressed:
+			if touch.index == _touch_scroll_finger:
+				_reset_touch_scroll()
 			if _touch_scroll_finger == -1:
 				for scroll in _modal_scroll_containers():
 					if scroll.get_global_rect().has_point(touch.position):
@@ -622,12 +624,15 @@ func _sync_touch_hint_labels() -> void:
 		_backlog_close_btn.text = "关闭" if _touch_ui_enabled else "关闭（F9/Esc）"
 	if _fault_close_button != null:
 		_fault_close_button.text = "隐藏（返回键重开）" if _touch_ui_enabled else "隐藏（Esc/F12/返回键 重开）"
+		_fault_close_button.visible = not _is_ios_platform()
+		_fault_close_button.disabled = _is_ios_platform()
 	if _transfer_close_btn != null:
 		_transfer_close_btn.text = "关闭" if _touch_ui_enabled else "关闭（Esc）"
 
 
 func close_non_fault_modals() -> void:
 	_reset_touch_scroll()
+	var was_transfer_open := _transfer_open
 	_backlog_open = false
 	if _backlog_root != null:
 		_backlog_root.visible = false
@@ -647,12 +652,22 @@ func close_non_fault_modals() -> void:
 		_ios_picker_mode = "abandoned"
 	else:
 		_cleanup_ios_export_temp()
+	if _android_export_in_flight:
+		if not _android_export_temp_dir.is_empty():
+			_android_retired_export_dirs.append(_android_export_temp_dir)
+			_android_export_temp_dir = ""
+		_android_export_in_flight = false
+	else:
+		_cleanup_android_export_temp()
+		_cleanup_retired_android_export_dirs()
 	_clear_pending_import()
 	if _transfer_root != null:
 		_transfer_root.visible = false
 	_drawer_open = false
 	if _drawer_root != null:
 		_drawer_root.visible = false
+	if was_transfer_open:
+		save_transfer_closed.emit()
 
 
 func close_topmost_modal() -> bool:
@@ -719,10 +734,14 @@ func _layout_hud_overlays() -> void:
 # ---- Fatal Fault Modal -------------------------------------------------
 
 func _build_fault_modal(has_save: bool) -> void:
+	var is_ios := _is_ios_platform()
 	if _fault_root != null:
 		_fault_root.visible = true
 		if _fault_recover_button != null:
 			_fault_recover_button.disabled = not has_save
+		if _fault_close_button != null:
+			_fault_close_button.visible = not is_ios
+			_fault_close_button.disabled = is_ios
 		return
 	var shell := _create_modal_shell("FaultModal", 100, 0.72, Vector2(280.0, 130.0), false, [16, 16, 16, 16], 10)
 	_fault_root = shell["root"]
@@ -771,7 +790,11 @@ func _build_fault_modal(has_save: bool) -> void:
 	_fault_close_button = close_button
 	close_button.text = "隐藏（返回键重开）" if _touch_ui_enabled else "隐藏（Esc/F12/返回键 重开）"
 	close_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	close_button.visible = not is_ios
+	close_button.disabled = is_ios
 	close_button.pressed.connect(func() -> void:
+		if _is_ios_platform():
+			return
 		_fault_root.visible = false
 		fault_modal_closed.emit()
 	)
@@ -2706,6 +2729,13 @@ func _cancel_pending_import() -> void:
 		_transfer_status.text = "已取消待写入的导入操作。"
 
 
+func _on_native_file_dialog_result(status: bool, selected_paths: PackedStringArray, _filter_idx: int) -> void:
+	if not _transfer_open:
+		return
+	if status and not selected_paths.is_empty():
+		_on_transfer_file_selected(selected_paths[0])
+
+
 func _open_file_dialog(mode: String, filters: PackedStringArray, default_name: String = "") -> void:
 	_file_dialog_mode = mode
 	var is_save := mode.begins_with("export_")
@@ -2746,9 +2776,7 @@ func _open_file_dialog(mode: String, filters: PackedStringArray, default_name: S
 		var start_dir := OS.get_system_dir(OS.SYSTEM_DIR_DOWNLOADS) if not OS.has_feature("mobile") else ""
 		var err := DisplayServer.file_dialog_show(
 			title, start_dir, default_name if is_save else "", false, native_mode, filters,
-			func(status: bool, selected_paths: PackedStringArray, _filter_idx: int) -> void:
-				if status and not selected_paths.is_empty():
-					_on_transfer_file_selected(selected_paths[0])
+			_on_native_file_dialog_result
 		)
 		if err == OK:
 			return
@@ -2978,9 +3006,7 @@ func _execute_android_local_export() -> void:
 		_file_dialog_mode = "export_wizard_single" if _export_scope == "single" else "export_wizard_all"
 		var err := DisplayServer.file_dialog_show(
 			"保存到手机目录", "", default_name, false, DisplayServer.FILE_DIALOG_MODE_SAVE_FILE, _pending_android_export_filters,
-			func(status: bool, selected_paths: PackedStringArray, _filter_idx: int) -> void:
-				if status and not selected_paths.is_empty():
-					_on_transfer_file_selected(selected_paths[0])
+			_on_native_file_dialog_result
 		)
 		if err == OK:
 			if _transfer_status != null:

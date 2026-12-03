@@ -286,20 +286,16 @@ func pause_for_background() -> void:
 		_kill_tween(channel)
 		var player := _players[channel]
 		var track: Dictionary = _tracks[channel]
-		if track.is_empty():
+		if track.is_empty() or player.stream == null:
 			_paused_playing[channel] = false
 			player.stream_paused = false
 			player.stop()
 			continue
 		player.volume_db = _channel_volume_db(channel, int(track.get("volume", 100)))
-		if player.playing:
-			_paused_positions[channel] = player.get_playback_position()
-			_paused_playing[channel] = true
-			# Pause via stream_paused so iOS resume avoids re-opening and decoding the stream.
-			player.stream_paused = true
-		else:
-			_paused_playing[channel] = false
-			player.stream_paused = false
+		# Keep the active track resumable even if an OS audio interruption stopped playback before pause.
+		_paused_positions[channel] = maxf(0.0, player.get_playback_position())
+		_paused_playing[channel] = true
+		player.stream_paused = true
 	_stop_all_se(0)
 
 

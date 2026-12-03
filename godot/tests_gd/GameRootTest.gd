@@ -7,6 +7,26 @@ const SIGNALS := ["SoundRequested", "MessageRequested", "MessageClosed",
 	"ChoicesRequested", "TeleportRequested", "TransitionRequested", "EffectRequested"]
 
 
+class MockTransitionVmProbe:
+	extends Object
+	var running := true
+	var foreground_busy := false
+
+	func IsRunning() -> bool:
+		return running
+
+	func IsForegroundBusy() -> bool:
+		return foreground_busy
+
+
+class MockVmTrimProbe:
+	extends Object
+	var calls: Array[bool] = []
+
+	func TrimManagedMemory(aggressive: bool) -> void:
+		calls.append(aggressive)
+
+
 func _ready() -> void:
 	print("GAME_ROOT_TEST_START")
 	var failures: Array[String] = []
@@ -3265,6 +3285,93 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	root.session.SetReseedRngOnLoad(false)
 	if bool(root.session.ReseedRngOnLoad):
 		failures.append("SetReseedRngOnLoad(false) must restore ReseedRngOnLoad=false")
+
+	# 14. Transition freeze guard: parallel-only IsForegroundBusy()==false clears immediately,
+	# and foreground-busy unpaired op161 clears once MAX_TRANSITION_FREEZE_FRAMES elapses.
+	var probe_vm := MockTransitionVmProbe.new()
+	probe_vm.running = true
+	probe_vm.foreground_busy = false
+	root._vm_transition_probe_override = probe_vm
+	root._transition_frames = 0
+	root._transition_freeze_frames = 0
+	root._transition_freeze_active = true
+	root._transition_freeze_rect.visible = true
+	root._tick_transition()
+	if root._transition_freeze_active or root._transition_freeze_rect.visible:
+		failures.append("parallel-only VM (IsRunning=true, IsForegroundBusy=false) must clear freeze overlay")
+
+	probe_vm.foreground_busy = true
+	root._transition_frames = 0
+	root._transition_freeze_frames = 0
+	root._transition_freeze_active = true
+	root._transition_freeze_rect.visible = true
+	for _tf in range(root.MAX_TRANSITION_FREEZE_FRAMES - 1):
+		root._tick_transition()
+	if not root._transition_freeze_active:
+		failures.append("foreground-busy freeze overlay must stay active before MAX_TRANSITION_FREEZE_FRAMES")
+	root._tick_transition()
+	if root._transition_freeze_active or root._transition_freeze_rect.visible or root._transition_freeze_frames != 0:
+		failures.append("reaching MAX_TRANSITION_FREEZE_FRAMES must force clear freeze overlay")
+	root._vm_transition_probe_override = null
+	probe_vm.free()
+
+	# 15. iOS fault modal hides close button and keeps modal un-hidable on fault_modal_closed.
+	root.set_ios_override(1)
+	root.report_fault("ios_fault_guard_test")
+	if root.overlays == null or not root.overlays.fault_modal_visible():
+		failures.append("iOS fault modal must be visible after report_fault")
+	elif root.overlays._fault_close_button == null or root.overlays._fault_close_button.visible or not root.overlays._fault_close_button.disabled:
+		failures.append("iOS fault modal must hide and disable close/hide button")
+	if root.overlays != null:
+		root.overlays.fault_modal_closed.emit()
+		if not root.overlays.fault_modal_visible():
+			failures.append("iOS fault modal must remain visible if fault_modal_closed fires while faulted")
+	root.restart_after_fault()
+	root.set_ios_override(0)
+
+	# 15b. close_non_fault_modals while transfer is open clears _active_import_batch_id via save_transfer_closed.
+	if root.overlays != null:
+		root._active_import_batch_id = "batch_stuck_test"
+		root.overlays.open_save_transfer(root.session.SaveDirectory, root.session)
+		root.overlays.close_non_fault_modals()
+		if not root._active_import_batch_id.is_empty():
+			failures.append("close_non_fault_modals must clear GameRoot._active_import_batch_id via save_transfer_closed")
+
+	# 16. AudioManager OS interruption before pause_for_background preserves resumable BGM/BGS state.
+	var bg_mixer := AudioManager.new(mf_assets)
+	add_child(bg_mixer)
+	if not bg_mixer.play(AudioManager.CHANNEL_BGM, "Sound/stub.wav", 80, 0, 100, 0):
+		failures.append("AudioManager must start stub BGM before OS interruption check")
+	var bgm_p := bg_mixer.player_for(AudioManager.CHANNEL_BGM)
+	bgm_p.stop() # Simulate OS audio session interruption prior to APPLICATION_PAUSED.
+	bg_mixer.pause_for_background()
+	if not bg_mixer._paused_playing[AudioManager.CHANNEL_BGM]:
+		failures.append("pause_for_background must keep active track resumable when OS stopped player before pause")
+	bg_mixer.resume_from_background()
+	if not bgm_p.playing or bgm_p.stream_paused:
+		failures.append("resume_from_background must restart BGM stopped by OS audio interruption")
+	bg_mixer.stop(AudioManager.CHANNEL_BGM, 0)
+	bg_mixer.pause_for_background()
+	if bg_mixer._paused_playing[AudioManager.CHANNEL_BGM]:
+		failures.append("explicitly stopped BGM must remain stopped across pause_for_background")
+	bg_mixer.resume_from_background()
+	if bgm_p.playing:
+		failures.append("explicitly stopped BGM must not resume on foreground")
+	remove_child(bg_mixer)
+	bg_mixer.queue_free()
+
+	# 17. Real VmController exposes IsForegroundBusy/TrimManagedMemory, and background pause / OS memory warning route through _trim_managed_memory.
+	if root.vm == null or not root.vm.has_method("IsForegroundBusy") or not root.vm.has_method("TrimManagedMemory"):
+		failures.append("real root.vm must expose both IsForegroundBusy() and TrimManagedMemory()")
+	var trim_probe := MockVmTrimProbe.new()
+	root._vm_trim_probe_override = trim_probe
+	root._notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+	root._notification(Node.NOTIFICATION_OS_MEMORY_WARNING)
+	root._vm_trim_probe_override = null
+	root._notification(Node.NOTIFICATION_APPLICATION_RESUMED)
+	if trim_probe.calls != [false, true]:
+		failures.append("APPLICATION_PAUSED / OS_MEMORY_WARNING must invoke TrimManagedMemory(false) then TrimManagedMemory(true) (got %s)" % str(trim_probe.calls))
+	trim_probe.free()
 
 	_remove_test_tree(test_abs)
 	remove_child(root)

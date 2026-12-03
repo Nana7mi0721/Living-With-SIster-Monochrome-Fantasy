@@ -385,7 +385,10 @@ func poll_safe_area_and_title_fps(delta: float, host: Node, overlays: Control) -
 			safe_area_poll_timer = 0.0
 			var current_safe := DisplayServer.get_display_safe_area()
 			if current_safe != last_safe_area:
-				apply_safe_area(host, overlays)
+				if host != null and host.has_method("_apply_safe_area"):
+					host.call("_apply_safe_area")
+				else:
+					apply_safe_area(host, overlays)
 	if show_title_fps and not is_headless() and is_desktop_platform():
 		title_fps_timer += delta
 		if title_fps_timer >= 0.5:

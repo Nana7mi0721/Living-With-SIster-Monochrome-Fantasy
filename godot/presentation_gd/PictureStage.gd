@@ -17,6 +17,7 @@ const _PictureShapes := preload("res://presentation_gd/PictureShapes.gd")
 const _PictureEffects := preload("res://presentation_gd/PictureEffects.gd")
 const _PictureTextLayout := preload("res://presentation_gd/PictureTextLayout.gd")
 const _PictureDelayQueue := preload("res://presentation_gd/PictureDelayQueue.gd")
+const _TextTokenizer := preload("res://presentation_gd/TextTokenizer.gd")
 
 const LAYER_MAP := 0
 const LAYER_SCENE_PICTURE := 10
@@ -70,6 +71,7 @@ var _last_frame_hit_match := false
 var _save_arrow_hover_slot := 0
 var _defer_band_sort := false
 var _defer_render := false
+var _restoring_snapshot := false
 var _dirty_render_slots: Dictionary = {}
 var _shapes := _PictureShapes.new()
 var _effects := _PictureEffects.new()
@@ -299,6 +301,7 @@ func draw_picture(number: int, action: int, file: String, text: String, args: Ar
 	if bool(dispatch["handled"]):
 		return dispatch["node"]
 	kind = int(dispatch["kind"])
+	args = _normalize_save1_autosave_label_args(number, kind, text, args, flags)
 
 	var prev_state: Dictionary = _states.get(number, {}).duplicate()
 	var prev_cmd: Dictionary = _cmds.get(number, {})
@@ -734,6 +737,31 @@ func _normalize_save_sd_swap_args(
 	return out
 
 
+func _normalize_save1_autosave_label_args(number: int, kind: int, text: String, args: Array, flags: Dictionary) -> Array:
+	# Retail CE94 places the save1 autosave title near the card's top-left border;
+	# nudge only save-UI text slots matching plain "save1自动存档" without mutating caller args.
+	if _restoring_snapshot or number < 12000 or number > 12599:
+		return args
+	if (kind != 2 and kind != 4) or text.is_empty() or bool(flags.get("relative", false)) or args.size() <= 6:
+		return args
+	if not text.contains("自动存档"):
+		return args
+	var plain := ""
+	for token in _TextTokenizer.tokenize(text):
+		if token.kind == _TextTokenizer.Kind.TEXT:
+			plain += token.text
+	if not plain.contains("save1自动存档"):
+		return args
+	var out := args.duplicate()
+	var raw_x := int(out[5])
+	var raw_y := int(out[6])
+	if raw_x != UNCHANGED:
+		out[5] = raw_x + 10
+	if raw_y != UNCHANGED:
+		out[6] = raw_y + 8
+	return out
+
+
 func picture_rect(number: int) -> Rect2:
 	if not _cmds.has(number):
 		return Rect2()
@@ -854,6 +882,7 @@ func track_picture(number: int, action: int, file: String, text: String, args: A
 	if bool(dispatch["handled"]):
 		return
 	kind = int(dispatch["kind"])
+	args = _normalize_save1_autosave_label_args(number, kind, text, args, flags)
 	var prev_state: Dictionary = _states.get(number, {}).duplicate()
 	var prev_cmd: Dictionary = _cmds.get(number, {})
 	var prev_base: Vector2 = _base_sizes.get(number, prev_state.get("base_size", Vector2.ZERO))
@@ -1782,6 +1811,7 @@ func picture_snapshots() -> Array:
 func restore_pictures(entries: Array) -> void:
 	clear_pictures()
 	_defer_band_sort = true
+	_restoring_snapshot = true
 	for entry in entries:
 		if not entry is Dictionary:
 			continue
@@ -1824,6 +1854,7 @@ func restore_pictures(entries: Array) -> void:
 				_sync_animating_slot(number)
 				_sync_system_ui_slot(number)
 				_render_picture(number)
+	_restoring_snapshot = false
 	_defer_band_sort = false
 	var band := layer(LAYER_SCENE_PICTURE)
 	if band != null and is_instance_valid(band) and not entries.is_empty():

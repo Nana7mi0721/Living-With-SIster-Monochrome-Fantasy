@@ -6,6 +6,7 @@ extends Control
 
 const STEP := 1.0 / 60.0
 const MAX_STEPS_PER_FRAME := 8
+const MAX_TRANSITION_FREEZE_FRAMES := 180
 const SetupWizardScript := preload("res://presentation_gd/SetupWizard.gd")
 const MobileDataBootstrapScript := preload("res://presentation_gd/MobileDataBootstrap.gd")
 const BootSplashOverlayScript := preload("res://presentation_gd/BootSplashOverlay.gd")
@@ -160,6 +161,9 @@ var overlays: PlayOverlays
 var _transition_rect: ColorRect
 var _transition_freeze_rect: TextureRect
 var _transition_freeze_active := false
+var _transition_freeze_frames := 0
+var _vm_transition_probe_override: Object = null
+var _vm_trim_probe_override: Object = null
 var _transition_mode := 0
 var _transition_frames := 0
 var _transition_elapsed := 0
@@ -459,6 +463,9 @@ func _build_overlays() -> void:
 	overlays.fault_recover_requested.connect(recover_to_last_save)
 	overlays.fault_restart_requested.connect(restart_after_fault)
 	overlays.fault_modal_closed.connect(func() -> void:
+		if is_ios_platform() and faulted:
+			overlays.show_fault_modal(_failure_reason(), session != null and session.HasSave)
+			return
 		_arm_modal_release_guard()
 		_show_toast("错误弹窗已隐藏，按 Esc 或 F12 重新打开"))
 
@@ -1084,6 +1091,7 @@ func _clear_transition_overlays() -> void:
 	_transition_elapsed = 0
 	_transition_mode = 0
 	_transition_freeze_active = false
+	_transition_freeze_frames = 0
 	if _transition_rect != null:
 		_transition_rect.color.a = 0.0
 		_transition_rect.visible = false
@@ -1258,10 +1266,12 @@ func _on_transition(kind: int, flags: int) -> void:
 func _tick_transition() -> void:
 	if _transition_frames <= 0:
 		if _transition_freeze_active:
-			var idle := vm == null or not vm.IsRunning()
-			if not idle and vm.has_method("IsForegroundBusy") and not bool(vm.call("IsForegroundBusy")):
+			_transition_freeze_frames += 1
+			var vm_probe: Object = _vm_transition_probe_override if _vm_transition_probe_override != null else vm
+			var idle := vm_probe == null or not bool(vm_probe.call("IsRunning"))
+			if not idle and vm_probe.has_method("IsForegroundBusy") and not bool(vm_probe.call("IsForegroundBusy")):
 				idle = true
-			if idle:
+			if idle or _transition_freeze_frames >= MAX_TRANSITION_FREEZE_FRAMES:
 				_clear_transition_overlays()
 		return
 	_transition_elapsed += 1
@@ -1404,6 +1414,17 @@ func _sync_title_menu() -> void:
 
 # ---- lifecycle and game-flow host callbacks ------------------------------
 
+func _trim_managed_memory(aggressive: bool) -> void:
+	if _vm_trim_probe_override != null and _vm_trim_probe_override.has_method("TrimManagedMemory"):
+		_vm_trim_probe_override.call("TrimManagedMemory", aggressive)
+		return
+	if vm != null and vm.has_method("TrimManagedMemory"):
+		vm.call("TrimManagedMemory", aggressive)
+		return
+	if session != null and session.has_method("TrimManagedMemory"):
+		session.call("TrimManagedMemory", aggressive)
+
+
 ## Drop held latches and buffered input on focus loss/pause, and route Android back key.
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_CLOSE_REQUEST:
@@ -1426,8 +1447,7 @@ func _notification(what: int) -> void:
 			stage.clear_sysgraphic_cache()
 		if assets != null:
 			assets.on_app_paused()
-		if session != null and session.has_method("TrimManagedMemory"):
-			session.call("TrimManagedMemory", false)
+		_trim_managed_memory(false)
 		# Stop GPU submissions and tree ticks on mobile background to avoid iOS GPU/watchdog termination.
 		if OS.has_feature("ios") or OS.has_feature("android"):
 			if not _is_headless():
@@ -1445,8 +1465,7 @@ func _notification(what: int) -> void:
 			stage.clear_sysgraphic_cache()
 		if assets != null:
 			assets.on_low_memory()
-		if session != null and session.has_method("TrimManagedMemory"):
-			session.call("TrimManagedMemory", true)
+		_trim_managed_memory(true)
 		return
 	if what == NOTIFICATION_APPLICATION_RESUMED:
 		_restore_render_and_tree()
@@ -2295,6 +2314,8 @@ func is_ios_platform() -> bool:
 
 func set_ios_override(value: int) -> void:
 	_ios_override = value
+	if overlays != null:
+		overlays._ios_feature_override = value
 
 
 func performance_tier() -> int:

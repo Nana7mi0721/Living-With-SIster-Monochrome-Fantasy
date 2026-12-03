@@ -15,6 +15,14 @@ class MockIncompleteAndroidImporter:
 	extends Object
 
 
+class MockSafeAreaHost:
+	extends Node
+	var apply_calls: int = 0
+
+	func _apply_safe_area() -> void:
+		apply_calls += 1
+
+
 class MockAndroidImporter:
 	extends Object
 	var next_picker_result: bool = false
@@ -1192,6 +1200,92 @@ func _test_track_b_lan_export_and_review_fixes(work_dir: String, failures: Array
 	if not _GameRoot._android_plugin_can_connect(mock_android, "import_batch_ready"):
 		failures.append("GameRoot._android_plugin_can_connect must allow complete mock signal import_batch_ready")
 	incomplete_imp.free()
+
+	# 5. Fault close button hidden on iOS, close_non_fault_modals emits save_transfer_closed & resets export state,
+	# touch re-entry resets lost finger drag, file dialog callback ignores closed modal, and safe-area poll routes to host.
+	var modal_ov = _PlayOverlays.new()
+	add_child(modal_ov)
+	modal_ov._ios_feature_override = 1
+	modal_ov.show_fault_modal("ios test", false)
+	if modal_ov._fault_close_button == null or modal_ov._fault_close_button.visible or not modal_ov._fault_close_button.disabled:
+		failures.append("PlayOverlays iOS fault modal must hide and disable close button")
+	modal_ov._fault_close_button.pressed.emit()
+	if not modal_ov.fault_modal_visible():
+		failures.append("iOS fault close button press must not hide fault modal")
+	modal_ov._ios_feature_override = 0
+	modal_ov.show_fault_modal("desktop test", false)
+	if modal_ov._fault_close_button.visible == false or modal_ov._fault_close_button.disabled:
+		failures.append("desktop fault modal must restore close button visibility")
+	modal_ov.hide_fault_modal()
+
+	# close_non_fault_modals emits save_transfer_closed when transfer was open and clears GameRoot _active_import_batch_id.
+	var transfer_closed_cnt: Array[int] = [0]
+	modal_ov.save_transfer_closed.connect(func() -> void: transfer_closed_cnt[0] += 1)
+	modal_ov._android_feature_override = 1
+	modal_ov._android_importer_override = mock_android
+	modal_ov.open_save_transfer(save_dir, null)
+	modal_ov._open_export_step2("single", 1)
+	modal_ov._on_export_format_chosen("native.json")
+	modal_ov._execute_android_sharesheet_export()
+	var retired_check_dir := str(modal_ov._android_export_temp_dir)
+	modal_ov.close_non_fault_modals()
+	if transfer_closed_cnt[0] != 1 or modal_ov.save_transfer_open() or bool(modal_ov._android_export_in_flight):
+		failures.append("close_non_fault_modals must close open transfer, emit save_transfer_closed once, and reset _android_export_in_flight")
+	if not DirAccess.dir_exists_absolute(retired_check_dir):
+		failures.append("close_non_fault_modals during in-flight export must retire rather than synchronously delete temp dir")
+	modal_ov.close_non_fault_modals()
+	if transfer_closed_cnt[0] != 1:
+		failures.append("close_non_fault_modals when transfer is already closed must not re-emit save_transfer_closed")
+	mock_android.save_exported.emit("cleaned")
+	await get_tree().process_frame
+	if DirAccess.dir_exists_absolute(retired_check_dir):
+		failures.append("late save_exported after close_non_fault_modals must remove retired temp dir")
+
+	# Stale native file dialog callback ignored when transfer modal is closed.
+	modal_ov._pending_import_path = ""
+	modal_ov._on_native_file_dialog_result(true, PackedStringArray([multi_over_zip]), 0)
+	if not str(modal_ov._pending_import_path).is_empty() or modal_ov.save_transfer_view() != "main":
+		failures.append("_on_native_file_dialog_result must ignore callbacks after modal closes")
+
+	# Touch scroll re-entry self-healing when prior release event for same finger index was lost.
+	modal_ov.open_save_transfer(save_dir, null)
+	modal_ov._open_import_slot_picker({"format_label": "Steam 版", "suggested_slot": 1})
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var m_scroll: ScrollContainer = modal_ov._transfer_slot_scroll
+	var m_pos: Vector2 = m_scroll.get_global_rect().get_center()
+	var down1 := InputEventScreenTouch.new()
+	down1.index = 0
+	down1.pressed = true
+	down1.position = m_pos
+	modal_ov._input(down1)
+	var drag1 := InputEventScreenDrag.new()
+	drag1.index = 0
+	drag1.position = m_pos + Vector2(0.0, -30.0)
+	modal_ov._input(drag1)
+	if not bool(modal_ov._touch_scroll_dragging):
+		failures.append("touch scroll test setup must enter dragging state")
+	var down2 := InputEventScreenTouch.new()
+	down2.index = 0
+	down2.pressed = true
+	down2.position = m_pos
+	modal_ov._input(down2)
+	if bool(modal_ov._touch_scroll_dragging) or int(modal_ov._touch_scroll_finger) != 0:
+		failures.append("re-entering touch press with same finger index must reset stale drag and recapture finger")
+	modal_ov.close_save_transfer()
+	modal_ov.queue_free()
+
+	# Safe area poll routes to host._apply_safe_area() on non-headless (OpenGL3) frames.
+	var prefs := DisplayAndHotkeyPrefs.new()
+	if not DisplayAndHotkeyPrefs.is_headless():
+		var sa_host := MockSafeAreaHost.new()
+		add_child(sa_host)
+		prefs.last_safe_area = Rect2i(-1, -1, 1, 1)
+		prefs.poll_safe_area_and_title_fps(0.6, sa_host, null)
+		if sa_host.apply_calls != 1:
+			failures.append("poll_safe_area_and_title_fps must route safe-area changes to host._apply_safe_area()")
+		sa_host.queue_free()
+
 	mock_android.free()
 
 
