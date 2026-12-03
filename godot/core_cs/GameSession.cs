@@ -299,6 +299,7 @@ public sealed class GameSession
         _vm.ResetDiagnostics();
         _vm.Vm.CommonSelf.Clear();
         ResetTransientSessionState();
+        _autoEvents = null;
         _map = null;
         _mapRuntime = null;
         _vm.Map = null;
@@ -1000,6 +1001,7 @@ public sealed class GameSession
     private bool ApplyLoadedState(SaveState state, SaveAuditReport? audit = null, bool isRollback = false)
     {
         _vm.StopAll();
+        _vm.ResetDiagnostics();
         ResetTransientSessionState();
         _view.ClearPictures();
         _vm.Map = null;
@@ -1178,6 +1180,7 @@ public sealed class GameSession
         LegacySaveImporter.RecoveredData data = slot.Recovered;
         _vm.StopAll();
         _vm.ResetSessionState();
+        _vm.ResetDiagnostics();
         ResetTransientSessionState();
         _vm.Map = null;
         _mapRuntime = null;

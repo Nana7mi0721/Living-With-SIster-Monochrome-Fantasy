@@ -1661,6 +1661,103 @@ public partial class SaveLoadTest : Node
         Check(decodedValid == "あ\\E",
             $"valid Shift-JIS char followed by \\E must decode cleanly (got '{decodedValid}')");
 
+        // 14. Monotonic System.json sync on manual slot saves (zero/low-progress saves must not downgrade clear/NG+ vars).
+        var sysHighState = new SaveState();
+        SaveSlotStore.MergeMaxSaveVar(sysHighState, 626, 42);
+        SaveSlotStore.MergeMaxSaveVar(sysHighState, 550, 5);
+        SaveSlotStore.MergeMaxSaveVar(sysHighState, 503, 9);
+        SaveSlotStore.MergeMaxSaveVar(sysHighState, 300, 12);
+        for (int v = 80; v <= 87; v++) SaveSlotStore.MergeMaxSaveVar(sysHighState, v, 1);
+        for (int v = 324; v <= 328; v++) SaveSlotStore.MergeMaxSaveVar(sysHighState, v, 3);
+        SaveCodec.Write(systemJsonPath, sysHighState);
+
+        vars.Set(531, 0);
+        vars.Set(550, 0);
+        vars.Set(503, 0);
+        vars.Set(300, 0);
+        for (int v = 80; v <= 87; v++) vars.Set(v, 0);
+        for (int v = 324; v <= 328; v++) vars.Set(v, 0);
+        Check(session.SaveGameToSlot(3, false), "low-progress manual SaveGameToSlot(3) must succeed");
+        SaveState? nonDowngradedSys = SaveCodec.Read(systemJsonPath);
+        Check(nonDowngradedSys != null
+              && nonDowngradedSys.Vars.Count > 626
+              && nonDowngradedSys.Vars[0] == 3
+              && nonDowngradedSys.Vars[546] == 3
+              && nonDowngradedSys.Vars[626] == 42
+              && nonDowngradedSys.Vars[550] == 5
+              && nonDowngradedSys.Vars[503] == 9
+              && nonDowngradedSys.Vars[300] == 12
+              && nonDowngradedSys.Vars[80] == 1
+              && nonDowngradedSys.Vars[87] == 1
+              && nonDowngradedSys.Vars[324] == 3
+              && nonDowngradedSys.Vars[328] == 3,
+            "SyncSystemSlotMarkers must preserve higher System.json clear/NG+ variables on low-progress saves");
+
+        vars.Set(531, 77);
+        vars.Set(550, 8);
+        vars.Set(82, 4);
+        Check(session.SaveGameToSlot(4, false), "higher-progress manual SaveGameToSlot(4) must succeed");
+        SaveState? upgradedSys = SaveCodec.Read(systemJsonPath);
+        Check(upgradedSys != null
+              && upgradedSys.Vars[626] == 77
+              && upgradedSys.Vars[550] == 8
+              && upgradedSys.Vars[82] == 4
+              && upgradedSys.Vars[503] == 9,
+            "SyncSystemSlotMarkers must advance System.json variables monotonically when higher values arrive");
+
+        // 15. Direct LoadGame recovery from a faulted VM without Rebuild(), plus IsForegroundBusy(),
+        // StartTitle() auto-event reset, and mobile MediaPakReader pool cap / TrimManagedMemory cleanup.
+        Check(session.SaveGame(), "pre-fault SaveGame must succeed");
+        var faultProg = Program.FromSlots(9991, "fault-probe", [Slot.Command(999999, [])]);
+        vm.Vm.CreateInstance(faultProg);
+        try { vm.StepFrame(); }
+        catch (InvalidOperationException) { }
+        Check(vm.Faulted && !string.IsNullOrEmpty(vm.FaultReason),
+            "unimplemented opcode must latch Faulted before direct LoadGame check");
+        bool strictRecovered = session.LoadGame();
+        Check(strictRecovered && !vm.Faulted && string.IsNullOrEmpty(vm.FaultReason) && session.MapData != null,
+            $"LoadGame directly from a faulted VM must reset diagnostics and load cleanly (recovered={strictRecovered} faulted={vm.Faulted} reason='{vm.FaultReason}')");
+
+        vm.StopAll();
+        var parallelProg = Program.FromSlots(9992, "parallel-idle", [Slot.Command(180, [10])]);
+        var parallelInst = vm.Vm.CreateInstance(parallelProg);
+        if (parallelInst != null) parallelInst.IsParallel = true;
+        Check(parallelInst != null && vm.IsRunning() && !vm.IsForegroundBusy(),
+            "IsForegroundBusy must return false when only parallel instances are running");
+        var fgProg = Program.FromSlots(9993, "fg-wait", [Slot.Command(180, [5])]);
+        var fgInst = vm.Vm.CreateInstance(fgProg);
+        Check(fgInst != null && vm.IsForegroundBusy(),
+            "IsForegroundBusy must return true when a non-parallel foreground coroutine is active");
+        if (fgInst != null) vm.Vm.StopInstance(fgInst.Id);
+        Check(vm.IsRunning() && !vm.IsForegroundBusy(),
+            "IsForegroundBusy must drop back to false once foreground coroutine stops while parallel remains");
+        vm.StopAll();
+
+        Check(session.StartTitle() && session.Phase == "title",
+            "StartTitle must reset auto-event state and return to title cleanly");
+
+        Check(MediaPakReader.ResolveLargePoolMaxSlots(false) == 2
+              && MediaPakReader.ResolveLargePoolMaxSlots(true) == 1,
+            "MediaPakReader must resolve 2 large pool slots on desktop and 1 slot on mobile");
+        using (var mobilePak = new MediaPakReader(MediaPakReader.ResolveLargePoolMaxSlots(true)))
+        {
+            Check(mobilePak.LargeBufferPoolCapacity == 1,
+                $"mobile MediaPakReader pool capacity must be 1 (got {mobilePak.LargeBufferPoolCapacity})");
+            mobilePak.ReturnScratchBuffer(new byte[2 * 1024 * 1024]);
+            mobilePak.ReturnScratchBuffer(new byte[3 * 1024 * 1024]);
+            Check(mobilePak.RetainedLargeBufferCount() == 1,
+                $"mobile MediaPakReader pool must retain at most 1 large buffer (got {mobilePak.RetainedLargeBufferCount()})");
+            byte[] reusedLarge = mobilePak.RentScratchBuffer(2 * 1024 * 1024);
+            Check(reusedLarge.Length == 3 * 1024 * 1024 && mobilePak.RetainedLargeBufferCount() == 0,
+                "mobile MediaPakReader pool must retain the larger buffer across capped returns");
+            mobilePak.ReturnScratchBuffer(reusedLarge);
+            vm.SetMediaPak(mobilePak);
+            vm.TrimManagedMemory(false);
+            Check(mobilePak.RetainedLargeBufferCount() == 0,
+                "VmController.TrimManagedMemory must trim retained MediaPakReader large buffers");
+            vm.SetMediaPak(null);
+        }
+
         try { Directory.Delete(saveDir, true); }
         catch (IOException) { }
 

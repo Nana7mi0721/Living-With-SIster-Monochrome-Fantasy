@@ -30,7 +30,8 @@ public partial class MediaPakReader : RefCounted
     private const int GodotReadChunkSize = 512 * 1024;
     private const int SharedPoolMaxBytes = 1024 * 1024;
     private const int LargePoolMaxBytes = 16 * 1024 * 1024;
-    private const int LargePoolMaxSlots = 2;
+    private const int DesktopLargePoolMaxSlots = 2;
+    private const int MobileLargePoolMaxSlots = 1;
     private const ulong MaxIndexBytes = 64UL * 1024 * 1024;
     private const ulong MaxEntryBytes = 256UL * 1024 * 1024;
     private const ulong Golden = 0x9E3779B97F4A7C15UL;
@@ -154,11 +155,56 @@ public partial class MediaPakReader : RefCounted
 
     private readonly object _gate = new();
     private readonly object _largePoolGate = new();
-    private readonly byte[]?[] _largeBufferPool = new byte[LargePoolMaxSlots][];
+    private readonly byte[]?[] _largeBufferPool;
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.OrdinalIgnoreCase);
     private IPakReaderStream? _file;
     private string _packPath = "";
     private string _lastError = "";
+
+    public MediaPakReader() : this(ResolveLargePoolMaxSlots(IsMobileRuntime()))
+    {
+    }
+
+    internal MediaPakReader(int largePoolMaxSlots)
+    {
+        _largeBufferPool = new byte[Math.Max(1, largePoolMaxSlots)][];
+    }
+
+    internal static int ResolveLargePoolMaxSlots(bool isMobile) =>
+        isMobile ? MobileLargePoolMaxSlots : DesktopLargePoolMaxSlots;
+
+    private static bool IsMobileRuntime()
+    {
+        if (OperatingSystem.IsAndroid() || OperatingSystem.IsIOS())
+            return true;
+        try
+        {
+            return OS.HasFeature("mobile");
+        }
+        catch (Exception ex) when (ex is TypeInitializationException or DllNotFoundException or EntryPointNotFoundException)
+        {
+            return false;
+        }
+    }
+
+    internal int LargeBufferPoolCapacity => _largeBufferPool.Length;
+
+    internal int RetainedLargeBufferCount()
+    {
+        lock (_largePoolGate)
+        {
+            int count = 0;
+            for (int i = 0; i < _largeBufferPool.Length; i++)
+            {
+                if (_largeBufferPool[i] != null) count++;
+            }
+            return count;
+        }
+    }
+
+    internal byte[] RentScratchBuffer(int size) => RentBuffer(size);
+
+    internal void ReturnScratchBuffer(byte[]? buf) => ReturnBuffer(buf);
 
     /// <summary>True after a successful <see cref="Open"/>.</summary>
     public bool IsOpen => Volatile.Read(ref _file) != null;

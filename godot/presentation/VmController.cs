@@ -416,6 +416,9 @@ public partial class VmController : Node, IHost, IVmSession
     }
     public bool IsRunning() => Vm.Instances.Count > 0;
 
+    /// <summary>True while any non-parallel coroutine is executing or waiting on input/dialogue/choice.</summary>
+    public bool IsForegroundBusy() => Vm.ForegroundBusy();
+
     /// <summary>Start the run-condition-2 helpers once, like Game::new_game (H scene fixtures).</summary>
     public void PrimeAutoEvents()
     {
@@ -1804,6 +1807,24 @@ public partial class VmController : Node, IHost, IVmSession
     public MediaPakReader? MediaPak { get; set; }
 
     public void SetMediaPak(MediaPakReader? pak) => MediaPak = pak;
+
+    /// <summary>Release pooled media pack scratch buffers and compact managed memory when pressured.</summary>
+    public void TrimManagedMemory(bool aggressive = false)
+    {
+        MediaPak?.TrimBufferPool();
+        if (!aggressive)
+        {
+            long threshold = (OperatingSystem.IsIOS() || OperatingSystem.IsAndroid())
+                ? 64L * 1024L * 1024L
+                : 256L * 1024L * 1024L;
+            if (GC.GetTotalMemory(false) <= threshold) return;
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false);
+            return;
+        }
+        System.Runtime.GCSettings.LargeObjectHeapCompactionMode =
+            System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+    }
 
     public bool FileExists(string path)
     {

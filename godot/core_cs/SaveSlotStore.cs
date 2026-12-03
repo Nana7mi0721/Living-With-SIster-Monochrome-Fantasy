@@ -304,8 +304,13 @@ internal sealed class SaveSlotStore
         {
             SaveState systemState = SaveCodec.Read(systemPath) ?? new SaveState();
             WriteSaveAddress(systemState, new SaveOp { Opcode = 222, Address = Magic.VarBase + 0, Value = clampedSlot });
-            WriteSaveAddress(systemState, new SaveOp { Opcode = 222, Address = Magic.VarBase + 626, Value = _vm.Vm.Vars.Get(531) });
             WriteSaveAddress(systemState, new SaveOp { Opcode = 222, Address = Magic.VarBase + 546, Value = clampedSlot });
+            MergeMaxSaveVar(systemState, 626, _vm.Vm.Vars.Get(531));
+            MergeMaxSaveVar(systemState, 550, _vm.Vm.Vars.Get(550));
+            MergeMaxSaveVar(systemState, 503, _vm.Vm.Vars.Get(503));
+            MergeMaxSaveVar(systemState, 300, _vm.Vm.Vars.Get(300));
+            for (int v = 80; v <= 87; v++) MergeMaxSaveVar(systemState, v, _vm.Vm.Vars.Get(v));
+            for (int v = 324; v <= 328; v++) MergeMaxSaveVar(systemState, v, _vm.Vm.Vars.Get(v));
             if (!ValidateSaveState(systemState, out byte[] payload, out string error))
             {
                 _view.SetStatus("system save failed: " + error);
