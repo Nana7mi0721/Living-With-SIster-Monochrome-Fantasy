@@ -2679,6 +2679,167 @@ class MobileToolsTest(unittest.TestCase):
             )
             self.assertNotEqual(ent_res.returncode, 0)
 
+    def test_export_preset_unset_and_android_sdk_override_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "export_presets.cfg"
+            cfg.write_text(
+                '[preset.1]\nname="Android"\nplatform="Android"\n\n'
+                '[preset.1.options]\n'
+                'gradle_build/use_gradle_build=false\n'
+                'gradle_build/min_sdk=24\n'
+                'gradle_build/target_sdk=36\n'
+                'keystore/debug="/tmp/debug.keystore"\n',
+                encoding="utf-8",
+            )
+            rc = export_preset_template.main(
+                [
+                    "--preset-file",
+                    str(cfg),
+                    "--preset",
+                    "Android",
+                    "--unset",
+                    "gradle_build/min_sdk",
+                    "--unset",
+                    "gradle_build/target_sdk",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            after = cfg.read_text(encoding="utf-8")
+            self.assertNotIn("gradle_build/min_sdk=", after)
+            self.assertNotIn("gradle_build/target_sdk=", after)
+            self.assertIn("gradle_build/use_gradle_build=false\n", after)
+            self.assertIn('keystore/debug="/tmp/debug.keystore"\n', after)
+
+            # Idempotent when keys are already absent.
+            rc2 = export_preset_template.main(
+                [
+                    "--preset-file",
+                    str(cfg),
+                    "--preset",
+                    "Android",
+                    "--unset",
+                    "gradle_build/min_sdk",
+                    "--unset",
+                    "gradle_build/target_sdk",
+                ]
+            )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(cfg.read_text(encoding="utf-8"), after)
+
+        presets = env_check.parse_export_presets(REPO_ROOT / "godot/export_presets.cfg")
+        android_opts = presets["Android"]
+        if str(android_opts.get("gradle_build/use_gradle_build", "")).lower() == "false":
+            self.assertNotIn("gradle_build/min_sdk", android_opts)
+            self.assertNotIn("gradle_build/target_sdk", android_opts)
+
+        and_sh = (REPO_ROOT / "tools/package_android.sh").read_text(encoding="utf-8")
+        self.assertIn('--set-raw "gradle_build/use_gradle_build=false"', and_sh)
+        self.assertIn('--unset "gradle_build/min_sdk"', and_sh)
+        self.assertIn('--unset "gradle_build/target_sdk"', and_sh)
+        self.assertIn('--set-raw "gradle_build/min_sdk=24"', and_sh)
+        self.assertIn('--set-raw "gradle_build/target_sdk=36"', and_sh)
+
+    def test_release_tui_android_gradle_build_option(self) -> None:
+        import io as _io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cfg_file = t / "cfg.json"
+            default_cfg = release_tui.ReleaseConfig()
+            self.assertFalse(default_cfg.android_gradle_build)
+            self.assertEqual(release_tui.android_track_label(default_cfg), "零 Gradle 快轨")
+
+            enabled_cfg = release_tui.ReleaseConfig(version="0.4.0", android_gradle_build=True)
+            self.assertEqual(release_tui.android_track_label(enabled_cfg), "Gradle + LwsmfAndroidImporter v2 插件")
+            release_tui.save_config(enabled_cfg, cfg_file)
+            loaded = release_tui.load_config(cfg_file)
+            self.assertTrue(loaded.android_gradle_build)
+
+            with mock.patch.dict(os.environ, {"LWSMF_ANDROID_GRADLE_BUILD": "0"}, clear=False):
+                self.assertFalse(release_tui.load_config(cfg_file).android_gradle_build)
+            with mock.patch.dict(os.environ, {"LWSMF_ANDROID_GRADLE_BUILD": "1"}, clear=False):
+                missing_cfg = release_tui.load_config(t / "missing.json")
+                self.assertTrue(missing_cfg.android_gradle_build)
+
+            win_tpl = t / "windows_release_x86_64.exe"
+            and_tpl = t / "android_release.apk"
+            for f in (win_tpl, and_tpl):
+                f.write_bytes(b"stub")
+
+            fake_env = {
+                "bash": "bash",
+                "godot": "/fake/godot",
+                "templates_dir": t,
+                "dotnet_win": "/fake/dotnet8",
+                "dotnet_win_vers": ["8.0.428"],
+                "dotnet_android": "/fake/dotnet9",
+                "dotnet_android_vers": ["9.0.321"],
+                "java": "/fake/java",
+                "keytool": "/fake/keytool",
+                "android_sdk": "/fake/sdk",
+                "debug_keystore": True,
+                "iscc": t / "ISCC.exe",
+                "chinese_isl": t / "ChineseSimplified.isl",
+                "custom_templates": {"windows": win_tpl, "android": and_tpl, "ios": None},
+                "publish_dir": t / "_publish",
+                "publish_present": list(release_tui.PUBLISH_FILES),
+                "publish_missing": [],
+                "ios_icon_path": None,
+                "media_pak": {"exists": True, "bytes": 1024, "entries": 10, "has_mapchip": False, "error": ""},
+                "game_data_ok": True,
+                "projects_ok": True,
+                "font_path": t / "Lolita.ttf",
+                "hd_ready": False,
+                "loose_media_ready": True,
+                "pillow_ok": True,
+                "ios_engine_ipas": [],
+                "github_repo": "owner/repo",
+                "github_branch": "master",
+                "github_token_sources": [],
+                "git": {"branch": "master", "commit": "abc123", "dirty": 0},
+            }
+
+            fast_cmd, _, _ = release_tui.build_platform_plan("android", default_cfg, fake_env, REPO_ROOT)
+            self.assertNotIn("--gradle-build", fast_cmd)
+            self.assertEqual(release_tui.validate_target_readiness("android", default_cfg, fake_env), [])
+
+            gradle_cmd, _, _ = release_tui.build_platform_plan("android", enabled_cfg, fake_env, REPO_ROOT)
+            self.assertIn("--gradle-build", gradle_cmd)
+            self.assertEqual(release_tui.validate_target_readiness("android", enabled_cfg, fake_env), [])
+
+            win_cmd, _, _ = release_tui.build_platform_plan("windows", enabled_cfg, fake_env, REPO_ROOT)
+            self.assertNotIn("--gradle-build", win_cmd)
+
+            no_sdk_env = dict(fake_env)
+            no_sdk_env["android_sdk"] = None
+            self.assertTrue(
+                any("Android SDK" in b for b in release_tui.validate_target_readiness("android", enabled_cfg, no_sdk_env))
+            )
+
+            with self.assertRaises(SystemExit) as cm:
+                release_tui.parse_args(["--android-gradle-build", "--no-android-gradle-build"])
+            self.assertEqual(cm.exception.code, 2)
+
+            out_fast = _io.StringIO()
+            with (
+                mock.patch.object(release_tui, "CONFIG_PATH", cfg_file),
+                mock.patch.object(release_tui, "collect_environment", return_value=fake_env),
+                mock.patch.object(sys, "stdout", out_fast),
+            ):
+                self.assertEqual(release_tui.main(["--build", "android", "--plan", "--no-android-gradle-build"]), 0)
+            self.assertIn("零 Gradle 快轨", out_fast.getvalue())
+            self.assertNotIn("--gradle-build", out_fast.getvalue())
+
+            out_gradle = _io.StringIO()
+            with (
+                mock.patch.object(release_tui, "CONFIG_PATH", cfg_file),
+                mock.patch.object(release_tui, "collect_environment", return_value=fake_env),
+                mock.patch.object(sys, "stdout", out_gradle),
+            ):
+                self.assertEqual(release_tui.main(["--build", "android", "--plan", "--android-gradle-build"]), 0)
+            self.assertIn("Gradle + LwsmfAndroidImporter v2 插件", out_gradle.getvalue())
+            self.assertIn("--gradle-build", out_gradle.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

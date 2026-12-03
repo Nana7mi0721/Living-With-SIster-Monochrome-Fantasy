@@ -804,7 +804,11 @@ PY
     fi
   fi
 else
-  PATCH_SETS+=(--set-raw "gradle_build/use_gradle_build=false")
+  PATCH_SETS+=(
+    --set-raw "gradle_build/use_gradle_build=false"
+    --unset "gradle_build/min_sdk"
+    --unset "gradle_build/target_sdk"
+  )
   [ -n "$TEMPLATE_OPT" ] && PATCH_SETS+=(--set "custom_template/${BUILD_MODE}=$(to_win_path "$TEMPLATE_OPT")")
 fi
 if [ "$BUILD_MODE" = "debug" ]; then

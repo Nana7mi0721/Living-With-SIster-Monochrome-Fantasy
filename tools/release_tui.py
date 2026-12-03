@@ -95,6 +95,7 @@ class ReleaseConfig:
     android_template: str = ""
     media_pak: str = ""
     android_mode: str = "debug"
+    android_gradle_build: bool = False
     android_keystore: str = ""
     android_ks_user: str = "androiddebugkey"
     android_ks_pass: str = ""
@@ -117,6 +118,7 @@ class ReleaseConfig:
             android_template=self.android_template.strip(),
             media_pak=self.media_pak.strip(),
             android_mode=am,
+            android_gradle_build=bool(self.android_gradle_build),
             android_keystore=self.android_keystore.strip(),
             android_ks_user=self.android_ks_user.strip() or "androiddebugkey",
             android_ks_pass=self.android_ks_pass,
@@ -124,6 +126,19 @@ class ReleaseConfig:
             ios_engine_ipa=self.ios_engine_ipa.strip(),
             allow_placeholder_icons=bool(self.allow_placeholder_icons),
         )
+
+
+def android_track_label(cfg: ReleaseConfig) -> str:
+    return "Gradle + LwsmfAndroidImporter v2 插件" if cfg.android_gradle_build else "零 Gradle 快轨"
+
+
+def _parse_env_bool_override(name: str) -> bool | None:
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return None
 
 
 def is_valid_version(version: str) -> bool:
@@ -172,19 +187,34 @@ def load_config(path: Path | None = None) -> ReleaseConfig:
     target = CONFIG_PATH if path is None else path
     env_ks_pass = os.environ.get("LWSMF_ANDROID_KS_PASS", "")
     env_key_pass = os.environ.get("LWSMF_ANDROID_KEY_PASS", "")
+    env_gradle = _parse_env_bool_override("LWSMF_ANDROID_GRADLE_BUILD")
     if not target.is_file():
-        return ReleaseConfig(android_ks_pass=env_ks_pass, android_key_pass=env_key_pass).normalized()
+        return ReleaseConfig(
+            android_gradle_build=bool(env_gradle) if env_gradle is not None else False,
+            android_ks_pass=env_ks_pass,
+            android_key_pass=env_key_pass,
+        ).normalized()
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
-            return ReleaseConfig(android_ks_pass=env_ks_pass, android_key_pass=env_key_pass).normalized()
+            return ReleaseConfig(
+                android_gradle_build=bool(env_gradle) if env_gradle is not None else False,
+                android_ks_pass=env_ks_pass,
+                android_key_pass=env_key_pass,
+            ).normalized()
         allowed_fields = {f.name for f in dataclasses.fields(ReleaseConfig)} - SECRET_CONFIG_FIELDS
         filtered = {k: v for k, v in raw.items() if k in allowed_fields}
         filtered["android_ks_pass"] = env_ks_pass
         filtered["android_key_pass"] = env_key_pass
+        if env_gradle is not None:
+            filtered["android_gradle_build"] = env_gradle
         return ReleaseConfig(**filtered).normalized()
     except (OSError, ValueError, TypeError):
-        return ReleaseConfig(android_ks_pass=env_ks_pass, android_key_pass=env_key_pass).normalized()
+        return ReleaseConfig(
+            android_gradle_build=bool(env_gradle) if env_gradle is not None else False,
+            android_ks_pass=env_ks_pass,
+            android_key_pass=env_key_pass,
+        ).normalized()
 
 
 def save_config(cfg: ReleaseConfig, path: Path | None = None) -> None:
@@ -591,6 +621,8 @@ def build_platform_plan(
             args.append("--official-template")
         if cfg.allow_placeholder_icons:
             args.append("--allow-placeholder")
+        if cfg.android_gradle_build:
+            args.append("--gradle-build")
         return args, extra_env, warnings
 
     if target == "ios":
@@ -708,7 +740,10 @@ class UI:
 
         if not self.console:
             print("=" * 72)
-            print(f"LWSMF Release Packager | {git_info['branch']}@{git_info['commit']} | ver={cfg.version}")
+            print(
+                f"LWSMF Release Packager | {git_info['branch']}@{git_info['commit']} "
+                f"| ver={cfg.version} | android={android_track_label(cfg)}"
+            )
             print("=" * 72)
             return
 
@@ -808,7 +843,8 @@ class UI:
             f"[bold]Windows 安装包:[/bold] {'[green]ZIP+Setup[/green]' if cfg.win_installer else '[yellow]仅 ZIP[/yellow]'}\n"
             f"[bold]定制模板:[/bold] {'[green]优先启用[/green]' if cfg.use_custom_templates else '[yellow]官方模板[/yellow]'}   "
             f"[bold]Android 签名:[/bold] [cyan]{cfg.android_mode.upper()}[/cyan]   "
-            f"[bold]2× HD 层:[/bold] {'[green]附加[/green]' if cfg.include_hd else '[dim]关闭[/dim]'}   "
+            f"[bold]Android 轨道:[/bold] {'[green]Gradle + LwsmfAndroidImporter v2 插件[/green]' if cfg.android_gradle_build else '[cyan]零 Gradle 快轨[/cyan]'}   "
+            f"[bold]2× HD 层:[/bold] {'[green]附加[/green]' if cfg.include_hd else '[dim]关闭[/dim]'}\n"
             f"[bold]缺失图标占位:[/bold] {'[yellow]允许[/yellow]' if cfg.allow_placeholder_icons else '[green]禁止（严格）[/green]'}"
         )
         self.console.print(Panel(cfg_lines, title="当前发包配置（已禁有损 slim 档）", border_style="blue", box=box.ROUNDED))
@@ -1079,6 +1115,7 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
             f"[7] Android 构建签名模式    : {cfg.android_mode} ({cfg.android_keystore or '自动调试密钥'})",
             f"[8] iOS 引擎壳 IPA 路径     : {cfg.ios_engine_ipa or '未设置'}",
             f"[9] 缺失 _publish 允许占位  : {'允许（仅测试）' if cfg.allow_placeholder_icons else '禁止（正式发包推荐）'}",
+            f"[10] Android Gradle 构建轨  : {android_track_label(cfg)}",
             "[0] 保存并返回主菜单",
         ]
         for line in options:
@@ -1121,6 +1158,8 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
             cfg.ios_engine_ipa = _prompt_ios_ipa_candidate(discovered, cfg.ios_engine_ipa, ui)
         elif choice == "9":
             cfg.allow_placeholder_icons = not cfg.allow_placeholder_icons
+        elif choice == "10":
+            cfg.android_gradle_build = not cfg.android_gradle_build
         cfg = cfg.normalized()
         save_config(cfg)
 
@@ -1440,7 +1479,12 @@ def execute_targets(
     ui.print(Rule("构建执行计划") if HAS_RICH else "\n=== 构建执行计划 ===")
     for t, cmd, _ in plans:
         cmd_str = format_cmd(cmd)
-        ui.print(f"  [bold cyan]{t.upper():8s}[/bold cyan] -> {cmd_str}" if HAS_RICH else f"  {t.upper():8s} -> {cmd_str}")
+        track_note = f" [{android_track_label(run_cfg)}]" if t == "android" else ""
+        ui.print(
+            f"  [bold cyan]{t.upper():8s}[/bold cyan]{track_note} -> {cmd_str}"
+            if HAS_RICH
+            else f"  {t.upper():8s}{track_note} -> {cmd_str}"
+        )
 
     if not auto_yes and not prompt_yes_no("确认开始执行以上发包任务？", default=True):
         ui.print("已取消。")
@@ -2042,6 +2086,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--media-mode", choices=VALID_MEDIA_MODES, default="", help="媒体模式: lossless 或 copy")
     parser.add_argument("--media-pak", default="", help="指定预构建的 media.pak 路径")
     parser.add_argument("--android-mode", choices=VALID_ANDROID_MODES, default="", help="Android 签名模式: debug 或 release")
+    gradle_group = parser.add_mutually_exclusive_group()
+    gradle_group.add_argument(
+        "--android-gradle-build",
+        dest="android_gradle_build",
+        action="store_const",
+        const=True,
+        default=None,
+        help="开启 Gradle + LwsmfAndroidImporter v2 插件构建（传 --gradle-build）",
+    )
+    gradle_group.add_argument(
+        "--no-android-gradle-build",
+        dest="android_gradle_build",
+        action="store_const",
+        const=False,
+        help="使用零 Gradle 快轨导出 Android（不传 --gradle-build）",
+    )
     parser.add_argument("--android-keystore", default="", help="Android Release Keystore 路径")
     parser.add_argument("--android-ks-user", default="", help="Android Keystore Alias")
     parser.add_argument("--no-brotli", action="store_true", help="关闭 game_data Brotli 压缩")
@@ -2075,6 +2135,8 @@ def main(argv: list[str] | None = None) -> int:
         cfg.media_pak = args.media_pak
     if args.android_mode:
         cfg.android_mode = args.android_mode
+    if args.android_gradle_build is not None:
+        cfg.android_gradle_build = args.android_gradle_build
     if args.android_keystore:
         cfg.android_keystore = args.android_keystore
     if args.android_ks_user:
@@ -2172,6 +2234,8 @@ def main(argv: list[str] | None = None) -> int:
                 cmd, _, warns = build_platform_plan(t, plan_cfg, env_info, REPO_ROOT)
                 blockers = validate_target_readiness(t, cfg, env_info)
                 print(f"PLAN {t}: {format_cmd(cmd)}")
+                if t == "android":
+                    print(f"  ANDROID_TRACK: {android_track_label(plan_cfg)}")
                 for w in warns:
                     print(f"  WARN: {w}")
                 for b in blockers:

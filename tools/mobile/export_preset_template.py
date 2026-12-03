@@ -33,8 +33,7 @@ def _preset_sections(lines: list[str]) -> list[tuple[int, int, str]]:
     return sections
 
 
-def patch_option(path: Path, preset_name: str, key: str, value: str, *, raw: bool = False) -> None:
-    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+def _find_options_range(lines: list[str], path: Path, preset_name: str) -> tuple[int, int]:
     sections = _preset_sections(lines)
 
     preset_header = ""
@@ -47,13 +46,23 @@ def patch_option(path: Path, preset_name: str, key: str, value: str, *, raw: boo
         fail(f"export preset not found in {path}: {preset_name}")
 
     options_header = f"{preset_header}.options"
-    opt_start = opt_end = -1
     for start, end, header in sections:
         if header == options_header:
-            opt_start, opt_end = start, end
-            break
-    if opt_start < 0:
-        fail(f"missing [{options_header}] section in {path}")
+            return start, end
+    fail(f"missing [{options_header}] section in {path}")
+    raise AssertionError("unreachable")
+
+
+def _write_lines_atomic(path: Path, lines: list[str]) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write("".join(lines))
+    os.replace(tmp, path)
+
+
+def patch_option(path: Path, preset_name: str, key: str, value: str, *, raw: bool = False) -> None:
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    opt_start, opt_end = _find_options_range(lines, path, preset_name)
 
     if raw:
         if "\n" in value or "\r" in value:
@@ -69,10 +78,20 @@ def patch_option(path: Path, preset_name: str, key: str, value: str, *, raw: boo
     else:
         lines.insert(opt_end, replacement)
 
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        f.write("".join(lines))
-    os.replace(tmp, path)
+    _write_lines_atomic(path, lines)
+
+
+def unset_option(path: Path, preset_name: str, key: str) -> None:
+    cleaned = key.strip()
+    if not cleaned:
+        fail("--unset key cannot be empty")
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    opt_start, opt_end = _find_options_range(lines, path, preset_name)
+    prefix = f"{cleaned}="
+    filtered = [line for line in lines[opt_start + 1 : opt_end] if not line.lstrip().startswith(prefix)]
+    if len(filtered) == (opt_end - (opt_start + 1)):
+        return
+    _write_lines_atomic(path, lines[: opt_start + 1] + filtered + lines[opt_end:])
 
 
 def _apply_assignments(target: Path, preset: str, items: list[str], *, raw: bool) -> None:
@@ -89,12 +108,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--preset", required=True)
     parser.add_argument("--set", dest="assignments", action="append", default=[], metavar="KEY=VALUE")
     parser.add_argument("--set-raw", dest="raw_assignments", action="append", default=[], metavar="KEY=VALUE")
+    parser.add_argument("--unset", dest="unsets", action="append", default=[], metavar="KEY")
     args = parser.parse_args(argv)
 
-    if not args.assignments and not args.raw_assignments:
-        fail("at least one --set or --set-raw assignment is required")
+    if not args.assignments and not args.raw_assignments and not args.unsets:
+        fail("at least one --set, --set-raw, or --unset operation is required")
 
     target = args.preset_file.resolve()
+    for key in args.unsets:
+        unset_option(target, args.preset, key)
     _apply_assignments(target, args.preset, args.assignments, raw=False)
     _apply_assignments(target, args.preset, args.raw_assignments, raw=True)
     return 0
