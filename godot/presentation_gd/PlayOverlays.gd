@@ -2271,7 +2271,7 @@ func _start_android_lan_monitor() -> void:
 	if _lan_android_monitoring or not _is_android_platform():
 		return
 	var android_importer := _get_android_importer()
-	if android_importer != null and android_importer.has_method("start_lan_ip_monitor"):
+	if _android_plugin_can_call(android_importer, "start_lan_ip_monitor"):
 		android_importer.call("start_lan_ip_monitor")
 		_lan_android_monitoring = true
 
@@ -2281,7 +2281,7 @@ func _stop_android_lan_monitor() -> void:
 		return
 	_lan_android_monitoring = false
 	var android_importer := _get_android_importer()
-	if android_importer != null and android_importer.has_method("stop_lan_ip_monitor"):
+	if _android_plugin_can_call(android_importer, "stop_lan_ip_monitor"):
 		android_importer.call("stop_lan_ip_monitor")
 
 
@@ -2311,7 +2311,7 @@ func _start_lan_qr_session() -> void:
 	if _is_android_platform():
 		_start_android_lan_monitor()
 		var android_importer := _get_android_importer()
-		if android_importer != null and android_importer.has_method("get_lan_ipv4_list"):
+		if _android_plugin_can_call(android_importer, "get_lan_ipv4_list"):
 			var cand_json := str(android_importer.call("get_lan_ipv4_list")).strip_edges()
 			if not cand_json.is_empty() and srv.has_method("SetExternalLanCandidatesJson"):
 				srv.call("SetExternalLanCandidatesJson", cand_json)
@@ -2597,6 +2597,19 @@ func _get_android_importer() -> Object:
 	return null
 
 
+# Godot 4 JNISingleton reports false for Java @UsedByGodot methods and plugin signals in has_method/has_signal.
+static func _is_jni_singleton(obj: Object) -> bool:
+	return obj != null and (obj.get_class() == "JNISingleton" or obj.is_class("JNISingleton"))
+
+
+static func _android_plugin_can_call(obj: Object, method_name: String) -> bool:
+	return obj != null and (_is_jni_singleton(obj) or obj.has_method(method_name))
+
+
+static func _android_plugin_can_connect(obj: Object, signal_name: String) -> bool:
+	return obj != null and (_is_jni_singleton(obj) or obj.has_signal(signal_name))
+
+
 static func _read_ios_picker_error(picker: Object, fallback: String = "") -> String:
 	if picker != null:
 		var raw_err: Variant = picker.get("LastError")
@@ -2718,7 +2731,7 @@ func _open_file_dialog(mode: String, filters: PackedStringArray, default_name: S
 	if not is_save and _is_android_platform():
 		var android_importer := _get_android_importer()
 		if android_importer != null:
-			if android_importer.has_method("launch_smart_file_picker") and bool(android_importer.call("launch_smart_file_picker")):
+			if _android_plugin_can_call(android_importer, "launch_smart_file_picker") and bool(android_importer.call("launch_smart_file_picker")):
 				if _transfer_status != null:
 					_transfer_status.text = "请在文件管理器中选择要导入的存档..."
 				return
@@ -2836,9 +2849,8 @@ func _on_export_step2_back() -> void:
 
 func _has_android_export_plugin() -> bool:
 	var android_importer := _get_android_importer()
-	return android_importer != null \
-		and android_importer.has_method("export_via_sharesheet") \
-		and android_importer.has_method("export_to_local_storage")
+	return _android_plugin_can_call(android_importer, "export_via_sharesheet") \
+		and _android_plugin_can_call(android_importer, "export_to_local_storage")
 
 
 func _refresh_android_export_options() -> void:
@@ -2882,11 +2894,11 @@ func _reject_if_android_export_busy() -> bool:
 func _connect_android_export_signals(importer: Object) -> void:
 	if importer == null or not is_instance_valid(importer):
 		return
-	if importer.has_signal("save_exported"):
+	if _android_plugin_can_connect(importer, "save_exported"):
 		var cb_ok := Callable(self, "_on_android_save_exported")
 		if not importer.is_connected("save_exported", cb_ok):
 			importer.connect("save_exported", cb_ok)
-	if importer.has_signal("save_export_failed"):
+	if _android_plugin_can_connect(importer, "save_export_failed"):
 		var cb_fail := Callable(self, "_on_android_save_export_failed")
 		if not importer.is_connected("save_export_failed", cb_fail):
 			importer.connect("save_export_failed", cb_fail)
@@ -2914,7 +2926,7 @@ func _execute_android_sharesheet_export() -> void:
 	if _reject_if_android_export_busy():
 		return
 	var android_importer := _get_android_importer()
-	if android_importer == null or not android_importer.has_method("export_via_sharesheet"):
+	if not _android_plugin_can_call(android_importer, "export_via_sharesheet"):
 		if _transfer_status != null:
 			_transfer_status.text = "当前未启用完整导出插件，请改用「保存到手机目录」或「局域网扫码传档」。"
 		return
@@ -2947,7 +2959,7 @@ func _execute_android_local_export() -> void:
 		return
 	var default_name := _pending_android_export_name
 	var android_importer := _get_android_importer()
-	if android_importer != null and android_importer.has_method("export_to_local_storage"):
+	if _android_plugin_can_call(android_importer, "export_to_local_storage"):
 		_connect_android_export_signals(android_importer)
 		var temp_path := _prepare_android_export_temp_file(_export_format_id, default_name)
 		if temp_path.is_empty():

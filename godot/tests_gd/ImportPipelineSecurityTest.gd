@@ -7,7 +7,12 @@ const _ImportStagingQueue := preload("res://presentation/ImportStagingQueue.cs")
 const _LanSaveUploadServer := preload("res://presentation/LanSaveUploadServer.cs")
 const _IosFilePickerBridge := preload("res://presentation/IosFilePickerBridge.cs")
 const _PlayOverlays := preload("res://presentation_gd/PlayOverlays.gd")
+const _GameRoot := preload("res://presentation_gd/GameRoot.gd")
 const _QrCodeGenerator := preload("res://presentation_gd/QrCodeGenerator.gd")
+
+
+class MockIncompleteAndroidImporter:
+	extends Object
 
 
 class MockAndroidImporter:
@@ -1158,6 +1163,35 @@ func _test_track_b_lan_export_and_review_fixes(work_dir: String, failures: Array
 	overlays.queue_free()
 	mock_srv.free()
 	mock_ios.free()
+
+	# 4. Android JNISingleton / plugin guard helpers on PlayOverlays & GameRoot.
+	var incomplete_imp := MockIncompleteAndroidImporter.new()
+	if _PlayOverlays._is_jni_singleton(null) or _PlayOverlays._is_jni_singleton(incomplete_imp):
+		failures.append("PlayOverlays._is_jni_singleton must be false for null and plain Object")
+	if _GameRoot._is_jni_singleton(null) or _GameRoot._is_jni_singleton(incomplete_imp):
+		failures.append("GameRoot._is_jni_singleton must be false for null and plain Object")
+	if _PlayOverlays._android_plugin_can_call(null, "launch_smart_file_picker") \
+			or _PlayOverlays._android_plugin_can_call(incomplete_imp, "export_via_sharesheet") \
+			or _PlayOverlays._android_plugin_can_connect(null, "save_exported") \
+			or _PlayOverlays._android_plugin_can_connect(incomplete_imp, "save_exported"):
+		failures.append("PlayOverlays Android plugin guards must reject null and incomplete mock objects")
+	if _GameRoot._android_plugin_can_call(null, "poll_pending_batches") \
+			or _GameRoot._android_plugin_can_call(incomplete_imp, "ack_batch") \
+			or _GameRoot._android_plugin_can_connect(null, "import_batch_ready") \
+			or _GameRoot._android_plugin_can_connect(incomplete_imp, "import_batch_ready"):
+		failures.append("GameRoot Android plugin guards must reject null and incomplete mock objects")
+	for m_name: String in ["launch_smart_file_picker", "start_lan_ip_monitor", "stop_lan_ip_monitor", "get_lan_ipv4_list", "export_via_sharesheet", "export_to_local_storage"]:
+		if not _PlayOverlays._android_plugin_can_call(mock_android, m_name):
+			failures.append("PlayOverlays._android_plugin_can_call must allow complete mock method %s" % m_name)
+	for s_name: String in ["save_exported", "save_export_failed"]:
+		if not _PlayOverlays._android_plugin_can_connect(mock_android, s_name):
+			failures.append("PlayOverlays._android_plugin_can_connect must allow complete mock signal %s" % s_name)
+	for gm_name: String in ["poll_pending_batches", "ack_batch"]:
+		if not _GameRoot._android_plugin_can_call(mock_android, gm_name):
+			failures.append("GameRoot._android_plugin_can_call must allow complete mock method %s" % gm_name)
+	if not _GameRoot._android_plugin_can_connect(mock_android, "import_batch_ready"):
+		failures.append("GameRoot._android_plugin_can_connect must allow complete mock signal import_batch_ready")
+	incomplete_imp.free()
 	mock_android.free()
 
 

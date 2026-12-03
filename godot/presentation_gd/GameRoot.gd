@@ -2488,6 +2488,19 @@ func _get_android_importer() -> Object:
 	return null
 
 
+# Godot 4 JNISingleton reports false for Java @UsedByGodot methods and plugin signals in has_method/has_signal.
+static func _is_jni_singleton(obj: Object) -> bool:
+	return obj != null and (obj.get_class() == "JNISingleton" or obj.is_class("JNISingleton"))
+
+
+static func _android_plugin_can_call(obj: Object, method_name: String) -> bool:
+	return obj != null and (_is_jni_singleton(obj) or obj.has_method(method_name))
+
+
+static func _android_plugin_can_connect(obj: Object, signal_name: String) -> bool:
+	return obj != null and (_is_jni_singleton(obj) or obj.has_signal(signal_name))
+
+
 func _has_external_import_sources() -> bool:
 	return _ensure_ios_import_bridge() != null or _get_android_importer() != null
 
@@ -2496,8 +2509,11 @@ func _connect_android_importer_signal() -> void:
 	if _android_importer_signal_connected:
 		return
 	var imp := _get_android_importer()
-	if imp != null and imp.has_signal("import_batch_ready"):
-		imp.connect("import_batch_ready", Callable(self, "_on_android_import_batch_ready"))
+	if _android_plugin_can_connect(imp, "import_batch_ready"):
+		var cb := Callable(self, "_on_android_import_batch_ready")
+		if not imp.is_connected("import_batch_ready", cb):
+			if imp.connect("import_batch_ready", cb) != OK:
+				return
 		_android_importer_signal_connected = true
 
 
@@ -2534,7 +2550,7 @@ func poll_pending_import_batches() -> Array[Dictionary]:
 
 	_connect_android_importer_signal()
 	var android_imp := _get_android_importer()
-	if android_imp != null and android_imp.has_method("poll_pending_batches"):
+	if _android_plugin_can_call(android_imp, "poll_pending_batches"):
 		var android_json := str(android_imp.call("poll_pending_batches"))
 		if not android_json.is_empty() and android_json != "[]" and queue.has_method("IngestExternalBatchJson"):
 			queue.call("IngestExternalBatchJson", android_json)
@@ -2597,7 +2613,7 @@ func ack_import_batch(batch_id: String) -> bool:
 	if ios_bridge != null and ios_bridge.has_method("AckPendingBatch"):
 		ios_bridge.call("AckPendingBatch", clean_id)
 	var android_imp := _get_android_importer()
-	if android_imp != null and android_imp.has_method("ack_batch"):
+	if _android_plugin_can_call(android_imp, "ack_batch"):
 		android_imp.call("ack_batch", clean_id)
 	return ok
 
