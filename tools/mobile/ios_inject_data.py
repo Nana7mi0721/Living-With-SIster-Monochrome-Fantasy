@@ -304,21 +304,25 @@ def inject(
     lossless_tmp: Path | None = None
     effective_media_pak = media_pak_override
     try:
-        if use_lossless and not dry_run:
+        sysfile_dir = work_all_dir / "SystemFile"
+        has_sysfile_overlay = sysfile_dir.is_dir() and any(p.is_file() for p in sysfile_dir.rglob("*"))
+        if (use_lossless or (media_pak_override is None and has_sysfile_overlay)) and not dry_run:
             src_pak = (work_all_dir / "media.pak").resolve()
             if not src_pak.is_file() or src_pak.stat().st_size <= 0:
                 fail(f"missing or empty media.pak: {src_pak}")
-            lossless_tmp = Path(tempfile.mkdtemp(prefix="lwsmf-ios-lossless-"))
-            repacked_pak = lossless_tmp / "media-lossless.pak"
-            pack_args = ["--from-pak", str(src_pak), "--out", str(repacked_pak), "--lossless"]
-            sysfile_dir = work_all_dir / "SystemFile"
+            lossless_tmp = Path(tempfile.mkdtemp(prefix="lwsmf-ios-pak-"))
+            repacked_pak = lossless_tmp / ("media-lossless.pak" if use_lossless else "media-copy.pak")
+            pack_args = ["--from-pak", str(src_pak), "--out", str(repacked_pak)]
+            if use_lossless:
+                pack_args.append("--lossless")
             if sysfile_dir.is_dir():
                 overlay_dir = lossless_tmp / "overlay"
                 shutil.copytree(sysfile_dir, overlay_dir / "SystemFile")
                 pack_args.extend(["--extra-root", str(overlay_dir)])
             rc = pack_media.main(pack_args)
             if rc != 0 or not repacked_pak.is_file():
-                fail("failed to build true-lossless media.pak for iOS injection")
+                mode_label = "true-lossless" if use_lossless else "SystemFile-merged copy"
+                fail(f"failed to build {mode_label} media.pak for iOS injection")
             effective_media_pak = repacked_pak
 
         with zipfile.ZipFile(source, "r") as archive:

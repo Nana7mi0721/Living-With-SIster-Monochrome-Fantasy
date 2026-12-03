@@ -779,7 +779,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", type=Path, default=None, help="Output directory (default: work/out/ios_ci/<version> or work/out/templates)")
     parser.add_argument("--token", default="", help="Optional GitHub token (otherwise auto-detected)")
     parser.add_argument("--poll-interval", type=int, default=15, help="Polling interval in seconds")
-    parser.add_argument("--timeout", type=int, default=3600, help="Max wait seconds")
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help="Max wait seconds (default: 5400 for --trigger-templates, 3600 for --trigger)",
+    )
     args = parser.parse_args(argv)
 
     if not args.repo:
@@ -806,6 +811,7 @@ def main(argv: list[str] | None = None) -> int:
                     client, tpl_root, platform=args.template_platform, workflow=tpl_wf
                 )
             else:
+                tpl_timeout = args.timeout if args.timeout is not None else 5400
                 downloaded, run_id = trigger_and_download_custom_templates(
                     client,
                     args.ref,
@@ -813,7 +819,7 @@ def main(argv: list[str] | None = None) -> int:
                     platform=args.template_platform,
                     workflow=tpl_wf,
                     poll_interval=max(5, args.poll_interval),
-                    timeout_seconds=max(60, args.timeout),
+                    timeout_seconds=max(60, tpl_timeout),
                 )
             for plat, dest in sorted(downloaded.items()):
                 print(f"CUSTOM_TEMPLATE_CI_OK platform={plat} path={dest} run_id={run_id} bytes={dest.stat().st_size}")
@@ -823,6 +829,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.fetch_latest:
             ipa, run_id = fetch_latest_ios_ipa(client, args.version, out_dir, workflow=args.workflow)
         else:
+            ipa_timeout = args.timeout if args.timeout is not None else 3600
             ipa, run_id = trigger_and_download_ios_ipa(
                 client,
                 args.ref,
@@ -830,7 +837,7 @@ def main(argv: list[str] | None = None) -> int:
                 out_dir,
                 workflow=args.workflow,
                 poll_interval=max(5, args.poll_interval),
-                timeout_seconds=max(60, args.timeout),
+                timeout_seconds=max(60, ipa_timeout),
                 use_custom_template=not args.official_template,
             )
     except GitHubCIError as exc:

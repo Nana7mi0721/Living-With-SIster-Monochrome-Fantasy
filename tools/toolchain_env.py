@@ -158,7 +158,7 @@ def find_godot_bin(repo_root: Path = REPO_ROOT, local_env: dict[str, str] | None
 
 def godot_templates_dir() -> Path | None:
     """Return the Godot 4.7.2 export templates directory if installed."""
-    override = os.environ.get("GODOT_TEMPLATES_DIR", "").strip()
+    override = msys_to_native_path(os.environ.get("GODOT_TEMPLATES_DIR", "").strip())
     if override and Path(override).is_dir():
         return Path(override)
     system = platform.system()
@@ -184,6 +184,18 @@ def godot_templates_dir() -> Path | None:
     return None
 
 
+def dotnet_subprocess_env(dotnet_bin: str) -> dict[str, str]:
+    """Build subprocess environment pinned to the probed dotnet executable's own DOTNET_ROOT."""
+    env = os.environ.copy()
+    env.setdefault("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
+    env.setdefault("DOTNET_NOLOGO", "1")
+    dotnet_root = str(Path(dotnet_bin).resolve().parent)
+    env["DOTNET_ROOT"] = dotnet_root
+    path_val = env.get("PATH", "")
+    env["PATH"] = dotnet_root + (os.pathsep + path_val if path_val else "")
+    return env
+
+
 def dotnet_sdk_versions(
     dotnet_bin: str | None,
     *,
@@ -192,11 +204,7 @@ def dotnet_sdk_versions(
     """Query installed .NET SDK version strings for a dotnet binary."""
     if not dotnet_bin:
         return [], "dotnet not found"
-    env = os.environ.copy()
-    env.setdefault("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
-    env.setdefault("DOTNET_NOLOGO", "1")
-    if "DOTNET_ROOT" not in env:
-        env["DOTNET_ROOT"] = str(Path(dotnet_bin).resolve().parent)
+    env = dotnet_subprocess_env(dotnet_bin)
     try:
         proc = runner(
             [dotnet_bin, "--list-sdks"],

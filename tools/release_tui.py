@@ -661,6 +661,8 @@ def build_platform_plan(
             args.append("--official-template")
         if cfg.allow_placeholder_icons:
             args.append("--allow-placeholder")
+        elif cfg.android_mode != "release" and "icon_mobile.jpg" in env_info.get("publish_missing", []):
+            warnings.append("缺失 work/all/_publish/icon_mobile.jpg，Android Debug 构建将回退使用项目默认图标")
         if cfg.android_gradle_build:
             args.append("--gradle-build")
             _inject_system_proxy_env(extra_env)
@@ -701,6 +703,12 @@ def build_platform_plan(
     raise ValueError(f"unsupported target: {target}")
 
 
+def _strict_publish_files_for_target(target: str, cfg: ReleaseConfig) -> tuple[str, ...]:
+    if target == "android" and cfg.android_mode != "release":
+        return ()
+    return toolchain_env.PLATFORM_PUBLISH_FILES.get(target, PUBLISH_FILES)
+
+
 def validate_target_readiness(
     target: str,
     cfg: ReleaseConfig,
@@ -715,7 +723,7 @@ def validate_target_readiness(
     if not cfg.media_pak and (not env_info["media_pak"]["exists"] or env_info["media_pak"]["error"]):
         blockers.append("work/all/media.pak 缺失或损坏（可在菜单 [6] 一键按活体清单无损重建）")
 
-    req_pub = toolchain_env.PLATFORM_PUBLISH_FILES.get(target, PUBLISH_FILES)
+    req_pub = _strict_publish_files_for_target(target, cfg)
     pub_missing = [name for name in env_info.get("publish_missing", []) if name in req_pub]
 
     if target in ("windows", "android"):
@@ -1443,8 +1451,15 @@ def execute_targets(
     if "ios" in targets and not run_cfg.ios_engine_ipa and env_info["ios_engine_ipas"]:
         run_cfg.ios_engine_ipa = str(env_info["ios_engine_ipas"][0])
 
-    # Unified 3-platform missing _publish confirmation across windows, android, and ios.
-    required_pub = toolchain_env.required_publish_files_for_targets(targets)
+    # Unified missing _publish confirmation across strict release targets.
+    seen_pub: set[str] = set()
+    required_pub_list: list[str] = []
+    for t in targets:
+        for name in _strict_publish_files_for_target(t, run_cfg):
+            if name not in seen_pub:
+                seen_pub.add(name)
+                required_pub_list.append(name)
+    required_pub = tuple(required_pub_list)
     missing_pub = [name for name in env_info["publish_missing"] if name in required_pub]
     if "ios" in targets and not env_info.get("ios_icon_path") and "icon_mobile.jpg" not in missing_pub:
         missing_pub.append("icon_mobile.jpg")
@@ -1603,10 +1618,33 @@ def verify_android_apk_icons(apk_path: Path) -> tuple[list[str], dict[str, Any]]
             meta["libgodot_bytes"] = zf.getinfo("lib/arm64-v8a/libgodot_android.so").file_size
         meta["brotli_json"] = any(n.endswith(".json.br.blob") for n in names)
 
-        fg_name = "res/mipmap-xxxhdpi-v4/icon_foreground.webp"
-        bg_name = "res/mipmap-xxxhdpi-v4/icon_background.webp"
-        if fg_name not in names or bg_name not in names:
-            issues.append(f"missing xxxhdpi adaptive icon resources in APK ({fg_name} / {bg_name})")
+        fg_name = next(
+            (
+                cand
+                for cand in (
+                    "res/mipmap-xxxhdpi-v4/icon_foreground.webp",
+                    "res/mipmap-xxxhdpi-v4/icon_foreground.png",
+                )
+                if cand in names
+            ),
+            None,
+        )
+        bg_name = next(
+            (
+                cand
+                for cand in (
+                    "res/mipmap-xxxhdpi-v4/icon_background.webp",
+                    "res/mipmap-xxxhdpi-v4/icon_background.png",
+                )
+                if cand in names
+            ),
+            None,
+        )
+        if fg_name is None or bg_name is None:
+            issues.append(
+                "missing xxxhdpi adaptive icon resources in APK "
+                "(res/mipmap-xxxhdpi-v4/icon_foreground(.webp/.png) / icon_background(.webp/.png))"
+            )
             return issues, meta
 
         try:
@@ -1619,7 +1657,7 @@ def verify_android_apk_icons(apk_path: Path) -> tuple[list[str], dict[str, Any]]
             bbox = fg.convert("RGBA").getchannel("A").getbbox()
             meta["fg_bbox"] = bbox
             if bbox is None:
-                issues.append("Android icon_foreground.webp is fully transparent")
+                issues.append(f"Android {Path(fg_name).name} is fully transparent")
             elif bbox[0] > 72 or bbox[1] > 72 or bbox[2] < 360 or bbox[3] < 360:
                 issues.append(f"Android icon_foreground opaque bbox {bbox} does not cover safe visible zone")
 

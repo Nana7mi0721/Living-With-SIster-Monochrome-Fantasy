@@ -558,6 +558,129 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             self.assertTrue(reloaded.win_installer)
             self.assertTrue(reloaded.use_custom_templates)
 
+    def test_android_debug_vs_release_icon_policy_and_apk_png_support(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            and_tpl = root / "android_release.apk"
+            and_tpl.write_bytes(b"stub")
+            fake_env = {
+                "bash": "bash",
+                "godot": "/fake/godot",
+                "templates_dir": root,
+                "dotnet_win": "/fake/dotnet8",
+                "dotnet_win_vers": ["8.0.428"],
+                "dotnet_android": "/fake/dotnet9",
+                "dotnet_android_vers": ["9.0.321"],
+                "java": "/fake/java",
+                "keytool": "/fake/keytool",
+                "android_sdk": "/fake/sdk",
+                "debug_keystore": True,
+                "iscc": None,
+                "chinese_isl": None,
+                "custom_templates": {"windows": None, "android": and_tpl, "ios": None},
+                "publish_dir": root / "_publish",
+                "publish_present": [],
+                "publish_missing": list(release_tui.PUBLISH_FILES),
+                "ios_icon_path": None,
+                "media_pak": {"exists": True, "bytes": 100, "entries": 1, "has_mapchip": False, "error": ""},
+                "game_data_ok": True,
+                "projects_ok": True,
+                "font_path": None,
+                "hd_ready": False,
+                "loose_media_ready": True,
+                "pillow_ok": True,
+                "ios_engine_ipas": [],
+                "github_repo": "org/repo",
+                "github_branch": "master",
+                "github_token_sources": [],
+            }
+
+            debug_cfg = release_tui.ReleaseConfig(version="0.1.0", android_mode="debug", allow_placeholder_icons=False)
+            self.assertEqual(release_tui.validate_target_readiness("android", debug_cfg, fake_env), [])
+            _, _, debug_warns = release_tui.build_platform_plan("android", debug_cfg, fake_env, root)
+            self.assertTrue(any("icon_mobile.jpg" in w for w in debug_warns))
+
+            ui = release_tui.UI()
+            with (
+                mock.patch.object(release_tui, "collect_environment", return_value=fake_env),
+                mock.patch.object(release_tui, "run_streaming_command", return_value=(0, 0.1)) as run_mock,
+                mock.patch.object(ui, "print"),
+            ):
+                rc_dbg = release_tui.execute_targets(["android"], debug_cfg, root, ui, auto_yes=True)
+            self.assertEqual(rc_dbg, 0)
+            self.assertEqual(run_mock.call_count, 1)
+
+            ks = root / "rel.keystore"
+            ks.write_bytes(b"ks")
+            rel_cfg = release_tui.ReleaseConfig(
+                version="0.1.0",
+                android_mode="release",
+                android_keystore=str(ks),
+                android_ks_pass="pw",
+                allow_placeholder_icons=False,
+            )
+            rel_blockers = release_tui.validate_target_readiness("android", rel_cfg, fake_env)
+            self.assertTrue(any("icon_mobile.jpg" in b for b in rel_blockers))
+
+            # verify_android_apk_icons accepts both .png and .webp adaptive icons.
+            for ext in ("png", "webp"):
+                apk = root / f"test_{ext}.apk"
+                fg_buf = io.BytesIO()
+                bg_buf = io.BytesIO()
+                Image.new("RGBA", (432, 432), (20, 40, 80, 255)).save(fg_buf, format=ext.upper())
+                Image.new("RGB", (432, 432), (255, 255, 255)).save(bg_buf, format=ext.upper())
+                with zipfile.ZipFile(apk, "w") as zf:
+                    zf.writestr(f"res/mipmap-xxxhdpi-v4/icon_foreground.{ext}", fg_buf.getvalue())
+                    zf.writestr(f"res/mipmap-xxxhdpi-v4/icon_background.{ext}", bg_buf.getvalue())
+                issues, meta = release_tui.verify_android_apk_icons(apk)
+                self.assertEqual(issues, [], msg=(ext, issues))
+                self.assertEqual(meta["bg_hex"], "#FFFFFF")
+
+    def test_godot_runner_fatal_patterns_and_toolchain_delegation(self) -> None:
+        import run_godot_headless
+        import run_godot_test
+
+        for fatal_line in (
+            "ERROR: Cannot export project",
+            "Cannot export template mismatch",
+            "ERROR: Project export for preset \"Android\" failed.",
+            "ERROR: 导出: 资源打包失败",
+            "BUILD FAILED in 3s",
+        ):
+            self.assertTrue(
+                any(pat.search(fatal_line) for pat in run_godot_headless.EXPORT_FATAL_PATTERNS),
+                msg=fatal_line,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_dn_dir = root / "dotnet9"
+            fake_dn_dir.mkdir()
+            fake_dn = fake_dn_dir / ("dotnet.exe" if os.name == "nt" else "dotnet")
+            fake_dn.write_bytes(b"stub")
+            fake_godot = root / "Godot_console.exe"
+            fake_godot.write_bytes(b"stub")
+            (root / "tools").mkdir()
+            (root / "tools/local.env.sh").write_text(
+                f'export GODOT="{toolchain_env.to_bash_path(fake_godot)}"\n'
+                f'export DOTNET="{toolchain_env.to_bash_path(fake_dn)}"\n',
+                encoding="utf-8",
+            )
+            parsed = run_godot_test._read_local_env(root)
+            self.assertEqual(Path(parsed["GODOT"]).resolve(), fake_godot.resolve())
+
+            with mock.patch.dict(
+                os.environ,
+                {"DOTNET_ROOT": str(root / "stale_dotnet8"), "DOTNET": "", "DOTNET_BIN": "", "GODOT": "", "GODOT_BIN": ""},
+                clear=False,
+            ):
+                resolved_godot = run_godot_test._find_godot(root, None)
+                self.assertEqual(Path(resolved_godot).resolve(), fake_godot.resolve())
+                child_env = run_godot_test._child_env(root)
+                self.assertEqual(Path(child_env["DOTNET_ROOT"]).resolve(), fake_dn_dir.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

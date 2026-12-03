@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Optional developer helper for tools/ and Rust toolchain setup.
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 export LWSMF_ROOT="$ROOT"
 T="$ROOT/tools"
 export PATH="$T/bin:$T/cmake/bin:$T/ffmpeg/bin:${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"

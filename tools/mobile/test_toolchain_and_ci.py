@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Unit tests for repository privacy audit, toolchain env probing, and CI checks."""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+MOBILE_DIR = Path(__file__).resolve().parent
+TOOLS_DIR = MOBILE_DIR.parent
+REPO_ROOT = TOOLS_DIR.parent
+for _p in (str(MOBILE_DIR), str(TOOLS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import env_check  # noqa: E402
+import github_ios_ci  # noqa: E402
+import release_audit  # noqa: E402
+import toolchain_env  # noqa: E402
+
+
+class ToolchainAndCiTest(unittest.TestCase):
+    def test_release_audit_generic_pii_local_patterns_and_platform_scan(self) -> None:
+        # Repository self-scan must pass (including release_audit.py and godot/platform/*).
+        self.assertEqual(release_audit.repo_scan(REPO_ROOT), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tools").mkdir(parents=True)
+            (root / "godot/platform/ios").mkdir(parents=True)
+
+            # Safe content: runner home, technical emails, @2x/@3x asset filenames.
+            (root / "tools/clean.py").write_text(
+                'CI_HOME = "/home/runner/work"\n'
+                'MAC_CI = "/Users/runner/work"\n'
+                'PLACEHOLDER = "maintainer@example.com"\n'
+                'GH_NOREPLY = "123+bot@users.noreply.github.com"\n'
+                'ICON = "AppIcon60x60@3x.png"\n',
+                encoding="utf-8",
+            )
+            (root / "godot/platform/ios/Bridge.mm").write_text(
+                '// Safe iOS bridge source\nstatic const char *kTag = "LWSMF";\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(release_audit.repo_scan(root), [])
+
+            # Generic Windows/POSIX user home paths & personal email must trigger detections.
+            win_home = "C:" + "/Users/" + "alice/proj"
+            linux_home = "/home/" + "alice/work/"
+            (root / "tools/win_leak.py").write_text(f'P = "{win_home}"\n', encoding="utf-8")
+            (root / "tools/linux_leak.sh").write_text(f'DIR="{linux_home}"\n', encoding="utf-8")
+            sample_email = "developer" + "@" + "personal-domain.test"
+            (root / "godot/platform/ios/Leak.mm").write_text(
+                f"// contact: {sample_email}\n",
+                encoding="utf-8",
+            )
+
+            # Optional local_privacy_patterns.txt adds custom ignored patterns cleanly.
+            (root / "tools/local_privacy_patterns.txt").write_text(
+                "# comment line\n\nSECRET_WORKSTATION_TOKEN\n",
+                encoding="utf-8",
+            )
+            (root / "tools/local_hit.py").write_text('HOST = "SECRET_WORKSTATION_TOKEN"\n', encoding="utf-8")
+
+            leaks = release_audit.repo_scan(root)
+            self.assertTrue(any("tools/win_leak.py" in e for e in leaks), leaks)
+            self.assertTrue(any("tools/linux_leak.sh" in e for e in leaks), leaks)
+            self.assertTrue(any("godot/platform/ios/Leak.mm" in e for e in leaks), leaks)
+            self.assertTrue(any("tools/local_hit.py" in e for e in leaks), leaks)
+            self.assertFalse(any("tools/clean.py" in e for e in leaks), leaks)
+
+    def test_github_ios_ci_timeout_defaults_by_mode(self) -> None:
+        fake_client = mock.Mock()
+        fake_client.repo = "owner/repo"
+        out_root = Path(tempfile.gettempdir()) / "lwsmf_ci_timeout_test"
+
+        with (
+            mock.patch.object(github_ios_ci, "detect_git_repo_and_branch", return_value=("owner/repo", "master")),
+            mock.patch.object(github_ios_ci, "select_working_client", return_value=(fake_client, "env")),
+            mock.patch.object(github_ios_ci, "trigger_and_download_custom_templates", return_value=({}, 101)) as tpl_mock,
+            mock.patch.object(github_ios_ci, "trigger_and_download_ios_ipa") as ipa_mock,
+        ):
+            rc = github_ios_ci.main(["--trigger-templates", "--out-dir", str(out_root)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(tpl_mock.call_args.kwargs["timeout_seconds"], 5400)
+
+            rc_override = github_ios_ci.main(["--trigger-templates", "--timeout", "1800", "--out-dir", str(out_root)])
+            self.assertEqual(rc_override, 0)
+            self.assertEqual(tpl_mock.call_args.kwargs["timeout_seconds"], 1800)
+
+            fake_ipa = out_root / "fake.ipa"
+            out_root.mkdir(parents=True, exist_ok=True)
+            fake_ipa.write_bytes(b"ipa")
+            try:
+                ipa_mock.return_value = (fake_ipa, 202)
+                rc_ipa = github_ios_ci.main(["--trigger", "--out-dir", str(out_root)])
+                self.assertEqual(rc_ipa, 0)
+                self.assertEqual(ipa_mock.call_args.kwargs["timeout_seconds"], 3600)
+            finally:
+                if fake_ipa.exists():
+                    fake_ipa.unlink()
+
+    def test_dotnet_subprocess_env_overrides_stale_dotnet_root_and_normalizes_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dn8_dir = root / "dotnet8"
+            dn9_dir = root / "dotnet9"
+            dn8_dir.mkdir()
+            dn9_dir.mkdir()
+            dn9_bin = dn9_dir / ("dotnet.exe" if os.name == "nt" else "dotnet")
+            dn9_bin.write_bytes(b"stub")
+
+            captured_env: dict[str, str] = {}
+
+            def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                captured_env.update(kwargs["env"])  # type: ignore[arg-type]
+                return subprocess.CompletedProcess(cmd, 0, stdout="9.0.300 [sdk]\n", stderr="")
+
+            with mock.patch.dict(os.environ, {"DOTNET_ROOT": str(dn8_dir)}, clear=False):
+                versions, err = toolchain_env.dotnet_sdk_versions(str(dn9_bin), runner=fake_run)
+                self.assertEqual(err, "")
+                self.assertEqual(versions, ["9.0.300"])
+                self.assertEqual(Path(captured_env["DOTNET_ROOT"]).resolve(), dn9_dir.resolve())
+
+                with mock.patch.object(env_check.subprocess, "run", return_value=subprocess.CompletedProcess(["dotnet"], 0, stdout="android 9.0\n", stderr="")) as wl_run:
+                    workloads, werr = env_check.dotnet_workloads(str(dn9_bin))
+                    self.assertEqual(werr, "")
+                    self.assertIn("android", workloads)
+                    self.assertEqual(
+                        Path(wl_run.call_args.kwargs["env"]["DOTNET_ROOT"]).resolve(),
+                        dn9_dir.resolve(),
+                    )
+
+            sdk_dir = root / "AndroidSdk"
+            (sdk_dir / "platform-tools").mkdir(parents=True)
+            (sdk_dir / "build-tools/36.1.0").mkdir(parents=True)
+            (sdk_dir / "platforms/android-36").mkdir(parents=True)
+            jdk_bin = root / "jdk17/bin"
+            jdk_bin.mkdir(parents=True)
+            java_exe = jdk_bin / ("java.exe" if os.name == "nt" else "java")
+            keytool_exe = jdk_bin / ("keytool.exe" if os.name == "nt" else "keytool")
+            java_exe.write_bytes(b"stub")
+            keytool_exe.write_bytes(b"stub")
+
+            sdk_env_val = toolchain_env.to_bash_path(sdk_dir) if os.name == "nt" else str(sdk_dir)
+            jdk_env_val = toolchain_env.to_bash_path(root / "jdk17") if os.name == "nt" else str(root / "jdk17")
+            with mock.patch.dict(
+                os.environ,
+                {"ANDROID_HOME": sdk_env_val, "ANDROID_SDK_ROOT": "", "JAVA_HOME": jdk_env_val},
+                clear=False,
+            ):
+                self.assertEqual(Path(env_check.find_android_sdk() or "").resolve(), sdk_dir.resolve())
+                self.assertEqual(Path(env_check.find_jdk_tool("java") or "").resolve(), java_exe.resolve())
+
+    def test_env_check_android_prefers_dotnet9_and_reports_plugin_sdk(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "godot").mkdir(parents=True)
+            (root / "godot/export_presets.cfg").write_text(
+                '[preset.0]\nname="Windows Desktop"\nexclude_filter="mobile_data/*"\n\n'
+                '[preset.1]\nname="Android"\nplatform="Android"\n\n'
+                '[preset.1.options]\narchitectures/arm64-v8a=true\n',
+                encoding="utf-8",
+            )
+            tpl_dir = root / "4.7.2.stable.mono"
+            tpl_dir.mkdir()
+            for fname in env_check.REQUIRED_MONO_TEMPLATES["android"]:
+                (tpl_dir / fname).write_bytes(b"tpl")
+
+            sdk_dir = root / "sdk"
+            (sdk_dir / "platform-tools").mkdir(parents=True)
+            (sdk_dir / "build-tools/36.1.0").mkdir(parents=True)
+
+            with (
+                mock.patch.object(env_check, "find_godot_bin", return_value="/fake/godot"),
+                mock.patch.object(env_check, "godot_templates_dir", return_value=tpl_dir),
+                mock.patch.object(env_check, "find_dotnet_bin", return_value="/fake/dotnet8/dotnet"),
+                mock.patch.object(env_check.toolchain_env, "find_dotnet_by_major", return_value=("/fake/dotnet9/dotnet", ["9.0.321"])),
+                mock.patch.object(env_check, "dotnet_sdk_versions", return_value=(["9.0.321"], "")),
+                mock.patch.object(env_check, "dotnet_workloads", return_value=({"android"}, "")),
+                mock.patch.object(env_check, "find_jdk_tool", return_value="/fake/jdk/bin/java"),
+                mock.patch.object(env_check, "find_android_sdk", return_value=str(sdk_dir)),
+            ):
+                rows_warn, blockers_warn = env_check.check_environment(root, target="android")
+                self.assertEqual(blockers_warn, 0)
+                status_map = {label: (status, detail) for status, label, detail in rows_warn}
+                self.assertEqual(status_map["dotnet"][1], "/fake/dotnet9/dotnet")
+                self.assertEqual(status_map["dotnet_sdk:android"][0], "OK")
+                self.assertEqual(status_map["android_sdk:plugin"][0], "WARN")
+
+                (sdk_dir / "platforms/android-36").mkdir(parents=True)
+                rows_ok, blockers_ok = env_check.check_environment(root, target="android")
+                self.assertEqual(blockers_ok, 0)
+                ok_map = {label: (status, detail) for status, label, detail in rows_ok}
+                self.assertEqual(ok_map["android_sdk:plugin"][0], "OK")
+
+    def test_ci_workflow_and_converter_unittest_discovery(self) -> None:
+        oracle_test = (REPO_ROOT / "converter/tests/test_oracle_trace.py").read_text(encoding="utf-8")
+        self.assertNotIn("import pytest", oracle_test)
+        self.assertIn("unittest.TestCase", oracle_test)
+
+        ci_yml = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn('discover -s tools/mobile -p "test_*.py"', ci_yml)
+        self.assertIn('discover -s tools -p "test_*.py"', ci_yml)
+        self.assertIn('discover -s converter/tests -p "test_*.py"', ci_yml)
+
+
+if __name__ == "__main__":
+    unittest.main()

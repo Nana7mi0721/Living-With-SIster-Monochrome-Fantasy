@@ -102,23 +102,36 @@ def _apply_assignments(target: Path, preset: str, items: list[str], *, raw: bool
         patch_option(target, preset, key.strip(), val.strip(), raw=raw)
 
 
+def _apply_env_assignments(target: Path, preset: str, items: list[str]) -> None:
+    for item in items:
+        if "=" not in item:
+            fail(f"expected KEY=ENV_VAR, got: {item}")
+        key, env_var = item.split("=", 1)
+        env_name = env_var.strip()
+        if not env_name or env_name not in os.environ:
+            fail(f"environment variable not set for --set-from-env {key.strip()}: {env_name}")
+        patch_option(target, preset, key.strip(), os.environ[env_name], raw=False)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--preset-file", required=True, type=Path)
     parser.add_argument("--preset", required=True)
     parser.add_argument("--set", dest="assignments", action="append", default=[], metavar="KEY=VALUE")
     parser.add_argument("--set-raw", dest="raw_assignments", action="append", default=[], metavar="KEY=VALUE")
+    parser.add_argument("--set-from-env", dest="env_assignments", action="append", default=[], metavar="KEY=ENV_VAR")
     parser.add_argument("--unset", dest="unsets", action="append", default=[], metavar="KEY")
     args = parser.parse_args(argv)
 
-    if not args.assignments and not args.raw_assignments and not args.unsets:
-        fail("at least one --set, --set-raw, or --unset operation is required")
+    if not args.assignments and not args.raw_assignments and not args.env_assignments and not args.unsets:
+        fail("at least one --set, --set-raw, --set-from-env, or --unset operation is required")
 
     target = args.preset_file.resolve()
     for key in args.unsets:
         unset_option(target, args.preset, key)
     _apply_assignments(target, args.preset, args.assignments, raw=False)
     _apply_assignments(target, args.preset, args.raw_assignments, raw=True)
+    _apply_env_assignments(target, args.preset, args.env_assignments)
     return 0
 
 

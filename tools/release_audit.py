@@ -52,13 +52,30 @@ FORBIDDEN_STAGE_DIRS = [
 ]
 
 PRIVACY_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("hardcoded E:/Study path", re.compile(r"E:[/\\]Study[/\\]", re.I)),
-    ("hardcoded /e/Study path", re.compile(r"/e/Study/", re.I)),
-    ("hardcoded SteamLibrary path", re.compile(r"[A-Z]:[/\\]SteamLibrary[/\\]", re.I)),
-    ("hardcoded user home path", re.compile(r"(?:C:[/\\]Users[/\\]|/c/Users/)REISEN\b", re.I)),
-    ("local username REISEN", re.compile(r"\bREISEN\b")),
-    ("old repo name imoto life", re.compile(r"imoto[ _-]life", re.I)),
-    ("personal email", re.compile(r"linxin070410@gmail\.com", re.I)),
+    ("hardcoded SteamLibrary path", re.compile(r"[A-Za-z]:[/\\]SteamLibrary[/\\]", re.I)),
+    (
+        "hardcoded Windows user home path",
+        re.compile(
+            r"(?<![A-Za-z0-9_])(?:[A-Za-z]:[/\\]|/[a-zA-Z]/)Users[/\\]"
+            r"(?!(?:Public|Default|Default User|All Users|runner)\b)[A-Za-z0-9._-]+",
+            re.I,
+        ),
+    ),
+    (
+        "hardcoded POSIX user home path",
+        re.compile(r"(?:^|[\s\"'=(])/(?:Users|home)/(?!(?:runner|Shared)\b)[A-Za-z0-9._-]+/"),
+    ),
+    ("legacy repo identifier", re.compile(r"im[o]to[ _-]life", re.I)),
+    (
+        "personal email",
+        re.compile(
+            r"\b[A-Za-z0-9._%+-]+@"
+            r"(?!example\.(?:com|org|net)\b|users\.noreply\.github\.com\b|github\.com\b|localhost\b)"
+            r"(?:[A-Za-z0-9-]+\.)+"
+            r"(?!png\b|jpg\b|jpeg\b|webp\b|gif\b|svg\b|tres\b|tscn\b)[A-Za-z]{2,}\b",
+            re.I,
+        ),
+    ),
 ]
 
 PROBE_EXTENSIONS = ("", ".png", ".jpg", ".bmp", ".jpeg", ".webp", ".ogg", ".mp3", ".wav")
@@ -79,14 +96,46 @@ def _logical_asset_path(item: dict) -> str:
     return str(value).replace("\\", "/").lstrip("/")
 
 
-def _scan_text_privacy(path: Path, rel_label: str, errors: list[str]) -> None:
+def _load_local_privacy_patterns(
+    repo_root: Path,
+    errors: list[str] | None = None,
+) -> list[tuple[str, re.Pattern[str]]]:
+    patterns_path = repo_root / "tools/local_privacy_patterns.txt"
+    if not patterns_path.is_file():
+        return []
+    loaded: list[tuple[str, re.Pattern[str]]] = []
+    try:
+        lines = patterns_path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        if errors is not None:
+            errors.append(f"unreadable local privacy patterns file {patterns_path.name}: {exc}")
+        return []
+    for lineno, raw_line in enumerate(lines, 1):
+        expr = raw_line.strip()
+        if not expr or expr.startswith("#"):
+            continue
+        try:
+            loaded.append((f"local pattern #{lineno}", re.compile(expr, re.I)))
+        except re.error as exc:
+            if errors is not None:
+                errors.append(f"invalid regex in tools/local_privacy_patterns.txt:{lineno}: {exc}")
+    return loaded
+
+
+def _scan_text_privacy(
+    path: Path,
+    rel_label: str,
+    errors: list[str],
+    extra_patterns: list[tuple[str, re.Pattern[str]]] | None = None,
+) -> None:
     try:
         text = path.read_text(encoding="utf-8", errors="ignore")
     except OSError as exc:
         errors.append(f"unreadable text file {rel_label}: {exc}")
         return
+    patterns = PRIVACY_PATTERNS if not extra_patterns else [*PRIVACY_PATTERNS, *extra_patterns]
     for lineno, line in enumerate(text.splitlines(), 1):
-        for label, pat in PRIVACY_PATTERNS:
+        for label, pat in patterns:
             if pat.search(line):
                 errors.append(f"privacy/path leak ({label}) at {rel_label}:{lineno}")
 
@@ -181,17 +230,18 @@ def audit(
                 continue
         stats["assets"] += 1
 
+    local_patterns = _load_local_privacy_patterns(Path(__file__).resolve().parent.parent, errors)
     readme = dist / "README.txt"
     if readme.is_file():
-        _scan_text_privacy(readme, "README.txt", errors)
+        _scan_text_privacy(readme, "README.txt", errors, local_patterns)
     hotkeys = dist / "按键说明.txt"
     if hotkeys.is_file():
-        _scan_text_privacy(hotkeys, "按键说明.txt", errors)
+        _scan_text_privacy(hotkeys, "按键说明.txt", errors, local_patterns)
     conv_dir = dist / "converter"
     if conv_dir.is_dir():
         for p in conv_dir.rglob("*"):
             if p.is_file() and p.suffix.lower() in (".py", ".bat", ".md", ".txt"):
-                _scan_text_privacy(p, p.relative_to(dist).as_posix(), errors)
+                _scan_text_privacy(p, p.relative_to(dist).as_posix(), errors, local_patterns)
 
     for path in dist.rglob("*"):
         if path.is_file():
@@ -305,6 +355,7 @@ def repo_scan(repo_root: Path) -> list[str]:
         "docs/release/",
         "godot/addons/",
         "godot/core_cs/",
+        "godot/platform/",
         "godot/presentation/",
         "godot/presentation_gd/",
         "godot/scenes/",
@@ -318,15 +369,15 @@ def repo_scan(repo_root: Path) -> list[str]:
         "tools/",
     )
     skip_exact = {
-        "tools/release_audit.py",
         "docs/godot/PRE_RELEASE_ORCHESTRATOR_AUDIT.md",
         "docs/godot/audit/GEMINI_AUDIT_AND_PLAN_2026-11-14.md",
     }
     text_exts = {
         ".cs", ".gd", ".py", ".sh", ".ps1", ".cfg", ".godot", ".csproj",
         ".yml", ".yaml", ".md", ".txt", ".bat", ".tscn", ".rs", ".toml", ".json",
-        ".kt", ".kts", ".xml", ".properties", ".pro",
+        ".kt", ".kts", ".xml", ".properties", ".pro", ".mm", ".m", ".h",
     }
+    extra_patterns = _load_local_privacy_patterns(repo_root, errors)
     for rel in candidates:
         if not rel or rel in skip_exact:
             continue
@@ -335,7 +386,7 @@ def repo_scan(repo_root: Path) -> list[str]:
         p = repo_root / rel
         if not p.is_file() or p.suffix.lower() not in text_exts:
             continue
-        _scan_text_privacy(p, rel, errors)
+        _scan_text_privacy(p, rel, errors, extra_patterns)
     return errors
 
 

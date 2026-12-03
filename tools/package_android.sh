@@ -6,6 +6,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# shellcheck source=tools/lib_release_common.sh
+source "$ROOT/tools/lib_release_common.sh"
+
 VERSION="0.1.0"
 APP_LABEL="妹相随"
 SLIM=false
@@ -30,39 +33,6 @@ if [ "${LWSMF_ANDROID_GRADLE_BUILD:-0}" = "1" ]; then
 fi
 BUILD_PLUGIN_ONLY=false
 SKIP_PLUGIN_BUILD=false
-
-to_posix_path() {
-  local input="$1"
-  if [ -z "$input" ]; then
-    return 0
-  fi
-  if command -v cygpath >/dev/null 2>&1; then
-    cygpath -u "$input"
-  elif [[ "$input" =~ ^([A-Za-z]):[/\\](.*)$ ]]; then
-    local drive="${BASH_REMATCH[1],,}"
-    local rest="${BASH_REMATCH[2]//\\//}"
-    printf '/%s/%s' "$drive" "$rest"
-  else
-    printf '%s' "${input//\\//}"
-  fi
-}
-
-to_win_path() {
-  local input="$1"
-  if [ -z "$input" ]; then
-    return 0
-  fi
-  if [[ "$input" != /* && ! "$input" =~ ^[A-Za-z]:[/\\] ]]; then
-    input="$ROOT/$input"
-  fi
-  if command -v cygpath >/dev/null 2>&1; then
-    cygpath -m "$input"
-  elif [[ "$input" =~ ^/([a-zA-Z])/(.*)$ ]]; then
-    printf '%s:/%s' "${BASH_REMATCH[1]^^}" "${BASH_REMATCH[2]}"
-  else
-    printf '%s' "$input"
-  fi
-}
 
 PYTHON_BIN="${PYTHON_BIN:-${PYTHON:-$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)}}"
 
@@ -282,8 +252,10 @@ PLUGIN_BOOTSTRAP_DIR="$ROOT/work/out/android/plugin_gradle_bootstrap"
 CUSTOM_ANDROID_SRC_ZIP="$ROOT/work/out/android/custom_android_source.$$.zip"
 ANDROID_BUILD_DIR="$ROOT/godot/android"
 ANDROID_BUILD_CREATED=false
+ANDROID_BUILD_BAK="$ROOT/work/out/android/android_dir.bak.$$"
 SLIM_PAK="$ROOT/work/out/android/media-slim.pak"
 LOSSLESS_PAK="$ROOT/work/out/android/media-lossless.pak"
+COPY_PAK="$ROOT/work/out/android/media-copy.pak"
 MEDIA_OVERLAY="$ROOT/work/out/android/media_overlay.$$"
 ICON_OUT="$ROOT/work/out/release_icons.android.$$"
 ICON_STAGE="$ROOT/godot/assets/boot/generated"
@@ -305,16 +277,17 @@ cleanup() {
     cp -f "$PROJECT_BAK" "$PROJECT_FILE"
     rm -f "$PROJECT_BAK"
   fi
-  if [ "$ANDROID_BUILD_CREATED" = true ]; then
+  if [ -d "$ANDROID_BUILD_BAK" ]; then
+    rm -rf "$ANDROID_BUILD_DIR"
+    mv "$ANDROID_BUILD_BAK" "$ANDROID_BUILD_DIR"
+  elif [ "$ANDROID_BUILD_CREATED" = true ]; then
     rm -rf "$ANDROID_BUILD_DIR"
   fi
   if [ "$ICON_STAGE_CREATED" = true ]; then
     rm -rf "$ICON_STAGE"
   fi
-  rm -rf "$ICON_OUT" "$MEDIA_OVERLAY" "$CUSTOM_ANDROID_SRC_ZIP"
-  if [ "$SLN_CREATED" = true ]; then
-    rm -f "$SLN" "$ROOT/godot/Lwsmf.slnx"
-  fi
+  rm -rf "$ICON_OUT" "$MEDIA_OVERLAY" "$CUSTOM_ANDROID_SRC_ZIP" "$COPY_PAK"
+  cleanup_temp_solution
 }
 trap cleanup EXIT INT TERM
 
@@ -681,7 +654,7 @@ if [ -e "$APK_OUT" ]; then
 fi
 
 PAK_ARG=()
-if [ "$LOSSLESS" = true ] || [ "$SLIM" = true ]; then
+if [ "$LOSSLESS" = true ] || [ "$SLIM" = true ] || { [ -z "$MEDIA_PAK_OPT" ] && [ -d "$ROOT/work/all/SystemFile" ]; }; then
   mkdir -p "$MEDIA_OVERLAY/SystemFile"
   if [ -d "$ROOT/work/all/SystemFile" ]; then
     cp -a "$ROOT/work/all/SystemFile/." "$MEDIA_OVERLAY/SystemFile/"
@@ -707,6 +680,14 @@ elif [ "$SLIM" = true ]; then
   PAK_ARG=(--media-pak "$(to_win_path "$SLIM_PAK")")
 elif [ -n "$MEDIA_PAK_OPT" ]; then
   PAK_ARG=(--media-pak "$(to_win_path "$MEDIA_PAK_OPT")")
+elif [ -d "$ROOT/work/all/SystemFile" ]; then
+  echo "== merging SystemFile overlay into copy-mode media.pak for Android =="
+  mkdir -p "$(dirname "$COPY_PAK")"
+  "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/pack_media.py")" \
+    --from-pak "$WA_WIN/media.pak" \
+    --out "$(to_win_path "$COPY_PAK")" \
+    --extra-root "$(to_win_path "$MEDIA_OVERLAY")"
+  PAK_ARG=(--media-pak "$(to_win_path "$COPY_PAK")")
 fi
 
 echo "== staging godot/mobile_data =="
@@ -725,8 +706,14 @@ ICON_ARGS=(
   --out-dir "$(to_win_path "$ICON_OUT")"
   --stage-res "$(to_win_path "$ICON_STAGE")"
 )
-if [ "$ALLOW_PLACEHOLDER" = true ] || [ "${LWSMF_ALLOW_PLACEHOLDER_ICONS:-0}" = "1" ] || { [ "$BUILD_MODE" = "debug" ] && [ ! -f "$PUBLISH_SRC/icon_mobile.jpg" ]; }; then
+if [ "$ALLOW_PLACEHOLDER" = true ] || [ "${LWSMF_ALLOW_PLACEHOLDER_ICONS:-0}" = "1" ]; then
   ICON_ARGS+=(--allow-placeholder)
+elif [ "$BUILD_MODE" = "debug" ] && [ ! -f "$PUBLISH_SRC/icon_mobile.jpg" ]; then
+  echo "WARN: $PUBLISH_SRC/icon_mobile.jpg not found in --debug mode; falling back to placeholder icons" >&2
+  ICON_ARGS+=(--allow-placeholder)
+elif [ "$BUILD_MODE" = "release" ] && [ ! -f "$PUBLISH_SRC/icon_mobile.jpg" ]; then
+  echo "ERROR: $PUBLISH_SRC/icon_mobile.jpg not found in --release mode (pass --allow-placeholder for non-release builds)" >&2
+  exit 2
 fi
 "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/sync_release_icons.py")" "${ICON_ARGS[@]}"
 
@@ -746,7 +733,6 @@ if [ "$GRADLE_BUILD" = true ]; then
   fi
   cp -f "$PROJECT_FILE" "$PROJECT_BAK"
   enable_android_importer_in_project_godot
-  [ ! -d "$ANDROID_BUILD_DIR" ] && ANDROID_BUILD_CREATED=true
   GRADLE_JDK="$(find_gradle_java_home || true)"
   [ -n "$GRADLE_JDK" ] && export JAVA_HOME="$(to_win_path "$GRADLE_JDK")"
   GRADLE_SDK_DIR="$("$PYTHON_BIN" - "$(to_win_path "$ROOT/tools/mobile")" <<'PY'
@@ -783,9 +769,17 @@ PY
     fi
     prepare_gradle_android_source_zip "$TPL_DIR/android_source.zip" "$CUSTOM_TPL_FOR_ZIP" "$CUSTOM_ANDROID_SRC_ZIP" "${GRADLE_JDK:-}"
     PATCH_SETS+=(--set "gradle_build/android_source_template=$(to_win_path "$CUSTOM_ANDROID_SRC_ZIP")")
-    if [ ! -f "$ANDROID_BUILD_DIR/.build_version" ]; then
-      echo "== installing temporary Android Gradle build template into godot/android/build =="
-      "$PYTHON_BIN" - "$(to_win_path "$CUSTOM_ANDROID_SRC_ZIP")" "$(to_win_path "$ANDROID_BUILD_DIR/build")" <<'PY'
+    if [ -d "$ANDROID_BUILD_DIR" ]; then
+      echo "== backing up pre-existing godot/android before refreshing Gradle template =="
+      mkdir -p "$(dirname "$ANDROID_BUILD_BAK")"
+      rm -rf "$ANDROID_BUILD_BAK"
+      mv "$ANDROID_BUILD_DIR" "$ANDROID_BUILD_BAK"
+      ANDROID_BUILD_CREATED=false
+    else
+      ANDROID_BUILD_CREATED=true
+    fi
+    echo "== installing temporary Android Gradle build template into godot/android/build =="
+    "$PYTHON_BIN" - "$(to_win_path "$CUSTOM_ANDROID_SRC_ZIP")" "$(to_win_path "$ANDROID_BUILD_DIR/build")" <<'PY'
 import hashlib, sys, zipfile
 from pathlib import Path
 
@@ -801,7 +795,6 @@ md5_hex = hashlib.md5(src_zip.read_bytes()).hexdigest()
 zip_fwd = str(src_zip).replace("\\", "/")
 (dest_dir.parent / ".build_version").write_text(f"{zip_fwd} [{md5_hex}]\n", encoding="utf-8", newline="\n")
 PY
-    fi
   fi
 else
   PATCH_SETS+=(
@@ -811,24 +804,36 @@ else
   )
   [ -n "$TEMPLATE_OPT" ] && PATCH_SETS+=(--set "custom_template/${BUILD_MODE}=$(to_win_path "$TEMPLATE_OPT")")
 fi
+export LWSMF_PRESET_KS_PASS="$KS_PASS_OPT"
 if [ "$BUILD_MODE" = "debug" ]; then
   SIGN_KS="${KEYSTORE_OPT:-$ROOT/work/out/android/debug.keystore}"
-  PATCH_SETS+=(--set "keystore/debug=$(to_win_path "$SIGN_KS")" --set "keystore/debug_user=$KS_USER_OPT" --set "keystore/debug_password=$KS_PASS_OPT")
+  PATCH_SETS+=(
+    --set "keystore/debug=$(to_win_path "$SIGN_KS")"
+    --set "keystore/debug_user=$KS_USER_OPT"
+    --set-from-env "keystore/debug_password=LWSMF_PRESET_KS_PASS"
+  )
+  if [ -n "$KEY_PASS_OPT" ] && [ "$KEY_PASS_OPT" != "$KS_PASS_OPT" ]; then
+    PATCH_SETS+=(--set-raw "package/signed=false")
+  fi
 else
   [ -n "$KEYSTORE_OPT" ] || { echo "ERROR: --release requires --keystore" >&2; exit 2; }
   SIGN_KS="$KEYSTORE_OPT"
-  PATCH_SETS+=(--set "keystore/release=$(to_win_path "$SIGN_KS")" --set "keystore/release_user=$KS_USER_OPT" --set "keystore/release_password=$KS_PASS_OPT")
+  PATCH_SETS+=(
+    --set "keystore/release=$(to_win_path "$SIGN_KS")"
+    --set "keystore/release_user=$KS_USER_OPT"
+  )
+  if [ -n "$KEY_PASS_OPT" ] && [ "$KEY_PASS_OPT" != "$KS_PASS_OPT" ]; then
+    PATCH_SETS+=(--set-raw "package/signed=false")
+  else
+    PATCH_SETS+=(--set-from-env "keystore/release_password=LWSMF_PRESET_KS_PASS")
+  fi
 fi
 if [ "${#PATCH_SETS[@]}" -gt 0 ]; then
   "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/mobile/export_preset_template.py")" --preset-file "$(to_win_path "$PRESET_FILE")" --preset "Android" "${PATCH_SETS[@]}"
 fi
+unset LWSMF_PRESET_KS_PASS
 
-if [ ! -f "$SLN" ]; then
-  "$DOTNET_BIN" new sln --format sln --name Lwsmf --output "$(to_win_path "$ROOT/godot")" >/dev/null 2>&1 \
-    || "$DOTNET_BIN" new sln --name Lwsmf --output "$(to_win_path "$ROOT/godot")" >/dev/null
-  SLN_CREATED=true
-  "$DOTNET_BIN" sln "$(to_win_path "$SLN")" add "$(to_win_path "$ROOT/godot/Lwsmf.csproj")" >/dev/null
-fi
+ensure_temp_solution
 
 echo "== exporting Android APK ($BUILD_MODE) =="
 DOTNET_CFG="ExportDebug"
@@ -860,10 +865,7 @@ ANDROID_EXPORT_LOG="$ROOT/work/out/package_android_export.log"
   --expect-file "$(to_win_path "$APK_OUT")" \
   --log "$(to_win_path "$ANDROID_EXPORT_LOG")" \
   -- "$EXPORT_FLAG" "Android" "$(to_win_path "$APK_OUT")"
-if grep -qE "SCRIPT ERROR:|Parse Error:|no solution file was found|Sdk not found|Export \.NET Project: Failed|ERROR: Project export for preset|ERROR: 导出:|BUILD FAILED" "$ANDROID_EXPORT_LOG"; then
-  echo "ERROR: Android export log reports script/build errors (see $ANDROID_EXPORT_LOG)" >&2
-  exit 1
-fi
+check_godot_export_log_fatal "$ANDROID_EXPORT_LOG" "Android export" || exit 1
 
 echo "== verifying exported APK =="
 "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/mobile/android_data.py")" verify-apk "$(to_win_path "$APK_OUT")"
@@ -974,6 +976,35 @@ if gradle_build:
     for pkg in forbidden_oem_pkgs:
         if pkg in manifest_tree:
             raise SystemExit(f"ERROR: hardcoded OEM package query forbidden in APK manifest: {pkg}")
+
+    activity_blocks: list[list[str]] = []
+    cur_block: list[str] | None = None
+    cur_indent = -1
+    for line in manifest_tree.splitlines():
+        stripped = line.lstrip(" ")
+        indent = len(line) - len(stripped)
+        if cur_block is not None and stripped and indent <= cur_indent:
+            activity_blocks.append(cur_block)
+            cur_block = None
+            cur_indent = -1
+        if stripped.startswith("E: activity "):
+            cur_block = [line]
+            cur_indent = indent
+        elif cur_block is not None:
+            cur_block.append(line)
+    if cur_block is not None:
+        activity_blocks.append(cur_block)
+
+    share_blocks = [
+        "\n".join(blk)
+        for blk in activity_blocks
+        if "com.lwsmf.remake.importer.ShareTrampolineActivity" in "\n".join(blk)
+    ]
+    if not share_blocks:
+        raise SystemExit("ERROR: Gradle APK AndroidManifest missing ShareTrampolineActivity node")
+    for share_block in share_blocks:
+        if "android:screenOrientation" in share_block:
+            raise SystemExit("ERROR: ShareTrampolineActivity must not declare android:screenOrientation")
 
 print(f"AAPT2_VERIFY_OK aapt2={aapt2} gradle_build={gradle_build}")
 PY

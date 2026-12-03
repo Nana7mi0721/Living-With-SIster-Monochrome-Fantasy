@@ -7,10 +7,14 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# shellcheck source=tools/lib_release_common.sh
+source "$ROOT/tools/lib_release_common.sh"
+
 VERSION="0.1.0"
 OUT_DIR=""
 GAME_DATA_DIR=""
 WORK_ALL_DIR=""
+MEDIA_PAK_OPT=""
 SLIM=false
 LOSSLESS=false
 BROTLI=false
@@ -33,6 +37,7 @@ Usage: tools/package_ios.sh [options]
   --out-dir DIR      output directory (default: dist/ios/<version>)
   --game-data DIR    optional game_data directory to inject after build
   --work-all DIR     optional work/all directory (requires --game-data)
+  --media-pak FILE   optional prebuilt media.pak override when injecting data
   --lossless         repack media.pak with pixel-exact lossless WebP when injecting data
   --slim             repack media.pak with WebP slimming when injecting data
   --brotli           compress large game_data JSONs as .json.br when injecting data
@@ -62,6 +67,7 @@ while [ "$#" -gt 0 ]; do
     --out-dir)   need_arg "$@"; OUT_DIR="$2"; shift 2 ;;
     --game-data) need_arg "$@"; GAME_DATA_DIR="$2"; shift 2 ;;
     --work-all)  need_arg "$@"; WORK_ALL_DIR="$2"; shift 2 ;;
+    --media-pak) need_arg "$@"; MEDIA_PAK_OPT="$2"; shift 2 ;;
     --lossless)  LOSSLESS=true; shift ;;
     --slim)      SLIM=true; shift ;;
     --brotli)    BROTLI=true; shift ;;
@@ -81,6 +87,14 @@ done
 
 if [ "$SLIM" = true ] && [ "$LOSSLESS" = true ]; then
   echo "ERROR: --lossless and --slim are mutually exclusive" >&2
+  exit 2
+fi
+if { [ "$SLIM" = true ] || [ "$LOSSLESS" = true ]; } && [ -n "$MEDIA_PAK_OPT" ]; then
+  echo "ERROR: --slim/--lossless and --media-pak are mutually exclusive" >&2
+  exit 2
+fi
+if [ -n "$MEDIA_PAK_OPT" ] && [ ! -f "$MEDIA_PAK_OPT" ]; then
+  echo "ERROR: media.pak not found: $MEDIA_PAK_OPT" >&2
   exit 2
 fi
 if [ -n "$TEMPLATE_OPT" ] && [ "$OFFICIAL_TEMPLATE" = true ]; then
@@ -183,7 +197,8 @@ mkdir -p "$OUT_DIR"
 SLN="$ROOT/godot/Lwsmf.sln"
 SLN_CREATED=false
 PRESET_FILE="$ROOT/godot/export_presets.cfg"
-PRESET_BAK="$OUT_DIR/export_presets.ios.$$.cfg"
+mkdir -p "$ROOT/work/out"
+PRESET_BAK="$ROOT/work/out/export_presets.ios.$$.cfg"
 ICON_OUT="$ROOT/work/out/release_icons.ios.$$"
 ICON_STAGE="$ROOT/godot/assets/boot/generated"
 ICON_STAGE_CREATED=false
@@ -200,9 +215,7 @@ cleanup() {
     rm -rf "$ICON_STAGE"
   fi
   rm -rf "$ICON_OUT"
-  if [ "$SLN_CREATED" = true ]; then
-    rm -f "$SLN" "$ROOT/godot/Lwsmf.slnx"
-  fi
+  cleanup_temp_solution
 }
 trap cleanup EXIT INT TERM
 
@@ -242,15 +255,10 @@ fi
   --preset "iOS" \
   "${PATCH_SETS[@]}"
 
-if [ ! -f "$SLN" ]; then
-  "$DOTNET_BIN" new sln --format sln --name Lwsmf --output "$ROOT/godot" >/dev/null 2>&1 \
-    || "$DOTNET_BIN" new sln --name Lwsmf --output "$ROOT/godot" >/dev/null
-  SLN_CREATED=true
-  "$DOTNET_BIN" sln "$SLN" add "$ROOT/godot/Lwsmf.csproj" >/dev/null
-fi
+ensure_temp_solution
 
-echo "== building C# core library (-c Release) =="
-"$DOTNET_BIN" build "$ROOT/godot/Lwsmf.csproj" -c Release -v:minimal
+echo "== building C# core library (-c ExportRelease) =="
+"$DOTNET_BIN" build "$ROOT/godot/Lwsmf.csproj" -c ExportRelease -v:minimal
 
 # Godot's headless editor import discovers C# global classes from the Debug assembly.
 echo "== building C# core library (-c Debug) for headless import =="
@@ -280,10 +288,7 @@ EXPORT_TARGET="$OUT_DIR/Lwsmf.xcodeproj"
   --log "$IOS_EXPORT_LOG" \
   -- --export-release "iOS" "$EXPORT_TARGET"
 
-if grep -qE "SCRIPT ERROR:|Parse Error:|no solution file was found|Sdk not found|Export \.NET Project: Failed" "$IOS_EXPORT_LOG"; then
-  echo "ERROR: iOS export log reports script/build errors (see $IOS_EXPORT_LOG)" >&2
-  exit 1
-fi
+check_godot_export_log_fatal "$IOS_EXPORT_LOG" "iOS" || exit 1
 
 XCODEPROJ="$(find "$OUT_DIR" -maxdepth 3 -type d -name '*.xcodeproj' | head -n1 || true)"
 [ -n "$XCODEPROJ" ] || { echo "ERROR: .xcodeproj not found under $OUT_DIR" >&2; exit 1; }
@@ -980,7 +985,9 @@ rm -rf "$STAGE_DIR" "$DERIVED_DATA"
 if [ -n "$GAME_DATA_DIR" ] && [ -n "$WORK_ALL_DIR" ]; then
   INJ_OUT="$OUT_DIR/LWSMF-${VERSION}-ios-arm64-full.ipa"
   INJ_ARGS=("$IPA_PATH" --game-data "$GAME_DATA_DIR" --work-all "$WORK_ALL_DIR" --out "$INJ_OUT" --force)
-  if [ "$LOSSLESS" = true ]; then
+  if [ -n "$MEDIA_PAK_OPT" ]; then
+    INJ_ARGS+=(--media-pak "$MEDIA_PAK_OPT")
+  elif [ "$LOSSLESS" = true ]; then
     INJ_ARGS+=(--lossless)
   elif [ "$SLIM" = true ]; then
     SLIM_PAK="$OUT_DIR/media-slim.pak"

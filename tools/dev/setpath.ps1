@@ -1,5 +1,5 @@
-$Root = Split-Path -Parent $PSScriptRoot
-$T = $PSScriptRoot
+$T = Split-Path -Parent $PSScriptRoot
+$Root = Split-Path -Parent $T
 $dirs = @(
   "$T\bin",
   "$T\cmake\bin",

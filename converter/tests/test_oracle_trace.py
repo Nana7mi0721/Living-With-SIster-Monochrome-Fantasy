@@ -1,47 +1,51 @@
 """Unit tests for oracle trace diffing (M0)."""
+from __future__ import annotations
 
-from pathlib import Path
 import json
-import pytest
+import unittest
+from pathlib import Path
 
-from oracle.diff_trace import diff_traces, TraceDiffResult
-
-
-@pytest.fixture
-def fixtures_dir() -> Path:
-    return Path(__file__).resolve().parent.parent.parent / "oracle" / "fixtures"
+from oracle.diff_trace import diff_traces
 
 
-def test_reference_trace_identical(fixtures_dir: Path):
-    ref_path = fixtures_dir / "ce42_reference_trace.json"
-    with open(ref_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
+class TestOracleTrace(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.fixtures_dir = Path(__file__).resolve().parent.parent.parent / "oracle" / "fixtures"
 
-    res = diff_traces(data, data)
-    assert res.ok is True
-    assert res.matched_steps == 10
-    assert res.total_expected == 10
-    assert res.divergence is None
+    def test_reference_trace_identical(self) -> None:
+        ref_path = self.fixtures_dir / "ce42_reference_trace.json"
+        with open(ref_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        res = diff_traces(data, data)
+        self.assertTrue(res.ok)
+        self.assertEqual(res.matched_steps, 10)
+        self.assertEqual(res.total_expected, 10)
+        self.assertIsNone(res.divergence)
+
+    def test_reference_trace_divergence(self) -> None:
+        ref_path = self.fixtures_dir / "ce42_reference_trace.json"
+        corrupt_path = self.fixtures_dir / "ce42_corrupt_trace.json"
+        with open(ref_path, "r", encoding="utf-8") as f:
+            ref_data = json.load(f)
+        with open(corrupt_path, "r", encoding="utf-8") as f:
+            corrupt_data = json.load(f)
+
+        res = diff_traces(ref_data, corrupt_data)
+        self.assertFalse(res.ok)
+        self.assertIsNotNone(res.divergence)
+        assert res.divergence is not None
+        self.assertEqual(res.divergence.step, 6)
+        self.assertEqual(res.divergence.field, "vars")
+
+    def test_schema_mismatch(self) -> None:
+        base = {"schema": "wrong", "schema_version": 1, "event_id": 42, "steps": []}
+        target = {"schema": "wolf.trace", "schema_version": 1, "event_id": 42, "steps": []}
+        res = diff_traces(base, target)
+        self.assertFalse(res.ok)
+        self.assertIn("Invalid schema", res.header_diff or "")
 
 
-def test_reference_trace_divergence(fixtures_dir: Path):
-    ref_path = fixtures_dir / "ce42_reference_trace.json"
-    corrupt_path = fixtures_dir / "ce42_corrupt_trace.json"
-    with open(ref_path, "r", encoding="utf-8") as f:
-        ref_data = json.load(f)
-    with open(corrupt_path, "r", encoding="utf-8") as f:
-        corrupt_data = json.load(f)
-
-    res = diff_traces(ref_data, corrupt_data)
-    assert res.ok is False
-    assert res.divergence is not None
-    assert res.divergence.step == 6
-    assert res.divergence.field == "vars"
-
-
-def test_schema_mismatch():
-    base = {"schema": "wrong", "schema_version": 1, "event_id": 42, "steps": []}
-    target = {"schema": "wolf.trace", "schema_version": 1, "event_id": 42, "steps": []}
-    res = diff_traces(base, target)
-    assert res.ok is False
-    assert "Invalid schema" in (res.header_diff or "")
+if __name__ == "__main__":
+    unittest.main()

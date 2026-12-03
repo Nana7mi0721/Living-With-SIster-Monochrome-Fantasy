@@ -5,38 +5,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-to_posix_path() {
-  local input="$1"
-  if [ -z "$input" ]; then
-    return 0
-  fi
-  if command -v cygpath >/dev/null 2>&1; then
-    cygpath -u "$input"
-  elif [[ "$input" =~ ^([A-Za-z]):[/\\](.*)$ ]]; then
-    local drive="${BASH_REMATCH[1],,}"
-    local rest="${BASH_REMATCH[2]//\\//}"
-    printf '/%s/%s' "$drive" "$rest"
-  else
-    printf '%s' "${input//\\//}"
-  fi
-}
-
-to_win_path() {
-  local input="$1"
-  if [ -z "$input" ]; then
-    return 0
-  fi
-  if [[ "$input" != /* && ! "$input" =~ ^[A-Za-z]:[/\\] ]]; then
-    input="$ROOT/$input"
-  fi
-  if command -v cygpath >/dev/null 2>&1; then
-    cygpath -m "$input"
-  elif [[ "$input" =~ ^/([a-zA-Z])/(.*)$ ]]; then
-    printf '%s:/%s' "${BASH_REMATCH[1]^^}" "${BASH_REMATCH[2]}"
-  else
-    printf '%s' "$input"
-  fi
-}
+# shellcheck source=tools/lib_release_common.sh
+source "$ROOT/tools/lib_release_common.sh"
 
 if [ -f "$ROOT/tools/local.env.sh" ]; then
   _LOCAL_GODOT=""
@@ -204,9 +174,7 @@ cleanup() {
     rm -rf "$ICON_STAGE"
   fi
   rm -rf "$ICON_OUT" "$MEDIA_OVERLAY"
-  if [ "$SLN_CREATED" = true ]; then
-    rm -f "$SLN" "$ROOT/godot/Lwsmf.slnx"
-  fi
+  cleanup_temp_solution
 }
 trap cleanup EXIT INT TERM
 
@@ -223,13 +191,7 @@ fi
 
 mkdir -p "$LOG_DIR" "$ROOT/dist" "$STAGE/game"
 
-if [ ! -f "$SLN" ]; then
-  echo "== creating temporary solution for Godot .NET export =="
-  "$DOTNET_BIN" new sln --format sln --name Lwsmf --output "$ROOT/godot" >/dev/null 2>&1 \
-    || "$DOTNET_BIN" new sln --name Lwsmf --output "$ROOT/godot" >/dev/null
-  SLN_CREATED=true
-  "$DOTNET_BIN" sln "$SLN" add "$ROOT/godot/Lwsmf.csproj" >/dev/null
-fi
+ensure_temp_solution
 
 normalize_integrity() {
   local target="$1"
@@ -258,8 +220,8 @@ normalize_integrity() {
   echo "WARN: unable to normalize NTFS integrity level for $target" >&2
 }
 
-echo "== dotnet build (-c Release) =="
-"$DOTNET_BIN" build "$ROOT/godot/Lwsmf.csproj" -c Release -v:minimal 2>&1 | tee "$BUILD_LOG"
+echo "== dotnet build (-c ExportRelease) =="
+"$DOTNET_BIN" build "$ROOT/godot/Lwsmf.csproj" -c ExportRelease -v:minimal 2>&1 | tee "$BUILD_LOG"
 
 # Godot's headless editor import discovers C# global classes from the Debug assembly.
 echo "== building C# core library (-c Debug) for headless import =="
@@ -351,10 +313,7 @@ if [ ! -f "$EXPORT_DIR/Lwsmf.exe" ]; then
   echo "ERROR: export did not produce $EXPORT_DIR/Lwsmf.exe" >&2
   exit 1
 fi
-if grep -qE "SCRIPT ERROR:|Parse Error:|no solution file was found|Sdk not found|Export \.NET Project: Failed" "$EXPORT_LOG"; then
-  echo "ERROR: export log reports a .NET export failure; cannot produce a C# release." >&2
-  exit 1
-fi
+check_godot_export_log_fatal "$EXPORT_LOG" "Windows export" || exit 1
 
 echo "EXPORT_PRESET_OK preset=Windows Desktop export_path=$EXPORT_DIR/Lwsmf.exe"
 

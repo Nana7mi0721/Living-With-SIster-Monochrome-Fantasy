@@ -13,6 +13,9 @@
 /godot/bin/
 /godot/obj/
 /godot/build/
+/godot/android/
+/godot/Lwsmf.sln
+/godot/Lwsmf.slnx
 /godot/mobile_data/
 /godot/assets/boot/generated/
 /dist/
@@ -49,11 +52,10 @@ __pycache__/
 
 # Testing Logs & Execution Artifacts
 /reports/
-/tools/smoke/target/
-/tools/wgpusmoke/target/
 
 # Local Tools & Binaries
 /tools/local.env.sh
+/tools/local_privacy_patterns.txt
 /tools/bin/
 /tools/cmake/
 /tools/ffmpeg/

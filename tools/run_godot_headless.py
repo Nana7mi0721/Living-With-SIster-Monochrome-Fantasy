@@ -30,8 +30,11 @@ EXPORT_FATAL_PATTERNS = (
     re.compile(r"no solution file was found"),
     re.compile(r"Sdk not found"),
     re.compile(r"Export \.NET Project: Failed"),
-    re.compile(r"\bERROR:\s+Cannot export\b"),
+    re.compile(r"\bCannot export\b"),
     re.compile(r"\bERROR:\s+Failed to export\b"),
+    re.compile(r"\bERROR:\s+Project export for preset\b"),
+    re.compile(r"ERROR:\s+导出:"),
+    re.compile(r"\bBUILD FAILED\b"),
     re.compile(r"\bSCRIPT ERROR:"),
     re.compile(r"\bParse Error:"),
 )

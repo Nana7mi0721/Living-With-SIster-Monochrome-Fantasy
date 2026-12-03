@@ -874,11 +874,13 @@ class MobileToolsTest(unittest.TestCase):
             self.assertIn(needle, wf_text)
         self.assertNotIn("godot-src/bin", wf_text)
 
+        common_sh = (REPO_ROOT / "tools/lib_release_common.sh").read_text(encoding="utf-8")
+        self.assertIn("--format sln", common_sh)
         for script_rel in ("tools/package_release.sh", "tools/package_ios.sh"):
             script_text = (REPO_ROOT / script_rel).read_text(encoding="utf-8")
             self.assertIn("--template", script_text)
             self.assertIn("custom_template/release", script_text)
-            self.assertIn("--format sln", script_text)
+            self.assertIn("ensure_temp_solution", script_text)
 
         ios_script = (REPO_ROOT / "tools/package_ios.sh").read_text(encoding="utf-8")
         for bundle_suffix in (".xcframework", ".framework", ".xcodeproj", ".xcassets"):
@@ -1300,10 +1302,12 @@ class MobileToolsTest(unittest.TestCase):
         self.assertNotIn("SHA256SUMS.txt", rel_script)
 
         android_script = (REPO_ROOT / "tools/package_android.sh").read_text(encoding="utf-8")
+        common_sh = (REPO_ROOT / "tools/lib_release_common.sh").read_text(encoding="utf-8")
         self.assertIn("LWSMF-${VERSION}-android-arm64${SUFFIX}.apk", android_script)
         self.assertIn("APP_LABEL=\"妹相随\"", android_script)
-        self.assertIn("new sln --format sln", android_script)
-        self.assertIn('|| "$DOTNET_BIN" new sln', android_script)
+        self.assertIn("new sln --format sln", common_sh)
+        self.assertIn('|| "$DOTNET_BIN" new sln', common_sh)
+        self.assertIn("ensure_temp_solution", android_script)
         self.assertIn("timeout 30", android_script)
         self.assertIn("ANDROID_DOTNET", android_script)
         self.assertIn('export DOTNET="$(to_win_path "$DOTNET_BIN")"', android_script)
@@ -2155,10 +2159,12 @@ class MobileToolsTest(unittest.TestCase):
         and_script = (REPO_ROOT / "tools/package_android.sh").read_text(encoding="utf-8")
         ios_script = (REPO_ROOT / "tools/package_ios.sh").read_text(encoding="utf-8")
         win_script = (REPO_ROOT / "tools/package_release.sh").read_text(encoding="utf-8")
+        common_sh = (REPO_ROOT / "tools/lib_release_common.sh").read_text(encoding="utf-8")
         self.assertIn("release_icons.android.$$", and_script)
         self.assertIn("release_icons.ios.$$", ios_script)
         self.assertIn("release_icons.win.$$", win_script)
-        self.assertIn('rm -f "$SLN" "$ROOT/godot/Lwsmf.slnx"', ios_script)
+        self.assertIn('rm -f "$SLN" "$ROOT/godot/Lwsmf.slnx"', common_sh)
+        self.assertIn("cleanup_temp_solution", ios_script)
         self.assertIn("ALLOW_PLACEHOLDER=false", ios_script)
 
         ios_wf = (REPO_ROOT / ".github/workflows/ios-unsigned.yml").read_text(encoding="utf-8")
@@ -2208,13 +2214,13 @@ class MobileToolsTest(unittest.TestCase):
             self.assertIn("trap cleanup EXIT INT TERM", script_text)
 
         ios_script = (REPO_ROOT / "tools/package_ios.sh").read_text(encoding="utf-8")
-        self.assertIn('build "$ROOT/godot/Lwsmf.csproj" -c Release', ios_script)
+        self.assertIn('build "$ROOT/godot/Lwsmf.csproj" -c ExportRelease', ios_script)
         self.assertIn('build "$ROOT/godot/Lwsmf.csproj" -c Debug', ios_script)
         self.assertLess(
             ios_script.index('build "$ROOT/godot/Lwsmf.csproj" -c Debug'),
             ios_script.index("--mode import"),
         )
-        self.assertIn("SCRIPT ERROR:|Parse Error:", ios_script)
+        self.assertIn("check_godot_export_log_fatal", ios_script)
         self.assertNotIn("--mode import \\\n  --timeout 60 \\\n  --quiet || true", ios_script)
         self.assertIn("LwsmfIosFilePicker.mm", ios_script)
         self.assertIn("liblwsmf_ios_picker.a", ios_script)
@@ -2222,12 +2228,13 @@ class MobileToolsTest(unittest.TestCase):
         self.assertIn("project.pbxproj", ios_script)
 
         rel_script = (REPO_ROOT / "tools/package_release.sh").read_text(encoding="utf-8")
-        self.assertIn('build "$ROOT/godot/Lwsmf.csproj" -c Release', rel_script)
+        self.assertIn('build "$ROOT/godot/Lwsmf.csproj" -c ExportRelease', rel_script)
         self.assertIn('build "$ROOT/godot/Lwsmf.csproj" -c Debug', rel_script)
         self.assertLess(
             rel_script.index('build "$ROOT/godot/Lwsmf.csproj" -c Debug'),
             rel_script.index("--mode import"),
         )
+        self.assertIn("check_godot_export_log_fatal", rel_script)
         self.assertNotIn("WARN: Godot import prewarm", rel_script)
         self.assertNotIn("--quiet || true", rel_script)
 
@@ -2240,7 +2247,9 @@ class MobileToolsTest(unittest.TestCase):
         self.assertIn("--timeout 60", and_script)
         self.assertNotRegex(and_script, r"--timeout 30\b")
         self.assertNotIn("--quiet || true", and_script)
-        self.assertIn("SCRIPT ERROR:|Parse Error:", and_script)
+        self.assertIn("check_godot_export_log_fatal", and_script)
+        common_sh = (REPO_ROOT / "tools/lib_release_common.sh").read_text(encoding="utf-8")
+        self.assertIn("SCRIPT ERROR:|Parse Error:", common_sh)
 
         godot_check = (REPO_ROOT / "tools/godot_check.sh").read_text(encoding="utf-8")
         self.assertIn("run_godot_headless.py", godot_check)
@@ -2564,7 +2573,7 @@ class MobileToolsTest(unittest.TestCase):
             (root / "tools").mkdir()
             (root / "tools/clean.py").write_text("print('ok')\n", encoding="utf-8")
             self.assertEqual(release_audit.repo_scan(root), [])
-            leak_prefix = "E:" + "/Study/"
+            leak_prefix = "C:" + "/Users/" + "alice/"
             (root / "tools/leak.py").write_text(f"PATH = '{leak_prefix}secret'\n", encoding="utf-8")
             leaks = release_audit.repo_scan(root)
             self.assertEqual(len(leaks), 1)
@@ -2581,7 +2590,10 @@ class MobileToolsTest(unittest.TestCase):
         self.assertIn("cache-matched-key", tpl_wf)
 
         and_sh = (REPO_ROOT / "tools/package_android.sh").read_text(encoding="utf-8")
-        self.assertLess(and_sh.index("to_win_path()"), and_sh.index("DOTNET_BIN="))
+        common_sh = (REPO_ROOT / "tools/lib_release_common.sh").read_text(encoding="utf-8")
+        self.assertIn("to_win_path()", common_sh)
+        self.assertIn("to_posix_path()", common_sh)
+        self.assertLess(and_sh.index('source "$ROOT/tools/lib_release_common.sh"'), and_sh.index("DOTNET_BIN="))
         self.assertIn("--platform android", and_sh)
         self.assertIn("cannot pass release template", and_sh)
         self.assertIn("LWSMF_ANDROID_KS_PASS", and_sh)
@@ -2892,6 +2904,149 @@ class MobileToolsTest(unittest.TestCase):
                 self.assertEqual(release_tui.main(["--build", "android", "--plan", "--no-android-gradle-build"]), 0)
             self.assertIn("零 Gradle 快轨（不含原生插件）", out_fast.getvalue())
             self.assertNotIn("--gradle-build", out_fast.getvalue())
+
+    def test_export_preset_set_from_env_and_missing_env_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cfg = t / "export_presets.cfg"
+            cfg.write_text(
+                '[preset.1]\n\nname="Android"\n\n[preset.1.options]\n\nkeystore/release_password=""\n',
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"LWSMF_TEST_PASS": 's3cr"et\\1'}, clear=False):
+                self.assertEqual(
+                    export_preset_template.main(
+                        [
+                            "--preset-file",
+                            str(cfg),
+                            "--preset",
+                            "Android",
+                            "--set-from-env",
+                            "keystore/release_password=LWSMF_TEST_PASS",
+                        ]
+                    ),
+                    0,
+                )
+            text = cfg.read_text(encoding="utf-8")
+            self.assertIn('keystore/release_password="s3cr\\"et\\\\1"', text)
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("LWSMF_MISSING_ENV_VAR", None)
+                with self.assertRaises(SystemExit) as cm:
+                    export_preset_template.main(
+                        [
+                            "--preset-file",
+                            str(cfg),
+                            "--preset",
+                            "Android",
+                            "--set-from-env",
+                            "keystore/release_password=LWSMF_MISSING_ENV_VAR",
+                        ]
+                    )
+                self.assertEqual(cm.exception.code, 1)
+
+    def test_ios_inject_data_merges_systemfile_in_copy_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            gd, wa = _make_fake_payload(t, include_font=True)
+            sysfile_dir = wa / "SystemFile"
+            sysfile_dir.mkdir(parents=True, exist_ok=True)
+            overlay_bytes = b"COPY_MODE_OVERLAY"
+            (sysfile_dir / "ExtraOverlay.png").write_bytes(overlay_bytes)
+
+            ipa_in = t / "engine.ipa"
+            ipa_out = t / "full.ipa"
+            _build_synthetic_ipa(ipa_in)
+
+            ios_inject_data.inject(
+                ipa=ipa_in,
+                game_data_dir=gd,
+                work_all_dir=wa,
+                output=ipa_out,
+                media_pak_override=None,
+                font=None,
+                force=True,
+                dry_run=False,
+                use_lossless=False,
+            )
+
+            with zipfile.ZipFile(ipa_out, "r") as zf:
+                extracted_pak = t / "extracted_media.pak"
+                extracted_pak.write_bytes(zf.read("Payload/Lwsmf.app/work/all/media.pak"))
+            entries = {name: data for name, data in pack_media.read_pak_entries(extracted_pak)}
+            self.assertEqual(entries.get("SystemFile/ExtraOverlay.png"), overlay_bytes)
+
+    def test_lib_release_common_and_packaging_hardening_guards(self) -> None:
+        bash_bin = shutil.which("bash")
+        if bash_bin:
+            common_posix = (REPO_ROOT / "tools/lib_release_common.sh").as_posix()
+            with tempfile.TemporaryDirectory() as tmp:
+                t = Path(tmp)
+                good_log = t / "good.log"
+                good_log.write_text("Exporting project...\n[ DONE ] export\n", encoding="utf-8")
+                bad_log = t / "bad.log"
+                bad_log.write_text("ERROR: Project export for preset \"Android\" failed\n", encoding="utf-8")
+                proc = subprocess.run(
+                    [
+                        bash_bin,
+                        "-c",
+                        (
+                            f'ROOT="{REPO_ROOT.as_posix()}"\n'
+                            f'source "{common_posix}"\n'
+                            'printf "POSIX=%s\\n" "$(to_posix_path "C:\\\\Temp\\\\a.txt")"\n'
+                            'printf "WIN=%s\\n" "$(to_win_path "/d/Build/app.apk")"\n'
+                            f'check_godot_export_log_fatal "{good_log.as_posix()}" "good" && echo GOOD_OK\n'
+                            f'! check_godot_export_log_fatal "{bad_log.as_posix()}" "bad" && echo BAD_CAUGHT\n'
+                        ),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=True,
+                )
+                self.assertIn("POSIX=/c/Temp/a.txt", proc.stdout)
+                self.assertIn("WIN=D:/Build/app.apk", proc.stdout)
+                self.assertIn("GOOD_OK", proc.stdout)
+                self.assertIn("BAD_CAUGHT", proc.stdout)
+
+        and_sh = (REPO_ROOT / "tools/package_android.sh").read_text(encoding="utf-8")
+        ios_sh = (REPO_ROOT / "tools/package_ios.sh").read_text(encoding="utf-8")
+        rel_sh = (REPO_ROOT / "tools/package_release.sh").read_text(encoding="utf-8")
+        for script in (and_sh, ios_sh, rel_sh):
+            self.assertIn('source "$ROOT/tools/lib_release_common.sh"', script)
+            self.assertIn("ensure_temp_solution", script)
+            self.assertIn("cleanup_temp_solution", script)
+            self.assertIn("check_godot_export_log_fatal", script)
+
+        self.assertIn("ANDROID_BUILD_BAK", and_sh)
+        self.assertIn("--set-from-env", and_sh)
+        self.assertIn('package/signed=false', and_sh)
+        self.assertIn("ShareTrampolineActivity", and_sh)
+        self.assertIn("android:screenOrientation", and_sh)
+        self.assertIn("merging SystemFile overlay into copy-mode media.pak for Android", and_sh)
+        self.assertIn("not found in --debug mode; falling back to placeholder icons", and_sh)
+        self.assertIn("not found in --release mode", and_sh)
+
+        self.assertIn('PRESET_BAK="$ROOT/work/out/export_presets.ios.$$.cfg"', ios_sh)
+        self.assertIn("--media-pak", ios_sh)
+
+        gitignore_text = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn("/godot/android/", gitignore_text)
+        self.assertIn("/godot/Lwsmf.sln", gitignore_text)
+        self.assertIn("/godot/Lwsmf.slnx", gitignore_text)
+        self.assertIn("/tools/local_privacy_patterns.txt", gitignore_text)
+        self.assertNotIn("/tools/smoke/target/", gitignore_text)
+        self.assertNotIn("/tools/wgpusmoke/target/", gitignore_text)
+
+        self.assertFalse((REPO_ROOT / "tools/copyright_audit.py").exists())
+        for rel_dev in ("tools/dev/env.sh", "tools/dev/env.ps1", "tools/dev/setpath.ps1"):
+            self.assertTrue((REPO_ROOT / rel_dev).is_file())
+        self.assertIn('/../.."', (REPO_ROOT / "tools/dev/env.sh").read_text(encoding="utf-8"))
+        self.assertIn("Split-Path -Parent $T", (REPO_ROOT / "tools/dev/env.ps1").read_text(encoding="utf-8"))
+
+        convert_bat = (REPO_ROOT / "converter/convert.bat").read_text(encoding="utf-8")
+        self.assertIn("sys.version_info >= (3, 10)", convert_bat)
+        self.assertIn("Microsoft Store", convert_bat)
 
 
 if __name__ == "__main__":

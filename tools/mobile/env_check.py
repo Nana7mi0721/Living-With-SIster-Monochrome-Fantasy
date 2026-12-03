@@ -47,11 +47,7 @@ def godot_templates_dir() -> Path | None:
 def dotnet_workloads(dotnet_bin: str | None) -> tuple[set[str], str]:
     if not dotnet_bin:
         return set(), "dotnet not found"
-    env = os.environ.copy()
-    env.setdefault("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
-    env.setdefault("DOTNET_NOLOGO", "1")
-    if "DOTNET_ROOT" not in env:
-        env["DOTNET_ROOT"] = str(Path(dotnet_bin).resolve().parent)
+    env = toolchain_env.dotnet_subprocess_env(dotnet_bin)
     try:
         proc = subprocess.run(
             [dotnet_bin, "workload", "list"],
@@ -130,7 +126,7 @@ def is_valid_android_sdk(sdk_dir: Path) -> bool:
 def find_android_sdk() -> str | None:
     candidates: list[Path] = []
     for var in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
-        val = os.environ.get(var, "").strip()
+        val = toolchain_env.msys_to_native_path(os.environ.get(var, "").strip())
         if val:
             candidates.append(Path(val))
     candidates.extend([
@@ -138,7 +134,7 @@ def find_android_sdk() -> str | None:
         Path.home() / "Library/Android/sdk",
         Path.home() / "Android/Sdk",
     ])
-    configured = godot_editor_setting("export/android/android_sdk_path")
+    configured = toolchain_env.msys_to_native_path((godot_editor_setting("export/android/android_sdk_path") or "").strip())
     if configured:
         candidates.append(Path(configured))
     for cand in candidates:
@@ -148,13 +144,13 @@ def find_android_sdk() -> str | None:
 
 
 def find_jdk_tool(name: str) -> str | None:
-    java_home = os.environ.get("JAVA_HOME", "").strip()
+    java_home = toolchain_env.msys_to_native_path(os.environ.get("JAVA_HOME", "").strip())
     if java_home:
         for ext in ("", ".exe"):
             cand = Path(java_home) / "bin" / (name + ext)
             if cand.is_file():
                 return str(cand)
-    configured = godot_editor_setting("export/android/java_sdk_path")
+    configured = toolchain_env.msys_to_native_path((godot_editor_setting("export/android/java_sdk_path") or "").strip())
     if configured:
         for ext in ("", ".exe"):
             cand = Path(configured) / "bin" / (name + ext)
@@ -295,7 +291,17 @@ def check_environment(
         add("MISSING", "templates_dir", "4.7.2.stable.mono export templates not found", blocker=True)
 
     # 3. .NET SDK & workloads
-    dotnet_bin = find_dotnet_bin()
+    local_env = toolchain_env.parse_local_env_sh(repo_root)
+    android_dotnet_bin: str | None = None
+    android_dotnet_vers: list[str] = []
+    if target in ("all", "android"):
+        android_dotnet_bin, android_dotnet_vers = toolchain_env.find_dotnet_by_major(
+            local_env,
+            min_major=9,
+            versions_fn=dotnet_sdk_versions,
+        )
+
+    dotnet_bin = android_dotnet_bin if (target == "android" and android_dotnet_bin) else find_dotnet_bin()
     if dotnet_bin:
         add("OK", "dotnet", dotnet_bin)
         sdk_versions, serr = dotnet_sdk_versions(dotnet_bin)
@@ -307,12 +313,15 @@ def check_environment(
         if werr:
             add("WARN", "dotnet_workloads", f"query failed: {werr}")
         if target in ("all", "android"):
-            if sdk_versions:
-                major = max(int(version.split(".", 1)[0]) for version in sdk_versions)
-                add("OK" if major >= 9 else "MISSING",
-                    "dotnet_sdk:android",
-                    "9.0+ required by the Godot 4.7.2 Mono Android template",
-                    blocker=major < 9)
+            check_versions = android_dotnet_vers or sdk_versions
+            if check_versions:
+                major = max(int(version.split(".", 1)[0]) for version in check_versions)
+                detail = (
+                    f"{android_dotnet_bin} ({', '.join(android_dotnet_vers)})"
+                    if android_dotnet_bin
+                    else "9.0+ required by the Godot 4.7.2 Mono Android template"
+                )
+                add("OK" if major >= 9 else "MISSING", "dotnet_sdk:android", detail, blocker=major < 9)
             else:
                 add("MISSING", "dotnet_sdk:android", "unable to query installed SDK versions", blocker=True)
             add("OK" if "android" in workloads else "INFO",
@@ -339,6 +348,22 @@ def check_environment(
         sdk = find_android_sdk()
         if sdk:
             add("OK", "android_sdk", sdk)
+            sdk_path = Path(sdk)
+            has_plat36 = (sdk_path / "platforms/android-36").is_dir()
+            has_bt36 = (sdk_path / "build-tools/36.1.0").is_dir()
+            if has_plat36 and has_bt36:
+                add("OK", "android_sdk:plugin", "platforms/android-36 & build-tools/36.1.0 ready for Gradle plugin")
+            else:
+                missing_parts = []
+                if not has_plat36:
+                    missing_parts.append("platforms/android-36")
+                if not has_bt36:
+                    missing_parts.append("build-tools/36.1.0")
+                add(
+                    "WARN",
+                    "android_sdk:plugin",
+                    f"missing {', '.join(missing_parts)} (needed for --gradle-build plugin build; zero-Gradle still works)",
+                )
         else:
             add("MISSING", "android_sdk", "not found (set ANDROID_HOME or install Android SDK platform-tools/build-tools)", blocker=True)
         if do_setup_keystore:

@@ -7,13 +7,18 @@ import os
 import queue
 import re
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import toolchain_env  # noqa: E402
 
 FATAL_LINE_PATTERNS = (
     re.compile(r"\bParse Error:"),
@@ -26,7 +31,6 @@ FATAL_LINE_PATTERNS = (
 )
 
 TSCN_GD_RE = re.compile(r'path="(res://[^"]+\.gd)"')
-MSYS_PATH_RE = re.compile(r"^/([a-zA-Z])/(.+)$")
 
 
 def _repo_root() -> Path:
@@ -37,70 +41,39 @@ def _normalize_tool_path(raw: str) -> str:
     val = raw.strip().strip('"').strip("'")
     if not val:
         return ""
-    if os.name == "nt":
-        match = MSYS_PATH_RE.match(val)
-        if match and not Path(val).exists():
-            drive, rest = match.groups()
-            win_path = f"{drive.upper()}:/{rest}"
-            if Path(win_path).exists():
-                return win_path
-    return val
+    return toolchain_env.msys_to_native_path(val)
 
 
 def _read_local_env(repo_root: Path) -> dict[str, str]:
-    env_file = repo_root / "tools" / "local.env.sh"
-    if not env_file.is_file():
-        return {}
-    result: dict[str, str] = {}
-    for line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if stripped.startswith("export "):
-            stripped = stripped[len("export ") :].strip()
-        if "=" not in stripped:
-            continue
-        key, raw_val = stripped.split("=", 1)
-        result[key.strip()] = _normalize_tool_path(raw_val)
-    return result
+    return toolchain_env.parse_local_env_sh(repo_root)
 
 
 def _find_godot(repo_root: Path, explicit: str | None) -> str:
-    local_env = _read_local_env(repo_root)
-    candidates = [
-        explicit or "",
-        os.environ.get("GODOT", ""),
-        os.environ.get("GODOT_BIN", ""),
-        local_env.get("GODOT", ""),
-        local_env.get("GODOT_BIN", ""),
-    ]
-    for raw in candidates:
-        norm = _normalize_tool_path(raw)
+    if explicit:
+        norm = _normalize_tool_path(explicit)
         if norm and Path(norm).exists():
             return norm
-    for name in ("godot", "Godot_v4.7.2-stable_mono_win64_console.exe"):
-        found = shutil.which(name)
-        if found:
-            return found
+    found = toolchain_env.find_godot_bin(repo_root)
+    if found:
+        return found
     raise FileNotFoundError(
         "Godot binary not found; set GODOT env var or tools/local.env.sh"
     )
 
 
 def _child_env(repo_root: Path) -> dict[str, str]:
-    env = os.environ.copy()
-    local_env = _read_local_env(repo_root)
-    dotnet = _normalize_tool_path(env.get("DOTNET") or env.get("DOTNET_BIN") or local_env.get("DOTNET", ""))
+    local_env = toolchain_env.parse_local_env_sh(repo_root)
+    dotnet = toolchain_env.find_dotnet_bin(repo_root, local_env=local_env)
     if dotnet and Path(dotnet).exists():
-        dotnet_dir = str(Path(dotnet).parent)
+        env = toolchain_env.dotnet_subprocess_env(dotnet)
         env["DOTNET"] = dotnet
-        env.setdefault("DOTNET_ROOT", dotnet_dir)
-        env["PATH"] = dotnet_dir + os.pathsep + env.get("PATH", "")
+    else:
+        env = os.environ.copy()
+        env.setdefault("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
+        env.setdefault("DOTNET_NOLOGO", "1")
     # Prevent out-of-proc Roslyn compiler servers from holding inherited pipes open.
     env.setdefault("UseSharedCompilation", "false")
     env.setdefault("MSBUILDDISABLENODEREUSE", "1")
-    env.setdefault("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
-    env.setdefault("DOTNET_NOLOGO", "1")
     env.setdefault("LWsmf_QUIET_HUD", "1")
     return env
 
