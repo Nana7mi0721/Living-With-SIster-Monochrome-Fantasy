@@ -2745,21 +2745,36 @@ class MobileToolsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             cfg_file = t / "cfg.json"
-            default_cfg = release_tui.ReleaseConfig()
-            self.assertFalse(default_cfg.android_gradle_build)
-            self.assertEqual(release_tui.android_track_label(default_cfg), "零 Gradle 快轨")
+            legacy_cfg_file = t / "legacy_cfg.json"
+            bad_cfg_file = t / "bad_cfg.json"
+            legacy_cfg_file.write_text(json.dumps({"version": "0.1.0"}) + "\n", encoding="utf-8")
+            bad_cfg_file.write_text("{not-json", encoding="utf-8")
 
-            enabled_cfg = release_tui.ReleaseConfig(version="0.4.0", android_gradle_build=True)
-            self.assertEqual(release_tui.android_track_label(enabled_cfg), "Gradle + LwsmfAndroidImporter v2 插件")
-            release_tui.save_config(enabled_cfg, cfg_file)
-            loaded = release_tui.load_config(cfg_file)
-            self.assertTrue(loaded.android_gradle_build)
+            default_cfg = release_tui.ReleaseConfig()
+            self.assertTrue(default_cfg.android_gradle_build)
+            self.assertEqual(
+                release_tui.android_track_label(default_cfg),
+                "Gradle + LwsmfAndroidImporter v2 插件（默认完整包）",
+            )
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("LWSMF_ANDROID_GRADLE_BUILD", None)
+                self.assertTrue(release_tui.load_config(t / "missing.json").android_gradle_build)
+                self.assertTrue(release_tui.load_config(legacy_cfg_file).android_gradle_build)
+                self.assertTrue(release_tui.load_config(bad_cfg_file).android_gradle_build)
+
+            fast_cfg = release_tui.ReleaseConfig(version="0.4.0", android_gradle_build=False)
+            self.assertEqual(release_tui.android_track_label(fast_cfg), "零 Gradle 快轨（不含原生插件）")
+            release_tui.save_config(fast_cfg, cfg_file)
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("LWSMF_ANDROID_GRADLE_BUILD", None)
+                loaded_fast = release_tui.load_config(cfg_file)
+                self.assertFalse(loaded_fast.android_gradle_build)
 
             with mock.patch.dict(os.environ, {"LWSMF_ANDROID_GRADLE_BUILD": "0"}, clear=False):
-                self.assertFalse(release_tui.load_config(cfg_file).android_gradle_build)
+                self.assertFalse(release_tui.load_config(t / "missing.json").android_gradle_build)
             with mock.patch.dict(os.environ, {"LWSMF_ANDROID_GRADLE_BUILD": "1"}, clear=False):
-                missing_cfg = release_tui.load_config(t / "missing.json")
-                self.assertTrue(missing_cfg.android_gradle_build)
+                self.assertTrue(release_tui.load_config(cfg_file).android_gradle_build)
 
             win_tpl = t / "windows_release_x86_64.exe"
             and_tpl = t / "android_release.apk"
@@ -2799,46 +2814,84 @@ class MobileToolsTest(unittest.TestCase):
                 "git": {"branch": "master", "commit": "abc123", "dirty": 0},
             }
 
-            fast_cmd, _, _ = release_tui.build_platform_plan("android", default_cfg, fake_env, REPO_ROOT)
-            self.assertNotIn("--gradle-build", fast_cmd)
-            self.assertEqual(release_tui.validate_target_readiness("android", default_cfg, fake_env), [])
+            clean_proxy_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k.upper() not in ("HTTP_PROXY", "HTTPS_PROXY")
+            }
+            with mock.patch.dict(os.environ, clean_proxy_env, clear=True):
+                with mock.patch.object(
+                    release_tui.urllib.request,
+                    "getproxies",
+                    return_value={"http": "127.0.0.1:18888", "https": "https://proxy.example:8443"},
+                ):
+                    default_cmd, default_env, _ = release_tui.build_platform_plan("android", default_cfg, fake_env, REPO_ROOT)
+                    self.assertIn("--gradle-build", default_cmd)
+                    self.assertEqual(default_env["HTTP_PROXY"], "http://127.0.0.1:18888")
+                    self.assertEqual(default_env["http_proxy"], "http://127.0.0.1:18888")
+                    self.assertEqual(default_env["HTTPS_PROXY"], "https://proxy.example:8443")
+                    self.assertEqual(default_env["https_proxy"], "https://proxy.example:8443")
+                    self.assertEqual(release_tui.validate_target_readiness("android", default_cfg, fake_env), [])
 
-            gradle_cmd, _, _ = release_tui.build_platform_plan("android", enabled_cfg, fake_env, REPO_ROOT)
-            self.assertIn("--gradle-build", gradle_cmd)
-            self.assertEqual(release_tui.validate_target_readiness("android", enabled_cfg, fake_env), [])
+                    fast_cmd, fast_env, _ = release_tui.build_platform_plan("android", fast_cfg, fake_env, REPO_ROOT)
+                    self.assertNotIn("--gradle-build", fast_cmd)
+                    self.assertNotIn("HTTP_PROXY", fast_env)
+                    self.assertNotIn("HTTPS_PROXY", fast_env)
+                    self.assertEqual(release_tui.validate_target_readiness("android", fast_cfg, fake_env), [])
 
-            win_cmd, _, _ = release_tui.build_platform_plan("windows", enabled_cfg, fake_env, REPO_ROOT)
+                with mock.patch.object(release_tui.urllib.request, "getproxies", return_value={}):
+                    _, no_proxy_env, _ = release_tui.build_platform_plan("android", default_cfg, fake_env, REPO_ROOT)
+                    self.assertNotIn("HTTP_PROXY", no_proxy_env)
+                    self.assertNotIn("HTTPS_PROXY", no_proxy_env)
+
+            with mock.patch.dict(
+                os.environ,
+                {"HTTP_PROXY": "http://explicit:9000", "HTTPS_PROXY": "http://explicit-s:9001"},
+                clear=False,
+            ):
+                with mock.patch.object(
+                    release_tui.urllib.request,
+                    "getproxies",
+                    return_value={"http": "http://sys:1111", "https": "http://sys:2222"},
+                ):
+                    _, explicit_env, _ = release_tui.build_platform_plan("android", default_cfg, fake_env, REPO_ROOT)
+                    self.assertNotIn("HTTP_PROXY", explicit_env)
+                    self.assertNotIn("HTTPS_PROXY", explicit_env)
+
+            win_cmd, _, _ = release_tui.build_platform_plan("windows", default_cfg, fake_env, REPO_ROOT)
             self.assertNotIn("--gradle-build", win_cmd)
 
             no_sdk_env = dict(fake_env)
             no_sdk_env["android_sdk"] = None
             self.assertTrue(
-                any("Android SDK" in b for b in release_tui.validate_target_readiness("android", enabled_cfg, no_sdk_env))
+                any("Android SDK" in b for b in release_tui.validate_target_readiness("android", default_cfg, no_sdk_env))
             )
 
             with self.assertRaises(SystemExit) as cm:
                 release_tui.parse_args(["--android-gradle-build", "--no-android-gradle-build"])
             self.assertEqual(cm.exception.code, 2)
 
+            out_default = _io.StringIO()
+            with (
+                mock.patch.dict(os.environ, clean_proxy_env, clear=True),
+                mock.patch.object(release_tui, "CONFIG_PATH", t / "fresh_cfg.json"),
+                mock.patch.object(release_tui, "collect_environment", return_value=fake_env),
+                mock.patch.object(release_tui.urllib.request, "getproxies", return_value={}),
+                mock.patch.object(sys, "stdout", out_default),
+            ):
+                self.assertEqual(release_tui.main(["--build", "android", "--plan"]), 0)
+            self.assertIn("Gradle + LwsmfAndroidImporter v2 插件（默认完整包）", out_default.getvalue())
+            self.assertIn("--gradle-build", out_default.getvalue())
+
             out_fast = _io.StringIO()
             with (
-                mock.patch.object(release_tui, "CONFIG_PATH", cfg_file),
+                mock.patch.object(release_tui, "CONFIG_PATH", t / "fresh_cfg.json"),
                 mock.patch.object(release_tui, "collect_environment", return_value=fake_env),
                 mock.patch.object(sys, "stdout", out_fast),
             ):
                 self.assertEqual(release_tui.main(["--build", "android", "--plan", "--no-android-gradle-build"]), 0)
-            self.assertIn("零 Gradle 快轨", out_fast.getvalue())
+            self.assertIn("零 Gradle 快轨（不含原生插件）", out_fast.getvalue())
             self.assertNotIn("--gradle-build", out_fast.getvalue())
-
-            out_gradle = _io.StringIO()
-            with (
-                mock.patch.object(release_tui, "CONFIG_PATH", cfg_file),
-                mock.patch.object(release_tui, "collect_environment", return_value=fake_env),
-                mock.patch.object(sys, "stdout", out_gradle),
-            ):
-                self.assertEqual(release_tui.main(["--build", "android", "--plan", "--android-gradle-build"]), 0)
-            self.assertIn("Gradle + LwsmfAndroidImporter v2 插件", out_gradle.getvalue())
-            self.assertIn("--gradle-build", out_gradle.getvalue())
 
 
 if __name__ == "__main__":

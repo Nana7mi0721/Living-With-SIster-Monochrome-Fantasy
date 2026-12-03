@@ -24,6 +24,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -95,7 +96,7 @@ class ReleaseConfig:
     android_template: str = ""
     media_pak: str = ""
     android_mode: str = "debug"
-    android_gradle_build: bool = False
+    android_gradle_build: bool = True
     android_keystore: str = ""
     android_ks_user: str = "androiddebugkey"
     android_ks_pass: str = ""
@@ -129,7 +130,43 @@ class ReleaseConfig:
 
 
 def android_track_label(cfg: ReleaseConfig) -> str:
-    return "Gradle + LwsmfAndroidImporter v2 插件" if cfg.android_gradle_build else "零 Gradle 快轨"
+    return (
+        "Gradle + LwsmfAndroidImporter v2 插件（默认完整包）"
+        if cfg.android_gradle_build
+        else "零 Gradle 快轨（不含原生插件）"
+    )
+
+
+def _normalize_proxy_url(raw: str) -> str:
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if "://" not in cleaned:
+        return f"http://{cleaned}"
+    return cleaned
+
+
+def _inject_system_proxy_env(extra_env: dict[str, str]) -> None:
+    has_http = any(os.environ.get(k, "").strip() for k in ("HTTP_PROXY", "http_proxy"))
+    has_https = any(os.environ.get(k, "").strip() for k in ("HTTPS_PROXY", "https_proxy"))
+    if has_http and has_https:
+        return
+
+    try:
+        proxies = urllib.request.getproxies()
+    except Exception:  # noqa: BLE001
+        return
+    if not isinstance(proxies, dict):
+        return
+
+    http_val = _normalize_proxy_url(str(proxies.get("http") or proxies.get("all") or ""))
+    https_val = _normalize_proxy_url(str(proxies.get("https") or proxies.get("all") or ""))
+    if not has_http and http_val:
+        extra_env["HTTP_PROXY"] = http_val
+        extra_env["http_proxy"] = http_val
+    if not has_https and https_val:
+        extra_env["HTTPS_PROXY"] = https_val
+        extra_env["https_proxy"] = https_val
 
 
 def _parse_env_bool_override(name: str) -> bool | None:
@@ -188,9 +225,10 @@ def load_config(path: Path | None = None) -> ReleaseConfig:
     env_ks_pass = os.environ.get("LWSMF_ANDROID_KS_PASS", "")
     env_key_pass = os.environ.get("LWSMF_ANDROID_KEY_PASS", "")
     env_gradle = _parse_env_bool_override("LWSMF_ANDROID_GRADLE_BUILD")
+    default_gradle = bool(env_gradle) if env_gradle is not None else True
     if not target.is_file():
         return ReleaseConfig(
-            android_gradle_build=bool(env_gradle) if env_gradle is not None else False,
+            android_gradle_build=default_gradle,
             android_ks_pass=env_ks_pass,
             android_key_pass=env_key_pass,
         ).normalized()
@@ -198,7 +236,7 @@ def load_config(path: Path | None = None) -> ReleaseConfig:
         raw = json.loads(target.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return ReleaseConfig(
-                android_gradle_build=bool(env_gradle) if env_gradle is not None else False,
+                android_gradle_build=default_gradle,
                 android_ks_pass=env_ks_pass,
                 android_key_pass=env_key_pass,
             ).normalized()
@@ -208,10 +246,12 @@ def load_config(path: Path | None = None) -> ReleaseConfig:
         filtered["android_key_pass"] = env_key_pass
         if env_gradle is not None:
             filtered["android_gradle_build"] = env_gradle
+        elif "android_gradle_build" not in filtered:
+            filtered["android_gradle_build"] = True
         return ReleaseConfig(**filtered).normalized()
     except (OSError, ValueError, TypeError):
         return ReleaseConfig(
-            android_gradle_build=bool(env_gradle) if env_gradle is not None else False,
+            android_gradle_build=default_gradle,
             android_ks_pass=env_ks_pass,
             android_key_pass=env_key_pass,
         ).normalized()
@@ -623,6 +663,7 @@ def build_platform_plan(
             args.append("--allow-placeholder")
         if cfg.android_gradle_build:
             args.append("--gradle-build")
+            _inject_system_proxy_env(extra_env)
         return args, extra_env, warnings
 
     if target == "ios":
@@ -843,7 +884,7 @@ class UI:
             f"[bold]Windows 安装包:[/bold] {'[green]ZIP+Setup[/green]' if cfg.win_installer else '[yellow]仅 ZIP[/yellow]'}\n"
             f"[bold]定制模板:[/bold] {'[green]优先启用[/green]' if cfg.use_custom_templates else '[yellow]官方模板[/yellow]'}   "
             f"[bold]Android 签名:[/bold] [cyan]{cfg.android_mode.upper()}[/cyan]   "
-            f"[bold]Android 轨道:[/bold] {'[green]Gradle + LwsmfAndroidImporter v2 插件[/green]' if cfg.android_gradle_build else '[cyan]零 Gradle 快轨[/cyan]'}   "
+            f"[bold]Android 轨道:[/bold] {'[green]Gradle + LwsmfAndroidImporter v2 插件（默认完整包）[/green]' if cfg.android_gradle_build else '[yellow]零 Gradle 快轨（不含原生插件）[/yellow]'}   "
             f"[bold]2× HD 层:[/bold] {'[green]附加[/green]' if cfg.include_hd else '[dim]关闭[/dim]'}\n"
             f"[bold]缺失图标占位:[/bold] {'[yellow]允许[/yellow]' if cfg.allow_placeholder_icons else '[green]禁止（严格）[/green]'}"
         )
@@ -1115,7 +1156,7 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
             f"[7] Android 构建签名模式    : {cfg.android_mode} ({cfg.android_keystore or '自动调试密钥'})",
             f"[8] iOS 引擎壳 IPA 路径     : {cfg.ios_engine_ipa or '未设置'}",
             f"[9] 缺失 _publish 允许占位  : {'允许（仅测试）' if cfg.allow_placeholder_icons else '禁止（正式发包推荐）'}",
-            f"[10] Android Gradle 构建轨  : {android_track_label(cfg)}",
+            f"[10] Android Gradle 完整构建轨: {android_track_label(cfg)}",
             "[0] 保存并返回主菜单",
         ]
         for line in options:
@@ -2093,14 +2134,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_const",
         const=True,
         default=None,
-        help="开启 Gradle + LwsmfAndroidImporter v2 插件构建（传 --gradle-build）",
+        help="开启 Gradle + LwsmfAndroidImporter v2 插件完整构建（默认开启，传 --gradle-build）",
     )
     gradle_group.add_argument(
         "--no-android-gradle-build",
         dest="android_gradle_build",
         action="store_const",
         const=False,
-        help="使用零 Gradle 快轨导出 Android（不传 --gradle-build）",
+        help="改用零 Gradle 快轨导出 Android（不含原生插件，不传 --gradle-build）",
     )
     parser.add_argument("--android-keystore", default="", help="Android Release Keystore 路径")
     parser.add_argument("--android-ks-user", default="", help="Android Keystore Alias")
