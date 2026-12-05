@@ -11,14 +11,14 @@
 
 | 顺序 | 文档 | 用途 |
 | --- | --- | --- |
-| 1 | [`DECISIONS.md`](DECISIONS.md) | 已拍板决策（D-01..D-124）、`.sav` 边界、技术栈口径 |
+| 1 | [`DECISIONS.md`](DECISIONS.md) | 已拍板决策（D-01..D-126）、`.sav` 边界、技术栈口径 |
 | 2 | [`PLAN.md`](PLAN.md) | M0–M5 总体路线、当前阶段任务与退出标准 |
 | 3 | [`handoffs/M1_HANDOFF.md`](handoffs/M1_HANDOFF.md) | **M1 验收交接**：切片运行链、存读档续跑、证据与边界 |
 | 4 | [`handoffs/M0_HANDOFF.md`](handoffs/M0_HANDOFF.md) | **M0 验收交接文档**：环境门禁、对账证据、`.sav` 导入、Oracle 对拍 |
 | 5 | [`DATA_CONTRACT.md`](DATA_CONTRACT.md) | 离线转换数据契约（manifest / programs / database / save） |
 | 6 | [`OPCODE_TEST_PLAN.md`](OPCODE_TEST_PLAN.md) | Top 5 高频 opcode（`401, 210, 121, 111, 180`）测试与执行规约 |
 | 7 | [`LEGACY_RUST_AUDIT.md`](LEGACY_RUST_AUDIT.md) | 22 项旧 Rust 缺陷与 Godot 护栏 |
-| 8 | [`../../oracle/TRACE_CONTRACT.md`](../../oracle/TRACE_CONTRACT.md) | Rust Oracle 与 Godot EventVM 对拍格式规范 |
+| 8 | [`../../oracle/TRACE_CONTRACT.md`](../../oracle/TRACE_CONTRACT.md) | 历史 Rust Oracle（`rust-oracle` 分支，只读归档）与 Godot EventVM 对拍格式规范 |
 | 9 | [`handoffs/M5_HANDOFF.md`](handoffs/M5_HANDOFF.md) | **M5 收口交接**：转换引导、发布包、性能证据、存档回退与 90 天 soak |
 | 10 | [`RELEASE.md`](RELEASE.md) | **M5-A 发布说明**：导出预设、打包脚本、发布审计与实测记录 |
 | 11 | [`UI_UX_GROUND_TRUTH_SPEC.md`](UI_UX_GROUND_TRUTH_SPEC.md) | **UI/UX 真相规格书**：系统字体、窗口皮肤、槽位层级、动效模式与代码审计 |
@@ -32,7 +32,7 @@
 - 数据：Python 离线转换器；游戏运行时只读 `game_data/`，不解析 `.wolf/.dat/.mps`。
 - 内容：550 个公共事件、73 个地图事件、169,831 条真实指令、9 个结局与 DLC。
 - 存档：原版 `.sav` 尽力导入；新版本保存 VM/地图事件/对话/RNG/立绘/音频三轨，原子写入。
-- 验证：Rust Oracle 保留到 M4；Godot 侧做 trace、截图和全内容覆盖回归。
+- 验证：Rust Oracle 已于 M4 后归档至 `rust-oracle` 分支，仅作历史证据；Godot 侧做 trace、截图和全内容覆盖回归。
 
 完整口径见 [`DECISIONS.md`](DECISIONS.md)。
 

@@ -103,7 +103,7 @@ Living-With-Sister-Monochrome-Fantasy/
 ├── converter/               # Python 离线数据工具：将 WOLF 原始二进制转换为 JSON 字节码
 ├── docs/                    # 完整工程技术规范、架构决策与排查报告
 │   ├── engine/              # WOLF Opcode 指令集规格与底层契约
-│   ├── godot/               # Godot 阶段权威入口与 D-01..D-124 架构决策（含 handoffs/）
+│   ├── godot/               # Godot 阶段权威入口与 D-01..D-126 架构决策（含 handoffs/）
 │   ├── milestones/          # M1 至 M13 各阶段交付记录
 │   ├── archive/             # 历史归档区（旧路线图、旧 Rust 规划与退役审计）
 │   ├── release/             # 资产审计、发版说明、跨端传档指南与打包文档
@@ -190,7 +190,7 @@ bash tools/godot_check.sh
 
 | 专题领域 | 入口文档 | 核心内容 |
 | :--- | :--- | :--- |
-| **架构决策** | [docs/godot/DECISIONS.md](docs/godot/DECISIONS.md) | D-01 至 D-124 核心拍板决策，定义 C# 内核、GDScript 分工与跨端方案 |
+| **架构决策** | [docs/godot/DECISIONS.md](docs/godot/DECISIONS.md) | D-01 至 D-126 核心拍板决策，定义 C# 内核、GDScript 分工与跨端方案 |
 | **执行计划** | [docs/godot/PLAN.md](docs/godot/PLAN.md) | M0 至 M5 路线规划与最终发布验收标准 |
 | **引擎规范** | [docs/engine/README.md](docs/engine/README.md) | WOLF Opcode 指令集规格、格式契约与系统规范 |
 | **审查台账** | [docs/reviews/README.md](docs/reviews/README.md) | 代码审查、全量审计与多平台修复台账 |

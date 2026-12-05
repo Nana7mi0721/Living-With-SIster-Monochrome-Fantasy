@@ -8,6 +8,7 @@
 
 | 文档 | 审查日期 | 范围与主题 | 关键结论与状态 |
 | :--- | :---: | :--- | :--- |
+| [lwsmf_post_release_remediation_2026_12_05.md](lwsmf_post_release_remediation_2026_12_05.md) | 2026-12-05 | **发版后整改清单（基线 `8facbf1c`）闭环报告** | **Wave 1–2 + P2-1 已闭环，P2-2 基本完成**：媒体/版权口径统一、LAN 403 熔断与 `X-Upload-Token`、vendor 与审查编号清理、`ScriptedInput` 语义解耦、7 份零售 `.sav` 基线、游戏专用补丁清单、C# 无商业数据单测、Rust workspace 归档至 `rust-oracle`、`LanSaveUploadServer` 与 `PlayOverlays` 模块化拆分；仅剩历史 review 归档 |
 | [playtime_seconds_and_save1_label_fix_2026_12_05.md](playtime_seconds_and_save1_label_fix_2026_12_05.md) | 2026-12-05 | **WOLF 游玩时长秒/帧换算与 CE94 `save1自动存档` 精确对齐** | **目标门禁通过**：`SaveData09..12` 原始秒值验证 60× 缩小时长根因；导入/导出按秒对称换算；`save1` 从 `(48,86)` 精确对齐 `(70,105)`，覆盖 `relative` 与 Move 分支；`SaveImportTest`、`PictureStateTest` 312/314 全绿；全量门禁两项失败已定位为本机 `SaveData01.sav` 被真实进度覆盖，远端 CI #92 为成功 |
 | [lwsmf_prerelease_full_audit_e3c991e5.md](lwsmf_prerelease_full_audit_e3c991e5.md) | 2026-12-03 | **基线 `e3c991e5` 发版前全量审查与工具链/文档疏通报告** | **正在整改**：覆盖核心 VM/呈现/工具链/CI/283 份文档，检出 3 P0、12 P1（含 `save1自动存档`）、11 P2 与 72 处文档死链 |
 | [lwsmf_final_acceptance_review_b089c073.md](lwsmf_final_acceptance_review_b089c073.md) | 2026-12-03 | **提交 `b089c073`（`D-119`–`D-121`）终审验收与整改报告** | **已闭环**：检出的 `0 P0 / 1 P1 + 3 P2`（Android Sharesheet UUID 子目录保名与递归清理、导出并发单飞守卫、Android LAN IP 预热/锁幂等与 iOS TN3179 全广播网卡探测）均已在本轮整改并通过全量静态与门禁验收；真机 `needs-runtime` 项待侧载实测 |
