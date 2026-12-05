@@ -1,4 +1,4 @@
-"""指令流读取：与 crates/wolf-format/src/command.rs 逐字节等价。
+"""指令流读取：与历史 `rust-oracle` 分支的 wolf-format command 参考实现逐字节等价。
 
 一个槽（slot）的布局：
     u8  param_count          0 = 空槽

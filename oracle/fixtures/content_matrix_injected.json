@@ -1,6 +1,6 @@
 {
   "source": "docs/research/M13_CONTENT_MATRIX.md §1.2",
-  "note": "Shared single source of truth for the 18 condition-injection cases (16 DLC + 特4 two blocks) and their 15 in-event opcode-111 gate payloads. Rust crates/wolf-game/tests/m13_random_events_injected.rs and C# godot/tests/ContentMatrixTest.cs both read this file.",
+  "note": "Shared single source of truth for the 18 condition-injection cases (16 DLC + 特4 two blocks) and their 15 in-event opcode-111 gate payloads. The historical Rust test m13_random_events_injected.rs is archived on the rust-oracle branch; the active C# godot/tests/ContentMatrixTest.cs reads this file.",
   "cases": [
     {
       "label": "#10",

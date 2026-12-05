@@ -1,4 +1,4 @@
-"""WOLF 地图文件 .mps 解析：与 crates/wolf-format/src/mps.rs 逐字节等价。
+"""WOLF 地图文件 .mps 解析：与历史 `rust-oracle` 分支的 wolf-format mps 参考实现逐字节等价。
 
 布局（全部小端、无填充）：
 

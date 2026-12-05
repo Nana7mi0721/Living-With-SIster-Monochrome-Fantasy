@@ -52,7 +52,8 @@ python tools/run_godot_test.py res://tests_gd/GameRootTest.tscn --timeout 60
 
 - **测试调用禁令**：严禁 agent 直接裸跑 `godot --headless ...`，也严禁将裸测试丢入后台重定向到 `output.txt` 后轮询等待；单个测试场景必须走 `python tools/run_godot_test.py <scene> --timeout 60`（M13 长回放给 `--timeout 180 --quit-after 0`），全量回归必须走 `bash tools/godot_check.sh`。
 
-> **注意**：旧 Rust 代码（`crates/`）仅作为开发期 Oracle 比对参考，不再作为 Godot 运行时的直接交付物。
+> **注意**：旧 Rust 代码已归档至 `rust-oracle` 分支（标签 `archive/rust-oracle-v0.1`），仅作历史 Oracle 证据；
+> 主分支不再包含、维护或同步 Rust workspace，日常开发与发布只使用 C#/.NET 运行时。
 
 ---
 

@@ -16,7 +16,6 @@
 | `audit_programs_static.py` | Python 3 | 离线静态扫描 `game_data/programs.json`，检测高危 Opcode、循环条件与事件安全 |
 | `audit_cross_platform_assets.py` | Python 3 | 跨平台（Windows / Android / iOS）素材与字体兼容性静态审查 |
 | `lint_decisions.py` | Python 3 | 校验 `docs/godot/DECISIONS.md` 编号规范与全仓现行 Markdown 相对文件链接有效性 |
-| `refresh_m4_oracle.sh` | Bash + Cargo | 重新生成 M4 Rust 轨迹夹具（仅当与 C# 100% 一致时更新） |
 | `make_asset_stub.py` | Python 3 | 自动化生成离线测试用的占位桩（Asset Stub）数据 |
 | `visual_regression.py` | Python 3 | 基于 SSIM 算法的图层渲染与立绘像素级视觉回归测试 |
 | `test_release_tui.py` | Python 3 | `release_tui.py` 交互配置、平台计划与产物验真单元测试 |
@@ -61,6 +60,6 @@
 
 | 脚本/目录 | 平台 | 说明 |
 | :--- | :--- | :--- |
-| `dev/` | Bash / PowerShell | 离线开发期环境辅助脚本归档目录（`env.sh`、`env.ps1`、`setpath.ps1`，用于配置 Rust/CMake/FFmpeg 等辅助工具链 PATH，不参与 Godot 发包） |
+| `dev/` | Bash / PowerShell | 离线开发期环境辅助脚本归档目录（`env.sh`、`env.ps1`、`setpath.ps1`，用于配置历史 Rust/CMake/FFmpeg 等辅助工具链 PATH，不参与 Godot 发包） |
 | `local.env.sh` | Bash | 本机私有（已 `.gitignore`）：供本地覆盖 `GODOT`、`DOTNET` 等工具路径 |
 | `wolfcap.ps1` | PowerShell | 窗口捕获与运行时调试分析辅助脚本 |

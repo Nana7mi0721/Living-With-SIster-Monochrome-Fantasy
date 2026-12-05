@@ -1,5 +1,10 @@
 # Living With Sister Monochrome Fantasy —— Rust 重写架构设计
 
+> **历史文档（Rust 重写期架构）**：本文件记录 2026 年 Rust 原型的架构设计与格式结论。
+> Rust workspace 已于 2026-12-05 归档至 `rust-oracle` 分支（标签 `archive/rust-oracle-v0.1`），
+> 主分支不再包含或同步 Rust 代码；现行运行时与权威规范见 [godot/README.md](godot/README.md)
+> 与 [godot/DECISIONS.md](godot/DECISIONS.md)。
+
 > 目标：用 Rust 从零实现一个能直接读取本作 `Data/` 目录（WOLF RPG Editor v3 / ウディタ 归档）并**逐帧等价**复现游戏的运行时。
 > 本文档是开工依据（可执行设计），不是概览。每个关键决策都写明「为什么选 A 不选 B」。
 > 文中格式结论来自对真实游戏文件的实测 + 已 vendor 的参考实现；未能确证的项一律标注 **TODO(verify)**。

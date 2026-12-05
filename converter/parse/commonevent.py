@@ -1,4 +1,4 @@
-"""CommonEvent.dat 解析：与 crates/wolf-format/src/commonevent.rs 逐字节等价。
+"""CommonEvent.dat 解析：与历史 `rust-oracle` 分支的 wolf-format commonevent 参考实现逐字节等价。
 
 布局（全部小端、无填充）：
     [6]   MAGIC = [0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C]

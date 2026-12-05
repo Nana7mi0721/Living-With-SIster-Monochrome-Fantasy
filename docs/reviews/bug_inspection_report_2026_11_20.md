@@ -79,7 +79,7 @@
   2. 键盘检查了 `CANCEL_KEYS` 并追加了 `MASK_CANCEL`；
   3. **右键（`right_pressed` 或 `MOUSE_BUTTON_RIGHT`）完全没有参与 `held_mask()` 计算！也没有任何 `_right_click_latch`！**
 - **历史铁证**：
-  在项目早期的 Rust CLI 实现 [play.rs](../../crates/wolf-cli/src/play.rs#L538-L543) 中，曾专门对该问题进行了修复：
+  在项目早期的 Rust CLI 实现（`rust-oracle` 分支 `crates/wolf-cli/src/play.rs`，`L538-L543`）中，曾专门对该问题进行了修复：
   ```rust
   // Wofl RPG uses RMB as cancel in menus and message advance
   if mouse_buttons & 2 != 0 {

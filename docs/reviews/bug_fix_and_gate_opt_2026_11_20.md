@@ -32,7 +32,7 @@
 
 ## 3. Oracle 对齐与 Trace 夹具重生成
 
-- 同步更新 Rust Oracle（[exec.rs](../../crates/wolf-vm/src/exec.rs)、[text.rs](../../crates/wolf-vm/src/text.rs)），`cargo test -p wolf-vm` 全部 `145` 项测试通过（`95 + 5 + 4 + 7 + 4 + 5 + 10 + 15`）。
+- 同步更新 Rust Oracle（`rust-oracle` 分支 `crates/wolf-vm/src/exec.rs`、`crates/wolf-vm/src/text.rs`），`cargo test -p wolf-vm` 全部 `145` 项测试通过（`95 + 5 + 4 + 7 + 4 + 5 + 10 + 15`）。
 - 为 [RouteTraceTest.cs](../../godot/tests/RouteTraceTest.cs) 的 `RouteHost` 补齐图片槽跟踪与 `PictureStateInternal`（与 `route.rs` / [M4FullRouteTraceTest.cs](../../godot/tests/M4FullRouteTraceTest.cs) 一致）。
 - 重新生成三份 Oracle 参考夹具并与 C# Trace 对拍 100% 一致：
   - `oracle/fixtures/samplemapa_event0_418_rust_trace.json`：`2461/2461` 步一致；

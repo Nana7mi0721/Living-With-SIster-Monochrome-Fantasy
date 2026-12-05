@@ -1,8 +1,8 @@
 # TEXT_SPEC — 消息文本（opcode 101）的标记语法与词法契约
 
-本文是 [crates/wolf-format/src/messagetext.rs](../../crates/wolf-format/src/messagetext.rs) 的规格书：
-它定义「消息字符串里那些反斜杠到底是什么」，记录**本作实际用到哪几个**，并给出运行时
-（wolf-render / wolf-vm）消费 token 的推荐方式。
+本文定义「消息字符串里那些反斜杠到底是什么」，记录**本作实际用到哪几个**，并给出运行时消费
+token 的推荐方式。历史 Rust 参考实现位于 `rust-oracle` 分支的
+`crates/wolf-format/src/messagetext.rs`（只读归档，主分支不再同步）。
 
 ---
 

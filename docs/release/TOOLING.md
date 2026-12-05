@@ -1,5 +1,9 @@
 # TOOLING — 本机已安装工具链清单
 
+> **历史记录（Rust 原型期）**：本清单记录 2026 年 Rust 原型开发期的本机工具链安装。
+> Rust workspace 已归档至 `rust-oracle` 分支，主分支不再构建、维护或同步 Rust 代码，
+> 现行构建与发布流程见 `README.md`、`docs/godot/RELEASE.md` 与 `CONTRIBUTING.md`。
+
 > 生成于本次会话（m00934 用户请求：「那么你先下载对接下来工作有帮助好便利的相关工具，请尽情安装」）。
 > 所有工具安装在项目内 `tools/` 下，不污染系统目录；PATH 已写入**用户级**环境变量。
 

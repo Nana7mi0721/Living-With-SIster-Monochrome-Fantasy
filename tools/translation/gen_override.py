@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-r"""Build the runtime text-overlay table for the Rust engine.
+r"""Build the runtime text-overlay table for the archived Rust engine (`rust-oracle` branch).
 
 Reads the per-line A/B sheet (work/translation/final/wolf_text_AB.jsonl) and writes
 work/translation/final/wolf_override.tsv: event<TAB>pc<TAB>text, consumed by
@@ -29,7 +29,7 @@ BS = chr(92)
 SRC = "work/translation/final/wolf_text_AB.jsonl"
 OUT = "work/translation/final/wolf_override.tsv"
 
-# Escape codes the WOLF tokeniser understands (crates/wolf-format/src/messagetext.rs).
+# Escape codes the WOLF tokeniser understands (historical `rust-oracle` branch: wolf-format messagetext).
 WOLF_CODES = {
     "E", "e", "c", "C", "f", "f+", "v", "V", "self", "cself", "sys", "sysS",
     "s", "udb", "cdb", "sdb", "xy", "xyN", "wE", "cE", "cS", "cR", "fR",

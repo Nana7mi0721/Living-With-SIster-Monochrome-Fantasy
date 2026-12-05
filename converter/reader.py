@@ -1,7 +1,7 @@
 """WOLF v3 二进制游标。
 
-语义与 crates/wolf-format/src/bytes.rs 一一对应，任何偏移改动都必须两边同时改，
-否则对账会失败。字符串规则：t_str 是 u32 小端字节长度（含结尾 NUL）+ 载荷。
+格式语义以历史 `rust-oracle` 分支的 wolf-format 参考实现为准；主分支只维护本实现，
+不再同步 Rust 代码。字符串规则：t_str 是 u32 小端字节长度（含结尾 NUL）+ 载荷。
 """
 from __future__ import annotations
 

@@ -52,7 +52,7 @@
 
 | 编号 | 审计建议 | 保留原设计的依据与验证 |
 | :--- | :--- | :--- |
-| **P1-6** | `AutoEvents.cs:116-117` 在 `LoopVisualPainters == false` 时补充 `!alive` 守卫 | 实机模式（`!ScriptedInput`）由 `GameSession.cs:310` 设 `LoopVisualPainters = true`，走 `AutoEvents.cs:109-113` 已含 `!alive` 守卫；`LoopVisualPainters == false` 专用于脚本对拍模式，必须与 [auto_events.rs](../../crates/wolf-game/src/auto_events.rs#L278) 保持上升沿一致。实测若在此分支加入 `!alive`，`35/38 M4FullRouteTrace` 在 frame 2307（`CE242`）即与 Oracle 产生分歧；保留原样后 989,439 步 100% 通过。 |
+| **P1-6** | `AutoEvents.cs:116-117` 在 `LoopVisualPainters == false` 时补充 `!alive` 守卫 | 实机模式（`!ScriptedInput`）由 `GameSession.cs:310` 设 `LoopVisualPainters = true`，走 `AutoEvents.cs:109-113` 已含 `!alive` 守卫；`LoopVisualPainters == false` 专用于脚本对拍模式，必须与 `rust-oracle` 分支 `crates/wolf-game/src/auto_events.rs` 保持上升沿一致。实测若在此分支加入 `!alive`，`35/38 M4FullRouteTrace` 在 frame 2307（`CE242`）即与 Oracle 产生分歧；保留原样后 989,439 步 100% 通过。 |
 | **P2-11** | `SaveCodec.cs:378` 在 `WaitKind == Child` 时拦截 `!byId.ContainsKey(inst.WaitChild)` | 存档 UI 子协程（`CE14 -> CE131`）及旧版存档可能省略已过滤子实例，`GameSession.ClearMissingChildWaits()` 负责在读档后显式释放调用者（见 `GameSession.cs:1515-1525` 与 `SaveLoadTest.cs:519-540`）。`SaveCodec.ValidInstance` 已严格拒绝 `WaitChild <= 0 || WaitChild == Id`；保留原放行+恢复契约后 `SaveLoadTest` 173/173 全通过。 |
 
 ---
