@@ -1,0 +1,1519 @@
+class_name PlayOverlaysBase
+extends Control
+## Front-end overlays attached to GameRoot: Toast, Fault Modal, F9 Backlog,
+## F12 Return-to-Title Confirm, Save Overwrite Confirm, Quit Confirm, Save Transfer,
+## Mobile Quick Drawer, and F2/F3 HUDs.
+
+signal backlog_closed
+signal drawer_closed
+signal title_confirmed
+signal title_cancelled
+signal fault_export_requested
+signal fault_recover_requested
+signal fault_restart_requested
+signal fault_modal_closed
+signal save_overwrite_confirmed(slot: int, pointer_pos: Vector2, is_pointer: bool)
+signal save_load_confirmed(slot: int)
+signal save_overwrite_cancelled
+signal quit_confirmed
+signal quit_cancelled
+signal save_transfer_closed
+signal save_transfer_imported(count: int)
+signal import_batch_acknowledged(batch_id: String)
+signal save_page_return_title_requested
+signal save_page_transfer_requested
+signal drawer_action_requested(action: String)
+
+const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive.gd")
+const _QrCodeGenerator := preload("res://presentation_gd/QrCodeGenerator.gd")
+const _IosFilePickerBridge := preload("res://presentation/IosFilePickerBridge.cs")
+const _LanSaveUploadServer := preload("res://presentation/LanSaveUploadServer.cs")
+
+const BACKLOG_LIMIT := 200
+const BACKLOG_LINE_STEP := 24
+const MILESTONE_VARS := [40, 42, 44, 53, 503, 531, 550]
+const SAVE_ARCHIVE_MAX_BYTES := 256 * 1024 * 1024
+const SAVE_ARCHIVE_MAX_ENTRIES := 256
+const SAVE_ARCHIVE_MAX_ENTRY_BYTES := 32 * 1024 * 1024
+const MAX_VISIBLE_SAVE_SLOTS := 32
+const IMPORT_SLOT_PAGE_SIZE := 8
+const IMPORT_SLOT_PAGE_COUNT := 4
+const TOUCH_SCROLL_DRAG_THRESHOLD_PX := 12.0
+const URI_COPY_CHUNK_BYTES := 1024 * 1024
+const MOBILE_HINTS_PATH := "user://mobile_hints.cfg"
+
+var _toast_label: Label
+var _toast_until := 0
+var _safe_insets := {"left": 0.0, "top": 0.0, "right": 0.0, "bottom": 0.0}
+
+var _backlog: Array[String] = []
+var _backlog_root: Control
+var _backlog_panel: PanelContainer
+var _backlog_header: Label
+var _backlog_label: Label
+var _backlog_scroll: ScrollContainer
+var _backlog_close_btn: Button
+var _backlog_open := false
+
+var _title_confirm_root: Control
+var _title_confirm_open := false
+var _title_cancel_button: Button
+
+var _save_confirm_root: Control
+var _save_confirm_title: Label
+var _save_confirm_label: Label
+var _save_confirm_save_btn: Button
+var _save_confirm_load_btn: Button
+var _save_confirm_cancel: Button
+var _save_confirm_open := false
+var _save_confirm_slot := 0
+var _save_confirm_pos := Vector2.ZERO
+var _save_confirm_is_pointer := false
+var _save_confirm_slot_exists := true
+var _save_confirm_is_load_mode := false
+
+var _quit_confirm_root: Control
+var _quit_confirm_cancel: Button
+var _quit_confirm_open := false
+
+var _save_bar_root: PanelContainer
+var _save_bar_button: Button
+var _save_bar_in_title := false
+var _save_bar_last_sig := ""
+
+var _transfer_root: Control
+var _transfer_title: Label
+var _transfer_status: Label
+var _transfer_list: Label
+var _transfer_import_btn: Button
+var _transfer_export_btn: Button
+var _transfer_lan_qr_btn: Button
+var _transfer_close_btn: Button
+var _transfer_main_view: VBoxContainer
+var _transfer_lan_qr_view: VBoxContainer
+var _lan_qr_texture_rect: TextureRect
+var _lan_guide_label: Label
+var _lan_url_label: Label
+var _lan_nic_label: Label
+var _lan_copy_btn: Button
+var _lan_switch_nic_btn: Button
+var _lan_retry_btn: Button
+var _lan_back_btn: Button
+var _transfer_batch_view: VBoxContainer
+var _transfer_batch_info: Label
+var _transfer_batch_warn: Label
+var _transfer_batch_confirm_btn: Button
+var _transfer_batch_cancel_btn: Button
+var _transfer_slot_pick_view: VBoxContainer
+var _transfer_slot_pick_info: Label
+var _transfer_slot_page_lbl: Label
+var _transfer_slot_prev_btn: Button
+var _transfer_slot_next_btn: Button
+var _transfer_slot_list_box: VBoxContainer
+var _transfer_slot_scroll: ScrollContainer
+var _transfer_slot_confirm_btn: Button
+var _transfer_slot_cancel_btn: Button
+var _transfer_export_step1_view: VBoxContainer
+var _transfer_export_all_btn: Button
+var _transfer_export_slot_list: VBoxContainer
+var _transfer_export_slot_scroll: ScrollContainer
+var _transfer_list_scroll: ScrollContainer
+var _transfer_batch_scroll: ScrollContainer
+var _transfer_export_step2_view: VBoxContainer
+var _transfer_export_scope_lbl: Label
+var _transfer_export_fmt_col: VBoxContainer
+var _transfer_fmt_steam_btn: Button
+var _transfer_fmt_dlsite_btn: Button
+var _transfer_fmt_hbox_btn: Button
+var _transfer_fmt_native_btn: Button
+var _transfer_android_export_box: VBoxContainer
+var _transfer_android_export_label: Label
+var _transfer_android_share_btn: Button
+var _transfer_android_local_btn: Button
+var _transfer_android_fallback_hint: Label
+var _transfer_open := false
+var _transfer_view := "main"
+var _transfer_save_dir := ""
+var _transfer_session: Object = null
+var _transfer_selected_slot := 1
+var _transfer_slot_page := 0
+var _transfer_existing_slots_cache: Dictionary = {}
+var _export_scope := "all"
+var _export_slot := 1
+var _export_format_id := "steam.wolf"
+var _pending_android_export_name := ""
+var _pending_android_export_filters: PackedStringArray = PackedStringArray()
+var _android_export_temp_dir := ""
+var _android_retired_export_dirs: Array[String] = []
+var _android_export_seq: int = 0
+var _android_export_in_flight := false
+var _pending_import_path := ""
+var _pending_import_is_temp := false
+var _pending_orig_leaf := ""
+var _pending_import_info: Dictionary = {}
+var _pending_import_batch_id := ""
+var _pending_import_source := ""
+var _pending_multi_items: Array[Dictionary] = []
+var _file_dialog: FileDialog
+var _file_dialog_mode := ""
+var _ios_picker: Object = null
+var _ios_lan_bridge: Object = null
+var _ios_lan_bridge_override: Object = null
+var _ios_picker_mode := ""
+var _ios_picker_last_error := ""
+var _ios_export_temp_dir := ""
+var _ios_feature_override: int = -1
+var _android_feature_override: int = -1
+var _native_file_dialog_override: int = -1
+var _android_importer_override: Object = null
+var _lan_server: Object = null
+var _lan_server_active := false
+var _lan_android_monitoring := false
+var _lan_urls: PackedStringArray = PackedStringArray()
+var _lan_url_index := 0
+var _lan_ip_labels: Dictionary = {}
+var _lan_staging_root_override := ""
+var _touch_scroll_target: ScrollContainer = null
+var _touch_scroll_finger: int = -1
+var _touch_scroll_start_y: float = 0.0
+var _touch_scroll_last_y: float = 0.0
+var _touch_scroll_dragging := false
+
+var _drawer_root: Control
+var _drawer_panel: PanelContainer
+var _drawer_scroll: ScrollContainer
+var _drawer_tab: Button
+var _drawer_perf_btn: Button
+var _drawer_scale_btn: Button
+var _drawer_title_btn: Button
+var _drawer_quicksave_btn: Button
+var _drawer_quickload_btn: Button
+var _drawer_open := false
+var _touch_ui_enabled := false
+var _drawer_tab_context := "hidden"
+var _drawer_last_sig := ""
+var _drawer_gesture_card: PanelContainer
+var _drawer_gesture_dismissed := false
+var _mobile_hints_path := MOBILE_HINTS_PATH
+var _mobile_hints_loaded := false
+
+var _fault_root: Control
+var _fault_reason: Label
+var _fault_hint: Label
+var _fault_recover_button: Button
+var _fault_close_button: Button
+var _diagnostics_path := ""
+
+var _stats_root: PanelContainer
+var _stats_label: Label
+var _stats_open := false
+
+var _debug_root: PanelContainer
+var _debug_label: Label
+var _debug_open := false
+
+
+func _init() -> void:
+	name = "PlayOverlays"
+	mouse_filter = Control.MOUSE_FILTER_IGNORE
+	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	z_index = 95
+	var ui_theme := Theme.new()
+	ui_theme.default_font = UiSkin.font()
+	theme = ui_theme
+	_build_toast()
+	_build_title_confirm()
+
+
+func _build_toast() -> void:
+	_toast_label = Label.new()
+	_toast_label.name = "Toast"
+	_toast_label.position = Vector2(312, 64)
+	_toast_label.size = Vector2(400, 40)
+	_toast_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_toast_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_toast_label.add_theme_font_size_override("font_size", 18)
+	_toast_label.add_theme_color_override("font_color", Color(1, 0.94, 0.75))
+	_toast_label.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.9))
+	_toast_label.add_theme_constant_override("outline_size", 4)
+	_toast_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_toast_label.z_index = 95
+	_toast_label.visible = false
+	add_child(_toast_label)
+
+
+func show_toast(text: String) -> void:
+	if _toast_label == null:
+		return
+	_toast_label.text = text
+	_toast_label.visible = true
+	_toast_until = Time.get_ticks_msec() + 1500
+
+
+func tick_toast() -> void:
+	if _toast_label == null or not _toast_label.visible:
+		return
+	if Time.get_ticks_msec() >= _toast_until:
+		_toast_label.visible = false
+
+
+func is_toast_active() -> bool:
+	return _toast_label != null and _toast_label.visible
+
+
+# ---- F9 Backlog ----------------------------------------------------------
+
+func _build_backlog_overlay() -> void:
+	var shell := _create_modal_shell("MessageBacklog", 120, 0.78, Vector2.ZERO, false, [14, 14, 14, 14], 8, [60, 40, 60, 40])
+	_backlog_root = shell["root"]
+	_backlog_panel = shell["panel"]
+	var column: VBoxContainer = shell["column"]
+	_layout_backlog_overlay()
+
+	var header := Label.new()
+	_backlog_header = header
+	header.text = "消息回顾（最近 %d 条，只读；↑/↓ 或 W/S 行滚动，PageUp/PageDown 翻页）" % BACKLOG_LIMIT
+	header.add_theme_font_override("font", UiSkin.font())
+	header.add_theme_font_size_override("font_size", 18)
+	column.add_child(header)
+
+	_backlog_scroll = ScrollContainer.new()
+	_backlog_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_backlog_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	column.add_child(_backlog_scroll)
+
+	_backlog_label = Label.new()
+	_backlog_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_backlog_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_backlog_label.add_theme_font_override("font", UiSkin.font())
+	_backlog_label.add_theme_font_size_override("font_size", 16)
+	_backlog_scroll.add_child(_backlog_label)
+
+	var footer := HBoxContainer.new()
+	footer.alignment = BoxContainer.ALIGNMENT_END
+	column.add_child(footer)
+	var close_button := Button.new()
+	_backlog_close_btn = close_button
+	close_button.text = "关闭" if _touch_ui_enabled else "关闭（F9/Esc）"
+	close_button.add_theme_font_override("font", UiSkin.font())
+	close_button.pressed.connect(close_backlog)
+	footer.add_child(close_button)
+	_sync_touch_hint_labels()
+
+
+func push_backlog(text: String) -> void:
+	var entry := text.strip_edges()
+	if entry.is_empty():
+		return
+	_backlog.append(entry)
+	while _backlog.size() > BACKLOG_LIMIT:
+		_backlog.pop_front()
+
+
+func clear_backlog() -> void:
+	_backlog.clear()
+	if _backlog_label != null:
+		_backlog_label.text = ""
+
+
+func backlog_size() -> int:
+	return _backlog.size()
+
+
+func backlog_open() -> bool:
+	return _backlog_open
+
+
+func open_backlog() -> void:
+	if _title_confirm_open:
+		return
+	if _backlog_root == null:
+		_build_backlog_overlay()
+	if _backlog_label == null:
+		return
+	var lines := PackedStringArray()
+	if _backlog.is_empty():
+		lines.append("（尚无对话记录）")
+	else:
+		for entry in _backlog:
+			lines.append(entry)
+	_backlog_label.text = "\n\n".join(lines)
+	_backlog_root.visible = true
+	_backlog_open = true
+	_backlog_scroll.set_deferred("scroll_vertical", 2147483647)
+
+
+func close_backlog() -> void:
+	if not _backlog_open:
+		return
+	_backlog_open = false
+	_reset_touch_scroll()
+	if _backlog_root != null:
+		_backlog_root.visible = false
+	backlog_closed.emit()
+
+
+func scroll_backlog_page(direction: int) -> void:
+	if not _backlog_open or _backlog_scroll == null:
+		return
+	var page := maxi(120, int(_backlog_scroll.size.y * 0.85))
+	var vbar := _backlog_scroll.get_v_scroll_bar()
+	var max_val := int(vbar.max_value) if vbar != null else 2147483647
+	_backlog_scroll.scroll_vertical = clampi(_backlog_scroll.scroll_vertical + direction * page, 0, max_val)
+
+
+func scroll_backlog_lines(direction: int) -> void:
+	if not _backlog_open or _backlog_scroll == null:
+		return
+	var vbar := _backlog_scroll.get_v_scroll_bar()
+	var max_val := int(vbar.max_value) if vbar != null else 2147483647
+	_backlog_scroll.scroll_vertical = clampi(
+		_backlog_scroll.scroll_vertical + direction * BACKLOG_LINE_STEP, 0, max_val)
+
+
+func _reset_touch_scroll() -> void:
+	_touch_scroll_target = null
+	_touch_scroll_finger = -1
+	_touch_scroll_start_y = 0.0
+	_touch_scroll_last_y = 0.0
+	_touch_scroll_dragging = false
+
+
+func _modal_scroll_containers() -> Array[ScrollContainer]:
+	var out: Array[ScrollContainer] = []
+	for candidate in [
+		_transfer_slot_scroll,
+		_transfer_export_slot_scroll,
+		_transfer_batch_scroll,
+		_transfer_list_scroll,
+		_drawer_scroll,
+		_backlog_scroll,
+	]:
+		if candidate != null and is_instance_valid(candidate) and candidate.is_visible_in_tree():
+			out.append(candidate)
+	return out
+
+
+func _clear_touch_scroll_child_press_state(target: Control) -> void:
+	if target == null or not is_instance_valid(target):
+		return
+	if is_inside_tree() and get_viewport() != null:
+		var focus_owner := get_viewport().gui_get_focus_owner()
+		if focus_owner != null and (focus_owner == target or target.is_ancestor_of(focus_owner)):
+			focus_owner.release_focus()
+	var stack: Array[Node] = [target]
+	while not stack.is_empty():
+		var node: Node = stack.pop_back()
+		for child in node.get_children():
+			stack.append(child)
+		if node is BaseButton:
+			var btn := node as BaseButton
+			if btn.has_focus():
+				btn.release_focus()
+			btn.notification(Control.NOTIFICATION_MOUSE_EXIT)
+			if not btn.toggle_mode and not btn.disabled:
+				btn.disabled = true
+				btn.disabled = false
+
+
+func _handle_modal_touch_scroll(event: InputEvent) -> bool:
+	if event is InputEventScreenTouch:
+		var touch := event as InputEventScreenTouch
+		if touch.pressed:
+			if touch.index == _touch_scroll_finger:
+				_reset_touch_scroll()
+			if _touch_scroll_finger == -1:
+				for scroll in _modal_scroll_containers():
+					if scroll.get_global_rect().has_point(touch.position):
+						_touch_scroll_target = scroll
+						_touch_scroll_finger = touch.index
+						_touch_scroll_start_y = touch.position.y
+						_touch_scroll_last_y = touch.position.y
+						_touch_scroll_dragging = false
+						break
+			return false
+		if touch.index == _touch_scroll_finger:
+			var was_dragging := _touch_scroll_dragging
+			_reset_touch_scroll()
+			if was_dragging:
+				if is_inside_tree() and get_viewport() != null:
+					get_viewport().set_input_as_handled()
+				return true
+		return false
+	if event is InputEventScreenDrag:
+		var drag := event as InputEventScreenDrag
+		if drag.index != _touch_scroll_finger:
+			return false
+		if _touch_scroll_target == null or not is_instance_valid(_touch_scroll_target) or not _touch_scroll_target.is_visible_in_tree():
+			_reset_touch_scroll()
+			return false
+		if not _touch_scroll_dragging and absf(drag.position.y - _touch_scroll_start_y) >= TOUCH_SCROLL_DRAG_THRESHOLD_PX:
+			_touch_scroll_dragging = true
+			_clear_touch_scroll_child_press_state(_touch_scroll_target)
+		if _touch_scroll_dragging:
+			var delta_y := drag.position.y - _touch_scroll_last_y
+			_touch_scroll_last_y = drag.position.y
+			var vbar := _touch_scroll_target.get_v_scroll_bar()
+			var max_v := maxi(0, int(ceil(vbar.max_value - vbar.page))) if vbar != null else 0
+			_touch_scroll_target.scroll_vertical = clampi(
+				_touch_scroll_target.scroll_vertical - int(round(delta_y)),
+				0,
+				max_v
+			)
+			if is_inside_tree() and get_viewport() != null:
+				get_viewport().set_input_as_handled()
+			return true
+	return false
+
+
+# ---- F12 Return-to-Title Confirm -----------------------------------------
+
+func _build_title_confirm() -> void:
+	var shell := _create_modal_shell("ReturnToTitleConfirm", 130, 0.72, Vector2(280.0, 120.0), true, [28, 24, 28, 24], 14)
+	_title_confirm_root = shell["root"]
+	var column: VBoxContainer = shell["column"]
+
+	var title := Label.new()
+	title.text = "返回标题？"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_font_override("font", UiSkin.bold_font())
+	title.add_theme_font_size_override("font_size", 26)
+	title.add_theme_color_override("font_color", Color(0.96, 0.97, 0.99, 1.0))
+	column.add_child(title)
+
+	var question := Label.new()
+	question.text = "当前进度不会自动写入存档。确定放弃本次游戏并返回标题吗？"
+	question.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	question.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	question.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	question.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	question.add_theme_font_override("font", UiSkin.font())
+	question.add_theme_font_size_override("font_size", 18)
+	question.add_theme_color_override("font_color", Color(0.84, 0.86, 0.90, 1.0))
+	column.add_child(question)
+
+	var buttons := HBoxContainer.new()
+	buttons.add_theme_constant_override("separation", 18)
+	buttons.alignment = BoxContainer.ALIGNMENT_CENTER
+	column.add_child(buttons)
+
+	var boxes := _modal_button_boxes()
+	var confirm_button := Button.new()
+	confirm_button.text = "返回标题"
+	_style_modal_button(confirm_button, boxes)
+	confirm_button.pressed.connect(confirm_title_confirm)
+	buttons.add_child(confirm_button)
+
+	_title_cancel_button = Button.new()
+	_title_cancel_button.text = "取消"
+	_style_modal_button(_title_cancel_button, boxes)
+	_title_cancel_button.pressed.connect(cancel_title_confirm)
+	buttons.add_child(_title_cancel_button)
+
+
+func title_confirm_open() -> bool:
+	return _title_confirm_open
+
+
+func open_title_confirm() -> void:
+	if _backlog_open:
+		close_backlog()
+	if _title_confirm_root == null:
+		_build_title_confirm()
+	if _title_confirm_root == null:
+		return
+	_title_confirm_root.visible = true
+	_title_confirm_open = true
+	if _title_cancel_button != null and is_inside_tree():
+		_title_cancel_button.grab_focus()
+
+
+func cancel_title_confirm() -> void:
+	if not _title_confirm_open:
+		return
+	_title_confirm_open = false
+	if _title_confirm_root != null:
+		_title_confirm_root.visible = false
+	title_cancelled.emit()
+
+
+func confirm_title_confirm() -> bool:
+	if not _title_confirm_open:
+		return false
+	_title_confirm_open = false
+	if _title_confirm_root != null:
+		_title_confirm_root.visible = false
+	title_confirmed.emit()
+	return true
+
+
+func is_modal_open() -> bool:
+	return _backlog_open or _title_confirm_open or _save_confirm_open or _quit_confirm_open or _transfer_open or _drawer_open
+
+
+func is_blocking_modal_open() -> bool:
+	return _backlog_open or _title_confirm_open or _save_confirm_open or _quit_confirm_open or _transfer_open or fault_modal_visible()
+
+
+## True when a native screen touch at logical [param pos] belongs to PlayOverlays UI
+## (blocking modals, fault dialog, mobile drawer tab, or save page shortcut bar).
+## When only the mobile quick drawer is open, drags pass through to InputRouter so
+## swipe-left / two-finger swipe-up close gestures remain reachable while tap dispatch stays suppressed.
+func consumes_touch_point(pos: Vector2) -> bool:
+	if is_blocking_modal_open():
+		return true
+	if _drawer_open:
+		return false
+	if _drawer_tab != null and _drawer_tab.visible:
+		var tab_size := _drawer_tab.size
+		if tab_size.x <= 0.0 or tab_size.y <= 0.0:
+			tab_size = _drawer_tab.custom_minimum_size
+		if Rect2(_drawer_tab.position, tab_size).has_point(pos):
+			return true
+	var bar_rect := save_page_bar_rect()
+	if bar_rect.size.x > 0.0 and bar_rect.size.y > 0.0 and bar_rect.has_point(pos):
+		return true
+	return false
+
+
+func _sync_touch_hint_labels() -> void:
+	if _backlog_header != null:
+		_backlog_header.text = "消息回顾（最近 %d 条，上下滑动浏览）" % BACKLOG_LIMIT if _touch_ui_enabled \
+			else "消息回顾（最近 %d 条，只读；↑/↓ 或 W/S 行滚动，PageUp/PageDown 翻页）" % BACKLOG_LIMIT
+	if _backlog_close_btn != null:
+		_backlog_close_btn.text = "关闭" if _touch_ui_enabled else "关闭（F9/Esc）"
+	if _fault_close_button != null:
+		_fault_close_button.text = "隐藏（返回键重开）" if _touch_ui_enabled else "隐藏（Esc/F12/返回键 重开）"
+		_fault_close_button.visible = not _is_ios_platform()
+		_fault_close_button.disabled = _is_ios_platform()
+	if _transfer_close_btn != null:
+		_transfer_close_btn.text = "关闭" if _touch_ui_enabled else "关闭（Esc）"
+
+
+func apply_safe_area(insets: Dictionary) -> void:
+	_safe_insets = {
+		"left": clampf(float(insets.get("left", 0.0)), 0.0, 96.0),
+		"top": clampf(float(insets.get("top", 0.0)), 0.0, 64.0),
+		"right": clampf(float(insets.get("right", 0.0)), 0.0, 96.0),
+		"bottom": clampf(float(insets.get("bottom", 0.0)), 0.0, 64.0),
+	}
+	if _toast_label != null:
+		_toast_label.position.y = 64.0 + _safe_insets["top"] * 0.5
+	_layout_backlog_overlay()
+	_layout_hud_overlays()
+	_layout_save_page_bar()
+	_layout_drawer()
+
+
+func bottom_safe_inset() -> float:
+	return float(_safe_insets.get("bottom", 0.0))
+
+
+func _layout_backlog_overlay() -> void:
+	if _backlog_panel == null:
+		return
+	_backlog_panel.offset_left = 60.0 + float(_safe_insets.get("left", 0.0))
+	_backlog_panel.offset_top = 40.0 + float(_safe_insets.get("top", 0.0))
+	_backlog_panel.offset_right = -60.0 - float(_safe_insets.get("right", 0.0))
+	_backlog_panel.offset_bottom = -40.0 - float(_safe_insets.get("bottom", 0.0))
+
+
+func _layout_hud_overlays() -> void:
+	var left_inset := float(_safe_insets.get("left", 0.0))
+	var top_inset := float(_safe_insets.get("top", 0.0))
+	var right_inset := float(_safe_insets.get("right", 0.0))
+	if _stats_root != null:
+		_stats_root.position = Vector2(16.0 + left_inset, 16.0 + top_inset)
+	if _debug_root != null:
+		var debug_w := maxf(328.0, _debug_root.size.x)
+		_debug_root.position = Vector2(1024.0 - 16.0 - right_inset - debug_w, 16.0 + top_inset)
+
+
+# ---- Fatal Fault Modal -------------------------------------------------
+
+func _build_fault_modal(has_save: bool) -> void:
+	var is_ios := _is_ios_platform()
+	if _fault_root != null:
+		_fault_root.visible = true
+		if _fault_recover_button != null:
+			_fault_recover_button.disabled = not has_save
+		if _fault_close_button != null:
+			_fault_close_button.visible = not is_ios
+			_fault_close_button.disabled = is_ios
+		return
+	var shell := _create_modal_shell("FaultModal", 100, 0.72, Vector2(280.0, 130.0), false, [16, 16, 16, 16], 10)
+	_fault_root = shell["root"]
+	_fault_root.visible = true
+	var column: VBoxContainer = shell["column"]
+
+	var title := Label.new()
+	title.text = "运行错误：未实现的指令（Faulted）"
+	title.add_theme_font_size_override("font_size", 20)
+	column.add_child(title)
+
+	_fault_reason = Label.new()
+	_fault_reason.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_fault_reason.custom_minimum_size = Vector2(0, 56)
+	column.add_child(_fault_reason)
+
+	_fault_hint = Label.new()
+	_fault_hint.text = "存档槽已锁定：修复前不会写入任何存档；可先导出诊断包。"
+	_fault_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_fault_hint.add_theme_font_size_override("font_size", 14)
+	column.add_child(_fault_hint)
+
+	var buttons := GridContainer.new()
+	buttons.columns = 2
+	buttons.add_theme_constant_override("h_separation", 8)
+	buttons.add_theme_constant_override("v_separation", 8)
+	column.add_child(buttons)
+	var export_button := Button.new()
+	export_button.text = "导出诊断包"
+	export_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	export_button.pressed.connect(func() -> void: fault_export_requested.emit())
+	buttons.add_child(export_button)
+	var recover_button := Button.new()
+	recover_button.text = "回到最近存档（若存在）"
+	recover_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	recover_button.disabled = not has_save
+	recover_button.pressed.connect(func() -> void: fault_recover_requested.emit())
+	buttons.add_child(recover_button)
+	_fault_recover_button = recover_button
+	var restart_button := Button.new()
+	restart_button.text = "返回标题（放弃当前进度）"
+	restart_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	restart_button.pressed.connect(func() -> void: fault_restart_requested.emit())
+	buttons.add_child(restart_button)
+	var close_button := Button.new()
+	_fault_close_button = close_button
+	close_button.text = "隐藏（返回键重开）" if _touch_ui_enabled else "隐藏（Esc/F12/返回键 重开）"
+	close_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	close_button.visible = not is_ios
+	close_button.disabled = is_ios
+	close_button.pressed.connect(func() -> void:
+		if _is_ios_platform():
+			return
+		_fault_root.visible = false
+		fault_modal_closed.emit()
+	)
+	buttons.add_child(close_button)
+
+
+func show_fault_modal(reason: String, has_save: bool) -> void:
+	_build_fault_modal(has_save)
+	if _fault_reason != null:
+		_fault_reason.text = reason if not reason.is_empty() else "unhandled opcode"
+
+
+func hide_fault_modal() -> void:
+	if _fault_root != null:
+		_fault_root.visible = false
+
+
+func fault_modal_visible() -> bool:
+	return _fault_root != null and _fault_root.visible
+
+
+func fault_recover_available() -> bool:
+	return _fault_recover_button != null and not _fault_recover_button.disabled
+
+
+func set_fault_hint(text: String) -> void:
+	if _fault_hint != null:
+		_fault_hint.text = text
+
+
+func clear_diagnostics_path() -> void:
+	_diagnostics_path = ""
+
+
+func diagnostics_path() -> String:
+	return _diagnostics_path
+
+
+func export_diagnostics(lines: PackedStringArray) -> String:
+	var path := "user://fault_diagnostics_%d.txt" % int(Time.get_unix_time_from_system())
+	var file := FileAccess.open(path, FileAccess.WRITE)
+	if file == null:
+		set_fault_hint("诊断包写入失败")
+		return ""
+	file.store_string("\n".join(lines) + "\n")
+	file.close()
+	_diagnostics_path = path
+	set_fault_hint("诊断包已写入 %s；存档槽在修复前保持锁定。" % path)
+	return path
+
+
+# ---- F2 Read-Only LWSMF Stats/Milestone Overlay --------------------------
+
+func _build_stats_overlay() -> void:
+	_stats_root = PanelContainer.new()
+	_stats_root.name = "StatsOverlay"
+	_stats_root.z_index = 112
+	_stats_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_stats_root.position = Vector2(16, 16)
+	_stats_root.visible = false
+	add_child(_stats_root)
+	_layout_hud_overlays()
+
+	var margin := MarginContainer.new()
+	margin.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	for side in ["left", "top", "right", "bottom"]:
+		margin.add_theme_constant_override("margin_" + side, 10)
+	_stats_root.add_child(margin)
+
+	_stats_label = Label.new()
+	_stats_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_stats_label.add_theme_font_size_override("font_size", 14)
+	margin.add_child(_stats_label)
+
+
+func stats_open() -> bool:
+	return _stats_open
+
+
+func toggle_stats(vm: VmController) -> bool:
+	if _stats_open:
+		close_stats()
+		return false
+	if _stats_root == null:
+		_build_stats_overlay()
+	_stats_open = true
+	_stats_root.visible = true
+	refresh_stats(vm)
+	return true
+
+
+func close_stats() -> void:
+	_stats_open = false
+	if _stats_root != null:
+		_stats_root.visible = false
+
+
+## Read-only snapshot of day/time and milestone variables; never mutates VM state.
+func refresh_stats(vm: VmController) -> void:
+	if not _stats_open or _stats_label == null or vm == null:
+		return
+	var day := vm.GetVar(160)
+	var v4 := vm.GetVar(4)
+	var v5 := vm.GetVar(5)
+	var v6 := vm.GetVar(6)
+	var parts := PackedStringArray([
+		"F2 状态/里程碑（只读）",
+		"Day V160=%d | Time V4=%d V5=%d V6=%d" % [day, v4, v5, v6],
+	])
+	var ms := PackedStringArray()
+	for var_id in MILESTONE_VARS:
+		ms.append("V%d=%d" % [var_id, vm.GetVar(var_id)])
+	parts.append(" ".join(ms))
+	_stats_label.text = "\n".join(parts)
+
+
+# ---- F3 Runtime Debug Overlay --------------------------------------------
+
+func _build_debug_overlay() -> void:
+	_debug_root = PanelContainer.new()
+	_debug_root.name = "DebugOverlay"
+	_debug_root.z_index = 112
+	_debug_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_debug_root.position = Vector2(680, 16)
+	_debug_root.custom_minimum_size = Vector2(328, 0)
+	_debug_root.visible = false
+	add_child(_debug_root)
+	_layout_hud_overlays()
+
+	var margin := MarginContainer.new()
+	margin.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	for side in ["left", "top", "right", "bottom"]:
+		margin.add_theme_constant_override("margin_" + side, 10)
+	_debug_root.add_child(margin)
+
+	_debug_label = Label.new()
+	_debug_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_debug_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_debug_label.add_theme_font_size_override("font_size", 13)
+	margin.add_child(_debug_label)
+
+
+func debug_open() -> bool:
+	return _debug_open
+
+
+func toggle_debug() -> bool:
+	if _debug_open:
+		close_debug()
+		return false
+	if _debug_root == null:
+		_build_debug_overlay()
+	_debug_open = true
+	_debug_root.visible = true
+	return true
+
+
+func close_debug() -> void:
+	_debug_open = false
+	if _debug_root != null:
+		_debug_root.visible = false
+
+
+func refresh_debug(fps: float, frame_count: int, phase_name: String, active_instances: String, pic_count: int, hover_pos: Vector2, mouse_seen: bool, assets: AssetDB, diag_line: String = "") -> void:
+	if not _debug_open or _debug_label == null:
+		return
+	var used_mb := float(assets.used_bytes) / (1024.0 * 1024.0) if assets != null else 0.0
+	var asset_misses := assets.misses if assets != null else 0
+	var ptr_text := "(%.0f, %.0f)" % [hover_pos.x, hover_pos.y] if mouse_seen else "(-1, -1)"
+	var inst_summary := active_instances if not active_instances.is_empty() else "none"
+	var lines := PackedStringArray([
+		"F3 Debug",
+		"FPS=%.0f  Frame=%d  Phase=%s" % [fps, frame_count, phase_name],
+		"Pics=%d  Hover=%s" % [pic_count, ptr_text],
+		"AssetDB=%.2f MB  Misses=%d" % [used_mb, asset_misses],
+		"Font=%s" % UiSkin.font_status(),
+		"Instances: %s" % inst_summary,
+	])
+	if not diag_line.is_empty():
+		lines.append(diag_line)
+	_debug_label.text = "\n".join(lines)
+
+
+# ---- Save Overwrite & Quit Modals ----------------------------------------
+
+static func _make_modal_style(bg: Color, border: Color, draw_bg: bool = true) -> StyleBoxFlat:
+	var sb := StyleBoxFlat.new()
+	sb.draw_center = draw_bg
+	sb.bg_color = bg
+	sb.border_color = border
+	sb.set_border_width_all(1)
+	sb.set_corner_radius_all(2)
+	return sb
+
+
+static func _make_modal_card_style() -> StyleBoxFlat:
+	var card_style := _make_modal_style(Color(0.106, 0.114, 0.145, 0.96), Color(0.92, 0.94, 0.98, 0.90))
+	card_style.set_content_margin_all(0)
+	return card_style
+
+
+static func _modal_button_boxes() -> Dictionary:
+	return {
+		"normal": _make_modal_style(Color(0.145, 0.157, 0.200, 0.95), Color(0.45, 0.48, 0.56, 0.85)),
+		"hover": _make_modal_style(Color(0.22, 0.245, 0.31, 1.0), Color(0.96, 0.97, 1.0, 0.98)),
+		"pressed": _make_modal_style(Color(0.28, 0.31, 0.39, 1.0), Color(0.96, 0.97, 1.0, 0.98)),
+		# Keep focus center transparent so Button draws only the crisp highlight frame around its label.
+		"focus": _make_modal_style(Color(0.22, 0.245, 0.31, 0.0), Color(0.96, 0.97, 1.0, 0.98), false),
+	}
+
+
+static func _style_modal_button(btn: Button, boxes: Dictionary, min_size: Vector2 = Vector2(148, 44), font_size: int = 18) -> void:
+	btn.custom_minimum_size = min_size
+	btn.add_theme_font_override("font", UiSkin.font())
+	btn.add_theme_font_size_override("font_size", font_size)
+	btn.add_theme_color_override("font_color", Color(0.92, 0.94, 0.98, 1.0))
+	btn.add_theme_color_override("font_hover_color", Color(1.0, 1.0, 1.0, 1.0))
+	btn.add_theme_color_override("font_focus_color", Color(1.0, 1.0, 1.0, 1.0))
+	btn.add_theme_color_override("font_pressed_color", Color(1.0, 1.0, 1.0, 1.0))
+	btn.add_theme_stylebox_override("normal", boxes["normal"])
+	btn.add_theme_stylebox_override("hover", boxes["hover"])
+	btn.add_theme_stylebox_override("pressed", boxes["pressed"])
+	btn.add_theme_stylebox_override("focus", boxes["focus"])
+
+
+func _create_modal_shell(
+		modal_name: String,
+		z_idx: int,
+		dim_alpha: float,
+		panel_half_size: Vector2,
+		use_card_style: bool,
+		margins: Array,
+		separation: int,
+		full_rect_margins: Array = []
+	) -> Dictionary:
+	var root := Control.new()
+	root.name = modal_name
+	root.z_index = z_idx
+	root.mouse_filter = Control.MOUSE_FILTER_STOP
+	root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	root.visible = false
+	add_child(root)
+
+	var dim := ColorRect.new()
+	dim.color = Color(0.0, 0.0, 0.0, dim_alpha)
+	dim.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	dim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	root.add_child(dim)
+
+	var panel := PanelContainer.new()
+	if full_rect_margins.size() == 4:
+		panel.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		panel.offset_left = float(full_rect_margins[0])
+		panel.offset_top = float(full_rect_margins[1])
+		panel.offset_right = -float(full_rect_margins[2])
+		panel.offset_bottom = -float(full_rect_margins[3])
+	else:
+		panel.set_anchors_preset(Control.PRESET_CENTER)
+		panel.offset_left = -panel_half_size.x
+		panel.offset_right = panel_half_size.x
+		panel.offset_top = -panel_half_size.y
+		panel.offset_bottom = panel_half_size.y
+	if use_card_style:
+		panel.add_theme_stylebox_override("panel", _make_modal_card_style())
+	root.add_child(panel)
+
+	var margin := MarginContainer.new()
+	margin.add_theme_constant_override("margin_left", margins[0])
+	margin.add_theme_constant_override("margin_top", margins[1])
+	margin.add_theme_constant_override("margin_right", margins[2])
+	margin.add_theme_constant_override("margin_bottom", margins[3])
+	panel.add_child(margin)
+
+	var column := VBoxContainer.new()
+	column.add_theme_constant_override("separation", separation)
+	margin.add_child(column)
+	return {"root": root, "panel": panel, "column": column}
+
+
+func _build_save_confirm() -> void:
+	if _save_confirm_root != null:
+		return
+	var shell := _create_modal_shell("SaveOverwriteConfirm", 135, 0.72, Vector2(280.0, 120.0), true, [28, 24, 28, 24], 14)
+	_save_confirm_root = shell["root"]
+	var column: VBoxContainer = shell["column"]
+
+	_save_confirm_title = Label.new()
+	_save_confirm_title.text = "存档槽 1"
+	_save_confirm_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_save_confirm_title.add_theme_font_override("font", UiSkin.bold_font())
+	_save_confirm_title.add_theme_font_size_override("font_size", 26)
+	_save_confirm_title.add_theme_color_override("font_color", Color(0.96, 0.97, 0.99, 1.0))
+	column.add_child(_save_confirm_title)
+
+	_save_confirm_label = Label.new()
+	_save_confirm_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_save_confirm_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_save_confirm_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_save_confirm_label.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_save_confirm_label.add_theme_font_override("font", UiSkin.font())
+	_save_confirm_label.add_theme_font_size_override("font_size", 18)
+	_save_confirm_label.add_theme_color_override("font_color", Color(0.84, 0.86, 0.90, 1.0))
+	column.add_child(_save_confirm_label)
+
+	var buttons := HBoxContainer.new()
+	buttons.add_theme_constant_override("separation", 18)
+	buttons.alignment = BoxContainer.ALIGNMENT_CENTER
+	column.add_child(buttons)
+
+	var boxes := _modal_button_boxes()
+
+	_save_confirm_save_btn = Button.new()
+	_save_confirm_save_btn.text = "保存到此槽"
+	_style_modal_button(_save_confirm_save_btn, boxes)
+	_save_confirm_save_btn.pressed.connect(confirm_save_overwrite)
+	buttons.add_child(_save_confirm_save_btn)
+
+	_save_confirm_load_btn = Button.new()
+	_save_confirm_load_btn.text = "读取此存档"
+	_style_modal_button(_save_confirm_load_btn, boxes)
+	_save_confirm_load_btn.pressed.connect(confirm_save_load)
+	buttons.add_child(_save_confirm_load_btn)
+
+	_save_confirm_cancel = Button.new()
+	_save_confirm_cancel.text = "取消"
+	_style_modal_button(_save_confirm_cancel, boxes)
+	_save_confirm_cancel.pressed.connect(cancel_save_overwrite)
+	buttons.add_child(_save_confirm_cancel)
+
+
+func save_confirm_open() -> bool:
+	return _save_confirm_open
+
+
+func open_save_confirm(slot: int, pointer_pos: Vector2 = Vector2.ZERO, is_pointer: bool = false, slot_exists: bool = true, is_load_mode: bool = false) -> void:
+	if is_load_mode and not slot_exists:
+		return
+	_build_save_confirm()
+	_save_confirm_slot = maxi(1, slot)
+	_save_confirm_pos = pointer_pos
+	_save_confirm_is_pointer = is_pointer
+	_save_confirm_slot_exists = slot_exists
+	_save_confirm_is_load_mode = is_load_mode
+	if _save_confirm_title != null:
+		_save_confirm_title.text = "存档槽 %d" % _save_confirm_slot
+	if _save_confirm_label != null:
+		_save_confirm_label.text = "该槽位已有存档。" if slot_exists else "该槽位为空。"
+	if _save_confirm_save_btn != null:
+		_save_confirm_save_btn.visible = not is_load_mode
+	if _save_confirm_load_btn != null:
+		_save_confirm_load_btn.visible = slot_exists
+	if _save_confirm_cancel != null:
+		_save_confirm_cancel.visible = true
+	if _save_confirm_root != null:
+		_save_confirm_root.visible = true
+	_save_confirm_open = true
+	if is_inside_tree():
+		if is_load_mode and _save_confirm_load_btn != null:
+			_save_confirm_load_btn.grab_focus()
+		elif slot_exists and _save_confirm_cancel != null:
+			_save_confirm_cancel.grab_focus()
+		elif _save_confirm_save_btn != null:
+			_save_confirm_save_btn.grab_focus()
+
+
+func cancel_save_overwrite() -> void:
+	if not _save_confirm_open:
+		return
+	_save_confirm_open = false
+	if _save_confirm_root != null:
+		_save_confirm_root.visible = false
+	save_overwrite_cancelled.emit()
+
+
+func confirm_save_overwrite() -> bool:
+	if not _save_confirm_open:
+		return false
+	_save_confirm_open = false
+	if _save_confirm_root != null:
+		_save_confirm_root.visible = false
+	save_overwrite_confirmed.emit(_save_confirm_slot, _save_confirm_pos, _save_confirm_is_pointer)
+	return true
+
+
+func confirm_save_load() -> bool:
+	if not _save_confirm_open:
+		return false
+	_save_confirm_open = false
+	if _save_confirm_root != null:
+		_save_confirm_root.visible = false
+	save_load_confirmed.emit(_save_confirm_slot)
+	return true
+
+
+func save_confirm_mode_state() -> Dictionary:
+	return {
+		"open": _save_confirm_open,
+		"slot": _save_confirm_slot,
+		"title": _save_confirm_title.text if _save_confirm_title != null else "",
+		"body": _save_confirm_label.text if _save_confirm_label != null else "",
+		"can_save": _save_confirm_open and _save_confirm_save_btn != null and _save_confirm_save_btn.visible,
+		"can_load": _save_confirm_open and _save_confirm_load_btn != null and _save_confirm_load_btn.visible,
+		"can_cancel": _save_confirm_open and _save_confirm_cancel != null and _save_confirm_cancel.visible,
+	}
+
+
+func _build_quit_confirm() -> void:
+	if _quit_confirm_root != null:
+		return
+	var shell := _create_modal_shell("QuitConfirm", 135, 0.72, Vector2(220.0, 84.0), false, [16, 16, 16, 16], 12)
+	_quit_confirm_root = shell["root"]
+	var column: VBoxContainer = shell["column"]
+
+	var title := Label.new()
+	title.text = "退出游戏？"
+	title.add_theme_font_size_override("font_size", 20)
+	column.add_child(title)
+
+	var question := Label.new()
+	question.text = "确定要退出游戏吗？"
+	question.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	column.add_child(question)
+
+	var buttons := HBoxContainer.new()
+	buttons.add_theme_constant_override("separation", 8)
+	buttons.alignment = BoxContainer.ALIGNMENT_END
+	column.add_child(buttons)
+
+	_quit_confirm_cancel = Button.new()
+	_quit_confirm_cancel.text = "取消"
+	_quit_confirm_cancel.pressed.connect(cancel_quit)
+	buttons.add_child(_quit_confirm_cancel)
+
+	var ok_btn := Button.new()
+	ok_btn.text = "退出"
+	ok_btn.pressed.connect(confirm_quit)
+	buttons.add_child(ok_btn)
+
+
+func quit_confirm_open() -> bool:
+	return _quit_confirm_open
+
+
+func open_quit_confirm() -> void:
+	_build_quit_confirm()
+	if _quit_confirm_root != null:
+		_quit_confirm_root.visible = true
+	_quit_confirm_open = true
+	if _quit_confirm_cancel != null and is_inside_tree():
+		_quit_confirm_cancel.grab_focus()
+
+
+func cancel_quit() -> void:
+	if not _quit_confirm_open:
+		return
+	_quit_confirm_open = false
+	if _quit_confirm_root != null:
+		_quit_confirm_root.visible = false
+	quit_cancelled.emit()
+
+
+func confirm_quit() -> bool:
+	if not _quit_confirm_open:
+		return false
+	_quit_confirm_open = false
+	if _quit_confirm_root != null:
+		_quit_confirm_root.visible = false
+	quit_confirmed.emit()
+	return true
+
+
+# ---- Save-Page Extension Bar ---------------------------------------------
+
+func _build_save_page_bar() -> void:
+	if _save_bar_root != null:
+		return
+	_save_bar_root = PanelContainer.new()
+	_save_bar_root.name = "SavePageBar"
+	_save_bar_root.z_index = 96
+	_save_bar_root.visible = false
+	var empty_panel := StyleBoxEmpty.new()
+	_save_bar_root.add_theme_stylebox_override("panel", empty_panel)
+	add_child(_save_bar_root)
+
+	_save_bar_button = Button.new()
+	_style_modal_button(_save_bar_button, _modal_button_boxes(), Vector2(216, 44), 17)
+	_save_bar_button.pressed.connect(func() -> void:
+		if _save_bar_in_title:
+			save_page_transfer_requested.emit()
+		else:
+			save_page_return_title_requested.emit()
+	)
+	_save_bar_root.add_child(_save_bar_button)
+	_layout_save_page_bar()
+
+
+# Center the shortcut bar horizontally between CE94's autosave notice (y=100..300)
+# and the hover preview card (y=358..502), keeping clear of the right page arrow (x>=976).
+func _layout_save_page_bar() -> void:
+	if _save_bar_root == null:
+		return
+	var right_inset := float(_safe_insets.get("right", 0.0))
+	var bar_w := 216.0
+	var bar_h := 44.0
+	var bar_x := minf(732.0, 1008.0 - right_inset - bar_w)
+	_save_bar_root.position = Vector2(bar_x, 307.0)
+	_save_bar_root.size = Vector2(bar_w, bar_h)
+
+
+func update_save_page_bar(visible_flag: bool, in_title: bool) -> void:
+	if not visible_flag and _save_bar_root == null:
+		return
+	_build_save_page_bar()
+	var sig := "%s:%s" % [str(visible_flag), str(in_title)]
+	if sig == _save_bar_last_sig:
+		return
+	_save_bar_last_sig = sig
+	_save_bar_in_title = in_title
+	if _save_bar_button != null:
+		_save_bar_button.text = "导入 / 导出存档" if in_title else "回到标题"
+	if _save_bar_root != null:
+		_save_bar_root.visible = visible_flag
+
+
+func save_page_bar_rect() -> Rect2:
+	if _save_bar_root == null or not _save_bar_root.visible:
+		return Rect2()
+	return Rect2(_save_bar_root.position, _save_bar_root.size)
+
+
+# ---- Mobile Quick Drawer -------------------------------------------------
+
+func _build_drawer() -> void:
+	if _drawer_root != null:
+		return
+	_drawer_tab = Button.new()
+	_drawer_tab.name = "DrawerTab"
+	_drawer_tab.text = "菜单"
+	_drawer_tab.z_index = 96
+	_style_modal_button(_drawer_tab, _modal_button_boxes(), Vector2(64, 34), 16)
+	_drawer_tab.size = Vector2(64, 34)
+	_drawer_tab.visible = false
+	_drawer_tab.pressed.connect(toggle_drawer)
+	add_child(_drawer_tab)
+
+	_drawer_root = Control.new()
+	_drawer_root.name = "MobileQuickDrawer"
+	_drawer_root.z_index = 125
+	_drawer_root.mouse_filter = Control.MOUSE_FILTER_STOP
+	_drawer_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_drawer_root.visible = false
+	add_child(_drawer_root)
+
+	var scrim := Button.new()
+	scrim.flat = true
+	scrim.text = ""
+	scrim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	scrim.pressed.connect(close_drawer)
+	_drawer_root.add_child(scrim)
+
+	_drawer_panel = PanelContainer.new()
+	_drawer_root.add_child(_drawer_panel)
+
+	var margin := MarginContainer.new()
+	for side in ["left", "top", "right", "bottom"]:
+		margin.add_theme_constant_override("margin_" + side, 10)
+	_drawer_panel.add_child(margin)
+
+	var scroll := ScrollContainer.new()
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
+	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	margin.add_child(scroll)
+	_drawer_scroll = scroll
+
+	var col := VBoxContainer.new()
+	col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	col.add_theme_constant_override("separation", 5)
+	scroll.add_child(col)
+
+	var header := Label.new()
+	header.text = "快捷菜单"
+	header.add_theme_font_size_override("font_size", 18)
+	col.add_child(header)
+
+	_build_drawer_gesture_card(col)
+
+	var backlog_btn := Button.new()
+	backlog_btn.text = "消息回顾"
+	backlog_btn.pressed.connect(func() -> void: _emit_drawer_action("backlog"))
+	col.add_child(backlog_btn)
+
+	_drawer_quicksave_btn = Button.new()
+	_drawer_quicksave_btn.text = "快速存档"
+	_drawer_quicksave_btn.pressed.connect(func() -> void: _emit_drawer_action("quick_save"))
+	col.add_child(_drawer_quicksave_btn)
+
+	_drawer_quickload_btn = Button.new()
+	_drawer_quickload_btn.text = "快速读档"
+	_drawer_quickload_btn.pressed.connect(func() -> void: _emit_drawer_action("quick_load"))
+	col.add_child(_drawer_quickload_btn)
+
+	var transfer_btn := Button.new()
+	transfer_btn.text = "存档导入 / 导出"
+	transfer_btn.pressed.connect(func() -> void: _emit_drawer_action("save_transfer"))
+	col.add_child(transfer_btn)
+
+	_drawer_perf_btn = Button.new()
+	_drawer_perf_btn.text = "帧率档位: 60 fps"
+	_drawer_perf_btn.pressed.connect(func() -> void: _emit_drawer_action("perf_tier"))
+	col.add_child(_drawer_perf_btn)
+
+	_drawer_scale_btn = Button.new()
+	_drawer_scale_btn.text = "缩放模式"
+	_drawer_scale_btn.pressed.connect(func() -> void: _emit_drawer_action("scale_mode"))
+	col.add_child(_drawer_scale_btn)
+
+	_drawer_title_btn = Button.new()
+	_drawer_title_btn.text = "返回标题"
+	_drawer_title_btn.pressed.connect(func() -> void: _emit_drawer_action("return_title"))
+	col.add_child(_drawer_title_btn)
+
+	var close_btn := Button.new()
+	close_btn.text = "收起菜单"
+	close_btn.pressed.connect(close_drawer)
+	col.add_child(close_btn)
+
+	_layout_drawer()
+
+
+func _layout_drawer() -> void:
+	var left_inset := float(_safe_insets.get("left", 0.0))
+	var top_inset := float(_safe_insets.get("top", 0.0))
+	var bottom_inset := float(_safe_insets.get("bottom", 0.0))
+	if _drawer_tab != null:
+		# Title header bar occupies y=0..28 -> place below at y=36..70; save header occupies y=0..68 -> center at y=17..51.
+		var base_y := 36.0 if _drawer_tab_context == "title" else 17.0
+		_drawer_tab.position = Vector2(12.0 + left_inset, maxf(base_y, 8.0 + top_inset))
+		_drawer_tab.size = Vector2(64.0, 34.0)
+		_drawer_tab.visible = _touch_ui_enabled and _drawer_tab_context != "hidden" and not _drawer_open and not is_modal_open()
+	if _drawer_panel != null:
+		_drawer_panel.position = Vector2(12.0 + left_inset, 12.0 + top_inset)
+		_drawer_panel.size = Vector2(236.0, 552.0 - top_inset - bottom_inset)
+
+
+func _emit_drawer_action(action: String) -> void:
+	if action != "perf_tier" and action != "scale_mode":
+		close_drawer()
+	drawer_action_requested.emit(action)
+
+
+func set_touch_ui_enabled(enabled: bool) -> void:
+	_touch_ui_enabled = enabled
+	_drawer_last_sig = ""
+	if enabled and _drawer_root == null:
+		_build_drawer()
+	_sync_gesture_guide_visibility()
+	_sync_touch_hint_labels()
+	_layout_drawer()
+
+
+func _build_drawer_gesture_card(parent_col: VBoxContainer) -> void:
+	_load_mobile_hints()
+	_drawer_gesture_card = PanelContainer.new()
+	_drawer_gesture_card.name = "DrawerGestureGuideCard"
+	var card_style := StyleBoxFlat.new()
+	card_style.bg_color = Color(0.14, 0.16, 0.21, 0.92)
+	card_style.border_color = Color(0.36, 0.42, 0.52, 0.85)
+	card_style.set_border_width_all(1)
+	card_style.set_corner_radius_all(6)
+	_drawer_gesture_card.add_theme_stylebox_override("panel", card_style)
+	parent_col.add_child(_drawer_gesture_card)
+
+	var card_margin := MarginContainer.new()
+	for side in ["left", "right"]:
+		card_margin.add_theme_constant_override("margin_" + side, 8)
+	for side in ["top", "bottom"]:
+		card_margin.add_theme_constant_override("margin_" + side, 6)
+	_drawer_gesture_card.add_child(card_margin)
+
+	var card_col := VBoxContainer.new()
+	card_col.add_theme_constant_override("separation", 3)
+	card_margin.add_child(card_col)
+
+	for tip in [
+		"单点：确认 / 对话推进",
+		"双指轻点 / 空白双击：取消 / 返回",
+		"长按：快进 / 长按学技能",
+		"双指下滑：开关快捷菜单",
+	]:
+		var lbl := Label.new()
+		lbl.text = tip
+		lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		lbl.add_theme_font_size_override("font_size", 12)
+		lbl.add_theme_color_override("font_color", Color(0.86, 0.90, 0.96, 1.0))
+		card_col.add_child(lbl)
+
+	var dismiss_btn := Button.new()
+	dismiss_btn.text = "收起提示"
+	dismiss_btn.custom_minimum_size = Vector2(0, 24)
+	dismiss_btn.add_theme_font_size_override("font_size", 12)
+	dismiss_btn.pressed.connect(hide_gesture_guide_card)
+	card_col.add_child(dismiss_btn)
+	_sync_gesture_guide_visibility()
+
+
+func _load_mobile_hints() -> void:
+	if _mobile_hints_loaded:
+		return
+	_mobile_hints_loaded = true
+	var cfg := ConfigFile.new()
+	if cfg.load(_mobile_hints_path) == OK:
+		_drawer_gesture_dismissed = bool(cfg.get_value("hints", "drawer_gesture_dismissed", false))
+	else:
+		_drawer_gesture_dismissed = false
+
+
+func _save_mobile_hints() -> void:
+	var cfg := ConfigFile.new()
+	cfg.load(_mobile_hints_path)
+	cfg.set_value("hints", "drawer_gesture_dismissed", _drawer_gesture_dismissed)
+	_SaveTransferArchive.write_text_atomic(_mobile_hints_path, cfg.encode_to_text())
+
+
+func _sync_gesture_guide_visibility() -> void:
+	if _drawer_gesture_card != null:
+		_drawer_gesture_card.visible = _touch_ui_enabled and not _drawer_gesture_dismissed
+
+
+func set_mobile_hints_path(path: String) -> void:
+	_mobile_hints_path = path if not path.is_empty() else MOBILE_HINTS_PATH
+	_mobile_hints_loaded = false
+	_load_mobile_hints()
+	_sync_gesture_guide_visibility()
+
+
+func gesture_guide_visible() -> bool:
+	return _drawer_gesture_card != null and _drawer_gesture_card.visible
+
+
+func set_gesture_guide_dismissed(dismissed: bool, persist: bool = true) -> void:
+	_mobile_hints_loaded = true
+	_drawer_gesture_dismissed = dismissed
+	_sync_gesture_guide_visibility()
+	if persist:
+		_save_mobile_hints()
+
+
+func hide_gesture_guide_card() -> void:
+	set_gesture_guide_dismissed(true, true)
+
+
+func update_drawer_state(in_title: bool, can_quick: bool, perf_label: String, scale_label: String, tab_context: Variant = "hidden") -> void:
+	if typeof(tab_context) == TYPE_BOOL:
+		_drawer_tab_context = ("title" if in_title else "save") if bool(tab_context) else "hidden"
+	else:
+		var ctx := str(tab_context)
+		_drawer_tab_context = ctx if ctx in ["title", "save"] else "hidden"
+	if _drawer_root == null:
+		return
+	var sig := "%s|%s|%s|%s|%s|%s|%s|%s" % [
+		str(in_title), str(can_quick), perf_label, scale_label,
+		_drawer_tab_context, str(_touch_ui_enabled), str(_drawer_open), str(is_modal_open()),
+	]
+	if sig == _drawer_last_sig:
+		return
+	_drawer_last_sig = sig
+	if _drawer_quicksave_btn != null:
+		_drawer_quicksave_btn.disabled = in_title or not can_quick
+	if _drawer_quickload_btn != null:
+		_drawer_quickload_btn.disabled = not can_quick
+	if _drawer_title_btn != null:
+		_drawer_title_btn.disabled = in_title
+	if _drawer_perf_btn != null:
+		_drawer_perf_btn.text = "帧率档位: %s" % perf_label
+	if _drawer_scale_btn != null:
+		_drawer_scale_btn.text = "缩放模式: %s" % scale_label
+	_layout_drawer()
+
+
+func drawer_open() -> bool:
+	return _drawer_open
+
+
+func open_drawer() -> void:
+	_build_drawer()
+	_sync_gesture_guide_visibility()
+	if _drawer_root != null:
+		_drawer_root.visible = true
+	_drawer_open = true
+	_layout_drawer()
+
+
+func close_drawer() -> void:
+	if not _drawer_open:
+		return
+	_drawer_open = false
+	_reset_touch_scroll()
+	if _drawer_root != null:
+		_drawer_root.visible = false
+	_layout_drawer()
+	drawer_closed.emit()
+
+
+func toggle_drawer() -> void:
+	if _drawer_open:
+		close_drawer()
+	else:
+		open_drawer()
+
+
+func _is_ios_platform() -> bool:
+	if _ios_feature_override >= 0:
+		return _ios_feature_override == 1
+	return OS.has_feature("ios")
+
+
+func _is_android_platform() -> bool:
+	if _android_feature_override >= 0:
+		return _android_feature_override == 1
+	return OS.has_feature("android")
+
+

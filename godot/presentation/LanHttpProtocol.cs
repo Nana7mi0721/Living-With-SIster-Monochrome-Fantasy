@@ -1,0 +1,603 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Threading;
+using System.Threading.Tasks;
+using Godot;
+using Lwsmf.Core;
+
+namespace Lwsmf.Presentation;
+
+public sealed class LanUploadResponseDto
+{
+    [JsonPropertyName("ok")]
+    public bool Ok { get; set; }
+
+    [JsonPropertyName("batch_id")]
+    public string BatchId { get; set; } = "";
+
+    [JsonPropertyName("file_count")]
+    public int FileCount { get; set; }
+
+    [JsonPropertyName("error")]
+    public string Error { get; set; } = "";
+
+    [JsonPropertyName("warnings")]
+    public List<string> Warnings { get; set; } = new();
+}
+
+public partial class LanSaveUploadServer : RefCounted
+{
+    private async Task<(int Filled, int HeaderEnd)> ReadHttpHeadersAsync(NetworkStream stream, byte[] headerBuf, CancellationToken ct)
+    {
+        // NetworkStream.ReadAsync ignores Socket.ReceiveTimeout, so enforce a linked CTS to bound slow-loris headers.
+        int timeoutMs = Volatile.Read(ref _headerReadTimeoutMs);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(timeoutMs);
+
+        int filled = 0;
+        while (filled < MaxHeaderBytes)
+        {
+            int read = await stream.ReadAsync(headerBuf.AsMemory(filled, MaxHeaderBytes - filled), timeoutCts.Token).ConfigureAwait(false);
+            if (read <= 0)
+            {
+                return (-1, -1);
+            }
+            filled += read;
+            int headerEnd = FindHeaderTerminator(headerBuf.AsSpan(0, filled));
+            if (headerEnd >= 0)
+            {
+                return (filled, headerEnd);
+            }
+        }
+        return (filled, -1);
+    }
+
+    private static int FindHeaderTerminator(ReadOnlySpan<byte> span)
+    {
+        ReadOnlySpan<byte> crlfcrlf = "\r\n\r\n"u8;
+        return span.IndexOf(crlfcrlf);
+    }
+
+    private static bool TryParseHttpHeaders(
+        string headerText,
+        out string method,
+        out string path,
+        out string queryToken,
+        out Dictionary<string, string> headers)
+    {
+        method = "";
+        path = "";
+        queryToken = "";
+        headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        string[] lines = headerText.Split(["\r\n"], StringSplitOptions.None);
+        if (lines.Length == 0 || lines.Length > 65)
+        {
+            return false;
+        }
+
+        string[] requestParts = lines[0].Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
+        if (requestParts.Length < 2)
+        {
+            return false;
+        }
+
+        method = requestParts[0].Trim();
+        string rawTarget = requestParts[1].Trim();
+        if (string.IsNullOrEmpty(method) || string.IsNullOrEmpty(rawTarget))
+        {
+            return false;
+        }
+
+        int qIdx = rawTarget.IndexOf('?');
+        if (qIdx >= 0)
+        {
+            path = rawTarget[..qIdx];
+            string query = rawTarget[(qIdx + 1)..];
+            queryToken = ExtractQueryParam(query, "token");
+        }
+        else
+        {
+            path = rawTarget;
+        }
+
+        for (int i = 1; i < lines.Length; i++)
+        {
+            string line = lines[i];
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            int colon = line.IndexOf(':');
+            if (colon <= 0) return false;
+            string key = line[..colon].Trim();
+            string val = line[(colon + 1)..].Trim();
+            headers[key] = val;
+        }
+
+        return true;
+    }
+
+    private static string ExtractQueryParam(string query, string paramName)
+    {
+        if (string.IsNullOrEmpty(query)) return "";
+        string[] pairs = query.Split('&', StringSplitOptions.RemoveEmptyEntries);
+        foreach (string pair in pairs)
+        {
+            int eq = pair.IndexOf('=');
+            if (eq <= 0) continue;
+            string k = Uri.UnescapeDataString(pair[..eq].Replace('+', ' '));
+            if (string.Equals(k, paramName, StringComparison.Ordinal))
+            {
+                return Uri.UnescapeDataString(pair[(eq + 1)..].Replace('+', ' '));
+            }
+        }
+        return "";
+    }
+
+    private static bool TryExtractMultipartBoundary(string contentType, out string boundary)
+    {
+        boundary = "";
+        if (string.IsNullOrWhiteSpace(contentType))
+        {
+            return false;
+        }
+
+        List<string> segments = SplitHeaderParameters(contentType);
+        if (segments.Count == 0 || !segments[0].Trim().Equals("multipart/form-data", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        for (int i = 1; i < segments.Count; i++)
+        {
+            string seg = segments[i].Trim();
+            if (!seg.StartsWith("boundary=", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            string raw = UnquoteHeaderValue(seg["boundary=".Length..].Trim());
+            if (raw.Length > 0 && raw.Length <= MaxBoundaryBytes && IsAsciiNoControl(raw))
+            {
+                boundary = raw;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsAsciiNoControl(string text)
+    {
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (c < 0x20 || c > 0x7E) return false;
+        }
+        return true;
+    }
+
+    private static bool TryParseContentDisposition(string? headerValue, out bool hasFilename, out string fileName)
+    {
+        hasFilename = false;
+        fileName = "";
+        if (string.IsNullOrWhiteSpace(headerValue))
+        {
+            return false;
+        }
+
+        List<string> parts = SplitHeaderParameters(headerValue);
+        if (parts.Count == 0 || !parts[0].Trim().Equals("form-data", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string? quotedFileName = null;
+        string? extFileName = null;
+
+        for (int i = 1; i < parts.Count; i++)
+        {
+            string seg = parts[i].Trim();
+            if (seg.StartsWith("filename*=", StringComparison.OrdinalIgnoreCase))
+            {
+                hasFilename = true;
+                string raw = seg["filename*=".Length..].Trim();
+                int tick = raw.IndexOf("''", StringComparison.Ordinal);
+                string encoded = tick >= 0 ? raw[(tick + 2)..] : raw;
+                try { extFileName = Uri.UnescapeDataString(encoded); } catch { extFileName = encoded; }
+            }
+            else if (seg.StartsWith("filename=", StringComparison.OrdinalIgnoreCase))
+            {
+                hasFilename = true;
+                string raw = seg["filename=".Length..].Trim();
+                quotedFileName = UnquoteHeaderValue(raw);
+            }
+        }
+
+        if (hasFilename)
+        {
+            fileName = !string.IsNullOrEmpty(extFileName) ? extFileName : (quotedFileName ?? "");
+        }
+        return true;
+    }
+
+    private static List<string> SplitHeaderParameters(string headerValue)
+    {
+        var result = new List<string>();
+        bool inQuotes = false;
+        bool escaped = false;
+        int start = 0;
+
+        for (int i = 0; i < headerValue.Length; i++)
+        {
+            char c = headerValue[i];
+            if (inQuotes)
+            {
+                if (escaped)
+                {
+                    escaped = false;
+                }
+                else if (c == '\\')
+                {
+                    escaped = true;
+                }
+                else if (c == '"')
+                {
+                    inQuotes = false;
+                }
+            }
+            else
+            {
+                if (c == '"')
+                {
+                    inQuotes = true;
+                }
+                else if (c == ';')
+                {
+                    result.Add(headerValue[start..i]);
+                    start = i + 1;
+                }
+            }
+        }
+        result.Add(headerValue[start..]);
+        return result;
+    }
+
+    private static string UnquoteHeaderValue(string raw)
+    {
+        if (raw.Length < 2 || raw[0] != '"' || raw[^1] != '"')
+        {
+            return raw;
+        }
+
+        var sb = new StringBuilder(raw.Length - 2);
+        for (int i = 1; i < raw.Length - 1; i++)
+        {
+            char c = raw[i];
+            if (c == '\\' && i + 1 < raw.Length - 1)
+            {
+                sb.Append(raw[++i]);
+            }
+            else
+            {
+                sb.Append(c);
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static async Task WriteHtmlResponseAsync(NetworkStream stream, int statusCode, string reason, string html, CancellationToken ct)
+    {
+        byte[] body = AtomicFileIo.Utf8NoBom.GetBytes(html);
+        await WriteRawResponseAsync(stream, statusCode, reason, "text/html; charset=utf-8", body, ct).ConfigureAwait(false);
+    }
+
+    private static async Task WriteTextResponseAsync(NetworkStream stream, int statusCode, string reason, string text, CancellationToken ct)
+    {
+        byte[] body = AtomicFileIo.Utf8NoBom.GetBytes(text);
+        await WriteRawResponseAsync(stream, statusCode, reason, "text/plain; charset=utf-8", body, ct).ConfigureAwait(false);
+    }
+
+    private static async Task WriteJsonResponseAsync(NetworkStream stream, int statusCode, string reason, LanUploadResponseDto dto, CancellationToken ct)
+    {
+        string json = JsonSerializer.Serialize(dto, LwsmfJsonContext.Default.LanUploadResponseDto);
+        byte[] body = AtomicFileIo.Utf8NoBom.GetBytes(json);
+        await WriteRawResponseAsync(stream, statusCode, reason, "application/json; charset=utf-8", body, ct).ConfigureAwait(false);
+    }
+
+    private static async Task WriteRateLimitResponseAsync(NetworkStream stream, bool json, long retryAfterMs, CancellationToken ct)
+    {
+        long retryAfterSeconds = Math.Max(1, (Math.Max(0, retryAfterMs) + 999) / 1000);
+        string extraHeaders = $"Retry-After: {retryAfterSeconds}\r\n";
+        if (json)
+        {
+            var dto = new LanUploadResponseDto
+            {
+                Ok = false,
+                Error = "鉴权失败次数过多，请稍后重新扫码",
+            };
+            string serialized = JsonSerializer.Serialize(dto, LwsmfJsonContext.Default.LanUploadResponseDto);
+            byte[] body = AtomicFileIo.Utf8NoBom.GetBytes(serialized);
+            await WriteRawResponseAsync(stream, 429, "Too Many Requests", "application/json; charset=utf-8", body, ct, extraHeaders).ConfigureAwait(false);
+            return;
+        }
+
+        byte[] textBody = AtomicFileIo.Utf8NoBom.GetBytes("429 Too Many Requests: 鉴权失败次数过多，请稍后重新扫码");
+        await WriteRawResponseAsync(stream, 429, "Too Many Requests", "text/plain; charset=utf-8", textBody, ct, extraHeaders).ConfigureAwait(false);
+    }
+
+    internal static string BuildBinaryDownloadHeaders(string fileName, long contentLength)
+    {
+        string raw = fileName ?? "";
+        int lastSep = raw.LastIndexOfAny(['/', '\\']);
+        string leaf = lastSep >= 0 ? raw[(lastSep + 1)..] : raw;
+        if (!ImportStagingQueue.TrySanitizeFileName(leaf, out string safeName, out _) || string.IsNullOrEmpty(safeName))
+        {
+            safeName = "save_export.bin";
+        }
+
+        var asciiBuilder = new StringBuilder(safeName.Length);
+        foreach (char c in safeName)
+        {
+            if (c >= 0x20 && c <= 0x7E && c != '"' && c != '\\' && c != ';')
+            {
+                asciiBuilder.Append(c);
+            }
+            else
+            {
+                asciiBuilder.Append('_');
+            }
+        }
+        string asciiName = asciiBuilder.ToString();
+        string utf8EncodedName = Uri.EscapeDataString(safeName);
+
+        return
+            "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: application/octet-stream\r\n" +
+            $"Content-Disposition: attachment; filename=\"{asciiName}\"; filename*=UTF-8''{utf8EncodedName}\r\n" +
+            $"Content-Length: {Math.Max(0, contentLength)}\r\n" +
+            "Cache-Control: no-store\r\n" +
+            "X-Content-Type-Options: nosniff\r\n" +
+            "Referrer-Policy: no-referrer\r\n" +
+            "Connection: close\r\n\r\n";
+    }
+
+    private static async Task WriteBinaryDownloadResponseAsync(
+        NetworkStream stream,
+        string fileName,
+        byte[] body,
+        CancellationToken ct)
+    {
+        string header = BuildBinaryDownloadHeaders(fileName, body.Length);
+        byte[] headerBytes = Encoding.ASCII.GetBytes(header);
+        await stream.WriteAsync(headerBytes, ct).ConfigureAwait(false);
+        if (body.Length > 0)
+        {
+            await stream.WriteAsync(body, ct).ConfigureAwait(false);
+        }
+        await stream.FlushAsync(ct).ConfigureAwait(false);
+    }
+
+    private static async Task WriteRawResponseAsync(
+        NetworkStream stream,
+        int statusCode,
+        string reason,
+        string contentType,
+        byte[] body,
+        CancellationToken ct,
+        string extraHeaders = "")
+    {
+        string header =
+            $"HTTP/1.1 {statusCode} {reason}\r\n" +
+            $"Content-Type: {contentType}\r\n" +
+            $"Content-Length: {body.Length}\r\n" +
+            "Cache-Control: no-store\r\n" +
+            "X-Content-Type-Options: nosniff\r\n" +
+            "Referrer-Policy: no-referrer\r\n" +
+            extraHeaders +
+            "Connection: close\r\n\r\n";
+        byte[] headerBytes = Encoding.ASCII.GetBytes(header);
+        await stream.WriteAsync(headerBytes, ct).ConfigureAwait(false);
+        if (body.Length > 0)
+        {
+            await stream.WriteAsync(body, ct).ConfigureAwait(false);
+        }
+        await stream.FlushAsync(ct).ConfigureAwait(false);
+    }
+
+    private sealed class UploadRejectException(int statusCode, string reasonPhrase, string message) : Exception(message)
+    {
+        public int StatusCode { get; } = statusCode;
+        public string ReasonPhrase { get; } = reasonPhrase;
+    }
+
+    private sealed class BoundedHttpBodyStream : Stream
+    {
+        private readonly NetworkStream _inner;
+        private readonly byte[] _initialBuffer;
+        private int _initialPos;
+        private readonly int _initialEnd;
+        private long _remaining;
+
+        public BoundedHttpBodyStream(NetworkStream inner, ArraySegment<byte> initial, long contentLength)
+        {
+            _inner = inner;
+            _initialBuffer = initial.Array ?? Array.Empty<byte>();
+            _initialPos = initial.Offset;
+            _initialEnd = initial.Offset + initial.Count;
+            _remaining = contentLength;
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (_remaining <= 0 || count <= 0)
+            {
+                return 0;
+            }
+
+            int toRead = (int)Math.Min(count, _remaining);
+            if (_initialPos < _initialEnd)
+            {
+                int avail = _initialEnd - _initialPos;
+                int copy = Math.Min(toRead, avail);
+                Buffer.BlockCopy(_initialBuffer, _initialPos, buffer, offset, copy);
+                _initialPos += copy;
+                _remaining -= copy;
+                return copy;
+            }
+
+            int read = _inner.Read(buffer, offset, toRead);
+            if (read <= 0)
+            {
+                throw new IOException("unexpected EOF before Content-Length reached");
+            }
+            _remaining -= read;
+            return read;
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class ChunkedHttpBodyStream : Stream
+    {
+        private readonly NetworkStream _inner;
+        private readonly byte[] _initialBuffer;
+        private int _initialPos;
+        private readonly int _initialEnd;
+        private readonly long _maxTotalBytes;
+        private long _totalRead;
+        private long _chunkRemaining;
+        private bool _needChunkCrlf;
+        private bool _eof;
+
+        public ChunkedHttpBodyStream(NetworkStream inner, ArraySegment<byte> initial, long maxTotalBytes)
+        {
+            _inner = inner;
+            _initialBuffer = initial.Array ?? Array.Empty<byte>();
+            _initialPos = initial.Offset;
+            _initialEnd = initial.Offset + initial.Count;
+            _maxTotalBytes = maxTotalBytes;
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (_eof || count <= 0)
+            {
+                return 0;
+            }
+
+            if (_chunkRemaining == 0)
+            {
+                if (_needChunkCrlf)
+                {
+                    ExpectCrlf();
+                    _needChunkCrlf = false;
+                }
+
+                string line = ReadAsciiLine(128);
+                int semi = line.IndexOf(';');
+                string hex = (semi >= 0 ? line[..semi] : line).Trim();
+                if (!long.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out long chunkSize) || chunkSize < 0)
+                {
+                    throw new InvalidDataException("invalid HTTP chunk size");
+                }
+                if (chunkSize == 0)
+                {
+                    _eof = true;
+                    return 0;
+                }
+                _chunkRemaining = chunkSize;
+                _needChunkCrlf = true;
+            }
+
+            int toRead = (int)Math.Min(count, _chunkRemaining);
+            int read = ReadRawBytes(buffer, offset, toRead);
+            if (read <= 0)
+            {
+                throw new IOException("unexpected EOF inside HTTP chunk");
+            }
+            _chunkRemaining -= read;
+            _totalRead += read;
+            if (_totalRead > _maxTotalBytes)
+            {
+                throw new InvalidDataException("chunked request exceeds maximum size");
+            }
+            return read;
+        }
+
+        private int ReadRawBytes(byte[] buffer, int offset, int count)
+        {
+            if (_initialPos < _initialEnd)
+            {
+                int copy = Math.Min(count, _initialEnd - _initialPos);
+                Buffer.BlockCopy(_initialBuffer, _initialPos, buffer, offset, copy);
+                _initialPos += copy;
+                return copy;
+            }
+            return _inner.Read(buffer, offset, count);
+        }
+
+        private int ReadByteRaw()
+        {
+            if (_initialPos < _initialEnd)
+            {
+                return _initialBuffer[_initialPos++];
+            }
+            return _inner.ReadByte();
+        }
+
+        private string ReadAsciiLine(int maxLen)
+        {
+            Span<byte> lineBuf = stackalloc byte[maxLen];
+            int idx = 0;
+            while (true)
+            {
+                int b = ReadByteRaw();
+                if (b < 0) throw new IOException("unexpected EOF reading chunk header");
+                if (b == '\n')
+                {
+                    int len = idx > 0 && lineBuf[idx - 1] == '\r' ? idx - 1 : idx;
+                    return Encoding.ASCII.GetString(lineBuf[..len]);
+                }
+                if (idx >= maxLen) throw new InvalidDataException("chunk header line too long");
+                lineBuf[idx++] = (byte)b;
+            }
+        }
+
+        private void ExpectCrlf()
+        {
+            int first = ReadByteRaw();
+            if (first == '\r')
+            {
+                if (ReadByteRaw() != '\n') throw new InvalidDataException("invalid chunk terminator");
+                return;
+            }
+            if (first != '\n')
+            {
+                throw new InvalidDataException("missing chunk CRLF");
+            }
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+}

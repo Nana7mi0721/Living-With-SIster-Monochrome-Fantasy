@@ -1,0 +1,387 @@
+using System;
+using System.Collections.Generic;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Text.Json;
+using Godot;
+
+namespace Lwsmf.Presentation;
+
+public partial class LanSaveUploadServer : RefCounted
+{
+    private static readonly string[] VirtualAdapterKeywords =
+    [
+        "vethernet", "vmware", "virtualbox", "vbox", "wsl", "hyper-v",
+        "docker", "br-", "veth", "tailscale", "zerotier", "utun", "wintun",
+        "hamachi", "loopback", "teredo", "isatap", "pseudo",
+        "rmnet", "ccmni", "pdp_ip", "awdl", "llw", "anpi", "ipsec",
+    ];
+
+    private static readonly string[] VirtualAdapterTokenKeywords =
+    [
+        "tun", "tap", "ppp", "ap1",
+    ];
+
+    internal readonly record struct LanAdapterDescriptor(
+        string Name,
+        string Description,
+        string Ip,
+        bool IsOperational,
+        bool IsLoopbackOrTunnel,
+        bool IsWireless,
+        bool IsEthernet,
+        bool HasGateway);
+
+    private List<(string Ip, string Source)> GetEffectiveLanCandidatesUnsafe()
+    {
+        if (_externalLanCandidates.Count > 0)
+        {
+            return new List<(string Ip, string Source)>(_externalLanCandidates);
+        }
+
+        bool isAndroid = OperatingSystem.IsAndroid();
+        bool isIos = OperatingSystem.IsIOS();
+        var descriptors = new List<LanAdapterDescriptor>();
+        try
+        {
+            foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                bool isOperational = nic.OperationalStatus == OperationalStatus.Up
+                    || (isAndroid && nic.OperationalStatus == OperationalStatus.Unknown);
+                bool isLoopbackOrTunnel = nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel;
+                bool isWireless = nic.NetworkInterfaceType == NetworkInterfaceType.Wireless80211;
+                bool isEthernet = nic.NetworkInterfaceType == NetworkInterfaceType.Ethernet;
+
+                IPInterfaceProperties props;
+                try
+                {
+                    props = nic.GetIPProperties();
+                }
+                catch (NetworkInformationException)
+                {
+                    continue;
+                }
+                catch (PlatformNotSupportedException)
+                {
+                    continue;
+                }
+
+                // Android 11+ throws PlatformNotSupportedException on netlink gateway enumeration.
+                bool hasGateway = false;
+                if (!isAndroid)
+                {
+                    try
+                    {
+                        foreach (GatewayIPAddressInformation gw in props.GatewayAddresses)
+                        {
+                            if (gw.Address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(gw.Address))
+                            {
+                                hasGateway = true;
+                                break;
+                            }
+                        }
+                    }
+                    catch (PlatformNotSupportedException)
+                    {
+                        hasGateway = false;
+                    }
+                    catch (NetworkInformationException)
+                    {
+                        hasGateway = false;
+                    }
+                }
+
+                UnicastIPAddressInformationCollection unicastAddresses;
+                try
+                {
+                    unicastAddresses = props.UnicastAddresses;
+                }
+                catch (NetworkInformationException)
+                {
+                    continue;
+                }
+                catch (PlatformNotSupportedException)
+                {
+                    continue;
+                }
+
+                foreach (UnicastIPAddressInformation uni in unicastAddresses)
+                {
+                    if (uni.Address.AddressFamily != AddressFamily.InterNetwork)
+                    {
+                        continue;
+                    }
+
+                    descriptors.Add(new LanAdapterDescriptor(
+                        nic.Name ?? "",
+                        nic.Description ?? "",
+                        uni.Address.ToString(),
+                        isOperational,
+                        isLoopbackOrTunnel,
+                        isWireless,
+                        isEthernet,
+                        hasGateway));
+                }
+            }
+        }
+        catch (NetworkInformationException)
+        {
+        }
+        catch (PlatformNotSupportedException)
+        {
+        }
+
+        return SelectPreferredLanCandidates(descriptors, isAndroid, isIos);
+    }
+
+    internal static List<(string Ip, string Source)> SelectPreferredLanCandidates(
+        IEnumerable<LanAdapterDescriptor> adapters,
+        bool isAndroid,
+        bool isIos)
+    {
+        var scored = new List<(int Score, string Ip, string Source)>();
+        foreach (LanAdapterDescriptor nic in adapters)
+        {
+            if (!nic.IsOperational || nic.IsLoopbackOrTunnel)
+            {
+                continue;
+            }
+            if (IsVirtualAdapter(nic.Name) || IsVirtualAdapter(nic.Description))
+            {
+                continue;
+            }
+            if (!TryNormalizeLanIpv4(nic.Ip, out string normalizedIp, out byte[] bytes))
+            {
+                continue;
+            }
+
+            int nicScore = nic.HasGateway ? 100 : 0;
+            string nameLower = (nic.Name ?? "").ToLowerInvariant();
+            string source = "fallback";
+
+            if (isAndroid)
+            {
+                if (nameLower.StartsWith("wlan", StringComparison.Ordinal) || nameLower.StartsWith("eth", StringComparison.Ordinal))
+                {
+                    nicScore += 50;
+                    source = "wifi";
+                }
+                else if (nameLower.StartsWith("ap", StringComparison.Ordinal)
+                    || nameLower.StartsWith("softap", StringComparison.Ordinal)
+                    || nameLower.StartsWith("swlan", StringComparison.Ordinal))
+                {
+                    nicScore += 25;
+                    source = "hotspot";
+                }
+                else if (nic.IsWireless)
+                {
+                    nicScore += 40;
+                    source = "wifi";
+                }
+                else if (nic.IsEthernet)
+                {
+                    nicScore += 35;
+                }
+            }
+            else if (isIos)
+            {
+                if (nameLower.StartsWith("en", StringComparison.Ordinal))
+                {
+                    nicScore += 50;
+                    source = "wifi";
+                }
+                else if (nameLower.StartsWith("bridge", StringComparison.Ordinal))
+                {
+                    nicScore += 25;
+                    source = "hotspot";
+                }
+                else if (nic.IsWireless)
+                {
+                    nicScore += 40;
+                    source = "wifi";
+                }
+                else if (nic.IsEthernet)
+                {
+                    nicScore += 35;
+                }
+            }
+            else
+            {
+                if (nic.IsWireless)
+                {
+                    nicScore += 40;
+                    source = "wifi";
+                }
+                else if (nic.IsEthernet)
+                {
+                    nicScore += 35;
+                }
+            }
+
+            int addrScore = nicScore;
+            if (bytes[0] == 192 && bytes[1] == 168) addrScore += 30;
+            else if (bytes[0] == 10) addrScore += 20;
+            else if (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) addrScore += 15;
+
+            scored.Add((addrScore, normalizedIp, source));
+        }
+
+        scored.Sort((a, b) =>
+        {
+            int cmp = b.Score.CompareTo(a.Score);
+            return cmp != 0 ? cmp : string.CompareOrdinal(a.Ip, b.Ip);
+        });
+
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var result = new List<(string Ip, string Source)>(scored.Count);
+        foreach ((_, string ip, string source) in scored)
+        {
+            if (seen.Add(ip))
+            {
+                result.Add((ip, source));
+            }
+        }
+        return result;
+    }
+
+    internal static List<(string Ip, string Source)> ParseExternalLanCandidatesJson(string? candidatesJson)
+    {
+        var result = new List<(string Ip, string Source)>();
+        if (string.IsNullOrWhiteSpace(candidatesJson))
+        {
+            return result;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(candidatesJson);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+
+            void TryAdd(string? rawIp, string source)
+            {
+                if (TryNormalizeLanIpv4(rawIp, out string normalizedIp, out _) && seen.Add(normalizedIp))
+                {
+                    result.Add((normalizedIp, source));
+                }
+            }
+
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement elem in root.EnumerateArray())
+                {
+                    if (elem.ValueKind == JsonValueKind.String)
+                    {
+                        TryAdd(elem.GetString(), "native");
+                    }
+                }
+            }
+            else if (root.ValueKind == JsonValueKind.Object)
+            {
+                if (root.TryGetProperty("wifi", out JsonElement wifiEl) && wifiEl.ValueKind == JsonValueKind.String)
+                {
+                    TryAdd(wifiEl.GetString(), "wifi");
+                }
+                if (root.TryGetProperty("hotspot", out JsonElement hotspotEl) && hotspotEl.ValueKind == JsonValueKind.String)
+                {
+                    TryAdd(hotspotEl.GetString(), "hotspot");
+                }
+                foreach (JsonProperty prop in root.EnumerateObject())
+                {
+                    if (string.Equals(prop.Name, "wifi", StringComparison.Ordinal)
+                        || string.Equals(prop.Name, "hotspot", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                    if (prop.Value.ValueKind == JsonValueKind.String)
+                    {
+                        TryAdd(prop.Value.GetString(), "native");
+                    }
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            result.Clear();
+        }
+
+        return result;
+    }
+
+    private static bool TryNormalizeLanIpv4(string? rawIp, out string normalizedIp, out byte[] bytes)
+    {
+        normalizedIp = "";
+        bytes = Array.Empty<byte>();
+        if (string.IsNullOrWhiteSpace(rawIp))
+        {
+            return false;
+        }
+        if (!IPAddress.TryParse(rawIp.Trim(), out IPAddress? ip)
+            || ip.AddressFamily != AddressFamily.InterNetwork
+            || IPAddress.IsLoopback(ip))
+        {
+            return false;
+        }
+
+        byte[] rawBytes = ip.GetAddressBytes();
+        if (rawBytes.Length != 4)
+        {
+            return false;
+        }
+        // Exclude unspecified (0.0.0.0), link-local (169.254.0.0/16), and multicast/reserved (>=224).
+        if (rawBytes[0] == 0 || (rawBytes[0] == 169 && rawBytes[1] == 254) || rawBytes[0] >= 224)
+        {
+            return false;
+        }
+
+        bytes = rawBytes;
+        normalizedIp = ip.ToString();
+        return true;
+    }
+
+    private static bool IsVirtualAdapter(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return false;
+        foreach (string kw in VirtualAdapterKeywords)
+        {
+            if (text.Contains(kw, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        foreach (string token in VirtualAdapterTokenKeywords)
+        {
+            if (ContainsAdapterToken(text, token))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool ContainsAdapterToken(string text, string token)
+    {
+        int start = 0;
+        while (start < text.Length)
+        {
+            int idx = text.IndexOf(token, start, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0)
+            {
+                return false;
+            }
+
+            bool prevOk = idx == 0 || !char.IsLetter(text[idx - 1]);
+            int afterIdx = idx + token.Length;
+            bool nextOk = afterIdx >= text.Length
+                || (!char.IsLetter(text[afterIdx]) && !(char.IsDigit(token[^1]) && char.IsDigit(text[afterIdx])));
+            if (prevOk && nextOk)
+            {
+                return true;
+            }
+
+            start = idx + 1;
+        }
+        return false;
+    }
+}

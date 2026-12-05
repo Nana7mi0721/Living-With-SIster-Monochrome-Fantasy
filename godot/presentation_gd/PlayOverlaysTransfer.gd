@@ -1,0 +1,1414 @@
+class_name PlayOverlaysTransfer
+extends "res://presentation_gd/PlayOverlaysBase.gd"
+
+func _input(event: InputEvent) -> void:
+	if is_modal_open():
+		if _handle_modal_touch_scroll(event):
+			return
+		if event is InputEventMouseButton:
+			var mb := event as InputEventMouseButton
+			if mb.button_index == MOUSE_BUTTON_RIGHT and mb.pressed:
+				if close_topmost_modal() and is_inside_tree() and get_viewport() != null:
+					get_viewport().set_input_as_handled()
+				return
+		elif event is InputEventKey:
+			var modal_key := event as InputEventKey
+			if modal_key.pressed and not modal_key.echo and modal_key.keycode == KEY_ESCAPE:
+				if close_topmost_modal() and is_inside_tree() and get_viewport() != null:
+					get_viewport().set_input_as_handled()
+				return
+	if not _backlog_open or not (event is InputEventKey):
+		return
+	var key := event as InputEventKey
+	if not key.pressed:
+		return
+	match key.keycode:
+		KEY_UP, KEY_W:
+			scroll_backlog_lines(-1)
+			if is_inside_tree() and get_viewport() != null:
+				get_viewport().set_input_as_handled()
+		KEY_DOWN, KEY_S:
+			scroll_backlog_lines(1)
+			if is_inside_tree() and get_viewport() != null:
+				get_viewport().set_input_as_handled()
+		KEY_PAGEUP:
+			scroll_backlog_page(-1)
+			if is_inside_tree() and get_viewport() != null:
+				get_viewport().set_input_as_handled()
+		KEY_PAGEDOWN:
+			scroll_backlog_page(1)
+			if is_inside_tree() and get_viewport() != null:
+				get_viewport().set_input_as_handled()
+
+func close_non_fault_modals() -> void:
+	_reset_touch_scroll()
+	var was_transfer_open := _transfer_open
+	_backlog_open = false
+	if _backlog_root != null:
+		_backlog_root.visible = false
+	_title_confirm_open = false
+	if _title_confirm_root != null:
+		_title_confirm_root.visible = false
+	_save_confirm_open = false
+	if _save_confirm_root != null:
+		_save_confirm_root.visible = false
+	_quit_confirm_open = false
+	if _quit_confirm_root != null:
+		_quit_confirm_root.visible = false
+	_transfer_open = false
+	_transfer_view = "main"
+	stop_lan_upload_server()
+	if not _ios_picker_mode.is_empty():
+		_ios_picker_mode = "abandoned"
+	else:
+		_cleanup_ios_export_temp()
+	if _android_export_in_flight:
+		if not _android_export_temp_dir.is_empty():
+			_android_retired_export_dirs.append(_android_export_temp_dir)
+			_android_export_temp_dir = ""
+		_android_export_in_flight = false
+	else:
+		_cleanup_android_export_temp()
+		_cleanup_retired_android_export_dirs()
+	_clear_pending_import()
+	if _transfer_root != null:
+		_transfer_root.visible = false
+	_drawer_open = false
+	if _drawer_root != null:
+		_drawer_root.visible = false
+	if was_transfer_open:
+		save_transfer_closed.emit()
+
+
+func close_topmost_modal() -> bool:
+	if _save_confirm_open:
+		cancel_save_overwrite()
+		return true
+	if _quit_confirm_open:
+		cancel_quit()
+		return true
+	if _transfer_open:
+		close_save_transfer()
+		return true
+	if _title_confirm_open:
+		cancel_title_confirm()
+		return true
+	if _drawer_open:
+		close_drawer()
+		return true
+	if _backlog_open:
+		close_backlog()
+		return true
+	return false
+
+
+# ---- Cross-Platform Save Transfer Wizard ---------------------------------
+
+static func _format_display_name(format_id: String) -> String:
+	match format_id:
+		"steam.wolf":
+			return "Steam 版（WOLF .sav · 140）"
+		"dlsite.wolf":
+			return "DLsite 日文版（WOLF .sav · 142）"
+		"hbox.rmmv":
+			return "HBOX 安卓版（RPG Maker MV .rpgsave）"
+		"native.json":
+			return "重制版原生备份（JSON）"
+		_:
+			return format_id
+
+
+func _make_info_card() -> Dictionary:
+	var card := PanelContainer.new()
+	var card_style := _make_modal_style(Color(0.075, 0.082, 0.106, 0.92), Color(0.32, 0.35, 0.42, 0.75))
+	card_style.set_content_margin_all(10)
+	card.add_theme_stylebox_override("panel", card_style)
+	var scroll := ScrollContainer.new()
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	card.add_child(scroll)
+	var lbl := Label.new()
+	lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	lbl.add_theme_font_override("font", UiSkin.font())
+	lbl.add_theme_font_size_override("font_size", 15)
+	lbl.add_theme_color_override("font_color", Color(0.84, 0.86, 0.90, 1.0))
+	scroll.add_child(lbl)
+	return {"card": card, "label": lbl, "scroll": scroll}
+
+
+func _build_save_transfer() -> void:
+	if _transfer_root != null:
+		return
+	var shell := _create_modal_shell("SaveTransferModal", 132, 0.72, Vector2(380.0, 256.0), true, [26, 20, 26, 20], 10)
+	_transfer_root = shell["root"]
+	var col: VBoxContainer = shell["column"]
+	var boxes := _modal_button_boxes()
+
+	_transfer_title = Label.new()
+	_transfer_title.text = "跨端存档导入 / 导出"
+	_transfer_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_transfer_title.add_theme_font_override("font", UiSkin.bold_font())
+	_transfer_title.add_theme_font_size_override("font_size", 23)
+	_transfer_title.add_theme_color_override("font_color", Color(0.96, 0.97, 0.99, 1.0))
+	col.add_child(_transfer_title)
+
+	# --- View 1: Main two-button hub ---
+	_transfer_main_view = VBoxContainer.new()
+	_transfer_main_view.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_transfer_main_view.add_theme_constant_override("separation", 14)
+	col.add_child(_transfer_main_view)
+
+	var list_pack := _make_info_card()
+	var list_card: PanelContainer = list_pack["card"]
+	list_card.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	list_card.custom_minimum_size = Vector2(0, 160)
+	_transfer_list = list_pack["label"]
+	_transfer_list_scroll = list_pack["scroll"]
+	_transfer_main_view.add_child(list_card)
+
+	var main_actions := HBoxContainer.new()
+	main_actions.add_theme_constant_override("separation", 16)
+	main_actions.alignment = BoxContainer.ALIGNMENT_CENTER
+	_transfer_main_view.add_child(main_actions)
+
+	_transfer_import_btn = Button.new()
+	_transfer_import_btn.text = "导入存档"
+	_style_modal_button(_transfer_import_btn, boxes, Vector2(180, 46), 17)
+	_transfer_import_btn.pressed.connect(_on_transfer_import_pressed)
+	main_actions.add_child(_transfer_import_btn)
+
+	_transfer_export_btn = Button.new()
+	_transfer_export_btn.text = "导出存档"
+	_style_modal_button(_transfer_export_btn, boxes, Vector2(180, 46), 17)
+	_transfer_export_btn.pressed.connect(Callable(self, "_open_export_step1"))
+	main_actions.add_child(_transfer_export_btn)
+
+	_transfer_lan_qr_btn = Button.new()
+	_transfer_lan_qr_btn.text = "局域网扫码传档"
+	_style_modal_button(_transfer_lan_qr_btn, boxes, Vector2(204, 46), 17)
+	_transfer_lan_qr_btn.pressed.connect(open_lan_qr_transfer)
+	main_actions.add_child(_transfer_lan_qr_btn)
+
+	var main_footer := HBoxContainer.new()
+	main_footer.alignment = BoxContainer.ALIGNMENT_CENTER
+	_transfer_main_view.add_child(main_footer)
+
+	var close_btn := Button.new()
+	_transfer_close_btn = close_btn
+	close_btn.text = "关闭" if _touch_ui_enabled else "关闭（Esc）"
+	_style_modal_button(close_btn, boxes, Vector2(168, 40), 16)
+	close_btn.pressed.connect(close_save_transfer)
+	main_footer.add_child(close_btn)
+
+	# --- View 1b: LAN QR upload ---
+	_transfer_lan_qr_view = VBoxContainer.new()
+	_transfer_lan_qr_view.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_transfer_lan_qr_view.add_theme_constant_override("separation", 10)
+	_transfer_lan_qr_view.visible = false
+	col.add_child(_transfer_lan_qr_view)
+
+	var lan_row := HBoxContainer.new()
+	lan_row.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	lan_row.add_theme_constant_override("separation", 18)
+	lan_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	_transfer_lan_qr_view.add_child(lan_row)
+
+	var qr_frame := PanelContainer.new()
+	qr_frame.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	qr_frame.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	var qr_style := _make_modal_style(Color(1.0, 1.0, 1.0, 1.0), Color(0.85, 0.88, 0.94, 0.95))
+	qr_style.set_content_margin_all(6)
+	qr_frame.add_theme_stylebox_override("panel", qr_style)
+	lan_row.add_child(qr_frame)
+
+	_lan_qr_texture_rect = TextureRect.new()
+	_lan_qr_texture_rect.custom_minimum_size = Vector2(216, 216)
+	_lan_qr_texture_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_lan_qr_texture_rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	_lan_qr_texture_rect.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+	qr_frame.add_child(_lan_qr_texture_rect)
+
+	var lan_info_col := VBoxContainer.new()
+	lan_info_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	lan_info_col.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	lan_info_col.alignment = BoxContainer.ALIGNMENT_CENTER
+	lan_info_col.add_theme_constant_override("separation", 10)
+	lan_row.add_child(lan_info_col)
+
+	_lan_guide_label = Label.new()
+	_lan_guide_label.text = "请使用系统相机 / Safari / 系统浏览器扫码上传（避免微信内置浏览器拦截，保持当前页面前台常驻）；若开启全局代理/VPN 请绕过局域网段"
+	_lan_guide_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_lan_guide_label.add_theme_font_override("font", UiSkin.bold_font())
+	_lan_guide_label.add_theme_font_size_override("font_size", 16)
+	_lan_guide_label.add_theme_color_override("font_color", Color(0.95, 0.97, 1.0, 1.0))
+	lan_info_col.add_child(_lan_guide_label)
+
+	_lan_url_label = Label.new()
+	_lan_url_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_lan_url_label.add_theme_font_override("font", UiSkin.bold_font())
+	_lan_url_label.add_theme_font_size_override("font_size", 18)
+	_lan_url_label.add_theme_color_override("font_color", Color(0.55, 0.90, 1.0, 1.0))
+	lan_info_col.add_child(_lan_url_label)
+
+	_lan_nic_label = Label.new()
+	_lan_nic_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_lan_nic_label.add_theme_font_override("font", UiSkin.font())
+	_lan_nic_label.add_theme_font_size_override("font_size", 13)
+	_lan_nic_label.add_theme_color_override("font_color", Color(0.76, 0.80, 0.88, 1.0))
+	lan_info_col.add_child(_lan_nic_label)
+
+	var lan_btns := HBoxContainer.new()
+	lan_btns.add_theme_constant_override("separation", 12)
+	lan_info_col.add_child(lan_btns)
+
+	_lan_copy_btn = Button.new()
+	_lan_copy_btn.text = "一键复制地址"
+	_style_modal_button(_lan_copy_btn, boxes, Vector2(148, 40), 15)
+	_lan_copy_btn.pressed.connect(_copy_lan_url)
+	lan_btns.add_child(_lan_copy_btn)
+
+	_lan_switch_nic_btn = Button.new()
+	_lan_switch_nic_btn.text = "切换网卡"
+	_style_modal_button(_lan_switch_nic_btn, boxes, Vector2(124, 40), 15)
+	_lan_switch_nic_btn.visible = false
+	_lan_switch_nic_btn.pressed.connect(_cycle_lan_url)
+	lan_btns.add_child(_lan_switch_nic_btn)
+
+	_lan_retry_btn = Button.new()
+	_lan_retry_btn.text = "重新开启"
+	_style_modal_button(_lan_retry_btn, boxes, Vector2(124, 40), 15)
+	_lan_retry_btn.visible = false
+	_lan_retry_btn.pressed.connect(_start_lan_qr_session)
+	lan_btns.add_child(_lan_retry_btn)
+
+	var lan_footer := HBoxContainer.new()
+	lan_footer.alignment = BoxContainer.ALIGNMENT_CENTER
+	_transfer_lan_qr_view.add_child(lan_footer)
+
+	_lan_back_btn = Button.new()
+	_lan_back_btn.text = "关闭扫码并返回"
+	_style_modal_button(_lan_back_btn, boxes, Vector2(180, 40), 16)
+	_lan_back_btn.pressed.connect(close_lan_qr_view)
+	lan_footer.add_child(_lan_back_btn)
+
+	# --- View 2: Batch / System overwrite confirm ---
+	_transfer_batch_view = VBoxContainer.new()
+	_transfer_batch_view.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_transfer_batch_view.add_theme_constant_override("separation", 12)
+	_transfer_batch_view.visible = false
+	col.add_child(_transfer_batch_view)
+
+	var batch_pack := _make_info_card()
+	var batch_card: PanelContainer = batch_pack["card"]
+	batch_card.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	batch_card.custom_minimum_size = Vector2(0, 210)
+	_transfer_batch_info = batch_pack["label"]
+	_transfer_batch_scroll = batch_pack["scroll"]
+	_transfer_batch_view.add_child(batch_card)
+
+	_transfer_batch_warn = Label.new()
+	_transfer_batch_warn.text = "确认后将覆盖当前已有存档（写入前会自动保留旧档备份）"
+	_transfer_batch_warn.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_transfer_batch_warn.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_transfer_batch_warn.add_theme_font_override("font", UiSkin.bold_font())
+	_transfer_batch_warn.add_theme_font_size_override("font_size", 16)
+	_transfer_batch_warn.add_theme_color_override("font_color", Color(1.0, 0.72, 0.42, 1.0))
+	_transfer_batch_view.add_child(_transfer_batch_warn)
+
+	var batch_footer := HBoxContainer.new()
+	batch_footer.add_theme_constant_override("separation", 20)
+	batch_footer.alignment = BoxContainer.ALIGNMENT_CENTER
+	_transfer_batch_view.add_child(batch_footer)
+
+	_transfer_batch_confirm_btn = Button.new()
+	_transfer_batch_confirm_btn.text = "确认覆盖"
+	_style_modal_button(_transfer_batch_confirm_btn, boxes, Vector2(176, 44), 17)
+	_transfer_batch_confirm_btn.pressed.connect(Callable(self, "_confirm_batch_import"))
+	batch_footer.add_child(_transfer_batch_confirm_btn)
+
+	_transfer_batch_cancel_btn = Button.new()
+	_transfer_batch_cancel_btn.text = "取消"
+	_style_modal_button(_transfer_batch_cancel_btn, boxes, Vector2(156, 44), 17)
+	_transfer_batch_cancel_btn.pressed.connect(_cancel_pending_import)
+	batch_footer.add_child(_transfer_batch_cancel_btn)
+
+	# --- View 3: Single save target slot picker (1..32 paginated) ---
+	_transfer_slot_pick_view = VBoxContainer.new()
+	_transfer_slot_pick_view.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_transfer_slot_pick_view.add_theme_constant_override("separation", 8)
+	_transfer_slot_pick_view.visible = false
+	col.add_child(_transfer_slot_pick_view)
+
+	_transfer_slot_pick_info = Label.new()
+	_transfer_slot_pick_info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_transfer_slot_pick_info.add_theme_font_override("font", UiSkin.font())
+	_transfer_slot_pick_info.add_theme_font_size_override("font_size", 14)
+	_transfer_slot_pick_info.add_theme_color_override("font_color", Color(0.86, 0.90, 0.96, 1.0))
+	_transfer_slot_pick_view.add_child(_transfer_slot_pick_info)
+
+	var page_bar := HBoxContainer.new()
+	page_bar.add_theme_constant_override("separation", 12)
+	page_bar.alignment = BoxContainer.ALIGNMENT_CENTER
+	_transfer_slot_pick_view.add_child(page_bar)
+
+	_transfer_slot_prev_btn = Button.new()
+	_transfer_slot_prev_btn.text = "上一页"
+	_style_modal_button(_transfer_slot_prev_btn, boxes, Vector2(104, 34), 14)
+	_transfer_slot_prev_btn.pressed.connect(func() -> void:
+		Callable(self, "_set_import_slot_page").call(_transfer_slot_page - 1)
+	)
+	page_bar.add_child(_transfer_slot_prev_btn)
+
+	_transfer_slot_page_lbl = Label.new()
+	_transfer_slot_page_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_transfer_slot_page_lbl.custom_minimum_size = Vector2(220, 0)
+	_transfer_slot_page_lbl.add_theme_font_override("font", UiSkin.font())
+	_transfer_slot_page_lbl.add_theme_font_size_override("font_size", 15)
+	_transfer_slot_page_lbl.add_theme_color_override("font_color", Color(0.92, 0.94, 0.98, 1.0))
+	page_bar.add_child(_transfer_slot_page_lbl)
+
+	_transfer_slot_next_btn = Button.new()
+	_transfer_slot_next_btn.text = "下一页"
+	_style_modal_button(_transfer_slot_next_btn, boxes, Vector2(104, 34), 14)
+	_transfer_slot_next_btn.pressed.connect(func() -> void:
+		Callable(self, "_set_import_slot_page").call(_transfer_slot_page + 1)
+	)
+	page_bar.add_child(_transfer_slot_next_btn)
+
+	var slot_scroll := ScrollContainer.new()
+	slot_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	slot_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	slot_scroll.custom_minimum_size = Vector2(0, 200)
+	_transfer_slot_scroll = slot_scroll
+	_transfer_slot_pick_view.add_child(slot_scroll)
+
+	_transfer_slot_list_box = VBoxContainer.new()
+	_transfer_slot_list_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_transfer_slot_list_box.add_theme_constant_override("separation", 6)
+	slot_scroll.add_child(_transfer_slot_list_box)
+
+	var slot_footer := HBoxContainer.new()
+	slot_footer.add_theme_constant_override("separation", 20)
+	slot_footer.alignment = BoxContainer.ALIGNMENT_CENTER
+	_transfer_slot_pick_view.add_child(slot_footer)
+
+	_transfer_slot_confirm_btn = Button.new()
+	_transfer_slot_confirm_btn.text = "确认导入到栏位 01"
+	_style_modal_button(_transfer_slot_confirm_btn, boxes, Vector2(224, 42), 16)
+	_transfer_slot_confirm_btn.pressed.connect(Callable(self, "_confirm_single_slot_import"))
+	slot_footer.add_child(_transfer_slot_confirm_btn)
+
+	_transfer_slot_cancel_btn = Button.new()
+	_transfer_slot_cancel_btn.text = "取消"
+	_style_modal_button(_transfer_slot_cancel_btn, boxes, Vector2(140, 42), 16)
+	_transfer_slot_cancel_btn.pressed.connect(_cancel_pending_import)
+	slot_footer.add_child(_transfer_slot_cancel_btn)
+
+	# --- View 4: Export Step 1 (scope selection) ---
+	_transfer_export_step1_view = VBoxContainer.new()
+	_transfer_export_step1_view.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_transfer_export_step1_view.add_theme_constant_override("separation", 10)
+	_transfer_export_step1_view.visible = false
+	col.add_child(_transfer_export_step1_view)
+
+	var exp_all_row := HBoxContainer.new()
+	exp_all_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	_transfer_export_step1_view.add_child(exp_all_row)
+
+	_transfer_export_all_btn = Button.new()
+	_transfer_export_all_btn.text = "导出全部存档（含缩略图与系统档，.zip）"
+	_style_modal_button(_transfer_export_all_btn, boxes, Vector2(420, 44), 16)
+	_transfer_export_all_btn.pressed.connect(Callable(self, "_open_export_step2").bind("all", 1))
+	exp_all_row.add_child(_transfer_export_all_btn)
+
+	var single_hdr := Label.new()
+	single_hdr.text = "导出单个存档（点击下方已有栏位进入格式选择）："
+	single_hdr.add_theme_font_override("font", UiSkin.font())
+	single_hdr.add_theme_font_size_override("font_size", 15)
+	single_hdr.add_theme_color_override("font_color", Color(0.88, 0.90, 0.95, 1.0))
+	_transfer_export_step1_view.add_child(single_hdr)
+
+	var exp_slot_scroll := ScrollContainer.new()
+	exp_slot_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	exp_slot_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	exp_slot_scroll.custom_minimum_size = Vector2(0, 180)
+	_transfer_export_slot_scroll = exp_slot_scroll
+	_transfer_export_step1_view.add_child(exp_slot_scroll)
+
+	_transfer_export_slot_list = VBoxContainer.new()
+	_transfer_export_slot_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_transfer_export_slot_list.add_theme_constant_override("separation", 6)
+	exp_slot_scroll.add_child(_transfer_export_slot_list)
+
+	var step1_footer := HBoxContainer.new()
+	step1_footer.alignment = BoxContainer.ALIGNMENT_CENTER
+	_transfer_export_step1_view.add_child(step1_footer)
+
+	var step1_back_btn := Button.new()
+	step1_back_btn.text = "返回"
+	_style_modal_button(step1_back_btn, boxes, Vector2(156, 40), 16)
+	step1_back_btn.pressed.connect(func() -> void: _set_transfer_view("main"))
+	step1_footer.add_child(step1_back_btn)
+
+	# --- View 5: Export Step 2 (target format selection) ---
+	_transfer_export_step2_view = VBoxContainer.new()
+	_transfer_export_step2_view.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_transfer_export_step2_view.add_theme_constant_override("separation", 10)
+	_transfer_export_step2_view.visible = false
+	col.add_child(_transfer_export_step2_view)
+
+	_transfer_export_scope_lbl = Label.new()
+	_transfer_export_scope_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_transfer_export_scope_lbl.add_theme_font_override("font", UiSkin.bold_font())
+	_transfer_export_scope_lbl.add_theme_font_size_override("font_size", 16)
+	_transfer_export_scope_lbl.add_theme_color_override("font_color", Color(0.90, 0.94, 1.0, 1.0))
+	_transfer_export_step2_view.add_child(_transfer_export_scope_lbl)
+
+	var fmt_col := VBoxContainer.new()
+	fmt_col.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	fmt_col.alignment = BoxContainer.ALIGNMENT_CENTER
+	fmt_col.add_theme_constant_override("separation", 10)
+	_transfer_export_fmt_col = fmt_col
+	_transfer_export_step2_view.add_child(fmt_col)
+
+	_transfer_fmt_steam_btn = Button.new()
+	_transfer_fmt_steam_btn.text = "Steam 版（WOLF .sav · 140）"
+	_style_modal_button(_transfer_fmt_steam_btn, boxes, Vector2(440, 44), 16)
+	_transfer_fmt_steam_btn.pressed.connect(Callable(self, "_on_export_format_chosen").bind("steam.wolf"))
+	fmt_col.add_child(_transfer_fmt_steam_btn)
+
+	_transfer_fmt_dlsite_btn = Button.new()
+	_transfer_fmt_dlsite_btn.text = "DLsite 日文版（WOLF .sav · 142）"
+	_style_modal_button(_transfer_fmt_dlsite_btn, boxes, Vector2(440, 44), 16)
+	_transfer_fmt_dlsite_btn.pressed.connect(Callable(self, "_on_export_format_chosen").bind("dlsite.wolf"))
+	fmt_col.add_child(_transfer_fmt_dlsite_btn)
+
+	_transfer_fmt_hbox_btn = Button.new()
+	_transfer_fmt_hbox_btn.text = "HBOX 安卓版（RPG Maker MV .rpgsave）"
+	_style_modal_button(_transfer_fmt_hbox_btn, boxes, Vector2(440, 44), 16)
+	_transfer_fmt_hbox_btn.pressed.connect(Callable(self, "_on_export_format_chosen").bind("hbox.rmmv"))
+	fmt_col.add_child(_transfer_fmt_hbox_btn)
+
+	_transfer_fmt_native_btn = Button.new()
+	_transfer_fmt_native_btn.text = "重制版原生备份（JSON）"
+	_style_modal_button(_transfer_fmt_native_btn, boxes, Vector2(440, 40), 15)
+	_transfer_fmt_native_btn.pressed.connect(Callable(self, "_on_export_format_chosen").bind("native.json"))
+	fmt_col.add_child(_transfer_fmt_native_btn)
+
+	_transfer_android_export_box = VBoxContainer.new()
+	_transfer_android_export_box.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_transfer_android_export_box.alignment = BoxContainer.ALIGNMENT_CENTER
+	_transfer_android_export_box.add_theme_constant_override("separation", 12)
+	_transfer_android_export_box.visible = false
+	_transfer_export_step2_view.add_child(_transfer_android_export_box)
+
+	_transfer_android_export_label = Label.new()
+	_transfer_android_export_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_transfer_android_export_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_transfer_android_export_label.add_theme_font_override("font", UiSkin.font())
+	_transfer_android_export_label.add_theme_font_size_override("font_size", 15)
+	_transfer_android_export_label.add_theme_color_override("font_color", Color(0.88, 0.92, 0.98, 1.0))
+	_transfer_android_export_box.add_child(_transfer_android_export_label)
+
+	_transfer_android_share_btn = Button.new()
+	_transfer_android_share_btn.text = "系统分享（微信 / QQ / 其他应用）"
+	_style_modal_button(_transfer_android_share_btn, boxes, Vector2(440, 48), 16)
+	_transfer_android_share_btn.pressed.connect(_execute_android_sharesheet_export)
+	_transfer_android_export_box.add_child(_transfer_android_share_btn)
+
+	_transfer_android_local_btn = Button.new()
+	_transfer_android_local_btn.text = "保存到手机目录"
+	_style_modal_button(_transfer_android_local_btn, boxes, Vector2(440, 48), 16)
+	_transfer_android_local_btn.pressed.connect(_execute_android_local_export)
+	_transfer_android_export_box.add_child(_transfer_android_local_btn)
+
+	_transfer_android_fallback_hint = Label.new()
+	_transfer_android_fallback_hint.text = "当前未启用完整导出插件，「系统分享」已隐藏；请直接点击「保存到手机目录」或使用「局域网扫码传档」。"
+	_transfer_android_fallback_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_transfer_android_fallback_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_transfer_android_fallback_hint.add_theme_font_override("font", UiSkin.font())
+	_transfer_android_fallback_hint.add_theme_font_size_override("font_size", 13)
+	_transfer_android_fallback_hint.add_theme_color_override("font_color", Color(0.86, 0.78, 0.56, 1.0))
+	_transfer_android_fallback_hint.visible = false
+	_transfer_android_export_box.add_child(_transfer_android_fallback_hint)
+
+	var step2_footer := HBoxContainer.new()
+	step2_footer.add_theme_constant_override("separation", 20)
+	step2_footer.alignment = BoxContainer.ALIGNMENT_CENTER
+	_transfer_export_step2_view.add_child(step2_footer)
+
+	var step2_prev_btn := Button.new()
+	step2_prev_btn.text = "上一步"
+	_style_modal_button(step2_prev_btn, boxes, Vector2(148, 40), 16)
+	step2_prev_btn.pressed.connect(Callable(self, "_on_export_step2_back"))
+	step2_footer.add_child(step2_prev_btn)
+
+	var step2_cancel_btn := Button.new()
+	step2_cancel_btn.text = "取消"
+	_style_modal_button(step2_cancel_btn, boxes, Vector2(148, 40), 16)
+	step2_cancel_btn.pressed.connect(func() -> void: _set_transfer_view("main"))
+	step2_footer.add_child(step2_cancel_btn)
+
+	# --- Shared status bar ---
+	_transfer_status = Label.new()
+	_transfer_status.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_transfer_status.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_transfer_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_transfer_status.custom_minimum_size = Vector2(0, 38)
+	_transfer_status.add_theme_font_override("font", UiSkin.font())
+	_transfer_status.add_theme_font_size_override("font_size", 14)
+	_transfer_status.add_theme_color_override("font_color", Color(0.84, 0.86, 0.90, 1.0))
+	col.add_child(_transfer_status)
+
+
+func save_transfer_open() -> bool:
+	return _transfer_open
+
+
+func save_transfer_view() -> String:
+	return _transfer_view
+
+
+func _set_transfer_view(view_name: String) -> void:
+	_reset_touch_scroll()
+	if _transfer_view == "lan_qr" and view_name != "lan_qr" and _lan_server_active:
+		stop_lan_upload_server()
+	_transfer_view = view_name
+	if _transfer_main_view != null:
+		_transfer_main_view.visible = view_name == "main"
+	if _transfer_lan_qr_view != null:
+		_transfer_lan_qr_view.visible = view_name == "lan_qr"
+	if _transfer_batch_view != null:
+		_transfer_batch_view.visible = view_name == "import_batch_confirm"
+	if _transfer_slot_pick_view != null:
+		_transfer_slot_pick_view.visible = view_name == "import_slot_pick"
+	if _transfer_export_step1_view != null:
+		_transfer_export_step1_view.visible = view_name == "export_step1"
+	if _transfer_export_step2_view != null:
+		_transfer_export_step2_view.visible = view_name == "export_step2"
+	if _transfer_title != null:
+		match view_name:
+			"lan_qr":
+				_transfer_title.text = "局域网扫码传档"
+			"import_batch_confirm":
+				var is_sys := str(_pending_import_info.get("mode", "")) == "system_only"
+				_transfer_title.text = "系统档覆盖确认" if is_sys else "批量覆盖确认"
+			"import_slot_pick":
+				_transfer_title.text = "选择目标存档栏位"
+			"export_step1":
+				_transfer_title.text = "导出存档 · 步骤 1：选择导出范围"
+			"export_step2":
+				_transfer_title.text = "导出存档 · 步骤 2：选择导出存档格式"
+			_:
+				_transfer_title.text = "跨端存档导入 / 导出"
+
+
+func open_save_transfer(save_dir: String, session_ctrl: Object = null) -> void:
+	_build_save_transfer()
+	_transfer_save_dir = save_dir
+	_transfer_session = session_ctrl
+	stop_lan_upload_server()
+	_start_android_lan_monitor()
+	_clear_pending_import()
+	_refresh_transfer_listing()
+	_set_transfer_view("main")
+	if _transfer_status != null:
+		_transfer_status.text = "支持 Steam / DLsite（.sav）、HBOX（.rpgsave）、重制版 JSON 与存档压缩包（.zip）。"
+	if _transfer_root != null:
+		_transfer_root.visible = true
+	_transfer_open = true
+
+
+func open_save_transfer_for_batch(batch: Dictionary, save_dir: String, session_ctrl: Object = null) -> void:
+	_build_save_transfer()
+	_transfer_save_dir = save_dir
+	_transfer_session = session_ctrl
+	stop_lan_upload_server()
+	_clear_pending_import()
+	_refresh_transfer_listing()
+	if _transfer_root != null:
+		_transfer_root.visible = true
+	_transfer_open = true
+	Callable(self, "present_import_batch").call(batch)
+
+
+func close_save_transfer() -> void:
+	if not _transfer_open:
+		return
+	_transfer_open = false
+	_reset_touch_scroll()
+	stop_lan_upload_server()
+	if not _ios_picker_mode.is_empty():
+		_ios_picker_mode = "abandoned"
+	else:
+		_cleanup_ios_export_temp()
+	if _android_export_in_flight:
+		# Defer deleting the active temp directory so a running native background copy is never truncated.
+		if not _android_export_temp_dir.is_empty():
+			_android_retired_export_dirs.append(_android_export_temp_dir)
+			_android_export_temp_dir = ""
+		_android_export_in_flight = false
+	else:
+		_cleanup_android_export_temp()
+	_clear_pending_import()
+	_set_transfer_view("main")
+	if _transfer_root != null:
+		_transfer_root.visible = false
+	save_transfer_closed.emit()
+
+
+func _exit_tree() -> void:
+	_reset_touch_scroll()
+	stop_lan_upload_server()
+	_ios_picker_mode = ""
+	_cleanup_ios_export_temp()
+	_android_export_in_flight = false
+	_cleanup_android_export_temp()
+	_cleanup_retired_android_export_dirs()
+	_clear_pending_import()
+
+
+func on_app_paused() -> void:
+	_reset_touch_scroll()
+	if _lan_server_active:
+		stop_lan_upload_server("应用已切入后台，局域网扫码传档服务已停止，请重新开启。")
+	else:
+		_stop_android_lan_monitor()
+
+
+func is_lan_upload_active() -> bool:
+	return _lan_server_active
+
+
+func open_lan_qr_transfer() -> void:
+	_build_save_transfer()
+	if _reject_if_ios_picker_busy():
+		return
+	_clear_pending_import()
+	_set_transfer_view("lan_qr")
+	if _transfer_root != null:
+		_transfer_root.visible = true
+	_transfer_open = true
+	_start_lan_qr_session()
+
+
+func close_lan_qr_view() -> void:
+	stop_lan_upload_server()
+	_set_transfer_view("main")
+	if _transfer_status != null:
+		_transfer_status.text = "已关闭局域网扫码传档。"
+
+
+func _ensure_lan_server() -> Object:
+	if _lan_server == null and _LanSaveUploadServer != null:
+		_lan_server = _LanSaveUploadServer.new()
+	if _lan_server != null and not _lan_staging_root_override.is_empty() and _lan_server.has_method("SetStagingRoot"):
+		_lan_server.call("SetStagingRoot", _lan_staging_root_override)
+	return _lan_server
+
+
+func _get_ios_lan_bridge() -> Object:
+	if _ios_lan_bridge_override != null:
+		return _ios_lan_bridge_override
+	if _ios_picker != null:
+		return _ios_picker
+	if not _is_ios_platform() or _IosFilePickerBridge == null:
+		return null
+	if _ios_lan_bridge == null:
+		_ios_lan_bridge = _IosFilePickerBridge.new()
+	return _ios_lan_bridge
+
+
+func _start_android_lan_monitor() -> void:
+	if _lan_android_monitoring or not _is_android_platform():
+		return
+	var android_importer := _get_android_importer()
+	if _android_plugin_can_call(android_importer, "start_lan_ip_monitor"):
+		android_importer.call("start_lan_ip_monitor")
+		_lan_android_monitoring = true
+
+
+func _stop_android_lan_monitor() -> void:
+	if not _lan_android_monitoring:
+		return
+	_lan_android_monitoring = false
+	var android_importer := _get_android_importer()
+	if _android_plugin_can_call(android_importer, "stop_lan_ip_monitor"):
+		android_importer.call("stop_lan_ip_monitor")
+
+
+static func _extract_url_host(url: String) -> String:
+	var s := url.strip_edges()
+	var scheme_idx := s.find("://")
+	if scheme_idx >= 0:
+		s = s.substr(scheme_idx + 3)
+	var slash_idx := s.find("/")
+	if slash_idx >= 0:
+		s = s.substr(0, slash_idx)
+	var colon_idx := s.rfind(":")
+	if colon_idx > 0 and not s.begins_with("["):
+		s = s.substr(0, colon_idx)
+	return s.strip_edges()
+
+
+func _start_lan_qr_session() -> void:
+	_lan_ip_labels.clear()
+	var srv := _ensure_lan_server()
+	if srv == null or not srv.has_method("StartServer"):
+		_lan_server_active = false
+		_sync_lan_qr_no_ip("无法初始化局域网上传服务。")
+		return
+	if srv.has_method("SetExternalLanCandidatesJson"):
+		srv.call("SetExternalLanCandidatesJson", "")
+	if _is_android_platform():
+		_start_android_lan_monitor()
+		var android_importer := _get_android_importer()
+		if _android_plugin_can_call(android_importer, "get_lan_ipv4_list"):
+			var cand_json := str(android_importer.call("get_lan_ipv4_list")).strip_edges()
+			if not cand_json.is_empty() and srv.has_method("SetExternalLanCandidatesJson"):
+				srv.call("SetExternalLanCandidatesJson", cand_json)
+	elif _is_ios_platform():
+		var ios_bridge := _get_ios_lan_bridge()
+		if ios_bridge != null:
+			if ios_bridge.has_method("TriggerLocalNetworkPrivacyAlert"):
+				ios_bridge.call("TriggerLocalNetworkPrivacyAlert")
+			if ios_bridge.has_method("GetClassifiedLanIpsJson"):
+				var ios_ips_json := str(ios_bridge.call("GetClassifiedLanIpsJson")).strip_edges()
+				var parsed_ips: Variant = JSON.parse_string(ios_ips_json) if not ios_ips_json.is_empty() else null
+				if parsed_ips is Dictionary:
+					var d_ips: Dictionary = parsed_ips
+					var wifi_ip := str(d_ips.get("wifi", "")).strip_edges()
+					var hotspot_ip := str(d_ips.get("hotspot", "")).strip_edges()
+					if not wifi_ip.is_empty():
+						_lan_ip_labels[wifi_ip] = "（Wi-Fi）"
+					if not hotspot_ip.is_empty():
+						_lan_ip_labels[hotspot_ip] = "（个人热点）"
+					if (not wifi_ip.is_empty() or not hotspot_ip.is_empty()) and srv.has_method("SetExternalLanCandidatesJson"):
+						srv.call("SetExternalLanCandidatesJson", ios_ips_json)
+
+	var res_var: Variant = srv.call("StartServer")
+	var res: Dictionary = res_var if res_var is Dictionary else {}
+	var ok := bool(res.get("ok", false))
+	var has_lan := bool(res.get("has_lan_ip", false))
+	var err := str(res.get("error", ""))
+	var err_code := str(res.get("error_code", "")).strip_edges()
+	var lan_source := str(res.get("lan_source", "")).strip_edges()
+	var urls := PackedStringArray()
+	var raw_urls: Variant = res.get("all_urls", [])
+	if raw_urls is Array:
+		for item in raw_urls:
+			var s := str(item).strip_edges()
+			if not s.is_empty() and not urls.has(s):
+				urls.append(s)
+	var primary := str(res.get("url", "")).strip_edges()
+	if not primary.is_empty() and not urls.has(primary):
+		urls.insert(0, primary)
+
+	_lan_urls = urls
+	_lan_url_index = 0
+	if not ok:
+		_lan_server_active = false
+		_stop_android_lan_monitor()
+		if err_code == "EACCES":
+			_sync_lan_qr_no_ip("网络权限被拒（EACCES）：当前应用缺少局域网监听权限（INTERNET），请确认使用完整权限版本或检查系统网络权限设置。")
+		else:
+			_sync_lan_qr_no_ip("无法启动局域网传档服务：%s" % (err if not err.is_empty() else "端口绑定失败"))
+		return
+	if not primary.is_empty():
+		var primary_host := _extract_url_host(primary)
+		if not primary_host.is_empty() and not _lan_ip_labels.has(primary_host):
+			if lan_source == "wifi":
+				_lan_ip_labels[primary_host] = "（Wi-Fi）"
+			elif lan_source == "hotspot":
+				_lan_ip_labels[primary_host] = "（个人热点）"
+	_lan_server_active = true
+	if not has_lan or _lan_urls.is_empty():
+		_sync_lan_qr_no_ip("未检测到可用的局域网 IP（请确认设备已连接同一 Wi-Fi 后点击「重新开启」）。")
+		return
+	if _lan_retry_btn != null:
+		_lan_retry_btn.visible = false
+	_apply_selected_lan_url()
+	if _transfer_status != null:
+		_transfer_status.text = "服务已启动：请使用系统相机 / Safari / 系统浏览器扫码上传（若开 VPN 请绕过局域网段）。"
+
+
+func _sync_lan_qr_no_ip(message: String) -> void:
+	if _lan_qr_texture_rect != null:
+		_lan_qr_texture_rect.texture = null
+	if _lan_url_label != null:
+		_lan_url_label.text = message
+	if _lan_nic_label != null:
+		_lan_nic_label.text = "支持 .sav / .rpgsave / .json / .zip（单次最多 20 个文件）"
+	if _lan_copy_btn != null:
+		_lan_copy_btn.disabled = true
+	if _lan_switch_nic_btn != null:
+		_lan_switch_nic_btn.visible = false
+	if _lan_retry_btn != null:
+		_lan_retry_btn.visible = true
+	if _transfer_status != null:
+		_transfer_status.text = message
+
+
+func _apply_selected_lan_url() -> void:
+	if _lan_urls.is_empty():
+		_sync_lan_qr_no_ip("未检测到可用的局域网 IP。")
+		return
+	_lan_url_index = clampi(_lan_url_index, 0, _lan_urls.size() - 1)
+	var cur_url := _lan_urls[_lan_url_index]
+	var cur_host := _extract_url_host(cur_url)
+	var source_tag := str(_lan_ip_labels.get(cur_host, ""))
+	if _lan_qr_texture_rect != null:
+		_lan_qr_texture_rect.texture = _QrCodeGenerator.create_texture(cur_url, 6, 4)
+	if _lan_url_label != null:
+		_lan_url_label.text = cur_url + (("  " + source_tag) if not source_tag.is_empty() else "")
+	if _lan_nic_label != null:
+		if _lan_urls.size() > 1:
+			_lan_nic_label.text = "检测到 %d 个局域网地址（当前 %d/%d%s），若扫码无法访问请点击「切换网卡」" % [_lan_urls.size(), _lan_url_index + 1, _lan_urls.size(), source_tag]
+		elif not source_tag.is_empty():
+			_lan_nic_label.text = "当前通道：%s · 支持 .sav / .rpgsave / .json / .zip（5 分钟无操作自动关闭）" % source_tag.trim_prefix("（").trim_suffix("）")
+		else:
+			_lan_nic_label.text = "支持 .sav / .rpgsave / .json / .zip（5 分钟无操作自动关闭）"
+	if _lan_copy_btn != null:
+		_lan_copy_btn.disabled = false
+	if _lan_switch_nic_btn != null:
+		_lan_switch_nic_btn.visible = _lan_urls.size() > 1
+
+
+func _cycle_lan_url() -> void:
+	if _lan_urls.size() <= 1:
+		return
+	_lan_url_index = (_lan_url_index + 1) % _lan_urls.size()
+	_apply_selected_lan_url()
+
+
+func _copy_lan_url() -> void:
+	if _lan_urls.is_empty():
+		return
+	var cur_url := _lan_urls[clampi(_lan_url_index, 0, _lan_urls.size() - 1)]
+	if DisplayServer.get_name() != "headless":
+		DisplayServer.clipboard_set(cur_url)
+	if _transfer_status != null:
+		_transfer_status.text = "已复制上传地址：%s" % cur_url
+	show_toast("已复制局域网地址")
+
+
+func stop_lan_upload_server(reason_status: String = "") -> void:
+	_stop_android_lan_monitor()
+	if _lan_server != null and _lan_server_active and _lan_server.has_method("StopServer"):
+		_lan_server.call("StopServer")
+	_lan_server_active = false
+	_lan_urls = PackedStringArray()
+	_lan_url_index = 0
+	_lan_ip_labels.clear()
+	if _lan_qr_texture_rect != null:
+		_lan_qr_texture_rect.texture = null
+	if _lan_copy_btn != null:
+		_lan_copy_btn.disabled = true
+	if _lan_switch_nic_btn != null:
+		_lan_switch_nic_btn.visible = false
+	if _lan_retry_btn != null:
+		_lan_retry_btn.visible = (_transfer_view == "lan_qr")
+	if not reason_status.is_empty():
+		if _lan_url_label != null and _transfer_view == "lan_qr":
+			_lan_url_label.text = "服务已停止"
+		if _transfer_status != null:
+			_transfer_status.text = reason_status
+
+
+func poll_lan_upload_server() -> void:
+	if not _lan_server_active or _lan_server == null:
+		return
+	var batch_json := str(_lan_server.call("PollLatestBatchJson")) if _lan_server.has_method("PollLatestBatchJson") else ""
+	if not batch_json.is_empty():
+		stop_lan_upload_server()
+		var parsed: Variant = JSON.parse_string(batch_json)
+		if parsed is Dictionary:
+			Callable(self, "present_import_batch").call(parsed)
+		else:
+			_set_transfer_view("main")
+			if _transfer_status != null:
+				_transfer_status.text = "收到局域网上传数据，但批次格式无效。"
+		return
+	if _lan_server.has_method("PollServerStatus"):
+		var st_var: Variant = _lan_server.call("PollServerStatus")
+		if st_var is Dictionary:
+			var st: Dictionary = st_var
+			if bool(st.get("timed_out", false)):
+				stop_lan_upload_server("局域网扫码传档已超时关闭（5 分钟无操作），请点击「重新开启」继续。")
+			elif not bool(st.get("running", false)):
+				var err := str(st.get("last_error", ""))
+				stop_lan_upload_server("局域网扫码传档服务已停止" + (("：" + err) if not err.is_empty() else "。"))
+
+
+func _refresh_transfer_listing() -> void:
+	if _transfer_list == null:
+		return
+	var files := _SaveTransferArchive.save_transfer_files(_transfer_save_dir)
+	var file_line := "、".join(files) if not files.is_empty() else "（空）"
+	_transfer_list.text = "存档目录：%s\n现有文件 (%d)：%s" % [_transfer_save_dir, files.size(), file_line]
+
+
+func _get_existing_slots() -> Array[Dictionary]:
+	var by_slot: Dictionary = {}
+	var use_session := _transfer_session != null and _transfer_session.has_method("GetExistingSlotsJson")
+	if use_session and not _transfer_save_dir.is_empty():
+		var sess_dir := str(_transfer_session.get("SaveDirectory"))
+		if not sess_dir.is_empty() and sess_dir.replace("\\", "/").rstrip("/") != _transfer_save_dir.replace("\\", "/").rstrip("/"):
+			use_session = false
+	if use_session:
+		var raw := str(_transfer_session.call("GetExistingSlotsJson"))
+		var parsed: Variant = JSON.parse_string(raw) if not raw.is_empty() else null
+		if parsed is Array:
+			for item in parsed:
+				if item is Dictionary:
+					var slot := int(item.get("slot", -1))
+					if slot >= 1 and slot <= MAX_VISIBLE_SAVE_SLOTS:
+						by_slot[slot] = {
+							"slot": slot,
+							"summary": str(item.get("summary", "")),
+							"source_format": str(item.get("source_format", "")),
+							"saved_at": str(item.get("saved_at", "")),
+						}
+	if by_slot.is_empty() and not _transfer_save_dir.is_empty():
+		for name in _SaveTransferArchive.save_transfer_files(_transfer_save_dir):
+			var lower := name.to_lower()
+			if lower.begins_with("save_") and lower.ends_with(".json"):
+				var slot := _SaveTransferArchive.slot_from_entry_name(lower)
+				if slot >= 1 and slot <= MAX_VISIBLE_SAVE_SLOTS:
+					by_slot[slot] = {
+						"slot": slot,
+						"summary": "",
+						"source_format": "native.json",
+						"saved_at": "",
+					}
+	var keys := by_slot.keys()
+	keys.sort()
+	var out: Array[Dictionary] = []
+	for k in keys:
+		out.append(by_slot[k])
+	return out
+
+
+static func _is_ios_import_temp_path(file_path: String) -> bool:
+	if file_path.is_empty():
+		return false
+	var norm := file_path.replace("\\", "/")
+	if norm.get_base_dir().get_file().begins_with("Lwsmf-import-"):
+		return true
+	var temp_dir := OS.get_temp_dir().replace("\\", "/").rstrip("/")
+	return not temp_dir.is_empty() and norm.begins_with(temp_dir + "/")
+
+
+static func _cleanup_temp_import_file(file_path: String) -> void:
+	if file_path.is_empty():
+		return
+	var parent_dir := file_path.get_base_dir()
+	if parent_dir.replace("\\", "/").get_file().begins_with("Lwsmf-import-"):
+		_SaveTransferArchive.remove_dir_recursive(parent_dir)
+	elif FileAccess.file_exists(file_path):
+		DirAccess.remove_absolute(file_path)
+
+
+func _cleanup_ios_export_temp() -> void:
+	if not _ios_export_temp_dir.is_empty():
+		_SaveTransferArchive.remove_dir_recursive(_ios_export_temp_dir)
+		_ios_export_temp_dir = ""
+
+
+func is_ios_picker_active() -> bool:
+	return not _ios_picker_mode.is_empty()
+
+
+func _reject_if_ios_picker_busy() -> bool:
+	if _ios_picker_mode == "abandoned":
+		poll_ios_file_picker()
+	if _ios_picker_mode.is_empty():
+		return false
+	if _transfer_status != null:
+		_transfer_status.text = "请先完成或取消当前系统文件选择。"
+	return true
+
+
+func _get_android_importer() -> Object:
+	if _android_importer_override != null:
+		return _android_importer_override
+	if Engine.has_singleton("LwsmfAndroidImporter"):
+		return Engine.get_singleton("LwsmfAndroidImporter")
+	return null
+
+
+# Godot 4 JNISingleton reports false for Java @UsedByGodot methods and plugin signals in has_method/has_signal.
+static func _is_jni_singleton(obj: Object) -> bool:
+	return obj != null and (obj.get_class() == "JNISingleton" or obj.is_class("JNISingleton"))
+
+
+static func _android_plugin_can_call(obj: Object, method_name: String) -> bool:
+	return obj != null and (_is_jni_singleton(obj) or obj.has_method(method_name))
+
+
+static func _android_plugin_can_connect(obj: Object, signal_name: String) -> bool:
+	return obj != null and (_is_jni_singleton(obj) or obj.has_signal(signal_name))
+
+
+static func _read_ios_picker_error(picker: Object, fallback: String = "") -> String:
+	if picker != null:
+		var raw_err: Variant = picker.get("LastError")
+		if raw_err != null:
+			var msg := str(raw_err).strip_edges()
+			if not msg.is_empty():
+				return msg
+	return fallback if not fallback.is_empty() else "原生桥接不可用"
+
+
+func _ensure_ios_picker() -> Object:
+	if _ios_picker != null:
+		return _ios_picker
+	if not _is_ios_platform() or _IosFilePickerBridge == null:
+		_ios_picker_last_error = ""
+		return null
+	var bridge: Object = _IosFilePickerBridge.new()
+	if bridge == null:
+		_ios_picker_last_error = "无法初始化系统文件选择器桥接"
+		return null
+	if not bridge.has_method("IsAvailable") or not bool(bridge.call("IsAvailable")):
+		_ios_picker_last_error = _read_ios_picker_error(bridge, "系统文件选择器符号不可用")
+		return null
+	_ios_picker_last_error = ""
+	_ios_picker = bridge
+	return _ios_picker
+
+
+func poll_ios_file_picker() -> void:
+	if _ios_picker_mode.is_empty():
+		return
+	if _ios_picker == null or not _ios_picker.has_method("PollResult"):
+		return
+	var res_var: Variant = _ios_picker.call("PollResult")
+	if not (res_var is Dictionary):
+		return
+	var res: Dictionary = res_var
+	if res.is_empty():
+		return
+	var mode := _ios_picker_mode
+	_ios_picker_mode = ""
+	var status := int(res.get("status", 2))
+	var path := str(res.get("path", ""))
+	if mode == "import":
+		if status == 0 and not path.is_empty():
+			if _transfer_open:
+				Callable(self, "_on_transfer_file_selected").call(path)
+			elif _is_ios_import_temp_path(path):
+				_cleanup_temp_import_file(path)
+		elif status == 1:
+			if _transfer_status != null:
+				_transfer_status.text = "已取消选择导入文件。"
+		else:
+			if _transfer_status != null:
+				_transfer_status.text = "无法从“文件”应用读取所选存档。"
+	elif mode == "export":
+		_cleanup_ios_export_temp()
+		_set_transfer_view("main")
+		if status == 0:
+			if _transfer_status != null:
+				_transfer_status.text = "已通过系统“文件”应用导出存档。"
+			show_toast("存档导出成功")
+		elif status == 1:
+			if _transfer_status != null:
+				_transfer_status.text = "已取消导出存档。"
+		else:
+			if _transfer_status != null:
+				_transfer_status.text = "系统“文件”应用导出失败。"
+	else:
+		_cleanup_ios_export_temp()
+		if _is_ios_import_temp_path(path):
+			_cleanup_temp_import_file(path)
+
+
+func _clear_pending_import() -> void:
+	if _pending_import_is_temp and not _pending_import_path.is_empty():
+		_cleanup_temp_import_file(_pending_import_path)
+	_pending_import_path = ""
+	_pending_import_is_temp = false
+	_pending_orig_leaf = ""
+	_pending_import_info = {}
+	_pending_multi_items.clear()
+	_pending_import_source = ""
+	if not _pending_import_batch_id.is_empty():
+		var ack_id := _pending_import_batch_id
+		_pending_import_batch_id = ""
+		import_batch_acknowledged.emit(ack_id)
+
+
+func _cancel_pending_import() -> void:
+	_clear_pending_import()
+	_set_transfer_view("main")
+	if _transfer_status != null:
+		_transfer_status.text = "已取消待写入的导入操作。"
+
+
+func _on_native_file_dialog_result(status: bool, selected_paths: PackedStringArray, _filter_idx: int) -> void:
+	if not _transfer_open:
+		return
+	if status and not selected_paths.is_empty():
+		Callable(self, "_on_transfer_file_selected").call(selected_paths[0])
+
+
+func _open_file_dialog(mode: String, filters: PackedStringArray, default_name: String = "") -> void:
+	_file_dialog_mode = mode
+	var is_save := mode.begins_with("export_")
+	if _is_ios_platform():
+		if is_save:
+			var exp_picker := _ensure_ios_picker()
+			var exp_err := _read_ios_picker_error(exp_picker, _ios_picker_last_error)
+			if _transfer_status != null:
+				_transfer_status.text = "无法打开系统“文件”应用进行导出（%s）" % exp_err
+			return
+		if _reject_if_ios_picker_busy():
+			return
+		var ios_picker := _ensure_ios_picker()
+		if ios_picker != null and bool(ios_picker.call("PickImportFile")):
+			_ios_picker_mode = "import"
+			if _transfer_status != null:
+				_transfer_status.text = "请在“文件”应用中选择要导入的存档..."
+			return
+		var imp_err := _read_ios_picker_error(ios_picker, _ios_picker_last_error)
+		if _transfer_status != null:
+			_transfer_status.text = "无法打开系统“文件”应用进行导入（%s）" % imp_err
+		return
+	if not is_save and _is_android_platform():
+		var android_importer := _get_android_importer()
+		if android_importer != null:
+			if _android_plugin_can_call(android_importer, "launch_smart_file_picker") and bool(android_importer.call("launch_smart_file_picker")):
+				if _transfer_status != null:
+					_transfer_status.text = "请在文件管理器中选择要导入的存档..."
+				return
+			if _transfer_status != null:
+				_transfer_status.text = "当前设备未检测到可用的文件选择器，请使用上方「局域网扫码传档」，或在微信/QQ 中选择存档“用其他应用打开”直接导入。"
+			return
+	if DisplayServer.get_name() == "headless":
+		return
+	if DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG_FILE):
+		var native_mode := DisplayServer.FILE_DIALOG_MODE_SAVE_FILE if is_save else DisplayServer.FILE_DIALOG_MODE_OPEN_FILE
+		var title := "导出存档" if is_save else "选择存档文件"
+		var start_dir := OS.get_system_dir(OS.SYSTEM_DIR_DOWNLOADS) if not OS.has_feature("mobile") else ""
+		var err := DisplayServer.file_dialog_show(
+			title, start_dir, default_name if is_save else "", false, native_mode, filters,
+			_on_native_file_dialog_result
+		)
+		if err == OK:
+			return
+	var is_android := OS.has_feature("android")
+	if _file_dialog == null:
+		_file_dialog = FileDialog.new()
+		_file_dialog.access = FileDialog.ACCESS_USERDATA if is_android else FileDialog.ACCESS_FILESYSTEM
+		_file_dialog.use_native_dialog = true
+		_file_dialog.theme = theme
+		if is_android:
+			_file_dialog.current_dir = "user://"
+		else:
+			var user_dir := OS.get_user_data_dir()
+			if not user_dir.is_empty() and DirAccess.dir_exists_absolute(user_dir):
+				_file_dialog.current_dir = user_dir
+		_file_dialog.file_selected.connect(Callable(self, "_on_transfer_file_selected"))
+		add_child(_file_dialog)
+	if is_android and _transfer_status != null:
+		_transfer_status.text = "Android 回退目录为应用私有目录，或请优先通过「局域网扫码传档」或系统分享导入。"
+	_file_dialog.filters = filters
+	if is_save:
+		_file_dialog.file_mode = FileDialog.FILE_MODE_SAVE_FILE
+		_file_dialog.current_file = default_name
+	else:
+		_file_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILE
+		_file_dialog.current_file = ""
+	_file_dialog.popup_centered_ratio(0.75)
+
+
+func _on_transfer_import_pressed() -> void:
+	_open_file_dialog(
+		"import_any",
+		PackedStringArray(["*.sav, *.rpgsave, *.json, *.zip ; 存档文件 (*.sav, *.rpgsave, *.json, *.zip)"])
+	)
+
+
+func _has_android_export_plugin() -> bool:
+	var android_importer := _get_android_importer()
+	return _android_plugin_can_call(android_importer, "export_via_sharesheet") \
+		and _android_plugin_can_call(android_importer, "export_to_local_storage")
+
+
+func _refresh_android_export_options() -> void:
+	var has_plugin := _has_android_export_plugin()
+	if _transfer_android_export_label != null:
+		_transfer_android_export_label.text = "已选择格式：%s\n文件：%s" % [
+			_format_display_name(_export_format_id),
+			_pending_android_export_name,
+		]
+	if _transfer_android_share_btn != null:
+		_transfer_android_share_btn.visible = has_plugin
+	if _transfer_android_fallback_hint != null:
+		_transfer_android_fallback_hint.visible = not has_plugin
+	if _transfer_status != null:
+		_transfer_status.text = "请选择「系统分享」或「保存到手机目录」完成导出。" \
+			if has_plugin \
+			else "当前未启用完整导出插件，「系统分享」已隐藏，请点击「保存到手机目录」。"
+
+
+func _cleanup_android_export_temp() -> void:
+	if not _android_export_temp_dir.is_empty():
+		_SaveTransferArchive.remove_dir_recursive(_android_export_temp_dir)
+		_android_export_temp_dir = ""
+
+
+func _cleanup_retired_android_export_dirs() -> void:
+	while not _android_retired_export_dirs.is_empty():
+		var dir_path: String = _android_retired_export_dirs.pop_front()
+		if not dir_path.is_empty():
+			_SaveTransferArchive.remove_dir_recursive(dir_path)
+
+
+func _reject_if_android_export_busy() -> bool:
+	if not _android_export_in_flight:
+		return false
+	if _transfer_status != null:
+		_transfer_status.text = "正在导出存档，请等待当前导出完成..."
+	return true
+
+
+func _connect_android_export_signals(importer: Object) -> void:
+	if importer == null or not is_instance_valid(importer):
+		return
+	if _android_plugin_can_connect(importer, "save_exported"):
+		var cb_ok := Callable(self, "_on_android_save_exported")
+		if not importer.is_connected("save_exported", cb_ok):
+			importer.connect("save_exported", cb_ok)
+	if _android_plugin_can_connect(importer, "save_export_failed"):
+		var cb_fail := Callable(self, "_on_android_save_export_failed")
+		if not importer.is_connected("save_export_failed", cb_fail):
+			importer.connect("save_export_failed", cb_fail)
+
+
+func _prepare_android_export_temp_file(format_id: String, default_name: String) -> String:
+	_cleanup_android_export_temp()
+	_android_export_seq += 1
+	var temp_dir := ProjectSettings.globalize_path("user://cache/transfer/android_export_%d_%d" % [Time.get_ticks_usec(), _android_export_seq])
+	DirAccess.make_dir_recursive_absolute(temp_dir)
+	var temp_path := temp_dir.path_join(default_name)
+	var export_ok := bool(Callable(self, "_execute_single_export").call(_export_slot, format_id, temp_path, false)) \
+		if _export_scope == "single" \
+		else bool(Callable(self, "_execute_all_export").call(format_id, temp_path, false))
+	if not export_ok or not FileAccess.file_exists(temp_path):
+		_SaveTransferArchive.remove_dir_recursive(temp_dir)
+		if export_ok and _transfer_status != null:
+			_transfer_status.text = "导出失败：未能生成待导出文件。"
+		return ""
+	_android_export_temp_dir = temp_dir
+	return temp_path
+
+
+func _execute_android_sharesheet_export() -> void:
+	if _reject_if_android_export_busy():
+		return
+	var android_importer := _get_android_importer()
+	if not _android_plugin_can_call(android_importer, "export_via_sharesheet"):
+		if _transfer_status != null:
+			_transfer_status.text = "当前未启用完整导出插件，请改用「保存到手机目录」或「局域网扫码传档」。"
+		return
+	_connect_android_export_signals(android_importer)
+	var default_name := _pending_android_export_name
+	var temp_path := _prepare_android_export_temp_file(_export_format_id, default_name)
+	if temp_path.is_empty():
+		return
+	_android_export_in_flight = true
+	if bool(android_importer.call("export_via_sharesheet", temp_path, default_name, "分享存档：%s" % default_name)):
+		if _transfer_status != null:
+			_transfer_status.text = "正在调起系统分享面板..."
+	else:
+		_android_export_in_flight = false
+		_cleanup_android_export_temp()
+		if _transfer_status != null:
+			_transfer_status.text = "无法打开系统分享面板，请尝试「保存到手机目录」或「局域网扫码传档」。"
+
+
+func _has_native_file_dialog() -> bool:
+	if _native_file_dialog_override >= 0:
+		return _native_file_dialog_override == 1
+	if _android_feature_override >= 0 and not OS.has_feature("android"):
+		return false
+	return DisplayServer.get_name() != "headless" and DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG_FILE)
+
+
+func _execute_android_local_export() -> void:
+	if _reject_if_android_export_busy():
+		return
+	var default_name := _pending_android_export_name
+	var android_importer := _get_android_importer()
+	if _android_plugin_can_call(android_importer, "export_to_local_storage"):
+		_connect_android_export_signals(android_importer)
+		var temp_path := _prepare_android_export_temp_file(_export_format_id, default_name)
+		if temp_path.is_empty():
+			return
+		_android_export_in_flight = true
+		if bool(android_importer.call("export_to_local_storage", temp_path, default_name)):
+			if _transfer_status != null:
+				_transfer_status.text = "请在系统文件管理器中选择保存目录..."
+		else:
+			_android_export_in_flight = false
+			_cleanup_android_export_temp()
+			if _transfer_status != null:
+				_transfer_status.text = "无法调起系统目录保存，请尝试「局域网扫码传档」。"
+		return
+	if _has_native_file_dialog():
+		_file_dialog_mode = "export_wizard_single" if _export_scope == "single" else "export_wizard_all"
+		var err := DisplayServer.file_dialog_show(
+			"保存到手机目录", "", default_name, false, DisplayServer.FILE_DIALOG_MODE_SAVE_FILE, _pending_android_export_filters,
+			_on_native_file_dialog_result
+		)
+		if err == OK:
+			if _transfer_status != null:
+				_transfer_status.text = "请在系统文件选择器中选择保存位置..."
+			return
+	var exports_dir := ProjectSettings.globalize_path("user://exports")
+	DirAccess.make_dir_recursive_absolute(exports_dir)
+	var dest := exports_dir.path_join(default_name)
+	if _export_scope == "single":
+		Callable(self, "_execute_single_export").call(_export_slot, _export_format_id, dest)
+	else:
+		Callable(self, "_execute_all_export").call(_export_format_id, dest)
+
+
+func _on_android_save_exported(detail: String) -> void:
+	if not _android_retired_export_dirs.is_empty() and _android_export_in_flight and not _android_export_temp_dir.is_empty():
+		var retired_dir: String = _android_retired_export_dirs.pop_front()
+		if not retired_dir.is_empty():
+			_SaveTransferArchive.remove_dir_recursive(retired_dir)
+		return
+	_android_export_in_flight = false
+	_cleanup_android_export_temp()
+	_cleanup_retired_android_export_dirs()
+	if not _transfer_open:
+		return
+	_set_transfer_view("main")
+	if _transfer_status != null:
+		var clean_detail := detail.strip_edges()
+		_transfer_status.text = "导出成功：%s" % clean_detail if not clean_detail.is_empty() else "存档导出成功。"
+	show_toast("存档导出成功")
+
+
+func _on_android_save_export_failed(reason: String) -> void:
+	if not _android_retired_export_dirs.is_empty() and _android_export_in_flight and not _android_export_temp_dir.is_empty():
+		var retired_dir: String = _android_retired_export_dirs.pop_front()
+		if not retired_dir.is_empty():
+			_SaveTransferArchive.remove_dir_recursive(retired_dir)
+		return
+	_android_export_in_flight = false
+	_cleanup_android_export_temp()
+	_cleanup_retired_android_export_dirs()
+	if not _transfer_open:
+		return
+	if _transfer_status != null:
+		var clean_reason := reason.strip_edges()
+		_transfer_status.text = "导出未完成：%s" % clean_reason if not clean_reason.is_empty() else "导出失败，请重试或使用「局域网扫码传档」。"
+
+
