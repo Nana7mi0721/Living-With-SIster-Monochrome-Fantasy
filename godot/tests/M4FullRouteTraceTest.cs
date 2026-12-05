@@ -40,6 +40,7 @@ public partial class M4FullRouteTraceTest : Node
     private double _pointerX = -1, _pointerY = -1;
     private bool _mouseDown;
     private bool _actionQueued;
+    private bool _scriptedKeyDown;
     private string _programsPath = "";
     private bool _liveSemantics;
 
@@ -71,7 +72,12 @@ public partial class M4FullRouteTraceTest : Node
         _view = new M4RouteView();
         _bridge = new VmController();
         AddChild(_bridge);
-        _bridge.KeyCodeProvider = _ => KeyCodes.CodeOk;
+        // Live semantics enforce opcode-123 blocking and require a release before a fresh
+        // press. Alternate a synthetic OK key so the scripted driver produces real
+        // press/release cycles; the legacy oracle path keeps the historical constant OK.
+        _bridge.KeyCodeProvider = _ => !_liveSemantics || _scriptedKeyDown
+            ? KeyCodes.CodeOk
+            : KeyCodes.CodeNone;
         _bridge.StrictMode = true;
         if (!_bridge.LoadPrograms(_programsPath))
         {
@@ -241,7 +247,8 @@ public partial class M4FullRouteTraceTest : Node
             }
             Step();
         }
-        if (!evening) Fail($"day {day}: CE251 daytime did not end (hour={Var(4)} ev251={_session.HasEvent(251)})");
+        if (!evening) Fail($"day {day}: CE251 daytime did not end (hour={Var(4)} ev251={_session.HasEvent(251)} "
+            + $"instances={_session.DescribeInstances()})");
         if (Var(14) >= beforeEnergy) Fail($"day {day}: energy did not fall ({beforeEnergy}->{Var(14)})");
 
         bool settled = false;
@@ -441,6 +448,7 @@ public partial class M4FullRouteTraceTest : Node
 
     private void Step()
     {
+        if (_liveSemantics) _scriptedKeyDown = !_scriptedKeyDown;
         _bridge.SetPointer((float)_pointerX, (float)_pointerY);
         _bridge.SetPointerPressed(_mouseDown);
         _bridge.SetPointerRightPressed(false);

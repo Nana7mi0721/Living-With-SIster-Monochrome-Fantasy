@@ -7,6 +7,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization.Metadata;
 using Godot;
 using Lwsmf.Core;
 using Lwsmf.Presentation;
@@ -201,7 +202,11 @@ public partial class SaveImportTest : Node
             ["source"] = "work/retail_backup/Save (local retail saves; not committed)",
             ["checkpoints"] = checkpoints,
         };
-        string current = root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+        string current = root.ToJsonString(new JsonSerializerOptions
+        {
+            WriteIndented = true,
+            TypeInfoResolver = new DefaultJsonTypeInfoResolver(),
+        });
 
         if (!File.Exists(fixturePath))
         {

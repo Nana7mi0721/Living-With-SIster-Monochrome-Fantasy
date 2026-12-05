@@ -483,6 +483,10 @@ func _test_lan_upload_server(lan_staging_root: String, failures: Array[String]) 
 	var bad_post := _http_exchange(port, "POST /upload?token=000000 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_utf8_buffer())
 	if int(bad_post.get("status", 0)) != 403:
 		failures.append("POST /upload with wrong token must return 403, got %s" % str(bad_post))
+	# 3b. Upload token in URL query only -> 403; POST /upload accepts the header only.
+	var query_only_post := _http_exchange(port, ("POST /upload?token=%s HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" % token).to_utf8_buffer())
+	if int(query_only_post.get("status", 0)) != 403:
+		failures.append("POST /upload with query token only must return 403, got %s" % str(query_only_post))
 
 	# 4. Valid streaming multipart upload -> 200 + PollLatestBatchJson().
 	var sav_bytes := _make_synthetic_wolf_sav(128)
@@ -515,8 +519,9 @@ func _test_lan_upload_server(lan_staging_root: String, failures: Array[String]) 
 
 	# 6. Oversized Content-Length header -> 413.
 	var huge_hdr := (
-		"POST /upload?token=%s HTTP/1.1\r\n" % token
+		"POST /upload HTTP/1.1\r\n"
 		+ "Host: 127.0.0.1\r\n"
+		+ "X-Upload-Token: %s\r\n" % token
 		+ "Content-Type: multipart/form-data; boundary=%s\r\n" % boundary
 		+ "Content-Length: 600000000\r\n"
 		+ "Connection: close\r\n\r\n"
@@ -1378,8 +1383,9 @@ func _build_multipart_post(port: int, token: String, boundary: String, filename:
 	var tail := ("\r\n--%s--\r\n" % boundary).to_utf8_buffer()
 	var total_len := head.size() + payload.size() + tail.size()
 	var req_hdr := (
-		"POST /upload?token=%s HTTP/1.1\r\n" % token
+		"POST /upload HTTP/1.1\r\n"
 		+ "Host: 127.0.0.1:%d\r\n" % port
+		+ "X-Upload-Token: %s\r\n" % token
 		+ "Content-Type: multipart/form-data; boundary=%s\r\n" % boundary
 		+ "Content-Length: %d\r\n" % total_len
 		+ "Connection: close\r\n\r\n"
@@ -1435,8 +1441,9 @@ func _http_stream_oversize_sav(port: int, token: String, boundary: String, body_
 	var part_tail := ("\r\n--%s--\r\n" % boundary).to_utf8_buffer()
 	var total_len := part_head.size() + body_bytes + part_tail.size()
 	var req_hdr := (
-		"POST /upload?token=%s HTTP/1.1\r\n" % token
+		"POST /upload HTTP/1.1\r\n"
 		+ "Host: 127.0.0.1:%d\r\n" % port
+		+ "X-Upload-Token: %s\r\n" % token
 		+ "Content-Type: multipart/form-data; boundary=%s\r\n" % boundary
 		+ "Content-Length: %d\r\n" % total_len
 		+ "Connection: close\r\n\r\n"

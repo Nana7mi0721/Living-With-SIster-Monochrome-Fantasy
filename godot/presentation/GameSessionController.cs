@@ -174,6 +174,9 @@ public partial class GameSessionController : Node
 
     public void SetScriptedInput(bool value)
     {
+        _deterministicRng = value;
+        _autoBattleCommands = value;
+        _legacyOracleCompatMode = value;
         if (_session == null) return;
         _session.ScriptedInput = value;
         _session.DeterministicRng = value;
@@ -189,6 +192,9 @@ public partial class GameSessionController : Node
     /// <summary>Scripted input without the historical Rust Oracle semantics bypass.</summary>
     public void SetLiveSemanticsScriptedInput(bool value)
     {
+        _deterministicRng = false;
+        _autoBattleCommands = false;
+        _legacyOracleCompatMode = false;
         if (_session == null) return;
         _session.ScriptedInput = value;
         _session.LegacyOracleCompatMode = false;
