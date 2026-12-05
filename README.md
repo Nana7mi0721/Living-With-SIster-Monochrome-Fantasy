@@ -9,16 +9,16 @@
   <a href="https://godotengine.org/"><img src="https://img.shields.io/badge/Engine-Godot%204.7.2%20Mono-blue.svg" alt="Engine"></a>
   <a href="#"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Android%20%7C%20iOS-brightgreen.svg" alt="Platform"></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.0-blueviolet.svg" alt="Version"></a>
-  <a href="tools/godot_check.sh"><img src="https://img.shields.io/badge/Quality%20Gates-38%2F38%20Passed-success.svg" alt="Gates"></a>
+  <a href="https://github.com/Nana7mi0721/Living-With-SIster-Monochrome-Fantasy/actions/workflows/ci.yml"><img src="https://github.com/Nana7mi0721/Living-With-SIster-Monochrome-Fantasy/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="DISCLAIMER.md"><img src="https://img.shields.io/badge/License-Proprietary%20%2F%20Non--Commercial-red.svg" alt="License"></a>
   <a href="docs/README.md"><img src="https://img.shields.io/badge/Docs-Comprehensive-orange.svg" alt="Docs"></a>
 </p>
 
 《妹相随～黑白世界的缤纷冒险～》（Living With Sister: Monochrome Fantasy，いぬすく 2023）的高性能现代化重构运行时。
 
-基于 **Godot 4.7.2 Mono** 架构（**.NET 8 C# 确定性事件内核** + **GDScript 呈现层**），实现对 WOLF RPG 原版底层逻辑与音画行为的 100% 像素级对齐，同时提供高分辨率无级缩放、平滑帧率、多端触控与现代化键鼠交互。
+基于 **Godot 4.7.2 Mono** 架构（**.NET 8 C# 确定性事件内核** + **GDScript 呈现层**），以原版 WOLF RPG 行为为目标做高保真对齐（已知差异集中登记于 [docs/godot/DEVIATIONS.md](docs/godot/DEVIATIONS.md)），同时提供高分辨率无级缩放、平滑帧率、多端触控与现代化键鼠交互。
 
-> ⚠️ **注意**：本项目为**非商业性同人重构与逆向工程研究项目**，**不采用任何开源许可证**（保留所有权利）。仓库仅包含代码与文档，严禁分发任何商业游戏美术或音频资源。详见 [版权与免责声明](#-版权与免责声明)。
+> ⚠️ **注意**：本项目为**非商业性同人重构与逆向工程研究项目**，**不采用任何开源许可证**（保留所有权利）。仓库源码与 Git 包体中不包含任何明文商业媒体资源；官方分发安装包体在打包阶段从合法持有的原版数据生成并携带转换后的运行资源（`game_data/` 与 `media.pak`），不通过 Git 源码仓库分发。详见 [版权与免责声明](#-版权与免责声明)。
 
 </div>
 
@@ -40,10 +40,10 @@
 ## ✨ 核心亮点
 
 - **⚡ 确定性 C# 事件虚拟机（Event VM）**
-  - 自研高性能字节码虚拟机，严格保障无帧率依赖的绝对确定性执行。
-  - 100% 复刻原版全部 **550 个公共事件**、**73 个地图事件** 与 **169,831 条底层逻辑指令**。
+  - 自研高性能字节码虚拟机，保障无帧率依赖的确定性执行。
+  - 覆盖原版全部 **550 个公共事件**、**73 个地图事件** 与 **169,831 条底层逻辑指令**。
 - **🎨 复合差分立绘高保真还原**
-  - 像素级还原 WOLF 引擎数十层复合差分立绘叠加、图层变换、色调滤镜与 Alpha 混合公式。
+  - 按 WOLF 图层语义还原数十层复合差分立绘叠加、图层变换、色调滤镜与 Alpha 混合公式。
   - 完备支持富文本排版、动态换行、字体缩放与黑边描边样式。
 - **📱 全平台现代化体验与触控优化**
   - 支持 **Windows 桌面**、**Android** 与 **iOS** 移动端原生运行。
@@ -51,13 +51,14 @@
   - 桌面端原生键鼠交互：**Enter / Z / Space** 确认，**右键 / Esc / X / Backspace** 统一取消，**滚轮 / 可点击翻页箭头** 快速选择与存档翻页。
 - **💾 原版存档无缝双向互导**
   - 完备兼容原版 `.sav` 二进制存档文件结构，支持老存档直接载入与跨平台互导。
-  - 现代化原子写入快照机制（VM 状态 / 对话日志 / 三轨音频），彻底杜绝坏档。
+  - 现代化原子写入快照机制（VM 状态 / 对话日志 / 三轨音频），配合 `.bak` 回退显著降低异常断电坏档风险。
 - **🗜️ 极致包体压缩与零开销分发**
   - 引入无损 Brotli 高压缩数据流水线，字节码与数据库体积缩减 **80%+**。
-  - 配合定制裁剪的 2D / GLES3 + Mono 极简导出模板，实现最小化资源占用与秒级冷启动。
-- **🛡️ 严苛的 38 道自动化质量门禁**
-  - 内置 **38 道自动化严格交付门禁**，覆盖无头模式（Headless）与窗口全链路冒烟测试。
-  - 依托底层 Rust Oracle 对账系统，**990,000+ 步** 长程全路线追踪与原版 100% 字节级一致。
+  - 配合定制裁剪的 2D / GLES3 + Mono 导出模板，缩减包体与启动开销。
+- **🛡️ 公开 CI 门禁与 38 道本地全量门禁**
+  - 公开 CI 门禁在每次 Push/PR 自动执行 C# 编译、静态检查、工具链单测与无商业数据 C# 核心单测。
+  - 本地全量门禁需 Godot 与合法原版数据，覆盖 **38 项**无头模式（Headless）与窗口全链路冒烟测试。
+  - 开发期 Rust 参考实现与 C# 运行时完成 **990,000+ 步（8,056 逻辑帧）** 确定性轨迹 SHA-256 对拍；关键指令与存档结构另对照原版反汇编与实机存档验证。Rust 参考实现已归档至 `rust-oracle` 分支，主分支不再维护或同步 Rust 代码。
 
 ---
 
@@ -86,9 +87,9 @@ flowchart TD
         StateMachine --> AudioManager["三轨混音系统 (AudioManager.gd)"]
     end
 
-    subgraph Oracle["验证对拍系统 (Verification Oracle)"]
-        RawData --> RustOracle["Rust 底层 Oracle<br>(crates/)"]
-        RustOracle -. 990k+ 步轨迹比对 .-> EventVM
+    subgraph Oracle["历史验证基线 (Archived Oracle)"]
+        RustOracle["Rust 参考实现<br>(rust-oracle 分支，只读归档)"]
+        RustOracle -. 990k+ 步历史轨迹比对 .-> EventVM
     end
 ```
 
@@ -100,7 +101,6 @@ flowchart TD
 Living-With-Sister-Monochrome-Fantasy/
 ├── .github/                 # GitHub Actions 自动化 CI 流水线与 Issue/PR 模版
 ├── converter/               # Python 离线数据工具：将 WOLF 原始二进制转换为 JSON 字节码
-├── crates/                  # Rust 格式解析库与底层 Oracle 对拍验证基线
 ├── docs/                    # 完整工程技术规范、架构决策与排查报告
 │   ├── engine/              # WOLF Opcode 指令集规格与底层契约
 │   ├── godot/               # Godot 阶段权威入口与 D-01..D-124 架构决策（含 handoffs/）
@@ -109,7 +109,7 @@ Living-With-Sister-Monochrome-Fantasy/
 │   ├── release/             # 资产审计、发版说明、跨端传档指南与打包文档
 │   ├── research/            # 逆向实验与前置调研底稿
 │   └── reviews/             # 系统性代码审查报告与缺陷排查台账
-├── game_data/               # 转换后的 JSON 字节码与数据库（受保护，不含商业素材）
+├── game_data/               # 离线转换后的 JSON 字节码与数据库（不含明文媒体资源）
 ├── godot/                   # Godot 4.7.2 Mono 主工程
 │   ├── core_cs/             # .NET 8 C# 确定性事件虚拟机与核心状态机
 │   ├── presentation_gd/     # GDScript 表现层（立绘、选项、消息、地图、音频）
@@ -147,7 +147,7 @@ Windows 版产品名为“妹相随～黑白世界的缤纷冒险～”，Androi
 
 ### 2. 准备游戏数据
 
-> **重要说明**：根据版权与商业资产隔离原则，本**源码仓库**仅包含引擎代码、转换器与测试，**绝不提交或分发任何商业游戏美术与音频资源**。
+> **重要说明**：本**源码仓库**仅包含引擎源码、转换器、测试与技术文档，**仓库源码与 Git 包体中均不包含任何明文商业媒体资源**（无原版图片、音频、字体等素材）。官方分发的**安装包体**在打包阶段从合法持有的原版数据生成，并携带转换后的运行资源（`game_data/` 与 `media.pak`），这些资源不通过 Git 源码仓库分发。
 
 - **使用成品发行包（Windows / Android / iOS）**：官方 `0.1.0` 发行包已内含离线转换好的 `game_data/` 与真无损 `media.pak`，解压或安装后**直接可玩，无需安装 Python**（仅当数据损坏或需重新转换时才调用 `converter/`）。
 - **从源码仓库纯净构建运行**：请确保已合法购买并安装正版原作（如 Steam 安装目录 `Living With SIster Monochrome Fantasy`），运行 `python -m converter all` 提取并转换数据至 `game_data/` 后再启动工程。
@@ -162,7 +162,6 @@ Windows 版产品名为“妹相随～黑白世界的缤纷冒险～”，Androi
 - **.NET SDK**：Windows / iOS 使用 [.NET 8.0 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)；Android 构建需要 **.NET 9.0 SDK**；macOS 构建 iOS 需安装 **`dotnet workload install ios`**
 - **Godot 引擎**：[Godot 4.7.2 stable Mono](https://godotengine.org/download)（请确保环境变量包含 `GODOT` 或配置 `GODOT_BIN`）
 - **Python 环境**：Python 3.10+；执行打包/超分/自定义模板时需安装 `pillow`、`numpy`、`scons`
-- **Rust 工具链**（可选）：Stable（用于维护 Rust Oracle 测试基线）
 
 ### 本地编译
 
@@ -178,7 +177,7 @@ dotnet build godot/Lwsmf.csproj -c Release
 ### 运行自动化质量门禁
 
 ```bash
-# 执行全量 38 项自动化测试（无头模式 + 渲染模式）
+# 执行本地全量 38 项自动化测试（需 Godot 与合法原版数据；无头模式 + 渲染模式）
 bash tools/godot_check.sh
 ```
 
@@ -211,5 +210,5 @@ bash tools/godot_check.sh
 
 本项目为面向游戏引擎技术交流与跨平台虚拟机重构的**非商业性同人学习项目**，**不采用任何开源许可协议**（保留所有权利）：
 - 原作游戏《妹相随～黑白世界的缤纷冒险～》及其所包含的全部角色、剧情、美术、音乐著作权均归原作者 **いぬすく (inusuku)** 所有；
-- 本仓库仅包含自研代码与技术文档，绝不分发任何受版权保护的商业素材；用户必须合法持有正版游戏方可运行；
+- 本仓库源码与 Git 包体不含任何明文商业媒体资源；官方安装包体中的运行资源由玩家合法持有的原版数据在打包阶段生成，不通过 Git 仓库分发；用户必须合法持有正版游戏方可运行；
 - 详细法律声明请阅读 **[DISCLAIMER.md](DISCLAIMER.md)**。

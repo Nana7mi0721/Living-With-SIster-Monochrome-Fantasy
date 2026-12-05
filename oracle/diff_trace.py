@@ -39,7 +39,7 @@ def normalize_effects(effects: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Keep the full effect payload: a missing key and an empty string are distinct.
 
     This must stay aligned with oracle/diff_route.py so the single-event and route
-    oracles enforce the same effect contract (R5-P2-02).
+    oracles enforce the same effect contract.
     """
     return [dict(eff) for eff in effects]
 

@@ -5,13 +5,12 @@
 - [ ] `godot/core_cs/` (C# 确定性事件虚拟机与状态机)
 - [ ] `godot/presentation_gd/` (GDScript 渲染表现层与视口管理)
 - [ ] `converter/` (WOLF 字节码离线转换流水线)
-- [ ] `crates/` (Rust 原型解析器与 Oracle 验证基线)
 - [ ] `docs/` / `tools/` (文档、规范与构建工具链)
 
 ## 验证与测试
 - [ ] `dotnet build godot/Lwsmf.csproj` 编译通过（无 Error/Warning）
+- [ ] `dotnet test godot/core_cs.Tests/CoreCs.Tests.csproj -c Release` 核心单测通过
 - [ ] `bash tools/godot_check.sh` 自动化门禁测试通过（38/38）
-- [ ] （可选）`cargo test -q --workspace` Rust 基础单元测试通过
 
 ## 检查项
 - [ ] 代码风格符合 `.editorconfig` 规范

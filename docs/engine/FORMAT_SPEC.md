@@ -1672,14 +1672,14 @@ XOR 本身是 7 字节循环，position 先 % 7。无压缩分支的相位随写
 
 > **★已实测纠正——第二级压缩不是 LZ4。** 任务书和若干二手资料把它写成 “LZ4 block decode”，
 > **错的**。本格式用的两级压缩是：第一级 **DXArchive 自带的 Huffman**（§8.5），第二级
-> **DXArchive 自带的 LZ**（`Decode`，`docs\vendor\WolfDec-master\src\WolfDec\3rdParty\DXArchive.cpp:1785`，见 §8.6）。
+> **DXArchive 自带的 LZ**（`Decode`，参考上游 WolfDec 的 DXArchive 实现，见 §8.6）。
 > 那个 LZ 是 WOLF 自己的字节级方案（literal / doubled-escape / back-reference，距离 1..3 字节，
 > 最短匹配 4 字节，见 §8.6 的 opcode 表），**和 LZ4 的帧格式、token 编码、hash 表全都不同**，
 > 用任何 LZ4 实现去解都只会得到垃圾。
 >
 > **实现要求：自己按 §8.6 写解码器，不要引 `lz4` / `lz4_flex` / `lz-fear` 之类的 crate。**
-> 本仓库 `crates\wolf-format` 是 `#![forbid(unsafe_code)]` + 零外部依赖的，LZ 解码只有
-> 约 60 行（`crates\wolf-format\src\dxarchive\lz.rs`），引 crate 既没必要也跑不通。
+> 历史 Rust 参考实现（`rust-oracle` 分支的 `wolf-format`）为 `#![forbid(unsafe_code)]` + 零外部依赖，
+> LZ 解码只有约 60 行；当前主分支以 C# 实现为准。
 
 ~~~
 头:

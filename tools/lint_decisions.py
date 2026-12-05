@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lint docs/godot/DECISIONS.md and active Markdown links across the repository."""
+"""Lint docs/godot/DECISIONS.md, active Markdown links, and review-ID comments."""
 from __future__ import annotations
 
 import re
@@ -12,16 +12,30 @@ ROW_RE = re.compile(r"^\|\s*`?(D-(\d+))`?\s*\|")
 MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 INLINE_CODE_RE = re.compile(r"``.*?``|`[^`]+`")
 LINK_TITLE_RE = re.compile(r'^(\S+)\s+["\'].*["\']$')
+REVIEW_ID_RE = re.compile(r"\bR\d+-P\d+-\d+\b")
 
 EXCLUDED_PREFIXES = (
     "docs/archive/",
-    "crates/",
     ".godot/",
     "work/",
     "dist/",
 )
 EXCLUDED_FILES = {
     "docs/milestones/lwsmf_session_handoff_edb6e906.md",
+}
+REVIEW_SCAN_EXCLUDED_PREFIXES = (
+    "docs/reviews/",
+    "docs/archive/",
+    ".git/",
+    ".godot/",
+    "work/",
+    "dist/",
+    "target/",
+)
+REVIEW_SCAN_EXTENSIONS = {
+    ".cs", ".gd", ".py", ".sh", ".ps1", ".cfg", ".godot", ".csproj",
+    ".yml", ".yaml", ".bat", ".tscn", ".rs", ".kt", ".kts", ".xml",
+    ".properties", ".pro", ".mm", ".m", ".h", ".toml", ".json",
 }
 
 
@@ -138,6 +152,48 @@ def lint_readme_links(readme_path: Path) -> list[str]:
     return lint_markdown_links(readme_path)
 
 
+def lint_review_ids(repo_root: Path) -> list[str]:
+    """Reject milestone/review IDs in source and config comments."""
+    errors: list[str] = []
+    try:
+        proc = subprocess.run(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            cwd=repo_root,
+            capture_output=True,
+            check=True,
+        )
+        candidates = [
+            item.decode("utf-8", errors="replace")
+            for item in proc.stdout.split(b"\0")
+            if item
+        ]
+    except (OSError, subprocess.CalledProcessError):
+        candidates = [
+            path.relative_to(repo_root).as_posix()
+            for path in repo_root.rglob("*")
+            if path.is_file()
+        ]
+
+    for rel_posix in candidates:
+        if any(rel_posix.startswith(prefix) for prefix in REVIEW_SCAN_EXCLUDED_PREFIXES):
+            continue
+        if Path(rel_posix).suffix.lower() not in REVIEW_SCAN_EXTENSIONS:
+            continue
+        path = repo_root / rel_posix
+        if not path.is_file():
+            continue
+        try:
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError as exc:
+            errors.append(f"{rel_posix}: unreadable: {exc}")
+            continue
+        for lineno, line in enumerate(lines, 1):
+            match = REVIEW_ID_RE.search(line)
+            if match:
+                errors.append(f"{rel_posix}:{lineno}: review id {match.group(0)}")
+    return errors
+
+
 def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     errors = lint_decisions(repo_root / "docs" / "godot" / "DECISIONS.md")
@@ -146,6 +202,12 @@ def main() -> int:
     if errors:
         print("DECISIONS_LINT_FAIL")
         for err in errors:
+            print(f"- {err}")
+        return 1
+    review_errors = lint_review_ids(repo_root)
+    if review_errors:
+        print("REVIEW_ID_LINT_FAIL")
+        for err in review_errors:
             print(f"- {err}")
         return 1
     print("DECISIONS_LINT_OK")

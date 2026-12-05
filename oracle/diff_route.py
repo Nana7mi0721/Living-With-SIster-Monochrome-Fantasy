@@ -24,7 +24,8 @@ def load_document(path):
 def normalize_effects(effects):
     """Keep the full effect payload: a missing key and an empty string are distinct.
 
-    This must stay aligned with oracle/diff_trace.py (R5-P2-02).
+    This must stay aligned with oracle/diff_trace.py so both diff tools enforce
+    the same effect contract.
     """
     return [dict(effect) for effect in effects]
 

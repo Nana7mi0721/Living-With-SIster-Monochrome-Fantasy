@@ -391,12 +391,12 @@
 
 ### 4.28 第六轮审阅 P1/P2 收口（2026-11-15）
 
-- **来源**：`m3_round6_review_2026_11_15.md`，快照 `84bd3c7`；可执行项为 R5-P1-01、R5-P2-02/03/04/07，以及 D-28 的复位边界。
-- **输入权限（R5-P1-01）**：`GameRoot.gd` 的 `_on_wheel` 与 `_on_move` 同口径检查 `BasicAllDeny` 的 16/32 位；`GameRootTest.gd` 在 126 state 2 下断言滚轮不移动选项，普通权限下滚轮仍可移动。
-- **音频（R5-P2-03）**：`AudioManager.gd` 播放前取 `_assets.audio(file).duplicate()`，BGM/BGS 同文件不再共享 `AudioStream.loop_*`；`AudioManagerTest.gd` 断言两者不是同一实例且 BGS 播放后 BGM 的 `loop_begin` 仍为 0。
-- **未知音效类型（R5-P2-04）**：`EventVm` 的 140 在 soundType 3..7 时写 `Host.Log("[EventVm] unknown sound type ...")`，仍落 BGM；`VmTest.TestUnknownSoundType` 钉住日志与通道。Rust 对这些位落 SE，C# 暂不改落点，避免静音。
-- **图片镜像（R5-P2-07）**：`PictureStage` 改为容器 `pivot_offset=中心`、`scale.x=-1`，文本与占位槽随贴图一起镜像；`PictureRoundtripTest` 断言容器 scale/pivot 而非单个 TextureRect 的 flip。
-- **Oracle（R5-P2-02）**：`diff_trace.py` 与 `diff_route.py` 的 effects 都改为严格 `[dict(...)]` 比对，不再一边滤空一边只滤假值；整路线仍 73814/73814。
+- **来源**：`m3_round6_review_2026_11_15.md`，快照 `84bd3c7`；可执行项为第五轮审阅-输入权限、效果契约/音频实例/未知音效/图片镜像，以及 D-28 的复位边界。
+- **输入权限（第五轮审阅-输入权限）**：`GameRoot.gd` 的 `_on_wheel` 与 `_on_move` 同口径检查 `BasicAllDeny` 的 16/32 位；`GameRootTest.gd` 在 126 state 2 下断言滚轮不移动选项，普通权限下滚轮仍可移动。
+- **音频（第五轮审阅-音频实例）**：`AudioManager.gd` 播放前取 `_assets.audio(file).duplicate()`，BGM/BGS 同文件不再共享 `AudioStream.loop_*`；`AudioManagerTest.gd` 断言两者不是同一实例且 BGS 播放后 BGM 的 `loop_begin` 仍为 0。
+- **未知音效类型（第五轮审阅-未知音效）**：`EventVm` 的 140 在 soundType 3..7 时写 `Host.Log("[EventVm] unknown sound type ...")`，仍落 BGM；`VmTest.TestUnknownSoundType` 钉住日志与通道。Rust 对这些位落 SE，C# 暂不改落点，避免静音。
+- **图片镜像（第五轮审阅-图片镜像）**：`PictureStage` 改为容器 `pivot_offset=中心`、`scale.x=-1`，文本与占位槽随贴图一起镜像；`PictureRoundtripTest` 断言容器 scale/pivot 而非单个 TextureRect 的 flip。
+- **Oracle（第五轮审阅-效果契约）**：`diff_trace.py` 与 `diff_route.py` 的 effects 都改为严格 `[dict(...)]` 比对，不再一边滤空一边只滤假值；整路线仍 73814/73814。
 - **AutoEvents 复位（D-33）**：第六轮建议的 `ResetForNewGame()` 曾实现，随后回退。Rust `AutoEvents` 没有 reset API，latched 是 session-scoped；清空会让 CE38 在新游戏首帧重放并顺移实例 id（6/7/8→7/8/9），破坏 `SESSION_PARITY_TEST`。现保留“StopAll 不清 latch”，测试断言 StopAll 后再次 Sync 只重放 216/217。
 - **H 标记（D-32）**：输出追加 `data_only=1`，避免把 H 阈值数据面误读成 H 场景完成。
 - **测试**：`GAME_ROOT_TEST_OK`、`AUDIO_MANAGER_TEST_OK checks=32`、`PICTURE_ROUNDTRIP_TEST_OK`、`SESSION_PARITY_TEST_OK checks=10 frames=418`、`H_EVENT_GATE_TEST_OK gates=37 boundaries=59 data_only=1`。
@@ -503,13 +503,13 @@
 
 ### 4.38 生产图片队列、33 步门禁标签与 CE244 `-2`（2026-11-17）
 
-来源：用户 m19689 阅读 `m3_round8_review_2026_11_17.md`，收口 R8-P1-01/R8-P2-01，并补战斗矩阵第三态。
+来源：用户 m19689 阅读 `m3_round8_review_2026_11_17.md`，收口第八轮审阅-生产图片队列/门禁标签，并补战斗矩阵第三态。
 
-- **R8-P1-01 生产图片队列**：`GameRoot._ready` 在 `StartTitle` 前设 `vm.QueuePictureSignals = true`，删除 `PictureRequested` 连接与 `_on_picture`；`advance_frame` 在 `session.AdvanceFrame()` 后取 `TakePicturesJson()`，默认调 `PictureStage.draw_picture`，不再让 managed `Variant` 跨语言进信号。`VmController.TrackPicturesOnly` 为长跑测试钩子，`Ce253DayRouteTest` 用它只维护槽位/命中框；生产保持 false。`GameRootTest` 的 `SIGNALS` 去掉 `PictureRequested`，新增 `QueuePictureSignals=true`/`TrackPicturesOnly=false` 断言，124 仍用 `root.stage.draw_picture` 直测。`Ce253DayRouteTest` 增 `LWsmf_DRAW_LONG_RUN=1`：关 `GameRoot._process`、每步 `await get_tree().process_frame`、保持 `TrackPicturesOnly=false`，windowed 下 day1→day5 走生产 `PictureStage.draw_picture` 并以 `CE253_DAY_ROUTE_TEST_OK` 退出（`reports/r8_route_draw.log`）；默认 track 仍同步跑门禁。
-- **R8-P2-01 门禁**：`tools/godot_check.sh` 的 14/32..16/32 标签改 14/33..16/33；Smoke 段增加 `grep -q BATTLE_MATRIX_TEST_OK`；第 33 步描述改为 CE310 A/B/C/outdoor、CE318、CE323、CE326、CE335。
+- **第八轮审阅-生产图片队列**：`GameRoot._ready` 在 `StartTitle` 前设 `vm.QueuePictureSignals = true`，删除 `PictureRequested` 连接与 `_on_picture`；`advance_frame` 在 `session.AdvanceFrame()` 后取 `TakePicturesJson()`，默认调 `PictureStage.draw_picture`，不再让 managed `Variant` 跨语言进信号。`VmController.TrackPicturesOnly` 为长跑测试钩子，`Ce253DayRouteTest` 用它只维护槽位/命中框；生产保持 false。`GameRootTest` 的 `SIGNALS` 去掉 `PictureRequested`，新增 `QueuePictureSignals=true`/`TrackPicturesOnly=false` 断言，124 仍用 `root.stage.draw_picture` 直测。`Ce253DayRouteTest` 增 `LWsmf_DRAW_LONG_RUN=1`：关 `GameRoot._process`、每步 `await get_tree().process_frame`、保持 `TrackPicturesOnly=false`，windowed 下 day1→day5 走生产 `PictureStage.draw_picture` 并以 `CE253_DAY_ROUTE_TEST_OK` 退出（`reports/r8_route_draw.log`）；默认 track 仍同步跑门禁。
+- **第八轮审阅-门禁标签**：`tools/godot_check.sh` 的 14/32..16/32 标签改 14/33..16/33；Smoke 段增加 `grep -q BATTLE_MATRIX_TEST_OK`；第 33 步描述改为 CE310 A/B/C/outdoor、CE318、CE323、CE326、CE335。
 - **CE244 第三态**：`BattleMenuBridgeTest.RunCe244TripleZero` 直接 `StartEvent(244)`，设 `342=100`、`29=10`、`350=1`、`354=11`、`345..348=0`，结算 `352=-2`、`343=1`、`350=0`；矩阵输出 `BATTLE_MATRIX_TEST_OK win=1 loss=-1 incap=-2 ...`。
 - **结果**：C# Rebuild 0 warning/0 error；`SMOKE_OK`、`GAME_ROOT_TEST_OK`、`CE253_DAY_ROUTE_TEST_OK`、`H_SCENE_TEST_OK checks=92 messages=7` 均通过。33 步 headless（`reports/r8_gate_headless3.log`）与 windowed（`reports/r8_gate_windowed3.log`）门禁均以 `GODOT_GATE_OK` 结束，EXIT=0；真实渲染逐帧绘制的 day1→day5 长跑（`reports/r8_route_draw.log`）也以 `CE253_DAY_ROUTE_TEST_OK` EXIT=0 结束。
-- **边界**：队列在整帧后统一排空，同一帧内先画图后读 124 会看到上一帧几何；现有 CE251/CE310 菜单都是跨帧轮询。CE310 六行命中框重叠仍是原版素材限制（R8-P2-02），测试只在 85% 高度点击。独立逃跑分支已由 §4.39/D-49 关闭；M4 内容矩阵已由 §4.40/D-50 覆盖；route2 的 3000 帧假增量已由 §4.41/D-52 撤除，101/102/BGS 仍由 1500 帧 route1 覆盖；单条含白天/战斗的逐指令 Oracle 仍未接。
+- **边界**：队列在整帧后统一排空，同一帧内先画图后读 124 会看到上一帧几何；现有 CE251/CE310 菜单都是跨帧轮询。CE310 六行命中框重叠仍是原版素材限制（第八轮审阅-素材命中框），测试只在 85% 高度点击。独立逃跑分支已由 §4.39/D-49 关闭；M4 内容矩阵已由 §4.40/D-50 覆盖；route2 的 3000 帧假增量已由 §4.41/D-52 撤除，101/102/BGS 仍由 1500 帧 route1 覆盖；单条含白天/战斗的逐指令 Oracle 仍未接。
 
 ### 4.39 独立逃跑分支（2026-11-17）
 
@@ -536,7 +536,7 @@
 
 来源：用户 m20704「继续完成剩余未交接边界」。原方案增加 3000 帧 route2（`LWsmf_ROUTE2=1`，输出 `reports/csharp_route2_trace.json`，夹具 `oracle/fixtures/main_route2_rust_trace.json.gz`，门禁 27b）。
 
-- **R9-P2-02 复核结论：假增量**。前 149,247 步与 1500 帧路线完全重合；op101=39、op102=6 与 BGS 事件都在前 1500 帧内。后 252,750 步只是 9 个并行事件与 30,750 次 picture 重绘的卧室空转。
+- **第九轮审阅-route2 复核结论：假增量**。前 149,247 步与 1500 帧路线完全重合；op101=39、op102=6 与 BGS 事件都在前 1500 帧内。后 252,750 步只是 9 个并行事件与 30,750 次 picture 重绘的卧室空转。
 - **已撤除**：`RouteTraceTest` 删除 `Route2`/`LWsmf_ROUTE_FRAMES` 分支，固定 `Frames=1500`、`RouteName="title_newgame_map1005"`、输出 `reports/csharp_route_trace.json`；`tools/godot_check.sh` 删除整个 27b；`git rm oracle/fixtures/main_route2_rust_trace.json.gz`。`RouteName` 与夹具 `meta.route` 的不一致随之消失。
 - **仍然有效的覆盖**：1500 帧 route1 → `ROUTE_DIFF_OK 149247/149247`，其中已含 op101=39、op102=6 与 BGS/BGM/SE 通道；白天/战斗仍由 `Ce253DayRouteTest` 端到端覆盖（§4.33），单条含白天/战斗的逐指令 Oracle 仍未接。
 
@@ -544,13 +544,13 @@
 
 来源：用户 m21476 的 `m3_round9_review_2026_11_17.md`。
 
-- **R9-P1-01**：`GameRoot.advance_frame` 改调 `_consume_picture_queue(queued) -> bool`；空串 true，JSON 非 Array 时 `push_error("picture queue JSON is not an array: ...")` 并返回 false，不再整帧静默丢图。`GameRootTest` 断言坏 JSON false、`"[]"` true。
-- **R9-P1-02**：`PictureStage.restore_pictures` 给 `draw_picture` 补第 7 参 `int(cmd.get("kind", -1))`，读档后 `_hit_rect`/field10 不再退化。
-- **R9-P2-01**：新增 `_merged_move(...)`；空 file/text/args 与 `kind<0` 保留 `_cmds` 原值；`draw_picture` 的 move 走合并值；`track_picture` 对无槽 move 直接 return（不造幽灵），有槽时只补 `Vector2(420,140)` 不覆盖已有几何；`clear_pictures` 清 `_base_sizes`。`PictureRoundtripTest` 增加 kind=3 槽 91、空槽 92、槽数不变与 clear+restore 后 `kind==3` 断言。
-- **R9-P2-02**：撤除 route2 模式、27b 与夹具，见 §4.41。
-- **R9-P2-03**：`ContentMatrixTest` 把 #101 标为 #63 的别名并逐字段断言同块；新增 `ExternalGates`（#39/#54/#58/#62/#69，DLC var619 门在调用层，事件内无 op111）并在启动时校验 5 行存在；输出 `CONTENT_MATRIX_TEST_OK cases=18 unique=17 gates=15 external=5`。
+- **第九轮审阅-图片队列解析**：`GameRoot.advance_frame` 改调 `_consume_picture_queue(queued) -> bool`；空串 true，JSON 非 Array 时 `push_error("picture queue JSON is not an array: ...")` 并返回 false，不再整帧静默丢图。`GameRootTest` 断言坏 JSON false、`"[]"` true。
+- **第九轮审阅-读档kind**：`PictureStage.restore_pictures` 给 `draw_picture` 补第 7 参 `int(cmd.get("kind", -1))`，读档后 `_hit_rect`/field10 不再退化。
+- **第九轮审阅-空move**：新增 `_merged_move(...)`；空 file/text/args 与 `kind<0` 保留 `_cmds` 原值；`draw_picture` 的 move 走合并值；`track_picture` 对无槽 move 直接 return（不造幽灵），有槽时只补 `Vector2(420,140)` 不覆盖已有几何；`clear_pictures` 清 `_base_sizes`。`PictureRoundtripTest` 增加 kind=3 槽 91、空槽 92、槽数不变与 clear+restore 后 `kind==3` 断言。
+- **第九轮审阅-route2**：撤除 route2 模式、27b 与夹具，见 §4.41。
+- **第九轮审阅-内容矩阵**：`ContentMatrixTest` 把 #101 标为 #63 的别名并逐字段断言同块；新增 `ExternalGates`（#39/#54/#58/#62/#69，DLC var619 门在调用层，事件内无 op111）并在启动时校验 5 行存在；输出 `CONTENT_MATRIX_TEST_OK cases=18 unique=17 gates=15 external=5`。
 - **R7-NEW-04**：`IVmSession` 增 `ResetSessionState()`；`VmController` 实现为 `Vm.Vars.Clear()` + `Vm.ResetInputPermissions()` + `DatabaseStore.ClearOverlays()`；`GameDatabase.ClearOverlays()` 清 `_cells/_texts/_rowCounts`；`GameSessionController.Rebuild()` 在 `Setup` 前调用。`GameRootTest` 在故障时种 `var123=456` 与 `126` 移动禁止，重启后断言变量归零、`BasicMoveDeny/BasicAllDeny/DeviceDeny` 全清。
-- **R8-P1-01 剩余边界**：`ChoicesRequested`/`EffectRequested`/`CommonEventCalled` 仍用托管数组的 `EmitSignal`；生产每帧排空，暂无长跑复现，保留为已知边界。
+- **第八轮审阅-生产图片队列剩余边界**：`ChoicesRequested`/`EffectRequested`/`CommonEventCalled` 仍用托管数组的 `EmitSignal`；生产每帧排空，暂无长跑复现，保留为已知边界。
 - **验证**：C# Rebuild 0 warning/0 error；`SMOKE_OK`（含 `CONTENT_MATRIX_TEST_OK cases=18 unique=17 gates=15 external=5`）、`PICTURE_ROUNDTRIP_TEST_OK`、`GAME_ROOT_TEST_OK`；33 步 headless（`reports/r9_gate_headless.log`）与 windowed（`reports/r9_gate_windowed.log`）均 `GODOT_GATE_OK`、EXIT=0，末段含 `CE253_DAY_ROUTE_TEST_OK day=5 … seeded=34` 与 `H_SCENE_TEST_OK checks=92 messages=7`。
 
 ### 4.43 M4 前阶段 A：信号队列收口、矩阵单一真源与 DECISIONS 减负（2026-11-17）
@@ -585,13 +585,13 @@
 
 ### 4.46 R10 四项小修与 M13 门禁（2026-11-18）
 
-来源：第十轮审阅四项小修（R10-P2-02 / P2-01 / P3-01、P3-02、P3-03）。
+来源：第十轮审阅四项小修（第十轮审阅-读档锚点 / 自然战斗严格模式 / 门禁标签、Rust外部门、M13条件门）。
 
-- **R10-P2-02 读档选择锚点与图片文本**：`GameSession.LoadRetailSave` 在 `Vars.Restore` 后把 `data.ChoiceAnchor[0..1]` 写回 `Sys3/Sys4`；`LegacySaveImporter.DecodePictureText` 增加可选 `warnings`/`field` 参数，严格 UTF-8 解码失败时走 replacement 并只记一条 `invalid UTF-8, replacement applied`。`M13MainlineEndingsTest.load_slot()` 读档后断言 `GetSys(3)==512`、`GetSys(4)==240`（slot1）/`280`（slot8）；`SaveImportTest` 增加坏字节断言，`SAVE_IMPORT_VALIDATION_OK ... picture-utf8=warn-once`，8/8 存档通过。
-- **R10-P2-01 自然战斗严格模式**：`BattleNaturalLoopTest` 的 `vm.Vm.StrictMode` 由 false 改为 true；胜利 `BATTLE_NATURAL_LOOP_TEST_OK rows=8 real=2 rounds=2 turns=1 result=1 pcs=338,645 args=1,2 gauge=0 hp=3745 ce143=True ce159=True ce162=True`、败北 `BATTLE_NATURAL_DEFEAT_TEST_OK rows=8 rounds=4 turns=3 result=-1`，`SMOKE_OK` 通过。
-- **R10-P3-01 门禁标签**：`tools/godot_check.sh` 的 14..16 标签 `/33` 改 `/34`，`grep -n "/33"` 为空。
-- **R10-P3-02 Rust 外部门校验**：`crates/wolf-game/tests/m13_random_events_injected.rs` 增 `external_gates` 存在性/长度 5/标签存在/非别名断言，与 C# `ContentMatrixTest` 共读同一夹具；Rust 18 case 全 OK，`RUST_EXIT=0`。
-- **R10-P3-03 M13 条件门**：`tools/godot_check.sh` 末尾 `GODOT_GATE_OK` 前新增条件段：`work/retail_backup/Save/SaveData01.sav` 存在时依次跑 `M13_SLOT=1` 与 `M13_SLOT=8`（`M13_DAYS=30`），日志 `reports/m13_mainline_endings_slot${slot}.log`，grep `M13_MAINLINE_ENDINGS_TEST_OK slot=$slot`；缺失则打印 `[M13] skipped`。M13 两档均通过：`slot=1 ... frames=29384`、`slot=8 ... frames=35411`，exit 0。
+- **第十轮审阅-读档选择锚点与图片文本**：`GameSession.LoadRetailSave` 在 `Vars.Restore` 后把 `data.ChoiceAnchor[0..1]` 写回 `Sys3/Sys4`；`LegacySaveImporter.DecodePictureText` 增加可选 `warnings`/`field` 参数，严格 UTF-8 解码失败时走 replacement 并只记一条 `invalid UTF-8, replacement applied`。`M13MainlineEndingsTest.load_slot()` 读档后断言 `GetSys(3)==512`、`GetSys(4)==240`（slot1）/`280`（slot8）；`SaveImportTest` 增加坏字节断言，`SAVE_IMPORT_VALIDATION_OK ... picture-utf8=warn-once`，8/8 存档通过。
+- **第十轮审阅-自然战斗严格模式**：`BattleNaturalLoopTest` 的 `vm.Vm.StrictMode` 由 false 改为 true；胜利 `BATTLE_NATURAL_LOOP_TEST_OK rows=8 real=2 rounds=2 turns=1 result=1 pcs=338,645 args=1,2 gauge=0 hp=3745 ce143=True ce159=True ce162=True`、败北 `BATTLE_NATURAL_DEFEAT_TEST_OK rows=8 rounds=4 turns=3 result=-1`，`SMOKE_OK` 通过。
+- **第十轮审阅-门禁标签**：`tools/godot_check.sh` 的 14..16 标签 `/33` 改 `/34`，`grep -n "/33"` 为空。
+- **第十轮审阅-Rust外部门**：`crates/wolf-game/tests/m13_random_events_injected.rs` 增 `external_gates` 存在性/长度 5/标签存在/非别名断言，与 C# `ContentMatrixTest` 共读同一夹具；Rust 18 case 全 OK，`RUST_EXIT=0`。
+- **第十轮审阅-M13条件门**：`tools/godot_check.sh` 末尾 `GODOT_GATE_OK` 前新增条件段：`work/retail_backup/Save/SaveData01.sav` 存在时依次跑 `M13_SLOT=1` 与 `M13_SLOT=8`（`M13_DAYS=30`），日志 `reports/m13_mainline_endings_slot${slot}.log`，grep `M13_MAINLINE_ENDINGS_TEST_OK slot=$slot`；缺失则打印 `[M13] skipped`。M13 两档均通过：`slot=1 ... frames=29384`、`slot=8 ... frames=35411`，exit 0。
 
 ---
 
