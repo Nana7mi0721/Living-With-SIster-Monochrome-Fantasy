@@ -20,6 +20,10 @@
     <PackageReference Include="System.Text.Encoding.CodePages" Version="8.0.0" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Remove="core_cs.Tests/**/*.cs" />
+  </ItemGroup>
+
   <!-- Release and ExportRelease must not ship test-only C# types; Debug keeps them for the gate. -->
   <ItemGroup Condition="'$(Configuration)' == 'ExportRelease' Or '$(Configuration)' == 'Release'">
     <Compile Remove="tests/**/*.cs" />

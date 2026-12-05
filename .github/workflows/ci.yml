@@ -7,7 +7,6 @@ on:
     branches: [ master, main ]
 
 env:
-  CARGO_TERM_COLOR: always
   DOTNET_CLI_TELEMETRY_OPTOUT: 1
 
 jobs:
@@ -43,6 +42,12 @@ jobs:
       - name: Build C# Core Assembly (Android ExportRelease)
         run: dotnet build godot/Lwsmf.csproj -c ExportRelease -p:GodotTargetPlatform=android --no-restore -warnaserror
 
+      - name: Restore C# Core Tests
+        run: dotnet restore godot/core_cs.Tests/CoreCs.Tests.csproj
+
+      - name: C# Core Unit Tests (no commercial data)
+        run: dotnet test godot/core_cs.Tests/CoreCs.Tests.csproj -c Release --no-restore --nologo
+
       - name: Lint Decisions & Docs Links
         run: python tools/lint_decisions.py
 
@@ -70,40 +75,3 @@ jobs:
       - name: Release Script Syntax Check
         shell: bash
         run: for f in tools/*.sh; do bash -n "$f"; done
-
-  rust-check:
-    name: Rust Workspace Check & Oracle Test
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
-          components: clippy, rustfmt
-
-      - name: Cache Cargo dependencies
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
-
-      - name: Check code formatting
-        run: cargo fmt --all -- --check
-
-      - name: Workspace Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Offline Unit Tests
-        run: cargo test --workspace --lib --no-fail-fast
-
-      - name: Tileset Offline Integration Tests
-        run: cargo test -p wolf-format --test tileset

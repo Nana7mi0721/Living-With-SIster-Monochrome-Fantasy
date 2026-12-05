@@ -54,6 +54,9 @@ public partial class RouteTraceTest : Node
         string routeSystemSavePath = Path.Combine(routeSaveDir, "system.json");
 
         session.ScriptedInput = true;
+        session.DeterministicRng = true;
+        session.AutoBattleCommands = true;
+        session.LegacyOracleCompatMode = true;
         session.AutoPickChoice = true;
         bridge.MessageRequested += (text, face) => session.ShowMessage(text, face);
         bridge.MessageClosed += () => session.NotifyMessageClosed();

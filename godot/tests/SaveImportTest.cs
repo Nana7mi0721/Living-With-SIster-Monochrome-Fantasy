@@ -1,8 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Godot;
 using Lwsmf.Core;
 using Lwsmf.Presentation;
@@ -92,6 +96,12 @@ public partial class SaveImportTest : Node
             return;
         }
 
+        if (!TryRetailSaveBaselineTests(rootDir))
+        {
+            GetTree().Quit(13);
+            return;
+        }
+
         if (!TryLanUploadServerTests())
         {
             GetTree().Quit(12);
@@ -101,6 +111,118 @@ public partial class SaveImportTest : Node
         GD.Print($"SAVE_IMPORT_OK 8/8 retail saves verified and exported to {reportPath}");
         GetTree().Quit(0);
     }
+
+#pragma warning disable IL2026, IL3050 // Test-only JsonArray fixture assembly; never shipped in Release/ExportRelease.
+    private static bool TryRetailSaveBaselineTests(string rootDir)
+    {
+        string saveDir = Path.GetFullPath(Path.Combine(rootDir, "..", "work", "retail_backup", "Save"));
+        string fixturePath = Path.GetFullPath(
+            Path.Combine(rootDir, "..", "godot", "tests", "fixtures", "retail_save_baseline.json"));
+        string[] checkpointFiles =
+        [
+            "SaveData01.sav",
+            "SaveData04.sav",
+            "SaveData08.sav",
+            "SaveData09.sav",
+            "SaveData12.sav",
+            "SaveData14.sav",
+            "SaveData17.sav",
+        ];
+
+        var checkpoints = new JsonArray();
+        int found = 0;
+        foreach (string file in checkpointFiles)
+        {
+            string path = Path.Combine(saveDir, file);
+            if (!File.Exists(path)) continue;
+            found++;
+            LegacySaveImporter.SlotResult imported = LegacySaveImporter.ImportFile(
+                path, found - 1, rejectBadChecksum: true);
+            if (!imported.ChecksumOk)
+            {
+                GD.PrintErr($"RETAIL_SAVE_BASELINE_FAILED: {file} checksum mismatch");
+                return false;
+            }
+
+            LegacySaveImporter.RecoveredData data = imported.Recovered;
+            List<int> vars = RetailSaveTransfer.BuildRetailVarsList(data);
+            var varsSlice = new JsonArray();
+            for (int i = 0; i < Math.Min(64, vars.Count); i++) varsSlice.Add(vars[i]);
+
+            var commonSelf = new JsonArray();
+            foreach (KeyValuePair<int, int[]> bank in data.CommonSelfNumbers)
+            {
+                if (commonSelf.Count >= 8) break;
+                var nums = new JsonArray();
+                for (int i = 0; i < Math.Min(10, bank.Value.Length); i++) nums.Add(bank.Value[i]);
+                commonSelf.Add(new JsonObject
+                {
+                    ["id"] = bank.Key,
+                    ["nums"] = nums,
+                });
+            }
+
+            string joinedStrings = string.Join("\u0001", data.StringVars);
+            string stringsHash = Convert.ToHexString(
+                SHA256.HashData(Encoding.UTF8.GetBytes(joinedStrings))).ToLowerInvariant();
+
+            checkpoints.Add(new JsonObject
+            {
+                ["file"] = file,
+                ["play_time_seconds"] = data.PlayTime.Seconds,
+                ["play_time_formatted"] = data.PlayTime.Formatted,
+                ["map"] = new JsonObject
+                {
+                    ["width"] = data.Map.Width,
+                    ["height"] = data.Map.Height,
+                    ["chip_image"] = data.Map.ChipImage,
+                },
+                ["vars"] = varsSlice,
+                ["common_self"] = commonSelf,
+                ["string_count"] = data.StringVars.Count,
+                ["strings_sha256"] = stringsHash,
+            });
+        }
+
+        if (found == 0)
+        {
+            GD.Print("RETAIL_SAVE_BASELINE_SKIPPED: no local retail saves");
+            return true;
+        }
+        if (found < 5)
+        {
+            GD.PrintErr($"RETAIL_SAVE_BASELINE_FAILED: expected at least 5 checkpoints, found {found}");
+            return false;
+        }
+
+        var root = new JsonObject
+        {
+            ["schema"] = 1,
+            ["source"] = "work/retail_backup/Save (local retail saves; not committed)",
+            ["checkpoints"] = checkpoints,
+        };
+        string current = root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+
+        if (!File.Exists(fixturePath))
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(fixturePath)!);
+            File.WriteAllText(fixturePath, current + "\n", new UTF8Encoding(false));
+            GD.Print($"RETAIL_SAVE_BASELINE_BOOTSTRAPPED checkpoints={found}");
+            return true;
+        }
+
+        string expected = File.ReadAllText(fixturePath, Encoding.UTF8).TrimEnd();
+        if (!string.Equals(current.TrimEnd(), expected, StringComparison.Ordinal))
+        {
+            GD.PrintErr(
+                "RETAIL_SAVE_BASELINE_FAILED: imported checkpoint summary differs from tests/fixtures/retail_save_baseline.json");
+            return false;
+        }
+
+        GD.Print($"RETAIL_SAVE_BASELINE_OK checkpoints={found}");
+        return true;
+    }
+#pragma warning restore IL2026, IL3050
 
     private static bool TryValidation(string saveDir)
     {
@@ -1159,7 +1281,7 @@ public partial class SaveImportTest : Node
                 string hSlotPath = Path.Combine(tempDir, "hscene_saves", "save_01.json");
                 Directory.CreateDirectory(Path.GetDirectoryName(hSlotPath)!);
                 var hHarness = new SessionHarness(this, dataPath, hSlotPath);
-                hHarness.Session.ScriptedInput = false;
+                hHarness.Session.SetLiveInputMode(scripted: false);
                 if (!hHarness.Session.LoadRetailSave(hSave08, 0))
                 {
                     GD.PrintErr("RETAIL_EXPORT_FAILED: LoadRetailSave failed on SaveData08.sav");
@@ -1189,7 +1311,7 @@ public partial class SaveImportTest : Node
                 string hSlot12 = Path.Combine(tempDir, "hscene_saves12", "save_01.json");
                 Directory.CreateDirectory(Path.GetDirectoryName(hSlot12)!);
                 var hHarness12 = new SessionHarness(this, dataPath, hSlot12);
-                hHarness12.Session.ScriptedInput = false;
+                hHarness12.Session.SetLiveInputMode(scripted: false);
                 if (!hHarness12.Session.LoadRetailSave(hSave12, 0))
                 {
                     GD.PrintErr("RETAIL_EXPORT_FAILED: LoadRetailSave failed on SaveData12.sav");
@@ -2448,6 +2570,12 @@ public partial class SaveImportTest : Node
                 GD.PrintErr("LAN_UPLOAD_TEST_FAILED: upload HTML missing WeChat overlay or copy fallback");
                 return false;
             }
+            if (!html.Contains("\"X-Upload-Token\"", StringComparison.Ordinal)
+                || html.Contains("/upload?token=", StringComparison.Ordinal))
+            {
+                GD.PrintErr("LAN_UPLOAD_TEST_FAILED: upload HTML must authenticate POST /upload via header only");
+                return false;
+            }
 
             // 4. Binary download response headers for save export/download safety.
             string dlHeaders = LanSaveUploadServer.BuildBinaryDownloadHeaders("my ../save\\test.sav", 42);
@@ -2461,6 +2589,80 @@ public partial class SaveImportTest : Node
                 GD.PrintErr("LAN_UPLOAD_TEST_FAILED: binary download headers validation failed");
                 return false;
             }
+
+            // 5. Auth hardening: header-only upload token, oversized body fast-fail, and 403 circuit breaker.
+            server.SetExternalLanCandidatesJson("");
+            Godot.Collections.Dictionary authStart = server.StartServer();
+            if (!authStart["ok"].AsBool())
+            {
+                GD.PrintErr($"LAN_UPLOAD_TEST_FAILED: auth test server start failed: {authStart["error"].AsString()}");
+                return false;
+            }
+            int authPort = authStart["port"].AsInt32();
+            string authToken = authStart["token"].AsString();
+            string emptyUpload = "POST /upload?token=" + authToken + " HTTP/1.1\r\n"
+                + "Host: 127.0.0.1\r\n"
+                + "Content-Type: multipart/form-data; boundary=test\r\n"
+                + "Content-Length: 0\r\n"
+                + "Connection: close\r\n\r\n";
+            (int status, string _) = SendLanRawRequest(authPort, emptyUpload);
+            if (status != 403)
+            {
+                GD.PrintErr($"LAN_UPLOAD_TEST_FAILED: POST /upload with query token must return 403, got {status}");
+                return false;
+            }
+
+            long oversizedLength = 128L * 1024L * 1024L + 4L * 1024L * 1024L + 1L;
+            string oversizedUpload = "POST /upload HTTP/1.1\r\n"
+                + "Host: 127.0.0.1\r\n"
+                + "X-Upload-Token: " + authToken + "\r\n"
+                + "Content-Type: multipart/form-data; boundary=test\r\n"
+                + $"Content-Length: {oversizedLength}\r\n"
+                + "Connection: close\r\n\r\n";
+            (status, _) = SendLanRawRequest(authPort, oversizedUpload);
+            if (status != 413)
+            {
+                GD.PrintErr($"LAN_UPLOAD_TEST_FAILED: oversized upload must return 413 before body read, got {status}");
+                return false;
+            }
+
+            int lastFailureStatus = 0;
+            for (int attempt = 0; attempt < 10; attempt++)
+            {
+                string badUpload = "POST /upload HTTP/1.1\r\n"
+                    + "Host: 127.0.0.1\r\n"
+                    + "X-Upload-Token: invalid-token-xyz\r\n"
+                    + "Content-Type: multipart/form-data; boundary=test\r\n"
+                    + "Content-Length: 0\r\n"
+                    + "Connection: close\r\n\r\n";
+                (lastFailureStatus, _) = SendLanRawRequest(authPort, badUpload);
+                int expected = attempt < 9 ? 403 : 429;
+                if (lastFailureStatus != expected)
+                {
+                    GD.PrintErr($"LAN_UPLOAD_TEST_FAILED: auth failure #{attempt + 1} expected {expected}, got {lastFailureStatus}");
+                    return false;
+                }
+            }
+            string lockedValidUpload = "POST /upload HTTP/1.1\r\n"
+                + "Host: 127.0.0.1\r\n"
+                + "X-Upload-Token: " + authToken + "\r\n"
+                + "Content-Type: multipart/form-data; boundary=test\r\n"
+                + "Content-Length: 0\r\n"
+                + "Connection: close\r\n\r\n";
+            (status, _) = SendLanRawRequest(authPort, lockedValidUpload);
+            if (status != 429)
+            {
+                GD.PrintErr($"LAN_UPLOAD_TEST_FAILED: valid token while locked must return 429, got {status}");
+                return false;
+            }
+
+            server.StopServer();
+            Godot.Collections.Dictionary restarted = server.StartServer();
+            if (!restarted["ok"].AsBool())
+            {
+                GD.PrintErr("LAN_UPLOAD_TEST_FAILED: restart after auth lockout failed");
+                return false;
+            }
         }
         finally
         {
@@ -2470,5 +2672,46 @@ public partial class SaveImportTest : Node
 
         GD.Print("LAN_UPLOAD_SERVER_TESTS_OK");
         return true;
+    }
+
+    private static (int Status, string Body) SendLanRawRequest(int port, string requestText)
+    {
+        using var client = new TcpClient();
+        client.Connect(IPAddress.Loopback, port);
+        client.ReceiveTimeout = 5000;
+        using NetworkStream stream = client.GetStream();
+        byte[] requestBytes = Encoding.ASCII.GetBytes(requestText);
+        stream.Write(requestBytes, 0, requestBytes.Length);
+        stream.Flush();
+
+        using var response = new MemoryStream();
+        byte[] buffer = new byte[8192];
+        while (response.Length < 1024 * 1024)
+        {
+            int read;
+            try
+            {
+                read = stream.Read(buffer, 0, buffer.Length);
+            }
+            catch (IOException)
+            {
+                break;
+            }
+            if (read <= 0)
+            {
+                break;
+            }
+            response.Write(buffer, 0, read);
+        }
+
+        string text = Encoding.UTF8.GetString(response.ToArray());
+        int status = 0;
+        if (text.StartsWith("HTTP/1.1 ", StringComparison.Ordinal) && text.Length >= 12)
+        {
+            int.TryParse(text.Substring(9, 3), out status);
+        }
+        int bodyOffset = text.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+        string body = bodyOffset >= 0 ? text[(bodyOffset + 4)..] : "";
+        return (status, body);
     }
 }

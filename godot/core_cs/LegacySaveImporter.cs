@@ -15,6 +15,10 @@ public sealed class LegacySaveImporter
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private static readonly Encoding ShiftJisEncoding = InitShiftJis();
 
+    /// <summary>Convert retail .sav play-time seconds to the canonical 60 fps frame counter.</summary>
+    public static uint PlayFramesFromSeconds(uint seconds) =>
+        (uint)Math.Min((ulong)seconds * 60UL, uint.MaxValue);
+
     private static Encoding InitShiftJis()
     {
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
@@ -351,7 +355,7 @@ public sealed class LegacySaveImporter
         uint[] vars3_21 = new uint[19];
         for (int i = 0; i < 19; i++) vars3_21[i] = r.ReadU32();
         uint playTimeSeconds = vars3_21[0];
-        uint playTimeFrames = (uint)Math.Min((ulong)playTimeSeconds * 60UL, uint.MaxValue);
+        uint playTimeFrames = PlayFramesFromSeconds(playTimeSeconds);
         var sysVars = new int[13];
         for (int i = 0; i < 13; i++) sysVars[i] = unchecked((int)vars3_21[6 + i]);
         int sys3 = sysVars[WolfIds.SysChoiceAnchorX];

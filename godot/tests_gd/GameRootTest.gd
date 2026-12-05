@@ -186,7 +186,7 @@ func _ready() -> void:
 			failures.append("a non-cancellable choice must ignore cancel")
 		root.session.CancelChoice()
 		root._on_choices(["A", "B"])
-		# R5-P1-01: 126 state 2 must also stop the wheel from moving the choice cursor.
+		# 126 state 2 must also stop the wheel from moving the choice cursor.
 		root.vm.ApplyInputPermission(0x210)
 		var wheel_before: int = root.choice.selected
 		root._on_wheel(-1)

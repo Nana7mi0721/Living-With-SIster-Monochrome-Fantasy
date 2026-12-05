@@ -949,7 +949,7 @@ public partial class SaveLoadTest : Node
         ngHarness.Session.AdvanceFrame();
         Check(ngHarness.Vm.Vm.Vars.Get(503) == 0 && ngHarness.Vm.Vm.Vars.Get(626) == 0,
             $"StartNewGameNow must skip System.json disk sync when ScriptedInput is true (got 503={ngHarness.Vm.Vm.Vars.Get(503)} 626={ngHarness.Vm.Vm.Vars.Get(626)})");
-        ngHarness.Session.ScriptedInput = false;
+        ngHarness.Session.SetLiveInputMode(scripted: false);
         ngHarness.Session.QueueTeleport(0, 3, 0, 0, 0);
         ngHarness.Session.AdvanceFrame();
         Check(ngHarness.Vm.Vm.Vars.Get(503) == 9 && ngHarness.Vm.Vm.Vars.Get(626) == 14,
@@ -1554,7 +1554,7 @@ public partial class SaveLoadTest : Node
         vm.Vm.Rng.RestoreState(12345u, 77777u, 55555u, 42UL);
         Check(session.SaveGameTo(rngSlotPath), "save_rng_policy slot write must succeed");
 
-        session.ScriptedInput = false;
+        session.SetLiveInputMode(scripted: false);
         session.ReseedRngOnLoad = false;
         vm.Vm.Rng.RestoreState(99999u, 88888u, 66666u, 9UL);
         Check(session.LoadGameFrom(rngSlotPath), "deterministic reload with ReseedRngOnLoad=false must succeed");

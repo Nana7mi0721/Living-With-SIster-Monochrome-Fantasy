@@ -341,14 +341,12 @@ def repo_scan(repo_root: Path) -> list[str]:
             candidates.append(rel)
     include_prefixes = (
         "AGENTS.md",
-        "Cargo.toml",
         "CHANGELOG.md",
         "CONTRIBUTING.md",
         "DISCLAIMER.md",
         "README",
         ".github/",
         "converter/",
-        "crates/",
         "docs/ARCHITECTURE.md",
         "docs/engine/",
         "docs/godot/",

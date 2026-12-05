@@ -77,7 +77,7 @@ func _ready() -> void:
 		if str(_stage._cmds[88].get("file", "")) != "SystemFile/WindowBase.png":
 			failures.append("a move with no file must keep the slot's source")
 
-	# R9-P1-02: a snapshot carries kind, and a restore must replay it instead of guessing.
+	# A snapshot carries kind; restore must replay it instead of guessing.
 	var special = _stage.draw_picture(91, 0, "SystemFile/WindowBase.png", "",
 		[0, 0, 0, 0, 255, 120, 120, 100], 0, 3)
 	if special == null:
@@ -85,7 +85,7 @@ func _ready() -> void:
 	var snapshots: Array = _stage.picture_snapshots()
 	var special_base: Vector2 = _stage._base_sizes[91]
 
-	# R9-P2-01: track-mode must mirror draw-mode for an empty move and preserve identity.
+	# Track mode must mirror draw mode for an empty move and preserve identity.
 	var cmd_count := _stage._cmds.size()
 	_stage.track_picture(92, 1, "", "", [0, 0, 0, 0, 255, 100, 100, 100], 0, -1)
 	if _stage._cmds.has(92) or _stage._base_sizes.has(92):

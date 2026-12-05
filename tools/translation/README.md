@@ -29,17 +29,9 @@ gen_override.py 产出 work/translation/final/wolf_override.tsv（event<TAB>pc<T
 
 ## 运行时用法
 
-    # 只做 A/B 文本检查，不开窗口
-    WOLF_TEXT_OVERLAY=work/translation/final/wolf_override.tsv \
-      target/debug/wolf-cli.exe run --root work/all --event 313 --trace
-
-    # 截图（flag 会设好环境变量，capture/play/run 都生效）
-    target/debug/wolf-cli.exe capture --root work/all --event 418 --frames 40 --hold-message \
-      --text-overlay work/translation/final/wolf_override.tsv --out shot.png
-
-Rust 侧入口是 wolf_game::translation::TextOverlay：Game::new 在编译程序集之前
-按 (event id, slot pc) 替换 101 Message 的字符串，其余指令、变量引用与转义码
-原样保留。未设置 WOLF_TEXT_OVERLAY 时行为与原始数据逐字节一致。
+运行时覆盖表由 C# 侧的 `TextOverlay` 读取，按 `(event id, slot pc)` 替换 101 Message 的字符串，
+其余指令、变量引用与转义码原样保留。历史 Rust 入口位于 `rust-oracle` 分支，仅作参考，
+主分支不再维护或同步 Rust 代码。
 
 ## 转义映射规则（MV -> WOLF）
 
@@ -51,7 +43,7 @@ gen_override.py 先剥掉 MV 的 \N<名> / \N[名] 说话人标签，再把 MV �
 - \{ / \} -> 官方行的字号转义（如 \f[32]）；\_ -> 半角空格，\_C[n] -> \C[n]。
 - \. / \^ / \! 原样保留（WOLF 支持）。
 - 官方行首的样式前缀（\E 描边、\f[n] 字号）整体补回到译文前。已知转义码表来自
-  crates/wolf-format/src/messagetext.rs 的 tokeniser；扫描时按最长已知码匹配，否则
+  `rust-oracle` 分支中 wolf-format 的 tokeniser；扫描时按最长已知码匹配，否则
   \E 会把后面的 ASCII 正文吞成未知码。
 
 无法安全映射的行回落官方。含 <L>/<C>/<R> 对齐标签的 20 行也回落官方：这些槽位通常

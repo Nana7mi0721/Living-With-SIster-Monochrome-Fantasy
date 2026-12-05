@@ -93,7 +93,7 @@ public sealed partial class EventVm
     /// <summary>True while an instance of the specified event id is live.</summary>
     public bool HasEvent(int eventId)
     {
-        if (eventId == 131 && _saveUi131Count > 0) return true;
+        if (eventId == GameSpecificPatches.SaveUiCommonEventId && _saveUi131Count > 0) return true;
         for (int i = 0; i < Instances.Count; i++)
         {
             if (Instances[i].EventId == eventId) return true;
@@ -104,7 +104,7 @@ public sealed partial class EventVm
     /// <summary>True while a common-event instance of the specified event id is live.</summary>
     public bool HasCommonEvent(int eventId)
     {
-        if (eventId == 131) return _saveUi131Count > 0;
+        if (eventId == GameSpecificPatches.SaveUiCommonEventId) return _saveUi131Count > 0;
         for (int i = 0; i < Instances.Count; i++)
         {
             var inst = Instances[i];
@@ -171,7 +171,7 @@ public sealed partial class EventVm
     public void RestoreInstance(Instance inst)
     {
         Instances.Add(inst);
-        if (inst.IsCommonEvent && inst.EventId == 131) _saveUi131Count++;
+        if (inst.IsCommonEvent && inst.EventId == GameSpecificPatches.SaveUiCommonEventId) _saveUi131Count++;
         if (inst.Id >= _nextInstanceId) _nextInstanceId = inst.Id + 1;
     }
 
@@ -202,7 +202,7 @@ public sealed partial class EventVm
             inst.Self.CopyFrom(bank);
         }
         Instances.Add(inst);
-        if (inst.IsCommonEvent && program.Id == 131) _saveUi131Count++;
+        if (inst.IsCommonEvent && program.Id == GameSpecificPatches.SaveUiCommonEventId) _saveUi131Count++;
         return inst;
     }
 
@@ -604,7 +604,10 @@ public sealed partial class EventVm
             {
                 _enteredInstanceIds.Remove(other.Id);
                 _autoKeysDelivered.Remove(other.Id);
-                if (other.IsCommonEvent && other.EventId == 131 && _saveUi131Count > 0) _saveUi131Count--;
+                if (other.IsCommonEvent
+                    && other.EventId == GameSpecificPatches.SaveUiCommonEventId
+                    && _saveUi131Count > 0)
+                    _saveUi131Count--;
                 Instances.RemoveAt(i);
             }
         }
@@ -747,7 +750,10 @@ public sealed partial class EventVm
                     woken++;
                 }
 
-                if (inst.IsCommonEvent && inst.EventId == 131 && _saveUi131Count > 0) _saveUi131Count--;
+                if (inst.IsCommonEvent
+                    && inst.EventId == GameSpecificPatches.SaveUiCommonEventId
+                    && _saveUi131Count > 0)
+                    _saveUi131Count--;
                 Instances.RemoveAt(i);
             }
         }

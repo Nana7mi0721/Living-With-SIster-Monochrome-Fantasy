@@ -136,6 +136,18 @@ job_35_m4_route() {
     "$IMO/reports/csharp_m4_route_trace.json" \
     --report "$IMO/reports/m4_route_diff.json"
   echo "[35/38] full M4 route trace diff OK ($((SECONDS - t0))s)"
+
+  # Same long route with live player semantics (BlockOnKeyWait/RelativeCommonCalls/
+  # ResumeOnChildReturn/parallel stepping/LoopVisualPainters all enabled) instead of
+  # the historical Rust Oracle compatibility switches.
+  local live_t0=$SECONDS
+  LWsmf_M4_LIVE_SEMANTICS=1 "$PYTHON" "$IMO/tools/run_godot_test.py" \
+    --godot "$GODOT" --project "$IMO/godot" \
+    --timeout 90 --quit-after 300 --quiet-pass \
+    --marker M4_LIVE_SEMANTICS_TEST_OK \
+    --log "$IMO/reports/m4_live_semantics_test.log" \
+    res://tests/M4FullRouteTraceTest.tscn
+  echo "[35b/38] live-semantics M4 route OK ($((SECONDS - live_t0))s)"
 }
 
 job_27_main_route() {

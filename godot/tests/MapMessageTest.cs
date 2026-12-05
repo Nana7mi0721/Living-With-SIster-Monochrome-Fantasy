@@ -65,7 +65,7 @@ public partial class MapMessageTest : Node
         }
 
         // Stop auto-dismissing so the first map-authored message stays on screen.
-        session.ScriptedInput = false;
+        session.SetLiveInputMode(scripted: false);
 
         // SampleMapA event 4 page 4 gate: 2000063=1, 2000062=0, 2000464=0, 2000060=0.
         vm.SetVar(63, 1);

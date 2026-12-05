@@ -28,6 +28,9 @@ public sealed class SessionHarness
         Session = new GameSession(Vm, View, dataPath, savePath)
         {
             ScriptedInput = true,
+            DeterministicRng = true,
+            AutoBattleCommands = true,
+            LegacyOracleCompatMode = true,
             AutoPickChoice = true
         };
         Vm.MessageRequested += (text, face) => Session.ShowMessage(text, face);

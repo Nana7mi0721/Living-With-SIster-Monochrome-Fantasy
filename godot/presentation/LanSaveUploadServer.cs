@@ -37,7 +37,8 @@ public sealed class LanUploadResponseDto
 
 /// <summary>
 /// On-demand LAN HTTP upload server backed by TcpListener with one-time 6-digit token auth,
-/// streaming multipart/form-data ingestion into ImportStagingQueue, and 5-minute idle auto-stop.
+/// per-IP/global 403 circuit breaker, streaming multipart/form-data ingestion into
+/// ImportStagingQueue, and 5-minute idle auto-stop.
 /// </summary>
 [GlobalClass]
 public partial class LanSaveUploadServer : RefCounted
@@ -48,7 +49,8 @@ public partial class LanSaveUploadServer : RefCounted
     private const int MaxFormFieldBytes = 64 * 1024;
     private const int MaxConcurrentClients = 8;
     private const int MaxBoundaryBytes = 128;
-    private const long MaxHttpRequestBytes = 512L * 1024L * 1024L + 4L * 1024L * 1024L;
+    private const long MaxHttpRequestBytes = 128L * 1024L * 1024L + 4L * 1024L * 1024L;
+    private const int AuthFailureDelayMs = 500;
     private const int SocketIoTimeoutMs = 15_000;
     private const int ScanPortStart = 18080;
     private const int ScanPortEnd = 18120;
@@ -82,6 +84,7 @@ public partial class LanSaveUploadServer : RefCounted
     private readonly ConcurrentDictionary<int, TcpClient> _activeClients = new();
     private readonly SemaphoreSlim _clientSlots = new(MaxConcurrentClients, MaxConcurrentClients);
     private readonly List<(string Ip, string Source)> _externalLanCandidates = new();
+    private readonly AuthFailureTracker _authFailures = new();
 
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
@@ -159,6 +162,7 @@ public partial class LanSaveUploadServer : RefCounted
             while (_completedBatches.TryDequeue(out _)) { }
             _uploadedCount = 0;
             _timedOut = false;
+            _authFailures.Clear();
 
             TcpListener? listener = null;
             try
@@ -406,6 +410,7 @@ public partial class LanSaveUploadServer : RefCounted
         _watchdogTask = null;
         _port = 0;
         _token = "";
+        _authFailures.Clear();
 
         if (cts != null)
         {
@@ -519,8 +524,18 @@ public partial class LanSaveUploadServer : RefCounted
             client.NoDelay = true;
             client.ReceiveTimeout = SocketIoTimeoutMs;
             client.SendTimeout = SocketIoTimeoutMs;
+            string remoteIp = "unknown";
+            try
+            {
+                remoteIp = client.Client.RemoteEndPoint is IPEndPoint endpoint
+                    ? endpoint.Address.ToString()
+                    : "unknown";
+            }
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+            {
+            }
             using NetworkStream stream = client.GetStream();
-            bool sentResponse = await HandleHttpRequestAsync(stream, ct).ConfigureAwait(false);
+            bool sentResponse = await HandleHttpRequestAsync(stream, remoteIp, ct).ConfigureAwait(false);
             if (sentResponse && !ct.IsCancellationRequested)
             {
                 await LingeringCloseDrainAsync(client, stream, ct).ConfigureAwait(false);
@@ -574,7 +589,7 @@ public partial class LanSaveUploadServer : RefCounted
         }
     }
 
-    private async Task<bool> HandleHttpRequestAsync(NetworkStream stream, CancellationToken ct)
+    private async Task<bool> HandleHttpRequestAsync(NetworkStream stream, string remoteIp, CancellationToken ct)
     {
         byte[] headerBuf = new byte[MaxHeaderBytes];
         (int filled, int headerEnd) = await ReadHttpHeadersAsync(stream, headerBuf, ct).ConfigureAwait(false);
@@ -599,9 +614,11 @@ public partial class LanSaveUploadServer : RefCounted
             return true;
         }
 
-        string providedToken = !string.IsNullOrEmpty(queryToken)
-            ? queryToken
-            : (headers.TryGetValue("X-Upload-Token", out string? hdrToken) ? hdrToken : "");
+        bool isUploadPath = string.Equals(path, "/upload", StringComparison.Ordinal);
+        string headerToken = headers.TryGetValue("X-Upload-Token", out string? hdrToken) ? hdrToken : "";
+        string providedToken = isUploadPath
+            ? headerToken
+            : (!string.IsNullOrEmpty(queryToken) ? queryToken : headerToken);
 
         string activeToken;
         lock (_lifecycleLock)
@@ -609,9 +626,26 @@ public partial class LanSaveUploadServer : RefCounted
             activeToken = _token;
         }
 
+        if (_authFailures.IsLocked(remoteIp))
+        {
+            await WriteRateLimitResponseAsync(stream, isUploadPath, _authFailures.RemainingLockoutMs(remoteIp), ct).ConfigureAwait(false);
+            return true;
+        }
+
         if (!IsTokenValid(activeToken, providedToken))
         {
-            if (string.Equals(path, "/upload", StringComparison.Ordinal))
+            AuthFailureResult failure = _authFailures.RegisterFailure(remoteIp);
+            if (failure.Locked)
+            {
+                await WriteRateLimitResponseAsync(stream, isUploadPath, failure.RetryAfterMs, ct).ConfigureAwait(false);
+                return true;
+            }
+            if (!IsLoopbackAddress(remoteIp))
+            {
+                try { await Task.Delay(AuthFailureDelayMs, ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return false; }
+            }
+            if (isUploadPath)
             {
                 await WriteJsonResponseAsync(stream, 403, "Forbidden", new LanUploadResponseDto
                 {
@@ -626,6 +660,7 @@ public partial class LanSaveUploadServer : RefCounted
             return true;
         }
 
+        _authFailures.Reset(remoteIp);
         TouchActivity();
 
         if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase) && string.Equals(path, "/", StringComparison.Ordinal))
@@ -903,6 +938,19 @@ public partial class LanSaveUploadServer : RefCounted
         byte[] expectedHash = SHA256.HashData(Encoding.UTF8.GetBytes(expected));
         byte[] providedHash = SHA256.HashData(Encoding.UTF8.GetBytes(provided));
         return CryptographicOperations.FixedTimeEquals(expectedHash, providedHash);
+    }
+
+    private static bool IsLoopbackAddress(string remoteIp)
+    {
+        if (!IPAddress.TryParse(remoteIp, out IPAddress? address))
+        {
+            return false;
+        }
+        if (address.IsIPv4MappedToIPv6)
+        {
+            address = address.MapToIPv4();
+        }
+        return IPAddress.IsLoopback(address);
     }
 
     private static int FindHeaderTerminator(ReadOnlySpan<byte> span)
@@ -1506,6 +1554,27 @@ public partial class LanSaveUploadServer : RefCounted
         await WriteRawResponseAsync(stream, statusCode, reason, "application/json; charset=utf-8", body, ct).ConfigureAwait(false);
     }
 
+    private static async Task WriteRateLimitResponseAsync(NetworkStream stream, bool json, long retryAfterMs, CancellationToken ct)
+    {
+        long retryAfterSeconds = Math.Max(1, (Math.Max(0, retryAfterMs) + 999) / 1000);
+        string extraHeaders = $"Retry-After: {retryAfterSeconds}\r\n";
+        if (json)
+        {
+            var dto = new LanUploadResponseDto
+            {
+                Ok = false,
+                Error = "鉴权失败次数过多，请稍后重新扫码",
+            };
+            string serialized = JsonSerializer.Serialize(dto, LwsmfJsonContext.Default.LanUploadResponseDto);
+            byte[] body = AtomicFileIo.Utf8NoBom.GetBytes(serialized);
+            await WriteRawResponseAsync(stream, 429, "Too Many Requests", "application/json; charset=utf-8", body, ct, extraHeaders).ConfigureAwait(false);
+            return;
+        }
+
+        byte[] textBody = AtomicFileIo.Utf8NoBom.GetBytes("429 Too Many Requests: 鉴权失败次数过多，请稍后重新扫码");
+        await WriteRawResponseAsync(stream, 429, "Too Many Requests", "text/plain; charset=utf-8", textBody, ct, extraHeaders).ConfigureAwait(false);
+    }
+
     internal static string BuildBinaryDownloadHeaders(string fileName, long contentLength)
     {
         string raw = fileName ?? "";
@@ -1538,6 +1607,7 @@ public partial class LanSaveUploadServer : RefCounted
             $"Content-Length: {Math.Max(0, contentLength)}\r\n" +
             "Cache-Control: no-store\r\n" +
             "X-Content-Type-Options: nosniff\r\n" +
+            "Referrer-Policy: no-referrer\r\n" +
             "Connection: close\r\n\r\n";
     }
 
@@ -1563,7 +1633,8 @@ public partial class LanSaveUploadServer : RefCounted
         string reason,
         string contentType,
         byte[] body,
-        CancellationToken ct)
+        CancellationToken ct,
+        string extraHeaders = "")
     {
         string header =
             $"HTTP/1.1 {statusCode} {reason}\r\n" +
@@ -1571,6 +1642,8 @@ public partial class LanSaveUploadServer : RefCounted
             $"Content-Length: {body.Length}\r\n" +
             "Cache-Control: no-store\r\n" +
             "X-Content-Type-Options: nosniff\r\n" +
+            "Referrer-Policy: no-referrer\r\n" +
+            extraHeaders +
             "Connection: close\r\n\r\n";
         byte[] headerBytes = Encoding.ASCII.GetBytes(header);
         await stream.WriteAsync(headerBytes, ct).ConfigureAwait(false);
@@ -1650,7 +1723,7 @@ public partial class LanSaveUploadServer : RefCounted
 </div>
 <div class="card">
   <h1>局域网存档上传</h1>
-  <p class="hint">支持拖拽或选择 .sav / .rpgsave / .json / .zip 存档（单档上限 32 MiB，ZIP 上限 256 MiB，最多 20 个文件）。请保持游戏停留在扫码页面。</p>
+  <p class="hint">支持拖拽或选择 .sav / .rpgsave / .json / .zip 存档（单档上限 32 MiB，ZIP 上限 128 MiB，最多 20 个文件）。请保持游戏停留在扫码页面。</p>
   <div id="dropzone" class="dropzone">
     <p>点击选择存档文件，或拖拽文件到此区域</p>
     <div class="sub">Token 已绑定 · 上传过程仅在本地局域网传输</div>
@@ -1690,7 +1763,7 @@ public partial class LanSaveUploadServer : RefCounted
 
   function renderFiles(files) {
     var MAX_REGULAR_BYTES = 32 * 1024 * 1024;
-    var MAX_ZIP_BYTES = 256 * 1024 * 1024;
+    var MAX_ZIP_BYTES = 128 * 1024 * 1024;
     renderToken += 1;
     var myToken = renderToken;
     selectedFiles = [];
@@ -1709,7 +1782,7 @@ public partial class LanSaveUploadServer : RefCounted
       if (f.size <= 0 && !hardError) {
         hardError = f.name + " 为空文件（0 字节），无法导入。";
       } else if (f.size > MAX_ZIP_BYTES && !hardError) {
-        hardError = f.name + " 超出单文件上限（256 MiB），请检查后再上传。";
+        hardError = f.name + " 超出单文件上限（128 MiB），请检查后再上传。";
       } else if (f.size > MAX_REGULAR_BYTES && f.size <= MAX_ZIP_BYTES) {
         midSizeFiles.push(f);
       }
@@ -1759,7 +1832,7 @@ public partial class LanSaveUploadServer : RefCounted
         }
       }
       uploadBtn.disabled = false;
-      setStatus("检测到 ZIP 魔数，适用 256 MiB 上限，点击下方按钮开始上传。", "ok");
+      setStatus("检测到 ZIP 魔数，适用 128 MiB 上限，点击下方按钮开始上传。", "ok");
     }).catch(function() {
       if (myToken !== renderToken) return;
       uploadBtn.disabled = false;
@@ -1791,7 +1864,8 @@ public partial class LanSaveUploadServer : RefCounted
     setStatus("正在上传，请勿离开游戏画面...", "");
 
     var xhr = new XMLHttpRequest();
-    xhr.open("POST", "/upload?token=" + encodeURIComponent(token), true);
+    xhr.open("POST", "/upload", true);
+    xhr.setRequestHeader("X-Upload-Token", token);
     xhr.upload.onprogress = function(e) {
       if (e.lengthComputable && e.total > 0) {
         var pct = Math.min(100, Math.round((e.loaded / e.total) * 100));

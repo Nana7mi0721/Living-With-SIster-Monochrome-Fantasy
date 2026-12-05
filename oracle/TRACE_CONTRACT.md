@@ -2,7 +2,7 @@
 
 > 状态：**现行 / 冻结**
 > 对应计划：`docs/godot/PLAN.md` §3.2 任务 6 与 §3.3 退出标准
-> 作用：定义 Rust Oracle 与 Godot C# EventVM 对拍的唯一 trace 交换格式。
+> 作用：定义历史 Rust Oracle（`rust-oracle` 分支，只读归档）与 Godot C# EventVM 对拍的唯一 trace 交换格式。
 
 ---
 

@@ -19,6 +19,10 @@ public static class LegacySaveExporter
     public const string DefaultSteamTitle = "妹相随～黑白世界的缤纷冒险～";
     public const string DefaultDlsiteTitle = "妹！せいかつ　～ファンタジー～";
 
+    /// <summary>Convert the canonical 60 fps frame counter back to retail .sav play-time seconds.</summary>
+    public static uint PlaySecondsFromFrames(ulong frames) =>
+        (uint)Math.Min(frames / 60UL, uint.MaxValue);
+
     private const int HeaderLen = 0x14;
     private const byte StartByte = 0x19;
     private const byte EndByte = 0x19;
@@ -223,9 +227,7 @@ public static class LegacySaveExporter
         bw.Write((byte)0);
 
         uint[] vars3_21 = new uint[19];
-        vars3_21[0] = state.PlayFrames > 0
-            ? (uint)Math.Min(state.PlayFrames / 60L, uint.MaxValue)
-            : 0u;
+        vars3_21[0] = state.PlayFrames > 0 ? PlaySecondsFromFrames((ulong)state.PlayFrames) : 0u;
         if (state.SysVars != null)
         {
             int sysCopy = Math.Min(state.SysVars.Count, 13);

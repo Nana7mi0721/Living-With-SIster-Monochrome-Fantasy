@@ -243,17 +243,27 @@ public sealed class GameSession
     public uint MovementDeny => _vm.MovementDeny;
     public uint BasicAllDeny => _vm.BasicAllDeny;
     private bool _scriptedInput;
+    /// <summary>Input-driver flag: auto-dismiss messages and auto-pick choices. It never changes VM semantics.</summary>
     public bool ScriptedInput
     {
         get => _scriptedInput;
-        set
-        {
-            _scriptedInput = value;
-            _vm.Vm.BlockOnKeyWait = !value;
-            _vm.Vm.RelativeCommonCalls = !value;
-            _vm.Vm.ResumeOnChildReturn = !value;
-        }
+        set => _scriptedInput = value;
     }
+
+    /// <summary>Switch the scripted input driver while keeping live WOLF VM semantics.</summary>
+    public void SetLiveInputMode(bool scripted)
+    {
+        ScriptedInput = scripted;
+        LegacyOracleCompatMode = false;
+        DeterministicRng = false;
+        AutoBattleCommands = false;
+    }
+    /// <summary>When true, a loaded save keeps its stored RNG state instead of reseeding from the clock.</summary>
+    public bool DeterministicRng { get; set; }
+    /// <summary>When true, BattleWiring may synthesize battle commands for scripted runs.</summary>
+    public bool AutoBattleCommands { get; set; }
+    /// <summary>Opt-in compatibility mode for historical Rust Oracle traces; disables live WOLF VM semantics.</summary>
+    public bool LegacyOracleCompatMode { get; set; }
     /// <summary>When true in live windowed play, loading a save reseeds event RNG from the clock.</summary>
     public bool ReseedRngOnLoad { get; set; }
     public bool AutoPickChoice { get; set; } = true;
@@ -357,25 +367,27 @@ public sealed class GameSession
         _vm.ActionKeyRequested = _actionPressed && !_messageOpen && !_hasChoices
             && (BasicAllDeny & KeyCodes.Ok) == 0;
         _actionPressed = false;
-        _vm.Vm.BlockOnKeyWait = !ScriptedInput;
-        _vm.Vm.RelativeCommonCalls = !ScriptedInput;
-        _vm.Vm.ResumeOnChildReturn = !ScriptedInput;
-        _vm.Vm.CanStepParallelInstance = (!ScriptedInput && _vm.Map != null)
+        _vm.Vm.BlockOnKeyWait = !LegacyOracleCompatMode;
+        _vm.Vm.RelativeCommonCalls = !LegacyOracleCompatMode;
+        _vm.Vm.ResumeOnChildReturn = !LegacyOracleCompatMode;
+        _vm.Vm.CanStepParallelInstance = (!LegacyOracleCompatMode && _vm.Map != null)
             ? _canStepParallelCallback
             : null;
         // Rust Game::frame syncs conditional common events before the VM step, so a
         // newly-triggered event starts executing in this same frame.
         var autoEvents = EnsureAutoEvents();
-        autoEvents.LoopVisualPainters = !ScriptedInput;
+        autoEvents.LoopVisualPainters = !LegacyOracleCompatMode;
         autoEvents.Sync(_vm.Vm);
-        _battleWiring.Tick(_vm.Vm, _databaseCallback, allowAutoCommands: ScriptedInput);
+        _battleWiring.Tick(_vm.Vm, _databaseCallback, allowAutoCommands: AutoBattleCommands);
         bool battleBeforeStep = _vm.Vm.Vars.Get(WolfIds.VarBattleActive) != 0;
         _vm.StepFrame();
-        if (!ScriptedInput && battleBeforeStep && _vm.Vm.Vars.Get(WolfIds.VarBattleActive) == 0)
+        if (!LegacyOracleCompatMode && battleBeforeStep && _vm.Vm.Vars.Get(WolfIds.VarBattleActive) == 0)
         {
             BattleWiring.StopBattleInstances(_vm.Vm);
-            ErasePictureSpan(2799, 4010);
-            ErasePictureSpan(5000, 5020);
+            foreach ((int first, int last) in GameSpecificPatches.BattleExitPictureSpans)
+            {
+                ErasePictureSpan(first, last);
+            }
         }
         if (!_vm.Vm.ReturnToTitleRequested && !_vm.Vm.EndGameRequested)
         {
@@ -784,7 +796,7 @@ public sealed class GameSession
         return dst;
     }
 
-    private static bool IsSaveUiEvent(int eventId) => eventId is 14 or 94 or 131;
+    private static bool IsSaveUiEvent(int eventId) => GameSpecificPatches.IsSaveUiCommonEvent(eventId);
 
     private static bool IsSaveUiEvent(Instance inst) => inst.IsCommonEvent && IsSaveUiEvent(inst.EventId);
 
@@ -1014,12 +1026,12 @@ public sealed class GameSession
         SaveMigrator.ApplyRetailPostLoadTriggerIfNeeded(state, audit);
         SaveMigrator.InspectSuspiciousLocks(state.Vars, audit);
         _vm.Vm.Vars.Restore(state.Vars, state.StrVars, state.SysVars, state.SysStrVars);
-        if (!isRollback && ReseedRngOnLoad && !ScriptedInput)
+        if (!isRollback && ReseedRngOnLoad && !DeterministicRng)
         {
             _vm.Vm.Rng.SetRawState(state.RngState);
             _vm.Vm.Rng.ReseedEventFromClock();
         }
-        else if (!isRollback && !ScriptedInput && state.RngEventState == 0 && state.RngEventSeed == 0)
+        else if (!isRollback && !DeterministicRng && state.RngEventState == 0 && state.RngEventSeed == 0)
         {
             // Keep the live event RNG cursor for zero-RNG imports so ReseedRngOnLoad=false does not lock to seed 1.
             _vm.Vm.Rng.SetRawState(state.RngState);
@@ -1200,7 +1212,7 @@ public sealed class GameSession
         List<int> sysVars = RetailSaveTransfer.BuildRetailSysVarsList(data);
         _vm.Vm.Vars.Restore(numbers, data.StringVars, sysVars, null);
         _vm.Vm.Rng.RestoreState(WolfRng.DefaultSeed, WolfRng.EventSeedDefault, WolfRng.EventSeedDefault, 0UL);
-        if (ReseedRngOnLoad && !ScriptedInput)
+        if (ReseedRngOnLoad && !DeterministicRng)
         {
             _vm.Vm.Rng.ReseedEventFromClock();
         }
@@ -1271,22 +1283,27 @@ public sealed class GameSession
     // which unconditionally calls CE325 a second time after Wait(15) and flashes pic 120.
     private bool ShouldSkipRedundantBedroomRefresh(Instance caller, int targetEventId)
     {
-        if (ScriptedInput || _map?.Id != 1005)
+        if (LegacyOracleCompatMode || _map?.Id != GameSpecificPatches.BedroomMapId)
             return false;
-        if (caller.Program.SelfBase != Program.CommonSelfBase && caller.EventId == 4)
+        if (caller.Program.SelfBase != Program.CommonSelfBase
+            && caller.EventId == GameSpecificPatches.BedroomEventId)
         {
-            if (targetEventId == 245 && caller.Pc == 335)
+            if (targetEventId == GameSpecificPatches.BedroomMenuExitEventId
+                && caller.Pc == GameSpecificPatches.BedroomMenuCallerPc)
             {
                 _ev4HasBedroomRefresh = false;
                 return false;
             }
-            if (targetEventId == 325 && caller.Pc == 340 && _ev4HasBedroomRefresh)
+            if (targetEventId == GameSpecificPatches.BedroomRefreshEventId
+                && caller.Pc == GameSpecificPatches.BedroomRefreshCallerPc
+                && _ev4HasBedroomRefresh)
             {
                 _ev4HasBedroomRefresh = false;
                 return true;
             }
         }
-        else if (_ev4HasBedroomRefresh && targetEventId is not (325 or 232 or 218))
+        else if (_ev4HasBedroomRefresh
+            && targetEventId is not (GameSpecificPatches.BedroomRefreshEventId or 232 or 218))
         {
             _ev4HasBedroomRefresh = false;
         }
@@ -1295,14 +1312,17 @@ public sealed class GameSession
 
     private void OnVmInstanceFinished(Instance inst)
     {
-        if (ScriptedInput || _map?.Id != 1005)
+        if (LegacyOracleCompatMode || _map?.Id != GameSpecificPatches.BedroomMapId)
             return;
-        if (inst.Program.SelfBase != Program.CommonSelfBase || inst.EventId != 325)
+        if (inst.Program.SelfBase != Program.CommonSelfBase
+            || inst.EventId != GameSpecificPatches.BedroomRefreshEventId)
             return;
         foreach (Instance other in _vm.Vm.Instances)
         {
-            if (other.EventId == 4 && other.Program.SelfBase != Program.CommonSelfBase
-                && other.Pc == 336 && other.Wait.Kind == WaitStateKind.Child)
+            if (other.EventId == GameSpecificPatches.BedroomEventId
+                && other.Program.SelfBase != Program.CommonSelfBase
+                && other.Pc == GameSpecificPatches.BedroomRefreshFinishedCallerPc
+                && other.Wait.Kind == WaitStateKind.Child)
             {
                 _ev4HasBedroomRefresh = true;
                 return;

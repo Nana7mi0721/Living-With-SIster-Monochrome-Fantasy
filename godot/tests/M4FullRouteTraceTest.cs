@@ -41,6 +41,7 @@ public partial class M4FullRouteTraceTest : Node
     private bool _mouseDown;
     private bool _actionQueued;
     private string _programsPath = "";
+    private bool _liveSemantics;
 
     private sealed class M4TraceStep
     {
@@ -58,7 +59,12 @@ public partial class M4FullRouteTraceTest : Node
         string rootDir = ProjectSettings.GlobalizePath("res://").TrimEnd('/', '\\');
         string repo = Path.GetFullPath(Path.Combine(rootDir, ".."));
         _programsPath = Path.Combine(repo, "game_data", "programs.json");
-        string outPath = Path.Combine(repo, "reports", "csharp_m4_route_trace.json");
+        _liveSemantics = string.Equals(
+            OS.GetEnvironment("LWsmf_M4_LIVE_SEMANTICS"), "1", StringComparison.Ordinal);
+        string outPath = Path.Combine(
+            repo,
+            "reports",
+            _liveSemantics ? "csharp_m4_route_trace_live.json" : "csharp_m4_route_trace.json");
         string? dir = Path.GetDirectoryName(outPath);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
@@ -85,6 +91,9 @@ public partial class M4FullRouteTraceTest : Node
         string systemSavePath = Path.Combine(saveDir, "system.json");
 
         _session.ScriptedInput = true;
+        _session.DeterministicRng = true;
+        _session.AutoBattleCommands = true;
+        _session.LegacyOracleCompatMode = !_liveSemantics;
         _session.AutoPickChoice = true;
         _bridge.MessageRequested += (text, face) => _session.ShowMessage(text, face);
         _bridge.MessageClosed += () => _session.NotifyMessageClosed();
@@ -181,8 +190,9 @@ public partial class M4FullRouteTraceTest : Node
             return;
         }
 
-        GD.Print($"M4_FULL_ROUTE_TRACE_TEST_OK steps={stepsCount} day=5 hour=8 minute={Var(5)} "
-            + $"save_load=ok map={_session.MapData?.Id ?? -1}");
+        string marker = _liveSemantics ? "M4_LIVE_SEMANTICS_TEST_OK" : "M4_FULL_ROUTE_TRACE_TEST_OK";
+        GD.Print($"{marker} steps={stepsCount} day=5 hour=8 minute={Var(5)} "
+            + $"save_load=ok map={_session.MapData?.Id ?? -1} legacy_oracle={(_liveSemantics ? "off" : "on")}");
         GetTree().Quit();
     }
 

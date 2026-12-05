@@ -13,6 +13,8 @@
 /godot/bin/
 /godot/obj/
 /godot/build/
+/godot/core_cs.Tests/bin/
+/godot/core_cs.Tests/obj/
 /godot/android/
 /godot/Lwsmf.sln
 /godot/Lwsmf.slnx

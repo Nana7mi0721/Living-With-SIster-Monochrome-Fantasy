@@ -21,6 +21,9 @@ public partial class GameSessionController : Node
     private string _savePath = "";
     private bool _faultReported;
     private bool _reseedRngOnLoad;
+    private bool _deterministicRng;
+    private bool _autoBattleCommands;
+    private bool _legacyOracleCompatMode;
 
     public bool Valid => _session != null;
     public string LastError { get; private set; } = "";
@@ -28,6 +31,9 @@ public partial class GameSessionController : Node
     public int Generation { get; private set; }
     public bool ScriptedInput => _session?.ScriptedInput ?? false;
     public bool ReseedRngOnLoad => _session?.ReseedRngOnLoad ?? _reseedRngOnLoad;
+    public bool DeterministicRng => _session?.DeterministicRng ?? _deterministicRng;
+    public bool AutoBattleCommands => _session?.AutoBattleCommands ?? _autoBattleCommands;
+    public bool LegacyOracleCompatMode => _session?.LegacyOracleCompatMode ?? _legacyOracleCompatMode;
 
     /// <summary>Enable or disable clock-based event RNG reseeding on save load; persists across Rebuild.</summary>
     public void SetReseedRngOnLoad(bool enabled)
@@ -112,6 +118,9 @@ public partial class GameSessionController : Node
             _savePath = savePath.Length > 0 ? savePath : DefaultSavePath();
             _session = new GameSession(vm, new CallableView(ui), DefaultDataPath(), _savePath);
             _session.ReseedRngOnLoad = _reseedRngOnLoad;
+            _session.DeterministicRng = _deterministicRng;
+            _session.AutoBattleCommands = _autoBattleCommands;
+            _session.LegacyOracleCompatMode = _legacyOracleCompatMode;
             vm.SaveDirectory = Path.GetDirectoryName(_session.SavePath) ?? "";
             Generation++;
         }
@@ -165,12 +174,44 @@ public partial class GameSessionController : Node
 
     public void SetScriptedInput(bool value)
     {
-        if (_session != null) _session.ScriptedInput = value;
+        if (_session == null) return;
+        _session.ScriptedInput = value;
+        _session.DeterministicRng = value;
+        _session.AutoBattleCommands = value;
+        _session.LegacyOracleCompatMode = value;
     }
 
     public void SetAutoPickChoice(bool value)
     {
         if (_session != null) _session.AutoPickChoice = value;
+    }
+
+    /// <summary>Scripted input without the historical Rust Oracle semantics bypass.</summary>
+    public void SetLiveSemanticsScriptedInput(bool value)
+    {
+        if (_session == null) return;
+        _session.ScriptedInput = value;
+        _session.LegacyOracleCompatMode = false;
+        _session.DeterministicRng = false;
+        _session.AutoBattleCommands = false;
+    }
+
+    public void SetDeterministicRng(bool value)
+    {
+        _deterministicRng = value;
+        if (_session != null) _session.DeterministicRng = value;
+    }
+
+    public void SetAutoBattleCommands(bool value)
+    {
+        _autoBattleCommands = value;
+        if (_session != null) _session.AutoBattleCommands = value;
+    }
+
+    public void SetLegacyOracleCompatMode(bool value)
+    {
+        _legacyOracleCompatMode = value;
+        if (_session != null) _session.LegacyOracleCompatMode = value;
     }
 
     public bool StartTitle() => TrySessionBool(s => s.StartTitle());
