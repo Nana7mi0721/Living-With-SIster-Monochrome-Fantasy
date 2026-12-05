@@ -103,7 +103,7 @@ Living-With-Sister-Monochrome-Fantasy/
 ├── crates/                  # Rust format parsers & Oracle verification baseline
 ├── docs/                    # Complete technical specifications & audit reports
 │   ├── engine/              # WOLF opcode specifications & low-level contracts
-│   ├── godot/               # Authoritative Godot documentation & D-01..D-123 decisions (incl. handoffs/)
+│   ├── godot/               # Authoritative Godot documentation & D-01..D-124 decisions (incl. handoffs/)
 │   ├── milestones/          # M1 to M13 milestone progress and delivery logs
 │   ├── archive/             # Archived legacy roadmaps, Rust strategy, and superseded audits
 │   ├── release/             # Asset audits, release notes, save transfer guide, and packaging docs
@@ -185,7 +185,7 @@ For exhaustive technical references, see the **[Global Documentation Map (docs/R
 
 | Category | Document | Description |
 | :--- | :--- | :--- |
-| **Decisions** | [docs/godot/DECISIONS.md](docs/godot/DECISIONS.md) | Authoritative architectural decisions D-01 through D-123 |
+| **Decisions** | [docs/godot/DECISIONS.md](docs/godot/DECISIONS.md) | Authoritative architectural decisions D-01 through D-124 |
 | **Execution Plan** | [docs/godot/PLAN.md](docs/godot/PLAN.md) | M0 to M5 roadmap and release criteria |
 | **Engine Specs** | [docs/engine/README.md](docs/engine/README.md) | WOLF opcode semantics, binary formats, and subsystems |
 | **Review Ledger** | [docs/reviews/README.md](docs/reviews/README.md) | Code reviews, full-project audits, and platform remediation reports |

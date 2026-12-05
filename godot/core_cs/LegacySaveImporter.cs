@@ -350,7 +350,8 @@ public sealed class LegacySaveImporter
         r.ReadU8(); r.ReadU8();
         uint[] vars3_21 = new uint[19];
         for (int i = 0; i < 19; i++) vars3_21[i] = r.ReadU32();
-        uint playTimeFrames = vars3_21[0];
+        uint playTimeSeconds = vars3_21[0];
+        uint playTimeFrames = (uint)Math.Min((ulong)playTimeSeconds * 60UL, uint.MaxValue);
         var sysVars = new int[13];
         for (int i = 0; i < 13; i++) sysVars[i] = unchecked((int)vars3_21[6 + i]);
         int sys3 = sysVars[WolfIds.SysChoiceAnchorX];
@@ -686,7 +687,7 @@ public sealed class LegacySaveImporter
             throw new InvalidDataException($"Trailing {r.Remaining} byte(s) after final 0x19 marker at 0x{r.Position:X}");
         }
 
-        uint secs = playTimeFrames / 60;
+        uint secs = playTimeSeconds;
         uint s = secs % 60;
         uint m = (secs / 60) % 60;
         uint h = secs / 3600;

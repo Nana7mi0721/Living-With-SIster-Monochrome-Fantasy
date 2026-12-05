@@ -7,6 +7,7 @@
 ## [0.1.0] - 2026-12-03
 
 ### 跨端架构与发版基线（2026-11-28 至 2026-12-03）
+- **WOLF 游玩时长与 `save1` 标签收口（D-124）**：纠正 `SavePart2.vars3_21[0]` 为秒并保持内部 60 fps canonical 帧，修复 Steam/DLsite 导入/导出游玩时长 60× 缩放；`CE94` `save1自动存档` 改为仅对 `(48,86)` 精确对齐 `(70,105)`，覆盖 `relative` 与 Move 分支。
 - **150 图片延迟与渲染精度收口（D-102–D-105）**：还原 `150` `Process Time`/`Delay`/`Delay Reset`/旋转角语义，仅对先前不可见槽位置 `0` 透明度消除闪屏；收窄 UI 染色白名单区间；落地 `op160` 空操作与移动端战斗两段触控；修复同帧子调用返回与 H 场景读档并行动画/色调恢复。
 - **全仓解耦与三端无头隔离（D-106–D-107）**：拆分 `EventVm.Opcodes.*`、`SaveSlotStore`、`RetailSaveTransfer`、`PictureTextLayout`、`PictureDelayQueue`、`DisplayAndHotkeyPrefs`、`SaveTransferArchive`；新增 `tools/run_godot_headless.py` 统一隔离三端无头导出配置并自愈退出挂起。
 - **多版本存档互通与两按钮向导（D-108）**：`SaveState` 升级至 `schema_version = 3`；支持 Steam（`0x8C`）/ DLsite（`0x8E`）`.sav`、Android HBOX `.rpgsave`（含 `LzStringCodec` 与 `HboxVariableMap`）与原生 `.json`/`.zip` 双向互导及事务回滚；收口 `PictureTextLayout` 自适应描边与行距基线。

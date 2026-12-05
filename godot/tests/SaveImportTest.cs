@@ -822,7 +822,7 @@ public partial class SaveImportTest : Node
         {
             var state = new SaveState
             {
-                PlayFrames = 123456,
+                PlayFrames = 123480,
                 MapId = 1005,
                 MapFile = "SampleMapA.mps",
                 Vars = new List<int>(new int[800]),
@@ -893,7 +893,9 @@ public partial class SaveImportTest : Node
             var parsed = LegacySaveImporter.ImportFile(savPath, 1, rejectBadChecksum: true);
             var rec = parsed.Recovered;
             if (!parsed.ChecksumOk
-                || rec.PlayTime.Frames != 123456
+                || rec.PlayTime.Frames != 123480
+                || rec.PlayTime.Seconds != 2058
+                || rec.PlayTime.Formatted != "00:34:18"
                 || rec.ChoiceAnchor[0] != 480 || rec.ChoiceAnchor[1] != 260
                 || rec.SysVars.Length < 9 || rec.SysVars[8] != 20
                 || rec.StringVars.Count != 3 || rec.StringVars[0] != "周六" || rec.StringVars[2] != "save/system.sav"
@@ -920,6 +922,19 @@ public partial class SaveImportTest : Node
                 || !rec.DatabaseTextCells.Exists(c => c.Type == 2 && c.Row == 1 && c.Column == 1 && c.Value == "自定义名称"))
             {
                 GD.PrintErr("RETAIL_EXPORT_FAILED: SaveState -> .sav -> ImportFile roundtrip data mismatch");
+                return false;
+            }
+
+            state.PlayFrames = 18540L * 60L;
+            byte[] fiveNineBytes = LegacySaveExporter.ExportSaveState(state, null, "Playtime 5:09");
+            var fiveNinePlayTime = LegacySaveImporter
+                .ImportBytes(fiveNineBytes, 9, rejectBadChecksum: true, "SaveData09.sav")
+                .Recovered.PlayTime;
+            if (fiveNinePlayTime.Seconds != 18540
+                || fiveNinePlayTime.Frames != 18540U * 60U
+                || fiveNinePlayTime.Formatted != "05:09:00")
+            {
+                GD.PrintErr($"RETAIL_EXPORT_FAILED: 18540-second playtime mismatch (seconds={fiveNinePlayTime.Seconds}, frames={fiveNinePlayTime.Frames}, formatted={fiveNinePlayTime.Formatted})");
                 return false;
             }
 
@@ -978,7 +993,10 @@ public partial class SaveImportTest : Node
             }
 
             // ImportRetailSystemSaveTo must validate before writing (PlayFrames > int.MaxValue must fail cleanly).
-            var invalidSysState = new SaveState { PlayFrames = (long)int.MaxValue + 10L };
+            var invalidSysState = new SaveState
+            {
+                PlayFrames = ((long)int.MaxValue / 60L + 1L) * 60L
+            };
             string badSysSavPath = Path.Combine(tempDir, "bad_system.sav");
             LegacySaveExporter.WriteAtomic(badSysSavPath, LegacySaveExporter.ExportSystemState(invalidSysState, "Bad Sys"));
             string badSysTargetDir = Path.Combine(tempDir, "bad_sys_target");
@@ -2137,6 +2155,19 @@ public partial class SaveImportTest : Node
         string dataPath = Path.GetFullPath(Path.Combine(rootDir, "..", "game_data", "programs.json"));
         string tempDir = Path.Combine(Path.GetTempPath(), "lwsmf_playtime_test_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempDir);
+
+        string retailSave9 = Path.GetFullPath(Path.Combine(rootDir, "..", "work", "retail_backup", "Save", "SaveData09.sav"));
+        if (File.Exists(retailSave9))
+        {
+            var retailPlayTime = LegacySaveImporter.ImportFile(retailSave9, 9, rejectBadChecksum: true).Recovered.PlayTime;
+            if (retailPlayTime.Seconds != 18582
+                || retailPlayTime.Frames != 18582U * 60U
+                || retailPlayTime.Formatted != "05:09:42")
+            {
+                GD.PrintErr($"PLAYTIME_SLOT_FAILED: SaveData09 retail seconds mismatch (seconds={retailPlayTime.Seconds}, frames={retailPlayTime.Frames}, formatted={retailPlayTime.Formatted})");
+                return false;
+            }
+        }
 
         var controllerVm = new VmController { Name = "PlaytimeCtrlVm" };
         AddChild(controllerVm);

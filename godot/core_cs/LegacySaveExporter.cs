@@ -223,7 +223,9 @@ public static class LegacySaveExporter
         bw.Write((byte)0);
 
         uint[] vars3_21 = new uint[19];
-        vars3_21[0] = state.PlayFrames > 0 ? (uint)Math.Min(state.PlayFrames, uint.MaxValue) : 0u;
+        vars3_21[0] = state.PlayFrames > 0
+            ? (uint)Math.Min(state.PlayFrames / 60L, uint.MaxValue)
+            : 0u;
         if (state.SysVars != null)
         {
             int sysCopy = Math.Min(state.SysVars.Count, 13);

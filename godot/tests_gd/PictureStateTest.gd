@@ -1183,45 +1183,53 @@ func _test_ce94_save_sd_swap_rebase(stage: PictureStage) -> void:
 
 
 func _test_save1_autosave_label_offset(stage: PictureStage) -> void:
-	# Only save-UI slots (12000..12599) matching plain "save1自动存档" shift by +(10, 8).
+	# Only the exact retail save1 origin (48,86) aligns to the save2..save4 inset (70,105).
 	stage.clear_pictures()
-	var caller_args := [0, 1, 1, 1, 255, 100, 50, 100, 0]
+	var caller_args := [0, 1, 1, 1, 255, 48, 86, 100, 0]
 	stage.draw_picture(12051, 0, "", "\\E\\f[22]save1自动存档", caller_args, 0, 2)
-	check(caller_args[5] == 100 and caller_args[6] == 50,
+	check(caller_args[5] == 48 and caller_args[6] == 86,
 		"save1 autosave nudge must not mutate caller args array in place")
-	check(int(stage.picture_state(12051, 0)) == 110 and int(stage.picture_state(12051, 1)) == 58,
-		"save1自动存档 inside 12000..12599 offsets by +(10, 8) (got %s,%s)" % [
+	check(int(stage.picture_state(12051, 0)) == 70 and int(stage.picture_state(12051, 1)) == 105,
+		"save1自动存档 exact origin aligns to (70,105) (got %s,%s)" % [
 			str(stage.picture_state(12051, 0)), str(stage.picture_state(12051, 1))])
 
-	# Same-slot reuse and full-rebuild redraws must keep (110, 58) instead of stacking +(10, 8).
+	# Same-slot reuse and full-rebuild redraws must keep (70,105).
 	stage.draw_picture(12051, 0, "", "\\E\\f[22]save1自动存档", caller_args, 0, 2)
-	check(int(stage.picture_state(12051, 0)) == 110 and int(stage.picture_state(12051, 1)) == 58,
-		"reusing save1自动存档 slot must not double-apply +(10, 8)")
+	check(int(stage.picture_state(12051, 0)) == 70 and int(stage.picture_state(12051, 1)) == 105,
+		"reusing save1自动存档 slot must not double-apply the inset")
 	stage.draw_picture(12051, 0, "", "\\E\\f[18]save1自动存档", caller_args, 0, 2)
-	check(int(stage.picture_state(12051, 0)) == 110 and int(stage.picture_state(12051, 1)) == 58,
-		"rebuilding save1自动存档 slot must not double-apply +(10, 8)")
+	check(int(stage.picture_state(12051, 0)) == 70 and int(stage.picture_state(12051, 1)) == 105,
+		"rebuilding save1自动存档 slot must not double-apply the inset")
 
-	# Snapshot round-trip must also preserve (110, 58) without stacking.
+	# Snapshot round-trip must also preserve (70,105) without stacking.
 	var snap := stage.picture_snapshots()
 	stage.restore_pictures(snap)
-	check(int(stage.picture_state(12051, 0)) == 110 and int(stage.picture_state(12051, 1)) == 58,
-		"restore_pictures must preserve save1自动存档 at (110, 58) without double offset")
+	check(int(stage.picture_state(12051, 0)) == 70 and int(stage.picture_state(12051, 1)) == 105,
+		"restore_pictures must preserve save1自动存档 at (70,105) without double offset")
 
-	# Headless track_picture matches draw_picture offset behavior.
+	# Headless track_picture matches draw_picture alignment.
 	stage.track_picture(12052, 0, "", "\\f[20]save1自动存档", caller_args, 0, 2)
-	check(int(stage.picture_state(12052, 0)) == 110 and int(stage.picture_state(12052, 1)) == 58,
-		"track_picture must apply the same +(10, 8) offset for save1自动存档")
+	check(int(stage.picture_state(12052, 0)) == 70 and int(stage.picture_state(12052, 1)) == 105,
+		"track_picture must apply the same (70,105) alignment for save1自动存档")
+
+	# Relative Move must not bypass the alignment; zero base makes the expected target absolute.
+	stage.clear_pictures()
+	var zero_args := [0, 1, 1, 1, 255, 0, 0, 100, 0]
+	stage.draw_picture(12052, 0, "", "\\f[20]save1自动存档", zero_args, 0, 2)
+	stage.draw_picture(12052, 1, "", "", caller_args, 0, 2, [], {"relative": true})
+	check(int(stage.picture_state(12052, 0)) == 70 and int(stage.picture_state(12052, 1)) == 105,
+		"relative Move must align save1自动存档 before applying the zero-based offset")
 
 	# Non-save1 save slots and out-of-range HUD slots stay untouched.
 	stage.draw_picture(12071, 0, "", "\\E\\f[20]save2 05/01 12:00", caller_args, 0, 2)
-	check(int(stage.picture_state(12071, 0)) == 100 and int(stage.picture_state(12071, 1)) == 50,
-		"save2 label inside 12000..12599 must stay at original (100, 50)")
+	check(int(stage.picture_state(12071, 0)) == 48 and int(stage.picture_state(12071, 1)) == 86,
+		"save2 label inside 12000..12599 must stay at original (48, 86)")
 	stage.draw_picture(6100, 0, "", "\\f[20]save1自动存档", caller_args, 0, 2)
 	stage.draw_picture(12600, 0, "", "\\f[20]save1自动存档", caller_args, 0, 2)
-	check(int(stage.picture_state(6100, 0)) == 100 and int(stage.picture_state(6100, 1)) == 50,
-		"slot below 12000 must stay at (100, 50)")
-	check(int(stage.picture_state(12600, 0)) == 100 and int(stage.picture_state(12600, 1)) == 50,
-		"slot above 12599 must stay at (100, 50)")
+	check(int(stage.picture_state(6100, 0)) == 48 and int(stage.picture_state(6100, 1)) == 86,
+		"slot below 12000 must stay at (48, 86)")
+	check(int(stage.picture_state(12600, 0)) == 48 and int(stage.picture_state(12600, 1)) == 86,
+		"slot above 12599 must stay at (48, 86)")
 
 
 func _remove_dir_recursive(path: String) -> void:

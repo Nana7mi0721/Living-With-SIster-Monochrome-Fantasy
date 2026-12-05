@@ -284,8 +284,9 @@ func _dispatch_picture_command(number: int, action: int, file: String, text: Str
 			if move_anchor == 0 and not prev_slot_cmd.is_empty():
 				move_anchor = int(prev_slot_cmd.get("anchor", 0))
 			var moved := _merged_move(slot, file, text, args, move_anchor, norm_kind, flags)
-			_begin_move(slot, str(moved["file"]), str(moved["text"]), moved["args"], int(moved["anchor"]), int(moved["kind"]), animate, flags)
-			var cmd_args := _resolved_move_args(slot, moved["args"])
+			var moved_args := _normalize_save1_autosave_label_args(slot, int(moved["kind"]), str(moved["text"]), moved["args"], flags)
+			_begin_move(slot, str(moved["file"]), str(moved["text"]), moved_args, int(moved["anchor"]), int(moved["kind"]), animate, flags)
+			var cmd_args := _resolved_move_args(slot, moved_args)
 			_store_cmd(slot, 0, str(moved["file"]), str(moved["text"]), cmd_args, int(moved["anchor"]), int(moved["kind"]), animate, moved["flags"])
 			if track_mode and not _base_sizes.has(slot):
 				_base_sizes[slot] = Vector2(420, 140)
@@ -737,12 +738,12 @@ func _normalize_save_sd_swap_args(
 	return out
 
 
-func _normalize_save1_autosave_label_args(number: int, kind: int, text: String, args: Array, flags: Dictionary) -> Array:
-	# Retail CE94 places the save1 autosave title near the card's top-left border;
-	# nudge only save-UI text slots matching plain "save1自动存档" without mutating caller args.
+func _normalize_save1_autosave_label_args(number: int, kind: int, text: String, args: Array, _flags: Dictionary) -> Array:
+	# Retail CE94 uses (48,86) for save1 and (70,105) for save2..save4;
+	# align only the exact save1 origin so relative/move replays remain idempotent.
 	if _restoring_snapshot or number < 12000 or number > 12599:
 		return args
-	if (kind != 2 and kind != 4) or text.is_empty() or bool(flags.get("relative", false)) or args.size() <= 6:
+	if (kind != 2 and kind != 4) or text.is_empty() or args.size() <= 6:
 		return args
 	if not text.contains("自动存档"):
 		return args
@@ -755,10 +756,12 @@ func _normalize_save1_autosave_label_args(number: int, kind: int, text: String, 
 	var out := args.duplicate()
 	var raw_x := int(out[5])
 	var raw_y := int(out[6])
-	if raw_x != UNCHANGED:
-		out[5] = raw_x + 10
-	if raw_y != UNCHANGED:
-		out[6] = raw_y + 8
+	if raw_x == UNCHANGED or raw_y == UNCHANGED:
+		return args
+	if roundi(UiSkin.unit(raw_x)) != 48 or roundi(UiSkin.unit(raw_y)) != 86:
+		return args
+	out[5] = 70
+	out[6] = 105
 	return out
 
 
