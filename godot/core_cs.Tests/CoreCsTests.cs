@@ -1,6 +1,8 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using Lwsmf.Core;
 using Xunit;
 
@@ -200,5 +202,83 @@ public sealed class CoreCsTests
 
         tracker.Reset("10.0.0.1");
         Assert.False(tracker.IsLocked("10.0.0.7"));
+    }
+
+    private static byte[] BuildDeltaBlob(
+        string basePath,
+        ushort canvasW,
+        ushort canvasH,
+        ushort patchX,
+        ushort patchY,
+        ushort patchW,
+        ushort patchH,
+        uint baseCrc32,
+        byte[] patchBytes,
+        byte mode = WolfDeltaHeader.ModeRectPatchOverBase,
+        byte flags = 0)
+    {
+        byte[] pathBytes = Encoding.UTF8.GetBytes(basePath);
+        byte[] blob = new byte[WolfDeltaHeader.HeaderSize + pathBytes.Length + patchBytes.Length];
+        WolfDeltaHeader.Magic.CopyTo(blob);
+        blob[8] = mode;
+        blob[9] = flags;
+        BinaryPrimitives.WriteUInt16LittleEndian(blob.AsSpan(10, 2), (ushort)pathBytes.Length);
+        BinaryPrimitives.WriteUInt16LittleEndian(blob.AsSpan(12, 2), canvasW);
+        BinaryPrimitives.WriteUInt16LittleEndian(blob.AsSpan(14, 2), canvasH);
+        BinaryPrimitives.WriteUInt16LittleEndian(blob.AsSpan(16, 2), patchX);
+        BinaryPrimitives.WriteUInt16LittleEndian(blob.AsSpan(18, 2), patchY);
+        BinaryPrimitives.WriteUInt16LittleEndian(blob.AsSpan(20, 2), patchW);
+        BinaryPrimitives.WriteUInt16LittleEndian(blob.AsSpan(22, 2), patchH);
+        BinaryPrimitives.WriteUInt32LittleEndian(blob.AsSpan(24, 4), baseCrc32);
+        pathBytes.CopyTo(blob, WolfDeltaHeader.HeaderSize);
+        patchBytes.CopyTo(blob, WolfDeltaHeader.HeaderSize + pathBytes.Length);
+        return blob;
+    }
+
+    [Fact]
+    public void WolfDeltaHeader_ParsesValidAndRejectsMalformedPayloads()
+    {
+        byte[] dummyPatch = [0x52, 0x49, 0x46, 0x46, 0x00, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50];
+        byte[] valid = BuildDeltaBlob("cg/base_01.png", 1024, 576, 100, 50, 200, 120, 0x1234ABCDu, dummyPatch);
+        Assert.True(WolfDeltaHeader.HasMagic(valid));
+        Assert.True(WolfDeltaHeader.TryParse(valid, out WolfDeltaHeader parsed, out string err), err);
+        Assert.Equal("cg/base_01.png", parsed.BasePath);
+        Assert.Equal((ushort)1024, parsed.CanvasWidth);
+        Assert.Equal((ushort)576, parsed.CanvasHeight);
+        Assert.Equal((ushort)100, parsed.PatchX);
+        Assert.Equal((ushort)50, parsed.PatchY);
+        Assert.Equal((ushort)200, parsed.PatchWidth);
+        Assert.Equal((ushort)120, parsed.PatchHeight);
+        Assert.Equal(0x1234ABCDu, parsed.BaseCrc32);
+        Assert.Equal(WolfDeltaHeader.HeaderSize + Encoding.UTF8.GetByteCount("cg/base_01.png"), parsed.PatchOffset);
+
+        // Truncated header
+        Assert.False(WolfDeltaHeader.TryParse(valid.AsSpan(0, 20), out _, out _));
+
+        // Unsupported mode and flags
+        byte[] badMode = BuildDeltaBlob("cg/base_01.png", 100, 100, 0, 0, 10, 10, 1u, dummyPatch, mode: 2);
+        Assert.False(WolfDeltaHeader.TryParse(badMode, out _, out _));
+        byte[] badFlags = BuildDeltaBlob("cg/base_01.png", 100, 100, 0, 0, 10, 10, 1u, dummyPatch, flags: 1);
+        Assert.False(WolfDeltaHeader.TryParse(badFlags, out _, out _));
+
+        // Out-of-bounds patch rect
+        byte[] oob = BuildDeltaBlob("cg/base_01.png", 100, 100, 90, 0, 11, 10, 1u, dummyPatch);
+        Assert.False(WolfDeltaHeader.TryParse(oob, out _, out _));
+
+        // Zero-dimension patch or canvas
+        byte[] zeroW = BuildDeltaBlob("cg/base_01.png", 100, 100, 0, 0, 0, 10, 1u, dummyPatch);
+        Assert.False(WolfDeltaHeader.TryParse(zeroW, out _, out _));
+
+        // Path traversal / invalid base path
+        byte[] traversal = BuildDeltaBlob("../secret.png", 100, 100, 0, 0, 10, 10, 1u, dummyPatch);
+        Assert.False(WolfDeltaHeader.TryParse(traversal, out _, out _));
+
+        // Empty patch payload
+        byte[] emptyPatch = BuildDeltaBlob("cg/base_01.png", 100, 100, 0, 0, 10, 10, 1u, []);
+        Assert.False(WolfDeltaHeader.TryParse(emptyPatch, out _, out _));
+
+        // Nested WOLFDLT2 magic inside patch
+        byte[] nested = BuildDeltaBlob("cg/base_01.png", 100, 100, 0, 0, 10, 10, 1u, valid);
+        Assert.False(WolfDeltaHeader.TryParse(nested, out _, out _));
     }
 }

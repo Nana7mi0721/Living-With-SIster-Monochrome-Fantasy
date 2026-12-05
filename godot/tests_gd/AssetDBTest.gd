@@ -382,6 +382,32 @@ func _ready() -> void:
 	if trim_pak.trim_calls != 2:
 		failures.append("on_low_memory must invoke media_pak.TrimBufferPool() (calls=%d)" % trim_pak.trim_calls)
 
+	# 12. AssetDB decodes WOLFDLT2 Mode 1 deltas via MediaPakReader, rejects bad base_crc32,
+	#     and clears cached base images on on_low_memory().
+	var delta_pack_path := ProjectSettings.globalize_path("res://tests/fixtures/media_pack_delta_tiny.pak")
+	OS.set_environment("LWsmf_MEDIA_PAK", delta_pack_path)
+	var delta_db := AssetDB.new(base)
+	OS.set_environment("LWsmf_MEDIA_PAK", "")
+	if not delta_db.is_media_pack_open():
+		failures.append("AssetDB should open media_pack_delta_tiny.pak")
+	else:
+		var delta_tex := delta_db.texture("Picture/variant.png")
+		if delta_tex == null:
+			failures.append("AssetDB should decode WOLFDLT2 delta texture Picture/variant.png")
+		else:
+			var recon_img: Image = delta_tex.get_image()
+			var bg_px := recon_img.get_pixel(0, 0)
+			var fg_px := recon_img.get_pixel(5, 6)
+			if not is_equal_approx(bg_px.r, 30.0 / 255.0) or not is_equal_approx(bg_px.g, 60.0 / 255.0) or not is_equal_approx(bg_px.b, 90.0 / 255.0):
+				failures.append("WOLFDLT2 base pixel mismatch at (0,0): %s" % str(bg_px))
+			if not is_equal_approx(fg_px.r, 200.0 / 255.0) or not is_equal_approx(fg_px.g, 120.0 / 255.0) or not is_equal_approx(fg_px.b, 40.0 / 255.0):
+				failures.append("WOLFDLT2 patch pixel mismatch at (5,6): %s" % str(fg_px))
+		if delta_db.texture("Picture/bad_crc.png") != null:
+			failures.append("AssetDB must reject WOLFDLT2 entry with mismatched base_crc32")
+		elif not delta_db.miss_paths.has("picture/bad_crc.png"):
+			failures.append("AssetDB must record rejected WOLFDLT2 bad_crc.png into miss_paths")
+		delta_db.on_low_memory()
+
 	if failures.is_empty():
 		print("ASSETDB_TEST_OK")
 		get_tree().quit(0)

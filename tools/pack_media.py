@@ -27,7 +27,14 @@ import subprocess
 import sys
 import tempfile
 import zlib
+from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+
+try:
+    import numpy as _np
+except ImportError:
+    _np = None  # type: ignore[assignment]
 
 MAGIC = b"WOLFMPK1"
 VERSION = 1
@@ -46,6 +53,20 @@ SEED = bytes(
     ]
 )
 SEED_WORDS = struct.unpack("<4Q", SEED)
+_NP_SEED_WORDS = tuple(_np.uint64(w) for w in SEED_WORDS) if _np is not None else ()
+
+DELTA_MAGIC = b"WOLFDLT2"
+DELTA_MODE_RECT_PATCH = 1
+DELTA_HEADER_SIZE = 28
+DELTA_MAX_SIDE = 2048
+DELTA_MAX_PIXELS = 2_500_000
+DELTA_EXCLUDED_PREFIXES = ("battleeffect/", "systemfile/", "mapchip/")
+DELTA_MIN_SAVING_BYTES = 256
+DELTA_MIN_SAVING_RATIO = 0.05
+DELTA_MAX_PATCH_AREA_RATIO = 0.78
+DELTA_THUMB_SIZE = (32, 32)
+DELTA_TOP_K_CANDIDATES = 8
+DELTA_MAX_ENCODE_PER_TARGET = 2
 
 MEDIA_EXTENSIONS = {
     ".png",
@@ -174,10 +195,33 @@ def xor_bytes(data: bytes | bytearray, offset: int) -> bytes:
     n = len(data)
     if n == 0:
         return b""
-    out = bytearray(data)
     first_block = offset // STREAM_BLOCK_SIZE
     last_block = (offset + n - 1) // STREAM_BLOCK_SIZE
     pad_front = offset % STREAM_BLOCK_SIZE
+    if _np is not None and n >= 1024:
+        golden = _np.uint64(GOLDEN)
+        c1 = _np.uint64(0xBF58476D1CE4E5B9)
+        c2 = _np.uint64(0x94D049BB133111EB)
+        blocks = _np.arange(first_block, last_block + 1, dtype=_np.uint64)
+        with _np.errstate(over="ignore"):
+            state = blocks * golden
+            for sw in _NP_SEED_WORDS:
+                state = (state + sw) * golden
+                state ^= state >> _np.uint64(29)
+            words = _np.empty((len(blocks), 8), dtype="<u8")
+            for idx in range(8):
+                state = state + golden
+                v = state.copy()
+                v = (v ^ (v >> _np.uint64(30))) * c1
+                v = (v ^ (v >> _np.uint64(27))) * c2
+                v ^= v >> _np.uint64(31)
+                words[:, idx] = v
+        key = words.tobytes()[pad_front : pad_front + n]
+        src = _np.frombuffer(data, dtype=_np.uint8)
+        k = _np.frombuffer(key, dtype=_np.uint8)
+        return _np.bitwise_xor(src, k).tobytes()
+
+    out = bytearray(data)
     # Concatenate enough keystream blocks, then XOR in uint64 chunks via int.from_bytes
     stream = b"".join(_stream_block(b) for b in range(first_block, last_block + 1))
     key = stream[pad_front : pad_front + n]
@@ -258,6 +302,8 @@ def collect_loose_entries(root: Path) -> list[tuple[str, Path]]:
 
 def _slim_entry(rel: str, raw: bytes, quality_effects: int, ffmpeg_bin: str | None) -> tuple[str, bytes, str]:
     """Transcode one entry if slimming saves >= 5% while keeping format fidelity."""
+    if raw.startswith(DELTA_MAGIC):
+        return rel, raw, "kept"
     low = rel.lower()
     ext = os.path.splitext(low)[1]
 
@@ -304,6 +350,8 @@ def _slim_entry(rel: str, raw: bytes, quality_effects: int, ffmpeg_bin: str | No
 
 def _lossless_entry(rel: str, raw: bytes) -> tuple[str, bytes, str]:
     """Repack PNG/BMP to pixel-exact lossless WebP when it is smaller."""
+    if raw.startswith(DELTA_MAGIC):
+        return rel, raw, "kept"
     ext = os.path.splitext(rel.lower())[1]
     if ext not in (".png", ".bmp"):
         return rel, raw, "kept"
@@ -344,6 +392,453 @@ def _lossless_entry(rel: str, raw: bytes) -> tuple[str, bytes, str]:
         return rel, candidate, "webp_lossless"
     except Exception:
         return rel, raw, "kept"
+
+
+def _is_valid_delta_base_path(path: str) -> bool:
+    if not path or len(path) > 0xFFFF:
+        return False
+    if "\x00" in path or "\\" in path or ":" in path or path.startswith("/"):
+        return False
+    for seg in path.split("/"):
+        if not seg or seg in (".", ".."):
+            return False
+    return True
+
+
+def parse_delta_header(raw: bytes) -> tuple[str, int, int, int, int, int, int, int, int] | None:
+    """Parse and validate a 28-byte WOLFDLT2 header, or return None if not a valid delta."""
+    if len(raw) < DELTA_HEADER_SIZE or not raw.startswith(DELTA_MAGIC):
+        return None
+    mode, flags, base_path_len, canvas_w, canvas_h, x, y, w, h, base_crc32 = struct.unpack_from(
+        "<BBHHHHHHHI", raw, 8
+    )
+    if mode != DELTA_MODE_RECT_PATCH or flags != 0:
+        return None
+    if base_path_len == 0 or DELTA_HEADER_SIZE + base_path_len > len(raw):
+        return None
+    if canvas_w == 0 or canvas_h == 0 or w == 0 or h == 0:
+        return None
+    if x + w > canvas_w or y + h > canvas_h:
+        return None
+    try:
+        base_path = raw[DELTA_HEADER_SIZE : DELTA_HEADER_SIZE + base_path_len].decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if not _is_valid_delta_base_path(base_path):
+        return None
+    patch_offset = DELTA_HEADER_SIZE + base_path_len
+    if patch_offset >= len(raw) or raw[patch_offset : patch_offset + len(DELTA_MAGIC)] == DELTA_MAGIC:
+        return None
+    return base_path, canvas_w, canvas_h, x, y, w, h, base_crc32, patch_offset
+
+
+@dataclass
+class _DeltaCandidate:
+    idx: int
+    rel: str
+    low: str
+    dir_key: str
+    raw: bytes
+    is_lossless_src: bool
+    width: int = 0
+    height: int = 0
+    has_alpha: bool = False
+    icc_profile: bytes = b""
+    eligible: bool = False
+    thumb: object = None
+
+
+def _encode_delta_webp(img: object, method: int = 6) -> bytes:
+    out = io.BytesIO()
+    img.save(  # type: ignore[attr-defined]
+        out,
+        format="WEBP",
+        lossless=True,
+        quality=100,
+        method=method,
+        exact=True,
+    )
+    return out.getvalue()
+
+
+def _pack_delta_blob(
+    base_rel: str,
+    base_bytes: bytes,
+    canvas_w: int,
+    canvas_h: int,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    patch_bytes: bytes,
+) -> bytes:
+    base_path_bytes = base_rel.encode("utf-8")
+    base_crc32 = zlib.crc32(base_bytes) & 0xFFFFFFFF
+    header = struct.pack(
+        "<8sBBHHHHHHHI",
+        DELTA_MAGIC,
+        DELTA_MODE_RECT_PATCH,
+        0,
+        len(base_path_bytes),
+        canvas_w,
+        canvas_h,
+        x,
+        y,
+        w,
+        h,
+        base_crc32,
+    )
+    return header + base_path_bytes + patch_bytes
+
+
+def _common_prefix_len(a: str, b: str) -> int:
+    n = min(len(a), len(b))
+    for i in range(n):
+        if a[i] != b[i]:
+            return i
+    return n
+
+
+def _prepare_delta_candidate(idx: int, rel: str, raw: bytes) -> _DeltaCandidate:
+    from PIL import Image
+
+    low = rel.replace("\\", "/").lstrip("/").lower()
+    ext = os.path.splitext(low)[1]
+    dir_key = low.split("/", 1)[0] if "/" in low else ""
+    is_lossless_src = ext in (".png", ".bmp")
+    cand = _DeltaCandidate(
+        idx=idx,
+        rel=rel,
+        low=low,
+        dir_key=dir_key,
+        raw=raw,
+        is_lossless_src=is_lossless_src,
+    )
+    if raw.startswith(DELTA_MAGIC):
+        return cand
+    if ext not in (".png", ".bmp", ".jpg", ".jpeg"):
+        return cand
+    if any(low.startswith(prefix) for prefix in DELTA_EXCLUDED_PREFIXES):
+        return cand
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            w, h = img.size
+            n_frames = getattr(img, "n_frames", 1)
+            if (
+                n_frames != 1
+                or img.mode in ("I", "I;16", "I;16B", "I;16L", "F")
+                or w <= 0
+                or h <= 0
+                or w > DELTA_MAX_SIDE
+                or h > DELTA_MAX_SIDE
+                or (w * h) > DELTA_MAX_PIXELS
+            ):
+                return cand
+            has_alpha = "A" in img.getbands() or "transparency" in img.info
+            mode = "RGBA" if has_alpha else "RGB"
+            small = img.convert(mode).resize(DELTA_THUMB_SIZE, Image.Resampling.BILINEAR)
+            if mode == "RGB":
+                arr = _np.asarray(small, dtype=_np.int16)
+                alpha_col = _np.full((DELTA_THUMB_SIZE[1], DELTA_THUMB_SIZE[0], 1), 255, dtype=_np.int16)
+                thumb = _np.concatenate([arr, alpha_col], axis=2)
+            else:
+                thumb = _np.asarray(small, dtype=_np.int16)
+            cand.width = w
+            cand.height = h
+            cand.has_alpha = has_alpha
+            cand.icc_profile = img.info.get("icc_profile") or b""
+            cand.eligible = True
+            cand.thumb = thumb
+            return cand
+    except Exception:
+        return cand
+
+
+def _decode_rgba_u8(raw: bytes) -> object:
+    from PIL import Image
+
+    with Image.open(io.BytesIO(raw)) as img:
+        return _np.ascontiguousarray(_np.asarray(img.convert("RGBA"), dtype=_np.uint8))
+
+
+def _build_delta_from_arrays(
+    base_cand: _DeltaCandidate,
+    target_cand: _DeltaCandidate,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    target_rgba: object,
+    method: int,
+) -> bytes:
+    from PIL import Image
+
+    patch_arr = target_rgba[y : y + h, x : x + w]  # type: ignore[index]
+    if target_cand.has_alpha:
+        patch_img = Image.fromarray(patch_arr, mode="RGBA")
+    else:
+        patch_img = Image.fromarray(patch_arr[:, :, :3], mode="RGB")
+    patch_bytes = _encode_delta_webp(patch_img, method=method)
+    return _pack_delta_blob(
+        base_cand.rel,
+        base_cand.raw,
+        target_cand.width,
+        target_cand.height,
+        x,
+        y,
+        w,
+        h,
+        patch_bytes,
+    )
+
+
+def _solve_delta_bucket(
+    sub: list[_DeltaCandidate],
+    delta_mode: str,
+    jobs: int,
+) -> dict[int, bytes]:
+    n = len(sub)
+    if n < 2:
+        return {}
+
+    pixels = [_decode_rgba_u8(c.raw) for c in sub]
+    pixels_u32 = [p.view(_np.uint32).reshape(p.shape[0], p.shape[1]) for p in pixels]  # type: ignore[union-attr]
+    thumbs = _np.stack([c.thumb for c in sub], axis=0)
+    w, h = sub[0].width, sub[0].height
+    total_px = w * h
+
+    encode_jobs: list[tuple[int, int, tuple[int, int, int, int]]] = []
+    for j in range(n):
+        tj = sub[j]
+        if delta_mode == "png-only" and not tj.is_lossless_src:
+            continue
+        diffs = _np.mean(_np.abs(thumbs - thumbs[j : j + 1]), axis=(1, 2, 3))
+        scored: list[tuple[float, int, str, int]] = []
+        stem_j = os.path.splitext(os.path.basename(tj.low))[0]
+        for i in range(n):
+            if i == j:
+                continue
+            bi = sub[i]
+            if tj.is_lossless_src and not bi.is_lossless_src:
+                continue
+            if bi.icc_profile != tj.icc_profile:
+                continue
+            stem_i = os.path.splitext(os.path.basename(bi.low))[0]
+            lcp = _common_prefix_len(stem_i, stem_j)
+            scored.append((float(diffs[i]), -lcp, bi.low, i))
+        scored.sort()
+
+        bbox_cands: list[tuple[int, int, int, tuple[int, int, int, int]]] = []
+        pj = pixels_u32[j]
+        for score, neg_lcp, _name, i in scored[:DELTA_TOP_K_CANDIDATES]:
+            if score > 55.0:
+                continue
+            diff_mask = pj != pixels_u32[i]
+            row_hits = _np.flatnonzero(diff_mask.any(axis=1))
+            if len(row_hits) == 0:
+                x0, y0, pw, ph = 0, 0, 1, 1
+            else:
+                col_hits = _np.flatnonzero(diff_mask.any(axis=0))
+                x0 = int(col_hits[0])
+                y0 = int(row_hits[0])
+                pw = int(col_hits[-1]) + 1 - x0
+                ph = int(row_hits[-1]) + 1 - y0
+            area = pw * ph
+            if area / total_px <= DELTA_MAX_PATCH_AREA_RATIO:
+                bbox_cands.append((area, neg_lcp, i, (x0, y0, pw, ph)))
+        bbox_cands.sort()
+        for _area, _neg_lcp, i, bbox in bbox_cands[:DELTA_MAX_ENCODE_PER_TARGET]:
+            encode_jobs.append((i, j, bbox))
+
+    if not encode_jobs:
+        return {}
+
+    def _run_encode(job: tuple[int, int, tuple[int, int, int, int]]) -> tuple[int, int, tuple[int, int, int, int], bytes]:
+        i, j, (x0, y0, pw, ph) = job
+        return i, j, (x0, y0, pw, ph), _build_delta_from_arrays(sub[i], sub[j], x0, y0, pw, ph, pixels[j], method=1)
+
+    if jobs > 1 and len(encode_jobs) >= 8:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+            encoded = list(pool.map(_run_encode, encode_jobs))
+    else:
+        encoded = [_run_encode(job) for job in encode_jobs]
+
+    in_edges: dict[int, dict[int, tuple[int, bytes, tuple[int, int, int, int]]]] = {}
+    out_edges: dict[int, dict[int, int]] = {}
+    for i, j, bbox, payload in encoded:
+        base_len = len(sub[j].raw)
+        saving = base_len - len(payload)
+        if saving >= DELTA_MIN_SAVING_BYTES and saving >= int(base_len * DELTA_MIN_SAVING_RATIO):
+            in_edges.setdefault(j, {})[i] = (saving, payload, bbox)
+            out_edges.setdefault(i, {})[j] = saving
+
+    if not in_edges:
+        return {}
+
+    is_root = [idx not in in_edges for idx in range(n)]
+    decided = list(is_root)
+    undecided = [idx for idx in range(n) if not decided[idx]]
+
+    while undecided:
+        best_u = -1
+        best_score = -10**18
+        for u in undecided:
+            out_sum = sum(s for v, s in out_edges.get(u, {}).items() if not is_root[v])
+            best_in = max((s for b, (s, _, _) in in_edges.get(u, {}).items() if is_root[b]), default=0)
+            score = out_sum - best_in
+            if score > best_score:
+                best_score = score
+                best_u = u
+        if best_u < 0:
+            break
+        best_root_in = max((s for b, (s, _, _) in in_edges.get(best_u, {}).items() if is_root[b]), default=0)
+        if best_score <= 0 and best_root_in > 0:
+            is_root[best_u] = False
+            decided[best_u] = True
+        else:
+            is_root[best_u] = True
+            decided[best_u] = True
+            for v in out_edges.get(best_u, {}):
+                if not decided[v] and not out_edges.get(v):
+                    is_root[v] = False
+                    decided[v] = True
+        undecided = [idx for idx in range(n) if not decided[idx]]
+
+    def total_saving(roots: list[bool]) -> int:
+        total = 0
+        for j_idx in range(n):
+            if roots[j_idx]:
+                continue
+            total += max((s for b, (s, _, _) in in_edges.get(j_idx, {}).items() if roots[b]), default=0)
+        return total
+
+    cur_saving = total_saving(is_root)
+    for _ in range(4):
+        improved = False
+        for u in range(n):
+            if u not in in_edges:
+                continue
+            is_root[u] = not is_root[u]
+            cand = total_saving(is_root)
+            if cand > cur_saving:
+                cur_saving = cand
+                improved = True
+            else:
+                is_root[u] = not is_root[u]
+        if not improved:
+            break
+
+    selected: list[tuple[int, int, tuple[int, int, int, int], bytes]] = []
+    for j in range(n):
+        if is_root[j]:
+            continue
+        best_b = -1
+        best_tup: tuple[int, bytes, tuple[int, int, int, int]] | None = None
+        for b, tup in in_edges.get(j, {}).items():
+            if is_root[b] and (best_tup is None or tup[0] > best_tup[0]):
+                best_b = b
+                best_tup = tup
+        if best_b >= 0 and best_tup is not None:
+            selected.append((j, best_b, best_tup[2], best_tup[1]))
+
+    def _polish_and_verify(item: tuple[int, int, tuple[int, int, int, int], bytes]) -> tuple[int, bytes | None]:
+        j, b, (x0, y0, pw, ph), fast_payload = item
+        refined = _build_delta_from_arrays(sub[b], sub[j], x0, y0, pw, ph, pixels[j], method=6)
+        chosen_payload = refined if len(refined) < len(fast_payload) else fast_payload
+        if len(chosen_payload) >= len(sub[j].raw):
+            return j, None
+        parsed = parse_delta_header(chosen_payload)
+        if parsed is None:
+            return j, None
+        patch_offset = parsed[8]
+        patch_arr = _decode_rgba_u8(chosen_payload[patch_offset:])
+        if patch_arr.shape[0] != ph or patch_arr.shape[1] != pw:  # type: ignore[attr-defined]
+            return j, None
+        if sub[j].is_lossless_src:
+            recon = pixels[b].copy()  # type: ignore[attr-defined]
+            recon[y0 : y0 + ph, x0 : x0 + pw] = patch_arr
+            if not _np.array_equal(recon, pixels[j]):
+                return j, None
+        return j, chosen_payload
+
+    out: dict[int, bytes] = {}
+    if jobs > 1 and len(selected) >= 8:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+            for j, payload in pool.map(_polish_and_verify, selected):
+                if payload is not None:
+                    out[sub[j].idx] = payload
+    else:
+        for item in selected:
+            j, payload = _polish_and_verify(item)
+            if payload is not None:
+                out[sub[j].idx] = payload
+    return out
+
+
+def _apply_delta_packing(
+    items: list[tuple[str, bytes]],
+    delta_mode: str,
+    jobs: int,
+) -> tuple[list[tuple[str, bytes]], int]:
+    """Encode eligible repeated frames as depth-1 WOLFDLT2 Mode 1 deltas."""
+    if _np is None:
+        raise RuntimeError("NumPy is required for --delta mode (pip install numpy)")
+
+    by_low = {rel.replace("\\", "/").lstrip("/").lower(): (idx, rel, raw) for idx, (rel, raw) in enumerate(items)}
+    preserved_deltas: dict[int, bytes] = {}
+    for idx, (rel, raw) in enumerate(items):
+        if raw.startswith(DELTA_MAGIC):
+            parsed = parse_delta_header(raw)
+            if parsed is None:
+                raise ValueError(f"invalid existing WOLFDLT2 payload in {rel}")
+            base_path, _cw, _ch, _x, _y, _pw, _ph, base_crc32, _poff = parsed
+            base_hit = by_low.get(base_path.lower())
+            if base_hit is None:
+                raise ValueError(f"existing WOLFDLT2 entry {rel} references missing base {base_path}")
+            _bidx, _brel, base_raw = base_hit
+            if base_raw.startswith(DELTA_MAGIC):
+                raise ValueError(f"existing WOLFDLT2 entry {rel} references nested delta {base_path}")
+            actual_crc = zlib.crc32(base_raw) & 0xFFFFFFFF
+            if actual_crc != base_crc32:
+                raise ValueError(
+                    f"existing WOLFDLT2 entry {rel} base CRC mismatch: expected {base_crc32:08X}, got {actual_crc:08X}"
+                )
+            preserved_deltas[idx] = raw
+
+    if jobs > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+            cands = list(pool.map(lambda kv: _prepare_delta_candidate(kv[0], kv[1][0], kv[1][1]), enumerate(items)))
+    else:
+        cands = [_prepare_delta_candidate(idx, rel, raw) for idx, (rel, raw) in enumerate(items)]
+
+    buckets: dict[tuple[str, int, int], list[_DeltaCandidate]] = {}
+    for c in cands:
+        if c.eligible and c.idx not in preserved_deltas:
+            buckets.setdefault((c.dir_key, c.width, c.height), []).append(c)
+
+    work_buckets = sorted([group for group in buckets.values() if len(group) >= 2], key=lambda g: -len(g))
+    new_deltas: dict[int, bytes] = {}
+    for group in work_buckets:
+        if len(group) >= 16:
+            new_deltas.update(_solve_delta_bucket(group, delta_mode, jobs=jobs))
+    small_buckets = [group for group in work_buckets if len(group) < 16]
+    if jobs > 1 and small_buckets:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+            for res in pool.map(lambda g: _solve_delta_bucket(g, delta_mode, jobs=1), small_buckets):
+                new_deltas.update(res)
+    else:
+        for group in small_buckets:
+            new_deltas.update(_solve_delta_bucket(group, delta_mode, jobs=1))
+
+    final_items: list[tuple[str, bytes]] = []
+    for idx, (rel, raw) in enumerate(items):
+        if idx in preserved_deltas:
+            final_items.append((rel, preserved_deltas[idx]))
+        elif idx in new_deltas:
+            final_items.append((rel, new_deltas[idx]))
+        else:
+            final_items.append((rel, raw))
+    return final_items, len(preserved_deltas) + len(new_deltas)
 
 
 def write_pak(entries: list[tuple[str, bytes]], out_path: Path) -> tuple[int, int]:
@@ -437,12 +932,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Pixel-exact lossless WebP repack for PNG/BMP; JPG/audio stay byte-identical & skip MapChip",
     )
     parser.add_argument("--keep-mapchip", action="store_true", help="Retain MapChip/ entries under --slim or --lossless")
+    parser.add_argument("--delta", action="store_true", help="Enable WOLFDLT2 Mode 1 lossless WebP rect-patch delta compression (requires --lossless)")
+    parser.add_argument("--delta-mode", choices=["exact", "png-only"], default="exact", help="Delta target scope under --delta (default: exact)")
     parser.add_argument("--effects-quality", type=int, default=90, help="WebP quality for BattleEffect/* under --slim")
-    parser.add_argument("--jobs", type=int, default=max(1, min(8, os.cpu_count() or 4)), help="Worker threads for --slim")
+    parser.add_argument("--jobs", type=int, default=max(1, min(8, os.cpu_count() or 4)), help="Worker threads for --slim/--lossless/--delta")
     args = parser.parse_args(argv)
 
-    if args.hd_root and (args.slim or args.lossless or args.extra_root or args.prune_game_data):
-        print("PACK_MEDIA_ERROR --slim/--lossless/--extra-root/--prune-game-data cannot be combined with --hd-root", file=sys.stderr)
+    if args.delta and not args.lossless:
+        print("PACK_MEDIA_ERROR --delta requires --lossless", file=sys.stderr)
+        return 2
+
+    if args.hd_root and (args.slim or args.lossless or args.delta or args.extra_root or args.prune_game_data):
+        print("PACK_MEDIA_ERROR --slim/--lossless/--delta/--extra-root/--prune-game-data cannot be combined with --hd-root", file=sys.stderr)
         return 2
 
     if args.hd_root:
@@ -487,7 +988,7 @@ def main(argv: list[str] | None = None) -> int:
         raw_items = [(rel, data) for rel, data in raw_items if not rel.lower().startswith("mapchip/")]
 
     orig_total = sum(len(d) for _, d in raw_items)
-    stats = {"webp": 0, "webp_lossless": 0, "ogg": 0, "kept": 0}
+    stats = {"webp": 0, "webp_lossless": 0, "ogg": 0, "kept": 0, "delta": 0}
 
     if args.lossless:
         try:
@@ -495,6 +996,9 @@ def main(argv: list[str] | None = None) -> int:
         except ImportError:
             print("PACK_MEDIA_ERROR --lossless requires Pillow (pip install pillow)", file=sys.stderr)
             return 2
+    if args.delta and _np is None:
+        print("PACK_MEDIA_ERROR --delta requires NumPy (pip install numpy)", file=sys.stderr)
+        return 2
 
     if args.slim or args.lossless:
         ffmpeg_bin = shutil.which("ffmpeg")
@@ -512,19 +1016,23 @@ def main(argv: list[str] | None = None) -> int:
         for rel, data, kind in results:
             final_items.append((rel, data))
             stats[kind] += 1
+        if args.delta:
+            final_items, delta_count = _apply_delta_packing(final_items, args.delta_mode, args.jobs)
+            stats["delta"] = delta_count
     else:
         final_items = raw_items
         stats["kept"] = len(final_items)
 
     count, packed_raw = write_pak(final_items, args.out)
     pak_size = args.out.stat().st_size
-    pack_mode = "lossless" if args.lossless else ("slim" if args.slim else "copy")
+    pack_mode = "lossless-delta" if args.delta else ("lossless" if args.lossless else ("slim" if args.slim else "copy"))
     print(
         f"PACK_MEDIA_OK entries={count} mode={pack_mode} slim={args.slim} lossless={args.lossless} "
+        f"delta={args.delta} delta_mode={args.delta_mode if args.delta else 'none'} "
         f"extra={extra_added} pruned={pruned_count} "
         f"orig_bytes={orig_total} packed_bytes={packed_raw} pak_bytes={pak_size} "
         f"webp={stats['webp']} webp_lossless={stats['webp_lossless']} "
-        f"ogg={stats['ogg']} kept={stats['kept']}"
+        f"ogg={stats['ogg']} kept={stats['kept']} deltas={stats['delta']}"
     )
     return 0
 

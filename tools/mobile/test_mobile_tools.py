@@ -1588,6 +1588,142 @@ class MobileToolsTest(unittest.TestCase):
             self.assertEqual(rc2, 0)
             self.assertEqual(dict(pack_media.read_pak_entries(pak2)), entries1)
 
+    def test_pack_media_delta_exact_and_png_only_and_guardrails(self) -> None:
+        from io import BytesIO
+        import zlib
+        import numpy as np
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            root = t / "assets"
+            (root / "cg").mkdir(parents=True)
+            (root / "BattleEffect").mkdir(parents=True)
+            (root / "SystemFile").mkdir(parents=True)
+
+            # 1. PNG pair where RGB differs under transparent Alpha=0 (exposes Pillow getbbox() bug).
+            rng = np.random.default_rng(42)
+            arr_base = rng.integers(0, 256, (256, 256, 4), dtype=np.uint8)
+            arr_base[:32, :32, 3] = 0
+            png_base = Image.fromarray(arr_base, mode="RGBA")
+            arr_var = arr_base.copy()
+            # Modify an opaque patch plus a transparent-alpha RGB-only pixel.
+            arr_var[40:64, 40:64] = (220, 50, 90, 255)
+            arr_var[10, 10] = (255, 0, 128, 0)
+            png_var = Image.fromarray(arr_var, mode="RGBA")
+            png_base.save(root / "cg/ev_01.png", format="PNG")
+            png_var.save(root / "cg/ev_02.png", format="PNG")
+
+            # 2. JPG pair sharing 8x8-MCU-stable background with a distinct 48x48 patch.
+            jpg_arr = np.full((288, 512, 3), 112, dtype=np.uint8)
+            jpg_arr[128:, :] = 64
+            jpg_arr[64:112, 64:112] = rng.integers(30, 220, (48, 48, 3), dtype=np.uint8)
+            jpg_base = Image.fromarray(jpg_arr, mode="RGB")
+            jpg_buf1 = BytesIO()
+            jpg_base.save(jpg_buf1, format="JPEG", quality=92, subsampling=0)
+            jpg_base_bytes = jpg_buf1.getvalue()
+            (root / "cg/bg_a.jpg").write_bytes(jpg_base_bytes)
+
+            jpg_var_arr = jpg_arr.copy()
+            jpg_var_arr[16:48, 16:48] = rng.integers(150, 250, (32, 32, 3), dtype=np.uint8)
+            jpg_var = Image.fromarray(jpg_var_arr, mode="RGB")
+            jpg_buf2 = BytesIO()
+            jpg_var.save(jpg_buf2, format="JPEG", quality=92, subsampling=0)
+            jpg_var_bytes = jpg_buf2.getvalue()
+            (root / "cg/bg_b.jpg").write_bytes(jpg_var_bytes)
+
+            # 3. Excluded prefixes (BattleEffect/, SystemFile/) and >2048px image guardrails.
+            eff = Image.new("RGBA", (256, 256), (90, 90, 90, 255))
+            eff.save(root / "BattleEffect/fx1.png", format="PNG")
+            eff2 = eff.copy()
+            eff2.putpixel((10, 10), (255, 0, 0, 255))
+            eff2.save(root / "BattleEffect/fx2.png", format="PNG")
+
+            sys_a = Image.new("RGBA", (64, 64), (10, 10, 10, 255))
+            sys_b = sys_a.copy()
+            sys_b.putpixel((5, 5), (250, 250, 250, 255))
+            sys_a.save(root / "SystemFile/s1.png", format="PNG")
+            sys_b.save(root / "SystemFile/s2.png", format="PNG")
+
+            wide_a = Image.new("RGB", (2560, 128), (20, 30, 40))
+            wide_b = wide_a.copy()
+            wide_b.putpixel((10, 10), (250, 10, 10))
+            wide_a.save(root / "cg/wide_a.png", format="PNG")
+            wide_b.save(root / "cg/wide_b.png", format="PNG")
+
+            # --delta without --lossless must fail cleanly.
+            bad_rc = pack_media.main(["--root", str(root), "--out", str(t / "bad.pak"), "--delta", "--jobs", "1"])
+            self.assertEqual(bad_rc, 2)
+
+            # Exact mode: PNG pair uses delta (0 pixel diff, catches Alpha=0 RGB diff at (10,10)),
+            # JPG pair uses delta, excluded prefixes & >2048px stay non-delta.
+            exact_pak = t / "exact.pak"
+            rc_exact = pack_media.main(
+                ["--root", str(root), "--out", str(exact_pak), "--lossless", "--delta", "--delta-mode", "exact", "--jobs", "1"]
+            )
+            self.assertEqual(rc_exact, 0)
+            exact_entries = dict(pack_media.read_pak_entries(exact_pak))
+
+            self.assertFalse(exact_entries["BattleEffect/fx1.png"].startswith(pack_media.DELTA_MAGIC))
+            self.assertFalse(exact_entries["BattleEffect/fx2.png"].startswith(pack_media.DELTA_MAGIC))
+            self.assertFalse(exact_entries["SystemFile/s1.png"].startswith(pack_media.DELTA_MAGIC))
+            self.assertFalse(exact_entries["SystemFile/s2.png"].startswith(pack_media.DELTA_MAGIC))
+            self.assertFalse(exact_entries["cg/wide_a.png"].startswith(pack_media.DELTA_MAGIC))
+            self.assertFalse(exact_entries["cg/wide_b.png"].startswith(pack_media.DELTA_MAGIC))
+
+            png_deltas = [k for k in ("cg/ev_01.png", "cg/ev_02.png") if exact_entries[k].startswith(pack_media.DELTA_MAGIC)]
+            self.assertEqual(len(png_deltas), 1)
+            delta_k = png_deltas[0]
+            parsed = pack_media.parse_delta_header(exact_entries[delta_k])
+            self.assertIsNotNone(parsed)
+            base_path, cw, ch, px, py, pw, ph, base_crc, poff = parsed  # type: ignore[misc]
+            self.assertFalse(exact_entries[base_path].startswith(pack_media.DELTA_MAGIC))
+            self.assertEqual(base_crc, zlib.crc32(exact_entries[base_path]) & 0xFFFFFFFF)
+            # Bbox must include (10,10) where Alpha=0 RGB changed as well as (40..64).
+            self.assertLessEqual(px, 10)
+            self.assertLessEqual(py, 10)
+            self.assertGreaterEqual(px + pw, 64)
+            self.assertGreaterEqual(py + ph, 64)
+
+            with Image.open(BytesIO(exact_entries[base_path])) as b_im, Image.open(
+                BytesIO(exact_entries[delta_k][poff:])
+            ) as p_im:
+                recon = np.asarray(b_im.convert("RGBA")).copy()
+                recon[py : py + ph, px : px + pw] = np.asarray(p_im.convert("RGBA"))
+            expected_png = np.asarray((png_var if delta_k == "cg/ev_02.png" else png_base).convert("RGBA"))
+            self.assertTrue(np.array_equal(recon, expected_png))
+
+            # Repacking --from-pak with --lossless or --lossless --delta preserves WOLFDLT2 entries identically.
+            repack_plain = t / "repack_plain.pak"
+            self.assertEqual(
+                pack_media.main(["--from-pak", str(exact_pak), "--lossless", "--out", str(repack_plain), "--jobs", "1"]),
+                0,
+            )
+            self.assertEqual(dict(pack_media.read_pak_entries(repack_plain)), exact_entries)
+
+            repack_delta = t / "repack_delta.pak"
+            self.assertEqual(
+                pack_media.main(
+                    ["--from-pak", str(exact_pak), "--lossless", "--delta", "--out", str(repack_delta), "--jobs", "1"]
+                ),
+                0,
+            )
+            self.assertEqual(dict(pack_media.read_pak_entries(repack_delta)), exact_entries)
+
+            # png-only mode keeps JPG entries byte-identical while still delta-encoding PNGs.
+            png_only_pak = t / "png_only.pak"
+            rc_po = pack_media.main(
+                ["--root", str(root), "--out", str(png_only_pak), "--lossless", "--delta", "--delta-mode", "png-only", "--jobs", "1"]
+            )
+            self.assertEqual(rc_po, 0)
+            po_entries = dict(pack_media.read_pak_entries(png_only_pak))
+            self.assertEqual(po_entries["cg/bg_a.jpg"], jpg_base_bytes)
+            self.assertEqual(po_entries["cg/bg_b.jpg"], jpg_var_bytes)
+            self.assertEqual(
+                sum(1 for k in ("cg/ev_01.png", "cg/ev_02.png") if po_entries[k].startswith(pack_media.DELTA_MAGIC)),
+                1,
+            )
+
     def test_release_tui_config_and_platform_plans(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)

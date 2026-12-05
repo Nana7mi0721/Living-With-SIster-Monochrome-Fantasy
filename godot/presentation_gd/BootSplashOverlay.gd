@@ -310,7 +310,12 @@ static func _load_loose_logo(work_all: String, stem: String) -> Texture2D:
 
 static func _read_logo_from_pak(reader: Object, stem: String) -> Texture2D:
 	for ext in LOGO_EXTENSIONS:
-		var raw: Variant = reader.Read("SystemFile/%s.%s" % [stem, ext])
+		var path := "SystemFile/%s.%s" % [stem, ext]
+		if reader.has_method("ReadImage"):
+			var img = reader.ReadImage(path)
+			if img is Image and not (img as Image).is_empty():
+				return ImageTexture.create_from_image(img as Image)
+		var raw: Variant = reader.Read(path)
 		if raw is PackedByteArray and not (raw as PackedByteArray).is_empty():
 			var tex := decode_image_texture(raw as PackedByteArray, ext)
 			if tex != null:

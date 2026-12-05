@@ -366,9 +366,14 @@ def audit_cross_platform(
                         try:
                             hd_bytes = read_pak_entry_bytes(hd_pak_path, hd_toc[hd_rel])
                             base_bytes = read_pak_entry_bytes(media_pak_path, pak_toc[base_1x_key])
-                            with Image.open(io.BytesIO(hd_bytes)) as img_hd, Image.open(io.BytesIO(base_bytes)) as img_1x:
+                            with Image.open(io.BytesIO(hd_bytes)) as img_hd:
                                 w_hd, h_hd = img_hd.size
-                                w_1x, h_1x = img_1x.size
+                            delta_hdr = pack_media.parse_delta_header(base_bytes)
+                            if delta_hdr is not None:
+                                w_1x, h_1x = delta_hdr[1], delta_hdr[2]
+                            else:
+                                with Image.open(io.BytesIO(base_bytes)) as img_1x:
+                                    w_1x, h_1x = img_1x.size
                         except Exception as exc:  # noqa: BLE001
                             msg = f"HD decode failed for {raw_key}: {exc}"
                             hd_mismatches.append(msg)

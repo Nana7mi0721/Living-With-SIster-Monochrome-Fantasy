@@ -7,6 +7,7 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
 using Godot;
+using Lwsmf.Core;
 
 namespace Lwsmf.Presentation;
 
@@ -32,6 +33,10 @@ public partial class MediaPakReader : RefCounted
     private const int LargePoolMaxBytes = 16 * 1024 * 1024;
     private const int DesktopLargePoolMaxSlots = 2;
     private const int MobileLargePoolMaxSlots = 1;
+    private const int DesktopBaseImageCacheMaxSlots = 8;
+    private const long DesktopBaseImageCacheMaxBytes = 16L * 1024 * 1024;
+    private const int MobileBaseImageCacheMaxSlots = 2;
+    private const long MobileBaseImageCacheMaxBytes = 6L * 1024 * 1024;
     private const ulong MaxIndexBytes = 64UL * 1024 * 1024;
     private const ulong MaxEntryBytes = 256UL * 1024 * 1024;
     private const ulong Golden = 0x9E3779B97F4A7C15UL;
@@ -153,25 +158,60 @@ public partial class MediaPakReader : RefCounted
         }
     }
 
+    private sealed class BaseImageCacheEntry
+    {
+        public string Key = "";
+        public Image Image = null!;
+        public long Bytes;
+    }
+
     private readonly object _gate = new();
     private readonly object _largePoolGate = new();
+    private readonly object _baseCacheGate = new();
     private readonly byte[]?[] _largeBufferPool;
+    private readonly LinkedList<BaseImageCacheEntry> _baseImageLru = new();
+    private readonly Dictionary<string, LinkedListNode<BaseImageCacheEntry>> _baseImageMap = new(StringComparer.Ordinal);
+    private readonly int _baseImageCacheMaxSlots;
+    private readonly long _baseImageCacheMaxBytes;
+    private long _baseImageCacheBytes;
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.OrdinalIgnoreCase);
     private IPakReaderStream? _file;
     private string _packPath = "";
     private string _lastError = "";
 
-    public MediaPakReader() : this(ResolveLargePoolMaxSlots(IsMobileRuntime()))
+    public MediaPakReader() : this(IsMobileRuntime())
     {
     }
 
-    internal MediaPakReader(int largePoolMaxSlots)
+    private MediaPakReader(bool isMobile) : this(
+        ResolveLargePoolMaxSlots(isMobile),
+        ResolveBaseImageCacheMaxSlots(isMobile),
+        ResolveBaseImageCacheMaxBytes(isMobile))
+    {
+    }
+
+    internal MediaPakReader(int largePoolMaxSlots) : this(
+        largePoolMaxSlots,
+        ResolveBaseImageCacheMaxSlots(largePoolMaxSlots <= MobileLargePoolMaxSlots),
+        ResolveBaseImageCacheMaxBytes(largePoolMaxSlots <= MobileLargePoolMaxSlots))
+    {
+    }
+
+    internal MediaPakReader(int largePoolMaxSlots, int baseImageCacheMaxSlots, long baseImageCacheMaxBytes)
     {
         _largeBufferPool = new byte[Math.Max(1, largePoolMaxSlots)][];
+        _baseImageCacheMaxSlots = Math.Max(0, baseImageCacheMaxSlots);
+        _baseImageCacheMaxBytes = Math.Max(0L, baseImageCacheMaxBytes);
     }
 
     internal static int ResolveLargePoolMaxSlots(bool isMobile) =>
         isMobile ? MobileLargePoolMaxSlots : DesktopLargePoolMaxSlots;
+
+    internal static int ResolveBaseImageCacheMaxSlots(bool isMobile) =>
+        isMobile ? MobileBaseImageCacheMaxSlots : DesktopBaseImageCacheMaxSlots;
+
+    internal static long ResolveBaseImageCacheMaxBytes(bool isMobile) =>
+        isMobile ? MobileBaseImageCacheMaxBytes : DesktopBaseImageCacheMaxBytes;
 
     private static bool IsMobileRuntime()
     {
@@ -188,6 +228,26 @@ public partial class MediaPakReader : RefCounted
     }
 
     internal int LargeBufferPoolCapacity => _largeBufferPool.Length;
+
+    internal int BaseImageCacheCapacity => _baseImageCacheMaxSlots;
+
+    internal long BaseImageCacheBudgetBytes => _baseImageCacheMaxBytes;
+
+    internal int BaseImageCacheCount()
+    {
+        lock (_baseCacheGate)
+        {
+            return _baseImageLru.Count;
+        }
+    }
+
+    internal long BaseImageCacheBytes()
+    {
+        lock (_baseCacheGate)
+        {
+            return _baseImageCacheBytes;
+        }
+    }
 
     internal int RetainedLargeBufferCount()
     {
@@ -361,10 +421,11 @@ public partial class MediaPakReader : RefCounted
         }
     }
 
-    /// <summary>Releases retained large scratch buffers to lower peak managed memory.</summary>
+    /// <summary>Releases retained large scratch buffers and cached delta base images.</summary>
     public void TrimBufferPool()
     {
         ClearLargeBufferPool();
+        ClearBaseImageCache();
     }
 
     private static bool IsVirtualGodotPath(string path) =>
@@ -381,6 +442,7 @@ public partial class MediaPakReader : RefCounted
         _entries.Clear();
         _packPath = "";
         ClearLargeBufferPool();
+        ClearBaseImageCache();
     }
 
     /// <summary>Canonical paths in index order.</summary>
@@ -475,41 +537,261 @@ public partial class MediaPakReader : RefCounted
     /// <summary>
     /// Decodes one packed image directly via a pooled byte buffer so large 2x textures do
     /// not churn the .NET LOH or cross the GDScript boundary as PackedByteArray copies.
+    /// Supports <c>WOLFDLT2</c> Mode 1 rectangular patch deltas backed by an internal base LRU.
     /// </summary>
-    public Image? ReadImage(string name)
+    public Image? ReadImage(string name) => ReadImageInternal(name, 0, expectedCrc: null);
+
+    private Image? ReadImageInternal(string name, int depth, uint? expectedCrc)
     {
+        WolfDeltaHeader deltaHeader = default;
+        bool isDelta = false;
+        Entry entry;
+        Image? patchOrFullImage;
+
         byte[]? rented = null;
         try
         {
-            if (!TryReadAndDecodeEntry(name, out Entry entry, out rented, out int size))
+            if (!TryReadAndDecodeEntry(name, out entry, out rented, out int size))
             {
+                return null;
+            }
+            if (expectedCrc.HasValue && entry.Crc != expectedCrc.Value)
+            {
+                SetLastError(
+                    $"media pack delta base CRC mismatch for {entry.Path}: expected {expectedCrc.Value:X8}, got {entry.Crc:X8}");
                 return null;
             }
 
-            Span<byte> span = rented.AsSpan(0, size);
-            string format = SniffImageFormat(span, Path.GetExtension(entry.Path));
-            var image = new Image();
-            Error err = format switch
+            ReadOnlySpan<byte> span = rented.AsSpan(0, size);
+            if (WolfDeltaHeader.HasMagic(span))
             {
-                "png" => image.LoadPngFromBuffer(span),
-                "jpg" or "jpeg" => image.LoadJpgFromBuffer(span),
-                "webp" => image.LoadWebpFromBuffer(span),
-                "bmp" => image.LoadBmpFromBuffer(span),
-                "tga" => image.LoadTgaFromBuffer(span),
-                _ => Error.FileUnrecognized
-            };
-            if (err != Error.Ok)
-            {
-                image.Dispose();
-                SetLastError($"failed to decode image {entry.Path} ({format}): {err}");
-                return null;
+                if (depth > 0)
+                {
+                    SetLastError($"nested delta image is not supported: {entry.Path}");
+                    return null;
+                }
+                if (!WolfDeltaHeader.TryParse(span, out deltaHeader, out string parseError))
+                {
+                    SetLastError($"invalid delta header in {entry.Path}: {parseError}");
+                    return null;
+                }
+                ReadOnlySpan<byte> patchSpan = span.Slice(deltaHeader.PatchOffset);
+                patchOrFullImage = DecodeStandardImage(patchSpan, "", $"{entry.Path} (patch)");
+                if (patchOrFullImage == null)
+                {
+                    return null;
+                }
+                if (patchOrFullImage.GetWidth() != deltaHeader.PatchWidth
+                    || patchOrFullImage.GetHeight() != deltaHeader.PatchHeight)
+                {
+                    int actualW = patchOrFullImage.GetWidth();
+                    int actualH = patchOrFullImage.GetHeight();
+                    patchOrFullImage.Dispose();
+                    SetLastError(
+                        $"delta patch size mismatch in {entry.Path}: expected {deltaHeader.PatchWidth}x{deltaHeader.PatchHeight}, got {actualW}x{actualH}");
+                    return null;
+                }
+                isDelta = true;
             }
-            SetLastError("");
-            return image;
+            else
+            {
+                patchOrFullImage = DecodeStandardImage(span, Path.GetExtension(entry.Path), entry.Path);
+                if (patchOrFullImage == null)
+                {
+                    return null;
+                }
+                SetLastError("");
+                return patchOrFullImage;
+            }
         }
         finally
         {
             ReturnBuffer(rented);
+        }
+
+        if (!isDelta || patchOrFullImage == null)
+        {
+            return null;
+        }
+
+        // Resolve delta base strictly inside the open media.pak instance and verify its index CRC-32.
+        Entry? baseEntry;
+        lock (_gate)
+        {
+            if (_file == null)
+            {
+                patchOrFullImage.Dispose();
+                SetLastError("media pack is not open");
+                return null;
+            }
+            if (!TryFind(deltaHeader.BasePath, out baseEntry) || baseEntry == null)
+            {
+                patchOrFullImage.Dispose();
+                SetLastError($"delta base not found in pack for {entry.Path}: {deltaHeader.BasePath}");
+                return null;
+            }
+            if (baseEntry.Crc != deltaHeader.BaseCrc32)
+            {
+                patchOrFullImage.Dispose();
+                SetLastError(
+                    $"delta base CRC mismatch for {entry.Path} -> {baseEntry.Path}: expected {deltaHeader.BaseCrc32:X8}, got {baseEntry.Crc:X8}");
+                return null;
+            }
+        }
+
+        string cacheKey = $"{baseEntry.Path}\0{baseEntry.Crc:X8}";
+        if (!TryRentClonedBaseImage(cacheKey, out Image? canvas) || canvas == null)
+        {
+            Image? decodedBase = ReadImageInternal(baseEntry.Path, depth + 1, deltaHeader.BaseCrc32);
+            if (decodedBase == null)
+            {
+                patchOrFullImage.Dispose();
+                return null;
+            }
+            if (decodedBase.GetWidth() != deltaHeader.CanvasWidth
+                || decodedBase.GetHeight() != deltaHeader.CanvasHeight)
+            {
+                int baseW = decodedBase.GetWidth();
+                int baseH = decodedBase.GetHeight();
+                decodedBase.Dispose();
+                patchOrFullImage.Dispose();
+                SetLastError(
+                    $"delta base size mismatch for {entry.Path}: expected {deltaHeader.CanvasWidth}x{deltaHeader.CanvasHeight}, got {baseW}x{baseH}");
+                return null;
+            }
+            canvas = CacheAndCloneBaseImage(cacheKey, decodedBase);
+        }
+        else if (canvas.GetWidth() != deltaHeader.CanvasWidth
+                 || canvas.GetHeight() != deltaHeader.CanvasHeight)
+        {
+            int baseW = canvas.GetWidth();
+            int baseH = canvas.GetHeight();
+            canvas.Dispose();
+            patchOrFullImage.Dispose();
+            SetLastError(
+                $"cached delta base size mismatch for {entry.Path}: expected {deltaHeader.CanvasWidth}x{deltaHeader.CanvasHeight}, got {baseW}x{baseH}");
+            return null;
+        }
+
+        if (canvas.GetFormat() != patchOrFullImage.GetFormat())
+        {
+            canvas.Convert(Image.Format.Rgba8);
+            patchOrFullImage.Convert(Image.Format.Rgba8);
+        }
+        canvas.BlitRect(
+            patchOrFullImage,
+            new Rect2I(0, 0, deltaHeader.PatchWidth, deltaHeader.PatchHeight),
+            new Vector2I(deltaHeader.PatchX, deltaHeader.PatchY));
+        patchOrFullImage.Dispose();
+        SetLastError("");
+        return canvas;
+    }
+
+    private Image? DecodeStandardImage(ReadOnlySpan<byte> span, string fallbackExtension, string label)
+    {
+        string format = SniffImageFormat(span, fallbackExtension);
+        var image = new Image();
+        Error err = format switch
+        {
+            "png" => image.LoadPngFromBuffer(span),
+            "jpg" or "jpeg" => image.LoadJpgFromBuffer(span),
+            "webp" => image.LoadWebpFromBuffer(span),
+            "bmp" => image.LoadBmpFromBuffer(span),
+            "tga" => image.LoadTgaFromBuffer(span),
+            _ => Error.FileUnrecognized
+        };
+        if (err != Error.Ok)
+        {
+            image.Dispose();
+            SetLastError($"failed to decode image {label} ({format}): {err}");
+            return null;
+        }
+        return image;
+    }
+
+    private static long EstimateImageBytes(Image image)
+    {
+        long dataSize = image.GetDataSize();
+        if (dataSize > 0)
+            return dataSize;
+        int bpp = image.GetFormat() switch
+        {
+            Image.Format.L8 or Image.Format.R8 => 1,
+            Image.Format.La8 or Image.Format.Rg8 => 2,
+            Image.Format.Rgb8 => 3,
+            _ => 4
+        };
+        return (long)Math.Max(0, image.GetWidth()) * Math.Max(0, image.GetHeight()) * bpp;
+    }
+
+    private bool TryRentClonedBaseImage(string cacheKey, out Image? cloned)
+    {
+        cloned = null;
+        if (_baseImageCacheMaxSlots <= 0 || _baseImageCacheMaxBytes <= 0)
+            return false;
+        lock (_baseCacheGate)
+        {
+            if (!_baseImageMap.TryGetValue(cacheKey, out LinkedListNode<BaseImageCacheEntry>? node))
+                return false;
+            _baseImageLru.Remove(node);
+            _baseImageLru.AddLast(node);
+            cloned = (Image)node.Value.Image.Duplicate();
+            return true;
+        }
+    }
+
+    private Image CacheAndCloneBaseImage(string cacheKey, Image decodedBase)
+    {
+        long imgBytes = EstimateImageBytes(decodedBase);
+        if (_baseImageCacheMaxSlots <= 0 || _baseImageCacheMaxBytes <= 0 || imgBytes <= 0 || imgBytes > _baseImageCacheMaxBytes)
+            return decodedBase;
+
+        lock (_baseCacheGate)
+        {
+            if (_baseImageMap.TryGetValue(cacheKey, out LinkedListNode<BaseImageCacheEntry>? existing))
+            {
+                _baseImageLru.Remove(existing);
+                _baseImageLru.AddLast(existing);
+                decodedBase.Dispose();
+                return (Image)existing.Value.Image.Duplicate();
+            }
+
+            var entry = new BaseImageCacheEntry
+            {
+                Key = cacheKey,
+                Image = decodedBase,
+                Bytes = imgBytes
+            };
+            LinkedListNode<BaseImageCacheEntry> node = _baseImageLru.AddLast(entry);
+            _baseImageMap[cacheKey] = node;
+            _baseImageCacheBytes += imgBytes;
+
+            while (_baseImageLru.Count > _baseImageCacheMaxSlots || _baseImageCacheBytes > _baseImageCacheMaxBytes)
+            {
+                LinkedListNode<BaseImageCacheEntry>? oldest = _baseImageLru.First;
+                if (oldest == null)
+                    break;
+                _baseImageLru.RemoveFirst();
+                _baseImageMap.Remove(oldest.Value.Key);
+                _baseImageCacheBytes = Math.Max(0L, _baseImageCacheBytes - oldest.Value.Bytes);
+                oldest.Value.Image.Dispose();
+            }
+
+            return (Image)decodedBase.Duplicate();
+        }
+    }
+
+    private void ClearBaseImageCache()
+    {
+        lock (_baseCacheGate)
+        {
+            foreach (BaseImageCacheEntry entry in _baseImageLru)
+            {
+                entry.Image.Dispose();
+            }
+            _baseImageLru.Clear();
+            _baseImageMap.Clear();
+            _baseImageCacheBytes = 0;
         }
     }
 
