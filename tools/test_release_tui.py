@@ -691,10 +691,20 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             ipa = root / "engine.ipa"
             ipa.write_bytes(b"ipa")
 
+            cfg_default = release_tui.ReleaseConfig()
+            self.assertEqual(cfg_default.media_mode, "lossless")
+            self.assertTrue(cfg_default.media_delta)
+            cfg_copy_auto = release_tui.ReleaseConfig(media_mode="copy")
+            self.assertFalse(cfg_copy_auto.media_delta)
+
             fp_no_delta = release_tui.compute_lossless_media_fingerprint(root, use_delta=False)
             fp_delta = release_tui.compute_lossless_media_fingerprint(root, use_delta=True)
             self.assertNotEqual(fp_no_delta, fp_delta)
+            self.assertEqual(release_tui.compute_lossless_media_fingerprint(root), fp_delta)
 
+            rebuild_default = release_tui.build_rebuild_media_command(root)
+            self.assertIn("--lossless", rebuild_default)
+            self.assertIn("--delta", rebuild_default)
             rebuild_cmd = release_tui.build_rebuild_media_command(root, "lossless", media_delta=True)
             self.assertIn("--lossless", rebuild_cmd)
             self.assertIn("--delta", rebuild_cmd)
@@ -755,6 +765,18 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                 mock.patch.object(release_tui, "collect_environment", return_value=fake_env),
             ):
                 self.assertEqual(
+                    release_tui.main(["--plan", "--build", "windows"]),
+                    0,
+                )
+                self.assertEqual(
+                    release_tui.main(["--plan", "--build", "windows", "--no-delta"]),
+                    0,
+                )
+                self.assertEqual(
+                    release_tui.main(["--plan", "--build", "windows", "--media-mode", "copy"]),
+                    0,
+                )
+                self.assertEqual(
                     release_tui.main(["--plan", "--build", "windows", "--media-mode", "copy", "--delta"]),
                     2,
                 )
@@ -763,15 +785,36 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                     2,
                 )
 
+            # run_deep_diagnostics passes --pruned when media.pak has no MapChip.
+            ui = release_tui.UI()
+            seen_diag_cmds: list[list[str]] = []
+            with (
+                mock.patch.object(release_tui, "collect_environment", return_value=fake_env),
+                mock.patch.object(
+                    release_tui,
+                    "run_streaming_command",
+                    side_effect=lambda cmd, *_args, **_kw: seen_diag_cmds.append(list(cmd)) or (0, 0.1),
+                ),
+                mock.patch.object(release_tui, "inspect_publish_dir", return_value=(root / "_publish", [], [])),
+                mock.patch.object(ui, "print"),
+            ):
+                self.assertEqual(release_tui.run_deep_diagnostics(root, ui), 0)
+            cross_cmd = next(c for c in seen_diag_cmds if "audit_cross_platform_assets.py" in " ".join(c))
+            self.assertIn("--pruned", cross_cmd)
+
             bash_bin = toolchain_env.find_bash_bin()
             if bash_bin:
-                import subprocess
-
                 repo_root = Path(__file__).resolve().parents[1]
-                for rel_sh in ("tools/package_release.sh", "tools/package_android.sh"):
+                bash_env = os.environ.copy()
+                bash_env["CHERE_INVOKING"] = "1"
+                if not bash_env.get("PYTHON_BIN"):
+                    bash_env["PYTHON_BIN"] = toolchain_env.to_bash_path(sys.executable)
+                for rel_sh in ("tools/package_release.sh", "tools/package_android.sh", "tools/package_ios.sh"):
+                    script_arg = toolchain_env.to_bash_path(repo_root / rel_sh)
                     proc = subprocess.run(
-                        [bash_bin, rel_sh, "--delta"],
+                        [bash_bin, script_arg, "--delta"],
                         cwd=str(repo_root),
+                        env=bash_env,
                         capture_output=True,
                         text=True,
                         encoding="utf-8",
@@ -779,6 +822,17 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                     )
                     self.assertEqual(proc.returncode, 2, msg=(rel_sh, proc.stdout, proc.stderr))
                     self.assertIn("--delta requires --lossless", proc.stderr)
+
+                    proc_slim = subprocess.run(
+                        [bash_bin, script_arg, "--slim"],
+                        cwd=str(repo_root),
+                        env=bash_env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        check=False,
+                    )
+                    self.assertEqual(proc_slim.returncode, 2, msg=(rel_sh, proc_slim.stdout, proc_slim.stderr))
 
 
 if __name__ == "__main__":

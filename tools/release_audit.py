@@ -49,6 +49,9 @@ FORBIDDEN_STAGE_DIRS = [
     "work/all/MapChip",
     "work/all/MapData",
     "work/all/SystemFile",
+    "work/all/mods",
+    "work/all/.cache",
+    "mods",
 ]
 
 PRIVACY_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -347,12 +350,10 @@ def repo_scan(repo_root: Path) -> list[str]:
         "README",
         ".github/",
         "converter/",
-        "docs/ARCHITECTURE.md",
-        "docs/engine/",
-        "docs/godot/",
-        "docs/release/",
+        "docs/BASELINE.json",
         "godot/addons/",
         "godot/core_cs/",
+        "godot/core_cs.Tests/",
         "godot/platform/",
         "godot/presentation/",
         "godot/presentation_gd/",
@@ -366,10 +367,6 @@ def repo_scan(repo_root: Path) -> list[str]:
         "oracle/",
         "tools/",
     )
-    skip_exact = {
-        "docs/godot/PRE_RELEASE_ORCHESTRATOR_AUDIT.md",
-        "docs/godot/audit/GEMINI_AUDIT_AND_PLAN_2026-11-14.md",
-    }
     text_exts = {
         ".cs", ".gd", ".py", ".sh", ".ps1", ".cfg", ".godot", ".csproj",
         ".yml", ".yaml", ".md", ".txt", ".bat", ".tscn", ".rs", ".toml", ".json",
@@ -377,7 +374,7 @@ def repo_scan(repo_root: Path) -> list[str]:
     }
     extra_patterns = _load_local_privacy_patterns(repo_root, errors)
     for rel in candidates:
-        if not rel or rel in skip_exact:
+        if not rel:
             continue
         if not rel.startswith(include_prefixes):
             continue

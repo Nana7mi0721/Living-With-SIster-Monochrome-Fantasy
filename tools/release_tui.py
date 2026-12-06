@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Interactive TUI & CLI release packager for LWSMF (Windows / Android / iOS).
 
-Uses true-lossless compressed media (`--lossless`) as the standard release baseline
-and intentionally omits lossy `--slim` presets.
+Uses true-lossless WebP + WOLFDLT2 Modes 1-3 delta compression (`--lossless --delta`)
+as the default release media baseline.
 """
 from __future__ import annotations
 
@@ -88,7 +88,7 @@ def inspect_publish_dir(repo_root: Path, platform_name: str = "all") -> tuple[Pa
 class ReleaseConfig:
     version: str = "0.1.0"
     media_mode: str = "lossless"
-    media_delta: bool = False
+    media_delta: bool | None = None
     brotli: bool = True
     win_installer: bool = True
     include_hd: bool = False
@@ -104,6 +104,11 @@ class ReleaseConfig:
     android_key_pass: str = ""
     ios_engine_ipa: str = ""
     allow_placeholder_icons: bool = False
+
+    def __post_init__(self) -> None:
+        if self.media_delta is None:
+            resolved_mode = self.media_mode if self.media_mode in VALID_MEDIA_MODES else "lossless"
+            self.media_delta = resolved_mode == "lossless"
 
     def normalized(self) -> "ReleaseConfig":
         ver = self.version.strip() or "0.1.0"
@@ -434,7 +439,7 @@ def shared_lossless_media_pak_path(repo_root: Path) -> Path:
     return repo_root / "work/out/release_shared/media-lossless.pak"
 
 
-def compute_lossless_media_fingerprint(repo_root: Path, use_delta: bool = False) -> str:
+def compute_lossless_media_fingerprint(repo_root: Path, use_delta: bool = True) -> str:
     """Compute content SHA-256 fingerprint across pack_media.py, work/all/media.pak, and work/all/SystemFile/*."""
     digest = hashlib.sha256()
     digest.update(b"delta=1\0" if use_delta else b"delta=0\0")
@@ -462,7 +467,7 @@ def compute_lossless_media_fingerprint(repo_root: Path, use_delta: bool = False)
     return digest.hexdigest()
 
 
-def ensure_shared_lossless_media_pak(repo_root: Path, ui: "UI", use_delta: bool = False) -> Path | None:
+def ensure_shared_lossless_media_pak(repo_root: Path, ui: "UI", use_delta: bool = True) -> Path | None:
     """Build or reuse cached lossless media.pak for multi-target runs."""
     shared_pak = shared_lossless_media_pak_path(repo_root)
     meta_path = shared_pak.with_name(shared_pak.name + ".meta.json")
@@ -524,8 +529,13 @@ def write_sha256sums(out_dir: Path, pattern: str = "*.ipa") -> Path | None:
     return dest
 
 
-def build_rebuild_media_command(repo_root: Path, media_mode: str = "lossless", media_delta: bool = False) -> list[str]:
-    if media_delta and media_mode != "lossless":
+def build_rebuild_media_command(
+    repo_root: Path,
+    media_mode: str = "lossless",
+    media_delta: bool | None = None,
+) -> list[str]:
+    effective_delta = (media_mode == "lossless") if media_delta is None else bool(media_delta)
+    if effective_delta and media_mode != "lossless":
         raise ValueError("--delta requires media_mode='lossless'")
     cmd = [
         sys.executable,
@@ -539,7 +549,7 @@ def build_rebuild_media_command(repo_root: Path, media_mode: str = "lossless", m
     ]
     if media_mode == "lossless":
         cmd.append("--lossless")
-        if media_delta:
+        if effective_delta:
             cmd.append("--delta")
     return cmd
 
@@ -901,7 +911,7 @@ class UI:
         self.console.print(status_table)
 
         mode_label = (
-            ("真无损 WebP + WOLFDLT2 差分（标准版）" if cfg.media_delta else "真无损 WebP 压缩（标准版，无损像素校验）")
+            ("真无损 WebP + WOLFDLT2 Modes 1-3 差分（默认）" if cfg.media_delta else "真无损 WebP（无差分）")
             if cfg.media_mode == "lossless"
             else "原字节直通（不重编码）"
         )
@@ -916,7 +926,7 @@ class UI:
             f"[bold]2× HD 层:[/bold] {'[green]附加[/green]' if cfg.include_hd else '[dim]关闭[/dim]'}\n"
             f"[bold]缺失图标占位:[/bold] {'[yellow]允许[/yellow]' if cfg.allow_placeholder_icons else '[green]禁止（严格）[/green]'}"
         )
-        self.console.print(Panel(cfg_lines, title="当前发包配置（已禁有损 slim 档）", border_style="blue", box=box.ROUNDED))
+        self.console.print(Panel(cfg_lines, title="当前发包配置", border_style="blue", box=box.ROUNDED))
 
     def render_menu(self) -> None:
         items = [
@@ -925,7 +935,7 @@ class UI:
             ("3", "仅导出 Android arm64 APK（自动剥离静态库 + 16KB 对齐 + v2/v3 签名）", "cyan"),
             ("4", "iOS arm64 打包（一键触发/拉取 GitHub Actions 引擎壳 + 真无损数据与正式图标注入）", "cyan"),
             ("5", "修改发包配置（版本号 / 无损或直通 / Brotli / Setup / 模板 / 签名 / 占位图标）", "yellow"),
-            ("6", "从零按活体清单剪枝并重建真无损 work/all/media.pak", "magenta"),
+            ("6", "从零按活体清单剪枝并重建 Modes 1-3 差分无损 work/all/media.pak", "magenta"),
             ("7", "环境与素材深度体检（env_check + 隐私扫描 + 跨平台素材一致性 + _publish 清单）", "white"),
             ("8", "校验与查看 dist/ 产物（PE/Setup 烟测 + APK 图标/16KB + ZIP CRC + 三端哈希）", "white"),
             ("9", "修复工作区 NTFS 完整性级别（Medium IL，支持目录选择与提权重试）", "dim"),
@@ -1176,7 +1186,7 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
         ui.print(Rule("配置发包参数") if HAS_RICH else "\n--- 配置发包参数 ---")
         options = [
             f"[1] 版本号                  : {cfg.version}",
-            f"[2] 媒体压缩模式            : {('真无损 WebP + WOLFDLT2 差分' if cfg.media_delta else '真无损 WebP（标准版）') if cfg.media_mode == 'lossless' else '原字节直通'}",
+            f"[2] 媒体压缩模式            : {('真无损 WebP + WOLFDLT2 Modes 1-3 差分（默认）' if cfg.media_delta else '真无损 WebP（无差分）') if cfg.media_mode == 'lossless' else '原字节直通'}",
             f"[3] game_data Brotli 压缩   : {'开启' if cfg.brotli else '关闭'}",
             f"[4] Windows Inno Setup 安装 : {'开启（ZIP + Setup）' if cfg.win_installer else '关闭（仅便携 ZIP）'}",
             f"[5] 优先使用定制 2D 模板    : {'开启' if cfg.use_custom_templates else '关闭（官方模板）'}",
@@ -1185,7 +1195,7 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
             f"[8] iOS 引擎壳 IPA 路径     : {cfg.ios_engine_ipa or '未设置'}",
             f"[9] 缺失 _publish 允许占位  : {'允许（仅测试）' if cfg.allow_placeholder_icons else '禁止（正式发包推荐）'}",
             f"[10] Android Gradle 完整构建轨: {android_track_label(cfg)}",
-            f"[11] 无损 WOLFDLT2 差分压缩 : {'开启 (--delta)' if cfg.media_delta else '关闭'}",
+            f"[11] WOLFDLT2 Modes 1-3 差分: {'开启 (默认 --delta)' if cfg.media_delta else '关闭'}",
             "[0] 保存并返回主菜单",
         ]
         for line in options:
@@ -2054,8 +2064,11 @@ def run_deep_diagnostics(repo_root: Path, ui: UI) -> int:
         "仓库隐私与路径审计 (--repo-scan)",
         ui,
     )
+    cross_args = [sys.executable, str(repo_root / "tools/audit_cross_platform_assets.py"), "--allow-missing-references"]
+    if env_info.get("media_pak", {}).get("exists") and not env_info.get("media_pak", {}).get("has_mapchip"):
+        cross_args.append("--pruned")
     rc3, _ = run_streaming_command(
-        [sys.executable, str(repo_root / "tools/audit_cross_platform_assets.py"), "--allow-missing-references"],
+        cross_args,
         {},
         repo_root,
         "跨平台素材与字体一致性审计 (audit_cross_platform_assets)",
@@ -2187,10 +2200,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--build", default="", help="非交互批量构建目标，逗号分隔：windows,android,ios")
     parser.add_argument("--verify", action="store_true", help="对当前版本 dist/ 产物执行统一验真（PE + audit + APK 图标/16KB + 哈希）")
     parser.add_argument("--smoke-setup", action="store_true", help="与 --verify 或 --build 联用：执行 Windows Setup 静默装卸烟测")
-    parser.add_argument("--rebuild-media", action="store_true", help="按活体清单剪枝并重建真无损 work/all/media.pak")
+    parser.add_argument("--rebuild-media", action="store_true", help="按活体清单剪枝并重建 Modes 1-3 差分无损 work/all/media.pak")
     parser.add_argument("--version", default="", help="覆盖版本号（如 0.1.0）")
     parser.add_argument("--media-mode", choices=VALID_MEDIA_MODES, default="", help="媒体模式: lossless 或 copy")
-    parser.add_argument("--delta", action="store_true", help="无损模式下启用 WOLFDLT2 差分压缩（需 --media-mode lossless）")
+    delta_group = parser.add_mutually_exclusive_group()
+    delta_group.add_argument(
+        "--delta",
+        dest="media_delta",
+        action="store_const",
+        const=True,
+        default=None,
+        help="无损模式下启用 WOLFDLT2 Modes 1-3 差分压缩（默认开启）",
+    )
+    delta_group.add_argument(
+        "--no-delta",
+        dest="media_delta",
+        action="store_const",
+        const=False,
+        help="无损模式下关闭 WOLFDLT2 差分压缩，仅使用基础真无损 WebP",
+    )
     parser.add_argument("--media-pak", default="", help="指定预构建的 media.pak 路径")
     parser.add_argument("--android-mode", choices=VALID_ANDROID_MODES, default="", help="Android 签名模式: debug 或 release")
     gradle_group = parser.add_mutually_exclusive_group()
@@ -2238,8 +2266,10 @@ def main(argv: list[str] | None = None) -> int:
         cfg.version = args.version
     if args.media_mode:
         cfg.media_mode = args.media_mode
-    if args.delta:
-        cfg.media_delta = True
+        if args.media_mode != "lossless" and args.media_delta is None:
+            cfg.media_delta = False
+    if args.media_delta is not None:
+        cfg.media_delta = args.media_delta
     if args.media_pak:
         cfg.media_pak = args.media_pak
     if args.android_mode:
@@ -2282,7 +2312,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     cfg_errors = validate_config(cfg)
     if cfg_errors:
-        if args.build or args.plan or args.rebuild_media or args.delta:
+        if args.build or args.plan or args.rebuild_media or args.media_delta is not None:
             for err in cfg_errors:
                 print(f"ERROR: {err}", file=sys.stderr)
             return 2

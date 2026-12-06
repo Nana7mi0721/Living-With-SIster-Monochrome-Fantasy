@@ -75,12 +75,13 @@ echo "[preflight] op150 negative-scale full scan"
   --programs "$IMO/game_data/programs.json" \
   --report "$IMO/reports/op150_negative_scale_scan.json"
 
-echo "[2/38] build core library"
+echo "[2/38] build core library & C# unit tests"
 # Godot's headless --build-solutions can hang during shutdown after the C#
 # compilation itself reports success, so invoke the SDK build directly.
 # Build both Release (CI/headless) and Debug (GUI / editor play) so neither goes stale.
 "$DOTNET" build "$IMO/godot/Lwsmf.csproj" -c Release
 "$DOTNET" build "$IMO/godot/Lwsmf.csproj" -c Debug
+"$DOTNET" test "$IMO/godot/core_cs.Tests/CoreCs.Tests.csproj" -c Release --nologo
 
 # The GDScript presentation layer (W2) resolves other scripts by class_name, so the global
 # class cache has to exist before any tests_gd scene runs in parallel.

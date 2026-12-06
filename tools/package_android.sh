@@ -11,7 +11,6 @@ source "$ROOT/tools/lib_release_common.sh"
 
 VERSION="0.1.0"
 APP_LABEL="妹相随"
-SLIM=false
 LOSSLESS=false
 DELTA=false
 BROTLI=false
@@ -107,7 +106,6 @@ Usage: tools/package_android.sh [options]
   --version V       package version (default: 0.1.0)
   --lossless        repack media.pak with pixel-exact lossless WebP (standard release name)
   --delta           enable WOLFDLT2 lossless delta compression (requires --lossless)
-  --slim            repack media.pak with WebP slimming before APK staging
   --brotli          compress large game_data JSONs as .json.br
   --media-pak FILE  use a prebuilt (for example pruned) media.pak
   --debug           export debug APK with auto/supplied debug keystore (default)
@@ -122,7 +120,7 @@ Usage: tools/package_android.sh [options]
   --gradle-build    enable Godot Gradle build and bundle LwsmfAndroidImporter v2 plugin
   --build-android-plugin  compile LwsmfAndroidImporter AARs + run Kotlin JVM unit tests, then exit
   --skip-plugin-build     reuse prebuilt AARs in godot/addons/lwsmf_android_importer/bin/
-  --out-dir DIR     output directory (default: dist/android/<ver> or dist/android-slim/<ver>)
+  --out-dir DIR     output directory (default: dist/android/<ver>)
   --dry-run         run preflight env check + payload plan only (no APK build)
   --force           replace existing output APK
   --allow-placeholder  allow placeholder launcher icons if _publish artwork is absent
@@ -142,7 +140,6 @@ while [ "$#" -gt 0 ]; do
     --version)  need_arg "$@"; VERSION="$2"; shift 2 ;;
     --lossless) LOSSLESS=true; shift ;;
     --delta)    DELTA=true; shift ;;
-    --slim)     SLIM=true; shift ;;
     --brotli)   BROTLI=true; shift ;;
     --debug)    BUILD_MODE="debug"; shift ;;
     --release)  BUILD_MODE="release"; shift ;;
@@ -167,10 +164,6 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -n "$PYTHON_BIN" ] || { echo "ERROR: python not found" >&2; exit 2; }
-if [ "$SLIM" = true ] && [ "$LOSSLESS" = true ]; then
-  echo "ERROR: --slim and --lossless are mutually exclusive" >&2
-  exit 2
-fi
 if [ "$DELTA" = true ] && [ "$LOSSLESS" != true ]; then
   echo "ERROR: --delta requires --lossless" >&2
   exit 2
@@ -203,8 +196,8 @@ if [ "$BUILD_MODE" = "release" ] && [ -z "$TEMPLATE_OPT" ] && [ "$OFFICIAL_TEMPL
     fi
   done
 fi
-if { [ "$SLIM" = true ] || [ "$LOSSLESS" = true ]; } && [ -n "$MEDIA_PAK_OPT" ]; then
-  echo "ERROR: --slim/--lossless and --media-pak are mutually exclusive" >&2
+if [ "$LOSSLESS" = true ] && [ -n "$MEDIA_PAK_OPT" ]; then
+  echo "ERROR: --lossless and --media-pak are mutually exclusive" >&2
   exit 2
 fi
 if [ -n "$MEDIA_PAK_OPT" ] && [ ! -f "$(to_posix_path "$MEDIA_PAK_OPT")" ] && [ ! -f "$(to_win_path "$MEDIA_PAK_OPT")" ]; then
@@ -228,16 +221,10 @@ if [ -z "$FONT_OPT" ]; then
 fi
 
 if [ -z "$OUT_DIR" ]; then
-  if [ "$SLIM" = true ]; then
-    OUT_DIR="$ROOT/dist/android-slim/$VERSION"
-  else
-    OUT_DIR="$ROOT/dist/android/$VERSION"
-  fi
+  OUT_DIR="$ROOT/dist/android/$VERSION"
 fi
 
-SUFFIX=""
-[ "$SLIM" = true ] && SUFFIX="-slim"
-APK_NAME="LWSMF-${VERSION}-android-arm64${SUFFIX}.apk"
+APK_NAME="LWSMF-${VERSION}-android-arm64.apk"
 APK_OUT="$OUT_DIR/$APK_NAME"
 VERSION_CODE="$("$PYTHON_BIN" - "$VERSION" <<'PY'
 import re
@@ -260,7 +247,6 @@ CUSTOM_ANDROID_SRC_ZIP="$ROOT/work/out/android/custom_android_source.$$.zip"
 ANDROID_BUILD_DIR="$ROOT/godot/android"
 ANDROID_BUILD_CREATED=false
 ANDROID_BUILD_BAK="$ROOT/work/out/android/android_dir.bak.$$"
-SLIM_PAK="$ROOT/work/out/android/media-slim.pak"
 LOSSLESS_PAK="$ROOT/work/out/android/media-lossless.pak"
 COPY_PAK="$ROOT/work/out/android/media-copy.pak"
 MEDIA_OVERLAY="$ROOT/work/out/android/media_overlay.$$"
@@ -627,9 +613,6 @@ if [ "$DRY_RUN" = true ]; then
   echo "  track=$([ "$GRADLE_BUILD" = true ] && echo "gradle+lwsmf_android_importer" || echo "zero-gradle-template")"
   echo "  gradle_jdk=$(find_gradle_java_home || echo "none")"
   PLAN_ARGS=(plan --game-data "$GD_WIN" --work-all "$WA_WIN")
-  if [ "$SLIM" = true ]; then
-    echo "NOTE: --slim --dry-run estimates from existing media.pak; pack_media.py --slim runs on full build."
-  fi
   [ -n "$MEDIA_PAK_OPT" ] && PLAN_ARGS+=(--media-pak "$(to_win_path "$MEDIA_PAK_OPT")")
   [ -n "$FONT_OPT" ] && PLAN_ARGS+=(--font "$(to_win_path "$FONT_OPT")")
   [ "$BROTLI" = true ] && PLAN_ARGS+=(--brotli)
@@ -661,7 +644,7 @@ if [ -e "$APK_OUT" ]; then
 fi
 
 PAK_ARG=()
-if [ "$LOSSLESS" = true ] || [ "$SLIM" = true ] || { [ -z "$MEDIA_PAK_OPT" ] && [ -d "$ROOT/work/all/SystemFile" ]; }; then
+if [ "$LOSSLESS" = true ] || { [ -z "$MEDIA_PAK_OPT" ] && [ -d "$ROOT/work/all/SystemFile" ]; }; then
   mkdir -p "$MEDIA_OVERLAY/SystemFile"
   if [ -d "$ROOT/work/all/SystemFile" ]; then
     cp -a "$ROOT/work/all/SystemFile/." "$MEDIA_OVERLAY/SystemFile/"
@@ -681,15 +664,6 @@ if [ "$LOSSLESS" = true ]; then
     "${DELTA_ARGS[@]}" \
     --extra-root "$(to_win_path "$MEDIA_OVERLAY")"
   PAK_ARG=(--media-pak "$(to_win_path "$LOSSLESS_PAK")")
-elif [ "$SLIM" = true ]; then
-  echo "== building slim media.pak for Android =="
-  mkdir -p "$(dirname "$SLIM_PAK")"
-  "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/pack_media.py")" \
-    --from-pak "$WA_WIN/media.pak" \
-    --out "$(to_win_path "$SLIM_PAK")" \
-    --slim \
-    --extra-root "$(to_win_path "$MEDIA_OVERLAY")"
-  PAK_ARG=(--media-pak "$(to_win_path "$SLIM_PAK")")
 elif [ -n "$MEDIA_PAK_OPT" ]; then
   PAK_ARG=(--media-pak "$(to_win_path "$MEDIA_PAK_OPT")")
 elif [ -d "$ROOT/work/all/SystemFile" ]; then

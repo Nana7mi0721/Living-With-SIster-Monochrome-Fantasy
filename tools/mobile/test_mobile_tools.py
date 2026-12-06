@@ -661,8 +661,13 @@ class MobileToolsTest(unittest.TestCase):
             errors, _ = release_audit.audit(dist_dir)
             self.assertEqual(errors, [], f"unexpected release_audit errors: {errors}")
 
+            (dist_dir / "mods").mkdir()
+            mods_errors, _ = release_audit.audit(dist_dir)
+            self.assertTrue(any("mods" in e for e in mods_errors), mods_errors)
+
     def test_ios_strip_and_inno_setup_template(self) -> None:
         ios_script = (REPO_ROOT / "tools/package_ios.sh").read_text(encoding="utf-8")
+        ios_inject_py = (REPO_ROOT / "tools/mobile/ios_inject_data.py").read_text(encoding="utf-8")
         for flag in (
             "STRIP_INSTALLED_PRODUCT=YES",
             "STRIP_STYLE=non-global",
@@ -673,9 +678,10 @@ class MobileToolsTest(unittest.TestCase):
             "UniformTypeIdentifiers",
             "xcrun nm -gU",
             "dyld_info -exports",
-            "--extra-root",
+            "--delta",
         ):
             self.assertIn(flag, ios_script)
+        self.assertIn("--extra-root", ios_inject_py)
         self.assertNotIn('rm -rf "$STAGE_DIR" "$DERIVED_DATA" "$IOS_NATIVE_DIR"', ios_script)
         self.assertIn('rm -rf "$STAGE_DIR" "$DERIVED_DATA"', ios_script)
 
@@ -1139,6 +1145,42 @@ class MobileToolsTest(unittest.TestCase):
                 1,
             )
 
+            # --pruned validates pruned lossless/delta media.pak omitting MapChip/ and unreferenced dead files.
+            (wa / "MapChip").mkdir(parents=True, exist_ok=True)
+            (wa / "MapChip/tiles.png").write_bytes(charicon_bytes)
+            (wa / "Picture/dead_unused.png").write_bytes(charicon_bytes)
+            (wa / "Picture/dup.png").unlink()
+            (gd / "programs.json").write_text(
+                json.dumps(
+                    {
+                        "common_events": [
+                            {"slots": [{"op": 140, "strings": ["Picture/face01.png", "MapChip/tiles.png"]}]}
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pack_media.write_pak(
+                [
+                    ("SystemFile/charicon.png", charicon_bytes),
+                    ("Picture/face01.png", face_bytes),
+                    ("Lolita.ttf", b"TTF"),
+                ],
+                pak,
+            )
+            self.assertEqual(
+                audit_cross_platform_assets.main(
+                    ["--game-data", str(gd), "--work-all", str(wa), "--media-pak", str(pak)]
+                ),
+                1,
+            )
+            self.assertEqual(
+                audit_cross_platform_assets.main(
+                    ["--game-data", str(gd), "--work-all", str(wa), "--media-pak", str(pak), "--pruned"]
+                ),
+                0,
+            )
+
     def test_sync_boot_assets_pillow_and_stdlib_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -1286,12 +1328,16 @@ class MobileToolsTest(unittest.TestCase):
         self.assertIn("CFBundleDisplayName", ios_script)
         self.assertIn("CFBundleName", ios_script)
         self.assertIn("refusing --out-dir outside dist/ios or work/out", ios_script)
+        self.assertIn("--delta", ios_script)
+        self.assertNotIn("--slim", ios_script)
 
         rel_script = (REPO_ROOT / "tools/package_release.sh").read_text(encoding="utf-8")
         self.assertIn("if pck.is_file()", rel_script)
         self.assertIn("PKG_NAME=\"LWSMF-${VERSION}-windows-x64\"", rel_script)
         self.assertIn("sync_release_icons.py", rel_script)
         self.assertIn("--lossless", rel_script)
+        self.assertIn("--delta", rel_script)
+        self.assertNotIn("--slim", rel_script)
         self.assertIn("building true-lossless media.pak", rel_script)
         self.assertIn("--extra-root", rel_script)
         self.assertIn("work/out/inno/ChineseSimplified.isl", rel_script)
@@ -1303,7 +1349,9 @@ class MobileToolsTest(unittest.TestCase):
 
         android_script = (REPO_ROOT / "tools/package_android.sh").read_text(encoding="utf-8")
         common_sh = (REPO_ROOT / "tools/lib_release_common.sh").read_text(encoding="utf-8")
-        self.assertIn("LWSMF-${VERSION}-android-arm64${SUFFIX}.apk", android_script)
+        self.assertIn("LWSMF-${VERSION}-android-arm64.apk", android_script)
+        self.assertIn("--delta", android_script)
+        self.assertNotIn("--slim", android_script)
         self.assertIn("APP_LABEL=\"妹相随\"", android_script)
         self.assertIn("new sln --format sln", common_sh)
         self.assertIn('|| "$DOTNET_BIN" new sln', common_sh)
@@ -1656,13 +1704,16 @@ class MobileToolsTest(unittest.TestCase):
             wide_a.save(root / "cg/wide_a.png", format="PNG")
             wide_b.save(root / "cg/wide_b.png", format="PNG")
 
-            # --delta without --lossless and out-of-range --delta-jpg-tolerance must fail cleanly.
+            # --delta without --lossless, out-of-range --delta-jpg-tolerance, and removed --slim must fail cleanly.
             bad_rc = pack_media.main(["--root", str(root), "--out", str(t / "bad.pak"), "--delta", "--jobs", "1"])
             self.assertEqual(bad_rc, 2)
             bad_tol = pack_media.main(
                 ["--root", str(root), "--out", str(t / "bad2.pak"), "--lossless", "--delta", "--delta-jpg-tolerance", "3"]
             )
             self.assertEqual(bad_tol, 2)
+            with self.assertRaises(SystemExit) as slim_cm:
+                pack_media.main(["--root", str(root), "--out", str(t / "bad3.pak"), "--slim"])
+            self.assertEqual(slim_cm.exception.code, 2)
 
             # Exact mode: PNG pair uses delta (0 pixel diff, catches Alpha=0 RGB diff at (10,10)),
             # cross-dir monochrome JPG pair uses JPG->VP8L + delta, excluded prefixes & >2048px stay non-delta.
@@ -1810,11 +1861,13 @@ class MobileToolsTest(unittest.TestCase):
             loaded = release_tui.load_config(cfg_file)
             self.assertEqual(loaded.version, "0.2.0")
             self.assertEqual(loaded.media_mode, "lossless")
+            self.assertTrue(loaded.media_delta)
 
-            # Invalid media_mode falls back to lossless (never lossy slim).
-            cfg_file.write_text(json.dumps({"version": "0.1.0", "media_mode": "slim"}), encoding="utf-8")
+            # Invalid media_mode falls back to lossless with Modes 1-3 delta enabled.
+            cfg_file.write_text(json.dumps({"version": "0.1.0", "media_mode": "invalid_mode"}), encoding="utf-8")
             sanitized = release_tui.load_config(cfg_file)
             self.assertEqual(sanitized.media_mode, "lossless")
+            self.assertTrue(sanitized.media_delta)
 
             win_tpl = t / "windows_release_x86_64.exe"
             and_tpl = t / "android_release.apk"
@@ -1858,6 +1911,7 @@ class MobileToolsTest(unittest.TestCase):
 
             win_cmd, win_env, win_warns = release_tui.build_platform_plan("windows", cfg, fake_env, REPO_ROOT)
             self.assertIn("--lossless", win_cmd)
+            self.assertIn("--delta", win_cmd)
             self.assertIn("--brotli", win_cmd)
             self.assertIn("--installer", win_cmd)
             self.assertIn("--template", win_cmd)
@@ -1867,6 +1921,7 @@ class MobileToolsTest(unittest.TestCase):
 
             and_cmd, and_env, and_warns = release_tui.build_platform_plan("android", cfg, fake_env, REPO_ROOT)
             self.assertIn("--lossless", and_cmd)
+            self.assertIn("--delta", and_cmd)
             self.assertIn("--brotli", and_cmd)
             self.assertIn("--debug", and_cmd)
             self.assertNotIn("--template", and_cmd)
@@ -1895,6 +1950,7 @@ class MobileToolsTest(unittest.TestCase):
 
             ios_cmd, _, ios_warns = release_tui.build_platform_plan("ios", cfg, fake_env, REPO_ROOT)
             self.assertIn("--lossless", ios_cmd)
+            self.assertIn("--delta", ios_cmd)
             self.assertIn("--icon", ios_cmd)
             self.assertIn("--brotli", ios_cmd)
             self.assertIn("--font", ios_cmd)
@@ -2813,7 +2869,7 @@ class MobileToolsTest(unittest.TestCase):
 
         ios_sh = (REPO_ROOT / "tools/package_ios.sh").read_text(encoding="utf-8")
         self.assertLess(
-            ios_sh.index('if [ "$SLIM" = true ] && [ "$LOSSLESS" = true ]; then'),
+            ios_sh.index('if [ "$DELTA" = true ] && [ "$LOSSLESS" != true ]; then'),
             ios_sh.index('if [ "$HOST_OS" != "Darwin" ]; then'),
         )
         self.assertIn("--platform ios", ios_sh)

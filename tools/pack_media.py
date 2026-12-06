@@ -10,8 +10,8 @@ Byte-exact wire format matching `godot/presentation/MediaPakReader.cs`:
   uint32 crc32, utf8 path) per entry, XORed from indexOffset.
 
 Supports both a loose retail asset directory (`--root`) and repacking an
-existing `media.pak` (`--from-pak`), with optional `--slim` mixed-fidelity
-WebP/OGG conversion or `--lossless` pixel-exact WebP repacking.
+existing `media.pak` (`--from-pak`), with optional `--lossless` pixel-exact
+WebP repacking and `--delta` (`WOLFDLT2` Modes 1-3) inter-frame delta compression.
 """
 from __future__ import annotations
 
@@ -21,11 +21,8 @@ import io
 import json
 import os
 import re
-import shutil
 import struct
-import subprocess
 import sys
-import tempfile
 import zlib
 from collections import defaultdict
 from dataclasses import dataclass
@@ -303,54 +300,6 @@ def collect_loose_entries(root: Path) -> list[tuple[str, Path]]:
             items.append((rel, full))
     items.sort(key=lambda kv: kv[0].lower())
     return items
-
-
-def _slim_entry(rel: str, raw: bytes, quality_effects: int, ffmpeg_bin: str | None) -> tuple[str, bytes, str]:
-    """Transcode one entry if slimming saves >= 5% while keeping format fidelity."""
-    if raw.startswith(DELTA_MAGIC):
-        return rel, raw, "kept"
-    low = rel.lower()
-    ext = os.path.splitext(low)[1]
-
-    if ext in (".png", ".jpg", ".jpeg", ".bmp"):
-        try:
-            from PIL import Image
-        except ImportError:
-            return rel, raw, "kept"
-
-        try:
-            with Image.open(io.BytesIO(raw)) as img:
-                out = io.BytesIO()
-                if ext == ".png" and low.startswith("battleeffect/"):
-                    img.save(out, format="WEBP", quality=quality_effects, method=4)
-                elif ext == ".png":
-                    img.save(out, format="WEBP", lossless=True, method=4)
-                else:
-                    if img.mode not in ("RGB", "RGBA"):
-                        img = img.convert("RGB")
-                    img.save(out, format="WEBP", quality=88, method=4)
-                cand = out.getvalue()
-                if len(cand) <= int(len(raw) * 0.95):
-                    return rel, cand, "webp"
-        except Exception:
-            return rel, raw, "kept"
-
-    elif ext == ".wav" and ffmpeg_bin and b"smpl" not in raw and b"cue " not in raw:
-        with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / "in.wav"
-            dst = Path(tmp) / "out.ogg"
-            src.write_bytes(raw)
-            proc = subprocess.run(
-                [ffmpeg_bin, "-y", "-v", "error", "-i", str(src), "-c:a", "libvorbis", "-q:a", "5", str(dst)],
-                capture_output=True,
-                check=False,
-            )
-            if proc.returncode == 0 and dst.is_file():
-                cand = dst.read_bytes()
-                if len(cand) <= int(len(raw) * 0.95):
-                    return rel, cand, "ogg"
-
-    return rel, raw, "kept"
 
 
 def _lossless_entry(rel: str, raw: bytes) -> tuple[str, bytes, str]:
@@ -1285,7 +1234,7 @@ def write_pak(entries: list[tuple[str, bytes]], out_path: Path) -> tuple[int, in
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build WOLFMPK1 media.pak with optional slim or lossless image repacking")
+    parser = argparse.ArgumentParser(description="Build WOLFMPK1 media.pak with optional lossless and WOLFDLT2 delta repacking")
     src = parser.add_mutually_exclusive_group(required=True)
     src.add_argument("--root", type=Path, help="Loose asset root directory")
     src.add_argument("--from-pak", type=Path, help="Existing WOLFMPK1 pack to repack")
@@ -1303,14 +1252,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Prune unreferenced dead assets using game_data/{programs,database,map_tiles,manifest}.json (keeps SystemFile/*)",
     )
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--slim", action="store_true", help="Mixed-fidelity WebP/OGG slimming & skip MapChip")
-    mode.add_argument(
+    parser.add_argument(
         "--lossless",
         action="store_true",
         help="Pixel-exact lossless WebP repack for PNG/BMP; JPG/audio stay byte-identical & skip MapChip",
     )
-    parser.add_argument("--keep-mapchip", action="store_true", help="Retain MapChip/ entries under --slim or --lossless")
+    parser.add_argument("--keep-mapchip", action="store_true", help="Retain MapChip/ entries under --lossless")
     parser.add_argument(
         "--delta",
         action="store_true",
@@ -1330,8 +1277,7 @@ def main(argv: list[str] | None = None) -> int:
         choices=[4, 5, 6],
         help="WebP lossless effort for large patches/roots under --delta (compact <=100k px patches always use 6; default: 4)",
     )
-    parser.add_argument("--effects-quality", type=int, default=90, help="WebP quality for BattleEffect/* under --slim")
-    parser.add_argument("--jobs", type=int, default=max(1, min(8, os.cpu_count() or 4)), help="Worker threads for --slim/--lossless/--delta")
+    parser.add_argument("--jobs", type=int, default=max(1, min(8, os.cpu_count() or 4)), help="Worker threads for --lossless/--delta")
     args = parser.parse_args(argv)
 
     if args.delta and not args.lossless:
@@ -1341,8 +1287,8 @@ def main(argv: list[str] | None = None) -> int:
         print("PACK_MEDIA_ERROR --delta-jpg-tolerance must be in [0, 2]", file=sys.stderr)
         return 2
 
-    if args.hd_root and (args.slim or args.lossless or args.delta or args.extra_root or args.prune_game_data):
-        print("PACK_MEDIA_ERROR --slim/--lossless/--delta/--extra-root/--prune-game-data cannot be combined with --hd-root", file=sys.stderr)
+    if args.hd_root and (args.lossless or args.delta or args.extra_root or args.prune_game_data):
+        print("PACK_MEDIA_ERROR --lossless/--delta/--extra-root/--prune-game-data cannot be combined with --hd-root", file=sys.stderr)
         return 2
 
     if args.hd_root:
@@ -1383,11 +1329,11 @@ def main(argv: list[str] | None = None) -> int:
         ]
         pruned_count = before_count - len(raw_items)
 
-    if (args.slim or args.lossless) and not args.keep_mapchip:
+    if args.lossless and not args.keep_mapchip:
         raw_items = [(rel, data) for rel, data in raw_items if not rel.lower().startswith("mapchip/")]
 
     orig_total = sum(len(d) for _, d in raw_items)
-    stats = {"webp": 0, "webp_lossless": 0, "ogg": 0, "kept": 0, "delta": 0}
+    stats = {"webp_lossless": 0, "kept": 0, "delta": 0}
 
     if args.lossless:
         try:
@@ -1399,9 +1345,8 @@ def main(argv: list[str] | None = None) -> int:
         print("PACK_MEDIA_ERROR --delta requires NumPy (pip install numpy)", file=sys.stderr)
         return 2
 
-    if args.slim or args.lossless:
-        ffmpeg_bin = shutil.which("ffmpeg")
-        repack_jpg_lossless = bool(args.lossless and args.delta and args.delta_mode == "exact")
+    if args.lossless:
+        repack_jpg_lossless = bool(args.delta and args.delta_mode == "exact")
         _existing_deltas, protected_base_indices = _collect_existing_delta_protection(raw_items)
 
         def _lossless_worker(indexed_item: tuple[int, tuple[str, bytes]]) -> tuple[str, bytes, str]:
@@ -1412,19 +1357,12 @@ def main(argv: list[str] | None = None) -> int:
                 return _lossless_jpg_entry(rel, raw, method=4)
             return _lossless_entry(rel, raw)
 
-        def _slim_worker(indexed_item: tuple[int, tuple[str, bytes]]) -> tuple[str, bytes, str]:
-            idx, (rel, raw) = indexed_item
-            if idx in protected_base_indices:
-                return rel, raw, "kept"
-            return _slim_entry(rel, raw, args.effects_quality, ffmpeg_bin)
-
-        worker = _slim_worker if args.slim else _lossless_worker
         indexed_items = list(enumerate(raw_items))
         if args.jobs > 1:
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-                results = list(pool.map(worker, indexed_items))
+                results = list(pool.map(_lossless_worker, indexed_items))
         else:
-            results = [worker(item) for item in indexed_items]
+            results = [_lossless_worker(item) for item in indexed_items]
         final_items: list[tuple[str, bytes]] = []
         for rel, data, kind in results:
             final_items.append((rel, data))
@@ -1444,14 +1382,13 @@ def main(argv: list[str] | None = None) -> int:
 
     count, packed_raw = write_pak(final_items, args.out)
     pak_size = args.out.stat().st_size
-    pack_mode = "lossless-delta" if args.delta else ("lossless" if args.lossless else ("slim" if args.slim else "copy"))
+    pack_mode = "lossless-delta" if args.delta else ("lossless" if args.lossless else "copy")
     print(
-        f"PACK_MEDIA_OK entries={count} mode={pack_mode} slim={args.slim} lossless={args.lossless} "
+        f"PACK_MEDIA_OK entries={count} mode={pack_mode} lossless={args.lossless} "
         f"delta={args.delta} delta_mode={args.delta_mode if args.delta else 'none'} "
         f"extra={extra_added} pruned={pruned_count} "
         f"orig_bytes={orig_total} packed_bytes={packed_raw} pak_bytes={pak_size} "
-        f"webp={stats['webp']} webp_lossless={stats['webp_lossless']} "
-        f"ogg={stats['ogg']} kept={stats['kept']} deltas={stats['delta']}"
+        f"webp_lossless={stats['webp_lossless']} kept={stats['kept']} deltas={stats['delta']}"
     )
     return 0
 

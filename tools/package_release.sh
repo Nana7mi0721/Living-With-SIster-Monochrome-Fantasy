@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and stage the self-contained Windows x64 release package (`--slim` / `--lossless` / `--demo`).
+# Build and stage the self-contained Windows x64 release package (`--lossless` / `--delta` / `--demo`).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -27,7 +27,6 @@ PYTHON_BIN="${PYTHON_BIN:-${PYTHON:-$(command -v python3 2>/dev/null || command 
 VERSION="0.1.0"
 WINDOWS_APP_NAME="妹相随～黑白世界的缤纷冒险～"
 DEMO=false
-SLIM=false
 LOSSLESS=false
 DELTA=false
 HD=false
@@ -40,7 +39,6 @@ MEDIA_PAK_OPT=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --demo) DEMO=true; ALLOW_PLACEHOLDER=true; shift ;;
-    --slim) SLIM=true; shift ;;
     --lossless) LOSSLESS=true; shift ;;
     --delta) DELTA=true; shift ;;
     --hd) HD=true; shift ;;
@@ -73,16 +71,12 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     *)
-      echo "usage: tools/package_release.sh [--demo] [--slim|--lossless [--delta]] [--media-pak FILE] [--hd] [--brotli] [--installer] [--allow-placeholder] [--version VER] [--template FILE|--official-template]" >&2
+      echo "usage: tools/package_release.sh [--demo] [--lossless [--delta]] [--media-pak FILE] [--hd] [--brotli] [--installer] [--allow-placeholder] [--version VER] [--template FILE|--official-template]" >&2
       exit 2
       ;;
   esac
 done
 
-if [ "$SLIM" = true ] && [ "$LOSSLESS" = true ]; then
-  echo "ERROR: --slim and --lossless are mutually exclusive" >&2
-  exit 2
-fi
 if [ "$DELTA" = true ] && [ "$LOSSLESS" != true ]; then
   echo "ERROR: --delta requires --lossless" >&2
   exit 2
@@ -103,8 +97,8 @@ if [ -z "$TEMPLATE_OPT" ] && [ "$OFFICIAL_TEMPLATE" != true ] && [ "${LWSMF_OFFI
     fi
   done
 fi
-if [ -n "$MEDIA_PAK_OPT" ] && { [ "$SLIM" = true ] || [ "$LOSSLESS" = true ]; }; then
-  echo "ERROR: --media-pak cannot be combined with --slim or --lossless" >&2
+if [ -n "$MEDIA_PAK_OPT" ] && [ "$LOSSLESS" = true ]; then
+  echo "ERROR: --media-pak cannot be combined with --lossless" >&2
   exit 2
 fi
 if [ -n "$MEDIA_PAK_OPT" ] && [ ! -f "$(to_posix_path "$MEDIA_PAK_OPT")" ] && [ ! -f "$MEDIA_PAK_OPT" ]; then
@@ -136,9 +130,6 @@ export UseSharedCompilation=false
 export MSBUILDDISABLENODEREUSE=1
 
 PKG_NAME="LWSMF-${VERSION}-windows-x64"
-if [ "$SLIM" = true ]; then
-  PKG_NAME="${PKG_NAME}-slim"
-fi
 if [ "$HD" = true ]; then
   PKG_NAME="$PKG_NAME-hd"
 fi
@@ -419,13 +410,6 @@ elif [ "$LOSSLESS" = true ]; then
     --out "$(to_win_path "$STAGE/work/all/media.pak")" \
     --lossless \
     "${DELTA_ARGS[@]}" \
-    "${MEDIA_EXTRA_ARGS[@]}"
-elif [ "$SLIM" = true ]; then
-  echo "== slimming media.pak =="
-  "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/pack_media.py")" \
-    --from-pak "$(to_win_path "$ROOT/work/all/media.pak")" \
-    --out "$(to_win_path "$STAGE/work/all/media.pak")" \
-    --slim \
     "${MEDIA_EXTRA_ARGS[@]}"
 else
   "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/pack_media.py")" \

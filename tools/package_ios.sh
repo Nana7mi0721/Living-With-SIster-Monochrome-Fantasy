@@ -15,8 +15,8 @@ OUT_DIR=""
 GAME_DATA_DIR=""
 WORK_ALL_DIR=""
 MEDIA_PAK_OPT=""
-SLIM=false
 LOSSLESS=false
+DELTA=false
 BROTLI=false
 FONT_OPT=""
 TEMPLATE_OPT=""
@@ -39,7 +39,7 @@ Usage: tools/package_ios.sh [options]
   --work-all DIR     optional work/all directory (requires --game-data)
   --media-pak FILE   optional prebuilt media.pak override when injecting data
   --lossless         repack media.pak with pixel-exact lossless WebP when injecting data
-  --slim             repack media.pak with WebP slimming when injecting data
+  --delta            enable WOLFDLT2 lossless delta compression (requires --lossless)
   --brotli           compress large game_data JSONs as .json.br when injecting data
   --font FILE        optional Lolita.ttf to place at <app>/work/all/Lolita.ttf
   --template FILE    optional custom iOS ios.zip export template (auto-detected if present)
@@ -69,7 +69,7 @@ while [ "$#" -gt 0 ]; do
     --work-all)  need_arg "$@"; WORK_ALL_DIR="$2"; shift 2 ;;
     --media-pak) need_arg "$@"; MEDIA_PAK_OPT="$2"; shift 2 ;;
     --lossless)  LOSSLESS=true; shift ;;
-    --slim)      SLIM=true; shift ;;
+    --delta)     DELTA=true; shift ;;
     --brotli)    BROTLI=true; shift ;;
     --font)      need_arg "$@"; FONT_OPT="$2"; shift 2 ;;
     --template)  need_arg "$@"; TEMPLATE_OPT="$2"; shift 2 ;;
@@ -85,12 +85,12 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-if [ "$SLIM" = true ] && [ "$LOSSLESS" = true ]; then
-  echo "ERROR: --lossless and --slim are mutually exclusive" >&2
+if [ "$DELTA" = true ] && [ "$LOSSLESS" != true ]; then
+  echo "ERROR: --delta requires --lossless" >&2
   exit 2
 fi
-if { [ "$SLIM" = true ] || [ "$LOSSLESS" = true ]; } && [ -n "$MEDIA_PAK_OPT" ]; then
-  echo "ERROR: --slim/--lossless and --media-pak are mutually exclusive" >&2
+if [ "$LOSSLESS" = true ] && [ -n "$MEDIA_PAK_OPT" ]; then
+  echo "ERROR: --lossless and --media-pak are mutually exclusive" >&2
   exit 2
 fi
 if [ -n "$MEDIA_PAK_OPT" ] && [ ! -f "$MEDIA_PAK_OPT" ]; then
@@ -989,24 +989,14 @@ if [ -n "$GAME_DATA_DIR" ] && [ -n "$WORK_ALL_DIR" ]; then
     INJ_ARGS+=(--media-pak "$MEDIA_PAK_OPT")
   elif [ "$LOSSLESS" = true ]; then
     INJ_ARGS+=(--lossless)
-  elif [ "$SLIM" = true ]; then
-    SLIM_PAK="$OUT_DIR/media-slim.pak"
-    SLIM_PACK_ARGS=(--from-pak "$WORK_ALL_DIR/media.pak" --out "$SLIM_PAK" --slim)
-    SLIM_OVERLAY="$OUT_DIR/media-overlay"
-    if [ -d "$WORK_ALL_DIR/SystemFile" ]; then
-      rm -rf "$SLIM_OVERLAY"
-      mkdir -p "$SLIM_OVERLAY/SystemFile"
-      cp -a "$WORK_ALL_DIR/SystemFile/." "$SLIM_OVERLAY/SystemFile/"
-      SLIM_PACK_ARGS+=(--extra-root "$SLIM_OVERLAY")
+    if [ "$DELTA" = true ]; then
+      INJ_ARGS+=(--delta)
     fi
-    "$PYTHON_BIN" "$ROOT/tools/pack_media.py" "${SLIM_PACK_ARGS[@]}"
-    rm -rf "$SLIM_OVERLAY"
-    INJ_ARGS+=(--media-pak "$SLIM_PAK")
   fi
   [ -n "$FONT_OPT" ] && INJ_ARGS+=(--font "$FONT_OPT")
   [ "$BROTLI" = true ] && INJ_ARGS+=(--brotli)
   "$PYTHON_BIN" "$ROOT/tools/mobile/ios_inject_data.py" "${INJ_ARGS[@]}"
-  rm -f "$OUT_DIR/media-slim.pak" "$OUT_DIR/media-lossless.pak"
+  rm -f "$OUT_DIR/media-lossless.pak"
 fi
 
 (cd "$OUT_DIR" && shasum -a 256 *.ipa > SHA256SUMS.txt)

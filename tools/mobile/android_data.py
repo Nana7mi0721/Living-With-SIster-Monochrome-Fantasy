@@ -338,7 +338,7 @@ def main(argv: list[str] | None = None) -> int:
         p = sub.add_parser(name)
         p.add_argument("--game-data", type=Path, default=REPO_ROOT / "game_data")
         p.add_argument("--work-all", type=Path, default=REPO_ROOT / "work/all")
-        p.add_argument("--media-pak", type=Path, default=None, help="Optional slim media.pak override")
+        p.add_argument("--media-pak", type=Path, default=None, help="Optional prebuilt media.pak override")
         p.add_argument("--font", type=Path, default=None, help="Optional Lolita.ttf path")
         p.add_argument("--allow-missing-font", action="store_true", help="Allow staging without Lolita.ttf")
         p.add_argument("--brotli", action="store_true", help="Compress large game_data JSONs as .json.br")

@@ -206,12 +206,38 @@ def index_basenames(keys: set[str]) -> dict[tuple[str, str], list[str]]:
     return groups
 
 
+def _collect_expected_pruned_keys(game_data_dir: Path, loose_keys: set[str]) -> set[str]:
+    if (game_data_dir / "map_tiles.json").is_file() or (game_data_dir / "map_tiles.json.br").is_file():
+        live_keys = pack_media.collect_live_asset_keys(game_data_dir, loose_keys)
+    else:
+        refs: set[str] = set()
+        for fname in ("programs.json", "database.json"):
+            fpath = game_data_dir / fname
+            if fpath.is_file() or Path(str(fpath) + ".br").is_file():
+                refs.update(extract_media_references(load_json_artifact(fpath)))
+        manifest_path = game_data_dir / "manifest.json"
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            for item in manifest.get("assets") or []:
+                if isinstance(item, dict):
+                    logical = item.get("logical") or item.get("path") or item.get("source") or ""
+                    if isinstance(logical, str) and logical.strip():
+                        refs.add(logical)
+        live_keys = {k for k in loose_keys if k.startswith("systemfile/")}
+        for ref in refs:
+            hit = resolve_key_in_index(norm_key(ref), loose_keys)
+            if hit is not None:
+                live_keys.add(hit)
+    return {k for k in live_keys if not k.startswith("mapchip/")}
+
+
 def audit_cross_platform(
     game_data_dir: Path,
     work_all_dir: Path,
     media_pak_path: Path,
     hd_pak_path: Path | None = None,
     allow_missing_references: bool = False,
+    pruned: bool = False,
 ) -> dict[str, Any]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -247,17 +273,22 @@ def audit_cross_platform(
         errors.append("Lolita.ttf missing from both media.pak and loose work/all")
 
     # 2. Loose non-BasicData/non-save media vs media.pak.
+    if pruned:
+        expected_pak_keys = _collect_expected_pruned_keys(game_data_dir, loose_keys)
+    else:
+        expected_pak_keys = loose_keys
+
     loose_not_in_pak = sorted(
-        loose_map[k] for k in (loose_keys - pak_keys) if k not in FONT_NAMES
+        loose_map[k] for k in (expected_pak_keys - pak_keys) if k not in FONT_NAMES
     )
     for rel in loose_not_in_pak:
         errors.append(f"loose work/all asset missing from media.pak: {rel}")
-    pak_not_in_loose = sorted(k for k in (pak_keys - loose_keys) if k not in FONT_NAMES)
+    pak_not_in_loose = sorted(k for k in (pak_keys - expected_pak_keys) if k not in FONT_NAMES)
 
     # 3. Basename collisions and loose vs media.pak determinism using AssetDB DIR_PRIORITY.
     pak_basenames = index_basenames(pak_keys)
-    loose_basenames = index_basenames(loose_keys)
-    combined_basenames = index_basenames(pak_keys | loose_keys)
+    loose_basenames = index_basenames(expected_pak_keys)
+    combined_basenames = index_basenames(pak_keys | expected_pak_keys)
 
     collisions: list[dict[str, Any]] = []
     for (kind, stem), paths in sorted(combined_basenames.items()):
@@ -306,6 +337,8 @@ def audit_cross_platform(
     missing_refs: list[str] = []
     for ref in all_refs:
         key = norm_key(ref)
+        if pruned and key.startswith("mapchip/"):
+            continue
         if resolve_key_in_index(key, pak_keys) is not None:
             continue
         if resolve_key_in_index(key, loose_keys) is not None:
@@ -435,6 +468,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hd-pak", type=Path, default=None)
     parser.add_argument("--json-out", type=Path, default=None)
     parser.add_argument("--allow-missing-references", action="store_true")
+    parser.add_argument(
+        "--pruned",
+        action="store_true",
+        help="Validate against a pruned lossless/delta media.pak (omits MapChip/ and unreferenced dead assets)",
+    )
     args = parser.parse_args(argv)
 
     media_pak = args.media_pak if args.media_pak is not None else (args.work_all / "media.pak")
@@ -444,6 +482,7 @@ def main(argv: list[str] | None = None) -> int:
         media_pak_path=media_pak,
         hd_pak_path=args.hd_pak,
         allow_missing_references=args.allow_missing_references,
+        pruned=args.pruned,
     )
 
     if args.json_out is not None:

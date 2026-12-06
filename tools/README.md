@@ -8,13 +8,13 @@
 
 | 脚本文件 | 运行环境 | 说明 |
 | :--- | :--- | :--- |
-| `godot_check.sh` | Bash / Git-Bash | **核心交付门禁脚本**：运行全部 38 项自动化测试（包含无头 Headless 模式与 `LWsmf_RENDER=1` 窗口渲染模式），任一项失败即阻塞交付 |
+| `godot_check.sh` | Bash / Git-Bash | **核心交付门禁脚本**：运行 `converter validate`、`core_cs.Tests` 纯 C# 单测与全部 38 项 Godot 自动化测试（包含无头 Headless 模式与 `LWsmf_RENDER=1` 窗口渲染模式），任一项失败即阻塞交付 |
 | `run_godot_test.py` | Python 3 | 统一 Godot 测试场景启动器（带超限时限、快速失败退出码与进程树清理），单场景调试禁止裸跑 `godot --headless` |
 | `run_godot_headless.py` | Python 3 | 共享无头导入/导出执行器（隔离编辑器配置、`DOTNET_ROOT` 强制注入、MSBuild 错误转储与退出挂起自愈） |
 | `toolchain_env.py` | Python 3 | 共享工具链探测层（统一探测 `bash`、`.NET 8/9+ SDK`、`Godot`、`MSYS2` 路径转换与本地定制模板） |
 | `release_audit.py` | Python 3 | 发行包资产完整性、结构与仓库隐私/禁运目录审计脚本（支持 `--dist` 与 `--repo-scan`） |
 | `audit_programs_static.py` | Python 3 | 离线静态扫描 `game_data/programs.json`，检测高危 Opcode、循环条件与事件安全 |
-| `audit_cross_platform_assets.py` | Python 3 | 跨平台（Windows / Android / iOS）素材与字体兼容性静态审查 |
+| `audit_cross_platform_assets.py` | Python 3 | 跨平台（Windows / Android / iOS）素材与字体兼容性静态审查（支持 `--pruned` 适配已剪枝的无损/差分 `media.pak`） |
 | `lint_decisions.py` | Python 3 | 校验全仓现行 Markdown 相对文件链接有效性；决策台账存在时额外校验 `D-NN` 编号规范 |
 | `lint_repo_hygiene.py` | Python 3 | 仓库卫生机械门禁：无开源许可声明与许可文件、无未授权商业资产、UTF-8/LF 编码、注释无审查编号与过去式重构叙事、`PATCH-NN` 补丁编号同步、禁止裸跑 `godot --headless` |
 | `make_asset_stub.py` | Python 3 | 自动化生成离线测试用的占位桩（Asset Stub）数据 |
@@ -28,15 +28,15 @@
 
 | 脚本/目录 | 目标平台 | 说明 |
 | :--- | :--- | :--- |
-| `release_tui.py`<br>`release_packager.bat` | 全平台 | **交互式三端无损发包控制台（TUI/CLI）**：与底层脚本共用同一套工具链/定制模板探测规则，以真无损压缩（`--lossless` + `--brotli`）作为标准基线；Android 默认开启 `Gradle + LwsmfAndroidImporter v2` 完整插件打包并按需继承系统代理（支持 `--no-android-gradle-build` / 菜单 `[10]` 回退零 Gradle 快轨）；支持一键三端导出、按平台导出、一键触发/拉取 GitHub Actions `ios-unsigned.yml` 引擎壳并注入正式 `icon_mobile.jpg` 图标、活体清单重建 `media.pak` 以及统一产物验真（`--verify` / `--smoke-setup`） |
+| `release_tui.py`<br>`release_packager.bat` | 全平台 | **交互式三端无损发包控制台（TUI/CLI）**：与底层脚本共用同一套工具链/定制模板探测规则，默认使用新版 `WOLFDLT2` Modes 1–3 差分真无损媒体（`--lossless --delta`，可用 `--no-delta` 回退）与 `--brotli`；Android 默认开启 `Gradle + LwsmfAndroidImporter v2` 完整插件打包并按需继承系统代理（支持 `--no-android-gradle-build` / 菜单 `[10]` 回退零 Gradle 快轨）；支持一键三端导出、按平台导出、一键触发/拉取 GitHub Actions `ios-unsigned.yml` 引擎壳并注入正式 `icon_mobile.jpg` 图标、活体清单重建 `media.pak` 以及统一产物验真（`--verify` / `--smoke-setup`） |
 | `lib_release_common.sh` | Bash | 三端打包共享 Shell 函数库（路径转换 `to_posix_path`/`to_win_path`、临时 `Lwsmf.sln` 启停与导出日志致命错误正则匹配） |
-| `package_release.sh` | Windows | 执行 Release 编译、嵌入 PCK、清洗临时文件并打包独立分发包（自动探测 `local.env.sh` 与定制 2D 模板；支持 `--lossless`、`--media-pak`、`--brotli`、`--installer`、`--template`/`--official-template`） |
+| `package_release.sh` | Windows | 执行 Release 编译、嵌入 PCK、清洗临时文件并打包独立分发包（自动探测 `local.env.sh` 与定制 2D 模板；支持 `--lossless`、`--delta`、`--media-pak`、`--brotli`、`--installer`、`--template`/`--official-template`） |
 | `pack_media.py` | 全平台 | 从解包目录或现有 `media.pak` 打包媒体归档；`--prune-game-data` 按活体清单剔除死资产，`--lossless` 对 PNG/BMP 做像素级无损 WebP 压缩，`--delta`（配合 `--lossless`，可选 `--delta-mode exact|png-only`、`--delta-jpg-tolerance 0..2`、`--delta-webp-method 4..6`）启用 `WOLFDLT2` Modes 1–3（稠密/稀疏掩码/ZigZag 残差）跨目录多级（`depth<=3`）帧间差分与 `exact` 档 JPG→无损 WebP 优化，`--extra-root` 仅补缺失路径 |
 | `benchmark_media_delta.py` | 全平台 | 只读测算脚本：对比 `exact` 与 `png-only` 两档 `WOLFDLT2`（Modes 1–3、`depth<=3`）差分压缩在活体资产上的净省字节、目录/模式/深度分布与像素差异 |
 | `fix_integrity_level.ps1` | Windows | 将工作区或指定路径的 NTFS 完整性级别从 Low 重置为 Medium；`-GrantCurrentUser` 用于普通权限修复 |
 | `check_mobile_env.sh` | Android / iOS | 移动端环境体检与调试 Keystore 生成入口（调用 `mobile/env_check.py`） |
-| `package_android.sh` | Android | Android APK 导出构建与素材包嵌入（单脚本默认零 Gradle 快轨，支持 `--gradle-build` 启用 Gradle + v2 插件、`--build-android-plugin`、`--skip-plugin-build`；自动探测 `Godot`/`.NET 9+`/定制 2D 模板；支持 `--lossless`、`--media-pak`、`--brotli`、`--template`/`--official-template`） |
-| `package_ios.sh` | iOS | iOS Xcode 工程导出与无签名包归档流水线（编译注入 `liblwsmf_ios_picker.a`、`Info.plist` UTI/本地网络声明与 `PrivacyInfo.xcprivacy`；支持 `--lossless`、`--media-pak`、`--brotli`、`--template`/`--official-template`） |
+| `package_android.sh` | Android | Android APK 导出构建与素材包嵌入（单脚本默认零 Gradle 快轨，支持 `--gradle-build` 启用 Gradle + v2 插件、`--build-android-plugin`、`--skip-plugin-build`；自动探测 `Godot`/`.NET 9+`/定制 2D 模板；支持 `--lossless`、`--delta`、`--media-pak`、`--brotli`、`--template`/`--official-template`） |
+| `package_ios.sh` | iOS | iOS Xcode 工程导出与无签名包归档流水线（编译注入 `liblwsmf_ios_picker.a`、`Info.plist` UTI/本地网络声明与 `PrivacyInfo.xcprivacy`；支持 `--lossless`、`--delta`、`--media-pak`、`--brotli`、`--template`/`--official-template`） |
 | `inject_ios_data.sh` | iOS | 面向已生成引擎壳 IPA 的本地数据注入包装脚本（调用 `mobile/ios_inject_data.py`） |
 | `sync_boot_assets.py` | 全平台 | 负责**冷启动闪屏与仓库黑底占位图**（`godot/assets/boot/` 静态占位与 `--from-retail` 本地启动图/基础图标派生），不含发版正式角标/安装器海报 |
 | `sync_release_icons.py` | 全平台 | 负责**正式发布应用图标与安装器海报**（从本地 `_publish` 派生 Windows 多尺寸 `.ico`/`.bin`、Android 自适应 72% 前景与浅色背景、iOS 1024 图标组及原字节直通的 `setup_welcome.png` / `setup_finish.png`） |
