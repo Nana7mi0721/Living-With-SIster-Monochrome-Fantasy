@@ -2,7 +2,7 @@
 
 这套脚本把安卓彼梦精翻语料合并进 WOLF 本体，产出可以运行时加载的**文本覆盖表**，
 不改动任何 .wolf / .dat 原始数据。设计见
-[docs/research/TRANSLATION_DUAL_TRACK.md](../../docs/research/TRANSLATION_DUAL_TRACK.md)。
+`tools/translation/pipeline.py`。
 
 ## 输入（都在 work/ 下，gitignored）
 

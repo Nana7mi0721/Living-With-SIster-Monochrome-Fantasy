@@ -94,7 +94,7 @@ func _ready() -> void:
 		failures.append("motion should emit hover_changed once")
 
 	# 7. Key code mapping lives in C# (core_cs/KeyCodes.cs); VmController.KeyCodeForPoll is
-	# the only copy the GDScript layer sees (W2-P2-02).
+	# the only copy the GDScript layer sees.
 	var bridge := VmController.new()
 	if bridge.KeyCodeForPoll(0, InputRouter.MASK_OK, 0, 0) != 10:
 		failures.append("MASK_OK should map to key code 10")
@@ -106,7 +106,7 @@ func _ready() -> void:
 		failures.append("empty mask should map to key code 0")
 
 	# 8. A wheel notch is a one-frame press: 123 polls see MASK_UP plus the signed notch,
-	# and both latches expire with the frame that saw them (W2-P1-03).
+	# and both latches expire with the frame that saw them.
 	_router.clear_frame_latches()
 	_router.handle_event(_mouse(MOUSE_BUTTON_WHEEL_UP))
 	if (_router.held_mask() & InputRouter.MASK_UP) == 0:

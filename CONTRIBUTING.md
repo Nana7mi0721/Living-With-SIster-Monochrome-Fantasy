@@ -60,7 +60,6 @@ Rust workspace 已归档至 `rust-oracle` 分支，仅作为历史行为对拍�
    - 保持中性、客观的技术描述。
 4. **深入阅读**：
    - 协作指南请参阅 [AGENTS.md](AGENTS.md)。
-   - 全局文档索引请参阅 [docs/README.md](docs/README.md)。
    - 版权与无开源许可声明请参阅 [DISCLAIMER.md](DISCLAIMER.md)。
 5. **无开源许可与知识产权约束**：
    - 本工程为同人重构与学术研究项目，**未授予开源许可协议**；

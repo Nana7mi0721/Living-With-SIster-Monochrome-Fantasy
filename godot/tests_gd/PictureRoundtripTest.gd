@@ -54,7 +54,7 @@ func _ready() -> void:
 	else:
 		print("PICTURE_ROUNDTRIP_RENDER_SKIPPED headless dummy renderer")
 
-	# W2-P1-04: a move into an empty slot must not fabricate a picture, a negative scale
+	# A move into an empty slot must not fabricate a picture, a negative scale
 	# is the horizontal mirror, and a move must not re-apply the scale to its own output.
 	var ghost = _stage.draw_picture(77, 1, "", "", [0, 0, 0, 0, 255, 100, 100, 100], 0)
 	if ghost != null or _stage.picture_count() != commands.size():

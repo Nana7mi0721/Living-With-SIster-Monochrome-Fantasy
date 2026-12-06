@@ -33,7 +33,7 @@ python -m converter validate --root work/all --out game_data --reports reports
 ```
 
 - **输入前提**：`--root`（默认 `work/all`）下必须包含 `BasicData/` 全部 7 个核心 `.dat` 文件（`Game.dat`、`CommonEvent.dat`、`DataBase.dat`、`CDataBase.dat`、`SysDatabase.dat`、`TileSetData.dat`、`MapTree.dat`）及 `MapData/*.mps`（被 `.gitignore` 隔离，禁止提交商业资产）。
-- **输出产物**：写入 `--out`（默认 `game_data`）下的 `programs.json`、`database.json`、`map_tiles.json`、`manifest.json`，并在 `--reports` 下输出对账报告。字段契约详见 [docs/godot/DATA_CONTRACT.md](../docs/godot/DATA_CONTRACT.md)。
+- **输出产物**：写入 `--out`（默认 `game_data`）下的 `programs.json`、`database.json`、`map_tiles.json`、`manifest.json`，并在 `--reports` 下输出对账报告。字段契约详见 [`converter/schema.py`](schema.py)。
 
 ---
 

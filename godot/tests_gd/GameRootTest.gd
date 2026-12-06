@@ -223,7 +223,7 @@ func _ready() -> void:
 		root.router.scripted_key_mask = -1
 		root.phase = held_phase
 
-		# W2-P1-01: pointer hover moves the choice cursor and a click commits that row. Use a
+		# Pointer hover moves the choice cursor and a click commits that row. Use a
 		# standalone widget: the live title event must not receive a synthetic pick before the
 		# scripted replay starts (it would leave the VM waiting on a decision).
 		var probe := ChoiceWindow.new(root.assets)
@@ -274,7 +274,7 @@ func _ready() -> void:
 			if root.message.is_open() or root.choice.is_open:
 				failures.append("selecting a paired choice must close both windows")
 
-		# Round-5 P1: 126 state 2 on OK must block the map action key, and state 1 on Up
+		# 126 state 2 on OK must block the map action key, and state 1 on Up
 		# must stop both walking and turning. Apply raw 126 args through the VM bridge.
 		if root.phase == "bedroom":
 			root.vm.ApplyInputPermission(0x201)

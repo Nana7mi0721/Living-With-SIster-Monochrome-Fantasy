@@ -51,6 +51,9 @@ jobs:
       - name: Lint Decisions & Docs Links
         run: python tools/lint_decisions.py
 
+      - name: Lint Repo Hygiene & Patch Sync
+        run: python tools/lint_repo_hygiene.py
+
       - name: Repo Privacy Audit
         run: python tools/release_audit.py --repo-scan
 

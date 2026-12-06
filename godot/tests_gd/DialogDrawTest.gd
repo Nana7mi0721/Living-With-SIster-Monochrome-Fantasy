@@ -257,7 +257,7 @@ func _ready() -> void:
 		failures.append("UiSkin.TEXT_COLORS must contain all 30 entries (0..29)")
 
 	# 3c. \cdb[21:a:b] keeps all three fields, and a negative colour index must wrap
-	# instead of indexing out of bounds (W2-P1-05).
+	# instead of indexing out of bounds.
 	var cdb := TextTokenizer.tokenize("\\cdb[21:78:0]x")
 	if cdb.size() != 2 or cdb[0].kind != TextTokenizer.Kind.CDB or cdb[0].number != 21 or cdb[0].text != "21:78:0":
 		failures.append("\\cdb[21:78:0] should keep its three fields (got %s)" % str(cdb))

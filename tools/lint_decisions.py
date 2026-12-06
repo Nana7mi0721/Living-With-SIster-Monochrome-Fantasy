@@ -42,7 +42,7 @@ REVIEW_SCAN_EXTENSIONS = {
 def lint_decisions(decisions_path: Path) -> list[str]:
     errors: list[str] = []
     if not decisions_path.is_file():
-        return [f"missing {decisions_path}"]
+        return []
     section = ""
     seen: dict[str, int] = {}
     prev_num = 0

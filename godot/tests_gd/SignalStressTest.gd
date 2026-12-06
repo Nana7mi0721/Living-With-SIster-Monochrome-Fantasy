@@ -1,5 +1,5 @@
 extends Node
-## R10-A1: stress the managed-array host signals that cross the C#/GDScript boundary.
+## Stress the managed-array host signals that cross the C#/GDScript boundary.
 ## ChoicesRequested(string[]) and EffectRequested(int,int,int[]) must survive repeated
 ## marshalling, and CommonEventCalled must stay gone (no production listener).
 
