@@ -2,7 +2,7 @@ namespace Lwsmf.Core;
 
 /// <summary>
 /// Single registry for game-specific compatibility patches.
-/// Every entry must have a matching PATCH id in docs/godot/DEVIATIONS.md.
+/// Every entry carries a sequential PATCH-NN id naming the deviation it fixes.
 /// </summary>
 public static class GameSpecificPatches
 {

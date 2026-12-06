@@ -1,15 +1,20 @@
 """Oracle Trace Diff tool (M0).
 
-Compares two execution traces against the specification in oracle/TRACE_CONTRACT.md.
+Compares two execution traces against the trace record contract asserted in
+converter/tests/test_oracle_trace.py.
 Validates step alignment, variables, and side effects.
-Exits 0 on identical match, 1 on divergence.
+Exits 0 on identical match, 1 on divergence, 2 on malformed or unreadable input.
 """
 
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
+import os
 import sys
+import tempfile
+import zlib
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -35,6 +40,112 @@ class TraceDiffResult:
     header_diff: Optional[str] = None
 
 
+def _parse_jsonl_lines(handle: Any, path: Path) -> Dict[str, Any]:
+    header: Optional[Dict[str, Any]] = None
+    steps: List[Dict[str, Any]] = []
+    for lineno, raw_line in enumerate(handle, 1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise ValueError(f"Invalid JSON in {path} at line {lineno}: {exc}") from exc
+        if header is None:
+            if not isinstance(obj, dict):
+                raise ValueError(f"Expected JSON object header in {path} at line {lineno}")
+            header = dict(obj)
+        else:
+            if not isinstance(obj, dict):
+                raise ValueError(f"Expected JSON object step in {path} at line {lineno}")
+            steps.append(obj)
+    if header is None:
+        raise ValueError(f"Empty JSONL trace file: {path}")
+    header["steps"] = steps
+    return header
+
+
+def load_trace(path: Path) -> Dict[str, Any]:
+    """Load a trace object from .json, .json.gz / .gz, or .jsonl."""
+    trace_path = Path(path)
+    suffixes = [s.lower() for s in trace_path.suffixes]
+    is_gzip = bool(suffixes) and suffixes[-1] == ".gz"
+    is_jsonl = (
+        (len(suffixes) >= 2 and suffixes[-2:] == [".jsonl", ".gz"])
+        or (bool(suffixes) and suffixes[-1] == ".jsonl")
+    )
+
+    try:
+        if is_gzip:
+            with gzip.open(trace_path, "rt", encoding="utf-8") as handle:
+                if is_jsonl:
+                    return _parse_jsonl_lines(handle, trace_path)
+                data = json.load(handle)
+        else:
+            with open(trace_path, "r", encoding="utf-8") as handle:
+                if is_jsonl:
+                    return _parse_jsonl_lines(handle, trace_path)
+                data = json.load(handle)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ValueError(f"Invalid JSON in {trace_path}: {exc}") from exc
+    except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+        raise ValueError(f"Invalid gzip stream in {trace_path}: {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise ValueError(f"Trace root in {trace_path} must be a JSON object")
+    return data
+
+
+def build_summary_payload(res: TraceDiffResult) -> Dict[str, Any]:
+    """Build a deterministic summary dictionary with no paths or timestamps."""
+    return {
+        "ok": res.ok,
+        "total_expected": res.total_expected,
+        "total_actual": res.total_actual,
+        "matched_steps": res.matched_steps,
+        "header_diff": res.header_diff,
+        "divergence": asdict(res.divergence) if res.divergence else None,
+    }
+
+
+def write_summary_json(path: Path, res: TraceDiffResult) -> None:
+    """Atomically write a canonical deterministic JSON summary (UTF-8 LF)."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = (
+        json.dumps(
+            build_summary_payload(res),
+            sort_keys=True,
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n"
+    )
+    raw_bytes = payload.encode("utf-8")
+
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(raw_bytes)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
 def normalize_effects(effects: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Keep the full effect payload: a missing key and an empty string are distinct.
 
@@ -45,7 +156,7 @@ def normalize_effects(effects: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def diff_traces(base_data: Dict[str, Any], target_data: Dict[str, Any]) -> TraceDiffResult:
-    """Compare two trace dictionaries according to TRACE_CONTRACT.md."""
+    """Compare two trace dictionaries field by field under the trace record contract."""
     # 1. Header validations
     if base_data.get("schema") != "wolf.trace" or target_data.get("schema") != "wolf.trace":
         return TraceDiffResult(
@@ -213,12 +324,18 @@ def diff_traces(base_data: Dict[str, Any], target_data: Dict[str, Any]) -> Trace
     )
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Diff two Wolf trace files against TRACE_CONTRACT.md")
-    parser.add_argument("base", type=Path, help="Base/Reference trace JSON file")
-    parser.add_argument("target", type=Path, help="Target trace JSON file")
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Diff two Wolf trace files field by field")
+    parser.add_argument("base", type=Path, help="Base/Reference trace file (.json, .json.gz, .gz, .jsonl)")
+    parser.add_argument("target", type=Path, help="Target trace file (.json, .json.gz, .gz, .jsonl)")
     parser.add_argument("--report", type=Path, default=None, help="Path to write JSON diff report")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--summary-json",
+        type=Path,
+        default=None,
+        help="Path to atomically write canonical deterministic JSON summary",
+    )
+    args = parser.parse_args(argv)
 
     if not args.base.exists():
         print(f"Error: base file not found: {args.base}", file=sys.stderr)
@@ -227,10 +344,17 @@ def main() -> int:
         print(f"Error: target file not found: {args.target}", file=sys.stderr)
         return 2
 
-    with open(args.base, "r", encoding="utf-8") as f:
-        base_data = json.load(f)
-    with open(args.target, "r", encoding="utf-8") as f:
-        target_data = json.load(f)
+    try:
+        base_data = load_trace(args.base)
+    except (OSError, ValueError) as exc:
+        print(f"Error: failed to load base trace {args.base}: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        target_data = load_trace(args.target)
+    except (OSError, ValueError) as exc:
+        print(f"Error: failed to load target trace {args.target}: {exc}", file=sys.stderr)
+        return 2
 
     res = diff_traces(base_data, target_data)
 
@@ -248,6 +372,9 @@ def main() -> int:
         }
         with open(args.report, "w", encoding="utf-8") as f:
             json.dump(report_data, f, indent=2, ensure_ascii=False)
+
+    if args.summary_json:
+        write_summary_json(args.summary_json, res)
 
     if res.ok:
         print(f"TRACE_DIFF_OK: {res.matched_steps}/{res.total_expected} steps matched 100% (event_id={base_data.get('event_id')})")

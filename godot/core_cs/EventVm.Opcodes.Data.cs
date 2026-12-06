@@ -431,7 +431,7 @@ public sealed partial class EventVm
                 return true;
             case 220 or 221 or 222:
             {
-                // Operand order per docs/engine/OPCODE_220_SAVE.md: the file is arg1, the
+                // Operand order follows retail opcode 220/221/222: the file is arg1, the
                 // mode (220) and destination address (221) are arg0, the address is
                 // arg2 for 221/222, and the trailing flag is arg3 when present.
                 byte opc = (byte)slot.Opcode;

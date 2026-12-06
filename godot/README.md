@@ -2,7 +2,7 @@
 
 本目录是《妹相随～黑白世界的缤纷冒险～》Godot 4.7.2 .NET 重制版工程根目录，采用 **C# 确定性事件核心（`core_cs/`）+ GDScript 表现层（`presentation_gd/`）+ 跨端原生桥接（`presentation/`、`platform/`、`addons/`）** 架构，渲染后端统一为 `gl_compatibility`（GLES3）。
 
-> 现行架构决策见 [`../docs/godot/DECISIONS.md`](../docs/godot/DECISIONS.md)（`D-01..D-122`）；M0/M1/M5 历史交接证据见 [`../docs/godot/handoffs/`](../docs/godot/handoffs/M1_HANDOFF.md)。
+> 现行架构以本目录源码为准：已知引擎偏离集中登记于 [`core_cs/GameSpecificPatches.cs`](core_cs/GameSpecificPatches.cs)；历史决策与发布记录见 [`../CHANGELOG.md`](../CHANGELOG.md) 与 [`../AGENTS.md`](../AGENTS.md)。
 
 ---
 
@@ -24,7 +24,7 @@
 
 ## 2. 编译与门禁测试（严禁裸跑 `godot --headless`）
 
-按照 [`../AGENTS.md`](../AGENTS.md) §4 交付门禁规范：
+按照 [`../AGENTS.md`](../AGENTS.md) 交付门禁规范：
 
 ```bash
 # 1. 编译 Godot C# 核心库（Windows/iOS: net8.0；Android 需加上 -p:GodotTargetPlatform=android）
@@ -60,11 +60,11 @@ python tools/run_godot_test.py res://tests/SaveImportTest.tscn --timeout 60
 | F9 / F10 | 消息回顾 / 导出诊断快照（`user://diagnostic_snapshot.txt`） |
 | F11 / F12 | 全屏 ↔ 最小窗口 / 返回标题确认 |
 
-完整说明见 [`../docs/godot/HOTKEYS.md`](../docs/godot/HOTKEYS.md)。
+完整说明见 [`HOTKEYS.md`](HOTKEYS.md)。
 
 ---
 
 ## 4. 高清素材层与跨端打包
 
 - **可选 2× 高清包**：`project.godot` 逻辑分辨率固定 `1024×576`（`canvas_items`），桌面端自动探测 `<root>/media_hd.pak`（移动端默认关闭），通过 `tools/upscale_assets.py` 与 `tools/pack_media.py --hd-root` 生成。
-- **三端打包入口**：推荐使用 `python tools/release_tui.py`（或 Windows 下 `tools/release_packager.bat`），详情见 [`../docs/release/MOBILE_PACKAGING.md`](../docs/release/MOBILE_PACKAGING.md) 与 [`../docs/godot/RELEASE.md`](../docs/godot/RELEASE.md)。
+- **三端打包入口**：推荐使用 `python tools/release_tui.py`（或 Windows 下 `tools/release_packager.bat`），详情见 [`../tools/release_tui.py`](../tools/release_tui.py)、[`../tools/package_release.sh`](../tools/package_release.sh) 与 [`../tools/package_android.sh`](../tools/package_android.sh)。

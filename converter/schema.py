@@ -1,6 +1,6 @@
 """数据契约的唯一权威定义。
 
-对应文档：docs/godot/DATA_CONTRACT.md。本文与文档不一致时以本文为准，并回头修文档。
+字段契约的可执行断言见 converter/tests/test_schema_contract.py；本文与断言不一致时以本文为准，并回头修断言。
 产物必须可复现：相同输入 -> 逐字节相同的文件，因此产物里不写墙钟时间、不写绝对路径。
 """
 from __future__ import annotations

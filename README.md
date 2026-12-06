@@ -11,12 +11,12 @@
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.0-blueviolet.svg" alt="Version"></a>
   <a href="https://github.com/Nana7mi0721/Living-With-SIster-Monochrome-Fantasy/actions/workflows/ci.yml"><img src="https://github.com/Nana7mi0721/Living-With-SIster-Monochrome-Fantasy/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="DISCLAIMER.md"><img src="https://img.shields.io/badge/License-Proprietary%20%2F%20Non--Commercial-red.svg" alt="License"></a>
-  <a href="docs/README.md"><img src="https://img.shields.io/badge/Docs-Comprehensive-orange.svg" alt="Docs"></a>
+  <a href="AGENTS.md"><img src="https://img.shields.io/badge/Docs-Comprehensive-orange.svg" alt="Docs"></a>
 </p>
 
 《妹相随～黑白世界的缤纷冒险～》（Living With Sister: Monochrome Fantasy，いぬすく 2023）的高性能现代化重构运行时。
 
-基于 **Godot 4.7.2 Mono** 架构（**.NET 8 C# 确定性事件内核** + **GDScript 呈现层**），以原版 WOLF RPG 行为为目标做高保真对齐（已知差异集中登记于 [docs/godot/DEVIATIONS.md](docs/godot/DEVIATIONS.md)），同时提供高分辨率无级缩放、平滑帧率、多端触控与现代化键鼠交互。
+基于 **Godot 4.7.2 Mono** 架构（**.NET 8 C# 确定性事件内核** + **GDScript 呈现层**），以原版 WOLF RPG 行为为目标做高保真对齐（已知差异集中登记于 [`godot/core_cs/GameSpecificPatches.cs`](godot/core_cs/GameSpecificPatches.cs)），同时提供高分辨率无级缩放、平滑帧率、多端触控与现代化键鼠交互。
 
 > ⚠️ **注意**：本项目为**非商业性同人重构与逆向工程研究项目**，**不采用任何开源许可证**（保留所有权利）。仓库源码与 Git 包体中不包含任何明文商业媒体资源；官方分发安装包体在打包阶段从合法持有的原版数据生成并携带转换后的运行资源（`game_data/` 与 `media.pak`），不通过 Git 源码仓库分发。详见 [版权与免责声明](#-版权与免责声明)。
 
@@ -101,14 +101,7 @@ flowchart TD
 Living-With-Sister-Monochrome-Fantasy/
 ├── .github/                 # GitHub Actions 自动化 CI 流水线与 Issue/PR 模版
 ├── converter/               # Python 离线数据工具：将 WOLF 原始二进制转换为 JSON 字节码
-├── docs/                    # 完整工程技术规范、架构决策与排查报告
-│   ├── engine/              # WOLF Opcode 指令集规格与底层契约
-│   ├── godot/               # Godot 阶段权威入口与 D-01..D-129 架构决策（含 handoffs/）
-│   ├── milestones/          # M1 至 M13 各阶段交付记录
-│   ├── archive/             # 历史归档区（旧路线图、旧 Rust 规划与退役审计）
-│   ├── release/             # 资产审计、发版说明、跨端传档指南与打包文档
-│   ├── research/            # 逆向实验与前置调研底稿
-│   └── reviews/             # 系统性代码审查报告与缺陷排查台账
+├── docs/                    # 引擎行为基线数据（BASELINE.json）
 ├── game_data/               # 离线转换后的 JSON 字节码与数据库（不含明文媒体资源）
 ├── godot/                   # Godot 4.7.2 Mono 主工程
 │   ├── core_cs/             # .NET 8 C# 确定性事件虚拟机与核心状态机
@@ -143,7 +136,7 @@ Living-With-Sister-Monochrome-Fantasy/
 - **Android 安装包**：下载 `LWSMF-0.1.0-android-arm64.apk` 安装至设备。
 - **iOS 包**：下载 `LWSMF-0.1.0-ios-arm64-full.ipa`，按无签名侧载流程安装。
 
-Windows 版产品名为“妹相随～黑白世界的缤纷冒险～”，Android/iOS 显示名为“妹相随”。发版说明与跨端存档传档见 [v0.1.0 发版说明](docs/release/RELEASE_NOTES_0.1.0.md) 与 [跨端传档指南](docs/release/SAVE_TRANSFER_GUIDE.md)。
+Windows 版产品名为“妹相随～黑白世界的缤纷冒险～”，Android/iOS 显示名为“妹相随”。发版说明与跨端存档传档见 [`CHANGELOG.md`](CHANGELOG.md) 与 `godot/presentation_gd/SaveTransferArchive.gd`。
 
 ### 2. 准备游戏数据
 
@@ -186,15 +179,10 @@ bash tools/godot_check.sh
 ## 📚 文档导航中心
 
 本工程沉淀了数百篇高质量技术契约与架构决策，全量导航请访问：
-👉 **[全局文档导航中心 (docs/README.md)](docs/README.md)**
+👉 **[`AGENTS.md`](AGENTS.md)**
 
 | 专题领域 | 入口文档 | 核心内容 |
 | :--- | :--- | :--- |
-| **架构决策** | [docs/godot/DECISIONS.md](docs/godot/DECISIONS.md) | D-01 至 D-129 核心拍板决策，定义 C# 内核、GDScript 分工与跨端方案 |
-| **执行计划** | [docs/godot/PLAN.md](docs/godot/PLAN.md) | M0 至 M5 路线规划与最终发布验收标准 |
-| **引擎规范** | [docs/engine/README.md](docs/engine/README.md) | WOLF Opcode 指令集规格、格式契约与系统规范 |
-| **审查台账** | [docs/reviews/README.md](docs/reviews/README.md) | 代码审查、全量审计与多平台修复台账 |
-| **资产审计** | [docs/release/ASSET_AUDIT.md](docs/release/ASSET_AUDIT.md) | 2,215 项图片、316 项音频与 Steam 23 个 `.wolf` 数据包审计 |
 | **智能体协作** | [AGENTS.md](AGENTS.md) | 并行研发、文件作用域隔离与门禁规范 |
 
 ---

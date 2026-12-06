@@ -326,8 +326,8 @@ public sealed class GameSession
     }
 
     /// <summary>
-    /// CE43 paints the three title rows as pictures 3/4/5 and highlights the row Sys20 names
-    /// (docs/engine/ENGINE_EVENTS.md). Run one parallel instance while the title choice is open.
+    /// CE43 paints the three title rows as pictures 3/4/5 and highlights the row Sys20 names.
+    /// Run one parallel instance while the title choice is open.
     /// </summary>
     public bool SetTitleMenuVisible(bool visible)
     {

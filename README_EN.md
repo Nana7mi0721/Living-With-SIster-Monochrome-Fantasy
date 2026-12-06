@@ -11,12 +11,12 @@
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.0-blueviolet.svg" alt="Version"></a>
   <a href="https://github.com/Nana7mi0721/Living-With-SIster-Monochrome-Fantasy/actions/workflows/ci.yml"><img src="https://github.com/Nana7mi0721/Living-With-SIster-Monochrome-Fantasy/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="DISCLAIMER.md"><img src="https://img.shields.io/badge/License-Proprietary%20%2F%20Non--Commercial-red.svg" alt="License"></a>
-  <a href="docs/README.md"><img src="https://img.shields.io/badge/Docs-Comprehensive-orange.svg" alt="Docs"></a>
+  <a href="AGENTS.md"><img src="https://img.shields.io/badge/Docs-Comprehensive-orange.svg" alt="Docs"></a>
 </p>
 
 A high-performance, modern reimplementation and cross-platform runtime for *Living With Sister: Monochrome Fantasy* (妹相随～黑白世界的缤纷冒险～, inusuku 2023).
 
-Powered by **Godot 4.7.2 Mono** with a **.NET 8 C# deterministic Event VM** and a **GDScript presentation layer**, targeting high-fidelity alignment with original WOLF RPG behavior (known deviations are recorded in [docs/godot/DEVIATIONS.md](docs/godot/DEVIATIONS.md)), while delivering arbitrary window scaling, smooth frame rates, mobile touch support, and modernized controls.
+Powered by **Godot 4.7.2 Mono** with a **.NET 8 C# deterministic Event VM** and a **GDScript presentation layer**, targeting high-fidelity alignment with original WOLF RPG behavior (known deviations are recorded in [`godot/core_cs/GameSpecificPatches.cs`](godot/core_cs/GameSpecificPatches.cs)), while delivering arbitrary window scaling, smooth frame rates, mobile touch support, and modernized controls.
 
 > ⚠️ **Notice**: This project is a **non-commercial fan recreation and reverse-engineering research project**, and is **NOT licensed under any open-source license** (all rights reserved). Neither the repository source tree nor Git packages contain any plaintext commercial media assets. Official distributed installers are built from legitimately owned original game data at packaging time and carry converted runtime resources (`game_data/` and `media.pak`); these resources are not distributed through the Git source repository. See [Disclaimer & Legal Notice](#-disclaimer--legal-notice).
 
@@ -101,14 +101,7 @@ flowchart TD
 Living-With-Sister-Monochrome-Fantasy/
 ├── .github/                 # GitHub Actions CI workflow & Issue/PR templates
 ├── converter/               # Python tool compiling WOLF binary data into JSON bytecode
-├── docs/                    # Complete technical specifications & audit reports
-│   ├── engine/              # WOLF opcode specifications & low-level contracts
-│   ├── godot/               # Authoritative Godot documentation & D-01..D-129 decisions (incl. handoffs/)
-│   ├── milestones/          # M1 to M13 milestone progress and delivery logs
-│   ├── archive/             # Archived legacy roadmaps, Rust strategy, and superseded audits
-│   ├── release/             # Asset audits, release notes, save transfer guide, and packaging docs
-│   ├── research/            # Reverse engineering experimental notes
-│   └── reviews/             # Systematic code review reports and bug audit records
+├── docs/                    # Engine behaviour baseline data (BASELINE.json)
 ├── game_data/               # Offline-converted JSON bytecode & databases (no plaintext media assets)
 ├── godot/                   # Godot 4.7.2 Mono project root
 │   ├── core_cs/             # .NET 8 C# deterministic Event VM and state machines
@@ -142,7 +135,7 @@ Download the latest release (`0.1.0`) for your platform from the [Releases Page]
 - **Android APK**: Install `LWSMF-0.1.0-android-arm64.apk` on your Android 7.0+ (arm64-v8a) device.
 - **iOS IPA**: Sideload `LWSMF-0.1.0-ios-arm64-full.ipa` on iOS 15.0+ using your preferred signing/sideloading tool.
 
-See [Release Notes (v0.1.0)](docs/release/RELEASE_NOTES_0.1.0.md) and [Cross-Platform Save Transfer Guide](docs/release/SAVE_TRANSFER_GUIDE.md).
+See [`CHANGELOG.md`](CHANGELOG.md) and `godot/presentation_gd/SaveTransferArchive.gd`.
 
 ### 2. Prepare Game Assets
 > **Notice**: This **source repository** contains only engine source code, converters, tests, and technical documentation. **Neither the repository source tree nor Git packages contain any plaintext commercial media assets** (no original graphics, audio, fonts, or other assets). Official distributed **installers** are built from legitimately owned original game data at packaging time and carry converted runtime resources (`game_data/` and `media.pak`); these resources are not distributed through the Git source repository.
@@ -180,15 +173,10 @@ bash tools/godot_check.sh
 
 ## 📚 Documentation Index
 
-For exhaustive technical references, see the **[Global Documentation Map (docs/README.md)](docs/README.md)**:
+For exhaustive technical references, see the **[`AGENTS.md`](AGENTS.md)**:
 
 | Category | Document | Description |
 | :--- | :--- | :--- |
-| **Decisions** | [docs/godot/DECISIONS.md](docs/godot/DECISIONS.md) | Authoritative architectural decisions D-01 through D-129 |
-| **Execution Plan** | [docs/godot/PLAN.md](docs/godot/PLAN.md) | M0 to M5 roadmap and release criteria |
-| **Engine Specs** | [docs/engine/README.md](docs/engine/README.md) | WOLF opcode semantics, binary formats, and subsystems |
-| **Review Ledger** | [docs/reviews/README.md](docs/reviews/README.md) | Code reviews, full-project audits, and platform remediation reports |
-| **Asset Audit** | [docs/release/ASSET_AUDIT.md](docs/release/ASSET_AUDIT.md) | Inventory of 2,215 graphics, 316 audio files, and 23 `.wolf` archives |
 | **Agent Standards** | [AGENTS.md](AGENTS.md) | AI workflow, write scope isolation, and delivery gates |
 
 ---

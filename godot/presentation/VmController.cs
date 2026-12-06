@@ -441,7 +441,7 @@ public partial class VmController : Node, IHost, IVmSession
     public string[] GetCurrentChoices() => _currentChoices;
 
     /// <summary>True once the core met an unhandled opcode. Presentation must stop the
-    /// clock and must never overwrite a save slot while this holds (docs/godot/DECISIONS.md D-13).</summary>
+    /// clock and must never overwrite a save slot while this holds.</summary>
     public bool StrictMode
     {
         get => Vm.StrictMode;
@@ -1387,7 +1387,7 @@ public partial class VmController : Node, IHost, IVmSession
 
     /// <summary>
     /// Opcode 124 0x3000. WOLF reports the three mouse buttons as a tri-state:
-    /// 0 = up, 1 = held, 2 = went down this frame (docs/engine/OPCODE_124.md:97).
+    /// 0 = up, 1 = held, 2 = went down this frame.
     /// Field 7 is left, 8 right, 9 middle; each uses the same one-frame edge latch.
     /// </summary>
     public int? EngineState(int field)

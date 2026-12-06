@@ -79,7 +79,7 @@ public static class TextExpander
         if (dbKind >= 0)
         {
             // A database escape is a cell read, not a colour: [type:row:column], each
-            // field itself an expression (docs/engine/TEXT_SPEC.md section 2.7).
+            // field itself an expression.
             if (readDb == null) return false;
             replacement = ReadDb(body, dbKind, inst, vars, readDb);
             return true;

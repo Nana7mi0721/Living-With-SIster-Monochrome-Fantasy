@@ -15,7 +15,8 @@
 | `release_audit.py` | Python 3 | 发行包资产完整性、结构与仓库隐私/禁运目录审计脚本（支持 `--dist` 与 `--repo-scan`） |
 | `audit_programs_static.py` | Python 3 | 离线静态扫描 `game_data/programs.json`，检测高危 Opcode、循环条件与事件安全 |
 | `audit_cross_platform_assets.py` | Python 3 | 跨平台（Windows / Android / iOS）素材与字体兼容性静态审查 |
-| `lint_decisions.py` | Python 3 | 校验 `docs/godot/DECISIONS.md` 编号规范与全仓现行 Markdown 相对文件链接有效性 |
+| `lint_decisions.py` | Python 3 | 校验全仓现行 Markdown 相对文件链接有效性；决策台账存在时额外校验 `D-NN` 编号规范 |
+| `lint_repo_hygiene.py` | Python 3 | 仓库卫生机械门禁：无开源许可声明与许可文件、无未授权商业资产、UTF-8/LF 编码、注释无审查编号与过去式重构叙事、`PATCH-NN` 补丁编号同步、禁止裸跑 `godot --headless` |
 | `make_asset_stub.py` | Python 3 | 自动化生成离线测试用的占位桩（Asset Stub）数据 |
 | `visual_regression.py` | Python 3 | 基于 SSIM 算法的图层渲染与立绘像素级视觉回归测试 |
 | `test_release_tui.py` | Python 3 | `release_tui.py` 交互配置、平台计划与产物验真单元测试 |

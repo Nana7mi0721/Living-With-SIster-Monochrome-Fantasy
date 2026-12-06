@@ -90,8 +90,8 @@ public partial class MapMessageTest : Node
             Check(!view.MessageText.Contains("\\E"), "message control codes are stripped");
         }
 
-        // \cdb/\udb are database cell reads, not colours (docs/engine/TEXT_SPEC.md
-        // section 2.7). The probe callback pins the parse; the live VM pins the host hook.
+        // \cdb/\udb are database cell reads, not colours. The probe callback pins the
+        // parse; the live VM pins the host hook.
         Instance? probeInst = vm.Vm.Instances.FirstOrDefault();
         Check(probeInst != null, "a live instance exists for the expander probe");
         if (probeInst != null)

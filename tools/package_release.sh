@@ -499,7 +499,7 @@ F2 / F3                游玩统计浮层 / 运行时调试浮层
    converter\convert.bat --root "<原版Data目录>" --out game_data --reports reports
 EOF
 
-cp "$ROOT/docs/godot/HOTKEYS.md" "$STAGE/按键说明.txt"
+cp "$ROOT/godot/HOTKEYS.md" "$STAGE/按键说明.txt"
 
 echo "== pre-swap release audit =="
 "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/release_audit.py")" --dist "$(to_win_path "$STAGE")"

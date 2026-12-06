@@ -206,7 +206,7 @@ public partial class SaveImportTest : Node
         {
             WriteIndented = true,
             TypeInfoResolver = new DefaultJsonTypeInfoResolver(),
-        });
+        }).Replace("\r\n", "\n");
 
         if (!File.Exists(fixturePath))
         {
@@ -216,7 +216,7 @@ public partial class SaveImportTest : Node
             return true;
         }
 
-        string expected = File.ReadAllText(fixturePath, Encoding.UTF8).TrimEnd();
+        string expected = File.ReadAllText(fixturePath, Encoding.UTF8).Replace("\r\n", "\n").TrimEnd();
         if (!string.Equals(current.TrimEnd(), expected, StringComparison.Ordinal))
         {
             GD.PrintErr(
