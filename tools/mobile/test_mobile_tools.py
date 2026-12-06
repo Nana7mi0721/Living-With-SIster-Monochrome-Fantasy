@@ -1614,23 +1614,28 @@ class MobileToolsTest(unittest.TestCase):
             png_base.save(root / "cg/ev_01.png", format="PNG")
             png_var.save(root / "cg/ev_02.png", format="PNG")
 
-            # 2. JPG pair sharing 8x8-MCU-stable background with a distinct 48x48 patch.
-            jpg_arr = np.full((288, 512, 3), 112, dtype=np.uint8)
-            jpg_arr[128:, :] = 64
-            jpg_arr[64:112, 64:112] = rng.integers(30, 220, (48, 48, 3), dtype=np.uint8)
+            # 2. Cross-directory monochrome JPG trio (cg/ + DLC_data/) verifying JPG->VP8L,
+            # Mode 2 sparse masked patch, and cross-directory bucketing.
+            (root / "DLC_data").mkdir(parents=True)
+            jpg_arr = np.full((288, 512, 3), 240, dtype=np.uint8)
+            jpg_arr[128:, :] = 200
+            for yy in range(0, 288, 12):
+                jpg_arr[yy : yy + 2, :] = 32
+            jpg_arr[64:144, 64:144] = rng.integers(30, 220, (80, 80, 1), dtype=np.uint8)
             jpg_base = Image.fromarray(jpg_arr, mode="RGB")
             jpg_buf1 = BytesIO()
-            jpg_base.save(jpg_buf1, format="JPEG", quality=92, subsampling=0)
+            jpg_base.save(jpg_buf1, format="JPEG", quality=96, subsampling=0)
             jpg_base_bytes = jpg_buf1.getvalue()
             (root / "cg/bg_a.jpg").write_bytes(jpg_base_bytes)
 
             jpg_var_arr = jpg_arr.copy()
-            jpg_var_arr[16:48, 16:48] = rng.integers(150, 250, (32, 32, 3), dtype=np.uint8)
+            jpg_var_arr[16:48, 16:48] = rng.integers(150, 250, (32, 32, 1), dtype=np.uint8)
+            jpg_var_arr[224:256, 448:480] = rng.integers(20, 120, (32, 32, 1), dtype=np.uint8)
             jpg_var = Image.fromarray(jpg_var_arr, mode="RGB")
             jpg_buf2 = BytesIO()
-            jpg_var.save(jpg_buf2, format="JPEG", quality=92, subsampling=0)
+            jpg_var.save(jpg_buf2, format="JPEG", quality=96, subsampling=0)
             jpg_var_bytes = jpg_buf2.getvalue()
-            (root / "cg/bg_b.jpg").write_bytes(jpg_var_bytes)
+            (root / "DLC_data/bg_b.jpg").write_bytes(jpg_var_bytes)
 
             # 3. Excluded prefixes (BattleEffect/, SystemFile/) and >2048px image guardrails.
             eff = Image.new("RGBA", (256, 256), (90, 90, 90, 255))
@@ -1651,12 +1656,16 @@ class MobileToolsTest(unittest.TestCase):
             wide_a.save(root / "cg/wide_a.png", format="PNG")
             wide_b.save(root / "cg/wide_b.png", format="PNG")
 
-            # --delta without --lossless must fail cleanly.
+            # --delta without --lossless and out-of-range --delta-jpg-tolerance must fail cleanly.
             bad_rc = pack_media.main(["--root", str(root), "--out", str(t / "bad.pak"), "--delta", "--jobs", "1"])
             self.assertEqual(bad_rc, 2)
+            bad_tol = pack_media.main(
+                ["--root", str(root), "--out", str(t / "bad2.pak"), "--lossless", "--delta", "--delta-jpg-tolerance", "3"]
+            )
+            self.assertEqual(bad_tol, 2)
 
             # Exact mode: PNG pair uses delta (0 pixel diff, catches Alpha=0 RGB diff at (10,10)),
-            # JPG pair uses delta, excluded prefixes & >2048px stay non-delta.
+            # cross-dir monochrome JPG pair uses JPG->VP8L + delta, excluded prefixes & >2048px stay non-delta.
             exact_pak = t / "exact.pak"
             rc_exact = pack_media.main(
                 ["--root", str(root), "--out", str(exact_pak), "--lossless", "--delta", "--delta-mode", "exact", "--jobs", "1"]
@@ -1674,9 +1683,10 @@ class MobileToolsTest(unittest.TestCase):
             png_deltas = [k for k in ("cg/ev_01.png", "cg/ev_02.png") if exact_entries[k].startswith(pack_media.DELTA_MAGIC)]
             self.assertEqual(len(png_deltas), 1)
             delta_k = png_deltas[0]
-            parsed = pack_media.parse_delta_header(exact_entries[delta_k])
-            self.assertIsNotNone(parsed)
-            base_path, cw, ch, px, py, pw, ph, base_crc, poff = parsed  # type: ignore[misc]
+            parsed_full = pack_media.parse_delta_header_full(exact_entries[delta_k])
+            self.assertIsNotNone(parsed_full)
+            d_mode, _d_flags, base_path, cw, ch, px, py, pw, ph, base_crc, poff = parsed_full  # type: ignore[misc]
+            self.assertIn(d_mode, pack_media.DELTA_VALID_MODES)
             self.assertFalse(exact_entries[base_path].startswith(pack_media.DELTA_MAGIC))
             self.assertEqual(base_crc, zlib.crc32(exact_entries[base_path]) & 0xFFFFFFFF)
             # Bbox must include (10,10) where Alpha=0 RGB changed as well as (40..64).
@@ -1688,10 +1698,44 @@ class MobileToolsTest(unittest.TestCase):
             with Image.open(BytesIO(exact_entries[base_path])) as b_im, Image.open(
                 BytesIO(exact_entries[delta_k][poff:])
             ) as p_im:
-                recon = np.asarray(b_im.convert("RGBA")).copy()
-                recon[py : py + ph, px : px + pw] = np.asarray(p_im.convert("RGBA"))
+                recon = pack_media._reconstruct_delta_rgba(
+                    np.asarray(b_im.convert("RGBA"), dtype=np.uint8),
+                    d_mode,
+                    px,
+                    py,
+                    pw,
+                    ph,
+                    np.asarray(p_im.convert("RGBA"), dtype=np.uint8),
+                )
             expected_png = np.asarray((png_var if delta_k == "cg/ev_02.png" else png_base).convert("RGBA"))
             self.assertTrue(np.array_equal(recon, expected_png))
+
+            # Cross-dir JPG pair: one becomes lossless WebP root, the other a WOLFDLT2 delta with max diff <= 2.
+            jpg_deltas = [k for k in ("cg/bg_a.jpg", "DLC_data/bg_b.jpg") if exact_entries[k].startswith(pack_media.DELTA_MAGIC)]
+            self.assertEqual(len(jpg_deltas), 1)
+            j_delta_k = jpg_deltas[0]
+            j_parsed = pack_media.parse_delta_header_full(exact_entries[j_delta_k])
+            self.assertIsNotNone(j_parsed)
+            j_mode, _, j_base, _, _, jx, jy, jw, jh, j_crc, j_poff = j_parsed  # type: ignore[misc]
+            self.assertEqual(exact_entries[j_base][:4], b"RIFF")
+            self.assertEqual(exact_entries[j_base][8:12], b"WEBP")
+            self.assertEqual(j_crc, zlib.crc32(exact_entries[j_base]) & 0xFFFFFFFF)
+            with Image.open(BytesIO(exact_entries[j_base])) as jb_im, Image.open(
+                BytesIO(exact_entries[j_delta_k][j_poff:])
+            ) as jp_im:
+                j_recon = pack_media._reconstruct_delta_rgba(
+                    np.asarray(jb_im.convert("RGBA"), dtype=np.uint8),
+                    j_mode,
+                    jx,
+                    jy,
+                    jw,
+                    jh,
+                    np.asarray(jp_im.convert("RGBA"), dtype=np.uint8),
+                )
+            orig_j_raw = jpg_var_bytes if j_delta_k == "DLC_data/bg_b.jpg" else jpg_base_bytes
+            with Image.open(BytesIO(orig_j_raw)) as orig_j_im:
+                orig_j_arr = np.asarray(orig_j_im.convert("RGBA"), dtype=np.int16)
+            self.assertLessEqual(int(np.max(np.abs(j_recon.astype(np.int16) - orig_j_arr))), 2)
 
             # Repacking --from-pak with --lossless or --lossless --delta preserves WOLFDLT2 entries identically.
             repack_plain = t / "repack_plain.pak"
@@ -1718,7 +1762,7 @@ class MobileToolsTest(unittest.TestCase):
             self.assertEqual(rc_po, 0)
             po_entries = dict(pack_media.read_pak_entries(png_only_pak))
             self.assertEqual(po_entries["cg/bg_a.jpg"], jpg_base_bytes)
-            self.assertEqual(po_entries["cg/bg_b.jpg"], jpg_var_bytes)
+            self.assertEqual(po_entries["DLC_data/bg_b.jpg"], jpg_var_bytes)
             self.assertEqual(
                 sum(1 for k in ("cg/ev_01.png", "cg/ev_02.png") if po_entries[k].startswith(pack_media.DELTA_MAGIC)),
                 1,

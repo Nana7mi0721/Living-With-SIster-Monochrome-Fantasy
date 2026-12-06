@@ -537,11 +537,89 @@ public partial class MediaPakReader : RefCounted
     /// <summary>
     /// Decodes one packed image directly via a pooled byte buffer so large 2x textures do
     /// not churn the .NET LOH or cross the GDScript boundary as PackedByteArray copies.
-    /// Supports <c>WOLFDLT2</c> Mode 1 rectangular patch deltas backed by an internal base LRU.
+    /// Supports <c>WOLFDLT2</c> Modes 1–3 deltas up to <see cref="WolfDeltaHeader.MaxDeltaDepth"/>
+    /// hops backed by an internal base LRU.
     /// </summary>
-    public Image? ReadImage(string name) => ReadImageInternal(name, 0, expectedCrc: null);
+    public Image? ReadImage(string name) =>
+        ReadImageInternal(name, depth: 0, expectedCrc: null, ancestor0: null, ancestor1: null, ancestor2: null);
 
-    private Image? ReadImageInternal(string name, int depth, uint? expectedCrc)
+    private static bool MatchesAncestor(string path, string? a0, string? a1, string? a2) =>
+        (a0 != null && string.Equals(path, a0, StringComparison.OrdinalIgnoreCase))
+        || (a1 != null && string.Equals(path, a1, StringComparison.OrdinalIgnoreCase))
+        || (a2 != null && string.Equals(path, a2, StringComparison.OrdinalIgnoreCase));
+
+    private static void ApplyMaskedPatchRgba8(Image canvas, Image patch, WolfDeltaHeader hdr)
+    {
+        if (canvas.GetFormat() != Image.Format.Rgba8)
+            canvas.Convert(Image.Format.Rgba8);
+        if (patch.GetFormat() != Image.Format.Rgba8)
+            patch.Convert(Image.Format.Rgba8);
+
+        int cw = hdr.CanvasWidth;
+        int ch = hdr.CanvasHeight;
+        int px = hdr.PatchX;
+        int py = hdr.PatchY;
+        int pw = hdr.PatchWidth;
+        int ph = hdr.PatchHeight;
+        byte[] dst = canvas.GetData();
+        byte[] src = patch.GetData();
+        int rowBytes = pw * 4;
+        for (int ry = 0; ry < ph; ry++)
+        {
+            int dstRow = ((py + ry) * cw + px) * 4;
+            int srcRow = ry * rowBytes;
+            for (int k = 0; k < rowBytes; k += 4)
+            {
+                byte maskAlpha = src[srcRow + k + 3];
+                if (maskAlpha != 0)
+                {
+                    dst[dstRow + k] = src[srcRow + k];
+                    dst[dstRow + k + 1] = src[srcRow + k + 1];
+                    dst[dstRow + k + 2] = src[srcRow + k + 2];
+                    dst[dstRow + k + 3] = maskAlpha;
+                }
+            }
+        }
+        canvas.SetData(cw, ch, false, Image.Format.Rgba8, dst);
+    }
+
+    private static void ApplyResidualPatchRgba8(Image canvas, Image patch, WolfDeltaHeader hdr)
+    {
+        if (canvas.GetFormat() != Image.Format.Rgba8)
+            canvas.Convert(Image.Format.Rgba8);
+        if (patch.GetFormat() != Image.Format.Rgba8)
+            patch.Convert(Image.Format.Rgba8);
+
+        int cw = hdr.CanvasWidth;
+        int ch = hdr.CanvasHeight;
+        int px = hdr.PatchX;
+        int py = hdr.PatchY;
+        int pw = hdr.PatchWidth;
+        int ph = hdr.PatchHeight;
+        byte[] dst = canvas.GetData();
+        byte[] src = patch.GetData();
+        int rowBytes = pw * 4;
+        for (int ry = 0; ry < ph; ry++)
+        {
+            int dstRow = ((py + ry) * cw + px) * 4;
+            int srcRow = ry * rowBytes;
+            for (int k = 0; k < rowBytes; k++)
+            {
+                int z = src[srcRow + k];
+                int diff = (z >> 1) ^ -(z & 1);
+                dst[dstRow + k] = unchecked((byte)(dst[dstRow + k] + diff));
+            }
+        }
+        canvas.SetData(cw, ch, false, Image.Format.Rgba8, dst);
+    }
+
+    private Image? ReadImageInternal(
+        string name,
+        int depth,
+        uint? expectedCrc,
+        string? ancestor0,
+        string? ancestor1,
+        string? ancestor2)
     {
         WolfDeltaHeader deltaHeader = default;
         bool isDelta = false;
@@ -565,9 +643,14 @@ public partial class MediaPakReader : RefCounted
             ReadOnlySpan<byte> span = rented.AsSpan(0, size);
             if (WolfDeltaHeader.HasMagic(span))
             {
-                if (depth > 0)
+                if (depth >= WolfDeltaHeader.MaxDeltaDepth)
                 {
-                    SetLastError($"nested delta image is not supported: {entry.Path}");
+                    SetLastError($"delta chain exceeds maximum depth {WolfDeltaHeader.MaxDeltaDepth}: {entry.Path}");
+                    return null;
+                }
+                if (MatchesAncestor(entry.Path, ancestor0, ancestor1, ancestor2))
+                {
+                    SetLastError($"delta cycle detected at {entry.Path}");
                     return null;
                 }
                 if (!WolfDeltaHeader.TryParse(span, out deltaHeader, out string parseError))
@@ -639,10 +722,28 @@ public partial class MediaPakReader : RefCounted
             }
         }
 
+        if (string.Equals(baseEntry.Path, entry.Path, StringComparison.OrdinalIgnoreCase)
+            || MatchesAncestor(baseEntry.Path, ancestor0, ancestor1, ancestor2))
+        {
+            patchOrFullImage.Dispose();
+            SetLastError($"delta cycle detected: {entry.Path} -> {baseEntry.Path}");
+            return null;
+        }
+
+        string? nextA0 = depth == 0 ? entry.Path : ancestor0;
+        string? nextA1 = depth == 1 ? entry.Path : ancestor1;
+        string? nextA2 = depth == 2 ? entry.Path : ancestor2;
+
         string cacheKey = $"{baseEntry.Path}\0{baseEntry.Crc:X8}";
         if (!TryRentClonedBaseImage(cacheKey, out Image? canvas) || canvas == null)
         {
-            Image? decodedBase = ReadImageInternal(baseEntry.Path, depth + 1, deltaHeader.BaseCrc32);
+            Image? decodedBase = ReadImageInternal(
+                baseEntry.Path,
+                depth + 1,
+                deltaHeader.BaseCrc32,
+                nextA0,
+                nextA1,
+                nextA2);
             if (decodedBase == null)
             {
                 patchOrFullImage.Dispose();
@@ -673,15 +774,26 @@ public partial class MediaPakReader : RefCounted
             return null;
         }
 
-        if (canvas.GetFormat() != patchOrFullImage.GetFormat())
+        if (deltaHeader.Mode == WolfDeltaHeader.ModeRectPatchOverBase)
         {
-            canvas.Convert(Image.Format.Rgba8);
-            patchOrFullImage.Convert(Image.Format.Rgba8);
+            if (canvas.GetFormat() != patchOrFullImage.GetFormat())
+            {
+                canvas.Convert(Image.Format.Rgba8);
+                patchOrFullImage.Convert(Image.Format.Rgba8);
+            }
+            canvas.BlitRect(
+                patchOrFullImage,
+                new Rect2I(0, 0, deltaHeader.PatchWidth, deltaHeader.PatchHeight),
+                new Vector2I(deltaHeader.PatchX, deltaHeader.PatchY));
         }
-        canvas.BlitRect(
-            patchOrFullImage,
-            new Rect2I(0, 0, deltaHeader.PatchWidth, deltaHeader.PatchHeight),
-            new Vector2I(deltaHeader.PatchX, deltaHeader.PatchY));
+        else if (deltaHeader.Mode == WolfDeltaHeader.ModeMaskedPatchOverBase)
+        {
+            ApplyMaskedPatchRgba8(canvas, patchOrFullImage, deltaHeader);
+        }
+        else
+        {
+            ApplyResidualPatchRgba8(canvas, patchOrFullImage, deltaHeader);
+        }
         patchOrFullImage.Dispose();
         SetLastError("");
         return canvas;

@@ -5,7 +5,8 @@ using System.Text;
 namespace Lwsmf.Core;
 
 /// <summary>
-/// Pure-managed parser and validator for the 28-byte <c>WOLFDLT2</c> Mode 1 media delta header.
+/// Pure-managed parser and validator for the 28-byte <c>WOLFDLT2</c> media delta header
+/// supporting Mode 1 (dense rect), Mode 2 (masked sparse rect), and Mode 3 (ZigZag residual rect).
 /// </summary>
 public readonly record struct WolfDeltaHeader(
     byte Mode,
@@ -22,6 +23,9 @@ public readonly record struct WolfDeltaHeader(
 {
     public const int HeaderSize = 28;
     public const byte ModeRectPatchOverBase = 1;
+    public const byte ModeMaskedPatchOverBase = 2;
+    public const byte ModeResidualPatchOverBase = 3;
+    public const int MaxDeltaDepth = 3;
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
     public static ReadOnlySpan<byte> Magic => "WOLFDLT2"u8;
 
@@ -47,7 +51,7 @@ public readonly record struct WolfDeltaHeader(
 
         byte mode = payload[8];
         byte flags = payload[9];
-        if (mode != ModeRectPatchOverBase)
+        if (mode is not (ModeRectPatchOverBase or ModeMaskedPatchOverBase or ModeResidualPatchOverBase))
         {
             error = $"unsupported WOLFDLT2 mode {mode}";
             return false;

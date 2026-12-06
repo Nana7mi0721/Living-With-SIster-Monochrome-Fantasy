@@ -255,9 +255,19 @@ public sealed class CoreCsTests
         // Truncated header
         Assert.False(WolfDeltaHeader.TryParse(valid.AsSpan(0, 20), out _, out _));
 
+        // Mode 2 (masked sparse) and Mode 3 (ZigZag residual) are valid.
+        byte[] mode2 = BuildDeltaBlob("cg/base_01.png", 100, 100, 0, 0, 10, 10, 1u, dummyPatch, mode: WolfDeltaHeader.ModeMaskedPatchOverBase);
+        Assert.True(WolfDeltaHeader.TryParse(mode2, out WolfDeltaHeader parsedM2, out err), err);
+        Assert.Equal(WolfDeltaHeader.ModeMaskedPatchOverBase, parsedM2.Mode);
+        byte[] mode3 = BuildDeltaBlob("cg/base_01.png", 100, 100, 0, 0, 10, 10, 1u, dummyPatch, mode: WolfDeltaHeader.ModeResidualPatchOverBase);
+        Assert.True(WolfDeltaHeader.TryParse(mode3, out WolfDeltaHeader parsedM3, out err), err);
+        Assert.Equal(WolfDeltaHeader.ModeResidualPatchOverBase, parsedM3.Mode);
+
         // Unsupported mode and flags
-        byte[] badMode = BuildDeltaBlob("cg/base_01.png", 100, 100, 0, 0, 10, 10, 1u, dummyPatch, mode: 2);
-        Assert.False(WolfDeltaHeader.TryParse(badMode, out _, out _));
+        byte[] badMode0 = BuildDeltaBlob("cg/base_01.png", 100, 100, 0, 0, 10, 10, 1u, dummyPatch, mode: 0);
+        Assert.False(WolfDeltaHeader.TryParse(badMode0, out _, out _));
+        byte[] badMode4 = BuildDeltaBlob("cg/base_01.png", 100, 100, 0, 0, 10, 10, 1u, dummyPatch, mode: 4);
+        Assert.False(WolfDeltaHeader.TryParse(badMode4, out _, out _));
         byte[] badFlags = BuildDeltaBlob("cg/base_01.png", 100, 100, 0, 0, 10, 10, 1u, dummyPatch, flags: 1);
         Assert.False(WolfDeltaHeader.TryParse(badFlags, out _, out _));
 

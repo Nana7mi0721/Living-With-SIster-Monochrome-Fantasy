@@ -1796,12 +1796,13 @@ public partial class SaveLoadTest : Node
             ushort patchW,
             ushort patchH,
             uint baseCrc32,
-            byte[] patchBytes)
+            byte[] patchBytes,
+            byte mode = WolfDeltaHeader.ModeRectPatchOverBase)
         {
             byte[] pathBytes = Encoding.UTF8.GetBytes(basePath);
             byte[] blob = new byte[WolfDeltaHeader.HeaderSize + pathBytes.Length + patchBytes.Length];
             WolfDeltaHeader.Magic.CopyTo(blob);
-            blob[8] = WolfDeltaHeader.ModeRectPatchOverBase;
+            blob[8] = mode;
             blob[9] = 0;
             BinaryPrimitives.WriteUInt16LittleEndian(blob.AsSpan(10, 2), (ushort)pathBytes.Length);
             BinaryPrimitives.WriteUInt16LittleEndian(blob.AsSpan(12, 2), canvasW);
@@ -1814,6 +1815,17 @@ public partial class SaveLoadTest : Node
             pathBytes.CopyTo(blob, WolfDeltaHeader.HeaderSize);
             patchBytes.CopyTo(blob, WolfDeltaHeader.HeaderSize + pathBytes.Length);
             return blob;
+        }
+
+        static bool ImagesMatchExact(Image actual, Image expected)
+        {
+            using var a = (Image)actual.Duplicate();
+            using var e = (Image)expected.Duplicate();
+            if (a.GetWidth() != e.GetWidth() || a.GetHeight() != e.GetHeight())
+                return false;
+            if (a.GetFormat() != Image.Format.Rgba8) a.Convert(Image.Format.Rgba8);
+            if (e.GetFormat() != Image.Format.Rgba8) e.Convert(Image.Format.Rgba8);
+            return a.GetData().AsSpan().SequenceEqual(e.GetData());
         }
 
         static void WriteWolfMpk1(string pakPath, IReadOnlyList<(string Path, byte[] Data)> items)
@@ -1863,6 +1875,7 @@ public partial class SaveLoadTest : Node
             File.WriteAllBytes(pakPath, ms.ToArray());
         }
 
+        // Base 1 (32x32 RGBA8) + Mode 1 patch + Mode 3 ZigZag residual (depth 2) + Mode 1 (depth 3) + Mode 1 (depth 4 -> rejected).
         using var base1 = Image.CreateEmpty(32, 32, false, Image.Format.Rgba8);
         base1.Fill(new Color(0.1f, 0.2f, 0.3f, 1.0f));
         byte[] base1Bytes = base1.SavePngToBuffer();
@@ -1875,6 +1888,42 @@ public partial class SaveLoadTest : Node
         expected1.BlitRect(patch1, new Rect2I(0, 0, 10, 8), new Vector2I(6, 5));
         byte[] patch1Webp = patch1.SaveWebpToBuffer(lossy: false, quality: 1.0f);
 
+        // Depth 2: Mode 3 ZigZag residual over delta1, including hidden RGB under alpha=0.
+        using var expectedDepth2 = (Image)expected1.Duplicate();
+        byte[] d2Data = expectedDepth2.GetData();
+        // Set a transparent pixel with hidden non-zero RGB and modify an opaque pixel inside (2, 2, 12, 12).
+        int pHidden = (3 * 32 + 3) * 4;
+        d2Data[pHidden] = 173; d2Data[pHidden + 1] = 42; d2Data[pHidden + 2] = 211; d2Data[pHidden + 3] = 0;
+        int pOpaque = (7 * 32 + 8) * 4;
+        d2Data[pOpaque] = 12; d2Data[pOpaque + 1] = 249; d2Data[pOpaque + 2] = 88; d2Data[pOpaque + 3] = 255;
+        expectedDepth2.SetData(32, 32, false, Image.Format.Rgba8, d2Data);
+
+        byte[] e1Data = expected1.GetData();
+        byte[] residBytes = new byte[12 * 12 * 4];
+        for (int ry = 0; ry < 12; ry++)
+        {
+            for (int rx = 0; rx < 12; rx++)
+            {
+                int srcIdx = ((2 + ry) * 32 + (2 + rx)) * 4;
+                int dstIdx = (ry * 12 + rx) * 4;
+                for (int ch = 0; ch < 4; ch++)
+                {
+                    sbyte diff = unchecked((sbyte)(d2Data[srcIdx + ch] - e1Data[srcIdx + ch]));
+                    residBytes[dstIdx + ch] = (byte)(diff >= 0 ? diff * 2 : (-diff) * 2 - 1);
+                }
+            }
+        }
+        using var patchResid = Image.CreateFromData(12, 12, false, Image.Format.Rgba8, residBytes);
+        byte[] patchResidPng = patchResid.SavePngToBuffer();
+
+        // Depth 3: Mode 1 over depth 2.
+        using var expectedDepth3 = (Image)expectedDepth2.Duplicate();
+        using var patchD3 = Image.CreateEmpty(4, 4, false, Image.Format.Rgba8);
+        patchD3.Fill(new Color(0.5f, 0.25f, 0.75f, 1.0f));
+        expectedDepth3.BlitRect(patchD3, new Rect2I(0, 0, 4, 4), new Vector2I(20, 20));
+        byte[] patchD3Webp = patchD3.SaveWebpToBuffer(lossy: false, quality: 1.0f);
+
+        // Mode 2 Masked Sparse RGBA over opaque RGB8 base covering all 256 byte values.
         using var baseRgb = Image.CreateEmpty(24, 24, false, Image.Format.Rgb8);
         baseRgb.Fill(new Color(0.25f, 0.5f, 0.75f, 1.0f));
         byte[] baseRgbBytes = baseRgb.SavePngToBuffer();
@@ -1887,6 +1936,31 @@ public partial class SaveLoadTest : Node
         expectedCross.BlitRect(patchCross, new Rect2I(0, 0, 6, 6), new Vector2I(4, 7));
         byte[] patchCrossWebp = patchCross.SaveWebpToBuffer(lossy: false, quality: 1.0f);
 
+        using var expectedMasked = (Image)baseRgb.Duplicate();
+        expectedMasked.Convert(Image.Format.Rgba8);
+        byte[] expMaskData = expectedMasked.GetData();
+        byte[] maskPatchData = new byte[16 * 16 * 4];
+        for (int ry = 0; ry < 16; ry++)
+        {
+            for (int rx = 0; rx < 16; rx++)
+            {
+                int idx = ry * 16 + rx;
+                if ((rx + ry) % 2 == 0)
+                {
+                    byte v = (byte)idx;
+                    byte g = (byte)(255 - idx);
+                    byte b = (byte)((idx * 7) & 0xFF);
+                    int pIdx = idx * 4;
+                    maskPatchData[pIdx] = v; maskPatchData[pIdx + 1] = g; maskPatchData[pIdx + 2] = b; maskPatchData[pIdx + 3] = 255;
+                    int cIdx = ((4 + ry) * 24 + (4 + rx)) * 4;
+                    expMaskData[cIdx] = v; expMaskData[cIdx + 1] = g; expMaskData[cIdx + 2] = b; expMaskData[cIdx + 3] = 255;
+                }
+            }
+        }
+        expectedMasked.SetData(24, 24, false, Image.Format.Rgba8, expMaskData);
+        using var patchMasked = Image.CreateFromData(16, 16, false, Image.Format.Rgba8, maskPatchData);
+        byte[] patchMaskedWebp = patchMasked.SaveWebpToBuffer(lossy: false, quality: 1.0f);
+
         using var base3 = Image.CreateEmpty(16, 16, false, Image.Format.Rgba8);
         base3.Fill(new Color(0.4f, 0.4f, 0.4f, 1.0f));
         byte[] base3Bytes = base3.SavePngToBuffer();
@@ -1895,13 +1969,21 @@ public partial class SaveLoadTest : Node
         patch3.Fill(new Color(0.9f, 0.9f, 0.9f, 1.0f));
         byte[] patch3Webp = patch3.SaveWebpToBuffer(lossy: false, quality: 1.0f);
 
-        byte[] delta1 = BuildDeltaPayload("cg/base1.png", 32, 32, 6, 5, 10, 8, base1Crc, patch1Webp);
-        byte[] delta1b = BuildDeltaPayload("cg/base1.png", 32, 32, 0, 0, 10, 8, base1Crc, patch1Webp);
-        byte[] deltaCross = BuildDeltaPayload("cg/base_rgb.png", 24, 24, 4, 7, 6, 6, baseRgbCrc, patchCrossWebp);
-        byte[] delta3 = BuildDeltaPayload("cg/base3.png", 16, 16, 2, 2, 4, 4, base3Crc, patch3Webp);
+        byte[] delta1 = BuildDeltaPayload("cg/base1.png", 32, 32, 6, 5, 10, 8, base1Crc, patch1Webp, WolfDeltaHeader.ModeRectPatchOverBase);
+        uint delta1Crc = MediaPakReader.Crc32(delta1);
+        byte[] delta1b = BuildDeltaPayload("cg/base1.png", 32, 32, 0, 0, 10, 8, base1Crc, patch1Webp, WolfDeltaHeader.ModeRectPatchOverBase);
+        byte[] deltaDepth2 = BuildDeltaPayload("cg/delta1.png", 32, 32, 2, 2, 12, 12, delta1Crc, patchResidPng, WolfDeltaHeader.ModeResidualPatchOverBase);
+        uint deltaDepth2Crc = MediaPakReader.Crc32(deltaDepth2);
+        byte[] deltaDepth3 = BuildDeltaPayload("cg/delta_d2.png", 32, 32, 20, 20, 4, 4, deltaDepth2Crc, patchD3Webp, WolfDeltaHeader.ModeRectPatchOverBase);
+        uint deltaDepth3Crc = MediaPakReader.Crc32(deltaDepth3);
+        byte[] deltaDepth4 = BuildDeltaPayload("cg/delta_d3.png", 32, 32, 0, 0, 4, 4, deltaDepth3Crc, patchD3Webp, WolfDeltaHeader.ModeRectPatchOverBase);
+
+        byte[] deltaCross = BuildDeltaPayload("cg/base_rgb.png", 24, 24, 4, 7, 6, 6, baseRgbCrc, patchCrossWebp, WolfDeltaHeader.ModeRectPatchOverBase);
+        byte[] deltaMasked = BuildDeltaPayload("cg/base_rgb.png", 24, 24, 4, 4, 16, 16, baseRgbCrc, patchMaskedWebp, WolfDeltaHeader.ModeMaskedPatchOverBase);
+        byte[] delta3 = BuildDeltaPayload("cg/base3.png", 16, 16, 2, 2, 4, 4, base3Crc, patch3Webp, WolfDeltaHeader.ModeRectPatchOverBase);
 
         byte[] badCrcDelta = BuildDeltaPayload("cg/base1.png", 32, 32, 6, 5, 10, 8, base1Crc ^ 0x12345678u, patch1Webp);
-        byte[] nestedDelta = BuildDeltaPayload("cg/delta1.png", 32, 32, 6, 5, 10, 8, MediaPakReader.Crc32(delta1), patch1Webp);
+        byte[] selfCycleDelta = BuildDeltaPayload("cg/self_cycle.png", 32, 32, 0, 0, 4, 4, 0u, patchD3Webp);
         byte[] missingBaseDelta = BuildDeltaPayload("cg/missing.png", 32, 32, 0, 0, 10, 8, 1u, patch1Webp);
         byte[] oobDelta = BuildDeltaPayload("cg/base1.png", 32, 32, 28, 5, 10, 8, base1Crc, patch1Webp);
         byte[] wrongPatchDimDelta = BuildDeltaPayload("cg/base1.png", 32, 32, 6, 5, 11, 8, base1Crc, patch1Webp);
@@ -1914,10 +1996,14 @@ public partial class SaveLoadTest : Node
             ("cg/base3.png", base3Bytes),
             ("cg/delta1.png", delta1),
             ("cg/delta1b.png", delta1b),
+            ("cg/delta_d2.png", deltaDepth2),
+            ("cg/delta_d3.png", deltaDepth3),
+            ("cg/delta_d4.png", deltaDepth4),
             ("cg/delta_cross.png", deltaCross),
+            ("cg/delta_masked.png", deltaMasked),
             ("cg/delta3.png", delta3),
             ("cg/bad_crc.png", badCrcDelta),
-            ("cg/nested.png", nestedDelta),
+            ("cg/self_cycle.png", selfCycleDelta),
             ("cg/missing_base.png", missingBaseDelta),
             ("cg/oob.png", oobDelta),
             ("cg/wrong_patch_dim.png", wrongPatchDimDelta),
@@ -1928,24 +2014,8 @@ public partial class SaveLoadTest : Node
         Check(pak.Open(deltaPakPath), $"WOLFDLT2 fixture pak must open (err={pak.LastError})");
 
         using Image? recon1 = pak.ReadImage("cg/delta1.png");
-        Check(recon1 != null && recon1.GetWidth() == 32 && recon1.GetHeight() == 32,
-            $"WOLFDLT2 delta1 must decode cleanly (err={pak.LastError})");
-        if (recon1 != null)
-        {
-            bool exact = true;
-            for (int y = 0; y < 32 && exact; y++)
-            {
-                for (int x = 0; x < 32; x++)
-                {
-                    if (recon1.GetPixel(x, y) != expected1.GetPixel(x, y))
-                    {
-                        exact = false;
-                        break;
-                    }
-                }
-            }
-            Check(exact, "WOLFDLT2 Mode 1 must reconstruct pixels bit-exactly against expected image");
-        }
+        Check(recon1 != null && ImagesMatchExact(recon1, expected1),
+            $"WOLFDLT2 Mode 1 must reconstruct pixels bit-exactly (err={pak.LastError})");
         Check(pak.BaseImageCacheCount() == 1 && pak.BaseImageCacheBytes() > 0,
             $"Base image cache must hold 1 entry after first delta read (got count={pak.BaseImageCacheCount()})");
 
@@ -1953,25 +2023,21 @@ public partial class SaveLoadTest : Node
         Check(recon1b != null && pak.BaseImageCacheCount() == 1,
             "Second delta sharing same base must hit base LRU cache without adding duplicate slot");
 
+        using Image? reconD2 = pak.ReadImage("cg/delta_d2.png");
+        Check(reconD2 != null && ImagesMatchExact(reconD2, expectedDepth2),
+            $"WOLFDLT2 Depth-2 Mode 3 ZigZag residual (incl. alpha=0 RGB) must match bit-exactly (err={pak.LastError})");
+
+        using Image? reconD3 = pak.ReadImage("cg/delta_d3.png");
+        Check(reconD3 != null && ImagesMatchExact(reconD3, expectedDepth3),
+            $"WOLFDLT2 Depth-3 chained delta must match bit-exactly (err={pak.LastError})");
+
+        using Image? reconMasked = pak.ReadImage("cg/delta_masked.png");
+        Check(reconMasked != null && ImagesMatchExact(reconMasked, expectedMasked),
+            $"WOLFDLT2 Mode 2 masked sparse RGBA over RGB8 must match bit-exactly (err={pak.LastError})");
+
         using Image? reconCross = pak.ReadImage("cg/delta_cross.png");
-        Check(reconCross != null && reconCross.GetFormat() == Image.Format.Rgba8,
-            $"WOLFDLT2 cross-format RGB8+RGBA8 must normalize to Rgba8 and decode (err={pak.LastError})");
-        if (reconCross != null)
-        {
-            bool exactCross = true;
-            for (int y = 0; y < 24 && exactCross; y++)
-            {
-                for (int x = 0; x < 24; x++)
-                {
-                    if (reconCross.GetPixel(x, y) != expectedCross.GetPixel(x, y))
-                    {
-                        exactCross = false;
-                        break;
-                    }
-                }
-            }
-            Check(exactCross, "WOLFDLT2 cross-format RGB8+RGBA8 blit must match expected pixels");
-        }
+        Check(reconCross != null && reconCross.GetFormat() == Image.Format.Rgba8 && ImagesMatchExact(reconCross, expectedCross),
+            $"WOLFDLT2 cross-format RGB8+RGBA8 blit must match expected pixels (err={pak.LastError})");
         Check(pak.BaseImageCacheCount() == 2,
             $"Base cache must hold 2 entries up to mobile slot cap (got {pak.BaseImageCacheCount()})");
 
@@ -1983,7 +2049,7 @@ public partial class SaveLoadTest : Node
         Check(pak.BaseImageCacheCount() == 0 && pak.BaseImageCacheBytes() == 0,
             "TrimBufferPool must clear cached delta base images");
 
-        foreach (string badPath in new[] { "cg/bad_crc.png", "cg/nested.png", "cg/missing_base.png", "cg/oob.png", "cg/wrong_patch_dim.png", "cg/truncated.png" })
+        foreach (string badPath in new[] { "cg/bad_crc.png", "cg/delta_d4.png", "cg/self_cycle.png", "cg/missing_base.png", "cg/oob.png", "cg/wrong_patch_dim.png", "cg/truncated.png" })
         {
             using Image? rejected = pak.ReadImage(badPath);
             Check(rejected == null && pak.LastError.Length > 0,

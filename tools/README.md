@@ -30,8 +30,8 @@
 | `release_tui.py`<br>`release_packager.bat` | 全平台 | **交互式三端无损发包控制台（TUI/CLI）**：与底层脚本共用同一套工具链/定制模板探测规则，以真无损压缩（`--lossless` + `--brotli`）作为标准基线；Android 默认开启 `Gradle + LwsmfAndroidImporter v2` 完整插件打包并按需继承系统代理（支持 `--no-android-gradle-build` / 菜单 `[10]` 回退零 Gradle 快轨）；支持一键三端导出、按平台导出、一键触发/拉取 GitHub Actions `ios-unsigned.yml` 引擎壳并注入正式 `icon_mobile.jpg` 图标、活体清单重建 `media.pak` 以及统一产物验真（`--verify` / `--smoke-setup`） |
 | `lib_release_common.sh` | Bash | 三端打包共享 Shell 函数库（路径转换 `to_posix_path`/`to_win_path`、临时 `Lwsmf.sln` 启停与导出日志致命错误正则匹配） |
 | `package_release.sh` | Windows | 执行 Release 编译、嵌入 PCK、清洗临时文件并打包独立分发包（自动探测 `local.env.sh` 与定制 2D 模板；支持 `--lossless`、`--media-pak`、`--brotli`、`--installer`、`--template`/`--official-template`） |
-| `pack_media.py` | 全平台 | 从解包目录或现有 `media.pak` 打包媒体归档；`--prune-game-data` 按活体清单剔除死资产，`--lossless` 对 PNG/BMP 做像素级无损 WebP 压缩，`--delta`（配合 `--lossless`，可选 `--delta-mode exact|png-only`）启用 `WOLFDLT2` Mode 1 帧间矩形差分压缩，`--extra-root` 仅补缺失路径 |
-| `benchmark_media_delta.py` | 全平台 | 只读测算脚本：对比 `exact` 与 `png-only` 两档 `WOLFDLT2` 差分压缩在活体资产上的净省字节、目录分布、patch 数与像素差异 |
+| `pack_media.py` | 全平台 | 从解包目录或现有 `media.pak` 打包媒体归档；`--prune-game-data` 按活体清单剔除死资产，`--lossless` 对 PNG/BMP 做像素级无损 WebP 压缩，`--delta`（配合 `--lossless`，可选 `--delta-mode exact|png-only`、`--delta-jpg-tolerance 0..2`、`--delta-webp-method 4..6`）启用 `WOLFDLT2` Modes 1–3（稠密/稀疏掩码/ZigZag 残差）跨目录多级（`depth<=3`）帧间差分与 `exact` 档 JPG→无损 WebP 优化，`--extra-root` 仅补缺失路径 |
+| `benchmark_media_delta.py` | 全平台 | 只读测算脚本：对比 `exact` 与 `png-only` 两档 `WOLFDLT2`（Modes 1–3、`depth<=3`）差分压缩在活体资产上的净省字节、目录/模式/深度分布与像素差异 |
 | `fix_integrity_level.ps1` | Windows | 将工作区或指定路径的 NTFS 完整性级别从 Low 重置为 Medium；`-GrantCurrentUser` 用于普通权限修复 |
 | `check_mobile_env.sh` | Android / iOS | 移动端环境体检与调试 Keystore 生成入口（调用 `mobile/env_check.py`） |
 | `package_android.sh` | Android | Android APK 导出构建与素材包嵌入（单脚本默认零 Gradle 快轨，支持 `--gradle-build` 启用 Gradle + v2 插件、`--build-android-plugin`、`--skip-plugin-build`；自动探测 `Godot`/`.NET 9+`/定制 2D 模板；支持 `--lossless`、`--media-pak`、`--brotli`、`--template`/`--official-template`） |
