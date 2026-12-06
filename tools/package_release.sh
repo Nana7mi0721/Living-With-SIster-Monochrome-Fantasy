@@ -24,27 +24,6 @@ GODOT_BIN="$(to_posix_path "${GODOT_BIN:-${GODOT:-$(command -v godot 2>/dev/null
 DOTNET_BIN="$(to_posix_path "${DOTNET_BIN:-${DOTNET:-$(command -v dotnet 2>/dev/null || true)}}")"
 PYTHON_BIN="${PYTHON_BIN:-${PYTHON:-$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)}}"
 
-if [ -z "$GODOT_BIN" ] || [ ! -x "$GODOT_BIN" ]; then
-  echo "ERROR: Godot 4.7.2 Mono console executable not found. Set GODOT_BIN=/path/to/Godot_console.exe" >&2
-  exit 2
-fi
-if [ -z "$DOTNET_BIN" ] || [ ! -x "$DOTNET_BIN" ]; then
-  echo "ERROR: dotnet executable not found. Set DOTNET_BIN=/path/to/dotnet or add it to PATH" >&2
-  exit 2
-fi
-if [ -z "$PYTHON_BIN" ] || ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
-  echo "ERROR: python not found (set PYTHON_BIN=...)" >&2
-  exit 2
-fi
-
-export DOTNET="$(to_win_path "$DOTNET_BIN")"
-export DOTNET_ROOT="$(to_win_path "$(dirname "$DOTNET_BIN")")"
-export PATH="$(dirname "$DOTNET_BIN"):$PATH"
-export DOTNET_CLI_TELEMETRY_OPTOUT=1
-export DOTNET_NOLOGO=1
-export UseSharedCompilation=false
-export MSBUILDDISABLENODEREUSE=1
-
 VERSION="0.1.0"
 WINDOWS_APP_NAME="妹相随～黑白世界的缤纷冒险～"
 DEMO=false
@@ -132,6 +111,29 @@ if [ -n "$MEDIA_PAK_OPT" ] && [ ! -f "$(to_posix_path "$MEDIA_PAK_OPT")" ] && [ 
   echo "ERROR: media.pak not found: $MEDIA_PAK_OPT" >&2
   exit 2
 fi
+
+# Toolchain preflight runs after argument validation: an invalid flag combination
+# must be reported without requiring a local Godot, .NET or Python install.
+if [ -z "$GODOT_BIN" ] || [ ! -x "$GODOT_BIN" ]; then
+  echo "ERROR: Godot 4.7.2 Mono console executable not found. Set GODOT_BIN=/path/to/Godot_console.exe" >&2
+  exit 2
+fi
+if [ -z "$DOTNET_BIN" ] || [ ! -x "$DOTNET_BIN" ]; then
+  echo "ERROR: dotnet executable not found. Set DOTNET_BIN=/path/to/dotnet or add it to PATH" >&2
+  exit 2
+fi
+if [ -z "$PYTHON_BIN" ] || ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+  echo "ERROR: python not found (set PYTHON_BIN=...)" >&2
+  exit 2
+fi
+
+export DOTNET="$(to_win_path "$DOTNET_BIN")"
+export DOTNET_ROOT="$(to_win_path "$(dirname "$DOTNET_BIN")")"
+export PATH="$(dirname "$DOTNET_BIN"):$PATH"
+export DOTNET_CLI_TELEMETRY_OPTOUT=1
+export DOTNET_NOLOGO=1
+export UseSharedCompilation=false
+export MSBUILDDISABLENODEREUSE=1
 
 PKG_NAME="LWSMF-${VERSION}-windows-x64"
 if [ "$SLIM" = true ]; then
