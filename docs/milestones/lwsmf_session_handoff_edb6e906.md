@@ -45,7 +45,7 @@
 4. **Bug 4 — 导入目标槽位上限从 99 限制为实际可显示的 32 槽**：
    - 点位：`PlayOverlays.gd` 13 处（`1755..3199`）、`SaveTransferArchive.gd:1484-1485`、`RetailSaveTransfer.cs` 槽位列表。
    - 修复：统一 `MAX_VISIBLE_SAVE_SLOTS := 32`，导入选槽改为 **4 页 × 8 槽（`01-08`..`25-32`）**；保留文件名解析支持 `1..99`（避免破坏 `GameRootTest.gd:1192-1213`，且允许将原版 33..99 号单档重映射到 1..32 空槽，批量包内 >32 槽位则跳过并提示）。
-   - *(顺带可清理 `edb6e906` 遗留的 2 处微小 P2：`LanSaveUploadServer.cs:1194-1216` JS 前端预检放宽对无后缀 32–256 MiB ZIP 的硬禁用、补齐 `docs/reviews/README.md` 索引。)*
+   - *(顺带可清理 `edb6e906` 遗留的 2 处微小 P2：`LanSaveUploadServer.cs:1194-1216` JS 前端预检放宽对无后缀 32–256 MiB ZIP 的硬禁用、补齐代码审查台账索引。)*
 
 ### 轨道 B：3 项系统 / 网络交互改造（结合用户刚完成的 Deep Research 结果统一设计落地）
 

@@ -211,7 +211,7 @@
 ### 7.1 引擎能力缺口清单（按优先级排序）
 
 #### A. 现有引擎已开箱支持的能力
-- DXArchive v8 算法规格已在 `docs/engine/FORMAT_SPEC.md` §8 完整验证（v3.14 密钥表、Huffman + LZ、parity 校验）。
+- DXArchive v8 算法规格已完整验证（v3.14 密钥表、Huffman + LZ、parity 校验）。
 - 跨扩展名替换（`.png` 覆写 `.jpg`）、精确相对路径优先于 `DIR_PRIORITY`、`WOLFDLT2` 内聚底图还原。
 - `550..600` 动态数量 CommonEvent、扩展至 `785` 的 `Vars` 与 `98` 的 `StrVars`（VM 容量 `MaxSlots = 65536`）。
 - 600+ 槽以上扩展地图事件、`op 220` 自定义命名的 `.sav` 持久化（如 `save/language.sav` -> `language.json`）。
@@ -228,7 +228,7 @@
 4. **【P0】字体加载解耦与多语言字符集兼容（`UiSkin.gd`）**
    - 支持读取 Mod 层 `Game.dat` 的 `MainFont` 名称或在 Mod 清单/VFS 优先加载 Mod 自带 `.ttf`；移除对 Mod 显式指定字体（韩文/泰文等非 CJK 字体）的 `has_char(0x4E2D)` 一票否决限制，保留系统后备字体链以防缺字。
 5. **【P1】C# 运行时二进制直读加载器 `WolfDataLoader.cs`**
-   - 替代桌面离线 Python `converter/`，在运行时直接将底座与最高优先级 Mod 的 `BasicData/*.dat`、`MapData/*.mps` 解析为 `Program` / `GameDatabase` / `MapTileData`（可复用 `docs/engine/FORMAT_SPEC.md` 规范，零反射兼容 iOS NativeAOT）。
+   - 替代桌面离线 Python `converter/`，在运行时直接将底座与最高优先级 Mod 的 `BasicData/*.dat`、`MapData/*.mps` 解析为 `Program` / `GameDatabase` / `MapTileData`（可复用 DXArchive v8 格式规范，零反射兼容 iOS NativeAOT）。
 6. **【P1】Mod Profile 与存档目录隔离**
    - 按启用 Mod 列表及其顺序生成稳定的 `profile_id` 哈希，将 `SaveSlotStore`、`language.json` 与截图缓存隔离至 `user://saves/profiles/<profile_id>/`，防止与原版存档互串崩溃。
 7. **【P2】桌面 `media_hd.pak` 避让与 `.zip`/`.7z`（可选）导入解包**
