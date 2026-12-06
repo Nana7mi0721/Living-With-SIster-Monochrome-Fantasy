@@ -116,7 +116,7 @@ func open_mod_manager(mods_dir: String = "", bridge: Object = null, safe_boot_tr
 		if _mods_safe_boot_triggered:
 			_mods_status_label.text = "提示：上次启动触发了安全回退（已跳过全部 Mod）。请禁用或删除异常 Mod 后点击「重载生效」。"
 		else:
-			_mods_status_label.text = "列表越靠上优先级越高。纯图音/字体 Mod 沿用原版存档，变更后请点击「重载生效」或重启游戏。"
+			_mods_status_label.text = "列表越靠上优先级越高。纯图音/字体或忽略脚本的 Mod 沿用原版存档；脚本 Mod 自动使用独立存档 Profile。变更后请点击「重载生效」。"
 	if _mods_root != null:
 		_mods_root.visible = true
 	_mods_open = true
@@ -156,8 +156,10 @@ func _refresh_mod_list() -> void:
 
 	if _mods_summary_label != null:
 		var suffix := "（安全模式：本次已暂停挂载）" if _mods_safe_boot_triggered else ""
-		_mods_summary_label.text = "目录：%s  |  已发现 %d 个 Mod（已启用 %d 个）%s" % [
-			mods_dir, items.size(), enabled_count, suffix
+		var profile_hash := str(bridge.get("ScriptProfileHash")) if bridge != null else ""
+		var profile_text := "原版默认" if profile_hash.is_empty() else ("独立 Profile (%s)" % profile_hash)
+		_mods_summary_label.text = "目录：%s  |  已发现 %d 个（已启用 %d 个）  |  存档槽：%s%s" % [
+			mods_dir, items.size(), enabled_count, profile_text, suffix
 		]
 
 	if items.is_empty():
@@ -181,6 +183,9 @@ func _refresh_mod_list() -> void:
 		var kind_tag := "ZIP" if str(entry.get("kind", "dir")) == "zip" else "目录"
 		var is_enabled := bool(entry.get("enabled", false))
 		var has_scripts := bool(entry.get("has_scripts", false))
+		var ignore_scripts := bool(entry.get("ignore_scripts", false))
+		var effective_scripts := bool(entry.get("effective_scripts", false))
+		var likely_lang := bool(entry.get("is_likely_language_pack", false))
 		var err_text := str(entry.get("error", ""))
 
 		var row_panel := PanelContainer.new()
@@ -196,16 +201,31 @@ func _refresh_mod_list() -> void:
 		row_panel.add_child(row)
 
 		var state_tag := "[启用]" if is_enabled else "[禁用]"
-		var script_tag := " [含脚本-仅资产生效]" if has_scripts else ""
+		var script_tag := ""
+		if has_scripts:
+			if ignore_scripts:
+				script_tag = " [忽略脚本-仅图音/字体]"
+			elif effective_scripts:
+				script_tag = " [脚本生效-独立存档]"
+			else:
+				script_tag = " [含脚本]"
+		var lang_tag := " [语言包]" if likely_lang else ""
 		var err_tag := (" [异常: %s]" % err_text) if not err_text.is_empty() else ""
 		var lbl := Label.new()
-		lbl.text = "%d. %s %s (%s)%s%s" % [idx + 1, state_tag, mod_name, kind_tag, script_tag, err_tag]
+		lbl.text = "%d. %s %s (%s)%s%s%s" % [idx + 1, state_tag, mod_name, kind_tag, lang_tag, script_tag, err_tag]
 		lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		lbl.add_theme_font_override("font", UiSkin.font())
 		lbl.add_theme_font_size_override("font_size", 14)
 		lbl.add_theme_color_override("font_color", Color(0.94, 0.96, 1.0, 1.0) if is_enabled else Color(0.65, 0.68, 0.74, 1.0))
 		row.add_child(lbl)
+
+		if has_scripts or ignore_scripts:
+			var script_btn := Button.new()
+			script_btn.text = "启用脚本" if ignore_scripts else "忽略脚本"
+			_style_modal_button(script_btn, boxes, Vector2(86, 34), 13)
+			script_btn.pressed.connect(func() -> void: _on_mod_toggle_ignore_scripts(mod_id, not ignore_scripts))
+			row.add_child(script_btn)
 
 		var toggle_btn := Button.new()
 		toggle_btn.text = "禁用" if is_enabled else "启用"
@@ -245,6 +265,23 @@ func _on_mod_toggle_enabled(mod_id: String, next_enabled: bool) -> void:
 			_mods_status_label.text = "已更新启用状态，点击「重载生效」或重启游戏后生效。"
 	elif _mods_status_label != null:
 		_mods_status_label.text = "更新状态失败：%s" % str(bridge.get("LastError"))
+
+
+func _on_mod_toggle_ignore_scripts(mod_id: String, next_ignore: bool) -> void:
+	var bridge := _ensure_mods_bridge()
+	if bridge == null or not bridge.has_method("SetModIgnoreScripts"):
+		return
+	if bool(bridge.call("SetModIgnoreScripts", _effective_mods_dir(), mod_id, next_ignore)):
+		_mods_dirty = true
+		_refresh_mod_list()
+		if _mods_status_label != null:
+			_mods_status_label.text = (
+				"已设为「忽略内嵌脚本」（仅加载图音/字体/文本），点击「重载生效」后生效。"
+				if next_ignore else
+				"已允许加载内嵌脚本（将使用独立存档 Profile），点击「重载生效」后生效。"
+			)
+	elif _mods_status_label != null:
+		_mods_status_label.text = "切换脚本选项失败：%s" % str(bridge.get("LastError"))
 
 
 func _on_mod_move(mod_id: String, delta: int) -> void:

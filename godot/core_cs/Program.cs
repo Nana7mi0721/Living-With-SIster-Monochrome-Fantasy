@@ -123,6 +123,17 @@ public sealed class Program
                     }
                     break;
                 }
+                case 402:
+                {
+                    int? openIdx = FindOpen(blocks, open, k => k == BlockKind.Choices);
+                    if (openIdx.HasValue)
+                    {
+                        int idArg = slot.Params.Length > 0 ? slot.Params[0] : 0;
+                        blocks[openIdx.Value].Cases.Add((idArg, pc + 1));
+                        control[pc] = Control.Case(openIdx.Value);
+                    }
+                    break;
+                }
                 case 420:
                 {
                     int? openIdx = FindOpen(blocks, open, k => k == BlockKind.Condition);

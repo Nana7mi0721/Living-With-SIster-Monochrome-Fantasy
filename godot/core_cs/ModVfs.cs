@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace Lwsmf.Core;
 
@@ -17,6 +19,8 @@ public sealed class ModMountSummary
     public bool Mounted { get; init; }
     public int FileCount { get; init; }
     public bool HasScripts { get; init; }
+    public bool EffectiveScripts { get; init; }
+    public bool IsLikelyLanguagePack { get; init; }
     public string Error { get; init; } = "";
 }
 
@@ -35,19 +39,22 @@ public sealed class ModZipInspectionResult
     public bool HasSaveSignature { get; init; }
     public bool HasModSignature { get; init; }
     public bool HasScriptChanges { get; init; }
+    public bool IsLikelyLanguagePack { get; init; }
     public int EntryCount { get; init; }
     public List<string> FontNames { get; init; } = new();
     public string Error { get; init; } = "";
 }
 
 /// <summary>
-/// Pure managed read-only layered virtual filesystem for Mods supporting loose directories
-/// and direct zero-extraction .zip mounts with priority layering, wrapper/Data prefix
-/// normalization, cross-extension texture/audio resolution, and Zip-Slip/size guardrails.
+/// Pure managed read-only layered virtual filesystem for Mods supporting loose directories,
+/// zero-extraction .zip mounts, and nested DXArchive (.wolf) mounts with priority layering,
+/// wrapper/Data prefix normalization, ignore_scripts filtering, script profile hashing,
+/// text decoding, cross-extension texture/audio resolution, and Zip-Slip/size guardrails.
 /// </summary>
 public sealed class ModVfs : IDisposable
 {
     public const long MaxEntryReadBytes = 64L * 1024L * 1024L;
+    public const long MaxEmbeddedWolfBytes = 128L * 1024L * 1024L;
     public const int MaxZipEntriesPerArchive = 100_000;
 
     public static readonly string[] TextureExtensions = { ".png", ".jpg", ".jpeg", ".bmp", ".webp" };
@@ -59,6 +66,33 @@ public sealed class ModVfs : IDisposable
     private static readonly HashSet<string> AudioExtSet = new(AudioExtensions, StringComparer.OrdinalIgnoreCase);
     private static readonly HashSet<string> FontExtSet = new(FontExtensions, StringComparer.OrdinalIgnoreCase);
     private static readonly HashSet<string> ScriptExtSet = new(ScriptExtensions, StringComparer.OrdinalIgnoreCase);
+
+    private static readonly HashSet<string> ScriptDatFileNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "commonevent.dat",
+        "database.dat",
+        "cdatabase.dat",
+        "sysdatabase.dat",
+        "tilesetdata.dat",
+        "database.project",
+        "cdatabase.project",
+        "sysdatabase.project",
+    };
+
+    private static readonly HashSet<string> LanguageTopDirs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "chinese",
+        "korean",
+        "thai",
+        "spanish",
+        "french",
+        "russian",
+        "german",
+        "vietnamese",
+        "portuguese",
+        "italian",
+        "indonesian",
+    };
 
     private static readonly HashSet<string> KnownAssetTopDirs = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -116,21 +150,34 @@ public sealed class ModVfs : IDisposable
         "config.rpgsave",
     };
 
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+    private static readonly Encoding Cp932Strict = InitStrictCodePage(932);
+    private static readonly Encoding GbkStrict = InitStrictCodePage(936);
+    private static readonly Encoding EucKrStrict = InitStrictCodePage(949);
+    private static readonly Encoding Cp932Lossy = InitLossyCodePage(932);
+
     private sealed class MountedSource : IDisposable
     {
         public string ModId { get; init; } = "";
         public int Rank { get; init; }
         public bool IsZip { get; init; }
+        public bool IgnoreScripts { get; init; }
         public string RootPath { get; init; } = "";
         public ZipArchive? Archive { get; init; }
+        public List<WolfArchiveReader> WolfArchives { get; } = new();
         public object ReadLock { get; } = new();
         public bool HasScripts { get; set; }
+        public bool EffectiveScripts { get; set; }
+        public bool IsLikelyLanguagePack { get; set; }
         public int FileCount { get; set; }
 
         public void Dispose()
         {
             lock (ReadLock)
             {
+                foreach (WolfArchiveReader wolf in WolfArchives)
+                    wolf.Dispose();
+                WolfArchives.Clear();
                 Archive?.Dispose();
             }
         }
@@ -141,8 +188,11 @@ public sealed class ModVfs : IDisposable
         public MountedSource Source { get; init; } = null!;
         public string LogicalPath { get; init; } = "";
         public string RawLocator { get; init; } = "";
+        public WolfArchiveReader? WolfArchive { get; init; }
+        public WolfArchiveEntry? WolfEntry { get; init; }
         public string Extension { get; init; } = "";
         public long SizeBytes { get; init; }
+        public long LastWriteUtcTicks { get; init; }
     }
 
     private readonly object _gate = new();
@@ -153,7 +203,9 @@ public sealed class ModVfs : IDisposable
     private readonly HashSet<string> _dirs = new(StringComparer.Ordinal);
     private readonly Dictionary<string, FileRecord> _bestTexByStem = new(StringComparer.Ordinal);
     private readonly Dictionary<string, FileRecord> _bestAudioByStem = new(StringComparer.Ordinal);
+    private readonly List<FileRecord> _fontRecords = new();
     private FileRecord? _primaryFont;
+    private string _scriptProfileHash = "";
     private bool _disposed;
 
     public int MountedModCount
@@ -169,6 +221,16 @@ public sealed class ModVfs : IDisposable
     public int DirectoryCount
     {
         get { lock (_gate) return _dirs.Count; }
+    }
+
+    public bool HasActiveScriptOverrides
+    {
+        get { lock (_gate) return _scriptProfileHash.Length > 0; }
+    }
+
+    public string ScriptProfileHash
+    {
+        get { lock (_gate) return _scriptProfileHash; }
     }
 
     public IReadOnlyList<string> MountErrors
@@ -251,15 +313,17 @@ public sealed class ModVfs : IDisposable
 
                 if (skipAll || !entry.Enabled)
                 {
-                    bool hasScripts = false;
+                    bool hasScripts;
+                    bool likelyLang;
                     if (isZip)
                     {
                         ModZipInspectionResult inspect = InspectZipArchive(fullSource);
                         hasScripts = inspect.HasScriptChanges;
+                        likelyLang = inspect.IsLikelyLanguagePack;
                     }
                     else
                     {
-                        hasScripts = DirectoryContainsScripts(fullSource);
+                        InspectDirectoryHeuristics(fullSource, out hasScripts, out likelyLang);
                     }
                     _summaries.Add(new ModMountSummary
                     {
@@ -272,6 +336,8 @@ public sealed class ModVfs : IDisposable
                         IgnoreScripts = entry.IgnoreScripts,
                         Mounted = false,
                         HasScripts = hasScripts,
+                        EffectiveScripts = false,
+                        IsLikelyLanguagePack = likelyLang,
                     });
                     continue;
                 }
@@ -291,6 +357,8 @@ public sealed class ModVfs : IDisposable
                         Mounted = true,
                         FileCount = mount.FileCount,
                         HasScripts = mount.HasScripts,
+                        EffectiveScripts = mount.EffectiveScripts,
+                        IsLikelyLanguagePack = mount.IsLikelyLanguagePack,
                     });
                     rank++;
                 }
@@ -312,15 +380,33 @@ public sealed class ModVfs : IDisposable
                     });
                 }
             }
+
+            _scriptProfileHash = ComputeScriptProfileHashUnsafe();
         }
+    }
+
+    public static bool IsScriptOverridePath(string logicalPath)
+    {
+        if (string.IsNullOrEmpty(logicalPath))
+            return false;
+        string lower = logicalPath.ToLowerInvariant();
+        if (lower.EndsWith(".mps", StringComparison.Ordinal))
+            return true;
+        int slash = lower.LastIndexOf('/');
+        string fileName = slash >= 0 ? lower[(slash + 1)..] : lower;
+        if (ScriptDatFileNames.Contains(fileName))
+            return true;
+        return false;
     }
 
     public static string NormalizeLogicalPath(string? rawPath, bool isDirectory = false)
     {
         if (string.IsNullOrWhiteSpace(rawPath))
             return "";
+        if (rawPath.Contains('\r') || rawPath.Contains('\n') || rawPath.Contains('\0'))
+            return "";
         string s = rawPath.Replace('\\', '/').Trim();
-        if (s.Contains('\0') || s.Contains(':'))
+        if (s.Contains(':'))
             return "";
         while (s.StartsWith("./", StringComparison.Ordinal))
             s = s[2..];
@@ -341,7 +427,7 @@ public sealed class ModVfs : IDisposable
 
         string lower = string.Join('/', parts).ToLowerInvariant();
         if (lower == "data")
-            return isDirectory ? "" : "";
+            return "";
         if (lower.StartsWith("data/", StringComparison.Ordinal))
             lower = lower[5..];
         return lower;
@@ -412,6 +498,23 @@ public sealed class ModVfs : IDisposable
         }
     }
 
+    public List<string> ListLogicalPathsWithPrefix(string prefix)
+    {
+        string normPrefix = NormalizeLogicalPath(prefix, isDirectory: true);
+        string slashPrefix = normPrefix.Length > 0 ? normPrefix + "/" : "";
+        var result = new List<string>();
+        lock (_gate)
+        {
+            foreach (string key in _files.Keys)
+            {
+                if (slashPrefix.Length == 0 || key.StartsWith(slashPrefix, StringComparison.Ordinal))
+                    result.Add(key);
+            }
+        }
+        result.Sort(StringComparer.Ordinal);
+        return result;
+    }
+
     public string ResolveTextureKey(string rawPath)
     {
         lock (_gate)
@@ -464,6 +567,52 @@ public sealed class ModVfs : IDisposable
         return ReadRecordBytes(rec);
     }
 
+    /// <summary>
+    /// Reads an external text file (for WOLF op 122 mode=0x0500) with UTF-8 strict (BOM stripped)
+    /// and CP932/GBK/EUC-KR fallback decoding, normalizing line endings to LF.
+    /// Returns null for invalid paths (e.g. containing newlines) or missing entries.
+    /// </summary>
+    public string? ReadTextFile(string rawPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath))
+            return null;
+        for (int i = 0; i < rawPath.Length; i++)
+        {
+            char c = rawPath[i];
+            if (c == '\r' || c == '\n' || c == '\0' || c < 0x20)
+                return null;
+        }
+
+        byte[]? bytes = ReadBytes(rawPath);
+        if (bytes == null)
+            return null;
+        return DecodeTextBytes(bytes);
+    }
+
+    public static string DecodeTextBytes(byte[] bytes)
+    {
+        if (bytes == null || bytes.Length == 0)
+            return "";
+
+        int offset = 0;
+        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+            offset = 3;
+
+        string decoded;
+        try
+        {
+            decoded = StrictUtf8.GetString(bytes, offset, bytes.Length - offset);
+        }
+        catch (DecoderFallbackException)
+        {
+            decoded = DecodeNonUtf8Fallback(bytes, offset);
+        }
+
+        if (decoded.Contains('\r'))
+            decoded = decoded.Replace("\r\n", "\n").Replace('\r', '\n');
+        return decoded;
+    }
+
     public bool TryReadTextureBytes(string rawPath, Func<int, byte[]> rentBuffer, Action<byte[]> returnBuffer, out byte[]? buffer, out int length, out string resolvedExt, out string resolvedKey)
     {
         buffer = null;
@@ -500,12 +649,16 @@ public sealed class ModVfs : IDisposable
         return TryReadRecordIntoBuffer(rec, rentBuffer, returnBuffer, out buffer, out length);
     }
 
-    public ModFontMatch? FindPrimaryFont()
+    public ModFontMatch? FindPrimaryFont(string? preferredFontName = null)
     {
-        FileRecord? fontRec;
+        FileRecord? fontRec = null;
         lock (_gate)
         {
-            fontRec = _primaryFont;
+            if (!string.IsNullOrWhiteSpace(preferredFontName) && _fontRecords.Count > 0)
+            {
+                fontRec = MatchPreferredFontUnsafe(preferredFontName);
+            }
+            fontRec ??= _primaryFont;
         }
         if (fontRec == null)
             return null;
@@ -574,6 +727,10 @@ public sealed class ModVfs : IDisposable
             bool hasSave = false;
             bool hasMod = false;
             bool hasScripts = false;
+            bool hasBasicDataWolf = false;
+            bool hasMapDataWolf = false;
+            bool hasStoryIni = false;
+            bool hasLangDir = false;
             var fonts = new List<string>();
 
             foreach (string rel in strippedPaths)
@@ -603,6 +760,13 @@ public sealed class ModVfs : IDisposable
                         fonts.Add(fileName);
                 }
 
+                if (fileName == "basicdata.wolf")
+                    hasBasicDataWolf = true;
+                if (fileName == "mapdata.wolf")
+                    hasMapDataWolf = true;
+                if (fileName == "story.ini")
+                    hasStoryIni = true;
+
                 if (fileName == "story.ini" || fileName == "commonevent.dat" || fileName == "database.dat"
                     || fileName == "game.dat" || fileName == "basicdata.wolf" || fileName == "mapdata.wolf")
                 {
@@ -615,8 +779,12 @@ public sealed class ModVfs : IDisposable
                     string top = logical[..slash];
                     if (KnownAssetTopDirs.Contains(top))
                         hasMod = true;
+                    if (LanguageTopDirs.Contains(top))
+                        hasLangDir = true;
                 }
             }
+
+            bool likelyLangPack = DetectLikelyLanguagePack(hasBasicDataWolf, hasMapDataWolf, hasStoryIni, hasLangDir, fonts.Count > 0, strippedPaths.Count);
 
             return new ModZipInspectionResult
             {
@@ -625,6 +793,7 @@ public sealed class ModVfs : IDisposable
                 HasSaveSignature = hasSave,
                 HasModSignature = hasMod,
                 HasScriptChanges = hasScripts,
+                IsLikelyLanguagePack = likelyLangPack,
                 EntryCount = rawFilePaths.Count,
                 FontNames = fonts,
                 Error = "",
@@ -647,7 +816,9 @@ public sealed class ModVfs : IDisposable
         _dirs.Clear();
         _bestTexByStem.Clear();
         _bestAudioByStem.Clear();
+        _fontRecords.Clear();
         _primaryFont = null;
+        _scriptProfileHash = "";
     }
 
     private bool TryMountSource(ModEntryDto entry, string fullSource, bool isZip, int rank, out MountedSource? mount, out string error)
@@ -655,12 +826,14 @@ public sealed class ModVfs : IDisposable
         mount = null;
         error = "";
         ZipArchive? archive = null;
-        var rawItems = new List<(string SafeRel, string RawLocator, long SizeBytes)>();
+        var rawItems = new List<(string SafeRel, string RawLocator, long SizeBytes, long LastWriteTicks)>();
 
         try
         {
+            long zipMtimeTicks = 0;
             if (isZip)
             {
+                try { zipMtimeTicks = File.GetLastWriteTimeUtc(fullSource).Ticks; } catch { }
                 var fs = new FileStream(fullSource, FileMode.Open, FileAccess.Read, FileShare.Read);
                 try
                 {
@@ -694,7 +867,7 @@ public sealed class ModVfs : IDisposable
                         continue;
                     if (IsIgnorableEntry(safePath))
                         continue;
-                    rawItems.Add((safePath, fullName, ze.Length));
+                    rawItems.Add((safePath, fullName, ze.Length, zipMtimeTicks));
                 }
             }
             else
@@ -707,8 +880,15 @@ public sealed class ModVfs : IDisposable
                     if (IsIgnorableEntry(safePath))
                         continue;
                     long size = 0;
-                    try { size = new FileInfo(filePath).Length; } catch { }
-                    rawItems.Add((safePath, filePath, size));
+                    long mtime = 0;
+                    try
+                    {
+                        var fi = new FileInfo(filePath);
+                        size = fi.Length;
+                        mtime = fi.LastWriteTimeUtc.Ticks;
+                    }
+                    catch { }
+                    rawItems.Add((safePath, filePath, size, mtime));
                 }
                 rawItems.Sort((a, b) => string.Compare(a.SafeRel, b.SafeRel, StringComparison.OrdinalIgnoreCase));
             }
@@ -718,6 +898,7 @@ public sealed class ModVfs : IDisposable
                 ModId = entry.Id,
                 Rank = rank,
                 IsZip = isZip,
+                IgnoreScripts = entry.IgnoreScripts,
                 RootPath = fullSource,
                 Archive = archive,
             };
@@ -729,7 +910,15 @@ public sealed class ModVfs : IDisposable
 
             FileRecord? modBestFont = null;
             int modBestFontDepth = int.MaxValue;
+            var wolfItems = new List<(string LogicalWolfPath, string RawLocator, long SizeBytes, long LastWriteTicks)>();
 
+            bool hasBasicDataWolf = false;
+            bool hasMapDataWolf = false;
+            bool hasStoryIni = false;
+            bool hasLangDir = false;
+            bool hasFont = false;
+
+            // Pass 1: mount loose / zip entries first (within a Mod, loose files beat nested .wolf).
             for (int i = 0; i < rawItems.Count; i++)
             {
                 string logical = StripLeadingDataPrefix(stripped[i].ToLowerInvariant());
@@ -737,8 +926,30 @@ public sealed class ModVfs : IDisposable
                     continue;
 
                 string ext = GetLowerExtension(logical);
-                if (ScriptExtSet.Contains(ext))
+                string leaf = logical.Contains('/') ? logical[(logical.LastIndexOf('/') + 1)..] : logical;
+                if (leaf == "basicdata.wolf") hasBasicDataWolf = true;
+                if (leaf == "mapdata.wolf") hasMapDataWolf = true;
+                if (leaf == "story.ini") hasStoryIni = true;
+                int firstSlash = logical.IndexOf('/');
+                if (firstSlash > 0 && LanguageTopDirs.Contains(logical[..firstSlash]))
+                    hasLangDir = true;
+                if (FontExtSet.Contains(ext))
+                    hasFont = true;
+
+                if (ext == ".wolf")
+                {
+                    wolfItems.Add((logical, rawItems[i].RawLocator, rawItems[i].SizeBytes, rawItems[i].LastWriteTicks));
+                    continue;
+                }
+
+                bool isScript = IsScriptOverridePath(logical);
+                if (isScript)
+                {
                     source.HasScripts = true;
+                    if (entry.IgnoreScripts)
+                        continue;
+                    source.EffectiveScripts = true;
+                }
 
                 var record = new FileRecord
                 {
@@ -747,33 +958,20 @@ public sealed class ModVfs : IDisposable
                     RawLocator = rawItems[i].RawLocator,
                     Extension = ext,
                     SizeBytes = rawItems[i].SizeBytes,
+                    LastWriteUtcTicks = rawItems[i].LastWriteTicks,
                 };
 
-                source.FileCount++;
-                RecordParentDirsUnsafe(logical);
-                _files.TryAdd(logical, record);
-
-                if (TextureExtSet.Contains(ext))
-                {
-                    string stem = StripExtension(logical);
-                    _bestTexByStem.TryAdd(stem, record);
-                }
-                else if (AudioExtSet.Contains(ext))
-                {
-                    string stem = StripExtension(logical);
-                    _bestAudioByStem.TryAdd(stem, record);
-                }
-                else if (FontExtSet.Contains(ext))
-                {
-                    int depth = CountSlashes(logical);
-                    if (modBestFont == null || depth < modBestFontDepth
-                        || (depth == modBestFontDepth && string.CompareOrdinal(logical, modBestFont.LogicalPath) < 0))
-                    {
-                        modBestFont = record;
-                        modBestFontDepth = depth;
-                    }
-                }
+                RegisterRecordUnsafe(source, record, ref modBestFont, ref modBestFontDepth);
             }
+
+            // Pass 2: mount nested .wolf archives in deterministic order.
+            foreach (var w in wolfItems)
+            {
+                MountNestedWolfUnsafe(source, entry, w.LogicalWolfPath, w.RawLocator, w.SizeBytes, w.LastWriteTicks, ref modBestFont, ref modBestFontDepth);
+            }
+
+            source.IsLikelyLanguagePack = DetectLikelyLanguagePack(
+                hasBasicDataWolf, hasMapDataWolf, hasStoryIni, hasLangDir, hasFont, rawItems.Count);
 
             if (_primaryFont == null && modBestFont != null)
             {
@@ -789,6 +987,205 @@ public sealed class ModVfs : IDisposable
             error = ex.Message;
             return false;
         }
+    }
+
+    private void MountNestedWolfUnsafe(
+        MountedSource source,
+        ModEntryDto entry,
+        string logicalWolfPath,
+        string rawLocator,
+        long wolfSizeBytes,
+        long mtimeTicks,
+        ref FileRecord? modBestFont,
+        ref int modBestFontDepth)
+    {
+        if (wolfSizeBytes <= 0 || wolfSizeBytes > MaxEmbeddedWolfBytes)
+        {
+            _mountErrors.Add($"{entry.SourcePath}/{logicalWolfPath}: .wolf size out of bounds ({wolfSizeBytes} bytes)");
+            return;
+        }
+
+        WolfArchiveReader? reader = null;
+        try
+        {
+            if (!source.IsZip)
+            {
+                reader = WolfArchiveReader.OpenFile(rawLocator);
+            }
+            else
+            {
+                byte[]? wolfBytes;
+                lock (source.ReadLock)
+                {
+                    ZipArchiveEntry? ze = source.Archive?.GetEntry(rawLocator);
+                    if (ze == null || ze.Length <= 0 || ze.Length > MaxEmbeddedWolfBytes)
+                        return;
+                    using Stream zs = ze.Open();
+                    wolfBytes = ReadBoundedBytes(zs, (int)ze.Length, MaxEmbeddedWolfBytes);
+                }
+                if (wolfBytes == null || wolfBytes.Length == 0)
+                    return;
+                reader = WolfArchiveReader.OpenBytes(wolfBytes);
+            }
+
+            source.WolfArchives.Add(reader);
+            string virtualPrefix = StripExtension(logicalWolfPath);
+            if (virtualPrefix.Length > 0)
+            {
+                _dirs.Add(virtualPrefix);
+                RecordParentDirsUnsafe(virtualPrefix);
+            }
+
+            foreach (WolfArchiveEntry we in reader.Entries)
+            {
+                string rawSub = we.RelativePath.Replace('\\', '/').TrimStart('/');
+                if (!IsSafeArchiveEntryPath(rawSub, out string safeSub))
+                    continue;
+                string combined = virtualPrefix.Length > 0
+                    ? $"{virtualPrefix}/{safeSub.ToLowerInvariant()}"
+                    : safeSub.ToLowerInvariant();
+                combined = StripLeadingDataPrefix(combined);
+                if (combined.Length == 0)
+                    continue;
+
+                bool isScript = IsScriptOverridePath(combined);
+                if (isScript)
+                {
+                    source.HasScripts = true;
+                    if (entry.IgnoreScripts)
+                        continue;
+                    source.EffectiveScripts = true;
+                }
+
+                string ext = GetLowerExtension(combined);
+                var record = new FileRecord
+                {
+                    Source = source,
+                    LogicalPath = combined,
+                    RawLocator = we.RelativePath,
+                    WolfArchive = reader,
+                    WolfEntry = we,
+                    Extension = ext,
+                    SizeBytes = (long)Math.Min(we.DataSize, (ulong)long.MaxValue),
+                    LastWriteUtcTicks = mtimeTicks,
+                };
+
+                RegisterRecordUnsafe(source, record, ref modBestFont, ref modBestFontDepth);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or OverflowException)
+        {
+            reader?.Dispose();
+            _mountErrors.Add($"{entry.SourcePath}/{logicalWolfPath}: {ex.Message}");
+        }
+    }
+
+    private void RegisterRecordUnsafe(
+        MountedSource source,
+        FileRecord record,
+        ref FileRecord? modBestFont,
+        ref int modBestFontDepth)
+    {
+        source.FileCount++;
+        RecordParentDirsUnsafe(record.LogicalPath);
+        _files.TryAdd(record.LogicalPath, record);
+
+        if (TextureExtSet.Contains(record.Extension))
+        {
+            string stem = StripExtension(record.LogicalPath);
+            _bestTexByStem.TryAdd(stem, record);
+        }
+        else if (AudioExtSet.Contains(record.Extension))
+        {
+            string stem = StripExtension(record.LogicalPath);
+            _bestAudioByStem.TryAdd(stem, record);
+        }
+        else if (FontExtSet.Contains(record.Extension))
+        {
+            _fontRecords.Add(record);
+            int depth = CountSlashes(record.LogicalPath);
+            if (modBestFont == null || depth < modBestFontDepth
+                || (depth == modBestFontDepth && string.CompareOrdinal(record.LogicalPath, modBestFont.LogicalPath) < 0))
+            {
+                modBestFont = record;
+                modBestFontDepth = depth;
+            }
+        }
+    }
+
+    private string ComputeScriptProfileHashUnsafe()
+    {
+        var activeScriptRecords = new List<FileRecord>();
+        foreach (var kv in _files)
+        {
+            if (IsScriptOverridePath(kv.Key))
+                activeScriptRecords.Add(kv.Value);
+        }
+
+        if (activeScriptRecords.Count == 0)
+            return "";
+
+        activeScriptRecords.Sort((a, b) => string.CompareOrdinal(a.LogicalPath, b.LogicalPath));
+
+        var sb = new StringBuilder(512);
+        sb.Append("lwsmf-script-profile-v1\n");
+        int scriptRank = 0;
+        foreach (MountedSource m in _mounts)
+        {
+            if (m.EffectiveScripts)
+                sb.Append("mod:").Append(m.ModId).Append(':').Append(scriptRank++).Append('\n');
+        }
+        foreach (FileRecord rec in activeScriptRecords)
+        {
+            sb.Append(rec.LogicalPath)
+              .Append('|')
+              .Append(rec.Source.ModId)
+              .Append('|')
+              .Append(rec.SizeBytes)
+              .Append('|')
+              .Append(rec.LastWriteUtcTicks)
+              .Append('\n');
+        }
+
+        byte[] digest = SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()));
+        return Convert.ToHexString(digest, 0, 8).ToLowerInvariant();
+    }
+
+    private FileRecord? MatchPreferredFontUnsafe(string preferredFontName)
+    {
+        string targetNorm = NormalizeFontToken(preferredFontName);
+        if (targetNorm.Length == 0)
+            return null;
+
+        FileRecord? prefixMatch = null;
+        foreach (FileRecord rec in _fontRecords)
+        {
+            string fileName = rec.LogicalPath.Contains('/')
+                ? rec.LogicalPath[(rec.LogicalPath.LastIndexOf('/') + 1)..]
+                : rec.LogicalPath;
+            string stem = StripExtension(fileName);
+            string stemNorm = NormalizeFontToken(stem);
+            if (stemNorm == targetNorm)
+                return rec;
+            if (prefixMatch == null && (stemNorm.StartsWith(targetNorm, StringComparison.Ordinal)
+                || targetNorm.StartsWith(stemNorm, StringComparison.Ordinal)))
+            {
+                prefixMatch = rec;
+            }
+        }
+        return prefixMatch;
+    }
+
+    private static string NormalizeFontToken(string raw)
+    {
+        var sb = new StringBuilder(raw.Length);
+        foreach (char c in raw)
+        {
+            if (char.IsWhiteSpace(c) || c == '-' || c == '_' || c == ',')
+                continue;
+            sb.Append(char.ToLowerInvariant(c));
+        }
+        return sb.ToString();
     }
 
     private void RecordParentDirsUnsafe(string logicalPath)
@@ -862,6 +1259,11 @@ public sealed class ModVfs : IDisposable
 
         try
         {
+            if (record.WolfArchive != null && record.WolfEntry != null)
+            {
+                return record.WolfArchive.ReadEntry(record.WolfEntry);
+            }
+
             if (!record.Source.IsZip)
             {
                 using var fs = new FileStream(record.RawLocator, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -882,7 +1284,7 @@ public sealed class ModVfs : IDisposable
                     return null;
 
                 using Stream stream = entry.Open();
-                return ReadBoundedBytes(stream, (int)Math.Min(entry.Length, MaxEntryReadBytes));
+                return ReadBoundedBytes(stream, (int)Math.Min(entry.Length, MaxEntryReadBytes), MaxEntryReadBytes);
             }
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ObjectDisposedException)
@@ -906,6 +1308,19 @@ public sealed class ModVfs : IDisposable
         byte[]? rented = null;
         try
         {
+            if (record.WolfArchive != null && record.WolfEntry != null)
+            {
+                byte[] decoded = record.WolfArchive.ReadEntry(record.WolfEntry);
+                if (decoded.Length == 0 || decoded.Length > MaxEntryReadBytes)
+                    return false;
+                rented = rentBuffer(decoded.Length);
+                decoded.CopyTo(rented, 0);
+                buffer = rented;
+                length = decoded.Length;
+                rented = null;
+                return true;
+            }
+
             if (!record.Source.IsZip)
             {
                 using var fs = new FileStream(record.RawLocator, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -988,7 +1403,7 @@ public sealed class ModVfs : IDisposable
         }
     }
 
-    private static byte[]? ReadBoundedBytes(Stream stream, int initialCapacity)
+    private static byte[]? ReadBoundedBytes(Stream stream, int initialCapacity, long maxBytes)
     {
         using var ms = new MemoryStream(Math.Max(0, initialCapacity));
         byte[] chunk = new byte[16384];
@@ -997,11 +1412,49 @@ public sealed class ModVfs : IDisposable
         while ((n = stream.Read(chunk, 0, chunk.Length)) > 0)
         {
             total += n;
-            if (total > MaxEntryReadBytes)
+            if (total > maxBytes)
                 return null;
             ms.Write(chunk, 0, n);
         }
         return ms.ToArray();
+    }
+
+    private static string DecodeNonUtf8Fallback(byte[] bytes, int offset)
+    {
+        int count = bytes.Length - offset;
+        try { return Cp932Strict.GetString(bytes, offset, count); } catch (DecoderFallbackException) { }
+        try { return GbkStrict.GetString(bytes, offset, count); } catch (DecoderFallbackException) { }
+        try { return EucKrStrict.GetString(bytes, offset, count); } catch (DecoderFallbackException) { }
+        return Cp932Lossy.GetString(bytes, offset, count);
+    }
+
+    private static Encoding InitStrictCodePage(int codePage)
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        return Encoding.GetEncoding(codePage, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
+    }
+
+    private static Encoding InitLossyCodePage(int codePage)
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        return Encoding.GetEncoding(codePage);
+    }
+
+    private static bool DetectLikelyLanguagePack(
+        bool hasBasicDataWolf,
+        bool hasMapDataWolf,
+        bool hasStoryIni,
+        bool hasLangDir,
+        bool hasFont,
+        int totalFiles)
+    {
+        if (hasMapDataWolf)
+            return false;
+        if (hasStoryIni)
+            return true;
+        if (hasBasicDataWolf && (hasLangDir || (hasFont && totalFiles <= 8)))
+            return true;
+        return false;
     }
 
     private static List<string> StripCommonWrapperDirs(List<string> paths)
@@ -1080,21 +1533,41 @@ public sealed class ModVfs : IDisposable
         return false;
     }
 
-    private static bool DirectoryContainsScripts(string dirPath)
+    private static void InspectDirectoryHeuristics(string dirPath, out bool hasScripts, out bool likelyLangPack)
     {
+        hasScripts = false;
+        likelyLangPack = false;
+        bool hasBasicDataWolf = false;
+        bool hasMapDataWolf = false;
+        bool hasStoryIni = false;
+        bool hasLangDir = false;
+        bool hasFont = false;
+        int fileCount = 0;
         try
         {
             foreach (string file in Directory.EnumerateFiles(dirPath, "*", SearchOption.AllDirectories))
             {
+                fileCount++;
                 string ext = Path.GetExtension(file);
+                string leaf = Path.GetFileName(file).ToLowerInvariant();
                 if (ScriptExtSet.Contains(ext))
-                    return true;
+                    hasScripts = true;
+                if (FontExtSet.Contains(ext))
+                    hasFont = true;
+                if (leaf == "basicdata.wolf") hasBasicDataWolf = true;
+                if (leaf == "mapdata.wolf") hasMapDataWolf = true;
+                if (leaf == "story.ini") hasStoryIni = true;
+                string rel = Path.GetRelativePath(dirPath, file).Replace('\\', '/').ToLowerInvariant();
+                rel = StripLeadingDataPrefix(rel);
+                int slash = rel.IndexOf('/');
+                if (slash > 0 && LanguageTopDirs.Contains(rel[..slash]))
+                    hasLangDir = true;
             }
+            likelyLangPack = DetectLikelyLanguagePack(hasBasicDataWolf, hasMapDataWolf, hasStoryIni, hasLangDir, hasFont, fileCount);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
         }
-        return false;
     }
 
     private static bool IsPathInsideRoot(string fullTarget, string fullRoot)

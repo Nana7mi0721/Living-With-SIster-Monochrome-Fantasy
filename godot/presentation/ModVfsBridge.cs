@@ -22,10 +22,14 @@ public partial class ModVfsBridge : RefCounted
     private readonly object _largePoolGate = new();
     private readonly byte[]?[] _largeBufferPool = new byte[LargePoolSlotCount][];
 
+    internal ModVfs Inner => _vfs;
+
     public string LastError { get; private set; } = "";
     public int MountedModCount => _vfs.MountedModCount;
     public int FileCount => _vfs.FileCount;
     public int DirectoryCount => _vfs.DirectoryCount;
+    public bool HasActiveScriptOverrides => _vfs.HasActiveScriptOverrides;
+    public string ScriptProfileHash => _vfs.ScriptProfileHash;
 
     protected override void Dispose(bool disposing)
     {
@@ -115,6 +119,10 @@ public partial class ModVfsBridge : RefCounted
             bool hasScripts = hasSummary
                 ? sum!.HasScripts
                 : (isZip && ModVfs.InspectZipArchive(fullSrc).HasScriptChanges);
+            bool effectiveScripts = hasSummary && sum!.EffectiveScripts;
+            bool likelyLang = hasSummary
+                ? sum!.IsLikelyLanguagePack
+                : (isZip && ModVfs.InspectZipArchive(fullSrc).IsLikelyLanguagePack);
 
             list.Add(new Godot.Collections.Dictionary
             {
@@ -128,6 +136,8 @@ public partial class ModVfsBridge : RefCounted
                 ["mounted"] = hasSummary && sum!.Mounted,
                 ["file_count"] = hasSummary ? sum!.FileCount : 0,
                 ["has_scripts"] = hasScripts,
+                ["effective_scripts"] = effectiveScripts,
+                ["is_likely_language_pack"] = likelyLang,
                 ["error"] = hasSummary ? sum!.Error : "",
             });
         }
@@ -335,6 +345,8 @@ public partial class ModVfsBridge : RefCounted
                 importedEntry = cfg.Mods[idx];
                 cfg.Mods.RemoveAt(idx);
                 importedEntry.Enabled = true;
+                if (inspect.IsLikelyLanguagePack)
+                    importedEntry.IgnoreScripts = true;
                 cfg.Mods.Insert(0, importedEntry);
             }
             else
@@ -348,7 +360,7 @@ public partial class ModVfsBridge : RefCounted
                     SourcePath = targetFileName,
                     Enabled = true,
                     Order = cfg.Mods.Count + 1,
-                    IgnoreScripts = false,
+                    IgnoreScripts = inspect.IsLikelyLanguagePack,
                 };
                 cfg.Mods.Insert(0, importedEntry);
             }
@@ -362,6 +374,8 @@ public partial class ModVfsBridge : RefCounted
                 ["name"] = importedEntry.Name,
                 ["source_path"] = importedEntry.SourcePath,
                 ["has_scripts"] = inspect.HasScriptChanges,
+                ["ignore_scripts"] = importedEntry.IgnoreScripts,
+                ["is_likely_language_pack"] = inspect.IsLikelyLanguagePack,
                 ["entry_count"] = inspect.EntryCount,
                 ["error"] = "",
             };
@@ -386,6 +400,16 @@ public partial class ModVfsBridge : RefCounted
     public long GetAudioEntrySize(string logical) => _vfs.GetAudioEntrySize(logical);
 
     public byte[] ReadBytes(string logical) => _vfs.ReadBytes(logical) ?? Array.Empty<byte>();
+
+    public string ReadTextFile(string rawPath) => _vfs.ReadTextFile(rawPath) ?? "";
+
+    public string GetGameDatMainFontName()
+    {
+        byte[]? gameDat = _vfs.ReadBytes("basicdata/game.dat") ?? _vfs.ReadBytes("game.dat");
+        if (gameDat == null || gameDat.Length == 0)
+            return "";
+        return WolfDataLoader.ReadGameDatMainFont(gameDat);
+    }
 
     public Image? ReadImage(string logical)
     {
@@ -461,7 +485,8 @@ public partial class ModVfsBridge : RefCounted
 
     public Godot.Collections.Dictionary FindPrimaryFont()
     {
-        ModFontMatch? match = _vfs.FindPrimaryFont();
+        string preferred = GetGameDatMainFontName();
+        ModFontMatch? match = _vfs.FindPrimaryFont(preferred);
         if (match == null || match.Bytes.Length == 0)
             return new Godot.Collections.Dictionary();
         return new Godot.Collections.Dictionary

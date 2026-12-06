@@ -172,8 +172,8 @@ public sealed partial class EventVm
             case 111:
             case 212:
             case 104 or 213 or 421 or 498:
-            case 0 or 99 or 401 or 420 or 499:
-                // 0/99 are NOP markers and 401/420/499 are block markers; 104/213/421/498 are no-ops (exec.rs).
+            case 0 or 99 or 401 or 402 or 420 or 499:
+                // 0/99 are NOP markers and 401/402/420/499 are block markers; 104/213/421/498 are no-ops (exec.rs).
                 inst.Pc++;
                 signal = Signal.None;
                 return true;

@@ -62,6 +62,43 @@ internal sealed class SaveSlotStore
 
     public string SavePath => _savePath;
 
+    /// <summary>
+    /// Resolves the save file path for an active script Mod profile hash.
+    /// Pure-asset Mods and vanilla runs pass an empty hash and keep the default save directory;
+    /// active script Mods isolate slots, System.json, and language.json under saves/profiles/&lt;hash&gt;/.
+    /// </summary>
+    public static string ResolveProfileSavePath(string defaultSavePath, string? scriptProfileHash)
+    {
+        if (string.IsNullOrWhiteSpace(defaultSavePath) || string.IsNullOrWhiteSpace(scriptProfileHash))
+            return defaultSavePath;
+
+        string safeHash = SanitizeProfileHash(scriptProfileHash);
+        if (safeHash.Length == 0)
+            return defaultSavePath;
+
+        string baseDir = Path.GetDirectoryName(defaultSavePath) ?? ".";
+        string fileName = Path.GetFileName(defaultSavePath);
+        if (string.IsNullOrEmpty(fileName))
+            fileName = "save_01.json";
+
+        return Path.Combine(baseDir, "saves", "profiles", safeHash, fileName);
+    }
+
+    public static string SanitizeProfileHash(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return "";
+        var sb = new StringBuilder(Math.Min(raw.Length, 32));
+        foreach (char c in raw.Trim())
+        {
+            if (char.IsAsciiLetterOrDigit(c) || c == '-' || c == '_')
+                sb.Append(char.ToLowerInvariant(c));
+            if (sb.Length >= 32)
+                break;
+        }
+        return sb.ToString();
+    }
+
     public bool HasSave
     {
         get

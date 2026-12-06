@@ -46,6 +46,17 @@ public sealed class MapTileData
     private static readonly Dictionary<string, Cached> Cache =
         new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     private static readonly object CacheLock = new();
+    private static ModTileOverlay? _modOverlay;
+
+    public static void SetModOverlay(ModTileOverlay? overlay)
+    {
+        lock (CacheLock) _modOverlay = overlay;
+    }
+
+    public static void ClearModOverlay()
+    {
+        lock (CacheLock) _modOverlay = null;
+    }
 
     public List<MapTileset> Tilesets { get; } = new();
     public List<MapTileEntry> Maps { get; } = new();
@@ -64,14 +75,19 @@ public sealed class MapTileData
             string key = Path.GetFullPath(resolved);
             var info = new FileInfo(key);
             if (!info.Exists) return null;
+            MapTileData? baseData = null;
+            ModTileOverlay? overlay;
             lock (CacheLock)
             {
+                overlay = _modOverlay;
                 if (Cache.TryGetValue(key, out Cached? cached) &&
                     cached.Length == info.Length && cached.WriteTimeUtc == info.LastWriteTimeUtc)
                 {
-                    return cached.Data;
+                    baseData = cached.Data;
                 }
             }
+            if (baseData != null)
+                return ApplyOverlay(baseData, overlay);
 
             using Stream stream = JsonArtifactIo.OpenReadStream(key);
             using var doc = JsonDocument.Parse(stream);
@@ -124,8 +140,9 @@ public sealed class MapTileData
                     WriteTimeUtc = info.LastWriteTimeUtc,
                     Data = data
                 };
+                overlay = _modOverlay;
             }
-            return data;
+            return ApplyOverlay(data, overlay);
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or JsonException or FormatException or InvalidOperationException or KeyNotFoundException)
         {
@@ -175,6 +192,23 @@ public sealed class MapTileData
     public static void ClearCache()
     {
         lock (CacheLock) Cache.Clear();
+    }
+
+    private static MapTileData ApplyOverlay(MapTileData baseData, ModTileOverlay? overlay)
+    {
+        if (overlay == null || (overlay.Tilesets == null && overlay.Maps.Count == 0))
+            return baseData;
+
+        var merged = new MapTileData();
+        merged.Tilesets.AddRange(overlay.Tilesets ?? baseData.Tilesets);
+        var byId = new Dictionary<int, MapTileEntry>();
+        foreach (MapTileEntry entry in baseData.Maps)
+            byId[entry.Id] = entry;
+        foreach (MapTileEntry modEntry in overlay.Maps)
+            byId[modEntry.Id] = modEntry;
+        foreach (MapTileEntry entry in byId.Values)
+            merged.Maps.Add(entry);
+        return merged;
     }
 
     private static uint[] DecodeU32(string base64)

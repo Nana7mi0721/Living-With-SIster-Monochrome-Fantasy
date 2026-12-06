@@ -19,6 +19,7 @@ public partial class GameSessionController : Node
     private VmController? _vm;
     private Godot.Control? _ui;
     private string _savePath = "";
+    private string _activeSaveProfile = "default";
     private bool _faultReported;
     private bool _reseedRngOnLoad;
     private bool _deterministicRng;
@@ -56,6 +57,7 @@ public partial class GameSessionController : Node
     public string SlotSavePath(int slot) => _session?.SlotSavePath(slot) ?? "";
     public bool SlotExists(int slot) => _session?.SlotExists(slot) ?? false;
     public string SaveDirectory => Path.GetDirectoryName(_session?.SavePath ?? "") ?? "";
+    public string ActiveSaveProfile => _activeSaveProfile;
     public bool MessageOpen => _session?.MessageOpen ?? false;
     public bool HasChoices => _session?.HasChoices ?? false;
     public bool ChoiceAllowsCancel => _session?.ChoiceAllowsCancel ?? true;
@@ -115,8 +117,20 @@ public partial class GameSessionController : Node
             _ui = ui;
             LastError = "";
             _faultReported = false;
-            _savePath = savePath.Length > 0 ? savePath : DefaultSavePath();
-            _session = new GameSession(vm, new CallableView(ui), DefaultDataPath(), _savePath);
+            _savePath = savePath;
+            string profileHash = vm.ModVfs?.ScriptProfileHash ?? "";
+            string effectiveSavePath;
+            if (savePath.Length > 0)
+            {
+                effectiveSavePath = savePath;
+                _activeSaveProfile = "custom";
+            }
+            else
+            {
+                effectiveSavePath = DefaultSavePath(profileHash);
+                _activeSaveProfile = string.IsNullOrWhiteSpace(profileHash) ? "default" : profileHash;
+            }
+            _session = new GameSession(vm, new CallableView(ui), DefaultDataPath(), effectiveSavePath);
             _session.ReseedRngOnLoad = _reseedRngOnLoad;
             _session.DeterministicRng = _deterministicRng;
             _session.AutoBattleCommands = _autoBattleCommands;
@@ -494,23 +508,36 @@ public partial class GameSessionController : Node
     // ProjectSettings owns the user:// mapping; the core session layer writes plain OS paths.
     // Tests point LWsmf_SAVE_DIR at a scratch dir: opcodes 220/221/222 persist system data,
     // and a previous run's file would otherwise flip the first-run route branches.
-    private static string DefaultSavePath()
+    private static string DefaultSavePath(string? scriptProfileHash = null)
     {
         string? scratch = System.Environment.GetEnvironmentVariable("LWsmf_SAVE_DIR");
+        string baseSavePath;
         if (!string.IsNullOrWhiteSpace(scratch))
         {
             // One directory per test process: a shared scratch would carry system data from
             // the previous gate step into the next, the same leak this isolates against.
             string dir = Path.Combine(scratch, "run-" + System.Environment.ProcessId);
             Directory.CreateDirectory(dir);
-            return Path.Combine(dir, "save_01.json");
+            baseSavePath = Path.Combine(dir, "save_01.json");
         }
-        return ProjectSettings.GlobalizePath("user://save_01.json");
+        else
+        {
+            baseSavePath = ProjectSettings.GlobalizePath("user://save_01.json");
+        }
+
+        string resolved = SaveSlotStore.ResolveProfileSavePath(baseSavePath, scriptProfileHash);
+        if (!string.Equals(resolved, baseSavePath, StringComparison.Ordinal))
+        {
+            string? profileDir = Path.GetDirectoryName(resolved);
+            if (!string.IsNullOrEmpty(profileDir))
+                Directory.CreateDirectory(profileDir);
+        }
+        return resolved;
     }
 
     public string QuickSavePath()
     {
-        string basePath = _savePath.Length > 0 ? _savePath : DefaultSavePath();
+        string basePath = _session?.SavePath ?? (_savePath.Length > 0 ? _savePath : DefaultSavePath(_vm?.ModVfs?.ScriptProfileHash));
         return Path.Combine(Path.GetDirectoryName(basePath) ?? ".", "quicksave.json");
     }
 

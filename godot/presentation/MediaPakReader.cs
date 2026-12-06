@@ -175,6 +175,7 @@ public partial class MediaPakReader : RefCounted
     private readonly long _baseImageCacheMaxBytes;
     private long _baseImageCacheBytes;
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _dirs = new(StringComparer.OrdinalIgnoreCase);
     private IPakReaderStream? _file;
     private string _packPath = "";
     private string _lastError = "";
@@ -440,6 +441,7 @@ public partial class MediaPakReader : RefCounted
         IPakReaderStream? file = Interlocked.Exchange(ref _file, null);
         file?.Dispose();
         _entries.Clear();
+        _dirs.Clear();
         _packPath = "";
         ClearLargeBufferPool();
         ClearBaseImageCache();
@@ -467,6 +469,20 @@ public partial class MediaPakReader : RefCounted
         lock (_gate)
         {
             return TryFind(name, out _);
+        }
+    }
+
+    /// <summary>True when the pack contains any entry beneath the given virtual directory (case-insensitive).</summary>
+    public bool HasDir(string dirPath)
+    {
+        if (string.IsNullOrWhiteSpace(dirPath))
+            return false;
+        string norm = dirPath.Replace('\\', '/').Trim().Trim('/');
+        if (norm.Length == 0)
+            return false;
+        lock (_gate)
+        {
+            return _dirs.Contains(norm);
         }
     }
 
@@ -1162,6 +1178,7 @@ public partial class MediaPakReader : RefCounted
     {
         error = "";
         _entries.Clear();
+        _dirs.Clear();
         int cursor = 0;
         for (uint number = 0; number < count; number++)
         {
@@ -1203,6 +1220,12 @@ public partial class MediaPakReader : RefCounted
                 return false;
             }
             _entries[path] = new Entry { Path = path, Offset = offset, Size = size, Crc = crc };
+            int slash = path.IndexOf('/');
+            while (slash > 0)
+            {
+                _dirs.Add(path[..slash]);
+                slash = path.IndexOf('/', slash + 1);
+            }
         }
         if (cursor != index.Length)
         {

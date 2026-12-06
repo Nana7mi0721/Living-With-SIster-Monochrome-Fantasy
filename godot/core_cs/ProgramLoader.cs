@@ -31,6 +31,32 @@ public static class ProgramLoader
     private static readonly Dictionary<string, CachedPrograms> Artifacts =
         new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     private static readonly object CacheLock = new();
+    private static ModProgramOverlay? _modOverlay;
+
+    public static void SetModOverlay(ModProgramOverlay? overlay)
+    {
+        lock (CacheLock) _modOverlay = overlay;
+    }
+
+    public static void ClearModOverlay()
+    {
+        lock (CacheLock) _modOverlay = null;
+    }
+
+    public static Dictionary<string, int> GetBaseMapIdsByFileName(string jsonPath)
+    {
+        var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var artifact = LoadArtifact(jsonPath);
+        if (artifact == null)
+            return map;
+        foreach (var entry in artifact.Maps)
+        {
+            string leaf = Path.GetFileName(entry.File.Replace('\\', '/'));
+            if (!string.IsNullOrEmpty(leaf))
+                map.TryAdd(leaf, entry.Id);
+        }
+        return map;
+    }
 
     public static bool Exists(string jsonPath) => JsonArtifactIo.ResolvePath(jsonPath) != null;
 
@@ -340,25 +366,44 @@ public static class ProgramLoader
         return new ParsedMap { Id = map.Id, File = map.File, Definition = map, Events = rawEvents };
     }
 
+    private static bool MapMatches(int entryId, string entryFile, string mapFile, int? mapId)
+    {
+        if (mapId.HasValue && entryId == mapId.Value)
+            return true;
+        if (!string.IsNullOrEmpty(mapFile) && !string.IsNullOrEmpty(entryFile))
+        {
+            string want = mapFile.Replace('\\', '/');
+            string have = entryFile.Replace('\\', '/');
+            if (string.Equals(have, want, StringComparison.OrdinalIgnoreCase)
+                || have.EndsWith("/" + want, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(Path.GetFileName(have), Path.GetFileName(want), StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static WolfParsedMap? FindOverlayMap(string mapFile, int? mapId)
+    {
+        ModProgramOverlay? overlay;
+        lock (CacheLock) overlay = _modOverlay;
+        if (overlay == null || overlay.Maps.Count == 0)
+            return null;
+        foreach (var entry in overlay.Maps)
+        {
+            if (MapMatches(entry.Id, entry.File, mapFile, mapId))
+                return entry;
+        }
+        return null;
+    }
+
     private static ParsedMap? FindMap(CachedPrograms artifact, string mapFile, int? mapId)
     {
         foreach (var entry in artifact.Maps)
         {
-            bool matches = false;
-            if (mapId.HasValue)
-            {
-                matches = entry.Id == mapId.Value;
-            }
-
-            if (!matches && !string.IsNullOrEmpty(mapFile) && !string.IsNullOrEmpty(entry.File))
-            {
-                string want = mapFile.Replace('\\', '/');
-                string have = entry.File.Replace('\\', '/');
-                matches = string.Equals(have, want, StringComparison.OrdinalIgnoreCase)
-                          || have.EndsWith("/" + want, StringComparison.OrdinalIgnoreCase)
-                          || string.Equals(Path.GetFileName(have), Path.GetFileName(want), StringComparison.OrdinalIgnoreCase);
-            }
-            if (matches) return entry;
+            if (MapMatches(entry.Id, entry.File, mapFile, mapId))
+                return entry;
         }
         return null;
     }
@@ -371,6 +416,9 @@ public static class ProgramLoader
     /// </remarks>
     public static List<Program> LoadMapEvents(string jsonPath, string mapFile, int? mapId = null)
     {
+        WolfParsedMap? modMap = FindOverlayMap(mapFile, mapId);
+        if (modMap != null)
+            return new List<Program>(modMap.Events);
         var artifact = LoadArtifact(jsonPath);
         if (artifact == null) return new List<Program>();
         var entry = FindMap(artifact, mapFile, mapId);
@@ -384,6 +432,9 @@ public static class ProgramLoader
     /// </summary>
     public static MapDefinition? LoadMap(string jsonPath, string mapFile, int? mapId = null)
     {
+        WolfParsedMap? modMap = FindOverlayMap(mapFile, mapId);
+        if (modMap != null)
+            return modMap.Definition;
         var artifact = LoadArtifact(jsonPath);
         if (artifact == null) return null;
         return FindMap(artifact, mapFile, mapId)?.Definition;
@@ -408,6 +459,10 @@ public static class ProgramLoader
 
     public static Dictionary<int, Program> LoadCommonEvents(string jsonPath)
     {
+        ModProgramOverlay? overlay;
+        lock (CacheLock) overlay = _modOverlay;
+        if (overlay?.CommonEvents != null)
+            return new Dictionary<int, Program>(overlay.CommonEvents);
         var artifact = LoadArtifact(jsonPath);
         return artifact != null
             ? new Dictionary<int, Program>(artifact.CommonEvents)
@@ -416,6 +471,10 @@ public static class ProgramLoader
 
     public static Program? LoadSingleCommonEvent(string jsonPath, int targetId)
     {
+        ModProgramOverlay? overlay;
+        lock (CacheLock) overlay = _modOverlay;
+        if (overlay?.CommonEvents != null)
+            return overlay.CommonEvents.TryGetValue(targetId, out var modProg) ? modProg : null;
         var artifact = LoadArtifact(jsonPath);
         if (artifact == null) return null;
         return artifact.CommonEvents.TryGetValue(targetId, out var prog) ? prog : null;

@@ -373,6 +373,9 @@ func _start_game(staged: bool = false) -> void:
 	vm.SetKeyStateProvider(self, "_key_state")
 	vm.SetPictureStateProvider(self, "_picture_state")
 	vm.SetMediaPak(assets.media_pak)
+	vm.SetModVfs(mod_vfs)
+	vm.SetModCacheDir(AppPaths.mods_dir().path_join(".cache"))
+	vm.SetAssetRoot(assets.root_dir)
 	add_child(vm)
 
 	map_view = MapLayer.new()
@@ -1177,6 +1180,9 @@ func is_battle_touch_hover_only(point: Vector2) -> bool:
 	if choice != null and choice.is_open:
 		return false
 	if vm.GetVar(340) != 1:
+		return false
+	if not _battle_action_buttons_visible() \
+			and (vm.GetVar(350) != 0 or not stage.has_active_hit_polls()):
 		return false
 	return not stage.has_visible_hit_in_slots(BATTLE_TOUCH_ACTION_SLOTS, point)
 
@@ -2222,9 +2228,12 @@ func dump_diagnostic_snapshot(write_file: bool = true) -> String:
 	var recent := "\n".join(_recent_logs) if not _recent_logs.is_empty() else "none"
 	var mod_mounted := int(mod_vfs.get("MountedModCount")) if mod_vfs != null else 0
 	var mod_files := int(mod_vfs.get("FileCount")) if mod_vfs != null else 0
+	var mod_profile := str(mod_vfs.get("ScriptProfileHash")) if mod_vfs != null else ""
+	if mod_profile.is_empty():
+		mod_profile = "default"
 	var report := "\n".join([
 		"[Font] %s" % UiSkin.font_status(),
-		"[Mods] mounted=%d files=%d safe_boot=%s" % [mod_mounted, mod_files, str(_safe_boot_triggered)],
+		"[Mods] mounted=%d files=%d profile=%s safe_boot=%s" % [mod_mounted, mod_files, mod_profile, str(_safe_boot_triggered)],
 		"[Assets] misses=%d paths=[%s]" % [miss_count, miss_list],
 		"[AssetDB] used_bytes=%d budget_bytes=%d evictions=%d background_trims=%d" % [
 			asset_used, asset_budget, asset_evictions, asset_bg_trims
@@ -2540,6 +2549,8 @@ func _on_mod_imported(mod_name: String, _has_scripts: bool) -> void:
 
 
 func _on_mods_reload_requested() -> void:
+	if vm != null and vm.has_method("SetModVfs"):
+		vm.call("SetModVfs", null)
 	if mod_vfs != null and mod_vfs.has_method("Close"):
 		mod_vfs.call("Close")
 	mod_vfs = null
@@ -2874,6 +2885,8 @@ func _empirical_screen_supports_blank_cancel() -> bool:
 	if message != null and message.is_open():
 		return false
 	if _save_load_ui_active():
+		return false
+	if vm != null and vm.GetVar(340) == 1 and not _battle_action_buttons_visible():
 		return false
 	if session != null and (int(session.BasicAllDeny) & 2) != 0:
 		return false

@@ -155,6 +155,14 @@ public partial class VmController : Node, IHost, IVmSession
         Vm.Host = this;
     }
 
+    /// <summary>Optional cache directory (e.g. &lt;mods_dir&gt;/.cache) for extracted Mod binary payloads.</summary>
+    public string ModCacheDir { get; set; } = "";
+
+    /// <summary>When true, active script Mods enable lenient skipping of unknown decorative opcodes.</summary>
+    public bool AllowLenientModOpcodes { get; set; } = true;
+
+    public void SetModCacheDir(string dir) => ModCacheDir = dir ?? "";
+
     public bool LoadPrograms(string? path = null)
     {
         LastError = "";
@@ -173,6 +181,24 @@ public partial class VmController : Node, IHost, IVmSession
                 return false;
             }
 
+            ModRuntimeData? modData = null;
+            if (ModVfs != null && ModVfs.HasActiveScriptOverrides)
+            {
+                var baseMapIds = ProgramLoader.GetBaseMapIdsByFileName(path);
+                modData = WolfDataLoader.LoadFromModVfs(ModVfs, ModCacheDir, baseMapIds);
+                ProgramLoader.SetModOverlay(modData.ToProgramOverlay());
+                MapTileData.SetModOverlay(modData.ToTileOverlay());
+                Vm.LenientUnknownOpcode = AllowLenientModOpcodes;
+                GD.Print($"[VmController] Applied Mod binary overlay profile={modData.ProfileHash} ce={modData.CommonEvents?.Count ?? 0} maps={modData.Maps.Count}.");
+            }
+            else
+            {
+                ProgramLoader.ClearModOverlay();
+                MapTileData.ClearModOverlay();
+                Vm.LenientUnknownOpcode = false;
+            }
+
+            Vm.Programs.Clear();
             var programs = ProgramLoader.LoadCommonEvents(path);
             foreach (var prog in programs.Values)
             {
@@ -186,16 +212,28 @@ public partial class VmController : Node, IHost, IVmSession
             string databasePath = Path.Combine(dataDir, "database.json");
             DatabaseStore = GameDatabase.Load(databasePath, basicDir);
             if (DatabaseStore == null)
+            {
                 GD.PrintErr($"[VmController] database.json not found at: {databasePath}");
+            }
             else
+            {
+                if (modData != null && modData.HasDatabaseOverrides)
+                {
+                    DatabaseStore.ApplyModOverrides(modData);
+                    GD.Print($"[VmController] Applied Mod database overrides (profile={modData.ProfileHash}).");
+                }
                 GD.Print($"[VmController] Loaded database from {DatabaseStore.SourcePath}.");
+            }
             return true;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException
                                    or ArgumentException or NotSupportedException or FormatException or InvalidOperationException)
         {
             LastError = ex.Message;
             DatabaseStore = null;
+            ProgramLoader.ClearModOverlay();
+            MapTileData.ClearModOverlay();
+            Vm.LenientUnknownOpcode = false;
             GD.PrintErr($"[VmController] Failed to load programs from '{path}': {ex.Message}");
             return false;
         }
@@ -1806,7 +1844,25 @@ public partial class VmController : Node, IHost, IVmSession
     /// <summary>Optional active media.pak reader for mobile GET_FILE_EXIST probes.</summary>
     public MediaPakReader? MediaPak { get; set; }
 
+    /// <summary>Optional active Mod virtual filesystem for Mod text/file/dir probes.</summary>
+    public ModVfs? ModVfs { get; set; }
+
+    /// <summary>Optional unpacked asset root (e.g., work/all) for base game file/dir probes.</summary>
+    public string AssetRoot { get; set; } = "";
+
     public void SetMediaPak(MediaPakReader? pak) => MediaPak = pak;
+
+    public void SetModVfs(ModVfsBridge? bridge) => ModVfs = bridge?.Inner;
+
+    public void SetAssetRoot(string root) => AssetRoot = root ?? "";
+
+    public bool LenientUnknownOpcode
+    {
+        get => Vm.LenientUnknownOpcode;
+        set => Vm.LenientUnknownOpcode = value;
+    }
+
+    public void SetLenientUnknownOpcode(bool enabled) => Vm.LenientUnknownOpcode = enabled;
 
     /// <summary>Release pooled media pack scratch buffers and compact managed memory when pressured.</summary>
     public void TrimManagedMemory(bool aggressive = false)
@@ -1829,8 +1885,9 @@ public partial class VmController : Node, IHost, IVmSession
     public bool FileExists(string path)
     {
         if (string.IsNullOrWhiteSpace(path)) return false;
+        if (path.IndexOf('\r') >= 0 || path.IndexOf('\n') >= 0 || path.IndexOf('\0') >= 0) return false;
         string raw = path.Replace('\\', '/').Trim();
-        if (raw.IndexOf('\0') >= 0 || raw.StartsWith('/') || raw.Contains(':')) return false;
+        if (raw.StartsWith('/') || raw.Contains(':')) return false;
         if (Path.IsPathRooted(raw)) return false;
 
         string[] parts = raw.Split('/', StringSplitOptions.RemoveEmptyEntries);
@@ -1845,19 +1902,128 @@ public partial class VmController : Node, IHost, IVmSession
 
         string relPath = Path.Combine(segments.ToArray());
         if (segments[0].Equals("save", StringComparison.OrdinalIgnoreCase)
-            && segments.Count > 1
             && !string.IsNullOrEmpty(SaveDirectory))
         {
+            if (segments.Count == 1)
+                return Directory.Exists(SaveDirectory);
             string saveSubRel = Path.Combine(segments.GetRange(1, segments.Count - 1).ToArray());
-            if (ExistsWithinRoot(SaveDirectory, saveSubRel)) return true;
-            if (ExistsWithinRoot(SaveDirectory, relPath)) return true;
+            if (ExistsWithinRoot(SaveDirectory, saveSubRel, allowDirectory: true)) return true;
+            if (ExistsWithinRoot(SaveDirectory, relPath, allowDirectory: true)) return true;
             if (segments.Count == 2 && ExistsInSaveDirectoryCaseInsensitive(SaveDirectory, segments[1])) return true;
         }
 
+        if (ModVfs != null && ModVfs.FileOrDirExists(raw)) return true;
+
+        bool hasDataPrefix = segments[0].Equals("data", StringComparison.OrdinalIgnoreCase);
+        string[] strippedSegs = hasDataPrefix && segments.Count > 1
+            ? segments.GetRange(1, segments.Count - 1).ToArray()
+            : segments.ToArray();
+        string logicalSlash = string.Join('/', strippedSegs);
+
+        if (MediaPak != null && MediaPak.IsOpen && logicalSlash.Length > 0)
+        {
+            if (MediaPak.Has(logicalSlash) || MediaPak.HasDir(logicalSlash))
+                return true;
+        }
+
+        if (!string.IsNullOrEmpty(AssetRoot) && strippedSegs.Length > 0)
+        {
+            if (ExistsSegmentsWithinRoot(AssetRoot, strippedSegs, allowDirectory: true))
+                return true;
+        }
+
         string pkgRoot = GetCachedPackageRoot();
-        if (!string.IsNullOrEmpty(pkgRoot) && ExistsWithinRoot(pkgRoot, relPath)) return true;
-        if (MediaPak != null && MediaPak.IsOpen && MediaPak.Has(string.Join('/', segments))) return true;
+        if (!string.IsNullOrEmpty(pkgRoot))
+        {
+            if (ExistsSegmentsWithinRoot(pkgRoot, segments.ToArray(), allowDirectory: true))
+                return true;
+            if (strippedSegs.Length > 0)
+            {
+                string workAll = Path.Combine(pkgRoot, "work", "all");
+                if (Directory.Exists(workAll) && ExistsSegmentsWithinRoot(workAll, strippedSegs, allowDirectory: true))
+                    return true;
+            }
+        }
         return false;
+    }
+
+    public string? ReadTextFile(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        for (int i = 0; i < path.Length; i++)
+        {
+            char c = path[i];
+            if (c == '\r' || c == '\n' || c == '\0' || c < 0x20) return null;
+        }
+
+        if (ModVfs != null)
+        {
+            string? fromMod = ModVfs.ReadTextFile(path);
+            if (fromMod != null) return fromMod;
+        }
+
+        string raw = path.Replace('\\', '/').Trim();
+        if (raw.StartsWith('/') || raw.Contains(':') || Path.IsPathRooted(raw)) return null;
+        string[] parts = raw.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var segments = new List<string>(parts.Length);
+        foreach (string part in parts)
+        {
+            if (part == ".") continue;
+            if (part == "..") return null;
+            segments.Add(part);
+        }
+        if (segments.Count == 0) return null;
+
+        bool hasDataPrefix = segments[0].Equals("data", StringComparison.OrdinalIgnoreCase);
+        string[] strippedSegs = hasDataPrefix && segments.Count > 1
+            ? segments.GetRange(1, segments.Count - 1).ToArray()
+            : segments.ToArray();
+        string logicalSlash = string.Join('/', strippedSegs);
+
+        if (MediaPak != null && MediaPak.IsOpen && logicalSlash.Length > 0 && MediaPak.Has(logicalSlash))
+        {
+            byte[]? pakBytes = MediaPak.Read(logicalSlash);
+            if (pakBytes != null) return ModVfs.DecodeTextBytes(pakBytes);
+        }
+
+        if (!string.IsNullOrEmpty(AssetRoot) && strippedSegs.Length > 0)
+        {
+            string? resolved = ResolveFilePathWithinRoot(AssetRoot, strippedSegs);
+            if (resolved != null) return ReadSmallTextFile(resolved);
+        }
+
+        string pkgRoot = GetCachedPackageRoot();
+        if (!string.IsNullOrEmpty(pkgRoot))
+        {
+            string? direct = ResolveFilePathWithinRoot(pkgRoot, segments.ToArray());
+            if (direct != null) return ReadSmallTextFile(direct);
+            if (strippedSegs.Length > 0)
+            {
+                string workAll = Path.Combine(pkgRoot, "work", "all");
+                if (Directory.Exists(workAll))
+                {
+                    string? inWorkAll = ResolveFilePathWithinRoot(workAll, strippedSegs);
+                    if (inWorkAll != null) return ReadSmallTextFile(inWorkAll);
+                }
+            }
+        }
+        return null;
+    }
+
+    private static string? ReadSmallTextFile(string filePath)
+    {
+        try
+        {
+            using var fs = new FileStream(filePath, FileMode.Open, System.IO.FileAccess.Read, FileShare.Read);
+            if (fs.Length > ModVfs.MaxEntryReadBytes) return null;
+            byte[] buf = new byte[(int)fs.Length];
+            fs.ReadExactly(buf);
+            return ModVfs.DecodeTextBytes(buf);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     private string GetCachedPackageRoot()
@@ -1916,7 +2082,7 @@ public partial class VmController : Node, IHost, IVmSession
         return false;
     }
 
-    private static bool ExistsWithinRoot(string rootDir, string relPath)
+    private static bool ExistsWithinRoot(string rootDir, string relPath, bool allowDirectory = false)
     {
         try
         {
@@ -1927,12 +2093,94 @@ public partial class VmController : Node, IHost, IVmSession
             StringComparison cmp = OperatingSystem.IsWindows()
                 ? StringComparison.OrdinalIgnoreCase
                 : StringComparison.Ordinal;
-            return fullTarget.StartsWith(rootWithSep, cmp) && File.Exists(fullTarget);
+            if (!fullTarget.StartsWith(rootWithSep, cmp))
+                return false;
+            return File.Exists(fullTarget) || (allowDirectory && Directory.Exists(fullTarget));
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {
             return false;
         }
+    }
+
+    private static bool ExistsSegmentsWithinRoot(string rootDir, string[] segments, bool allowDirectory)
+    {
+        if (segments.Length == 0 || !Directory.Exists(rootDir)) return false;
+        string relPath = Path.Combine(segments);
+        if (ExistsWithinRoot(rootDir, relPath, allowDirectory)) return true;
+        if (OperatingSystem.IsWindows()) return false;
+        return ResolvePathCaseInsensitive(rootDir, segments, allowDirectory) != null;
+    }
+
+    private static string? ResolveFilePathWithinRoot(string rootDir, string[] segments)
+    {
+        if (segments.Length == 0 || !Directory.Exists(rootDir)) return null;
+        try
+        {
+            string fullRoot = Path.GetFullPath(rootDir);
+            string fullTarget = Path.GetFullPath(Path.Combine(fullRoot, Path.Combine(segments)));
+            string rootWithSep = fullRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
+            StringComparison cmp = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            if (fullTarget.StartsWith(rootWithSep, cmp) && File.Exists(fullTarget))
+                return fullTarget;
+            if (!OperatingSystem.IsWindows())
+                return ResolvePathCaseInsensitive(fullRoot, segments, allowDirectory: false);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+        }
+        return null;
+    }
+
+    private static string? ResolvePathCaseInsensitive(string fullRoot, string[] segments, bool allowDirectory)
+    {
+        string current = fullRoot;
+        try
+        {
+            for (int i = 0; i < segments.Length; i++)
+            {
+                bool isLast = i == segments.Length - 1;
+                string seg = segments[i];
+                string direct = Path.Combine(current, seg);
+                if (isLast)
+                {
+                    if (File.Exists(direct) || (allowDirectory && Directory.Exists(direct)))
+                        return direct;
+                    foreach (string cand in Directory.EnumerateFileSystemEntries(current))
+                    {
+                        if (!string.Equals(Path.GetFileName(cand), seg, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        if (File.Exists(cand) || (allowDirectory && Directory.Exists(cand)))
+                            return cand;
+                    }
+                    return null;
+                }
+                if (Directory.Exists(direct))
+                {
+                    current = direct;
+                    continue;
+                }
+                string? nextDir = null;
+                foreach (string cand in Directory.EnumerateDirectories(current))
+                {
+                    if (string.Equals(Path.GetFileName(cand), seg, StringComparison.OrdinalIgnoreCase))
+                    {
+                        nextDir = cand;
+                        break;
+                    }
+                }
+                if (nextDir == null) return null;
+                current = nextDir;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return null;
+        }
+        return null;
     }
 
     public void EventEntered(int eventId, bool isRoot) => EmitSignal(SignalName.ForegroundEventEntered, eventId, isRoot);

@@ -163,6 +163,37 @@ public sealed class GameDatabase
         return db;
     }
 
+    internal static GameDatabase CreateFromContainers(
+        ContainerDto? cdata,
+        ContainerDto? data,
+        ContainerDto? sys,
+        string sourceLabel = "mod://database")
+    {
+        var db = new GameDatabase(sourceLabel);
+        db.AddContainer(DbContainer.CData, cdata);
+        db.AddContainer(DbContainer.Data, data);
+        db.AddContainer(DbContainer.Sys, sys);
+        return db;
+    }
+
+    public void ApplyModOverrides(ModRuntimeData modData)
+    {
+        if (modData == null)
+            return;
+        if (modData.CDataBase != null)
+            AddContainer(DbContainer.CData, modData.CDataBase);
+        if (modData.DataBase != null)
+            AddContainer(DbContainer.Data, modData.DataBase);
+        if (modData.SysDatabase != null)
+            AddContainer(DbContainer.Sys, modData.SysDatabase);
+        if (modData.CDataBaseProjectBytes != null)
+            LoadProjectBytes(DbContainer.CData, modData.CDataBaseProjectBytes, "mod://basicdata/cdatabase.project");
+        if (modData.DataBaseProjectBytes != null)
+            LoadProjectBytes(DbContainer.Data, modData.DataBaseProjectBytes, "mod://basicdata/database.project");
+        if (modData.SysDatabaseProjectBytes != null)
+            LoadProjectBytes(DbContainer.Sys, modData.SysDatabaseProjectBytes, "mod://basicdata/sysdatabase.project");
+    }
+
     private static string ResolveCaseInsensitivePath(string dir, string fileName)
     {
         string exact = Path.Combine(dir, fileName);
@@ -216,8 +247,21 @@ public sealed class GameDatabase
         if (!File.Exists(path)) return;
         try
         {
+            LoadProjectBytes(container, File.ReadAllBytes(path), path);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[GameDatabase] ignored project {path}: {ex.Message}");
+        }
+    }
+
+    internal void LoadProjectBytes(DbContainer container, byte[] bytes, string label = "project")
+    {
+        if (bytes == null || bytes.Length == 0) return;
+        try
+        {
             int tableCount = TableCount(container);
-            var parsed = WolfProjectParser.Parse(File.ReadAllBytes(path), tableCount);
+            var parsed = WolfProjectParser.Parse(bytes, tableCount);
             if (parsed == null) return;
             _projects[container] = parsed;
             if (container != DbContainer.Sys && _tables.TryGetValue(container, out var tables))
@@ -252,7 +296,7 @@ public sealed class GameDatabase
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"[GameDatabase] ignored project {path}: {ex.Message}");
+            Console.Error.WriteLine($"[GameDatabase] ignored project {label}: {ex.Message}");
         }
     }
 

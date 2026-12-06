@@ -300,8 +300,8 @@ public sealed partial class EventVm
                                 StoreStr(inst, target, Host.FileExists(query) ? "1" : "0");
                                 break;
                             }
-                            int at = LastUnitStart(text);
-                            StoreStr(inst, target, text.Substring(at));
+                            string? loaded = Host.ReadTextFile(text);
+                            StoreStr(inst, target, loaded ?? "");
                         }
                         else
                         {

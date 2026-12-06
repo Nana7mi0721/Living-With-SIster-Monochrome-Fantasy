@@ -28,6 +28,11 @@ public sealed partial class EventVm
     public int UnhandledOpcodeCount { get; private set; }
     public int RejectedSpawnCount { get; private set; }
     public bool StrictMode { get; set; }
+    /// <summary>
+    /// When true (only opted-in for active script Mods), log and skip unimplemented
+    /// decorative opcodes instead of faulting the VM. Vanilla runs keep this false.
+    /// </summary>
+    public bool LenientUnknownOpcode { get; set; }
     /// <summary>Call depth ceiling; a deeper 210/300 call is dropped (exec.rs spawn_child).</summary>
     public const int MaxCallDepth = 64;
     /// <summary>Latest unimplemented-opcode error, also the save-blocking fault reason.</summary>
@@ -414,6 +419,12 @@ public sealed partial class EventVm
             }
 
             UnhandledOpcodeCount++;
+            if (LenientUnknownOpcode)
+            {
+                Host.Log($"[EventVm] lenient skip unknown opcode {slot.Opcode} at event {inst.EventId} pc {pc}");
+                inst.Pc++;
+                continue;
+            }
             FaultReason ??= $"unhandled opcode {slot.Opcode} at event {inst.EventId} pc {pc}";
             Host.Log($"unhandled opcode {slot.Opcode} at event {inst.EventId} pc {pc}");
             if (StrictMode)

@@ -2166,6 +2166,34 @@ func _test_ci_and_ux_fixes_regression(script, failures: Array[String]) -> void:
 		failures.append("dialogue advance during battle must remain single-tap (actions=%d)" % int(msg_actions[0]))
 	root.message.close()
 
+	# Battle execution / cutscene phase: action buttons hidden and Var350 != 0 must allow single-tap and rapid taps without blank-cancel.
+	for slot in root.BATTLE_TOUCH_ACTION_SLOTS:
+		root.stage.draw_picture(slot, 2, "", "", [0], 0, 0)
+	root.vm.SetVar(340, 1)
+	root.vm.SetVar(350, 1)
+	if root.is_battle_touch_hover_only(Vector2(512, 300)):
+		failures.append("battle execution phase with hidden action buttons must not block single taps")
+	if root._empirical_screen_supports_blank_cancel():
+		failures.append("battle execution phase must disable empirical blank double-tap cancel")
+	var exec_cancels := [0]
+	var exec_cancel_cb := func() -> void: exec_cancels[0] = int(exec_cancels[0]) + 1
+	root.router.cancel_pressed.connect(exec_cancel_cb)
+	root.router.consume_touch_ok()
+	root.router.clear_pointer_latches()
+	root.router.clear_frame_latches()
+	battle_tap.call(Vector2(512, 300))
+	if not root.router.click_latched() or (root.router.held_mask() & InputRouter.MASK_OK) == 0:
+		failures.append("first battle execution tap must latch click / MASK_OK")
+	root.router.consume_touch_ok()
+	root.router.clear_frame_latches()
+	battle_tap.call(Vector2(512, 300))
+	if not root.router.click_latched() or (root.router.held_mask() & InputRouter.MASK_OK) == 0:
+		failures.append("rapid second battle execution tap must latch click / MASK_OK")
+	root.router.cancel_pressed.disconnect(exec_cancel_cb)
+	if int(exec_cancels[0]) != 0:
+		failures.append("rapid battle execution taps must not fire cancel_pressed (got %d)" % int(exec_cancels[0]))
+	root.vm.SetVar(350, 0)
+
 	root.vm.SetVar(340, 0)
 	if root.is_battle_touch_hover_only(Vector2(200, 305)):
 		failures.append("non-battle state must never activate battle hover-only gate")

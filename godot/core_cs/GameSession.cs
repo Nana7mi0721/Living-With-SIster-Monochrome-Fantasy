@@ -128,6 +128,7 @@ public sealed class GameSession
     private string? _pendingGameLoad;
     private readonly Queue<string> _pendingSystemLoads = new();
     private bool _ev4HasBedroomRefresh;
+    private GameSpecificPatches.BedroomRefreshAnchors? _bedroomRefreshAnchors;
 
     private bool _hudInitialized;
     private int _lastHudMapId;
@@ -1279,23 +1280,26 @@ public sealed class GameSession
         return false;
     }
 
-    // CE328/CE245 exit branches call CE325 right before returning to SampleMapA ev4 pc340,
+    // CE328/CE245 exit branches call CE325 right before returning to SampleMapA ev4,
     // which unconditionally calls CE325 a second time after Wait(15) and flashes pic 120.
+    // Anchors are resolved dynamically per loaded map so shifted script Mods remain supported.
     private bool ShouldSkipRedundantBedroomRefresh(Instance caller, int targetEventId)
     {
-        if (LegacyOracleCompatMode || _map?.Id != GameSpecificPatches.BedroomMapId)
+        if (LegacyOracleCompatMode
+            || _map?.Id != GameSpecificPatches.BedroomMapId
+            || _bedroomRefreshAnchors is not { } anchors)
             return false;
         if (caller.Program.SelfBase != Program.CommonSelfBase
             && caller.EventId == GameSpecificPatches.BedroomEventId)
         {
             if (targetEventId == GameSpecificPatches.BedroomMenuExitEventId
-                && caller.Pc == GameSpecificPatches.BedroomMenuCallerPc)
+                && caller.Pc == anchors.MenuCallerPc)
             {
                 _ev4HasBedroomRefresh = false;
                 return false;
             }
             if (targetEventId == GameSpecificPatches.BedroomRefreshEventId
-                && caller.Pc == GameSpecificPatches.BedroomRefreshCallerPc
+                && caller.Pc == anchors.RefreshCallerPc
                 && _ev4HasBedroomRefresh)
             {
                 _ev4HasBedroomRefresh = false;
@@ -1312,7 +1316,9 @@ public sealed class GameSession
 
     private void OnVmInstanceFinished(Instance inst)
     {
-        if (LegacyOracleCompatMode || _map?.Id != GameSpecificPatches.BedroomMapId)
+        if (LegacyOracleCompatMode
+            || _map?.Id != GameSpecificPatches.BedroomMapId
+            || _bedroomRefreshAnchors is not { } anchors)
             return;
         if (inst.Program.SelfBase != Program.CommonSelfBase
             || inst.EventId != GameSpecificPatches.BedroomRefreshEventId)
@@ -1321,7 +1327,7 @@ public sealed class GameSession
         {
             if (other.EventId == GameSpecificPatches.BedroomEventId
                 && other.Program.SelfBase != Program.CommonSelfBase
-                && other.Pc == GameSpecificPatches.BedroomRefreshFinishedCallerPc
+                && other.Pc == anchors.RefreshFinishedCallerPc
                 && other.Wait.Kind == WaitStateKind.Child)
             {
                 _ev4HasBedroomRefresh = true;
@@ -1512,10 +1518,16 @@ public sealed class GameSession
         _map = ResolveMapDefinition(mapId);
         if (_map == null)
         {
+            _bedroomRefreshAnchors = null;
             _view.SetStatus($"map {mapId} missing from programs.json");
             Phase = "failed";
             return;
         }
+
+        _ev4HasBedroomRefresh = false;
+        _bedroomRefreshAnchors = GameSpecificPatches.TryFindBedroomRefreshAnchors(_map, out var anchors)
+            ? anchors
+            : null;
 
         _mapRuntime = new MapRuntime(_map);
         MapTileData? tileData = MapTileData.LoadAlongside(_dataPath);

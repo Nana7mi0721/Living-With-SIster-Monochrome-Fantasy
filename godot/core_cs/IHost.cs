@@ -238,6 +238,9 @@ public interface IHost
     /// <summary>WOLF opcode 122 &lt;&lt;GET_FILE_EXIST&gt;&gt; runtime existence check.</summary>
     bool FileExists(string path) => false;
 
+    /// <summary>WOLF opcode 122 (mode=0x0500, sourceKind=0) external text file read.</summary>
+    string? ReadTextFile(string path) => null;
+
     void Log(string message);
 }
 
@@ -273,6 +276,7 @@ public class NullHost : IHost
     public virtual int KeyCodeAuto(uint mask, uint autoKeys) => KeyCode(mask);
     public virtual void EventEntered(int eventId, bool isRoot) { }
     public virtual bool FileExists(string path) => false;
+    public virtual string? ReadTextFile(string path) => null;
     public virtual int KeyCode(uint mask) => 0;
     public virtual void Effect(int kind, int duration, int[] args) { }
     public virtual void Reserve(int target) { }

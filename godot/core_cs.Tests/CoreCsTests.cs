@@ -574,4 +574,534 @@ public sealed class CoreCsTests
             Directory.Delete(modsDir, recursive: true);
         }
     }
+
+    private sealed class ModVfsTestHost : NullHost
+    {
+        private readonly ModVfs _vfs;
+        public List<string> Logs { get; } = new();
+
+        public ModVfsTestHost(ModVfs vfs) => _vfs = vfs;
+
+        public override bool FileExists(string path) => _vfs.FileOrDirExists(path);
+        public override string? ReadTextFile(string path) => _vfs.ReadTextFile(path);
+        public override void Log(string message) => Logs.Add(message);
+    }
+
+    private static byte[] BuildSyntheticWolfArchiveV8(
+        (string Name, byte[] Data)[] files,
+        bool corruptParity = false)
+    {
+        // Build uncompressed-head, encrypted DXArchive v8 (cryptVersion=0x13A, Flags=0x013A0002: FlagNoHeadPress set, encrypted).
+        byte[] keyStr = WolfArchiveReader.KeyV314;
+        byte[] globalKey = WolfArchiveReader.KeyCreateV8(keyStr);
+
+        using var bodyMs = new MemoryStream();
+        var dataOffsets = new List<ulong>(files.Length);
+        var upperNames = new List<byte[]>(files.Length);
+
+        foreach (var (name, data) in files)
+        {
+            dataOffsets.Add((ulong)bodyMs.Position);
+            byte[] upper = Encoding.ASCII.GetBytes(name.ToUpperInvariant());
+            upperNames.Add(upper);
+
+            byte[] keySource = new byte[keyStr.Length + upper.Length];
+            Buffer.BlockCopy(keyStr, 0, keySource, 0, keyStr.Length);
+            Buffer.BlockCopy(upper, 0, keySource, keyStr.Length, upper.Length);
+            byte[] perFileKey = WolfArchiveReader.KeyCreateV8(keySource);
+
+            byte[] encryptedBody = (byte[])data.Clone();
+            WolfArchiveReader.KeyConvV8(encryptedBody, perFileKey, data.Length);
+            bodyMs.Write(encryptedBody, 0, encryptedBody.Length);
+        }
+
+        // Build Head region: NameTable + FileTable + DirTable.
+        using var nameMs = new MemoryStream();
+        nameMs.Write(new byte[4], 0, 4); // leading 4 zero bytes
+        var nameAddrs = new List<ulong>(files.Length);
+
+        // Root directory dummy name at offset 0 is skipped; file names start at +4.
+        Span<byte> hdr4 = stackalloc byte[4];
+        for (int i = 0; i < files.Length; i++)
+        {
+            nameAddrs.Add((ulong)nameMs.Position);
+            byte[] upper = upperNames[i];
+            byte[] orig = Encoding.UTF8.GetBytes(files[i].Name);
+            int alignedLen = ((Math.Max(upper.Length, orig.Length) + 1 + 3) / 4) * 4;
+            ushort pack = (ushort)(alignedLen / 4);
+            ushort parity = 0;
+            foreach (byte b in upper)
+                parity = unchecked((ushort)(parity + b));
+            if (corruptParity && i == 0)
+                parity ^= 0x00FF;
+
+            BinaryPrimitives.WriteUInt16LittleEndian(hdr4.Slice(0, 2), pack);
+            BinaryPrimitives.WriteUInt16LittleEndian(hdr4.Slice(2, 2), parity);
+            nameMs.Write(hdr4);
+
+            byte[] upperBlock = new byte[alignedLen];
+            Buffer.BlockCopy(upper, 0, upperBlock, 0, upper.Length);
+            nameMs.Write(upperBlock, 0, alignedLen);
+
+            byte[] origBlock = new byte[alignedLen];
+            Buffer.BlockCopy(orig, 0, origBlock, 0, orig.Length);
+            nameMs.Write(origBlock, 0, alignedLen);
+        }
+
+        ulong fileTableRel = (ulong)nameMs.Position;
+        using var headMs = new MemoryStream();
+        headMs.Write(nameMs.ToArray());
+
+        // Write root FILEHEAD (72 bytes) + one FILEHEAD per file (72 bytes each).
+        Span<byte> fh = stackalloc byte[72];
+        fh.Clear();
+        headMs.Write(fh); // index 0 = root directory self FILEHEAD
+
+        for (int i = 0; i < files.Length; i++)
+        {
+            fh.Clear();
+            BinaryPrimitives.WriteUInt64LittleEndian(fh.Slice(0, 8), nameAddrs[i]);
+            BinaryPrimitives.WriteUInt64LittleEndian(fh.Slice(8, 8), 0x20UL); // regular file
+            BinaryPrimitives.WriteUInt64LittleEndian(fh.Slice(40, 8), dataOffsets[i]);
+            BinaryPrimitives.WriteUInt64LittleEndian(fh.Slice(48, 8), (ulong)files[i].Data.Length);
+            BinaryPrimitives.WriteUInt64LittleEndian(fh.Slice(56, 8), WolfArchiveReader.NoCompress);
+            BinaryPrimitives.WriteUInt64LittleEndian(fh.Slice(64, 8), WolfArchiveReader.NoCompress);
+            headMs.Write(fh);
+        }
+
+        ulong dirTableRel = (ulong)headMs.Position;
+        Span<byte> dir = stackalloc byte[32];
+        dir.Clear();
+        BinaryPrimitives.WriteUInt64LittleEndian(dir.Slice(0, 8), 0UL);
+        BinaryPrimitives.WriteUInt64LittleEndian(dir.Slice(8, 8), ulong.MaxValue);
+        BinaryPrimitives.WriteUInt64LittleEndian(dir.Slice(16, 8), (ulong)files.Length);
+        BinaryPrimitives.WriteUInt64LittleEndian(dir.Slice(24, 8), 72UL);
+        headMs.Write(dir);
+
+        byte[] headPlain = headMs.ToArray();
+        byte[] headEncrypted = (byte[])headPlain.Clone();
+        WolfArchiveReader.KeyConvV8(headEncrypted, globalKey, 0);
+
+        byte[] bodyBytes = bodyMs.ToArray();
+        ulong nameTabStart = 64UL + (ulong)bodyBytes.Length;
+
+        byte[] darcHead = new byte[64];
+        BinaryPrimitives.WriteUInt16LittleEndian(darcHead.AsSpan(0, 2), WolfArchiveReader.MagicDx);
+        BinaryPrimitives.WriteUInt16LittleEndian(darcHead.AsSpan(2, 2), 8);
+        BinaryPrimitives.WriteUInt32LittleEndian(darcHead.AsSpan(4, 4), (uint)headPlain.Length);
+        BinaryPrimitives.WriteUInt64LittleEndian(darcHead.AsSpan(8, 8), 64UL);
+        BinaryPrimitives.WriteUInt64LittleEndian(darcHead.AsSpan(16, 8), nameTabStart);
+        BinaryPrimitives.WriteUInt64LittleEndian(darcHead.AsSpan(24, 8), fileTableRel);
+        BinaryPrimitives.WriteUInt64LittleEndian(darcHead.AsSpan(32, 8), dirTableRel);
+        BinaryPrimitives.WriteUInt32LittleEndian(darcHead.AsSpan(40, 4), 932u);
+        BinaryPrimitives.WriteUInt32LittleEndian(darcHead.AsSpan(44, 4), (0x013Au << 16) | WolfArchiveReader.FlagNoHeadPress);
+        darcHead[48] = 12;
+
+        using var outMs = new MemoryStream(64 + bodyBytes.Length + headEncrypted.Length);
+        outMs.Write(darcHead);
+        outMs.Write(bodyBytes);
+        outMs.Write(headEncrypted);
+        return outMs.ToArray();
+    }
+
+    private static void WriteTStr(BinaryWriter bw, string value)
+    {
+        byte[] utf8 = Encoding.UTF8.GetBytes(value);
+        bw.Write((uint)(utf8.Length + 1));
+        bw.Write(utf8);
+        bw.Write((byte)0);
+    }
+
+    private static byte[] BuildSyntheticGameDat(string title, string mainFont)
+    {
+        using var ms = new MemoryStream();
+        using var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+        bw.Write(new byte[] { 0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D });
+        bw.Write((byte)0x55);
+        byte[] u8 = new byte[20];
+        u8[17] = 5;
+        bw.Write((uint)u8.Length);
+        bw.Write(u8);
+        bw.Write((uint)4);
+        WriteTStr(bw, title);
+        WriteTStr(bw, "");
+        WriteTStr(bw, "");
+        WriteTStr(bw, mainFont);
+        bw.Write((uint)0); // recorded_size
+        bw.Write((uint)0); // unknown_size
+        bw.Write((uint)0); // u16_len
+        bw.Write((uint)1); // random_a
+        bw.Write((uint)2); // random_b
+        bw.Write((byte)0xC3); // footer
+        bw.Flush();
+        return ms.ToArray();
+    }
+
+    private static byte[] BuildSyntheticCommonEventDat(int ceId, string title, int setVarValue)
+    {
+        using var ms = new MemoryStream();
+        using var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+        bw.Write(new byte[] { 0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C });
+        bw.Write((byte)0x55);
+        bw.Write(new byte[] { (byte)'F', (byte)'C', 0x00 });
+        bw.Write((byte)0xC9);
+        bw.Write((uint)1); // count
+
+        bw.Write((byte)0x8E); // EVENT_START
+        bw.Write((uint)ceId);
+        bw.Write((byte)0x21); // run_condition=1, op=2
+        bw.Write((uint)2_000_005); // cond var
+        bw.Write((uint)1); // cond val
+        bw.Write((byte)0);
+        bw.Write((byte)0);
+        WriteTStr(bw, title);
+        bw.Write((uint)1); // 1 slot: op 121 SetVariable(2000010 = setVarValue)
+        bw.Write((byte)5); // param_count = 1 (op) + 4 params
+        bw.Write((uint)121);
+        bw.Write((uint)2_000_010);
+        bw.Write((uint)setVarValue);
+        bw.Write((uint)0);
+        bw.Write((uint)0);
+        bw.Write((byte)0); // branch_depth
+        bw.Write((byte)0); // string_count
+        bw.Write((byte)0); // tail none
+        bw.Write(new byte[] { 0x01, 0x00, 0x00, 0x00, 0x00 });
+        WriteTStr(bw, ""); // memo
+        bw.Write((byte)0x8F);
+        bw.Write((uint)0); // arg_names
+        bw.Write((uint)0); // arg_page_count
+        bw.Write((uint)0); // string_page_count
+        bw.Write((uint)0); // value_page_count
+        bw.Write(0); // default_values
+        bw.Write((byte)0x90);
+        bw.Write((uint)0); // color
+        for (int i = 0; i < 100; i++) WriteTStr(bw, "");
+        bw.Write((byte)0x91);
+        bw.Write(new byte[] { 0x01, 0x00, 0x00, 0x00, 0x00 });
+        bw.Write((byte)0x92);
+        WriteTStr(bw, ""); // return_name
+        bw.Write(Program.NoReturnValue);
+        bw.Write((byte)0x92);
+
+        bw.Write((byte)0x90); // FOOTER
+        bw.Flush();
+        return ms.ToArray();
+    }
+
+    [Fact]
+    public void WolfArchiveReader_V8KeyDerivation_LzOverlap_ParityAndModVfsMount()
+    {
+        // Regression guard: v3.14 key without NUL derives exact measured archive key 3F 05 F9 EE F7 1E CC.
+        byte[] derivedV314 = WolfArchiveReader.KeyCreateV8(WolfArchiveReader.KeyV314);
+        Assert.Equal(new byte[] { 0x3F, 0x05, 0xF9, 0xEE, 0xF7, 0x1E, 0xCC }, derivedV314);
+
+        // Self-overlapping LZ run-length (conbo = 32 > index = 2: repeat "AB" 16 times -> 34 bytes).
+        // Header: destSize=34, srcSize=9+5=14, keycode=0xFF.
+        // Stream: 'A', 'B', 0xFF (escape), code=(28<<3)|0 = 0xE0 (28+4=32, 1-byte dist), dist=1 (+1=2).
+        byte[] lzBlock = new byte[14];
+        BinaryPrimitives.WriteUInt32LittleEndian(lzBlock.AsSpan(0, 4), 34u);
+        BinaryPrimitives.WriteUInt32LittleEndian(lzBlock.AsSpan(4, 4), 14u);
+        lzBlock[8] = 0xFF;
+        lzBlock[9] = (byte)'A';
+        lzBlock[10] = (byte)'B';
+        lzBlock[11] = 0xFF;
+        lzBlock[12] = 0xE0;
+        lzBlock[13] = 1;
+        byte[] lzOut = WolfArchiveReader.LzDecode(lzBlock);
+        Assert.Equal("ABABABABABABABABABABABABABABABABAB", Encoding.ASCII.GetString(lzOut));
+
+        // Synthetic DXArchive v8 archive decrypts cleanly and rejects flipped parity.
+        byte[] gameDat = BuildSyntheticGameDat("Mod Title", "Maplestory Light");
+        byte[] ceDat = BuildSyntheticCommonEventDat(555, "ModCE555", 777);
+        byte[] validWolf = BuildSyntheticWolfArchiveV8(new[]
+        {
+            ("Game.dat", gameDat),
+            ("CommonEvent.dat", ceDat),
+        });
+
+        using (var reader = WolfArchiveReader.OpenBytes(validWolf))
+        {
+            Assert.Equal(8, reader.Version);
+            Assert.Equal(0x013A, reader.CryptVersion);
+            Assert.Equal(2, reader.Entries.Count);
+            Assert.True(reader.TryGetEntry("Game.dat", out WolfArchiveEntry? gdEntry));
+            Assert.Equal(gameDat, reader.ReadEntry(gdEntry!));
+            Assert.True(reader.TryGetEntry("CommonEvent.dat", out WolfArchiveEntry? ceEntry));
+            Assert.Equal(ceDat, reader.ReadEntry(ceEntry!));
+        }
+
+        byte[] badParityWolf = BuildSyntheticWolfArchiveV8(new[] { ("Game.dat", gameDat) }, corruptParity: true);
+        Assert.Throws<InvalidDataException>(() => WolfArchiveReader.OpenBytes(badParityWolf));
+
+        // Mount nested .wolf inside a .zip through ModVfs and verify WolfDataLoader parses it directly.
+        string modsDir = CreateTempTestDir("wolfzip");
+        try
+        {
+            string zipPath = Path.Combine(modsDir, "fffox_mini.zip");
+            WriteZip(
+                zipPath,
+                ("Data/BasicData.wolf", validWolf),
+                ("Data/Maplestory Light.ttf", Encoding.ASCII.GetBytes("FONT_DATA"))
+            );
+            var cfg = new ModConfigFileDto
+            {
+                Mods = new List<ModEntryDto>
+                {
+                    new() { Id = "fffox", Name = "FFFox", SourcePath = "fffox_mini.zip", Enabled = true, Order = 1 },
+                },
+            };
+
+            using var vfs = new ModVfs();
+            vfs.Mount(modsDir, cfg);
+            Assert.Empty(vfs.MountErrors);
+            Assert.True(vfs.HasFile("BasicData/Game.dat"));
+            Assert.True(vfs.HasFile("BasicData/CommonEvent.dat"));
+            Assert.True(vfs.HasDir("BasicData"));
+            Assert.True(vfs.HasActiveScriptOverrides);
+
+            ModRuntimeData runtimeData = WolfDataLoader.LoadFromModVfs(vfs, Path.Combine(modsDir, ".cache"));
+            Assert.Equal("Maplestory Light", runtimeData.MainFontName);
+            Assert.NotNull(runtimeData.CommonEvents);
+            Assert.True(runtimeData.CommonEvents!.TryGetValue(555, out Program? ce555));
+            Assert.Equal("ModCE555", ce555!.Title);
+
+            ModFontMatch? font = vfs.FindPrimaryFont(runtimeData.MainFontName);
+            Assert.NotNull(font);
+            Assert.Equal("maplestory light.ttf", font!.FileName);
+        }
+        finally
+        {
+            Directory.Delete(modsDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void EventVm_Op122ReadText_GetFileExist_Opcode402_AndLenientMode()
+    {
+        string modsDir = CreateTempTestDir("vmmod");
+        try
+        {
+            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+            Encoding cp932 = Encoding.GetEncoding(932);
+            byte[] rawUtf8 = Encoding.UTF8.GetBytes("你好\r\n世界");
+            byte[] utf8WithBom = new byte[3 + rawUtf8.Length];
+            utf8WithBom[0] = 0xEF;
+            utf8WithBom[1] = 0xBB;
+            utf8WithBom[2] = 0xBF;
+            Buffer.BlockCopy(rawUtf8, 0, utf8WithBom, 3, rawUtf8.Length);
+            byte[] sjisBytes = cp932.GetBytes("こんにちは\r\nテスト");
+
+            string modZip = Path.Combine(modsDir, "lang_mod.zip");
+            WriteZip(
+                modZip,
+                ("Data/Chinese/line01.txt", utf8WithBom),
+                ("Data/Japanese/line02.txt", sjisBytes),
+                ("Data/Hair/cg/style01.png", [0x89, 0x50, 0x4E, 0x47])
+            );
+            var cfg = new ModConfigFileDto
+            {
+                Mods = new List<ModEntryDto>
+                {
+                    new() { Id = "lang", Name = "Lang", SourcePath = "lang_mod.zip", Enabled = true, Order = 1 },
+                },
+            };
+
+            using var vfs = new ModVfs();
+            vfs.Mount(modsDir, cfg);
+            var host = new ModVfsTestHost(vfs);
+            var vm = new EventVm { Host = host, StrictMode = true };
+
+            // 1. op 122 mode=0x0500: UTF-8 BOM + CRLF->LF, CP932 fallback, multiline invalid path -> "", <<GET_FILE_EXIST>> dirs & files.
+            var textProg = Program.FromSlots(1, "TextAndExist", new List<Slot>
+            {
+                Slot.Command(122, new[] { 3_000_001, 0x0500, 0, 1 }, new[] { "Data/Chinese/line01.txt" }),
+                Slot.Command(122, new[] { 3_000_002, 0x0500, 0, 1 }, new[] { "Japanese/line02.txt" }),
+                Slot.Command(122, new[] { 3_000_003, 0x0500, 0, 1 }, new[] { "Invalid\nMultiline Text" }),
+                Slot.Command(122, new[] { 3_000_004, 0x0500, 0, 1 }, new[] { "<<GET_FILE_EXIST>>Data/Chinese" }),
+                Slot.Command(122, new[] { 3_000_005, 0x0500, 0, 1 }, new[] { "<<GET_FILE_EXIST>>./Data/Hair" }),
+                Slot.Command(122, new[] { 3_000_006, 0x0500, 0, 1 }, new[] { "<<GET_FILE_EXIST>>Hair/cg/style01.png" }),
+                Slot.Command(122, new[] { 3_000_007, 0x0500, 0, 1 }, new[] { "<<GET_FILE_EXIST>>Data/MissingDir" }),
+            });
+            vm.RegisterProgram(textProg);
+            var inst1 = vm.CreateInstance(1)!;
+            int budget = 1000;
+            vm.StepInstance(inst1, ref budget);
+
+            Assert.Equal("你好\n世界", vm.Vars.GetStr(1));
+            Assert.Equal("こんにちは\nテスト", vm.Vars.GetStr(2));
+            Assert.Equal("", vm.Vars.GetStr(3));
+            Assert.Equal("1", vm.Vars.GetStr(4));
+            Assert.Equal("1", vm.Vars.GetStr(5));
+            Assert.Equal("1", vm.Vars.GetStr(6));
+            Assert.Equal("0", vm.Vars.GetStr(7));
+
+            // 2. Opcode 402 (SpecialChoiceCase) inside a 102 Choices block must not throw under StrictMode=true.
+            var choice402Prog = Program.FromSlots(2, "Choice402", new List<Slot>
+            {
+                Slot.Command(102, new[] { 0x01 }, new[] { "OptA" }),          // pc 0
+                Slot.Command(401, new[] { 2 }),                                // pc 1: choice 0 (WOLF 102 uses index + 2)
+                Slot.Command(121, new[] { 2_000_001, 42, 0, 0 }),              // pc 2: v[1] = 42
+                Slot.Command(402, new[] { 101 }),                              // pc 3: SpecialChoiceCase -> jumps to end
+                Slot.Command(121, new[] { 2_000_001, 99, 0, 0 }),              // pc 4: skipped
+                Slot.Command(421, Array.Empty<int>()),                         // pc 5: CancelCase
+                Slot.Command(499, Array.Empty<int>()),                         // pc 6: BranchEnd
+                Slot.Command(121, new[] { 2_000_002, 7, 0, 0 }),               // pc 7: v[2] = 7
+            });
+            Assert.Equal(ControlKind.Case, choice402Prog.ControlMap[3].Kind);
+            vm.RegisterProgram(choice402Prog);
+            var inst2 = vm.CreateInstance(2)!;
+            budget = 1000;
+            vm.StepInstance(inst2, ref budget); // enters choice wait
+            vm.StepFrame();                     // NullHost.ChoiceMade() selects index 0 and runs to end
+            Assert.Equal(42, vm.Vars.Get(1));
+            Assert.Equal(7, vm.Vars.Get(2));
+            Assert.False(vm.Faulted);
+
+            // 3. LenientUnknownOpcode skips unknown decorative opcodes when opted-in, while vanilla StrictMode throws.
+            var unknownProg = Program.FromSlots(3, "UnknownOp", new List<Slot>
+            {
+                Slot.Command(987, Array.Empty<int>()),
+                Slot.Command(121, new[] { 2_000_003, 123, 0, 0 }),
+            });
+            vm.RegisterProgram(unknownProg);
+            vm.LenientUnknownOpcode = true;
+            var inst3 = vm.CreateInstance(3)!;
+            budget = 1000;
+            vm.StepInstance(inst3, ref budget);
+            Assert.Equal(123, vm.Vars.Get(3));
+            Assert.False(vm.Faulted);
+            Assert.Contains(host.Logs, l => l.Contains("lenient skip unknown opcode 987", StringComparison.Ordinal));
+
+            vm.LenientUnknownOpcode = false;
+            var inst4 = vm.CreateInstance(3)!;
+            budget = 1000;
+            Assert.Throws<InvalidOperationException>(() => vm.StepInstance(inst4, ref budget));
+        }
+        finally
+        {
+            Directory.Delete(modsDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Patch02_DynamicSignatureScan_MatchesVanillaShiftedAndRewrittenEv4()
+    {
+        static MapDefinition BuildMap1005(int? ce245Pc, int? ce325Pc)
+        {
+            int len = Math.Max((ce245Pc ?? 0), (ce325Pc ?? 0)) + 5;
+            var slots = new List<Slot>(len);
+            for (int i = 0; i < len; i++)
+                slots.Add(Slot.Command(99));
+            if (ce245Pc.HasValue)
+                slots[ce245Pc.Value] = Slot.Command(210, new[] { 500_245, 0 });
+            if (ce325Pc.HasValue)
+                slots[ce325Pc.Value] = Slot.Command(210, new[] { 500_325, 0 });
+
+            var prog = Program.FromSlots(GameSpecificPatches.BedroomEventId, "ev4", slots);
+            var map = new MapDefinition { Id = GameSpecificPatches.BedroomMapId };
+            var ev = new MapEventDef { Id = GameSpecificPatches.BedroomEventId };
+            ev.Pages.Add(new MapEventPage { Page = 0, Program = prog, RealInstructions = slots.Count });
+            map.Events.Add(ev);
+            return map;
+        }
+
+        // Vanilla PCs (335 -> 340, finished=336)
+        Assert.True(GameSpecificPatches.TryFindBedroomRefreshAnchors(BuildMap1005(335, 340), out var vanilla));
+        Assert.Equal(335, vanilla.MenuCallerPc);
+        Assert.Equal(340, vanilla.RefreshCallerPc);
+        Assert.Equal(336, vanilla.RefreshFinishedCallerPc);
+
+        // Shifted FFFox Mod PCs (390 -> 396, finished=391)
+        Assert.True(GameSpecificPatches.TryFindBedroomRefreshAnchors(BuildMap1005(390, 396), out var shifted));
+        Assert.Equal(390, shifted.MenuCallerPc);
+        Assert.Equal(396, shifted.RefreshCallerPc);
+        Assert.Equal(391, shifted.RefreshFinishedCallerPc);
+
+        // Completely rewritten ev4 (no CE245->CE325 pair) disables PATCH-02 silently.
+        Assert.False(GameSpecificPatches.TryFindBedroomRefreshAnchors(BuildMap1005(null, 50), out _));
+        Assert.False(GameSpecificPatches.TryFindBedroomRefreshAnchors(BuildMap1005(10, 100), out _));
+    }
+
+    [Fact]
+    public void ScriptProfileHash_AndIgnoreScripts_IsolateSavesAccurately()
+    {
+        string modsDir = CreateTempTestDir("profiles");
+        try
+        {
+            byte[] gameDatKo = BuildSyntheticGameDat("Mod KO", "Maplestory Light");
+            byte[] ceDatMain = BuildSyntheticCommonEventDat(550, "FFFoxMain", 1);
+            byte[] ceDatLang = BuildSyntheticCommonEventDat(550, "WrongLangCE", 999);
+            byte[] mainWolf = BuildSyntheticWolfArchiveV8(new[] { ("CommonEvent.dat", ceDatMain) });
+            byte[] langWolf = BuildSyntheticWolfArchiveV8(new[]
+            {
+                ("Game.dat", gameDatKo),
+                ("CommonEvent.dat", ceDatLang),
+            });
+
+            WriteZip(Path.Combine(modsDir, "daseson.zip"), ("Data/Picture/title01.png", [0x89, 0x50, 0x4E, 0x47]));
+            WriteZip(Path.Combine(modsDir, "fffox.zip"), ("Data/BasicData.wolf", mainWolf));
+            WriteZip(Path.Combine(modsDir, "lang_ko.zip"),
+                ("Data/BasicData.wolf", langWolf),
+                ("Data/Maplestory Light.ttf", Encoding.ASCII.GetBytes("KO_TTF")),
+                ("Data/Korean/hello.txt", Encoding.UTF8.GetBytes("안녕")));
+
+            string baseSave = Path.Combine(modsDir, "user", "save_01.json");
+
+            // 1. Pure-asset Mod only -> empty ScriptProfileHash -> vanilla default save path.
+            using (var vfsAssetOnly = new ModVfs())
+            {
+                vfsAssetOnly.Mount(modsDir, new ModConfigFileDto
+                {
+                    Mods = new List<ModEntryDto>
+                    {
+                        new() { Id = "daseson", Name = "Daseson", SourcePath = "daseson.zip", Enabled = true, Order = 1 },
+                    },
+                });
+                Assert.False(vfsAssetOnly.HasActiveScriptOverrides);
+                Assert.Equal("", vfsAssetOnly.ScriptProfileHash);
+                Assert.Equal(baseSave, SaveSlotStore.ResolveProfileSavePath(baseSave, vfsAssetOnly.ScriptProfileHash));
+            }
+
+            // 2. Script Mod (FFFox) -> non-empty ScriptProfileHash -> isolated saves/profiles/<hash>/save_01.json.
+            string fffoxHash;
+            using (var vfsScript = new ModVfs())
+            {
+                vfsScript.Mount(modsDir, new ModConfigFileDto
+                {
+                    Mods = new List<ModEntryDto>
+                    {
+                        new() { Id = "fffox", Name = "FFFox", SourcePath = "fffox.zip", Enabled = true, Order = 1 },
+                    },
+                });
+                Assert.True(vfsScript.HasActiveScriptOverrides);
+                fffoxHash = vfsScript.ScriptProfileHash;
+                Assert.Equal(16, fffoxHash.Length);
+                string isolated = SaveSlotStore.ResolveProfileSavePath(baseSave, fffoxHash);
+                Assert.Contains(Path.Combine("saves", "profiles", fffoxHash), isolated);
+            }
+
+            // 3. Adding Languageset on top with IgnoreScripts=true keeps FFFox's CommonEvent.dat and identical ScriptProfileHash,
+            //    while still exposing Languageset's Game.dat MainFont, .ttf, and Korean/ text files!
+            using (var vfsWithLang = new ModVfs())
+            {
+                vfsWithLang.Mount(modsDir, new ModConfigFileDto
+                {
+                    Mods = new List<ModEntryDto>
+                    {
+                        new() { Id = "lang_ko", Name = "KO", SourcePath = "lang_ko.zip", Enabled = true, Order = 2, IgnoreScripts = true },
+                        new() { Id = "fffox", Name = "FFFox", SourcePath = "fffox.zip", Enabled = true, Order = 1, IgnoreScripts = false },
+                    },
+                });
+                Assert.Equal(fffoxHash, vfsWithLang.ScriptProfileHash);
+                Assert.Equal("안녕", vfsWithLang.ReadTextFile("Data/Korean/hello.txt"));
+                ModRuntimeData data = WolfDataLoader.LoadFromModVfs(vfsWithLang);
+                Assert.Equal("Maplestory Light", data.MainFontName);
+                Assert.Equal("FFFoxMain", data.CommonEvents![550].Title);
+            }
+        }
+        finally
+        {
+            Directory.Delete(modsDir, recursive: true);
+        }
+    }
 }
