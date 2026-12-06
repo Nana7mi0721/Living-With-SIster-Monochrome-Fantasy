@@ -1768,6 +1768,39 @@ class MobileToolsTest(unittest.TestCase):
                 1,
             )
 
+            # Referenced compressible BMP base + existing WOLFDLT2 must stay byte-identical on --from-pak --lossless --delta.
+            bmp_im = Image.new("RGB", (256, 256), (32, 64, 96))
+            bmp_buf = BytesIO()
+            bmp_im.save(bmp_buf, format="BMP")
+            bmp_base_bytes = bmp_buf.getvalue()
+            patch_im = Image.new("RGBA", (8, 8), (200, 10, 10, 255))
+            patch_bytes = pack_media._encode_delta_webp(patch_im, method=6, exact=True)
+            var_delta_bytes = pack_media._pack_delta_blob(
+                1, "cg/base.bmp", bmp_base_bytes, 256, 256, 0, 0, 8, 8, patch_bytes
+            )
+            delta_src_pak = t / "bmp_delta_src.pak"
+            pack_media.write_pak([("cg/base.bmp", bmp_base_bytes), ("cg/var.bmp", var_delta_bytes)], delta_src_pak)
+
+            delta_repack_pak = t / "bmp_delta_out.pak"
+            self.assertEqual(
+                pack_media.main(
+                    ["--from-pak", str(delta_src_pak), "--out", str(delta_repack_pak), "--lossless", "--delta", "--jobs", "1"]
+                ),
+                0,
+            )
+            repacked_bmp_entries = dict(pack_media.read_pak_entries(delta_repack_pak))
+            self.assertEqual(repacked_bmp_entries["cg/base.bmp"], bmp_base_bytes)
+            self.assertEqual(repacked_bmp_entries["cg/var.bmp"], var_delta_bytes)
+
+            lossless_only_pak = t / "bmp_lossless_only.pak"
+            self.assertEqual(
+                pack_media.main(
+                    ["--from-pak", str(delta_src_pak), "--out", str(lossless_only_pak), "--lossless", "--jobs", "1"]
+                ),
+                0,
+            )
+            self.assertEqual(dict(pack_media.read_pak_entries(lossless_only_pak))["cg/base.bmp"], bmp_base_bytes)
+
     def test_release_tui_config_and_platform_plans(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -3155,6 +3188,55 @@ class MobileToolsTest(unittest.TestCase):
                 extracted_pak.write_bytes(zf.read("Payload/Lwsmf.app/work/all/media.pak"))
             entries = {name: data for name, data in pack_media.read_pak_entries(extracted_pak)}
             self.assertEqual(entries.get("SystemFile/ExtraOverlay.png"), overlay_bytes)
+
+    def test_ios_inject_data_delta_requires_lossless_and_passes_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            gd, wa = _make_fake_payload(t, include_font=True)
+            ipa_in = t / "engine.ipa"
+            ipa_out = t / "full.ipa"
+            _build_synthetic_ipa(ipa_in)
+
+            with self.assertRaises(SystemExit) as cm:
+                ios_inject_data.main(
+                    [
+                        str(ipa_in),
+                        "--game-data",
+                        str(gd),
+                        "--work-all",
+                        str(wa),
+                        "--out",
+                        str(ipa_out),
+                        "--force",
+                        "--delta",
+                    ]
+                )
+            self.assertEqual(cm.exception.code, 1)
+
+            seen_pack_args: list[list[str]] = []
+            orig_pack_main = pack_media.main
+
+            def capture_pack_main(argv: list[str] | None = None) -> int:
+                assert argv is not None
+                seen_pack_args.append(list(argv))
+                return orig_pack_main(argv)
+
+            with mock.patch.object(ios_inject_data.pack_media, "main", side_effect=capture_pack_main):
+                ios_inject_data.inject(
+                    ipa=ipa_in,
+                    game_data_dir=gd,
+                    work_all_dir=wa,
+                    output=ipa_out,
+                    media_pak_override=None,
+                    font=None,
+                    force=True,
+                    dry_run=False,
+                    use_lossless=True,
+                    use_delta=True,
+                )
+            self.assertEqual(len(seen_pack_args), 1)
+            self.assertIn("--lossless", seen_pack_args[0])
+            self.assertIn("--delta", seen_pack_args[0])
 
     def test_lib_release_common_and_packaging_hardening_guards(self) -> None:
         bash_bin = shutil.which("bash")

@@ -13,6 +13,7 @@ VERSION="0.1.0"
 APP_LABEL="妹相随"
 SLIM=false
 LOSSLESS=false
+DELTA=false
 BROTLI=false
 BUILD_MODE="debug"
 KEYSTORE_OPT=""
@@ -105,6 +106,7 @@ Usage: tools/package_android.sh [options]
 
   --version V       package version (default: 0.1.0)
   --lossless        repack media.pak with pixel-exact lossless WebP (standard release name)
+  --delta           enable WOLFDLT2 lossless delta compression (requires --lossless)
   --slim            repack media.pak with WebP slimming before APK staging
   --brotli          compress large game_data JSONs as .json.br
   --media-pak FILE  use a prebuilt (for example pruned) media.pak
@@ -139,6 +141,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --version)  need_arg "$@"; VERSION="$2"; shift 2 ;;
     --lossless) LOSSLESS=true; shift ;;
+    --delta)    DELTA=true; shift ;;
     --slim)     SLIM=true; shift ;;
     --brotli)   BROTLI=true; shift ;;
     --debug)    BUILD_MODE="debug"; shift ;;
@@ -166,6 +169,10 @@ done
 [ -n "$PYTHON_BIN" ] || { echo "ERROR: python not found" >&2; exit 2; }
 if [ "$SLIM" = true ] && [ "$LOSSLESS" = true ]; then
   echo "ERROR: --slim and --lossless are mutually exclusive" >&2
+  exit 2
+fi
+if [ "$DELTA" = true ] && [ "$LOSSLESS" != true ]; then
+  echo "ERROR: --delta requires --lossless" >&2
   exit 2
 fi
 if [ -n "$TEMPLATE_OPT" ] && [ "$OFFICIAL_TEMPLATE" = true ]; then
@@ -661,12 +668,17 @@ if [ "$LOSSLESS" = true ] || [ "$SLIM" = true ] || { [ -z "$MEDIA_PAK_OPT" ] && 
   fi
 fi
 if [ "$LOSSLESS" = true ]; then
-  echo "== building true-lossless media.pak for Android =="
+  echo "== building true-lossless media.pak for Android (delta=$DELTA) =="
   mkdir -p "$(dirname "$LOSSLESS_PAK")"
+  DELTA_ARGS=()
+  if [ "$DELTA" = true ]; then
+    DELTA_ARGS=(--delta)
+  fi
   "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/pack_media.py")" \
     --from-pak "$WA_WIN/media.pak" \
     --out "$(to_win_path "$LOSSLESS_PAK")" \
     --lossless \
+    "${DELTA_ARGS[@]}" \
     --extra-root "$(to_win_path "$MEDIA_OVERLAY")"
   PAK_ARG=(--media-pak "$(to_win_path "$LOSSLESS_PAK")")
 elif [ "$SLIM" = true ]; then

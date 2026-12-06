@@ -283,10 +283,13 @@ def inject(
     use_brotli: bool = False,
     allow_missing_font: bool = False,
     use_lossless: bool = False,
+    use_delta: bool = False,
     icon_path: Path | None = None,
 ) -> Path:
     if use_lossless and media_pak_override is not None:
         fail("--lossless and --media-pak are mutually exclusive")
+    if use_delta and not use_lossless:
+        fail("--delta requires --lossless")
     source = ipa.resolve()
     if not source.is_file() or not zipfile.is_zipfile(source):
         fail(f"input IPA is missing or not a valid ZIP archive: {ipa}")
@@ -315,6 +318,8 @@ def inject(
             pack_args = ["--from-pak", str(src_pak), "--out", str(repacked_pak)]
             if use_lossless:
                 pack_args.append("--lossless")
+                if use_delta:
+                    pack_args.append("--delta")
             if sysfile_dir.is_dir():
                 overlay_dir = lossless_tmp / "overlay"
                 shutil.copytree(sysfile_dir, overlay_dir / "SystemFile")
@@ -450,6 +455,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--work-all", type=Path, default=Path("work/all"))
     parser.add_argument("--media-pak", type=Path, default=None)
     parser.add_argument("--lossless", action="store_true", help="Repack media.pak with pixel-exact lossless WebP + SystemFile overlay")
+    parser.add_argument("--delta", action="store_true", help="Enable WOLFDLT2 lossless delta compression (requires --lossless)")
     parser.add_argument("--icon", type=Path, default=None, help="Replace IPA AppIcon PNGs + Info.plist using local icon_mobile.jpg")
     parser.add_argument("--font", type=Path, default=None)
     parser.add_argument("--allow-missing-font", action="store_true", help="Allow IPA injection without Lolita.ttf")
@@ -476,6 +482,7 @@ def main(argv: list[str] | None = None) -> int:
         use_brotli=args.brotli,
         allow_missing_font=args.allow_missing_font,
         use_lossless=args.lossless,
+        use_delta=args.delta,
         icon_path=args.icon,
     )
     return 0

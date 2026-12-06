@@ -88,6 +88,7 @@ def inspect_publish_dir(repo_root: Path, platform_name: str = "all") -> tuple[Pa
 class ReleaseConfig:
     version: str = "0.1.0"
     media_mode: str = "lossless"
+    media_delta: bool = False
     brotli: bool = True
     win_installer: bool = True
     include_hd: bool = False
@@ -111,6 +112,7 @@ class ReleaseConfig:
         return ReleaseConfig(
             version=ver,
             media_mode=mm,
+            media_delta=bool(self.media_delta),
             brotli=bool(self.brotli),
             win_installer=bool(self.win_installer),
             include_hd=bool(self.include_hd),
@@ -195,6 +197,8 @@ def validate_config(cfg: ReleaseConfig) -> list[str]:
         errors.append(
             f"无效版本号 {cfg.version!r}：仅允许数字与点分段（可选 -suffix，如 0.1.0 / 0.1.0-rc1），禁止路径字符"
         )
+    if cfg.media_delta and cfg.media_mode != "lossless":
+        errors.append("--delta 仅支持真无损模式（--media-mode lossless），不能与 copy 模式同时使用")
     if not cfg.use_custom_templates and (cfg.win_template or cfg.android_template):
         errors.append("--official-templates 不能与 --win-template 或 --android-template 同时使用")
     if cfg.media_pak and not Path(_normalize_native_path(cfg.media_pak)).is_file():
@@ -430,9 +434,10 @@ def shared_lossless_media_pak_path(repo_root: Path) -> Path:
     return repo_root / "work/out/release_shared/media-lossless.pak"
 
 
-def compute_lossless_media_fingerprint(repo_root: Path) -> str:
+def compute_lossless_media_fingerprint(repo_root: Path, use_delta: bool = False) -> str:
     """Compute content SHA-256 fingerprint across pack_media.py, work/all/media.pak, and work/all/SystemFile/*."""
     digest = hashlib.sha256()
+    digest.update(b"delta=1\0" if use_delta else b"delta=0\0")
     packer_script = repo_root / "tools/pack_media.py"
     if not packer_script.is_file():
         packer_script = TOOLS_DIR / "pack_media.py"
@@ -457,11 +462,11 @@ def compute_lossless_media_fingerprint(repo_root: Path) -> str:
     return digest.hexdigest()
 
 
-def ensure_shared_lossless_media_pak(repo_root: Path, ui: "UI") -> Path | None:
+def ensure_shared_lossless_media_pak(repo_root: Path, ui: "UI", use_delta: bool = False) -> Path | None:
     """Build or reuse cached lossless media.pak for multi-target runs."""
     shared_pak = shared_lossless_media_pak_path(repo_root)
     meta_path = shared_pak.with_name(shared_pak.name + ".meta.json")
-    fp = compute_lossless_media_fingerprint(repo_root)
+    fp = compute_lossless_media_fingerprint(repo_root, use_delta=use_delta)
 
     if shared_pak.is_file() and shared_pak.stat().st_size > 0 and meta_path.is_file():
         try:
@@ -493,6 +498,7 @@ def ensure_shared_lossless_media_pak(repo_root: Path, ui: "UI") -> Path | None:
             "--out",
             str(shared_pak),
             "--lossless",
+            *(["--delta"] if use_delta else []),
             "--extra-root",
             str(overlay),
         ]
@@ -518,7 +524,9 @@ def write_sha256sums(out_dir: Path, pattern: str = "*.ipa") -> Path | None:
     return dest
 
 
-def build_rebuild_media_command(repo_root: Path, media_mode: str = "lossless") -> list[str]:
+def build_rebuild_media_command(repo_root: Path, media_mode: str = "lossless", media_delta: bool = False) -> list[str]:
+    if media_delta and media_mode != "lossless":
+        raise ValueError("--delta requires media_mode='lossless'")
     cmd = [
         sys.executable,
         str(repo_root / "tools/pack_media.py"),
@@ -531,6 +539,8 @@ def build_rebuild_media_command(repo_root: Path, media_mode: str = "lossless") -
     ]
     if media_mode == "lossless":
         cmd.append("--lossless")
+        if media_delta:
+            cmd.append("--delta")
     return cmd
 
 
@@ -597,6 +607,8 @@ def build_platform_plan(
             args.extend(["--media-pak", to_bash_path(cfg.media_pak)])
         elif cfg.media_mode == "lossless":
             args.append("--lossless")
+            if cfg.media_delta:
+                args.append("--delta")
         if cfg.brotli:
             args.append("--brotli")
         if cfg.include_hd:
@@ -647,6 +659,8 @@ def build_platform_plan(
             args.extend(["--media-pak", to_bash_path(cfg.media_pak)])
         elif cfg.media_mode == "lossless":
             args.append("--lossless")
+            if cfg.media_delta:
+                args.append("--delta")
         if cfg.brotli:
             args.append("--brotli")
 
@@ -688,6 +702,8 @@ def build_platform_plan(
             args.extend(["--media-pak", str(cfg.media_pak)])
         elif cfg.media_mode == "lossless":
             args.append("--lossless")
+            if cfg.media_delta:
+                args.append("--delta")
         if env_info.get("ios_icon_path"):
             args.extend(["--icon", str(env_info["ios_icon_path"])])
         elif cfg.allow_placeholder_icons:
@@ -884,7 +900,11 @@ class UI:
         )
         self.console.print(status_table)
 
-        mode_label = "真无损 WebP 压缩（标准版，无损像素校验）" if cfg.media_mode == "lossless" else "原字节直通（不重编码）"
+        mode_label = (
+            ("真无损 WebP + WOLFDLT2 差分（标准版）" if cfg.media_delta else "真无损 WebP 压缩（标准版，无损像素校验）")
+            if cfg.media_mode == "lossless"
+            else "原字节直通（不重编码）"
+        )
         cfg_lines = (
             f"[bold]版本:[/bold] [green]{cfg.version}[/green]   "
             f"[bold]媒体模式:[/bold] [cyan]{mode_label}[/cyan]   "
@@ -1156,7 +1176,7 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
         ui.print(Rule("配置发包参数") if HAS_RICH else "\n--- 配置发包参数 ---")
         options = [
             f"[1] 版本号                  : {cfg.version}",
-            f"[2] 媒体压缩模式            : {'真无损 WebP（标准版）' if cfg.media_mode == 'lossless' else '原字节直通'}",
+            f"[2] 媒体压缩模式            : {('真无损 WebP + WOLFDLT2 差分' if cfg.media_delta else '真无损 WebP（标准版）') if cfg.media_mode == 'lossless' else '原字节直通'}",
             f"[3] game_data Brotli 压缩   : {'开启' if cfg.brotli else '关闭'}",
             f"[4] Windows Inno Setup 安装 : {'开启（ZIP + Setup）' if cfg.win_installer else '关闭（仅便携 ZIP）'}",
             f"[5] 优先使用定制 2D 模板    : {'开启' if cfg.use_custom_templates else '关闭（官方模板）'}",
@@ -1165,6 +1185,7 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
             f"[8] iOS 引擎壳 IPA 路径     : {cfg.ios_engine_ipa or '未设置'}",
             f"[9] 缺失 _publish 允许占位  : {'允许（仅测试）' if cfg.allow_placeholder_icons else '禁止（正式发包推荐）'}",
             f"[10] Android Gradle 完整构建轨: {android_track_label(cfg)}",
+            f"[11] 无损 WOLFDLT2 差分压缩 : {'开启 (--delta)' if cfg.media_delta else '关闭'}",
             "[0] 保存并返回主菜单",
         ]
         for line in options:
@@ -1183,6 +1204,8 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
                 ui.print("[red]无效版本号，仅允许数字点分段及可选 -suffix。[/red]" if HAS_RICH else "Invalid version format.")
         elif choice == "2":
             cfg.media_mode = "copy" if cfg.media_mode == "lossless" else "lossless"
+            if cfg.media_mode != "lossless":
+                cfg.media_delta = False
         elif choice == "3":
             cfg.brotli = not cfg.brotli
         elif choice == "4":
@@ -1209,6 +1232,10 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
             cfg.allow_placeholder_icons = not cfg.allow_placeholder_icons
         elif choice == "10":
             cfg.android_gradle_build = not cfg.android_gradle_build
+        elif choice == "11":
+            cfg.media_delta = not cfg.media_delta
+            if cfg.media_delta:
+                cfg.media_mode = "lossless"
         cfg = cfg.normalized()
         save_config(cfg)
 
@@ -1520,7 +1547,7 @@ def execute_targets(
             return 2
 
     if len(targets) >= 2 and run_cfg.media_mode == "lossless" and not run_cfg.media_pak:
-        shared_pak = ensure_shared_lossless_media_pak(repo_root, ui)
+        shared_pak = ensure_shared_lossless_media_pak(repo_root, ui, use_delta=run_cfg.media_delta)
         if shared_pak is None:
             return 1
         run_cfg.media_pak = str(shared_pak)
@@ -2116,7 +2143,7 @@ def interactive_loop(repo_root: Path) -> int:
             if not env_info["loose_media_ready"]:
                 ui.print("[red]错误: work/all/ 缺少解包素材目录，无法从零重建 media.pak。[/red]" if HAS_RICH else "ERROR: loose work/all missing.")
             elif prompt_yes_no("确认按 game_data 活体清单剪枝死资产并重建真无损 work/all/media.pak？", default=True):
-                cmd = build_rebuild_media_command(repo_root, cfg.media_mode)
+                cmd = build_rebuild_media_command(repo_root, cfg.media_mode, cfg.media_delta)
                 run_streaming_command(cmd, {}, repo_root, "重建剪枝真无损 media.pak", ui)
         elif choice == "7":
             run_deep_diagnostics(repo_root, ui)
@@ -2163,6 +2190,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--rebuild-media", action="store_true", help="按活体清单剪枝并重建真无损 work/all/media.pak")
     parser.add_argument("--version", default="", help="覆盖版本号（如 0.1.0）")
     parser.add_argument("--media-mode", choices=VALID_MEDIA_MODES, default="", help="媒体模式: lossless 或 copy")
+    parser.add_argument("--delta", action="store_true", help="无损模式下启用 WOLFDLT2 差分压缩（需 --media-mode lossless）")
     parser.add_argument("--media-pak", default="", help="指定预构建的 media.pak 路径")
     parser.add_argument("--android-mode", choices=VALID_ANDROID_MODES, default="", help="Android 签名模式: debug 或 release")
     gradle_group = parser.add_mutually_exclusive_group()
@@ -2210,6 +2238,8 @@ def main(argv: list[str] | None = None) -> int:
         cfg.version = args.version
     if args.media_mode:
         cfg.media_mode = args.media_mode
+    if args.delta:
+        cfg.media_delta = True
     if args.media_pak:
         cfg.media_pak = args.media_pak
     if args.android_mode:
@@ -2252,7 +2282,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     cfg_errors = validate_config(cfg)
     if cfg_errors:
-        if args.build or args.plan:
+        if args.build or args.plan or args.rebuild_media or args.delta:
             for err in cfg_errors:
                 print(f"ERROR: {err}", file=sys.stderr)
             return 2
@@ -2279,7 +2309,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.rebuild_media:
-        cmd = build_rebuild_media_command(REPO_ROOT, cfg.media_mode)
+        cmd = build_rebuild_media_command(REPO_ROOT, cfg.media_mode, cfg.media_delta)
         rc, _ = run_streaming_command(cmd, {}, REPO_ROOT, "重建剪枝真无损 media.pak", ui)
         return rc
 

@@ -50,6 +50,7 @@ WINDOWS_APP_NAME="妹相随～黑白世界的缤纷冒险～"
 DEMO=false
 SLIM=false
 LOSSLESS=false
+DELTA=false
 HD=false
 BROTLI=false
 INSTALLER=false
@@ -62,6 +63,7 @@ while [ "$#" -gt 0 ]; do
     --demo) DEMO=true; ALLOW_PLACEHOLDER=true; shift ;;
     --slim) SLIM=true; shift ;;
     --lossless) LOSSLESS=true; shift ;;
+    --delta) DELTA=true; shift ;;
     --hd) HD=true; shift ;;
     --brotli) BROTLI=true; shift ;;
     --installer) INSTALLER=true; shift ;;
@@ -92,7 +94,7 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     *)
-      echo "usage: tools/package_release.sh [--demo] [--slim|--lossless] [--media-pak FILE] [--hd] [--brotli] [--installer] [--allow-placeholder] [--version VER] [--template FILE|--official-template]" >&2
+      echo "usage: tools/package_release.sh [--demo] [--slim|--lossless [--delta]] [--media-pak FILE] [--hd] [--brotli] [--installer] [--allow-placeholder] [--version VER] [--template FILE|--official-template]" >&2
       exit 2
       ;;
   esac
@@ -100,6 +102,10 @@ done
 
 if [ "$SLIM" = true ] && [ "$LOSSLESS" = true ]; then
   echo "ERROR: --slim and --lossless are mutually exclusive" >&2
+  exit 2
+fi
+if [ "$DELTA" = true ] && [ "$LOSSLESS" != true ]; then
+  echo "ERROR: --delta requires --lossless" >&2
   exit 2
 fi
 if [ -n "$TEMPLATE_OPT" ] && [ "$OFFICIAL_TEMPLATE" = true ]; then
@@ -401,11 +407,16 @@ if [ -n "$MEDIA_PAK_OPT" ]; then
   echo "== copying prebuilt media.pak ($MEDIA_PAK_OPT) =="
   cp -a "$(to_posix_path "$MEDIA_PAK_OPT")" "$STAGE/work/all/media.pak"
 elif [ "$LOSSLESS" = true ]; then
-  echo "== building true-lossless media.pak =="
+  echo "== building true-lossless media.pak (delta=$DELTA) =="
+  DELTA_ARGS=()
+  if [ "$DELTA" = true ]; then
+    DELTA_ARGS=(--delta)
+  fi
   "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/pack_media.py")" \
     --from-pak "$(to_win_path "$ROOT/work/all/media.pak")" \
     --out "$(to_win_path "$STAGE/work/all/media.pak")" \
     --lossless \
+    "${DELTA_ARGS[@]}" \
     "${MEDIA_EXTRA_ARGS[@]}"
 elif [ "$SLIM" = true ]; then
   echo "== slimming media.pak =="

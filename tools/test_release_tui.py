@@ -681,6 +681,105 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                 child_env = run_godot_test._child_env(root)
                 self.assertEqual(Path(child_env["DOTNET_ROOT"]).resolve(), fake_dn_dir.resolve())
 
+    def test_delta_packaging_wiring_fingerprint_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tools").mkdir(parents=True)
+            (root / "work/all").mkdir(parents=True)
+            (root / "tools/pack_media.py").write_text("# stub\n", encoding="utf-8")
+            (root / "work/all/media.pak").write_bytes(b"PAK")
+            ipa = root / "engine.ipa"
+            ipa.write_bytes(b"ipa")
+
+            fp_no_delta = release_tui.compute_lossless_media_fingerprint(root, use_delta=False)
+            fp_delta = release_tui.compute_lossless_media_fingerprint(root, use_delta=True)
+            self.assertNotEqual(fp_no_delta, fp_delta)
+
+            rebuild_cmd = release_tui.build_rebuild_media_command(root, "lossless", media_delta=True)
+            self.assertIn("--lossless", rebuild_cmd)
+            self.assertIn("--delta", rebuild_cmd)
+            with self.assertRaises(ValueError):
+                release_tui.build_rebuild_media_command(root, "copy", media_delta=True)
+
+            fake_env = {
+                "bash": "bash",
+                "godot": "/fake/godot",
+                "templates_dir": root,
+                "dotnet_win": "/fake/dotnet8",
+                "dotnet_win_vers": ["8.0.1"],
+                "dotnet_android": "/fake/dotnet9",
+                "dotnet_android_vers": ["9.0.1"],
+                "java": "/fake/java",
+                "keytool": "/fake/keytool",
+                "android_sdk": "/fake/sdk",
+                "debug_keystore": True,
+                "iscc": None,
+                "chinese_isl": None,
+                "custom_templates": {"windows": None, "android": None, "ios": None},
+                "publish_dir": root / "_publish",
+                "publish_present": list(release_tui.PUBLISH_FILES),
+                "publish_missing": [],
+                "ios_icon_path": None,
+                "media_pak": {"exists": True, "bytes": 100, "entries": 1, "has_mapchip": False, "error": ""},
+                "game_data_ok": True,
+                "projects_ok": True,
+                "font_path": None,
+                "hd_ready": False,
+                "loose_media_ready": True,
+                "pillow_ok": True,
+                "ios_engine_ipas": [],
+                "github_repo": "owner/repo",
+                "github_branch": "master",
+                "github_token_sources": [],
+                "git": {"branch": "master", "commit": "abc123", "dirty": 0},
+            }
+
+            cfg_delta = release_tui.ReleaseConfig(media_mode="lossless", media_delta=True, ios_engine_ipa=str(ipa))
+            self.assertEqual(release_tui.validate_config(cfg_delta), [])
+            for plat in ("windows", "android", "ios"):
+                cmd_delta, _, _ = release_tui.build_platform_plan(plat, cfg_delta, fake_env, root)
+                self.assertIn("--lossless", cmd_delta)
+                self.assertIn("--delta", cmd_delta)
+
+            cfg_no_delta = release_tui.ReleaseConfig(media_mode="lossless", media_delta=False, ios_engine_ipa=str(ipa))
+            for plat in ("windows", "android", "ios"):
+                cmd_plain, _, _ = release_tui.build_platform_plan(plat, cfg_no_delta, fake_env, root)
+                self.assertIn("--lossless", cmd_plain)
+                self.assertNotIn("--delta", cmd_plain)
+
+            bad_cfg = release_tui.ReleaseConfig(media_mode="copy", media_delta=True)
+            self.assertTrue(any("--delta" in err for err in release_tui.validate_config(bad_cfg)))
+
+            with (
+                mock.patch.object(release_tui, "CONFIG_PATH", root / "missing_cfg.json"),
+                mock.patch.object(release_tui, "collect_environment", return_value=fake_env),
+            ):
+                self.assertEqual(
+                    release_tui.main(["--plan", "--build", "windows", "--media-mode", "copy", "--delta"]),
+                    2,
+                )
+                self.assertEqual(
+                    release_tui.main(["--rebuild-media", "--media-mode", "copy", "--delta"]),
+                    2,
+                )
+
+            bash_bin = toolchain_env.find_bash_bin()
+            if bash_bin:
+                import subprocess
+
+                repo_root = Path(__file__).resolve().parents[1]
+                for rel_sh in ("tools/package_release.sh", "tools/package_android.sh"):
+                    proc = subprocess.run(
+                        [bash_bin, rel_sh, "--delta"],
+                        cwd=str(repo_root),
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 2, msg=(rel_sh, proc.stdout, proc.stderr))
+                    self.assertIn("--delta requires --lossless", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

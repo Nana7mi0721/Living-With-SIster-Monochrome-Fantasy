@@ -1119,6 +1119,53 @@ def _solve_delta_bucket(
     return out
 
 
+def _collect_existing_delta_protection(
+    items: list[tuple[str, bytes]],
+) -> tuple[dict[int, bytes], set[int]]:
+    """Validate existing WOLFDLT2 chains and return (preserved_deltas, protected_base_indices)."""
+    by_low = {rel.replace("\\", "/").lstrip("/").lower(): (idx, rel, raw) for idx, (rel, raw) in enumerate(items)}
+    preserved_deltas: dict[int, bytes] = {}
+    protected_bases: set[int] = set()
+    for idx, (rel, raw) in enumerate(items):
+        if not raw.startswith(DELTA_MAGIC):
+            continue
+        parsed = parse_delta_header_full(raw)
+        if parsed is None:
+            raise ValueError(f"invalid existing WOLFDLT2 payload in {rel}")
+        cur_low = rel.replace("\\", "/").lstrip("/").lower()
+        visited = {cur_low}
+        cur_parsed = parsed
+        depth = 0
+        while True:
+            depth += 1
+            if depth > DELTA_MAX_DEPTH:
+                raise ValueError(f"existing WOLFDLT2 entry {rel} exceeds max depth {DELTA_MAX_DEPTH}")
+            base_path = cur_parsed[2]
+            base_crc32 = cur_parsed[9]
+            base_low = base_path.lower()
+            if base_low in visited:
+                raise ValueError(f"existing WOLFDLT2 entry {rel} has a cycle through {base_path}")
+            visited.add(base_low)
+            base_hit = by_low.get(base_low)
+            if base_hit is None:
+                raise ValueError(f"existing WOLFDLT2 entry {rel} references missing base {base_path}")
+            bidx, _brel, base_raw = base_hit
+            protected_bases.add(bidx)
+            actual_crc = zlib.crc32(base_raw) & 0xFFFFFFFF
+            if actual_crc != base_crc32:
+                raise ValueError(
+                    f"existing WOLFDLT2 entry {rel} base CRC mismatch: expected {base_crc32:08X}, got {actual_crc:08X}"
+                )
+            if not base_raw.startswith(DELTA_MAGIC):
+                break
+            next_parsed = parse_delta_header_full(base_raw)
+            if next_parsed is None:
+                raise ValueError(f"invalid chained WOLFDLT2 payload in {base_path}")
+            cur_parsed = next_parsed
+        preserved_deltas[idx] = raw
+    return preserved_deltas, protected_bases
+
+
 def _apply_delta_packing(
     items: list[tuple[str, bytes]],
     delta_mode: str,
@@ -1130,45 +1177,7 @@ def _apply_delta_packing(
     if _np is None:
         raise RuntimeError("NumPy is required for --delta mode (pip install numpy)")
 
-    by_low = {rel.replace("\\", "/").lstrip("/").lower(): (idx, rel, raw) for idx, (rel, raw) in enumerate(items)}
-    preserved_deltas: dict[int, bytes] = {}
-    protected_bases: set[int] = set()
-    for idx, (rel, raw) in enumerate(items):
-        if raw.startswith(DELTA_MAGIC):
-            parsed = parse_delta_header_full(raw)
-            if parsed is None:
-                raise ValueError(f"invalid existing WOLFDLT2 payload in {rel}")
-            cur_low = rel.replace("\\", "/").lstrip("/").lower()
-            visited = {cur_low}
-            cur_parsed = parsed
-            depth = 0
-            while True:
-                depth += 1
-                if depth > DELTA_MAX_DEPTH:
-                    raise ValueError(f"existing WOLFDLT2 entry {rel} exceeds max depth {DELTA_MAX_DEPTH}")
-                base_path = cur_parsed[2]
-                base_crc32 = cur_parsed[9]
-                base_low = base_path.lower()
-                if base_low in visited:
-                    raise ValueError(f"existing WOLFDLT2 entry {rel} has a cycle through {base_path}")
-                visited.add(base_low)
-                base_hit = by_low.get(base_low)
-                if base_hit is None:
-                    raise ValueError(f"existing WOLFDLT2 entry {rel} references missing base {base_path}")
-                bidx, _brel, base_raw = base_hit
-                protected_bases.add(bidx)
-                actual_crc = zlib.crc32(base_raw) & 0xFFFFFFFF
-                if actual_crc != base_crc32:
-                    raise ValueError(
-                        f"existing WOLFDLT2 entry {rel} base CRC mismatch: expected {base_crc32:08X}, got {actual_crc:08X}"
-                    )
-                if not base_raw.startswith(DELTA_MAGIC):
-                    break
-                next_parsed = parse_delta_header_full(base_raw)
-                if next_parsed is None:
-                    raise ValueError(f"invalid chained WOLFDLT2 payload in {base_path}")
-                cur_parsed = next_parsed
-            preserved_deltas[idx] = raw
+    preserved_deltas, protected_bases = _collect_existing_delta_protection(items)
 
     if jobs > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
@@ -1393,23 +1402,29 @@ def main(argv: list[str] | None = None) -> int:
     if args.slim or args.lossless:
         ffmpeg_bin = shutil.which("ffmpeg")
         repack_jpg_lossless = bool(args.lossless and args.delta and args.delta_mode == "exact")
+        _existing_deltas, protected_base_indices = _collect_existing_delta_protection(raw_items)
 
-        def _lossless_worker(item: tuple[str, bytes]) -> tuple[str, bytes, str]:
-            rel, raw = item
+        def _lossless_worker(indexed_item: tuple[int, tuple[str, bytes]]) -> tuple[str, bytes, str]:
+            idx, (rel, raw) = indexed_item
+            if idx in protected_base_indices:
+                return rel, raw, "kept"
             if repack_jpg_lossless and os.path.splitext(rel.lower())[1] in (".jpg", ".jpeg"):
                 return _lossless_jpg_entry(rel, raw, method=4)
             return _lossless_entry(rel, raw)
 
-        worker = (
-            (lambda item: _slim_entry(item[0], item[1], args.effects_quality, ffmpeg_bin))
-            if args.slim
-            else _lossless_worker
-        )
+        def _slim_worker(indexed_item: tuple[int, tuple[str, bytes]]) -> tuple[str, bytes, str]:
+            idx, (rel, raw) = indexed_item
+            if idx in protected_base_indices:
+                return rel, raw, "kept"
+            return _slim_entry(rel, raw, args.effects_quality, ffmpeg_bin)
+
+        worker = _slim_worker if args.slim else _lossless_worker
+        indexed_items = list(enumerate(raw_items))
         if args.jobs > 1:
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-                results = list(pool.map(worker, raw_items))
+                results = list(pool.map(worker, indexed_items))
         else:
-            results = [worker(item) for item in raw_items]
+            results = [worker(item) for item in indexed_items]
         final_items: list[tuple[str, bytes]] = []
         for rel, data, kind in results:
             final_items.append((rel, data))
