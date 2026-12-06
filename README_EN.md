@@ -8,7 +8,7 @@
   <a href="https://dotnet.microsoft.com/"><img src="https://img.shields.io/badge/Language-.NET%208.0%20C%23%20%7C%20GDScript-purple.svg" alt="Language"></a>
   <a href="https://godotengine.org/"><img src="https://img.shields.io/badge/Engine-Godot%204.7.2%20Mono-blue.svg" alt="Engine"></a>
   <a href="#"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Android%20%7C%20iOS-brightgreen.svg" alt="Platform"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.0-blueviolet.svg" alt="Version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.1-blueviolet.svg" alt="Version"></a>
   <a href="https://github.com/Nana7mi0721/Living-With-SIster-Monochrome-Fantasy/actions/workflows/ci.yml"><img src="https://github.com/Nana7mi0721/Living-With-SIster-Monochrome-Fantasy/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="DISCLAIMER.md"><img src="https://img.shields.io/badge/License-Proprietary%20%2F%20Non--Commercial-red.svg" alt="License"></a>
   <a href="AGENTS.md"><img src="https://img.shields.io/badge/Docs-Comprehensive-orange.svg" alt="Docs"></a>
@@ -53,8 +53,10 @@ Powered by **Godot 4.7.2 Mono** with a **.NET 8 C# deterministic Event VM** and 
   - Full bidirectional compatibility with original `.sav` binary files and variable databases.
   - Atomic persistence snapshot architecture (VM state, dialogue history, 3-track audio) with `.bak` fallback, significantly reducing corruption risk after unexpected power loss.
 - **🗜️ Ultra-compact Packaging & Fast Cold Start**
-  - Integrated lossless Brotli compression pipeline reducing bytecode/database footprint by **over 80%**.
+  - Integrated lossless Brotli compression and `WOLFDLT2` Modes 1–3 lossless delta media packing (**347.78 MiB** default `media.pak`), cutting bytecode/database footprint by **over 80%**.
   - Custom stripped 2D/GLES3 + Mono export templates to reduce package size and launch overhead.
+- **🧩 Cross-Platform Mod Support (Experimental)**
+  - Local and LAN `.zip` / `.wolf` mod mounting, automatic multi-language font fallback, runtime `.dat`/`.mps` script & map overrides with isolated save profiles, and Safe Boot recovery.
 - **🛡️ Public CI Gates & 38 Local Full Gates**
   - Public CI gates run on every push/PR: C# builds, static checks, toolchain unit tests, and commercial-data-free C# core unit tests.
   - The local full gate suite requires Godot and legitimately owned retail data and covers **38** headless and windowed end-to-end checks.
@@ -129,18 +131,18 @@ Living-With-Sister-Monochrome-Fantasy/
 ## 🎮 Player Quick Start & Asset Setup
 
 ### 1. Download Release
-Download the latest release (`0.1.0`) for your platform from the [Releases Page](https://github.com/Nana7mi0721/Living-With-Sister-Monochrome-Fantasy/releases):
+Download the latest release (`0.1.1`) for your platform from the [Releases Page](https://github.com/Nana7mi0721/Living-With-Sister-Monochrome-Fantasy/releases):
 
-- **Windows Portable / Installer**: Extract `LWSMF-0.1.0-windows-x64.zip` to an **ASCII-only path** and run `game\Lwsmf.exe`, or run `LWSMF-0.1.0-windows-x64-setup.exe`.
-- **Android APK**: Install `LWSMF-0.1.0-android-arm64.apk` on your Android 7.0+ (arm64-v8a) device.
-- **iOS IPA**: Sideload `LWSMF-0.1.0-ios-arm64-full.ipa` on iOS 15.0+ using your preferred signing/sideloading tool.
+- **Windows Portable / Installer**: Extract `LWSMF-0.1.1-windows-x64.zip` to an **ASCII-only path** and run `game\Lwsmf.exe`, or run `LWSMF-0.1.1-windows-x64-setup.exe`.
+- **Android APK**: Install `LWSMF-0.1.1-android-arm64.apk` on your Android 7.0+ (arm64-v8a) device.
+- **iOS IPA**: Sideload `LWSMF-0.1.1-ios-arm64-full.ipa` on iOS 15.0+ using your preferred signing/sideloading tool.
 
 See [`CHANGELOG.md`](CHANGELOG.md) and `godot/presentation_gd/SaveTransferArchive.gd`.
 
 ### 2. Prepare Game Assets
 > **Notice**: This **source repository** contains only engine source code, converters, tests, and technical documentation. **Neither the repository source tree nor Git packages contain any plaintext commercial media assets** (no original graphics, audio, fonts, or other assets). Official distributed **installers** are built from legitimately owned original game data at packaging time and carry converted runtime resources (`game_data/` and `media.pak`); these resources are not distributed through the Git source repository.
 
-- **Pre-built Release Packages (`0.1.0`)**: Official release packages bundle offline-converted `game_data/` and lossless `media.pak` and run out of the box **without Python**.
+- **Pre-built Release Packages (`0.1.1`)**: Official release packages bundle offline-converted `game_data/` and lossless delta `media.pak` and run out of the box **without Python**.
 - **Building from Source**: Ensure you have legitimately purchased and installed the original game via Steam (`SteamLibrary/steamapps/common/Living With SIster Monochrome Fantasy`), run `python -m converter all` to generate `game_data/`, and then launch the project.
 
 ---

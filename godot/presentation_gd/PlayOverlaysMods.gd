@@ -27,7 +27,7 @@ func _build_mod_manager() -> void:
 	var boxes := _modal_button_boxes()
 
 	var title := Label.new()
-	title.text = "Mod 管理"
+	title.text = "Mod 管理（试验性）"
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	title.add_theme_font_override("font", UiSkin.bold_font())
 	title.add_theme_font_size_override("font_size", 23)

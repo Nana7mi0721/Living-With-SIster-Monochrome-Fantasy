@@ -768,6 +768,18 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                     release_tui.main(["--plan", "--build", "windows"]),
                     0,
                 )
+                # Simulate Windows CI without rich + cp1252 stdout encoding.
+                cp1252_buf = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict")
+                with (
+                    mock.patch.object(release_tui, "HAS_RICH", False),
+                    mock.patch.object(sys, "stdout", cp1252_buf),
+                ):
+                    self.assertEqual(
+                        release_tui.main(["--plan", "--build", "windows"]),
+                        0,
+                    )
+                cp1252_buf.flush()
+                self.assertIn("PLAN windows:", cp1252_buf.buffer.getvalue().decode("cp1252"))
                 self.assertEqual(
                     release_tui.main(["--plan", "--build", "windows", "--no-delta"]),
                     0,

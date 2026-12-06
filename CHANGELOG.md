@@ -4,7 +4,14 @@
 
 ---
 
-## [Unreleased] - 2026-12-05
+## [0.1.1] - 2026-12-06
+
+### 媒体瘦身、移动端热修与试验性 Mod 支持
+- **347.78 MiB 真无损差分媒体包（`WOLFDLT2` Modes 1–3）**：`release_tui.py` / 打包流水线默认启用 `--lossless --delta`（Modes 1–3 稠密/稀疏掩码/ZigZag 残差 + 跨目录多级差分 + 音频原字节保留），全包体积由原 `--lossless` 基线 **493.99 MiB** 缩减至 **347.78 MiB**（净省 **146.21 MiB / -29.60%**）；同步清理历史有损 `--slim` 打包链路。
+- **移动端战斗点击热修复**：修复战斗中点选技能/防御进入动作演绎后 `is_battle_touch_hover_only()` 误拦截导致的触控卡死，并在 `Var 340 == 1` 且行动按钮隐藏时禁用空白区双击误触发 `MASK_CANCEL`；`GameRootTest.gd` 新增回归用例覆盖。
+- **三端原生 Mod 兼容（试验性功能）**：
+  - 全平台运行时 `ModVfs` 支持本地目录与 `.zip` / `.wolf`（DXArchive v6–v8）只读挂载、UTF-8/CP932/GBK/EUC-KR 智能文本解码、多语言字体自适应与崩溃安全启动回退，并提供局域网扫码导入/管理界面；
+  - 纯 C# 原生解析 `CommonEvent.dat`、`DataBase*.dat`、`SysDatabase.dat`、`TileSetData.dat`、`Game.dat` 与 `MapData/*.mps` 覆盖（含 `.cache/<script_hash>/` 增量缓存），支持 `op 122 mode=0x0500`、`op 402`、动态特征码定位 `PATCH-02`、`ignore_scripts` 语言包开关及按脚本指纹隔离的独立存档 Profile。
 
 ### 发版后整改（D-125 / D-126）
 - **ScriptedInput 与 VM 语义解耦（D-125）**：新增 `DeterministicRng` / `AutoBattleCommands` / `LegacyOracleCompatMode` 显式开关，玩家路径恢复真实 WOLF 语义；`tools/godot_check.sh` 增加 live-semantics M4 长路线门禁；游戏专用补丁集中至 `GameSpecificPatches.cs` 并登记 `docs/godot/DEVIATIONS.md`。

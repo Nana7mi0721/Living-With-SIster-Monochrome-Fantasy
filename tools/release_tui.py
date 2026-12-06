@@ -86,7 +86,7 @@ def inspect_publish_dir(repo_root: Path, platform_name: str = "all") -> tuple[Pa
 
 @dataclass
 class ReleaseConfig:
-    version: str = "0.1.0"
+    version: str = "0.1.1"
     media_mode: str = "lossless"
     media_delta: bool | None = None
     brotli: bool = True
@@ -111,7 +111,7 @@ class ReleaseConfig:
             self.media_delta = resolved_mode == "lossless"
 
     def normalized(self) -> "ReleaseConfig":
-        ver = self.version.strip() or "0.1.0"
+        ver = self.version.strip() or "0.1.1"
         mm = self.media_mode if self.media_mode in VALID_MEDIA_MODES else "lossless"
         am = self.android_mode if self.android_mode in VALID_ANDROID_MODES else "debug"
         return ReleaseConfig(
@@ -789,6 +789,19 @@ def validate_target_readiness(
     return blockers
 
 
+def _safe_print(*args: Any, **kwargs: Any) -> None:
+    stream = kwargs.get("file") or sys.stdout
+    try:
+        print(*args, **kwargs)
+    except UnicodeEncodeError:
+        enc = getattr(stream, "encoding", None) or "ascii"
+        safe_args = tuple(
+            str(arg).encode(enc, errors="replace").decode(enc, errors="replace")
+            for arg in args
+        )
+        print(*safe_args, **kwargs)
+
+
 class UI:
     def __init__(self) -> None:
         self.console = Console() if HAS_RICH else None
@@ -803,7 +816,7 @@ class UI:
         if self.console:
             self.console.print(*args, **kwargs)
         else:
-            print(*args)
+            _safe_print(*args, **kwargs)
 
     def render_dashboard(self, cfg: ReleaseConfig, env_info: dict[str, Any]) -> None:
         git_info = env_info["git"]
@@ -814,12 +827,12 @@ class UI:
         )
 
         if not self.console:
-            print("=" * 72)
-            print(
+            _safe_print("=" * 72)
+            _safe_print(
                 f"LWSMF Release Packager | {git_info['branch']}@{git_info['commit']} "
                 f"| ver={cfg.version} | android={android_track_label(cfg)}"
             )
-            print("=" * 72)
+            _safe_print("=" * 72)
             return
 
         self.console.print(Panel(title_str, style="bold cyan", box=box.ROUNDED))
@@ -1083,7 +1096,7 @@ def run_streaming_command(
                     break
                 sanitized = _sanitize_text(item, secrets)
                 captured.append(sanitized)
-                print(sanitized, flush=True)
+                _safe_print(sanitized, flush=True)
                 log_file.write(sanitized + "\n")
                 log_file.flush()
     except KeyboardInterrupt:
@@ -2314,10 +2327,10 @@ def main(argv: list[str] | None = None) -> int:
     if cfg_errors:
         if args.build or args.plan or args.rebuild_media or args.media_delta is not None:
             for err in cfg_errors:
-                print(f"ERROR: {err}", file=sys.stderr)
+                _safe_print(f"ERROR: {err}", file=sys.stderr)
             return 2
         for err in cfg_errors:
-            print(f"WARN: {err}", file=sys.stderr)
+            _safe_print(f"WARN: {err}", file=sys.stderr)
 
     if args.fetch_templates or args.trigger_templates:
         mode = "trigger" if args.trigger_templates else "fetch"
@@ -2368,17 +2381,17 @@ def main(argv: list[str] | None = None) -> int:
             plan_cfg = dataclasses.replace(cfg)
             if len(targets) >= 2 and plan_cfg.media_mode == "lossless" and not plan_cfg.media_pak:
                 plan_cfg.media_pak = str(shared_lossless_media_pak_path(REPO_ROOT))
-                print(f"PLAN SHARED_MEDIA: {plan_cfg.media_pak}")
+                _safe_print(f"PLAN SHARED_MEDIA: {plan_cfg.media_pak}")
             for t in targets:
                 cmd, _, warns = build_platform_plan(t, plan_cfg, env_info, REPO_ROOT)
                 blockers = validate_target_readiness(t, cfg, env_info)
-                print(f"PLAN {t}: {format_cmd(cmd)}")
+                _safe_print(f"PLAN {t}: {format_cmd(cmd)}")
                 if t == "android":
-                    print(f"  ANDROID_TRACK: {android_track_label(plan_cfg)}")
+                    _safe_print(f"  ANDROID_TRACK: {android_track_label(plan_cfg)}")
                 for w in warns:
-                    print(f"  WARN: {w}")
+                    _safe_print(f"  WARN: {w}")
                 for b in blockers:
-                    print(f"  BLOCKER: {b}")
+                    _safe_print(f"  BLOCKER: {b}")
             return 0
         rc = execute_targets(
             targets,

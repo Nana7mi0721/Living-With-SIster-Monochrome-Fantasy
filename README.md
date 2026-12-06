@@ -8,7 +8,7 @@
   <a href="https://dotnet.microsoft.com/"><img src="https://img.shields.io/badge/Language-.NET%208.0%20C%23%20%7C%20GDScript-purple.svg" alt="Language"></a>
   <a href="https://godotengine.org/"><img src="https://img.shields.io/badge/Engine-Godot%204.7.2%20Mono-blue.svg" alt="Engine"></a>
   <a href="#"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Android%20%7C%20iOS-brightgreen.svg" alt="Platform"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.0-blueviolet.svg" alt="Version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.1-blueviolet.svg" alt="Version"></a>
   <a href="https://github.com/Nana7mi0721/Living-With-SIster-Monochrome-Fantasy/actions/workflows/ci.yml"><img src="https://github.com/Nana7mi0721/Living-With-SIster-Monochrome-Fantasy/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="DISCLAIMER.md"><img src="https://img.shields.io/badge/License-Proprietary%20%2F%20Non--Commercial-red.svg" alt="License"></a>
   <a href="AGENTS.md"><img src="https://img.shields.io/badge/Docs-Comprehensive-orange.svg" alt="Docs"></a>
@@ -53,8 +53,10 @@
   - 完备兼容原版 `.sav` 二进制存档文件结构，支持老存档直接载入与跨平台互导。
   - 现代化原子写入快照机制（VM 状态 / 对话日志 / 三轨音频），配合 `.bak` 回退显著降低异常断电坏档风险。
 - **🗜️ 极致包体压缩与零开销分发**
-  - 引入无损 Brotli 高压缩数据流水线，字节码与数据库体积缩减 **80%+**。
+  - 引入无损 Brotli 高压缩数据流水线与 `WOLFDLT2` Modes 1–3 真无损差分媒体包（`media.pak` 默认降至 **347.78 MiB**），字节码与数据库体积缩减 **80%+**。
   - 配合定制裁剪的 2D / GLES3 + Mono 导出模板，缩减包体与启动开销。
+- **🧩 三端原生 Mod 兼容（试验性功能）**
+  - 支持本地与局域网导入 `.zip` / `.wolf` 资源包、多语言字体自适应、脚本/地图覆盖（独立 Profile 存档隔离）与异常崩溃安全启动回退。
 - **🛡️ 公开 CI 门禁与 38 道本地全量门禁**
   - 公开 CI 门禁在每次 Push/PR 自动执行 C# 编译、静态检查、工具链单测与无商业数据 C# 核心单测。
   - 本地全量门禁需 Godot 与合法原版数据，覆盖 **38 项**无头模式（Headless）与窗口全链路冒烟测试。
@@ -130,19 +132,19 @@ Living-With-Sister-Monochrome-Fantasy/
 
 ### 1. 获取发行包
 
-请前往 [Releases 页面](https://github.com/Nana7mi0721/Living-With-Sister-Monochrome-Fantasy/releases) 下载适合您平台的最新版本（当前版本：`0.1.0`）。
+请前往 [Releases 页面](https://github.com/Nana7mi0721/Living-With-Sister-Monochrome-Fantasy/releases) 下载适合您平台的最新版本（当前版本：`0.1.1`）。
 
-- **Windows 独立便携版 / 安装包**：解压 `LWSMF-0.1.0-windows-x64.zip` 至任意本地**纯英文路径**运行 `game\Lwsmf.exe`，或直接运行 `LWSMF-0.1.0-windows-x64-setup.exe`。
-- **Android 安装包**：下载 `LWSMF-0.1.0-android-arm64.apk` 安装至设备。
-- **iOS 包**：下载 `LWSMF-0.1.0-ios-arm64-full.ipa`，按无签名侧载流程安装。
+- **Windows 独立便携版 / 安装包**：解压 `LWSMF-0.1.1-windows-x64.zip` 至任意本地**纯英文路径**运行 `game\Lwsmf.exe`，或直接运行 `LWSMF-0.1.1-windows-x64-setup.exe`。
+- **Android 安装包**：下载 `LWSMF-0.1.1-android-arm64.apk` 安装至设备。
+- **iOS 包**：下载 `LWSMF-0.1.1-ios-arm64-full.ipa`，按无签名侧载流程安装。
 
 Windows 版产品名为“妹相随～黑白世界的缤纷冒险～”，Android/iOS 显示名为“妹相随”。发版说明与跨端存档传档见 [`CHANGELOG.md`](CHANGELOG.md) 与 `godot/presentation_gd/SaveTransferArchive.gd`。
 
 ### 2. 准备游戏数据
 
-> **重要说明**：本**源码仓库**仅包含引擎源码、转换器、测试与技术文档，**仓库源码与 Git 包体中均不包含任何明文商业媒体资源**（无原版图片、音频、字体等素材）。官方分发的**安装包体**在打包阶段从合法持有的原版数据生成，并携带转换后的运行资源（`game_data/` 与 `media.pak`），这些资源不通过 Git 源码仓库分发。
+> **重要说明**：本**源码仓库**仅包含引擎源码、转换器、测试与技术文档，**仓库源码与 Git 包体中均不包含任何明文商业媒体资源**（无原版图片、音频、字体等素材）。官方分发的**安装包体**在打包阶段从合法持有的原版数据生成，并携带转换后的运行资源（`game_data/` 与 `media.pak`），这些资源不通过 Git 源码仓库分发。详见 [版权与免责声明](#-版权与免责声明)。
 
-- **使用成品发行包（Windows / Android / iOS）**：官方 `0.1.0` 发行包已内含离线转换好的 `game_data/` 与真无损 `media.pak`，解压或安装后**直接可玩，无需安装 Python**（仅当数据损坏或需重新转换时才调用 `converter/`）。
+- **使用成品发行包（Windows / Android / iOS）**：官方 `0.1.1` 发行包已内含离线转换好的 `game_data/` 与真无损差分 `media.pak`，解压或安装后**直接可玩，无需安装 Python**（仅当数据损坏或需重新转换时才调用 `converter/`）。
 - **从源码仓库纯净构建运行**：请确保已合法购买并安装正版原作（如 Steam 安装目录 `Living With SIster Monochrome Fantasy`），运行 `python -m converter all` 提取并转换数据至 `game_data/` 后再启动工程。
 
 ---
