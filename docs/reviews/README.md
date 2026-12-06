@@ -8,6 +8,7 @@
 
 | 文档 | 审查日期 | 范围与主题 | 关键结论与状态 |
 | :--- | :---: | :--- | :--- |
+| [unity_114_reverse_refresh_2026_12_06.md](unity_114_reverse_refresh_2026_12_06.md) | 2026-12-06 | **Unity 重制版 1.1.4 逆向参照基线刷新与内容探测式 IL2CPP 流水线** | **已交付**：参照代码基线由早期测试版 IL2CPP 刷新为 1.1.4 正式版（`Assembly-CSharp` 1,007→1,273 方法，新增 `WolfSaveImport`/`WolfFilePicker`/`WolfCrashTrace` 等 5 类），流水线去除全部硬编码偏移并修正 v39 嵌套类名错配，旧版二进制回归 1,007/1,007 逐条一致（见 `D-130`） |
 | [lwsmf_p2_1_p2_3_delta_packaging_patch.md](lwsmf_p2_1_p2_3_delta_packaging_patch.md) | 2026-12-06 | **`P2-1` & `P2-3` `WOLFDLT2` 增量保护与三端 `--delta` 打包补丁** | **已落地（`D-129`）**：`pack_media.py` 在重编码前通过 `_collect_existing_delta_protection()` 保护已有 `WOLFDLT2` 引用基图防 `--from-pak` CRC 失配；三端打包脚本、`ios_inject_data.py` 与 `release_tui.py` 全链路接入 `--delta` 并按 `delta=0/1` 隔离共享缓存指纹 |
 | [lwsmf_post_release_remediation_2026_12_05.md](lwsmf_post_release_remediation_2026_12_05.md) | 2026-12-05 | **发版后整改清单（基线 `8facbf1c`）闭环报告** | **Wave 1–2 + P2-1 已闭环，P2-2 基本完成**：媒体/版权口径统一、LAN 403 熔断与 `X-Upload-Token`、vendor 与审查编号清理、`ScriptedInput` 语义解耦、7 份零售 `.sav` 基线、游戏专用补丁清单、C# 无商业数据单测、Rust workspace 归档至 `rust-oracle`、`LanSaveUploadServer` 与 `PlayOverlays` 模块化拆分；仅剩历史 review 归档 |
 | [playtime_seconds_and_save1_label_fix_2026_12_05.md](playtime_seconds_and_save1_label_fix_2026_12_05.md) | 2026-12-05 | **WOLF 游玩时长秒/帧换算与 CE94 `save1自动存档` 精确对齐** | **目标门禁通过**：`SaveData09..12` 原始秒值验证 60× 缩小时长根因；导入/导出按秒对称换算；`save1` 从 `(48,86)` 精确对齐 `(70,105)`，覆盖 `relative` 与 Move 分支；`SaveImportTest`、`PictureStateTest` 312/314 全绿；全量门禁两项失败已定位为本机 `SaveData01.sav` 被真实进度覆盖，远端 CI #92 为成功 |
