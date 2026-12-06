@@ -893,6 +893,113 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             self.assertNotIn("topsecret123", redacted)
             self.assertIn("***", redacted)
 
+    def test_execute_targets_full_suite_triggers_ios_ci_then_injects(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_file = root / "release_tui_config.json"
+            pub_dir = root / "work/all/_publish"
+            pub_dir.mkdir(parents=True)
+            (pub_dir / "icon_mobile.jpg").write_bytes(b"jpg")
+            (pub_dir / "icon_desktop.png").write_bytes(b"png")
+            shared_pak = root / "work/out/release_shared/media-lossless.pak"
+            shared_pak.parent.mkdir(parents=True)
+            shared_pak.write_bytes(b"pak")
+
+            fake_env = {
+                "git": {"branch": "master", "commit": "abc123", "dirty": 0},
+                "bash": "/bin/bash",
+                "godot": "/bin/godot",
+                "templates_dir": root / "tpls",
+                "dotnet_win": "/bin/dotnet",
+                "dotnet_win_vers": ["8.0.1"],
+                "dotnet_android": "/bin/dotnet",
+                "dotnet_android_vers": ["9.0.1"],
+                "java": "/bin/java",
+                "keytool": "/bin/keytool",
+                "android_sdk": root / "sdk",
+                "debug_keystore": True,
+                "iscc": None,
+                "chinese_isl": None,
+                "custom_templates": {"windows": None, "android": None, "ios": None},
+                "publish_dir": pub_dir,
+                "publish_present": ["icon_mobile.jpg", "icon_desktop.png"],
+                "publish_missing": [],
+                "ios_icon_path": pub_dir / "icon_mobile.jpg",
+                "media_pak": {"exists": True, "bytes": 100, "entries": 1, "has_mapchip": False, "error": ""},
+                "game_data_ok": True,
+                "projects_ok": True,
+                "font_path": None,
+                "hd_ready": False,
+                "loose_media_ready": True,
+                "pillow_ok": True,
+                "ios_engine_ipas": [],
+                "github_repo": "owner/repo",
+                "github_branch": "master",
+                "github_token_sources": ["git-credential"],
+                "rayburst": {"enabled": True, "configured": True, "reachable": True, "detail": "ext:29110 (v3)"},
+            }
+
+            fetched_ipa = root / "work/out/ios_ci/0.1.1/LWSMF-0.1.1-ios-arm64.ipa"
+            seen_steps: list[tuple[str, list[str]]] = []
+
+            def fake_acquire(_repo_root: Path, _cfg: release_tui.ReleaseConfig, _ui: release_tui.UI, **kwargs: object) -> Path:
+                seen_steps.append(("ios-ci", [str(kwargs.get("mode")), str(kwargs.get("ref"))]))
+                fetched_ipa.parent.mkdir(parents=True, exist_ok=True)
+                fetched_ipa.write_bytes(b"PK\x03\x04ci-ipa")
+                return fetched_ipa
+
+            def fake_run(cmd: list[str], _env: dict[str, str], _cwd: Path, label: str, _ui: release_tui.UI) -> tuple[int, float]:
+                seen_steps.append((label, list(cmd)))
+                if label.startswith("IOS"):
+                    out_ipa = root / "dist/ios/0.1.1/LWSMF-0.1.1-ios-arm64-full.ipa"
+                    out_ipa.parent.mkdir(parents=True, exist_ok=True)
+                    out_ipa.write_bytes(b"PK\x03\x04full-ipa")
+                return 0, 0.05
+
+            cfg = release_tui.ReleaseConfig(version="0.1.1", allow_placeholder_icons=True, ios_engine_ipa="")
+            ui = release_tui.UI()
+            with (
+                mock.patch.object(release_tui, "CONFIG_PATH", cfg_file),
+                mock.patch.object(release_tui, "collect_environment", return_value=fake_env),
+                mock.patch.object(release_tui, "ensure_shared_lossless_media_pak", return_value=shared_pak),
+                mock.patch.object(release_tui, "acquire_ios_ipa_via_ci", side_effect=fake_acquire),
+                mock.patch.object(release_tui, "run_streaming_command", side_effect=fake_run),
+                mock.patch.object(release_tui, "show_dist_artifacts"),
+                mock.patch.object(ui, "print"),
+            ):
+                rc = release_tui.execute_targets(
+                    ["windows", "android", "ios"],
+                    cfg,
+                    root,
+                    ui,
+                    auto_yes=True,
+                    trigger_ios_ci=True,
+                )
+
+            self.assertEqual(rc, 0)
+            self.assertEqual([label for label, _ in seen_steps], ["WINDOWS 发包", "ANDROID 发包", "ios-ci", "IOS 发包"])
+            self.assertEqual(seen_steps[2][1], ["trigger", "master"])
+            ios_cmd = seen_steps[3][1]
+            self.assertIn(str(fetched_ipa), ios_cmd)
+            self.assertIn(str(shared_pak), ios_cmd)
+            self.assertTrue((root / "dist/ios/0.1.1/SHA256SUMS.txt").is_file())
+            self.assertEqual(release_tui.load_config(cfg_file).ios_engine_ipa, str(fetched_ipa))
+
+            # Interactive menu choice "1" must invoke execute_targets with trigger_ios_ci=True.
+            with (
+                mock.patch.object(release_tui, "CONFIG_PATH", cfg_file),
+                mock.patch.object(release_tui, "collect_environment", return_value=fake_env),
+                mock.patch.object(release_tui.UI, "clear"),
+                mock.patch.object(release_tui.UI, "render_dashboard"),
+                mock.patch.object(release_tui.UI, "render_menu"),
+                mock.patch.object(release_tui.UI, "print"),
+                mock.patch.object(release_tui, "prompt_text", side_effect=["1", "0"]),
+                mock.patch("builtins.input", return_value=""),
+                mock.patch.object(release_tui, "execute_targets", return_value=0) as exec_mock,
+            ):
+                self.assertEqual(release_tui.interactive_loop(root), 0)
+            self.assertTrue(exec_mock.call_args.kwargs.get("trigger_ios_ci"))
+
 
 if __name__ == "__main__":
     unittest.main()
