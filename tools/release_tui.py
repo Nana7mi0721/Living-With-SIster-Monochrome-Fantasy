@@ -1927,7 +1927,7 @@ def run_windows_setup_smoke(setup_exe: Path, expected_pak: Path, repo_root: Path
 
         required = [
             smoke_dir / "game/Lwsmf.exe",
-            smoke_dir / "按键说明.txt",
+            smoke_dir / "game_data/manifest.json",
             smoke_dir / "work/all/media.pak",
         ]
         missing = [str(p.relative_to(smoke_dir)) for p in required if not p.is_file() or p.stat().st_size <= 0]

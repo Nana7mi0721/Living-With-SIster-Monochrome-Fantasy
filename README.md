@@ -123,12 +123,15 @@ Living-With-Sister-Monochrome-Fantasy/
 ├── AGENTS.md                # 自动化开发智能体（AI Agents）协作约定
 ├── CHANGELOG.md             # 遵循语义化版本控制的工程更新日志
 ├── CONTRIBUTING.md          # 开发者贡献与代码规范指南
-└── DISCLAIMER.md            # 知识产权免责声明与商业资产隔离原则
+├── DISCLAIMER.md            # 知识产权免责声明与商业资产隔离原则
+└── PLAYER_GUIDE.md          # 玩家操作说明（三端安装 / 键鼠触控 / 传档 / Mod）
 ```
 
 ---
 
 ## 🎮 玩家下载与运行指南
+
+> 📖 **完整三端安装、键鼠快捷键、移动端触控手势、跨端传档与 Mod（试验性）使用指南，请直接查阅：[玩家操作说明（PLAYER_GUIDE.md）](PLAYER_GUIDE.md)**
 
 ### 1. 获取发行包
 
@@ -186,6 +189,7 @@ bash tools/godot_check.sh
 | 专题领域 | 入口文档 | 核心内容 |
 | :--- | :--- | :--- |
 | **智能体协作** | [AGENTS.md](AGENTS.md) | 并行研发、文件作用域隔离与门禁规范 |
+| **玩家指南** | [PLAYER_GUIDE.md](PLAYER_GUIDE.md) | Windows / Android / iOS 安装、按键手势、存档互通与 Mod 指南 |
 
 ---
 

@@ -34,8 +34,6 @@ REQUIRED_FILES = [
     "converter/cli.py",
     "converter/convert.bat",
     "docs/BASELINE.json",
-    "README.txt",
-    "按键说明.txt",
 ]
 
 BROTLI_OR_PLAIN_GAME_DATA = [
@@ -234,12 +232,6 @@ def audit(
         stats["assets"] += 1
 
     local_patterns = _load_local_privacy_patterns(Path(__file__).resolve().parent.parent, errors)
-    readme = dist / "README.txt"
-    if readme.is_file():
-        _scan_text_privacy(readme, "README.txt", errors, local_patterns)
-    hotkeys = dist / "按键说明.txt"
-    if hotkeys.is_file():
-        _scan_text_privacy(hotkeys, "按键说明.txt", errors, local_patterns)
     conv_dir = dist / "converter"
     if conv_dir.is_dir():
         for p in conv_dir.rglob("*"):

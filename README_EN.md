@@ -123,12 +123,15 @@ Living-With-Sister-Monochrome-Fantasy/
 ├── AGENTS.md                # Collaboration guidelines for AI coding agents
 ├── CHANGELOG.md             # Semantic versioning changelog
 ├── CONTRIBUTING.md          # Developer contribution guide
-└── DISCLAIMER.md            # Copyright disclaimer and non-commercial research terms
+├── DISCLAIMER.md            # Copyright disclaimer and non-commercial research terms
+└── PLAYER_GUIDE.md          # Player manual (installation, controls, saves, mods)
 ```
 
 ---
 
 ## 🎮 Player Quick Start & Asset Setup
+
+> 📖 **For complete installation instructions, keyboard/mouse & mobile touch controls, save transfers, and experimental mod usage across Windows / Android / iOS, see the [Player Guide (`PLAYER_GUIDE.md`)](PLAYER_GUIDE.md).**
 
 ### 1. Download Release
 Download the latest release (`0.1.1`) for your platform from the [Releases Page](https://github.com/Nana7mi0721/Living-With-Sister-Monochrome-Fantasy/releases):
@@ -180,6 +183,7 @@ For exhaustive technical references, see the **[`AGENTS.md`](AGENTS.md)**:
 | Category | Document | Description |
 | :--- | :--- | :--- |
 | **Agent Standards** | [AGENTS.md](AGENTS.md) | AI workflow, write scope isolation, and delivery gates |
+| **Player Guide** | [PLAYER_GUIDE.md](PLAYER_GUIDE.md) | Cross-platform installation, hotkeys/gestures, save transfers, and mods |
 
 ---
 

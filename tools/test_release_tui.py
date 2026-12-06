@@ -386,7 +386,8 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             win_zip = dist / "LWSMF-0.1.0-windows-x64.zip"
             win_zip.parent.mkdir(parents=True)
             with zipfile.ZipFile(win_zip, "w") as zf:
-                zf.writestr("LWSMF-0.1.0-windows-x64/README.txt", "ok")
+                zf.writestr("LWSMF-0.1.0-windows-x64/game/Lwsmf.exe", "MZ")
+                zf.writestr("LWSMF-0.1.0-windows-x64/work/all/media.pak", "WOLFMPK1")
             sha_win = release_tui.sha256_file(win_zip)
             win_zip.with_name(win_zip.name + ".sha256").write_text(
                 f"{sha_win}  {win_zip.name}\n", encoding="utf-8"
