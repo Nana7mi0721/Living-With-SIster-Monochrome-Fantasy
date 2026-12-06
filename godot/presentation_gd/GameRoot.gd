@@ -1181,8 +1181,9 @@ func is_battle_touch_hover_only(point: Vector2) -> bool:
 		return false
 	if vm.GetVar(340) != 1:
 		return false
-	if not _battle_action_buttons_visible() \
-			and (vm.GetVar(350) != 0 or not stage.has_active_hit_polls()):
+	if vm.GetVar(350) != 0:
+		return false
+	if not _battle_action_buttons_visible() and not stage.has_active_hit_polls():
 		return false
 	return not stage.has_visible_hit_in_slots(BATTLE_TOUCH_ACTION_SLOTS, point)
 
@@ -1216,8 +1217,8 @@ func _is_event_battle_confirm_hold_eligible() -> bool:
 	if (message != null and message.is_open()) or (choice != null and choice.is_open):
 		return false
 	if vm.GetVar(340) == 1:
-		return not _battle_action_buttons_visible() \
-			and (vm.GetVar(350) != 0 or not stage.has_active_hit_polls())
+		return vm.GetVar(350) != 0 \
+			or (not _battle_action_buttons_visible() and not stage.has_active_hit_polls())
 	return not session.GetForegroundStackSignature().is_empty() and not stage.has_active_hit_polls()
 
 
@@ -2886,7 +2887,7 @@ func _empirical_screen_supports_blank_cancel() -> bool:
 		return false
 	if _save_load_ui_active():
 		return false
-	if vm != null and vm.GetVar(340) == 1 and not _battle_action_buttons_visible():
+	if vm != null and vm.GetVar(340) == 1 and (vm.GetVar(350) != 0 or not _battle_action_buttons_visible()):
 		return false
 	if session != null and (int(session.BasicAllDeny) & 2) != 0:
 		return false

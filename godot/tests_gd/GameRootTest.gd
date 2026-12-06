@@ -2192,7 +2192,28 @@ func _test_ci_and_ux_fixes_regression(script, failures: Array[String]) -> void:
 	root.router.cancel_pressed.disconnect(exec_cancel_cb)
 	if int(exec_cancels[0]) != 0:
 		failures.append("rapid battle execution taps must not fire cancel_pressed (got %d)" % int(exec_cancels[0]))
+
+	# Faded-out / lingering action slot 3090 (opacity=0, still drawn) with Var350 != 0 must still allow taps & hold fast-forward.
+	var prev_phase := str(root.phase)
+	root.phase = "playing"
+	root.stage.draw_picture(3090, 0, "", "", [0, 128, 64, 1, 255, 450, 150, 100, 0, 0, 0, 0, 0, 100, 100], 1, 3)
+	root.vm.SetVar(350, 2)
+	if not root._battle_action_buttons_visible():
+		failures.append("fixture expected drawn opacity-0 defense slot 3090 to keep _battle_action_buttons_visible() true")
+	if root.is_battle_touch_hover_only(Vector2(512, 300)):
+		failures.append("Var350 != 0 must bypass battle hover-only gate even when faded action buttons remain drawn")
+	if not root._is_event_battle_confirm_hold_eligible():
+		failures.append("Var350 != 0 must enable battle hold fast-forward even when faded action buttons remain drawn")
+	if root._empirical_screen_supports_blank_cancel():
+		failures.append("Var350 != 0 must disable blank double-tap cancel even when faded action buttons remain drawn")
+	root.router.consume_touch_ok()
+	root.router.clear_frame_latches()
+	battle_tap.call(Vector2(512, 300))
+	if not root.router.click_latched() or (root.router.held_mask() & InputRouter.MASK_OK) == 0:
+		failures.append("battle execution tap with lingering opacity-0 buttons must latch click / MASK_OK")
+	root.stage.draw_picture(3090, 2, "", "", [0], 0, 0)
 	root.vm.SetVar(350, 0)
+	root.phase = prev_phase
 
 	root.vm.SetVar(340, 0)
 	if root.is_battle_touch_hover_only(Vector2(200, 305)):
