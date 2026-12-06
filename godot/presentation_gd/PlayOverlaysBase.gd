@@ -23,6 +23,9 @@ signal import_batch_acknowledged(batch_id: String)
 signal save_page_return_title_requested
 signal save_page_transfer_requested
 signal drawer_action_requested(action: String)
+signal mod_manager_closed
+signal mods_reload_requested
+signal mod_imported(mod_name: String, has_scripts: bool)
 
 const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive.gd")
 const _QrCodeGenerator := preload("res://presentation_gd/QrCodeGenerator.gd")
@@ -212,6 +215,21 @@ var _debug_root: PanelContainer
 var _debug_label: Label
 var _debug_open := false
 
+var _mods_root: Control
+var _mods_list_box: VBoxContainer
+var _mods_scroll: ScrollContainer
+var _mods_summary_label: Label
+var _mods_status_label: Label
+var _mods_close_btn: Button
+var _mods_open := false
+var _mods_dir := ""
+var _mods_bridge: Object = null
+var _mods_dirty := false
+var _mods_safe_boot_triggered := false
+var _mods_picker_active := false
+var _safe_boot_root: Control
+var _safe_boot_open := false
+
 
 func _init() -> void:
 	name = "PlayOverlays"
@@ -386,6 +404,7 @@ func _modal_scroll_containers() -> Array[ScrollContainer]:
 		_transfer_export_slot_scroll,
 		_transfer_batch_scroll,
 		_transfer_list_scroll,
+		_mods_scroll,
 		_drawer_scroll,
 		_backlog_scroll,
 	]:
@@ -548,11 +567,11 @@ func confirm_title_confirm() -> bool:
 
 
 func is_modal_open() -> bool:
-	return _backlog_open or _title_confirm_open or _save_confirm_open or _quit_confirm_open or _transfer_open or _drawer_open
+	return _backlog_open or _title_confirm_open or _save_confirm_open or _quit_confirm_open or _transfer_open or _mods_open or _safe_boot_open or _drawer_open
 
 
 func is_blocking_modal_open() -> bool:
-	return _backlog_open or _title_confirm_open or _save_confirm_open or _quit_confirm_open or _transfer_open or fault_modal_visible()
+	return _backlog_open or _title_confirm_open or _save_confirm_open or _quit_confirm_open or _transfer_open or _mods_open or _safe_boot_open or fault_modal_visible()
 
 
 ## True when a native screen touch at logical [param pos] belongs to PlayOverlays UI
@@ -588,6 +607,8 @@ func _sync_touch_hint_labels() -> void:
 		_fault_close_button.disabled = _is_ios_platform()
 	if _transfer_close_btn != null:
 		_transfer_close_btn.text = "关闭" if _touch_ui_enabled else "关闭（Esc）"
+	if _mods_close_btn != null:
+		_mods_close_btn.text = "关闭" if _touch_ui_enabled else "关闭（Esc）"
 
 
 func apply_safe_area(insets: Dictionary) -> void:
@@ -1300,6 +1321,11 @@ func _build_drawer() -> void:
 	transfer_btn.text = "存档导入 / 导出"
 	transfer_btn.pressed.connect(func() -> void: _emit_drawer_action("save_transfer"))
 	col.add_child(transfer_btn)
+
+	var mods_btn := Button.new()
+	mods_btn.text = "Mod 管理"
+	mods_btn.pressed.connect(func() -> void: _emit_drawer_action("mod_manager"))
+	col.add_child(mods_btn)
 
 	_drawer_perf_btn = Button.new()
 	_drawer_perf_btn.text = "帧率档位: 60 fps"

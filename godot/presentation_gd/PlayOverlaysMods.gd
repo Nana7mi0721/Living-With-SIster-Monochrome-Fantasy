@@ -1,0 +1,463 @@
+class_name PlayOverlaysMods
+extends "res://presentation_gd/PlayOverlaysImportExport.gd"
+## Mod Manager modal, Safe Boot recovery notice, and smart Mod .zip import routing.
+
+const _AppPathsMods := preload("res://presentation_gd/AppPaths.gd")
+const _ModVfsBridgeScript := preload("res://presentation/ModVfsBridge.cs")
+
+
+func _ensure_mods_bridge() -> Object:
+	if _mods_bridge == null and _ModVfsBridgeScript != null:
+		_mods_bridge = _ModVfsBridgeScript.new()
+	return _mods_bridge
+
+
+func _effective_mods_dir() -> String:
+	if not _mods_dir.is_empty():
+		return _mods_dir
+	return _AppPathsMods.mods_dir()
+
+
+func _build_mod_manager() -> void:
+	if _mods_root != null:
+		return
+	var shell := _create_modal_shell("ModManagerModal", 133, 0.72, Vector2(400.0, 258.0), true, [24, 18, 24, 18], 10)
+	_mods_root = shell["root"]
+	var col: VBoxContainer = shell["column"]
+	var boxes := _modal_button_boxes()
+
+	var title := Label.new()
+	title.text = "Mod 管理"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_font_override("font", UiSkin.bold_font())
+	title.add_theme_font_size_override("font_size", 23)
+	title.add_theme_color_override("font_color", Color(0.96, 0.97, 0.99, 1.0))
+	col.add_child(title)
+
+	_mods_summary_label = Label.new()
+	_mods_summary_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_mods_summary_label.add_theme_font_override("font", UiSkin.font())
+	_mods_summary_label.add_theme_font_size_override("font_size", 14)
+	_mods_summary_label.add_theme_color_override("font_color", Color(0.80, 0.84, 0.90, 1.0))
+	col.add_child(_mods_summary_label)
+
+	var list_card := PanelContainer.new()
+	var card_style := _make_modal_style(Color(0.075, 0.082, 0.106, 0.92), Color(0.32, 0.35, 0.42, 0.75))
+	card_style.set_content_margin_all(8)
+	list_card.add_theme_stylebox_override("panel", card_style)
+	list_card.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	list_card.custom_minimum_size = Vector2(0, 210)
+	col.add_child(list_card)
+
+	_mods_scroll = ScrollContainer.new()
+	_mods_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_mods_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
+	_mods_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_mods_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	list_card.add_child(_mods_scroll)
+
+	_mods_list_box = VBoxContainer.new()
+	_mods_list_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_mods_list_box.add_theme_constant_override("separation", 6)
+	_mods_scroll.add_child(_mods_list_box)
+
+	var actions := HBoxContainer.new()
+	actions.alignment = BoxContainer.ALIGNMENT_CENTER
+	actions.add_theme_constant_override("separation", 10)
+	col.add_child(actions)
+
+	var import_btn := Button.new()
+	import_btn.text = "导入 Mod (.zip)"
+	_style_modal_button(import_btn, boxes, Vector2(160, 42), 15)
+	import_btn.pressed.connect(_on_mod_import_pressed)
+	actions.add_child(import_btn)
+
+	var lan_btn := Button.new()
+	lan_btn.text = "局域网扫码导入"
+	_style_modal_button(lan_btn, boxes, Vector2(160, 42), 15)
+	lan_btn.pressed.connect(_on_mod_lan_import_pressed)
+	actions.add_child(lan_btn)
+
+	var reload_btn := Button.new()
+	reload_btn.text = "重载生效"
+	_style_modal_button(reload_btn, boxes, Vector2(124, 42), 15)
+	reload_btn.pressed.connect(_on_mod_reload_pressed)
+	actions.add_child(reload_btn)
+
+	_mods_close_btn = Button.new()
+	_mods_close_btn.text = "关闭" if _touch_ui_enabled else "关闭（Esc）"
+	_style_modal_button(_mods_close_btn, boxes, Vector2(132, 42), 15)
+	_mods_close_btn.pressed.connect(close_mod_manager)
+	actions.add_child(_mods_close_btn)
+
+	_mods_status_label = Label.new()
+	_mods_status_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_mods_status_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_mods_status_label.custom_minimum_size = Vector2(0, 34)
+	_mods_status_label.add_theme_font_override("font", UiSkin.font())
+	_mods_status_label.add_theme_font_size_override("font_size", 14)
+	_mods_status_label.add_theme_color_override("font_color", Color(0.84, 0.86, 0.90, 1.0))
+	col.add_child(_mods_status_label)
+
+
+func mod_manager_open() -> bool:
+	return _mods_open
+
+
+func open_mod_manager(mods_dir: String = "", bridge: Object = null, safe_boot_triggered: bool = false) -> void:
+	_build_mod_manager()
+	_mods_dir = mods_dir if not mods_dir.is_empty() else _AppPathsMods.mods_dir()
+	if bridge != null:
+		_mods_bridge = bridge
+	_mods_safe_boot_triggered = safe_boot_triggered
+	_mods_dirty = false
+	_refresh_mod_list()
+	if _mods_status_label != null:
+		if _mods_safe_boot_triggered:
+			_mods_status_label.text = "提示：上次启动触发了安全回退（已跳过全部 Mod）。请禁用或删除异常 Mod 后点击「重载生效」。"
+		else:
+			_mods_status_label.text = "列表越靠上优先级越高。纯图音/字体 Mod 沿用原版存档，变更后请点击「重载生效」或重启游戏。"
+	if _mods_root != null:
+		_mods_root.visible = true
+	_mods_open = true
+	if _mods_close_btn != null and is_inside_tree():
+		_mods_close_btn.grab_focus()
+
+
+func close_mod_manager() -> void:
+	if not _mods_open:
+		return
+	_mods_open = false
+	_mods_picker_active = false
+	_reset_touch_scroll()
+	if _mods_root != null:
+		_mods_root.visible = false
+	mod_manager_closed.emit()
+
+
+func _refresh_mod_list() -> void:
+	if _mods_list_box == null:
+		return
+	for child in _mods_list_box.get_children():
+		child.queue_free()
+
+	var bridge := _ensure_mods_bridge()
+	var mods_dir := _effective_mods_dir()
+	var items: Array = []
+	if bridge != null and bridge.has_method("GetModList"):
+		var raw: Variant = bridge.call("GetModList", mods_dir)
+		if raw is Array:
+			items = raw
+
+	var enabled_count := 0
+	for item in items:
+		if item is Dictionary and bool(item.get("enabled", false)):
+			enabled_count += 1
+
+	if _mods_summary_label != null:
+		var suffix := "（安全模式：本次已暂停挂载）" if _mods_safe_boot_triggered else ""
+		_mods_summary_label.text = "目录：%s  |  已发现 %d 个 Mod（已启用 %d 个）%s" % [
+			mods_dir, items.size(), enabled_count, suffix
+		]
+
+	if items.is_empty():
+		var empty_lbl := Label.new()
+		empty_lbl.text = "尚未发现任何 Mod。桌面端可直接将文件夹或 .zip 放入上方目录，或点击下方「导入 Mod (.zip)」/「局域网扫码导入」。"
+		empty_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		empty_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		empty_lbl.add_theme_font_override("font", UiSkin.font())
+		empty_lbl.add_theme_font_size_override("font_size", 15)
+		empty_lbl.add_theme_color_override("font_color", Color(0.68, 0.72, 0.78, 1.0))
+		_mods_list_box.add_child(empty_lbl)
+		return
+
+	var boxes := _modal_button_boxes()
+	for idx in range(items.size()):
+		if not (items[idx] is Dictionary):
+			continue
+		var entry: Dictionary = items[idx]
+		var mod_id := str(entry.get("id", ""))
+		var mod_name := str(entry.get("name", mod_id))
+		var kind_tag := "ZIP" if str(entry.get("kind", "dir")) == "zip" else "目录"
+		var is_enabled := bool(entry.get("enabled", false))
+		var has_scripts := bool(entry.get("has_scripts", false))
+		var err_text := str(entry.get("error", ""))
+
+		var row_panel := PanelContainer.new()
+		var row_bg := Color(0.12, 0.14, 0.19, 0.92) if is_enabled else Color(0.09, 0.10, 0.13, 0.75)
+		var row_border := Color(0.36, 0.46, 0.62, 0.85) if is_enabled else Color(0.24, 0.27, 0.33, 0.70)
+		var row_style := _make_modal_style(row_bg, row_border)
+		row_style.set_content_margin_all(6)
+		row_panel.add_theme_stylebox_override("panel", row_style)
+		_mods_list_box.add_child(row_panel)
+
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 6)
+		row_panel.add_child(row)
+
+		var state_tag := "[启用]" if is_enabled else "[禁用]"
+		var script_tag := " [含脚本-仅资产生效]" if has_scripts else ""
+		var err_tag := (" [异常: %s]" % err_text) if not err_text.is_empty() else ""
+		var lbl := Label.new()
+		lbl.text = "%d. %s %s (%s)%s%s" % [idx + 1, state_tag, mod_name, kind_tag, script_tag, err_tag]
+		lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		lbl.add_theme_font_override("font", UiSkin.font())
+		lbl.add_theme_font_size_override("font_size", 14)
+		lbl.add_theme_color_override("font_color", Color(0.94, 0.96, 1.0, 1.0) if is_enabled else Color(0.65, 0.68, 0.74, 1.0))
+		row.add_child(lbl)
+
+		var toggle_btn := Button.new()
+		toggle_btn.text = "禁用" if is_enabled else "启用"
+		_style_modal_button(toggle_btn, boxes, Vector2(64, 34), 14)
+		toggle_btn.pressed.connect(func() -> void: _on_mod_toggle_enabled(mod_id, not is_enabled))
+		row.add_child(toggle_btn)
+
+		var up_btn := Button.new()
+		up_btn.text = "上移"
+		up_btn.disabled = (idx == 0)
+		_style_modal_button(up_btn, boxes, Vector2(60, 34), 14)
+		up_btn.pressed.connect(func() -> void: _on_mod_move(mod_id, -1))
+		row.add_child(up_btn)
+
+		var down_btn := Button.new()
+		down_btn.text = "下移"
+		down_btn.disabled = (idx == items.size() - 1)
+		_style_modal_button(down_btn, boxes, Vector2(60, 34), 14)
+		down_btn.pressed.connect(func() -> void: _on_mod_move(mod_id, 1))
+		row.add_child(down_btn)
+
+		var del_btn := Button.new()
+		del_btn.text = "删除"
+		_style_modal_button(del_btn, boxes, Vector2(60, 34), 14)
+		del_btn.pressed.connect(func() -> void: _on_mod_delete(mod_id, mod_name))
+		row.add_child(del_btn)
+
+
+func _on_mod_toggle_enabled(mod_id: String, next_enabled: bool) -> void:
+	var bridge := _ensure_mods_bridge()
+	if bridge == null or not bridge.has_method("SetModEnabled"):
+		return
+	if bool(bridge.call("SetModEnabled", _effective_mods_dir(), mod_id, next_enabled)):
+		_mods_dirty = true
+		_refresh_mod_list()
+		if _mods_status_label != null:
+			_mods_status_label.text = "已更新启用状态，点击「重载生效」或重启游戏后生效。"
+	elif _mods_status_label != null:
+		_mods_status_label.text = "更新状态失败：%s" % str(bridge.get("LastError"))
+
+
+func _on_mod_move(mod_id: String, delta: int) -> void:
+	var bridge := _ensure_mods_bridge()
+	if bridge == null or not bridge.has_method("MoveModOrder"):
+		return
+	if bool(bridge.call("MoveModOrder", _effective_mods_dir(), mod_id, delta)):
+		_mods_dirty = true
+		_refresh_mod_list()
+		if _mods_status_label != null:
+			_mods_status_label.text = "已调整优先级顺序，点击「重载生效」或重启游戏后生效。"
+
+
+func _on_mod_delete(mod_id: String, mod_name: String) -> void:
+	var bridge := _ensure_mods_bridge()
+	if bridge == null or not bridge.has_method("DeleteMod"):
+		return
+	if bool(bridge.call("DeleteMod", _effective_mods_dir(), mod_id)):
+		_mods_dirty = true
+		_refresh_mod_list()
+		if _mods_status_label != null:
+			_mods_status_label.text = "已删除 Mod「%s」，点击「重载生效」或重启游戏后生效。" % mod_name
+		show_toast("已删除 Mod")
+	elif _mods_status_label != null:
+		_mods_status_label.text = "删除失败：%s" % str(bridge.get("LastError"))
+
+
+func _on_mod_reload_pressed() -> void:
+	close_mod_manager()
+	mods_reload_requested.emit()
+
+
+func _on_mod_lan_import_pressed() -> void:
+	close_mod_manager()
+	open_save_transfer(_transfer_save_dir, _transfer_session)
+	if _lan_server == null and _LanSaveUploadServer != null:
+		_lan_server = _LanSaveUploadServer.new()
+	if _lan_server != null and _lan_server.has_method("SetAllowLargeModUploads"):
+		_lan_server.call("SetAllowLargeModUploads", true)
+	open_lan_qr_transfer()
+	if _transfer_status != null:
+		_transfer_status.text = "扫码上传 Mod 压缩包（.zip，上限 512 MiB）将自动识别并安装到 Mod 目录（不解压）。"
+
+
+func _on_mod_import_pressed() -> void:
+	_mods_picker_active = true
+	if _is_ios_platform():
+		if _reject_if_ios_picker_busy():
+			return
+		var ios_picker := _ensure_ios_picker()
+		if ios_picker != null and bool(ios_picker.call("PickImportFile")):
+			_ios_picker_mode = "import_mod"
+			if _mods_status_label != null:
+				_mods_status_label.text = "请在“文件”应用中选择要导入的 Mod (.zip)..."
+			return
+		if _mods_status_label != null:
+			_mods_status_label.text = "无法打开系统“文件”应用（%s），请尝试「局域网扫码导入」。" % _read_ios_picker_error(ios_picker, _ios_picker_last_error)
+		return
+	if _is_android_platform():
+		var android_importer := _get_android_importer()
+		if android_importer != null and _android_plugin_can_call(android_importer, "launch_smart_file_picker"):
+			if bool(android_importer.call("launch_smart_file_picker")):
+				if _mods_status_label != null:
+					_mods_status_label.text = "请在文件管理器中选择 Mod (.zip) 文件..."
+				return
+		if _mods_status_label != null:
+			_mods_status_label.text = "未检测到可用文件选择器，请使用「局域网扫码导入」。"
+		return
+	_open_file_dialog("import_mod_zip", PackedStringArray(["*.zip ; Mod 压缩包 (*.zip)"]))
+
+
+func _on_mod_zip_file_selected(path: String) -> void:
+	_mods_picker_active = false
+	if path.is_empty():
+		return
+	var resolved_path := path
+	var is_temp := _is_ios_import_temp_path(path)
+	if path.begins_with("content://") or path.begins_with("res://") or path.begins_with("user://"):
+		var cache_dir := ProjectSettings.globalize_path("user://cache/transfer")
+		resolved_path = stage_uri_to_temp_file(path, cache_dir)
+		if resolved_path.is_empty():
+			if _mods_status_label != null:
+				_mods_status_label.text = "读取所选 Mod 文件失败或超过大小限制。"
+			return
+		is_temp = true
+
+	var orig_leaf := path.get_file().uri_decode().get_file()
+	var bridge := _ensure_mods_bridge()
+	if bridge == null or not bridge.has_method("ImportModZip"):
+		if is_temp:
+			_cleanup_temp_import_file(resolved_path)
+		return
+
+	var res_var: Variant = bridge.call("ImportModZip", _effective_mods_dir(), resolved_path, orig_leaf)
+	if is_temp:
+		_cleanup_temp_import_file(resolved_path)
+	var res: Dictionary = res_var if res_var is Dictionary else {}
+	if bool(res.get("ok", false)):
+		var mod_name := str(res.get("name", orig_leaf))
+		var has_scripts := bool(res.get("has_scripts", false))
+		_mods_dirty = true
+		_refresh_mod_list()
+		if _mods_status_label != null:
+			if has_scripts:
+				_mods_status_label.text = "已导入 Mod「%s」（含脚本/数据包，当前仅生效图音与字体），点击「重载生效」或重启生效。" % mod_name
+			else:
+				_mods_status_label.text = "已导入纯资产 Mod「%s」（原版存档直接互通），点击「重载生效」或重启生效。" % mod_name
+		show_toast("已导入 Mod：%s" % mod_name)
+		mod_imported.emit(mod_name, has_scripts)
+	else:
+		if _mods_status_label != null:
+			_mods_status_label.text = "导入失败：%s" % str(res.get("error", "无效的 Mod 压缩包"))
+
+
+## Inspects a .zip file; if it matches a Mod archive (and has no save files), atomically installs
+## it into mods_dir without extraction. Returns {handled, ok, name, has_scripts, error}.
+func _try_import_as_mod_zip(zip_path: String, orig_leaf: String) -> Dictionary:
+	if zip_path.is_empty() or not FileAccess.file_exists(zip_path):
+		return {"handled": false}
+	var bridge := _ensure_mods_bridge()
+	if bridge == null or not bridge.has_method("InspectZipForMod") or not bridge.has_method("ImportModZip"):
+		return {"handled": false}
+	var inspect_var: Variant = bridge.call("InspectZipForMod", zip_path)
+	if not (inspect_var is Dictionary):
+		return {"handled": false}
+	var inspect: Dictionary = inspect_var
+	if not bool(inspect.get("ok", false)) or not bool(inspect.get("is_mod_zip", false)):
+		return {"handled": false}
+
+	var res_var: Variant = bridge.call("ImportModZip", _effective_mods_dir(), zip_path, orig_leaf)
+	var res: Dictionary = res_var if res_var is Dictionary else {}
+	if not bool(res.get("ok", false)):
+		return {"handled": true, "ok": false, "error": str(res.get("error", "Mod 导入失败"))}
+	var mod_name := str(res.get("name", orig_leaf))
+	var has_scripts := bool(res.get("has_scripts", false))
+	mod_imported.emit(mod_name, has_scripts)
+	return {
+		"handled": true,
+		"ok": true,
+		"name": mod_name,
+		"has_scripts": has_scripts,
+		"error": "",
+	}
+
+
+# ---- Safe Boot Recovery Notice -------------------------------------------
+
+func _build_safe_boot_notice() -> void:
+	if _safe_boot_root != null:
+		return
+	var shell := _create_modal_shell("SafeBootNotice", 136, 0.74, Vector2(300.0, 130.0), true, [24, 20, 24, 20], 14)
+	_safe_boot_root = shell["root"]
+	var col: VBoxContainer = shell["column"]
+	var boxes := _modal_button_boxes()
+
+	var title := Label.new()
+	title.text = "Mod 安全回退提示"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_font_override("font", UiSkin.bold_font())
+	title.add_theme_font_size_override("font_size", 22)
+	title.add_theme_color_override("font_color", Color(1.0, 0.88, 0.56, 1.0))
+	col.add_child(title)
+
+	var body := Label.new()
+	body.text = "上次启用 Mod 启动异常，已临时禁用全部 Mod 并回退原版。你可以先以原版继续游戏，或立即打开「Mod 管理」禁用/删除异常 Mod。"
+	body.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	body.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	body.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	body.add_theme_font_override("font", UiSkin.font())
+	body.add_theme_font_size_override("font_size", 16)
+	body.add_theme_color_override("font_color", Color(0.88, 0.90, 0.95, 1.0))
+	col.add_child(body)
+
+	var buttons := HBoxContainer.new()
+	buttons.alignment = BoxContainer.ALIGNMENT_CENTER
+	buttons.add_theme_constant_override("separation", 16)
+	col.add_child(buttons)
+
+	var open_btn := Button.new()
+	open_btn.text = "打开 Mod 管理"
+	_style_modal_button(open_btn, boxes, Vector2(168, 44), 16)
+	open_btn.pressed.connect(func() -> void:
+		close_safe_boot_notice()
+		open_mod_manager(_effective_mods_dir(), _mods_bridge, true)
+	)
+	buttons.add_child(open_btn)
+
+	var ok_btn := Button.new()
+	ok_btn.text = "以原版继续"
+	_style_modal_button(ok_btn, boxes, Vector2(148, 44), 16)
+	ok_btn.pressed.connect(close_safe_boot_notice)
+	buttons.add_child(ok_btn)
+
+
+func safe_boot_notice_open() -> bool:
+	return _safe_boot_open
+
+
+func show_safe_boot_notice(mods_dir: String = "", bridge: Object = null) -> void:
+	_build_safe_boot_notice()
+	if not mods_dir.is_empty():
+		_mods_dir = mods_dir
+	if bridge != null:
+		_mods_bridge = bridge
+	_mods_safe_boot_triggered = true
+	if _safe_boot_root != null:
+		_safe_boot_root.visible = true
+	_safe_boot_open = true
+
+
+func close_safe_boot_notice() -> void:
+	if not _safe_boot_open:
+		return
+	_safe_boot_open = false
+	if _safe_boot_root != null:
+		_safe_boot_root.visible = false

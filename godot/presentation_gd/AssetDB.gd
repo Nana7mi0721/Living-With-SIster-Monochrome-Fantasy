@@ -4,6 +4,8 @@ extends RefCounted
 const AppPaths := preload("res://presentation_gd/AppPaths.gd")
 const MediaPakReader := preload("res://presentation/MediaPakReader.cs")
 const MEDIA_PREFIX := "media://"
+const MOD_PREFIX := "mod://"
+const MOD_LARGE_TEX_THRESHOLD_BYTES := 10 * 1024 * 1024
 ## WOLF asset database for the GDScript presentation layer.
 ##
 ## Resolves WOLF logical paths ("Picture/face01.png") against the unpacked tree or media
@@ -190,6 +192,8 @@ var background_trims: int = 0
 var miss_paths: Array[String] = []
 
 var _loose_index := AssetIndex.new()
+var mod_vfs: Object = null
+var _logged_large_mod_textures: Dictionary = {}
 var media_pak_path := ""
 var media_pak = null                        # MediaPakReader, or null when no pack is present
 var _media_index := AssetIndex.new()
@@ -411,6 +415,23 @@ func set_save_dir(path: String) -> void:
 	save_dir = path
 
 
+func set_mod_vfs(vfs: Object) -> void:
+	mod_vfs = vfs
+	_logged_large_mod_textures.clear()
+	clear()
+
+
+func _mod_has_texture(logical: String) -> bool:
+	if mod_vfs == null:
+		return false
+	var key := _norm_key(logical)
+	if key.is_empty() or key.begins_with("save/"):
+		return false
+	if mod_vfs.has_method("ResolveTextureKey"):
+		return not str(mod_vfs.call("ResolveTextureKey", logical)).is_empty()
+	return false
+
+
 static func _has_ext(key: String, exts: Array[String]) -> bool:
 	var ext := key.get_extension()
 	if ext.is_empty():
@@ -539,6 +560,16 @@ func resolve(logical: String, media_kind: String = "any") -> String:
 		if not matched.is_empty():
 			return matched
 
+	if mod_vfs != null and not key.begins_with("save/"):
+		if allow_tex and mod_vfs.has_method("ResolveTextureKey"):
+			var mod_tex_key := str(mod_vfs.call("ResolveTextureKey", logical))
+			if not mod_tex_key.is_empty():
+				return MOD_PREFIX + mod_tex_key
+		if allow_audio and mod_vfs.has_method("ResolveAudioKey"):
+			var mod_aud_key := str(mod_vfs.call("ResolveAudioKey", logical))
+			if not mod_aud_key.is_empty():
+				return MOD_PREFIX + mod_aud_key
+
 	if _loose_index.files.has(key):
 		if (allow_tex and not _has_ext(key, AUDIO_EXTENSIONS)) or (allow_audio and not _has_ext(key, TEXTURE_EXTENSIONS)):
 			return _loose_index.files[key]
@@ -599,6 +630,22 @@ func texture(logical: String) -> Texture2D:
 		_touch(key)
 		return _cache[key]
 	misses += 1
+	var norm_log := _norm_key(logical)
+	if mod_vfs != null and not norm_log.begins_with("save/") and mod_vfs.has_method("ReadImage"):
+		var mod_image: Image = mod_vfs.call("ReadImage", logical)
+		if mod_image != null:
+			var mod_bytes := _image_byte_size(mod_image)
+			if mod_bytes > MOD_LARGE_TEX_THRESHOLD_BYTES and not _logged_large_mod_textures.has(norm_log):
+				_logged_large_mod_textures[norm_log] = true
+				print("[MOD_LARGE_TEX] %s (%dx%d, %.2f MiB)" % [
+					logical,
+					mod_image.get_width(),
+					mod_image.get_height(),
+					float(mod_bytes) / (1024.0 * 1024.0),
+				])
+			var mod_tex := ImageTexture.create_from_image(mod_image)
+			_store(key, mod_tex, mod_bytes)
+			return mod_tex
 	var hd_image := _image_from_hd(hd_path(logical))
 	if hd_image != null:
 		var hd_tex := ImageTexture.create_from_image(hd_image)
@@ -632,6 +679,21 @@ func audio(logical: String) -> AudioStream:
 		_touch(key)
 		return _cache[key]
 	misses += 1
+	if mod_vfs != null and mod_vfs.has_method("ReadAudioStream"):
+		var mod_stream: AudioStream = mod_vfs.call("ReadAudioStream", logical)
+		if mod_stream != null:
+			if "loop" in mod_stream:
+				mod_stream.set("loop", false)
+			if "loop_mode" in mod_stream and mod_stream is AudioStreamWAV:
+				(mod_stream as AudioStreamWAV).loop_mode = AudioStreamWAV.LOOP_DISABLED
+			var mod_aud_key := str(mod_vfs.call("ResolveAudioKey", logical)) if mod_vfs.has_method("ResolveAudioKey") else logical
+			var mod_is_long := _is_long_audio_key(logical) or _is_long_audio_key(mod_aud_key)
+			if mod_is_long:
+				_store_long_audio(key, mod_stream)
+			else:
+				var mod_size := maxi(0, int(mod_vfs.call("GetAudioEntrySize", logical))) if mod_vfs.has_method("GetAudioEntrySize") else 0
+				_store(key, mod_stream, mod_size)
+			return mod_stream
 	var path := resolve(logical, "audio")
 	if path.is_empty():
 		_record_miss(logical)
@@ -857,6 +919,8 @@ func _hd_entry(logical: String) -> Dictionary:
 	var key := _norm_key(logical)
 	if key.is_empty() or key.begins_with("save/"):
 		return {}
+	if _mod_has_texture(logical):
+		return {}
 	var entry := _hd_entry_unchecked(key)
 	if entry.is_empty() or _hd_failed.has(str(entry.get("path", ""))):
 		return {}
@@ -1010,6 +1074,7 @@ func clear() -> void:
 	_sizes.clear()
 	_long_audio_cache.clear()
 	_logged_misses.clear()
+	_logged_large_mod_textures.clear()
 	miss_paths.clear()
 	used_bytes = 0
 
@@ -1092,6 +1157,8 @@ func _trim_pak_buffer_pools() -> void:
 		media_pak.call("TrimBufferPool")
 	if hd_pak != null and hd_pak.has_method("TrimBufferPool"):
 		hd_pak.call("TrimBufferPool")
+	if mod_vfs != null and mod_vfs.has_method("TrimCache"):
+		mod_vfs.call("TrimCache")
 
 
 ## Trim cache according to the active platform MemoryPolicy when the app enters background.

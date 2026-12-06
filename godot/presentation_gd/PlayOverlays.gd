@@ -1,5 +1,5 @@
 class_name PlayOverlays
-extends "res://presentation_gd/PlayOverlaysImportExport.gd"
+extends "res://presentation_gd/PlayOverlaysMods.gd"
 ## Front-end overlays attached to GameRoot: Toast, Fault Modal, F9 Backlog,
 ## F12 Return-to-Title Confirm, Save Overwrite Confirm, Quit Confirm, Save Transfer,
 ## Mobile Quick Drawer, and F2/F3 HUDs.

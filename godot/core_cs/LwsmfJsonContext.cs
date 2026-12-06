@@ -25,6 +25,9 @@ namespace Lwsmf.Core;
 [JsonSerializable(typeof(List<ImportBatchPayload>))]
 [JsonSerializable(typeof(PendingImportsIndex))]
 [JsonSerializable(typeof(LanUploadResponseDto))]
+[JsonSerializable(typeof(ModEntryDto))]
+[JsonSerializable(typeof(List<ModEntryDto>))]
+[JsonSerializable(typeof(ModConfigFileDto))]
 internal sealed partial class LwsmfJsonContext : JsonSerializerContext
 {
     internal static LwsmfJsonContext SaveIndented { get; } = new(new JsonSerializerOptions

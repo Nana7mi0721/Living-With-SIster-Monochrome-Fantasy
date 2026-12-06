@@ -88,6 +88,22 @@ static var _base_retail_probed := false
 static var _strict_font_override: int = -1
 static var _font_source: String = "unloaded"
 static var _font_logged := false
+static var _mod_vfs: Object = null
+
+
+static func set_mod_vfs(vfs: Object) -> void:
+	_mod_vfs = vfs
+	reset_font_cache()
+
+
+static func reset_font_cache() -> void:
+	_font = null
+	_bold_font = null
+	_base_retail_font = null
+	_base_retail_source = ""
+	_base_retail_probed = false
+	_font_source = "unloaded"
+	_font_logged = false
 
 
 ## Strict retail font mode: when enabled (or LWsmf_STRICT_FONT=1), skip the OS/CJK
@@ -114,11 +130,12 @@ static func clear_strict_font_mode_override() -> void:
 	_base_retail_probed = false
 
 
-static func _find_retail_font_path() -> String:
+static func _find_retail_font_path(include_env: bool = true) -> String:
 	var candidates: Array[String] = []
-	var env_font := OS.get_environment("LWSMF_FONT_PATH").strip_edges()
-	if not env_font.is_empty():
-		candidates.append(env_font)
+	if include_env:
+		var env_font := OS.get_environment("LWSMF_FONT_PATH").strip_edges()
+		if not env_font.is_empty():
+			candidates.append(env_font)
 	var pkg_root := _AppPaths.package_root()
 	var res_root := _AppPaths.resource_root()
 	var exe_dir := OS.get_executable_path().get_base_dir()
@@ -299,27 +316,22 @@ static func font_status() -> String:
 	return _font_source
 
 
-static func _load_base_retail_font(strict: bool) -> FontFile:
-	if _base_retail_probed:
-		return _base_retail_font
-	_base_retail_probed = true
-	var ttf_path := _find_retail_font_path()
+static func _load_retail_lolita_font(strict: bool, include_env: bool, out_source: Array[String]) -> FontFile:
+	var ttf_path := _find_retail_font_path(include_env)
 	if not ttf_path.is_empty():
 		var ff := FontFile.new()
 		if ff.load_dynamic_font(ttf_path) == OK and ff.has_char(0x4E2D):
 			_configure_font_file(ff, false, strict)
-			_base_retail_font = ff
-			_base_retail_source = "file:" + ttf_path.get_file()
-			return _base_retail_font
+			out_source.append("file:" + ttf_path.get_file())
+			return ff
 	var cache_dir := ProjectSettings.globalize_path("user://cache")
 	var cache_path := cache_dir.path_join("Lolita.ttf")
 	if FileAccess.file_exists(cache_path):
 		var ff_pre := FontFile.new()
 		if ff_pre.load_dynamic_font(cache_path) == OK and ff_pre.has_char(0x4E2D):
 			_configure_font_file(ff_pre, false, strict)
-			_base_retail_font = ff_pre
-			_base_retail_source = "cache:Lolita.ttf"
-			return _base_retail_font
+			out_source.append("cache:Lolita.ttf")
+			return ff_pre
 	var pak_info := _find_retail_font_bytes_in_pak()
 	if not pak_info.is_empty():
 		var pak_bytes: PackedByteArray = pak_info["bytes"]
@@ -340,16 +352,117 @@ static func _load_base_retail_font(strict: bool) -> FontFile:
 		var ff_cached := FontFile.new()
 		if ff_cached.load_dynamic_font(cache_path) == OK and ff_cached.has_char(0x4E2D):
 			_configure_font_file(ff_cached, false, strict)
-			_base_retail_font = ff_cached
-			_base_retail_source = "pak:" + entry
-			return _base_retail_font
+			out_source.append("pak:" + entry)
+			return ff_cached
 		var ff := FontFile.new()
 		ff.data = pak_bytes
 		if ff.has_char(0x4E2D) or ff.get_face_count() > 0:
 			_configure_font_file(ff, false, strict)
-			_base_retail_font = ff
-			_base_retail_source = "pak_mem:" + entry
+			out_source.append("pak_mem:" + entry)
+			return ff
+	return null
+
+
+static func _sanitize_font_cache_leaf(raw_name: String) -> String:
+	var out := ""
+	for i in range(raw_name.length()):
+		var ch := raw_name.substr(i, 1)
+		var code := raw_name.unicode_at(i)
+		if (code >= 48 and code <= 57) or (code >= 65 and code <= 90) or (code >= 97 and code <= 122) \
+				or ch == "." or ch == "_" or ch == "-":
+			out += ch
+		else:
+			out += "_"
+	return out if not out.is_empty() else "mod_font.ttf"
+
+
+static func _load_mod_primary_font(strict: bool, out_source: Array[String]) -> FontFile:
+	if _mod_vfs == null or not _mod_vfs.has_method("FindPrimaryFont"):
+		return null
+	var info_var: Variant = _mod_vfs.call("FindPrimaryFont")
+	if not (info_var is Dictionary):
+		return null
+	var info: Dictionary = info_var
+	if info.is_empty():
+		return null
+	var font_bytes: PackedByteArray = info.get("bytes", PackedByteArray())
+	if font_bytes.is_empty():
+		return null
+	var mod_id := str(info.get("mod_id", "mod")).strip_edges()
+	var file_name := str(info.get("file_name", "font.ttf")).strip_edges()
+	if mod_id.is_empty():
+		mod_id = "mod"
+	if file_name.is_empty():
+		file_name = "font.ttf"
+
+	var cache_dir := ProjectSettings.globalize_path("user://cache/mod_fonts")
+	DirAccess.make_dir_recursive_absolute(cache_dir)
+	var safe_leaf := _sanitize_font_cache_leaf("%s_%s" % [mod_id, file_name])
+	var cache_path := cache_dir.path_join(safe_leaf)
+	var needs_write := true
+	if FileAccess.file_exists(cache_path):
+		var existing := FileAccess.open(cache_path, FileAccess.READ)
+		if existing != null:
+			if existing.get_length() == font_bytes.size():
+				needs_write = false
+			existing.close()
+	if needs_write:
+		var cf := FileAccess.open(cache_path, FileAccess.WRITE)
+		if cf != null:
+			cf.store_buffer(font_bytes)
+			cf.close()
+
+	var ff := FontFile.new()
+	var loaded := false
+	if FileAccess.file_exists(cache_path) and ff.load_dynamic_font(cache_path) == OK and ff.get_face_count() > 0:
+		loaded = true
+	else:
+		ff = FontFile.new()
+		ff.data = font_bytes
+		loaded = ff.get_face_count() > 0
+	if not loaded:
+		return null
+
+	_configure_font_file(ff, false, strict)
+	if not strict:
+		var fallback_chain: Array[Font] = []
+		var retail_src: Array[String] = []
+		var retail_fallback := _load_retail_lolita_font(true, false, retail_src)
+		if retail_fallback != null:
+			fallback_chain.append(retail_fallback)
+		fallback_chain.append(_make_system_font(false))
+		ff.fallbacks = fallback_chain
+	out_source.append("mod:%s/%s" % [mod_id, file_name])
+	return ff
+
+
+static func _load_base_retail_font(strict: bool) -> FontFile:
+	if _base_retail_probed:
+		return _base_retail_font
+	_base_retail_probed = true
+
+	var env_font := OS.get_environment("LWSMF_FONT_PATH").strip_edges()
+	if not env_font.is_empty() and FileAccess.file_exists(env_font):
+		var ff_env := FontFile.new()
+		if ff_env.load_dynamic_font(env_font) == OK and ff_env.get_face_count() > 0:
+			_configure_font_file(ff_env, false, strict)
+			_base_retail_font = ff_env
+			_base_retail_source = "file:" + env_font.get_file()
 			return _base_retail_font
+
+	var mod_src: Array[String] = []
+	var mod_font := _load_mod_primary_font(strict, mod_src)
+	if mod_font != null:
+		_base_retail_font = mod_font
+		_base_retail_source = mod_src[0] if not mod_src.is_empty() else "mod:font"
+		return _base_retail_font
+
+	var retail_src: Array[String] = []
+	var retail_font := _load_retail_lolita_font(strict, false, retail_src)
+	if retail_font != null:
+		_base_retail_font = retail_font
+		_base_retail_source = retail_src[0] if not retail_src.is_empty() else "retail"
+		return _base_retail_font
 	return null
 
 

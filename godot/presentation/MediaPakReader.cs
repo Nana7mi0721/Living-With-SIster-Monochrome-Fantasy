@@ -1023,7 +1023,7 @@ public partial class MediaPakReader : RefCounted
         return entry.Size <= MaxEntryBytes && entry.Offset <= len && entry.Size <= len - entry.Offset;
     }
 
-    private static AudioStream? LoadWavFromBuffer(ReadOnlySpan<byte> span)
+    internal static AudioStream? LoadWavFromBuffer(ReadOnlySpan<byte> span)
     {
         // Local options dictionary avoids racing with Dispose() on another thread.
         using var options = new Godot.Collections.Dictionary();
@@ -1111,7 +1111,7 @@ public partial class MediaPakReader : RefCounted
         }
     }
 
-    private static string SniffAudioFormat(ReadOnlySpan<byte> bytes, string fallbackExtension)
+    internal static string SniffAudioFormat(ReadOnlySpan<byte> bytes, string fallbackExtension)
     {
         if (bytes.Length >= 4
             && bytes[0] == 0x4F && bytes[1] == 0x67 && bytes[2] == 0x67 && bytes[3] == 0x53)
@@ -1135,7 +1135,7 @@ public partial class MediaPakReader : RefCounted
         return fallbackExtension.TrimStart('.').ToLowerInvariant();
     }
 
-    private static string SniffImageFormat(ReadOnlySpan<byte> bytes, string fallbackExtension)
+    internal static string SniffImageFormat(ReadOnlySpan<byte> bytes, string fallbackExtension)
     {
         if (bytes.Length >= 12
             && bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46

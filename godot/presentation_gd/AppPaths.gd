@@ -5,6 +5,7 @@ extends RefCounted
 ## exported builds; package data lives beside the executable there.
 
 const MOBILE_DATA_ROOT := "user://mobile_data"
+const MOBILE_MODS_ROOT := "user://mods"
 
 
 static func is_android() -> bool:
@@ -47,3 +48,23 @@ static func package_root() -> String:
 
 static func game_data_dir() -> String:
 	return package_root().path_join("game_data")
+
+
+static func resolve_mods_dir(
+		p_is_android: bool,
+		p_is_ios: bool,
+		pkg_root: String,
+		user_mods_root: String
+	) -> String:
+	# Mobile platforms keep mods under user://mods, isolated from user://mobile_data/work/all cleanup.
+	if p_is_android or p_is_ios:
+		return user_mods_root.simplify_path()
+	return pkg_root.path_join("mods").simplify_path()
+
+
+static func mods_dir() -> String:
+	var env_override := OS.get_environment("LWSMF_MODS_DIR").strip_edges()
+	if not env_override.is_empty():
+		return env_override.simplify_path()
+	var user_mods := ProjectSettings.globalize_path(MOBILE_MODS_ROOT)
+	return resolve_mods_dir(is_android(), is_ios(), package_root(), user_mods)

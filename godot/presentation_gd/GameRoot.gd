@@ -17,6 +17,7 @@ const _DisplayAndHotkeyPrefs := preload("res://presentation_gd/DisplayAndHotkeyP
 const _WindowIconsScript := preload("res://presentation/WindowIcons.cs")
 const _ImportStagingQueue := preload("res://presentation/ImportStagingQueue.cs")
 const _IosFilePickerBridge := preload("res://presentation/IosFilePickerBridge.cs")
+const _ModVfsBridge := preload("res://presentation/ModVfsBridge.cs")
 
 const SCALE_MODES: Array[String] = ["Integer", "Fit-Nearest", "Fit-Linear"]
 # Action/skill picture slots polled for execution in Map1005 Ev8 battle click logic.
@@ -148,6 +149,9 @@ var vm: VmController
 var session: GameSessionController
 var map_view: MapLayer
 var assets: AssetDB
+var mod_vfs: Object = null
+var _safe_boot_triggered := false
+var _safe_boot_notice_shown := false
 var stage: PictureStage
 var message: MessageWindow
 var choice: ChoiceWindow
@@ -295,7 +299,10 @@ func _start_game(staged: bool = false) -> void:
 		wizard.setup_completed.connect(_on_setup_completed)
 		add_child(wizard)
 		return
+	_init_mod_vfs()
 	assets = AssetDB.new()
+	if mod_vfs != null:
+		assets.set_mod_vfs(mod_vfs)
 	if _boot_splash != null:
 		if not bool(_boot_splash.call("has_retail_textures")):
 			_boot_splash.call("load_retail_textures", assets)
@@ -436,9 +443,62 @@ func _start_game(staged: bool = false) -> void:
 		push_error("GameRoot: title event missing")
 		return
 	phase = session.Phase
+	_clear_mod_safe_boot_marker()
+	if _safe_boot_triggered and not _safe_boot_notice_shown:
+		_safe_boot_notice_shown = true
+		if not _is_headless() and overlays != null:
+			overlays.show_safe_boot_notice(AppPaths.mods_dir(), mod_vfs)
+		elif overlays != null:
+			_show_toast("上次 Mod 加载异常，已临时禁用全部 Mod 回退原版")
 	if _boot_splash != null:
 		_boot_splash.call("set_progress", 1.0)
 	call_deferred("_on_startup_import_init")
+
+
+func _init_mod_vfs() -> void:
+	if mod_vfs != null and mod_vfs.has_method("Close"):
+		mod_vfs.call("Close")
+	mod_vfs = null
+	_safe_boot_triggered = false
+	_safe_boot_notice_shown = false
+	if _ModVfsBridge == null:
+		UiSkin.set_mod_vfs(null)
+		return
+	var mods_dir := AppPaths.mods_dir()
+	var bridge: Object = _ModVfsBridge.new()
+	if bridge == null:
+		UiSkin.set_mod_vfs(null)
+		return
+	if bool(bridge.call("HasSafeBootMarker", mods_dir)):
+		_safe_boot_triggered = true
+		bridge.call("ClearSafeBootMarker", mods_dir)
+		UiSkin.set_mod_vfs(null)
+		push_warning("[ModVfs] Safe Boot triggered: skipped mounting mods after previous abnormal startup")
+		return
+	if DirAccess.dir_exists_absolute(mods_dir) and bool(bridge.call("HasAnyEnabledMod", mods_dir)):
+		bridge.call("WriteSafeBootMarker", mods_dir)
+		bridge.call("MountFromModsDir", mods_dir, false)
+		var errs_var: Variant = bridge.call("GetMountErrors")
+		if errs_var is Array:
+			for err_item in errs_var:
+				push_warning("[ModVfs] %s" % str(err_item))
+		if int(bridge.get("MountedModCount")) > 0:
+			mod_vfs = bridge
+			UiSkin.set_mod_vfs(mod_vfs)
+			return
+		bridge.call("ClearSafeBootMarker", mods_dir)
+	UiSkin.set_mod_vfs(null)
+
+
+func _clear_mod_safe_boot_marker() -> void:
+	var mods_dir := AppPaths.mods_dir()
+	if mod_vfs != null and mod_vfs.has_method("ClearSafeBootMarker"):
+		mod_vfs.call("ClearSafeBootMarker", mods_dir)
+		return
+	if _ModVfsBridge != null:
+		var bridge: Object = _ModVfsBridge.new()
+		if bridge != null and bridge.has_method("ClearSafeBootMarker"):
+			bridge.call("ClearSafeBootMarker", mods_dir)
 
 
 func _build_overlays() -> void:
@@ -455,6 +515,9 @@ func _build_overlays() -> void:
 	overlays.quit_cancelled.connect(func() -> void: _arm_modal_release_guard())
 	overlays.save_transfer_closed.connect(_on_save_transfer_closed)
 	overlays.save_transfer_imported.connect(_on_save_transfer_imported)
+	overlays.mod_manager_closed.connect(func() -> void: _arm_modal_release_guard())
+	overlays.mods_reload_requested.connect(_on_mods_reload_requested)
+	overlays.mod_imported.connect(_on_mod_imported)
 	overlays.import_batch_acknowledged.connect(ack_import_batch)
 	overlays.save_page_return_title_requested.connect(request_return_to_title)
 	overlays.save_page_transfer_requested.connect(open_save_transfer)
@@ -1427,6 +1490,11 @@ func _trim_managed_memory(aggressive: bool) -> void:
 
 ## Drop held latches and buffered input on focus loss/pause, and route Android back key.
 func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE:
+		if mod_vfs != null and mod_vfs.has_method("Close"):
+			mod_vfs.call("Close")
+		mod_vfs = null
+		return
 	if what == NOTIFICATION_WM_CLOSE_REQUEST:
 		_save_display_settings()
 		return
@@ -1779,7 +1847,10 @@ func _unhandled_input(event: InputEvent) -> void:
 		_mark_input_handled()
 		return
 	if key.keycode == int(_hotkeys.get("save_transfer", KEY_F8)):
-		open_save_transfer()
+		if key.shift_pressed:
+			open_mod_manager()
+		else:
+			open_save_transfer()
 		_mark_input_handled()
 		return
 	if key.keycode == int(_hotkeys.get("quick_save", KEY_F6)):
@@ -2149,8 +2220,11 @@ func dump_diagnostic_snapshot(write_file: bool = true) -> String:
 	var leader_text := "%d,%d facing=%d" % [vm.LeaderX, vm.LeaderY, vm.LeaderFacing] if vm != null else "0,0 facing=0"
 	var pic_dump := stage.dump_pictures(write_file) if stage != null else "stage=null"
 	var recent := "\n".join(_recent_logs) if not _recent_logs.is_empty() else "none"
+	var mod_mounted := int(mod_vfs.get("MountedModCount")) if mod_vfs != null else 0
+	var mod_files := int(mod_vfs.get("FileCount")) if mod_vfs != null else 0
 	var report := "\n".join([
 		"[Font] %s" % UiSkin.font_status(),
+		"[Mods] mounted=%d files=%d safe_boot=%s" % [mod_mounted, mod_files, str(_safe_boot_triggered)],
 		"[Assets] misses=%d paths=[%s]" % [miss_count, miss_list],
 		"[AssetDB] used_bytes=%d budget_bytes=%d evictions=%d background_trims=%d" % [
 			asset_used, asset_budget, asset_evictions, asset_bg_trims
@@ -2430,6 +2504,8 @@ func _on_drawer_action(action: String) -> void:
 				_trigger_quick_load()
 		"save_transfer":
 			open_save_transfer()
+		"mod_manager":
+			open_mod_manager()
 		"perf_tier":
 			cycle_performance_tier()
 		"scale_mode":
@@ -2451,6 +2527,26 @@ func open_save_transfer() -> void:
 		return
 	_pending_post_import_refresh = false
 	overlays.open_save_transfer(session.SaveDirectory, session)
+
+
+func open_mod_manager() -> void:
+	if overlays == null or faulted or phase in ["setup", "bootstrap", "failed"]:
+		return
+	overlays.open_mod_manager(AppPaths.mods_dir(), mod_vfs, _safe_boot_triggered)
+
+
+func _on_mod_imported(mod_name: String, _has_scripts: bool) -> void:
+	status("mod imported: %s" % mod_name)
+
+
+func _on_mods_reload_requested() -> void:
+	if mod_vfs != null and mod_vfs.has_method("Close"):
+		mod_vfs.call("Close")
+	mod_vfs = null
+	_clear_mod_safe_boot_marker()
+	UiSkin.set_mod_vfs(null)
+	if is_inside_tree():
+		get_tree().call_deferred("reload_current_scene")
 
 
 func _on_save_transfer_imported(_count: int) -> void:

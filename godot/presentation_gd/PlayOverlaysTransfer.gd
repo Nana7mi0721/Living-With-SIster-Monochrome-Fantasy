@@ -73,6 +73,13 @@ func close_non_fault_modals() -> void:
 	_clear_pending_import()
 	if _transfer_root != null:
 		_transfer_root.visible = false
+	_mods_open = false
+	_mods_picker_active = false
+	if _mods_root != null:
+		_mods_root.visible = false
+	_safe_boot_open = false
+	if _safe_boot_root != null:
+		_safe_boot_root.visible = false
 	_drawer_open = false
 	if _drawer_root != null:
 		_drawer_root.visible = false
@@ -81,11 +88,17 @@ func close_non_fault_modals() -> void:
 
 
 func close_topmost_modal() -> bool:
+	if _safe_boot_open:
+		Callable(self, "close_safe_boot_notice").call()
+		return true
 	if _save_confirm_open:
 		cancel_save_overwrite()
 		return true
 	if _quit_confirm_open:
 		cancel_quit()
+		return true
+	if _mods_open:
+		Callable(self, "close_mod_manager").call()
 		return true
 	if _transfer_open:
 		close_save_transfer()
@@ -192,8 +205,18 @@ func _build_save_transfer() -> void:
 	main_actions.add_child(_transfer_lan_qr_btn)
 
 	var main_footer := HBoxContainer.new()
+	main_footer.add_theme_constant_override("separation", 16)
 	main_footer.alignment = BoxContainer.ALIGNMENT_CENTER
 	_transfer_main_view.add_child(main_footer)
+
+	var mods_hub_btn := Button.new()
+	mods_hub_btn.text = "Mod 管理"
+	_style_modal_button(mods_hub_btn, boxes, Vector2(148, 40), 16)
+	mods_hub_btn.pressed.connect(func() -> void:
+		close_save_transfer()
+		Callable(self, "open_mod_manager").call()
+	)
+	main_footer.add_child(mods_hub_btn)
 
 	var close_btn := Button.new()
 	_transfer_close_btn = close_btn
@@ -898,6 +921,8 @@ func stop_lan_upload_server(reason_status: String = "") -> void:
 	_stop_android_lan_monitor()
 	if _lan_server != null and _lan_server_active and _lan_server.has_method("StopServer"):
 		_lan_server.call("StopServer")
+	if _lan_server != null and _lan_server.has_method("SetAllowLargeModUploads"):
+		_lan_server.call("SetAllowLargeModUploads", false)
 	_lan_server_active = false
 	_lan_urls = PackedStringArray()
 	_lan_url_index = 0
@@ -1107,6 +1132,18 @@ func poll_ios_file_picker() -> void:
 		else:
 			if _transfer_status != null:
 				_transfer_status.text = "无法从“文件”应用读取所选存档。"
+	elif mode == "import_mod":
+		if status == 0 and not path.is_empty():
+			if _mods_open:
+				Callable(self, "_on_mod_zip_file_selected").call(path)
+			elif _is_ios_import_temp_path(path):
+				_cleanup_temp_import_file(path)
+		elif status == 1:
+			if _mods_status_label != null:
+				_mods_status_label.text = "已取消选择 Mod 文件。"
+		else:
+			if _mods_status_label != null:
+				_mods_status_label.text = "无法从“文件”应用读取所选 Mod。"
 	elif mode == "export":
 		_cleanup_ios_export_temp()
 		_set_transfer_view("main")
@@ -1149,6 +1186,10 @@ func _cancel_pending_import() -> void:
 
 
 func _on_native_file_dialog_result(status: bool, selected_paths: PackedStringArray, _filter_idx: int) -> void:
+	if _file_dialog_mode == "import_mod_zip":
+		if _mods_open and status and not selected_paths.is_empty():
+			Callable(self, "_on_mod_zip_file_selected").call(selected_paths[0])
+		return
 	if not _transfer_open:
 		return
 	if status and not selected_paths.is_empty():
@@ -1191,7 +1232,7 @@ func _open_file_dialog(mode: String, filters: PackedStringArray, default_name: S
 		return
 	if DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG_FILE):
 		var native_mode := DisplayServer.FILE_DIALOG_MODE_SAVE_FILE if is_save else DisplayServer.FILE_DIALOG_MODE_OPEN_FILE
-		var title := "导出存档" if is_save else "选择存档文件"
+		var title := "导出存档" if is_save else ("选择 Mod 压缩包 (.zip)" if mode == "import_mod_zip" else "选择存档文件")
 		var start_dir := OS.get_system_dir(OS.SYSTEM_DIR_DOWNLOADS) if not OS.has_feature("mobile") else ""
 		var err := DisplayServer.file_dialog_show(
 			title, start_dir, default_name if is_save else "", false, native_mode, filters,

@@ -70,7 +70,7 @@ public partial class ImportStagingQueue : RefCounted
 {
     public const int CurrentSchemaVersion = 1;
     public const long MaxRegularFileBytes = 32L * 1024L * 1024L;
-    public const long MaxZipFileBytes = 256L * 1024L * 1024L;
+    public const long MaxZipFileBytes = 512L * 1024L * 1024L;
     public const int MaxFilesPerBatch = 20;
     public const double DiskSpaceSafetyMultiplier = 2.5;
     public const int DefaultOrphanMaxAgeHours = 24;

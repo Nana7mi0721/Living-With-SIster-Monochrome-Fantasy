@@ -2,7 +2,9 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Text;
+using System.Text.Json;
 using Lwsmf.Core;
 using Xunit;
 
@@ -290,5 +292,286 @@ public sealed class CoreCsTests
         // Nested WOLFDLT2 magic inside patch
         byte[] nested = BuildDeltaBlob("cg/base_01.png", 100, 100, 0, 0, 10, 10, 1u, valid);
         Assert.False(WolfDeltaHeader.TryParse(nested, out _, out _));
+    }
+
+    private static string CreateTempTestDir(string prefix)
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"lwsmf_{prefix}_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    private static void WriteZip(string zipPath, params (string EntryName, byte[] Data)[] entries)
+    {
+        using var fs = new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None);
+        using var archive = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: false);
+        foreach ((string name, byte[] data) in entries)
+        {
+            ZipArchiveEntry entry = archive.CreateEntry(name, CompressionLevel.NoCompression);
+            using Stream s = entry.Open();
+            s.Write(data, 0, data.Length);
+        }
+    }
+
+    private static byte[] BuildCraftedOversizedZip(string entryName, uint fakeUncompressedSize)
+    {
+        byte[] nameBytes = Encoding.UTF8.GetBytes(entryName);
+        byte[] body = [1, 2, 3, 4];
+        using var ms = new MemoryStream();
+        using var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+
+        // Local file header
+        bw.Write(0x04034B50u);
+        bw.Write((ushort)20);
+        bw.Write((ushort)0);
+        bw.Write((ushort)0); // stored
+        bw.Write((ushort)0);
+        bw.Write((ushort)0);
+        bw.Write(0u);
+        bw.Write((uint)body.Length);
+        bw.Write(fakeUncompressedSize);
+        bw.Write((ushort)nameBytes.Length);
+        bw.Write((ushort)0);
+        bw.Write(nameBytes);
+        bw.Write(body);
+
+        uint cdOffset = (uint)ms.Position;
+        // Central directory header
+        bw.Write(0x02014B50u);
+        bw.Write((ushort)20);
+        bw.Write((ushort)20);
+        bw.Write((ushort)0);
+        bw.Write((ushort)0);
+        bw.Write((ushort)0);
+        bw.Write((ushort)0);
+        bw.Write(0u);
+        bw.Write((uint)body.Length);
+        bw.Write(fakeUncompressedSize);
+        bw.Write((ushort)nameBytes.Length);
+        bw.Write((ushort)0);
+        bw.Write((ushort)0);
+        bw.Write((ushort)0);
+        bw.Write((ushort)0);
+        bw.Write(0u);
+        bw.Write(0u);
+        bw.Write(nameBytes);
+
+        uint cdSize = (uint)ms.Position - cdOffset;
+        // EOCD
+        bw.Write(0x06054B50u);
+        bw.Write((ushort)0);
+        bw.Write((ushort)0);
+        bw.Write((ushort)1);
+        bw.Write((ushort)1);
+        bw.Write(cdSize);
+        bw.Write(cdOffset);
+        bw.Write((ushort)0);
+        bw.Flush();
+        return ms.ToArray();
+    }
+
+    [Fact]
+    public void ModConfigStore_AotJsonRoundtrip_SyncAndSafeBootMarker()
+    {
+        string modsDir = CreateTempTestDir("modcfg");
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(modsDir, "loose_mod"));
+            WriteZip(Path.Combine(modsDir, "daseson.zip"), ("data/Picture/title01.png", [0x89, 0x50, 0x4E, 0x47]));
+
+            var cfg = new ModConfigFileDto
+            {
+                SchemaVersion = ModConfigStore.CurrentSchemaVersion,
+                Mods = new List<ModEntryDto>
+                {
+                    new()
+                    {
+                        Id = "daseson",
+                        Name = "Daseson Color",
+                        SourcePath = "daseson.zip",
+                        Enabled = true,
+                        Order = 20,
+                        IgnoreScripts = true,
+                    },
+                    new()
+                    {
+                        Id = "loose",
+                        Name = "Loose Pack",
+                        SourcePath = "loose_mod",
+                        Enabled = false,
+                        Order = 10,
+                        IgnoreScripts = false,
+                    },
+                    new()
+                    {
+                        Id = "evil",
+                        Name = "Traversal",
+                        SourcePath = "../escape.zip",
+                        Enabled = true,
+                        Order = 99,
+                    },
+                },
+            };
+
+            ModConfigStore.Save(modsDir, cfg);
+            ModConfigFileDto loaded = ModConfigStore.Load(modsDir);
+            Assert.Equal(2, loaded.Mods.Count);
+            Assert.Equal("daseson", loaded.Mods[0].Id);
+            Assert.Equal("Daseson Color", loaded.Mods[0].Name);
+            Assert.True(loaded.Mods[0].Enabled);
+            Assert.True(loaded.Mods[0].IgnoreScripts);
+            Assert.Equal(2, loaded.Mods[0].Order);
+            Assert.Equal("loose", loaded.Mods[1].Id);
+            Assert.False(loaded.Mods[1].Enabled);
+            Assert.Equal(1, loaded.Mods[1].Order);
+
+            // Adding a new mod folder on disk is discovered without clobbering existing entries.
+            Directory.CreateDirectory(Path.Combine(modsDir, "extra_mod"));
+            ModConfigFileDto synced = ModConfigStore.SyncWithDirectory(modsDir);
+            Assert.Equal(3, synced.Mods.Count);
+            Assert.Equal("daseson.zip", synced.Mods[0].SourcePath);
+            Assert.Equal("loose_mod", synced.Mods[1].SourcePath);
+            Assert.False(synced.Mods[1].Enabled);
+            Assert.Equal("extra_mod", synced.Mods[2].SourcePath);
+            Assert.True(synced.Mods[2].Enabled);
+
+            // Safe Boot marker lifecycle.
+            Assert.False(ModConfigStore.HasSafeBootMarker(modsDir));
+            ModConfigStore.WriteSafeBootMarker(modsDir);
+            Assert.True(ModConfigStore.HasSafeBootMarker(modsDir));
+            ModConfigStore.ClearSafeBootMarker(modsDir);
+            Assert.False(ModConfigStore.HasSafeBootMarker(modsDir));
+        }
+        finally
+        {
+            Directory.Delete(modsDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ModVfs_LayeredMount_PriorityWrapperPrefixCrossExtAndDirs()
+    {
+        string modsDir = CreateTempTestDir("modvfs");
+        try
+        {
+            // Low-priority loose directory mod (single-directory asset folder Picture/ must NOT be stripped).
+            string looseDir = Path.Combine(modsDir, "base_loose");
+            Directory.CreateDirectory(Path.Combine(looseDir, "Picture"));
+            File.WriteAllBytes(Path.Combine(looseDir, "Picture", "title01.jpg"), Encoding.ASCII.GetBytes("LOW_JPG"));
+            File.WriteAllBytes(Path.Combine(looseDir, "Picture", "only_low.png"), Encoding.ASCII.GetBytes("ONLY_LOW"));
+
+            // High-priority read-only .zip with single wrapper dir + Data/ prefix + cross-ext override + font.
+            string highZip = Path.Combine(modsDir, "high_color.zip");
+            WriteZip(
+                highZip,
+                ("DasesonPack/Data/Picture/title01.png", Encoding.ASCII.GetBytes("HIGH_PNG")),
+                ("DasesonPack/Data/Hair/Japanese/001.txt", Encoding.UTF8.GetBytes("hair_text")),
+                ("DasesonPack/CustomFont.ttf", Encoding.ASCII.GetBytes("TTF_BYTES")),
+                ("__MACOSX/._junk", [1, 2, 3])
+            );
+
+            var cfg = new ModConfigFileDto
+            {
+                Mods = new List<ModEntryDto>
+                {
+                    new() { Id = "high", Name = "High", SourcePath = "high_color.zip", Enabled = true, Order = 2 },
+                    new() { Id = "low", Name = "Low", SourcePath = "base_loose", Enabled = true, Order = 1 },
+                },
+            };
+
+            using var vfs = new ModVfs();
+            vfs.Mount(modsDir, cfg);
+
+            Assert.Equal(2, vfs.MountedModCount);
+            Assert.Empty(vfs.MountErrors);
+
+            // Wrapper DasesonPack/ and Data/ are stripped cleanly.
+            Assert.True(vfs.HasFile("Picture/title01.png"));
+            Assert.True(vfs.HasFile("Data/Picture/title01.png"));
+            Assert.True(vfs.HasFile("Picture/only_low.png"));
+            Assert.False(vfs.HasFile("__MACOSX/._junk"));
+
+            // Virtual directory detection for Phase 2 <<GET_FILE_EXIST>> compatibility.
+            Assert.True(vfs.HasDir("Hair"));
+            Assert.True(vfs.HasDir("Data/Hair/Japanese"));
+            Assert.True(vfs.FileOrDirExists("Data/Hair"));
+            Assert.False(vfs.HasDir("NonExistentDir"));
+
+            // High-priority .png overrides lower-priority exact .jpg when querying .jpg!
+            Assert.Equal("picture/title01.png", vfs.ResolveTextureKey("Picture/title01.jpg"));
+            Assert.Equal("picture/title01.png", vfs.ResolveTextureKey("Data/Picture/title01"));
+            Assert.Equal("HIGH_PNG", Encoding.ASCII.GetString(vfs.ReadBytes("picture/title01.png")!));
+            Assert.Equal("ONLY_LOW", Encoding.ASCII.GetString(vfs.ReadBytes("Picture/only_low.png")!));
+
+            // Primary font discovery picks top-level .ttf from highest-priority Mod.
+            ModFontMatch? font = vfs.FindPrimaryFont();
+            Assert.NotNull(font);
+            Assert.Equal("high", font!.ModId);
+            Assert.Equal("customfont.ttf", font.FileName);
+            Assert.Equal("TTF_BYTES", Encoding.ASCII.GetString(font.Bytes));
+        }
+        finally
+        {
+            Directory.Delete(modsDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ModVfs_RejectsZipSlipOversizedEntryAndClassifiesArchives()
+    {
+        string modsDir = CreateTempTestDir("modsec");
+        try
+        {
+            // 1. Zip-Slip entry rejected on both Inspect and Mount.
+            string slipZip = Path.Combine(modsDir, "slip.zip");
+            WriteZip(slipZip, ("../evil.png", [1, 2, 3]));
+            ModZipInspectionResult slipRes = ModVfs.InspectZipArchive(slipZip);
+            Assert.False(slipRes.Ok);
+
+            // 2. Oversized declared entry (>64 MiB) rejected on ReadBytes.
+            string bombZip = Path.Combine(modsDir, "bomb.zip");
+            File.WriteAllBytes(bombZip, BuildCraftedOversizedZip("Data/Picture/huge.png", (uint)(ModVfs.MaxEntryReadBytes + 1024)));
+
+            var cfg = new ModConfigFileDto
+            {
+                Mods = new List<ModEntryDto>
+                {
+                    new() { Id = "slip", Name = "Slip", SourcePath = "slip.zip", Enabled = true, Order = 2 },
+                    new() { Id = "bomb", Name = "Bomb", SourcePath = "bomb.zip", Enabled = true, Order = 1 },
+                },
+            };
+            using var vfs = new ModVfs();
+            vfs.Mount(modsDir, cfg);
+            Assert.Single(vfs.MountErrors);
+            Assert.Equal(1, vfs.MountedModCount);
+            Assert.Null(vfs.ReadBytes("Picture/huge.png"));
+
+            // 3. Archive classification: pure-asset Mod vs script Mod vs Save ZIP.
+            string assetModZip = Path.Combine(modsDir, "asset_mod.zip");
+            WriteZip(assetModZip, ("Daseson/data/Picture/title01.png", [0x89, 0x50, 0x4E, 0x47]));
+            ModZipInspectionResult assetInspect = ModVfs.InspectZipArchive(assetModZip);
+            Assert.True(assetInspect.Ok);
+            Assert.True(assetInspect.IsModZip);
+            Assert.False(assetInspect.HasSaveSignature);
+            Assert.False(assetInspect.HasScriptChanges);
+
+            string scriptModZip = Path.Combine(modsDir, "script_mod.zip");
+            WriteZip(scriptModZip, ("Data/BasicData.wolf", [0x44, 0x58]), ("Data/Picture/a.png", [0x89]));
+            ModZipInspectionResult scriptInspect = ModVfs.InspectZipArchive(scriptModZip);
+            Assert.True(scriptInspect.Ok);
+            Assert.True(scriptInspect.IsModZip);
+            Assert.True(scriptInspect.HasScriptChanges);
+
+            string saveZip = Path.Combine(modsDir, "save_bundle.zip");
+            WriteZip(saveZip, ("save_01.json", Encoding.UTF8.GetBytes("{}")));
+            ModZipInspectionResult saveInspect = ModVfs.InspectZipArchive(saveZip);
+            Assert.True(saveInspect.Ok);
+            Assert.False(saveInspect.IsModZip);
+            Assert.True(saveInspect.HasSaveSignature);
+        }
+        finally
+        {
+            Directory.Delete(modsDir, recursive: true);
+        }
     }
 }

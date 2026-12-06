@@ -469,6 +469,25 @@ func present_import_batch(batch: Dictionary) -> void:
 		var orig_leaf := str(entry.get("display_name", "")).get_file()
 		var info := inspect_import_file(staged_path, _transfer_session, _transfer_save_dir, orig_leaf)
 		if not bool(info.get("ok", false)):
+			if has_method("_try_import_as_mod_zip"):
+				var mod_res: Dictionary = call("_try_import_as_mod_zip", staged_path, orig_leaf)
+				if bool(mod_res.get("handled", false)):
+					_set_transfer_view("main")
+					if bool(mod_res.get("ok", false)):
+						var mod_name := str(mod_res.get("name", orig_leaf))
+						var has_scripts := bool(mod_res.get("has_scripts", false))
+						if _transfer_status != null:
+							_transfer_status.text = (
+								"已识别并导入 Mod「%s」（含脚本/数据包，当前仅生效图音与字体），请打开「Mod 管理」重载或重启生效。" % mod_name
+								if has_scripts
+								else "已识别并导入纯资产 Mod「%s」（原版存档直接互通），请打开「Mod 管理」重载或重启生效。" % mod_name
+							)
+						show_toast("已导入 Mod：%s" % mod_name)
+					elif _transfer_status != null:
+						_transfer_status.text = "Mod 导入失败：%s" % str(mod_res.get("error", "未知错误"))
+					if not batch_id.is_empty():
+						import_batch_acknowledged.emit(batch_id)
+					return
 			_set_transfer_view("main")
 			if _transfer_status != null:
 				_transfer_status.text = str(info.get("error", "存档校验失败"))
@@ -716,6 +735,10 @@ func _apply_multi_batch_items(items: Array[Dictionary], backup_dir: String) -> D
 
 
 func _on_transfer_file_selected(path: String) -> void:
+	if _file_dialog_mode == "import_mod_zip":
+		if _mods_open and not path.is_empty():
+			Callable(self, "_on_mod_zip_file_selected").call(path)
+		return
 	if not _transfer_open or path.is_empty():
 		return
 	if _file_dialog_mode == "export_wizard_single":
@@ -740,6 +763,24 @@ func _on_transfer_file_selected(path: String) -> void:
 	var orig_leaf := path.get_file().uri_decode().get_file()
 	var info := inspect_import_file(resolved_path, _transfer_session, _transfer_save_dir, orig_leaf)
 	if not bool(info.get("ok", false)):
+		if has_method("_try_import_as_mod_zip"):
+			var mod_res: Dictionary = call("_try_import_as_mod_zip", resolved_path, orig_leaf)
+			if bool(mod_res.get("handled", false)):
+				if is_temp:
+					_cleanup_temp_import_file(resolved_path)
+				if bool(mod_res.get("ok", false)):
+					var mod_name := str(mod_res.get("name", orig_leaf))
+					var has_scripts := bool(mod_res.get("has_scripts", false))
+					if _transfer_status != null:
+						_transfer_status.text = (
+							"已识别并导入 Mod「%s」（含脚本/数据包，当前仅生效图音与字体），请打开「Mod 管理」重载或重启生效。" % mod_name
+							if has_scripts
+							else "已识别并导入纯资产 Mod「%s」（原版存档直接互通），请打开「Mod 管理」重载或重启生效。" % mod_name
+						)
+					show_toast("已导入 Mod：%s" % mod_name)
+				elif _transfer_status != null:
+					_transfer_status.text = "Mod 导入失败：%s" % str(mod_res.get("error", "未知错误"))
+				return
 		if is_temp:
 			_cleanup_temp_import_file(resolved_path)
 		if _transfer_status != null:

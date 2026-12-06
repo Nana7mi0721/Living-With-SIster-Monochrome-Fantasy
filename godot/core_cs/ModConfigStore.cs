@@ -1,0 +1,372 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace Lwsmf.Core;
+
+public sealed class ModEntryDto
+{
+    [JsonPropertyName("id")]
+    public string Id { get; set; } = "";
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("source_path")]
+    public string SourcePath { get; set; } = "";
+
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; } = true;
+
+    [JsonPropertyName("order")]
+    public int Order { get; set; }
+
+    [JsonPropertyName("ignore_scripts")]
+    public bool IgnoreScripts { get; set; }
+}
+
+public sealed class ModConfigFileDto
+{
+    [JsonPropertyName("schema_version")]
+    public int SchemaVersion { get; set; } = ModConfigStore.CurrentSchemaVersion;
+
+    [JsonPropertyName("mods")]
+    public List<ModEntryDto> Mods { get; set; } = new();
+}
+
+/// <summary>
+/// AOT-safe persistence, directory synchronization, and Safe Boot marker management
+/// for <c>&lt;mods_dir&gt;/mods_config.json</c>.
+/// </summary>
+public static class ModConfigStore
+{
+    public const int CurrentSchemaVersion = 1;
+    public const string ConfigFileName = "mods_config.json";
+    public const string SafeBootMarkerFileName = ".booting";
+
+    private const int MaxFileNameLength = 120;
+
+    private static readonly HashSet<string> WindowsReservedNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    };
+
+    public static string GetConfigPath(string modsDir) =>
+        Path.Combine(modsDir, ConfigFileName);
+
+    public static string GetSafeBootMarkerPath(string modsDir) =>
+        Path.Combine(modsDir, SafeBootMarkerFileName);
+
+    public static bool IsSafeRelativeSourcePath(string? sourcePath)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath))
+            return false;
+        string trimmed = sourcePath.Trim();
+        if (trimmed != sourcePath)
+            return false;
+        if (trimmed == "." || trimmed == ".." || trimmed.StartsWith('.'))
+            return false;
+        if (trimmed.Contains('/') || trimmed.Contains('\\') || trimmed.Contains(':') || trimmed.Contains('\0'))
+            return false;
+        return true;
+    }
+
+    public static string SanitizeModFileName(string rawName, bool requireZipExtension = false)
+    {
+        string leaf = (rawName ?? "").Replace('\\', '/').Trim();
+        int slash = leaf.LastIndexOf('/');
+        if (slash >= 0)
+            leaf = leaf[(slash + 1)..];
+        leaf = leaf.Trim().TrimEnd('.');
+
+        string ext = "";
+        string stem = leaf;
+        if (requireZipExtension)
+        {
+            if (stem.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                stem = stem[..^4];
+            ext = ".zip";
+        }
+        else if (stem.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+        {
+            stem = stem[..^4];
+            ext = ".zip";
+        }
+
+        var sb = new StringBuilder(stem.Length);
+        foreach (char ch in stem)
+        {
+            if (char.IsControl(ch) || ch == '/' || ch == '\\' || ch == ':' || ch == '*'
+                || ch == '?' || ch == '"' || ch == '<' || ch == '>' || ch == '|')
+            {
+                sb.Append('_');
+            }
+            else
+            {
+                sb.Append(ch);
+            }
+        }
+
+        string cleanStem = sb.ToString().Trim().Trim('.');
+        if (string.IsNullOrWhiteSpace(cleanStem) || WindowsReservedNames.Contains(cleanStem))
+            cleanStem = "mod";
+
+        int maxStemLen = Math.Max(8, MaxFileNameLength - ext.Length);
+        if (cleanStem.Length > maxStemLen)
+            cleanStem = cleanStem[..maxStemLen].TrimEnd('.', ' ');
+        if (string.IsNullOrWhiteSpace(cleanStem))
+            cleanStem = "mod";
+
+        return cleanStem + ext;
+    }
+
+    public static string MakeModId(string sourcePath)
+    {
+        string stem = sourcePath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+            ? sourcePath[..^4]
+            : sourcePath;
+        var sb = new StringBuilder(stem.Length);
+        foreach (char ch in stem.ToLowerInvariant())
+        {
+            if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_')
+            {
+                sb.Append(ch);
+            }
+            else if (ch > 127 && !char.IsWhiteSpace(ch) && !char.IsControl(ch))
+            {
+                sb.Append(ch);
+            }
+            else if (sb.Length > 0 && sb[^1] != '_')
+            {
+                sb.Append('_');
+            }
+        }
+        string slug = sb.ToString().Trim('_');
+        return string.IsNullOrEmpty(slug) ? "mod" : slug;
+    }
+
+    public static ModConfigFileDto Load(string modsDir)
+    {
+        var empty = new ModConfigFileDto { SchemaVersion = CurrentSchemaVersion };
+        if (string.IsNullOrWhiteSpace(modsDir))
+            return empty;
+
+        string configPath = GetConfigPath(modsDir);
+        if (!File.Exists(configPath))
+            return empty;
+
+        try
+        {
+            string raw = File.ReadAllText(configPath, AtomicFileIo.Utf8NoBom);
+            ModConfigFileDto? parsed = JsonSerializer.Deserialize(raw, LwsmfJsonContext.Default.ModConfigFileDto);
+            if (parsed == null)
+                return empty;
+            return Sanitize(parsed);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return empty;
+        }
+    }
+
+    public static void Save(string modsDir, ModConfigFileDto config)
+    {
+        if (string.IsNullOrWhiteSpace(modsDir))
+            throw new ArgumentException("modsDir must not be empty.", nameof(modsDir));
+
+        Directory.CreateDirectory(modsDir);
+        ModConfigFileDto sanitized = Sanitize(config);
+        string json = JsonSerializer.Serialize(sanitized, LwsmfJsonContext.Indented.ModConfigFileDto) + "\n";
+        AtomicFileIo.WriteText(GetConfigPath(modsDir), json);
+    }
+
+    public static ModConfigFileDto Sanitize(ModConfigFileDto? input)
+    {
+        var result = new ModConfigFileDto { SchemaVersion = CurrentSchemaVersion };
+        if (input?.Mods == null || input.Mods.Count == 0)
+            return result;
+
+        var seenSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var valid = new List<ModEntryDto>();
+
+        foreach (ModEntryDto entry in input.Mods)
+        {
+            if (entry == null || !IsSafeRelativeSourcePath(entry.SourcePath))
+                continue;
+            if (!seenSources.Add(entry.SourcePath))
+                continue;
+
+            string baseId = string.IsNullOrWhiteSpace(entry.Id) ? MakeModId(entry.SourcePath) : entry.Id.Trim();
+            string uniqueId = EnsureUniqueId(baseId, seenIds);
+            string displayName = string.IsNullOrWhiteSpace(entry.Name)
+                ? DefaultDisplayName(entry.SourcePath)
+                : entry.Name.Trim();
+
+            valid.Add(new ModEntryDto
+            {
+                Id = uniqueId,
+                Name = displayName,
+                SourcePath = entry.SourcePath,
+                Enabled = entry.Enabled,
+                Order = entry.Order,
+                IgnoreScripts = entry.IgnoreScripts,
+            });
+        }
+
+        // Preserve highest-priority first ordering while normalizing order values densely.
+        valid.Sort((a, b) =>
+        {
+            int cmp = b.Order.CompareTo(a.Order);
+            return cmp != 0 ? cmp : string.Compare(a.SourcePath, b.SourcePath, StringComparison.OrdinalIgnoreCase);
+        });
+        NormalizeOrdersDescending(valid);
+        result.Mods = valid;
+        return result;
+    }
+
+    public static ModConfigFileDto SyncWithDirectory(string modsDir, ModConfigFileDto? existing = null)
+    {
+        var synced = new ModConfigFileDto { SchemaVersion = CurrentSchemaVersion };
+        if (string.IsNullOrWhiteSpace(modsDir) || !Directory.Exists(modsDir))
+            return synced;
+
+        ModConfigFileDto baseCfg = Sanitize(existing ?? Load(modsDir));
+        var diskSources = DiscoverDiskSources(modsDir);
+        var diskLookup = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string src in diskSources)
+            diskLookup[src] = src;
+
+        var kept = new List<ModEntryDto>();
+        var seenSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (ModEntryDto entry in baseCfg.Mods)
+        {
+            if (!diskLookup.TryGetValue(entry.SourcePath, out string? actualSource))
+                continue;
+            if (!seenSources.Add(actualSource))
+                continue;
+
+            string uniqueId = EnsureUniqueId(string.IsNullOrWhiteSpace(entry.Id) ? MakeModId(actualSource) : entry.Id, seenIds);
+            kept.Add(new ModEntryDto
+            {
+                Id = uniqueId,
+                Name = string.IsNullOrWhiteSpace(entry.Name) ? DefaultDisplayName(actualSource) : entry.Name.Trim(),
+                SourcePath = actualSource,
+                Enabled = entry.Enabled,
+                Order = entry.Order,
+                IgnoreScripts = entry.IgnoreScripts,
+            });
+        }
+
+        foreach (string src in diskSources)
+        {
+            if (!seenSources.Add(src))
+                continue;
+            string uniqueId = EnsureUniqueId(MakeModId(src), seenIds);
+            kept.Add(new ModEntryDto
+            {
+                Id = uniqueId,
+                Name = DefaultDisplayName(src),
+                SourcePath = src,
+                Enabled = true,
+                Order = 0,
+                IgnoreScripts = false,
+            });
+        }
+
+        NormalizeOrdersDescending(kept);
+        synced.Mods = kept;
+        return synced;
+    }
+
+    public static bool HasSafeBootMarker(string modsDir)
+    {
+        if (string.IsNullOrWhiteSpace(modsDir))
+            return false;
+        return File.Exists(GetSafeBootMarkerPath(modsDir));
+    }
+
+    public static void WriteSafeBootMarker(string modsDir)
+    {
+        if (string.IsNullOrWhiteSpace(modsDir))
+            return;
+        Directory.CreateDirectory(modsDir);
+        string stamp = DateTimeOffset.UtcNow.ToString("O");
+        AtomicFileIo.WriteText(GetSafeBootMarkerPath(modsDir), stamp + "\n");
+    }
+
+    public static void ClearSafeBootMarker(string modsDir)
+    {
+        if (string.IsNullOrWhiteSpace(modsDir))
+            return;
+        string path = GetSafeBootMarkerPath(modsDir);
+        if (!File.Exists(path))
+            return;
+        try { File.Delete(path); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+
+    internal static void NormalizeOrdersDescending(List<ModEntryDto> mods)
+    {
+        int count = mods.Count;
+        for (int i = 0; i < count; i++)
+        {
+            mods[i].Order = count - i;
+        }
+    }
+
+    private static List<string> DiscoverDiskSources(string modsDir)
+    {
+        var sources = new List<string>();
+        try
+        {
+            foreach (string entryPath in Directory.EnumerateFileSystemEntries(modsDir))
+            {
+                string name = Path.GetFileName(entryPath);
+                if (!IsSafeRelativeSourcePath(name))
+                    continue;
+                if (Directory.Exists(entryPath))
+                {
+                    sources.Add(name);
+                }
+                else if (File.Exists(entryPath) && name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                {
+                    sources.Add(name);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+        sources.Sort(StringComparer.OrdinalIgnoreCase);
+        return sources;
+    }
+
+    private static string DefaultDisplayName(string sourcePath)
+    {
+        return sourcePath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+            ? sourcePath[..^4]
+            : sourcePath;
+    }
+
+    private static string EnsureUniqueId(string baseId, HashSet<string> seenIds)
+    {
+        string candidate = string.IsNullOrWhiteSpace(baseId) ? "mod" : baseId;
+        if (seenIds.Add(candidate))
+            return candidate;
+        int suffix = 2;
+        while (true)
+        {
+            string next = $"{candidate}_{suffix}";
+            if (seenIds.Add(next))
+                return next;
+            suffix++;
+        }
+    }
+}

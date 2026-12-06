@@ -29,7 +29,8 @@ public partial class LanSaveUploadServer : RefCounted
     private const int MaxFormFieldBytes = 64 * 1024;
     private const int MaxConcurrentClients = 8;
     private const int MaxBoundaryBytes = 128;
-    private const long MaxHttpRequestBytes = 128L * 1024L * 1024L + 4L * 1024L * 1024L;
+    private const long DefaultMaxHttpRequestBytes = 128L * 1024L * 1024L + 4L * 1024L * 1024L;
+    private const long ModMaxHttpRequestBytes = 512L * 1024L * 1024L + 4L * 1024L * 1024L;
     private const int AuthFailureDelayMs = 500;
     private const int SocketIoTimeoutMs = 15_000;
     private const int ScanPortStart = 18080;
@@ -54,6 +55,7 @@ public partial class LanSaveUploadServer : RefCounted
     private long _lastActivityUtcMs;
     private long _idleTimeoutMs = DefaultIdleTimeoutSeconds * 1000L;
     private int _headerReadTimeoutMs = SocketIoTimeoutMs;
+    private long _maxHttpRequestBytes = DefaultMaxHttpRequestBytes;
     private bool _timedOut;
 
     public string LastError { get; private set; } = "";
@@ -73,6 +75,11 @@ public partial class LanSaveUploadServer : RefCounted
     {
         int clamped = Math.Max(10, timeoutMs);
         Interlocked.Exchange(ref _headerReadTimeoutMs, clamped);
+    }
+
+    public void SetAllowLargeModUploads(bool allow)
+    {
+        Interlocked.Exchange(ref _maxHttpRequestBytes, allow ? ModMaxHttpRequestBytes : DefaultMaxHttpRequestBytes);
     }
 
     public void SetExternalLanCandidatesJson(string candidatesJson)
@@ -622,7 +629,8 @@ public partial class LanSaveUploadServer : RefCounted
 
         if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase) && string.Equals(path, "/", StringComparison.Ordinal))
         {
-            string html = BuildUploadPageHtml(activeToken);
+            long maxZipMiB = Interlocked.Read(ref _maxHttpRequestBytes) > DefaultMaxHttpRequestBytes ? 512 : 128;
+            string html = BuildUploadPageHtml(activeToken, maxZipMiB);
             await WriteHtmlResponseAsync(stream, 200, "OK", html, ct).ConfigureAwait(false);
             return true;
         }
@@ -678,7 +686,8 @@ public partial class LanSaveUploadServer : RefCounted
                 return;
             }
 
-            if (contentLength > MaxHttpRequestBytes)
+            long maxRequestBytes = Interlocked.Read(ref _maxHttpRequestBytes);
+            if (contentLength > maxRequestBytes)
             {
                 await WriteJsonResponseAsync(stream, 413, "Content Too Large", new LanUploadResponseDto
                 {
@@ -702,7 +711,7 @@ public partial class LanSaveUploadServer : RefCounted
         }
 
         using Stream bodyStream = isChunked
-            ? new ChunkedHttpBodyStream(stream, initialBody, MaxHttpRequestBytes)
+            ? new ChunkedHttpBodyStream(stream, initialBody, Interlocked.Read(ref _maxHttpRequestBytes))
             : new BoundedHttpBodyStream(stream, initialBody, contentLength);
 
         string batchId = Guid.NewGuid().ToString("N");

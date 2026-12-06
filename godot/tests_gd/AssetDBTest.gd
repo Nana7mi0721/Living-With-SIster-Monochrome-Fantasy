@@ -4,6 +4,21 @@ extends Node
 const TEMP_DIR := "user://assetdb_test"
 const AppPaths := preload("res://presentation_gd/AppPaths.gd")
 const MediaPakReader := preload("res://presentation/MediaPakReader.cs")
+const ModVfsBridge := preload("res://presentation/ModVfsBridge.cs")
+
+
+class _StubHdPak extends RefCounted:
+	var files: Dictionary = {}
+	var read_calls: Array[String] = []
+
+	func Read(path: String):
+		read_calls.append(path)
+		if files.has(path):
+			return files[path]
+		return null
+
+	func Close() -> void:
+		pass
 
 
 class _StubTrimMediaPak extends RefCounted:
@@ -408,6 +423,10 @@ func _ready() -> void:
 			failures.append("AssetDB must record rejected WOLFDLT2 bad_crc.png into miss_paths")
 		delta_db.on_low_memory()
 
+	# 13. ModVfs + AssetDB integration: WOLFDLT2 coexistence, HD pack bypass, cross-ext .zip override,
+	#     AppPaths.mods_dir isolation, and non-CJK Mod font acceptance in UiSkin.
+	_test_mod_vfs_and_font_integration(base, delta_pack_path, failures)
+
 	if failures.is_empty():
 		print("ASSETDB_TEST_OK")
 		get_tree().quit(0)
@@ -456,3 +475,301 @@ static func _put_u32(data: PackedByteArray, offset: int, value: int) -> void:
 	data[offset + 1] = (value >> 8) & 0xFF
 	data[offset + 2] = (value >> 16) & 0xFF
 	data[offset + 3] = (value >> 24) & 0xFF
+
+
+static func _put_be16(buf: PackedByteArray, offset: int, value: int) -> void:
+	buf[offset] = (value >> 8) & 0xFF
+	buf[offset + 1] = value & 0xFF
+
+
+static func _put_be32(buf: PackedByteArray, offset: int, value: int) -> void:
+	buf[offset] = (value >> 24) & 0xFF
+	buf[offset + 1] = (value >> 16) & 0xFF
+	buf[offset + 2] = (value >> 8) & 0xFF
+	buf[offset + 3] = value & 0xFF
+
+
+static func _ttf_table_checksum(data: PackedByteArray) -> int:
+	var sum: int = 0
+	var padded_len := ((data.size() + 3) / 4) * 4
+	for i in range(0, padded_len, 4):
+		var b0 := data[i] if i < data.size() else 0
+		var b1 := data[i + 1] if i + 1 < data.size() else 0
+		var b2 := data[i + 2] if i + 2 < data.size() else 0
+		var b3 := data[i + 3] if i + 3 < data.size() else 0
+		sum = (sum + ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)) & 0xFFFFFFFF
+	return sum
+
+
+## Synthesizes a valid minimal TrueType font with only ASCII 'A' (U+0041) and NO CJK glyph 0x4E2D.
+static func _build_minimal_ascii_ttf() -> PackedByteArray:
+	var cmap := PackedByteArray()
+	cmap.resize(40)
+	_put_be16(cmap, 0, 0)     # version
+	_put_be16(cmap, 2, 1)     # numTables
+	_put_be16(cmap, 4, 3)     # platformID = Windows
+	_put_be16(cmap, 6, 1)     # encodingID = Unicode BMP
+	_put_be32(cmap, 8, 12)    # offset to subtable
+	# Format 4 subtable (2 segments: U+0041..'A' -> glyph 1, plus 0xFFFF sentinel)
+	_put_be16(cmap, 12, 4)    # format
+	_put_be16(cmap, 14, 28)   # length
+	_put_be16(cmap, 16, 0)    # language
+	_put_be16(cmap, 18, 4)    # segCountX2 = 2 * 2
+	_put_be16(cmap, 20, 2)    # searchRange
+	_put_be16(cmap, 22, 1)    # entrySelector
+	_put_be16(cmap, 24, 0)    # rangeShift
+	_put_be16(cmap, 26, 0x0041) # endCode[0]
+	_put_be16(cmap, 28, 0xFFFF) # endCode[1]
+	_put_be16(cmap, 30, 0)      # reservedPad
+	_put_be16(cmap, 32, 0x0041) # startCode[0]
+	_put_be16(cmap, 34, 0xFFFF) # startCode[1]
+	_put_be16(cmap, 36, (1 - 0x0041) & 0xFFFF) # idDelta[0]
+	_put_be16(cmap, 38, 1)      # idDelta[1]
+	var tail := PackedByteArray()
+	tail.resize(4) # idRangeOffset[0..1] = 0
+	cmap.append_array(tail)
+	_put_be16(cmap, 14, 32) # subtable length = 44 - 12
+
+	var glyf := PackedByteArray()
+	glyf.resize(4) # empty contours for .notdef and 'A'
+
+	var head := PackedByteArray()
+	head.resize(54)
+	_put_be32(head, 0, 0x00010000) # version
+	_put_be32(head, 4, 0x00010000) # fontRevision
+	_put_be32(head, 12, 0x5F0F3CF5) # magicNumber
+	_put_be16(head, 16, 0x000B) # flags
+	_put_be16(head, 18, 1000)   # unitsPerEm
+	_put_be16(head, 40, 600)    # xMax
+	_put_be16(head, 42, 800)    # yMax
+	_put_be16(head, 46, 8)      # lowestRecPPEM
+	_put_be16(head, 48, 2)      # fontDirectionHint
+	_put_be16(head, 50, 0)      # indexToLocFormat = short
+
+	var hhea := PackedByteArray()
+	hhea.resize(36)
+	_put_be32(hhea, 0, 0x00010000)
+	_put_be16(hhea, 4, 800)     # ascender
+	_put_be16(hhea, 6, (-200) & 0xFFFF) # descender
+	_put_be16(hhea, 10, 600)    # advanceWidthMax
+	_put_be16(hhea, 34, 2)      # numberOfHMetrics
+
+	var hmtx := PackedByteArray()
+	hmtx.resize(8)
+	_put_be16(hmtx, 0, 500)
+	_put_be16(hmtx, 4, 600)
+
+	var loca := PackedByteArray()
+	loca.resize(6) # 3 short offsets (numGlyphs + 1)
+
+	var maxp := PackedByteArray()
+	maxp.resize(32)
+	_put_be32(maxp, 0, 0x00010000)
+	_put_be16(maxp, 4, 2) # numGlyphs = 2 (.notdef, 'A')
+
+	var name_tbl := PackedByteArray()
+	var family := "TestNonCjk".to_ascii_buffer()
+	name_tbl.resize(6 + 12 + family.size())
+	_put_be16(name_tbl, 0, 0)
+	_put_be16(name_tbl, 2, 1)
+	_put_be16(name_tbl, 4, 18)
+	_put_be16(name_tbl, 6, 1) # Mac Roman
+	_put_be16(name_tbl, 8, 0)
+	_put_be16(name_tbl, 10, 0)
+	_put_be16(name_tbl, 12, 1) # Family name
+	_put_be16(name_tbl, 14, family.size())
+	_put_be16(name_tbl, 16, 0)
+	for i in range(family.size()):
+		name_tbl[18 + i] = family[i]
+
+	var post := PackedByteArray()
+	post.resize(32)
+	_put_be32(post, 0, 0x00030000) # format 3.0
+
+	var tables: Array[Dictionary] = [
+		{"tag": "cmap", "data": cmap},
+		{"tag": "glyf", "data": glyf},
+		{"tag": "head", "data": head},
+		{"tag": "hhea", "data": hhea},
+		{"tag": "hmtx", "data": hmtx},
+		{"tag": "loca", "data": loca},
+		{"tag": "maxp", "data": maxp},
+		{"tag": "name", "data": name_tbl},
+		{"tag": "post", "data": post},
+	]
+	var num_tables := tables.size()
+	var header_size := 12 + num_tables * 16
+	var out := PackedByteArray()
+	out.resize(header_size)
+	_put_be32(out, 0, 0x00010000)
+	_put_be16(out, 4, num_tables)
+	_put_be16(out, 6, 128) # searchRange = 8 * 16
+	_put_be16(out, 8, 3)   # entrySelector = log2(8)
+	_put_be16(out, 10, num_tables * 16 - 128) # rangeShift
+
+	var head_offset := 0
+	for i in range(num_tables):
+		var tbl: Dictionary = tables[i]
+		var tag: String = tbl["tag"]
+		var data: PackedByteArray = tbl["data"]
+		var offset := out.size()
+		if tag == "head":
+			head_offset = offset
+		var rec := 12 + i * 16
+		for j in range(4):
+			out[rec + j] = tag.unicode_at(j)
+		_put_be32(out, rec + 4, _ttf_table_checksum(data))
+		_put_be32(out, rec + 8, offset)
+		_put_be32(out, rec + 12, data.size())
+		out.append_array(data)
+		while out.size() % 4 != 0:
+			out.append(0)
+
+	var total_sum := _ttf_table_checksum(out)
+	_put_be32(out, head_offset + 8, (0xB1B0AFBA - total_sum) & 0xFFFFFFFF)
+	return out
+
+
+func _test_mod_vfs_and_font_integration(base: String, delta_pack_path: String, failures: Array[String]) -> void:
+	# 13a. AppPaths.resolve_mods_dir isolates mobile from user://mobile_data/work/all.
+	var android_mods := AppPaths.resolve_mods_dir(true, false, "/data/user/0/app/mobile_data", "/data/user/0/app/mods")
+	var ios_mods := AppPaths.resolve_mods_dir(false, true, "/var/mobile/App.app", "/var/mobile/Documents/mods")
+	var desktop_mods := AppPaths.resolve_mods_dir(false, false, "/game/pkg", "/user/mods")
+	if android_mods != "/data/user/0/app/mods" or ios_mods != "/var/mobile/Documents/mods" or desktop_mods != "/game/pkg/mods":
+		failures.append("AppPaths.resolve_mods_dir mismatch: android=%s ios=%s desktop=%s" % [android_mods, ios_mods, desktop_mods])
+
+	var mods_root := base.path_join("mods_integration_test")
+	DirAccess.make_dir_recursive_absolute(mods_root)
+
+	# Build a Mod .zip containing:
+	#  - Daseson/data/Picture/base.png (overrides base image in delta pack, must NOT break delta variant.png!)
+	#  - Daseson/data/Picture/title01.png (cross-extension override for Picture/title01.jpg + HD bypass)
+	#  - Daseson/NonCjkMod.ttf (valid ASCII-only TTF without 0x4E2D)
+	var mod_img_base := Image.create(8, 8, false, Image.FORMAT_RGBA8)
+	mod_img_base.fill(Color8(12, 234, 56, 255))
+	var mod_img_title := Image.create(16, 16, false, Image.FORMAT_RGBA8)
+	mod_img_title.fill(Color8(240, 20, 180, 255))
+	var non_cjk_ttf := _build_minimal_ascii_ttf()
+
+	var mod_zip_path := mods_root.path_join("daseson_test.zip")
+	var zp := ZIPPacker.new()
+	if zp.open(mod_zip_path) != OK:
+		failures.append("failed to create test Mod .zip")
+		return
+	zp.start_file("Daseson/data/Picture/base.png")
+	zp.write_file(mod_img_base.save_png_to_buffer())
+	zp.close_file()
+	zp.start_file("Daseson/data/Picture/title01.png")
+	zp.write_file(mod_img_title.save_png_to_buffer())
+	zp.close_file()
+	zp.start_file("Daseson/NonCjkMod.ttf")
+	zp.write_file(non_cjk_ttf)
+	zp.close_file()
+	zp.close()
+
+	var vfs = ModVfsBridge.new()
+	if not vfs.MountFromModsDir(mods_root, false) or vfs.MountedModCount != 1:
+		failures.append("ModVfsBridge failed to mount test Mod .zip (mounted=%d)" % vfs.MountedModCount)
+		return
+
+	# 13b. Mod overrides base image while untouched WOLFDLT2 delta variant.png still reconstructs cleanly.
+	OS.set_environment("LWsmf_MEDIA_PAK", delta_pack_path)
+	var mod_delta_db := AssetDB.new(base)
+	OS.set_environment("LWsmf_MEDIA_PAK", "")
+	mod_delta_db.set_mod_vfs(vfs)
+
+	var base_tex := mod_delta_db.texture("Picture/base.png")
+	if base_tex == null:
+		failures.append("Mod override Picture/base.png must decode")
+	else:
+		var base_px := base_tex.get_image().get_pixel(0, 0)
+		if not is_equal_approx(base_px.r, 12.0 / 255.0) or not is_equal_approx(base_px.g, 234.0 / 255.0) or not is_equal_approx(base_px.b, 56.0 / 255.0):
+			failures.append("Mod override Picture/base.png returned wrong pixel: %s" % str(base_px))
+
+	var intact_variant := mod_delta_db.texture("Picture/variant.png")
+	if intact_variant == null:
+		failures.append("Non-overridden WOLFDLT2 Picture/variant.png must still decode when base is modded")
+	else:
+		var var_bg := intact_variant.get_image().get_pixel(0, 0)
+		var var_fg := intact_variant.get_image().get_pixel(5, 6)
+		if not is_equal_approx(var_bg.r, 30.0 / 255.0) or not is_equal_approx(var_fg.r, 200.0 / 255.0):
+			failures.append("Non-overridden WOLFDLT2 delta must keep intact pack reconstruction (bg=%s fg=%s)" % [str(var_bg), str(var_fg)])
+
+	# 13c. Cross-extension Mod hit (Picture/title01.png for Picture/title01.jpg) bypasses media_hd.pak.
+	var hd_stub := _StubHdPak.new()
+	var hd_img := Image.create(32, 32, false, Image.FORMAT_RGBA8)
+	hd_img.fill(Color8(10, 10, 10, 255))
+	hd_stub.files["picture/title01.jpg"] = hd_img.save_png_to_buffer()
+	mod_delta_db.hd_pak = hd_stub
+	mod_delta_db._index_hd_entries({"Picture/title01.jpg": {"path": "picture/title01.jpg", "scale": 2.0}})
+	if not mod_delta_db.hd_path("Picture/title01.jpg").is_empty() or not is_equal_approx(mod_delta_db.hd_scale("Picture/title01.jpg"), 1.0):
+		failures.append("Mod override must suppress hd_path and report hd_scale=1.0")
+	var title_tex := mod_delta_db.texture("Picture/title01.jpg")
+	if title_tex == null:
+		failures.append("Cross-extension Mod override Picture/title01.png must resolve for Picture/title01.jpg")
+	else:
+		var t_px := title_tex.get_image().get_pixel(0, 0)
+		if not is_equal_approx(t_px.r, 240.0 / 255.0) or not is_equal_approx(t_px.b, 180.0 / 255.0):
+			failures.append("Mod override must win over HD pack (pixel=%s)" % str(t_px))
+	if not hd_stub.read_calls.is_empty():
+		failures.append("HD pack Read() must be skipped when Mod overrides the texture (calls=%s)" % str(hd_stub.read_calls))
+
+	# 13d. Non-CJK Mod font is accepted by UiSkin without 0x4E2D rejection, and surfaces in font_status().
+	var prev_font_env := OS.get_environment("LWSMF_FONT_PATH")
+	OS.set_environment("LWSMF_FONT_PATH", "")
+	UiSkin.set_mod_vfs(vfs)
+	var loaded_font: Font = UiSkin.font()
+	var f_status: String = UiSkin.font_status()
+	if loaded_font == null or not f_status.begins_with("mod:daseson_test/noncjkmod.ttf"):
+		failures.append("UiSkin must accept non-CJK Mod font without 0x4E2D rejection (status=%s)" % f_status)
+	UiSkin.set_mod_vfs(null)
+	OS.set_environment("LWSMF_FONT_PATH", prev_font_env)
+
+	# 13e. Safe Boot marker + ImportModZip atomic install without extraction.
+	var import_dest := base.path_join("mods_import_dest")
+	DirAccess.make_dir_recursive_absolute(import_dest)
+	var imp_res: Dictionary = vfs.ImportModZip(import_dest, mod_zip_path, "Daseson Color.zip")
+	if not bool(imp_res.get("ok", false)) or not FileAccess.file_exists(import_dest.path_join("Daseson Color.zip")):
+		failures.append("ModVfsBridge.ImportModZip must copy .zip atomically without extraction: %s" % str(imp_res))
+	vfs.WriteSafeBootMarker(import_dest)
+	if not vfs.HasSafeBootMarker(import_dest):
+		failures.append("WriteSafeBootMarker must create .booting marker")
+	vfs.ClearSafeBootMarker(import_dest)
+	if vfs.HasSafeBootMarker(import_dest):
+		failures.append("ClearSafeBootMarker must remove .booting marker")
+
+	# 13f. PlayOverlays Mod Manager modal, Safe Boot notice, and smart Mod .zip batch routing.
+	var overlays := PlayOverlays.new()
+	add_child(overlays)
+	var batch_mods_dir := base.path_join("mods_batch_dest")
+	DirAccess.make_dir_recursive_absolute(batch_mods_dir)
+	var prev_mods_env := OS.get_environment("LWSMF_MODS_DIR")
+	OS.set_environment("LWSMF_MODS_DIR", batch_mods_dir)
+	var acked_batches: Array[String] = []
+	overlays.import_batch_acknowledged.connect(func(bid: String) -> void: acked_batches.append(bid))
+	overlays.open_save_transfer(base.path_join("dummy_saves"), null)
+	overlays.present_import_batch({
+		"batch_id": "mod_batch_01",
+		"source": "lan_http_upload",
+		"files": [{
+			"staging_path": mod_zip_path,
+			"display_name": "LAN_Daseson.zip",
+			"size_bytes": 128,
+		}],
+		"warnings": [],
+	})
+	if not FileAccess.file_exists(batch_mods_dir.path_join("LAN_Daseson.zip")) or not acked_batches.has("mod_batch_01"):
+		failures.append("present_import_batch must auto-route Mod .zip into mods_dir and ack batch")
+	overlays.close_save_transfer()
+	overlays.open_mod_manager(batch_mods_dir, vfs, true)
+	if not overlays.mod_manager_open() or not overlays.is_modal_open():
+		failures.append("open_mod_manager must open blocking modal")
+	overlays.close_mod_manager()
+	overlays.show_safe_boot_notice(batch_mods_dir, vfs)
+	if not overlays.safe_boot_notice_open() or not overlays.is_modal_open():
+		failures.append("show_safe_boot_notice must open blocking modal")
+	overlays.close_safe_boot_notice()
+	OS.set_environment("LWSMF_MODS_DIR", prev_mods_env)
+	overlays.queue_free()
+
+	vfs.Close()

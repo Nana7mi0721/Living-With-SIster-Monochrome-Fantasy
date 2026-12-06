@@ -4,7 +4,7 @@ namespace Lwsmf.Presentation;
 
 public partial class LanSaveUploadServer : RefCounted
 {
-    internal static string BuildUploadPageHtml(string token)
+    internal static string BuildUploadPageHtml(string token, long maxZipMiB = 128)
     {
         return $$"""
 <!DOCTYPE html>
@@ -73,7 +73,7 @@ public partial class LanSaveUploadServer : RefCounted
 </div>
 <div class="card">
   <h1>局域网存档上传</h1>
-  <p class="hint">支持拖拽或选择 .sav / .rpgsave / .json / .zip 存档（单档上限 32 MiB，ZIP 上限 128 MiB，最多 20 个文件）。请保持游戏停留在扫码页面。</p>
+  <p class="hint">支持拖拽或选择 .sav / .rpgsave / .json / .zip 存档或 Mod 压缩包（单档上限 32 MiB，ZIP 上限 {{maxZipMiB}} MiB，最多 20 个文件）。请保持游戏停留在扫码页面。</p>
   <div id="dropzone" class="dropzone">
     <p>点击选择存档文件，或拖拽文件到此区域</p>
     <div class="sub">Token 已绑定 · 上传过程仅在本地局域网传输</div>
@@ -113,7 +113,7 @@ public partial class LanSaveUploadServer : RefCounted
 
   function renderFiles(files) {
     var MAX_REGULAR_BYTES = 32 * 1024 * 1024;
-    var MAX_ZIP_BYTES = 128 * 1024 * 1024;
+    var MAX_ZIP_BYTES = {{maxZipMiB}} * 1024 * 1024;
     renderToken += 1;
     var myToken = renderToken;
     selectedFiles = [];
