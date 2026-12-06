@@ -8,6 +8,11 @@ Authentication is resolved in order:
   3. `GITHUB_TOKEN` / `GH_TOKEN` environment variables
   4. `gh auth token` (when GitHub CLI is installed and logged in)
   5. `git credential fill` for https://github.com (Windows Credential Manager / Git helper)
+
+Artifact downloads can optionally route through a local **RayBurst** instance
+(Extension API on port 29110 or Aria2 JSON-RPC on port 29100), configured via
+CLI flags, environment variables (`LWSMF_RAYBURST_SECRET` / `RAYBURST_SECRET`),
+or untracked `work/out/rayburst.json`, with automatic fallback to built-in HTTP.
 """
 from __future__ import annotations
 
@@ -26,7 +31,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zipfile
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -67,6 +74,422 @@ class _NoAuthCrossHostRedirectHandler(urllib.request.HTTPRedirectHandler):
             redirected.remove_header("Authorization")
             redirected.remove_header("Accept")
         return redirected
+
+
+class _CaptureRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Capture the first HTTP redirect Location without downloading the payload body."""
+
+    def __init__(self) -> None:
+        self.redirect_url: str | None = None
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        self.redirect_url = newurl
+        return None
+
+
+@dataclass
+class RayBurstConfig:
+    enabled: bool = True
+    host: str = "127.0.0.1"
+    port: int = 29110
+    secret: str = ""
+    rpc_port: int = 29100
+    rpc_secret: str = ""
+    download_dir: str = ""
+    source: str = "none"
+
+    @property
+    def has_credentials(self) -> bool:
+        return self.enabled and bool(self.secret or self.rpc_secret)
+
+
+def _detect_rayburst_default_dir() -> str:
+    """Read only the non-secret default download folder preference from RayBurst if present."""
+    candidates: list[Path] = []
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA", "").strip()
+        if appdata:
+            candidates.append(Path(appdata) / "dev.aninsomniacy.rayburst/system.json")
+    else:
+        xdg = os.environ.get("XDG_CONFIG_HOME", "").strip() or str(Path.home() / ".config")
+        candidates.append(Path(xdg) / "dev.aninsomniacy.rayburst/system.json")
+        candidates.append(Path.home() / "Library/Application Support/dev.aninsomniacy.rayburst/system.json")
+
+    for sys_json in candidates:
+        if not sys_json.is_file():
+            continue
+        try:
+            data = json.loads(sys_json.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            raw_dir = str(data.get("dir") or "").strip()
+            if raw_dir:
+                return raw_dir
+    return str(Path.home() / "Downloads")
+
+
+def resolve_rayburst_config(
+    repo_root: Path,
+    *,
+    explicit_secret: str = "",
+    explicit_port: int | None = None,
+    explicit_rpc_secret: str = "",
+    explicit_rpc_port: int | None = None,
+    explicit_dir: str = "",
+    disable: bool = False,
+) -> RayBurstConfig:
+    """Resolve RayBurst API/RPC configuration from CLI, env, and untracked work/out/rayburst.json."""
+    cfg = RayBurstConfig(enabled=not disable)
+    if disable:
+        cfg.source = "disabled"
+        return cfg
+
+    sources: list[str] = []
+    file_path = repo_root / "work/out/rayburst.json"
+    if file_path.is_file():
+        try:
+            raw = json.loads(file_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = {}
+        if isinstance(raw, dict):
+            if raw.get("enabled") is False:
+                cfg.enabled = False
+            if raw.get("host"):
+                cfg.host = str(raw["host"]).strip() or cfg.host
+            if isinstance(raw.get("port"), int) and raw["port"] > 0:
+                cfg.port = int(raw["port"])
+            if raw.get("secret"):
+                cfg.secret = str(raw["secret"]).strip()
+            if isinstance(raw.get("rpc_port"), int) and raw["rpc_port"] > 0:
+                cfg.rpc_port = int(raw["rpc_port"])
+            if raw.get("rpc_secret"):
+                cfg.rpc_secret = str(raw["rpc_secret"]).strip()
+            if raw.get("download_dir"):
+                cfg.download_dir = str(raw["download_dir"]).strip()
+            sources.append("work/out/rayburst.json")
+
+    env_disable = os.environ.get("LWSMF_NO_RAYBURST", "").strip().lower()
+    if env_disable in ("1", "true", "yes", "on"):
+        cfg.enabled = False
+        cfg.source = "env:LWSMF_NO_RAYBURST"
+        return cfg
+
+    for env_key in ("LWSMF_RAYBURST_SECRET", "RAYBURST_SECRET"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            cfg.secret = val
+            sources.append(f"env:{env_key}")
+            break
+    for env_key in ("LWSMF_RAYBURST_RPC_SECRET", "RAYBURST_RPC_SECRET"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            cfg.rpc_secret = val
+            sources.append(f"env:{env_key}")
+            break
+    for env_key in ("LWSMF_RAYBURST_PORT", "RAYBURST_PORT"):
+        val = os.environ.get(env_key, "").strip()
+        if val.isdigit() and int(val) > 0:
+            cfg.port = int(val)
+            break
+    for env_key in ("LWSMF_RAYBURST_RPC_PORT", "RAYBURST_RPC_PORT"):
+        val = os.environ.get(env_key, "").strip()
+        if val.isdigit() and int(val) > 0:
+            cfg.rpc_port = int(val)
+            break
+    for env_key in ("LWSMF_RAYBURST_DIR", "RAYBURST_DOWNLOAD_DIR"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            cfg.download_dir = val
+            break
+
+    if explicit_secret.strip():
+        cfg.secret = explicit_secret.strip()
+        sources.append("cli")
+    if explicit_port is not None and explicit_port > 0:
+        cfg.port = explicit_port
+    if explicit_rpc_secret.strip():
+        cfg.rpc_secret = explicit_rpc_secret.strip()
+        if "cli" not in sources:
+            sources.append("cli")
+    if explicit_rpc_port is not None and explicit_rpc_port > 0:
+        cfg.rpc_port = explicit_rpc_port
+    if explicit_dir.strip():
+        cfg.download_dir = explicit_dir.strip()
+
+    if not cfg.download_dir:
+        cfg.download_dir = _detect_rayburst_default_dir()
+    cfg.source = ", ".join(dict.fromkeys(sources)) if sources else "none"
+    return cfg
+
+
+def save_local_rayburst_config(
+    repo_root: Path,
+    *,
+    secret: str = "",
+    port: int = 29110,
+    rpc_port: int = 29100,
+    download_dir: str = "",
+    enabled: bool = True,
+) -> Path:
+    path = repo_root / "work/out/rayburst.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except (OSError, ValueError):
+            existing = {}
+    existing["enabled"] = bool(enabled)
+    existing["port"] = int(port)
+    existing["rpc_port"] = int(rpc_port)
+    if secret.strip():
+        existing["secret"] = secret.strip()
+    if download_dir.strip():
+        existing["download_dir"] = download_dir.strip()
+    content = json.dumps(existing, ensure_ascii=False, indent=2) + "\n"
+    if os.name != "nt":
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.chmod(path, 0o600)
+    else:
+        path.write_text(content, encoding="utf-8")
+    return path
+
+
+class RayBurstDownloader:
+    """Download pre-signed artifact URLs via local RayBurst RPC or Extension API."""
+
+    def __init__(self, cfg: RayBurstConfig) -> None:
+        self.cfg = cfg
+
+    @property
+    def base_url(self) -> str:
+        return f"http://{self.cfg.host}:{self.cfg.port}"
+
+    @property
+    def rpc_url(self) -> str:
+        return f"http://{self.cfg.host}:{self.cfg.rpc_port}/jsonrpc"
+
+    def _ext_request(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        timeout: float = 10.0,
+    ) -> Any:
+        headers = {"Authorization": f"Bearer {self.cfg.secret}", "Accept": "application/json"}
+        data: bytes | None = None
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace").strip()
+            raise GitHubCIError(f"RayBurst Extension API {method} {path} failed (HTTP {exc.code}): {detail}") from exc
+        except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+            raise GitHubCIError(f"RayBurst Extension API {method} {path} error: {exc}") from exc
+
+    def _rpc_call(self, method: str, params: list[Any], *, timeout: float = 10.0) -> Any:
+        full_params = [f"token:{self.cfg.rpc_secret}", *params] if self.cfg.rpc_secret else list(params)
+        body = json.dumps({"jsonrpc": "2.0", "id": "lwsmf", "method": method, "params": full_params}).encode("utf-8")
+        req = urllib.request.Request(
+            self.rpc_url,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+            raise GitHubCIError(f"RayBurst RPC {method} error: {exc}") from exc
+        if isinstance(parsed, dict) and parsed.get("error"):
+            err = parsed["error"]
+            raise GitHubCIError(f"RayBurst RPC {method} error: {err}")
+        return parsed.get("result") if isinstance(parsed, dict) else parsed
+
+    def check_capabilities(self) -> dict[str, Any]:
+        data = self._ext_request("GET", "/downloads/capabilities", timeout=3.0)
+        if not isinstance(data, dict) or data.get("product") != "rayburst":
+            raise GitHubCIError(f"Unexpected RayBurst capabilities payload: {data!r}")
+        return data
+
+    def probe_available(self) -> tuple[bool, str]:
+        if not self.cfg.has_credentials:
+            return False, "not configured"
+        if self.cfg.rpc_secret:
+            try:
+                ver = self._rpc_call("aria2.getVersion", [], timeout=2.0)
+                if isinstance(ver, dict):
+                    return True, f"rpc:{self.cfg.rpc_port}"
+            except GitHubCIError:
+                pass
+        if self.cfg.secret:
+            try:
+                caps = self.check_capabilities()
+                return True, f"ext:{self.cfg.port} (v{caps.get('protocolVersion', '?')})"
+            except GitHubCIError as exc:
+                return False, str(exc)
+        return False, "unreachable"
+
+    def _download_via_rpc(self, url: str, dest: Path, *, timeout_seconds: int = 1800) -> bool:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        options = {"dir": str(dest.parent.resolve()), "out": dest.name}
+        gid = self._rpc_call("aria2.addUri", [[url], options], timeout=15.0)
+        if not isinstance(gid, str) or not gid:
+            raise GitHubCIError(f"RayBurst RPC aria2.addUri did not return a gid: {gid!r}")
+        print(f"RayBurst RPC task queued (gid={gid}) -> {dest}", flush=True)
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout_seconds:
+            info = self._rpc_call("aria2.tellStatus", [gid], timeout=10.0)
+            if isinstance(info, dict):
+                status = str(info.get("status") or "")
+                if status == "complete":
+                    if dest.is_file() and dest.stat().st_size > 0:
+                        return True
+                    files = info.get("files") or []
+                    if files and isinstance(files[0], dict) and files[0].get("path"):
+                        src_path = Path(str(files[0]["path"]))
+                        if src_path.is_file() and src_path.resolve() != dest.resolve():
+                            shutil.move(str(src_path), str(dest))
+                            return True
+                    raise GitHubCIError(f"RayBurst RPC completed task {gid} but file is missing at {dest}")
+                if status in ("error", "removed"):
+                    raise GitHubCIError(
+                        f"RayBurst RPC task {gid} failed (status={status}): {info.get('errorMessage') or 'unknown'}"
+                    )
+            time.sleep(1.0)
+        raise GitHubCIError(f"RayBurst RPC task {gid} timed out after {timeout_seconds}s")
+
+    def _resolve_completed_ext_file(self, task: dict[str, Any], unique_name: str) -> Path | None:
+        task_name = str(task.get("name") or "").strip() or unique_name
+        search_dirs: list[Path] = []
+        if self.cfg.download_dir:
+            search_dirs.append(Path(self.cfg.download_dir))
+        detected = Path(_detect_rayburst_default_dir())
+        if detected not in search_dirs:
+            search_dirs.append(detected)
+        home_dl = Path.home() / "Downloads"
+        if home_dl not in search_dirs:
+            search_dirs.append(home_dl)
+
+        for d in search_dirs:
+            for cand_name in dict.fromkeys((task_name, unique_name)):
+                cand = d / cand_name
+                if cand.is_file() and cand.stat().st_size > 0:
+                    return cand
+        return None
+
+    def _download_via_extension_api(
+        self,
+        url: str,
+        dest: Path,
+        filename_hint: str,
+        *,
+        timeout_seconds: int = 1800,
+    ) -> bool:
+        self.check_capabilities()
+        unique_name = f"lwsmf-ci-{uuid.uuid4().hex[:8]}-{Path(filename_hint).name}"
+        payload = {
+            "url": url,
+            "filename": unique_name,
+            "filenameSource": "browser",
+            "verify": False,
+            "ack": "final",
+        }
+        print(f"Submitting download to RayBurst Extension API ({self.base_url})...", flush=True)
+        resp = self._ext_request("POST", "/add", payload, timeout=130.0)
+        if not isinstance(resp, dict):
+            raise GitHubCIError(f"Invalid RayBurst /add response: {resp!r}")
+        action = str(resp.get("action") or "")
+        gid = str(resp.get("gid") or "")
+        if action == "cancelled":
+            raise GitHubCIError("RayBurst download was cancelled in the desktop dialog")
+        if action == "fallback":
+            raise GitHubCIError(f"RayBurst requested browser fallback: {resp.get('reason') or 'unknown'}")
+        if action not in ("added", "accepted"):
+            raise GitHubCIError(f"Unexpected RayBurst /add action: {resp!r}")
+
+        print(f"RayBurst accepted task ({action}, gid={gid or '-'}) -> locating {unique_name}...", flush=True)
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout_seconds:
+            tasks_data = self._ext_request("GET", "/tasks", timeout=10.0)
+            tasks = tasks_data.get("tasks") if isinstance(tasks_data, dict) else []
+            matched: dict[str, Any] | None = None
+            for item in tasks or []:
+                if not isinstance(item, dict):
+                    continue
+                if gid and str(item.get("gid") or "") == gid:
+                    matched = item
+                    break
+                if not gid and str(item.get("name") or "") == unique_name:
+                    matched = item
+                    break
+            if matched is not None:
+                status = str(matched.get("status") or "")
+                if status == "complete":
+                    src = self._resolve_completed_ext_file(matched, unique_name)
+                    if src is None:
+                        raise GitHubCIError(
+                            f"RayBurst completed '{matched.get('name')}', but file was not found under "
+                            f"{self.cfg.download_dir or 'RayBurst download folder'} (check --rayburst-dir)"
+                        )
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_dest = dest.with_name(dest.name + ".tmp")
+                    try:
+                        shutil.move(str(src), str(tmp_dest))
+                        os.replace(tmp_dest, dest)
+                    finally:
+                        if tmp_dest.exists():
+                            tmp_dest.unlink(missing_ok=True)
+                    return True
+                if status in ("error", "removed"):
+                    raise GitHubCIError(f"RayBurst download failed (gid={matched.get('gid')}, status={status})")
+            time.sleep(1.0)
+        raise GitHubCIError(f"Timed out waiting for RayBurst download completion after {timeout_seconds}s")
+
+    def download_to(self, url: str, dest: Path, filename_hint: str) -> bool:
+        if not self.cfg.has_credentials:
+            return False
+        if self.cfg.rpc_secret:
+            try:
+                if self._download_via_rpc(url, dest):
+                    return True
+            except GitHubCIError:
+                if not self.cfg.secret:
+                    raise
+        if self.cfg.secret:
+            return self._download_via_extension_api(url, dest, filename_hint)
+        return False
+
+
+def inspect_rayburst(repo_root: Path) -> dict[str, Any]:
+    """Non-blocking status check for dashboards and diagnostics."""
+    cfg = resolve_rayburst_config(repo_root)
+    if not cfg.enabled:
+        return {"enabled": False, "configured": False, "reachable": False, "detail": "disabled", "download_dir": cfg.download_dir}
+    if not cfg.has_credentials:
+        return {"enabled": True, "configured": False, "reachable": False, "detail": "not configured", "download_dir": cfg.download_dir}
+    ok, detail = RayBurstDownloader(cfg).probe_available()
+    return {
+        "enabled": True,
+        "configured": True,
+        "reachable": ok,
+        "port": cfg.port,
+        "rpc_port": cfg.rpc_port,
+        "source": cfg.source,
+        "detail": detail,
+        "download_dir": cfg.download_dir,
+    }
 
 
 def parse_github_repo_from_remote(url: str) -> str | None:
@@ -225,11 +648,13 @@ class GitHubActionsClient:
         *,
         max_attempts: int = 4,
         retry_base_delay: float = 0.75,
+        rayburst: RayBurstDownloader | None = None,
     ) -> None:
         self.repo = repo
         self.token = token
         self.max_attempts = max(1, max_attempts)
         self.retry_base_delay = max(0.0, retry_base_delay)
+        self.rayburst = rayburst
         self._opener = urllib.request.build_opener(_NoAuthCrossHostRedirectHandler)
 
     def _headers(self, accept: str = "application/vnd.github+json") -> dict[str, str]:
@@ -313,7 +738,51 @@ class GitHubActionsClient:
                     continue
                 raise GitHubCIError(f"GitHub API returned an incomplete JSON response ({path}): {exc}") from exc
 
+    def resolve_redirect_url(self, url: str) -> str:
+        """Resolve GitHub artifact download 302 redirect to a pre-signed direct URL without reading the payload."""
+        handler = _CaptureRedirectHandler()
+        opener = urllib.request.build_opener(handler)
+        for attempt in range(1, self.max_attempts + 1):
+            req = urllib.request.Request(url, headers=self._headers(), method="GET")
+            try:
+                with opener.open(req, timeout=30) as resp:
+                    return handler.redirect_url or resp.geturl() or url
+            except urllib.error.HTTPError as exc:
+                loc = handler.redirect_url or (exc.headers.get("Location") if exc.headers else None)
+                if exc.code in (301, 302, 303, 307, 308) and loc:
+                    exc.close()
+                    return urllib.parse.urljoin(url, loc)
+                if exc.code in RETRYABLE_HTTP_STATUS and attempt < self.max_attempts:
+                    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                    exc.close()
+                    self._retry_delay(attempt, retry_after)
+                    continue
+                raise GitHubCIError(f"Failed to resolve artifact redirect URL (HTTP {exc.code})") from exc
+            except (*RETRYABLE_TRANSPORT_ERRORS, urllib.error.URLError) as exc:
+                if attempt < self.max_attempts:
+                    self._retry_delay(attempt)
+                    continue
+                reason = getattr(exc, "reason", str(exc))
+                raise GitHubCIError(
+                    f"Network error resolving artifact redirect: {type(exc).__name__}: {reason}"
+                ) from exc
+        return url
+
     def download_file(self, url: str, dest: Path) -> None:
+        if self.rayburst is not None and self.rayburst.cfg.has_credentials:
+            ok_rb, _detail = self.rayburst.probe_available()
+            if ok_rb:
+                try:
+                    direct_url = self.resolve_redirect_url(url)
+                    if self.rayburst.download_to(direct_url, dest, dest.name):
+                        return
+                except GitHubCIError as exc:
+                    print(
+                        f"WARNING: RayBurst download failed ({exc}); falling back to built-in HTTP...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
         for attempt in range(1, self.max_attempts + 1):
             req = urllib.request.Request(url, headers=self._headers(), method="GET")
             try:
@@ -378,7 +847,7 @@ class GitHubActionsClient:
         self,
         workflow: str,
         ref: str,
-        version: str = "0.1.0",
+        version: str = "0.1.1",
         *,
         use_custom_template: bool = True,
         inputs: dict[str, Any] | None = None,
@@ -494,8 +963,9 @@ def download_run_ipa(
 
     size_mb = int(chosen.get("size_in_bytes") or 0) / (1024 * 1024)
     print(f"Downloading artifact {chosen.get('name')} ({size_mb:.2f} MiB) from run #{run_id}...", flush=True)
+    safe_art = re.sub(r"[^A-Za-z0-9._-]+", "-", str(chosen.get("name") or f"LWSMF-{version}-ios-arm64")).strip("-")
     with tempfile.TemporaryDirectory(prefix="lwsmf-gh-art-") as tmp:
-        art_zip = Path(tmp) / "artifact.zip"
+        art_zip = Path(tmp) / f"{safe_art}-run{run_id}.zip"
         client.download_file(dl_url, art_zip)
         return extract_ipa_from_artifact_zip(art_zip, out_dir)
 
@@ -686,8 +1156,9 @@ def download_custom_templates(
             raise GitHubCIError(f"Artifact {art_name} has no archive_download_url")
         size_mb = int(chosen.get("size_in_bytes") or 0) / (1024 * 1024)
         print(f"Downloading custom template {art_name} ({size_mb:.2f} MiB) from run #{run_id}...", flush=True)
+        safe_art = re.sub(r"[^A-Za-z0-9._-]+", "-", art_name).strip("-")
         with tempfile.TemporaryDirectory(prefix=f"lwsmf-tpl-{plat}-") as tmp:
-            art_zip = Path(tmp) / "artifact.zip"
+            art_zip = Path(tmp) / f"{safe_art}-run{run_id}.zip"
             client.download_file(dl_url, art_zip)
             downloaded[plat] = extract_template_from_artifact_zip(art_zip, filename, out_root / plat)
     if not downloaded:
@@ -772,12 +1243,18 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--status", action="store_true", help="Show detected repo/branch/token source and recent workflow runs")
     parser.add_argument("--repo", default=detected_repo or "", help="GitHub repository owner/name (default: git origin)")
     parser.add_argument("--ref", default=detected_branch, help="Branch or tag ref for --trigger / --trigger-templates")
-    parser.add_argument("--version", default="0.1.0", help="Package version input / expected artifact version")
+    parser.add_argument("--version", default="0.1.1", help="Package version input / expected artifact version")
     parser.add_argument("--official-template", action="store_true", help="Pass use_custom_template=false to ios-unsigned.yml")
     parser.add_argument("--template-platform", choices=("all", "windows", "android", "ios"), default="all", help="Target platform(s) for custom-templates.yml")
     parser.add_argument("--workflow", default=DEFAULT_WORKFLOW, help="Workflow file name")
     parser.add_argument("--out-dir", type=Path, default=None, help="Output directory (default: work/out/ios_ci/<version> or work/out/templates)")
     parser.add_argument("--token", default="", help="Optional GitHub token (otherwise auto-detected)")
+    parser.add_argument("--rayburst-secret", default="", help="Optional RayBurst Extension API secret (port 29110)")
+    parser.add_argument("--rayburst-port", type=int, default=None, help="Optional RayBurst Extension API port (default: 29110)")
+    parser.add_argument("--rayburst-rpc-secret", default="", help="Optional RayBurst Aria2 RPC secret (port 29100)")
+    parser.add_argument("--rayburst-rpc-port", type=int, default=None, help="Optional RayBurst RPC port (default: 29100)")
+    parser.add_argument("--rayburst-dir", default="", help="Optional RayBurst download directory override")
+    parser.add_argument("--no-rayburst", action="store_true", help="Disable RayBurst and use built-in HTTP download")
     parser.add_argument("--poll-interval", type=int, default=15, help="Polling interval in seconds")
     parser.add_argument(
         "--timeout",
@@ -791,10 +1268,34 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: unable to detect GitHub repository from git origin; pass --repo owner/name", file=sys.stderr)
         return 2
 
+    rb_cfg = resolve_rayburst_config(
+        repo_root,
+        explicit_secret=args.rayburst_secret,
+        explicit_port=args.rayburst_port,
+        explicit_rpc_secret=args.rayburst_rpc_secret,
+        explicit_rpc_port=args.rayburst_rpc_port,
+        explicit_dir=args.rayburst_dir,
+        disable=args.no_rayburst,
+    )
+
     try:
         client, source = select_working_client(args.repo, repo_root, args.token)
+        if rb_cfg.has_credentials:
+            client.rayburst = RayBurstDownloader(rb_cfg)
         if args.status:
+            rb_info = inspect_rayburst(repo_root) if not (args.rayburst_secret or args.no_rayburst) else {
+                "enabled": rb_cfg.enabled,
+                "configured": rb_cfg.has_credentials,
+                "reachable": RayBurstDownloader(rb_cfg).probe_available()[0] if rb_cfg.has_credentials else False,
+                "port": rb_cfg.port,
+                "download_dir": rb_cfg.download_dir,
+            }
             print(f"GITHUB_CI_STATUS repo={client.repo} ref={args.ref} token_source={source}")
+            print(
+                f"RAYBURST_STATUS enabled={rb_info.get('enabled')} configured={rb_info.get('configured')} "
+                f"reachable={rb_info.get('reachable')} port={rb_info.get('port', rb_cfg.port)} "
+                f"dir={rb_info.get('download_dir') or '-'}"
+            )
             runs = client.list_workflow_runs(args.workflow, per_page=5)
             for r in runs:
                 print(

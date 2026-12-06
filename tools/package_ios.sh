@@ -10,7 +10,7 @@ cd "$ROOT"
 # shellcheck source=tools/lib_release_common.sh
 source "$ROOT/tools/lib_release_common.sh"
 
-VERSION="0.1.0"
+VERSION="0.1.1"
 OUT_DIR=""
 GAME_DATA_DIR=""
 WORK_ALL_DIR=""
@@ -33,7 +33,7 @@ usage() {
   cat <<'EOF'
 Usage: tools/package_ios.sh [options]
 
-  --version V        package version (default: 0.1.0)
+  --version V        package version (default: 0.1.1)
   --out-dir DIR      output directory (default: dist/ios/<version>)
   --game-data DIR    optional game_data directory to inject after build
   --work-all DIR     optional work/all directory (requires --game-data)

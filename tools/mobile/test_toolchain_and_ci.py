@@ -2,10 +2,14 @@
 """Unit tests for repository privacy audit, toolchain env probing, and CI checks."""
 from __future__ import annotations
 
+import http.server
+import io
+import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -207,6 +211,138 @@ class ToolchainAndCiTest(unittest.TestCase):
         self.assertIn('discover -s tools/mobile -p "test_*.py"', ci_yml)
         self.assertIn('discover -s tools -p "test_*.py"', ci_yml)
         self.assertIn('discover -s converter/tests -p "test_*.py"', ci_yml)
+
+    def test_rayburst_extension_api_download_redirect_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rb_dl_dir = root / "rayburst_downloads"
+            rb_dl_dir.mkdir(parents=True)
+            artifact_bytes = b"PK\x03\x04rayburst-test-payload-0.1.1"
+            state: dict[str, object] = {"ext_action": "added", "add_urls": [], "last_task_name": ""}
+
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: object) -> None:
+                    return
+
+                def do_GET(self) -> None:  # noqa: N802
+                    if self.path == "/downloads/capabilities":
+                        if self.headers.get("Authorization") != "Bearer test-rb-secret":
+                            self.send_response(401)
+                            self.end_headers()
+                            return
+                        body = json.dumps({"product": "rayburst", "protocolVersion": 3}).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    if self.path == "/tasks":
+                        task_name = str(state["last_task_name"])
+                        tasks = (
+                            [{"gid": "gid-1", "name": task_name, "status": "complete"}]
+                            if task_name
+                            else []
+                        )
+                        body = json.dumps({"tasks": tasks}).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    if self.path == "/gh/archive.zip":
+                        self.send_response(302)
+                        self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/blob/artifact.zip")
+                        self.end_headers()
+                        return
+                    if self.path == "/blob/artifact.zip":
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(artifact_bytes)))
+                        self.end_headers()
+                        self.wfile.write(artifact_bytes)
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+                def do_POST(self) -> None:  # noqa: N802
+                    if self.path == "/add":
+                        if self.headers.get("Authorization") != "Bearer test-rb-secret":
+                            self.send_response(401)
+                            self.end_headers()
+                            return
+                        length = int(self.headers.get("Content-Length") or "0")
+                        payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                        urls = state["add_urls"]
+                        assert isinstance(urls, list)
+                        urls.append(payload["url"])
+                        fname = str(payload["filename"])
+                        action = str(state["ext_action"])
+                        if action == "added":
+                            state["last_task_name"] = fname
+                            (rb_dl_dir / fname).write_bytes(artifact_bytes)
+                            resp = {"action": "added", "gid": "gid-1"}
+                        else:
+                            resp = {"action": action, "gid": ""}
+                        body = json.dumps(resp).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            port = server.server_port
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                github_ios_ci.save_local_rayburst_config(
+                    root,
+                    secret="test-rb-secret",
+                    port=port,
+                    rpc_port=port + 1,
+                    download_dir=str(rb_dl_dir),
+                    enabled=True,
+                )
+                rb_cfg = github_ios_ci.resolve_rayburst_config(root)
+                self.assertTrue(rb_cfg.has_credentials)
+                self.assertEqual(rb_cfg.download_dir, str(rb_dl_dir))
+                info = github_ios_ci.inspect_rayburst(root)
+                self.assertTrue(info["reachable"])
+
+                client = github_ios_ci.GitHubActionsClient(
+                    "owner/repo",
+                    "gh-tok",
+                    max_attempts=1,
+                    retry_base_delay=0.0,
+                    rayburst=github_ios_ci.RayBurstDownloader(rb_cfg),
+                )
+                dest1 = root / "out1/LWSMF-0.1.1-ios-arm64-run1.zip"
+                dest1.parent.mkdir(parents=True)
+                client.download_file(f"http://127.0.0.1:{port}/gh/archive.zip", dest1)
+                self.assertEqual(dest1.read_bytes(), artifact_bytes)
+                self.assertEqual(
+                    state["add_urls"],
+                    [f"http://127.0.0.1:{port}/blob/artifact.zip"],
+                )
+
+                # If user cancels or RayBurst declines, fall back transparently to built-in HTTP.
+                state["ext_action"] = "cancelled"
+                dest2 = root / "out2/LWSMF-0.1.1-ios-arm64-run2.zip"
+                dest2.parent.mkdir(parents=True)
+                with mock.patch("sys.stderr", new=io.StringIO()):
+                    client.download_file(f"http://127.0.0.1:{port}/gh/archive.zip", dest2)
+                self.assertEqual(dest2.read_bytes(), artifact_bytes)
+
+                disabled = github_ios_ci.resolve_rayburst_config(root, disable=True)
+                self.assertFalse(disabled.enabled)
+                self.assertFalse(disabled.has_credentials)
+            finally:
+                server.shutdown()
+                server.server_close()
 
 
 if __name__ == "__main__":

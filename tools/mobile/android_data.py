@@ -343,7 +343,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--allow-missing-font", action="store_true", help="Allow staging without Lolita.ttf")
         p.add_argument("--brotli", action="store_true", help="Compress large game_data JSONs as .json.br")
         if name == "stage":
-            p.add_argument("--version", default="0.1.0")
+            p.add_argument("--version", default="0.1.1")
             p.add_argument("--dest", type=Path, default=REPO_ROOT / "godot/mobile_data")
             p.add_argument("--allow-temp", action="store_true")
 

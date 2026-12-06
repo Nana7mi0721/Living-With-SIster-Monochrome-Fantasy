@@ -24,7 +24,7 @@ GODOT_BIN="$(to_posix_path "${GODOT_BIN:-${GODOT:-$(command -v godot 2>/dev/null
 DOTNET_BIN="$(to_posix_path "${DOTNET_BIN:-${DOTNET:-$(command -v dotnet 2>/dev/null || true)}}")"
 PYTHON_BIN="${PYTHON_BIN:-${PYTHON:-$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)}}"
 
-VERSION="0.1.0"
+VERSION="0.1.1"
 WINDOWS_APP_NAME="妹相随～黑白世界的缤纷冒险～"
 DEMO=false
 LOSSLESS=false

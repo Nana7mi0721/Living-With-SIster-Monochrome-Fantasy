@@ -9,7 +9,7 @@ cd "$ROOT"
 # shellcheck source=tools/lib_release_common.sh
 source "$ROOT/tools/lib_release_common.sh"
 
-VERSION="0.1.0"
+VERSION="0.1.1"
 APP_LABEL="妹相随"
 LOSSLESS=false
 DELTA=false
@@ -103,7 +103,7 @@ usage() {
   cat <<'EOF'
 Usage: tools/package_android.sh [options]
 
-  --version V       package version (default: 0.1.0)
+  --version V       package version (default: 0.1.1)
   --lossless        repack media.pak with pixel-exact lossless WebP (standard release name)
   --delta           enable WOLFDLT2 lossless delta compression (requires --lossless)
   --brotli          compress large game_data JSONs as .json.br

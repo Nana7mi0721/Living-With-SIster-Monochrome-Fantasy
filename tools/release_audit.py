@@ -2,7 +2,7 @@
 """Release payload & repository hygiene audit for LWSMF.
 
 Usage:
-  python tools/release_audit.py --dist dist/LWSMF-0.1.0-windows-x64
+  python tools/release_audit.py --dist dist/LWSMF-0.1.1-windows-x64
   python tools/release_audit.py --repo-scan
 """
 from __future__ import annotations
@@ -387,7 +387,7 @@ def repo_scan(repo_root: Path) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Audit LWSMF release staging or repo privacy hygiene")
-    parser.add_argument("--dist", default="dist/LWSMF-0.1.0-windows-x64", help="release directory to audit")
+    parser.add_argument("--dist", default="dist/LWSMF-0.1.1-windows-x64", help="release directory to audit")
     parser.add_argument("--repo-scan", action="store_true", help="scan tracked production/tool/core-doc files for leaks")
     parser.add_argument("--asset-audit", action="store_true", help="cross-check game_data/programs.json against work/all/media.pak")
     parser.add_argument("--strict", action="store_true", help="fail non-zero if --asset-audit finds any unreferenced/stub misses")

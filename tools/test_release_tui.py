@@ -846,6 +846,53 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                     )
                     self.assertEqual(proc_slim.returncode, 2, msg=(rel_sh, proc_slim.stdout, proc_slim.stderr))
 
+    def test_resolve_effective_ios_ipa_falls_back_from_stale_or_missing_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ipa_010 = root / "work/out/ios_ci/0.1.0/LWSMF-0.1.0-ios-arm64.ipa"
+            ipa_011 = root / "work/out/ios_ci/0.1.1/LWSMF-0.1.1-ios-arm64.ipa"
+            ipa_011.parent.mkdir(parents=True, exist_ok=True)
+            ipa_011.write_bytes(b"PK\x03\x04011")
+
+            pub_dir = root / "work/all/_publish"
+            pub_dir.mkdir(parents=True, exist_ok=True)
+            (pub_dir / "icon_mobile.jpg").write_bytes(b"jpg")
+
+            fake_env = {
+                "game_data_ok": True,
+                "projects_ok": True,
+                "media_pak": {"exists": True, "bytes": 100, "entries": 1, "has_mapchip": False, "error": ""},
+                "ios_engine_ipas": [ipa_011],
+                "ios_icon_path": pub_dir / "icon_mobile.jpg",
+                "font_path": None,
+                "publish_missing": [],
+                "publish_dir": pub_dir,
+            }
+
+            # Missing old 0.1.0 path must auto-fallback to existing 0.1.1 IPA.
+            cfg_missing = release_tui.ReleaseConfig(version="0.1.1", ios_engine_ipa=str(ipa_010))
+            self.assertEqual(release_tui.resolve_effective_ios_ipa(cfg_missing, fake_env), str(ipa_011))
+            self.assertEqual(release_tui.validate_target_readiness("ios", cfg_missing, fake_env), [])
+            ios_cmd, _, ios_warns = release_tui.build_platform_plan("ios", cfg_missing, fake_env, root)
+            self.assertIn(str(ipa_011), ios_cmd)
+            self.assertEqual(ios_warns, [])
+
+            # Existing 0.1.0 IPA when version is 0.1.1 and 0.1.1 IPA exists must prefer 0.1.1 IPA.
+            ipa_010.parent.mkdir(parents=True, exist_ok=True)
+            ipa_010.write_bytes(b"PK\x03\x04010")
+            self.assertEqual(release_tui.resolve_effective_ios_ipa(cfg_missing, fake_env), str(ipa_011))
+
+            # Explicit custom-named IPA that exists on disk is preserved.
+            custom_ipa = root / "custom_engine.ipa"
+            custom_ipa.write_bytes(b"PK\x03\x04custom")
+            cfg_custom = release_tui.ReleaseConfig(version="0.1.1", ios_engine_ipa=str(custom_ipa))
+            self.assertEqual(release_tui.resolve_effective_ios_ipa(cfg_custom, fake_env), str(custom_ipa))
+
+            # RayBurst secrets must be redacted in command formatting.
+            redacted = release_tui.format_cmd(["python", "tool.py", "--rayburst-secret", "topsecret123"])
+            self.assertNotIn("topsecret123", redacted)
+            self.assertIn("***", redacted)
+
 
 if __name__ == "__main__":
     unittest.main()

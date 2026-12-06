@@ -60,7 +60,7 @@ PUBLISH_FILES = toolchain_env.PUBLISH_FILES
 VALID_MEDIA_MODES = ("lossless", "copy")
 VALID_ANDROID_MODES = ("debug", "release")
 SECRET_CONFIG_FIELDS = frozenset({"android_ks_pass", "android_key_pass"})
-SENSITIVE_CLI_FLAGS = frozenset({"--ks-pass", "--key-pass", "--token"})
+SENSITIVE_CLI_FLAGS = frozenset({"--ks-pass", "--key-pass", "--token", "--rayburst-secret", "--rayburst-rpc-secret"})
 VERSION_RE = re.compile(r"^\d+(?:\.\d+){1,3}(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$")
 
 # Thin re-exports from toolchain_env for callers importing these helpers from release_tui.
@@ -322,6 +322,30 @@ def discover_ios_engine_ipas(repo_root: Path, version: str = "") -> list[Path]:
     return found
 
 
+def _extract_ipa_version(path_str: str) -> str | None:
+    name = Path(path_str).name
+    m = re.match(r"^LWSMF-(.+)-ios-[^/\\]+\.ipa$", name, re.I)
+    return m.group(1) if m else None
+
+
+def resolve_effective_ios_ipa(cfg: ReleaseConfig, env_info: dict[str, Any]) -> str:
+    """Resolve active engine-only IPA path, falling back when configured path is missing or stale-version."""
+    discovered = [str(p) for p in (env_info.get("ios_engine_ipas") or []) if Path(p).is_file()]
+    raw = (cfg.ios_engine_ipa or "").strip()
+    if raw:
+        raw_norm = _normalize_native_path(raw)
+        if Path(raw_norm).is_file():
+            raw_ver = _extract_ipa_version(raw_norm)
+            if raw_ver is None or not cfg.version or raw_ver == cfg.version:
+                return raw
+            expected_prefix = f"LWSMF-{cfg.version}-ios-"
+            for cand in discovered:
+                if expected_prefix in Path(cand).name:
+                    return cand
+            return raw
+    return discovered[0] if discovered else ""
+
+
 def inspect_git_info(repo_root: Path) -> dict[str, Any]:
     info: dict[str, Any] = {"branch": "?", "commit": "?", "dirty": 0}
     try:
@@ -388,6 +412,7 @@ def collect_environment(repo_root: Path, version: str = "") -> dict[str, Any]:
     ios_icon_path = publish_dir / "icon_mobile.jpg"
     gh_repo, gh_branch = github_ios_ci.detect_git_repo_and_branch(repo_root)
     gh_token_sources = [label for _, label in github_ios_ci.iter_github_token_candidates(repo_root)]
+    rayburst_info = github_ios_ci.inspect_rayburst(repo_root)
 
     return {
         "git": inspect_git_info(repo_root),
@@ -420,6 +445,7 @@ def collect_environment(repo_root: Path, version: str = "") -> dict[str, Any]:
         "github_repo": gh_repo,
         "github_branch": gh_branch,
         "github_token_sources": gh_token_sources,
+        "rayburst": rayburst_info,
     }
 
 
@@ -693,7 +719,8 @@ def build_platform_plan(
         return args, extra_env, warnings
 
     if target == "ios":
-        ipa_path = Path(cfg.ios_engine_ipa) if cfg.ios_engine_ipa else None
+        resolved_ipa = resolve_effective_ios_ipa(cfg, env_info)
+        ipa_path = Path(resolved_ipa) if resolved_ipa else None
         out_dir = repo_root / "dist/ios" / cfg.version
         out_ipa = out_dir / f"LWSMF-{cfg.version}-ios-arm64-full.ipa"
         args = [
@@ -781,7 +808,8 @@ def validate_target_readiness(
         if cfg.android_mode == "release" and not (cfg.android_ks_pass or os.environ.get("LWSMF_ANDROID_KS_PASS", "")):
             blockers.append("Android Release 模式需要 Keystore 密码（设置 LWSMF_ANDROID_KS_PASS 或交互输入）")
     elif target == "ios":
-        ipa_path = Path(_normalize_native_path(cfg.ios_engine_ipa)) if cfg.ios_engine_ipa else None
+        resolved_ipa = resolve_effective_ios_ipa(cfg, env_info)
+        ipa_path = Path(_normalize_native_path(resolved_ipa)) if resolved_ipa else None
         if ipa_path is None or not ipa_path.is_file():
             blockers.append("未提供 macOS CI 生成的 iOS 无签名引擎壳 .ipa 文件（可用 --ios-ci-fetch / --ios-ci-trigger 自动获取）")
         if not env_info.get("ios_icon_path") and not cfg.allow_placeholder_icons:
@@ -909,17 +937,26 @@ class UI:
         )
         status_table.add_row("发行图标/海报 (_publish)", badge(pub_ok, warn=cfg.allow_placeholder_icons), pub_detail)
 
-        ios_ipa = cfg.ios_engine_ipa or (str(env_info["ios_engine_ipas"][0]) if env_info["ios_engine_ipas"] else "")
+        ios_ipa = resolve_effective_ios_ipa(cfg, env_info)
         gh_sources = env_info.get("github_token_sources") or []
         gh_note = (
             f"CI 鉴权={' / '.join(gh_sources)}"
             if gh_sources
             else "CI 未鉴权（菜单 [4] 可配置 PAT）"
         )
+        rb_info = env_info.get("rayburst") or {}
+        if rb_info.get("enabled") and rb_info.get("reachable"):
+            rb_note = f"RayBurst={rb_info.get('detail') or '就绪'}"
+        elif rb_info.get("configured"):
+            rb_note = f"RayBurst=未连接({rb_info.get('port', 29110)})"
+        elif not rb_info.get("enabled", True):
+            rb_note = "RayBurst=已禁用"
+        else:
+            rb_note = "RayBurst=未配置"
         status_table.add_row(
             "iOS 引擎壳 (.ipa)",
-            badge(bool(ios_ipa and Path(ios_ipa).is_file()), warn=True),
-            f"{ios_ipa or '本地未下载（菜单 [4] 可一键触发/拉取 ios-unsigned.yml）'}  |  {gh_note}",
+            badge(bool(ios_ipa and Path(_normalize_native_path(ios_ipa)).is_file()), warn=True),
+            f"{ios_ipa or '本地未下载（菜单 [4] 可一键触发/拉取 ios-unsigned.yml）'}  |  {gh_note}  |  {rb_note}",
         )
         self.console.print(status_table)
 
@@ -1194,9 +1231,47 @@ def _prompt_ios_ipa_candidate(discovered: list[Path], current: str, ui: UI) -> s
     return entered
 
 
+def _prompt_configure_rayburst(repo_root: Path, ui: UI) -> None:
+    rb_cfg = github_ios_ci.resolve_rayburst_config(repo_root)
+    ui.print(Rule("配置 RayBurst 本地下载加速") if HAS_RICH else "\n--- RayBurst 配置 ---")
+    enabled = prompt_yes_no("是否启用 RayBurst 接管 GitHub Actions 产物下载", default=rb_cfg.enabled)
+    secret = rb_cfg.secret
+    dl_dir = rb_cfg.download_dir
+    if enabled:
+        entered_secret = prompt_secret("输入 RayBurst 扩展 API 密钥（port 29110，留空保持现有设置）")
+        if entered_secret:
+            secret = entered_secret
+        entered_dir = prompt_text("RayBurst 默认保存目录（用于自动搬运下载产物，留空自动识别）", dl_dir)
+        dl_dir = entered_dir.strip()
+    saved = github_ios_ci.save_local_rayburst_config(
+        repo_root,
+        enabled=enabled,
+        port=rb_cfg.port,
+        rpc_port=rb_cfg.rpc_port,
+        secret=secret,
+        download_dir=dl_dir,
+    )
+    info = github_ios_ci.inspect_rayburst(repo_root)
+    ui.print(
+        f"[green]✓ RayBurst 配置已保存至 {saved} (reachable={info.get('reachable')}, {info.get('detail')})[/green]"
+        if HAS_RICH
+        else f"Saved RayBurst config to {saved}: reachable={info.get('reachable')}"
+    )
+
+
 def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI) -> ReleaseConfig:
     while True:
         ui.print(Rule("配置发包参数") if HAS_RICH else "\n--- 配置发包参数 ---")
+        effective_ipa = resolve_effective_ios_ipa(cfg, env_info)
+        ipa_label = effective_ipa or "未设置"
+        if cfg.ios_engine_ipa and effective_ipa != cfg.ios_engine_ipa:
+            ipa_label = f"{effective_ipa} (已自动替换过期路径)"
+        rb_info = env_info.get("rayburst") or {}
+        rb_label = (
+            f"已启用 ({rb_info.get('detail') or '就绪'})"
+            if rb_info.get("enabled") and rb_info.get("reachable")
+            else ("已禁用" if not rb_info.get("enabled", True) else f"未就绪 ({rb_info.get('detail') or '未配置'})")
+        )
         options = [
             f"[1] 版本号                  : {cfg.version}",
             f"[2] 媒体压缩模式            : {('真无损 WebP + WOLFDLT2 Modes 1-3 差分（默认）' if cfg.media_delta else '真无损 WebP（无差分）') if cfg.media_mode == 'lossless' else '原字节直通'}",
@@ -1205,10 +1280,11 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
             f"[5] 优先使用定制 2D 模板    : {'开启' if cfg.use_custom_templates else '关闭（官方模板）'}",
             f"[6] 附加 2× HD 媒体包       : {'开启' if cfg.include_hd else '关闭'}",
             f"[7] Android 构建签名模式    : {cfg.android_mode} ({cfg.android_keystore or '自动调试密钥'})",
-            f"[8] iOS 引擎壳 IPA 路径     : {cfg.ios_engine_ipa or '未设置'}",
+            f"[8] iOS 引擎壳 IPA 路径     : {ipa_label}",
             f"[9] 缺失 _publish 允许占位  : {'允许（仅测试）' if cfg.allow_placeholder_icons else '禁止（正式发包推荐）'}",
             f"[10] Android Gradle 完整构建轨: {android_track_label(cfg)}",
             f"[11] WOLFDLT2 Modes 1-3 差分: {'开启 (默认 --delta)' if cfg.media_delta else '关闭'}",
+            f"[12] RayBurst 下载加速      : {rb_label}",
             "[0] 保存并返回主菜单",
         ]
         for line in options:
@@ -1217,12 +1293,19 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
         choice = prompt_text("选择要修改的项", "0")
         if choice == "0":
             cfg = cfg.normalized()
+            resolved_ipa = resolve_effective_ios_ipa(cfg, env_info)
+            if resolved_ipa and (not cfg.ios_engine_ipa or not Path(_normalize_native_path(cfg.ios_engine_ipa)).is_file()):
+                cfg.ios_engine_ipa = resolved_ipa
             save_config(cfg)
             return cfg
         if choice == "1":
             entered = prompt_text("输入语义化版本号（如 0.1.0 / 0.1.1）", cfg.version)
             if is_valid_version(entered):
                 cfg.version = entered
+                env_info["ios_engine_ipas"] = discover_ios_engine_ipas(REPO_ROOT, version=cfg.version)
+                refreshed_ipa = resolve_effective_ios_ipa(cfg, env_info)
+                if refreshed_ipa:
+                    cfg.ios_engine_ipa = refreshed_ipa
             else:
                 ui.print("[red]无效版本号，仅允许数字点分段及可选 -suffix。[/red]" if HAS_RICH else "Invalid version format.")
         elif choice == "2":
@@ -1259,6 +1342,9 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
             cfg.media_delta = not cfg.media_delta
             if cfg.media_delta:
                 cfg.media_mode = "lossless"
+        elif choice == "12":
+            _prompt_configure_rayburst(REPO_ROOT, ui)
+            env_info["rayburst"] = github_ios_ci.inspect_rayburst(REPO_ROOT)
         cfg = cfg.normalized()
         save_config(cfg)
 
@@ -1270,6 +1356,9 @@ def acquire_ios_ipa_via_ci(
     *,
     mode: str,
     ref: str = "",
+    rayburst_secret: str = "",
+    rayburst_dir: str = "",
+    no_rayburst: bool = False,
 ) -> Path | None:
     """Invoke tools/mobile/github_ios_ci.py to fetch or trigger+wait+download ios-unsigned.yml IPA."""
     cmd = [
@@ -1283,6 +1372,12 @@ def acquire_ios_ipa_via_ci(
         cmd.extend(["--ref", ref])
     if mode == "trigger" and not cfg.use_custom_templates:
         cmd.append("--official-template")
+    if rayburst_secret:
+        cmd.extend(["--rayburst-secret", rayburst_secret])
+    if rayburst_dir:
+        cmd.extend(["--rayburst-dir", rayburst_dir])
+    if no_rayburst:
+        cmd.append("--no-rayburst")
     label = (
         f"GitHub Actions 触发并等待 ios-unsigned.yml ({cfg.version})"
         if mode == "trigger"
@@ -1354,6 +1449,9 @@ def acquire_custom_templates_via_ci(
     mode: str,
     platform: str = "all",
     ref: str = "",
+    rayburst_secret: str = "",
+    rayburst_dir: str = "",
+    no_rayburst: bool = False,
 ) -> dict[str, Path]:
     """Fetch or trigger+download custom-templates.yml artifacts into work/out/templates/<plat>/."""
     cmd = [
@@ -1367,6 +1465,12 @@ def acquire_custom_templates_via_ci(
     ]
     if ref:
         cmd.extend(["--ref", ref])
+    if rayburst_secret:
+        cmd.extend(["--rayburst-secret", rayburst_secret])
+    if rayburst_dir:
+        cmd.extend(["--rayburst-dir", rayburst_dir])
+    if no_rayburst:
+        cmd.append("--no-rayburst")
     label = (
         f"GitHub Actions 触发并拉取 custom-templates.yml ({platform})"
         if mode == "trigger"
@@ -1439,9 +1543,7 @@ def resolve_ios_engine_ipa_interactive(
 ) -> str:
     """Interactive selector for obtaining or reusing the iOS engine-only IPA."""
     discovered: list[Path] = env_info.get("ios_engine_ipas") or []
-    existing = cfg.ios_engine_ipa if (cfg.ios_engine_ipa and Path(cfg.ios_engine_ipa).is_file()) else ""
-    if not existing and discovered:
-        existing = str(discovered[0])
+    existing = resolve_effective_ios_ipa(cfg, env_info)
     default_branch = env_info.get("github_branch") or "master"
 
     while True:
@@ -1450,6 +1552,7 @@ def resolve_ios_engine_ipa_interactive(
         ui.print(f"  [2] 立即触发 GitHub Actions ios-unsigned.yml（分支: {default_branch}，等待构建并下载）")
         ui.print(f"  [3] 使用本地已有引擎壳 .ipa（候选: {len(discovered)} 个，默认: {existing or '无'}）")
         ui.print("  [4] 配置/更新 GitHub Token（仅保存到忽略目录 work/out/github_token.txt）")
+        ui.print("  [5] 配置/检测 RayBurst 下载器（本地 29110 扩展 API / 保存目录）")
         ui.print(f"  [0] {'跳过 iOS，继续其余平台' if allow_skip else '取消返回主菜单'}")
         default_pick = "3" if existing else "1"
         pick = prompt_text("请选择 iOS 引擎壳获取方式", default_pick)
@@ -1481,6 +1584,8 @@ def resolve_ios_engine_ipa_interactive(
             if pat:
                 saved = github_ios_ci.save_local_github_token(repo_root, pat)
                 ui.print(f"[green]✓ Token 已保存至 {saved}（已 .gitignore，不入库）[/green]" if HAS_RICH else f"Saved token to {saved}")
+        elif pick == "5":
+            _prompt_configure_rayburst(repo_root, ui)
         else:
             ui.print(f"[yellow]无效选项: {pick}[/yellow]" if HAS_RICH else f"Invalid choice: {pick}")
 
@@ -1498,8 +1603,10 @@ def execute_targets(
     env_info = collect_environment(repo_root, version=cfg.version)
     run_cfg = dataclasses.replace(cfg)
 
-    if "ios" in targets and not run_cfg.ios_engine_ipa and env_info["ios_engine_ipas"]:
-        run_cfg.ios_engine_ipa = str(env_info["ios_engine_ipas"][0])
+    if "ios" in targets:
+        resolved_ipa = resolve_effective_ios_ipa(run_cfg, env_info)
+        if resolved_ipa:
+            run_cfg.ios_engine_ipa = resolved_ipa
 
     # Unified missing _publish confirmation across strict release targets.
     seen_pub: set[str] = set()
@@ -2265,6 +2372,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fetch-templates", action="store_true", help="从 GitHub Actions 拉取最近一次成功的 custom-templates.yml 定制模板")
     parser.add_argument("--trigger-templates", action="store_true", help="触发 GitHub Actions custom-templates.yml 并等待下载定制模板")
     parser.add_argument("--template-platform", choices=("all", "windows", "android", "ios"), default="all", help="配合 --fetch-templates / --trigger-templates 指定平台")
+    parser.add_argument("--rayburst-secret", default="", help="RayBurst 扩展 API 密钥（可选，默认读取 work/out/rayburst.json）")
+    parser.add_argument("--rayburst-dir", default="", help="RayBurst 默认下载目录覆盖")
+    parser.add_argument("--no-rayburst", action="store_true", help="本次强制禁用 RayBurst 下载，改用内置 HTTP")
     parser.add_argument("--keep-going", action="store_true", help="批量构建时单个平台失败仍继续其余平台")
     parser.add_argument("--allow-placeholder", action="store_true", help="允许在缺失 _publish 时使用占位图标")
     parser.add_argument("--yes", action="store_true", help="跳过交互确认直接执行")
@@ -2334,13 +2444,18 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.fetch_templates or args.trigger_templates:
         mode = "trigger" if args.trigger_templates else "fetch"
-        downloaded = acquire_custom_templates_via_ci(
-            REPO_ROOT,
-            ui,
-            mode=mode,
-            platform=args.template_platform,
-            ref=args.ios_ci_ref,
-        )
+        tpl_kwargs: dict[str, Any] = {
+            "mode": mode,
+            "platform": args.template_platform,
+            "ref": args.ios_ci_ref,
+        }
+        if args.rayburst_secret:
+            tpl_kwargs["rayburst_secret"] = args.rayburst_secret
+        if args.rayburst_dir:
+            tpl_kwargs["rayburst_dir"] = args.rayburst_dir
+        if args.no_rayburst:
+            tpl_kwargs["no_rayburst"] = True
+        downloaded = acquire_custom_templates_via_ci(REPO_ROOT, ui, **tpl_kwargs)
         if not downloaded:
             return 1
         if not args.check and not args.build and not args.plan and not args.verify and not args.ios_ci_fetch and not args.ios_ci_trigger:
@@ -2358,7 +2473,17 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.ios_ci_fetch or args.ios_ci_trigger:
         mode = "trigger" if args.ios_ci_trigger else "fetch"
-        got_ipa = acquire_ios_ipa_via_ci(REPO_ROOT, cfg, ui, mode=mode, ref=args.ios_ci_ref)
+        ipa_kwargs: dict[str, Any] = {
+            "mode": mode,
+            "ref": args.ios_ci_ref,
+        }
+        if args.rayburst_secret:
+            ipa_kwargs["rayburst_secret"] = args.rayburst_secret
+        if args.rayburst_dir:
+            ipa_kwargs["rayburst_dir"] = args.rayburst_dir
+        if args.no_rayburst:
+            ipa_kwargs["no_rayburst"] = True
+        got_ipa = acquire_ios_ipa_via_ci(REPO_ROOT, cfg, ui, **ipa_kwargs)
         if not got_ipa:
             return 1
         cfg.ios_engine_ipa = str(got_ipa)
