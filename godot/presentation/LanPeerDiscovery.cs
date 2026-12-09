@@ -1,0 +1,495 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Net;
+using System.Net.Sockets;
+using System.Threading;
+using System.Threading.Tasks;
+using Godot;
+using Lwsmf.Core;
+
+namespace Lwsmf.Presentation;
+
+/// <summary>
+/// On-demand LocalSend-style UDP LAN peer discovery on port 48721.
+/// Uses subnet-directed broadcast + unicast replies on desktop/Android, and a paced
+/// /24 unicast probe wave on iOS so sideloaded builds work on iOS 15+ without requiring
+/// the restricted com.apple.developer.networking.multicast entitlement.
+/// </summary>
+[GlobalClass]
+public partial class LanPeerDiscovery : RefCounted
+{
+    private const int BroadcastIntervalMs = 1500;
+    private const int IosWaveIntervalMs = 4500;
+    private const int IosProbeBatchSize = 32;
+    private const int IosProbeBatchDelayMs = 25;
+    private const long ReplyRateLimitMs = 500;
+
+    private readonly object _gate = new();
+    private readonly ConcurrentDictionary<string, long> _lastReplyUtcMsByIp = new(StringComparer.Ordinal);
+
+    private UdpClient? _udp;
+    private CancellationTokenSource? _cts;
+    private Task? _receiveTask;
+    private Task? _announceTask;
+    private LanPeerRegistry? _registry;
+
+    private string _selfDeviceId = "";
+    private string _selfDeviceName = "";
+    private string _platform = "desktop";
+    private string _appVersion = "";
+    private string _externalLanIpsJson = "";
+    private int _httpPort;
+    private int _saveCount;
+    private int _targetUdpPort = LanPeerDiscoveryProtocol.DiscoveryPort;
+    private int _boundUdpPort;
+
+    public string LastError { get; private set; } = "";
+
+    public bool Start(
+        int httpPort,
+        int saveCount,
+        string deviceName = "",
+        string platform = "",
+        string appVersion = "",
+        string externalLanIpsJson = "",
+        int udpPort = LanPeerDiscoveryProtocol.DiscoveryPort)
+    {
+        LastError = "";
+        if (httpPort < 1 || httpPort > 65535)
+        {
+            LastError = "invalid httpPort";
+            return false;
+        }
+
+        lock (_gate)
+        {
+            StopUnsafe();
+
+            _selfDeviceId = LanPeerDiscoveryProtocol.GenerateEphemeralDeviceId();
+            _platform = LanPeerDiscoveryProtocol.NormalizePlatform(
+                string.IsNullOrWhiteSpace(platform) ? DetectDefaultPlatform() : platform);
+            string cleanName = LanPeerDiscoveryProtocol.SanitizeLabel(deviceName, LanPeerDiscoveryProtocol.MaxDeviceNameLength);
+            _selfDeviceName = string.IsNullOrEmpty(cleanName)
+                ? LanPeerDiscoveryProtocol.BuildDefaultDeviceName(_platform, _selfDeviceId)
+                : cleanName;
+            _appVersion = LanPeerDiscoveryProtocol.SanitizeLabel(appVersion, LanPeerDiscoveryProtocol.MaxVersionLength);
+            _externalLanIpsJson = externalLanIpsJson ?? "";
+            _httpPort = httpPort;
+            _saveCount = Math.Max(0, saveCount);
+            _targetUdpPort = udpPort is >= 1 and <= 65535 ? udpPort : LanPeerDiscoveryProtocol.DiscoveryPort;
+
+            if (!TryCreateBoundUdpClient(_targetUdpPort, out UdpClient? client, out int actualPort, out string bindErr)
+                || client == null)
+            {
+                LastError = bindErr;
+                return false;
+            }
+
+            _udp = client;
+            _boundUdpPort = actualPort;
+            _registry = new LanPeerRegistry(_selfDeviceId);
+            _lastReplyUtcMsByIp.Clear();
+
+            var cts = new CancellationTokenSource();
+            _cts = cts;
+            _receiveTask = Task.Run(() => ReceiveLoopAsync(client, cts.Token));
+            _announceTask = Task.Run(() => AnnounceLoopAsync(client, cts.Token));
+            return true;
+        }
+    }
+
+    public void Stop()
+    {
+        lock (_gate)
+        {
+            StopUnsafe();
+        }
+    }
+
+    public bool IsRunning()
+    {
+        lock (_gate)
+        {
+            return _udp != null && _cts != null && !_cts.IsCancellationRequested;
+        }
+    }
+
+    public int GetBoundUdpPort()
+    {
+        lock (_gate)
+        {
+            return _boundUdpPort;
+        }
+    }
+
+    public string GetSelfDeviceId()
+    {
+        lock (_gate)
+        {
+            return _selfDeviceId;
+        }
+    }
+
+    public string GetSelfDeviceName()
+    {
+        lock (_gate)
+        {
+            return _selfDeviceName;
+        }
+    }
+
+    public void TriggerScanNow()
+    {
+        UdpClient? client;
+        CancellationToken ct;
+        lock (_gate)
+        {
+            if (_udp == null || _cts == null || _cts.IsCancellationRequested)
+                return;
+            client = _udp;
+            ct = _cts.Token;
+        }
+        _ = Task.Run(() => SendDiscoveryWaveAsync(client, ct), CancellationToken.None);
+    }
+
+    public bool SendUnicastProbe(string ip, int udpPort = LanPeerDiscoveryProtocol.DiscoveryPort)
+    {
+        if (!IPAddress.TryParse((ip ?? "").Trim(), out IPAddress? addr))
+            return false;
+        int port = udpPort is >= 1 and <= 65535 ? udpPort : _targetUdpPort;
+
+        UdpClient? client;
+        byte[] payload;
+        lock (_gate)
+        {
+            if (_udp == null || _cts == null || _cts.IsCancellationRequested)
+                return false;
+            client = _udp;
+            if (!TryBuildBeaconUnsafe(LanPeerDiscoveryProtocol.KindProbe, out payload))
+                return false;
+        }
+
+        try
+        {
+            client.Send(payload, payload.Length, new IPEndPoint(addr, port));
+            return true;
+        }
+        catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+        {
+            return false;
+        }
+    }
+
+    public Godot.Collections.Array GetPeers()
+    {
+        var arr = new Godot.Collections.Array();
+        LanPeerRegistry? reg;
+        lock (_gate)
+        {
+            reg = _registry;
+        }
+        if (reg == null)
+            return arr;
+
+        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        List<LanPeerEntry> active = reg.GetActivePeers(nowMs);
+        foreach (LanPeerEntry peer in active)
+        {
+            arr.Add(new Godot.Collections.Dictionary
+            {
+                ["device_id"] = peer.DeviceId,
+                ["device_name"] = peer.DeviceName,
+                ["platform"] = peer.Platform,
+                ["ip"] = peer.Ip,
+                ["http_port"] = peer.HttpPort,
+                ["save_count"] = peer.SaveCount,
+                ["version"] = peer.Version,
+            });
+        }
+        return arr;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+            Stop();
+        base.Dispose(disposing);
+    }
+
+    private void StopUnsafe()
+    {
+        CancellationTokenSource? cts = _cts;
+        UdpClient? udp = _udp;
+        Task? recv = _receiveTask;
+
+        _cts = null;
+        _udp = null;
+        _receiveTask = null;
+        _announceTask = null;
+        _boundUdpPort = 0;
+        _registry?.Clear();
+        _registry = null;
+        _lastReplyUtcMsByIp.Clear();
+
+        if (cts != null)
+        {
+            try { cts.Cancel(); } catch { }
+        }
+        if (udp != null)
+        {
+            try { udp.Close(); } catch { }
+            try { udp.Dispose(); } catch { }
+        }
+        if (recv != null)
+        {
+            try { recv.Wait(150); } catch { }
+        }
+        cts?.Dispose();
+    }
+
+    private static bool TryCreateBoundUdpClient(int preferredPort, out UdpClient? client, out int boundPort, out string error)
+    {
+        client = null;
+        boundPort = 0;
+        error = "";
+
+        foreach (int candidatePort in new[] { preferredPort, 0 })
+        {
+            UdpClient? udp = null;
+            try
+            {
+                udp = new UdpClient(AddressFamily.InterNetwork);
+                udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                try { udp.ExclusiveAddressUse = false; }
+                catch (SocketException) { }
+                catch (PlatformNotSupportedException) { }
+                udp.EnableBroadcast = true;
+                udp.Client.Bind(new IPEndPoint(IPAddress.Any, candidatePort));
+                boundPort = ((IPEndPoint)udp.Client.LocalEndPoint!).Port;
+                client = udp;
+                return true;
+            }
+            catch (SocketException ex)
+            {
+                error = ex.Message;
+                try { udp?.Dispose(); } catch { }
+            }
+            catch (Exception ex) when (ex is PlatformNotSupportedException or ObjectDisposedException)
+            {
+                error = ex.Message;
+                try { udp?.Dispose(); } catch { }
+            }
+        }
+
+        return false;
+    }
+
+    private bool TryBuildBeaconUnsafe(string kind, out byte[] payload)
+    {
+        var dto = new LanPeerBeaconDto
+        {
+            Proto = LanPeerDiscoveryProtocol.ProtocolName,
+            Kind = kind,
+            DeviceId = _selfDeviceId,
+            DeviceName = _selfDeviceName,
+            Platform = _platform,
+            HttpPort = _httpPort,
+            SaveCount = _saveCount,
+            Version = _appVersion,
+        };
+        return LanPeerDiscoveryProtocol.TryEncodeBeacon(dto, out payload);
+    }
+
+    private async Task ReceiveLoopAsync(UdpClient client, CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            UdpReceiveResult received;
+            try
+            {
+                received = await client.ReceiveAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+            catch (SocketException)
+            {
+                if (ct.IsCancellationRequested)
+                    break;
+                continue;
+            }
+
+            if (!LanPeerDiscoveryProtocol.TryDecodeBeacon(received.Buffer, out LanPeerBeaconDto? beacon) || beacon == null)
+                continue;
+
+            IPAddress senderAddr = received.RemoteEndPoint.Address;
+            if (senderAddr.IsIPv4MappedToIPv6)
+                senderAddr = senderAddr.MapToIPv4();
+            string senderIp = senderAddr.ToString();
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+            LanPeerRegistry? reg;
+            byte[]? replyPayload = null;
+            lock (_gate)
+            {
+                reg = _registry;
+                if (!string.Equals(beacon.DeviceId, _selfDeviceId, StringComparison.Ordinal)
+                    && (beacon.Kind == LanPeerDiscoveryProtocol.KindProbe || beacon.Kind == LanPeerDiscoveryProtocol.KindAnnounce)
+                    && _httpPort > 0)
+                {
+                    if (TryBuildBeaconUnsafe(LanPeerDiscoveryProtocol.KindReply, out byte[] encoded))
+                        replyPayload = encoded;
+                }
+            }
+
+            if (reg != null)
+                reg.Upsert(beacon, senderIp, nowMs);
+
+            if (replyPayload != null && ShouldSendReply(senderIp, nowMs))
+            {
+                try
+                {
+                    await client.SendAsync(replyPayload, received.RemoteEndPoint, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is SocketException or ObjectDisposedException or OperationCanceledException)
+                {
+                }
+            }
+        }
+    }
+
+    private bool ShouldSendReply(string senderIp, long nowMs)
+    {
+        long prev = _lastReplyUtcMsByIp.GetOrAdd(senderIp, 0L);
+        if (nowMs - prev < ReplyRateLimitMs)
+            return false;
+        _lastReplyUtcMsByIp[senderIp] = nowMs;
+        if (_lastReplyUtcMsByIp.Count > 128)
+            _lastReplyUtcMsByIp.Clear();
+        return true;
+    }
+
+    private async Task AnnounceLoopAsync(UdpClient client, CancellationToken ct)
+    {
+        bool isIos = OperatingSystem.IsIOS();
+        int delayMs = isIos ? IosWaveIntervalMs : BroadcastIntervalMs;
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await SendDiscoveryWaveAsync(client, ct).ConfigureAwait(false);
+                await Task.Delay(delayMs, ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private async Task SendDiscoveryWaveAsync(UdpClient client, CancellationToken ct)
+    {
+        string extJson;
+        int targetPort;
+        byte[] announceBytes;
+        byte[] probeBytes;
+        lock (_gate)
+        {
+            if (_cts == null || _cts.IsCancellationRequested)
+                return;
+            extJson = _externalLanIpsJson;
+            targetPort = _targetUdpPort;
+            if (!TryBuildBeaconUnsafe(LanPeerDiscoveryProtocol.KindAnnounce, out announceBytes))
+                return;
+            if (!TryBuildBeaconUnsafe(LanPeerDiscoveryProtocol.KindProbe, out probeBytes))
+                return;
+        }
+
+        List<(IPAddress LocalIp, IPAddress BroadcastIp)> targets = LanSaveUploadServer.GetActiveSubnetBroadcastTargets(extJson);
+
+        if (OperatingSystem.IsIOS())
+        {
+            // Sideloaded iOS 15+ builds lack the multicast entitlement; send a paced /24 unicast probe wave
+            // so desktop/Android/iOS peers on the same Wi-Fi reply directly via unicast.
+            foreach ((IPAddress localIp, _) in targets)
+            {
+                if (ct.IsCancellationRequested)
+                    break;
+                byte[] ipBytes = localIp.GetAddressBytes();
+                if (ipBytes.Length != 4)
+                    continue;
+                int sentInBatch = 0;
+                for (int host = 1; host <= 254; host++)
+                {
+                    if (ct.IsCancellationRequested)
+                        break;
+                    if (host == ipBytes[3])
+                        continue;
+                    var dest = new IPEndPoint(new IPAddress([ipBytes[0], ipBytes[1], ipBytes[2], (byte)host]), targetPort);
+                    try
+                    {
+                        await client.SendAsync(probeBytes, dest, ct).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+                    {
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+                    sentInBatch++;
+                    if (sentInBatch >= IosProbeBatchSize)
+                    {
+                        sentInBatch = 0;
+                        try { await Task.Delay(IosProbeBatchDelayMs, ct).ConfigureAwait(false); }
+                        catch (OperationCanceledException) { return; }
+                    }
+                }
+            }
+            return;
+        }
+
+        var broadcastIps = new HashSet<string>(StringComparer.Ordinal);
+        foreach ((_, IPAddress bcastIp) in targets)
+        {
+            if (ct.IsCancellationRequested)
+                break;
+            if (broadcastIps.Add(bcastIp.ToString()))
+            {
+                try
+                {
+                    await client.SendAsync(announceBytes, new IPEndPoint(bcastIp, targetPort), ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is SocketException or ObjectDisposedException or OperationCanceledException)
+                {
+                }
+            }
+        }
+
+        if (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await client.SendAsync(announceBytes, new IPEndPoint(IPAddress.Broadcast, targetPort), ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException or OperationCanceledException)
+            {
+            }
+        }
+    }
+
+    private static string DetectDefaultPlatform()
+    {
+        if (OperatingSystem.IsIOS()) return "ios";
+        if (OperatingSystem.IsAndroid()) return "android";
+        if (OperatingSystem.IsWindows()) return "windows";
+        if (OperatingSystem.IsMacOS()) return "macos";
+        if (OperatingSystem.IsLinux()) return "linux";
+        return "desktop";
+    }
+}

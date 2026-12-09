@@ -1166,4 +1166,180 @@ public sealed class CoreCsTests
             Directory.Delete(modsDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void ModVfs_ConflictDiagnostics_ExactCrossExtIntraModAndUnmounted()
+    {
+        string modsDir = CreateTempTestDir("mod_diag");
+        try
+        {
+            byte[] pngStub = { 0x89, 0x50, 0x4E, 0x47 };
+            byte[] jpgStub = { 0xFF, 0xD8, 0xFF, 0xE0 };
+            byte[] oggStub = { (byte)'O', (byte)'g', (byte)'g', (byte)'S' };
+            byte[] wavStub = { (byte)'R', (byte)'I', (byte)'F', (byte)'F' };
+
+            // Top Mod (order 3): overrides exact texture + cross-extension texture + cross-extension audio + 12 conflict files.
+            var topEntries = new List<(string, byte[])>
+            {
+                ("Data/Picture/hero.png", pngStub),
+                ("Data/Picture/bg.png", pngStub),
+                ("Data/Sound/theme.ogg", oggStub),
+            };
+            for (int i = 0; i < 12; i++)
+                topEntries.Add(($"Data/Picture/bulk_{i:D2}.png", pngStub));
+            WriteZip(Path.Combine(modsDir, "top.zip"), topEntries.ToArray());
+
+            // Mid Mod (order 2): overrides 1 unique file that Bot also has, plus has an intra-Mod duplicate (.png loose + .png in nested .wolf).
+            byte[] intraWolf = BuildSyntheticWolfArchiveV8(new[]
+            {
+                ("Picture/mid_only.png", pngStub),
+            });
+            WriteZip(
+                Path.Combine(modsDir, "mid.zip"),
+                ("Data/Picture/mid_only.png", pngStub),
+                ("Data/Picture/shared_mid_bot.png", pngStub),
+                ("Data/Data.wolf", intraWolf)
+            );
+
+            // Bot Mod (order 1): overridden by Top (exact + cross-ext + 12 bulk) and by Mid (shared_mid_bot), plus 1 winning file.
+            var botEntries = new List<(string, byte[])>
+            {
+                ("Data/Picture/hero.png", pngStub),             // exact conflict with Top
+                ("Data/Picture/bg.jpg", jpgStub),               // cross-ext texture conflict with Top (bg.png)
+                ("Data/Sound/theme.wav", wavStub),              // cross-ext audio conflict with Top (theme.ogg)
+                ("Data/Picture/shared_mid_bot.png", pngStub),   // exact conflict with Mid
+                ("Data/Picture/bot_winner.png", pngStub),       // wins
+            };
+            for (int i = 0; i < 12; i++)
+                botEntries.Add(($"Data/Picture/bulk_{i:D2}.png", pngStub));
+            WriteZip(Path.Combine(modsDir, "bot.zip"), botEntries.ToArray());
+
+            var cfg = new ModConfigFileDto
+            {
+                Mods = new List<ModEntryDto>
+                {
+                    new() { Id = "top", Name = "TopMod", SourcePath = "top.zip", Enabled = true, Order = 3 },
+                    new() { Id = "mid", Name = "MidMod", SourcePath = "mid.zip", Enabled = true, Order = 2 },
+                    new() { Id = "bot", Name = "BotMod", SourcePath = "bot.zip", Enabled = true, Order = 1 },
+                    new() { Id = "off", Name = "DisabledMod", SourcePath = "bot.zip", Enabled = false, Order = 0 },
+                },
+            };
+
+            using var vfs = new ModVfs();
+            vfs.Mount(modsDir, cfg);
+
+            ModDiagnostics topDiag = vfs.GetModDiagnostics("top");
+            Assert.True(topDiag.Mounted);
+            Assert.Equal(15, topDiag.TotalFiles);
+            Assert.Equal(15, topDiag.WinningFiles);
+            Assert.Equal(0, topDiag.OverriddenCount);
+            Assert.Empty(topDiag.OverriddenBy);
+
+            ModDiagnostics midDiag = vfs.GetModDiagnostics("mid");
+            Assert.True(midDiag.Mounted);
+            Assert.Equal(0, midDiag.OverriddenCount); // intra-Mod loose vs .wolf is NOT a conflict
+            Assert.Equal(2, midDiag.TotalFiles);
+            Assert.Equal(2, midDiag.WinningFiles);
+
+            ModDiagnostics botDiag = vfs.GetModDiagnostics("bot");
+            Assert.True(botDiag.Mounted);
+            Assert.Equal(17, botDiag.TotalFiles);
+            Assert.Equal(1, botDiag.WinningFiles);
+            Assert.Equal(16, botDiag.OverriddenCount);
+            Assert.Equal(new[] { "TopMod", "MidMod" }, botDiag.OverriddenBy);
+            Assert.Equal(ModVfs.MaxDiagnosticSampleConflicts, botDiag.SampleConflicts.Count);
+            Assert.Contains(botDiag.SampleConflicts, s => s.Contains("picture/bg.jpg", StringComparison.Ordinal) && s.Contains("picture/bg.png", StringComparison.Ordinal));
+            Assert.Contains(botDiag.SampleConflicts, s => s.Contains("sound/theme.wav", StringComparison.Ordinal) && s.Contains("sound/theme.ogg", StringComparison.Ordinal));
+
+            ModDiagnostics offDiag = vfs.GetModDiagnostics("off");
+            Assert.False(offDiag.Mounted);
+            Assert.Equal(0, offDiag.TotalFiles);
+
+            vfs.Close();
+            Assert.False(vfs.GetModDiagnostics("bot").Mounted);
+        }
+        finally
+        {
+            Directory.Delete(modsDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void LanPeerDiscoveryProtocol_AotSerializationSanitizationAndRegistryTtl()
+    {
+        // 1. AOT encode/decode round-trip with sanitization and zero token leakage.
+        var beacon = new LanPeerBeaconDto
+        {
+            Proto = LanPeerDiscoveryProtocol.ProtocolName,
+            Kind = LanPeerDiscoveryProtocol.KindAnnounce,
+            DeviceId = "A1B2c3d4e5f6",
+            DeviceName = "  LivingRoom\u0007 PC  ",
+            Platform = "Windows",
+            HttpPort = 18088,
+            SaveCount = 5,
+            Version = "0.1.1",
+        };
+        Assert.True(LanPeerDiscoveryProtocol.TryEncodeBeacon(beacon, out byte[] payload));
+        string rawJson = Encoding.UTF8.GetString(payload);
+        Assert.DoesNotContain("token", rawJson, StringComparison.OrdinalIgnoreCase);
+        Assert.True(LanPeerDiscoveryProtocol.TryDecodeBeacon(payload, out LanPeerBeaconDto? decoded));
+        Assert.NotNull(decoded);
+        Assert.Equal("a1b2c3d4e5f6", decoded!.DeviceId);
+        Assert.Equal("LivingRoom PC", decoded.DeviceName);
+        Assert.Equal("windows", decoded.Platform);
+        Assert.Equal(18088, decoded.HttpPort);
+        Assert.Equal(5, decoded.SaveCount);
+        Assert.Equal("0.1.1", decoded.Version);
+
+        // 2. LanPeerMetaDto AOT round-trip via LwsmfJsonContext.
+        var meta = new LanPeerMetaDto
+        {
+            Ok = true,
+            DeviceName = "iPhone #abcd",
+            Platform = "ios",
+            SaveCount = 2,
+            Files = new List<string> { "save_01.json", "save_02.json" },
+            Version = "0.1.1",
+        };
+        string metaJson = JsonSerializer.Serialize(meta, LwsmfJsonContext.Default.LanPeerMetaDto);
+        LanPeerMetaDto? metaRoundTrip = JsonSerializer.Deserialize(metaJson, LwsmfJsonContext.Default.LanPeerMetaDto);
+        Assert.NotNull(metaRoundTrip);
+        Assert.True(metaRoundTrip!.Ok);
+        Assert.Equal(2, metaRoundTrip.Files.Count);
+
+        // 3. Reject malformed, oversized, wrong-proto, invalid-port, negative-save-count payloads.
+        Assert.False(LanPeerDiscoveryProtocol.TryDecodeBeacon(Array.Empty<byte>(), out _));
+        Assert.False(LanPeerDiscoveryProtocol.TryDecodeBeacon(new byte[LanPeerDiscoveryProtocol.MaxPacketBytes + 1], out _));
+        Assert.False(LanPeerDiscoveryProtocol.TryDecodeBeacon(Encoding.UTF8.GetBytes("{not json"), out _));
+        Assert.False(LanPeerDiscoveryProtocol.TryDecodeBeacon(
+            Encoding.UTF8.GetBytes("{\"proto\":\"other\",\"kind\":\"announce\",\"device_id\":\"abc\",\"http_port\":18080}"), out _));
+        Assert.False(LanPeerDiscoveryProtocol.TryDecodeBeacon(
+            Encoding.UTF8.GetBytes("{\"proto\":\"lwsmf-lan-v1\",\"kind\":\"evil\",\"device_id\":\"abc\",\"http_port\":18080}"), out _));
+        Assert.False(LanPeerDiscoveryProtocol.TryDecodeBeacon(
+            Encoding.UTF8.GetBytes("{\"proto\":\"lwsmf-lan-v1\",\"kind\":\"announce\",\"device_id\":\"abc\",\"http_port\":0}"), out _));
+        Assert.False(LanPeerDiscoveryProtocol.TryDecodeBeacon(
+            Encoding.UTF8.GetBytes("{\"proto\":\"lwsmf-lan-v1\",\"kind\":\"announce\",\"device_id\":\"abc\",\"http_port\":18080,\"save_count\":-1}"), out _));
+
+        // 4. Registry: ignores self, updates existing peer IP/count, evicts after 6s TTL, caps at maxPeers.
+        var reg = new LanPeerRegistry("self1111", ttlMs: 6000, maxPeers: 3);
+        Assert.False(reg.Upsert(new LanPeerBeaconDto { DeviceId = "self1111", HttpPort = 18080 }, "192.168.1.10", 1000));
+        Assert.True(reg.Upsert(new LanPeerBeaconDto { DeviceId = "peer1", DeviceName = "Phone A", Platform = "ios", HttpPort = 18081, SaveCount = 3 }, "192.168.1.21", 1000));
+        Assert.True(reg.Upsert(new LanPeerBeaconDto { DeviceId = "peer2", DeviceName = "Phone B", Platform = "android", HttpPort = 18082, SaveCount = 1 }, "192.168.1.22", 2000));
+        Assert.True(reg.Upsert(new LanPeerBeaconDto { DeviceId = "peer3", DeviceName = "PC C", Platform = "windows", HttpPort = 18083, SaveCount = 4 }, "192.168.1.23", 3000));
+        Assert.Equal(3, reg.CountActive(4000));
+
+        // Adding 4th peer when capped at 3 evicts oldest (peer1 at t=1000).
+        Assert.True(reg.Upsert(new LanPeerBeaconDto { DeviceId = "peer4", DeviceName = "PC D", Platform = "windows", HttpPort = 18084, SaveCount = 2 }, "192.168.1.24", 4000));
+        List<LanPeerEntry> active4k = reg.GetActivePeers(4000);
+        Assert.Equal(3, active4k.Count);
+        Assert.DoesNotContain(active4k, p => p.DeviceId == "peer1");
+
+        // At t=8500 (2000 + 6000 < 8500), peer2 expires while peer3 (t=3000) & peer4 (t=4000) stay active.
+        List<LanPeerEntry> active8500 = reg.GetActivePeers(8500);
+        Assert.Equal(2, active8500.Count);
+        Assert.DoesNotContain(active8500, p => p.DeviceId == "peer2");
+
+        // At t=11000 all expire.
+        Assert.Empty(reg.GetActivePeers(11000));
+    }
 }

@@ -384,4 +384,86 @@ public partial class LanSaveUploadServer : RefCounted
         }
         return false;
     }
+
+    internal static List<(IPAddress LocalIp, IPAddress BroadcastIp)> GetActiveSubnetBroadcastTargets(string? externalLanIpsJson = "")
+    {
+        var results = new List<(IPAddress LocalIp, IPAddress BroadcastIp)>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        void TryAddTarget(IPAddress localIp, IPAddress? mask)
+        {
+            if (localIp.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(localIp))
+                return;
+            byte[] ipBytes = localIp.GetAddressBytes();
+            if (ipBytes.Length != 4 || ipBytes[0] == 0 || (ipBytes[0] == 169 && ipBytes[1] == 254) || ipBytes[0] >= 224)
+                return;
+            byte[] bcastBytes = new byte[4];
+            if (mask != null && mask.AddressFamily == AddressFamily.InterNetwork)
+            {
+                byte[] maskBytes = mask.GetAddressBytes();
+                if (maskBytes.Length == 4)
+                {
+                    for (int i = 0; i < 4; i++)
+                        bcastBytes[i] = (byte)(ipBytes[i] | ~maskBytes[i]);
+                }
+                else
+                {
+                    bcastBytes = [ipBytes[0], ipBytes[1], ipBytes[2], 255];
+                }
+            }
+            else
+            {
+                bcastBytes = [ipBytes[0], ipBytes[1], ipBytes[2], 255];
+            }
+            var bcastIp = new IPAddress(bcastBytes);
+            string key = $"{localIp}->{bcastIp}";
+            if (seen.Add(key))
+                results.Add((localIp, bcastIp));
+        }
+
+        List<(string Ip, string Source)> external = ParseExternalLanCandidatesJson(externalLanIpsJson);
+        foreach ((string ipStr, _) in external)
+        {
+            if (IPAddress.TryParse(ipStr, out IPAddress? extIp))
+                TryAddTarget(extIp, null);
+        }
+
+        bool isAndroid = OperatingSystem.IsAndroid();
+        try
+        {
+            foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                bool isOperational = nic.OperationalStatus == OperationalStatus.Up
+                    || (isAndroid && nic.OperationalStatus == OperationalStatus.Unknown);
+                if (!isOperational || nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)
+                    continue;
+                if (IsVirtualAdapter(nic.Name) || IsVirtualAdapter(nic.Description))
+                    continue;
+
+                UnicastIPAddressInformationCollection? unicastAddresses = null;
+                try { unicastAddresses = nic.GetIPProperties().UnicastAddresses; }
+                catch (NetworkInformationException) { continue; }
+                catch (PlatformNotSupportedException) { continue; }
+
+                foreach (UnicastIPAddressInformation uni in unicastAddresses)
+                {
+                    if (uni.Address.AddressFamily != AddressFamily.InterNetwork)
+                        continue;
+                    IPAddress? mask = null;
+                    try { mask = uni.IPv4Mask; }
+                    catch (PlatformNotSupportedException) { mask = null; }
+                    catch (NotImplementedException) { mask = null; }
+                    TryAddTarget(uni.Address, mask);
+                }
+            }
+        }
+        catch (NetworkInformationException)
+        {
+        }
+        catch (PlatformNotSupportedException)
+        {
+        }
+
+        return results;
+    }
 }

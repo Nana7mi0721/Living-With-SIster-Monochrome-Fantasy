@@ -25,6 +25,8 @@ namespace Lwsmf.Core;
 [JsonSerializable(typeof(List<ImportBatchPayload>))]
 [JsonSerializable(typeof(PendingImportsIndex))]
 [JsonSerializable(typeof(LanUploadResponseDto))]
+[JsonSerializable(typeof(LanPeerBeaconDto))]
+[JsonSerializable(typeof(LanPeerMetaDto))]
 [JsonSerializable(typeof(ModEntryDto))]
 [JsonSerializable(typeof(List<ModEntryDto>))]
 [JsonSerializable(typeof(ModConfigFileDto))]

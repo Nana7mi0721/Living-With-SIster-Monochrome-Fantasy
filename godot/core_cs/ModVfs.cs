@@ -18,10 +18,23 @@ public sealed class ModMountSummary
     public bool IgnoreScripts { get; init; }
     public bool Mounted { get; init; }
     public int FileCount { get; init; }
+    public int WinningFiles { get; init; }
+    public int OverriddenCount { get; init; }
     public bool HasScripts { get; init; }
     public bool EffectiveScripts { get; init; }
     public bool IsLikelyLanguagePack { get; init; }
     public string Error { get; init; } = "";
+}
+
+public sealed class ModDiagnostics
+{
+    public string ModId { get; init; } = "";
+    public bool Mounted { get; init; }
+    public int TotalFiles { get; init; }
+    public int WinningFiles { get; init; }
+    public int OverriddenCount { get; init; }
+    public List<string> OverriddenBy { get; init; } = new();
+    public List<string> SampleConflicts { get; init; } = new();
 }
 
 public sealed class ModFontMatch
@@ -57,6 +70,7 @@ public sealed class ModVfs : IDisposable
     public const long MaxEntryReadBytes = 64L * 1024L * 1024L;
     public const long MaxEmbeddedWolfBytes = 128L * 1024L * 1024L;
     public const int MaxZipEntriesPerArchive = 100_000;
+    public const int MaxDiagnosticSampleConflicts = 10;
 
     public static readonly string[] TextureExtensions = { ".png", ".jpg", ".jpeg", ".bmp", ".webp" };
     public static readonly string[] AudioExtensions = { ".ogg", ".mp3", ".wav" };
@@ -172,6 +186,11 @@ public sealed class ModVfs : IDisposable
         public bool EffectiveScripts { get; set; }
         public bool IsLikelyLanguagePack { get; set; }
         public int FileCount { get; set; }
+        public HashSet<string> SeenLogicalKeys { get; } = new(StringComparer.Ordinal);
+        public int WinningFiles { get; set; }
+        public int OverriddenCount { get; set; }
+        public Dictionary<string, (int Rank, string Name)> OverriddenByMap { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public List<string> SampleConflicts { get; } = new();
 
         public void Dispose()
         {
@@ -358,6 +377,8 @@ public sealed class ModVfs : IDisposable
                         IgnoreScripts = entry.IgnoreScripts,
                         Mounted = true,
                         FileCount = mount.FileCount,
+                        WinningFiles = mount.WinningFiles,
+                        OverriddenCount = mount.OverriddenCount,
                         HasScripts = mount.HasScripts,
                         EffectiveScripts = mount.EffectiveScripts,
                         IsLikelyLanguagePack = mount.IsLikelyLanguagePack,
@@ -475,6 +496,44 @@ public sealed class ModVfs : IDisposable
         lock (_gate)
         {
             return _files.ContainsKey(key);
+        }
+    }
+
+    public ModDiagnostics GetModDiagnostics(string? modId)
+    {
+        string targetId = modId ?? "";
+        if (targetId.Length == 0)
+            return new ModDiagnostics { ModId = "", Mounted = false };
+        lock (_gate)
+        {
+            MountedSource? match = null;
+            foreach (MountedSource mount in _mounts)
+            {
+                if (string.Equals(mount.ModId, targetId, StringComparison.OrdinalIgnoreCase))
+                {
+                    match = mount;
+                    break;
+                }
+            }
+            if (match == null)
+                return new ModDiagnostics { ModId = targetId, Mounted = false };
+
+            var winners = new List<(int Rank, string Name)>(match.OverriddenByMap.Values);
+            winners.Sort((a, b) => a.Rank.CompareTo(b.Rank));
+            var overriddenBy = new List<string>(winners.Count);
+            foreach (var item in winners)
+                overriddenBy.Add(item.Name);
+
+            return new ModDiagnostics
+            {
+                ModId = match.ModId,
+                Mounted = true,
+                TotalFiles = match.SeenLogicalKeys.Count,
+                WinningFiles = match.WinningFiles,
+                OverriddenCount = match.OverriddenCount,
+                OverriddenBy = overriddenBy,
+                SampleConflicts = new List<string>(match.SampleConflicts),
+            };
         }
     }
 
@@ -1115,16 +1174,60 @@ public sealed class ModVfs : IDisposable
     {
         source.FileCount++;
         RecordParentDirsUnsafe(record.LogicalPath);
+
+        bool isTex = TextureExtSet.Contains(record.Extension);
+        bool isAudio = !isTex && AudioExtSet.Contains(record.Extension);
+        string stem = (isTex || isAudio) ? StripExtension(record.LogicalPath) : "";
+
+        if (source.SeenLogicalKeys.Add(record.LogicalPath))
+        {
+            FileRecord? winner = null;
+            if (_files.TryGetValue(record.LogicalPath, out FileRecord? exactWinner)
+                && !string.Equals(exactWinner.Source.ModId, source.ModId, StringComparison.OrdinalIgnoreCase))
+            {
+                winner = exactWinner;
+            }
+            else if (isTex && _bestTexByStem.TryGetValue(stem, out FileRecord? texWinner)
+                && !string.Equals(texWinner.Source.ModId, source.ModId, StringComparison.OrdinalIgnoreCase))
+            {
+                winner = texWinner;
+            }
+            else if (isAudio && _bestAudioByStem.TryGetValue(stem, out FileRecord? audWinner)
+                && !string.Equals(audWinner.Source.ModId, source.ModId, StringComparison.OrdinalIgnoreCase))
+            {
+                winner = audWinner;
+            }
+
+            if (winner != null)
+            {
+                source.OverriddenCount++;
+                string winnerName = string.IsNullOrWhiteSpace(winner.Source.ModName)
+                    ? winner.Source.ModId
+                    : winner.Source.ModName;
+                if (!source.OverriddenByMap.ContainsKey(winner.Source.ModId))
+                    source.OverriddenByMap[winner.Source.ModId] = (winner.Source.Rank, winnerName);
+                if (source.SampleConflicts.Count < MaxDiagnosticSampleConflicts)
+                {
+                    string sample = string.Equals(winner.LogicalPath, record.LogicalPath, StringComparison.Ordinal)
+                        ? $"{record.LogicalPath} ← {winnerName}"
+                        : $"{record.LogicalPath} ← {winnerName} ({winner.LogicalPath})";
+                    source.SampleConflicts.Add(sample);
+                }
+            }
+            else
+            {
+                source.WinningFiles++;
+            }
+        }
+
         _files.TryAdd(record.LogicalPath, record);
 
-        if (TextureExtSet.Contains(record.Extension))
+        if (isTex)
         {
-            string stem = StripExtension(record.LogicalPath);
             _bestTexByStem.TryAdd(stem, record);
         }
-        else if (AudioExtSet.Contains(record.Extension))
+        else if (isAudio)
         {
-            string stem = StripExtension(record.LogicalPath);
             _bestAudioByStem.TryAdd(stem, record);
         }
         else if (FontExtSet.Contains(record.Extension))

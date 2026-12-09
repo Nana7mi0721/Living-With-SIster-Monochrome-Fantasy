@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -31,6 +32,8 @@ public partial class LanSaveUploadServer : RefCounted
     private const int MaxBoundaryBytes = 128;
     private const long DefaultMaxHttpRequestBytes = 128L * 1024L * 1024L + 4L * 1024L * 1024L;
     private const long ModMaxHttpRequestBytes = 512L * 1024L * 1024L + 4L * 1024L * 1024L;
+    private const long MaxPullSingleEntryBytes = 32L * 1024L * 1024L;
+    private const long MaxPullTotalArchiveBytes = 128L * 1024L * 1024L;
     private const int AuthFailureDelayMs = 500;
     private const int SocketIoTimeoutMs = 15_000;
     private const int ScanPortStart = 18080;
@@ -57,12 +60,34 @@ public partial class LanSaveUploadServer : RefCounted
     private int _headerReadTimeoutMs = SocketIoTimeoutMs;
     private long _maxHttpRequestBytes = DefaultMaxHttpRequestBytes;
     private bool _timedOut;
+    private string _saveDirectory = "";
+    private string _deviceName = "";
+    private string _platform = "";
+    private string _appVersion = "";
 
     public string LastError { get; private set; } = "";
 
     public void SetStagingRoot(string rootPath)
     {
         _stagingQueue.SetStagingRoot(rootPath);
+    }
+
+    public void SetSaveDirectory(string saveDir)
+    {
+        lock (_lifecycleLock)
+        {
+            _saveDirectory = string.IsNullOrWhiteSpace(saveDir) ? "" : saveDir.Trim();
+        }
+    }
+
+    public void SetDeviceIdentity(string deviceName, string platform, string appVersion)
+    {
+        lock (_lifecycleLock)
+        {
+            _deviceName = LanPeerDiscoveryProtocol.SanitizeLabel(deviceName, LanPeerDiscoveryProtocol.MaxDeviceNameLength);
+            _platform = LanPeerDiscoveryProtocol.NormalizePlatform(platform);
+            _appVersion = LanPeerDiscoveryProtocol.SanitizeLabel(appVersion, LanPeerDiscoveryProtocol.MaxVersionLength);
+        }
     }
 
     public void SetIdleTimeoutSeconds(int seconds)
@@ -579,8 +604,11 @@ public partial class LanSaveUploadServer : RefCounted
         }
 
         bool isUploadPath = string.Equals(path, "/upload", StringComparison.Ordinal);
+        bool isMetaPath = string.Equals(path, "/api/meta", StringComparison.Ordinal);
+        bool isPullPath = string.Equals(path, "/api/pull/saves.zip", StringComparison.Ordinal);
+        bool isApiPath = isUploadPath || isMetaPath || isPullPath;
         string headerToken = headers.TryGetValue("X-Upload-Token", out string? hdrToken) ? hdrToken : "";
-        string providedToken = isUploadPath
+        string providedToken = isApiPath
             ? headerToken
             : (!string.IsNullOrEmpty(queryToken) ? queryToken : headerToken);
 
@@ -592,7 +620,7 @@ public partial class LanSaveUploadServer : RefCounted
 
         if (_authFailures.IsLocked(remoteIp))
         {
-            await WriteRateLimitResponseAsync(stream, isUploadPath, _authFailures.RemainingLockoutMs(remoteIp), ct).ConfigureAwait(false);
+            await WriteRateLimitResponseAsync(stream, isApiPath, _authFailures.RemainingLockoutMs(remoteIp), ct).ConfigureAwait(false);
             return true;
         }
 
@@ -601,7 +629,7 @@ public partial class LanSaveUploadServer : RefCounted
             AuthFailureResult failure = _authFailures.RegisterFailure(remoteIp);
             if (failure.Locked)
             {
-                await WriteRateLimitResponseAsync(stream, isUploadPath, failure.RetryAfterMs, ct).ConfigureAwait(false);
+                await WriteRateLimitResponseAsync(stream, isApiPath, failure.RetryAfterMs, ct).ConfigureAwait(false);
                 return true;
             }
             if (!IsLoopbackAddress(remoteIp))
@@ -609,12 +637,12 @@ public partial class LanSaveUploadServer : RefCounted
                 try { await Task.Delay(AuthFailureDelayMs, ct).ConfigureAwait(false); }
                 catch (OperationCanceledException) { return false; }
             }
-            if (isUploadPath)
+            if (isApiPath)
             {
                 await WriteJsonResponseAsync(stream, 403, "Forbidden", new LanUploadResponseDto
                 {
                     Ok = false,
-                    Error = "上传口令无效或已过期",
+                    Error = "配对码无效或已过期",
                 }, ct).ConfigureAwait(false);
             }
             else
@@ -635,13 +663,25 @@ public partial class LanSaveUploadServer : RefCounted
             return true;
         }
 
-        if (string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase) && string.Equals(path, "/upload", StringComparison.Ordinal))
+        if (string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase) && isUploadPath)
         {
             await HandleUploadPostAsync(stream, headers, initialBody, ct).ConfigureAwait(false);
             return true;
         }
 
-        if (string.Equals(path, "/", StringComparison.Ordinal) || string.Equals(path, "/upload", StringComparison.Ordinal))
+        if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase) && isMetaPath)
+        {
+            await HandlePeerMetaGetAsync(stream, ct).ConfigureAwait(false);
+            return true;
+        }
+
+        if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase) && isPullPath)
+        {
+            await HandlePullSavesZipGetAsync(stream, ct).ConfigureAwait(false);
+            return true;
+        }
+
+        if (string.Equals(path, "/", StringComparison.Ordinal) || isApiPath)
         {
             await WriteTextResponseAsync(stream, 405, "Method Not Allowed", "不支持的请求方法", ct).ConfigureAwait(false);
             return true;
@@ -849,6 +889,220 @@ public partial class LanSaveUploadServer : RefCounted
                 Error = $"上传数据中断或格式无效: {ex.Message}",
             }, ct).ConfigureAwait(false);
         }
+    }
+
+    private async Task HandlePeerMetaGetAsync(NetworkStream stream, CancellationToken ct)
+    {
+        string saveDir;
+        string deviceName;
+        string platform;
+        string appVersion;
+        lock (_lifecycleLock)
+        {
+            saveDir = _saveDirectory;
+            deviceName = _deviceName;
+            platform = _platform;
+            appVersion = _appVersion;
+        }
+
+        List<string> files = CollectNativeTransferableSaveFileNames(saveDir);
+        int slotCount = CountSlotSaveFiles(files);
+        var dto = new LanPeerMetaDto
+        {
+            Ok = true,
+            DeviceName = string.IsNullOrEmpty(deviceName)
+                ? LanPeerDiscoveryProtocol.BuildDefaultDeviceName(platform, "")
+                : deviceName,
+            Platform = string.IsNullOrEmpty(platform) ? "desktop" : platform,
+            SaveCount = slotCount > 0 ? slotCount : files.Count,
+            Files = files,
+            Version = appVersion,
+        };
+        await WriteMetaJsonResponseAsync(stream, dto, ct).ConfigureAwait(false);
+    }
+
+    private async Task HandlePullSavesZipGetAsync(NetworkStream stream, CancellationToken ct)
+    {
+        string saveDir;
+        lock (_lifecycleLock)
+        {
+            saveDir = _saveDirectory;
+        }
+
+        if (string.IsNullOrWhiteSpace(saveDir) || !Directory.Exists(saveDir))
+        {
+            await WriteJsonResponseAsync(stream, 404, "Not Found", new LanUploadResponseDto
+            {
+                Ok = false,
+                Error = "对方未配置可同步的存档目录",
+            }, ct).ConfigureAwait(false);
+            return;
+        }
+
+        List<string> files = CollectNativeTransferableSaveFileNames(saveDir);
+        if (files.Count == 0)
+        {
+            await WriteJsonResponseAsync(stream, 404, "Not Found", new LanUploadResponseDto
+            {
+                Ok = false,
+                Error = "对方当前暂无可同步的存档文件",
+            }, ct).ConfigureAwait(false);
+            return;
+        }
+
+        byte[] zipBytes;
+        try
+        {
+            zipBytes = BuildNativeSavesZipBytes(saveDir, files);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            await WriteJsonResponseAsync(stream, 500, "Internal Server Error", new LanUploadResponseDto
+            {
+                Ok = false,
+                Error = $"打包存档失败: {ex.Message}",
+            }, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (zipBytes.Length == 0)
+        {
+            await WriteJsonResponseAsync(stream, 404, "Not Found", new LanUploadResponseDto
+            {
+                Ok = false,
+                Error = "对方当前暂无可同步的存档文件",
+            }, ct).ConfigureAwait(false);
+            return;
+        }
+
+        TouchActivity();
+        await WriteBinaryDownloadResponseAsync(stream, "lwsmf_lan_saves.zip", zipBytes, ct).ConfigureAwait(false);
+    }
+
+    internal static bool IsNativeTransferableSaveFileName(string? fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName))
+            return false;
+        if (fileName.Contains('/') || fileName.Contains('\\') || fileName.Contains('\0'))
+            return false;
+        string lower = fileName.Trim().ToLowerInvariant();
+        if (lower.EndsWith(".tmp", StringComparison.Ordinal)
+            || lower.EndsWith(".bak", StringComparison.Ordinal)
+            || lower == "bg_resume.json"
+            || lower == "bg_resume.json.bak")
+        {
+            return false;
+        }
+        if (lower is "quicksave.json" or "system.json" or "system2.json")
+            return true;
+        if (lower.StartsWith("save_", StringComparison.Ordinal) && lower.EndsWith(".json", StringComparison.Ordinal) && lower.Length == 12)
+        {
+            return IsAsciiTwoDigitsRange1To99(lower.AsSpan(5, 2));
+        }
+        if (lower.StartsWith("save", StringComparison.Ordinal))
+        {
+            int extLen = lower.EndsWith(".jpeg", StringComparison.Ordinal) ? 5
+                : lower.EndsWith(".jpg", StringComparison.Ordinal) ? 4
+                : 0;
+            if (extLen > 0)
+            {
+                ReadOnlySpan<char> digits = lower.AsSpan(4, lower.Length - 4 - extLen);
+                return IsAsciiDigitsRange1To99(digits);
+            }
+        }
+        return false;
+    }
+
+    private static bool IsAsciiTwoDigitsRange1To99(ReadOnlySpan<char> span)
+    {
+        if (span.Length != 2 || !char.IsAsciiDigit(span[0]) || !char.IsAsciiDigit(span[1]))
+            return false;
+        int val = (span[0] - '0') * 10 + (span[1] - '0');
+        return val >= 1 && val <= 99;
+    }
+
+    private static bool IsAsciiDigitsRange1To99(ReadOnlySpan<char> span)
+    {
+        if (span.Length is < 1 or > 2)
+            return false;
+        int val = 0;
+        for (int i = 0; i < span.Length; i++)
+        {
+            if (!char.IsAsciiDigit(span[i]))
+                return false;
+            val = val * 10 + (span[i] - '0');
+        }
+        return val >= 1 && val <= 99;
+    }
+
+    internal static List<string> CollectNativeTransferableSaveFileNames(string saveDir)
+    {
+        var names = new List<string>();
+        if (string.IsNullOrWhiteSpace(saveDir) || !Directory.Exists(saveDir))
+            return names;
+        try
+        {
+            foreach (string fullPath in Directory.EnumerateFiles(saveDir))
+            {
+                string leaf = Path.GetFileName(fullPath);
+                if (!IsNativeTransferableSaveFileName(leaf))
+                    continue;
+                var info = new FileInfo(fullPath);
+                if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0)
+                    continue;
+                if (info.Length <= 0 || info.Length > MaxPullSingleEntryBytes)
+                    continue;
+                names.Add(leaf);
+            }
+            names.Sort(StringComparer.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+        return names;
+    }
+
+    private static int CountSlotSaveFiles(List<string> fileNames)
+    {
+        int count = 0;
+        foreach (string name in fileNames)
+        {
+            string lower = name.ToLowerInvariant();
+            if (lower == "quicksave.json" || (lower.StartsWith("save_", StringComparison.Ordinal) && lower.EndsWith(".json", StringComparison.Ordinal)))
+                count++;
+        }
+        return count;
+    }
+
+    private static byte[] BuildNativeSavesZipBytes(string saveDir, List<string> fileNames)
+    {
+        string fullRoot = Path.GetFullPath(saveDir);
+        using var ms = new MemoryStream(64 * 1024);
+        long totalBytes = 0;
+        int added = 0;
+        using (var zip = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            foreach (string leaf in fileNames)
+            {
+                string fullPath = Path.GetFullPath(Path.Combine(fullRoot, leaf));
+                if (!ImportStagingQueue.IsPathInsideDirectory(fullPath, fullRoot))
+                    continue;
+                var info = new FileInfo(fullPath);
+                if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0)
+                    continue;
+                if (info.Length <= 0 || info.Length > MaxPullSingleEntryBytes)
+                    continue;
+                if (totalBytes + info.Length > MaxPullTotalArchiveBytes)
+                    throw new InvalidDataException("存档包总大小超过 128 MiB 限制");
+                ZipArchiveEntry entry = zip.CreateEntry(leaf, CompressionLevel.Fastest);
+                using Stream src = new FileStream(fullPath, FileMode.Open, System.IO.FileAccess.Read, FileShare.ReadWrite);
+                using Stream dst = entry.Open();
+                src.CopyTo(dst, 65536);
+                totalBytes += info.Length;
+                added++;
+            }
+        }
+        return added > 0 ? ms.ToArray() : Array.Empty<byte>();
     }
 
     private static void CleanupPartialBatchDir(string batchDir, string stagingRoot)

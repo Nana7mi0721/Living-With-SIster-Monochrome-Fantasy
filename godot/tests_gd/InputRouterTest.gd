@@ -1049,6 +1049,65 @@ func run_suite() -> bool:
 	_router.clear_pointer_latches()
 	_router.clear_frame_latches()
 
+	# 39. Pinch-in and two-finger swipe-up emit touch_ui_hide_toggled strictly when drawer is closed.
+	var ui_hide_events: Array[int] = []
+	var sidebar_events: Array[bool] = []
+	_router.touch_ui_hide_toggled.connect(func() -> void: ui_hide_events.append(1))
+	_router.touch_sidebar_swipe.connect(func(open_flag: bool) -> void: sidebar_events.append(open_flag))
+	var cancel_before_pinch := _cancel
+	_router.sidebar_open_hint = false
+	_router.clock_msec_override = 10000
+	_router.handle_event(_touch(0, Vector2(300, 300), true))
+	_router.handle_event(_touch(1, Vector2(600, 300), true))
+	_router.clock_msec_override = 10200
+	_router.handle_event(_drag(0, Vector2(410, 300)))
+	_router.handle_event(_drag(1, Vector2(490, 300)))
+	_router.handle_event(_touch(0, Vector2(410, 300), false))
+	_router.handle_event(_touch(1, Vector2(490, 300), false))
+	if ui_hide_events.size() != 1 or _cancel != cancel_before_pinch:
+		failures.append("pinch-in must emit touch_ui_hide_toggled once without cancel (hide=%d cancel=%d)" % [ui_hide_events.size(), _cancel - cancel_before_pinch])
+	# Pinch slower than 600ms must not trigger.
+	_router.clock_msec_override = 11000
+	_router.handle_event(_touch(0, Vector2(300, 300), true))
+	_router.handle_event(_touch(1, Vector2(600, 300), true))
+	_router.clock_msec_override = 11700
+	_router.handle_event(_drag(0, Vector2(410, 300)))
+	_router.handle_event(_drag(1, Vector2(490, 300)))
+	_router.handle_event(_touch(0, Vector2(410, 300), false))
+	_router.handle_event(_touch(1, Vector2(490, 300), false))
+	if ui_hide_events.size() != 1:
+		failures.append("slow pinch (>600ms) must not emit touch_ui_hide_toggled (got %d)" % ui_hide_events.size())
+	# Two-finger swipe-up with drawer closed emits touch_ui_hide_toggled (never sidebar close).
+	sidebar_events.clear()
+	_router.sidebar_open_hint = false
+	_router.clock_msec_override = 12000
+	_router.handle_event(_touch(0, Vector2(400, 380), true))
+	_router.handle_event(_touch(1, Vector2(520, 380), true))
+	_router.clock_msec_override = 12120
+	_router.handle_event(_drag(0, Vector2(400, 300)))
+	_router.handle_event(_drag(1, Vector2(520, 300)))
+	_router.handle_event(_touch(0, Vector2(400, 300), false))
+	_router.handle_event(_touch(1, Vector2(520, 300), false))
+	if ui_hide_events.size() != 2 or not sidebar_events.is_empty():
+		failures.append("two-finger swipe-up with drawer closed must emit touch_ui_hide_toggled only (hide=%d sidebar=%s)" % [ui_hide_events.size(), str(sidebar_events)])
+	# Two-finger swipe-up with drawer open closes drawer and MUST NOT emit touch_ui_hide_toggled.
+	sidebar_events.clear()
+	_router.sidebar_open_hint = true
+	_router.clock_msec_override = 13000
+	_router.handle_event(_touch(0, Vector2(400, 380), true))
+	_router.handle_event(_touch(1, Vector2(520, 380), true))
+	_router.clock_msec_override = 13120
+	_router.handle_event(_drag(0, Vector2(400, 300)))
+	_router.handle_event(_drag(1, Vector2(520, 300)))
+	_router.handle_event(_touch(0, Vector2(400, 300), false))
+	_router.handle_event(_touch(1, Vector2(520, 300), false))
+	if ui_hide_events.size() != 2 or sidebar_events != [false]:
+		failures.append("two-finger swipe-up with drawer open must close drawer without toggling CG UI hide (hide=%d sidebar=%s)" % [ui_hide_events.size(), str(sidebar_events)])
+	_router.sidebar_open_hint = false
+	_router.clock_msec_override = -1
+	_router.clear_pointer_latches()
+	_router.clear_frame_latches()
+
 	bridge.free()
 	return _report(failures, "INPUT_ROUTER_TEST_OK")
 

@@ -13,6 +13,7 @@ signal hover_changed(position: Vector2)
 signal key_event(keycode: int, pressed: bool)
 signal touch_sidebar_swipe(open: bool)
 signal touch_mode_changed(active: bool)
+signal touch_ui_hide_toggled
 
 const LOGICAL_RECT := Rect2(Vector2.ZERO, Vector2(1024.0, 576.0))
 const TOUCH_TAP_MAX_DIST := 24.0
@@ -20,6 +21,9 @@ const TOUCH_DOUBLE_TAP_MAX_MS := 320
 const TOUCH_DOUBLE_TAP_MAX_DIST := 48.0
 const TOUCH_TWO_FINGER_MAX_DIST := 36.0
 const TOUCH_TWO_FINGER_SWIPE_MIN_DY := 56.0
+const TOUCH_PINCH_MIN_START_DIST := 120.0
+const TOUCH_PINCH_IN_MAX_RATIO := 0.65
+const TOUCH_PINCH_MAX_MS := 600
 const TOUCH_SWIPE_MIN_DX := 56.0
 const TOUCH_WHEEL_STEP_PX := 48.0
 const TOUCH_PULSE_TTL_FRAMES := 4
@@ -76,6 +80,8 @@ class TouchSession extends RefCounted:
 	var peak_dist := 0.0
 	var scroll_accum := 0.0
 	var pointer_hold_frames := 0
+	var two_finger_start_dist := 0.0
+	var two_finger_start_ms := -1
 
 	func reset() -> void:
 		phase = Phase.IDLE
@@ -84,6 +90,8 @@ class TouchSession extends RefCounted:
 		peak_dist = 0.0
 		scroll_accum = 0.0
 		pointer_hold_frames = 0
+		two_finger_start_dist = 0.0
+		two_finger_start_ms = -1
 
 	func is_hold_phase() -> bool:
 		return phase == Phase.POINTER_HOLD or phase == Phase.CONFIRM_HOLD
@@ -122,8 +130,17 @@ class TouchSession extends RefCounted:
 			peak_dist = 0.0
 			scroll_accum = 0.0
 			pointer_hold_frames = 0
+			two_finger_start_dist = 0.0
+			two_finger_start_ms = -1
 		else:
 			max_fingers = maxi(max_fingers, points.size())
+			if points.size() == 2:
+				var entries: Array = points.values()
+				two_finger_start_dist = (entries[0] as TouchPoint).pos.distance_to((entries[1] as TouchPoint).pos)
+				two_finger_start_ms = now_ms
+			else:
+				two_finger_start_dist = 0.0
+				two_finger_start_ms = -1
 			if is_hold_phase() or phase == Phase.HOVER_DRAG:
 				phase = Phase.CONSUMED
 				pointer_hold_frames = 0
@@ -686,7 +703,8 @@ func _handle_screen_drag(sd: InputEventScreenDrag) -> bool:
 		clear_confirm_hold()
 		reset_double_tap_state()
 		return false
-	var pt: TouchPoint = _touch_session.update_point(sd.index, clamped, _now_msec())
+	var now_ms := _now_msec()
+	var pt: TouchPoint = _touch_session.update_point(sd.index, clamped, now_ms)
 	if pt == null:
 		return true
 	if _touch_session.points.size() > 1 or pt.max_dist >= TOUCH_TAP_MAX_DIST:
@@ -698,7 +716,8 @@ func _handle_screen_drag(sd: InputEventScreenDrag) -> bool:
 		if was_pointer_hold and _touch_session.points.size() == 1:
 			_touch_session.phase = TouchSession.Phase.HOVER_DRAG
 
-	# Two-finger vertical swipe opens/closes quick drawer without conflicting with Android left-edge back.
+	# Two-finger vertical swipe opens/closes quick drawer; when drawer is closed,
+	# two-finger swipe-up or pinch-in toggles CG UI hide without conflicting with drawer close.
 	if _touch_session.points.size() == 2 and _touch_session.phase == TouchSession.Phase.TRACKING:
 		var entries: Array = _touch_session.points.values()
 		var p0: TouchPoint = entries[0]
@@ -711,12 +730,25 @@ func _handle_screen_drag(sd: InputEventScreenDrag) -> bool:
 			reset_double_tap_state()
 			touch_sidebar_swipe.emit(true)
 			return true
-		if sidebar_open_hint and d0.y <= -TOUCH_TWO_FINGER_SWIPE_MIN_DY and d1.y <= -TOUCH_TWO_FINGER_SWIPE_MIN_DY \
+		if d0.y <= -TOUCH_TWO_FINGER_SWIPE_MIN_DY and d1.y <= -TOUCH_TWO_FINGER_SWIPE_MIN_DY \
 				and absf(d0.y) > absf(d0.x) * 1.25 and absf(d1.y) > absf(d1.x) * 1.25:
 			_touch_session.phase = TouchSession.Phase.CONSUMED
 			reset_double_tap_state()
-			touch_sidebar_swipe.emit(false)
+			if sidebar_open_hint:
+				touch_sidebar_swipe.emit(false)
+			else:
+				touch_ui_hide_toggled.emit()
 			return true
+		if not sidebar_open_hint \
+				and _touch_session.two_finger_start_dist >= TOUCH_PINCH_MIN_START_DIST \
+				and _touch_session.two_finger_start_ms >= 0 \
+				and (now_ms - _touch_session.two_finger_start_ms) <= TOUCH_PINCH_MAX_MS:
+			var cur_dist := p0.pos.distance_to(p1.pos)
+			if cur_dist <= _touch_session.two_finger_start_dist * TOUCH_PINCH_IN_MAX_RATIO:
+				_touch_session.phase = TouchSession.Phase.CONSUMED
+				reset_double_tap_state()
+				touch_ui_hide_toggled.emit()
+				return true
 
 	if _touch_session.points.size() == 1 and _touch_session.phase != TouchSession.Phase.CONSUMED:
 		if _touch_session.phase == TouchSession.Phase.TRACKING or _touch_session.phase == TouchSession.Phase.HOVER_DRAG:

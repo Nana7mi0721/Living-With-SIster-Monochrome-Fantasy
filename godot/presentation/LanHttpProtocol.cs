@@ -307,6 +307,13 @@ public partial class LanSaveUploadServer : RefCounted
         await WriteRawResponseAsync(stream, statusCode, reason, "application/json; charset=utf-8", body, ct).ConfigureAwait(false);
     }
 
+    private static async Task WriteMetaJsonResponseAsync(NetworkStream stream, LanPeerMetaDto dto, CancellationToken ct)
+    {
+        string json = JsonSerializer.Serialize(dto, LwsmfJsonContext.Default.LanPeerMetaDto);
+        byte[] body = AtomicFileIo.Utf8NoBom.GetBytes(json);
+        await WriteRawResponseAsync(stream, 200, "OK", "application/json; charset=utf-8", body, ct).ConfigureAwait(false);
+    }
+
     private static async Task WriteRateLimitResponseAsync(NetworkStream stream, bool json, long retryAfterMs, CancellationToken ct)
     {
         long retryAfterSeconds = Math.Max(1, (Math.Max(0, retryAfterMs) + 999) / 1000);

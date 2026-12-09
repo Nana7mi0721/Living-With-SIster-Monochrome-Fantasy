@@ -33,6 +33,8 @@ const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive
 const _QrCodeGenerator := preload("res://presentation_gd/QrCodeGenerator.gd")
 const _IosFilePickerBridge := preload("res://presentation/IosFilePickerBridge.cs")
 const _LanSaveUploadServer := preload("res://presentation/LanSaveUploadServer.cs")
+const _LanPeerDiscovery := preload("res://presentation/LanPeerDiscovery.cs")
+const _LanPeerClient := preload("res://presentation/LanPeerClient.cs")
 
 const BACKLOG_LIMIT := 200
 const BACKLOG_LINE_STEP := 24
@@ -101,11 +103,16 @@ var _transfer_lan_qr_view: VBoxContainer
 var _lan_qr_texture_rect: TextureRect
 var _lan_guide_label: Label
 var _lan_url_label: Label
+var _lan_token_label: Label
 var _lan_nic_label: Label
 var _lan_copy_btn: Button
 var _lan_switch_nic_btn: Button
 var _lan_retry_btn: Button
 var _lan_back_btn: Button
+var _lan_peer_code_input: LineEdit
+var _lan_peers_scroll: ScrollContainer
+var _lan_peers_box: VBoxContainer
+var _lan_rescan_btn: Button
 var _transfer_batch_view: VBoxContainer
 var _transfer_batch_info: Label
 var _transfer_batch_warn: Label
@@ -176,6 +183,13 @@ var _native_file_dialog_override: int = -1
 var _android_importer_override: Object = null
 var _lan_server: Object = null
 var _lan_server_active := false
+var _lan_peer_discovery: Object = null
+var _lan_discovery_active := false
+var _lan_peer_client: Object = null
+var _lan_pull_in_flight := false
+var _lan_peers_last_poll_ms := 0
+var _lan_last_peers_sig := ""
+var _lan_current_token := ""
 var _lan_android_monitoring := false
 var _lan_urls: PackedStringArray = PackedStringArray()
 var _lan_url_index := 0
@@ -238,6 +252,7 @@ var _bg_resume_banner: PanelContainer
 var _bg_resume_continue_btn: Button
 var _bg_resume_dismiss_btn: Button
 var _bg_resume_banner_visible := false
+var _cg_ui_hidden := false
 
 
 func _init() -> void:
@@ -291,7 +306,7 @@ func show_toast(text: String) -> void:
 	if _toast_label == null:
 		return
 	_toast_label.text = text
-	_toast_label.visible = true
+	_toast_label.visible = not _cg_ui_hidden
 	_toast_action_cb = Callable()
 	if _toast_action_btn != null:
 		_toast_action_btn.visible = false
@@ -302,13 +317,13 @@ func show_toast_with_action(text: String, action_label: String, callback: Callab
 	if _toast_label == null:
 		return
 	_toast_label.text = text
-	_toast_label.visible = true
+	_toast_label.visible = not _cg_ui_hidden
 	_toast_until = Time.get_ticks_msec() + maxi(1500, duration_ms)
 	if _toast_action_btn != null and not action_label.is_empty() and callback.is_valid():
 		_toast_action_btn.text = action_label
 		_toast_action_cb = callback
 		_toast_action_btn.position = Vector2(432.0, _toast_label.position.y + 42.0)
-		_toast_action_btn.visible = true
+		_toast_action_btn.visible = not _cg_ui_hidden
 	else:
 		_toast_action_cb = Callable()
 		if _toast_action_btn != null:
@@ -405,7 +420,7 @@ func show_bg_resume_banner() -> void:
 	_bg_resume_banner_visible = true
 	_layout_bg_resume_banner()
 	if _bg_resume_banner != null:
-		_bg_resume_banner.visible = not is_modal_open()
+		_bg_resume_banner.visible = not is_modal_open() and not _cg_ui_hidden
 
 
 func hide_bg_resume_banner() -> void:
@@ -417,7 +432,38 @@ func hide_bg_resume_banner() -> void:
 func sync_bg_resume_banner_visibility(allow_visible: bool) -> void:
 	if _bg_resume_banner == null:
 		return
-	_bg_resume_banner.visible = _bg_resume_banner_visible and allow_visible and not is_modal_open()
+	_bg_resume_banner.visible = _bg_resume_banner_visible and allow_visible and not is_modal_open() and not _cg_ui_hidden
+
+
+func cg_ui_hidden() -> bool:
+	return _cg_ui_hidden
+
+
+## Hide/restore non-modal overlay HUDs, drawer tab, save bar, and transient toast for CG viewing.
+func set_cg_ui_hidden(hidden: bool) -> void:
+	if _cg_ui_hidden == hidden:
+		return
+	_cg_ui_hidden = hidden
+	_drawer_last_sig = ""
+	_save_bar_last_sig = ""
+	_layout_drawer()
+	if _save_bar_root != null and hidden:
+		_save_bar_root.visible = false
+	if _stats_root != null:
+		_stats_root.visible = _stats_open and not hidden
+	if _debug_root != null:
+		_debug_root.visible = _debug_open and not hidden
+	if _bg_resume_banner != null and hidden:
+		_bg_resume_banner.visible = false
+	if hidden:
+		if _toast_label != null:
+			_toast_label.visible = false
+		if _toast_action_btn != null:
+			_toast_action_btn.visible = false
+	elif _toast_label != null and Time.get_ticks_msec() < _toast_until and not _toast_label.text.is_empty():
+		_toast_label.visible = true
+		if _toast_action_btn != null and _toast_action_cb.is_valid():
+			_toast_action_btn.visible = true
 
 
 func bg_resume_banner_visible() -> bool:
@@ -555,6 +601,7 @@ func _modal_scroll_containers() -> Array[ScrollContainer]:
 		_transfer_export_slot_scroll,
 		_transfer_batch_scroll,
 		_transfer_list_scroll,
+		_lan_peers_scroll,
 		_mods_scroll,
 		_drawer_scroll,
 		_backlog_scroll,
@@ -732,6 +779,8 @@ func is_blocking_modal_open() -> bool:
 func consumes_touch_point(pos: Vector2) -> bool:
 	if is_blocking_modal_open():
 		return true
+	if _cg_ui_hidden:
+		return false
 	if _drawer_open:
 		return false
 	if _drawer_tab != null and _drawer_tab.visible:
@@ -998,7 +1047,7 @@ func toggle_stats(vm: VmController) -> bool:
 	if _stats_root == null:
 		_build_stats_overlay()
 	_stats_open = true
-	_stats_root.visible = true
+	_stats_root.visible = not _cg_ui_hidden
 	refresh_stats(vm)
 	return true
 
@@ -1065,7 +1114,7 @@ func toggle_debug() -> bool:
 	if _debug_root == null:
 		_build_debug_overlay()
 	_debug_open = true
-	_debug_root.visible = true
+	_debug_root.visible = not _cg_ui_hidden
 	return true
 
 
@@ -1433,7 +1482,7 @@ func update_save_page_bar(visible_flag: bool, in_title: bool) -> void:
 	if _save_bar_button != null:
 		_save_bar_button.text = "导入 / 导出存档" if in_title else "回到标题"
 	if _save_bar_root != null:
-		_save_bar_root.visible = visible_flag
+		_save_bar_root.visible = visible_flag and not _cg_ui_hidden
 
 
 func save_page_bar_rect() -> Rect2:
@@ -1562,7 +1611,7 @@ func _layout_drawer() -> void:
 		var base_y := 36.0 if _drawer_tab_context == "title" else 17.0
 		_drawer_tab.position = Vector2(12.0 + left_inset, maxf(base_y, 8.0 + top_inset))
 		_drawer_tab.size = Vector2(64.0, 34.0)
-		_drawer_tab.visible = _touch_ui_enabled and _drawer_tab_context != "hidden" and not _drawer_open and not is_modal_open()
+		_drawer_tab.visible = _touch_ui_enabled and _drawer_tab_context != "hidden" and not _drawer_open and not is_modal_open() and not _cg_ui_hidden
 	if _drawer_panel != null:
 		_drawer_panel.position = Vector2(12.0 + left_inset, 12.0 + top_inset)
 		_drawer_panel.size = Vector2(236.0, 552.0 - top_inset - bottom_inset)
@@ -1612,6 +1661,7 @@ func _build_drawer_gesture_card(parent_col: VBoxContainer) -> void:
 		"双指轻点 / 空白双击：取消 / 返回",
 		"长按：快进 / 长按学技能",
 		"双指下滑：开关快捷菜单",
+		"双指捏合 / 上滑：隐藏对话框看 CG",
 	]:
 		var lbl := Label.new()
 		lbl.text = tip

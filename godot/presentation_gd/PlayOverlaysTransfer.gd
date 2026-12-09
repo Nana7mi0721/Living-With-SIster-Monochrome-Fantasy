@@ -225,16 +225,15 @@ func _build_save_transfer() -> void:
 	close_btn.pressed.connect(close_save_transfer)
 	main_footer.add_child(close_btn)
 
-	# --- View 1b: LAN QR upload ---
+	# --- View 1b: LAN QR & Nearby Peer Discovery ---
 	_transfer_lan_qr_view = VBoxContainer.new()
 	_transfer_lan_qr_view.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	_transfer_lan_qr_view.add_theme_constant_override("separation", 10)
+	_transfer_lan_qr_view.add_theme_constant_override("separation", 8)
 	_transfer_lan_qr_view.visible = false
 	col.add_child(_transfer_lan_qr_view)
 
 	var lan_row := HBoxContainer.new()
-	lan_row.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	lan_row.add_theme_constant_override("separation", 18)
+	lan_row.add_theme_constant_override("separation", 14)
 	lan_row.alignment = BoxContainer.ALIGNMENT_CENTER
 	_transfer_lan_qr_view.add_child(lan_row)
 
@@ -242,12 +241,12 @@ func _build_save_transfer() -> void:
 	qr_frame.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
 	qr_frame.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	var qr_style := _make_modal_style(Color(1.0, 1.0, 1.0, 1.0), Color(0.85, 0.88, 0.94, 0.95))
-	qr_style.set_content_margin_all(6)
+	qr_style.set_content_margin_all(4)
 	qr_frame.add_theme_stylebox_override("panel", qr_style)
 	lan_row.add_child(qr_frame)
 
 	_lan_qr_texture_rect = TextureRect.new()
-	_lan_qr_texture_rect.custom_minimum_size = Vector2(216, 216)
+	_lan_qr_texture_rect.custom_minimum_size = Vector2(168, 168)
 	_lan_qr_texture_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	_lan_qr_texture_rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 	_lan_qr_texture_rect.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
@@ -257,62 +256,124 @@ func _build_save_transfer() -> void:
 	lan_info_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	lan_info_col.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	lan_info_col.alignment = BoxContainer.ALIGNMENT_CENTER
-	lan_info_col.add_theme_constant_override("separation", 10)
+	lan_info_col.add_theme_constant_override("separation", 6)
 	lan_row.add_child(lan_info_col)
 
 	_lan_guide_label = Label.new()
-	_lan_guide_label.text = "请使用系统相机 / Safari / 系统浏览器扫码上传（避免微信内置浏览器拦截，保持当前页面前台常驻）；若开启全局代理/VPN 请绕过局域网段"
+	_lan_guide_label.text = "扫码上传（系统相机 / Safari / Chrome）或下方直连同局域网设备；开启代理/VPN 请绕过局域网段"
 	_lan_guide_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_lan_guide_label.add_theme_font_override("font", UiSkin.bold_font())
-	_lan_guide_label.add_theme_font_size_override("font_size", 16)
+	_lan_guide_label.add_theme_font_size_override("font_size", 14)
 	_lan_guide_label.add_theme_color_override("font_color", Color(0.95, 0.97, 1.0, 1.0))
 	lan_info_col.add_child(_lan_guide_label)
 
 	_lan_url_label = Label.new()
 	_lan_url_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_lan_url_label.add_theme_font_override("font", UiSkin.bold_font())
-	_lan_url_label.add_theme_font_size_override("font_size", 18)
+	_lan_url_label.add_theme_font_size_override("font_size", 16)
 	_lan_url_label.add_theme_color_override("font_color", Color(0.55, 0.90, 1.0, 1.0))
 	lan_info_col.add_child(_lan_url_label)
+
+	_lan_token_label = Label.new()
+	_lan_token_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_lan_token_label.add_theme_font_override("font", UiSkin.bold_font())
+	_lan_token_label.add_theme_font_size_override("font_size", 14)
+	_lan_token_label.add_theme_color_override("font_color", Color(1.0, 0.88, 0.52, 1.0))
+	lan_info_col.add_child(_lan_token_label)
 
 	_lan_nic_label = Label.new()
 	_lan_nic_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_lan_nic_label.add_theme_font_override("font", UiSkin.font())
-	_lan_nic_label.add_theme_font_size_override("font_size", 13)
+	_lan_nic_label.add_theme_font_size_override("font_size", 12)
 	_lan_nic_label.add_theme_color_override("font_color", Color(0.76, 0.80, 0.88, 1.0))
 	lan_info_col.add_child(_lan_nic_label)
 
 	var lan_btns := HBoxContainer.new()
-	lan_btns.add_theme_constant_override("separation", 12)
+	lan_btns.add_theme_constant_override("separation", 10)
 	lan_info_col.add_child(lan_btns)
 
 	_lan_copy_btn = Button.new()
 	_lan_copy_btn.text = "一键复制地址"
-	_style_modal_button(_lan_copy_btn, boxes, Vector2(148, 40), 15)
+	_style_modal_button(_lan_copy_btn, boxes, Vector2(136, 36), 14)
 	_lan_copy_btn.pressed.connect(_copy_lan_url)
 	lan_btns.add_child(_lan_copy_btn)
 
 	_lan_switch_nic_btn = Button.new()
 	_lan_switch_nic_btn.text = "切换网卡"
-	_style_modal_button(_lan_switch_nic_btn, boxes, Vector2(124, 40), 15)
+	_style_modal_button(_lan_switch_nic_btn, boxes, Vector2(110, 36), 14)
 	_lan_switch_nic_btn.visible = false
 	_lan_switch_nic_btn.pressed.connect(_cycle_lan_url)
 	lan_btns.add_child(_lan_switch_nic_btn)
 
 	_lan_retry_btn = Button.new()
 	_lan_retry_btn.text = "重新开启"
-	_style_modal_button(_lan_retry_btn, boxes, Vector2(124, 40), 15)
+	_style_modal_button(_lan_retry_btn, boxes, Vector2(110, 36), 14)
 	_lan_retry_btn.visible = false
 	_lan_retry_btn.pressed.connect(_start_lan_qr_session)
 	lan_btns.add_child(_lan_retry_btn)
+
+	# Nearby discovered LAN peers card (LocalSend-style zero-QR direct pull).
+	var peers_card := PanelContainer.new()
+	var peers_style := _make_modal_style(Color(0.075, 0.088, 0.118, 0.92), Color(0.32, 0.38, 0.48, 0.78))
+	peers_style.set_content_margin_all(8)
+	peers_card.add_theme_stylebox_override("panel", peers_style)
+	peers_card.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	peers_card.custom_minimum_size = Vector2(0, 122)
+	_transfer_lan_qr_view.add_child(peers_card)
+
+	var peers_col := VBoxContainer.new()
+	peers_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	peers_col.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	peers_col.add_theme_constant_override("separation", 6)
+	peers_card.add_child(peers_col)
+
+	var peers_hdr := HBoxContainer.new()
+	peers_hdr.add_theme_constant_override("separation", 8)
+	peers_col.add_child(peers_hdr)
+
+	var peers_title := Label.new()
+	peers_title.text = "附近在线设备（免扫码互传）"
+	peers_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	peers_title.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	peers_title.add_theme_font_override("font", UiSkin.bold_font())
+	peers_title.add_theme_font_size_override("font_size", 14)
+	peers_title.add_theme_color_override("font_color", Color(0.90, 0.94, 1.0, 1.0))
+	peers_hdr.add_child(peers_title)
+
+	_lan_peer_code_input = LineEdit.new()
+	_lan_peer_code_input.placeholder_text = "输入对方 6 位配对码"
+	_lan_peer_code_input.max_length = 6
+	_lan_peer_code_input.custom_minimum_size = Vector2(174, 30)
+	_lan_peer_code_input.add_theme_font_override("font", UiSkin.font())
+	_lan_peer_code_input.add_theme_font_size_override("font_size", 13)
+	peers_hdr.add_child(_lan_peer_code_input)
+
+	_lan_rescan_btn = Button.new()
+	_lan_rescan_btn.text = "刷新扫描"
+	_style_modal_button(_lan_rescan_btn, boxes, Vector2(92, 30), 13)
+	_lan_rescan_btn.pressed.connect(_on_lan_rescan_pressed)
+	peers_hdr.add_child(_lan_rescan_btn)
+
+	_lan_peers_scroll = ScrollContainer.new()
+	_lan_peers_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_lan_peers_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
+	_lan_peers_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_lan_peers_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_lan_peers_scroll.custom_minimum_size = Vector2(0, 66)
+	peers_col.add_child(_lan_peers_scroll)
+
+	_lan_peers_box = VBoxContainer.new()
+	_lan_peers_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_lan_peers_box.add_theme_constant_override("separation", 4)
+	_lan_peers_scroll.add_child(_lan_peers_box)
 
 	var lan_footer := HBoxContainer.new()
 	lan_footer.alignment = BoxContainer.ALIGNMENT_CENTER
 	_transfer_lan_qr_view.add_child(lan_footer)
 
 	_lan_back_btn = Button.new()
-	_lan_back_btn.text = "关闭扫码并返回"
-	_style_modal_button(_lan_back_btn, boxes, Vector2(180, 40), 16)
+	_lan_back_btn.text = "关闭并返回"
+	_style_modal_button(_lan_back_btn, boxes, Vector2(168, 36), 15)
 	_lan_back_btn.pressed.connect(close_lan_qr_view)
 	lan_footer.add_child(_lan_back_btn)
 
@@ -695,14 +756,18 @@ func _exit_tree() -> void:
 
 func on_app_paused() -> void:
 	_reset_touch_scroll()
-	if _lan_server_active:
-		stop_lan_upload_server("应用已切入后台，局域网扫码传档服务已停止，请重新开启。")
+	if _lan_server_active or _lan_discovery_active or _lan_pull_in_flight:
+		stop_lan_upload_server("应用已切入后台，局域网传档与发现服务已停止，请重新开启。")
 	else:
 		_stop_android_lan_monitor()
 
 
 func is_lan_upload_active() -> bool:
 	return _lan_server_active
+
+
+func is_lan_discovery_active() -> bool:
+	return _lan_discovery_active
 
 
 func open_lan_qr_transfer() -> void:
@@ -785,12 +850,16 @@ func _start_lan_qr_session() -> void:
 		return
 	if srv.has_method("SetExternalLanCandidatesJson"):
 		srv.call("SetExternalLanCandidatesJson", "")
+	if srv.has_method("SetSaveDirectory"):
+		srv.call("SetSaveDirectory", _transfer_save_dir)
+	var external_ips_json := ""
 	if _is_android_platform():
 		_start_android_lan_monitor()
 		var android_importer := _get_android_importer()
 		if _android_plugin_can_call(android_importer, "get_lan_ipv4_list"):
 			var cand_json := str(android_importer.call("get_lan_ipv4_list")).strip_edges()
 			if not cand_json.is_empty() and srv.has_method("SetExternalLanCandidatesJson"):
+				external_ips_json = cand_json
 				srv.call("SetExternalLanCandidatesJson", cand_json)
 	elif _is_ios_platform():
 		var ios_bridge := _get_ios_lan_bridge()
@@ -809,6 +878,7 @@ func _start_lan_qr_session() -> void:
 					if not hotspot_ip.is_empty():
 						_lan_ip_labels[hotspot_ip] = "（个人热点）"
 					if (not wifi_ip.is_empty() or not hotspot_ip.is_empty()) and srv.has_method("SetExternalLanCandidatesJson"):
+						external_ips_json = ios_ips_json
 						srv.call("SetExternalLanCandidatesJson", ios_ips_json)
 
 	var res_var: Variant = srv.call("StartServer")
@@ -818,6 +888,8 @@ func _start_lan_qr_session() -> void:
 	var err := str(res.get("error", ""))
 	var err_code := str(res.get("error_code", "")).strip_edges()
 	var lan_source := str(res.get("lan_source", "")).strip_edges()
+	var bound_port := int(res.get("port", 0))
+	_lan_current_token = str(res.get("token", "")).strip_edges()
 	var urls := PackedStringArray()
 	var raw_urls: Variant = res.get("all_urls", [])
 	if raw_urls is Array:
@@ -833,6 +905,7 @@ func _start_lan_qr_session() -> void:
 	_lan_url_index = 0
 	if not ok:
 		_lan_server_active = false
+		_stop_lan_discovery_and_client()
 		_stop_android_lan_monitor()
 		if err_code == "EACCES":
 			_sync_lan_qr_no_ip("网络权限被拒（EACCES）：当前应用缺少局域网监听权限（INTERNET），请确认使用完整权限版本或检查系统网络权限设置。")
@@ -847,6 +920,9 @@ func _start_lan_qr_session() -> void:
 			elif lan_source == "hotspot":
 				_lan_ip_labels[primary_host] = "（个人热点）"
 	_lan_server_active = true
+	if _lan_token_label != null:
+		_lan_token_label.text = ("本机 6 位配对码：%s（其他设备免扫码直连时输入）" % _lan_current_token) if not _lan_current_token.is_empty() else ""
+	_start_lan_discovery(srv, bound_port, external_ips_json)
 	if not has_lan or _lan_urls.is_empty():
 		_sync_lan_qr_no_ip("未检测到可用的局域网 IP（请确认设备已连接同一 Wi-Fi 后点击「重新开启」）。")
 		return
@@ -854,7 +930,7 @@ func _start_lan_qr_session() -> void:
 		_lan_retry_btn.visible = false
 	_apply_selected_lan_url()
 	if _transfer_status != null:
-		_transfer_status.text = "服务已启动：请使用系统相机 / Safari / 系统浏览器扫码上传（若开 VPN 请绕过局域网段）。"
+		_transfer_status.text = "服务已启动：可扫码上传，或在下方选择同局域网在线设备输入配对码一键拉取存档。"
 
 
 func _sync_lan_qr_no_ip(message: String) -> void:
@@ -862,6 +938,8 @@ func _sync_lan_qr_no_ip(message: String) -> void:
 		_lan_qr_texture_rect.texture = null
 	if _lan_url_label != null:
 		_lan_url_label.text = message
+	if _lan_token_label != null:
+		_lan_token_label.text = ""
 	if _lan_nic_label != null:
 		_lan_nic_label.text = "支持 .sav / .rpgsave / .json / .zip（单次最多 20 个文件）"
 	if _lan_copy_btn != null:
@@ -872,6 +950,135 @@ func _sync_lan_qr_no_ip(message: String) -> void:
 		_lan_retry_btn.visible = true
 	if _transfer_status != null:
 		_transfer_status.text = message
+
+
+func _start_lan_discovery(srv: Object, http_port: int, external_ips_json: String) -> void:
+	_stop_lan_discovery_and_client()
+	if http_port <= 0 or _LanPeerDiscovery == null:
+		_refresh_lan_peers_ui([])
+		return
+	if _lan_peer_discovery == null:
+		_lan_peer_discovery = _LanPeerDiscovery.new()
+	var plat := "ios" if _is_ios_platform() else ("android" if _is_android_platform() else OS.get_name().to_lower())
+	var app_ver := str(ProjectSettings.get_setting("application/config/version", "0.1.1"))
+	var save_files := _SaveTransferArchive.save_transfer_files(_transfer_save_dir)
+	var started := bool(_lan_peer_discovery.call("Start", http_port, save_files.size(), "", plat, app_ver, external_ips_json, 48721))
+	_lan_discovery_active = started
+	if started and srv != null and srv.has_method("SetDeviceIdentity"):
+		var dev_name := str(_lan_peer_discovery.call("GetSelfDeviceName"))
+		srv.call("SetDeviceIdentity", dev_name, plat, app_ver)
+	_lan_peers_last_poll_ms = 0
+	_lan_last_peers_sig = ""
+	_refresh_lan_peers_ui([])
+
+
+func _stop_lan_discovery_and_client() -> void:
+	if _lan_peer_discovery != null and _lan_peer_discovery.has_method("Stop"):
+		_lan_peer_discovery.call("Stop")
+	_lan_discovery_active = false
+	if _lan_peer_client != null and _lan_peer_client.has_method("CancelPull"):
+		_lan_peer_client.call("CancelPull")
+	_lan_pull_in_flight = false
+	_lan_last_peers_sig = ""
+
+
+func _on_lan_rescan_pressed() -> void:
+	if _lan_peer_discovery != null and _lan_discovery_active and _lan_peer_discovery.has_method("TriggerScanNow"):
+		_lan_peer_discovery.call("TriggerScanNow")
+		_lan_peers_last_poll_ms = 0
+		if _transfer_status != null:
+			_transfer_status.text = "正在重新扫描同局域网在线设备…"
+
+
+func _refresh_lan_peers_ui(peers: Array) -> void:
+	if _lan_peers_box == null:
+		return
+	var sig_parts := PackedStringArray([str(_lan_pull_in_flight)])
+	for p in peers:
+		if p is Dictionary:
+			sig_parts.append("%s|%s|%d|%d" % [
+				str(p.get("device_id", "")),
+				str(p.get("ip", "")),
+				int(p.get("http_port", 0)),
+				int(p.get("save_count", 0)),
+			])
+	var next_sig := ";".join(sig_parts)
+	if next_sig == _lan_last_peers_sig:
+		return
+	_lan_last_peers_sig = next_sig
+
+	for child in _lan_peers_box.get_children():
+		child.queue_free()
+
+	if peers.is_empty():
+		var empty_lbl := Label.new()
+		empty_lbl.text = "正在扫描同局域网内已打开此页面的设备…（也可直接扫码上传）" if _lan_discovery_active else "局域网设备发现未运行。"
+		empty_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		empty_lbl.add_theme_font_override("font", UiSkin.font())
+		empty_lbl.add_theme_font_size_override("font_size", 13)
+		empty_lbl.add_theme_color_override("font_color", Color(0.68, 0.74, 0.82, 1.0))
+		_lan_peers_box.add_child(empty_lbl)
+		return
+
+	var boxes := _modal_button_boxes()
+	for item in peers:
+		if not (item is Dictionary):
+			continue
+		var peer: Dictionary = item
+		var peer_name := str(peer.get("device_name", "LWSMF 设备"))
+		var peer_ip := str(peer.get("ip", ""))
+		var peer_port := int(peer.get("http_port", 0))
+		var peer_saves := int(peer.get("save_count", 0))
+
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 8)
+		_lan_peers_box.add_child(row)
+
+		var lbl := Label.new()
+		lbl.text = "%s (%s) · %d 个存档文件" % [peer_name, peer_ip, peer_saves]
+		lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		lbl.add_theme_font_override("font", UiSkin.font())
+		lbl.add_theme_font_size_override("font_size", 13)
+		lbl.add_theme_color_override("font_color", Color(0.92, 0.95, 1.0, 1.0))
+		row.add_child(lbl)
+
+		var pull_btn := Button.new()
+		pull_btn.text = "拉取中…" if _lan_pull_in_flight else "拉取对方存档"
+		pull_btn.disabled = _lan_pull_in_flight
+		_style_modal_button(pull_btn, boxes, Vector2(120, 30), 13)
+		pull_btn.pressed.connect(func() -> void: _on_lan_pull_peer_pressed(peer_ip, peer_port, peer_name))
+		row.add_child(pull_btn)
+
+
+func _on_lan_pull_peer_pressed(peer_ip: String, peer_port: int, peer_name: String) -> void:
+	if _lan_pull_in_flight:
+		return
+	var code := _lan_peer_code_input.text.strip_edges() if _lan_peer_code_input != null else ""
+	if code.length() != 6 or not _SaveTransferArchive._is_ascii_digits(code):
+		if _transfer_status != null:
+			_transfer_status.text = "请先在右侧输入框填入「%s」屏幕上的 6 位数字配对码。" % peer_name
+		return
+	if _lan_peer_client == null and _LanPeerClient != null:
+		_lan_peer_client = _LanPeerClient.new()
+	if _lan_peer_client == null or not _lan_peer_client.has_method("StartPullFromPeer"):
+		if _transfer_status != null:
+			_transfer_status.text = "无法初始化局域网客户端。"
+		return
+	if bool(_lan_peer_client.call("StartPullFromPeer", peer_ip, peer_port, code, _lan_staging_root_override)):
+		_lan_pull_in_flight = true
+		_lan_last_peers_sig = ""
+		if _transfer_status != null:
+			_transfer_status.text = "正在连接「%s」并拉取存档…" % peer_name
+		if _lan_peer_discovery != null and _lan_discovery_active:
+			var cur_peers: Variant = _lan_peer_discovery.call("GetPeers")
+			if cur_peers is Array:
+				_refresh_lan_peers_ui(cur_peers)
+	else:
+		var err_res: Variant = _lan_peer_client.call("PollPullResult")
+		if err_res is Dictionary and not str(err_res.get("error", "")).is_empty() and _transfer_status != null:
+			_transfer_status.text = str(err_res.get("error", ""))
 
 
 func _apply_selected_lan_url() -> void:
@@ -918,23 +1125,28 @@ func _copy_lan_url() -> void:
 
 
 func stop_lan_upload_server(reason_status: String = "") -> void:
+	_stop_lan_discovery_and_client()
 	_stop_android_lan_monitor()
 	if _lan_server != null and _lan_server_active and _lan_server.has_method("StopServer"):
 		_lan_server.call("StopServer")
 	if _lan_server != null and _lan_server.has_method("SetAllowLargeModUploads"):
 		_lan_server.call("SetAllowLargeModUploads", false)
 	_lan_server_active = false
+	_lan_current_token = ""
 	_lan_urls = PackedStringArray()
 	_lan_url_index = 0
 	_lan_ip_labels.clear()
 	if _lan_qr_texture_rect != null:
 		_lan_qr_texture_rect.texture = null
+	if _lan_token_label != null:
+		_lan_token_label.text = ""
 	if _lan_copy_btn != null:
 		_lan_copy_btn.disabled = true
 	if _lan_switch_nic_btn != null:
 		_lan_switch_nic_btn.visible = false
 	if _lan_retry_btn != null:
 		_lan_retry_btn.visible = (_transfer_view == "lan_qr")
+	_refresh_lan_peers_ui([])
 	if not reason_status.is_empty():
 		if _lan_url_label != null and _transfer_view == "lan_qr":
 			_lan_url_label.text = "服务已停止"
@@ -943,6 +1155,33 @@ func stop_lan_upload_server(reason_status: String = "") -> void:
 
 
 func poll_lan_upload_server() -> void:
+	if _lan_peer_client != null and _lan_peer_client.has_method("PollPullResult"):
+		var pull_var: Variant = _lan_peer_client.call("PollPullResult")
+		if pull_var is Dictionary and not (pull_var as Dictionary).is_empty():
+			var pull_res: Dictionary = pull_var
+			_lan_pull_in_flight = false
+			if bool(pull_res.get("ok", false)):
+				var pull_batch_json := str(pull_res.get("batch_json", ""))
+				stop_lan_upload_server()
+				var parsed_pull: Variant = JSON.parse_string(pull_batch_json)
+				if parsed_pull is Dictionary:
+					Callable(self, "present_import_batch").call(parsed_pull)
+				else:
+					_set_transfer_view("main")
+					if _transfer_status != null:
+						_transfer_status.text = "拉取对方存档成功，但批次解析失败。"
+				return
+			else:
+				if _transfer_status != null:
+					_transfer_status.text = str(pull_res.get("error", "拉取对方存档失败"))
+				_lan_last_peers_sig = ""
+	if _lan_discovery_active and _lan_peer_discovery != null and _transfer_view == "lan_qr":
+		var now_ms := Time.get_ticks_msec()
+		if _lan_peers_last_poll_ms == 0 or now_ms - _lan_peers_last_poll_ms >= 800:
+			_lan_peers_last_poll_ms = now_ms
+			var peers_var: Variant = _lan_peer_discovery.call("GetPeers")
+			if peers_var is Array:
+				_refresh_lan_peers_ui(peers_var)
 	if not _lan_server_active or _lan_server == null:
 		return
 	var batch_json := str(_lan_server.call("PollLatestBatchJson")) if _lan_server.has_method("PollLatestBatchJson") else ""

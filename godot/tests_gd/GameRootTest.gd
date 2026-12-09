@@ -3567,6 +3567,72 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 		failures.append("SaveTransferArchive must exclude .bak and .tmp from export allowlist")
 	_remove_test_tree(diag_dir_abs)
 
+	# 21. CG UI hide gesture: eligibility gate, visual-only hide (Bands 20..50 + HUD slot),
+	# tail drag/release swallow, first tap/key restore without advancing dialogue, pause auto-restore.
+	root.phase = "title"
+	if root.set_ui_hidden_for_cg(true):
+		failures.append("title phase must reject CG UI hide")
+	root.phase = "map"
+	root.vm.SetVar(340, 1)
+	root.vm.SetVar(350, 0)
+	if root.set_ui_hidden_for_cg(true):
+		failures.append("battle command phase (V340=1, V350=0) must reject CG UI hide")
+	root.vm.SetVar(340, 0)
+	root.message.open("CG 场景测试台词", false)
+	root.message.confirm()
+	root.stage.draw_picture(6200, 0, "", "8:30", [0, 1, 1, 1, 255, 10, 10, 100], 0, 2)
+	if not root.set_ui_hidden_for_cg(true):
+		failures.append("in-game dialogue must allow CG UI hide")
+	var msg_band: Control = root.stage.layer(PictureStage.LAYER_MESSAGE_FRAME)
+	var hud_node: Control = root.stage.picture_node(6200)
+	if not root.is_ui_hidden_for_cg() or not root.message.is_open() \
+			or (msg_band != null and msg_band.visible) \
+			or (hud_node != null and hud_node.visible):
+		failures.append("CG UI hide must hide Bands 20..50 and HUD slot visually without closing MessageWindow")
+	# Tail drag and finger release from the pinch must NOT restore UI.
+	var tail_drag := InputEventScreenDrag.new()
+	tail_drag.index = 0
+	tail_drag.position = Vector2(420, 300)
+	root._input(tail_drag)
+	var tail_up := InputEventScreenTouch.new()
+	tail_up.index = 0
+	tail_up.position = Vector2(420, 300)
+	tail_up.pressed = false
+	root._input(tail_up)
+	if not root.is_ui_hidden_for_cg():
+		failures.append("tail ScreenDrag and ScreenTouch(pressed=false) must not prematurely restore CG UI")
+	# Fresh tap restores UI immediately and arms guard without advancing/closing the dialogue.
+	var restore_tap := InputEventScreenTouch.new()
+	restore_tap.index = 0
+	restore_tap.position = Vector2(512, 288)
+	restore_tap.pressed = true
+	root._input(restore_tap)
+	if root.is_ui_hidden_for_cg() or not root.message.is_open() \
+			or (msg_band != null and not msg_band.visible) \
+			or (hud_node != null and not hud_node.visible) \
+			or not root.modal_release_guard():
+		failures.append("first fresh tap must restore CG UI cleanly and arm release guard without advancing dialogue")
+	# Keyboard restore records wait key so held_mask stays masked until release.
+	root.set_ui_hidden_for_cg(true)
+	var key_restore := InputEventKey.new()
+	key_restore.keycode = KEY_UP
+	key_restore.pressed = true
+	root._input(key_restore)
+	if root.is_ui_hidden_for_cg() or root._cg_restore_wait_key != KEY_UP:
+		failures.append("keyboard press must restore CG UI and record _cg_restore_wait_key")
+	var key_rel := InputEventKey.new()
+	key_rel.keycode = KEY_UP
+	key_rel.pressed = false
+	root._input(key_rel)
+	if root._cg_restore_wait_key != KEY_NONE:
+		failures.append("releasing restore key must clear _cg_restore_wait_key")
+	# Back request restores CG UI before opening modals.
+	root.set_ui_hidden_for_cg(true)
+	if root.handle_back_request() != "cg_ui_restored" or root.is_ui_hidden_for_cg():
+		failures.append("handle_back_request while CG UI hidden must restore UI first")
+	root.stage.draw_picture(6200, 2, "", "", [0], 0, 0)
+	root.message.close()
+
 	_remove_test_tree(test_abs)
 	remove_child(root)
 	root.queue_free()

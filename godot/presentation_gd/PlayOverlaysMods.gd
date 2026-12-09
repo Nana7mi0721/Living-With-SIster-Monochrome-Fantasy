@@ -5,6 +5,8 @@ extends "res://presentation_gd/PlayOverlaysImportExport.gd"
 const _AppPathsMods := preload("res://presentation_gd/AppPaths.gd")
 const _ModVfsBridgeScript := preload("res://presentation/ModVfsBridge.cs")
 
+var _mods_expanded_ids: Dictionary = {}
+
 
 func _ensure_mods_bridge() -> Object:
 	if _mods_bridge == null and _ModVfsBridgeScript != null:
@@ -111,6 +113,7 @@ func open_mod_manager(mods_dir: String = "", bridge: Object = null, safe_boot_tr
 		_mods_bridge = bridge
 	_mods_safe_boot_triggered = safe_boot_triggered
 	_mods_dirty = false
+	_mods_expanded_ids.clear()
 	_refresh_mod_list()
 	if _mods_status_label != null:
 		if _mods_safe_boot_triggered:
@@ -182,6 +185,9 @@ func _refresh_mod_list() -> void:
 		var mod_name := str(entry.get("name", mod_id))
 		var kind_tag := "ZIP" if str(entry.get("kind", "dir")) == "zip" else "目录"
 		var is_enabled := bool(entry.get("enabled", false))
+		var is_mounted := bool(entry.get("mounted", false))
+		var winning_files := int(entry.get("winning_files", 0))
+		var overridden_count := int(entry.get("overridden_count", 0))
 		var has_scripts := bool(entry.get("has_scripts", false))
 		var ignore_scripts := bool(entry.get("ignore_scripts", false))
 		var effective_scripts := bool(entry.get("effective_scripts", false))
@@ -196,9 +202,14 @@ func _refresh_mod_list() -> void:
 		row_panel.add_theme_stylebox_override("panel", row_style)
 		_mods_list_box.add_child(row_panel)
 
+		var row_col := VBoxContainer.new()
+		row_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		row_col.add_theme_constant_override("separation", 4)
+		row_panel.add_child(row_col)
+
 		var row := HBoxContainer.new()
 		row.add_theme_constant_override("separation", 6)
-		row_panel.add_child(row)
+		row_col.add_child(row)
 
 		var state_tag := "[启用]" if is_enabled else "[禁用]"
 		var script_tag := ""
@@ -252,6 +263,101 @@ func _refresh_mod_list() -> void:
 		_style_modal_button(del_btn, boxes, Vector2(60, 34), 14)
 		del_btn.pressed.connect(func() -> void: _on_mod_delete(mod_id, mod_name))
 		row.add_child(del_btn)
+
+		var meta_row := HBoxContainer.new()
+		meta_row.add_theme_constant_override("separation", 8)
+		row_col.add_child(meta_row)
+
+		var badge_lbl := Label.new()
+		badge_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		badge_lbl.add_theme_font_override("font", UiSkin.font())
+		badge_lbl.add_theme_font_size_override("font_size", 12)
+		if is_mounted and not _mods_dirty:
+			badge_lbl.text = "生效 %d / 冲突 %d" % [winning_files, overridden_count]
+			badge_lbl.add_theme_color_override(
+				"font_color",
+				Color(0.98, 0.78, 0.42, 1.0) if overridden_count > 0 else Color(0.62, 0.86, 0.70, 1.0)
+			)
+		elif is_mounted and _mods_dirty:
+			badge_lbl.text = "当前挂载：生效 %d / 冲突 %d（待重载更新）" % [winning_files, overridden_count]
+			badge_lbl.add_theme_color_override("font_color", Color(0.84, 0.80, 0.62, 1.0))
+		else:
+			badge_lbl.text = "未挂载（重载后更新冲突预览）"
+			badge_lbl.add_theme_color_override("font_color", Color(0.56, 0.60, 0.68, 1.0))
+		meta_row.add_child(badge_lbl)
+
+		if is_mounted:
+			var is_expanded := bool(_mods_expanded_ids.get(mod_id, false))
+			var detail_btn := Button.new()
+			detail_btn.text = "收起详情" if is_expanded else "详情"
+			_style_modal_button(detail_btn, boxes, Vector2(76 if is_expanded else 56, 26), 12)
+			detail_btn.pressed.connect(func() -> void: _on_mod_toggle_details(mod_id))
+			meta_row.add_child(detail_btn)
+
+			if is_expanded and bridge != null and bridge.has_method("GetModDiagnostics"):
+				var diag_var: Variant = bridge.call("GetModDiagnostics", mod_id)
+				var diag: Dictionary = diag_var if diag_var is Dictionary else {}
+				var detail_box := VBoxContainer.new()
+				detail_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				detail_box.add_theme_constant_override("separation", 2)
+				row_col.add_child(detail_box)
+				if not bool(diag.get("mounted", false)):
+					var unmounted_lbl := Label.new()
+					unmounted_lbl.text = "  当前未挂载（请点击「重载生效」后查看）。"
+					unmounted_lbl.add_theme_font_override("font", UiSkin.font())
+					unmounted_lbl.add_theme_font_size_override("font_size", 12)
+					unmounted_lbl.add_theme_color_override("font_color", Color(0.66, 0.70, 0.78, 1.0))
+					detail_box.add_child(unmounted_lbl)
+				else:
+					var total_f := int(diag.get("total_files", 0))
+					var win_f := int(diag.get("winning_files", 0))
+					var ov_f := int(diag.get("overridden_count", 0))
+					var ov_by_raw: Variant = diag.get("overridden_by", [])
+					var ov_by: PackedStringArray = PackedStringArray()
+					if ov_by_raw is Array:
+						for n in ov_by_raw:
+							ov_by.append(str(n))
+					var samples_raw: Variant = diag.get("sample_conflicts", [])
+					var samples: PackedStringArray = PackedStringArray()
+					if samples_raw is Array:
+						for s in samples_raw:
+							samples.append(str(s))
+
+					var stat_lbl := Label.new()
+					if ov_f > 0:
+						stat_lbl.text = "  共 %d 项资源：生效 %d / 被覆盖 %d（覆盖方：%s）" % [
+							total_f, win_f, ov_f, ", ".join(ov_by)
+						]
+						stat_lbl.add_theme_color_override("font_color", Color(0.98, 0.84, 0.56, 1.0))
+					else:
+						stat_lbl.text = "  共 %d 项资源，无冲突（全部生效）。" % total_f
+						stat_lbl.add_theme_color_override("font_color", Color(0.70, 0.88, 0.76, 1.0))
+					stat_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+					stat_lbl.add_theme_font_override("font", UiSkin.font())
+					stat_lbl.add_theme_font_size_override("font_size", 12)
+					detail_box.add_child(stat_lbl)
+
+					if not samples.is_empty():
+						var sample_lines := PackedStringArray()
+						for sample_item in samples:
+							sample_lines.append("    • " + sample_item)
+						if ov_f > samples.size():
+							sample_lines.append("    … 及另外 %d 项冲突" % (ov_f - samples.size()))
+						var sample_lbl := Label.new()
+						sample_lbl.text = "\n".join(sample_lines)
+						sample_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+						sample_lbl.add_theme_font_override("font", UiSkin.font())
+						sample_lbl.add_theme_font_size_override("font_size", 12)
+						sample_lbl.add_theme_color_override("font_color", Color(0.84, 0.86, 0.90, 1.0))
+						detail_box.add_child(sample_lbl)
+
+
+func _on_mod_toggle_details(mod_id: String) -> void:
+	if bool(_mods_expanded_ids.get(mod_id, false)):
+		_mods_expanded_ids.erase(mod_id)
+	else:
+		_mods_expanded_ids[mod_id] = true
+	_refresh_mod_list()
 
 
 func _on_mod_toggle_enabled(mod_id: String, next_enabled: bool) -> void:

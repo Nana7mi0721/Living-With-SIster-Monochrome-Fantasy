@@ -176,6 +176,8 @@ var _boot_splash_fading: Control = null
 
 var _prefs := _DisplayAndHotkeyPrefs.new()
 var _modal_release_guard := false
+var _ui_hidden_for_cg := false
+var _cg_restore_wait_key: int = KEY_NONE
 var _window_focused := true
 var _app_paused := false
 var _pending_bootstrap_reload := false
@@ -367,6 +369,7 @@ func _start_game(staged: bool = false) -> void:
 	router.hover_changed.connect(_on_hover)
 	router.touch_sidebar_swipe.connect(_on_touch_sidebar_swipe)
 	router.touch_mode_changed.connect(_on_touch_mode_changed)
+	router.touch_ui_hide_toggled.connect(_on_touch_ui_hide_toggled)
 
 	choice.chosen.connect(_on_choice_chosen)
 	message.confirm_requested.connect(_on_message_confirm)
@@ -807,31 +810,34 @@ func advance_frame() -> void:
 	if _modal_window_open():
 		_reset_battle_skill1_prev_visible()
 		return
-	if auto_advance and message.is_open() and not message.choice_attached():
-		message.confirm()
-	elif not auto_advance and not session.ScriptedInput and router != null:
-		var dialogue_eligible := not faulted and not _modal_window_open() \
-			and message.is_open() and not message.choice_attached() and not choice.is_open
-		var event_battle_hold_eligible := _is_event_battle_confirm_hold_eligible()
-		var hold_eligible := dialogue_eligible or event_battle_hold_eligible
-		var stop_barrier := faulted or _modal_window_open() or choice.is_open \
-			or _save_load_ui_active() \
-			or (not dialogue_eligible and (phase == "title" or _battle_action_buttons_visible()))
-		if router.step_confirm_hold(hold_eligible, stop_barrier):
-			if dialogue_eligible:
-				_advance_held_message()
-			elif event_battle_hold_eligible:
-				_modal_release_guard = false
-				router.emit_confirm_hold_pulse()
-		var pointer_hold_eligible := _is_pointer_hold_eligible(event_battle_hold_eligible)
-		router.step_touch_pointer_hold(pointer_hold_eligible)
+	if _ui_hidden_for_cg and not _can_hide_ui_for_cg():
+		set_ui_hidden_for_cg(false)
+	if not _ui_hidden_for_cg:
+		if auto_advance and message.is_open() and not message.choice_attached():
+			message.confirm()
+		elif not auto_advance and not session.ScriptedInput and router != null:
+			var dialogue_eligible := not faulted and not _modal_window_open() \
+				and message.is_open() and not message.choice_attached() and not choice.is_open
+			var event_battle_hold_eligible := _is_event_battle_confirm_hold_eligible()
+			var hold_eligible := dialogue_eligible or event_battle_hold_eligible
+			var stop_barrier := faulted or _modal_window_open() or choice.is_open \
+				or _save_load_ui_active() \
+				or (not dialogue_eligible and (phase == "title" or _battle_action_buttons_visible()))
+			if router.step_confirm_hold(hold_eligible, stop_barrier):
+				if dialogue_eligible:
+					_advance_held_message()
+				elif event_battle_hold_eligible:
+					_modal_release_guard = false
+					router.emit_confirm_hold_pulse()
+			var pointer_hold_eligible := _is_pointer_hold_eligible(event_battle_hold_eligible)
+			router.step_touch_pointer_hold(pointer_hold_eligible)
 	# Pointer starts at (-1,-1) before any mouse event so slots cannot hover at (0,0).
 	var pointer := router.hover_position if router.mouse_seen else Vector2(-1, -1)
-	var guarded := _modal_release_guard
+	var guarded := _modal_release_guard or _ui_hidden_for_cg
 	var left_p := router.left_frame_pressed() and not guarded
 	var right_p := router.right_frame_pressed() and not guarded
 	var middle_p := router.middle_frame_pressed() and not guarded
-	var wheel_n := router.wheel_notch()
+	var wheel_n := 0 if _ui_hidden_for_cg else router.wheel_notch()
 	if _use_packed_vm_bridge:
 		var wall_sec := _live_wall_second_or_neg1()
 		vm.BeginFrameInputPacked(pointer.x, pointer.y, left_p, right_p, middle_p, wheel_n, wall_sec)
@@ -922,6 +928,8 @@ func advance_frame() -> void:
 func _key_state(mask: int, auto_keys: int) -> int:
 	if session.ScriptedInput:
 		return vm.ScriptedKeyCode
+	if _ui_hidden_for_cg or _cg_restore_wait_key != KEY_NONE:
+		return vm.KeyCodeForPoll(mask, 0, auto_keys, 0)
 	var held := router.held_mask(not _modal_release_guard)
 	return vm.KeyCodeForPoll(mask, held, auto_keys, router.wheel_notch())
 
@@ -1584,6 +1592,7 @@ func _notification(what: int) -> void:
 		handle_back_request()
 		return
 	if what == NOTIFICATION_APPLICATION_PAUSED:
+		set_ui_hidden_for_cg(false)
 		_app_paused = true
 		_window_focused = false
 		_idle_throttle_sec = 0.0
@@ -1786,6 +1795,8 @@ func _on_session_map(map_id: int, leader_x: int, leader_y: int) -> void:
 
 
 func _reset_presentation_transient_state() -> void:
+	set_ui_hidden_for_cg(false)
+	_cg_restore_wait_key = KEY_NONE
 	_active_speaker = ""
 	_active_msg_pos_mode = _WolfConst.MSG_POS_BOTTOM
 	if message != null:
@@ -1880,6 +1891,38 @@ func _input(event: InputEvent) -> void:
 		_wake_from_idle_throttle()
 	if _is_boot_splash_blocking() and _is_blocked_splash_input(event):
 		_mark_input_handled()
+		return
+	if event is InputEventKey and not (event as InputEventKey).pressed \
+			and (event as InputEventKey).keycode == _cg_restore_wait_key:
+		_cg_restore_wait_key = KEY_NONE
+	if _ui_hidden_for_cg:
+		if event is InputEventScreenDrag:
+			_mark_input_handled()
+			return
+		if event is InputEventScreenTouch:
+			var st := event as InputEventScreenTouch
+			if st.pressed:
+				set_ui_hidden_for_cg(false)
+				_arm_modal_release_guard()
+			_mark_input_handled()
+			return
+		if event is InputEventMouseButton:
+			var mb := event as InputEventMouseButton
+			if mb.device != InputEvent.DEVICE_ID_EMULATION and mb.pressed \
+					and mb.button_index not in [MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN, MOUSE_BUTTON_WHEEL_LEFT, MOUSE_BUTTON_WHEEL_RIGHT]:
+				set_ui_hidden_for_cg(false)
+				_arm_modal_release_guard()
+			_mark_input_handled()
+			return
+		if event is InputEventKey:
+			var key := event as InputEventKey
+			if key.pressed and not key.echo \
+					and key.keycode not in [KEY_NONE, KEY_SHIFT, KEY_CTRL, KEY_ALT, KEY_META, KEY_CAPSLOCK]:
+				_cg_restore_wait_key = key.keycode
+				set_ui_hidden_for_cg(false)
+				_arm_modal_release_guard()
+			_mark_input_handled()
+			return
 
 
 ## Hotkeys: F2 stats, F3 debug, F4 window growth (Shift+F4 scaling mode), F5 frame rate
@@ -2011,6 +2054,7 @@ func _modal_window_open() -> bool:
 func open_backlog() -> void:
 	if overlays == null or title_confirm_open():
 		return
+	set_ui_hidden_for_cg(false)
 	overlays.open_backlog()
 	status("backlog open (%d messages)" % overlays.backlog_size())
 
@@ -2162,6 +2206,7 @@ func title_confirm_open() -> bool:
 func request_return_to_title() -> void:
 	if overlays == null or faulted or phase == "title" or phase == "setup" or phase == "bootstrap" or phase == "failed" or title_confirm_open() or backlog_open():
 		return
+	set_ui_hidden_for_cg(false)
 	overlays.open_title_confirm()
 	status("return-to-title confirm opened")
 
@@ -2303,6 +2348,10 @@ func _release_modal_guard_if_free() -> void:
 			return
 	if router != null and (router.pointer_pressed or router.right_pressed or router.middle_pressed or router.is_confirm_hold_pointer_held()):
 		return
+	if _cg_restore_wait_key != KEY_NONE:
+		if Input.is_key_pressed(_cg_restore_wait_key):
+			return
+		_cg_restore_wait_key = KEY_NONE
 	for key in [KEY_ESCAPE, KEY_X, KEY_BACKSPACE, KEY_Z, KEY_ENTER, KEY_KP_ENTER, KEY_SPACE]:
 		if Input.is_key_pressed(key):
 			return
@@ -2422,6 +2471,7 @@ func status_lines() -> Array[String]:
 func report_fault(reason: String) -> void:
 	if faulted:
 		return
+	set_ui_hidden_for_cg(false)
 	faulted = true
 	phase = "faulted"
 	_dismiss_boot_splash(0.0)
@@ -2801,11 +2851,65 @@ func _on_bg_resume_dismiss_requested() -> void:
 	status("bg_resume dismissed")
 
 
+func is_ui_hidden_for_cg() -> bool:
+	return _ui_hidden_for_cg
+
+
+func _can_hide_ui_for_cg() -> bool:
+	if _is_boot_splash_blocking() or faulted:
+		return false
+	if phase in ["boot", "failed", "setup", "bootstrap", "title"]:
+		return false
+	if _modal_window_open() or _save_load_ui_active():
+		return false
+	if _transition_frames > 0 or _transition_freeze_active:
+		return false
+	if vm != null and vm.GetVar(340) == 1 and (vm.GetVar(350) == 0 or _battle_action_buttons_visible()):
+		return false
+	return true
+
+
+func set_ui_hidden_for_cg(hidden: bool) -> bool:
+	if hidden:
+		if _ui_hidden_for_cg:
+			return true
+		if not _can_hide_ui_for_cg():
+			return false
+		_ui_hidden_for_cg = true
+		if stage != null:
+			stage.set_cg_ui_hidden(true)
+		if overlays != null:
+			overlays.set_cg_ui_hidden(true)
+		if router != null:
+			router.clear_pointer_latches()
+			router.clear_frame_latches()
+		return true
+	if not _ui_hidden_for_cg:
+		return false
+	_ui_hidden_for_cg = false
+	if stage != null:
+		stage.set_cg_ui_hidden(false)
+	if overlays != null:
+		overlays.set_cg_ui_hidden(false)
+	return true
+
+
+func _on_touch_ui_hide_toggled() -> void:
+	if _is_boot_splash_blocking() or faulted:
+		return
+	if _ui_hidden_for_cg:
+		set_ui_hidden_for_cg(false)
+		_arm_modal_release_guard()
+	else:
+		set_ui_hidden_for_cg(true)
+
+
 func _on_touch_sidebar_swipe(open: bool) -> void:
 	if _is_boot_splash_blocking() or overlays == null or faulted:
 		return
 	if open:
 		if can_open_quick_ui() and not _modal_window_open():
+			set_ui_hidden_for_cg(false)
 			overlays.open_drawer()
 	else:
 		if overlays.drawer_open():
@@ -2859,6 +2963,7 @@ func can_open_quick_ui() -> bool:
 func open_save_transfer() -> void:
 	if overlays == null or session == null or faulted or phase in ["setup", "bootstrap", "failed"]:
 		return
+	set_ui_hidden_for_cg(false)
 	_pending_post_import_refresh = false
 	overlays.open_save_transfer(session.SaveDirectory, session)
 
@@ -2866,6 +2971,7 @@ func open_save_transfer() -> void:
 func open_mod_manager() -> void:
 	if overlays == null or faulted or phase in ["setup", "bootstrap", "failed"]:
 		return
+	set_ui_hidden_for_cg(false)
 	overlays.open_mod_manager(AppPaths.mods_dir(), mod_vfs, _safe_boot_triggered)
 
 
@@ -3347,6 +3453,10 @@ func handle_back_request() -> String:
 		return "bootstrap_ignored"
 	if phase == "setup":
 		return "setup_ignored"
+	if _ui_hidden_for_cg:
+		set_ui_hidden_for_cg(false)
+		_arm_modal_release_guard()
+		return "cg_ui_restored"
 	if overlays != null and overlays.is_modal_open():
 		var was_drawer := overlays.drawer_open()
 		if overlays.close_topmost_modal():

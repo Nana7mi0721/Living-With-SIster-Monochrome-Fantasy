@@ -76,6 +76,7 @@ var _defer_render_depth := 0
 var _restoring_snapshot := false
 var _dirty_render_slots: Dictionary = {}
 var _trimmed_texture_slots: Dictionary = {}  # number -> resolved_file
+var _cg_ui_hidden := false
 var _shapes := _PictureShapes.new()
 var _effects := _PictureEffects.new()
 
@@ -101,6 +102,8 @@ func _build_layers() -> void:
 		control.z_as_relative = false
 		control.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		control.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		if _cg_ui_hidden and band >= LAYER_MESSAGE_FRAME:
+			control.visible = false
 		add_child(control)
 		layers[band] = control
 	_screen_tint_overlay = ColorRect.new()
@@ -132,6 +135,33 @@ func screen_tint_overlay() -> ColorRect:
 	if _screen_tint_overlay == null:
 		_build_layers()
 	return _screen_tint_overlay
+
+
+func cg_ui_hidden() -> bool:
+	return _cg_ui_hidden
+
+
+## Purely visual UI hide for CG viewing: toggles CanvasItem.visible on dialog/choice/cursor
+## bands (20..50) and top HUD/system slots without mutating _states or _cmds.
+func set_cg_ui_hidden(hidden: bool) -> void:
+	if _cg_ui_hidden == hidden:
+		return
+	_cg_ui_hidden = hidden
+	for band in [
+		LAYER_MESSAGE_FRAME,
+		LAYER_MESSAGE_TEXT,
+		LAYER_NAMEPLATE,
+		LAYER_CHOICE_PANEL,
+		LAYER_CHOICE_TEXT,
+		LAYER_CURSOR,
+	]:
+		var ctrl: Control = layers.get(band, null)
+		if ctrl != null and is_instance_valid(ctrl):
+			ctrl.visible = not hidden
+	for slot_key in _pictures.keys():
+		var num := int(slot_key)
+		if _is_screen_tint_ui(num):
+			_render_picture_now(num)
 
 
 # ---- opcode 151 screen tint ------------------------------------------------
@@ -790,6 +820,10 @@ func picture_rect(number: int) -> Rect2:
 	if not _cmds.has(number):
 		return Rect2()
 	return _hit_rect(number)
+
+
+func picture_node(number: int) -> Control:
+	return _pictures.get(number, null)
 
 
 func is_picture_visible(number: int) -> bool:
@@ -1551,7 +1585,7 @@ func _render_picture_now(number: int) -> void:
 		return
 	if int(pose.get("opacity", 255)) > 0 and _trimmed_texture_slots.has(number):
 		_restore_trimmed_slot(number)
-	node.visible = true
+	node.visible = not (_cg_ui_hidden and _is_screen_tint_ui(number))
 	var base: Vector2 = _base_sizes.get(number, state.get("base_size", Vector2.ZERO))
 	var scale_x := absf(float(scale_x_pct)) / 100.0
 	var scale_y := absf(float(scale_y_pct)) / 100.0

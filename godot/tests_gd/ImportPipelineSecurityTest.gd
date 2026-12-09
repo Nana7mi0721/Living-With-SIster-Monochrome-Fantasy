@@ -5,6 +5,8 @@ extends Node
 
 const _ImportStagingQueue := preload("res://presentation/ImportStagingQueue.cs")
 const _LanSaveUploadServer := preload("res://presentation/LanSaveUploadServer.cs")
+const _LanPeerDiscovery := preload("res://presentation/LanPeerDiscovery.cs")
+const _LanPeerClient := preload("res://presentation/LanPeerClient.cs")
 const _IosFilePickerBridge := preload("res://presentation/IosFilePickerBridge.cs")
 const _PlayOverlays := preload("res://presentation_gd/PlayOverlays.gd")
 const _GameRoot := preload("res://presentation_gd/GameRoot.gd")
@@ -140,6 +142,7 @@ func run_suite() -> bool:
 	_test_save_transfer_archive_zip_security(temp_root.path_join("zipsec"), failures)
 	await _test_modal_touch_scroll_and_32_slot_limit(temp_root.path_join("bug2_4"), failures)
 	await _test_track_b_lan_export_and_review_fixes(temp_root.path_join("track_b"), failures)
+	await _test_lan_peer_discovery_and_pull(temp_root.path_join("lan_peer"), failures)
 
 	_remove_tree(temp_root)
 
@@ -1530,6 +1533,120 @@ func _write_bytes(path: String, data: PackedByteArray) -> void:
 	if f != null:
 		f.store_buffer(data)
 		f.close()
+
+
+func _test_lan_peer_discovery_and_pull(work_dir: String, failures: Array[String]) -> void:
+	DirAccess.make_dir_recursive_absolute(work_dir)
+	var peer_save_dir := work_dir.path_join("peer_saves")
+	var staging_dir := work_dir.path_join("pull_staging")
+	DirAccess.make_dir_recursive_absolute(peer_save_dir)
+	DirAccess.make_dir_recursive_absolute(staging_dir)
+
+	# Populate peer save dir with valid native saves + forbidden .tmp/.bak/bg_resume.json files.
+	_write_bytes(peer_save_dir.path_join("save_01.json"), "{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"vars\":[1]}".to_utf8_buffer())
+	_write_bytes(peer_save_dir.path_join("save_01.json.bak"), "{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"vars\":[0]}".to_utf8_buffer())
+	_write_bytes(peer_save_dir.path_join("save_01.json.tmp"), "temp".to_utf8_buffer())
+	_write_bytes(peer_save_dir.path_join("bg_resume.json"), "{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"vars\":[2]}".to_utf8_buffer())
+
+	# 1. Start peer HTTP server with SetSaveDirectory + two UDP discovery instances on loopback.
+	var srv: Object = _LanSaveUploadServer.new()
+	srv.call("SetStagingRoot", staging_dir)
+	srv.call("SetSaveDirectory", peer_save_dir)
+	srv.call("SetDeviceIdentity", "PeerHostTest", "windows", "0.1.1")
+	var start_res: Dictionary = srv.call("StartServer")
+	if not bool(start_res.get("ok", false)):
+		failures.append("LanSaveUploadServer failed to start for peer pull test: %s" % str(start_res))
+		return
+	var http_port := int(start_res.get("port", 0))
+	var token := str(start_res.get("token", ""))
+
+	var disc_a: Object = _LanPeerDiscovery.new()
+	var disc_b: Object = _LanPeerDiscovery.new()
+	var ok_a := bool(disc_a.call("Start", http_port, 1, "DeviceA", "windows", "0.1.1", "", 48731))
+	var ok_b := bool(disc_b.call("Start", http_port, 2, "DeviceB", "ios", "0.1.1", "", 48732))
+	if not ok_a or not ok_b:
+		failures.append("LanPeerDiscovery failed to start loopback test sockets (a=%s b=%s)" % [str(ok_a), str(ok_b)])
+	else:
+		var port_a := int(disc_a.call("GetBoundUdpPort"))
+		disc_b.call("SendUnicastProbe", "127.0.0.1", port_a)
+		var deadline := Time.get_ticks_msec() + 2000
+		var peers_a: Array = []
+		var peers_b: Array = []
+		while Time.get_ticks_msec() < deadline:
+			peers_a = disc_a.call("GetPeers")
+			peers_b = disc_b.call("GetPeers")
+			if not peers_a.is_empty() and not peers_b.is_empty():
+				break
+			OS.delay_msec(25)
+		if peers_a.is_empty() or peers_b.is_empty():
+			failures.append("loopback unicast probe/reply must populate peers on both sides (a=%d b=%d)" % [peers_a.size(), peers_b.size()])
+	disc_a.call("Stop")
+	disc_b.call("Stop")
+	if bool(disc_a.call("IsRunning")) or bool(disc_b.call("IsRunning")):
+		failures.append("LanPeerDiscovery.Stop() must stop immediately")
+
+	# 2. LanPeerClient: wrong pairing code rejected (403); valid code downloads filtered saves.zip.
+	var client: Object = _LanPeerClient.new()
+	var wrong_code := "000000" if token != "000000" else "999999"
+	client.call("StartPullFromPeer", "127.0.0.1", http_port, wrong_code, staging_dir)
+	var bad_res: Dictionary = {}
+	var bad_deadline := Time.get_ticks_msec() + 4000
+	while Time.get_ticks_msec() < bad_deadline:
+		var polled: Variant = client.call("PollPullResult")
+		if polled is Dictionary and not (polled as Dictionary).is_empty():
+			bad_res = polled
+			break
+		OS.delay_msec(20)
+	if bad_res.is_empty() or bool(bad_res.get("ok", true)):
+		failures.append("LanPeerClient with wrong 6-digit pairing code must fail cleanly: %s" % str(bad_res))
+
+	client.call("StartPullFromPeer", "127.0.0.1", http_port, token, staging_dir)
+	var good_res: Dictionary = {}
+	var good_deadline := Time.get_ticks_msec() + 5000
+	while Time.get_ticks_msec() < good_deadline:
+		var polled2: Variant = client.call("PollPullResult")
+		if polled2 is Dictionary and not (polled2 as Dictionary).is_empty():
+			good_res = polled2
+			break
+		OS.delay_msec(20)
+	if not bool(good_res.get("ok", false)):
+		failures.append("LanPeerClient with valid 6-digit token must pull saves.zip: %s" % str(good_res))
+	else:
+		var batch_var: Variant = JSON.parse_string(str(good_res.get("batch_json", "")))
+		var staged_zip := ""
+		if batch_var is Dictionary:
+			var files_arr: Variant = (batch_var as Dictionary).get("files", [])
+			if files_arr is Array and not (files_arr as Array).is_empty() and files_arr[0] is Dictionary:
+				staged_zip = str(files_arr[0].get("staging_path", ""))
+		if staged_zip.is_empty() or not FileAccess.file_exists(staged_zip):
+			failures.append("LanPeerClient must stage downloaded saves.zip into ImportStagingQueue")
+		else:
+			var zr := ZIPReader.new()
+			if zr.open(staged_zip) != OK:
+				failures.append("downloaded saves.zip must be a valid ZIP archive")
+			else:
+				var entries := zr.get_files()
+				zr.close()
+				if not entries.has("save_01.json"):
+					failures.append("downloaded saves.zip missing save_01.json (entries=%s)" % str(entries))
+				for forbidden in ["save_01.json.bak", "save_01.json.tmp", "bg_resume.json"]:
+					if entries.has(forbidden):
+						failures.append("downloaded saves.zip must exclude %s (entries=%s)" % [forbidden, str(entries)])
+	srv.call("StopServer")
+
+	# 3. PlayOverlays lifecycle: on_app_paused stops both LAN upload server and UDP peer discovery.
+	var overlays = _PlayOverlays.new()
+	add_child(overlays)
+	overlays._lan_staging_root_override = staging_dir
+	overlays.open_save_transfer(peer_save_dir, null)
+	overlays.open_lan_qr_transfer()
+	if not overlays.is_lan_upload_active():
+		failures.append("open_lan_qr_transfer must activate LAN server")
+	overlays.on_app_paused()
+	if overlays.is_lan_upload_active() or overlays.is_lan_discovery_active():
+		failures.append("on_app_paused must stop both LAN HTTP server and UDP peer discovery")
+	overlays.close_save_transfer()
+	overlays.queue_free()
 
 
 func _remove_tree(dir_path: String) -> void:

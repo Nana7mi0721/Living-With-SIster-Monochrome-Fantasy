@@ -99,6 +99,27 @@ public partial class ModVfsBridge : RefCounted
         return arr;
     }
 
+    public Godot.Collections.Dictionary GetModDiagnostics(string modId)
+    {
+        ModDiagnostics diag = _vfs.GetModDiagnostics(modId);
+        var overriddenBy = new Godot.Collections.Array();
+        foreach (string name in diag.OverriddenBy)
+            overriddenBy.Add(name);
+        var samples = new Godot.Collections.Array();
+        foreach (string s in diag.SampleConflicts)
+            samples.Add(s);
+        return new Godot.Collections.Dictionary
+        {
+            ["mod_id"] = diag.ModId,
+            ["mounted"] = diag.Mounted,
+            ["total_files"] = diag.TotalFiles,
+            ["winning_files"] = diag.WinningFiles,
+            ["overridden_count"] = diag.OverriddenCount,
+            ["overridden_by"] = overriddenBy,
+            ["sample_conflicts"] = samples,
+        };
+    }
+
     public Godot.Collections.Array GetModList(string modsDir)
     {
         var list = new Godot.Collections.Array();
@@ -135,6 +156,8 @@ public partial class ModVfsBridge : RefCounted
                 ["ignore_scripts"] = entry.IgnoreScripts,
                 ["mounted"] = hasSummary && sum!.Mounted,
                 ["file_count"] = hasSummary ? sum!.FileCount : 0,
+                ["winning_files"] = hasSummary ? sum!.WinningFiles : 0,
+                ["overridden_count"] = hasSummary ? sum!.OverriddenCount : 0,
                 ["has_scripts"] = hasScripts,
                 ["effective_scripts"] = effectiveScripts,
                 ["is_likely_language_pack"] = likelyLang,
