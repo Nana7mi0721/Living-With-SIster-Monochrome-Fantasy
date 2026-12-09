@@ -262,6 +262,33 @@ func _ready() -> void:
 	mixer.resume_from_background()
 	_expect(not bgm_paused.stream_paused, "resume_from_background succeeds after trim_for_memory_pressure")
 
+	# 16. iOS background pause (release_streams=true) releases BGM/BGS streams and resumes by saved position.
+	mixer.reset()
+	_expect(mixer.play(AudioManager.CHANNEL_BGM, "Sound/stub.wav", 85, 12, 110, 0), "bgm play before iOS release pause")
+	_expect(mixer.play(AudioManager.CHANNEL_BGS, "Sound/stub.wav", 60, 24, 95, 0), "bgs play same file with distinct loop_point")
+	var bgm_ios := mixer.player_for(AudioManager.CHANNEL_BGM)
+	var bgs_ios := mixer.player_for(AudioManager.CHANNEL_BGS)
+	mixer.pause_for_background(true)
+	_expect(bgm_ios.stream == null and not bgm_ios.playing and not bgm_ios.stream_paused,
+		"iOS pause_for_background(true) releases BGM stream reference")
+	_expect(bgs_ios.stream == null and not bgs_ios.playing and not bgs_ios.stream_paused,
+		"iOS pause_for_background(true) releases BGS stream reference")
+	_expect(mixer._paused_playing[AudioManager.CHANNEL_BGM] and mixer._paused_playing[AudioManager.CHANNEL_BGS],
+		"iOS pause_for_background(true) keeps both channels marked resumable")
+	mixer._paused_positions[AudioManager.CHANNEL_BGM] = 0.05
+	assets.on_low_memory()
+	mixer.resume_from_background()
+	_expect(bgm_ios.stream != null and bgm_ios.playing and not bgm_ios.stream_paused,
+		"resume_from_background reloads and resumes released BGM stream")
+	_expect(bgs_ios.stream != null and bgs_ios.playing and not bgs_ios.stream_paused,
+		"resume_from_background reloads and resumes released BGS stream")
+	_expect(bgm_ios.stream != bgs_ios.stream,
+		"resume_from_background duplicates shared BGM/BGS file to keep independent loop points")
+	_expect(is_equal_approx(bgm_ios.pitch_scale, 1.1) and is_equal_approx(bgs_ios.pitch_scale, 0.95),
+		"resume_from_background restores tempo pitch scales after stream reload")
+	_expect(is_equal_approx(bgm_ios.volume_db, AudioManager.volume_db(85)),
+		"resume_from_background restores BGM volume_db after stream reload")
+
 	mixer.reset()
 	if failures == 0:
 		print("AUDIO_MANAGER_TEST_OK checks=%d" % checks)

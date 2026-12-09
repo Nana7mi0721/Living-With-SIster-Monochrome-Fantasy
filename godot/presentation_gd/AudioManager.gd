@@ -90,31 +90,11 @@ func _play_long(channel: int, file: String, volume: int, loop_point: int, tempo:
 		track["tempo"] = norm_tempo
 		return true
 
-	var cached := _assets.audio(file)
-	if cached == null:
+	var stream := _acquire_long_stream(channel, file, loop_point, true)
+	if stream == null:
 		push_warning("AudioManager: missing audio %s" % file)
 		stop(channel, 0)
 		return false
-
-	# AssetDB caches one AudioStream per file. BGM/BGS need independent loop state, so
-	# duplicate before touching loop properties.
-	# Reuse the cached resource zero-copy unless another active player currently holds it.
-	var other := 1 - channel
-	var shared_with_other := _players[other].stream == cached \
-		and (not _tracks[other].is_empty() or _players[other].playing)
-	var shared_with_se := false
-	if not shared_with_other:
-		for voice in _se_players.size():
-			var se_p := _se_players[voice]
-			if se_p.stream == cached and (se_p.playing or _se_pending[voice]):
-				shared_with_se = true
-				break
-	var stream: AudioStream = cached
-	if shared_with_other or shared_with_se:
-		var dup := cached.duplicate() as AudioStream
-		if dup != null:
-			stream = dup
-	_apply_loop(stream, true, loop_point)
 	player.stream = stream
 	player.pitch_scale = _tempo_scale(norm_tempo)
 
@@ -275,7 +255,7 @@ func is_background_paused() -> bool:
 	return _app_paused
 
 
-func pause_for_background() -> void:
+func pause_for_background(release_streams: bool = OS.has_feature("ios")) -> void:
 	if _app_paused:
 		return
 	_app_paused = true
@@ -290,13 +270,25 @@ func pause_for_background() -> void:
 			_paused_playing[channel] = false
 			player.stream_paused = false
 			player.stop()
+			if release_streams:
+				player.stream = null
 			continue
 		player.volume_db = _channel_volume_db(channel, int(track.get("volume", 100)))
 		# Keep the active track resumable even if an OS audio interruption stopped playback before pause.
 		_paused_positions[channel] = maxf(0.0, player.get_playback_position())
 		_paused_playing[channel] = true
-		player.stream_paused = true
+		if release_streams:
+			player.stream_paused = false
+			player.stop()
+			player.stream = null
+		else:
+			player.stream_paused = true
 	_stop_all_se(0)
+	if release_streams:
+		_se_unloop_cache.clear()
+		_se_unloop_lru.clear()
+		for se_player in _se_players:
+			se_player.stream = null
 
 
 func resume_from_background() -> void:
@@ -309,14 +301,54 @@ func resume_from_background() -> void:
 		var track: Dictionary = _tracks[channel]
 		if _paused_playing[channel] and not track.is_empty():
 			var player := _players[channel]
+			if player.stream == null:
+				var reloaded := _acquire_long_stream(
+					channel,
+					str(track.get("file", "")),
+					int(track.get("loop_point", 0)),
+					bool(track.get("loop", true))
+				)
+				if reloaded != null:
+					player.stream = reloaded
 			if player.stream != null:
 				player.volume_db = _channel_volume_db(channel, int(track.get("volume", 100)))
 				player.pitch_scale = _tempo_scale(_normalized_tempo(int(track.get("tempo", 100))))
+				var resume_pos := maxf(0.0, _paused_positions[channel])
+				var stream_len := player.stream.get_length()
+				if stream_len > 0.0 and resume_pos >= stream_len:
+					resume_pos = fmod(resume_pos, stream_len) if bool(track.get("loop", true)) else maxf(0.0, stream_len - 0.01)
 				if player.stream_paused:
 					player.stream_paused = false
 				if not player.playing:
-					player.play(_paused_positions[channel])
+					player.play(resume_pos)
 		_paused_playing[channel] = false
+
+
+func _acquire_long_stream(channel: int, file: String, loop_point: int, looping: bool) -> AudioStream:
+	if _assets == null or file.is_empty():
+		return null
+	var cached := _assets.audio(file)
+	if cached == null:
+		return null
+	# AssetDB caches one AudioStream per file. BGM/BGS need independent loop state, so
+	# duplicate before touching loop properties only when another active player holds it.
+	var other := 1 - channel
+	var shared_with_other := _players[other].stream == cached \
+		and (not _tracks[other].is_empty() or _players[other].playing)
+	var shared_with_se := false
+	if not shared_with_other:
+		for voice in _se_players.size():
+			var se_p := _se_players[voice]
+			if se_p.stream == cached and (se_p.playing or _se_pending[voice]):
+				shared_with_se = true
+				break
+	var stream: AudioStream = cached
+	if shared_with_other or shared_with_se:
+		var dup := cached.duplicate() as AudioStream
+		if dup != null:
+			stream = dup
+	_apply_loop(stream, looping, loop_point)
+	return stream
 
 
 ## One entry per live long-form track (BGM/BGS), in SaveState order. Transient SE are omitted

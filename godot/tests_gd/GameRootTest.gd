@@ -3420,7 +3420,102 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	root._notification(Node.NOTIFICATION_APPLICATION_RESUMED)
 	if trim_probe.calls != [false, true]:
 		failures.append("APPLICATION_PAUSED / OS_MEMORY_WARNING must invoke TrimManagedMemory(false) then TrimManagedMemory(true) (got %s)" % str(trim_probe.calls))
+	# 17b. iOS APPLICATION_PAUSED triggers aggressive GC trim (true).
+	trim_probe.calls.clear()
+	root._vm_trim_probe_override = trim_probe
+	root.set_ios_override(1)
+	root._notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+	root._vm_trim_probe_override = null
+	root._notification(Node.NOTIFICATION_APPLICATION_RESUMED)
+	root.set_ios_override(0)
+	if trim_probe.calls != [true]:
+		failures.append("iOS APPLICATION_PAUSED must invoke TrimManagedMemory(true) (got %s)" % str(trim_probe.calls))
 	trim_probe.free()
+
+	# 18. Background survival snapshot (bg_resume.json), SaveTransferArchive exclusion, title banner, and idle FPS throttle.
+	var bg_path: String = str(root.session.BgResumePath())
+	var quick_path: String = str(root.session.QuickSavePath())
+	if FileAccess.file_exists(quick_path):
+		DirAccess.remove_absolute(quick_path)
+	root.session.ClearBgResume()
+	if root.session.HasBgResume():
+		failures.append("ClearBgResume must remove existing bg_resume.json")
+	# While on title screen, APPLICATION_PAUSED must not write bg_resume.json.
+	root._notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+	root._notification(Node.NOTIFICATION_APPLICATION_RESUMED)
+	if root.session.HasBgResume():
+		failures.append("APPLICATION_PAUSED on title screen must not create bg_resume.json")
+	# Enter gameplay (map 1 bedroom), then pause to create bg_resume.json without polluting quicksave.json.
+	root.session.QueueTeleport(0, 1, 5, 5, 0)
+	for _bg_step in 6:
+		root.advance_frame()
+	if root.phase == "title":
+		failures.append("QueueTeleport to map 1 must leave title phase for bg_resume test")
+	else:
+		root._notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+		root._notification(Node.NOTIFICATION_APPLICATION_RESUMED)
+		if not root.session.HasBgResume() or not FileAccess.file_exists(bg_path):
+			failures.append("APPLICATION_PAUSED during gameplay must write bg_resume.json")
+		if FileAccess.file_exists(quick_path):
+			failures.append("SaveBgResume must not pollute quicksave.json")
+		if not root.session.HasNewerBgResume():
+			failures.append("fresh bg_resume.json must report HasNewerBgResume() == true")
+		var transfer_files := SaveTransferArchive.save_transfer_files(root.session.SaveDirectory)
+		if transfer_files.has("bg_resume.json") or SaveTransferArchive.is_valid_save_archive_entry("bg_resume.json"):
+			failures.append("SaveTransferArchive must exclude bg_resume.json from manual save export/validation")
+		if not SaveTransferArchive.is_ignorable_save_archive_entry("bg_resume.json"):
+			failures.append("SaveTransferArchive must ignore bg_resume.json inside manually zipped save directories")
+		var single_bg_check := SaveTransferArchive.inspect_import_file(bg_path, root.session, "bg_resume.json")
+		if bool(single_bg_check.get("ok", true)):
+			failures.append("inspect_import_file must reject standalone bg_resume.json")
+		# Simulate cold restart back to title screen while preserving bg_resume.json.
+		root.phase = "title"
+		root._refresh_bg_resume_banner_on_title()
+		if root.overlays == null or not root.overlays.bg_resume_banner_visible():
+			failures.append("title screen must display bg_resume banner when HasNewerBgResume() is true")
+		else:
+			var brect: Rect2 = root.overlays.bg_resume_banner_rect()
+			if not root.overlays.consumes_touch_point(brect.get_center()):
+				failures.append("PlayOverlays.consumes_touch_point must include bg_resume banner rect")
+		root._on_bg_resume_continue_requested()
+		if root.phase == "title":
+			failures.append("clicking continue on bg_resume banner must load gameplay session")
+		root.session.ClearBgResume()
+		if root.session.HasBgResume() or FileAccess.file_exists(bg_path) or FileAccess.file_exists(bg_path + ".bak"):
+			failures.append("ClearBgResume must remove both bg_resume.json and bg_resume.json.bak")
+
+	# 19. Idle FPS throttle engages after 0.5s in static wait (dialogue/choice) and wakes immediately on input.
+	root.restart_title()
+	root.vm.StopAll()
+	root.stage.clear_pictures()
+	root._window_focused = true
+	root._app_paused = false
+	root._idle_throttle_sec = 0.0
+	root._idle_throttle_active = false
+	if root.overlays != null:
+		root.overlays.hide_bg_resume_banner()
+		root.overlays._toast_label.visible = false
+	# While typewriter is still revealing text, idle throttle must stay off.
+	root.message.open("正在打字显示的对话内容", 0)
+	if not root.message.finished:
+		if root._step_idle_throttle(1.0, true):
+			failures.append("idle throttle must not engage while message typewriter is still active")
+		root.message.confirm()
+	# Once dialogue text finished revealing, idle throttle engages after >0.5s.
+	if root._step_idle_throttle(0.3, true):
+		failures.append("idle throttle must not engage before 0.5s")
+	if not root._step_idle_throttle(0.3, true) or not root.is_idle_throttled():
+		failures.append("idle throttle must engage once continuous static idle exceeds 0.5s (can=%s low=%s)" % [
+			str(root._can_idle_throttle(true)),
+			str(root._can_use_low_processor_mode(true)),
+		])
+	var wake_ev := InputEventKey.new()
+	wake_ev.keycode = KEY_DOWN
+	wake_ev.pressed = true
+	root._input(wake_ev)
+	if root.is_idle_throttled() or root._idle_throttle_sec != 0.0:
+		failures.append("any input event must immediately wake GameRoot from idle FPS throttle")
+	root.message.close()
 
 	_remove_test_tree(test_abs)
 	remove_child(root)

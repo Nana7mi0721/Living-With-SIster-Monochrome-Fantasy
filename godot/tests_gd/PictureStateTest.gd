@@ -839,6 +839,7 @@ func _ready() -> void:
 	_test_text_outline_and_vertical_layout(stage)
 	_test_ce94_save_sd_swap_rebase(stage)
 	_test_save1_autosave_label_offset(stage)
+	_test_background_hidden_texture_trim_and_defer_batching(stage)
 
 	await get_tree().process_frame
 	await get_tree().process_frame
@@ -1230,6 +1231,66 @@ func _test_save1_autosave_label_offset(stage: PictureStage) -> void:
 		"slot below 12000 must stay at (48, 86)")
 	check(int(stage.picture_state(12600, 0)) == 48 and int(stage.picture_state(12600, 1)) == 86,
 		"slot above 12599 must stay at (48, 86)")
+
+
+func _test_background_hidden_texture_trim_and_defer_batching(stage: PictureStage) -> void:
+	stage.clear_pictures()
+	# Visible slot 2100, opacity-0 slot 2101, and opacity-0 split-atlas slot 2102.
+	var vis_node := stage.draw_picture(2100, 0, "SystemFile/WindowBase.png", "",
+		[0, 1, 1, 1, 255, 100, 100, 100, 0], 0, 0)
+	var hid_node := stage.draw_picture(2101, 0, "SystemFile/WindowBase.png", "",
+		[0, 1, 1, 1, 0, 200, 100, 100, 0], 0, 0)
+	var atlas_node := stage.draw_picture(2102, 0, "SystemFile/WindowBase.png", "",
+		[0, 2, 1, 1, 0, 300, 100, 100, 0], 0, 0)
+	var trimmed := stage.trim_hidden_textures_for_background()
+	check(trimmed == 2 and stage.trimmed_texture_count() == 2,
+		"trim_hidden_textures_for_background drops exactly the 2 hidden raster slots (got %d)" % trimmed)
+	var vis_rect := vis_node.get_meta("texture_rect") as TextureRect
+	var hid_rect := hid_node.get_meta("texture_rect") as TextureRect
+	var atlas_rect := atlas_node.get_meta("texture_rect") as TextureRect
+	var pat_atlas := atlas_node.get_meta("pattern_atlas") as AtlasTexture
+	check(vis_rect != null and vis_rect.texture != null,
+		"visible slot keeps its texture across background trim")
+	check(hid_rect != null and hid_rect.texture == null,
+		"hidden opacity=0 slot releases TextureRect.texture on background trim")
+	check(atlas_rect != null and atlas_rect.texture == null and pat_atlas != null and pat_atlas.atlas == null,
+		"hidden split-atlas slot releases both TextureRect.texture and AtlasTexture.atlas")
+	check(stage._cmds.has(2101) and stage._cmds.has(2102),
+		"background texture trim preserves _cmds state dictionaries")
+
+	# Moving slot 2102 to opacity=255 lazily restores its AtlasTexture without crashing _apply_pattern_cell.
+	stage.draw_picture(2102, 1, "", "", [0, 1, 1, 1, 255, 320, 120, 100, 0], 0, 0)
+	check(atlas_rect.texture != null and pat_atlas.atlas != null and stage.trimmed_texture_count() == 1,
+		"making trimmed split-atlas slot visible lazily restores atlas and texture")
+	var restored := stage.restore_trimmed_textures()
+	check(restored == 1 and hid_rect.texture != null and stage.trimmed_texture_count() == 0,
+		"restore_trimmed_textures reloads remaining hidden slots on foreground resume")
+
+	# Nested set_defer_render batches same-frame updates & band sorting while queries stay current.
+	stage.clear_pictures()
+	stage.set_defer_render(true)
+	stage.set_defer_render(true)
+	stage.draw_picture(2205, 0, "SystemFile/WindowBase.png", "", [0, 1, 1, 1, 255, 100, 100, 100, 0], 0, 0)
+	stage.draw_picture(2201, 0, "SystemFile/WindowBase.png", "", [0, 1, 1, 1, 255, 120, 120, 100, 0], 0, 0)
+	stage.draw_picture(2205, 1, "", "", [0, 1, 1, 1, 180, 444, 222, 150, 0], 0, 0)
+	check(stage.is_deferring_render(), "nested set_defer_render stays active")
+	check(stage.picture_state(2205, 0) == 444 and stage.picture_state(2205, 1) == 222,
+		"mid-frame picture_state reflects latest merged pose before flush_renders")
+	check(stage.is_picture_visible(2205) and stage.picture_rect(2205).size.x > 0.0,
+		"mid-frame is_picture_visible and picture_rect stay accurate during deferred render")
+	stage.set_defer_render(false)
+	check(stage.is_deferring_render(), "inner set_defer_render(false) keeps outer defer active")
+	stage.set_defer_render(false)
+	check(not stage.is_deferring_render(), "outer set_defer_render(false) flushes and clears defer")
+	var band := stage.layer(PictureStage.LAYER_SCENE_PICTURE)
+	var first_pic: Node = band.get_child(0)
+	var second_pic: Node = band.get_child(1)
+	check(PictureStage.picture_number(first_pic) == 2201 and PictureStage.picture_number(second_pic) == 2205,
+		"deferred band sort orders Pic2201 before Pic2205 on flush_renders")
+	var node_2205: Control = stage._pictures[2205]
+	check(is_equal_approx(node_2205.position.x, 444.0) and is_equal_approx(node_2205.position.y, 222.0),
+		"flushed node position matches final coalesced Move pose")
+	stage.clear_pictures()
 
 
 func _remove_dir_recursive(path: String) -> void:

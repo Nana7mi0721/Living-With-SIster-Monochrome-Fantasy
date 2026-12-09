@@ -26,6 +26,8 @@ signal drawer_action_requested(action: String)
 signal mod_manager_closed
 signal mods_reload_requested
 signal mod_imported(mod_name: String, has_scripts: bool)
+signal bg_resume_continue_requested
+signal bg_resume_dismiss_requested
 
 const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive.gd")
 const _QrCodeGenerator := preload("res://presentation_gd/QrCodeGenerator.gd")
@@ -229,6 +231,10 @@ var _mods_safe_boot_triggered := false
 var _mods_picker_active := false
 var _safe_boot_root: Control
 var _safe_boot_open := false
+var _bg_resume_banner: PanelContainer
+var _bg_resume_continue_btn: Button
+var _bg_resume_dismiss_btn: Button
+var _bg_resume_banner_visible := false
 
 
 func _init() -> void:
@@ -277,6 +283,103 @@ func tick_toast() -> void:
 
 func is_toast_active() -> bool:
 	return _toast_label != null and _toast_label.visible
+
+
+# ---- Background Survival Resume Banner (Title Screen) -------------------
+
+func _build_bg_resume_banner() -> void:
+	if _bg_resume_banner != null:
+		return
+	_bg_resume_banner = PanelContainer.new()
+	_bg_resume_banner.name = "BgResumeBanner"
+	_bg_resume_banner.z_index = 96
+	_bg_resume_banner.mouse_filter = Control.MOUSE_FILTER_STOP
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color(0.08, 0.11, 0.16, 0.92)
+	style.border_color = Color(0.45, 0.65, 0.90, 0.88)
+	style.set_border_width_all(1)
+	style.set_corner_radius_all(8)
+	style.set_content_margin_all(6)
+	_bg_resume_banner.add_theme_stylebox_override("panel", style)
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 10)
+	row.alignment = BoxContainer.ALIGNMENT_CENTER
+	_bg_resume_banner.add_child(row)
+
+	var lbl := Label.new()
+	lbl.text = "检测到上次后台进度"
+	lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	lbl.add_theme_font_override("font", UiSkin.bold_font())
+	lbl.add_theme_font_size_override("font_size", 15)
+	lbl.add_theme_color_override("font_color", Color(0.95, 0.97, 1.0, 1.0))
+	row.add_child(lbl)
+
+	var boxes := _modal_button_boxes()
+	_bg_resume_continue_btn = Button.new()
+	_bg_resume_continue_btn.text = "继续游玩"
+	_style_modal_button(_bg_resume_continue_btn, boxes, Vector2(96, 28), 14)
+	_bg_resume_continue_btn.pressed.connect(func() -> void:
+		hide_bg_resume_banner()
+		bg_resume_continue_requested.emit()
+	)
+	row.add_child(_bg_resume_continue_btn)
+
+	_bg_resume_dismiss_btn = Button.new()
+	_bg_resume_dismiss_btn.text = "忽略"
+	_style_modal_button(_bg_resume_dismiss_btn, boxes, Vector2(68, 28), 14)
+	_bg_resume_dismiss_btn.pressed.connect(func() -> void:
+		hide_bg_resume_banner()
+		bg_resume_dismiss_requested.emit()
+	)
+	row.add_child(_bg_resume_dismiss_btn)
+
+	_bg_resume_banner.visible = false
+	add_child(_bg_resume_banner)
+	_layout_bg_resume_banner()
+
+
+func _layout_bg_resume_banner() -> void:
+	if _bg_resume_banner == null:
+		return
+	var left_inset := float(_safe_insets.get("left", 0.0))
+	var right_inset := float(_safe_insets.get("right", 0.0))
+	var top_inset := float(_safe_insets.get("top", 0.0))
+	var avail_w := 1024.0 - left_inset - right_inset
+	var banner_w := clampf(avail_w - 180.0, 380.0, 560.0)
+	var banner_x := maxf(88.0 + left_inset, left_inset + (avail_w - banner_w) * 0.5)
+	_bg_resume_banner.position = Vector2(banner_x, 10.0 + top_inset)
+	_bg_resume_banner.size = Vector2(banner_w, 42.0)
+
+
+func show_bg_resume_banner() -> void:
+	_build_bg_resume_banner()
+	_bg_resume_banner_visible = true
+	_layout_bg_resume_banner()
+	if _bg_resume_banner != null:
+		_bg_resume_banner.visible = not is_modal_open()
+
+
+func hide_bg_resume_banner() -> void:
+	_bg_resume_banner_visible = false
+	if _bg_resume_banner != null:
+		_bg_resume_banner.visible = false
+
+
+func sync_bg_resume_banner_visibility(allow_visible: bool) -> void:
+	if _bg_resume_banner == null:
+		return
+	_bg_resume_banner.visible = _bg_resume_banner_visible and allow_visible and not is_modal_open()
+
+
+func bg_resume_banner_visible() -> bool:
+	return _bg_resume_banner != null and _bg_resume_banner.visible
+
+
+func bg_resume_banner_rect() -> Rect2:
+	if _bg_resume_banner == null or not _bg_resume_banner.visible:
+		return Rect2()
+	return Rect2(_bg_resume_banner.position, _bg_resume_banner.size)
 
 
 # ---- F9 Backlog ----------------------------------------------------------
@@ -592,6 +695,9 @@ func consumes_touch_point(pos: Vector2) -> bool:
 	var bar_rect := save_page_bar_rect()
 	if bar_rect.size.x > 0.0 and bar_rect.size.y > 0.0 and bar_rect.has_point(pos):
 		return true
+	var bg_rect := bg_resume_banner_rect()
+	if bg_rect.size.x > 0.0 and bg_rect.size.y > 0.0 and bg_rect.has_point(pos):
+		return true
 	return false
 
 
@@ -623,6 +729,7 @@ func apply_safe_area(insets: Dictionary) -> void:
 	_layout_backlog_overlay()
 	_layout_hud_overlays()
 	_layout_save_page_bar()
+	_layout_bg_resume_banner()
 	_layout_drawer()
 
 

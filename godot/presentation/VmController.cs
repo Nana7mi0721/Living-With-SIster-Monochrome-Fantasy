@@ -452,6 +452,7 @@ public partial class VmController : Node, IHost, IVmSession
         }
         return _isWaitingMessage;
     }
+    public bool IsWaitingForKeyInput() => HasWaitingInstance(WaitStateKind.KeyInput);
     public bool IsRunning() => Vm.Instances.Count > 0;
 
     /// <summary>True while any non-parallel coroutine is executing or waiting on input/dialogue/choice.</summary>

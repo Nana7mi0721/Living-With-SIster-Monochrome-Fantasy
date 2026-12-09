@@ -427,6 +427,41 @@ func _ready() -> void:
 	#     AppPaths.mods_dir isolation, and non-CJK Mod font acceptance in UiSkin.
 	_test_mod_vfs_and_font_integration(base, delta_pack_path, failures)
 
+	# 14. Async texture pre-decoding (WorkerThreadPool), cache hit commit, 85% budget cap, and low-memory clear.
+	var pre_dir := base.path_join("prefetch_probe")
+	DirAccess.make_dir_recursive_absolute(pre_dir.path_join("Picture"))
+	for pre_name in ["p1.png", "p2.png", "p3.png"]:
+		var pimg := Image.create(16, 16, false, Image.FORMAT_RGBA8)
+		pimg.fill(Color(0.25, 0.5, 0.75, 1.0))
+		pimg.save_png(pre_dir.path_join("Picture").path_join(pre_name))
+	var pre_db := AssetDB.new(pre_dir, AssetDB.MemoryPolicy.new("desktop", 16 * 1024 * 1024, 1.0, false))
+	pre_db.prefetch_texture_async("Picture/p1.png")
+	pre_db.drain_prefetch_tasks()
+	if not pre_db.has_pending_prefetch("Picture/p1.png") or pre_db.pending_prefetch_count() != 1:
+		failures.append("prefetch_texture_async must queue decoded Image into pending buffer")
+	var pre_tex := pre_db.texture("Picture/p1.png")
+	if pre_tex == null or pre_db.prefetch_hits != 1 or pre_db.pending_prefetch_count() != 0:
+		failures.append("texture() must consume pending prefetched Image into ImageTexture (hits=%d pending=%d)" % [pre_db.prefetch_hits, pre_db.pending_prefetch_count()])
+	pre_db.prefetch_texture_async("Picture/p2.png")
+	pre_db.drain_prefetch_tasks()
+	if pre_db.pending_prefetch_count() != 1:
+		failures.append("second prefetch_texture_async must populate pending queue")
+	pre_db.on_low_memory()
+	if pre_db.pending_prefetch_count() != 0:
+		failures.append("on_low_memory must clear pending prefetched Images")
+	pre_db.prefetch_texture_async("Picture/p3.png")
+	pre_db.drain_prefetch_tasks()
+	pre_db.on_app_paused()
+	if pre_db.pending_prefetch_count() != 0:
+		failures.append("on_app_paused must unconditionally clear pending prefetched Images even on desktop")
+	# Budget >= 85% skips async prefetch.
+	var tight_db := AssetDB.new(pre_dir, AssetDB.MemoryPolicy.new("ios", 1024, 0.0, false))
+	tight_db.used_bytes = 900
+	tight_db.prefetch_texture_async("Picture/p1.png")
+	tight_db.drain_prefetch_tasks()
+	if tight_db.pending_prefetch_count() != 0:
+		failures.append("prefetch_texture_async must skip when used_bytes >= 85% of budget")
+
 	if failures.is_empty():
 		print("ASSETDB_TEST_OK")
 		get_tree().quit(0)

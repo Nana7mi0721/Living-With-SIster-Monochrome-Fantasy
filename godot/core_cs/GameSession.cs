@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.IO;
 
 namespace Lwsmf.Core;
@@ -842,6 +843,118 @@ public sealed class GameSession
     /// <summary>Load a 1-based slot directly from disk.</summary>
     public bool LoadGameFromSlot(int slot) => LoadGameFrom(SlotSavePath(slot));
 
+    public const string BgResumeFileName = "bg_resume.json";
+
+    public string BgResumePath()
+    {
+        string dir = Path.GetDirectoryName(_savePath) ?? ".";
+        return Path.Combine(dir, BgResumeFileName);
+    }
+
+    public bool HasBgResume() => SaveCodec.Read(BgResumePath()) != null;
+
+    /// <summary>
+    /// True when a valid <c>bg_resume.json</c> snapshot exists and is strictly newer than all
+    /// manual save slots (<c>save_01..99.json</c> and <c>quicksave.json</c>), ignoring system files.
+    /// </summary>
+    public bool HasNewerBgResume()
+    {
+        string bgPath = BgResumePath();
+        SaveState? bgState = SaveCodec.Read(bgPath);
+        if (bgState == null) return false;
+
+        (DateTime bgMtime, DateTime bgSavedAt) = ReadSaveTimestamp(bgPath, bgState);
+        string dir = Path.GetDirectoryName(_savePath) ?? ".";
+        if (!Directory.Exists(dir)) return true;
+
+        var manualCandidates = new List<string>(100);
+        string quickPath = Path.Combine(dir, "quicksave.json");
+        if (SaveCodec.Exists(quickPath)) manualCandidates.Add(quickPath);
+        for (int slot = 1; slot <= 99; slot++)
+        {
+            string slotPath = Path.Combine(dir, $"save_{slot:00}.json");
+            if (SaveCodec.Exists(slotPath)) manualCandidates.Add(slotPath);
+        }
+
+        foreach (string manualPath in manualCandidates)
+        {
+            SaveState? manualState = SaveCodec.Read(manualPath);
+            if (manualState == null) continue;
+            (DateTime manualMtime, DateTime manualSavedAt) = ReadSaveTimestamp(manualPath, manualState);
+            if (bgMtime < manualMtime) return false;
+            if (bgMtime == manualMtime && bgSavedAt <= manualSavedAt) return false;
+        }
+        return true;
+    }
+
+    /// <summary>Atomically persist an in-game background survival snapshot without touching quicksave.json.</summary>
+    public bool SaveBgResume()
+    {
+        if (!CanSaveMapState() || _vm.Faulted) return false;
+        SaveState? state = BuildSaveState();
+        if (state == null) return false;
+        string path = BgResumePath();
+        if (!_saveStore.WriteSlot(path, 0, state)) return false;
+        _view.SetStatus($"saved bg_resume (map {state.MapId} {state.LeaderX},{state.LeaderY})");
+        return true;
+    }
+
+    public bool LoadBgResume() => LoadGameFrom(BgResumePath());
+
+    public void ClearBgResume()
+    {
+        string bgPath = BgResumePath();
+        TryDeleteFile(bgPath);
+        TryDeleteFile(bgPath + ".bak");
+        _saveStore.InvalidateSaveCache(bgPath);
+        _saveStore.InvalidateSaveCache(bgPath + ".bak");
+    }
+
+    private bool IsBgResumePath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        try
+        {
+            StringComparison cmp = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            return string.Equals(Path.GetFullPath(path), Path.GetFullPath(BgResumePath()), cmp);
+        }
+        catch
+        {
+            return string.Equals(Path.GetFileName(path), BgResumeFileName, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    private static (DateTime MtimeUtc, DateTime SavedAtUtc) ReadSaveTimestamp(string path, SaveState state)
+    {
+        DateTime mtime = DateTime.MinValue;
+        try
+        {
+            if (File.Exists(path))
+                mtime = File.GetLastWriteTimeUtc(path);
+            else if (File.Exists(path + ".bak"))
+                mtime = File.GetLastWriteTimeUtc(path + ".bak");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+        DateTime savedAt = DateTime.MinValue;
+        if (!string.IsNullOrEmpty(state.SavedAt)
+            && DateTimeOffset.TryParse(state.SavedAt, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTimeOffset parsed))
+        {
+            savedAt = parsed.UtcDateTime;
+        }
+        return (mtime, savedAt);
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+        try { File.Delete(path); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+
     /// <summary>Write one full slot to an explicit file (opcode 220 with a numeric slot).</summary>
     public bool SaveGameTo(string path) => SaveGameTo(path, 1);
 
@@ -971,6 +1084,7 @@ public sealed class GameSession
         _view.OnLoadCompleted();
         RestoreLoadedDialogue(state);
         _view.SetStatus($"loaded {slotLabel} from {SaveCodec.SourceName(read.Source)} (map {state.MapId} {state.LeaderX},{state.LeaderY})");
+        if (!IsBgResumePath(path)) ClearBgResume();
         UpdateMapHud(false);
         return true;
     }
@@ -1245,6 +1359,7 @@ public sealed class GameSession
         _view.OnLoadCompleted();
         LastSaveAudit = audit;
         _started = true;
+        ClearBgResume();
         _view.SetStatus($"loaded retail save {slot.File} (map 1 day {_vm.Vm.Vars.Get(WolfIds.VarDay)})");
         UpdateMapHud(false);
         return true;
@@ -1339,6 +1454,7 @@ public sealed class GameSession
     private void StartNewGameNow()
     {
         Phase = "newgame";
+        ClearBgResume();
         _vm.StopAll();
         // TitleMap initializes system paths and volume variables before teleporting to map 3;
         // preserve Vm.Vars across ResetSessionState while clearing op250 DB overlays.

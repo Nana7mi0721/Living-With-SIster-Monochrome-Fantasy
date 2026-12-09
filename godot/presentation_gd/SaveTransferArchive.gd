@@ -115,6 +115,8 @@ static func is_ignorable_save_archive_entry(entry_name: String) -> bool:
 		".ds_store",
 		"thumbs.db",
 		"desktop.ini",
+		"bg_resume.json",
+		"bg_resume.json.bak",
 	]
 
 
@@ -1106,6 +1108,14 @@ static func inspect_import_file(path: String, session_ctrl: Object = null, save_
 		}
 
 	var leaf_for_hint := orig_name.get_file().to_lower() if not orig_name.is_empty() else path.get_file().to_lower()
+	if leaf_for_hint == "bg_resume.json" or leaf_for_hint == "bg_resume.json.bak":
+		return {
+			"ok": false,
+			"error": "bg_resume.json 为后台自动续玩快照，不可作为手动存档导入",
+			"mode": "",
+			"source_kind": "file",
+			"zip_info": {},
+		}
 	var probe := _probe_via_session(path, session_ctrl)
 	if not probe.is_empty():
 		if not bool(probe.get("ok", false)):

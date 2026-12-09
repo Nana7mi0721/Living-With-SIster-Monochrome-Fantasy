@@ -27,6 +27,9 @@ const DESKTOP_BACKGROUND_TRIM_RATIO := 1.0
 const MOBILE_BACKGROUND_TRIM_RATIO := 0.25
 # iOS Jetsam treats backgrounded processes aggressively; drop cached non-active entries on pause.
 const IOS_BACKGROUND_TRIM_RATIO := 0.0
+const PREFETCH_BUDGET_RATIO := 0.85
+const MAX_PREFETCH_INFLIGHT := 4
+const MAX_PREFETCH_PENDING := 8
 
 
 ## Platform cache budget and background-trim policy.
@@ -189,6 +192,7 @@ var hits: int = 0
 var misses: int = 0
 var evictions: int = 0
 var background_trims: int = 0
+var prefetch_hits: int = 0
 var miss_paths: Array[String] = []
 
 var _loose_index := AssetIndex.new()
@@ -213,6 +217,12 @@ var _explicit_root := false
 var _injected_media_pak = null
 var _injected_media_pak_path := ""
 var _owns_media_pak := false
+var _prefetch_mutex := Mutex.new()
+var _prefetch_epoch: int = 0
+var _inflight_decode: Dictionary = {}
+var _pending_images: Dictionary = {}
+var _pending_bytes: int = 0
+var _prefetch_task_ids: Array[int] = []
 
 
 static func acquire_shared_media_pak(pak_path: String) -> Object:
@@ -629,6 +639,30 @@ func texture(logical: String) -> Texture2D:
 		hits += 1
 		_touch(key)
 		return _cache[key]
+	var prefetched := _take_pending_prefetch(key)
+	if not prefetched.is_empty():
+		var pre_img: Image = prefetched.get("image", null)
+		if pre_img != null:
+			var pre_bytes := int(prefetched.get("bytes", _image_byte_size(pre_img)))
+			var pre_source := str(prefetched.get("source", ""))
+			var pre_norm := str(prefetched.get("norm_log", _norm_key(logical)))
+			if pre_source == "hd":
+				var pre_hd_path := str(prefetched.get("hd_path", ""))
+				if not pre_hd_path.is_empty():
+					_hd_verified[pre_hd_path] = true
+			elif pre_source == "mod" and pre_bytes > MOD_LARGE_TEX_THRESHOLD_BYTES and not _logged_large_mod_textures.has(pre_norm):
+				_logged_large_mod_textures[pre_norm] = true
+				print("[MOD_LARGE_TEX] %s (%dx%d, %.2f MiB)" % [
+					logical,
+					pre_img.get_width(),
+					pre_img.get_height(),
+					float(pre_bytes) / (1024.0 * 1024.0),
+				])
+			var pre_tex := ImageTexture.create_from_image(pre_img)
+			_store(key, pre_tex, pre_bytes)
+			hits += 1
+			prefetch_hits += 1
+			return pre_tex
 	misses += 1
 	var norm_log := _norm_key(logical)
 	if mod_vfs != null and not norm_log.begins_with("save/") and mod_vfs.has_method("ReadImage"):
@@ -1056,9 +1090,195 @@ func _erase_cache_key(key: String) -> void:
 	_cache.erase(key)
 
 
+## Asynchronously read and CPU-decode a texture Image on WorkerThreadPool so a subsequent
+## texture(logical) call only needs main-thread GPU upload. Skips when already cached,
+## inflight, or memory usage is already at/above 85% of the active platform budget.
+func prefetch_texture_async(logical: String) -> void:
+	_reap_completed_prefetch_tasks()
+	if logical.is_empty() or budget_bytes <= 0:
+		return
+	var norm_log := _norm_key(logical)
+	if norm_log.is_empty() or norm_log.begins_with("save/") or norm_log.begins_with("<"):
+		return
+	var key := _tex_cache_key(logical)
+	if _cache.has(key) and _cache[key] is Texture2D:
+		return
+	var max_prefetch_bytes := int(floorf(float(budget_bytes) * PREFETCH_BUDGET_RATIO))
+	_prefetch_mutex.lock()
+	var skip := _inflight_decode.has(key) \
+		or _pending_images.has(key) \
+		or _inflight_decode.size() >= MAX_PREFETCH_INFLIGHT \
+		or _pending_images.size() >= MAX_PREFETCH_PENDING \
+		or (used_bytes + _pending_bytes) >= max_prefetch_bytes
+	_prefetch_mutex.unlock()
+	if skip:
+		return
+
+	# Resolve the backing source on the main thread so workers never touch GDScript indices.
+	var source_kind := ""
+	var target_path := ""
+	var source_reader: Object = null
+	if _mod_has_texture(logical) and mod_vfs != null and mod_vfs.has_method("ReadImage"):
+		source_kind = "mod"
+		target_path = logical
+		source_reader = mod_vfs
+	else:
+		var hd_p := hd_path(logical)
+		if not hd_p.is_empty() and hd_pak != null:
+			source_kind = "hd"
+			target_path = hd_p
+			source_reader = hd_pak
+		else:
+			var resolved := resolve(logical, "texture")
+			if resolved.is_empty():
+				return
+			if resolved.begins_with(MEDIA_PREFIX):
+				if media_pak == null:
+					return
+				source_kind = "media"
+				target_path = resolved.substr(MEDIA_PREFIX.length())
+				source_reader = media_pak
+			else:
+				source_kind = "file"
+				target_path = resolved
+
+	_prefetch_mutex.lock()
+	if _inflight_decode.has(key) or _pending_images.has(key) \
+			or _inflight_decode.size() >= MAX_PREFETCH_INFLIGHT \
+			or _pending_images.size() >= MAX_PREFETCH_PENDING \
+			or (used_bytes + _pending_bytes) >= max_prefetch_bytes:
+		_prefetch_mutex.unlock()
+		return
+	_inflight_decode[key] = true
+	var task_epoch := _prefetch_epoch
+	var budget_cap := budget_bytes
+	var used_snapshot := used_bytes
+	_prefetch_mutex.unlock()
+
+	var task_id := WorkerThreadPool.add_task(
+		_run_prefetch_decode.bind(key, logical, norm_log, source_kind, target_path, source_reader, task_epoch, budget_cap, used_snapshot),
+		false,
+		"AssetDB.prefetch"
+	)
+	if task_id >= 0:
+		_prefetch_task_ids.append(task_id)
+	else:
+		_prefetch_mutex.lock()
+		_inflight_decode.erase(key)
+		_prefetch_mutex.unlock()
+
+
+func _run_prefetch_decode(
+		key: String,
+		logical: String,
+		norm_log: String,
+		source_kind: String,
+		target_path: String,
+		source_reader: Object,
+		task_epoch: int,
+		budget_cap: int,
+		used_snapshot: int
+	) -> void:
+	var image: Image = null
+	match source_kind:
+		"mod":
+			if source_reader != null and source_reader.has_method("ReadImage"):
+				image = source_reader.call("ReadImage", target_path)
+		"hd", "media":
+			if source_reader != null:
+				if source_reader.has_method("ReadImage"):
+					image = source_reader.call("ReadImage", target_path)
+				elif source_reader.has_method("Read"):
+					var bytes: Variant = source_reader.call("Read", target_path)
+					if bytes is PackedByteArray and not (bytes as PackedByteArray).is_empty():
+						image = MediaSniffer.image_from_bytes(bytes as PackedByteArray, target_path.get_extension())
+		"file":
+			image = AssetDB._image_from_file(target_path)
+	var img_bytes := AssetDB._image_byte_size(image) if image != null else 0
+	_prefetch_mutex.lock()
+	_inflight_decode.erase(key)
+	if image != null and task_epoch == _prefetch_epoch \
+			and _pending_images.size() < MAX_PREFETCH_PENDING \
+			and (used_snapshot + _pending_bytes + img_bytes <= budget_cap or (_pending_images.is_empty() and img_bytes <= budget_cap)):
+		_pending_images[key] = {
+			"image": image,
+			"bytes": img_bytes,
+			"source": source_kind,
+			"hd_path": target_path if source_kind == "hd" else "",
+			"norm_log": norm_log,
+			"logical": logical,
+		}
+		_pending_bytes += img_bytes
+	_prefetch_mutex.unlock()
+
+
+func _take_pending_prefetch(key: String) -> Dictionary:
+	_reap_completed_prefetch_tasks()
+	_prefetch_mutex.lock()
+	var entry: Dictionary = {}
+	if _pending_images.has(key):
+		entry = _pending_images[key]
+		_pending_images.erase(key)
+		_pending_bytes = maxi(0, _pending_bytes - int(entry.get("bytes", 0)))
+	_prefetch_mutex.unlock()
+	return entry
+
+
+func _clear_pending_prefetch() -> int:
+	_reap_completed_prefetch_tasks()
+	_prefetch_mutex.lock()
+	_prefetch_epoch += 1
+	var dropped := _pending_images.size()
+	_pending_images.clear()
+	_pending_bytes = 0
+	_prefetch_mutex.unlock()
+	return dropped
+
+
+func _reap_completed_prefetch_tasks() -> void:
+	if _prefetch_task_ids.is_empty():
+		return
+	var remaining: Array[int] = []
+	for tid in _prefetch_task_ids:
+		if WorkerThreadPool.is_task_completed(tid):
+			WorkerThreadPool.wait_for_task_completion(tid)
+		else:
+			remaining.append(tid)
+	_prefetch_task_ids = remaining
+
+
+func drain_prefetch_tasks() -> void:
+	for tid in _prefetch_task_ids:
+		WorkerThreadPool.wait_for_task_completion(tid)
+	_prefetch_task_ids.clear()
+
+
+func has_pending_prefetch(logical: String) -> bool:
+	var key := _tex_cache_key(logical)
+	_prefetch_mutex.lock()
+	var found := _pending_images.has(key)
+	_prefetch_mutex.unlock()
+	return found
+
+
+func pending_prefetch_count() -> int:
+	_prefetch_mutex.lock()
+	var count := _pending_images.size()
+	_prefetch_mutex.unlock()
+	return count
+
+
 ## Drop one logical path after a screenshot is rewritten or deleted.
 func invalidate(logical: String) -> void:
-	_erase_cache_key(_tex_cache_key(logical))
+	var tex_key := _tex_cache_key(logical)
+	_prefetch_mutex.lock()
+	_prefetch_epoch += 1
+	if _pending_images.has(tex_key):
+		var old_entry: Dictionary = _pending_images[tex_key]
+		_pending_images.erase(tex_key)
+		_pending_bytes = maxi(0, _pending_bytes - int(old_entry.get("bytes", 0)))
+	_prefetch_mutex.unlock()
+	_erase_cache_key(tex_key)
 	var aud_key := _audio_cache_key(logical)
 	_erase_cache_key(aud_key)
 	_long_audio_cache.erase(aud_key)
@@ -1070,6 +1290,7 @@ func invalidate_path(logical: String) -> void:
 
 
 func clear() -> void:
+	_clear_pending_prefetch()
 	_cache.clear()
 	_sizes.clear()
 	_long_audio_cache.clear()
@@ -1163,8 +1384,9 @@ func _trim_pak_buffer_pools() -> void:
 
 ## Trim cache according to the active platform MemoryPolicy when the app enters background.
 func on_app_paused() -> int:
+	var dropped_prefetch := _clear_pending_prefetch()
 	if memory_policy == null or memory_policy.background_trim_ratio >= 1.0:
-		return 0
+		return dropped_prefetch
 	var target := memory_policy.background_target_bytes(budget_bytes)
 	var evicted := trim_to(target)
 	if target == 0:
@@ -1172,14 +1394,15 @@ func on_app_paused() -> int:
 		_trim_pak_buffer_pools()
 	if evicted > 0:
 		background_trims += 1
-	return evicted
+	return evicted + dropped_prefetch
 
 
 ## Drop all cache references under OS memory pressure while keeping live RefCounted users valid.
 func on_low_memory() -> int:
+	var dropped_prefetch := _clear_pending_prefetch()
 	var evicted := trim_to(0) + _clear_long_audio_cache()
 	_trim_pak_buffer_pools()
-	return evicted
+	return evicted + dropped_prefetch
 
 
 func memory_stats() -> Dictionary:
@@ -1192,6 +1415,8 @@ func memory_stats() -> Dictionary:
 		"background_trim_ratio": memory_policy.background_trim_ratio if memory_policy != null else DESKTOP_BACKGROUND_TRIM_RATIO,
 		"cached_entries": _cache.size(),
 		"long_audio_entries": _long_audio_cache.size(),
+		"pending_prefetch": pending_prefetch_count(),
+		"prefetch_hits": prefetch_hits,
 	}
 
 

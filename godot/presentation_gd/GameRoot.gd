@@ -195,6 +195,10 @@ var _orphan_cleanup_task_id: int = -1
 var _use_packed_vm_bridge := false
 var _use_o1_sys_ui := false
 var _stage_has_defer_render := false
+const IDLE_THROTTLE_DELAY_SEC := 0.5
+const IDLE_THROTTLE_FPS := 15
+var _idle_throttle_sec := 0.0
+var _idle_throttle_active := false
 var _hotkeys: Dictionary:
 	get:
 		return _prefs.hotkeys
@@ -446,6 +450,7 @@ func _start_game(staged: bool = false) -> void:
 		push_error("GameRoot: title event missing")
 		return
 	phase = session.Phase
+	_refresh_bg_resume_banner_on_title()
 	_clear_mod_safe_boot_marker()
 	if _safe_boot_triggered and not _safe_boot_notice_shown:
 		_safe_boot_notice_shown = true
@@ -528,6 +533,8 @@ func _build_overlays() -> void:
 	overlays.fault_export_requested.connect(export_diagnostics)
 	overlays.fault_recover_requested.connect(recover_to_last_save)
 	overlays.fault_restart_requested.connect(restart_after_fault)
+	overlays.bg_resume_continue_requested.connect(_on_bg_resume_continue_requested)
+	overlays.bg_resume_dismiss_requested.connect(_on_bg_resume_dismiss_requested)
 	overlays.fault_modal_closed.connect(func() -> void:
 		if is_ios_platform() and faulted:
 			overlays.show_fault_modal(_failure_reason(), session != null and session.HasSave)
@@ -551,6 +558,8 @@ func _on_mobile_data_bootstrap_completed(ok: bool) -> void:
 
 
 func _exit_tree() -> void:
+	if assets != null and assets.has_method("drain_prefetch_tasks"):
+		assets.drain_prefetch_tasks()
 	if _orphan_cleanup_task_id >= 0:
 		WorkerThreadPool.wait_for_task_completion(_orphan_cleanup_task_id)
 		_orphan_cleanup_task_id = -1
@@ -590,6 +599,54 @@ func _can_use_low_processor_mode(allow_headless: bool = false) -> bool:
 	return true
 
 
+func _can_idle_throttle(allow_headless: bool = false) -> bool:
+	if (not allow_headless and _is_headless()) or _app_paused or not _window_focused or faulted:
+		return false
+	if auto_advance or (session != null and session.ScriptedInput):
+		return false
+	if OS.get_environment("LWsmf_PERF_STRICT") == "1":
+		return false
+	if not _idle_throttle_active and not allow_headless and Engine.max_fps == 0:
+		return false
+	if not _can_use_low_processor_mode(allow_headless):
+		return false
+	if vm == null:
+		return true
+	if not vm.IsForegroundBusy():
+		return true
+	if vm.IsWaitingForMessage() and message != null and message.is_open() and message.finished:
+		return true
+	if vm.IsWaitingForChoice() and choice != null and choice.is_open:
+		return true
+	if vm.has_method("IsWaitingForKeyInput") and bool(vm.call("IsWaitingForKeyInput")):
+		return true
+	return false
+
+
+func _step_idle_throttle(delta: float, allow_headless: bool = false) -> bool:
+	if _can_idle_throttle(allow_headless):
+		_idle_throttle_sec += maxf(0.0, delta)
+		if _idle_throttle_sec >= IDLE_THROTTLE_DELAY_SEC and not _idle_throttle_active:
+			_idle_throttle_active = true
+			if not _is_headless():
+				Engine.max_fps = mini(IDLE_THROTTLE_FPS, _prefs.target_fps())
+	else:
+		_wake_from_idle_throttle()
+	return _idle_throttle_active
+
+
+func _wake_from_idle_throttle() -> void:
+	_idle_throttle_sec = 0.0
+	if _idle_throttle_active:
+		_idle_throttle_active = false
+		if not _is_headless() and _window_focused and not _app_paused:
+			_prefs.apply_performance_tier()
+
+
+func is_idle_throttled() -> bool:
+	return _idle_throttle_active
+
+
 func _process(delta: float) -> void:
 	if overlays != null:
 		overlays.tick_toast()
@@ -618,7 +675,7 @@ func _process(delta: float) -> void:
 	else:
 		# Scale catch-up budget by target_fps() so 30/15 fps power tiers keep 60Hz logic parity,
 		# and defer PictureStage node rendering until the end of multi-step catch-up loops.
-		var fps := maxi(1, target_fps())
+		var fps := maxi(1, mini(target_fps(), IDLE_THROTTLE_FPS) if _idle_throttle_active else target_fps())
 		var step_budget := clampi(maxi(2, ceili(60.0 / float(fps)) * 2), 2, MAX_STEPS_PER_FRAME)
 		_accumulator = minf(_accumulator + minf(delta, STEP * float(step_budget)), STEP * float(step_budget + 1))
 		var guard := 0
@@ -657,6 +714,7 @@ func _process(delta: float) -> void:
 		var want_low_proc := _can_use_low_processor_mode()
 		if OS.low_processor_usage_mode != want_low_proc:
 			OS.low_processor_usage_mode = want_low_proc
+		_step_idle_throttle(delta)
 
 
 ## One deterministic frame; tests call this directly instead of waiting on the clock.
@@ -784,11 +842,16 @@ func advance_frame() -> void:
 		vm.BeginFrameInput()
 	if stage != null:
 		stage.rotate_hit_polls()
+	var defer_step := _stage_has_defer_render and stage != null
+	if defer_step:
+		stage.set_defer_render(true)
 	if _profile_enabled:
 		var _p0 := Time.get_ticks_usec()
 		session.AdvanceFrame()
 		var _p1 := Time.get_ticks_usec()
 		if faulted:
+			if defer_step:
+				stage.set_defer_render(false)
 			return
 		var queued := str(vm.TakePicturesJson())
 		_consume_picture_queue(queued)
@@ -801,11 +864,15 @@ func advance_frame() -> void:
 	else:
 		session.AdvanceFrame()
 		if faulted:
+			if defer_step:
+				stage.set_defer_render(false)
 			return
 		var queued := str(vm.TakePicturesJson())
 		_consume_picture_queue(queued)
 		stage.tick()
 	stage.tick_screen_tint()
+	if defer_step:
+		stage.set_defer_render(false)
 	_sync_screen_tint()
 	_tick_transition()
 	if _clean_scene_image != null and not _system_ui_visible():
@@ -1091,6 +1158,7 @@ func _sync_active_nameplate() -> void:
 
 
 func _on_message(text: String, face: int) -> void:
+	_wake_from_idle_throttle()
 	_mark_empirical_tap_dirty()
 	message.open(text, face if face > 0 else 0)
 	if vm != null and vm.MessageKeptForChoice:
@@ -1107,6 +1175,7 @@ func _on_message(text: String, face: int) -> void:
 
 
 func _on_message_closed() -> void:
+	_wake_from_idle_throttle()
 	_mark_empirical_tap_dirty()
 	message.close()
 	# Hide visually between consecutive sentences without clearing _active_speaker.
@@ -1122,6 +1191,7 @@ func _on_message_confirm() -> void:
 
 
 func _on_choices(options: Array, selected: int = 0) -> void:
+	_wake_from_idle_throttle()
 	_mark_empirical_tap_dirty()
 	var packed := PackedStringArray()
 	for option in options:
@@ -1139,6 +1209,7 @@ func _on_choices(options: Array, selected: int = 0) -> void:
 
 
 func _on_choices_closed() -> void:
+	_wake_from_idle_throttle()
 	_mark_empirical_tap_dirty()
 	_choice_hover_lock_pos = Vector2(-1, -1)
 	choice.close()
@@ -1287,6 +1358,7 @@ func _step_mobile_hover_toast(event_source: Object = null) -> void:
 
 
 func _on_transition(kind: int, flags: int) -> void:
+	_wake_from_idle_throttle()
 	_mark_empirical_tap_dirty()
 	_flush_pending_pictures()
 	var phase_mode: int = vm.TransitionPhase if vm != null else 0
@@ -1511,18 +1583,24 @@ func _notification(what: int) -> void:
 	if what == NOTIFICATION_APPLICATION_PAUSED:
 		_app_paused = true
 		_window_focused = false
+		_idle_throttle_sec = 0.0
+		_idle_throttle_active = false
+		if _can_save_bg_resume():
+			session.SaveBgResume()
 		_save_display_settings()
 		_clear_held_input()
+		var aggressive_bg := is_ios_platform()
 		if overlays != null:
 			overlays.on_app_paused()
 		if audio != null:
-			audio.pause_for_background()
+			audio.pause_for_background(aggressive_bg)
 			audio.trim_for_memory_pressure()
 		if stage != null:
 			stage.clear_sysgraphic_cache()
+			stage.trim_hidden_textures_for_background()
 		if assets != null:
 			assets.on_app_paused()
-		_trim_managed_memory(false)
+		_trim_managed_memory(aggressive_bg)
 		# Stop GPU submissions and tree ticks on mobile background to avoid iOS GPU/watchdog termination.
 		if OS.has_feature("ios") or OS.has_feature("android"):
 			if not _is_headless():
@@ -1538,6 +1616,7 @@ func _notification(what: int) -> void:
 			audio.trim_for_memory_pressure()
 		if stage != null:
 			stage.clear_sysgraphic_cache()
+			stage.trim_hidden_textures_for_background()
 		if assets != null:
 			assets.on_low_memory()
 		_trim_managed_memory(true)
@@ -1546,8 +1625,12 @@ func _notification(what: int) -> void:
 		_restore_render_and_tree()
 		_app_paused = false
 		_window_focused = true
+		_idle_throttle_sec = 0.0
+		_idle_throttle_active = false
 		_clear_held_input()
 		_arm_modal_release_guard()
+		if stage != null:
+			stage.restore_trimmed_textures()
 		if audio != null:
 			audio.resume_from_background()
 		_apply_safe_area()
@@ -1563,6 +1646,8 @@ func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_SIZE_CHANGED:
 		if not _is_headless() and DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_MINIMIZED:
 			_window_focused = false
+			_idle_throttle_sec = 0.0
+			_idle_throttle_active = false
 			OS.low_processor_usage_mode = false
 			Engine.max_fps = 5
 		return
@@ -1570,6 +1655,10 @@ func _notification(what: int) -> void:
 		_restore_render_and_tree()
 		_app_paused = false
 		_window_focused = true
+		_idle_throttle_sec = 0.0
+		_idle_throttle_active = false
+		if stage != null:
+			stage.restore_trimmed_textures()
 		if audio != null:
 			audio.resume_from_background()
 		if router != null:
@@ -1585,6 +1674,8 @@ func _notification(what: int) -> void:
 	if what != NOTIFICATION_APPLICATION_FOCUS_OUT and what != NOTIFICATION_WM_WINDOW_FOCUS_OUT:
 		return
 	_window_focused = false
+	_idle_throttle_sec = 0.0
+	_idle_throttle_active = false
 	_clear_held_input()
 	if not _is_headless() and is_desktop_platform():
 		OS.low_processor_usage_mode = false
@@ -1633,6 +1724,7 @@ func _on_end_game() -> void:
 
 ## Opcode 151 changes the screen tint (0x00BBGGRR COLORREF).
 func _on_color_change(color: int, frames: int) -> void:
+	_wake_from_idle_throttle()
 	_mark_empirical_tap_dirty()
 	_flush_pending_pictures()
 	stage.set_screen_tint(color, frames)
@@ -1667,6 +1759,9 @@ func _on_session_hud(x: int, y: int, text: String) -> void:
 
 
 func _on_session_map(map_id: int, leader_x: int, leader_y: int) -> void:
+	_wake_from_idle_throttle()
+	if overlays != null:
+		overlays.hide_bg_resume_banner()
 	_clear_transition_overlays()
 	_active_speaker = ""
 	_active_msg_pos_mode = _WolfConst.MSG_POS_BOTTOM
@@ -1715,6 +1810,9 @@ func _reset_presentation_transient_state() -> void:
 
 ## A successful load invalidates every transient overlay and screen state from the pre-load frame.
 func _on_load_completed() -> void:
+	_wake_from_idle_throttle()
+	if overlays != null:
+		overlays.hide_bg_resume_banner()
 	_reset_presentation_transient_state()
 	_arm_modal_release_guard()
 
@@ -1770,6 +1868,10 @@ func _mark_input_handled() -> void:
 func _input(event: InputEvent) -> void:
 	if not _is_headless() and OS.low_processor_usage_mode:
 		OS.low_processor_usage_mode = false
+	if event is InputEventKey or event is InputEventMouseButton or event is InputEventMouseMotion \
+			or event is InputEventScreenTouch or event is InputEventScreenDrag \
+			or event is InputEventJoypadButton or event is InputEventJoypadMotion:
+		_wake_from_idle_throttle()
 	if _is_boot_splash_blocking() and _is_blocked_splash_input(event):
 		_mark_input_handled()
 
@@ -1871,6 +1973,7 @@ func _unhandled_input(event: InputEvent) -> void:
 # ---- overlay forwarders & display settings -------------------------------
 
 func _show_toast(text: String) -> void:
+	_wake_from_idle_throttle()
 	if overlays != null:
 		overlays.show_toast(text)
 
@@ -2092,6 +2195,11 @@ func _reset_session_for_rebuild(clear_title_menu: bool = true) -> void:
 
 ## Rebuild and restart the title event without touching save slots.
 func restart_title() -> bool:
+	_wake_from_idle_throttle()
+	if session != null:
+		session.ClearBgResume()
+	if overlays != null:
+		overlays.hide_bg_resume_banner()
 	_reset_session_for_rebuild(true)
 	if not session.Rebuild():
 		phase = "failed"
@@ -2411,10 +2519,14 @@ func target_fps() -> int:
 
 
 func _apply_performance_tier() -> void:
+	_idle_throttle_sec = 0.0
+	_idle_throttle_active = false
 	_prefs.apply_performance_tier()
 
 
 func cycle_performance_tier() -> int:
+	_idle_throttle_sec = 0.0
+	_idle_throttle_active = false
 	_prefs.perf_tier = (_prefs.perf_tier + 1) % PERF_FPS_LEVELS.size()
 	_prefs.apply_performance_tier()
 	_save_display_settings()
@@ -2476,7 +2588,63 @@ func _sync_mobile_and_overlay_state(delta: float) -> void:
 		elif phase == "title" and choice != null and choice.is_open:
 			drawer_tab_ctx = "title"
 		overlays.update_drawer_state(phase == "title", can_open_quick_ui(), _prefs.perf_label(), scaling_mode_name(), drawer_tab_ctx)
+		overlays.sync_bg_resume_banner_visibility(phase == "title" and not save_ui and not faulted)
 	_prefs.poll_safe_area_and_title_fps(delta, self, overlays)
+
+
+func _can_save_bg_resume() -> bool:
+	if session == null or not session.Valid or faulted:
+		return false
+	if phase in ["boot", "setup", "bootstrap", "title", "newgame", "failed", "faulted"]:
+		return false
+	if not _active_import_batch_id.is_empty():
+		return false
+	if overlays != null and (overlays.save_transfer_open() or overlays.is_ios_picker_active()):
+		return false
+	return true
+
+
+func _refresh_bg_resume_banner_on_title() -> void:
+	if overlays == null or session == null or faulted:
+		return
+	if phase == "title" and not session.ScriptedInput and bool(session.HasNewerBgResume()):
+		overlays.show_bg_resume_banner()
+	else:
+		overlays.hide_bg_resume_banner()
+
+
+func _on_bg_resume_continue_requested() -> void:
+	_wake_from_idle_throttle()
+	if session == null or faulted:
+		return
+	var loaded: bool = bool(session.LoadBgResume())
+	frames = session.Frames
+	phase = session.Phase
+	_clear_empirical_tap()
+	_arm_modal_release_guard()
+	if vm != null and vm.Faulted:
+		status("bg_resume load faulted")
+		_show_toast("恢复后台进度失败")
+		report_fault(vm.FaultReason)
+	elif loaded:
+		if overlays != null:
+			overlays.hide_bg_resume_banner()
+			overlays.close_non_fault_modals()
+			overlays.clear_backlog()
+		status("loaded bg_resume")
+		_show_toast("已恢复上次后台进度")
+	else:
+		status("bg_resume load failed")
+		_show_toast("无法恢复后台进度")
+
+
+func _on_bg_resume_dismiss_requested() -> void:
+	_wake_from_idle_throttle()
+	if session != null:
+		session.ClearBgResume()
+	if overlays != null:
+		overlays.hide_bg_resume_banner()
+	status("bg_resume dismissed")
 
 
 func _on_touch_sidebar_swipe(open: bool) -> void:

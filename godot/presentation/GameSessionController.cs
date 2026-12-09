@@ -278,6 +278,11 @@ public partial class GameSessionController : Node
     public bool LoadGameFromSlot(int slot) => TrySessionBool(s => s.LoadGameFromSlot(slot));
     public bool SaveQuick() => TrySessionBool(s => s.SaveGameTo(QuickSavePath()));
     public bool LoadQuick() => TrySessionBool(s => s.LoadGameFrom(QuickSavePath()));
+    public bool HasBgResume() => _session?.HasBgResume() ?? (SaveCodec.Read(BgResumePath()) != null);
+    public bool HasNewerBgResume() => _session?.HasNewerBgResume() ?? false;
+    public bool SaveBgResume() => TrySessionBool(s => s.SaveBgResume());
+    public bool LoadBgResume() => TrySessionBool(s => s.LoadBgResume());
+    public void ClearBgResume() => TrySessionAction(s => s.ClearBgResume());
     /// <summary>Same load entry point, kept distinct for callers that want the status line.</summary>
     public bool LoadGameWithStatus() => TrySessionBool(s => s.LoadGame());
     /// <summary>True when the last successful load came from the .bak rotation.</summary>
@@ -539,6 +544,13 @@ public partial class GameSessionController : Node
     {
         string basePath = _session?.SavePath ?? (_savePath.Length > 0 ? _savePath : DefaultSavePath(_vm?.ModVfs?.ScriptProfileHash));
         return Path.Combine(Path.GetDirectoryName(basePath) ?? ".", "quicksave.json");
+    }
+
+    public string BgResumePath()
+    {
+        if (_session != null) return _session.BgResumePath();
+        string basePath = _savePath.Length > 0 ? _savePath : DefaultSavePath(_vm?.ModVfs?.ScriptProfileHash);
+        return Path.Combine(Path.GetDirectoryName(basePath) ?? ".", GameSession.BgResumeFileName);
     }
 
     /// <summary>View bridge: every core callback becomes one named call on the GDScript root.</summary>

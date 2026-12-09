@@ -70,9 +70,12 @@ var _hit_match_this_frame := false
 var _last_frame_hit_match := false
 var _save_arrow_hover_slot := 0
 var _defer_band_sort := false
+var _dirty_band_sort := false
 var _defer_render := false
+var _defer_render_depth := 0
 var _restoring_snapshot := false
 var _dirty_render_slots: Dictionary = {}
+var _trimmed_texture_slots: Dictionary = {}  # number -> resolved_file
 var _shapes := _PictureShapes.new()
 var _effects := _PictureEffects.new()
 
@@ -201,15 +204,27 @@ func _apply_screen_tint() -> void:
 		_screen_tint_overlay.visible = next_visible
 
 
+func is_deferring_render() -> bool:
+	return _defer_render
+
+
 func set_defer_render(defer: bool) -> void:
-	if _defer_render == defer:
+	if defer:
+		_defer_render_depth += 1
+		_defer_render = true
 		return
-	_defer_render = defer
-	if not _defer_render:
+	_defer_render_depth = maxi(0, _defer_render_depth - 1)
+	if _defer_render_depth == 0:
+		_defer_render = false
 		flush_renders()
 
 
 func flush_renders() -> void:
+	if _dirty_band_sort and not _defer_band_sort:
+		_dirty_band_sort = false
+		var band := layer(LAYER_SCENE_PICTURE)
+		if band != null and is_instance_valid(band):
+			_sort_band_by_number(band)
 	if _dirty_render_slots.is_empty():
 		return
 	var slots := _dirty_render_slots.keys()
@@ -320,6 +335,8 @@ func draw_picture(number: int, action: int, file: String, text: String, args: Ar
 		var existing: Control = _pictures[number]
 		if existing != null and is_instance_valid(existing):
 			if not text_update or _update_text_picture(existing, text):
+				if _trimmed_texture_slots.has(number):
+					_restore_trimmed_slot(number)
 				_base_sizes[number] = existing.get_meta("base_size", existing.size)
 				_states[number] = prev_state
 				_begin_draw(number, file, text, args, anchor, kind, animate, flags, prev_state)
@@ -339,6 +356,9 @@ func draw_picture(number: int, action: int, file: String, text: String, args: Ar
 		return null
 	if _defer_band_sort:
 		band.add_child(node)
+	elif _defer_render:
+		band.add_child(node)
+		_dirty_band_sort = true
 	else:
 		_insert_picture_sorted(band, node, number)
 	_pictures[number] = node
@@ -459,6 +479,7 @@ func _free_picture(number: int) -> void:
 	_animating_slots.erase(number)
 	_visible_system_ui_slots.erase(number)
 	_dirty_render_slots.erase(number)
+	_trimmed_texture_slots.erase(number)
 	if _pictures.has(number):
 		var node: Control = _pictures[number]
 		_pictures.erase(number)
@@ -952,6 +973,7 @@ func _build_picture(number: int, file: String, text: String, args: Array, anchor
 			holder.set_meta("pattern_atlas", atlas)
 		holder.set_meta("split_columns", columns)
 		holder.set_meta("split_rows", rows)
+		holder.set_meta("resolved_file", resolved_file)
 		var rect := TextureRect.new()
 		rect.texture = shown
 		rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
@@ -960,6 +982,7 @@ func _build_picture(number: int, file: String, text: String, args: Array, anchor
 		rect.use_parent_material = true
 		holder.add_child(rect)
 		rect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		holder.set_meta("texture_rect", rect)
 	elif not text.is_empty():
 		var layout := _measure_text(text)
 		size = layout["size"]
@@ -1001,7 +1024,8 @@ func _build_picture(number: int, file: String, text: String, args: Array, anchor
 			push_warning("missing picture asset: %s (slot %d) left blank" % [file, number])
 
 	holder.set_meta("base_size", size)
-	_apply_picture_geometry(holder, number, file, args, anchor, size, flags)
+	if not _defer_render:
+		_apply_picture_geometry(holder, number, file, args, anchor, size, flags)
 	return holder
 
 
@@ -1525,6 +1549,8 @@ func _render_picture_now(number: int) -> void:
 	if scale_x_pct == 0 or scale_y_pct == 0:
 		node.visible = false
 		return
+	if int(pose.get("opacity", 255)) > 0 and _trimmed_texture_slots.has(number):
+		_restore_trimmed_slot(number)
 	node.visible = true
 	var base: Vector2 = _base_sizes.get(number, state.get("base_size", Vector2.ZERO))
 	var scale_x := absf(float(scale_x_pct)) / 100.0
@@ -1611,15 +1637,18 @@ func _apply_pattern_cell(node: Control, state: Dictionary) -> void:
 	var atlas: Variant = node.get_meta("pattern_atlas", null) if node.has_meta("pattern_atlas") else null
 	if atlas == null or not (atlas is AtlasTexture):
 		return
+	var atlas_tex := atlas as AtlasTexture
+	if atlas_tex.atlas == null:
+		return
 	var columns := maxi(1, int(node.get_meta("split_columns", 1)))
 	var rows := maxi(1, int(node.get_meta("split_rows", 1)))
 	var pattern: Variant = state.get("pattern", null)
 	var cell := int(state.get("pattern_index", 1))
 	if pattern != null:
 		cell = int(pattern.get("cell", cell))
-	var region := _cell_region((atlas as AtlasTexture).atlas.get_size(), columns, rows, cell)
-	if (atlas as AtlasTexture).region != region:
-		(atlas as AtlasTexture).region = region
+	var region := _cell_region(atlas_tex.atlas.get_size(), columns, rows, cell)
+	if atlas_tex.region != region:
+		atlas_tex.region = region
 
 
 ## Opcode 290. Args: [head, duration, lo, hi, v1, v2, v3]; inclusive range.
@@ -1653,6 +1682,7 @@ func picture_count() -> int:
 
 ## Format active slots for diagnostics (F10 dump + tests) and optionally save user://picture_dump.txt.
 func dump_pictures(write_file: bool = true) -> String:
+	flush_renders()
 	var numbers: Array = _cmds.keys()
 	numbers.sort()
 	var lines := PackedStringArray(["number | file | kind | anchor | blend | tone | corr | opacity | rect | resolved | tex_size | hd_scale | split | base_size | scale"])
@@ -1734,6 +1764,95 @@ func clear_sysgraphic_cache() -> void:
 		_shapes.clear_cache()
 
 
+func _is_slot_hidden_for_trim(number: int, node: Control) -> bool:
+	var state: Dictionary = _states.get(number, {})
+	if state.is_empty():
+		return not node.visible
+	if bool(state.get("hidden", false)):
+		return true
+	var pose: Dictionary = state.get("current", {}) if state.get("current", null) is Dictionary else {}
+	if int(pose.get("opacity", 255)) <= 0:
+		return true
+	if int(pose.get("scale", 100)) == 0 or int(pose.get("scale_y", 100)) == 0:
+		return true
+	return not node.visible
+
+
+## Drop texture references on currently invisible raster slots while preserving _cmds/_states
+## so AssetDB background eviction can actually reclaim decoded GPU/RAM textures.
+func trim_hidden_textures_for_background() -> int:
+	var trimmed := 0
+	for raw_num in _pictures.keys():
+		var number := int(raw_num)
+		if _trimmed_texture_slots.has(number):
+			continue
+		var node: Control = _pictures[number]
+		if node == null or not is_instance_valid(node):
+			continue
+		if not node.has_meta("texture_rect") or not node.has_meta("resolved_file"):
+			continue
+		if not _is_slot_hidden_for_trim(number, node):
+			continue
+		var resolved_file := str(node.get_meta("resolved_file", ""))
+		var rect_var: Variant = node.get_meta("texture_rect", null)
+		if resolved_file.is_empty() or not (rect_var is TextureRect) or not is_instance_valid(rect_var):
+			continue
+		var rect := rect_var as TextureRect
+		rect.texture = null
+		if node.has_meta("pattern_atlas"):
+			var atlas_var: Variant = node.get_meta("pattern_atlas", null)
+			if atlas_var is AtlasTexture:
+				(atlas_var as AtlasTexture).atlas = null
+		_trimmed_texture_slots[number] = resolved_file
+		trimmed += 1
+	return trimmed
+
+
+func _restore_trimmed_slot(number: int) -> bool:
+	if not _trimmed_texture_slots.has(number):
+		return false
+	var resolved_file := str(_trimmed_texture_slots[number])
+	_trimmed_texture_slots.erase(number)
+	if assets == null or resolved_file.is_empty():
+		return false
+	var node: Control = _pictures.get(number, null)
+	if node == null or not is_instance_valid(node):
+		return false
+	var rect_var: Variant = node.get_meta("texture_rect", null) if node.has_meta("texture_rect") else null
+	if not (rect_var is TextureRect) or not is_instance_valid(rect_var):
+		return false
+	var tex := assets.texture(resolved_file)
+	if tex == null:
+		return false
+	var rect := rect_var as TextureRect
+	if node.has_meta("pattern_atlas") and node.get_meta("pattern_atlas") is AtlasTexture:
+		var atlas := node.get_meta("pattern_atlas") as AtlasTexture
+		atlas.atlas = tex
+		rect.texture = atlas
+		var state: Dictionary = _states.get(number, {})
+		if not state.is_empty():
+			_apply_pattern_cell(node, state)
+	else:
+		rect.texture = tex
+	return true
+
+
+## Restore textures previously released by trim_hidden_textures_for_background().
+func restore_trimmed_textures() -> int:
+	if _trimmed_texture_slots.is_empty():
+		return 0
+	var slots := _trimmed_texture_slots.keys()
+	var restored := 0
+	for raw_num in slots:
+		if _restore_trimmed_slot(int(raw_num)):
+			restored += 1
+	return restored
+
+
+func trimmed_texture_count() -> int:
+	return _trimmed_texture_slots.size()
+
+
 func clear_pictures() -> void:
 	for number in _pictures.keys():
 		var node: Control = _pictures[number]
@@ -1749,6 +1868,8 @@ func clear_pictures() -> void:
 	_animating_slots.clear()
 	_visible_system_ui_slots.clear()
 	_dirty_render_slots.clear()
+	_trimmed_texture_slots.clear()
+	_dirty_band_sort = false
 	_delay_queue.clear()
 	_polled_hit_slots.clear()
 	_last_polled_hit_slots.clear()
@@ -1815,6 +1936,7 @@ func restore_pictures(entries: Array) -> void:
 	clear_pictures()
 	_defer_band_sort = true
 	_restoring_snapshot = true
+	set_defer_render(true)
 	for entry in entries:
 		if not entry is Dictionary:
 			continue
@@ -1862,3 +1984,4 @@ func restore_pictures(entries: Array) -> void:
 	var band := layer(LAYER_SCENE_PICTURE)
 	if band != null and is_instance_valid(band) and not entries.is_empty():
 		_sort_band_by_number(band)
+	set_defer_render(false)
