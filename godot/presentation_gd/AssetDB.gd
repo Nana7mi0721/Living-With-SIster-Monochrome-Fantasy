@@ -1,6 +1,8 @@
 class_name AssetDB
 extends RefCounted
 
+signal mod_asset_fallback(mod_name: String, logical_path: String, kind: String)
+
 const AppPaths := preload("res://presentation_gd/AppPaths.gd")
 const MediaPakReader := preload("res://presentation/MediaPakReader.cs")
 const MEDIA_PREFIX := "media://"
@@ -198,6 +200,7 @@ var miss_paths: Array[String] = []
 var _loose_index := AssetIndex.new()
 var mod_vfs: Object = null
 var _logged_large_mod_textures: Dictionary = {}
+var _faulted_mod_assets: Dictionary = {}    # "<kind>:<norm_logical>" -> {kind, mod, path}
 var media_pak_path := ""
 var media_pak = null                        # MediaPakReader, or null when no pack is present
 var _media_index := AssetIndex.new()
@@ -428,7 +431,42 @@ func set_save_dir(path: String) -> void:
 func set_mod_vfs(vfs: Object) -> void:
 	mod_vfs = vfs
 	_logged_large_mod_textures.clear()
+	_faulted_mod_assets.clear()
 	clear()
+
+
+func faulted_mod_assets() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for key in _faulted_mod_assets.keys():
+		var item: Variant = _faulted_mod_assets[key]
+		if item is Dictionary:
+			out.append((item as Dictionary).duplicate())
+	return out
+
+
+func faulted_mod_asset_count() -> int:
+	return _faulted_mod_assets.size()
+
+
+func _trip_mod_asset_circuit_breaker(kind: String, norm_log: String, logical: String, resolved_key: String) -> void:
+	var fault_key := "%s:%s" % [kind, norm_log]
+	if _faulted_mod_assets.has(fault_key):
+		return
+	var mod_name := "Mod"
+	if mod_vfs != null:
+		var src_method := "ResolveTextureSourceName" if kind == "texture" else "ResolveAudioSourceName"
+		if mod_vfs.has_method(src_method):
+			var resolved_mod := str(mod_vfs.call(src_method, logical)).strip_edges()
+			if not resolved_mod.is_empty():
+				mod_name = resolved_mod
+	var safe_path := resolved_key if not resolved_key.is_empty() else norm_log
+	_faulted_mod_assets[fault_key] = {
+		"kind": kind,
+		"mod": mod_name,
+		"path": safe_path,
+	}
+	push_warning("[ModFallback] kind=%s mod=%s path=%s" % [kind, mod_name, safe_path])
+	mod_asset_fallback.emit(mod_name, safe_path, kind)
 
 
 func _mod_has_texture(logical: String) -> bool:
@@ -436,6 +474,8 @@ func _mod_has_texture(logical: String) -> bool:
 		return false
 	var key := _norm_key(logical)
 	if key.is_empty() or key.begins_with("save/"):
+		return false
+	if _faulted_mod_assets.has("texture:" + key):
 		return false
 	if mod_vfs.has_method("ResolveTextureKey"):
 		return not str(mod_vfs.call("ResolveTextureKey", logical)).is_empty()
@@ -537,7 +577,7 @@ static func _find_save_dir_file_ci(base_save_dir: String, lower_file_name: Strin
 
 ## Resolve a WOLF logical path to an absolute file (or media:// path), or "" when absent.
 ## media_kind may be "texture", "audio", or "any".
-func resolve(logical: String, media_kind: String = "any") -> String:
+func resolve(logical: String, media_kind: String = "any", skip_mod: bool = false) -> String:
 	if logical.is_empty():
 		return ""
 	var key := _norm_key(logical)
@@ -570,12 +610,12 @@ func resolve(logical: String, media_kind: String = "any") -> String:
 		if not matched.is_empty():
 			return matched
 
-	if mod_vfs != null and not key.begins_with("save/"):
-		if allow_tex and mod_vfs.has_method("ResolveTextureKey"):
+	if not skip_mod and mod_vfs != null and not key.begins_with("save/"):
+		if allow_tex and not _faulted_mod_assets.has("texture:" + key) and mod_vfs.has_method("ResolveTextureKey"):
 			var mod_tex_key := str(mod_vfs.call("ResolveTextureKey", logical))
 			if not mod_tex_key.is_empty():
 				return MOD_PREFIX + mod_tex_key
-		if allow_audio and mod_vfs.has_method("ResolveAudioKey"):
+		if allow_audio and not _faulted_mod_assets.has("audio:" + key) and mod_vfs.has_method("ResolveAudioKey"):
 			var mod_aud_key := str(mod_vfs.call("ResolveAudioKey", logical))
 			if not mod_aud_key.is_empty():
 				return MOD_PREFIX + mod_aud_key
@@ -665,27 +705,31 @@ func texture(logical: String) -> Texture2D:
 			return pre_tex
 	misses += 1
 	var norm_log := _norm_key(logical)
-	if mod_vfs != null and not norm_log.begins_with("save/") and mod_vfs.has_method("ReadImage"):
-		var mod_image: Image = mod_vfs.call("ReadImage", logical)
-		if mod_image != null:
-			var mod_bytes := _image_byte_size(mod_image)
-			if mod_bytes > MOD_LARGE_TEX_THRESHOLD_BYTES and not _logged_large_mod_textures.has(norm_log):
-				_logged_large_mod_textures[norm_log] = true
-				print("[MOD_LARGE_TEX] %s (%dx%d, %.2f MiB)" % [
-					logical,
-					mod_image.get_width(),
-					mod_image.get_height(),
-					float(mod_bytes) / (1024.0 * 1024.0),
-				])
-			var mod_tex := ImageTexture.create_from_image(mod_image)
-			_store(key, mod_tex, mod_bytes)
-			return mod_tex
+	var tex_fault_key := "texture:" + norm_log
+	if mod_vfs != null and not norm_log.begins_with("save/") and not _faulted_mod_assets.has(tex_fault_key) and mod_vfs.has_method("ReadImage"):
+		var mod_tex_key := str(mod_vfs.call("ResolveTextureKey", logical)) if mod_vfs.has_method("ResolveTextureKey") else ""
+		if not mod_tex_key.is_empty():
+			var mod_image: Image = mod_vfs.call("ReadImage", logical)
+			if mod_image != null:
+				var mod_bytes := _image_byte_size(mod_image)
+				if mod_bytes > MOD_LARGE_TEX_THRESHOLD_BYTES and not _logged_large_mod_textures.has(norm_log):
+					_logged_large_mod_textures[norm_log] = true
+					print("[MOD_LARGE_TEX] %s (%dx%d, %.2f MiB)" % [
+						logical,
+						mod_image.get_width(),
+						mod_image.get_height(),
+						float(mod_bytes) / (1024.0 * 1024.0),
+					])
+				var mod_tex := ImageTexture.create_from_image(mod_image)
+				_store(key, mod_tex, mod_bytes)
+				return mod_tex
+			_trip_mod_asset_circuit_breaker("texture", norm_log, logical, mod_tex_key)
 	var hd_image := _image_from_hd(hd_path(logical))
 	if hd_image != null:
 		var hd_tex := ImageTexture.create_from_image(hd_image)
 		_store(key, hd_tex, _image_byte_size(hd_image))
 		return hd_tex
-	var path := resolve(logical, "texture")
+	var path := resolve(logical, "texture", true)
 	if path.is_empty():
 		_record_miss(logical)
 		return null
@@ -713,22 +757,26 @@ func audio(logical: String) -> AudioStream:
 		_touch(key)
 		return _cache[key]
 	misses += 1
-	if mod_vfs != null and mod_vfs.has_method("ReadAudioStream"):
-		var mod_stream: AudioStream = mod_vfs.call("ReadAudioStream", logical)
-		if mod_stream != null:
-			if "loop" in mod_stream:
-				mod_stream.set("loop", false)
-			if "loop_mode" in mod_stream and mod_stream is AudioStreamWAV:
-				(mod_stream as AudioStreamWAV).loop_mode = AudioStreamWAV.LOOP_DISABLED
-			var mod_aud_key := str(mod_vfs.call("ResolveAudioKey", logical)) if mod_vfs.has_method("ResolveAudioKey") else logical
-			var mod_is_long := _is_long_audio_key(logical) or _is_long_audio_key(mod_aud_key)
-			if mod_is_long:
-				_store_long_audio(key, mod_stream)
-			else:
-				var mod_size := maxi(0, int(mod_vfs.call("GetAudioEntrySize", logical))) if mod_vfs.has_method("GetAudioEntrySize") else 0
-				_store(key, mod_stream, mod_size)
-			return mod_stream
-	var path := resolve(logical, "audio")
+	var norm_aud := _norm_key(logical)
+	var aud_fault_key := "audio:" + norm_aud
+	if mod_vfs != null and not _faulted_mod_assets.has(aud_fault_key) and mod_vfs.has_method("ReadAudioStream"):
+		var mod_aud_key := str(mod_vfs.call("ResolveAudioKey", logical)) if mod_vfs.has_method("ResolveAudioKey") else ""
+		if not mod_aud_key.is_empty():
+			var mod_stream: AudioStream = mod_vfs.call("ReadAudioStream", logical)
+			if mod_stream != null:
+				if "loop" in mod_stream:
+					mod_stream.set("loop", false)
+				if "loop_mode" in mod_stream and mod_stream is AudioStreamWAV:
+					(mod_stream as AudioStreamWAV).loop_mode = AudioStreamWAV.LOOP_DISABLED
+				var mod_is_long := _is_long_audio_key(logical) or _is_long_audio_key(mod_aud_key)
+				if mod_is_long:
+					_store_long_audio(key, mod_stream)
+				else:
+					var mod_size := maxi(0, int(mod_vfs.call("GetAudioEntrySize", logical))) if mod_vfs.has_method("GetAudioEntrySize") else 0
+					_store(key, mod_stream, mod_size)
+				return mod_stream
+			_trip_mod_asset_circuit_breaker("audio", norm_aud, logical, mod_aud_key)
+	var path := resolve(logical, "audio", true)
 	if path.is_empty():
 		_record_miss(logical)
 		return null

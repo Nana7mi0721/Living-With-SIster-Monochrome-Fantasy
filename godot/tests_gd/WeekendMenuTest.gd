@@ -32,6 +32,15 @@ var stage: PictureStage
 var vm: VmController
 
 func _ready() -> void:
+	if get_meta("_unified_runner", false):
+		return
+	var ok: bool = run_suite()
+	get_tree().quit(0 if ok else 1)
+
+
+func run_suite() -> bool:
+	checks = 0
+	failures = 0
 	assets = AssetDB.new()
 	stage = PictureStage.new(assets)
 	add_child(stage)
@@ -103,7 +112,6 @@ func _ready() -> void:
 
 	if failures == 0:
 		print("WEEKEND_MENU_TEST_OK checks=%d hour=%d energy=%d" % [checks, after_hour, after_energy])
-		get_tree().quit(0)
-	else:
-		print("WEEKEND_MENU_TEST_FAIL %d/%d" % [checks - failures, checks])
-		get_tree().quit(1)
+		return true
+	print("WEEKEND_MENU_TEST_FAIL %d/%d" % [checks - failures, checks])
+	return false

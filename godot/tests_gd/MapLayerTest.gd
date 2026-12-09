@@ -4,7 +4,14 @@ var _failures := 0
 var _checks := 0
 
 func _ready() -> void:
-	call_deferred("_run")
+	if get_meta("_unified_runner", false):
+		return
+	call_deferred("_run_standalone")
+
+
+func _run_standalone() -> void:
+	var ok: bool = run_suite()
+	get_tree().quit(0 if ok else 1)
 
 func _check(ok: bool, label: String) -> void:
 	_checks += 1
@@ -16,7 +23,9 @@ func _check(ok: bool, label: String) -> void:
 func _artifact_path() -> String:
 	return ProjectSettings.globalize_path("res://").path_join("..").path_join("game_data").path_join("map_tiles.json")
 
-func _run() -> void:
+func run_suite() -> bool:
+	_failures = 0
+	_checks = 0
 	var path := _artifact_path()
 	_check(FileAccess.file_exists(path), "map_tiles.json exists at %s" % path)
 	var layer := MapLayer.new()
@@ -75,7 +84,6 @@ func _run() -> void:
 	layer.queue_free()
 	if _failures == 0:
 		print("MAP_LAYER_TEST_OK checks=%d" % _checks)
-		get_tree().quit(0)
-	else:
-		print("MAP_LAYER_TEST_FAILED %d/%d" % [_failures, _checks])
-		get_tree().quit(1)
+		return true
+	print("MAP_LAYER_TEST_FAILED %d/%d" % [_failures, _checks])
+	return false

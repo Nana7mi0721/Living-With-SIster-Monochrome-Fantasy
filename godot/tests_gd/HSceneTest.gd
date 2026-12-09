@@ -268,6 +268,15 @@ func _ce326(seed_values: Dictionary, want_spawn: bool) -> void:
 	check(not vm.Faulted, "CE326 no fault")
 
 func _ready() -> void:
+	if get_meta("_unified_runner", false):
+		return
+	var ok: bool = run_suite()
+	get_tree().quit(0 if ok else 1)
+
+
+func run_suite() -> bool:
+	checks = 0
+	failures = 0
 	assets = AssetDB.new()
 
 	var a := {16: 5, 18: 50, 22: 300, 424: 5, 14: 30, 102: 100, 63: 1}
@@ -294,8 +303,7 @@ func _ready() -> void:
 
 	if failures == 0:
 		print("H_SCENE_TEST_OK checks=%d messages=%d" % [checks, _messages.size()])
-		get_tree().quit(0)
-	else:
-		print("H_SCENE_TEST_FAIL %d/%d" % [checks - failures, checks])
-		print("[HSceneTest] messages=%s saw=%s" % [str(_messages), str(_saw)])
-		get_tree().quit(1)
+		return true
+	print("H_SCENE_TEST_FAIL %d/%d" % [checks - failures, checks])
+	print("[HSceneTest] messages=%s saw=%s" % [str(_messages), str(_saw)])
+	return false

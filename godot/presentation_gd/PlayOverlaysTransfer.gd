@@ -1157,6 +1157,11 @@ func poll_ios_file_picker() -> void:
 		else:
 			if _transfer_status != null:
 				_transfer_status.text = "系统“文件”应用导出失败。"
+	elif mode == "export_diagnostics":
+		if status == 0:
+			show_toast("诊断日志已通过系统“文件”导出")
+		elif status != 1:
+			show_toast("诊断日志已复制到剪贴板")
 	else:
 		_cleanup_ios_export_temp()
 		if _is_ios_import_temp_path(path):
@@ -1361,6 +1366,7 @@ func _execute_android_sharesheet_export() -> void:
 	var temp_path := _prepare_android_export_temp_file(_export_format_id, default_name)
 	if temp_path.is_empty():
 		return
+	_android_export_kind = "save"
 	_android_export_in_flight = true
 	if bool(android_importer.call("export_via_sharesheet", temp_path, default_name, "分享存档：%s" % default_name)):
 		if _transfer_status != null:
@@ -1390,6 +1396,7 @@ func _execute_android_local_export() -> void:
 		var temp_path := _prepare_android_export_temp_file(_export_format_id, default_name)
 		if temp_path.is_empty():
 			return
+		_android_export_kind = "save"
 		_android_export_in_flight = true
 		if bool(android_importer.call("export_to_local_storage", temp_path, default_name)):
 			if _transfer_status != null:
@@ -1419,15 +1426,48 @@ func _execute_android_local_export() -> void:
 		Callable(self, "_execute_all_export").call(_export_format_id, dest)
 
 
+## Share a generated local file (e.g., diagnostics report) via Android Share Sheet or iOS Document Picker.
+func share_exported_file(source_path: String, display_name: String, chooser_title: String = "导出诊断日志", export_kind: String = "diagnostics") -> bool:
+	if source_path.is_empty() or not FileAccess.file_exists(source_path):
+		return false
+	if DisplayServer.get_name() == "headless":
+		return false
+	if _is_android_platform():
+		var android_importer := _get_android_importer()
+		if not _android_plugin_can_call(android_importer, "export_via_sharesheet"):
+			return false
+		_connect_android_export_signals(android_importer)
+		_android_export_kind = export_kind
+		_android_export_in_flight = true
+		if bool(android_importer.call("export_via_sharesheet", source_path, display_name, chooser_title)):
+			return true
+		_android_export_in_flight = false
+		_android_export_kind = "save"
+		return false
+	if _is_ios_platform():
+		var picker := _ensure_ios_picker()
+		if picker == null or not picker.has_method("ExportFile"):
+			return false
+		if bool(picker.call("ExportFile", source_path, display_name)):
+			_ios_picker_mode = "export_" + export_kind
+			return true
+	return false
+
+
 func _on_android_save_exported(detail: String) -> void:
 	if not _android_retired_export_dirs.is_empty() and _android_export_in_flight and not _android_export_temp_dir.is_empty():
 		var retired_dir: String = _android_retired_export_dirs.pop_front()
 		if not retired_dir.is_empty():
 			_SaveTransferArchive.remove_dir_recursive(retired_dir)
 		return
+	var kind := _android_export_kind
+	_android_export_kind = "save"
 	_android_export_in_flight = false
 	_cleanup_android_export_temp()
 	_cleanup_retired_android_export_dirs()
+	if kind == "diagnostics":
+		show_toast("诊断日志已调起系统分享")
+		return
 	if not _transfer_open:
 		return
 	_set_transfer_view("main")
@@ -1443,9 +1483,14 @@ func _on_android_save_export_failed(reason: String) -> void:
 		if not retired_dir.is_empty():
 			_SaveTransferArchive.remove_dir_recursive(retired_dir)
 		return
+	var kind := _android_export_kind
+	_android_export_kind = "save"
 	_android_export_in_flight = false
 	_cleanup_android_export_temp()
 	_cleanup_retired_android_export_dirs()
+	if kind == "diagnostics":
+		show_toast("诊断日志已复制到剪贴板")
+		return
 	if not _transfer_open:
 		return
 	if _transfer_status != null:

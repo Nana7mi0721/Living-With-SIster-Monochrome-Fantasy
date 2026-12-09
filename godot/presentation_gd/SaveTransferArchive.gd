@@ -107,7 +107,7 @@ static func is_ignorable_save_archive_entry(entry_name: String) -> bool:
 	if parts[0].to_lower() == "__macosx":
 		return true
 	var file_name := parts[-1].to_lower()
-	if file_name.begins_with("._"):
+	if file_name.begins_with("._") or file_name.ends_with(".bak") or file_name.ends_with(".tmp"):
 		return true
 	return file_name in [
 		"steam_autocloud.vdf",

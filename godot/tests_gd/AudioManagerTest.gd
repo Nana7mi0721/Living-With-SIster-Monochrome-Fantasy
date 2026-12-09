@@ -9,6 +9,15 @@ var failures := 0
 
 
 func _ready() -> void:
+	if get_meta("_unified_runner", false):
+		return
+	var ok: bool = run_suite()
+	get_tree().quit(0 if ok else 1)
+
+
+func run_suite() -> bool:
+	checks = 0
+	failures = 0
 	var assets := AssetDB.new(AssetDB.fallback_root())
 	var mixer := AudioManager.new(assets)
 	add_child(mixer)
@@ -292,10 +301,9 @@ func _ready() -> void:
 	mixer.reset()
 	if failures == 0:
 		print("AUDIO_MANAGER_TEST_OK checks=%d" % checks)
-		get_tree().quit(0)
-	else:
-		printerr("AUDIO_MANAGER_TEST_FAILED checks=%d failures=%d" % [checks, failures])
-		get_tree().quit(1)
+		return true
+	printerr("AUDIO_MANAGER_TEST_FAILED checks=%d failures=%d" % [checks, failures])
+	return false
 
 
 func _expect(ok: bool, label: String) -> void:

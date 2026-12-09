@@ -10,6 +10,13 @@ var _stage: PictureStage
 
 
 func _ready() -> void:
+	if get_meta("_unified_runner", false):
+		return
+	var ok: bool = await run_suite()
+	get_tree().quit(0 if ok else 1)
+
+
+func run_suite() -> bool:
 	print("PICTURE_ROUNDTRIP_TEST_START")
 	var failures: Array[String] = []
 	var assets := AssetDB.new()
@@ -190,9 +197,9 @@ func _ready() -> void:
 		printerr("PICTURE_ROUNDTRIP_FAIL " + failure)
 	if failures.is_empty():
 		print("PICTURE_ROUNDTRIP_TEST_OK")
-	else:
-		print("PICTURE_ROUNDTRIP_TEST_FAILED %d" % failures.size())
-	get_tree().quit(0 if failures.is_empty() else 1)
+		return true
+	print("PICTURE_ROUNDTRIP_TEST_FAILED %d" % failures.size())
+	return false
 
 
 func _commands() -> Array:

@@ -11,6 +11,16 @@ var _failures: Array[String] = []
 
 
 func _ready() -> void:
+	if get_meta("_unified_runner", false):
+		return
+	var ok: bool = run_suite()
+	get_tree().quit(0 if ok else 1)
+
+
+func run_suite() -> bool:
+	_failures.clear()
+	_choice_count = 0
+	_effect_count = 0
 	print("SIGNAL_STRESS_TEST_START")
 	var vm := VmController.new()
 	add_child(vm)
@@ -37,10 +47,10 @@ func _ready() -> void:
 
 	if _failures.is_empty():
 		print("SIGNAL_STRESS_TEST_OK choices=%d effects=%d" % [_choice_count, _effect_count])
-	else:
-		for f in _failures:
-			printerr("SIGNAL_STRESS_TEST_FAILED: " + f)
-	get_tree().quit(0 if _failures.is_empty() else 1)
+		return true
+	for f in _failures:
+		printerr("SIGNAL_STRESS_TEST_FAILED: " + f)
+	return false
 
 
 func _on_choices(options: Array) -> void:

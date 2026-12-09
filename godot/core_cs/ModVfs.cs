@@ -27,6 +27,7 @@ public sealed class ModMountSummary
 public sealed class ModFontMatch
 {
     public string ModId { get; init; } = "";
+    public string ModName { get; init; } = "";
     public string LogicalPath { get; init; } = "";
     public string FileName { get; init; } = "";
     public byte[] Bytes { get; init; } = Array.Empty<byte>();
@@ -159,6 +160,7 @@ public sealed class ModVfs : IDisposable
     private sealed class MountedSource : IDisposable
     {
         public string ModId { get; init; } = "";
+        public string ModName { get; init; } = "";
         public int Rank { get; init; }
         public bool IsZip { get; init; }
         public bool IgnoreScripts { get; init; }
@@ -533,6 +535,26 @@ public sealed class ModVfs : IDisposable
         }
     }
 
+    public string ResolveTextureSourceName(string rawPath)
+    {
+        lock (_gate)
+        {
+            FileRecord? rec = ResolveTextureRecordUnsafe(rawPath);
+            if (rec == null) return "";
+            return string.IsNullOrWhiteSpace(rec.Source.ModName) ? rec.Source.ModId : rec.Source.ModName;
+        }
+    }
+
+    public string ResolveAudioSourceName(string rawPath)
+    {
+        lock (_gate)
+        {
+            FileRecord? rec = ResolveAudioRecordUnsafe(rawPath);
+            if (rec == null) return "";
+            return string.IsNullOrWhiteSpace(rec.Source.ModName) ? rec.Source.ModId : rec.Source.ModName;
+        }
+    }
+
     public long GetEntrySize(string rawPath)
     {
         string key = NormalizeLogicalPath(rawPath, isDirectory: false);
@@ -649,7 +671,10 @@ public sealed class ModVfs : IDisposable
         return TryReadRecordIntoBuffer(rec, rentBuffer, returnBuffer, out buffer, out length);
     }
 
-    public ModFontMatch? FindPrimaryFont(string? preferredFontName = null)
+    public ModFontMatch? FindPrimaryFont(string? preferredFontName = null) =>
+        FindPrimaryFont(preferredFontName, allowEmptyBytes: false);
+
+    public ModFontMatch? FindPrimaryFont(string? preferredFontName, bool allowEmptyBytes)
     {
         FileRecord? fontRec = null;
         lock (_gate)
@@ -663,7 +688,7 @@ public sealed class ModVfs : IDisposable
         if (fontRec == null)
             return null;
         byte[]? bytes = ReadRecordBytes(fontRec);
-        if (bytes == null || bytes.Length == 0)
+        if ((bytes == null || bytes.Length == 0) && !allowEmptyBytes)
             return null;
         string fileName = fontRec.LogicalPath.Contains('/')
             ? fontRec.LogicalPath[(fontRec.LogicalPath.LastIndexOf('/') + 1)..]
@@ -671,9 +696,10 @@ public sealed class ModVfs : IDisposable
         return new ModFontMatch
         {
             ModId = fontRec.Source.ModId,
+            ModName = string.IsNullOrWhiteSpace(fontRec.Source.ModName) ? fontRec.Source.ModId : fontRec.Source.ModName,
             LogicalPath = fontRec.LogicalPath,
             FileName = fileName,
-            Bytes = bytes,
+            Bytes = bytes ?? Array.Empty<byte>(),
         };
     }
 
@@ -896,6 +922,7 @@ public sealed class ModVfs : IDisposable
             var source = new MountedSource
             {
                 ModId = entry.Id,
+                ModName = string.IsNullOrWhiteSpace(entry.Name) ? entry.Id : entry.Name,
                 Rank = rank,
                 IsZip = isZip,
                 IgnoreScripts = entry.IgnoreScripts,

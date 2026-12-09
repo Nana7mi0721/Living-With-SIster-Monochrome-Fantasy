@@ -199,6 +199,7 @@ const IDLE_THROTTLE_DELAY_SEC := 0.5
 const IDLE_THROTTLE_FPS := 15
 var _idle_throttle_sec := 0.0
 var _idle_throttle_active := false
+var _mod_fallback_toast_shown := false
 var _hotkeys: Dictionary:
 	get:
 		return _prefs.hotkeys
@@ -305,6 +306,7 @@ func _start_game(staged: bool = false) -> void:
 		return
 	_init_mod_vfs()
 	assets = AssetDB.new()
+	assets.mod_asset_fallback.connect(_on_mod_asset_fallback)
 	if mod_vfs != null:
 		assets.set_mod_vfs(mod_vfs)
 	if _boot_splash != null:
@@ -452,6 +454,7 @@ func _start_game(staged: bool = false) -> void:
 	phase = session.Phase
 	_refresh_bg_resume_banner_on_title()
 	_clear_mod_safe_boot_marker()
+	_check_faulted_mod_fonts()
 	if _safe_boot_triggered and not _safe_boot_notice_shown:
 		_safe_boot_notice_shown = true
 		if not _is_headless() and overlays != null:
@@ -1815,6 +1818,9 @@ func _on_load_completed() -> void:
 		overlays.hide_bg_resume_banner()
 	_reset_presentation_transient_state()
 	_arm_modal_release_guard()
+	if session != null and bool(session.LoadedFromBackup):
+		status("[SaveBackup] recovered from .bak fallback")
+		_show_toast("主存档已损坏，已自动从上一代备份恢复")
 
 
 func _on_clear_pictures() -> void:
@@ -1906,6 +1912,10 @@ func _unhandled_input(event: InputEvent) -> void:
 			toggle_titlebar_fps()
 		else:
 			cycle_performance_tier()
+		_mark_input_handled()
+		return
+	if key.keycode == KEY_F12 and key.shift_pressed:
+		export_diagnostics(true)
 		_mark_input_handled()
 		return
 	if faulted:
@@ -2340,7 +2350,7 @@ func dump_diagnostic_snapshot(write_file: bool = true) -> String:
 	var mod_profile := str(mod_vfs.get("ScriptProfileHash")) if mod_vfs != null else ""
 	if mod_profile.is_empty():
 		mod_profile = "default"
-	var report := "\n".join([
+	var report := redact_diagnostic_text("\n".join([
 		"[Font] %s" % UiSkin.font_status(),
 		"[Mods] mounted=%d files=%d profile=%s safe_boot=%s" % [mod_mounted, mod_files, mod_profile, str(_safe_boot_triggered)],
 		"[Assets] misses=%d paths=[%s]" % [miss_count, miss_list],
@@ -2356,13 +2366,50 @@ func dump_diagnostic_snapshot(write_file: bool = true) -> String:
 		],
 		"[PictureDump]\n%s" % pic_dump,
 		"[RecentLogs]\n%s" % recent,
-	])
+	]))
 	if write_file:
 		var f := FileAccess.open("user://diagnostic_snapshot.txt", FileAccess.WRITE)
 		if f != null:
 			f.store_string(report + "\n")
 			f.close()
 	return report
+
+
+static func redact_diagnostic_text(raw: String) -> String:
+	if raw.is_empty():
+		return raw
+	var text := raw
+	var patterns: Array[Array] = [
+		["(?i)[A-Za-z]:[\\\\/]Users[\\\\/][^\\\\/\\s\"'<>|]+[\\\\/]?", "<USER_DIR>/"],
+		["(?i)/[A-Za-z]/Users/[^/\\s\"'<>|]+/?", "<USER_DIR>/"],
+		["/(?:Users|home)/[^/\\s\"'<>|]+/?", "<USER_DIR>/"],
+		["/var/mobile/Containers/Data/Application/[0-9A-Fa-f-]+/?", "<USER_DIR>/"],
+		["/data/user/\\d+/[^/\\s\"'<>|]+/?", "<USER_DIR>/"],
+		["/storage/emulated/\\d+/?", "<USER_DIR>/"],
+	]
+	for item in patterns:
+		var rx := RegEx.new()
+		if rx.compile(str(item[0])) == OK:
+			text = rx.sub(text, str(item[1]), true)
+	return text
+
+
+func _on_mod_asset_fallback(mod_name: String, logical_path: String, kind: String) -> void:
+	status("[ModFallback] kind=%s mod=%s path=%s" % [kind, mod_name, logical_path])
+	if not _mod_fallback_toast_shown:
+		_mod_fallback_toast_shown = true
+		_show_toast("部分 Mod 资源损坏，已自动回退原版")
+
+
+func _check_faulted_mod_fonts() -> void:
+	var faulted_fonts := UiSkin.faulted_mod_fonts()
+	if faulted_fonts.is_empty():
+		return
+	for item in faulted_fonts:
+		status("[ModFallback] kind=font mod=%s path=%s" % [str(item.get("mod", "Mod")), str(item.get("path", ""))])
+	if not _mod_fallback_toast_shown:
+		_mod_fallback_toast_shown = true
+		_show_toast("部分 Mod 资源损坏，已自动回退原版")
 
 
 func status_lines() -> Array[String]:
@@ -2414,20 +2461,124 @@ func diagnostics_path() -> String:
 	return overlays.diagnostics_path() if overlays != null else ""
 
 
-func export_diagnostics() -> String:
+func build_diagnostics_report() -> String:
+	var ver := str(ProjectSettings.get_setting("application/config/version", "0.1.1"))
+	var eng_ver := Engine.get_version_info()
+	var godot_ver := "%d.%d.%d" % [int(eng_ver.get("major", 4)), int(eng_ver.get("minor", 0)), int(eng_ver.get("patch", 0))]
+	var win_size := DisplayServer.window_get_size() if not _is_headless() else Vector2i(1024, 576)
+	var safe_rect := DisplayServer.get_display_safe_area() if not _is_headless() else Rect2i()
+	var render_driver := str(ProjectSettings.get_setting("rendering/renderer/rendering_method", "gl_compatibility"))
+	var asset_stats: Dictionary = assets.memory_stats() if assets != null else {}
+	var faulted_assets := assets.faulted_mod_assets() if assets != null else []
+	var faulted_fonts := UiSkin.faulted_mod_fonts()
+	var total_mod_faults := faulted_assets.size() + faulted_fonts.size()
+	var save_audit := str(session.call("GetLastSaveAuditSummary")) if session != null and session.has_method("GetLastSaveAuditSummary") else "none"
+	var from_backup := bool(session.LoadedFromBackup) if session != null else false
+	var lines := PackedStringArray()
+	lines.append("=== LWSMF Diagnostic Report ===")
+	lines.append("version=%s godot=%s" % [ver, godot_ver])
+	lines.append("time=%s" % Time.get_datetime_string_from_system())
+	lines.append("os=%s model=%s res=%dx%d safe=%s" % [
+		OS.get_name(),
+		OS.get_model_name(),
+		win_size.x,
+		win_size.y,
+		str(safe_rect),
+	])
+	lines.append("renderer=%s perf_tier=%s target_fps=%d max_fps=%d" % [
+		render_driver,
+		_prefs.perf_label(),
+		target_fps(),
+		Engine.max_fps,
+	])
+	lines.append("phase=%s frames=%d faulted=%s reason=%s" % [
+		phase,
+		frames,
+		str(faulted),
+		vm.FaultReason if vm != null else "",
+	])
+	lines.append("vm_running=%s wait_msg=%s wait_choice=%s map=%d leader=%d,%d facing=%d" % [
+		str(vm.IsRunning() if vm != null else false),
+		str(vm.IsWaitingForMessage() if vm != null else false),
+		str(vm.IsWaitingForChoice() if vm != null else false),
+		int(session.MapId) if session != null else -1,
+		vm.LeaderX if vm != null else 0,
+		vm.LeaderY if vm != null else 0,
+		vm.LeaderFacing if vm != null else 0,
+	])
+	lines.append("instances=%s" % (session.DescribeInstances() if session != null else "none"))
+	lines.append("save_audit=%s loaded_from_backup=%s" % [save_audit, str(from_backup)])
+	lines.append("assetdb=platform:%s used:%d budget:%d cached:%d long_audio:%d evictions:%d bg_trims:%d prefetch_hits:%d" % [
+		str(asset_stats.get("platform", "desktop")),
+		int(asset_stats.get("used_bytes", 0)),
+		int(asset_stats.get("budget_bytes", 0)),
+		int(asset_stats.get("cached_entries", 0)),
+		int(asset_stats.get("long_audio_entries", 0)),
+		int(asset_stats.get("evictions", 0)),
+		int(asset_stats.get("background_trims", 0)),
+		int(asset_stats.get("prefetch_hits", 0)),
+	])
+	lines.append("font=%s" % UiSkin.font_status())
+	var mod_count := int(mod_vfs.get("MountedModCount")) if mod_vfs != null else 0
+	var mod_profile := str(mod_vfs.get("ScriptProfileHash")) if mod_vfs != null else ""
+	lines.append("mods=mounted:%d profile:%s safe_boot:%s faulted_assets:%d" % [
+		mod_count,
+		mod_profile if not mod_profile.is_empty() else "default",
+		str(_safe_boot_triggered),
+		total_mod_faults,
+	])
+	if mod_vfs != null and mod_vfs.has_method("GetModList"):
+		var raw_mods: Variant = mod_vfs.call("GetModList", AppPaths.mods_dir())
+		if raw_mods is Array:
+			for m in raw_mods:
+				if m is Dictionary and bool(m.get("enabled", false)):
+					lines.append("  mod name=%s order=%d ignore_scripts=%s mounted=%s files=%d" % [
+						str(m.get("name", "")),
+						int(m.get("order", 0)),
+						str(bool(m.get("ignore_scripts", false))),
+						str(bool(m.get("mounted", false))),
+						int(m.get("file_count", 0)),
+					])
+	if not faulted_assets.is_empty() or not faulted_fonts.is_empty():
+		lines.append("mod_fallbacks:")
+		for fa in faulted_assets:
+			lines.append("  [%s] mod=%s path=%s" % [str(fa.get("kind", "")), str(fa.get("mod", "")), str(fa.get("path", ""))])
+		for ff in faulted_fonts:
+			lines.append("  [font] mod=%s path=%s" % [str(ff.get("mod", "")), str(ff.get("path", ""))])
+	lines.append("recent_logs:")
+	var start_idx := maxi(0, _recent_logs.size() - 20)
+	if _recent_logs.is_empty():
+		lines.append("  (none)")
+	else:
+		for i in range(start_idx, _recent_logs.size()):
+			lines.append("  %s" % _recent_logs[i])
+	return redact_diagnostic_text("\n".join(lines))
+
+
+func export_diagnostics(trigger_ui: bool = true) -> String:
 	if overlays == null:
 		return ""
-	var lines := PackedStringArray()
-	lines.append("lwsmf fault diagnostic")
-	lines.append("time=%s" % Time.get_datetime_string_from_system())
-	lines.append("frames=%d" % frames)
-	lines.append("phase=%s" % phase)
-	lines.append("reason=%s" % (vm.FaultReason if vm != null else ""))
-	lines.append("running=%s" % str(vm.IsRunning() if vm != null else false))
-	lines.append("waiting_message=%s" % str(vm.IsWaitingForMessage() if vm != null else false))
-	lines.append("waiting_choice=%s" % str(vm.IsWaitingForChoice() if vm != null else false))
-	lines.append("leader=%d,%d facing=%d" % [vm.LeaderX if vm != null else 0, vm.LeaderY if vm != null else 0, vm.LeaderFacing if vm != null else 0])
-	return overlays.export_diagnostics(lines)
+	var report := build_diagnostics_report()
+	var lines := PackedStringArray(report.split("\n"))
+	var path := overlays.export_diagnostics(lines, 5)
+	if path.is_empty():
+		return ""
+	if trigger_ui and not _is_headless():
+		DisplayServer.clipboard_set(report)
+		var abs_path := ProjectSettings.globalize_path(path)
+		var leaf := path.get_file()
+		if OS.has_feature("android") or is_ios_platform():
+			_show_toast("诊断日志已复制到剪贴板，可直接粘贴反馈")
+			overlays.share_exported_file(abs_path, leaf, "导出诊断日志", "diagnostics")
+		else:
+			var diag_dir_abs := ProjectSettings.globalize_path("user://diagnostics")
+			overlays.show_toast_with_action(
+				"诊断日志已复制到剪贴板，可直接粘贴反馈",
+				"打开诊断目录",
+				func() -> void: OS.shell_open(diag_dir_abs),
+				5000
+			)
+	return path
 
 
 ## Rebuild the session and return to the title screen after a fault without writing saves.
@@ -2632,7 +2783,10 @@ func _on_bg_resume_continue_requested() -> void:
 			overlays.close_non_fault_modals()
 			overlays.clear_backlog()
 		status("loaded bg_resume")
-		_show_toast("已恢复上次后台进度")
+		if bool(session.LoadedFromBackup):
+			_show_toast("主存档已损坏，已自动从上一代备份恢复")
+		else:
+			_show_toast("已恢复上次后台进度")
 	else:
 		status("bg_resume load failed")
 		_show_toast("无法恢复后台进度")
@@ -2690,6 +2844,8 @@ func _on_drawer_action(action: String) -> void:
 			cycle_scaling_mode()
 		"return_title":
 			request_return_to_title()
+		"export_diagnostics":
+			export_diagnostics(true)
 
 
 func can_open_quick_ui() -> bool:
@@ -2941,7 +3097,10 @@ func _trigger_quick_load() -> void:
 			overlays.close_non_fault_modals()
 			overlays.clear_backlog()
 		status("loaded %s (quick)" % session.QuickSavePath())
-		_show_toast("已读档")
+		if bool(session.LoadedFromBackup):
+			_show_toast("主存档已损坏，已自动从上一代备份恢复")
+		else:
+			_show_toast("已读档")
 	else:
 		status("load failed")
 		_show_toast("读档失败")
@@ -3158,7 +3317,10 @@ func _on_save_slot_load_requested(slot: int) -> void:
 		_show_toast("读档失败")
 		report_fault(vm.FaultReason)
 	elif loaded:
-		_show_toast("已读取存档槽 %02d" % slot)
+		if bool(session.LoadedFromBackup):
+			_show_toast("主存档已损坏，已自动从上一代备份恢复")
+		else:
+			_show_toast("已读取存档槽 %02d" % slot)
 	else:
 		_show_toast("读档失败")
 

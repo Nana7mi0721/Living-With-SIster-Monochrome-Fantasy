@@ -1,0 +1,88 @@
+name: Release Draft Preparation
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to prepare (e.g. v0.1.2 or v0.1.2-rc1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-draft-release:
+    name: Audit & Prepare Draft GitHub Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *)
+              echo "Invalid release tag format: $TAG (expected vX.Y.Z[-suffix])" >&2
+              exit 1
+              ;;
+          esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Run Repository Hygiene, Decisions & Privacy Audit Gates
+        run: |
+          python tools/lint_decisions.py
+          python tools/lint_repo_hygiene.py
+          python tools/release_audit.py --repo-scan
+
+      - name: Extract Changelog & Render Draft Release Notes
+        id: notes
+        run: |
+          python tools/extract_release_notes.py \
+            --tag "${{ steps.meta.outputs.tag }}" \
+            --changelog CHANGELOG.md \
+            --output release_notes.md \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Create or Update Draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.notes.outputs.is_prerelease }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" \
+              --draft \
+              --title "LWSMF $TAG" \
+              --notes-file release_notes.md \
+              "${EXTRA_ARGS[@]}"
+          else
+            gh release create "$TAG" \
+              --draft \
+              --title "LWSMF $TAG" \
+              --notes-file release_notes.md \
+              "${EXTRA_ARGS[@]}"
+          fi

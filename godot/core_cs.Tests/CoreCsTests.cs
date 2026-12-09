@@ -180,6 +180,68 @@ public sealed class CoreCsTests
     }
 
     [Fact]
+    public void SaveCodec_BackupRotationAndCorruptMainFallback()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "lwsmf-bak-tests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string path = Path.Combine(dir, "save_01.json");
+            SaveCodec.Write(path, new SaveState { MapId = 1005, LeaderX = 10, LeaderY = 20, PlayFrames = 600 });
+            SaveCodec.Write(path, new SaveState { MapId = 1005, LeaderX = 30, LeaderY = 40, PlayFrames = 1200 });
+
+            Assert.True(File.Exists(path + ".bak"));
+            SaveReadResult mainRead = SaveCodec.ReadWithSource(path);
+            Assert.True(mainRead.Ok);
+            Assert.Equal(SaveSlotSource.Main, mainRead.Source);
+            Assert.Equal(30, mainRead.State!.LeaderX);
+
+            // Corrupt main file: ReadWithSource must automatically fall back to .bak.
+            File.WriteAllText(path, "{truncated-corrupt-json");
+            SaveReadResult fallbackRead = SaveCodec.ReadWithSource(path);
+            Assert.True(fallbackRead.Ok);
+            Assert.Equal(SaveSlotSource.Backup, fallbackRead.Source);
+            Assert.Equal(10, fallbackRead.State!.LeaderX);
+
+            // Writing a new valid save over a corrupt main file must NOT overwrite the valid .bak with garbage.
+            SaveCodec.Write(path, new SaveState { MapId = 1005, LeaderX = 50, LeaderY = 60, PlayFrames = 1800 });
+            SaveState? bakAfter = SaveCodec.FromJson(File.ReadAllText(path + ".bak"));
+            Assert.NotNull(bakAfter);
+            Assert.Equal(10, bakAfter!.LeaderX);
+
+            // Lone .bak (missing main) still recovers via backup fallback.
+            File.Delete(path);
+            SaveReadResult loneBak = SaveCodec.ReadWithSource(path);
+            Assert.True(loneBak.Ok);
+            Assert.Equal(SaveSlotSource.Backup, loneBak.Source);
+            Assert.Equal(10, loneBak.State!.LeaderX);
+
+            // SaveBatchTransaction rollback restores prior targets and leaves no staging artifacts.
+            SaveCodec.Write(path, new SaveState { MapId = 1005, LeaderX = 70, LeaderY = 80, PlayFrames = 2400 });
+            string sysPath = Path.Combine(dir, "System.json");
+            SaveCodec.Write(sysPath, new SaveState { MapId = 0, PlayFrames = 100 });
+            var tx = new SaveBatchTransaction();
+            tx.StageSave(path, new SaveState { MapId = 1005, LeaderX = 99, LeaderY = 99, PlayFrames = 3000 });
+            tx.StageSave(sysPath, new SaveState { MapId = 0, PlayFrames = 200 });
+            Assert.Throws<IOException>(() =>
+                tx.Commit(onBeforeCommit: target =>
+                {
+                    if (string.Equals(Path.GetFileName(target), "System.json", StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("simulated mid-commit power loss");
+                }));
+            Assert.Equal(70, SaveCodec.Read(path)!.LeaderX);
+            Assert.Equal(100L, SaveCodec.Read(sysPath)!.PlayFrames);
+            Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+            Assert.Empty(Directory.GetFiles(dir, "*.stage.*"));
+            Assert.Empty(Directory.GetFiles(dir, "*.txbak.*"));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch (IOException) { }
+        }
+    }
+
+    [Fact]
     public void AuthFailureTracker_LocksPerClientAndGlobally()
     {
         long now = 1_000;

@@ -21,6 +21,13 @@ class MockHdPak extends RefCounted:
 
 
 func _ready() -> void:
+	if get_meta("_unified_runner", false):
+		return
+	var ok: bool = run_suite()
+	get_tree().quit(0 if ok else 1)
+
+
+func run_suite() -> bool:
 	print("HD_PACK_TEST_START")
 	var failures: Array[String] = []
 	_run_offline_tests(failures)
@@ -28,11 +35,10 @@ func _ready() -> void:
 
 	if failures.is_empty():
 		print("HD_PACK_TEST_OK")
-		get_tree().quit(0)
-	else:
-		for failure in failures:
-			print("HD_PACK_TEST_FAILED: %s" % failure)
-		get_tree().quit(1)
+		return true
+	for failure in failures:
+		print("HD_PACK_TEST_FAILED: %s" % failure)
+	return false
 
 
 static func _png_bytes(width: int, height: int, color: Color) -> PackedByteArray:

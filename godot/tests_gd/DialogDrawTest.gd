@@ -12,6 +12,13 @@ const TORTURE := "unclosed [ bracket and a lone \\ backslash, \\cdb[21:3:4], \\s
 
 
 func _ready() -> void:
+	if get_meta("_unified_runner", false):
+		return
+	var ok: bool = await run_suite()
+	get_tree().quit(0 if ok else 1)
+
+
+func run_suite() -> bool:
 	print("DIALOG_DRAW_TEST_START")
 	var failures: Array[String] = []
 	var assets := AssetDB.new()
@@ -680,12 +687,10 @@ func _ready() -> void:
 		print("DIALOG_DRAW_RENDER_SKIPPED headless dummy renderer")
 		if failures.is_empty():
 			print("DIALOG_DRAW_TEST_OK")
-			get_tree().quit(0)
-		else:
-			for failure in failures:
-				print("DIALOG_DRAW_TEST_FAILED: ", failure)
-			get_tree().quit(1)
-		return
+			return true
+		for failure in failures:
+			print("DIALOG_DRAW_TEST_FAILED: ", failure)
+		return false
 	var viewport := SubViewport.new()
 	viewport.size = Vector2i(1024, 576)
 	viewport.transparent_bg = false
@@ -743,11 +748,10 @@ func _ready() -> void:
 
 	if failures.is_empty():
 		print("DIALOG_DRAW_TEST_OK")
-		get_tree().quit(0)
-		return
+		return true
 	for failure in failures:
 		print("DIALOG_DRAW_TEST_FAILED: ", failure)
-	get_tree().quit(1)
+	return false
 
 
 static func _lit_pixels(image: Image, rect: Rect2i) -> int:

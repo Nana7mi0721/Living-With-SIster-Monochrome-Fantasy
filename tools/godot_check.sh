@@ -223,11 +223,34 @@ job_05_trace_diff_cli() {
   echo "[5/38] oracle trace diff (cli) OK ($((SECONDS - t0))s)"
 }
 
+run_unified_gd_suite() {
+  local label="$1"
+  local suite_mode="$2"
+  local log="$3"
+  local t0=$SECONDS
+  if ! LWSMF_GD_SUITE="$suite_mode" "$PYTHON" "$IMO/tools/run_godot_test.py" \
+      --godot "$GODOT" --project "$IMO/godot" \
+      --timeout 180 --quit-after 0 --quiet-pass \
+      --marker "UNIFIED_GD_TEST_RUNNER_OK" --log "$log" \
+      res://tests_gd/UnifiedGdTestRunner.tscn; then
+    printf '[%s] FAILED (%ds)\n' "$label" "$((SECONDS - t0))"
+    return 1
+  fi
+  printf '[%s] UNIFIED_GD_TEST_RUNNER_OK mode=%s (%ds)\n' "$label" "$suite_mode" "$((SECONDS - t0))"
+}
+
 # Serialize tests that share Godot user:// so they cannot race on AppData files.
 job_user_dir_lane() {
-  run_godot_marker "14/38" "res://tests_gd/InputRouterTest.tscn" INPUT_ROUTER_TEST_OK "$IMO/reports/gd_InputRouterTest.log"
-  run_godot_marker "15/38" "res://tests_gd/LayerOrderTest.tscn" LAYER_ORDER_TEST_OK "$IMO/reports/gd_LayerOrderTest.log"
-  run_godot_marker "16/38" "res://tests_gd/AssetDBTest.tscn" ASSETDB_TEST_OK "$IMO/reports/gd_AssetDBTest.log"
+  if [ "${LWsmf_SERIAL:-0}" = "1" ]; then
+    run_godot_marker "14/38" "res://tests_gd/InputRouterTest.tscn" INPUT_ROUTER_TEST_OK "$IMO/reports/gd_InputRouterTest.log"
+    run_godot_marker "15/38" "res://tests_gd/LayerOrderTest.tscn" LAYER_ORDER_TEST_OK "$IMO/reports/gd_LayerOrderTest.log"
+    run_godot_marker "16/38" "res://tests_gd/AssetDBTest.tscn" ASSETDB_TEST_OK "$IMO/reports/gd_AssetDBTest.log"
+    run_godot_marker "28/38" "res://tests_gd/PictureStateTest.tscn" PICTURE_STATE_TEST_OK "$IMO/reports/picture_state_test.log"
+  elif [ "${LWsmf_RENDER:-0}" = "1" ]; then
+    run_unified_gd_suite "user:// unified (5 suites)" "user_no_render" "$IMO/reports/gd_unified_user.log"
+  else
+    run_unified_gd_suite "user:// unified (7 suites)" "user" "$IMO/reports/gd_unified_user.log"
+  fi
   if [ "${LWsmf_RENDER:-0}" = "1" ]; then
     local shot
     LWsmf_RENDER=1 "$PYTHON" "$IMO/tools/run_godot_test.py" \
@@ -255,15 +278,17 @@ job_user_dir_lane() {
     if [ -n "$shot_before" ] && [ -f "$shot_before" ]; then cp "$shot_before" "$IMO/reports/picture_roundtrip.png"; fi
     if [ -n "$shot_after" ] && [ -f "$shot_after" ]; then cp "$shot_after" "$IMO/reports/picture_roundtrip_replay.png"; fi
     echo "[18/38] PICTURE_ROUNDTRIP_TEST_OK (windowed)"
-  else
+  elif [ "${LWsmf_SERIAL:-0}" = "1" ]; then
     run_godot_marker "17/38" "res://tests_gd/DialogDrawTest.tscn" DIALOG_DRAW_TEST_OK "$IMO/reports/gd_DialogDrawTest.log"
     run_godot_marker "18/38" "res://tests_gd/PictureRoundtripTest.tscn" PICTURE_ROUNDTRIP_TEST_OK "$IMO/reports/gd_PictureRoundtripTest.log"
   fi
   run_godot_marker "20/38" "res://tests_gd/GameRootTest.tscn" GAME_ROOT_TEST_OK "$IMO/reports/gd_GameRootTest.log"
-  # Optional 2x pack contract; reports OK immediately when LWsmf_HD_PAK is unset.
-  run_godot_marker "HD pack" "res://tests_gd/HDPackTest.tscn" HD_PACK_TEST_OK "$IMO/reports/gd_HDPackTest.log"
-  run_godot_marker "36/38" "res://tests_gd/SetupWizardTest.tscn" SETUP_WIZARD_TEST_OK "$IMO/reports/gd_SetupWizardTest.log"
-  run_godot_marker "import security" "res://tests_gd/ImportPipelineSecurityTest.tscn" IMPORT_PIPELINE_SECURITY_TEST_OK "$IMO/reports/gd_ImportPipelineSecurityTest.log"
+  if [ "${LWsmf_SERIAL:-0}" = "1" ]; then
+    # Optional 2x pack contract; reports OK immediately when LWsmf_HD_PAK is unset.
+    run_godot_marker "HD pack" "res://tests_gd/HDPackTest.tscn" HD_PACK_TEST_OK "$IMO/reports/gd_HDPackTest.log"
+    run_godot_marker "36/38" "res://tests_gd/SetupWizardTest.tscn" SETUP_WIZARD_TEST_OK "$IMO/reports/gd_SetupWizardTest.log"
+    run_godot_marker "import security" "res://tests_gd/ImportPipelineSecurityTest.tscn" IMPORT_PIPELINE_SECURITY_TEST_OK "$IMO/reports/gd_ImportPipelineSecurityTest.log"
+  fi
 }
 
 run_job_wrapper() {
@@ -330,16 +355,19 @@ add_job "11/38 SaveLoadTest" run_godot_marker "11/38" "res://tests/SaveLoadTest.
 add_job "12/38 MapMessageTest" run_godot_marker "12/38" "res://tests/MapMessageTest.tscn" MAP_MESSAGE_TEST_OK "$IMO/reports/map_message_test.log"
 add_job "19/38 OracleStepTrace" job_19_oracle_step
 add_job "21/38 TerrainTest" run_godot_marker "21/38" "res://tests/TerrainTest.tscn" TERRAIN_TEST_OK "$IMO/reports/terrain_test.log"
-add_job "22/38 MapLayerTest" run_godot_marker "22/38" "res://tests_gd/MapLayerTest.tscn" MAP_LAYER_TEST_OK "$IMO/reports/gd_MapLayerTest.log"
 add_job "23/38 SessionParityTest" run_godot_marker "23/38" "res://tests/SessionParityTest.tscn" SESSION_PARITY_TEST_OK "$IMO/reports/session_parity_test.log"
-add_job "24/38 AudioManagerTest" run_godot_marker "24/38" "res://tests_gd/AudioManagerTest.tscn" AUDIO_MANAGER_TEST_OK "$IMO/reports/audio_manager_test.log"
 add_job "25/38 ClockTest" run_godot_marker "25/38" "res://tests/ClockTest.tscn" CLOCK_TEST_OK "$IMO/reports/clock_test.log"
 add_job "26/38 SleepSoakTest" run_godot_marker "26/38" "res://tests/SleepSoakTest.tscn" SLEEP_SOAK_TEST_OK "$IMO/reports/sleep_soak.log"
-add_job "28/38 PictureStateTest" run_godot_marker "28/38" "res://tests_gd/PictureStateTest.tscn" PICTURE_STATE_TEST_OK "$IMO/reports/picture_state_test.log"
-add_job "29/38 DayMenuTest" run_godot_marker "29/38" "res://tests_gd/DayMenuTest.tscn" DAY_MENU_TEST_OK "$IMO/reports/day_menu_test.log"
-add_job "30/38 WeekendMenuTest" run_godot_marker "30/38" "res://tests_gd/WeekendMenuTest.tscn" WEEKEND_MENU_TEST_OK "$IMO/reports/weekend_menu_test.log"
-add_job "33/38 HSceneTest" run_godot_marker "33/38" "res://tests_gd/HSceneTest.tscn" H_SCENE_TEST_OK "$IMO/reports/h_scene_test.log"
-add_job "34/38 SignalStressTest" run_godot_marker "34/38" "res://tests_gd/SignalStressTest.tscn" SIGNAL_STRESS_TEST_OK "$IMO/reports/signal_stress_test.log"
+if [ "${LWsmf_SERIAL:-0}" = "1" ]; then
+  add_job "22/38 MapLayerTest" run_godot_marker "22/38" "res://tests_gd/MapLayerTest.tscn" MAP_LAYER_TEST_OK "$IMO/reports/gd_MapLayerTest.log"
+  add_job "24/38 AudioManagerTest" run_godot_marker "24/38" "res://tests_gd/AudioManagerTest.tscn" AUDIO_MANAGER_TEST_OK "$IMO/reports/audio_manager_test.log"
+  add_job "29/38 DayMenuTest" run_godot_marker "29/38" "res://tests_gd/DayMenuTest.tscn" DAY_MENU_TEST_OK "$IMO/reports/day_menu_test.log"
+  add_job "30/38 WeekendMenuTest" run_godot_marker "30/38" "res://tests_gd/WeekendMenuTest.tscn" WEEKEND_MENU_TEST_OK "$IMO/reports/weekend_menu_test.log"
+  add_job "33/38 HSceneTest" run_godot_marker "33/38" "res://tests_gd/HSceneTest.tscn" H_SCENE_TEST_OK "$IMO/reports/h_scene_test.log"
+  add_job "34/38 SignalStressTest" run_godot_marker "34/38" "res://tests_gd/SignalStressTest.tscn" SIGNAL_STRESS_TEST_OK "$IMO/reports/signal_stress_test.log"
+else
+  add_job "GD pure unified (8 suites)" run_unified_gd_suite "GD pure unified" "pure" "$IMO/reports/gd_unified_pure.log"
+fi
 
 echo "[parallel pool] running ${#JOB_CMDS[@]} functional jobs with JOBS=$JOBS"
 declare -a ACTIVE_PIDS=()

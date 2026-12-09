@@ -6,6 +6,13 @@ const EXPECTED: Array[int] = [0, 10, 11, 20, 25, 30, 40, 41, 50]
 
 
 func _ready() -> void:
+	if get_meta("_unified_runner", false):
+		return
+	var ok: bool = await run_suite()
+	get_tree().quit(0 if ok else 1)
+
+
+func run_suite() -> bool:
 	print("LAYER_ORDER_TEST_START")
 	var failures: Array[String] = []
 	var stage := PictureStage.new()
@@ -175,11 +182,10 @@ func _ready() -> void:
 
 	if failures.is_empty():
 		print("LAYER_ORDER_TEST_OK")
-		get_tree().quit(0)
-		return
+		return true
 	for failure in failures:
 		print("LAYER_ORDER_TEST_FAILED: ", failure)
-	get_tree().quit(1)
+	return false
 
 
 func _render_tint_probe() -> Array[String]:

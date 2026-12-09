@@ -119,6 +119,13 @@ class MockLanServer:
 
 
 func _ready() -> void:
+	if get_meta("_unified_runner", false):
+		return
+	var ok: bool = await run_suite()
+	get_tree().quit(0 if ok else 1)
+
+
+func run_suite() -> bool:
 	print("IMPORT_PIPELINE_SECURITY_TEST_START")
 	var failures: Array[String] = []
 	var temp_root := ProjectSettings.globalize_path("user://import_pipeline_sec_test_%d" % Time.get_ticks_usec())
@@ -139,7 +146,7 @@ func _ready() -> void:
 	print("IMPORT_PIPELINE_SECURITY_TEST_" + ("OK" if failures.is_empty() else "FAILED"))
 	for msg in failures:
 		print("FAIL: " + msg)
-	get_tree().quit(0 if failures.is_empty() else 1)
+	return failures.is_empty()
 
 
 func _test_import_staging_queue(staging_root: String, failures: Array[String]) -> void:

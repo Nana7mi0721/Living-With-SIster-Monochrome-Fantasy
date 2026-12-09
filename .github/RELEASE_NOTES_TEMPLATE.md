@@ -24,5 +24,5 @@
 | **iOS (arm64)** | `LWSMF-<VERSION>-ios-arm64-full.ipa` | 无签名完整包，需通过 AltStore / SideStore 等自签侧载（iOS 15.0+） |
 
 ### 🔎 反馈与排障
-如遇到画面、触控或 Mod 异常，请按 `F10` 导出诊断快照，并附带设备型号、系统版本与复现步骤提交 Issue。详细操作见 [玩家操作说明（PLAYER_GUIDE.md）](https://github.com/Nana7mi0721/Living-With-SIster-Monochrome-Fantasy/blob/master/PLAYER_GUIDE.md)。
+如遇到画面、触控或 Mod 异常，请按 `Shift+F12`（或在移动端快捷菜单点击「导出诊断日志」）一键复制并导出脱敏诊断报告（按 `F10` 可导出完整画布诊断快照），附带复现步骤提交 Issue。详细操作见 [玩家操作说明（PLAYER_GUIDE.md）](https://github.com/Nana7mi0721/Living-With-SIster-Monochrome-Fantasy/blob/master/PLAYER_GUIDE.md)。
 ```

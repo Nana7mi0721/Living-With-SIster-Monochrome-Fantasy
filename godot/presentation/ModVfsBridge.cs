@@ -397,6 +397,10 @@ public partial class ModVfsBridge : RefCounted
 
     public string ResolveAudioKey(string logical) => _vfs.ResolveAudioKey(logical);
 
+    public string ResolveTextureSourceName(string logical) => _vfs.ResolveTextureSourceName(logical);
+
+    public string ResolveAudioSourceName(string logical) => _vfs.ResolveAudioSourceName(logical);
+
     public long GetAudioEntrySize(string logical) => _vfs.GetAudioEntrySize(logical);
 
     public byte[] ReadBytes(string logical) => _vfs.ReadBytes(logical) ?? Array.Empty<byte>();
@@ -486,12 +490,13 @@ public partial class ModVfsBridge : RefCounted
     public Godot.Collections.Dictionary FindPrimaryFont()
     {
         string preferred = GetGameDatMainFontName();
-        ModFontMatch? match = _vfs.FindPrimaryFont(preferred);
-        if (match == null || match.Bytes.Length == 0)
+        ModFontMatch? match = _vfs.FindPrimaryFont(preferred, allowEmptyBytes: true);
+        if (match == null)
             return new Godot.Collections.Dictionary();
         return new Godot.Collections.Dictionary
         {
             ["mod_id"] = match.ModId,
+            ["mod_name"] = match.ModName,
             ["path"] = match.LogicalPath,
             ["file_name"] = match.FileName,
             ["bytes"] = match.Bytes,

@@ -34,6 +34,13 @@ class _StubTrimMediaPak extends RefCounted:
 
 
 func _ready() -> void:
+	if get_meta("_unified_runner", false):
+		return
+	var ok: bool = run_suite()
+	get_tree().quit(0 if ok else 1)
+
+
+func run_suite() -> bool:
 	print("ASSETDB_TEST_START")
 	var failures: Array[String] = []
 	var dir := DirAccess.open("user://")
@@ -462,13 +469,63 @@ func _ready() -> void:
 	if tight_db.pending_prefetch_count() != 0:
 		failures.append("prefetch_texture_async must skip when used_bytes >= 85% of budget")
 
+	# 15. Mod corrupt image/audio/font circuit-breaker falls back seamlessly to retail assets and fires signal once.
+	var retail_fb_dir := base.path_join("mod_fb_retail")
+	DirAccess.make_dir_recursive_absolute(retail_fb_dir.path_join("Picture"))
+	DirAccess.make_dir_recursive_absolute(retail_fb_dir.path_join("Sound"))
+	var fb_img := Image.create(8, 8, false, Image.FORMAT_RGBA8)
+	fb_img.fill(Color(0.2, 0.8, 0.4, 1.0))
+	fb_img.save_png(retail_fb_dir.path_join("Picture/fb_sprite.png"))
+	_write_silence_wav(retail_fb_dir.path_join("Sound/fb_se.wav"), 128)
+	var bad_mods_dir := base.path_join("mod_fb_mods")
+	var bad_mod_root := bad_mods_dir.path_join("BrokenMod")
+	DirAccess.make_dir_recursive_absolute(bad_mod_root.path_join("Picture"))
+	DirAccess.make_dir_recursive_absolute(bad_mod_root.path_join("Sound"))
+	var mod_bad_png := FileAccess.open(bad_mod_root.path_join("Picture/fb_sprite.png"), FileAccess.WRITE)
+	if mod_bad_png != null:
+		mod_bad_png.store_string("NOT_A_VALID_PNG_PAYLOAD")
+		mod_bad_png.close()
+	var mod_bad_wav := FileAccess.open(bad_mod_root.path_join("Sound/fb_se.wav"), FileAccess.WRITE)
+	if mod_bad_wav != null:
+		mod_bad_wav.store_string("NOT_A_VALID_WAV_PAYLOAD")
+		mod_bad_wav.close()
+	var mod_bad_ttf := FileAccess.open(bad_mod_root.path_join("broken_mod_font.ttf"), FileAccess.WRITE)
+	if mod_bad_ttf != null:
+		mod_bad_ttf.store_string("NOT_A_VALID_TTF_PAYLOAD")
+		mod_bad_ttf.close()
+	var bad_vfs := ModVfsBridge.new()
+	bad_vfs.MountFromModsDir(bad_mods_dir, false)
+	var fb_db := AssetDB.new(retail_fb_dir, AssetDB.MemoryPolicy.new("desktop", 16 * 1024 * 1024, 1.0, false))
+	var fb_events: Array[Dictionary] = []
+	fb_db.mod_asset_fallback.connect(func(mod_name: String, logical_path: String, kind: String) -> void:
+		fb_events.append({"mod": mod_name, "path": logical_path, "kind": kind})
+	)
+	fb_db.set_mod_vfs(bad_vfs)
+	var fb_tex_1 := fb_db.texture("Picture/fb_sprite.png")
+	fb_db.invalidate("Picture/fb_sprite.png")
+	var fb_tex_2 := fb_db.texture("Picture/fb_sprite.png")
+	if fb_tex_1 == null or fb_tex_2 == null:
+		failures.append("corrupt Mod texture must seamlessly fall back to retail texture")
+	var fb_aud_1 := fb_db.audio("Sound/fb_se.wav")
+	fb_db.invalidate("Sound/fb_se.wav")
+	var fb_aud_2 := fb_db.audio("Sound/fb_se.wav")
+	if fb_aud_1 == null or fb_aud_2 == null:
+		failures.append("corrupt Mod audio must seamlessly fall back to retail audio")
+	if fb_events.size() != 2 or fb_db.faulted_mod_asset_count() != 2:
+		failures.append("mod_asset_fallback circuit breaker must fire exactly once per broken asset (events=%d faulted=%d)" % [fb_events.size(), fb_db.faulted_mod_asset_count()])
+	UiSkin.set_mod_vfs(bad_vfs)
+	var fb_font := UiSkin.font()
+	if fb_font == null or UiSkin.faulted_mod_fonts().is_empty():
+		failures.append("corrupt Mod font must fall back to retail/system font and record faulted_mod_fonts")
+	UiSkin.set_mod_vfs(null)
+	bad_vfs.Close()
+
 	if failures.is_empty():
 		print("ASSETDB_TEST_OK")
-		get_tree().quit(0)
-		return
+		return true
 	for failure in failures:
 		print("ASSETDB_TEST_FAILED: ", failure)
-	get_tree().quit(1)
+	return false
 
 
 ## Minimal 16-bit mono PCM WAV so the loader has a real file to open.

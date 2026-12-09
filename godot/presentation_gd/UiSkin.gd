@@ -89,11 +89,27 @@ static var _strict_font_override: int = -1
 static var _font_source: String = "unloaded"
 static var _font_logged := false
 static var _mod_vfs: Object = null
+static var _faulted_mod_fonts: Array[Dictionary] = []
 
 
 static func set_mod_vfs(vfs: Object) -> void:
 	_mod_vfs = vfs
+	_faulted_mod_fonts.clear()
 	reset_font_cache()
+
+
+static func faulted_mod_fonts() -> Array[Dictionary]:
+	return _faulted_mod_fonts.duplicate(true)
+
+
+static func _record_faulted_mod_font(mod_name: String, logical_path: String) -> void:
+	var clean_mod := mod_name.strip_edges() if not mod_name.strip_edges().is_empty() else "Mod"
+	var clean_path := logical_path.strip_edges()
+	for existing in _faulted_mod_fonts:
+		if str(existing.get("mod", "")) == clean_mod and str(existing.get("path", "")) == clean_path:
+			return
+	_faulted_mod_fonts.append({"kind": "font", "mod": clean_mod, "path": clean_path})
+	push_warning("[ModFallback] kind=font mod=%s path=%s" % [clean_mod, clean_path])
 
 
 static func reset_font_cache() -> void:
@@ -385,15 +401,20 @@ static func _load_mod_primary_font(strict: bool, out_source: Array[String]) -> F
 	var info: Dictionary = info_var
 	if info.is_empty():
 		return null
-	var font_bytes: PackedByteArray = info.get("bytes", PackedByteArray())
-	if font_bytes.is_empty():
-		return null
 	var mod_id := str(info.get("mod_id", "mod")).strip_edges()
+	var mod_name := str(info.get("mod_name", mod_id)).strip_edges()
+	var font_path := str(info.get("path", info.get("file_name", "font.ttf"))).strip_edges()
 	var file_name := str(info.get("file_name", "font.ttf")).strip_edges()
 	if mod_id.is_empty():
 		mod_id = "mod"
+	if mod_name.is_empty():
+		mod_name = mod_id
 	if file_name.is_empty():
 		file_name = "font.ttf"
+	var font_bytes: PackedByteArray = info.get("bytes", PackedByteArray())
+	if font_bytes.is_empty():
+		_record_faulted_mod_font(mod_name, font_path)
+		return null
 
 	var cache_dir := ProjectSettings.globalize_path("user://cache/mod_fonts")
 	DirAccess.make_dir_recursive_absolute(cache_dir)
@@ -421,6 +442,9 @@ static func _load_mod_primary_font(strict: bool, out_source: Array[String]) -> F
 		ff.data = font_bytes
 		loaded = ff.get_face_count() > 0
 	if not loaded:
+		if FileAccess.file_exists(cache_path):
+			DirAccess.remove_absolute(cache_path)
+		_record_faulted_mod_font(mod_name, font_path)
 		return null
 
 	_configure_font_file(ff, false, strict)

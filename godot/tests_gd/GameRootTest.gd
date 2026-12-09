@@ -3517,6 +3517,56 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 		failures.append("any input event must immediately wake GameRoot from idle FPS throttle")
 	root.message.close()
 
+	# 20. Redacted diagnostics export (Shift+F12, drawer action, path redaction, 5-file retention) and .bak/.tmp transfer exclusion.
+	var win_sample := "C:" + "\\Users\\" + "player_win\\AppData\\Roaming\\save.json"
+	var msys_sample := "/c/" + "Users/" + "player_msys/file.txt"
+	var mac_sample := "/" + "Users/" + "player_mac/Library/Application Support/x"
+	var lin_sample := "/" + "home/" + "player_lin/.local/share/x"
+	var and_sample := "/data/user/0/com.lwsmf.remake/files/save_01.json"
+	var ios_sample := "/var/mobile/Containers/Data/Application/12345678-ABCD-1234-ABCD-1234567890AB/Documents/save.json"
+	var redacted: String = root.redact_diagnostic_text("\n".join([win_sample, msys_sample, mac_sample, lin_sample, and_sample, ios_sample]))
+	for secret in ["player_win", "player_msys", "player_mac", "player_lin", "com.lwsmf.remake", "12345678-ABCD-1234-ABCD-1234567890AB"]:
+		if redacted.contains(secret):
+			failures.append("redact_diagnostic_text leaked sensitive token: %s" % secret)
+	if not redacted.contains("<USER_DIR>/"):
+		failures.append("redact_diagnostic_text must replace user paths with <USER_DIR>/")
+	var diag_dir_abs := ProjectSettings.globalize_path("user://diagnostics")
+	_remove_test_tree(diag_dir_abs)
+	var shift_f12 := InputEventKey.new()
+	shift_f12.keycode = KEY_F12
+	shift_f12.shift_pressed = true
+	shift_f12.pressed = true
+	root._unhandled_input(shift_f12)
+	if root.title_confirm_open():
+		failures.append("Shift+F12 must export diagnostics without opening return-to-title confirm")
+	var first_diag_path: String = str(root.diagnostics_path())
+	if first_diag_path.is_empty() or not FileAccess.file_exists(first_diag_path):
+		failures.append("Shift+F12 must write a diagnostic log under user://diagnostics/")
+	else:
+		var diag_body := FileAccess.get_file_as_string(first_diag_path)
+		if not diag_body.contains("=== LWSMF Diagnostic Report ===") or not diag_body.contains("assetdb="):
+			failures.append("exported diagnostic log missing expected structured fields")
+	for _diag_i in range(6):
+		root.export_diagnostics(false)
+	var diag_dir := DirAccess.open(diag_dir_abs)
+	var diag_files := 0
+	if diag_dir != null:
+		diag_dir.list_dir_begin()
+		var d_entry := diag_dir.get_next()
+		while d_entry != "":
+			if not diag_dir.current_is_dir() and d_entry.begins_with("diag_") and d_entry.ends_with(".txt"):
+				diag_files += 1
+			d_entry = diag_dir.get_next()
+		diag_dir.list_dir_end()
+	if diag_files > 5 or diag_files < 1:
+		failures.append("user://diagnostics/ retention must cap logs at 5 files (got %d)" % diag_files)
+	root._on_drawer_action("export_diagnostics")
+	if not SaveTransferArchive.is_ignorable_save_archive_entry("save_01.json.bak") or not SaveTransferArchive.is_ignorable_save_archive_entry("save_01.json.tmp"):
+		failures.append("SaveTransferArchive must ignore .bak and .tmp files on archive inspection")
+	if SaveTransferArchive.is_valid_save_archive_entry("save_01.json.bak") or SaveTransferArchive.is_valid_save_archive_entry("save_01.json.tmp"):
+		failures.append("SaveTransferArchive must exclude .bak and .tmp from export allowlist")
+	_remove_test_tree(diag_dir_abs)
+
 	_remove_test_tree(test_abs)
 	remove_child(root)
 	root.queue_free()

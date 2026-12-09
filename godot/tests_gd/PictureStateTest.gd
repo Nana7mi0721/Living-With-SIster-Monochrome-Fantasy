@@ -15,6 +15,15 @@ func check(ok: bool, what: String) -> void:
 
 
 func _ready() -> void:
+	if get_meta("_unified_runner", false):
+		return
+	var ok: bool = await run_suite()
+	get_tree().quit(0 if ok else 1)
+
+
+func run_suite() -> bool:
+	checks = 0
+	failures = 0
 	var assets := AssetDB.new()
 	var stage := PictureStage.new(assets)
 	add_child(stage)
@@ -847,10 +856,9 @@ func _ready() -> void:
 
 	if failures == 0:
 		print("PICTURE_STATE_TEST_OK checks=%d" % checks)
-		get_tree().quit(0)
-	else:
-		print("PICTURE_STATE_TEST_FAIL %d/%d" % [checks - failures, checks])
-		get_tree().quit(1)
+		return true
+	print("PICTURE_STATE_TEST_FAIL %d/%d" % [checks - failures, checks])
+	return false
 
 
 func _check_multiply_alpha_fade() -> void:

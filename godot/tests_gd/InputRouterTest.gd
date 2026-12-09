@@ -12,6 +12,13 @@ var _hovers := 0
 
 
 func _ready() -> void:
+	if get_meta("_unified_runner", false):
+		return
+	var ok: bool = await run_suite()
+	get_tree().quit(0 if ok else 1)
+
+
+func run_suite() -> bool:
 	print("INPUT_ROUTER_TEST_START")
 	var failures: Array[String] = []
 	_router = InputRouter.new()
@@ -1043,7 +1050,7 @@ func _ready() -> void:
 	_router.clear_frame_latches()
 
 	bridge.free()
-	_report(failures, "INPUT_ROUTER_TEST_OK")
+	return _report(failures, "INPUT_ROUTER_TEST_OK")
 
 
 func _tap_once(pos: Vector2) -> void:
@@ -1080,11 +1087,10 @@ static func _mouse(button: MouseButton) -> InputEventMouseButton:
 	return event
 
 
-func _report(failures: Array[String], ok_tag: String) -> void:
+func _report(failures: Array[String], ok_tag: String) -> bool:
 	if failures.is_empty():
 		print(ok_tag)
-		get_tree().quit(0)
-		return
+		return true
 	for failure in failures:
 		print("INPUT_ROUTER_TEST_FAILED: ", failure)
-	get_tree().quit(1)
+	return false

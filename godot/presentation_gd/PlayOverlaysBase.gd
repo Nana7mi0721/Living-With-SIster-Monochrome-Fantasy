@@ -48,6 +48,8 @@ const URI_COPY_CHUNK_BYTES := 1024 * 1024
 const MOBILE_HINTS_PATH := "user://mobile_hints.cfg"
 
 var _toast_label: Label
+var _toast_action_btn: Button
+var _toast_action_cb: Callable = Callable()
 var _toast_until := 0
 var _safe_insets := {"left": 0.0, "top": 0.0, "right": 0.0, "bottom": 0.0}
 
@@ -152,6 +154,7 @@ var _android_export_temp_dir := ""
 var _android_retired_export_dirs: Array[String] = []
 var _android_export_seq: int = 0
 var _android_export_in_flight := false
+var _android_export_kind := "save"
 var _pending_import_path := ""
 var _pending_import_is_temp := false
 var _pending_orig_leaf := ""
@@ -265,13 +268,51 @@ func _build_toast() -> void:
 	_toast_label.visible = false
 	add_child(_toast_label)
 
+	_toast_action_btn = Button.new()
+	_toast_action_btn.name = "ToastActionButton"
+	_toast_action_btn.position = Vector2(432, 106)
+	_toast_action_btn.size = Vector2(160, 32)
+	_toast_action_btn.z_index = 96
+	_toast_action_btn.visible = false
+	_toast_action_btn.add_theme_font_override("font", UiSkin.bold_font())
+	_toast_action_btn.add_theme_font_size_override("font_size", 14)
+	_toast_action_btn.pressed.connect(func() -> void:
+		var cb := _toast_action_cb
+		_toast_action_cb = Callable()
+		if _toast_action_btn != null:
+			_toast_action_btn.visible = false
+		if cb.is_valid():
+			cb.call()
+	)
+	add_child(_toast_action_btn)
+
 
 func show_toast(text: String) -> void:
 	if _toast_label == null:
 		return
 	_toast_label.text = text
 	_toast_label.visible = true
+	_toast_action_cb = Callable()
+	if _toast_action_btn != null:
+		_toast_action_btn.visible = false
 	_toast_until = Time.get_ticks_msec() + 1500
+
+
+func show_toast_with_action(text: String, action_label: String, callback: Callable, duration_ms: int = 5000) -> void:
+	if _toast_label == null:
+		return
+	_toast_label.text = text
+	_toast_label.visible = true
+	_toast_until = Time.get_ticks_msec() + maxi(1500, duration_ms)
+	if _toast_action_btn != null and not action_label.is_empty() and callback.is_valid():
+		_toast_action_btn.text = action_label
+		_toast_action_cb = callback
+		_toast_action_btn.position = Vector2(432.0, _toast_label.position.y + 42.0)
+		_toast_action_btn.visible = true
+	else:
+		_toast_action_cb = Callable()
+		if _toast_action_btn != null:
+			_toast_action_btn.visible = false
 
 
 func tick_toast() -> void:
@@ -279,10 +320,17 @@ func tick_toast() -> void:
 		return
 	if Time.get_ticks_msec() >= _toast_until:
 		_toast_label.visible = false
+		_toast_action_cb = Callable()
+		if _toast_action_btn != null:
+			_toast_action_btn.visible = false
 
 
 func is_toast_active() -> bool:
 	return _toast_label != null and _toast_label.visible
+
+
+func toast_action_button_visible() -> bool:
+	return _toast_action_btn != null and _toast_action_btn.visible
 
 
 # ---- Background Survival Resume Banner (Title Screen) -------------------
@@ -698,6 +746,9 @@ func consumes_touch_point(pos: Vector2) -> bool:
 	var bg_rect := bg_resume_banner_rect()
 	if bg_rect.size.x > 0.0 and bg_rect.size.y > 0.0 and bg_rect.has_point(pos):
 		return true
+	if _toast_action_btn != null and _toast_action_btn.visible:
+		if Rect2(_toast_action_btn.position, _toast_action_btn.size).has_point(pos):
+			return true
 	return false
 
 
@@ -726,6 +777,8 @@ func apply_safe_area(insets: Dictionary) -> void:
 	}
 	if _toast_label != null:
 		_toast_label.position.y = 64.0 + _safe_insets["top"] * 0.5
+		if _toast_action_btn != null:
+			_toast_action_btn.position.y = _toast_label.position.y + 42.0
 	_layout_backlog_overlay()
 	_layout_hud_overlays()
 	_layout_save_page_bar()
@@ -859,17 +912,55 @@ func diagnostics_path() -> String:
 	return _diagnostics_path
 
 
-func export_diagnostics(lines: PackedStringArray) -> String:
-	var path := "user://fault_diagnostics_%d.txt" % int(Time.get_unix_time_from_system())
+func export_diagnostics(lines: PackedStringArray, max_keep: int = 5) -> String:
+	var diag_dir_abs := ProjectSettings.globalize_path("user://diagnostics")
+	DirAccess.make_dir_recursive_absolute(diag_dir_abs)
+	var dt := Time.get_datetime_dict_from_system()
+	var stamp := "%04d%02d%02d_%02d%02d%02d" % [
+		int(dt.get("year", 2026)),
+		int(dt.get("month", 1)),
+		int(dt.get("day", 1)),
+		int(dt.get("hour", 0)),
+		int(dt.get("minute", 0)),
+		int(dt.get("second", 0)),
+	]
+	var leaf := "diag_%s.txt" % stamp
+	var path := "user://diagnostics/%s" % leaf
+	var seq := 1
+	while FileAccess.file_exists(path) and seq < 100:
+		leaf = "diag_%s_%02d.txt" % [stamp, seq]
+		path = "user://diagnostics/%s" % leaf
+		seq += 1
 	var file := FileAccess.open(path, FileAccess.WRITE)
 	if file == null:
-		set_fault_hint("诊断包写入失败")
+		set_fault_hint("诊断日志写入失败")
 		return ""
 	file.store_string("\n".join(lines) + "\n")
 	file.close()
+	_prune_diagnostic_logs(diag_dir_abs, maxi(1, max_keep))
 	_diagnostics_path = path
-	set_fault_hint("诊断包已写入 %s；存档槽在修复前保持锁定。" % path)
+	set_fault_hint("已导出诊断日志：%s；存档槽在修复前保持锁定。" % leaf)
 	return path
+
+
+static func _prune_diagnostic_logs(diag_dir_abs: String, max_keep: int) -> void:
+	var dir := DirAccess.open(diag_dir_abs)
+	if dir == null:
+		return
+	var names: Array[String] = []
+	dir.list_dir_begin()
+	var entry := dir.get_next()
+	while entry != "":
+		if not dir.current_is_dir() and entry.begins_with("diag_") and entry.ends_with(".txt"):
+			names.append(entry)
+		entry = dir.get_next()
+	dir.list_dir_end()
+	if names.size() <= max_keep:
+		return
+	names.sort()
+	var remove_count := names.size() - max_keep
+	for i in range(remove_count):
+		DirAccess.remove_absolute(diag_dir_abs.path_join(names[i]))
 
 
 # ---- F2 Read-Only LWSMF Stats/Milestone Overlay --------------------------
@@ -1448,6 +1539,11 @@ func _build_drawer() -> void:
 	_drawer_title_btn.text = "返回标题"
 	_drawer_title_btn.pressed.connect(func() -> void: _emit_drawer_action("return_title"))
 	col.add_child(_drawer_title_btn)
+
+	var diag_btn := Button.new()
+	diag_btn.text = "导出诊断日志"
+	diag_btn.pressed.connect(func() -> void: _emit_drawer_action("export_diagnostics"))
+	col.add_child(diag_btn)
 
 	var close_btn := Button.new()
 	close_btn.text = "收起菜单"

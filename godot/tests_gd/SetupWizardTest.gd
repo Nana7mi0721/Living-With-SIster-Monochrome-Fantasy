@@ -2,6 +2,13 @@ extends Node
 ## M5 setup wizard unit test: validates Data-root checks without launching Python.
 
 func _ready() -> void:
+	if get_meta("_unified_runner", false):
+		return
+	var ok: bool = await run_suite()
+	get_tree().quit(0 if ok else 1)
+
+
+func run_suite() -> bool:
 	print("SETUP_WIZARD_TEST_START")
 	var failures: Array[String] = []
 	var script = load("res://presentation_gd/SetupWizard.gd")
@@ -72,7 +79,7 @@ func _ready() -> void:
 	print("SETUP_WIZARD_TEST_" + ("OK" if failures.is_empty() else "FAILED"))
 	for f in failures:
 		print("FAIL: " + f)
-	get_tree().quit(0 if failures.is_empty() else 1)
+	return failures.is_empty()
 
 
 func _test_mobile_bootstrap(failures: Array[String]) -> void:
