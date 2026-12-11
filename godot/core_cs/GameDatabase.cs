@@ -43,6 +43,9 @@ public sealed class GameDatabase
         [JsonPropertyName("cdata")] public ContainerDto? Cdata { get; set; }
         [JsonPropertyName("database")] public ContainerDto? Database { get; set; }
         [JsonPropertyName("system")] public ContainerDto? System { get; set; }
+        [JsonPropertyName("game")] public JsonElement? Game { get; set; }
+        [JsonPropertyName("map_tree")] public JsonElement? MapTree { get; set; }
+        [JsonPropertyName("tilesets")] public JsonElement? Tilesets { get; set; }
     }
 
     internal sealed class TypeDto
@@ -101,6 +104,13 @@ public sealed class GameDatabase
 
     public string SourcePath { get; }
 
+    public bool HasCData => _tables.TryGetValue(DbContainer.CData, out var list) && list.Count > 0;
+    public bool HasDataBase => _tables.TryGetValue(DbContainer.Data, out var list) && list.Count > 0;
+    public bool HasSysDatabase => _tables.TryGetValue(DbContainer.Sys, out var list) && list.Count > 0;
+    public bool HasGameMetadata { get; private set; }
+    public bool HasMapTreeMetadata { get; private set; }
+    public bool HasTilesetsMetadata { get; private set; }
+
     /// <summary>Inspect a CDataBase type's field string/numeric flags and base row count for .sav export.</summary>
     public bool TryGetCDataSchema(int dbType, out bool[] fieldIsString, out int baseRowCount)
     {
@@ -154,6 +164,10 @@ public sealed class GameDatabase
         db.AddContainer(DbContainer.CData, root.Cdata);
         db.AddContainer(DbContainer.Data, root.Database);
         db.AddContainer(DbContainer.Sys, root.System);
+        db.HasGameMetadata = root.Game.HasValue && root.Game.Value.ValueKind == JsonValueKind.Object;
+        db.HasMapTreeMetadata = root.MapTree.HasValue && root.MapTree.Value.ValueKind == JsonValueKind.Object;
+        db.HasTilesetsMetadata = root.Tilesets.HasValue && root.Tilesets.Value.ValueKind == JsonValueKind.Array
+            && root.Tilesets.Value.GetArrayLength() > 0;
         if (!string.IsNullOrEmpty(basicDataDir))
         {
             db.LoadProject(DbContainer.CData, ResolveCaseInsensitivePath(basicDataDir, "CDataBase.project"));
@@ -186,6 +200,8 @@ public sealed class GameDatabase
             AddContainer(DbContainer.Data, modData.DataBase);
         if (modData.SysDatabase != null)
             AddContainer(DbContainer.Sys, modData.SysDatabase);
+        if (modData.Tilesets != null && modData.Tilesets.Count > 0)
+            HasTilesetsMetadata = true;
         if (modData.CDataBaseProjectBytes != null)
             LoadProjectBytes(DbContainer.CData, modData.CDataBaseProjectBytes, "mod://basicdata/cdatabase.project");
         if (modData.DataBaseProjectBytes != null)

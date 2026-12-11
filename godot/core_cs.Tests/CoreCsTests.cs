@@ -1342,4 +1342,177 @@ public sealed class CoreCsTests
         // At t=11000 all expire.
         Assert.Empty(reg.GetActivePeers(11000));
     }
+
+    [Fact]
+    public void ModVfs_DetectsMultiDataPatchDirsAndExtractsOverlayZip()
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), $"lwsmf_patch_detect_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            byte[] pngStub = { 0x89, (byte)'P', (byte)'N', (byte)'G', 0x0D, 0x0A, 0x1A, 0x0A };
+
+            // 1. Single Data/ archive (including a subfolder named "Data" inside Data/) must NOT flag nested patch dirs.
+            string singleZip = Path.Combine(tmp, "single.zip");
+            WriteZip(singleZip,
+                ("CoolMod/Data/Picture/hero.png", pngStub),
+                ("CoolMod/Data/SubDir/Data/inner.png", pngStub));
+            ModZipInspectionResult singleInspect = ModVfs.InspectZipArchive(singleZip);
+            Assert.True(singleInspect.Ok);
+            Assert.True(singleInspect.IsModZip);
+            Assert.Empty(singleInspect.NestedPatchDirs);
+
+            // 2. Multi-Data archive with top-level Data/ + optional patch subdirs detects only extra patch dirs.
+            string multiZip = Path.Combine(tmp, "multi_patch.zip");
+            WriteZip(multiZip,
+                ("BigMod v1/Data/Picture/hero.png", Encoding.UTF8.GetBytes("main-hero")),
+                ("BigMod v1/Data/Kitsune/base.png", Encoding.UTF8.GetBytes("base-only")),
+                ("BigMod v1/Kagura Compatibility Patch/Data/Kitsune/patch_marker.png", Encoding.UTF8.GetBytes("kagura-marker")),
+                ("BigMod v1/Kagura Compatibility Patch/Data/Picture/hero.png", Encoding.UTF8.GetBytes("kagura-hero")),
+                ("BigMod v1/Hotfix/Data/Picture/fix.png", Encoding.UTF8.GetBytes("hotfix")));
+            ModZipInspectionResult multiInspect = ModVfs.InspectZipArchive(multiZip);
+            Assert.True(multiInspect.Ok);
+            Assert.True(multiInspect.IsModZip);
+            Assert.Equal(new[] { "Hotfix", "Kagura Compatibility Patch" }, multiInspect.NestedPatchDirs);
+
+            // 3. Sibling variants without root Data/ returns both independent Data/ roots.
+            string siblingZip = Path.Combine(tmp, "sibling.zip");
+            WriteZip(siblingZip,
+                ("VariantA/Data/Picture/a.png", pngStub),
+                ("VariantB/Data/Picture/b.png", pngStub));
+            ModZipInspectionResult siblingInspect = ModVfs.InspectZipArchive(siblingZip);
+            Assert.True(siblingInspect.Ok);
+            Assert.Equal(new[] { "VariantA", "VariantB" }, siblingInspect.NestedPatchDirs);
+
+            // 4. ExtractNestedPatchZip produces a standalone overlay zip and rejects invalid/traversal patch paths.
+            string extractedZip = Path.Combine(tmp, "kagura_overlay.zip");
+            Assert.False(ModVfs.TryExtractNestedPatchZip(multiZip, true, "../escape", extractedZip, out _, out _));
+            Assert.False(ModVfs.TryExtractNestedPatchZip(multiZip, true, "NonExistentPatch", extractedZip, out _, out _));
+            Assert.True(ModVfs.TryExtractNestedPatchZip(multiZip, true, "Kagura Compatibility Patch", extractedZip, out int count, out string err), err);
+            Assert.Equal(2, count);
+            Assert.True(File.Exists(extractedZip));
+
+            ModZipInspectionResult overlayInspect = ModVfs.InspectZipArchive(extractedZip);
+            Assert.True(overlayInspect.Ok);
+            Assert.Empty(overlayInspect.NestedPatchDirs);
+
+            // 5. Mounting extracted overlay above the main archive overrides main files and exposes marker file.
+            var cfg = new ModConfigFileDto
+            {
+                Mods = new List<ModEntryDto>
+                {
+                    new() { Id = "overlay", Name = "Kagura Overlay", SourcePath = "kagura_overlay.zip", Enabled = true, Order = 2 },
+                    new() { Id = "main", Name = "BigMod", SourcePath = "multi_patch.zip", Enabled = true, Order = 1 },
+                },
+            };
+            using var vfs = new ModVfs();
+            vfs.Mount(tmp, cfg);
+            Assert.True(vfs.HasFile("Data/Kitsune/patch_marker.png"));
+            Assert.Equal("kagura-hero", Encoding.UTF8.GetString(vfs.ReadBytes("Data/Picture/hero.png")!));
+            Assert.Equal("base-only", Encoding.UTF8.GetString(vfs.ReadBytes("Data/Kitsune/base.png")!));
+            Assert.Contains(vfs.Summaries, s => s.Id == "main" && s.NestedPatchDirs.Contains("Kagura Compatibility Patch"));
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void VirtualGameDataIndex_MapsLoadedGameDataPathsWithoutFalsePositives()
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), $"lwsmf_vgd_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            // Empty index must always return false.
+            var empty = new VirtualGameDataIndex();
+            Assert.False(empty.Exists("Data/BasicData/Game.dat"));
+            Assert.False(empty.Exists("Data"));
+
+            string programsPath = Path.Combine(tmp, "programs.json");
+            File.WriteAllText(programsPath, """
+            {
+              "common_events": [
+                { "id": 1, "title": "Boot", "slots": [] }
+              ],
+              "maps": [
+                { "id": 2, "file": "Map002.mps", "name": "Room", "width": 10, "height": 10, "tileset_id": 0, "events": [] },
+                { "id": 1008, "file": "TitleMap.mps", "name": "Title", "width": 10, "height": 10, "tileset_id": 0, "events": [] }
+              ]
+            }
+            """);
+
+            string dbPath = Path.Combine(tmp, "database.json");
+            File.WriteAllText(dbPath, """
+            {
+              "cdata": { "types": [ { "data_id_method": 0, "fields": [], "row_count": 0, "rows": [] } ] },
+              "database": { "types": [ { "data_id_method": 0, "fields": [], "row_count": 0, "rows": [] } ] },
+              "system": { "types": [ { "data_id_method": 0, "fields": [], "row_count": 0, "rows": [] } ] },
+              "game": { "title": "Test" },
+              "map_tree": { "nodes": [] },
+              "tilesets": [ { "name": "Base" } ]
+            }
+            """);
+
+            GameDatabase? db = GameDatabase.Load(dbPath);
+            Assert.NotNull(db);
+            Assert.True(db!.HasCData);
+            Assert.True(db.HasDataBase);
+            Assert.True(db.HasSysDatabase);
+            Assert.True(db.HasGameMetadata);
+            Assert.True(db.HasMapTreeMetadata);
+            Assert.True(db.HasTilesetsMetadata);
+
+            var index = new VirtualGameDataIndex();
+            index.RegisterLoadedPrograms(programsPath, hasCommonEvents: true);
+            index.RegisterLoadedDatabase(db);
+
+            // Positive mappings for actually loaded artifacts (case-insensitive, with or without Data/ prefix).
+            Assert.True(index.Exists("Data"));
+            Assert.True(index.Exists("Data/BasicData"));
+            Assert.True(index.Exists("Data/BasicData/Game.dat"));
+            Assert.True(index.Exists("data\\basicdata\\commonevent.dat"));
+            Assert.True(index.Exists("Data/BasicData/DataBase.dat"));
+            Assert.True(index.Exists("BasicData/CDataBase.dat"));
+            Assert.True(index.Exists("Data/BasicData/SysDatabase.dat"));
+            Assert.True(index.Exists("Data/BasicData/MapTree.dat"));
+            Assert.True(index.Exists("Data/BasicData/TileSetData.dat"));
+            Assert.True(index.Exists("Data/MapData"));
+            Assert.True(index.Exists("Data/MapData/Map002.mps"));
+            Assert.True(index.Exists("Data/MapData/titlemap.mps"));
+
+            // Negative assertions: absent maps, unknown BasicData files, DLC/version/patch flags, and traversal.
+            Assert.False(index.Exists("Data/MapData/Map999.mps"));
+            Assert.False(index.Exists("Data/BasicData/NotReal.dat"));
+            Assert.False(index.Exists("Data/DLC_data/dlc_end_02.jpg"));
+            Assert.False(index.Exists("Data/Kagura/Kagura.png"));
+            Assert.False(index.Exists("Data/Kitsune/FFFox 1.7.1.png"));
+            Assert.False(index.Exists("../Data/BasicData/Game.dat"));
+            Assert.False(index.Exists("C:/Data/BasicData/Game.dat"));
+            Assert.False(index.Exists("Data/BasicData/Game.dat\n"));
+
+            // Partial database without game/map_tree/tilesets must NOT claim those files exist.
+            string partialDbPath = Path.Combine(tmp, "partial_db.json");
+            File.WriteAllText(partialDbPath, """
+            {
+              "database": { "types": [ { "data_id_method": 0, "fields": [], "row_count": 0, "rows": [] } ] }
+            }
+            """);
+            GameDatabase? partialDb = GameDatabase.Load(partialDbPath);
+            Assert.NotNull(partialDb);
+            var partialIndex = new VirtualGameDataIndex();
+            partialIndex.RegisterLoadedDatabase(partialDb);
+            Assert.True(partialIndex.Exists("Data/BasicData/DataBase.dat"));
+            Assert.False(partialIndex.Exists("Data/BasicData/Game.dat"));
+            Assert.False(partialIndex.Exists("Data/BasicData/CommonEvent.dat"));
+            Assert.False(partialIndex.Exists("Data/BasicData/TileSetData.dat"));
+            Assert.False(partialIndex.Exists("Data/MapData"));
+        }
+        finally
+        {
+            ProgramLoader.ClearCache();
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
 }

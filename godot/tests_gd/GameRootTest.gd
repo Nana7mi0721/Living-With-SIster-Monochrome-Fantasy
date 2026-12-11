@@ -3633,6 +3633,73 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	root.stage.draw_picture(6200, 2, "", "", [0], 0, 0)
 	root.message.close()
 
+	# 22. Anti-lockout Mod escape hatches (mobile title drawer tab, PC script Mod startup toast,
+	# cold-start Shift SafeBoot, VmController.FileExists game_data mapping, and long-name Mod row layout).
+	var esc_mods_dir := test_abs.path_join("esc_mods")
+	DirAccess.make_dir_recursive_absolute(esc_mods_dir)
+	var esc_zip := esc_mods_dir.path_join("Long_Mod_Name_1_7_1_With_Hotfix_Pack.zip")
+	var zp_esc := ZIPPacker.new()
+	if zp_esc.open(esc_zip) == OK:
+		zp_esc.start_file("LongMod/Data/BasicData/Game.dat")
+		zp_esc.write_file(PackedByteArray([0, 1, 2, 3]))
+		zp_esc.close_file()
+		zp_esc.start_file("LongMod/Data/MapData/Map998.mps")
+		zp_esc.write_file(PackedByteArray([0, 1, 2, 3]))
+		zp_esc.close_file()
+		zp_esc.close()
+
+	# Vanilla (no mounted mods): title screen without open choice hides mobile drawer tab.
+	root.phase = "title"
+	root.choice.close()
+	root.mod_vfs = null
+	if root._compute_drawer_tab_context(false) != "hidden":
+		failures.append("vanilla title without choice must keep drawer_tab_ctx='hidden'")
+
+	# Mounted Mod during title dialog (choice closed): mobile drawer tab must stay 'title'.
+	var esc_bridge = ModVfsBridge.new()
+	if esc_bridge.MountFromModsDir(esc_mods_dir, false) and esc_bridge.MountedModCount == 1:
+		root.mod_vfs = esc_bridge
+		if root._compute_drawer_tab_context(false) != "title":
+			failures.append("mounted Mod on title dialog (choice closed) must keep drawer_tab_ctx='title'")
+		# PC script Mod startup toast surfaces Shift+F8 hint without blocking.
+		root._script_mod_hint_toast_shown = false
+		root._safe_boot_triggered = false
+		root._maybe_show_script_mod_hint_toast()
+		if not root.overlays.is_toast_active() or not root.overlays._toast_label.text.contains("Shift+"):
+			failures.append("script Mod title startup must display Shift+F8 management toast (active=%s text=%s)" % [
+				str(root.overlays.is_toast_active()),
+				root.overlays._toast_label.text if root.overlays._toast_label != null else "",
+			])
+		# Mod Manager card with long underscore name keeps delete button visible inside the list card.
+		root.overlays.open_mod_manager(esc_mods_dir, esc_bridge, false)
+		if not root.overlays.mod_manager_open():
+			failures.append("open_mod_manager must open during title escape check")
+		root.overlays.close_mod_manager()
+		esc_bridge.Close()
+		root.mod_vfs = null
+	else:
+		failures.append("failed to mount escape-hatch test Mod")
+
+	# Cold-start forced SafeBoot (Shift override) skips mounting enabled Mods cleanly.
+	var prev_mods_env := OS.get_environment("LWSMF_MODS_DIR")
+	OS.set_environment("LWSMF_MODS_DIR", esc_mods_dir)
+	root._force_safe_boot_override = 1
+	root._init_mod_vfs()
+	if root.mod_vfs != null or not root._safe_boot_triggered or not root._safe_boot_manual:
+		failures.append("forced SafeBoot (Shift) must skip mounting Mods and latch _safe_boot_triggered/_safe_boot_manual")
+	root._force_safe_boot_override = -1
+	OS.set_environment("LWSMF_MODS_DIR", prev_mods_env)
+
+	# VmController.FileExists resolves loaded game_data/*.json logical vanilla paths without false positives.
+	if not root.vm.FileExists("Data/BasicData/Game.dat") \
+			or not root.vm.FileExists("Data/BasicData/CommonEvent.dat") \
+			or not root.vm.FileExists("Data/BasicData/DataBase.dat") \
+			or not root.vm.FileExists("Data/MapData/TitleMap.mps"):
+		failures.append("VmController.FileExists must return true for loaded game_data vanilla paths")
+	if root.vm.FileExists("Data/MapData/DefinitelyAbsentMap999.mps") \
+			or root.vm.FileExists("Data/Kitsune/DefinitelyAbsentMarker.png"):
+		failures.append("VmController.FileExists must return false for absent map/marker paths")
+
 	_remove_test_tree(test_abs)
 	remove_child(root)
 	root.queue_free()

@@ -31,14 +31,14 @@ func _build_mod_manager() -> void:
 	var title := Label.new()
 	title.text = "Mod 管理（试验性）"
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	title.add_theme_font_override("font", UiSkin.bold_font())
+	title.add_theme_font_override("font", UiSkin.system_ui_bold_font())
 	title.add_theme_font_size_override("font_size", 23)
 	title.add_theme_color_override("font_color", Color(0.96, 0.97, 0.99, 1.0))
 	col.add_child(title)
 
 	_mods_summary_label = Label.new()
 	_mods_summary_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_mods_summary_label.add_theme_font_override("font", UiSkin.font())
+	_mods_summary_label.add_theme_font_override("font", UiSkin.system_ui_font())
 	_mods_summary_label.add_theme_font_size_override("font_size", 14)
 	_mods_summary_label.add_theme_color_override("font_color", Color(0.80, 0.84, 0.90, 1.0))
 	col.add_child(_mods_summary_label)
@@ -96,7 +96,7 @@ func _build_mod_manager() -> void:
 	_mods_status_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_mods_status_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_mods_status_label.custom_minimum_size = Vector2(0, 34)
-	_mods_status_label.add_theme_font_override("font", UiSkin.font())
+	_mods_status_label.add_theme_font_override("font", UiSkin.system_ui_font())
 	_mods_status_label.add_theme_font_size_override("font_size", 14)
 	_mods_status_label.add_theme_color_override("font_color", Color(0.84, 0.86, 0.90, 1.0))
 	col.add_child(_mods_status_label)
@@ -106,17 +106,20 @@ func mod_manager_open() -> bool:
 	return _mods_open
 
 
-func open_mod_manager(mods_dir: String = "", bridge: Object = null, safe_boot_triggered: bool = false) -> void:
+func open_mod_manager(mods_dir: String = "", bridge: Object = null, safe_boot_triggered: bool = false, manual_safe_boot: bool = false) -> void:
 	_build_mod_manager()
 	_mods_dir = mods_dir if not mods_dir.is_empty() else _AppPathsMods.mods_dir()
 	if bridge != null:
 		_mods_bridge = bridge
 	_mods_safe_boot_triggered = safe_boot_triggered
+	_mods_safe_boot_manual = manual_safe_boot
 	_mods_dirty = false
 	_mods_expanded_ids.clear()
 	_refresh_mod_list()
 	if _mods_status_label != null:
-		if _mods_safe_boot_triggered:
+		if _mods_safe_boot_triggered and _mods_safe_boot_manual:
+			_mods_status_label.text = "提示：已通过安全模式启动（本次已跳过全部 Mod）。调整或删除异常 Mod 后点击「重载生效」。"
+		elif _mods_safe_boot_triggered:
 			_mods_status_label.text = "提示：上次启动触发了安全回退（已跳过全部 Mod）。请禁用或删除异常 Mod 后点击「重载生效」。"
 		else:
 			_mods_status_label.text = "列表越靠上优先级越高。纯图音/字体或忽略脚本的 Mod 沿用原版存档；脚本 Mod 自动使用独立存档 Profile。变更后请点击「重载生效」。"
@@ -170,7 +173,7 @@ func _refresh_mod_list() -> void:
 		empty_lbl.text = "尚未发现任何 Mod。桌面端可直接将文件夹或 .zip 放入上方目录，或点击下方「导入 Mod (.zip)」/「局域网扫码导入」。"
 		empty_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		empty_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		empty_lbl.add_theme_font_override("font", UiSkin.font())
+		empty_lbl.add_theme_font_override("font", UiSkin.system_ui_font())
 		empty_lbl.add_theme_font_size_override("font_size", 15)
 		empty_lbl.add_theme_color_override("font_color", Color(0.68, 0.72, 0.78, 1.0))
 		_mods_list_box.add_child(empty_lbl)
@@ -192,6 +195,13 @@ func _refresh_mod_list() -> void:
 		var ignore_scripts := bool(entry.get("ignore_scripts", false))
 		var effective_scripts := bool(entry.get("effective_scripts", false))
 		var likely_lang := bool(entry.get("is_likely_language_pack", false))
+		var nested_patches_raw: Variant = entry.get("nested_patch_dirs", [])
+		var nested_patches: PackedStringArray = PackedStringArray()
+		if nested_patches_raw is Array:
+			for p in nested_patches_raw:
+				var p_str := str(p).strip_edges()
+				if not p_str.is_empty():
+					nested_patches.append(p_str)
 		var err_text := str(entry.get("error", ""))
 
 		var row_panel := PanelContainer.new()
@@ -207,10 +217,6 @@ func _refresh_mod_list() -> void:
 		row_col.add_theme_constant_override("separation", 4)
 		row_panel.add_child(row_col)
 
-		var row := HBoxContainer.new()
-		row.add_theme_constant_override("separation", 6)
-		row_col.add_child(row)
-
 		var state_tag := "[启用]" if is_enabled else "[禁用]"
 		var script_tag := ""
 		if has_scripts:
@@ -225,52 +231,21 @@ func _refresh_mod_list() -> void:
 		var lbl := Label.new()
 		lbl.text = "%d. %s %s (%s)%s%s%s" % [idx + 1, state_tag, mod_name, kind_tag, lang_tag, script_tag, err_tag]
 		lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-		lbl.add_theme_font_override("font", UiSkin.font())
+		lbl.autowrap_mode = TextServer.AUTOWRAP_ARBITRARY
+		lbl.add_theme_font_override("font", UiSkin.system_ui_font())
 		lbl.add_theme_font_size_override("font_size", 14)
 		lbl.add_theme_color_override("font_color", Color(0.94, 0.96, 1.0, 1.0) if is_enabled else Color(0.65, 0.68, 0.74, 1.0))
-		row.add_child(lbl)
-
-		if has_scripts or ignore_scripts:
-			var script_btn := Button.new()
-			script_btn.text = "启用脚本" if ignore_scripts else "忽略脚本"
-			_style_modal_button(script_btn, boxes, Vector2(86, 34), 13)
-			script_btn.pressed.connect(func() -> void: _on_mod_toggle_ignore_scripts(mod_id, not ignore_scripts))
-			row.add_child(script_btn)
-
-		var toggle_btn := Button.new()
-		toggle_btn.text = "禁用" if is_enabled else "启用"
-		_style_modal_button(toggle_btn, boxes, Vector2(64, 34), 14)
-		toggle_btn.pressed.connect(func() -> void: _on_mod_toggle_enabled(mod_id, not is_enabled))
-		row.add_child(toggle_btn)
-
-		var up_btn := Button.new()
-		up_btn.text = "上移"
-		up_btn.disabled = (idx == 0)
-		_style_modal_button(up_btn, boxes, Vector2(60, 34), 14)
-		up_btn.pressed.connect(func() -> void: _on_mod_move(mod_id, -1))
-		row.add_child(up_btn)
-
-		var down_btn := Button.new()
-		down_btn.text = "下移"
-		down_btn.disabled = (idx == items.size() - 1)
-		_style_modal_button(down_btn, boxes, Vector2(60, 34), 14)
-		down_btn.pressed.connect(func() -> void: _on_mod_move(mod_id, 1))
-		row.add_child(down_btn)
-
-		var del_btn := Button.new()
-		del_btn.text = "删除"
-		_style_modal_button(del_btn, boxes, Vector2(60, 34), 14)
-		del_btn.pressed.connect(func() -> void: _on_mod_delete(mod_id, mod_name))
-		row.add_child(del_btn)
+		row_col.add_child(lbl)
 
 		var meta_row := HBoxContainer.new()
-		meta_row.add_theme_constant_override("separation", 8)
+		meta_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		meta_row.add_theme_constant_override("separation", 6)
 		row_col.add_child(meta_row)
 
 		var badge_lbl := Label.new()
 		badge_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		badge_lbl.add_theme_font_override("font", UiSkin.font())
+		badge_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		badge_lbl.add_theme_font_override("font", UiSkin.system_ui_font())
 		badge_lbl.add_theme_font_size_override("font_size", 12)
 		if is_mounted and not _mods_dirty:
 			badge_lbl.text = "生效 %d / 冲突 %d" % [winning_files, overridden_count]
@@ -286,14 +261,76 @@ func _refresh_mod_list() -> void:
 			badge_lbl.add_theme_color_override("font_color", Color(0.56, 0.60, 0.68, 1.0))
 		meta_row.add_child(badge_lbl)
 
+		var is_expanded := is_mounted and bool(_mods_expanded_ids.get(mod_id, false))
 		if is_mounted:
-			var is_expanded := bool(_mods_expanded_ids.get(mod_id, false))
 			var detail_btn := Button.new()
-			detail_btn.text = "收起详情" if is_expanded else "详情"
-			_style_modal_button(detail_btn, boxes, Vector2(76 if is_expanded else 56, 26), 12)
+			detail_btn.text = "收起" if is_expanded else "详情"
+			_style_modal_button(detail_btn, boxes, Vector2(54, 30), 12)
 			detail_btn.pressed.connect(func() -> void: _on_mod_toggle_details(mod_id))
 			meta_row.add_child(detail_btn)
 
+		if has_scripts or ignore_scripts:
+			var script_btn := Button.new()
+			script_btn.text = "启用脚本" if ignore_scripts else "忽略脚本"
+			_style_modal_button(script_btn, boxes, Vector2(82, 30), 13)
+			script_btn.pressed.connect(func() -> void: _on_mod_toggle_ignore_scripts(mod_id, not ignore_scripts))
+			meta_row.add_child(script_btn)
+
+		var toggle_btn := Button.new()
+		toggle_btn.text = "禁用" if is_enabled else "启用"
+		_style_modal_button(toggle_btn, boxes, Vector2(58, 30), 13)
+		toggle_btn.pressed.connect(func() -> void: _on_mod_toggle_enabled(mod_id, not is_enabled))
+		meta_row.add_child(toggle_btn)
+
+		var up_btn := Button.new()
+		up_btn.text = "上移"
+		up_btn.disabled = (idx == 0)
+		_style_modal_button(up_btn, boxes, Vector2(54, 30), 13)
+		up_btn.pressed.connect(func() -> void: _on_mod_move(mod_id, -1))
+		meta_row.add_child(up_btn)
+
+		var down_btn := Button.new()
+		down_btn.text = "下移"
+		down_btn.disabled = (idx == items.size() - 1)
+		_style_modal_button(down_btn, boxes, Vector2(54, 30), 13)
+		down_btn.pressed.connect(func() -> void: _on_mod_move(mod_id, 1))
+		meta_row.add_child(down_btn)
+
+		var del_btn := Button.new()
+		del_btn.text = "删除"
+		_style_modal_button(del_btn, boxes, Vector2(54, 30), 13)
+		del_btn.pressed.connect(func() -> void: _on_mod_delete(mod_id, mod_name))
+		meta_row.add_child(del_btn)
+
+		if not nested_patches.is_empty():
+			var patch_box := VBoxContainer.new()
+			patch_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			patch_box.add_theme_constant_override("separation", 4)
+			row_col.add_child(patch_box)
+
+			var patch_hint := Label.new()
+			patch_hint.text = "检测到可选补丁子目录（%s）：若为 Steam/Kagura 底包或需应用热修，请提取为叠加补丁层并置于主 Mod 之上。" % ", ".join(nested_patches)
+			patch_hint.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			patch_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+			patch_hint.add_theme_font_override("font", UiSkin.system_ui_font())
+			patch_hint.add_theme_font_size_override("font_size", 12)
+			patch_hint.add_theme_color_override("font_color", Color(1.0, 0.86, 0.48, 1.0))
+			patch_box.add_child(patch_hint)
+
+			var patch_btns := HFlowContainer.new()
+			patch_btns.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			patch_btns.add_theme_constant_override("h_separation", 6)
+			patch_btns.add_theme_constant_override("v_separation", 4)
+			patch_box.add_child(patch_btns)
+			for patch_dir in nested_patches:
+				var captured_dir := patch_dir
+				var extract_btn := Button.new()
+				extract_btn.text = "提取补丁层：%s" % captured_dir
+				_style_modal_button(extract_btn, boxes, Vector2(180, 28), 12)
+				extract_btn.pressed.connect(func() -> void: _on_mod_extract_patch(mod_id, mod_name, captured_dir))
+				patch_btns.add_child(extract_btn)
+
+		if is_mounted:
 			if is_expanded and bridge != null and bridge.has_method("GetModDiagnostics"):
 				var diag_var: Variant = bridge.call("GetModDiagnostics", mod_id)
 				var diag: Dictionary = diag_var if diag_var is Dictionary else {}
@@ -304,7 +341,7 @@ func _refresh_mod_list() -> void:
 				if not bool(diag.get("mounted", false)):
 					var unmounted_lbl := Label.new()
 					unmounted_lbl.text = "  当前未挂载（请点击「重载生效」后查看）。"
-					unmounted_lbl.add_theme_font_override("font", UiSkin.font())
+					unmounted_lbl.add_theme_font_override("font", UiSkin.system_ui_font())
 					unmounted_lbl.add_theme_font_size_override("font_size", 12)
 					unmounted_lbl.add_theme_color_override("font_color", Color(0.66, 0.70, 0.78, 1.0))
 					detail_box.add_child(unmounted_lbl)
@@ -333,7 +370,7 @@ func _refresh_mod_list() -> void:
 						stat_lbl.text = "  共 %d 项资源，无冲突（全部生效）。" % total_f
 						stat_lbl.add_theme_color_override("font_color", Color(0.70, 0.88, 0.76, 1.0))
 					stat_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-					stat_lbl.add_theme_font_override("font", UiSkin.font())
+					stat_lbl.add_theme_font_override("font", UiSkin.system_ui_font())
 					stat_lbl.add_theme_font_size_override("font_size", 12)
 					detail_box.add_child(stat_lbl)
 
@@ -346,7 +383,7 @@ func _refresh_mod_list() -> void:
 						var sample_lbl := Label.new()
 						sample_lbl.text = "\n".join(sample_lines)
 						sample_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-						sample_lbl.add_theme_font_override("font", UiSkin.font())
+						sample_lbl.add_theme_font_override("font", UiSkin.system_ui_font())
 						sample_lbl.add_theme_font_size_override("font_size", 12)
 						sample_lbl.add_theme_color_override("font_color", Color(0.84, 0.86, 0.90, 1.0))
 						detail_box.add_child(sample_lbl)
@@ -413,6 +450,54 @@ func _on_mod_delete(mod_id: String, mod_name: String) -> void:
 		show_toast("已删除 Mod")
 	elif _mods_status_label != null:
 		_mods_status_label.text = "删除失败：%s" % str(bridge.get("LastError"))
+
+
+func _on_mod_extract_patch(mod_id: String, mod_name: String, patch_dir: String) -> void:
+	var bridge := _ensure_mods_bridge()
+	if bridge == null or not bridge.has_method("ExtractNestedPatchZip"):
+		return
+	var res_var: Variant = bridge.call("ExtractNestedPatchZip", _effective_mods_dir(), mod_id, patch_dir)
+	var res: Dictionary = res_var if res_var is Dictionary else {}
+	if bool(res.get("ok", false)):
+		var patch_name := str(res.get("name", patch_dir))
+		var entry_count := int(res.get("entry_count", 0))
+		_mods_dirty = true
+		_refresh_mod_list()
+		if _mods_status_label != null:
+			_mods_status_label.text = "已从「%s」提取叠加补丁层「%s」（%d 个文件）并置于主 Mod 之上，点击「重载生效」后生效。" % [
+				mod_name, patch_name, entry_count
+			]
+		show_toast("已提取补丁层：%s" % patch_name, 3500)
+	elif _mods_status_label != null:
+		_mods_status_label.text = "提取补丁层失败：%s" % str(res.get("error", bridge.get("LastError")))
+
+
+static func _format_mod_import_status(
+		mod_name: String,
+		has_scripts: bool,
+		ignore_scripts: bool,
+		nested_patches_raw: Variant,
+		in_transfer_modal: bool
+	) -> String:
+	var patches := PackedStringArray()
+	if nested_patches_raw is Array:
+		for p in nested_patches_raw:
+			var s := str(p).strip_edges()
+			if not s.is_empty():
+				patches.append(s)
+	if not patches.is_empty():
+		var action_hint := "请打开「Mod 管理」点击「提取补丁层」（或将该补丁单独打包导入并置于主 Mod 之上）后再重载生效。" \
+			if in_transfer_modal else \
+			"请点击列表中「提取补丁层」（或将该补丁单独打包导入并置于主 Mod 之上），再点击「重载生效」。"
+		return "已导入 Mod「%s」。该压缩包内还包含可选补丁子目录（%s），若为 Steam/Kagura 底包请勿遗漏：%s" % [
+			mod_name, ", ".join(patches), action_hint
+		]
+	var tail := "请打开「Mod 管理」重载或重启生效。" if in_transfer_modal else "点击「重载生效」或重启生效。"
+	if has_scripts:
+		if ignore_scripts:
+			return "已导入 Mod「%s」（已设为忽略脚本，仅生效图音与字体），%s" % [mod_name, tail]
+		return "已导入脚本 Mod「%s」（将使用独立存档 Profile），%s" % [mod_name, tail]
+	return "已导入纯资产 Mod「%s」（原版存档直接互通），%s" % [mod_name, tail]
 
 
 func _on_mod_reload_pressed() -> void:
@@ -488,14 +573,13 @@ func _on_mod_zip_file_selected(path: String) -> void:
 	if bool(res.get("ok", false)):
 		var mod_name := str(res.get("name", orig_leaf))
 		var has_scripts := bool(res.get("has_scripts", false))
+		var ignore_scripts := bool(res.get("ignore_scripts", false))
+		var nested_patches: Variant = res.get("nested_patch_dirs", [])
 		_mods_dirty = true
 		_refresh_mod_list()
 		if _mods_status_label != null:
-			if has_scripts:
-				_mods_status_label.text = "已导入 Mod「%s」（含脚本/数据包，当前仅生效图音与字体），点击「重载生效」或重启生效。" % mod_name
-			else:
-				_mods_status_label.text = "已导入纯资产 Mod「%s」（原版存档直接互通），点击「重载生效」或重启生效。" % mod_name
-		show_toast("已导入 Mod：%s" % mod_name)
+			_mods_status_label.text = _format_mod_import_status(mod_name, has_scripts, ignore_scripts, nested_patches, false)
+		show_toast("已导入 Mod：%s" % mod_name, 3500 if (nested_patches is Array and not nested_patches.is_empty()) else 1500)
 		mod_imported.emit(mod_name, has_scripts)
 	else:
 		if _mods_status_label != null:
@@ -503,7 +587,7 @@ func _on_mod_zip_file_selected(path: String) -> void:
 
 
 ## Inspects a .zip file; if it matches a Mod archive (and has no save files), atomically installs
-## it into mods_dir without extraction. Returns {handled, ok, name, has_scripts, error}.
+## it into mods_dir without extraction. Returns {handled, ok, name, has_scripts, ignore_scripts, nested_patch_dirs, error}.
 func _try_import_as_mod_zip(zip_path: String, orig_leaf: String) -> Dictionary:
 	if zip_path.is_empty() or not FileAccess.file_exists(zip_path):
 		return {"handled": false}
@@ -523,12 +607,17 @@ func _try_import_as_mod_zip(zip_path: String, orig_leaf: String) -> Dictionary:
 		return {"handled": true, "ok": false, "error": str(res.get("error", "Mod 导入失败"))}
 	var mod_name := str(res.get("name", orig_leaf))
 	var has_scripts := bool(res.get("has_scripts", false))
+	var ignore_scripts := bool(res.get("ignore_scripts", false))
+	var nested_patches: Variant = res.get("nested_patch_dirs", [])
 	mod_imported.emit(mod_name, has_scripts)
 	return {
 		"handled": true,
 		"ok": true,
 		"name": mod_name,
 		"has_scripts": has_scripts,
+		"ignore_scripts": ignore_scripts,
+		"nested_patch_dirs": nested_patches,
+		"status_text": _format_mod_import_status(mod_name, has_scripts, ignore_scripts, nested_patches, true),
 		"error": "",
 	}
 
@@ -546,17 +635,18 @@ func _build_safe_boot_notice() -> void:
 	var title := Label.new()
 	title.text = "Mod 安全回退提示"
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	title.add_theme_font_override("font", UiSkin.bold_font())
+	title.add_theme_font_override("font", UiSkin.system_ui_bold_font())
 	title.add_theme_font_size_override("font_size", 22)
 	title.add_theme_color_override("font_color", Color(1.0, 0.88, 0.56, 1.0))
 	col.add_child(title)
 
 	var body := Label.new()
+	_safe_boot_body_label = body
 	body.text = "上次启用 Mod 启动异常，已临时禁用全部 Mod 并回退原版。你可以先以原版继续游戏，或立即打开「Mod 管理」禁用/删除异常 Mod。"
 	body.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	body.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	body.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	body.add_theme_font_override("font", UiSkin.font())
+	body.add_theme_font_override("font", UiSkin.system_ui_font())
 	body.add_theme_font_size_override("font_size", 16)
 	body.add_theme_color_override("font_color", Color(0.88, 0.90, 0.95, 1.0))
 	col.add_child(body)
@@ -571,7 +661,7 @@ func _build_safe_boot_notice() -> void:
 	_style_modal_button(open_btn, boxes, Vector2(168, 44), 16)
 	open_btn.pressed.connect(func() -> void:
 		close_safe_boot_notice()
-		open_mod_manager(_effective_mods_dir(), _mods_bridge, true)
+		open_mod_manager(_effective_mods_dir(), _mods_bridge, true, _mods_safe_boot_manual)
 	)
 	buttons.add_child(open_btn)
 
@@ -586,13 +676,19 @@ func safe_boot_notice_open() -> bool:
 	return _safe_boot_open
 
 
-func show_safe_boot_notice(mods_dir: String = "", bridge: Object = null) -> void:
+func show_safe_boot_notice(mods_dir: String = "", bridge: Object = null, manual_trigger: bool = false) -> void:
 	_build_safe_boot_notice()
 	if not mods_dir.is_empty():
 		_mods_dir = mods_dir
 	if bridge != null:
 		_mods_bridge = bridge
 	_mods_safe_boot_triggered = true
+	_mods_safe_boot_manual = manual_trigger
+	if _safe_boot_body_label != null:
+		if manual_trigger:
+			_safe_boot_body_label.text = "已按住 Shift 进入安全模式，本次已临时禁用全部 Mod 并回退原版。你可以先以原版继续游戏，或立即打开「Mod 管理」禁用/删除异常 Mod。"
+		else:
+			_safe_boot_body_label.text = "上次启用 Mod 启动异常，已临时禁用全部 Mod 并回退原版。你可以先以原版继续游戏，或立即打开「Mod 管理」禁用/删除异常 Mod。"
 	if _safe_boot_root != null:
 		_safe_boot_root.visible = true
 	_safe_boot_open = true

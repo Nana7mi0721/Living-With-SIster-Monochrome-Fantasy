@@ -151,7 +151,11 @@ var map_view: MapLayer
 var assets: AssetDB
 var mod_vfs: Object = null
 var _safe_boot_triggered := false
+var _safe_boot_manual := false
 var _safe_boot_notice_shown := false
+var _startup_shift_held := false
+var _force_safe_boot_override: int = -1
+var _script_mod_hint_toast_shown := false
 var stage: PictureStage
 var message: MessageWindow
 var choice: ChoiceWindow
@@ -238,6 +242,7 @@ func _ready() -> void:
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	# GameRoot spans the full 1024x576 viewport; IGNORE lets mouse events reach InputRouter.
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_startup_shift_held = _probe_shift_key_held()
 	if MobileDataBootstrapScript.needs_bootstrap():
 		phase = "bootstrap"
 		var bootstrap = MobileDataBootstrapScript.new()
@@ -461,12 +466,45 @@ func _start_game(staged: bool = false) -> void:
 	if _safe_boot_triggered and not _safe_boot_notice_shown:
 		_safe_boot_notice_shown = true
 		if not _is_headless() and overlays != null:
-			overlays.show_safe_boot_notice(AppPaths.mods_dir(), mod_vfs)
+			overlays.show_safe_boot_notice(AppPaths.mods_dir(), mod_vfs, _safe_boot_manual)
 		elif overlays != null:
-			_show_toast("上次 Mod 加载异常，已临时禁用全部 Mod 回退原版")
+			var safe_toast := "已通过安全模式启动（跳过全部 Mod 并回退原版）" if _safe_boot_manual else "上次 Mod 加载异常，已临时禁用全部 Mod 回退原版"
+			_show_toast(safe_toast, 5000)
+	else:
+		_maybe_show_script_mod_hint_toast()
 	if _boot_splash != null:
 		_boot_splash.call("set_progress", 1.0)
 	call_deferred("_on_startup_import_init")
+
+
+func _probe_shift_key_held() -> bool:
+	if _is_headless() or OS.has_feature("mobile"):
+		return false
+	return Input.is_key_pressed(KEY_SHIFT) or Input.is_physical_key_pressed(KEY_SHIFT)
+
+
+func _is_force_safe_boot_requested() -> bool:
+	if _force_safe_boot_override >= 0:
+		return _force_safe_boot_override == 1
+	if OS.get_environment("LWSMF_SAFE_BOOT") == "1":
+		return true
+	return _startup_shift_held or _probe_shift_key_held()
+
+
+func _maybe_show_script_mod_hint_toast() -> void:
+	if _script_mod_hint_toast_shown or _safe_boot_triggered or overlays == null:
+		return
+	if phase != "title":
+		return
+	if OS.has_feature("mobile"):
+		return
+	if mod_vfs == null or not bool(mod_vfs.get("HasActiveScriptOverrides")):
+		return
+	_script_mod_hint_toast_shown = true
+	var key_name := OS.get_keycode_string(int(_hotkeys.get("save_transfer", KEY_F8)))
+	if key_name.is_empty():
+		key_name = "F8"
+	_show_toast("已加载脚本 Mod · 按 Shift+%s 可随时管理或卸载" % key_name, 5500)
 
 
 func _init_mod_vfs() -> void:
@@ -474,7 +512,9 @@ func _init_mod_vfs() -> void:
 		mod_vfs.call("Close")
 	mod_vfs = null
 	_safe_boot_triggered = false
+	_safe_boot_manual = false
 	_safe_boot_notice_shown = false
+	_script_mod_hint_toast_shown = false
 	if _ModVfsBridge == null:
 		UiSkin.set_mod_vfs(null)
 		return
@@ -482,6 +522,13 @@ func _init_mod_vfs() -> void:
 	var bridge: Object = _ModVfsBridge.new()
 	if bridge == null:
 		UiSkin.set_mod_vfs(null)
+		return
+	if _is_force_safe_boot_requested():
+		_safe_boot_triggered = true
+		_safe_boot_manual = true
+		bridge.call("ClearSafeBootMarker", mods_dir)
+		UiSkin.set_mod_vfs(null)
+		push_warning("[ModVfs] Safe Boot triggered manually (Shift held): skipped mounting mods")
 		return
 	if bool(bridge.call("HasSafeBootMarker", mods_dir)):
 		_safe_boot_triggered = true
@@ -2025,10 +2072,10 @@ func _unhandled_input(event: InputEvent) -> void:
 
 # ---- overlay forwarders & display settings -------------------------------
 
-func _show_toast(text: String) -> void:
+func _show_toast(text: String, duration_ms: int = 1500) -> void:
 	_wake_from_idle_throttle()
 	if overlays != null:
-		overlays.show_toast(text)
+		overlays.show_toast(text, duration_ms)
 
 
 func backlog_size() -> int:
@@ -2775,6 +2822,15 @@ static func safe_area_insets(win_size: Vector2i, safe: Rect2i, base: Vector2i, i
 	return _DisplayAndHotkeyPrefs.safe_area_insets(win_size, safe, base, integer_stretch)
 
 
+func _compute_drawer_tab_context(save_ui: bool) -> String:
+	if save_ui:
+		return "save"
+	var has_mounted_mods := mod_vfs != null and int(mod_vfs.get("MountedModCount")) > 0
+	if phase == "title" and ((choice != null and choice.is_open) or has_mounted_mods):
+		return "title"
+	return "hidden"
+
+
 func _sync_mobile_and_overlay_state(delta: float) -> void:
 	var save_ui := _save_load_ui_active()
 	_sync_save_arrow_hover(save_ui)
@@ -2783,11 +2839,7 @@ func _sync_mobile_and_overlay_state(delta: float) -> void:
 		router.sidebar_open_hint = overlays != null and overlays.drawer_open()
 	if overlays != null:
 		overlays.update_save_page_bar(save_ui and not _modal_window_open(), phase == "title")
-		var drawer_tab_ctx := "hidden"
-		if save_ui:
-			drawer_tab_ctx = "save"
-		elif phase == "title" and choice != null and choice.is_open:
-			drawer_tab_ctx = "title"
+		var drawer_tab_ctx := _compute_drawer_tab_context(save_ui)
 		overlays.update_drawer_state(phase == "title", can_open_quick_ui(), _prefs.perf_label(), scaling_mode_name(), drawer_tab_ctx)
 		overlays.sync_bg_resume_banner_visibility(phase == "title" and not save_ui and not faulted)
 	_prefs.poll_safe_area_and_title_fps(delta, self, overlays)
@@ -2972,7 +3024,7 @@ func open_mod_manager() -> void:
 	if overlays == null or faulted or phase in ["setup", "bootstrap", "failed"]:
 		return
 	set_ui_hidden_for_cg(false)
-	overlays.open_mod_manager(AppPaths.mods_dir(), mod_vfs, _safe_boot_triggered)
+	overlays.open_mod_manager(AppPaths.mods_dir(), mod_vfs, _safe_boot_triggered, _safe_boot_manual)
 
 
 func _on_mod_imported(mod_name: String, _has_scripts: bool) -> void:
@@ -2980,6 +3032,7 @@ func _on_mod_imported(mod_name: String, _has_scripts: bool) -> void:
 
 
 func _on_mods_reload_requested() -> void:
+	_startup_shift_held = false
 	if vm != null and vm.has_method("SetModVfs"):
 		vm.call("SetModVfs", null)
 	if mod_vfs != null and mod_vfs.has_method("Close"):

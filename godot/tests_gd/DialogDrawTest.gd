@@ -586,14 +586,14 @@ func run_suite() -> bool:
 	if not inst_events.finished:
 		failures.append("remaining chars after \\< must finish when time advances")
 
-	# 4c. Backlog uses the shared UI font, supports key echo scrolling, and yields to title confirm.
+	# 4c. Backlog uses the isolated system UI font, supports key echo scrolling, and yields to title confirm.
 	var overlays := PlayOverlays.new()
 	add_child(overlays)
 	for idx in range(40):
 		overlays.push_backlog("backlog font probe %d" % idx)
 	overlays.open_backlog()
-	if overlays._backlog_label.get_theme_font("font") != UiSkin.font():
-		failures.append("backlog text must use UiSkin.font()")
+	if overlays._backlog_label.get_theme_font("font") != UiSkin.system_ui_font():
+		failures.append("backlog text must use UiSkin.system_ui_font()")
 	if overlays._backlog_header == null or not overlays._backlog_header.text.contains("W/S"):
 		failures.append("backlog header should document Up/Down or W/S scrolling")
 	overlays._backlog_scroll.scroll_vertical = 100

@@ -480,3 +480,140 @@ public static class ProgramLoader
         return artifact.CommonEvents.TryGetValue(targetId, out var prog) ? prog : null;
     }
 }
+
+/// <summary>
+/// Tracks vanilla WolfRPG <c>BasicData/*.dat</c> and <c>MapData/*.mps</c> logical paths
+/// backed by the currently loaded <c>game_data/*.json</c> artifacts so <c>&lt;&lt;GET_FILE_EXIST&gt;&gt;</c>
+/// resolves base engine data accurately on packaged builds without returning false positives
+/// for absent maps, DLC markers, or optional patch flags.
+/// </summary>
+public sealed class VirtualGameDataIndex
+{
+    private readonly HashSet<string> _paths = new(StringComparer.OrdinalIgnoreCase);
+
+    public int EntryCount => _paths.Count;
+
+    public void Clear() => _paths.Clear();
+
+    public void RegisterLoadedPrograms(string programsJsonPath, bool hasCommonEvents, IEnumerable<string>? extraMapFiles = null)
+    {
+        if (hasCommonEvents)
+        {
+            Register("basicdata");
+            Register("basicdata/commonevent.dat");
+        }
+
+        if (!string.IsNullOrWhiteSpace(programsJsonPath))
+        {
+            Dictionary<string, int> baseMaps = ProgramLoader.GetBaseMapIdsByFileName(programsJsonPath);
+            foreach (string mapFile in baseMaps.Keys)
+                RegisterMapFile(mapFile);
+        }
+
+        if (extraMapFiles != null)
+        {
+            foreach (string mapFile in extraMapFiles)
+                RegisterMapFile(mapFile);
+        }
+    }
+
+    public void RegisterLoadedDatabase(GameDatabase? db)
+    {
+        if (db == null)
+            return;
+
+        if (db.HasDataBase)
+        {
+            Register("basicdata");
+            Register("basicdata/database.dat");
+        }
+        if (db.HasCData)
+        {
+            Register("basicdata");
+            Register("basicdata/cdatabase.dat");
+        }
+        if (db.HasSysDatabase)
+        {
+            Register("basicdata");
+            Register("basicdata/sysdatabase.dat");
+        }
+        if (db.HasGameMetadata)
+        {
+            Register("basicdata");
+            Register("basicdata/game.dat");
+        }
+        if (db.HasMapTreeMetadata)
+        {
+            Register("basicdata");
+            Register("basicdata/maptree.dat");
+        }
+        if (db.HasTilesetsMetadata)
+        {
+            Register("basicdata");
+            Register("basicdata/tilesetdata.dat");
+        }
+    }
+
+    public void RegisterLoadedMapTiles(MapTileData? tiles)
+    {
+        if (tiles == null)
+            return;
+        if (tiles.Tilesets.Count > 0)
+        {
+            Register("basicdata");
+            Register("basicdata/tilesetdata.dat");
+        }
+        foreach (MapTileEntry entry in tiles.Maps)
+            RegisterMapFile(entry.File);
+    }
+
+    public bool Exists(string? rawPath)
+    {
+        if (_paths.Count == 0 || string.IsNullOrWhiteSpace(rawPath))
+            return false;
+        if (rawPath.IndexOf('\r') >= 0 || rawPath.IndexOf('\n') >= 0 || rawPath.IndexOf('\0') >= 0)
+            return false;
+        string s = rawPath.Replace('\\', '/').Trim();
+        if (s.StartsWith('/') || s.Contains(':') || Path.IsPathRooted(s))
+            return false;
+
+        string[] parts = s.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var segs = new List<string>(parts.Length);
+        foreach (string part in parts)
+        {
+            if (part == ".") continue;
+            if (part == "..") return false;
+            segs.Add(part);
+        }
+        if (segs.Count == 0)
+            return false;
+
+        if (segs.Count == 1 && segs[0].Equals("data", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        int start = segs[0].Equals("data", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+        if (start >= segs.Count)
+            return false;
+
+        string key = start == 0
+            ? string.Join('/', segs)
+            : string.Join('/', segs.GetRange(start, segs.Count - start));
+        return _paths.Contains(key);
+    }
+
+    private void RegisterMapFile(string? mapFile)
+    {
+        if (string.IsNullOrWhiteSpace(mapFile))
+            return;
+        string leaf = Path.GetFileName(mapFile.Replace('\\', '/')).Trim();
+        if (leaf.Length == 0)
+            return;
+        Register("mapdata");
+        Register("mapdata/" + leaf);
+    }
+
+    private void Register(string normalizedLogical)
+    {
+        _paths.Add(normalizedLogical);
+    }
+}

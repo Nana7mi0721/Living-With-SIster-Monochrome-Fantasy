@@ -85,11 +85,25 @@ static var _bold_font: Font = null
 static var _base_retail_font: FontFile = null
 static var _base_retail_source: String = ""
 static var _base_retail_probed := false
+static var _sys_ui_font: Font = null
+static var _sys_ui_bold_font: Font = null
+static var _base_sys_ui_font: FontFile = null
+static var _base_sys_ui_probed := false
 static var _strict_font_override: int = -1
 static var _font_source: String = "unloaded"
 static var _font_logged := false
 static var _mod_vfs: Object = null
 static var _faulted_mod_fonts: Array[Dictionary] = []
+static var _mod_font_empty_cjk_samples: PackedStringArray = PackedStringArray()
+
+const _MOD_FONT_EMPTY_CJK_PROBES: Array[int] = [
+	0x9ED1, # 黑
+	0x542F, # 启
+	0x6863, # 档
+	0x6548, # 效
+	0x6E38, # 游
+	0x9ED8, # 默
+]
 
 
 static func set_mod_vfs(vfs: Object) -> void:
@@ -100,6 +114,10 @@ static func set_mod_vfs(vfs: Object) -> void:
 
 static func faulted_mod_fonts() -> Array[Dictionary]:
 	return _faulted_mod_fonts.duplicate(true)
+
+
+static func mod_font_empty_cjk_samples() -> PackedStringArray:
+	return _mod_font_empty_cjk_samples.duplicate()
 
 
 static func _record_faulted_mod_font(mod_name: String, logical_path: String) -> void:
@@ -118,8 +136,13 @@ static func reset_font_cache() -> void:
 	_base_retail_font = null
 	_base_retail_source = ""
 	_base_retail_probed = false
+	_sys_ui_font = null
+	_sys_ui_bold_font = null
+	_base_sys_ui_font = null
+	_base_sys_ui_probed = false
 	_font_source = "unloaded"
 	_font_logged = false
+	_mod_font_empty_cjk_samples = PackedStringArray()
 
 
 ## Strict retail font mode: when enabled (or LWsmf_STRICT_FONT=1), skip the OS/CJK
@@ -315,12 +338,158 @@ static func _configure_font_file(ff: FontFile, bold: bool, strict: bool) -> Font
 	return ff
 
 
+static func _read_u16_be(buf: PackedByteArray, off: int) -> int:
+	return (int(buf[off]) << 8) | int(buf[off + 1])
+
+
+static func _read_i16_be(buf: PackedByteArray, off: int) -> int:
+	var v := _read_u16_be(buf, off)
+	return v - 65536 if v >= 32768 else v
+
+
+static func _read_u32_be(buf: PackedByteArray, off: int) -> int:
+	return (int(buf[off]) << 24) | (int(buf[off + 1]) << 16) | (int(buf[off + 2]) << 8) | int(buf[off + 3])
+
+
+static func _ttf_cmap_format4_gid(buf: PackedByteArray, base: int, cp: int) -> int:
+	if cp < 0 or cp > 0xFFFF or base + 14 > buf.size():
+		return 0
+	var seg_count := _read_u16_be(buf, base + 6) >> 1
+	if seg_count <= 0:
+		return 0
+	var end_off := base + 14
+	var start_off := end_off + seg_count * 2 + 2
+	var delta_off := start_off + seg_count * 2
+	var range_off := delta_off + seg_count * 2
+	if range_off + seg_count * 2 > buf.size():
+		return 0
+	for i in range(seg_count):
+		var ec := _read_u16_be(buf, end_off + i * 2)
+		if cp > ec:
+			continue
+		var sc := _read_u16_be(buf, start_off + i * 2)
+		if cp < sc:
+			return 0
+		var delta := _read_i16_be(buf, delta_off + i * 2)
+		var ro := _read_u16_be(buf, range_off + i * 2)
+		if ro == 0:
+			return (cp + delta) & 0xFFFF
+		var gid_off := range_off + i * 2 + ro + (cp - sc) * 2
+		if gid_off < 0 or gid_off + 2 > buf.size():
+			return 0
+		var gid := _read_u16_be(buf, gid_off)
+		return ((gid + delta) & 0xFFFF) if gid != 0 else 0
+	return 0
+
+
+static func _ttf_cmap_format12_gid(buf: PackedByteArray, base: int, cp: int) -> int:
+	if base + 16 > buf.size():
+		return 0
+	var num_groups := _read_u32_be(buf, base + 12)
+	if num_groups <= 0 or base + 16 + num_groups * 12 > buf.size():
+		return 0
+	var lo := 0
+	var hi := num_groups - 1
+	while lo <= hi:
+		var mid := (lo + hi) >> 1
+		var entry_off := base + 16 + mid * 12
+		var sc := _read_u32_be(buf, entry_off)
+		var ec := _read_u32_be(buf, entry_off + 4)
+		if cp < sc:
+			hi = mid - 1
+		elif cp > ec:
+			lo = mid + 1
+		else:
+			var sg := _read_u32_be(buf, entry_off + 8)
+			return sg + (cp - sc)
+	return 0
+
+
+## Inspect TrueType cmap + loca tables to detect codepoints mapped to non-zero glyph IDs
+## whose glyf outline is zero bytes (rendered as blank spaces without invoking fallbacks).
+static func detect_ttf_empty_outline_chars(font_bytes: PackedByteArray, codepoints: PackedInt32Array) -> PackedInt32Array:
+	var empty_cps := PackedInt32Array()
+	var n := font_bytes.size()
+	if n < 12 or codepoints.is_empty():
+		return empty_cps
+	var num_tables := _read_u16_be(font_bytes, 4)
+	if num_tables <= 0 or 12 + num_tables * 16 > n:
+		return empty_cps
+	var head_off := -1
+	var loca_off := -1
+	var loca_len := 0
+	var cmap_off := -1
+	var has_glyf := false
+	for i in range(num_tables):
+		var rec := 12 + i * 16
+		var tag := font_bytes.slice(rec, rec + 4).get_string_from_ascii()
+		var off := _read_u32_be(font_bytes, rec + 8)
+		var length := _read_u32_be(font_bytes, rec + 12)
+		if off < 0 or length < 0 or off + length > n:
+			continue
+		match tag:
+			"head":
+				head_off = off
+			"loca":
+				loca_off = off
+				loca_len = length
+			"cmap":
+				cmap_off = off
+			"glyf":
+				has_glyf = true
+	if not has_glyf or head_off < 0 or loca_off < 0 or cmap_off < 0:
+		return empty_cps
+	if head_off + 52 > n or cmap_off + 4 > n:
+		return empty_cps
+	var idx_to_loc_fmt := _read_i16_be(font_bytes, head_off + 50)
+	if idx_to_loc_fmt != 0 and idx_to_loc_fmt != 1:
+		return empty_cps
+	var num_sub := _read_u16_be(font_bytes, cmap_off + 2)
+	if cmap_off + 4 + num_sub * 8 > n:
+		return empty_cps
+	var f4_base := -1
+	var f12_base := -1
+	for i in range(num_sub):
+		var sub_rec := cmap_off + 4 + i * 8
+		var plat := _read_u16_be(font_bytes, sub_rec)
+		var enc := _read_u16_be(font_bytes, sub_rec + 2)
+		var rel := _read_u32_be(font_bytes, sub_rec + 4)
+		var abs_off := cmap_off + rel
+		if abs_off < 0 or abs_off + 2 > n:
+			continue
+		var fmt := _read_u16_be(font_bytes, abs_off)
+		if fmt == 12 and (plat == 0 or (plat == 3 and enc == 10)):
+			f12_base = abs_off
+		elif fmt == 4 and (plat == 0 or (plat == 3 and enc == 1)):
+			if f4_base < 0 or plat == 3:
+				f4_base = abs_off
+	if f12_base < 0 and f4_base < 0:
+		return empty_cps
+	var stride := 2 if idx_to_loc_fmt == 0 else 4
+	for cp in codepoints:
+		var gid := _ttf_cmap_format12_gid(font_bytes, f12_base, cp) if f12_base >= 0 else _ttf_cmap_format4_gid(font_bytes, f4_base, cp)
+		if gid <= 0:
+			continue
+		var pos0 := loca_off + gid * stride
+		var pos1 := pos0 + stride
+		if pos1 + stride > loca_off + loca_len or pos1 + stride > n:
+			continue
+		var g0 := (_read_u16_be(font_bytes, pos0) * 2) if stride == 2 else _read_u32_be(font_bytes, pos0)
+		var g1 := (_read_u16_be(font_bytes, pos1) * 2) if stride == 2 else _read_u32_be(font_bytes, pos1)
+		if g1 <= g0:
+			empty_cps.append(cp)
+	return empty_cps
+
+
 static func _record_font_source(src: String, built: Font) -> void:
 	var cjk := built.has_char(0x4E2D)
 	var s_wo := built.has_char(0x6211)
 	var s_mei := built.has_char(0x59B9)
 	var s_cun := built.has_char(0x5B58)
-	_font_source = "%s (cjk=%s samples=%s/%s/%s)" % [src, str(cjk), str(s_wo), str(s_mei), str(s_cun)]
+	var empty_note := ""
+	if not _mod_font_empty_cjk_samples.is_empty():
+		empty_note = " empty_cjk=%s" % "".join(_mod_font_empty_cjk_samples)
+	_font_source = "%s (cjk=%s samples=%s/%s/%s%s)" % [src, str(cjk), str(s_wo), str(s_mei), str(s_cun), empty_note]
 	if not _font_logged:
 		_font_logged = true
 		print("[UiSkin] font=%s" % _font_source)
@@ -456,6 +625,18 @@ static func _load_mod_primary_font(strict: bool, out_source: Array[String]) -> F
 			fallback_chain.append(retail_fallback)
 		fallback_chain.append(_make_system_font(false))
 		ff.fallbacks = fallback_chain
+	var empty_cps := detect_ttf_empty_outline_chars(font_bytes, PackedInt32Array(_MOD_FONT_EMPTY_CJK_PROBES))
+	_mod_font_empty_cjk_samples = PackedStringArray()
+	if not empty_cps.is_empty():
+		for cp in empty_cps:
+			_mod_font_empty_cjk_samples.append(char(cp))
+		push_warning(
+			"[UiSkin] Mod font '%s/%s' maps CJK characters to empty-outline glyphs (samples=%s); system overlays remain isolated, dialogue text may show blanks for those characters." % [
+				mod_id,
+				file_name,
+				"".join(_mod_font_empty_cjk_samples),
+			]
+		)
 	out_source.append("mod:%s/%s" % [mod_id, file_name])
 	return ff
 
@@ -490,6 +671,23 @@ static func _load_base_retail_font(strict: bool) -> FontFile:
 	return null
 
 
+static func _make_bold_variation_fallbacks(base: FontFile, strict: bool) -> Array[Font]:
+	if strict:
+		return []
+	var out: Array[Font] = []
+	for fb in base.fallbacks:
+		if fb is FontFile:
+			var fb_bold := FontVariation.new()
+			fb_bold.base_font = fb
+			fb_bold.variation_embolden = RETAIL_EMBOLDEN
+			out.append(fb_bold)
+		elif fb != null:
+			out.append(_make_system_font(true))
+	if out.is_empty():
+		out.append(_make_system_font(true))
+	return out
+
+
 static func _build_font(bold: bool) -> Font:
 	var strict := is_strict_font_mode()
 	var base := _load_base_retail_font(strict)
@@ -498,6 +696,7 @@ static func _build_font(bold: bool) -> Font:
 			var fv := FontVariation.new()
 			fv.base_font = base
 			fv.variation_embolden = RETAIL_EMBOLDEN
+			fv.fallbacks = _make_bold_variation_fallbacks(base, strict)
 			_record_font_source(_base_retail_source, fv)
 			return fv
 		_record_font_source(_base_retail_source, base)
@@ -507,18 +706,54 @@ static func _build_font(bold: bool) -> Font:
 	return fallback
 
 
-## One shared retail/system font chain.
+static func _load_base_system_ui_font() -> FontFile:
+	if _base_sys_ui_probed:
+		return _base_sys_ui_font
+	_base_sys_ui_probed = true
+	var sys_src: Array[String] = []
+	_base_sys_ui_font = _load_retail_lolita_font(false, false, sys_src)
+	return _base_sys_ui_font
+
+
+static func _build_system_ui_font(bold: bool) -> Font:
+	var base := _load_base_system_ui_font()
+	if base != null:
+		if bold:
+			var fv := FontVariation.new()
+			fv.base_font = base
+			fv.variation_embolden = RETAIL_EMBOLDEN
+			fv.fallbacks = _make_bold_variation_fallbacks(base, false)
+			return fv
+		return base
+	return _make_system_font(bold)
+
+
+## One shared retail/system font chain (with Mod primary font when mounted).
 static func font() -> Font:
 	if _font == null:
 		_font = _build_font(false)
 	return _font
 
 
-## Bold font for dialogue, options and outlined labels.
+## Bold font for dialogue, options and outlined labels (with Mod primary font when mounted).
 static func bold_font() -> Font:
 	if _bold_font == null:
 		_bold_font = _build_font(true)
 	return _bold_font
+
+
+## Isolated system UI font channel: never loads Mod fonts and always keeps OS CJK fallbacks.
+static func system_ui_font() -> Font:
+	if _sys_ui_font == null:
+		_sys_ui_font = _build_system_ui_font(false)
+	return _sys_ui_font
+
+
+## Bold variant of the isolated system UI font channel for overlays and system modals.
+static func system_ui_bold_font() -> Font:
+	if _sys_ui_bold_font == null:
+		_sys_ui_bold_font = _build_system_ui_font(true)
+	return _sys_ui_bold_font
 
 
 static func color_for_index(index: int) -> Color:

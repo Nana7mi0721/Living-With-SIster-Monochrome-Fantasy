@@ -144,7 +144,7 @@ func _make_info_card() -> Dictionary:
 	var lbl := Label.new()
 	lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	lbl.add_theme_font_override("font", UiSkin.font())
+	lbl.add_theme_font_override("font", UiSkin.system_ui_font())
 	lbl.add_theme_font_size_override("font_size", 15)
 	lbl.add_theme_color_override("font_color", Color(0.84, 0.86, 0.90, 1.0))
 	scroll.add_child(lbl)
@@ -162,7 +162,7 @@ func _build_save_transfer() -> void:
 	_transfer_title = Label.new()
 	_transfer_title.text = "跨端存档导入 / 导出"
 	_transfer_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_transfer_title.add_theme_font_override("font", UiSkin.bold_font())
+	_transfer_title.add_theme_font_override("font", UiSkin.system_ui_bold_font())
 	_transfer_title.add_theme_font_size_override("font_size", 23)
 	_transfer_title.add_theme_color_override("font_color", Color(0.96, 0.97, 0.99, 1.0))
 	col.add_child(_transfer_title)
@@ -262,28 +262,28 @@ func _build_save_transfer() -> void:
 	_lan_guide_label = Label.new()
 	_lan_guide_label.text = "扫码上传（系统相机 / Safari / Chrome）或下方直连同局域网设备；开启代理/VPN 请绕过局域网段"
 	_lan_guide_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_lan_guide_label.add_theme_font_override("font", UiSkin.bold_font())
+	_lan_guide_label.add_theme_font_override("font", UiSkin.system_ui_bold_font())
 	_lan_guide_label.add_theme_font_size_override("font_size", 14)
 	_lan_guide_label.add_theme_color_override("font_color", Color(0.95, 0.97, 1.0, 1.0))
 	lan_info_col.add_child(_lan_guide_label)
 
 	_lan_url_label = Label.new()
 	_lan_url_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_lan_url_label.add_theme_font_override("font", UiSkin.bold_font())
+	_lan_url_label.add_theme_font_override("font", UiSkin.system_ui_bold_font())
 	_lan_url_label.add_theme_font_size_override("font_size", 16)
 	_lan_url_label.add_theme_color_override("font_color", Color(0.55, 0.90, 1.0, 1.0))
 	lan_info_col.add_child(_lan_url_label)
 
 	_lan_token_label = Label.new()
 	_lan_token_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_lan_token_label.add_theme_font_override("font", UiSkin.bold_font())
+	_lan_token_label.add_theme_font_override("font", UiSkin.system_ui_bold_font())
 	_lan_token_label.add_theme_font_size_override("font_size", 14)
 	_lan_token_label.add_theme_color_override("font_color", Color(1.0, 0.88, 0.52, 1.0))
 	lan_info_col.add_child(_lan_token_label)
 
 	_lan_nic_label = Label.new()
 	_lan_nic_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_lan_nic_label.add_theme_font_override("font", UiSkin.font())
+	_lan_nic_label.add_theme_font_override("font", UiSkin.system_ui_font())
 	_lan_nic_label.add_theme_font_size_override("font_size", 12)
 	_lan_nic_label.add_theme_color_override("font_color", Color(0.76, 0.80, 0.88, 1.0))
 	lan_info_col.add_child(_lan_nic_label)
@@ -335,7 +335,7 @@ func _build_save_transfer() -> void:
 	peers_title.text = "附近在线设备（免扫码互传）"
 	peers_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	peers_title.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	peers_title.add_theme_font_override("font", UiSkin.bold_font())
+	peers_title.add_theme_font_override("font", UiSkin.system_ui_bold_font())
 	peers_title.add_theme_font_size_override("font_size", 14)
 	peers_title.add_theme_color_override("font_color", Color(0.90, 0.94, 1.0, 1.0))
 	peers_hdr.add_child(peers_title)
@@ -344,7 +344,7 @@ func _build_save_transfer() -> void:
 	_lan_peer_code_input.placeholder_text = "输入对方 6 位配对码"
 	_lan_peer_code_input.max_length = 6
 	_lan_peer_code_input.custom_minimum_size = Vector2(174, 30)
-	_lan_peer_code_input.add_theme_font_override("font", UiSkin.font())
+	_lan_peer_code_input.add_theme_font_override("font", UiSkin.system_ui_font())
 	_lan_peer_code_input.add_theme_font_size_override("font_size", 13)
 	peers_hdr.add_child(_lan_peer_code_input)
 
@@ -396,7 +396,7 @@ func _build_save_transfer() -> void:
 	_transfer_batch_warn.text = "确认后将覆盖当前已有存档（写入前会自动保留旧档备份）"
 	_transfer_batch_warn.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_transfer_batch_warn.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_transfer_batch_warn.add_theme_font_override("font", UiSkin.bold_font())
+	_transfer_batch_warn.add_theme_font_override("font", UiSkin.system_ui_bold_font())
 	_transfer_batch_warn.add_theme_font_size_override("font_size", 16)
 	_transfer_batch_warn.add_theme_color_override("font_color", Color(1.0, 0.72, 0.42, 1.0))
 	_transfer_batch_view.add_child(_transfer_batch_warn)
@@ -427,7 +427,7 @@ func _build_save_transfer() -> void:
 
 	_transfer_slot_pick_info = Label.new()
 	_transfer_slot_pick_info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_transfer_slot_pick_info.add_theme_font_override("font", UiSkin.font())
+	_transfer_slot_pick_info.add_theme_font_override("font", UiSkin.system_ui_font())
 	_transfer_slot_pick_info.add_theme_font_size_override("font_size", 14)
 	_transfer_slot_pick_info.add_theme_color_override("font_color", Color(0.86, 0.90, 0.96, 1.0))
 	_transfer_slot_pick_view.add_child(_transfer_slot_pick_info)
@@ -448,7 +448,7 @@ func _build_save_transfer() -> void:
 	_transfer_slot_page_lbl = Label.new()
 	_transfer_slot_page_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_transfer_slot_page_lbl.custom_minimum_size = Vector2(220, 0)
-	_transfer_slot_page_lbl.add_theme_font_override("font", UiSkin.font())
+	_transfer_slot_page_lbl.add_theme_font_override("font", UiSkin.system_ui_font())
 	_transfer_slot_page_lbl.add_theme_font_size_override("font_size", 15)
 	_transfer_slot_page_lbl.add_theme_color_override("font_color", Color(0.92, 0.94, 0.98, 1.0))
 	page_bar.add_child(_transfer_slot_page_lbl)
@@ -509,7 +509,7 @@ func _build_save_transfer() -> void:
 
 	var single_hdr := Label.new()
 	single_hdr.text = "导出单个存档（点击下方已有栏位进入格式选择）："
-	single_hdr.add_theme_font_override("font", UiSkin.font())
+	single_hdr.add_theme_font_override("font", UiSkin.system_ui_font())
 	single_hdr.add_theme_font_size_override("font_size", 15)
 	single_hdr.add_theme_color_override("font_color", Color(0.88, 0.90, 0.95, 1.0))
 	_transfer_export_step1_view.add_child(single_hdr)
@@ -545,7 +545,7 @@ func _build_save_transfer() -> void:
 
 	_transfer_export_scope_lbl = Label.new()
 	_transfer_export_scope_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_transfer_export_scope_lbl.add_theme_font_override("font", UiSkin.bold_font())
+	_transfer_export_scope_lbl.add_theme_font_override("font", UiSkin.system_ui_bold_font())
 	_transfer_export_scope_lbl.add_theme_font_size_override("font_size", 16)
 	_transfer_export_scope_lbl.add_theme_color_override("font_color", Color(0.90, 0.94, 1.0, 1.0))
 	_transfer_export_step2_view.add_child(_transfer_export_scope_lbl)
@@ -591,7 +591,7 @@ func _build_save_transfer() -> void:
 	_transfer_android_export_label = Label.new()
 	_transfer_android_export_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_transfer_android_export_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_transfer_android_export_label.add_theme_font_override("font", UiSkin.font())
+	_transfer_android_export_label.add_theme_font_override("font", UiSkin.system_ui_font())
 	_transfer_android_export_label.add_theme_font_size_override("font_size", 15)
 	_transfer_android_export_label.add_theme_color_override("font_color", Color(0.88, 0.92, 0.98, 1.0))
 	_transfer_android_export_box.add_child(_transfer_android_export_label)
@@ -612,7 +612,7 @@ func _build_save_transfer() -> void:
 	_transfer_android_fallback_hint.text = "当前未启用完整导出插件，「系统分享」已隐藏；请直接点击「保存到手机目录」或使用「局域网扫码传档」。"
 	_transfer_android_fallback_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_transfer_android_fallback_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_transfer_android_fallback_hint.add_theme_font_override("font", UiSkin.font())
+	_transfer_android_fallback_hint.add_theme_font_override("font", UiSkin.system_ui_font())
 	_transfer_android_fallback_hint.add_theme_font_size_override("font_size", 13)
 	_transfer_android_fallback_hint.add_theme_color_override("font_color", Color(0.86, 0.78, 0.56, 1.0))
 	_transfer_android_fallback_hint.visible = false
@@ -641,7 +641,7 @@ func _build_save_transfer() -> void:
 	_transfer_status.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	_transfer_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_transfer_status.custom_minimum_size = Vector2(0, 38)
-	_transfer_status.add_theme_font_override("font", UiSkin.font())
+	_transfer_status.add_theme_font_override("font", UiSkin.system_ui_font())
 	_transfer_status.add_theme_font_size_override("font_size", 14)
 	_transfer_status.add_theme_color_override("font_color", Color(0.84, 0.86, 0.90, 1.0))
 	col.add_child(_transfer_status)
@@ -1014,7 +1014,7 @@ func _refresh_lan_peers_ui(peers: Array) -> void:
 		var empty_lbl := Label.new()
 		empty_lbl.text = "正在扫描同局域网内已打开此页面的设备…（也可直接扫码上传）" if _lan_discovery_active else "局域网设备发现未运行。"
 		empty_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-		empty_lbl.add_theme_font_override("font", UiSkin.font())
+		empty_lbl.add_theme_font_override("font", UiSkin.system_ui_font())
 		empty_lbl.add_theme_font_size_override("font_size", 13)
 		empty_lbl.add_theme_color_override("font_color", Color(0.68, 0.74, 0.82, 1.0))
 		_lan_peers_box.add_child(empty_lbl)
@@ -1039,7 +1039,7 @@ func _refresh_lan_peers_ui(peers: Array) -> void:
 		lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 		lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-		lbl.add_theme_font_override("font", UiSkin.font())
+		lbl.add_theme_font_override("font", UiSkin.system_ui_font())
 		lbl.add_theme_font_size_override("font_size", 13)
 		lbl.add_theme_color_override("font_color", Color(0.92, 0.95, 1.0, 1.0))
 		row.add_child(lbl)

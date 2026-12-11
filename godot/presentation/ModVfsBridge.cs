@@ -137,13 +137,25 @@ public partial class ModVfsBridge : RefCounted
             bool hasSummary = summaryById.TryGetValue(entry.Id, out ModMountSummary? sum) && sum != null;
             string fullSrc = Path.GetFullPath(Path.Combine(fullModsDir, entry.SourcePath));
             bool isZip = entry.SourcePath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) && File.Exists(fullSrc);
+            ModZipInspectionResult? unmountedZipInspect = (!hasSummary && isZip) ? ModVfs.InspectZipArchive(fullSrc) : null;
             bool hasScripts = hasSummary
                 ? sum!.HasScripts
-                : (isZip && ModVfs.InspectZipArchive(fullSrc).HasScriptChanges);
+                : (unmountedZipInspect != null && unmountedZipInspect.HasScriptChanges);
             bool effectiveScripts = hasSummary && sum!.EffectiveScripts;
             bool likelyLang = hasSummary
                 ? sum!.IsLikelyLanguagePack
-                : (isZip && ModVfs.InspectZipArchive(fullSrc).IsLikelyLanguagePack);
+                : (unmountedZipInspect != null && unmountedZipInspect.IsLikelyLanguagePack);
+            var patchDirs = new Godot.Collections.Array();
+            if (hasSummary && sum!.NestedPatchDirs.Count > 0)
+            {
+                foreach (string d in sum.NestedPatchDirs)
+                    patchDirs.Add(d);
+            }
+            else if (unmountedZipInspect != null && unmountedZipInspect.NestedPatchDirs.Count > 0)
+            {
+                foreach (string d in unmountedZipInspect.NestedPatchDirs)
+                    patchDirs.Add(d);
+            }
 
             list.Add(new Godot.Collections.Dictionary
             {
@@ -161,6 +173,7 @@ public partial class ModVfsBridge : RefCounted
                 ["has_scripts"] = hasScripts,
                 ["effective_scripts"] = effectiveScripts,
                 ["is_likely_language_pack"] = likelyLang,
+                ["nested_patch_dirs"] = patchDirs,
                 ["error"] = hasSummary ? sum!.Error : "",
             });
         }
@@ -311,6 +324,9 @@ public partial class ModVfsBridge : RefCounted
         var fonts = new Godot.Collections.Array();
         foreach (string f in res.FontNames)
             fonts.Add(f);
+        var nestedPatches = new Godot.Collections.Array();
+        foreach (string p in res.NestedPatchDirs)
+            nestedPatches.Add(p);
         return new Godot.Collections.Dictionary
         {
             ["ok"] = res.Ok,
@@ -320,6 +336,7 @@ public partial class ModVfsBridge : RefCounted
             ["has_script_changes"] = res.HasScriptChanges,
             ["entry_count"] = res.EntryCount,
             ["fonts"] = fonts,
+            ["nested_patch_dirs"] = nestedPatches,
             ["error"] = res.Error,
         };
     }
@@ -390,6 +407,10 @@ public partial class ModVfsBridge : RefCounted
             ModConfigStore.NormalizeOrdersDescending(cfg.Mods);
             ModConfigStore.Save(modsDir, cfg);
 
+            var nestedPatches = new Godot.Collections.Array();
+            foreach (string p in inspect.NestedPatchDirs)
+                nestedPatches.Add(p);
+
             return new Godot.Collections.Dictionary
             {
                 ["ok"] = true,
@@ -400,12 +421,130 @@ public partial class ModVfsBridge : RefCounted
                 ["ignore_scripts"] = importedEntry.IgnoreScripts,
                 ["is_likely_language_pack"] = inspect.IsLikelyLanguagePack,
                 ["entry_count"] = inspect.EntryCount,
+                ["nested_patch_dirs"] = nestedPatches,
                 ["error"] = "",
             };
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             LastError = $"导入 Mod 失败: {ex.Message}";
+            return BuildImportError(LastError);
+        }
+    }
+
+    /// <summary>
+    /// Extracts a detected nested patch <c>Data/</c> subdirectory from an existing Mod into a standalone
+    /// overlay .zip placed directly above the parent Mod in priority order.
+    /// </summary>
+    public Godot.Collections.Dictionary ExtractNestedPatchZip(string modsDir, string modId, string patchDir)
+    {
+        LastError = "";
+        if (string.IsNullOrWhiteSpace(modsDir) || string.IsNullOrWhiteSpace(modId) || string.IsNullOrWhiteSpace(patchDir))
+        {
+            LastError = "缺少 Mod 或补丁子目录参数";
+            return BuildImportError(LastError);
+        }
+
+        try
+        {
+            ModConfigFileDto cfg = ModConfigStore.SyncWithDirectory(modsDir);
+            int parentIdx = cfg.Mods.FindIndex(m => string.Equals(m.Id, modId, StringComparison.OrdinalIgnoreCase));
+            if (parentIdx < 0)
+            {
+                LastError = "未找到指定的 Mod 条目";
+                return BuildImportError(LastError);
+            }
+            ModEntryDto parent = cfg.Mods[parentIdx];
+            if (!ModConfigStore.IsSafeRelativeSourcePath(parent.SourcePath))
+            {
+                LastError = "非法的 Mod 源路径";
+                return BuildImportError(LastError);
+            }
+
+            string fullModsDir = Path.GetFullPath(modsDir);
+            string fullSrc = Path.GetFullPath(Path.Combine(fullModsDir, parent.SourcePath));
+            string rootWithSep = fullModsDir.EndsWith(Path.DirectorySeparatorChar)
+                ? fullModsDir
+                : fullModsDir + Path.DirectorySeparatorChar;
+            StringComparison cmp = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            if (!fullSrc.StartsWith(rootWithSep, cmp))
+            {
+                LastError = "Mod 源路径越界";
+                return BuildImportError(LastError);
+            }
+
+            bool isDir = Directory.Exists(fullSrc);
+            bool isZip = !isDir && File.Exists(fullSrc) && parent.SourcePath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
+            if (!isDir && !isZip)
+            {
+                LastError = "源 Mod 文件或目录不存在";
+                return BuildImportError(LastError);
+            }
+
+            string patchLeaf = patchDir.Replace('\\', '/').Trim('/');
+            int slash = patchLeaf.LastIndexOf('/');
+            if (slash >= 0)
+                patchLeaf = patchLeaf[(slash + 1)..];
+            string rawOutName = $"{parent.Name} - {patchLeaf}.zip";
+            string safeFileName = ModConfigStore.SanitizeModFileName(rawOutName, requireZipExtension: true);
+            string targetFileName = ResolveUniqueFileName(fullModsDir, safeFileName);
+            string targetFullPath = Path.Combine(fullModsDir, targetFileName);
+
+            if (!ModVfs.TryExtractNestedPatchZip(fullSrc, isZip, patchDir, targetFullPath, out int entryCount, out string err))
+            {
+                LastError = string.IsNullOrWhiteSpace(err) ? "提取补丁层失败" : err;
+                return BuildImportError(LastError);
+            }
+
+            ModZipInspectionResult patchInspect = ModVfs.InspectZipArchive(targetFullPath);
+            cfg = ModConfigStore.SyncWithDirectory(modsDir);
+            parentIdx = cfg.Mods.FindIndex(m => string.Equals(m.Id, modId, StringComparison.OrdinalIgnoreCase));
+            int patchIdx = cfg.Mods.FindIndex(m => string.Equals(m.SourcePath, targetFileName, StringComparison.OrdinalIgnoreCase));
+            ModEntryDto patchEntry;
+            if (patchIdx >= 0)
+            {
+                patchEntry = cfg.Mods[patchIdx];
+                cfg.Mods.RemoveAt(patchIdx);
+                if (parentIdx > patchIdx)
+                    parentIdx--;
+            }
+            else
+            {
+                patchEntry = new ModEntryDto
+                {
+                    Id = ModConfigStore.MakeModId(targetFileName),
+                    Name = targetFileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+                        ? targetFileName[..^4]
+                        : targetFileName,
+                    SourcePath = targetFileName,
+                };
+            }
+            patchEntry.Enabled = true;
+            patchEntry.IgnoreScripts = false;
+            int insertIdx = parentIdx >= 0 ? parentIdx : 0;
+            cfg.Mods.Insert(insertIdx, patchEntry);
+            ModConfigStore.NormalizeOrdersDescending(cfg.Mods);
+            ModConfigStore.Save(modsDir, cfg);
+
+            return new Godot.Collections.Dictionary
+            {
+                ["ok"] = true,
+                ["id"] = patchEntry.Id,
+                ["name"] = patchEntry.Name,
+                ["source_path"] = patchEntry.SourcePath,
+                ["has_scripts"] = patchInspect.HasScriptChanges,
+                ["ignore_scripts"] = patchEntry.IgnoreScripts,
+                ["is_likely_language_pack"] = patchInspect.IsLikelyLanguagePack,
+                ["entry_count"] = entryCount,
+                ["nested_patch_dirs"] = new Godot.Collections.Array(),
+                ["error"] = "",
+            };
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            LastError = $"提取补丁层失败: {ex.Message}";
             return BuildImportError(LastError);
         }
     }
@@ -534,6 +673,7 @@ public partial class ModVfsBridge : RefCounted
         ["source_path"] = "",
         ["has_scripts"] = false,
         ["entry_count"] = 0,
+        ["nested_patch_dirs"] = new Godot.Collections.Array(),
         ["error"] = error,
     };
 

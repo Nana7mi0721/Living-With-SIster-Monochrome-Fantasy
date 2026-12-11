@@ -125,7 +125,7 @@ func _ready() -> void:
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	mouse_filter = Control.MOUSE_FILTER_STOP
 	var ui_theme := Theme.new()
-	ui_theme.default_font = UiSkin.font()
+	ui_theme.default_font = UiSkin.system_ui_font()
 	theme = ui_theme
 	_build_ui()
 	_refresh_data_status()
@@ -187,7 +187,7 @@ func _build_ui() -> void:
 		_detail.bbcode_enabled = true
 		_detail.fit_content = true
 		_detail.custom_minimum_size = Vector2(0, 80)
-		_detail.add_theme_font_override("normal_font", UiSkin.font())
+		_detail.add_theme_font_override("normal_font", UiSkin.system_ui_font())
 		column.add_child(_detail)
 		return
 
@@ -251,9 +251,9 @@ func _build_ui() -> void:
 	_detail.bbcode_enabled = true
 	_detail.fit_content = true
 	_detail.custom_minimum_size = Vector2(0, 150)
-	_detail.add_theme_font_override("normal_font", UiSkin.font())
-	_detail.add_theme_font_override("bold_font", UiSkin.bold_font())
-	_detail.add_theme_font_override("mono_font", UiSkin.font())
+	_detail.add_theme_font_override("normal_font", UiSkin.system_ui_font())
+	_detail.add_theme_font_override("bold_font", UiSkin.system_ui_bold_font())
+	_detail.add_theme_font_override("mono_font", UiSkin.system_ui_font())
 	column.add_child(_detail)
 
 

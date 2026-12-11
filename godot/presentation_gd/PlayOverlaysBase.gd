@@ -245,8 +245,10 @@ var _mods_dir := ""
 var _mods_bridge: Object = null
 var _mods_dirty := false
 var _mods_safe_boot_triggered := false
+var _mods_safe_boot_manual := false
 var _mods_picker_active := false
 var _safe_boot_root: Control
+var _safe_boot_body_label: Label
 var _safe_boot_open := false
 var _bg_resume_banner: PanelContainer
 var _bg_resume_continue_btn: Button
@@ -261,7 +263,7 @@ func _init() -> void:
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	z_index = 95
 	var ui_theme := Theme.new()
-	ui_theme.default_font = UiSkin.font()
+	ui_theme.default_font = UiSkin.system_ui_font()
 	theme = ui_theme
 	_build_toast()
 	_build_title_confirm()
@@ -270,10 +272,11 @@ func _init() -> void:
 func _build_toast() -> void:
 	_toast_label = Label.new()
 	_toast_label.name = "Toast"
-	_toast_label.position = Vector2(312, 64)
-	_toast_label.size = Vector2(400, 40)
+	_toast_label.position = Vector2(112, 64)
+	_toast_label.size = Vector2(800, 44)
 	_toast_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_toast_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_toast_label.add_theme_font_override("font", UiSkin.system_ui_font())
 	_toast_label.add_theme_font_size_override("font_size", 18)
 	_toast_label.add_theme_color_override("font_color", Color(1, 0.94, 0.75))
 	_toast_label.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.9))
@@ -289,7 +292,7 @@ func _build_toast() -> void:
 	_toast_action_btn.size = Vector2(160, 32)
 	_toast_action_btn.z_index = 96
 	_toast_action_btn.visible = false
-	_toast_action_btn.add_theme_font_override("font", UiSkin.bold_font())
+	_toast_action_btn.add_theme_font_override("font", UiSkin.system_ui_bold_font())
 	_toast_action_btn.add_theme_font_size_override("font_size", 14)
 	_toast_action_btn.pressed.connect(func() -> void:
 		var cb := _toast_action_cb
@@ -302,7 +305,7 @@ func _build_toast() -> void:
 	add_child(_toast_action_btn)
 
 
-func show_toast(text: String) -> void:
+func show_toast(text: String, duration_ms: int = 1500) -> void:
 	if _toast_label == null:
 		return
 	_toast_label.text = text
@@ -310,7 +313,7 @@ func show_toast(text: String) -> void:
 	_toast_action_cb = Callable()
 	if _toast_action_btn != null:
 		_toast_action_btn.visible = false
-	_toast_until = Time.get_ticks_msec() + 1500
+	_toast_until = Time.get_ticks_msec() + maxi(1500, duration_ms)
 
 
 func show_toast_with_action(text: String, action_label: String, callback: Callable, duration_ms: int = 5000) -> void:
@@ -373,7 +376,7 @@ func _build_bg_resume_banner() -> void:
 	lbl.text = "检测到上次后台进度"
 	lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	lbl.add_theme_font_override("font", UiSkin.bold_font())
+	lbl.add_theme_font_override("font", UiSkin.system_ui_bold_font())
 	lbl.add_theme_font_size_override("font_size", 15)
 	lbl.add_theme_color_override("font_color", Color(0.95, 0.97, 1.0, 1.0))
 	row.add_child(lbl)
@@ -488,7 +491,7 @@ func _build_backlog_overlay() -> void:
 	var header := Label.new()
 	_backlog_header = header
 	header.text = "消息回顾（最近 %d 条，只读；↑/↓ 或 W/S 行滚动，PageUp/PageDown 翻页）" % BACKLOG_LIMIT
-	header.add_theme_font_override("font", UiSkin.font())
+	header.add_theme_font_override("font", UiSkin.system_ui_font())
 	header.add_theme_font_size_override("font_size", 18)
 	column.add_child(header)
 
@@ -500,7 +503,7 @@ func _build_backlog_overlay() -> void:
 	_backlog_label = Label.new()
 	_backlog_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_backlog_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_backlog_label.add_theme_font_override("font", UiSkin.font())
+	_backlog_label.add_theme_font_override("font", UiSkin.system_ui_font())
 	_backlog_label.add_theme_font_size_override("font_size", 16)
 	_backlog_scroll.add_child(_backlog_label)
 
@@ -510,7 +513,7 @@ func _build_backlog_overlay() -> void:
 	var close_button := Button.new()
 	_backlog_close_btn = close_button
 	close_button.text = "关闭" if _touch_ui_enabled else "关闭（F9/Esc）"
-	close_button.add_theme_font_override("font", UiSkin.font())
+	close_button.add_theme_font_override("font", UiSkin.system_ui_font())
 	close_button.pressed.connect(close_backlog)
 	footer.add_child(close_button)
 	_sync_touch_hint_labels()
@@ -693,7 +696,7 @@ func _build_title_confirm() -> void:
 	var title := Label.new()
 	title.text = "返回标题？"
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	title.add_theme_font_override("font", UiSkin.bold_font())
+	title.add_theme_font_override("font", UiSkin.system_ui_bold_font())
 	title.add_theme_font_size_override("font_size", 26)
 	title.add_theme_color_override("font_color", Color(0.96, 0.97, 0.99, 1.0))
 	column.add_child(title)
@@ -704,7 +707,7 @@ func _build_title_confirm() -> void:
 	question.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	question.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	question.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	question.add_theme_font_override("font", UiSkin.font())
+	question.add_theme_font_override("font", UiSkin.system_ui_font())
 	question.add_theme_font_size_override("font_size", 18)
 	question.add_theme_color_override("font_color", Color(0.84, 0.86, 0.90, 1.0))
 	column.add_child(question)
@@ -1174,7 +1177,7 @@ static func _modal_button_boxes() -> Dictionary:
 
 static func _style_modal_button(btn: Button, boxes: Dictionary, min_size: Vector2 = Vector2(148, 44), font_size: int = 18) -> void:
 	btn.custom_minimum_size = min_size
-	btn.add_theme_font_override("font", UiSkin.font())
+	btn.add_theme_font_override("font", UiSkin.system_ui_font())
 	btn.add_theme_font_size_override("font_size", font_size)
 	btn.add_theme_color_override("font_color", Color(0.92, 0.94, 0.98, 1.0))
 	btn.add_theme_color_override("font_hover_color", Color(1.0, 1.0, 1.0, 1.0))
@@ -1250,7 +1253,7 @@ func _build_save_confirm() -> void:
 	_save_confirm_title = Label.new()
 	_save_confirm_title.text = "存档槽 1"
 	_save_confirm_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_save_confirm_title.add_theme_font_override("font", UiSkin.bold_font())
+	_save_confirm_title.add_theme_font_override("font", UiSkin.system_ui_bold_font())
 	_save_confirm_title.add_theme_font_size_override("font_size", 26)
 	_save_confirm_title.add_theme_color_override("font_color", Color(0.96, 0.97, 0.99, 1.0))
 	column.add_child(_save_confirm_title)
@@ -1260,7 +1263,7 @@ func _build_save_confirm() -> void:
 	_save_confirm_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	_save_confirm_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_save_confirm_label.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	_save_confirm_label.add_theme_font_override("font", UiSkin.font())
+	_save_confirm_label.add_theme_font_override("font", UiSkin.system_ui_font())
 	_save_confirm_label.add_theme_font_size_override("font_size", 18)
 	_save_confirm_label.add_theme_color_override("font_color", Color(0.84, 0.86, 0.90, 1.0))
 	column.add_child(_save_confirm_label)

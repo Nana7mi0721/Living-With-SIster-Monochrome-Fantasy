@@ -595,35 +595,52 @@ static func _ttf_table_checksum(data: PackedByteArray) -> int:
 
 ## Synthesizes a valid minimal TrueType font with only ASCII 'A' (U+0041) and NO CJK glyph 0x4E2D.
 static func _build_minimal_ascii_ttf() -> PackedByteArray:
+	return _build_minimal_empty_glyph_ttf(PackedInt32Array([0x0041]))
+
+
+## Synthesizes a valid minimal TrueType font mapping sorted [param codepoints] to zero-byte glyf outlines.
+static func _build_minimal_empty_glyph_ttf(codepoints: PackedInt32Array) -> PackedByteArray:
+	var cps: Array[int] = []
+	for cp in codepoints:
+		cps.append(int(cp))
+	cps.sort()
+	var seg_count := cps.size() + 1
+	var sub_len := 14 + seg_count * 8 + 2
 	var cmap := PackedByteArray()
-	cmap.resize(40)
+	cmap.resize(12 + sub_len)
 	_put_be16(cmap, 0, 0)     # version
 	_put_be16(cmap, 2, 1)     # numTables
 	_put_be16(cmap, 4, 3)     # platformID = Windows
 	_put_be16(cmap, 6, 1)     # encodingID = Unicode BMP
 	_put_be32(cmap, 8, 12)    # offset to subtable
-	# Format 4 subtable (2 segments: U+0041..'A' -> glyph 1, plus 0xFFFF sentinel)
+	var search_pow := 1
+	var entry_sel := 0
+	while search_pow * 2 <= seg_count:
+		search_pow *= 2
+		entry_sel += 1
 	_put_be16(cmap, 12, 4)    # format
-	_put_be16(cmap, 14, 28)   # length
+	_put_be16(cmap, 14, sub_len)
 	_put_be16(cmap, 16, 0)    # language
-	_put_be16(cmap, 18, 4)    # segCountX2 = 2 * 2
-	_put_be16(cmap, 20, 2)    # searchRange
-	_put_be16(cmap, 22, 1)    # entrySelector
-	_put_be16(cmap, 24, 0)    # rangeShift
-	_put_be16(cmap, 26, 0x0041) # endCode[0]
-	_put_be16(cmap, 28, 0xFFFF) # endCode[1]
-	_put_be16(cmap, 30, 0)      # reservedPad
-	_put_be16(cmap, 32, 0x0041) # startCode[0]
-	_put_be16(cmap, 34, 0xFFFF) # startCode[1]
-	_put_be16(cmap, 36, (1 - 0x0041) & 0xFFFF) # idDelta[0]
-	_put_be16(cmap, 38, 1)      # idDelta[1]
-	var tail := PackedByteArray()
-	tail.resize(4) # idRangeOffset[0..1] = 0
-	cmap.append_array(tail)
-	_put_be16(cmap, 14, 32) # subtable length = 44 - 12
+	_put_be16(cmap, 18, seg_count * 2)
+	_put_be16(cmap, 20, search_pow * 2)
+	_put_be16(cmap, 22, entry_sel)
+	_put_be16(cmap, 24, (seg_count - search_pow) * 2)
+	var end_off := 26
+	var start_off := end_off + seg_count * 2 + 2
+	var delta_off := start_off + seg_count * 2
+	for i in range(cps.size()):
+		var cp := cps[i]
+		var gid := i + 1
+		_put_be16(cmap, end_off + i * 2, cp)
+		_put_be16(cmap, start_off + i * 2, cp)
+		_put_be16(cmap, delta_off + i * 2, (gid - cp) & 0xFFFF)
+	_put_be16(cmap, end_off + cps.size() * 2, 0xFFFF)
+	_put_be16(cmap, start_off + cps.size() * 2, 0xFFFF)
+	_put_be16(cmap, delta_off + cps.size() * 2, 1)
+	var num_glyphs := cps.size() + 1
 
 	var glyf := PackedByteArray()
-	glyf.resize(4) # empty contours for .notdef and 'A'
+	glyf.resize(4) # empty contours for .notdef and mapped glyphs
 
 	var head := PackedByteArray()
 	head.resize(54)
@@ -643,21 +660,21 @@ static func _build_minimal_ascii_ttf() -> PackedByteArray:
 	_put_be32(hhea, 0, 0x00010000)
 	_put_be16(hhea, 4, 800)     # ascender
 	_put_be16(hhea, 6, (-200) & 0xFFFF) # descender
-	_put_be16(hhea, 10, 600)    # advanceWidthMax
-	_put_be16(hhea, 34, 2)      # numberOfHMetrics
+	_put_be16(hhea, 10, 1000)   # advanceWidthMax
+	_put_be16(hhea, 34, num_glyphs) # numberOfHMetrics
 
 	var hmtx := PackedByteArray()
-	hmtx.resize(8)
-	_put_be16(hmtx, 0, 500)
-	_put_be16(hmtx, 4, 600)
+	hmtx.resize(num_glyphs * 4)
+	for g in range(num_glyphs):
+		_put_be16(hmtx, g * 4, 1000 if g > 0 else 500)
 
 	var loca := PackedByteArray()
-	loca.resize(6) # 3 short offsets (numGlyphs + 1)
+	loca.resize((num_glyphs + 1) * 2) # all 0 offsets -> 0-byte glyf per glyph
 
 	var maxp := PackedByteArray()
 	maxp.resize(32)
 	_put_be32(maxp, 0, 0x00010000)
-	_put_be16(maxp, 4, 2) # numGlyphs = 2 (.notdef, 'A')
+	_put_be16(maxp, 4, num_glyphs)
 
 	var name_tbl := PackedByteArray()
 	var family := "TestNonCjk".to_ascii_buffer()
@@ -811,11 +828,77 @@ func _test_mod_vfs_and_font_integration(base: String, delta_pack_path: String, f
 	OS.set_environment("LWSMF_FONT_PATH", "")
 	UiSkin.set_mod_vfs(vfs)
 	var loaded_font: Font = UiSkin.font()
+	var loaded_bold_font: Font = UiSkin.bold_font()
 	var f_status: String = UiSkin.font_status()
 	if loaded_font == null or not f_status.begins_with("mod:daseson_test/noncjkmod.ttf"):
 		failures.append("UiSkin must accept non-CJK Mod font without 0x4E2D rejection (status=%s)" % f_status)
+	if loaded_bold_font == null or not loaded_bold_font.has_char(0x9ED1):
+		failures.append("UiSkin.bold_font() FontVariation must preserve CJK fallback for U+9ED1")
+
+	# 13d2. Empty-outline CJK Mod font triggers diagnostic detection while system UI font channel stays isolated.
+	var empty_cjk_root := base.path_join("mods_empty_cjk_test")
+	DirAccess.make_dir_recursive_absolute(empty_cjk_root)
+	var empty_cjk_ttf := _build_minimal_empty_glyph_ttf(PackedInt32Array([0x0041, 0x542F, 0x6863, 0x9ED1]))
+	var detected_empty := UiSkin.detect_ttf_empty_outline_chars(empty_cjk_ttf, PackedInt32Array([0x9ED1, 0x542F, 0x6863]))
+	if detected_empty.size() != 3:
+		failures.append("UiSkin.detect_ttf_empty_outline_chars must detect empty-outline CJK glyphs (got %s)" % str(detected_empty))
+	var empty_mod_zip := empty_cjk_root.path_join("empty_cjk_mod.zip")
+	var zp_ec := ZIPPacker.new()
+	if zp_ec.open(empty_mod_zip) == OK:
+		zp_ec.start_file("EmptyCjkMod/Data/EmptyCjk.ttf")
+		zp_ec.write_file(empty_cjk_ttf)
+		zp_ec.close_file()
+		zp_ec.close()
+	var empty_vfs = ModVfsBridge.new()
+	if empty_vfs.MountFromModsDir(empty_cjk_root, false) and empty_vfs.MountedModCount == 1:
+		UiSkin.set_mod_vfs(empty_vfs)
+		var mod_story_font: Font = UiSkin.font()
+		var sys_font: Font = UiSkin.system_ui_font()
+		var sys_bold_font: Font = UiSkin.system_ui_bold_font()
+		if UiSkin.mod_font_empty_cjk_samples().size() < 3:
+			failures.append("UiSkin must record empty-outline CJK samples when loading defective Mod font (got %s)" % str(UiSkin.mod_font_empty_cjk_samples()))
+		if sys_font == null or sys_bold_font == null or sys_font == mod_story_font:
+			failures.append("UiSkin.system_ui_font() must stay isolated from mounted Mod font")
+		for probe_cp in [0x9ED1, 0x542F, 0x6863]:
+			if not sys_font.has_char(probe_cp) or not sys_bold_font.has_char(probe_cp):
+				failures.append("UiSkin system UI font missing U+%04X while Mod font mounted" % probe_cp)
+		empty_vfs.Close()
+	else:
+		failures.append("failed to mount empty-outline CJK test Mod")
 	UiSkin.set_mod_vfs(null)
 	OS.set_environment("LWSMF_FONT_PATH", prev_font_env)
+
+	# 13d3. Multi-Data patch archive detection & one-click ExtractNestedPatchZip overlay in ModVfsBridge.
+	var multi_dir := base.path_join("mods_multi_patch_test")
+	DirAccess.make_dir_recursive_absolute(multi_dir)
+	var multi_src_zip := base.path_join("multi_source_bundle.zip")
+	var zp_mp := ZIPPacker.new()
+	if zp_mp.open(multi_src_zip) == OK:
+		zp_mp.start_file("BundleMod/Data/Picture/base.png")
+		zp_mp.write_file(mod_img_base.save_png_to_buffer())
+		zp_mp.close_file()
+		zp_mp.start_file("BundleMod/Compat Patch/Data/Kitsune/marker.png")
+		zp_mp.write_file(mod_img_title.save_png_to_buffer())
+		zp_mp.close_file()
+		zp_mp.close()
+	var mp_bridge = ModVfsBridge.new()
+	var mp_inspect: Dictionary = mp_bridge.InspectZipForMod(multi_src_zip)
+	var mp_patches: Array = mp_inspect.get("nested_patch_dirs", [])
+	if mp_patches.size() != 1 or str(mp_patches[0]) != "Compat Patch":
+		failures.append("InspectZipForMod must surface nested_patch_dirs=['Compat Patch'] (got %s)" % str(mp_inspect))
+	var mp_imp: Dictionary = mp_bridge.ImportModZip(multi_dir, multi_src_zip, "BundleMod.zip")
+	if not bool(mp_imp.get("ok", false)) or (mp_imp.get("nested_patch_dirs", []) as Array).size() != 1:
+		failures.append("ImportModZip must return nested_patch_dirs for multi-Data Mod (got %s)" % str(mp_imp))
+	var parent_id := str(mp_imp.get("id", ""))
+	var mp_ext: Dictionary = mp_bridge.ExtractNestedPatchZip(multi_dir, parent_id, "Compat Patch")
+	if not bool(mp_ext.get("ok", false)) or int(mp_ext.get("entry_count", 0)) != 1:
+		failures.append("ExtractNestedPatchZip must extract overlay .zip (got %s)" % str(mp_ext))
+	var mp_list: Array = mp_bridge.GetModList(multi_dir)
+	if mp_list.size() < 2 or str((mp_list[0] as Dictionary).get("id", "")) != str(mp_ext.get("id", "")):
+		failures.append("Extracted patch overlay must be inserted directly above parent Mod (list=%s)" % str(mp_list))
+	if not mp_bridge.MountFromModsDir(multi_dir, false) or not mp_bridge.HasFile("Data/Kitsune/marker.png"):
+		failures.append("Mounted extracted patch overlay must expose Data/Kitsune/marker.png")
+	mp_bridge.Close()
 
 	# 13e. Safe Boot marker + ImportModZip atomic install without extraction.
 	var import_dest := base.path_join("mods_import_dest")

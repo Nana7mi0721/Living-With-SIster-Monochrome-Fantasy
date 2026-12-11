@@ -142,6 +142,8 @@ public partial class VmController : Node, IHost, IVmSession
     /// <summary>Opcode 250 store loaded from game_data/database.json.</summary>
     public GameDatabase? DatabaseStore { get; private set; }
 
+    private readonly VirtualGameDataIndex _virtualGameData = new();
+
     /// <summary>Last human-readable load failure on this bridge.</summary>
     public string LastError { get; private set; } = "";
 
@@ -166,6 +168,7 @@ public partial class VmController : Node, IHost, IVmSession
     public bool LoadPrograms(string? path = null)
     {
         LastError = "";
+        _virtualGameData.Clear();
         try
         {
             if (string.IsNullOrEmpty(path))
@@ -224,6 +227,15 @@ public partial class VmController : Node, IHost, IVmSession
                 }
                 GD.Print($"[VmController] Loaded database from {DatabaseStore.SourcePath}.");
             }
+            List<string>? modMapFiles = null;
+            if (modData != null && modData.Maps.Count > 0)
+            {
+                modMapFiles = new List<string>(modData.Maps.Count);
+                foreach (WolfParsedMap m in modData.Maps)
+                    modMapFiles.Add(m.File);
+            }
+            _virtualGameData.RegisterLoadedPrograms(path, programs.Count > 0, modMapFiles);
+            _virtualGameData.RegisterLoadedDatabase(DatabaseStore);
             return true;
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException
@@ -231,6 +243,7 @@ public partial class VmController : Node, IHost, IVmSession
         {
             LastError = ex.Message;
             DatabaseStore = null;
+            _virtualGameData.Clear();
             ProgramLoader.ClearModOverlay();
             MapTileData.ClearModOverlay();
             Vm.LenientUnknownOpcode = false;
@@ -1926,6 +1939,9 @@ public partial class VmController : Node, IHost, IVmSession
             if (MediaPak.Has(logicalSlash) || MediaPak.HasDir(logicalSlash))
                 return true;
         }
+
+        if (_virtualGameData.Exists(raw))
+            return true;
 
         if (!string.IsNullOrEmpty(AssetRoot) && strippedSegs.Length > 0)
         {

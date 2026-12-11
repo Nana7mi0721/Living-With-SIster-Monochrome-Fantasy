@@ -84,7 +84,7 @@ func _open_export_step1() -> void:
 			var empty_lbl := Label.new()
 			empty_lbl.text = "当前存档目录没有可导出的单个槽位。"
 			empty_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-			empty_lbl.add_theme_font_override("font", UiSkin.font())
+			empty_lbl.add_theme_font_override("font", UiSkin.system_ui_font())
 			empty_lbl.add_theme_font_size_override("font_size", 15)
 			empty_lbl.add_theme_color_override("font_color", Color(0.68, 0.72, 0.78, 1.0))
 			_transfer_export_slot_list.add_child(empty_lbl)
@@ -476,12 +476,16 @@ func present_import_batch(batch: Dictionary) -> void:
 					if bool(mod_res.get("ok", false)):
 						var mod_name := str(mod_res.get("name", orig_leaf))
 						var has_scripts := bool(mod_res.get("has_scripts", false))
+						var status_text := str(mod_res.get("status_text", ""))
 						if _transfer_status != null:
-							_transfer_status.text = (
-								"已识别并导入 Mod「%s」（含脚本/数据包，当前仅生效图音与字体），请打开「Mod 管理」重载或重启生效。" % mod_name
-								if has_scripts
-								else "已识别并导入纯资产 Mod「%s」（原版存档直接互通），请打开「Mod 管理」重载或重启生效。" % mod_name
-							)
+							if not status_text.is_empty():
+								_transfer_status.text = status_text
+							else:
+								_transfer_status.text = (
+									"已识别并导入脚本 Mod「%s」，请打开「Mod 管理」重载或重启生效。" % mod_name
+									if has_scripts
+									else "已识别并导入纯资产 Mod「%s」（原版存档直接互通），请打开「Mod 管理」重载或重启生效。" % mod_name
+								)
 						show_toast("已导入 Mod：%s" % mod_name)
 					elif _transfer_status != null:
 						_transfer_status.text = "Mod 导入失败：%s" % str(mod_res.get("error", "未知错误"))
@@ -771,12 +775,16 @@ func _on_transfer_file_selected(path: String) -> void:
 				if bool(mod_res.get("ok", false)):
 					var mod_name := str(mod_res.get("name", orig_leaf))
 					var has_scripts := bool(mod_res.get("has_scripts", false))
+					var status_text := str(mod_res.get("status_text", ""))
 					if _transfer_status != null:
-						_transfer_status.text = (
-							"已识别并导入 Mod「%s」（含脚本/数据包，当前仅生效图音与字体），请打开「Mod 管理」重载或重启生效。" % mod_name
-							if has_scripts
-							else "已识别并导入纯资产 Mod「%s」（原版存档直接互通），请打开「Mod 管理」重载或重启生效。" % mod_name
-						)
+						if not status_text.is_empty():
+							_transfer_status.text = status_text
+						else:
+							_transfer_status.text = (
+								"已识别并导入脚本 Mod「%s」，请打开「Mod 管理」重载或重启生效。" % mod_name
+								if has_scripts
+								else "已识别并导入纯资产 Mod「%s」（原版存档直接互通），请打开「Mod 管理」重载或重启生效。" % mod_name
+							)
 					show_toast("已导入 Mod：%s" % mod_name)
 				elif _transfer_status != null:
 					_transfer_status.text = "Mod 导入失败：%s" % str(mod_res.get("error", "未知错误"))

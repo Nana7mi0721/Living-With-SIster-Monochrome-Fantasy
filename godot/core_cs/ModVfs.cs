@@ -23,6 +23,7 @@ public sealed class ModMountSummary
     public bool HasScripts { get; init; }
     public bool EffectiveScripts { get; init; }
     public bool IsLikelyLanguagePack { get; init; }
+    public List<string> NestedPatchDirs { get; init; } = new();
     public string Error { get; init; } = "";
 }
 
@@ -56,6 +57,7 @@ public sealed class ModZipInspectionResult
     public bool IsLikelyLanguagePack { get; init; }
     public int EntryCount { get; init; }
     public List<string> FontNames { get; init; } = new();
+    public List<string> NestedPatchDirs { get; init; } = new();
     public string Error { get; init; } = "";
 }
 
@@ -185,6 +187,7 @@ public sealed class ModVfs : IDisposable
         public bool HasScripts { get; set; }
         public bool EffectiveScripts { get; set; }
         public bool IsLikelyLanguagePack { get; set; }
+        public List<string> NestedPatchDirs { get; } = new();
         public int FileCount { get; set; }
         public HashSet<string> SeenLogicalKeys { get; } = new(StringComparer.Ordinal);
         public int WinningFiles { get; set; }
@@ -336,15 +339,17 @@ public sealed class ModVfs : IDisposable
                 {
                     bool hasScripts;
                     bool likelyLang;
+                    List<string> nestedPatchDirs;
                     if (isZip)
                     {
                         ModZipInspectionResult inspect = InspectZipArchive(fullSource);
                         hasScripts = inspect.HasScriptChanges;
                         likelyLang = inspect.IsLikelyLanguagePack;
+                        nestedPatchDirs = inspect.NestedPatchDirs;
                     }
                     else
                     {
-                        InspectDirectoryHeuristics(fullSource, out hasScripts, out likelyLang);
+                        InspectDirectoryHeuristics(fullSource, out hasScripts, out likelyLang, out nestedPatchDirs);
                     }
                     _summaries.Add(new ModMountSummary
                     {
@@ -359,6 +364,7 @@ public sealed class ModVfs : IDisposable
                         HasScripts = hasScripts,
                         EffectiveScripts = false,
                         IsLikelyLanguagePack = likelyLang,
+                        NestedPatchDirs = nestedPatchDirs,
                     });
                     continue;
                 }
@@ -382,6 +388,7 @@ public sealed class ModVfs : IDisposable
                         HasScripts = mount.HasScripts,
                         EffectiveScripts = mount.EffectiveScripts,
                         IsLikelyLanguagePack = mount.IsLikelyLanguagePack,
+                        NestedPatchDirs = new List<string>(mount.NestedPatchDirs),
                     });
                     rank++;
                 }
@@ -809,6 +816,7 @@ public sealed class ModVfs : IDisposable
             }
 
             List<string> strippedPaths = StripCommonWrapperDirs(rawFilePaths);
+            List<string> nestedPatchDirs = DetectNestedPatchDataDirs(strippedPaths);
             bool hasSave = false;
             bool hasMod = false;
             bool hasScripts = false;
@@ -881,6 +889,7 @@ public sealed class ModVfs : IDisposable
                 IsLikelyLanguagePack = likelyLangPack,
                 EntryCount = rawFilePaths.Count,
                 FontNames = fonts,
+                NestedPatchDirs = nestedPatchDirs,
                 Error = "",
             };
         }
@@ -993,6 +1002,7 @@ public sealed class ModVfs : IDisposable
             foreach (var item in rawItems)
                 relOnly.Add(item.SafeRel);
             List<string> stripped = StripCommonWrapperDirs(relOnly);
+            source.NestedPatchDirs.AddRange(DetectNestedPatchDataDirs(stripped));
 
             FileRecord? modBestFont = null;
             int modBestFontDepth = int.MaxValue;
@@ -1663,16 +1673,288 @@ public sealed class ModVfs : IDisposable
         return false;
     }
 
-    private static void InspectDirectoryHeuristics(string dirPath, out bool hasScripts, out bool likelyLangPack)
+    /// <summary>
+    /// Scans wrapper-stripped relative paths for multiple independent <c>Data/</c> roots
+    /// (for example <c>Data/</c> alongside <c>Kagura Compatibility Patch/Data/</c> or <c>Hotfix/Data/</c>).
+    /// Subpaths inside an existing <c>Data/</c> subtree are excluded. Returns an empty list when
+    /// at most one distinct <c>Data/</c> root exists so single-Data mods keep zero-extraction behavior.
+    /// </summary>
+    public static List<string> DetectNestedPatchDataDirs(List<string> strippedPaths)
+    {
+        if (strippedPaths == null || strippedPaths.Count == 0)
+            return new List<string>();
+
+        var rootsByLower = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string rel in strippedPaths)
+        {
+            if (string.IsNullOrEmpty(rel))
+                continue;
+            string[] parts = rel.Split('/');
+            for (int i = 0; i < parts.Length - 1; i++)
+            {
+                if (!string.Equals(parts[i], "data", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                string prefix = i == 0 ? "" : string.Join('/', parts, 0, i);
+                rootsByLower.TryAdd(prefix, prefix);
+                break;
+            }
+        }
+
+        if (rootsByLower.Count < 2)
+            return new List<string>();
+
+        bool hasTopLevelData = rootsByLower.ContainsKey("");
+        var result = new List<string>(rootsByLower.Count);
+        foreach (var kv in rootsByLower)
+        {
+            if (hasTopLevelData && kv.Value.Length == 0)
+                continue;
+            result.Add(kv.Value);
+        }
+        result.Sort(StringComparer.OrdinalIgnoreCase);
+        return result;
+    }
+
+    /// <summary>
+    /// Extracts one detected nested patch <c>Data/</c> subtree from a Mod .zip or directory
+    /// into a standalone atomic overlay .zip whose entries start at <c>Data/...</c>.
+    /// </summary>
+    public static bool TryExtractNestedPatchZip(
+        string sourcePath,
+        bool isZip,
+        string patchDir,
+        string destZipPath,
+        out int entryCount,
+        out string error)
+    {
+        entryCount = 0;
+        error = "";
+        if (string.IsNullOrWhiteSpace(sourcePath) || string.IsNullOrWhiteSpace(destZipPath))
+        {
+            error = "无效的源路径或目标路径";
+            return false;
+        }
+        if (!IsSafeArchiveEntryPath(patchDir, out string safePatchDir))
+        {
+            error = "非法的补丁子目录路径";
+            return false;
+        }
+
+        string tempPath = $"{destZipPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            var rawItems = new List<(string SafeRel, string RawLocator, long SizeBytes)>();
+            if (isZip)
+            {
+                if (!File.Exists(sourcePath))
+                {
+                    error = "源 Mod ZIP 不存在";
+                    return false;
+                }
+                using var fs = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                using var srcArchive = new ZipArchive(fs, ZipArchiveMode.Read, leaveOpen: false);
+                if (srcArchive.Entries.Count > MaxZipEntriesPerArchive)
+                {
+                    error = $"ZIP 条目数超出上限 ({MaxZipEntriesPerArchive})";
+                    return false;
+                }
+                foreach (ZipArchiveEntry ze in srcArchive.Entries)
+                {
+                    string fullName = ze.FullName;
+                    if (string.IsNullOrEmpty(fullName) || fullName.EndsWith('/') || fullName.EndsWith('\\'))
+                        continue;
+                    if (!IsSafeArchiveEntryPath(fullName, out string safeRel))
+                    {
+                        error = $"检测到不安全的 ZIP 路径条目: {fullName}";
+                        return false;
+                    }
+                    if (IsIgnorableEntry(safeRel))
+                        continue;
+                    rawItems.Add((safeRel, fullName, ze.Length));
+                }
+
+                List<string> relOnly = new(rawItems.Count);
+                foreach (var item in rawItems)
+                    relOnly.Add(item.SafeRel);
+                List<string> stripped = StripCommonWrapperDirs(relOnly);
+                List<string> validPatches = DetectNestedPatchDataDirs(stripped);
+                if (!ContainsIgnoreCase(validPatches, safePatchDir))
+                {
+                    error = $"未在归档中检测到补丁子目录: {safePatchDir}";
+                    return false;
+                }
+
+                string targetPrefix = safePatchDir + "/data/";
+                string? destDir = Path.GetDirectoryName(destZipPath);
+                if (!string.IsNullOrEmpty(destDir))
+                    Directory.CreateDirectory(destDir);
+
+                using (var outFs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                using (var outArchive = new ZipArchive(outFs, ZipArchiveMode.Create, leaveOpen: false))
+                {
+                    var written = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < rawItems.Count; i++)
+                    {
+                        string rel = stripped[i];
+                        if (!rel.StartsWith(targetPrefix, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        string inner = rel[targetPrefix.Length..];
+                        if (inner.Length == 0 || !IsSafeArchiveEntryPath(inner, out string safeInner))
+                            continue;
+                        if (rawItems[i].SizeBytes < 0 || rawItems[i].SizeBytes > MaxEmbeddedWolfBytes)
+                        {
+                            error = $"补丁条目大小超出限制: {safeInner}";
+                            return false;
+                        }
+                        string outEntryName = "Data/" + safeInner;
+                        if (!written.Add(outEntryName))
+                            continue;
+                        ZipArchiveEntry? srcEntry = srcArchive.GetEntry(rawItems[i].RawLocator);
+                        if (srcEntry == null)
+                            continue;
+                        CompressionLevel level = IsPrecompressedExtension(GetLowerExtension(safeInner))
+                            ? CompressionLevel.NoCompression
+                            : CompressionLevel.Fastest;
+                        ZipArchiveEntry dstEntry = outArchive.CreateEntry(outEntryName, level);
+                        using Stream inStream = srcEntry.Open();
+                        using Stream outStream = dstEntry.Open();
+                        CopyBounded(inStream, outStream, MaxEmbeddedWolfBytes);
+                        entryCount++;
+                    }
+                }
+            }
+            else
+            {
+                if (!Directory.Exists(sourcePath))
+                {
+                    error = "源 Mod 目录不存在";
+                    return false;
+                }
+                foreach (string filePath in Directory.EnumerateFiles(sourcePath, "*", SearchOption.AllDirectories))
+                {
+                    string rel = Path.GetRelativePath(sourcePath, filePath);
+                    if (!IsSafeArchiveEntryPath(rel, out string safeRel) || IsIgnorableEntry(safeRel))
+                        continue;
+                    long size = 0;
+                    try { size = new FileInfo(filePath).Length; } catch { }
+                    rawItems.Add((safeRel, filePath, size));
+                }
+                rawItems.Sort((a, b) => string.Compare(a.SafeRel, b.SafeRel, StringComparison.OrdinalIgnoreCase));
+
+                List<string> relOnly = new(rawItems.Count);
+                foreach (var item in rawItems)
+                    relOnly.Add(item.SafeRel);
+                List<string> stripped = StripCommonWrapperDirs(relOnly);
+                List<string> validPatches = DetectNestedPatchDataDirs(stripped);
+                if (!ContainsIgnoreCase(validPatches, safePatchDir))
+                {
+                    error = $"未在目录中检测到补丁子目录: {safePatchDir}";
+                    return false;
+                }
+
+                string targetPrefix = safePatchDir + "/data/";
+                string? destDir = Path.GetDirectoryName(destZipPath);
+                if (!string.IsNullOrEmpty(destDir))
+                    Directory.CreateDirectory(destDir);
+
+                using (var outFs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                using (var outArchive = new ZipArchive(outFs, ZipArchiveMode.Create, leaveOpen: false))
+                {
+                    var written = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < rawItems.Count; i++)
+                    {
+                        string rel = stripped[i];
+                        if (!rel.StartsWith(targetPrefix, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        string inner = rel[targetPrefix.Length..];
+                        if (inner.Length == 0 || !IsSafeArchiveEntryPath(inner, out string safeInner))
+                            continue;
+                        if (rawItems[i].SizeBytes < 0 || rawItems[i].SizeBytes > MaxEmbeddedWolfBytes)
+                        {
+                            error = $"补丁条目大小超出限制: {safeInner}";
+                            return false;
+                        }
+                        string outEntryName = "Data/" + safeInner;
+                        if (!written.Add(outEntryName))
+                            continue;
+                        CompressionLevel level = IsPrecompressedExtension(GetLowerExtension(safeInner))
+                            ? CompressionLevel.NoCompression
+                            : CompressionLevel.Fastest;
+                        ZipArchiveEntry dstEntry = outArchive.CreateEntry(outEntryName, level);
+                        using var inStream = new FileStream(rawItems[i].RawLocator, FileMode.Open, FileAccess.Read, FileShare.Read);
+                        using Stream outStream = dstEntry.Open();
+                        CopyBounded(inStream, outStream, MaxEmbeddedWolfBytes);
+                        entryCount++;
+                    }
+                }
+            }
+
+            if (entryCount == 0)
+            {
+                if (File.Exists(tempPath))
+                    File.Delete(tempPath);
+                error = $"补丁子目录 {safePatchDir}/Data 中没有可提取的文件";
+                return false;
+            }
+
+            File.Move(tempPath, destZipPath, overwrite: true);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            if (File.Exists(tempPath))
+            {
+                try { File.Delete(tempPath); } catch { }
+            }
+            error = ex.Message;
+            entryCount = 0;
+            return false;
+        }
+    }
+
+    private static bool ContainsIgnoreCase(List<string> items, string target)
+    {
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (string.Equals(items[i], target, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool IsPrecompressedExtension(string lowerExt) =>
+        lowerExt is ".png" or ".jpg" or ".jpeg" or ".webp" or ".ogg" or ".mp3" or ".wolf" or ".zip";
+
+    private static void CopyBounded(Stream input, Stream output, long maxBytes)
+    {
+        byte[] buf = new byte[65536];
+        long total = 0;
+        int n;
+        while ((n = input.Read(buf, 0, buf.Length)) > 0)
+        {
+            total += n;
+            if (total > maxBytes)
+                throw new InvalidDataException($"条目解压后超过上限 ({maxBytes} bytes)");
+            output.Write(buf, 0, n);
+        }
+    }
+
+    private static void InspectDirectoryHeuristics(
+        string dirPath,
+        out bool hasScripts,
+        out bool likelyLangPack,
+        out List<string> nestedPatchDirs)
     {
         hasScripts = false;
         likelyLangPack = false;
+        nestedPatchDirs = new List<string>();
         bool hasBasicDataWolf = false;
         bool hasMapDataWolf = false;
         bool hasStoryIni = false;
         bool hasLangDir = false;
         bool hasFont = false;
         int fileCount = 0;
+        var safeRels = new List<string>();
         try
         {
             foreach (string file in Directory.EnumerateFiles(dirPath, "*", SearchOption.AllDirectories))
@@ -1687,13 +1969,21 @@ public sealed class ModVfs : IDisposable
                 if (leaf == "basicdata.wolf") hasBasicDataWolf = true;
                 if (leaf == "mapdata.wolf") hasMapDataWolf = true;
                 if (leaf == "story.ini") hasStoryIni = true;
-                string rel = Path.GetRelativePath(dirPath, file).Replace('\\', '/').ToLowerInvariant();
+                string rawRel = Path.GetRelativePath(dirPath, file);
+                if (IsSafeArchiveEntryPath(rawRel, out string safeRel) && !IsIgnorableEntry(safeRel))
+                    safeRels.Add(safeRel);
+                string rel = rawRel.Replace('\\', '/').ToLowerInvariant();
                 rel = StripLeadingDataPrefix(rel);
                 int slash = rel.IndexOf('/');
                 if (slash > 0 && LanguageTopDirs.Contains(rel[..slash]))
                     hasLangDir = true;
             }
             likelyLangPack = DetectLikelyLanguagePack(hasBasicDataWolf, hasMapDataWolf, hasStoryIni, hasLangDir, hasFont, fileCount);
+            if (safeRels.Count > 0)
+            {
+                List<string> stripped = StripCommonWrapperDirs(safeRels);
+                nestedPatchDirs = DetectNestedPatchDataDirs(stripped);
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
