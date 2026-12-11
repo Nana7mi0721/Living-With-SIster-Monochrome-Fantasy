@@ -4,6 +4,21 @@
 
 ---
 
+## [Unreleased]
+
+### Mod 字体隔离、防锁死逃生口与补丁提取（`c16d2cc`）
+- **系统 UI 字体通道隔离与空轮廓检测**：`UiSkin` 新增与剧情/Mod 完全隔离的 `system_ui_font()` / `system_ui_bold_font()` 通道及 `FontVariation` 粗体回退修复，全部覆盖浮层统一切换至系统 UI 字体；新增纯 GDScript TTF `cmap`/`loca` 空轮廓 CJK 字形检测（识别映射为 0 字节轮廓的缺字并输出明确提示）。
+- **Mod 管理双行卡片与防锁死逃生口**：`PlayOverlaysMods` 改为双行卡片布局，消除长文件名裁切「删除」按钮的问题；挂载任意 Mod 时移动端标题左上角「菜单」按钮保持可见可点，PC 端挂载脚本 Mod 启动弹出 `Shift+F8` 管理提示，Windows 冷启动按住 `Shift`（或 `LWSMF_SAFE_BOOT=1`）可强制进入安全模式跳过全部 Mod。
+- **多 `Data/` 补丁层探测与一键提取**：`ModVfs` / `ModVfsBridge` 自动识别压缩包内主 `Data/` 之外的可选补丁子目录（`nested_patch_dirs`），并在 Mod 卡片提供一键「提取补丁层」生成并置于主 Mod 之上的独立叠加层。
+- **动态原版路径存在性映射**：`ProgramLoader` 新增 `VirtualGameDataIndex`，在 `VmController.FileExists` 中动态映射已加载 `game_data/*.json` 对应的原版 `BasicData/*.dat` 与 `MapData/*.mps` 路径。
+
+### 性能优化、脱敏诊断、互动体验与局域网直连（`44480b0`–`942aaf8`）
+- **移动端后台保活与渲染/加载性能**：新增 iOS `bg_resume` 存活快照与激进后台内存裁剪（清理音频缓存与贴图缓冲池）、空闲自动降帧（Idle FPS Throttle）、异步贴图预取及帧内脏矩形合批（Frame Dirty Batching）。
+- **交互体验、Mod 冲突预览与零二维码局域网直连**：新增双指捏合 / 双指上滑纯净隐藏对话框与叠加 UI 赏析 CG（再次轻点仅恢复不误触推进）；Mod 管理新增冲突预览与覆盖文件列表；局域网传档新增 UDP 自动发现与 6 位配对码直连拉取（覆盖前预览确认）。
+- **稳定性、CI 与发版自动化**：完善 `.bak` 自动回退提醒；新增 `Shift+F12`（及移动端快捷菜单）一键复制并导出脱敏诊断报告至 `user://diagnostics/`；新增 `UnifiedGdTestRunner` 加速 `godot_check.sh` 并发测试通道；CI 拆分为 `python-and-lint` / `dotnet-check`，并新增 `release-tag.yml` 及 `extract_release_notes.py`、`generate_release_checksums.py`。
+
+---
+
 ## [0.1.1] - 2026-12-06
 
 ### 媒体瘦身、移动端热修与试验性 Mod 支持
@@ -14,10 +29,10 @@
   - 纯 C# 原生解析 `CommonEvent.dat`、`DataBase*.dat`、`SysDatabase.dat`、`TileSetData.dat`、`Game.dat` 与 `MapData/*.mps` 覆盖（含 `.cache/<script_hash>/` 增量缓存），支持 `op 122 mode=0x0500`、`op 402`、动态特征码定位 `PATCH-02`、`ignore_scripts` 语言包开关及按脚本指纹隔离的独立存档 Profile。
 
 ### 发版后整改（D-125 / D-126）
-- **ScriptedInput 与 VM 语义解耦（D-125）**：新增 `DeterministicRng` / `AutoBattleCommands` / `LegacyOracleCompatMode` 显式开关，玩家路径恢复真实 WOLF 语义；`tools/godot_check.sh` 增加 live-semantics M4 长路线门禁；游戏专用补丁集中至 `GameSpecificPatches.cs` 并登记 `docs/godot/DEVIATIONS.md`。
+- **ScriptedInput 与 VM 语义解耦（D-125）**：新增 `DeterministicRng` / `AutoBattleCommands` / `LegacyOracleCompatMode` 显式开关，玩家路径恢复真实 WOLF 语义；`tools/godot_check.sh` 增加 live-semantics M4 长路线门禁；游戏专用补丁集中登记至 `godot/core_cs/GameSpecificPatches.cs`。
 - **局域网传档服务加固**：按 IP / 全局连续 403 熔断（`429` + `Retry-After`）、`POST /upload` 仅接受 `X-Upload-Token` 请求头、请求体上限收紧至 128 MiB + 4 MiB，并新增回归测试。
 - **Rust workspace 归档（D-126）**：完整 Rust workspace 归档至 `rust-oracle` 分支（标签 `archive/rust-oracle-v0.1`）；主分支移除 `Cargo.toml` / `Cargo.lock` / `rust-toolchain.toml` / `crates/` / Rust CI job 与 `tools/refresh_m4_oracle.sh`，此后不再与 Rust 代码同步。
-- **测试与文档基线**：新增 7 份零售 `.sav` 脱敏检查点基线、纯 C# `core_cs.Tests` CI 单测与 `docs/godot/DEVIATIONS.md` 偏离清单；README / README_EN / DISCLAIMER 的媒体与版权口径统一为“仓库源码与 Git 包体无明文商业媒体，官方安装包在打包阶段携带 `game_data/` 与 `media.pak`”。
+- **测试与文档基线**：新增 7 份零售 `.sav` 脱敏检查点基线、纯 C# `core_cs.Tests` CI 单测与 `godot/core_cs/GameSpecificPatches.cs` 偏离登记清单；README / README_EN / DISCLAIMER 的媒体与版权口径统一为“仓库源码与 Git 包体无明文商业媒体，官方安装包在打包阶段携带 `game_data/` 与 `media.pak`”。
 - **仓库卫生**：移除 `docs/vendor/wolfdec.zip`、`docs/vendor/wolftl.zip` 与无明确许可的 `WolfDec-master` 源码；清除活动源码审查编号并新增 lint 校验。
 - **超大单文件拆分（P2-2）**：`LanSaveUploadServer.cs` 拆分为 `LanHttpProtocol` / `LanMultipartReader` / `LanUploadPageTemplate` / `LanNetworkInterfaceResolver` 四个 partial 文件；`PlayOverlays.gd` 拆分为 `PlayOverlaysBase` / `PlayOverlaysTransfer` / `PlayOverlaysImportExport` 单继承链，`PlayOverlays.gd` 仅保留入口与静态兼容转发。
 

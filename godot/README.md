@@ -1,4 +1,4 @@
-# godot/ — LWSMF Remake（v0.1.0）
+# godot/ — LWSMF Remake（v0.1.1）
 
 本目录是《妹相随～黑白世界的缤纷冒险～》Godot 4.7.2 .NET 重制版工程根目录，采用 **C# 确定性事件核心（`core_cs/`）+ GDScript 表现层（`presentation_gd/`）+ 跨端原生桥接（`presentation/`、`platform/`、`addons/`）** 架构，渲染后端统一为 `gl_compatibility`（GLES3）。
 
@@ -10,9 +10,10 @@
 
 | 目录 | 职责 |
 | :--- | :--- |
-| `core_cs/` | C# 12 确定性核心：`EventVm`、`WolfRng`、`ProgramLoader`、`MapRuntime`、`Terrain`、`SaveCodec`、`SaveMigrator`、`SaveFormatAdapters`、`RetailSaveTransfer`、`GameSession`、`GameClock`、`AutoEvents`、`BattleWiring`、`LwsmfJsonContext`（零反射 AOT 源生成） |
-| `presentation/` | C# ↔ GDScript / 原生桥接：`VmController`、`GameSessionController`、`TerrainBridge`、`MediaPakReader`、`AppPaths`、`WindowIcons`、`IosFilePickerBridge`、`ImportStagingQueue`、`LanSaveUploadServer` |
-| `presentation_gd/` | GDScript 表现层：`GameRoot`、`PictureStage`、`PictureTextLayout`、`MessageWindow`、`ChoiceWindow`、`InputRouter`、`AudioManager`、`AssetDB`、`MapLayer`、`PlayOverlays`、`SaveTransferArchive`、`QrCodeGenerator`、`SetupWizard`、`DisplayAndHotkeyPrefs` |
+| `core_cs/` | C# 12 确定性核心：`EventVm`、`WolfRng`、`ProgramLoader`、`MapRuntime`、`Terrain`、`SaveCodec`、`SaveSlotStore`、`SaveBatchTransaction`、`SaveMigrator`、`SaveFormatAdapters`、`RetailSaveTransfer`、`GameSession`、`GameClock`、`AutoEvents`、`BattleWiring`、`GameSpecificPatches`、`ModVfs`、`ModConfigStore`、`WolfArchiveReader`、`WolfDataLoader`、`LanPeerDiscoveryProtocol`、`AuthFailureTracker`、`LwsmfJsonContext`（零反射 AOT 源生成） |
+| `core_cs.Tests/` | 纯 .NET xUnit 单元测试（无商业数据依赖，覆盖存档原子/回退、差分媒体头、`ModVfs` 分层与补丁提取、虚拟 `game_data` 映射与局域网发现协议） |
+| `presentation/` | C# ↔ GDScript / 原生桥接：`VmController`、`GameSessionController`、`TerrainBridge`、`MediaPakReader`、`ModVfsBridge`、`AppPaths`、`WindowIcons`、`IosFilePickerBridge`、`ImportStagingQueue`、`LanSaveUploadServer`、`LanHttpProtocol`、`LanMultipartReader`、`LanUploadPageTemplate`、`LanNetworkInterfaceResolver`、`LanPeerDiscovery`、`LanPeerClient` |
+| `presentation_gd/` | GDScript 表现层：`GameRoot`、`PictureStage`、`PictureTextLayout`、`MessageWindow`、`ChoiceWindow`、`InputRouter`、`AudioManager`、`AssetDB`、`UiSkin`、`MapLayer`、`PlayOverlays`（入口转发 + `PlayOverlaysBase` / `PlayOverlaysTransfer` / `PlayOverlaysImportExport` / `PlayOverlaysMods`）、`BootSplashOverlay`、`MobileDataBootstrap`、`SaveTransferArchive`、`QrCodeGenerator`、`SetupWizard`、`DisplayAndHotkeyPrefs` |
 | `platform/ios/` | iOS 原生静态库 `LwsmfIosFilePicker.mm`（`UIDocumentPickerViewController`、Open-In URL Staging、TN3179 本地网络弹窗与网卡分级） |
 | `addons/lwsmf_android_importer/` | Android Godot v2 插件（Kotlin + Gradle：`ShareTrampolineActivity`、`LwsmfSaveFileProvider`、`AntiSafImportDispatcher` 4 级导入、`AndroidLanIpResolver`） |
 | `tests/` | C# 核心与序列化无头测试集（`SaveLoadTest`、`SaveImportTest`、`Smoke`、`RouteTraceTest`、`M4FullRouteTraceTest`、`OracleStepTraceTest` 等） |
@@ -27,8 +28,9 @@
 按照 [`../AGENTS.md`](../AGENTS.md) 交付门禁规范：
 
 ```bash
-# 1. 编译 Godot C# 核心库（Windows/iOS: net8.0；Android 需加上 -p:GodotTargetPlatform=android）
+# 1. 编译 Godot C# 核心库与纯 C# 单测（Windows/iOS: net8.0；Android 需加上 -p:GodotTargetPlatform=android）
 dotnet build godot/Lwsmf.csproj -c Release -warnaserror
+dotnet test godot/core_cs.Tests/CoreCs.Tests.csproj -c Release --nologo
 
 # 2. 执行无头全量核心门禁测试
 bash tools/godot_check.sh
@@ -57,8 +59,9 @@ python tools/run_godot_test.py res://tests/SaveImportTest.tscn --timeout 60
 | F4 / Shift+F4 | 窗口整数倍增（1024×576 起） / 缩放与纹理过滤切换 |
 | F5 / Shift+F5 | 帧率切换（60 / 30 / 15 fps） / 标题栏 FPS 显示 |
 | F6 / F7 / F8 | 快速保存 / 读取（`user://quicksave.json`） / 存档导入导出向导 |
+| Shift+F8 / 启动时按住 Shift | 随时打开「Mod 管理」 / 强制安全模式启动（跳过 Mod 挂载） |
 | F9 / F10 | 消息回顾 / 导出诊断快照（`user://diagnostic_snapshot.txt`） |
-| F11 / F12 | 全屏 ↔ 最小窗口 / 返回标题确认 |
+| F11 / F12 / Shift+F12 | 全屏 ↔ 最小窗口 / 返回标题确认 / 一键导出脱敏诊断日志（剪贴板 + `user://diagnostics/`） |
 
 完整说明见 [`HOTKEYS.md`](HOTKEYS.md)。
 

@@ -1,6 +1,6 @@
 # converter/ — WOLF 离线数据转换器
 
-本目录负责在开发期或首次运行引导阶段，将合法解包后的原版 WOLF RPG 二进制数据（`BasicData/`、`MapData/`）离线转换为重制版运行时只读的紧凑 JSON 契约（`game_data/`）。游戏运行时**不依赖 Python**，也不直接读取 `.wolf` / `.dat` / `.mps`。
+本目录负责在开发期或首次运行引导阶段，将合法解包后的原版 WOLF RPG 二进制数据（`BasicData/`、`MapData/`）离线转换为重制版运行时只读的紧凑 JSON 契约（`game_data/`）。原版底座运行时**不依赖 Python**，直接读取转换后的 `game_data/*.json`；而在挂载外部 Mod 时，C# 运行时（`ModVfs` / `WolfArchiveReader` / `WolfDataLoader`）会按需直读 Mod 中的 `.wolf` 归档及 `.dat` / `.mps` 覆盖层。
 
 ---
 

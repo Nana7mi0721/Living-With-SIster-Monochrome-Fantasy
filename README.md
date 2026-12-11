@@ -46,17 +46,19 @@
   - 按 WOLF 图层语义还原数十层复合差分立绘叠加、图层变换、色调滤镜与 Alpha 混合公式。
   - 完备支持富文本排版、动态换行、字体缩放与黑边描边样式。
 - **📱 全平台现代化体验与触控优化**
-  - 支持 **Windows 桌面**、**Android** 与 **iOS** 移动端原生运行。
-  - 移动端原生触控手势优化：双击空白取消、7 级层级返回、长按快进与存档翻页箭头热区。
-  - 桌面端原生键鼠交互：**Enter / Z / Space** 确认，**右键 / Esc / X / Backspace** 统一取消，**滚轮 / 可点击翻页箭头** 快速选择与存档翻页。
+  - 支持 **Windows 桌面**、**Android** 与 **iOS** 移动端原生运行，内置空闲自动降帧、切后台内存裁剪与 iOS `bg_resume` 存活快照，降低移动端系统杀后台丢失进度风险。
+  - 移动端原生触控手势优化：双击空白取消、7 级层级返回、长按快进、双指捏合 / 上滑纯净隐藏 UI 欣赏 CG，以及存档翻页箭头热区。
+  - 桌面端原生键鼠交互：**Enter / Z / Space** 确认，**右键 / Esc / X / Backspace** 统一取消，**滚轮 / 可点击翻页箭头** 快速选择与存档翻页，**Shift+F12** 一键导出脱敏诊断报告（自动复制剪贴板）。
 - **💾 原版存档无缝双向互导**
-  - 完备兼容原版 `.sav` 二进制存档文件结构，支持老存档直接载入与跨平台互导。
-  - 现代化原子写入快照机制（VM 状态 / 对话日志 / 三轨音频），配合 `.bak` 回退显著降低异常断电坏档风险。
+  - 完备兼容原版 `.sav` 二进制存档文件结构与 HBOX `.rpgsave`，支持老存档直接载入与跨平台互导。
+  - 局域网传档支持**免扫码自动发现与 6 位配对码直连拉取**（覆盖前自动预览确认），以及浏览器扫码上传。
+  - 现代化原子写入快照机制（VM 状态 / 对话日志 / 三轨音频），配合 `.bak` 回退与损坏回退提示显著降低异常断电坏档风险。
 - **🗜️ 极致包体压缩与零开销分发**
   - 引入无损 Brotli 高压缩数据流水线与 `WOLFDLT2` Modes 1–3 真无损差分媒体包（`media.pak` 默认降至 **347.78 MiB**），字节码与数据库体积缩减 **80%+**。
   - 配合定制裁剪的 2D / GLES3 + Mono 导出模板，缩减包体与启动开销。
 - **🧩 三端原生 Mod 兼容（试验性功能）**
-  - 支持本地与局域网导入 `.zip` / `.wolf` 资源包、多语言字体自适应、脚本/地图覆盖（独立 Profile 存档隔离）与异常崩溃安全启动回退。
+  - 支持本地与局域网导入 `.zip` / `.wolf` 资源包、独立系统 UI 字体通道隔离（防止残缺 Mod 字体污染系统界面）、脚本/地图覆盖（独立 Profile 存档隔离）与动态 `game_data` 原版路径存在性映射。
+  - 内置多 `Data/` 补丁层一键提取、崩溃自动安全回退、`Shift+F8` / 移动端标题菜单与冷启动按住 `Shift` 强制安全模式防锁死逃生口。
 - **🛡️ 公开 CI 门禁与 38 道本地全量门禁**
   - 公开 CI 门禁在每次 Push/PR 自动执行 C# 编译、静态检查、工具链单测与无商业数据 C# 核心单测。
   - 本地全量门禁需 Godot 与合法原版数据，覆盖 **38 项**无头模式（Headless）与窗口全链路冒烟测试。
@@ -103,12 +105,15 @@ flowchart TD
 Living-With-Sister-Monochrome-Fantasy/
 ├── .github/                 # GitHub Actions 自动化 CI 流水线与 Issue/PR 模版
 ├── converter/               # Python 离线数据工具：将 WOLF 原始二进制转换为 JSON 字节码
-├── docs/                    # 引擎行为基线数据（BASELINE.json）
-├── game_data/               # 离线转换后的 JSON 字节码与数据库（不含明文媒体资源）
+├── docs/                    # 引擎行为基线（BASELINE.json）与历史 Mod 兼容调研（research/）
+├── game_data/               # （gitignored，仓库默认不含）由 converter/ 在本地或打包阶段生成的 JSON 字节码与数据库
 ├── godot/                   # Godot 4.7.2 Mono 主工程
-│   ├── core_cs/             # .NET 8 C# 确定性事件虚拟机与核心状态机
-│   ├── presentation_gd/     # GDScript 表现层（立绘、选项、消息、地图、音频）
+│   ├── core_cs/             # .NET 8 C# 确定性事件虚拟机、存档、ModVfs 与核心状态机
+│   ├── core_cs.Tests/       # 纯 .NET xUnit 核心单元测试（无商业数据依赖）
+│   ├── presentation/        # C# ↔ GDScript 与跨端原生桥接层（局域网发现/传档、iOS Picker、Mod 桥接）
+│   ├── presentation_gd/     # GDScript 表现层（立绘、选项、消息、地图、音频、UI 浮层）
 │   ├── scenes/              # 场景树节点与预设
+│   ├── platform/ & addons/  # iOS 原生静态库源码与 Android Godot v2 导入插件
 │   └── Lwsmf.csproj         # C# 工程项目定义文件
 ├── oracle/                  # Oracle 运行轨迹夹具与双向差分核验工具
 ├── tools/                   # 自动化门禁测试（godot_check.sh）、打包、多端构建与分析工具
@@ -183,13 +188,14 @@ bash tools/godot_check.sh
 
 ## 📚 文档导航中心
 
-本工程沉淀了数百篇高质量技术契约与架构决策，全量导航请访问：
-👉 **[`AGENTS.md`](AGENTS.md)**
-
 | 专题领域 | 入口文档 | 核心内容 |
 | :--- | :--- | :--- |
-| **智能体协作** | [AGENTS.md](AGENTS.md) | 并行研发、文件作用域隔离与门禁规范 |
-| **玩家指南** | [PLAYER_GUIDE.md](PLAYER_GUIDE.md) | Windows / Android / iOS 安装、按键手势、存档互通与 Mod 指南 |
+| **玩家指南** | [PLAYER_GUIDE.md](PLAYER_GUIDE.md) | Windows / Android / iOS 安装、按键手势、传档、Mod 与 `Shift+F12` 诊断反馈 |
+| **交付门禁** | [AGENTS.md](AGENTS.md) | 提交前必跑的仓库卫生、隐私审计、Python 单测与 Godot 门禁命令清单 |
+| **开发贡献** | [CONTRIBUTING.md](CONTRIBUTING.md) | 架构分工、构建测试流程与资产隔离规范 |
+| **工程与热键** | [godot/README.md](godot/README.md) · [godot/HOTKEYS.md](godot/HOTKEYS.md) | Godot 子工程结构、门禁测试入口与完整桌面快捷键配置 |
+| **数据与工具链** | [converter/README.md](converter/README.md) · [tools/README.md](tools/README.md) | 离线转换契约与打包/测试/审计脚本索引 |
+| **更新日志** | [CHANGELOG.md](CHANGELOG.md) | 版本演进与未发布改动记录 |
 
 ---
 

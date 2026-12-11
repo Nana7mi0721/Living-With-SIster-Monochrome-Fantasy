@@ -9,9 +9,10 @@
 本仓库采用“离线转换 + 确定性 C# 内核 + Godot 呈现层”的现代化混合分工体系：
 
 - `converter/`：Python 离线转换器（解析 WOLF 二进制数据，生成 `game_data/*.json`）
-- `godot/core_cs/`：C# 12（.NET 8 / 9）确定性虚拟机调度器与游戏状态机（无帧率依赖，纯逻辑流转）
-- `godot/presentation_gd/`：Godot 4.7.2 GDScript 呈现层（视口管理、复合立绘层级、文本排版、音效混音）
-- `docs/`：全量技术契约、Opcode 规格、审查台账与研发记录
+- `godot/core_cs/`：C# 12（.NET 8 / 9）确定性虚拟机调度器、存档、原生 Mod VFS 与游戏状态机（无帧率依赖，纯逻辑流转）
+- `godot/core_cs.Tests/`：无商业数据依赖的纯 .NET xUnit 单元测试
+- `godot/presentation/` 与 `godot/presentation_gd/`：C# 原生桥接与 Godot 4.7.2 GDScript 呈现层（视口管理、复合立绘层级、文本排版、音效混音、跨端传档与 Mod UI）
+- `docs/`：引擎行为基线（`BASELINE.json`）与历史 Mod 兼容调研报告（`research/`）
 - `tools/`：自动化测试、发布打包、多端构建与逆向辅助工具（包含 `tools/cheat_engine/` 内存对照表）
 
 ---
@@ -34,7 +35,18 @@ dotnet build godot/Lwsmf.csproj -c Release
 
 ### 3.2 运行自动化门禁测试
 ```bash
-# 执行 38 项核心门禁测试（包含 headless 与窗口模式）
+# 1. 仓库卫生、文档链接与隐私审计（无商业数据要求，与 CI 同步）
+python tools/lint_repo_hygiene.py
+python tools/lint_decisions.py
+python tools/release_audit.py --repo-scan
+
+# 2. 纯离线单测（Python 转换器 / 工具链 + C# 核心单测）
+python -m unittest discover -s converter/tests -p "test_*.py"
+python -m unittest discover -s tools -p "test_*.py"
+python -m unittest discover -s tools/mobile -p "test_*.py"
+dotnet test godot/core_cs.Tests/CoreCs.Tests.csproj -c Release --nologo
+
+# 3. 执行本地全量 38 项 Godot 核心门禁测试（需 Godot 与合法原版数据）
 bash tools/godot_check.sh
 ```
 
