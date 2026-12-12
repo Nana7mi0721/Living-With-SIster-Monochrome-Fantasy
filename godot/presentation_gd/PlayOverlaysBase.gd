@@ -99,6 +99,7 @@ var _transfer_list: Label
 var _transfer_import_btn: Button
 var _transfer_export_btn: Button
 var _transfer_lan_qr_btn: Button
+var _transfer_clipboard_import_btn: Button
 var _transfer_close_btn: Button
 var _transfer_main_view: VBoxContainer
 var _transfer_lan_qr_view: VBoxContainer
@@ -142,6 +143,7 @@ var _transfer_fmt_steam_btn: Button
 var _transfer_fmt_dlsite_btn: Button
 var _transfer_fmt_hbox_btn: Button
 var _transfer_fmt_native_btn: Button
+var _transfer_fmt_save_code_btn: Button
 var _transfer_android_export_box: VBoxContainer
 var _transfer_android_export_label: Label
 var _transfer_android_share_btn: Button
@@ -170,6 +172,7 @@ var _pending_orig_leaf := ""
 var _pending_import_info: Dictionary = {}
 var _pending_import_batch_id := ""
 var _pending_import_source := ""
+var _pending_import_save_code := ""
 var _pending_multi_items: Array[Dictionary] = []
 var _file_dialog: FileDialog
 var _file_dialog_mode := ""
@@ -207,11 +210,18 @@ var _drawer_root: Control
 var _drawer_panel: PanelContainer
 var _drawer_scroll: ScrollContainer
 var _drawer_tab: Button
+var _drawer_backlog_btn: Button
+var _drawer_auto_read_btn: Button
+var _drawer_auto_speed_btn: Button
 var _drawer_perf_btn: Button
 var _drawer_scale_btn: Button
 var _drawer_title_btn: Button
 var _drawer_quicksave_btn: Button
 var _drawer_quickload_btn: Button
+var _auto_badge_root: PanelContainer
+var _auto_badge_label: Label
+var _auto_badge_active := false
+var _auto_badge_speed_label := "中"
 var _drawer_open := false
 var _touch_ui_enabled := false
 var _drawer_tab_context := "hidden"
@@ -469,6 +479,8 @@ func set_cg_ui_hidden(hidden: bool) -> void:
 		_stats_root.visible = _stats_open and not hidden
 	if _debug_root != null:
 		_debug_root.visible = _debug_open and not hidden
+	if _auto_badge_root != null:
+		_auto_badge_root.visible = _auto_badge_active and not hidden
 	if _bg_resume_banner != null and hidden:
 		_bg_resume_banner.visible = false
 	if hidden:
@@ -875,6 +887,9 @@ func _layout_hud_overlays() -> void:
 	if _debug_root != null:
 		var debug_w := maxf(328.0, _debug_root.size.x)
 		_debug_root.position = Vector2(1024.0 - 16.0 - right_inset - debug_w, 16.0 + top_inset)
+	if _auto_badge_root != null:
+		var badge_w := maxf(84.0, _auto_badge_root.size.x)
+		_auto_badge_root.position = Vector2(1024.0 - 14.0 - right_inset - badge_w, maxf(34.0, 10.0 + top_inset))
 
 
 # ---- Fatal Fault Modal -------------------------------------------------
@@ -1568,6 +1583,7 @@ func _build_drawer() -> void:
 	_build_drawer_gesture_card(col)
 
 	var backlog_btn := Button.new()
+	_drawer_backlog_btn = backlog_btn
 	backlog_btn.text = "消息回顾"
 	backlog_btn.pressed.connect(func() -> void: _emit_drawer_action("backlog"))
 	col.add_child(backlog_btn)
@@ -1576,6 +1592,16 @@ func _build_drawer() -> void:
 	audio_btn.text = "音频设置"
 	audio_btn.pressed.connect(func() -> void: _emit_drawer_action("audio_settings"))
 	col.add_child(audio_btn)
+
+	_drawer_auto_read_btn = Button.new()
+	_drawer_auto_read_btn.text = "自动播放: 关"
+	_drawer_auto_read_btn.pressed.connect(func() -> void: _emit_drawer_action("toggle_auto_read"))
+	col.add_child(_drawer_auto_read_btn)
+
+	_drawer_auto_speed_btn = Button.new()
+	_drawer_auto_speed_btn.text = "自动速度: 中"
+	_drawer_auto_speed_btn.pressed.connect(func() -> void: _emit_drawer_action("auto_read_speed"))
+	col.add_child(_drawer_auto_speed_btn)
 
 	_drawer_quicksave_btn = Button.new()
 	_drawer_quicksave_btn.text = "快速存档"
@@ -1641,7 +1667,7 @@ func _layout_drawer() -> void:
 
 
 func _emit_drawer_action(action: String) -> void:
-	if action != "perf_tier" and action != "scale_mode":
+	if action != "perf_tier" and action != "scale_mode" and action != "auto_read_speed":
 		close_drawer()
 	drawer_action_requested.emit(action)
 
@@ -1748,7 +1774,7 @@ func hide_gesture_guide_card() -> void:
 	set_gesture_guide_dismissed(true, true)
 
 
-func update_drawer_state(in_title: bool, can_quick: bool, perf_label: String, scale_label: String, tab_context: Variant = "hidden") -> void:
+func update_drawer_state(in_title: bool, can_quick: bool, perf_label: String, scale_label: String, tab_context: Variant = "hidden", auto_read_enabled: bool = false, auto_speed_label: String = "中") -> void:
 	if typeof(tab_context) == TYPE_BOOL:
 		_drawer_tab_context = ("title" if in_title else "save") if bool(tab_context) else "hidden"
 	else:
@@ -1756,13 +1782,19 @@ func update_drawer_state(in_title: bool, can_quick: bool, perf_label: String, sc
 		_drawer_tab_context = ctx if ctx in ["title", "save"] else "hidden"
 	if _drawer_root == null:
 		return
-	var sig := "%s|%s|%s|%s|%s|%s|%s|%s" % [
+	var sig := "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s" % [
 		str(in_title), str(can_quick), perf_label, scale_label,
 		_drawer_tab_context, str(_touch_ui_enabled), str(_drawer_open), str(is_modal_open()),
+		str(auto_read_enabled), auto_speed_label,
 	]
 	if sig == _drawer_last_sig:
 		return
 	_drawer_last_sig = sig
+	if _drawer_auto_read_btn != null:
+		_drawer_auto_read_btn.disabled = in_title
+		_drawer_auto_read_btn.text = "自动播放: %s" % ("开" if auto_read_enabled else "关")
+	if _drawer_auto_speed_btn != null:
+		_drawer_auto_speed_btn.text = "自动速度: %s" % auto_speed_label
 	if _drawer_quicksave_btn != null:
 		_drawer_quicksave_btn.disabled = in_title or not can_quick
 	if _drawer_quickload_btn != null:
@@ -1776,6 +1808,62 @@ func update_drawer_state(in_title: bool, can_quick: bool, perf_label: String, sc
 	_layout_drawer()
 
 
+func _build_auto_badge() -> void:
+	if _auto_badge_root != null:
+		return
+	_auto_badge_root = PanelContainer.new()
+	_auto_badge_root.name = "AutoReadBadge"
+	_auto_badge_root.z_index = 95
+	_auto_badge_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_auto_badge_root.visible = false
+	var pill := StyleBoxFlat.new()
+	pill.bg_color = Color(0.08, 0.11, 0.16, 0.78)
+	pill.border_color = Color(0.54, 0.84, 1.0, 0.85)
+	pill.set_border_width_all(1)
+	pill.set_corner_radius_all(11)
+	pill.content_margin_left = 10.0
+	pill.content_margin_right = 10.0
+	pill.content_margin_top = 3.0
+	pill.content_margin_bottom = 3.0
+	_auto_badge_root.add_theme_stylebox_override("panel", pill)
+	add_child(_auto_badge_root)
+
+	_auto_badge_label = Label.new()
+	_auto_badge_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_auto_badge_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_auto_badge_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_auto_badge_label.add_theme_font_override("font", UiSkin.system_ui_bold_font())
+	_auto_badge_label.add_theme_font_size_override("font_size", 13)
+	_auto_badge_label.add_theme_color_override("font_color", Color(0.84, 0.96, 1.0, 0.96))
+	_auto_badge_label.text = "AUTO"
+	_auto_badge_root.add_child(_auto_badge_label)
+	_auto_badge_root.size = Vector2(88.0, 24.0)
+	_layout_hud_overlays()
+
+
+func set_auto_read_badge(active: bool, speed_label: String = "") -> void:
+	_auto_badge_active = active
+	if not speed_label.is_empty():
+		_auto_badge_speed_label = speed_label
+	if not active and _auto_badge_root == null:
+		return
+	_build_auto_badge()
+	if _auto_badge_label != null:
+		_auto_badge_label.text = "AUTO · %s" % _auto_badge_speed_label if not _auto_badge_speed_label.is_empty() else "AUTO"
+	if _auto_badge_root != null:
+		_auto_badge_root.visible = _auto_badge_active and not _cg_ui_hidden
+		_auto_badge_root.reset_size()
+		_layout_hud_overlays()
+
+
+func auto_read_badge_visible() -> bool:
+	return _auto_badge_root != null and _auto_badge_root.visible
+
+
+func auto_read_badge_text() -> String:
+	return _auto_badge_label.text if _auto_badge_label != null else ""
+
+
 func drawer_open() -> bool:
 	return _drawer_open
 
@@ -1787,6 +1875,8 @@ func open_drawer() -> void:
 		_drawer_root.visible = true
 	_drawer_open = true
 	_layout_drawer()
+	if not _touch_ui_enabled and _drawer_backlog_btn != null and is_inside_tree():
+		_drawer_backlog_btn.grab_focus()
 
 
 func close_drawer() -> void:

@@ -1270,6 +1270,14 @@ public sealed class GameSession
     public bool ExportAllToFormatDir(string formatId, string destDir, bool includeThumbnails, out int exportedCount, out string error) =>
         _retailTransfer.ExportAllToFormatDir(formatId, destDir, includeThumbnails, out exportedCount, out error);
 
+    /// <summary>Encode a single 1-based JSON slot into a clipboard save code (<c>LWSMF1:...</c>).</summary>
+    public bool ExportSlotToSaveCode(int slot, out string code, out string summary, out string error) =>
+        _retailTransfer.ExportSlotToSaveCode(slot, out code, out summary, out error);
+
+    /// <summary>Decode and atomically import a clipboard save code into a 1-based slot without altering the live session.</summary>
+    public bool ImportSaveCodeToSlot(string rawText, int slot, out string summary, out string error) =>
+        _retailTransfer.ImportSaveCodeToSlot(rawText, slot, out summary, out error);
+
     /// <summary>Return a JSON array of existing <c>save_01..99.json</c> slot summaries.</summary>
     public string GetExistingSlotsJson() => _retailTransfer.GetExistingSlotsJson();
 

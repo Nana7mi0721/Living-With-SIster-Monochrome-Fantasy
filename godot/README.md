@@ -10,10 +10,10 @@
 
 | 目录 | 职责 |
 | :--- | :--- |
-| `core_cs/` | C# 12 确定性核心：`EventVm`、`WolfRng`、`ProgramLoader`、`MapRuntime`、`Terrain`、`SaveCodec`、`SaveSlotStore`、`SaveBatchTransaction`、`SaveMigrator`、`SaveFormatAdapters`、`RetailSaveTransfer`、`GameSession`、`GameClock`、`AutoEvents`、`BattleWiring`、`GameSpecificPatches`、`ModVfs`、`ModConfigStore`、`WolfArchiveReader`、`WolfDataLoader`、`LanPeerDiscoveryProtocol`、`AuthFailureTracker`、`LwsmfJsonContext`（零反射 AOT 源生成） |
-| `core_cs.Tests/` | 纯 .NET xUnit 单元测试（无商业数据依赖，覆盖存档原子/回退、差分媒体头、`ModVfs` 分层与补丁提取、虚拟 `game_data` 映射与局域网发现协议） |
+| `core_cs/` | C# 12 确定性核心：`EventVm`、`WolfRng`、`ProgramLoader`、`MapRuntime`、`Terrain`、`SaveCodec`、`SaveCodeCodec`（剪贴板单槽存档码）、`SaveSlotStore`、`SaveBatchTransaction`、`SaveMigrator`、`SaveFormatAdapters`、`RetailSaveTransfer`、`GameSession`、`GameClock`、`AutoEvents`、`BattleWiring`、`GameSpecificPatches`、`ModVfs`、`ModConfigStore`、`WolfArchiveReader`、`WolfDataLoader`、`LanPeerDiscoveryProtocol`（含 `LanPullGenerationGate`）、`AuthFailureTracker`、`LwsmfJsonContext`（零反射 AOT 源生成） |
+| `core_cs.Tests/` | 纯 .NET xUnit 单元测试（无商业数据依赖，覆盖存档原子/回退、`SaveCodeCodec` CRC32/Brotli 编解码、差分媒体头、`ModVfs` 分层与补丁提取、虚拟 `game_data` 映射与局域网发现/代际隔离） |
 | `presentation/` | C# ↔ GDScript / 原生桥接：`VmController`、`GameSessionController`、`TerrainBridge`、`MediaPakReader`、`ModVfsBridge`、`AppPaths`、`WindowIcons`、`IosFilePickerBridge`、`ImportStagingQueue`、`LanSaveUploadServer`、`LanHttpProtocol`、`LanMultipartReader`、`LanUploadPageTemplate`、`LanNetworkInterfaceResolver`、`LanPeerDiscovery`、`LanPeerClient` |
-| `presentation_gd/` | GDScript 表现层：`GameRoot`、`PictureStage`、`PictureTextLayout`、`MessageWindow`、`ChoiceWindow`、`InputRouter`、`AudioManager`、`AssetDB`、`UiSkin`、`MapLayer`、`PlayOverlays`（入口转发 + `PlayOverlaysBase` / `PlayOverlaysTransfer` / `PlayOverlaysImportExport` / `PlayOverlaysMods`）、`BootSplashOverlay`、`MobileDataBootstrap`、`SaveTransferArchive`、`QrCodeGenerator`、`SetupWizard`、`DisplayAndHotkeyPrefs` |
+| `presentation_gd/` | GDScript 表现层：`GameRoot`、`PictureStage`、`PictureTextLayout`、`MessageWindow`、`ChoiceWindow`、`InputRouter`（键鼠/触控/原生手柄）、`AudioManager`（三轨 0–10 独立混音与音频路由自愈）、`AssetDB`（异步预取与析构排空）、`CrashFlightRecorder`（32 条 / 8 KB 崩溃黑匣子）、`UiSkin`、`MapLayer`、`PlayOverlays`（入口转发 + `PlayOverlaysBase` / `PlayOverlaysTransfer` / `PlayOverlaysImportExport` / `PlayOverlaysMods`）、`BootSplashOverlay`、`MobileDataBootstrap`、`SaveTransferArchive`、`QrCodeGenerator`、`SetupWizard`、`DisplayAndHotkeyPrefs` |
 | `platform/ios/` | iOS 原生静态库 `LwsmfIosFilePicker.mm`（`UIDocumentPickerViewController`、Open-In URL Staging、TN3179 本地网络弹窗与网卡分级） |
 | `addons/lwsmf_android_importer/` | Android Godot v2 插件（Kotlin + Gradle：`ShareTrampolineActivity`、`LwsmfSaveFileProvider`、`AntiSafImportDispatcher` 4 级导入、`AndroidLanIpResolver`） |
 | `tests/` | C# 核心与序列化无头测试集（`SaveLoadTest`、`SaveImportTest`、`Smoke`、`RouteTraceTest`、`M4FullRouteTraceTest`、`OracleStepTraceTest` 等） |
@@ -61,7 +61,9 @@ python tools/run_godot_test.py res://tests/SaveImportTest.tscn --timeout 60
 | F6 / F7 / F8 | 快速保存 / 读取（`user://quicksave.json`） / 存档导入导出向导 |
 | Shift+F8 / 启动时按住 Shift | 随时打开「Mod 管理」 / 强制安全模式启动（跳过 Mod 挂载） |
 | F9 / F10 | 消息回顾 / 导出诊断快照（`user://diagnostic_snapshot.txt`） |
-| F11 / F12 / Shift+F12 | 全屏 ↔ 最小窗口 / 返回标题确认 / 一键导出脱敏诊断日志（剪贴板 + `user://diagnostics/`） |
+| Shift+A / Shift+V / Shift+M | 开关自动播放（Auto-Read）/ 三轨音频设置面板（亦可点击游戏内喇叭图标）/ 快捷抽屉菜单 |
+| F11 / F12 / Shift+F12 | 全屏 ↔ 最小窗口 / 返回标题确认 / 一键导出脱敏诊断日志（含黑匣子轨迹，剪贴板 + `user://diagnostics/`） |
+| 手柄（Xbox / PS / Switch / Steam Deck） | 十字键/左摇杆移动、`A` 确认/长按快进、`B` 取消/关弹窗、`LB/RB` 翻页、`Y` 回顾、`X` 藏 UI 赏 CG、`Start` 快捷菜单、`Back` 音频设置 |
 
 完整说明见 [`HOTKEYS.md`](HOTKEYS.md)。
 

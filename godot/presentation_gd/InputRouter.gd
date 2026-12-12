@@ -14,6 +14,10 @@ signal key_event(keycode: int, pressed: bool)
 signal touch_sidebar_swipe(open: bool)
 signal touch_mode_changed(active: bool)
 signal touch_ui_hide_toggled
+signal joy_backlog_toggled
+signal joy_cg_hide_toggled
+signal joy_drawer_toggled
+signal joy_audio_settings_toggled
 
 const LOGICAL_RECT := Rect2(Vector2.ZERO, Vector2(1024.0, 576.0))
 const TOUCH_TAP_MAX_DIST := 24.0
@@ -35,6 +39,7 @@ const CONFIRM_HOLD_PULSE_TTL_FRAMES := 2
 const TOUCH_POINTER_HOLD_DELAY_FRAMES := 12
 const TOUCH_HOLD_CANCEL_DIST := 32.0
 const TOUCH_ORPHAN_TIMEOUT_MS := 15000
+const JOY_AXIS_DEADZONE := 0.45
 
 
 class TouchPoint extends RefCounted:
@@ -209,7 +214,7 @@ var right_pressed := false
 var middle_pressed := false
 ## How many mouse-motion events actually moved the hover cursor.
 var hover_updates := 0
-## "none" before any input, then "keyboard", "mouse", or "touch".
+## "none" before any input, then "keyboard", "mouse", "touch", or "joypad".
 var last_input_source := "none"
 ## Tests and scripted playthroughs set this to bypass the real Input singleton.
 var scripted_key_mask := -1
@@ -218,6 +223,7 @@ var input_blocked := false
 var touch_mode := false
 var touch_scroll_enabled := false
 var sidebar_open_hint := false
+var modal_open_hint := false
 var mobile_double_tap_cancel_enabled := _default_mobile_double_tap_enabled()
 var blank_space_predicate: Callable = Callable()
 var empirical_blank_verifier: Callable = Callable()
@@ -245,6 +251,11 @@ var _last_blank_tap_empirical := false
 ## Dedicated hold-to-advance state for dialogue and playback fast-forward.
 var _hold_action_keys: Dictionary = {}
 var _hold_mouse_left := false
+var _hold_joy_ok := false
+var _joy_held_buttons: Dictionary = {}
+var _joy_axis_x := 0.0
+var _joy_axis_y := 0.0
+var _joy_stick_dir := Vector2i.ZERO
 var _confirm_hold_frames := 0
 var _confirm_hold_cooldown := 0
 var _confirm_hold_gap_frames := 0
@@ -257,6 +268,7 @@ func _notification(what: int) -> void:
 			or what == NOTIFICATION_APPLICATION_FOCUS_OUT \
 			or what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
 		clear_touch_state()
+		clear_joypad_state()
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -359,9 +371,22 @@ func clear_touch_state() -> void:
 	_touch_down_hover_only = false
 
 
+func clear_joypad_state() -> void:
+	_joy_held_buttons.clear()
+	_joy_axis_x = 0.0
+	_joy_axis_y = 0.0
+	_joy_stick_dir = Vector2i.ZERO
+	_hold_joy_ok = false
+
+
+func has_joypad_button_held() -> bool:
+	return _hold_joy_ok or not _joy_held_buttons.is_empty()
+
+
 func clear_confirm_hold() -> void:
 	_hold_action_keys.clear()
 	_hold_mouse_left = false
+	_hold_joy_ok = false
 	_touch_session.cancel_confirm_hold()
 	_confirm_hold_frames = 0
 	_confirm_hold_cooldown = 0
@@ -371,7 +396,7 @@ func clear_confirm_hold() -> void:
 
 
 func is_confirm_hold_candidate() -> bool:
-	if _hold_mouse_left or not _hold_action_keys.is_empty():
+	if _hold_mouse_left or not _hold_action_keys.is_empty() or _hold_joy_ok:
 		return true
 	return _is_touch_hold_steady()
 
@@ -413,7 +438,7 @@ func step_touch_pointer_hold(eligible: bool) -> void:
 ## Returns true on frames that should advance the open MessageWindow or emit a playback pulse.
 func step_confirm_hold(hold_eligible: bool, stop_barrier: bool) -> bool:
 	_reconcile_pointer_buttons()
-	var pc_held := _hold_mouse_left or not _hold_action_keys.is_empty()
+	var pc_held := _hold_mouse_left or not _hold_action_keys.is_empty() or _hold_joy_ok
 	var touch_steady := _is_touch_hold_steady()
 	if not pc_held and not touch_steady:
 		_confirm_hold_frames = 0
@@ -484,6 +509,12 @@ func handle_event(event: InputEvent) -> bool:
 
 	if event is InputEventScreenDrag:
 		return _handle_screen_drag(event as InputEventScreenDrag)
+
+	if event is InputEventJoypadButton:
+		return _handle_joypad_button(event as InputEventJoypadButton)
+
+	if event is InputEventJoypadMotion:
+		return _handle_joypad_motion(event as InputEventJoypadMotion)
 
 	if event is InputEventMouseMotion:
 		var mm := event as InputEventMouseMotion
@@ -586,6 +617,8 @@ func handle_event(event: InputEvent) -> bool:
 				move_pressed.emit(0, 1)
 				return true
 			KEY_LEFT, KEY_A:
+				if event.keycode == KEY_A and event.shift_pressed:
+					return false
 				move_pressed.emit(-1, 0)
 				return true
 			KEY_RIGHT, KEY_D:
@@ -607,7 +640,7 @@ func _handle_screen_touch(st: InputEventScreenTouch) -> bool:
 	if st.pressed:
 		var first_finger := _touch_session.press_point(st.index, clamped, now_ms, TOUCH_ORPHAN_TIMEOUT_MS)
 		if first_finger:
-			if not _hold_mouse_left and _hold_action_keys.is_empty():
+			if not _hold_mouse_left and _hold_action_keys.is_empty() and not _hold_joy_ok:
 				_confirm_hold_frames = 0
 				_confirm_hold_cooldown = 0
 				_confirm_hold_gap_frames = 0
@@ -806,6 +839,128 @@ func held_mask(allow_mouse: bool = true) -> int:
 	return mask
 
 
+func _handle_joypad_button(jb: InputEventJoypadButton) -> bool:
+	if not jb.pressed:
+		_joy_held_buttons.erase(jb.button_index)
+		if jb.button_index == JOY_BUTTON_A:
+			_hold_joy_ok = false
+			if _action_entry_suppressed:
+				_click_latch = false
+				release_action_suppression_if_free()
+		return false
+	_set_touch_mode(false)
+	reset_double_tap_state()
+	last_input_source = "joypad"
+	match jb.button_index:
+		JOY_BUTTON_A:
+			if modal_open_hint:
+				return false
+			_joy_held_buttons[JOY_BUTTON_A] = true
+			_hold_joy_ok = true
+			action_pressed.emit()
+			return true
+		JOY_BUTTON_B:
+			if not modal_open_hint:
+				_joy_held_buttons[JOY_BUTTON_B] = true
+			cancel_pressed.emit()
+			return true
+		JOY_BUTTON_DPAD_UP:
+			if not modal_open_hint:
+				_joy_held_buttons[JOY_BUTTON_DPAD_UP] = true
+			move_pressed.emit(0, -1)
+			return not modal_open_hint
+		JOY_BUTTON_DPAD_DOWN:
+			if not modal_open_hint:
+				_joy_held_buttons[JOY_BUTTON_DPAD_DOWN] = true
+			move_pressed.emit(0, 1)
+			return not modal_open_hint
+		JOY_BUTTON_DPAD_LEFT:
+			if not modal_open_hint:
+				_joy_held_buttons[JOY_BUTTON_DPAD_LEFT] = true
+			move_pressed.emit(-1, 0)
+			return not modal_open_hint
+		JOY_BUTTON_DPAD_RIGHT:
+			if not modal_open_hint:
+				_joy_held_buttons[JOY_BUTTON_DPAD_RIGHT] = true
+			move_pressed.emit(1, 0)
+			return not modal_open_hint
+		JOY_BUTTON_LEFT_SHOULDER:
+			if not modal_open_hint:
+				_wheel_bits |= MASK_UP
+				_wheel_dir = clampi(_wheel_dir + 1, -12, 12)
+				trigger_wheel_pulse(-1)
+			wheel_pressed.emit(-1)
+			return true
+		JOY_BUTTON_RIGHT_SHOULDER:
+			if not modal_open_hint:
+				_wheel_bits |= MASK_DOWN
+				_wheel_dir = clampi(_wheel_dir - 1, -12, 12)
+				trigger_wheel_pulse(1)
+			wheel_pressed.emit(1)
+			return true
+		JOY_BUTTON_Y:
+			joy_backlog_toggled.emit()
+			return true
+		JOY_BUTTON_X:
+			if modal_open_hint:
+				return true
+			joy_cg_hide_toggled.emit()
+			return true
+		JOY_BUTTON_START:
+			joy_drawer_toggled.emit()
+			return true
+		JOY_BUTTON_BACK:
+			joy_audio_settings_toggled.emit()
+			return true
+		_:
+			return false
+
+
+func _handle_joypad_motion(jm: InputEventJoypadMotion) -> bool:
+	if jm.axis == JOY_AXIS_LEFT_X:
+		_joy_axis_x = jm.axis_value
+	elif jm.axis == JOY_AXIS_LEFT_Y:
+		_joy_axis_y = jm.axis_value
+	else:
+		return false
+	var next_x := -1 if _joy_axis_x <= -JOY_AXIS_DEADZONE else (1 if _joy_axis_x >= JOY_AXIS_DEADZONE else 0)
+	var next_y := -1 if _joy_axis_y <= -JOY_AXIS_DEADZONE else (1 if _joy_axis_y >= JOY_AXIS_DEADZONE else 0)
+	var next_dir := Vector2i(next_x, next_y)
+	if next_dir == _joy_stick_dir:
+		return false
+	var prev_dir := _joy_stick_dir
+	_joy_stick_dir = next_dir
+	if next_dir != Vector2i.ZERO:
+		_set_touch_mode(false)
+		reset_double_tap_state()
+		last_input_source = "joypad"
+		if next_dir.x != 0 and next_dir.x != prev_dir.x:
+			move_pressed.emit(next_dir.x, 0)
+		if next_dir.y != 0 and next_dir.y != prev_dir.y:
+			move_pressed.emit(0, next_dir.y)
+		return not modal_open_hint
+	return false
+
+
+func _joypad_mask() -> int:
+	if modal_open_hint:
+		return 0
+	var mask := 0
+	if _joy_held_buttons.has(JOY_BUTTON_A):
+		mask |= MASK_OK
+	if _joy_held_buttons.has(JOY_BUTTON_B):
+		mask |= MASK_CANCEL
+	if _joy_held_buttons.has(JOY_BUTTON_DPAD_UP) or _joy_stick_dir.y < 0:
+		mask |= MASK_UP
+	if _joy_held_buttons.has(JOY_BUTTON_DPAD_DOWN) or _joy_stick_dir.y > 0:
+		mask |= MASK_DOWN
+	if _joy_held_buttons.has(JOY_BUTTON_DPAD_LEFT) or _joy_stick_dir.x < 0:
+		mask |= MASK_LEFT
+	if _joy_held_buttons.has(JOY_BUTTON_DPAD_RIGHT) or _joy_stick_dir.x > 0:
+		mask |= MASK_RIGHT
+	return mask
+
+
 func _physical_mask() -> int:
 	var mask := 0
 	if _any_pressed(ACTION_KEYS):
@@ -822,6 +977,7 @@ func _physical_mask() -> int:
 		mask |= MASK_LEFT
 	if _any_pressed([KEY_RIGHT, KEY_D]):
 		mask |= MASK_RIGHT
+	mask |= _joypad_mask()
 	return mask
 
 
@@ -903,14 +1059,14 @@ func _reconcile_pointer_buttons(force_physical_check: bool = false) -> void:
 func reconcile_pointer_buttons(force_physical_check: bool = false) -> void:
 	_reconcile_pointer_buttons(force_physical_check)
 	if _action_entry_suppressed and not _click_latch and not pointer_pressed and not _touch_session.is_pointer_held():
-		var key_held := (scripted_key_mask & MASK_OK) != 0 if scripted_key_mask >= 0 else _any_pressed(ACTION_KEYS)
+		var key_held := (scripted_key_mask & MASK_OK) != 0 if scripted_key_mask >= 0 else (_any_pressed(ACTION_KEYS) or _hold_joy_ok or _joy_held_buttons.has(JOY_BUTTON_A))
 		if not key_held:
 			_action_entry_suppressed = false
 
 
 func action_input_held() -> bool:
 	_reconcile_pointer_buttons()
-	if pointer_pressed or _touch_session.is_pointer_held() or _click_latch or _touch_ok_ttl > 0:
+	if pointer_pressed or _touch_session.is_pointer_held() or _click_latch or _touch_ok_ttl > 0 or _hold_joy_ok or _joy_held_buttons.has(JOY_BUTTON_A):
 		return true
 	if scripted_key_mask >= 0:
 		return (scripted_key_mask & MASK_OK) != 0
@@ -961,5 +1117,6 @@ func clear_pointer_latches(preserve_confirm_hold: bool = false) -> void:
 	_wheel_pulse_ttl = 0
 	if not preserve_confirm_hold:
 		clear_touch_state()
+		clear_joypad_state()
 		clear_confirm_hold()
 	clear_suppression()

@@ -1585,4 +1585,109 @@ public sealed class CoreCsTests
                 Directory.Delete(tmp, recursive: true);
         }
     }
+
+    [Fact]
+    public void SaveCodeCodec_RoundTripWhitespaceToleranceAndSecurityGuards()
+    {
+        var original = new SaveState
+        {
+            SavedAt = "2026-12-12T10:00:00Z",
+            PlayFrames = 123456,
+            MapId = 1005,
+            MapFile = "SampleMapA.mps",
+            LeaderX = 7,
+            LeaderY = 9,
+            Facing = 4,
+            Vars = new List<int>(new int[600]),
+            StrVars = new List<string> { "テスト", "妹妹" },
+            SysVars = new List<int> { 0, 1, 2, 100 },
+            Audio = new List<SavedAudio>
+            {
+                new() { Channel = 0, File = "BGM/theme.ogg", Volume = 80, Loop = true, Tempo = 100 }
+            },
+            Pictures = new List<SavedPicture>
+            {
+                new() { Number = 10, Kind = 0, Action = 0, File = "Picture/cg.png", Args = new List<int> { 100, 200 } }
+            },
+        };
+        original.Vars[WolfIds.VarDay] = 42;
+        original.Vars[531] = 1;
+
+        Assert.True(SaveCodeCodec.TryEncode(original, out string code, out string encodeErr), encodeErr);
+        Assert.StartsWith(SaveCodeCodec.Prefix, code, StringComparison.Ordinal);
+        Assert.DoesNotContain('+', code);
+        Assert.DoesNotContain('/', code);
+        Assert.DoesNotContain('=', code);
+        Assert.True(code.Length < 4096, $"Expected compact save code, got {code.Length} chars");
+
+        // Round-trip with surrounding whitespace and embedded newlines (as wrapped by chat apps).
+        string wrapped = $"  \r\n{code[..16]}\n  {code[16..40]}\r\n\t{code[40..]}  \n";
+        Assert.True(SaveCodeCodec.TryDecode(wrapped, out SaveState? decoded, out string decodeErr), decodeErr);
+        Assert.NotNull(decoded);
+        Assert.Equal(original.MapId, decoded!.MapId);
+        Assert.Equal(original.MapFile, decoded.MapFile);
+        Assert.Equal(original.PlayFrames, decoded.PlayFrames);
+        Assert.Equal(42, decoded.Vars[WolfIds.VarDay]);
+        Assert.Equal("妹妹", decoded.StrVars[1]);
+        Assert.Single(decoded.Audio);
+        Assert.Equal("BGM/theme.ogg", decoded.Audio[0].File);
+
+        // Corrupted CRC32 / payload bit flip must be rejected cleanly with Chinese error.
+        char[] mutated = code.ToCharArray();
+        int flipIdx = mutated.Length - 2;
+        mutated[flipIdx] = mutated[flipIdx] == 'A' ? 'B' : 'A';
+        Assert.False(SaveCodeCodec.TryDecode(new string(mutated), out SaveState? badCrcState, out string badCrcErr));
+        Assert.Null(badCrcState);
+        Assert.Contains("CRC32", badCrcErr, StringComparison.OrdinalIgnoreCase);
+
+        // Invalid prefix / empty / malformed Base64Url.
+        Assert.False(SaveCodeCodec.TryDecode("   \r\n ", out _, out string emptyErr));
+        Assert.NotEmpty(emptyErr);
+
+        Assert.False(SaveCodeCodec.TryDecode("LWSMF2:" + code[SaveCodeCodec.Prefix.Length..], out _, out string badPrefixErr));
+        Assert.Contains("前缀", badPrefixErr, StringComparison.Ordinal);
+
+        Assert.False(SaveCodeCodec.TryDecode("LWSMF1:!!!not-base64!!!", out _, out string badB64Err));
+        Assert.Contains("Base64Url", badB64Err, StringComparison.Ordinal);
+
+        // Valid CRC32 over an oversized Brotli bomb (> 2 MiB decompressed) must be blocked by MaxDecodedBytes.
+        byte[] bombRaw = new byte[SaveCodeCodec.MaxDecodedBytes + 4096];
+        Array.Fill(bombRaw, (byte)'A');
+        byte[] bombCompressed;
+        using (var ms = new MemoryStream())
+        {
+            using (var br = new BrotliStream(ms, CompressionLevel.Optimal, leaveOpen: true))
+            {
+                br.Write(bombRaw, 0, bombRaw.Length);
+            }
+            bombCompressed = ms.ToArray();
+        }
+        byte[] bombPayload = new byte[4 + bombCompressed.Length];
+        BinaryPrimitives.WriteUInt32LittleEndian(bombPayload.AsSpan(0, 4), SaveCodeCodec.ComputeCrc32(bombCompressed));
+        Buffer.BlockCopy(bombCompressed, 0, bombPayload, 4, bombCompressed.Length);
+        string bombCode = SaveCodeCodec.Prefix + SaveCodeCodec.EncodeBase64Url(bombPayload);
+
+        Assert.False(SaveCodeCodec.TryDecode(bombCode, out SaveState? bombState, out string bombErr));
+        Assert.Null(bombState);
+        Assert.Contains("2 MB", bombErr, StringComparison.Ordinal);
+
+        // Valid CRC32 + Brotli JSON with invalid schema must fail SaveCodec.Validate gate.
+        byte[] badSchemaJson = Encoding.UTF8.GetBytes("{\"schema\":\"evil.save\",\"schema_version\":1}");
+        byte[] badSchemaCompressed;
+        using (var ms = new MemoryStream())
+        {
+            using (var br = new BrotliStream(ms, CompressionLevel.Optimal, leaveOpen: true))
+            {
+                br.Write(badSchemaJson, 0, badSchemaJson.Length);
+            }
+            badSchemaCompressed = ms.ToArray();
+        }
+        byte[] badSchemaPayload = new byte[4 + badSchemaCompressed.Length];
+        BinaryPrimitives.WriteUInt32LittleEndian(badSchemaPayload.AsSpan(0, 4), SaveCodeCodec.ComputeCrc32(badSchemaCompressed));
+        Buffer.BlockCopy(badSchemaCompressed, 0, badSchemaPayload, 4, badSchemaCompressed.Length);
+        string badSchemaCode = SaveCodeCodec.Prefix + SaveCodeCodec.EncodeBase64Url(badSchemaPayload);
+
+        Assert.False(SaveCodeCodec.TryDecode(badSchemaCode, out _, out string badSchemaErr));
+        Assert.Contains("校验", badSchemaErr, StringComparison.Ordinal);
+    }
 }

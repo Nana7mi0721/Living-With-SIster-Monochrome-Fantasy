@@ -109,6 +109,8 @@ func _open_export_step2(scope: String, slot: int = 1) -> void:
 	_export_slot = clampi(slot, 1, MAX_VISIBLE_SAVE_SLOTS)
 	if _transfer_export_fmt_col != null:
 		_transfer_export_fmt_col.visible = true
+	if _transfer_fmt_save_code_btn != null:
+		_transfer_fmt_save_code_btn.visible = (_export_scope == "single")
 	if _transfer_android_export_box != null:
 		_transfer_android_export_box.visible = false
 	if _transfer_export_scope_lbl != null:
@@ -117,7 +119,9 @@ func _open_export_step2(scope: String, slot: int = 1) -> void:
 			else "导出范围：全部存档（含缩略图与系统档，.zip）"
 	_set_transfer_view("export_step2")
 	if _transfer_status != null:
-		_transfer_status.text = "请选择目标版本存档格式。"
+		_transfer_status.text = "请选择目标版本存档格式，或点击「复制存档码」零网络单槽互传。" \
+			if _export_scope == "single" \
+			else "请选择目标版本存档格式。"
 
 
 func _on_export_step2_back() -> void:
@@ -129,6 +133,73 @@ func _on_export_step2_back() -> void:
 			_transfer_status.text = "请选择目标版本存档格式。"
 		return
 	_open_export_step1()
+
+
+func _on_copy_save_code_chosen() -> Dictionary:
+	if _export_scope != "single":
+		var scope_err := {"ok": false, "error": "存档码仅支持单个槽位导出。"}
+		if _transfer_status != null:
+			_transfer_status.text = scope_err["error"]
+		return scope_err
+	if _transfer_session == null or not _transfer_session.has_method("ExportSlotToSaveCode"):
+		var sess_err := {"ok": false, "error": "当前会话不支持剪贴板存档码导出。"}
+		if _transfer_status != null:
+			_transfer_status.text = sess_err["error"]
+		return sess_err
+	var raw_res: Variant = _transfer_session.call("ExportSlotToSaveCode", _export_slot)
+	var res: Dictionary = raw_res if raw_res is Dictionary else {"ok": false, "error": "生成存档码失败。"}
+	if not bool(res.get("ok", false)):
+		var err_msg := str(res.get("error", "生成存档码失败。"))
+		if _transfer_status != null:
+			_transfer_status.text = "生成存档码失败：" + err_msg
+		return res
+	var code := str(res.get("code", ""))
+	var length := int(res.get("length", code.length()))
+	if DisplayServer.get_name() != "headless":
+		DisplayServer.clipboard_set(code)
+	_set_transfer_view("main")
+	if _transfer_status != null:
+		_transfer_status.text = "已复制栏位 %02d 存档码（%d 字符，不含缩略图；适合无网络跨端通过聊天/备忘录直接粘贴导入）。" % [_export_slot, length]
+	show_toast("存档码已复制（%d 字符）" % length)
+	return res
+
+
+func _on_import_save_code_from_clipboard() -> void:
+	var raw := ""
+	if DisplayServer.get_name() != "headless":
+		raw = DisplayServer.clipboard_get()
+	import_save_code_text(raw)
+
+
+func import_save_code_text(raw_text: String) -> Dictionary:
+	_build_save_transfer()
+	_clear_pending_import()
+	if _transfer_session == null or not _transfer_session.has_method("InspectSaveCode"):
+		var sess_err := {"ok": false, "error": "当前会话不支持剪贴板存档码解析。"}
+		_set_transfer_view("main")
+		if _transfer_status != null:
+			_transfer_status.text = sess_err["error"]
+		return sess_err
+	var raw_info: Variant = _transfer_session.call("InspectSaveCode", raw_text)
+	var info: Dictionary = raw_info if raw_info is Dictionary else {"ok": false, "error": "存档码解析失败。"}
+	if not bool(info.get("ok", false)):
+		_set_transfer_view("main")
+		if _transfer_status != null:
+			_transfer_status.text = str(info.get("error", "存档码校验失败。"))
+		return info
+	_pending_import_path = "__save_code__"
+	_pending_import_save_code = raw_text
+	_pending_import_is_temp = false
+	_pending_orig_leaf = ""
+	_pending_import_info = info
+	_open_import_slot_picker(info)
+	if _transfer_status != null:
+		var sum_txt := str(info.get("summary", ""))
+		_transfer_status.text = "已解析剪贴板存档码%s，请选择目标栏位（1..%d），已有存档将被覆盖（自动留 .bak）。" % [
+			("（" + sum_txt + "）") if not sum_txt.is_empty() else "",
+			MAX_VISIBLE_SAVE_SLOTS,
+		]
+	return info
 
 
 func _on_export_format_chosen(format_id: String) -> void:
@@ -893,7 +964,15 @@ func _confirm_single_slot_import() -> void:
 		_set_transfer_view("main")
 		return
 	var target_slot := clampi(_transfer_selected_slot, 1, MAX_VISIBLE_SAVE_SLOTS)
-	var res := apply_single_import_to_slot(_pending_import_info, _pending_import_path, target_slot, _transfer_save_dir, _transfer_session)
+	var res: Dictionary
+	if str(_pending_import_info.get("source_kind", "")) == "save_code" and not _pending_import_save_code.is_empty():
+		if _transfer_session != null and _transfer_session.has_method("ImportSaveCodeToSlot"):
+			var raw_res: Variant = _transfer_session.call("ImportSaveCodeToSlot", _pending_import_save_code, target_slot)
+			res = raw_res if raw_res is Dictionary else {"ok": false, "error": "存档码写入失败"}
+		else:
+			res = {"ok": false, "error": "当前会话不支持存档码写入"}
+	else:
+		res = apply_single_import_to_slot(_pending_import_info, _pending_import_path, target_slot, _transfer_save_dir, _transfer_session)
 	var ok := bool(res.get("ok", false))
 	var err := str(res.get("error", "导入失败"))
 	var thumb_ok := bool(res.get("thumbnail_imported", false))

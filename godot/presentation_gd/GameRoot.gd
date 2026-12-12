@@ -35,6 +35,7 @@ const MAP_SCENE_PREFETCH_CANDIDATES: Array[String] = [
 ]
 const PERF_FPS_LEVELS: Array[int] = [60, 30, 15]
 const PERF_FPS_LABELS: Array[String] = ["高 (60 fps)", "中 (30 fps)", "低 (15 fps)"]
+const AUTO_READ_SPEED_LABELS: Array[String] = ["慢", "中", "快"]
 const BASE_WINDOW_SIZE := Vector2i(1024, 576)
 const DESKTOP_WINDOW_TITLE := "妹相随～黑白世界的缤纷冒险～"
 const WINDOW_DOCKBAR_ICON := "res://assets/boot/generated/icon_pc_dockbar.bin"
@@ -194,6 +195,7 @@ var _prefs := _DisplayAndHotkeyPrefs.new()
 var _modal_release_guard := false
 var _ui_hidden_for_cg := false
 var _cg_restore_wait_key: int = KEY_NONE
+var _cg_restore_wait_joy_button: int = -1
 var _window_focused := true
 var _app_paused := false
 var _pending_bootstrap_reload := false
@@ -243,6 +245,16 @@ var _mobile_hover_toast_shown := {"shop": false, "status": false}
 var phase := "boot"
 var frames := 0
 var auto_advance := false
+var user_auto_read_enabled := false
+var auto_read_speed: int:
+	get:
+		return _prefs.auto_read_speed
+	set(value):
+		_prefs.auto_read_speed = clampi(value, 0, AUTO_READ_SPEED_LABELS.size() - 1)
+		if overlays != null and user_auto_read_enabled:
+			overlays.set_auto_read_badge(true, auto_read_speed_label())
+var _auto_read_timer := 0.0
+var _auto_read_tracked_text := ""
 var faulted := false
 var _accumulator := 0.0
 var _status_lines: Array[String] = []
@@ -397,6 +409,10 @@ func _start_game(staged: bool = false) -> void:
 	router.touch_sidebar_swipe.connect(_on_touch_sidebar_swipe)
 	router.touch_mode_changed.connect(_on_touch_mode_changed)
 	router.touch_ui_hide_toggled.connect(_on_touch_ui_hide_toggled)
+	router.joy_backlog_toggled.connect(_on_joy_backlog_toggled)
+	router.joy_cg_hide_toggled.connect(_on_joy_cg_hide_toggled)
+	router.joy_drawer_toggled.connect(_on_joy_drawer_toggled)
+	router.joy_audio_settings_toggled.connect(_on_joy_audio_settings_toggled)
 
 	choice.chosen.connect(_on_choice_chosen)
 	message.confirm_requested.connect(_on_message_confirm)
@@ -668,7 +684,7 @@ func _can_use_low_processor_mode(allow_headless: bool = false) -> bool:
 		return false
 	if overlays != null and (overlays.is_ios_picker_active() or overlays.is_lan_upload_active() or overlays.is_toast_active()):
 		return false
-	if message != null and message.is_open() and not message.finished:
+	if message != null and message.is_open() and (not message.finished or user_auto_read_enabled):
 		return false
 	if stage != null and stage.has_active_animations():
 		return false
@@ -766,6 +782,8 @@ func _process(delta: float) -> void:
 			guard += 1
 		if deferring_render and stage != null:
 			stage.set_defer_render(false)
+	if not splash_blocking:
+		step_user_auto_read(delta)
 	_sync_title_menu()
 	if _boot_splash != null and frames >= 1 and bool(_boot_splash.call("is_reveal_complete")):
 		_dismiss_boot_splash(0.25)
@@ -1005,7 +1023,7 @@ func advance_frame() -> void:
 func _key_state(mask: int, auto_keys: int) -> int:
 	if session.ScriptedInput:
 		return vm.ScriptedKeyCode
-	if _ui_hidden_for_cg or _cg_restore_wait_key != KEY_NONE:
+	if _ui_hidden_for_cg or _cg_restore_wait_key != KEY_NONE or _cg_restore_wait_joy_button >= 0:
 		return vm.KeyCodeForPoll(mask, 0, auto_keys, 0)
 	var held := router.held_mask(not _modal_release_guard)
 	return vm.KeyCodeForPoll(mask, held, auto_keys, router.wheel_notch())
@@ -1038,6 +1056,8 @@ func _on_action() -> void:
 	if _is_boot_splash_blocking() or faulted or _modal_release_guard or _modal_window_open():
 		return
 	var pointer := router.is_pointer_input()
+	if pointer and user_auto_read_enabled:
+		set_user_auto_read_enabled(false)
 	if pointer and _try_open_audio_from_speaker_point(router.hover_position):
 		return
 	var action_denied := (int(session.BasicAllDeny) & 1) != 0
@@ -1095,6 +1115,8 @@ func _advance_held_message() -> void:
 func _on_cancel() -> void:
 	if _is_boot_splash_blocking() or faulted:
 		return
+	if user_auto_read_enabled:
+		set_user_auto_read_enabled(false)
 	if overlays != null and overlays.is_modal_open():
 		if overlays.close_topmost_modal():
 			_arm_modal_release_guard()
@@ -1135,7 +1157,7 @@ func _on_wheel(direction: int) -> void:
 		_choice_hover_lock_pos = router.hover_position if router.mouse_seen else Vector2(-1, -1)
 		if is_touch:
 			router.clear_wheel_latches()
-	elif message.is_open() and direction < 0:
+	elif message.is_open() and direction < 0 and (router == null or router.last_input_source != "joypad"):
 		open_backlog()
 
 
@@ -1250,6 +1272,8 @@ func _sync_active_nameplate() -> void:
 func _on_message(text: String, face: int) -> void:
 	_wake_from_idle_throttle()
 	_mark_empirical_tap_dirty()
+	_auto_read_timer = 0.0
+	_auto_read_tracked_text = ""
 	message.open(text, face if face > 0 else 0)
 	if vm != null and vm.MessageKeptForChoice:
 		message.attach_choice_window()
@@ -1267,6 +1291,8 @@ func _on_message(text: String, face: int) -> void:
 func _on_message_closed() -> void:
 	_wake_from_idle_throttle()
 	_mark_empirical_tap_dirty()
+	_auto_read_timer = 0.0
+	_auto_read_tracked_text = ""
 	message.close()
 	# Hide visually between consecutive sentences without clearing _active_speaker.
 	if nameplate != null:
@@ -1283,6 +1309,8 @@ func _on_message_confirm() -> void:
 func _on_choices(options: Array, selected: int = 0) -> void:
 	_wake_from_idle_throttle()
 	_mark_empirical_tap_dirty()
+	if user_auto_read_enabled:
+		set_user_auto_read_enabled(false)
 	var packed := PackedStringArray()
 	for option in options:
 		packed.append(str(option))
@@ -1674,6 +1702,7 @@ func _notification(what: int) -> void:
 		return
 	if what == NOTIFICATION_APPLICATION_PAUSED:
 		set_ui_hidden_for_cg(false)
+		set_user_auto_read_enabled(false)
 		_app_paused = true
 		_window_focused = false
 		_idle_throttle_sec = 0.0
@@ -1884,7 +1913,9 @@ func _on_session_map(map_id: int, leader_x: int, leader_y: int) -> void:
 
 func _reset_presentation_transient_state() -> void:
 	set_ui_hidden_for_cg(false)
+	set_user_auto_read_enabled(false)
 	_cg_restore_wait_key = KEY_NONE
+	_cg_restore_wait_joy_button = -1
 	_active_speaker = ""
 	_active_msg_pos_mode = _WolfConst.MSG_POS_BOTTOM
 	if message != null:
@@ -1983,6 +2014,9 @@ func _input(event: InputEvent) -> void:
 	if event is InputEventKey and not (event as InputEventKey).pressed \
 			and (event as InputEventKey).keycode == _cg_restore_wait_key:
 		_cg_restore_wait_key = KEY_NONE
+	if event is InputEventJoypadButton and not (event as InputEventJoypadButton).pressed \
+			and (event as InputEventJoypadButton).button_index == _cg_restore_wait_joy_button:
+		_cg_restore_wait_joy_button = -1
 	if _ui_hidden_for_cg:
 		if event is InputEventScreenDrag:
 			_mark_input_handled()
@@ -2011,6 +2045,25 @@ func _input(event: InputEvent) -> void:
 				_arm_modal_release_guard()
 			_mark_input_handled()
 			return
+		if event is InputEventJoypadButton:
+			var jb := event as InputEventJoypadButton
+			if jb.pressed:
+				_cg_restore_wait_joy_button = jb.button_index
+				set_ui_hidden_for_cg(false)
+				_arm_modal_release_guard()
+			_mark_input_handled()
+			return
+	if user_auto_read_enabled and not faulted and not _modal_window_open():
+		if event is InputEventMouseButton:
+			var ar_mb := event as InputEventMouseButton
+			if ar_mb.device != InputEvent.DEVICE_ID_EMULATION and ar_mb.pressed \
+					and ar_mb.button_index not in [MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN, MOUSE_BUTTON_WHEEL_LEFT, MOUSE_BUTTON_WHEEL_RIGHT]:
+				if overlays == null or not overlays.consumes_touch_point(ar_mb.position):
+					set_user_auto_read_enabled(false)
+		elif event is InputEventScreenTouch:
+			var ar_st := event as InputEventScreenTouch
+			if ar_st.pressed and (overlays == null or not overlays.consumes_touch_point(ar_st.position)):
+				set_user_auto_read_enabled(false)
 	if not faulted and not _modal_window_open() and not _modal_release_guard:
 		if event is InputEventMouseButton:
 			var sp_mb := event as InputEventMouseButton
@@ -2103,6 +2156,11 @@ func _unhandled_input(event: InputEvent) -> void:
 		elif not _modal_window_open() and can_open_quick_ui() and overlays != null:
 			set_ui_hidden_for_cg(false)
 			overlays.open_drawer()
+		_mark_input_handled()
+		return
+	if key.keycode == KEY_A and key.shift_pressed:
+		if not _modal_window_open():
+			toggle_user_auto_read(true)
 		_mark_input_handled()
 		return
 	if key.keycode == int(_hotkeys.get("backlog", KEY_F9)):
@@ -2472,6 +2530,16 @@ func _release_modal_guard_if_free() -> void:
 		if Input.is_key_pressed(_cg_restore_wait_key):
 			return
 		_cg_restore_wait_key = KEY_NONE
+	if _cg_restore_wait_joy_button >= 0:
+		for dev_id in Input.get_connected_joypads():
+			if Input.is_joy_button_pressed(dev_id, _cg_restore_wait_joy_button):
+				return
+		_cg_restore_wait_joy_button = -1
+	if router != null and router.has_joypad_button_held():
+		return
+	for dev_id in Input.get_connected_joypads():
+		if Input.is_joy_button_pressed(dev_id, JOY_BUTTON_A) or Input.is_joy_button_pressed(dev_id, JOY_BUTTON_B):
+			return
 	for key in [KEY_ESCAPE, KEY_X, KEY_BACKSPACE, KEY_Z, KEY_ENTER, KEY_KP_ENTER, KEY_SPACE]:
 		if Input.is_key_pressed(key):
 			return
@@ -2601,6 +2669,7 @@ func report_fault(reason: String) -> void:
 	if faulted:
 		return
 	set_ui_hidden_for_cg(false)
+	set_user_auto_read_enabled(false)
 	faulted = true
 	phase = "faulted"
 	_dismiss_boot_splash(0.0)
@@ -2923,10 +2992,19 @@ func _sync_mobile_and_overlay_state(delta: float) -> void:
 	if router != null:
 		router.touch_scroll_enabled = (choice != null and choice.is_open) or save_ui
 		router.sidebar_open_hint = overlays != null and overlays.drawer_open()
+		router.modal_open_hint = _modal_window_open()
 	if overlays != null:
 		overlays.update_save_page_bar(save_ui and not _modal_window_open(), phase == "title")
 		var drawer_tab_ctx := _compute_drawer_tab_context(save_ui)
-		overlays.update_drawer_state(phase == "title", can_open_quick_ui(), _prefs.perf_label(), scaling_mode_name(), drawer_tab_ctx)
+		overlays.update_drawer_state(
+			phase == "title",
+			can_open_quick_ui(),
+			_prefs.perf_label(),
+			scaling_mode_name(),
+			drawer_tab_ctx,
+			user_auto_read_enabled,
+			auto_read_speed_label()
+		)
 		overlays.sync_bg_resume_banner_visibility(phase == "title" and not save_ui and not faulted)
 	_prefs.poll_safe_area_and_title_fps(delta, self, overlays)
 
@@ -3042,6 +3120,144 @@ func _on_touch_ui_hide_toggled() -> void:
 		set_ui_hidden_for_cg(true)
 
 
+func _on_joy_backlog_toggled() -> void:
+	if _is_boot_splash_blocking() or faulted or phase in ["boot", "setup", "bootstrap", "failed"]:
+		return
+	if backlog_open():
+		close_backlog()
+		_arm_modal_release_guard()
+	elif not _modal_window_open():
+		open_backlog()
+
+
+func _on_joy_cg_hide_toggled() -> void:
+	if _is_boot_splash_blocking() or faulted or _modal_window_open():
+		return
+	_on_touch_ui_hide_toggled()
+
+
+func _on_joy_drawer_toggled() -> void:
+	if _is_boot_splash_blocking() or faulted or overlays == null:
+		return
+	if overlays.drawer_open():
+		overlays.close_drawer()
+		_arm_modal_release_guard()
+	elif not _modal_window_open() and can_open_quick_ui():
+		set_ui_hidden_for_cg(false)
+		overlays.open_drawer()
+
+
+func _on_joy_audio_settings_toggled() -> void:
+	if _is_boot_splash_blocking() or faulted:
+		return
+	if audio_settings_open():
+		close_audio_settings()
+	elif not _modal_window_open():
+		open_audio_settings()
+
+
+# ---- Player Auto-Read (isolated from test auto_advance) ------------------
+
+static func auto_read_pause_seconds(char_count: int, speed_idx: int) -> float:
+	var n := float(maxi(0, char_count))
+	match clampi(speed_idx, 0, 2):
+		0:
+			return minf(6.0, 1.20 + 0.075 * n)
+		2:
+			return minf(3.0, 0.45 + 0.030 * n)
+		_:
+			return minf(4.5, 0.80 + 0.050 * n)
+
+
+static func auto_read_visible_char_count(raw_text: String) -> int:
+	return TextTokenizer.plain_text(TextTokenizer.tokenize(raw_text)).strip_edges().length()
+
+
+func auto_read_speed_label() -> String:
+	return _prefs.auto_read_speed_label()
+
+
+func set_user_auto_read_enabled(enabled: bool, show_feedback: bool = false) -> bool:
+	if enabled:
+		if faulted or phase in ["boot", "setup", "bootstrap", "failed", "title"]:
+			return false
+		user_auto_read_enabled = true
+		_auto_read_timer = 0.0
+		_auto_read_tracked_text = ""
+		_wake_from_idle_throttle()
+		if overlays != null:
+			overlays.set_auto_read_badge(true, auto_read_speed_label())
+		if show_feedback:
+			_show_toast("自动播放：开（%s）" % auto_read_speed_label())
+		status("auto_read=on speed=%s" % auto_read_speed_label())
+		return true
+	var was_enabled := user_auto_read_enabled
+	user_auto_read_enabled = false
+	_auto_read_timer = 0.0
+	_auto_read_tracked_text = ""
+	if overlays != null:
+		overlays.set_auto_read_badge(false, auto_read_speed_label())
+	if was_enabled and show_feedback:
+		_show_toast("自动播放：关")
+	if was_enabled:
+		status("auto_read=off")
+	return false
+
+
+func toggle_user_auto_read(show_feedback: bool = true) -> bool:
+	return set_user_auto_read_enabled(not user_auto_read_enabled, show_feedback)
+
+
+func cycle_auto_read_speed(show_feedback: bool = true) -> int:
+	_prefs.auto_read_speed = (_prefs.auto_read_speed + 1) % AUTO_READ_SPEED_LABELS.size()
+	_save_display_settings()
+	var label := auto_read_speed_label()
+	if overlays != null and user_auto_read_enabled:
+		overlays.set_auto_read_badge(true, label)
+	if show_feedback:
+		_show_toast("自动速度：%s" % label)
+	status("auto_read_speed=%s" % label)
+	return _prefs.auto_read_speed
+
+
+func _is_auto_read_eligible() -> bool:
+	if not user_auto_read_enabled or auto_advance or faulted or _app_paused:
+		return false
+	if phase in ["boot", "setup", "bootstrap", "failed", "title"]:
+		return false
+	if _modal_window_open() or _ui_hidden_for_cg or _save_load_ui_active():
+		return false
+	if _transition_frames > 0 or _transition_freeze_active:
+		return false
+	if choice != null and choice.is_open:
+		return false
+	if message == null or not message.is_open() or message.choice_attached():
+		return false
+	if not message.finished:
+		return false
+	return true
+
+
+func step_user_auto_read(delta: float) -> bool:
+	if not _is_auto_read_eligible():
+		if message == null or not message.is_open() or not user_auto_read_enabled:
+			_auto_read_timer = 0.0
+			_auto_read_tracked_text = ""
+		return false
+	if _auto_read_tracked_text != message.full_text:
+		_auto_read_tracked_text = message.full_text
+		_auto_read_timer = 0.0
+	_auto_read_timer += maxf(0.0, delta)
+	var char_count := auto_read_visible_char_count(message.full_text)
+	var target := auto_read_pause_seconds(char_count, auto_read_speed)
+	if _auto_read_timer < target:
+		return false
+	_auto_read_timer = 0.0
+	_auto_read_tracked_text = ""
+	message.confirm()
+	return true
+
+
 func _on_touch_sidebar_swipe(open: bool) -> void:
 	if _is_boot_splash_blocking() or overlays == null or faulted:
 		return
@@ -3072,6 +3288,10 @@ func _on_drawer_action(action: String) -> void:
 			open_backlog()
 		"audio_settings":
 			open_audio_settings()
+		"toggle_auto_read":
+			toggle_user_auto_read(true)
+		"auto_read_speed":
+			cycle_auto_read_speed(true)
 		"quick_save":
 			if can_open_quick_ui():
 				_trigger_quick_save()

@@ -1043,6 +1043,60 @@ internal sealed class RetailSaveTransfer
         }
     }
 
+    /// <summary>Encode a single 1-based JSON save slot into a compact clipboard save code (<c>LWSMF1:...</c>).</summary>
+    public bool ExportSlotToSaveCode(int slot, out string code, out string summary, out string error)
+    {
+        code = "";
+        summary = "";
+        if (slot < 1 || slot > MaxVisibleSaveSlots)
+        {
+            error = $"栏位号 {slot} 超出范围（1..{MaxVisibleSaveSlots}）。";
+            return false;
+        }
+        string srcPath = _saveStore.SlotSavePath(slot);
+        SaveState? state = SaveCodec.Read(srcPath);
+        if (state == null)
+        {
+            error = $"未找到栏位 {slot:00} 的有效存档。";
+            return false;
+        }
+        if (!SaveCodeCodec.TryEncode(state, out code, out error))
+        {
+            return false;
+        }
+        summary = SaveCodeCodec.BuildSummary(state);
+        error = "";
+        return true;
+    }
+
+    /// <summary>Decode and atomically write a clipboard save code into a 1-based gameplay slot without mutating the live VM.</summary>
+    public bool ImportSaveCodeToSlot(string rawText, int slot, out string summary, out string error)
+    {
+        LastImportNotice = "";
+        summary = "";
+        if (slot < 1 || slot > MaxVisibleSaveSlots)
+        {
+            error = $"目标栏位 {slot} 超出范围（1..{MaxVisibleSaveSlots}）。";
+            return false;
+        }
+        if (!SaveCodeCodec.TryDecode(rawText, out SaveState? state, out error) || state == null)
+        {
+            return false;
+        }
+        if (state.MapId <= 0 && string.IsNullOrWhiteSpace(state.MapFile))
+        {
+            error = "该存档码不包含有效的单槽地图存档数据。";
+            return false;
+        }
+        if (!WriteImportedSlotAndSyncSystem(state, slot, out error))
+        {
+            return false;
+        }
+        summary = SaveCodeCodec.BuildSummary(state);
+        error = "";
+        return true;
+    }
+
     /// <summary>Return a JSON array of existing <c>save_01..32.json</c> slot summaries.</summary>
     public string GetExistingSlotsJson()
     {

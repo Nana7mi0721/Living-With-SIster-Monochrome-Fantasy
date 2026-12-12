@@ -8,6 +8,7 @@ const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive
 const SCALE_MODES: Array[String] = ["Integer", "Fit-Nearest", "Fit-Linear"]
 const PERF_FPS_LEVELS: Array[int] = [60, 30, 15]
 const PERF_FPS_LABELS: Array[String] = ["高 (60 fps)", "中 (30 fps)", "低 (15 fps)"]
+const AUTO_READ_SPEED_LABELS: Array[String] = ["慢", "中", "快"]
 const BASE_WINDOW_SIZE := Vector2i(1024, 576)
 const DESKTOP_WINDOW_TITLE := "妹相随～黑白世界的缤纷冒险～"
 const DISPLAY_SETTINGS_PATH := "user://display_settings.cfg"
@@ -40,6 +41,7 @@ var audio_bgm_level := 10
 var audio_bgs_level := 10
 var audio_se_level := 10
 var audio_muted := false
+var auto_read_speed := 1
 var hotkeys: Dictionary = DEFAULT_HOTKEYS.duplicate()
 
 
@@ -210,6 +212,10 @@ func scaling_mode_name() -> String:
 	return SCALE_MODES[scale_mode_idx]
 
 
+func auto_read_speed_label() -> String:
+	return AUTO_READ_SPEED_LABELS[clampi(auto_read_speed, 0, AUTO_READ_SPEED_LABELS.size() - 1)]
+
+
 func apply_performance_tier() -> void:
 	if is_headless():
 		Engine.max_fps = 0
@@ -292,6 +298,7 @@ func save_display_settings(assets: Object, settings_path: String = DISPLAY_SETTI
 	cfg.set_value("audio", "audio_bgs_level", clampi(audio_bgs_level, 0, 10))
 	cfg.set_value("audio", "audio_se_level", clampi(audio_se_level, 0, 10))
 	cfg.set_value("audio", "audio_muted", audio_muted)
+	cfg.set_value("gameplay", "auto_read_speed", clampi(auto_read_speed, 0, AUTO_READ_SPEED_LABELS.size() - 1))
 	_SaveTransferArchive.write_text_atomic(settings_path, cfg.encode_to_text())
 
 
@@ -315,6 +322,8 @@ func load_display_settings(host: Node, assets: Object, audio: Object = null, set
 	var se_raw: Variant = cfg.get_value("audio", "audio_se_level", cfg.get_value("display", "audio_se_level", 10))
 	var muted_raw: Variant = cfg.get_value("audio", "audio_muted", cfg.get_value("display", "audio_muted", false))
 	set_audio_mix(int(bgm_raw), int(bgs_raw), int(se_raw), bool(muted_raw))
+	var speed_raw: Variant = cfg.get_value("gameplay", "auto_read_speed", cfg.get_value("display", "auto_read_speed", 1))
+	auto_read_speed = clampi(int(speed_raw), 0, AUTO_READ_SPEED_LABELS.size() - 1)
 	apply_audio_settings(audio)
 	if is_headless():
 		return

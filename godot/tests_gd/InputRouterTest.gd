@@ -1108,8 +1108,136 @@ func run_suite() -> bool:
 	_router.clear_pointer_latches()
 	_router.clear_frame_latches()
 
+	# 40. Native joypad support (B3): D-pad, left-stick 0.45 deadzone, A/B confirm-hold,
+	#     LB/RB wheel paging, Y/X/Start/Back shortcut signals, Shift+A passthrough, and modal isolation.
+	var joy_backlog := [0]
+	var joy_cg := [0]
+	var joy_drawer := [0]
+	var joy_audio := [0]
+	_router.joy_backlog_toggled.connect(func() -> void: joy_backlog[0] += 1)
+	_router.joy_cg_hide_toggled.connect(func() -> void: joy_cg[0] += 1)
+	_router.joy_drawer_toggled.connect(func() -> void: joy_drawer[0] += 1)
+	_router.joy_audio_settings_toggled.connect(func() -> void: joy_audio[0] += 1)
+
+	# D-pad four directions + held mask + release.
+	_moves.clear()
+	_router.handle_event(_joy_btn(JOY_BUTTON_DPAD_UP, true))
+	if _router.last_input_source != "joypad" or _router.is_pointer_input() or (_router.held_mask() & InputRouter.MASK_UP) == 0 or not _moves.has(Vector2i(0, -1)):
+		failures.append("JOY_BUTTON_DPAD_UP must set joypad source, MASK_UP, and move(0,-1)")
+	_router.handle_event(_joy_btn(JOY_BUTTON_DPAD_UP, false))
+	if (_router.held_mask() & InputRouter.MASK_UP) != 0:
+		failures.append("releasing JOY_BUTTON_DPAD_UP must clear MASK_UP")
+
+	# Left stick deadzone 0.45: 0.44 ignored, 0.50 activates MASK_RIGHT + move(1,0), 0.10 releases.
+	_moves.clear()
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_X, 0.44))
+	if (_router.held_mask() & InputRouter.MASK_RIGHT) != 0 or not _moves.is_empty():
+		failures.append("left stick 0.44 (< 0.45 deadzone) must not trigger MASK_RIGHT or move")
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_X, 0.50))
+	if (_router.held_mask() & InputRouter.MASK_RIGHT) == 0 or _moves != [Vector2i(1, 0)]:
+		failures.append("left stick 0.50 (>= 0.45) must set MASK_RIGHT and emit move(1,0)")
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_X, 0.80))
+	if _moves.size() != 1:
+		failures.append("sustained left stick motion without direction change must not spam move_pressed")
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_X, 0.10))
+	if (_router.held_mask() & InputRouter.MASK_RIGHT) != 0:
+		failures.append("returning left stick inside deadzone must clear MASK_RIGHT")
+
+	# JOY_BUTTON_A -> MASK_OK + action_pressed + confirm-hold; JOY_BUTTON_B -> MASK_CANCEL + cancel_pressed.
+	var joy_act_before := _action
+	_router.handle_event(_joy_btn(JOY_BUTTON_A, true))
+	if _action != joy_act_before + 1 or (_router.held_mask() & InputRouter.MASK_OK) == 0 or not _router.is_confirm_hold_candidate():
+		failures.append("JOY_BUTTON_A must emit action_pressed, set MASK_OK, and arm confirm-hold")
+	var joy_hold_fired := false
+	for _jf in range(InputRouter.CONFIRM_HOLD_DELAY_FRAMES):
+		if _router.step_confirm_hold(true, false):
+			joy_hold_fired = true
+	if not joy_hold_fired:
+		failures.append("holding JOY_BUTTON_A must trigger step_confirm_hold fast-forward")
+	_router.handle_event(_joy_btn(JOY_BUTTON_A, false))
+	if (_router.held_mask() & InputRouter.MASK_OK) != 0 or _router.is_confirm_hold_candidate():
+		failures.append("releasing JOY_BUTTON_A must clear MASK_OK and confirm-hold")
+
+	var joy_can_before := _cancel
+	_router.handle_event(_joy_btn(JOY_BUTTON_B, true))
+	if _cancel != joy_can_before + 1 or (_router.held_mask() & InputRouter.MASK_CANCEL) == 0:
+		failures.append("JOY_BUTTON_B must emit cancel_pressed and set MASK_CANCEL")
+	_router.handle_event(_joy_btn(JOY_BUTTON_B, false))
+	if (_router.held_mask() & InputRouter.MASK_CANCEL) != 0:
+		failures.append("releasing JOY_BUTTON_B must clear MASK_CANCEL")
+
+	# LB / RB -> wheel paging pulse (+1/-1 notch and wheel_pressed -1/+1).
+	_wheel.clear()
+	_router.clear_frame_latches()
+	_router.handle_event(_joy_btn(JOY_BUTTON_LEFT_SHOULDER, true))
+	if _wheel != [-1] or _router.wheel_notch() != 1 or (_router.held_mask() & InputRouter.MASK_UP) == 0:
+		failures.append("LB must emit wheel_pressed(-1), wheel_notch=+1, and MASK_UP (got wheel=%s notch=%d)" % [str(_wheel), _router.wheel_notch()])
+	_router.clear_frame_latches()
+	_router.consume_wheel_pulse()
+	_router.handle_event(_joy_btn(JOY_BUTTON_RIGHT_SHOULDER, true))
+	if _wheel != [-1, 1] or _router.wheel_notch() != -1 or (_router.held_mask() & InputRouter.MASK_DOWN) == 0:
+		failures.append("RB must emit wheel_pressed(+1), wheel_notch=-1, and MASK_DOWN (got wheel=%s notch=%d)" % [str(_wheel), _router.wheel_notch()])
+	_router.consume_wheel_pulse()
+	_router.clear_frame_latches()
+
+	# Y / X / Start / Back shortcut signals.
+	_router.handle_event(_joy_btn(JOY_BUTTON_Y, true))
+	_router.handle_event(_joy_btn(JOY_BUTTON_X, true))
+	_router.handle_event(_joy_btn(JOY_BUTTON_START, true))
+	_router.handle_event(_joy_btn(JOY_BUTTON_BACK, true))
+	if joy_backlog[0] != 1 or joy_cg[0] != 1 or joy_drawer[0] != 1 or joy_audio[0] != 1:
+		failures.append("Y/X/Start/Back must emit dedicated joy shortcut signals (got %d,%d,%d,%d)" % [joy_backlog[0], joy_cg[0], joy_drawer[0], joy_audio[0]])
+
+	# Modal isolation: with modal_open_hint=true, joypad buttons/stick must NOT leak into VM mask/wheel,
+	# X (CG hide) is blocked, while B (cancel), Y/Start/Back, and DPAD/LB navigation still emit.
+	_router.modal_open_hint = true
+	_router.clear_pointer_latches()
+	_router.clear_frame_latches()
+	var modal_act_before := _action
+	var modal_can_before := _cancel
+	var modal_cg_before: int = joy_cg[0]
+	_router.handle_event(_joy_btn(JOY_BUTTON_A, true))
+	_router.handle_event(_joy_btn(JOY_BUTTON_DPAD_DOWN, true))
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_Y, 0.85))
+	_router.handle_event(_joy_btn(JOY_BUTTON_LEFT_SHOULDER, true))
+	_router.handle_event(_joy_btn(JOY_BUTTON_X, true))
+	_router.handle_event(_joy_btn(JOY_BUTTON_B, true))
+	if _action != modal_act_before or _router.held_mask() != 0 or _router.wheel_notch() != 0:
+		failures.append("modal_open_hint=true must isolate joypad from VM held_mask/wheel_notch/action_pressed (mask=%d notch=%d)" % [_router.held_mask(), _router.wheel_notch()])
+	if joy_cg[0] != modal_cg_before:
+		failures.append("modal_open_hint=true must block JOY_BUTTON_X CG hide toggle")
+	if _cancel != modal_can_before + 1:
+		failures.append("modal_open_hint=true must still allow JOY_BUTTON_B cancel_pressed to close modal")
+	_router.modal_open_hint = false
+	_router.clear_pointer_latches()
+	_router.clear_frame_latches()
+
+	# Shift+A passes through InputRouter untouched so GameRoot can toggle Auto-Read without moving left.
+	_moves.clear()
+	var shift_a := _key(KEY_A)
+	shift_a.shift_pressed = true
+	if _router.handle_event(shift_a) or not _moves.is_empty():
+		failures.append("Shift+A must pass through InputRouter without emitting left move")
+	_router.handle_event(_key(KEY_A))
+	if _moves != [Vector2i(-1, 0)]:
+		failures.append("plain KEY_A must still emit left move (-1,0)")
+
 	bridge.free()
 	return _report(failures, "INPUT_ROUTER_TEST_OK")
+
+
+static func _joy_btn(button: JoyButton, pressed: bool) -> InputEventJoypadButton:
+	var ev := InputEventJoypadButton.new()
+	ev.button_index = button
+	ev.pressed = pressed
+	return ev
+
+
+static func _joy_axis(axis: JoyAxis, value: float) -> InputEventJoypadMotion:
+	var ev := InputEventJoypadMotion.new()
+	ev.axis = axis
+	ev.axis_value = value
+	return ev
 
 
 func _tap_once(pos: Vector2) -> void:

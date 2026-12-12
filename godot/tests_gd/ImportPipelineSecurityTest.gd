@@ -143,6 +143,7 @@ func run_suite() -> bool:
 	await _test_modal_touch_scroll_and_32_slot_limit(temp_root.path_join("bug2_4"), failures)
 	await _test_track_b_lan_export_and_review_fixes(temp_root.path_join("track_b"), failures)
 	await _test_lan_peer_discovery_and_pull(temp_root.path_join("lan_peer"), failures)
+	await _test_clipboard_save_code_flow(temp_root.path_join("save_code"), failures)
 
 	_remove_tree(temp_root)
 
@@ -1647,6 +1648,125 @@ func _test_lan_peer_discovery_and_pull(work_dir: String, failures: Array[String]
 		failures.append("on_app_paused must stop both LAN HTTP server and UDP peer discovery")
 	overlays.close_save_transfer()
 	overlays.queue_free()
+
+
+func _test_clipboard_save_code_flow(root_dir: String, failures: Array[String]) -> void:
+	var save_dir := root_dir.path_join("saves")
+	DirAccess.make_dir_recursive_absolute(save_dir)
+	var slot1_path := save_dir.path_join("save_01.json")
+	var slot2_path := save_dir.path_join("save_02.json")
+
+	var slot1_vars: Array[int] = []
+	slot1_vars.resize(600)
+	slot1_vars.fill(0)
+	slot1_vars[10] = 35
+	var slot1_json := JSON.stringify({
+		"schema": "lwsmf.save",
+		"schema_version": 3,
+		"saved_at": "2026-12-12T10:00:00Z",
+		"play_frames": 72000,
+		"map_id": 1005,
+		"map_file": "SampleMapA.mps",
+		"leader_x": 5,
+		"leader_y": 6,
+		"facing": 2,
+		"vars": slot1_vars,
+		"str_vars": [],
+		"sys_vars": [],
+		"sys_str_vars": [],
+		"self_vars": [],
+		"common_self": [],
+		"map_events": [],
+		"instances": [],
+		"pictures": [],
+		"audio": [],
+	})
+	var f1 := FileAccess.open(slot1_path, FileAccess.WRITE)
+	if f1 == null:
+		failures.append("save_code test: failed to write slot 01 fixture")
+		return
+	f1.store_string(slot1_json)
+	f1.close()
+
+	var slot2_vars := slot1_vars.duplicate()
+	slot2_vars[10] = 3
+	var slot2_json := JSON.stringify({
+		"schema": "lwsmf.save",
+		"schema_version": 3,
+		"saved_at": "2026-12-10T10:00:00Z",
+		"play_frames": 3600,
+		"map_id": 1005,
+		"map_file": "SampleMapA.mps",
+		"leader_x": 1,
+		"leader_y": 1,
+		"facing": 2,
+		"vars": slot2_vars,
+		"str_vars": [],
+		"sys_vars": [],
+		"sys_str_vars": [],
+		"self_vars": [],
+		"common_self": [],
+		"map_events": [],
+		"instances": [],
+		"pictures": [],
+		"audio": [],
+	})
+	var f2 := FileAccess.open(slot2_path, FileAccess.WRITE)
+	if f2 != null:
+		f2.store_string(slot2_json)
+		f2.close()
+
+	var vm := VmController.new()
+	var sess := GameSessionController.new()
+	var host := Control.new()
+	add_child(host)
+	host.add_child(vm)
+	host.add_child(sess)
+	sess.Setup(vm, host, slot1_path)
+
+	var overlays = _PlayOverlays.new()
+	add_child(overlays)
+	overlays.open_save_transfer(save_dir, sess)
+
+	# Export step 2 ("all") must hide clipboard save-code button; ("single") must show it.
+	overlays._open_export_step2("all", 1)
+	if overlays._transfer_fmt_save_code_btn == null or overlays._transfer_fmt_save_code_btn.visible:
+		failures.append("Export all view must hide clipboard save-code button")
+	overlays._open_export_step2("single", 1)
+	if not overlays._transfer_fmt_save_code_btn.visible:
+		failures.append("Export single view must show clipboard save-code button")
+
+	var exp_res: Dictionary = overlays._on_copy_save_code_chosen()
+	var code := str(exp_res.get("code", ""))
+	if not bool(exp_res.get("ok", false)) or not code.begins_with("LWSMF1:"):
+		failures.append("_on_copy_save_code_chosen must produce LWSMF1: code: %s" % str(exp_res))
+
+	# Corrupted save code must fail cleanly without leaving main view.
+	var bad_inspect: Dictionary = overlays.import_save_code_text("LWSMF1:corrupted_payload")
+	if bool(bad_inspect.get("ok", true)) or overlays.save_transfer_view() != "main":
+		failures.append("invalid clipboard save code must stay on main view with ok=false")
+
+	# Valid save code (with whitespace wrapping) opens single-slot picker and writes atomically with .bak.
+	var imported_count := [0]
+	overlays.save_transfer_imported.connect(func(n: int) -> void: imported_count[0] += n)
+	var good_inspect: Dictionary = overlays.import_save_code_text("\n  " + code + "  \r\n")
+	if not bool(good_inspect.get("ok", false)) or overlays.save_transfer_view() != "import_slot_pick":
+		failures.append("valid clipboard save code must open import_slot_pick view: %s" % str(good_inspect))
+	else:
+		overlays._select_import_slot(2)
+		overlays._confirm_single_slot_import()
+		if imported_count[0] != 1 or overlays.save_transfer_view() != "main":
+			failures.append("confirming clipboard save code import must emit save_transfer_imported(1) and return to main")
+		if not FileAccess.file_exists(slot2_path + ".bak"):
+			failures.append("overwriting slot 02 via clipboard save code must preserve save_02.json.bak")
+		var written_parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(slot2_path))
+		if not (written_parsed is Dictionary) or int((written_parsed.get("vars", []) as Array)[10]) != 35:
+			failures.append("slot 02 must hold imported Day 35 state after clipboard save code commit")
+
+	overlays.close_save_transfer()
+	overlays.queue_free()
+	host.queue_free()
+	await get_tree().process_frame
 
 
 func _remove_tree(dir_path: String) -> void:

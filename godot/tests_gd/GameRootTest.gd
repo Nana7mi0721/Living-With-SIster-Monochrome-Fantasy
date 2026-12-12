@@ -3805,6 +3805,137 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 		failures.append("Esc must close Audio Settings modal and arm modal_release_guard")
 	root.stage.clear_pictures()
 
+	# 24. B2 (Player Auto-Read: dynamic 3-speed pause formula, typewriter protection, AUTO pill badge,
+	#     Shift+A hotkey, speed persistence, and auto-stop on choice / screen click / cancel / app pause)
+	#     and B3 (Joypad Y/X/Start/Back/B modal integration & CG hide restore).
+	root.phase = "bedroom"
+	root._modal_release_guard = false
+	root.auto_advance = false
+	root.set_ui_hidden_for_cg(false)
+	if not is_equal_approx(root.auto_read_pause_seconds(20, 0), 2.70) \
+			or not is_equal_approx(root.auto_read_pause_seconds(200, 0), 6.0) \
+			or not is_equal_approx(root.auto_read_pause_seconds(20, 1), 1.80) \
+			or not is_equal_approx(root.auto_read_pause_seconds(200, 1), 4.5) \
+			or not is_equal_approx(root.auto_read_pause_seconds(20, 2), 1.05) \
+			or not is_equal_approx(root.auto_read_pause_seconds(200, 2), 3.0):
+		failures.append("auto_read_pause_seconds must match Slow/Med/Fast formulas and caps")
+
+	# Shift+A enables user_auto_read_enabled without mutating test auto_advance, and shows AUTO badge.
+	var shift_a_ev := InputEventKey.new()
+	shift_a_ev.keycode = KEY_A
+	shift_a_ev.shift_pressed = true
+	shift_a_ev.pressed = true
+	root._unhandled_input(shift_a_ev)
+	if not root.user_auto_read_enabled or root.auto_advance or not root.overlays.auto_read_badge_visible():
+		failures.append("Shift+A must enable user_auto_read_enabled, keep auto_advance=false, and show AUTO badge")
+
+	# Auto-Read must NOT skip typewriter while message.finished == false.
+	root.auto_read_speed = 2 # Fast: 0.45 + 0.03 * 10 = 0.75s
+	root._on_message("0123456789", -1)
+	root.message.revealed = 3.0
+	root.message.finished = false
+	if root.step_user_auto_read(2.0) or not root.message.is_open():
+		failures.append("Auto-Read must never skip typewriter reveal before message.finished")
+
+	# Once finished, Auto-Read waits for the dynamic pause duration and then confirms cleanly.
+	root.message.revealed = 10.0
+	root.message.finished = true
+	if root.step_user_auto_read(0.50) or not root.message.is_open():
+		failures.append("Auto-Read must wait full dynamic pause (0.75s) before advancing")
+	if not root.step_user_auto_read(0.30) or root.message.is_open():
+		failures.append("Auto-Read must confirm and close finished message once dynamic pause elapses")
+
+	# CG UI hide must sync-hide AUTO badge and pause auto-read until restored.
+	root._on_message("Hello", -1)
+	root.message.finished = true
+	root.set_ui_hidden_for_cg(true)
+	if root.overlays.auto_read_badge_visible() or root.step_user_auto_read(5.0) or not root.message.is_open():
+		failures.append("CG UI hide must hide AUTO badge and pause Auto-Read timer")
+	root.set_ui_hidden_for_cg(false)
+	if not root.overlays.auto_read_badge_visible():
+		failures.append("Restoring CG UI must restore AUTO badge while Auto-Read is active")
+
+	# Choice arrival must automatically disable Auto-Read so it NEVER auto-picks a choice.
+	root._on_choices(["Option 1", "Option 2"], 0)
+	if root.user_auto_read_enabled or root.overlays.auto_read_badge_visible():
+		failures.append("Opening choices must automatically stop user_auto_read_enabled and hide AUTO badge")
+	root.choice.close()
+	root.message.close()
+
+	# Screen click must automatically stop Auto-Read.
+	root.set_user_auto_read_enabled(true)
+	var click_stop := InputEventMouseButton.new()
+	click_stop.button_index = MOUSE_BUTTON_LEFT
+	click_stop.pressed = true
+	click_stop.position = Vector2(512, 300)
+	root._input(click_stop)
+	if root.user_auto_read_enabled or root.overlays.auto_read_badge_visible():
+		failures.append("Clicking screen must automatically stop Auto-Read")
+
+	# Auto-read speed persistence via DisplayAndHotkeyPrefs.
+	root.auto_read_speed = 0
+	var ar_cfg_path := test_abs.path_join("display_autoread_test.cfg")
+	root._prefs.save_display_settings(root.assets, ar_cfg_path, true)
+	var ar_prefs := DisplayAndHotkeyPrefs.new()
+	ar_prefs.load_display_settings(root, root.assets, null, ar_cfg_path, true)
+	if ar_prefs.auto_read_speed != 0:
+		failures.append("DisplayAndHotkeyPrefs must persist and restore auto_read_speed (got %d)" % ar_prefs.auto_read_speed)
+	root.auto_read_speed = 1
+
+	# B3 Joypad integration in GameRoot: Y/Start/Back/X/B modal isolation and CG restore.
+	root._modal_release_guard = false
+	root.router.modal_open_hint = false
+	var jb_y := InputEventJoypadButton.new()
+	jb_y.button_index = JOY_BUTTON_Y
+	jb_y.pressed = true
+	root.router.handle_event(jb_y)
+	if not root.backlog_open():
+		failures.append("JOY_BUTTON_Y must open Backlog modal")
+	root.router.modal_open_hint = root._modal_window_open()
+	var jb_b := InputEventJoypadButton.new()
+	jb_b.button_index = JOY_BUTTON_B
+	jb_b.pressed = true
+	root.router.handle_event(jb_b)
+	if root.backlog_open() or not root.modal_release_guard():
+		failures.append("JOY_BUTTON_B must close open Backlog modal and arm modal_release_guard")
+	root._modal_release_guard = false
+	root.router.modal_open_hint = false
+	var jb_start := InputEventJoypadButton.new()
+	jb_start.button_index = JOY_BUTTON_START
+	jb_start.pressed = true
+	root.router.handle_event(jb_start)
+	if not root.overlays.drawer_open():
+		failures.append("JOY_BUTTON_START must open Quick Drawer")
+	root.router.handle_event(jb_start)
+	if root.overlays.drawer_open():
+		failures.append("JOY_BUTTON_START again must close Quick Drawer")
+	root._modal_release_guard = false
+	var jb_back := InputEventJoypadButton.new()
+	jb_back.button_index = JOY_BUTTON_BACK
+	jb_back.pressed = true
+	root.router.handle_event(jb_back)
+	if not root.audio_settings_open():
+		failures.append("JOY_BUTTON_BACK must open Audio Settings modal")
+	root.router.handle_event(jb_back)
+	if root.audio_settings_open():
+		failures.append("JOY_BUTTON_BACK again must close Audio Settings modal")
+	root._modal_release_guard = false
+	var jb_x := InputEventJoypadButton.new()
+	jb_x.button_index = JOY_BUTTON_X
+	jb_x.pressed = true
+	root.router.handle_event(jb_x)
+	if not root.is_ui_hidden_for_cg():
+		failures.append("JOY_BUTTON_X must hide UI for CG viewing")
+	var jb_a := InputEventJoypadButton.new()
+	jb_a.button_index = JOY_BUTTON_A
+	jb_a.pressed = true
+	root._input(jb_a)
+	if root.is_ui_hidden_for_cg() or not root.modal_release_guard():
+		failures.append("Pressing any joypad button while CG UI hidden must restore UI and arm release guard")
+	jb_a.pressed = false
+	root._input(jb_a)
+	root._modal_release_guard = false
+
 	_remove_test_tree(test_abs)
 	remove_child(root)
 	root.queue_free()

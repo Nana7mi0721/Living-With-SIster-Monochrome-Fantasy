@@ -381,6 +381,146 @@ public partial class GameSessionController : Node
         TrySessionCountTransfer((GameSession s, out int count, out string error) =>
             s.ExportAllToFormatDir(formatId, destDir, includeThumbnails, out count, out error));
 
+    /// <summary>Encode one 1-based JSON slot into a compact clipboard save code (<c>LWSMF1:...</c>).</summary>
+    public Godot.Collections.Dictionary ExportSlotToSaveCode(int slot)
+    {
+        if (_session == null)
+        {
+            LastError = "会话尚未初始化。";
+            return new Godot.Collections.Dictionary
+            {
+                ["ok"] = false,
+                ["code"] = "",
+                ["length"] = 0,
+                ["summary"] = "",
+                ["error"] = LastError,
+            };
+        }
+        try
+        {
+            bool ok = _session.ExportSlotToSaveCode(slot, out string code, out string summary, out string error);
+            LastError = ok ? "" : error;
+            return new Godot.Collections.Dictionary
+            {
+                ["ok"] = ok,
+                ["code"] = code,
+                ["length"] = code.Length,
+                ["summary"] = summary,
+                ["error"] = error,
+            };
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            WriteCrashLog(ex.ToString());
+            return new Godot.Collections.Dictionary
+            {
+                ["ok"] = false,
+                ["code"] = "",
+                ["length"] = 0,
+                ["summary"] = "",
+                ["error"] = "生成存档码失败：" + ex.Message,
+            };
+        }
+    }
+
+    /// <summary>Validate and inspect a clipboard save code without modifying any save files or live state.</summary>
+    public Godot.Collections.Dictionary InspectSaveCode(string rawText)
+    {
+        try
+        {
+            if (!SaveCodeCodec.TryDecode(rawText, out SaveState? state, out string error) || state == null)
+            {
+                LastError = error;
+                return new Godot.Collections.Dictionary
+                {
+                    ["ok"] = false,
+                    ["error"] = error,
+                };
+            }
+            if (state.MapId <= 0 && string.IsNullOrWhiteSpace(state.MapFile))
+            {
+                LastError = "该存档码不包含有效的单槽地图存档数据。";
+                return new Godot.Collections.Dictionary
+                {
+                    ["ok"] = false,
+                    ["error"] = LastError,
+                };
+            }
+            LastError = "";
+            int day = SaveSlotStore.GetVarOrDefault(state.Vars, WolfIds.VarDay);
+            string summary = SaveCodeCodec.BuildSummary(state);
+            return new Godot.Collections.Dictionary
+            {
+                ["ok"] = true,
+                ["mode"] = "single",
+                ["source_kind"] = "save_code",
+                ["format_id"] = "save_code",
+                ["format_label"] = "剪贴板存档码（LWSMF1）",
+                ["source_version"] = state.SourceVersion ?? 0,
+                ["summary"] = summary,
+                ["day"] = day,
+                ["map_id"] = state.MapId,
+                ["play_frames"] = state.PlayFrames,
+                ["suggested_slot"] = -1,
+                ["thumbnail_count"] = 0,
+                ["losses"] = new Godot.Collections.Array(),
+                ["issues"] = new Godot.Collections.Array(),
+                ["error"] = "",
+            };
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            WriteCrashLog(ex.ToString());
+            return new Godot.Collections.Dictionary
+            {
+                ["ok"] = false,
+                ["error"] = "解析存档码失败：" + ex.Message,
+            };
+        }
+    }
+
+    /// <summary>Atomically import a validated clipboard save code into a 1-based slot (with .bak rotation).</summary>
+    public Godot.Collections.Dictionary ImportSaveCodeToSlot(string rawText, int targetSlot)
+    {
+        if (_session == null)
+        {
+            LastError = "会话尚未初始化。";
+            return new Godot.Collections.Dictionary
+            {
+                ["ok"] = false,
+                ["slot"] = targetSlot,
+                ["summary"] = "",
+                ["error"] = LastError,
+            };
+        }
+        try
+        {
+            bool ok = _session.ImportSaveCodeToSlot(rawText, targetSlot, out string summary, out string error);
+            LastError = ok ? "" : error;
+            return new Godot.Collections.Dictionary
+            {
+                ["ok"] = ok,
+                ["slot"] = targetSlot,
+                ["summary"] = summary,
+                ["error"] = error,
+            };
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            WriteCrashLog(ex.ToString());
+            return new Godot.Collections.Dictionary
+            {
+                ["ok"] = false,
+                ["slot"] = targetSlot,
+                ["summary"] = "",
+                ["error"] = "导入存档码失败：" + ex.Message,
+            };
+        }
+    }
+
     /// <summary>Return a JSON array summarizing all existing save_01..99.json slots.</summary>
     public string GetExistingSlotsJson()
     {

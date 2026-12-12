@@ -45,13 +45,13 @@ Powered by **Godot 4.7.2 Mono** with a **.NET 8 C# deterministic Event VM** and 
 - **🎨 High-Fidelity Composite Sprite Rendering**
   - Reproduction of WOLF RPG multi-layered character sprites, transform matrices, color filters, and alpha blending according to the engine's layer semantics.
   - Complete support for rich text tokenization, dynamic wrapping, font scaling, and border outline rendering.
-- **📱 Cross-Platform Modernization & Touch Controls**
-  - Native builds for **Windows Desktop**, **Android**, and **iOS**, featuring idle FPS throttling, aggressive background memory trimming, and iOS `bg_resume` survival snapshots to protect progress across OS background termination.
-  - Mobile touch UX: Double-tap cancel, 7-level back navigation, long-press fast forward, two-finger pinch/swipe-up CG hide-UI gesture, and save-page arrow hitboxes.
-  - Desktop controls: Unified **Enter / Z / Space** confirm and **Right-Click / Esc / X / Backspace** back/cancel action, **Mouse Wheel / Clickable Page Arrows** for paging, and **Shift+F12** one-click redacted diagnostic export (auto-copied to clipboard).
-- **💾 Seamless Bi-directional Save Migration**
+- **📱 Cross-Platform Modernization, Auto-Read & Native Joypad Support**
+  - Native builds for **Windows Desktop**, **Android**, and **iOS**, featuring idle FPS throttling, lazy foreground texture restore, async scene/CG texture prefetch, audio route self-heal on Bluetooth/headphone switch, and iOS `bg_resume` survival snapshots.
+  - **3-Track Audio Mixer & Auto-Read**: Clicking the in-game top-left speaker icon (or `Shift+V` / Quick Drawer / Joypad `Back`) opens an 11-level (0–10) independent `BGM`/`BGS`/`SE` mixer with one-click mute and read-only retail 7-level master readout; **Auto-Read** (`Shift+A` / Quick Drawer) offers Slow/Medium/Fast dynamic character-count pacing, a subtle top-right `AUTO` pill badge, and automatic stop on choices, taps, or cancel.
+  - **Native Joypad & Controls**: Plug-and-play Xbox / PlayStation / Switch / Steam Deck / Bluetooth gamepad mapping (0.45 left-stick deadzone, modal fall-through isolation); mobile touch gestures including double-tap cancel, long-press fast forward, and two-finger pinch/swipe-up CG hide-UI; `Shift+F12` one-click redacted diagnostics with **Crash Flight Recorder** (`[FlightRecorder]` / `[LastUncleanExit]`).
+- **💾 Seamless Bi-directional Save Migration & Zero-Network Save Codes**
   - Full bidirectional compatibility with original `.sav` binary files, HBOX `.rpgsave` saves, and variable databases.
-  - LAN save transfer supports **zero-QR peer discovery & 6-digit pairing-code direct pull** (with overwrite conflict preview), alongside browser QR upload.
+  - **Clipboard Single-Slot Save Code (`LWSMF1:`)**: Zero-network cross-platform text transfer (CRC32 + Brotli, no thumbnails) with single-slot preview, overwrite confirmation, and atomic `.bak` commit; plus LAN **zero-QR peer discovery & 6-digit pairing-code direct pull** and browser QR upload.
   - Atomic persistence snapshot architecture (VM state, dialogue history, 3-track audio) with `.bak` fallback notifications, significantly reducing corruption risk after unexpected power loss.
 - **🗜️ Ultra-compact Packaging & Fast Cold Start**
   - Integrated lossless Brotli compression and `WOLFDLT2` Modes 1–3 lossless delta media packing (**347.78 MiB** default `media.pak`), cutting bytecode/database footprint by **over 80%**.
@@ -185,7 +185,7 @@ bash tools/godot_check.sh
 
 | Category | Document | Description |
 | :--- | :--- | :--- |
-| **Player Guide** | [PLAYER_GUIDE.md](PLAYER_GUIDE.md) | Cross-platform installation, hotkeys/gestures, save transfers, mods, and `Shift+F12` diagnostics |
+| **Player Guide** | [PLAYER_GUIDE.md](PLAYER_GUIDE.md) | Cross-platform installation, hotkeys/joypad/gestures, audio mixer, Auto-Read, save codes/transfers, mods, and Flight Recorder diagnostics |
 | **Delivery Gates** | [AGENTS.md](AGENTS.md) | Pre-finish check commands (repo hygiene, privacy audit, converter tests, `godot_check.sh`) |
 | **Contributing** | [CONTRIBUTING.md](CONTRIBUTING.md) | Architecture breakdown, build/test workflow, and asset isolation rules |
 | **Godot & Hotkeys** | [godot/README.md](godot/README.md) · [godot/HOTKEYS.md](godot/HOTKEYS.md) | Godot project structure, gate commands, and complete desktop hotkey reference |

@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+### 稳定性收尾、三轨音频设置、剪贴板存档码、自动播放与原生手柄
+- **并发竞态与安全启动补齐**：`AssetDB` 在 `set_mod_vfs()`、`set_hd_enabled()` 与 `NOTIFICATION_PREDELETE` 析构前排空后台贴图预取任务；`LanPeerClient` 引入单调代际门（`LanPullGenerationGate`）彻底隔离取消后立刻重连的代际状态与 `CancellationTokenSource` 生命周期；`ModVfsBridge.GetModList()` 为安全启动态下的目录型 Mod 补齐 `InspectDirectoryHeuristics` 探测。
+- **按需前台贴图恢复与异步预取**：移除前后台恢复时的整页急切贴图恢复，仅在槽位实际绘制可见时按需重载；延迟图片队列、相邻 CG/立绘帧与切图场景接入 `AssetDB.prefetch_texture_async`（只读候选探针不污染缺失统计）。
+- **崩溃黑匣子（Crash Flight Recorder）与音频路由自愈**：新增 `CrashFlightRecorder`（`user://flight_recorder.log` 32 条环形缓冲、`<= 8 KB` 原子写入、自动路径脱敏与异常退出识别），将 `[FlightRecorder]` / `[LastUncleanExit]` 自动并入 `Shift+F12` 诊断报告；`AudioManager` 新增 `reconcile_audio_output()`，在前台恢复、切回焦点、取消静音及低频轮询下自愈耳机/蓝牙切设备导致的 BGM/BGS 断播并保留位置、变速与淡入淡出 Tween。
+- **游戏内喇叭图标与三轨 11 级音频设置**：点击左上角原版喇叭图标（slot 118）零穿透拦截弹出 `AudioSettingsModal`（亦支持 `Shift+V`、快捷抽屉与手柄 `Back`），只读展示原版 7 级主音量（`0/6`–`6/6`），提供 `BGM` / `BGS` / `SE` 三轨 `0–10` 独立调节、一键静音与恢复默认并持久化到 `user://display_settings.cfg`（绝不改动原版 `Sys[100..102]` / `Var[357]`）。
+- **剪贴板单槽「存档码」（`LWSMF1:`）**：新增零反射纯 C# `SaveCodeCodec`（`LWSMF1:<Base64Url(4B_CRC32_LE + Brotli(canonical_slot_json))>`，不含缩略图、强制 `2 MB` 解压上限与 `SaveCodec.Validate()` 门禁），接入「导出单槽 → 复制存档码」与「从剪贴板导入存档码 → 单槽选位覆盖确认 + `.bak` 原子写入」。
+- **玩家向自动播放（Auto-Read）与原生手柄支持**：新增与测试 `auto_advance` 彻底隔离的自动播放（`Shift+A` / 快捷抽屉、慢/中/快三档按字数动态停顿、持久化调速、右上角轻量 `AUTO` 胶囊角标，遇选项/点击/取消/切后台自动停止）；`InputRouter` / `GameRoot` / `PlayOverlaysTransfer` 全面接入原生手柄（左摇杆 `0.45` 死区、D-pad、A 确认+长按快进、B 取消/关弹窗、LB/RB 翻页、Y 回顾、X 隐藏 UI 赏 CG、Start 快捷抽屉、Back 音频设置及模态弹窗隔离）。
+
 ### Mod 字体隔离、防锁死逃生口与补丁提取（`c16d2cc`）
 - **系统 UI 字体通道隔离与空轮廓检测**：`UiSkin` 新增与剧情/Mod 完全隔离的 `system_ui_font()` / `system_ui_bold_font()` 通道及 `FontVariation` 粗体回退修复，全部覆盖浮层统一切换至系统 UI 字体；新增纯 GDScript TTF `cmap`/`loca` 空轮廓 CJK 字形检测（识别映射为 0 字节轮廓的缺字并输出明确提示）。
 - **Mod 管理双行卡片与防锁死逃生口**：`PlayOverlaysMods` 改为双行卡片布局，消除长文件名裁切「删除」按钮的问题；挂载任意 Mod 时移动端标题左上角「菜单」按钮保持可见可点，PC 端挂载脚本 Mod 启动弹出 `Shift+F8` 管理提示，Windows 冷启动按住 `Shift`（或 `LWSMF_SAFE_BOOT=1`）可强制进入安全模式跳过全部 Mod。
