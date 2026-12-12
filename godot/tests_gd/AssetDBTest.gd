@@ -469,6 +469,42 @@ func run_suite() -> bool:
 	if tight_db.pending_prefetch_count() != 0:
 		failures.append("prefetch_texture_async must skip when used_bytes >= 85% of budget")
 
+	# 14b. A1/A2/A3: set_mod_vfs() & PREDELETE drain inflight prefetches cleanly; has_texture_candidate()
+	# avoids miss pollution; large_texture_loaded fires once for >= 4 MiB textures.
+	var drain_db := AssetDB.new(pre_dir, AssetDB.MemoryPolicy.new("desktop", 32 * 1024 * 1024, 1.0, false))
+	if drain_db.has_texture_candidate("Picture/does_not_exist_probe.png"):
+		failures.append("has_texture_candidate must return false for absent paths")
+	drain_db.prefetch_texture_async("Picture/does_not_exist_probe.png")
+	if not drain_db.miss_paths.is_empty():
+		failures.append("prefetch_texture_async on absent candidate must not pollute miss_paths")
+	drain_db.prefetch_texture_async("Picture/p1.png")
+	drain_db.prefetch_texture_async("Picture/p2.png")
+	drain_db.set_mod_vfs(null)
+	if not drain_db._prefetch_task_ids.is_empty() or drain_db.pending_prefetch_count() != 0:
+		failures.append("set_mod_vfs must drain inflight prefetch tasks and clear pending queue before swap")
+	drain_db.prefetch_texture_async("Picture/p3.png")
+	drain_db.notification(Object.NOTIFICATION_PREDELETE)
+	if not drain_db._prefetch_task_ids.is_empty():
+		failures.append("NOTIFICATION_PREDELETE must drain inflight prefetch tasks before closing packs")
+
+	var big_dir := base.path_join("large_tex_probe")
+	DirAccess.make_dir_recursive_absolute(big_dir.path_join("cg"))
+	var big_img := Image.create(1024, 1024, false, Image.FORMAT_RGBA8) # 4 MiB decoded
+	big_img.fill(Color(0.2, 0.3, 0.4, 1.0))
+	big_img.save_png(big_dir.path_join("cg/big_4m.png"))
+	var big_db := AssetDB.new(big_dir, AssetDB.MemoryPolicy.new("desktop", 32 * 1024 * 1024, 1.0, false))
+	var big_events: Array[Dictionary] = []
+	big_db.large_texture_loaded.connect(func(lpath: String, nbytes: int, dims: Vector2i) -> void:
+		big_events.append({"path": lpath, "bytes": nbytes, "dims": dims})
+	)
+	if big_db.texture("cg/big_4m.png") == null or big_events.size() != 1 \
+			or int(big_events[0].get("bytes", 0)) < AssetDB.LARGE_TEXTURE_SIGNAL_BYTES:
+		failures.append("large_texture_loaded signal must fire for >=4 MiB decoded textures (events=%s)" % str(big_events))
+	big_db.invalidate("cg/big_4m.png")
+	big_db.texture("cg/big_4m.png")
+	if big_events.size() != 1:
+		failures.append("large_texture_loaded must fire at most once per unique normalized path per cache epoch")
+
 	# 15. Mod corrupt image/audio/font circuit-breaker falls back seamlessly to retail assets and fires signal once.
 	var retail_fb_dir := base.path_join("mod_fb_retail")
 	DirAccess.make_dir_recursive_absolute(retail_fb_dir.path_join("Picture"))
@@ -899,6 +935,30 @@ func _test_mod_vfs_and_font_integration(base: String, delta_pack_path: String, f
 	if not mp_bridge.MountFromModsDir(multi_dir, false) or not mp_bridge.HasFile("Data/Kitsune/marker.png"):
 		failures.append("Mounted extracted patch overlay must expose Data/Kitsune/marker.png")
 	mp_bridge.Close()
+
+	# 13d4. Safe Boot (unmounted) GetModList must run directory heuristics for folder-type Mods too.
+	var safe_dir_mods := base.path_join("mods_safe_boot_dir_test")
+	var folder_mod := safe_dir_mods.path_join("FolderPackMod")
+	DirAccess.make_dir_recursive_absolute(folder_mod.path_join("Data/BasicData"))
+	DirAccess.make_dir_recursive_absolute(folder_mod.path_join("Hotfix Patch/Data/Kitsune"))
+	var gf := FileAccess.open(folder_mod.path_join("Data/BasicData/Game.dat"), FileAccess.WRITE)
+	if gf != null:
+		gf.store_buffer(PackedByteArray([1, 2, 3, 4]))
+		gf.close()
+	var hf := FileAccess.open(folder_mod.path_join("Hotfix Patch/Data/Kitsune/marker.png"), FileAccess.WRITE)
+	if hf != null:
+		hf.store_buffer(mod_img_title.save_png_to_buffer())
+		hf.close()
+	var safe_bridge = ModVfsBridge.new()
+	var safe_list: Array = safe_bridge.GetModList(safe_dir_mods)
+	if safe_list.size() != 1:
+		failures.append("unmounted GetModList must discover folder-type Mod (got %d)" % safe_list.size())
+	else:
+		var fitem: Dictionary = safe_list[0]
+		var fpatches: Array = fitem.get("nested_patch_dirs", [])
+		if not bool(fitem.get("has_scripts", false)) or fpatches.size() != 1 or str(fpatches[0]) != "Hotfix Patch":
+			failures.append("Safe Boot unmounted GetModList must detect folder-type Mod scripts & nested_patch_dirs (got %s)" % str(fitem))
+	safe_bridge.Close()
 
 	# 13e. Safe Boot marker + ImportModZip atomic install without extraction.
 	var import_dest := base.path_join("mods_import_dest")

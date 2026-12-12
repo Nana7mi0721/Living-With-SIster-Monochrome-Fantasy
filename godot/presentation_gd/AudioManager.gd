@@ -14,6 +14,8 @@ const CHANNEL_COUNT := 3
 const SE_VOICE_COUNT := 6
 const SE_UNLOOP_CACHE_MAX := 16
 const SILENT_DB := -80.0
+const USER_LEVEL_MIN := 0
+const USER_LEVEL_MAX := 10
 
 var _assets: AssetDB
 var _players: Array[AudioStreamPlayer] = []
@@ -28,16 +30,22 @@ var _fade_end_msec: Array[int] = [0, 0]
 var _active_se_voice := 0
 var _next_se_voice := 0
 var _master_volumes: Array[int] = [100, 100, 100]
+var _user_track_levels: Array[int] = [USER_LEVEL_MAX, USER_LEVEL_MAX, USER_LEVEL_MAX]
+var _user_muted := false
 var _app_paused := false
 var _prev_master_muted := false
 var _paused_positions: Array[float] = [0.0, 0.0]
 var _paused_playing: Array[bool] = [false, false]
+var _last_known_positions: Array[float] = [0.0, 0.0]
+var _last_output_device := ""
+var _output_device_override := ""
 var _se_unloop_cache: Dictionary = {}  # file -> {src: AudioStream, stream: AudioStream}
 var _se_unloop_lru: Array[String] = []
 
 
 func _init(assets: AssetDB) -> void:
 	_assets = assets
+	_last_output_device = _current_output_device()
 	for channel in 2:
 		var player := AudioStreamPlayer.new()
 		player.name = ["Bgm", "Bgs"][channel]
@@ -101,6 +109,7 @@ func _play_long(channel: int, file: String, volume: int, loop_point: int, tempo:
 	var fade := maxf(float(frames) / 60.0, 0.0)
 	var use_fade := fade > 0.0 and is_inside_tree()
 	_kill_tween(channel)
+	_last_known_positions[channel] = 0.0
 	player.stream_paused = false
 	player.stop()
 	var target_db := _channel_volume_db(channel, volume)
@@ -188,6 +197,7 @@ func stop(channel: int, frames: int = 0) -> void:
 	if channel == CHANNEL_SE:
 		_stop_all_se(frames)
 		return
+	_last_known_positions[channel] = 0.0
 	var player := _players[channel]
 	if not player.playing and not player.stream_paused:
 		return
@@ -206,6 +216,7 @@ func stop(channel: int, frames: int = 0) -> void:
 func reset() -> void:
 	_paused_playing = [false, false]
 	_paused_positions = [0.0, 0.0]
+	_last_known_positions = [0.0, 0.0]
 	_se_unloop_cache.clear()
 	_se_unloop_lru.clear()
 	for voice in _se_players.size():
@@ -275,7 +286,11 @@ func pause_for_background(release_streams: bool = OS.has_feature("ios")) -> void
 			continue
 		player.volume_db = _channel_volume_db(channel, int(track.get("volume", 100)))
 		# Keep the active track resumable even if an OS audio interruption stopped playback before pause.
-		_paused_positions[channel] = maxf(0.0, player.get_playback_position())
+		var pos_now := maxf(0.0, player.get_playback_position())
+		if pos_now <= 0.0 and not player.playing and _last_known_positions[channel] > 0.0:
+			pos_now = _last_known_positions[channel]
+		_paused_positions[channel] = pos_now
+		_last_known_positions[channel] = pos_now
 		_paused_playing[channel] = true
 		if release_streams:
 			player.stream_paused = false
@@ -295,6 +310,7 @@ func resume_from_background() -> void:
 	if not _app_paused:
 		return
 	_app_paused = false
+	_last_output_device = _current_output_device()
 	if AudioServer.get_bus_count() > 0:
 		AudioServer.set_bus_mute(0, _prev_master_muted)
 	for channel in [CHANNEL_BGM, CHANNEL_BGS]:
@@ -313,15 +329,82 @@ func resume_from_background() -> void:
 			if player.stream != null:
 				player.volume_db = _channel_volume_db(channel, int(track.get("volume", 100)))
 				player.pitch_scale = _tempo_scale(_normalized_tempo(int(track.get("tempo", 100))))
-				var resume_pos := maxf(0.0, _paused_positions[channel])
-				var stream_len := player.stream.get_length()
-				if stream_len > 0.0 and resume_pos >= stream_len:
-					resume_pos = fmod(resume_pos, stream_len) if bool(track.get("loop", true)) else maxf(0.0, stream_len - 0.01)
+				var resume_pos := _wrapped_resume_position(player.stream, _paused_positions[channel], bool(track.get("loop", true)))
+				_last_known_positions[channel] = resume_pos
 				if player.stream_paused:
 					player.stream_paused = false
 				if not player.playing:
 					player.play(resume_pos)
 		_paused_playing[channel] = false
+
+
+func _current_output_device() -> String:
+	if not _output_device_override.is_empty():
+		return _output_device_override
+	return AudioServer.output_device
+
+
+static func _wrapped_resume_position(stream: AudioStream, raw_pos: float, looping: bool) -> float:
+	var resume_pos := maxf(0.0, raw_pos)
+	if stream == null:
+		return resume_pos
+	var stream_len := stream.get_length()
+	if stream_len > 0.0 and resume_pos >= stream_len:
+		return fmod(resume_pos, stream_len) if looping else maxf(0.0, stream_len - 0.01)
+	return resume_pos
+
+
+func _is_channel_effectively_muted(channel: int, track_volume: int) -> bool:
+	if _user_muted:
+		return true
+	if AudioServer.get_bus_count() > 0 and AudioServer.is_bus_mute(0):
+		return true
+	var clamped_vol := 100 if track_volume < 0 else clampi(track_volume, 0, 100)
+	var master := int(_master_volumes[channel]) if channel >= 0 and channel < _master_volumes.size() else 100
+	var user_lvl := int(_user_track_levels[channel]) if channel >= 0 and channel < _user_track_levels.size() else USER_LEVEL_MAX
+	return clamped_vol <= 0 or master <= 1 or user_lvl <= 0
+
+
+## Self-heal BGM/BGS after OS audio route switches (Bluetooth/headphone plug-unplug) or focus return.
+## Restarts any active unmuted long track whose player unexpectedly stopped (not stream_paused),
+## restoring its recorded position, pitch, and merged volume while preserving active fade tweens.
+func reconcile_audio_output() -> bool:
+	if _app_paused:
+		return false
+	var current_dev := _current_output_device()
+	var device_changed := not _last_output_device.is_empty() and current_dev != _last_output_device
+	_last_output_device = current_dev
+	var recovered := false
+	for channel in [CHANNEL_BGM, CHANNEL_BGS]:
+		var track: Dictionary = _tracks[channel]
+		if track.is_empty():
+			continue
+		var player := _players[channel]
+		if player.playing:
+			_last_known_positions[channel] = maxf(0.0, player.get_playback_position())
+			continue
+		if player.stream_paused:
+			continue
+		var track_vol := int(track.get("volume", 100))
+		if _is_channel_effectively_muted(channel, track_vol):
+			continue
+		if player.stream == null:
+			var reloaded := _acquire_long_stream(
+				channel,
+				str(track.get("file", "")),
+				int(track.get("loop_point", 0)),
+				bool(track.get("loop", true))
+			)
+			if reloaded != null:
+				player.stream = reloaded
+		if player.stream == null:
+			continue
+		var resume_pos := _wrapped_resume_position(player.stream, _last_known_positions[channel], bool(track.get("loop", true)))
+		player.pitch_scale = _tempo_scale(_normalized_tempo(int(track.get("tempo", 100))))
+		_reapply_long_channel_volume(channel, player, track_vol)
+		player.play(resume_pos)
+		recovered = true
+	return recovered or device_changed
 
 
 func _acquire_long_stream(channel: int, file: String, loop_point: int, looping: bool) -> AudioStream:
@@ -396,7 +479,10 @@ func restore(entries: Array) -> bool:
 		if position_ms > 0:
 			var player := player_for(channel)
 			if player != null:
-				player.seek(float(position_ms) / 1000.0)
+				var seek_sec := float(position_ms) / 1000.0
+				player.seek(seek_sec)
+				if channel >= 0 and channel < _last_known_positions.size():
+					_last_known_positions[channel] = seek_sec
 	return restored
 
 
@@ -445,6 +531,63 @@ func set_master_volumes(bgm: int, bgs: int, se: int) -> void:
 	if _master_volumes == next:
 		return
 	_master_volumes = next
+	_reapply_live_volumes()
+
+
+func master_volumes() -> Array[int]:
+	return _master_volumes.duplicate()
+
+
+## Independent presentation-layer 11-level (0..10) user mix + one-click mute.
+## Composes multiplicatively with retail Sys[100..102] master levels without mutating VM state.
+func set_user_mix(bgm_level: int, bgs_level: int, se_level: int, muted: bool) -> void:
+	var next: Array[int] = [
+		clampi(bgm_level, USER_LEVEL_MIN, USER_LEVEL_MAX),
+		clampi(bgs_level, USER_LEVEL_MIN, USER_LEVEL_MAX),
+		clampi(se_level, USER_LEVEL_MIN, USER_LEVEL_MAX),
+	]
+	if _user_track_levels == next and _user_muted == muted:
+		return
+	var was_muted := _user_muted
+	_user_track_levels = next
+	_user_muted = muted
+	_reapply_live_volumes()
+	if was_muted and not _user_muted and not _app_paused:
+		reconcile_audio_output()
+
+
+func user_mix() -> Dictionary:
+	return {
+		"bgm": _user_track_levels[CHANNEL_BGM],
+		"bgs": _user_track_levels[CHANNEL_BGS],
+		"se": _user_track_levels[CHANNEL_SE],
+		"muted": _user_muted,
+	}
+
+
+func is_user_muted() -> bool:
+	return _user_muted
+
+
+func _reapply_long_channel_volume(channel: int, player: AudioStreamPlayer, track_vol: int) -> void:
+	var target_db := _channel_volume_db(channel, track_vol)
+	var tween: Tween = _tweens[channel]
+	if tween != null and tween.is_valid():
+		var end_msec := _fade_end_msec[channel]
+		var remaining := maxf(float(end_msec - Time.get_ticks_msec()) / 1000.0, 0.0)
+		_kill_tween(channel)
+		if remaining > 0.01 and is_inside_tree():
+			_fade_end_msec[channel] = end_msec
+			var next_tween := create_tween()
+			next_tween.tween_property(player, "volume_db", target_db, remaining)
+			_tweens[channel] = next_tween
+		else:
+			player.volume_db = target_db
+	else:
+		player.volume_db = target_db
+
+
+func _reapply_live_volumes() -> void:
 	for channel in [CHANNEL_BGM, CHANNEL_BGS]:
 		var track: Dictionary = _tracks[channel]
 		if track.is_empty():
@@ -452,21 +595,7 @@ func set_master_volumes(bgm: int, bgs: int, se: int) -> void:
 		var player := _players[channel]
 		if not player.playing and not player.stream_paused:
 			continue
-		var target_db := _channel_volume_db(channel, int(track.get("volume", 100)))
-		var tween: Tween = _tweens[channel]
-		if tween != null and tween.is_valid():
-			var end_msec := _fade_end_msec[channel]
-			var remaining := maxf(float(end_msec - Time.get_ticks_msec()) / 1000.0, 0.0)
-			_kill_tween(channel)
-			if remaining > 0.01 and is_inside_tree():
-				_fade_end_msec[channel] = end_msec
-				var next_tween := create_tween()
-				next_tween.tween_property(player, "volume_db", target_db, remaining)
-				_tweens[channel] = next_tween
-			else:
-				player.volume_db = target_db
-		else:
-			player.volume_db = target_db
+		_reapply_long_channel_volume(channel, player, int(track.get("volume", 100)))
 	for voice in _se_players.size():
 		var se_tween: Tween = _se_tweens[voice]
 		if se_tween != null and se_tween.is_valid():
@@ -476,17 +605,18 @@ func set_master_volumes(bgm: int, bgs: int, se: int) -> void:
 			player.volume_db = _channel_volume_db(CHANNEL_SE, _se_volumes[voice])
 
 
-func master_volumes() -> Array[int]:
-	return _master_volumes.duplicate()
-
-
 func _channel_volume_db(channel: int, volume: int) -> float:
 	var clamped := 100 if volume < 0 else clampi(volume, 0, 100)
 	var master := int(_master_volumes[channel]) if channel >= 0 and channel < _master_volumes.size() else 100
+	var user_level := int(_user_track_levels[channel]) if channel >= 0 and channel < _user_track_levels.size() else USER_LEVEL_MAX
 	# CE223 encodes mute level 0 as Sys[100..102] == 1 alongside 20..120 steps.
-	if clamped == 0 or master <= 1:
+	if clamped == 0 or master <= 1 or _user_muted or user_level <= 0:
 		return -60.0
-	var linear := (float(clamped) / 100.0) * clampf(float(master) / 100.0, 0.0, 1.2)
+	var linear := (float(clamped) / 100.0) \
+		* clampf(float(master) / 100.0, 0.0, 1.2) \
+		* (float(user_level) / float(USER_LEVEL_MAX))
+	if linear <= 0.0:
+		return -60.0
 	return maxf(-60.0, linear_to_db(linear))
 
 

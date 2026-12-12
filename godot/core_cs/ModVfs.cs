@@ -1939,7 +1939,7 @@ public sealed class ModVfs : IDisposable
         }
     }
 
-    private static void InspectDirectoryHeuristics(
+    public static void InspectDirectoryHeuristics(
         string dirPath,
         out bool hasScripts,
         out bool likelyLangPack,

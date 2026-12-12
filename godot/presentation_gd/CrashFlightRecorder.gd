@@ -1,0 +1,212 @@
+class_name CrashFlightRecorder
+extends RefCounted
+## Lightweight 32-entry ring-buffered flight recorder for crash/OOM diagnostics.
+## Flushes atomically to user://flight_recorder.log (<= 8 KiB) strictly at low-frequency
+## lifecycle milestones, snapshots prior unclean exits to user://last_crash_flight.log,
+## and redacts host/user paths before persistence and diagnostic export.
+
+const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive.gd")
+
+const DEFAULT_FLIGHT_LOG_PATH := "user://flight_recorder.log"
+const DEFAULT_LAST_CRASH_PATH := "user://last_crash_flight.log"
+const MAX_ENTRIES := 32
+const MAX_FILE_BYTES := 8192
+const MAX_DETAIL_CHARS := 160
+const CLEAN_EXIT_TAG := "CLEAN_EXIT"
+
+var flight_log_path: String = DEFAULT_FLIGHT_LOG_PATH
+var last_crash_path: String = DEFAULT_LAST_CRASH_PATH
+var had_unclean_last_exit: bool = false
+
+var _entries: Array[String] = []
+var _last_unclean_log: String = ""
+var _start_msec: int = 0
+var _flush_count: int = 0
+var _clean_exit_recorded: bool = false
+
+
+func _init(
+		p_flight_log_path: String = DEFAULT_FLIGHT_LOG_PATH,
+		p_last_crash_path: String = DEFAULT_LAST_CRASH_PATH
+	) -> void:
+	if not p_flight_log_path.is_empty():
+		flight_log_path = p_flight_log_path
+	if not p_last_crash_path.is_empty():
+		last_crash_path = p_last_crash_path
+	_start_msec = Time.get_ticks_msec()
+
+
+static func redact_text(raw: String) -> String:
+	if raw.is_empty():
+		return raw
+	var text := raw
+	var patterns: Array[Array] = [
+		["(?i)[A-Za-z]:[\\\\/]Users[\\\\/][^\\\\/\\s\"'<>|]+[\\\\/]?", "<USER_DIR>/"],
+		["(?i)/[A-Za-z]/Users/[^/\\s\"'<>|]+/?", "<USER_DIR>/"],
+		["/(?:Users|home)/[^/\\s\"'<>|]+/?", "<USER_DIR>/"],
+		["/var/mobile/Containers/Data/Application/[0-9A-Fa-f-]+/?", "<USER_DIR>/"],
+		["/data/user/\\d+/[^/\\s\"'<>|]+/?", "<USER_DIR>/"],
+		["/storage/emulated/\\d+/?", "<USER_DIR>/"],
+	]
+	for item in patterns:
+		var rx := RegEx.new()
+		if rx.compile(str(item[0])) == OK:
+			text = rx.sub(text, str(item[1]), true)
+	return text
+
+
+static func _last_non_empty_line(raw: String) -> String:
+	var lines := raw.split("\n", false)
+	for i in range(lines.size() - 1, -1, -1):
+		var trimmed := lines[i].strip_edges()
+		if not trimmed.is_empty():
+			return trimmed
+	return ""
+
+
+static func _cap_lines_to_bytes(lines: Array[String], max_bytes: int) -> String:
+	if lines.is_empty():
+		return ""
+	var start := 0
+	var text := "\n".join(lines) + "\n"
+	while text.to_utf8_buffer().size() > max_bytes and start < lines.size() - 1:
+		start += 1
+		text = "\n".join(lines.slice(start)) + "\n"
+	var raw_bytes := text.to_utf8_buffer()
+	if raw_bytes.size() > max_bytes:
+		var sliced := raw_bytes.slice(maxi(0, raw_bytes.size() - max_bytes))
+		text = sliced.get_string_from_utf8()
+	return text
+
+
+static func _sanitize_inline(raw: String, max_chars: int = MAX_DETAIL_CHARS) -> String:
+	var clean := redact_text(raw).replace("\r", " ").replace("\n", " ").strip_edges()
+	if clean.length() > max_chars:
+		clean = clean.left(maxi(0, max_chars - 3)) + "..."
+	return clean
+
+
+static func _format_memory_summary(assets: Object) -> String:
+	if assets == null or not assets.has_method("memory_stats"):
+		return ""
+	var stats_var: Variant = assets.call("memory_stats")
+	if not (stats_var is Dictionary):
+		return ""
+	var stats: Dictionary = stats_var
+	var used_mb := float(int(stats.get("used_bytes", 0))) / (1024.0 * 1024.0)
+	var budget_mb := float(int(stats.get("budget_bytes", 0))) / (1024.0 * 1024.0)
+	var cached := int(stats.get("cached_entries", 0))
+	var evictions := int(stats.get("evictions", 0))
+	return " | mem=%.1f/%.1fMiB cached=%d evict=%d" % [used_mb, budget_mb, cached, evictions]
+
+
+## Inspect the prior session log at cold startup; snapshot unclean exits to last_crash_path.
+func begin_session(persist_snapshot: bool = true) -> bool:
+	_start_msec = Time.get_ticks_msec()
+	_entries.clear()
+	_clean_exit_recorded = false
+	had_unclean_last_exit = false
+	_last_unclean_log = ""
+
+	if FileAccess.file_exists(flight_log_path):
+		var prev_raw := FileAccess.get_file_as_string(flight_log_path)
+		var last_line := _last_non_empty_line(prev_raw)
+		if not last_line.is_empty() and not last_line.contains("[%s]" % CLEAN_EXIT_TAG):
+			had_unclean_last_exit = true
+			var prev_lines: Array[String] = []
+			for ln in prev_raw.split("\n", false):
+				var t := _sanitize_inline(ln, 240)
+				if not t.is_empty():
+					prev_lines.append(t)
+			while prev_lines.size() > MAX_ENTRIES:
+				prev_lines.pop_front()
+			_last_unclean_log = _cap_lines_to_bytes(prev_lines, MAX_FILE_BYTES).strip_edges()
+			if persist_snapshot and not _last_unclean_log.is_empty():
+				_SaveTransferArchive.write_text_atomic(last_crash_path, _last_unclean_log + "\n")
+
+	if _last_unclean_log.is_empty() and FileAccess.file_exists(last_crash_path):
+		var saved_raw := FileAccess.get_file_as_string(last_crash_path)
+		var saved_lines: Array[String] = []
+		for ln in saved_raw.split("\n", false):
+			var t := _sanitize_inline(ln, 240)
+			if not t.is_empty():
+				saved_lines.append(t)
+		while saved_lines.size() > MAX_ENTRIES:
+			saved_lines.pop_front()
+		_last_unclean_log = _cap_lines_to_bytes(saved_lines, MAX_FILE_BYTES).strip_edges()
+
+	return had_unclean_last_exit
+
+
+func record(tag: String, detail: String = "", assets: Object = null, flush: bool = true) -> String:
+	var clean_tag := tag.strip_edges().to_upper().replace(" ", "_")
+	if clean_tag.is_empty():
+		clean_tag = "EVENT"
+	var clean_detail := _sanitize_inline(detail)
+	var uptime_sec := maxf(0.0, float(Time.get_ticks_msec() - _start_msec) / 1000.0)
+	var utc_str := Time.get_datetime_string_from_system(true) + "Z"
+	var mem_suffix := _format_memory_summary(assets)
+	var line := "%s +%.1fs [%s]" % [utc_str, uptime_sec, clean_tag]
+	if not clean_detail.is_empty():
+		line += " " + clean_detail
+	if not mem_suffix.is_empty():
+		line += mem_suffix
+	line = redact_text(line)
+	_entries.append(line)
+	while _entries.size() > MAX_ENTRIES:
+		_entries.pop_front()
+	if clean_tag == CLEAN_EXIT_TAG:
+		_clean_exit_recorded = true
+	if flush:
+		flush_to_disk()
+	return line
+
+
+func record_clean_exit(assets: Object = null) -> void:
+	if _clean_exit_recorded:
+		return
+	record(CLEAN_EXIT_TAG, "graceful", assets, true)
+
+
+func flush_to_disk() -> bool:
+	var payload := _cap_lines_to_bytes(_entries, MAX_FILE_BYTES)
+	if payload.is_empty():
+		return false
+	if _SaveTransferArchive.write_text_atomic(flight_log_path, payload):
+		_flush_count += 1
+		return true
+	return false
+
+
+func entries() -> Array[String]:
+	return _entries.duplicate()
+
+
+func entry_count() -> int:
+	return _entries.size()
+
+
+func last_unclean_exit_log() -> String:
+	return _last_unclean_log
+
+
+func flush_count() -> int:
+	return _flush_count
+
+
+func format_diagnostics_lines() -> PackedStringArray:
+	var lines := PackedStringArray()
+	lines.append("[FlightRecorder]")
+	lines.append("had_unclean_last_exit=%s entries=%d" % [str(had_unclean_last_exit), _entries.size()])
+	if _entries.is_empty():
+		lines.append("  (none)")
+	else:
+		for entry in _entries:
+			lines.append("  %s" % redact_text(entry))
+	if not _last_unclean_log.is_empty():
+		lines.append("[LastUncleanExit]")
+		for prev_line in _last_unclean_log.split("\n", false):
+			var trimmed := prev_line.strip_edges()
+			if not trimmed.is_empty():
+				lines.append("  %s" % redact_text(trimmed))
+	return lines

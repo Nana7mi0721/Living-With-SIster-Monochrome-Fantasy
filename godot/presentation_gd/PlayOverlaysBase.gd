@@ -28,6 +28,8 @@ signal mods_reload_requested
 signal mod_imported(mod_name: String, has_scripts: bool)
 signal bg_resume_continue_requested
 signal bg_resume_dismiss_requested
+signal audio_settings_closed
+signal audio_mix_changed(bgm_level: int, bgs_level: int, se_level: int, muted: bool)
 
 const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive.gd")
 const _QrCodeGenerator := preload("res://presentation_gd/QrCodeGenerator.gd")
@@ -255,6 +257,17 @@ var _bg_resume_continue_btn: Button
 var _bg_resume_dismiss_btn: Button
 var _bg_resume_banner_visible := false
 var _cg_ui_hidden := false
+
+var _audio_root: Control
+var _audio_open := false
+var _audio_syncing := false
+var _audio_master_label: Label
+var _audio_sliders: Array[HSlider] = []
+var _audio_level_labels: Array[Label] = []
+var _audio_mute_btn: Button
+var _audio_close_btn: Button
+var _audio_levels: Array[int] = [10, 10, 10]
+var _audio_muted := false
 
 
 func _init() -> void:
@@ -768,11 +781,11 @@ func confirm_title_confirm() -> bool:
 
 
 func is_modal_open() -> bool:
-	return _backlog_open or _title_confirm_open or _save_confirm_open or _quit_confirm_open or _transfer_open or _mods_open or _safe_boot_open or _drawer_open
+	return _backlog_open or _title_confirm_open or _save_confirm_open or _quit_confirm_open or _transfer_open or _mods_open or _safe_boot_open or _audio_open or _drawer_open
 
 
 func is_blocking_modal_open() -> bool:
-	return _backlog_open or _title_confirm_open or _save_confirm_open or _quit_confirm_open or _transfer_open or _mods_open or _safe_boot_open or fault_modal_visible()
+	return _backlog_open or _title_confirm_open or _save_confirm_open or _quit_confirm_open or _transfer_open or _mods_open or _safe_boot_open or _audio_open or fault_modal_visible()
 
 
 ## True when a native screen touch at logical [param pos] belongs to PlayOverlays UI
@@ -818,6 +831,8 @@ func _sync_touch_hint_labels() -> void:
 		_transfer_close_btn.text = "关闭" if _touch_ui_enabled else "关闭（Esc）"
 	if _mods_close_btn != null:
 		_mods_close_btn.text = "关闭" if _touch_ui_enabled else "关闭（Esc）"
+	if _audio_close_btn != null:
+		_audio_close_btn.text = "关闭" if _touch_ui_enabled else "关闭（Esc）"
 
 
 func apply_safe_area(insets: Dictionary) -> void:
@@ -1557,6 +1572,11 @@ func _build_drawer() -> void:
 	backlog_btn.pressed.connect(func() -> void: _emit_drawer_action("backlog"))
 	col.add_child(backlog_btn)
 
+	var audio_btn := Button.new()
+	audio_btn.text = "音频设置"
+	audio_btn.pressed.connect(func() -> void: _emit_drawer_action("audio_settings"))
+	col.add_child(audio_btn)
+
 	_drawer_quicksave_btn = Button.new()
 	_drawer_quicksave_btn.text = "快速存档"
 	_drawer_quicksave_btn.pressed.connect(func() -> void: _emit_drawer_action("quick_save"))
@@ -1797,5 +1817,253 @@ func _is_android_platform() -> bool:
 	if _android_feature_override >= 0:
 		return _android_feature_override == 1
 	return OS.has_feature("android")
+
+
+# ---- Audio Settings Modal (Retail 7-level info + 3-track 0..10 mixer) ----
+
+static func retail_master_step(master_pct: int) -> int:
+	if master_pct <= 1:
+		return 0
+	return clampi(roundi(float(master_pct) / 20.0), 1, 6)
+
+
+static func format_retail_master_label(master_pct: int) -> String:
+	var step := retail_master_step(master_pct)
+	if step <= 0:
+		return "原版主音量（游戏内 7 级）：0 / 6（静音）"
+	return "原版主音量（游戏内 7 级）：%d / 6（%d%%）" % [step, clampi(master_pct, 0, 120)]
+
+
+func _build_audio_settings() -> void:
+	if _audio_root != null:
+		return
+	var shell := _create_modal_shell("AudioSettingsModal", 132, 0.72, Vector2(316.0, 196.0), true, [24, 20, 24, 20], 12)
+	_audio_root = shell["root"]
+	var col: VBoxContainer = shell["column"]
+	var boxes := _modal_button_boxes()
+
+	var title := Label.new()
+	title.text = "音频设置"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_font_override("font", UiSkin.system_ui_bold_font())
+	title.add_theme_font_size_override("font_size", 23)
+	title.add_theme_color_override("font_color", Color(0.96, 0.97, 0.99, 1.0))
+	col.add_child(title)
+
+	var master_card := PanelContainer.new()
+	var card_style := _make_modal_style(Color(0.075, 0.082, 0.106, 0.92), Color(0.32, 0.35, 0.42, 0.75))
+	card_style.set_content_margin_all(10)
+	master_card.add_theme_stylebox_override("panel", card_style)
+	col.add_child(master_card)
+
+	var master_col := VBoxContainer.new()
+	master_col.add_theme_constant_override("separation", 4)
+	master_card.add_child(master_col)
+
+	_audio_master_label = Label.new()
+	_audio_master_label.text = format_retail_master_label(100)
+	_audio_master_label.add_theme_font_override("font", UiSkin.system_ui_bold_font())
+	_audio_master_label.add_theme_font_size_override("font_size", 15)
+	_audio_master_label.add_theme_color_override("font_color", Color(0.95, 0.92, 0.78, 1.0))
+	master_col.add_child(_audio_master_label)
+
+	var master_hint := Label.new()
+	master_hint.text = "以下三轨 0–10（11 级）独立混音在原版主音量基础上叠加生效，重启后保持。"
+	master_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	master_hint.add_theme_font_override("font", UiSkin.system_ui_font())
+	master_hint.add_theme_font_size_override("font_size", 12)
+	master_hint.add_theme_color_override("font_color", Color(0.76, 0.80, 0.88, 1.0))
+	master_col.add_child(master_hint)
+
+	_audio_sliders.clear()
+	_audio_level_labels.clear()
+	var track_names: Array[String] = ["BGM 背景音乐", "BGS 环境音", "SE  音效"]
+	var slider_bg := _make_modal_style(Color(0.18, 0.20, 0.26, 1.0), Color(0.38, 0.42, 0.50, 0.9))
+	slider_bg.content_margin_top = 4
+	slider_bg.content_margin_bottom = 4
+	var slider_fill := _make_modal_style(Color(0.42, 0.68, 0.95, 1.0), Color(0.62, 0.82, 1.0, 1.0))
+	slider_fill.content_margin_top = 4
+	slider_fill.content_margin_bottom = 4
+
+	for ch in range(3):
+		var captured_ch := ch
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 8)
+		row.alignment = BoxContainer.ALIGNMENT_CENTER
+		col.add_child(row)
+
+		var name_lbl := Label.new()
+		name_lbl.text = track_names[ch]
+		name_lbl.custom_minimum_size = Vector2(114, 0)
+		name_lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		name_lbl.add_theme_font_override("font", UiSkin.system_ui_font())
+		name_lbl.add_theme_font_size_override("font_size", 15)
+		name_lbl.add_theme_color_override("font_color", Color(0.92, 0.94, 0.98, 1.0))
+		row.add_child(name_lbl)
+
+		var minus_btn := Button.new()
+		minus_btn.text = "-"
+		_style_modal_button(minus_btn, boxes, Vector2(38, 36), 18)
+		minus_btn.pressed.connect(func() -> void: adjust_audio_track(captured_ch, -1))
+		row.add_child(minus_btn)
+
+		var slider := HSlider.new()
+		slider.min_value = 0.0
+		slider.max_value = 10.0
+		slider.step = 1.0
+		slider.value = float(_audio_levels[ch])
+		slider.scrollable = true
+		slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		slider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		slider.custom_minimum_size = Vector2(180, 32)
+		slider.add_theme_stylebox_override("slider", slider_bg)
+		slider.add_theme_stylebox_override("grabber_area", slider_fill)
+		slider.add_theme_stylebox_override("grabber_area_highlight", slider_fill)
+		slider.value_changed.connect(func(v: float) -> void:
+			if _audio_syncing:
+				return
+			set_audio_track_level(captured_ch, int(round(v)))
+		)
+		row.add_child(slider)
+		_audio_sliders.append(slider)
+
+		var plus_btn := Button.new()
+		plus_btn.text = "+"
+		_style_modal_button(plus_btn, boxes, Vector2(38, 36), 18)
+		plus_btn.pressed.connect(func() -> void: adjust_audio_track(captured_ch, 1))
+		row.add_child(plus_btn)
+
+		var val_lbl := Label.new()
+		val_lbl.text = "%d / 10" % _audio_levels[ch]
+		val_lbl.custom_minimum_size = Vector2(62, 0)
+		val_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+		val_lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		val_lbl.add_theme_font_override("font", UiSkin.system_ui_bold_font())
+		val_lbl.add_theme_font_size_override("font_size", 15)
+		val_lbl.add_theme_color_override("font_color", Color(0.92, 0.96, 1.0, 1.0))
+		row.add_child(val_lbl)
+		_audio_level_labels.append(val_lbl)
+
+	var footer := HBoxContainer.new()
+	footer.alignment = BoxContainer.ALIGNMENT_CENTER
+	footer.add_theme_constant_override("separation", 12)
+	col.add_child(footer)
+
+	_audio_mute_btn = Button.new()
+	_audio_mute_btn.text = "一键静音"
+	_style_modal_button(_audio_mute_btn, boxes, Vector2(138, 42), 15)
+	_audio_mute_btn.pressed.connect(toggle_audio_mute)
+	footer.add_child(_audio_mute_btn)
+
+	var reset_btn := Button.new()
+	reset_btn.text = "恢复默认（全 10 级）"
+	_style_modal_button(reset_btn, boxes, Vector2(174, 42), 15)
+	reset_btn.pressed.connect(reset_audio_mix_defaults)
+	footer.add_child(reset_btn)
+
+	_audio_close_btn = Button.new()
+	_audio_close_btn.text = "关闭" if _touch_ui_enabled else "关闭（Esc）"
+	_style_modal_button(_audio_close_btn, boxes, Vector2(124, 42), 15)
+	_audio_close_btn.pressed.connect(close_audio_settings)
+	footer.add_child(_audio_close_btn)
+
+
+func _refresh_audio_settings_ui(retail_master_pct: int = -1) -> void:
+	_audio_syncing = true
+	if retail_master_pct >= 0 and _audio_master_label != null:
+		_audio_master_label.text = format_retail_master_label(retail_master_pct)
+	for ch in range(3):
+		var lvl := clampi(_audio_levels[ch], 0, 10)
+		if ch < _audio_sliders.size() and _audio_sliders[ch] != null:
+			_audio_sliders[ch].value = float(lvl)
+		if ch < _audio_level_labels.size() and _audio_level_labels[ch] != null:
+			_audio_level_labels[ch].text = "%d / 10" % lvl
+			_audio_level_labels[ch].add_theme_color_override(
+				"font_color",
+				Color(0.55, 0.58, 0.65, 1.0) if (_audio_muted or lvl == 0) else Color(0.92, 0.96, 1.0, 1.0)
+			)
+	if _audio_mute_btn != null:
+		_audio_mute_btn.text = "取消静音" if _audio_muted else "一键静音"
+		_audio_mute_btn.add_theme_color_override(
+			"font_color",
+			Color(1.0, 0.78, 0.45, 1.0) if _audio_muted else Color(0.92, 0.94, 0.98, 1.0)
+		)
+	_audio_syncing = false
+
+
+func _emit_audio_mix_changed() -> void:
+	audio_mix_changed.emit(_audio_levels[0], _audio_levels[1], _audio_levels[2], _audio_muted)
+
+
+func audio_settings_open() -> bool:
+	return _audio_open
+
+
+func open_audio_settings(retail_master_pct: int, mix: Dictionary) -> void:
+	_build_audio_settings()
+	_audio_levels = [
+		clampi(int(mix.get("bgm", 10)), 0, 10),
+		clampi(int(mix.get("bgs", 10)), 0, 10),
+		clampi(int(mix.get("se", 10)), 0, 10),
+	]
+	_audio_muted = bool(mix.get("muted", false))
+	_refresh_audio_settings_ui(retail_master_pct)
+	if _audio_root != null:
+		_audio_root.visible = true
+	_audio_open = true
+	if _audio_close_btn != null and is_inside_tree():
+		_audio_close_btn.grab_focus()
+
+
+func update_audio_settings_display(retail_master_pct: int, mix: Dictionary) -> void:
+	if _audio_root == null:
+		return
+	_audio_levels = [
+		clampi(int(mix.get("bgm", _audio_levels[0])), 0, 10),
+		clampi(int(mix.get("bgs", _audio_levels[1])), 0, 10),
+		clampi(int(mix.get("se", _audio_levels[2])), 0, 10),
+	]
+	_audio_muted = bool(mix.get("muted", _audio_muted))
+	_refresh_audio_settings_ui(retail_master_pct)
+
+
+func close_audio_settings() -> void:
+	if not _audio_open:
+		return
+	_audio_open = false
+	_reset_touch_scroll()
+	if _audio_root != null:
+		_audio_root.visible = false
+	audio_settings_closed.emit()
+
+
+func set_audio_track_level(channel: int, level: int) -> void:
+	if channel < 0 or channel >= 3:
+		return
+	var clamped := clampi(level, 0, 10)
+	if _audio_levels[channel] == clamped:
+		return
+	_audio_levels[channel] = clamped
+	_refresh_audio_settings_ui()
+	_emit_audio_mix_changed()
+
+
+func adjust_audio_track(channel: int, delta: int) -> void:
+	if channel < 0 or channel >= 3:
+		return
+	set_audio_track_level(channel, _audio_levels[channel] + delta)
+
+
+func toggle_audio_mute() -> void:
+	_audio_muted = not _audio_muted
+	_refresh_audio_settings_ui()
+	_emit_audio_mix_changed()
+
+
+func reset_audio_mix_defaults() -> void:
+	_audio_levels = [10, 10, 10]
+	_audio_muted = false
+	_refresh_audio_settings_ui()
+	_emit_audio_mix_changed()
 
 

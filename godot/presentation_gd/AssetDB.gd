@@ -2,12 +2,14 @@ class_name AssetDB
 extends RefCounted
 
 signal mod_asset_fallback(mod_name: String, logical_path: String, kind: String)
+signal large_texture_loaded(logical_path: String, decoded_bytes: int, dims: Vector2i)
 
 const AppPaths := preload("res://presentation_gd/AppPaths.gd")
 const MediaPakReader := preload("res://presentation/MediaPakReader.cs")
 const MEDIA_PREFIX := "media://"
 const MOD_PREFIX := "mod://"
 const MOD_LARGE_TEX_THRESHOLD_BYTES := 10 * 1024 * 1024
+const LARGE_TEXTURE_SIGNAL_BYTES := 4 * 1024 * 1024
 ## WOLF asset database for the GDScript presentation layer.
 ##
 ## Resolves WOLF logical paths ("Picture/face01.png") against the unpacked tree or media
@@ -200,6 +202,7 @@ var miss_paths: Array[String] = []
 var _loose_index := AssetIndex.new()
 var mod_vfs: Object = null
 var _logged_large_mod_textures: Dictionary = {}
+var _emitted_large_textures: Dictionary = {}
 var _faulted_mod_assets: Dictionary = {}    # "<kind>:<norm_logical>" -> {kind, mod, path}
 var media_pak_path := ""
 var media_pak = null                        # MediaPakReader, or null when no pack is present
@@ -350,6 +353,11 @@ func _init(p_root: String = "", p_policy: MemoryPolicy = null, p_media_pak: Obje
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_PREDELETE:
+		if not _prefetch_task_ids.is_empty():
+			var ids := _prefetch_task_ids.duplicate()
+			_prefetch_task_ids.clear()
+			for tid in ids:
+				WorkerThreadPool.wait_for_task_completion(tid)
 		if hd_pak != null and hd_pak.has_method("Close"):
 			hd_pak.Close()
 		hd_pak = null
@@ -429,8 +437,10 @@ func set_save_dir(path: String) -> void:
 
 
 func set_mod_vfs(vfs: Object) -> void:
+	drain_prefetch_tasks()
 	mod_vfs = vfs
 	_logged_large_mod_textures.clear()
+	_emitted_large_textures.clear()
 	_faulted_mod_assets.clear()
 	clear()
 
@@ -700,6 +710,7 @@ func texture(logical: String) -> Texture2D:
 				])
 			var pre_tex := ImageTexture.create_from_image(pre_img)
 			_store(key, pre_tex, pre_bytes)
+			_emit_large_texture_if_needed(logical, pre_img, pre_bytes)
 			hits += 1
 			prefetch_hits += 1
 			return pre_tex
@@ -722,12 +733,15 @@ func texture(logical: String) -> Texture2D:
 					])
 				var mod_tex := ImageTexture.create_from_image(mod_image)
 				_store(key, mod_tex, mod_bytes)
+				_emit_large_texture_if_needed(logical, mod_image, mod_bytes)
 				return mod_tex
 			_trip_mod_asset_circuit_breaker("texture", norm_log, logical, mod_tex_key)
 	var hd_image := _image_from_hd(hd_path(logical))
 	if hd_image != null:
+		var hd_bytes := _image_byte_size(hd_image)
 		var hd_tex := ImageTexture.create_from_image(hd_image)
-		_store(key, hd_tex, _image_byte_size(hd_image))
+		_store(key, hd_tex, hd_bytes)
+		_emit_large_texture_if_needed(logical, hd_image, hd_bytes)
 		return hd_tex
 	var path := resolve(logical, "texture", true)
 	if path.is_empty():
@@ -741,9 +755,21 @@ func texture(logical: String) -> Texture2D:
 	if image == null:
 		_record_miss(logical)
 		return null
+	var decoded_bytes := _image_byte_size(image)
 	var tex := ImageTexture.create_from_image(image)
-	_store(key, tex, _image_byte_size(image))
+	_store(key, tex, decoded_bytes)
+	_emit_large_texture_if_needed(logical, image, decoded_bytes)
 	return tex
+
+
+func _emit_large_texture_if_needed(logical: String, image: Image, decoded_bytes: int) -> void:
+	if image == null or decoded_bytes < LARGE_TEXTURE_SIGNAL_BYTES:
+		return
+	var norm := _norm_key(logical)
+	if norm.is_empty() or _emitted_large_textures.has(norm):
+		return
+	_emitted_large_textures[norm] = true
+	large_texture_loaded.emit(logical, decoded_bytes, Vector2i(image.get_width(), image.get_height()))
 
 
 func audio(logical: String) -> AudioStream:
@@ -974,6 +1000,7 @@ func hd_available() -> bool:
 func set_hd_enabled(enabled: bool) -> void:
 	if enabled == hd_enabled:
 		return
+	drain_prefetch_tasks()
 	hd_enabled = enabled
 	_open_hd_pack()
 	clear()
@@ -1138,6 +1165,35 @@ func _erase_cache_key(key: String) -> void:
 	_cache.erase(key)
 
 
+## Read-only existence probe for speculative prefetch; never logs [ASSET_MISS].
+func has_texture_candidate(logical: String) -> bool:
+	if logical.is_empty():
+		return false
+	var key := _norm_key(logical)
+	if key.is_empty() or key.begins_with("save/") or key.begins_with("<"):
+		return false
+	if _mod_has_texture(logical):
+		return true
+	if not _hd_entry(logical).is_empty():
+		return true
+	if (_loose_index.files.has(key) or _media_index.files.has(key)) and not _has_ext(key, AUDIO_EXTENSIONS):
+		return true
+	if key.begins_with("picture/word_effect"):
+		var alias := "hword/" + key.get_file()
+		if _loose_index.files.has(alias) or _media_index.files.has(alias):
+			return true
+		var alias_base := alias.get_basename()
+		for ext in TEXTURE_EXTENSIONS:
+			if _loose_index.files.has(alias_base + ext) or _media_index.files.has(alias_base + ext):
+				return true
+	var base := key.get_basename()
+	for ext in TEXTURE_EXTENSIONS:
+		if _loose_index.files.has(base + ext) or _media_index.files.has(base + ext):
+			return true
+	var bare := key.get_file().get_basename()
+	return _loose_index.tex_basenames.has(bare) or _media_index.tex_basenames.has(bare)
+
+
 ## Asynchronously read and CPU-decode a texture Image on WorkerThreadPool so a subsequent
 ## texture(logical) call only needs main-thread GPU upload. Skips when already cached,
 ## inflight, or memory usage is already at/above 85% of the active platform budget.
@@ -1150,6 +1206,8 @@ func prefetch_texture_async(logical: String) -> void:
 		return
 	var key := _tex_cache_key(logical)
 	if _cache.has(key) and _cache[key] is Texture2D:
+		return
+	if not has_texture_candidate(logical):
 		return
 	var max_prefetch_bytes := int(floorf(float(budget_bytes) * PREFETCH_BUDGET_RATIO))
 	_prefetch_mutex.lock()
@@ -1296,9 +1354,12 @@ func _reap_completed_prefetch_tasks() -> void:
 
 
 func drain_prefetch_tasks() -> void:
-	for tid in _prefetch_task_ids:
-		WorkerThreadPool.wait_for_task_completion(tid)
+	if _prefetch_task_ids.is_empty():
+		return
+	var ids := _prefetch_task_ids.duplicate()
 	_prefetch_task_ids.clear()
+	for tid in ids:
+		WorkerThreadPool.wait_for_task_completion(tid)
 
 
 func has_pending_prefetch(logical: String) -> bool:
@@ -1344,6 +1405,7 @@ func clear() -> void:
 	_long_audio_cache.clear()
 	_logged_misses.clear()
 	_logged_large_mod_textures.clear()
+	_emitted_large_textures.clear()
 	miss_paths.clear()
 	used_bytes = 0
 

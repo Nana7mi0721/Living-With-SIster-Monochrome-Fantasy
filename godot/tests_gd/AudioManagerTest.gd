@@ -298,6 +298,76 @@ func run_suite() -> bool:
 	_expect(is_equal_approx(bgm_ios.volume_db, AudioManager.volume_db(85)),
 		"resume_from_background restores BGM volume_db after stream reload")
 
+	# 17. Dual-layer volume model: retail 7-level master x user 3-track 0..10 (11-level) + one-click mute + fade Tween compatibility.
+	mixer.reset()
+	mixer.set_master_volumes(80, 60, 120)
+	mixer.set_user_mix(5, 8, 4, false)
+	var mix_state := mixer.user_mix()
+	_expect(int(mix_state.get("bgm", -1)) == 5 and int(mix_state.get("bgs", -1)) == 8 \
+		and int(mix_state.get("se", -1)) == 4 and not bool(mix_state.get("muted", true)),
+		"user_mix reports clamped 3-track levels and mute flag")
+	mixer.set_user_mix(-3, 99, 5, false)
+	var clamped_mix := mixer.user_mix()
+	_expect(int(clamped_mix.get("bgm", -1)) == 0 and int(clamped_mix.get("bgs", -1)) == 10 and int(clamped_mix.get("se", -1)) == 5,
+		"set_user_mix clamps levels strictly into 0..10")
+	mixer.set_user_mix(5, 8, 4, false)
+	var expected_bgm_db := maxf(-60.0, linear_to_db(0.8 * 0.8 * 0.5))
+	var expected_bgs_db := maxf(-60.0, linear_to_db(0.5 * 0.6 * 0.8))
+	var expected_se_db := maxf(-60.0, linear_to_db(1.0 * 1.2 * 0.4))
+	_expect(is_equal_approx(mixer._channel_volume_db(AudioManager.CHANNEL_BGM, 80), expected_bgm_db),
+		"BGM channel composes track_vol * retail_master * user_level/10 accurately")
+	_expect(is_equal_approx(mixer._channel_volume_db(AudioManager.CHANNEL_BGS, 50), expected_bgs_db),
+		"BGS channel composes track_vol * retail_master * user_level/10 accurately")
+	_expect(is_equal_approx(mixer._channel_volume_db(AudioManager.CHANNEL_SE, 100), expected_se_db),
+		"SE channel composes track_vol * clamp(retail_master,0,1.2) * user_level/10 accurately")
+	_expect(mixer.play(AudioManager.CHANNEL_BGM, "Sound/stub.wav", 80, 0, 100, 0), "bgm play with user mix")
+	_expect(is_equal_approx(mixer.player_for(AudioManager.CHANNEL_BGM).volume_db, expected_bgm_db),
+		"live BGM player applies composed dual-layer volume_db")
+	mixer.set_user_mix(5, 8, 4, true)
+	_expect(is_equal_approx(mixer.player_for(AudioManager.CHANNEL_BGM).volume_db, -60.0),
+		"one-click mute drops live BGM immediately to -60.0 dB")
+	mixer.set_user_mix(0, 8, 4, false)
+	_expect(is_equal_approx(mixer.player_for(AudioManager.CHANNEL_BGM).volume_db, -60.0),
+		"user level 0 drops live BGM to -60.0 dB without muting other tracks")
+	mixer.set_user_mix(10, 10, 10, false)
+	_expect(mixer.play(AudioManager.CHANNEL_BGM, "Sound/stub.wav", 100, 0, 100, 60), "fade-in BGM before set_user_mix")
+	var fade_player := mixer.player_for(AudioManager.CHANNEL_BGM)
+	var fade_db_before := fade_player.volume_db
+	mixer.set_user_mix(4, 10, 10, false)
+	_expect(mixer._tweens[AudioManager.CHANNEL_BGM] != null and mixer._tweens[AudioManager.CHANNEL_BGM].is_valid(),
+		"set_user_mix smoothly retargets active fade-in Tween instead of snapping")
+	_expect(is_equal_approx(fade_player.volume_db, fade_db_before),
+		"retargeting fade-in via set_user_mix does not pop volume_db immediately")
+
+	# 18. A4 audio route self-heal: reconcile_audio_output restarts unexpectedly stopped active tracks
+	#     with recorded position & pitch, while respecting stream_paused and user mute.
+	mixer.reset()
+	mixer.set_master_volumes(100, 100, 100)
+	mixer.set_user_mix(7, 6, 10, false)
+	_expect(mixer.play(AudioManager.CHANNEL_BGM, "Sound/stub.wav", 90, 0, 115, 0), "bgm play before route switch")
+	_expect(mixer.play(AudioManager.CHANNEL_BGS, "Sound/stub.wav", 50, 0, 90, 0), "bgs play before route switch")
+	var rec_bgm := mixer.player_for(AudioManager.CHANNEL_BGM)
+	var rec_bgs := mixer.player_for(AudioManager.CHANNEL_BGS)
+	mixer._last_known_positions[AudioManager.CHANNEL_BGM] = 0.04
+	mixer._output_device_override = "Bluetooth Headset A"
+	rec_bgm.stop() # Simulate OS audio route drop stopping playback while stream_paused remains false.
+	rec_bgs.stream_paused = true # Deliberately paused track must NOT be restarted.
+	_expect(mixer.reconcile_audio_output(), "reconcile_audio_output reports recovery on route switch/drop")
+	_expect(rec_bgm.playing and not rec_bgm.stream_paused, "reconcile_audio_output restarts dropped unmuted BGM")
+	_expect(is_equal_approx(rec_bgm.pitch_scale, 1.15), "reconcile_audio_output preserves BGM tempo pitch_scale")
+	_expect(is_equal_approx(rec_bgm.volume_db, mixer._channel_volume_db(AudioManager.CHANNEL_BGM, 90)),
+		"reconcile_audio_output reapplies dual-layer merged volume_db")
+	_expect(rec_bgs.stream_paused, "reconcile_audio_output must not resume deliberately stream_paused BGS")
+	# While user muted, stopped track stays un-restarted; unmuting heals it immediately.
+	mixer.set_user_mix(7, 6, 10, true)
+	rec_bgm.stop()
+	mixer.reconcile_audio_output()
+	_expect(not rec_bgm.playing, "reconcile_audio_output does not restart BGM while user muted")
+	mixer.set_user_mix(7, 6, 10, false)
+	_expect(rec_bgm.playing, "unmuting via set_user_mix heals stopped BGM automatically")
+	mixer._output_device_override = ""
+	mixer.set_user_mix(10, 10, 10, false)
+
 	mixer.reset()
 	if failures == 0:
 		print("AUDIO_MANAGER_TEST_OK checks=%d" % checks)

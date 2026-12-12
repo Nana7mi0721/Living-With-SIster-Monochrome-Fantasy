@@ -398,6 +398,8 @@ func draw_picture(number: int, action: int, file: String, text: String, args: Ar
 	_begin_draw(number, file, text, args, anchor, kind, animate, flags, prev_state)
 	_store_cmd(number, 0, file, text, _resolved_move_args(number, args), anchor, kind, animate, flags)
 	_sync_system_ui_slot(number)
+	if not _restoring_snapshot and not file.is_empty():
+		_prefetch_adjacent_scene_textures(file)
 	return node
 
 
@@ -1407,6 +1409,55 @@ func _queue_delayed_picture(number: int, action: int, file: String, text: String
 	var endpoint := _picture_endpoint(number, action, args, flags)
 	var slots := _slots_in_span(mini(number, endpoint), maxi(number, endpoint))
 	_delay_queue.enqueue(slots, action, file, text, args, anchor, kind, animate, flags, track_mode, delay)
+	if action == 0 and not track_mode and assets != null and not file.is_empty():
+		var trimmed := file.strip_edges()
+		if not trimmed.begins_with("<"):
+			assets.prefetch_texture_async(trimmed)
+
+
+## Non-blocking speculative lookahead for high-density CG/portrait sequences (e.g. *_01 -> *_02
+## or stand_* -> stand_*_eye/_kuchi). Strictly bounded by AssetDB's 85% budget and inflight cap.
+func _prefetch_adjacent_scene_textures(file: String) -> void:
+	if assets == null or file.is_empty():
+		return
+	var trimmed := file.strip_edges()
+	if trimmed.begins_with("<"):
+		return
+	var norm := trimmed.replace("\\", "/")
+	var lower := norm.to_lower()
+	var is_dense_scene := lower.begins_with("cg/") \
+		or lower.begins_with("hscene/") \
+		or lower.begins_with("dlc_data/") \
+		or lower.begins_with("cutin/") \
+		or lower.begins_with("1.4.0/") \
+		or lower.begins_with("picture/stand_") \
+		or lower.begins_with("picture/battle_")
+	if not is_dense_scene:
+		return
+	var ext := norm.get_extension()
+	if ext.is_empty():
+		return
+	var base := norm.left(norm.length() - ext.length() - 1)
+	if lower.begins_with("picture/stand_") and not lower.ends_with("_eye." + ext.to_lower()) \
+			and not lower.ends_with("_kuchi." + ext.to_lower()) and not lower.ends_with("_mayu." + ext.to_lower()):
+		for suffix in ["_eye", "_kuchi"]:
+			var overlay_path := "%s%s.%s" % [base, suffix, ext]
+			if not assets.has_cached(overlay_path, "texture") and assets.has_texture_candidate(overlay_path):
+				assets.prefetch_texture_async(overlay_path)
+	var digit_start := base.length()
+	while digit_start > 0:
+		var ch := base.unicode_at(digit_start - 1)
+		if ch >= 48 and ch <= 57:
+			digit_start -= 1
+		else:
+			break
+	if digit_start < base.length():
+		var digits := base.substr(digit_start)
+		var next_val := digits.to_int() + 1
+		var fmt := "%%0%dd" % digits.length()
+		var next_path := "%s%s.%s" % [base.left(digit_start), fmt % next_val, ext]
+		if not assets.has_cached(next_path, "texture") and assets.has_texture_candidate(next_path):
+			assets.prefetch_texture_async(next_path)
 
 
 ## WOLF action 3 cancels queued actions that have not started yet. It never erases,
@@ -1916,6 +1967,12 @@ func picture_text(number: int) -> String:
 	if not _cmds.has(number):
 		return ""
 	return str(_cmds[number].get("text", ""))
+
+
+func picture_file(number: int) -> String:
+	if not _cmds.has(number):
+		return ""
+	return str(_cmds[number].get("file", ""))
 
 
 ## Snapshot of live picture slots in ascending slot-number order for SaveState serialization.

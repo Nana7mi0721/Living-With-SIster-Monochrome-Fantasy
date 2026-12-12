@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
 
 namespace Lwsmf.Core;
 
@@ -374,6 +375,123 @@ public sealed class LanPeerRegistry
         {
             foreach (string key in expired)
                 _peers.Remove(key);
+        }
+    }
+}
+
+/// <summary>
+/// Thread-safe monotonic generation gate for cancellable async LAN pull operations.
+/// Prevents late completions or OperationCanceledException from a previous generation
+/// from clobbering a newly started pull or disposing an active CancellationTokenSource.
+/// </summary>
+public sealed class LanPullGenerationGate<TResult> where TResult : class
+{
+    private readonly object _gate = new();
+    private CancellationTokenSource? _cts;
+    private long _generation;
+    private bool _inFlight;
+    private TResult? _completedResult;
+
+    public bool IsInFlight
+    {
+        get
+        {
+            lock (_gate)
+                return _inFlight;
+        }
+    }
+
+    public long CurrentGeneration
+    {
+        get
+        {
+            lock (_gate)
+                return _generation;
+        }
+    }
+
+    public bool TryBeginPull(out long generation, out CancellationTokenSource? cts)
+    {
+        lock (_gate)
+        {
+            if (_inFlight)
+            {
+                generation = _generation;
+                cts = null;
+                return false;
+            }
+            _generation++;
+            generation = _generation;
+            cts = new CancellationTokenSource();
+            _cts = cts;
+            _inFlight = true;
+            _completedResult = null;
+            return true;
+        }
+    }
+
+    public void CancelPull()
+    {
+        CancellationTokenSource? toCancel;
+        lock (_gate)
+        {
+            _generation++;
+            toCancel = _cts;
+            _cts = null;
+            _inFlight = false;
+        }
+        if (toCancel != null)
+        {
+            try { toCancel.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
+    }
+
+    public bool TrySetCompletedResult(long generation, TResult result)
+    {
+        lock (_gate)
+        {
+            if (generation != _generation)
+                return false;
+            _inFlight = false;
+            _completedResult = result;
+            return true;
+        }
+    }
+
+    public bool TrySetImmediateFailure(TResult failure)
+    {
+        lock (_gate)
+        {
+            if (_inFlight)
+                return false;
+            _completedResult = failure;
+            return true;
+        }
+    }
+
+    public void CompleteExecution(CancellationTokenSource cts)
+    {
+        lock (_gate)
+        {
+            if (ReferenceEquals(_cts, cts))
+                _cts = null;
+        }
+        cts.Dispose();
+    }
+
+    public bool TryTakeCompletedResult(out TResult? result)
+    {
+        lock (_gate)
+        {
+            if (_completedResult == null)
+            {
+                result = null;
+                return false;
+            }
+            result = _completedResult;
+            _completedResult = null;
+            return true;
         }
     }
 }

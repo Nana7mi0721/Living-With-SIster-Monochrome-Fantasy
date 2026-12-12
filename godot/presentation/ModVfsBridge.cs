@@ -137,14 +137,22 @@ public partial class ModVfsBridge : RefCounted
             bool hasSummary = summaryById.TryGetValue(entry.Id, out ModMountSummary? sum) && sum != null;
             string fullSrc = Path.GetFullPath(Path.Combine(fullModsDir, entry.SourcePath));
             bool isZip = entry.SourcePath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) && File.Exists(fullSrc);
+            bool isDir = !isZip && Directory.Exists(fullSrc);
             ModZipInspectionResult? unmountedZipInspect = (!hasSummary && isZip) ? ModVfs.InspectZipArchive(fullSrc) : null;
+            bool dirHasScripts = false;
+            bool dirLikelyLang = false;
+            System.Collections.Generic.List<string>? dirNestedPatchDirs = null;
+            if (!hasSummary && isDir)
+            {
+                ModVfs.InspectDirectoryHeuristics(fullSrc, out dirHasScripts, out dirLikelyLang, out dirNestedPatchDirs);
+            }
             bool hasScripts = hasSummary
                 ? sum!.HasScripts
-                : (unmountedZipInspect != null && unmountedZipInspect.HasScriptChanges);
+                : (unmountedZipInspect != null ? unmountedZipInspect.HasScriptChanges : dirHasScripts);
             bool effectiveScripts = hasSummary && sum!.EffectiveScripts;
             bool likelyLang = hasSummary
                 ? sum!.IsLikelyLanguagePack
-                : (unmountedZipInspect != null && unmountedZipInspect.IsLikelyLanguagePack);
+                : (unmountedZipInspect != null ? unmountedZipInspect.IsLikelyLanguagePack : dirLikelyLang);
             var patchDirs = new Godot.Collections.Array();
             if (hasSummary && sum!.NestedPatchDirs.Count > 0)
             {
@@ -154,6 +162,11 @@ public partial class ModVfsBridge : RefCounted
             else if (unmountedZipInspect != null && unmountedZipInspect.NestedPatchDirs.Count > 0)
             {
                 foreach (string d in unmountedZipInspect.NestedPatchDirs)
+                    patchDirs.Add(d);
+            }
+            else if (dirNestedPatchDirs != null && dirNestedPatchDirs.Count > 0)
+            {
+                foreach (string d in dirNestedPatchDirs)
                     patchDirs.Add(d);
             }
 

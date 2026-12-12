@@ -23,18 +23,9 @@ public partial class LanPeerClient : RefCounted
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(25);
 
-    private readonly object _gate = new();
-    private CancellationTokenSource? _cts;
-    private bool _inFlight;
-    private Godot.Collections.Dictionary? _completedResult;
+    private readonly LanPullGenerationGate<Godot.Collections.Dictionary> _pullGate = new();
 
-    public bool IsPulling()
-    {
-        lock (_gate)
-        {
-            return _inFlight;
-        }
-    }
+    public bool IsPulling() => _pullGate.IsInFlight;
 
     public bool StartPullFromPeer(string ip, int port, string token, string stagingRoot = "")
     {
@@ -42,19 +33,19 @@ public partial class LanPeerClient : RefCounted
         string trimmedToken = (token ?? "").Trim();
         if (!IPAddress.TryParse(trimmedIp, out IPAddress? parsedIp) || port < 1 || port > 65535)
         {
-            SetCompletedResult(BuildFailure("目标设备地址或端口无效"));
+            _pullGate.TrySetImmediateFailure(BuildFailure("目标设备地址或端口无效"));
             return false;
         }
         if (trimmedToken.Length != 6)
         {
-            SetCompletedResult(BuildFailure("请输入对方屏幕上显示的 6 位数字配对码"));
+            _pullGate.TrySetImmediateFailure(BuildFailure("请输入对方屏幕上显示的 6 位数字配对码"));
             return false;
         }
         for (int i = 0; i < trimmedToken.Length; i++)
         {
             if (!char.IsAsciiDigit(trimmedToken[i]))
             {
-                SetCompletedResult(BuildFailure("配对码必须为 6 位数字"));
+                _pullGate.TrySetImmediateFailure(BuildFailure("配对码必须为 6 位数字"));
                 return false;
             }
         }
@@ -65,44 +56,23 @@ public partial class LanPeerClient : RefCounted
             ? $"[{parsedIp}]"
             : parsedIp.ToString();
 
-        CancellationToken ct;
-        lock (_gate)
-        {
-            if (_inFlight)
-                return false;
-            _cts?.Dispose();
-            _cts = new CancellationTokenSource();
-            ct = _cts.Token;
-            _inFlight = true;
-            _completedResult = null;
-        }
+        if (!_pullGate.TryBeginPull(out long generation, out CancellationTokenSource? cts) || cts == null)
+            return false;
 
-        _ = Task.Run(() => ExecutePullAsync(host, port, trimmedToken, stagingRoot ?? "", ct), CancellationToken.None);
+        _ = Task.Run(() => ExecutePullAsync(generation, host, port, trimmedToken, stagingRoot ?? "", cts), CancellationToken.None);
         return true;
     }
 
     public void CancelPull()
     {
-        lock (_gate)
-        {
-            if (_cts != null)
-            {
-                try { _cts.Cancel(); } catch { }
-            }
-            _inFlight = false;
-        }
+        _pullGate.CancelPull();
     }
 
     public Godot.Collections.Dictionary PollPullResult()
     {
-        lock (_gate)
-        {
-            if (_completedResult == null)
-                return new Godot.Collections.Dictionary();
-            Godot.Collections.Dictionary res = _completedResult;
-            _completedResult = null;
-            return res;
-        }
+        return _pullGate.TryTakeCompletedResult(out Godot.Collections.Dictionary? res) && res != null
+            ? res
+            : new Godot.Collections.Dictionary();
     }
 
     protected override void Dispose(bool disposing)
@@ -110,22 +80,13 @@ public partial class LanPeerClient : RefCounted
         if (disposing)
         {
             CancelPull();
-            lock (_gate)
-            {
-                _cts?.Dispose();
-                _cts = null;
-            }
         }
         base.Dispose(disposing);
     }
 
-    private void SetCompletedResult(Godot.Collections.Dictionary result)
+    private void SetCompletedResult(long generation, Godot.Collections.Dictionary result)
     {
-        lock (_gate)
-        {
-            _inFlight = false;
-            _completedResult = result;
-        }
+        _pullGate.TrySetCompletedResult(generation, result);
     }
 
     private static Godot.Collections.Dictionary BuildFailure(string error) => new()
@@ -137,8 +98,9 @@ public partial class LanPeerClient : RefCounted
         ["error"] = error,
     };
 
-    private async Task ExecutePullAsync(string host, int port, string token, string stagingRootOverride, CancellationToken ct)
+    private async Task ExecutePullAsync(long generation, string host, int port, string token, string stagingRootOverride, CancellationTokenSource cts)
     {
+        CancellationToken ct = cts.Token;
         try
         {
             using var handler = new SocketsHttpHandler
@@ -160,7 +122,7 @@ public partial class LanPeerClient : RefCounted
             using HttpResponseMessage metaResp = await http.SendAsync(metaReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (!metaResp.IsSuccessStatusCode)
             {
-                SetCompletedResult(BuildFailure(FormatHttpFailure(metaResp.StatusCode, await TryReadServerErrorAsync(metaResp, ct).ConfigureAwait(false))));
+                SetCompletedResult(generation, BuildFailure(FormatHttpFailure(metaResp.StatusCode, await TryReadServerErrorAsync(metaResp, ct).ConfigureAwait(false))));
                 return;
             }
 
@@ -187,13 +149,13 @@ public partial class LanPeerClient : RefCounted
             using HttpResponseMessage pullResp = await http.SendAsync(pullReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (!pullResp.IsSuccessStatusCode)
             {
-                SetCompletedResult(BuildFailure(FormatHttpFailure(pullResp.StatusCode, await TryReadServerErrorAsync(pullResp, ct).ConfigureAwait(false))));
+                SetCompletedResult(generation, BuildFailure(FormatHttpFailure(pullResp.StatusCode, await TryReadServerErrorAsync(pullResp, ct).ConfigureAwait(false))));
                 return;
             }
 
             if (pullResp.Content.Headers.ContentLength is long contentLen && contentLen > MaxPullZipBytes)
             {
-                SetCompletedResult(BuildFailure("对方存档压缩包体积超过 128 MiB 限制"));
+                SetCompletedResult(generation, BuildFailure("对方存档压缩包体积超过 128 MiB 限制"));
                 return;
             }
 
@@ -214,7 +176,7 @@ public partial class LanPeerClient : RefCounted
                     out ImportBatchFilePayload? stagedFile,
                     out string stageErr) || stagedFile == null)
             {
-                SetCompletedResult(BuildFailure(string.IsNullOrEmpty(stageErr) ? "暂存对方存档失败" : stageErr));
+                SetCompletedResult(generation, BuildFailure(string.IsNullOrEmpty(stageErr) ? "暂存对方存档失败" : stageErr));
                 return;
             }
 
@@ -229,12 +191,12 @@ public partial class LanPeerClient : RefCounted
             };
             if (!stagingQueue.EnqueueBatch(batch))
             {
-                SetCompletedResult(BuildFailure(string.IsNullOrEmpty(stagingQueue.LastError) ? "写入导入队列失败" : stagingQueue.LastError));
+                SetCompletedResult(generation, BuildFailure(string.IsNullOrEmpty(stagingQueue.LastError) ? "写入导入队列失败" : stagingQueue.LastError));
                 return;
             }
 
             string batchJson = JsonSerializer.Serialize(batch, LwsmfJsonContext.SaveIndented.ImportBatchPayload);
-            SetCompletedResult(new Godot.Collections.Dictionary
+            SetCompletedResult(generation, new Godot.Collections.Dictionary
             {
                 ["ok"] = true,
                 ["batch_json"] = batchJson,
@@ -245,15 +207,19 @@ public partial class LanPeerClient : RefCounted
         }
         catch (OperationCanceledException)
         {
-            SetCompletedResult(BuildFailure("已取消连接对方设备"));
+            SetCompletedResult(generation, BuildFailure("已取消连接对方设备"));
         }
         catch (HttpRequestException ex)
         {
-            SetCompletedResult(BuildFailure($"无法连接到对方设备，请确认双方在同一 Wi-Fi 且未关闭传档页（{ex.Message}）"));
+            SetCompletedResult(generation, BuildFailure($"无法连接到对方设备，请确认双方在同一 Wi-Fi 且未关闭传档页（{ex.Message}）"));
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException)
         {
-            SetCompletedResult(BuildFailure($"拉取对方存档时连接中断: {ex.Message}"));
+            SetCompletedResult(generation, BuildFailure($"拉取对方存档时连接中断: {ex.Message}"));
+        }
+        finally
+        {
+            _pullGate.CompleteExecution(cts);
         }
     }
 

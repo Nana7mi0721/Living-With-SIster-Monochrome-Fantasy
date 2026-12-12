@@ -5,6 +5,8 @@ using System.IO;
 using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 using Lwsmf.Core;
 using Xunit;
 
@@ -1513,6 +1515,74 @@ public sealed class CoreCsTests
         {
             ProgramLoader.ClearCache();
             Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task LanPullGenerationGate_CancelAndImmediateReconnectIsolatesGenerations()
+    {
+        var gate = new LanPullGenerationGate<string>();
+        Assert.False(gate.IsInFlight);
+
+        // Start generation 1.
+        Assert.True(gate.TryBeginPull(out long gen1, out CancellationTokenSource? cts1));
+        Assert.NotNull(cts1);
+        Assert.True(gate.IsInFlight);
+        Assert.False(gate.TryBeginPull(out _, out _));
+
+        // Cancel generation 1 and immediately start generation 2 before gen1 task finishes cleanup.
+        gate.CancelPull();
+        Assert.False(gate.IsInFlight);
+        Assert.True(cts1!.IsCancellationRequested);
+
+        Assert.True(gate.TryBeginPull(out long gen2, out CancellationTokenSource? cts2));
+        Assert.NotNull(cts2);
+        Assert.True(gen2 > gen1);
+        Assert.True(gate.IsInFlight);
+        Assert.False(cts2!.IsCancellationRequested);
+
+        // Delayed completion & OperationCanceledException cleanup from gen1 must NOT clobber gen2.
+        await Task.Run(() =>
+        {
+            Assert.False(gate.TrySetCompletedResult(gen1, "stale_cancelled_gen1"));
+            gate.CompleteExecution(cts1);
+        });
+
+        Assert.True(gate.IsInFlight);
+        Assert.False(gate.TryTakeCompletedResult(out _));
+        Assert.False(cts2.IsCancellationRequested);
+
+        // Generation 2 completes cleanly and disposes its own CTS in finally.
+        Assert.True(gate.TrySetCompletedResult(gen2, "ok_gen2"));
+        gate.CompleteExecution(cts2);
+        Assert.False(gate.IsInFlight);
+        Assert.True(gate.TryTakeCompletedResult(out string? taken));
+        Assert.Equal("ok_gen2", taken);
+        Assert.False(gate.TryTakeCompletedResult(out _));
+    }
+
+    [Fact]
+    public void ModVfs_InspectDirectoryHeuristics_DetectsScriptsLanguagePackAndNestedPatchDirs()
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), $"lwsmf_dir_heur_{Guid.NewGuid():N}");
+        try
+        {
+            string modRoot = Path.Combine(tmp, "FolderBundleMod");
+            Directory.CreateDirectory(Path.Combine(modRoot, "Data", "BasicData"));
+            Directory.CreateDirectory(Path.Combine(modRoot, "Compat Patch", "Data", "Kitsune"));
+            File.WriteAllBytes(Path.Combine(modRoot, "Data", "BasicData", "Game.dat"), new byte[] { 1, 2, 3, 4 });
+            File.WriteAllBytes(Path.Combine(modRoot, "Compat Patch", "Data", "Kitsune", "flag.png"), new byte[] { 1, 2, 3, 4 });
+
+            ModVfs.InspectDirectoryHeuristics(modRoot, out bool hasScripts, out bool likelyLang, out List<string> nestedPatches);
+            Assert.True(hasScripts);
+            Assert.False(likelyLang);
+            Assert.Single(nestedPatches);
+            Assert.Equal("Compat Patch", nestedPatches[0]);
+        }
+        finally
+        {
+            if (Directory.Exists(tmp))
+                Directory.Delete(tmp, recursive: true);
         }
     }
 }

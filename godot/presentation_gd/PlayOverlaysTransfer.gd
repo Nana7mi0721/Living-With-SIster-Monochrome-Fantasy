@@ -80,6 +80,9 @@ func close_non_fault_modals() -> void:
 	_safe_boot_open = false
 	if _safe_boot_root != null:
 		_safe_boot_root.visible = false
+	_audio_open = false
+	if _audio_root != null:
+		_audio_root.visible = false
 	_drawer_open = false
 	if _drawer_root != null:
 		_drawer_root.visible = false
@@ -105,6 +108,9 @@ func close_topmost_modal() -> bool:
 		return true
 	if _title_confirm_open:
 		cancel_title_confirm()
+		return true
+	if _audio_open:
+		close_audio_settings()
 		return true
 	if _drawer_open:
 		close_drawer()

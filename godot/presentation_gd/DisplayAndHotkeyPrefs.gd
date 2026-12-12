@@ -36,6 +36,10 @@ var show_title_fps := false
 var title_fps_timer := 0.0
 var last_safe_area := Rect2i()
 var safe_area_poll_timer := 0.0
+var audio_bgm_level := 10
+var audio_bgs_level := 10
+var audio_se_level := 10
+var audio_muted := false
 var hotkeys: Dictionary = DEFAULT_HOTKEYS.duplicate()
 
 
@@ -256,12 +260,24 @@ func apply_scaling_mode(host: Node) -> void:
 			win.canvas_item_default_texture_filter = Viewport.DEFAULT_CANVAS_ITEM_TEXTURE_FILTER_LINEAR
 
 
-func save_display_settings(assets: Object) -> void:
-	if is_headless():
+func set_audio_mix(bgm_level: int, bgs_level: int, se_level: int, muted: bool) -> void:
+	audio_bgm_level = clampi(bgm_level, 0, 10)
+	audio_bgs_level = clampi(bgs_level, 0, 10)
+	audio_se_level = clampi(se_level, 0, 10)
+	audio_muted = muted
+
+
+func apply_audio_settings(audio: Object) -> void:
+	if audio != null and audio.has_method("set_user_mix"):
+		audio.call("set_user_mix", audio_bgm_level, audio_bgs_level, audio_se_level, audio_muted)
+
+
+func save_display_settings(assets: Object, settings_path: String = DISPLAY_SETTINGS_PATH, allow_headless: bool = false) -> void:
+	if is_headless() and not allow_headless:
 		return
 	var cfg := ConfigFile.new()
 	var win_size := windowed_size
-	if not fullscreen and DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_WINDOWED:
+	if not is_headless() and not fullscreen and DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_WINDOWED:
 		win_size = DisplayServer.window_get_size()
 	cfg.set_value("display", "scale_mode", scale_mode_idx)
 	cfg.set_value("display", "fullscreen", fullscreen)
@@ -272,21 +288,36 @@ func save_display_settings(assets: Object) -> void:
 	if win_size.x > 0 and win_size.y > 0:
 		cfg.set_value("display", "window_width", win_size.x)
 		cfg.set_value("display", "window_height", win_size.y)
-	_SaveTransferArchive.write_text_atomic(DISPLAY_SETTINGS_PATH, cfg.encode_to_text())
+	cfg.set_value("audio", "audio_bgm_level", clampi(audio_bgm_level, 0, 10))
+	cfg.set_value("audio", "audio_bgs_level", clampi(audio_bgs_level, 0, 10))
+	cfg.set_value("audio", "audio_se_level", clampi(audio_se_level, 0, 10))
+	cfg.set_value("audio", "audio_muted", audio_muted)
+	_SaveTransferArchive.write_text_atomic(settings_path, cfg.encode_to_text())
 
 
-func load_display_settings(host: Node, assets: Object) -> void:
-	if is_headless():
+func load_display_settings(host: Node, assets: Object, audio: Object = null, settings_path: String = DISPLAY_SETTINGS_PATH, allow_headless: bool = false) -> void:
+	if is_headless() and not allow_headless:
+		apply_audio_settings(audio)
 		return
 	var cfg := ConfigFile.new()
-	if cfg.load(DISPLAY_SETTINGS_PATH) != OK:
-		fit_window_to_usable_area()
-		apply_scaling_mode(host)
-		apply_performance_tier()
+	if cfg.load(settings_path) != OK:
+		apply_audio_settings(audio)
+		if not is_headless():
+			fit_window_to_usable_area()
+			apply_scaling_mode(host)
+			apply_performance_tier()
 		return
 	scale_mode_idx = clampi(int(cfg.get_value("display", "scale_mode", scale_mode_idx)), 0, SCALE_MODES.size() - 1)
 	perf_tier = clampi(int(cfg.get_value("display", "perf_tier", 0)), 0, PERF_FPS_LEVELS.size() - 1)
 	show_title_fps = bool(cfg.get_value("display", "show_title_fps", false))
+	var bgm_raw: Variant = cfg.get_value("audio", "audio_bgm_level", cfg.get_value("display", "audio_bgm_level", 10))
+	var bgs_raw: Variant = cfg.get_value("audio", "audio_bgs_level", cfg.get_value("display", "audio_bgs_level", 10))
+	var se_raw: Variant = cfg.get_value("audio", "audio_se_level", cfg.get_value("display", "audio_se_level", 10))
+	var muted_raw: Variant = cfg.get_value("audio", "audio_muted", cfg.get_value("display", "audio_muted", false))
+	set_audio_mix(int(bgm_raw), int(bgs_raw), int(se_raw), bool(muted_raw))
+	apply_audio_settings(audio)
+	if is_headless():
+		return
 	apply_performance_tier()
 	if assets != null and cfg.has_section_key("display", "hd_textures"):
 		assets.set_hd_enabled(bool(cfg.get_value("display", "hd_textures", assets.hd_enabled)))

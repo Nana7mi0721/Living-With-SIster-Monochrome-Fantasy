@@ -14,6 +14,7 @@ const AppPaths := preload("res://presentation_gd/AppPaths.gd")
 const _WolfConst := preload("res://presentation_gd/WolfConst.gd")
 const _PlayOverlays := preload("res://presentation_gd/PlayOverlays.gd")
 const _DisplayAndHotkeyPrefs := preload("res://presentation_gd/DisplayAndHotkeyPrefs.gd")
+const _CrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
 const _WindowIconsScript := preload("res://presentation/WindowIcons.cs")
 const _ImportStagingQueue := preload("res://presentation/ImportStagingQueue.cs")
 const _IosFilePickerBridge := preload("res://presentation/IosFilePickerBridge.cs")
@@ -22,6 +23,16 @@ const _ModVfsBridge := preload("res://presentation/ModVfsBridge.cs")
 const SCALE_MODES: Array[String] = ["Integer", "Fit-Nearest", "Fit-Linear"]
 # Action/skill picture slots polled for execution in Map1005 Ev8 battle click logic.
 const BATTLE_TOUCH_ACTION_SLOTS: Array[int] = [3090, 3200, 3201, 3202, 3203, 3204, 3205, 3206]
+# Retail speaker icon (Map1005 Ev34/35: Picture/speaker.png at (4,53)) and adjacent 3-block volume meter.
+const SPEAKER_ICON_SLOT := 118
+const SPEAKER_METER_SLOT := 119
+const AUDIO_RECONCILE_POLL_SEC := 1.0
+const MAP_SCENE_PREFETCH_CANDIDATES: Array[String] = [
+	"hscene/header_bar.jpg",
+	"Picture/speaker.png",
+	"Picture/policy.png",
+	"Picture/sub_button01.png",
+]
 const PERF_FPS_LEVELS: Array[int] = [60, 30, 15]
 const PERF_FPS_LABELS: Array[String] = ["高 (60 fps)", "中 (30 fps)", "低 (15 fps)"]
 const BASE_WINDOW_SIZE := Vector2i(1024, 576)
@@ -163,6 +174,7 @@ var nameplate: Nameplate
 var router: InputRouter
 var audio: AudioManager
 var overlays: PlayOverlays
+var flight_recorder: _CrashFlightRecorder = null
 
 # Whole-screen fade for 161/162 (op160 is a no-op): a black ColorRect and frozen TextureRect above the stage,
 # driven by the same 1/60 s clock as the VM.
@@ -205,6 +217,8 @@ const IDLE_THROTTLE_DELAY_SEC := 0.5
 const IDLE_THROTTLE_FPS := 15
 var _idle_throttle_sec := 0.0
 var _idle_throttle_active := false
+var _audio_reconcile_timer := 0.0
+var _retail_master_pct := 100
 var _mod_fallback_toast_shown := false
 var _hotkeys: Dictionary:
 	get:
@@ -311,11 +325,19 @@ func _start_game(staged: bool = false) -> void:
 		wizard.setup_completed.connect(_on_setup_completed)
 		add_child(wizard)
 		return
+	if flight_recorder == null:
+		flight_recorder = _CrashFlightRecorder.new()
+		flight_recorder.begin_session(true)
 	_init_mod_vfs()
 	assets = AssetDB.new()
 	assets.mod_asset_fallback.connect(_on_mod_asset_fallback)
+	assets.large_texture_loaded.connect(_on_large_texture_loaded)
 	if mod_vfs != null:
 		assets.set_mod_vfs(mod_vfs)
+	_record_flight("MODS_MOUNTED", "mounted=%d safe_boot=%s" % [
+		int(mod_vfs.get("MountedModCount")) if mod_vfs != null else 0,
+		str(_safe_boot_triggered),
+	])
 	if _boot_splash != null:
 		if not bool(_boot_splash.call("has_retail_textures")):
 			_boot_splash.call("load_retail_textures", assets)
@@ -460,6 +482,7 @@ func _start_game(staged: bool = false) -> void:
 		push_error("GameRoot: title event missing")
 		return
 	phase = session.Phase
+	_record_flight("BOOT_COMPLETE", "phase=%s" % phase)
 	_refresh_bg_resume_banner_on_title()
 	_clear_mod_safe_boot_marker()
 	_check_faulted_mod_fonts()
@@ -588,6 +611,8 @@ func _build_overlays() -> void:
 	overlays.fault_restart_requested.connect(restart_after_fault)
 	overlays.bg_resume_continue_requested.connect(_on_bg_resume_continue_requested)
 	overlays.bg_resume_dismiss_requested.connect(_on_bg_resume_dismiss_requested)
+	overlays.audio_settings_closed.connect(_on_audio_settings_closed)
+	overlays.audio_mix_changed.connect(_on_audio_mix_changed)
 	overlays.fault_modal_closed.connect(func() -> void:
 		if is_ios_platform() and faulted:
 			overlays.show_fault_modal(_failure_reason(), session != null and session.HasSave)
@@ -768,6 +793,11 @@ func _process(delta: float) -> void:
 		if OS.low_processor_usage_mode != want_low_proc:
 			OS.low_processor_usage_mode = want_low_proc
 		_step_idle_throttle(delta)
+	if not _idle_throttle_active and audio != null:
+		_audio_reconcile_timer += maxf(0.0, delta)
+		if _audio_reconcile_timer >= AUDIO_RECONCILE_POLL_SEC:
+			_audio_reconcile_timer = 0.0
+			audio.reconcile_audio_output()
 
 
 ## One deterministic frame; tests call this directly instead of waiting on the clock.
@@ -1008,6 +1038,8 @@ func _on_action() -> void:
 	if _is_boot_splash_blocking() or faulted or _modal_release_guard or _modal_window_open():
 		return
 	var pointer := router.is_pointer_input()
+	if pointer and _try_open_audio_from_speaker_point(router.hover_position):
+		return
 	var action_denied := (int(session.BasicAllDeny) & 1) != 0
 	if choice.is_open:
 		if action_denied:
@@ -1634,6 +1666,8 @@ func _notification(what: int) -> void:
 		return
 	if what == NOTIFICATION_WM_CLOSE_REQUEST:
 		_save_display_settings()
+		if flight_recorder != null:
+			flight_recorder.record_clean_exit(assets)
 		return
 	if what == NOTIFICATION_WM_GO_BACK_REQUEST:
 		handle_back_request()
@@ -1660,6 +1694,7 @@ func _notification(what: int) -> void:
 		if assets != null:
 			assets.on_app_paused()
 		_trim_managed_memory(aggressive_bg)
+		_record_flight("APP_PAUSED", "phase=%s bg_ios=%s" % [phase, str(aggressive_bg)])
 		# Stop GPU submissions and tree ticks on mobile background to avoid iOS GPU/watchdog termination.
 		if OS.has_feature("ios") or OS.has_feature("android"):
 			if not _is_headless():
@@ -1679,6 +1714,7 @@ func _notification(what: int) -> void:
 		if assets != null:
 			assets.on_low_memory()
 		_trim_managed_memory(true)
+		_record_flight("OS_MEMORY_WARNING", "phase=%s" % phase)
 		return
 	if what == NOTIFICATION_APPLICATION_RESUMED:
 		_restore_render_and_tree()
@@ -1686,12 +1722,13 @@ func _notification(what: int) -> void:
 		_window_focused = true
 		_idle_throttle_sec = 0.0
 		_idle_throttle_active = false
+		_audio_reconcile_timer = 0.0
 		_clear_held_input()
 		_arm_modal_release_guard()
-		if stage != null:
-			stage.restore_trimmed_textures()
 		if audio != null:
 			audio.resume_from_background()
+			audio.reconcile_audio_output()
+		_record_flight("APP_RESUMED", "phase=%s" % phase)
 		_apply_safe_area()
 		if overlays != null:
 			overlays.poll_ios_file_picker()
@@ -1716,10 +1753,10 @@ func _notification(what: int) -> void:
 		_window_focused = true
 		_idle_throttle_sec = 0.0
 		_idle_throttle_active = false
-		if stage != null:
-			stage.restore_trimmed_textures()
+		_audio_reconcile_timer = 0.0
 		if audio != null:
 			audio.resume_from_background()
+			audio.reconcile_audio_output()
 		if router != null:
 			router.reconcile_pointer_buttons(true)
 		_arm_modal_release_guard()
@@ -1778,6 +1815,8 @@ func _on_end_game() -> void:
 		return
 	status("endgame")
 	_save_display_settings()
+	if flight_recorder != null:
+		flight_recorder.record_clean_exit(assets)
 	get_tree().quit()
 
 
@@ -1838,6 +1877,8 @@ func _on_session_map(map_id: int, leader_x: int, leader_y: int) -> void:
 	if not map_view.load_from_file(path, map_id):
 		status("map layer missing for map %d" % map_id)
 	map_view.set_leader_cell(Vector2i(leader_x, leader_y))
+	_record_flight("MAP_CHANGE", "map=%d pos=%d,%d" % [map_id, leader_x, leader_y])
+	_prefetch_map_scene_textures(map_id)
 	status("map %d (%d,%d)" % [map_id, leader_x, leader_y])
 
 
@@ -1970,6 +2011,19 @@ func _input(event: InputEvent) -> void:
 				_arm_modal_release_guard()
 			_mark_input_handled()
 			return
+	if not faulted and not _modal_window_open() and not _modal_release_guard:
+		if event is InputEventMouseButton:
+			var sp_mb := event as InputEventMouseButton
+			if sp_mb.device != InputEvent.DEVICE_ID_EMULATION and sp_mb.pressed and sp_mb.button_index == MOUSE_BUTTON_LEFT:
+				if _try_open_audio_from_speaker_point(sp_mb.position):
+					_mark_input_handled()
+					return
+		elif event is InputEventScreenTouch:
+			var sp_st := event as InputEventScreenTouch
+			if sp_st.pressed and (router == null or not router.has_active_touches()):
+				if _try_open_audio_from_speaker_point(sp_st.position):
+					_mark_input_handled()
+					return
 
 
 ## Hotkeys: F2 stats, F3 debug, F4 window growth (Shift+F4 scaling mode), F5 frame rate
@@ -2033,6 +2087,22 @@ func _unhandled_input(event: InputEvent) -> void:
 	if key.keycode == KEY_ESCAPE and _modal_window_open():
 		if overlays != null and overlays.close_topmost_modal():
 			_arm_modal_release_guard()
+		_mark_input_handled()
+		return
+	if key.keycode == KEY_V and key.shift_pressed:
+		if audio_settings_open():
+			close_audio_settings()
+		elif not _modal_window_open():
+			open_audio_settings()
+		_mark_input_handled()
+		return
+	if key.keycode == KEY_M and key.shift_pressed:
+		if overlays != null and overlays.drawer_open():
+			overlays.close_drawer()
+			_arm_modal_release_guard()
+		elif not _modal_window_open() and can_open_quick_ui() and overlays != null:
+			set_ui_hidden_for_cg(false)
+			overlays.open_drawer()
 		_mark_input_handled()
 		return
 	if key.keycode == int(_hotkeys.get("backlog", KEY_F9)):
@@ -2200,7 +2270,7 @@ func _refresh_windows_window_icons(delay: float) -> void:
 
 
 func _load_display_settings() -> void:
-	_prefs.load_display_settings(self, assets)
+	_prefs.load_display_settings(self, assets, audio)
 
 
 ## F4: minimum -> 2x -> 4x ... -> fullscreen -> minimum.
@@ -2353,14 +2423,17 @@ func _apply_master_audio_volumes(bgm: int, bgs: int, se: int, v357: int) -> void
 	if audio == null:
 		return
 	if bgm == 0 and bgs == 0 and se == 0 and v357 == 0:
+		_retail_master_pct = 100
 		audio.set_master_volumes(100, 100, 100)
-		return
-	var fallback := v357 if v357 > 0 else 100
-	audio.set_master_volumes(
-		bgm if bgm > 0 else fallback,
-		bgs if bgs > 0 else fallback,
-		se if se > 0 else fallback
-	)
+	else:
+		var fallback := v357 if v357 > 0 else 100
+		var eff_bgm := bgm if bgm > 0 else fallback
+		var eff_bgs := bgs if bgs > 0 else fallback
+		var eff_se := se if se > 0 else fallback
+		_retail_master_pct = eff_bgm
+		audio.set_master_volumes(eff_bgm, eff_bgs, eff_se)
+	if overlays != null and overlays.audio_settings_open():
+		overlays.update_audio_settings_display(_retail_master_pct, audio.user_mix())
 
 
 func _sync_master_audio_volumes() -> void:
@@ -2472,22 +2545,31 @@ func dump_diagnostic_snapshot(write_file: bool = true) -> String:
 
 
 static func redact_diagnostic_text(raw: String) -> String:
-	if raw.is_empty():
-		return raw
-	var text := raw
-	var patterns: Array[Array] = [
-		["(?i)[A-Za-z]:[\\\\/]Users[\\\\/][^\\\\/\\s\"'<>|]+[\\\\/]?", "<USER_DIR>/"],
-		["(?i)/[A-Za-z]/Users/[^/\\s\"'<>|]+/?", "<USER_DIR>/"],
-		["/(?:Users|home)/[^/\\s\"'<>|]+/?", "<USER_DIR>/"],
-		["/var/mobile/Containers/Data/Application/[0-9A-Fa-f-]+/?", "<USER_DIR>/"],
-		["/data/user/\\d+/[^/\\s\"'<>|]+/?", "<USER_DIR>/"],
-		["/storage/emulated/\\d+/?", "<USER_DIR>/"],
-	]
-	for item in patterns:
-		var rx := RegEx.new()
-		if rx.compile(str(item[0])) == OK:
-			text = rx.sub(text, str(item[1]), true)
-	return text
+	return _CrashFlightRecorder.redact_text(raw)
+
+
+func _record_flight(tag: String, detail: String = "") -> void:
+	if flight_recorder != null:
+		flight_recorder.record(tag, detail, assets, true)
+
+
+func _on_large_texture_loaded(logical_path: String, decoded_bytes: int, dims: Vector2i) -> void:
+	_record_flight("LARGE_TEXTURE", "%s %dx%d %.2fMiB" % [
+		logical_path,
+		dims.x,
+		dims.y,
+		float(decoded_bytes) / (1024.0 * 1024.0),
+	])
+
+
+func _prefetch_map_scene_textures(_map_id: int) -> void:
+	if assets == null:
+		return
+	for candidate in MAP_SCENE_PREFETCH_CANDIDATES:
+		if assets.has_cached(candidate, "texture"):
+			continue
+		if assets.has_texture_candidate(candidate):
+			assets.prefetch_texture_async(candidate)
 
 
 func _on_mod_asset_fallback(mod_name: String, logical_path: String, kind: String) -> void:
@@ -2529,6 +2611,7 @@ func report_fault(reason: String) -> void:
 		message.close()
 	if overlays != null:
 		overlays.show_fault_modal(reason, session != null and session.HasSave)
+	_record_flight("FAULTED", reason)
 	status("FAULT: %s" % reason)
 	push_error("GameRoot faulted: %s" % reason)
 
@@ -2649,6 +2732,9 @@ func build_diagnostics_report() -> String:
 	else:
 		for i in range(start_idx, _recent_logs.size()):
 			lines.append("  %s" % _recent_logs[i])
+	if flight_recorder != null:
+		for fl in flight_recorder.format_diagnostics_lines():
+			lines.append(fl)
 	return redact_diagnostic_text("\n".join(lines))
 
 
@@ -2984,6 +3070,8 @@ func _on_drawer_action(action: String) -> void:
 	match action:
 		"backlog":
 			open_backlog()
+		"audio_settings":
+			open_audio_settings()
 		"quick_save":
 			if can_open_quick_ui():
 				_trigger_quick_save()
@@ -3027,6 +3115,80 @@ func open_mod_manager() -> void:
 	overlays.open_mod_manager(AppPaths.mods_dir(), mod_vfs, _safe_boot_triggered, _safe_boot_manual)
 
 
+## Live hit rectangle of the retail in-game speaker icon (Map1005 Ev34/35 slot 118: Picture/speaker.png
+## at (4,53) 25x25, plus adjacent volume meter slot 119 at (30,53), strictly left of policy.png x=40).
+func speaker_icon_hit_rect() -> Rect2:
+	if stage == null or faulted or _ui_hidden_for_cg or _system_ui_visible() or _modal_window_open():
+		return Rect2()
+	if not stage.is_picture_visible(SPEAKER_ICON_SLOT):
+		return Rect2()
+	var file_norm := stage.picture_file(SPEAKER_ICON_SLOT).replace("\\", "/").strip_edges().to_lower()
+	if not file_norm.ends_with("speaker.png"):
+		return Rect2()
+	var rect := stage.picture_rect(SPEAKER_ICON_SLOT)
+	if rect.size.x <= 0.0 or rect.size.y <= 0.0:
+		return Rect2()
+	if stage.is_picture_visible(SPEAKER_METER_SLOT):
+		var meter_rect := stage.picture_rect(SPEAKER_METER_SLOT)
+		if meter_rect.size.x > 0.0 and meter_rect.size.y > 0.0 and meter_rect.position.x < 40.0:
+			rect = rect.merge(meter_rect)
+	var min_x := maxf(0.0, rect.position.x - 4.0)
+	var min_y := maxf(38.0, rect.position.y - 4.0)
+	var max_x := minf(39.0, rect.end.x + 2.0)
+	var max_y := rect.end.y + 4.0
+	return Rect2(Vector2(min_x, min_y), Vector2(maxf(0.0, max_x - min_x), maxf(0.0, max_y - min_y)))
+
+
+func _try_open_audio_from_speaker_point(point: Vector2) -> bool:
+	if overlays == null or faulted or _is_boot_splash_blocking() or _modal_window_open():
+		return false
+	if overlays.consumes_touch_point(point):
+		return false
+	var hit_rect := speaker_icon_hit_rect()
+	if hit_rect.size.x <= 0.0 or hit_rect.size.y <= 0.0 or not hit_rect.has_point(point):
+		return false
+	if router != null:
+		router.clear_pointer_latches()
+		router.clear_click_latch()
+		router.suppress_action_until_release()
+	if vm != null:
+		vm.SetPointerHeld(false)
+	_arm_modal_release_guard()
+	open_audio_settings()
+	return true
+
+
+func audio_settings_open() -> bool:
+	return overlays != null and overlays.audio_settings_open()
+
+
+func open_audio_settings() -> void:
+	if overlays == null or faulted or phase in ["boot", "setup", "bootstrap", "failed"]:
+		return
+	set_ui_hidden_for_cg(false)
+	var mix := audio.user_mix() if audio != null else {"bgm": 10, "bgs": 10, "se": 10, "muted": false}
+	overlays.open_audio_settings(_retail_master_pct, mix)
+	status("audio settings opened")
+
+
+func close_audio_settings() -> void:
+	if overlays != null and overlays.audio_settings_open():
+		overlays.close_audio_settings()
+
+
+func _on_audio_mix_changed(bgm_level: int, bgs_level: int, se_level: int, muted: bool) -> void:
+	_prefs.set_audio_mix(bgm_level, bgs_level, se_level, muted)
+	if audio != null:
+		audio.set_user_mix(bgm_level, bgs_level, se_level, muted)
+	_save_display_settings()
+
+
+func _on_audio_settings_closed() -> void:
+	_arm_modal_release_guard()
+	_save_display_settings()
+	status("audio settings closed")
+
+
 func _on_mod_imported(mod_name: String, _has_scripts: bool) -> void:
 	status("mod imported: %s" % mod_name)
 
@@ -3040,6 +3202,8 @@ func _on_mods_reload_requested() -> void:
 	mod_vfs = null
 	_clear_mod_safe_boot_marker()
 	UiSkin.set_mod_vfs(null)
+	if flight_recorder != null:
+		flight_recorder.record_clean_exit(assets)
 	if is_inside_tree():
 		get_tree().call_deferred("reload_current_scene")
 
@@ -3488,6 +3652,8 @@ func _on_quit_confirmed() -> void:
 	if is_ios_platform():
 		return
 	_save_display_settings()
+	if flight_recorder != null:
+		flight_recorder.record_clean_exit(assets)
 	get_tree().quit()
 
 

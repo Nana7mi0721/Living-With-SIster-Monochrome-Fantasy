@@ -5,6 +5,7 @@ extends Node
 
 const SIGNALS := ["SoundRequested", "MessageRequested", "MessageClosed",
 	"ChoicesRequested", "TeleportRequested", "TransitionRequested", "EffectRequested"]
+const _CrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
 
 
 class MockTransitionVmProbe:
@@ -3699,6 +3700,110 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	if root.vm.FileExists("Data/MapData/DefinitelyAbsentMap999.mps") \
 			or root.vm.FileExists("Data/Kitsune/DefinitelyAbsentMarker.png"):
 		failures.append("VmController.FileExists must return false for absent map/marker paths")
+
+	# 23. A2 (lazy-only foreground resume), A3 (CrashFlightRecorder ring buffer, unclean exit snapshot,
+	#     path redaction & Shift+F12 diagnostics merge), and A5 (speaker icon zero-fallthrough click,
+	#     3-track 0..10 mixer persistence, read-only retail 7-level display, and Esc release guard).
+	# 23a. P2-1: NOTIFICATION_APPLICATION_RESUMED / FOCUS_IN must NOT eagerly restore trimmed hidden textures.
+	root.phase = "bedroom"
+	root.stage.clear_pictures()
+	root.stage.draw_picture(550, 0, "Picture/speaker.png", "", [0, 1, 1, 1, 0, 100, 100, 100], 0, 0)
+	var trimmed_before_resume: int = root.stage.trim_hidden_textures_for_background()
+	if trimmed_before_resume < 1:
+		failures.append("setup: hidden raster slot 550 must trim before resume test")
+	else:
+		root._notification(Node.NOTIFICATION_APPLICATION_RESUMED)
+		root._notification(Node.NOTIFICATION_APPLICATION_FOCUS_IN)
+		if root.stage.trimmed_texture_count() < 1:
+			failures.append("APPLICATION_RESUMED / FOCUS_IN must keep hidden trimmed textures lazy until rendered visible")
+	root.stage.draw_picture(550, 2, "", "", [0], 0, 0)
+
+	# 23b. A3: CrashFlightRecorder unclean-exit detection, 32-entry ring cap, <=8 KiB size cap, redaction & diagnostics.
+	var flight_dir := test_abs.path_join("flight_test")
+	DirAccess.make_dir_recursive_absolute(flight_dir)
+	var f_log := flight_dir.path_join("flight_recorder.log")
+	var f_crash := flight_dir.path_join("last_crash_flight.log")
+	var rec_prev := _CrashFlightRecorder.new(f_log, f_crash)
+	rec_prev.begin_session(true)
+	rec_prev.record("BOOT_COMPLETE", "C:\\Users\\secret_user\\game\\boot", root.assets, true)
+	rec_prev.record("MAP_CHANGE", "map=1005 pos=6,0", root.assets, true)
+	# Intentionally omit record_clean_exit() to simulate abrupt crash / OOM kill.
+	var rec_next := _CrashFlightRecorder.new(f_log, f_crash)
+	var detected_unclean := rec_next.begin_session(true)
+	if not detected_unclean or not rec_next.had_unclean_last_exit or not FileAccess.file_exists(f_crash):
+		failures.append("CrashFlightRecorder must detect missing CLEAN_EXIT and snapshot last_crash_flight.log")
+	if rec_next.last_unclean_exit_log().contains("secret_user") or not rec_next.last_unclean_exit_log().contains("<USER_DIR>/"):
+		failures.append("CrashFlightRecorder must redact host user paths before persisting")
+	for fi in range(40):
+		rec_next.record("MAP_CHANGE", "step=%d detail=%s" % [fi, "x".repeat(120)], root.assets, fi == 39)
+	if rec_next.entry_count() != _CrashFlightRecorder.MAX_ENTRIES:
+		failures.append("CrashFlightRecorder ring buffer must stay capped at %d entries (got %d)" % [_CrashFlightRecorder.MAX_ENTRIES, rec_next.entry_count()])
+	var f_bytes := FileAccess.get_file_as_bytes(f_log)
+	if f_bytes.is_empty() or f_bytes.size() > _CrashFlightRecorder.MAX_FILE_BYTES:
+		failures.append("flight_recorder.log must be non-empty and <= 8192 bytes (got %d)" % f_bytes.size())
+	var prev_recorder: _CrashFlightRecorder = root.flight_recorder
+	root.flight_recorder = rec_next
+	var diag_with_flight: String = str(root.build_diagnostics_report())
+	if not diag_with_flight.contains("[FlightRecorder]") or not diag_with_flight.contains("[LastUncleanExit]") or diag_with_flight.contains("secret_user"):
+		failures.append("build_diagnostics_report must include redacted [FlightRecorder] and [LastUncleanExit] sections")
+	rec_next.record_clean_exit(root.assets)
+	var rec_clean := _CrashFlightRecorder.new(f_log, f_crash)
+	if rec_clean.begin_session(true):
+		failures.append("CrashFlightRecorder must not flag had_unclean_last_exit after CLEAN_EXIT")
+	root.flight_recorder = prev_recorder
+
+	# 23c. A5: Speaker icon click interception (slot 118), zero fall-through, 0..10 mixer + persistence + VM isolation.
+	root.phase = "bedroom"
+	root.set_ui_hidden_for_cg(false)
+	root._modal_release_guard = false
+	root.stage.clear_pictures()
+	root.stage.draw_picture(118, 0, "Picture/speaker.png", "", [0, 1, 1, 1, 255, 4, 53, 100], 0, 0)
+	root.stage.draw_picture(119, 0, "", "\\f[8]■\n■\n■", [0, 1, 1, 1, 255, 30, 53, 100], 0, 2)
+	var sp_rect: Rect2 = root.speaker_icon_hit_rect()
+	if sp_rect.size.x <= 0.0 or sp_rect.size.y <= 0.0 or sp_rect.end.x > 40.0:
+		failures.append("speaker_icon_hit_rect must cover visible slot 118 and stay left of policy.png x=40 (got %s)" % str(sp_rect))
+	var sys100_before: int = root.vm.GetSys(100)
+	var v357_before: int = root.vm.GetVar(357)
+	var sp_click := InputEventMouseButton.new()
+	sp_click.button_index = MOUSE_BUTTON_LEFT
+	sp_click.pressed = true
+	sp_click.position = sp_rect.get_center()
+	root._input(sp_click)
+	if not root.audio_settings_open() or not root.overlays.is_modal_open() or not root.modal_release_guard():
+		failures.append("clicking speaker icon must open Audio Settings modal and arm modal_release_guard")
+	if root.router.pointer_pressed or root.router.click_latched():
+		failures.append("clicking speaker icon must not leak pointer_pressed or click_latch to underlying VM")
+	root.overlays.set_audio_track_level(0, 6)
+	root.overlays.set_audio_track_level(1, 4)
+	root.overlays.set_audio_track_level(2, 8)
+	root.overlays.toggle_audio_mute()
+	var live_mix: Dictionary = root.audio.user_mix()
+	if int(live_mix.get("bgm", -1)) != 6 or int(live_mix.get("bgs", -1)) != 4 or int(live_mix.get("se", -1)) != 8 or not bool(live_mix.get("muted", false)):
+		failures.append("Audio Settings modal changes must propagate immediately to AudioManager.user_mix() (got %s)" % str(live_mix))
+	if root.vm.GetSys(100) != sys100_before or root.vm.GetVar(357) != v357_before:
+		failures.append("3-track user mixer must never mutate retail Sys[100] or Var[357]")
+	# Config persistence round-trip in isolated temp cfg.
+	var audio_cfg_path := test_abs.path_join("display_audio_test.cfg")
+	root._prefs.save_display_settings(root.assets, audio_cfg_path, true)
+	var prefs_reload := DisplayAndHotkeyPrefs.new()
+	var probe_audio := AudioManager.new(mf_assets)
+	prefs_reload.load_display_settings(root, root.assets, probe_audio, audio_cfg_path, true)
+	var reloaded_mix := probe_audio.user_mix()
+	if int(reloaded_mix.get("bgm", -1)) != 6 or int(reloaded_mix.get("bgs", -1)) != 4 or int(reloaded_mix.get("se", -1)) != 8 or not bool(reloaded_mix.get("muted", false)):
+		failures.append("DisplayAndHotkeyPrefs must persist and restore audio_*_level and audio_muted across restart (got %s)" % str(reloaded_mix))
+	probe_audio.free()
+	root.overlays.reset_audio_mix_defaults()
+	var reset_mix: Dictionary = root.audio.user_mix()
+	if int(reset_mix.get("bgm", -1)) != 10 or int(reset_mix.get("bgs", -1)) != 10 or int(reset_mix.get("se", -1)) != 10 or bool(reset_mix.get("muted", true)):
+		failures.append("reset_audio_mix_defaults must restore [10,10,10] and muted=false")
+	# Esc closes Audio Settings and keeps modal_release_guard armed.
+	var esc_audio := InputEventKey.new()
+	esc_audio.keycode = KEY_ESCAPE
+	esc_audio.pressed = true
+	root._unhandled_input(esc_audio)
+	if root.audio_settings_open() or not root.modal_release_guard():
+		failures.append("Esc must close Audio Settings modal and arm modal_release_guard")
+	root.stage.clear_pictures()
 
 	_remove_test_tree(test_abs)
 	remove_child(root)
