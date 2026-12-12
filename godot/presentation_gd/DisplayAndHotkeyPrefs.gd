@@ -9,6 +9,7 @@ const SCALE_MODES: Array[String] = ["Integer", "Fit-Nearest", "Fit-Linear"]
 const PERF_FPS_LEVELS: Array[int] = [60, 30, 15]
 const PERF_FPS_LABELS: Array[String] = ["高 (60 fps)", "中 (30 fps)", "低 (15 fps)"]
 const AUTO_READ_SPEED_LABELS: Array[String] = ["慢", "中", "快"]
+const GAMEPAD_SENS_LEVELS: Array[float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
 const BASE_WINDOW_SIZE := Vector2i(1024, 576)
 const DESKTOP_WINDOW_TITLE := "妹相随～黑白世界的缤纷冒险～"
 const DISPLAY_SETTINGS_PATH := "user://display_settings.cfg"
@@ -42,6 +43,8 @@ var audio_bgs_level := 10
 var audio_se_level := 10
 var audio_muted := false
 var auto_read_speed := 1
+var gamepad_swap_confirm_cancel := false
+var gamepad_cursor_sensitivity := 1.0
 var hotkeys: Dictionary = DEFAULT_HOTKEYS.duplicate()
 
 
@@ -216,6 +219,22 @@ func auto_read_speed_label() -> String:
 	return AUTO_READ_SPEED_LABELS[clampi(auto_read_speed, 0, AUTO_READ_SPEED_LABELS.size() - 1)]
 
 
+func set_gamepad_prefs(swap_confirm_cancel: bool, cursor_sensitivity: float) -> void:
+	gamepad_swap_confirm_cancel = swap_confirm_cancel
+	gamepad_cursor_sensitivity = clampf(cursor_sensitivity, 0.5, 2.0)
+
+
+func gamepad_swap_label() -> String:
+	return "B 确认 (日系)" if gamepad_swap_confirm_cancel else "A 确认 (美式)"
+
+
+func gamepad_sensitivity_label() -> String:
+	var v := snappedf(clampf(gamepad_cursor_sensitivity, 0.5, 2.0), 0.05)
+	if is_equal_approx(v * 10.0, roundf(v * 10.0)):
+		return "%.1fx" % v
+	return "%.2fx" % v
+
+
 func apply_performance_tier() -> void:
 	if is_headless():
 		Engine.max_fps = 0
@@ -299,6 +318,8 @@ func save_display_settings(assets: Object, settings_path: String = DISPLAY_SETTI
 	cfg.set_value("audio", "audio_se_level", clampi(audio_se_level, 0, 10))
 	cfg.set_value("audio", "audio_muted", audio_muted)
 	cfg.set_value("gameplay", "auto_read_speed", clampi(auto_read_speed, 0, AUTO_READ_SPEED_LABELS.size() - 1))
+	cfg.set_value("gamepad", "swap_confirm_cancel", gamepad_swap_confirm_cancel)
+	cfg.set_value("gamepad", "cursor_sensitivity", clampf(gamepad_cursor_sensitivity, 0.5, 2.0))
 	_SaveTransferArchive.write_text_atomic(settings_path, cfg.encode_to_text())
 
 
@@ -324,6 +345,8 @@ func load_display_settings(host: Node, assets: Object, audio: Object = null, set
 	set_audio_mix(int(bgm_raw), int(bgs_raw), int(se_raw), bool(muted_raw))
 	var speed_raw: Variant = cfg.get_value("gameplay", "auto_read_speed", cfg.get_value("display", "auto_read_speed", 1))
 	auto_read_speed = clampi(int(speed_raw), 0, AUTO_READ_SPEED_LABELS.size() - 1)
+	gamepad_swap_confirm_cancel = bool(cfg.get_value("gamepad", "swap_confirm_cancel", false))
+	gamepad_cursor_sensitivity = clampf(float(cfg.get_value("gamepad", "cursor_sensitivity", 1.0)), 0.5, 2.0)
 	apply_audio_settings(audio)
 	if is_headless():
 		return

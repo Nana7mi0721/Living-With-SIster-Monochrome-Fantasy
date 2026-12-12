@@ -1222,19 +1222,300 @@ func run_suite() -> bool:
 	if _moves != [Vector2i(-1, 0)]:
 		failures.append("plain KEY_A must still emit left move (-1,0)")
 
+	# 41. G2: Multi-joypad single-active takeover (Last-Active-Input) + <=0.35 drift anti-hijack.
+	_router.clear_pointer_latches()
+	_router.clear_frame_latches()
+	_router.active_joypad_id = -1
+	_moves.clear()
+	_router.handle_event(_joy_btn(JOY_BUTTON_DPAD_RIGHT, true, 1))
+	if _router.active_joypad_id != 1 or _router.logical_joy_dir != Vector2i(1, 0):
+		failures.append("device 1 button press must take over active_joypad_id=1 (never hardcode device 0)")
+	# Device 2 low-amplitude drift <= 0.35 must be ignored and must not hijack active_joypad_id.
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_Y, 0.34, 2))
+	if _router.active_joypad_id != 1 or _router.logical_joy_dir != Vector2i(1, 0):
+		failures.append("device 2 drift 0.34 (<=0.35) must not hijack active_joypad_id=1 or alter logical_joy_dir")
+	# Non-active device 2 button release must not clear device 1 held state.
+	_router.handle_event(_joy_btn(JOY_BUTTON_DPAD_RIGHT, false, 2))
+	if _router.logical_joy_dir != Vector2i(1, 0):
+		failures.append("non-active device release must not clear active device held direction")
+	# Device 2 deflection > 0.35 (e.g. 0.65) takes over and clears device 1's stale state.
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_Y, 0.65, 2))
+	if _router.active_joypad_id != 2 or _router.logical_joy_dir != Vector2i(0, 1) or (_router.held_mask() & InputRouter.MASK_RIGHT) != 0:
+		failures.append("device 2 deflection 0.65 (>0.35) must take over active_joypad_id=2 and clear device 1 state (id=%d dir=%s mask=%d)" % [_router.active_joypad_id, str(_router.logical_joy_dir), _router.held_mask()])
+	_router.clear_pointer_latches()
+
+	# 42. G3: Left-stick axial hysteresis (0.50/0.30, map 0.30/0.20, 1.25x dominance) + D-Pad priority / SOCD.
+	_router.active_joypad_id = 0
+	_router.joy_map_move_hint = false
+	_moves.clear()
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_X, 0.49))
+	if _router.logical_joy_dir != Vector2i.ZERO or not _moves.is_empty():
+		failures.append("left stick 0.49 (<0.50 enter) must stay neutral")
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_X, 0.52))
+	if _router.logical_joy_dir != Vector2i(1, 0) or _moves != [Vector2i(1, 0)]:
+		failures.append("left stick 0.52 (>=0.50 enter) must activate (1,0)")
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_X, 0.34))
+	if _router.logical_joy_dir != Vector2i(1, 0):
+		failures.append("left stick 0.34 (>=0.30 exit hysteresis) must stay (1,0)")
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_X, 0.28))
+	if _router.logical_joy_dir != Vector2i.ZERO:
+		failures.append("left stick 0.28 (<0.30 exit hysteresis) must return neutral")
+	# Diagonal dominance 1.25x prevents accidental menu column slip.
+	_moves.clear()
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_X, 0.0))
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_Y, 0.0))
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_X, 0.80))
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_Y, 0.70))
+	if _router.logical_joy_dir != Vector2i(1, 0) or _moves != [Vector2i(1, 0)]:
+		failures.append("diagonal tilt (0.80, 0.70) below 1.25x dominance must hold (1,0) without double move (dir=%s moves=%s)" % [str(_router.logical_joy_dir), str(_moves)])
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_X, 0.55))
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_Y, 0.80))
+	if _router.logical_joy_dir != Vector2i(0, 1) or _moves != [Vector2i(1, 0), Vector2i(0, 1)]:
+		failures.append("dominant vertical push (0.55, 0.80 >= 1.25x) must switch cleanly to (0,1)")
+	# Map-mode tightened hysteresis (0.30 / 0.20).
+	_router.clear_joypad_state()
+	_router.joy_map_move_hint = true
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_X, 0.32))
+	if _router.logical_joy_dir != Vector2i(1, 0):
+		failures.append("map-mode left stick 0.32 (>=0.30) must enter (1,0)")
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_X, 0.22))
+	if _router.logical_joy_dir != Vector2i(1, 0):
+		failures.append("map-mode left stick 0.22 (>=0.20) must hold (1,0)")
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_X, 0.18))
+	if _router.logical_joy_dir != Vector2i.ZERO:
+		failures.append("map-mode left stick 0.18 (<0.20) must release to neutral")
+	_router.joy_map_move_hint = false
+	# D-Pad priority over Left Stick + SOCD opposing neutral cleaning.
+	_router.clear_joypad_state()
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_X, 0.85))
+	_router.handle_event(_joy_btn(JOY_BUTTON_DPAD_UP, true))
+	if _router.logical_joy_dir != Vector2i(0, -1) or (_router.held_mask() & InputRouter.MASK_RIGHT) != 0 or (_router.held_mask() & InputRouter.MASK_UP) == 0:
+		failures.append("D-Pad must take priority over Left Stick (dir=%s mask=%d)" % [str(_router.logical_joy_dir), _router.held_mask()])
+	_router.handle_event(_joy_btn(JOY_BUTTON_DPAD_DOWN, true))
+	if _router.logical_joy_dir != Vector2i.ZERO or (_router.held_mask() & (InputRouter.MASK_UP | InputRouter.MASK_DOWN | InputRouter.MASK_RIGHT)) != 0:
+		failures.append("D-Pad UP+DOWN SOCD must clean to neutral while still suppressing Left Stick (dir=%s mask=%d)" % [str(_router.logical_joy_dir), _router.held_mask()])
+	_router.handle_event(_joy_btn(JOY_BUTTON_DPAD_UP, false))
+	if _router.logical_joy_dir != Vector2i(0, 1):
+		failures.append("releasing D-Pad UP while DOWN held must resume (0,1)")
+	_router.handle_event(_joy_btn(JOY_BUTTON_DPAD_DOWN, false))
+	if _router.logical_joy_dir != Vector2i(1, 0):
+		failures.append("releasing all D-Pad buttons must fall back to held Left Stick (1,0)")
+	_router.clear_joypad_state()
+
+	# 43. G3: Time-driven repeat (400ms initial, 100ms normal, 55ms fast after 1.5s) + non-repeat safety.
+	var joy_mute := [0]
+	_router.joy_mute_toggled.connect(func() -> void: joy_mute[0] += 1)
+	_moves.clear()
+	_router.handle_event(_joy_btn(JOY_BUTTON_DPAD_DOWN, true))
+	if _moves.size() != 1:
+		failures.append("initial D-Pad DOWN must emit 1 move")
+	_router.step_joypad_repeat(0.39)
+	if _moves.size() != 1:
+		failures.append("step_joypad_repeat(0.39) must not fire before 400ms initial delay (got %d)" % _moves.size())
+	_router.step_joypad_repeat(0.02)
+	if _moves.size() != 2:
+		failures.append("step_joypad_repeat at 410ms must fire 1st repeat (got %d)" % _moves.size())
+	_router.step_joypad_repeat(0.08)
+	if _moves.size() != 2:
+		failures.append("step_joypad_repeat at 490ms (<100ms interval) must not fire yet (got %d)" % _moves.size())
+	_router.step_joypad_repeat(0.02)
+	if _moves.size() != 3:
+		failures.append("step_joypad_repeat at 510ms must fire 2nd repeat at 100ms interval (got %d)" % _moves.size())
+	# Advance past 1.50s total hold time and verify 55ms accelerated interval.
+	for _rstep in range(11):
+		_router.step_joypad_repeat(0.10)
+	var before_fast := _moves.size()
+	_router.step_joypad_repeat(0.06)
+	if _moves.size() != before_fast + 1:
+		failures.append("after 1.50s hold, 60ms delta must fire 55ms accelerated repeat (before=%d after=%d)" % [before_fast, _moves.size()])
+	_router.handle_event(_joy_btn(JOY_BUTTON_DPAD_DOWN, false))
+	# LB repeat emits wheel_pressed(-1); confirm/cancel/shortcuts NEVER repeat.
+	_wheel.clear()
+	_router.handle_event(_joy_btn(JOY_BUTTON_LEFT_SHOULDER, true))
+	_router.step_joypad_repeat(0.41)
+	if _wheel != [-1, -1]:
+		failures.append("holding LB for 410ms must repeat wheel_pressed(-1) (got %s)" % str(_wheel))
+	_router.handle_event(_joy_btn(JOY_BUTTON_LEFT_SHOULDER, false))
+	_router.consume_wheel_pulse()
+	_router.clear_frame_latches()
+	var nr_act := _action
+	var nr_can := _cancel
+	var nr_bl: int = joy_backlog[0]
+	var nr_cg: int = joy_cg[0]
+	var nr_dr: int = joy_drawer[0]
+	var nr_au: int = joy_audio[0]
+	var nr_mu: int = joy_mute[0]
+	_router.handle_event(_joy_btn(JOY_BUTTON_A, true))
+	_router.handle_event(_joy_btn(JOY_BUTTON_B, true))
+	_router.handle_event(_joy_btn(JOY_BUTTON_Y, true))
+	_router.handle_event(_joy_btn(JOY_BUTTON_X, true))
+	_router.handle_event(_joy_btn(JOY_BUTTON_START, true))
+	_router.handle_event(_joy_btn(JOY_BUTTON_BACK, true))
+	_router.handle_event(_joy_btn(JOY_BUTTON_LEFT_STICK, true))
+	for _nr in range(20):
+		_router.step_joypad_repeat(0.10)
+	if _action != nr_act + 1 or _cancel != nr_can + 1 \
+			or joy_backlog[0] != nr_bl + 1 or joy_cg[0] != nr_cg + 1 \
+			or joy_drawer[0] != nr_dr + 1 or joy_audio[0] != nr_au + 1 or joy_mute[0] != nr_mu + 1:
+		failures.append("confirm/cancel/Y/X/Start/Back/L3 must NEVER auto-repeat during step_joypad_repeat")
+	_router.clear_joypad_state()
+
+	# 44. G4: LT/RT Schmitt hysteresis (0.50/0.25) + Android #108982 0.5-stuck dynamic baseline (0.78/0.62) & recovery.
+	_router.android_platform_override = 0
+	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_RIGHT, 0.49))
+	if _router.is_joy_trigger_pressed(true) or _router.is_confirm_hold_candidate():
+		failures.append("RT 0.49 (<0.50) must not trigger press or confirm-hold")
+	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_RIGHT, 0.52))
+	if not _router.is_joy_trigger_pressed(true) or not _router.is_confirm_hold_candidate():
+		failures.append("RT 0.52 (>=0.50) with cursor hidden must press and arm confirm-hold fast-forward")
+	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_RIGHT, 0.26))
+	if not _router.is_joy_trigger_pressed(true):
+		failures.append("RT 0.26 (>0.25 hysteresis off) must remain pressed")
+	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_RIGHT, 0.24))
+	if _router.is_joy_trigger_pressed(true) or _router.is_confirm_hold_candidate():
+		failures.append("RT 0.24 (<=0.25) must release trigger and confirm-hold")
+	# Simulate Android #108982 right trigger stuck at 0.50 after full press >0.90.
+	_router.android_platform_override = 1
+	_router.clock_msec_override = 1000
+	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_RIGHT, 0.96))
+	if not _router.is_joy_trigger_pressed(true) or _router.is_joy_trigger_elevated(true):
+		failures.append("Android RT 0.96 must press without elevating yet")
+	_router.clock_msec_override = 1020
+	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_RIGHT, 0.50))
+	if _router.is_joy_trigger_elevated(true):
+		failures.append("Android RT dropping to 0.50 must wait 150ms before elevating")
+	_router.clock_msec_override = 1180
+	_router.step_joypad_repeat(0.16)
+	if not _router.is_joy_trigger_elevated(true) or _router.is_joy_trigger_pressed(true):
+		failures.append("Android RT stuck in 0.45..0.55 for >=150ms must auto-elevate to 0.78/0.62 and release")
+	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_RIGHT, 0.75))
+	if _router.is_joy_trigger_pressed(true):
+		failures.append("Elevated Android RT 0.75 (<0.78) must not trigger")
+	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_RIGHT, 0.80))
+	if not _router.is_joy_trigger_pressed(true):
+		failures.append("Elevated Android RT 0.80 (>=0.78) must trigger")
+	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_RIGHT, 0.65))
+	if not _router.is_joy_trigger_pressed(true):
+		failures.append("Elevated Android RT 0.65 (>0.62) must stay pressed")
+	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_RIGHT, 0.50))
+	if _router.is_joy_trigger_pressed(true):
+		failures.append("Elevated Android RT 0.50 (<=0.62) must release")
+	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_RIGHT, 0.10))
+	if _router.is_joy_trigger_elevated(true):
+		failures.append("Android RT dropping <0.15 must recover default 0.50/0.25 thresholds")
+	_router.android_platform_override = -1
+	_router.clock_msec_override = -1
+	_router.clear_joypad_state()
+
+	# 45. G5: Right-stick scaled radial deadzone (0.18/0.95), 1024x576 clamp, RT/R3/LT cursor clicks,
+	#     2.5s idle + 0.25s fade-out hide, and real mouse >6px takeover.
+	_router.hover_position = Vector2(500.0, 300.0)
+	_router.mouse_seen = true
+	_router.virtual_cursor_sensitivity = 1.0
+	_router.handle_event(_joy_axis(JOY_AXIS_RIGHT_X, 0.17))
+	if _router.virtual_cursor_visible or _router.virtual_cursor_velocity() != Vector2.ZERO:
+		failures.append("right stick 0.17 (<=0.18 inner deadzone) must keep virtual cursor hidden and velocity zero")
+	_router.handle_event(_joy_axis(JOY_AXIS_RIGHT_X, 1.0))
+	if not _router.virtual_cursor_visible or not is_equal_approx(_router.virtual_cursor_velocity().x, InputRouter.JOY_CURSOR_MAX_SPEED):
+		failures.append("right stick 1.0 (>=0.95 outer deadzone) must wake cursor at 620 px/s (vis=%s vel=%s)" % [str(_router.virtual_cursor_visible), str(_router.virtual_cursor_velocity())])
+	_router.step_virtual_cursor(3.0)
+	if not is_equal_approx(_router.hover_position.x, 1024.0) or not is_equal_approx(_router.virtual_cursor_position.x, 1024.0):
+		failures.append("virtual cursor must clamp to 1024x576 logical bounds (pos=%s)" % str(_router.hover_position))
+	# Virtual cursor RT/R3 left click and LT right click in game mode.
+	var vc_act := _action
+	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_RIGHT, 0.85))
+	if _action != vc_act + 1 or not _router.pointer_pressed or not _router.click_latched() or not _router.is_pointer_input():
+		failures.append("RT while virtual cursor visible must emit pointer action_pressed and latch pointer_pressed")
+	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_RIGHT, 0.0))
+	if _router.pointer_pressed:
+		failures.append("releasing RT must release virtual cursor pointer_pressed")
+	_router.handle_event(_joy_btn(JOY_BUTTON_RIGHT_STICK, true))
+	if _action != vc_act + 2 or not _router.pointer_pressed:
+		failures.append("R3 while virtual cursor visible must trigger virtual left click")
+	_router.handle_event(_joy_btn(JOY_BUTTON_RIGHT_STICK, false))
+	var vc_can := _cancel
+	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_LEFT, 0.85))
+	if _cancel != vc_can + 1 or not _router.right_pressed:
+		failures.append("LT while virtual cursor visible must trigger virtual right click cancel")
+	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_LEFT, 0.0))
+	if _router.right_pressed:
+		failures.append("releasing LT must release virtual cursor right_pressed")
+	# Center right stick -> 2.5s idle hold -> 0.25s fade-out -> hidden.
+	_router.handle_event(_joy_axis(JOY_AXIS_RIGHT_X, 0.0))
+	_router.step_virtual_cursor(2.4)
+	if not _router.virtual_cursor_visible or not is_equal_approx(_router.virtual_cursor_alpha, 1.0):
+		failures.append("virtual cursor must remain fully visible before 2.5s idle timeout")
+	_router.step_virtual_cursor(0.22)
+	if not _router.virtual_cursor_visible or _router.virtual_cursor_alpha <= 0.0 or _router.virtual_cursor_alpha >= 1.0:
+		failures.append("virtual cursor must fade smoothly during 0.25s fade-out window (alpha=%s)" % str(_router.virtual_cursor_alpha))
+	_router.step_virtual_cursor(0.20)
+	if _router.virtual_cursor_visible or _router.virtual_cursor_alpha != 0.0:
+		failures.append("virtual cursor must hide cleanly after 2.5s + 0.25s fade-out")
+	# Real mouse cumulative >6px takeover & in-place re-wake.
+	_router.hover_position = Vector2(400.0, 260.0)
+	_router.mouse_seen = true
+	_router.handle_event(_joy_axis(JOY_AXIS_RIGHT_X, 0.6))
+	_router.handle_event(_joy_axis(JOY_AXIS_RIGHT_X, 0.0))
+	var mm_small := InputEventMouseMotion.new()
+	mm_small.position = Vector2(403.0, 260.0)
+	mm_small.relative = Vector2(3.0, 0.0)
+	_router.handle_event(mm_small)
+	if not _router.virtual_cursor_visible:
+		failures.append("small real mouse jitter <=6px must NOT hide virtual cursor")
+	var mm_big := InputEventMouseMotion.new()
+	mm_big.position = Vector2(407.0, 260.0)
+	mm_big.relative = Vector2(4.0, 0.0)
+	_router.handle_event(mm_big)
+	if _router.virtual_cursor_visible or _router.last_input_source != "mouse" or not _router.hover_position.is_equal_approx(Vector2(407.0, 260.0)):
+		failures.append("real mouse cumulative >6px must hide virtual cursor and hand over to mouse")
+	_router.handle_event(_joy_axis(JOY_AXIS_RIGHT_X, 0.6))
+	if not _router.virtual_cursor_visible or not _router.virtual_cursor_position.is_equal_approx(Vector2(407.0, 260.0)):
+		failures.append("re-deflecting right stick must wake virtual cursor in place at current hover_position")
+	_router.clear_joypad_state()
+	_router.clear_frame_latches()
+
+	# 46. G6: gamepad_swap_confirm_cancel=true swaps A/B cleanly + G2 disconnect full state zeroing.
+	_router.gamepad_swap_confirm_cancel = true
+	var sw_act := _action
+	var sw_can := _cancel
+	_router.handle_event(_joy_btn(JOY_BUTTON_B, true))
+	if _action != sw_act + 1 or (_router.held_mask() & InputRouter.MASK_OK) == 0 or not _router.is_confirm_hold_candidate():
+		failures.append("with swap=true, JOY_BUTTON_B must act as confirm (MASK_OK + action_pressed + confirm-hold)")
+	_router.handle_event(_joy_btn(JOY_BUTTON_B, false))
+	_router.handle_event(_joy_btn(JOY_BUTTON_A, true))
+	if _cancel != sw_can + 1 or (_router.held_mask() & InputRouter.MASK_CANCEL) == 0:
+		failures.append("with swap=true, JOY_BUTTON_A must act as cancel (MASK_CANCEL + cancel_pressed)")
+	_router.handle_event(_joy_btn(JOY_BUTTON_A, false))
+	_router.gamepad_swap_confirm_cancel = false
+
+	# Disconnect event emits joy_connection_notice and zeroes all held keys, directions, and cursor velocity.
+	var notices: Array = []
+	_router.joy_connection_notice.connect(func(conn: bool, dname: String) -> void: notices.append([conn, dname]))
+	_router.handle_joy_connection_changed(3, true, "DualSense Test")
+	_router.handle_event(_joy_btn(JOY_BUTTON_A, true, 3))
+	_router.handle_event(_joy_btn(JOY_BUTTON_DPAD_UP, true, 3))
+	_router.handle_event(_joy_axis(JOY_AXIS_RIGHT_X, 0.9, 3))
+	_router.handle_joy_connection_changed(3, false)
+	if _router.active_joypad_id != -1 or _router.held_mask() != 0 or _router.logical_joy_dir != Vector2i.ZERO \
+			or _router.virtual_cursor_velocity() != Vector2.ZERO or _router.has_joypad_button_held() \
+			or notices.size() != 2 or notices[0] != [true, "DualSense Test"] or notices[1] != [false, "DualSense Test"]:
+		failures.append("disconnecting active joypad must emit notice with cached name and zero all state (id=%d mask=%d notices=%s)" % [_router.active_joypad_id, _router.held_mask(), str(notices)])
+
 	bridge.free()
 	return _report(failures, "INPUT_ROUTER_TEST_OK")
 
 
-static func _joy_btn(button: JoyButton, pressed: bool) -> InputEventJoypadButton:
+static func _joy_btn(button: JoyButton, pressed: bool, device_id: int = 0) -> InputEventJoypadButton:
 	var ev := InputEventJoypadButton.new()
+	ev.device = device_id
 	ev.button_index = button
 	ev.pressed = pressed
 	return ev
 
 
-static func _joy_axis(axis: JoyAxis, value: float) -> InputEventJoypadMotion:
+static func _joy_axis(axis: JoyAxis, value: float, device_id: int = 0) -> InputEventJoypadMotion:
 	var ev := InputEventJoypadMotion.new()
+	ev.device = device_id
 	ev.axis = axis
 	ev.axis_value = value
 	return ev

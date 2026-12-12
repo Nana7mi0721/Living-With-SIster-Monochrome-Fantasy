@@ -15,6 +15,7 @@ const _WolfConst := preload("res://presentation_gd/WolfConst.gd")
 const _PlayOverlays := preload("res://presentation_gd/PlayOverlays.gd")
 const _DisplayAndHotkeyPrefs := preload("res://presentation_gd/DisplayAndHotkeyPrefs.gd")
 const _CrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
+const _GamepadCursorOverlay := preload("res://presentation_gd/GamepadCursorOverlay.gd")
 const _WindowIconsScript := preload("res://presentation/WindowIcons.cs")
 const _ImportStagingQueue := preload("res://presentation/ImportStagingQueue.cs")
 const _IosFilePickerBridge := preload("res://presentation/IosFilePickerBridge.cs")
@@ -175,6 +176,7 @@ var nameplate: Nameplate
 var router: InputRouter
 var audio: AudioManager
 var overlays: PlayOverlays
+var gamepad_cursor: _GamepadCursorOverlay = null
 var flight_recorder: _CrashFlightRecorder = null
 
 # Whole-screen fade for 161/162 (op160 is a no-op): a black ColorRect and frozen TextureRect above the stage,
@@ -220,6 +222,14 @@ const IDLE_THROTTLE_FPS := 15
 var _idle_throttle_sec := 0.0
 var _idle_throttle_active := false
 var _audio_reconcile_timer := 0.0
+const JOY_HEARTBEAT_POLL_SEC := 1.0
+const JOY_TOUCH_RESTORE_GRACE_SEC := 1.5
+var _joy_heartbeat_timer := 0.0
+var _joy_connected_snapshot: Array[int] = []
+var _joy_touch_restore_grace_sec := -1.0
+var _touch_mode_before_joypad := false
+var _gamepad_screen_keep_on := false
+var _mobile_platform_override := -1
 var _retail_master_pct := 100
 var _mod_fallback_toast_shown := false
 var _hotkeys: Dictionary:
@@ -413,6 +423,17 @@ func _start_game(staged: bool = false) -> void:
 	router.joy_cg_hide_toggled.connect(_on_joy_cg_hide_toggled)
 	router.joy_drawer_toggled.connect(_on_joy_drawer_toggled)
 	router.joy_audio_settings_toggled.connect(_on_joy_audio_settings_toggled)
+	router.joy_mute_toggled.connect(_on_joy_mute_toggled)
+	router.joy_connection_notice.connect(_on_joy_connection_notice)
+	router.joy_activity.connect(_on_joy_activity)
+	router.virtual_cursor_updated.connect(_on_virtual_cursor_updated)
+
+	gamepad_cursor = _GamepadCursorOverlay.new()
+	add_child(gamepad_cursor)
+	if not _is_headless():
+		_joy_connected_snapshot.clear()
+		for dev_id in Input.get_connected_joypads():
+			_joy_connected_snapshot.append(int(dev_id))
 
 	choice.chosen.connect(_on_choice_chosen)
 	message.confirm_requested.connect(_on_message_confirm)
@@ -660,6 +681,7 @@ func _exit_tree() -> void:
 	if _window_icons != null and _window_icons.has_method("Release"):
 		_window_icons.call("Release")
 	if not _is_headless():
+		_set_gamepad_screen_keep_on(false)
 		OS.low_processor_usage_mode = false
 		if is_desktop_platform():
 			DisplayServer.cursor_set_shape(DisplayServer.CURSOR_ARROW)
@@ -688,7 +710,9 @@ func _can_use_low_processor_mode(allow_headless: bool = false) -> bool:
 		return false
 	if stage != null and stage.has_active_animations():
 		return false
-	if router != null and (router.is_confirm_hold_candidate() or router.is_touch_pointer_held() or router.has_active_touches()):
+	if router != null and (router.is_confirm_hold_candidate() or router.is_touch_pointer_held() or router.has_active_touches() or router.has_active_joypad_motion_or_repeat()):
+		return false
+	if _joy_touch_restore_grace_sec >= 0.0:
 		return false
 	return true
 
@@ -783,6 +807,10 @@ func _process(delta: float) -> void:
 		if deferring_render and stage != null:
 			stage.set_defer_render(false)
 	if not splash_blocking:
+		if router != null:
+			router.step_joypad_repeat(delta)
+			router.step_virtual_cursor(delta)
+		step_joypad_touch_grace(delta)
 		step_user_auto_read(delta)
 	_sync_title_menu()
 	if _boot_splash != null and frames >= 1 and bool(_boot_splash.call("is_reveal_complete")):
@@ -816,6 +844,11 @@ func _process(delta: float) -> void:
 		if _audio_reconcile_timer >= AUDIO_RECONCILE_POLL_SEC:
 			_audio_reconcile_timer = 0.0
 			audio.reconcile_audio_output()
+	if not _is_headless() and not _idle_throttle_active and router != null:
+		_joy_heartbeat_timer += maxf(0.0, delta)
+		if _joy_heartbeat_timer >= JOY_HEARTBEAT_POLL_SEC:
+			_joy_heartbeat_timer = 0.0
+			poll_joypad_connections(Input.get_connected_joypads())
 
 
 ## One deterministic frame; tests call this directly instead of waiting on the clock.
@@ -1139,7 +1172,11 @@ func _on_cancel() -> void:
 
 
 func _on_wheel(direction: int) -> void:
-	if _is_boot_splash_blocking() or faulted or _modal_window_open():
+	if _is_boot_splash_blocking() or faulted:
+		return
+	if _modal_window_open():
+		if overlays != null and (backlog_open() or (router != null and router.last_input_source == "joypad")):
+			overlays.scroll_active_modal_page(direction)
 		return
 	if choice.is_open:
 		var is_touch := router != null and router.last_input_source == "touch"
@@ -1162,7 +1199,11 @@ func _on_wheel(direction: int) -> void:
 
 
 func _on_move(dx: int, dy: int) -> void:
-	if _is_boot_splash_blocking() or faulted or _modal_window_open():
+	if _is_boot_splash_blocking() or faulted:
+		return
+	if _modal_window_open():
+		if backlog_open() and dy != 0 and overlays != null:
+			overlays.scroll_backlog_lines(dy)
 		return
 	if choice.is_open:
 		var bit := 16 if dy < 0 else 32 if dy > 0 else 0
@@ -1693,14 +1734,18 @@ func _notification(what: int) -> void:
 		mod_vfs = null
 		return
 	if what == NOTIFICATION_WM_CLOSE_REQUEST:
+		_set_gamepad_screen_keep_on(false)
 		_save_display_settings()
 		if flight_recorder != null:
 			flight_recorder.record_clean_exit(assets)
 		return
 	if what == NOTIFICATION_WM_GO_BACK_REQUEST:
+		if router != null and router.should_dedup_system_go_back():
+			return
 		handle_back_request()
 		return
 	if what == NOTIFICATION_APPLICATION_PAUSED:
+		_set_gamepad_screen_keep_on(false)
 		set_ui_hidden_for_cg(false)
 		set_user_auto_read_enabled(false)
 		_app_paused = true
@@ -2014,9 +2059,18 @@ func _input(event: InputEvent) -> void:
 	if event is InputEventKey and not (event as InputEventKey).pressed \
 			and (event as InputEventKey).keycode == _cg_restore_wait_key:
 		_cg_restore_wait_key = KEY_NONE
-	if event is InputEventJoypadButton and not (event as InputEventJoypadButton).pressed \
-			and (event as InputEventJoypadButton).button_index == _cg_restore_wait_joy_button:
-		_cg_restore_wait_joy_button = -1
+	if event is InputEventJoypadButton:
+		var raw_jb := event as InputEventJoypadButton
+		if raw_jb.pressed:
+			if router != null and raw_jb.button_index == router.joy_cancel_button():
+				router.record_joy_cancel_timestamp()
+			_joy_touch_restore_grace_sec = -1.0
+			_set_gamepad_screen_keep_on(true)
+		elif raw_jb.button_index == _cg_restore_wait_joy_button:
+			_cg_restore_wait_joy_button = -1
+	if event is InputEventScreenTouch and (event as InputEventScreenTouch).pressed:
+		_joy_touch_restore_grace_sec = -1.0
+		_touch_mode_before_joypad = false
 	if _ui_hidden_for_cg:
 		if event is InputEventScreenDrag:
 			_mark_input_handled()
@@ -2329,6 +2383,7 @@ func _refresh_windows_window_icons(delay: float) -> void:
 
 func _load_display_settings() -> void:
 	_prefs.load_display_settings(self, assets, audio)
+	_apply_gamepad_prefs()
 
 
 ## F4: minimum -> 2x -> 4x ... -> fullscreen -> minimum.
@@ -2530,15 +2585,21 @@ func _release_modal_guard_if_free() -> void:
 		if Input.is_key_pressed(_cg_restore_wait_key):
 			return
 		_cg_restore_wait_key = KEY_NONE
+	var connected_joypads := Input.get_connected_joypads()
 	if _cg_restore_wait_joy_button >= 0:
-		for dev_id in Input.get_connected_joypads():
+		for dev_id in connected_joypads:
 			if Input.is_joy_button_pressed(dev_id, _cg_restore_wait_joy_button):
 				return
 		_cg_restore_wait_joy_button = -1
 	if router != null and router.has_joypad_button_held():
 		return
-	for dev_id in Input.get_connected_joypads():
-		if Input.is_joy_button_pressed(dev_id, JOY_BUTTON_A) or Input.is_joy_button_pressed(dev_id, JOY_BUTTON_B):
+	var ok_btn: int = router.joy_confirm_button() if router != null else JOY_BUTTON_A
+	var cancel_btn: int = router.joy_cancel_button() if router != null else JOY_BUTTON_B
+	var active_dev: int = router.active_joypad_id if router != null else -1
+	for dev_id in connected_joypads:
+		if active_dev >= 0 and dev_id != active_dev:
+			continue
+		if Input.is_joy_button_pressed(dev_id, ok_btn) or Input.is_joy_button_pressed(dev_id, cancel_btn):
 			return
 	for key in [KEY_ESCAPE, KEY_X, KEY_BACKSPACE, KEY_Z, KEY_ENTER, KEY_KP_ENTER, KEY_SPACE]:
 		if Input.is_key_pressed(key):
@@ -2993,6 +3054,9 @@ func _sync_mobile_and_overlay_state(delta: float) -> void:
 		router.touch_scroll_enabled = (choice != null and choice.is_open) or save_ui
 		router.sidebar_open_hint = overlays != null and overlays.drawer_open()
 		router.modal_open_hint = _modal_window_open()
+		router.joy_map_move_hint = map_view != null and map_view.visible \
+			and not _modal_window_open() and not save_ui and not _system_ui_visible() \
+			and (choice == null or not choice.is_open) and (message == null or not message.is_open())
 	if overlays != null:
 		overlays.update_save_page_bar(save_ui and not _modal_window_open(), phase == "title")
 		var drawer_tab_ctx := _compute_drawer_tab_context(save_ui)
@@ -3003,7 +3067,9 @@ func _sync_mobile_and_overlay_state(delta: float) -> void:
 			scaling_mode_name(),
 			drawer_tab_ctx,
 			user_auto_read_enabled,
-			auto_read_speed_label()
+			auto_read_speed_label(),
+			_prefs.gamepad_swap_confirm_cancel,
+			_prefs.gamepad_sensitivity_label()
 		)
 		overlays.sync_bg_resume_banner_visibility(phase == "title" and not save_ui and not faulted)
 	_prefs.poll_safe_area_and_title_fps(delta, self, overlays)
@@ -3097,6 +3163,7 @@ func set_ui_hidden_for_cg(hidden: bool) -> bool:
 		if overlays != null:
 			overlays.set_cg_ui_hidden(true)
 		if router != null:
+			router.hide_virtual_cursor()
 			router.clear_pointer_latches()
 			router.clear_frame_latches()
 		return true
@@ -3154,6 +3221,160 @@ func _on_joy_audio_settings_toggled() -> void:
 		close_audio_settings()
 	elif not _modal_window_open():
 		open_audio_settings()
+
+
+func _on_joy_mute_toggled() -> void:
+	if _is_boot_splash_blocking() or faulted:
+		return
+	_prefs.audio_muted = not _prefs.audio_muted
+	_prefs.apply_audio_settings(audio)
+	_save_display_settings()
+	if overlays != null and overlays.audio_settings_open():
+		var mix := audio.user_mix() if audio != null else {
+			"bgm": _prefs.audio_bgm_level,
+			"bgs": _prefs.audio_bgs_level,
+			"se": _prefs.audio_se_level,
+			"muted": _prefs.audio_muted,
+		}
+		overlays.update_audio_settings_display(_retail_master_pct, mix)
+	_show_toast("音频：已静音" if _prefs.audio_muted else "音频：取消静音")
+	status("audio_muted=%s" % str(_prefs.audio_muted))
+
+
+func _is_mobile_platform() -> bool:
+	if _mobile_platform_override >= 0:
+		return _mobile_platform_override == 1
+	return OS.has_feature("mobile") or OS.has_feature("android") or OS.has_feature("ios")
+
+
+func _set_gamepad_screen_keep_on(active: bool) -> void:
+	if not _is_mobile_platform():
+		return
+	if _gamepad_screen_keep_on == active:
+		return
+	_gamepad_screen_keep_on = active
+	if not _is_headless():
+		DisplayServer.screen_set_keep_on(active)
+
+
+func _on_joy_activity(_device: int) -> void:
+	_joy_touch_restore_grace_sec = -1.0
+	_set_gamepad_screen_keep_on(true)
+
+
+func _on_virtual_cursor_updated(pos: Vector2, visible_flag: bool, alpha: float, pressed: bool) -> void:
+	if gamepad_cursor != null:
+		gamepad_cursor.update_cursor(pos, visible_flag and not _ui_hidden_for_cg, alpha, pressed)
+
+
+func _on_joy_connection_notice(connected: bool, device_name: String) -> void:
+	if overlays != null:
+		overlays.show_joypad_toast(connected, device_name)
+	if connected:
+		_joy_touch_restore_grace_sec = -1.0
+	else:
+		var remaining := router.joy_connected_count() if router != null else Input.get_connected_joypads().size()
+		if remaining <= 0:
+			_set_gamepad_screen_keep_on(false)
+			if _touch_mode_before_joypad or _is_mobile_platform():
+				_joy_touch_restore_grace_sec = JOY_TOUCH_RESTORE_GRACE_SEC
+
+
+func poll_joypad_connections(current_ids: Array) -> void:
+	if router == null:
+		return
+	var current_set: Dictionary = {}
+	for raw_id in current_ids:
+		current_set[int(raw_id)] = true
+	for prev_id in _joy_connected_snapshot:
+		if not current_set.has(prev_id):
+			router.handle_joy_connection_changed(prev_id, false)
+	for cur_id in current_set.keys():
+		if not _joy_connected_snapshot.has(cur_id):
+			router.handle_joy_connection_changed(int(cur_id), true)
+	_joy_connected_snapshot.clear()
+	for cur_id in current_set.keys():
+		_joy_connected_snapshot.append(int(cur_id))
+
+
+func step_joypad_touch_grace(delta: float) -> void:
+	if _joy_touch_restore_grace_sec < 0.0 or delta <= 0.0:
+		return
+	_joy_touch_restore_grace_sec -= delta
+	if _joy_touch_restore_grace_sec > 0.0:
+		return
+	_joy_touch_restore_grace_sec = -1.0
+	if router == null or router.touch_mode:
+		return
+	var connected_now := router.joy_connected_count()
+	if connected_now <= 0 and (_is_headless() or Input.get_connected_joypads().is_empty()):
+		router.set_touch_mode_from_host(true)
+
+
+func _sync_ui_input_map_gamepad_swap(swapped: bool) -> void:
+	var accept_btn := JOY_BUTTON_B if swapped else JOY_BUTTON_A
+	var cancel_btn := JOY_BUTTON_A if swapped else JOY_BUTTON_B
+	if InputMap.has_action("ui_accept"):
+		for ev in InputMap.action_get_events("ui_accept"):
+			if ev is InputEventJoypadButton and (ev as InputEventJoypadButton).button_index in [JOY_BUTTON_A, JOY_BUTTON_B]:
+				InputMap.action_erase_event("ui_accept", ev)
+		var acc := InputEventJoypadButton.new()
+		acc.button_index = accept_btn
+		acc.device = -1
+		InputMap.action_add_event("ui_accept", acc)
+	if InputMap.has_action("ui_cancel"):
+		for ev in InputMap.action_get_events("ui_cancel"):
+			if ev is InputEventJoypadButton and (ev as InputEventJoypadButton).button_index in [JOY_BUTTON_A, JOY_BUTTON_B]:
+				InputMap.action_erase_event("ui_cancel", ev)
+		var can := InputEventJoypadButton.new()
+		can.button_index = cancel_btn
+		can.device = -1
+		InputMap.action_add_event("ui_cancel", can)
+
+
+func _apply_gamepad_prefs() -> void:
+	if router != null:
+		router.gamepad_swap_confirm_cancel = _prefs.gamepad_swap_confirm_cancel
+		router.virtual_cursor_sensitivity = _prefs.gamepad_cursor_sensitivity
+	if overlays != null:
+		overlays.set_gamepad_swap_confirm_cancel(_prefs.gamepad_swap_confirm_cancel)
+	_sync_ui_input_map_gamepad_swap(_prefs.gamepad_swap_confirm_cancel)
+
+
+func set_gamepad_swap_confirm_cancel(swapped: bool, show_feedback: bool = false) -> bool:
+	_prefs.gamepad_swap_confirm_cancel = swapped
+	if router != null:
+		router.clear_joypad_state()
+	_apply_gamepad_prefs()
+	_save_display_settings()
+	if show_feedback:
+		_show_toast("手柄确认键：%s" % _prefs.gamepad_swap_label())
+	status("gamepad_swap=%s" % str(swapped))
+	return swapped
+
+
+func toggle_gamepad_swap_confirm_cancel(show_feedback: bool = true) -> bool:
+	return set_gamepad_swap_confirm_cancel(not _prefs.gamepad_swap_confirm_cancel, show_feedback)
+
+
+func set_gamepad_cursor_sensitivity(sens: float, show_feedback: bool = false) -> float:
+	_prefs.gamepad_cursor_sensitivity = clampf(sens, 0.5, 2.0)
+	_apply_gamepad_prefs()
+	_save_display_settings()
+	if show_feedback:
+		_show_toast("手柄光标速度：%s" % _prefs.gamepad_sensitivity_label())
+	status("gamepad_cursor_sensitivity=%s" % _prefs.gamepad_sensitivity_label())
+	return _prefs.gamepad_cursor_sensitivity
+
+
+func cycle_gamepad_cursor_sensitivity(show_feedback: bool = true) -> float:
+	var levels := _DisplayAndHotkeyPrefs.GAMEPAD_SENS_LEVELS
+	var next_idx := 0
+	for i in range(levels.size()):
+		if levels[i] > _prefs.gamepad_cursor_sensitivity + 0.01:
+			next_idx = i
+			break
+	return set_gamepad_cursor_sensitivity(levels[next_idx], show_feedback)
 
 
 # ---- Player Auto-Read (isolated from test auto_advance) ------------------
@@ -3272,6 +3493,11 @@ func _on_touch_sidebar_swipe(open: bool) -> void:
 
 
 func _on_touch_mode_changed(active: bool) -> void:
+	if not active and router != null and router.last_input_source == "joypad":
+		_touch_mode_before_joypad = true
+	elif active:
+		_touch_mode_before_joypad = false
+		_joy_touch_restore_grace_sec = -1.0
 	if overlays != null:
 		overlays.set_touch_ui_enabled(active)
 	if choice != null:
@@ -3306,6 +3532,10 @@ func _on_drawer_action(action: String) -> void:
 			cycle_performance_tier()
 		"scale_mode":
 			cycle_scaling_mode()
+		"gamepad_swap":
+			toggle_gamepad_swap_confirm_cancel(true)
+		"gamepad_cursor_sens":
+			cycle_gamepad_cursor_sensitivity(true)
 		"return_title":
 			request_return_to_title()
 		"export_diagnostics":
@@ -3881,6 +4111,8 @@ func _on_quit_confirmed() -> void:
 func handle_back_request() -> String:
 	if _is_boot_splash_blocking():
 		return "boot_splash_ignored"
+	if router != null and router.should_dedup_system_go_back():
+		return "joy_cancel_dedup"
 	if phase == "failed" or (faulted and overlays != null and overlays.fault_modal_visible()):
 		if not is_ios_platform() and not _is_headless():
 			get_tree().quit()

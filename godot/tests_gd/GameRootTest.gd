@@ -3936,6 +3936,179 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	root._input(jb_a)
 	root._modal_release_guard = false
 
+	# 25. Gamepad Deep Upgrade (G1–G6): Android Go-Back 100ms dedup, modal DEVICE_ID_EMULATION cursor zero-loop,
+	#     [gamepad] prefs persistence, L3 mute, mobile 1.5s disconnect touch grace, and 2.2s non-intrusive Toast.
+	# 25a. Physical joypad cancel + NOTIFICATION_WM_GO_BACK_REQUEST within 100ms deduplicates cleanly.
+	root.phase = "bedroom"
+	root._modal_release_guard = false
+	root.set_ui_hidden_for_cg(false)
+	root.set_gamepad_swap_confirm_cancel(false, false)
+	root.open_backlog()
+	root.router.modal_open_hint = root._modal_window_open()
+	root.router.clock_msec_override = 5000
+	var dedup_b := InputEventJoypadButton.new()
+	dedup_b.device = 0
+	dedup_b.button_index = JOY_BUTTON_B
+	dedup_b.pressed = true
+	root._input(dedup_b)
+	root.router.handle_event(dedup_b)
+	if root.backlog_open():
+		failures.append("JOY_BUTTON_B must close open Backlog modal before Go-Back dedup check")
+	root.router.modal_open_hint = root._modal_window_open()
+	root.router.clock_msec_override = 5050  # 50ms < 100ms window
+	root._notification(Node.NOTIFICATION_WM_GO_BACK_REQUEST)
+	if root.title_confirm_open() or root.handle_back_request() != "joy_cancel_dedup":
+		failures.append("NOTIFICATION_WM_GO_BACK_REQUEST within 100ms of joypad cancel must be deduplicated without double-back")
+	root.router.clock_msec_override = 5110  # 110ms >= 100ms window
+	root._notification(Node.NOTIFICATION_WM_GO_BACK_REQUEST)
+	if not root.title_confirm_open():
+		failures.append("NOTIFICATION_WM_GO_BACK_REQUEST after >=100ms must resume normal back routing")
+	root.cancel_return_to_title()
+	root._modal_release_guard = false
+	# Verify swap=true uses JOY_BUTTON_A for 100ms Go-Back dedup too.
+	root.set_gamepad_swap_confirm_cancel(true, false)
+	root.router.clock_msec_override = 6000
+	var dedup_a := InputEventJoypadButton.new()
+	dedup_a.device = 0
+	dedup_a.button_index = JOY_BUTTON_A
+	dedup_a.pressed = true
+	root._input(dedup_a)
+	root.router.clock_msec_override = 6040
+	if root.handle_back_request() != "joy_cancel_dedup":
+		failures.append("with gamepad_swap_confirm_cancel=true, JOY_BUTTON_A must arm the 100ms Go-Back dedup window")
+	root.set_gamepad_swap_confirm_cancel(false, false)
+	root.router.clock_msec_override = -1
+	root.router._last_joy_cancel_ms = -1
+
+	# 25b. Modal right-stick virtual cursor dispatches DEVICE_ID_EMULATION without real-mouse self-excitation loop.
+	root.overlays.open_drawer()
+	root.router.modal_open_hint = root._modal_window_open()
+	root.router.clear_joypad_state()
+	root.router.hover_position = Vector2(120.0, 48.0)  # Inside drawer panel header (non-closing area)
+	root.router.mouse_seen = true
+	root.router.virtual_cursor_emulated_dispatches = 0
+	var emu_events: Array = []
+	var emu_cb := func(ev: InputEvent) -> void: emu_events.append(ev)
+	root.router.virtual_cursor_emulated_event.connect(emu_cb)
+	var rs_modal := InputEventJoypadMotion.new()
+	rs_modal.device = 0
+	rs_modal.axis = JOY_AXIS_RIGHT_X
+	rs_modal.axis_value = 0.85
+	root.router.handle_event(rs_modal)
+	root.router.step_virtual_cursor(0.10)
+	if not root.router.virtual_cursor_visible or root.router.last_input_source != "joypad":
+		failures.append("modal right-stick must wake virtual cursor under joypad source")
+	if root.gamepad_cursor == null or not root.gamepad_cursor.cursor_visible() \
+			or root.gamepad_cursor.reticle_control().mouse_filter != Control.MOUSE_FILTER_IGNORE \
+			or root.gamepad_cursor.reticle_control().focus_mode != Control.FOCUS_NONE:
+		failures.append("GamepadCursorOverlay must track virtual cursor visibly with MOUSE_FILTER_IGNORE and FOCUS_NONE")
+	# Feed emulated motion back into router.handle_event to prove zero self-excitation / takeover loop.
+	var loopback_mm := InputEventMouseMotion.new()
+	loopback_mm.device = InputEvent.DEVICE_ID_EMULATION
+	loopback_mm.position = Vector2(100, 100)
+	loopback_mm.relative = Vector2(50, 0)
+	if root.router.handle_event(loopback_mm) or not root.router.virtual_cursor_visible or root.router.last_input_source != "joypad":
+		failures.append("DEVICE_ID_EMULATION mouse event must never hide virtual cursor or flip last_input_source to mouse")
+	var rt_modal_down := InputEventJoypadMotion.new()
+	rt_modal_down.device = 0
+	rt_modal_down.axis = JOY_AXIS_TRIGGER_RIGHT
+	rt_modal_down.axis_value = 0.90
+	root.router.handle_event(rt_modal_down)
+	var rt_modal_up := InputEventJoypadMotion.new()
+	rt_modal_up.device = 0
+	rt_modal_up.axis = JOY_AXIS_TRIGGER_RIGHT
+	rt_modal_up.axis_value = 0.0
+	root.router.handle_event(rt_modal_up)
+	root.router.virtual_cursor_emulated_event.disconnect(emu_cb)
+	if root.router.virtual_cursor_emulated_dispatches < 3 or emu_events.size() < 3:
+		failures.append("modal right-stick + RT must dispatch DEVICE_ID_EMULATION events (got %d)" % root.router.virtual_cursor_emulated_dispatches)
+	else:
+		for ev in emu_events:
+			if ev.device != InputEvent.DEVICE_ID_EMULATION:
+				failures.append("every modal virtual cursor synthetic event must carry DEVICE_ID_EMULATION")
+	root.overlays.close_drawer()
+	root.router.modal_open_hint = false
+	root.router.clear_joypad_state()
+	root._modal_release_guard = false
+
+	# 25c. [gamepad] prefs persistence round-trip + L3 mute toggle + mobile 1.5s touch grace + 2.2s Toast debounce.
+	root.set_gamepad_swap_confirm_cancel(true, false)
+	root.set_gamepad_cursor_sensitivity(1.5, false)
+	var gp_cfg_path := test_abs.path_join("display_gamepad_test.cfg")
+	root._prefs.save_display_settings(root.assets, gp_cfg_path, true)
+	var gp_prefs := DisplayAndHotkeyPrefs.new()
+	gp_prefs.load_display_settings(root, root.assets, null, gp_cfg_path, true)
+	if not gp_prefs.gamepad_swap_confirm_cancel or not is_equal_approx(gp_prefs.gamepad_cursor_sensitivity, 1.5):
+		failures.append("DisplayAndHotkeyPrefs must persist and restore [gamepad] swap_confirm_cancel and cursor_sensitivity (swap=%s sens=%s)" % [str(gp_prefs.gamepad_swap_confirm_cancel), str(gp_prefs.gamepad_cursor_sensitivity)])
+	root.set_gamepad_swap_confirm_cancel(false, false)
+	root.set_gamepad_cursor_sensitivity(1.0, false)
+
+	# L3 mute toggle propagates directly to DisplayAndHotkeyPrefs & AudioManager.
+	var muted_before := bool(root.audio.user_mix().get("muted", false))
+	var l3_ev := InputEventJoypadButton.new()
+	l3_ev.device = 0
+	l3_ev.button_index = JOY_BUTTON_LEFT_STICK
+	l3_ev.pressed = true
+	root.router.handle_event(l3_ev)
+	if bool(root.audio.user_mix().get("muted", muted_before)) == muted_before or root._prefs.audio_muted == muted_before:
+		failures.append("JOY_BUTTON_LEFT_STICK (L3) must toggle AudioManager and prefs audio_muted")
+	root.router.handle_event(l3_ev)
+
+	# Mobile 1.5s disconnect grace prevents HUD flicker on brief drop, restores after 1.5s once connected count hits 0.
+	root.router.handle_joy_connection_changed(0, false)  # Clear synthetic device 0 from earlier sub-tests.
+	root._mobile_platform_override = 1
+	root.router.set_touch_mode_from_host(true)
+	root.router.handle_joy_connection_changed(4, true, "Xbox Wireless")
+	var pad_tap := InputEventJoypadButton.new()
+	pad_tap.device = 4
+	pad_tap.button_index = JOY_BUTTON_DPAD_UP
+	pad_tap.pressed = true
+	root.router.handle_event(pad_tap)
+	if root.router.touch_mode or not root._gamepad_screen_keep_on:
+		failures.append("mobile joypad input must hide touch HUD and enable screen keep-on")
+	root.router.handle_joy_connection_changed(4, false)
+	if root.router.touch_mode or root._gamepad_screen_keep_on:
+		failures.append("immediate disconnect must start 1.5s touch grace (not flash HUD immediately) and drop keep-on")
+	root.step_joypad_touch_grace(1.0)
+	if root.router.touch_mode:
+		failures.append("touch HUD must still remain hidden at 1.0s (<1.5s grace)")
+	root.step_joypad_touch_grace(0.6)
+	if not root.router.touch_mode:
+		failures.append("touch HUD must restore cleanly after 1.5s disconnect grace expires")
+	# Brief reconnect within 1.5s grace cancels touch HUD restore cleanly.
+	root.router.handle_joy_connection_changed(4, true, "Xbox Wireless")
+	root.router.handle_event(pad_tap)
+	root.router.handle_joy_connection_changed(4, false)
+	root.step_joypad_touch_grace(0.8)
+	root.router.handle_joy_connection_changed(4, true, "Xbox Wireless")
+	root.step_joypad_touch_grace(1.0)
+	if root.router.touch_mode:
+		failures.append("reconnecting joypad during 1.5s grace must cancel touch HUD restore")
+	root.router.handle_joy_connection_changed(4, false)
+	root._joy_touch_restore_grace_sec = -1.0
+	# Non-intrusive joypad Toast (2.2s duration, 1.5s same-device jitter merge, IGNORE/NONE).
+	root.overlays._joy_toast_show_count = 0
+	root.overlays._joy_toast_last_device = ""
+	root.overlays._joy_toast_last_ms = -1
+	root.overlays.show_joypad_toast(true, "Switch Pro", 10000)
+	var jt_node: Control = root.overlays.joypad_toast_node()
+	if not root.overlays.joypad_toast_visible() or jt_node == null \
+			or jt_node.mouse_filter != Control.MOUSE_FILTER_IGNORE \
+			or jt_node.focus_mode != Control.FOCUS_NONE:
+		failures.append("joypad Toast must be visible and non-intrusive (MOUSE_FILTER_IGNORE, FOCUS_NONE)")
+	root.overlays.show_joypad_toast(false, "Switch Pro", 10800)  # within 1.5s -> merge overwrite
+	if root.overlays.joypad_toast_show_count() != 1 or not root.overlays.joypad_toast_text().contains("已断开"):
+		failures.append("same-device jitter within 1.5s must merge/overwrite in place without stacking")
+	root.overlays.tick_toast(12900)  # 2.1s after 10800 -> still visible
+	if not root.overlays.joypad_toast_visible():
+		failures.append("joypad Toast must stay visible until 2.2s expires")
+	root.overlays.tick_toast(13050)  # 2.25s after 10800 -> hidden
+	if root.overlays.joypad_toast_visible():
+		failures.append("joypad Toast must auto-hide after 2.2s")
+	root._mobile_platform_override = -1
+	root.router.set_touch_mode_from_host(false)
+	root.router.clear_joypad_state()
+
 	_remove_test_tree(test_abs)
 	remove_child(root)
 	root.queue_free()

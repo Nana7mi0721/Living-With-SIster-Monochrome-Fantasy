@@ -20,7 +20,8 @@ func _input(event: InputEvent) -> void:
 		elif event is InputEventJoypadButton:
 			var modal_jb := event as InputEventJoypadButton
 			if modal_jb.pressed:
-				if modal_jb.button_index == JOY_BUTTON_B:
+				var cancel_btn := JOY_BUTTON_A if _gamepad_swap_confirm_cancel else JOY_BUTTON_B
+				if modal_jb.button_index == cancel_btn:
 					if close_topmost_modal() and is_inside_tree() and get_viewport() != null:
 						get_viewport().set_input_as_handled()
 					return
@@ -28,28 +29,6 @@ func _input(event: InputEvent) -> void:
 					if is_inside_tree() and get_viewport() != null:
 						get_viewport().set_input_as_handled()
 					return
-				if _backlog_open:
-					match modal_jb.button_index:
-						JOY_BUTTON_DPAD_UP:
-							scroll_backlog_lines(-1)
-							if is_inside_tree() and get_viewport() != null:
-								get_viewport().set_input_as_handled()
-							return
-						JOY_BUTTON_DPAD_DOWN:
-							scroll_backlog_lines(1)
-							if is_inside_tree() and get_viewport() != null:
-								get_viewport().set_input_as_handled()
-							return
-						JOY_BUTTON_LEFT_SHOULDER:
-							scroll_backlog_page(-1)
-							if is_inside_tree() and get_viewport() != null:
-								get_viewport().set_input_as_handled()
-							return
-						JOY_BUTTON_RIGHT_SHOULDER:
-							scroll_backlog_page(1)
-							if is_inside_tree() and get_viewport() != null:
-								get_viewport().set_input_as_handled()
-							return
 	if not _backlog_open or not (event is InputEventKey):
 		return
 	var key := event as InputEventKey

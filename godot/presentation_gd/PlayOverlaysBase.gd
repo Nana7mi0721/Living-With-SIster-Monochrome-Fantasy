@@ -50,11 +50,20 @@ const IMPORT_SLOT_PAGE_COUNT := 4
 const TOUCH_SCROLL_DRAG_THRESHOLD_PX := 12.0
 const URI_COPY_CHUNK_BYTES := 1024 * 1024
 const MOBILE_HINTS_PATH := "user://mobile_hints.cfg"
+const JOY_TOAST_DURATION_MS := 2200
+const JOY_TOAST_DEBOUNCE_MS := 1500
 
 var _toast_label: Label
 var _toast_action_btn: Button
 var _toast_action_cb: Callable = Callable()
 var _toast_until := 0
+var _joy_toast_root: PanelContainer
+var _joy_toast_label: Label
+var _joy_toast_until_ms := 0
+var _joy_toast_last_device := ""
+var _joy_toast_last_ms := -1
+var _joy_toast_show_count := 0
+var _gamepad_swap_confirm_cancel := false
 var _safe_insets := {"left": 0.0, "top": 0.0, "right": 0.0, "bottom": 0.0}
 
 var _backlog: Array[String] = []
@@ -215,6 +224,8 @@ var _drawer_auto_read_btn: Button
 var _drawer_auto_speed_btn: Button
 var _drawer_perf_btn: Button
 var _drawer_scale_btn: Button
+var _drawer_gamepad_swap_btn: Button
+var _drawer_gamepad_sens_btn: Button
 var _drawer_title_btn: Button
 var _drawer_quicksave_btn: Button
 var _drawer_quickload_btn: Button
@@ -305,6 +316,7 @@ func _build_toast() -> void:
 	_toast_label.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.9))
 	_toast_label.add_theme_constant_override("outline_size", 4)
 	_toast_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_toast_label.focus_mode = Control.FOCUS_NONE
 	_toast_label.z_index = 95
 	_toast_label.visible = false
 	add_child(_toast_label)
@@ -356,18 +368,107 @@ func show_toast_with_action(text: String, action_label: String, callback: Callab
 			_toast_action_btn.visible = false
 
 
-func tick_toast() -> void:
-	if _toast_label == null or not _toast_label.visible:
+func _build_joy_toast() -> void:
+	if _joy_toast_root != null:
 		return
-	if Time.get_ticks_msec() >= _toast_until:
+	_joy_toast_root = PanelContainer.new()
+	_joy_toast_root.name = "JoypadToast"
+	_joy_toast_root.z_index = 97
+	_joy_toast_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_joy_toast_root.focus_mode = Control.FOCUS_NONE
+	_joy_toast_root.visible = false
+	var pill := StyleBoxFlat.new()
+	pill.bg_color = Color(0.08, 0.10, 0.14, 0.88)
+	pill.border_color = Color(0.62, 0.78, 0.96, 0.85)
+	pill.set_border_width_all(1)
+	pill.set_corner_radius_all(10)
+	pill.content_margin_left = 14.0
+	pill.content_margin_right = 14.0
+	pill.content_margin_top = 5.0
+	pill.content_margin_bottom = 5.0
+	_joy_toast_root.add_theme_stylebox_override("panel", pill)
+	add_child(_joy_toast_root)
+
+	_joy_toast_label = Label.new()
+	_joy_toast_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_joy_toast_label.focus_mode = Control.FOCUS_NONE
+	_joy_toast_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_joy_toast_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_joy_toast_label.add_theme_font_override("font", UiSkin.system_ui_font())
+	_joy_toast_label.add_theme_font_size_override("font_size", 14)
+	_joy_toast_label.add_theme_color_override("font_color", Color(0.94, 0.96, 1.0, 0.98))
+	_joy_toast_root.add_child(_joy_toast_label)
+	_layout_joy_toast()
+
+
+func _layout_joy_toast() -> void:
+	if _joy_toast_root == null:
+		return
+	var left_inset := float(_safe_insets.get("left", 0.0))
+	var right_inset := float(_safe_insets.get("right", 0.0))
+	var top_inset := float(_safe_insets.get("top", 0.0))
+	var avail_w := 1024.0 - left_inset - right_inset
+	var pill_w := clampf(_joy_toast_root.get_combined_minimum_size().x, 180.0, minf(480.0, avail_w - 32.0))
+	var pill_h := maxf(30.0, _joy_toast_root.get_combined_minimum_size().y)
+	var x := left_inset + (avail_w - pill_w) * 0.5
+	_joy_toast_root.position = Vector2(x, 14.0 + top_inset)
+	_joy_toast_root.size = Vector2(pill_w, pill_h)
+
+
+func show_joypad_toast(connected: bool, device_name: String, now_ms: int = -1) -> void:
+	_build_joy_toast()
+	var clean_name := device_name.strip_edges()
+	if clean_name.is_empty():
+		clean_name = "手柄"
+	elif clean_name.length() > 28:
+		clean_name = clean_name.left(27) + "…"
+	var now := now_ms if now_ms >= 0 else Time.get_ticks_msec()
+	var is_same_device_jitter := clean_name == _joy_toast_last_device \
+		and _joy_toast_last_ms >= 0 \
+		and (now - _joy_toast_last_ms) >= 0 \
+		and (now - _joy_toast_last_ms) < JOY_TOAST_DEBOUNCE_MS
+	if not is_same_device_jitter:
+		_joy_toast_show_count += 1
+	_joy_toast_last_device = clean_name
+	_joy_toast_last_ms = now
+	_joy_toast_until_ms = now + JOY_TOAST_DURATION_MS
+	if _joy_toast_label != null:
+		_joy_toast_label.text = ("手柄已连接：%s" if connected else "手柄已断开：%s") % clean_name
+	if _joy_toast_root != null:
+		_joy_toast_root.visible = not _cg_ui_hidden
+		_joy_toast_root.reset_size()
+		_layout_joy_toast()
+
+
+func joypad_toast_visible() -> bool:
+	return _joy_toast_root != null and _joy_toast_root.visible
+
+
+func joypad_toast_text() -> String:
+	return _joy_toast_label.text if _joy_toast_label != null else ""
+
+
+func joypad_toast_node() -> Control:
+	return _joy_toast_root
+
+
+func joypad_toast_show_count() -> int:
+	return _joy_toast_show_count
+
+
+func tick_toast(now_ms: int = -1) -> void:
+	var now := now_ms if now_ms >= 0 else Time.get_ticks_msec()
+	if _toast_label != null and _toast_label.visible and now >= _toast_until:
 		_toast_label.visible = false
 		_toast_action_cb = Callable()
 		if _toast_action_btn != null:
 			_toast_action_btn.visible = false
+	if _joy_toast_root != null and _joy_toast_root.visible and now >= _joy_toast_until_ms:
+		_joy_toast_root.visible = false
 
 
 func is_toast_active() -> bool:
-	return _toast_label != null and _toast_label.visible
+	return (_toast_label != null and _toast_label.visible) or (_joy_toast_root != null and _joy_toast_root.visible)
 
 
 func toast_action_button_visible() -> bool:
@@ -488,10 +589,16 @@ func set_cg_ui_hidden(hidden: bool) -> void:
 			_toast_label.visible = false
 		if _toast_action_btn != null:
 			_toast_action_btn.visible = false
-	elif _toast_label != null and Time.get_ticks_msec() < _toast_until and not _toast_label.text.is_empty():
-		_toast_label.visible = true
-		if _toast_action_btn != null and _toast_action_cb.is_valid():
-			_toast_action_btn.visible = true
+		if _joy_toast_root != null:
+			_joy_toast_root.visible = false
+	else:
+		var now := Time.get_ticks_msec()
+		if _toast_label != null and now < _toast_until and not _toast_label.text.is_empty():
+			_toast_label.visible = true
+			if _toast_action_btn != null and _toast_action_cb.is_valid():
+				_toast_action_btn.visible = true
+		if _joy_toast_root != null and now < _joy_toast_until_ms and _joy_toast_label != null and not _joy_toast_label.text.is_empty():
+			_joy_toast_root.visible = true
 
 
 func bg_resume_banner_visible() -> bool:
@@ -612,6 +719,27 @@ func scroll_backlog_lines(direction: int) -> void:
 	var max_val := int(vbar.max_value) if vbar != null else 2147483647
 	_backlog_scroll.scroll_vertical = clampi(
 		_backlog_scroll.scroll_vertical + direction * BACKLOG_LINE_STEP, 0, max_val)
+
+
+func scroll_active_modal_page(direction: int) -> bool:
+	if direction == 0:
+		return false
+	if _backlog_open:
+		scroll_backlog_page(direction)
+		return true
+	var containers := _modal_scroll_containers()
+	if containers.is_empty():
+		return false
+	var target: ScrollContainer = containers[0]
+	var page := maxi(100, int(target.size.y * 0.75))
+	var vbar := target.get_v_scroll_bar()
+	var max_val := maxi(0, int(ceil(vbar.max_value - vbar.page))) if vbar != null else 2147483647
+	target.scroll_vertical = clampi(target.scroll_vertical + direction * page, 0, max_val)
+	return true
+
+
+func set_gamepad_swap_confirm_cancel(swapped: bool) -> void:
+	_gamepad_swap_confirm_cancel = swapped
 
 
 func _reset_touch_scroll() -> void:
@@ -860,6 +988,7 @@ func apply_safe_area(insets: Dictionary) -> void:
 			_toast_action_btn.position.y = _toast_label.position.y + 42.0
 	_layout_backlog_overlay()
 	_layout_hud_overlays()
+	_layout_joy_toast()
 	_layout_save_page_bar()
 	_layout_bg_resume_banner()
 	_layout_drawer()
@@ -1633,6 +1762,18 @@ func _build_drawer() -> void:
 	_drawer_scale_btn.pressed.connect(func() -> void: _emit_drawer_action("scale_mode"))
 	col.add_child(_drawer_scale_btn)
 
+	_drawer_gamepad_swap_btn = Button.new()
+	_drawer_gamepad_swap_btn.text = "手柄确认键: A 确认 (美式)"
+	_drawer_gamepad_swap_btn.add_theme_font_override("font", UiSkin.system_ui_font())
+	_drawer_gamepad_swap_btn.pressed.connect(func() -> void: _emit_drawer_action("gamepad_swap"))
+	col.add_child(_drawer_gamepad_swap_btn)
+
+	_drawer_gamepad_sens_btn = Button.new()
+	_drawer_gamepad_sens_btn.text = "手柄光标速度: 1.0x"
+	_drawer_gamepad_sens_btn.add_theme_font_override("font", UiSkin.system_ui_font())
+	_drawer_gamepad_sens_btn.pressed.connect(func() -> void: _emit_drawer_action("gamepad_cursor_sens"))
+	col.add_child(_drawer_gamepad_sens_btn)
+
 	_drawer_title_btn = Button.new()
 	_drawer_title_btn.text = "返回标题"
 	_drawer_title_btn.pressed.connect(func() -> void: _emit_drawer_action("return_title"))
@@ -1667,7 +1808,8 @@ func _layout_drawer() -> void:
 
 
 func _emit_drawer_action(action: String) -> void:
-	if action != "perf_tier" and action != "scale_mode" and action != "auto_read_speed":
+	if action != "perf_tier" and action != "scale_mode" and action != "auto_read_speed" \
+			and action != "gamepad_swap" and action != "gamepad_cursor_sens":
 		close_drawer()
 	drawer_action_requested.emit(action)
 
@@ -1774,7 +1916,7 @@ func hide_gesture_guide_card() -> void:
 	set_gesture_guide_dismissed(true, true)
 
 
-func update_drawer_state(in_title: bool, can_quick: bool, perf_label: String, scale_label: String, tab_context: Variant = "hidden", auto_read_enabled: bool = false, auto_speed_label: String = "中") -> void:
+func update_drawer_state(in_title: bool, can_quick: bool, perf_label: String, scale_label: String, tab_context: Variant = "hidden", auto_read_enabled: bool = false, auto_speed_label: String = "中", gamepad_swap: bool = false, gamepad_sens_label: String = "1.0x") -> void:
 	if typeof(tab_context) == TYPE_BOOL:
 		_drawer_tab_context = ("title" if in_title else "save") if bool(tab_context) else "hidden"
 	else:
@@ -1782,10 +1924,10 @@ func update_drawer_state(in_title: bool, can_quick: bool, perf_label: String, sc
 		_drawer_tab_context = ctx if ctx in ["title", "save"] else "hidden"
 	if _drawer_root == null:
 		return
-	var sig := "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s" % [
+	var sig := "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s" % [
 		str(in_title), str(can_quick), perf_label, scale_label,
 		_drawer_tab_context, str(_touch_ui_enabled), str(_drawer_open), str(is_modal_open()),
-		str(auto_read_enabled), auto_speed_label,
+		str(auto_read_enabled), auto_speed_label, str(gamepad_swap), gamepad_sens_label,
 	]
 	if sig == _drawer_last_sig:
 		return
@@ -1805,6 +1947,10 @@ func update_drawer_state(in_title: bool, can_quick: bool, perf_label: String, sc
 		_drawer_perf_btn.text = "帧率档位: %s" % perf_label
 	if _drawer_scale_btn != null:
 		_drawer_scale_btn.text = "缩放模式: %s" % scale_label
+	if _drawer_gamepad_swap_btn != null:
+		_drawer_gamepad_swap_btn.text = "手柄确认键: %s" % ("B 确认 (日系)" if gamepad_swap else "A 确认 (美式)")
+	if _drawer_gamepad_sens_btn != null:
+		_drawer_gamepad_sens_btn.text = "手柄光标速度: %s" % gamepad_sens_label
 	_layout_drawer()
 
 
