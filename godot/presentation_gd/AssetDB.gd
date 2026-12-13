@@ -189,9 +189,21 @@ var save_dir := ""
 ## True when the retail install was missing and the committed stub tree took over.
 var using_fallback := false
 var memory_policy: MemoryPolicy
-var budget_bytes: int = DEFAULT_BUDGET_BYTES
+var budget_bytes: int = DEFAULT_BUDGET_BYTES:
+	set(value):
+		budget_bytes = value
+		if _prefetch_mutex != null:
+			_prefetch_mutex.lock()
+			_prefetch_live_budget_bytes = value
+			_prefetch_mutex.unlock()
 var hd_enabled := true
-var used_bytes: int = 0
+var used_bytes: int = 0:
+	set(value):
+		used_bytes = value
+		if _prefetch_mutex != null:
+			_prefetch_mutex.lock()
+			_prefetch_live_used_bytes = value
+			_prefetch_mutex.unlock()
 var hits: int = 0
 var misses: int = 0
 var evictions: int = 0
@@ -225,6 +237,8 @@ var _injected_media_pak_path := ""
 var _owns_media_pak := false
 var _prefetch_mutex := Mutex.new()
 var _prefetch_epoch: int = 0
+var _prefetch_live_used_bytes: int = 0
+var _prefetch_live_budget_bytes: int = DEFAULT_BUDGET_BYTES
 var _inflight_decode: Dictionary = {}
 var _pending_images: Dictionary = {}
 var _pending_bytes: int = 0
@@ -1235,7 +1249,7 @@ func prefetch_texture_async(logical: String) -> void:
 			target_path = hd_p
 			source_reader = hd_pak
 		else:
-			var resolved := resolve(logical, "texture")
+			var resolved := resolve(logical, "texture", true)
 			if resolved.is_empty():
 				return
 			if resolved.begins_with(MEDIA_PREFIX):
@@ -1257,12 +1271,12 @@ func prefetch_texture_async(logical: String) -> void:
 		return
 	_inflight_decode[key] = true
 	var task_epoch := _prefetch_epoch
-	var budget_cap := budget_bytes
-	var used_snapshot := used_bytes
+	_prefetch_live_used_bytes = used_bytes
+	_prefetch_live_budget_bytes = budget_bytes
 	_prefetch_mutex.unlock()
 
 	var task_id := WorkerThreadPool.add_task(
-		_run_prefetch_decode.bind(key, logical, norm_log, source_kind, target_path, source_reader, task_epoch, budget_cap, used_snapshot),
+		_run_prefetch_decode.bind(key, logical, norm_log, source_kind, target_path, source_reader, task_epoch),
 		false,
 		"AssetDB.prefetch"
 	)
@@ -1281,9 +1295,7 @@ func _run_prefetch_decode(
 		source_kind: String,
 		target_path: String,
 		source_reader: Object,
-		task_epoch: int,
-		budget_cap: int,
-		used_snapshot: int
+		task_epoch: int
 	) -> void:
 	var image: Image = null
 	match source_kind:
@@ -1303,9 +1315,11 @@ func _run_prefetch_decode(
 	var img_bytes := AssetDB._image_byte_size(image) if image != null else 0
 	_prefetch_mutex.lock()
 	_inflight_decode.erase(key)
+	var live_used := _prefetch_live_used_bytes
+	var live_budget := _prefetch_live_budget_bytes
 	if image != null and task_epoch == _prefetch_epoch \
 			and _pending_images.size() < MAX_PREFETCH_PENDING \
-			and (used_snapshot + _pending_bytes + img_bytes <= budget_cap or (_pending_images.is_empty() and img_bytes <= budget_cap)):
+			and (live_used + _pending_bytes + img_bytes <= live_budget or (_pending_images.is_empty() and img_bytes <= live_budget)):
 		_pending_images[key] = {
 			"image": image,
 			"bytes": img_bytes,

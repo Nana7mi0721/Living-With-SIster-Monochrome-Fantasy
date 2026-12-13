@@ -283,15 +283,19 @@ static func _build_windows_batch(base: String, command: String, log_file: String
 	var safe_cmd := command.replace("%", "%%")
 	var safe_log := log_file.replace("%", "%%")
 	var safe_status := status_file.replace("%", "%%")
+	var safe_status_tmp := (status_file + ".tmp").replace("%", "%%")
 	return "\r\n".join([
 		"@echo off",
 		"cd /d \"%s\"" % safe_base,
 		"if errorlevel 1 (",
-		"  echo 1 > \"%s\"" % safe_status,
+		"  echo 1 > \"%s\"" % safe_status_tmp,
+		"  move /y \"%s\" \"%s\" >nul 2>&1" % [safe_status_tmp, safe_status],
 		"  exit /b 1",
 		")",
 		"%s > \"%s\" 2>&1" % [safe_cmd, safe_log],
-		"echo %%ERRORLEVEL%% > \"%s\"" % safe_status,
+		"set LWSMF_RC=%%ERRORLEVEL%%",
+		"echo %%LWSMF_RC%% > \"%s\"" % safe_status_tmp,
+		"move /y \"%s\" \"%s\" >nul 2>&1" % [safe_status_tmp, safe_status],
 	]) + "\r\n"
 
 
@@ -300,7 +304,7 @@ static func _build_posix_args(base: String, root: String, out_dir: String, repor
 		'{ cd "$1" && { '
 		+ 'py=python; command -v python3 >/dev/null 2>&1 && py=python3; '
 		+ '"$py" -m converter all --root "$2" --out "$3" --reports "$4"; '
-		+ '}; } > "$5" 2>&1; printf "%s\\n" "$?" > "$6"'
+		+ '}; } > "$5" 2>&1; rc=$?; printf "%s\\n" "$rc" > "$6.tmp" && mv -f "$6.tmp" "$6"'
 	)
 	return PackedStringArray([
 		"-lc",
@@ -388,3 +392,9 @@ func _process(_delta: float) -> void:
 		_pid = -1
 		_convert_button.disabled = false
 		_status.text = "转换进程已退出，但没有状态文件；请检查手动命令或日志。"
+
+
+func _exit_tree() -> void:
+	if _pid > 0 and OS.is_process_running(_pid):
+		OS.kill(_pid)
+	_pid = -1

@@ -36,6 +36,7 @@ var _app_paused := false
 var _prev_master_muted := false
 var _paused_positions: Array[float] = [0.0, 0.0]
 var _paused_playing: Array[bool] = [false, false]
+var _deferred_plays: Dictionary = {}  # channel -> {file, volume, loop_point, tempo, frames}
 var _last_known_positions: Array[float] = [0.0, 0.0]
 var _last_output_device := ""
 var _output_device_override := ""
@@ -71,6 +72,19 @@ func play(channel: int, file: String, volume: int, loop_point: int = 0, tempo: i
 	if channel < 0 or channel >= CHANNEL_COUNT:
 		return false
 	if _app_paused:
+		if file.is_empty():
+			_deferred_plays.erase(channel)
+			stop(channel, 0)
+			return false
+		if channel == CHANNEL_BGM or channel == CHANNEL_BGS:
+			_deferred_plays[channel] = {
+				"file": file,
+				"volume": volume,
+				"loop_point": loop_point,
+				"tempo": tempo,
+				"frames": frames,
+			}
+			_paused_playing[channel] = false
 		return false
 	if file.is_empty():
 		stop(channel, frames)
@@ -193,6 +207,7 @@ func _play_se(file: String, volume: int, tempo: int, frames: int) -> bool:
 func stop(channel: int, frames: int = 0) -> void:
 	if channel < 0 or channel >= CHANNEL_COUNT:
 		return
+	_deferred_plays.erase(channel)
 	_tracks[channel] = {}
 	if channel == CHANNEL_SE:
 		_stop_all_se(frames)
@@ -216,6 +231,7 @@ func stop(channel: int, frames: int = 0) -> void:
 func reset() -> void:
 	_paused_playing = [false, false]
 	_paused_positions = [0.0, 0.0]
+	_deferred_plays.clear()
 	_last_known_positions = [0.0, 0.0]
 	_se_unloop_cache.clear()
 	_se_unloop_lru.clear()
@@ -314,6 +330,19 @@ func resume_from_background() -> void:
 	if AudioServer.get_bus_count() > 0:
 		AudioServer.set_bus_mute(0, _prev_master_muted)
 	for channel in [CHANNEL_BGM, CHANNEL_BGS]:
+		if _deferred_plays.has(channel):
+			var req: Dictionary = _deferred_plays[channel]
+			_deferred_plays.erase(channel)
+			_paused_playing[channel] = false
+			_play_long(
+				channel,
+				str(req.get("file", "")),
+				int(req.get("volume", 100)),
+				int(req.get("loop_point", 0)),
+				int(req.get("tempo", 100)),
+				int(req.get("frames", 0))
+			)
+			continue
 		var track: Dictionary = _tracks[channel]
 		if _paused_playing[channel] and not track.is_empty():
 			var player := _players[channel]
@@ -549,10 +578,14 @@ func set_user_mix(bgm_level: int, bgs_level: int, se_level: int, muted: bool) ->
 	if _user_track_levels == next and _user_muted == muted:
 		return
 	var was_muted := _user_muted
+	var raised_from_zero := (
+		(_user_track_levels[CHANNEL_BGM] <= 0 and next[CHANNEL_BGM] > 0)
+		or (_user_track_levels[CHANNEL_BGS] <= 0 and next[CHANNEL_BGS] > 0)
+	)
 	_user_track_levels = next
 	_user_muted = muted
 	_reapply_live_volumes()
-	if was_muted and not _user_muted and not _app_paused:
+	if ((was_muted and not _user_muted) or (not _user_muted and raised_from_zero)) and not _app_paused:
 		reconcile_audio_output()
 
 
@@ -571,6 +604,10 @@ func is_user_muted() -> bool:
 
 func _reapply_long_channel_volume(channel: int, player: AudioStreamPlayer, track_vol: int) -> void:
 	var target_db := _channel_volume_db(channel, track_vol)
+	if _user_muted or target_db <= -60.0:
+		_kill_tween(channel)
+		player.volume_db = target_db
+		return
 	var tween: Tween = _tweens[channel]
 	if tween != null and tween.is_valid():
 		var end_msec := _fade_end_msec[channel]
@@ -589,18 +626,33 @@ func _reapply_long_channel_volume(channel: int, player: AudioStreamPlayer, track
 
 func _reapply_live_volumes() -> void:
 	for channel in [CHANNEL_BGM, CHANNEL_BGS]:
+		var player := _players[channel]
 		var track: Dictionary = _tracks[channel]
 		if track.is_empty():
+			# Immediately silence any fading-out player when muted or track level drops to zero.
+			if (player.playing or player.stream_paused) and (_user_muted or _user_track_levels[channel] <= 0):
+				_kill_tween(channel)
+				player.volume_db = -60.0
+				player.stream_paused = false
+				player.stop()
 			continue
-		var player := _players[channel]
 		if not player.playing and not player.stream_paused:
 			continue
 		_reapply_long_channel_volume(channel, player, int(track.get("volume", 100)))
 	for voice in _se_players.size():
-		var se_tween: Tween = _se_tweens[voice]
-		if se_tween != null and se_tween.is_valid():
-			continue
 		var player := _se_players[voice]
+		var se_muted := _user_muted or _user_track_levels[CHANNEL_SE] <= 0
+		if se_muted:
+			var se_tween: Tween = _se_tweens[voice]
+			if se_tween != null and se_tween.is_valid():
+				se_tween.kill()
+			_se_tweens[voice] = null
+			if player.playing or _se_pending[voice]:
+				player.volume_db = -60.0
+			continue
+		var active_se_tween: Tween = _se_tweens[voice]
+		if active_se_tween != null and active_se_tween.is_valid():
+			continue
 		if player.playing or _se_pending[voice]:
 			player.volume_db = _channel_volume_db(CHANNEL_SE, _se_volumes[voice])
 

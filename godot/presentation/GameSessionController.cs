@@ -634,10 +634,36 @@ public partial class GameSessionController : Node
 
     private static string DefaultDataPath() => Path.Combine(AppPaths.GameDataDir(), "programs.json");
 
+    private static readonly (System.Text.RegularExpressions.Regex Pattern, string Replacement)[] CrashRedactionRules =
+    {
+        (new System.Text.RegularExpressions.Regex(@"[A-Za-z]:[\\/]Users[\\/][^\\/""'<>|\r\n]+[\\/]", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        (new System.Text.RegularExpressions.Regex(@"[A-Za-z]:[\\/]Users[\\/][^\\/\s""'<>|]+", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
+        (new System.Text.RegularExpressions.Regex(@"\\\\[^\\/\s""'<>|]+\\[^\\/\s""'<>|]+[\\/]?", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<UNC_PATH>/"),
+        (new System.Text.RegularExpressions.Regex(@"/(?:Users|home)/[^/""'<>|\r\n]+/", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        (new System.Text.RegularExpressions.Regex(@"/(?:Users|home)/[^/\s""'<>|]+", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
+        (new System.Text.RegularExpressions.Regex(@"/(?:private/)?var/mobile/Containers/Data/Application/[0-9A-Fa-f-]+/?", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        (new System.Text.RegularExpressions.Regex(@"/data/user/\d+/[^/\s""'<>|]+/?", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        (new System.Text.RegularExpressions.Regex(@"/data/data/[^/\s""'<>|]+/?", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        (new System.Text.RegularExpressions.Regex(@"/storage/emulated/\d+/?", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+    };
+
+    internal static string RedactCrashDetail(string detail)
+    {
+        if (string.IsNullOrEmpty(detail)) return "";
+        string text = detail;
+        foreach (var (rx, repl) in CrashRedactionRules)
+        {
+            try { text = rx.Replace(text, repl); }
+            catch (System.Text.RegularExpressions.RegexMatchTimeoutException) { }
+        }
+        return text;
+    }
+
     private static void WriteCrashLog(string detail)
     {
         try
         {
+            string safeDetail = RedactCrashDetail(detail);
             string path = ProjectSettings.GlobalizePath("user://crash.log");
             var info = new FileInfo(path);
             if (info.Exists && info.Length >= MaxCrashLogBytes)
@@ -645,7 +671,7 @@ public partial class GameSessionController : Node
                 File.Move(path, path + ".1", overwrite: true);
             }
             File.AppendAllText(path,
-                $"[{DateTime.UtcNow:O}] {detail}{System.Environment.NewLine}{System.Environment.NewLine}");
+                $"[{DateTime.UtcNow:O}] {safeDetail}{System.Environment.NewLine}{System.Environment.NewLine}");
         }
         catch (Exception ex)
         {

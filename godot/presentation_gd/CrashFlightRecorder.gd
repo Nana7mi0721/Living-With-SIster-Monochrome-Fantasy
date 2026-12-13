@@ -41,11 +41,20 @@ static func redact_text(raw: String) -> String:
 		return raw
 	var text := raw
 	var patterns: Array[Array] = [
-		["(?i)[A-Za-z]:[\\\\/]Users[\\\\/][^\\\\/\\s\"'<>|]+[\\\\/]?", "<USER_DIR>/"],
-		["(?i)/[A-Za-z]/Users/[^/\\s\"'<>|]+/?", "<USER_DIR>/"],
-		["/(?:Users|home)/[^/\\s\"'<>|]+/?", "<USER_DIR>/"],
-		["/var/mobile/Containers/Data/Application/[0-9A-Fa-f-]+/?", "<USER_DIR>/"],
+		# Windows user directories with or without spaces (slash-delimited first, then unslashed fallback).
+		["(?i)[A-Za-z]:[\\\\/]Users[\\\\/][^\\\\/\"'<>|\\r\\n]+[\\\\/]", "<USER_DIR>/"],
+		["(?i)[A-Za-z]:[\\\\/]Users[\\\\/][^\\\\/\\s\"'<>|]+", "<USER_DIR>"],
+		["(?i)/[A-Za-z]/Users/[^/\"'<>|\\r\\n]+/", "<USER_DIR>/"],
+		["(?i)/[A-Za-z]/Users/[^/\\s\"'<>|]+", "<USER_DIR>"],
+		# Windows UNC network share paths (\\server\share\...).
+		["\\\\\\\\[^\\\\/\\s\"'<>|]+\\\\[^\\\\/\\s\"'<>|]+[\\\\/]?", "<UNC_PATH>/"],
+		# macOS / Linux home paths with or without spaces.
+		["/(?:Users|home)/[^/\"'<>|\\r\\n]+/", "<USER_DIR>/"],
+		["/(?:Users|home)/[^/\\s\"'<>|]+", "<USER_DIR>"],
+		# iOS & Android app sandbox paths.
+		["/(?:private/)?var/mobile/Containers/Data/Application/[0-9A-Fa-f-]+/?", "<USER_DIR>/"],
 		["/data/user/\\d+/[^/\\s\"'<>|]+/?", "<USER_DIR>/"],
+		["/data/data/[^/\\s\"'<>|]+/?", "<USER_DIR>/"],
 		["/storage/emulated/\\d+/?", "<USER_DIR>/"],
 	]
 	for item in patterns:
@@ -65,17 +74,28 @@ static func _last_non_empty_line(raw: String) -> String:
 
 
 static func _cap_lines_to_bytes(lines: Array[String], max_bytes: int) -> String:
-	if lines.is_empty():
+	if lines.is_empty() or max_bytes <= 0:
 		return ""
 	var start := 0
 	var text := "\n".join(lines) + "\n"
 	while text.to_utf8_buffer().size() > max_bytes and start < lines.size() - 1:
 		start += 1
 		text = "\n".join(lines.slice(start)) + "\n"
-	var raw_bytes := text.to_utf8_buffer()
-	if raw_bytes.size() > max_bytes:
-		var sliced := raw_bytes.slice(maxi(0, raw_bytes.size() - max_bytes))
-		text = sliced.get_string_from_utf8()
+	if text.to_utf8_buffer().size() > max_bytes:
+		# Trim on valid UTF-8 character boundaries rather than raw byte offsets.
+		var single := lines[lines.size() - 1]
+		var lo := 0
+		var hi := single.length()
+		while lo < hi:
+			var mid := (lo + hi) / 2
+			var candidate := single.substr(mid) + "\n"
+			if candidate.to_utf8_buffer().size() <= max_bytes:
+				hi = mid
+			else:
+				lo = mid + 1
+		text = single.substr(lo) + "\n"
+		if text.to_utf8_buffer().size() > max_bytes:
+			text = ""
 	return text
 
 

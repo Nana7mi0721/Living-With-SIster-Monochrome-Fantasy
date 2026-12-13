@@ -141,7 +141,7 @@ func has_retail_textures() -> bool:
 
 
 func _input(event: InputEvent) -> void:
-	if _fading_out or is_queued_for_deletion() or is_reveal_complete():
+	if _fading_out or is_queued_for_deletion() or not visible:
 		return
 	if event is InputEventKey \
 			or event is InputEventMouseButton \

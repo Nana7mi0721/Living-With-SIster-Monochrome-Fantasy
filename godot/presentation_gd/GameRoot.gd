@@ -505,7 +505,11 @@ func _start_game(staged: bool = false) -> void:
 	if not vm.LoadPrograms(""):
 		_dismiss_boot_splash(0.0)
 		phase = "failed"
-		push_error("GameRoot: programs.json missing")
+		var load_err: String = str(vm.LastError) if vm != null else ""
+		var fail_msg := "加载游戏脚本失败：%s" % load_err if not load_err.is_empty() else "GameRoot: programs.json missing"
+		status(fail_msg)
+		push_error(fail_msg)
+		report_fault(fail_msg)
 		return
 	if _boot_splash != null:
 		_boot_splash.call("set_progress", 0.85)
@@ -796,9 +800,11 @@ func _process(delta: float) -> void:
 		if frames < 1:
 			advance_frame()
 	else:
-		# Scale catch-up budget by target_fps() so 30/15 fps power tiers keep 60Hz logic parity,
-		# and defer PictureStage node rendering until the end of multi-step catch-up loops.
+		# Scale catch-up budget by active fps cap (power tiers, idle throttle, and unfocused throttle)
+		# so 60Hz logic stays aligned with audio instead of dropping into slow-motion.
 		var fps := maxi(1, mini(target_fps(), IDLE_THROTTLE_FPS) if _idle_throttle_active else target_fps())
+		if not _window_focused and not _is_headless() and Engine.max_fps > 0:
+			fps = maxi(1, mini(fps, Engine.max_fps))
 		var step_budget := clampi(maxi(2, ceili(60.0 / float(fps)) * 2), 2, MAX_STEPS_PER_FRAME)
 		_accumulator = minf(_accumulator + minf(delta, STEP * float(step_budget)), STEP * float(step_budget + 1))
 		var guard := 0
@@ -921,6 +927,33 @@ func _system_ui_visible() -> bool:
 	return false
 
 
+static func crop_image_to_content_rect(image: Image, vp_transform: Transform2D = Transform2D(), design_size: Vector2i = BASE_WINDOW_SIZE) -> Image:
+	if image == null or image.is_empty():
+		return image
+	var img_w := image.get_width()
+	var img_h := image.get_height()
+	if img_w <= 0 or img_h <= 0:
+		return image
+	var content_rect := Rect2i()
+	if vp_transform != Transform2D() and design_size.x > 0 and design_size.y > 0:
+		var p0 := vp_transform * Vector2.ZERO
+		var p1 := vp_transform * Vector2(design_size)
+		var rx := clampi(int(round(minf(p0.x, p1.x))), 0, img_w)
+		var ry := clampi(int(round(minf(p0.y, p1.y))), 0, img_h)
+		var rx2 := clampi(int(round(maxf(p0.x, p1.x))), 0, img_w)
+		var ry2 := clampi(int(round(maxf(p0.y, p1.y))), 0, img_h)
+		if rx2 > rx and ry2 > ry:
+			content_rect = Rect2i(rx, ry, rx2 - rx, ry2 - ry)
+	if content_rect.size.x <= 0 or content_rect.size.y <= 0:
+		var scale := minf(float(img_w) / float(design_size.x), float(img_h) / float(design_size.y))
+		var cw := clampi(int(round(float(design_size.x) * scale)), 1, img_w)
+		var ch := clampi(int(round(float(design_size.y) * scale)), 1, img_h)
+		content_rect = Rect2i((img_w - cw) / 2, (img_h - ch) / 2, cw, ch)
+	if content_rect.position == Vector2i.ZERO and content_rect.size == Vector2i(img_w, img_h):
+		return image
+	return image.get_region(content_rect)
+
+
 func _grab_viewport_image() -> Image:
 	if _is_headless() or not is_inside_tree():
 		return null
@@ -928,7 +961,9 @@ func _grab_viewport_image() -> Image:
 	if viewport == null or viewport.get_texture() == null:
 		return null
 	var image := viewport.get_texture().get_image()
-	return image if image != null and not image.is_empty() else null
+	if image == null or image.is_empty():
+		return null
+	return crop_image_to_content_rect(image, viewport.get_final_transform(), BASE_WINDOW_SIZE)
 
 
 func advance_frame() -> void:
@@ -1854,7 +1889,8 @@ func _notification(what: int) -> void:
 	_clear_held_input()
 	if not _is_headless() and is_desktop_platform():
 		OS.low_processor_usage_mode = false
-		Engine.max_fps = 5 if DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_MINIMIZED else 10
+		# Keep unfocused desktop throttle at 10 fps so 60Hz logic catch-up (6 steps <= MAX_STEPS_PER_FRAME=8) stays aligned with audio.
+		Engine.max_fps = 10
 
 
 func _restore_render_and_tree() -> void:
@@ -2157,6 +2193,17 @@ func _unhandled_input(event: InputEvent) -> void:
 	var key := event as InputEventKey
 	if not key.pressed or key.echo or key.keycode == KEY_NONE:
 		return
+	if key.keycode == KEY_F12 and key.shift_pressed:
+		export_diagnostics(true)
+		_mark_input_handled()
+		return
+	if faulted:
+		if (key.keycode == KEY_ESCAPE or key.keycode == int(_hotkeys.get("return_to_title", KEY_F12))) and overlays != null and not overlays.fault_modal_visible():
+			overlays.show_fault_modal(_failure_reason(), _has_any_recovery_save())
+			_mark_input_handled()
+		return
+	if phase == "boot" or phase == "setup" or phase == "bootstrap":
+		return
 	if key.keycode == int(_hotkeys.get("fullscreen", KEY_F11)):
 		toggle_fullscreen()
 		_mark_input_handled()
@@ -2174,17 +2221,6 @@ func _unhandled_input(event: InputEvent) -> void:
 		else:
 			cycle_performance_tier()
 		_mark_input_handled()
-		return
-	if key.keycode == KEY_F12 and key.shift_pressed:
-		export_diagnostics(true)
-		_mark_input_handled()
-		return
-	if faulted:
-		if (key.keycode == KEY_ESCAPE or key.keycode == int(_hotkeys.get("return_to_title", KEY_F12))) and overlays != null and not overlays.fault_modal_visible():
-			overlays.show_fault_modal(_failure_reason(), _has_any_recovery_save())
-			_mark_input_handled()
-		return
-	if phase == "boot" or phase == "setup" or phase == "bootstrap":
 		return
 	if key.keycode == int(_hotkeys.get("stats", KEY_F2)):
 		if overlays != null:
@@ -2770,6 +2806,9 @@ func _failure_reason() -> String:
 	var reason: String = vm.FaultReason if vm != null else ""
 	if not reason.is_empty():
 		return reason
+	var vm_err: String = str(vm.LastError) if vm != null else ""
+	if not vm_err.is_empty():
+		return vm_err
 	if not _status_lines.is_empty():
 		return _status_lines[-1]
 	return "session failed"
@@ -4164,6 +4203,8 @@ func handle_back_request() -> String:
 	if router != null and router.should_dedup_system_go_back():
 		return "joy_cancel_dedup"
 	if phase == "failed" or (faulted and overlays != null and overlays.fault_modal_visible()):
+		if flight_recorder != null:
+			flight_recorder.record_clean_exit(assets)
 		if not is_ios_platform() and not _is_headless():
 			get_tree().quit()
 		return "fault_quit"

@@ -4166,6 +4166,64 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	root.overlays.close_mod_manager()
 	root.phase = picker_phase_prev
 
+	# 27. AudioManager mute immediately silences fading tracks & caches play() while _app_paused.
+	var audio_db := AssetDB.new()
+	var am := AudioManager.new(audio_db)
+	add_child(am)
+	var synth_wav := AudioStreamWAV.new()
+	synth_wav.format = AudioStreamWAV.FORMAT_16_BITS
+	synth_wav.mix_rate = 22050
+	var pcm := PackedByteArray()
+	pcm.resize(44100)
+	synth_wav.data = pcm
+	audio_db._store("aud:test_bgm.ogg", synth_wav, pcm.size())
+	am.play(AudioManager.CHANNEL_BGM, "test_bgm.ogg", 100, 0, 100, 0)
+	am.stop(AudioManager.CHANNEL_BGM, 120)
+	am.set_user_mix(10, 10, 10, true)
+	if am._players[AudioManager.CHANNEL_BGM].volume_db > -59.9 or am._players[AudioManager.CHANNEL_BGM].playing:
+		failures.append("muting AudioManager must immediately silence and stop a fading-out BGM track")
+	am.set_user_mix(10, 10, 10, false)
+	am.pause_for_background(false)
+	var cached_play := am.play(AudioManager.CHANNEL_BGM, "test_bgm.ogg", 90, 0, 100, 0)
+	if cached_play or not am._deferred_plays.has(AudioManager.CHANNEL_BGM):
+		failures.append("AudioManager.play during _app_paused must defer and cache BGM request")
+	am.resume_from_background()
+	if am._deferred_plays.has(AudioManager.CHANNEL_BGM) or str(am._tracks[AudioManager.CHANNEL_BGM].get("file", "")) != "test_bgm.ogg":
+		failures.append("AudioManager.resume_from_background must flush cached deferred BGM playback")
+	am.reset()
+	remove_child(am)
+	am.queue_free()
+
+	# 28. CrashFlightRecorder redacts spaced usernames, UNC, Android/iOS paths & keeps UTF-8 intact when capping.
+	var spaced_win := CrashFlightRecorder.redact_text("err at C:\\Users\\John Doe\\AppData\\Roaming\\save.json")
+	if spaced_win.contains("John Doe") or not spaced_win.contains("<USER_DIR>/AppData"):
+		failures.append("CrashFlightRecorder.redact_text must redact Windows usernames with spaces (got: %s)" % spaced_win)
+	var unc_txt := CrashFlightRecorder.redact_text("open \\\\MyNas\\PrivateShare\\docs\\a.txt")
+	if unc_txt.contains("MyNas") or not unc_txt.contains("<UNC_PATH>/"):
+		failures.append("CrashFlightRecorder.redact_text must redact UNC paths (got: %s)" % unc_txt)
+	var mob_txt := CrashFlightRecorder.redact_text("/data/data/com.lwsmf.remake/files/x and /private/var/mobile/Containers/Data/Application/12AB-34CD/Documents/y")
+	if mob_txt.contains("com.lwsmf.remake") or mob_txt.contains("12AB-34CD"):
+		failures.append("CrashFlightRecorder.redact_text must redact Android /data/data and iOS /private/var sandbox paths (got: %s)" % mob_txt)
+	var capped_utf8 := CrashFlightRecorder._cap_lines_to_bytes(["妹妹日记测试日志条目内容超长截断检查一二三四五六七八九十"], 25)
+	if capped_utf8.to_utf8_buffer().size() > 25 or capped_utf8.contains("\uFFFD"):
+		failures.append("_cap_lines_to_bytes must truncate on valid UTF-8 char boundaries without replacement chars (got bytes=%d)" % capped_utf8.to_utf8_buffer().size())
+
+	# 29. Non-16:9 viewport image cropping removes black letterbox/pillarbox bars; setup phase blocks F5/F4/F11.
+	var wide_img := Image.create(2400, 1080, false, Image.FORMAT_RGB8)
+	var cropped: Image = script.crop_image_to_content_rect(wide_img)
+	if cropped.get_width() != 1920 or cropped.get_height() != 1080:
+		failures.append("crop_image_to_content_rect(2400x1080) must crop pillarbox bars to 1920x1080 (got %dx%d)" % [cropped.get_width(), cropped.get_height()])
+	var saved_phase: String = root.phase
+	var fps_before_setup: int = root.target_fps()
+	root.phase = "setup"
+	var f5_ev := InputEventKey.new()
+	f5_ev.keycode = KEY_F5
+	f5_ev.pressed = true
+	root._unhandled_input(f5_ev)
+	if root.target_fps() != fps_before_setup:
+		failures.append("F5 performance-tier hotkey must be blocked during setup phase")
+	root.phase = saved_phase
+
 	_remove_test_tree(test_abs)
 	remove_child(root)
 	root.queue_free()

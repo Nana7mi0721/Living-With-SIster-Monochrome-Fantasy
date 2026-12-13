@@ -159,6 +159,7 @@ func _ready() -> void:
 
 
 func _exit_tree() -> void:
+	_running = false
 	_mutex.lock()
 	_abort_requested = true
 	_mutex.unlock()
