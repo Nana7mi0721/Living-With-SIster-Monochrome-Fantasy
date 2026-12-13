@@ -35,7 +35,7 @@ import uuid
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 API_BASE = "https://api.github.com"
@@ -223,6 +223,59 @@ def resolve_rayburst_config(
     return cfg
 
 
+def _current_windows_user() -> str:
+    user = os.environ.get("USERNAME", "").strip()
+    domain = os.environ.get("USERDOMAIN", "").strip()
+    if domain and user:
+        return f"{domain}\\{user}"
+    if user:
+        return user
+    try:
+        proc = subprocess.run(
+            ["whoami"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def _write_restricted_text_file(path: Path, content: str) -> None:
+    """Write a secret/config file readable only by the current user."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.chmod(path, 0o600)
+        return
+    path.write_text(content, encoding="utf-8")
+    owner = _current_windows_user()
+    if not owner:
+        return
+    icacls_env = os.environ.copy()
+    icacls_env["MSYS2_ARG_CONV_EXCL"] = "*"
+    try:
+        subprocess.run(
+            ["icacls.exe", str(path), "/inheritance:r", "/grant:r", f"{owner}:F"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=icacls_env,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def save_local_rayburst_config(
     repo_root: Path,
     *,
@@ -250,13 +303,7 @@ def save_local_rayburst_config(
     if download_dir.strip():
         existing["download_dir"] = download_dir.strip()
     content = json.dumps(existing, ensure_ascii=False, indent=2) + "\n"
-    if os.name != "nt":
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        os.chmod(path, 0o600)
-    else:
-        path.write_text(content, encoding="utf-8")
+    _write_restricted_text_file(path, content)
     return path
 
 
@@ -371,7 +418,9 @@ class RayBurstDownloader:
         raise GitHubCIError(f"RayBurst RPC task {gid} timed out after {timeout_seconds}s")
 
     def _resolve_completed_ext_file(self, task: dict[str, Any], unique_name: str) -> Path | None:
-        task_name = str(task.get("name") or "").strip() or unique_name
+        raw_task_name = str(task.get("name") or "").strip()
+        task_name = PurePosixPath(raw_task_name.replace("\\", "/")).name if raw_task_name else ""
+        safe_unique = PurePosixPath(str(unique_name).replace("\\", "/")).name
         search_dirs: list[Path] = []
         if self.cfg.download_dir:
             search_dirs.append(Path(self.cfg.download_dir))
@@ -383,8 +432,11 @@ class RayBurstDownloader:
             search_dirs.append(home_dl)
 
         for d in search_dirs:
-            for cand_name in dict.fromkeys((task_name, unique_name)):
-                cand = d / cand_name
+            for cand_name in dict.fromkeys((task_name, safe_unique)):
+                safe_name = Path(cand_name).name
+                if not safe_name or safe_name in (".", ".."):
+                    continue
+                cand = d / safe_name
                 if cand.is_file() and cand.stat().st_size > 0:
                     return cand
         return None
@@ -628,15 +680,8 @@ def select_working_client(
 
 def save_local_github_token(repo_root: Path, token: str) -> Path:
     path = repo_root / "work/out/github_token.txt"
-    path.parent.mkdir(parents=True, exist_ok=True)
     content = token.strip() + "\n"
-    if os.name != "nt":
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        os.chmod(path, 0o600)
-    else:
-        path.write_text(content, encoding="utf-8")
+    _write_restricted_text_file(path, content)
     return path
 
 
@@ -1248,10 +1293,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--template-platform", choices=("all", "windows", "android", "ios"), default="all", help="Target platform(s) for custom-templates.yml")
     parser.add_argument("--workflow", default=DEFAULT_WORKFLOW, help="Workflow file name")
     parser.add_argument("--out-dir", type=Path, default=None, help="Output directory (default: work/out/ios_ci/<version> or work/out/templates)")
-    parser.add_argument("--token", default="", help="Optional GitHub token (otherwise auto-detected)")
-    parser.add_argument("--rayburst-secret", default="", help="Optional RayBurst Extension API secret (port 29110)")
+    parser.add_argument("--token-stdin", action="store_true", help="Read GitHub token from stdin instead of environment/CLI")
+    parser.add_argument("--token", default="", help="DEPRECATED: prefer GITHUB_TOKEN/GH_TOKEN env var or --token-stdin")
+    parser.add_argument("--rayburst-secret", default="", help="DEPRECATED: prefer LWSMF_RAYBURST_SECRET env var")
     parser.add_argument("--rayburst-port", type=int, default=None, help="Optional RayBurst Extension API port (default: 29110)")
-    parser.add_argument("--rayburst-rpc-secret", default="", help="Optional RayBurst Aria2 RPC secret (port 29100)")
+    parser.add_argument("--rayburst-rpc-secret", default="", help="DEPRECATED: prefer LWSMF_RAYBURST_RPC_SECRET env var")
     parser.add_argument("--rayburst-rpc-port", type=int, default=None, help="Optional RayBurst RPC port (default: 29100)")
     parser.add_argument("--rayburst-dir", default="", help="Optional RayBurst download directory override")
     parser.add_argument("--no-rayburst", action="store_true", help="Disable RayBurst and use built-in HTTP download")
@@ -1268,6 +1314,25 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: unable to detect GitHub repository from git origin; pass --repo owner/name", file=sys.stderr)
         return 2
 
+    explicit_token = args.token
+    if args.token:
+        print(
+            "WARNING: --token exposes credentials in process lists and is deprecated; use GITHUB_TOKEN/GH_TOKEN or --token-stdin.",
+            file=sys.stderr,
+        )
+    if args.token_stdin:
+        explicit_token = sys.stdin.read().strip()
+    if args.rayburst_secret:
+        print(
+            "WARNING: --rayburst-secret is deprecated; set LWSMF_RAYBURST_SECRET in the environment instead.",
+            file=sys.stderr,
+        )
+    if args.rayburst_rpc_secret:
+        print(
+            "WARNING: --rayburst-rpc-secret is deprecated; set LWSMF_RAYBURST_RPC_SECRET in the environment instead.",
+            file=sys.stderr,
+        )
+
     rb_cfg = resolve_rayburst_config(
         repo_root,
         explicit_secret=args.rayburst_secret,
@@ -1279,7 +1344,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     try:
-        client, source = select_working_client(args.repo, repo_root, args.token)
+        client, source = select_working_client(args.repo, repo_root, explicit_token)
         if rb_cfg.has_credentials:
             client.rayburst = RayBurstDownloader(rb_cfg)
         if args.status:

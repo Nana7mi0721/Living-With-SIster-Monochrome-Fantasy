@@ -344,6 +344,112 @@ class ToolchainAndCiTest(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_run_godot_test_user_dir_isolation_and_cleanup(self) -> None:
+        import run_godot_test
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_env = {
+                "APPDATA": "/host/appdata",
+                "LOCALAPPDATA": "/host/localappdata",
+                "XDG_DATA_HOME": "/host/xdg_data",
+                "XDG_CONFIG_HOME": "/host/xdg_cfg",
+                "XDG_CACHE_HOME": "/host/xdg_cache",
+                "HOME": "/host/home",
+                "USERPROFILE": "/host/home",
+                "WOLF_LIVE_RNG": "1",
+            }
+            iso = run_godot_test.prepare_isolated_user_env(root, base_env)
+            for key in ("APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "HOME", "USERPROFILE"):
+                self.assertTrue(Path(iso[key]).resolve().is_relative_to(root.resolve()), (key, iso[key]))
+            self.assertNotIn("WOLF_LIVE_RNG", iso)
+            self.assertIn("NUGET_PACKAGES", iso)
+
+            seen_temp_dirs: list[Path] = []
+
+            def fake_stream(cmd: list[str], *, env: dict[str, str], **kwargs: object) -> tuple[int, list[str], str | None]:
+                seen_temp_dirs.append(Path(env["APPDATA"]).parent)
+                self.assertNotIn("WOLF_LIVE_RNG", env)
+                return 0, ["TEST_OK"], None
+
+            with (
+                mock.patch.object(run_godot_test, "_find_godot", return_value="godot"),
+                mock.patch.object(run_godot_test, "_stream_run", side_effect=fake_stream),
+            ):
+                rc = run_godot_test.main(["--no-check-only", "--quiet-pass", "res://tests_gd/Fake.tscn"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(seen_temp_dirs), 1)
+                self.assertFalse(seen_temp_dirs[0].exists())
+
+                err_buf = io.StringIO()
+                with mock.patch("sys.stderr", err_buf):
+                    rc_keep = run_godot_test.main(["--no-check-only", "--quiet-pass", "--keep-temp", "res://tests_gd/Fake.tscn"])
+                self.assertEqual(rc_keep, 0)
+                kept_dir = seen_temp_dirs[1]
+                try:
+                    self.assertTrue(kept_dir.exists())
+                    self.assertIn(f"RUN_GODOT_TEST_TEMP={kept_dir}", err_buf.getvalue())
+                finally:
+                    import shutil
+                    shutil.rmtree(kept_dir, ignore_errors=True)
+
+    def test_release_audit_scans_player_guide_and_docs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs").mkdir(parents=True)
+            win_home = "C:" + "/Users/" + "alice/secret"
+            (root / "PLAYER_GUIDE.md").write_text(f"Path: {win_home}\n", encoding="utf-8")
+            (root / "docs/notes.md").write_text(f"Doc: {win_home}\n", encoding="utf-8")
+            leaks = release_audit.repo_scan(root)
+            self.assertTrue(any("PLAYER_GUIDE.md" in e for e in leaks), leaks)
+            self.assertTrue(any("docs/notes.md" in e for e in leaks), leaks)
+
+    def test_postprocess_android_apk_requires_password_unless_debug_keystore(self) -> None:
+        import postprocess_android_apk
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            apk = t / "a.apk"
+            ks = t / "debug.keystore"
+            apk.write_bytes(b"")
+            ks.write_bytes(b"")
+            with mock.patch.dict(os.environ, {"LWSMF_ANDROID_KS_PASS": "", "LWSMF_ANDROID_KEY_PASS": ""}, clear=False):
+                with mock.patch("sys.stderr", new=io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        postprocess_android_apk.main([str(apk), "--keystore", str(ks)])
+                self.assertNotEqual(ctx.exception.code, 0)
+
+                with (
+                    mock.patch.object(postprocess_android_apk, "find_build_tools", return_value=(t / "zipalign", t / "apksigner.jar")),
+                    mock.patch.object(postprocess_android_apk, "find_java", return_value="java"),
+                    mock.patch.object(postprocess_android_apk, "postprocess", return_value=0) as pp_mock,
+                ):
+                    rc = postprocess_android_apk.main([str(apk), "--keystore", str(ks), "--debug-keystore"])
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(pp_mock.call_args.kwargs["ks_pass"], "android")
+
+    def test_github_ios_ci_sanitizes_ext_filename_and_tightens_acl(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dl_dir = root / "dl"
+            dl_dir.mkdir()
+            (root / "outside.bin").write_bytes(b"secret")
+            (dl_dir / "safe.bin").write_bytes(b"ok")
+            cfg = github_ios_ci.RayBurstConfig(secret="s", download_dir=str(dl_dir))
+            dl = github_ios_ci.RayBurstDownloader(cfg)
+            self.assertIsNone(dl._resolve_completed_ext_file({"name": "../outside.bin"}, "missing.bin"))
+            self.assertIsNone(dl._resolve_completed_ext_file({"name": "..\\outside.bin"}, "missing.bin"))
+            found = dl._resolve_completed_ext_file({"name": "../../safe.bin"}, "missing.bin")
+            self.assertEqual(found, dl_dir / "safe.bin")
+
+            with mock.patch.object(github_ios_ci.subprocess, "run") as run_mock:
+                github_ios_ci.save_local_github_token(root, "tok_abc")
+                if os.name == "nt":
+                    self.assertTrue(
+                        any("icacls.exe" in (call.args[0][0] if call.args else "") for call in run_mock.call_args_list),
+                        run_mock.call_args_list,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

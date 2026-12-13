@@ -1380,8 +1380,6 @@ def acquire_ios_ipa_via_ci(
         cmd.extend(["--ref", ref])
     if mode == "trigger" and not cfg.use_custom_templates:
         cmd.append("--official-template")
-    if rayburst_secret:
-        cmd.extend(["--rayburst-secret", rayburst_secret])
     if rayburst_dir:
         cmd.extend(["--rayburst-dir", rayburst_dir])
     if no_rayburst:
@@ -1395,6 +1393,8 @@ def acquire_ios_ipa_via_ci(
     ui.print(f"[dim]$ {format_cmd(cmd)}[/dim]" if HAS_RICH else f"$ {format_cmd(cmd)}")
     env = os.environ.copy()
     env.setdefault("PYTHONUTF8", "1")
+    if rayburst_secret:
+        env["LWSMF_RAYBURST_SECRET"] = rayburst_secret
     t0 = time.monotonic()
     ipa_path: Path | None = None
     popen_kwargs: dict[str, Any] = {}
@@ -1473,8 +1473,6 @@ def acquire_custom_templates_via_ci(
     ]
     if ref:
         cmd.extend(["--ref", ref])
-    if rayburst_secret:
-        cmd.extend(["--rayburst-secret", rayburst_secret])
     if rayburst_dir:
         cmd.extend(["--rayburst-dir", rayburst_dir])
     if no_rayburst:
@@ -1488,6 +1486,8 @@ def acquire_custom_templates_via_ci(
     ui.print(f"[dim]$ {format_cmd(cmd)}[/dim]" if HAS_RICH else f"$ {format_cmd(cmd)}")
     env = os.environ.copy()
     env.setdefault("PYTHONUTF8", "1")
+    if rayburst_secret:
+        env["LWSMF_RAYBURST_SECRET"] = rayburst_secret
     downloaded: dict[str, Path] = {}
     popen_kwargs: dict[str, Any] = {}
     if os.name != "nt":

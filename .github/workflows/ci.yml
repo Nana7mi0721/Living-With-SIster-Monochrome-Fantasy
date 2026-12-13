@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [ master, main ]
 
+# Action pinning policy: official GitHub actions/* track major tags; third-party actions pin full commit SHAs.
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -96,11 +100,9 @@ jobs:
         run: dotnet build godot/Lwsmf.csproj -c Debug --no-restore -warnaserror
 
       - name: Build C# Core Assembly (Release)
-        if: github.event_name != 'pull_request'
         run: dotnet build godot/Lwsmf.csproj -c Release --no-restore -warnaserror
 
       - name: Build C# Core Assembly (ExportRelease)
-        if: github.event_name != 'pull_request'
         run: dotnet build godot/Lwsmf.csproj -c ExportRelease --no-restore -warnaserror
 
       - name: Restore dependencies (Android net9.0)
@@ -114,3 +116,98 @@ jobs:
 
       - name: C# Core Unit Tests (no commercial data)
         run: dotnet test godot/core_cs.Tests/CoreCs.Tests.csproj -c Release --no-restore --nologo
+
+  android-plugin-test:
+    name: Android Kotlin Plugin JUnit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GODOT_RELEASE: "4.7.2-stable"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Cache Gradle & Godot Android plugin bootstrap
+        id: android-plugin-cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.cache/lwsmf-godot-android-bootstrap
+          key: android-plugin-${{ env.GODOT_RELEASE }}-${{ hashFiles('godot/addons/lwsmf_android_importer/android_plugin/**/*.gradle.kts') }}
+          restore-keys: |
+            android-plugin-${{ env.GODOT_RELEASE }}-
+
+      - name: Prepare Godot Android bootstrap & Android SDK 36
+        shell: bash
+        run: |
+          set -euo pipefail
+          BOOTSTRAP_DIR="$HOME/.cache/lwsmf-godot-android-bootstrap/${GODOT_RELEASE}"
+          if [ ! -f "$BOOTSTRAP_DIR/libs/release/godot-lib.template_release.aar" ] || [ ! -x "$BOOTSTRAP_DIR/gradlew" ]; then
+            mkdir -p "$BOOTSTRAP_DIR"
+            TMP_TPZ="$RUNNER_TEMP/godot-templates.tpz"
+            curl -L --fail --retry 3 -o "$TMP_TPZ" \
+              "https://github.com/godotengine/godot/releases/download/${GODOT_RELEASE}/Godot_v${GODOT_RELEASE}_mono_export_templates.tpz"
+            python3 - "$TMP_TPZ" "$BOOTSTRAP_DIR" <<'PY'
+          import io, sys, zipfile
+          from pathlib import Path
+
+          tpz = Path(sys.argv[1])
+          out = Path(sys.argv[2])
+          members = (
+              "gradlew",
+              "gradlew.bat",
+              "gradle/wrapper/gradle-wrapper.jar",
+              "gradle/wrapper/gradle-wrapper.properties",
+              "libs/release/godot-lib.template_release.aar",
+          )
+          with zipfile.ZipFile(tpz, "r") as outer:
+              inner_bytes = outer.read("templates/android_source.zip")
+          with zipfile.ZipFile(io.BytesIO(inner_bytes), "r") as zf:
+              for m in members:
+                  dst = out / m
+                  dst.parent.mkdir(parents=True, exist_ok=True)
+                  dst.write_bytes(zf.read(m))
+                  if m == "gradlew":
+                      dst.chmod(0o755)
+          PY
+            rm -f "$TMP_TPZ"
+          fi
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            for cand in \
+              "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+              "$SDK_ROOT/cmdline-tools"/*/bin/sdkmanager \
+              "$SDK_ROOT/tools/bin/sdkmanager"; do
+              if [ -x "$cand" ]; then
+                SDKMANAGER="$cand"
+                break
+              fi
+            done
+          fi
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found under ANDROID_HOME=$SDK_ROOT" >&2
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-36" "build-tools;36.1.0"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "BOOTSTRAP_DIR=$BOOTSTRAP_DIR" >> "$GITHUB_ENV"
+
+      - name: Run Android Plugin Kotlin JUnit Tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$BOOTSTRAP_DIR/gradlew" \
+            -p godot/addons/lwsmf_android_importer/android_plugin \
+            "-PgodotLibAar=$BOOTSTRAP_DIR/libs/release/godot-lib.template_release.aar" \
+            --no-daemon --console=plain test

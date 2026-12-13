@@ -21,7 +21,14 @@ PYTHON="${PYTHON:-${PYTHON_BIN:-$(command -v python3 2>/dev/null || command -v p
 # slot, and a previous run's file would change the first-run route branches (Ce253 day 3).
 # GameSessionController.DefaultSavePath honours LWsmf_SAVE_DIR.
 ROOT_TEMP="$(mktemp -d)"
-trap 'rm -rf "$ROOT_TEMP"' EXIT
+cleanup_gate() {
+  local p
+  for p in "${ACTIVE_PIDS[@]+"${ACTIVE_PIDS[@]}"}"; do
+    kill "$p" 2>/dev/null || true
+  done
+  rm -rf "$ROOT_TEMP"
+}
+trap cleanup_gate EXIT INT TERM
 export LWsmf_SAVE_DIR="${LWsmf_SAVE_DIR:-$ROOT_TEMP/default_save}"
 mkdir -p "$LWsmf_SAVE_DIR" "$IMO/reports"
 if [ -n "$DOTNET" ]; then
@@ -67,8 +74,10 @@ fi
 echo "$out_validate"
 echo "$out_validate" | grep -q "DATABASE_SCHEMA_AUDIT_OK=True"
 
-echo "[preflight] decisions & docs link lint"
+echo "[preflight] decisions, hygiene & repo privacy audit"
 "$PYTHON" "$IMO/tools/lint_decisions.py"
+"$PYTHON" "$IMO/tools/lint_repo_hygiene.py"
+"$PYTHON" "$IMO/tools/release_audit.py" --repo-scan
 
 echo "[preflight] op150 negative-scale full scan"
 "$PYTHON" "$IMO/oracle/scan_op150_negative_scale.py" \
@@ -255,6 +264,7 @@ job_user_dir_lane() {
     local shot
     LWsmf_RENDER=1 "$PYTHON" "$IMO/tools/run_godot_test.py" \
       --godot "$GODOT" --project "$IMO/godot" \
+      --user-dir "$ROOT_TEMP/render_dialog_user" \
       --timeout 60 --quit-after 300 --quiet-pass \
       --rendering-driver opengl3 \
       --marker DIALOG_DRAW_TEST_OK \
@@ -267,6 +277,7 @@ job_user_dir_lane() {
     local shot_line shot_before shot_after
     LWsmf_RENDER=1 "$PYTHON" "$IMO/tools/run_godot_test.py" \
       --godot "$GODOT" --project "$IMO/godot" \
+      --user-dir "$ROOT_TEMP/render_picture_user" \
       --timeout 60 --quit-after 300 --quiet-pass \
       --rendering-driver opengl3 \
       --marker PICTURE_ROUNDTRIP_TEST_OK \

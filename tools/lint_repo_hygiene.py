@@ -21,10 +21,14 @@ CRLF_ALLOWED_EXTS = {".bat", ".cmd", ".ps1", ".iss", ".tmpl", ".ct", ".csv"}
 TEXT_CHECK_EXTS = {
     ".py", ".cs", ".gd", ".sh", ".md", ".yml", ".yaml", ".json",
     ".cfg", ".toml", ".csproj", ".editorconfig", ".gitattributes",
+    ".kt", ".kts", ".mm", ".m", ".h", ".xml",
 }
-CODE_COMMENT_EXTS = {".py", ".cs", ".gd", ".sh"}
+CODE_COMMENT_EXTS = {".py", ".cs", ".gd", ".sh", ".kt", ".mm"}
 
-FORBIDDEN_EXTS = {".wolf", ".sav", ".dump", ".tmp", ".bak"}
+FORBIDDEN_EXTS = {
+    ".wolf", ".sav", ".dump", ".tmp", ".bak",
+    ".keystore", ".jks", ".p12", ".mobileprovision", ".pem", ".key",
+}
 FORBIDDEN_PREFIXES = ("work/", "game_data/")
 FORBIDDEN_EXACT_NAMES = {"output.txt"}
 
@@ -207,9 +211,21 @@ def check_deviations_patch_sync(repo_root: Path) -> list[str]:
     errors: list[str] = []
     cs_path = repo_root / "godot/core_cs/GameSpecificPatches.cs"
     md_path = repo_root / "docs/godot/DEVIATIONS.md"
-    if not cs_path.is_file() or not md_path.is_file():
-        return errors
+    if not cs_path.is_file():
+        return [f"missing authoritative patch registry: {cs_path.relative_to(repo_root).as_posix()}"]
+
     cs_ids = sorted(set(PATCH_ID_RE.findall(cs_path.read_text(encoding="utf-8"))))
+    if not cs_ids:
+        errors.append("GameSpecificPatches.cs defines no PATCH-NN entries")
+    else:
+        nums = sorted(int(n) for n in cs_ids)
+        expected = list(range(1, len(nums) + 1))
+        if nums != expected:
+            errors.append(f"PATCH-NN numbering in GameSpecificPatches.cs not sequential: {nums}")
+
+    if not md_path.is_file():
+        return errors
+
     md_ids = sorted(set(PATCH_ID_RE.findall(md_path.read_text(encoding="utf-8"))))
     # Filter out example placeholders in prose (like PATCH-05/06 in boundary notes)
     md_table_ids: list[str] = []
@@ -225,10 +241,6 @@ def check_deviations_patch_sync(repo_root: Path) -> list[str]:
         errors.append(f"GameSpecificPatches.cs defines {missing} missing from docs/godot/DEVIATIONS.md")
     for extra in sorted(md_set - cs_set):
         errors.append(f"docs/godot/DEVIATIONS.md lists {extra} missing from GameSpecificPatches.cs")
-    nums = sorted(int(n) for n in cs_ids)
-    expected = list(range(1, len(nums) + 1))
-    if nums != expected:
-        errors.append(f"PATCH-NN numbering in GameSpecificPatches.cs not sequential: {nums}")
     return errors
 
 

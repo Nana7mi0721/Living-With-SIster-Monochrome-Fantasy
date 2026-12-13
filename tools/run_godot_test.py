@@ -7,9 +7,11 @@ import os
 import queue
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -61,7 +63,46 @@ def _find_godot(repo_root: Path, explicit: str | None) -> str:
     )
 
 
-def _child_env(repo_root: Path) -> dict[str, str]:
+def prepare_isolated_user_env(
+    temp_root: Path,
+    base_env: dict[str, str],
+    *,
+    scrub_live_rng: bool = True,
+) -> dict[str, str]:
+    """Isolate Godot user://, config, and cache paths under temp_root."""
+    env = dict(base_env)
+    home_dir = temp_root / "home"
+    app_dir = temp_root / "appdata"
+    local_dir = temp_root / "localappdata"
+    xdg_cfg = temp_root / "xdg_cfg"
+    xdg_data = temp_root / "xdg_data"
+    xdg_cache = temp_root / "xdg_cache"
+    mac_godot = home_dir / "Library" / "Application Support" / "Godot"
+    for d in (home_dir, app_dir, local_dir, xdg_cfg, xdg_data, xdg_cache, mac_godot):
+        d.mkdir(parents=True, exist_ok=True)
+
+    real_home_raw = (
+        (base_env.get("USERPROFILE", "") if os.name == "nt" else "")
+        or base_env.get("HOME", "")
+        or str(Path.home())
+    ).strip()
+    real_home = Path(real_home_raw) if real_home_raw else Path.home()
+    env.setdefault("NUGET_PACKAGES", str(real_home / ".nuget" / "packages"))
+    env.setdefault("DOTNET_CLI_HOME", str(real_home))
+
+    env["HOME"] = str(home_dir)
+    env["USERPROFILE"] = str(home_dir)
+    env["APPDATA"] = str(app_dir)
+    env["LOCALAPPDATA"] = str(local_dir)
+    env["XDG_CONFIG_HOME"] = str(xdg_cfg)
+    env["XDG_DATA_HOME"] = str(xdg_data)
+    env["XDG_CACHE_HOME"] = str(xdg_cache)
+    if scrub_live_rng:
+        env.pop("WOLF_LIVE_RNG", None)
+    return env
+
+
+def _child_env(repo_root: Path, *, temp_root: Path | None = None) -> dict[str, str]:
     local_env = toolchain_env.parse_local_env_sh(repo_root)
     dotnet = toolchain_env.find_dotnet_bin(repo_root, local_env=local_env)
     if dotnet and Path(dotnet).exists():
@@ -75,6 +116,9 @@ def _child_env(repo_root: Path) -> dict[str, str]:
     env.setdefault("UseSharedCompilation", "false")
     env.setdefault("MSBUILDDISABLENODEREUSE", "1")
     env.setdefault("LWsmf_QUIET_HUD", "1")
+    env.pop("WOLF_LIVE_RNG", None)
+    if temp_root is not None:
+        env = prepare_isolated_user_env(temp_root, env, scrub_live_rng=True)
     return env
 
 
@@ -180,37 +224,41 @@ def _stream_run(
     timed_out = False
     eof = False
 
-    while not eof:
-        now = time.monotonic()
-        if timeout_sec > 0 and (now - start) >= timeout_sec:
-            timed_out = True
-            _kill_process_tree(proc)
-            break
-        if fatal_at is not None and (now - fatal_at) >= error_grace_sec:
-            _kill_process_tree(proc)
-            break
+    try:
+        while not eof:
+            now = time.monotonic()
+            if timeout_sec > 0 and (now - start) >= timeout_sec:
+                timed_out = True
+                _kill_process_tree(proc)
+                break
+            if fatal_at is not None and (now - fatal_at) >= error_grace_sec:
+                _kill_process_tree(proc)
+                break
 
-        try:
-            item = line_q.get(timeout=0.1)
-        except queue.Empty:
-            if proc.poll() is not None and not thread.is_alive():
+            try:
+                item = line_q.get(timeout=0.1)
+            except queue.Empty:
+                if proc.poll() is not None and not thread.is_alive():
+                    eof = True
+                continue
+
+            if item is None:
                 eof = True
-            continue
+                break
 
-        if item is None:
-            eof = True
-            break
-
-        lines.append(item)
-        if detect_fatal and fatal_reason is None:
-            matched = match_fatal_line(item)
-            if matched is not None:
-                fatal_reason = matched
-                fatal_at = time.monotonic()
-
-    thread.join(timeout=1.5)
-    if proc.stdout is not None:
-        proc.stdout.close()
+            lines.append(item)
+            if detect_fatal and fatal_reason is None:
+                matched = match_fatal_line(item)
+                if matched is not None:
+                    fatal_reason = matched
+                    fatal_at = time.monotonic()
+    except BaseException:
+        _kill_process_tree(proc)
+        raise
+    finally:
+        thread.join(timeout=1.5)
+        if proc.stdout is not None:
+            proc.stdout.close()
     while True:
         try:
             extra = line_q.get_nowait()
@@ -260,6 +308,8 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--rendering-driver", default=None, help="Godot rendering driver (e.g. opengl3)")
     parser.add_argument("--no-check-only", action="store_true", help="Skip GDScript --check-only preflight")
     parser.add_argument("--quiet-pass", action="store_true", help="Suppress full output on success")
+    parser.add_argument("--keep-temp", action="store_true", help="Keep isolated temporary user:// directory")
+    parser.add_argument("--user-dir", default=None, help="Explicit isolated temp root directory (caller-managed)")
     return parser.parse_known_args(argv)
 
 
@@ -283,68 +333,91 @@ def main(argv: list[str] | None = None) -> int:
         print(f"RUN_GODOT_TEST_FAIL: {exc}", file=sys.stderr)
         return 2
 
-    env = _child_env(repo_root)
-    targets = [args.target] if args.target else []
-    is_import_mode = "--import" in extra_args
+    owns_temp = args.user_dir is None
+    if args.user_dir:
+        temp_root = Path(args.user_dir).resolve()
+        temp_root.mkdir(parents=True, exist_ok=True)
+    else:
+        temp_root = Path(tempfile.mkdtemp(prefix="lwsmf_godot_test_"))
 
-    if not args.no_check_only and not is_import_mode:
-        for script_res in _discover_gd_scripts(project_dir, targets, extra_args):
-            chk_cmd = [
-                godot_bin,
-                "--headless",
-                "--path",
-                str(project_dir),
-                "--check-only",
-                "--script",
-                script_res,
-            ]
-            chk_rc, chk_lines, chk_err = _stream_run(
-                chk_cmd, env=env, timeout_sec=15.0, error_grace_sec=0.5, detect_fatal=True
-            )
-            if chk_rc != 0 or chk_err is not None:
-                _write_log(log_path, chk_lines)
-                print(
-                    f"RUN_GODOT_TEST_FAIL stage=check-only script={script_res} rc={chk_rc} reason={chk_err}",
-                    file=sys.stderr,
+    prev_sigterm = None
+    has_sigterm = hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread()
+    if has_sigterm:
+        def _on_sigterm(signum: int, _frame: object) -> None:
+            raise SystemExit(128 + signum)
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+
+    try:
+        env = _child_env(repo_root, temp_root=temp_root)
+        targets = [args.target] if args.target else []
+        is_import_mode = "--import" in extra_args
+
+        if not args.no_check_only and not is_import_mode:
+            for script_res in _discover_gd_scripts(project_dir, targets, extra_args):
+                chk_cmd = [
+                    godot_bin,
+                    "--headless",
+                    "--path",
+                    str(project_dir),
+                    "--check-only",
+                    "--script",
+                    script_res,
+                ]
+                chk_rc, chk_lines, chk_err = _stream_run(
+                    chk_cmd, env=env, timeout_sec=15.0, error_grace_sec=0.5, detect_fatal=True
                 )
-                _print_tail(chk_lines)
-                return 1
+                if chk_rc != 0 or chk_err is not None:
+                    _write_log(log_path, chk_lines)
+                    print(
+                        f"RUN_GODOT_TEST_FAIL stage=check-only script={script_res} rc={chk_rc} reason={chk_err}",
+                        file=sys.stderr,
+                    )
+                    _print_tail(chk_lines)
+                    return 1
 
-    cmd = [godot_bin]
-    if args.rendering_driver:
-        cmd.extend(["--rendering-driver", args.rendering_driver])
-    elif not args.windowed:
-        cmd.append("--headless")
-    cmd.extend(["--path", str(project_dir)])
-    if args.quit_after > 0 and not is_import_mode:
-        cmd.extend(["--quit-after", str(args.quit_after)])
-    cmd.extend(extra_args)
-    cmd.extend(targets)
+        cmd = [godot_bin]
+        if args.rendering_driver:
+            cmd.extend(["--rendering-driver", args.rendering_driver])
+        elif not args.windowed:
+            cmd.append("--headless")
+        cmd.extend(["--path", str(project_dir)])
+        if args.quit_after > 0 and not is_import_mode:
+            cmd.extend(["--quit-after", str(args.quit_after)])
+        cmd.extend(extra_args)
+        cmd.extend(targets)
 
-    rc, lines, reason = _stream_run(
-        cmd,
-        env=env,
-        timeout_sec=args.timeout,
-        error_grace_sec=args.error_grace,
-        detect_fatal=not is_import_mode,
-    )
-    _write_log(log_path, lines)
-
-    joined = "\n".join(lines)
-    missing_markers = [m for m in args.marker if m not in joined]
-    if reason is not None or rc != 0 or missing_markers:
-        detail = reason or (f"missing marker(s): {', '.join(missing_markers)}" if missing_markers else f"exit={rc}")
-        print(
-            f"RUN_GODOT_TEST_FAIL cmd={shlex.join(cmd)} rc={rc} reason={detail}",
-            file=sys.stderr,
+        rc, lines, reason = _stream_run(
+            cmd,
+            env=env,
+            timeout_sec=args.timeout,
+            error_grace_sec=args.error_grace,
+            detect_fatal=not is_import_mode,
         )
-        _print_tail(lines)
-        return rc if rc != 0 else 1
+        _write_log(log_path, lines)
 
-    if not args.quiet_pass:
-        for line in lines:
-            print(line)
-    return 0
+        joined = "\n".join(lines)
+        missing_markers = [m for m in args.marker if m not in joined]
+        if reason is not None or rc != 0 or missing_markers:
+            detail = reason or (f"missing marker(s): {', '.join(missing_markers)}" if missing_markers else f"exit={rc}")
+            print(
+                f"RUN_GODOT_TEST_FAIL cmd={shlex.join(cmd)} rc={rc} reason={detail}",
+                file=sys.stderr,
+            )
+            _print_tail(lines)
+            return rc if rc != 0 else 1
+
+        if not args.quiet_pass:
+            for line in lines:
+                print(line)
+        return 0
+    finally:
+        if has_sigterm and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        if owns_temp:
+            if args.keep_temp:
+                print(f"RUN_GODOT_TEST_TEMP={temp_root}", file=sys.stderr)
+            else:
+                shutil.rmtree(temp_root, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -6,12 +6,16 @@ on:
       version:
         description: 'Package version'
         required: false
-        default: '0.1.0'
+        default: '0.1.1'
       use_custom_template:
         description: 'Use cached custom 2D GLES3+Mono iOS template when available'
         required: false
         type: boolean
         default: true
+
+# Action pinning policy: official GitHub actions/* track major tags; third-party actions pin full commit SHAs.
+permissions:
+  contents: read
 
 env:
   DOTNET_CLI_TELEMETRY_OPTOUT: 1
@@ -80,9 +84,12 @@ jobs:
 
       - name: Log and verify custom iOS template cache
         if: ${{ inputs.use_custom_template != false }}
+        env:
+          CACHE_HIT: ${{ steps.custom-ios-tpl.outputs.cache-hit }}
+          CACHE_MATCHED_KEY: ${{ steps.custom-ios-tpl.outputs.cache-matched-key }}
         run: |
           set -euo pipefail
-          echo "custom-ios-tpl cache-hit=${{ steps.custom-ios-tpl.outputs.cache-hit }} cache-matched-key=${{ steps.custom-ios-tpl.outputs.cache-matched-key }}"
+          echo "custom-ios-tpl cache-hit=$CACHE_HIT cache-matched-key=$CACHE_MATCHED_KEY"
           if [ -f dist/templates/ios/ios.zip ]; then
             "$PYTHON_BIN" - <<'PY'
           import zipfile

@@ -1,12 +1,22 @@
 #!/usr/bin/env python3
-"""Lint docs/godot/DECISIONS.md, active Markdown links, and review-ID comments."""
+"""Lint authoritative repository docs, optional decisions ledger, Markdown links, and review-ID comments."""
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import unquote
+
+AUTHORITATIVE_DOCS = (
+    "README.md",
+    "AGENTS.md",
+    "CONTRIBUTING.md",
+    "DISCLAIMER.md",
+    "PLAYER_GUIDE.md",
+    "docs/BASELINE.json",
+)
 
 ROW_RE = re.compile(r"^\|\s*`?(D-(\d+))`?\s*\|")
 MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
@@ -194,10 +204,34 @@ def lint_review_ids(repo_root: Path) -> list[str]:
     return errors
 
 
+def lint_authoritative_docs(repo_root: Path) -> list[str]:
+    """Verify authoritative repository docs and docs/BASELINE.json exist and are readable."""
+    errors: list[str] = []
+    for rel in AUTHORITATIVE_DOCS:
+        p = repo_root / rel
+        if not p.is_file():
+            errors.append(f"missing authoritative doc: {rel}")
+    baseline = repo_root / "docs" / "BASELINE.json"
+    if baseline.is_file():
+        try:
+            parsed = json.loads(baseline.read_text(encoding="utf-8"))
+            if not isinstance(parsed, dict):
+                errors.append("docs/BASELINE.json: top-level JSON value must be an object")
+        except (OSError, ValueError) as exc:
+            errors.append(f"docs/BASELINE.json: invalid JSON ({exc})")
+    return errors
+
+
 def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
-    errors = lint_decisions(repo_root / "docs" / "godot" / "DECISIONS.md")
-    for md_path in collect_active_markdown_files(repo_root):
+    errors = lint_authoritative_docs(repo_root)
+    decisions_path = repo_root / "docs" / "godot" / "DECISIONS.md"
+    if decisions_path.is_file():
+        errors.extend(lint_decisions(decisions_path))
+    md_files = collect_active_markdown_files(repo_root)
+    if not md_files:
+        errors.append("no active Markdown files discovered for link validation")
+    for md_path in md_files:
         errors.extend(lint_markdown_links(md_path, repo_root=repo_root))
     if errors:
         print("DECISIONS_LINT_FAIL")

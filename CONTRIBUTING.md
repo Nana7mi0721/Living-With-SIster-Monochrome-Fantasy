@@ -29,16 +29,20 @@
 
 ### 3.1 本地编译
 ```bash
-# 编译 Godot C# 核心库
-dotnet build godot/Lwsmf.csproj -c Release
+# 编译 Godot C# 核心库（严格零警告，与 CI 对齐）
+dotnet build godot/Lwsmf.csproj -c Debug -warnaserror
+dotnet build godot/Lwsmf.csproj -c Release -warnaserror
+dotnet build godot/Lwsmf.csproj -c ExportRelease -warnaserror
 ```
 
 ### 3.2 运行自动化门禁测试
 ```bash
-# 1. 仓库卫生、文档链接与隐私审计（无商业数据要求，与 CI 同步）
+# 1. 仓库卫生、文档链接、隐私审计与脚本语法检查（无商业数据要求，与 CI 同步）
 python tools/lint_repo_hygiene.py
 python tools/lint_decisions.py
 python tools/release_audit.py --repo-scan
+python -m compileall -q tools converter
+for f in tools/*.sh; do bash -n "$f"; done
 
 # 2. 纯离线单测（Python 转换器 / 工具链 + C# 核心单测）
 python -m unittest discover -s converter/tests -p "test_*.py"

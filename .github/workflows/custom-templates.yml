@@ -13,6 +13,10 @@ on:
       - 'tools/templates/**'
       - '.github/workflows/custom-templates.yml'
 
+# Action pinning policy: official GitHub actions/* track major tags; third-party actions pin full commit SHAs.
+permissions:
+  contents: read
+
 env:
   GODOT_VERSION: "4.7.2"
   GODOT_RELEASE: "4.7.2-stable"
@@ -38,7 +42,7 @@ jobs:
         run: python -m pip install --disable-pip-version-check scons pillow
 
       - name: Setup MSVC x64
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
         with:
           arch: x64
 
@@ -58,9 +62,12 @@ jobs:
             custom-tpl-${{ env.GODOT_RELEASE }}-windows-x86_64-
 
       - name: Log custom template cache status
+        env:
+          CACHE_HIT: ${{ steps.tpl-cache.outputs.cache-hit }}
+          CACHE_MATCHED_KEY: ${{ steps.tpl-cache.outputs.cache-matched-key }}
         shell: bash
         run: |
-          echo "tpl-cache (windows) cache-hit=${{ steps.tpl-cache.outputs.cache-hit }} cache-matched-key=${{ steps.tpl-cache.outputs.cache-matched-key }}"
+          echo "tpl-cache (windows) cache-hit=$CACHE_HIT cache-matched-key=$CACHE_MATCHED_KEY"
 
       - name: Checkout Godot 4.7.2-stable source
         if: steps.tpl-cache.outputs.cache-hit != 'true'
@@ -219,9 +226,12 @@ jobs:
             custom-tpl-${{ env.GODOT_RELEASE }}-android-arm64-
 
       - name: Log custom template cache status
+        env:
+          CACHE_HIT: ${{ steps.tpl-cache.outputs.cache-hit }}
+          CACHE_MATCHED_KEY: ${{ steps.tpl-cache.outputs.cache-matched-key }}
         shell: bash
         run: |
-          echo "tpl-cache (android) cache-hit=${{ steps.tpl-cache.outputs.cache-hit }} cache-matched-key=${{ steps.tpl-cache.outputs.cache-matched-key }}"
+          echo "tpl-cache (android) cache-hit=$CACHE_HIT cache-matched-key=$CACHE_MATCHED_KEY"
 
       - name: Checkout Godot 4.7.2-stable source
         if: steps.tpl-cache.outputs.cache-hit != 'true'
@@ -312,9 +322,12 @@ jobs:
             custom-tpl-${{ env.GODOT_RELEASE }}-ios-arm64-
 
       - name: Log custom template cache status
+        env:
+          CACHE_HIT: ${{ steps.tpl-cache.outputs.cache-hit }}
+          CACHE_MATCHED_KEY: ${{ steps.tpl-cache.outputs.cache-matched-key }}
         shell: bash
         run: |
-          echo "tpl-cache (ios) cache-hit=${{ steps.tpl-cache.outputs.cache-hit }} cache-matched-key=${{ steps.tpl-cache.outputs.cache-matched-key }}"
+          echo "tpl-cache (ios) cache-hit=$CACHE_HIT cache-matched-key=$CACHE_MATCHED_KEY"
 
       - name: Download official Godot 4.7.2 Mono editor & base ios.zip
         run: |
@@ -380,7 +393,7 @@ jobs:
       - name: Smoke-build unsigned iOS IPA with custom template
         run: |
           bash tools/package_ios.sh \
-            --version "0.1.0-custom" \
+            --version "0.1.1-custom" \
             --template "$(pwd)/dist/templates/ios/ios.zip" \
             --unsigned \
             --allow-placeholder \

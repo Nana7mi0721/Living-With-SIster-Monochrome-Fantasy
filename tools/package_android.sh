@@ -862,6 +862,9 @@ POSTPROCESS_ARGS=(
   --keystore "$(to_win_path "$SIGN_KS")"
   --ks-user "$KS_USER_OPT"
 )
+if [ "$BUILD_MODE" = "debug" ]; then
+  POSTPROCESS_ARGS+=(--debug-keystore)
+fi
 LWSMF_ANDROID_KS_PASS="$KS_PASS_OPT" LWSMF_ANDROID_KEY_PASS="${KEY_PASS_OPT:-$KS_PASS_OPT}" \
   "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/mobile/postprocess_android_apk.py")" "${POSTPROCESS_ARGS[@]}"
 

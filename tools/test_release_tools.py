@@ -63,9 +63,11 @@ class ReleaseToolsTest(unittest.TestCase):
         self.assertIn("python-and-lint:", ci_text)
         self.assertIn("ubuntu-latest", ci_text)
         self.assertIn("dotnet-check:", ci_text)
+        self.assertIn("android-plugin-test:", ci_text)
         self.assertIn("windows-latest", ci_text)
         self.assertIn("actions/cache@v5", ci_text)
         self.assertIn(r"\.nuget\packages", ci_text)
+        self.assertIn("permissions:\n  contents: read", ci_text)
 
         rel_text = (REPO_ROOT / ".github/workflows/release-tag.yml").read_text(encoding="utf-8")
         self.assertIn("'v*'", rel_text)
@@ -74,6 +76,19 @@ class ReleaseToolsTest(unittest.TestCase):
         self.assertIn("tools/extract_release_notes.py", rel_text)
         self.assertIn("--draft", rel_text)
         self.assertIn("--prerelease", rel_text)
+        self.assertIn("permissions:\n  contents: read", rel_text)
+        self.assertIn("^v[0-9]+\\.[0-9]+\\.[0-9]+([-.][A-Za-z0-9.]+)?$", rel_text)
+        self.assertNotIn("${{ inputs.tag }}", rel_text.split("run: |", 1)[1])
+        self.assertNotIn("${{ steps.meta.outputs.tag }}", rel_text.split("run: |", 1)[1].split("env:", 1)[0])
+
+        ios_wf = (REPO_ROOT / ".github/workflows/ios-unsigned.yml").read_text(encoding="utf-8")
+        self.assertIn("permissions:\n  contents: read", ios_wf)
+        self.assertIn("default: '0.1.1'", ios_wf)
+
+        tpl_wf = (REPO_ROOT / ".github/workflows/custom-templates.yml").read_text(encoding="utf-8")
+        self.assertIn("permissions:\n  contents: read", tpl_wf)
+        self.assertIn('--version "0.1.1-custom"', tpl_wf)
+        self.assertNotIn("ilammy/msvc-dev-cmd@v1\n", tpl_wf)
 
 
 if __name__ == "__main__":

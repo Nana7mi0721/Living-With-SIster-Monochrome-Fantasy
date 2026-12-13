@@ -105,7 +105,8 @@ def _prepare_isolated_config(
     local_dir = temp_root / "localappdata"
     xdg_cfg = temp_root / "xdg_cfg"
     xdg_data = temp_root / "xdg_data"
-    for d in (app_dir, local_dir, xdg_cfg, xdg_data):
+    xdg_cache = temp_root / "xdg_cache"
+    for d in (app_dir, local_dir, xdg_cfg, xdg_data, xdg_cache):
         d.mkdir(parents=True, exist_ok=True)
 
     # Read host Android SDK/keystore settings before replacing APPDATA/XDG_CONFIG_HOME.
@@ -162,6 +163,7 @@ def _prepare_isolated_config(
     env["LOCALAPPDATA"] = str(local_dir)
     env["XDG_CONFIG_HOME"] = str(xdg_cfg)
     env["XDG_DATA_HOME"] = str(xdg_data)
+    env["XDG_CACHE_HOME"] = str(xdg_cache)
     return env
 
 

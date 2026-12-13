@@ -28,16 +28,32 @@ class TestRepoHygieneLint(unittest.TestCase):
             self.assertEqual(errs, [])
 
     def test_rejects_forbidden_assets_and_temp_files(self) -> None:
-        errs = lrh.check_no_forbidden_assets(["Data.wolf", "work/all/a.json", "output.txt", "ok.py"])
-        self.assertEqual(len(errs), 3)
+        errs = lrh.check_no_forbidden_assets(
+            [
+                "Data.wolf",
+                "work/all/a.json",
+                "output.txt",
+                "release.keystore",
+                "signing.jks",
+                "cert.p12",
+                "profile.mobileprovision",
+                "priv.pem",
+                "secret.key",
+                "ok.py",
+            ]
+        )
+        self.assertEqual(len(errs), 9)
 
     def test_rejects_bom_and_crlf_but_allows_bat_crlf(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "bad.py").write_bytes(b"\xef\xbb\xbfprint(1)\r\n")
+            (root / "bad.kt").write_bytes(b"class A\r\n")
+            (root / "bad.mm").write_bytes(b"// objcpp\r\n")
+            (root / "bad.xml").write_bytes(b"<manifest/>\r\n")
             (root / "ok.bat").write_bytes(b"@echo off\r\n")
-            errs = lrh.check_encoding_and_eol(root, ["bad.py", "ok.bat"])
-            self.assertEqual(len(errs), 2)
+            errs = lrh.check_encoding_and_eol(root, ["bad.py", "bad.kt", "bad.mm", "bad.xml", "ok.bat"])
+            self.assertEqual(len(errs), 5)
 
     def test_rejects_review_tag_and_past_narrative_comments(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -49,13 +65,23 @@ class TestRepoHygieneLint(unittest.TestCase):
                 "x = 'Round-5'\n",
                 encoding="utf-8",
             )
-            errs = lrh.check_comment_hygiene(root, ["sample.py"])
-            self.assertEqual(len(errs), 2)
+            (root / "Plugin.kt").write_text("// " + "R13" + "-P1-01: bypass fix\n", encoding="utf-8")
+            (root / "Picker.mm").write_text("// previously was leaking\n", encoding="utf-8")
+            errs = lrh.check_comment_hygiene(root, ["sample.py", "Plugin.kt", "Picker.mm"])
+            self.assertEqual(len(errs), 4)
 
     def test_deviations_patch_sync(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "godot/core_cs").mkdir(parents=True)
+            (root / "godot/core_cs/GameSpecificPatches.cs").write_text(
+                "/// PATCH-01\n/// PATCH-03\n", encoding="utf-8"
+            )
+            # Without docs/godot/DEVIATIONS.md, non-sequential PATCH-NN must still fail.
+            errs_no_md = lrh.check_deviations_patch_sync(root)
+            self.assertEqual(len(errs_no_md), 1)
+            self.assertIn("not sequential", errs_no_md[0])
+
             (root / "docs/godot").mkdir(parents=True)
             (root / "godot/core_cs/GameSpecificPatches.cs").write_text(
                 "/// PATCH-01\n/// PATCH-02\n", encoding="utf-8"
@@ -66,6 +92,21 @@ class TestRepoHygieneLint(unittest.TestCase):
             errs = lrh.check_deviations_patch_sync(root)
             self.assertEqual(len(errs), 1)
             self.assertIn("PATCH-02", errs[0])
+
+    def test_lint_decisions_checks_authoritative_docs(self) -> None:
+        import lint_decisions as ld
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            errs = ld.lint_authoritative_docs(root)
+            self.assertEqual(len(errs), len(ld.AUTHORITATIVE_DOCS))
+            for rel in ld.AUTHORITATIVE_DOCS:
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("{}" if rel.endswith(".json") else "# ok\n", encoding="utf-8")
+            self.assertEqual(ld.lint_authoritative_docs(root), [])
+            (root / "docs/BASELINE.json").write_text("{broken", encoding="utf-8")
+            self.assertEqual(len(ld.lint_authoritative_docs(root)), 1)
 
     def test_rejects_raw_godot_headless(self) -> None:
         with tempfile.TemporaryDirectory() as td:

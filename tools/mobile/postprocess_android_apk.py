@@ -252,12 +252,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--ks-pass",
         default=None,
-        help="Keystore password (or set LWSMF_ANDROID_KS_PASS; default: android)",
+        help="Keystore password (prefer LWSMF_ANDROID_KS_PASS env var; required unless --debug-keystore is set)",
     )
     parser.add_argument(
         "--key-pass",
         default=None,
-        help="Private-key password (or set LWSMF_ANDROID_KEY_PASS; default: same as keystore password)",
+        help="Private-key password (prefer LWSMF_ANDROID_KEY_PASS env var; default: same as keystore password)",
+    )
+    parser.add_argument(
+        "--debug-keystore",
+        action="store_true",
+        help="Allow default Android debug keystore password ('android') when password is unset",
     )
     parser.add_argument("--java", default=None)
     parser.add_argument("--android-sdk", type=Path, default=None)
@@ -267,7 +272,10 @@ def main(argv: list[str] | None = None) -> int:
 
     ks_pass = args.ks_pass if args.ks_pass is not None else os.environ.get("LWSMF_ANDROID_KS_PASS")
     if not ks_pass:
-        ks_pass = "android"
+        if args.debug_keystore:
+            ks_pass = "android"
+        else:
+            fail("keystore password is required; set LWSMF_ANDROID_KS_PASS or pass --debug-keystore for debug signing")
     key_pass = args.key_pass if args.key_pass is not None else os.environ.get("LWSMF_ANDROID_KEY_PASS")
     if key_pass == "":
         key_pass = None
