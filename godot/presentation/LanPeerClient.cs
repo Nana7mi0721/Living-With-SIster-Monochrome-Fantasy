@@ -193,7 +193,8 @@ public partial class LanPeerClient : RefCounted
                     "application/zip",
                     expectedPullBytes,
                     ct,
-                    IdleReadTimeout).ConfigureAwait(false);
+                    IdleReadTimeout,
+                    maxZipBytesOverride: MaxPullZipBytes).ConfigureAwait(false);
             if (!stageOk || stagedFile == null)
             {
                 CleanupBatchDirSafe(batchDir, stagingRoot);

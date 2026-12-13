@@ -28,7 +28,9 @@ cleanup_gate() {
   done
   rm -rf "$ROOT_TEMP"
 }
-trap cleanup_gate EXIT INT TERM
+trap cleanup_gate EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 export LWsmf_SAVE_DIR="${LWsmf_SAVE_DIR:-$ROOT_TEMP/default_save}"
 mkdir -p "$LWsmf_SAVE_DIR" "$IMO/reports"
 if [ -n "$DOTNET" ]; then

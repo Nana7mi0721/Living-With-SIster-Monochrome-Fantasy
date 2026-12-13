@@ -434,6 +434,7 @@ public partial class LanSaveUploadServer : RefCounted
         _token = "";
         _authFailures.Clear();
         _activeClients.Clear();
+        _clientTasks.Clear();
 
         if (res.Cts != null)
         {
@@ -569,12 +570,14 @@ public partial class LanSaveUploadServer : RefCounted
 
             int clientId = Interlocked.Increment(ref _clientIdSeq);
             _activeClients[clientId] = client;
-            Task clientTask = Task.Run(() => HandleClientSafeAsync(clientId, client, ct), CancellationToken.None);
+            var registered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task clientTask = Task.Run(() => HandleClientSafeAsync(clientId, client, ct, registered.Task), CancellationToken.None);
             _clientTasks[clientId] = clientTask;
+            registered.TrySetResult();
         }
     }
 
-    private async Task HandleClientSafeAsync(int clientId, TcpClient client, CancellationToken ct)
+    private async Task HandleClientSafeAsync(int clientId, TcpClient client, CancellationToken ct, Task registeredTask)
     {
         try
         {
@@ -608,6 +611,7 @@ public partial class LanSaveUploadServer : RefCounted
         }
         finally
         {
+            await registeredTask.ConfigureAwait(false);
             _activeClients.TryRemove(clientId, out _);
             _clientTasks.TryRemove(clientId, out _);
             try { client.Close(); } catch { }

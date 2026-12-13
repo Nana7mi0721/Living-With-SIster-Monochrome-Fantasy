@@ -681,7 +681,8 @@ public partial class ImportStagingQueue : RefCounted
         string declaredMime,
         long expectedBytes,
         CancellationToken ct,
-        TimeSpan idleReadTimeout)
+        TimeSpan idleReadTimeout,
+        long maxZipBytesOverride = 0)
     {
         if (sourceStream == null || !sourceStream.CanRead)
             return (false, null, "输入流不可读");
@@ -695,6 +696,10 @@ public partial class ImportStagingQueue : RefCounted
         if (idleReadTimeout <= TimeSpan.Zero)
             idleReadTimeout = TimeSpan.FromSeconds(15);
 
+        long effectiveMaxZipBytes = (maxZipBytesOverride > 0 && maxZipBytesOverride < MaxZipFileBytes)
+            ? maxZipBytesOverride
+            : MaxZipFileBytes;
+
         string canonicalRoot = Path.GetFullPath(stagingRoot);
         Directory.CreateDirectory(canonicalRoot);
 
@@ -702,8 +707,8 @@ public partial class ImportStagingQueue : RefCounted
         if (!IsPathInsideDirectory(batchDir, canonicalRoot))
             return (false, null, "批次目录路径越界");
 
-        if (expectedBytes > MaxZipFileBytes)
-            return (false, null, $"文件超过 {MaxZipFileBytes / (1024 * 1024)} MiB 上限");
+        if (expectedBytes > effectiveMaxZipBytes)
+            return (false, null, $"文件超过 {effectiveMaxZipBytes / (1024 * 1024)} MiB 上限");
 
         long floorBytes = expectedBytes <= 0 ? UnknownLengthDiskFloorBytes : MinimumDiskHeadroomBytes;
         long spaceCheckBytes = expectedBytes > 0 ? expectedBytes : 0L;
@@ -769,7 +774,7 @@ public partial class ImportStagingQueue : RefCounted
                     if (!limitEvaluated && headLen >= 4)
                     {
                         maxAllowedBytes = IsZipMagic(headBuf.AsSpan(0, headLen))
-                            ? MaxZipFileBytes
+                            ? effectiveMaxZipBytes
                             : MaxRegularFileBytes;
                         limitEvaluated = true;
                     }
@@ -777,8 +782,8 @@ public partial class ImportStagingQueue : RefCounted
                     if (totalWritten + read > maxAllowedBytes)
                     {
                         throw new InvalidDataException(
-                            maxAllowedBytes == MaxZipFileBytes
-                                ? $"ZIP 文件超过 {MaxZipFileBytes / (1024 * 1024)} MiB 上限"
+                            maxAllowedBytes == effectiveMaxZipBytes
+                                ? $"ZIP 文件超过 {effectiveMaxZipBytes / (1024 * 1024)} MiB 上限"
                                 : $"文件超过 {MaxRegularFileBytes / (1024 * 1024)} MiB 上限");
                     }
 

@@ -524,6 +524,7 @@ static BOOL LwsmfStreamStageSingleUrl(
     uint64_t *inOutBatchBytes,
     BOOL *outBatchLimitExceeded,
     NSMutableArray<NSDictionary *> *stagedFiles,
+    NSMutableArray<NSString *> *inboxPathsToClean,
     NSMutableArray<NSString *> *warnings)
 {
     NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
@@ -775,10 +776,10 @@ static BOOL LwsmfStreamStageSingleUrl(
         }
         stagedOk = YES;
 
-        // Clean redundant iOS /Documents/Inbox/ copies once safely staged.
-        if (canonicalInboxDir != nil && canonicalSrc != nil &&
+        // Record /Documents/Inbox/ copies for cleanup only after the full batch commits.
+        if (inboxPathsToClean != nil && canonicalInboxDir != nil && canonicalSrc != nil &&
             [canonicalSrc hasPrefix:[canonicalInboxDir stringByAppendingString:@"/"]]) {
-            [[NSFileManager defaultManager] removeItemAtPath:canonicalSrc error:nil];
+            [inboxPathsToClean addObject:canonicalSrc];
         }
     }];
 
@@ -847,6 +848,7 @@ static void LwsmfHandleOpenURLs(NSArray<NSURL *> *urls, BOOL isColdStart) {
                 }
 
                 NSMutableArray<NSDictionary *> *stagedFiles = [NSMutableArray array];
+                NSMutableArray<NSString *> *inboxPathsToClean = [NSMutableArray array];
                 NSMutableArray<NSString *> *warnings = [NSMutableArray arrayWithArray:initialWarnings];
                 uint64_t batchBytes = 0ULL;
                 BOOL batchLimitExceeded = NO;
@@ -863,6 +865,7 @@ static void LwsmfHandleOpenURLs(NSArray<NSURL *> *urls, BOOL isColdStart) {
                         &batchBytes,
                         &batchLimitExceeded,
                         stagedFiles,
+                        inboxPathsToClean,
                         warnings);
                     if (batchLimitExceeded) {
                         break;
@@ -883,12 +886,20 @@ static void LwsmfHandleOpenURLs(NSArray<NSURL *> *urls, BOOL isColdStart) {
                     @"warnings": warnings,
                 };
 
+                BOOL batchCommitted = NO;
                 @synchronized(LwsmfStagingLock()) {
                     LwsmfLoadPendingBatchesLocked();
                     [sPendingBatches addObject:batchPayload];
-                    if (!LwsmfSavePendingBatchesLocked()) {
+                    if (LwsmfSavePendingBatchesLocked()) {
+                        batchCommitted = YES;
+                    } else {
                         [sPendingBatches removeLastObject];
                         [fm removeItemAtPath:batchDir error:nil];
+                    }
+                }
+                if (batchCommitted) {
+                    for (NSString *inboxPath in inboxPathsToClean) {
+                        [fm removeItemAtPath:inboxPath error:nil];
                     }
                 }
             } @finally {

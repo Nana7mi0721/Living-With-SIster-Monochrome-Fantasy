@@ -2159,12 +2159,14 @@ public partial class VmController : Node, IHost, IVmSession
             foreach (string existing in Directory.EnumerateFiles(saveDir))
             {
                 string existingName = Path.GetFileName(existing);
-                if (string.Equals(existingName, fileName, StringComparison.OrdinalIgnoreCase)) return true;
-                if (jsonName != null && (string.Equals(existingName, jsonName, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(existingName, jsonBakName, StringComparison.OrdinalIgnoreCase)))
-                {
-                    return true;
-                }
+                bool matched = string.Equals(existingName, fileName, StringComparison.OrdinalIgnoreCase)
+                    || (jsonName != null && (string.Equals(existingName, jsonName, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(existingName, jsonBakName, StringComparison.OrdinalIgnoreCase)));
+                if (!matched)
+                    continue;
+                if ((File.GetAttributes(existing) & FileAttributes.ReparsePoint) != 0)
+                    continue;
+                return true;
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)

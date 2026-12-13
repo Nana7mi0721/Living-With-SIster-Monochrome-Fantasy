@@ -1,7 +1,13 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using Godot;
 using Lwsmf.Core;
 using Lwsmf.Presentation;
@@ -324,5 +330,308 @@ public partial class PresentationTest : Node
         // 12. VmController.ReadTextFile rejects non-whitelisted package files & extensions.
         Check(bridge.ReadTextFile("README.md") == null, "ReadTextFile must reject top-level non-game README.md");
         Check(bridge.ReadTextFile("tools/lint_repo_hygiene.py") == null, "ReadTextFile must reject non-whitelisted .py scripts");
+
+        // 13. LanPeerClient.CancelPull interrupts a hung /api/pull/saves.zip stream promptly and cleans staging dir.
+        TestLanPeerClientCancelHungStream();
+
+        // 14. LanPeerClient rejects /api/meta payloads exceeding 64 KiB and StageStreamAsync honors maxZipBytesOverride.
+        TestLanPeerClientOversizedMetaAndZipOverride();
+
+        // 15. MediaPakReader.Open failure mid-index clears _dirs and leaves HasDir() == false.
+        TestMediaPakOpenFailureClearsHasDir();
+    }
+
+    private void TestLanPeerClientCancelHungStream()
+    {
+        string stageRoot = Path.Combine(Path.GetTempPath(), "lwsmf-pull-cancel-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(stageRoot);
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        using var serverCts = new CancellationTokenSource();
+        using var pullStreamHung = new ManualResetEventSlim(false);
+        using var peerObservedClose = new ManualResetEventSlim(false);
+        Task? serverTask = null;
+        var client = new LanPeerClient();
+        try
+        {
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            serverTask = Task.Run(async () =>
+            {
+                while (!serverCts.IsCancellationRequested)
+                {
+                    TcpClient? accepted = null;
+                    try
+                    {
+                        accepted = await listener.AcceptTcpClientAsync(serverCts.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception)
+                    {
+                        break;
+                    }
+                    _ = Task.Run(async () =>
+                    {
+                        using TcpClient conn = accepted;
+                        try
+                        {
+                            using NetworkStream ns = conn.GetStream();
+                            string reqLine = await ReadHttpRequestHeadAsync(ns, serverCts.Token).ConfigureAwait(false);
+                            if (reqLine.Contains("/api/meta", StringComparison.Ordinal))
+                            {
+                                byte[] body = Encoding.UTF8.GetBytes("{\"device_name\":\"HangPeer\",\"save_count\":1}");
+                                byte[] hdr = Encoding.ASCII.GetBytes(
+                                    $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
+                                await ns.WriteAsync(hdr, serverCts.Token).ConfigureAwait(false);
+                                await ns.WriteAsync(body, serverCts.Token).ConfigureAwait(false);
+                                await ns.FlushAsync(serverCts.Token).ConfigureAwait(false);
+                            }
+                            else if (reqLine.Contains("/api/pull/saves.zip", StringComparison.Ordinal))
+                            {
+                                byte[] hdr = Encoding.ASCII.GetBytes(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n");
+                                byte[] partialZip = new byte[16];
+                                partialZip[0] = (byte)'P';
+                                partialZip[1] = (byte)'K';
+                                partialZip[2] = 0x03;
+                                partialZip[3] = 0x04;
+                                await ns.WriteAsync(hdr, serverCts.Token).ConfigureAwait(false);
+                                await ns.WriteAsync(partialZip, serverCts.Token).ConfigureAwait(false);
+                                await ns.FlushAsync(serverCts.Token).ConfigureAwait(false);
+                                pullStreamHung.Set();
+
+                                // Block until the client aborts/closes the socket on CancelPull().
+                                byte[] drain = new byte[64];
+                                int r = await ns.ReadAsync(drain, serverCts.Token).ConfigureAwait(false);
+                                if (r == 0)
+                                    peerObservedClose.Set();
+                            }
+                        }
+                        catch (Exception)
+                        {
+                            if (pullStreamHung.IsSet && !serverCts.IsCancellationRequested)
+                                peerObservedClose.Set();
+                        }
+                    }, CancellationToken.None);
+                }
+            }, CancellationToken.None);
+
+            Check(client.StartPullFromPeer("127.0.0.1", port, "123456", stageRoot),
+                "LanPeerClient.StartPullFromPeer must start against loopback hang server");
+            Check(pullStreamHung.Wait(TimeSpan.FromSeconds(5)),
+                "LanPeerClient must reach /api/pull/saves.zip stream before CancelPull");
+
+            // Give StageStreamAsync a moment to enter blocked ReadAsync on the hung body.
+            Thread.Sleep(40);
+            client.CancelPull();
+            Check(!client.IsPulling(), "CancelPull must clear IsPulling immediately");
+            Check(peerObservedClose.Wait(TimeSpan.FromSeconds(3)),
+                "CancelPull must abort hung HTTP stream and close peer socket promptly");
+
+            bool cleaned = false;
+            var cleanupDeadline = DateTime.UtcNow.AddSeconds(2);
+            while (DateTime.UtcNow < cleanupDeadline)
+            {
+                if (Directory.GetDirectories(stageRoot).Length == 0)
+                {
+                    cleaned = true;
+                    break;
+                }
+                Thread.Sleep(25);
+            }
+            Check(cleaned, "CancelPull must remove partial staging batch directory");
+        }
+        finally
+        {
+            client.CancelPull();
+            client.Dispose();
+            serverCts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { serverTask?.Wait(1000); } catch { }
+            try { Directory.Delete(stageRoot, true); } catch (IOException) { }
+        }
+    }
+
+    private void TestLanPeerClientOversizedMetaAndZipOverride()
+    {
+        string stageRoot = Path.Combine(Path.GetTempPath(), "lwsmf-meta-limit-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(stageRoot);
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        using var serverCts = new CancellationTokenSource();
+        int pullRequests = 0;
+        Task? serverTask = null;
+        var client = new LanPeerClient();
+        try
+        {
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            byte[] hugeMetaBody = Encoding.UTF8.GetBytes("{\"device_name\":\"" + new string('A', 72 * 1024) + "\",\"save_count\":1}");
+            serverTask = Task.Run(async () =>
+            {
+                while (!serverCts.IsCancellationRequested)
+                {
+                    TcpClient? accepted = null;
+                    try
+                    {
+                        accepted = await listener.AcceptTcpClientAsync(serverCts.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception)
+                    {
+                        break;
+                    }
+                    _ = Task.Run(async () =>
+                    {
+                        using TcpClient conn = accepted;
+                        try
+                        {
+                            using NetworkStream ns = conn.GetStream();
+                            string reqLine = await ReadHttpRequestHeadAsync(ns, serverCts.Token).ConfigureAwait(false);
+                            if (reqLine.Contains("/api/meta", StringComparison.Ordinal))
+                            {
+                                byte[] hdr = Encoding.ASCII.GetBytes(
+                                    $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {hugeMetaBody.Length}\r\nConnection: close\r\n\r\n");
+                                await ns.WriteAsync(hdr, serverCts.Token).ConfigureAwait(false);
+                                await ns.WriteAsync(hugeMetaBody, serverCts.Token).ConfigureAwait(false);
+                                await ns.FlushAsync(serverCts.Token).ConfigureAwait(false);
+                            }
+                            else if (reqLine.Contains("/api/pull/saves.zip", StringComparison.Ordinal))
+                            {
+                                Interlocked.Increment(ref pullRequests);
+                            }
+                        }
+                        catch (Exception)
+                        {
+                        }
+                    }, CancellationToken.None);
+                }
+            }, CancellationToken.None);
+
+            Check(client.StartPullFromPeer("127.0.0.1", port, "123456", stageRoot),
+                "LanPeerClient.StartPullFromPeer must start against oversized-meta server");
+            Godot.Collections.Dictionary? result = null;
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline)
+            {
+                Godot.Collections.Dictionary polled = client.PollPullResult();
+                if (polled.Count > 0)
+                {
+                    result = polled;
+                    break;
+                }
+                Thread.Sleep(20);
+            }
+            Check(result != null && !result["ok"].AsBool()
+                && result["error"].AsString().Contains("64 KiB", StringComparison.Ordinal),
+                "LanPeerClient must reject /api/meta response larger than 64 KiB");
+            Check(Volatile.Read(ref pullRequests) == 0,
+                "LanPeerClient must not request /api/pull/saves.zip after oversized /api/meta failure");
+
+            // Also verify StageStreamAsync enforces maxZipBytesOverride on unknown-length ZIP streams.
+            byte[] zipPayload = new byte[16384];
+            zipPayload[0] = (byte)'P';
+            zipPayload[1] = (byte)'K';
+            zipPayload[2] = 0x03;
+            zipPayload[3] = 0x04;
+            using var ms = new MemoryStream(zipPayload);
+            var stageRes = ImportStagingQueue.StageStreamAsync(
+                ms, stageRoot, "batch_zip_cap", "pull.zip", "application/zip",
+                expectedBytes: -1, CancellationToken.None, TimeSpan.FromSeconds(5),
+                maxZipBytesOverride: 4096).GetAwaiter().GetResult();
+            Check(!stageRes.Ok && !Directory.Exists(Path.Combine(stageRoot, "batch_zip_cap")),
+                "StageStreamAsync must abort unknown-length ZIP exceeding maxZipBytesOverride and clean batch dir");
+        }
+        finally
+        {
+            client.CancelPull();
+            client.Dispose();
+            serverCts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { serverTask?.Wait(1000); } catch { }
+            try { Directory.Delete(stageRoot, true); } catch (IOException) { }
+        }
+    }
+
+    private void TestMediaPakOpenFailureClearsHasDir()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "lwsmf-pak-dir-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string goodPakPath = Path.Combine(tmpDir, "good.pak");
+            string corruptMidIndexPakPath = Path.Combine(tmpDir, "corrupt_mid.pak");
+            File.WriteAllBytes(goodPakPath, BuildTestMediaPak(corruptSecondEntry: false));
+            File.WriteAllBytes(corruptMidIndexPakPath, BuildTestMediaPak(corruptSecondEntry: true));
+
+            using var pak = new MediaPakReader();
+            Check(pak.Open(goodPakPath) && pak.IsOpen && pak.HasDir("picture"),
+                "MediaPakReader must open valid synthetic pack and report HasDir('picture') == true");
+            Check(!pak.Open(corruptMidIndexPakPath) && !pak.IsOpen && pak.Count == 0 && !pak.HasDir("picture"),
+                "MediaPakReader.Open failure mid-index must clear _dirs and return HasDir('picture') == false");
+
+            using var freshPak = new MediaPakReader();
+            Check(!freshPak.Open(corruptMidIndexPakPath) && !freshPak.IsOpen && !freshPak.HasDir("picture"),
+                "Fresh MediaPakReader failing Open mid-index must not retain partial _dirs");
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, true); } catch (IOException) { }
+        }
+    }
+
+    private static byte[] BuildTestMediaPak(bool corruptSecondEntry)
+    {
+        const ulong HeaderSize = 32;
+        const int IndexFixed = 22;
+        byte[] path1 = Encoding.UTF8.GetBytes("picture/probe.png");
+        byte[] path2 = Encoding.UTF8.GetBytes("picture/bad.png");
+        int count = corruptSecondEntry ? 2 : 1;
+        int indexSize = IndexFixed + path1.Length + (corruptSecondEntry ? IndexFixed + path2.Length : 0);
+
+        byte[] index = new byte[indexSize];
+        int cursor = 0;
+        BinaryPrimitives.WriteUInt16LittleEndian(index.AsSpan(cursor, 2), (ushort)path1.Length);
+        BinaryPrimitives.WriteUInt64LittleEndian(index.AsSpan(cursor + 2, 8), HeaderSize);
+        BinaryPrimitives.WriteUInt64LittleEndian(index.AsSpan(cursor + 10, 8), 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(index.AsSpan(cursor + 18, 4), 0);
+        cursor += IndexFixed;
+        path1.CopyTo(index, cursor);
+        cursor += path1.Length;
+
+        if (corruptSecondEntry)
+        {
+            // Unaligned offset (33) causes ParseIndex to fail AFTER entry 0 has inserted "picture" into _dirs.
+            BinaryPrimitives.WriteUInt16LittleEndian(index.AsSpan(cursor, 2), (ushort)path2.Length);
+            BinaryPrimitives.WriteUInt64LittleEndian(index.AsSpan(cursor + 2, 8), HeaderSize + 1);
+            BinaryPrimitives.WriteUInt64LittleEndian(index.AsSpan(cursor + 10, 8), 0);
+            BinaryPrimitives.WriteUInt32LittleEndian(index.AsSpan(cursor + 18, 4), 0);
+            cursor += IndexFixed;
+            path2.CopyTo(index, cursor);
+        }
+
+        MediaPakReader.XorBytes(index, HeaderSize);
+
+        byte[] pak = new byte[(int)HeaderSize + indexSize];
+        "WOLFMPK1"u8.CopyTo(pak);
+        BinaryPrimitives.WriteUInt16LittleEndian(pak.AsSpan(8, 2), 1);
+        BinaryPrimitives.WriteUInt16LittleEndian(pak.AsSpan(10, 2), 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(pak.AsSpan(12, 4), (uint)count);
+        BinaryPrimitives.WriteUInt64LittleEndian(pak.AsSpan(16, 8), HeaderSize);
+        BinaryPrimitives.WriteUInt64LittleEndian(pak.AsSpan(24, 8), (ulong)indexSize);
+        index.CopyTo(pak, (int)HeaderSize);
+        return pak;
+    }
+
+    private static async Task<string> ReadHttpRequestHeadAsync(NetworkStream ns, CancellationToken ct)
+    {
+        byte[] buf = new byte[4096];
+        int filled = 0;
+        while (filled < buf.Length)
+        {
+            int n = await ns.ReadAsync(buf.AsMemory(filled, buf.Length - filled), ct).ConfigureAwait(false);
+            if (n <= 0) break;
+            filled += n;
+            string s = Encoding.ASCII.GetString(buf, 0, filled);
+            int idx = s.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+            if (idx >= 0) return s[..idx];
+        }
+        return Encoding.ASCII.GetString(buf, 0, filled);
     }
 }
