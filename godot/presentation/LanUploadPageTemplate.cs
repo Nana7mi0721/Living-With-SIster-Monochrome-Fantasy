@@ -132,7 +132,7 @@ public partial class LanSaveUploadServer : RefCounted
       if (f.size <= 0 && !hardError) {
         hardError = f.name + " 为空文件（0 字节），无法导入。";
       } else if (f.size > MAX_ZIP_BYTES && !hardError) {
-        hardError = f.name + " 超出单文件上限（128 MiB），请检查后再上传。";
+        hardError = f.name + " 超出单文件上限（{{maxZipMiB}} MiB），请检查后再上传。";
       } else if (f.size > MAX_REGULAR_BYTES && f.size <= MAX_ZIP_BYTES) {
         midSizeFiles.push(f);
       }
@@ -182,7 +182,7 @@ public partial class LanSaveUploadServer : RefCounted
         }
       }
       uploadBtn.disabled = false;
-      setStatus("检测到 ZIP 魔数，适用 128 MiB 上限，点击下方按钮开始上传。", "ok");
+      setStatus("检测到 ZIP 魔数，适用 {{maxZipMiB}} MiB 上限，点击下方按钮开始上传。", "ok");
     }).catch(function() {
       if (myToken !== renderToken) return;
       uploadBtn.disabled = false;

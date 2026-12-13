@@ -20,8 +20,11 @@ namespace Lwsmf.Presentation;
 public partial class LanPeerClient : RefCounted
 {
     private const long MaxPullZipBytes = 128L * 1024L * 1024L;
+    private const int MaxMetaResponseBytes = 64 * 1024;
+    private const int MaxErrorResponseBytes = 16 * 1024;
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(25);
+    private static readonly TimeSpan IdleReadTimeout = TimeSpan.FromSeconds(15);
 
     private readonly LanPullGenerationGate<Godot.Collections.Dictionary> _pullGate = new();
 
@@ -116,13 +119,20 @@ public partial class LanPeerClient : RefCounted
 
             string baseUrl = $"http://{host}:{port}";
 
-            // Step 1: Verify pairing code & read peer metadata via /api/meta.
+            // Step 1: Verify pairing code & read peer metadata via /api/meta (hard cap 64 KiB).
             using var metaReq = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api/meta");
             metaReq.Headers.Add("X-Upload-Token", token);
             using HttpResponseMessage metaResp = await http.SendAsync(metaReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            using CancellationTokenRegistration metaReg = ct.Register(() => { try { metaResp.Dispose(); } catch { } });
             if (!metaResp.IsSuccessStatusCode)
             {
                 SetCompletedResult(generation, BuildFailure(FormatHttpFailure(metaResp.StatusCode, await TryReadServerErrorAsync(metaResp, ct).ConfigureAwait(false))));
+                return;
+            }
+
+            if (metaResp.Content.Headers.ContentLength is long metaLen && metaLen > MaxMetaResponseBytes)
+            {
+                SetCompletedResult(generation, BuildFailure("对方设备元数据响应超过 64 KiB 上限"));
                 return;
             }
 
@@ -131,7 +141,13 @@ public partial class LanPeerClient : RefCounted
             try
             {
                 await using Stream metaStream = await metaResp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-                LanPeerMetaDto? meta = await JsonSerializer.DeserializeAsync(metaStream, LwsmfJsonContext.Default.LanPeerMetaDto, ct).ConfigureAwait(false);
+                (bool metaReadOk, byte[] metaBytes) = await TryReadBoundedAsync(metaStream, MaxMetaResponseBytes, ct, IdleReadTimeout).ConfigureAwait(false);
+                if (!metaReadOk)
+                {
+                    SetCompletedResult(generation, BuildFailure("对方设备元数据响应超过 64 KiB 上限"));
+                    return;
+                }
+                LanPeerMetaDto? meta = JsonSerializer.Deserialize(metaBytes, LwsmfJsonContext.Default.LanPeerMetaDto);
                 if (meta != null)
                 {
                     if (!string.IsNullOrWhiteSpace(meta.DeviceName))
@@ -147,6 +163,7 @@ public partial class LanPeerClient : RefCounted
             using var pullReq = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api/pull/saves.zip");
             pullReq.Headers.Add("X-Upload-Token", token);
             using HttpResponseMessage pullResp = await http.SendAsync(pullReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            using CancellationTokenRegistration pullReg = ct.Register(() => { try { pullResp.Dispose(); } catch { } });
             if (!pullResp.IsSuccessStatusCode)
             {
                 SetCompletedResult(generation, BuildFailure(FormatHttpFailure(pullResp.StatusCode, await TryReadServerErrorAsync(pullResp, ct).ConfigureAwait(false))));
@@ -164,19 +181,30 @@ public partial class LanPeerClient : RefCounted
                 stagingQueue.SetStagingRoot(stagingRootOverride);
             string stagingRoot = stagingQueue.GetStagingRoot();
             string batchId = Guid.NewGuid().ToString("N");
+            string batchDir = Path.GetFullPath(Path.Combine(stagingRoot, batchId));
 
             await using Stream zipStream = await pullResp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-            if (!ImportStagingQueue.StageStream(
+            long expectedPullBytes = pullResp.Content.Headers.ContentLength ?? -1;
+            (bool stageOk, ImportBatchFilePayload? stagedFile, string stageErr) = await ImportStagingQueue.StageStreamAsync(
                     zipStream,
                     stagingRoot,
                     batchId,
                     "lwsmf_peer_saves.zip",
                     "application/zip",
-                    MaxPullZipBytes,
-                    out ImportBatchFilePayload? stagedFile,
-                    out string stageErr) || stagedFile == null)
+                    expectedPullBytes,
+                    ct,
+                    IdleReadTimeout).ConfigureAwait(false);
+            if (!stageOk || stagedFile == null)
             {
+                CleanupBatchDirSafe(batchDir, stagingRoot);
                 SetCompletedResult(generation, BuildFailure(string.IsNullOrEmpty(stageErr) ? "暂存对方存档失败" : stageErr));
+                return;
+            }
+
+            if (stagedFile.SizeBytes > MaxPullZipBytes)
+            {
+                CleanupBatchDirSafe(batchDir, stagingRoot);
+                SetCompletedResult(generation, BuildFailure("对方存档压缩包体积超过 128 MiB 限制"));
                 return;
             }
 
@@ -191,6 +219,7 @@ public partial class LanPeerClient : RefCounted
             };
             if (!stagingQueue.EnqueueBatch(batch))
             {
+                CleanupBatchDirSafe(batchDir, stagingRoot);
                 SetCompletedResult(generation, BuildFailure(string.IsNullOrEmpty(stagingQueue.LastError) ? "写入导入队列失败" : stagingQueue.LastError));
                 return;
             }
@@ -213,9 +242,12 @@ public partial class LanPeerClient : RefCounted
         {
             SetCompletedResult(generation, BuildFailure($"无法连接到对方设备，请确认双方在同一 Wi-Fi 且未关闭传档页（{ex.Message}）"));
         }
-        catch (Exception ex) when (ex is IOException or InvalidDataException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or ObjectDisposedException)
         {
-            SetCompletedResult(generation, BuildFailure($"拉取对方存档时连接中断: {ex.Message}"));
+            if (ct.IsCancellationRequested)
+                SetCompletedResult(generation, BuildFailure("已取消连接对方设备"));
+            else
+                SetCompletedResult(generation, BuildFailure($"拉取对方存档时连接中断: {ex.Message}"));
         }
         finally
         {
@@ -223,11 +255,64 @@ public partial class LanPeerClient : RefCounted
         }
     }
 
+    private static void CleanupBatchDirSafe(string batchDir, string stagingRoot)
+    {
+        if (!ImportStagingQueue.IsPathInsideDirectory(batchDir, stagingRoot))
+            return;
+        try
+        {
+            if (Directory.Exists(batchDir))
+                Directory.Delete(batchDir, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static async Task<(bool WithinLimit, byte[] Data)> TryReadBoundedAsync(
+        Stream stream,
+        int maxBytes,
+        CancellationToken ct,
+        TimeSpan idleReadTimeout)
+    {
+        using var ms = new MemoryStream(Math.Min(maxBytes, 4096));
+        byte[] buf = new byte[Math.Min(maxBytes + 1, 8192)];
+        int total = 0;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            int read;
+            using (var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                readCts.CancelAfter(idleReadTimeout);
+                try
+                {
+                    read = await stream.ReadAsync(buf.AsMemory(0, buf.Length), readCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    throw new IOException("读取响应超时");
+                }
+            }
+            if (read <= 0)
+                break;
+            total += read;
+            if (total > maxBytes)
+                return (false, Array.Empty<byte>());
+            ms.Write(buf, 0, read);
+        }
+        return (true, ms.ToArray());
+    }
+
     private static async Task<string> TryReadServerErrorAsync(HttpResponseMessage resp, CancellationToken ct)
     {
         try
         {
-            string raw = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            await using Stream errStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            (bool withinLimit, byte[] bytes) = await TryReadBoundedAsync(errStream, MaxErrorResponseBytes, ct, IdleReadTimeout).ConfigureAwait(false);
+            if (!withinLimit || bytes.Length == 0)
+                return "";
+            string raw = System.Text.Encoding.UTF8.GetString(bytes);
             if (string.IsNullOrWhiteSpace(raw))
                 return "";
             if (raw.TrimStart().StartsWith('{'))
@@ -238,7 +323,7 @@ public partial class LanPeerClient : RefCounted
             }
             return LanPeerDiscoveryProtocol.SanitizeLabel(raw, 120);
         }
-        catch (Exception ex) when (ex is JsonException or IOException or OperationCanceledException)
+        catch (Exception ex) when (ex is JsonException or IOException or OperationCanceledException or ObjectDisposedException)
         {
             return "";
         }

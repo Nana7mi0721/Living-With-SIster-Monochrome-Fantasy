@@ -129,10 +129,25 @@ public partial class LanSaveUploadServer : RefCounted
         {
             int eq = pair.IndexOf('=');
             if (eq <= 0) continue;
-            string k = Uri.UnescapeDataString(pair[..eq].Replace('+', ' '));
+            string k;
+            try
+            {
+                k = Uri.UnescapeDataString(pair[..eq].Replace('+', ' '));
+            }
+            catch (UriFormatException)
+            {
+                continue;
+            }
             if (string.Equals(k, paramName, StringComparison.Ordinal))
             {
-                return Uri.UnescapeDataString(pair[(eq + 1)..].Replace('+', ' '));
+                try
+                {
+                    return Uri.UnescapeDataString(pair[(eq + 1)..].Replace('+', ' '));
+                }
+                catch (UriFormatException)
+                {
+                    return "";
+                }
             }
         }
         return "";
@@ -371,18 +386,29 @@ public partial class LanSaveUploadServer : RefCounted
             "Connection: close\r\n\r\n";
     }
 
-    private static async Task WriteBinaryDownloadResponseAsync(
+    private static async Task WriteFileDownloadResponseAsync(
         NetworkStream stream,
         string fileName,
-        byte[] body,
+        string filePath,
+        long contentLength,
         CancellationToken ct)
     {
-        string header = BuildBinaryDownloadHeaders(fileName, body.Length);
+        string header = BuildBinaryDownloadHeaders(fileName, contentLength);
         byte[] headerBytes = Encoding.ASCII.GetBytes(header);
         await stream.WriteAsync(headerBytes, ct).ConfigureAwait(false);
-        if (body.Length > 0)
+        byte[] buffer = new byte[65536];
+        long remaining = contentLength;
+        await using var fs = new FileStream(filePath, FileMode.Open, System.IO.FileAccess.Read, FileShare.Read, 65536, useAsync: true);
+        while (remaining > 0)
         {
-            await stream.WriteAsync(body, ct).ConfigureAwait(false);
+            int toRead = (int)Math.Min(buffer.Length, remaining);
+            int read = await fs.ReadAsync(buffer.AsMemory(0, toRead), ct).ConfigureAwait(false);
+            if (read <= 0)
+            {
+                break;
+            }
+            await stream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+            remaining -= read;
         }
         await stream.FlushAsync(ct).ConfigureAwait(false);
     }
@@ -483,18 +509,28 @@ public partial class LanSaveUploadServer : RefCounted
         private int _initialPos;
         private readonly int _initialEnd;
         private readonly long _maxTotalBytes;
+        private readonly DateTime _deadlineUtc;
         private long _totalRead;
         private long _chunkRemaining;
         private bool _needChunkCrlf;
         private bool _eof;
 
-        public ChunkedHttpBodyStream(NetworkStream inner, ArraySegment<byte> initial, long maxTotalBytes)
+        public ChunkedHttpBodyStream(NetworkStream inner, ArraySegment<byte> initial, long maxTotalBytes, TimeSpan totalReadTimeout)
         {
             _inner = inner;
             _initialBuffer = initial.Array ?? Array.Empty<byte>();
             _initialPos = initial.Offset;
             _initialEnd = initial.Offset + initial.Count;
             _maxTotalBytes = maxTotalBytes;
+            _deadlineUtc = DateTime.UtcNow + (totalReadTimeout > TimeSpan.Zero ? totalReadTimeout : TimeSpan.FromSeconds(180));
+        }
+
+        private void CheckDeadline()
+        {
+            if (DateTime.UtcNow > _deadlineUtc)
+            {
+                throw new IOException("chunked upload total timeout exceeded");
+            }
         }
 
         public override bool CanRead => true;
@@ -509,6 +545,7 @@ public partial class LanSaveUploadServer : RefCounted
             {
                 return 0;
             }
+            CheckDeadline();
 
             if (_chunkRemaining == 0)
             {
@@ -563,6 +600,7 @@ public partial class LanSaveUploadServer : RefCounted
 
         private int ReadByteRaw()
         {
+            CheckDeadline();
             if (_initialPos < _initialEnd)
             {
                 return _initialBuffer[_initialPos++];

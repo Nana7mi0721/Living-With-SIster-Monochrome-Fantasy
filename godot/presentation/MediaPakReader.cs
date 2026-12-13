@@ -296,8 +296,12 @@ public partial class MediaPakReader : RefCounted
         }
         else
         {
+            // Never call Godot.FileAccess.Close() from the GC finalizer thread; only release pure managed FileStream handles.
             IPakReaderStream? file = Interlocked.Exchange(ref _file, null);
-            file?.Dispose();
+            if (file is FileStreamAdapter)
+            {
+                try { file.Dispose(); } catch { }
+            }
         }
         base.Dispose(disposing);
     }
@@ -405,6 +409,7 @@ public partial class MediaPakReader : RefCounted
                 if (!opened)
                 {
                     _entries.Clear();
+                    _dirs.Clear();
                     _packPath = "";
                     Volatile.Write(ref _file, null);
                     stream?.Dispose();
@@ -482,7 +487,7 @@ public partial class MediaPakReader : RefCounted
             return false;
         lock (_gate)
         {
-            return _dirs.Contains(norm);
+            return _file != null && _dirs.Contains(norm);
         }
     }
 

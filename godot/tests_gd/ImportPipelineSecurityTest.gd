@@ -7,6 +7,7 @@ const _ImportStagingQueue := preload("res://presentation/ImportStagingQueue.cs")
 const _LanSaveUploadServer := preload("res://presentation/LanSaveUploadServer.cs")
 const _LanPeerDiscovery := preload("res://presentation/LanPeerDiscovery.cs")
 const _LanPeerClient := preload("res://presentation/LanPeerClient.cs")
+const _MediaPakReader := preload("res://presentation/MediaPakReader.cs")
 const _IosFilePickerBridge := preload("res://presentation/IosFilePickerBridge.cs")
 const _PlayOverlays := preload("res://presentation_gd/PlayOverlays.gd")
 const _GameRoot := preload("res://presentation_gd/GameRoot.gd")
@@ -145,6 +146,7 @@ func run_suite() -> bool:
 	await _test_lan_peer_discovery_and_pull(temp_root.path_join("lan_peer"), failures)
 	await _test_clipboard_save_code_flow(temp_root.path_join("save_code"), failures)
 	await _test_save_archive_hardening_and_mod_picker_routing(temp_root.path_join("archive_mod"), failures)
+	await _test_lan_client_bounds_and_mediapak_hardening(temp_root.path_join("lan_hardening"), failures)
 
 	_remove_tree(temp_root)
 
@@ -1866,6 +1868,184 @@ func _test_save_archive_hardening_and_mod_picker_routing(root_dir: String, failu
 		failures.append("opening LAN import from Mod Manager must initialize _transfer_save_dir")
 	overlays.close_save_transfer()
 	overlays.queue_free()
+	await get_tree().process_frame
+
+
+func _test_lan_client_bounds_and_mediapak_hardening(work_dir: String, failures: Array[String]) -> void:
+	DirAccess.make_dir_recursive_absolute(work_dir)
+
+	# 1. Corrupt pending_imports.json backs up to .corrupt.* and tampered SHA-256 / forged magic is verified on disk.
+	var q_root := work_dir.path_join("q_corrupt")
+	DirAccess.make_dir_recursive_absolute(q_root)
+	_write_bytes(q_root.path_join("pending_imports.json"), "{not-valid-json".to_utf8_buffer())
+	var q: Object = _ImportStagingQueue.new()
+	q.call("SetStagingRoot", q_root)
+	var polled_corrupt: Array = q.call("PollPendingBatches")
+	if not polled_corrupt.is_empty():
+		failures.append("corrupt pending_imports.json must rebuild empty batch list")
+	var found_corrupt_bak := false
+	for fname in DirAccess.get_files_at(q_root):
+		if str(fname).begins_with("pending_imports.json.corrupt."):
+			found_corrupt_bak = true
+			break
+	if not found_corrupt_bak:
+		failures.append("corrupt pending_imports.json must be backed up to pending_imports.json.corrupt.<ts>")
+
+	var forged_dir := q_root.path_join("forged_batch")
+	DirAccess.make_dir_recursive_absolute(forged_dir)
+	var forged_file := forged_dir.path_join("plain.bin")
+	_write_bytes(forged_file, "NOT_A_ZIP_PAYLOAD".to_utf8_buffer())
+	var bad_sha_json := JSON.stringify({
+		"schema_version": 1,
+		"batch_id": "forged_batch",
+		"source": "lan_http_upload",
+		"timestamp_utc_ms": 1700000000000,
+		"files": [{
+			"staging_path": forged_file,
+			"display_name": "plain.bin",
+			"declared_mime": "application/octet-stream",
+			"detected_magic": "zip",
+			"size_bytes": 17,
+			"sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+		}],
+		"warnings": [],
+	})
+	if bool(q.call("IngestExternalBatchJson", bad_sha_json)):
+		failures.append("IngestExternalBatchJson must reject mismatched external sha256")
+	var forged_magic_json := JSON.stringify({
+		"schema_version": 1,
+		"batch_id": "forged_batch",
+		"source": "lan_http_upload",
+		"timestamp_utc_ms": 1700000000000,
+		"files": [{
+			"staging_path": forged_file,
+			"display_name": "plain.bin",
+			"declared_mime": "application/octet-stream",
+			"detected_magic": "zip",
+			"size_bytes": 17,
+			"sha256": "",
+		}],
+		"warnings": [],
+	})
+	if not bool(q.call("IngestExternalBatchJson", forged_magic_json)):
+		failures.append("IngestExternalBatchJson failed for valid plain file: %s" % str(q.get("LastError")))
+	else:
+		var batches_after: Array = q.call("PollPendingBatches")
+		if batches_after.size() != 1 or str((batches_after[0]["files"] as Array)[0].get("detected_magic", "")) == "zip":
+			failures.append("ValidateExternalBatch must re-probe magic from disk rather than trusting forged 'zip'")
+		q.call("AckImportBatch", "forged_batch")
+
+	# 2. LanSaveUploadServer: malformed %ZZ query token, >32 non-file multipart fields, and 512 MiB Mod HTML copy.
+	var srv: Object = _LanSaveUploadServer.new()
+	srv.call("SetStagingRoot", work_dir.path_join("srv_stage"))
+	srv.call("SetAllowLargeModUploads", true)
+	var start_res: Dictionary = srv.call("StartServer")
+	if bool(start_res.get("ok", false)):
+		var port := int(start_res.get("port", 0))
+		var token := str(start_res.get("token", ""))
+		var bad_esc := _http_exchange(port, "GET /?token=%ZZ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".to_utf8_buffer())
+		if int(bad_esc.get("status", 0)) != 403:
+			failures.append("malformed percent escape in query must return 403 cleanly, got %s" % str(bad_esc))
+		var mod_html := _http_exchange(port, ("GET /?token=%s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n" % token).to_utf8_buffer())
+		var mod_body := str(mod_html.get("body", ""))
+		if not mod_body.contains("上限（512 MiB）") or not mod_body.contains("适用 512 MiB 上限"):
+			failures.append("Mod upload HTML must display dynamic 512 MiB cap in both preflight messages")
+
+		var boundary := "----LwsmfFieldCap"
+		var parts_str := ""
+		for i in range(34):
+			parts_str += "--%s\r\nContent-Disposition: form-data; name=\"f%d\"\r\n\r\nval\r\n" % [boundary, i]
+		parts_str += "--%s--\r\n" % boundary
+		var parts_bytes := parts_str.to_utf8_buffer()
+		var hdr := (
+			"POST /upload HTTP/1.1\r\n"
+			+ "Host: 127.0.0.1:%d\r\n" % port
+			+ "X-Upload-Token: %s\r\n" % token
+			+ "Content-Type: multipart/form-data; boundary=%s\r\n" % boundary
+			+ "Content-Length: %d\r\n" % parts_bytes.size()
+			+ "Connection: close\r\n\r\n"
+		).to_utf8_buffer()
+		var full_req := PackedByteArray()
+		full_req.append_array(hdr)
+		full_req.append_array(parts_bytes)
+		var cap_res := _http_exchange(port, full_req)
+		if int(cap_res.get("status", 0)) != 400:
+			failures.append(">32 non-file multipart fields must be rejected with 400, got %s" % str(cap_res))
+		srv.call("StopServer")
+
+	# 3. LanPeerClient: /api/meta > 64 KiB rejected; hanging /api/pull/saves.zip cancelled swiftly via CancelPull().
+	var mock_tcp := TCPServer.new()
+	if mock_tcp.listen(0, "127.0.0.1") == OK:
+		var mock_port := mock_tcp.get_local_port()
+		var client: Object = _LanPeerClient.new()
+		client.call("StartPullFromPeer", "127.0.0.1", mock_port, "123456", work_dir.path_join("pull_over_meta"))
+		var accepted: StreamPeerTCP = null
+		var wait_conn := Time.get_ticks_msec() + 2000
+		while Time.get_ticks_msec() < wait_conn:
+			if mock_tcp.is_connection_available():
+				accepted = mock_tcp.take_connection()
+				break
+			OS.delay_msec(5)
+		if accepted != null:
+			var big_body := ("{\"ok\":true,\"device_name\":\"" + "A".repeat(70000) + "\"}").to_utf8_buffer()
+			var meta_hdr := ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % big_body.size()).to_utf8_buffer()
+			accepted.put_data(meta_hdr)
+			accepted.put_data(big_body)
+		var over_meta_res: Dictionary = {}
+		var wait_res := Time.get_ticks_msec() + 3000
+		while Time.get_ticks_msec() < wait_res:
+			var polled: Variant = client.call("PollPullResult")
+			if polled is Dictionary and not (polled as Dictionary).is_empty():
+				over_meta_res = polled
+				break
+			OS.delay_msec(10)
+		if accepted != null:
+			accepted.disconnect_from_host()
+		if over_meta_res.is_empty() or bool(over_meta_res.get("ok", true)):
+			failures.append("LanPeerClient must reject /api/meta > 64 KiB: %s" % str(over_meta_res))
+
+		# Hanging pull stream cancelled swiftly by CancelPull().
+		client.call("StartPullFromPeer", "127.0.0.1", mock_port, "123456", work_dir.path_join("pull_cancel"))
+		var meta_peer: StreamPeerTCP = null
+		var pull_peer: StreamPeerTCP = null
+		var c_deadline := Time.get_ticks_msec() + 3000
+		while Time.get_ticks_msec() < c_deadline and pull_peer == null:
+			if mock_tcp.is_connection_available():
+				var p := mock_tcp.take_connection()
+				if meta_peer == null:
+					meta_peer = p
+					var ok_meta := "{\"ok\":true,\"device_name\":\"SlowPeer\",\"save_count\":1}".to_utf8_buffer()
+					meta_peer.put_data(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % ok_meta.size()).to_utf8_buffer())
+					meta_peer.put_data(ok_meta)
+				else:
+					pull_peer = p
+					# Send ZIP header start then stall indefinitely without closing.
+					pull_peer.put_data("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n".to_utf8_buffer())
+					pull_peer.put_data(PackedByteArray([0x50, 0x4B, 0x03, 0x04, 0x14, 0x00]))
+			OS.delay_msec(5)
+		OS.delay_msec(60)
+		var cancel_start := Time.get_ticks_msec()
+		client.call("CancelPull")
+		var cancel_wait := Time.get_ticks_msec() + 2000
+		while bool(client.call("IsPulling")) and Time.get_ticks_msec() < cancel_wait:
+			OS.delay_msec(10)
+		var cancel_elapsed := Time.get_ticks_msec() - cancel_start
+		if bool(client.call("IsPulling")) or cancel_elapsed > 1800:
+			failures.append("CancelPull() must abort hanging pull stream swiftly (pulling=%s elapsed=%dms)" % [str(client.call("IsPulling")), cancel_elapsed])
+		if meta_peer != null:
+			meta_peer.disconnect_from_host()
+		if pull_peer != null:
+			pull_peer.disconnect_from_host()
+		mock_tcp.stop()
+
+	# 4. MediaPakReader: failed Open() clears _dirs and HasDir() returns false.
+	var bad_pak := work_dir.path_join("bad.pak")
+	_write_bytes(bad_pak, "WOLFMPK1_TRUNCATED".to_utf8_buffer())
+	var reader: Object = _MediaPakReader.new()
+	if bool(reader.call("Open", bad_pak)):
+		failures.append("MediaPakReader.Open must reject truncated pak")
+	if bool(reader.call("HasDir", "Picture")) or bool(reader.call("HasDir", "Data")):
+		failures.append("MediaPakReader.HasDir must return false after failed Open()")
 	await get_tree().process_frame
 
 

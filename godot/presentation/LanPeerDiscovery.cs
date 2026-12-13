@@ -62,10 +62,9 @@ public partial class LanPeerDiscovery : RefCounted
             return false;
         }
 
+        Stop();
         lock (_gate)
         {
-            StopUnsafe();
-
             _selfDeviceId = LanPeerDiscoveryProtocol.GenerateEphemeralDeviceId();
             _platform = LanPeerDiscoveryProtocol.NormalizePlatform(
                 string.IsNullOrWhiteSpace(platform) ? DetectDefaultPlatform() : platform);
@@ -101,10 +100,44 @@ public partial class LanPeerDiscovery : RefCounted
 
     public void Stop()
     {
+        CancellationTokenSource? cts;
+        UdpClient? udp;
+        Task? recv;
+        Task? announce;
         lock (_gate)
         {
-            StopUnsafe();
+            cts = _cts;
+            udp = _udp;
+            recv = _receiveTask;
+            announce = _announceTask;
+
+            _cts = null;
+            _udp = null;
+            _receiveTask = null;
+            _announceTask = null;
+            _boundUdpPort = 0;
+            _registry?.Clear();
+            _registry = null;
+            _lastReplyUtcMsByIp.Clear();
         }
+
+        if (cts != null)
+        {
+            try { cts.Cancel(); } catch { }
+        }
+        if (udp != null)
+        {
+            try { udp.Close(); } catch { }
+            try { udp.Dispose(); } catch { }
+        }
+        var tasks = new List<Task>(2);
+        if (recv != null) tasks.Add(recv);
+        if (announce != null) tasks.Add(announce);
+        if (tasks.Count > 0)
+        {
+            try { Task.WaitAll(tasks.ToArray(), 500); } catch { }
+        }
+        cts?.Dispose();
     }
 
     public bool IsRunning()
@@ -215,37 +248,6 @@ public partial class LanPeerDiscovery : RefCounted
         if (disposing)
             Stop();
         base.Dispose(disposing);
-    }
-
-    private void StopUnsafe()
-    {
-        CancellationTokenSource? cts = _cts;
-        UdpClient? udp = _udp;
-        Task? recv = _receiveTask;
-
-        _cts = null;
-        _udp = null;
-        _receiveTask = null;
-        _announceTask = null;
-        _boundUdpPort = 0;
-        _registry?.Clear();
-        _registry = null;
-        _lastReplyUtcMsByIp.Clear();
-
-        if (cts != null)
-        {
-            try { cts.Cancel(); } catch { }
-        }
-        if (udp != null)
-        {
-            try { udp.Close(); } catch { }
-            try { udp.Dispose(); } catch { }
-        }
-        if (recv != null)
-        {
-            try { recv.Wait(150); } catch { }
-        }
-        cts?.Dispose();
     }
 
     private static bool TryCreateBoundUdpClient(int preferredPort, out UdpClient? client, out int boundPort, out string error)
@@ -370,8 +372,21 @@ public partial class LanPeerDiscovery : RefCounted
         if (nowMs - prev < ReplyRateLimitMs)
             return false;
         _lastReplyUtcMsByIp[senderIp] = nowMs;
-        if (_lastReplyUtcMsByIp.Count > 128)
-            _lastReplyUtcMsByIp.Clear();
+        while (_lastReplyUtcMsByIp.Count > 128)
+        {
+            string? oldestKey = null;
+            long oldestTs = long.MaxValue;
+            foreach (KeyValuePair<string, long> kv in _lastReplyUtcMsByIp)
+            {
+                if (kv.Value < oldestTs)
+                {
+                    oldestTs = kv.Value;
+                    oldestKey = kv.Key;
+                }
+            }
+            if (oldestKey == null || !_lastReplyUtcMsByIp.TryRemove(oldestKey, out _))
+                break;
+        }
         return true;
     }
 
