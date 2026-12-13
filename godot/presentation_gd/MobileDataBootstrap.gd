@@ -479,10 +479,9 @@ func _worker_run(job: Dictionary) -> void:
 		src.close()
 		dst.close()
 
-		if FileAccess.file_exists(dst_abs):
-			DirAccess.remove_absolute(dst_abs)
-		if DirAccess.rename_absolute(part_abs, dst_abs) != OK:
-			DirAccess.remove_absolute(part_abs)
+		if not _SaveTransferArchiveScript._commit_part_file(part_abs, dst_abs):
+			if FileAccess.file_exists(part_abs):
+				DirAccess.remove_absolute(part_abs)
 			_finish_worker(false, "无法完成数据文件写入：%s" % logical)
 			return
 

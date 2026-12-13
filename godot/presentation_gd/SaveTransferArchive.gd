@@ -8,20 +8,47 @@ const SAVE_ARCHIVE_MAX_ENTRIES := 256
 const SAVE_ARCHIVE_MAX_ENTRY_BYTES := 32 * 1024 * 1024
 const MAX_VISIBLE_SAVE_SLOTS := 32
 const URI_COPY_CHUNK_BYTES := 1024 * 1024
+const MAX_BACKUP_ARCHIVES := 5
+const MAX_UI_ENTRY_NAME_LEN := 64
+
+
+static func _unique_temp_path(target_abs: String, tag: String = "part") -> String:
+	return "%s.%s.%d.%d.%d.tmp" % [target_abs, tag, OS.get_process_id(), Time.get_ticks_usec(), randi()]
+
+
+static func _truncate_ui_name(raw: String, max_len: int = MAX_UI_ENTRY_NAME_LEN) -> String:
+	var clean := raw.replace("\r", " ").replace("\n", " ")
+	if clean.length() <= max_len:
+		return clean
+	return clean.substr(0, maxi(1, max_len - 1)) + "…"
+
+
+static func _validate_save_dir(save_dir: String) -> String:
+	var clean := save_dir.strip_edges()
+	if clean.is_empty():
+		return "存档目录路径为空，已拒绝写入"
+	var resolved := ProjectSettings.globalize_path(clean) if clean.contains("://") else clean
+	if resolved.strip_edges().is_empty() or not resolved.is_absolute_path():
+		return "存档目录必须为有效绝对路径，已拒绝写入"
+	return ""
 
 
 static func _swap_commit_part_file(part_abs: String, target_abs: String) -> bool:
 	# Fallback for filesystems where rename_absolute cannot overwrite an existing target directly;
 	# isolate the swap suffix so disaster-recovery .bak files are never touched.
-	var swap_abs := "%s.swap.%d.tmp" % [target_abs, Time.get_ticks_usec()]
+	var swap_abs := _unique_temp_path(target_abs, "swap")
 	if FileAccess.file_exists(swap_abs):
-		DirAccess.remove_absolute(swap_abs)
+		if DirAccess.remove_absolute(swap_abs) != OK:
+			DirAccess.remove_absolute(part_abs)
+			return false
 	if DirAccess.rename_absolute(target_abs, swap_abs) != OK:
 		DirAccess.remove_absolute(part_abs)
 		return false
 	if DirAccess.rename_absolute(part_abs, target_abs) != OK:
-		DirAccess.rename_absolute(swap_abs, target_abs)
+		var restore_err := DirAccess.rename_absolute(swap_abs, target_abs)
 		DirAccess.remove_absolute(part_abs)
+		if restore_err != OK:
+			push_warning("[SaveTransferArchive] swap rollback failed for %s (backup kept at %s)" % [target_abs, swap_abs])
 		return false
 	if FileAccess.file_exists(swap_abs):
 		DirAccess.remove_absolute(swap_abs)
@@ -29,6 +56,8 @@ static func _swap_commit_part_file(part_abs: String, target_abs: String) -> bool
 
 
 static func _commit_part_file(part_abs: String, target_abs: String) -> bool:
+	if part_abs.strip_edges().is_empty() or target_abs.strip_edges().is_empty():
+		return false
 	if DirAccess.rename_absolute(part_abs, target_abs) == OK:
 		return true
 	if not FileAccess.file_exists(target_abs):
@@ -38,17 +67,24 @@ static func _commit_part_file(part_abs: String, target_abs: String) -> bool:
 
 
 static func write_bytes_atomic(target_path: String, bytes: PackedByteArray) -> bool:
-	var target_abs := ProjectSettings.globalize_path(target_path) if target_path.contains("://") else target_path
-	var dir_err := DirAccess.make_dir_recursive_absolute(target_abs.get_base_dir())
+	var clean := target_path.strip_edges()
+	if clean.is_empty():
+		return false
+	var target_abs := ProjectSettings.globalize_path(clean) if clean.contains("://") else clean
+	var base_dir := target_abs.get_base_dir()
+	if base_dir.is_empty() or not target_abs.is_absolute_path():
+		return false
+	var dir_err := DirAccess.make_dir_recursive_absolute(base_dir)
 	if dir_err != OK:
 		return false
-	var part_abs := target_abs + ".part"
-	if FileAccess.file_exists(part_abs):
-		DirAccess.remove_absolute(part_abs)
+	var part_abs := _unique_temp_path(target_abs, "part")
 	var f := FileAccess.open(part_abs, FileAccess.WRITE)
 	if f == null:
 		return false
 	var ok := f.store_buffer(bytes) and f.get_error() == OK
+	if ok:
+		f.flush()
+		ok = f.get_error() == OK
 	f.close()
 	if not ok:
 		DirAccess.remove_absolute(part_abs)
@@ -57,17 +93,24 @@ static func write_bytes_atomic(target_path: String, bytes: PackedByteArray) -> b
 
 
 static func write_text_atomic(target_path: String, content: String) -> bool:
-	var target_abs := ProjectSettings.globalize_path(target_path) if target_path.contains("://") else target_path
-	var dir_err := DirAccess.make_dir_recursive_absolute(target_abs.get_base_dir())
+	var clean := target_path.strip_edges()
+	if clean.is_empty():
+		return false
+	var target_abs := ProjectSettings.globalize_path(clean) if clean.contains("://") else clean
+	var base_dir := target_abs.get_base_dir()
+	if base_dir.is_empty() or not target_abs.is_absolute_path():
+		return false
+	var dir_err := DirAccess.make_dir_recursive_absolute(base_dir)
 	if dir_err != OK:
 		return false
-	var part_abs := target_abs + ".part"
-	if FileAccess.file_exists(part_abs):
-		DirAccess.remove_absolute(part_abs)
+	var part_abs := _unique_temp_path(target_abs, "part")
 	var f := FileAccess.open(part_abs, FileAccess.WRITE)
 	if f == null:
 		return false
 	var ok := f.store_string(content) and f.get_error() == OK
+	if ok:
+		f.flush()
+		ok = f.get_error() == OK
 	f.close()
 	if not ok:
 		DirAccess.remove_absolute(part_abs)
@@ -86,8 +129,10 @@ static func _is_ascii_digits(text: String) -> bool:
 
 
 static func is_safe_save_archive_path(entry_name: String) -> bool:
-	var norm := entry_name.replace("\\", "/").strip_edges()
-	if norm.is_empty() or norm.begins_with("/") or norm.ends_with("/"):
+	if entry_name.is_empty() or entry_name != entry_name.strip_edges():
+		return false
+	var norm := entry_name.replace("\\", "/")
+	if norm.begins_with("/") or norm.ends_with("/"):
 		return false
 	if entry_name.to_utf8_buffer().has(0) or norm.contains(":"):
 		return false
@@ -95,7 +140,7 @@ static func is_safe_save_archive_path(entry_name: String) -> bool:
 	if parts.is_empty():
 		return false
 	for part in parts:
-		if part.is_empty() or part == "." or part == "..":
+		if part.is_empty() or part != part.strip_edges() or part == "." or part == "..":
 			return false
 	return true
 
@@ -498,6 +543,9 @@ static func commit_staged_file_to_uri(staged_abs: String, dest_uri: String) -> b
 
 
 static func export_saves_zip(save_dir: String, dest_zip: String) -> Dictionary:
+	var dir_err := _validate_save_dir(save_dir)
+	if not dir_err.is_empty():
+		return {"ok": false, "error": dir_err, "count": 0, "path": ""}
 	var files := save_transfer_files(save_dir)
 	if files.is_empty():
 		return {"ok": false, "error": "当前存档目录没有可导出的存档文件", "count": 0, "path": ""}
@@ -513,9 +561,7 @@ static func export_saves_zip(save_dir: String, dest_zip: String) -> Dictionary:
 			target_abs = ProjectSettings.globalize_path(target_abs)
 		if DirAccess.make_dir_recursive_absolute(target_abs.get_base_dir()) != OK:
 			return {"ok": false, "error": "无法创建导出目录", "count": 0, "path": ""}
-	var tmp_zip := target_abs + ".tmp"
-	if FileAccess.file_exists(tmp_zip):
-		DirAccess.remove_absolute(tmp_zip)
+	var tmp_zip := _unique_temp_path(target_abs, "zip")
 	var packer := ZIPPacker.new()
 	if packer.open(tmp_zip) != OK:
 		return {"ok": false, "error": "无法创建压缩包文件", "count": 0, "path": ""}
@@ -578,16 +624,34 @@ static func _preflight_zip_central_directory(zip_path: String) -> Dictionary:
 		return {"ok": false, "error": "无效的 ZIP 压缩包目录"}
 	var eocd_tail_off := -1
 	var eocd_pos := -1
+	var valid_eocd_count := 0
+	var extra_eocd_positions: Array[int] = []
 	for i in range(tail.size() - 22, -1, -1):
 		if tail[i] == 0x50 and tail[i + 1] == 0x4B and tail[i + 2] == 0x05 and tail[i + 3] == 0x06:
 			var comment_len := _u16le(tail, i + 20)
 			if i + 22 + comment_len == tail.size():
-				eocd_tail_off = i
-				eocd_pos = search_start + i
-				break
+				valid_eocd_count += 1
+				if eocd_pos < 0:
+					eocd_tail_off = i
+					eocd_pos = search_start + i
+			elif eocd_pos >= 0:
+				extra_eocd_positions.append(i)
 	if eocd_pos < 0:
 		f.close()
 		return {"ok": false, "error": "无效的 ZIP 压缩包目录"}
+	if valid_eocd_count > 1:
+		f.close()
+		return {"ok": false, "error": "检测到异常多 EOCD 签名，已拒绝可疑 ZIP 压缩包"}
+	for alt_off in extra_eocd_positions:
+		var alt_pos := search_start + alt_off
+		var alt_cd_size := _u32le(tail, alt_off + 12)
+		var alt_cd_off := _u32le(tail, alt_off + 16)
+		if alt_cd_size > 0 and alt_cd_off >= 0 and alt_cd_off + alt_cd_size <= alt_pos:
+			f.seek(alt_cd_off)
+			var sig := f.get_buffer(4)
+			if sig.size() == 4 and sig[0] == 0x50 and sig[1] == 0x4B and sig[2] == 0x01 and sig[3] == 0x02:
+				f.close()
+				return {"ok": false, "error": "检测到异常多 EOCD 签名，已拒绝可疑 ZIP 压缩包"}
 	var disk_num := _u16le(tail, eocd_tail_off + 4)
 	var cd_disk := _u16le(tail, eocd_tail_off + 6)
 	var cd_total := _u16le(tail, eocd_tail_off + 10)
@@ -631,6 +695,14 @@ static func _preflight_zip_central_directory(zip_path: String) -> Dictionary:
 	if cd_size <= 0 or cd_offset < 0 or cd_offset > cd_limit or cd_size > cd_limit - cd_offset or cd_size > SAVE_ARCHIVE_MAX_BYTES:
 		f.close()
 		return {"ok": false, "error": "ZIP 中央目录边界无效"}
+	# Reject an appended secondary EOCD hiding inside the archive comment or trailing region after CD.
+	var cd_end_in_tail := maxi(0, (cd_offset + cd_size) - search_start)
+	for j in range(cd_end_in_tail, tail.size() - 21):
+		if j == eocd_tail_off:
+			continue
+		if tail[j] == 0x50 and tail[j + 1] == 0x4B and tail[j + 2] == 0x05 and tail[j + 3] == 0x06:
+			f.close()
+			return {"ok": false, "error": "检测到异常多 EOCD 签名，已拒绝可疑 ZIP 压缩包"}
 	f.seek(cd_offset)
 	var cd_buf := f.get_buffer(cd_size)
 	f.close()
@@ -639,6 +711,7 @@ static func _preflight_zip_central_directory(zip_path: String) -> Dictionary:
 
 	var pos := 0
 	var total_uncompressed := 0
+	var entry_sizes: Dictionary = {}
 	for _idx in range(cd_total):
 		if pos + 46 > cd_buf.size():
 			return {"ok": false, "error": "ZIP 中央目录损坏"}
@@ -674,11 +747,12 @@ static func _preflight_zip_central_directory(zip_path: String) -> Dictionary:
 		if entry_name.ends_with("/"):
 			continue
 		if uncomp_size < 0 or uncomp_size > SAVE_ARCHIVE_MAX_ENTRY_BYTES:
-			return {"ok": false, "error": "单个文件超过 32 MiB 上限：%s" % entry_name}
+			return {"ok": false, "error": "单个文件超过 32 MiB 上限：%s" % _truncate_ui_name(entry_name)}
 		total_uncompressed += uncomp_size
 		if total_uncompressed > SAVE_ARCHIVE_MAX_BYTES:
 			return {"ok": false, "error": "解压总大小超过 256 MiB 上限"}
-	return {"ok": true, "total_uncompressed": total_uncompressed}
+		entry_sizes[entry_name] = uncomp_size
+	return {"ok": true, "total_uncompressed": total_uncompressed, "entry_sizes": entry_sizes}
 
 
 static func _check_single_file_size(path: String) -> Dictionary:
@@ -739,16 +813,21 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 	var seen_targets: Dictionary = {}
 	var total_uncompressed := 0
 
+	var cd_sizes: Dictionary = cd_check.get("entry_sizes", {})
 	for entry_name in entries:
 		if entry_name.ends_with("/") or is_ignorable_save_archive_entry(entry_name):
 			continue
 		if not is_valid_save_archive_entry(entry_name):
 			reader.close()
-			return {"ok": false, "error": "压缩包包含不支持或非法的路径：%s" % entry_name}
+			return {"ok": false, "error": "压缩包包含不支持或非法的路径：%s" % _truncate_ui_name(entry_name)}
+		var declared_size := int(cd_sizes.get(entry_name, -1))
+		if declared_size < 0 or declared_size > SAVE_ARCHIVE_MAX_ENTRY_BYTES:
+			reader.close()
+			return {"ok": false, "error": "单个文件超过 32 MiB 上限或目录不一致：%s" % _truncate_ui_name(entry_name)}
 		var data := reader.read_file(entry_name)
 		if data.size() > SAVE_ARCHIVE_MAX_ENTRY_BYTES:
 			reader.close()
-			return {"ok": false, "error": "单个文件超过 32 MiB 上限：%s" % entry_name}
+			return {"ok": false, "error": "单个文件超过 32 MiB 上限：%s" % _truncate_ui_name(entry_name)}
 		total_uncompressed += data.size()
 		if total_uncompressed > SAVE_ARCHIVE_MAX_BYTES:
 			reader.close()
@@ -1088,6 +1167,7 @@ static func inspect_import_file(path: String, session_ctrl: Object = null, save_
 			"slots": slots,
 			"suggested_slot": suggested_slot,
 			"has_system": not system_entries.is_empty(),
+			"has_quicksave": has_quicksave,
 			"thumbnail_count": thumb_entries.size(),
 			"single_entry_name": single_entry,
 			"single_thumbnail_entry": single_thumb,
@@ -1304,9 +1384,12 @@ static func inspect_import_file(path: String, session_ctrl: Object = null, save_
 
 
 static func _snapshot_save_dir(save_dir: String) -> Dictionary:
-	var snap_dir := ProjectSettings.globalize_path("user://cache/rollback_%d" % Time.get_ticks_usec())
+	var dir_err := _validate_save_dir(save_dir)
+	if not dir_err.is_empty():
+		return {"ok": false, "dir": "", "files": PackedStringArray(), "error": dir_err}
+	var snap_dir := ProjectSettings.globalize_path("user://cache/rollback_%d_%d" % [Time.get_ticks_usec(), randi() & 0xFFFF])
 	if DirAccess.make_dir_recursive_absolute(snap_dir) != OK:
-		return {"ok": false, "dir": snap_dir, "files": PackedStringArray()}
+		return {"ok": false, "dir": snap_dir, "files": PackedStringArray(), "error": "无法创建回滚目录"}
 	var existing := save_transfer_files(save_dir)
 	var ok := true
 	for name in existing:
@@ -1320,34 +1403,103 @@ static func _snapshot_save_dir(save_dir: String) -> Dictionary:
 		if not read_ok or not write_bytes_atomic(snap_dir.path_join(name), raw):
 			ok = false
 			break
-	return {"ok": ok, "dir": snap_dir, "files": existing}
+	return {"ok": ok, "dir": snap_dir, "files": existing, "error": "" if ok else "快照复制失败"}
 
 
-static func _rollback_save_dir(save_dir: String, snap: Dictionary) -> bool:
+static func _rollback_save_dir_detailed(save_dir: String, snap: Dictionary) -> Dictionary:
 	var snap_dir := str(snap.get("dir", ""))
+	var dir_err := _validate_save_dir(save_dir)
+	if not dir_err.is_empty():
+		return {"ok": false, "error": dir_err, "snapshot_dir": snap_dir}
 	if not bool(snap.get("ok", false)) or snap_dir.is_empty() or not DirAccess.dir_exists_absolute(snap_dir):
-		return false
+		return {"ok": false, "error": "回滚快照不可用或已被删除", "snapshot_dir": snap_dir}
 	var orig_files: PackedStringArray = snap.get("files", PackedStringArray())
 	var current_files := save_transfer_files(save_dir)
-	var restore_ok := true
+	var failed_steps: PackedStringArray = PackedStringArray()
 	for cur_name in current_files:
 		if not orig_files.has(cur_name):
 			if DirAccess.remove_absolute(save_dir.path_join(cur_name)) != OK:
-				restore_ok = false
+				failed_steps.append("删除新增文件失败：%s" % cur_name)
 	for orig_name in orig_files:
 		var src_path := snap_dir.path_join(orig_name)
 		var src := FileAccess.open(src_path, FileAccess.READ)
 		if src == null:
-			restore_ok = false
+			failed_steps.append("读取快照失败：%s" % orig_name)
 			continue
 		var raw := src.get_buffer(src.get_length())
 		var read_ok := src.get_error() == OK or src.eof_reached()
 		src.close()
 		if not read_ok or not write_bytes_atomic(save_dir.path_join(orig_name), raw):
-			restore_ok = false
-	if restore_ok:
+			failed_steps.append("恢复文件失败：%s" % orig_name)
+	if failed_steps.is_empty():
 		remove_dir_recursive(snap_dir)
-	return restore_ok
+		return {"ok": true, "error": "", "snapshot_dir": ""}
+	return {
+		"ok": false,
+		"error": "；".join(failed_steps),
+		"snapshot_dir": snap_dir,
+	}
+
+
+static func _rollback_save_dir(save_dir: String, snap: Dictionary) -> bool:
+	return bool(_rollback_save_dir_detailed(save_dir, snap).get("ok", false))
+
+
+static func prune_backup_archives(backup_dir: String, max_keep: int = MAX_BACKUP_ARCHIVES) -> int:
+	if backup_dir.strip_edges().is_empty() or max_keep < 0:
+		return 0
+	var abs_dir := ProjectSettings.globalize_path(backup_dir) if backup_dir.contains("://") else backup_dir
+	if not DirAccess.dir_exists_absolute(abs_dir):
+		return 0
+	var entries: Array[Dictionary] = []
+	for fname in DirAccess.get_files_at(abs_dir):
+		var s := str(fname)
+		if s.begins_with("pre_import_backup_") and s.ends_with(".zip"):
+			var full := abs_dir.path_join(s)
+			entries.append({"name": s, "path": full, "mtime": FileAccess.get_modified_time(full)})
+	if entries.size() <= max_keep:
+		return 0
+	entries.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		var ma := int(a["mtime"])
+		var mb := int(b["mtime"])
+		if ma != mb:
+			return ma > mb
+		return str(a["name"]) > str(b["name"])
+	)
+	var removed := 0
+	for i in range(max_keep, entries.size()):
+		if DirAccess.remove_absolute(str(entries[i]["path"])) == OK:
+			removed += 1
+	return removed
+
+
+static func cleanup_stale_transfer_caches(save_dir: String = "", max_backups: int = MAX_BACKUP_ARCHIVES) -> void:
+	var cache_root := ProjectSettings.globalize_path("user://cache")
+	if DirAccess.dir_exists_absolute(cache_root):
+		prune_backup_archives(cache_root.path_join("backup"), max_backups)
+		for dname in DirAccess.get_directories_at(cache_root):
+			var ds := str(dname)
+			if ds.begins_with("rollback_") or ds.begins_with("single_stage_") \
+					or ds.begins_with("retail_export_") or ds.begins_with("format_export_"):
+				remove_dir_recursive(cache_root.path_join(ds))
+		for fname in DirAccess.get_files_at(cache_root):
+			var fs := str(fname)
+			if fs.begins_with("inspect_") or fs.begins_with("single_"):
+				DirAccess.remove_absolute(cache_root.path_join(fs))
+	if not save_dir.strip_edges().is_empty():
+		var save_abs := ProjectSettings.globalize_path(save_dir) if save_dir.contains("://") else save_dir
+		if DirAccess.dir_exists_absolute(save_abs):
+			for sd in DirAccess.get_directories_at(save_abs):
+				if str(sd).begins_with(".import_stage_"):
+					remove_dir_recursive(save_abs.path_join(str(sd)))
+
+
+static func _remove_stale_slot_thumbnail(save_dir: String, slot: int) -> void:
+	if slot < 1 or slot > MAX_VISIBLE_SAVE_SLOTS:
+		return
+	var thumb_abs := save_dir.path_join("save%d.jpg" % slot)
+	if FileAccess.file_exists(thumb_abs):
+		DirAccess.remove_absolute(thumb_abs)
 
 
 static func _session_matches_save_dir(session_ctrl: Object, save_dir: String) -> bool:
@@ -1384,6 +1536,9 @@ static func _import_system_file_via_session(tmp_path: String, orig_leaf_lower: S
 
 
 static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: String, session_ctrl: Object = null) -> Dictionary:
+	var dir_err := _validate_save_dir(save_dir)
+	if not dir_err.is_empty():
+		return {"ok": false, "error": dir_err, "imported": 0, "backup_path": "", "rolled_back": false}
 	var check := inspect_save_zip(zip_path, save_dir, session_ctrl)
 	if not bool(check.get("ok", false)):
 		return check
@@ -1393,6 +1548,7 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 		var bak_res := export_saves_zip(save_dir, bak_target)
 		if bool(bak_res.get("ok", false)):
 			backup_path = str(bak_res.get("path", ""))
+			prune_backup_archives(backup_dir)
 
 	var snap := _snapshot_save_dir(save_dir)
 	var snap_dir := str(snap.get("dir", ""))
@@ -1429,6 +1585,8 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 	ordered_entries.append_array(system_entries)
 
 	var imported := 0
+	var imported_slots: Dictionary = {}
+	var imported_thumb_slots: Dictionary = {}
 	var issues: Array[String] = _to_string_array(check.get("issues", []))
 	var fail_error := ""
 	var matched_session: Object = session_ctrl if _session_matches_save_dir(session_ctrl, save_dir) else null
@@ -1448,12 +1606,13 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 				_append_unique_strings(issues, ["已跳过超出 %d 槽显示上限的缩略图 save%d.jpg" % [MAX_VISIBLE_SAVE_SLOTS, thumb_slot]])
 				continue
 			if not is_valid_jpeg_bytes(data):
-				issues.append("跳过无效缩略图：%s" % leaf)
+				issues.append("跳过无效缩略图：%s" % _truncate_ui_name(leaf))
 				continue
 			var thumb_name := "save%d.jpg" % thumb_slot
 			if not write_bytes_atomic(save_dir.path_join(thumb_name), data):
 				fail_error = "写入缩略图失败：%s" % thumb_name
 				break
+			imported_thumb_slots[thumb_slot] = true
 			imported += 1
 			continue
 
@@ -1463,7 +1622,7 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 		if leaf_lower == "hbox_localstorage.json":
 			var tmp_bundle := stage_dir.path_join("bundle_%d.json" % imported)
 			if not write_bytes_atomic(tmp_bundle, data):
-				fail_error = "暂存 HBOX 存档包失败：%s" % leaf
+				fail_error = "暂存 HBOX 存档包失败：%s" % _truncate_ui_name(leaf)
 				break
 			if matched_session == null or not matched_session.has_method("ImportHboxBundleToSaveDir"):
 				fail_error = "当前会话不支持 HBOX 存档包导入"
@@ -1474,6 +1633,8 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 				var b_err := str(raw_err) if raw_err != null else ""
 				fail_error = "导入 HBOX 存档包失败：%s" % (b_err if not b_err.is_empty() else "HBOX 存档包内没有可导入的有效存档")
 				break
+			for h_slot in _to_int_array(check.get("slots", [])):
+				imported_slots[h_slot] = true
 			imported += b_cnt
 			continue
 
@@ -1488,7 +1649,7 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 			var tmp_name := ("file%d.rpgsave" % slot_num) if (ext == "rpgsave" and slot_num > 0) else ("apply_%d.%s" % [imported, ext])
 			var tmp_file := stage_dir.path_join(tmp_name)
 			if not write_bytes_atomic(tmp_file, data):
-				fail_error = "暂存存档失败：%s" % leaf
+				fail_error = "暂存存档失败：%s" % _truncate_ui_name(leaf)
 				break
 			var res: Dictionary
 			if is_system_entry_name(leaf_lower):
@@ -1498,19 +1659,22 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 				res = _import_system_file_via_session(tmp_file, leaf_lower, sys_target, matched_session)
 			else:
 				if slot_num <= 0:
-					res = {"ok": false, "error": "非法存档槽位号：%s" % leaf}
+					res = {"ok": false, "error": "非法存档槽位号：%s" % _truncate_ui_name(leaf)}
 				else:
 					res = _import_slot_file_via_session(tmp_file, slot_num, ext == "sav", matched_session)
 			DirAccess.remove_absolute(tmp_file)
 			if not bool(res.get("ok", false)):
-				fail_error = "导入存档 %s 失败：%s" % [leaf, str(res.get("error", "未知错误"))]
+				fail_error = "导入存档 %s 失败：%s" % [_truncate_ui_name(leaf), str(res.get("error", "未知错误"))]
 				break
+			if slot_num > 0:
+				imported_slots[slot_num] = true
 			imported += 1
 			continue
 
 		var sys_json := retail_system_target_name(leaf_lower)
+		var json_slot := -1
 		if sys_json.is_empty() and leaf_lower != "quicksave.json":
-			var json_slot := slot_from_entry_name(leaf_lower)
+			json_slot = slot_from_entry_name(leaf_lower)
 			if json_slot > MAX_VISIBLE_SAVE_SLOTS:
 				_append_unique_strings(issues, ["已跳过超出 %d 槽显示上限的存档 save_%02d" % [MAX_VISIBLE_SAVE_SLOTS, json_slot]])
 				continue
@@ -1518,21 +1682,29 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 		if not write_bytes_atomic(save_dir.path_join(target_leaf), data):
 			fail_error = "写入存档文件失败：%s" % target_leaf
 			break
+		if json_slot > 0:
+			imported_slots[json_slot] = true
 		imported += 1
 
 	reader.close()
 	remove_dir_recursive(stage_dir)
 
 	if not fail_error.is_empty():
-		var rolled_back := _rollback_save_dir(save_dir, snap)
+		var rb := _rollback_save_dir_detailed(save_dir, snap)
 		return {
 			"ok": false,
 			"error": fail_error,
 			"imported": 0,
 			"backup_path": backup_path,
-			"rolled_back": rolled_back,
+			"rolled_back": bool(rb.get("ok", false)),
+			"rollback_error": str(rb.get("error", "")),
+			"rollback_dir": str(rb.get("snapshot_dir", "")),
 			"issues": issues,
 		}
+
+	for imp_slot in imported_slots.keys():
+		if not imported_thumb_slots.has(imp_slot):
+			_remove_stale_slot_thumbnail(save_dir, int(imp_slot))
 
 	remove_dir_recursive(snap_dir)
 	return {
@@ -1541,18 +1713,25 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 		"imported": imported,
 		"backup_path": backup_path,
 		"rolled_back": false,
+		"rollback_error": "",
+		"rollback_dir": "",
 		"issues": issues,
 	}
 
 
 static func apply_single_import_to_slot(inspect_info: Dictionary, path: String, target_slot: int, save_dir: String, session_ctrl: Object = null) -> Dictionary:
+	var dir_err := _validate_save_dir(save_dir)
+	if not dir_err.is_empty():
+		return {"ok": false, "error": dir_err, "imported": 0}
 	if target_slot < 1 or target_slot > MAX_VISIBLE_SAVE_SLOTS:
 		return {"ok": false, "error": "目标栏位必须在 1..%d 之间" % MAX_VISIBLE_SAVE_SLOTS, "imported": 0}
 	var source_kind := str(inspect_info.get("source_kind", "file"))
+	var cd_sizes: Dictionary = {}
 	if source_kind == "zip":
 		var cd_check := _preflight_zip_central_directory(path)
 		if not bool(cd_check.get("ok", false)):
 			return {"ok": false, "error": str(cd_check.get("error", "无法解析压缩包")), "imported": 0}
+		cd_sizes = cd_check.get("entry_sizes", {})
 	else:
 		var size_check := _check_single_file_size(path)
 		if not bool(size_check.get("ok", false)):
@@ -1574,6 +1753,15 @@ static func apply_single_import_to_slot(inspect_info: Dictionary, path: String, 
 		if entry_name.is_empty():
 			remove_dir_recursive(snap_dir)
 			return {"ok": false, "error": "压缩包缺少单存档条目", "imported": 0}
+		var decl_entry := int(cd_sizes.get(entry_name, -1))
+		if decl_entry < 0 or decl_entry > SAVE_ARCHIVE_MAX_ENTRY_BYTES:
+			remove_dir_recursive(snap_dir)
+			return {"ok": false, "error": "单个文件超过 32 MiB 上限或目录不一致", "imported": 0}
+		if not thumb_entry.is_empty():
+			var decl_thumb := int(cd_sizes.get(thumb_entry, -1))
+			if decl_thumb < 0 or decl_thumb > SAVE_ARCHIVE_MAX_ENTRY_BYTES:
+				remove_dir_recursive(snap_dir)
+				return {"ok": false, "error": "缩略图超过 32 MiB 上限或目录不一致", "imported": 0}
 		var reader := ZIPReader.new()
 		if reader.open(path) != OK:
 			remove_dir_recursive(snap_dir)
@@ -1584,7 +1772,9 @@ static func apply_single_import_to_slot(inspect_info: Dictionary, path: String, 
 		for z_entry in reader.get_files():
 			if not z_entry.ends_with("/") and is_valid_save_archive_entry(z_entry) \
 					and z_entry.replace("\\", "/").get_file().to_lower() == "global.rpgsave":
-				global_bytes = reader.read_file(z_entry)
+				var decl_g := int(cd_sizes.get(z_entry, -1))
+				if decl_g >= 0 and decl_g <= SAVE_ARCHIVE_MAX_ENTRY_BYTES:
+					global_bytes = reader.read_file(z_entry)
 				break
 		reader.close()
 		if save_bytes.size() > SAVE_ARCHIVE_MAX_ENTRY_BYTES or thumb_bytes.size() > SAVE_ARCHIVE_MAX_ENTRY_BYTES \
@@ -1630,8 +1820,15 @@ static func apply_single_import_to_slot(inspect_info: Dictionary, path: String, 
 				err = "暂存存档文件失败"
 			remove_dir_recursive(tmp_dir)
 		if not ok:
-			_rollback_save_dir(save_dir, snap)
-			return {"ok": false, "error": err if not err.is_empty() else "单存档导入失败", "imported": 0}
+			var rb1 := _rollback_save_dir_detailed(save_dir, snap)
+			return {
+				"ok": false,
+				"error": err if not err.is_empty() else "单存档导入失败",
+				"imported": 0,
+				"rolled_back": bool(rb1.get("ok", false)),
+				"rollback_error": str(rb1.get("error", "")),
+				"rollback_dir": str(rb1.get("snapshot_dir", "")),
+			}
 		if not thumb_bytes.is_empty():
 			if is_valid_jpeg_bytes(thumb_bytes):
 				var thumb_target := save_dir.path_join("save%d.jpg" % target_slot)
@@ -1641,6 +1838,8 @@ static func apply_single_import_to_slot(inspect_info: Dictionary, path: String, 
 					issues.append("缩略图写入失败，已保留存档本体")
 			else:
 				issues.append("包内缩略图不是有效 JPEG，已跳过")
+		if not thumb_imported:
+			_remove_stale_slot_thumbnail(save_dir, target_slot)
 		remove_dir_recursive(snap_dir)
 		return {
 			"ok": true,
@@ -1672,8 +1871,16 @@ static func apply_single_import_to_slot(inspect_info: Dictionary, path: String, 
 		notice = str(fres.get("notice", ""))
 
 	if not ok_file:
-		_rollback_save_dir(save_dir, snap)
-		return {"ok": false, "error": err_file if not err_file.is_empty() else "导入存档失败", "imported": 0}
+		var rb2 := _rollback_save_dir_detailed(save_dir, snap)
+		return {
+			"ok": false,
+			"error": err_file if not err_file.is_empty() else "导入存档失败",
+			"imported": 0,
+			"rolled_back": bool(rb2.get("ok", false)),
+			"rollback_error": str(rb2.get("error", "")),
+			"rollback_dir": str(rb2.get("snapshot_dir", "")),
+		}
+	_remove_stale_slot_thumbnail(save_dir, target_slot)
 	remove_dir_recursive(snap_dir)
 	return {
 		"ok": true,
@@ -1687,6 +1894,9 @@ static func apply_single_import_to_slot(inspect_info: Dictionary, path: String, 
 
 
 static func apply_system_import(path: String, orig_leaf: String, save_dir: String, session_ctrl: Object = null, inspect_info: Dictionary = {}) -> Dictionary:
+	var dir_err := _validate_save_dir(save_dir)
+	if not dir_err.is_empty():
+		return {"ok": false, "error": dir_err, "imported": 0, "target": "", "notice": ""}
 	var source_kind := str(inspect_info.get("source_kind", "file"))
 	if source_kind == "zip":
 		return apply_save_zip(path, save_dir, ProjectSettings.globalize_path("user://cache/backup"), session_ctrl)
@@ -1727,8 +1937,17 @@ static func apply_system_import(path: String, orig_leaf: String, save_dir: Strin
 		err = str(res.get("error", ""))
 		notice = str(res.get("notice", ""))
 	if not ok:
-		_rollback_save_dir(save_dir, snap)
-		return {"ok": false, "error": err if not err.is_empty() else "系统档导入失败", "imported": 0, "target": sys_target, "notice": notice}
+		var rb3 := _rollback_save_dir_detailed(save_dir, snap)
+		return {
+			"ok": false,
+			"error": err if not err.is_empty() else "系统档导入失败",
+			"imported": 0,
+			"target": sys_target,
+			"notice": notice,
+			"rolled_back": bool(rb3.get("ok", false)),
+			"rollback_error": str(rb3.get("error", "")),
+			"rollback_dir": str(rb3.get("snapshot_dir", "")),
+		}
 	remove_dir_recursive(snap_dir)
 	return {
 		"ok": true,

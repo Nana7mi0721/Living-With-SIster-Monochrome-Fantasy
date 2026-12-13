@@ -25,6 +25,7 @@ signal save_page_transfer_requested
 signal drawer_action_requested(action: String)
 signal mod_manager_closed
 signal mods_reload_requested
+signal mods_save_and_reload_requested
 signal mod_imported(mod_name: String, has_scripts: bool)
 signal bg_resume_continue_requested
 signal bg_resume_dismiss_requested
@@ -270,6 +271,17 @@ var _mods_dirty := false
 var _mods_safe_boot_triggered := false
 var _mods_safe_boot_manual := false
 var _mods_picker_active := false
+var _mods_in_gameplay := false
+var _mods_confirm_root: Control
+var _mods_confirm_body_label: Label
+var _mods_confirm_save_reload_btn: Button
+var _mods_confirm_ok_btn: Button
+var _mods_confirm_cancel_btn: Button
+var _mods_confirm_open := false
+var _mods_confirm_kind := ""
+var _mods_confirm_mod_id := ""
+var _mods_confirm_mod_name := ""
+var _pending_picker_owner := ""
 var _safe_boot_root: Control
 var _safe_boot_body_label: Label
 var _safe_boot_open := false
@@ -920,12 +932,39 @@ func confirm_title_confirm() -> bool:
 	return true
 
 
+func pending_picker_owner() -> String:
+	return _pending_picker_owner
+
+
+func clear_pending_picker_owner() -> void:
+	_pending_picker_owner = ""
+
+
+func set_transfer_context(save_dir: String, session_ctrl: Object = null) -> void:
+	if not save_dir.strip_edges().is_empty():
+		_transfer_save_dir = save_dir
+	if session_ctrl != null:
+		_transfer_session = session_ctrl
+
+
 func is_modal_open() -> bool:
-	return _backlog_open or _title_confirm_open or _save_confirm_open or _quit_confirm_open or _transfer_open or _mods_open or _safe_boot_open or _audio_open or _drawer_open
+	return _backlog_open or _title_confirm_open or _save_confirm_open or _quit_confirm_open or _transfer_open or _mods_open or _mods_confirm_open or _safe_boot_open or _audio_open or _drawer_open
 
 
 func is_blocking_modal_open() -> bool:
-	return _backlog_open or _title_confirm_open or _save_confirm_open or _quit_confirm_open or _transfer_open or _mods_open or _safe_boot_open or _audio_open or fault_modal_visible()
+	return _backlog_open or _title_confirm_open or _save_confirm_open or _quit_confirm_open or _transfer_open or _mods_open or _mods_confirm_open or _safe_boot_open or _audio_open or fault_modal_visible()
+
+
+## True when a modal OTHER than the initiating Android file-picker owner is open.
+func is_blocking_modal_for_picker(picker_owner: String) -> bool:
+	if fault_modal_visible() or _backlog_open or _title_confirm_open or _save_confirm_open \
+			or _quit_confirm_open or _safe_boot_open or _audio_open or _drawer_open or _mods_confirm_open:
+		return true
+	if picker_owner == "mods":
+		return _transfer_open
+	if picker_owner == "transfer":
+		return _mods_open
+	return _transfer_open or _mods_open
 
 
 ## True when a native screen touch at logical [param pos] belongs to PlayOverlays UI

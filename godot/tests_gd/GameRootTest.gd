@@ -4133,6 +4133,39 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	root.router.set_touch_mode_from_host(false)
 	root.router.clear_joypad_state()
 
+	# 26. Android picker owner routing keeps Mod Manager open without bouncing into Save Transfer.
+	var picker_phase_prev: String = root.phase
+	root.phase = "title"
+	root.overlays.open_mod_manager(test_abs.path_join("mods"), null, false, false, test_abs, root.session, false)
+	root.overlays._pending_picker_owner = "mods"
+	if not root._can_present_pending_import_batch():
+		failures.append("_can_present_pending_import_batch must allow picker callback when initiating Mod Manager is open")
+	var fake_mod_zip := test_abs.path_join("not_a_real_mod.zip")
+	var f_mz := FileAccess.open(fake_mod_zip, FileAccess.WRITE)
+	if f_mz != null:
+		f_mz.store_buffer(PackedByteArray([0x50, 0x4B, 0x05, 0x06]))
+		f_mz.close()
+	root._pending_import_batches.clear()
+	root._pending_import_batches.append({
+		"batch_id": "picker_mod_batch_01",
+		"source": "android_picker",
+		"files": [{
+			"staging_path": fake_mod_zip,
+			"display_name": "not_a_real_mod.zip",
+			"detected_magic": "zip",
+			"size_bytes": 4,
+		}],
+	})
+	root._try_present_pending_import_batch()
+	if root.overlays.save_transfer_open():
+		failures.append("mods picker owner batch must route directly to Mod Manager without opening Save Transfer modal")
+	if not root.overlays.mod_manager_open():
+		failures.append("mods picker owner batch must keep Mod Manager open to show import result")
+	root._pending_import_batches.clear()
+	root._active_import_batch_id = ""
+	root.overlays.close_mod_manager()
+	root.phase = picker_phase_prev
+
 	_remove_test_tree(test_abs)
 	remove_child(root)
 	root.queue_free()

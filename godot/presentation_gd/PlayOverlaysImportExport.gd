@@ -376,6 +376,13 @@ func _open_import_batch_confirm(info: Dictionary) -> void:
 			"包含" if bool(info.get("has_system", false)) else "无",
 			int(info.get("thumbnail_count", 0)),
 		])
+		var has_qs := bool(info.get("has_quicksave", false))
+		var zip_sub: Variant = info.get("zip_info", {})
+		if not has_qs and zip_sub is Dictionary:
+			has_qs = bool(zip_sub.get("has_quicksave", false))
+		if has_qs:
+			var qs_exists := not _transfer_save_dir.is_empty() and FileAccess.file_exists(_transfer_save_dir.path_join("quicksave.json"))
+			lines.append("快速存档：包含（将覆盖现有快速存档）" if qs_exists else "快速存档：包含（quicksave.json）")
 	var summary := str(info.get("summary", ""))
 	if not summary.is_empty():
 		lines.append("摘要：%s" % summary)
@@ -735,6 +742,7 @@ func _apply_multi_batch_items(items: Array[Dictionary], backup_dir: String) -> D
 		var bak := export_saves_zip(_transfer_save_dir, backup_dir.path_join("pre_import_backup_%d.zip" % int(Time.get_unix_time_from_system())))
 		if bool(bak.get("ok", false)):
 			backup_path = str(bak.get("path", ""))
+			_SaveTransferArchive.prune_backup_archives(backup_dir)
 
 	var snap := _SaveTransferArchive._snapshot_save_dir(_transfer_save_dir)
 	if not bool(snap.get("ok", false)):
@@ -802,8 +810,16 @@ func _apply_multi_batch_items(items: Array[Dictionary], backup_dir: String) -> D
 				imported += int(sys_res.get("imported", 1))
 
 	if not fail_err.is_empty():
-		_SaveTransferArchive._rollback_save_dir(_transfer_save_dir, snap)
-		return {"ok": false, "count": 0, "error": fail_err, "backup_path": backup_path}
+		var rb := _SaveTransferArchive._rollback_save_dir_detailed(_transfer_save_dir, snap)
+		return {
+			"ok": false,
+			"count": 0,
+			"error": fail_err,
+			"backup_path": backup_path,
+			"rolled_back": bool(rb.get("ok", false)),
+			"rollback_error": str(rb.get("error", "")),
+			"rollback_dir": str(rb.get("snapshot_dir", "")),
+		}
 
 	_SaveTransferArchive.remove_dir_recursive(str(snap.get("dir", "")))
 	return {"ok": true, "count": imported, "error": "", "backup_path": backup_path}
@@ -889,6 +905,9 @@ func _confirm_batch_import() -> void:
 	var count := 0
 	var err := ""
 	var backup_path := ""
+	var rolled_back := true
+	var rollback_error := ""
+	var rollback_dir := ""
 	var batch_issues: Array[String] = _SaveTransferArchive._to_string_array(_pending_import_info.get("issues", []))
 
 	if source_kind == "zip":
@@ -897,12 +916,16 @@ func _confirm_batch_import() -> void:
 		count = int(res.get("imported", 0))
 		err = str(res.get("error", "导入失败"))
 		backup_path = str(res.get("backup_path", ""))
+		rolled_back = bool(res.get("rolled_back", true))
+		rollback_error = str(res.get("rollback_error", ""))
+		rollback_dir = str(res.get("rollback_dir", ""))
 		_SaveTransferArchive._append_unique_strings(batch_issues, _SaveTransferArchive._to_string_array(res.get("issues", [])))
 	elif source_kind == "hbox_bundle":
 		if not _save_transfer_files(_transfer_save_dir).is_empty():
 			var bak := export_saves_zip(_transfer_save_dir, backup_dir.path_join("pre_import_backup_%d.zip" % int(Time.get_unix_time_from_system())))
 			if bool(bak.get("ok", false)):
 				backup_path = str(bak.get("path", ""))
+				_SaveTransferArchive.prune_backup_archives(backup_dir)
 		var hbox_snap := _SaveTransferArchive._snapshot_save_dir(_transfer_save_dir)
 		if not bool(hbox_snap.get("ok", false)):
 			_SaveTransferArchive.remove_dir_recursive(str(hbox_snap.get("dir", "")))
@@ -922,18 +945,27 @@ func _confirm_batch_import() -> void:
 			if ok:
 				_SaveTransferArchive.remove_dir_recursive(str(hbox_snap.get("dir", "")))
 			else:
-				_SaveTransferArchive._rollback_save_dir(_transfer_save_dir, hbox_snap)
+				var hbox_rb := _SaveTransferArchive._rollback_save_dir_detailed(_transfer_save_dir, hbox_snap)
+				rolled_back = bool(hbox_rb.get("ok", false))
+				rollback_error = str(hbox_rb.get("error", ""))
+				rollback_dir = str(hbox_rb.get("snapshot_dir", ""))
 	elif mode == "system_only":
 		var sres := _SaveTransferArchive.apply_system_import(_pending_import_path, _pending_orig_leaf, _transfer_save_dir, _transfer_session, _pending_import_info)
 		ok = bool(sres.get("ok", false))
 		count = int(sres.get("imported", 0))
 		err = str(sres.get("error", "系统档导入失败"))
+		rolled_back = bool(sres.get("rolled_back", true))
+		rollback_error = str(sres.get("rollback_error", ""))
+		rollback_dir = str(sres.get("rollback_dir", ""))
 	elif source_kind == "multi_batch":
 		var mres := _apply_multi_batch_items(_pending_multi_items, backup_dir)
 		ok = bool(mres.get("ok", false))
 		count = int(mres.get("count", 0))
 		err = str(mres.get("error", "批量导入失败"))
 		backup_path = str(mres.get("backup_path", ""))
+		rolled_back = bool(mres.get("rolled_back", true))
+		rollback_error = str(mres.get("rollback_error", ""))
+		rollback_dir = str(mres.get("rollback_dir", ""))
 	else:
 		err = "不支持的批量导入来源"
 
@@ -955,8 +987,18 @@ func _confirm_batch_import() -> void:
 		show_toast("存档导入成功")
 	else:
 		var bak_hint := "（旧档备份保留于：%s）" % backup_path if not backup_path.is_empty() else ""
+		var rb_hint := ""
+		if not rolled_back or not rollback_error.is_empty():
+			rb_hint = "；回滚未完全成功（%s），原始快照保留于：%s" % [
+				rollback_error if not rollback_error.is_empty() else "部分文件未能恢复",
+				rollback_dir if not rollback_dir.is_empty() else "user://cache/rollback_*",
+			]
+			if _transfer_session != null and _transfer_session.has_method("InvalidateSaveCache"):
+				_transfer_session.call("InvalidateSaveCache")
+			_refresh_transfer_listing()
+			save_transfer_imported.emit(0)
 		if _transfer_status != null:
-			_transfer_status.text = "导入失败：%s%s" % [err, bak_hint]
+			_transfer_status.text = "导入失败：%s%s%s" % [err, bak_hint, rb_hint]
 
 
 func _confirm_single_slot_import() -> void:
@@ -964,8 +1006,9 @@ func _confirm_single_slot_import() -> void:
 		_set_transfer_view("main")
 		return
 	var target_slot := clampi(_transfer_selected_slot, 1, MAX_VISIBLE_SAVE_SLOTS)
+	var is_save_code := str(_pending_import_info.get("source_kind", "")) == "save_code" and not _pending_import_save_code.is_empty()
 	var res: Dictionary
-	if str(_pending_import_info.get("source_kind", "")) == "save_code" and not _pending_import_save_code.is_empty():
+	if is_save_code:
 		if _transfer_session != null and _transfer_session.has_method("ImportSaveCodeToSlot"):
 			var raw_res: Variant = _transfer_session.call("ImportSaveCodeToSlot", _pending_import_save_code, target_slot)
 			res = raw_res if raw_res is Dictionary else {"ok": false, "error": "存档码写入失败"}
@@ -982,6 +1025,9 @@ func _confirm_single_slot_import() -> void:
 		if sess_notice != null:
 			notice = str(sess_notice)
 
+	if ok and is_save_code and not _transfer_save_dir.is_empty():
+		_SaveTransferArchive._remove_stale_slot_thumbnail(_transfer_save_dir, target_slot)
+
 	_clear_pending_import()
 	_refresh_transfer_listing()
 	_set_transfer_view("main")
@@ -995,5 +1041,18 @@ func _confirm_single_slot_import() -> void:
 			_transfer_status.text = "已导入至栏位 %02d%s。%s" % [target_slot, thumb_note, notice_note]
 		show_toast("已导入至栏位 %02d" % target_slot)
 	else:
+		var rb_hint := ""
+		var rb_ok := bool(res.get("rolled_back", true))
+		var rb_err := str(res.get("rollback_error", ""))
+		var rb_dir := str(res.get("rollback_dir", ""))
+		if not rb_ok or not rb_err.is_empty():
+			rb_hint = "；回滚未完全成功（%s），原始快照保留于：%s" % [
+				rb_err if not rb_err.is_empty() else "部分文件未能恢复",
+				rb_dir if not rb_dir.is_empty() else "user://cache/rollback_*",
+			]
+			if _transfer_session != null and _transfer_session.has_method("InvalidateSaveCache"):
+				_transfer_session.call("InvalidateSaveCache")
+			_refresh_transfer_listing()
+			save_transfer_imported.emit(0)
 		if _transfer_status != null:
-			_transfer_status.text = "存档导入失败：" + err
+			_transfer_status.text = "存档导入失败：%s%s" % [err, rb_hint]

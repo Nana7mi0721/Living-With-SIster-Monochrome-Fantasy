@@ -144,6 +144,7 @@ func run_suite() -> bool:
 	await _test_track_b_lan_export_and_review_fixes(temp_root.path_join("track_b"), failures)
 	await _test_lan_peer_discovery_and_pull(temp_root.path_join("lan_peer"), failures)
 	await _test_clipboard_save_code_flow(temp_root.path_join("save_code"), failures)
+	await _test_save_archive_hardening_and_mod_picker_routing(temp_root.path_join("archive_mod"), failures)
 
 	_remove_tree(temp_root)
 
@@ -1766,6 +1767,105 @@ func _test_clipboard_save_code_flow(root_dir: String, failures: Array[String]) -
 	overlays.close_save_transfer()
 	overlays.queue_free()
 	host.queue_free()
+	await get_tree().process_frame
+
+
+func _test_save_archive_hardening_and_mod_picker_routing(root_dir: String, failures: Array[String]) -> void:
+	DirAccess.make_dir_recursive_absolute(root_dir)
+	var save_dir := root_dir.path_join("saves")
+	DirAccess.make_dir_recursive_absolute(save_dir)
+
+	# 1. Empty or relative save_dir must be rejected before any write or export.
+	var sample_zip := root_dir.path_join("sample_slot.zip")
+	_write_single_entry_zip(sample_zip, "save_01.json", "{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"vars\":[0]}".to_utf8_buffer())
+	var empty_apply: Dictionary = SaveTransferArchive.apply_save_zip(sample_zip, "", root_dir.path_join("bak"), null)
+	if bool(empty_apply.get("ok", true)):
+		failures.append("apply_save_zip must reject empty save_dir")
+	var rel_apply: Dictionary = SaveTransferArchive.apply_save_zip(sample_zip, "relative_dir", root_dir.path_join("bak"), null)
+	if bool(rel_apply.get("ok", true)):
+		failures.append("apply_save_zip must reject relative save_dir")
+	var empty_exp: Dictionary = SaveTransferArchive.export_saves_zip("", root_dir.path_join("out.zip"))
+	if bool(empty_exp.get("ok", true)):
+		failures.append("export_saves_zip must reject empty save_dir")
+
+	# 2. Dual-EOCD ZIP and leading/trailing whitespace entry paths must be rejected.
+	var valid_bytes := FileAccess.get_file_as_bytes(sample_zip)
+	var dual_eocd_bytes := PackedByteArray()
+	dual_eocd_bytes.append_array(valid_bytes)
+	dual_eocd_bytes.append_array(valid_bytes)
+	var dual_eocd_zip := root_dir.path_join("dual_eocd.zip")
+	_write_bytes(dual_eocd_zip, dual_eocd_bytes)
+	var dual_res: Dictionary = SaveTransferArchive.inspect_save_zip(dual_eocd_zip, save_dir, null)
+	if bool(dual_res.get("ok", true)):
+		failures.append("inspect_save_zip must reject dual-EOCD ZIP archive")
+	if SaveTransferArchive.is_safe_save_archive_path(" save_01.json") or SaveTransferArchive.is_safe_save_archive_path("save_01.json "):
+		failures.append("is_safe_save_archive_path must reject leading or trailing whitespace")
+	if SaveTransferArchive._truncate_ui_name("a".repeat(120)).length() > SaveTransferArchive.MAX_UI_ENTRY_NAME_LEN:
+		failures.append("_truncate_ui_name must cap display names to MAX_UI_ENTRY_NAME_LEN")
+
+	# 3. Backup quota pruning keeps at most MAX_BACKUP_ARCHIVES and sweeps stale rollback/stage dirs.
+	var bak_dir := root_dir.path_join("backup_quota")
+	DirAccess.make_dir_recursive_absolute(bak_dir)
+	for idx in range(7):
+		_write_bytes(bak_dir.path_join("pre_import_backup_170000000%d.zip" % idx), valid_bytes)
+	var pruned: int = SaveTransferArchive.prune_backup_archives(bak_dir, SaveTransferArchive.MAX_BACKUP_ARCHIVES)
+	if pruned != 2:
+		failures.append("prune_backup_archives must prune 2 oldest archives out of 7 (got %d)" % pruned)
+	var stale_stage := save_dir.path_join(".import_stage_old_123")
+	DirAccess.make_dir_recursive_absolute(stale_stage)
+	_write_bytes(stale_stage.path_join("tmp.txt"), "x".to_utf8_buffer())
+	SaveTransferArchive.cleanup_stale_transfer_caches(save_dir)
+	if DirAccess.dir_exists_absolute(stale_stage):
+		failures.append("cleanup_stale_transfer_caches must remove stale .import_stage_* directories")
+
+	# 4. Mod Manager confirmation modals (delete + gameplay reload), LAN context init, and picker owner routing.
+	var overlays = _PlayOverlays.new()
+	add_child(overlays)
+	overlays._lan_staging_root_override = root_dir.path_join("lan_staging")
+	var reload_count := [0]
+	var save_reload_count := [0]
+	overlays.mods_reload_requested.connect(func() -> void: reload_count[0] += 1)
+	overlays.mods_save_and_reload_requested.connect(func() -> void: save_reload_count[0] += 1)
+
+	overlays.open_mod_manager(root_dir.path_join("mods"), null, false, false, save_dir, null, true)
+	if not overlays.is_blocking_modal_for_picker("transfer"):
+		failures.append("open Mod Manager must still block transfer picker owner")
+	if overlays.is_blocking_modal_for_picker("mods"):
+		failures.append("open Mod Manager must NOT block its own mods picker owner")
+
+	# Delete requires secondary confirmation; Esc closes confirmation without closing Mod Manager.
+	overlays._on_mod_delete("fake_mod_id", "FakeMod")
+	if not overlays._mods_confirm_open:
+		failures.append("clicking delete mod must open secondary confirmation dialog")
+	var esc_ev := InputEventKey.new()
+	esc_ev.keycode = KEY_ESCAPE
+	esc_ev.pressed = true
+	overlays._input(esc_ev)
+	if overlays._mods_confirm_open or not overlays.mod_manager_open():
+		failures.append("Esc must dismiss mod confirmation dialog while keeping Mod Manager open")
+
+	# Gameplay reload opens confirmation with save-and-reload vs direct reload.
+	overlays._on_mod_reload_pressed()
+	if not overlays._mods_confirm_open or reload_count[0] != 0:
+		failures.append("reloading mods during gameplay must open confirmation dialog first")
+	overlays._on_mods_confirm_save_and_reload()
+	if save_reload_count[0] != 1 or overlays.mod_manager_open():
+		failures.append("secondary confirm button must emit mods_save_and_reload_requested and close Mod Manager")
+
+	# Title reload (in_gameplay=false) emits directly without confirmation.
+	overlays.open_mod_manager(root_dir.path_join("mods"), null, false, false, save_dir, null, false)
+	overlays._on_mod_reload_pressed()
+	if reload_count[0] != 1 or overlays.mod_manager_open():
+		failures.append("reloading mods on title screen must emit mods_reload_requested directly")
+
+	# Opening LAN import directly from Mod Manager initializes transfer context with non-empty save_dir.
+	overlays._transfer_save_dir = ""
+	overlays.open_mod_manager(root_dir.path_join("mods"), null, false, false, save_dir, null, false)
+	overlays._on_mod_lan_import_pressed()
+	if overlays._transfer_save_dir.strip_edges().is_empty():
+		failures.append("opening LAN import from Mod Manager must initialize _transfer_save_dir")
+	overlays.close_save_transfer()
+	overlays.queue_free()
 	await get_tree().process_frame
 
 

@@ -87,6 +87,11 @@ func close_non_fault_modals() -> void:
 		_transfer_root.visible = false
 	_mods_open = false
 	_mods_picker_active = false
+	_mods_confirm_open = false
+	_mods_confirm_kind = ""
+	_pending_picker_owner = ""
+	if _mods_confirm_root != null:
+		_mods_confirm_root.visible = false
 	if _mods_root != null:
 		_mods_root.visible = false
 	_safe_boot_open = false
@@ -111,6 +116,9 @@ func close_topmost_modal() -> bool:
 		return true
 	if _quit_confirm_open:
 		cancel_quit()
+		return true
+	if _mods_confirm_open:
+		Callable(self, "close_mods_confirm").call()
 		return true
 	if _mods_open:
 		Callable(self, "close_mod_manager").call()
@@ -756,6 +764,8 @@ func close_save_transfer() -> void:
 	if not _transfer_open:
 		return
 	_transfer_open = false
+	if _pending_picker_owner == "transfer":
+		_pending_picker_owner = ""
 	_reset_touch_scroll()
 	stop_lan_upload_server()
 	if not _ios_picker_mode.is_empty():
@@ -1501,6 +1511,7 @@ func _open_file_dialog(mode: String, filters: PackedStringArray, default_name: S
 		var android_importer := _get_android_importer()
 		if android_importer != null:
 			if _android_plugin_can_call(android_importer, "launch_smart_file_picker") and bool(android_importer.call("launch_smart_file_picker")):
+				_pending_picker_owner = "transfer"
 				if _transfer_status != null:
 					_transfer_status.text = "请在文件管理器中选择要导入的存档..."
 				return

@@ -13,6 +13,7 @@ const BootSplashOverlayScript := preload("res://presentation_gd/BootSplashOverla
 const AppPaths := preload("res://presentation_gd/AppPaths.gd")
 const _WolfConst := preload("res://presentation_gd/WolfConst.gd")
 const _PlayOverlays := preload("res://presentation_gd/PlayOverlays.gd")
+const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive.gd")
 const _DisplayAndHotkeyPrefs := preload("res://presentation_gd/DisplayAndHotkeyPrefs.gd")
 const _CrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
 const _GamepadCursorOverlay := preload("res://presentation_gd/GamepadCursorOverlay.gd")
@@ -636,8 +637,12 @@ func _build_overlays() -> void:
 	overlays.quit_cancelled.connect(func() -> void: _arm_modal_release_guard())
 	overlays.save_transfer_closed.connect(_on_save_transfer_closed)
 	overlays.save_transfer_imported.connect(_on_save_transfer_imported)
-	overlays.mod_manager_closed.connect(func() -> void: _arm_modal_release_guard())
+	overlays.mod_manager_closed.connect(func() -> void:
+		_arm_modal_release_guard()
+		if not _pending_import_batches.is_empty() or _has_external_import_sources():
+			call_deferred("poll_pending_import_batches"))
 	overlays.mods_reload_requested.connect(_on_mods_reload_requested)
+	overlays.mods_save_and_reload_requested.connect(_on_mods_save_and_reload_requested)
 	overlays.mod_imported.connect(_on_mod_imported)
 	overlays.import_batch_acknowledged.connect(ack_import_batch)
 	overlays.save_page_return_title_requested.connect(request_return_to_title)
@@ -652,7 +657,7 @@ func _build_overlays() -> void:
 	overlays.audio_mix_changed.connect(_on_audio_mix_changed)
 	overlays.fault_modal_closed.connect(func() -> void:
 		if is_ios_platform() and faulted:
-			overlays.show_fault_modal(_failure_reason(), session != null and session.HasSave)
+			overlays.show_fault_modal(_failure_reason(), _has_any_recovery_save())
 			return
 		_arm_modal_release_guard()
 		_show_toast("错误弹窗已隐藏，按 Esc 或 F12 重新打开"))
@@ -1996,6 +2001,11 @@ func _on_load_completed() -> void:
 	if session != null and bool(session.LoadedFromBackup):
 		status("[SaveBackup] recovered from .bak fallback")
 		_show_toast("主存档已损坏，已自动从上一代备份恢复")
+	if session != null:
+		var load_warn: Variant = session.get("LastLoadWarning")
+		if load_warn != null and not str(load_warn).is_empty():
+			status("[SaveDegraded] " + str(load_warn))
+			_show_toast(str(load_warn), 4500)
 
 
 func _on_clear_pictures() -> void:
@@ -2171,7 +2181,7 @@ func _unhandled_input(event: InputEvent) -> void:
 		return
 	if faulted:
 		if (key.keycode == KEY_ESCAPE or key.keycode == int(_hotkeys.get("return_to_title", KEY_F12))) and overlays != null and not overlays.fault_modal_visible():
-			overlays.show_fault_modal(_failure_reason(), session != null and session.HasSave)
+			overlays.show_fault_modal(_failure_reason(), _has_any_recovery_save())
 			_mark_input_handled()
 		return
 	if phase == "boot" or phase == "setup" or phase == "bootstrap":
@@ -2479,9 +2489,9 @@ func _reset_session_for_rebuild(clear_title_menu: bool = true) -> void:
 
 
 ## Rebuild and restart the title event without touching save slots.
-func restart_title() -> bool:
+func restart_title(clear_bg_resume: bool = true) -> bool:
 	_wake_from_idle_throttle()
-	if session != null:
+	if clear_bg_resume and session != null:
 		session.ClearBgResume()
 	if overlays != null:
 		overlays.hide_bg_resume_banner()
@@ -2498,13 +2508,23 @@ func restart_title() -> bool:
 	frames = 0
 	_accumulator = 0.0
 	phase = "title"
+	if not clear_bg_resume:
+		_refresh_bg_resume_banner_on_title()
 	status("returned to title (progress abandoned, save untouched)")
 	return true
 
 
-## True when live clock RNG is active (windowed play unless opted out via WOLF_LIVE_RNG=0).
+## True when live clock RNG is active (aligned with WolfRng / CoreRuntimeConfig):
+## - WOLF_LIVE_RNG=0 forces deterministic RNG everywhere (including windowed play).
+## - WOLF_LIVE_RNG set to any non-empty value other than "0" enables live RNG everywhere.
+## - When unset, windowed play enables live RNG while headless/CI stays deterministic.
 func _is_live_rng_enabled() -> bool:
-	return DisplayServer.get_name() != "headless" and OS.get_environment("WOLF_LIVE_RNG") != "0"
+	var env_val := OS.get_environment("WOLF_LIVE_RNG").strip_edges()
+	if env_val == "0":
+		return false
+	if not env_val.is_empty():
+		return true
+	return DisplayServer.get_name() != "headless"
 
 
 ## Windowed play seeds live event RNG; headless/CI keeps deterministic stream unless opted in.
@@ -2740,7 +2760,7 @@ func report_fault(reason: String) -> void:
 	if message != null:
 		message.close()
 	if overlays != null:
-		overlays.show_fault_modal(reason, session != null and session.HasSave)
+		overlays.show_fault_modal(reason, _has_any_recovery_save())
 	_record_flight("FAULTED", reason)
 	status("FAULT: %s" % reason)
 	push_error("GameRoot faulted: %s" % reason)
@@ -2902,12 +2922,12 @@ func restart_after_fault() -> bool:
 	if not session.Rebuild():
 		phase = "failed"
 		if overlays != null:
-			overlays.show_fault_modal(vm.FaultReason, session.HasSave)
+			overlays.show_fault_modal(vm.FaultReason, _has_any_recovery_save())
 		return false
 	if not session.StartTitle():
 		phase = "failed"
 		if overlays != null:
-			overlays.show_fault_modal(vm.FaultReason, session.HasSave)
+			overlays.show_fault_modal(vm.FaultReason, _has_any_recovery_save())
 		return false
 	_seed_live_rng_if_windowed()
 	faulted = false
@@ -2924,11 +2944,19 @@ func restart_after_fault() -> bool:
 	return true
 
 
-## Leave the fault latch by rebuilding the session and loading the latest save slot.
+func _has_any_recovery_save() -> bool:
+	if session == null:
+		return false
+	if session.has_method("HasAnyRecoverySave"):
+		return bool(session.call("HasAnyRecoverySave"))
+	return bool(session.HasSave)
+
+
+## Leave the fault latch by rebuilding the session and loading the newest valid recovery snapshot.
 func recover_to_last_save() -> bool:
 	if not faulted:
 		return false
-	if not session.HasSave:
+	if not _has_any_recovery_save():
 		if overlays != null:
 			overlays.set_fault_hint("没有可用的最近存档。")
 		status("fault recovery failed: no save")
@@ -2940,7 +2968,8 @@ func recover_to_last_save() -> bool:
 			overlays.set_fault_hint("回到最近存档失败：无法重建会话。")
 		status("fault recovery failed: rebuild")
 		return false
-	if not session.LoadGame():
+	var loaded_ok := bool(session.call("LoadLatestRecoverySave")) if session.has_method("LoadLatestRecoverySave") else bool(session.LoadGame())
+	if not loaded_ok:
 		phase = "faulted"
 		if overlays != null:
 			overlays.set_fault_hint("回到最近存档失败：存档不可用。")
@@ -3562,7 +3591,9 @@ func open_mod_manager() -> void:
 	if overlays == null or faulted or phase in ["setup", "bootstrap", "failed"]:
 		return
 	set_ui_hidden_for_cg(false)
-	overlays.open_mod_manager(AppPaths.mods_dir(), mod_vfs, _safe_boot_triggered, _safe_boot_manual)
+	var save_dir: String = str(session.SaveDirectory) if session != null else ProjectSettings.globalize_path("user://")
+	var in_gameplay := phase not in ["", "title", "boot", "bootstrap", "setup", "failed", "newgame"]
+	overlays.open_mod_manager(AppPaths.mods_dir(), mod_vfs, _safe_boot_triggered, _safe_boot_manual, save_dir, session, in_gameplay)
 
 
 ## Live hit rectangle of the retail in-game speaker icon (Map1005 Ev34/35 slot 118: Picture/speaker.png
@@ -3643,6 +3674,13 @@ func _on_mod_imported(mod_name: String, _has_scripts: bool) -> void:
 	status("mod imported: %s" % mod_name)
 
 
+func _on_mods_save_and_reload_requested() -> void:
+	if session != null and can_save():
+		if session.SaveQuick():
+			status("saved quicksave before mod reload")
+	_on_mods_reload_requested()
+
+
 func _on_mods_reload_requested() -> void:
 	_startup_shift_held = false
 	if vm != null and vm.has_method("SetModVfs"):
@@ -3678,7 +3716,7 @@ func _on_save_transfer_closed() -> void:
 				var cur_slot := maxi(1, int(session.GetCommonEventSelf(131, 12)))
 				session.RefreshSaveUiForSlot(cur_slot)
 			elif phase == "title":
-				restart_title()
+				restart_title(false)
 	if not _pending_import_batches.is_empty() or _has_external_import_sources():
 		call_deferred("poll_pending_import_batches")
 
@@ -3748,6 +3786,8 @@ func _on_android_import_batch_ready(_batch_id: String) -> void:
 
 
 func _run_startup_orphan_cleanup() -> void:
+	var save_dir: String = str(session.SaveDirectory) if session != null else ""
+	_SaveTransferArchive.cleanup_stale_transfer_caches(save_dir)
 	var q := _ensure_import_staging_queue()
 	if q == null or not q.has_method("CleanupOrphanStagingDirs"):
 		return
@@ -3802,7 +3842,11 @@ func _can_present_pending_import_batch() -> bool:
 		return false
 	if _transition_frames > 0 or _transition_freeze_active:
 		return false
-	if overlays.is_modal_open() or overlays.fault_modal_visible():
+	var picker_owner: String = overlays.pending_picker_owner() if overlays.has_method("pending_picker_owner") else ""
+	if not picker_owner.is_empty() and overlays.has_method("is_blocking_modal_for_picker"):
+		if bool(overlays.call("is_blocking_modal_for_picker", picker_owner)):
+			return false
+	elif overlays.is_modal_open() or overlays.fault_modal_visible():
 		return false
 	if not _active_import_batch_id.is_empty():
 		return false
@@ -3814,8 +3858,14 @@ func _try_present_pending_import_batch() -> void:
 		return
 	var next_batch: Dictionary = _pending_import_batches[0]
 	var batch_id := str(next_batch.get("batch_id", "")).strip_edges()
+	var picker_owner: String = overlays.pending_picker_owner() if overlays.has_method("pending_picker_owner") else ""
+	if overlays.has_method("clear_pending_picker_owner"):
+		overlays.call("clear_pending_picker_owner")
 	_active_import_batch_id = batch_id
 	_pending_post_import_refresh = false
+	if picker_owner == "mods" and overlays.mod_manager_open() and overlays.has_method("present_mod_import_batch"):
+		overlays.call("present_mod_import_batch", next_batch)
+		return
 	overlays.open_save_transfer_for_batch(next_batch, session.SaveDirectory, session)
 
 
@@ -4118,7 +4168,7 @@ func handle_back_request() -> String:
 			get_tree().quit()
 		return "fault_quit"
 	if faulted and overlays != null and not overlays.fault_modal_visible():
-		overlays.show_fault_modal(_failure_reason(), session != null and session.HasSave)
+		overlays.show_fault_modal(_failure_reason(), _has_any_recovery_save())
 		return "fault_modal_reopened"
 	if phase == "bootstrap":
 		return "bootstrap_ignored"

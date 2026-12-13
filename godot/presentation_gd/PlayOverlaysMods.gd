@@ -106,15 +106,145 @@ func mod_manager_open() -> bool:
 	return _mods_open
 
 
-func open_mod_manager(mods_dir: String = "", bridge: Object = null, safe_boot_triggered: bool = false, manual_safe_boot: bool = false) -> void:
+func _ensure_transfer_context() -> void:
+	if _transfer_save_dir.strip_edges().is_empty():
+		if _transfer_session != null:
+			var sess_dir: Variant = _transfer_session.get("SaveDirectory")
+			if sess_dir != null and not str(sess_dir).strip_edges().is_empty():
+				_transfer_save_dir = str(sess_dir).strip_edges()
+	if _transfer_save_dir.strip_edges().is_empty():
+		_transfer_save_dir = ProjectSettings.globalize_path("user://")
+
+
+func _build_mods_confirm_modal() -> void:
+	if _mods_confirm_root != null:
+		return
+	var shell := _create_modal_shell("ModsConfirmModal", 134, 0.78, Vector2(280.0, 120.0), true, [24, 18, 24, 18], 14)
+	_mods_confirm_root = shell["root"]
+	var col: VBoxContainer = shell["column"]
+	var boxes := _modal_button_boxes()
+
+	var title := Label.new()
+	title.text = "请确认操作"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_font_override("font", UiSkin.system_ui_bold_font())
+	title.add_theme_font_size_override("font_size", 21)
+	title.add_theme_color_override("font_color", Color(1.0, 0.88, 0.56, 1.0))
+	col.add_child(title)
+
+	_mods_confirm_body_label = Label.new()
+	_mods_confirm_body_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_mods_confirm_body_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_mods_confirm_body_label.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_mods_confirm_body_label.add_theme_font_override("font", UiSkin.system_ui_font())
+	_mods_confirm_body_label.add_theme_font_size_override("font_size", 15)
+	_mods_confirm_body_label.add_theme_color_override("font_color", Color(0.90, 0.92, 0.96, 1.0))
+	col.add_child(_mods_confirm_body_label)
+
+	var buttons := HBoxContainer.new()
+	buttons.alignment = BoxContainer.ALIGNMENT_CENTER
+	buttons.add_theme_constant_override("separation", 12)
+	col.add_child(buttons)
+
+	_mods_confirm_save_reload_btn = Button.new()
+	_mods_confirm_save_reload_btn.text = "先存快档并重载"
+	_style_modal_button(_mods_confirm_save_reload_btn, boxes, Vector2(156, 42), 14)
+	_mods_confirm_save_reload_btn.pressed.connect(_on_mods_confirm_save_and_reload)
+	buttons.add_child(_mods_confirm_save_reload_btn)
+
+	_mods_confirm_ok_btn = Button.new()
+	_mods_confirm_ok_btn.text = "确认"
+	_style_modal_button(_mods_confirm_ok_btn, boxes, Vector2(126, 42), 15)
+	_mods_confirm_ok_btn.pressed.connect(_on_mods_confirm_ok)
+	buttons.add_child(_mods_confirm_ok_btn)
+
+	_mods_confirm_cancel_btn = Button.new()
+	_mods_confirm_cancel_btn.text = "取消"
+	_style_modal_button(_mods_confirm_cancel_btn, boxes, Vector2(108, 42), 15)
+	_mods_confirm_cancel_btn.pressed.connect(close_mods_confirm)
+	buttons.add_child(_mods_confirm_cancel_btn)
+
+
+func mods_confirm_open() -> bool:
+	return _mods_confirm_open
+
+
+func close_mods_confirm() -> void:
+	_mods_confirm_open = false
+	_mods_confirm_kind = ""
+	_mods_confirm_mod_id = ""
+	_mods_confirm_mod_name = ""
+	if _mods_confirm_root != null:
+		_mods_confirm_root.visible = false
+	if _mods_open and _mods_close_btn != null and is_inside_tree():
+		_mods_close_btn.grab_focus()
+
+
+func _open_mods_confirm(kind: String, mod_id: String = "", mod_name: String = "") -> void:
+	_build_mods_confirm_modal()
+	_mods_confirm_kind = kind
+	_mods_confirm_mod_id = mod_id
+	_mods_confirm_mod_name = mod_name
+	if kind == "delete":
+		if _mods_confirm_body_label != null:
+			_mods_confirm_body_label.text = "确定要永久删除 Mod「%s」吗？\n删除后将从本地移除该 Mod 文件，此操作不可撤销。" % _SaveTransferArchive._truncate_ui_name(mod_name)
+		if _mods_confirm_save_reload_btn != null:
+			_mods_confirm_save_reload_btn.visible = false
+		if _mods_confirm_ok_btn != null:
+			_mods_confirm_ok_btn.text = "确认删除"
+	else:
+		if _mods_confirm_body_label != null:
+			_mods_confirm_body_label.text = "当前正处于游玩进度中，重载 Mod 将重新启动游戏，未保存的进度将会丢失。\n建议先保存快速存档后再重载。"
+		if _mods_confirm_save_reload_btn != null:
+			_mods_confirm_save_reload_btn.visible = true
+		if _mods_confirm_ok_btn != null:
+			_mods_confirm_ok_btn.text = "直接重载"
+	if _mods_confirm_root != null:
+		_mods_confirm_root.visible = true
+	_mods_confirm_open = true
+	if _mods_confirm_cancel_btn != null and is_inside_tree():
+		_mods_confirm_cancel_btn.grab_focus()
+
+
+func _on_mods_confirm_ok() -> void:
+	var kind := _mods_confirm_kind
+	var mod_id := _mods_confirm_mod_id
+	var mod_name := _mods_confirm_mod_name
+	close_mods_confirm()
+	if kind == "delete":
+		_execute_mod_delete(mod_id, mod_name)
+	elif kind == "reload":
+		close_mod_manager()
+		mods_reload_requested.emit()
+
+
+func _on_mods_confirm_save_and_reload() -> void:
+	close_mods_confirm()
+	close_mod_manager()
+	mods_save_and_reload_requested.emit()
+
+
+func open_mod_manager(
+		mods_dir: String = "",
+		bridge: Object = null,
+		safe_boot_triggered: bool = false,
+		manual_safe_boot: bool = false,
+		save_dir: String = "",
+		session_ctrl: Object = null,
+		in_gameplay: bool = false
+	) -> void:
 	_build_mod_manager()
 	_mods_dir = mods_dir if not mods_dir.is_empty() else _AppPathsMods.mods_dir()
 	if bridge != null:
 		_mods_bridge = bridge
+	set_transfer_context(save_dir, session_ctrl)
+	_ensure_transfer_context()
+	_mods_in_gameplay = in_gameplay
 	_mods_safe_boot_triggered = safe_boot_triggered
 	_mods_safe_boot_manual = manual_safe_boot
 	_mods_dirty = false
 	_mods_expanded_ids.clear()
+	close_mods_confirm()
 	_refresh_mod_list()
 	if _mods_status_label != null:
 		if _mods_safe_boot_triggered and _mods_safe_boot_manual:
@@ -133,8 +263,11 @@ func open_mod_manager(mods_dir: String = "", bridge: Object = null, safe_boot_tr
 func close_mod_manager() -> void:
 	if not _mods_open:
 		return
+	close_mods_confirm()
 	_mods_open = false
 	_mods_picker_active = false
+	if _pending_picker_owner == "mods":
+		_pending_picker_owner = ""
 	_reset_touch_scroll()
 	if _mods_root != null:
 		_mods_root.visible = false
@@ -439,6 +572,10 @@ func _on_mod_move(mod_id: String, delta: int) -> void:
 
 
 func _on_mod_delete(mod_id: String, mod_name: String) -> void:
+	_open_mods_confirm("delete", mod_id, mod_name)
+
+
+func _execute_mod_delete(mod_id: String, mod_name: String) -> void:
 	var bridge := _ensure_mods_bridge()
 	if bridge == null or not bridge.has_method("DeleteMod"):
 		return
@@ -446,7 +583,7 @@ func _on_mod_delete(mod_id: String, mod_name: String) -> void:
 		_mods_dirty = true
 		_refresh_mod_list()
 		if _mods_status_label != null:
-			_mods_status_label.text = "已删除 Mod「%s」，点击「重载生效」或重启游戏后生效。" % mod_name
+			_mods_status_label.text = "已删除 Mod「%s」，点击「重载生效」或重启游戏后生效。" % _SaveTransferArchive._truncate_ui_name(mod_name)
 		show_toast("已删除 Mod")
 	elif _mods_status_label != null:
 		_mods_status_label.text = "删除失败：%s" % str(bridge.get("LastError"))
@@ -501,11 +638,15 @@ static func _format_mod_import_status(
 
 
 func _on_mod_reload_pressed() -> void:
+	if _mods_in_gameplay:
+		_open_mods_confirm("reload")
+		return
 	close_mod_manager()
 	mods_reload_requested.emit()
 
 
 func _on_mod_lan_import_pressed() -> void:
+	_ensure_transfer_context()
 	close_mod_manager()
 	open_save_transfer(_transfer_save_dir, _transfer_session)
 	if _lan_server == null and _LanSaveUploadServer != null:
@@ -535,6 +676,7 @@ func _on_mod_import_pressed() -> void:
 		var android_importer := _get_android_importer()
 		if android_importer != null and _android_plugin_can_call(android_importer, "launch_smart_file_picker"):
 			if bool(android_importer.call("launch_smart_file_picker")):
+				_pending_picker_owner = "mods"
 				if _mods_status_label != null:
 					_mods_status_label.text = "请在文件管理器中选择 Mod (.zip) 文件..."
 				return
@@ -542,6 +684,71 @@ func _on_mod_import_pressed() -> void:
 			_mods_status_label.text = "未检测到可用文件选择器，请使用「局域网扫码导入」。"
 		return
 	_open_file_dialog("import_mod_zip", PackedStringArray(["*.zip ; Mod 压缩包 (*.zip)"]))
+
+
+## Handle an Android/staged file picker batch initiated from Mod Manager without opening Save Transfer.
+func present_mod_import_batch(batch: Dictionary) -> void:
+	_build_mod_manager()
+	_mods_picker_active = false
+	var batch_id := str(batch.get("batch_id", "")).strip_edges()
+	var files_var: Variant = batch.get("files", [])
+	var files: Array = files_var if files_var is Array else []
+	if files.is_empty():
+		if _mods_status_label != null:
+			_mods_status_label.text = "未选取任何可导入的 Mod 文件。"
+		if not batch_id.is_empty():
+			import_batch_acknowledged.emit(batch_id)
+		return
+
+	var bridge := _ensure_mods_bridge()
+	if bridge == null or not bridge.has_method("ImportModZip"):
+		if _mods_status_label != null:
+			_mods_status_label.text = "Mod 引擎尚未就绪，无法导入。"
+		if not batch_id.is_empty():
+			import_batch_acknowledged.emit(batch_id)
+		return
+
+	var imported_names := PackedStringArray()
+	var last_status := ""
+	var last_error := ""
+	for raw_entry in files:
+		if not (raw_entry is Dictionary):
+			continue
+		var entry: Dictionary = raw_entry
+		var staged_path := str(entry.get("staging_path", ""))
+		var orig_leaf := str(entry.get("display_name", "")).get_file()
+		if staged_path.is_empty() or not FileAccess.file_exists(staged_path):
+			last_error = "所选文件不存在：%s" % _SaveTransferArchive._truncate_ui_name(orig_leaf)
+			continue
+		var res_var: Variant = bridge.call("ImportModZip", _effective_mods_dir(), staged_path, orig_leaf)
+		var res: Dictionary = res_var if res_var is Dictionary else {}
+		if bool(res.get("ok", false)):
+			var mod_name := str(res.get("name", orig_leaf))
+			var has_scripts := bool(res.get("has_scripts", false))
+			var ignore_scripts := bool(res.get("ignore_scripts", false))
+			var nested_patches: Variant = res.get("nested_patch_dirs", [])
+			imported_names.append(mod_name)
+			last_status = _format_mod_import_status(mod_name, has_scripts, ignore_scripts, nested_patches, false)
+			mod_imported.emit(mod_name, has_scripts)
+		else:
+			last_error = str(res.get("error", "所选文件不是有效的 Mod 压缩包（.zip）"))
+
+	if not imported_names.is_empty():
+		_mods_dirty = true
+		_refresh_mod_list()
+		if _mods_status_label != null:
+			if imported_names.size() == 1:
+				_mods_status_label.text = last_status
+			else:
+				_mods_status_label.text = "已导入 %d 个 Mod（%s），点击「重载生效」或重启生效。" % [
+					imported_names.size(), ", ".join(imported_names)
+				]
+		show_toast("已导入 Mod：%s" % imported_names[0])
+	elif _mods_status_label != null:
+		_mods_status_label.text = "导入失败：%s" % (last_error if not last_error.is_empty() else "无效的 Mod 压缩包")
+
+	if not batch_id.is_empty():
+		import_batch_acknowledged.emit(batch_id)
 
 
 func _on_mod_zip_file_selected(path: String) -> void:
