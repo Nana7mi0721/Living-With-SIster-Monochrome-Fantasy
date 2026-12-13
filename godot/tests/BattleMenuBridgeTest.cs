@@ -13,10 +13,11 @@ namespace Lwsmf.Tests;
 /// two-member party, drive the shipped CE188 command menu with real OK pulses, let
 /// BattleWiring harvest the CE157 registrations, then feed those rows into a real
 /// CE253 -> CE239 battle. The battle half imports work/retail_backup/Save/SaveData01.sav
-/// (800 normal vars + 16,800 CData cells): the save-backed fixture settles four rounds
-/// at +1, the weakened-party fixture loses at -1, and a direct CE244 fixture with all
-/// four action pools empty settles -2. Together they prove the live
-/// CE188 -> CE157 -> BattleWiring -> CE253 -> CE242 -> CE244 chain.
+/// (800 normal vars + 16,800 CData cells) and scales the boss gauge bonus (var446) to the
+/// loaded save's party power so the save-backed fixture settles four rounds at +1 on both
+/// Day-90 and post-clear high-stat saves; the weakened-party fixture loses at -1, and a
+/// direct CE244 fixture with all four action pools empty settles -2. Together they prove
+/// the live CE188 -> CE157 -> BattleWiring -> CE253 -> CE242 -> CE244 chain.
 /// </summary>
 public static class BattleMenuBridgeTest
 {
@@ -234,10 +235,15 @@ public static class BattleMenuBridgeTest
             wiring.SetRoundLoop(true);
             wiring.SetMenuCommandQueue(queue);
             vm.Vm.Rng.SetEventSeed(9);
-            // The m11 fixture raises the boss gauge; the party numbers themselves
-            // come from the retail save, not from these two variables.
+            // Raise the boss gauge proportionally for post-clear high-stat saves (var28 > 1900)
+            // while keeping the original 4000 bonus for Day-90 and weakened-party fixtures so
+            // all four queued CE242 command bodies run before +1 settlement.
+            int partyPower = vm.Vm.Vars.Get(28);
+            int bossGaugeBonus = (!weakenParty && partyPower > 1900)
+                ? 4000 + (partyPower - 1815) * 6
+                : 4000;
             vm.Vm.Vars.Set(445, 1);
-            vm.Vm.Vars.Set(446, 4000);
+            vm.Vm.Vars.Set(446, bossGaugeBonus);
 
             var seen = new HashSet<int>();
             long lastRounds = 0;

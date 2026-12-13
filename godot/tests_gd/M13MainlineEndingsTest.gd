@@ -1,9 +1,9 @@
 extends Node
-## B2/B3 mainline ending: drive the furthest retail saves (day 90) to the natural
-## stage 28 -> 29 clear without injecting CE305. Mirrors crates/wolf-game/tests/
-## m13_mainline_endings.rs drive_normal_path_diagnostic.
+## B2/B3 mainline ending & post-clear regression: drive retail saves through the
+## natural stage 28 -> 29 clear (pre-clear Day-90 saves such as SaveData08) or
+## multi-day post-clear freeplay progression (already-cleared saves such as Day-118
+## SaveData01 where var366==2 and var492==1).
 ##
-## B2 = SaveData01 (day 90 evening), B3 = SaveData08 (day 90 00:42 H scene).
 ## M13_SLOT selects the save (default 1); M13_DAYS caps driven days (default 30).
 
 const ROW_PICS := [1201, 1203, 1205, 1207, 1209]
@@ -14,6 +14,8 @@ var root: Node
 var failures: Array[String] = []
 var slot := 1
 var max_days := 30
+var initial_day := 0
+var already_cleared := false
 var step_count := 0
 var stages_seen := {}
 var stage28_day := -1
@@ -22,6 +24,8 @@ var day_peak51 := -999
 var day_peak65 := -999
 var saw_high51 := false
 var zero_after_high := false
+var weekend_clicks := 0
+var weekday_clicks := 0
 var messages_seen := {}
 var _yield_frames := false
 
@@ -139,8 +143,15 @@ func load_slot() -> bool:
 	for _i in 30:
 		await step()
 	print_state("after-load")
+	initial_day = int(root.vm.GetVar(160))
+	var initial_v366 := int(root.vm.GetVar(366))
+	var initial_v492 := int(root.vm.GetVar(492))
+	already_cleared = initial_v366 == 2 and initial_v492 == 1
 	check(root.phase == "bedroom", "retail save enters bedroom")
-	check(int(root.vm.GetVar(160)) == 90, "retail save starts on day 90")
+	if already_cleared:
+		check(initial_day >= 90, "post-clear retail save starts on/after day 90 (got %d)" % initial_day)
+	else:
+		check(initial_day == 90, "retail save starts on day 90 (got %d)" % initial_day)
 	var anchor_y := 240 if slot == 1 else 280
 	check(int(root.vm.GetSys(3)) == 512 and int(root.vm.GetSys(4)) == anchor_y,
 		"retail save restores ChoiceAnchor Sys3/Sys4")
@@ -280,6 +291,7 @@ func play_day(day: int) -> bool:
 			if row >= 0:
 				last_action = clock_key
 				last_action_frame = frame
+				weekend_clicks += 1
 				await click_picture(ROW_PICS[row])
 				continue
 		if can_click and weekday:
@@ -302,6 +314,7 @@ func play_day(day: int) -> bool:
 				if picture_state(button, 9) == 1:
 					last_action = clock_key
 					last_action_frame = frame
+					weekday_clicks += 1
 					await click_picture(button)
 					continue
 		if frame % 2 == 0:
@@ -339,8 +352,48 @@ func drive() -> void:
 		_finish()
 		return
 	var start_day := int(root.vm.GetVar(160))
-	print("[M13] drive start day=%d" % start_day)
+	print("[M13] drive start day=%d already_cleared=%s" % [start_day, str(already_cleared)])
 	var daily: Array[String] = []
+	if already_cleared:
+		var post_clear_days := mini(max_days, 3)
+		var end_pc := start_day + post_clear_days
+		var day_guard_pc := 0
+		while int(root.vm.GetVar(160)) < end_pc and day_guard_pc < post_clear_days + 2:
+			day_guard_pc += 1
+			var day := int(root.vm.GetVar(160))
+			var ok := await play_day(day)
+			var v51 := day_peak51 if day_peak51 != -999 else -1
+			var v65 := day_peak65 if day_peak65 != -999 else -1
+			daily.append("%d:%d/%d" % [day, v51, v65])
+			print("[M13] post-clear day%d: v6=%d v366=%d v367=%d self51=%d self65=%d stage=%d v492=%d" % [
+				day, int(root.vm.GetVar(6)), int(root.vm.GetVar(366)), int(root.vm.GetVar(367)), v51, v65,
+				int(root.session.GetEventSelf(305, 600)), int(root.vm.GetVar(492))])
+			if not ok:
+				check(false, "play post-clear day %d" % day)
+				break
+			if int(root.vm.GetVar(160)) >= end_pc:
+				break
+			if not await reach_next_morning():
+				check(false, "reach next morning after post-clear day %d" % day)
+				break
+		print("[M13] RESULT slot=%d mode=post_clear start_day=%d end_day=%d days=%d frames=%d v492=%d v366=%d weekend_clicks=%d weekday_clicks=%d high51=%s daily=%s" % [
+			slot, start_day, int(root.vm.GetVar(160)), daily.size(), step_count,
+			int(root.vm.GetVar(492)), int(root.vm.GetVar(366)), weekend_clicks, weekday_clicks,
+			str(saw_high51), str(daily)])
+		check(daily.size() == post_clear_days, "post-clear save completed %d full days (got %d)" % [post_clear_days, daily.size()])
+		check(int(root.vm.GetVar(160)) >= end_pc, "post-clear day counter advanced to >= %d (got %d)" % [end_pc, int(root.vm.GetVar(160))])
+		check(weekend_clicks + weekday_clicks >= 2, "post-clear menu interactions occurred (weekend=%d weekday=%d)" % [weekend_clicks, weekday_clicks])
+		check(not saw_high51, "post-clear does not re-arm pre-clear CE251 countdown")
+		check(not stages_seen.has(28) and not stages_seen.has(29), "post-clear does not re-trigger cleared grand ending")
+		check(int(root.vm.GetVar(366)) == 2, "post-clear keeps var366=2")
+		check(int(root.vm.GetVar(492)) == 1, "post-clear keeps var492=1")
+		check(not root.vm.Faulted, "VM not faulted")
+		if failures.is_empty():
+			print("M13_MAINLINE_ENDINGS_TEST_OK slot=", slot, " mode=post_clear start_day=", start_day,
+				" days=", daily.size(), " v492=", int(root.vm.GetVar(492)), " frames=", step_count)
+		_finish()
+		return
+
 	var end := start_day + max_days
 	var day_guard := 0
 	while int(root.vm.GetVar(160)) < end and int(root.vm.GetVar(366)) != 2 and not stages_seen.has(28) and day_guard < max_days + 4:

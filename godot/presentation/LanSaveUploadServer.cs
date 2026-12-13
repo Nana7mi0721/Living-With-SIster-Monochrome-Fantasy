@@ -295,7 +295,11 @@ public partial class LanSaveUploadServer : RefCounted
         {
             dualCandidate = TcpListener.Create(port);
             dualCandidate.Server.DualMode = true;
-            if (!OperatingSystem.IsWindows())
+            if (OperatingSystem.IsWindows())
+            {
+                dualCandidate.Server.ExclusiveAddressUse = true;
+            }
+            else
             {
                 dualCandidate.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
             }
@@ -306,12 +310,11 @@ public partial class LanSaveUploadServer : RefCounted
         catch (SocketException ex)
         {
             try { dualCandidate?.Stop(); } catch { }
-            if (IsAccessDeniedSocketError(ex))
+            socketError = ex;
+            if (IsAccessDeniedSocketError(ex) || ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
             {
-                socketError = ex;
                 return false;
             }
-            socketError = ex;
         }
         catch (Exception ex) when (ex is PlatformNotSupportedException or NotSupportedException or InvalidOperationException)
         {
@@ -322,7 +325,11 @@ public partial class LanSaveUploadServer : RefCounted
         try
         {
             v4Candidate = new TcpListener(IPAddress.Any, port);
-            if (!OperatingSystem.IsWindows())
+            if (OperatingSystem.IsWindows())
+            {
+                v4Candidate.Server.ExclusiveAddressUse = true;
+            }
+            else
             {
                 v4Candidate.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
             }
@@ -542,7 +549,12 @@ public partial class LanSaveUploadServer : RefCounted
             bool acquired;
             try
             {
-                acquired = _clientSlots.Wait(0);
+                acquired = await _clientSlots.WaitAsync(100, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                try { client.Close(); } catch { }
+                break;
             }
             catch (ObjectDisposedException)
             {
