@@ -8,6 +8,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.Locale
 import java.util.UUID
+import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 
 internal object StagingSecurityPolicy {
@@ -83,12 +84,16 @@ internal object StagingSecurityPolicy {
 
         if (cleaned.length > 120) {
             val dotIdx = cleaned.lastIndexOf('.')
-            if (dotIdx in 1 until cleaned.length - 1) {
+            val extLen = if (dotIdx in 1 until cleaned.length - 1) cleaned.length - dotIdx else 0
+            if (extLen in 2..32 && dotIdx >= 1) {
                 val ext = cleaned.substring(dotIdx)
-                val stemMax = (120 - ext.length).coerceAtLeast(16)
+                val stemMax = (120 - ext.length).coerceAtMost(dotIdx)
                 cleaned = cleaned.substring(0, stemMax) + ext
             } else {
-                cleaned = cleaned.substring(0, 120)
+                cleaned = cleaned.substring(0, 120).trimEnd('.')
+                if (cleaned.isEmpty()) {
+                    return fallback
+                }
             }
         }
         return cleaned
@@ -118,6 +123,8 @@ internal object StagingSecurityPolicy {
         }
     }
 
+    private val BLOCKED_SYSTEM_ROOTS = arrayOf("/proc", "/sys", "/dev")
+
     fun isUriBlocked(
         scheme: String?,
         authority: String?,
@@ -125,6 +132,7 @@ internal object StagingSecurityPolicy {
         packageName: String,
         selfAuthorities: Set<String>,
         privateRoots: List<File>,
+        userInfo: String? = null,
     ): String? {
         val lowerScheme = scheme?.lowercase(Locale.ROOT)?.trim().orEmpty()
         if (lowerScheme != "content" && lowerScheme != "file") {
@@ -137,11 +145,19 @@ internal object StagingSecurityPolicy {
             if (lowerAuth.isEmpty()) {
                 return "empty_authority"
             }
-            if (lowerPkg.isNotEmpty() && (lowerAuth == lowerPkg || lowerAuth.startsWith("$lowerPkg."))) {
+            val hasUserInfo = !userInfo.isNullOrEmpty() || lowerAuth.contains('@')
+            val hostAuth = if (lowerAuth.contains('@')) lowerAuth.substringAfterLast('@') else lowerAuth
+            if (hostAuth.isEmpty()) {
+                return "empty_authority"
+            }
+            if (lowerPkg.isNotEmpty() && (hostAuth == lowerPkg || hostAuth.startsWith("$lowerPkg."))) {
                 return "self_provider_uri"
             }
-            if (selfAuthorities.any { it.lowercase(Locale.ROOT).trim() == lowerAuth }) {
+            if (selfAuthorities.any { it.lowercase(Locale.ROOT).trim() == hostAuth }) {
                 return "self_provider_uri"
+            }
+            if (hasUserInfo) {
+                return "multiuser_authority_uri"
             }
             return null
         }
@@ -149,8 +165,20 @@ internal object StagingSecurityPolicy {
         if (path.isNullOrBlank()) {
             return "empty_file_path"
         }
+        val rawNorm = path.replace('\\', '/').trim().trimEnd('/')
+        for (sysRoot in BLOCKED_SYSTEM_ROOTS) {
+            if (rawNorm == sysRoot || rawNorm.startsWith("$sysRoot/")) {
+                return "system_pseudo_fs_uri"
+            }
+        }
         return try {
             val targetPath = File(path).canonicalPath.trimEnd(File.separatorChar)
+            val targetSlash = targetPath.replace('\\', '/')
+            for (sysRoot in BLOCKED_SYSTEM_ROOTS) {
+                if (targetSlash == sysRoot || targetSlash.startsWith("$sysRoot/")) {
+                    return "system_pseudo_fs_uri"
+                }
+            }
             for (root in privateRoots) {
                 val rootPath = root.canonicalPath.trimEnd(File.separatorChar)
                 if (targetPath == rootPath ||
@@ -203,6 +231,37 @@ internal object StagingSecurityPolicy {
         var totalUncompressed = 0L
 
         return try {
+            // Verify Central Directory first via ZipFile to catch CD-only Zip Slip, excessive entries, and declared bombs.
+            var cdEntryCount = 0
+            var cdTotalDeclared = 0L
+            ZipFile(zipFile).use { zf ->
+                val entries = zf.entries()
+                while (entries.hasMoreElements()) {
+                    val cdEntry = entries.nextElement()
+                    cdEntryCount++
+                    if (cdEntryCount > MAX_ZIP_ENTRIES) {
+                        return "zip_entry_count_exceeded"
+                    }
+                    val cdName = cdEntry.name.orEmpty()
+                    if (!isSafeZipEntryPath(cdName, virtualRoot, cdEntry.isDirectory)) {
+                        return "zip_slip_path"
+                    }
+                    val declared = cdEntry.size
+                    if (declared > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES) {
+                        return "zip_bomb_uncompressed_limit"
+                    }
+                    if (declared > 0L) {
+                        cdTotalDeclared += declared
+                        if (cdTotalDeclared > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES) {
+                            return "zip_bomb_uncompressed_limit"
+                        }
+                    }
+                }
+            }
+            if (cdEntryCount == 0) {
+                return "zip_empty_archive"
+            }
+
             ZipInputStream(BufferedInputStream(FileInputStream(zipFile))).use { zis ->
                 while (true) {
                     val entry = zis.nextEntry ?: break
@@ -227,7 +286,13 @@ internal object StagingSecurityPolicy {
                     zis.closeEntry()
                 }
             }
-            if (entryCount == 0) "zip_empty_archive" else null
+            if (entryCount == 0) {
+                "zip_empty_archive"
+            } else if (entryCount != cdEntryCount) {
+                "zip_cd_mismatch"
+            } else {
+                null
+            }
         } catch (_: Exception) {
             "zip_invalid_archive"
         }

@@ -119,6 +119,7 @@ internal object UriStagingImporter {
                 packageName = pkgName,
                 selfAuthorities = selfAuthorities,
                 privateRoots = privateRoots,
+                userInfo = uri.userInfo,
             )
             if (blockReason != null) {
                 warnings.add("已拦截非法来源 URI ($blockReason)")
@@ -490,7 +491,7 @@ internal object UriStagingImporter {
     }
 
     private fun collectPrivateRoots(context: Context): List<File> {
-        val roots = ArrayList<File>(5)
+        val roots = ArrayList<File>(8)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             context.dataDir?.let { roots.add(it) }
         }
@@ -498,6 +499,10 @@ internal object UriStagingImporter {
         context.cacheDir?.let { roots.add(it) }
         context.codeCacheDir?.let { roots.add(it) }
         context.noBackupFilesDir?.let { roots.add(it) }
+        runCatching { context.getExternalFilesDir(null) }.getOrNull()?.let { roots.add(it) }
+        runCatching { context.externalCacheDir }.getOrNull()?.let { roots.add(it) }
+        runCatching { context.getExternalFilesDirs(null) }.getOrNull()?.filterNotNull()?.forEach { roots.add(it) }
+        runCatching { context.externalCacheDirs }.getOrNull()?.filterNotNull()?.forEach { roots.add(it) }
         return roots
     }
 

@@ -25,6 +25,18 @@ class StagingSecurityPolicyTest {
         assertEquals("imported_2.zip", StagingSecurityPolicy.sanitizeDisplayName("../evil.sav", 1, "application/zip"))
         assertEquals("SaveData01.sav", StagingSecurityPolicy.sanitizeDisplayName("SaveData01.sav", 0, null))
         assertEquals("a_b_c.sav", StagingSecurityPolicy.sanitizeDisplayName("a<b\u0000c.sav", 0, null))
+
+        // Ultra-long extension (>32 chars) must still stay <= 120 chars without duplicating the extension.
+        val hugeExtName = "a." + "x".repeat(140)
+        val sanitizedHugeExt = StagingSecurityPolicy.sanitizeDisplayName(hugeExtName, 0, null)
+        assertTrue("expected <= 120 chars, got ${sanitizedHugeExt.length}", sanitizedHugeExt.length <= 120)
+        assertEquals(1, sanitizedHugeExt.count { it == '.' })
+
+        // Long stem with normal extension must stay <= 120 chars and preserve extension once.
+        val longNormal = "s".repeat(150) + ".sav"
+        val sanitizedNormal = StagingSecurityPolicy.sanitizeDisplayName(longNormal, 0, null)
+        assertEquals(120, sanitizedNormal.length)
+        assertTrue(sanitizedNormal.endsWith(".sav"))
     }
 
     @Test
@@ -76,6 +88,69 @@ class StagingSecurityPolicyTest {
                 scheme = "file",
                 authority = null,
                 path = cacheFile.absolutePath,
+                packageName = "com.lwsmf.remake",
+                selfAuthorities = emptySet(),
+                privateRoots = listOf(dataDir),
+            ),
+        )
+
+        val userSep = '@'
+        assertEquals(
+            "self_provider_uri",
+            StagingSecurityPolicy.isUriBlocked(
+                scheme = "content",
+                authority = "0${userSep}com.lwsmf.remake.saveshare.fileprovider",
+                path = "/save_exports/SaveData01.sav",
+                packageName = "com.lwsmf.remake",
+                selfAuthorities = setOf("com.lwsmf.remake.fileprovider", "com.lwsmf.remake.saveshare.fileprovider"),
+                privateRoots = listOf(dataDir),
+                userInfo = "0",
+            ),
+        )
+
+        assertEquals(
+            "multiuser_authority_uri",
+            StagingSecurityPolicy.isUriBlocked(
+                scheme = "content",
+                authority = "10${userSep}com.android.externalstorage.documents",
+                path = "/document/primary:SaveData01.sav",
+                packageName = "com.lwsmf.remake",
+                selfAuthorities = setOf("com.lwsmf.remake.fileprovider"),
+                privateRoots = listOf(dataDir),
+                userInfo = "10",
+            ),
+        )
+
+        assertEquals(
+            "system_pseudo_fs_uri",
+            StagingSecurityPolicy.isUriBlocked(
+                scheme = "file",
+                authority = null,
+                path = "/proc/self/environ",
+                packageName = "com.lwsmf.remake",
+                selfAuthorities = emptySet(),
+                privateRoots = listOf(dataDir),
+            ),
+        )
+
+        assertEquals(
+            "system_pseudo_fs_uri",
+            StagingSecurityPolicy.isUriBlocked(
+                scheme = "file",
+                authority = null,
+                path = "/sys/kernel/notes",
+                packageName = "com.lwsmf.remake",
+                selfAuthorities = emptySet(),
+                privateRoots = listOf(dataDir),
+            ),
+        )
+
+        assertEquals(
+            "system_pseudo_fs_uri",
+            StagingSecurityPolicy.isUriBlocked(
+                scheme = "file",
+                authority = null,
+                path = "/dev/zero",
                 packageName = "com.lwsmf.remake",
                 selfAuthorities = emptySet(),
                 privateRoots = listOf(dataDir),
@@ -173,6 +248,33 @@ class StagingSecurityPolicyTest {
         assertFalse(StagingSecurityPolicy.isSafeZipEntryPath("C:\\evil.sav", probeRoot, false))
         assertFalse(StagingSecurityPolicy.isSafeZipEntryPath("a\u0000b.sav", probeRoot, false))
         assertTrue(StagingSecurityPolicy.isSafeZipEntryPath("sub/save_01.json", probeRoot, false))
+
+        // Verify Central Directory inspection catches CD-only Zip Slip even if local header differs.
+        val cdMismatchZip = tempFolder.newFile("cd_mismatch.zip")
+        ZipOutputStream(FileOutputStream(cdMismatchZip)).use { zos ->
+            zos.putNextEntry(ZipEntry("safe_12345.json"))
+            zos.write("{\"ok\":true}".toByteArray())
+            zos.closeEntry()
+        }
+        val zipBytes = cdMismatchZip.readBytes()
+        val marker = "safe_12345.json".toByteArray(Charsets.US_ASCII)
+        val firstOff = findBytes(zipBytes, marker, 0)
+        val cdOff = findBytes(zipBytes, marker, firstOff + 1)
+        assertTrue(firstOff >= 0 && cdOff > firstOff)
+        val evilName = "../evil_99.json".toByteArray(Charsets.US_ASCII)
+        System.arraycopy(evilName, 0, zipBytes, cdOff, evilName.size)
+        cdMismatchZip.writeBytes(zipBytes)
+        assertEquals("zip_slip_path", StagingSecurityPolicy.validateZipArchiveSafety(cdMismatchZip))
+    }
+
+    private fun findBytes(haystack: ByteArray, needle: ByteArray, fromIndex: Int): Int {
+        outer@ for (i in fromIndex..(haystack.size - needle.size)) {
+            for (j in needle.indices) {
+                if (haystack[i + j] != needle[j]) continue@outer
+            }
+            return i
+        }
+        return -1
     }
 
     @Test

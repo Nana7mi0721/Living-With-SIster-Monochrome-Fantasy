@@ -29,6 +29,7 @@ extern "C" LWSMF_IOS_EXPORT void lwsmf_ios_handle_open_url(NSURL *url, BOOL isCo
 namespace {
 
 static constexpr uint64_t kLwsmfMaxImportBytes = 256ULL * 1024ULL * 1024ULL;
+static constexpr uint64_t kLwsmfMaxBatchBytes = 256ULL * 1024ULL * 1024ULL;
 static constexpr uint64_t kLwsmfMaxSingleSaveBytes = 32ULL * 1024ULL * 1024ULL;
 static constexpr NSUInteger kLwsmfMaxBatchFiles = 20;
 static constexpr size_t kLwsmfStreamChunkBytes = 65536;
@@ -142,11 +143,16 @@ static BOOL LwsmfIsSafeBatchId(NSString *batchId) {
     if (batchId == nil || batchId.length == 0 || batchId.length > 128) {
         return NO;
     }
-    if ([batchId isEqualToString:@"."] || [batchId isEqualToString:@".."] || [batchId containsString:@".."]) {
-        return NO;
-    }
-    if ([batchId containsString:@"/"] || [batchId containsString:@"\\"] || [batchId containsString:@":"]) {
-        return NO;
+    for (NSUInteger i = 0; i < batchId.length; i++) {
+        unichar ch = [batchId characterAtIndex:i];
+        BOOL ok = (ch >= 'a' && ch <= 'z')
+            || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9')
+            || ch == '_'
+            || ch == '-';
+        if (!ok) {
+            return NO;
+        }
     }
     return YES;
 }
@@ -171,13 +177,40 @@ static NSString *LwsmfStagingRootDir() {
     return [cachesDir stringByAppendingPathComponent:@"ImportStaging"];
 }
 
-static NSString *LwsmfDocumentsInboxDir() {
+static NSString *LwsmfCanonicalDocumentsDir() {
     NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
     NSString *docsDir = docs.firstObject;
     if (docsDir == nil || docsDir.length == 0) {
         return nil;
     }
+    return LwsmfCanonicalizePath(docsDir);
+}
+
+static NSString *LwsmfDocumentsInboxDir() {
+    NSString *docsDir = LwsmfCanonicalDocumentsDir();
+    if (docsDir == nil || docsDir.length == 0) {
+        return nil;
+    }
     return LwsmfCanonicalizePath([docsDir stringByAppendingPathComponent:@"Inbox"]);
+}
+
+static NSString *LwsmfCanonicalLibraryDir() {
+    NSArray<NSString *> *libs = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES);
+    NSString *libDir = libs.firstObject;
+    if (libDir == nil || libDir.length == 0) {
+        return nil;
+    }
+    return LwsmfCanonicalizePath(libDir);
+}
+
+static BOOL LwsmfPathEqualsOrInsideDir(NSString *candidate, NSString *dir) {
+    if (candidate == nil || dir == nil || dir.length == 0) {
+        return NO;
+    }
+    if ([candidate isEqualToString:dir]) {
+        return YES;
+    }
+    return [candidate hasPrefix:[dir stringByAppendingString:@"/"]];
 }
 
 static NSString *LwsmfPendingManifestPath(NSString *stagingRoot) {
@@ -485,7 +518,11 @@ static BOOL LwsmfStreamStageSingleUrl(
     NSString *batchDir,
     NSString *canonicalBatchDir,
     NSString *canonicalStagingRoot,
+    NSString *canonicalLibraryDir,
+    NSString *canonicalDocumentsDir,
     NSString *canonicalInboxDir,
+    uint64_t *inOutBatchBytes,
+    BOOL *outBatchLimitExceeded,
     NSMutableArray<NSDictionary *> *stagedFiles,
     NSMutableArray<NSString *> *warnings)
 {
@@ -510,10 +547,20 @@ static BOOL LwsmfStreamStageSingleUrl(
         }
 
         NSString *canonicalSrc = LwsmfCanonicalizePath(srcPath);
-        if (canonicalStagingRoot != nil && canonicalSrc != nil &&
-            [canonicalSrc hasPrefix:[canonicalStagingRoot stringByAppendingString:@"/"]]) {
-            [warnings addObject:@"rejected self-staging url"];
-            return;
+        if (canonicalSrc != nil) {
+            if (LwsmfPathEqualsOrInsideDir(canonicalSrc, canonicalStagingRoot)) {
+                [warnings addObject:@"rejected self-staging url"];
+                return;
+            }
+            if (LwsmfPathEqualsOrInsideDir(canonicalSrc, canonicalLibraryDir)) {
+                [warnings addObject:@"rejected self-library sandbox url"];
+                return;
+            }
+            if (LwsmfPathEqualsOrInsideDir(canonicalSrc, canonicalDocumentsDir) &&
+                !LwsmfPathEqualsOrInsideDir(canonicalSrc, canonicalInboxDir)) {
+                [warnings addObject:@"rejected self-documents sandbox url"];
+                return;
+            }
         }
 
         NSString *declaredMime = @"application/octet-stream";
@@ -554,11 +601,23 @@ static BOOL LwsmfStreamStageSingleUrl(
             }
         }
 
+        uint64_t currentBatchBytes = (inOutBatchBytes != nullptr) ? *inOutBatchBytes : 0ULL;
+        uint64_t remainingBatchBudget = (kLwsmfMaxBatchBytes > currentBatchBytes)
+            ? (kLwsmfMaxBatchBytes - currentBatchBytes)
+            : 0ULL;
+
         // Allow up to 256 MiB prior to reading the first 4 bytes so renamed/extensionless ZIPs
         // are not rejected before magic inspection; non-ZIP streams are capped at 32 MiB below.
         if (expectedBytes > kLwsmfMaxImportBytes) {
             [warnings addObject:[NSString stringWithFormat:@"rejected oversized file (%llu bytes): %@",
                 (unsigned long long)expectedBytes, uniqueName]];
+            return;
+        }
+        if (remainingBatchBudget == 0ULL || (expectedBytes > 0ULL && expectedBytes > remainingBatchBudget)) {
+            if (outBatchLimitExceeded != nullptr) {
+                *outBatchLimitExceeded = YES;
+            }
+            [warnings addObject:[NSString stringWithFormat:@"batch cumulative size exceeded 256 MiB limit: %@", uniqueName]];
             return;
         }
         uint64_t spaceCheckSize = expectedBytes > 0 ? expectedBytes : (4ULL * 1024ULL * 1024ULL);
@@ -631,6 +690,14 @@ static BOOL LwsmfStreamStageSingleUrl(
             }
 
             totalRead += (uint64_t)nread;
+            if (totalRead > remainingBatchBudget) {
+                if (outBatchLimitExceeded != nullptr) {
+                    *outBatchLimitExceeded = YES;
+                }
+                streamOk = NO;
+                [warnings addObject:[NSString stringWithFormat:@"batch cumulative size exceeded 256 MiB limit: %@", uniqueName]];
+                break;
+            }
             if (totalRead > hardLimit) {
                 streamOk = NO;
                 [warnings addObject:[NSString stringWithFormat:@"stream exceeded size limit (%llu bytes): %@",
@@ -703,6 +770,9 @@ static BOOL LwsmfStreamStageSingleUrl(
             @"size_bytes": @(totalRead),
             @"sha256": shaHex,
         }];
+        if (inOutBatchBytes != nullptr) {
+            *inOutBatchBytes += totalRead;
+        }
         stagedOk = YES;
 
         // Clean redundant iOS /Documents/Inbox/ copies once safely staged.
@@ -761,6 +831,8 @@ static void LwsmfHandleOpenURLs(NSArray<NSURL *> *urls, BOOL isColdStart) {
                     return;
                 }
                 NSString *canonicalStagingRoot = LwsmfCanonicalizePath(stagingRoot);
+                NSString *canonicalLibraryDir = LwsmfCanonicalLibraryDir();
+                NSString *canonicalDocumentsDir = LwsmfCanonicalDocumentsDir();
                 NSString *canonicalInboxDir = LwsmfDocumentsInboxDir();
 
                 NSString *batchId = NSUUID.UUID.UUIDString.lowercaseString;
@@ -776,6 +848,8 @@ static void LwsmfHandleOpenURLs(NSArray<NSURL *> *urls, BOOL isColdStart) {
 
                 NSMutableArray<NSDictionary *> *stagedFiles = [NSMutableArray array];
                 NSMutableArray<NSString *> *warnings = [NSMutableArray arrayWithArray:initialWarnings];
+                uint64_t batchBytes = 0ULL;
+                BOOL batchLimitExceeded = NO;
                 for (NSDictionary *item in accepted) {
                     NSURL *url = item[@"url"];
                     LwsmfStreamStageSingleUrl(
@@ -783,12 +857,19 @@ static void LwsmfHandleOpenURLs(NSArray<NSURL *> *urls, BOOL isColdStart) {
                         batchDir,
                         canonicalBatchDir,
                         canonicalStagingRoot,
+                        canonicalLibraryDir,
+                        canonicalDocumentsDir,
                         canonicalInboxDir,
+                        &batchBytes,
+                        &batchLimitExceeded,
                         stagedFiles,
                         warnings);
+                    if (batchLimitExceeded) {
+                        break;
+                    }
                 }
 
-                if (stagedFiles.count == 0) {
+                if (batchLimitExceeded || stagedFiles.count == 0) {
                     [fm removeItemAtPath:batchDir error:nil];
                     return;
                 }
@@ -826,25 +907,26 @@ static NSString *LwsmfMethodKey(Class cls, SEL sel) {
     return [NSString stringWithFormat:@"%p:%s", (__bridge void *)cls, sel_getName(sel)];
 }
 
-static IMP LwsmfFindOriginalImp(id self, SEL _cmd) {
+static IMP LwsmfFindOriginalImpForClass(Class hookedCls, SEL _cmd) {
+    if (hookedCls == Nil || _cmd == nullptr) {
+        return nullptr;
+    }
     @synchronized(LwsmfHookLock()) {
         if (sOriginalImps == nil) {
             return nullptr;
         }
-        Class cls = object_getClass(self);
-        while (cls != Nil) {
-            NSValue *val = sOriginalImps[LwsmfMethodKey(cls, _cmd)];
-            if (val != nil) {
-                return (IMP)[val pointerValue];
-            }
-            cls = class_getSuperclass(cls);
-        }
-        return nullptr;
+        NSValue *val = sOriginalImps[LwsmfMethodKey(hookedCls, _cmd)];
+        return val != nil ? (IMP)[val pointerValue] : nullptr;
     }
 }
 
-static void LwsmfInstallMethodHook(Class cls, SEL sel, IMP newImp, const char *fallbackTypes) {
-    if (cls == Nil || sel == nullptr || newImp == nullptr) {
+static void LwsmfInstallMethodHook(
+    Class cls,
+    SEL sel,
+    IMP (^impFactory)(Class hookedCls, SEL targetSel),
+    const char *fallbackTypes)
+{
+    if (cls == Nil || sel == nullptr || impFactory == nil) {
         return;
     }
     @synchronized(LwsmfHookLock()) {
@@ -856,6 +938,10 @@ static void LwsmfInstallMethodHook(Class cls, SEL sel, IMP newImp, const char *f
         }
         NSString *key = LwsmfMethodKey(cls, sel);
         if ([sHookedClassSelectors containsObject:key]) {
+            return;
+        }
+        IMP newImp = impFactory(cls, sel);
+        if (newImp == nullptr) {
             return;
         }
         [sHookedClassSelectors addObject:key];
@@ -878,70 +964,6 @@ static void LwsmfInstallMethodHook(Class cls, SEL sel, IMP newImp, const char *f
     }
 }
 
-static BOOL lwsmf_application_didFinishLaunching(
-    id self, SEL _cmd, UIApplication *application, NSDictionary *launchOptions)
-{
-    id launchUrl = launchOptions[UIApplicationLaunchOptionsURLKey];
-    if ([launchUrl isKindOfClass:[NSURL class]]) {
-        lwsmf_ios_handle_open_url((NSURL *)launchUrl, YES);
-    }
-    IMP orig = LwsmfFindOriginalImp(self, _cmd);
-    if (orig != nullptr) {
-        return ((BOOL (*)(id, SEL, UIApplication *, NSDictionary *))orig)(self, _cmd, application, launchOptions);
-    }
-    return YES;
-}
-
-static BOOL lwsmf_application_openURL_options(
-    id self, SEL _cmd, UIApplication *app, NSURL *url, NSDictionary<UIApplicationOpenURLOptionsKey, id> *options)
-{
-    if ([url isKindOfClass:[NSURL class]]) {
-        lwsmf_ios_handle_open_url(url, NO);
-    }
-    IMP orig = LwsmfFindOriginalImp(self, _cmd);
-    if (orig != nullptr) {
-        return ((BOOL (*)(id, SEL, UIApplication *, NSURL *, NSDictionary *))orig)(self, _cmd, app, url, options);
-    }
-    return YES;
-}
-
-static void lwsmf_scene_willConnectToSession(
-    id self, SEL _cmd, UIScene *scene, UISceneSession *session, UISceneConnectionOptions *connectionOptions)
-{
-    if (connectionOptions != nil && connectionOptions.URLContexts.count > 0) {
-        NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithCapacity:connectionOptions.URLContexts.count];
-        for (UIOpenURLContext *ctx in connectionOptions.URLContexts) {
-            if (ctx.URL != nil) {
-                [urls addObject:ctx.URL];
-            }
-        }
-        LwsmfHandleOpenURLs(urls, YES);
-    }
-    IMP orig = LwsmfFindOriginalImp(self, _cmd);
-    if (orig != nullptr) {
-        ((void (*)(id, SEL, UIScene *, UISceneSession *, UISceneConnectionOptions *))orig)(
-            self, _cmd, scene, session, connectionOptions);
-    }
-}
-
-static void lwsmf_scene_openURLContexts(
-    id self, SEL _cmd, UIScene *scene, NSSet<UIOpenURLContext *> *URLContexts)
-{
-    if (URLContexts != nil && URLContexts.count > 0) {
-        NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithCapacity:URLContexts.count];
-        for (UIOpenURLContext *ctx in URLContexts) {
-            if (ctx.URL != nil) {
-                [urls addObject:ctx.URL];
-            }
-        }
-        LwsmfHandleOpenURLs(urls, NO);
-    }
-    IMP orig = LwsmfFindOriginalImp(self, _cmd);
-    if (orig != nullptr) {
-        ((void (*)(id, SEL, UIScene *, NSSet<UIOpenURLContext *> *))orig)(self, _cmd, scene, URLContexts);
-    }
-}
-
 static void LwsmfHookApplicationDelegate(id delegate) {
     if (delegate == nil) {
         return;
@@ -950,12 +972,35 @@ static void LwsmfHookApplicationDelegate(id delegate) {
     LwsmfInstallMethodHook(
         cls,
         @selector(application:didFinishLaunchingWithOptions:),
-        (IMP)lwsmf_application_didFinishLaunching,
+        ^IMP(Class hookedCls, SEL targetSel) {
+            return imp_implementationWithBlock(^BOOL(id receiver, UIApplication *application, NSDictionary *launchOptions) {
+                id launchUrl = launchOptions[UIApplicationLaunchOptionsURLKey];
+                if ([launchUrl isKindOfClass:[NSURL class]]) {
+                    lwsmf_ios_handle_open_url((NSURL *)launchUrl, YES);
+                }
+                IMP orig = LwsmfFindOriginalImpForClass(hookedCls, targetSel);
+                if (orig != nullptr) {
+                    return ((BOOL (*)(id, SEL, UIApplication *, NSDictionary *))orig)(receiver, targetSel, application, launchOptions);
+                }
+                return YES;
+            });
+        },
         "B@:@@");
     LwsmfInstallMethodHook(
         cls,
         @selector(application:openURL:options:),
-        (IMP)lwsmf_application_openURL_options,
+        ^IMP(Class hookedCls, SEL targetSel) {
+            return imp_implementationWithBlock(^BOOL(id receiver, UIApplication *app, NSURL *url, NSDictionary<UIApplicationOpenURLOptionsKey, id> *options) {
+                if ([url isKindOfClass:[NSURL class]]) {
+                    lwsmf_ios_handle_open_url(url, NO);
+                }
+                IMP orig = LwsmfFindOriginalImpForClass(hookedCls, targetSel);
+                if (orig != nullptr) {
+                    return ((BOOL (*)(id, SEL, UIApplication *, NSURL *, NSDictionary *))orig)(receiver, targetSel, app, url, options);
+                }
+                return YES;
+            });
+        },
         "B@:@@@");
 }
 
@@ -967,29 +1012,46 @@ static void LwsmfHookSceneDelegate(id delegate) {
     LwsmfInstallMethodHook(
         cls,
         @selector(scene:willConnectToSession:options:),
-        (IMP)lwsmf_scene_willConnectToSession,
+        ^IMP(Class hookedCls, SEL targetSel) {
+            return imp_implementationWithBlock(^void(id receiver, UIScene *scene, UISceneSession *session, UISceneConnectionOptions *connectionOptions) {
+                if (connectionOptions != nil && connectionOptions.URLContexts.count > 0) {
+                    NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithCapacity:connectionOptions.URLContexts.count];
+                    for (UIOpenURLContext *ctx in connectionOptions.URLContexts) {
+                        if (ctx.URL != nil) {
+                            [urls addObject:ctx.URL];
+                        }
+                    }
+                    LwsmfHandleOpenURLs(urls, YES);
+                }
+                IMP orig = LwsmfFindOriginalImpForClass(hookedCls, targetSel);
+                if (orig != nullptr) {
+                    ((void (*)(id, SEL, UIScene *, UISceneSession *, UISceneConnectionOptions *))orig)(
+                        receiver, targetSel, scene, session, connectionOptions);
+                }
+            });
+        },
         "v@:@@@");
     LwsmfInstallMethodHook(
         cls,
         @selector(scene:openURLContexts:),
-        (IMP)lwsmf_scene_openURLContexts,
+        ^IMP(Class hookedCls, SEL targetSel) {
+            return imp_implementationWithBlock(^void(id receiver, UIScene *scene, NSSet<UIOpenURLContext *> *URLContexts) {
+                if (URLContexts != nil && URLContexts.count > 0) {
+                    NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithCapacity:URLContexts.count];
+                    for (UIOpenURLContext *ctx in URLContexts) {
+                        if (ctx.URL != nil) {
+                            [urls addObject:ctx.URL];
+                        }
+                    }
+                    LwsmfHandleOpenURLs(urls, NO);
+                }
+                IMP orig = LwsmfFindOriginalImpForClass(hookedCls, targetSel);
+                if (orig != nullptr) {
+                    ((void (*)(id, SEL, UIScene *, NSSet<UIOpenURLContext *> *))orig)(receiver, targetSel, scene, URLContexts);
+                }
+            });
+        },
         "v@:@@");
-}
-
-static void lwsmf_UIApplication_setDelegate(id self, SEL _cmd, id<UIApplicationDelegate> delegate) {
-    LwsmfHookApplicationDelegate(delegate);
-    IMP orig = LwsmfFindOriginalImp(self, _cmd);
-    if (orig != nullptr) {
-        ((void (*)(id, SEL, id<UIApplicationDelegate>))orig)(self, _cmd, delegate);
-    }
-}
-
-static void lwsmf_UIScene_setDelegate(id self, SEL _cmd, id<UISceneDelegate> delegate) {
-    LwsmfHookSceneDelegate(delegate);
-    IMP orig = LwsmfFindOriginalImp(self, _cmd);
-    if (orig != nullptr) {
-        ((void (*)(id, SEL, id<UISceneDelegate>))orig)(self, _cmd, delegate);
-    }
 }
 
 static UIViewController *LwsmfFindRootViewController() {
@@ -1211,14 +1273,30 @@ static void LwsmfScheduleTempCleanupOnce() {
     LwsmfInstallMethodHook(
         [UIApplication class],
         @selector(setDelegate:),
-        (IMP)lwsmf_UIApplication_setDelegate,
+        ^IMP(Class hookedCls, SEL targetSel) {
+            return imp_implementationWithBlock(^void(id receiver, id<UIApplicationDelegate> delegate) {
+                LwsmfHookApplicationDelegate(delegate);
+                IMP orig = LwsmfFindOriginalImpForClass(hookedCls, targetSel);
+                if (orig != nullptr) {
+                    ((void (*)(id, SEL, id<UIApplicationDelegate>))orig)(receiver, targetSel, delegate);
+                }
+            });
+        },
         "v@:@");
     Class sceneCls = NSClassFromString(@"UIScene");
     if (sceneCls != Nil) {
         LwsmfInstallMethodHook(
             sceneCls,
             @selector(setDelegate:),
-            (IMP)lwsmf_UIScene_setDelegate,
+            ^IMP(Class hookedCls, SEL targetSel) {
+                return imp_implementationWithBlock(^void(id receiver, id<UISceneDelegate> delegate) {
+                    LwsmfHookSceneDelegate(delegate);
+                    IMP orig = LwsmfFindOriginalImpForClass(hookedCls, targetSel);
+                    if (orig != nullptr) {
+                        ((void (*)(id, SEL, id<UISceneDelegate>))orig)(receiver, targetSel, delegate);
+                    }
+                });
+            },
             "v@:@");
     }
 }

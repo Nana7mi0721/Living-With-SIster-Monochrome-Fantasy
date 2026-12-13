@@ -73,17 +73,34 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
         return AndroidLanIpResolver.getLanIpv4ListJson(ctx)
     }
 
+    private fun submitIoTask(task: Runnable): Boolean {
+        if (ioExecutor.isShutdown || ioExecutor.isTerminated) {
+            return false
+        }
+        return try {
+            ioExecutor.execute(task)
+            true
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            false
+        }
+    }
+
+    private fun isActivityUsable(currentActivity: Activity?): Boolean {
+        return currentActivity != null && !currentActivity.isFinishing && !currentActivity.isDestroyed
+    }
+
     @UsedByGodot
     fun launch_smart_file_picker(): Boolean {
-        val currentActivity = activity ?: return false
-        return AntiSafImportDispatcher.dispatchSmartPicker(currentActivity, REQUEST_CODE_PICK_FILE)
+        val currentActivity = activity
+        if (!isActivityUsable(currentActivity)) return false
+        return AntiSafImportDispatcher.dispatchSmartPicker(currentActivity!!, REQUEST_CODE_PICK_FILE)
     }
 
     @UsedByGodot
     fun poll_pending_batches(): String {
         val ctx = activity?.applicationContext ?: context ?: return "[]"
         if (orphanSweepScheduled.compareAndSet(false, true)) {
-            ioExecutor.execute {
+            submitIoTask {
                 runCatching {
                     UriStagingImporter.cleanupOrphanStagingDirs(ctx, ORPHAN_MAX_AGE_HOURS)
                 }
@@ -101,34 +118,35 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
     @UsedByGodot
     fun export_via_sharesheet(sourcePath: String, displayName: String, chooserTitle: String): Boolean {
         val currentActivity = activity
-        if (currentActivity == null) {
+        if (!isActivityUsable(currentActivity)) {
             emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "Android Activity 不可用")
             return false
         }
+        val activeActivity = currentActivity!!
         val sourceFile = File(sourcePath)
         if (!sourceFile.isFile || sourceFile.length() <= 0L) {
             emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "导出源文件不存在或为空")
             return false
         }
 
-        val appCtx = currentActivity.applicationContext
+        val appCtx = activeActivity.applicationContext
         val safeName = StagingSecurityPolicy.sanitizeDisplayName(displayName, 0, null)
         val mimeType = StagingSecurityPolicy.mimeTypeForExportName(safeName)
         val title = chooserTitle.ifBlank { "分享存档" }
 
-        ioExecutor.execute {
+        val submitted = submitIoTask {
             try {
                 val exportsDir = File(appCtx.cacheDir, SAVE_EXPORTS_DIR_NAME)
                 if (!exportsDir.exists() && !exportsDir.mkdirs() && !exportsDir.isDirectory) {
                     emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "创建分享暂存根目录失败")
-                    return@execute
+                    return@submitIoTask
                 }
                 cleanupExpiredSaveExports(exportsDir)
 
                 val stagedFile = StagingSecurityPolicy.prepareSharesheetStagedFile(exportsDir, safeName)
                 if (stagedFile == null) {
                     emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "创建分享暂存批次目录失败或路径越界")
-                    return@execute
+                    return@submitIoTask
                 }
                 copyFileStream(sourceFile, stagedFile)
 
@@ -146,9 +164,13 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
 
-                currentActivity.runOnUiThread {
+                activeActivity.runOnUiThread {
+                    if (!isActivityUsable(activeActivity)) {
+                        emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "Android Activity 正在退出，无法打开分享面板")
+                        return@runOnUiThread
+                    }
                     try {
-                        currentActivity.startActivity(chooserIntent)
+                        activeActivity.startActivity(chooserIntent)
                         emitSignal(SAVE_EXPORTED_SIGNAL, "已打开系统分享面板：$safeName")
                     } catch (e: Exception) {
                         emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "打开系统分享面板失败：${e.message ?: "unknown"}")
@@ -158,23 +180,28 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
                 emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "准备分享文件失败：${e.message ?: "unknown"}")
             }
         }
+        if (!submitted) {
+            emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "导入导出服务已关闭")
+            return false
+        }
         return true
     }
 
     @UsedByGodot
     fun export_to_local_storage(sourcePath: String, displayName: String): Boolean {
         val currentActivity = activity
-        if (currentActivity == null) {
+        if (!isActivityUsable(currentActivity)) {
             emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "Android Activity 不可用")
             return false
         }
+        val activeActivity = currentActivity!!
         val sourceFile = File(sourcePath)
         if (!sourceFile.isFile || sourceFile.length() <= 0L) {
             emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "导出源文件不存在或为空")
             return false
         }
 
-        val appCtx = currentActivity.applicationContext
+        val appCtx = activeActivity.applicationContext
         val safeName = StagingSecurityPolicy.sanitizeDisplayName(displayName, 0, null)
         val mimeType = StagingSecurityPolicy.mimeTypeForExportName(safeName)
         val pending = PendingLocalExport(sourceFile.canonicalPath, safeName, mimeType)
@@ -187,15 +214,18 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
         }
 
         return try {
-            currentActivity.startActivityForResult(createDocIntent, REQUEST_CODE_EXPORT_SAF)
+            activeActivity.startActivityForResult(createDocIntent, REQUEST_CODE_EXPORT_SAF)
             true
         } catch (_: ActivityNotFoundException) {
             pendingLocalExport.compareAndSet(pending, null)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                ioExecutor.execute {
+                val ok = submitIoTask {
                     exportViaMediaStoreDownloads(appCtx, pending)
                 }
-                true
+                if (!ok) {
+                    emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "导入导出服务已关闭")
+                }
+                ok
             } else {
                 emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "当前系统不支持文档保存器")
                 false
@@ -213,7 +243,7 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
                 return
             }
             val ctx = activity?.applicationContext ?: context ?: return
-            ioExecutor.execute {
+            submitIoTask {
                 val batch = runCatching {
                     UriStagingImporter.importFromIntent(ctx, data, "android_oem_picker")
                 }.getOrNull()
@@ -236,8 +266,10 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
             }
             val destUri = data.data!!
             val ctx = activity?.applicationContext ?: context ?: return
-            ioExecutor.execute {
-                writeExportToContentUri(ctx, pending, destUri)
+            if (!submitIoTask {
+                    writeExportToContentUri(ctx, pending, destUri)
+                }) {
+                emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "导入导出服务已关闭")
             }
             return
         }

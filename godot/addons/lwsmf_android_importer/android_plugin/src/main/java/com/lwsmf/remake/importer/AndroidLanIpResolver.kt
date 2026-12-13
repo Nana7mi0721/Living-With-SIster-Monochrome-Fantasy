@@ -57,6 +57,7 @@ internal object AndroidLanIpResolver {
                 // Removing NET_CAPABILITY_INTERNET lets ConnectivityManager match local-only Wi-Fi LANs and bypass VPNs.
                 val request = NetworkRequest.Builder()
                     .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                     .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     .build()
                 activeCallback = callback
