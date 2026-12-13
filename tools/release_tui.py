@@ -768,6 +768,7 @@ def validate_target_readiness(
     env_info: dict[str, Any],
     *,
     allow_ci_pending: bool = False,
+    allow_missing_android_password: bool = False,
 ) -> list[str]:
     blockers: list[str] = []
     blockers.extend(validate_config(cfg))
@@ -807,7 +808,11 @@ def validate_target_readiness(
             blockers.append("未检测到 Android SDK (platform-tools & build-tools)")
         if cfg.android_mode == "release" and (not cfg.android_keystore or not Path(_normalize_native_path(cfg.android_keystore)).is_file()):
             blockers.append("Android Release 模式需要有效的 --keystore 文件路径")
-        if cfg.android_mode == "release" and not (cfg.android_ks_pass or os.environ.get("LWSMF_ANDROID_KS_PASS", "")):
+        if (
+            cfg.android_mode == "release"
+            and not allow_missing_android_password
+            and not (cfg.android_ks_pass or os.environ.get("LWSMF_ANDROID_KS_PASS", ""))
+        ):
             blockers.append("Android Release 模式需要 Keystore 密码（设置 LWSMF_ANDROID_KS_PASS 或交互输入）")
     elif target == "ios":
         if allow_ci_pending:
@@ -1280,6 +1285,10 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
             if rb_info.get("enabled") and rb_info.get("reachable")
             else ("已禁用" if not rb_info.get("enabled", True) else f"未就绪 ({rb_info.get('detail') or '未配置'})")
         )
+        if cfg.android_mode == "release":
+            android_signing_label = f"release ({cfg.android_keystore or '缺少 keystore，无法构建'})"
+        else:
+            android_signing_label = "debug (自动调试密钥)"
         options = [
             f"[1] 版本号                  : {cfg.version}",
             f"[2] 媒体压缩模式            : {('真无损 WebP + WOLFDLT2 Modes 1-3 差分（默认）' if cfg.media_delta else '真无损 WebP（无差分）') if cfg.media_mode == 'lossless' else '原字节直通'}",
@@ -1287,7 +1296,7 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
             f"[4] Windows Inno Setup 安装 : {'开启（ZIP + Setup）' if cfg.win_installer else '关闭（仅便携 ZIP）'}",
             f"[5] 优先使用定制 2D 模板    : {'开启' if cfg.use_custom_templates else '关闭（官方模板）'}",
             f"[6] 附加 2× HD 媒体包       : {'开启' if cfg.include_hd else '关闭'}",
-            f"[7] Android 构建签名模式    : {cfg.android_mode} ({cfg.android_keystore or '自动调试密钥'})",
+            f"[7] Android 构建签名模式    : {android_signing_label}",
             f"[8] iOS 引擎壳 IPA 路径     : {ipa_label}",
             f"[9] 缺失 _publish 允许占位  : {'允许（仅测试）' if cfg.allow_placeholder_icons else '禁止（正式发包推荐）'}",
             f"[10] Android Gradle 完整构建轨: {android_track_label(cfg)}",
@@ -1329,9 +1338,22 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
         elif choice == "6":
             cfg.include_hd = not cfg.include_hd
         elif choice == "7":
-            cfg.android_mode = "release" if cfg.android_mode == "debug" else "debug"
             if cfg.android_mode == "release":
-                cfg.android_keystore = prompt_text("Release Keystore 路径 (.jks/.keystore)", cfg.android_keystore)
+                cfg.android_mode = "debug"
+                cfg.android_ks_pass = ""
+                cfg.android_key_pass = ""
+            else:
+                entered_keystore = prompt_text("Release Keystore 路径 (.jks/.keystore，留空取消)", cfg.android_keystore)
+                normalized_keystore = _normalize_native_path(entered_keystore)
+                if not normalized_keystore or not Path(normalized_keystore).is_file():
+                    ui.print(
+                        "[red]Release Keystore 不存在，已保持 debug 模式。请先生成 .jks/.keystore 再切换。[/red]"
+                        if HAS_RICH
+                        else "Release keystore not found; keeping debug mode."
+                    )
+                    continue
+                cfg.android_mode = "release"
+                cfg.android_keystore = entered_keystore.strip()
                 cfg.android_ks_user = prompt_text("Keystore Alias", cfg.android_ks_user)
                 ks_pass = prompt_secret("Keystore Password（仅存内存不落盘，留空保持当前/环境变量）")
                 if ks_pass:
@@ -1689,13 +1711,29 @@ def execute_targets(
     if not targets:
         return 1
 
+    # First pass catches structural blockers before asking for secrets. The password
+    # itself is deliberately excluded here, then checked again after the prompt.
+    for t in targets:
+        blockers = validate_target_readiness(
+            t,
+            run_cfg,
+            env_info,
+            allow_ci_pending=(trigger_ios_ci and t == "ios"),
+            allow_missing_android_password=True,
+        )
+        if blockers:
+            ui.print(f"[bold red]{t.upper()} 构建前检查未通过：[/bold red]" if HAS_RICH else f"{t.upper()} blocked:")
+            for b in blockers:
+                ui.print(f"  - {b}")
+            return 2
+
     if "android" in targets and run_cfg.android_mode == "release" and not auto_yes:
         if not (run_cfg.android_ks_pass or os.environ.get("LWSMF_ANDROID_KS_PASS", "")):
             run_cfg.android_ks_pass = prompt_secret("请输入 Android Release Keystore Password（仅存内存不落盘）")
         if run_cfg.android_ks_pass and not (run_cfg.android_key_pass or os.environ.get("LWSMF_ANDROID_KEY_PASS", "")):
             run_cfg.android_key_pass = prompt_secret("请输入 Key Password（留空同 Keystore Password）")
 
-    # Validate blockers before potentially building shared lossless media.pak.
+    # Re-validate after collecting the password, still before building shared media.pak.
     for t in targets:
         blockers = validate_target_readiness(t, run_cfg, env_info, allow_ci_pending=(trigger_ios_ci and t == "ios"))
         if blockers:

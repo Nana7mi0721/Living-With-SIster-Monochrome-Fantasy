@@ -639,6 +639,122 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                 self.assertEqual(issues, [], msg=(ext, issues))
                 self.assertEqual(meta["bg_hex"], "#FFFFFF")
 
+    def test_android_release_preflight_precedes_password_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_env = {
+                "game_data_ok": True,
+                "projects_ok": True,
+                "media_pak": {"exists": True, "bytes": 100, "entries": 1, "has_mapchip": False, "error": ""},
+                "publish_missing": [],
+                "publish_dir": root / "_publish",
+                "bash": "bash",
+                "godot": "/fake/godot",
+                "templates_dir": root,
+                "dotnet_android": "/fake/dotnet9",
+                "java": "/fake/java",
+                "keytool": "/fake/keytool",
+                "android_sdk": "/fake/sdk",
+            }
+            ui = release_tui.UI()
+
+            # Missing keystore is a structural blocker: never ask for a password first.
+            cfg_missing_ks = release_tui.ReleaseConfig(
+                version="0.1.2",
+                android_mode="release",
+                allow_placeholder_icons=True,
+            )
+            printed: list[str] = []
+            with (
+                mock.patch.object(release_tui, "collect_environment", return_value=fake_env),
+                mock.patch.object(release_tui, "prompt_secret") as secret_mock,
+                mock.patch.object(release_tui, "run_streaming_command") as run_mock,
+                mock.patch.object(ui, "print", side_effect=lambda *a, **k: printed.append(" ".join(str(x) for x in a))),
+                mock.patch.dict(os.environ, {"LWSMF_ANDROID_KS_PASS": "", "LWSMF_ANDROID_KEY_PASS": ""}, clear=False),
+            ):
+                rc_missing = release_tui.execute_targets(["android"], cfg_missing_ks, root, ui)
+            self.assertEqual(rc_missing, 2)
+            secret_mock.assert_not_called()
+            run_mock.assert_not_called()
+            self.assertIn("--keystore", "\n".join(printed))
+
+            # A present keystore allows exactly one password prompt; a blank result blocks.
+            keystore = root / "release.jks"
+            keystore.write_bytes(b"ks")
+            cfg_no_pass = release_tui.ReleaseConfig(
+                version="0.1.2",
+                android_mode="release",
+                android_keystore=str(keystore),
+                allow_placeholder_icons=True,
+            )
+            printed.clear()
+            with (
+                mock.patch.object(release_tui, "collect_environment", return_value=fake_env),
+                mock.patch.object(release_tui, "prompt_secret", return_value="") as secret_mock2,
+                mock.patch.object(release_tui, "run_streaming_command") as run_mock2,
+                mock.patch.object(ui, "print", side_effect=lambda *a, **k: printed.append(" ".join(str(x) for x in a))),
+                mock.patch.dict(os.environ, {"LWSMF_ANDROID_KS_PASS": "", "LWSMF_ANDROID_KEY_PASS": ""}, clear=False),
+            ):
+                rc_no_pass = release_tui.execute_targets(["android"], cfg_no_pass, root, ui)
+            self.assertEqual(rc_no_pass, 2)
+            self.assertEqual(secret_mock2.call_count, 1)
+            run_mock2.assert_not_called()
+            self.assertIn("Keystore 密码", "\n".join(printed))
+
+            full_blockers = release_tui.validate_target_readiness("android", cfg_no_pass, fake_env)
+            self.assertTrue(any("Keystore 密码" in blocker for blocker in full_blockers))
+            preflight_blockers = release_tui.validate_target_readiness(
+                "android",
+                cfg_no_pass,
+                fake_env,
+                allow_missing_android_password=True,
+            )
+            self.assertFalse(any("Keystore 密码" in blocker for blocker in preflight_blockers))
+
+    def test_android_signing_menu_never_persists_release_without_keystore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_info = {"ios_engine_ipas": []}
+            ui = release_tui.UI()
+
+            # Switching from debug to release with a blank path must leave debug intact.
+            with (
+                mock.patch.object(release_tui, "prompt_text", side_effect=["7", "", "0"]),
+                mock.patch.object(release_tui, "prompt_secret") as secret_mock,
+                mock.patch.object(release_tui, "save_config") as save_mock,
+                mock.patch.object(ui, "print"),
+            ):
+                cfg_blank = release_tui.edit_config_interactive(
+                    release_tui.ReleaseConfig(version="0.1.2"),
+                    env_info,
+                    ui,
+                )
+            self.assertEqual(cfg_blank.android_mode, "debug")
+            secret_mock.assert_not_called()
+            self.assertEqual(save_mock.call_count, 1)
+            self.assertEqual(save_mock.call_args.args[0].android_mode, "debug")
+
+            # An existing contradictory release+blank config is repaired by toggling back.
+            with (
+                mock.patch.object(release_tui, "prompt_text", side_effect=["7", "0"]),
+                mock.patch.object(release_tui, "prompt_secret") as secret_mock2,
+                mock.patch.object(release_tui, "save_config") as save_mock2,
+                mock.patch.object(ui, "print"),
+            ):
+                cfg_repaired = release_tui.edit_config_interactive(
+                    release_tui.ReleaseConfig(
+                        version="0.1.2",
+                        android_mode="release",
+                        android_ks_pass="stale-secret",
+                    ),
+                    env_info,
+                    ui,
+                )
+            self.assertEqual(cfg_repaired.android_mode, "debug")
+            self.assertEqual(cfg_repaired.android_ks_pass, "")
+            secret_mock2.assert_not_called()
+            self.assertEqual(save_mock2.call_args.args[0].android_mode, "debug")
+
     def test_godot_runner_fatal_patterns_and_toolchain_delegation(self) -> None:
         import run_godot_headless
         import run_godot_test
