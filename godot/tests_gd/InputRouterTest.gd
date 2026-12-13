@@ -1501,6 +1501,57 @@ func run_suite() -> bool:
 			or notices.size() != 2 or notices[0] != [true, "DualSense Test"] or notices[1] != [false, "DualSense Test"]:
 		failures.append("disconnecting active joypad must emit notice with cached name and zero all state (id=%d mask=%d notices=%s)" % [_router.active_joypad_id, _router.held_mask(), str(notices)])
 
+	# 47. P2 timing: last_input_source must be updated BEFORE _set_touch_mode(false) emits touch_mode_changed.
+	var seen_sources_on_touch_exit: Array = []
+	var touch_exit_cb := func(active: bool) -> void:
+		if not active:
+			seen_sources_on_touch_exit.append(_router.last_input_source)
+	_router.touch_mode_changed.connect(touch_exit_cb)
+	# 47a. Joypad button
+	_router.clear_joypad_state()
+	_router.set_touch_mode_from_host(true)
+	_router.last_input_source = "touch"
+	_router.handle_event(_joy_btn(JOY_BUTTON_DPAD_RIGHT, true, 0))
+	_router.handle_event(_joy_btn(JOY_BUTTON_DPAD_RIGHT, false, 0))
+	# 47b. Joypad left stick
+	_router.clear_joypad_state()
+	_router.set_touch_mode_from_host(true)
+	_router.last_input_source = "touch"
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_X, 0.85, 0))
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_X, 0.0, 0))
+	# 47c. Joypad right stick
+	_router.clear_joypad_state()
+	_router.set_touch_mode_from_host(true)
+	_router.last_input_source = "touch"
+	_router.handle_event(_joy_axis(JOY_AXIS_RIGHT_X, 0.85, 0))
+	_router.handle_event(_joy_axis(JOY_AXIS_RIGHT_X, 0.0, 0))
+	# 47d. Joypad trigger (RT)
+	_router.clear_joypad_state()
+	_router.set_touch_mode_from_host(true)
+	_router.last_input_source = "touch"
+	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_RIGHT, 0.90, 0))
+	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_RIGHT, 0.0, 0))
+	# 47e. Keyboard & mouse exiting touch mode after stale joypad source must report keyboard/mouse (not joypad)
+	_router.clear_joypad_state()
+	_router.set_touch_mode_from_host(true)
+	_router.last_input_source = "joypad"
+	_router.handle_event(_key(KEY_RIGHT))
+	_router.set_touch_mode_from_host(true)
+	_router.last_input_source = "joypad"
+	var mm_exit := InputEventMouseMotion.new()
+	mm_exit.position = Vector2(220.0, 180.0)
+	_router.handle_event(mm_exit)
+	_router.set_touch_mode_from_host(true)
+	_router.last_input_source = "joypad"
+	_router.handle_event(_mouse(MOUSE_BUTTON_LEFT))
+	var mb_exit_up := _mouse(MOUSE_BUTTON_LEFT)
+	mb_exit_up.pressed = false
+	_router.handle_event(mb_exit_up)
+	_router.touch_mode_changed.disconnect(touch_exit_cb)
+	var expected_exit_sources := ["joypad", "joypad", "joypad", "joypad", "keyboard", "mouse", "mouse"]
+	if seen_sources_on_touch_exit != expected_exit_sources:
+		failures.append("touch_mode_changed(false) must observe updated last_input_source synchronously (expected=%s got=%s)" % [str(expected_exit_sources), str(seen_sources_on_touch_exit)])
+
 	bridge.free()
 	return _report(failures, "INPUT_ROUTER_TEST_OK")
 

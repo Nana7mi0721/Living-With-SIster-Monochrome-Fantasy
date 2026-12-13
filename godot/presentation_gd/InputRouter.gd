@@ -839,13 +839,13 @@ func handle_event(event: InputEvent) -> bool:
 			_last_real_mouse_pos = clamped
 		if not took_over_virtual and mouse_seen and clamped.distance_squared_to(hover_position) < 1.0:
 			return false
+		last_input_source = "mouse"
 		_set_touch_mode(false)
 		reset_double_tap_state()
 		_joy_cursor_pointer_click = false
 		mouse_seen = true
 		hover_position = clamped
 		hover_updates += 1
-		last_input_source = "mouse"
 		hover_changed.emit(hover_position)
 		return false
 
@@ -853,6 +853,7 @@ func handle_event(event: InputEvent) -> bool:
 		var mb := event as InputEventMouseButton
 		if mb.device == InputEvent.DEVICE_ID_EMULATION:
 			return false
+		last_input_source = "mouse"
 		_set_touch_mode(false)
 		reset_double_tap_state()
 		_joy_cursor_pointer_click = false
@@ -875,7 +876,6 @@ func handle_event(event: InputEvent) -> bool:
 			if in_bounds:
 				mouse_seen = true
 				hover_position = clamped
-				last_input_source = "mouse"
 			return false
 		if virtual_cursor_visible:
 			hide_virtual_cursor()
@@ -883,7 +883,6 @@ func handle_event(event: InputEvent) -> bool:
 			return false
 		mouse_seen = true
 		hover_position = clamped
-		last_input_source = "mouse"
 		match mb.button_index:
 			MOUSE_BUTTON_LEFT:
 				pointer_pressed = true
@@ -919,10 +918,10 @@ func handle_event(event: InputEvent) -> bool:
 
 	# OS repeat drives cursor stepping; decide/cancel keys ignore echo to prevent double-confirm.
 	if event is InputEventKey and event.pressed and (not event.echo or _is_direction(event.keycode)):
+		last_input_source = "keyboard"
 		_set_touch_mode(false)
 		reset_double_tap_state()
 		_joy_cursor_pointer_click = false
-		last_input_source = "keyboard"
 		key_event.emit(event.keycode, true)
 		if event.keycode in ACTION_KEYS:
 			_hold_action_keys[event.keycode] = true
@@ -1388,9 +1387,9 @@ func _release_virtual_right_click() -> void:
 
 func _on_joy_trigger_edge(trig_idx: int, pressed: bool, device: int) -> bool:
 	if pressed:
+		last_input_source = "joypad"
 		_set_touch_mode(false)
 		reset_double_tap_state()
-		last_input_source = "joypad"
 		joy_activity.emit(device)
 		if trig_idx == 1:  # RT
 			if virtual_cursor_visible:
@@ -1635,10 +1634,10 @@ func _handle_joypad_button(jb: InputEventJoypadButton) -> bool:
 			_release_virtual_left_click("r3")
 		return false
 	_activate_joypad_device(jb.device)
+	last_input_source = "joypad"
 	joy_activity.emit(jb.device)
 	_set_touch_mode(false)
 	reset_double_tap_state()
-	last_input_source = "joypad"
 	if jb.button_index == confirm_btn:
 		_joy_cursor_pointer_click = false
 		if modal_open_hint:
@@ -1735,10 +1734,10 @@ func _handle_joypad_motion(jm: InputEventJoypadMotion) -> bool:
 			if not _joy_dpad_held.is_empty():
 				return false
 			if next_stick != Vector2i.ZERO:
+				last_input_source = "joypad"
 				_set_touch_mode(false)
 				reset_double_tap_state()
 				_joy_cursor_pointer_click = false
-				last_input_source = "joypad"
 				joy_activity.emit(jm.device)
 			_recompute_logical_joy_dir(true)
 			return next_stick != Vector2i.ZERO and not modal_open_hint
@@ -1749,9 +1748,9 @@ func _handle_joypad_motion(jm: InputEventJoypadMotion) -> bool:
 				_joy_right_axis.y = jm.axis_value
 			_joy_cursor_velocity = compute_virtual_cursor_velocity(_joy_right_axis, virtual_cursor_sensitivity)
 			if _joy_cursor_velocity != Vector2.ZERO:
+				last_input_source = "joypad"
 				_set_touch_mode(false)
 				reset_double_tap_state()
-				last_input_source = "joypad"
 				joy_activity.emit(jm.device)
 				_wake_virtual_cursor()
 				return true

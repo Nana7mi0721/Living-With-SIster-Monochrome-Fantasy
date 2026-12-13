@@ -4086,6 +4086,30 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 		failures.append("reconnecting joypad during 1.5s grace must cancel touch HUD restore")
 	root.router.handle_joy_connection_changed(4, false)
 	root._joy_touch_restore_grace_sec = -1.0
+	# Desktop touchscreen (Windows touch laptop / Steam Deck, non-mobile): touch -> joypad -> disconnect restores touch_mode,
+	# while keyboard/mouse exiting touch mode after joypad does NOT falsely arm _touch_mode_before_joypad.
+	root._mobile_platform_override = 0
+	root._touch_mode_before_joypad = false
+	root.router.set_touch_mode_from_host(true)
+	root.router.last_input_source = "touch"
+	root.router.handle_joy_connection_changed(5, true, "Steam Deck Controller")
+	var deck_btn := InputEventJoypadButton.new()
+	deck_btn.device = 5
+	deck_btn.button_index = JOY_BUTTON_DPAD_RIGHT
+	deck_btn.pressed = true
+	root.router.handle_event(deck_btn)
+	if root.router.touch_mode or not root._touch_mode_before_joypad:
+		failures.append("desktop touchscreen switching to joypad must record _touch_mode_before_joypad=true synchronously")
+	root.router.handle_joy_connection_changed(5, false)
+	root.step_joypad_touch_grace(1.6)
+	if not root.router.touch_mode:
+		failures.append("desktop touchscreen must restore touch_mode after joypad disconnect 1.5s grace")
+	var kb_exit := InputEventKey.new()
+	kb_exit.keycode = KEY_RIGHT
+	kb_exit.pressed = true
+	root.router.handle_event(kb_exit)
+	if root.router.touch_mode or root._touch_mode_before_joypad:
+		failures.append("keyboard exiting restored touch_mode must NOT arm _touch_mode_before_joypad despite prior joypad source")
 	# Non-intrusive joypad Toast (2.2s duration, 1.5s same-device jitter merge, IGNORE/NONE).
 	root.overlays._joy_toast_show_count = 0
 	root.overlays._joy_toast_last_device = ""
