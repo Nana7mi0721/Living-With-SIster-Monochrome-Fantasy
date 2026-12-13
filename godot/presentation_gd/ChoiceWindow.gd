@@ -16,6 +16,8 @@ const TOUCH_LINE_HEIGHT := 36.0
 const PADDING_X := 10.0
 const PADDING_Y := 6.0
 const MIN_WIDTH := 240.0
+const MAX_WIDTH := 976.0
+const MAX_HEIGHT := 488.0
 const SELECTED_COLOR := Color.WHITE
 const DEFAULT_POSITION_SENTINEL := -1.0
 const CURSOR_TEXTURE := "SystemFile/CursorBase.png"
@@ -52,6 +54,7 @@ var bottom_limit_provider: Callable = Callable()
 func _init(p_assets: AssetDB = null) -> void:
 	assets = p_assets
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
+	clip_contents = true
 	size = Vector2(1024, 576)
 
 
@@ -132,8 +135,8 @@ func _rebuild_option_cache() -> void:
 		if _cached_has_override or not plain.is_empty():
 			_cached_visible_indices.append(i)
 			width = maxf(width, label_w + PADDING_X * 2.0)
-	var height := maxi(_cached_visible_indices.size(), 1) * line_height() + PADDING_Y * 2.0
-	_cached_win_size = Vector2(ceilf(width), ceilf(height))
+	var height := minf(MAX_HEIGHT, maxi(_cached_visible_indices.size(), 1) * line_height() + PADDING_Y * 2.0)
+	_cached_win_size = Vector2(ceilf(minf(width, MAX_WIDTH)), ceilf(height))
 
 
 func _ensure_option_cache() -> void:
@@ -170,6 +173,9 @@ func open(p_options: PackedStringArray, p_position: Vector2, p_allow_cancel: boo
 
 func close() -> void:
 	is_open = false
+	if _has_pending_touch_mode:
+		touch_mode = _pending_touch_mode
+		_has_pending_touch_mode = false
 	options = PackedStringArray()
 	override_rects = []
 	_hover = -1
@@ -342,6 +348,8 @@ func _draw() -> void:
 	for row_idx in visible.size():
 		var i := visible[row_idx]
 		var row: Rect2 = rects[row_idx]
+		if row.position.y >= rect.end.y - 2.0:
+			break
 		var box := Rect2(rect.position.x + 5.0, row.position.y, rect.size.x - 10.0, row.size.y)
 		if i == selected:
 			if cursor_tex != null:
@@ -360,13 +368,17 @@ func _draw() -> void:
 			row.position.x,
 			row.position.y + (row.size.y - text_height) * 0.5 + font.get_ascent(row_size)
 		)
+		var row_right := rect.end.x - PADDING_X
 		for run in runs:
+			if baseline.x >= row_right:
+				break
+			var avail_w := maxf(8.0, row_right - baseline.x)
 			var color: Color = SELECTED_COLOR
 			if i != selected:
 				color = run["color"]
 			var run_size: int = run["size"]
 			var label: String = run["text"]
 			if bool(run.get("outline", true)):
-				draw_string_outline(font, baseline, label, HORIZONTAL_ALIGNMENT_LEFT, -1, run_size, UiSkin.TEXT_OUTLINE_SIZE, outline_col)
-			draw_string(font, baseline, label, HORIZONTAL_ALIGNMENT_LEFT, -1, run_size, color)
+				draw_string_outline(font, baseline, label, HORIZONTAL_ALIGNMENT_LEFT, avail_w, run_size, UiSkin.TEXT_OUTLINE_SIZE, outline_col)
+			draw_string(font, baseline, label, HORIZONTAL_ALIGNMENT_LEFT, avail_w, run_size, color)
 			baseline.x += font.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, run_size).x

@@ -530,10 +530,7 @@ static func _load_retail_lolita_font(strict: bool, include_env: bool, out_source
 					needs_write = false
 				existing.close()
 		if needs_write:
-			var cf := FileAccess.open(cache_path, FileAccess.WRITE)
-			if cf != null:
-				cf.store_buffer(pak_bytes)
-				cf.close()
+			_write_bytes_atomic_font(cache_path, pak_bytes)
 		var ff_cached := FontFile.new()
 		if ff_cached.load_dynamic_font(cache_path) == OK and ff_cached.has_char(0x4E2D):
 			_configure_font_file(ff_cached, false, strict)
@@ -559,6 +556,50 @@ static func _sanitize_font_cache_leaf(raw_name: String) -> String:
 		else:
 			out += "_"
 	return out if not out.is_empty() else "mod_font.ttf"
+
+
+static func _compute_font_fingerprint(font_bytes: PackedByteArray) -> String:
+	var hc := HashingContext.new()
+	hc.start(HashingContext.HASH_SHA256)
+	var sample_len := mini(font_bytes.size(), 65536)
+	if sample_len > 0:
+		hc.update(font_bytes.slice(0, sample_len))
+	hc.update(str(font_bytes.size()).to_utf8_buffer())
+	var digest := hc.finish()
+	return digest.hex_encode().substr(0, 16)
+
+
+static func _write_bytes_atomic_font(target_abs: String, data: PackedByteArray) -> bool:
+	var base_dir := target_abs.get_base_dir()
+	if base_dir.is_empty() or DirAccess.make_dir_recursive_absolute(base_dir) != OK:
+		return false
+	var tmp_abs := "%s.part.%d.%d.%d.tmp" % [target_abs, OS.get_process_id(), Time.get_ticks_usec(), randi()]
+	var cf := FileAccess.open(tmp_abs, FileAccess.WRITE)
+	if cf == null:
+		return false
+	var ok := cf.store_buffer(data) and cf.get_error() == OK
+	if ok:
+		cf.flush()
+		ok = cf.get_error() == OK
+	cf.close()
+	if not ok:
+		DirAccess.remove_absolute(tmp_abs)
+		return false
+	if DirAccess.rename_absolute(tmp_abs, target_abs) == OK:
+		return true
+	var swap_abs := "%s.swap.%d.%d.tmp" % [target_abs, OS.get_process_id(), Time.get_ticks_usec()]
+	if FileAccess.file_exists(target_abs):
+		if DirAccess.rename_absolute(target_abs, swap_abs) != OK:
+			DirAccess.remove_absolute(tmp_abs)
+			return false
+		if DirAccess.rename_absolute(tmp_abs, target_abs) != OK:
+			DirAccess.rename_absolute(swap_abs, target_abs)
+			DirAccess.remove_absolute(tmp_abs)
+			return false
+		DirAccess.remove_absolute(swap_abs)
+		return true
+	DirAccess.remove_absolute(tmp_abs)
+	return false
 
 
 static func _load_mod_primary_font(strict: bool, out_source: Array[String]) -> FontFile:
@@ -587,7 +628,8 @@ static func _load_mod_primary_font(strict: bool, out_source: Array[String]) -> F
 
 	var cache_dir := ProjectSettings.globalize_path("user://cache/mod_fonts")
 	DirAccess.make_dir_recursive_absolute(cache_dir)
-	var safe_leaf := _sanitize_font_cache_leaf("%s_%s" % [mod_id, file_name])
+	var content_hash := _compute_font_fingerprint(font_bytes)
+	var safe_leaf := _sanitize_font_cache_leaf("%s_%s_%s" % [mod_id, content_hash, file_name])
 	var cache_path := cache_dir.path_join(safe_leaf)
 	var needs_write := true
 	if FileAccess.file_exists(cache_path):
@@ -597,10 +639,7 @@ static func _load_mod_primary_font(strict: bool, out_source: Array[String]) -> F
 				needs_write = false
 			existing.close()
 	if needs_write:
-		var cf := FileAccess.open(cache_path, FileAccess.WRITE)
-		if cf != null:
-			cf.store_buffer(font_bytes)
-			cf.close()
+		_write_bytes_atomic_font(cache_path, font_bytes)
 
 	var ff := FontFile.new()
 	var loaded := false

@@ -253,7 +253,15 @@ var last_input_source := "none"
 ## Tests and scripted playthroughs set this to bypass the real Input singleton.
 var scripted_key_mask := -1
 ## Touch gesture state and host hints.
-var input_blocked := false
+var input_blocked := false:
+	set(value):
+		if input_blocked == value:
+			return
+		input_blocked = value
+		if value:
+			_on_input_blocked_enabled()
+		else:
+			_reconcile_pointer_buttons()
 var touch_mode := false
 var touch_scroll_enabled := false
 var sidebar_open_hint := false
@@ -263,7 +271,12 @@ var modal_open_hint := false:
 		if not value:
 			_joy_modal_mouse_entered_notified = false
 var joy_map_move_hint := false
-var gamepad_swap_confirm_cancel := false
+var gamepad_swap_confirm_cancel := false:
+	set(value):
+		if gamepad_swap_confirm_cancel == value:
+			return
+		gamepad_swap_confirm_cancel = value
+		_realign_joy_confirm_after_swap()
 var virtual_cursor_sensitivity := 1.0:
 	set(value):
 		virtual_cursor_sensitivity = clampf(value, JOY_CURSOR_SENS_MIN, JOY_CURSOR_SENS_MAX)
@@ -627,6 +640,13 @@ func _wake_virtual_cursor() -> void:
 func _reset_joypad_controls(hide_cursor: bool) -> void:
 	if active_joypad_id >= 0 and not _is_headless_runtime():
 		Input.stop_joy_vibration(active_joypad_id)
+	# Dispatch emulated mouse releases BEFORE clearing emulated flags so modal UI never sticks pressed.
+	if _joy_emulated_left_rt:
+		_release_virtual_left_click("rt")
+	if _joy_emulated_left_r3:
+		_release_virtual_left_click("r3")
+	if _joy_emulated_right_lt:
+		_release_virtual_right_click()
 	_joy_held_buttons.clear()
 	_joy_dpad_held.clear()
 	_joy_shoulder_held.clear()
@@ -665,6 +685,34 @@ func _reset_joypad_controls(hide_cursor: bool) -> void:
 	_joy_cursor_velocity = Vector2.ZERO
 	if hide_cursor:
 		hide_virtual_cursor()
+
+
+func _realign_joy_confirm_after_swap() -> void:
+	_joy_ok_btn_held = false
+	_sync_hold_joy_ok()
+	_joy_held_buttons.erase(JOY_BUTTON_A)
+	_joy_held_buttons.erase(JOY_BUTTON_B)
+	if _action_entry_suppressed:
+		_click_latch = false
+		release_action_suppression_if_free()
+
+
+func _on_input_blocked_enabled() -> void:
+	if _joy_emulated_left_rt:
+		_release_virtual_left_click("rt")
+	if _joy_emulated_left_r3:
+		_release_virtual_left_click("r3")
+	if _joy_emulated_right_lt:
+		_release_virtual_right_click()
+	_click_latch = false
+	_right_click_latch = false
+	_middle_click_latch = false
+	_touch_ok_ttl = 0
+	_touch_cancel_ttl = 0
+	_touch_session.cancel_active_hold()
+	_joy_rt_fast_forward_held = false
+	_sync_hold_joy_ok()
+	_reconcile_pointer_buttons()
 
 
 func clear_joypad_state() -> void:
@@ -805,6 +853,7 @@ func _set_touch_mode(active: bool) -> void:
 ## Route one event. Returns true when the event was consumed.
 func handle_event(event: InputEvent) -> bool:
 	if input_blocked:
+		_handle_blocked_release_event(event)
 		return true
 	if event is InputEventScreenTouch:
 		return _handle_screen_touch(event as InputEventScreenTouch)
@@ -947,6 +996,90 @@ func handle_event(event: InputEvent) -> bool:
 				return true
 		return false
 	return false
+
+
+func _handle_blocked_release_event(event: InputEvent) -> void:
+	if event is InputEventKey:
+		var ke := event as InputEventKey
+		if not ke.pressed:
+			_hold_action_keys.erase(ke.keycode)
+			if _action_entry_suppressed and ke.keycode in ACTION_KEYS:
+				_click_latch = false
+				release_action_suppression_if_free()
+		return
+	if event is InputEventMouseButton:
+		var mb := event as InputEventMouseButton
+		if mb.device == InputEvent.DEVICE_ID_EMULATION or mb.pressed:
+			return
+		match mb.button_index:
+			MOUSE_BUTTON_LEFT:
+				pointer_pressed = false
+				_hold_mouse_left = false
+				if _action_entry_suppressed:
+					_click_latch = false
+					release_action_suppression_if_free()
+			MOUSE_BUTTON_RIGHT:
+				right_pressed = false
+			MOUSE_BUTTON_MIDDLE:
+				middle_pressed = false
+		return
+	if event is InputEventJoypadButton:
+		var jb := event as InputEventJoypadButton
+		if jb.pressed:
+			return
+		if active_joypad_id >= 0 and jb.device != active_joypad_id:
+			return
+		_joy_held_buttons.erase(jb.button_index)
+		if jb.button_index in [JOY_BUTTON_DPAD_UP, JOY_BUTTON_DPAD_DOWN, JOY_BUTTON_DPAD_LEFT, JOY_BUTTON_DPAD_RIGHT]:
+			_joy_dpad_held.erase(jb.button_index)
+			_recompute_logical_joy_dir(false)
+		elif jb.button_index in [JOY_BUTTON_LEFT_SHOULDER, JOY_BUTTON_RIGHT_SHOULDER]:
+			_joy_shoulder_held.erase(jb.button_index)
+			_recompute_joy_shoulder_repeat()
+		elif jb.button_index == joy_confirm_button() or jb.button_index in [JOY_BUTTON_A, JOY_BUTTON_B]:
+			if jb.button_index == joy_confirm_button():
+				_joy_ok_btn_held = false
+				_sync_hold_joy_ok()
+				if _action_entry_suppressed:
+					_click_latch = false
+					release_action_suppression_if_free()
+		elif jb.button_index == JOY_BUTTON_RIGHT_STICK:
+			_release_virtual_left_click("r3")
+		return
+	if event is InputEventJoypadMotion:
+		var jm := event as InputEventJoypadMotion
+		if active_joypad_id >= 0 and jm.device != active_joypad_id:
+			return
+		if jm.axis == JOY_AXIS_TRIGGER_LEFT or jm.axis == JOY_AXIS_TRIGGER_RIGHT:
+			var trig_idx := 0 if jm.axis == JOY_AXIS_TRIGGER_LEFT else 1
+			var st: Dictionary = _joy_triggers[trig_idx]
+			var raw_val := clampf(jm.axis_value, 0.0, 1.0)
+			st["raw"] = raw_val
+			var release_th: float = JOY_TRIGGER_ANDROID_OFF if bool(st["elevated"]) else JOY_TRIGGER_OFF
+			if bool(st["pressed"]) and raw_val <= release_th:
+				st["pressed"] = false
+				if trig_idx == 1:
+					_joy_rt_fast_forward_held = false
+					_sync_hold_joy_ok()
+					_release_virtual_left_click("rt")
+				else:
+					_release_virtual_right_click()
+		elif jm.axis == JOY_AXIS_LEFT_X and absf(jm.axis_value) < JOY_STICK_EXIT:
+			_joy_axis_x = 0.0
+			_recompute_logical_joy_dir(false)
+		elif jm.axis == JOY_AXIS_LEFT_Y and absf(jm.axis_value) < JOY_STICK_EXIT:
+			_joy_axis_y = 0.0
+			_recompute_logical_joy_dir(false)
+		return
+	if event is InputEventScreenTouch:
+		var st := event as InputEventScreenTouch
+		if st.pressed:
+			return
+		var clamped := st.position.clamp(Vector2.ZERO, LOGICAL_RECT.size)
+		_touch_session.release_point(st.index, clamped, _now_msec())
+		if not _touch_session.has_active_points():
+			reset_double_tap_state()
+			clear_touch_state()
 
 
 func _handle_screen_touch(st: InputEventScreenTouch) -> bool:
@@ -1581,6 +1714,12 @@ func step_virtual_cursor(delta: float) -> void:
 			mm.position = next_pos
 			mm.global_position = next_pos
 			mm.relative = moved_delta
+			var btn_mask := 0
+			if _joy_emulated_left_rt or _joy_emulated_left_r3:
+				btn_mask |= MOUSE_BUTTON_MASK_LEFT
+			if _joy_emulated_right_lt:
+				btn_mask |= MOUSE_BUTTON_MASK_RIGHT
+			mm.button_mask = btn_mask
 			_push_emulated_modal_event(mm)
 		virtual_cursor_updated.emit(virtual_cursor_position, true, 1.0, _joy_virtual_left_held or _joy_emulated_left_rt or _joy_emulated_left_r3)
 		return
@@ -1875,6 +2014,71 @@ func _reconcile_pointer_buttons(force_physical_check: bool = false) -> void:
 		right_pressed = false
 	if middle_pressed and not Input.is_mouse_button_pressed(MOUSE_BUTTON_MIDDLE):
 		middle_pressed = false
+	_reconcile_joypad_held_state()
+	_reconcile_touch_session_state()
+
+
+func _reconcile_joypad_held_state() -> void:
+	if active_joypad_id < 0:
+		if has_joypad_button_held():
+			_reset_joypad_controls(false)
+		return
+	var connected_ids := Input.get_connected_joypads()
+	if not connected_ids.has(active_joypad_id):
+		_reset_joypad_controls(false)
+		return
+	for btn_raw in _joy_held_buttons.keys():
+		if not Input.is_joy_button_pressed(active_joypad_id, int(btn_raw)):
+			_joy_held_buttons.erase(btn_raw)
+	var dpad_changed := false
+	for dpad_raw in _joy_dpad_held.keys():
+		if not Input.is_joy_button_pressed(active_joypad_id, int(dpad_raw)):
+			_joy_dpad_held.erase(dpad_raw)
+			dpad_changed = true
+	if dpad_changed:
+		_recompute_logical_joy_dir(false)
+	var shoulder_changed := false
+	for sh_raw in _joy_shoulder_held.keys():
+		if not Input.is_joy_button_pressed(active_joypad_id, int(sh_raw)):
+			_joy_shoulder_held.erase(sh_raw)
+			shoulder_changed = true
+	if shoulder_changed:
+		_recompute_joy_shoulder_repeat()
+	if _joy_ok_btn_held and not Input.is_joy_button_pressed(active_joypad_id, joy_confirm_button()):
+		_joy_ok_btn_held = false
+		_sync_hold_joy_ok()
+	if (_joy_virtual_left_r3 or _joy_emulated_left_r3) and not Input.is_joy_button_pressed(active_joypad_id, JOY_BUTTON_RIGHT_STICK):
+		_release_virtual_left_click("r3")
+	for trig_idx in [0, 1]:
+		var st: Dictionary = _joy_triggers[trig_idx]
+		if bool(st["pressed"]):
+			var axis := JOY_AXIS_TRIGGER_LEFT if trig_idx == 0 else JOY_AXIS_TRIGGER_RIGHT
+			var raw_val := clampf(Input.get_joy_axis(active_joypad_id, axis), 0.0, 1.0)
+			var release_th: float = JOY_TRIGGER_ANDROID_OFF if bool(st["elevated"]) else JOY_TRIGGER_OFF
+			if raw_val <= release_th:
+				st["pressed"] = false
+				st["raw"] = raw_val
+				if trig_idx == 1:
+					_joy_rt_fast_forward_held = false
+					_sync_hold_joy_ok()
+					_release_virtual_left_click("rt")
+				else:
+					_release_virtual_right_click()
+
+
+func _reconcile_touch_session_state() -> void:
+	if not _touch_session.has_active_points() or _touch_session.is_hold_phase():
+		return
+	var now_ms := _now_msec()
+	var stale: Array = []
+	for idx in _touch_session.points.keys():
+		var pt: TouchPoint = _touch_session.points[idx]
+		if now_ms - pt.updated_ms > TOUCH_ORPHAN_TIMEOUT_MS:
+			stale.append(idx)
+	for idx in stale:
+		_touch_session.points.erase(idx)
+	if not _touch_session.has_active_points():
+		clear_touch_state()
 
 
 func reconcile_pointer_buttons(force_physical_check: bool = false) -> void:

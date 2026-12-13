@@ -42,7 +42,7 @@ var _layers: Array[PackedInt64Array] = []
 var _bits := PackedByteArray()
 var _origin := Vector2i.ZERO
 var _tile_layers: Array[TileMapLayer] = []
-var _leader := ColorRect.new()
+var _leader: ColorRect = null
 var _leader_cell := Vector2i.ZERO
 # The palette blocks are a compatibility/debug view; the retail bedrooms and events are
 # full-screen picture art. Keep the nodes (tests and 124 hover) but draw nothing unless
@@ -56,36 +56,51 @@ func _ready() -> void:
 	# PASS, not STOP: the map must not swallow clicks aimed at picture buttons drawn
 	# above it (PictureStage is IGNORE, InputRouter only sees _unhandled_input).
 	mouse_filter = Control.MOUSE_FILTER_PASS
+	_ensure_leader()
+	_update_leader_position()
+
+
+func _ensure_leader() -> void:
+	if _leader != null and is_instance_valid(_leader):
+		return
+	_leader = ColorRect.new()
 	_leader.name = "Leader"
 	_leader.size = Vector2(TILE_SIZE - 2, TILE_SIZE - 2)
 	_leader.color = Color(1.0, 0.86, 0.30, 0.95)
 	_leader.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_leader.z_index = 10
 	_leader.visible = _debug_visuals
-	if _leader.get_parent() == null:
-		add_child(_leader)
-	_update_leader_position()
+	add_child(_leader)
+
 
 ## Load one map entry and its tileset from a map_tiles.json(.br) artifact.
 func load_from_file(path: String, wanted_id: int) -> bool:
-	if _terrain_bridge != null:
-		_terrain_bridge.queue_free()
-	_terrain_bridge = TerrainBridge.new()
-	add_child(_terrain_bridge)
-	if not _terrain_bridge.LoadMapFromTiles(wanted_id, path, path.get_base_dir().path_join("programs.json")):
+	var next_bridge := TerrainBridge.new()
+	if not next_bridge.LoadMapFromTiles(wanted_id, path, path.get_base_dir().path_join("programs.json")):
+		next_bridge.free()
 		push_error("MapLayer: cannot load map id %d from %s" % [wanted_id, path])
 		return false
-	if not _terrain_bridge.Valid:
-		push_warning("MapLayer: C# terrain unavailable for map %d; every cell treated as passable" % wanted_id)
+	var next_width: int = int(next_bridge.MapWidth)
+	var next_height: int = int(next_bridge.MapHeight)
+	var next_file: String = str(next_bridge.MapFile)
+	var next_tileset: int = int(next_bridge.TilesetId)
+	var next_layers: Array[PackedInt64Array] = []
+	for layer_idx in next_bridge.LayerCount:
+		next_layers.append(PackedInt64Array(next_bridge.GetLayerWords(layer_idx)))
+
+	if _terrain_bridge != null and is_instance_valid(_terrain_bridge):
+		if _terrain_bridge.get_parent() == self:
+			remove_child(_terrain_bridge)
+		_terrain_bridge.queue_free()
+	_terrain_bridge = next_bridge
+	add_child(_terrain_bridge)
 
 	map_id = wanted_id
-	map_file = _terrain_bridge.MapFile
-	map_width = _terrain_bridge.MapWidth
-	map_height = _terrain_bridge.MapHeight
-	tileset_index = _terrain_bridge.TilesetId
-	_layers.clear()
-	for layer_idx in _terrain_bridge.LayerCount:
-		_layers.append(PackedInt64Array(_terrain_bridge.GetLayerWords(layer_idx)))
+	map_file = next_file
+	map_width = next_width
+	map_height = next_height
+	tileset_index = next_tileset
+	_layers = next_layers
 	_build_terrain()
 	_build_tiles()
 	_leader_cell = Vector2i(clampi(_leader_cell.x, 0, maxi(0, map_width - 1)), clampi(_leader_cell.y, 0, maxi(0, map_height - 1)))
@@ -96,11 +111,16 @@ func _build_terrain() -> void:
 	var cell_count := maxi(0, map_width * map_height)
 	_bits = PackedByteArray()
 	if _terrain_bridge == null or not _terrain_bridge.Valid:
+		push_error("MapLayer: C# terrain unavailable for map %d; marking cells impassable" % map_id)
 		_bits.resize(cell_count)
+		_bits.fill(0b1111)
 		return
 	if _terrain_bridge.Width != map_width or _terrain_bridge.Height != map_height:
-		push_warning("MapLayer: terrain size mismatch for map %d" % map_id)
+		push_error("MapLayer: terrain size mismatch for map %d (%dx%d vs %dx%d); marking cells impassable" % [
+			map_id, _terrain_bridge.Width, _terrain_bridge.Height, map_width, map_height
+		])
 		_bits.resize(cell_count)
+		_bits.fill(0b1111)
 		return
 	if _terrain_bridge.has_method("GetAllMasks"):
 		var packed: PackedByteArray = _terrain_bridge.GetAllMasks()
@@ -174,6 +194,8 @@ func _palette_index(raw: int, bits: int) -> int:
 func _build_tiles() -> void:
 	for node in _tile_layers:
 		if is_instance_valid(node):
+			if node.get_parent() == self:
+				remove_child(node)
 			node.queue_free()
 	_tile_layers.clear()
 	_origin = Vector2i(

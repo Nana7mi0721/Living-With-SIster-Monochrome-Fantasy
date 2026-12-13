@@ -404,9 +404,15 @@ func apply_windowed_size(host: Node, desired: Vector2i, overlays: Control, asset
 	windowed_size = fitted
 	fullscreen = false
 	center_window(fitted)
-	apply_scaling_mode(host)
-	apply_safe_area(host, overlays)
+	call_deferred("_apply_windowed_layout_deferred", host, overlays)
 	save_display_settings(assets)
+
+
+func _apply_windowed_layout_deferred(host: Node, overlays: Control) -> void:
+	if host != null and is_instance_valid(host):
+		apply_scaling_mode(host)
+	if overlays != null and is_instance_valid(overlays):
+		apply_safe_area(host, overlays)
 
 
 func enter_fullscreen(assets: Object) -> void:

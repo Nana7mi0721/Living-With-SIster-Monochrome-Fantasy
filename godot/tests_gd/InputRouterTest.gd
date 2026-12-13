@@ -1552,6 +1552,60 @@ func run_suite() -> bool:
 	if seen_sources_on_touch_exit != expected_exit_sources:
 		failures.append("touch_mode_changed(false) must observe updated last_input_source synchronously (expected=%s got=%s)" % [str(expected_exit_sources), str(seen_sources_on_touch_exit)])
 
+	# 48. Modal RT hold + _reset_joypad_controls dispatches synthetic mouse release & drag motion carries button_mask.
+	_router.clear_joypad_state()
+	_router.modal_open_hint = true
+	var emu_evs: Array = []
+	var emu_cb := func(ev: InputEvent) -> void: emu_evs.append(ev)
+	_router.virtual_cursor_emulated_event.connect(emu_cb)
+	_router.handle_event(_joy_axis(JOY_AXIS_RIGHT_X, 0.80))
+	_router.step_virtual_cursor(0.05)
+	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_RIGHT, 0.90))
+	_router.step_virtual_cursor(0.05)
+	var saw_drag_mask := false
+	for ev in emu_evs:
+		if ev is InputEventMouseMotion and ((ev as InputEventMouseMotion).button_mask & MOUSE_BUTTON_MASK_LEFT) != 0:
+			saw_drag_mask = true
+	if not saw_drag_mask:
+		failures.append("modal virtual cursor motion while RT held must set MOUSE_BUTTON_MASK_LEFT for dragging")
+	emu_evs.clear()
+	_router.clear_joypad_state()
+	var saw_release_mb := false
+	for ev in emu_evs:
+		if ev is InputEventMouseButton and (ev as InputEventMouseButton).button_index == MOUSE_BUTTON_LEFT and not (ev as InputEventMouseButton).pressed:
+			saw_release_mb = true
+	if not saw_release_mb:
+		failures.append("_reset_joypad_controls while RT modal click is held must emit synthetic LEFT mouse release")
+	_router.virtual_cursor_emulated_event.disconnect(emu_cb)
+	_router.modal_open_hint = false
+
+	# 49. Release events penetrate input_blocked to clear held sets without firing new actions.
+	_router.clear_joypad_state()
+	_router.clear_touch_state()
+	_router.handle_event(_joy_btn(JOY_BUTTON_DPAD_UP, true))
+	_router.handle_event(_touch(0, Vector2(300.0, 260.0), true))
+	var act_before_block := _action
+	_router.input_blocked = true
+	_router.handle_event(_joy_btn(JOY_BUTTON_DPAD_UP, false))
+	_router.handle_event(_touch(0, Vector2(300.0, 260.0), false))
+	_router.input_blocked = false
+	if _router.has_joypad_button_held() or _router._touch_session.has_active_points():
+		failures.append("releasing joypad/touch during input_blocked must clear held sets cleanly")
+	if _action != act_before_block:
+		failures.append("releasing touch during input_blocked must not dispatch tap action_pressed")
+
+	# 50. Toggling gamepad_swap_confirm_cancel releases held confirm state cleanly.
+	_router.clear_joypad_state()
+	_router.gamepad_swap_confirm_cancel = false
+	_router.handle_event(_joy_btn(JOY_BUTTON_A, true))
+	if not _router._joy_ok_btn_held:
+		failures.append("setup: JOY_BUTTON_A must set _joy_ok_btn_held")
+	_router.gamepad_swap_confirm_cancel = true
+	if _router._joy_ok_btn_held or _router._hold_joy_ok:
+		failures.append("toggling gamepad_swap_confirm_cancel must release _joy_ok_btn_held cleanly")
+	_router.gamepad_swap_confirm_cancel = false
+	_router.clear_joypad_state()
+
 	bridge.free()
 	return _report(failures, "INPUT_ROUTER_TEST_OK")
 

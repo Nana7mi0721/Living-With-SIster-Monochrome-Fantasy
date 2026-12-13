@@ -1821,10 +1821,16 @@ func dump_pictures(write_file: bool = true) -> String:
 						resolved_str = norm_res.substr(root.length() + 1)
 					else:
 						resolved_str = res_path
-				var tex: Texture2D = assets.texture(raw_file)
-				if tex != null:
-					var ts := tex.get_size()
-					tex_size_str = "%dx%d" % [int(round(ts.x)), int(round(ts.y))]
+				if _trimmed_texture_slots.has(number):
+					tex_size_str = "trimmed"
+				elif node != null and is_instance_valid(node) and node.has_meta("texture_rect"):
+					var tr_var: Variant = node.get_meta("texture_rect", null)
+					if tr_var is TextureRect and is_instance_valid(tr_var) and (tr_var as TextureRect).texture != null:
+						var cur_tex: Texture2D = (tr_var as TextureRect).texture
+						if cur_tex is AtlasTexture and (cur_tex as AtlasTexture).atlas != null:
+							cur_tex = (cur_tex as AtlasTexture).atlas
+						var ts := cur_tex.get_size()
+						tex_size_str = "%dx%d" % [int(round(ts.x)), int(round(ts.y))]
 				hd_scale_str = "%.2f" % assets.hd_scale(raw_file)
 		var split_str := "%dx%d" % [maxi(1, _arg(args, 1, 1)), maxi(1, _arg(args, 2, 1))]
 		var base: Vector2 = _base_sizes.get(number, st.get("base_size", Vector2.ZERO))
@@ -1897,14 +1903,15 @@ func _restore_trimmed_slot(number: int) -> bool:
 	if not _trimmed_texture_slots.has(number):
 		return false
 	var resolved_file := str(_trimmed_texture_slots[number])
-	_trimmed_texture_slots.erase(number)
-	if assets == null or resolved_file.is_empty():
-		return false
 	var node: Control = _pictures.get(number, null)
 	if node == null or not is_instance_valid(node):
+		_trimmed_texture_slots.erase(number)
 		return false
 	var rect_var: Variant = node.get_meta("texture_rect", null) if node.has_meta("texture_rect") else null
 	if not (rect_var is TextureRect) or not is_instance_valid(rect_var):
+		_trimmed_texture_slots.erase(number)
+		return false
+	if assets == null or resolved_file.is_empty():
 		return false
 	var tex := assets.texture(resolved_file)
 	if tex == null:
@@ -1919,6 +1926,7 @@ func _restore_trimmed_slot(number: int) -> bool:
 			_apply_pattern_cell(node, state)
 	else:
 		rect.texture = tex
+	_trimmed_texture_slots.erase(number)
 	return true
 
 

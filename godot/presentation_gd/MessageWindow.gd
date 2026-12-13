@@ -120,6 +120,7 @@ class _MessageFaceLayer extends Control:
 func _init(p_assets: AssetDB = null) -> void:
 	assets = p_assets
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
+	clip_contents = true
 	position = Vector2.ZERO
 	size = Vector2(1024, 576)
 
@@ -581,11 +582,14 @@ func _draw() -> void:
 		var text: String = batch["text"] if show_count == count else String(batch["text"]).substr(0, show_count)
 		var size: int = batch["size"]
 		var baseline := Vector2(batch["x"], batch["y"] + font.get_ascent(size))
+		if baseline.y > rect.end.y - 2.0 or batch["y"] < rect.position.y - 4.0:
+			continue
+		var max_draw_w := maxf(16.0, rect.end.x - batch["x"] - 4.0)
 		if bool(batch["outline"]):
 			draw_string_outline(font, baseline, text,
-				HORIZONTAL_ALIGNMENT_LEFT, -1, size, UiSkin.TEXT_OUTLINE_SIZE, outline_color)
+				HORIZONTAL_ALIGNMENT_LEFT, max_draw_w, size, UiSkin.TEXT_OUTLINE_SIZE, outline_color)
 		draw_string(font, baseline, text,
-			HORIZONTAL_ALIGNMENT_LEFT, -1, size, batch["color"])
+			HORIZONTAL_ALIGNMENT_LEFT, max_draw_w, size, batch["color"])
 	if (waiting_for_confirm or waiting_for_continue) and not hover_enabled and not _choice_attached:
 		_draw_cursor(rect)
 
@@ -609,10 +613,11 @@ func draw_face_on(target: CanvasItem) -> void:
 	if texture != null:
 		target.draw_texture_rect(texture, rect, false)
 		return
-	target.draw_rect(rect, Color(0.16, 0.18, 0.22, 0.85))
-	target.draw_rect(rect, Color(0.45, 0.50, 0.58, 0.8), false, 1.0)
-	target.draw_string(UiSkin.font(), rect.position + Vector2(16, 40), "face %d" % face_number,
-		HORIZONTAL_ALIGNMENT_LEFT, -1, 16, Color(0.75, 0.78, 0.85))
+	if OS.is_debug_build():
+		target.draw_rect(rect, Color(0.16, 0.18, 0.22, 0.85))
+		target.draw_rect(rect, Color(0.45, 0.50, 0.58, 0.8), false, 1.0)
+		target.draw_string(UiSkin.font(), rect.position + Vector2(16, 40), "face %d" % face_number,
+			HORIZONTAL_ALIGNMENT_LEFT, -1, 16, Color(0.75, 0.78, 0.85))
 
 
 static func cursor_frame_count(tex_size: Vector2, art_scale: float) -> int:
