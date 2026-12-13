@@ -216,17 +216,21 @@ public partial class VmController : Node, IHost, IVmSession
             DatabaseStore = GameDatabase.Load(databasePath, basicDir);
             if (DatabaseStore == null)
             {
-                GD.PrintErr($"[VmController] database.json not found at: {databasePath}");
+                LastError = $"缺失或无法解析游戏数据库 database.json: {databasePath}";
+                Vm.Programs.Clear();
+                _virtualGameData.Clear();
+                ProgramLoader.ClearModOverlay();
+                MapTileData.ClearModOverlay();
+                Vm.LenientUnknownOpcode = false;
+                GD.PrintErr($"[VmController] {LastError}");
+                return false;
             }
-            else
+            if (modData != null && modData.HasDatabaseOverrides)
             {
-                if (modData != null && modData.HasDatabaseOverrides)
-                {
-                    DatabaseStore.ApplyModOverrides(modData);
-                    GD.Print($"[VmController] Applied Mod database overrides (profile={modData.ProfileHash}).");
-                }
-                GD.Print($"[VmController] Loaded database from {DatabaseStore.SourcePath}.");
+                DatabaseStore.ApplyModOverrides(modData);
+                GD.Print($"[VmController] Applied Mod database overrides (profile={modData.ProfileHash}).");
             }
+            GD.Print($"[VmController] Loaded database from {DatabaseStore.SourcePath}.");
             List<string>? modMapFiles = null;
             if (modData != null && modData.Maps.Count > 0)
             {
@@ -238,16 +242,41 @@ public partial class VmController : Node, IHost, IVmSession
             _virtualGameData.RegisterLoadedDatabase(DatabaseStore);
             return true;
         }
-        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException
-                                   or ArgumentException or NotSupportedException or FormatException or InvalidOperationException)
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
-            LastError = ex.Message;
+            LastError = $"游戏数据文件缺失: {ex.Message}";
+            Vm.Programs.Clear();
             DatabaseStore = null;
             _virtualGameData.Clear();
             ProgramLoader.ClearModOverlay();
             MapTileData.ClearModOverlay();
             Vm.LenientUnknownOpcode = false;
-            GD.PrintErr($"[VmController] Failed to load programs from '{path}': {ex.Message}");
+            GD.PrintErr($"[VmController] Missing data while loading programs from '{path}': {ex.Message}");
+            return false;
+        }
+        catch (Exception ex) when (ex is InvalidDataException or System.Text.Json.JsonException
+                                   or FormatException or OverflowException or ArgumentException or NotSupportedException or InvalidOperationException)
+        {
+            LastError = $"游戏数据或 Mod 格式畸形: {ex.Message}";
+            Vm.Programs.Clear();
+            DatabaseStore = null;
+            _virtualGameData.Clear();
+            ProgramLoader.ClearModOverlay();
+            MapTileData.ClearModOverlay();
+            Vm.LenientUnknownOpcode = false;
+            GD.PrintErr($"[VmController] Malformed data/Mod while loading programs from '{path}': {ex.Message}");
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            LastError = $"读取游戏数据失败: {ex.Message}";
+            Vm.Programs.Clear();
+            DatabaseStore = null;
+            _virtualGameData.Clear();
+            ProgramLoader.ClearModOverlay();
+            MapTileData.ClearModOverlay();
+            Vm.LenientUnknownOpcode = false;
+            GD.PrintErr($"[VmController] I/O failure loading programs from '{path}': {ex.Message}");
             return false;
         }
     }
@@ -1387,9 +1416,17 @@ public partial class VmController : Node, IHost, IVmSession
     public int? PictureState(int number, int field)
     {
         if (_pictureStateTarget == null || !GodotObject.IsInstanceValid(_pictureStateTarget)) return null;
-        Variant answer = _pictureStateTarget.Call(_pictureStateMethod, number, field, new Vector2(PointerX, PointerY));
-        if (answer.VariantType != Variant.Type.Int) return null;
-        return answer.AsInt32();
+        try
+        {
+            Variant answer = _pictureStateTarget.Call(_pictureStateMethod, number, field, new Vector2(PointerX, PointerY));
+            if (answer.VariantType != Variant.Type.Int) return null;
+            return answer.AsInt32();
+        }
+        catch (Exception ex)
+        {
+            GD.PushError($"[VmController] PictureState callback failed: {ex.Message}");
+            return null;
+        }
     }
 
     /// <summary>
@@ -1721,15 +1758,23 @@ public partial class VmController : Node, IHost, IVmSession
 
     public int KeyCodeAuto(uint mask, uint autoKeys)
     {
-        int code;
-        if (_keyStateTarget != null && GodotObject.IsInstanceValid(_keyStateTarget))
+        int code = 0;
+        try
         {
-            Variant raw = _keyStateTarget.Call(_keyStateMethod, (long)mask, (long)autoKeys);
-            code = raw.VariantType == Variant.Type.Int ? raw.AsInt32() : 0;
+            if (_keyStateTarget != null && GodotObject.IsInstanceValid(_keyStateTarget))
+            {
+                Variant raw = _keyStateTarget.Call(_keyStateMethod, (long)mask, (long)autoKeys);
+                code = raw.VariantType == Variant.Type.Int ? raw.AsInt32() : 0;
+            }
+            else
+            {
+                code = KeyCodeProvider?.Invoke(mask) ?? 0;
+            }
         }
-        else
+        catch (Exception ex)
         {
-            code = KeyCodeProvider?.Invoke(mask) ?? 0;
+            GD.PushError($"[VmController] KeyCodeAuto callback failed: {ex.Message}");
+            code = 0;
         }
         if (code == KeyCodes.CodeOk) _okConsumedThisFrame = true;
         else if (code == KeyCodes.CodeCancel) _cancelConsumedThisFrame = true;
@@ -1997,6 +2042,8 @@ public partial class VmController : Node, IHost, IVmSession
             : segments.ToArray();
         string logicalSlash = string.Join('/', strippedSegs);
 
+        if (!IsAllowedTextReadExtension(strippedSegs)) return null;
+
         if (MediaPak != null && MediaPak.IsOpen && logicalSlash.Length > 0 && MediaPak.Has(logicalSlash))
         {
             byte[]? pakBytes = MediaPak.Read(logicalSlash);
@@ -2012,8 +2059,11 @@ public partial class VmController : Node, IHost, IVmSession
         string pkgRoot = GetCachedPackageRoot();
         if (!string.IsNullOrEmpty(pkgRoot))
         {
-            string? direct = ResolveFilePathWithinRoot(pkgRoot, segments.ToArray());
-            if (direct != null) return ReadSmallTextFile(direct);
+            if (IsAllowedPackageSubdirForTextRead(segments))
+            {
+                string? direct = ResolveFilePathWithinRoot(pkgRoot, segments.ToArray());
+                if (direct != null) return ReadSmallTextFile(direct);
+            }
             if (strippedSegs.Length > 0)
             {
                 string workAll = Path.Combine(pkgRoot, "work", "all");
@@ -2027,10 +2077,35 @@ public partial class VmController : Node, IHost, IVmSession
         return null;
     }
 
+    private static readonly HashSet<string> AllowedTextReadExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".txt", ".ini", ".cfg", ".csv", ".tsv", ".lang", ".json",
+    };
+
+    private static readonly HashSet<string> AllowedPackageTextTopDirs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "data", "game_data", "basicdata", "mapdata", "picture", "charachip", "mapchip",
+        "systemfile", "dlc_data", "korean", "english", "chinese", "japanese", "text", "lang", "locale", "story",
+    };
+
+    private static bool IsAllowedTextReadExtension(string[] segments)
+    {
+        if (segments.Length == 0) return false;
+        string ext = Path.GetExtension(segments[^1]);
+        return !string.IsNullOrEmpty(ext) && AllowedTextReadExtensions.Contains(ext);
+    }
+
+    private static bool IsAllowedPackageSubdirForTextRead(List<string> segments)
+    {
+        return segments.Count >= 2 && AllowedPackageTextTopDirs.Contains(segments[0]);
+    }
+
     private static string? ReadSmallTextFile(string filePath)
     {
         try
         {
+            if ((File.GetAttributes(filePath) & FileAttributes.ReparsePoint) != 0)
+                return null;
             using var fs = new FileStream(filePath, FileMode.Open, System.IO.FileAccess.Read, FileShare.Read);
             if (fs.Length > ModVfs.MaxEntryReadBytes) return null;
             byte[] buf = new byte[(int)fs.Length];
@@ -2099,6 +2174,35 @@ public partial class VmController : Node, IHost, IVmSession
         return false;
     }
 
+    private static bool HasReparsePointInChain(string fullRoot, string fullTarget)
+    {
+        string normRoot = fullRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        StringComparison cmp = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        string? cur = fullTarget.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        while (!string.IsNullOrEmpty(cur) && !string.Equals(cur, normRoot, cmp))
+        {
+            try
+            {
+                if (File.Exists(cur) || Directory.Exists(cur))
+                {
+                    if ((File.GetAttributes(cur) & FileAttributes.ReparsePoint) != 0)
+                        return true;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                return true;
+            }
+            string? parent = Path.GetDirectoryName(cur);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, cur, cmp))
+                break;
+            cur = parent.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        return false;
+    }
+
     private static bool ExistsWithinRoot(string rootDir, string relPath, bool allowDirectory = false)
     {
         try
@@ -2112,7 +2216,9 @@ public partial class VmController : Node, IHost, IVmSession
                 : StringComparison.Ordinal;
             if (!fullTarget.StartsWith(rootWithSep, cmp))
                 return false;
-            return File.Exists(fullTarget) || (allowDirectory && Directory.Exists(fullTarget));
+            if (!(File.Exists(fullTarget) || (allowDirectory && Directory.Exists(fullTarget))))
+                return false;
+            return !HasReparsePointInChain(fullRoot, fullTarget);
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {
@@ -2141,7 +2247,7 @@ public partial class VmController : Node, IHost, IVmSession
             StringComparison cmp = OperatingSystem.IsWindows()
                 ? StringComparison.OrdinalIgnoreCase
                 : StringComparison.Ordinal;
-            if (fullTarget.StartsWith(rootWithSep, cmp) && File.Exists(fullTarget))
+            if (fullTarget.StartsWith(rootWithSep, cmp) && File.Exists(fullTarget) && !HasReparsePointInChain(fullRoot, fullTarget))
                 return fullTarget;
             if (!OperatingSystem.IsWindows())
                 return ResolvePathCaseInsensitive(fullRoot, segments, allowDirectory: false);
@@ -2164,19 +2270,27 @@ public partial class VmController : Node, IHost, IVmSession
                 string direct = Path.Combine(current, seg);
                 if (isLast)
                 {
-                    if (File.Exists(direct) || (allowDirectory && Directory.Exists(direct)))
+                    if ((File.Exists(direct) || (allowDirectory && Directory.Exists(direct)))
+                        && !HasReparsePointInChain(fullRoot, direct))
+                    {
                         return direct;
+                    }
                     foreach (string cand in Directory.EnumerateFileSystemEntries(current))
                     {
                         if (!string.Equals(Path.GetFileName(cand), seg, StringComparison.OrdinalIgnoreCase))
                             continue;
-                        if (File.Exists(cand) || (allowDirectory && Directory.Exists(cand)))
+                        if ((File.Exists(cand) || (allowDirectory && Directory.Exists(cand)))
+                            && !HasReparsePointInChain(fullRoot, cand))
+                        {
                             return cand;
+                        }
                     }
                     return null;
                 }
                 if (Directory.Exists(direct))
                 {
+                    if ((File.GetAttributes(direct) & FileAttributes.ReparsePoint) != 0)
+                        return null;
                     current = direct;
                     continue;
                 }
@@ -2185,6 +2299,8 @@ public partial class VmController : Node, IHost, IVmSession
                 {
                     if (string.Equals(Path.GetFileName(cand), seg, StringComparison.OrdinalIgnoreCase))
                     {
+                        if ((File.GetAttributes(cand) & FileAttributes.ReparsePoint) != 0)
+                            return null;
                         nextDir = cand;
                         break;
                     }
@@ -2207,9 +2323,16 @@ public partial class VmController : Node, IHost, IVmSession
     /// <summary>Pending 211 reservations, for diagnostics and tests.</summary>
     public int PendingReserveCount => _reservedEvents.Count;
 
+    private const int MaxReservedEvents = 64;
+
     /// <summary>Opcode 211: queue one common event; the frame scheduler fires it when idle.</summary>
     public void Reserve(int target, int[] args, string[] strings)
     {
+        if (_reservedEvents.Count >= MaxReservedEvents)
+        {
+            GD.PushError($"[VmController] 211 Reserve queue full ({MaxReservedEvents}), dropping event {target}");
+            return;
+        }
         _reservedEvents.Enqueue((target, args ?? Array.Empty<int>(), strings ?? Array.Empty<string>()));
     }
 

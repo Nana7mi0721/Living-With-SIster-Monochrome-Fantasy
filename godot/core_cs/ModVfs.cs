@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
@@ -71,6 +72,7 @@ public sealed class ModVfs : IDisposable
 {
     public const long MaxEntryReadBytes = 64L * 1024L * 1024L;
     public const long MaxEmbeddedWolfBytes = 128L * 1024L * 1024L;
+    public const long MaxTotalEmbeddedWolfBytes = 256L * 1024L * 1024L;
     public const int MaxZipEntriesPerArchive = 100_000;
     public const int MaxDiagnosticSampleConflicts = 10;
 
@@ -230,6 +232,7 @@ public sealed class ModVfs : IDisposable
     private readonly List<FileRecord> _fontRecords = new();
     private FileRecord? _primaryFont;
     private string _scriptProfileHash = "";
+    private long _embeddedWolfMemoryBytes;
     private bool _disposed;
 
     public int MountedModCount
@@ -779,6 +782,10 @@ public sealed class ModVfs : IDisposable
         try
         {
             using var fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (!TryPreflightZipEntryCount(fs, MaxZipEntriesPerArchive, out string preflightErr))
+            {
+                return new ModZipInspectionResult { Ok = false, Error = preflightErr };
+            }
             using var archive = new ZipArchive(fs, ZipArchiveMode.Read, leaveOpen: false);
             if (archive.Entries.Count > MaxZipEntriesPerArchive)
             {
@@ -913,6 +920,7 @@ public sealed class ModVfs : IDisposable
         _fontRecords.Clear();
         _primaryFont = null;
         _scriptProfileHash = "";
+        _embeddedWolfMemoryBytes = 0;
     }
 
     private bool TryMountSource(ModEntryDto entry, string fullSource, bool isZip, int rank, out MountedSource? mount, out string error)
@@ -927,10 +935,21 @@ public sealed class ModVfs : IDisposable
             long zipMtimeTicks = 0;
             if (isZip)
             {
+                if ((File.GetAttributes(fullSource) & FileAttributes.ReparsePoint) != 0)
+                {
+                    error = "拒绝符号链接 Mod ZIP";
+                    return false;
+                }
                 try { zipMtimeTicks = File.GetLastWriteTimeUtc(fullSource).Ticks; } catch { }
                 var fs = new FileStream(fullSource, FileMode.Open, FileAccess.Read, FileShare.Read);
                 try
                 {
+                    if (!TryPreflightZipEntryCount(fs, MaxZipEntriesPerArchive, out string preflightErr))
+                    {
+                        fs.Dispose();
+                        error = preflightErr;
+                        return false;
+                    }
                     archive = new ZipArchive(fs, ZipArchiveMode.Read, leaveOpen: false);
                 }
                 catch
@@ -966,7 +985,12 @@ public sealed class ModVfs : IDisposable
             }
             else
             {
-                foreach (string filePath in Directory.EnumerateFiles(fullSource, "*", SearchOption.AllDirectories))
+                if ((File.GetAttributes(fullSource) & FileAttributes.ReparsePoint) != 0)
+                {
+                    error = "拒绝符号链接/联接点 Mod 目录";
+                    return false;
+                }
+                foreach (string filePath in EnumerateSafeDirectoryFiles(fullSource))
                 {
                     string rel = Path.GetRelativePath(fullSource, filePath);
                     if (!IsSafeArchiveEntryPath(rel, out string safePath))
@@ -1110,17 +1134,24 @@ public sealed class ModVfs : IDisposable
             }
             else
             {
+                long remainingBudget = MaxTotalEmbeddedWolfBytes - _embeddedWolfMemoryBytes;
+                if (remainingBudget <= 0 || wolfSizeBytes > remainingBudget)
+                {
+                    _mountErrors.Add($"{entry.SourcePath}/{logicalWolfPath}: embedded .wolf total memory budget ({MaxTotalEmbeddedWolfBytes} bytes) exceeded");
+                    return;
+                }
                 byte[]? wolfBytes;
                 lock (source.ReadLock)
                 {
                     ZipArchiveEntry? ze = source.Archive?.GetEntry(rawLocator);
-                    if (ze == null || ze.Length <= 0 || ze.Length > MaxEmbeddedWolfBytes)
+                    if (ze == null || ze.Length <= 0 || ze.Length > MaxEmbeddedWolfBytes || ze.Length > remainingBudget)
                         return;
                     using Stream zs = ze.Open();
-                    wolfBytes = ReadBoundedBytes(zs, (int)ze.Length, MaxEmbeddedWolfBytes);
+                    wolfBytes = ReadBoundedBytes(zs, (int)ze.Length, Math.Min(MaxEmbeddedWolfBytes, remainingBudget));
                 }
                 if (wolfBytes == null || wolfBytes.Length == 0)
                     return;
+                _embeddedWolfMemoryBytes += wolfBytes.Length;
                 reader = WolfArchiveReader.OpenBytes(wolfBytes);
             }
 
@@ -1741,6 +1772,7 @@ public sealed class ModVfs : IDisposable
         }
 
         string tempPath = $"{destZipPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+        bool moved = false;
         try
         {
             var rawItems = new List<(string SafeRel, string RawLocator, long SizeBytes)>();
@@ -1752,6 +1784,11 @@ public sealed class ModVfs : IDisposable
                     return false;
                 }
                 using var fs = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                if (!TryPreflightZipEntryCount(fs, MaxZipEntriesPerArchive, out string preflightErr))
+                {
+                    error = preflightErr;
+                    return false;
+                }
                 using var srcArchive = new ZipArchive(fs, ZipArchiveMode.Read, leaveOpen: false);
                 if (srcArchive.Entries.Count > MaxZipEntriesPerArchive)
                 {
@@ -1825,12 +1862,12 @@ public sealed class ModVfs : IDisposable
             }
             else
             {
-                if (!Directory.Exists(sourcePath))
+                if (!Directory.Exists(sourcePath) || (File.GetAttributes(sourcePath) & FileAttributes.ReparsePoint) != 0)
                 {
-                    error = "源 Mod 目录不存在";
+                    error = "源 Mod 目录不存在或为符号链接";
                     return false;
                 }
-                foreach (string filePath in Directory.EnumerateFiles(sourcePath, "*", SearchOption.AllDirectories))
+                foreach (string filePath in EnumerateSafeDirectoryFiles(sourcePath))
                 {
                     string rel = Path.GetRelativePath(sourcePath, filePath);
                     if (!IsSafeArchiveEntryPath(rel, out string safeRel) || IsIgnorableEntry(safeRel))
@@ -1891,24 +1928,26 @@ public sealed class ModVfs : IDisposable
 
             if (entryCount == 0)
             {
-                if (File.Exists(tempPath))
-                    File.Delete(tempPath);
                 error = $"补丁子目录 {safePatchDir}/Data 中没有可提取的文件";
                 return false;
             }
 
             File.Move(tempPath, destZipPath, overwrite: true);
+            moved = true;
             return true;
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
         {
-            if (File.Exists(tempPath))
-            {
-                try { File.Delete(tempPath); } catch { }
-            }
             error = ex.Message;
             entryCount = 0;
             return false;
+        }
+        finally
+        {
+            if (!moved && File.Exists(tempPath))
+            {
+                try { File.Delete(tempPath); } catch { }
+            }
         }
     }
 
@@ -1957,7 +1996,9 @@ public sealed class ModVfs : IDisposable
         var safeRels = new List<string>();
         try
         {
-            foreach (string file in Directory.EnumerateFiles(dirPath, "*", SearchOption.AllDirectories))
+            if (!Directory.Exists(dirPath) || (File.GetAttributes(dirPath) & FileAttributes.ReparsePoint) != 0)
+                return;
+            foreach (string file in EnumerateSafeDirectoryFiles(dirPath))
             {
                 fileCount++;
                 string ext = Path.GetExtension(file);
@@ -1988,6 +2029,111 @@ public sealed class ModVfs : IDisposable
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
         }
+    }
+
+    private static IEnumerable<string> EnumerateSafeDirectoryFiles(string rootDir)
+    {
+        var pending = new Stack<string>();
+        pending.Push(rootDir);
+        while (pending.Count > 0)
+        {
+            string current = pending.Pop();
+            IEnumerable<string> subDirs;
+            try { subDirs = Directory.EnumerateDirectories(current); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
+            foreach (string sub in subDirs)
+            {
+                try
+                {
+                    if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0)
+                        continue;
+                    pending.Push(sub);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
+
+            IEnumerable<string> files;
+            try { files = Directory.EnumerateFiles(current); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
+            foreach (string f in files)
+            {
+                bool isReparse = false;
+                try { isReparse = (File.GetAttributes(f) & FileAttributes.ReparsePoint) != 0; }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
+                if (!isReparse)
+                    yield return f;
+            }
+        }
+    }
+
+    private static bool TryPreflightZipEntryCount(FileStream fs, int maxEntries, out string error)
+    {
+        error = "";
+        long len = fs.Length;
+        if (len < 22)
+        {
+            error = "ZIP 归档格式无效（文件过短）";
+            return false;
+        }
+        int searchLen = (int)Math.Min(len, 22 + 65535);
+        long searchStart = len - searchLen;
+        byte[] tail = new byte[searchLen];
+        fs.Position = searchStart;
+        fs.ReadExactly(tail);
+        int eocdOff = -1;
+        for (int i = searchLen - 22; i >= 0; i--)
+        {
+            if (tail[i] == 0x50 && tail[i + 1] == 0x4B && tail[i + 2] == 0x05 && tail[i + 3] == 0x06)
+            {
+                ushort commentLen = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(i + 20, 2));
+                if (i + 22 + commentLen == searchLen)
+                {
+                    eocdOff = i;
+                    break;
+                }
+            }
+        }
+        if (eocdOff < 0)
+        {
+            fs.Position = 0;
+            return true; // Let ZipArchive report exact format error.
+        }
+        ushort diskEntries = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(eocdOff + 8, 2));
+        ushort totalEntries = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(eocdOff + 10, 2));
+        ulong declaredCount = Math.Max(diskEntries, totalEntries);
+        long eocdAbs = searchStart + eocdOff;
+        if (diskEntries == 0xFFFF || totalEntries == 0xFFFF)
+        {
+            if (eocdAbs >= 76)
+            {
+                Span<byte> loc = stackalloc byte[20];
+                fs.Position = eocdAbs - 20;
+                fs.ReadExactly(loc);
+                if (loc[0] == 0x50 && loc[1] == 0x4B && loc[2] == 0x06 && loc[3] == 0x07)
+                {
+                    ulong z64Off = BinaryPrimitives.ReadUInt64LittleEndian(loc.Slice(8, 8));
+                    if (z64Off <= (ulong)(eocdAbs - 76))
+                    {
+                        Span<byte> z64 = stackalloc byte[56];
+                        fs.Position = (long)z64Off;
+                        fs.ReadExactly(z64);
+                        if (z64[0] == 0x50 && z64[1] == 0x4B && z64[2] == 0x06 && z64[3] == 0x06)
+                        {
+                            ulong z64Disk = BinaryPrimitives.ReadUInt64LittleEndian(z64.Slice(24, 8));
+                            ulong z64Total = BinaryPrimitives.ReadUInt64LittleEndian(z64.Slice(32, 8));
+                            declaredCount = Math.Max(z64Disk, z64Total);
+                        }
+                    }
+                }
+            }
+        }
+        fs.Position = 0;
+        if (declaredCount > (ulong)maxEntries)
+        {
+            error = $"ZIP 条目数量超过上限 ({maxEntries})";
+            return false;
+        }
+        return true;
     }
 
     private static bool IsPathInsideRoot(string fullTarget, string fullRoot)

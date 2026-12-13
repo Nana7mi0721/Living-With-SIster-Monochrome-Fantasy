@@ -2016,6 +2016,103 @@ public sealed class CoreCsTests
         }
     }
 
+    [Fact]
+    public void WolfDataLoader_ParseDatabase_RejectsZeroColumnRowAmplification()
+    {
+        using var ms = new MemoryStream();
+        using (var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
+        {
+            // Magic: 00 57 00 00 4F 4C 00 46 4D 00 + version_header + "DB" + 0xC2
+            bw.Write(new byte[] { 0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x00 });
+            bw.Write((byte)0x00);
+            bw.Write(new byte[] { 0x44, 0x42 });
+            bw.Write((byte)0xC2);
+            bw.Write((uint)10); // 10 types * 50,000 zero-col rows = 500,000 > MaxTotalDbRows (200,000)
+            for (int t = 0; t < 10; t++)
+            {
+                bw.Write(new byte[] { 0xFE, 0xFF, 0xFF, 0xFF });
+                bw.Write((uint)0); // dataIdMethod
+                bw.Write((uint)0); // 0 fields -> minRowBytes == 0
+                bw.Write((uint)50_000); // rowCount
+            }
+            bw.Write((byte)0xC2);
+        }
+        Assert.Throws<InvalidDataException>(() => WolfDataLoader.ParseDatabase(ms.ToArray()));
+    }
+
+    [Fact]
+    public void ModVfs_InspectZip_PreflightRejectsExcessiveEntryCount()
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), $"lwsmf_zip_preflight_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            string zipPath = Path.Combine(tmp, "bomb_entries.zip");
+            using (var ms = new MemoryStream())
+            using (var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
+            {
+                // ZIP64 EOCD record (56 bytes) at offset 0 declaring 200,000 entries.
+                bw.Write(new byte[] { 0x50, 0x4B, 0x06, 0x06 });
+                bw.Write((ulong)44);
+                bw.Write((ushort)45);
+                bw.Write((ushort)45);
+                bw.Write((uint)0);
+                bw.Write((uint)0);
+                bw.Write((ulong)200_000);
+                bw.Write((ulong)200_000);
+                bw.Write((ulong)0);
+                bw.Write((ulong)0);
+                // ZIP64 EOCD locator (20 bytes) pointing to offset 0.
+                bw.Write(new byte[] { 0x50, 0x4B, 0x06, 0x07 });
+                bw.Write((uint)0);
+                bw.Write((ulong)0);
+                bw.Write((uint)1);
+                // Standard EOCD (22 bytes) with 0xFFFF ZIP64 sentinel.
+                bw.Write(new byte[] { 0x50, 0x4B, 0x05, 0x06 });
+                bw.Write((ushort)0);
+                bw.Write((ushort)0);
+                bw.Write((ushort)0xFFFF);
+                bw.Write((ushort)0xFFFF);
+                bw.Write((uint)0xFFFFFFFF);
+                bw.Write((uint)0xFFFFFFFF);
+                bw.Write((ushort)0);
+                File.WriteAllBytes(zipPath, ms.ToArray());
+            }
+
+            ModZipInspectionResult res = ModVfs.InspectZipArchive(zipPath);
+            Assert.False(res.Ok);
+            Assert.Contains("上限", res.Error);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ModVfs_TryExtractNestedPatchZip_CleansTempFileOnFailure()
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), $"lwsmf_patch_clean_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            string modDir = Path.Combine(tmp, "mod_dir");
+            string patchData = Path.Combine(modDir, "OptPatch", "Data");
+            Directory.CreateDirectory(patchData);
+            File.WriteAllBytes(Path.Combine(patchData, "ok.txt"), Encoding.UTF8.GetBytes("ok"));
+            string destZip = Path.Combine(tmp, "out_patch.zip");
+
+            bool ok = ModVfs.TryExtractNestedPatchZip(modDir, isZip: false, "MissingPatch", destZip, out _, out string err);
+            Assert.False(ok);
+            Assert.NotEmpty(err);
+            Assert.Empty(Directory.GetFiles(tmp, "*.tmp"));
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
     private sealed class CallbackHost : NullHost
     {
         private readonly Func<SaveOp, int?> _onSaveLoad;

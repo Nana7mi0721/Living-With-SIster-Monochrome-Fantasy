@@ -267,5 +267,62 @@ public partial class PresentationTest : Node
             "QuickSavePath must derive from custom _savePath");
         Check(ctrl.Rebuild() && ctrl.LastError.Length == 0, "Rebuild must clear LastError");
         try { Directory.Delete(customSaveDir, true); } catch (IOException) { }
+
+        // 10. ImportStagingQueue: transient lock on pending_imports.json must fail without wiping index.
+        string lockStageRoot = Path.Combine(Path.GetTempPath(), "lwsmf-idx-lock-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(lockStageRoot);
+        try
+        {
+            var stageQ = new ImportStagingQueue();
+            stageQ.SetStagingRoot(lockStageRoot);
+            var stageRes = stageQ.StageBytes("batch_keep", "test", "save_01.json",
+                System.Text.Encoding.UTF8.GetBytes("{\"schema\":\"lwsmf.save\",\"schema_version\":3}"), "application/json");
+            Check(stageRes["ok"].AsBool(), "StageBytes setup failed for lock test");
+            string indexPath = Path.Combine(lockStageRoot, ImportStagingQueue.IndexFileName);
+            string beforeLock = File.ReadAllText(indexPath);
+            using (var lockStream = new FileStream(indexPath, FileMode.Open, System.IO.FileAccess.ReadWrite, FileShare.None))
+            {
+                var whileLocked = stageQ.PollPendingBatches();
+                Check(whileLocked.Count == 0 && !string.IsNullOrEmpty(stageQ.LastError),
+                    "PollPendingBatches under exclusive lock must report LastError without wiping index");
+                bool ackWhileLocked = stageQ.AckImportBatch("batch_keep");
+                Check(!ackWhileLocked, "AckImportBatch under exclusive lock must fail");
+            }
+            string afterLock = File.ReadAllText(indexPath);
+            Check(afterLock == beforeLock, "pending_imports.json must remain intact after transient I/O lock");
+            Check(stageQ.PollPendingBatches().Count == 1, "original pending batch must survive transient lock");
+        }
+        finally
+        {
+            try { Directory.Delete(lockStageRoot, true); } catch (IOException) { }
+        }
+
+        // 11. ModVfsBridge.DeleteMod validation failure keeps mounted VFS active.
+        string modTestDir = Path.Combine(Path.GetTempPath(), "lwsmf-mod-del-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(modTestDir);
+        try
+        {
+            string modFolder = Path.Combine(modTestDir, "GoodMod");
+            Directory.CreateDirectory(Path.Combine(modFolder, "Picture"));
+            File.WriteAllBytes(Path.Combine(modFolder, "Picture", "probe.png"), new byte[] { 1, 2, 3, 4 });
+            var modBridge = new ModVfsBridge();
+            modBridge.MountFromModsDir(modTestDir, false);
+            Check(modBridge.HasFile("Picture/probe.png"), "ModVfsBridge must mount GoodMod before DeleteMod test");
+            // Tamper mods.json to point an entry outside modsDir; DeleteMod must fail BEFORE closing VFS.
+            ModConfigFileDto cfg = ModConfigStore.SyncWithDirectory(modTestDir);
+            cfg.Mods.Add(new ModEntryDto { Id = "evil_mod", Name = "Evil", SourcePath = "../outside.zip", Enabled = false, Order = 0 });
+            ModConfigStore.Save(modTestDir, cfg);
+            Check(!modBridge.DeleteMod(modTestDir, "evil_mod"), "DeleteMod must reject path-traversal SourcePath");
+            Check(modBridge.HasFile("Picture/probe.png"), "failed DeleteMod validation must keep mounted VFS active");
+            modBridge.Close();
+        }
+        finally
+        {
+            try { Directory.Delete(modTestDir, true); } catch (IOException) { }
+        }
+
+        // 12. VmController.ReadTextFile rejects non-whitelisted package files & extensions.
+        Check(bridge.ReadTextFile("README.md") == null, "ReadTextFile must reject top-level non-game README.md");
+        Check(bridge.ReadTextFile("tools/lint_repo_hygiene.py") == null, "ReadTextFile must reject non-whitelisted .py scripts");
     }
 }

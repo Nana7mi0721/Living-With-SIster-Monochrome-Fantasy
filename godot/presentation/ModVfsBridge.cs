@@ -132,12 +132,21 @@ public partial class ModVfsBridge : RefCounted
             summaryById[s.Id] = s;
 
         string fullModsDir = Path.GetFullPath(modsDir);
+        string rootWithSep = fullModsDir.EndsWith(Path.DirectorySeparatorChar)
+            ? fullModsDir
+            : fullModsDir + Path.DirectorySeparatorChar;
+        StringComparison pathCmp = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
         foreach (ModEntryDto entry in cfg.Mods)
         {
             bool hasSummary = summaryById.TryGetValue(entry.Id, out ModMountSummary? sum) && sum != null;
-            string fullSrc = Path.GetFullPath(Path.Combine(fullModsDir, entry.SourcePath));
-            bool isZip = entry.SourcePath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) && File.Exists(fullSrc);
-            bool isDir = !isZip && Directory.Exists(fullSrc);
+            bool safePath = ModConfigStore.IsSafeRelativeSourcePath(entry.SourcePath);
+            string fullSrc = safePath ? Path.GetFullPath(Path.Combine(fullModsDir, entry.SourcePath)) : "";
+            if (safePath && !fullSrc.StartsWith(rootWithSep, pathCmp))
+                safePath = false;
+            bool isZip = safePath && entry.SourcePath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) && File.Exists(fullSrc);
+            bool isDir = safePath && !isZip && Directory.Exists(fullSrc);
             ModZipInspectionResult? unmountedZipInspect = (!hasSummary && isZip) ? ModVfs.InspectZipArchive(fullSrc) : null;
             bool dirHasScripts = false;
             bool dirLikelyLang = false;
@@ -298,10 +307,10 @@ public partial class ModVfsBridge : RefCounted
                 return false;
             ModEntryDto entry = cfg.Mods[idx];
             if (!ModConfigStore.IsSafeRelativeSourcePath(entry.SourcePath))
+            {
+                LastError = "非法的 Mod 源路径";
                 return false;
-
-            // Close open ZIP handles before deleting files on Windows.
-            _vfs.Close();
+            }
 
             string fullModsDir = Path.GetFullPath(modsDir);
             string fullTarget = Path.GetFullPath(Path.Combine(fullModsDir, entry.SourcePath));
@@ -312,12 +321,25 @@ public partial class ModVfsBridge : RefCounted
                 ? StringComparison.OrdinalIgnoreCase
                 : StringComparison.Ordinal;
             if (!fullTarget.StartsWith(rootWithSep, cmp))
+            {
+                LastError = "Mod 源路径越界";
                 return false;
+            }
+
+            // Close open ZIP handles only after path validation succeeds so invalid delete calls keep VFS active.
+            _vfs.Close();
 
             if (File.Exists(fullTarget))
+            {
                 File.Delete(fullTarget);
+            }
             else if (Directory.Exists(fullTarget))
-                Directory.Delete(fullTarget, recursive: true);
+            {
+                if ((File.GetAttributes(fullTarget) & FileAttributes.ReparsePoint) != 0)
+                    Directory.Delete(fullTarget, recursive: false);
+                else
+                    Directory.Delete(fullTarget, recursive: true);
+            }
 
             cfg.Mods.RemoveAt(idx);
             ModConfigStore.NormalizeOrdersDescending(cfg.Mods);
@@ -380,6 +402,7 @@ public partial class ModVfsBridge : RefCounted
             return BuildImportError(LastError);
         }
 
+        string writtenZipPath = "";
         try
         {
             Directory.CreateDirectory(modsDir);
@@ -389,6 +412,7 @@ public partial class ModVfsBridge : RefCounted
             string targetFullPath = Path.Combine(modsDir, targetFileName);
 
             CopyFileAtomic(srcZipPath, targetFullPath);
+            writtenZipPath = targetFullPath;
 
             ModConfigFileDto cfg = ModConfigStore.SyncWithDirectory(modsDir);
             int idx = cfg.Mods.FindIndex(m => string.Equals(m.SourcePath, targetFileName, StringComparison.OrdinalIgnoreCase));
@@ -419,6 +443,7 @@ public partial class ModVfsBridge : RefCounted
             }
             ModConfigStore.NormalizeOrdersDescending(cfg.Mods);
             ModConfigStore.Save(modsDir, cfg);
+            writtenZipPath = "";
 
             var nestedPatches = new Godot.Collections.Array();
             foreach (string p in inspect.NestedPatchDirs)
@@ -440,6 +465,10 @@ public partial class ModVfsBridge : RefCounted
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            if (!string.IsNullOrEmpty(writtenZipPath))
+            {
+                try { if (File.Exists(writtenZipPath)) File.Delete(writtenZipPath); } catch { }
+            }
             LastError = $"导入 Mod 失败: {ex.Message}";
             return BuildImportError(LastError);
         }
@@ -458,6 +487,7 @@ public partial class ModVfsBridge : RefCounted
             return BuildImportError(LastError);
         }
 
+        string writtenPatchPath = "";
         try
         {
             ModConfigFileDto cfg = ModConfigStore.SyncWithDirectory(modsDir);
@@ -510,6 +540,7 @@ public partial class ModVfsBridge : RefCounted
                 LastError = string.IsNullOrWhiteSpace(err) ? "提取补丁层失败" : err;
                 return BuildImportError(LastError);
             }
+            writtenPatchPath = targetFullPath;
 
             ModZipInspectionResult patchInspect = ModVfs.InspectZipArchive(targetFullPath);
             cfg = ModConfigStore.SyncWithDirectory(modsDir);
@@ -540,6 +571,7 @@ public partial class ModVfsBridge : RefCounted
             cfg.Mods.Insert(insertIdx, patchEntry);
             ModConfigStore.NormalizeOrdersDescending(cfg.Mods);
             ModConfigStore.Save(modsDir, cfg);
+            writtenPatchPath = "";
 
             return new Godot.Collections.Dictionary
             {
@@ -557,6 +589,10 @@ public partial class ModVfsBridge : RefCounted
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            if (!string.IsNullOrEmpty(writtenPatchPath))
+            {
+                try { if (File.Exists(writtenPatchPath)) File.Delete(writtenPatchPath); } catch { }
+            }
             LastError = $"提取补丁层失败: {ex.Message}";
             return BuildImportError(LastError);
         }

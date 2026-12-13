@@ -231,6 +231,8 @@ public static class WolfDataLoader
         r.ExpectBytes(GameMagic, "Game.dat magic");
         byte versionHeader = r.ReadU8();
         uint u8Len = r.ReadU32();
+        if (u8Len > (uint)r.Remaining)
+            throw new InvalidDataException($"Game.dat u8_settings length {u8Len} exceeds remaining bytes.");
         byte[] u8Settings = r.Take(checked((int)u8Len)).ToArray();
         uint stringCount = r.ReadU32();
         if (stringCount > 1024)
@@ -303,10 +305,18 @@ public static class WolfDataLoader
         if (version != 0xC2)
             throw new InvalidDataException($"Database unsupported version: 0x{version:X2}.");
 
+        const uint MaxDbTypes = 1024;
+        const uint MaxDbFieldsPerType = 2048;
+        const uint MaxDbRowsPerType = 65_536;
+        const long MaxTotalDbRows = 200_000;
+        const long MaxTotalDbCells = 4_000_000;
+
         uint typeCount = r.ReadU32();
-        if (typeCount > 4096)
+        if (typeCount > MaxDbTypes)
             throw new InvalidDataException($"Database type count unreasonable: {typeCount}.");
 
+        long totalRows = 0;
+        long totalCells = 0;
         var container = new GameDatabase.ContainerDto();
         for (uint t = 0; t < typeCount; t++)
         {
@@ -316,8 +326,8 @@ public static class WolfDataLoader
             if (dataIdMethod == 0x0001D4C0u)
                 r.SkipTStr();
 
-            if (fieldCount > (uint)(r.Remaining / 4))
-                throw new InvalidDataException($"Database type {t} field count {fieldCount} exceeds remaining bytes.");
+            if (fieldCount > MaxDbFieldsPerType || fieldCount > (uint)(r.Remaining / 4))
+                throw new InvalidDataException($"Database type {t} field count {fieldCount} exceeds limit or remaining bytes.");
 
             var fields = new List<GameDatabase.FieldDto>((int)fieldCount);
             int numCols = 0;
@@ -343,8 +353,15 @@ public static class WolfDataLoader
             }
 
             uint rowCount = r.ReadU32();
-            if (rowCount > 100_000)
+            if (rowCount > MaxDbRowsPerType)
                 throw new InvalidDataException($"Database type {t} row count unreasonable: {rowCount}.");
+            totalRows += rowCount;
+            if (totalRows > MaxTotalDbRows)
+                throw new InvalidDataException($"Database total row count exceeds limit ({MaxTotalDbRows}).");
+            long typeCells = (long)rowCount * (numCols + strCols);
+            totalCells += typeCells;
+            if (totalCells > MaxTotalDbCells)
+                throw new InvalidDataException($"Database total cell count exceeds limit ({MaxTotalDbCells}).");
             int minRowBytes = checked(numCols * 4 + strCols * 4);
             if (minRowBytes > 0 && rowCount > (uint)(r.Remaining / minRowBytes))
                 throw new InvalidDataException($"Database type {t} rows ({rowCount}) exceed remaining bytes.");
@@ -402,6 +419,8 @@ public static class WolfDataLoader
             }
             r.ExpectU8(0xFF, "TileSetData.dat separator 1");
             uint tagCount = r.ReadU32();
+            if (tagCount > (uint)r.Remaining)
+                throw new InvalidDataException($"TileSetData.dat tag count {tagCount} exceeds remaining bytes.");
             r.Skip(checked((int)tagCount));
             r.ExpectU8(0xFF, "TileSetData.dat separator 2");
             uint passCount = r.ReadU32();
@@ -439,12 +458,18 @@ public static class WolfDataLoader
             throw new InvalidDataException($"{fileName}: unsupported map version 0x{version:X2}.");
 
         string name = r.ReadTStr();
-        int tilesetId = checked((int)r.ReadU32());
-        int width = checked((int)r.ReadU32());
-        int height = checked((int)r.ReadU32());
-        int eventCount = checked((int)r.ReadU32());
-        if (eventCount < 0 || eventCount > r.Remaining / 8)
-            throw new InvalidDataException($"{fileName}: invalid event count {eventCount}.");
+        uint rawTilesetId = r.ReadU32();
+        uint rawWidth = r.ReadU32();
+        uint rawHeight = r.ReadU32();
+        uint rawEventCount = r.ReadU32();
+        if (rawTilesetId > int.MaxValue || rawWidth == 0 || rawWidth > 4096 || rawHeight == 0 || rawHeight > 4096)
+            throw new InvalidDataException($"{fileName}: invalid map header dimensions ({rawWidth}x{rawHeight}, tileset={rawTilesetId}).");
+        int tilesetId = (int)rawTilesetId;
+        int width = (int)rawWidth;
+        int height = (int)rawHeight;
+        if (rawEventCount > (uint)(r.Remaining / 8))
+            throw new InvalidDataException($"{fileName}: invalid event count {rawEventCount}.");
+        int eventCount = (int)rawEventCount;
 
         uint firstPixel = r.ReadU32();
         bool hasTileData = firstPixel != 0xFFFFFFFFu;
