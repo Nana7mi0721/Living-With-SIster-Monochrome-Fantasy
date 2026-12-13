@@ -280,6 +280,9 @@ public partial class GameSessionController : Node
     public bool LoadQuick() => TrySessionBool(s => s.LoadGameFrom(QuickSavePath()));
     public bool HasBgResume() => _session?.HasBgResume() ?? (SaveCodec.Read(BgResumePath()) != null);
     public bool HasNewerBgResume() => _session?.HasNewerBgResume() ?? false;
+    public bool HasAnyRecoverySave() => _session?.HasAnyRecoverySave() ?? HasSave;
+    public bool LoadLatestRecoverySave() => TrySessionBool(s => s.LoadLatestRecoverySave());
+    public string LastLoadWarning => _session?.LastLoadWarning ?? "";
     public bool SaveBgResume() => TrySessionBool(s => s.SaveBgResume());
     public bool LoadBgResume() => TrySessionBool(s => s.LoadBgResume());
     public void ClearBgResume() => TrySessionAction(s => s.ClearBgResume());

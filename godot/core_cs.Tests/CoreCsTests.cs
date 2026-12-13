@@ -1690,4 +1690,387 @@ public sealed class CoreCsTests
         Assert.False(SaveCodeCodec.TryDecode(badSchemaCode, out _, out string badSchemaErr));
         Assert.Contains("校验", badSchemaErr, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void SaveCodec_RejectsEmptyObjectAndDistinguishesIoVsCorruptVsNotFound()
+    {
+        // Empty JSON object missing explicit "schema" must be rejected just like ValidateSaveJson.
+        Assert.Null(SaveCodec.FromJson("{}"));
+        Assert.Null(SaveCodec.FromJson("{\"schema_version\":3}"));
+        Assert.False(GameSession.ValidateSaveJson("{}", out _));
+
+        string tmp = Path.Combine(Path.GetTempPath(), $"lwsmf_save_status_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            string missingPath = Path.Combine(tmp, "missing.json");
+            SaveReadResult notFound = SaveCodec.ReadWithSource(missingPath);
+            Assert.False(notFound.Ok);
+            Assert.Equal(SaveReadStatus.NotFound, notFound.Status);
+
+            string corruptPath = Path.Combine(tmp, "corrupt.json");
+            File.WriteAllText(corruptPath, "{not-json");
+            SaveReadResult corrupt = SaveCodec.ReadWithSource(corruptPath);
+            Assert.False(corrupt.Ok);
+            Assert.Equal(SaveReadStatus.CorruptOrInvalid, corrupt.Status);
+
+            // File held exclusively must report IoError, never NotFound.
+            string lockedPath = Path.Combine(tmp, "locked.json");
+            SaveCodec.Write(lockedPath, new SaveState { MapId = 1, MapFile = "MapA.mps" });
+            using (var lockStream = new FileStream(lockedPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                if (OperatingSystem.IsWindows())
+                {
+                    SaveReadResult locked = SaveCodec.ReadWithSource(lockedPath);
+                    Assert.False(locked.Ok);
+                    Assert.Equal(SaveReadStatus.IoError, locked.Status);
+                }
+            }
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void EventSelfVars_MergesDenseAndSparseWithoutWipingDenseSlots()
+    {
+        var bank = new EventSelfVars
+        {
+            Id = 7,
+            Nums = new[] { 10, 20, 30 },
+            Strings = new[] { "a", "b", "c" },
+            NumMap = new Dictionary<int, int> { [1] = 200, [5] = 55 },
+            StrMap = new Dictionary<int, string> { [0] = "A", [4] = "E" },
+        };
+
+        int[] nums = bank.ExpandNums();
+        Assert.Equal(6, nums.Length);
+        Assert.Equal(10, nums[0]);
+        Assert.Equal(200, nums[1]);
+        Assert.Equal(30, nums[2]);
+        Assert.Equal(0, nums[3]);
+        Assert.Equal(55, nums[5]);
+
+        string[] strs = bank.ExpandStrings();
+        Assert.Equal(5, strs.Length);
+        Assert.Equal("A", strs[0]);
+        Assert.Equal("b", strs[1]);
+        Assert.Equal("c", strs[2]);
+        Assert.Equal("", strs[3]);
+        Assert.Equal("E", strs[4]);
+
+        // Opcode 222 write against a legacy dense bank must preserve untouched dense indices.
+        var state = new SaveState();
+        state.CommonSelf.Add(new EventSelfVars
+        {
+            Id = 42,
+            Nums = new[] { 11, 22, 33 },
+            Strings = new[] { "x", "y" },
+        });
+        Assert.True(SaveSlotStore.WriteSaveAddress(state, new SaveOp
+        {
+            Opcode = 222,
+            Address = Magic.SelfBase + 4,
+            Value = 99,
+            Owner = 42,
+            OwnerIsCommon = true,
+        }));
+        Assert.True(SaveSlotStore.WriteSaveAddress(state, new SaveOp
+        {
+            Opcode = 222,
+            Address = Magic.SelfBase + 5,
+            IsString = true,
+            StringValue = "z",
+            Owner = 42,
+            OwnerIsCommon = true,
+        }));
+        int[] expandedAfter222 = state.CommonSelf[0].ExpandNums();
+        Assert.Equal(11, expandedAfter222[0]);
+        Assert.Equal(22, expandedAfter222[1]);
+        Assert.Equal(33, expandedAfter222[2]);
+        Assert.Equal(99, expandedAfter222[4]);
+        string[] expandedStrsAfter222 = state.CommonSelf[0].ExpandStrings();
+        Assert.Equal("x", expandedStrsAfter222[0]);
+        Assert.Equal("y", expandedStrsAfter222[1]);
+        Assert.Equal("z", expandedStrsAfter222[5]);
+    }
+
+    [Fact]
+    public void SaveSlotStore_RefusesToOverwriteCorruptSystemOrSlotOn222AndSync()
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), $"lwsmf_corrupt_protect_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            string savePath = Path.Combine(tmp, "save_01.json");
+            string systemPath = Path.Combine(tmp, "System.json");
+            const string corruptPayload = "{corrupt_user_data_must_remain";
+            File.WriteAllText(systemPath, corruptPayload);
+            File.WriteAllText(savePath, corruptPayload);
+
+            var vm = new FakeVmSession();
+            var view = new FakeGameSessionView();
+            var store = new SaveSlotStore(vm, view, savePath);
+
+            store.SyncSystemSlotMarkers(1);
+            Assert.Equal(corruptPayload, File.ReadAllText(systemPath));
+            Assert.Contains("refused", view.LastStatus, StringComparison.OrdinalIgnoreCase);
+
+            store.HandleSaveLoad(
+                new SaveOp { Opcode = 222, File = new SaveTarget(1), Address = Magic.VarBase + 5, Value = 123 },
+                frames: 10,
+                _ => { },
+                _ => { },
+                (_, _) => true);
+            Assert.Equal(corruptPayload, File.ReadAllText(savePath));
+            Assert.Contains("refused", view.LastStatus, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Opcode220Save_AdvancesPcBeforeHostSaveLoad()
+    {
+        var vm = new EventVm();
+        int? observedPcDuringSave = null;
+        Instance? running = null;
+        vm.Host = new CallbackHost(op =>
+        {
+            if (op.Opcode == 220 && op.Mode == 0 && running != null)
+            {
+                observedPcDuringSave = running.Pc;
+            }
+            return null;
+        });
+
+        var prog = new Program
+        {
+            Id = 435,
+            Title = "AutoSave",
+            SelfBase = Program.CommonSelfBase,
+            Slots =
+            {
+                // op 220: params[0]=0 (save mode), params[1]=1 (slot 1), params[2]=0
+                new Slot { Opcode = 220, Params = new[] { 0, 1, 0 }, Strings = Array.Empty<string>() },
+                new Slot { Opcode = 121, Params = new[] { Magic.VarBase + 10, 77, 0, 0 }, Strings = Array.Empty<string>() },
+            }
+        };
+        vm.RegisterProgram(prog);
+        running = vm.CreateInstance(435);
+        Assert.NotNull(running);
+
+        int budget = 100;
+        vm.RunInstances(ref budget);
+
+        Assert.Equal(1, observedPcDuringSave);
+        Assert.Equal(77, vm.Vars.Get(10));
+    }
+
+    [Fact]
+    public void GameSession_RecoveryProtectsBgResumeAndPersistsInputAndSelfPolicyAndWarnsDroppedCoroutines()
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), $"lwsmf_session_f2_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            string programsPath = Path.Combine(tmp, "programs.json");
+            File.WriteAllText(programsPath, """
+            {
+              "common_events": [
+                {
+                  "id": 10,
+                  "title": "KeepMe",
+                  "slots": [
+                    { "op": 180, "params": [10], "strings": [] }
+                  ]
+                }
+              ],
+              "maps": [
+                {
+                  "id": 1005,
+                  "file": "SampleMapA.mps",
+                  "width": 10,
+                  "height": 10,
+                  "events": []
+                }
+              ]
+            }
+            """);
+            string saveDir = Path.Combine(tmp, "saves");
+            Directory.CreateDirectory(saveDir);
+            string slot1Path = Path.Combine(saveDir, "save_01.json");
+            string slot5Path = Path.Combine(saveDir, "save_05.json");
+            string bgPath = Path.Combine(saveDir, GameSession.BgResumeFileName);
+
+            var vm = new FakeVmSession();
+            vm.Vm.RegisterProgram(ProgramLoader.LoadCommonEvents(programsPath)[10]);
+            var view = new FakeGameSessionView();
+            var session = new GameSession(vm, view, programsPath, slot1Path);
+
+            // 1. ImportSaveCodeToSlot rejects non-existent map before touching slots or System.json.
+            var badMapState = new SaveState { MapId = 99999, MapFile = "GhostMap.mps", PlayFrames = 120 };
+            Assert.True(SaveCodeCodec.TryEncode(badMapState, out string badCode, out _));
+            Assert.False(session.ImportSaveCodeToSlot(badCode, 2, out _, out string badMapErr));
+            Assert.Contains("不存在", badMapErr, StringComparison.Ordinal);
+            Assert.False(File.Exists(Path.Combine(saveDir, "save_02.json")));
+            Assert.False(File.Exists(Path.Combine(saveDir, "System.json")));
+
+            // 2. bg_resume newer than slot 01 wins LoadLatestRecoverySave; slot 05 newer than slot 01 wins when bg_resume fails.
+            var s1 = new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", SavedAt = "2026-12-01T10:00:00Z", Vars = new List<int> { 0, 111 } };
+            var s5 = new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", SavedAt = "2026-12-01T11:00:00Z", Vars = new List<int> { 0, 555 } };
+            var bgValid = new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", SavedAt = "2026-12-01T12:00:00Z", Vars = new List<int> { 0, 999 } };
+            SaveCodec.Write(slot1Path, s1);
+            SaveCodec.Write(slot5Path, s5);
+            SaveCodec.Write(bgPath, bgValid);
+            File.SetLastWriteTimeUtc(slot1Path, new DateTime(2026, 12, 1, 10, 0, 0, DateTimeKind.Utc));
+            File.SetLastWriteTimeUtc(slot5Path, new DateTime(2026, 12, 1, 11, 0, 0, DateTimeKind.Utc));
+            File.SetLastWriteTimeUtc(bgPath, new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc));
+
+            Assert.True(session.HasAnyRecoverySave());
+            Assert.True(session.LoadLatestRecoverySave());
+            Assert.Equal(999, vm.Vm.Vars.Get(1));
+            // Cleared only AFTER successful bg_resume recovery.
+            Assert.False(File.Exists(bgPath));
+
+            // If bg_resume points to a missing map and fails recovery, recovery falls back to slot 05
+            // and MUST preserve the newer bg_resume.json intact on disk.
+            var bgBadMap = new SaveState { MapId = 99999, MapFile = "Missing.mps", SavedAt = "2026-12-01T13:00:00Z" };
+            SaveCodec.Write(bgPath, bgBadMap);
+            File.SetLastWriteTimeUtc(bgPath, new DateTime(2026, 12, 1, 13, 0, 0, DateTimeKind.Utc));
+
+            Assert.True(session.LoadLatestRecoverySave());
+            Assert.Equal(555, vm.Vm.Vars.Get(1));
+            Assert.True(File.Exists(bgPath));
+
+            // 3. InputState and SelfPolicy round-trip across BuildSaveState -> SaveCodec -> LoadGameFrom.
+            vm.Vm.RestoreInputState(basicMoveDeny: 0x0F, basicAllDeny: 0x30, deviceDeny: true, autoKeys: 0x05, autoKeysTtl: 2);
+            Instance? eph = vm.Vm.CreateInstance(10, selfPolicy: SelfBankPolicy.Ephemeral);
+            Assert.NotNull(eph);
+            eph!.Wait.WaitForFrames(5);
+            string roundTripPath = Path.Combine(saveDir, "save_03.json");
+            Assert.True(session.SaveGameTo(roundTripPath, 3));
+
+            vm.Vm.ResetInputPermissions();
+            Assert.True(session.LoadGameFrom(roundTripPath, preserveBgResume: true));
+            Assert.Equal(0x0Fu, vm.Vm.BasicMoveDeny);
+            Assert.Equal(0x30u, vm.Vm.BasicAllDeny);
+            Assert.True(vm.Vm.DeviceDeny);
+            Assert.Equal(0x05u, vm.Vm.AutoKeys);
+            Assert.Equal(2, vm.Vm.AutoKeysTtl);
+            Instance? restoredEph = vm.Vm.Instances.Find(i => i.EventId == 10);
+            Assert.NotNull(restoredEph);
+            Assert.Equal(SelfBankPolicy.Ephemeral, restoredEph!.SelfPolicy);
+
+            // 4. Unrecoverable coroutine populates LastLoadWarning and LastSaveAudit.DroppedCoroutines.
+            var degraded = new SaveState
+            {
+                MapId = 1005,
+                MapFile = "SampleMapA.mps",
+                Instances =
+                {
+                    new SavedInstance { Id = 1, EventId = 9999, Kind = "ce", Pc = 0 },
+                    new SavedInstance { Id = 2, EventId = 10, Kind = "ce", Pc = 99 },
+                }
+            };
+            string degradedPath = Path.Combine(saveDir, "save_04.json");
+            SaveCodec.Write(degradedPath, degraded);
+            Assert.True(session.LoadGameFrom(degradedPath, preserveBgResume: true));
+            Assert.Contains("降级", session.LastLoadWarning, StringComparison.Ordinal);
+            Assert.NotNull(session.LastSaveAudit);
+            Assert.Equal(2, session.LastSaveAudit!.DroppedCoroutines.Count);
+        }
+        finally
+        {
+            ProgramLoader.ClearCache();
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void CoreCs_HasNoReverseDependencyOnPresentationOrGodot()
+    {
+        // Locate godot/core_cs relative to the test assembly output directory.
+        DirectoryInfo? dir = new DirectoryInfo(AppContext.BaseDirectory);
+        string? coreCsDir = null;
+        while (dir != null)
+        {
+            string candidate = Path.Combine(dir.FullName, "godot", "core_cs");
+            if (Directory.Exists(candidate))
+            {
+                coreCsDir = candidate;
+                break;
+            }
+            dir = dir.Parent;
+        }
+        Assert.NotNull(coreCsDir);
+        foreach (string csFile in Directory.GetFiles(coreCsDir!, "*.cs", SearchOption.AllDirectories))
+        {
+            string text = File.ReadAllText(csFile);
+            Assert.DoesNotContain("using Lwsmf.Presentation", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("using Godot", text, StringComparison.Ordinal);
+        }
+    }
+
+    private sealed class CallbackHost : NullHost
+    {
+        private readonly Func<SaveOp, int?> _onSaveLoad;
+        public CallbackHost(Func<SaveOp, int?> onSaveLoad) => _onSaveLoad = onSaveLoad;
+        public override int? SaveLoad(SaveOp op) => _onSaveLoad(op);
+    }
+
+    private sealed class FakeVmSession : IVmSession
+    {
+        public EventVm Vm { get; } = new();
+        public MapRuntime? Map { get; set; }
+        public int LeaderX { get; set; }
+        public int LeaderY { get; set; }
+        public int LeaderFacing { get; set; } = 2;
+        public uint MovementDeny => Vm.MovementDeny;
+        public uint BasicAllDeny => Vm.BasicAllDeny;
+        public string MapPath(int mapId) => "";
+        public bool ActionKeyRequested { get; set; }
+        public bool Faulted => Vm.Faulted;
+        public string FaultReason => Vm.FaultReason ?? "";
+        public void StepFrame() { }
+        public void StartReservedEvent() { }
+        public void StopAll() => Vm.StopAll();
+        public void ResetDiagnostics() => Vm.ResetDiagnostics();
+        public void ResetSessionState() => Vm.ResetInputPermissions();
+        public void ReturnToTitle() { }
+        public bool IsWaitingForChoice() => false;
+        public bool IsWaitingForMessage() => false;
+        public string[] GetCurrentChoices() => Array.Empty<string>();
+        public void SelectChoice(int index) { }
+        public void CancelChoice() { }
+        public void DismissMessage() { }
+        public void RestoreDialogue(string? message, string[] choices, bool allowCancel = true) { }
+        public DbValue? Database(DbOp op) => null;
+        public void ApplySavedCells(IReadOnlyList<LegacySaveImporter.DatabaseCell> cells) { }
+        public void ApplySavedTextCells(IReadOnlyList<LegacySaveImporter.DatabaseTextCell> cells) { }
+        public Func<SaveOp, int?>? SaveLoadHandler { get; set; }
+    }
+
+    private sealed class FakeGameSessionView : IGameSessionView
+    {
+        public string LastStatus { get; private set; } = "";
+        public void SetStatus(string text) => LastStatus = text;
+        public void SetMapHud(int leaderX, int leaderY, string text) { }
+        public void ShowMap(MapDefinition map, MapRuntime runtime, int leaderX, int leaderY) { }
+        public void ShowMessage(string text, int face) { }
+        public void HideMessage() { }
+        public void ShowChoices(string[] options, int selected) { }
+        public void HideChoices() { }
+        public void ClearPictures() { }
+        public void RestorePictures(IReadOnlyList<SavedPicture> pictures) { }
+        public IReadOnlyList<SavedPicture> SnapshotPictures() => Array.Empty<SavedPicture>();
+        public void RestoreAudio(IReadOnlyList<SavedAudio> audio) { }
+        public IReadOnlyList<SavedAudio> SnapshotAudio() => Array.Empty<SavedAudio>();
+        public bool HasMessage => false;
+        public string MessageText => "";
+    }
 }

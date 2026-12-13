@@ -46,13 +46,15 @@ public sealed class EventSelfVars
     /// </summary>
     public int[] ExpandNums()
     {
+        int denseLen = Nums == null ? 0 : Math.Min(Nums.Length, SelfVars.TotalSlots);
         if (NumMap == null || NumMap.Count == 0) return TrimDense(Nums);
-        int length = 0;
+        int length = denseLen;
         foreach (int key in NumMap.Keys)
         {
             if (key >= 0 && key < SelfVars.TotalSlots) length = Math.Max(length, key + 1);
         }
         var nums = new int[length];
+        if (denseLen > 0) Array.Copy(Nums!, nums, denseLen);
         foreach (var pair in NumMap)
         {
             if (pair.Key >= 0 && pair.Key < SelfVars.TotalSlots) nums[pair.Key] = pair.Value;
@@ -62,14 +64,19 @@ public sealed class EventSelfVars
 
     public string[] ExpandStrings()
     {
+        int denseLen = Strings == null ? 0 : Math.Min(Strings.Length, SelfVars.TotalSlots);
         if (StrMap == null || StrMap.Count == 0) return TrimDense(Strings);
-        int length = 0;
+        int length = denseLen;
         foreach (int key in StrMap.Keys)
         {
             if (key >= 0 && key < SelfVars.TotalSlots) length = Math.Max(length, key + 1);
         }
         var strings = new string[length];
         Array.Fill(strings, "");
+        for (int i = 0; i < denseLen; i++)
+        {
+            strings[i] = Strings![i] ?? "";
+        }
         foreach (var pair in StrMap)
         {
             if (pair.Key >= 0 && pair.Key < SelfVars.TotalSlots) strings[pair.Key] = pair.Value ?? "";
@@ -147,6 +154,19 @@ public sealed class SavedInstance
     [JsonPropertyName("wait_key_mask")] public uint WaitKeyMask { get; set; }
     [JsonPropertyName("loops")] public List<SavedLoop> Loops { get; set; } = new();
     [JsonPropertyName("self")] public EventSelfVars Self { get; set; } = new();
+    [JsonPropertyName("self_policy")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? SelfPolicy { get; set; }
+}
+
+/// <summary>Persisted VM input-permission and auto-key state (opcodes 125/126).</summary>
+public sealed class SavedInputState
+{
+    [JsonPropertyName("basic_move_deny")] public uint BasicMoveDeny { get; set; }
+    [JsonPropertyName("basic_all_deny")] public uint BasicAllDeny { get; set; }
+    [JsonPropertyName("device_deny")] public bool DeviceDeny { get; set; }
+    [JsonPropertyName("auto_keys")] public uint AutoKeys { get; set; }
+    [JsonPropertyName("auto_keys_ttl")] public int AutoKeysTtl { get; set; }
 }
 
 /// <summary>MapRuntime per-event state: active page, live instance, counters and self variables.</summary>
@@ -299,6 +319,11 @@ public sealed class SaveState
     [JsonPropertyName("loss_manifest")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public SaveLossManifest? LossManifest { get; set; }
+
+    /// <summary>Persisted VM input-permission and auto-key state (opcodes 125/126); optional for legacy saves.</summary>
+    [JsonPropertyName("input_state")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SavedInputState? InputState { get; set; }
 }
 
 /// <summary>Which file supplied a decoded slot: the main slot or its .bak rotation.</summary>
@@ -309,28 +334,45 @@ public enum SaveSlotSource
     Backup = 2,
 }
 
+/// <summary>Detailed outcome of reading a save file, distinguishing absence from I/O or format errors.</summary>
+public enum SaveReadStatus
+{
+    Ok = 0,
+    NotFound = 1,
+    IoError = 2,
+    CorruptOrInvalid = 3,
+}
+
 /// <summary>
 /// Observable result of <see cref="SaveCodec.ReadWithSource"/>: the payload plus the file
-/// it came from. The status line must be able to say "backup" when the main slot was
-/// corrupt or missing.
+/// it came from and detailed read status so callers never overwrite locked or corrupt saves.
 /// </summary>
 public readonly struct SaveReadResult
 {
     public SaveReadResult(SaveState? state, SaveSlotSource source)
-        : this(state, source, null)
+        : this(state, source, null, state != null ? SaveReadStatus.Ok : SaveReadStatus.NotFound, "")
     {
     }
 
     public SaveReadResult(SaveState? state, SaveSlotSource source, SaveAuditReport? audit)
+        : this(state, source, audit, state != null ? SaveReadStatus.Ok : SaveReadStatus.NotFound, "")
+    {
+    }
+
+    public SaveReadResult(SaveState? state, SaveSlotSource source, SaveAuditReport? audit, SaveReadStatus status, string error)
     {
         State = state;
         Source = source;
         Audit = audit;
+        Status = status;
+        Error = error ?? "";
     }
 
     public SaveState? State { get; }
     public SaveSlotSource Source { get; }
     public SaveAuditReport? Audit { get; }
+    public SaveReadStatus Status { get; }
+    public string Error { get; }
     public bool Ok => State != null;
     public string SourceName => SaveCodec.SourceName(Source);
 }
@@ -365,6 +407,16 @@ public static class SaveCodec
         try
         {
             if (StrictUtf8.GetByteCount(json) > MaxSaveBytes) return null;
+            using (JsonDocument doc = JsonDocument.Parse(json))
+            {
+                if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
+                if (!doc.RootElement.TryGetProperty("schema", out JsonElement schemaProp)
+                    || schemaProp.ValueKind != JsonValueKind.String
+                    || schemaProp.GetString() != SaveState.SchemaName)
+                {
+                    return null;
+                }
+            }
             var state = JsonSerializer.Deserialize(json, LwsmfJsonContext.SaveIndented.SaveState);
             if (state == null) return null;
             if (state.Schema != SaveState.SchemaName) return null;
@@ -529,6 +581,10 @@ public static class SaveCodec
                 if (detail == null || detail.Length > MaxLossEntryLength) return false;
             }
         }
+        if (state.InputState != null)
+        {
+            if (state.InputState.AutoKeysTtl is < 0 or > 16) return false;
+        }
         return true;
     }
 
@@ -605,6 +661,7 @@ public static class SaveCodec
         if (inst.WaitKeyTarget < 0) return false;
         if (inst.Page < -1) return false;
         if (inst.Kind is not ("ce" or "map")) return false;
+        if (inst.SelfPolicy is int sp && sp is < 0 or > 2) return false;
         if (inst.Loops.Count > 64) return false;
         foreach (var loop in inst.Loops)
         {
@@ -661,13 +718,26 @@ public static class SaveCodec
     public static SaveReadResult ReadWithSource(string path)
     {
         var mainAudit = new SaveAuditReport { SourceKind = SaveAuditSource.NativeMain };
-        SaveState? main = ReadOne(path, mainAudit);
-        if (main != null) return new SaveReadResult(main, SaveSlotSource.Main, mainAudit);
+        (SaveState? main, SaveReadStatus mainStatus, string mainError) = ReadOneDetailed(path, mainAudit);
+        if (main != null)
+            return new SaveReadResult(main, SaveSlotSource.Main, mainAudit, SaveReadStatus.Ok, "");
+
         var backupAudit = new SaveAuditReport { SourceKind = SaveAuditSource.NativeBackupFallback };
-        SaveState? backup = ReadOne(path + ".bak", backupAudit);
-        return backup != null
-            ? new SaveReadResult(backup, SaveSlotSource.Backup, backupAudit)
-            : new SaveReadResult(null, SaveSlotSource.None, null);
+        (SaveState? backup, SaveReadStatus bakStatus, string bakError) = ReadOneDetailed(path + ".bak", backupAudit);
+        if (backup != null)
+            return new SaveReadResult(backup, SaveSlotSource.Backup, backupAudit, SaveReadStatus.Ok, "");
+
+        if (mainStatus == SaveReadStatus.NotFound && bakStatus == SaveReadStatus.NotFound)
+            return new SaveReadResult(null, SaveSlotSource.None, null, SaveReadStatus.NotFound, "");
+
+        if (mainStatus == SaveReadStatus.IoError || bakStatus == SaveReadStatus.IoError)
+        {
+            string err = mainStatus == SaveReadStatus.IoError ? mainError : bakError;
+            return new SaveReadResult(null, SaveSlotSource.None, null, SaveReadStatus.IoError, err);
+        }
+
+        string corruptErr = !string.IsNullOrEmpty(mainError) ? mainError : bakError;
+        return new SaveReadResult(null, SaveSlotSource.None, null, SaveReadStatus.CorruptOrInvalid, corruptErr);
     }
 
     public static SaveState? Read(string path) => ReadWithSource(path).State;
@@ -686,10 +756,36 @@ public static class SaveCodec
         return File.Exists(path) || File.Exists(path + ".bak");
     }
 
-    private static SaveState? ReadOne(string path, SaveAuditReport? report = null)
+    private static (SaveState? State, SaveReadStatus Status, string Error) ReadOneDetailed(string path, SaveAuditReport? report = null)
     {
-        string? text = TryReadText(path);
-        return text == null ? null : FromJson(text, report);
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists) return (null, SaveReadStatus.NotFound, "");
+            if (info.Length > MaxSaveBytes)
+                return (null, SaveReadStatus.CorruptOrInvalid, $"save file exceeds {MaxSaveBytes} bytes");
+            string text = File.ReadAllText(path, StrictUtf8);
+            SaveState? state = FromJson(text, report);
+            if (state == null)
+                return (null, SaveReadStatus.CorruptOrInvalid, "save JSON is corrupt or incompatible");
+            return (state, SaveReadStatus.Ok, "");
+        }
+        catch (FileNotFoundException)
+        {
+            return (null, SaveReadStatus.NotFound, "");
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return (null, SaveReadStatus.NotFound, "");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return (null, SaveReadStatus.IoError, ex.Message);
+        }
+        catch (Exception ex) when (ex is DecoderFallbackException or NotSupportedException)
+        {
+            return (null, SaveReadStatus.CorruptOrInvalid, ex.Message);
+        }
     }
 
     internal static string? TryReadText(string path)

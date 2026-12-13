@@ -25,6 +25,7 @@ public sealed class SaveAuditReport
     public bool RetailPostLoadTriggerApplied { get; set; }
     public List<string> EncodingWarnings { get; } = new();
     public List<string> SuspiciousLocks { get; } = new();
+    public List<string> DroppedCoroutines { get; } = new();
 
     /// <summary>Format a single-line summary suitable for diagnostic snapshots.</summary>
     public string FormatSummary()
@@ -38,6 +39,10 @@ public sealed class SaveAuditReport
             $"stripped_pics={StrippedTransientPictures} stripped_eye={(StrippedLeakedToiletEye ? "true" : "false")} " +
             $"stripped_se={StrippedTransientSe} post_load_trigger={(RetailPostLoadTriggerApplied ? "true" : "false")} " +
             $"encoding_warnings={EncodingWarnings.Count} locks=[{locks}]";
+        if (DroppedCoroutines.Count > 0)
+        {
+            summary += $" dropped_coroutines={DroppedCoroutines.Count}";
+        }
         if (EncodingWarnings.Count > 0)
         {
             summary += $" warnings=[{string.Join("; ", EncodingWarnings)}]";

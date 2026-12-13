@@ -126,6 +126,10 @@ internal sealed class RetailSaveTransfer
             error = "converted save failed validation: " + validationError;
             return false;
         }
+        if (!ValidateImportMapExists(state, out error))
+        {
+            return false;
+        }
 
         if (!WriteImportedSlotAndSyncSystem(state, slot, out error))
         {
@@ -605,6 +609,11 @@ internal sealed class RetailSaveTransfer
             TryBackfillPlayFramesFromSiblingGlobal(path, fileName, slot, imported.State);
         }
 
+        if (!ValidateImportMapExists(imported.State, out error))
+        {
+            return false;
+        }
+
         if (!WriteImportedSlotAndSyncSystem(imported.State, slot, out error))
         {
             return false;
@@ -790,7 +799,13 @@ internal sealed class RetailSaveTransfer
                 error = $"HBOX bundle RPG Common: {commonImport.Error}";
                 return false;
             }
-            pendingSystemState = SaveCodec.Read(systemPath) ?? commonImport.State;
+            SaveReadResult sysRead = SaveCodec.ReadWithSource(systemPath);
+            if (sysRead.State == null && sysRead.Status != SaveReadStatus.NotFound)
+            {
+                error = "cannot merge HBOX RPG Common into unreadable/corrupt System.json: " + sysRead.Error;
+                return false;
+            }
+            pendingSystemState = sysRead.State ?? commonImport.State;
             pendingSystemState.OpaquePayloadBase64 = commonImport.State.OpaquePayloadBase64;
             pendingSystemState.SourceFormat = SaveFormatIds.HboxRmmv;
             pendingSystemState.SourceVersion = HboxRmmvSaveAdapter.RmmvVersionNumber;
@@ -861,7 +876,16 @@ internal sealed class RetailSaveTransfer
         SaveState? finalSystemState = pendingSystemState;
         if (preparedSlots.Count > 0)
         {
-            finalSystemState ??= SaveCodec.Read(systemPath) ?? new SaveState();
+            if (finalSystemState == null)
+            {
+                SaveReadResult sysRead = SaveCodec.ReadWithSource(systemPath);
+                if (sysRead.State == null && sysRead.Status != SaveReadStatus.NotFound)
+                {
+                    error = "cannot sync HBOX slots into unreadable/corrupt System.json: " + sysRead.Error;
+                    return false;
+                }
+                finalSystemState = sysRead.State ?? new SaveState();
+            }
             foreach (var (slot, state) in preparedSlots)
             {
                 int normalizedSlot = slot <= 1 ? 1 : slot;
@@ -1083,9 +1107,8 @@ internal sealed class RetailSaveTransfer
         {
             return false;
         }
-        if (state.MapId <= 0 && string.IsNullOrWhiteSpace(state.MapFile))
+        if (!ValidateImportMapExists(state, out error))
         {
-            error = "该存档码不包含有效的单槽地图存档数据。";
             return false;
         }
         if (!WriteImportedSlotAndSyncSystem(state, slot, out error))
@@ -1305,6 +1328,45 @@ internal sealed class RetailSaveTransfer
         for (int v = 324; v <= 328; v++) SaveSlotStore.MergeMaxSaveVar(systemState, v, SaveSlotStore.GetVarOrDefault(state.Vars, v));
     }
 
+    private bool ValidateImportMapExists(SaveState state, out string error)
+    {
+        if (state.MapId <= 0 && string.IsNullOrWhiteSpace(state.MapFile))
+        {
+            error = "该存档不包含有效的单槽地图存档数据。";
+            return false;
+        }
+        if (string.IsNullOrWhiteSpace(_dataPath) || !ProgramLoader.Exists(_dataPath))
+        {
+            error = "";
+            return true;
+        }
+
+        if (state.MapId > 0)
+        {
+            string mapPath = _vm.MapPath(state.MapId);
+            MapDefinition? byId = mapPath.Length > 0
+                ? ProgramLoader.LoadMap(_dataPath, mapPath, null)
+                : ProgramLoader.LoadMap(_dataPath, "", state.MapId);
+            if (byId == null)
+            {
+                string label = !string.IsNullOrWhiteSpace(state.MapFile) ? $"{state.MapFile} (ID={state.MapId})" : $"ID={state.MapId}";
+                error = $"存档指向的地图（{label}）在当前游戏数据中不存在，已拒绝导入。";
+                return false;
+            }
+        }
+        if (!string.IsNullOrWhiteSpace(state.MapFile))
+        {
+            MapDefinition? byFile = ProgramLoader.LoadMap(_dataPath, state.MapFile, null);
+            if (byFile == null)
+            {
+                error = $"存档指向的地图文件（{state.MapFile}）在当前游戏数据中不存在，已拒绝导入。";
+                return false;
+            }
+        }
+        error = "";
+        return true;
+    }
+
     private bool WriteImportedSlotAndSyncSystem(SaveState state, int slot, out string error)
     {
         string dir = Path.GetDirectoryName(_saveStore.SavePath) ?? ".";
@@ -1314,7 +1376,13 @@ internal sealed class RetailSaveTransfer
         {
             // Sync System.json slot markers & monotonic progression without downgrading existing System.sav data.
             string systemPath = _saveStore.ResolveSaveTarget(new SaveTarget("Save/System.sav"));
-            SaveState systemState = SaveCodec.Read(systemPath) ?? new SaveState();
+            SaveReadResult sysRead = SaveCodec.ReadWithSource(systemPath);
+            if (sysRead.State == null && sysRead.Status != SaveReadStatus.NotFound)
+            {
+                error = "现有 System.json 不可读或已损坏，为防止丢档已拒绝写入：" + sysRead.Error;
+                return false;
+            }
+            SaveState systemState = sysRead.State ?? new SaveState();
             SyncSystemMarkers(systemState, state, normalizedSlot);
 
             var tx = new SaveBatchTransaction();

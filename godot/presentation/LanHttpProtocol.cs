@@ -302,7 +302,7 @@ public partial class LanSaveUploadServer : RefCounted
 
     private static async Task WriteJsonResponseAsync(NetworkStream stream, int statusCode, string reason, LanUploadResponseDto dto, CancellationToken ct)
     {
-        string json = JsonSerializer.Serialize(dto, LwsmfJsonContext.Default.LanUploadResponseDto);
+        string json = JsonSerializer.Serialize(dto, PresentationJsonContext.Default.LanUploadResponseDto);
         byte[] body = AtomicFileIo.Utf8NoBom.GetBytes(json);
         await WriteRawResponseAsync(stream, statusCode, reason, "application/json; charset=utf-8", body, ct).ConfigureAwait(false);
     }
@@ -325,7 +325,7 @@ public partial class LanSaveUploadServer : RefCounted
                 Ok = false,
                 Error = "鉴权失败次数过多，请稍后重新扫码",
             };
-            string serialized = JsonSerializer.Serialize(dto, LwsmfJsonContext.Default.LanUploadResponseDto);
+            string serialized = JsonSerializer.Serialize(dto, PresentationJsonContext.Default.LanUploadResponseDto);
             byte[] body = AtomicFileIo.Utf8NoBom.GetBytes(serialized);
             await WriteRawResponseAsync(stream, 429, "Too Many Requests", "application/json; charset=utf-8", body, ct, extraHeaders).ConfigureAwait(false);
             return;

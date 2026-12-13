@@ -339,7 +339,13 @@ internal sealed class SaveSlotStore
         string systemPath = ResolveSaveTarget(new SaveTarget("Save/System.sav"));
         try
         {
-            SaveState systemState = SaveCodec.Read(systemPath) ?? new SaveState();
+            SaveReadResult read = SaveCodec.ReadWithSource(systemPath);
+            if (read.State == null && read.Status != SaveReadStatus.NotFound)
+            {
+                _view.SetStatus("system save refused to overwrite unreadable/corrupt file: " + read.Error);
+                return;
+            }
+            SaveState systemState = read.State ?? new SaveState();
             WriteSaveAddress(systemState, new SaveOp { Opcode = 222, Address = Magic.VarBase + 0, Value = clampedSlot });
             WriteSaveAddress(systemState, new SaveOp { Opcode = 222, Address = Magic.VarBase + 546, Value = clampedSlot });
             MergeMaxSaveVar(systemState, 626, _vm.Vm.Vars.Get(531));
@@ -406,7 +412,13 @@ internal sealed class SaveSlotStore
             }
             case 222:
             {
-                SaveState state = SaveCodec.Read(path) ?? new SaveState();
+                SaveReadResult read = SaveCodec.ReadWithSource(path);
+                if (read.State == null && read.Status != SaveReadStatus.NotFound)
+                {
+                    _view.SetStatus("save write refused to overwrite unreadable/corrupt file: " + read.Error);
+                    return null;
+                }
+                SaveState state = read.State ?? new SaveState();
                 if (WriteSaveAddress(state, op))
                 {
                     if (!ValidateSaveState(state, out byte[] payload, out string error))
@@ -552,11 +564,31 @@ internal sealed class SaveSlotStore
                 if (magic.IsStringSlot || op.IsString)
                 {
                     bank.StrMap ??= new Dictionary<int, string>();
+                    if (bank.Strings is { Length: > 0 })
+                    {
+                        int limit = Math.Min(bank.Strings.Length, SelfVars.TotalSlots);
+                        for (int i = 0; i < limit; i++)
+                        {
+                            if (!string.IsNullOrEmpty(bank.Strings[i]) && !bank.StrMap.ContainsKey(i))
+                                bank.StrMap[i] = bank.Strings[i];
+                        }
+                        bank.Strings = Array.Empty<string>();
+                    }
                     bank.StrMap[index] = op.StringValue ?? "";
                 }
                 else
                 {
                     bank.NumMap ??= new Dictionary<int, int>();
+                    if (bank.Nums is { Length: > 0 })
+                    {
+                        int limit = Math.Min(bank.Nums.Length, SelfVars.TotalSlots);
+                        for (int i = 0; i < limit; i++)
+                        {
+                            if (bank.Nums[i] != 0 && !bank.NumMap.ContainsKey(i))
+                                bank.NumMap[i] = bank.Nums[i];
+                        }
+                        bank.Nums = Array.Empty<int>();
+                    }
                     bank.NumMap[index] = op.Value;
                 }
                 return true;

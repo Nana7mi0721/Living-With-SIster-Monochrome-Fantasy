@@ -9,12 +9,15 @@ public static class CoreRuntimeConfig
     public static bool TraceAutoEvents { get; } =
         string.Equals(Environment.GetEnvironmentVariable("LWsmf_TRACE_AUTO"), "1", StringComparison.Ordinal);
 
-    /// <summary>True when WOLF_LIVE_RNG is set to any value other than "0".</summary>
+    /// <summary>
+    /// True when <c>WOLF_LIVE_RNG</c> is explicitly set to a non-empty value other than <c>"0"</c>.
+    /// When unset, core/headless stays deterministic while windowed <c>GameRoot.gd</c> enables live clock RNG.
+    /// </summary>
     public static bool LiveRng { get; } = ReadLiveRng();
 
     private static bool ReadLiveRng()
     {
-        string? live = Environment.GetEnvironmentVariable("WOLF_LIVE_RNG");
+        string? live = Environment.GetEnvironmentVariable("WOLF_LIVE_RNG")?.Trim();
         return !string.IsNullOrEmpty(live) && live != "0";
     }
 }

@@ -48,6 +48,20 @@ public sealed partial class EventVm
         DeviceDeny = false;
     }
 
+    /// <summary>Remaining frames for the opcode 125 auto-key injection.</summary>
+    public int AutoKeysTtl => _autoKeysTtl;
+
+    /// <summary>Restore opcode 125/126 input permissions and auto-key state from a loaded save.</summary>
+    public void RestoreInputState(uint basicMoveDeny, uint basicAllDeny, bool deviceDeny, uint autoKeys, int autoKeysTtl)
+    {
+        BasicMoveDeny = basicMoveDeny & InputTargetMask;
+        BasicAllDeny = basicAllDeny & InputTargetMask;
+        DeviceDeny = deviceDeny;
+        AutoKeys = autoKeys;
+        _autoKeysTtl = Math.Clamp(autoKeysTtl, 0, 16);
+        _autoKeysDelivered.Clear();
+    }
+
     /// <summary>
     /// Filter a 123 host answer through the 126 basic-input policy. Script-driven
     /// auto input still passes a device denial, matching 125's keyboard bypass.
@@ -466,6 +480,13 @@ public sealed partial class EventVm
                     Owner = inst.EventId,
                     OwnerIsCommon = inst.IsCommonEvent
                 };
+                bool advanceBeforeSave = opc == 220 && mode == 0;
+                if (advanceBeforeSave)
+                {
+                    // Advance Pc before synchronous save capture so loading the saved slot
+                    // resumes at the next opcode instead of re-executing opcode 220.
+                    inst.Pc++;
+                }
                 int? loaded = Host.SaveLoad(saveOp);
                 if (saveOp.LoadedString != null)
                 {
@@ -477,7 +498,10 @@ public sealed partial class EventVm
                     // save/load opcode (destination is 0 for 220/222).
                     StoreNum(inst, dest, loaded.Value);
                 }
-                inst.Pc++;
+                if (!advanceBeforeSave)
+                {
+                    inst.Pc++;
+                }
                 signal = Signal.None;
                 return true;
             }

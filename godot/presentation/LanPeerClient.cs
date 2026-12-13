@@ -195,7 +195,7 @@ public partial class LanPeerClient : RefCounted
                 return;
             }
 
-            string batchJson = JsonSerializer.Serialize(batch, LwsmfJsonContext.SaveIndented.ImportBatchPayload);
+            string batchJson = JsonSerializer.Serialize(batch, PresentationJsonContext.SaveIndented.ImportBatchPayload);
             SetCompletedResult(generation, new Godot.Collections.Dictionary
             {
                 ["ok"] = true,
@@ -232,7 +232,7 @@ public partial class LanPeerClient : RefCounted
                 return "";
             if (raw.TrimStart().StartsWith('{'))
             {
-                LanUploadResponseDto? dto = JsonSerializer.Deserialize(raw, LwsmfJsonContext.Default.LanUploadResponseDto);
+                LanUploadResponseDto? dto = JsonSerializer.Deserialize(raw, PresentationJsonContext.Default.LanUploadResponseDto);
                 if (dto != null && !string.IsNullOrWhiteSpace(dto.Error))
                     return dto.Error;
             }

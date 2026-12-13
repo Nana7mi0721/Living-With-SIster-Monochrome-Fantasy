@@ -144,7 +144,7 @@ public partial class ImportStagingQueue : RefCounted
     {
         LastError = "";
         PendingImportsIndex index = LoadValidIndex();
-        return JsonSerializer.Serialize(index, LwsmfJsonContext.SaveIndented.PendingImportsIndex);
+        return JsonSerializer.Serialize(index, PresentationJsonContext.SaveIndented.PendingImportsIndex);
     }
 
     public bool IngestExternalBatchJson(string rawJson)
@@ -1277,7 +1277,7 @@ public partial class ImportStagingQueue : RefCounted
         }
         if (trimmed[0] == '[')
         {
-            return JsonSerializer.Deserialize(trimmed, LwsmfJsonContext.Default.ListImportBatchPayload);
+            return JsonSerializer.Deserialize(trimmed, PresentationJsonContext.Default.ListImportBatchPayload);
         }
 
         using JsonDocument doc = JsonDocument.Parse(trimmed);
@@ -1288,11 +1288,11 @@ public partial class ImportStagingQueue : RefCounted
 
         if (doc.RootElement.TryGetProperty("batches", out _))
         {
-            PendingImportsIndex? idx = JsonSerializer.Deserialize(trimmed, LwsmfJsonContext.Default.PendingImportsIndex);
+            PendingImportsIndex? idx = JsonSerializer.Deserialize(trimmed, PresentationJsonContext.Default.PendingImportsIndex);
             return idx?.Batches;
         }
 
-        ImportBatchPayload? single = JsonSerializer.Deserialize(trimmed, LwsmfJsonContext.Default.ImportBatchPayload);
+        ImportBatchPayload? single = JsonSerializer.Deserialize(trimmed, PresentationJsonContext.Default.ImportBatchPayload);
         return single != null ? [single] : null;
     }
 
@@ -1314,7 +1314,7 @@ public partial class ImportStagingQueue : RefCounted
 
             if (raw[0] == '[')
             {
-                List<ImportBatchPayload>? list = JsonSerializer.Deserialize(raw, LwsmfJsonContext.Default.ListImportBatchPayload);
+                List<ImportBatchPayload>? list = JsonSerializer.Deserialize(raw, PresentationJsonContext.Default.ListImportBatchPayload);
                 return new PendingImportsIndex
                 {
                     SchemaVersion = CurrentSchemaVersion,
@@ -1322,7 +1322,7 @@ public partial class ImportStagingQueue : RefCounted
                 };
             }
 
-            PendingImportsIndex? index = JsonSerializer.Deserialize(raw, LwsmfJsonContext.Default.PendingImportsIndex);
+            PendingImportsIndex? index = JsonSerializer.Deserialize(raw, PresentationJsonContext.Default.PendingImportsIndex);
             if (index != null)
             {
                 index.Batches ??= new List<ImportBatchPayload>();
@@ -1341,7 +1341,7 @@ public partial class ImportStagingQueue : RefCounted
     {
         Directory.CreateDirectory(stagingRoot);
         string indexPath = Path.Combine(stagingRoot, IndexFileName);
-        string json = JsonSerializer.Serialize(index, LwsmfJsonContext.SaveIndented.PendingImportsIndex);
+        string json = JsonSerializer.Serialize(index, PresentationJsonContext.SaveIndented.PendingImportsIndex);
         AtomicFileIo.WriteText(indexPath, json);
     }
 

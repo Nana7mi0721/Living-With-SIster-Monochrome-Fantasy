@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Text;
+using System.Threading;
 
 namespace Lwsmf.Core;
 
@@ -11,6 +12,7 @@ namespace Lwsmf.Core;
 internal static class AtomicFileIo
 {
     internal static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private static readonly int[] MoveRetryDelaysMs = [15, 45, 75];
 
     internal static void WriteText(string path, string content)
     {
@@ -25,7 +27,7 @@ internal static class AtomicFileIo
                 writer.Flush();
                 stream.Flush(true);
             }
-            File.Move(temp, path, overwrite: true);
+            MoveWithRetry(temp, path);
         }
         catch
         {
@@ -45,12 +47,30 @@ internal static class AtomicFileIo
                 stream.Write(data);
                 stream.Flush(true);
             }
-            File.Move(temp, path, overwrite: true);
+            MoveWithRetry(temp, path);
         }
         catch
         {
             TryDelete(temp);
             throw;
+        }
+    }
+
+    private static void MoveWithRetry(string temp, string path)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                File.Move(temp, path, overwrite: true);
+                return;
+            }
+            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException)
+                                       && attempt < MoveRetryDelaysMs.Length
+                                       && File.Exists(temp))
+            {
+                Thread.Sleep(MoveRetryDelaysMs[attempt]);
+            }
         }
     }
 

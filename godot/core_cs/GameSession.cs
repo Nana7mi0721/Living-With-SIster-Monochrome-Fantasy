@@ -142,6 +142,9 @@ public sealed class GameSession
     private int _lastHudParallel;
     private int _lastHudInstances;
 
+    /// <summary>Structured warning emitted when a loaded save had unrecoverable coroutines dropped.</summary>
+    public string LastLoadWarning { get; private set; } = "";
+
     public GameSession(IVmSession vm, IGameSessionView view, string dataPath, string savePath)
     {
         _vm = vm;
@@ -752,13 +755,27 @@ public sealed class GameSession
                 WaitChild = childDropped ? 0 : inst.Wait.ChildId,
                 WaitKeyTarget = childDropped || inst.Wait.Kind != WaitStateKind.KeyInput ? 0 : inst.Wait.KeyTarget,
                 WaitKeyMask = childDropped || inst.Wait.Kind != WaitStateKind.KeyInput ? 0u : inst.Wait.KeyMask,
-                Self = SaveSlotStore.SavedSelf(inst.EventId, inst.Self)
+                Self = SaveSlotStore.SavedSelf(inst.EventId, inst.Self),
+                SelfPolicy = inst.SelfPolicy == SelfBankPolicy.PersistentAll ? null : (int)inst.SelfPolicy
             };
             foreach (LoopCtx loop in inst.Loops)
             {
                 saved.Loops.Add(new SavedLoop { Block = loop.Block, Remaining = loop.Remaining });
             }
             state.Instances.Add(saved);
+        }
+
+        if (_vm.Vm.BasicMoveDeny != 0 || _vm.Vm.BasicAllDeny != 0 || _vm.Vm.DeviceDeny
+            || _vm.Vm.AutoKeys != 0 || _vm.Vm.AutoKeysTtl > 0)
+        {
+            state.InputState = new SavedInputState
+            {
+                BasicMoveDeny = _vm.Vm.BasicMoveDeny,
+                BasicAllDeny = _vm.Vm.BasicAllDeny,
+                DeviceDeny = _vm.Vm.DeviceDeny,
+                AutoKeys = _vm.Vm.AutoKeys,
+                AutoKeysTtl = _vm.Vm.AutoKeysTtl,
+            };
         }
 
         AddFilteredScenePictures(state.Pictures, _view.SnapshotPictures());
@@ -899,7 +916,82 @@ public sealed class GameSession
         return true;
     }
 
-    public bool LoadBgResume() => LoadGameFrom(BgResumePath());
+    public bool LoadBgResume() => LoadGameFrom(BgResumePath(), preserveBgResume: true);
+
+    /// <summary>True when any valid recovery snapshot exists (bg_resume.json, quicksave.json, or save_01..32.json).</summary>
+    public bool HasAnyRecoverySave()
+    {
+        return CollectRecoveryCandidates().Count > 0;
+    }
+
+    /// <summary>
+    /// Fault-recovery load: compare <c>bg_resume.json</c>, <c>quicksave.json</c>, and slots <c>1..32</c>
+    /// by timestamp and load the newest valid snapshot. If <c>bg_resume.json</c> is chosen, it is kept on
+    /// disk until recovery completely succeeds and only cleared afterwards; if another slot is loaded,
+    /// any newer <c>bg_resume.json</c> is preserved untouched.
+    /// </summary>
+    public bool LoadLatestRecoverySave()
+    {
+        List<(string Path, DateTime MtimeUtc, DateTime SavedAtUtc, bool IsBgResume)> candidates = CollectRecoveryCandidates();
+        if (candidates.Count == 0)
+        {
+            _view.SetStatus("fault recovery: no valid save candidate");
+            return false;
+        }
+
+        foreach (var cand in candidates)
+        {
+            if (LoadGameFrom(cand.Path, preserveBgResume: true))
+            {
+                if (cand.IsBgResume)
+                {
+                    ClearBgResume();
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private List<(string Path, DateTime MtimeUtc, DateTime SavedAtUtc, bool IsBgResume)> CollectRecoveryCandidates()
+    {
+        var result = new List<(string Path, DateTime MtimeUtc, DateTime SavedAtUtc, bool IsBgResume)>();
+        var seen = new HashSet<string>(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+        void TryAddCandidate(string candidatePath, bool isBg)
+        {
+            if (string.IsNullOrWhiteSpace(candidatePath)) return;
+            string full;
+            try { full = Path.GetFullPath(candidatePath); }
+            catch { full = candidatePath; }
+            if (!seen.Add(full)) return;
+            if (!SaveCodec.Exists(candidatePath)) return;
+            SaveState? state = SaveCodec.Read(candidatePath);
+            if (state == null) return;
+            (DateTime mtime, DateTime savedAt) = ReadSaveTimestamp(candidatePath, state);
+            result.Add((candidatePath, mtime, savedAt, isBg));
+        }
+
+        TryAddCandidate(BgResumePath(), isBg: true);
+        string dir = Path.GetDirectoryName(_savePath) ?? ".";
+        TryAddCandidate(Path.Combine(dir, "quicksave.json"), isBg: false);
+        TryAddCandidate(_savePath, isBg: false);
+        for (int slot = 1; slot <= RetailSaveTransfer.MaxVisibleSaveSlots; slot++)
+        {
+            TryAddCandidate(SlotSavePath(slot), isBg: false);
+        }
+
+        result.Sort((a, b) =>
+        {
+            int cmpMtime = b.MtimeUtc.CompareTo(a.MtimeUtc);
+            if (cmpMtime != 0) return cmpMtime;
+            int cmpSavedAt = b.SavedAtUtc.CompareTo(a.SavedAtUtc);
+            if (cmpSavedAt != 0) return cmpSavedAt;
+            return b.IsBgResume.CompareTo(a.IsBgResume);
+        });
+        return result;
+    }
 
     public void ClearBgResume()
     {
@@ -1035,9 +1127,10 @@ public sealed class GameSession
     public bool LoadGame() => LoadGameFrom(_savePath);
 
     /// <summary>Load one full slot from an explicit file, with .bak fallback and rollback protection.</summary>
-    public bool LoadGameFrom(string path)
+    public bool LoadGameFrom(string path, bool preserveBgResume = false)
     {
         LoadedFrom = SaveSlotSource.None;
+        LastLoadWarning = "";
         string slotLabel = SaveSlotStore.FormatSlotLabel(path);
         SaveReadResult read = SaveCodec.ReadWithSource(path);
         SaveState? state = read.State;
@@ -1083,8 +1176,13 @@ public sealed class GameSession
         _view.RestoreAudio(state.Audio);
         _view.OnLoadCompleted();
         RestoreLoadedDialogue(state);
-        _view.SetStatus($"loaded {slotLabel} from {SaveCodec.SourceName(read.Source)} (map {state.MapId} {state.LeaderX},{state.LeaderY})");
-        if (!IsBgResumePath(path)) ClearBgResume();
+        string statusMsg = $"loaded {slotLabel} from {SaveCodec.SourceName(read.Source)} (map {state.MapId} {state.LeaderX},{state.LeaderY})";
+        if (!string.IsNullOrEmpty(LastLoadWarning))
+        {
+            statusMsg += " | " + LastLoadWarning;
+        }
+        _view.SetStatus(statusMsg);
+        if (!preserveBgResume && !IsBgResumePath(path)) ClearBgResume();
         UpdateMapHud(false);
         return true;
     }
@@ -1130,6 +1228,16 @@ public sealed class GameSession
         _vm.StopAll();
         _vm.ResetDiagnostics();
         ResetTransientSessionState();
+        if (!isRollback) LastLoadWarning = "";
+        if (state.InputState != null)
+        {
+            _vm.Vm.RestoreInputState(
+                state.InputState.BasicMoveDeny,
+                state.InputState.BasicAllDeny,
+                state.InputState.DeviceDeny,
+                state.InputState.AutoKeys,
+                state.InputState.AutoKeysTtl);
+        }
         _view.ClearPictures();
         _vm.Map = null;
         _mapRuntime = null;
@@ -1172,7 +1280,7 @@ public sealed class GameSession
             selfVars[saved.Id] = vars;
         }
 
-        EnterMap(state.MapId, selfVars, state);
+        EnterMap(state.MapId, selfVars, state, skipEventId: null, audit: audit);
         EnsureAutoEvents().PrimeLatched(_vm.Vm);
         if (_vm.Faulted)
         {
@@ -1494,10 +1602,11 @@ public sealed class GameSession
         _view.SetStatus("new game: " + newGame.Title);
     }
 
-    private void RestoreInstances(SaveState state)
+    private void RestoreInstances(SaveState state, SaveAuditReport? audit = null)
     {
         var savedById = new Dictionary<int, SavedInstance>(state.Instances.Count);
         foreach (SavedInstance saved in state.Instances) savedById[saved.Id] = saved;
+        int droppedCount = 0;
         foreach (SavedInstance saved in state.Instances)
         {
             if (HasSaveUiAncestor(saved, savedById)) continue;
@@ -1525,15 +1634,25 @@ public sealed class GameSession
 
             if (program == null)
             {
+                string detail = $"instance={saved.Id} kind={saved.Kind} event={saved.EventId} page={saved.Page} missing";
                 Console.Error.WriteLine($"[Session] cannot restore instance {saved.Id}: program {saved.EventId} page {saved.Page}");
+                audit?.DroppedCoroutines.Add(detail);
+                droppedCount++;
                 continue;
             }
 
             if (saved.Pc < 0 || saved.Pc > program.Len)
             {
+                string detail = $"instance={saved.Id} kind={saved.Kind} event={saved.EventId} pc={saved.Pc} len={program.Len}";
                 Console.Error.WriteLine($"[Session] cannot restore instance {saved.Id}: pc {saved.Pc} outside program {saved.EventId} (len {program.Len})");
+                audit?.DroppedCoroutines.Add(detail);
+                droppedCount++;
                 continue;
             }
+
+            SelfBankPolicy selfPolicy = saved.SelfPolicy is int sp && sp is >= 0 and <= 2
+                ? (SelfBankPolicy)sp
+                : SelfBankPolicy.PersistentAll;
 
             var inst = new Instance
             {
@@ -1543,6 +1662,7 @@ public sealed class GameSession
                 Program = program,
                 Pc = saved.Pc,
                 ReturnTo = saved.ReturnTo,
+                SelfPolicy = selfPolicy,
                 IsParallel = isParallel,
                 RetainAfterFinish = retainAfterFinish
             };
@@ -1570,6 +1690,10 @@ public sealed class GameSession
             _vm.Vm.RestoreInstance(inst);
         }
         ClearMissingChildWaits();
+        if (droppedCount > 0)
+        {
+            LastLoadWarning = $"存档因数据/Mod 变更部分降级（已跳过 {droppedCount} 个不兼容事件协程）";
+        }
     }
 
     private static MapEventDef? FindMapEventDef(MapDefinition? map, int eventId)
@@ -1624,7 +1748,7 @@ public sealed class GameSession
     }
 
     private void EnterMap(int mapId, Dictionary<int, SelfVars>? selfVars = null, SaveState? restore = null,
-        int? skipEventId = null)
+        int? skipEventId = null, SaveAuditReport? audit = null)
     {
         _vm.StopAll();
         _vm.ResetDialogueState();
@@ -1666,7 +1790,7 @@ public sealed class GameSession
         if (restore != null)
         {
             _mapRuntime.RestoreStates(restore.MapEvents);
-            RestoreInstances(restore);
+            RestoreInstances(restore, audit);
             // A skipped instance (missing program/page) must not leave a page pointing
             // at a coroutine that does not exist; the next SelectPage would trust it.
             foreach (var state in _mapRuntime.Events)

@@ -38,9 +38,12 @@ public sealed class WolfRng
     public static WolfRng FromEventSeed(uint eventSeed) => new(DefaultSeed, eventSeed);
 
     /// <summary>
-    /// Rust keeps the table cursor at zero unless WOLF_LIVE_RNG is set; the Godot windowed
-    /// entry opts into clock seeding with that switch while headless runs stay deterministic.
-    /// The C# port mirrors the policy, not the table: absent or "0" means the fixed default.
+    /// Construct the default RNG honoring <c>WOLF_LIVE_RNG</c>:
+    /// <list type="bullet">
+    ///   <item><c>WOLF_LIVE_RNG=0</c>: deterministic everywhere (including windowed play).</item>
+    ///   <item><c>WOLF_LIVE_RNG</c> set to any non-empty value other than <c>"0"</c>: live clock RNG everywhere.</item>
+    ///   <item>Unset/empty: deterministic in core/headless runs; windowed <c>GameRoot.gd</c> seeds from the wall clock.</item>
+    /// </list>
     /// </summary>
     public static WolfRng FromEnvironment()
     {
