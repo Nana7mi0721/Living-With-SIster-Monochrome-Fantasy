@@ -2113,17 +2113,36 @@ public sealed class ModVfs : IDisposable
             if (tail[i] == 0x50 && tail[i + 1] == 0x4B && tail[i + 2] == 0x05 && tail[i + 3] == 0x06)
             {
                 ushort commentLen = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(i + 20, 2));
-                if (i + 22 + commentLen == searchLen)
+                if (i + 22 + commentLen <= searchLen)
                 {
-                    eocdOff = i;
-                    break;
+                    long candidateAbs = searchStart + i;
+                    uint candCdSize32 = BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(i + 12, 4));
+                    uint candCdOffset32 = BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(i + 16, 4));
+                    bool boundsValid;
+                    if (candCdSize32 == 0xFFFFFFFF || candCdOffset32 == 0xFFFFFFFF)
+                    {
+                        boundsValid = TryReadZip64Eocd(fs, candidateAbs, out _, out ulong z64CdSize, out ulong z64CdOffset, out long z64Off)
+                            && z64CdOffset <= (ulong)z64Off
+                            && z64CdSize <= (ulong)z64Off - z64CdOffset;
+                    }
+                    else
+                    {
+                        boundsValid = (ulong)candCdOffset32 <= (ulong)candidateAbs
+                            && (ulong)candCdSize32 <= (ulong)candidateAbs - (ulong)candCdOffset32;
+                    }
+                    if (boundsValid)
+                    {
+                        eocdOff = i;
+                        break;
+                    }
                 }
             }
         }
         if (eocdOff < 0)
         {
             fs.Position = 0;
-            return true; // Let ZipArchive report exact format error.
+            error = "ZIP 归档格式无效（缺少有效的 EOCD 记录）";
+            return false;
         }
         ushort diskEntries = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(eocdOff + 8, 2));
         ushort totalEntries = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(eocdOff + 10, 2));
@@ -2135,29 +2154,11 @@ public sealed class ModVfs : IDisposable
         long cdEndLimit = eocdAbs;
         if (diskEntries == 0xFFFF || totalEntries == 0xFFFF || cdSize32 == 0xFFFFFFFF || cdOffset32 == 0xFFFFFFFF)
         {
-            if (eocdAbs >= 76)
+            if (TryReadZip64Eocd(fs, eocdAbs, out ulong z64Declared, out _, out ulong z64CdOffset, out long z64Off))
             {
-                Span<byte> loc = stackalloc byte[20];
-                fs.Position = eocdAbs - 20;
-                fs.ReadExactly(loc);
-                if (loc[0] == 0x50 && loc[1] == 0x4B && loc[2] == 0x06 && loc[3] == 0x07)
-                {
-                    ulong z64Off = BinaryPrimitives.ReadUInt64LittleEndian(loc.Slice(8, 8));
-                    if (z64Off <= (ulong)(eocdAbs - 76))
-                    {
-                        Span<byte> z64 = stackalloc byte[56];
-                        fs.Position = (long)z64Off;
-                        fs.ReadExactly(z64);
-                        if (z64[0] == 0x50 && z64[1] == 0x4B && z64[2] == 0x06 && z64[3] == 0x06)
-                        {
-                            ulong z64Disk = BinaryPrimitives.ReadUInt64LittleEndian(z64.Slice(24, 8));
-                            ulong z64Total = BinaryPrimitives.ReadUInt64LittleEndian(z64.Slice(32, 8));
-                            declaredCount = Math.Max(z64Disk, z64Total);
-                            cdOffset = BinaryPrimitives.ReadUInt64LittleEndian(z64.Slice(48, 8));
-                            cdEndLimit = (long)z64Off;
-                        }
-                    }
-                }
+                declaredCount = z64Declared;
+                cdOffset = z64CdOffset;
+                cdEndLimit = z64Off;
             }
         }
         if (declaredCount > (ulong)maxEntries)
@@ -2197,6 +2198,42 @@ public sealed class ModVfs : IDisposable
         }
 
         fs.Position = 0;
+        return true;
+    }
+
+    private static bool TryReadZip64Eocd(
+        FileStream fs,
+        long eocdAbs,
+        out ulong declaredCount,
+        out ulong cdSize,
+        out ulong cdOffset,
+        out long z64Off)
+    {
+        declaredCount = 0;
+        cdSize = 0;
+        cdOffset = 0;
+        z64Off = 0;
+        if (eocdAbs < 76)
+            return false;
+        Span<byte> loc = stackalloc byte[20];
+        fs.Position = eocdAbs - 20;
+        fs.ReadExactly(loc);
+        if (loc[0] != 0x50 || loc[1] != 0x4B || loc[2] != 0x06 || loc[3] != 0x07)
+            return false;
+        ulong z64OffU = BinaryPrimitives.ReadUInt64LittleEndian(loc.Slice(8, 8));
+        if (z64OffU > (ulong)(eocdAbs - 76))
+            return false;
+        Span<byte> z64 = stackalloc byte[56];
+        fs.Position = (long)z64OffU;
+        fs.ReadExactly(z64);
+        if (z64[0] != 0x50 || z64[1] != 0x4B || z64[2] != 0x06 || z64[3] != 0x06)
+            return false;
+        ulong z64Disk = BinaryPrimitives.ReadUInt64LittleEndian(z64.Slice(24, 8));
+        ulong z64Total = BinaryPrimitives.ReadUInt64LittleEndian(z64.Slice(32, 8));
+        declaredCount = Math.Max(z64Disk, z64Total);
+        cdSize = BinaryPrimitives.ReadUInt64LittleEndian(z64.Slice(40, 8));
+        cdOffset = BinaryPrimitives.ReadUInt64LittleEndian(z64.Slice(48, 8));
+        z64Off = (long)z64OffU;
         return true;
     }
 

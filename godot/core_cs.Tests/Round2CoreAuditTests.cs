@@ -796,6 +796,93 @@ public sealed class Round2CoreAuditTests
         }
     }
 
+    [Fact]
+    public void B2_5b_ModVfs_PreflightZipTrailingBytesAndMissingEocd_FailClosed()
+    {
+        string tmp = CreateTempDir("ziptrail");
+        try
+        {
+            static byte[] BuildZipBytes(string dir, string name, int entryCount)
+            {
+                string path = Path.Combine(dir, name);
+                using (var fs = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+                using (var za = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: true))
+                {
+                    for (int i = 0; i < entryCount; i++)
+                    {
+                        var e = za.CreateEntry($"Data/file_{i}.txt");
+                        using var es = e.Open();
+                        es.WriteByte((byte)'x');
+                    }
+                }
+                return File.ReadAllBytes(path);
+            }
+
+            static byte[] BuildOutOfBoundsEocdDecoy()
+            {
+                byte[] decoy = new byte[22];
+                decoy[0] = 0x50;
+                decoy[1] = 0x4B;
+                decoy[2] = 0x05;
+                decoy[3] = 0x06;
+                BinaryPrimitives.WriteUInt32LittleEndian(decoy.AsSpan(12, 4), 0x00100000u); // cdSize > file
+                BinaryPrimitives.WriteUInt32LittleEndian(decoy.AsSpan(16, 4), 0x00100000u); // cdOffset > file
+                return decoy;
+            }
+
+            // 1. Over-limit ZIP with 1 trailing byte after EOCD must still be rejected.
+            byte[] overZip = BuildZipBytes(tmp, "over.zip", 10);
+            string overTrailingPath = Path.Combine(tmp, "over_trailing_1byte.zip");
+            byte[] overPlusOne = new byte[overZip.Length + 1];
+            Buffer.BlockCopy(overZip, 0, overPlusOne, 0, overZip.Length);
+            overPlusOne[^1] = 0x00;
+            File.WriteAllBytes(overTrailingPath, overPlusOne);
+            using (var fs = new FileStream(overTrailingPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Assert.False(ModVfs.TryPreflightZipEntryCount(fs, maxEntries: 5, out string err));
+                Assert.False(string.IsNullOrEmpty(err));
+            }
+
+            // 2. Over-limit ZIP with out-of-bounds PK\x05\x06 decoy in trailing garbage must still be rejected.
+            byte[] decoy = BuildOutOfBoundsEocdDecoy();
+            string overDecoyPath = Path.Combine(tmp, "over_decoy.zip");
+            byte[] overPlusDecoy = new byte[overZip.Length + decoy.Length];
+            Buffer.BlockCopy(overZip, 0, overPlusDecoy, 0, overZip.Length);
+            Buffer.BlockCopy(decoy, 0, overPlusDecoy, overZip.Length, decoy.Length);
+            File.WriteAllBytes(overDecoyPath, overPlusDecoy);
+            using (var fs = new FileStream(overDecoyPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Assert.False(ModVfs.TryPreflightZipEntryCount(fs, maxEntries: 5, out _));
+            }
+
+            // 3. Valid small ZIP with trailing bytes / invalid decoy EOCD passes preflight.
+            byte[] smallZip = BuildZipBytes(tmp, "small.zip", 2);
+            string smallTrailingPath = Path.Combine(tmp, "small_trailing.zip");
+            byte[] smallPlusTrailing = new byte[smallZip.Length + decoy.Length + 3];
+            Buffer.BlockCopy(smallZip, 0, smallPlusTrailing, 0, smallZip.Length);
+            Buffer.BlockCopy(decoy, 0, smallPlusTrailing, smallZip.Length, decoy.Length);
+            File.WriteAllBytes(smallTrailingPath, smallPlusTrailing);
+            using (var fs = new FileStream(smallTrailingPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Assert.True(ModVfs.TryPreflightZipEntryCount(fs, maxEntries: 5, out string okErr));
+                Assert.Equal("", okErr);
+            }
+
+            // 4. Non-ZIP / missing EOCD (>= 22 bytes) fails closed.
+            string nonZipPath = Path.Combine(tmp, "not_a_zip.bin");
+            File.WriteAllBytes(nonZipPath, new byte[64]);
+            using (var fs = new FileStream(nonZipPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Assert.False(ModVfs.TryPreflightZipEntryCount(fs, maxEntries: 5, out string missingErr));
+                Assert.False(string.IsNullOrEmpty(missingErr));
+            }
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
     private static byte[] BuildStoredHuffmanPayload(int outputLength)
     {
         var bits = new List<int>(64 + 256 * 6 + outputLength * 8);

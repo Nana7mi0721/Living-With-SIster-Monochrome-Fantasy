@@ -2283,6 +2283,32 @@ class MobileToolsTest(unittest.TestCase):
                     self.assertEqual(chmod_path.parent, saved.parent)
                     self.assertTrue(chmod_path.name.startswith(f".{saved.name}."), chmod_path)
 
+            # Verify Windows path runs icacls.exe while temp file is still 0 bytes (before secret payload is written).
+            seen_icacls: list[tuple[list[str], bytes]] = []
+
+            def fake_icacls_run(cmd, **kwargs):
+                if cmd and cmd[0] == "icacls.exe":
+                    tmp_file = Path(cmd[1])
+                    seen_icacls.append((list(cmd), tmp_file.read_bytes()))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            win_root = t / "win_acl_test"
+            with (
+                mock.patch.object(github_ios_ci.os, "name", "nt"),
+                mock.patch.object(github_ios_ci, "_current_windows_user", return_value="TESTDOMAIN\\alice"),
+                mock.patch.object(github_ios_ci.subprocess, "run", side_effect=fake_icacls_run),
+            ):
+                win_saved = github_ios_ci.save_local_github_token(win_root, "ghp_win_secret_payload")
+                cfg_saved = github_ios_ci.save_local_rayburst_config(win_root, secret="rb_secret_payload")
+
+            self.assertEqual(len(seen_icacls), 2)
+            for cmd_args, content_during_icacls in seen_icacls:
+                self.assertEqual(cmd_args[0], "icacls.exe")
+                self.assertEqual(content_during_icacls, b"", "temp file must be 0 bytes when icacls.exe executes")
+            self.assertEqual(win_saved.read_text(encoding="utf-8"), "ghp_win_secret_payload\n")
+            self.assertEqual(json.loads(cfg_saved.read_text(encoding="utf-8"))["secret"], "rb_secret_payload")
+            self.assertEqual(list((win_root / "work/out").glob(".*.tmp")), [])
+
             # Version mismatch fallback prints an explicit WARN to stderr.
             fake_client = mock.Mock()
             fake_client.repo = "org/repo"

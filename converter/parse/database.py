@@ -81,6 +81,7 @@ def parse_database_file(path: str) -> tuple[dict, list]:
     if type_count > r.remaining() // 16:
         raise ValueError(f"{path} type_count={type_count} exceeds remaining bytes ({r.remaining()})")
     types = []
+    total_zero_field_rows = 0
     for _ in range(type_count):
         sep = r.take(4)
         if sep != DB_TYPE_SEPARATOR:
@@ -104,10 +105,12 @@ def parse_database_file(path: str) -> tuple[dict, list]:
         row_count = r.u32()
         num_cols = sum(1 for f in fields if f["kind"] != "str")
         str_cols = sum(1 for f in fields if f["kind"] == "str")
-        if field_count == 0 and row_count > MAX_ZERO_FIELD_ROWS:
-            raise ValueError(
-                f"{path} invalid type: field_count=0 with excessive row_count={row_count}"
-            )
+        if field_count == 0:
+            total_zero_field_rows += row_count
+            if total_zero_field_rows > MAX_ZERO_FIELD_ROWS:
+                raise ValueError(
+                    f"{path} invalid type: field_count=0 with excessive cumulative row_count={total_zero_field_rows}"
+                )
         min_row_bytes = num_cols * 4 + str_cols * 4
         if min_row_bytes > 0 and row_count > r.remaining() // min_row_bytes:
             raise ValueError(

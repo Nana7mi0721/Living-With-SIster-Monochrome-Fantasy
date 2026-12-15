@@ -98,6 +98,30 @@ class TestSaveImport(unittest.TestCase):
             with self.assertRaises(ValueError):
                 database.parse_database_file(p_over)
 
+            # Cumulative zero-field rows across multiple types exceeding MAX_ZERO_FIELD_ROWS must be rejected.
+            p_cum_zero = os.path.join(tmp, "cumulative_zero_fields.dat")
+            per_type_rows = database.MAX_ZERO_FIELD_ROWS // 2 + 1
+            type_block = (
+                database.DB_TYPE_SEPARATOR
+                + struct.pack("<I", 0)  # data_id_method
+                + struct.pack("<I", 0)  # field_count = 0
+                + struct.pack("<I", per_type_rows)
+            )
+            payload_cum = (
+                database.DB_MAGIC
+                + bytes([0x01])
+                + database.DB_MAGIC_TYPE
+                + bytes([database.DB_VERSION])
+                + struct.pack("<I", 2)  # type_count = 2
+                + type_block
+                + type_block
+                + bytes([database.DB_FOOTER])
+            )
+            with open(p_cum_zero, "wb") as f:
+                f.write(payload_cum)
+            with self.assertRaises(ValueError):
+                database.parse_database_file(p_cum_zero)
+
     def test_save_reader_reuses_wolf_eof_and_schema_write_artifact_cleans_tmp(self):
         r = save.Reader(b"\x01\x02")
         with self.assertRaises(WolfEof):

@@ -264,14 +264,24 @@ def _write_restricted_text_file(path: Path, content: str) -> None:
         raise GitHubCIError(f"Refusing to write credential file through symlink: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow
     fd = os.open(tmp_path, flags, 0o600)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
         if os.name != "nt":
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(content)
+            except BaseException:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
             os.chmod(tmp_path, 0o600)
         else:
+            # Close empty temp file first, lock down ACLs before any secret bytes touch disk, then reopen to write.
+            os.close(fd)
             owner = _current_windows_user()
             if not owner:
                 raise GitHubCIError("Cannot determine current Windows user to restrict credential ACL")
@@ -291,6 +301,19 @@ def _write_restricted_text_file(path: Path, content: str) -> None:
                 raise GitHubCIError(f"Failed to restrict credential ACL via icacls.exe: {exc}") from exc
             if proc.returncode != 0:
                 raise GitHubCIError(f"icacls.exe failed with exit code {proc.returncode}")
+            if tmp_path.is_symlink():
+                raise GitHubCIError(f"Refusing to write credential through symlink: {tmp_path}")
+            reopen_flags = os.O_WRONLY | os.O_TRUNC | nofollow
+            fd2 = os.open(tmp_path, reopen_flags, 0o600)
+            try:
+                with os.fdopen(fd2, "w", encoding="utf-8") as handle:
+                    handle.write(content)
+            except BaseException:
+                try:
+                    os.close(fd2)
+                except OSError:
+                    pass
+                raise
         if path.is_symlink():
             raise GitHubCIError(f"Refusing to replace symlink credential path: {path}")
         os.replace(tmp_path, path)
