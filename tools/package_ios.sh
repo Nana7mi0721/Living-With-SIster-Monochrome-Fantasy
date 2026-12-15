@@ -85,6 +85,11 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+  echo "ERROR: invalid --version '$VERSION' (expected X.Y.Z[-prerelease])" >&2
+  exit 2
+fi
+
 if [ "$DELTA" = true ] && [ "$LOSSLESS" != true ]; then
   echo "ERROR: --delta requires --lossless" >&2
   exit 2

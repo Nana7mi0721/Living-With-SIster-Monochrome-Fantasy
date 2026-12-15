@@ -6,6 +6,8 @@ import contextlib
 import io
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -174,6 +176,52 @@ class TestAllStage(unittest.TestCase):
         with mock.patch.dict(cli.STAGES, {"programs": boom}):
             with self.assertRaises(RuntimeError):
                 self._run(self._argv())
+
+    def test_manifest_skips_symlinks(self) -> None:
+        link_path = os.path.join(self.root, "evil_link.txt")
+        secret_file = os.path.join(self.base, "secret.txt")
+        with open(secret_file, "wb") as f:
+            f.write(b"secret")
+        try:
+            os.symlink(secret_file, link_path)
+        except OSError:
+            self.skipTest("symlinks unavailable in this environment")
+        with mock.patch.object(cli.schema, "BASELINE_SHA256", {}):
+            code, stdout, _ = self._run(
+                ["manifest", "--root", self.root, "--out", self.out, "--reports", self.reports]
+            )
+        self.assertEqual(code, 0)
+        self.assertIn('"assets": 0', stdout)
+
+    @unittest.skipUnless(os.name == "nt", "Windows batch wrapper test")
+    def test_convert_bat_preserves_bang_and_blocks_cd_injection(self) -> None:
+        repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        bat_src = os.path.join(repo_root, "converter", "convert.bat")
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = os.path.join(tmp, "妹!生活 & echo INJECTED")
+            os.makedirs(os.path.join(fake_root, "converter"))
+            shutil.copy(bat_src, os.path.join(fake_root, "converter", "convert.bat"))
+            with open(os.path.join(fake_root, "converter", "__init__.py"), "w", encoding="utf-8") as f:
+                f.write("")
+            with open(os.path.join(fake_root, "converter", "__main__.py"), "w", encoding="utf-8") as f:
+                f.write("import sys; print('ARGV=' + repr(sys.argv[1:]))\n")
+            env = os.environ.copy()
+            env["PYTHON_BIN"] = sys.executable
+            proc = subprocess.run(
+                ["cmd.exe", "/d", "/c", "converter\\convert.bat", "--root", "D:\\妹!生活\\data"],
+                cwd=fake_root,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                check=False,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("ARGV=['all', '--root', 'D:\\\\妹!生活\\\\data']", proc.stdout)
+        self.assertIn("工作目录：", proc.stdout)
+        self.assertEqual(proc.stdout.count("INJECTED"), 1)
 
 
 if __name__ == "__main__":

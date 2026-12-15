@@ -25,6 +25,7 @@ TILE_SEPARATOR = 0xFF
 MAPTREE_MAGIC = b"\x00" * 10
 MAPTREE_VERSION = 0x90
 MAPTREE_FOOTER = 0xBC
+MAX_ZERO_FIELD_ROWS = 100_000
 
 
 def parse_game_dat(path: str) -> tuple[dict, list]:
@@ -77,6 +78,8 @@ def parse_database_file(path: str) -> tuple[dict, list]:
         raise ValueError(f"{path} unsupported version: 0x{version:02X}")
 
     type_count = r.u32()
+    if type_count > r.remaining() // 16:
+        raise ValueError(f"{path} type_count={type_count} exceeds remaining bytes ({r.remaining()})")
     types = []
     for _ in range(type_count):
         sep = r.take(4)
@@ -86,6 +89,8 @@ def parse_database_file(path: str) -> tuple[dict, list]:
         field_count = r.u32()
         if data_id_method == 0x0001D4C0:
             _ = r.t_str()
+        if field_count > r.remaining() // 4:
+            raise ValueError(f"{path} field_count={field_count} exceeds remaining bytes ({r.remaining()})")
         fields_raw = [r.u32() for _ in range(field_count)]
         fields = []
         for raw in fields_raw:
@@ -99,6 +104,15 @@ def parse_database_file(path: str) -> tuple[dict, list]:
         row_count = r.u32()
         num_cols = sum(1 for f in fields if f["kind"] != "str")
         str_cols = sum(1 for f in fields if f["kind"] == "str")
+        if field_count == 0 and row_count > MAX_ZERO_FIELD_ROWS:
+            raise ValueError(
+                f"{path} invalid type: field_count=0 with excessive row_count={row_count}"
+            )
+        min_row_bytes = num_cols * 4 + str_cols * 4
+        if min_row_bytes > 0 and row_count > r.remaining() // min_row_bytes:
+            raise ValueError(
+                f"{path} row_count={row_count} exceeds remaining bytes ({r.remaining()} // {min_row_bytes})"
+            )
 
         rows = []
         for _ in range(row_count):

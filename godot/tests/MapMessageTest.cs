@@ -151,9 +151,12 @@ public partial class MapMessageTest : Node
 
     private void Finish(int frames)
     {
-        Check(_harness.Vm.Vm.UnhandledOpcodeCount == 0,
-            $"chain saw {_harness.Vm.Vm.UnhandledOpcodeCount} unhandled opcodes");
-        Check(!_harness.Vm.Vm.Faulted, "chain faulted the VM (" + _harness.Vm.Vm.FaultReason + ")");
+        if (_harness != null)
+        {
+            Check(_harness.Vm.Vm.UnhandledOpcodeCount == 0,
+                $"chain saw {_harness.Vm.Vm.UnhandledOpcodeCount} unhandled opcodes");
+            Check(!_harness.Vm.Vm.Faulted, "chain faulted the VM (" + _harness.Vm.Vm.FaultReason + ")");
+        }
         if (_failures == 0)
         {
             GD.Print($"MAP_MESSAGE_TEST_OK {_checks}/{_checks} frames={frames}");
@@ -162,6 +165,6 @@ public partial class MapMessageTest : Node
         {
             GD.Print($"MAP_MESSAGE_TEST_FAIL {_checks - _failures}/{_checks}");
         }
-        GetTree().Quit();
+        GetTree().Quit(_failures == 0 ? 0 : 1);
     }
 }

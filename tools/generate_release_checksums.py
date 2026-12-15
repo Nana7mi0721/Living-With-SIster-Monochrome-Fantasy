@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 ARTIFACT_EXTS = {".zip", ".exe", ".apk", ".ipa", ".dmg", ".tar", ".gz", ".xz"}
 SKIP_NAMES = {"sha256sums.txt"}
@@ -58,6 +59,8 @@ def generate_checksums(artifacts: list[Path], output_path: Path) -> list[tuple[s
 
 def verify_checksums(sums_path: Path, base_dir: Path) -> list[str]:
     errors: list[str] = []
+    base_resolved = base_dir.resolve()
+    checked = 0
     for lineno, raw in enumerate(sums_path.read_text(encoding="utf-8").splitlines(), 1):
         line = raw.strip()
         if not line:
@@ -67,13 +70,37 @@ def verify_checksums(sums_path: Path, base_dir: Path) -> list[str]:
             errors.append(f"{sums_path.name}:{lineno}: malformed checksum line")
             continue
         expected, name = parts[0].lower(), parts[1].strip().lstrip("*")
+        if not re.fullmatch(r"[0-9a-f]{64}", expected):
+            errors.append(f"{sums_path.name}:{lineno}: invalid sha256 digest '{expected}'")
+            continue
+        norm_name = name.replace("\\", "/")
+        if (
+            not name
+            or name.startswith(("/", "\\"))
+            or PurePosixPath(norm_name).is_absolute()
+            or PureWindowsPath(name).is_absolute()
+            or PureWindowsPath(name).drive
+            or ".." in PurePosixPath(norm_name).parts
+        ):
+            errors.append(f"{sums_path.name}:{lineno}: unsafe artifact path '{name}'")
+            continue
         target = base_dir / name
+        if target.is_symlink():
+            errors.append(f"{sums_path.name}:{lineno}: refusing symlink artifact '{name}'")
+            continue
+        resolved = target.resolve()
+        if not resolved.is_relative_to(base_resolved) or resolved == base_resolved:
+            errors.append(f"{sums_path.name}:{lineno}: artifact escapes base directory '{name}'")
+            continue
+        checked += 1
         if not target.is_file():
             errors.append(f"missing artifact: {name}")
             continue
         actual = sha256_file(target).lower()
         if actual != expected:
             errors.append(f"checksum mismatch for {name}: expected {expected}, got {actual}")
+    if checked == 0 and not errors:
+        errors.append(f"{sums_path.name}: empty checksum manifest")
     return errors
 
 

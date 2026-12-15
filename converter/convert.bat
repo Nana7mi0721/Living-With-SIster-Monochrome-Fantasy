@@ -25,53 +25,62 @@ pushd "%ROOT%" || (
     exit /b 2
 )
 
-setlocal EnableExtensions EnableDelayedExpansion
 set "PY_VER_CHECK=import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"
 set "RC=2"
 
 if not defined PYTHON_BIN goto :try_python
-set "CAND_PY=!PYTHON_BIN:"=!"
-if "!CAND_PY!"=="" goto :try_python
-set "CAND_EXT=!CAND_PY:~-4!"
-if /i "!CAND_EXT!"==".bat" goto :try_python_bin_batch
-if /i "!CAND_EXT!"==".cmd" goto :try_python_bin_batch
-"!CAND_PY!" -c "!PY_VER_CHECK!" >nul 2>nul
-if !errorlevel! neq 0 goto :try_python
-echo [convert.bat] 工作目录：%CD%
-"!CAND_PY!" -m converter all %*
-set "RC=!errorlevel!"
+set "CAND_PY=%PYTHON_BIN:"=%"
+if "%CAND_PY%"=="" goto :try_python
+set "CAND_EXT=%CAND_PY:~-4%"
+if /i "%CAND_EXT%"==".bat" goto :try_python_bin_batch
+if /i "%CAND_EXT%"==".cmd" goto :try_python_bin_batch
+"%CAND_PY%" -c "%PY_VER_CHECK%" >nul 2>nul
+if %ERRORLEVEL% neq 0 goto :try_python
+setlocal EnableDelayedExpansion
+echo [convert.bat] 工作目录：!CD!
+endlocal
+"%CAND_PY%" -m converter all %*
+set "RC=%ERRORLEVEL%"
 goto :done
 
 :try_python_bin_batch
-call "!CAND_PY!" -c "!PY_VER_CHECK!" >nul 2>nul
-if !errorlevel! neq 0 goto :try_python
-echo [convert.bat] 工作目录：%CD%
-call "!CAND_PY!" -m converter all %*
-set "RC=!errorlevel!"
+call "%CAND_PY%" -c "%PY_VER_CHECK%" >nul 2>nul
+if %ERRORLEVEL% neq 0 goto :try_python
+setlocal EnableDelayedExpansion
+echo [convert.bat] 工作目录：!CD!
+endlocal
+"%CAND_PY%" -m converter all %*
+set "RC=%ERRORLEVEL%"
 goto :done
 
 :try_python
-python -c "!PY_VER_CHECK!" >nul 2>nul
-if !errorlevel! neq 0 goto :try_py
-echo [convert.bat] 工作目录：%CD%
+python -c "%PY_VER_CHECK%" >nul 2>nul
+if %ERRORLEVEL% neq 0 goto :try_py
+setlocal EnableDelayedExpansion
+echo [convert.bat] 工作目录：!CD!
+endlocal
 python -m converter all %*
-set "RC=!errorlevel!"
+set "RC=%ERRORLEVEL%"
 goto :done
 
 :try_py
-py -3 -c "!PY_VER_CHECK!" >nul 2>nul
-if !errorlevel! neq 0 goto :try_python3
-echo [convert.bat] 工作目录：%CD%
+py -3 -c "%PY_VER_CHECK%" >nul 2>nul
+if %ERRORLEVEL% neq 0 goto :try_python3
+setlocal EnableDelayedExpansion
+echo [convert.bat] 工作目录：!CD!
+endlocal
 py -3 -m converter all %*
-set "RC=!errorlevel!"
+set "RC=%ERRORLEVEL%"
 goto :done
 
 :try_python3
-python3 -c "!PY_VER_CHECK!" >nul 2>nul
-if !errorlevel! neq 0 goto :no_python
-echo [convert.bat] 工作目录：%CD%
+python3 -c "%PY_VER_CHECK%" >nul 2>nul
+if %ERRORLEVEL% neq 0 goto :no_python
+setlocal EnableDelayedExpansion
+echo [convert.bat] 工作目录：!CD!
+endlocal
 python3 -m converter all %*
-set "RC=!errorlevel!"
+set "RC=%ERRORLEVEL%"
 goto :done
 
 :no_python
@@ -80,9 +89,9 @@ set "RC=2"
 goto :end
 
 :done
-if not "!RC!"=="0" echo [convert.bat] 转换失败，exit code=!RC!
-if "!RC!"=="0" echo [convert.bat] 转换完成。
+if not "%RC%"=="0" echo [convert.bat] 转换失败，exit code=%RC%
+if "%RC%"=="0" echo [convert.bat] 转换完成。
 
 :end
 popd
-exit /b !RC!
+exit /b %RC%

@@ -356,6 +356,7 @@ def repo_scan(repo_root: Path) -> list[str]:
         "godot/export_presets.cfg",
         "godot/project.godot",
         "godot/Lwsmf.csproj",
+        "godot/HOTKEYS.md",
         "godot/README.md",
         "oracle/",
         "tools/",
@@ -399,10 +400,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.asset_audit:
         repo_root = Path(__file__).resolve().parent.parent
         pak_file = repo_root / "work/all/media.pak"
-        prog_file = repo_root / "game_data/programs.json"
-        if not pak_file.is_file() or not prog_file.is_file():
-            print("ASSET_AUDIT_SKIPPED missing work/all/media.pak or game_data/programs.json")
-            return 0
+        prog_plain = repo_root / "game_data/programs.json"
+        prog_br = repo_root / "game_data/programs.json.br"
+        prog_file = prog_plain if prog_plain.is_file() else (prog_br if prog_br.is_file() else None)
+        if not pak_file.is_file() or prog_file is None:
+            print("ASSET_AUDIT_SKIPPED missing work/all/media.pak or game_data/programs.json(.br)")
+            return 1 if args.strict else 0
         pak_paths = read_pak_index(pak_file)
         total_refs, missing = audit_program_assets(prog_file, pak_paths)
         print(

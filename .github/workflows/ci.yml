@@ -123,6 +123,7 @@ jobs:
     timeout-minutes: 20
     env:
       GODOT_RELEASE: "4.7.2-stable"
+      GODOT_EXPORT_TEMPLATES_SHA256: "92f8681e349ef1f90891b792da95e3b2b0bd1ed610b78018c58feb2d87e15a9d"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -155,6 +156,7 @@ jobs:
             TMP_TPZ="$RUNNER_TEMP/godot-templates.tpz"
             curl -L --fail --retry 3 -o "$TMP_TPZ" \
               "https://github.com/godotengine/godot/releases/download/${GODOT_RELEASE}/Godot_v${GODOT_RELEASE}_mono_export_templates.tpz"
+            printf '%s  %s\n' "$GODOT_EXPORT_TEMPLATES_SHA256" "$TMP_TPZ" | sha256sum -c -
             python3 - "$TMP_TPZ" "$BOOTSTRAP_DIR" <<'PY'
           import io, sys, zipfile
           from pathlib import Path

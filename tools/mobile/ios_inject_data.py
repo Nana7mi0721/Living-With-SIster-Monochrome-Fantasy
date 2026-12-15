@@ -290,10 +290,14 @@ def inject(
         fail("--lossless and --media-pak are mutually exclusive")
     if use_delta and not use_lossless:
         fail("--delta requires --lossless")
+    if ipa.is_symlink():
+        fail(f"refusing symlink input IPA: {ipa}")
     source = ipa.resolve()
     if not source.is_file() or not zipfile.is_zipfile(source):
         fail(f"input IPA is missing or not a valid ZIP archive: {ipa}")
 
+    if output.is_symlink():
+        fail(f"refusing symlink output IPA: {output}")
     destination = output.resolve()
     if destination == source and not dry_run:
         fail("output IPA must differ from input IPA")
@@ -353,9 +357,13 @@ def inject(
                 return destination
 
             destination.parent.mkdir(parents=True, exist_ok=True)
-            temp = destination.with_name(destination.name + ".tmp")
-            if temp.exists():
-                temp.unlink()
+            with tempfile.NamedTemporaryFile(
+                prefix=destination.name + ".",
+                suffix=".tmp",
+                dir=destination.parent,
+                delete=False,
+            ) as tmp_fh:
+                temp = Path(tmp_fh.name)
 
             replace_prefixes = (f"{app_prefix}/game_data", f"{app_prefix}/work")
             info_plist_arc = f"{app_prefix}/Info.plist"

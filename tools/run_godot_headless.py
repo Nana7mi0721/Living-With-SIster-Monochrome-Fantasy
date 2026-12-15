@@ -100,15 +100,6 @@ def _prepare_isolated_config(
     preserve_templates: bool,
 ) -> dict[str, str]:
     """Build isolated Godot config dirs so host network/proxy/ADB settings cannot stall exit."""
-    env = dict(base_env)
-    app_dir = temp_root / "appdata"
-    local_dir = temp_root / "localappdata"
-    xdg_cfg = temp_root / "xdg_cfg"
-    xdg_data = temp_root / "xdg_data"
-    xdg_cache = temp_root / "xdg_cache"
-    for d in (app_dir, local_dir, xdg_cfg, xdg_data, xdg_cache):
-        d.mkdir(parents=True, exist_ok=True)
-
     # Read host Android SDK/keystore settings before replacing APPDATA/XDG_CONFIG_HOME.
     android_settings: dict[str, str] = {}
     for key in ANDROID_SETTING_KEYS:
@@ -116,30 +107,34 @@ def _prepare_isolated_config(
         if val:
             android_settings[key] = val
 
+    env = dict(base_env)
+    if sys.platform == "darwin":
+        real_home = Path(base_env.get("HOME", "").strip() or str(Path.home()))
+        env.setdefault("NUGET_PACKAGES", str(real_home / ".nuget/packages"))
+        env.setdefault("DOTNET_CLI_HOME", str(real_home))
+    env = run_godot_test.prepare_isolated_user_env(temp_root, env, scrub_live_rng=True)
+
     host_godot_data: Path | None = None
     if sys.platform == "darwin":
         real_home = Path(base_env.get("HOME", "").strip() or str(Path.home()))
         host_godot_data = real_home / "Library/Application Support/Godot"
-        darwin_home = temp_root / "mac_home"
+        darwin_home = Path(env["HOME"])
         godot_cfg_dir = darwin_home / "Library/Application Support/Godot"
         target_data_dir = godot_cfg_dir
-        env.setdefault("NUGET_PACKAGES", str(real_home / ".nuget/packages"))
-        env.setdefault("DOTNET_CLI_HOME", str(real_home))
         if (real_home / ".nuget/NuGet").is_dir():
             _link_or_copy_dir(real_home / ".nuget/NuGet", darwin_home / ".nuget/NuGet")
         if (real_home / ".dotnet").is_dir():
             _link_or_copy_dir(real_home / ".dotnet", darwin_home / ".dotnet")
-        env["HOME"] = str(darwin_home)
     elif os.name == "nt":
         host_appdata = base_env.get("APPDATA", "").strip() or str(Path.home() / "AppData/Roaming")
         host_godot_data = Path(host_appdata) / "Godot"
-        godot_cfg_dir = app_dir / "Godot"
+        godot_cfg_dir = Path(env["APPDATA"]) / "Godot"
         target_data_dir = godot_cfg_dir
     else:
         host_xdg = base_env.get("XDG_DATA_HOME", "").strip() or str(Path.home() / ".local/share")
         host_godot_data = Path(host_xdg) / "godot"
-        godot_cfg_dir = xdg_cfg / "godot"
-        target_data_dir = xdg_data / "godot"
+        godot_cfg_dir = Path(env["XDG_CONFIG_HOME"]) / "godot"
+        target_data_dir = Path(env["XDG_DATA_HOME"]) / "godot"
     godot_cfg_dir.mkdir(parents=True, exist_ok=True)
 
     if preserve_templates and host_godot_data is not None and host_godot_data.is_dir():
@@ -158,12 +153,6 @@ def _prepare_isolated_config(
         escaped = val.replace("\\", "/")
         lines.append(f'{key} = "{escaped}"')
     (godot_cfg_dir / "editor_settings-4.7.tres").write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-    env["APPDATA"] = str(app_dir)
-    env["LOCALAPPDATA"] = str(local_dir)
-    env["XDG_CONFIG_HOME"] = str(xdg_cfg)
-    env["XDG_DATA_HOME"] = str(xdg_data)
-    env["XDG_CACHE_HOME"] = str(xdg_cache)
     return env
 
 
@@ -234,48 +223,52 @@ def _run_with_teardown_guard(
     killed_reason = ""
     eof = False
 
-    while not eof:
-        now = time.monotonic()
-        if timeout_sec > 0 and (now - start) >= timeout_sec:
-            killed_reason = "timeout"
-            run_godot_test._kill_process_tree(proc)
-            break
-        if teardown_seen_at is not None and shutdown_grace_sec > 0 and (now - teardown_seen_at) >= shutdown_grace_sec:
-            killed_reason = "teardown_hang"
-            run_godot_test._kill_process_tree(proc)
-            break
+    try:
+        while not eof:
+            now = time.monotonic()
+            if timeout_sec > 0 and (now - start) >= timeout_sec:
+                killed_reason = "timeout"
+                run_godot_test._kill_process_tree(proc)
+                break
+            if teardown_seen_at is not None and shutdown_grace_sec > 0 and (now - teardown_seen_at) >= shutdown_grace_sec:
+                killed_reason = "teardown_hang"
+                run_godot_test._kill_process_tree(proc)
+                break
 
-        try:
-            item = line_q.get(timeout=0.1)
-        except queue.Empty:
-            if proc.poll() is not None and not thread.is_alive():
+            try:
+                item = line_q.get(timeout=0.1)
+            except queue.Empty:
+                if proc.poll() is not None and not thread.is_alive():
+                    eof = True
+                continue
+
+            if item is None:
                 eof = True
-            continue
+                break
 
-        if item is None:
-            eof = True
-            break
-
-        lines.append(item)
-        if not quiet:
-            print(item, flush=True)
-
-        if TEARDOWN_NOISE_RE.search(item) or (mode == "import" and IMPORT_DONE_RE.search(item)):
-            if teardown_seen_at is None:
-                teardown_seen_at = time.monotonic()
-
-    thread.join(timeout=1.5)
-    if proc.stdout is not None:
-        proc.stdout.close()
-    while True:
-        try:
-            extra = line_q.get_nowait()
-        except queue.Empty:
-            break
-        if extra is not None:
-            lines.append(extra)
+            lines.append(item)
             if not quiet:
-                print(extra, flush=True)
+                print(item, flush=True)
+
+            if TEARDOWN_NOISE_RE.search(item) or (mode == "import" and IMPORT_DONE_RE.search(item)):
+                if teardown_seen_at is None:
+                    teardown_seen_at = time.monotonic()
+    except BaseException:
+        run_godot_test._kill_process_tree(proc)
+        raise
+    finally:
+        thread.join(timeout=1.5)
+        if proc.stdout is not None:
+            proc.stdout.close()
+        while True:
+            try:
+                extra = line_q.get_nowait()
+            except queue.Empty:
+                break
+            if extra is not None:
+                lines.append(extra)
+                if not quiet:
+                    print(extra, flush=True)
 
     rc = proc.wait()
     fatal = _has_export_fatal(lines)

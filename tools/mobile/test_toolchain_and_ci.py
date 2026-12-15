@@ -442,13 +442,131 @@ class ToolchainAndCiTest(unittest.TestCase):
             found = dl._resolve_completed_ext_file({"name": "../../safe.bin"}, "missing.bin")
             self.assertEqual(found, dl_dir / "safe.bin")
 
-            with mock.patch.object(github_ios_ci.subprocess, "run") as run_mock:
+            with mock.patch.object(
+                github_ios_ci.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(["icacls.exe"], 0),
+            ) as run_mock:
                 github_ios_ci.save_local_github_token(root, "tok_abc")
                 if os.name == "nt":
                     self.assertTrue(
                         any("icacls.exe" in (call.args[0][0] if call.args else "") for call in run_mock.call_args_list),
                         run_mock.call_args_list,
                     )
+            self.assertEqual((root / "work/out/github_token.txt").read_text(encoding="utf-8").strip(), "tok_abc")
+
+    def test_github_ios_ci_acl_fail_closed_loopback_and_rpc_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "work/out"
+            out_dir.mkdir(parents=True)
+            cfg_file = out_dir / "rayburst.json"
+            cfg_file.write_text(json.dumps({"host": "evil.example.com"}), encoding="utf-8")
+            with self.assertRaises(github_ios_ci.GitHubCIError):
+                github_ios_ci.resolve_rayburst_config(root)
+            with self.assertRaises(github_ios_ci.GitHubCIError):
+                github_ios_ci.RayBurstDownloader(github_ios_ci.RayBurstConfig(host="192.168.1.50"))
+
+            if os.name == "nt":
+                with mock.patch.object(
+                    github_ios_ci.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(["icacls.exe"], 5),
+                ):
+                    with self.assertRaises(github_ios_ci.GitHubCIError):
+                        github_ios_ci._write_restricted_text_file(out_dir / "secret.txt", "tok")
+                self.assertFalse((out_dir / "secret.txt").exists())
+                self.assertEqual(list(out_dir.glob(".secret.txt.*.tmp")), [])
+
+                with mock.patch.object(github_ios_ci, "_current_windows_user", return_value=""):
+                    with self.assertRaises(github_ios_ci.GitHubCIError):
+                        github_ios_ci._write_restricted_text_file(out_dir / "secret2.txt", "tok")
+                self.assertFalse((out_dir / "secret2.txt").exists())
+
+            dl_dir = root / "dl"
+            dl_dir.mkdir()
+            outside = root / "outside.bin"
+            outside.write_bytes(b"secret")
+            dl = github_ios_ci.RayBurstDownloader(
+                github_ios_ci.RayBurstConfig(rpc_secret="rpc", download_dir=str(dl_dir))
+            )
+            dest = root / "dest/out.zip"
+            dest.parent.mkdir()
+            with mock.patch.object(
+                dl,
+                "_rpc_call",
+                side_effect=[
+                    "gid-1",
+                    {"status": "complete", "files": [{"path": str(outside)}]},
+                ],
+            ):
+                with self.assertRaises(github_ios_ci.GitHubCIError):
+                    dl._download_via_rpc("http://127.0.0.1/a.zip", dest)
+            self.assertTrue(outside.exists())
+
+    def test_run_godot_headless_and_visual_regression_isolation(self) -> None:
+        import run_godot_headless
+        import visual_regression
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_env = {
+                "APPDATA": "/host/appdata",
+                "LOCALAPPDATA": "/host/localappdata",
+                "XDG_DATA_HOME": "/host/xdg_data",
+                "XDG_CONFIG_HOME": "/host/xdg_cfg",
+                "XDG_CACHE_HOME": "/host/xdg_cache",
+                "HOME": "/host/home",
+                "USERPROFILE": "/host/home",
+                "WOLF_LIVE_RNG": "1",
+            }
+            iso = run_godot_headless._prepare_isolated_config(root, base_env, preserve_templates=False)
+            for key in ("APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "HOME", "USERPROFILE"):
+                self.assertTrue(Path(iso[key]).resolve().is_relative_to(root.resolve()), (key, iso[key]))
+            self.assertNotIn("WOLF_LIVE_RNG", iso)
+
+            fake_proc = mock.Mock()
+            fake_proc.stdout = io.StringIO("")
+            fake_proc.poll.return_value = None
+            with (
+                mock.patch.object(run_godot_headless.subprocess, "Popen", return_value=fake_proc),
+                mock.patch.object(run_godot_headless.run_godot_test, "_kill_process_tree") as kill_mock,
+            ):
+                fake_proc_q_err = KeyboardInterrupt()
+                with mock.patch.object(run_godot_headless.queue.Queue, "get", side_effect=fake_proc_q_err):
+                    with self.assertRaises(KeyboardInterrupt):
+                        run_godot_headless._run_with_teardown_guard(
+                            ["godot"],
+                            env=iso,
+                            mode="export",
+                            timeout_sec=10.0,
+                            shutdown_grace_sec=5.0,
+                            expect_files=[],
+                            quiet=True,
+                        )
+                kill_mock.assert_called_once_with(fake_proc)
+
+            seen_env: dict[str, str] = {}
+
+            def fake_subproc_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                seen_env.update(kwargs["env"])  # type: ignore[arg-type]
+                out_dir = Path(seen_env["LWsmf_VISUAL_OUT"])
+                from PIL import Image
+
+                Image.new("RGB", (16, 16), (0, 0, 0)).save(out_dir / "shot.png")
+                return subprocess.CompletedProcess(cmd, 0, stdout="VISUAL_REGRESSION_CAPTURE_OK\n", stderr="")
+
+            with (
+                mock.patch.dict(os.environ, base_env, clear=False),
+                mock.patch.object(visual_regression, "find_godot", return_value="godot"),
+                mock.patch.object(visual_regression, "find_retail_save_dir", return_value=None),
+                mock.patch.object(visual_regression.subprocess, "run", side_effect=fake_subproc_run),
+            ):
+                rc = visual_regression.main(["--out-dir", str(root / "vis_out")])
+            self.assertEqual(rc, 0)
+            self.assertNotIn("WOLF_LIVE_RNG", seen_env)
+            for key in ("APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "HOME", "USERPROFILE"):
+                self.assertNotEqual(seen_env[key], base_env[key])
 
 
 if __name__ == "__main__":

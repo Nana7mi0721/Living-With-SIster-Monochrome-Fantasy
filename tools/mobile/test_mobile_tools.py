@@ -2277,7 +2277,11 @@ class MobileToolsTest(unittest.TestCase):
                     mock.patch.object(github_ios_ci.os, "chmod") as mock_chmod,
                 ):
                     github_ios_ci.save_local_github_token(t, "ghp_posix_token")
-                    mock_chmod.assert_called_once_with(saved, 0o600)
+                    mock_chmod.assert_called_once()
+                    chmod_path, chmod_mode = mock_chmod.call_args.args
+                    self.assertEqual(chmod_mode, 0o600)
+                    self.assertEqual(chmod_path.parent, saved.parent)
+                    self.assertTrue(chmod_path.name.startswith(f".{saved.name}."), chmod_path)
 
             # Version mismatch fallback prints an explicit WARN to stderr.
             fake_client = mock.Mock()
@@ -2552,14 +2556,15 @@ class MobileToolsTest(unittest.TestCase):
                     mac_base_env,
                     preserve_templates=True,
                 )
-            self.assertEqual(Path(mac_isolated["HOME"]).resolve(), (t / "iso_mac/mac_home").resolve())
+            self.assertEqual(Path(mac_isolated["HOME"]).resolve(), (t / "iso_mac/home").resolve())
+            self.assertEqual(Path(mac_isolated["USERPROFILE"]).resolve(), (t / "iso_mac/home").resolve())
             self.assertEqual(Path(mac_isolated["NUGET_PACKAGES"]).resolve(), (real_mac_home / ".nuget/packages").resolve())
             self.assertEqual(Path(mac_isolated["DOTNET_CLI_HOME"]).resolve(), real_mac_home.resolve())
-            mac_godot_dir = t / "iso_mac/mac_home/Library/Application Support/Godot"
+            mac_godot_dir = t / "iso_mac/home/Library/Application Support/Godot"
             self.assertTrue((mac_godot_dir / "editor_settings-4.7.tres").is_file())
             self.assertTrue((mac_godot_dir / "export_templates/4.7.2.stable.mono/version.txt").is_file())
-            self.assertTrue((t / "iso_mac/mac_home/.nuget/NuGet/NuGet.Config").is_file())
-            self.assertTrue((t / "iso_mac/mac_home/.dotnet/packs/marker.txt").is_file())
+            self.assertTrue((t / "iso_mac/home/.nuget/NuGet/NuGet.Config").is_file())
+            self.assertTrue((t / "iso_mac/home/.dotnet/packs/marker.txt").is_file())
 
             out_bin = t / "Lwsmf.exe"
             # Teardown hang after export output exists and shutdown_adb_on_exit prints recovers cleanly.

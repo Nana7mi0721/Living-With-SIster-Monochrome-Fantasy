@@ -40,6 +40,7 @@ if [ -n "$DOTNET" ]; then
   export PATH="$DOTNET_DIR:$PATH"
 fi
 export LWsmf_QUIET_HUD="${LWsmf_QUIET_HUD:-1}"
+unset WOLF_LIVE_RNG
 # A Roslyn compiler server started by `--build-solutions` inherits Godot's stdio, so Godot
 # blocks until that server idles out (10 minutes on a cold start). Compile in-process.
 export UseSharedCompilation=false MSBUILDDISABLENODEREUSE=1 DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
@@ -90,8 +91,9 @@ echo "[2/38] build core library & C# unit tests"
 # Godot's headless --build-solutions can hang during shutdown after the C#
 # compilation itself reports success, so invoke the SDK build directly.
 # Build both Release (CI/headless) and Debug (GUI / editor play) so neither goes stale.
-"$DOTNET" build "$IMO/godot/Lwsmf.csproj" -c Release
-"$DOTNET" build "$IMO/godot/Lwsmf.csproj" -c Debug
+"$DOTNET" build "$IMO/godot/Lwsmf.csproj" -c Release -warnaserror
+"$DOTNET" build "$IMO/godot/Lwsmf.csproj" -c Debug -warnaserror
+"$DOTNET" build "$IMO/godot/Lwsmf.csproj" -c ExportRelease -warnaserror
 "$DOTNET" test "$IMO/godot/core_cs.Tests/CoreCs.Tests.csproj" -c Release --nologo
 
 # The GDScript presentation layer (W2) resolves other scripts by class_name, so the global

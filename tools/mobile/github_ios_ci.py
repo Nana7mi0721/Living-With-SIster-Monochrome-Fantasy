@@ -87,6 +87,17 @@ class _CaptureRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+LOOPBACK_RAYBURST_HOSTS = frozenset(("127.0.0.1", "localhost", "::1"))
+
+
+def _validate_loopback_host(raw_host: str) -> str:
+    stripped = raw_host.strip()
+    bare = stripped[1:-1] if stripped.startswith("[") and stripped.endswith("]") else stripped
+    if bare.lower() not in LOOPBACK_RAYBURST_HOSTS:
+        raise GitHubCIError(f"Refusing non-loopback RayBurst host: {raw_host!r}")
+    return "[::1]" if bare == "::1" else bare.lower()
+
+
 @dataclass
 class RayBurstConfig:
     enabled: bool = True
@@ -156,7 +167,7 @@ def resolve_rayburst_config(
             if raw.get("enabled") is False:
                 cfg.enabled = False
             if raw.get("host"):
-                cfg.host = str(raw["host"]).strip() or cfg.host
+                cfg.host = _validate_loopback_host(str(raw["host"]))
             if isinstance(raw.get("port"), int) and raw["port"] > 0:
                 cfg.port = int(raw["port"])
             if raw.get("secret"):
@@ -249,31 +260,43 @@ def _current_windows_user() -> str:
 
 def _write_restricted_text_file(path: Path, content: str) -> None:
     """Write a secret/config file readable only by the current user."""
+    if path.is_symlink():
+        raise GitHubCIError(f"Refusing to write credential file through symlink: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    if os.name != "nt":
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(content)
-        os.chmod(path, 0o600)
-        return
-    path.write_text(content, encoding="utf-8")
-    owner = _current_windows_user()
-    if not owner:
-        return
-    icacls_env = os.environ.copy()
-    icacls_env["MSYS2_ARG_CONV_EXCL"] = "*"
-    try:
-        subprocess.run(
-            ["icacls.exe", str(path), "/inheritance:r", "/grant:r", f"{owner}:F"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=icacls_env,
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        pass
+        if os.name != "nt":
+            os.chmod(tmp_path, 0o600)
+        else:
+            owner = _current_windows_user()
+            if not owner:
+                raise GitHubCIError("Cannot determine current Windows user to restrict credential ACL")
+            icacls_env = os.environ.copy()
+            icacls_env["MSYS2_ARG_CONV_EXCL"] = "*"
+            try:
+                proc = subprocess.run(
+                    ["icacls.exe", str(tmp_path), "/inheritance:r", "/grant:r", f"{owner}:F"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=icacls_env,
+                    timeout=10,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise GitHubCIError(f"Failed to restrict credential ACL via icacls.exe: {exc}") from exc
+            if proc.returncode != 0:
+                raise GitHubCIError(f"icacls.exe failed with exit code {proc.returncode}")
+        if path.is_symlink():
+            raise GitHubCIError(f"Refusing to replace symlink credential path: {path}")
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def save_local_rayburst_config(
@@ -311,6 +334,7 @@ class RayBurstDownloader:
     """Download pre-signed artifact URLs via local RayBurst RPC or Extension API."""
 
     def __init__(self, cfg: RayBurstConfig) -> None:
+        cfg.host = _validate_loopback_host(cfg.host)
         self.cfg = cfg
 
     @property
@@ -406,8 +430,26 @@ class RayBurstDownloader:
                     files = info.get("files") or []
                     if files and isinstance(files[0], dict) and files[0].get("path"):
                         src_path = Path(str(files[0]["path"]))
-                        if src_path.is_file() and src_path.resolve() != dest.resolve():
-                            shutil.move(str(src_path), str(dest))
+                        if src_path.is_symlink():
+                            raise GitHubCIError(f"Refusing symlink RayBurst RPC output: {src_path}")
+                        allowed_roots = [dest.parent.resolve()]
+                        if self.cfg.download_dir:
+                            allowed_roots.append(Path(self.cfg.download_dir).resolve())
+                        resolved_src = src_path.resolve()
+                        if not any(
+                            resolved_src.is_relative_to(root) and resolved_src != root
+                            for root in allowed_roots
+                        ):
+                            raise GitHubCIError(
+                                f"Refusing RayBurst RPC file outside download directory: {src_path}"
+                            )
+                        if resolved_src.is_file() and resolved_src != dest.resolve():
+                            tmp_dest = dest.with_name(f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+                            try:
+                                shutil.move(str(resolved_src), str(tmp_dest))
+                                os.replace(tmp_dest, dest)
+                            finally:
+                                tmp_dest.unlink(missing_ok=True)
                             return True
                     raise GitHubCIError(f"RayBurst RPC completed task {gid} but file is missing at {dest}")
                 if status in ("error", "removed"):
@@ -432,12 +474,15 @@ class RayBurstDownloader:
             search_dirs.append(home_dl)
 
         for d in search_dirs:
+            d_resolved = d.resolve()
             for cand_name in dict.fromkeys((task_name, safe_unique)):
                 safe_name = Path(cand_name).name
                 if not safe_name or safe_name in (".", ".."):
                     continue
                 cand = d / safe_name
-                if cand.is_file() and cand.stat().st_size > 0:
+                if cand.is_symlink():
+                    continue
+                if cand.resolve().is_relative_to(d_resolved) and cand.is_file() and cand.stat().st_size > 0:
                     return cand
         return None
 

@@ -2,9 +2,15 @@
 from __future__ import annotations
 
 import os
+import struct
+import tempfile
 import unittest
+from unittest import mock
 
+from converter import schema
 from converter.export import save
+from converter.parse import database
+from converter.reader import WolfEof
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SAVE_DIR = os.path.join(ROOT, "work", "retail_backup", "Save")
@@ -23,6 +29,86 @@ class TestSaveImport(unittest.TestCase):
             self.assertGreater(len(res["recovered"]["pictures"]), 0)
             self.assertGreater(res["recovered"]["play_time"]["frames"], 0)
             self.assertEqual(res["not_recoverable"], save.NOT_RECOVERABLE)
+
+    def test_short_save_file_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "short.sav")
+            with open(p, "wb") as f:
+                f.write(b"short")
+            with self.assertRaises(ValueError):
+                save.import_save_file(p, 1)
+            with self.assertRaises(ValueError):
+                save.decrypt(b"short")
+
+    def test_database_rejects_zero_field_count_with_rows_and_oversized_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p_zero = os.path.join(tmp, "zero_fields.dat")
+            payload = (
+                database.DB_MAGIC
+                + bytes([0x01])
+                + database.DB_MAGIC_TYPE
+                + bytes([database.DB_VERSION])
+                + struct.pack("<I", 1)  # type_count
+                + database.DB_TYPE_SEPARATOR
+                + struct.pack("<I", 0)  # data_id_method
+                + struct.pack("<I", 0)  # field_count = 0
+                + struct.pack("<I", 500000)  # excessive row_count
+                + bytes([database.DB_FOOTER])
+            )
+            with open(p_zero, "wb") as f:
+                f.write(payload)
+            with self.assertRaises(ValueError):
+                database.parse_database_file(p_zero)
+
+            # Small zero-field placeholder tables (present in retail DataBase/SysDatabase) must still parse.
+            p_small_zero = os.path.join(tmp, "small_zero_fields.dat")
+            payload_small = (
+                database.DB_MAGIC
+                + bytes([0x01])
+                + database.DB_MAGIC_TYPE
+                + bytes([database.DB_VERSION])
+                + struct.pack("<I", 1)
+                + database.DB_TYPE_SEPARATOR
+                + struct.pack("<I", 0)
+                + struct.pack("<I", 0)
+                + struct.pack("<I", 3)
+                + bytes([database.DB_FOOTER])
+            )
+            with open(p_small_zero, "wb") as f:
+                f.write(payload_small)
+            parsed_small, _ = database.parse_database_file(p_small_zero)
+            self.assertEqual(parsed_small["types"][0]["row_count"], 3)
+
+            p_over = os.path.join(tmp, "oversized_rows.dat")
+            payload_over = (
+                database.DB_MAGIC
+                + bytes([0x01])
+                + database.DB_MAGIC_TYPE
+                + bytes([database.DB_VERSION])
+                + struct.pack("<I", 1)  # type_count
+                + database.DB_TYPE_SEPARATOR
+                + struct.pack("<I", 0)  # data_id_method
+                + struct.pack("<I", 1)  # field_count = 1
+                + struct.pack("<I", database.INT_START)  # 1 int field
+                + struct.pack("<I", 1000)  # row_count > remaining // 4
+                + bytes([database.DB_FOOTER])
+            )
+            with open(p_over, "wb") as f:
+                f.write(payload_over)
+            with self.assertRaises(ValueError):
+                database.parse_database_file(p_over)
+
+    def test_save_reader_reuses_wolf_eof_and_schema_write_artifact_cleans_tmp(self):
+        r = save.Reader(b"\x01\x02")
+        with self.assertRaises(WolfEof):
+            r.u32()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "out.json")
+            with mock.patch("converter.schema.os.replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    schema.write_artifact({"ok": True}, target, "out.json")
+            self.assertEqual(os.listdir(tmp), [])
 
 
 if __name__ == "__main__":

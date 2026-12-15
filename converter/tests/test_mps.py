@@ -230,7 +230,7 @@ class ProgramTest(unittest.TestCase):
         self.assertEqual(program["page"], 0)
         self.assertEqual(program["priority"], None)
         self.assertEqual(program["stats"]["slots"], 1)
-        schema.validate_program(program)
+        self.assertEqual(schema.validate_program(program), [])
 
     def test_compile_fn_is_used_when_given(self):
         page = build_page([build_slot(101, [1])])
@@ -345,7 +345,7 @@ class RealMapsTest(unittest.TestCase):
             with self.subTest(map=name):
                 self.assertEqual(got["unknown_opcodes"], {})
                 for program in got["events"]:
-                    schema.validate_program(program)
+                    self.assertEqual(schema.validate_program(program), [])
                     self.assertEqual(program["title"], program["event_name"])
                     self.assertEqual(program["self_base"], 100)
 

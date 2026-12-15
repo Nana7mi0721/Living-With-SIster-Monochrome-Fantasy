@@ -151,7 +151,7 @@ See [`CHANGELOG.md`](CHANGELOG.md) and `godot/presentation_gd/SaveTransferArchiv
 > **Notice**: This **source repository** contains only engine source code, converters, tests, and technical documentation. **Neither the repository source tree nor Git packages contain any plaintext commercial media assets** (no original graphics, audio, fonts, or other assets). Official distributed **installers** are built from legitimately owned original game data at packaging time and carry converted runtime resources (`game_data/` and `media.pak`); these resources are not distributed through the Git source repository.
 
 - **Pre-built Release Packages (`0.1.1`)**: Official release packages bundle offline-converted `game_data/` and lossless delta `media.pak` and run out of the box **without Python**.
-- **Building from Source**: Ensure you have legitimately purchased and installed the original game via Steam (`SteamLibrary/steamapps/common/Living With SIster Monochrome Fantasy`), run `python -m converter all` to generate `game_data/`, and then launch the project.
+- **Building from Source**: Ensure you have legitimately purchased and installed the original game via Steam (`SteamLibrary/steamapps/common/Living With SIster Monochrome Fantasy`), unpack its `Data` directory into `work/all/` first (see [converter/README.md](converter/README.md)), then run `python -m converter all` to generate `game_data/` before launching the project.
 
 ---
 

@@ -58,7 +58,7 @@ DELTA_MODE_MASKED_PATCH = 2
 DELTA_MODE_RESIDUAL_PATCH = 3
 DELTA_VALID_MODES = (DELTA_MODE_RECT_PATCH, DELTA_MODE_MASKED_PATCH, DELTA_MODE_RESIDUAL_PATCH)
 DELTA_MAX_DEPTH = 3
-DELTA_DEFAULT_JPG_TOLERANCE = 2
+DELTA_DEFAULT_JPG_TOLERANCE = 0
 DELTA_HEADER_SIZE = 28
 DELTA_MAX_SIDE = 2048
 DELTA_MAX_PIXELS = 2_500_000
@@ -1268,7 +1268,7 @@ def main(argv: list[str] | None = None) -> int:
         "--delta-jpg-tolerance",
         type=int,
         default=DELTA_DEFAULT_JPG_TOLERANCE,
-        help="Max per-channel ringing tolerance for JPG-sourced delta targets under exact mode (0..2, default: 2)",
+        help="Max per-channel ringing tolerance for JPG-sourced delta targets under exact mode (0..2, default: 0)",
     )
     parser.add_argument(
         "--delta-webp-method",

@@ -20,6 +20,9 @@ permissions:
 env:
   GODOT_VERSION: "4.7.2"
   GODOT_RELEASE: "4.7.2-stable"
+  GODOT_MONO_WIN64_SHA256: "a2a48473a7414c5f19fab690518caebb738c09ef9601f6bd2388676a7f53b3c0"
+  GODOT_MONO_MACOS_SHA256: "8af3977b60d2c59802f7c8ff1914b3ca02a5e294f7381fc1104ee777e33cbbd8"
+  GODOT_EXPORT_TEMPLATES_SHA256: "92f8681e349ef1f90891b792da95e3b2b0bd1ed610b78018c58feb2d87e15a9d"
   DOTNET_CLI_TELEMETRY_OPTOUT: 1
   DOTNET_NOLOGO: 1
 
@@ -94,9 +97,11 @@ jobs:
           mkdir -p "$TOOLS_DIR"
           BASE_URL="https://github.com/godotengine/godot/releases/download/${GODOT_RELEASE}"
           curl -L --fail --retry 3 -o "$TOOLS_DIR/godot.zip" "${BASE_URL}/Godot_v${GODOT_RELEASE}_mono_win64.zip"
+          printf '%s  %s\n' "$GODOT_MONO_WIN64_SHA256" "$TOOLS_DIR/godot.zip" | sha256sum -c -
           unzip -q "$TOOLS_DIR/godot.zip" -d "$TOOLS_DIR/editor"
           GODOT_BIN="$(find "$TOOLS_DIR/editor" -name '*console.exe' | head -n1)"
           curl -L --fail --retry 3 -o "$TOOLS_DIR/tpl.tpz" "${BASE_URL}/Godot_v${GODOT_RELEASE}_mono_export_templates.tpz"
+          printf '%s  %s\n' "$GODOT_EXPORT_TEMPLATES_SHA256" "$TOOLS_DIR/tpl.tpz" | sha256sum -c -
           unzip -q "$TOOLS_DIR/tpl.tpz" -d "$TOOLS_DIR/tpl"
           TPL_DIR="$APPDATA/Godot/export_templates/${GODOT_VERSION}.stable.mono"
           mkdir -p "$TPL_DIR"
@@ -336,11 +341,13 @@ jobs:
           mkdir -p "$TOOLS_DIR/bin"
           BASE_URL="https://github.com/godotengine/godot/releases/download/${GODOT_RELEASE}"
           curl -L --fail --retry 3 -o "$TOOLS_DIR/godot-mono.zip" "${BASE_URL}/Godot_v${GODOT_RELEASE}_mono_macos.universal.zip"
+          printf '%s  %s\n' "$GODOT_MONO_MACOS_SHA256" "$TOOLS_DIR/godot-mono.zip" | shasum -a 256 -c -
           unzip -q "$TOOLS_DIR/godot-mono.zip" -d "$TOOLS_DIR/editor"
           GODOT_BIN="$TOOLS_DIR/editor/Godot_mono.app/Contents/MacOS/Godot"
           chmod +x "$GODOT_BIN"
           echo "GODOT_BIN=$GODOT_BIN" >> "$GITHUB_ENV"
           curl -L --fail --retry 3 -o "$TOOLS_DIR/tpl.tpz" "${BASE_URL}/Godot_v${GODOT_RELEASE}_mono_export_templates.tpz"
+          printf '%s  %s\n' "$GODOT_EXPORT_TEMPLATES_SHA256" "$TOOLS_DIR/tpl.tpz" | shasum -a 256 -c -
           unzip -q "$TOOLS_DIR/tpl.tpz" -d "$TOOLS_DIR/tpl"
           TPL_DIR="$HOME/Library/Application Support/Godot/export_templates/${GODOT_VERSION}.stable.mono"
           mkdir -p "$TPL_DIR"

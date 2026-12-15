@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 
 SCHEMA_MANIFEST = "wolf.manifest"
 SCHEMA_PROGRAMS = "wolf.programs"
@@ -51,16 +52,32 @@ def sha256_file(path: str) -> str:
 
 
 def write_artifact(obj: dict, path: str, rel_path: str) -> dict:
-    """原子写：先写 .tmp 再 replace，避免半截产物被运行时读到。"""
+    """原子写：先写临时文件再 replace，避免半截产物被运行时读到。"""
     data = canonical_json(obj).encode("utf-8")
-    d = os.path.dirname(os.path.abspath(path))
+    abs_path = os.path.abspath(path)
+    d = os.path.dirname(abs_path)
     os.makedirs(d, exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=os.path.basename(abs_path) + ".",
+            suffix=".tmp",
+            dir=d,
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, abs_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
     return {"path": rel_path, "bytes": len(data), "sha256": sha256_bytes(data)}
 
 

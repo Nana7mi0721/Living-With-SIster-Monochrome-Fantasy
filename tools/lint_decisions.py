@@ -52,7 +52,7 @@ REVIEW_SCAN_EXTENSIONS = {
 def lint_decisions(decisions_path: Path) -> list[str]:
     errors: list[str] = []
     if not decisions_path.is_file():
-        return []
+        return [f"missing decisions file: {decisions_path}"]
     section = ""
     seen: dict[str, int] = {}
     prev_num = 0
@@ -225,9 +225,6 @@ def lint_authoritative_docs(repo_root: Path) -> list[str]:
 def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     errors = lint_authoritative_docs(repo_root)
-    decisions_path = repo_root / "docs" / "godot" / "DECISIONS.md"
-    if decisions_path.is_file():
-        errors.extend(lint_decisions(decisions_path))
     md_files = collect_active_markdown_files(repo_root)
     if not md_files:
         errors.append("no active Markdown files discovered for link validation")

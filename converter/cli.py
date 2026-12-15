@@ -75,15 +75,21 @@ def cmd_manifest(args) -> int:
         print(f"root not found: {root}", file=sys.stderr)
         return 2
 
+    if os.path.islink(root):
+        print(f"refusing symlink root: {root}", file=sys.stderr)
+        return 2
+
     files = []
     for sub, exts in (("BasicData", (".dat",)), ("MapData", (".mps",))):
         d = os.path.join(root, sub)
-        if not os.path.isdir(d):
+        if os.path.islink(d) or not os.path.isdir(d):
             continue
         for name in sorted(os.listdir(d)):
             if os.path.splitext(name)[1].lower() in exts:
                 rel = sub + "/" + name
                 p = os.path.join(root, rel)
+                if os.path.islink(p) or not os.path.isfile(p):
+                    continue
                 files.append({"path": rel, "bytes": os.path.getsize(p), "sha256": _sha(p)})
 
     bad = []
@@ -101,9 +107,14 @@ def cmd_manifest(args) -> int:
 
     assets = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames.sort()
+        dirnames[:] = [
+            d for d in sorted(dirnames)
+            if not os.path.islink(os.path.join(dirpath, d))
+        ]
         for name in sorted(filenames):
             full = os.path.join(dirpath, name)
+            if os.path.islink(full):
+                continue
             rel = os.path.relpath(full, root).replace(os.sep, "/")
             if rel in seen:
                 continue

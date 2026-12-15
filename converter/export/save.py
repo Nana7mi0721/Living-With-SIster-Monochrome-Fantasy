@@ -1,12 +1,13 @@
 """导出 save_import.json（读原版 8 个零售存档）。"""
 from __future__ import annotations
 
-import glob
 import json
 import os
-import struct
 
 from .. import schema
+from ..reader import Reader as BaseReader, WolfEof
+
+MIN_SAVE_BYTES = 0x15
 
 NOT_RECOVERABLE = [
     "event_instances",
@@ -18,6 +19,8 @@ NOT_RECOVERABLE = [
 
 
 def decrypt(data: bytes) -> bytes:
+    if len(data) < MIN_SAVE_BYTES:
+        raise ValueError(f"save file too short: {len(data)} < {MIN_SAVE_BYTES}")
     buf = bytearray(data)
     seeds = [buf[0], buf[3], buf[9]]
     for pass_idx, step in enumerate([1, 2, 5]):
@@ -31,31 +34,10 @@ def decrypt(data: bytes) -> bytes:
     return bytes(buf)
 
 
-class Reader:
-    def __init__(self, buf: bytes, pos: int = 0):
-        self.buf = buf
-        self.pos = pos
-
-    def u8(self) -> int:
-        v = self.buf[self.pos]; self.pos += 1; return v
-
-    def u16(self) -> int:
-        v = struct.unpack("<H", self.buf[self.pos:self.pos + 2])[0]; self.pos += 2; return v
-
-    def u32(self) -> int:
-        v = struct.unpack("<I", self.buf[self.pos:self.pos + 4])[0]; self.pos += 4; return v
-
-    def i32(self) -> int:
-        v = struct.unpack("<i", self.buf[self.pos:self.pos + 4])[0]; self.pos += 4; return v
-
-    def u64(self) -> int:
-        v = struct.unpack("<Q", self.buf[self.pos:self.pos + 8])[0]; self.pos += 8; return v
-
+class Reader(BaseReader):
     def mem_data(self, size: int) -> bytes:
         n = self.u8() if size == 1 else (self.u16() if size == 2 else self.u32())
-        data = self.buf[self.pos:self.pos + n]
-        self.pos += n
-        return data
+        return self.take(n)
 
     def mem_data_str(self, size: int) -> str:
         b = self.mem_data(size)
@@ -95,7 +77,10 @@ def skip_object(r: Reader):
 
 
 def import_save_file(path: str, slot_index: int) -> dict:
-    raw = open(path, "rb").read()
+    with open(path, "rb") as f:
+        raw = f.read()
+    if len(raw) < MIN_SAVE_BYTES:
+        raise ValueError(f"save file too short: {len(raw)} < {MIN_SAVE_BYTES}")
     dec = decrypt(raw)
 
     stored_chk = raw[2]
@@ -113,6 +98,8 @@ def import_save_file(path: str, slot_index: int) -> dict:
     if sent != 0xFFFFFFFF:
         r.pos -= 4
         cells = mw * mh * 3
+        if cells > r.remaining() // 4:
+            raise WolfEof(f"eof at {r.pos}: map cells {cells} exceed remaining {r.remaining()}")
         for _ in range(cells): r.u32()
     chip_image = r.mem_data_str(4)
     for _ in range(31): r.mem_data(4)
@@ -245,8 +232,21 @@ def import_save_file(path: str, slot_index: int) -> dict:
             if unk <= -2: dis = r.i32()
             fc = r.u32()
             cnt = fc
+        if cnt > r.remaining() // 4:
+            raise WolfEof(f"eof at {r.pos}: VarDB field count {cnt} exceeds remaining {r.remaining()}")
         cfg = [r.u32() for _ in range(cnt)] if cnt > 0 else []
         row_count = r.u32()
+        if not cfg:
+            if row_count > 100_000:
+                raise ValueError(f"VarDB table {t}: empty cfg with excessive row_count={row_count}")
+            if row_count > 0:
+                db_overrides.append(t)
+            continue
+        num_cols = sum(1 for def_val in cfg if def_val < 2000)
+        str_cols = sum(1 for def_val in cfg if def_val >= 2000)
+        min_row_bytes = num_cols * 4 + str_cols * 4
+        if min_row_bytes > 0 and row_count > r.remaining() // min_row_bytes:
+            raise ValueError(f"VarDB table {t}: row_count={row_count} exceeds remaining {r.remaining()}")
         if row_count > 0:
             db_overrides.append(t)
         for _ in range(row_count):

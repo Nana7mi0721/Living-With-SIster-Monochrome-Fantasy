@@ -22,6 +22,8 @@ env:
   DOTNET_NOLOGO: 1
   GODOT_VERSION: "4.7.2"
   GODOT_RELEASE: "4.7.2-stable"
+  GODOT_MONO_MACOS_SHA256: "8af3977b60d2c59802f7c8ff1914b3ca02a5e294f7381fc1104ee777e33cbbd8"
+  GODOT_EXPORT_TEMPLATES_SHA256: "92f8681e349ef1f90891b792da95e3b2b0bd1ed610b78018c58feb2d87e15a9d"
 
 jobs:
   build:
@@ -32,6 +34,16 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+
+      - name: Validate package version input
+        env:
+          PACKAGE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$PACKAGE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "Invalid package version: $PACKAGE_VERSION (expected X.Y.Z[-prerelease])" >&2
+            exit 1
+          fi
 
       - name: Setup .NET 8 SDK and iOS workload
         uses: actions/setup-dotnet@v5
@@ -59,6 +71,7 @@ jobs:
 
           curl -L --fail --retry 3 -o "$TOOLS_DIR/godot-mono.zip" \
             "${BASE_URL}/Godot_v${GODOT_RELEASE}_mono_macos.universal.zip"
+          printf '%s  %s\n' "$GODOT_MONO_MACOS_SHA256" "$TOOLS_DIR/godot-mono.zip" | shasum -a 256 -c -
           unzip -q "$TOOLS_DIR/godot-mono.zip" -d "$TOOLS_DIR/editor"
           GODOT_BIN="$TOOLS_DIR/editor/Godot_mono.app/Contents/MacOS/Godot"
           chmod +x "$GODOT_BIN"
@@ -68,6 +81,7 @@ jobs:
 
           curl -L --fail --retry 3 -o "$TOOLS_DIR/templates-mono.tpz" \
             "${BASE_URL}/Godot_v${GODOT_RELEASE}_mono_export_templates.tpz"
+          printf '%s  %s\n' "$GODOT_EXPORT_TEMPLATES_SHA256" "$TOOLS_DIR/templates-mono.tpz" | shasum -a 256 -c -
           unzip -q "$TOOLS_DIR/templates-mono.tpz" -d "$TOOLS_DIR/templates"
           TEMPLATE_DIR="$HOME/Library/Application Support/Godot/export_templates/${GODOT_VERSION}.stable.mono"
           mkdir -p "$TEMPLATE_DIR"

@@ -2,11 +2,15 @@
 """Unit tests for release notes extraction, SHA256SUMS generation, and workflow contracts."""
 from __future__ import annotations
 
+import io
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from tools import extract_release_notes, generate_release_checksums
+from tools import extract_release_notes, generate_release_checksums, pack_media, release_audit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -84,11 +88,68 @@ class ReleaseToolsTest(unittest.TestCase):
         ios_wf = (REPO_ROOT / ".github/workflows/ios-unsigned.yml").read_text(encoding="utf-8")
         self.assertIn("permissions:\n  contents: read", ios_wf)
         self.assertIn("default: '0.1.1'", ios_wf)
+        self.assertIn("GODOT_MONO_MACOS_SHA256", ios_wf)
+        self.assertIn("GODOT_EXPORT_TEMPLATES_SHA256", ios_wf)
+        self.assertIn("shasum -a 256 -c -", ios_wf)
+        self.assertIn("^[0-9]+\\.[0-9]+\\.[0-9]+", ios_wf)
 
         tpl_wf = (REPO_ROOT / ".github/workflows/custom-templates.yml").read_text(encoding="utf-8")
         self.assertIn("permissions:\n  contents: read", tpl_wf)
         self.assertIn('--version "0.1.1-custom"', tpl_wf)
         self.assertNotIn("ilammy/msvc-dev-cmd@v1\n", tpl_wf)
+        self.assertIn("GODOT_MONO_WIN64_SHA256", tpl_wf)
+        self.assertIn("GODOT_MONO_MACOS_SHA256", tpl_wf)
+        self.assertIn("GODOT_EXPORT_TEMPLATES_SHA256", tpl_wf)
+        self.assertIn("sha256sum -c -", tpl_wf)
+        self.assertIn("shasum -a 256 -c -", tpl_wf)
+        self.assertIn("92f8681e349ef1f90891b792da95e3b2b0bd1ed610b78018c58feb2d87e15a9d", ci_text)
+        self.assertIn("sha256sum -c -", ci_text)
+
+    def test_verify_checksums_rejects_traversal_absolute_and_empty(self) -> None:
+        digest = "a" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sums = root / "SHA256SUMS.txt"
+            sums.write_text("\n\n", encoding="utf-8")
+            empty_errs = generate_release_checksums.verify_checksums(sums, root)
+            self.assertTrue(any("empty checksum manifest" in e for e in empty_errs), empty_errs)
+
+            sums.write_text(f"{digest}  ../outside.zip\n{digest}  /etc/passwd\n", encoding="utf-8")
+            path_errs = generate_release_checksums.verify_checksums(sums, root)
+            self.assertEqual(len(path_errs), 2, path_errs)
+            self.assertTrue(all("unsafe artifact path" in e for e in path_errs), path_errs)
+
+    def test_pack_media_default_tolerance_and_godot_check_strict_flags(self) -> None:
+        self.assertEqual(pack_media.DELTA_DEFAULT_JPG_TOLERANCE, 0)
+        godot_check = (REPO_ROOT / "tools/godot_check.sh").read_text(encoding="utf-8")
+        self.assertIn("unset WOLF_LIVE_RNG", godot_check)
+        self.assertIn("-warnaserror", godot_check)
+        self.assertIn("-c ExportRelease -warnaserror", godot_check)
+
+    def test_release_audit_asset_audit_strict_and_hotkeys_scan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "godot").mkdir(parents=True)
+            win_home = "C:" + "/Users/" + "alice/secret"
+            (root / "godot/HOTKEYS.md").write_text(f"Leak: {win_home}\n", encoding="utf-8")
+            leaks = release_audit.repo_scan(root)
+            self.assertTrue(any("godot/HOTKEYS.md" in e for e in leaks), leaks)
+
+            fake_tools = root / "tools"
+            fake_tools.mkdir(parents=True)
+            fake_script = fake_tools / "release_audit.py"
+            fake_script.write_text("", encoding="utf-8")
+            with mock.patch.object(release_audit, "__file__", str(fake_script)):
+                with mock.patch("sys.stdout", new=io.StringIO()):
+                    self.assertEqual(release_audit.main(["--asset-audit"]), 0)
+                    self.assertEqual(release_audit.main(["--asset-audit", "--strict"]), 1)
+
+    def test_package_scripts_validate_proxy_mirror_and_semver(self) -> None:
+        android_sh = (REPO_ROOT / "tools/package_android.sh").read_text(encoding="utf-8")
+        self.assertIn("SAFE_PROXY_HOST_RE", android_sh)
+        self.assertIn("SAFE_MIRROR_URL_RE", android_sh)
+        ios_sh = (REPO_ROOT / "tools/package_ios.sh").read_text(encoding="utf-8")
+        self.assertIn("^[0-9]+\\.[0-9]+\\.[0-9]+", ios_sh)
 
 
 if __name__ == "__main__":

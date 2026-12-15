@@ -16,6 +16,12 @@ import sys
 import tempfile
 from pathlib import Path
 
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import run_godot_test  # noqa: E402
+
 try:
     from PIL import Image, ImageDraw
 except ImportError:
@@ -292,7 +298,7 @@ def main(argv: list[str] | None = None) -> int:
         script_path.write_text(GD_SCRIPT, encoding="utf-8")
         save_dir = tmp_path / "save"
         save_dir.mkdir()
-        env = os.environ.copy()
+        env = run_godot_test.prepare_isolated_user_env(tmp_path / "godot_user", os.environ, scrub_live_rng=True)
         env["LWsmf_VISUAL_OUT"] = str(out_dir)
         env["LWsmf_REPO_ROOT"] = str(repo_root)
         env["LWsmf_SAVE_DIR"] = str(save_dir)

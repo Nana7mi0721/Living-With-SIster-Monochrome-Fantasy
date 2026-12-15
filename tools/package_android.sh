@@ -427,9 +427,11 @@ PY
     "$(to_win_path "$PLUGIN_BOOTSTRAP_DIR")" \
     "$(to_win_path "$PLUGIN_GRADLE_DIR")" \
     "$(to_win_path "$rel_aar")" <<'PY'
-import os, shlex, subprocess, sys
+import os, re, shlex, subprocess, sys
 from pathlib import Path
 from urllib.parse import urlparse
+
+SAFE_PROXY_HOST_RE = re.compile(r"^(?:[A-Za-z0-9.-]+|\[?[0-9a-fA-F:]+\]?)$")
 
 java_home = Path(sys.argv[1])
 sdk_dir = sys.argv[2]
@@ -448,8 +450,12 @@ for scheme, env_keys in (("http", ("HTTP_PROXY", "http_proxy")), ("https", ("HTT
     if raw_proxy:
         parsed = urlparse(raw_proxy if "://" in raw_proxy else f"{scheme}://{raw_proxy}")
         if parsed.hostname and parsed.port:
-            proxy_init_lines.append(f'System.setProperty("{scheme}.proxyHost", "{parsed.hostname}")')
-            proxy_init_lines.append(f'System.setProperty("{scheme}.proxyPort", "{parsed.port}")')
+            host = parsed.hostname
+            port = int(parsed.port)
+            if not SAFE_PROXY_HOST_RE.fullmatch(host) or not (1 <= port <= 65535):
+                raise SystemExit(f"ERROR: invalid {scheme} proxy host/port: {host!r}:{port}")
+            proxy_init_lines.append(f'System.setProperty("{scheme}.proxyHost", "{host}")')
+            proxy_init_lines.append(f'System.setProperty("{scheme}.proxyPort", "{port}")')
 if proxy_init_lines:
     init_script = bootstrap_dir / "proxy.init.gradle"
     init_script.write_text("\n".join(proxy_init_lines) + "\n", encoding="utf-8")
@@ -529,9 +535,12 @@ prepare_gradle_android_source_zip() {
   local out_zip="$3"
   local gradle_jdk="$4"
   "$PYTHON_BIN" - "$(to_win_path "$base_zip")" "$(to_win_path "$custom_tpl_apk")" "$(to_win_path "$out_zip")" "$(to_win_path "$gradle_jdk")" <<'PY'
-import io, os, sys, zipfile
+import io, os, re, sys, zipfile
 from pathlib import Path
 from urllib.parse import urlparse
+
+SAFE_PROXY_HOST_RE = re.compile(r"^(?:[A-Za-z0-9.-]+|\[?[0-9a-fA-F:]+\]?)$")
+SAFE_MIRROR_URL_RE = re.compile(r"^https?://[A-Za-z0-9._~:/?#@!()*+,;=%&-]+$")
 
 base_zip = Path(sys.argv[1])
 custom_apk = Path(sys.argv[2]) if sys.argv[2] else None
@@ -565,10 +574,17 @@ for scheme, env_keys in (("http", ("HTTP_PROXY", "http_proxy")), ("https", ("HTT
     if raw_proxy:
         parsed = urlparse(raw_proxy if "://" in raw_proxy else f"{scheme}://{raw_proxy}")
         if parsed.hostname and parsed.port:
-            extra_props.append(f"systemProp.{scheme}.proxyHost={parsed.hostname}")
-            extra_props.append(f"systemProp.{scheme}.proxyPort={parsed.port}")
+            host = parsed.hostname
+            port = int(parsed.port)
+            if not SAFE_PROXY_HOST_RE.fullmatch(host) or not (1 <= port <= 65535):
+                raise SystemExit(f"ERROR: invalid {scheme} proxy host/port: {host!r}:{port}")
+            extra_props.append(f"systemProp.{scheme}.proxyHost={host}")
+            extra_props.append(f"systemProp.{scheme}.proxyPort={port}")
 
 mirror_repos = [r.strip() for r in os.environ.get("LWSMF_GRADLE_MIRROR_REPOS", "").split("|") if r.strip()]
+for r in mirror_repos:
+    if not SAFE_MIRROR_URL_RE.fullmatch(r):
+        raise SystemExit(f"ERROR: invalid LWSMF_GRADLE_MIRROR_REPOS entry: {r!r}")
 mirror_groovy = "\n".join(f'        maven {{ url "{r}" }}' for r in mirror_repos)
 
 with zipfile.ZipFile(base_zip, "r") as zin, zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:

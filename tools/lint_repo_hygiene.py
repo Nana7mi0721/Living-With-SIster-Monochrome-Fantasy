@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Mechanically enforce repository hygiene, license, encoding, comment, and patch-sync rules.
 
-Replaces prose guardrails formerly maintained only in AGENTS.md / docs/godot/DEVIATIONS.md:
+Replaces prose guardrails formerly maintained only in AGENTS.md:
   1. No open-source license files or affirmative OSS license claims in public docs.
   2. No unauthorized commercial assets (.wolf, .sav, work/, game_data/) or stray temp files.
   3. UTF-8 without BOM and LF line endings on tracked text files (honoring .gitattributes CRLF types).
   4. Comment hygiene: no review/milestone IDs or past-tense refactor narratives in code comments.
-  5. Bidirectional PATCH-NN sync between godot/core_cs/GameSpecificPatches.cs and docs/godot/DEVIATIONS.md.
+  5. Sequential PATCH-NN registry validation in godot/core_cs/GameSpecificPatches.cs.
   6. No raw `godot --headless` invocations in scripts outside approved test/packaging wrappers.
 """
 from __future__ import annotations
@@ -210,7 +210,6 @@ def check_comment_hygiene(repo_root: Path, rel_files: list[str]) -> list[str]:
 def check_deviations_patch_sync(repo_root: Path) -> list[str]:
     errors: list[str] = []
     cs_path = repo_root / "godot/core_cs/GameSpecificPatches.cs"
-    md_path = repo_root / "docs/godot/DEVIATIONS.md"
     if not cs_path.is_file():
         return [f"missing authoritative patch registry: {cs_path.relative_to(repo_root).as_posix()}"]
 
@@ -223,24 +222,6 @@ def check_deviations_patch_sync(repo_root: Path) -> list[str]:
         if nums != expected:
             errors.append(f"PATCH-NN numbering in GameSpecificPatches.cs not sequential: {nums}")
 
-    if not md_path.is_file():
-        return errors
-
-    md_ids = sorted(set(PATCH_ID_RE.findall(md_path.read_text(encoding="utf-8"))))
-    # Filter out example placeholders in prose (like PATCH-05/06 in boundary notes)
-    md_table_ids: list[str] = []
-    for line in md_path.read_text(encoding="utf-8").splitlines():
-        if line.strip().startswith("|"):
-            m = re.match(r"^\|\s*`?PATCH-(\d{2,})`?\s*\|", line.strip())
-            if m:
-                md_table_ids.append(m.group(1))
-    md_ids = sorted(set(md_table_ids)) if md_table_ids else md_ids
-    cs_set = {f"PATCH-{n}" for n in cs_ids}
-    md_set = {f"PATCH-{n}" for n in md_ids}
-    for missing in sorted(cs_set - md_set):
-        errors.append(f"GameSpecificPatches.cs defines {missing} missing from docs/godot/DEVIATIONS.md")
-    for extra in sorted(md_set - cs_set):
-        errors.append(f"docs/godot/DEVIATIONS.md lists {extra} missing from GameSpecificPatches.cs")
     return errors
 
 

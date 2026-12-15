@@ -73,31 +73,32 @@ class TestRepoHygieneLint(unittest.TestCase):
     def test_deviations_patch_sync(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
+            errs_missing = lrh.check_deviations_patch_sync(root)
+            self.assertEqual(len(errs_missing), 1)
+            self.assertIn("missing authoritative patch registry", errs_missing[0])
+
             (root / "godot/core_cs").mkdir(parents=True)
             (root / "godot/core_cs/GameSpecificPatches.cs").write_text(
                 "/// PATCH-01\n/// PATCH-03\n", encoding="utf-8"
             )
-            # Without docs/godot/DEVIATIONS.md, non-sequential PATCH-NN must still fail.
-            errs_no_md = lrh.check_deviations_patch_sync(root)
-            self.assertEqual(len(errs_no_md), 1)
-            self.assertIn("not sequential", errs_no_md[0])
+            errs_gap = lrh.check_deviations_patch_sync(root)
+            self.assertEqual(len(errs_gap), 1)
+            self.assertIn("not sequential", errs_gap[0])
 
-            (root / "docs/godot").mkdir(parents=True)
             (root / "godot/core_cs/GameSpecificPatches.cs").write_text(
                 "/// PATCH-01\n/// PATCH-02\n", encoding="utf-8"
             )
-            (root / "docs/godot/DEVIATIONS.md").write_text(
-                "| `PATCH-01` | x |\n", encoding="utf-8"
-            )
-            errs = lrh.check_deviations_patch_sync(root)
-            self.assertEqual(len(errs), 1)
-            self.assertIn("PATCH-02", errs[0])
+            self.assertEqual(lrh.check_deviations_patch_sync(root), [])
 
-    def test_lint_decisions_checks_authoritative_docs(self) -> None:
+    def test_lint_decisions_checks_authoritative_docs_and_fails_closed(self) -> None:
         import lint_decisions as ld
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
+            errs_missing_dec = ld.lint_decisions(root / "missing_DECISIONS.md")
+            self.assertEqual(len(errs_missing_dec), 1)
+            self.assertIn("missing decisions file", errs_missing_dec[0])
+
             errs = ld.lint_authoritative_docs(root)
             self.assertEqual(len(errs), len(ld.AUTHORITATIVE_DOCS))
             for rel in ld.AUTHORITATIVE_DOCS:
