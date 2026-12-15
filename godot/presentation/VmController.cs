@@ -1430,7 +1430,7 @@ public partial class VmController : Node, IHost, IVmSession
         }
         catch (Exception ex)
         {
-            GD.PushError($"[VmController] PictureState callback failed: {ex.Message}");
+            GD.PushError($"[VmController] PictureState callback failed: {PathRedactor.Redact(ex.Message)}");
             return null;
         }
     }
@@ -1779,7 +1779,7 @@ public partial class VmController : Node, IHost, IVmSession
         }
         catch (Exception ex)
         {
-            GD.PushError($"[VmController] KeyCodeAuto callback failed: {ex.Message}");
+            GD.PushError($"[VmController] KeyCodeAuto callback failed: {PathRedactor.Redact(ex.Message)}");
             code = 0;
         }
         if (code == KeyCodes.CodeOk) _okConsumedThisFrame = true;

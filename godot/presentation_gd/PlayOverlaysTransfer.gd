@@ -74,7 +74,7 @@ func close_non_fault_modals() -> void:
 	stop_lan_upload_server()
 	if _ios_picker_mode in ["import", "export", "import_mod"]:
 		_ios_picker_mode = "abandoned"
-	elif _ios_picker_mode != "export":
+	elif _ios_picker_mode.is_empty():
 		_cleanup_ios_export_temp()
 	if _android_export_in_flight:
 		if not _android_export_temp_dir.is_empty():

@@ -60,16 +60,18 @@ public partial class ModVfsBridge : RefCounted
     public void WriteSafeBootMarker(string modsDir)
     {
         try { ModConfigStore.WriteSafeBootMarker(modsDir); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { LastError = ex.Message; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { RecordIoError(nameof(WriteSafeBootMarker), ex); }
     }
 
     public void ClearSafeBootMarker(string modsDir) => ModConfigStore.ClearSafeBootMarker(modsDir);
 
     public bool HasAnyEnabledMod(string modsDir)
     {
+        LastError = "";
         if (string.IsNullOrWhiteSpace(modsDir) || !Directory.Exists(modsDir))
             return false;
-        ModConfigFileDto cfg = ModConfigStore.SyncWithDirectory(modsDir);
+        if (!TrySyncConfig(modsDir, nameof(HasAnyEnabledMod), out ModConfigFileDto cfg))
+            return false;
         foreach (ModEntryDto entry in cfg.Mods)
         {
             if (entry.Enabled)
@@ -86,7 +88,11 @@ public partial class ModVfsBridge : RefCounted
             _vfs.Close();
             return false;
         }
-        ModConfigFileDto cfg = ModConfigStore.SyncWithDirectory(modsDir);
+        if (!TrySyncConfig(modsDir, nameof(MountFromModsDir), out ModConfigFileDto cfg))
+        {
+            _vfs.Close();
+            return false;
+        }
         _vfs.Mount(modsDir, cfg, skipAll);
         return _vfs.MountedModCount > 0;
     }
@@ -122,11 +128,13 @@ public partial class ModVfsBridge : RefCounted
 
     public Godot.Collections.Array GetModList(string modsDir)
     {
+        LastError = "";
         var list = new Godot.Collections.Array();
         if (string.IsNullOrWhiteSpace(modsDir) || !Directory.Exists(modsDir))
             return list;
 
-        ModConfigFileDto cfg = ModConfigStore.SyncWithDirectory(modsDir);
+        if (!TrySyncConfig(modsDir, nameof(GetModList), out ModConfigFileDto cfg))
+            return list;
         var summaryById = new System.Collections.Generic.Dictionary<string, ModMountSummary>(StringComparer.OrdinalIgnoreCase);
         foreach (ModMountSummary s in _vfs.Summaries)
             summaryById[s.Id] = s;
@@ -227,7 +235,7 @@ public partial class ModVfsBridge : RefCounted
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            LastError = ex.Message;
+            RecordIoError(nameof(SetModEnabled), ex);
             return false;
         }
     }
@@ -257,7 +265,7 @@ public partial class ModVfsBridge : RefCounted
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            LastError = ex.Message;
+            RecordIoError(nameof(SetModIgnoreScripts), ex);
             return false;
         }
     }
@@ -289,7 +297,7 @@ public partial class ModVfsBridge : RefCounted
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            LastError = ex.Message;
+            RecordIoError(nameof(MoveModOrder), ex);
             return false;
         }
     }
@@ -348,7 +356,7 @@ public partial class ModVfsBridge : RefCounted
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            LastError = ex.Message;
+            RecordIoError(nameof(DeleteMod), ex);
             return false;
         }
     }
@@ -469,8 +477,7 @@ public partial class ModVfsBridge : RefCounted
             {
                 try { if (File.Exists(writtenZipPath)) File.Delete(writtenZipPath); } catch { }
             }
-            LastError = $"导入 Mod 失败: {ex.Message}";
-            return BuildImportError(LastError);
+            return BuildImportError(RecordIoError(nameof(ImportModZip), ex, "导入 Mod 失败: "));
         }
     }
 
@@ -593,8 +600,7 @@ public partial class ModVfsBridge : RefCounted
             {
                 try { if (File.Exists(writtenPatchPath)) File.Delete(writtenPatchPath); } catch { }
             }
-            LastError = $"提取补丁层失败: {ex.Message}";
-            return BuildImportError(LastError);
+            return BuildImportError(RecordIoError(nameof(ExtractNestedPatchZip), ex, "提取补丁层失败: "));
         }
     }
 
@@ -712,6 +718,30 @@ public partial class ModVfsBridge : RefCounted
             ["file_name"] = match.FileName,
             ["bytes"] = match.Bytes,
         };
+    }
+
+    private bool TrySyncConfig(string modsDir, string callerName, out ModConfigFileDto cfg)
+    {
+        try
+        {
+            cfg = ModConfigStore.SyncWithDirectory(modsDir);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            RecordIoError(callerName, ex);
+            cfg = new ModConfigFileDto { SchemaVersion = ModConfigStore.CurrentSchemaVersion };
+            return false;
+        }
+    }
+
+    private string RecordIoError(string callerName, Exception ex, string prefix = "")
+    {
+        string safeErr = PathRedactor.Redact(ex.Message);
+        string msg = string.IsNullOrEmpty(prefix) ? safeErr : $"{prefix}{safeErr}";
+        LastError = msg;
+        GD.PushError($"[ModVfsBridge] {callerName} failed: {msg}");
+        return msg;
     }
 
     private static Godot.Collections.Dictionary BuildImportError(string error) => new()

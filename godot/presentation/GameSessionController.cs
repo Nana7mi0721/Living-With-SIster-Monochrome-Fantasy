@@ -439,11 +439,12 @@ public partial class GameSessionController : Node
         {
             if (!SaveCodeCodec.TryDecode(rawText, out SaveState? state, out string error) || state == null)
             {
-                LastError = error;
+                string safeError = PathRedactor.Redact(error);
+                LastError = safeError;
                 return new Godot.Collections.Dictionary
                 {
                     ["ok"] = false,
-                    ["error"] = error,
+                    ["error"] = safeError,
                 };
             }
             if (state.MapId <= 0 && string.IsNullOrWhiteSpace(state.MapFile))
@@ -751,7 +752,7 @@ public partial class GameSessionController : Node
             }
             catch (Exception ex)
             {
-                GD.PushError($"[GameSessionController] host call '{method}' failed: {ex.Message}");
+                GD.PushError($"[GameSessionController] host call '{method}' failed: {PathRedactor.Redact(ex.Message)}");
             }
         }
 
@@ -766,7 +767,7 @@ public partial class GameSessionController : Node
             }
             catch (Exception ex)
             {
-                GD.PushError($"[GameSessionController] host call '{method}' failed: {ex.Message}");
+                GD.PushError($"[GameSessionController] host call '{method}' failed: {PathRedactor.Redact(ex.Message)}");
                 return false;
             }
         }

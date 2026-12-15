@@ -347,6 +347,7 @@ public partial class PresentationTest : Node
         TestLanPeerClientZoneIdIpv6RestoresInFlight();
         TestImportQueueLockedBatchAndCorruptRename();
         TestPathRedactorAndMediaPakDimensionCap(bridge);
+        TestModVfsBridgeLockedConfigFallbacks();
     }
 
     private void TestLanPeerClientCancelHungStream()
@@ -847,6 +848,53 @@ public partial class PresentationTest : Node
         finally
         {
             try { Directory.Delete(pakDir, true); } catch (IOException) { }
+        }
+    }
+
+    private void TestModVfsBridgeLockedConfigFallbacks()
+    {
+        string modDir = Path.Combine(Path.GetTempPath(), "lwsmf-mod-lock-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(modDir);
+        try
+        {
+            string modFolder = Path.Combine(modDir, "GoodMod");
+            Directory.CreateDirectory(Path.Combine(modFolder, "Picture"));
+            File.WriteAllBytes(Path.Combine(modFolder, "Picture", "probe.png"), new byte[] { 1, 2, 3, 4 });
+
+            var modBridge = new ModVfsBridge();
+            ModConfigFileDto initialCfg = ModConfigStore.SyncWithDirectory(modDir);
+            ModConfigStore.Save(modDir, initialCfg);
+
+            string configPath = ModConfigStore.GetConfigPath(modDir);
+            using (var lockStream = new FileStream(configPath, FileMode.Open, System.IO.FileAccess.ReadWrite, FileShare.None))
+            {
+                Check(!modBridge.HasAnyEnabledMod(modDir) && !string.IsNullOrEmpty(modBridge.LastError),
+                    "HasAnyEnabledMod must return false and record LastError when mods_config.json is locked");
+                Check(!modBridge.LastError.Contains(modDir, StringComparison.OrdinalIgnoreCase)
+                    || PathRedactor.Redact(modDir) == modDir,
+                    "HasAnyEnabledMod LastError must be redacted");
+
+                Check(!modBridge.MountFromModsDir(modDir, false)
+                    && modBridge.MountedModCount == 0
+                    && !string.IsNullOrEmpty(modBridge.LastError),
+                    "MountFromModsDir must return false with 0 mounted mods and record LastError when mods_config.json is locked");
+
+                Godot.Collections.Array lockedList = modBridge.GetModList(modDir);
+                Check(lockedList.Count == 0 && !string.IsNullOrEmpty(modBridge.LastError),
+                    "GetModList must return empty array and record LastError when mods_config.json is locked");
+            }
+
+            Check(modBridge.HasAnyEnabledMod(modDir) && string.IsNullOrEmpty(modBridge.LastError),
+                "HasAnyEnabledMod must recover and clear LastError after lock is released");
+            Check(modBridge.GetModList(modDir).Count == 1 && string.IsNullOrEmpty(modBridge.LastError),
+                "GetModList must return synced mod entry after lock is released");
+            Check(modBridge.MountFromModsDir(modDir, false) && modBridge.HasFile("Picture/probe.png"),
+                "MountFromModsDir must mount GoodMod after lock is released");
+            modBridge.Close();
+        }
+        finally
+        {
+            try { Directory.Delete(modDir, true); } catch (IOException) { }
         }
     }
 
