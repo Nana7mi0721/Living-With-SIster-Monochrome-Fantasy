@@ -506,7 +506,10 @@ public sealed class LanPullGenerationGate<TResult> where TResult : class
         lock (_gate)
         {
             if (ReferenceEquals(_cts, cts))
+            {
                 _cts = null;
+                _inFlight = false;
+            }
         }
         cts.Dispose();
     }

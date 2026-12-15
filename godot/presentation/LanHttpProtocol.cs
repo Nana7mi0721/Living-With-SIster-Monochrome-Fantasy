@@ -386,6 +386,47 @@ public partial class LanSaveUploadServer : RefCounted
             "Connection: close\r\n\r\n";
     }
 
+    private static async Task WriteWithTimeoutAsync(NetworkStream stream, ReadOnlyMemory<byte> data, CancellationToken ct)
+    {
+        using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        writeCts.CancelAfter(SocketIoTimeoutMs);
+        try
+        {
+            await stream.WriteAsync(data, writeCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new IOException("socket write timed out");
+        }
+    }
+
+    private static async Task FlushWithTimeoutAsync(NetworkStream stream, CancellationToken ct)
+    {
+        using var flushCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        flushCts.CancelAfter(SocketIoTimeoutMs);
+        try
+        {
+            await stream.FlushAsync(flushCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new IOException("socket flush timed out");
+        }
+    }
+
+    private static async Task WriteNoContentResponseAsync(NetworkStream stream, CancellationToken ct)
+    {
+        const string header =
+            "HTTP/1.1 204 No Content\r\n" +
+            "Cache-Control: no-store\r\n" +
+            "X-Content-Type-Options: nosniff\r\n" +
+            "Referrer-Policy: no-referrer\r\n" +
+            "Connection: close\r\n\r\n";
+        byte[] headerBytes = Encoding.ASCII.GetBytes(header);
+        await WriteWithTimeoutAsync(stream, headerBytes, ct).ConfigureAwait(false);
+        await FlushWithTimeoutAsync(stream, ct).ConfigureAwait(false);
+    }
+
     private static async Task WriteFileDownloadResponseAsync(
         NetworkStream stream,
         string fileName,
@@ -395,7 +436,7 @@ public partial class LanSaveUploadServer : RefCounted
     {
         string header = BuildBinaryDownloadHeaders(fileName, contentLength);
         byte[] headerBytes = Encoding.ASCII.GetBytes(header);
-        await stream.WriteAsync(headerBytes, ct).ConfigureAwait(false);
+        await WriteWithTimeoutAsync(stream, headerBytes, ct).ConfigureAwait(false);
         byte[] buffer = new byte[65536];
         long remaining = contentLength;
         await using var fs = new FileStream(filePath, FileMode.Open, System.IO.FileAccess.Read, FileShare.Read, 65536, useAsync: true);
@@ -407,10 +448,10 @@ public partial class LanSaveUploadServer : RefCounted
             {
                 break;
             }
-            await stream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+            await WriteWithTimeoutAsync(stream, buffer.AsMemory(0, read), ct).ConfigureAwait(false);
             remaining -= read;
         }
-        await stream.FlushAsync(ct).ConfigureAwait(false);
+        await FlushWithTimeoutAsync(stream, ct).ConfigureAwait(false);
     }
 
     private static async Task WriteRawResponseAsync(
@@ -432,12 +473,12 @@ public partial class LanSaveUploadServer : RefCounted
             extraHeaders +
             "Connection: close\r\n\r\n";
         byte[] headerBytes = Encoding.ASCII.GetBytes(header);
-        await stream.WriteAsync(headerBytes, ct).ConfigureAwait(false);
+        await WriteWithTimeoutAsync(stream, headerBytes, ct).ConfigureAwait(false);
         if (body.Length > 0)
         {
-            await stream.WriteAsync(body, ct).ConfigureAwait(false);
+            await WriteWithTimeoutAsync(stream, body, ct).ConfigureAwait(false);
         }
-        await stream.FlushAsync(ct).ConfigureAwait(false);
+        await FlushWithTimeoutAsync(stream, ct).ConfigureAwait(false);
     }
 
     private sealed class UploadRejectException(int statusCode, string reasonPhrase, string message) : Exception(message)
@@ -453,14 +494,28 @@ public partial class LanSaveUploadServer : RefCounted
         private int _initialPos;
         private readonly int _initialEnd;
         private long _remaining;
+        private readonly DateTime _deadlineUtc;
 
-        public BoundedHttpBodyStream(NetworkStream inner, ArraySegment<byte> initial, long contentLength)
+        public BoundedHttpBodyStream(
+            NetworkStream inner,
+            ArraySegment<byte> initial,
+            long contentLength,
+            TimeSpan totalReadTimeout = default)
         {
             _inner = inner;
             _initialBuffer = initial.Array ?? Array.Empty<byte>();
             _initialPos = initial.Offset;
             _initialEnd = initial.Offset + initial.Count;
             _remaining = contentLength;
+            _deadlineUtc = DateTime.UtcNow + (totalReadTimeout > TimeSpan.Zero ? totalReadTimeout : TimeSpan.FromSeconds(180));
+        }
+
+        private void CheckDeadline()
+        {
+            if (DateTime.UtcNow > _deadlineUtc)
+            {
+                throw new IOException("upload total timeout exceeded");
+            }
         }
 
         public override bool CanRead => true;
@@ -475,6 +530,7 @@ public partial class LanSaveUploadServer : RefCounted
             {
                 return 0;
             }
+            CheckDeadline();
 
             int toRead = (int)Math.Min(count, _remaining);
             if (_initialPos < _initialEnd)
@@ -492,6 +548,7 @@ public partial class LanSaveUploadServer : RefCounted
             {
                 throw new IOException("unexpected EOF before Content-Length reached");
             }
+            CheckDeadline();
             _remaining -= read;
             return read;
         }

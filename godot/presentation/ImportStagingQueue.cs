@@ -140,6 +140,10 @@ public partial class ImportStagingQueue : RefCounted
             LastError = err;
             return result;
         }
+        if (!string.IsNullOrEmpty(err))
+        {
+            LastError = err;
+        }
         foreach (ImportBatchPayload batch in index.Batches)
         {
             result.Add(BatchToGodotDictionary(batch));
@@ -154,6 +158,10 @@ public partial class ImportStagingQueue : RefCounted
         {
             LastError = err;
             return "";
+        }
+        if (!string.IsNullOrEmpty(err))
+        {
+            LastError = err;
         }
         return JsonSerializer.Serialize(index, PresentationJsonContext.SaveIndented.PendingImportsIndex);
     }
@@ -186,15 +194,24 @@ public partial class ImportStagingQueue : RefCounted
         var validated = new List<ImportBatchPayload>(parsedBatches.Count);
         foreach (ImportBatchPayload candidate in parsedBatches)
         {
-            if (!ValidateExternalBatch(candidate, stagingRoot, out ImportBatchPayload? cleanBatch, out string err))
+            bool valid;
+            string err;
+            try
             {
-                LastError = err;
+                valid = ValidateExternalBatch(candidate, stagingRoot, out ImportBatchPayload? cleanBatch, out err, out _);
+                if (valid && cleanBatch != null)
+                {
+                    validated.Add(cleanBatch);
+                    continue;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                LastError = PathRedactor.Redact($"读取待导入批次文件失败（稍后重试）: {ex.Message}");
                 return false;
             }
-            if (cleanBatch != null)
-            {
-                validated.Add(cleanBatch);
-            }
+            LastError = PathRedactor.Redact(err);
+            return false;
         }
 
         lock (QueueLock)
@@ -206,7 +223,7 @@ public partial class ImportStagingQueue : RefCounted
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                LastError = $"读取暂存队列索引失败（暂未覆写原索引）: {ex.Message}";
+                LastError = PathRedactor.Redact($"读取暂存队列索引失败（暂未覆写原索引）: {ex.Message}");
                 return false;
             }
             foreach (ImportBatchPayload cleanBatch in validated)
@@ -463,6 +480,16 @@ public partial class ImportStagingQueue : RefCounted
 
     public bool EnqueueBatch(ImportBatchPayload batch)
     {
+        return EnqueueBatchCore(batch, GetStagingRoot());
+    }
+
+    internal bool EnqueueBatchAtRoot(ImportBatchPayload batch, string stagingRoot)
+    {
+        return EnqueueBatchCore(batch, stagingRoot);
+    }
+
+    private bool EnqueueBatchCore(ImportBatchPayload batch, string stagingRoot)
+    {
         LastError = "";
         if (batch == null)
         {
@@ -487,7 +514,6 @@ public partial class ImportStagingQueue : RefCounted
             batch.TimestampUtcMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         }
 
-        string stagingRoot = GetStagingRoot();
         lock (QueueLock)
         {
             PendingImportsIndex index;
@@ -497,7 +523,7 @@ public partial class ImportStagingQueue : RefCounted
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                LastError = $"读取暂存队列索引失败: {ex.Message}";
+                LastError = PathRedactor.Redact($"读取暂存队列索引失败: {ex.Message}");
                 return false;
             }
             UpsertBatch(index, batch);
@@ -584,12 +610,14 @@ public partial class ImportStagingQueue : RefCounted
         long nextDiskCheckAt = DiskRecheckIntervalBytes;
         long maxAllowedBytes = MaxRegularFileBytes;
         bool limitEvaluated = false;
+        bool createdByThisCall = false;
 
         try
         {
             using var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             using (var fs = new FileStream(targetPath, FileMode.CreateNew, System.IO.FileAccess.Write, FileShare.None))
             {
+                createdByThisCall = true;
                 while (true)
                 {
                     int read = sourceStream.Read(buffer, 0, buffer.Length);
@@ -666,9 +694,9 @@ public partial class ImportStagingQueue : RefCounted
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
         {
-            TryDeleteFile(targetPath);
+            if (createdByThisCall) TryDeleteFile(targetPath);
             if (createdBatchDir) CleanupEmptyDir(batchDir);
-            error = ex.Message;
+            error = PathRedactor.Redact(ex.Message);
             return false;
         }
     }
@@ -732,6 +760,7 @@ public partial class ImportStagingQueue : RefCounted
         long nextDiskCheckAt = DiskRecheckIntervalBytes;
         long maxAllowedBytes = MaxRegularFileBytes;
         bool limitEvaluated = false;
+        bool createdByThisCall = false;
 
         try
         {
@@ -744,6 +773,7 @@ public partial class ImportStagingQueue : RefCounted
                 StreamCopyBufferBytes,
                 useAsync: true))
             {
+                createdByThisCall = true;
                 while (true)
                 {
                     ct.ThrowIfCancellationRequested();
@@ -832,15 +862,15 @@ public partial class ImportStagingQueue : RefCounted
         }
         catch (OperationCanceledException)
         {
-            TryDeleteFile(targetPath);
+            if (createdByThisCall) TryDeleteFile(targetPath);
             if (createdBatchDir) CleanupEmptyDir(batchDir);
             throw;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or ObjectDisposedException)
         {
-            TryDeleteFile(targetPath);
+            if (createdByThisCall) TryDeleteFile(targetPath);
             if (createdBatchDir) CleanupEmptyDir(batchDir);
-            return (false, null, ex.Message);
+            return (false, null, PathRedactor.Redact(ex.Message));
         }
     }
 
@@ -1180,7 +1210,7 @@ public partial class ImportStagingQueue : RefCounted
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                error = $"读取暂存队列索引失败: {ex.Message}";
+                error = PathRedactor.Redact($"读取暂存队列索引失败: {ex.Message}");
                 return false;
             }
             if (raw.Batches.Count == 0)
@@ -1189,13 +1219,41 @@ public partial class ImportStagingQueue : RefCounted
                 return true;
             }
 
-            var cleaned = new PendingImportsIndex { SchemaVersion = CurrentSchemaVersion };
+            var ready = new PendingImportsIndex { SchemaVersion = CurrentSchemaVersion };
+            var persisted = new PendingImportsIndex { SchemaVersion = CurrentSchemaVersion };
             bool changed = false;
+            string transientDiagnostic = "";
             foreach (ImportBatchPayload batch in raw.Batches)
             {
-                if (ValidateExternalBatch(batch, stagingRoot, out ImportBatchPayload? validBatch, out _) && validBatch != null)
+                bool ok;
+                ImportBatchPayload? validBatch = null;
+                string batchErr = "";
+                bool transientIoError = false;
+                try
                 {
-                    cleaned.Batches.Add(validBatch);
+                    ok = ValidateExternalBatch(batch, stagingRoot, out validBatch, out batchErr, out transientIoError);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    ok = false;
+                    transientIoError = true;
+                    batchErr = PathRedactor.Redact($"读取暂存批次失败（待下次轮询重试）: {ex.Message}");
+                }
+
+                if (ok && validBatch != null)
+                {
+                    ready.Batches.Add(validBatch);
+                    persisted.Batches.Add(validBatch);
+                }
+                else if (transientIoError)
+                {
+                    persisted.Batches.Add(batch);
+                    string safeDiag = PathRedactor.Redact(batchErr);
+                    if (string.IsNullOrEmpty(transientDiagnostic))
+                    {
+                        transientDiagnostic = safeDiag;
+                    }
+                    GD.PushWarning($"[ImportStagingQueue] {safeDiag}");
                 }
                 else
                 {
@@ -1205,9 +1263,10 @@ public partial class ImportStagingQueue : RefCounted
 
             if (changed)
             {
-                TryWriteIndexUnsafe(stagingRoot, cleaned, out _);
+                TryWriteIndexUnsafe(stagingRoot, persisted, out _);
             }
-            validIndex = cleaned;
+            validIndex = ready;
+            error = transientDiagnostic;
             return true;
         }
     }
@@ -1216,10 +1275,12 @@ public partial class ImportStagingQueue : RefCounted
         ImportBatchPayload candidate,
         string stagingRoot,
         out ImportBatchPayload? validated,
-        out string error)
+        out string error,
+        out bool transientIoError)
     {
         validated = null;
         error = "";
+        transientIoError = false;
         if (candidate == null)
         {
             error = "批次对象为空";
@@ -1262,7 +1323,13 @@ public partial class ImportStagingQueue : RefCounted
             }
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
             {
-                error = $"非法路径: {ex.Message}";
+                error = PathRedactor.Redact($"非法路径: {ex.Message}");
+                return false;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                transientIoError = true;
+                error = PathRedactor.Redact($"暂存文件 {safeName} 路径解析暂时失败（待下次轮询重试）: {ex.Message}");
                 return false;
             }
 
@@ -1286,41 +1353,54 @@ public partial class ImportStagingQueue : RefCounted
                 return false;
             }
 
-            if (!File.Exists(canonicalFilePath))
+            long fileLength;
+            string magic;
+            string sha;
+            try
             {
-                error = $"Staging 文件不存在: {safeName}";
-                return false;
-            }
+                if (!File.Exists(canonicalFilePath))
+                {
+                    error = $"Staging 文件不存在: {safeName}";
+                    return false;
+                }
 
-            var info = new FileInfo(canonicalFilePath);
-            if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
-            {
-                error = "拒绝链接文件进入 Staging 队列";
-                return false;
-            }
-            if (info.Length <= 0)
-            {
-                error = $"Staging 文件为空: {safeName}";
-                return false;
-            }
+                var info = new FileInfo(canonicalFilePath);
+                if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    error = "拒绝链接文件进入 Staging 队列";
+                    return false;
+                }
+                fileLength = info.Length;
+                if (fileLength <= 0)
+                {
+                    error = $"Staging 文件为空: {safeName}";
+                    return false;
+                }
 
-            byte[] head = ReadHeadBytes(canonicalFilePath, MagicHeadBufferBytes);
-            long limit = IsZipMagic(head) ? MaxZipFileBytes : MaxRegularFileBytes;
-            if (info.Length > limit)
-            {
-                error = $"Staging 文件 {safeName} 超出大小上限";
-                return false;
-            }
+                byte[] head = ReadHeadBytes(canonicalFilePath, MagicHeadBufferBytes);
+                long limit = IsZipMagic(head) ? MaxZipFileBytes : MaxRegularFileBytes;
+                if (fileLength > limit)
+                {
+                    error = $"Staging 文件 {safeName} 超出大小上限";
+                    return false;
+                }
 
-            string magic = DetectMagic(head, safeName);
-            string actualSha = ComputeFileSha256(canonicalFilePath);
-            if (!string.IsNullOrWhiteSpace(file.Sha256)
-                && !string.Equals(file.Sha256.Trim(), actualSha, StringComparison.OrdinalIgnoreCase))
+                magic = DetectMagic(head, safeName);
+                string actualSha = ComputeFileSha256(canonicalFilePath);
+                if (!string.IsNullOrWhiteSpace(file.Sha256)
+                    && !string.Equals(file.Sha256.Trim(), actualSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    error = $"Staging 文件 {safeName} 哈希校验不匹配";
+                    return false;
+                }
+                sha = actualSha;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                error = $"Staging 文件 {safeName} 哈希校验不匹配";
+                transientIoError = true;
+                error = PathRedactor.Redact($"暂存文件 {safeName} 暂时不可读（待下次轮询重试）: {ex.Message}");
                 return false;
             }
-            string sha = actualSha;
 
             cleanFiles.Add(new ImportBatchFilePayload
             {
@@ -1328,7 +1408,7 @@ public partial class ImportStagingQueue : RefCounted
                 DisplayName = safeName,
                 DeclaredMime = string.IsNullOrWhiteSpace(file.DeclaredMime) ? "application/octet-stream" : file.DeclaredMime.Trim(),
                 DetectedMagic = magic,
-                SizeBytes = info.Length,
+                SizeBytes = fileLength,
                 Sha256 = sha,
             });
         }
@@ -1617,7 +1697,7 @@ public partial class ImportStagingQueue : RefCounted
         {
             long ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             string backupPath = $"{indexPath}.corrupt.{ts}";
-            File.Copy(indexPath, backupPath, overwrite: true);
+            File.Move(indexPath, backupPath, overwrite: true);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

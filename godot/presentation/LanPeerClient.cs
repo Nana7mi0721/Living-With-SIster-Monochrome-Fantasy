@@ -26,7 +26,25 @@ public partial class LanPeerClient : RefCounted
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(25);
     private static readonly TimeSpan IdleReadTimeout = TimeSpan.FromSeconds(15);
 
-    private readonly LanPullGenerationGate<Godot.Collections.Dictionary> _pullGate = new();
+    private sealed class PullOutcome
+    {
+        public bool Ok;
+        public string BatchJson = "";
+        public string PeerName = "";
+        public int SaveCount;
+        public string Error = "";
+
+        public Godot.Collections.Dictionary ToGodotDictionary() => new()
+        {
+            ["ok"] = Ok,
+            ["batch_json"] = BatchJson,
+            ["peer_name"] = PeerName,
+            ["save_count"] = SaveCount,
+            ["error"] = Error,
+        };
+    }
+
+    private readonly LanPullGenerationGate<PullOutcome> _pullGate = new();
 
     public bool IsPulling() => _pullGate.IsInFlight;
 
@@ -59,10 +77,14 @@ public partial class LanPeerClient : RefCounted
             ? $"[{parsedIp}]"
             : parsedIp.ToString();
 
+        string effectiveStagingRoot = string.IsNullOrWhiteSpace(stagingRoot)
+            ? new ImportStagingQueue().GetStagingRoot()
+            : stagingRoot;
+
         if (!_pullGate.TryBeginPull(out long generation, out CancellationTokenSource? cts) || cts == null)
             return false;
 
-        _ = Task.Run(() => ExecutePullAsync(generation, host, port, trimmedToken, stagingRoot ?? "", cts), CancellationToken.None);
+        _ = Task.Run(() => ExecutePullAsync(generation, host, port, trimmedToken, effectiveStagingRoot, cts), CancellationToken.None);
         return true;
     }
 
@@ -73,8 +95,8 @@ public partial class LanPeerClient : RefCounted
 
     public Godot.Collections.Dictionary PollPullResult()
     {
-        return _pullGate.TryTakeCompletedResult(out Godot.Collections.Dictionary? res) && res != null
-            ? res
+        return _pullGate.TryTakeCompletedResult(out PullOutcome? res) && res != null
+            ? res.ToGodotDictionary()
             : new Godot.Collections.Dictionary();
     }
 
@@ -87,18 +109,18 @@ public partial class LanPeerClient : RefCounted
         base.Dispose(disposing);
     }
 
-    private void SetCompletedResult(long generation, Godot.Collections.Dictionary result)
+    private void SetCompletedResult(long generation, PullOutcome result)
     {
         _pullGate.TrySetCompletedResult(generation, result);
     }
 
-    private static Godot.Collections.Dictionary BuildFailure(string error) => new()
+    private static PullOutcome BuildFailure(string error) => new()
     {
-        ["ok"] = false,
-        ["batch_json"] = "",
-        ["peer_name"] = "",
-        ["save_count"] = 0,
-        ["error"] = error,
+        Ok = false,
+        BatchJson = "",
+        PeerName = "",
+        SaveCount = 0,
+        Error = PathRedactor.Redact(error),
     };
 
     private async Task ExecutePullAsync(long generation, string host, int port, string token, string stagingRootOverride, CancellationTokenSource cts)
@@ -177,8 +199,7 @@ public partial class LanPeerClient : RefCounted
             }
 
             var stagingQueue = new ImportStagingQueue();
-            if (!string.IsNullOrWhiteSpace(stagingRootOverride))
-                stagingQueue.SetStagingRoot(stagingRootOverride);
+            stagingQueue.SetStagingRoot(stagingRootOverride);
             string stagingRoot = stagingQueue.GetStagingRoot();
             string batchId = Guid.NewGuid().ToString("N");
             string batchDir = Path.GetFullPath(Path.Combine(stagingRoot, batchId));
@@ -226,13 +247,13 @@ public partial class LanPeerClient : RefCounted
             }
 
             string batchJson = JsonSerializer.Serialize(batch, PresentationJsonContext.SaveIndented.ImportBatchPayload);
-            SetCompletedResult(generation, new Godot.Collections.Dictionary
+            SetCompletedResult(generation, new PullOutcome
             {
-                ["ok"] = true,
-                ["batch_json"] = batchJson,
-                ["peer_name"] = peerName,
-                ["save_count"] = saveCount,
-                ["error"] = "",
+                Ok = true,
+                BatchJson = batchJson,
+                PeerName = peerName,
+                SaveCount = saveCount,
+                Error = "",
             });
         }
         catch (OperationCanceledException)
@@ -241,14 +262,18 @@ public partial class LanPeerClient : RefCounted
         }
         catch (HttpRequestException ex)
         {
-            SetCompletedResult(generation, BuildFailure($"无法连接到对方设备，请确认双方在同一 Wi-Fi 且未关闭传档页（{ex.Message}）"));
+            SetCompletedResult(generation, BuildFailure($"无法连接到对方设备，请确认双方在同一 Wi-Fi 且未关闭传档页（{PathRedactor.Redact(ex.Message)}）"));
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or ObjectDisposedException)
         {
             if (ct.IsCancellationRequested)
                 SetCompletedResult(generation, BuildFailure("已取消连接对方设备"));
             else
-                SetCompletedResult(generation, BuildFailure($"拉取对方存档时连接中断: {ex.Message}"));
+                SetCompletedResult(generation, BuildFailure($"拉取对方存档时连接中断: {PathRedactor.Redact(ex.Message)}"));
+        }
+        catch (Exception ex)
+        {
+            SetCompletedResult(generation, BuildFailure($"拉取对方存档失败: {PathRedactor.Redact(ex.Message)}"));
         }
         finally
         {

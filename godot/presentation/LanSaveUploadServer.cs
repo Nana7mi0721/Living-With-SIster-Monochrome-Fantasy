@@ -67,6 +67,7 @@ public partial class LanSaveUploadServer : RefCounted
     private long _maxHttpRequestBytes = DefaultMaxHttpRequestBytes;
     private bool _timedOut;
     private string _saveDirectory = "";
+    private string _resolvedStagingRoot = "";
     private string _deviceName = "";
     private string _platform = "";
     private string _appVersion = "";
@@ -76,6 +77,11 @@ public partial class LanSaveUploadServer : RefCounted
     public void SetStagingRoot(string rootPath)
     {
         _stagingQueue.SetStagingRoot(rootPath);
+        string resolved = _stagingQueue.GetStagingRoot();
+        lock (_lifecycleLock)
+        {
+            _resolvedStagingRoot = resolved;
+        }
     }
 
     public void SetSaveDirectory(string saveDir)
@@ -176,9 +182,10 @@ public partial class LanSaveUploadServer : RefCounted
                 _cts = cts;
                 _port = boundPort;
                 _token = token;
+                _resolvedStagingRoot = _stagingQueue.GetStagingRoot();
                 TouchActivity();
 
-                _acceptTask = Task.Run(() => AcceptLoopAsync(listener, cts.Token));
+                _acceptTask = Task.Run(() => AcceptLoopAsync(listener, cts));
                 _watchdogTask = Task.Run(() => WatchdogLoopAsync(cts.Token));
 
                 List<(string Ip, string Source)> candidates = GetEffectiveLanCandidatesUnsafe();
@@ -210,19 +217,19 @@ public partial class LanSaveUploadServer : RefCounted
             {
                 StoppedServerResources res = DetachServerUnsafe();
                 try { listener?.Stop(); } catch { }
-                DrainAndDisposeServer(res, waitClients: false);
+                ScheduleDrainAndDispose(res);
                 string code = IsAccessDeniedSocketError(ex) ? "EACCES" : "SOCKET_ERROR";
                 LastError = code == "EACCES"
                     ? "缺少网络监听权限（EACCES），请确认已授予 INTERNET 网络权限"
-                    : $"无法启动局域网上传服务: {ex.Message}";
+                    : $"无法启动局域网上传服务: {PathRedactor.Redact(ex.Message)}";
                 return BuildStartFailureResult(LastError, code);
             }
             catch (Exception ex)
             {
                 StoppedServerResources res = DetachServerUnsafe();
                 try { listener?.Stop(); } catch { }
-                DrainAndDisposeServer(res, waitClients: false);
-                LastError = $"无法启动局域网上传服务: {ex.Message}";
+                ScheduleDrainAndDispose(res);
+                LastError = $"无法启动局域网上传服务: {PathRedactor.Redact(ex.Message)}";
                 return BuildStartFailureResult(LastError, "START_FAILED");
             }
         }
@@ -361,7 +368,7 @@ public partial class LanSaveUploadServer : RefCounted
         {
             res = DetachServerUnsafe();
         }
-        DrainAndDisposeServer(res, waitClients: true);
+        ScheduleDrainAndDispose(res);
     }
 
     public string PollLatestBatchJson()
@@ -452,23 +459,36 @@ public partial class LanSaveUploadServer : RefCounted
         return res;
     }
 
-    private static void DrainAndDisposeServer(StoppedServerResources res, bool waitClients)
+    private static void ScheduleDrainAndDispose(StoppedServerResources res)
     {
         var toWait = new List<Task>(res.ClientTasks.Length + 2);
         if (res.AcceptTask != null) toWait.Add(res.AcceptTask);
         if (res.WatchdogTask != null) toWait.Add(res.WatchdogTask);
-        if (waitClients)
+        foreach (Task t in res.ClientTasks)
         {
-            foreach (Task t in res.ClientTasks)
+            if (t != null) toWait.Add(t);
+        }
+
+        if (toWait.Count == 0)
+        {
+            try { res.Cts?.Dispose(); } catch { }
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
             {
-                if (t != null) toWait.Add(t);
+                await Task.WhenAll(toWait).ConfigureAwait(false);
             }
-        }
-        if (toWait.Count > 0)
-        {
-            try { Task.WaitAll(toWait.ToArray(), 1500); } catch { }
-        }
-        res.Cts?.Dispose();
+            catch
+            {
+            }
+            finally
+            {
+                try { res.Cts?.Dispose(); } catch { }
+            }
+        }, CancellationToken.None);
     }
 
     private void TouchActivity()
@@ -505,7 +525,7 @@ public partial class LanSaveUploadServer : RefCounted
         {
             // Called from WatchdogLoopAsync or caller thread; avoid self-waiting on WatchdogTask.
             stopped.WatchdogTask = null;
-            DrainAndDisposeServer(stopped, waitClients: true);
+            ScheduleDrainAndDispose(stopped);
         }
     }
 
@@ -524,8 +544,9 @@ public partial class LanSaveUploadServer : RefCounted
         }
     }
 
-    private async Task AcceptLoopAsync(TcpListener listener, CancellationToken ct)
+    private async Task AcceptLoopAsync(TcpListener listener, CancellationTokenSource serverCts)
     {
+        CancellationToken ct = serverCts.Token;
         while (!ct.IsCancellationRequested)
         {
             TcpClient client;
@@ -569,11 +590,25 @@ public partial class LanSaveUploadServer : RefCounted
             }
 
             int clientId = Interlocked.Increment(ref _clientIdSeq);
-            _activeClients[clientId] = client;
             var registered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            Task clientTask = Task.Run(() => HandleClientSafeAsync(clientId, client, ct, registered.Task), CancellationToken.None);
-            _clientTasks[clientId] = clientTask;
+            bool acceptedIntoActive = false;
+            lock (_lifecycleLock)
+            {
+                if (!ct.IsCancellationRequested && ReferenceEquals(_cts, serverCts))
+                {
+                    _activeClients[clientId] = client;
+                    Task clientTask = Task.Run(() => HandleClientSafeAsync(clientId, client, ct, registered.Task), CancellationToken.None);
+                    _clientTasks[clientId] = clientTask;
+                    acceptedIntoActive = true;
+                }
+            }
             registered.TrySetResult();
+            if (!acceptedIntoActive)
+            {
+                try { client.Close(); } catch { }
+                try { _clientSlots.Release(); } catch (ObjectDisposedException) { }
+                break;
+            }
         }
     }
 
@@ -612,8 +647,11 @@ public partial class LanSaveUploadServer : RefCounted
         finally
         {
             await registeredTask.ConfigureAwait(false);
-            _activeClients.TryRemove(clientId, out _);
-            _clientTasks.TryRemove(clientId, out _);
+            lock (_lifecycleLock)
+            {
+                _activeClients.TryRemove(clientId, out _);
+                _clientTasks.TryRemove(clientId, out _);
+            }
             try { client.Close(); } catch { }
             try { _clientSlots.Release(); } catch (ObjectDisposedException) { }
         }
@@ -677,6 +715,15 @@ public partial class LanSaveUploadServer : RefCounted
         if (!TryParseHttpHeaders(headerText, out string method, out string path, out string queryToken, out Dictionary<string, string> headers))
         {
             await WriteTextResponseAsync(stream, 400, "Bad Request", "HTTP 请求格式无效", ct).ConfigureAwait(false);
+            return true;
+        }
+
+        if ((string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(method, "HEAD", StringComparison.OrdinalIgnoreCase))
+            && (string.Equals(path, "/favicon.ico", StringComparison.OrdinalIgnoreCase)
+                || path.StartsWith("/apple-touch-icon", StringComparison.OrdinalIgnoreCase)))
+        {
+            await WriteNoContentResponseAsync(stream, ct).ConfigureAwait(false);
             return true;
         }
 
@@ -815,7 +862,15 @@ public partial class LanSaveUploadServer : RefCounted
             }
         }
 
-        string stagingRoot = _stagingQueue.GetStagingRoot();
+        string stagingRoot;
+        lock (_lifecycleLock)
+        {
+            stagingRoot = _resolvedStagingRoot;
+        }
+        if (string.IsNullOrWhiteSpace(stagingRoot))
+        {
+            stagingRoot = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "lwsmf_import_staging"));
+        }
         long preflightBytes = contentLength > 0 ? contentLength : 0L;
         long preflightFloor = isChunked
             ? ImportStagingQueue.UnknownLengthDiskFloorBytes
@@ -830,15 +885,19 @@ public partial class LanSaveUploadServer : RefCounted
             return;
         }
 
+        long maxRequestBytesLimit = Interlocked.Read(ref _maxHttpRequestBytes);
+        TimeSpan uploadTotalTimeout = TimeSpan.FromSeconds(
+            maxRequestBytesLimit > DefaultMaxHttpRequestBytes ? 600 : MaxChunkedUploadTotalSeconds);
         using Stream bodyStream = isChunked
-            ? new ChunkedHttpBodyStream(stream, initialBody, Interlocked.Read(ref _maxHttpRequestBytes), TimeSpan.FromSeconds(MaxChunkedUploadTotalSeconds))
-            : new BoundedHttpBodyStream(stream, initialBody, contentLength);
+            ? new ChunkedHttpBodyStream(stream, initialBody, maxRequestBytesLimit, uploadTotalTimeout)
+            : new BoundedHttpBodyStream(stream, initialBody, contentLength, uploadTotalTimeout);
 
         string batchId = Guid.NewGuid().ToString("N");
         string batchDir = Path.GetFullPath(Path.Combine(stagingRoot, batchId));
         var stagedFiles = new List<ImportBatchFilePayload>();
         var warnings = new List<string>();
         int nonFileFields = 0;
+        bool committed = false;
 
         try
         {
@@ -940,10 +999,11 @@ public partial class LanSaveUploadServer : RefCounted
                 Warnings = warnings,
             };
 
-            if (!_stagingQueue.EnqueueBatch(batch))
+            if (!_stagingQueue.EnqueueBatchAtRoot(batch, stagingRoot))
             {
                 throw new UploadRejectException(500, "Internal Server Error", _stagingQueue.LastError);
             }
+            committed = true;
 
             _completedBatches.Enqueue(batch);
             Interlocked.Increment(ref _uploadedCount);
@@ -960,25 +1020,29 @@ public partial class LanSaveUploadServer : RefCounted
         }
         catch (UploadRejectException ex)
         {
-            CleanupPartialBatchDir(batchDir, stagingRoot);
             await WriteJsonResponseAsync(stream, ex.StatusCode, ex.ReasonPhrase, new LanUploadResponseDto
             {
                 Ok = false,
-                Error = ex.Message,
+                Error = PathRedactor.Redact(ex.Message),
             }, ct).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
         {
-            CleanupPartialBatchDir(batchDir, stagingRoot);
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException)
         {
-            CleanupPartialBatchDir(batchDir, stagingRoot);
             await WriteJsonResponseAsync(stream, 400, "Bad Request", new LanUploadResponseDto
             {
                 Ok = false,
-                Error = $"上传数据中断或格式无效: {ex.Message}",
+                Error = $"上传数据中断或格式无效: {PathRedactor.Redact(ex.Message)}",
             }, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (!committed)
+            {
+                CleanupPartialBatchDir(batchDir, stagingRoot);
+            }
         }
     }
 
@@ -1015,9 +1079,15 @@ public partial class LanSaveUploadServer : RefCounted
     private async Task HandlePullSavesZipGetAsync(NetworkStream stream, CancellationToken ct)
     {
         string saveDir;
+        string stagingRoot;
         lock (_lifecycleLock)
         {
             saveDir = _saveDirectory;
+            stagingRoot = _resolvedStagingRoot;
+        }
+        if (string.IsNullOrWhiteSpace(stagingRoot))
+        {
+            stagingRoot = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "lwsmf_import_staging"));
         }
 
         if (string.IsNullOrWhiteSpace(saveDir) || !Directory.Exists(saveDir))
@@ -1063,11 +1133,10 @@ public partial class LanSaveUploadServer : RefCounted
         string tempZipPath = "";
         try
         {
-            string stagingRoot = _stagingQueue.GetStagingRoot();
             long zipLength;
             try
             {
-                if (!BuildNativeSavesZipToTempFile(saveDir, files, stagingRoot, out tempZipPath, out zipLength) || zipLength <= 0)
+                if (!BuildNativeSavesZipToTempFile(saveDir, files, stagingRoot, ct, out tempZipPath, out zipLength) || zipLength <= 0)
                 {
                     await WriteJsonResponseAsync(stream, 404, "Not Found", new LanUploadResponseDto
                     {
@@ -1082,7 +1151,7 @@ public partial class LanSaveUploadServer : RefCounted
                 await WriteJsonResponseAsync(stream, 500, "Internal Server Error", new LanUploadResponseDto
                 {
                     Ok = false,
-                    Error = $"打包存档失败: {ex.Message}",
+                    Error = $"打包存档失败: {PathRedactor.Redact(ex.Message)}",
                 }, ct).ConfigureAwait(false);
                 return;
             }
@@ -1199,6 +1268,7 @@ public partial class LanSaveUploadServer : RefCounted
         string saveDir,
         List<string> fileNames,
         string stagingRoot,
+        CancellationToken ct,
         out string tempZipPath,
         out long zipLength)
     {
@@ -1221,6 +1291,7 @@ public partial class LanSaveUploadServer : RefCounted
             {
                 foreach (string leaf in fileNames)
                 {
+                    ct.ThrowIfCancellationRequested();
                     string fullPath = Path.GetFullPath(Path.Combine(fullRoot, leaf));
                     if (!ImportStagingQueue.IsPathInsideDirectory(fullPath, fullRoot))
                         continue;
@@ -1239,6 +1310,7 @@ public partial class LanSaveUploadServer : RefCounted
                     int n;
                     while ((n = src.Read(copyBuf, 0, copyBuf.Length)) > 0)
                     {
+                        ct.ThrowIfCancellationRequested();
                         entryWritten += n;
                         totalUncompressed += n;
                         if (entryWritten > MaxPullSingleEntryBytes)

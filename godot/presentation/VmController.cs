@@ -179,7 +179,7 @@ public partial class VmController : Node, IHost, IVmSession
 
             if (!ProgramLoader.Exists(path))
             {
-                LastError = $"programs.json not found at: {path}";
+                LastError = PathRedactor.Redact($"programs.json not found at: {path}");
                 GD.PrintErr($"[VmController] {LastError}");
                 return false;
             }
@@ -216,7 +216,7 @@ public partial class VmController : Node, IHost, IVmSession
             DatabaseStore = GameDatabase.Load(databasePath, basicDir);
             if (DatabaseStore == null)
             {
-                LastError = $"缺失或无法解析游戏数据库 database.json: {databasePath}";
+                LastError = PathRedactor.Redact($"缺失或无法解析游戏数据库 database.json: {databasePath}");
                 Vm.Programs.Clear();
                 _virtualGameData.Clear();
                 ProgramLoader.ClearModOverlay();
@@ -230,7 +230,7 @@ public partial class VmController : Node, IHost, IVmSession
                 DatabaseStore.ApplyModOverrides(modData);
                 GD.Print($"[VmController] Applied Mod database overrides (profile={modData.ProfileHash}).");
             }
-            GD.Print($"[VmController] Loaded database from {DatabaseStore.SourcePath}.");
+            GD.Print($"[VmController] Loaded database from {PathRedactor.Redact(DatabaseStore.SourcePath)}.");
             List<string>? modMapFiles = null;
             if (modData != null && modData.Maps.Count > 0)
             {
@@ -244,39 +244,45 @@ public partial class VmController : Node, IHost, IVmSession
         }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
-            LastError = $"游戏数据文件缺失: {ex.Message}";
+            string safeMsg = PathRedactor.Redact(ex.Message);
+            string safePath = PathRedactor.Redact(path ?? "");
+            LastError = $"游戏数据文件缺失: {safeMsg}";
             Vm.Programs.Clear();
             DatabaseStore = null;
             _virtualGameData.Clear();
             ProgramLoader.ClearModOverlay();
             MapTileData.ClearModOverlay();
             Vm.LenientUnknownOpcode = false;
-            GD.PrintErr($"[VmController] Missing data while loading programs from '{path}': {ex.Message}");
+            GD.PrintErr($"[VmController] Missing data while loading programs from '{safePath}': {safeMsg}");
             return false;
         }
         catch (Exception ex) when (ex is InvalidDataException or System.Text.Json.JsonException
                                    or FormatException or OverflowException or ArgumentException or NotSupportedException or InvalidOperationException)
         {
-            LastError = $"游戏数据或 Mod 格式畸形: {ex.Message}";
+            string safeMsg = PathRedactor.Redact(ex.Message);
+            string safePath = PathRedactor.Redact(path ?? "");
+            LastError = $"游戏数据或 Mod 格式畸形: {safeMsg}";
             Vm.Programs.Clear();
             DatabaseStore = null;
             _virtualGameData.Clear();
             ProgramLoader.ClearModOverlay();
             MapTileData.ClearModOverlay();
             Vm.LenientUnknownOpcode = false;
-            GD.PrintErr($"[VmController] Malformed data/Mod while loading programs from '{path}': {ex.Message}");
+            GD.PrintErr($"[VmController] Malformed data/Mod while loading programs from '{safePath}': {safeMsg}");
             return false;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            LastError = $"读取游戏数据失败: {ex.Message}";
+            string safeMsg = PathRedactor.Redact(ex.Message);
+            string safePath = PathRedactor.Redact(path ?? "");
+            LastError = $"读取游戏数据失败: {safeMsg}";
             Vm.Programs.Clear();
             DatabaseStore = null;
             _virtualGameData.Clear();
             ProgramLoader.ClearModOverlay();
             MapTileData.ClearModOverlay();
             Vm.LenientUnknownOpcode = false;
-            GD.PrintErr($"[VmController] I/O failure loading programs from '{path}': {ex.Message}");
+            GD.PrintErr($"[VmController] I/O failure loading programs from '{safePath}': {safeMsg}");
             return false;
         }
     }
@@ -531,7 +537,7 @@ public partial class VmController : Node, IHost, IVmSession
 
     public bool Faulted => Vm.Faulted;
 
-    public string FaultReason => Vm.FaultReason ?? "";
+    public string FaultReason => PathRedactor.Redact(Vm.FaultReason ?? "");
 
     // --- IHost Implementation ---
 

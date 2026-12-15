@@ -141,7 +141,7 @@ public partial class GameSessionController : Node
         catch (Exception ex)
         {
             _session = null;
-            LastError = ex.Message;
+            LastError = PathRedactor.Redact(ex.Message);
             WriteCrashLog(ex.ToString());
         }
     }
@@ -163,7 +163,7 @@ public partial class GameSessionController : Node
         }
         catch (Exception ex)
         {
-            LastError = ex.Message;
+            LastError = PathRedactor.Redact(ex.Message);
             WriteCrashLog(ex.ToString());
             return false;
         }
@@ -248,14 +248,14 @@ public partial class GameSessionController : Node
         }
         catch (Exception ex)
         {
-            LastError = ex.ToString();
+            LastError = PathRedactor.Redact(ex.ToString());
             WriteCrashLog(LastError);
-            _session.Fail("unhandled exception: " + ex.Message);
+            _session.Fail("unhandled exception: " + PathRedactor.Redact(ex.Message));
         }
         if (_session.Phase == "failed" && !_faultReported)
         {
             _faultReported = true;
-            string reason = LastError.Length > 0 ? LastError : "session entered failed phase";
+            string reason = LastError.Length > 0 ? PathRedactor.Redact(LastError) : "session entered failed phase";
             if (_ui != null && GodotObject.IsInstanceValid(_ui))
             {
                 try
@@ -264,7 +264,7 @@ public partial class GameSessionController : Node
                 }
                 catch (Exception ex)
                 {
-                    GD.PushError($"[GameSessionController] failed to show fault modal: {ex.Message}");
+                    GD.PushError($"[GameSessionController] failed to show fault modal: {PathRedactor.Redact(ex.Message)}");
                 }
             }
         }
@@ -304,8 +304,9 @@ public partial class GameSessionController : Node
         }
         catch (Exception ex)
         {
-            LastError = ex.Message;
-            return ex.Message;
+            string safeErr = PathRedactor.Redact(ex.Message);
+            LastError = safeErr;
+            return safeErr;
         }
     }
 
@@ -329,8 +330,9 @@ public partial class GameSessionController : Node
         }
         catch (Exception ex)
         {
-            LastError = ex.Message;
-            return ex.Message;
+            string safeErr = PathRedactor.Redact(ex.Message);
+            LastError = safeErr;
+            return safeErr;
         }
     }
 
@@ -356,9 +358,10 @@ public partial class GameSessionController : Node
         }
         catch (Exception ex)
         {
-            LastError = ex.Message;
+            string safeErr = PathRedactor.Redact(ex.Message);
+            LastError = safeErr;
             WriteCrashLog(ex.ToString());
-            return "{\"ok\":false,\"error\":\"" + JsonEncodedText.Encode(ex.Message ?? "").Value + "\"}";
+            return "{\"ok\":false,\"error\":\"" + JsonEncodedText.Encode(safeErr).Value + "\"}";
         }
     }
 
@@ -402,19 +405,21 @@ public partial class GameSessionController : Node
         try
         {
             bool ok = _session.ExportSlotToSaveCode(slot, out string code, out string summary, out string error);
-            LastError = ok ? "" : error;
+            string safeError = ok ? "" : PathRedactor.Redact(error);
+            LastError = safeError;
             return new Godot.Collections.Dictionary
             {
                 ["ok"] = ok,
                 ["code"] = code,
                 ["length"] = code.Length,
                 ["summary"] = summary,
-                ["error"] = error,
+                ["error"] = safeError,
             };
         }
         catch (Exception ex)
         {
-            LastError = ex.Message;
+            string safeErr = PathRedactor.Redact(ex.Message);
+            LastError = safeErr;
             WriteCrashLog(ex.ToString());
             return new Godot.Collections.Dictionary
             {
@@ -422,7 +427,7 @@ public partial class GameSessionController : Node
                 ["code"] = "",
                 ["length"] = 0,
                 ["summary"] = "",
-                ["error"] = "生成存档码失败：" + ex.Message,
+                ["error"] = "生成存档码失败：" + safeErr,
             };
         }
     }
@@ -474,12 +479,13 @@ public partial class GameSessionController : Node
         }
         catch (Exception ex)
         {
-            LastError = ex.Message;
+            string safeErr = PathRedactor.Redact(ex.Message);
+            LastError = safeErr;
             WriteCrashLog(ex.ToString());
             return new Godot.Collections.Dictionary
             {
                 ["ok"] = false,
-                ["error"] = "解析存档码失败：" + ex.Message,
+                ["error"] = "解析存档码失败：" + safeErr,
             };
         }
     }
@@ -501,25 +507,27 @@ public partial class GameSessionController : Node
         try
         {
             bool ok = _session.ImportSaveCodeToSlot(rawText, targetSlot, out string summary, out string error);
-            LastError = ok ? "" : error;
+            string safeError = ok ? "" : PathRedactor.Redact(error);
+            LastError = safeError;
             return new Godot.Collections.Dictionary
             {
                 ["ok"] = ok,
                 ["slot"] = targetSlot,
                 ["summary"] = summary,
-                ["error"] = error,
+                ["error"] = safeError,
             };
         }
         catch (Exception ex)
         {
-            LastError = ex.Message;
+            string safeErr = PathRedactor.Redact(ex.Message);
+            LastError = safeErr;
             WriteCrashLog(ex.ToString());
             return new Godot.Collections.Dictionary
             {
                 ["ok"] = false,
                 ["slot"] = targetSlot,
                 ["summary"] = "",
-                ["error"] = "导入存档码失败：" + ex.Message,
+                ["error"] = "导入存档码失败：" + safeErr,
             };
         }
     }
@@ -534,7 +542,7 @@ public partial class GameSessionController : Node
         }
         catch (Exception ex)
         {
-            LastError = ex.Message;
+            LastError = PathRedactor.Redact(ex.Message);
             WriteCrashLog(ex.ToString());
             return "[]";
         }
@@ -570,7 +578,7 @@ public partial class GameSessionController : Node
         }
         catch (Exception ex)
         {
-            LastError = ex.Message;
+            LastError = PathRedactor.Redact(ex.Message);
             WriteCrashLog(ex.ToString());
             return false;
         }
@@ -585,7 +593,7 @@ public partial class GameSessionController : Node
         }
         catch (Exception ex)
         {
-            LastError = ex.Message;
+            LastError = PathRedactor.Redact(ex.Message);
             WriteCrashLog(ex.ToString());
         }
     }
@@ -600,12 +608,12 @@ public partial class GameSessionController : Node
         try
         {
             bool ok = action(_session, out string error);
-            LastError = ok ? "" : error;
+            LastError = ok ? "" : PathRedactor.Redact(error);
             return ok;
         }
         catch (Exception ex)
         {
-            LastError = ex.Message;
+            LastError = PathRedactor.Redact(ex.Message);
             WriteCrashLog(ex.ToString());
             return false;
         }
@@ -621,12 +629,12 @@ public partial class GameSessionController : Node
         try
         {
             bool ok = action(_session, out int count, out string error);
-            LastError = ok ? "" : error;
+            LastError = ok ? "" : PathRedactor.Redact(error);
             return ok ? count : -1;
         }
         catch (Exception ex)
         {
-            LastError = ex.Message;
+            LastError = PathRedactor.Redact(ex.Message);
             WriteCrashLog(ex.ToString());
             return -1;
         }
@@ -634,36 +642,13 @@ public partial class GameSessionController : Node
 
     private static string DefaultDataPath() => Path.Combine(AppPaths.GameDataDir(), "programs.json");
 
-    private static readonly (System.Text.RegularExpressions.Regex Pattern, string Replacement)[] CrashRedactionRules =
-    {
-        (new System.Text.RegularExpressions.Regex(@"[A-Za-z]:[\\/]Users[\\/][^\\/""'<>|\r\n]+[\\/]", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
-        (new System.Text.RegularExpressions.Regex(@"[A-Za-z]:[\\/]Users[\\/][^\\/\s""'<>|]+", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
-        (new System.Text.RegularExpressions.Regex(@"\\\\[^\\/\s""'<>|]+\\[^\\/\s""'<>|]+[\\/]?", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<UNC_PATH>/"),
-        (new System.Text.RegularExpressions.Regex(@"/(?:Users|home)/[^/""'<>|\r\n]+/", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
-        (new System.Text.RegularExpressions.Regex(@"/(?:Users|home)/[^/\s""'<>|]+", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
-        (new System.Text.RegularExpressions.Regex(@"/(?:private/)?var/mobile/Containers/Data/Application/[0-9A-Fa-f-]+/?", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
-        (new System.Text.RegularExpressions.Regex(@"/data/user/\d+/[^/\s""'<>|]+/?", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
-        (new System.Text.RegularExpressions.Regex(@"/data/data/[^/\s""'<>|]+/?", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
-        (new System.Text.RegularExpressions.Regex(@"/storage/emulated/\d+/?", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
-    };
-
-    internal static string RedactCrashDetail(string detail)
-    {
-        if (string.IsNullOrEmpty(detail)) return "";
-        string text = detail;
-        foreach (var (rx, repl) in CrashRedactionRules)
-        {
-            try { text = rx.Replace(text, repl); }
-            catch (System.Text.RegularExpressions.RegexMatchTimeoutException) { }
-        }
-        return text;
-    }
+    internal static string RedactCrashDetail(string detail) => PathRedactor.Redact(detail);
 
     private static void WriteCrashLog(string detail)
     {
         try
         {
-            string safeDetail = RedactCrashDetail(detail);
+            string safeDetail = PathRedactor.Redact(detail);
             string path = ProjectSettings.GlobalizePath("user://crash.log");
             var info = new FileInfo(path);
             if (info.Exists && info.Length >= MaxCrashLogBytes)
@@ -675,7 +660,7 @@ public partial class GameSessionController : Node
         }
         catch (Exception ex)
         {
-            GD.PushError($"[GameSessionController] crash log write failed: {ex.Message}");
+            GD.PushError($"[GameSessionController] crash log write failed: {PathRedactor.Redact(ex.Message)}");
         }
     }
 

@@ -1,0 +1,89 @@
+using System;
+using System.Text.RegularExpressions;
+
+namespace Lwsmf.Presentation;
+
+/// <summary>
+/// Redacts host/user filesystem paths, UNC shares, and pairing credentials from diagnostic strings,
+/// LastError properties, fault dialogs, and crash logs before persistence or UI display.
+/// </summary>
+public static class PathRedactor
+{
+    private static readonly (Regex Pattern, string Replacement)[] Rules =
+    {
+        // Windows user directories with or without spaces (slash-delimited first, then unslashed fallback).
+        (new Regex(@"[A-Za-z]:[\\/]Users[\\/][^\\/""'<>|\r\n]+[\\/]", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        (new Regex(@"[A-Za-z]:[\\/]Users[\\/][^\\/""'<>|\r\n,=;]+(?=$|[\r\n""'<>|,;])", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
+        (new Regex(@"[A-Za-z]:[\\/]Users[\\/][^\\/\s""'<>|]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
+        // WSL /mnt/<drive>/Users/<user> paths.
+        (new Regex(@"/mnt/[a-z]/Users/[^/""'<>|\r\n]+/", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        (new Regex(@"/mnt/[a-z]/Users/[^/""'<>|\r\n,=;]+(?=$|[\r\n""'<>|,;])", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
+        (new Regex(@"/mnt/[a-z]/Users/[^/\s""'<>|]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
+        // Windows UNC network share paths (\\server\share\...).
+        (new Regex(@"\\\\[^\\/\s""'<>|]+\\[^\\/\s""'<>|]+[\\/]?", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<UNC_PATH>/"),
+        // macOS / Linux home paths (including /root/).
+        (new Regex(@"/(?:Users|home)/[^/""'<>|\r\n]+/", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        (new Regex(@"/(?:Users|home)/[^/\s""'<>|]+", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
+        (new Regex(@"/root/", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        (new Regex(@"/root(?=$|[\s""'<>|,;\)\]])", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
+        // iOS & Android app sandbox paths.
+        (new Regex(@"/(?:private/)?var/mobile/Containers/Data/Application/[0-9A-Fa-f-]+/?", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        (new Regex(@"/data/user/\d+/[^/\s""'<>|]+/?", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        (new Regex(@"/data/data/[^/\s""'<>|]+/?", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        (new Regex(@"/storage/emulated/\d+/?", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        // Credentials, LAN pairing tokens/PINs, and Authorization headers.
+        (new Regex(@"\btoken=[^&\s""'<>|;,\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "token=<REDACTED>"),
+        (new Regex(@"\bpin=[^&\s""'<>|;,\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "pin=<REDACTED>"),
+        (new Regex(@"\bauthorization\s*:\s*(?:bearer\s+|basic\s+|token\s+)?[^\r\n""'<>|;,\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "Authorization: <REDACTED>"),
+    };
+
+    public static string Redact(string? detail)
+    {
+        if (string.IsNullOrEmpty(detail))
+        {
+            return "";
+        }
+
+        string text = detail;
+        text = RedactEnvDir(text, Environment.GetEnvironmentVariable("USERPROFILE"));
+        text = RedactEnvDir(text, Environment.GetEnvironmentVariable("HOME"));
+
+        foreach (var (rx, repl) in Rules)
+        {
+            try
+            {
+                text = rx.Replace(text, repl);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+            }
+        }
+        return text;
+    }
+
+    private static string RedactEnvDir(string text, string? rawEnv)
+    {
+        if (string.IsNullOrWhiteSpace(rawEnv))
+        {
+            return text;
+        }
+        string norm = rawEnv.Trim().Replace('\\', '/').TrimEnd('/');
+        if (norm.Length < 4)
+        {
+            return text;
+        }
+        string win = norm.Replace('/', '\\');
+        StringComparison cmp = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        text = text.Replace(norm + "/", "<USER_DIR>/", cmp);
+        text = text.Replace(win + "\\", "<USER_DIR>/", cmp);
+        text = text.Replace(norm, "<USER_DIR>", cmp);
+        if (!string.Equals(win, norm, StringComparison.Ordinal))
+        {
+            text = text.Replace(win, "<USER_DIR>", cmp);
+        }
+        return text;
+    }
+}

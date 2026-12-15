@@ -39,6 +39,8 @@ public partial class MediaPakReader : RefCounted
     private const long MobileBaseImageCacheMaxBytes = 6L * 1024 * 1024;
     private const ulong MaxIndexBytes = 64UL * 1024 * 1024;
     private const ulong MaxEntryBytes = 256UL * 1024 * 1024;
+    private const int MaxDecodedImageDimension = 8192;
+    private const long MaxDecodedImagePixels = 33_554_432L;
     private const ulong Golden = 0x9E3779B97F4A7C15UL;
 
     private static readonly byte[] Magic = "WOLFMPK1"u8.ToArray();
@@ -179,6 +181,7 @@ public partial class MediaPakReader : RefCounted
     private IPakReaderStream? _file;
     private string _packPath = "";
     private string _lastError = "";
+    private long _packGeneration;
 
     public MediaPakReader() : this(IsMobileRuntime())
     {
@@ -449,7 +452,7 @@ public partial class MediaPakReader : RefCounted
         _dirs.Clear();
         _packPath = "";
         ClearLargeBufferPool();
-        ClearBaseImageCache();
+        ClearBaseImageCache(incrementGeneration: true);
     }
 
     /// <summary>Canonical paths in index order.</summary>
@@ -562,7 +565,7 @@ public partial class MediaPakReader : RefCounted
     /// hops backed by an internal base LRU.
     /// </summary>
     public Image? ReadImage(string name) =>
-        ReadImageInternal(name, depth: 0, expectedCrc: null, ancestor0: null, ancestor1: null, ancestor2: null);
+        ReadImageInternal(name, depth: 0, expectedCrc: null, ancestor0: null, ancestor1: null, ancestor2: null, out _);
 
     private static bool MatchesAncestor(string path, string? a0, string? a1, string? a2) =>
         (a0 != null && string.Equals(path, a0, StringComparison.OrdinalIgnoreCase))
@@ -640,8 +643,10 @@ public partial class MediaPakReader : RefCounted
         uint? expectedCrc,
         string? ancestor0,
         string? ancestor1,
-        string? ancestor2)
+        string? ancestor2,
+        out long entryGeneration)
     {
+        entryGeneration = 0;
         WolfDeltaHeader deltaHeader = default;
         bool isDelta = false;
         Entry entry;
@@ -650,7 +655,7 @@ public partial class MediaPakReader : RefCounted
         byte[]? rented = null;
         try
         {
-            if (!TryReadAndDecodeEntry(name, out entry, out rented, out int size))
+            if (!TryReadAndDecodeEntry(name, out entry, out rented, out int size, out entryGeneration))
             {
                 return null;
             }
@@ -764,7 +769,8 @@ public partial class MediaPakReader : RefCounted
                 deltaHeader.BaseCrc32,
                 nextA0,
                 nextA1,
-                nextA2);
+                nextA2,
+                out long baseGeneration);
             if (decodedBase == null)
             {
                 patchOrFullImage.Dispose();
@@ -781,7 +787,7 @@ public partial class MediaPakReader : RefCounted
                     $"delta base size mismatch for {entry.Path}: expected {deltaHeader.CanvasWidth}x{deltaHeader.CanvasHeight}, got {baseW}x{baseH}");
                 return null;
             }
-            canvas = CacheAndCloneBaseImage(cacheKey, decodedBase);
+            canvas = CacheAndCloneBaseImage(cacheKey, decodedBase, baseGeneration);
         }
         else if (canvas.GetWidth() != deltaHeader.CanvasWidth
                  || canvas.GetHeight() != deltaHeader.CanvasHeight)
@@ -820,9 +826,62 @@ public partial class MediaPakReader : RefCounted
         return canvas;
     }
 
+    private static bool AreImageDimensionsWithinCap(long width, long height)
+    {
+        if (width <= 0 || height <= 0)
+            return false;
+        if (width > MaxDecodedImageDimension || height > MaxDecodedImageDimension)
+            return false;
+        return width * height <= MaxDecodedImagePixels;
+    }
+
+    private bool ValidateHeaderDimensionsBeforeDecode(ReadOnlySpan<byte> span, string format, string label)
+    {
+        if (format == "png" && span.Length >= 24
+            && span[0] == 0x89 && span[1] == 0x50 && span[2] == 0x4E && span[3] == 0x47
+            && span[12] == (byte)'I' && span[13] == (byte)'H' && span[14] == (byte)'D' && span[15] == (byte)'R')
+        {
+            uint w = BinaryPrimitives.ReadUInt32BigEndian(span.Slice(16, 4));
+            uint h = BinaryPrimitives.ReadUInt32BigEndian(span.Slice(20, 4));
+            if (!AreImageDimensionsWithinCap(w, h))
+            {
+                SetLastError($"image {label} (png) exceeds dimension/pixel cap ({w}x{h})");
+                return false;
+            }
+        }
+        else if (format == "bmp" && span.Length >= 26
+            && span[0] == (byte)'B' && span[1] == (byte)'M'
+            && BinaryPrimitives.ReadInt32LittleEndian(span.Slice(14, 4)) >= 40)
+        {
+            int rawW = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(18, 4));
+            int rawH = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(22, 4));
+            long absH = rawH == int.MinValue ? (long)int.MaxValue + 1 : Math.Abs(rawH);
+            if (!AreImageDimensionsWithinCap(rawW, absH))
+            {
+                SetLastError($"image {label} (bmp) exceeds dimension/pixel cap ({rawW}x{absH})");
+                return false;
+            }
+        }
+        else if (format == "tga" && span.Length >= 18)
+        {
+            ushort w = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(12, 2));
+            ushort h = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(14, 2));
+            if (!AreImageDimensionsWithinCap(w, h))
+            {
+                SetLastError($"image {label} (tga) exceeds dimension/pixel cap ({w}x{h})");
+                return false;
+            }
+        }
+        return true;
+    }
+
     private Image? DecodeStandardImage(ReadOnlySpan<byte> span, string fallbackExtension, string label)
     {
         string format = SniffImageFormat(span, fallbackExtension);
+        if (!ValidateHeaderDimensionsBeforeDecode(span, format, label))
+        {
+            return null;
+        }
         var image = new Image();
         Error err = format switch
         {
@@ -837,6 +896,14 @@ public partial class MediaPakReader : RefCounted
         {
             image.Dispose();
             SetLastError($"failed to decode image {label} ({format}): {err}");
+            return null;
+        }
+        int width = image.GetWidth();
+        int height = image.GetHeight();
+        if (!AreImageDimensionsWithinCap(width, height))
+        {
+            image.Dispose();
+            SetLastError($"decoded image {label} ({format}) exceeds dimension/pixel cap ({width}x{height})");
             return null;
         }
         return image;
@@ -873,7 +940,7 @@ public partial class MediaPakReader : RefCounted
         }
     }
 
-    private Image CacheAndCloneBaseImage(string cacheKey, Image decodedBase)
+    private Image CacheAndCloneBaseImage(string cacheKey, Image decodedBase, long expectedGeneration)
     {
         long imgBytes = EstimateImageBytes(decodedBase);
         if (_baseImageCacheMaxSlots <= 0 || _baseImageCacheMaxBytes <= 0 || imgBytes <= 0 || imgBytes > _baseImageCacheMaxBytes)
@@ -881,6 +948,10 @@ public partial class MediaPakReader : RefCounted
 
         lock (_baseCacheGate)
         {
+            if (expectedGeneration != Volatile.Read(ref _packGeneration))
+            {
+                return decodedBase;
+            }
             if (_baseImageMap.TryGetValue(cacheKey, out LinkedListNode<BaseImageCacheEntry>? existing))
             {
                 _baseImageLru.Remove(existing);
@@ -914,10 +985,14 @@ public partial class MediaPakReader : RefCounted
         }
     }
 
-    private void ClearBaseImageCache()
+    private void ClearBaseImageCache(bool incrementGeneration = false)
     {
         lock (_baseCacheGate)
         {
+            if (incrementGeneration)
+            {
+                Interlocked.Increment(ref _packGeneration);
+            }
             foreach (BaseImageCacheEntry entry in _baseImageLru)
             {
                 entry.Image.Dispose();
@@ -937,7 +1012,7 @@ public partial class MediaPakReader : RefCounted
         byte[]? rented = null;
         try
         {
-            if (!TryReadAndDecodeEntry(name, out Entry entry, out rented, out int size))
+            if (!TryReadAndDecodeEntry(name, out Entry entry, out rented, out int size, out _))
             {
                 return null;
             }
@@ -965,11 +1040,12 @@ public partial class MediaPakReader : RefCounted
         }
     }
 
-    private bool TryReadAndDecodeEntry(string name, out Entry entry, out byte[]? rented, out int size)
+    private bool TryReadAndDecodeEntry(string name, out Entry entry, out byte[]? rented, out int size, out long generation)
     {
         entry = null!;
         rented = null;
         size = 0;
+        generation = 0;
 
         byte[]? buf = null;
         try
@@ -981,6 +1057,7 @@ public partial class MediaPakReader : RefCounted
                     _lastError = "media pack is not open";
                     return false;
                 }
+                generation = _packGeneration;
                 if (!TryFind(name, out Entry? found) || found == null)
                 {
                     _lastError = "";

@@ -253,6 +253,7 @@ public partial class IosFilePickerBridge : RefCounted
 
         try
         {
+            _pollBuf[0] = 0;
             if (lwsmf_ios_poll_picker_result(_pollBuf, _pollBuf.Length, out int status) == 0)
             {
                 return EmptyResult();
@@ -285,6 +286,7 @@ public partial class IosFilePickerBridge : RefCounted
 
         try
         {
+            _batchBuf[0] = 0;
             int rc = lwsmf_ios_poll_pending_batch(_batchBuf, _batchBuf.Length);
             if (rc == 0)
             {
@@ -395,6 +397,7 @@ public partial class IosFilePickerBridge : RefCounted
 
         try
         {
+            _lanIpBuf[0] = 0;
             int rc = lwsmf_ios_get_classified_lan_ips(_lanIpBuf, _lanIpBuf.Length);
             if (rc == 0)
             {

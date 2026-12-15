@@ -197,7 +197,7 @@ public partial class LanSaveUploadServer : RefCounted
                 return true;
             }
             HasCurrentPart = false;
-            return false;
+            throw new InvalidDataException("multipart 数据截断或边界后缀无效");
         }
 
         private void EnsureAvailable(int minBytes)

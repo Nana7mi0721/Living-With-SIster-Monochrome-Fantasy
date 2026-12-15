@@ -339,6 +339,14 @@ public partial class PresentationTest : Node
 
         // 15. MediaPakReader.Open failure mid-index clears _dirs and leaves HasDir() == false.
         TestMediaPakOpenFailureClearsHasDir();
+
+        // 16. R2-B3 regressions: truncated multipart returns 400 + cleans staging, favicon bypasses 429,
+        //     non-blocking StopServer, Zone-ID IPv6 failure restores _inFlight, ValidateExternalBatch locked file,
+        //     corrupt index atomic move, PathRedactor, and MediaPakReader dimension cap.
+        TestTruncatedMultipartAndFaviconBypass();
+        TestLanPeerClientZoneIdIpv6RestoresInFlight();
+        TestImportQueueLockedBatchAndCorruptRename();
+        TestPathRedactorAndMediaPakDimensionCap(bridge);
     }
 
     private void TestLanPeerClientCancelHungStream()
@@ -617,6 +625,298 @@ public partial class PresentationTest : Node
         BinaryPrimitives.WriteUInt64LittleEndian(pak.AsSpan(24, 8), (ulong)indexSize);
         index.CopyTo(pak, (int)HeaderSize);
         return pak;
+    }
+
+    private void TestTruncatedMultipartAndFaviconBypass()
+    {
+        string stageRoot = Path.Combine(Path.GetTempPath(), "lwsmf-b3-mp-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(stageRoot);
+        var server = new LanSaveUploadServer();
+        server.SetStagingRoot(stageRoot);
+        try
+        {
+            Godot.Collections.Dictionary start = server.StartServer();
+            Check(start["ok"].AsBool(), "LanSaveUploadServer.StartServer must succeed for B3 multipart test");
+            int port = start["port"].AsInt32();
+            string token = start["token"].AsString();
+
+            // 1. Browser /favicon.ico and /apple-touch-icon* without token must return 204 and never trigger 429.
+            for (int i = 0; i < 16; i++)
+            {
+                string reqPath = (i % 2 == 0) ? "/favicon.ico" : "/apple-touch-icon-precomposed.png";
+                string iconResp = SendRawHttpRequest("127.0.0.1", port,
+                    $"GET {reqPath} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+                Check(iconResp.StartsWith("HTTP/1.1 204 ", StringComparison.Ordinal),
+                    $"Icon path {reqPath} must return 204 No Content without auth failure (got: {iconResp.Split('\n')[0].Trim()})");
+            }
+
+            // 2. Truncated multipart right after boundary (missing trailing "--") must return 400, clean partial dir, and not enqueue.
+            string boundary = "BOUNDARYB31";
+            string truncatedBody =
+                $"--{boundary}\r\n" +
+                "Content-Disposition: form-data; name=\"file\"; filename=\"save_01.json\"\r\n" +
+                "Content-Type: application/json\r\n\r\n" +
+                "{\"schema\":\"lwsmf.save\",\"schema_version\":3}" +
+                $"\r\n--{boundary}";
+            byte[] bodyBytes = Encoding.UTF8.GetBytes(truncatedBody);
+            string uploadReq =
+                $"POST /upload HTTP/1.1\r\n" +
+                $"Host: 127.0.0.1:{port}\r\n" +
+                $"X-Upload-Token: {token}\r\n" +
+                $"Content-Type: multipart/form-data; boundary={boundary}\r\n" +
+                $"Content-Length: {bodyBytes.Length}\r\n" +
+                "Connection: close\r\n\r\n" +
+                truncatedBody;
+            string uploadResp = SendRawHttpRequest("127.0.0.1", port, uploadReq);
+            Check(uploadResp.StartsWith("HTTP/1.1 400 ", StringComparison.Ordinal),
+                $"Truncated multipart without closing '--' must return 400 Bad Request (got: {uploadResp.Split('\n')[0].Trim()})");
+            Check(string.IsNullOrEmpty(server.PollLatestBatchJson()),
+                "Truncated multipart must not publish a completed batch");
+
+            var stageQ = new ImportStagingQueue();
+            stageQ.SetStagingRoot(stageRoot);
+            Check(stageQ.PollPendingBatches().Count == 0,
+                "Truncated multipart must not enqueue into pending_imports.json");
+            Check(Directory.GetDirectories(stageRoot).Length == 0,
+                "Truncated multipart must delete partial batch directory");
+
+            // 3. Invalid boundary suffix must also return 400 and clean up.
+            string invalidSuffixBody = truncatedBody + "XX\r\n";
+            byte[] invalidBytes = Encoding.UTF8.GetBytes(invalidSuffixBody);
+            string invalidReq =
+                $"POST /upload HTTP/1.1\r\n" +
+                $"Host: 127.0.0.1:{port}\r\n" +
+                $"X-Upload-Token: {token}\r\n" +
+                $"Content-Type: multipart/form-data; boundary={boundary}\r\n" +
+                $"Content-Length: {invalidBytes.Length}\r\n" +
+                "Connection: close\r\n\r\n" +
+                invalidSuffixBody;
+            string invalidResp = SendRawHttpRequest("127.0.0.1", port, invalidReq);
+            Check(invalidResp.StartsWith("HTTP/1.1 400 ", StringComparison.Ordinal),
+                $"Invalid multipart boundary suffix must return 400 Bad Request (got: {invalidResp.Split('\n')[0].Trim()})");
+            Check(Directory.GetDirectories(stageRoot).Length == 0,
+                "Invalid multipart boundary suffix must delete partial batch directory");
+
+            // 4. StopServer must detach non-blockingly even with an idle open client socket.
+            using var hungClient = new TcpClient();
+            hungClient.Connect(IPAddress.Loopback, port);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            server.StopServer();
+            sw.Stop();
+            Check(sw.ElapsedMilliseconds < 1000,
+                $"StopServer must be non-blocking on main thread (took {sw.ElapsedMilliseconds} ms)");
+        }
+        finally
+        {
+            server.StopServer();
+            server.Dispose();
+            try { Directory.Delete(stageRoot, true); } catch (IOException) { }
+        }
+    }
+
+    private void TestLanPeerClientZoneIdIpv6RestoresInFlight()
+    {
+        string stageRoot = Path.Combine(Path.GetTempPath(), "lwsmf-b3-zone-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(stageRoot);
+        var client = new LanPeerClient();
+        try
+        {
+            bool startedZone = client.StartPullFromPeer("fe80::1%12", 18080, "123456", stageRoot);
+            Check(startedZone, "StartPullFromPeer should accept Zone-ID IPv6 syntax and attempt execution");
+
+            Godot.Collections.Dictionary? zoneResult = null;
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline)
+            {
+                Godot.Collections.Dictionary polled = client.PollPullResult();
+                if (polled.Count > 0)
+                {
+                    zoneResult = polled;
+                    break;
+                }
+                Thread.Sleep(20);
+            }
+
+            Check(zoneResult != null && !zoneResult["ok"].AsBool()
+                && !string.IsNullOrEmpty(zoneResult["error"].AsString()),
+                "Zone-ID IPv6 pull failure must report an error result instead of crashing background task");
+            Check(!client.IsPulling(),
+                "Zone-ID IPv6 pull failure must reset IsPulling/_inFlight to false");
+
+            // Find an unused loopback port and verify a subsequent pull can start cleanly.
+            var probeListener = new TcpListener(IPAddress.Loopback, 0);
+            probeListener.Start();
+            int unusedPort = ((IPEndPoint)probeListener.LocalEndpoint).Port;
+            probeListener.Stop();
+
+            bool restarted = client.StartPullFromPeer("127.0.0.1", unusedPort, "123456", stageRoot);
+            Check(restarted, "Subsequent StartPullFromPeer must succeed after Zone-ID IPv6 pull failure");
+            client.CancelPull();
+        }
+        finally
+        {
+            client.CancelPull();
+            client.Dispose();
+            try { Directory.Delete(stageRoot, true); } catch (IOException) { }
+        }
+    }
+
+    private void TestImportQueueLockedBatchAndCorruptRename()
+    {
+        string stageRoot = Path.Combine(Path.GetTempPath(), "lwsmf-b3-q-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(stageRoot);
+        try
+        {
+            var stageQ = new ImportStagingQueue();
+            stageQ.SetStagingRoot(stageRoot);
+            var stageRes = stageQ.StageBytes("batch_locked_b3", "test", "save_01.json",
+                Encoding.UTF8.GetBytes("{\"schema\":\"lwsmf.save\",\"schema_version\":3}"), "application/json");
+            Check(stageRes["ok"].AsBool(), "StageBytes setup failed for locked batch test");
+            string stagedPath = stageRes["staging_path"].AsString();
+
+            using (var lockStream = new FileStream(stagedPath, FileMode.Open, System.IO.FileAccess.ReadWrite, FileShare.None))
+            {
+                var whileLocked = stageQ.PollPendingBatches();
+                Check(whileLocked.Count == 0 && !string.IsNullOrEmpty(stageQ.LastError),
+                    "PollPendingBatches on exclusively locked staged file must not throw and must record LastError");
+                Check(!stageQ.LastError.Contains(stageRoot, StringComparison.OrdinalIgnoreCase)
+                    || PathRedactor.Redact(stageRoot) == stageRoot,
+                    "ImportStagingQueue.LastError on transient lock must be redacted");
+            }
+
+            var afterUnlock = stageQ.PollPendingBatches();
+            Check(afterUnlock.Count == 1,
+                "Transiently locked batch must survive in pending_imports.json and succeed on next poll");
+
+            // Corrupt pending_imports.json must be atomically moved once, not copied on every poll.
+            string indexPath = Path.Combine(stageRoot, ImportStagingQueue.IndexFileName);
+            File.WriteAllText(indexPath, "{not-json");
+            _ = stageQ.PollPendingBatches();
+            _ = stageQ.PollPendingBatches();
+            _ = stageQ.PollPendingBatches();
+            string[] corruptFiles = Directory.GetFiles(stageRoot, $"{ImportStagingQueue.IndexFileName}.corrupt.*");
+            Check(corruptFiles.Length == 1 && !File.Exists(indexPath),
+                $"Corrupt pending_imports.json must be moved once (found {corruptFiles.Length} backups)");
+        }
+        finally
+        {
+            try { Directory.Delete(stageRoot, true); } catch (IOException) { }
+        }
+    }
+
+    private void TestPathRedactorAndMediaPakDimensionCap(VmController bridge)
+    {
+        string winUserBase = "C:" + "\\Users\\Alice Smith";
+        string redactedWin = PathRedactor.Redact(winUserBase + "\\AppData\\save.json?token=123456");
+        Check(!redactedWin.Contains("Alice Smith", StringComparison.Ordinal)
+            && !redactedWin.Contains("123456", StringComparison.Ordinal)
+            && redactedWin.Contains("<USER_DIR>/", StringComparison.Ordinal)
+            && redactedWin.Contains("token=<REDACTED>", StringComparison.Ordinal),
+            "PathRedactor must redact Windows spaced user paths and tokens");
+
+        string wslUserBase = "/mnt/c/Us" + "ers/Bob Smith/x";
+        string redactedRoot = PathRedactor.Redact("io error at /root/.local/share and " + wslUserBase);
+        Check(!redactedRoot.Contains("/root", StringComparison.Ordinal)
+            && !redactedRoot.Contains("Bob Smith", StringComparison.Ordinal),
+            "PathRedactor must redact /root and /mnt/<drive>/Users paths");
+
+        bool loadedMissing = bridge.LoadPrograms(winUserBase + "\\missing_game\\programs.json");
+        Check(!loadedMissing && !bridge.LastError.Contains("Alice Smith", StringComparison.Ordinal),
+            "VmController.LoadPrograms must redact user paths in LastError");
+
+        // MediaPakReader must reject PNG IHDR exceeding 8192 dimension or 33,554,432 pixels before decoding.
+        string pakDir = Path.Combine(Path.GetTempPath(), "lwsmf-b3-pak-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(pakDir);
+        try
+        {
+            string oversizedPak = Path.Combine(pakDir, "oversized.pak");
+            byte[] fakeHugePng = new byte[32];
+            fakeHugePng[0] = 0x89; fakeHugePng[1] = 0x50; fakeHugePng[2] = 0x4E; fakeHugePng[3] = 0x47;
+            fakeHugePng[4] = 0x0D; fakeHugePng[5] = 0x0A; fakeHugePng[6] = 0x1A; fakeHugePng[7] = 0x0A;
+            fakeHugePng[12] = (byte)'I'; fakeHugePng[13] = (byte)'H'; fakeHugePng[14] = (byte)'D'; fakeHugePng[15] = (byte)'R';
+            BinaryPrimitives.WriteUInt32BigEndian(fakeHugePng.AsSpan(16, 4), 9000);
+            BinaryPrimitives.WriteUInt32BigEndian(fakeHugePng.AsSpan(20, 4), 100);
+            File.WriteAllBytes(oversizedPak, BuildSingleEntryMediaPak("picture/huge.png", fakeHugePng));
+
+            using var pak = new MediaPakReader();
+            Check(pak.Open(oversizedPak), "Oversized PNG synthetic pack must open");
+            using Image? img = pak.ReadImage("picture/huge.png");
+            Check(img == null && pak.LastError.Contains("cap", StringComparison.OrdinalIgnoreCase),
+                "MediaPakReader must reject images exceeding max dimension 8192");
+        }
+        finally
+        {
+            try { Directory.Delete(pakDir, true); } catch (IOException) { }
+        }
+    }
+
+    private static string SendRawHttpRequest(string host, int port, string rawRequest)
+    {
+        using var tcp = new TcpClient();
+        tcp.ReceiveTimeout = 5000;
+        tcp.SendTimeout = 5000;
+        tcp.Connect(host, port);
+        using NetworkStream ns = tcp.GetStream();
+        byte[] reqBytes = Encoding.UTF8.GetBytes(rawRequest);
+        ns.Write(reqBytes, 0, reqBytes.Length);
+        ns.Flush();
+        using var ms = new MemoryStream();
+        byte[] buf = new byte[4096];
+        while (true)
+        {
+            int n = ns.Read(buf, 0, buf.Length);
+            if (n <= 0) break;
+            ms.Write(buf, 0, n);
+        }
+        return Encoding.UTF8.GetString(ms.ToArray());
+    }
+
+    private static byte[] BuildSingleEntryMediaPak(string entryPath, byte[] payload)
+    {
+        const ulong HeaderSize = 32;
+        const int IndexFixed = 22;
+        byte[] pathBytes = Encoding.UTF8.GetBytes(entryPath);
+        int paddedPayloadLen = (payload.Length + 15) & ~15;
+        ulong indexOffset = HeaderSize + (ulong)paddedPayloadLen;
+        int indexSize = IndexFixed + pathBytes.Length;
+
+        byte[] encodedPayload = new byte[paddedPayloadLen];
+        payload.CopyTo(encodedPayload, 0);
+        MediaPakReader.XorBytes(encodedPayload.AsSpan(0, payload.Length), HeaderSize);
+
+        uint crc = ComputeCrc32(payload);
+        byte[] index = new byte[indexSize];
+        BinaryPrimitives.WriteUInt16LittleEndian(index.AsSpan(0, 2), (ushort)pathBytes.Length);
+        BinaryPrimitives.WriteUInt64LittleEndian(index.AsSpan(2, 8), HeaderSize);
+        BinaryPrimitives.WriteUInt64LittleEndian(index.AsSpan(10, 8), (ulong)payload.Length);
+        BinaryPrimitives.WriteUInt32LittleEndian(index.AsSpan(18, 4), crc);
+        pathBytes.CopyTo(index, IndexFixed);
+        MediaPakReader.XorBytes(index, indexOffset);
+
+        byte[] pak = new byte[(int)indexOffset + indexSize];
+        "WOLFMPK1"u8.CopyTo(pak);
+        BinaryPrimitives.WriteUInt16LittleEndian(pak.AsSpan(8, 2), 1);
+        BinaryPrimitives.WriteUInt16LittleEndian(pak.AsSpan(10, 2), 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(pak.AsSpan(12, 4), 1);
+        BinaryPrimitives.WriteUInt64LittleEndian(pak.AsSpan(16, 8), indexOffset);
+        BinaryPrimitives.WriteUInt64LittleEndian(pak.AsSpan(24, 8), (ulong)indexSize);
+        encodedPayload.CopyTo(pak, (int)HeaderSize);
+        index.CopyTo(pak, (int)indexOffset);
+        return pak;
+    }
+
+    private static uint ComputeCrc32(ReadOnlySpan<byte> data)
+    {
+        uint crc = 0xFFFFFFFFu;
+        for (int i = 0; i < data.Length; i++)
+        {
+            crc ^= data[i];
+            for (int b = 0; b < 8; b++)
+            {
+                crc = (crc & 1u) != 0 ? (crc >> 1) ^ 0xEDB88320u : (crc >> 1);
+            }
+        }
+        return ~crc;
     }
 
     private static async Task<string> ReadHttpRequestHeadAsync(NetworkStream ns, CancellationToken ct)
