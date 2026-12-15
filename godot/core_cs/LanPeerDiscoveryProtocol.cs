@@ -256,20 +256,25 @@ public static class LanPeerDiscoveryProtocol
 /// </summary>
 public sealed class LanPeerRegistry
 {
+    public const int DefaultMaxPeersPerIp = 4;
+
     private readonly object _gate = new();
-    private readonly Dictionary<string, LanPeerEntry> _peers = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string Ip, string DeviceId), LanPeerEntry> _peers = new();
     private readonly string _selfDeviceId;
     private readonly long _ttlMs;
     private readonly int _maxPeers;
+    private readonly int _maxPeersPerIp;
 
     public LanPeerRegistry(
         string selfDeviceId,
         long ttlMs = LanPeerDiscoveryProtocol.DefaultPeerTtlMs,
-        int maxPeers = LanPeerDiscoveryProtocol.DefaultMaxPeers)
+        int maxPeers = LanPeerDiscoveryProtocol.DefaultMaxPeers,
+        int maxPeersPerIp = DefaultMaxPeersPerIp)
     {
         _selfDeviceId = LanPeerDiscoveryProtocol.SanitizeAsciiId(selfDeviceId, LanPeerDiscoveryProtocol.MaxDeviceIdLength);
         _ttlMs = Math.Max(1000, ttlMs);
         _maxPeers = Math.Max(1, maxPeers);
+        _maxPeersPerIp = Math.Max(1, maxPeersPerIp);
     }
 
     public bool Upsert(LanPeerBeaconDto beacon, string senderIp, long nowUtcMs)
@@ -301,25 +306,48 @@ public sealed class LanPeerRegistry
             LastSeenUtcMs = nowUtcMs,
         };
 
+        var key = (normIp, deviceId);
         lock (_gate)
         {
             EvictExpiredUnsafe(nowUtcMs);
-            if (!_peers.ContainsKey(deviceId) && _peers.Count >= _maxPeers)
+            if (!_peers.ContainsKey(key))
             {
-                string? oldestId = null;
-                long oldestSeen = long.MaxValue;
+                int ipCount = 0;
+                (string Ip, string DeviceId)? oldestForIp = null;
+                long oldestForIpSeen = long.MaxValue;
                 foreach (var kv in _peers)
                 {
-                    if (kv.Value.LastSeenUtcMs < oldestSeen)
+                    if (string.Equals(kv.Key.Ip, normIp, StringComparison.Ordinal))
                     {
-                        oldestSeen = kv.Value.LastSeenUtcMs;
-                        oldestId = kv.Key;
+                        ipCount++;
+                        if (kv.Value.LastSeenUtcMs < oldestForIpSeen)
+                        {
+                            oldestForIpSeen = kv.Value.LastSeenUtcMs;
+                            oldestForIp = kv.Key;
+                        }
                     }
                 }
-                if (oldestId != null)
-                    _peers.Remove(oldestId);
+                if (ipCount >= _maxPeersPerIp && oldestForIp is { } evictIpKey)
+                {
+                    _peers.Remove(evictIpKey);
+                }
+                else if (_peers.Count >= _maxPeers)
+                {
+                    (string Ip, string DeviceId)? oldestKey = null;
+                    long oldestSeen = long.MaxValue;
+                    foreach (var kv in _peers)
+                    {
+                        if (kv.Value.LastSeenUtcMs < oldestSeen)
+                        {
+                            oldestSeen = kv.Value.LastSeenUtcMs;
+                            oldestKey = kv.Key;
+                        }
+                    }
+                    if (oldestKey is { } evictGlobalKey)
+                        _peers.Remove(evictGlobalKey);
+                }
             }
-            _peers[deviceId] = entry;
+            _peers[key] = entry;
             return true;
         }
     }
@@ -335,7 +363,10 @@ public sealed class LanPeerRegistry
                 int cmp = string.Compare(a.DeviceName, b.DeviceName, StringComparison.OrdinalIgnoreCase);
                 if (cmp != 0)
                     return cmp;
-                return string.CompareOrdinal(a.Ip, b.Ip);
+                cmp = string.CompareOrdinal(a.Ip, b.Ip);
+                if (cmp != 0)
+                    return cmp;
+                return string.CompareOrdinal(a.DeviceId, b.DeviceId);
             });
             return list;
         }
@@ -362,18 +393,18 @@ public sealed class LanPeerRegistry
     {
         if (_peers.Count == 0)
             return;
-        List<string>? expired = null;
+        List<(string Ip, string DeviceId)>? expired = null;
         foreach (var kv in _peers)
         {
             if (nowUtcMs - kv.Value.LastSeenUtcMs > _ttlMs)
             {
-                expired ??= new List<string>();
+                expired ??= new List<(string Ip, string DeviceId)>();
                 expired.Add(kv.Key);
             }
         }
         if (expired != null)
         {
-            foreach (string key in expired)
+            foreach (var key in expired)
                 _peers.Remove(key);
         }
     }

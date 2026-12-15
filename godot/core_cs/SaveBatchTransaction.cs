@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 
 namespace Lwsmf.Core;
 
@@ -21,6 +22,7 @@ internal sealed class SaveBatchTransaction
         public bool RollbackFailed { get; set; }
     }
 
+    private static readonly int[] RetryDelaysMs = [15, 45, 75];
     private readonly string _txId = Guid.NewGuid().ToString("N");
     private readonly List<StagedEntry> _entries = new();
     private readonly Dictionary<string, int> _indexByPath = new(
@@ -115,15 +117,23 @@ internal sealed class SaveBatchTransaction
             {
                 StagedEntry entry = _entries[i];
                 onBeforeCommit?.Invoke(entry.TargetPath);
-                File.Move(entry.StagePath, entry.TargetPath, overwrite: true);
+                MoveWithRetry(entry.StagePath, entry.TargetPath);
                 entry.Committed = true;
                 invalidateCache?.Invoke(entry.TargetPath);
             }
             committedAll = true;
         }
-        catch
+        catch (Exception commitEx)
         {
-            Rollback(invalidateCache);
+            List<Exception>? rollbackErrors = Rollback(invalidateCache);
+            if (rollbackErrors is { Count: > 0 })
+            {
+                var all = new List<Exception>(1 + rollbackErrors.Count) { commitEx };
+                all.AddRange(rollbackErrors);
+                throw new IOException(
+                    $"{commitEx.Message} (rollback failed for {rollbackErrors.Count} file(s): {rollbackErrors[0].Message})",
+                    new AggregateException(all));
+            }
             throw;
         }
         finally
@@ -140,8 +150,9 @@ internal sealed class SaveBatchTransaction
         }
     }
 
-    private void Rollback(Action<string>? invalidateCache)
+    private List<Exception>? Rollback(Action<string>? invalidateCache)
     {
+        List<Exception>? errors = null;
         for (int i = _entries.Count - 1; i >= 0; i--)
         {
             StagedEntry entry = _entries[i];
@@ -152,28 +163,95 @@ internal sealed class SaveBatchTransaction
                 {
                     if (File.Exists(entry.BackupPath))
                     {
-                        File.Move(entry.BackupPath, entry.TargetPath, overwrite: true);
+                        MoveWithRetry(entry.BackupPath, entry.TargetPath);
                     }
                     else
                     {
                         entry.RollbackFailed = true;
+                        string label = RedactPathLabel(entry.TargetPath);
+                        string bakLabel = RedactPathLabel(entry.BackupPath);
                         Console.Error.WriteLine(
-                            $"[SaveBatchTransaction] rollback backup missing for '{entry.TargetPath}': '{entry.BackupPath}'");
+                            $"[SaveBatchTransaction] rollback backup missing for '{label}': '{bakLabel}'");
+                        errors ??= new List<Exception>();
+                        errors.Add(new IOException($"rollback backup missing for '{label}'"));
                     }
                 }
                 else if (File.Exists(entry.TargetPath))
                 {
-                    File.Delete(entry.TargetPath);
+                    DeleteWithRetry(entry.TargetPath);
                 }
             }
             catch (Exception ex)
             {
                 entry.RollbackFailed = true;
+                string label = RedactPathLabel(entry.TargetPath);
+                string bakLabel = RedactPathLabel(entry.BackupPath);
+                string safeMessage = RedactErrorMessage(ex.Message, entry);
                 Console.Error.WriteLine(
-                    $"[SaveBatchTransaction] rollback failed for '{entry.TargetPath}' (backup preserved at '{entry.BackupPath}'): {ex.Message}");
+                    $"[SaveBatchTransaction] rollback failed for '{label}' (backup preserved at '{bakLabel}'): {safeMessage}");
+                errors ??= new List<Exception>();
+                errors.Add(new IOException($"rollback failed for '{label}': {safeMessage}", ex));
             }
             invalidateCache?.Invoke(entry.TargetPath);
         }
+        return errors;
+    }
+
+    private static void MoveWithRetry(string sourcePath, string destPath)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                File.Move(sourcePath, destPath, overwrite: true);
+                return;
+            }
+            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException)
+                                       && attempt < RetryDelaysMs.Length
+                                       && File.Exists(sourcePath))
+            {
+                Thread.Sleep(RetryDelaysMs[attempt]);
+            }
+        }
+    }
+
+    private static void DeleteWithRetry(string path)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                if (!File.Exists(path)) return;
+                File.Delete(path);
+                return;
+            }
+            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException)
+                                       && attempt < RetryDelaysMs.Length)
+            {
+                Thread.Sleep(RetryDelaysMs[attempt]);
+            }
+        }
+    }
+
+    private static string RedactPathLabel(string path)
+    {
+        string leaf = Path.GetFileName(path);
+        return string.IsNullOrEmpty(leaf) ? "<file>" : leaf;
+    }
+
+    private static string RedactErrorMessage(string? message, StagedEntry entry)
+    {
+        if (string.IsNullOrEmpty(message)) return "I/O error";
+        string clean = message;
+        foreach (string path in new[] { entry.TargetPath, entry.BackupPath, entry.StagePath })
+        {
+            if (!string.IsNullOrEmpty(path))
+                clean = clean.Replace(path, RedactPathLabel(path), StringComparison.OrdinalIgnoreCase);
+            string? dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir))
+                clean = clean.Replace(dir, "<dir>", StringComparison.OrdinalIgnoreCase);
+        }
+        return clean;
     }
 
     private static void CopyFileAndFlush(string sourcePath, string destPath)

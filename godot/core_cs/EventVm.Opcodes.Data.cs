@@ -125,9 +125,11 @@ public sealed partial class EventVm
         };
     }
 
+    public const int MaxStringChars = 1024 * 1024;
+
     public void StoreStr(Instance inst, int raw, string value)
     {
-        value ??= "";
+        value = ClampStringLength(value ?? "");
         var magic = Magic.Decode(raw);
         switch (magic.Kind)
         {
@@ -279,8 +281,12 @@ public sealed partial class EventVm
                         StoreStr(inst, target, ReadCase122Source(stringSource, slot, inst));
                         break;
                     case 0x0100:
-                        StoreStr(inst, target, EvalStr(target, inst) + ReadCase122Source(stringSource, slot, inst));
+                    {
+                        string current = EvalStr(target, inst);
+                        string suffix = ReadCase122Source(stringSource, slot, inst);
+                        StoreStr(inst, target, AppendBounded(current, suffix, MaxStringChars));
                         break;
+                    }
                     case 0x0200:
                     {
                         SplitFirstLine(ReadCase122Source(stringSource, slot, inst), out string line, out string rest);
@@ -340,7 +346,7 @@ public sealed partial class EventVm
                         string from = ExpandSlotString(slot, 0, inst);
                         string to = ExpandSlotString(slot, 1, inst);
                         string text = EvalStr(target, inst);
-                        string replaced = string.IsNullOrEmpty(from) ? text : text.Replace(from, to);
+                        string replaced = string.IsNullOrEmpty(from) ? text : ReplaceBounded(text, from, to, MaxStringChars);
                         StoreStr(inst, target, replaced);
                         break;
                     }
@@ -589,6 +595,49 @@ public sealed partial class EventVm
                 signal = Signal.None;
                 return false;
         }
+    }
+
+    private static string ClampStringLength(string value) =>
+        value.Length <= MaxStringChars ? value : value.Substring(0, MaxStringChars);
+
+    private static string AppendBounded(string current, string suffix, int maxChars)
+    {
+        if (current.Length >= maxChars) return ClampStringLength(current);
+        if (suffix.Length == 0) return current;
+        int remaining = maxChars - current.Length;
+        return suffix.Length <= remaining
+            ? current + suffix
+            : string.Concat(current, suffix.AsSpan(0, remaining));
+    }
+
+    private static string ReplaceBounded(string text, string from, string to, int maxChars)
+    {
+        if (text.Length == 0 || from.Length == 0) return ClampStringLength(text);
+        int idx = text.IndexOf(from, StringComparison.Ordinal);
+        if (idx < 0) return ClampStringLength(text);
+
+        var sb = new System.Text.StringBuilder(Math.Min(text.Length, maxChars));
+        int pos = 0;
+        while (idx >= 0 && sb.Length < maxChars)
+        {
+            int sliceLen = Math.Min(idx - pos, maxChars - sb.Length);
+            if (sliceLen > 0) sb.Append(text, pos, sliceLen);
+            if (sb.Length >= maxChars) break;
+            if (to.Length > 0)
+            {
+                int addLen = Math.Min(to.Length, maxChars - sb.Length);
+                sb.Append(to, 0, addLen);
+            }
+            pos = idx + from.Length;
+            if (sb.Length >= maxChars) break;
+            idx = text.IndexOf(from, pos, StringComparison.Ordinal);
+        }
+        if (pos < text.Length && sb.Length < maxChars)
+        {
+            int tailLen = Math.Min(text.Length - pos, maxChars - sb.Length);
+            sb.Append(text, pos, tailLen);
+        }
+        return sb.ToString();
     }
 
     private string ExpandSlotString(Slot slot, int idx, Instance inst) =>

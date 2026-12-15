@@ -7,6 +7,7 @@ namespace Lwsmf.Core;
 
 public static class ProgramLoader
 {
+    public const int MaxPagesPerEvent = 1024;
     // ---- shared artifact cache ------------------------------------------
     // Parse programs.json once per path (keyed by size and mtime) into compact
     // C# dictionaries and dispose the JsonDocument immediately so the ~50 MB
@@ -294,13 +295,16 @@ public static class ProgramLoader
             int eventId = elem.TryGetProperty("id", out var eid) ? eid.GetInt32() : 0;
             if (!byId.TryGetValue(eventId, out var def))
             {
+                int pageCount = elem.TryGetProperty("page_count", out var epc) ? epc.GetInt32() : 1;
+                if (pageCount < 0 || pageCount > MaxPagesPerEvent)
+                    throw new InvalidDataException($"Map {map.Id} event {eventId} page_count {pageCount} out of bounds (max {MaxPagesPerEvent}).");
                 def = new MapEventDef
                 {
                     Id = eventId,
                     Name = Join(elem, "title", "event_name"),
                     X = elem.TryGetProperty("x", out var ex) ? ex.GetInt32() : 0,
                     Y = elem.TryGetProperty("y", out var ey) ? ey.GetInt32() : 0,
-                    PageCount = elem.TryGetProperty("page_count", out var epc) ? epc.GetInt32() : 1,
+                    PageCount = pageCount,
                     Graphic = elem.TryGetProperty("graphic", out var eg) ? eg.GetString() ?? "" : ""
                 };
                 byId[eventId] = def;
@@ -309,6 +313,8 @@ public static class ProgramLoader
 
             int pageIndex = elem.TryGetProperty("page", out var ep) ? ep.GetInt32() : 0;
             if (pageIndex < 0) continue;
+            if (pageIndex >= MaxPagesPerEvent)
+                throw new InvalidDataException($"Map {map.Id} event {eventId} page {pageIndex} out of bounds (max {MaxPagesPerEvent - 1}).");
             while (def.Pages.Count <= pageIndex) def.Pages.Add(new MapEventPage());
 
             var page = new MapEventPage
@@ -360,7 +366,8 @@ public static class ProgramLoader
 
         foreach (var def in map.Events)
         {
-            while (def.Pages.Count < def.PageCount) def.Pages.Add(new MapEventPage());
+            int targetPages = Math.Min(def.PageCount, MaxPagesPerEvent);
+            while (def.Pages.Count < targetPages) def.Pages.Add(new MapEventPage());
         }
 
         return new ParsedMap { Id = map.Id, File = map.File, Definition = map, Events = rawEvents };

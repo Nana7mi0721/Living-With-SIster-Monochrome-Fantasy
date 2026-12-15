@@ -161,6 +161,10 @@ public sealed class WolfArchiveReader : IDisposable
             throw new ObjectDisposedException(nameof(WolfArchiveReader));
         if (entry.DataSize > (ulong)MaxEntryBytes)
             throw new InvalidDataException($"Entry '{entry.RelativePath}' exceeds maximum read size ({entry.DataSize} bytes).");
+        if (entry.PressDataSize != NoCompress && entry.PressDataSize > (ulong)MaxEntryBytes)
+            throw new InvalidDataException($"Entry '{entry.RelativePath}' compressed size exceeds maximum read size ({entry.PressDataSize} bytes).");
+        if (entry.HuffPressDataSize != NoCompress && entry.HuffPressDataSize > (ulong)MaxEntryBytes)
+            throw new InvalidDataException($"Entry '{entry.RelativePath}' Huffman size exceeds maximum read size ({entry.HuffPressDataSize} bytes).");
 
         if (entry.DataSize == 0)
             return Array.Empty<byte>();
@@ -170,9 +174,16 @@ public sealed class WolfArchiveReader : IDisposable
             if (_disposed)
                 throw new ObjectDisposedException(nameof(WolfArchiveReader));
 
-            if (Version >= 8)
-                return ReadEntryV8Locked(entry);
-            return ReadEntryV6Locked(entry);
+            try
+            {
+                if (Version >= 8)
+                    return ReadEntryV8Locked(entry);
+                return ReadEntryV6Locked(entry);
+            }
+            catch (OverflowException ex)
+            {
+                throw new InvalidDataException($"Entry '{entry.RelativePath}' size or offset overflow.", ex);
+            }
         }
     }
 
@@ -520,12 +531,19 @@ public sealed class WolfArchiveReader : IDisposable
             throw new InvalidDataException($"Invalid DXArchive magic: 0x{magic:X4}.");
 
         Version = version;
-        if (version == 8)
-            ParseV8();
-        else if (version == 6 || version == 7)
-            ParseV6OrV7();
-        else
-            throw new InvalidDataException($"Unsupported DXArchive version: {version}.");
+        try
+        {
+            if (version == 8)
+                ParseV8();
+            else if (version == 6 || version == 7)
+                ParseV6OrV7();
+            else
+                throw new InvalidDataException($"Unsupported DXArchive version: {version}.");
+        }
+        catch (OverflowException ex)
+        {
+            throw new InvalidDataException("DXArchive header offset or size overflow.", ex);
+        }
     }
 
     private void ParseV8()
@@ -897,9 +915,11 @@ public sealed class WolfArchiveReader : IDisposable
     private byte[] ReadEntryV8Locked(WolfArchiveEntry entry)
     {
         byte[] perFileKey = IsEncrypted ? DerivePerFileKeyV8(entry) : Array.Empty<byte>();
-        long dataOffset = checked((long)(_dataStartAddress + entry.DataAddress));
+        ulong rawOffset = checked(_dataStartAddress + entry.DataAddress);
+        long dataOffset = checked((long)rawOffset);
         if (dataOffset < 0 || dataOffset > _stream.Length)
             throw new InvalidDataException($"Entry '{entry.RelativePath}' offset out of bounds.");
+        long remaining = _stream.Length - dataOffset;
 
         bool hasLz = entry.PressDataSize != NoCompress;
         bool hasHuff = entry.HuffPressDataSize != NoCompress;
@@ -909,6 +929,8 @@ public sealed class WolfArchiveReader : IDisposable
         if (!hasLz && !hasHuff)
         {
             // Branch A: uncompressed
+            if (entry.DataSize > (ulong)remaining)
+                throw new InvalidDataException($"Entry '{entry.RelativePath}' exceeds remaining archive bytes.");
             int len = checked((int)entry.DataSize);
             result = ReadExactAt(dataOffset, len);
             if (IsEncrypted)
@@ -917,6 +939,8 @@ public sealed class WolfArchiveReader : IDisposable
         else if (hasLz && !hasHuff)
         {
             // Branch B: LZ only
+            if (entry.PressDataSize > (ulong)MaxEntryBytes || entry.PressDataSize > (ulong)remaining)
+                throw new InvalidDataException($"Entry '{entry.RelativePath}' compressed size out of bounds ({entry.PressDataSize} bytes).");
             int pressLen = checked((int)entry.PressDataSize);
             byte[] compressed = ReadExactAt(dataOffset, pressLen);
             if (IsEncrypted)
@@ -926,6 +950,10 @@ public sealed class WolfArchiveReader : IDisposable
         else if (hasLz && hasHuff)
         {
             // Branch C: Huffman + LZ (with optional head/tail split)
+            if (entry.HuffPressDataSize > (ulong)MaxEntryBytes || entry.HuffPressDataSize > (ulong)remaining)
+                throw new InvalidDataException($"Entry '{entry.RelativePath}' Huffman size out of bounds ({entry.HuffPressDataSize} bytes).");
+            if (entry.PressDataSize > (ulong)MaxEntryBytes)
+                throw new InvalidDataException($"Entry '{entry.RelativePath}' compressed size exceeds maximum ({entry.PressDataSize} bytes).");
             int huffLen = checked((int)entry.HuffPressDataSize);
             byte[] huffIn = ReadExactAt(dataOffset, huffLen);
             if (IsEncrypted)
@@ -935,13 +963,16 @@ public sealed class WolfArchiveReader : IDisposable
             if (HuffmanEncodeKB != 0xFF && entry.PressDataSize > (ulong)(hBytes * 2))
             {
                 int pressLen = checked((int)entry.PressDataSize);
+                int midLen = checked(pressLen - hBytes * 2);
+                long afterHuff = checked(dataOffset + huffLen);
+                if (midLen < 0 || afterHuff > _stream.Length || midLen > _stream.Length - afterHuff)
+                    throw new InvalidDataException($"Entry '{entry.RelativePath}' compressed mid-span exceeds remaining archive bytes.");
                 if (huffOut.Length < hBytes * 2)
                     throw new InvalidDataException($"Entry '{entry.RelativePath}' Huffman head/tail output too small.");
 
                 byte[] lzIn = new byte[pressLen];
                 Buffer.BlockCopy(huffOut, 0, lzIn, 0, hBytes);
-                int midLen = pressLen - hBytes * 2;
-                byte[] mid = ReadExactAt(dataOffset + huffLen, midLen);
+                byte[] mid = ReadExactAt(afterHuff, midLen);
                 if (IsEncrypted)
                     KeyConvV8(mid, perFileKey, (long)entry.DataSize + huffLen);
                 Buffer.BlockCopy(mid, 0, lzIn, hBytes, midLen);
@@ -956,6 +987,8 @@ public sealed class WolfArchiveReader : IDisposable
         else
         {
             // Branch D: Huffman only (with optional head/tail split)
+            if (entry.HuffPressDataSize > (ulong)MaxEntryBytes || entry.HuffPressDataSize > (ulong)remaining)
+                throw new InvalidDataException($"Entry '{entry.RelativePath}' Huffman size out of bounds ({entry.HuffPressDataSize} bytes).");
             int huffLen = checked((int)entry.HuffPressDataSize);
             byte[] huffIn = ReadExactAt(dataOffset, huffLen);
             if (IsEncrypted)
@@ -965,13 +998,16 @@ public sealed class WolfArchiveReader : IDisposable
             if (HuffmanEncodeKB != 0xFF && entry.DataSize > (ulong)(hBytes * 2))
             {
                 int outLen = checked((int)entry.DataSize);
+                int midLen = checked(outLen - hBytes * 2);
+                long afterHuff = checked(dataOffset + huffLen);
+                if (midLen < 0 || afterHuff > _stream.Length || midLen > _stream.Length - afterHuff)
+                    throw new InvalidDataException($"Entry '{entry.RelativePath}' mid-span exceeds remaining archive bytes.");
                 if (huffOut.Length < hBytes * 2)
                     throw new InvalidDataException($"Entry '{entry.RelativePath}' Huffman head/tail output too small.");
 
                 result = new byte[outLen];
                 Buffer.BlockCopy(huffOut, 0, result, 0, hBytes);
-                int midLen = outLen - hBytes * 2;
-                byte[] mid = ReadExactAt(dataOffset + huffLen, midLen);
+                byte[] mid = ReadExactAt(afterHuff, midLen);
                 if (IsEncrypted)
                     KeyConvV8(mid, perFileKey, (long)entry.DataSize + huffLen);
                 Buffer.BlockCopy(mid, 0, result, hBytes, midLen);
@@ -991,15 +1027,23 @@ public sealed class WolfArchiveReader : IDisposable
 
     private byte[] ReadEntryV6Locked(WolfArchiveEntry entry)
     {
-        long dataOffset = checked((long)(_dataStartAddress + entry.DataAddress));
+        ulong rawOffset = checked(_dataStartAddress + entry.DataAddress);
+        long dataOffset = checked((long)rawOffset);
+        if (dataOffset < 0 || dataOffset > _stream.Length)
+            throw new InvalidDataException($"Entry '{entry.RelativePath}' offset out of bounds.");
+        long remaining = _stream.Length - dataOffset;
         if (entry.PressDataSize == NoCompress)
         {
+            if (entry.DataSize > (ulong)remaining)
+                throw new InvalidDataException($"Entry '{entry.RelativePath}' exceeds remaining archive bytes.");
             byte[] buf = ReadExactAt(dataOffset, checked((int)entry.DataSize));
             if (IsEncrypted)
                 KeyConvV6(buf, _globalKey, 0);
             return buf;
         }
 
+        if (entry.PressDataSize > (ulong)MaxEntryBytes || entry.PressDataSize > (ulong)remaining)
+            throw new InvalidDataException($"Entry '{entry.RelativePath}' compressed size out of bounds ({entry.PressDataSize} bytes).");
         byte[] press = ReadExactAt(dataOffset, checked((int)entry.PressDataSize));
         if (IsEncrypted)
             KeyConvV6(press, _globalKey, 0);

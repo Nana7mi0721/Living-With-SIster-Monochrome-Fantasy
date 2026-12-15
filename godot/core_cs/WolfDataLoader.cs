@@ -308,6 +308,7 @@ public static class WolfDataLoader
         const uint MaxDbTypes = 1024;
         const uint MaxDbFieldsPerType = 2048;
         const uint MaxDbRowsPerType = 65_536;
+        const uint MaxZeroFieldDbRowsPerType = 4096;
         const long MaxTotalDbRows = 200_000;
         const long MaxTotalDbCells = 4_000_000;
 
@@ -355,6 +356,8 @@ public static class WolfDataLoader
             uint rowCount = r.ReadU32();
             if (rowCount > MaxDbRowsPerType)
                 throw new InvalidDataException($"Database type {t} row count unreasonable: {rowCount}.");
+            if (numCols == 0 && strCols == 0 && rowCount > MaxZeroFieldDbRowsPerType)
+                throw new InvalidDataException($"Database type {t} zero-field row count exceeds limit ({MaxZeroFieldDbRowsPerType}): {rowCount}.");
             totalRows += rowCount;
             if (totalRows > MaxTotalDbRows)
                 throw new InvalidDataException($"Database total row count exceeds limit ({MaxTotalDbRows}).");

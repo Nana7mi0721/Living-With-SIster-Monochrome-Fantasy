@@ -128,8 +128,22 @@ internal sealed class SaveSlotStore
     public CachedSaveEntry ReadCachedSave(string path)
     {
         string key = NormalizeCacheKey(path);
-        TryReadFileStamp(key, out bool mainExists, out long mainLen, out long mainTicks);
-        TryReadFileStamp(key + ".bak", out bool bakExists, out long bakLen, out long bakTicks);
+        TryReadFileStamp(key, out bool mainExists, out long mainLen, out long mainTicks, out bool mainStampIoError);
+        TryReadFileStamp(key + ".bak", out bool bakExists, out long bakLen, out long bakTicks, out bool bakStampIoError);
+
+        if (mainStampIoError || bakStampIoError)
+        {
+            return new CachedSaveEntry
+            {
+                Exists = false,
+                MainLength = mainLen,
+                MainWriteTicks = mainTicks,
+                BakLength = bakLen,
+                BakWriteTicks = bakTicks,
+                State = null,
+                OverlayIndex = null,
+            };
+        }
 
         if (_saveReadCache.TryGetValue(key, out CachedSaveEntry? cached)
             && cached.MainLength == mainLen
@@ -148,11 +162,8 @@ internal sealed class SaveSlotStore
         SaveState? state = null;
         if (mainExists || bakExists)
         {
-            try
-            {
-                state = SaveCodec.Read(key);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            SaveReadResult readResult = SaveCodec.ReadWithSource(key);
+            if (readResult.Status == SaveReadStatus.IoError)
             {
                 // Do not populate _saveReadCache on transient I/O errors so later op221 probes retry.
                 return new CachedSaveEntry
@@ -166,6 +177,7 @@ internal sealed class SaveSlotStore
                     OverlayIndex = null,
                 };
             }
+            state = readResult.State;
         }
 
         var entry = new CachedSaveEntry
@@ -182,7 +194,7 @@ internal sealed class SaveSlotStore
         return entry;
     }
 
-    private static void TryReadFileStamp(string filePath, out bool exists, out long length, out long writeTicks)
+    private static void TryReadFileStamp(string filePath, out bool exists, out long length, out long writeTicks, out bool ioError)
     {
         try
         {
@@ -192,11 +204,14 @@ internal sealed class SaveSlotStore
                 exists = true;
                 length = info.Length;
                 writeTicks = info.LastWriteTimeUtc.Ticks;
+                ioError = false;
                 return;
             }
+            ioError = false;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            ioError = true;
         }
         exists = false;
         length = -1;

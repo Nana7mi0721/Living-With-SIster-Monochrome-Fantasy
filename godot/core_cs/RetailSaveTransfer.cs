@@ -13,6 +13,7 @@ namespace Lwsmf.Core;
 internal sealed class RetailSaveTransfer
 {
     public const int MaxVisibleSaveSlots = 32;
+    public const long MaxBatchDecompressedBytes = 32L * 1024L * 1024L;
 
     private readonly IVmSession _vm;
     private readonly string _dataPath;
@@ -343,6 +344,41 @@ internal sealed class RetailSaveTransfer
             error = "batch retail export failed: " + ex.Message;
             return false;
         }
+    }
+
+    private static bool TryDecompressWithinBundleBudget(
+        string payload,
+        ref long totalDecompressedBytes,
+        out string? decompressed,
+        out string budgetError)
+    {
+        decompressed = null;
+        budgetError = "";
+        long remainingBytes = MaxBatchDecompressedBytes - totalDecompressedBytes;
+        int allowedChars = (int)Math.Min(LzStringCodec.DefaultMaxOutputChars, remainingBytes / sizeof(char));
+        if (allowedChars <= 0)
+        {
+            budgetError = $"exceeds batch decompression budget ({MaxBatchDecompressedBytes} bytes)";
+            return false;
+        }
+        string? result = LzStringCodec.DecompressFromBase64(payload, allowedChars);
+        if (string.IsNullOrEmpty(result))
+        {
+            if (allowedChars < LzStringCodec.DefaultMaxOutputChars)
+            {
+                budgetError = $"failed LZString decompression or exceeds batch decompression budget ({MaxBatchDecompressedBytes} bytes)";
+            }
+            return false;
+        }
+        long byteCount = (long)result.Length * sizeof(char);
+        if (totalDecompressedBytes + byteCount > MaxBatchDecompressedBytes)
+        {
+            budgetError = $"exceeds batch decompression budget ({MaxBatchDecompressedBytes} bytes)";
+            return false;
+        }
+        totalDecompressedBytes += byteCount;
+        decompressed = result;
+        return true;
     }
 
     private static string? ResolveExistingFileCaseInsensitive(string dir, string fileName)
@@ -706,14 +742,19 @@ internal sealed class RetailSaveTransfer
         if (adapter.FormatId == SaveFormatIds.HboxRmmv)
         {
             // Preserve existing System.json progress while storing HBOX RPG Common payload.
-            SaveState? existing = SaveCodec.Read(systemPath);
-            if (existing != null)
+            SaveReadResult sysRead = SaveCodec.ReadWithSource(systemPath);
+            if (sysRead.Status != SaveReadStatus.Ok && sysRead.Status != SaveReadStatus.NotFound)
             {
-                existing.OpaquePayloadBase64 = imported.State.OpaquePayloadBase64;
-                existing.SourceFormat = imported.State.SourceFormat;
-                existing.SourceVersion = imported.State.SourceVersion;
-                existing.SavedAt = DateTime.UtcNow.ToString("o");
-                finalState = existing;
+                error = $"cannot merge HBOX RPG Common into unreadable/corrupt {Path.GetFileName(systemPath)}: " + sysRead.Error;
+                return false;
+            }
+            if (sysRead.State != null)
+            {
+                sysRead.State.OpaquePayloadBase64 = imported.State.OpaquePayloadBase64;
+                sysRead.State.SourceFormat = imported.State.SourceFormat;
+                sysRead.State.SourceVersion = imported.State.SourceVersion;
+                sysRead.State.SavedAt = DateTime.UtcNow.ToString("o");
+                finalState = sysRead.State;
             }
         }
 
@@ -775,21 +816,23 @@ internal sealed class RetailSaveTransfer
         string systemPath = _saveStore.ResolveSaveTarget(new SaveTarget("Save/System.sav"));
         SaveState? pendingSystemState = null;
         Dictionary<int, int>? commonVars = null;
+        long totalDecompressedBytes = 0;
         if (!string.IsNullOrEmpty(commonPayload))
         {
-            string? decCommon = LzStringCodec.DecompressFromBase64(commonPayload);
-            if (string.IsNullOrEmpty(decCommon))
+            if (!TryDecompressWithinBundleBudget(commonPayload, ref totalDecompressedBytes, out string? decCommon, out string budgetErr))
             {
-                error = "HBOX bundle RPG Common failed LZString decompression";
+                error = string.IsNullOrEmpty(budgetErr)
+                    ? "HBOX bundle RPG Common failed LZString decompression"
+                    : $"HBOX bundle RPG Common {budgetErr}";
                 return false;
             }
-            if (!HboxVariableMap.TryParseCommonVariables(decCommon, out Dictionary<int, int> parsedCommon, out _))
+            if (!HboxVariableMap.TryParseCommonVariables(decCommon!, out Dictionary<int, int> parsedCommon, out _))
             {
                 error = "HBOX bundle RPG Common missing valid gameVariables object";
                 return false;
             }
             commonVars = parsedCommon;
-            SaveImportResult commonImport = SaveFormatRegistry.HboxRmmv.ImportCommonJson(decCommon, new SaveImportContext
+            SaveImportResult commonImport = SaveFormatRegistry.HboxRmmv.ImportCommonJson(decCommon!, new SaveImportContext
             {
                 IsSystem = true,
                 FileName = "RPG Common"
@@ -829,13 +872,14 @@ internal sealed class RetailSaveTransfer
                 skippedSlots.Add(slot);
                 continue;
             }
-            string? decSlot = LzStringCodec.DecompressFromBase64(slotPayloads[slot]);
-            if (string.IsNullOrEmpty(decSlot))
+            if (!TryDecompressWithinBundleBudget(slotPayloads[slot], ref totalDecompressedBytes, out string? decSlot, out string slotBudgetErr))
             {
-                error = $"HBOX bundle slot {slot} failed LZString decompression";
+                error = string.IsNullOrEmpty(slotBudgetErr)
+                    ? $"HBOX bundle slot {slot} failed LZString decompression"
+                    : $"HBOX bundle slot {slot} {slotBudgetErr}";
                 return false;
             }
-            SaveImportResult slotRes = SaveFormatRegistry.HboxRmmv.ImportSlotJson(decSlot, new SaveImportContext
+            SaveImportResult slotRes = SaveFormatRegistry.HboxRmmv.ImportSlotJson(decSlot!, new SaveImportContext
             {
                 Database = _vm.DatabaseStore,
                 SlotIndex = slot - 1,
@@ -859,6 +903,10 @@ internal sealed class RetailSaveTransfer
             if (!SaveSlotStore.ValidateSaveState(slotRes.State, out string slotValError))
             {
                 error = $"HBOX bundle slot {slot} failed validation: " + slotValError;
+                return false;
+            }
+            if (!ValidateImportMapExists(slotRes.State, out error))
+            {
                 return false;
             }
             preparedSlots.Add((slot, slotRes.State));

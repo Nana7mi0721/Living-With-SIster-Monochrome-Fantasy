@@ -733,7 +733,10 @@ public sealed class GameSession
         {
             mapInstOwners.TryGetValue(inst.Id, out MapEventState? owner);
             bool childDropped = inst.Wait.Kind == WaitStateKind.Child
-                && !persistedIds.Contains(inst.Wait.ChildId);
+                && (inst.Wait.ChildId <= 0 || inst.Wait.ChildId == inst.Id || !persistedIds.Contains(inst.Wait.ChildId));
+            int? parentId = inst.ParentId is int pid && pid != inst.Id && persistedIds.Contains(pid)
+                ? pid
+                : null;
             if (!childDropped)
             {
                 if (inst.Wait.Kind == WaitStateKind.Message) hasMessageWait = true;
@@ -742,7 +745,7 @@ public sealed class GameSession
             var saved = new SavedInstance
             {
                 Id = inst.Id,
-                ParentId = inst.ParentId,
+                ParentId = parentId,
                 EventId = inst.EventId,
                 Pc = inst.Pc,
                 ReturnTo = inst.ReturnTo,
@@ -1606,10 +1609,17 @@ public sealed class GameSession
     {
         var savedById = new Dictionary<int, SavedInstance>(state.Instances.Count);
         foreach (SavedInstance saved in state.Instances) savedById[saved.Id] = saved;
+        var droppedIds = new HashSet<int>();
+        var restoredIds = new HashSet<int>(state.Instances.Count);
+        var pending = new List<(SavedInstance Saved, Program Program, bool IsParallel, bool RetainAfterFinish, SelfBankPolicy SelfPolicy)>(state.Instances.Count);
         int droppedCount = 0;
         foreach (SavedInstance saved in state.Instances)
         {
-            if (HasSaveUiAncestor(saved, savedById)) continue;
+            if (HasSaveUiAncestor(saved, savedById))
+            {
+                droppedIds.Add(saved.Id);
+                continue;
+            }
             bool isParallel = false;
             bool retainAfterFinish = false;
             Program? program = null;
@@ -1637,6 +1647,7 @@ public sealed class GameSession
                 string detail = $"instance={saved.Id} kind={saved.Kind} event={saved.EventId} page={saved.Page} missing";
                 Console.Error.WriteLine($"[Session] cannot restore instance {saved.Id}: program {saved.EventId} page {saved.Page}");
                 audit?.DroppedCoroutines.Add(detail);
+                droppedIds.Add(saved.Id);
                 droppedCount++;
                 continue;
             }
@@ -1646,6 +1657,7 @@ public sealed class GameSession
                 string detail = $"instance={saved.Id} kind={saved.Kind} event={saved.EventId} pc={saved.Pc} len={program.Len}";
                 Console.Error.WriteLine($"[Session] cannot restore instance {saved.Id}: pc {saved.Pc} outside program {saved.EventId} (len {program.Len})");
                 audit?.DroppedCoroutines.Add(detail);
+                droppedIds.Add(saved.Id);
                 droppedCount++;
                 continue;
             }
@@ -1654,17 +1666,28 @@ public sealed class GameSession
                 ? (SelfBankPolicy)sp
                 : SelfBankPolicy.PersistentAll;
 
+            restoredIds.Add(saved.Id);
+            pending.Add((saved, program, isParallel, retainAfterFinish, selfPolicy));
+        }
+
+        foreach (var item in pending)
+        {
+            SavedInstance saved = item.Saved;
+            // Clear dangling ParentId pointing to dropped or absent instances so future saves pass SaveCodec.Validate().
+            int? parentId = saved.ParentId is int pid && pid != saved.Id && !droppedIds.Contains(pid) && restoredIds.Contains(pid)
+                ? pid
+                : null;
             var inst = new Instance
             {
                 Id = saved.Id,
-                ParentId = saved.ParentId,
+                ParentId = parentId,
                 EventId = saved.EventId,
-                Program = program,
+                Program = item.Program,
                 Pc = saved.Pc,
                 ReturnTo = saved.ReturnTo,
-                SelfPolicy = selfPolicy,
-                IsParallel = isParallel,
-                RetainAfterFinish = retainAfterFinish
+                SelfPolicy = item.SelfPolicy,
+                IsParallel = item.IsParallel,
+                RetainAfterFinish = item.RetainAfterFinish
             };
             inst.Wait.Kind = (WaitStateKind)saved.WaitKind;
             inst.Wait.Frames = saved.WaitFrames;

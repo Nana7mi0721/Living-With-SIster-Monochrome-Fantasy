@@ -1194,8 +1194,8 @@ public sealed class GameDatabase
     private bool RowExists(DbContainer container, int dbType, int row)
         => row >= 0 && row < RowCount(container, dbType);
 
-    private static bool IsTextDestination(int? destination)
-        => destination is >= Magic.StrBase and < Magic.StrBase + 1_000_000;
+    internal static bool IsTextDestination(int? destination)
+        => destination is int raw && Magic.Decode(raw).IsStringSlot;
 
     private static readonly DbValue EmptyStr = new("");
     private static readonly DbValue EmptyNum = new(0);

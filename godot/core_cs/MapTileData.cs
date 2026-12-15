@@ -36,6 +36,8 @@ public sealed class MapTileEntry
 /// </summary>
 public sealed class MapTileData
 {
+    public const int MaxMapDimension = 4096;
+
     private sealed class Cached
     {
         public long Length { get; init; }
@@ -120,12 +122,17 @@ public sealed class MapTileData
                         layers.Add(DecodeU32(layer.GetString() ?? ""));
                     }
                 }
+                int mapId = element.GetProperty("id").GetInt32();
+                int width = element.GetProperty("width").GetInt32();
+                int height = element.GetProperty("height").GetInt32();
+                if (width < 0 || width > MaxMapDimension || height < 0 || height > MaxMapDimension)
+                    throw new InvalidDataException($"Map {mapId} dimensions out of bounds ({width}x{height}).");
                 data.Maps.Add(new MapTileEntry
                 {
-                    Id = element.GetProperty("id").GetInt32(),
+                    Id = mapId,
                     File = element.TryGetProperty("file", out JsonElement file) ? file.GetString() ?? "" : "",
-                    Width = element.GetProperty("width").GetInt32(),
-                    Height = element.GetProperty("height").GetInt32(),
+                    Width = width,
+                    Height = height,
                     TilesetId = element.GetProperty("tileset_id").GetInt32(),
                     HasTileData = element.TryGetProperty("has_tile_data", out JsonElement has) && has.GetBoolean(),
                     Layers = layers
@@ -180,7 +187,7 @@ public sealed class MapTileData
         if (tileset == null) return null;
         int width = map.Width > 0 ? map.Width : entry.Width;
         int height = map.Height > 0 ? map.Height : entry.Height;
-        if (width <= 0 || height <= 0) return null;
+        if (width <= 0 || height <= 0 || width > MaxMapDimension || height > MaxMapDimension) return null;
         return Terrain.FromLayers(width, height, entry.Layers, tileset.Passability);
     }
 

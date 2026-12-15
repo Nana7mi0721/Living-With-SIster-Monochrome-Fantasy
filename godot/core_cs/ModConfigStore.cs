@@ -4,6 +4,7 @@ using System.IO;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
 
 namespace Lwsmf.Core;
 
@@ -48,6 +49,7 @@ public static class ModConfigStore
     public const string SafeBootMarkerFileName = ".booting";
 
     private const int MaxFileNameLength = 120;
+    private static readonly int[] ReadRetryDelaysMs = [15, 45, 75];
 
     private static readonly HashSet<string> WindowsReservedNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -113,16 +115,25 @@ public static class ModConfigStore
         }
 
         string cleanStem = sb.ToString().Trim().Trim('.');
-        if (string.IsNullOrWhiteSpace(cleanStem) || WindowsReservedNames.Contains(cleanStem))
+        if (string.IsNullOrWhiteSpace(cleanStem) || IsWindowsReservedName(cleanStem))
             cleanStem = "mod";
 
         int maxStemLen = Math.Max(8, MaxFileNameLength - ext.Length);
         if (cleanStem.Length > maxStemLen)
             cleanStem = cleanStem[..maxStemLen].TrimEnd('.', ' ');
-        if (string.IsNullOrWhiteSpace(cleanStem))
+        if (string.IsNullOrWhiteSpace(cleanStem) || IsWindowsReservedName(cleanStem))
             cleanStem = "mod";
 
         return cleanStem + ext;
+    }
+
+    private static bool IsWindowsReservedName(string stem)
+    {
+        if (string.IsNullOrWhiteSpace(stem))
+            return false;
+        int dot = stem.IndexOf('.');
+        string head = (dot >= 0 ? stem[..dot] : stem).Trim();
+        return WindowsReservedNames.Contains(head);
     }
 
     public static string MakeModId(string sourcePath)
@@ -157,20 +168,50 @@ public static class ModConfigStore
             return empty;
 
         string configPath = GetConfigPath(modsDir);
-        if (!File.Exists(configPath))
-            return empty;
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                using var fs = new FileStream(configPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(fs, AtomicFileIo.Utf8NoBom, detectEncodingFromByteOrderMarks: true);
+                string raw = reader.ReadToEnd();
+                ModConfigFileDto? parsed = JsonSerializer.Deserialize(raw, LwsmfJsonContext.Default.ModConfigFileDto);
+                if (parsed == null)
+                    return empty;
+                return Sanitize(parsed);
+            }
+            catch (FileNotFoundException)
+            {
+                return empty;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return empty;
+            }
+            catch (JsonException)
+            {
+                return empty;
+            }
+            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < ReadRetryDelaysMs.Length)
+            {
+                Thread.Sleep(ReadRetryDelaysMs[attempt]);
+            }
+        }
+    }
 
+    public static bool TryLoad(string modsDir, out ModConfigFileDto config, out string error)
+    {
         try
         {
-            string raw = File.ReadAllText(configPath, AtomicFileIo.Utf8NoBom);
-            ModConfigFileDto? parsed = JsonSerializer.Deserialize(raw, LwsmfJsonContext.Default.ModConfigFileDto);
-            if (parsed == null)
-                return empty;
-            return Sanitize(parsed);
+            config = Load(modsDir);
+            error = "";
+            return true;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return empty;
+            config = new ModConfigFileDto { SchemaVersion = CurrentSchemaVersion };
+            error = ex.Message;
+            return false;
         }
     }
 

@@ -180,7 +180,7 @@ public sealed partial class EventVm
                     // Only a flagged packed value whose body would otherwise decode as a
                     // self/var/string address must stay raw. Negative picture sentinels,
                     // packed RGB colors and opaque DB magic are all safe through EvalNum.
-                    if (((uint)raw & 0x0F00_0000) != 0 && body >= Magic.SelfBase && body < Magic.StrBase)
+                    if (((uint)raw & 0xF000_0000) != 0 && body >= Magic.SelfBase && body < Magic.StrBase)
                     {
                         args[i] = raw;
                     }

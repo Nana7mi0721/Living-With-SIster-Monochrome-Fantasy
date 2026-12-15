@@ -73,6 +73,7 @@ public sealed class ModVfs : IDisposable
     public const long MaxEntryReadBytes = 64L * 1024L * 1024L;
     public const long MaxEmbeddedWolfBytes = 128L * 1024L * 1024L;
     public const long MaxTotalEmbeddedWolfBytes = 256L * 1024L * 1024L;
+    public const long MaxNestedPatchTotalBytes = 256L * 1024L * 1024L;
     public const int MaxZipEntriesPerArchive = 100_000;
     public const int MaxDiagnosticSampleConflicts = 10;
 
@@ -781,6 +782,10 @@ public sealed class ModVfs : IDisposable
 
         try
         {
+            if ((File.GetAttributes(zipPath) & FileAttributes.ReparsePoint) != 0)
+            {
+                return new ModZipInspectionResult { Ok = false, Error = "拒绝符号链接 Mod ZIP" };
+            }
             using var fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read);
             if (!TryPreflightZipEntryCount(fs, MaxZipEntriesPerArchive, out string preflightErr))
             {
@@ -1151,8 +1156,8 @@ public sealed class ModVfs : IDisposable
                 }
                 if (wolfBytes == null || wolfBytes.Length == 0)
                     return;
-                _embeddedWolfMemoryBytes += wolfBytes.Length;
                 reader = WolfArchiveReader.OpenBytes(wolfBytes);
+                _embeddedWolfMemoryBytes += wolfBytes.Length;
             }
 
             source.WolfArchives.Add(reader);
@@ -1458,7 +1463,7 @@ public sealed class ModVfs : IDisposable
                 return ReadBoundedBytes(stream, (int)Math.Min(entry.Length, MaxEntryReadBytes), MaxEntryReadBytes);
             }
         }
-        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ObjectDisposedException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ObjectDisposedException or OverflowException)
         {
             return null;
         }
@@ -1563,7 +1568,7 @@ public sealed class ModVfs : IDisposable
                 return true;
             }
         }
-        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ObjectDisposedException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ObjectDisposedException or OverflowException)
         {
             return false;
         }
@@ -1783,6 +1788,11 @@ public sealed class ModVfs : IDisposable
                     error = "源 Mod ZIP 不存在";
                     return false;
                 }
+                if ((File.GetAttributes(sourcePath) & FileAttributes.ReparsePoint) != 0)
+                {
+                    error = "拒绝符号链接 Mod ZIP";
+                    return false;
+                }
                 using var fs = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read);
                 if (!TryPreflightZipEntryCount(fs, MaxZipEntriesPerArchive, out string preflightErr))
                 {
@@ -1830,6 +1840,7 @@ public sealed class ModVfs : IDisposable
                 using (var outArchive = new ZipArchive(outFs, ZipArchiveMode.Create, leaveOpen: false))
                 {
                     var written = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    long totalExtractedBytes = 0;
                     for (int i = 0; i < rawItems.Count; i++)
                     {
                         string rel = stripped[i];
@@ -1841,6 +1852,12 @@ public sealed class ModVfs : IDisposable
                         if (rawItems[i].SizeBytes < 0 || rawItems[i].SizeBytes > MaxEmbeddedWolfBytes)
                         {
                             error = $"补丁条目大小超出限制: {safeInner}";
+                            return false;
+                        }
+                        long remainingBudget = MaxNestedPatchTotalBytes - totalExtractedBytes;
+                        if (remainingBudget <= 0 || rawItems[i].SizeBytes > remainingBudget)
+                        {
+                            error = $"补丁累计解压大小超出上限 ({MaxNestedPatchTotalBytes} bytes)";
                             return false;
                         }
                         string outEntryName = "Data/" + safeInner;
@@ -1855,7 +1872,8 @@ public sealed class ModVfs : IDisposable
                         ZipArchiveEntry dstEntry = outArchive.CreateEntry(outEntryName, level);
                         using Stream inStream = srcEntry.Open();
                         using Stream outStream = dstEntry.Open();
-                        CopyBounded(inStream, outStream, MaxEmbeddedWolfBytes);
+                        long copied = CopyBounded(inStream, outStream, Math.Min(MaxEmbeddedWolfBytes, remainingBudget));
+                        totalExtractedBytes += copied;
                         entryCount++;
                     }
                 }
@@ -1898,6 +1916,7 @@ public sealed class ModVfs : IDisposable
                 using (var outArchive = new ZipArchive(outFs, ZipArchiveMode.Create, leaveOpen: false))
                 {
                     var written = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    long totalExtractedBytes = 0;
                     for (int i = 0; i < rawItems.Count; i++)
                     {
                         string rel = stripped[i];
@@ -1911,6 +1930,12 @@ public sealed class ModVfs : IDisposable
                             error = $"补丁条目大小超出限制: {safeInner}";
                             return false;
                         }
+                        long remainingBudget = MaxNestedPatchTotalBytes - totalExtractedBytes;
+                        if (remainingBudget <= 0 || rawItems[i].SizeBytes > remainingBudget)
+                        {
+                            error = $"补丁累计解压大小超出上限 ({MaxNestedPatchTotalBytes} bytes)";
+                            return false;
+                        }
                         string outEntryName = "Data/" + safeInner;
                         if (!written.Add(outEntryName))
                             continue;
@@ -1920,7 +1945,8 @@ public sealed class ModVfs : IDisposable
                         ZipArchiveEntry dstEntry = outArchive.CreateEntry(outEntryName, level);
                         using var inStream = new FileStream(rawItems[i].RawLocator, FileMode.Open, FileAccess.Read, FileShare.Read);
                         using Stream outStream = dstEntry.Open();
-                        CopyBounded(inStream, outStream, MaxEmbeddedWolfBytes);
+                        long copied = CopyBounded(inStream, outStream, Math.Min(MaxEmbeddedWolfBytes, remainingBudget));
+                        totalExtractedBytes += copied;
                         entryCount++;
                     }
                 }
@@ -1964,7 +1990,7 @@ public sealed class ModVfs : IDisposable
     private static bool IsPrecompressedExtension(string lowerExt) =>
         lowerExt is ".png" or ".jpg" or ".jpeg" or ".webp" or ".ogg" or ".mp3" or ".wolf" or ".zip";
 
-    private static void CopyBounded(Stream input, Stream output, long maxBytes)
+    private static long CopyBounded(Stream input, Stream output, long maxBytes)
     {
         byte[] buf = new byte[65536];
         long total = 0;
@@ -1976,6 +2002,7 @@ public sealed class ModVfs : IDisposable
                 throw new InvalidDataException($"条目解压后超过上限 ({maxBytes} bytes)");
             output.Write(buf, 0, n);
         }
+        return total;
     }
 
     public static void InspectDirectoryHeuristics(
@@ -2066,7 +2093,7 @@ public sealed class ModVfs : IDisposable
         }
     }
 
-    private static bool TryPreflightZipEntryCount(FileStream fs, int maxEntries, out string error)
+    internal static bool TryPreflightZipEntryCount(FileStream fs, int maxEntries, out string error)
     {
         error = "";
         long len = fs.Length;
@@ -2100,9 +2127,13 @@ public sealed class ModVfs : IDisposable
         }
         ushort diskEntries = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(eocdOff + 8, 2));
         ushort totalEntries = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(eocdOff + 10, 2));
+        uint cdSize32 = BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(eocdOff + 12, 4));
+        uint cdOffset32 = BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(eocdOff + 16, 4));
         ulong declaredCount = Math.Max(diskEntries, totalEntries);
+        ulong cdOffset = cdOffset32;
         long eocdAbs = searchStart + eocdOff;
-        if (diskEntries == 0xFFFF || totalEntries == 0xFFFF)
+        long cdEndLimit = eocdAbs;
+        if (diskEntries == 0xFFFF || totalEntries == 0xFFFF || cdSize32 == 0xFFFFFFFF || cdOffset32 == 0xFFFFFFFF)
         {
             if (eocdAbs >= 76)
             {
@@ -2122,17 +2153,50 @@ public sealed class ModVfs : IDisposable
                             ulong z64Disk = BinaryPrimitives.ReadUInt64LittleEndian(z64.Slice(24, 8));
                             ulong z64Total = BinaryPrimitives.ReadUInt64LittleEndian(z64.Slice(32, 8));
                             declaredCount = Math.Max(z64Disk, z64Total);
+                            cdOffset = BinaryPrimitives.ReadUInt64LittleEndian(z64.Slice(48, 8));
+                            cdEndLimit = (long)z64Off;
                         }
                     }
                 }
             }
         }
-        fs.Position = 0;
         if (declaredCount > (ulong)maxEntries)
         {
+            fs.Position = 0;
             error = $"ZIP 条目数量超过上限 ({maxEntries})";
             return false;
         }
+
+        // Live-count actual Central Directory headers (PK\x01\x02) so a forged EOCD entry count cannot bypass the cap.
+        if (cdOffset <= (ulong)cdEndLimit)
+        {
+            long pos = (long)cdOffset;
+            int liveCount = 0;
+            Span<byte> cdHdr = stackalloc byte[46];
+            while (pos + 46 <= cdEndLimit)
+            {
+                fs.Position = pos;
+                fs.ReadExactly(cdHdr);
+                if (cdHdr[0] != 0x50 || cdHdr[1] != 0x4B || cdHdr[2] != 0x01 || cdHdr[3] != 0x02)
+                    break;
+                liveCount++;
+                if (liveCount > maxEntries)
+                {
+                    fs.Position = 0;
+                    error = $"ZIP 条目数量超过上限 ({maxEntries})";
+                    return false;
+                }
+                ushort nameLen = BinaryPrimitives.ReadUInt16LittleEndian(cdHdr.Slice(28, 2));
+                ushort extraLen = BinaryPrimitives.ReadUInt16LittleEndian(cdHdr.Slice(30, 2));
+                ushort commentLen = BinaryPrimitives.ReadUInt16LittleEndian(cdHdr.Slice(32, 2));
+                long step = 46L + nameLen + extraLen + commentLen;
+                if (step <= 46L && (nameLen + extraLen + commentLen) < 0)
+                    break;
+                pos += step;
+            }
+        }
+
+        fs.Position = 0;
         return true;
     }
 
