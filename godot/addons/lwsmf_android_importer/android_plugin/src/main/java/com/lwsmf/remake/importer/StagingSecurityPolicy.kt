@@ -220,7 +220,9 @@ internal object StagingSecurityPolicy {
         }
     }
 
-    // CERT IDS04-J preflight: verify entry count, canonical containment, and true streamed uncompressed bytes.
+    private fun normalizeZipEntryName(rawName: String): String = rawName.replace('\\', '/')
+
+    // CERT IDS04-J preflight: verify entry count, CD/LFH name parity, canonical containment, and true streamed uncompressed bytes.
     fun validateZipArchiveSafety(zipFile: File): String? {
         if (!zipFile.isFile) {
             return "zip_file_missing"
@@ -231,9 +233,10 @@ internal object StagingSecurityPolicy {
         var totalUncompressed = 0L
 
         return try {
-            // Verify Central Directory first via ZipFile to catch CD-only Zip Slip, excessive entries, and declared bombs.
+            // Pass 1: inspect Central Directory via ZipFile, streaming true entry bytes rather than trusting cdEntry.size.
             var cdEntryCount = 0
-            var cdTotalDeclared = 0L
+            var cdTotalUncompressed = 0L
+            val cdEntryNameCounts = HashMap<String, Int>()
             ZipFile(zipFile).use { zf ->
                 val entries = zf.entries()
                 while (entries.hasMoreElements()) {
@@ -246,14 +249,29 @@ internal object StagingSecurityPolicy {
                     if (!isSafeZipEntryPath(cdName, virtualRoot, cdEntry.isDirectory)) {
                         return "zip_slip_path"
                     }
+                    val normalizedCdName = normalizeZipEntryName(cdName)
+                    cdEntryNameCounts[normalizedCdName] = (cdEntryNameCounts[normalizedCdName] ?: 0) + 1
+
                     val declared = cdEntry.size
                     if (declared > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES) {
                         return "zip_bomb_uncompressed_limit"
                     }
-                    if (declared > 0L) {
-                        cdTotalDeclared += declared
-                        if (cdTotalDeclared > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES) {
-                            return "zip_bomb_uncompressed_limit"
+                    var cdEntryUncompressed = 0L
+                    val cdStream = zf.getInputStream(cdEntry) ?: return "zip_invalid_archive"
+                    cdStream.use { stream ->
+                        while (true) {
+                            val read = stream.read(buffer)
+                            if (read <= 0) {
+                                break
+                            }
+                            cdEntryUncompressed += read.toLong()
+                            if (cdEntryUncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES) {
+                                return "zip_bomb_uncompressed_limit"
+                            }
+                            cdTotalUncompressed += read.toLong()
+                            if (cdTotalUncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES) {
+                                return "zip_bomb_uncompressed_limit"
+                            }
                         }
                     }
                 }
@@ -262,6 +280,8 @@ internal object StagingSecurityPolicy {
                 return "zip_empty_archive"
             }
 
+            // Pass 2: stream Local File Headers sequentially and require exact LFH/CD entry name set & count parity.
+            val lfhEntryNameCounts = HashMap<String, Int>()
             ZipInputStream(BufferedInputStream(FileInputStream(zipFile))).use { zis ->
                 while (true) {
                     val entry = zis.nextEntry ?: break
@@ -273,10 +293,21 @@ internal object StagingSecurityPolicy {
                     if (!isSafeZipEntryPath(rawEntryName, virtualRoot, entry.isDirectory)) {
                         return "zip_slip_path"
                     }
+                    val normalizedLfhName = normalizeZipEntryName(rawEntryName)
+                    if (normalizedLfhName !in cdEntryNameCounts) {
+                        return "zip_cd_mismatch"
+                    }
+                    lfhEntryNameCounts[normalizedLfhName] = (lfhEntryNameCounts[normalizedLfhName] ?: 0) + 1
+
+                    var entryUncompressed = 0L
                     while (true) {
                         val read = zis.read(buffer)
                         if (read <= 0) {
                             break
+                        }
+                        entryUncompressed += read.toLong()
+                        if (entryUncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES) {
+                            return "zip_bomb_uncompressed_limit"
                         }
                         totalUncompressed += read.toLong()
                         if (totalUncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES) {
@@ -288,7 +319,7 @@ internal object StagingSecurityPolicy {
             }
             if (entryCount == 0) {
                 "zip_empty_archive"
-            } else if (entryCount != cdEntryCount) {
+            } else if (entryCount != cdEntryCount || lfhEntryNameCounts != cdEntryNameCounts) {
                 "zip_cd_mismatch"
             } else {
                 null

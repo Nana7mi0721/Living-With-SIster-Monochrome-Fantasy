@@ -18,9 +18,57 @@ import org.godotengine.godot.plugin.UsedByGodot
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+
+internal class IoExecutorLifecycle(
+    private val executorFactory: () -> ExecutorService = { Executors.newSingleThreadExecutor() },
+) {
+    private val ioExecutorLock = Any()
+    private var ioExecutor: ExecutorService? = null
+
+    fun getOrCreateIoExecutor(): ExecutorService {
+        synchronized(ioExecutorLock) {
+            val existing = ioExecutor
+            if (existing == null || existing.isShutdown || existing.isTerminated) {
+                val created = executorFactory()
+                ioExecutor = created
+                return created
+            }
+            return existing
+        }
+    }
+
+    fun submit(task: Runnable): Boolean {
+        return synchronized(ioExecutorLock) {
+            val executor = getOrCreateIoExecutor()
+            try {
+                executor.execute(task)
+                true
+            } catch (_: RejectedExecutionException) {
+                false
+            }
+        }
+    }
+
+    fun shutdownAndReset() {
+        val oldExecutor = synchronized(ioExecutorLock) {
+            val current = ioExecutor
+            ioExecutor = null
+            current
+        }
+        oldExecutor?.shutdownNow()
+    }
+
+    internal fun currentExecutorOrNull(): ExecutorService? {
+        synchronized(ioExecutorLock) {
+            return ioExecutor
+        }
+    }
+}
 
 class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
     companion object {
@@ -43,7 +91,7 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
         val mimeType: String,
     )
 
-    private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val ioExecutorLifecycle = IoExecutorLifecycle()
     private val orphanSweepScheduled = AtomicBoolean(false)
     private val pendingLocalExport = AtomicReference<PendingLocalExport?>(null)
 
@@ -73,17 +121,7 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
         return AndroidLanIpResolver.getLanIpv4ListJson(ctx)
     }
 
-    private fun submitIoTask(task: Runnable): Boolean {
-        if (ioExecutor.isShutdown || ioExecutor.isTerminated) {
-            return false
-        }
-        return try {
-            ioExecutor.execute(task)
-            true
-        } catch (_: java.util.concurrent.RejectedExecutionException) {
-            false
-        }
-    }
+    private fun submitIoTask(task: Runnable): Boolean = ioExecutorLifecycle.submit(task)
 
     private fun isActivityUsable(currentActivity: Activity?): Boolean {
         return currentActivity != null && !currentActivity.isFinishing && !currentActivity.isDestroyed
@@ -283,7 +321,7 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
             AndroidLanIpResolver.stopMonitor(ctx)
         }
         pendingLocalExport.set(null)
-        ioExecutor.shutdownNow()
+        ioExecutorLifecycle.shutdownAndReset()
         super.onMainDestroy()
     }
 

@@ -265,6 +265,80 @@ class StagingSecurityPolicyTest {
         System.arraycopy(evilName, 0, zipBytes, cdOff, evilName.size)
         cdMismatchZip.writeBytes(zipBytes)
         assertEquals("zip_slip_path", StagingSecurityPolicy.validateZipArchiveSafety(cdMismatchZip))
+
+        // Verify LFH/CD entry name mismatch is caught even when both paths are safe and entry counts match.
+        val nameMismatchZip = tempFolder.newFile("name_mismatch.zip")
+        ZipOutputStream(FileOutputStream(nameMismatchZip)).use { zos ->
+            zos.putNextEntry(ZipEntry("safe_12345.json"))
+            zos.write("{\"ok\":true}".toByteArray())
+            zos.closeEntry()
+        }
+        val nameMismatchBytes = nameMismatchZip.readBytes()
+        val firstNameOff = findBytes(nameMismatchBytes, marker, 0)
+        val cdNameOff = findBytes(nameMismatchBytes, marker, firstNameOff + 1)
+        assertTrue(firstNameOff >= 0 && cdNameOff > firstNameOff)
+        val otherSafeName = "diff_12345.json".toByteArray(Charsets.US_ASCII)
+        System.arraycopy(otherSafeName, 0, nameMismatchBytes, cdNameOff, otherSafeName.size)
+        nameMismatchZip.writeBytes(nameMismatchBytes)
+        assertEquals("zip_cd_mismatch", StagingSecurityPolicy.validateZipArchiveSafety(nameMismatchZip))
+    }
+
+    @Test
+    fun validateZipArchiveSafetyBlocksCdLfhOffsetMismatchZipBombWithForgedDeclaredSize() {
+        val benignZip = tempFolder.newFile("benign_prefix.zip")
+        ZipOutputStream(FileOutputStream(benignZip)).use { zos ->
+            zos.putNextEntry(ZipEntry("save_01.json"))
+            zos.write("{\"ok\":true}".toByteArray())
+            zos.closeEntry()
+        }
+        val benignBytes = benignZip.readBytes()
+
+        val bombZip = tempFolder.newFile("bomb_payload.zip")
+        ZipOutputStream(FileOutputStream(bombZip)).use { zos ->
+            zos.putNextEntry(ZipEntry("save_01.json"))
+            val chunk = ByteArray(1024 * 1024)
+            repeat(257) {
+                zos.write(chunk)
+            }
+            zos.closeEntry()
+        }
+        val bombBytes = bombZip.readBytes()
+
+        val cdSig = byteArrayOf(0x50, 0x4B, 0x01, 0x02)
+        val eocdSig = byteArrayOf(0x50, 0x4B, 0x05, 0x06)
+        val bombCdStart = findBytes(bombBytes, cdSig, 0)
+        val bombEocdStart = findBytes(bombBytes, eocdSig, bombCdStart)
+        assertTrue(bombCdStart > 0 && bombEocdStart > bombCdStart)
+
+        // Place the benign ZIP (including its PK\x01\x02 boundary so ZipInputStream stops at 1 benign entry)
+        // ahead of the hidden 257 MiB LFH, then point the active CD at the hidden LFH with forged size=11.
+        val bombLfhAndData = bombBytes.copyOfRange(0, bombCdStart)
+        val bombCdAndEocd = bombBytes.copyOfRange(bombCdStart, bombBytes.size)
+        val hiddenLfhOffset = benignBytes.size
+        val activeCdOffset = hiddenLfhOffset + bombLfhAndData.size
+        val localEocdOffset = bombEocdStart - bombCdStart
+
+        // Forge CD entry's uncompressed size (offset +24) to 11 bytes and point local header offset (+42) to hiddenLfhOffset.
+        writeIntLe(bombCdAndEocd, 24, 11)
+        writeIntLe(bombCdAndEocd, 42, hiddenLfhOffset)
+        // Update EOCD central directory start offset (+16) to activeCdOffset.
+        writeIntLe(bombCdAndEocd, localEocdOffset + 16, activeCdOffset)
+
+        val craftedZip = tempFolder.newFile("cd_lfh_offset_mismatch_bomb.zip")
+        FileOutputStream(craftedZip).use { out ->
+            out.write(benignBytes)
+            out.write(bombLfhAndData)
+            out.write(bombCdAndEocd)
+        }
+
+        assertEquals("zip_bomb_uncompressed_limit", StagingSecurityPolicy.validateZipArchiveSafety(craftedZip))
+    }
+
+    private fun writeIntLe(buf: ByteArray, offset: Int, value: Int) {
+        buf[offset] = (value and 0xFF).toByte()
+        buf[offset + 1] = ((value ushr 8) and 0xFF).toByte()
+        buf[offset + 2] = ((value ushr 16) and 0xFF).toByte()
+        buf[offset + 3] = ((value ushr 24) and 0xFF).toByte()
     }
 
     private fun findBytes(haystack: ByteArray, needle: ByteArray, fromIndex: Int): Int {

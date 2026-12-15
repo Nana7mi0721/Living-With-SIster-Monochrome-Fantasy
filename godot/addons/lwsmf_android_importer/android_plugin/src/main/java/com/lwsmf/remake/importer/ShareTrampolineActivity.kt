@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
 import android.view.ViewGroup
@@ -85,7 +86,7 @@ class ShareTrampolineActivity : Activity() {
     }
 
     override fun onDestroy() {
-        worker.shutdownNow()
+        worker.shutdown()
         super.onDestroy()
     }
 
@@ -101,7 +102,12 @@ class ShareTrampolineActivity : Activity() {
                     Intent.FLAG_ACTIVITY_SINGLE_TOP
             )
         }
-        val resolved = packageManager.resolveActivity(launchIntent, PackageManager.MATCH_DEFAULT_ONLY)
+        val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.resolveActivity(launchIntent, PackageManager.ResolveInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.resolveActivity(launchIntent, 0)
+        }
         val activityInfo = resolved?.activityInfo
         if (activityInfo != null && activityInfo.packageName == packageName) {
             launchIntent.component = ComponentName(activityInfo.packageName, activityInfo.name)
