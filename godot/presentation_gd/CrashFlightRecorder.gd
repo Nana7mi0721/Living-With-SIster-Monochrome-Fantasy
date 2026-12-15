@@ -40,22 +40,49 @@ static func redact_text(raw: String) -> String:
 	if raw.is_empty():
 		return raw
 	var text := raw
+	for env_name in ["USERPROFILE", "HOME"]:
+		var env_val := OS.get_environment(env_name).strip_edges()
+		if env_val.is_empty():
+			continue
+		var norm_env := env_val.replace("\\", "/").rstrip("/")
+		if norm_env.length() < 4:
+			continue
+		var win_env := norm_env.replace("/", "\\")
+		for candidate in [norm_env, win_env]:
+			if candidate.is_empty():
+				continue
+			text = text.replacen(candidate + "/", "<USER_DIR>/")
+			text = text.replacen(candidate + "\\", "<USER_DIR>/")
+			text = text.replacen(candidate, "<USER_DIR>")
 	var patterns: Array[Array] = [
 		# Windows user directories with or without spaces (slash-delimited first, then unslashed fallback).
 		["(?i)[A-Za-z]:[\\\\/]Users[\\\\/][^\\\\/\"'<>|\\r\\n]+[\\\\/]", "<USER_DIR>/"],
+		["(?i)[A-Za-z]:[\\\\/]Users[\\\\/][^\\\\/\"'<>|\\r\\n,=;]+(?=$|[\\r\\n\"'<>|,;])", "<USER_DIR>"],
 		["(?i)[A-Za-z]:[\\\\/]Users[\\\\/][^\\\\/\\s\"'<>|]+", "<USER_DIR>"],
+		# WSL /mnt/<drive>/Users/<user> paths (with or without spaces).
+		["(?i)/mnt/[a-z]/Users/[^/\"'<>|\\r\\n]+/", "<USER_DIR>/"],
+		["(?i)/mnt/[a-z]/Users/[^/\"'<>|\\r\\n,=;]+(?=$|[\\r\\n\"'<>|,;])", "<USER_DIR>"],
+		["(?i)/mnt/[a-z]/Users/[^/\\s\"'<>|]+", "<USER_DIR>"],
+		# Drive-letter style /<drive>/Users/<user> paths.
 		["(?i)/[A-Za-z]/Users/[^/\"'<>|\\r\\n]+/", "<USER_DIR>/"],
+		["(?i)/[A-Za-z]/Users/[^/\"'<>|\\r\\n,=;]+(?=$|[\\r\\n\"'<>|,;])", "<USER_DIR>"],
 		["(?i)/[A-Za-z]/Users/[^/\\s\"'<>|]+", "<USER_DIR>"],
 		# Windows UNC network share paths (\\server\share\...).
 		["\\\\\\\\[^\\\\/\\s\"'<>|]+\\\\[^\\\\/\\s\"'<>|]+[\\\\/]?", "<UNC_PATH>/"],
-		# macOS / Linux home paths with or without spaces.
+		# macOS / Linux home paths (including /root/) with or without spaces.
 		["/(?:Users|home)/[^/\"'<>|\\r\\n]+/", "<USER_DIR>/"],
 		["/(?:Users|home)/[^/\\s\"'<>|]+", "<USER_DIR>"],
+		["/root/", "<USER_DIR>/"],
+		["/root(?=$|[\\s\"'<>|,;\\)\\]])", "<USER_DIR>"],
 		# iOS & Android app sandbox paths.
 		["/(?:private/)?var/mobile/Containers/Data/Application/[0-9A-Fa-f-]+/?", "<USER_DIR>/"],
 		["/data/user/\\d+/[^/\\s\"'<>|]+/?", "<USER_DIR>/"],
 		["/data/data/[^/\\s\"'<>|]+/?", "<USER_DIR>/"],
 		["/storage/emulated/\\d+/?", "<USER_DIR>/"],
+		# Credentials, LAN pairing PINs/tokens, and Authorization headers.
+		["(?i)\\btoken=[^&\\s\"'<>|;,\\)\\]]+", "token=<REDACTED>"],
+		["(?i)\\bpin=[^&\\s\"'<>|;,\\)\\]]+", "pin=<REDACTED>"],
+		["(?i)\\bauthorization\\s*:\\s*(?:bearer\\s+|basic\\s+|token\\s+)?[^\\r\\n\"'<>|;,\\)\\]]+", "Authorization: <REDACTED>"],
 	]
 	for item in patterns:
 		var rx := RegEx.new()

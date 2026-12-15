@@ -1,6 +1,8 @@
 class_name PlayOverlaysTransfer
 extends "res://presentation_gd/PlayOverlaysBase.gd"
 
+var _share_export_mutex := Mutex.new()
+
 func _input(event: InputEvent) -> void:
 	if is_modal_open():
 		if _handle_modal_touch_scroll(event):
@@ -70,9 +72,9 @@ func close_non_fault_modals() -> void:
 	_transfer_open = false
 	_transfer_view = "main"
 	stop_lan_upload_server()
-	if not _ios_picker_mode.is_empty():
+	if _ios_picker_mode in ["import", "export", "import_mod"]:
 		_ios_picker_mode = "abandoned"
-	else:
+	elif _ios_picker_mode != "export":
 		_cleanup_ios_export_temp()
 	if _android_export_in_flight:
 		if not _android_export_temp_dir.is_empty():
@@ -699,8 +701,11 @@ func save_transfer_view() -> String:
 
 func _set_transfer_view(view_name: String) -> void:
 	_reset_touch_scroll()
-	if _transfer_view == "lan_qr" and view_name != "lan_qr" and _lan_server_active:
-		stop_lan_upload_server()
+	if _transfer_view == "lan_qr" and view_name != "lan_qr":
+		if _lan_server_active:
+			stop_lan_upload_server()
+		elif _lan_server != null and _lan_server.has_method("SetAllowLargeModUploads"):
+			_lan_server.call("SetAllowLargeModUploads", false)
 	_transfer_view = view_name
 	if _transfer_main_view != null:
 		_transfer_main_view.visible = view_name == "main"
@@ -768,9 +773,9 @@ func close_save_transfer() -> void:
 		_pending_picker_owner = ""
 	_reset_touch_scroll()
 	stop_lan_upload_server()
-	if not _ios_picker_mode.is_empty():
+	if _ios_picker_mode == "import" or _ios_picker_mode == "export":
 		_ios_picker_mode = "abandoned"
-	else:
+	elif _ios_picker_mode.is_empty():
 		_cleanup_ios_export_temp()
 	if _android_export_in_flight:
 		# Defer deleting the active temp directory so a running native background copy is never truncated.
@@ -949,6 +954,8 @@ func _start_lan_qr_session() -> void:
 	_lan_url_index = 0
 	if not ok:
 		_lan_server_active = false
+		if srv.has_method("SetAllowLargeModUploads"):
+			srv.call("SetAllowLargeModUploads", false)
 		_stop_lan_discovery_and_client()
 		_stop_android_lan_monitor()
 		if err_code == "EACCES":
@@ -1252,6 +1259,9 @@ func poll_lan_upload_server() -> void:
 
 func _refresh_transfer_listing() -> void:
 	if _transfer_list == null:
+		return
+	if _transfer_save_dir.strip_edges().is_empty():
+		_transfer_list.text = "存档目录：未设置\n现有文件 (0)：（空）"
 		return
 	var files := _SaveTransferArchive.save_transfer_files(_transfer_save_dir)
 	var file_line := "、".join(files) if not files.is_empty() else "（空）"
@@ -1713,11 +1723,20 @@ func _execute_android_local_export() -> void:
 
 ## Share a generated local file (e.g., diagnostics report) via Android Share Sheet or iOS Document Picker.
 func share_exported_file(source_path: String, display_name: String, chooser_title: String = "导出诊断日志", export_kind: String = "diagnostics") -> bool:
+	_share_export_mutex.lock()
+	var ok := _share_exported_file_locked(source_path, display_name, chooser_title, export_kind)
+	_share_export_mutex.unlock()
+	return ok
+
+
+func _share_exported_file_locked(source_path: String, display_name: String, chooser_title: String, export_kind: String) -> bool:
 	if source_path.is_empty() or not FileAccess.file_exists(source_path):
 		return false
-	if DisplayServer.get_name() == "headless":
+	if DisplayServer.get_name() == "headless" and _android_importer_override == null and _ios_picker == null:
 		return false
 	if _is_android_platform():
+		if _reject_if_android_export_busy():
+			return false
 		var android_importer := _get_android_importer()
 		if not _android_plugin_can_call(android_importer, "export_via_sharesheet"):
 			return false
@@ -1730,6 +1749,8 @@ func share_exported_file(source_path: String, display_name: String, chooser_titl
 		_android_export_kind = "save"
 		return false
 	if _is_ios_platform():
+		if _reject_if_ios_picker_busy():
+			return false
 		var picker := _ensure_ios_picker()
 		if picker == null or not picker.has_method("ExportFile"):
 			return false

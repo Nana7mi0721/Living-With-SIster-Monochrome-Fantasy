@@ -556,6 +556,80 @@ func run_suite() -> bool:
 	UiSkin.set_mod_vfs(null)
 	bad_vfs.Close()
 
+	# 16. B4.4: DisplayAndHotkeyPrefs strict numeric/is_finite validation; UiSkin full SHA-256 & rebuild;
+	#     AssetDB _pending_images counted toward unified memory budget.
+	var prefs := DisplayAndHotkeyPrefs.new()
+	var bad_cfg_path := base.path_join("corrupt_display.cfg")
+	var bad_cfg := FileAccess.open(bad_cfg_path, FileAccess.WRITE)
+	if bad_cfg != null:
+		bad_cfg.store_string("[display]\nscale_mode=\"oops\"\nperf_tier=inf\nshow_title_fps=\"yes\"\n[audio]\naudio_bgm_level=\"nan\"\n[gamepad]\ncursor_sensitivity=nan\n")
+		bad_cfg.close()
+	prefs.load_display_settings(self, null, null, bad_cfg_path, true)
+	if not is_finite(prefs.gamepad_cursor_sensitivity) or prefs.gamepad_cursor_sensitivity < 0.5 or prefs.gamepad_cursor_sensitivity > 2.0:
+		failures.append("DisplayAndHotkeyPrefs must reject NaN/non-numeric cursor_sensitivity (got %s)" % str(prefs.gamepad_cursor_sensitivity))
+	if prefs.scale_mode_idx != 2 or prefs.perf_tier != 0 or prefs.audio_bgm_level != 10:
+		failures.append("DisplayAndHotkeyPrefs must safely fall back on invalid cfg types (scale=%d tier=%d bgm=%d)" % [
+			prefs.scale_mode_idx, prefs.perf_tier, prefs.audio_bgm_level
+		])
+	prefs.set_gamepad_prefs(true, NAN)
+	if not is_finite(prefs.gamepad_cursor_sensitivity) or not is_equal_approx(prefs.gamepad_cursor_sensitivity, 1.0):
+		failures.append("set_gamepad_prefs(NAN) must fall back to 1.0 (got %s)" % str(prefs.gamepad_cursor_sensitivity))
+
+	var bytes_a := PackedByteArray()
+	bytes_a.resize(70000)
+	bytes_a.fill(0x41)
+	var bytes_b := bytes_a.duplicate()
+	bytes_b[68000] = 0x42
+	if UiSkin._compute_font_fingerprint(bytes_a) == UiSkin._compute_font_fingerprint(bytes_b):
+		failures.append("UiSkin._compute_font_fingerprint must hash full file beyond 64 KiB")
+
+	var valid_ttf := _build_minimal_ascii_ttf()
+	var cache_dir := ProjectSettings.globalize_path("user://cache/mod_fonts")
+	DirAccess.make_dir_recursive_absolute(cache_dir)
+	var full_hash := UiSkin._compute_font_fingerprint(valid_ttf)
+	var cache_leaf := UiSkin._sanitize_font_cache_leaf("%s_%s_%s" % ["CorruptCacheMod", full_hash, "test.ttf"])
+	var corrupt_cache_path := cache_dir.path_join(cache_leaf)
+	var corrupt_bytes := PackedByteArray()
+	corrupt_bytes.resize(valid_ttf.size())
+	corrupt_bytes.fill(0x00)
+	var cfh := FileAccess.open(corrupt_cache_path, FileAccess.WRITE)
+	if cfh != null:
+		cfh.store_buffer(corrupt_bytes)
+		cfh.close()
+	var cache_mods_dir := base.path_join("mods_cache_rebuild")
+	var cache_mod_root := cache_mods_dir.path_join("CorruptCacheMod/Data")
+	DirAccess.make_dir_recursive_absolute(cache_mod_root)
+	var mff := FileAccess.open(cache_mod_root.path_join("test.ttf"), FileAccess.WRITE)
+	if mff != null:
+		mff.store_buffer(valid_ttf)
+		mff.close()
+	var rebuild_vfs := ModVfsBridge.new()
+	rebuild_vfs.MountFromModsDir(cache_mods_dir, false)
+	UiSkin.set_mod_vfs(rebuild_vfs)
+	var rebuilt_out: Array[String] = []
+	var rebuilt_font := UiSkin._load_mod_primary_font(true, rebuilt_out)
+	if rebuilt_font == null or UiSkin._compute_font_fingerprint(FileAccess.get_file_as_bytes(corrupt_cache_path)) != full_hash:
+		failures.append("UiSkin must detect/delete same-size corrupt Mod font cache and rebuild it cleanly")
+	UiSkin.set_mod_vfs(null)
+	rebuild_vfs.Close()
+	DirAccess.remove_absolute(corrupt_cache_path)
+
+	var pend_dir := base.path_join("pending_budget_probe")
+	DirAccess.make_dir_recursive_absolute(pend_dir.path_join("Picture"))
+	for pname in ["a.png", "b.png"]:
+		var pi := Image.create(16, 16, false, Image.FORMAT_RGBA8) # 1024 bytes decoded
+		pi.fill(Color(0.5, 0.5, 0.5, 1.0))
+		pi.save_png(pend_dir.path_join("Picture").path_join(pname))
+	var pend_db := AssetDB.new(pend_dir, AssetDB.MemoryPolicy.new("ios", 1536, 0.0, false))
+	pend_db.prefetch_texture_async("Picture/a.png")
+	pend_db.drain_prefetch_tasks()
+	if pend_db.pending_prefetch_count() != 1 or pend_db._pending_prefetch_bytes() != 1024:
+		failures.append("setup: pending_prefetch must hold 1024 bytes (count=%d bytes=%d)" % [pend_db.pending_prefetch_count(), pend_db._pending_prefetch_bytes()])
+	# Loading b.png (1024 bytes) pushes used_bytes (1024) + pending (1024) > budget (1536), so pending must be trimmed.
+	var loaded_b := pend_db.texture("Picture/b.png")
+	if loaded_b == null or pend_db.used_bytes + pend_db._pending_prefetch_bytes() > 1536:
+		failures.append("AssetDB unified budget must account for _pending_images (used=%d pending=%d budget=1536)" % [pend_db.used_bytes, pend_db._pending_prefetch_bytes()])
+
 	if failures.is_empty():
 		print("ASSETDB_TEST_OK")
 		return true

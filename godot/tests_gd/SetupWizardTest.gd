@@ -43,22 +43,22 @@ func run_suite() -> bool:
 		var cmd: String = script.build_convert_command("/tmp/Data")
 		if not cmd.contains("converter all") or not cmd.contains("--root") or not cmd.contains("--out"):
 			failures.append("conversion command is incomplete: %s" % cmd)
-		var paren_root := "D:/Games/LWSMF (v1.4)/Data"
-		var bat: String = script._build_windows_batch("E:/Games/LWSMF (v1.4)", script._launch_command(paren_root, "E:/Games/LWSMF (v1.4)/converter/convert.bat"), "C:/tmp/conv.log", "C:/tmp/status.txt")
-		if not bat.contains(paren_root) or bat.contains("(%s)" % paren_root):
-			failures.append("windows batch helper must preserve ')' path without outer cmd grouping: %s" % bat)
-		if script.find_convert_launcher().is_empty():
-			failures.append("converter launcher should be discoverable in this checkout")
-		var posix_args: PackedStringArray = script._build_posix_args(
-			"/tmp/base\"; echo pwned",
-			"/tmp/$(whoami)/Data",
-			"/tmp/out dir",
-			"/tmp/reports",
-			"/tmp/log",
-			"/tmp/status"
+		var special_base := "D:/Games/妹!生活/100% & \"test\" (v1.4)"
+		var special_root := special_base + "/Data"
+		var py_args: PackedStringArray = script._build_python_args(
+			special_base,
+			special_root,
+			"C:/tmp/out dir",
+			"C:/tmp/reports",
+			"C:/tmp/conv.log",
+			"C:/tmp/status.txt"
 		)
-		if posix_args.size() < 9 or posix_args[1].contains("pwned") or posix_args[1].contains("whoami"):
-			failures.append("posix args must pass paths positionally without interpolating into bash script")
+		if py_args.size() < 10 or py_args[2] != "-c" or py_args[4] != special_base or py_args[5] != special_root:
+			failures.append("_build_python_args must pass special-char paths via argv without interpolation: %s" % str(py_args))
+		if py_args[3].contains(special_base) or py_args[3].contains("妹!生活") or py_args[3].contains("pwned"):
+			failures.append("_build_python_args inline runner must never interpolate filesystem paths into script source")
+		if script.find_convert_launcher().is_empty() or script.find_convert_launcher().to_lower().ends_with(".bat"):
+			failures.append("converter launcher must resolve Python entrypoint instead of .bat")
 		var escaped_bb: String = script._escape_bbcode("D:/Games/[RPG]/Data [color=red]err[/color]")
 		if escaped_bb != "D:/Games/[lb]RPG]/Data [lb]color=red]err[lb]/color]":
 			failures.append("_escape_bbcode must escape '[' to '[lb]' (got %s)" % escaped_bb)
@@ -74,6 +74,19 @@ func run_suite() -> bool:
 			var rect: Rect2 = panel.get_global_rect()
 			if rect.position.x < 0.0 or rect.position.y < 0.0 or rect.end.x > 1024.0 or rect.end.y > 576.0:
 				failures.append("setup panel outside 1024x576 viewport: %s" % str(rect))
+		# Cancel / _exit_tree cleans up temp status & log files reliably.
+		var cancel_dir := ProjectSettings.globalize_path("user://setup_wizard_cancel_probe")
+		_remove_tree(cancel_dir)
+		DirAccess.make_dir_recursive_absolute(cancel_dir)
+		wizard._status_file = cancel_dir.path_join("status.txt")
+		wizard._log_file = cancel_dir.path_join("conv.log")
+		_write_bytes(wizard._status_file, "0\n".to_utf8_buffer())
+		_write_bytes(wizard._status_file + ".tmp", "0\n".to_utf8_buffer())
+		_write_bytes(wizard._log_file, "log\n".to_utf8_buffer())
+		wizard.cancel_conversion()
+		if FileAccess.file_exists(wizard._status_file) or FileAccess.file_exists(wizard._status_file + ".tmp") or FileAccess.file_exists(wizard._log_file):
+			failures.append("cancel_conversion must remove temp status, tmp, and log files")
+		_remove_tree(cancel_dir)
 		wizard.queue_free()
 	await _test_mobile_bootstrap(failures)
 	print("SETUP_WIZARD_TEST_" + ("OK" if failures.is_empty() else "FAILED"))

@@ -1606,6 +1606,33 @@ func run_suite() -> bool:
 	_router.gamepad_swap_confirm_cancel = false
 	_router.clear_joypad_state()
 
+	# 51. B4.3: Releasing left/right sticks during input_blocked zeroes _joy_stick_dir, logical_joy_dir,
+	# and virtual cursor velocity without drift; disconnect reconciliation clears active_joypad_id & cursor visibility.
+	_router.clear_joypad_state()
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_X, 0.9, 0))
+	_router.handle_event(_joy_axis(JOY_AXIS_RIGHT_X, 0.9, 0))
+	_router.step_virtual_cursor(0.016)
+	if _router.logical_joy_dir != Vector2i(1, 0) or _router.virtual_cursor_velocity() == Vector2.ZERO or not _router.virtual_cursor_visible:
+		failures.append("setup: left/right stick deflection must set logical_joy_dir and virtual cursor velocity")
+	_router.input_blocked = true
+	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_X, 0.0, 0))
+	_router.handle_event(_joy_axis(JOY_AXIS_RIGHT_X, 0.0, 0))
+	_router.input_blocked = false
+	if _router._joy_stick_dir != Vector2i.ZERO or _router.logical_joy_dir != Vector2i.ZERO \
+			or _router.virtual_cursor_velocity() != Vector2.ZERO:
+		failures.append("releasing left/right sticks during input_blocked must zero stick dir & cursor velocity (stick=%s logical=%s vel=%s)" % [
+			str(_router._joy_stick_dir), str(_router.logical_joy_dir), str(_router.virtual_cursor_velocity())
+		])
+	_router.handle_event(_joy_axis(JOY_AXIS_RIGHT_X, 0.85, 0))
+	_router.step_virtual_cursor(0.016)
+	if _router.active_joypad_id != 0 or not _router.virtual_cursor_visible:
+		failures.append("setup: right stick motion must activate joypad 0 and show virtual cursor")
+	_router.reconcile_pointer_buttons(true)
+	if _router.active_joypad_id != -1 or _router.virtual_cursor_visible or _router.virtual_cursor_velocity() != Vector2.ZERO:
+		failures.append("_reconcile_joypad_held_state on disconnected joypad must clear active_joypad_id and hide virtual cursor (id=%d vis=%s)" % [
+			_router.active_joypad_id, str(_router.virtual_cursor_visible)
+		])
+
 	bridge.free()
 	return _report(failures, "INPUT_ROUTER_TEST_OK")
 

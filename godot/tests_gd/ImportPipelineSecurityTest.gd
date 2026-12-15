@@ -99,10 +99,16 @@ class MockLanServer:
 	var last_external_candidates: String = ""
 	var start_calls: int = 0
 	var stop_calls: int = 0
+	var allow_large_mod_uploads: bool = false
+	var allow_large_calls: Array[bool] = []
 	var next_start_result: Dictionary = {"ok": true, "has_lan_ip": true, "url": "http://192.168.1.20:18080/?token=1", "all_urls": ["http://192.168.1.20:18080/?token=1"], "error": "", "error_code": "", "lan_source": "native"}
 
 	func SetStagingRoot(_path: String) -> void:
 		pass
+
+	func SetAllowLargeModUploads(allow: bool) -> void:
+		allow_large_mod_uploads = allow
+		allow_large_calls.append(allow)
 
 	func SetExternalLanCandidatesJson(candidates_json: String) -> void:
 		last_external_candidates = candidates_json
@@ -147,6 +153,7 @@ func run_suite() -> bool:
 	await _test_clipboard_save_code_flow(temp_root.path_join("save_code"), failures)
 	await _test_save_archive_hardening_and_mod_picker_routing(temp_root.path_join("archive_mod"), failures)
 	await _test_lan_client_bounds_and_mediapak_hardening(temp_root.path_join("lan_hardening"), failures)
+	await _test_b4_overlays_isolation_and_mutex(temp_root.path_join("b4_overlays"), failures)
 
 	_remove_tree(temp_root)
 
@@ -2046,6 +2053,83 @@ func _test_lan_client_bounds_and_mediapak_hardening(work_dir: String, failures: 
 		failures.append("MediaPakReader.Open must reject truncated pak")
 	if bool(reader.call("HasDir", "Picture")) or bool(reader.call("HasDir", "Data")):
 		failures.append("MediaPakReader.HasDir must return false after failed Open()")
+	await get_tree().process_frame
+
+
+func _test_b4_overlays_isolation_and_mutex(work_dir: String, failures: Array[String]) -> void:
+	DirAccess.make_dir_recursive_absolute(work_dir)
+	var ov := _PlayOverlays.new()
+	add_child(ov)
+
+	# 1. close_mod_manager() only abandons iOS picker when mode == "import_mod";
+	#    close_save_transfer() only abandons transfer-owned modes ("import"/"export").
+	ov._mods_open = true
+	ov._ios_picker_mode = "import"
+	ov.close_mod_manager()
+	if ov._ios_picker_mode != "import":
+		failures.append("close_mod_manager must not abandon transfer-owned iOS picker (got %s)" % ov._ios_picker_mode)
+
+	ov._mods_open = true
+	ov._ios_picker_mode = "import_mod"
+	ov.close_mod_manager()
+	if ov._ios_picker_mode != "abandoned":
+		failures.append("close_mod_manager must abandon import_mod iOS picker (got %s)" % ov._ios_picker_mode)
+
+	ov._transfer_open = true
+	ov._ios_picker_mode = "import_mod"
+	ov.close_save_transfer()
+	if ov._ios_picker_mode != "import_mod":
+		failures.append("close_save_transfer must not abandon Mod Manager import_mod iOS picker (got %s)" % ov._ios_picker_mode)
+
+	ov._transfer_open = true
+	ov._ios_picker_mode = "export_diagnostics"
+	ov.close_save_transfer()
+	if ov._ios_picker_mode != "export_diagnostics":
+		failures.append("close_save_transfer must not abandon export_diagnostics iOS picker (got %s)" % ov._ios_picker_mode)
+
+	ov._transfer_open = true
+	ov._ios_picker_mode = "import"
+	ov.close_save_transfer()
+	if ov._ios_picker_mode != "abandoned":
+		failures.append("close_save_transfer must abandon transfer-owned import iOS picker (got %s)" % ov._ios_picker_mode)
+	ov._ios_picker_mode = ""
+
+	# 2. _ensure_transfer_context() must never latch user:// root into _transfer_save_dir.
+	ov._transfer_save_dir = ""
+	ov._transfer_session = null
+	ov._ensure_transfer_context()
+	if not ov._transfer_save_dir.is_empty():
+		failures.append("_ensure_transfer_context must never latch user:// root into _transfer_save_dir (got %s)" % ov._transfer_save_dir)
+
+	# 3. Closing Mod LAN resets SetAllowLargeModUploads(false).
+	var mock_srv := MockLanServer.new()
+	ov._lan_server = mock_srv
+	ov._on_mod_lan_import_pressed()
+	if not mock_srv.allow_large_mod_uploads:
+		failures.append("_on_mod_lan_import_pressed must enable SetAllowLargeModUploads(true)")
+	ov.close_lan_qr_view()
+	if mock_srv.allow_large_mod_uploads:
+		failures.append("closing Mod LAN view must reset SetAllowLargeModUploads(false)")
+	ov.close_save_transfer()
+
+	# 4. share_exported_file() enforces concurrency mutex against active Android/iOS exports.
+	var diag_file := work_dir.path_join("diag.txt")
+	_write_bytes(diag_file, "diag\n".to_utf8_buffer())
+	var mock_imp := MockAndroidImporter.new()
+	ov._android_feature_override = 1
+	ov._ios_feature_override = 0
+	ov._android_importer_override = mock_imp
+	ov._android_export_in_flight = true
+	if ov.share_exported_file(diag_file, "diag.txt"):
+		failures.append("share_exported_file must reject concurrent call while Android export is in flight")
+	ov._android_export_in_flight = false
+	if not ov.share_exported_file(diag_file, "diag.txt") or mock_imp.share_calls.size() != 1:
+		failures.append("share_exported_file must succeed once idle and set _android_export_in_flight")
+	if ov.share_exported_file(diag_file, "diag.txt"):
+		failures.append("second concurrent share_exported_file must be blocked by in-flight mutex")
+	ov._android_export_in_flight = false
+
+	ov.queue_free()
 	await get_tree().process_frame
 
 

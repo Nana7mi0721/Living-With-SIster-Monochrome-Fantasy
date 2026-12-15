@@ -680,6 +680,44 @@ func run_suite() -> bool:
 			or not bool(toggle_runs[2].get("outline", false)):
 		failures.append("ChoiceWindow must honor \\N and \\E outline toggles on runs (got %s)" % str(toggle_runs))
 
+	# 4e. B4.4: TextTokenizer repeated unclosed \c[ runs in linear time & ChoiceWindow clips oversized lists + scrolls.
+	var unclosed_spam := "\\c[".repeat(5000)
+	var tok_t0 := Time.get_ticks_msec()
+	var spam_tokens := TextTokenizer.tokenize(unclosed_spam)
+	var tok_elapsed := Time.get_ticks_msec() - tok_t0
+	if TextTokenizer.to_source(spam_tokens) != unclosed_spam or tok_elapsed > 500:
+		failures.append("TextTokenizer must tokenize 5000x unclosed \\c[ in linear time and round-trip (elapsed=%dms)" % tok_elapsed)
+	var unclosed_with_tail := "\\c[".repeat(3000) + "]"
+	var tail_t0 := Time.get_ticks_msec()
+	var tail_tokens := TextTokenizer.tokenize(unclosed_with_tail)
+	var tail_elapsed := Time.get_ticks_msec() - tail_t0
+	if TextTokenizer.to_source(tail_tokens) != unclosed_with_tail or tail_elapsed > 500:
+		failures.append("TextTokenizer must stay linear even with a trailing ']' (elapsed=%dms)" % tail_elapsed)
+
+	var oversized_opts := PackedStringArray()
+	for idx in range(30):
+		oversized_opts.append("Option %02d" % idx)
+	choice.set_touch_mode(false)
+	choice.open(oversized_opts, Vector2(512, 288), true, 0)
+	var big_rect := choice.window_rect()
+	var clipped_rows := choice.row_rects()
+	if clipped_rows.is_empty() or clipped_rows.size() >= 30:
+		failures.append("ChoiceWindow must clip row_rects() for 30-item list (got %d rows)" % clipped_rows.size())
+	for r_idx in range(clipped_rows.size()):
+		var r: Rect2 = clipped_rows[r_idx]
+		if not big_rect.encloses(r) or r.end.y > big_rect.end.y + 0.01:
+			failures.append("ChoiceWindow row %d (%s) escapes window_rect (%s)" % [r_idx, str(r), str(big_rect)])
+			break
+	var below_pt := Vector2(big_rect.get_center().x, big_rect.end.y + 18.0)
+	if choice.hits_any_row(below_pt) or choice.hover_at(below_pt) != -1:
+		failures.append("ChoiceWindow must not expose ghost hitboxes below window_rect.end.y")
+	choice.move(25)
+	var scrolled_rows := choice.row_rects()
+	var last_hover := choice.hover_at(scrolled_rows[-1].get_center())
+	if choice.selected != 25 or last_hover < 17:
+		failures.append("ChoiceWindow.move(25) must scroll window and hover_at must map to scrolled index (sel=%d hover=%d)" % [choice.selected, last_hover])
+	choice.close()
+
 	# 5. Off-screen render: the window rect must actually contain lit pixels. The dummy
 	# renderer that --headless selects has no textures at all, so the pixel assertion only
 	# runs when a real renderer is present (windowed run, or the gate's LWsmf_RENDER=1).

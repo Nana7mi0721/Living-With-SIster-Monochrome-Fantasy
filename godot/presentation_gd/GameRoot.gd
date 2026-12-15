@@ -195,6 +195,7 @@ var _boot_splash: Control = null
 var _boot_splash_fading: Control = null
 
 var _prefs := _DisplayAndHotkeyPrefs.new()
+var _display_settings_loaded := false
 var _modal_release_guard := false
 var _ui_hidden_for_cg := false
 var _cg_restore_wait_key: int = KEY_NONE
@@ -1643,9 +1644,15 @@ func _on_pro_feature(kind: int, _milliseconds: int, path: String) -> void:
 	var logical := path.replace("\\", "/").strip_edges()
 	if not logical.to_lower().begins_with("save/"):
 		return
+	var rel_after_save := logical.substr(5)
+	if rel_after_save.is_empty() or rel_after_save.contains("/") or rel_after_save == "." or rel_after_save == "..":
+		return
 	var raw_name := logical.get_file()
 	var file_name := raw_name.to_lower()
 	if file_name.is_empty():
+		return
+	var ext := ("." + file_name.get_extension()) if not file_name.get_extension().is_empty() else ""
+	if ext not in [".png", ".jpg", ".bmp"]:
 		return
 	var directory: String = session.SaveDirectory
 	if directory.is_empty():
@@ -1769,6 +1776,9 @@ func _trim_managed_memory(aggressive: bool) -> void:
 ## Drop held latches and buffered input on focus loss/pause, and route Android back key.
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_PREDELETE:
+		if assets != null:
+			assets.set_mod_vfs(null)
+			assets.drain_prefetch_tasks()
 		if mod_vfs != null and mod_vfs.has_method("Close"):
 			mod_vfs.call("Close")
 		mod_vfs = null
@@ -2393,6 +2403,8 @@ func _on_window_size_changed() -> void:
 
 
 func _save_display_settings() -> void:
+	if not _display_settings_loaded:
+		return
 	_prefs.save_display_settings(assets)
 
 
@@ -2429,6 +2441,7 @@ func _refresh_windows_window_icons(delay: float) -> void:
 
 func _load_display_settings() -> void:
 	_prefs.load_display_settings(self, assets, audio)
+	_display_settings_loaded = true
 	_apply_gamepad_prefs()
 
 
@@ -3722,6 +3735,9 @@ func _on_mods_save_and_reload_requested() -> void:
 
 func _on_mods_reload_requested() -> void:
 	_startup_shift_held = false
+	if assets != null:
+		assets.set_mod_vfs(null)
+		assets.drain_prefetch_tasks()
 	if vm != null and vm.has_method("SetModVfs"):
 		vm.call("SetModVfs", null)
 	if mod_vfs != null and mod_vfs.has_method("Close"):

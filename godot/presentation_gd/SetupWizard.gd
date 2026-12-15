@@ -25,11 +25,11 @@ var _status: Label
 var _detail: RichTextLabel
 var _browse: FileDialog
 var _convert_button: Button
+var _cancel_button: Button
 var _retry_button: Button
 var _pid := -1
 var _status_file := ""
 var _log_file := ""
-var _script_file := ""
 
 ## App directory differs between the editor (res://) and an exported build (exe folder).
 static func app_dir() -> String:
@@ -94,12 +94,12 @@ static func check_retail_root(path: String) -> Array[String]:
 
 
 static func find_convert_launcher() -> String:
-	var bat := converter_dir().path_join("convert.bat")
-	if FileAccess.file_exists(bat):
-		return bat
 	var direct := converter_dir().path_join("cli.py")
 	if FileAccess.file_exists(direct):
 		return direct
+	var main_py := converter_dir().path_join("__main__.py")
+	if FileAccess.file_exists(main_py):
+		return main_py
 	return ""
 
 
@@ -112,13 +112,40 @@ static func build_convert_command(root: String) -> String:
 	]
 
 
-## Prefer the shipped batch launcher on Windows so Python discovery stays in convert.bat.
-static func _launch_command(root: String, launcher: String) -> String:
-	if OS.get_name() == "Windows" and launcher.to_lower().ends_with(".bat"):
-		return "call \"%s\" --root \"%s\" --out \"%s\" --reports \"%s\"" % [
-			launcher, root, data_dir(), package_root().path_join("reports")
-		]
-	return build_convert_command(root)
+## Discover a working Python 3.10+ executable without invoking cmd.exe or batch wrappers.
+static func find_python_executable() -> String:
+	var candidates: Array[Array] = []
+	var env_py := OS.get_environment("PYTHON_BIN").strip_edges().trim_prefix("\"").trim_suffix("\"")
+	if not env_py.is_empty():
+		var lower_env := env_py.to_lower()
+		if not lower_env.ends_with(".bat") and not lower_env.ends_with(".cmd"):
+			candidates.append([env_py, []])
+	if OS.get_name() == "Windows":
+		candidates.append(["python", []])
+		candidates.append(["py", ["-3"]])
+		candidates.append(["python3", []])
+	else:
+		candidates.append(["python3", []])
+		candidates.append(["python", []])
+	var probe_code := "import sys; print(sys.executable) if sys.version_info >= (3, 10) else sys.exit(1)"
+	for cand in candidates:
+		var exe: String = str(cand[0])
+		var prefix: Array = cand[1]
+		var probe_args := PackedStringArray()
+		for p in prefix:
+			probe_args.append(str(p))
+		probe_args.append("-c")
+		probe_args.append(probe_code)
+		var out: Array = []
+		var rc := OS.execute(exe, probe_args, out, false, false)
+		if rc == 0:
+			for chunk in out:
+				for raw_line in str(chunk).split("\n", false):
+					var resolved := raw_line.strip_edges()
+					if not resolved.is_empty():
+						return resolved
+			return exe
+	return ""
 
 
 func _ready() -> void:
@@ -231,6 +258,11 @@ func _build_ui() -> void:
 	_convert_button.text = "开始转换"
 	_convert_button.pressed.connect(start_conversion)
 	buttons.add_child(_convert_button)
+	_cancel_button = Button.new()
+	_cancel_button.text = "取消转换"
+	_cancel_button.disabled = true
+	_cancel_button.pressed.connect(cancel_conversion)
+	buttons.add_child(_cancel_button)
 	_retry_button = Button.new()
 	_retry_button.text = "重新检查 game_data"
 	_retry_button.pressed.connect(func() -> void: get_tree().reload_current_scene())
@@ -277,39 +309,56 @@ func _refresh_data_status() -> void:
 		]
 
 
-## Write a standalone batch script so paths containing ')' cannot break cmd.exe grouping.
-static func _build_windows_batch(base: String, command: String, log_file: String, status_file: String) -> String:
-	var safe_base := base.replace("%", "%%")
-	var safe_cmd := command.replace("%", "%%")
-	var safe_log := log_file.replace("%", "%%")
-	var safe_status := status_file.replace("%", "%%")
-	var safe_status_tmp := (status_file + ".tmp").replace("%", "%%")
-	return "\r\n".join([
-		"@echo off",
-		"cd /d \"%s\"" % safe_base,
-		"if errorlevel 1 (",
-		"  echo 1 > \"%s\"" % safe_status_tmp,
-		"  move /y \"%s\" \"%s\" >nul 2>&1" % [safe_status_tmp, safe_status],
-		"  exit /b 1",
-		")",
-		"%s > \"%s\" 2>&1" % [safe_cmd, safe_log],
-		"set LWSMF_RC=%%ERRORLEVEL%%",
-		"echo %%LWSMF_RC%% > \"%s\"" % safe_status_tmp,
-		"move /y \"%s\" \"%s\" >nul 2>&1" % [safe_status_tmp, safe_status],
-	]) + "\r\n"
-
-
-static func _build_posix_args(base: String, root: String, out_dir: String, reports_dir: String, log_file: String, status_file: String) -> PackedStringArray:
-	var script := (
-		'{ cd "$1" && { '
-		+ 'py=python; command -v python3 >/dev/null 2>&1 && py=python3; '
-		+ '"$py" -m converter all --root "$2" --out "$3" --reports "$4"; '
-		+ '}; } > "$5" 2>&1; rc=$?; printf "%s\\n" "$rc" > "$6.tmp" && mv -f "$6.tmp" "$6"'
-	)
+## Build direct Python invocation args with zero path interpolation into script code.
+static func _build_python_args(
+		base: String,
+		root: String,
+		out_dir: String,
+		reports_dir: String,
+		log_file: String,
+		status_file: String
+	) -> PackedStringArray:
+	var script := "\n".join([
+		"import os, runpy, sys, traceback",
+		"base, root, out_dir, reports_dir, log_file, status_file = sys.argv[1:7]",
+		"rc = 1",
+		"log_dir = os.path.dirname(os.path.abspath(log_file))",
+		"status_dir = os.path.dirname(os.path.abspath(status_file))",
+		"if log_dir:",
+		"    os.makedirs(log_dir, exist_ok=True)",
+		"if status_dir:",
+		"    os.makedirs(status_dir, exist_ok=True)",
+		"with open(log_file, 'w', encoding='utf-8', errors='replace', buffering=1) as lf:",
+		"    old_out, old_err = sys.stdout, sys.stderr",
+		"    sys.stdout = lf",
+		"    sys.stderr = lf",
+		"    try:",
+		"        os.chdir(base)",
+		"        if base not in sys.path:",
+		"            sys.path.insert(0, base)",
+		"        sys.argv = ['converter', 'all', '--root', root, '--out', out_dir, '--reports', reports_dir]",
+		"        runpy.run_module('converter', run_name='__main__', alter_sys=False)",
+		"        rc = 0",
+		"    except SystemExit as exc:",
+		"        code = exc.code",
+		"        rc = code if isinstance(code, int) and not isinstance(code, bool) else (0 if code is None else 1)",
+		"    except BaseException:",
+		"        traceback.print_exc(file=lf)",
+		"        rc = 1",
+		"    finally:",
+		"        sys.stdout = old_out",
+		"        sys.stderr = old_err",
+		"tmp_status = status_file + '.tmp'",
+		"with open(tmp_status, 'w', encoding='utf-8') as sf:",
+		"    sf.write(f'{rc}\\n')",
+		"os.replace(tmp_status, status_file)",
+		"raise SystemExit(rc)",
+	])
 	return PackedStringArray([
-		"-lc",
+		"-X",
+		"utf8",
+		"-c",
 		script,
-		"lwsmf-convert",
 		base,
 		root,
 		out_dir,
@@ -317,6 +366,13 @@ static func _build_posix_args(base: String, root: String, out_dir: String, repor
 		log_file,
 		status_file,
 	])
+
+
+func _cleanup_temp_files() -> void:
+	var status_tmp := _status_file + ".tmp" if not _status_file.is_empty() else ""
+	for path in [_status_file, status_tmp, _log_file]:
+		if not path.is_empty() and FileAccess.file_exists(path):
+			DirAccess.remove_absolute(path)
 
 
 func start_conversion() -> bool:
@@ -334,40 +390,49 @@ func start_conversion() -> bool:
 	if launcher.is_empty():
 		_status.text = "未找到 converter/。请把发布包与 converter 目录放在一起，或按下面的手动命令运行。"
 		return false
-	var command := _launch_command(root, launcher)
+	var python_exe := find_python_executable()
+	if python_exe.is_empty():
+		_status.text = "未找到 Python 3.10+。请先安装 Python 3.10+ 或按下面的手动命令运行。"
+		return false
 	var base := package_root()
 	_status_file = ProjectSettings.globalize_path("user://setup_conversion_status.txt")
 	_log_file = ProjectSettings.globalize_path("user://setup_conversion.log")
-	if FileAccess.file_exists(_status_file):
-		DirAccess.remove_absolute(_status_file)
+	_cleanup_temp_files()
 	# Keep conversion off the render thread; the status file is the completion latch polled by _process.
-	var shell := "cmd.exe" if OS.get_name() == "Windows" else "bash"
-	var args: PackedStringArray
-	if OS.get_name() == "Windows":
-		_script_file = ProjectSettings.globalize_path("user://setup_conversion_run.bat")
-		var script_handle := FileAccess.open(_script_file, FileAccess.WRITE)
-		if script_handle == null:
-			_status.text = "无法写入转换脚本。请按手动命令运行。"
-			return false
-		script_handle.store_string(_build_windows_batch(base, command, _log_file, _status_file))
-		script_handle.close()
-		args = PackedStringArray(["/d", "/c", _script_file])
-	else:
-		args = _build_posix_args(
-			base,
-			root,
-			data_dir(),
-			package_root().path_join("reports"),
-			_log_file,
-			_status_file
-		)
-	_pid = OS.create_process(shell, args)
+	var args := _build_python_args(
+		base,
+		root,
+		data_dir(),
+		package_root().path_join("reports"),
+		_log_file,
+		_status_file
+	)
+	_pid = OS.create_process(python_exe, args, false)
 	if _pid <= 0:
+		_cleanup_temp_files()
 		_status.text = "无法启动转换进程。请按手动命令运行。"
 		return false
 	_status.text = "转换已启动，完成后会自动检查 game_data…"
 	_convert_button.disabled = true
+	if _cancel_button != null:
+		_cancel_button.disabled = false
 	return true
+
+
+func cancel_conversion() -> bool:
+	var had_process := _pid > 0
+	if _pid > 0:
+		if OS.is_process_running(_pid):
+			OS.kill(_pid)
+		_pid = -1
+	_cleanup_temp_files()
+	if _convert_button != null:
+		_convert_button.disabled = false
+	if _cancel_button != null:
+		_cancel_button.disabled = true
+	if _status != null and had_process:
+		_status.text = "已取消转换。"
+	return had_process
 
 
 func _process(_delta: float) -> void:
@@ -377,9 +442,12 @@ func _process(_delta: float) -> void:
 		var code := FileAccess.get_file_as_string(_status_file).strip_edges()
 		_pid = -1
 		_convert_button.disabled = false
+		if _cancel_button != null:
+			_cancel_button.disabled = true
 		var log_tail := ""
 		if not _log_file.is_empty() and FileAccess.file_exists(_log_file):
 			log_tail = FileAccess.get_file_as_string(_log_file).right(1200)
+		_cleanup_temp_files()
 		if code == "0" and data_ready():
 			_status.text = "转换完成，game_data 已就绪。正在重新载入…"
 			_detail.text = "[code]%s[/code]" % _escape_bbcode(log_tail)
@@ -388,13 +456,18 @@ func _process(_delta: float) -> void:
 			_status.text = "转换失败（exit %s）。请查看日志。" % code
 			_detail.text = "[code]%s[/code]" % _escape_bbcode(log_tail)
 	elif not OS.is_process_running(_pid):
-		# The shell vanished without writing a status file.
+		# The process vanished without writing a status file.
 		_pid = -1
 		_convert_button.disabled = false
+		if _cancel_button != null:
+			_cancel_button.disabled = true
+		_cleanup_temp_files()
 		_status.text = "转换进程已退出，但没有状态文件；请检查手动命令或日志。"
 
 
 func _exit_tree() -> void:
-	if _pid > 0 and OS.is_process_running(_pid):
-		OS.kill(_pid)
-	_pid = -1
+	if _pid > 0:
+		if OS.is_process_running(_pid):
+			OS.kill(_pid)
+		_pid = -1
+	_cleanup_temp_files()

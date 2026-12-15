@@ -517,6 +517,7 @@ static func _load_retail_lolita_font(strict: bool, include_env: bool, out_source
 			_configure_font_file(ff_pre, false, strict)
 			out_source.append("cache:Lolita.ttf")
 			return ff_pre
+		DirAccess.remove_absolute(cache_path)
 	var pak_info := _find_retail_font_bytes_in_pak()
 	if not pak_info.is_empty():
 		var pak_bytes: PackedByteArray = pak_info["bytes"]
@@ -561,12 +562,10 @@ static func _sanitize_font_cache_leaf(raw_name: String) -> String:
 static func _compute_font_fingerprint(font_bytes: PackedByteArray) -> String:
 	var hc := HashingContext.new()
 	hc.start(HashingContext.HASH_SHA256)
-	var sample_len := mini(font_bytes.size(), 65536)
-	if sample_len > 0:
-		hc.update(font_bytes.slice(0, sample_len))
-	hc.update(str(font_bytes.size()).to_utf8_buffer())
+	if not font_bytes.is_empty():
+		hc.update(font_bytes)
 	var digest := hc.finish()
-	return digest.hex_encode().substr(0, 16)
+	return digest.hex_encode()
 
 
 static func _write_bytes_atomic_font(target_abs: String, data: PackedByteArray) -> bool:
@@ -629,15 +628,15 @@ static func _load_mod_primary_font(strict: bool, out_source: Array[String]) -> F
 	var cache_dir := ProjectSettings.globalize_path("user://cache/mod_fonts")
 	DirAccess.make_dir_recursive_absolute(cache_dir)
 	var content_hash := _compute_font_fingerprint(font_bytes)
-	var safe_leaf := _sanitize_font_cache_leaf("%s_%s_%s" % [mod_id, content_hash, file_name])
+	var safe_leaf := _sanitize_font_cache_leaf("%s_%s_%s" % [mod_id.left(32), content_hash, file_name.right(64)])
 	var cache_path := cache_dir.path_join(safe_leaf)
 	var needs_write := true
 	if FileAccess.file_exists(cache_path):
-		var existing := FileAccess.open(cache_path, FileAccess.READ)
-		if existing != null:
-			if existing.get_length() == font_bytes.size():
-				needs_write = false
-			existing.close()
+		var existing_bytes := FileAccess.get_file_as_bytes(cache_path)
+		if existing_bytes.size() == font_bytes.size() and _compute_font_fingerprint(existing_bytes) == content_hash:
+			needs_write = false
+		else:
+			DirAccess.remove_absolute(cache_path)
 	if needs_write:
 		_write_bytes_atomic_font(cache_path, font_bytes)
 
@@ -646,9 +645,18 @@ static func _load_mod_primary_font(strict: bool, out_source: Array[String]) -> F
 	if FileAccess.file_exists(cache_path) and ff.load_dynamic_font(cache_path) == OK and ff.get_face_count() > 0:
 		loaded = true
 	else:
-		ff = FontFile.new()
-		ff.data = font_bytes
-		loaded = ff.get_face_count() > 0
+		if FileAccess.file_exists(cache_path):
+			DirAccess.remove_absolute(cache_path)
+		if not needs_write and _write_bytes_atomic_font(cache_path, font_bytes):
+			ff = FontFile.new()
+			if ff.load_dynamic_font(cache_path) == OK and ff.get_face_count() > 0:
+				loaded = true
+		if not loaded:
+			if FileAccess.file_exists(cache_path):
+				DirAccess.remove_absolute(cache_path)
+			ff = FontFile.new()
+			ff.data = font_bytes
+			loaded = ff.get_face_count() > 0
 	if not loaded:
 		if FileAccess.file_exists(cache_path):
 			DirAccess.remove_absolute(cache_path)

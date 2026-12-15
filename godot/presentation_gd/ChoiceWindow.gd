@@ -34,6 +34,7 @@ var _has_pending_touch_mode := false
 var _pending_touch_mode := false
 
 var _hover := -1
+var _scroll_offset := 0
 var _last_unexpanded_tokens: Array[String] = []
 var _cached_options: PackedStringArray = PackedStringArray()
 var _cached_touch_mode := false
@@ -104,14 +105,43 @@ func window_rect() -> Rect2:
 		center.y = 288.0
 	elif is_equal_approx(center.y, DEFAULT_POSITION_SENTINEL):
 		center.y = 288.0
-	var top_left := center - win_size * 0.5
 	var max_x := maxf(24.0, 1000.0 - win_size.x)
 	var bottom_bound := 536.0
 	var dynamic_limit := _effective_bottom_limit_y()
 	if dynamic_limit > 0.0:
 		bottom_bound = minf(bottom_bound, dynamic_limit)
+		var max_avail_h := maxf(line_height() + PADDING_Y * 2.0, bottom_bound - 48.0)
+		win_size.y = minf(win_size.y, max_avail_h)
+	var top_left := center - win_size * 0.5
 	var max_y := maxf(48.0, bottom_bound - win_size.y)
 	return Rect2(Vector2(clampf(top_left.x, 24.0, max_x), clampf(top_left.y, 48.0, max_y)), win_size)
+
+
+func _visible_capacity(rect: Rect2) -> int:
+	var lh := line_height()
+	if lh <= 0.0:
+		return 1
+	var inner_h := maxf(lh, rect.size.y - PADDING_Y * 2.0)
+	return maxi(1, int(floorf((inner_h + 0.01) / lh)))
+
+
+func _sync_scroll_to_selection() -> void:
+	if not override_rects.is_empty():
+		_scroll_offset = 0
+		return
+	var visible := _visible_indices()
+	if visible.is_empty():
+		_scroll_offset = 0
+		return
+	var cap := _visible_capacity(window_rect())
+	var max_scroll := maxi(0, visible.size() - cap)
+	var pos := visible.find(selected)
+	if pos >= 0:
+		if pos < _scroll_offset:
+			_scroll_offset = pos
+		elif pos >= _scroll_offset + cap:
+			_scroll_offset = pos - cap + 1
+	_scroll_offset = clampi(_scroll_offset, 0, max_scroll)
 
 
 func _rebuild_option_cache() -> void:
@@ -162,11 +192,13 @@ func open(p_options: PackedStringArray, p_position: Vector2, p_allow_cancel: boo
 	allow_cancel = p_allow_cancel
 	override_rects = []
 	_hover = -1
+	_scroll_offset = 0
 	_rebuild_option_cache()
 	selected = clampi(p_selected, 0, maxi(options.size() - 1, 0))
 	var visible := _visible_indices()
 	if not visible.is_empty() and not (selected in visible):
 		selected = visible[0]
+	_sync_scroll_to_selection()
 	is_open = true
 	queue_redraw()
 
@@ -179,6 +211,7 @@ func close() -> void:
 	options = PackedStringArray()
 	override_rects = []
 	_hover = -1
+	_scroll_offset = 0
 	_rebuild_option_cache()
 	queue_redraw()
 
@@ -186,6 +219,7 @@ func close() -> void:
 ## Owner-drawn rows: hit testing uses these rectangles and _draw() draws nothing.
 func set_override_rects(rects: Array) -> void:
 	override_rects = rects
+	_scroll_offset = 0
 	_rebuild_option_cache()
 	queue_redraw()
 
@@ -205,7 +239,31 @@ func move(delta: int) -> void:
 		selected = visible[0]
 	else:
 		selected = visible[clampi(pos + delta, 0, visible.size() - 1)]
+	_sync_scroll_to_selection()
 	queue_redraw()
+
+
+func scroll(delta_rows: int) -> bool:
+	if not is_open or not override_rects.is_empty() or delta_rows == 0:
+		return false
+	var visible := _visible_indices()
+	var cap := _visible_capacity(window_rect())
+	var max_scroll := maxi(0, visible.size() - cap)
+	if max_scroll <= 0:
+		return false
+	var next_offset := clampi(_scroll_offset + delta_rows, 0, max_scroll)
+	if next_offset == _scroll_offset:
+		return false
+	_scroll_offset = next_offset
+	queue_redraw()
+	return true
+
+
+func scroll_page(delta_pages: int) -> bool:
+	if delta_pages == 0:
+		return false
+	var cap := _visible_capacity(window_rect())
+	return scroll(delta_pages * maxi(1, cap - 1))
 
 
 func confirm() -> void:
@@ -226,7 +284,7 @@ func cancel() -> void:
 	chosen.emit(-1)
 
 
-## Rows in screen space for hit testing and layout assertions.
+## Rows in screen space for hit testing and layout assertions (clipped strictly within rect.end.y).
 func row_rects() -> Array:
 	if not override_rects.is_empty():
 		return override_rects
@@ -235,10 +293,18 @@ func row_rects() -> Array:
 	if visible.is_empty():
 		return rects
 	var rect := window_rect()
+	var lh := line_height()
 	var top := rect.position.y + PADDING_Y
 	var width := rect.size.x - PADDING_X * 2.0
-	for row_idx in visible.size():
-		rects.append(Rect2(rect.position.x + PADDING_X, top + row_idx * line_height(), width, line_height()))
+	var cap := _visible_capacity(rect)
+	var max_scroll := maxi(0, visible.size() - cap)
+	var start_idx := clampi(_scroll_offset, 0, max_scroll)
+	var end_idx := mini(visible.size(), start_idx + cap)
+	for slot_idx in range(end_idx - start_idx):
+		var row_y := top + slot_idx * lh
+		if row_y + lh > rect.end.y + 0.01:
+			break
+		rects.append(Rect2(rect.position.x + PADDING_X, row_y, width, lh))
 	return rects
 
 
@@ -307,10 +373,12 @@ func hover_at(point: Vector2) -> int:
 		return -1
 	var visible := _visible_indices()
 	var rects := row_rects()
-	var visible_count := mini(visible.size(), rects.size())
+	var max_scroll := maxi(0, visible.size() - _visible_capacity(window_rect()))
+	var start_idx := clampi(_scroll_offset, 0, max_scroll)
+	var visible_count := mini(visible.size() - start_idx, rects.size())
 	for row_idx in visible_count:
 		if rects[row_idx].has_point(point):
-			var option_idx := visible[row_idx]
+			var option_idx := visible[start_idx + row_idx]
 			if _hover != option_idx or selected != option_idx:
 				_hover = option_idx
 				selected = option_idx
@@ -344,11 +412,13 @@ func _draw() -> void:
 	var cursor_tex: Texture2D = assets.texture(CURSOR_TEXTURE) if assets != null else null
 	var font := UiSkin.bold_font()
 	var rects := row_rects()
+	var start_idx := clampi(_scroll_offset, 0, maxi(0, visible.size() - _visible_capacity(rect)))
+	var draw_count := mini(visible.size() - start_idx, rects.size())
 	var outline_col := Color(0.0, 0.0, 0.0, 1.0)
-	for row_idx in visible.size():
-		var i := visible[row_idx]
+	for row_idx in draw_count:
+		var i := visible[start_idx + row_idx]
 		var row: Rect2 = rects[row_idx]
-		if row.position.y >= rect.end.y - 2.0:
+		if row.end.y > rect.end.y + 0.01:
 			break
 		var box := Rect2(rect.position.x + 5.0, row.position.y, rect.size.x - 10.0, row.size.y)
 		if i == selected:
@@ -382,3 +452,13 @@ func _draw() -> void:
 				draw_string_outline(font, baseline, label, HORIZONTAL_ALIGNMENT_LEFT, avail_w, run_size, UiSkin.TEXT_OUTLINE_SIZE, outline_col)
 			draw_string(font, baseline, label, HORIZONTAL_ALIGNMENT_LEFT, avail_w, run_size, color)
 			baseline.x += font.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, run_size).x
+	if visible.size() > rects.size() and rects.size() > 0:
+		var track_top := rect.position.y + PADDING_Y
+		var track_h := maxf(8.0, rect.size.y - PADDING_Y * 2.0)
+		var track_x := rect.end.x - 5.0
+		draw_rect(Rect2(track_x, track_top, 3.0, track_h), Color(1.0, 1.0, 1.0, 0.14))
+		var thumb_h := maxf(12.0, track_h * (float(rects.size()) / float(visible.size())))
+		var max_scroll := maxi(1, visible.size() - rects.size())
+		var frac := clampf(float(start_idx) / float(max_scroll), 0.0, 1.0)
+		var thumb_y := track_top + (track_h - thumb_h) * frac
+		draw_rect(Rect2(track_x, thumb_y, 3.0, thumb_h), Color(1.0, 1.0, 1.0, 0.55))

@@ -1319,7 +1319,7 @@ func _run_prefetch_decode(
 	var live_budget := _prefetch_live_budget_bytes
 	if image != null and task_epoch == _prefetch_epoch \
 			and _pending_images.size() < MAX_PREFETCH_PENDING \
-			and (live_used + _pending_bytes + img_bytes <= live_budget or (_pending_images.is_empty() and img_bytes <= live_budget)):
+			and (live_used + _pending_bytes + img_bytes <= live_budget):
 		_pending_images[key] = {
 			"image": image,
 			"bytes": img_bytes,
@@ -1330,6 +1330,34 @@ func _run_prefetch_decode(
 		}
 		_pending_bytes += img_bytes
 	_prefetch_mutex.unlock()
+
+
+func _pending_prefetch_bytes() -> int:
+	_prefetch_mutex.lock()
+	var bytes := _pending_bytes
+	_prefetch_mutex.unlock()
+	return bytes
+
+
+func _trim_pending_prefetch_to(max_pending_bytes: int) -> int:
+	var limit := maxi(0, max_pending_bytes)
+	_prefetch_mutex.lock()
+	var dropped := 0
+	while _pending_bytes > limit and not _pending_images.is_empty():
+		var oldest := ""
+		for k in _pending_images:
+			oldest = str(k)
+			break
+		if oldest.is_empty():
+			break
+		var entry: Dictionary = _pending_images[oldest]
+		_pending_images.erase(oldest)
+		_pending_bytes = maxi(0, _pending_bytes - int(entry.get("bytes", 0)))
+		dropped += 1
+	if _pending_images.is_empty():
+		_pending_bytes = 0
+	_prefetch_mutex.unlock()
+	return dropped
 
 
 func _take_pending_prefetch(key: String) -> Dictionary:
@@ -1461,8 +1489,9 @@ func _touch(key: String) -> void:
 
 func _evict_to(target_bytes: int, min_entries: int) -> int:
 	var clamped_target := maxi(0, target_bytes)
+	var pending := _pending_prefetch_bytes()
 	var evicted := 0
-	while (used_bytes > clamped_target or (clamped_target == 0 and not _cache.is_empty())) and _cache.size() > min_entries:
+	while (used_bytes + pending > clamped_target or (clamped_target == 0 and not _cache.is_empty())) and _cache.size() > min_entries:
 		var oldest := ""
 		for k in _cache:
 			oldest = str(k)
@@ -1476,6 +1505,12 @@ func _evict_to(target_bytes: int, min_entries: int) -> int:
 		evicted += 1
 	if _cache.is_empty():
 		used_bytes = 0
+	if used_bytes + pending > clamped_target:
+		evicted += _trim_pending_prefetch_to(maxi(0, clamped_target - used_bytes))
+	_prefetch_mutex.lock()
+	_prefetch_live_used_bytes = used_bytes
+	_prefetch_live_budget_bytes = budget_bytes
+	_prefetch_mutex.unlock()
 	return evicted
 
 
@@ -1540,6 +1575,7 @@ func memory_stats() -> Dictionary:
 		"cached_entries": _cache.size(),
 		"long_audio_entries": _long_audio_cache.size(),
 		"pending_prefetch": pending_prefetch_count(),
+		"pending_bytes": _pending_prefetch_bytes(),
 		"prefetch_hits": prefetch_hits,
 	}
 

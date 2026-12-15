@@ -112,8 +112,6 @@ func _ensure_transfer_context() -> void:
 			var sess_dir: Variant = _transfer_session.get("SaveDirectory")
 			if sess_dir != null and not str(sess_dir).strip_edges().is_empty():
 				_transfer_save_dir = str(sess_dir).strip_edges()
-	if _transfer_save_dir.strip_edges().is_empty():
-		_transfer_save_dir = ProjectSettings.globalize_path("user://")
 
 
 func _build_mods_confirm_modal() -> void:
@@ -268,6 +266,8 @@ func close_mod_manager() -> void:
 	_mods_picker_active = false
 	if _pending_picker_owner == "mods":
 		_pending_picker_owner = ""
+	if _ios_picker_mode == "import_mod":
+		_ios_picker_mode = "abandoned"
 	_reset_touch_scroll()
 	if _mods_root != null:
 		_mods_root.visible = false
@@ -649,11 +649,15 @@ func _on_mod_lan_import_pressed() -> void:
 	_ensure_transfer_context()
 	close_mod_manager()
 	open_save_transfer(_transfer_save_dir, _transfer_session)
+	if _reject_if_ios_picker_busy():
+		return
 	if _lan_server == null and _LanSaveUploadServer != null:
 		_lan_server = _LanSaveUploadServer.new()
 	if _lan_server != null and _lan_server.has_method("SetAllowLargeModUploads"):
 		_lan_server.call("SetAllowLargeModUploads", true)
 	open_lan_qr_transfer()
+	if not _lan_server_active and _lan_server != null and _lan_server.has_method("SetAllowLargeModUploads"):
+		_lan_server.call("SetAllowLargeModUploads", false)
 	if _transfer_status != null:
 		_transfer_status.text = "扫码上传 Mod 压缩包（.zip，上限 512 MiB）将自动识别并安装到 Mod 目录（不解压）。"
 

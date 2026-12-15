@@ -221,7 +221,32 @@ func auto_read_speed_label() -> String:
 
 func set_gamepad_prefs(swap_confirm_cancel: bool, cursor_sensitivity: float) -> void:
 	gamepad_swap_confirm_cancel = swap_confirm_cancel
-	gamepad_cursor_sensitivity = clampf(cursor_sensitivity, 0.5, 2.0)
+	var safe_sens := cursor_sensitivity if is_finite(cursor_sensitivity) else 1.0
+	gamepad_cursor_sensitivity = clampf(safe_sens, 0.5, 2.0)
+
+
+static func _safe_int(val: Variant, fallback: int) -> int:
+	if val is int:
+		return val
+	if val is float:
+		if is_finite(val):
+			return int(val)
+		return fallback
+	return fallback
+
+
+static func _safe_float(val: Variant, fallback: float) -> float:
+	if val is float:
+		return val if is_finite(val) else fallback
+	if val is int:
+		return float(val)
+	return fallback
+
+
+static func _safe_bool(val: Variant, fallback: bool) -> bool:
+	if val is bool:
+		return val
+	return fallback
 
 
 func gamepad_swap_label() -> String:
@@ -335,28 +360,28 @@ func load_display_settings(host: Node, assets: Object, audio: Object = null, set
 			apply_scaling_mode(host)
 			apply_performance_tier()
 		return
-	scale_mode_idx = clampi(int(cfg.get_value("display", "scale_mode", scale_mode_idx)), 0, SCALE_MODES.size() - 1)
-	perf_tier = clampi(int(cfg.get_value("display", "perf_tier", 0)), 0, PERF_FPS_LEVELS.size() - 1)
-	show_title_fps = bool(cfg.get_value("display", "show_title_fps", false))
+	scale_mode_idx = clampi(_safe_int(cfg.get_value("display", "scale_mode", scale_mode_idx), scale_mode_idx), 0, SCALE_MODES.size() - 1)
+	perf_tier = clampi(_safe_int(cfg.get_value("display", "perf_tier", 0), 0), 0, PERF_FPS_LEVELS.size() - 1)
+	show_title_fps = _safe_bool(cfg.get_value("display", "show_title_fps", false), false)
 	var bgm_raw: Variant = cfg.get_value("audio", "audio_bgm_level", cfg.get_value("display", "audio_bgm_level", 10))
 	var bgs_raw: Variant = cfg.get_value("audio", "audio_bgs_level", cfg.get_value("display", "audio_bgs_level", 10))
 	var se_raw: Variant = cfg.get_value("audio", "audio_se_level", cfg.get_value("display", "audio_se_level", 10))
 	var muted_raw: Variant = cfg.get_value("audio", "audio_muted", cfg.get_value("display", "audio_muted", false))
-	set_audio_mix(int(bgm_raw), int(bgs_raw), int(se_raw), bool(muted_raw))
+	set_audio_mix(_safe_int(bgm_raw, 10), _safe_int(bgs_raw, 10), _safe_int(se_raw, 10), _safe_bool(muted_raw, false))
 	var speed_raw: Variant = cfg.get_value("gameplay", "auto_read_speed", cfg.get_value("display", "auto_read_speed", 1))
-	auto_read_speed = clampi(int(speed_raw), 0, AUTO_READ_SPEED_LABELS.size() - 1)
-	gamepad_swap_confirm_cancel = bool(cfg.get_value("gamepad", "swap_confirm_cancel", false))
-	gamepad_cursor_sensitivity = clampf(float(cfg.get_value("gamepad", "cursor_sensitivity", 1.0)), 0.5, 2.0)
+	auto_read_speed = clampi(_safe_int(speed_raw, 1), 0, AUTO_READ_SPEED_LABELS.size() - 1)
+	gamepad_swap_confirm_cancel = _safe_bool(cfg.get_value("gamepad", "swap_confirm_cancel", false), false)
+	gamepad_cursor_sensitivity = clampf(_safe_float(cfg.get_value("gamepad", "cursor_sensitivity", 1.0), 1.0), 0.5, 2.0)
 	apply_audio_settings(audio)
 	if is_headless():
 		return
 	apply_performance_tier()
 	if assets != null and cfg.has_section_key("display", "hd_textures"):
-		assets.set_hd_enabled(bool(cfg.get_value("display", "hd_textures", assets.hd_enabled)))
+		assets.set_hd_enabled(_safe_bool(cfg.get_value("display", "hd_textures", assets.hd_enabled), assets.hd_enabled))
 	if is_desktop_platform():
-		var w := int(cfg.get_value("display", "window_width", 0))
-		var h := int(cfg.get_value("display", "window_height", 0))
-		var want_fs := bool(cfg.get_value("display", "fullscreen", false))
+		var w := _safe_int(cfg.get_value("display", "window_width", 0), 0)
+		var h := _safe_int(cfg.get_value("display", "window_height", 0), 0)
+		var want_fs := _safe_bool(cfg.get_value("display", "fullscreen", false), false)
 		if w > 0 and h > 0:
 			var usable := DisplayServer.screen_get_usable_rect()
 			var clamped := clamp_window_size(Vector2i(w, h), usable)

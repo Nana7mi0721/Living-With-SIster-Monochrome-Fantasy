@@ -462,7 +462,7 @@ func handle_joy_connection_changed(device: int, connected: bool, device_name_ove
 	if device == active_joypad_id:
 		clear_joypad_state()
 		active_joypad_id = -1
-	elif active_joypad_id == -1 and (has_joypad_button_held() or logical_joy_dir != Vector2i.ZERO or _joy_cursor_velocity != Vector2.ZERO):
+	elif active_joypad_id == -1 and (has_joypad_button_held() or logical_joy_dir != Vector2i.ZERO or _joy_cursor_velocity != Vector2.ZERO or virtual_cursor_visible):
 		clear_joypad_state()
 	if was_known:
 		joy_connection_notice.emit(false, dev_name)
@@ -1064,12 +1064,25 @@ func _handle_blocked_release_event(event: InputEvent) -> void:
 					_release_virtual_left_click("rt")
 				else:
 					_release_virtual_right_click()
-		elif jm.axis == JOY_AXIS_LEFT_X and absf(jm.axis_value) < JOY_STICK_EXIT:
-			_joy_axis_x = 0.0
-			_recompute_logical_joy_dir(false)
-		elif jm.axis == JOY_AXIS_LEFT_Y and absf(jm.axis_value) < JOY_STICK_EXIT:
-			_joy_axis_y = 0.0
-			_recompute_logical_joy_dir(false)
+		elif jm.axis == JOY_AXIS_LEFT_X or jm.axis == JOY_AXIS_LEFT_Y:
+			var enter_th := JOY_STICK_MAP_ENTER if joy_map_move_hint else JOY_STICK_ENTER
+			var exit_th := JOY_STICK_MAP_EXIT if joy_map_move_hint else JOY_STICK_EXIT
+			if absf(jm.axis_value) < exit_th:
+				if jm.axis == JOY_AXIS_LEFT_X:
+					_joy_axis_x = 0.0
+				else:
+					_joy_axis_y = 0.0
+				_joy_stick_dir = _resolve_left_stick_dir(_joy_axis_x, _joy_axis_y, _joy_stick_dir, enter_th, exit_th)
+				_recompute_logical_joy_dir(false)
+		elif jm.axis == JOY_AXIS_RIGHT_X or jm.axis == JOY_AXIS_RIGHT_Y:
+			if absf(jm.axis_value) <= JOY_CURSOR_INNER_DEADZONE:
+				if jm.axis == JOY_AXIS_RIGHT_X:
+					_joy_right_axis.x = 0.0
+				else:
+					_joy_right_axis.y = 0.0
+				if _joy_right_axis.length() <= JOY_CURSOR_INNER_DEADZONE:
+					_joy_right_axis = Vector2.ZERO
+				_joy_cursor_velocity = compute_virtual_cursor_velocity(_joy_right_axis, virtual_cursor_sensitivity)
 		return
 	if event is InputEventScreenTouch:
 		var st := event as InputEventScreenTouch
@@ -2020,12 +2033,14 @@ func _reconcile_pointer_buttons(force_physical_check: bool = false) -> void:
 
 func _reconcile_joypad_held_state() -> void:
 	if active_joypad_id < 0:
-		if has_joypad_button_held():
-			_reset_joypad_controls(false)
+		if has_joypad_button_held() or logical_joy_dir != Vector2i.ZERO or _joy_cursor_velocity != Vector2.ZERO or virtual_cursor_visible:
+			_reset_joypad_controls(true)
 		return
 	var connected_ids := Input.get_connected_joypads()
 	if not connected_ids.has(active_joypad_id):
-		_reset_joypad_controls(false)
+		_joy_connected_ids.erase(active_joypad_id)
+		_reset_joypad_controls(true)
+		active_joypad_id = -1
 		return
 	for btn_raw in _joy_held_buttons.keys():
 		if not Input.is_joy_button_pressed(active_joypad_id, int(btn_raw)):
@@ -2064,6 +2079,21 @@ func _reconcile_joypad_held_state() -> void:
 					_release_virtual_left_click("rt")
 				else:
 					_release_virtual_right_click()
+	_joy_axis_x = Input.get_joy_axis(active_joypad_id, JOY_AXIS_LEFT_X)
+	_joy_axis_y = Input.get_joy_axis(active_joypad_id, JOY_AXIS_LEFT_Y)
+	var enter_th := JOY_STICK_MAP_ENTER if joy_map_move_hint else JOY_STICK_ENTER
+	var exit_th := JOY_STICK_MAP_EXIT if joy_map_move_hint else JOY_STICK_EXIT
+	var next_stick := _resolve_left_stick_dir(_joy_axis_x, _joy_axis_y, _joy_stick_dir, enter_th, exit_th)
+	if next_stick != _joy_stick_dir:
+		_joy_stick_dir = next_stick
+		_recompute_logical_joy_dir(false)
+	_joy_right_axis = Vector2(
+		Input.get_joy_axis(active_joypad_id, JOY_AXIS_RIGHT_X),
+		Input.get_joy_axis(active_joypad_id, JOY_AXIS_RIGHT_Y)
+	)
+	if _joy_right_axis.length() <= JOY_CURSOR_INNER_DEADZONE:
+		_joy_right_axis = Vector2.ZERO
+	_joy_cursor_velocity = compute_virtual_cursor_velocity(_joy_right_axis, virtual_cursor_sensitivity)
 
 
 func _reconcile_touch_session_state() -> void:

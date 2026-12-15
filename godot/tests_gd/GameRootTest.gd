@@ -28,6 +28,26 @@ class MockVmTrimProbe:
 		calls.append(aggressive)
 
 
+class MockDrainOrderVfs:
+	extends Object
+	var assets_ref: AssetDB
+	var closed := false
+	var assets_vfs_was_null_on_close := false
+	var pending_tasks_empty_on_close := false
+
+	func HasTexture(_logical: String) -> bool:
+		return false
+
+	func HasAudio(_logical: String) -> bool:
+		return false
+
+	func Close() -> void:
+		closed = true
+		if assets_ref != null:
+			assets_vfs_was_null_on_close = (assets_ref.mod_vfs == null)
+			pending_tasks_empty_on_close = assets_ref._prefetch_task_ids.is_empty()
+
+
 func _ready() -> void:
 	print("GAME_ROOT_TEST_START")
 	var failures: Array[String] = []
@@ -4207,6 +4227,76 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	var capped_utf8 := CrashFlightRecorder._cap_lines_to_bytes(["妹妹日记测试日志条目内容超长截断检查一二三四五六七八九十"], 25)
 	if capped_utf8.to_utf8_buffer().size() > 25 or capped_utf8.contains("\uFFFD"):
 		failures.append("_cap_lines_to_bytes must truncate on valid UTF-8 char boundaries without replacement chars (got bytes=%d)" % capped_utf8.to_utf8_buffer().size())
+
+	# 28b. B4.4 (P1-22 remaining): un-slashed spaced Windows paths, /root/, /mnt/[a-z]/Users/, literal env, token/pin/Auth.
+	var unslashed_win := CrashFlightRecorder.redact_text("err at C:\\Users\\John Doe")
+	if unslashed_win.contains("John Doe") or unslashed_win != "err at <USER_DIR>":
+		failures.append("CrashFlightRecorder.redact_text must redact un-slashed Windows paths with spaces (got: %s)" % unslashed_win)
+	var root_txt := CrashFlightRecorder.redact_text("cfg=/root/.config/lwsmf/save.json dir=/root")
+	if root_txt.contains("/root") or not root_txt.contains("<USER_DIR>/.config"):
+		failures.append("CrashFlightRecorder.redact_text must redact /root/ paths (got: %s)" % root_txt)
+	var wsl_txt := CrashFlightRecorder.redact_text("wsl=/mnt/c/Users/Alice Smith/data.txt and /mnt/d/Users/Bob Smith")
+	if wsl_txt.contains("Alice Smith") or wsl_txt.contains("Bob Smith") or not wsl_txt.contains("<USER_DIR>/data.txt"):
+		failures.append("CrashFlightRecorder.redact_text must redact /mnt/[a-z]/Users/ paths (got: %s)" % wsl_txt)
+	var cred_txt := CrashFlightRecorder.redact_text("http://192.168.1.2:8080/?token=998877&pin=123456 Authorization: Bearer secret_jwt_val")
+	if cred_txt.contains("998877") or cred_txt.contains("123456") or cred_txt.contains("secret_jwt_val"):
+		failures.append("CrashFlightRecorder.redact_text must redact token=, pin=, and Authorization: (got: %s)" % cred_txt)
+	var prev_up := OS.get_environment("USERPROFILE")
+	OS.set_environment("USERPROFILE", "D:\\Custom Home\\Player One")
+	var lit_env := CrashFlightRecorder.redact_text("open D:\\Custom Home\\Player One\\save.json and D:\\Custom Home\\Player One")
+	OS.set_environment("USERPROFILE", prev_up)
+	if lit_env.contains("Player One"):
+		failures.append("CrashFlightRecorder.redact_text must literally replace USERPROFILE first (got: %s)" % lit_env)
+
+	# 28c. B4.4 / B4.2: Op1000 whitelist (.png/.jpg/.bmp only), _display_settings_loaded gate, mod reload drain order.
+	var sentinel_json: String = root.session.SaveDirectory.path_join("save_01.json")
+	var sentinel_bak: String = root.session.SaveDirectory.path_join("save_01.json.bak")
+	var jf := FileAccess.open(sentinel_json, FileAccess.WRITE)
+	if jf != null:
+		jf.store_string("{\"keep\":true}")
+		jf.close()
+	var bf := FileAccess.open(sentinel_bak, FileAccess.WRITE)
+	if bf != null:
+		bf.store_string("{\"bak\":true}")
+		bf.close()
+	var img_guard := Image.create(64, 64, false, Image.FORMAT_RGB8)
+	root._clean_scene_image = img_guard
+	root._on_pro_feature(0, 0, "Save/save_01.json")
+	root._on_pro_feature(3, 0, "Save/save_01.json")
+	root._on_pro_feature(3, 0, "Save/save_01.json.bak")
+	root._on_pro_feature(3, 0, "Save/../save_01.json")
+	if FileAccess.get_file_as_string(sentinel_json) != "{\"keep\":true}" or not FileAccess.file_exists(sentinel_bak):
+		failures.append("Op1000 must whitelist .png/.jpg/.bmp only and never touch .json or .bak files")
+	DirAccess.remove_absolute(sentinel_json)
+	DirAccess.remove_absolute(sentinel_bak)
+	root._clean_scene_image = null
+
+	var ds_abs := ProjectSettings.globalize_path(DisplayAndHotkeyPrefs.DISPLAY_SETTINGS_PATH)
+	var had_ds := FileAccess.file_exists(ds_abs)
+	var prev_ds := FileAccess.get_file_as_string(ds_abs) if had_ds else ""
+	DirAccess.remove_absolute(ds_abs)
+	root._display_settings_loaded = false
+	root._save_display_settings()
+	if FileAccess.file_exists(ds_abs):
+		failures.append("_save_display_settings must be gated by _display_settings_loaded")
+	if had_ds:
+		var restore_ds := FileAccess.open(ds_abs, FileAccess.WRITE)
+		if restore_ds != null:
+			restore_ds.store_string(prev_ds)
+			restore_ds.close()
+	root._display_settings_loaded = true
+
+	var reload_probe = script.new()
+	var probe_assets := AssetDB.new(test_abs.path_join("reload_assets"))
+	var drain_vfs := MockDrainOrderVfs.new()
+	drain_vfs.assets_ref = probe_assets
+	probe_assets.set_mod_vfs(drain_vfs)
+	reload_probe.assets = probe_assets
+	reload_probe.mod_vfs = drain_vfs
+	reload_probe._on_mods_reload_requested()
+	if not drain_vfs.closed or not drain_vfs.assets_vfs_was_null_on_close or not drain_vfs.pending_tasks_empty_on_close:
+		failures.append("_on_mods_reload_requested must clear AssetDB mod_vfs and drain prefetch tasks before closing mod_vfs")
+	reload_probe.free()
 
 	# 29. Non-16:9 viewport image cropping removes black letterbox/pillarbox bars; setup phase blocks F5/F4/F11.
 	var wide_img := Image.create(2400, 1080, false, Image.FORMAT_RGB8)
