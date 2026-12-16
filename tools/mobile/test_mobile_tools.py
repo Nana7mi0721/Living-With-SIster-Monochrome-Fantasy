@@ -428,6 +428,16 @@ class MobileToolsTest(unittest.TestCase):
             )
             self.assertIn("version/code=100\n", cfg.read_text(encoding="utf-8"))
 
+            before = cfg.read_text(encoding="utf-8")
+            for bad_value in ("line1\nkeystore/debug=\"evil\"", "line1\rline2"):
+                with self.assertRaises(SystemExit) as cm:
+                    export_preset_template.patch_option(cfg, "Android", "keystore/debug", bad_value, raw=False)
+                self.assertEqual(cm.exception.code, 1)
+                with self.assertRaises(SystemExit) as cm_raw:
+                    export_preset_template.patch_option(cfg, "Android", "version/code", bad_value, raw=True)
+                self.assertEqual(cm_raw.exception.code, 1)
+            self.assertEqual(cfg.read_text(encoding="utf-8"), before)
+
     def test_env_check_blockers_and_sdk_subdirs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)

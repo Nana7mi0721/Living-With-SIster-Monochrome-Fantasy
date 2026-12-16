@@ -218,6 +218,57 @@ class ReleaseToolsTest(unittest.TestCase):
                 self.assertEqual(proc_bat.returncode, 0, proc_bat.stderr)
                 self.assertIn("ARGV=['--note', 'D:\\\\妹!生活\\\\data', '%OS%']", proc_bat.stdout)
 
+    def test_pack_media_collect_loose_entries_skips_symlinks_and_out_of_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            root = t / "Data"
+            outside = t / "outside"
+            (root / "Pictures").mkdir(parents=True)
+            (root / "BasicData").mkdir(parents=True)
+            outside.mkdir(parents=True)
+
+            normal = root / "Pictures" / "normal.png"
+            normal.write_bytes(b"png")
+            (root / "BasicData" / "ignored.png").write_bytes(b"png")
+            secret = outside / "secret.png"
+            secret.write_bytes(b"secret")
+
+            link_path = root / "Pictures" / "real_link.png"
+            try:
+                os.symlink(secret, link_path)
+            except OSError:
+                pass
+            else:
+                entries = pack_media.collect_loose_entries(root)
+                self.assertEqual([rel for rel, _ in entries], ["Pictures/normal.png"])
+                link_path.unlink()
+
+            sym_file = root / "Pictures" / "mock_symlink.png"
+            sym_file.write_bytes(b"stub")
+            escaped_file = root / "Pictures" / "escaped.png"
+            escaped_file.write_bytes(b"stub")
+
+            orig_is_symlink = Path.is_symlink
+            orig_resolve = Path.resolve
+
+            def fake_is_symlink(self_path: Path) -> bool:
+                if self_path.name == "mock_symlink.png":
+                    return True
+                return orig_is_symlink(self_path)
+
+            def fake_resolve(self_path: Path, strict: bool = False) -> Path:
+                if self_path.name == "escaped.png":
+                    return orig_resolve(secret, strict=strict)
+                return orig_resolve(self_path, strict=strict)
+
+            with (
+                mock.patch.object(Path, "is_symlink", fake_is_symlink),
+                mock.patch.object(Path, "resolve", fake_resolve),
+            ):
+                entries = pack_media.collect_loose_entries(root)
+
+            self.assertEqual([rel for rel, _ in entries], ["Pictures/normal.png"])
+
 
 if __name__ == "__main__":
     unittest.main()

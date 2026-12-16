@@ -64,9 +64,10 @@ def patch_option(path: Path, preset_name: str, key: str, value: str, *, raw: boo
     lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
     opt_start, opt_end = _find_options_range(lines, path, preset_name)
 
+    if "\n" in value or "\r" in value:
+        fail(f"value for {key} cannot contain newlines")
+
     if raw:
-        if "\n" in value or "\r" in value:
-            fail(f"raw value for {key} cannot contain newlines")
         replacement = f"{key}={value}\n"
     else:
         escaped = value.replace("\\", "\\\\").replace('"', '\\"')

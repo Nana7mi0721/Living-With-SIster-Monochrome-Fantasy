@@ -285,11 +285,20 @@ def collect_loose_entries(root: Path) -> list[tuple[str, Path]]:
     """Collect media assets from an unpacked retail Data directory."""
     if not root.is_dir():
         raise FileNotFoundError(f"asset root not found: {root}")
+    root_resolved = root.resolve()
     items: list[tuple[str, Path]] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d.lower() != "save"]
         for name in filenames:
             full = Path(dirpath) / name
+            if full.is_symlink():
+                continue
+            try:
+                resolved = full.resolve()
+            except OSError:
+                continue
+            if not resolved.is_relative_to(root_resolved):
+                continue
             rel = full.relative_to(root).as_posix()
             # Skip BasicData/* except icon/image assets inside BasicData only when requested;
             # CDataBase/DataBase/SysDatabase *.dat/*.project stay outside media.pak.

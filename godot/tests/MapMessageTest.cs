@@ -16,13 +16,36 @@ public partial class MapMessageTest : Node
     private SessionHarness _harness = null!;
     private int _failures;
     private int _checks;
+    private string? _ownedSaveDir;
+
+    public override void _ExitTree()
+    {
+        CleanupOwnedSaveDir();
+    }
+
+    private void CleanupOwnedSaveDir()
+    {
+        if (string.IsNullOrEmpty(_ownedSaveDir)) return;
+        try
+        {
+            if (System.IO.Directory.Exists(_ownedSaveDir))
+                System.IO.Directory.Delete(_ownedSaveDir, recursive: true);
+        }
+        catch (Exception)
+        {
+            // Best-effort cleanup of per-run test temp directory.
+        }
+    }
 
     public override void _Ready()
     {
         string dataPath = System.IO.Path.Combine(
             ProjectSettings.GlobalizePath("res://").TrimEnd('/', '\\'), "..", "game_data", "programs.json");
-        string savePath = System.IO.Path.Combine(
-            System.IO.Path.GetTempPath(), "lwsmf-mapmsg-" + Guid.NewGuid().ToString("N") + ".json");
+        string envSaveDir = System.Environment.GetEnvironmentVariable("LWsmf_SAVE_DIR") ?? "";
+        string baseTemp = string.IsNullOrWhiteSpace(envSaveDir) ? System.IO.Path.GetTempPath() : envSaveDir;
+        _ownedSaveDir = System.IO.Path.Combine(baseTemp, "lwsmf-mapmsg-" + Guid.NewGuid().ToString("N"));
+        System.IO.Directory.CreateDirectory(_ownedSaveDir);
+        string savePath = System.IO.Path.Combine(_ownedSaveDir, "save_01.json");
         try
         {
             _harness = new SessionHarness(this, dataPath, savePath);
@@ -165,6 +188,7 @@ public partial class MapMessageTest : Node
         {
             GD.Print($"MAP_MESSAGE_TEST_FAIL {_checks - _failures}/{_checks}");
         }
+        CleanupOwnedSaveDir();
         GetTree().Quit(_failures == 0 ? 0 : 1);
     }
 }

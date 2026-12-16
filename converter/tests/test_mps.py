@@ -12,8 +12,10 @@ import os
 import struct
 import tempfile
 import unittest
+from unittest import mock
 
 from converter import schema
+from converter.export import programs
 from converter.parse import mps
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -266,6 +268,27 @@ class ProgramTest(unittest.TestCase):
                 handle.write(data)
             result = mps.load_map(path, 101)
         self.assertEqual(result["unknown_opcodes"], {})
+
+    def test_programs_build_merges_common_and_map_unknown_opcodes(self):
+        page1 = build_page([build_slot(7777, [1]), build_slot(7777, [2]), build_slot(8888, [0])])
+        page2 = build_page([build_slot(7777, [3]), build_slot(101, [1])])
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "BasicData"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "MapData"), exist_ok=True)
+            with open(os.path.join(tmp, "BasicData", "CommonEvent.dat"), "wb") as handle:
+                handle.write(b"")
+            with open(os.path.join(tmp, "MapData", "Map777.mps"), "wb") as handle:
+                handle.write(build_map([build_event(pages=[page1])]))
+            with open(os.path.join(tmp, "MapData", "Map778.mps"), "wb") as handle:
+                handle.write(build_map([build_event(pages=[page2])]))
+
+            fake_ce = {"events": [], "warnings": [], "unknown_opcodes": {7777: 2, 9999: 1}}
+            with mock.patch("converter.export.programs.commonevent.load", return_value=fake_ce):
+                doc, warnings = programs.build(tmp)
+
+        self.assertEqual(doc["unknown_opcodes"], {"7777": 5, "8888": 1, "9999": 1})
+        unknown_warnings = [w for w in warnings if w.get("kind") == "unknown_opcode"]
+        self.assertEqual(len(unknown_warnings), 3)
 
 
 @unittest.skipUnless(HAVE_MAPS, "work/all/MapData 不存在")

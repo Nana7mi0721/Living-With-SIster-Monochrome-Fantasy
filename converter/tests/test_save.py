@@ -17,7 +17,85 @@ SAVE_DIR = os.path.join(ROOT, "work", "retail_backup", "Save")
 HAVE_SAVES = os.path.isdir(SAVE_DIR)
 
 
+def _build_synthetic_save(play_time_seconds: int) -> bytes:
+    """构造仅包含解析所需最小字段的加密存档字节流。"""
+    def pack_str_u16(text: str = "") -> bytes:
+        raw = text.encode("utf-8") + (b"\x00" if text else b"")
+        return struct.pack("<H", len(raw)) + raw
+
+    body = bytearray()
+    body += pack_str_u16("")  # save_name
+    body += struct.pack("<H", 0)  # fv
+
+    # Part1
+    body += b"\x00" * 12  # 3x u32
+    body += struct.pack("<III", 0, 0, 0xFFFFFFFF)  # mw=0, mh=0, sentinel
+    body += struct.pack("<I", 0)  # chip_image
+    body += b"\x00" * (31 * 4)  # 31x mem_data(4) empty
+    body += struct.pack("<II", 0, 0)  # vars2_c, obj_c
+    body += b"\x00" * (11 * 4)  # 11x u32
+    body += struct.pack("<I", 0)  # vars3_c
+
+    # Part2
+    body += b"\x00\x00"
+    vars3_21 = [0] * 19
+    vars3_21[0] = play_time_seconds
+    body += struct.pack("<19I", *vars3_21)
+    body += b"\x00" * (
+        6 + 4 + 6 + 36 + 3 + 8 + 8 + 12 + 13
+        + 9 + 4 + 4 + 20 + 24 + 2 + 4 + 4 + 12
+        + 14 + 14 + 5 + 1 + 6 + 20 + 8 + 8 + 16
+        + 2 + 16 + 96 + 16 + 4 + 4
+    )
+
+    # Part3
+    body += struct.pack("<6I", 0, 0, 0, 0, 0, 0)
+
+    # Part4: skip_object + trailing fields
+    body += b"\x00" * (21 + 2 + 8 + 2 + 20 + 12 + 3 + 4 + 2 + 16 + 4 + 12 + 2 + 21)
+    body += struct.pack("<I", 0)  # p4_c
+    body += b"\x00\x00"
+    body += struct.pack("<II", 0, 0)  # p4_v2, p4_v3
+
+    # Part5, VarDB, Part7, end_byte
+    body += struct.pack("<H", 0)  # p5_v1
+    body += b"\x00"  # VarDB u8
+    body += struct.pack("<I", 0)  # t_count
+    body += b"\x00"  # p7_v1
+    body += b"\x19"  # end_byte
+
+    plain = bytearray(0x15) + body
+    plain[0] = 0x12
+    plain[3] = 0x34
+    plain[9] = 0x56
+    plain[2] = sum(plain[0x14:]) & 0xFF
+    return save.decrypt(bytes(plain))
+
+
 class TestSaveImport(unittest.TestCase):
+    def test_play_time_vars3_21_is_seconds_and_clamps_frames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "SaveData01.sav")
+            with open(p, "wb") as f:
+                f.write(_build_synthetic_save(21985))
+            res = save.import_save_file(p, 1)
+            self.assertTrue(res["checksum_ok"])
+            self.assertEqual(
+                res["recovered"]["play_time"],
+                {
+                    "frames": 21985 * 60,
+                    "seconds": 21985,
+                    "formatted": "06:06:25",
+                },
+            )
+
+            p_max = os.path.join(tmp, "SaveData02.sav")
+            with open(p_max, "wb") as f:
+                f.write(_build_synthetic_save(0x10000000))
+            res_max = save.import_save_file(p_max, 2)
+            self.assertEqual(res_max["recovered"]["play_time"]["seconds"], 0x10000000)
+            self.assertEqual(res_max["recovered"]["play_time"]["frames"], 0xFFFFFFFF)
+
     @unittest.skipUnless(HAVE_SAVES, "需要 work/retail_backup/Save")
     def test_import_all_retail_saves(self):
         for slot in range(1, 9):

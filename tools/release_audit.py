@@ -365,6 +365,7 @@ def repo_scan(repo_root: Path) -> list[str]:
         ".cs", ".gd", ".py", ".sh", ".ps1", ".cfg", ".godot", ".csproj",
         ".yml", ".yaml", ".md", ".txt", ".bat", ".tscn", ".rs", ".toml", ".json",
         ".kt", ".kts", ".xml", ".properties", ".pro", ".mm", ".m", ".h",
+        ".tmpl", ".iss", ".csv", ".ct",
     }
     extra_patterns = _load_local_privacy_patterns(repo_root, errors)
     for rel in candidates:

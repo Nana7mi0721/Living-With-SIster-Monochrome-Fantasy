@@ -29,12 +29,16 @@ public partial class PerformanceProbeTest : Node
         string repo = Path.GetFullPath(Path.Combine(
             ProjectSettings.GlobalizePath("res://").TrimEnd('/', '\\'), ".."));
         string dataPath = Path.Combine(repo, "game_data", "programs.json");
-        string savePath = Path.Combine(repo, "work", "out", "performance_probe_save.json");
+        string envSaveDir = System.Environment.GetEnvironmentVariable("LWsmf_SAVE_DIR") ?? "";
+        string baseTemp = string.IsNullOrWhiteSpace(envSaveDir) ? Path.GetTempPath() : envSaveDir;
+        string saveDir = Path.Combine(baseTemp, "lwsmf-perf-" + Guid.NewGuid().ToString("N"));
+        string savePath = Path.Combine(saveDir, "save_01.json");
         string reportPath = Path.Combine(repo, "work", "out", "performance_core_report.json");
         var failures = new List<string>();
 
         try
         {
+            Directory.CreateDirectory(saveDir);
             string? reportDir = Path.GetDirectoryName(reportPath);
             if (!string.IsNullOrEmpty(reportDir)) Directory.CreateDirectory(reportDir);
 
@@ -128,6 +132,23 @@ public partial class PerformanceProbeTest : Node
             GD.PrintErr($"[PerformanceProbeTest] PERFORMANCE_CORE_FAILED exception={ex.GetType().Name}: {ex.Message}");
             GD.PrintErr(ex.StackTrace);
             GetTree().Quit(1);
+        }
+        finally
+        {
+            CleanupSaveDir(saveDir);
+        }
+    }
+
+    private static void CleanupSaveDir(string? dir)
+    {
+        if (string.IsNullOrEmpty(dir)) return;
+        try
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+        catch (Exception)
+        {
+            // Best-effort cleanup of per-run test temp directory.
         }
     }
 

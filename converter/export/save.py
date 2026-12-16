@@ -119,7 +119,8 @@ def import_save_file(path: str, slot_index: int) -> dict:
     # Part2
     r.u8(); r.u8()
     vars3_21 = [r.u32() for _ in range(19)]
-    play_time_frames = vars3_21[0]
+    play_time_seconds = vars3_21[0]
+    play_time_frames = min(play_time_seconds * 60, 0xFFFFFFFF)
     sys3 = vars3_21[9]
     sys4 = vars3_21[10]
 
@@ -268,7 +269,7 @@ def import_save_file(path: str, slot_index: int) -> dict:
     if end_byte != 0x19:
         raise ValueError(f"Bad end byte 0x{end_byte:02X}")
 
-    secs = play_time_frames // 60
+    secs = play_time_seconds
     s = secs % 60
     m = (secs // 60) % 60
     h = secs // 3600
