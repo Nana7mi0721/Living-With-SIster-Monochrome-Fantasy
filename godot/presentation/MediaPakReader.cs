@@ -826,7 +826,7 @@ public partial class MediaPakReader : RefCounted
         return canvas;
     }
 
-    private static bool AreImageDimensionsWithinCap(long width, long height)
+    internal static bool AreImageDimensionsWithinCap(long width, long height)
     {
         if (width <= 0 || height <= 0)
             return false;
@@ -835,42 +835,233 @@ public partial class MediaPakReader : RefCounted
         return width * height <= MaxDecodedImagePixels;
     }
 
+    internal static bool TryValidateImageHeaderDimensions(ReadOnlySpan<byte> span, string format, out string error)
+    {
+        error = "";
+        string fmt = (format ?? "").TrimStart('.').ToLowerInvariant();
+        switch (fmt)
+        {
+            case "png":
+                if (span.Length < 24
+                    || span[0] != 0x89 || span[1] != 0x50 || span[2] != 0x4E || span[3] != 0x47
+                    || span[4] != 0x0D || span[5] != 0x0A || span[6] != 0x1A || span[7] != 0x0A
+                    || span[12] != (byte)'I' || span[13] != (byte)'H' || span[14] != (byte)'D' || span[15] != (byte)'R')
+                {
+                    error = "corrupt or truncated png header";
+                    return false;
+                }
+                uint pngW = BinaryPrimitives.ReadUInt32BigEndian(span.Slice(16, 4));
+                uint pngH = BinaryPrimitives.ReadUInt32BigEndian(span.Slice(20, 4));
+                if (!AreImageDimensionsWithinCap(pngW, pngH))
+                {
+                    error = $"exceeds dimension/pixel cap ({pngW}x{pngH})";
+                    return false;
+                }
+                return true;
+
+            case "webp":
+                if (span.Length < 20
+                    || span[0] != (byte)'R' || span[1] != (byte)'I' || span[2] != (byte)'F' || span[3] != (byte)'F'
+                    || span[8] != (byte)'W' || span[9] != (byte)'E' || span[10] != (byte)'B' || span[11] != (byte)'P')
+                {
+                    error = "corrupt or truncated webp RIFF header";
+                    return false;
+                }
+                long webpW;
+                long webpH;
+                if (span[12] == (byte)'V' && span[13] == (byte)'P' && span[14] == (byte)'8' && span[15] == (byte)'X')
+                {
+                    if (span.Length < 30)
+                    {
+                        error = "truncated webp VP8X header";
+                        return false;
+                    }
+                    webpW = (long)(span[24] | (span[25] << 8) | (span[26] << 16)) + 1L;
+                    webpH = (long)(span[27] | (span[28] << 8) | (span[29] << 16)) + 1L;
+                }
+                else if (span[12] == (byte)'V' && span[13] == (byte)'P' && span[14] == (byte)'8' && span[15] == (byte)'L')
+                {
+                    if (span.Length < 25 || span[20] != 0x2F)
+                    {
+                        error = "corrupt or truncated webp VP8L header";
+                        return false;
+                    }
+                    uint bits = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(21, 4));
+                    webpW = (bits & 0x3FFFu) + 1L;
+                    webpH = ((bits >> 14) & 0x3FFFu) + 1L;
+                }
+                else if (span[12] == (byte)'V' && span[13] == (byte)'P' && span[14] == (byte)'8' && span[15] == (byte)' ')
+                {
+                    if (span.Length < 30
+                        || (span[20] & 0x01) != 0
+                        || span[23] != 0x9D || span[24] != 0x01 || span[25] != 0x2A)
+                    {
+                        error = "corrupt or truncated webp VP8 header";
+                        return false;
+                    }
+                    webpW = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(26, 2)) & 0x3FFF;
+                    webpH = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(28, 2)) & 0x3FFF;
+                }
+                else
+                {
+                    error = "unsupported or corrupt webp chunk header";
+                    return false;
+                }
+                if (!AreImageDimensionsWithinCap(webpW, webpH))
+                {
+                    error = $"exceeds dimension/pixel cap ({webpW}x{webpH})";
+                    return false;
+                }
+                return true;
+
+            case "jpg":
+            case "jpeg":
+                if (span.Length < 4 || span[0] != 0xFF || span[1] != 0xD8)
+                {
+                    error = "corrupt or truncated jpeg SOI header";
+                    return false;
+                }
+                int pos = 2;
+                while (pos < span.Length)
+                {
+                    if (span[pos] != 0xFF)
+                    {
+                        error = "corrupt jpeg marker stream";
+                        return false;
+                    }
+                    while (pos < span.Length && span[pos] == 0xFF)
+                        pos++;
+                    if (pos >= span.Length)
+                    {
+                        error = "truncated jpeg marker header";
+                        return false;
+                    }
+                    byte marker = span[pos++];
+                    if (marker == 0x00)
+                    {
+                        error = "corrupt jpeg marker";
+                        return false;
+                    }
+                    if (marker == 0x01 || marker == 0xD8 || (marker >= 0xD0 && marker <= 0xD7))
+                    {
+                        continue;
+                    }
+                    if (marker == 0xD9 || marker == 0xDA)
+                    {
+                        error = "jpeg missing start-of-frame header";
+                        return false;
+                    }
+                    if (pos + 2 > span.Length)
+                    {
+                        error = "truncated jpeg segment length";
+                        return false;
+                    }
+                    int segLen = BinaryPrimitives.ReadUInt16BigEndian(span.Slice(pos, 2));
+                    if (segLen < 2)
+                    {
+                        error = "corrupt jpeg segment length";
+                        return false;
+                    }
+                    bool isSof = (marker >= 0xC0 && marker <= 0xC3)
+                        || (marker >= 0xC5 && marker <= 0xC7)
+                        || (marker >= 0xC9 && marker <= 0xCB)
+                        || (marker >= 0xCD && marker <= 0xCF);
+                    if (isSof)
+                    {
+                        if (segLen < 7 || pos + 7 > span.Length)
+                        {
+                            error = "truncated jpeg SOF header";
+                            return false;
+                        }
+                        ushort jpgH = BinaryPrimitives.ReadUInt16BigEndian(span.Slice(pos + 3, 2));
+                        ushort jpgW = BinaryPrimitives.ReadUInt16BigEndian(span.Slice(pos + 5, 2));
+                        if (!AreImageDimensionsWithinCap(jpgW, jpgH))
+                        {
+                            error = $"exceeds dimension/pixel cap ({jpgW}x{jpgH})";
+                            return false;
+                        }
+                        return true;
+                    }
+                    if (pos + segLen > span.Length)
+                    {
+                        error = "truncated jpeg segment payload";
+                        return false;
+                    }
+                    pos += segLen;
+                }
+                error = "truncated jpeg header before SOF";
+                return false;
+
+            case "bmp":
+                if (span.Length < 18 || span[0] != (byte)'B' || span[1] != (byte)'M')
+                {
+                    error = "corrupt or truncated bmp header";
+                    return false;
+                }
+                uint dibSize = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(14, 4));
+                long bmpW;
+                long bmpH;
+                if (dibSize >= 40)
+                {
+                    if (span.Length < 26)
+                    {
+                        error = "truncated bmp BITMAPINFOHEADER";
+                        return false;
+                    }
+                    int rawW = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(18, 4));
+                    int rawH = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(22, 4));
+                    bmpW = rawW;
+                    bmpH = rawH == int.MinValue ? (long)int.MaxValue + 1 : Math.Abs(rawH);
+                }
+                else if (dibSize == 12)
+                {
+                    if (span.Length < 22)
+                    {
+                        error = "truncated bmp BITMAPCOREHEADER";
+                        return false;
+                    }
+                    bmpW = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(18, 2));
+                    bmpH = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(20, 2));
+                }
+                else
+                {
+                    error = $"unsupported bmp DIB header size ({dibSize})";
+                    return false;
+                }
+                if (!AreImageDimensionsWithinCap(bmpW, bmpH))
+                {
+                    error = $"exceeds dimension/pixel cap ({bmpW}x{bmpH})";
+                    return false;
+                }
+                return true;
+
+            case "tga":
+                if (span.Length < 18)
+                {
+                    error = "truncated tga header";
+                    return false;
+                }
+                ushort tgaW = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(12, 2));
+                ushort tgaH = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(14, 2));
+                if (!AreImageDimensionsWithinCap(tgaW, tgaH))
+                {
+                    error = $"exceeds dimension/pixel cap ({tgaW}x{tgaH})";
+                    return false;
+                }
+                return true;
+
+            default:
+                error = $"unsupported image format ({fmt})";
+                return false;
+        }
+    }
+
     private bool ValidateHeaderDimensionsBeforeDecode(ReadOnlySpan<byte> span, string format, string label)
     {
-        if (format == "png" && span.Length >= 24
-            && span[0] == 0x89 && span[1] == 0x50 && span[2] == 0x4E && span[3] == 0x47
-            && span[12] == (byte)'I' && span[13] == (byte)'H' && span[14] == (byte)'D' && span[15] == (byte)'R')
+        if (!TryValidateImageHeaderDimensions(span, format, out string dimError))
         {
-            uint w = BinaryPrimitives.ReadUInt32BigEndian(span.Slice(16, 4));
-            uint h = BinaryPrimitives.ReadUInt32BigEndian(span.Slice(20, 4));
-            if (!AreImageDimensionsWithinCap(w, h))
-            {
-                SetLastError($"image {label} (png) exceeds dimension/pixel cap ({w}x{h})");
-                return false;
-            }
-        }
-        else if (format == "bmp" && span.Length >= 26
-            && span[0] == (byte)'B' && span[1] == (byte)'M'
-            && BinaryPrimitives.ReadInt32LittleEndian(span.Slice(14, 4)) >= 40)
-        {
-            int rawW = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(18, 4));
-            int rawH = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(22, 4));
-            long absH = rawH == int.MinValue ? (long)int.MaxValue + 1 : Math.Abs(rawH);
-            if (!AreImageDimensionsWithinCap(rawW, absH))
-            {
-                SetLastError($"image {label} (bmp) exceeds dimension/pixel cap ({rawW}x{absH})");
-                return false;
-            }
-        }
-        else if (format == "tga" && span.Length >= 18)
-        {
-            ushort w = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(12, 2));
-            ushort h = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(14, 2));
-            if (!AreImageDimensionsWithinCap(w, h))
-            {
-                SetLastError($"image {label} (tga) exceeds dimension/pixel cap ({w}x{h})");
-                return false;
-            }
+            SetLastError($"image {label} ({format}) {dimError}");
+            return false;
         }
         return true;
     }

@@ -27,6 +27,7 @@ public partial class GameSessionController : Node
     private bool _legacyOracleCompatMode;
 
     public bool Valid => _session != null;
+    internal GameSession? InnerSession => _session;
     public string LastError { get; private set; } = "";
     /// <summary>Increments whenever a fresh GameSession (and fresh AutoEvents) is constructed.</summary>
     public int Generation { get; private set; }
@@ -242,12 +243,14 @@ public partial class GameSessionController : Node
     public void AdvanceFrame()
     {
         if (_session == null) return;
+        bool threwInFrame = false;
         try
         {
             _session.AdvanceFrame();
         }
         catch (Exception ex)
         {
+            threwInFrame = true;
             LastError = PathRedactor.Redact(ex.ToString());
             WriteCrashLog(LastError);
             _session.Fail("unhandled exception: " + PathRedactor.Redact(ex.Message));
@@ -255,7 +258,19 @@ public partial class GameSessionController : Node
         if (_session.Phase == "failed" && !_faultReported)
         {
             _faultReported = true;
-            string reason = LastError.Length > 0 ? PathRedactor.Redact(LastError) : "session entered failed phase";
+            string reason;
+            if (threwInFrame && LastError.Length > 0)
+            {
+                reason = PathRedactor.Redact(LastError);
+            }
+            else if (!string.IsNullOrWhiteSpace(_vm?.FaultReason))
+            {
+                reason = PathRedactor.Redact(_vm.FaultReason);
+            }
+            else
+            {
+                reason = "session entered failed phase";
+            }
             if (_ui != null && GodotObject.IsInstanceValid(_ui))
             {
                 try
@@ -354,7 +369,14 @@ public partial class GameSessionController : Node
     {
         try
         {
-            return PathRedactor.Redact(GameSession.ProbeSaveFile(path));
+            string rawJson = PathRedactor.Redact(GameSession.ProbeSaveFile(path));
+            SaveProbeOutputDto? dto = JsonSerializer.Deserialize(rawJson, LwsmfJsonContext.Default.SaveProbeOutputDto);
+            if (dto != null && !string.IsNullOrEmpty(dto.Error))
+            {
+                dto.Error = PathRedactor.Redact(dto.Error);
+                rawJson = JsonSerializer.Serialize(dto, LwsmfJsonContext.Default.SaveProbeOutputDto);
+            }
+            return PathRedactor.Redact(rawJson);
         }
         catch (Exception ex)
         {

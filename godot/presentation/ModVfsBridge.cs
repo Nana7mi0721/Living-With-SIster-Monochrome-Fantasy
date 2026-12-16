@@ -307,9 +307,13 @@ public partial class ModVfsBridge : RefCounted
         LastError = "";
         if (string.IsNullOrWhiteSpace(modsDir) || string.IsNullOrWhiteSpace(modId))
             return false;
+        bool wasMounted = false;
+        bool deleted = false;
+        ModConfigFileDto? latestCfg = null;
         try
         {
             ModConfigFileDto cfg = ModConfigStore.SyncWithDirectory(modsDir);
+            latestCfg = cfg;
             int idx = cfg.Mods.FindIndex(m => string.Equals(m.Id, modId, StringComparison.OrdinalIgnoreCase));
             if (idx < 0)
                 return false;
@@ -334,8 +338,12 @@ public partial class ModVfsBridge : RefCounted
                 return false;
             }
 
-            // Close open ZIP handles only after path validation succeeds so invalid delete calls keep VFS active.
-            _vfs.Close();
+            wasMounted = _vfs.GetModDiagnostics(modId).Mounted;
+            if (wasMounted)
+            {
+                // Close open ZIP handles only after path validation succeeds and only when target mod is mounted.
+                _vfs.Close();
+            }
 
             if (File.Exists(fullTarget))
             {
@@ -352,12 +360,47 @@ public partial class ModVfsBridge : RefCounted
             cfg.Mods.RemoveAt(idx);
             ModConfigStore.NormalizeOrdersDescending(cfg.Mods);
             ModConfigStore.Save(modsDir, cfg);
+            latestCfg = cfg;
+            deleted = true;
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             RecordIoError(nameof(DeleteMod), ex);
             return false;
+        }
+        finally
+        {
+            if (wasMounted)
+            {
+                ModConfigFileDto? remountCfg = latestCfg;
+                if (!deleted && Directory.Exists(modsDir))
+                {
+                    try
+                    {
+                        remountCfg = ModConfigStore.SyncWithDirectory(modsDir);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                    }
+                }
+                bool hasEnabled = false;
+                if (remountCfg != null)
+                {
+                    foreach (ModEntryDto m in remountCfg.Mods)
+                    {
+                        if (m.Enabled)
+                        {
+                            hasEnabled = true;
+                            break;
+                        }
+                    }
+                }
+                if ((!deleted || hasEnabled) && remountCfg != null)
+                {
+                    _vfs.Mount(modsDir, remountCfg);
+                }
+            }
         }
     }
 
@@ -644,7 +687,13 @@ public partial class ModVfsBridge : RefCounted
             }
 
             ReadOnlySpan<byte> span = rented.AsSpan(0, size);
-            string format = MediaPakReader.SniffImageFormat(span, ext);
+            string fallbackExt = string.IsNullOrEmpty(ext) ? Path.GetExtension(resolvedKey) : ext;
+            string format = MediaPakReader.SniffImageFormat(span, fallbackExt);
+            if (!MediaPakReader.TryValidateImageHeaderDimensions(span, format, out string dimErr))
+            {
+                GD.PushWarning($"[ModVfsBridge] {PathRedactor.Redact($"rejected mod image {resolvedKey} ({format}): {dimErr}")}");
+                return null;
+            }
             var image = new Image();
             Error err = format switch
             {
@@ -658,10 +707,17 @@ public partial class ModVfsBridge : RefCounted
             if (err != Error.Ok)
             {
                 image.Dispose();
-                LastError = PathRedactor.Redact($"failed to decode mod image {resolvedKey} ({format}): {err}");
+                GD.PushWarning($"[ModVfsBridge] {PathRedactor.Redact($"failed to decode mod image {resolvedKey} ({format}): {err}")}");
                 return null;
             }
-            LastError = "";
+            int width = image.GetWidth();
+            int height = image.GetHeight();
+            if (!MediaPakReader.AreImageDimensionsWithinCap(width, height))
+            {
+                image.Dispose();
+                GD.PushWarning($"[ModVfsBridge] {PathRedactor.Redact($"decoded mod image {resolvedKey} ({format}) exceeds dimension/pixel cap ({width}x{height})")}");
+                return null;
+            }
             return image;
         }
         finally

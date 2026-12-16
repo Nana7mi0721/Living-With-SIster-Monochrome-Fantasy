@@ -19,8 +19,8 @@ public static class PathRedactor
         (new Regex(@"/mnt/[a-z]/Users/[^/""'<>|\r\n]+/", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
         (new Regex(@"/mnt/[a-z]/Users/[^/""'<>|\r\n,=;]+(?=$|[\r\n""'<>|,;])", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
         (new Regex(@"/mnt/[a-z]/Users/[^/\s""'<>|]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
-        // Windows UNC network share paths (\\server\share\...).
-        (new Regex(@"\\\\[^\\/\s""'<>|]+\\[^\\/\s""'<>|]+[\\/]?", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<UNC_PATH>/"),
+        // Windows UNC network share paths (\\server\share\... and JSON-escaped \\\\server\\share\\...).
+        (new Regex(@"\\{2,4}[^\\/\s""'<>|]+\\{1,2}[^\\/\s""'<>|]+(?:\\{1,2}|/)?", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<UNC_PATH>/"),
         // macOS / Linux home paths (including /root/).
         (new Regex(@"/(?:Users|home)/[^/""'<>|\r\n]+/", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
         (new Regex(@"/(?:Users|home)/[^/\s""'<>|]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),

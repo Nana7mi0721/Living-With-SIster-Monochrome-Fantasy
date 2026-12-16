@@ -355,6 +355,10 @@ public partial class PresentationTest : Node
         TestLanPeerDiscoveryScanStopStress();
         TestImportStagingQueueDirectoryErrorSafety();
         TestRound3BridgeErrorRedactionAndDefaultSavePath(bridge, uiStub);
+
+        // 18. Presentation audit regressions: Image header pre-validation, JSON-escaped UNC redaction, ModVfsBridge.DeleteMod & ReadImage,
+        //     ImportStagingQueue quotas/reserved names/lock-free validation, AdvanceFrame fault reason, and LanPeerClient timeout.
+        TestRound4PresentationAuditRegressions(harness, bridge, uiStub);
     }
 
     private void TestLanPeerClientCancelHungStream()
@@ -1207,5 +1211,535 @@ public partial class PresentationTest : Node
             if (idx >= 0) return s[..idx];
         }
         return Encoding.ASCII.GetString(buf, 0, filled);
+    }
+
+    private void TestRound4PresentationAuditRegressions(SessionHarness harness, VmController bridge, Godot.Control uiStub)
+    {
+        // 1. TryValidateImageHeaderDimensions: oversized (16383x16383) & corrupt fail-closed, valid small pass.
+        Check(!MediaPakReader.TryValidateImageHeaderDimensions(BuildWebpVp8x(16383, 16383), "webp", out _),
+            "WebP VP8X 16383x16383 must fail pre-decode dimension cap");
+        Check(MediaPakReader.TryValidateImageHeaderDimensions(BuildWebpVp8x(64, 64), "webp", out _),
+            "WebP VP8X 64x64 must pass pre-decode validation");
+
+        Check(!MediaPakReader.TryValidateImageHeaderDimensions(BuildWebpVp8l(16383, 16383), "webp", out _),
+            "WebP VP8L 16383x16383 must fail pre-decode dimension cap");
+        Check(MediaPakReader.TryValidateImageHeaderDimensions(BuildWebpVp8l(64, 64), "webp", out _),
+            "WebP VP8L 64x64 must pass pre-decode validation");
+
+        Check(!MediaPakReader.TryValidateImageHeaderDimensions(BuildWebpVp8(16383, 16383), "webp", out _),
+            "WebP VP8 16383x16383 must fail pre-decode dimension cap");
+        Check(MediaPakReader.TryValidateImageHeaderDimensions(BuildWebpVp8(64, 64), "webp", out _),
+            "WebP VP8 64x64 must pass pre-decode validation");
+
+        Check(!MediaPakReader.TryValidateImageHeaderDimensions(BuildJpegSof0(16383, 16383), "jpg", out _),
+            "JPEG SOF0 16383x16383 must fail pre-decode dimension cap");
+        Check(MediaPakReader.TryValidateImageHeaderDimensions(BuildJpegSof0(64, 64), "jpeg", out _),
+            "JPEG SOF0 64x64 must pass pre-decode validation");
+
+        Check(!MediaPakReader.TryValidateImageHeaderDimensions(BuildBmpV2(16383, 16383), "bmp", out _),
+            "BMP v2 (dibSize=12) 16383x16383 must fail pre-decode dimension cap");
+        Check(MediaPakReader.TryValidateImageHeaderDimensions(BuildBmpV2(64, 64), "bmp", out _),
+            "BMP v2 (dibSize=12) 64x64 must pass pre-decode validation");
+
+        Check(!MediaPakReader.TryValidateImageHeaderDimensions(BuildPngIhdr(16383, 16383), "png", out _),
+            "PNG IHDR 16383x16383 must fail pre-decode dimension cap");
+        Check(MediaPakReader.TryValidateImageHeaderDimensions(BuildPngIhdr(64, 64), "png", out _),
+            "PNG IHDR 64x64 must pass pre-decode validation");
+
+        Check(!MediaPakReader.TryValidateImageHeaderDimensions(BuildTga(16383, 16383), "tga", out _),
+            "TGA 16383x16383 must fail pre-decode dimension cap");
+        Check(MediaPakReader.TryValidateImageHeaderDimensions(BuildTga(64, 64), "tga", out _),
+            "TGA 64x64 must pass pre-decode validation");
+
+        // Fail-closed on corrupt / truncated headers.
+        byte[] badWebp = BuildWebpVp8x(64, 64);
+        badWebp[15] = (byte)'Z';
+        Check(!MediaPakReader.TryValidateImageHeaderDimensions(badWebp, "webp", out _),
+            "Corrupt WebP FourCC must fail-closed");
+        byte[] badVp8l = BuildWebpVp8l(64, 64);
+        badVp8l[20] = 0x00;
+        Check(!MediaPakReader.TryValidateImageHeaderDimensions(badVp8l, "webp", out _),
+            "Corrupt WebP VP8L signature must fail-closed");
+        byte[] badVp8Key = BuildWebpVp8(64, 64);
+        badVp8Key[24] = 0x00;
+        Check(!MediaPakReader.TryValidateImageHeaderDimensions(badVp8Key, "webp", out _),
+            "Corrupt WebP VP8 start code must fail-closed");
+        byte[] truncatedJpg = new byte[] { 0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02 };
+        Check(!MediaPakReader.TryValidateImageHeaderDimensions(truncatedJpg, "jpg", out _),
+            "JPEG with SOS before SOF must fail-closed");
+        Check(!MediaPakReader.TryValidateImageHeaderDimensions(new byte[] { 0xFF, 0xD8, 0x12, 0x34 }, "jpg", out _),
+            "Corrupt JPEG marker stream must fail-closed");
+        Check(!MediaPakReader.TryValidateImageHeaderDimensions(new byte[] { 1, 2, 3, 4 }, "gif", out _),
+            "Unsupported image format must fail-closed");
+
+        // 2. PathRedactor JSON-escaped UNC & ProbeSaveFile Error redaction.
+        string rawUnc = @"\\fileserver\alice\save.sav";
+        string jsonUnc = "{\"error\":\"cannot open \\\\\\\\fileserver\\\\alice\\\\save.sav\"}";
+        string redactedRawUnc = PathRedactor.Redact(rawUnc);
+        string redactedJsonUnc = PathRedactor.Redact(jsonUnc);
+        Check(!redactedRawUnc.Contains("fileserver", StringComparison.Ordinal)
+            && !redactedRawUnc.Contains("alice", StringComparison.Ordinal)
+            && redactedRawUnc.Contains("<UNC_PATH>/save.sav", StringComparison.Ordinal),
+            $"PathRedactor must redact raw UNC path (got: {redactedRawUnc})");
+        Check(!redactedJsonUnc.Contains("fileserver", StringComparison.Ordinal)
+            && !redactedJsonUnc.Contains("alice", StringComparison.Ordinal)
+            && redactedJsonUnc.Contains("<UNC_PATH>/save.sav", StringComparison.Ordinal),
+            $"PathRedactor must redact JSON-escaped UNC path (got: {redactedJsonUnc})");
+
+        // 3. ModVfsBridge.DeleteMod + ReadImage thread-safety & pre-validation.
+        string modsDir = Path.Combine(Path.GetTempPath(), "lwsmf-r4-mods-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(modsDir);
+        try
+        {
+            string modA = Path.Combine(modsDir, "ModA");
+            string modB = Path.Combine(modsDir, "ModB");
+            string modC = Path.Combine(modsDir, "ModC");
+            Directory.CreateDirectory(Path.Combine(modA, "Picture"));
+            Directory.CreateDirectory(Path.Combine(modB, "Picture"));
+            Directory.CreateDirectory(Path.Combine(modC, "Picture"));
+            File.WriteAllBytes(Path.Combine(modA, "Picture", "a.webp"), BuildWebpVp8x(16383, 16383));
+            File.WriteAllBytes(Path.Combine(modB, "Picture", "b.png"), BuildPngIhdr(64, 64));
+            File.WriteAllBytes(Path.Combine(modC, "Picture", "c.png"), BuildPngIhdr(64, 64));
+
+            ModConfigFileDto cfg = ModConfigStore.SyncWithDirectory(modsDir);
+            string modAId = "";
+            string modBId = "";
+            string modCId = "";
+            foreach (ModEntryDto entry in cfg.Mods)
+            {
+                if (entry.SourcePath.Contains("ModA", StringComparison.Ordinal)) { entry.Enabled = true; modAId = entry.Id; }
+                else if (entry.SourcePath.Contains("ModB", StringComparison.Ordinal)) { entry.Enabled = true; modBId = entry.Id; }
+                else if (entry.SourcePath.Contains("ModC", StringComparison.Ordinal)) { entry.Enabled = false; modCId = entry.Id; }
+            }
+            ModConfigStore.Save(modsDir, cfg);
+
+            using var modBridge = new ModVfsBridge();
+            Check(modBridge.MountFromModsDir(modsDir, false) && modBridge.MountedModCount == 2,
+                "ModVfsBridge must mount ModA and ModB (2 enabled mods)");
+
+            // ReadImage rejects oversized WebP before decode and leaves LastError untouched.
+            modBridge.ImportModZip(modsDir, Path.Combine(modsDir, "missing_sentinel.zip"));
+            string sentinelErr = modBridge.LastError;
+            Check(!string.IsNullOrEmpty(sentinelErr), "Setup sentinel LastError failed");
+            using Image? rejectedModImg = modBridge.ReadImage("Picture/a.webp");
+            Check(rejectedModImg == null, "ModVfsBridge.ReadImage must reject 16383x16383 WebP VP8X");
+            Check(modBridge.LastError == sentinelErr,
+                $"ModVfsBridge.ReadImage must not mutate LastError on failure (expected '{sentinelErr}', got '{modBridge.LastError}')");
+
+            // Deleting unmounted/disabled ModC must NOT close active VFS.
+            Check(modBridge.DeleteMod(modsDir, modCId), "DeleteMod on disabled ModC must succeed");
+            Check(modBridge.MountedModCount == 2 && modBridge.HasFile("Picture/a.webp") && modBridge.HasFile("Picture/b.png"),
+                "DeleteMod on unmounted ModC must keep active VFS mounted");
+
+            // Deleting mounted ModA must close, delete, and re-mount remaining enabled ModB.
+            Check(modBridge.DeleteMod(modsDir, modAId), "DeleteMod on mounted ModA must succeed");
+            Check(modBridge.MountedModCount == 1 && !modBridge.HasFile("Picture/a.webp") && modBridge.HasFile("Picture/b.png"),
+                "DeleteMod on mounted ModA must re-mount remaining enabled ModB");
+
+            // Deleting mounted ModB while locked must fail and restore ModB mount.
+            using (var lockB = new FileStream(Path.Combine(modB, "Picture", "b.png"), FileMode.Open, System.IO.FileAccess.ReadWrite, FileShare.None))
+            {
+                bool failedDel = modBridge.DeleteMod(modsDir, modBId);
+                if (!failedDel)
+                {
+                    Check(modBridge.MountedModCount == 1 && modBridge.HasFile("Picture/b.png"),
+                        "Failed DeleteMod on mounted ModB must restore active VFS");
+                }
+            }
+            modBridge.Close();
+        }
+        finally
+        {
+            try { Directory.Delete(modsDir, true); } catch (IOException) { }
+        }
+
+        // 4. ImportStagingQueue quotas, reserved names, and lock-outside validation.
+        Check(!ImportStagingQueue.TrySanitizeFileName("NUL.save.zip", out _, out _),
+            "TrySanitizeFileName must reject NUL.save.zip");
+        Check(!ImportStagingQueue.TrySanitizeFileName("CON.tar.gz", out _, out _),
+            "TrySanitizeFileName must reject CON.tar.gz");
+        Check(ImportStagingQueue.TrySanitizeFileName("save_01.tar.gz", out _, out _),
+            "TrySanitizeFileName must allow safe multi-extension filename");
+
+        string quotaRoot = Path.Combine(Path.GetTempPath(), "lwsmf-r4-quota-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(quotaRoot);
+        try
+        {
+            var stageQ = new ImportStagingQueue();
+            stageQ.SetStagingRoot(quotaRoot);
+            byte[] smallJson = Encoding.UTF8.GetBytes("{\"schema\":\"lwsmf.save\",\"schema_version\":3}");
+            for (int i = 0; i < ImportStagingQueue.MaxPendingBatches; i++)
+            {
+                var r = stageQ.StageBytes($"b_{i:D2}", "test", "save_01.json", smallJson, "application/json");
+                Check(r["ok"].AsBool(), $"StageBytes batch {i} must succeed before MaxPendingBatches limit");
+            }
+            var overCountBytes = stageQ.StageBytes("b_overflow", "test", "save_01.json", smallJson, "application/json");
+            Check(!overCountBytes["ok"].AsBool() && !string.IsNullOrWhiteSpace(overCountBytes["error"].AsString()),
+                "StageBytes beyond MaxPendingBatches (16) must fail");
+
+            using (var msSync = new MemoryStream(smallJson))
+            {
+                bool syncOk = ImportStagingQueue.StageStream(
+                    msSync, quotaRoot, "b_overflow_stream", "save_01.json", "application/json",
+                    smallJson.Length, out _, out string syncErr);
+                Check(!syncOk && !string.IsNullOrWhiteSpace(syncErr),
+                    "StageStream beyond MaxPendingBatches must fail");
+            }
+
+            // Byte quota check using an index batch near MaxTotalStagingBytes.
+            long maxStagingBytes = ImportStagingQueue.GetEffectiveMaxTotalStagingBytes();
+            string byteQuotaRoot = Path.Combine(Path.GetTempPath(), "lwsmf-r4-bytes-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(byteQuotaRoot);
+            try
+            {
+                string fullFile = Path.Combine(byteQuotaRoot, "b_big", "big.bin");
+                Directory.CreateDirectory(Path.GetDirectoryName(fullFile)!);
+                File.WriteAllBytes(fullFile, new byte[] { 1, 2, 3, 4 });
+                var bigIndex = new PendingImportsIndex
+                {
+                    SchemaVersion = ImportStagingQueue.CurrentSchemaVersion,
+                    Batches = new List<ImportBatchPayload>
+                    {
+                        new()
+                        {
+                            BatchId = "b_big",
+                            Source = "test",
+                            TimestampUtcMs = 1,
+                            Files = new List<ImportBatchFilePayload>
+                            {
+                                new() { StagingPath = fullFile, DisplayName = "big.bin", SizeBytes = maxStagingBytes - 8 }
+                            }
+                        }
+                    }
+                };
+                File.WriteAllText(
+                    Path.Combine(byteQuotaRoot, ImportStagingQueue.IndexFileName),
+                    System.Text.Json.JsonSerializer.Serialize(bigIndex, PresentationJsonContext.SaveIndented.PendingImportsIndex));
+
+                var byteQ = new ImportStagingQueue();
+                byteQ.SetStagingRoot(byteQuotaRoot);
+                var overBytesRes = byteQ.StageBytes("b_next", "test", "save_01.json", smallJson, "application/json");
+                Check(!overBytesRes["ok"].AsBool() && !string.IsNullOrWhiteSpace(overBytesRes["error"].AsString()),
+                    "StageBytes exceeding MaxTotalStagingBytes must fail");
+
+                using var msOver = new MemoryStream(smallJson);
+                var overAsync = ImportStagingQueue.StageStreamAsync(
+                    msOver, byteQuotaRoot, "b_next_async", "save_01.json", "application/json",
+                    smallJson.Length, CancellationToken.None, TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+                Check(!overAsync.Ok && !string.IsNullOrWhiteSpace(overAsync.Error),
+                    "StageStreamAsync exceeding MaxTotalStagingBytes must fail");
+
+                var overEnqueue = new ImportBatchPayload
+                {
+                    BatchId = "b_enq",
+                    Source = "test",
+                    Files = new List<ImportBatchFilePayload>
+                    {
+                        new() { StagingPath = fullFile, DisplayName = "big.bin", SizeBytes = 64 }
+                    }
+                };
+                Check(!byteQ.EnqueueBatch(overEnqueue) && !string.IsNullOrWhiteSpace(byteQ.LastError),
+                    "EnqueueBatch exceeding MaxTotalStagingBytes must fail");
+            }
+            finally
+            {
+                try { Directory.Delete(byteQuotaRoot, true); } catch (IOException) { }
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(quotaRoot, true); } catch (IOException) { }
+        }
+
+        // 5. GameSessionController.AdvanceFrame must not reuse stale LastError when entering failed without exception.
+        string emptyProgDir = Path.Combine(Path.GetTempPath(), "lwsmf-r4-fault-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(emptyProgDir);
+        try
+        {
+            string emptyProgPath = Path.Combine(emptyProgDir, "empty_programs.json");
+            File.WriteAllText(emptyProgPath, "{\"common_events\":{},\"maps\":{}}");
+            var faultVm = new VmController();
+            AddChild(faultVm);
+            faultVm.LoadPrograms(emptyProgPath);
+
+            using var faultUiScript = new GDScript();
+            faultUiScript.SourceCode =
+                "extends Control\n"
+                + "var last_fault := \"\"\n"
+                + "func report_fault(reason: String) -> void:\n\tlast_fault = reason\n"
+                + "func _on_message_closed() -> void:\n\tpass\n"
+                + "func _on_choices_closed() -> void:\n\tpass\n"
+                + "func _on_clear_pictures() -> void:\n\tpass\n"
+                + "func _on_load_completed() -> void:\n\tpass\n"
+                + "func _on_restore_pictures(_json: String) -> void:\n\tpass\n"
+                + "func _on_restore_audio(_json: String) -> void:\n\tpass\n"
+                + "func _on_snapshot_pictures() -> Array:\n\treturn []\n"
+                + "func _on_snapshot_audio() -> Array:\n\treturn []\n"
+                + "func _on_session_status(_line: String) -> void:\n\tpass\n"
+                + "func _on_title_menu(_visible: bool) -> void:\n\tpass\n";
+            faultUiScript.Reload();
+            var faultUi = new Godot.Control();
+            faultUi.SetScript(faultUiScript);
+            AddChild(faultUi);
+
+            var faultCtrl = new GameSessionController();
+            AddChild(faultCtrl);
+            faultCtrl.Setup(faultVm, faultUi, Path.Combine(emptyProgDir, "save_01.json"));
+            // Seed a stale historical LastError before entering failed phase without exception.
+            _ = faultCtrl.ImportRetailSaveToSlot(Path.Combine(emptyProgDir, "nonexistent_sentinel_r4.sav"), 1);
+            Check(!string.IsNullOrEmpty(faultCtrl.LastError), "ImportRetailSaveToSlot sentinel must populate LastError");
+            faultCtrl.InnerSession?.Fail("failed without exception");
+            Check(faultCtrl.Phase == "failed", $"Fail() must enter failed phase (got: {faultCtrl.Phase})");
+            faultCtrl.AdvanceFrame();
+            string reportedNoVmFault = faultUi.Get("last_fault").AsString();
+            Check(reportedNoVmFault == "session entered failed phase",
+                $"AdvanceFrame without exception or VM fault must report default message, not stale LastError (got: {reportedNoVmFault})");
+
+            // Also verify AdvanceFrame prefers redacted _vm.FaultReason when VM faulted without exception.
+            var faultCtrl2 = new GameSessionController();
+            AddChild(faultCtrl2);
+            faultCtrl2.Setup(faultVm, faultUi, Path.Combine(emptyProgDir, "save_02.json"));
+            _ = faultCtrl2.ImportRetailSaveToSlot(Path.Combine(emptyProgDir, "nonexistent_sentinel_r4_2.sav"), 1);
+            Check(!string.IsNullOrEmpty(faultCtrl2.LastError), "Second sentinel must populate LastError");
+            faultVm.Vm.StrictMode = false;
+            faultVm.Vm.RegisterProgram(Program.FromSlots(95999, "FaultProbeR4", new List<Slot> { Slot.Command(9999) }));
+            faultVm.Vm.CreateInstance(95999);
+            faultVm.Vm.StepFrame();
+            Check(!string.IsNullOrEmpty(faultVm.FaultReason), "FaultProbeR4 unhandled opcode must set FaultReason");
+            faultCtrl2.InnerSession?.Fail("vm faulted");
+            faultCtrl2.AdvanceFrame();
+            string reportedVmFault = faultUi.Get("last_fault").AsString();
+            Check(reportedVmFault == faultVm.FaultReason,
+                $"AdvanceFrame without exception must prefer _vm.FaultReason (expected '{faultVm.FaultReason}', got '{reportedVmFault}')");
+
+            // Also verify ProbeSaveFile redacts UNC path in Error.
+            string probeUnc = faultCtrl.ProbeSaveFile(@"\\fileserver\alice\missing_r4.sav");
+            Check(!probeUnc.Contains("fileserver", StringComparison.Ordinal)
+                && !probeUnc.Contains("alice", StringComparison.Ordinal),
+                $"ProbeSaveFile must redact UNC path (got: {probeUnc})");
+
+            RemoveChild(faultCtrl2);
+            faultCtrl2.Free();
+            RemoveChild(faultCtrl);
+            faultCtrl.Free();
+            faultUi.SetScript(default(Variant));
+            RemoveChild(faultUi);
+            faultUi.Free();
+            RemoveChild(faultVm);
+            faultVm.Free();
+        }
+        finally
+        {
+            try { Directory.Delete(emptyProgDir, true); } catch (IOException) { }
+        }
+
+        // 6. LanPeerClient total wall-clock timeout vs user cancel message.
+        TestLanPeerClientTotalTimeoutVsCancel();
+        _ = bridge;
+        _ = uiStub;
+    }
+
+    private void TestLanPeerClientTotalTimeoutVsCancel()
+    {
+        string stageRoot = Path.Combine(Path.GetTempPath(), "lwsmf-r4-timeout-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(stageRoot);
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        using var serverCts = new CancellationTokenSource();
+        Task? serverTask = null;
+        var client = new LanPeerClient();
+        try
+        {
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            serverTask = Task.Run(async () =>
+            {
+                while (!serverCts.IsCancellationRequested)
+                {
+                    TcpClient? accepted = null;
+                    try
+                    {
+                        accepted = await listener.AcceptTcpClientAsync(serverCts.Token).ConfigureAwait(false);
+                        _ = Task.Run(async () =>
+                        {
+                            using TcpClient c = accepted;
+                            using NetworkStream ns = c.GetStream();
+                            try
+                            {
+                                string head = await ReadHttpRequestHeadAsync(ns, serverCts.Token).ConfigureAwait(false);
+                                if (head.Contains("/api/meta", StringComparison.Ordinal))
+                                {
+                                    byte[] metaBody = Encoding.UTF8.GetBytes("{\"device_name\":\"Peer\",\"save_count\":1}");
+                                    byte[] hdr = Encoding.ASCII.GetBytes(
+                                        $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {metaBody.Length}\r\nConnection: close\r\n\r\n");
+                                    await ns.WriteAsync(hdr, serverCts.Token).ConfigureAwait(false);
+                                    await ns.WriteAsync(metaBody, serverCts.Token).ConfigureAwait(false);
+                                }
+                                else if (head.Contains("/api/pull/saves.zip", StringComparison.Ordinal))
+                                {
+                                    byte[] hdr = Encoding.ASCII.GetBytes(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: 4096\r\nConnection: close\r\n\r\nPK\x03\x04");
+                                    await ns.WriteAsync(hdr, serverCts.Token).ConfigureAwait(false);
+                                    await ns.FlushAsync(serverCts.Token).ConfigureAwait(false);
+                                    await Task.Delay(5000, serverCts.Token).ConfigureAwait(false);
+                                }
+                            }
+                            catch (Exception)
+                            {
+                            }
+                        });
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        accepted?.Dispose();
+                        break;
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        accepted?.Dispose();
+                        break;
+                    }
+                }
+            });
+
+            // Timeout branch (wall-clock deadline < IdleReadTimeout).
+            client.TotalPullTimeoutOverride = TimeSpan.FromMilliseconds(250);
+            Check(client.StartPullFromPeer("127.0.0.1", port, "123456", stageRoot),
+                "StartPullFromPeer for total timeout test must start");
+            Godot.Collections.Dictionary? timeoutRes = null;
+            DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline)
+            {
+                var polled = client.PollPullResult();
+                if (polled.Count > 0)
+                {
+                    timeoutRes = polled;
+                    break;
+                }
+                Thread.Sleep(20);
+            }
+            Check(timeoutRes != null && !timeoutRes["ok"].AsBool()
+                && timeoutRes["error"].AsString() == "连接或传输超时，请重试",
+                $"Total wall-clock timeout must report timeout message (got: {timeoutRes?["error"].AsString()})");
+
+            // User cancellation branch: must abort cleanly without reporting timeout error.
+            client.TotalPullTimeoutOverride = TimeSpan.FromSeconds(30);
+            Check(client.StartPullFromPeer("127.0.0.1", port, "123456", stageRoot),
+                "StartPullFromPeer for cancel test must start");
+            Thread.Sleep(100);
+            client.CancelPull();
+            Check(!client.IsPulling(), "CancelPull must immediately clear IsPulling");
+            Thread.Sleep(80);
+            var afterCancel = client.PollPullResult();
+            Check(afterCancel.Count == 0,
+                $"User cancel must not emit timeout error (got: {afterCancel})");
+        }
+        finally
+        {
+            client.CancelPull();
+            client.Dispose();
+            serverCts.Cancel();
+            listener.Stop();
+            try { serverTask?.Wait(1000); } catch { }
+            try { Directory.Delete(stageRoot, true); } catch (IOException) { }
+        }
+    }
+
+    private static byte[] BuildWebpVp8x(int width, int height)
+    {
+        byte[] buf = new byte[100];
+        "RIFF"u8.CopyTo(buf);
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(4, 4), (uint)(buf.Length - 8));
+        "WEBP"u8.CopyTo(buf.AsSpan(8, 4));
+        "VP8X"u8.CopyTo(buf.AsSpan(12, 4));
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(16, 4), 10);
+        int wMinus1 = width - 1;
+        int hMinus1 = height - 1;
+        buf[24] = (byte)(wMinus1 & 0xFF);
+        buf[25] = (byte)((wMinus1 >> 8) & 0xFF);
+        buf[26] = (byte)((wMinus1 >> 16) & 0xFF);
+        buf[27] = (byte)(hMinus1 & 0xFF);
+        buf[28] = (byte)((hMinus1 >> 8) & 0xFF);
+        buf[29] = (byte)((hMinus1 >> 16) & 0xFF);
+        return buf;
+    }
+
+    private static byte[] BuildWebpVp8l(int width, int height)
+    {
+        byte[] buf = new byte[100];
+        "RIFF"u8.CopyTo(buf);
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(4, 4), (uint)(buf.Length - 8));
+        "WEBP"u8.CopyTo(buf.AsSpan(8, 4));
+        "VP8L"u8.CopyTo(buf.AsSpan(12, 4));
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(16, 4), 10);
+        buf[20] = 0x2F;
+        uint packed = ((uint)(width - 1) & 0x3FFFu) | (((uint)(height - 1) & 0x3FFFu) << 14);
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(21, 4), packed);
+        return buf;
+    }
+
+    private static byte[] BuildWebpVp8(int width, int height)
+    {
+        byte[] buf = new byte[100];
+        "RIFF"u8.CopyTo(buf);
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(4, 4), (uint)(buf.Length - 8));
+        "WEBP"u8.CopyTo(buf.AsSpan(8, 4));
+        "VP8 "u8.CopyTo(buf.AsSpan(12, 4));
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(16, 4), 16);
+        buf[20] = 0x00; // keyframe bit 0 == 0
+        buf[23] = 0x9D; buf[24] = 0x01; buf[25] = 0x2A;
+        BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(26, 2), (ushort)width);
+        BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(28, 2), (ushort)height);
+        return buf;
+    }
+
+    private static byte[] BuildJpegSof0(int width, int height)
+    {
+        byte[] buf = new byte[100];
+        buf[0] = 0xFF; buf[1] = 0xD8; // SOI
+        buf[2] = 0xFF; buf[3] = 0xE0; // APP0
+        BinaryPrimitives.WriteUInt16BigEndian(buf.AsSpan(4, 2), 16);
+        buf[20] = 0xFF; buf[21] = 0xFF; buf[22] = 0xFF; // fill bytes
+        buf[23] = 0xC0; // SOF0
+        BinaryPrimitives.WriteUInt16BigEndian(buf.AsSpan(24, 2), 11);
+        buf[26] = 8; // precision
+        BinaryPrimitives.WriteUInt16BigEndian(buf.AsSpan(27, 2), (ushort)height);
+        BinaryPrimitives.WriteUInt16BigEndian(buf.AsSpan(29, 2), (ushort)width);
+        buf[31] = 1;
+        buf[35] = 0xFF; buf[36] = 0xD9; // EOI
+        return buf;
+    }
+
+    private static byte[] BuildBmpV2(int width, int height)
+    {
+        byte[] buf = new byte[100];
+        buf[0] = (byte)'B'; buf[1] = (byte)'M';
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(14, 4), 12);
+        BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(18, 2), (ushort)width);
+        BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(20, 2), (ushort)height);
+        BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(22, 2), 1);
+        BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(24, 2), 24);
+        return buf;
+    }
+
+    private static byte[] BuildPngIhdr(int width, int height)
+    {
+        byte[] buf = new byte[100];
+        buf[0] = 0x89; buf[1] = 0x50; buf[2] = 0x4E; buf[3] = 0x47;
+        buf[4] = 0x0D; buf[5] = 0x0A; buf[6] = 0x1A; buf[7] = 0x0A;
+        BinaryPrimitives.WriteUInt32BigEndian(buf.AsSpan(8, 4), 13);
+        "IHDR"u8.CopyTo(buf.AsSpan(12, 4));
+        BinaryPrimitives.WriteUInt32BigEndian(buf.AsSpan(16, 4), (uint)width);
+        BinaryPrimitives.WriteUInt32BigEndian(buf.AsSpan(20, 4), (uint)height);
+        return buf;
+    }
+
+    private static byte[] BuildTga(int width, int height)
+    {
+        byte[] buf = new byte[100];
+        buf[2] = 2;
+        BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(12, 2), (ushort)width);
+        BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(14, 2), (ushort)height);
+        buf[16] = 32;
+        return buf;
     }
 }

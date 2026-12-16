@@ -74,6 +74,9 @@ public partial class ImportStagingQueue : RefCounted
     public const long MaxRegularFileBytes = 32L * 1024L * 1024L;
     public const long MaxZipFileBytes = 512L * 1024L * 1024L;
     public const int MaxFilesPerBatch = 20;
+    public const int MaxPendingBatches = 16;
+    public const long MaxTotalStagingBytes = 1024L * 1024L * 1024L;
+    public const long MobileMaxTotalStagingBytes = 512L * 1024L * 1024L;
     public const double DiskSpaceSafetyMultiplier = 2.5;
     public const int DefaultOrphanMaxAgeHours = 24;
     public const string IndexFileName = "pending_imports.json";
@@ -231,6 +234,11 @@ public partial class ImportStagingQueue : RefCounted
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 LastError = PathRedactor.Redact($"读取暂存队列索引失败（暂未覆写原索引）: {ex.Message}");
+                return false;
+            }
+            if (!TryCheckQueueBatchQuotaUnsafe(stagingRoot, index, validated, out string quotaErr))
+            {
+                LastError = quotaErr;
                 return false;
             }
             foreach (ImportBatchPayload cleanBatch in validated)
@@ -440,9 +448,21 @@ public partial class ImportStagingQueue : RefCounted
             }
             ImportBatchPayload? existingBatch = index.Batches.Find(b =>
                 string.Equals(b.BatchId, safeBatchId, StringComparison.Ordinal));
+            if (existingBatch == null && index.Batches.Count >= MaxPendingBatches)
+            {
+                LastError = $"待处理导入批次数量已达上限（最多 {MaxPendingBatches} 批），请先处理或清理暂存队列";
+                return new Godot.Collections.Dictionary { ["ok"] = false, ["error"] = LastError };
+            }
             if (existingBatch != null && existingBatch.Files.Count >= MaxFilesPerBatch)
             {
                 LastError = $"单批次最多允许 {MaxFilesPerBatch} 个文件";
+                return new Godot.Collections.Dictionary { ["ok"] = false, ["error"] = LastError };
+            }
+            long maxTotalBytes = GetEffectiveMaxTotalStagingBytes();
+            long usedStagingBytes = GetUsedStagingBytesUnsafe(stagingRoot, index);
+            if (usedStagingBytes >= maxTotalBytes || data.LongLength > maxTotalBytes - usedStagingBytes)
+            {
+                LastError = $"导入暂存区总容量已达上限（{maxTotalBytes / (1024L * 1024L)} MiB），请先处理或清理暂存队列";
                 return new Godot.Collections.Dictionary { ["ok"] = false, ["error"] = LastError };
             }
 
@@ -550,6 +570,11 @@ public partial class ImportStagingQueue : RefCounted
                 LastError = PathRedactor.Redact($"读取暂存队列索引失败: {ex.Message}");
                 return false;
             }
+            if (!TryCheckQueueBatchQuotaUnsafe(stagingRoot, index, new[] { batch }, out string quotaErr))
+            {
+                LastError = quotaErr;
+                return false;
+            }
             UpsertBatch(index, batch);
             if (!TryWriteIndexUnsafe(stagingRoot, index, out string writeErr))
             {
@@ -614,6 +639,11 @@ public partial class ImportStagingQueue : RefCounted
         if (expectedBytes > preflightLimit)
         {
             error = $"文件超过 {MaxZipFileBytes / (1024 * 1024)} MiB 上限";
+            return false;
+        }
+
+        if (!TryCheckStagingQuotas(canonicalRoot, safeBatchId, expectedBytes, out long remainingStagingBytes, out long maxTotalStagingBytes, out error))
+        {
             return false;
         }
 
@@ -687,6 +717,11 @@ public partial class ImportStagingQueue : RefCounted
                             maxAllowedBytes == MaxZipFileBytes
                                 ? $"ZIP 文件超过 {MaxZipFileBytes / (1024 * 1024)} MiB 上限"
                                 : $"文件超过 {MaxRegularFileBytes / (1024 * 1024)} MiB 上限");
+                    }
+                    if (totalWritten + read > remainingStagingBytes)
+                    {
+                        throw new InvalidDataException(
+                            $"导入暂存区总容量已达上限（{maxTotalStagingBytes / (1024L * 1024L)} MiB），请先处理或清理暂存队列");
                     }
 
                     if (totalWritten + read >= nextDiskCheckAt)
@@ -785,6 +820,9 @@ public partial class ImportStagingQueue : RefCounted
         if (expectedBytes > effectiveMaxZipBytes)
             return (false, null, $"文件超过 {effectiveMaxZipBytes / (1024 * 1024)} MiB 上限");
 
+        if (!TryCheckStagingQuotas(canonicalRoot, safeBatchId, expectedBytes, out long remainingStagingBytes, out long maxTotalStagingBytes, out string quotaErr))
+            return (false, null, quotaErr);
+
         long floorBytes = expectedBytes <= 0 ? UnknownLengthDiskFloorBytes : MinimumDiskHeadroomBytes;
         long spaceCheckBytes = expectedBytes > 0 ? expectedBytes : 0L;
         if (!TryCheckDiskSpace(canonicalRoot, spaceCheckBytes, out _, out string initSpaceErr, floorBytes))
@@ -869,6 +907,11 @@ public partial class ImportStagingQueue : RefCounted
                             maxAllowedBytes == effectiveMaxZipBytes
                                 ? $"ZIP 文件超过 {effectiveMaxZipBytes / (1024 * 1024)} MiB 上限"
                                 : $"文件超过 {MaxRegularFileBytes / (1024 * 1024)} MiB 上限");
+                    }
+                    if (totalWritten + read > remainingStagingBytes)
+                    {
+                        throw new InvalidDataException(
+                            $"导入暂存区总容量已达上限（{maxTotalStagingBytes / (1024L * 1024L)} MiB），请先处理或清理暂存队列");
                     }
 
                     if (totalWritten + read >= nextDiskCheckAt)
@@ -972,7 +1015,8 @@ public partial class ImportStagingQueue : RefCounted
             return false;
         }
 
-        string baseOnly = Path.GetFileNameWithoutExtension(candidate);
+        int firstDot = candidate.IndexOf('.');
+        string baseOnly = (firstDot >= 0 ? candidate[..firstDot] : candidate).TrimEnd();
         if (WindowsReservedNames.Contains(baseOnly))
         {
             error = "文件名使用了系统保留设备名";
@@ -1255,6 +1299,7 @@ public partial class ImportStagingQueue : RefCounted
         validIndex = new PendingImportsIndex { SchemaVersion = CurrentSchemaVersion };
         error = "";
         string stagingRoot = GetStagingRoot();
+        List<ImportBatchPayload> snapshotBatches;
         lock (QueueLock)
         {
             PendingImportsIndex raw;
@@ -1272,57 +1317,86 @@ public partial class ImportStagingQueue : RefCounted
                 validIndex = raw;
                 return true;
             }
+            snapshotBatches = new List<ImportBatchPayload>(raw.Batches);
+        }
 
-            var ready = new PendingImportsIndex { SchemaVersion = CurrentSchemaVersion };
-            var persisted = new PendingImportsIndex { SchemaVersion = CurrentSchemaVersion };
-            bool changed = false;
-            string transientDiagnostic = "";
-            foreach (ImportBatchPayload batch in raw.Batches)
+        var ready = new PendingImportsIndex { SchemaVersion = CurrentSchemaVersion };
+        var invalidSnapshots = new Dictionary<string, ImportBatchPayload>(StringComparer.Ordinal);
+        bool pruneNullOrEmptyIds = false;
+        string transientDiagnostic = "";
+        foreach (ImportBatchPayload batch in snapshotBatches)
+        {
+            bool ok;
+            ImportBatchPayload? validBatch = null;
+            string batchErr = "";
+            bool transientIoError = false;
+            try
             {
-                bool ok;
-                ImportBatchPayload? validBatch = null;
-                string batchErr = "";
-                bool transientIoError = false;
-                try
-                {
-                    ok = ValidateExternalBatch(batch, stagingRoot, out validBatch, out batchErr, out transientIoError);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    ok = false;
-                    transientIoError = true;
-                    batchErr = PathRedactor.Redact($"读取暂存批次失败（待下次轮询重试）: {ex.Message}");
-                }
+                ok = ValidateExternalBatch(batch, stagingRoot, out validBatch, out batchErr, out transientIoError);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                ok = false;
+                transientIoError = true;
+                batchErr = PathRedactor.Redact($"读取暂存批次失败（待下次轮询重试）: {ex.Message}");
+            }
 
-                if (ok && validBatch != null)
+            if (ok && validBatch != null)
+            {
+                ready.Batches.Add(validBatch);
+            }
+            else if (transientIoError)
+            {
+                string safeDiag = PathRedactor.Redact(batchErr);
+                if (string.IsNullOrEmpty(transientDiagnostic))
                 {
-                    ready.Batches.Add(validBatch);
-                    persisted.Batches.Add(validBatch);
+                    transientDiagnostic = safeDiag;
                 }
-                else if (transientIoError)
+                GD.PushWarning($"[ImportStagingQueue] {safeDiag}");
+            }
+            else
+            {
+                if (batch == null || string.IsNullOrEmpty(batch.BatchId))
                 {
-                    persisted.Batches.Add(batch);
-                    string safeDiag = PathRedactor.Redact(batchErr);
-                    if (string.IsNullOrEmpty(transientDiagnostic))
-                    {
-                        transientDiagnostic = safeDiag;
-                    }
-                    GD.PushWarning($"[ImportStagingQueue] {safeDiag}");
+                    pruneNullOrEmptyIds = true;
                 }
                 else
                 {
-                    changed = true;
+                    invalidSnapshots[batch.BatchId] = batch;
                 }
             }
-
-            if (changed)
-            {
-                TryWriteIndexUnsafe(stagingRoot, persisted, out _);
-            }
-            validIndex = ready;
-            error = transientDiagnostic;
-            return true;
         }
+
+        if (invalidSnapshots.Count > 0 || pruneNullOrEmptyIds)
+        {
+            lock (QueueLock)
+            {
+                try
+                {
+                    PendingImportsIndex latest = ReadIndexUnsafe(stagingRoot);
+                    int removed = latest.Batches.RemoveAll(b =>
+                    {
+                        if (b == null || string.IsNullOrEmpty(b.BatchId))
+                            return pruneNullOrEmptyIds;
+                        if (!invalidSnapshots.TryGetValue(b.BatchId, out ImportBatchPayload? snap))
+                            return false;
+                        return b.TimestampUtcMs == snap.TimestampUtcMs
+                            && (b.Files?.Count ?? 0) == (snap.Files?.Count ?? 0);
+                    });
+                    if (removed > 0)
+                    {
+                        TryWriteIndexUnsafe(stagingRoot, latest, out _);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+
+        validIndex = ready;
+        error = transientDiagnostic;
+        return true;
     }
 
     private bool ValidateExternalBatch(
@@ -1788,6 +1862,202 @@ public partial class ImportStagingQueue : RefCounted
         {
             index.Batches.Add(batch);
         }
+    }
+
+    internal static long GetEffectiveMaxTotalStagingBytes()
+    {
+        try
+        {
+            return OS.HasFeature("mobile") ? MobileMaxTotalStagingBytes : MaxTotalStagingBytes;
+        }
+        catch
+        {
+            return (OperatingSystem.IsAndroid() || OperatingSystem.IsIOS())
+                ? MobileMaxTotalStagingBytes
+                : MaxTotalStagingBytes;
+        }
+    }
+
+    private static bool TryCheckStagingQuotas(
+        string canonicalRoot,
+        string targetBatchId,
+        long incomingBytes,
+        out long remainingBytes,
+        out long maxTotalBytes,
+        out string error)
+    {
+        remainingBytes = 0;
+        maxTotalBytes = GetEffectiveMaxTotalStagingBytes();
+        error = "";
+
+        lock (QueueLock)
+        {
+            PendingImportsIndex index;
+            try
+            {
+                index = ReadIndexUnsafe(canonicalRoot);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                error = PathRedactor.Redact($"读取暂存队列索引失败: {ex.Message}");
+                return false;
+            }
+
+            bool isExistingBatch = index.Batches.Exists(b =>
+                string.Equals(b.BatchId, targetBatchId, StringComparison.Ordinal));
+            if (!isExistingBatch && index.Batches.Count >= MaxPendingBatches)
+            {
+                error = $"待处理导入批次数量已达上限（最多 {MaxPendingBatches} 批），请先处理或清理暂存队列";
+                return false;
+            }
+
+            long usedBytes = GetUsedStagingBytesUnsafe(canonicalRoot, index);
+            remainingBytes = Math.Max(0L, maxTotalBytes - usedBytes);
+            if (remainingBytes <= 0 || (incomingBytes > 0 && incomingBytes > remainingBytes))
+            {
+                error = $"导入暂存区总容量已达上限（{maxTotalBytes / (1024L * 1024L)} MiB），请先处理或清理暂存队列";
+                return false;
+            }
+            return true;
+        }
+    }
+
+    private static bool TryCheckQueueBatchQuotaUnsafe(
+        string canonicalRoot,
+        PendingImportsIndex index,
+        IReadOnlyList<ImportBatchPayload> incomingBatches,
+        out string error)
+    {
+        error = "";
+        var incomingIds = new HashSet<string>(StringComparer.Ordinal);
+        long incomingBytes = 0;
+        foreach (ImportBatchPayload batch in incomingBatches)
+        {
+            incomingIds.Add(batch.BatchId);
+            long batchBytes = SumBatchBytes(batch);
+            incomingBytes = incomingBytes > long.MaxValue - batchBytes
+                ? long.MaxValue
+                : incomingBytes + batchBytes;
+        }
+
+        int survivingCount = 0;
+        foreach (ImportBatchPayload existing in index.Batches)
+        {
+            if (!incomingIds.Contains(existing.BatchId))
+                survivingCount++;
+        }
+
+        if (survivingCount + incomingIds.Count > MaxPendingBatches)
+        {
+            error = $"待处理导入批次数量已达上限（最多 {MaxPendingBatches} 批），请先处理或清理暂存队列";
+            return false;
+        }
+
+        long maxTotalBytes = GetEffectiveMaxTotalStagingBytes();
+        long existingBytes = GetUsedStagingBytesUnsafe(canonicalRoot, index, incomingIds);
+        if (existingBytes >= maxTotalBytes || incomingBytes > maxTotalBytes - existingBytes)
+        {
+            error = $"导入暂存区总容量已达上限（{maxTotalBytes / (1024L * 1024L)} MiB），请先处理或清理暂存队列";
+            return false;
+        }
+        return true;
+    }
+
+    private static long SumBatchBytes(ImportBatchPayload? batch)
+    {
+        if (batch?.Files == null)
+            return 0;
+        long total = 0;
+        foreach (ImportBatchFilePayload? file in batch.Files)
+        {
+            if (file == null || file.SizeBytes <= 0)
+                continue;
+            total = total > long.MaxValue - file.SizeBytes
+                ? long.MaxValue
+                : total + file.SizeBytes;
+        }
+        return total;
+    }
+
+    private static long GetUsedStagingBytesUnsafe(
+        string canonicalRoot,
+        PendingImportsIndex index,
+        IReadOnlySet<string>? excludeBatchIds = null)
+    {
+        long indexBytes = 0;
+        foreach (ImportBatchPayload batch in index.Batches)
+        {
+            if (excludeBatchIds != null && excludeBatchIds.Contains(batch.BatchId))
+                continue;
+            long batchBytes = SumBatchBytes(batch);
+            indexBytes = indexBytes > long.MaxValue - batchBytes
+                ? long.MaxValue
+                : indexBytes + batchBytes;
+        }
+
+        long diskBytes = 0;
+        if (Directory.Exists(canonicalRoot))
+        {
+            try
+            {
+                foreach (string subDir in Directory.EnumerateDirectories(canonicalRoot))
+                {
+                    string dirName = Path.GetFileName(subDir);
+                    if (excludeBatchIds != null && excludeBatchIds.Contains(dirName))
+                        continue;
+                    try
+                    {
+                        foreach (string filePath in Directory.EnumerateFiles(subDir, "*", SearchOption.AllDirectories))
+                        {
+                            try
+                            {
+                                long len = new FileInfo(filePath).Length;
+                                if (len > 0)
+                                {
+                                    diskBytes = diskBytes > long.MaxValue - len
+                                        ? long.MaxValue
+                                        : diskBytes + len;
+                                }
+                            }
+                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                            {
+                            }
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                    }
+                }
+
+                foreach (string topFile in Directory.EnumerateFiles(canonicalRoot))
+                {
+                    string name = Path.GetFileName(topFile);
+                    if (string.Equals(name, IndexFileName, StringComparison.OrdinalIgnoreCase)
+                        || name.StartsWith(IndexFileName + ".corrupt.", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        long len = new FileInfo(topFile).Length;
+                        if (len > 0)
+                        {
+                            diskBytes = diskBytes > long.MaxValue - len
+                                ? long.MaxValue
+                                : diskBytes + len;
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+
+        return Math.Max(indexBytes, diskBytes);
     }
 
     private static Godot.Collections.Dictionary BatchToGodotDictionary(ImportBatchPayload batch)

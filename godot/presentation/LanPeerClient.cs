@@ -25,6 +25,9 @@ public partial class LanPeerClient : RefCounted
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(25);
     private static readonly TimeSpan IdleReadTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan TotalPullTimeout = TimeSpan.FromSeconds(180);
+
+    internal TimeSpan? TotalPullTimeoutOverride { get; set; }
 
     private sealed class PullOutcome
     {
@@ -126,6 +129,13 @@ public partial class LanPeerClient : RefCounted
     private async Task ExecutePullAsync(long generation, string host, int port, string token, string stagingRootOverride, CancellationTokenSource cts)
     {
         CancellationToken ct = cts.Token;
+        using var totalCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        TimeSpan totalTimeout = TotalPullTimeoutOverride ?? TotalPullTimeout;
+        if (totalTimeout > TimeSpan.Zero)
+        {
+            totalCts.CancelAfter(totalTimeout);
+        }
+        CancellationToken pullCt = totalCts.Token;
         try
         {
             using var handler = new SocketsHttpHandler
@@ -144,11 +154,11 @@ public partial class LanPeerClient : RefCounted
             // Step 1: Verify pairing code & read peer metadata via /api/meta (hard cap 64 KiB).
             using var metaReq = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api/meta");
             metaReq.Headers.Add("X-Upload-Token", token);
-            using HttpResponseMessage metaResp = await http.SendAsync(metaReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-            using CancellationTokenRegistration metaReg = ct.Register(() => { try { metaResp.Dispose(); } catch { } });
+            using HttpResponseMessage metaResp = await http.SendAsync(metaReq, HttpCompletionOption.ResponseHeadersRead, pullCt).ConfigureAwait(false);
+            using CancellationTokenRegistration metaReg = pullCt.Register(() => { try { metaResp.Dispose(); } catch { } });
             if (!metaResp.IsSuccessStatusCode)
             {
-                SetCompletedResult(generation, BuildFailure(FormatHttpFailure(metaResp.StatusCode, await TryReadServerErrorAsync(metaResp, ct).ConfigureAwait(false))));
+                SetCompletedResult(generation, BuildFailure(FormatHttpFailure(metaResp.StatusCode, await TryReadServerErrorAsync(metaResp, pullCt).ConfigureAwait(false))));
                 return;
             }
 
@@ -162,8 +172,8 @@ public partial class LanPeerClient : RefCounted
             int saveCount = 0;
             try
             {
-                await using Stream metaStream = await metaResp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-                (bool metaReadOk, byte[] metaBytes) = await TryReadBoundedAsync(metaStream, MaxMetaResponseBytes, ct, IdleReadTimeout).ConfigureAwait(false);
+                await using Stream metaStream = await metaResp.Content.ReadAsStreamAsync(pullCt).ConfigureAwait(false);
+                (bool metaReadOk, byte[] metaBytes) = await TryReadBoundedAsync(metaStream, MaxMetaResponseBytes, pullCt, IdleReadTimeout).ConfigureAwait(false);
                 if (!metaReadOk)
                 {
                     SetCompletedResult(generation, BuildFailure("对方设备元数据响应超过 64 KiB 上限"));
@@ -184,11 +194,11 @@ public partial class LanPeerClient : RefCounted
             // Step 2: Pull native saves archive via /api/pull/saves.zip and stage into ImportStagingQueue.
             using var pullReq = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api/pull/saves.zip");
             pullReq.Headers.Add("X-Upload-Token", token);
-            using HttpResponseMessage pullResp = await http.SendAsync(pullReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-            using CancellationTokenRegistration pullReg = ct.Register(() => { try { pullResp.Dispose(); } catch { } });
+            using HttpResponseMessage pullResp = await http.SendAsync(pullReq, HttpCompletionOption.ResponseHeadersRead, pullCt).ConfigureAwait(false);
+            using CancellationTokenRegistration pullReg = pullCt.Register(() => { try { pullResp.Dispose(); } catch { } });
             if (!pullResp.IsSuccessStatusCode)
             {
-                SetCompletedResult(generation, BuildFailure(FormatHttpFailure(pullResp.StatusCode, await TryReadServerErrorAsync(pullResp, ct).ConfigureAwait(false))));
+                SetCompletedResult(generation, BuildFailure(FormatHttpFailure(pullResp.StatusCode, await TryReadServerErrorAsync(pullResp, pullCt).ConfigureAwait(false))));
                 return;
             }
 
@@ -204,7 +214,7 @@ public partial class LanPeerClient : RefCounted
             string batchId = Guid.NewGuid().ToString("N");
             string batchDir = Path.GetFullPath(Path.Combine(stagingRoot, batchId));
 
-            await using Stream zipStream = await pullResp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            await using Stream zipStream = await pullResp.Content.ReadAsStreamAsync(pullCt).ConfigureAwait(false);
             long expectedPullBytes = pullResp.Content.Headers.ContentLength ?? -1;
             (bool stageOk, ImportBatchFilePayload? stagedFile, string stageErr) = await ImportStagingQueue.StageStreamAsync(
                     zipStream,
@@ -213,7 +223,7 @@ public partial class LanPeerClient : RefCounted
                     "lwsmf_peer_saves.zip",
                     "application/zip",
                     expectedPullBytes,
-                    ct,
+                    pullCt,
                     IdleReadTimeout,
                     maxZipBytesOverride: MaxPullZipBytes).ConfigureAwait(false);
             if (!stageOk || stagedFile == null)
@@ -256,9 +266,13 @@ public partial class LanPeerClient : RefCounted
                 Error = "",
             });
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             SetCompletedResult(generation, BuildFailure("已取消连接对方设备"));
+        }
+        catch (OperationCanceledException)
+        {
+            SetCompletedResult(generation, BuildFailure("连接或传输超时，请重试"));
         }
         catch (HttpRequestException ex)
         {
@@ -268,6 +282,8 @@ public partial class LanPeerClient : RefCounted
         {
             if (ct.IsCancellationRequested)
                 SetCompletedResult(generation, BuildFailure("已取消连接对方设备"));
+            else if (totalCts.IsCancellationRequested)
+                SetCompletedResult(generation, BuildFailure("连接或传输超时，请重试"));
             else
                 SetCompletedResult(generation, BuildFailure($"拉取对方存档时连接中断: {PathRedactor.Redact(ex.Message)}"));
         }
