@@ -161,6 +161,7 @@ func run_suite() -> bool:
 	await _test_lan_client_bounds_and_mediapak_hardening(temp_root.path_join("lan_hardening"), failures)
 	await _test_b4_overlays_isolation_and_mutex(temp_root.path_join("b4_overlays"), failures)
 	await _test_recovery_marker_and_overlay_context(temp_root.path_join("recovery_overlay"), failures)
+	await _test_round4_save_archive_and_overlay_hardening(temp_root.path_join("round4_b3"), failures)
 
 	_remove_tree(temp_root)
 
@@ -2235,6 +2236,216 @@ func _test_recovery_marker_and_overlay_context(work_dir: String, failures: Array
 	sess_gp.free()
 	sess_title.free()
 	await get_tree().process_frame
+
+
+func _test_round4_save_archive_and_overlay_hardening(work_dir: String, failures: Array[String]) -> void:
+	DirAccess.make_dir_recursive_absolute(work_dir)
+	var save_dir := work_dir.path_join("saves")
+	DirAccess.make_dir_recursive_absolute(save_dir)
+	_write_bytes(save_dir.path_join("save_01.json"), "{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"vars\":[0]}".to_utf8_buffer())
+
+	# 1. Non-sentinel 32-bit EOCD + hidden PK\x06\x07 Locator at eocd_pos - 20 must be rejected,
+	#    and multiple PK\x06\x07 signatures in tail must also be rejected.
+	var name_bytes := "save_01.json".to_utf8_buffer()
+	var cd := PackedByteArray()
+	cd.append_array(PackedByteArray([0x50, 0x4B, 0x01, 0x02]))
+	cd.append_array(_u16le(20))
+	cd.append_array(_u16le(20))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u16le(8))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u32le(0))
+	cd.append_array(_u32le(32))
+	cd.append_array(_u32le(32))
+	cd.append_array(_u16le(name_bytes.size()))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u32le(0))
+	cd.append_array(_u32le(0))
+	cd.append_array(name_bytes)
+
+	var z64_off := cd.size()
+	var z64_eocd := PackedByteArray()
+	z64_eocd.append_array(PackedByteArray([0x50, 0x4B, 0x06, 0x06]))
+	for _i in range(52):
+		z64_eocd.append(0)
+	var z64_loc := PackedByteArray()
+	z64_loc.append_array(PackedByteArray([0x50, 0x4B, 0x06, 0x07]))
+	z64_loc.append_array(_u32le(0))
+	z64_loc.append_array(_u32le(z64_off))
+	z64_loc.append_array(_u32le(0))
+	z64_loc.append_array(_u32le(1))
+
+	var eocd_nonsentinel := PackedByteArray()
+	eocd_nonsentinel.append_array(PackedByteArray([0x50, 0x4B, 0x05, 0x06]))
+	eocd_nonsentinel.append_array(_u16le(0))
+	eocd_nonsentinel.append_array(_u16le(0))
+	eocd_nonsentinel.append_array(_u16le(1))
+	eocd_nonsentinel.append_array(_u16le(1))
+	eocd_nonsentinel.append_array(_u32le(cd.size()))
+	eocd_nonsentinel.append_array(_u32le(0))
+	eocd_nonsentinel.append_array(_u16le(0))
+
+	var hidden_loc_bytes := PackedByteArray()
+	hidden_loc_bytes.append_array(cd)
+	hidden_loc_bytes.append_array(z64_eocd)
+	hidden_loc_bytes.append_array(z64_loc)
+	hidden_loc_bytes.append_array(eocd_nonsentinel)
+	var hidden_loc_zip := work_dir.path_join("hidden_z64_loc.zip")
+	_write_bytes(hidden_loc_zip, hidden_loc_bytes)
+	var hidden_res: Dictionary = SaveTransferArchive.inspect_save_zip(hidden_loc_zip, save_dir, null)
+	if bool(hidden_res.get("ok", true)) or not str(hidden_res.get("error", "")).contains("ZIP64"):
+		failures.append("inspect_save_zip must reject non-sentinel 32-bit EOCD with hidden PK\\x06\\x07 locator (got %s)" % str(hidden_res))
+
+	# Multi-locator in tail (valid sentinel ZIP64 EOCD + Locator plus extra PK\x06\x07 in comment).
+	var z64_real_eocd := PackedByteArray()
+	z64_real_eocd.append_array(PackedByteArray([0x50, 0x4B, 0x06, 0x06]))
+	z64_real_eocd.append_array(_u32le(44))
+	z64_real_eocd.append_array(_u32le(0))
+	z64_real_eocd.append_array(_u16le(45))
+	z64_real_eocd.append_array(_u16le(45))
+	z64_real_eocd.append_array(_u32le(0))
+	z64_real_eocd.append_array(_u32le(0))
+	z64_real_eocd.append_array(_u32le(1))
+	z64_real_eocd.append_array(_u32le(0))
+	z64_real_eocd.append_array(_u32le(1))
+	z64_real_eocd.append_array(_u32le(0))
+	z64_real_eocd.append_array(_u32le(cd.size()))
+	z64_real_eocd.append_array(_u32le(0))
+	z64_real_eocd.append_array(_u32le(0))
+	z64_real_eocd.append_array(_u32le(0))
+	var multi_comment := PackedByteArray([0x50, 0x4B, 0x06, 0x07, 0x00, 0x00, 0x00, 0x00])
+	var eocd_sentinel := PackedByteArray()
+	eocd_sentinel.append_array(PackedByteArray([0x50, 0x4B, 0x05, 0x06]))
+	eocd_sentinel.append_array(_u16le(0))
+	eocd_sentinel.append_array(_u16le(0))
+	eocd_sentinel.append_array(_u16le(0xFFFF))
+	eocd_sentinel.append_array(_u16le(0xFFFF))
+	eocd_sentinel.append_array(_u32le(cd.size()))
+	eocd_sentinel.append_array(_u32le(0))
+	eocd_sentinel.append_array(_u16le(multi_comment.size()))
+	var multi_loc_bytes := PackedByteArray()
+	multi_loc_bytes.append_array(cd)
+	multi_loc_bytes.append_array(z64_real_eocd)
+	multi_loc_bytes.append_array(z64_loc)
+	multi_loc_bytes.append_array(eocd_sentinel)
+	multi_loc_bytes.append_array(multi_comment)
+	var multi_loc_zip := work_dir.path_join("multi_z64_loc.zip")
+	_write_bytes(multi_loc_zip, multi_loc_bytes)
+	var multi_loc_res: Dictionary = SaveTransferArchive.inspect_save_zip(multi_loc_zip, save_dir, null)
+	if bool(multi_loc_res.get("ok", true)) or not str(multi_loc_res.get("error", "")).contains("ZIP64"):
+		failures.append("inspect_save_zip must reject multiple PK\\x06\\x07 locators in tail (got %s)" % str(multi_loc_res))
+
+	# 2. cd_size > 4 MiB (SAVE_ARCHIVE_MAX_CD_BYTES) and trailing CD bytes (pos != cd_buf.size()) must be rejected.
+	if SaveTransferArchive.SAVE_ARCHIVE_MAX_CD_BYTES != 4 * 1024 * 1024:
+		failures.append("SAVE_ARCHIVE_MAX_CD_BYTES must be 4 MiB (got %d)" % SaveTransferArchive.SAVE_ARCHIVE_MAX_CD_BYTES)
+	var oversized_cd_size := SaveTransferArchive.SAVE_ARCHIVE_MAX_CD_BYTES + 64
+	var big_cd := PackedByteArray()
+	big_cd.resize(oversized_cd_size)
+	big_cd[0] = 0x50
+	big_cd[1] = 0x4B
+	big_cd[2] = 0x01
+	big_cd[3] = 0x02
+	var eocd_big_cd := PackedByteArray()
+	eocd_big_cd.append_array(PackedByteArray([0x50, 0x4B, 0x05, 0x06]))
+	eocd_big_cd.append_array(_u16le(0))
+	eocd_big_cd.append_array(_u16le(0))
+	eocd_big_cd.append_array(_u16le(1))
+	eocd_big_cd.append_array(_u16le(1))
+	eocd_big_cd.append_array(_u32le(oversized_cd_size))
+	eocd_big_cd.append_array(_u32le(0))
+	eocd_big_cd.append_array(_u16le(0))
+	var big_cd_bytes := PackedByteArray()
+	big_cd_bytes.append_array(big_cd)
+	big_cd_bytes.append_array(eocd_big_cd)
+	var big_cd_zip := work_dir.path_join("oversized_cd.zip")
+	_write_bytes(big_cd_zip, big_cd_bytes)
+	var big_cd_res: Dictionary = SaveTransferArchive.inspect_save_zip(big_cd_zip, save_dir, null)
+	if bool(big_cd_res.get("ok", true)):
+		failures.append("inspect_save_zip must reject cd_size > 4 MiB (got %s)" % str(big_cd_res))
+
+	var trailing_pad := PackedByteArray()
+	trailing_pad.resize(16)
+	var cd_with_pad := PackedByteArray()
+	cd_with_pad.append_array(cd)
+	cd_with_pad.append_array(trailing_pad)
+	var eocd_pad := PackedByteArray()
+	eocd_pad.append_array(PackedByteArray([0x50, 0x4B, 0x05, 0x06]))
+	eocd_pad.append_array(_u16le(0))
+	eocd_pad.append_array(_u16le(0))
+	eocd_pad.append_array(_u16le(1))
+	eocd_pad.append_array(_u16le(1))
+	eocd_pad.append_array(_u32le(cd_with_pad.size()))
+	eocd_pad.append_array(_u32le(0))
+	eocd_pad.append_array(_u16le(0))
+	var pad_zip_bytes := PackedByteArray()
+	pad_zip_bytes.append_array(cd_with_pad)
+	pad_zip_bytes.append_array(eocd_pad)
+	var pad_zip := work_dir.path_join("trailing_cd_pad.zip")
+	_write_bytes(pad_zip, pad_zip_bytes)
+	var pad_res: Dictionary = SaveTransferArchive.inspect_save_zip(pad_zip, save_dir, null)
+	if bool(pad_res.get("ok", true)) or not str(pad_res.get("error", "")).contains("尾随字节"):
+		failures.append("inspect_save_zip must reject trailing bytes after cd_total entries (got %s)" % str(pad_res))
+
+	# 3. cleanup_stale_transfer_caches cleans stale user://cache/transfer/ artifacts.
+	var transfer_cache_dir := ProjectSettings.globalize_path("user://cache/transfer")
+	DirAccess.make_dir_recursive_absolute(transfer_cache_dir)
+	var stale_ios := transfer_cache_dir.path_join("ios_export_r4test_1")
+	var stale_and := transfer_cache_dir.path_join("android_export_r4test_2")
+	var stale_tr_dir := transfer_cache_dir.path_join("transfer_r4test_3")
+	var stale_tr_file := transfer_cache_dir.path_join("transfer_r4test_4.zip")
+	var unrelated_file := transfer_cache_dir.path_join("keep_r4test_unrelated.txt")
+	DirAccess.make_dir_recursive_absolute(stale_ios)
+	DirAccess.make_dir_recursive_absolute(stale_and)
+	DirAccess.make_dir_recursive_absolute(stale_tr_dir)
+	_write_bytes(stale_ios.path_join("save.zip"), "x".to_utf8_buffer())
+	_write_bytes(stale_and.path_join("save.zip"), "y".to_utf8_buffer())
+	_write_bytes(stale_tr_dir.path_join("tmp.txt"), "z".to_utf8_buffer())
+	_write_bytes(stale_tr_file, "w".to_utf8_buffer())
+	_write_bytes(unrelated_file, "keep".to_utf8_buffer())
+	SaveTransferArchive.cleanup_stale_transfer_caches(save_dir)
+	if DirAccess.dir_exists_absolute(stale_ios) or DirAccess.dir_exists_absolute(stale_and) \
+			or DirAccess.dir_exists_absolute(stale_tr_dir) or FileAccess.file_exists(stale_tr_file):
+		failures.append("cleanup_stale_transfer_caches must clean stale ios_export_*, android_export_*, transfer_* under user://cache/transfer/")
+	if not FileAccess.file_exists(unrelated_file):
+		failures.append("cleanup_stale_transfer_caches must preserve unrelated files in user://cache/transfer/")
+	DirAccess.remove_absolute(unrelated_file)
+
+	# 4. Unified _display_safe_path folds user:// paths and redacts external paths.
+	var user_mods_abs := ProjectSettings.globalize_path("user://mods")
+	var safe_mods := _PlayOverlays._display_safe_path(user_mods_abs)
+	if safe_mods != "user://mods":
+		failures.append("_display_safe_path must fold user://mods (got %s)" % safe_mods)
+	if _PlayOverlays._display_safe_path("user://cache/backup") != "user://cache/backup":
+		failures.append("_display_safe_path must preserve user://cache/backup")
+	var win_ext := _PlayOverlays._display_safe_path("C:\\Users\\Alice\\Desktop\\save_01.zip")
+	if win_ext.contains("Alice"):
+		failures.append("_display_safe_path must redact Windows username (got %s)" % win_ext)
+	var ios_ext := _PlayOverlays._display_safe_path("/var/mobile/Containers/Data/Application/12345678-1234-1234-1234-1234567890AB/Documents/save.zip")
+	if ios_ext.contains("12345678-1234-1234-1234-1234567890AB"):
+		failures.append("_display_safe_path must redact iOS container UUID (got %s)" % ios_ext)
+
+	var ov := _PlayOverlays.new()
+	add_child(ov)
+	ov.open_save_transfer(ProjectSettings.globalize_path("user://saves_r4_display_test"), null)
+	if ov._transfer_list == null or not ov._transfer_list.text.contains("user://saves_r4_display_test"):
+		failures.append("_refresh_transfer_listing must display folded user:// path (got %s)" % (ov._transfer_list.text if ov._transfer_list != null else "null"))
+	ov.close_save_transfer()
+	ov.open_mod_manager(user_mods_abs, null, false, false, save_dir, null, false)
+	if ov._mods_summary_label == null or not ov._mods_summary_label.text.contains("user://mods"):
+		failures.append("Mod Manager summary must display folded user://mods (got %s)" % (ov._mods_summary_label.text if ov._mods_summary_label != null else "null"))
+	ov.close_mod_manager()
+	ov.queue_free()
+	await get_tree().process_frame
+
+	# 5. export_saves_zip writes valid zip when all packer steps succeed.
+	var out_zip := work_dir.path_join("r4_export_ok.zip")
+	var exp_res: Dictionary = SaveTransferArchive.export_saves_zip(save_dir, out_zip)
+	if not bool(exp_res.get("ok", false)) or not FileAccess.file_exists(out_zip):
+		failures.append("export_saves_zip must succeed on valid save_dir (got %s)" % str(exp_res))
 
 
 func _remove_tree(dir_path: String) -> void:

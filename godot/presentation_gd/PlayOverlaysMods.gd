@@ -298,7 +298,7 @@ func _refresh_mod_list() -> void:
 		var profile_hash := str(bridge.get("ScriptProfileHash")) if bridge != null else ""
 		var profile_text := "原版默认" if profile_hash.is_empty() else ("独立 Profile (%s)" % profile_hash)
 		_mods_summary_label.text = "目录：%s  |  已发现 %d 个（已启用 %d 个）  |  存档槽：%s%s" % [
-			mods_dir, items.size(), enabled_count, profile_text, suffix
+			_display_safe_path(mods_dir), items.size(), enabled_count, profile_text, suffix
 		]
 
 	if items.is_empty():

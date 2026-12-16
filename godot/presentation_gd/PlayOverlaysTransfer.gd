@@ -1,7 +1,27 @@
 class_name PlayOverlaysTransfer
 extends "res://presentation_gd/PlayOverlaysBase.gd"
 
+const _CrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
+
 var _share_export_mutex := Mutex.new()
+
+
+static func _display_safe_path(path: String) -> String:
+	var clean := path.strip_edges()
+	if clean.is_empty():
+		return ""
+	if clean.begins_with("user://"):
+		return clean
+	var norm := clean.replace("\\", "/")
+	var user_root := ProjectSettings.globalize_path("user://").replace("\\", "/").rstrip("/")
+	if not user_root.is_empty():
+		var norm_cmp := norm.to_lower() if OS.get_name() == "Windows" else norm
+		var root_cmp := user_root.to_lower() if OS.get_name() == "Windows" else user_root
+		if norm_cmp == root_cmp or norm_cmp == root_cmp + "/":
+			return "user://"
+		if norm_cmp.begins_with(root_cmp + "/"):
+			return "user://" + norm.substr(user_root.length() + 1)
+	return _CrashFlightRecorder.redact_text(clean)
 
 func _input(event: InputEvent) -> void:
 	if is_modal_open():
@@ -1284,7 +1304,7 @@ func _refresh_transfer_listing() -> void:
 		return
 	var files := _SaveTransferArchive.save_transfer_files(_transfer_save_dir)
 	var file_line := "、".join(files) if not files.is_empty() else "（空）"
-	_transfer_list.text = "存档目录：%s\n现有文件 (%d)：%s" % [_transfer_save_dir, files.size(), file_line]
+	_transfer_list.text = "存档目录：%s\n现有文件 (%d)：%s" % [_display_safe_path(_transfer_save_dir), files.size(), file_line]
 
 
 func _get_existing_slots() -> Array[Dictionary]:

@@ -4,6 +4,7 @@ extends RefCounted
 ## ZIP pack/unpack, URI staging, and atomic file writes.
 
 const SAVE_ARCHIVE_MAX_BYTES := 256 * 1024 * 1024
+const SAVE_ARCHIVE_MAX_CD_BYTES := 4 * 1024 * 1024
 const SAVE_ARCHIVE_MAX_ENTRIES := 256
 const SAVE_ARCHIVE_MAX_ENTRY_BYTES := 32 * 1024 * 1024
 const MAX_VISIBLE_SAVE_SLOTS := 32
@@ -573,11 +574,23 @@ static func export_saves_zip(save_dir: String, dest_zip: String) -> Dictionary:
 			continue
 		var data := f.get_buffer(f.get_length())
 		f.close()
-		if packer.start_file(name) == OK:
-			packer.write_file(data)
+		if packer.start_file(name) != OK:
+			packer.close()
+			DirAccess.remove_absolute(tmp_zip)
+			return {"ok": false, "error": "写入压缩包失败（可能磁盘空间不足）", "count": 0, "path": ""}
+		if packer.write_file(data) != OK:
 			packer.close_file()
-			count += 1
-	packer.close()
+			packer.close()
+			DirAccess.remove_absolute(tmp_zip)
+			return {"ok": false, "error": "写入压缩包失败（可能磁盘空间不足）", "count": 0, "path": ""}
+		if packer.close_file() != OK:
+			packer.close()
+			DirAccess.remove_absolute(tmp_zip)
+			return {"ok": false, "error": "写入压缩包失败（可能磁盘空间不足）", "count": 0, "path": ""}
+		count += 1
+	if packer.close() != OK:
+		DirAccess.remove_absolute(tmp_zip)
+		return {"ok": false, "error": "写入压缩包失败（可能磁盘空间不足）", "count": 0, "path": ""}
 	if count == 0:
 		DirAccess.remove_absolute(tmp_zip)
 		return {"ok": false, "error": "未能读取任何存档内容", "count": 0, "path": ""}
@@ -659,7 +672,38 @@ static func _preflight_zip_central_directory(zip_path: String) -> Dictionary:
 	var cd_size := _u32le(tail, eocd_tail_off + 12)
 	var cd_offset := _u32le(tail, eocd_tail_off + 16)
 	var cd_limit := eocd_pos
-	if disk_num == 0xFFFF or cd_disk == 0xFFFF or cd_total == 0xFFFF or cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF:
+	var has_z64_sentinel := (
+		disk_num == 0xFFFF
+		or cd_disk == 0xFFFF
+		or cd_total == 0xFFFF
+		or cd_size == 0xFFFFFFFF
+		or cd_offset == 0xFFFFFFFF
+	)
+	var z64_loc_count := 0
+	for k in range(0, tail.size() - 3):
+		if tail[k] == 0x50 and tail[k + 1] == 0x4B and tail[k + 2] == 0x06 and tail[k + 3] == 0x07:
+			z64_loc_count += 1
+			if z64_loc_count > 1:
+				f.close()
+				return {"ok": false, "error": "检测到异常 ZIP64 定位器，已拒绝可疑 ZIP 压缩包"}
+	if eocd_pos >= 20:
+		var loc_buf := PackedByteArray()
+		if eocd_tail_off >= 20:
+			loc_buf = tail.slice(eocd_tail_off - 20, eocd_tail_off)
+		else:
+			f.seek(eocd_pos - 20)
+			loc_buf = f.get_buffer(20)
+		var has_z64_loc := (
+			loc_buf.size() == 20
+			and loc_buf[0] == 0x50
+			and loc_buf[1] == 0x4B
+			and loc_buf[2] == 0x06
+			and loc_buf[3] == 0x07
+		)
+		if has_z64_loc and not has_z64_sentinel:
+			f.close()
+			return {"ok": false, "error": "检测到异常 ZIP64 定位器，已拒绝可疑 ZIP 压缩包"}
+	if has_z64_sentinel:
 		# ZIP64 EOCD (56 B) precedes the 20 B Locator right before EOCD.
 		if eocd_pos < 76:
 			f.close()
@@ -693,7 +737,7 @@ static func _preflight_zip_central_directory(zip_path: String) -> Dictionary:
 	if cd_total < 0 or cd_total > SAVE_ARCHIVE_MAX_ENTRIES:
 		f.close()
 		return {"ok": false, "error": "压缩包内文件数量超过上限（256 项）"}
-	if cd_size <= 0 or cd_offset < 0 or cd_offset > cd_limit or cd_size > cd_limit - cd_offset or cd_size > SAVE_ARCHIVE_MAX_BYTES:
+	if cd_size <= 0 or cd_offset < 0 or cd_offset > cd_limit or cd_size > cd_limit - cd_offset or cd_size > SAVE_ARCHIVE_MAX_CD_BYTES:
 		f.close()
 		return {"ok": false, "error": "ZIP 中央目录边界无效"}
 	# Reject an appended secondary EOCD hiding inside the archive comment or trailing region after CD.
@@ -753,6 +797,8 @@ static func _preflight_zip_central_directory(zip_path: String) -> Dictionary:
 		if total_uncompressed > SAVE_ARCHIVE_MAX_BYTES:
 			return {"ok": false, "error": "解压总大小超过 256 MiB 上限"}
 		entry_sizes[entry_name] = uncomp_size
+	if pos != cd_buf.size():
+		return {"ok": false, "error": "ZIP 中央目录存在异常尾随字节"}
 	return {"ok": true, "total_uncompressed": total_uncompressed, "entry_sizes": entry_sizes}
 
 
@@ -1499,6 +1545,19 @@ static func cleanup_stale_transfer_caches(save_dir: String = "", max_backups: in
 			var fs := str(fname)
 			if fs.begins_with("inspect_") or fs.begins_with("single_"):
 				DirAccess.remove_absolute(cache_root.path_join(fs))
+		var transfer_dir := cache_root.path_join("transfer")
+		if DirAccess.dir_exists_absolute(transfer_dir):
+			for td in DirAccess.get_directories_at(transfer_dir):
+				var tds := str(td)
+				if tds.begins_with("ios_export_") or tds.begins_with("android_export_") or tds.begins_with("transfer_"):
+					var full_td := transfer_dir.path_join(tds)
+					if FileAccess.file_exists(full_td.path_join(RECOVERY_KEEP_MARKER)):
+						continue
+					remove_dir_recursive(full_td)
+			for tf in DirAccess.get_files_at(transfer_dir):
+				var tfs := str(tf)
+				if tfs.begins_with("ios_export_") or tfs.begins_with("android_export_") or tfs.begins_with("transfer_"):
+					DirAccess.remove_absolute(transfer_dir.path_join(tfs))
 	if not save_dir.strip_edges().is_empty():
 		var save_abs := ProjectSettings.globalize_path(save_dir) if save_dir.contains("://") else save_dir
 		if DirAccess.dir_exists_absolute(save_abs):

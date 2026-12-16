@@ -328,7 +328,7 @@ func _execute_single_export(slot: int, format_id: String, dest_path: String, pre
 
 	_set_transfer_view("main")
 	if _transfer_status != null:
-		_transfer_status.text = "已导出栏位 %02d（%s）：%s" % [slot, _format_display_name(format_id), dest_path] \
+		_transfer_status.text = "已导出栏位 %02d（%s）：%s" % [slot, _format_display_name(format_id), _display_safe_path(dest_path)] \
 			if ok else ("导出失败：" + err)
 	if ok:
 		show_toast("存档导出成功")
@@ -350,7 +350,7 @@ func _execute_all_export(format_id: String, dest_path: String, present_success: 
 		_transfer_status.text = "已导出全部存档（%s，共 %d 个文件）：%s" % [
 			_format_display_name(format_id),
 			int(res.get("count", 0)),
-			str(res.get("path", dest_path)),
+			_display_safe_path(str(res.get("path", dest_path))),
 		] if ok else ("导出失败：" + str(res.get("error", "未知错误")))
 	if ok:
 		show_toast("全部存档导出成功")
@@ -986,7 +986,7 @@ func _confirm_batch_import() -> void:
 			_transfer_status.text = "导入完成，共写入 %d 个存档项%s%s。" % [count, bak_note, skip_note]
 		show_toast("存档导入成功")
 	else:
-		var bak_hint := "（旧档备份保留于：%s）" % backup_path if not backup_path.is_empty() else ""
+		var bak_hint := "（旧档备份保留于：%s）" % _display_safe_path(backup_path) if not backup_path.is_empty() else ""
 		var rb_hint := ""
 		if not rolled_back or not rollback_error.is_empty():
 			if not rollback_dir.is_empty():
@@ -1066,8 +1066,4 @@ static func _display_recovery_dir(dir_path: String) -> String:
 	var clean := dir_path.strip_edges()
 	if clean.is_empty():
 		return "user://cache/rollback_*"
-	var norm := clean.replace("\\", "/")
-	var user_root := ProjectSettings.globalize_path("user://").replace("\\", "/").rstrip("/")
-	if not user_root.is_empty() and norm.begins_with(user_root + "/"):
-		return "user://" + norm.substr(user_root.length() + 1)
-	return CrashFlightRecorder.redact_text(clean)
+	return _display_safe_path(clean)
