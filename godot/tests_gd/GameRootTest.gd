@@ -4314,6 +4314,43 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 		failures.append("F5 performance-tier hotkey must be blocked during setup phase")
 	root.phase = saved_phase
 
+	# 30. Overlay transfer context initialized on boot, quicksave & status log redaction.
+	if root.overlays == null or root.overlays._transfer_save_dir.strip_edges().is_empty() or root.overlays._transfer_session != root.session:
+		failures.append("GameRoot._ready must initialize overlays transfer context before safe-boot notice")
+	root.status("probe host path C:\\Users\\AuditSecretUser\\AppData\\save.json")
+	var status_redacted: Array = root.status_lines()
+	if status_redacted.is_empty() or status_redacted[-1].contains("AuditSecretUser") or not status_redacted[-1].contains("<USER_DIR>"):
+		failures.append("GameRoot.status must redact host user paths")
+	var qs_path: String = str(root.session.QuickSavePath())
+	var had_qs := FileAccess.file_exists(qs_path)
+	var prev_qs := FileAccess.get_file_as_bytes(qs_path) if had_qs else PackedByteArray()
+	var prev_phase_30: String = root.phase
+	root.session.QueueTeleport(0, 1, 5, 5, 0)
+	for _qs_step in 6:
+		root.advance_frame()
+	if root.phase == "title":
+		failures.append("QueueTeleport to map 1 must leave title phase for quicksave logging check")
+	else:
+		root._trigger_quick_save()
+		var qs_lines: Array = root.status_lines()
+		if qs_lines.is_empty() or qs_lines[-1] != "saved quicksave.json (quick)":
+			failures.append("_trigger_quick_save must log basename only (got %s)" % str(qs_lines[-1] if not qs_lines.is_empty() else ""))
+		root._trigger_quick_load()
+		var ql_lines: Array = root.status_lines()
+		if ql_lines.is_empty() or ql_lines[-1] != "loaded quicksave.json (quick)":
+			failures.append("_trigger_quick_load must log basename only (got %s)" % str(ql_lines[-1] if not ql_lines.is_empty() else ""))
+		for log_line in root._recent_logs:
+			if str(log_line).contains(str(root.session.SaveDirectory)):
+				failures.append("GameRoot._recent_logs must not leak SaveDirectory")
+	if had_qs:
+		var rqs := FileAccess.open(qs_path, FileAccess.WRITE)
+		if rqs != null:
+			rqs.store_buffer(prev_qs)
+			rqs.close()
+	elif FileAccess.file_exists(qs_path):
+		DirAccess.remove_absolute(qs_path)
+	root.phase = prev_phase_30
+
 	_remove_test_tree(test_abs)
 	remove_child(root)
 	root.queue_free()

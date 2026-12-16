@@ -6,6 +6,7 @@ signal large_texture_loaded(logical_path: String, decoded_bytes: int, dims: Vect
 
 const AppPaths := preload("res://presentation_gd/AppPaths.gd")
 const MediaPakReader := preload("res://presentation/MediaPakReader.cs")
+const _CrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
 const MEDIA_PREFIX := "media://"
 const MOD_PREFIX := "mod://"
 const MOD_LARGE_TEX_THRESHOLD_BYTES := 10 * 1024 * 1024
@@ -917,7 +918,7 @@ func _open_media_pack() -> void:
 			if reader != null and reader.Open(candidate):
 				owns = true
 			else:
-				push_warning("AssetDB: cannot open media pack %s: %s" % [candidate, reader.LastError if reader != null else "null"])
+				push_warning(_CrashFlightRecorder.redact_text("AssetDB: cannot open media pack %s: %s" % [candidate, reader.LastError if reader != null else "null"]))
 				continue
 		if reader != null and reader.IsOpen:
 			media_pak = reader
@@ -925,7 +926,7 @@ func _open_media_pack() -> void:
 			_owns_media_pak = owns
 			_index_media_pak_entries(reader)
 			return
-		push_warning("AssetDB: cannot open media pack %s" % candidate)
+		push_warning(_CrashFlightRecorder.redact_text("AssetDB: cannot open media pack %s" % candidate))
 
 
 func _index_media_pak_entries(reader: Object) -> void:
@@ -965,21 +966,21 @@ func _open_hd_pack() -> void:
 			continue
 		var reader = MediaPakReader.new()
 		if not reader.Open(candidate):
-			push_warning("AssetDB: cannot open HD pack %s: %s" % [candidate, reader.LastError])
+			push_warning(_CrashFlightRecorder.redact_text("AssetDB: cannot open HD pack %s: %s" % [candidate, reader.LastError]))
 			continue
 		var manifest_bytes = reader.Read("hd_manifest.json")
 		if manifest_bytes == null:
-			push_warning("AssetDB: HD pack %s has no hd_manifest.json" % candidate)
+			push_warning(_CrashFlightRecorder.redact_text("AssetDB: HD pack %s has no hd_manifest.json" % candidate))
 			reader.Close()
 			continue
 		var parsed = JSON.parse_string(manifest_bytes.get_string_from_utf8())
 		if typeof(parsed) != TYPE_DICTIONARY:
-			push_warning("AssetDB: HD pack %s has an unreadable manifest" % candidate)
+			push_warning(_CrashFlightRecorder.redact_text("AssetDB: HD pack %s has an unreadable manifest" % candidate))
 			reader.Close()
 			continue
 		var entries_value = parsed.get("entries", {})
 		if typeof(entries_value) != TYPE_DICTIONARY:
-			push_warning("AssetDB: HD pack %s manifest has no entries table" % candidate)
+			push_warning(_CrashFlightRecorder.redact_text("AssetDB: HD pack %s manifest has no entries table" % candidate))
 			reader.Close()
 			continue
 		var entries: Dictionary = entries_value

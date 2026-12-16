@@ -10,6 +10,7 @@ const MAX_VISIBLE_SAVE_SLOTS := 32
 const URI_COPY_CHUNK_BYTES := 1024 * 1024
 const MAX_BACKUP_ARCHIVES := 5
 const MAX_UI_ENTRY_NAME_LEN := 64
+const RECOVERY_KEEP_MARKER := ".keep_recovery"
 
 
 static func _unique_temp_path(target_abs: String, tag: String = "part") -> String:
@@ -48,7 +49,7 @@ static func _swap_commit_part_file(part_abs: String, target_abs: String) -> bool
 		var restore_err := DirAccess.rename_absolute(swap_abs, target_abs)
 		DirAccess.remove_absolute(part_abs)
 		if restore_err != OK:
-			push_warning("[SaveTransferArchive] swap rollback failed for %s (backup kept at %s)" % [target_abs, swap_abs])
+			push_warning("[SaveTransferArchive] swap rollback failed for %s (backup kept at %s)" % [target_abs.replace("\\", "/").get_file(), swap_abs.replace("\\", "/").get_file()])
 		return false
 	if FileAccess.file_exists(swap_abs):
 		DirAccess.remove_absolute(swap_abs)
@@ -1406,10 +1407,18 @@ static func _snapshot_save_dir(save_dir: String) -> Dictionary:
 	return {"ok": ok, "dir": snap_dir, "files": existing, "error": "" if ok else "快照复制失败"}
 
 
+static func mark_recovery_snapshot_keep(snap_dir: String) -> bool:
+	var clean := snap_dir.strip_edges()
+	if clean.is_empty() or not DirAccess.dir_exists_absolute(clean):
+		return false
+	return write_bytes_atomic(clean.path_join(RECOVERY_KEEP_MARKER), "keep\n".to_utf8_buffer())
+
+
 static func _rollback_save_dir_detailed(save_dir: String, snap: Dictionary) -> Dictionary:
 	var snap_dir := str(snap.get("dir", ""))
 	var dir_err := _validate_save_dir(save_dir)
 	if not dir_err.is_empty():
+		mark_recovery_snapshot_keep(snap_dir)
 		return {"ok": false, "error": dir_err, "snapshot_dir": snap_dir}
 	if not bool(snap.get("ok", false)) or snap_dir.is_empty() or not DirAccess.dir_exists_absolute(snap_dir):
 		return {"ok": false, "error": "回滚快照不可用或已被删除", "snapshot_dir": snap_dir}
@@ -1434,6 +1443,7 @@ static func _rollback_save_dir_detailed(save_dir: String, snap: Dictionary) -> D
 	if failed_steps.is_empty():
 		remove_dir_recursive(snap_dir)
 		return {"ok": true, "error": "", "snapshot_dir": ""}
+	mark_recovery_snapshot_keep(snap_dir)
 	return {
 		"ok": false,
 		"error": "；".join(failed_steps),
@@ -1481,7 +1491,10 @@ static func cleanup_stale_transfer_caches(save_dir: String = "", max_backups: in
 			var ds := str(dname)
 			if ds.begins_with("rollback_") or ds.begins_with("single_stage_") \
 					or ds.begins_with("retail_export_") or ds.begins_with("format_export_"):
-				remove_dir_recursive(cache_root.path_join(ds))
+				var full_dir := cache_root.path_join(ds)
+				if ds.begins_with("rollback_") and FileAccess.file_exists(full_dir.path_join(RECOVERY_KEEP_MARKER)):
+					continue
+				remove_dir_recursive(full_dir)
 		for fname in DirAccess.get_files_at(cache_root):
 			var fs := str(fname)
 			if fs.begins_with("inspect_") or fs.begins_with("single_"):

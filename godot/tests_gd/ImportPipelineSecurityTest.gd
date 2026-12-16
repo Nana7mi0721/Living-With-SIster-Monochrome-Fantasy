@@ -18,6 +18,12 @@ class MockIncompleteAndroidImporter:
 	extends Object
 
 
+class MockPhaseSession:
+	extends Object
+	var Phase: String = "title"
+	var SaveDirectory: String = ""
+
+
 class MockSafeAreaHost:
 	extends Node
 	var apply_calls: int = 0
@@ -154,6 +160,7 @@ func run_suite() -> bool:
 	await _test_save_archive_hardening_and_mod_picker_routing(temp_root.path_join("archive_mod"), failures)
 	await _test_lan_client_bounds_and_mediapak_hardening(temp_root.path_join("lan_hardening"), failures)
 	await _test_b4_overlays_isolation_and_mutex(temp_root.path_join("b4_overlays"), failures)
+	await _test_recovery_marker_and_overlay_context(temp_root.path_join("recovery_overlay"), failures)
 
 	_remove_tree(temp_root)
 
@@ -2130,6 +2137,103 @@ func _test_b4_overlays_isolation_and_mutex(work_dir: String, failures: Array[Str
 	ov._android_export_in_flight = false
 
 	ov.queue_free()
+	await get_tree().process_frame
+
+
+func _find_button_by_text(node: Node, target_text: String) -> Button:
+	if node == null:
+		return null
+	if node is Button and (node as Button).text == target_text:
+		return node as Button
+	for child in node.get_children():
+		var found := _find_button_by_text(child, target_text)
+		if found != null:
+			return found
+	return null
+
+
+func _test_recovery_marker_and_overlay_context(work_dir: String, failures: Array[String]) -> void:
+	DirAccess.make_dir_recursive_absolute(work_dir)
+	var save_dir := work_dir.path_join("saves")
+	var mods_dir := work_dir.path_join("mods")
+	DirAccess.make_dir_recursive_absolute(save_dir)
+	DirAccess.make_dir_recursive_absolute(mods_dir)
+	_write_bytes(save_dir.path_join("save_01.json"), "{\"slot\":1}".to_utf8_buffer())
+
+	# 1. Failed rollback writes .keep_recovery and survives cleanup_stale_transfer_caches(),
+	#    while ordinary stale rollback_* directories without .keep_recovery are cleaned.
+	var snap: Dictionary = SaveTransferArchive._snapshot_save_dir(save_dir)
+	if not bool(snap.get("ok", false)):
+		failures.append("snapshot_save_dir failed on valid save_dir")
+	var keep_dir := str(snap.get("dir", ""))
+	var files_with_missing: PackedStringArray = snap.get("files", PackedStringArray())
+	files_with_missing.append("missing_from_snap.json")
+	snap["files"] = files_with_missing
+	var rb_res: Dictionary = SaveTransferArchive._rollback_save_dir_detailed(save_dir, snap)
+	if bool(rb_res.get("ok", true)):
+		failures.append("_rollback_save_dir_detailed must fail when snapshot file is missing")
+	if not FileAccess.file_exists(keep_dir.path_join(SaveTransferArchive.RECOVERY_KEEP_MARKER)):
+		failures.append("failed rollback must write .keep_recovery marker inside rollback dir")
+
+	var stale_rb_dir := ProjectSettings.globalize_path("user://cache/rollback_stale_test_%d" % Time.get_ticks_usec())
+	DirAccess.make_dir_recursive_absolute(stale_rb_dir)
+	_write_bytes(stale_rb_dir.path_join("save_01.json"), "{\"stale\":true}".to_utf8_buffer())
+
+	SaveTransferArchive.cleanup_stale_transfer_caches(save_dir)
+	if not DirAccess.dir_exists_absolute(keep_dir):
+		failures.append("cleanup_stale_transfer_caches must preserve rollback_* marked with .keep_recovery")
+	if DirAccess.dir_exists_absolute(stale_rb_dir):
+		failures.append("cleanup_stale_transfer_caches must remove ordinary stale rollback_* without .keep_recovery")
+	SaveTransferArchive.remove_dir_recursive(keep_dir)
+	SaveTransferArchive.remove_dir_recursive(stale_rb_dir)
+
+	# 2. Transfer hub -> Mod Manager during gameplay preserves _mods_in_gameplay == true.
+	var overlays = _PlayOverlays.new()
+	add_child(overlays)
+	var sess_gp := MockPhaseSession.new()
+	sess_gp.Phase = "bedroom"
+	sess_gp.SaveDirectory = save_dir
+	overlays.open_save_transfer(save_dir, sess_gp)
+	var mods_hub_btn := _find_button_by_text(overlays._transfer_main_view, "Mod 管理")
+	if mods_hub_btn == null:
+		failures.append("Save Transfer main footer must contain 'Mod 管理' button")
+	else:
+		mods_hub_btn.pressed.emit()
+		if not overlays.mod_manager_open() or not overlays._mods_in_gameplay:
+			failures.append("Transfer -> Mod Manager during gameplay must preserve _mods_in_gameplay == true")
+		overlays._on_mod_reload_pressed()
+		if not overlays._mods_confirm_open:
+			failures.append("reloading mods after Transfer -> Mod Manager in gameplay must open confirmation dialog")
+		overlays.close_mod_manager()
+
+	var sess_title := MockPhaseSession.new()
+	sess_title.Phase = "title"
+	sess_title.SaveDirectory = save_dir
+	overlays.open_save_transfer(save_dir, sess_title)
+	if mods_hub_btn != null:
+		mods_hub_btn.pressed.emit()
+		if not overlays.mod_manager_open() or overlays._mods_in_gameplay:
+			failures.append("Transfer -> Mod Manager on title screen must set _mods_in_gameplay == false")
+		overlays.close_mod_manager()
+	overlays.queue_free()
+	await get_tree().process_frame
+
+	# 3. Safe-boot modal -> Mod Manager retains non-empty _transfer_save_dir & _transfer_session.
+	var ov_sb = _PlayOverlays.new()
+	add_child(ov_sb)
+	ov_sb.set_transfer_context(save_dir, sess_gp)
+	ov_sb.show_safe_boot_notice(mods_dir, null, false)
+	var sb_open_btn := _find_button_by_text(ov_sb._safe_boot_root, "打开 Mod 管理")
+	if sb_open_btn == null:
+		failures.append("Safe-boot modal must contain '打开 Mod 管理' button")
+	else:
+		sb_open_btn.pressed.emit()
+		if not ov_sb.mod_manager_open() or ov_sb._transfer_save_dir != save_dir or ov_sb._transfer_session != sess_gp:
+			failures.append("Safe-boot -> Mod Manager must keep non-empty _transfer_save_dir and _transfer_session (got dir=%s)" % ov_sb._transfer_save_dir)
+		ov_sb.close_mod_manager()
+	ov_sb.queue_free()
+	sess_gp.free()
+	sess_title.free()
 	await get_tree().process_frame
 
 

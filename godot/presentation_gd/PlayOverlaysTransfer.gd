@@ -251,8 +251,17 @@ func _build_save_transfer() -> void:
 	mods_hub_btn.text = "Mod 管理"
 	_style_modal_button(mods_hub_btn, boxes, Vector2(148, 40), 16)
 	mods_hub_btn.pressed.connect(func() -> void:
+		var in_gp := _is_transfer_session_in_gameplay()
 		close_save_transfer()
-		Callable(self, "open_mod_manager").call()
+		Callable(self, "open_mod_manager").call(
+			_mods_dir,
+			_mods_bridge,
+			_mods_safe_boot_triggered,
+			_mods_safe_boot_manual,
+			_transfer_save_dir,
+			_transfer_session,
+			in_gp
+		)
 	)
 	main_footer.add_child(mods_hub_btn)
 
@@ -734,6 +743,16 @@ func _set_transfer_view(view_name: String) -> void:
 				_transfer_title.text = "导出存档 · 步骤 2：选择导出存档格式"
 			_:
 				_transfer_title.text = "跨端存档导入 / 导出"
+
+
+func _is_transfer_session_in_gameplay() -> bool:
+	if _transfer_session == null:
+		return false
+	var raw_phase: Variant = _transfer_session.get("Phase")
+	if raw_phase == null:
+		return false
+	var sess_phase := str(raw_phase).strip_edges().to_lower()
+	return sess_phase not in ["", "title", "boot", "bootstrap", "setup", "failed", "newgame"]
 
 
 func open_save_transfer(save_dir: String, session_ctrl: Object = null) -> void:

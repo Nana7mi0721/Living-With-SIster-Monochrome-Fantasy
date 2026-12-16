@@ -529,10 +529,13 @@ func _start_game(staged: bool = false) -> void:
 	_refresh_bg_resume_banner_on_title()
 	_clear_mod_safe_boot_marker()
 	_check_faulted_mod_fonts()
+	if overlays != null and session != null:
+		overlays.set_transfer_context(str(session.SaveDirectory), session)
 	if _safe_boot_triggered and not _safe_boot_notice_shown:
 		_safe_boot_notice_shown = true
 		if not _is_headless() and overlays != null:
-			overlays.show_safe_boot_notice(AppPaths.mods_dir(), mod_vfs, _safe_boot_manual)
+			var safe_save_dir: String = str(session.SaveDirectory) if session != null else ""
+			overlays.show_safe_boot_notice(AppPaths.mods_dir(), mod_vfs, _safe_boot_manual, safe_save_dir, session)
 		elif overlays != null:
 			var safe_toast := "已通过安全模式启动（跳过全部 Mod 并回退原版）" if _safe_boot_manual else "上次 Mod 加载异常，已临时禁用全部 Mod 回退原版"
 			_show_toast(safe_toast, 5000)
@@ -1827,7 +1830,8 @@ func _notification(what: int) -> void:
 				get_tree().paused = true
 		elif not _is_headless():
 			OS.low_processor_usage_mode = false
-			Engine.max_fps = 5
+			# Keep minimized desktop throttle at 10 fps so 60Hz catch-up (6 steps <= MAX_STEPS_PER_FRAME=8) stays aligned with audio.
+			Engine.max_fps = 10
 		return
 	if what == NOTIFICATION_OS_MEMORY_WARNING:
 		if audio != null:
@@ -1869,7 +1873,8 @@ func _notification(what: int) -> void:
 			_idle_throttle_sec = 0.0
 			_idle_throttle_active = false
 			OS.low_processor_usage_mode = false
-			Engine.max_fps = 5
+			# Keep minimized desktop throttle at 10 fps so 60Hz catch-up (6 steps <= MAX_STEPS_PER_FRAME=8) stays aligned with audio.
+			Engine.max_fps = 10
 		return
 	if what == NOTIFICATION_APPLICATION_FOCUS_IN or what == NOTIFICATION_WM_WINDOW_FOCUS_IN:
 		_restore_render_and_tree()
@@ -2679,14 +2684,15 @@ func _release_modal_guard_if_free() -> void:
 
 
 func status(line: String, quiet: bool = false) -> void:
-	_status_lines.append(line)
+	var clean_line := _CrashFlightRecorder.redact_text(line)
+	_status_lines.append(clean_line)
 	while _status_lines.size() > 3:
 		_status_lines.pop_front()
-	_recent_logs.append(line)
+	_recent_logs.append(clean_line)
 	while _recent_logs.size() > 30:
 		_recent_logs.pop_front()
 	if not quiet:
-		print("[GameRoot] ", line)
+		print("[GameRoot] ", clean_line)
 
 
 ## Export unified live diagnostics (font, assets, save audit, VM instances, input state, pictures, logs).
@@ -3954,7 +3960,7 @@ func _trigger_quick_save() -> void:
 		_show_toast("标题界面不可快速存档")
 		return
 	if session.SaveQuick():
-		status("saved %s (quick)" % session.QuickSavePath())
+		status("saved %s (quick)" % session.QuickSavePath().replace("\\", "/").get_file())
 		_show_toast("已保存")
 	else:
 		status("save refused (not in a saveable state)")
@@ -3974,7 +3980,7 @@ func _trigger_quick_load() -> void:
 		if overlays != null:
 			overlays.close_non_fault_modals()
 			overlays.clear_backlog()
-		status("loaded %s (quick)" % session.QuickSavePath())
+		status("loaded %s (quick)" % session.QuickSavePath().replace("\\", "/").get_file())
 		if bool(session.LoadedFromBackup):
 			_show_toast("主存档已损坏，已自动从上一代备份恢复")
 		else:

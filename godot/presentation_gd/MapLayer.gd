@@ -9,6 +9,7 @@ signal cell_clicked(cell: Vector2i)
 signal cell_hovered(cell: Vector2i)
 
 const TILE_SIZE := 16
+const _CrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
 const LAYER_COUNT := 3
 const EMPTY_TILE := 0xFFFFFFFF
 const SCREEN_SIZE := Vector2i(1024, 576)
@@ -78,7 +79,7 @@ func load_from_file(path: String, wanted_id: int) -> bool:
 	var next_bridge := TerrainBridge.new()
 	if not next_bridge.LoadMapFromTiles(wanted_id, path, path.get_base_dir().path_join("programs.json")):
 		next_bridge.free()
-		push_error("MapLayer: cannot load map id %d from %s" % [wanted_id, path])
+		push_error(_CrashFlightRecorder.redact_text("MapLayer: cannot load map id %d from %s" % [wanted_id, path]))
 		return false
 	var next_width: int = int(next_bridge.MapWidth)
 	var next_height: int = int(next_bridge.MapHeight)

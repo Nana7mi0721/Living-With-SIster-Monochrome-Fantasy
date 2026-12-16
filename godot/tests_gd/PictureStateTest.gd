@@ -7,6 +7,16 @@ var checks := 0
 var failures := 0
 
 
+class ExternalPathAssetDB:
+	extends AssetDB
+
+	func resolve(_logical: String, _media_kind: String = "any", _skip_mod: bool = false) -> String:
+		return "C:\\Users\\AuditSecretUser\\mods\\override\\Picture\\hero.png"
+
+	func hd_scale(_logical: String) -> float:
+		return 1.0
+
+
 func check(ok: bool, what: String) -> void:
 	checks += 1
 	if not ok:
@@ -849,6 +859,7 @@ func run_suite() -> bool:
 	_test_ce94_save_sd_swap_rebase(stage)
 	_test_save1_autosave_label_offset(stage)
 	_test_background_hidden_texture_trim_and_defer_batching(stage)
+	_test_picture_dump_redaction()
 
 	await get_tree().process_frame
 	await get_tree().process_frame
@@ -1299,6 +1310,32 @@ func _test_background_hidden_texture_trim_and_defer_batching(stage: PictureStage
 	check(is_equal_approx(node_2205.position.x, 444.0) and is_equal_approx(node_2205.position.y, 222.0),
 		"flushed node position matches final coalesced Move pose")
 	stage.clear_pictures()
+
+
+func _test_picture_dump_redaction() -> void:
+	var ext_assets := ExternalPathAssetDB.new()
+	ext_assets.root_dir = "C:/SafeAssetsRoot/data"
+	var ext_stage := PictureStage.new(ext_assets)
+	add_child(ext_stage)
+	ext_stage.draw_picture(1501, 0, "Picture/hero.png", "", [0, 1, 1, 1, 255, 100, 100, 100, 0], 0, 0)
+	var dump_abs := ProjectSettings.globalize_path("user://picture_dump.txt")
+	var had_dump := FileAccess.file_exists(dump_abs)
+	var prev_dump := FileAccess.get_file_as_string(dump_abs) if had_dump else ""
+	var dump_text := ext_stage.dump_pictures(true)
+	var file_text := FileAccess.get_file_as_string(dump_abs)
+	check(not dump_text.contains("AuditSecretUser") and dump_text.contains("<USER_DIR>"),
+		"PictureStage.dump_pictures must redact host user path outside root_dir")
+	check(not file_text.contains("AuditSecretUser") and file_text.contains("<USER_DIR>"),
+		"user://picture_dump.txt must redact host user path outside root_dir")
+	if had_dump:
+		var restore_f := FileAccess.open(dump_abs, FileAccess.WRITE)
+		if restore_f != null:
+			restore_f.store_string(prev_dump)
+			restore_f.close()
+	elif FileAccess.file_exists(dump_abs):
+		DirAccess.remove_absolute(dump_abs)
+	remove_child(ext_stage)
+	ext_stage.free()
 
 
 func _remove_dir_recursive(path: String) -> void:

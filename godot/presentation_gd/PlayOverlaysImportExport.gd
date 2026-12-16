@@ -989,9 +989,11 @@ func _confirm_batch_import() -> void:
 		var bak_hint := "（旧档备份保留于：%s）" % backup_path if not backup_path.is_empty() else ""
 		var rb_hint := ""
 		if not rolled_back or not rollback_error.is_empty():
+			if not rollback_dir.is_empty():
+				_SaveTransferArchive.mark_recovery_snapshot_keep(rollback_dir)
 			rb_hint = "；回滚未完全成功（%s），原始快照保留于：%s" % [
 				rollback_error if not rollback_error.is_empty() else "部分文件未能恢复",
-				rollback_dir if not rollback_dir.is_empty() else "user://cache/rollback_*",
+				_display_recovery_dir(rollback_dir),
 			]
 			if _transfer_session != null and _transfer_session.has_method("InvalidateSaveCache"):
 				_transfer_session.call("InvalidateSaveCache")
@@ -1046,9 +1048,11 @@ func _confirm_single_slot_import() -> void:
 		var rb_err := str(res.get("rollback_error", ""))
 		var rb_dir := str(res.get("rollback_dir", ""))
 		if not rb_ok or not rb_err.is_empty():
+			if not rb_dir.is_empty():
+				_SaveTransferArchive.mark_recovery_snapshot_keep(rb_dir)
 			rb_hint = "；回滚未完全成功（%s），原始快照保留于：%s" % [
 				rb_err if not rb_err.is_empty() else "部分文件未能恢复",
-				rb_dir if not rb_dir.is_empty() else "user://cache/rollback_*",
+				_display_recovery_dir(rb_dir),
 			]
 			if _transfer_session != null and _transfer_session.has_method("InvalidateSaveCache"):
 				_transfer_session.call("InvalidateSaveCache")
@@ -1056,3 +1060,14 @@ func _confirm_single_slot_import() -> void:
 			save_transfer_imported.emit(0)
 		if _transfer_status != null:
 			_transfer_status.text = "存档导入失败：%s%s" % [err, rb_hint]
+
+
+static func _display_recovery_dir(dir_path: String) -> String:
+	var clean := dir_path.strip_edges()
+	if clean.is_empty():
+		return "user://cache/rollback_*"
+	var norm := clean.replace("\\", "/")
+	var user_root := ProjectSettings.globalize_path("user://").replace("\\", "/").rstrip("/")
+	if not user_root.is_empty() and norm.begins_with(user_root + "/"):
+		return "user://" + norm.substr(user_root.length() + 1)
+	return CrashFlightRecorder.redact_text(clean)

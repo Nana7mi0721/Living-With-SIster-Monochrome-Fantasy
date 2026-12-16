@@ -232,7 +232,7 @@ func open_mod_manager(
 		in_gameplay: bool = false
 	) -> void:
 	_build_mod_manager()
-	_mods_dir = mods_dir if not mods_dir.is_empty() else _AppPathsMods.mods_dir()
+	_mods_dir = mods_dir if not mods_dir.is_empty() else _effective_mods_dir()
 	if bridge != null:
 		_mods_bridge = bridge
 	set_transfer_context(save_dir, session_ctrl)
@@ -871,8 +871,9 @@ func _build_safe_boot_notice() -> void:
 	open_btn.text = "打开 Mod 管理"
 	_style_modal_button(open_btn, boxes, Vector2(168, 44), 16)
 	open_btn.pressed.connect(func() -> void:
+		_ensure_transfer_context()
 		close_safe_boot_notice()
-		open_mod_manager(_effective_mods_dir(), _mods_bridge, true, _mods_safe_boot_manual)
+		open_mod_manager(_effective_mods_dir(), _mods_bridge, true, _mods_safe_boot_manual, _transfer_save_dir, _transfer_session, false)
 	)
 	buttons.add_child(open_btn)
 
@@ -887,12 +888,20 @@ func safe_boot_notice_open() -> bool:
 	return _safe_boot_open
 
 
-func show_safe_boot_notice(mods_dir: String = "", bridge: Object = null, manual_trigger: bool = false) -> void:
+func show_safe_boot_notice(
+		mods_dir: String = "",
+		bridge: Object = null,
+		manual_trigger: bool = false,
+		save_dir: String = "",
+		session_ctrl: Object = null
+	) -> void:
 	_build_safe_boot_notice()
 	if not mods_dir.is_empty():
 		_mods_dir = mods_dir
 	if bridge != null:
 		_mods_bridge = bridge
+	set_transfer_context(save_dir, session_ctrl)
+	_ensure_transfer_context()
 	_mods_safe_boot_triggered = true
 	_mods_safe_boot_manual = manual_trigger
 	if _safe_boot_body_label != null:
