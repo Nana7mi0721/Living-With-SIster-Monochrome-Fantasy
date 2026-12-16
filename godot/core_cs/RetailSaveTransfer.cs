@@ -346,7 +346,7 @@ internal sealed class RetailSaveTransfer
         }
     }
 
-    private static bool TryDecompressWithinBundleBudget(
+    internal static bool TryDecompressWithinBundleBudget(
         string payload,
         ref long totalDecompressedBytes,
         out string? decompressed,
@@ -771,7 +771,7 @@ internal sealed class RetailSaveTransfer
             error = "";
             return true;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             error = "system save write failed: " + ex.Message;
             return false;
@@ -811,12 +811,44 @@ internal sealed class RetailSaveTransfer
             error = "file is not a valid HBOX localStorage bundle";
             return false;
         }
-        Dictionary<int, long> globalPlaytimes = HboxRmmvSaveAdapter.ParseGlobalPlaytimeSeconds(globalPayload);
+        long totalDecompressedBytes = 0;
+        Dictionary<int, long> globalPlaytimes;
+        if (string.IsNullOrWhiteSpace(globalPayload))
+        {
+            globalPlaytimes = new Dictionary<int, long>();
+        }
+        else
+        {
+            string trimmedGlobal = globalPayload.Trim();
+            if (trimmedGlobal[0] == '[' || trimmedGlobal[0] == '{')
+            {
+                long rawGlobalBytes = (long)trimmedGlobal.Length * sizeof(char);
+                if (rawGlobalBytes > MaxBatchDecompressedBytes - totalDecompressedBytes)
+                {
+                    error = $"HBOX bundle RPG Global exceeds batch decompression budget ({MaxBatchDecompressedBytes} bytes)";
+                    return false;
+                }
+                totalDecompressedBytes += rawGlobalBytes;
+                globalPlaytimes = HboxRmmvSaveAdapter.ParseGlobalPlaytimeSecondsFromJson(trimmedGlobal);
+            }
+            else if (TryDecompressWithinBundleBudget(trimmedGlobal, ref totalDecompressedBytes, out string? decGlobal, out string globalBudgetErr))
+            {
+                globalPlaytimes = HboxRmmvSaveAdapter.ParseGlobalPlaytimeSecondsFromJson(decGlobal);
+            }
+            else if (!string.IsNullOrEmpty(globalBudgetErr))
+            {
+                error = $"HBOX bundle RPG Global {globalBudgetErr}";
+                return false;
+            }
+            else
+            {
+                globalPlaytimes = new Dictionary<int, long>();
+            }
+        }
 
         string systemPath = _saveStore.ResolveSaveTarget(new SaveTarget("Save/System.sav"));
         SaveState? pendingSystemState = null;
         Dictionary<int, int>? commonVars = null;
-        long totalDecompressedBytes = 0;
         if (!string.IsNullOrEmpty(commonPayload))
         {
             if (!TryDecompressWithinBundleBudget(commonPayload, ref totalDecompressedBytes, out string? decCommon, out string budgetErr))
@@ -964,7 +996,7 @@ internal sealed class RetailSaveTransfer
             tx.Commit(_saveStore.InvalidateSaveCache);
             importedCount = preparedSlots.Count + (pendingSystemState != null ? 1 : 0);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             importedCount = 0;
             error = "HBOX bundle write failed: " + ex.Message;
@@ -1440,7 +1472,7 @@ internal sealed class RetailSaveTransfer
             error = "";
             return true;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             error = "save write failed: " + ex.Message;
             return false;

@@ -94,6 +94,9 @@ public sealed class ModRuntimeData
 /// </summary>
 public static class WolfDataLoader
 {
+    public const int MaxTotalSlotsPerFile = 2_000_000;
+    public const int MaxTotalRouteCommandsPerFile = 500_000;
+
     private static readonly byte[] CommonMagic = { 0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C };
     private static readonly byte[] CommonMagicType = { (byte)'F', (byte)'C', 0x00 };
     private static readonly byte[] CommonUnknown4 = { 0x01, 0x00, 0x00, 0x00, 0x00 };
@@ -279,9 +282,11 @@ public static class WolfDataLoader
             throw new InvalidDataException($"CommonEvent.dat count {count} exceeds remaining bytes.");
 
         var events = new Dictionary<int, Program>((int)count);
+        int totalSlots = 0;
+        int totalRouteCommands = 0;
         for (uint i = 0; i < count; i++)
         {
-            Program prog = ReadCommonEvent(ref r);
+            Program prog = ReadCommonEvent(ref r, ref totalSlots, ref totalRouteCommands);
             events[prog.Id] = prog;
         }
 
@@ -511,10 +516,12 @@ public static class WolfDataLoader
             TilesetId = tilesetId,
         };
         var rawPrograms = new List<Program>();
+        int totalSlots = 0;
+        int totalRouteCommands = 0;
 
         while (!r.AtEnd && r.PeekByte() == 0x6F)
         {
-            MapEventDef evDef = ReadMapEvent(ref r, fileName, rawPrograms);
+            MapEventDef evDef = ReadMapEvent(ref r, fileName, rawPrograms, ref totalSlots, ref totalRouteCommands);
             mapDef.Events.Add(evDef);
         }
 
@@ -660,7 +667,7 @@ public static class WolfDataLoader
         return 1000 + sortedIndex;
     }
 
-    private static Program ReadCommonEvent(ref BinaryCursor r)
+    private static Program ReadCommonEvent(ref BinaryCursor r, ref int totalSlots, ref int totalRouteCommands)
     {
         r.ExpectU8(0x8E, "CommonEvent start marker");
         int eid = checked((int)r.ReadU32());
@@ -674,9 +681,12 @@ public static class WolfDataLoader
         uint lineCount = r.ReadU32();
         if (lineCount > (uint)(r.Remaining / 3))
             throw new InvalidDataException($"CommonEvent {eid} line count {lineCount} exceeds remaining bytes.");
+        if (lineCount > (uint)(MaxTotalSlotsPerFile - totalSlots))
+            throw new InvalidDataException($"CommonEvent.dat total slots exceed MaxTotalSlotsPerFile ({MaxTotalSlotsPerFile}).");
+        totalSlots += (int)lineCount;
         var slots = new List<Slot>((int)lineCount);
         for (int pc = 0; pc < (int)lineCount; pc++)
-            slots.Add(ReadSlot(ref r, pc));
+            slots.Add(ReadSlot(ref r, pc, ref totalRouteCommands));
 
         r.ExpectBytes(CommonUnknown4, "CommonEvent unknown4");
         r.SkipTStr(); // memo
@@ -712,7 +722,12 @@ public static class WolfDataLoader
         return prog;
     }
 
-    private static MapEventDef ReadMapEvent(ref BinaryCursor r, string fileName, List<Program> rawPrograms)
+    private static MapEventDef ReadMapEvent(
+        ref BinaryCursor r,
+        string fileName,
+        List<Program> rawPrograms,
+        ref int totalSlots,
+        ref int totalRouteCommands)
     {
         r.ExpectU8(0x6F, $"{fileName} event magic");
         uint magic2 = r.ReadU32();
@@ -741,7 +756,7 @@ public static class WolfDataLoader
 
         for (int pageIndex = 0; pageIndex < pageCount; pageIndex++)
         {
-            MapEventPage page = ReadMapPage(ref r, fileName, eventId, name, pageIndex, rawPrograms);
+            MapEventPage page = ReadMapPage(ref r, fileName, eventId, name, pageIndex, rawPrograms, ref totalSlots, ref totalRouteCommands);
             if (pageIndex == 0)
                 def.Graphic = page.Graphic;
             def.Pages.Add(page);
@@ -757,7 +772,9 @@ public static class WolfDataLoader
         int eventId,
         string eventName,
         int pageIndex,
-        List<Program> rawPrograms)
+        List<Program> rawPrograms,
+        ref int totalSlots,
+        ref int totalRouteCommands)
     {
         r.ExpectU8(0x79, $"{fileName} event {eventId} page {pageIndex} magic");
         _ = r.ReadU32(); // graphic_chip_id
@@ -775,17 +792,20 @@ public static class WolfDataLoader
         int[] values = new int[4];
         for (int i = 0; i < 4; i++) values[i] = r.ReadI32();
 
-        _ = ReadMoveRoute(ref r);
+        _ = ReadMoveRoute(ref r, ref totalRouteCommands);
 
         uint commandCount = r.ReadU32();
         if (commandCount > (uint)(r.Remaining / 3))
             throw new InvalidDataException($"{fileName}: event {eventId} page {pageIndex} command count {commandCount} exceeds remaining bytes.");
+        if (commandCount > (uint)(MaxTotalSlotsPerFile - totalSlots))
+            throw new InvalidDataException($"{fileName}: total slots exceed MaxTotalSlotsPerFile ({MaxTotalSlotsPerFile}).");
+        totalSlots += (int)commandCount;
 
         var slots = new List<Slot>((int)commandCount);
         int realInstructions = 0;
         for (int pc = 0; pc < (int)commandCount; pc++)
         {
-            Slot slot = ReadSlot(ref r, pc);
+            Slot slot = ReadSlot(ref r, pc, ref totalRouteCommands);
             if (slot.Opcode != 0)
                 realInstructions++;
             slots.Add(slot);
@@ -837,7 +857,7 @@ public static class WolfDataLoader
         };
     }
 
-    private static Slot ReadSlot(ref BinaryCursor r, int pc)
+    private static Slot ReadSlot(ref BinaryCursor r, int pc, ref int totalRouteCommands)
     {
         byte paramCount = r.ReadU8();
         if (paramCount == 0)
@@ -864,7 +884,7 @@ public static class WolfDataLoader
         MoveRouteData? route = tail switch
         {
             0 => null,
-            1 => ReadMoveRoute(ref r),
+            1 => ReadMoveRoute(ref r, ref totalRouteCommands),
             _ => throw new InvalidDataException($"Unknown command tail kind {tail} at pc {pc}."),
         };
 
@@ -878,7 +898,7 @@ public static class WolfDataLoader
         };
     }
 
-    private static MoveRouteData ReadMoveRoute(ref BinaryCursor r)
+    private static MoveRouteData ReadMoveRoute(ref BinaryCursor r, ref int totalRouteCommands)
     {
         byte animFreq = r.ReadU8();
         byte moveSpeed = r.ReadU8();
@@ -887,8 +907,11 @@ public static class WolfDataLoader
         byte behaviorOpts = r.ReadU8();
         byte routeOpts = r.ReadU8();
         uint count = r.ReadU32();
-        if (count > 100_000)
-            throw new InvalidDataException($"MoveRoute command count unreasonable: {count}.");
+        if (count > 100_000 || count > (uint)(r.Remaining / 3))
+            throw new InvalidDataException($"MoveRoute command count unreasonable: {count} (remaining {r.Remaining}).");
+        if (count > (uint)(MaxTotalRouteCommandsPerFile - totalRouteCommands))
+            throw new InvalidDataException($"MoveRoute total command count exceeds MaxTotalRouteCommandsPerFile ({MaxTotalRouteCommandsPerFile}).");
+        totalRouteCommands += (int)count;
 
         var commands = new List<RouteCommand>((int)count);
         for (uint i = 0; i < count; i++)

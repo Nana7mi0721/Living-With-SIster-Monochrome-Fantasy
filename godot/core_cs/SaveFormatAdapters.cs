@@ -1779,15 +1779,20 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
             return false;
         }
 
-        // Verify at least one entry actually decompresses into valid MV JSON.
+        // Verify at least one entry actually decompresses into valid MV JSON within the shared 32 MiB bundle budget.
         var validSlots = new List<int>(slotPayloads.Count);
+        long totalDecompressedBytes = 0;
         foreach (KeyValuePair<int, string> pair in slotPayloads)
         {
-            string? dec = LzStringCodec.DecompressFromBase64(pair.Value);
-            if (string.IsNullOrEmpty(dec)) continue;
+            if (!RetailSaveTransfer.TryDecompressWithinBundleBudget(pair.Value, ref totalDecompressedBytes, out string? dec, out string budgetErr))
+            {
+                if (!string.IsNullOrEmpty(budgetErr))
+                    return false;
+                continue;
+            }
             try
             {
-                using JsonDocument doc = JsonDocument.Parse(dec);
+                using JsonDocument doc = JsonDocument.Parse(dec!);
                 if (doc.RootElement.ValueKind == JsonValueKind.Object
                     && TryGetHboxDataArray(doc.RootElement, "variables", out _))
                 {
@@ -1803,9 +1808,15 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
         bool hasValidCommon = false;
         if (!string.IsNullOrEmpty(commonPayload))
         {
-            string? decCommon = LzStringCodec.DecompressFromBase64(commonPayload);
-            hasValidCommon = !string.IsNullOrEmpty(decCommon)
-                && HboxVariableMap.TryParseCommonVariables(decCommon, out _, out _);
+            if (!RetailSaveTransfer.TryDecompressWithinBundleBudget(commonPayload, ref totalDecompressedBytes, out string? decCommon, out string commonBudgetErr))
+            {
+                if (!string.IsNullOrEmpty(commonBudgetErr))
+                    return false;
+            }
+            else
+            {
+                hasValidCommon = HboxVariableMap.TryParseCommonVariables(decCommon!, out _, out _);
+            }
         }
 
         if (validSlots.Count == 0 && !hasValidCommon) return false;

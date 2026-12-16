@@ -9,6 +9,7 @@ namespace Lwsmf.Core;
 
 public sealed class LegacySaveImporter
 {
+    public const int MaxTotalDbCells = 500_000;
     private const int CryptStart = 0x14;
     private const byte StartByte = 0x19;
     private const byte EndByte = 0x19;
@@ -615,6 +616,7 @@ public sealed class LegacySaveImporter
         var dbRowCounts = new Dictionary<int, int>();
         var dbCells = new List<DatabaseCell>();
         var dbTextCells = new List<DatabaseTextCell>();
+        ulong totalDbCells = 0;
         for (uint t = 0; t < typeCount; t++)
         {
             int unk = r.ReadI32();
@@ -646,6 +648,10 @@ public sealed class LegacySaveImporter
             }
             if ((ulong)typeRowCount > (ulong)r.Remaining / ((ulong)cfg.Length * 4UL))
                 throw new InvalidDataException($"VariableDatabase type {t} row count {typeRowCount} exceeds remaining {r.Remaining} bytes");
+            ulong typeCells = checked((ulong)typeRowCount * (ulong)cfg.Length);
+            if (typeCells > (ulong)MaxTotalDbCells - totalDbCells)
+                throw new InvalidDataException($"VariableDatabase total cell count exceeds MaxTotalDbCells ({MaxTotalDbCells}).");
+            totalDbCells += typeCells;
             if (typeRowCount > 0)
             {
                 dbOverrides.Add((int)t);

@@ -2116,10 +2116,20 @@ public sealed class ModVfs : IDisposable
                 if (i + 22 + commentLen <= searchLen)
                 {
                     long candidateAbs = searchStart + i;
+                    ushort candThisDisk = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(i + 4, 2));
+                    ushort candCdStartDisk = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(i + 6, 2));
+                    ushort candDiskEntries = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(i + 8, 2));
+                    ushort candTotalEntries = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(i + 10, 2));
                     uint candCdSize32 = BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(i + 12, 4));
                     uint candCdOffset32 = BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(i + 16, 4));
+                    bool candIsZip64 = candThisDisk == 0xFFFF
+                        || candCdStartDisk == 0xFFFF
+                        || candDiskEntries == 0xFFFF
+                        || candTotalEntries == 0xFFFF
+                        || candCdSize32 == 0xFFFFFFFF
+                        || candCdOffset32 == 0xFFFFFFFF;
                     bool boundsValid;
-                    if (candCdSize32 == 0xFFFFFFFF || candCdOffset32 == 0xFFFFFFFF)
+                    if (candIsZip64)
                     {
                         boundsValid = TryReadZip64Eocd(fs, candidateAbs, out _, out ulong z64CdSize, out ulong z64CdOffset, out long z64Off)
                             && z64CdOffset <= (ulong)z64Off
@@ -2144,6 +2154,8 @@ public sealed class ModVfs : IDisposable
             error = "ZIP 归档格式无效（缺少有效的 EOCD 记录）";
             return false;
         }
+        ushort thisDisk = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(eocdOff + 4, 2));
+        ushort cdStartDisk = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(eocdOff + 6, 2));
         ushort diskEntries = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(eocdOff + 8, 2));
         ushort totalEntries = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(eocdOff + 10, 2));
         uint cdSize32 = BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(eocdOff + 12, 4));
@@ -2152,14 +2164,23 @@ public sealed class ModVfs : IDisposable
         ulong cdOffset = cdOffset32;
         long eocdAbs = searchStart + eocdOff;
         long cdEndLimit = eocdAbs;
-        if (diskEntries == 0xFFFF || totalEntries == 0xFFFF || cdSize32 == 0xFFFFFFFF || cdOffset32 == 0xFFFFFFFF)
+        bool isZip64 = thisDisk == 0xFFFF
+            || cdStartDisk == 0xFFFF
+            || diskEntries == 0xFFFF
+            || totalEntries == 0xFFFF
+            || cdSize32 == 0xFFFFFFFF
+            || cdOffset32 == 0xFFFFFFFF;
+        if (isZip64)
         {
-            if (TryReadZip64Eocd(fs, eocdAbs, out ulong z64Declared, out _, out ulong z64CdOffset, out long z64Off))
+            if (!TryReadZip64Eocd(fs, eocdAbs, out ulong z64Declared, out _, out ulong z64CdOffset, out long z64Off))
             {
-                declaredCount = z64Declared;
-                cdOffset = z64CdOffset;
-                cdEndLimit = z64Off;
+                fs.Position = 0;
+                error = "ZIP 归档格式无效（缺少有效的 ZIP64 EOCD 记录）";
+                return false;
             }
+            declaredCount = z64Declared;
+            cdOffset = z64CdOffset;
+            cdEndLimit = z64Off;
         }
         if (declaredCount > (ulong)maxEntries)
         {

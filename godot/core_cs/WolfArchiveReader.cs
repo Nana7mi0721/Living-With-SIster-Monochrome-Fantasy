@@ -34,6 +34,8 @@ public sealed class WolfArchiveReader : IDisposable
     public const uint FlagNoHeadPress = 0x0002;
     public const long MaxEntryBytes = 64L * 1024L * 1024L;
     public const int MaxEntries = 200_000;
+    public const int MaxNameBytes = 2048;
+    public const long MaxTotalNameBytes = 32L * 1024L * 1024L;
 
     public static readonly byte[] KeyV201 =
     {
@@ -616,6 +618,7 @@ public sealed class WolfArchiveReader : IDisposable
                     throw new InvalidDataException($"DXArchive v8 decompressed head size mismatch: got {headBytes.Length}, expected {headSize}.");
 
                 var entries = new List<WolfArchiveEntry>();
+                long totalNameBytes = 0;
                 WalkDirectoryV8(
                     headBytes,
                     fileTabOffset: checked((int)fileTabRel),
@@ -625,7 +628,8 @@ public sealed class WolfArchiveReader : IDisposable
                     ancestorsBottomUp: Array.Empty<byte[]>(),
                     visitedDirs: new HashSet<ulong>(),
                     depth: 0,
-                    entries: entries);
+                    entries: entries,
+                    totalNameBytes: ref totalNameBytes);
 
                 _keyString = candidateKeyStr;
                 _globalKey = candidateGlobalKey;
@@ -695,6 +699,7 @@ public sealed class WolfArchiveReader : IDisposable
                     KeyConvV6(working, key, 0);
 
                 var entries = new List<WolfArchiveEntry>();
+                long totalNameBytes = 0;
                 WalkDirectoryV6(
                     working,
                     fileTabOffset: checked((int)fileTabRel),
@@ -703,7 +708,8 @@ public sealed class WolfArchiveReader : IDisposable
                     dirPrefix: "",
                     visitedDirs: new HashSet<ulong>(),
                     depth: 0,
-                    entries: entries);
+                    entries: entries,
+                    totalNameBytes: ref totalNameBytes);
 
                 IsEncrypted = encrypted;
                 _keyString = key;
@@ -735,7 +741,8 @@ public sealed class WolfArchiveReader : IDisposable
         byte[][] ancestorsBottomUp,
         HashSet<ulong> visitedDirs,
         int depth,
-        List<WolfArchiveEntry> entries)
+        List<WolfArchiveEntry> entries,
+        ref long totalNameBytes)
     {
         if (depth > 64)
             throw new InvalidDataException("DXArchive directory nesting exceeds 64 levels.");
@@ -769,13 +776,18 @@ public sealed class WolfArchiveReader : IDisposable
 
             (string origName, byte[] upperBytes) = ReadAndVerifyName(head, checked((int)nameAddr), fileTabOffset);
             string fullRel = string.IsNullOrEmpty(dirPrefix) ? origName : $"{dirPrefix}/{origName}";
+            if (fullRel.Length > MaxNameBytes)
+                throw new InvalidDataException($"DXArchive entry relative path exceeds MaxNameBytes ({fullRel.Length} > {MaxNameBytes}).");
+            totalNameBytes += origName.Length * 2L + upperBytes.Length + fullRel.Length * 2L;
+            if (totalNameBytes > MaxTotalNameBytes)
+                throw new InvalidDataException($"DXArchive total filename bytes exceed MaxTotalNameBytes ({totalNameBytes} > {MaxTotalNameBytes}).");
 
             if ((attrs & 0x10UL) != 0)
             {
                 byte[][] childAncestors = new byte[ancestorsBottomUp.Length + 1][];
                 childAncestors[0] = upperBytes;
                 Array.Copy(ancestorsBottomUp, 0, childAncestors, 1, ancestorsBottomUp.Length);
-                WalkDirectoryV8(head, fileTabOffset, dirTabOffset, dataAddr, fullRel, childAncestors, visitedDirs, depth + 1, entries);
+                WalkDirectoryV8(head, fileTabOffset, dirTabOffset, dataAddr, fullRel, childAncestors, visitedDirs, depth + 1, entries, ref totalNameBytes);
             }
             else
             {
@@ -802,7 +814,8 @@ public sealed class WolfArchiveReader : IDisposable
         string dirPrefix,
         HashSet<ulong> visitedDirs,
         int depth,
-        List<WolfArchiveEntry> entries)
+        List<WolfArchiveEntry> entries,
+        ref long totalNameBytes)
     {
         if (depth > 64)
             throw new InvalidDataException("DXArchive directory nesting exceeds 64 levels.");
@@ -835,10 +848,15 @@ public sealed class WolfArchiveReader : IDisposable
 
             (string origName, byte[] upperBytes) = ReadAndVerifyName(head, checked((int)nameAddr), fileTabOffset);
             string fullRel = string.IsNullOrEmpty(dirPrefix) ? origName : $"{dirPrefix}/{origName}";
+            if (fullRel.Length > MaxNameBytes)
+                throw new InvalidDataException($"DXArchive entry relative path exceeds MaxNameBytes ({fullRel.Length} > {MaxNameBytes}).");
+            totalNameBytes += origName.Length * 2L + upperBytes.Length + fullRel.Length * 2L;
+            if (totalNameBytes > MaxTotalNameBytes)
+                throw new InvalidDataException($"DXArchive total filename bytes exceed MaxTotalNameBytes ({totalNameBytes} > {MaxTotalNameBytes}).");
 
             if ((attrs & 0x10U) != 0)
             {
-                WalkDirectoryV6(head, fileTabOffset, dirTabOffset, dataAddr, fullRel, visitedDirs, depth + 1, entries);
+                WalkDirectoryV6(head, fileTabOffset, dirTabOffset, dataAddr, fullRel, visitedDirs, depth + 1, entries, ref totalNameBytes);
             }
             else
             {
@@ -865,6 +883,8 @@ public sealed class WolfArchiveReader : IDisposable
         ushort pack = BinaryPrimitives.ReadUInt16LittleEndian(head.AsSpan(nameAddr, 2));
         ushort expectedParity = BinaryPrimitives.ReadUInt16LittleEndian(head.AsSpan(nameAddr + 2, 2));
         int blockBytes = pack * 4;
+        if (blockBytes > MaxNameBytes)
+            throw new InvalidDataException($"DXArchive name entry blockBytes exceeds MaxNameBytes ({blockBytes} > {MaxNameBytes}) at {nameAddr}.");
         int upperStart = nameAddr + 4;
         int origStart = upperStart + blockBytes;
         if (pack == 0 || origStart > nameTableEnd)
@@ -896,16 +916,36 @@ public sealed class WolfArchiveReader : IDisposable
         byte[] upperBytes = new byte[upperLen];
         Buffer.BlockCopy(head, upperStart, upperBytes, 0, upperLen);
 
+        int origEnd = Math.Min(nameTableEnd, origStart + MaxNameBytes);
         int origLen = 0;
+        bool foundNul = false;
         if (CharCodeFormat == 1200)
         {
-            while (origStart + origLen + 1 < nameTableEnd && (head[origStart + origLen] != 0 || head[origStart + origLen + 1] != 0))
+            while (origStart + origLen + 1 < origEnd)
+            {
+                if (head[origStart + origLen] == 0 && head[origStart + origLen + 1] == 0)
+                {
+                    foundNul = true;
+                    break;
+                }
                 origLen += 2;
+            }
+            if (!foundNul && (origEnd < nameTableEnd || origLen + 1 >= MaxNameBytes))
+                throw new InvalidDataException($"DXArchive original filename exceeds MaxNameBytes ({MaxNameBytes}) without NUL terminator at {nameAddr}.");
         }
         else
         {
-            while (origStart + origLen < nameTableEnd && head[origStart + origLen] != 0)
+            while (origStart + origLen < origEnd)
+            {
+                if (head[origStart + origLen] == 0)
+                {
+                    foundNul = true;
+                    break;
+                }
                 origLen++;
+            }
+            if (!foundNul && (origEnd < nameTableEnd || origLen >= MaxNameBytes))
+                throw new InvalidDataException($"DXArchive original filename exceeds MaxNameBytes ({MaxNameBytes}) without NUL terminator at {nameAddr}.");
         }
 
         string origName = DecodeNameBytes(head.AsSpan(origStart, origLen), CharCodeFormat);
