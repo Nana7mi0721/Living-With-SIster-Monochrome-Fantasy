@@ -998,6 +998,7 @@ func _ready() -> void:
 	_test_ios_background_picker_and_hbox_regression(script, failures)
 	_test_ios_plat_ux_p2_regression(script, failures)
 	_test_deep_review_gd_p0_p1_p2(script, failures)
+	_test_round4_runtime_and_input_regression(script, failures)
 
 	if failures.is_empty():
 		print("GAME_ROOT_TEST_OK")
@@ -4352,5 +4353,161 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	root.phase = prev_phase_30
 
 	_remove_test_tree(test_abs)
+	remove_child(root)
+	root.queue_free()
+
+
+func _test_round4_runtime_and_input_regression(script, failures: Array[String]) -> void:
+	# parse_hotkeys_text must reject core reserved keys and pure modifiers, preserving defaults.
+	var blocked_hk: Dictionary = script.parse_hotkeys_text(
+		"quick_save=Space\nstats=Shift\nbacklog=Enter\ndebug=Escape\nfullscreen=W\nquick_load=Ctrl\n"
+	)
+	if int(blocked_hk.get("quick_save", KEY_NONE)) != KEY_F6:
+		failures.append("quick_save=Space must be rejected and keep KEY_F6 (got %d)" % int(blocked_hk.get("quick_save", KEY_NONE)))
+	if int(blocked_hk.get("stats", KEY_NONE)) != KEY_F2:
+		failures.append("stats=Shift must be rejected and keep KEY_F2 (got %d)" % int(blocked_hk.get("stats", KEY_NONE)))
+	if int(blocked_hk.get("backlog", KEY_NONE)) != KEY_F9 or int(blocked_hk.get("debug", KEY_NONE)) != KEY_F3 \
+			or int(blocked_hk.get("fullscreen", KEY_NONE)) != KEY_F11 or int(blocked_hk.get("quick_load", KEY_NONE)) != KEY_F7:
+		failures.append("reserved/modifier hotkeys must fall back to defaults (got %s)" % str(blocked_hk))
+
+	var root = script.new()
+	add_child(root)
+	root._modal_release_guard = false
+	root._boot_splash = null
+	root.session.QueueTeleport(0, 1, 5, 5, 0)
+	for _r4_step in 6:
+		root.advance_frame()
+	if root.phase == "title":
+		failures.append("regression setup: QueueTeleport to map 1 must enter bedroom phase")
+
+	# CG-hidden state intercepts JoypadMotion & MouseMotion and guards _process / action callbacks.
+	root.message.open("CG 隐藏台词", false)
+	root.message.confirm()
+	root.choice.open(PackedStringArray(["选项一", "选项二"]), Vector2(512.0, 420.0), true)
+	if not root.set_ui_hidden_for_cg(true):
+		failures.append("CG-hidden setup: set_ui_hidden_for_cg(true) must succeed in bedroom")
+	var hover_before: int = root.router.hover_updates
+	var mouse_seen_before: bool = root.router.mouse_seen
+	var jm_cg := InputEventJoypadMotion.new()
+	jm_cg.device = 0
+	jm_cg.axis = JOY_AXIS_RIGHT_X
+	jm_cg.axis_value = 0.95
+	get_viewport().push_input(jm_cg)
+	var mm_cg := InputEventMouseMotion.new()
+	mm_cg.position = Vector2(640.0, 360.0)
+	mm_cg.relative = Vector2(120.0, 40.0)
+	get_viewport().push_input(mm_cg)
+	if not root.is_ui_hidden_for_cg() or root.router.virtual_cursor_visible \
+			or root.router.hover_updates != hover_before or root.router.mouse_seen != mouse_seen_before:
+		failures.append("CG-hidden _input must swallow JoypadMotion & MouseMotion without waking cursor or hover")
+	root.router._joy_right_axis = Vector2(1.0, 0.0)
+	root.router._joy_cursor_velocity = Vector2(500.0, 0.0)
+	var vpos_before: Vector2 = root.router.virtual_cursor_position
+	root._process(0.01)
+	if root.router.virtual_cursor_visible or root.router.virtual_cursor_position != vpos_before:
+		failures.append("CG-hidden _process must not step virtual cursor")
+	root._on_move(0, 1)
+	root._on_hover(Vector2(512.0, 420.0))
+	root._on_cancel()
+	root._on_action()
+	if not root.choice.is_open or root.choice.selected != 0 or not root.message.is_open():
+		failures.append("CG-hidden state must guard _on_action/_on_cancel/_on_move/_on_hover")
+	root.set_ui_hidden_for_cg(false)
+	root.choice.close()
+	root.message.close()
+	root.router.clear_joypad_state()
+
+	# Quick-load / bg-resume preserves restored backlog and LastLoadWarning 4500ms toast.
+	var qs_r4: String = str(root.session.QuickSavePath())
+	var bg_r4: String = str(root.session.BgResumePath())
+	var s4_r4: String = str(root.session.SlotSavePath(4))
+	var inject_degraded_save := func(save_path: String) -> void:
+		var raw_txt := FileAccess.get_file_as_string(save_path)
+		var inst_json := "{\"id\":9999,\"event_id\":999999,\"pc\":0,\"kind\":\"ce\"}"
+		var re_empty_inst := RegEx.new()
+		re_empty_inst.compile("\"instances\"\\s*:\\s*\\[\\s*\\]")
+		var patched := re_empty_inst.sub(raw_txt, "\"instances\": [" + inst_json + "]")
+		if patched == raw_txt:
+			var re_nonempty_inst := RegEx.new()
+			re_nonempty_inst.compile("\"instances\"\\s*:\\s*\\[")
+			patched = re_nonempty_inst.sub(raw_txt, "\"instances\": [" + inst_json + ", ")
+		var re_null_dlg := RegEx.new()
+		re_null_dlg.compile("\"dialogue\"\\s*:\\s*null")
+		var patched_dlg := re_null_dlg.sub(patched, "\"dialogue\": {\"message\": \"读档恢复的当前台词\", \"choices\": [], \"allow_cancel\": true}")
+		if patched_dlg == patched:
+			var re_msg := RegEx.new()
+			re_msg.compile("(\"dialogue\"\\s*:\\s*\\{[^\\}]*\"message\"\\s*:\\s*)(null|\"[^\"]*\")")
+			patched_dlg = re_msg.sub(patched, "$1\"读档恢复的当前台词\"")
+		var wf := FileAccess.open(save_path, FileAccess.WRITE)
+		if wf != null:
+			wf.store_string(patched_dlg)
+			wf.close()
+
+	if not root.session.SaveQuick():
+		failures.append("degraded quick-load setup: SaveQuick failed")
+	else:
+		inject_degraded_save.call(qs_r4)
+		var t_before_ql := Time.get_ticks_msec()
+		root._trigger_quick_load()
+		var expected_warn: String = str(root.session.LastLoadWarning)
+		if expected_warn.is_empty():
+			failures.append("degraded quick save must populate LastLoadWarning")
+		if root.backlog_size() < 1:
+			failures.append("_trigger_quick_load must not wipe restored backlog (got %d)" % root.backlog_size())
+		if root.overlays._toast_label.text != expected_warn or root.overlays._toast_until < t_before_ql + 3500:
+			failures.append("_trigger_quick_load must preserve 4500ms LastLoadWarning toast (got %s vs %s)" % [root.overlays._toast_label.text, expected_warn])
+
+	if not root.session.SaveBgResume():
+		failures.append("degraded bg-resume setup: SaveBgResume failed")
+	else:
+		inject_degraded_save.call(bg_r4)
+		var t_before_bg := Time.get_ticks_msec()
+		root._on_bg_resume_continue_requested()
+		var bg_warn: String = str(root.session.LastLoadWarning)
+		if root.backlog_size() < 1:
+			failures.append("_on_bg_resume_continue_requested must not wipe restored backlog (got %d)" % root.backlog_size())
+		if bg_warn.is_empty() or root.overlays._toast_label.text != bg_warn or root.overlays._toast_until < t_before_bg + 3500:
+			failures.append("_on_bg_resume_continue_requested must preserve 4500ms LastLoadWarning toast (got %s)" % root.overlays._toast_label.text)
+
+	if not root.session.SaveGameToSlot(4, false):
+		failures.append("degraded slot-load setup: SaveGameToSlot(4) failed")
+	else:
+		inject_degraded_save.call(s4_r4)
+		var t_before_slot := Time.get_ticks_msec()
+		root._on_save_slot_load_requested(4)
+		var slot_warn: String = str(root.session.LastLoadWarning)
+		if slot_warn.is_empty() or root.overlays._toast_label.text != slot_warn or root.overlays._toast_until < t_before_slot + 3500:
+			failures.append("_on_save_slot_load_requested must preserve 4500ms LastLoadWarning toast (got %s)" % root.overlays._toast_label.text)
+
+		# Also verify LoadedFromBackup + LastLoadWarning combines both notices at 4500ms.
+		var bak_bytes := FileAccess.get_file_as_bytes(s4_r4)
+		var bf_w := FileAccess.open(s4_r4 + ".bak", FileAccess.WRITE)
+		if bf_w != null:
+			bf_w.store_buffer(bak_bytes)
+			bf_w.close()
+		var mf_w := FileAccess.open(s4_r4, FileAccess.WRITE)
+		if mf_w != null:
+			mf_w.store_string("{ broken")
+			mf_w.close()
+		var t_before_combo := Time.get_ticks_msec()
+		root._on_save_slot_load_requested(4)
+		var combo_warn: String = str(root.session.LastLoadWarning)
+		var combo_text: String = root.overlays._toast_label.text
+		if not combo_text.contains("主存档已损坏，已自动从上一代备份恢复") or combo_warn.is_empty() \
+				or not combo_text.contains(combo_warn) or root.overlays._toast_until < t_before_combo + 3500:
+			failures.append("LoadedFromBackup + LastLoadWarning must combine both notices at 4500ms (got %s)" % combo_text)
+
+	for cleanup_p in [qs_r4, qs_r4 + ".bak", bg_r4, bg_r4 + ".bak", s4_r4, s4_r4 + ".bak"]:
+		if FileAccess.file_exists(cleanup_p):
+			DirAccess.remove_absolute(cleanup_p)
+
+	# report_fault redacts sensitive host paths across modal, flight recorder, and status log.
+	root.report_fault("IO error at C:\\Users\\SecretAuditUser\\AppData\\save_01.json")
+	var modal_reason: String = root.overlays._fault_reason.text if root.overlays._fault_reason != null else ""
+	var fault_status: String = root.status_lines()[-1] if not root.status_lines().is_empty() else ""
+	if modal_reason.contains("SecretAuditUser") or not modal_reason.contains("<USER_DIR>") \
+			or fault_status.contains("SecretAuditUser") or not fault_status.contains("<USER_DIR>"):
+		failures.append("report_fault must redact host paths in modal and status (modal=%s status=%s)" % [modal_reason, fault_status])
+
 	remove_child(root)
 	root.queue_free()

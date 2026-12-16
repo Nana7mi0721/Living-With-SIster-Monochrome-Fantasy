@@ -822,7 +822,7 @@ func _process(delta: float) -> void:
 		if deferring_render and stage != null:
 			stage.set_defer_render(false)
 	if not splash_blocking:
-		if router != null:
+		if router != null and not _ui_hidden_for_cg:
 			router.step_joypad_repeat(delta)
 			router.step_virtual_cursor(delta)
 		step_joypad_touch_grace(delta)
@@ -1130,7 +1130,7 @@ func start_event(event_id: int) -> bool:
 # ---- input ---------------------------------------------------------------
 
 func _on_action() -> void:
-	if _is_boot_splash_blocking() or faulted or _modal_release_guard or _modal_window_open():
+	if _is_boot_splash_blocking() or faulted or _ui_hidden_for_cg or _modal_release_guard or _modal_window_open():
 		return
 	var pointer := router.is_pointer_input()
 	if pointer and user_auto_read_enabled:
@@ -1190,7 +1190,7 @@ func _advance_held_message() -> void:
 
 
 func _on_cancel() -> void:
-	if _is_boot_splash_blocking() or faulted:
+	if _is_boot_splash_blocking() or faulted or _ui_hidden_for_cg:
 		return
 	if user_auto_read_enabled:
 		set_user_auto_read_enabled(false)
@@ -1243,7 +1243,7 @@ func _on_wheel(direction: int) -> void:
 
 
 func _on_move(dx: int, dy: int) -> void:
-	if _is_boot_splash_blocking() or faulted:
+	if _is_boot_splash_blocking() or faulted or _ui_hidden_for_cg:
 		return
 	if _modal_window_open():
 		if backlog_open() and dy != 0 and overlays != null:
@@ -1260,7 +1260,7 @@ func _on_move(dx: int, dy: int) -> void:
 
 ## Only real mouse motion reaches here, so a resting mouse never steals the keyboard cursor.
 func _on_hover(position: Vector2) -> void:
-	if _is_boot_splash_blocking() or faulted or _modal_window_open():
+	if _is_boot_splash_blocking() or faulted or _ui_hidden_for_cg or _modal_window_open():
 		return
 	if choice.is_open:
 		if _choice_hover_lock_pos.x >= 0.0:
@@ -2133,7 +2133,7 @@ func _input(event: InputEvent) -> void:
 		_joy_touch_restore_grace_sec = -1.0
 		_touch_mode_before_joypad = false
 	if _ui_hidden_for_cg:
-		if event is InputEventScreenDrag:
+		if event is InputEventScreenDrag or event is InputEventJoypadMotion or event is InputEventMouseMotion:
 			_mark_input_handled()
 			return
 		if event is InputEventScreenTouch:
@@ -2804,6 +2804,7 @@ func status_lines() -> Array[String]:
 func report_fault(reason: String) -> void:
 	if faulted:
 		return
+	var safe_reason := redact_diagnostic_text(reason)
 	set_ui_hidden_for_cg(false)
 	set_user_auto_read_enabled(false)
 	faulted = true
@@ -2815,10 +2816,10 @@ func report_fault(reason: String) -> void:
 	if message != null:
 		message.close()
 	if overlays != null:
-		overlays.show_fault_modal(reason, _has_any_recovery_save())
-	_record_flight("FAULTED", reason)
-	status("FAULT: %s" % reason)
-	push_error("GameRoot faulted: %s" % reason)
+		overlays.show_fault_modal(safe_reason, _has_any_recovery_save())
+	_record_flight("FAULTED", safe_reason)
+	status("FAULT: %s" % safe_reason)
+	push_error("GameRoot faulted: %s" % safe_reason)
 
 
 func _failure_reason() -> String:
@@ -3200,12 +3201,8 @@ func _on_bg_resume_continue_requested() -> void:
 		if overlays != null:
 			overlays.hide_bg_resume_banner()
 			overlays.close_non_fault_modals()
-			overlays.clear_backlog()
 		status("loaded bg_resume")
-		if bool(session.LoadedFromBackup):
-			_show_toast("主存档已损坏，已自动从上一代备份恢复")
-		else:
-			_show_toast("已恢复上次后台进度")
+		_show_load_result_toast("已恢复上次后台进度")
 	else:
 		status("bg_resume load failed")
 		_show_toast("无法恢复后台进度")
@@ -3979,12 +3976,8 @@ func _trigger_quick_load() -> void:
 	elif loaded:
 		if overlays != null:
 			overlays.close_non_fault_modals()
-			overlays.clear_backlog()
 		status("loaded %s (quick)" % session.QuickSavePath().replace("\\", "/").get_file())
-		if bool(session.LoadedFromBackup):
-			_show_toast("主存档已损坏，已自动从上一代备份恢复")
-		else:
-			_show_toast("已读档")
+		_show_load_result_toast("已读档")
 	else:
 		status("load failed")
 		_show_toast("读档失败")
@@ -4201,12 +4194,24 @@ func _on_save_slot_load_requested(slot: int) -> void:
 		_show_toast("读档失败")
 		report_fault(vm.FaultReason)
 	elif loaded:
-		if bool(session.LoadedFromBackup):
-			_show_toast("主存档已损坏，已自动从上一代备份恢复")
-		else:
-			_show_toast("已读取存档槽 %02d" % slot)
+		_show_load_result_toast("已读取存档槽 %02d" % slot)
 	else:
 		_show_toast("读档失败")
+
+
+func _show_load_result_toast(default_msg: String) -> void:
+	var raw_warn: Variant = session.get("LastLoadWarning") if session != null else null
+	var warn := "" if raw_warn == null else str(raw_warn)
+	var from_backup := session != null and bool(session.LoadedFromBackup)
+	if not warn.is_empty():
+		# Preserve the 4500ms downgrade warning emitted by _on_load_completed() instead of overwriting it.
+		if from_backup:
+			_show_toast("主存档已损坏，已自动从上一代备份恢复；%s" % warn, 4500)
+		return
+	if from_backup:
+		_show_toast("主存档已损坏，已自动从上一代备份恢复")
+	else:
+		_show_toast(default_msg)
 
 
 func _on_quit_confirmed() -> void:

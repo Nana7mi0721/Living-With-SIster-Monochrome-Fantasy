@@ -1633,6 +1633,42 @@ func run_suite() -> bool:
 			_router.active_joypad_id, str(_router.virtual_cursor_visible)
 		])
 
+	# 52. Canceled ScreenTouch (Android ACTION_CANCEL / iOS touchesCancelled) triggers neither tap nor two-finger cancel.
+	_router.clear_touch_state()
+	_router.reset_double_tap_state()
+	var act_before_cancel := _action
+	var can_before_cancel := _cancel
+	_router.handle_event(_touch(0, Vector2(480.0, 300.0), true))
+	var canceled_single := _touch(0, Vector2(480.0, 300.0), false)
+	canceled_single.canceled = true
+	_router.handle_event(canceled_single)
+	if _action != act_before_cancel or _cancel != can_before_cancel or _router.has_active_touches():
+		failures.append("single-finger canceled touch must trigger neither action nor cancel and clear touches (act=%d can=%d active=%s)" % [
+			_action - act_before_cancel, _cancel - can_before_cancel, str(_router.has_active_touches())
+		])
+	_router.handle_event(_touch(0, Vector2(400.0, 300.0), true))
+	_router.handle_event(_touch(1, Vector2(560.0, 300.0), true))
+	var canceled_two := _touch(0, Vector2(400.0, 300.0), false)
+	canceled_two.canceled = true
+	_router.handle_event(canceled_two)
+	if _action != act_before_cancel or _cancel != can_before_cancel or _router.has_active_touches():
+		failures.append("two-finger canceled touch must trigger neither action nor cancel and clear touches (act=%d can=%d active=%s)" % [
+			_action - act_before_cancel, _cancel - can_before_cancel, str(_router.has_active_touches())
+		])
+
+	# 53. Switching from gamepad to keyboard key press immediately hides the virtual cursor.
+	_router.clear_joypad_state()
+	_router.handle_event(_joy_axis(JOY_AXIS_RIGHT_X, 0.9, 0))
+	_router.step_virtual_cursor(0.016)
+	if not _router.virtual_cursor_visible:
+		failures.append("setup: right stick motion must make virtual cursor visible before keyboard switch")
+	_router.handle_event(_key(KEY_DOWN))
+	if _router.virtual_cursor_visible or _router.virtual_cursor_alpha != 0.0:
+		failures.append("keyboard press must immediately hide virtual cursor (vis=%s alpha=%s)" % [
+			str(_router.virtual_cursor_visible), str(_router.virtual_cursor_alpha)
+		])
+	_router.clear_joypad_state()
+
 	bridge.free()
 	return _report(failures, "INPUT_ROUTER_TEST_OK")
 

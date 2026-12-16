@@ -28,6 +28,13 @@ const DEFAULT_HOTKEYS: Dictionary = {
 	"fullscreen": KEY_F11,
 	"return_to_title": KEY_F12,
 }
+const RESERVED_OR_MODIFIER_HOTKEYS: Array[int] = [
+	KEY_Z, KEY_ENTER, KEY_KP_ENTER, KEY_SPACE,
+	KEY_X, KEY_ESCAPE, KEY_BACKSPACE,
+	KEY_W, KEY_A, KEY_S, KEY_D,
+	KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT,
+	KEY_SHIFT, KEY_CTRL, KEY_ALT, KEY_META, KEY_CAPSLOCK,
+]
 
 var fullscreen := false
 var windowed_position := Vector2i.ZERO
@@ -145,7 +152,7 @@ static func parse_hotkeys_text(raw: String, base: Dictionary = DEFAULT_HOTKEYS, 
 			explicit_order.append(action)
 			continue
 		code = OS.find_keycode_from_string(key_str)
-		if code != KEY_NONE:
+		if code != KEY_NONE and code not in RESERVED_OR_MODIFIER_HOTKEYS:
 			var prev_idx := explicit_order.find(action)
 			if prev_idx >= 0:
 				explicit_order.remove_at(prev_idx)

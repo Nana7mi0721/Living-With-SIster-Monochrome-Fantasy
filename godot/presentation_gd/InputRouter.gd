@@ -971,6 +971,8 @@ func handle_event(event: InputEvent) -> bool:
 		_set_touch_mode(false)
 		reset_double_tap_state()
 		_joy_cursor_pointer_click = false
+		if virtual_cursor_visible:
+			hide_virtual_cursor()
 		key_event.emit(event.keycode, true)
 		if event.keycode in ACTION_KEYS:
 			_hold_action_keys[event.keycode] = true
@@ -1088,6 +1090,10 @@ func _handle_blocked_release_event(event: InputEvent) -> void:
 		var st := event as InputEventScreenTouch
 		if st.pressed:
 			return
+		if st.canceled:
+			reset_double_tap_state()
+			clear_touch_state()
+			return
 		var clamped := st.position.clamp(Vector2.ZERO, LOGICAL_RECT.size)
 		_touch_session.release_point(st.index, clamped, _now_msec())
 		if not _touch_session.has_active_points():
@@ -1130,6 +1136,10 @@ func _handle_screen_touch(st: InputEventScreenTouch) -> bool:
 		# while InputRouter tracks the touch sequence for swipe-left / two-finger swipe-up close.
 		return not sidebar_open_hint
 
+	if st.canceled:
+		clear_touch_state()
+		reset_double_tap_state()
+		return true
 	_touch_session.release_point(st.index, clamped, now_ms)
 	if not _touch_session.has_active_points():
 		if sidebar_open_hint:
