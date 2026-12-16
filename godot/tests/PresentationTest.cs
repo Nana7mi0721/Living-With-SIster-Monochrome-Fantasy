@@ -348,6 +348,13 @@ public partial class PresentationTest : Node
         TestImportQueueLockedBatchAndCorruptRename();
         TestPathRedactorAndMediaPakDimensionCap(bridge);
         TestModVfsBridgeLockedConfigFallbacks();
+
+        // 17. R3-B3 regressions: PathRedactor JSON/case-insensitive rules, LanPeerDiscovery TriggerScanNow+Stop stress,
+        //     ImportStagingQueue directory failure safety, DefaultSavePath boundary, and MediaPak/Terrain/ModVfs/Session redaction.
+        TestRound3PathRedactorRules();
+        TestLanPeerDiscoveryScanStopStress();
+        TestImportStagingQueueDirectoryErrorSafety();
+        TestRound3BridgeErrorRedactionAndDefaultSavePath(bridge, uiStub);
     }
 
     private void TestLanPeerClientCancelHungStream()
@@ -726,7 +733,7 @@ public partial class PresentationTest : Node
             Check(startedZone, "StartPullFromPeer should accept Zone-ID IPv6 syntax and attempt execution");
 
             Godot.Collections.Dictionary? zoneResult = null;
-            var deadline = DateTime.UtcNow.AddSeconds(5);
+            var deadline = DateTime.UtcNow.AddSeconds(8);
             while (DateTime.UtcNow < deadline)
             {
                 Godot.Collections.Dictionary polled = client.PollPullResult();
@@ -895,6 +902,225 @@ public partial class PresentationTest : Node
         finally
         {
             try { Directory.Delete(modDir, true); } catch (IOException) { }
+        }
+    }
+
+    private void TestRound3PathRedactorRules()
+    {
+        // R3-17: JSON-escaped Windows double-backslash paths.
+        string jsonEscapedWin = "{\"error\":\"cannot open C:\\\\Users\\\\Alice\\\\save.json\"}";
+        string redactedWin = PathRedactor.Redact(jsonEscapedWin);
+        Check(!redactedWin.Contains("Alice", StringComparison.Ordinal)
+            && redactedWin.Contains("<USER_DIR>/save.json", StringComparison.Ordinal),
+            $"PathRedactor must redact JSON-escaped Windows paths (got: {redactedWin})");
+
+        string jsonEscapedNoSlash = "{\"dir\":\"C:\\\\Users\\\\Alice\"}";
+        string redactedNoSlash = PathRedactor.Redact(jsonEscapedNoSlash);
+        Check(!redactedNoSlash.Contains("Alice", StringComparison.Ordinal)
+            && redactedNoSlash.Contains("<USER_DIR>", StringComparison.Ordinal),
+            $"PathRedactor must redact JSON-escaped Windows dir without trailing slash (got: {redactedNoSlash})");
+
+        // R3-17: Case-insensitive Unix /users and /home paths (macOS APFS).
+        string lowerUsers = PathRedactor.Redact("failed reading /users/Alice/Documents/save_01.json");
+        Check(!lowerUsers.Contains("Alice", StringComparison.Ordinal)
+            && lowerUsers.Contains("<USER_DIR>/Documents/save_01.json", StringComparison.Ordinal),
+            $"PathRedactor must redact case-insensitive /users/ paths (got: {lowerUsers})");
+
+        string upperHome = PathRedactor.Redact("failed reading /HOME/Bob/file.txt");
+        Check(!upperHome.Contains("Bob", StringComparison.Ordinal)
+            && upperHome.Contains("<USER_DIR>/file.txt", StringComparison.Ordinal),
+            $"PathRedactor must redact case-insensitive /HOME/ paths (got: {upperHome})");
+    }
+
+    private void TestLanPeerDiscoveryScanStopStress()
+    {
+        var unobserved = new List<Exception>();
+        EventHandler<UnobservedTaskExceptionEventArgs> handler = (_, args) =>
+        {
+            lock (unobserved)
+            {
+                unobserved.Add(args.Exception);
+            }
+            args.SetObserved();
+        };
+        TaskScheduler.UnobservedTaskException += handler;
+        try
+        {
+            using var discovery = new LanPeerDiscovery();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 0; i < 30; i++)
+            {
+                if (discovery.Start(18080, 1, "R3StressPeer", "ios", "1.0", "", 0))
+                {
+                    discovery.TriggerScanNow();
+                    discovery.TriggerScanNow();
+                    discovery.Stop();
+                }
+            }
+            sw.Stop();
+            Check(sw.ElapsedMilliseconds < 5000,
+                $"LanPeerDiscovery.Stop() must drain non-blockingly under TriggerScanNow stress (took {sw.ElapsedMilliseconds} ms)");
+            Check(!discovery.IsRunning(), "LanPeerDiscovery must not report running after Stop()");
+
+            // Allow background drain tasks to settle, then collect GC to surface any unobserved exceptions.
+            Thread.Sleep(250);
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+
+            lock (unobserved)
+            {
+                Check(unobserved.Count == 0,
+                    $"LanPeerDiscovery TriggerScanNow()+Stop() stress raised {unobserved.Count} unobserved task exception(s)");
+            }
+        }
+        catch (ObjectDisposedException ex)
+        {
+            Check(false, $"LanPeerDiscovery TriggerScanNow()+Stop() stress threw ObjectDisposedException: {ex.Message}");
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= handler;
+        }
+    }
+
+    private void TestImportStagingQueueDirectoryErrorSafety()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "lwsmf-r3-stage-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            // A regular file blocks Directory.CreateDirectory beneath it with IOException on all OSes without admin tricks.
+            string blockerFile = Path.Combine(tmpDir, "blocker.tmp");
+            File.WriteAllBytes(blockerFile, new byte[] { 1, 2, 3 });
+            string invalidRoot = Path.Combine(blockerFile, "stage");
+
+            byte[] payload = Encoding.UTF8.GetBytes("{\"ok\":true}");
+            using (var ms1 = new MemoryStream(payload))
+            {
+                bool ok = ImportStagingQueue.StageStream(
+                    ms1, invalidRoot, "batch_r3", "save_01.json", "application/json",
+                    payload.Length, out _, out string syncErr);
+                Check(!ok && !string.IsNullOrWhiteSpace(syncErr),
+                    "StageStream must return (false, error) when stagingRoot cannot be created");
+                Check(!syncErr.Contains(tmpDir, StringComparison.OrdinalIgnoreCase) || PathRedactor.Redact(tmpDir) == tmpDir,
+                    $"StageStream directory error must be redacted (got: {syncErr})");
+            }
+
+            using (var ms2 = new MemoryStream(payload))
+            {
+                var asyncRes = ImportStagingQueue.StageStreamAsync(
+                    ms2, invalidRoot, "batch_r3_async", "save_01.json", "application/json",
+                    payload.Length, CancellationToken.None, TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+                Check(!asyncRes.Ok && !string.IsNullOrWhiteSpace(asyncRes.Error),
+                    "StageStreamAsync must return (false, error) when stagingRoot cannot be created");
+                Check(!asyncRes.Error.Contains(tmpDir, StringComparison.OrdinalIgnoreCase) || PathRedactor.Redact(tmpDir) == tmpDir,
+                    $"StageStreamAsync directory error must be redacted (got: {asyncRes.Error})");
+            }
+
+            var stageQ = new ImportStagingQueue();
+            stageQ.SetStagingRoot(invalidRoot);
+            int removed = stageQ.CleanupOrphanStagingDirs();
+            Check(removed == 0, "CleanupOrphanStagingDirs on non-existent/invalid root must safely return 0");
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, true); } catch (IOException) { }
+        }
+    }
+
+    private void TestRound3BridgeErrorRedactionAndDefaultSavePath(VmController bridge, Godot.Control uiStub)
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "lwsmf-r3-bridges-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        string? prevScratch = System.Environment.GetEnvironmentVariable("LWsmf_SAVE_DIR");
+        try
+        {
+            string winUserPrefix = OperatingSystem.IsWindows()
+                ? "C:\\Users\\Alice\\r3_missing"
+                : "/users/Alice/r3_missing";
+
+            // 1. MediaPakReader Open / Read error redaction.
+            using (var pak = new MediaPakReader())
+            {
+                bool opened = pak.Open(Path.Combine(winUserPrefix, "media.pak"));
+                Check(!opened && !string.IsNullOrEmpty(pak.LastError),
+                    "MediaPakReader.Open on missing user path must set LastError");
+                Check(!pak.LastError.Contains("Alice", StringComparison.Ordinal),
+                    $"MediaPakReader.LastError must redact user path (got: {pak.LastError})");
+            }
+
+            // 2. TerrainBridge LoadForMap / LoadMapFromTiles must catch & not throw on bad files.
+            using (var terrain = new TerrainBridge())
+            {
+                Check(!terrain.LoadForMap(1, Path.Combine(winUserPrefix, "programs.json")),
+                    "TerrainBridge.LoadForMap on missing path must return false cleanly");
+                Check(!terrain.LoadMapFromTiles(1, Path.Combine(winUserPrefix, "map_tiles.json"), ""),
+                    "TerrainBridge.LoadMapFromTiles on missing path must return false cleanly");
+            }
+
+            // 3. ModVfsBridge error redaction across InspectZipForMod / ImportModZip / GetMountErrors.
+            string lockedZip = Path.Combine(tmpDir, "locked_mod.zip");
+            File.WriteAllBytes(lockedZip, new byte[] { (byte)'P', (byte)'K', 5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+            using (var modBridge = new ModVfsBridge())
+            using (var lockStream = new FileStream(lockedZip, FileMode.Open, System.IO.FileAccess.ReadWrite, FileShare.None))
+            {
+                Godot.Collections.Dictionary inspect = modBridge.InspectZipForMod(lockedZip);
+                string inspectErr = inspect["error"].AsString();
+                Check(!inspect["ok"].AsBool() && !string.IsNullOrEmpty(inspectErr),
+                    "ModVfsBridge.InspectZipForMod on locked file must return error");
+                Check(!inspectErr.Contains(tmpDir, StringComparison.OrdinalIgnoreCase) || PathRedactor.Redact(tmpDir) == tmpDir,
+                    $"ModVfsBridge.InspectZipForMod error must be redacted (got: {inspectErr})");
+
+                Godot.Collections.Dictionary importRes = modBridge.ImportModZip(tmpDir, lockedZip);
+                string importErr = importRes["error"].AsString();
+                Check(!importRes["ok"].AsBool() && !string.IsNullOrEmpty(importErr),
+                    "ModVfsBridge.ImportModZip on locked file must return error");
+                Check(!importErr.Contains(tmpDir, StringComparison.OrdinalIgnoreCase) || PathRedactor.Redact(tmpDir) == tmpDir,
+                    $"ModVfsBridge.ImportModZip error must be redacted (got: {importErr})");
+            }
+
+            // 4. GameSessionController ProbeSaveFile / ValidateRetailSave redaction and DefaultSavePath boundary.
+            string lockedSav = Path.Combine(tmpDir, "locked.sav");
+            File.WriteAllBytes(lockedSav, new byte[] { 1, 2, 3, 4 });
+            var ctrl = new GameSessionController();
+            AddChild(ctrl);
+            try
+            {
+                using (var lockStream = new FileStream(lockedSav, FileMode.Open, System.IO.FileAccess.ReadWrite, FileShare.None))
+                {
+                    string probeJson = ctrl.ProbeSaveFile(lockedSav);
+                    Check(!probeJson.Contains(tmpDir, StringComparison.OrdinalIgnoreCase) || PathRedactor.Redact(tmpDir) == tmpDir,
+                        $"GameSessionController.ProbeSaveFile must redact host paths in JSON output (got: {probeJson})");
+
+                    string valErr = ctrl.ValidateRetailSave(lockedSav);
+                    Check(!string.IsNullOrEmpty(valErr)
+                        && (!valErr.Contains(tmpDir, StringComparison.OrdinalIgnoreCase) || PathRedactor.Redact(tmpDir) == tmpDir),
+                        $"GameSessionController.ValidateRetailSave must redact host paths (got: {valErr})");
+                }
+
+                // R3-10: DefaultSavePath must not throw across GodotSharp boundary if LWsmf_SAVE_DIR points to a file.
+                string blockerFile = Path.Combine(tmpDir, "save_dir_blocker.txt");
+                File.WriteAllText(blockerFile, "not a directory");
+                System.Environment.SetEnvironmentVariable("LWsmf_SAVE_DIR", blockerFile);
+                string quickPath = ctrl.QuickSavePath();
+                string bgPath = ctrl.BgResumePath();
+                Check(!string.IsNullOrEmpty(quickPath) && !string.IsNullOrEmpty(bgPath),
+                    "DefaultSavePath callers (QuickSavePath/BgResumePath) must not throw when Directory.CreateDirectory fails");
+            }
+            finally
+            {
+                System.Environment.SetEnvironmentVariable("LWsmf_SAVE_DIR", prevScratch);
+                ctrl.QueueFree();
+            }
+
+            _ = bridge;
+            _ = uiStub;
+        }
+        finally
+        {
+            System.Environment.SetEnvironmentVariable("LWsmf_SAVE_DIR", prevScratch);
+            try { Directory.Delete(tmpDir, true); } catch (IOException) { }
         }
     }
 

@@ -102,14 +102,14 @@ public partial class MediaPakReader : RefCounted
             if (file == null)
             {
                 Error err = Godot.FileAccess.GetOpenError();
-                throw new IOException($"Cannot open '{path}' via Godot.FileAccess: {err}");
+                throw new IOException($"Cannot open '{PathRedactor.Redact(path)}' via Godot.FileAccess: {err}");
             }
             _file = file;
             ulong rawLength = file.GetLength();
             if (rawLength > long.MaxValue)
             {
                 Dispose();
-                throw new IOException($"File '{path}' exceeds maximum supported length");
+                throw new IOException($"File '{PathRedactor.Redact(path)}' exceeds maximum supported length");
             }
             _length = (long)rawLength;
         }
@@ -404,7 +404,7 @@ public partial class MediaPakReader : RefCounted
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
             {
-                _lastError = error.Message;
+                _lastError = PathRedactor.Redact(error.Message);
                 return false;
             }
             finally
@@ -542,7 +542,7 @@ public partial class MediaPakReader : RefCounted
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or ObjectDisposedException)
             {
-                _lastError = error.Message;
+                _lastError = PathRedactor.Redact(error.Message);
                 return null;
             }
         }
@@ -1096,7 +1096,7 @@ public partial class MediaPakReader : RefCounted
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ObjectDisposedException or ArgumentException)
         {
-            SetLastError(error.Message);
+            SetLastError(PathRedactor.Redact(error.Message));
             return false;
         }
         finally
@@ -1107,9 +1107,10 @@ public partial class MediaPakReader : RefCounted
 
     private void SetLastError(string error)
     {
+        string safeError = PathRedactor.Redact(error);
         lock (_gate)
         {
-            _lastError = error;
+            _lastError = safeError;
         }
     }
 

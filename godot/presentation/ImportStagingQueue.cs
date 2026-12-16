@@ -106,7 +106,14 @@ public partial class ImportStagingQueue : RefCounted
             return;
         }
         _customStagingRoot = Path.GetFullPath(rootPath);
-        Directory.CreateDirectory(_customStagingRoot);
+        try
+        {
+            Directory.CreateDirectory(_customStagingRoot);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            LastError = PathRedactor.Redact(ex.Message);
+        }
     }
 
     public string GetStagingRoot()
@@ -181,7 +188,7 @@ public partial class ImportStagingQueue : RefCounted
         }
         catch (JsonException ex)
         {
-            LastError = $"外部导入批次 JSON 解析失败: {ex.Message}";
+            LastError = PathRedactor.Redact($"外部导入批次 JSON 解析失败: {ex.Message}");
             return false;
         }
 
@@ -266,7 +273,7 @@ public partial class ImportStagingQueue : RefCounted
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                LastError = $"读取暂存队列索引失败，已取消确认清理: {ex.Message}";
+                LastError = PathRedactor.Redact($"读取暂存队列索引失败，已取消确认清理: {ex.Message}");
                 return false;
             }
             index.Batches.RemoveAll(b => string.Equals(b.BatchId, safeBatchId, StringComparison.Ordinal));
@@ -311,7 +318,7 @@ public partial class ImportStagingQueue : RefCounted
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                LastError = $"读取暂存队列索引失败，跳过本次孤儿目录清理: {ex.Message}";
+                LastError = PathRedactor.Redact($"读取暂存队列索引失败，跳过本次孤儿目录清理: {ex.Message}");
                 return 0;
             }
             var activeIds = new HashSet<string>(StringComparer.Ordinal);
@@ -323,55 +330,72 @@ public partial class ImportStagingQueue : RefCounted
                 }
             }
 
-            foreach (string subDir in Directory.EnumerateDirectories(stagingRoot))
+            try
             {
-                string dirName = Path.GetFileName(subDir);
-                if (activeIds.Contains(dirName))
+                foreach (string subDir in Directory.EnumerateDirectories(stagingRoot))
                 {
-                    continue;
-                }
-                if (!IsPathInsideDirectory(subDir, stagingRoot))
-                {
-                    continue;
-                }
-
-                try
-                {
-                    var info = new DirectoryInfo(subDir);
-                    DateTime stamp = info.LastWriteTimeUtc;
-                    if (maxAgeHours <= 0 || stamp <= cutoffUtc)
+                    string dirName = Path.GetFileName(subDir);
+                    if (activeIds.Contains(dirName))
                     {
-                        info.Delete(recursive: true);
-                        removedCount++;
+                        continue;
                     }
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    // Best-effort cleanup; active handles on another platform thread are skipped safely.
+                    if (!IsPathInsideDirectory(subDir, stagingRoot))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        var info = new DirectoryInfo(subDir);
+                        DateTime stamp = info.LastWriteTimeUtc;
+                        if (maxAgeHours <= 0 || stamp <= cutoffUtc)
+                        {
+                            info.Delete(recursive: true);
+                            removedCount++;
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        // Best-effort cleanup; active handles on another platform thread are skipped safely.
+                    }
                 }
             }
-
-            foreach (string filePath in Directory.EnumerateFiles(stagingRoot))
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                string name = Path.GetFileName(filePath);
-                if (string.Equals(name, IndexFileName, StringComparison.OrdinalIgnoreCase))
+                LastError = PathRedactor.Redact($"枚举暂存孤儿目录失败: {ex.Message}");
+            }
+
+            try
+            {
+                foreach (string filePath in Directory.EnumerateFiles(stagingRoot))
                 {
-                    continue;
-                }
-                if (!name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-                try
-                {
-                    var info = new FileInfo(filePath);
-                    if (maxAgeHours <= 0 || info.LastWriteTimeUtc <= cutoffUtc)
+                    string name = Path.GetFileName(filePath);
+                    if (string.Equals(name, IndexFileName, StringComparison.OrdinalIgnoreCase))
                     {
-                        info.Delete();
+                        continue;
+                    }
+                    if (!name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        var info = new FileInfo(filePath);
+                        if (maxAgeHours <= 0 || info.LastWriteTimeUtc <= cutoffUtc)
+                        {
+                            info.Delete();
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
                     }
                 }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (string.IsNullOrEmpty(LastError))
                 {
+                    LastError = PathRedactor.Redact($"枚举暂存临时文件失败: {ex.Message}");
                 }
             }
         }
@@ -411,7 +435,7 @@ public partial class ImportStagingQueue : RefCounted
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                LastError = $"读取暂存队列索引失败: {ex.Message}";
+                LastError = PathRedactor.Redact($"读取暂存队列索引失败: {ex.Message}");
                 return new Godot.Collections.Dictionary { ["ok"] = false, ["error"] = LastError };
             }
             ImportBatchPayload? existingBatch = index.Batches.Find(b =>
@@ -569,7 +593,15 @@ public partial class ImportStagingQueue : RefCounted
         }
 
         string canonicalRoot = Path.GetFullPath(stagingRoot);
-        Directory.CreateDirectory(canonicalRoot);
+        try
+        {
+            Directory.CreateDirectory(canonicalRoot);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            error = PathRedactor.Redact(ex.Message);
+            return false;
+        }
 
         string batchDir = Path.GetFullPath(Path.Combine(canonicalRoot, safeBatchId));
         if (!IsPathInsideDirectory(batchDir, canonicalRoot))
@@ -593,7 +625,15 @@ public partial class ImportStagingQueue : RefCounted
         }
 
         bool createdBatchDir = !Directory.Exists(batchDir);
-        Directory.CreateDirectory(batchDir);
+        try
+        {
+            Directory.CreateDirectory(batchDir);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            error = PathRedactor.Redact(ex.Message);
+            return false;
+        }
 
         string targetPath = ResolveUniqueTargetPath(batchDir, safeName);
         if (!IsPathInsideDirectory(targetPath, batchDir))
@@ -729,7 +769,14 @@ public partial class ImportStagingQueue : RefCounted
             : MaxZipFileBytes;
 
         string canonicalRoot = Path.GetFullPath(stagingRoot);
-        Directory.CreateDirectory(canonicalRoot);
+        try
+        {
+            Directory.CreateDirectory(canonicalRoot);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return (false, null, PathRedactor.Redact(ex.Message));
+        }
 
         string batchDir = Path.GetFullPath(Path.Combine(canonicalRoot, safeBatchId));
         if (!IsPathInsideDirectory(batchDir, canonicalRoot))
@@ -744,7 +791,14 @@ public partial class ImportStagingQueue : RefCounted
             return (false, null, initSpaceErr);
 
         bool createdBatchDir = !Directory.Exists(batchDir);
-        Directory.CreateDirectory(batchDir);
+        try
+        {
+            Directory.CreateDirectory(batchDir);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return (false, null, PathRedactor.Redact(ex.Message));
+        }
 
         string targetPath = ResolveUniqueTargetPath(batchDir, safeName);
         if (!IsPathInsideDirectory(targetPath, batchDir))
@@ -1049,7 +1103,7 @@ public partial class ImportStagingQueue : RefCounted
         }
         catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or PlatformNotSupportedException)
         {
-            error = $"无法检查磁盘剩余空间: {ex.Message}";
+            error = PathRedactor.Redact($"无法检查磁盘剩余空间: {ex.Message}");
             return false;
         }
     }
@@ -1717,7 +1771,7 @@ public partial class ImportStagingQueue : RefCounted
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            error = $"写入暂存队列索引失败: {ex.Message}";
+            error = PathRedactor.Redact($"写入暂存队列索引失败: {ex.Message}");
             return false;
         }
     }

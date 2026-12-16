@@ -52,7 +52,7 @@ public partial class TerrainBridge : Godot.Node
         catch (Exception ex)
         {
             ResetState();
-            GD.PushError($"[TerrainBridge] LoadForMap({mapId}) failed: {ex.Message}");
+            GD.PushError($"[TerrainBridge] LoadForMap({mapId}) failed: {PathRedactor.Redact(ex.Message)}");
             return false;
         }
     }
@@ -97,7 +97,7 @@ public partial class TerrainBridge : Godot.Node
         catch (Exception ex)
         {
             ResetState();
-            GD.PushError($"[TerrainBridge] LoadMapFromTiles({mapId}) failed: {ex.Message}");
+            GD.PushError($"[TerrainBridge] LoadMapFromTiles({mapId}) failed: {PathRedactor.Redact(ex.Message)}");
             return false;
         }
     }

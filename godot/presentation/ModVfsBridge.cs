@@ -101,7 +101,7 @@ public partial class ModVfsBridge : RefCounted
     {
         var arr = new Godot.Collections.Array();
         foreach (string err in _vfs.MountErrors)
-            arr.Add(err);
+            arr.Add(PathRedactor.Redact(err));
         return arr;
     }
 
@@ -204,7 +204,7 @@ public partial class ModVfsBridge : RefCounted
                 ["effective_scripts"] = effectiveScripts,
                 ["is_likely_language_pack"] = likelyLang,
                 ["nested_patch_dirs"] = patchDirs,
-                ["error"] = hasSummary ? sum!.Error : "",
+                ["error"] = hasSummary ? PathRedactor.Redact(sum!.Error) : "",
             });
         }
         return list;
@@ -380,7 +380,7 @@ public partial class ModVfsBridge : RefCounted
             ["entry_count"] = res.EntryCount,
             ["fonts"] = fonts,
             ["nested_patch_dirs"] = nestedPatches,
-            ["error"] = res.Error,
+            ["error"] = PathRedactor.Redact(res.Error),
         };
     }
 
@@ -396,7 +396,7 @@ public partial class ModVfsBridge : RefCounted
         ModZipInspectionResult inspect = ModVfs.InspectZipArchive(srcZipPath);
         if (!inspect.Ok)
         {
-            LastError = inspect.Error;
+            LastError = PathRedactor.Redact(inspect.Error);
             return BuildImportError(LastError);
         }
         if (inspect.HasSaveSignature)
@@ -544,7 +544,7 @@ public partial class ModVfsBridge : RefCounted
 
             if (!ModVfs.TryExtractNestedPatchZip(fullSrc, isZip, patchDir, targetFullPath, out int entryCount, out string err))
             {
-                LastError = string.IsNullOrWhiteSpace(err) ? "提取补丁层失败" : err;
+                LastError = string.IsNullOrWhiteSpace(err) ? "提取补丁层失败" : PathRedactor.Redact(err);
                 return BuildImportError(LastError);
             }
             writtenPatchPath = targetFullPath;
@@ -658,7 +658,7 @@ public partial class ModVfsBridge : RefCounted
             if (err != Error.Ok)
             {
                 image.Dispose();
-                LastError = $"failed to decode mod image {resolvedKey} ({format}): {err}";
+                LastError = PathRedactor.Redact($"failed to decode mod image {resolvedKey} ({format}): {err}");
                 return null;
             }
             LastError = "";
@@ -692,7 +692,7 @@ public partial class ModVfsBridge : RefCounted
             };
             if (stream == null)
             {
-                LastError = $"failed to decode mod audio {resolvedKey} ({format})";
+                LastError = PathRedactor.Redact($"failed to decode mod audio {resolvedKey} ({format})");
                 return null;
             }
             LastError = "";

@@ -76,7 +76,7 @@ public partial class GameSessionController : Node
     public string GetForegroundStackSignature() => _session?.GetForegroundStackSignature() ?? "";
     /// <summary>Read-only one-line audit summary for the latest save load or retail import, or "none".</summary>
     public string GetLastSaveAuditSummary() => _session?.LastSaveAudit?.FormatSummary() ?? "none";
-    public string LastImportNotice => _session?.LastImportNotice ?? "";
+    public string LastImportNotice => PathRedactor.Redact(_session?.LastImportNotice ?? "");
     public uint MovementDeny => _session?.MovementDeny ?? 0;
     public uint BasicAllDeny => _session?.BasicAllDeny ?? 0;
 
@@ -282,7 +282,7 @@ public partial class GameSessionController : Node
     public bool HasNewerBgResume() => _session?.HasNewerBgResume() ?? false;
     public bool HasAnyRecoverySave() => _session?.HasAnyRecoverySave() ?? HasSave;
     public bool LoadLatestRecoverySave() => TrySessionBool(s => s.LoadLatestRecoverySave());
-    public string LastLoadWarning => _session?.LastLoadWarning ?? "";
+    public string LastLoadWarning => PathRedactor.Redact(_session?.LastLoadWarning ?? "");
     public bool SaveBgResume() => TrySessionBool(s => s.SaveBgResume());
     public bool LoadBgResume() => TrySessionBool(s => s.LoadBgResume());
     public void ClearBgResume() => TrySessionAction(s => s.ClearBgResume());
@@ -300,7 +300,7 @@ public partial class GameSessionController : Node
     {
         try
         {
-            return GameSession.ValidateSaveJson(json, out string error) ? "" : error;
+            return GameSession.ValidateSaveJson(json, out string error) ? "" : PathRedactor.Redact(error);
         }
         catch (Exception ex)
         {
@@ -326,7 +326,7 @@ public partial class GameSessionController : Node
     {
         try
         {
-            return GameSession.ValidateRetailSave(savPath, out string error) ? "" : error;
+            return GameSession.ValidateRetailSave(savPath, out string error) ? "" : PathRedactor.Redact(error);
         }
         catch (Exception ex)
         {
@@ -354,7 +354,7 @@ public partial class GameSessionController : Node
     {
         try
         {
-            return GameSession.ProbeSaveFile(path);
+            return PathRedactor.Redact(GameSession.ProbeSaveFile(path));
         }
         catch (Exception ex)
         {
@@ -677,7 +677,14 @@ public partial class GameSessionController : Node
             // One directory per test process: a shared scratch would carry system data from
             // the previous gate step into the next, the same leak this isolates against.
             string dir = Path.Combine(scratch, "run-" + System.Environment.ProcessId);
-            Directory.CreateDirectory(dir);
+            try
+            {
+                Directory.CreateDirectory(dir);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                GD.PushError($"[GameSessionController] failed to create scratch save directory: {PathRedactor.Redact(ex.Message)}");
+            }
             baseSavePath = Path.Combine(dir, "save_01.json");
         }
         else
@@ -690,7 +697,16 @@ public partial class GameSessionController : Node
         {
             string? profileDir = Path.GetDirectoryName(resolved);
             if (!string.IsNullOrEmpty(profileDir))
-                Directory.CreateDirectory(profileDir);
+            {
+                try
+                {
+                    Directory.CreateDirectory(profileDir);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    GD.PushError($"[GameSessionController] failed to create profile save directory: {PathRedactor.Redact(ex.Message)}");
+                }
+            }
         }
         return resolved;
     }
@@ -772,7 +788,7 @@ public partial class GameSessionController : Node
             }
         }
 
-        public void SetStatus(string line) => CallHost("_on_session_status", line);
+        public void SetStatus(string line) => CallHost("_on_session_status", PathRedactor.Redact(line));
 
         public void SetMapHud(int x, int y, string text) => CallHost("_on_session_hud", x, y, text);
 

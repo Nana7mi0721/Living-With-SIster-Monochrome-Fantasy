@@ -32,6 +32,7 @@ public partial class LanPeerDiscovery : RefCounted
     private CancellationTokenSource? _cts;
     private Task? _receiveTask;
     private Task? _announceTask;
+    private Task? _scanTask;
     private LanPeerRegistry? _registry;
 
     private string _selfDeviceId = "";
@@ -104,17 +105,20 @@ public partial class LanPeerDiscovery : RefCounted
         UdpClient? udp;
         Task? recv;
         Task? announce;
+        Task? scan;
         lock (_gate)
         {
             cts = _cts;
             udp = _udp;
             recv = _receiveTask;
             announce = _announceTask;
+            scan = _scanTask;
 
             _cts = null;
             _udp = null;
             _receiveTask = null;
             _announceTask = null;
+            _scanTask = null;
             _boundUdpPort = 0;
             _registry?.Clear();
             _registry = null;
@@ -130,14 +134,7 @@ public partial class LanPeerDiscovery : RefCounted
             try { udp.Close(); } catch { }
             try { udp.Dispose(); } catch { }
         }
-        var tasks = new List<Task>(2);
-        if (recv != null) tasks.Add(recv);
-        if (announce != null) tasks.Add(announce);
-        if (tasks.Count > 0)
-        {
-            try { Task.WaitAll(tasks.ToArray(), 500); } catch { }
-        }
-        cts?.Dispose();
+        ScheduleDrainAndDispose(cts, recv, announce, scan);
     }
 
     public bool IsRunning()
@@ -174,16 +171,66 @@ public partial class LanPeerDiscovery : RefCounted
 
     public void TriggerScanNow()
     {
-        UdpClient? client;
-        CancellationToken ct;
         lock (_gate)
         {
             if (_udp == null || _cts == null || _cts.IsCancellationRequested)
                 return;
-            client = _udp;
-            ct = _cts.Token;
+            if (_scanTask != null && !_scanTask.IsCompleted)
+                return;
+            UdpClient client = _udp;
+            CancellationToken ct = _cts.Token;
+            Task? scanTask = null;
+            scanTask = Task.Run(async () =>
+            {
+                try
+                {
+                    await SendDiscoveryWaveAsync(client, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+                {
+                }
+                finally
+                {
+                    lock (_gate)
+                    {
+                        if (ReferenceEquals(_scanTask, scanTask))
+                            _scanTask = null;
+                    }
+                }
+            }, CancellationToken.None);
+            _scanTask = scanTask;
         }
-        _ = Task.Run(() => SendDiscoveryWaveAsync(client, ct), CancellationToken.None);
+    }
+
+    private static void ScheduleDrainAndDispose(CancellationTokenSource? cts, params Task?[] tasks)
+    {
+        var toWait = new List<Task>(tasks.Length);
+        foreach (Task? t in tasks)
+        {
+            if (t != null)
+                toWait.Add(t);
+        }
+
+        if (toWait.Count == 0)
+        {
+            try { cts?.Dispose(); } catch { }
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.WhenAll(toWait).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+            finally
+            {
+                try { cts?.Dispose(); } catch { }
+            }
+        }, CancellationToken.None);
     }
 
     public bool SendUnicastProbe(string ip, int udpPort = LanPeerDiscoveryProtocol.DiscoveryPort)
@@ -402,7 +449,7 @@ public partial class LanPeerDiscovery : RefCounted
                 await Task.Delay(delayMs, ct).ConfigureAwait(false);
             }
         }
-        catch (OperationCanceledException)
+        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
         {
         }
     }
@@ -453,7 +500,7 @@ public partial class LanPeerDiscovery : RefCounted
                     catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
                     {
                     }
-                    catch (OperationCanceledException)
+                    catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
                     {
                         return;
                     }
@@ -462,7 +509,7 @@ public partial class LanPeerDiscovery : RefCounted
                     {
                         sentInBatch = 0;
                         try { await Task.Delay(IosProbeBatchDelayMs, ct).ConfigureAwait(false); }
-                        catch (OperationCanceledException) { return; }
+                        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException) { return; }
                     }
                 }
             }

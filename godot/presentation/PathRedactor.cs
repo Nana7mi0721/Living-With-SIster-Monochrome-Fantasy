@@ -12,9 +12,9 @@ public static class PathRedactor
     private static readonly (Regex Pattern, string Replacement)[] Rules =
     {
         // Windows user directories with or without spaces (slash-delimited first, then unslashed fallback).
-        (new Regex(@"[A-Za-z]:[\\/]Users[\\/][^\\/""'<>|\r\n]+[\\/]", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
-        (new Regex(@"[A-Za-z]:[\\/]Users[\\/][^\\/""'<>|\r\n,=;]+(?=$|[\r\n""'<>|,;])", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
-        (new Regex(@"[A-Za-z]:[\\/]Users[\\/][^\\/\s""'<>|]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
+        (new Regex(@"[A-Za-z]:[\\/]+Users[\\/]+[^\\/""'<>|\r\n]+[\\/]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        (new Regex(@"[A-Za-z]:[\\/]+Users[\\/]+[^\\/""'<>|\r\n,=;]+(?=$|[\r\n""'<>|,;])", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
+        (new Regex(@"[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s""'<>|]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
         // WSL /mnt/<drive>/Users/<user> paths.
         (new Regex(@"/mnt/[a-z]/Users/[^/""'<>|\r\n]+/", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
         (new Regex(@"/mnt/[a-z]/Users/[^/""'<>|\r\n,=;]+(?=$|[\r\n""'<>|,;])", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
@@ -22,8 +22,8 @@ public static class PathRedactor
         // Windows UNC network share paths (\\server\share\...).
         (new Regex(@"\\\\[^\\/\s""'<>|]+\\[^\\/\s""'<>|]+[\\/]?", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<UNC_PATH>/"),
         // macOS / Linux home paths (including /root/).
-        (new Regex(@"/(?:Users|home)/[^/""'<>|\r\n]+/", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
-        (new Regex(@"/(?:Users|home)/[^/\s""'<>|]+", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
+        (new Regex(@"/(?:Users|home)/[^/""'<>|\r\n]+/", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        (new Regex(@"/(?:Users|home)/[^/\s""'<>|]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
         (new Regex(@"/root/", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
         (new Regex(@"/root(?=$|[\s""'<>|,;\)\]])", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
         // iOS & Android app sandbox paths.
