@@ -140,7 +140,7 @@ class ReleasePackagerBatTest(unittest.TestCase):
         self.assertIn(b"\r\n", raw)
         text = raw.decode("utf-8")
         for needle in (
-            "EnableExtensions EnableDelayedExpansion",
+            "EnableExtensions DisableDelayedExpansion",
             "chcp 65001",
             "PYTHONUTF8=1",
             "PYTHONIOENCODING=utf-8",
@@ -149,16 +149,13 @@ class ReleasePackagerBatTest(unittest.TestCase):
             "PYTHON_BIN",
             "py -3",
             "python3",
-            "!errorlevel!",
-            'if not "!RC!"=="0" pause',
+            "%ERRORLEVEL%",
+            'if not "%RC%"=="0" pause',
         ):
             self.assertIn(needle, text)
-        self.assertLess(
-            text.index('pushd "%ROOT%"'),
-            text.index("EnableExtensions EnableDelayedExpansion"),
-        )
-        self.assertIn('"!CAND_PY!" "tools\\release_tui.py" %*', text)
-        self.assertIn('if /i "!CAND_EXT!"==".bat" goto :try_python_bin_batch', text)
+        self.assertNotIn("EnableDelayedExpansion", text)
+        self.assertIn('"%CAND_PY%" "tools\\release_tui.py" %*', text)
+        self.assertIn('if /i "%CAND_EXT%"==".bat" goto :try_python_bin_batch', text)
 
     @unittest.skipUnless(os.name == "nt", "batch execution test requires Windows cmd.exe")
     def test_release_packager_bat_python_probe_and_exit_code(self) -> None:

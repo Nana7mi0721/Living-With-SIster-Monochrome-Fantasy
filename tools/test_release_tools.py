@@ -151,6 +151,73 @@ class ReleaseToolsTest(unittest.TestCase):
         ios_sh = (REPO_ROOT / "tools/package_ios.sh").read_text(encoding="utf-8")
         self.assertIn("^[0-9]+\\.[0-9]+\\.[0-9]+", ios_sh)
 
+    def test_release_packager_bat_disables_delayed_expansion_and_avoids_call_on_args(self) -> None:
+        bat_path = REPO_ROOT / "tools/release_packager.bat"
+        bat_text = bat_path.read_text(encoding="utf-8")
+        self.assertIn("setlocal EnableExtensions DisableDelayedExpansion", bat_text)
+        self.assertNotIn("EnableDelayedExpansion", bat_text)
+
+        arg_lines = [line.strip() for line in bat_text.splitlines() if "%*" in line]
+        self.assertGreaterEqual(len(arg_lines), 5)
+        for line in arg_lines:
+            self.assertFalse(
+                line.lower().startswith("call "),
+                f"must not use 'call' when forwarding %*: {line}",
+            )
+
+        batch_section = bat_text.split("\n:try_python_bin_batch", 1)[1].split("\n:try_python\r\n", 1)[0]
+        if "\n:try_python\n" in bat_text and "\n:try_python\r\n" not in bat_text:
+            batch_section = bat_text.split("\n:try_python_bin_batch", 1)[1].split("\n:try_python\n", 1)[0]
+        self.assertIn('call "%CAND_PY%" -c "%PY_VER_CHECK%"', batch_section)
+        self.assertIn('"%CAND_PY%" "tools\\release_tui.py" %*', batch_section)
+
+        if os.name == "nt":
+            import shutil
+            import sys
+
+            with tempfile.TemporaryDirectory() as tmp:
+                fake_root = Path(tmp) / "pack!dir"
+                (fake_root / "tools").mkdir(parents=True)
+                shutil.copy(bat_path, fake_root / "tools" / "release_packager.bat")
+                (fake_root / "tools" / "release_tui.py").write_text(
+                    "import sys; print('ARGV=' + repr(sys.argv[1:]))\n",
+                    encoding="utf-8",
+                )
+
+                env_exe = os.environ.copy()
+                env_exe["PYTHON_BIN"] = sys.executable
+                proc_exe = subprocess.run(
+                    ["cmd.exe", "/d", "/c", r"tools\release_packager.bat", "--note", r"D:\妹!生活\data", "^%OS^%"],
+                    cwd=str(fake_root),
+                    env=env_exe,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(proc_exe.returncode, 0, proc_exe.stderr)
+                self.assertIn("ARGV=['--note', 'D:\\\\妹!生活\\\\data', '%OS%']", proc_exe.stdout)
+
+                py_bat = fake_root / "py_wrapper.bat"
+                py_bat.write_text(f'@echo off\r\n"{sys.executable}" %*\r\n', encoding="utf-8")
+                env_bat = os.environ.copy()
+                env_bat["PYTHON_BIN"] = str(py_bat)
+                proc_bat = subprocess.run(
+                    ["cmd.exe", "/d", "/c", r"tools\release_packager.bat", "--note", r"D:\妹!生活\data", "^%OS^%"],
+                    cwd=str(fake_root),
+                    env=env_bat,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(proc_bat.returncode, 0, proc_bat.stderr)
+                self.assertIn("ARGV=['--note', 'D:\\\\妹!生活\\\\data', '%OS%']", proc_bat.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

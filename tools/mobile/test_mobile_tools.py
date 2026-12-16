@@ -2288,8 +2288,8 @@ class MobileToolsTest(unittest.TestCase):
 
             def fake_icacls_run(cmd, **kwargs):
                 if cmd and cmd[0] == "icacls.exe":
-                    tmp_file = Path(cmd[1])
-                    seen_icacls.append((list(cmd), tmp_file.read_bytes()))
+                    with open(cmd[1], "rb") as fh:
+                        seen_icacls.append((list(cmd), fh.read()))
                 return subprocess.CompletedProcess(cmd, 0)
 
             win_root = t / "win_acl_test"
