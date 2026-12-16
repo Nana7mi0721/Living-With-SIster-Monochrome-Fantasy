@@ -7,6 +7,8 @@ namespace Lwsmf.Core;
 
 public static class TextExpander
 {
+    public const int MaxExpandedChars = EventVm.MaxStringChars;
+
     /// <summary>
     /// Expand variable and database escapes. <paramref name="readDb"/> receives the WOLF
     /// database kind (0 = \cdb, 1 = \sdb, 2 = \udb) plus type/row/column and returns the cell
@@ -15,21 +17,28 @@ public static class TextExpander
     public static string Expand(string text, Instance inst, Variables vars,
         Func<int, int, int, int, string>? readDb = null)
     {
-        if (string.IsNullOrEmpty(text) || !text.Contains('\\'))
+        if (string.IsNullOrEmpty(text))
             return text;
+        if (!text.Contains('\\'))
+            return text.Length > MaxExpandedChars ? text.Substring(0, MaxExpandedChars) : text;
+
+        if (text.Length > MaxExpandedChars)
+            return text.Substring(0, MaxExpandedChars);
 
         string current = text;
         for (int pass = 0; pass < 64; pass++)
         {
-            if (!TryExpandOnce(current, inst, vars, readDb, out string next))
+            if (!TryExpandOnce(current, inst, vars, readDb, out string next, out bool truncated))
                 break;
             current = next;
+            if (truncated)
+                break;
         }
         return current;
     }
 
     private static bool TryExpandOnce(string text, Instance inst, Variables vars,
-        Func<int, int, int, int, string>? readDb, out string expanded)
+        Func<int, int, int, int, string>? readDb, out string expanded, out bool truncated)
     {
         ReadOnlySpan<char> span = text.AsSpan();
         for (int i = span.Length - 1; i >= 0; i--)
@@ -38,16 +47,28 @@ public static class TextExpander
 
             if (TryParseEscape(span, i, inst, vars, readDb, out int end, out string replacement))
             {
-                var sb = new StringBuilder(text.Length + replacement.Length);
-                sb.Append(text, 0, i);
-                sb.Append(replacement);
-                sb.Append(text, end, text.Length - end);
+                int prefixLen = Math.Min(i, MaxExpandedChars);
+                int remaining = MaxExpandedChars - prefixLen;
+                int replaceLen = Math.Min(replacement.Length, remaining);
+                remaining -= replaceLen;
+                int suffixAvail = text.Length - end;
+                int suffixLen = Math.Min(suffixAvail, remaining);
+                truncated = prefixLen < i || replaceLen < replacement.Length || suffixLen < suffixAvail;
+
+                var sb = new StringBuilder(prefixLen + replaceLen + suffixLen);
+                if (prefixLen > 0)
+                    sb.Append(text, 0, prefixLen);
+                if (replaceLen > 0)
+                    sb.Append(replacement, 0, replaceLen);
+                if (suffixLen > 0)
+                    sb.Append(text, end, suffixLen);
                 expanded = sb.ToString();
                 return true;
             }
         }
 
         expanded = text;
+        truncated = false;
         return false;
     }
 

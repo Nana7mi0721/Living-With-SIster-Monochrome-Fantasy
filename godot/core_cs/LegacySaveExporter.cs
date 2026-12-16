@@ -656,9 +656,13 @@ public static class LegacySaveExporter
                     || cell.Container != (int)DbContainer.CData
                     || cell.Type is < 0 or > 4096
                     || cell.Row is < 0 or > 100_000
-                    || cell.Column is < 0 or > 4096)
+                    || cell.Column < 0)
                 {
                     continue;
+                }
+                if (cell.Column >= 2000)
+                {
+                    throw new InvalidDataException($"VarDb numeric column index {cell.Column} exceeds WOLF limit (< 2000).");
                 }
                 if (!numsByType.TryGetValue(cell.Type, out var map))
                 {
@@ -677,9 +681,13 @@ public static class LegacySaveExporter
                     || cell.Container != (int)DbContainer.CData
                     || cell.Type is < 0 or > 4096
                     || cell.Row is < 0 or > 100_000
-                    || cell.Column is < 0 or > 4096)
+                    || cell.Column < 0)
                 {
                     continue;
+                }
+                if (cell.Column >= 2000)
+                {
+                    throw new InvalidDataException($"VarDb numeric column index {cell.Column} exceeds WOLF limit (< 2000).");
                 }
                 if (!textsByType.TryGetValue(cell.Type, out var map))
                 {
@@ -812,6 +820,10 @@ public static class LegacySaveExporter
             for (int k = 0; k < fieldCount; k++)
             {
                 bool isStr = k < schemaStrings.Length ? schemaStrings[k] : textCols.Contains(k);
+                if (!isStr && k >= 2000)
+                {
+                    throw new InvalidDataException($"VarDb numeric column index {k} exceeds WOLF limit (< 2000).");
+                }
                 cfg[k] = isStr ? (uint)(2000 + k) : (uint)k;
             }
 

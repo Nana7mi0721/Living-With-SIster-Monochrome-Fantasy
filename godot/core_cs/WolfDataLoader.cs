@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace Lwsmf.Core;
@@ -982,7 +983,10 @@ public static class WolfDataLoader
         string? cacheFile = null;
         if (!string.IsNullOrEmpty(cacheDir))
         {
-            string safeName = hitPath.Replace('/', '_').Replace('\\', '_');
+            string safeBase = hitPath.Replace('/', '_').Replace('\\', '_');
+            byte[] pathHash = SHA256.HashData(Encoding.UTF8.GetBytes(hitPath));
+            string hashSuffix = Convert.ToHexString(pathHash).Substring(0, 8).ToLowerInvariant();
+            string safeName = $"{safeBase}_{hashSuffix}";
             cacheFile = Path.Combine(cacheDir, safeName + ".bin");
             if (File.Exists(cacheFile))
             {

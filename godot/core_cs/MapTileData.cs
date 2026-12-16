@@ -153,9 +153,17 @@ public sealed class MapTileData
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or JsonException or FormatException or InvalidOperationException or KeyNotFoundException)
         {
-            Console.Error.WriteLine($"[MapTileData] failed to load {path}: {ex.Message}");
+            Console.Error.WriteLine($"[MapTileData] failed to load {SafeLogFileName(path, "map_tiles.json")}: {ex.GetType().Name}");
             return null;
         }
+    }
+
+    private static string SafeLogFileName(string? path, string fallback)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return fallback;
+        string name = Path.GetFileName(path);
+        return string.IsNullOrEmpty(name) ? fallback : name;
     }
 
     public static MapTileData? LoadAlongside(string programsPath) =>

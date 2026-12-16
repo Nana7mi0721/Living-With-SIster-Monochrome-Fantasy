@@ -129,17 +129,22 @@ public sealed class AuthFailureTracker
             state.Sequence = ++_nextSequence;
             state.ConsecutiveFailures++;
             _globalFailures++;
+            bool locked = false;
             if (state.ConsecutiveFailures >= _perClientThreshold)
             {
                 state.LockedUntilUtcMs = now + _lockoutMs;
-                return new AuthFailureResult(true, _lockoutMs, state.ConsecutiveFailures, _globalFailures);
+                locked = true;
             }
             if (_globalFailures >= _globalThreshold)
             {
                 _globalLockedUntilUtcMs = now + _lockoutMs;
-                return new AuthFailureResult(true, _lockoutMs, state.ConsecutiveFailures, _globalFailures);
+                locked = true;
             }
-            return new AuthFailureResult(false, 0, state.ConsecutiveFailures, _globalFailures);
+            return new AuthFailureResult(
+                locked,
+                locked ? _lockoutMs : 0,
+                state.ConsecutiveFailures,
+                _globalFailures);
         }
     }
 

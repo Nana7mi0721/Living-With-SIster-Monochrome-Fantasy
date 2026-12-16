@@ -880,10 +880,11 @@ public sealed class GameSession
     public bool HasNewerBgResume()
     {
         string bgPath = BgResumePath();
-        SaveState? bgState = SaveCodec.Read(bgPath);
-        if (bgState == null) return false;
+        SaveReadResult bgRead = SaveCodec.ReadWithSource(bgPath);
+        if (bgRead.State == null) return false;
 
-        (DateTime bgMtime, DateTime bgSavedAt) = ReadSaveTimestamp(bgPath, bgState);
+        string bgActualPath = bgRead.Source == SaveSlotSource.Backup ? bgPath + ".bak" : bgPath;
+        (DateTime bgMtime, DateTime bgSavedAt) = ReadSaveTimestamp(bgActualPath, bgRead.State);
         string dir = Path.GetDirectoryName(_savePath) ?? ".";
         if (!Directory.Exists(dir)) return true;
 
@@ -898,9 +899,10 @@ public sealed class GameSession
 
         foreach (string manualPath in manualCandidates)
         {
-            SaveState? manualState = SaveCodec.Read(manualPath);
-            if (manualState == null) continue;
-            (DateTime manualMtime, DateTime manualSavedAt) = ReadSaveTimestamp(manualPath, manualState);
+            SaveReadResult manualRead = SaveCodec.ReadWithSource(manualPath);
+            if (manualRead.State == null) continue;
+            string manualActualPath = manualRead.Source == SaveSlotSource.Backup ? manualPath + ".bak" : manualPath;
+            (DateTime manualMtime, DateTime manualSavedAt) = ReadSaveTimestamp(manualActualPath, manualRead.State);
             if (bgMtime < manualMtime) return false;
             if (bgMtime == manualMtime && bgSavedAt <= manualSavedAt) return false;
         }
@@ -970,9 +972,10 @@ public sealed class GameSession
             catch { full = candidatePath; }
             if (!seen.Add(full)) return;
             if (!SaveCodec.Exists(candidatePath)) return;
-            SaveState? state = SaveCodec.Read(candidatePath);
-            if (state == null) return;
-            (DateTime mtime, DateTime savedAt) = ReadSaveTimestamp(candidatePath, state);
+            SaveReadResult read = SaveCodec.ReadWithSource(candidatePath);
+            if (read.State == null) return;
+            string actualPath = read.Source == SaveSlotSource.Backup ? candidatePath + ".bak" : candidatePath;
+            (DateTime mtime, DateTime savedAt) = ReadSaveTimestamp(actualPath, read.State);
             result.Add((candidatePath, mtime, savedAt, isBg));
         }
 

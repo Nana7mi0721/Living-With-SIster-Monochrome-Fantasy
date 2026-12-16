@@ -155,7 +155,7 @@ public sealed class GameDatabase
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"[GameDatabase] failed to read {actualPath}: {ex.Message}");
+            Console.Error.WriteLine($"[GameDatabase] failed to read {SafeLogFileName(actualPath, "database.json")}: {ex.GetType().Name}");
             return null;
         }
         if (root == null) return null;
@@ -267,7 +267,7 @@ public sealed class GameDatabase
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"[GameDatabase] ignored project {path}: {ex.Message}");
+            Console.Error.WriteLine($"[GameDatabase] ignored project {SafeLogFileName(path, "project")}: {ex.GetType().Name}");
         }
     }
 
@@ -312,8 +312,16 @@ public sealed class GameDatabase
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"[GameDatabase] ignored project {label}: {ex.Message}");
+            Console.Error.WriteLine($"[GameDatabase] ignored project {SafeLogFileName(label, "project")}: {ex.GetType().Name}");
         }
+    }
+
+    private static string SafeLogFileName(string? path, string fallback)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return fallback;
+        string name = Path.GetFileName(path);
+        return string.IsNullOrEmpty(name) ? fallback : name;
     }
 
     private int TableCount(DbContainer container)

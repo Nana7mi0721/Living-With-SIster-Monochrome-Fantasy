@@ -2123,17 +2123,22 @@ public sealed class ModVfs : IDisposable
                     uint candCdSize32 = BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(i + 12, 4));
                     uint candCdOffset32 = BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(i + 16, 4));
                     bool candIsZip64 = candThisDisk == 0xFFFF
-                        || candCdStartDisk == 0xFFFF
-                        || candDiskEntries == 0xFFFF
                         || candTotalEntries == 0xFFFF
-                        || candCdSize32 == 0xFFFFFFFF
                         || candCdOffset32 == 0xFFFFFFFF;
+                    bool candHasAmbiguousSentinel = !candIsZip64
+                        && (candCdStartDisk == 0xFFFF
+                            || candDiskEntries == 0xFFFF
+                            || candCdSize32 == 0xFFFFFFFF);
                     bool boundsValid;
                     if (candIsZip64)
                     {
                         boundsValid = TryReadZip64Eocd(fs, candidateAbs, out _, out ulong z64CdSize, out ulong z64CdOffset, out long z64Off)
                             && z64CdOffset <= (ulong)z64Off
                             && z64CdSize <= (ulong)z64Off - z64CdOffset;
+                    }
+                    else if (candHasAmbiguousSentinel)
+                    {
+                        boundsValid = (ulong)candCdOffset32 <= (ulong)candidateAbs;
                     }
                     else
                     {
@@ -2160,16 +2165,28 @@ public sealed class ModVfs : IDisposable
         ushort totalEntries = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(eocdOff + 10, 2));
         uint cdSize32 = BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(eocdOff + 12, 4));
         uint cdOffset32 = BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(eocdOff + 16, 4));
+        bool isZip64 = thisDisk == 0xFFFF
+            || totalEntries == 0xFFFF
+            || cdOffset32 == 0xFFFFFFFF;
+        if (!isZip64 && (cdStartDisk == 0xFFFF || diskEntries == 0xFFFF || cdSize32 == 0xFFFFFFFF))
+        {
+            fs.Position = 0;
+            error = "ZIP 归档格式无效（存在歧义 ZIP64 哨兵字段）";
+            return false;
+        }
+        if ((thisDisk != 0 && thisDisk != 0xFFFF)
+            || (cdStartDisk != 0 && cdStartDisk != 0xFFFF)
+            || (!isZip64 && (thisDisk != cdStartDisk || diskEntries != totalEntries))
+            || (isZip64 && diskEntries != totalEntries))
+        {
+            fs.Position = 0;
+            error = "ZIP 归档格式无效（不支持分卷 ZIP 归档）";
+            return false;
+        }
         ulong declaredCount = Math.Max(diskEntries, totalEntries);
         ulong cdOffset = cdOffset32;
         long eocdAbs = searchStart + eocdOff;
         long cdEndLimit = eocdAbs;
-        bool isZip64 = thisDisk == 0xFFFF
-            || cdStartDisk == 0xFFFF
-            || diskEntries == 0xFFFF
-            || totalEntries == 0xFFFF
-            || cdSize32 == 0xFFFFFFFF
-            || cdOffset32 == 0xFFFFFFFF;
         if (isZip64)
         {
             if (!TryReadZip64Eocd(fs, eocdAbs, out ulong z64Declared, out _, out ulong z64CdOffset, out long z64Off))
@@ -2249,9 +2266,13 @@ public sealed class ModVfs : IDisposable
         fs.ReadExactly(z64);
         if (z64[0] != 0x50 || z64[1] != 0x4B || z64[2] != 0x06 || z64[3] != 0x06)
             return false;
+        uint z64ThisDisk = BinaryPrimitives.ReadUInt32LittleEndian(z64.Slice(16, 4));
+        uint z64CdStartDisk = BinaryPrimitives.ReadUInt32LittleEndian(z64.Slice(20, 4));
         ulong z64Disk = BinaryPrimitives.ReadUInt64LittleEndian(z64.Slice(24, 8));
         ulong z64Total = BinaryPrimitives.ReadUInt64LittleEndian(z64.Slice(32, 8));
-        declaredCount = Math.Max(z64Disk, z64Total);
+        if (z64ThisDisk != 0 || z64CdStartDisk != 0 || z64Disk != z64Total)
+            return false;
+        declaredCount = z64Total;
         cdSize = BinaryPrimitives.ReadUInt64LittleEndian(z64.Slice(40, 8));
         cdOffset = BinaryPrimitives.ReadUInt64LittleEndian(z64.Slice(48, 8));
         z64Off = (long)z64OffU;
