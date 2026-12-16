@@ -513,6 +513,30 @@ static BOOL LwsmfShouldSkipDuplicateUrl(NSURL *url) {
     }
 }
 
+static NSString *LwsmfRedactIosSandboxPaths(NSString *raw) {
+    if (raw == nil || raw.length == 0) {
+        return nil;
+    }
+    NSString *redacted = raw;
+    NSArray<NSArray<NSString *> *> *rules = @[
+        @[ @"/(?:private/)?var/mobile/Containers/Data/Application/[0-9A-Fa-f-]+", @"<APP_DIR>" ],
+        @[ @"/(?:private/)?var/mobile/Containers/Shared/AppGroup/[0-9A-Fa-f-]+", @"<APP_GROUP>" ],
+        @[ @"/(?:Users|home)/[^/\\s\"'<>|]+", @"<USER_DIR>" ],
+    ];
+    for (NSArray<NSString *> *rule in rules) {
+        NSRegularExpression *rx = [NSRegularExpression regularExpressionWithPattern:rule[0]
+                                                                           options:NSRegularExpressionCaseInsensitive
+                                                                             error:nil];
+        if (rx != nil) {
+            redacted = [rx stringByReplacingMatchesInString:redacted
+                                                    options:0
+                                                      range:NSMakeRange(0, redacted.length)
+                                               withTemplate:rule[1]];
+        }
+    }
+    return redacted;
+}
+
 static BOOL LwsmfStreamStageSingleUrl(
     NSURL *sourceUrl,
     NSString *batchDir,
@@ -784,7 +808,15 @@ static BOOL LwsmfStreamStageSingleUrl(
     }];
 
     if (coordErr != nil && !stagedOk) {
-        [warnings addObject:[NSString stringWithFormat:@"file coordination failed: %@", coordErr.localizedDescription ?: @"unknown"]];
+        NSString *safeDomain = coordErr.domain.length > 0 ? coordErr.domain : @"NSError";
+        NSString *safeDesc = LwsmfRedactIosSandboxPaths(coordErr.localizedDescription);
+        if (safeDesc != nil && safeDesc.length > 0) {
+            [warnings addObject:[NSString stringWithFormat:@"file coordination failed (%@:%ld): %@",
+                safeDomain, (long)coordErr.code, safeDesc]];
+        } else {
+            [warnings addObject:[NSString stringWithFormat:@"file coordination failed (%@:%ld)",
+                safeDomain, (long)coordErr.code]];
+        }
     }
     return stagedOk;
 }

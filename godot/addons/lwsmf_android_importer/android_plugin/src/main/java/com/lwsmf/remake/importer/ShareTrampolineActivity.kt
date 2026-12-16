@@ -14,6 +14,10 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 class ShareTrampolineActivity : Activity() {
+    companion object {
+        internal const val KEY_STARTED = "lwsmf_import_started"
+    }
+
     private val worker = Executors.newSingleThreadExecutor()
     private val started = AtomicBoolean(false)
     @Volatile
@@ -29,8 +33,17 @@ class ShareTrampolineActivity : Activity() {
         super.onStop()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_STARTED, started.get())
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        if (savedInstanceState?.getBoolean(KEY_STARTED, false) == true) {
+            started.set(true)
+        }
 
         val currentIntent = intent
         if (currentIntent == null ||
@@ -82,6 +95,8 @@ class ShareTrampolineActivity : Activity() {
                     }
                 }
             }
+        } else {
+            finish()
         }
     }
 

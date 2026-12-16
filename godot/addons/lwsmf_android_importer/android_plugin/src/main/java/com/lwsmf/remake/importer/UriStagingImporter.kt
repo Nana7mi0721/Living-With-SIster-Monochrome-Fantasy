@@ -9,8 +9,10 @@ import android.os.StatFs
 import android.provider.OpenableColumns
 import android.util.Log
 import androidx.core.content.IntentCompat
+import org.json.JSONException
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.security.MessageDigest
 import java.util.Locale
@@ -156,24 +158,43 @@ internal object UriStagingImporter {
             warnings = warnings,
         )
 
-        synchronized(queueLock) {
-            val indexFile = File(stagingRoot, QUEUE_INDEX_FILE)
-            val existing = readBatchesLocked(indexFile)
-            existing.add(payload)
-            StagingSecurityPolicy.atomicWriteText(
-                indexFile,
-                StagingSecurityPolicy.batchesToJsonArrayString(existing),
-            )
+        try {
+            synchronized(queueLock) {
+                val indexFile = File(stagingRoot, QUEUE_INDEX_FILE)
+                appendBatchLocked(indexFile, payload)
+            }
+        } catch (e: IOException) {
+            batchDir.deleteRecursively()
+            runCatching { Log.w(TAG, "Aborted staging queue append due to I/O error", e) }
+            return null
         }
         return payload
+    }
+
+    internal fun appendBatchLocked(
+        indexFile: File,
+        payload: StagingSecurityPolicy.ImportBatchPayload,
+        readText: (File) -> String = { it.readText(Charsets.UTF_8) },
+    ) {
+        val existing = readBatchesLocked(indexFile, readText)
+        existing.add(payload)
+        StagingSecurityPolicy.atomicWriteText(
+            indexFile,
+            StagingSecurityPolicy.batchesToJsonArrayString(existing),
+        )
     }
 
     fun pollPendingBatchesJson(context: Context): String {
         val stagingRoot = File(context.applicationContext.cacheDir, STAGING_ROOT_NAME)
         val indexFile = File(stagingRoot, QUEUE_INDEX_FILE)
-        synchronized(queueLock) {
-            val batches = readBatchesLocked(indexFile)
-            return StagingSecurityPolicy.batchesToJsonArrayString(batches)
+        return try {
+            synchronized(queueLock) {
+                val batches = readBatchesLocked(indexFile)
+                StagingSecurityPolicy.batchesToJsonArrayString(batches)
+            }
+        } catch (e: IOException) {
+            runCatching { Log.w(TAG, "Transient I/O error polling pending_imports.json", e) }
+            "[]"
         }
     }
 
@@ -186,19 +207,24 @@ internal object UriStagingImporter {
         val indexFile = File(stagingRoot, QUEUE_INDEX_FILE)
         val batchDir = File(stagingRoot, cleanId)
 
-        val removed = synchronized(queueLock) {
-            val existing = readBatchesLocked(indexFile)
-            val before = existing.size
-            val remaining = existing.filter { it.batchId != cleanId }
-            if (remaining.size != before) {
-                StagingSecurityPolicy.atomicWriteText(
-                    indexFile,
-                    StagingSecurityPolicy.batchesToJsonArrayString(remaining),
-                )
-                true
-            } else {
-                false
+        val removed = try {
+            synchronized(queueLock) {
+                val existing = readBatchesLocked(indexFile)
+                val before = existing.size
+                val remaining = existing.filter { it.batchId != cleanId }
+                if (remaining.size != before) {
+                    StagingSecurityPolicy.atomicWriteText(
+                        indexFile,
+                        StagingSecurityPolicy.batchesToJsonArrayString(remaining),
+                    )
+                    true
+                } else {
+                    false
+                }
             }
+        } catch (e: IOException) {
+            runCatching { Log.w(TAG, "Aborted ackBatch due to transient I/O error", e) }
+            return false
         }
 
         if (batchDir.exists() && StagingSecurityPolicy.isWithinDirectory(batchDir, stagingRoot)) {
@@ -216,39 +242,47 @@ internal object UriStagingImporter {
         val cutoffMs = System.currentTimeMillis() - maxAgeMs
 
         var deleted = 0
-        synchronized(queueLock) {
-            val indexFile = File(stagingRoot, QUEUE_INDEX_FILE)
-            val activeIds = readBatchesLocked(indexFile).map { it.batchId }.toSet()
-            val children = stagingRoot.listFiles() ?: return 0
-            for (child in children) {
-                if (child.name == QUEUE_INDEX_FILE) {
-                    continue
-                }
-                if (child.name.startsWith("$QUEUE_INDEX_FILE.tmp.") && child.lastModified() < cutoffMs) {
-                    if (child.delete()) {
-                        deleted++
+        try {
+            synchronized(queueLock) {
+                val indexFile = File(stagingRoot, QUEUE_INDEX_FILE)
+                val activeIds = readBatchesLocked(indexFile).map { it.batchId }.toSet()
+                val children = stagingRoot.listFiles() ?: return 0
+                for (child in children) {
+                    if (child.name == QUEUE_INDEX_FILE) {
+                        continue
                     }
-                    continue
-                }
-                if (child.isDirectory && child.name !in activeIds && child.lastModified() < cutoffMs) {
-                    if (StagingSecurityPolicy.isWithinDirectory(child, stagingRoot) && child.deleteRecursively()) {
-                        deleted++
+                    if (child.name.startsWith("$QUEUE_INDEX_FILE.tmp.") && child.lastModified() < cutoffMs) {
+                        if (child.delete()) {
+                            deleted++
+                        }
+                        continue
+                    }
+                    if (child.isDirectory && child.name !in activeIds && child.lastModified() < cutoffMs) {
+                        if (StagingSecurityPolicy.isWithinDirectory(child, stagingRoot) && child.deleteRecursively()) {
+                            deleted++
+                        }
                     }
                 }
             }
+        } catch (e: IOException) {
+            runCatching { Log.w(TAG, "Aborted orphan cleanup due to transient I/O error", e) }
+            return 0
         }
         return deleted
     }
 
-    private fun readBatchesLocked(indexFile: File): MutableList<StagingSecurityPolicy.ImportBatchPayload> {
+    internal fun readBatchesLocked(
+        indexFile: File,
+        readText: (File) -> String = { it.readText(Charsets.UTF_8) },
+    ): MutableList<StagingSecurityPolicy.ImportBatchPayload> {
         if (!indexFile.isFile) {
             return mutableListOf()
         }
         return try {
-            val raw = indexFile.readText(Charsets.UTF_8)
+            val raw = readText(indexFile)
             StagingSecurityPolicy.parseBatchesJson(raw)
-        } catch (e: Exception) {
-            Log.w(TAG, "Corrupt pending_imports.json reset", e)
+        } catch (e: JSONException) {
+            runCatching { Log.w(TAG, "Corrupt pending_imports.json reset", e) }
             mutableListOf()
         }
     }

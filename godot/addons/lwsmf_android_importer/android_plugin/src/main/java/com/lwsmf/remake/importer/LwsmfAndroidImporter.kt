@@ -24,6 +24,22 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
+internal object AndroidDiagnosticRedactor {
+    private val ANDROID_DATA_USER_PATH_REGEX = Regex("""/data/user/\d+/[^/\s"'<>|:)\]]+""")
+    private val ANDROID_DATA_DATA_PATH_REGEX = Regex("""/data/data/[^/\s"'<>|:)\]]+""")
+    private val ANDROID_EMULATED_STORAGE_REGEX = Regex("""/storage/emulated/\d+""")
+
+    fun redactPaths(raw: String?): String {
+        if (raw.isNullOrEmpty()) {
+            return ""
+        }
+        var redacted = ANDROID_DATA_USER_PATH_REGEX.replace(raw, "<APP_DIR>")
+        redacted = ANDROID_DATA_DATA_PATH_REGEX.replace(redacted, "<APP_DIR>")
+        redacted = ANDROID_EMULATED_STORAGE_REGEX.replace(redacted, "<STORAGE>")
+        return redacted
+    }
+}
+
 internal class IoExecutorLifecycle(
     private val executorFactory: () -> ExecutorService = { Executors.newSingleThreadExecutor() },
 ) {
@@ -123,6 +139,10 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
 
     private fun submitIoTask(task: Runnable): Boolean = ioExecutorLifecycle.submit(task)
 
+    private fun emitSaveExportFailed(reason: String) {
+        emitSignal(SAVE_EXPORT_FAILED_SIGNAL, AndroidDiagnosticRedactor.redactPaths(reason))
+    }
+
     private fun isActivityUsable(currentActivity: Activity?): Boolean {
         return currentActivity != null && !currentActivity.isFinishing && !currentActivity.isDestroyed
     }
@@ -157,13 +177,13 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
     fun export_via_sharesheet(sourcePath: String, displayName: String, chooserTitle: String): Boolean {
         val currentActivity = activity
         if (!isActivityUsable(currentActivity)) {
-            emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "Android Activity 不可用")
+            emitSaveExportFailed("Android Activity 不可用")
             return false
         }
         val activeActivity = currentActivity!!
         val sourceFile = File(sourcePath)
         if (!sourceFile.isFile || sourceFile.length() <= 0L) {
-            emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "导出源文件不存在或为空")
+            emitSaveExportFailed("导出源文件不存在或为空")
             return false
         }
 
@@ -176,14 +196,14 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
             try {
                 val exportsDir = File(appCtx.cacheDir, SAVE_EXPORTS_DIR_NAME)
                 if (!exportsDir.exists() && !exportsDir.mkdirs() && !exportsDir.isDirectory) {
-                    emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "创建分享暂存根目录失败")
+                    emitSaveExportFailed("创建分享暂存根目录失败")
                     return@submitIoTask
                 }
                 cleanupExpiredSaveExports(exportsDir)
 
                 val stagedFile = StagingSecurityPolicy.prepareSharesheetStagedFile(exportsDir, safeName)
                 if (stagedFile == null) {
-                    emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "创建分享暂存批次目录失败或路径越界")
+                    emitSaveExportFailed("创建分享暂存批次目录失败或路径越界")
                     return@submitIoTask
                 }
                 copyFileStream(sourceFile, stagedFile)
@@ -204,22 +224,24 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
 
                 activeActivity.runOnUiThread {
                     if (!isActivityUsable(activeActivity)) {
-                        emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "Android Activity 正在退出，无法打开分享面板")
+                        emitSaveExportFailed("Android Activity 正在退出，无法打开分享面板")
                         return@runOnUiThread
                     }
                     try {
                         activeActivity.startActivity(chooserIntent)
                         emitSignal(SAVE_EXPORTED_SIGNAL, "已打开系统分享面板：$safeName")
                     } catch (e: Exception) {
-                        emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "打开系统分享面板失败：${e.message ?: "unknown"}")
+                        val detail = e.message?.takeIf { it.isNotBlank() } ?: "unknown"
+                        emitSaveExportFailed("打开系统分享面板失败：$detail")
                     }
                 }
             } catch (e: Exception) {
-                emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "准备分享文件失败：${e.message ?: "unknown"}")
+                val detail = e.message?.takeIf { it.isNotBlank() } ?: "unknown"
+                emitSaveExportFailed("准备分享文件失败：$detail")
             }
         }
         if (!submitted) {
-            emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "导入导出服务已关闭")
+            emitSaveExportFailed("导入导出服务已关闭")
             return false
         }
         return true
@@ -229,13 +251,13 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
     fun export_to_local_storage(sourcePath: String, displayName: String): Boolean {
         val currentActivity = activity
         if (!isActivityUsable(currentActivity)) {
-            emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "Android Activity 不可用")
+            emitSaveExportFailed("Android Activity 不可用")
             return false
         }
         val activeActivity = currentActivity!!
         val sourceFile = File(sourcePath)
         if (!sourceFile.isFile || sourceFile.length() <= 0L) {
-            emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "导出源文件不存在或为空")
+            emitSaveExportFailed("导出源文件不存在或为空")
             return false
         }
 
@@ -261,16 +283,17 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
                     exportViaMediaStoreDownloads(appCtx, pending)
                 }
                 if (!ok) {
-                    emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "导入导出服务已关闭")
+                    emitSaveExportFailed("导入导出服务已关闭")
                 }
                 ok
             } else {
-                emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "当前系统不支持文档保存器")
+                emitSaveExportFailed("当前系统不支持文档保存器")
                 false
             }
         } catch (e: SecurityException) {
             pendingLocalExport.compareAndSet(pending, null)
-            emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "无法启动文档保存器：${e.message ?: "SecurityException"}")
+            val detail = e.message?.takeIf { it.isNotBlank() } ?: "SecurityException"
+            emitSaveExportFailed("无法启动文档保存器：$detail")
             false
         }
     }
@@ -295,11 +318,11 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
         if (requestCode == REQUEST_CODE_EXPORT_SAF) {
             val pending = pendingLocalExport.getAndSet(null)
             if (resultCode != Activity.RESULT_OK || data?.data == null) {
-                emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "已取消保存")
+                emitSaveExportFailed("已取消保存")
                 return
             }
             if (pending == null) {
-                emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "导出上下文已失效")
+                emitSaveExportFailed("导出上下文已失效")
                 return
             }
             val destUri = data.data!!
@@ -307,7 +330,7 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
             if (!submitIoTask {
                     writeExportToContentUri(ctx, pending, destUri)
                 }) {
-                emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "导入导出服务已关闭")
+                emitSaveExportFailed("导入导出服务已关闭")
             }
             return
         }
@@ -328,7 +351,7 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
     private fun writeExportToContentUri(context: Context, pending: PendingLocalExport, destUri: Uri) {
         val sourceFile = File(pending.sourcePath)
         if (!sourceFile.isFile) {
-            emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "导出源文件不存在")
+            emitSaveExportFailed("导出源文件不存在")
             return
         }
         try {
@@ -349,18 +372,19 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
             }
             emitSignal(SAVE_EXPORTED_SIGNAL, "已保存到手机目录：${pending.safeName}")
         } catch (e: Exception) {
-            emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "写入目标文件失败：${e.message ?: "unknown"}")
+            val detail = e.message?.takeIf { it.isNotBlank() } ?: "unknown"
+            emitSaveExportFailed("写入目标文件失败：$detail")
         }
     }
 
     private fun exportViaMediaStoreDownloads(context: Context, pending: PendingLocalExport) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "MediaStore 下载回退仅支持 Android 10+")
+            emitSaveExportFailed("MediaStore 下载回退仅支持 Android 10+")
             return
         }
         val sourceFile = File(pending.sourcePath)
         if (!sourceFile.isFile) {
-            emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "导出源文件不存在")
+            emitSaveExportFailed("导出源文件不存在")
             return
         }
         val resolver = context.contentResolver
@@ -396,7 +420,8 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
             if (insertedUri != null) {
                 runCatching { resolver.delete(insertedUri, null, null) }
             }
-            emitSignal(SAVE_EXPORT_FAILED_SIGNAL, "保存至下载目录失败：${e.message ?: "unknown"}")
+            val detail = e.message?.takeIf { it.isNotBlank() } ?: "unknown"
+            emitSaveExportFailed("保存至下载目录失败：$detail")
         }
     }
 

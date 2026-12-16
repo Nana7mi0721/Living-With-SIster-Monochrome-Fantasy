@@ -50,7 +50,7 @@
         <!-- Never declare android:screenOrientation here to avoid Android 8.0 translucent crash. -->
         <activity
             android:name="com.lwsmf.remake.importer.ShareTrampolineActivity"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|fontScale|locale|layoutDirection|density"
             android:exported="true"
             android:excludeFromRecents="true"
             android:taskAffinity=""
