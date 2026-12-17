@@ -388,6 +388,9 @@ public partial class PresentationTest : Node
         // 18. Presentation audit regressions: Image header pre-validation, JSON-escaped UNC redaction, ModVfsBridge.DeleteMod & ReadImage,
         //     ImportStagingQueue quotas/reserved names/lock-free validation, AdvanceFrame fault reason, and LanPeerClient timeout.
         TestRound4PresentationAuditRegressions(harness, bridge, uiStub);
+
+        // 19. LAN SSRF allowlist, staging quota ledger & active lease, HTTP smuggling, per-IP cap, and discovery protections.
+        TestRound5LanSecurityRegressions();
     }
 
     private void TestLanPeerClientCancelHungStream()
@@ -399,7 +402,7 @@ public partial class PresentationTest : Node
         using var pullStreamHung = new ManualResetEventSlim(false);
         using var peerObservedClose = new ManualResetEventSlim(false);
         Task? serverTask = null;
-        var client = new LanPeerClient();
+        var client = new LanPeerClient { AllowLoopbackForTesting = true };
         try
         {
             listener.Start();
@@ -507,7 +510,7 @@ public partial class PresentationTest : Node
         using var serverCts = new CancellationTokenSource();
         int pullRequests = 0;
         Task? serverTask = null;
-        var client = new LanPeerClient();
+        var client = new LanPeerClient { AllowLoopbackForTesting = true };
         try
         {
             listener.Start();
@@ -762,36 +765,61 @@ public partial class PresentationTest : Node
         var client = new LanPeerClient();
         try
         {
+            // Default policy strictly enforces RFC1918 IPv4: rejects loopback, link-local, public, and IPv6 targets.
+            Check(!client.StartPullFromPeer("127.0.0.1", 18080, "123456", stageRoot) && !client.IsPulling(),
+                "StartPullFromPeer must reject 127.0.0.1 by default");
+            _ = client.PollPullResult();
+            Check(!client.StartPullFromPeer("169.254.169.254", 18080, "123456", stageRoot) && !client.IsPulling(),
+                "StartPullFromPeer must reject link-local metadata IP 169.254.169.254");
+            _ = client.PollPullResult();
+            Check(!client.StartPullFromPeer("8.8.8.8", 18080, "123456", stageRoot) && !client.IsPulling(),
+                "StartPullFromPeer must reject public IPv4 8.8.8.8");
+            _ = client.PollPullResult();
             bool startedZone = client.StartPullFromPeer("fe80::1%12", 18080, "123456", stageRoot);
-            Check(startedZone, "StartPullFromPeer should accept Zone-ID IPv6 syntax and attempt execution");
+            Check(!startedZone && !client.IsPulling(),
+                "StartPullFromPeer must reject IPv6 Zone-ID target immediately");
+            var zoneResult = client.PollPullResult();
+            Check(zoneResult.Count > 0 && !zoneResult["ok"].AsBool()
+                && !string.IsNullOrEmpty(zoneResult["error"].AsString()),
+                "Rejected IPv6 target must record failure result cleanly");
 
-            Godot.Collections.Dictionary? zoneResult = null;
+            // Enabling loopback for local tests still blocks non-loopback non-RFC1918 targets,
+            // and resets _inFlight cleanly on async connect failure to a closed loopback port.
+            client.AllowLoopbackForTesting = true;
+            Check(!client.StartPullFromPeer("169.254.169.254", 18080, "123456", stageRoot),
+                "AllowLoopbackForTesting must never relax link-local 169.254.169.254");
+            _ = client.PollPullResult();
+            Check(!client.StartPullFromPeer("fe80::1%12", 18080, "123456", stageRoot),
+                "AllowLoopbackForTesting must never relax IPv6");
+            _ = client.PollPullResult();
+
+            var probeListener = new TcpListener(IPAddress.Loopback, 0);
+            probeListener.Start();
+            int unusedPort = ((IPEndPoint)probeListener.LocalEndpoint).Port;
+            probeListener.Stop();
+
+            bool startedClosed = client.StartPullFromPeer("127.0.0.1", unusedPort, "123456", stageRoot);
+            Check(startedClosed, "StartPullFromPeer with AllowLoopbackForTesting must attempt closed loopback port");
+
+            Godot.Collections.Dictionary? closedResult = null;
             var deadline = DateTime.UtcNow.AddSeconds(8);
             while (DateTime.UtcNow < deadline)
             {
                 Godot.Collections.Dictionary polled = client.PollPullResult();
                 if (polled.Count > 0)
                 {
-                    zoneResult = polled;
+                    closedResult = polled;
                     break;
                 }
                 Thread.Sleep(20);
             }
-
-            Check(zoneResult != null && !zoneResult["ok"].AsBool()
-                && !string.IsNullOrEmpty(zoneResult["error"].AsString()),
-                "Zone-ID IPv6 pull failure must report an error result instead of crashing background task");
-            Check(!client.IsPulling(),
-                "Zone-ID IPv6 pull failure must reset IsPulling/_inFlight to false");
-
-            // Find an unused loopback port and verify a subsequent pull can start cleanly.
-            var probeListener = new TcpListener(IPAddress.Loopback, 0);
-            probeListener.Start();
-            int unusedPort = ((IPEndPoint)probeListener.LocalEndpoint).Port;
-            probeListener.Stop();
+            Check(closedResult != null && !closedResult["ok"].AsBool()
+                && !string.IsNullOrEmpty(closedResult["error"].AsString()),
+                "Async connect failure on closed loopback port must report error result");
+            Check(!client.IsPulling(), "Async connect failure must reset IsPulling/_inFlight to false");
 
             bool restarted = client.StartPullFromPeer("127.0.0.1", unusedPort, "123456", stageRoot);
-            Check(restarted, "Subsequent StartPullFromPeer must succeed after Zone-ID IPv6 pull failure");
+            Check(restarted, "Subsequent StartPullFromPeer must succeed after async connect failure");
             client.CancelPull();
         }
         finally
@@ -1575,7 +1603,7 @@ public partial class PresentationTest : Node
         var listener = new TcpListener(IPAddress.Loopback, 0);
         using var serverCts = new CancellationTokenSource();
         Task? serverTask = null;
-        var client = new LanPeerClient();
+        var client = new LanPeerClient { AllowLoopbackForTesting = true };
         try
         {
             listener.Start();
@@ -1770,5 +1798,282 @@ public partial class PresentationTest : Node
         BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(14, 2), (ushort)height);
         buf[16] = 32;
         return buf;
+    }
+
+    private void TestRound5LanSecurityRegressions()
+    {
+        // 1. LanNetworkInterfaceResolver strict RFC1918 allowlist (rejects public, CGNAT, link-local, loopback).
+        var mixedNics = new[]
+        {
+            new LanSaveUploadServer.LanAdapterDescriptor("eth0", "Public", "8.8.8.8", true, false, false, true, true),
+            new LanSaveUploadServer.LanAdapterDescriptor("eth1", "CGNAT", "100.64.0.10", true, false, false, true, true),
+            new LanSaveUploadServer.LanAdapterDescriptor("eth2", "LinkLocal", "169.254.10.2", true, false, false, true, false),
+            new LanSaveUploadServer.LanAdapterDescriptor("eth3", "Loopback", "127.0.0.1", true, false, false, true, false),
+            new LanSaveUploadServer.LanAdapterDescriptor("eth4", "Private172", "172.16.5.20", true, false, false, true, true),
+            new LanSaveUploadServer.LanAdapterDescriptor("eth5", "Outside172", "172.32.5.20", true, false, false, true, true),
+        };
+        var picked = LanSaveUploadServer.SelectPreferredLanCandidates(mixedNics, isAndroid: false, isIos: false);
+        Check(picked.Count == 1 && picked[0].Ip == "172.16.5.20",
+            $"SelectPreferredLanCandidates must enforce strict RFC1918 allowlist (got count={picked.Count})");
+
+        var extParsed = LanSaveUploadServer.ParseExternalLanCandidatesJson("[\"8.8.8.8\",\"169.254.169.254\",\"127.0.0.1\",\"100.64.1.2\",\"192.168.10.5\"]");
+        Check(extParsed.Count == 1 && extParsed[0].Ip == "192.168.10.5",
+            "ParseExternalLanCandidatesJson must reject non-RFC1918 IPs");
+
+        var bcastTargets = LanSaveUploadServer.GetActiveSubnetBroadcastTargets("[\"8.8.8.8\",\"169.254.1.1\",\"192.168.88.5\"]");
+        Check(!bcastTargets.Any(t => !LanPeerDiscoveryProtocol.IsRfc1918Ipv4(t.LocalIp) || !LanPeerDiscoveryProtocol.IsRfc1918Ipv4(t.BroadcastIp)),
+            "GetActiveSubnetBroadcastTargets must never emit public/link-local broadcast targets");
+
+        // 2. LanPeerDiscovery rejects non-RFC1918 targets by default & enforces rate limits.
+        var disc = new LanPeerDiscovery();
+        try
+        {
+            Check(disc.Start(18090, 1, "ProbeTest", "windows", "0.1.1", "", 0),
+                "LanPeerDiscovery.Start must succeed on ephemeral UDP port");
+            Check(!disc.SendUnicastProbe("8.8.8.8"), "SendUnicastProbe must reject public IP");
+            Check(!disc.SendUnicastProbe("169.254.169.254"), "SendUnicastProbe must reject link-local IP");
+            Check(!disc.SendUnicastProbe("127.0.0.1"), "SendUnicastProbe must reject 127.0.0.1 by default");
+            Check(!disc.SendUnicastProbe("::1"), "SendUnicastProbe must reject IPv6");
+            Check(!disc.SendUnicastProbe("fe80::1%12"), "SendUnicastProbe must reject zone-ID IPv6");
+
+            int inboundAllowed = 0;
+            for (int i = 0; i < 200; i++)
+            {
+                if (disc.TryConsumeGlobalInboundBudget(10_000)) inboundAllowed++;
+            }
+            Check(inboundAllowed > 0 && inboundAllowed <= 120,
+                $"Global inbound discovery rate limiter must cap flood (allowed={inboundAllowed})");
+
+            int replyAllowed = 0;
+            for (int i = 0; i < 50; i++)
+            {
+                if (disc.TryConsumeGlobalReplyBudget(10_000)) replyAllowed++;
+            }
+            Check(replyAllowed > 0 && replyAllowed <= 20,
+                $"Global discovery reply rate limiter must cap flood (allowed={replyAllowed})");
+        }
+        finally
+        {
+            disc.Stop();
+            disc.Dispose();
+        }
+
+        // 3. ImportStagingQueue: atomic quota reservation across 8 concurrent uploads + active lease protection against CleanupOrphanStagingDirs(0).
+        string quotaRoot = Path.Combine(Path.GetTempPath(), "lwsmf-r5-quota-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(quotaRoot);
+        long? prevOverride = ImportStagingQueue.MaxTotalStagingBytesOverrideForTesting;
+        try
+        {
+            ImportStagingQueue.MaxTotalStagingBytesOverrideForTesting = 1024L * 1024L;
+            using (var leaseRes = AcquireLeaseOrFail(quotaRoot, "active_leased_batch", out bool leaseOk))
+            {
+                Check(leaseOk && leaseRes != null, "TryAcquireBatchLease must succeed for active_leased_batch");
+                string leasedDir = Path.Combine(quotaRoot, "active_leased_batch");
+                Directory.CreateDirectory(leasedDir);
+                File.WriteAllBytes(Path.Combine(leasedDir, "partial.bin"), new byte[1024]);
+                string unleasedDir = Path.Combine(quotaRoot, "stale_unleased_batch");
+                Directory.CreateDirectory(unleasedDir);
+                File.WriteAllBytes(Path.Combine(unleasedDir, "orphan.bin"), new byte[512]);
+
+                var q = new ImportStagingQueue();
+                q.SetStagingRoot(quotaRoot);
+                int cleaned = q.CleanupOrphanStagingDirs(0);
+                Check(cleaned == 1 && Directory.Exists(leasedDir) && !Directory.Exists(unleasedDir),
+                    $"CleanupOrphanStagingDirs(0) must preserve actively leased batch while deleting unleased orphan (cleaned={cleaned})");
+            }
+
+            // 8 concurrent uploads of 256 KiB each against 1 MiB cap -> at most 4 can succeed, total bytes <= 1 MiB.
+            var tasks = new Task<StagingOperationResult>[8];
+            byte[] chunk256k = new byte[256 * 1024];
+            for (int i = 0; i < 8; i++)
+            {
+                string bid = $"conc_{i:D2}";
+                tasks[i] = Task.Run(() =>
+                {
+                    using var ms = new MemoryStream(chunk256k, writable: false);
+                    return ImportStagingQueue.StageStreamAsyncWithResult(
+                        ms,
+                        quotaRoot,
+                        bid,
+                        "save_01.json",
+                        "application/octet-stream",
+                        expectedBytes: -1,
+                        CancellationToken.None,
+                        TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+                });
+            }
+            Task.WaitAll(tasks);
+            int okCount = tasks.Count(t => t.Result.Ok);
+            int quotaRejectCount = tasks.Count(t => !t.Result.Ok && t.Result.FailureKind == StagingFailureKind.TotalQuotaExceeded);
+            long totalStaged = tasks.Where(t => t.Result.Ok && t.Result.StagedFile != null).Sum(t => t.Result.StagedFile!.SizeBytes);
+            Check(okCount <= 4 && totalStaged <= 1024L * 1024L && quotaRejectCount >= 4,
+                $"8 concurrent uploads must respect 1 MiB global reservation ledger (ok={okCount}, quotaReject={quotaRejectCount}, bytes={totalStaged})");
+        }
+        finally
+        {
+            ImportStagingQueue.MaxTotalStagingBytesOverrideForTesting = prevOverride;
+            try { Directory.Delete(quotaRoot, true); } catch (IOException) { }
+        }
+
+        // 4. LanHttpProtocol smuggling guards + LanSaveUploadServer per-IP concurrency cap + .pull_tmp sibling path.
+        Check(!LanSaveUploadServer.TryParseHttpHeaders(
+            "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nContent-Length: 5",
+            out _, out _, out _, out _),
+            "TryParseHttpHeaders must reject duplicate Content-Length");
+        Check(!LanSaveUploadServer.TryParseHttpHeaders(
+            "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5",
+            out _, out _, out _, out _),
+            "TryParseHttpHeaders must reject Transfer-Encoding + Content-Length coexistence");
+        Check(!LanSaveUploadServer.TryParseHttpHeaders(
+            "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length : 5",
+            out _, out _, out _, out _),
+            "TryParseHttpHeaders must reject whitespace before header colon");
+
+        string srvStageRoot = Path.Combine(Path.GetTempPath(), "lwsmf-r5-srv-" + Guid.NewGuid().ToString("N"));
+        string pullTemp = ImportStagingQueue.GetPullTempDirectory(srvStageRoot);
+        Check(!ImportStagingQueue.IsPathInsideDirectory(pullTemp, srvStageRoot),
+            "GetPullTempDirectory must place pull temp directory outside stagingRoot");
+
+        Directory.CreateDirectory(srvStageRoot);
+        var srv = new LanSaveUploadServer();
+        srv.SetStagingRoot(srvStageRoot);
+        var heldSockets = new List<TcpClient>();
+        try
+        {
+            var start = srv.StartServer();
+            Check(start["ok"].AsBool(), "LanSaveUploadServer.StartServer must succeed for LAN security tests");
+            int port = start["port"].AsInt32();
+
+            // Smuggling over live TCP returns 400.
+            string smuggleResp = SendRawHttpRequest("127.0.0.1", port,
+                "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            Check(smuggleResp.StartsWith("HTTP/1.1 400 ", StringComparison.Ordinal),
+                $"TE+CL smuggling must return 400 Bad Request (got: {smuggleResp.Split('\n')[0].Trim()})");
+
+            // Per-IP concurrency cap (3): 4th idle connection from 127.0.0.1 receives 503 immediately without reading headers.
+            for (int i = 0; i < 3; i++)
+            {
+                var c = new TcpClient();
+                c.Connect(IPAddress.Loopback, port);
+                heldSockets.Add(c);
+            }
+            Thread.Sleep(40);
+            using (var fourth = new TcpClient())
+            {
+                fourth.Connect(IPAddress.Loopback, port);
+                fourth.ReceiveTimeout = 2000;
+                using NetworkStream ns = fourth.GetStream();
+                byte[] buf = new byte[1024];
+                int n = ns.Read(buf, 0, buf.Length);
+                string fourthResp = Encoding.ASCII.GetString(buf, 0, Math.Max(0, n));
+                Check(fourthResp.StartsWith("HTTP/1.1 503 ", StringComparison.Ordinal),
+                    $"4th concurrent connection from same IP must get 503 before headers (got: '{fourthResp.Split('\n')[0].Trim()}')");
+            }
+        }
+        finally
+        {
+            foreach (var c in heldSockets)
+            {
+                try { c.Dispose(); } catch { }
+            }
+            srv.StopServer();
+            srv.Dispose();
+            try { Directory.Delete(srvStageRoot, true); } catch (IOException) { }
+            try { if (Directory.Exists(pullTemp)) Directory.Delete(pullTemp, true); } catch (IOException) { }
+        }
+
+        // 5. LanPeerClient rejects non-ZIP payload returned by /api/pull/saves.zip.
+        TestLanPeerClientRejectsNonZipPayload();
+    }
+
+    private static StagingBatchLease? AcquireLeaseOrFail(string root, string batchId, out bool ok)
+    {
+        var res = ImportStagingQueue.TryAcquireBatchLease(root, batchId, out StagingBatchLease? lease);
+        ok = res.Ok;
+        return lease;
+    }
+
+    private void TestLanPeerClientRejectsNonZipPayload()
+    {
+        string stageRoot = Path.Combine(Path.GetTempPath(), "lwsmf-r5-nonzip-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(stageRoot);
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        using var serverCts = new CancellationTokenSource();
+        Task? serverTask = null;
+        var client = new LanPeerClient { AllowLoopbackForTesting = true };
+        try
+        {
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            serverTask = Task.Run(async () =>
+            {
+                while (!serverCts.IsCancellationRequested)
+                {
+                    TcpClient? accepted = null;
+                    try
+                    {
+                        accepted = await listener.AcceptTcpClientAsync(serverCts.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception)
+                    {
+                        break;
+                    }
+                    _ = Task.Run(async () =>
+                    {
+                        using TcpClient conn = accepted;
+                        try
+                        {
+                            using NetworkStream ns = conn.GetStream();
+                            string req = await ReadHttpRequestHeadAsync(ns, serverCts.Token).ConfigureAwait(false);
+                            if (req.Contains("/api/meta", StringComparison.Ordinal))
+                            {
+                                byte[] body = "{\"device_name\":\"FakeZipPeer\",\"save_count\":1}"u8.ToArray();
+                                byte[] hdr = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
+                                await ns.WriteAsync(hdr, serverCts.Token).ConfigureAwait(false);
+                                await ns.WriteAsync(body, serverCts.Token).ConfigureAwait(false);
+                            }
+                            else if (req.Contains("/api/pull/saves.zip", StringComparison.Ordinal))
+                            {
+                                byte[] fakeBody = "{\"not\":\"a_zip\"}"u8.ToArray();
+                                byte[] hdr = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {fakeBody.Length}\r\nConnection: close\r\n\r\n");
+                                await ns.WriteAsync(hdr, serverCts.Token).ConfigureAwait(false);
+                                await ns.WriteAsync(fakeBody, serverCts.Token).ConfigureAwait(false);
+                            }
+                        }
+                        catch (Exception)
+                        {
+                        }
+                    }, CancellationToken.None);
+                }
+            }, CancellationToken.None);
+
+            Check(client.StartPullFromPeer("127.0.0.1", port, "123456", stageRoot),
+                "StartPullFromPeer must start for non-ZIP validation test");
+            Godot.Collections.Dictionary? res = null;
+            DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline)
+            {
+                var polled = client.PollPullResult();
+                if (polled.Count > 0)
+                {
+                    res = polled;
+                    break;
+                }
+                Thread.Sleep(20);
+            }
+            Check(res != null && !res["ok"].AsBool() && res["error"].AsString().Contains("ZIP", StringComparison.Ordinal),
+                $"LanPeerClient must reject non-ZIP pull archive (got ok={res?["ok"]} err={res?["error"]})");
+            Check(Directory.GetDirectories(stageRoot).Length == 0,
+                "Rejected non-ZIP pull must clean up staging batch directory");
+        }
+        finally
+        {
+            client.CancelPull();
+            client.Dispose();
+            serverCts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { serverTask?.Wait(1000); } catch { }
+            try { Directory.Delete(stageRoot, true); } catch (IOException) { }
+        }
     }
 }

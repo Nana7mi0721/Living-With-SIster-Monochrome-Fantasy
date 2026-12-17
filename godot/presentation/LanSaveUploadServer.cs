@@ -29,6 +29,7 @@ public partial class LanSaveUploadServer : RefCounted
     private const int MaxPartHeaderBytes = 16 * 1024;
     private const int MaxFormFieldBytes = 64 * 1024;
     private const int MaxConcurrentClients = 8;
+    private const int MaxConcurrentClientsPerIp = 3;
     private const int MaxConcurrentPulls = 2;
     private const int MaxNonFileMultipartFields = 32;
     private const int MaxChunkedUploadTotalSeconds = 180;
@@ -48,6 +49,7 @@ public partial class LanSaveUploadServer : RefCounted
     private readonly ConcurrentDictionary<int, TcpClient> _activeClients = new();
     private readonly ConcurrentDictionary<int, Task> _clientTasks = new();
     private readonly SemaphoreSlim _clientSlots = new(MaxConcurrentClients, MaxConcurrentClients);
+    private readonly SemaphoreSlim _fastRejectSlots = new(8, 8);
     private readonly SemaphoreSlim _pullSlots = new(MaxConcurrentPulls, MaxConcurrentPulls);
     private readonly List<(string Ip, string Source)> _externalLanCandidates = new();
     private readonly AuthFailureTracker _authFailures = new();
@@ -61,7 +63,7 @@ public partial class LanSaveUploadServer : RefCounted
     private int _port;
     private int _clientIdSeq;
     private int _uploadedCount;
-    private long _lastActivityUtcMs;
+    private long _lastActivityTicksMs;
     private long _idleTimeoutMs = DefaultIdleTimeoutSeconds * 1000L;
     private int _headerReadTimeoutMs = SocketIoTimeoutMs;
     private long _maxHttpRequestBytes = DefaultMaxHttpRequestBytes;
@@ -185,7 +187,9 @@ public partial class LanSaveUploadServer : RefCounted
                 _resolvedStagingRoot = _stagingQueue.GetStagingRoot();
                 TouchActivity();
 
-                _acceptTask = Task.Run(() => AcceptLoopAsync(listener, cts));
+                var perIpCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+                var perIpGate = new object();
+                _acceptTask = Task.Run(() => AcceptLoopAsync(listener, cts, perIpCounts, perIpGate));
                 _watchdogTask = Task.Run(() => WatchdogLoopAsync(cts.Token));
 
                 List<(string Ip, string Source)> candidates = GetEffectiveLanCandidatesUnsafe();
@@ -406,6 +410,7 @@ public partial class LanSaveUploadServer : RefCounted
         {
             StopServer();
             _clientSlots.Dispose();
+            _fastRejectSlots.Dispose();
             _pullSlots.Dispose();
         }
         base.Dispose(disposing);
@@ -493,14 +498,14 @@ public partial class LanSaveUploadServer : RefCounted
 
     private void TouchActivity()
     {
-        Interlocked.Exchange(ref _lastActivityUtcMs, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        Interlocked.Exchange(ref _lastActivityTicksMs, System.Environment.TickCount64);
     }
 
     private void CheckIdleTimeout()
     {
         long timeoutMs = Interlocked.Read(ref _idleTimeoutMs);
-        long lastMs = Interlocked.Read(ref _lastActivityUtcMs);
-        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        long lastMs = Interlocked.Read(ref _lastActivityTicksMs);
+        long nowMs = System.Environment.TickCount64;
         if (nowMs - lastMs < timeoutMs)
         {
             return;
@@ -513,8 +518,8 @@ public partial class LanSaveUploadServer : RefCounted
             {
                 return;
             }
-            long recheckLast = Interlocked.Read(ref _lastActivityUtcMs);
-            long recheckNow = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            long recheckLast = Interlocked.Read(ref _lastActivityTicksMs);
+            long recheckNow = System.Environment.TickCount64;
             if (recheckNow - recheckLast >= Interlocked.Read(ref _idleTimeoutMs))
             {
                 _timedOut = true;
@@ -544,7 +549,120 @@ public partial class LanSaveUploadServer : RefCounted
         }
     }
 
-    private async Task AcceptLoopAsync(TcpListener listener, CancellationTokenSource serverCts)
+    private static string ExtractRemoteIp(TcpClient client)
+    {
+        try
+        {
+            if (client.Client.RemoteEndPoint is IPEndPoint endpoint)
+            {
+                IPAddress addr = endpoint.Address.IsIPv4MappedToIPv6
+                    ? endpoint.Address.MapToIPv4()
+                    : endpoint.Address;
+                return addr.ToString();
+            }
+        }
+        catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+        {
+        }
+        return "unknown";
+    }
+
+    private static bool TryAcquirePerIpSlot(Dictionary<string, int> perIpCounts, object perIpGate, string remoteIp)
+    {
+        lock (perIpGate)
+        {
+            perIpCounts.TryGetValue(remoteIp, out int count);
+            if (count >= MaxConcurrentClientsPerIp)
+            {
+                return false;
+            }
+            perIpCounts[remoteIp] = count + 1;
+            return true;
+        }
+    }
+
+    private static void ReleasePerIpSlot(Dictionary<string, int> perIpCounts, object perIpGate, string remoteIp)
+    {
+        lock (perIpGate)
+        {
+            if (!perIpCounts.TryGetValue(remoteIp, out int count))
+            {
+                return;
+            }
+            if (count <= 1)
+            {
+                perIpCounts.Remove(remoteIp);
+            }
+            else
+            {
+                perIpCounts[remoteIp] = count - 1;
+            }
+        }
+    }
+
+    private void DispatchFastReject(TcpClient client, int statusCode, long retryAfterMs, CancellationToken ct)
+    {
+        bool acquired;
+        try
+        {
+            acquired = _fastRejectSlots.Wait(0);
+        }
+        catch (ObjectDisposedException)
+        {
+            try { client.Close(); } catch { }
+            return;
+        }
+        if (!acquired)
+        {
+            try { client.Close(); } catch { }
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                client.NoDelay = true;
+                client.SendTimeout = 1000;
+                using NetworkStream stream = client.GetStream();
+                using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                writeCts.CancelAfter(1000);
+                if (statusCode == 429)
+                {
+                    await WriteRateLimitResponseAsync(stream, json: false, retryAfterMs, writeCts.Token).ConfigureAwait(false);
+                }
+                else
+                {
+                    await WriteTextResponseAsync(stream, 503, "Service Unavailable", "503 Service Unavailable: 同一设备并发连接数过多", writeCts.Token).ConfigureAwait(false);
+                }
+                try
+                {
+                    client.Client.Shutdown(SocketShutdown.Send);
+                    using var drainCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    drainCts.CancelAfter(50);
+                    byte[] discard = new byte[1024];
+                    await stream.ReadAsync(discard, drainCts.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or IOException or SocketException or ObjectDisposedException)
+                {
+                }
+            }
+            catch (Exception)
+            {
+            }
+            finally
+            {
+                try { client.Close(); } catch { }
+                try { _fastRejectSlots.Release(); } catch (ObjectDisposedException) { }
+            }
+        }, CancellationToken.None);
+    }
+
+    private async Task AcceptLoopAsync(
+        TcpListener listener,
+        CancellationTokenSource serverCts,
+        Dictionary<string, int> perIpCounts,
+        object perIpGate)
     {
         CancellationToken ct = serverCts.Token;
         while (!ct.IsCancellationRequested)
@@ -568,6 +686,20 @@ public partial class LanSaveUploadServer : RefCounted
                 continue;
             }
 
+            string remoteIp = ExtractRemoteIp(client);
+            long retryAfterMs = _authFailures.RemainingLockoutMs(remoteIp);
+            if (retryAfterMs > 0)
+            {
+                DispatchFastReject(client, 429, retryAfterMs, ct);
+                continue;
+            }
+
+            if (!TryAcquirePerIpSlot(perIpCounts, perIpGate, remoteIp))
+            {
+                DispatchFastReject(client, 503, 0, ct);
+                continue;
+            }
+
             bool acquired;
             try
             {
@@ -575,16 +707,19 @@ public partial class LanSaveUploadServer : RefCounted
             }
             catch (OperationCanceledException)
             {
+                ReleasePerIpSlot(perIpCounts, perIpGate, remoteIp);
                 try { client.Close(); } catch { }
                 break;
             }
             catch (ObjectDisposedException)
             {
+                ReleasePerIpSlot(perIpCounts, perIpGate, remoteIp);
                 try { client.Close(); } catch { }
                 break;
             }
             if (!acquired)
             {
+                ReleasePerIpSlot(perIpCounts, perIpGate, remoteIp);
                 try { client.Close(); } catch { }
                 continue;
             }
@@ -597,7 +732,9 @@ public partial class LanSaveUploadServer : RefCounted
                 if (!ct.IsCancellationRequested && ReferenceEquals(_cts, serverCts))
                 {
                     _activeClients[clientId] = client;
-                    Task clientTask = Task.Run(() => HandleClientSafeAsync(clientId, client, ct, registered.Task), CancellationToken.None);
+                    Task clientTask = Task.Run(
+                        () => HandleClientSafeAsync(clientId, client, remoteIp, perIpCounts, perIpGate, ct, registered.Task),
+                        CancellationToken.None);
                     _clientTasks[clientId] = clientTask;
                     acceptedIntoActive = true;
                 }
@@ -605,6 +742,7 @@ public partial class LanSaveUploadServer : RefCounted
             registered.TrySetResult();
             if (!acceptedIntoActive)
             {
+                ReleasePerIpSlot(perIpCounts, perIpGate, remoteIp);
                 try { client.Close(); } catch { }
                 try { _clientSlots.Release(); } catch (ObjectDisposedException) { }
                 break;
@@ -612,27 +750,20 @@ public partial class LanSaveUploadServer : RefCounted
         }
     }
 
-    private async Task HandleClientSafeAsync(int clientId, TcpClient client, CancellationToken ct, Task registeredTask)
+    private async Task HandleClientSafeAsync(
+        int clientId,
+        TcpClient client,
+        string remoteIp,
+        Dictionary<string, int> perIpCounts,
+        object perIpGate,
+        CancellationToken ct,
+        Task registeredTask)
     {
         try
         {
             client.NoDelay = true;
             client.ReceiveTimeout = SocketIoTimeoutMs;
             client.SendTimeout = SocketIoTimeoutMs;
-            string remoteIp = "unknown";
-            try
-            {
-                if (client.Client.RemoteEndPoint is IPEndPoint endpoint)
-                {
-                    IPAddress addr = endpoint.Address.IsIPv4MappedToIPv6
-                        ? endpoint.Address.MapToIPv4()
-                        : endpoint.Address;
-                    remoteIp = addr.ToString();
-                }
-            }
-            catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
-            {
-            }
             using NetworkStream stream = client.GetStream();
             bool sentResponse = await HandleHttpRequestAsync(stream, remoteIp, ct).ConfigureAwait(false);
             if (sentResponse && !ct.IsCancellationRequested)
@@ -652,6 +783,7 @@ public partial class LanSaveUploadServer : RefCounted
                 _activeClients.TryRemove(clientId, out _);
                 _clientTasks.TryRemove(clientId, out _);
             }
+            ReleasePerIpSlot(perIpCounts, perIpGate, remoteIp);
             try { client.Close(); } catch { }
             try { _clientSlots.Release(); } catch (ObjectDisposedException) { }
         }
@@ -898,9 +1030,16 @@ public partial class LanSaveUploadServer : RefCounted
         var warnings = new List<string>();
         int nonFileFields = 0;
         bool committed = false;
+        StagingBatchLease? batchLease = null;
 
         try
         {
+            StagingOperationResult leaseRes = ImportStagingQueue.TryAcquireBatchLease(stagingRoot, batchId, out batchLease);
+            if (!leaseRes.Ok || batchLease == null)
+            {
+                throw new UploadRejectException(leaseRes.RecommendedHttpStatus, leaseRes.RecommendedHttpReason, leaseRes.Error);
+            }
+
             var reader = new MultipartStreamReader(bodyStream, boundary, TouchActivity);
             if (!reader.MoveToFirstPart())
             {
@@ -952,24 +1091,18 @@ public partial class LanSaveUploadServer : RefCounted
                     }
 
                     using Stream partStream = reader.OpenPartBodyStream();
-                    if (!ImportStagingQueue.StageStream(
+                    StagingOperationResult stageRes = ImportStagingQueue.StageStreamWithResult(
                         partStream,
                         stagingRoot,
                         batchId,
                         safeName,
                         string.IsNullOrWhiteSpace(partMime) ? "application/octet-stream" : partMime,
-                        -1,
-                        out ImportBatchFilePayload? stagedFile,
-                        out string stageErr) || stagedFile == null)
+                        -1);
+                    if (!stageRes.Ok || stageRes.StagedFile == null)
                     {
-                        int status = stageErr.Contains("上限", StringComparison.Ordinal) ? 413
-                            : stageErr.Contains("磁盘剩余空间", StringComparison.Ordinal) ? 507
-                            : 400;
-                        string reason = status == 413 ? "Content Too Large"
-                            : status == 507 ? "Insufficient Storage"
-                            : "Bad Request";
-                        throw new UploadRejectException(status, reason, stageErr);
+                        throw new UploadRejectException(stageRes.RecommendedHttpStatus, stageRes.RecommendedHttpReason, stageRes.Error);
                     }
+                    ImportBatchFilePayload stagedFile = stageRes.StagedFile;
 
                     if (stagedFile.DetectedMagic == "unknown")
                     {
@@ -999,9 +1132,10 @@ public partial class LanSaveUploadServer : RefCounted
                 Warnings = warnings,
             };
 
-            if (!_stagingQueue.EnqueueBatchAtRoot(batch, stagingRoot))
+            StagingOperationResult enqueueRes = _stagingQueue.EnqueueBatchWithResult(batch, stagingRoot);
+            if (!enqueueRes.Ok)
             {
-                throw new UploadRejectException(500, "Internal Server Error", _stagingQueue.LastError);
+                throw new UploadRejectException(enqueueRes.RecommendedHttpStatus, enqueueRes.RecommendedHttpReason, enqueueRes.Error);
             }
             committed = true;
 
@@ -1043,6 +1177,7 @@ public partial class LanSaveUploadServer : RefCounted
             {
                 CleanupPartialBatchDir(batchDir, stagingRoot);
             }
+            batchLease?.Dispose();
         }
     }
 
@@ -1111,6 +1246,23 @@ public partial class LanSaveUploadServer : RefCounted
             return;
         }
 
+        string pullTempDir = ImportStagingQueue.GetPullTempDirectory(stagingRoot);
+        long estimatedPullBytes = EstimateTransferableSaveBytes(saveDir, files);
+        if (!ImportStagingQueue.TryCheckDiskSpace(
+            pullTempDir,
+            estimatedPullBytes,
+            out _,
+            out string spaceErr,
+            ImportStagingQueue.MinimumDiskHeadroomBytes))
+        {
+            await WriteJsonResponseAsync(stream, 507, "Insufficient Storage", new LanUploadResponseDto
+            {
+                Ok = false,
+                Error = spaceErr,
+            }, ct).ConfigureAwait(false);
+            return;
+        }
+
         bool acquiredPullSlot;
         try
         {
@@ -1136,7 +1288,7 @@ public partial class LanSaveUploadServer : RefCounted
             long zipLength;
             try
             {
-                if (!BuildNativeSavesZipToTempFile(saveDir, files, stagingRoot, ct, out tempZipPath, out zipLength) || zipLength <= 0)
+                if (!BuildNativeSavesZipToTempFile(saveDir, files, pullTempDir, ct, TouchActivity, out tempZipPath, out zipLength) || zipLength <= 0)
                 {
                     await WriteJsonResponseAsync(stream, 404, "Not Found", new LanUploadResponseDto
                     {
@@ -1157,13 +1309,27 @@ public partial class LanSaveUploadServer : RefCounted
             }
 
             TouchActivity();
-            await WriteFileDownloadResponseAsync(stream, "lwsmf_lan_saves.zip", tempZipPath, zipLength, ct).ConfigureAwait(false);
+            await WriteFileDownloadResponseAsync(stream, "lwsmf_lan_saves.zip", tempZipPath, zipLength, ct, TouchActivity).ConfigureAwait(false);
         }
         finally
         {
             if (!string.IsNullOrEmpty(tempZipPath))
             {
                 try { if (File.Exists(tempZipPath)) File.Delete(tempZipPath); } catch { }
+            }
+            try
+            {
+                if (Directory.Exists(pullTempDir))
+                {
+                    using var entries = Directory.EnumerateFileSystemEntries(pullTempDir).GetEnumerator();
+                    if (!entries.MoveNext())
+                    {
+                        Directory.Delete(pullTempDir, recursive: false);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
             }
             try { _pullSlots.Release(); } catch (ObjectDisposedException) { }
         }
@@ -1264,20 +1430,44 @@ public partial class LanSaveUploadServer : RefCounted
         return count;
     }
 
+    private static long EstimateTransferableSaveBytes(string saveDir, List<string> fileNames)
+    {
+        long total = 0;
+        string fullRoot = Path.GetFullPath(saveDir);
+        foreach (string leaf in fileNames)
+        {
+            string fullPath = Path.GetFullPath(Path.Combine(fullRoot, leaf));
+            if (!ImportStagingQueue.IsPathInsideDirectory(fullPath, fullRoot))
+                continue;
+            try
+            {
+                var info = new FileInfo(fullPath);
+                if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0 || info.Length <= 0)
+                    continue;
+                total = Math.Min(MaxPullTotalArchiveBytes, total + info.Length);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+        return total;
+    }
+
     private static bool BuildNativeSavesZipToTempFile(
         string saveDir,
         List<string> fileNames,
-        string stagingRoot,
+        string pullTempDir,
         CancellationToken ct,
+        Action? touchActivity,
         out string tempZipPath,
         out long zipLength)
     {
         tempZipPath = "";
         zipLength = 0;
         string fullRoot = Path.GetFullPath(saveDir);
-        string tempDir = !string.IsNullOrWhiteSpace(stagingRoot)
-            ? Path.Combine(Path.GetFullPath(stagingRoot), ".pull_tmp")
-            : Path.GetTempPath();
+        string tempDir = !string.IsNullOrWhiteSpace(pullTempDir)
+            ? Path.GetFullPath(pullTempDir)
+            : Path.Combine(Path.GetTempPath(), "lwsmf_pull_tmp");
         Directory.CreateDirectory(tempDir);
         string candidatePath = Path.Combine(tempDir, $"pull_{Guid.NewGuid():N}.zip");
         byte[] copyBuf = new byte[65536];
@@ -1318,6 +1508,7 @@ public partial class LanSaveUploadServer : RefCounted
                         if (totalUncompressed > MaxPullTotalArchiveBytes)
                             throw new InvalidDataException("存档包总大小超过 128 MiB 限制");
                         dst.Write(copyBuf, 0, n);
+                        touchActivity?.Invoke();
                     }
                     added++;
                 }

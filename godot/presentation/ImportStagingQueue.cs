@@ -63,6 +63,68 @@ public sealed class PendingImportsIndex
     public List<ImportBatchPayload> Batches { get; set; } = new();
 }
 
+public enum StagingFailureKind
+{
+    None = 0,
+    InvalidInput = 1,
+    BatchLimitExceeded = 2,
+    TotalQuotaExceeded = 3,
+    InsufficientDiskSpace = 4,
+    FileTooLarge = 5,
+    IoError = 6,
+}
+
+public readonly record struct StagingOperationResult(
+    bool Ok,
+    StagingFailureKind FailureKind,
+    string Error,
+    ImportBatchFilePayload? StagedFile = null,
+    string StagingPath = "")
+{
+    public int RecommendedHttpStatus => FailureKind switch
+    {
+        StagingFailureKind.FileTooLarge => 413,
+        StagingFailureKind.TotalQuotaExceeded
+            or StagingFailureKind.BatchLimitExceeded
+            or StagingFailureKind.InsufficientDiskSpace => 507,
+        StagingFailureKind.IoError => 500,
+        StagingFailureKind.None => 200,
+        _ => 400,
+    };
+
+    public string RecommendedHttpReason => RecommendedHttpStatus switch
+    {
+        413 => "Content Too Large",
+        507 => "Insufficient Storage",
+        500 => "Internal Server Error",
+        200 => "OK",
+        _ => "Bad Request",
+    };
+}
+
+public sealed class StagingBatchLease : IDisposable
+{
+    private readonly string _canonicalRoot;
+    private readonly string _batchId;
+    private int _disposed;
+
+    internal StagingBatchLease(string canonicalRoot, string batchId)
+    {
+        _canonicalRoot = canonicalRoot;
+        _batchId = batchId;
+    }
+
+    public string BatchId => _batchId;
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            ImportStagingQueue.ReleaseBatchLease(_canonicalRoot, _batchId);
+        }
+    }
+}
+
 /// <summary>
 /// Cross-platform sandboxed staging queue at user://cache/import_staging/ with atomic
 /// pending_imports.json persistence, streaming quota enforcement, path confinement, and magic probing.
@@ -85,10 +147,36 @@ public partial class ImportStagingQueue : RefCounted
     private const int MagicHeadBufferBytes = 4096;
     private const int MaxFileNameLength = 180;
     private const long DiskRecheckIntervalBytes = 1024L * 1024L;
-    private const long MinimumDiskHeadroomBytes = 4096L;
+    private const long ReservationQuantumBytes = 1024L * 1024L;
+    internal const long MinimumDiskHeadroomBytes = 4096L;
     public const long UnknownLengthDiskFloorBytes = 64L * 1024L * 1024L;
 
     internal static readonly object QueueLock = new();
+    internal static long? MaxTotalStagingBytesOverrideForTesting { get; set; }
+
+    private sealed class BatchLeaseState
+    {
+        public readonly string BatchId;
+        public int RefCount;
+        public long PreExistingBatchBytes;
+        public long ReservedBytes;
+        public bool Committed;
+
+        public BatchLeaseState(string batchId)
+        {
+            BatchId = batchId;
+        }
+    }
+
+    private sealed class RootLedgerState
+    {
+        public readonly Dictionary<string, BatchLeaseState> ActiveLeases = new(StringComparer.Ordinal);
+        public long NonLeasedUsedBytes;
+        public bool BaselineDirty = true;
+    }
+
+    private static readonly Dictionary<string, RootLedgerState> RootLedgers = new(
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
     private static readonly HashSet<string> WindowsReservedNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -236,7 +324,7 @@ public partial class ImportStagingQueue : RefCounted
                 LastError = PathRedactor.Redact($"读取暂存队列索引失败（暂未覆写原索引）: {ex.Message}");
                 return false;
             }
-            if (!TryCheckQueueBatchQuotaUnsafe(stagingRoot, index, validated, out string quotaErr))
+            if (!TryCheckQueueBatchQuotaUnsafe(stagingRoot, index, validated, out _, out string quotaErr))
             {
                 LastError = quotaErr;
                 return false;
@@ -250,6 +338,7 @@ public partial class ImportStagingQueue : RefCounted
                 LastError = writeErr;
                 return false;
             }
+            MarkRootBaselineDirtyUnsafe(stagingRoot);
         }
 
         return true;
@@ -298,6 +387,7 @@ public partial class ImportStagingQueue : RefCounted
             {
                 TryDeleteDirectory(batchDir);
             }
+            MarkRootBaselineDirtyUnsafe(stagingRoot);
         }
 
         return true;
@@ -338,6 +428,12 @@ public partial class ImportStagingQueue : RefCounted
                 }
             }
 
+            RootLedgerState ledger = GetRootLedgerUnsafe(stagingRoot);
+            foreach (string leasedBatchId in ledger.ActiveLeases.Keys)
+            {
+                activeIds.Add(leasedBatchId);
+            }
+
             try
             {
                 foreach (string subDir in Directory.EnumerateDirectories(stagingRoot))
@@ -355,7 +451,7 @@ public partial class ImportStagingQueue : RefCounted
                     try
                     {
                         var info = new DirectoryInfo(subDir);
-                        DateTime stamp = info.LastWriteTimeUtc;
+                        DateTime stamp = GetDirectoryLatestWriteTimeUtc(info);
                         if (maxAgeHours <= 0 || stamp <= cutoffUtc)
                         {
                             info.Delete(recursive: true);
@@ -406,6 +502,11 @@ public partial class ImportStagingQueue : RefCounted
                     LastError = PathRedactor.Redact($"枚举暂存临时文件失败: {ex.Message}");
                 }
             }
+
+            if (removedCount > 0)
+            {
+                ledger.BaselineDirty = true;
+            }
         }
 
         return removedCount;
@@ -448,7 +549,9 @@ public partial class ImportStagingQueue : RefCounted
             }
             ImportBatchPayload? existingBatch = index.Batches.Find(b =>
                 string.Equals(b.BatchId, safeBatchId, StringComparison.Ordinal));
-            if (existingBatch == null && index.Batches.Count >= MaxPendingBatches)
+            RootLedgerState ledger = GetRootLedgerUnsafe(stagingRoot);
+            int activeNewLeases = CountActiveUncommittedNewLeasesUnsafe(ledger, index, safeBatchId);
+            if (existingBatch == null && index.Batches.Count + activeNewLeases >= MaxPendingBatches)
             {
                 LastError = $"待处理导入批次数量已达上限（最多 {MaxPendingBatches} 批），请先处理或清理暂存队列";
                 return new Godot.Collections.Dictionary { ["ok"] = false, ["error"] = LastError };
@@ -459,7 +562,7 @@ public partial class ImportStagingQueue : RefCounted
                 return new Godot.Collections.Dictionary { ["ok"] = false, ["error"] = LastError };
             }
             long maxTotalBytes = GetEffectiveMaxTotalStagingBytes();
-            long usedStagingBytes = GetUsedStagingBytesUnsafe(stagingRoot, index);
+            long usedStagingBytes = GetTotalUsedBytesWithLeasesUnsafe(stagingRoot, index, ledger);
             if (usedStagingBytes >= maxTotalBytes || data.LongLength > maxTotalBytes - usedStagingBytes)
             {
                 LastError = $"导入暂存区总容量已达上限（{maxTotalBytes / (1024L * 1024L)} MiB），请先处理或清理暂存队列";
@@ -470,19 +573,19 @@ public partial class ImportStagingQueue : RefCounted
             bool createdBatchDir = !Directory.Exists(batchDir);
 
             using var ms = new MemoryStream(data, writable: false);
-            if (!StageStream(
+            StagingOperationResult stageRes = StageStreamWithResult(
                 ms,
                 stagingRoot,
                 safeBatchId,
                 rawFileName,
                 declaredMime,
-                data.LongLength,
-                out ImportBatchFilePayload? stagedFile,
-                out string err) || stagedFile == null)
+                data.LongLength);
+            if (!stageRes.Ok || stageRes.StagedFile == null)
             {
-                LastError = err;
-                return new Godot.Collections.Dictionary { ["ok"] = false, ["error"] = err };
+                LastError = stageRes.Error;
+                return new Godot.Collections.Dictionary { ["ok"] = false, ["error"] = stageRes.Error };
             }
+            ImportBatchFilePayload stagedFile = stageRes.StagedFile;
 
             if (existingBatch == null)
             {
@@ -507,6 +610,7 @@ public partial class ImportStagingQueue : RefCounted
                 LastError = writeErr;
                 return new Godot.Collections.Dictionary { ["ok"] = false, ["error"] = writeErr };
             }
+            ledger.BaselineDirty = true;
 
             return new Godot.Collections.Dictionary
             {
@@ -524,31 +628,42 @@ public partial class ImportStagingQueue : RefCounted
 
     public bool EnqueueBatch(ImportBatchPayload batch)
     {
-        return EnqueueBatchCore(batch, GetStagingRoot());
+        StagingOperationResult res = EnqueueBatchWithResult(batch, GetStagingRoot());
+        LastError = res.Ok ? "" : res.Error;
+        return res.Ok;
     }
 
     internal bool EnqueueBatchAtRoot(ImportBatchPayload batch, string stagingRoot)
     {
+        StagingOperationResult res = EnqueueBatchWithResult(batch, stagingRoot);
+        LastError = res.Ok ? "" : res.Error;
+        return res.Ok;
+    }
+
+    public StagingOperationResult EnqueueBatchWithResult(ImportBatchPayload batch, string? stagingRootOverride = null)
+    {
+        string stagingRoot = string.IsNullOrWhiteSpace(stagingRootOverride)
+            ? GetStagingRoot()
+            : Path.GetFullPath(stagingRootOverride);
         return EnqueueBatchCore(batch, stagingRoot);
     }
 
-    private bool EnqueueBatchCore(ImportBatchPayload batch, string stagingRoot)
+    private static StagingOperationResult EnqueueBatchCore(ImportBatchPayload? batch, string stagingRoot)
     {
-        LastError = "";
         if (batch == null)
         {
-            LastError = "导入批次为空";
-            return false;
+            return new StagingOperationResult(false, StagingFailureKind.InvalidInput, "导入批次为空");
         }
         if (!TryValidateBatchId(batch.BatchId, out string safeBatchId, out string idErr))
         {
-            LastError = idErr;
-            return false;
+            return new StagingOperationResult(false, StagingFailureKind.InvalidInput, idErr);
         }
-        if (batch.Files.Count == 0 || batch.Files.Count > MaxFilesPerBatch)
+        if (batch.Files == null || batch.Files.Count == 0 || batch.Files.Count > MaxFilesPerBatch)
         {
-            LastError = $"批次文件数量无效（允许 1..{MaxFilesPerBatch}，实际 {batch.Files.Count}）";
-            return false;
+            return new StagingOperationResult(
+                false,
+                StagingFailureKind.InvalidInput,
+                $"批次文件数量无效（允许 1..{MaxFilesPerBatch}，实际 {batch.Files?.Count ?? 0}）");
         }
 
         batch.SchemaVersion = CurrentSchemaVersion;
@@ -567,22 +682,63 @@ public partial class ImportStagingQueue : RefCounted
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                LastError = PathRedactor.Redact($"读取暂存队列索引失败: {ex.Message}");
-                return false;
+                return new StagingOperationResult(
+                    false,
+                    StagingFailureKind.IoError,
+                    PathRedactor.Redact($"读取暂存队列索引失败: {ex.Message}"));
             }
-            if (!TryCheckQueueBatchQuotaUnsafe(stagingRoot, index, new[] { batch }, out string quotaErr))
+            if (!TryCheckQueueBatchQuotaUnsafe(stagingRoot, index, new[] { batch }, out StagingFailureKind quotaKind, out string quotaErr))
             {
-                LastError = quotaErr;
-                return false;
+                return new StagingOperationResult(false, quotaKind, quotaErr);
             }
             UpsertBatch(index, batch);
             if (!TryWriteIndexUnsafe(stagingRoot, index, out string writeErr))
             {
-                LastError = writeErr;
-                return false;
+                return new StagingOperationResult(false, StagingFailureKind.IoError, writeErr);
             }
+
+            RootLedgerState ledger = GetRootLedgerUnsafe(stagingRoot);
+            if (ledger.ActiveLeases.TryGetValue(safeBatchId, out BatchLeaseState? lease))
+            {
+                lease.Committed = true;
+                lease.PreExistingBatchBytes = SumBatchBytes(batch);
+                lease.ReservedBytes = 0;
+            }
+            ledger.BaselineDirty = true;
         }
-        return true;
+        return new StagingOperationResult(true, StagingFailureKind.None, "");
+    }
+
+    internal static StagingOperationResult TryAcquireBatchLease(
+        string stagingRoot,
+        string batchId,
+        out StagingBatchLease? lease)
+    {
+        lease = null;
+        if (string.IsNullOrWhiteSpace(stagingRoot))
+        {
+            return new StagingOperationResult(false, StagingFailureKind.InvalidInput, "Staging 根目录不能为空");
+        }
+        if (!TryValidateBatchId(batchId, out string safeBatchId, out string idErr))
+        {
+            return new StagingOperationResult(false, StagingFailureKind.InvalidInput, idErr);
+        }
+
+        string canonicalRoot = Path.GetFullPath(stagingRoot);
+        if (!IsPathInsideDirectory(Path.GetFullPath(Path.Combine(canonicalRoot, safeBatchId)), canonicalRoot))
+        {
+            return new StagingOperationResult(false, StagingFailureKind.InvalidInput, "批次目录路径越界");
+        }
+
+        lock (QueueLock)
+        {
+            if (!TryAcquireOrAttachLeaseUnsafe(canonicalRoot, safeBatchId, expectedBytes: -1, out _, out StagingOperationResult err))
+            {
+                return err;
+            }
+            lease = new StagingBatchLease(canonicalRoot, safeBatchId);
+            return new StagingOperationResult(true, StagingFailureKind.None, "");
+        }
     }
 
     public static bool StageStream(
@@ -595,82 +751,38 @@ public partial class ImportStagingQueue : RefCounted
         out ImportBatchFilePayload? stagedFile,
         out string error)
     {
-        stagedFile = null;
-        error = "";
+        StagingOperationResult res = StageStreamWithResult(
+            sourceStream,
+            stagingRoot,
+            batchId,
+            rawFileName,
+            declaredMime,
+            expectedBytes);
+        stagedFile = res.StagedFile;
+        error = res.Ok ? "" : res.Error;
+        return res.Ok;
+    }
 
-        if (sourceStream == null || !sourceStream.CanRead)
+    public static StagingOperationResult StageStreamWithResult(
+        Stream sourceStream,
+        string stagingRoot,
+        string batchId,
+        string rawFileName,
+        string declaredMime,
+        long expectedBytes,
+        long maxZipBytesOverride = 0)
+    {
+        if (!TryPrepareStageStream(
+            sourceStream,
+            stagingRoot,
+            batchId,
+            rawFileName,
+            expectedBytes,
+            maxZipBytesOverride,
+            out StageStreamContext? ctx,
+            out StagingOperationResult prepFailure) || ctx == null)
         {
-            error = "输入流不可读";
-            return false;
-        }
-        if (string.IsNullOrWhiteSpace(stagingRoot))
-        {
-            error = "Staging 根目录不能为空";
-            return false;
-        }
-        if (!TryValidateBatchId(batchId, out string safeBatchId, out error))
-        {
-            return false;
-        }
-        if (!TrySanitizeFileName(rawFileName, out string safeName, out error))
-        {
-            return false;
-        }
-
-        string canonicalRoot = Path.GetFullPath(stagingRoot);
-        try
-        {
-            Directory.CreateDirectory(canonicalRoot);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            error = PathRedactor.Redact(ex.Message);
-            return false;
-        }
-
-        string batchDir = Path.GetFullPath(Path.Combine(canonicalRoot, safeBatchId));
-        if (!IsPathInsideDirectory(batchDir, canonicalRoot))
-        {
-            error = "批次目录路径越界";
-            return false;
-        }
-
-        long preflightLimit = MaxZipFileBytes;
-        if (expectedBytes > preflightLimit)
-        {
-            error = $"文件超过 {MaxZipFileBytes / (1024 * 1024)} MiB 上限";
-            return false;
-        }
-
-        if (!TryCheckStagingQuotas(canonicalRoot, safeBatchId, expectedBytes, out long remainingStagingBytes, out long maxTotalStagingBytes, out error))
-        {
-            return false;
-        }
-
-        long floorBytes = expectedBytes <= 0 ? UnknownLengthDiskFloorBytes : MinimumDiskHeadroomBytes;
-        long spaceCheckBytes = expectedBytes > 0 ? expectedBytes : 0L;
-        if (!TryCheckDiskSpace(canonicalRoot, spaceCheckBytes, out _, out error, floorBytes))
-        {
-            return false;
-        }
-
-        bool createdBatchDir = !Directory.Exists(batchDir);
-        try
-        {
-            Directory.CreateDirectory(batchDir);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            error = PathRedactor.Redact(ex.Message);
-            return false;
-        }
-
-        string targetPath = ResolveUniqueTargetPath(batchDir, safeName);
-        if (!IsPathInsideDirectory(targetPath, batchDir))
-        {
-            error = "目标文件路径越界";
-            if (createdBatchDir) CleanupEmptyDir(batchDir);
-            return false;
+            return prepFailure;
         }
 
         byte[] buffer = new byte[StreamCopyBufferBytes];
@@ -681,11 +793,12 @@ public partial class ImportStagingQueue : RefCounted
         long maxAllowedBytes = MaxRegularFileBytes;
         bool limitEvaluated = false;
         bool createdByThisCall = false;
+        StagingFailureKind failureKind = StagingFailureKind.IoError;
 
         try
         {
             using var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            using (var fs = new FileStream(targetPath, FileMode.CreateNew, System.IO.FileAccess.Write, FileShare.None))
+            using (var fs = new FileStream(ctx.TargetPath, FileMode.CreateNew, System.IO.FileAccess.Write, FileShare.None))
             {
                 createdByThisCall = true;
                 while (true)
@@ -706,22 +819,28 @@ public partial class ImportStagingQueue : RefCounted
                     if (!limitEvaluated && headLen >= 4)
                     {
                         maxAllowedBytes = IsZipMagic(headBuf.AsSpan(0, headLen))
-                            ? MaxZipFileBytes
+                            ? ctx.EffectiveMaxZipBytes
                             : MaxRegularFileBytes;
                         limitEvaluated = true;
                     }
 
                     if (totalWritten + read > maxAllowedBytes)
                     {
+                        failureKind = StagingFailureKind.FileTooLarge;
                         throw new InvalidDataException(
-                            maxAllowedBytes == MaxZipFileBytes
-                                ? $"ZIP 文件超过 {MaxZipFileBytes / (1024 * 1024)} MiB 上限"
+                            maxAllowedBytes == ctx.EffectiveMaxZipBytes
+                                ? $"ZIP 文件超过 {ctx.EffectiveMaxZipBytes / (1024 * 1024)} MiB 上限"
                                 : $"文件超过 {MaxRegularFileBytes / (1024 * 1024)} MiB 上限");
                     }
-                    if (totalWritten + read > remainingStagingBytes)
+
+                    if (totalWritten + read > ctx.ReservedByStream)
                     {
-                        throw new InvalidDataException(
-                            $"导入暂存区总容量已达上限（{maxTotalStagingBytes / (1024L * 1024L)} MiB），请先处理或清理暂存队列");
+                        long minNeeded = (totalWritten + read) - ctx.ReservedByStream;
+                        if (!TryReserveStreamBytes(ctx, minNeeded, out StagingOperationResult quotaErr))
+                        {
+                            failureKind = quotaErr.FailureKind;
+                            throw new InvalidDataException(quotaErr.Error);
+                        }
                     }
 
                     if (totalWritten + read >= nextDiskCheckAt)
@@ -729,8 +848,9 @@ public partial class ImportStagingQueue : RefCounted
                         long remainingExpected = expectedBytes > totalWritten
                             ? expectedBytes - totalWritten
                             : read;
-                        if (!TryCheckDiskSpace(canonicalRoot, remainingExpected, out _, out string spaceErr, floorBytes))
+                        if (!TryCheckDiskSpace(ctx.CanonicalRoot, remainingExpected, out _, out string spaceErr, ctx.FloorBytes))
                         {
+                            failureKind = StagingFailureKind.InsufficientDiskSpace;
                             throw new IOException(spaceErr);
                         }
                         nextDiskCheckAt = totalWritten + read + DiskRecheckIntervalBytes;
@@ -746,33 +866,30 @@ public partial class ImportStagingQueue : RefCounted
 
             if (totalWritten <= 0)
             {
-                TryDeleteFile(targetPath);
-                if (createdBatchDir) CleanupEmptyDir(batchDir);
-                error = "文件内容为空（0 字节）";
-                return false;
+                RollbackFailedStageStream(ctx, createdByThisCall);
+                return new StagingOperationResult(false, StagingFailureKind.InvalidInput, "文件内容为空（0 字节）");
             }
 
+            FinalizeSuccessfulStageStream(ctx, totalWritten);
             string sha256Hex = Convert.ToHexString(sha256.GetHashAndReset()).ToLowerInvariant();
-            string detectedMagic = DetectMagic(headBuf.AsSpan(0, headLen), safeName);
+            string detectedMagic = DetectMagic(headBuf.AsSpan(0, headLen), ctx.SafeName);
             string mime = string.IsNullOrWhiteSpace(declaredMime) ? "application/octet-stream" : declaredMime.Trim();
 
-            stagedFile = new ImportBatchFilePayload
+            var stagedFile = new ImportBatchFilePayload
             {
-                StagingPath = targetPath,
-                DisplayName = safeName,
+                StagingPath = ctx.TargetPath,
+                DisplayName = ctx.SafeName,
                 DeclaredMime = mime,
                 DetectedMagic = detectedMagic,
                 SizeBytes = totalWritten,
                 Sha256 = sha256Hex,
             };
-            return true;
+            return new StagingOperationResult(true, StagingFailureKind.None, "", stagedFile, ctx.TargetPath);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
         {
-            if (createdByThisCall) TryDeleteFile(targetPath);
-            if (createdBatchDir) CleanupEmptyDir(batchDir);
-            error = PathRedactor.Redact(ex.Message);
-            return false;
+            RollbackFailedStageStream(ctx, createdByThisCall);
+            return new StagingOperationResult(false, failureKind, PathRedactor.Redact(ex.Message));
         }
     }
 
@@ -787,62 +904,44 @@ public partial class ImportStagingQueue : RefCounted
         TimeSpan idleReadTimeout,
         long maxZipBytesOverride = 0)
     {
-        if (sourceStream == null || !sourceStream.CanRead)
-            return (false, null, "输入流不可读");
-        if (string.IsNullOrWhiteSpace(stagingRoot))
-            return (false, null, "Staging 根目录不能为空");
-        if (!TryValidateBatchId(batchId, out string safeBatchId, out string idErr))
-            return (false, null, idErr);
-        if (!TrySanitizeFileName(rawFileName, out string safeName, out string nameErr))
-            return (false, null, nameErr);
+        StagingOperationResult res = await StageStreamAsyncWithResult(
+            sourceStream,
+            stagingRoot,
+            batchId,
+            rawFileName,
+            declaredMime,
+            expectedBytes,
+            ct,
+            idleReadTimeout,
+            maxZipBytesOverride).ConfigureAwait(false);
+        return (res.Ok, res.StagedFile, res.Ok ? "" : res.Error);
+    }
 
+    public static async Task<StagingOperationResult> StageStreamAsyncWithResult(
+        Stream sourceStream,
+        string stagingRoot,
+        string batchId,
+        string rawFileName,
+        string declaredMime,
+        long expectedBytes,
+        CancellationToken ct,
+        TimeSpan idleReadTimeout,
+        long maxZipBytesOverride = 0)
+    {
         if (idleReadTimeout <= TimeSpan.Zero)
             idleReadTimeout = TimeSpan.FromSeconds(15);
 
-        long effectiveMaxZipBytes = (maxZipBytesOverride > 0 && maxZipBytesOverride < MaxZipFileBytes)
-            ? maxZipBytesOverride
-            : MaxZipFileBytes;
-
-        string canonicalRoot = Path.GetFullPath(stagingRoot);
-        try
+        if (!TryPrepareStageStream(
+            sourceStream,
+            stagingRoot,
+            batchId,
+            rawFileName,
+            expectedBytes,
+            maxZipBytesOverride,
+            out StageStreamContext? ctx,
+            out StagingOperationResult prepFailure) || ctx == null)
         {
-            Directory.CreateDirectory(canonicalRoot);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return (false, null, PathRedactor.Redact(ex.Message));
-        }
-
-        string batchDir = Path.GetFullPath(Path.Combine(canonicalRoot, safeBatchId));
-        if (!IsPathInsideDirectory(batchDir, canonicalRoot))
-            return (false, null, "批次目录路径越界");
-
-        if (expectedBytes > effectiveMaxZipBytes)
-            return (false, null, $"文件超过 {effectiveMaxZipBytes / (1024 * 1024)} MiB 上限");
-
-        if (!TryCheckStagingQuotas(canonicalRoot, safeBatchId, expectedBytes, out long remainingStagingBytes, out long maxTotalStagingBytes, out string quotaErr))
-            return (false, null, quotaErr);
-
-        long floorBytes = expectedBytes <= 0 ? UnknownLengthDiskFloorBytes : MinimumDiskHeadroomBytes;
-        long spaceCheckBytes = expectedBytes > 0 ? expectedBytes : 0L;
-        if (!TryCheckDiskSpace(canonicalRoot, spaceCheckBytes, out _, out string initSpaceErr, floorBytes))
-            return (false, null, initSpaceErr);
-
-        bool createdBatchDir = !Directory.Exists(batchDir);
-        try
-        {
-            Directory.CreateDirectory(batchDir);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return (false, null, PathRedactor.Redact(ex.Message));
-        }
-
-        string targetPath = ResolveUniqueTargetPath(batchDir, safeName);
-        if (!IsPathInsideDirectory(targetPath, batchDir))
-        {
-            if (createdBatchDir) CleanupEmptyDir(batchDir);
-            return (false, null, "目标文件路径越界");
+            return prepFailure;
         }
 
         byte[] buffer = new byte[StreamCopyBufferBytes];
@@ -853,12 +952,13 @@ public partial class ImportStagingQueue : RefCounted
         long maxAllowedBytes = MaxRegularFileBytes;
         bool limitEvaluated = false;
         bool createdByThisCall = false;
+        StagingFailureKind failureKind = StagingFailureKind.IoError;
 
         try
         {
             using var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             await using (var fs = new FileStream(
-                targetPath,
+                ctx.TargetPath,
                 FileMode.CreateNew,
                 System.IO.FileAccess.Write,
                 FileShare.None,
@@ -896,22 +996,28 @@ public partial class ImportStagingQueue : RefCounted
                     if (!limitEvaluated && headLen >= 4)
                     {
                         maxAllowedBytes = IsZipMagic(headBuf.AsSpan(0, headLen))
-                            ? effectiveMaxZipBytes
+                            ? ctx.EffectiveMaxZipBytes
                             : MaxRegularFileBytes;
                         limitEvaluated = true;
                     }
 
                     if (totalWritten + read > maxAllowedBytes)
                     {
+                        failureKind = StagingFailureKind.FileTooLarge;
                         throw new InvalidDataException(
-                            maxAllowedBytes == effectiveMaxZipBytes
-                                ? $"ZIP 文件超过 {effectiveMaxZipBytes / (1024 * 1024)} MiB 上限"
+                            maxAllowedBytes == ctx.EffectiveMaxZipBytes
+                                ? $"ZIP 文件超过 {ctx.EffectiveMaxZipBytes / (1024 * 1024)} MiB 上限"
                                 : $"文件超过 {MaxRegularFileBytes / (1024 * 1024)} MiB 上限");
                     }
-                    if (totalWritten + read > remainingStagingBytes)
+
+                    if (totalWritten + read > ctx.ReservedByStream)
                     {
-                        throw new InvalidDataException(
-                            $"导入暂存区总容量已达上限（{maxTotalStagingBytes / (1024L * 1024L)} MiB），请先处理或清理暂存队列");
+                        long minNeeded = (totalWritten + read) - ctx.ReservedByStream;
+                        if (!TryReserveStreamBytes(ctx, minNeeded, out StagingOperationResult quotaErr))
+                        {
+                            failureKind = quotaErr.FailureKind;
+                            throw new InvalidDataException(quotaErr.Error);
+                        }
                     }
 
                     if (totalWritten + read >= nextDiskCheckAt)
@@ -919,8 +1025,9 @@ public partial class ImportStagingQueue : RefCounted
                         long remainingExpected = expectedBytes > totalWritten
                             ? expectedBytes - totalWritten
                             : read;
-                        if (!TryCheckDiskSpace(canonicalRoot, remainingExpected, out _, out string spaceErr, floorBytes))
+                        if (!TryCheckDiskSpace(ctx.CanonicalRoot, remainingExpected, out _, out string spaceErr, ctx.FloorBytes))
                         {
+                            failureKind = StagingFailureKind.InsufficientDiskSpace;
                             throw new IOException(spaceErr);
                         }
                         nextDiskCheckAt = totalWritten + read + DiskRecheckIntervalBytes;
@@ -937,37 +1044,273 @@ public partial class ImportStagingQueue : RefCounted
 
             if (totalWritten <= 0)
             {
-                TryDeleteFile(targetPath);
-                if (createdBatchDir) CleanupEmptyDir(batchDir);
-                return (false, null, "文件内容为空（0 字节）");
+                RollbackFailedStageStream(ctx, createdByThisCall);
+                return new StagingOperationResult(false, StagingFailureKind.InvalidInput, "文件内容为空（0 字节）");
             }
 
+            FinalizeSuccessfulStageStream(ctx, totalWritten);
             string sha256Hex = Convert.ToHexString(sha256.GetHashAndReset()).ToLowerInvariant();
-            string detectedMagic = DetectMagic(headBuf.AsSpan(0, headLen), safeName);
+            string detectedMagic = DetectMagic(headBuf.AsSpan(0, headLen), ctx.SafeName);
             string mime = string.IsNullOrWhiteSpace(declaredMime) ? "application/octet-stream" : declaredMime.Trim();
 
             var stagedFile = new ImportBatchFilePayload
             {
-                StagingPath = targetPath,
-                DisplayName = safeName,
+                StagingPath = ctx.TargetPath,
+                DisplayName = ctx.SafeName,
                 DeclaredMime = mime,
                 DetectedMagic = detectedMagic,
                 SizeBytes = totalWritten,
                 Sha256 = sha256Hex,
             };
-            return (true, stagedFile, "");
+            return new StagingOperationResult(true, StagingFailureKind.None, "", stagedFile, ctx.TargetPath);
         }
         catch (OperationCanceledException)
         {
-            if (createdByThisCall) TryDeleteFile(targetPath);
-            if (createdBatchDir) CleanupEmptyDir(batchDir);
+            RollbackFailedStageStream(ctx, createdByThisCall);
             throw;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or ObjectDisposedException)
         {
-            if (createdByThisCall) TryDeleteFile(targetPath);
+            RollbackFailedStageStream(ctx, createdByThisCall);
+            return new StagingOperationResult(false, failureKind, PathRedactor.Redact(ex.Message));
+        }
+    }
+
+    private sealed class StageStreamContext
+    {
+        public string CanonicalRoot = "";
+        public string SafeBatchId = "";
+        public string SafeName = "";
+        public string BatchDir = "";
+        public string TargetPath = "";
+        public bool CreatedBatchDir;
+        public long EffectiveMaxZipBytes;
+        public long FloorBytes;
+        public long ReservedByStream;
+        public StagingBatchLease? Lease;
+    }
+
+    private static bool TryPrepareStageStream(
+        Stream sourceStream,
+        string stagingRoot,
+        string batchId,
+        string rawFileName,
+        long expectedBytes,
+        long maxZipBytesOverride,
+        out StageStreamContext? context,
+        out StagingOperationResult failure)
+    {
+        context = null;
+        failure = default;
+
+        if (sourceStream == null || !sourceStream.CanRead)
+        {
+            failure = new StagingOperationResult(false, StagingFailureKind.InvalidInput, "输入流不可读");
+            return false;
+        }
+        if (string.IsNullOrWhiteSpace(stagingRoot))
+        {
+            failure = new StagingOperationResult(false, StagingFailureKind.InvalidInput, "Staging 根目录不能为空");
+            return false;
+        }
+        if (!TryValidateBatchId(batchId, out string safeBatchId, out string idErr))
+        {
+            failure = new StagingOperationResult(false, StagingFailureKind.InvalidInput, idErr);
+            return false;
+        }
+        if (!TrySanitizeFileName(rawFileName, out string safeName, out string nameErr))
+        {
+            failure = new StagingOperationResult(false, StagingFailureKind.InvalidInput, nameErr);
+            return false;
+        }
+
+        long effectiveMaxZipBytes = (maxZipBytesOverride > 0 && maxZipBytesOverride < MaxZipFileBytes)
+            ? maxZipBytesOverride
+            : MaxZipFileBytes;
+
+        string canonicalRoot = Path.GetFullPath(stagingRoot);
+        try
+        {
+            Directory.CreateDirectory(canonicalRoot);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            failure = new StagingOperationResult(false, StagingFailureKind.IoError, PathRedactor.Redact(ex.Message));
+            return false;
+        }
+
+        string batchDir = Path.GetFullPath(Path.Combine(canonicalRoot, safeBatchId));
+        if (!IsPathInsideDirectory(batchDir, canonicalRoot))
+        {
+            failure = new StagingOperationResult(false, StagingFailureKind.InvalidInput, "批次目录路径越界");
+            return false;
+        }
+
+        if (expectedBytes > effectiveMaxZipBytes)
+        {
+            failure = new StagingOperationResult(
+                false,
+                StagingFailureKind.FileTooLarge,
+                $"文件超过 {effectiveMaxZipBytes / (1024 * 1024)} MiB 上限");
+            return false;
+        }
+
+        long floorBytes = expectedBytes <= 0 ? UnknownLengthDiskFloorBytes : MinimumDiskHeadroomBytes;
+        long spaceCheckBytes = expectedBytes > 0 ? expectedBytes : 0L;
+        if (!TryCheckDiskSpace(canonicalRoot, spaceCheckBytes, out _, out string initSpaceErr, floorBytes))
+        {
+            failure = new StagingOperationResult(false, StagingFailureKind.InsufficientDiskSpace, initSpaceErr);
+            return false;
+        }
+
+        StagingBatchLease? lease = null;
+        long initialReserved = 0;
+        lock (QueueLock)
+        {
+            if (!TryAcquireOrAttachLeaseUnsafe(canonicalRoot, safeBatchId, expectedBytes, out long granted, out StagingOperationResult quotaErr))
+            {
+                failure = quotaErr;
+                return false;
+            }
+            initialReserved = granted;
+            lease = new StagingBatchLease(canonicalRoot, safeBatchId);
+        }
+
+        bool createdBatchDir = !Directory.Exists(batchDir);
+        try
+        {
+            Directory.CreateDirectory(batchDir);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            ReleaseStreamReservationAndLease(canonicalRoot, safeBatchId, initialReserved, lease);
+            failure = new StagingOperationResult(false, StagingFailureKind.IoError, PathRedactor.Redact(ex.Message));
+            return false;
+        }
+
+        string targetPath = ResolveUniqueTargetPath(batchDir, safeName);
+        if (!IsPathInsideDirectory(targetPath, batchDir))
+        {
             if (createdBatchDir) CleanupEmptyDir(batchDir);
-            return (false, null, PathRedactor.Redact(ex.Message));
+            ReleaseStreamReservationAndLease(canonicalRoot, safeBatchId, initialReserved, lease);
+            failure = new StagingOperationResult(false, StagingFailureKind.InvalidInput, "目标文件路径越界");
+            return false;
+        }
+
+        context = new StageStreamContext
+        {
+            CanonicalRoot = canonicalRoot,
+            SafeBatchId = safeBatchId,
+            SafeName = safeName,
+            BatchDir = batchDir,
+            TargetPath = targetPath,
+            CreatedBatchDir = createdBatchDir,
+            EffectiveMaxZipBytes = effectiveMaxZipBytes,
+            FloorBytes = floorBytes,
+            ReservedByStream = initialReserved,
+            Lease = lease,
+        };
+        return true;
+    }
+
+    private static bool TryReserveStreamBytes(StageStreamContext ctx, long minNeeded, out StagingOperationResult failure)
+    {
+        failure = default;
+        if (minNeeded <= 0)
+        {
+            return true;
+        }
+
+        lock (QueueLock)
+        {
+            long maxTotalBytes = GetEffectiveMaxTotalStagingBytes();
+            RootLedgerState ledger = GetRootLedgerUnsafe(ctx.CanonicalRoot);
+            if (!ledger.ActiveLeases.TryGetValue(ctx.SafeBatchId, out BatchLeaseState? leaseState))
+            {
+                failure = new StagingOperationResult(false, StagingFailureKind.IoError, "暂存批次租约已失效");
+                return false;
+            }
+
+            PendingImportsIndex index;
+            try
+            {
+                index = ReadIndexUnsafe(ctx.CanonicalRoot);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                failure = new StagingOperationResult(
+                    false,
+                    StagingFailureKind.IoError,
+                    PathRedactor.Redact($"读取暂存队列索引失败: {ex.Message}"));
+                return false;
+            }
+
+            long used = GetTotalUsedBytesWithLeasesUnsafe(ctx.CanonicalRoot, index, ledger);
+            long available = Math.Max(0L, maxTotalBytes - used);
+            if (available < minNeeded)
+            {
+                failure = new StagingOperationResult(
+                    false,
+                    StagingFailureKind.TotalQuotaExceeded,
+                    $"导入暂存区总容量已达上限（{maxTotalBytes / (1024L * 1024L)} MiB），请先处理或清理暂存队列");
+                return false;
+            }
+
+            long desired = Math.Max(minNeeded, ReservationQuantumBytes);
+            long grant = Math.Min(available, desired);
+            leaseState.ReservedBytes += grant;
+            ctx.ReservedByStream += grant;
+            return true;
+        }
+    }
+
+    private static void FinalizeSuccessfulStageStream(StageStreamContext ctx, long totalWritten)
+    {
+        long unused = ctx.ReservedByStream - totalWritten;
+        if (unused > 0)
+        {
+            ReleaseStreamReservationAndLease(ctx.CanonicalRoot, ctx.SafeBatchId, unused, ctx.Lease);
+            ctx.ReservedByStream -= unused;
+        }
+        else
+        {
+            ctx.Lease?.Dispose();
+        }
+        ctx.Lease = null;
+    }
+
+    private static void RollbackFailedStageStream(StageStreamContext ctx, bool createdByThisCall)
+    {
+        if (createdByThisCall)
+        {
+            TryDeleteFile(ctx.TargetPath);
+        }
+        if (ctx.CreatedBatchDir)
+        {
+            CleanupEmptyDir(ctx.BatchDir);
+        }
+        ReleaseStreamReservationAndLease(ctx.CanonicalRoot, ctx.SafeBatchId, ctx.ReservedByStream, ctx.Lease);
+        ctx.ReservedByStream = 0;
+        ctx.Lease = null;
+    }
+
+    private static void ReleaseStreamReservationAndLease(
+        string canonicalRoot,
+        string safeBatchId,
+        long bytesToRelease,
+        StagingBatchLease? lease)
+    {
+        lock (QueueLock)
+        {
+            if (bytesToRelease > 0)
+            {
+                RootLedgerState ledger = GetRootLedgerUnsafe(canonicalRoot);
+                if (ledger.ActiveLeases.TryGetValue(safeBatchId, out BatchLeaseState? state))
+                {
+                    state.ReservedBytes = Math.Max(0L, state.ReservedBytes - bytesToRelease);
+                }
+            }
+            lease?.Dispose();
         }
     }
 
@@ -1386,6 +1729,7 @@ public partial class ImportStagingQueue : RefCounted
                     if (removed > 0)
                     {
                         TryWriteIndexUnsafe(stagingRoot, latest, out _);
+                        MarkRootBaselineDirtyUnsafe(stagingRoot);
                     }
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -1866,6 +2210,10 @@ public partial class ImportStagingQueue : RefCounted
 
     internal static long GetEffectiveMaxTotalStagingBytes()
     {
+        if (MaxTotalStagingBytesOverrideForTesting is long overrideBytes && overrideBytes > 0)
+        {
+            return overrideBytes;
+        }
         try
         {
             return OS.HasFeature("mobile") ? MobileMaxTotalStagingBytes : MaxTotalStagingBytes;
@@ -1878,56 +2226,248 @@ public partial class ImportStagingQueue : RefCounted
         }
     }
 
-    private static bool TryCheckStagingQuotas(
-        string canonicalRoot,
-        string targetBatchId,
-        long incomingBytes,
-        out long remainingBytes,
-        out long maxTotalBytes,
-        out string error)
+    internal static string GetPullTempDirectory(string stagingRoot)
     {
-        remainingBytes = 0;
-        maxTotalBytes = GetEffectiveMaxTotalStagingBytes();
-        error = "";
+        if (!string.IsNullOrWhiteSpace(stagingRoot))
+        {
+            string normalized = Path.GetFullPath(stagingRoot)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string? parent = Path.GetDirectoryName(normalized);
+            string leaf = Path.GetFileName(normalized);
+            if (!string.IsNullOrEmpty(parent) && !string.IsNullOrEmpty(leaf))
+            {
+                return Path.Combine(parent, $"{leaf}_pull_tmp");
+            }
+        }
+        return Path.Combine(Path.GetTempPath(), "lwsmf_pull_tmp");
+    }
 
+    private static RootLedgerState GetRootLedgerUnsafe(string stagingRoot)
+    {
+        string key = Path.GetFullPath(stagingRoot)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (!RootLedgers.TryGetValue(key, out RootLedgerState? ledger))
+        {
+            ledger = new RootLedgerState();
+            RootLedgers[key] = ledger;
+        }
+        return ledger;
+    }
+
+    private static void MarkRootBaselineDirtyUnsafe(string stagingRoot)
+    {
+        string key = Path.GetFullPath(stagingRoot)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (RootLedgers.TryGetValue(key, out RootLedgerState? ledger))
+        {
+            ledger.BaselineDirty = true;
+        }
+    }
+
+    private static bool TryAcquireOrAttachLeaseUnsafe(
+        string canonicalRoot,
+        string safeBatchId,
+        long expectedBytes,
+        out long grantedBytes,
+        out StagingOperationResult failure)
+    {
+        grantedBytes = 0;
+        failure = default;
+
+        PendingImportsIndex index;
+        try
+        {
+            index = ReadIndexUnsafe(canonicalRoot);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            failure = new StagingOperationResult(
+                false,
+                StagingFailureKind.IoError,
+                PathRedactor.Redact($"读取暂存队列索引失败: {ex.Message}"));
+            return false;
+        }
+
+        RootLedgerState ledger = GetRootLedgerUnsafe(canonicalRoot);
+        bool leaseAlreadyActive = ledger.ActiveLeases.TryGetValue(safeBatchId, out BatchLeaseState? state);
+        bool isIndexedBatch = index.Batches.Exists(b =>
+            string.Equals(b.BatchId, safeBatchId, StringComparison.Ordinal));
+
+        if (!leaseAlreadyActive && !isIndexedBatch)
+        {
+            int activeNewLeases = CountActiveUncommittedNewLeasesUnsafe(ledger, index, excludeBatchId: null);
+            if (index.Batches.Count + activeNewLeases >= MaxPendingBatches)
+            {
+                failure = new StagingOperationResult(
+                    false,
+                    StagingFailureKind.BatchLimitExceeded,
+                    $"待处理导入批次数量已达上限（最多 {MaxPendingBatches} 批），请先处理或清理暂存队列");
+                return false;
+            }
+        }
+
+        long maxTotalBytes = GetEffectiveMaxTotalStagingBytes();
+        long usedBytes = GetTotalUsedBytesWithLeasesUnsafe(canonicalRoot, index, ledger);
+        long remainingBytes = Math.Max(0L, maxTotalBytes - usedBytes);
+        if (remainingBytes <= 0 || (expectedBytes > 0 && expectedBytes > remainingBytes))
+        {
+            failure = new StagingOperationResult(
+                false,
+                StagingFailureKind.TotalQuotaExceeded,
+                $"导入暂存区总容量已达上限（{maxTotalBytes / (1024L * 1024L)} MiB），请先处理或清理暂存队列");
+            return false;
+        }
+
+        if (!leaseAlreadyActive || state == null)
+        {
+            long preExisting = ComputeBatchExistingBytesUnsafe(canonicalRoot, index, safeBatchId);
+            state = new BatchLeaseState(safeBatchId)
+            {
+                PreExistingBatchBytes = preExisting,
+            };
+            ledger.ActiveLeases[safeBatchId] = state;
+            ledger.BaselineDirty = true;
+        }
+
+        state.RefCount++;
+        if (expectedBytes > 0)
+        {
+            state.ReservedBytes += expectedBytes;
+            grantedBytes = expectedBytes;
+        }
+        return true;
+    }
+
+    internal static void ReleaseBatchLease(string canonicalRoot, string batchId)
+    {
         lock (QueueLock)
         {
-            PendingImportsIndex index;
+            RootLedgerState ledger = GetRootLedgerUnsafe(canonicalRoot);
+            if (!ledger.ActiveLeases.TryGetValue(batchId, out BatchLeaseState? state))
+            {
+                return;
+            }
+            state.RefCount--;
+            if (state.RefCount <= 0)
+            {
+                ledger.ActiveLeases.Remove(batchId);
+                ledger.BaselineDirty = true;
+            }
+        }
+    }
+
+    private static int CountActiveUncommittedNewLeasesUnsafe(
+        RootLedgerState ledger,
+        PendingImportsIndex index,
+        string? excludeBatchId)
+    {
+        int count = 0;
+        foreach (string leasedId in ledger.ActiveLeases.Keys)
+        {
+            if (excludeBatchId != null && string.Equals(leasedId, excludeBatchId, StringComparison.Ordinal))
+                continue;
+            if (!index.Batches.Exists(b => string.Equals(b.BatchId, leasedId, StringComparison.Ordinal)))
+                count++;
+        }
+        return count;
+    }
+
+    private static long GetTotalUsedBytesWithLeasesUnsafe(
+        string canonicalRoot,
+        PendingImportsIndex index,
+        RootLedgerState ledger)
+    {
+        if (ledger.BaselineDirty)
+        {
+            HashSet<string>? exclude = ledger.ActiveLeases.Count > 0
+                ? new HashSet<string>(ledger.ActiveLeases.Keys, StringComparer.Ordinal)
+                : null;
+            ledger.NonLeasedUsedBytes = GetUsedStagingBytesUnsafe(canonicalRoot, index, exclude);
+            ledger.BaselineDirty = false;
+        }
+
+        long total = ledger.NonLeasedUsedBytes;
+        foreach (BatchLeaseState lease in ledger.ActiveLeases.Values)
+        {
+            long leaseBytes = lease.PreExistingBatchBytes + lease.ReservedBytes;
+            total = total > long.MaxValue - leaseBytes ? long.MaxValue : total + leaseBytes;
+        }
+        return total;
+    }
+
+    private static long ComputeBatchExistingBytesUnsafe(
+        string canonicalRoot,
+        PendingImportsIndex index,
+        string batchId)
+    {
+        long indexBytes = 0;
+        ImportBatchPayload? existing = index.Batches.Find(b => string.Equals(b.BatchId, batchId, StringComparison.Ordinal));
+        if (existing != null)
+        {
+            indexBytes = SumBatchBytes(existing);
+        }
+
+        long diskBytes = 0;
+        string batchDir = Path.Combine(canonicalRoot, batchId);
+        if (Directory.Exists(batchDir))
+        {
             try
             {
-                index = ReadIndexUnsafe(canonicalRoot);
+                foreach (string filePath in Directory.EnumerateFiles(batchDir, "*", SearchOption.AllDirectories))
+                {
+                    try
+                    {
+                        long len = new FileInfo(filePath).Length;
+                        if (len > 0)
+                        {
+                            diskBytes = diskBytes > long.MaxValue - len ? long.MaxValue : diskBytes + len;
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                    }
+                }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                error = PathRedactor.Redact($"读取暂存队列索引失败: {ex.Message}");
-                return false;
             }
-
-            bool isExistingBatch = index.Batches.Exists(b =>
-                string.Equals(b.BatchId, targetBatchId, StringComparison.Ordinal));
-            if (!isExistingBatch && index.Batches.Count >= MaxPendingBatches)
-            {
-                error = $"待处理导入批次数量已达上限（最多 {MaxPendingBatches} 批），请先处理或清理暂存队列";
-                return false;
-            }
-
-            long usedBytes = GetUsedStagingBytesUnsafe(canonicalRoot, index);
-            remainingBytes = Math.Max(0L, maxTotalBytes - usedBytes);
-            if (remainingBytes <= 0 || (incomingBytes > 0 && incomingBytes > remainingBytes))
-            {
-                error = $"导入暂存区总容量已达上限（{maxTotalBytes / (1024L * 1024L)} MiB），请先处理或清理暂存队列";
-                return false;
-            }
-            return true;
         }
+        return Math.Max(indexBytes, diskBytes);
+    }
+
+    private static DateTime GetDirectoryLatestWriteTimeUtc(DirectoryInfo dirInfo)
+    {
+        DateTime latest = dirInfo.LastWriteTimeUtc;
+        try
+        {
+            foreach (FileSystemInfo entry in dirInfo.EnumerateFileSystemInfos("*", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    if (entry.LastWriteTimeUtc > latest)
+                    {
+                        latest = entry.LastWriteTimeUtc;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+        return latest;
     }
 
     private static bool TryCheckQueueBatchQuotaUnsafe(
         string canonicalRoot,
         PendingImportsIndex index,
         IReadOnlyList<ImportBatchPayload> incomingBatches,
+        out StagingFailureKind failureKind,
         out string error)
     {
+        failureKind = StagingFailureKind.None;
         error = "";
         var incomingIds = new HashSet<string>(StringComparer.Ordinal);
         long incomingBytes = 0;
@@ -1947,16 +2487,38 @@ public partial class ImportStagingQueue : RefCounted
                 survivingCount++;
         }
 
-        if (survivingCount + incomingIds.Count > MaxPendingBatches)
+        RootLedgerState ledger = GetRootLedgerUnsafe(canonicalRoot);
+        int otherActiveNewLeases = 0;
+        long otherActiveLeaseBytes = 0;
+        var excludeIds = new HashSet<string>(incomingIds, StringComparer.Ordinal);
+        foreach (KeyValuePair<string, BatchLeaseState> kv in ledger.ActiveLeases)
         {
+            if (incomingIds.Contains(kv.Key))
+                continue;
+            excludeIds.Add(kv.Key);
+            if (!index.Batches.Exists(b => string.Equals(b.BatchId, kv.Key, StringComparison.Ordinal)))
+                otherActiveNewLeases++;
+            long lb = kv.Value.PreExistingBatchBytes + kv.Value.ReservedBytes;
+            otherActiveLeaseBytes = otherActiveLeaseBytes > long.MaxValue - lb
+                ? long.MaxValue
+                : otherActiveLeaseBytes + lb;
+        }
+
+        if (survivingCount + otherActiveNewLeases + incomingIds.Count > MaxPendingBatches)
+        {
+            failureKind = StagingFailureKind.BatchLimitExceeded;
             error = $"待处理导入批次数量已达上限（最多 {MaxPendingBatches} 批），请先处理或清理暂存队列";
             return false;
         }
 
         long maxTotalBytes = GetEffectiveMaxTotalStagingBytes();
-        long existingBytes = GetUsedStagingBytesUnsafe(canonicalRoot, index, incomingIds);
-        if (existingBytes >= maxTotalBytes || incomingBytes > maxTotalBytes - existingBytes)
+        long existingBytes = GetUsedStagingBytesUnsafe(canonicalRoot, index, excludeIds);
+        long combinedExisting = existingBytes > long.MaxValue - otherActiveLeaseBytes
+            ? long.MaxValue
+            : existingBytes + otherActiveLeaseBytes;
+        if (combinedExisting >= maxTotalBytes || incomingBytes > maxTotalBytes - combinedExisting)
         {
+            failureKind = StagingFailureKind.TotalQuotaExceeded;
             error = $"导入暂存区总容量已达上限（{maxTotalBytes / (1024L * 1024L)} MiB），请先处理或清理暂存队列";
             return false;
         }

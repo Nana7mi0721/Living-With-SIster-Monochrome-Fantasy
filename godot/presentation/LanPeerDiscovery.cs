@@ -24,9 +24,19 @@ public partial class LanPeerDiscovery : RefCounted
     private const int IosProbeBatchSize = 32;
     private const int IosProbeBatchDelayMs = 25;
     private const long ReplyRateLimitMs = 500;
+    private const long RateWindowMs = 1000;
+    private const int MaxInboundPacketsPerSecond = 120;
+    private const int MaxGlobalRepliesPerSecond = 20;
 
     private readonly object _gate = new();
-    private readonly ConcurrentDictionary<string, long> _lastReplyUtcMsByIp = new(StringComparer.Ordinal);
+    private readonly object _rateGate = new();
+    private readonly ConcurrentDictionary<string, long> _lastReplyTicksMsByIp = new(StringComparer.Ordinal);
+
+    private long _inboundWindowStartTickMs;
+    private int _inboundWindowCount;
+    private long _globalReplyWindowStartTickMs;
+    private int _globalReplyWindowCount;
+    private bool _allowLoopbackForTesting;
 
     private UdpClient? _udp;
     private CancellationTokenSource? _cts;
@@ -46,6 +56,43 @@ public partial class LanPeerDiscovery : RefCounted
     private int _boundUdpPort;
 
     public string LastError { get; private set; } = "";
+
+    public bool AllowLoopbackForTesting
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _allowLoopbackForTesting;
+            }
+        }
+        set
+        {
+            SetAllowLoopbackForTesting(value);
+        }
+    }
+
+    public void SetAllowLoopbackForTesting(bool enabled)
+    {
+        lock (_gate)
+        {
+            _allowLoopbackForTesting = enabled;
+            if (_registry != null)
+            {
+                _registry.AllowLoopbackForTesting = enabled;
+            }
+        }
+    }
+
+    public bool MarkPeerVerified(string ip, string deviceId = "")
+    {
+        LanPeerRegistry? reg;
+        lock (_gate)
+        {
+            reg = _registry;
+        }
+        return reg != null && reg.MarkVerified(ip, deviceId);
+    }
 
     public bool Start(
         int httpPort,
@@ -88,8 +135,12 @@ public partial class LanPeerDiscovery : RefCounted
 
             _udp = client;
             _boundUdpPort = actualPort;
-            _registry = new LanPeerRegistry(_selfDeviceId);
-            _lastReplyUtcMsByIp.Clear();
+            _registry = new LanPeerRegistry(_selfDeviceId)
+            {
+                AllowLoopbackForTesting = _allowLoopbackForTesting,
+            };
+            _lastReplyTicksMsByIp.Clear();
+            ResetRateLimitWindows();
 
             var cts = new CancellationTokenSource();
             _cts = cts;
@@ -122,7 +173,8 @@ public partial class LanPeerDiscovery : RefCounted
             _boundUdpPort = 0;
             _registry?.Clear();
             _registry = null;
-            _lastReplyUtcMsByIp.Clear();
+            _lastReplyTicksMsByIp.Clear();
+            ResetRateLimitWindows();
         }
 
         if (cts != null)
@@ -235,20 +287,25 @@ public partial class LanPeerDiscovery : RefCounted
 
     public bool SendUnicastProbe(string ip, int udpPort = LanPeerDiscoveryProtocol.DiscoveryPort)
     {
-        if (!IPAddress.TryParse((ip ?? "").Trim(), out IPAddress? addr))
-            return false;
         int port = udpPort is >= 1 and <= 65535 ? udpPort : _targetUdpPort;
 
         UdpClient? client;
         byte[] payload;
+        bool allowLoopback;
         lock (_gate)
         {
             if (_udp == null || _cts == null || _cts.IsCancellationRequested)
                 return false;
             client = _udp;
+            allowLoopback = _allowLoopbackForTesting;
+            if (!LanPeerDiscoveryProtocol.TryParseRfc1918Ipv4(ip, out _, out _, allowLoopback))
+                return false;
             if (!TryBuildBeaconUnsafe(LanPeerDiscoveryProtocol.KindProbe, out payload))
                 return false;
         }
+
+        if (!LanPeerDiscoveryProtocol.TryParseRfc1918Ipv4(ip, out IPAddress addr, out _, allowLoopback))
+            return false;
 
         try
         {
@@ -272,7 +329,7 @@ public partial class LanPeerDiscovery : RefCounted
         if (reg == null)
             return arr;
 
-        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        long nowMs = System.Environment.TickCount64;
         List<LanPeerEntry> active = reg.GetActivePeers(nowMs);
         foreach (LanPeerEntry peer in active)
         {
@@ -374,16 +431,28 @@ public partial class LanPeerDiscovery : RefCounted
                 continue;
             }
 
-            if (!LanPeerDiscoveryProtocol.TryDecodeBeacon(received.Buffer, out LanPeerBeaconDto? beacon) || beacon == null)
+            long nowMs = System.Environment.TickCount64;
+            if (!TryConsumeGlobalInboundBudget(nowMs))
                 continue;
 
             IPAddress senderAddr = received.RemoteEndPoint.Address;
             if (senderAddr.IsIPv4MappedToIPv6)
                 senderAddr = senderAddr.MapToIPv4();
-            string senderIp = senderAddr.ToString();
-            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
+            bool allowLoopback;
             LanPeerRegistry? reg;
+            lock (_gate)
+            {
+                allowLoopback = _allowLoopbackForTesting;
+                reg = _registry;
+            }
+            if (!LanPeerDiscoveryProtocol.IsRfc1918Ipv4(senderAddr, allowLoopback))
+                continue;
+
+            if (!LanPeerDiscoveryProtocol.TryDecodeBeacon(received.Buffer, out LanPeerBeaconDto? beacon) || beacon == null)
+                continue;
+
+            string senderIp = senderAddr.ToString();
             byte[]? replyPayload = null;
             lock (_gate)
             {
@@ -413,17 +482,67 @@ public partial class LanPeerDiscovery : RefCounted
         }
     }
 
+    private void ResetRateLimitWindows()
+    {
+        lock (_rateGate)
+        {
+            _inboundWindowStartTickMs = 0;
+            _inboundWindowCount = 0;
+            _globalReplyWindowStartTickMs = 0;
+            _globalReplyWindowCount = 0;
+        }
+    }
+
+    internal bool TryConsumeGlobalInboundBudget(long nowMs)
+    {
+        lock (_rateGate)
+        {
+            if (_inboundWindowStartTickMs == 0 || nowMs - _inboundWindowStartTickMs >= RateWindowMs)
+            {
+                _inboundWindowStartTickMs = nowMs;
+                _inboundWindowCount = 1;
+                return true;
+            }
+            if (_inboundWindowCount >= MaxInboundPacketsPerSecond)
+            {
+                return false;
+            }
+            _inboundWindowCount++;
+            return true;
+        }
+    }
+
+    internal bool TryConsumeGlobalReplyBudget(long nowMs)
+    {
+        lock (_rateGate)
+        {
+            if (_globalReplyWindowStartTickMs == 0 || nowMs - _globalReplyWindowStartTickMs >= RateWindowMs)
+            {
+                _globalReplyWindowStartTickMs = nowMs;
+                _globalReplyWindowCount = 1;
+                return true;
+            }
+            if (_globalReplyWindowCount >= MaxGlobalRepliesPerSecond)
+            {
+                return false;
+            }
+            _globalReplyWindowCount++;
+            return true;
+        }
+    }
+
     private bool ShouldSendReply(string senderIp, long nowMs)
     {
-        long prev = _lastReplyUtcMsByIp.GetOrAdd(senderIp, 0L);
-        if (nowMs - prev < ReplyRateLimitMs)
+        if (_lastReplyTicksMsByIp.TryGetValue(senderIp, out long prev) && nowMs - prev < ReplyRateLimitMs)
             return false;
-        _lastReplyUtcMsByIp[senderIp] = nowMs;
-        while (_lastReplyUtcMsByIp.Count > 128)
+        if (!TryConsumeGlobalReplyBudget(nowMs))
+            return false;
+        _lastReplyTicksMsByIp[senderIp] = nowMs;
+        while (_lastReplyTicksMsByIp.Count > 128)
         {
             string? oldestKey = null;
             long oldestTs = long.MaxValue;
-            foreach (KeyValuePair<string, long> kv in _lastReplyUtcMsByIp)
+            foreach (KeyValuePair<string, long> kv in _lastReplyTicksMsByIp)
             {
                 if (kv.Value < oldestTs)
                 {
@@ -431,7 +550,7 @@ public partial class LanPeerDiscovery : RefCounted
                     oldestKey = kv.Key;
                 }
             }
-            if (oldestKey == null || !_lastReplyUtcMsByIp.TryRemove(oldestKey, out _))
+            if (oldestKey == null || !_lastReplyTicksMsByIp.TryRemove(oldestKey, out _))
                 break;
         }
         return true;

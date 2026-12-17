@@ -64,7 +64,7 @@ public partial class LanSaveUploadServer : RefCounted
         return span.IndexOf(crlfcrlf);
     }
 
-    private static bool TryParseHttpHeaders(
+    internal static bool TryParseHttpHeaders(
         string headerText,
         out string method,
         out string path,
@@ -110,14 +110,56 @@ public partial class LanSaveUploadServer : RefCounted
         for (int i = 1; i < lines.Length; i++)
         {
             string line = lines[i];
-            if (string.IsNullOrWhiteSpace(line)) continue;
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                return false;
+            }
             int colon = line.IndexOf(':');
-            if (colon <= 0) return false;
-            string key = line[..colon].Trim();
+            if (colon <= 0)
+            {
+                return false;
+            }
+            string key = line[..colon];
+            if (!IsValidHttpHeaderName(key))
+            {
+                return false;
+            }
+            if ((string.Equals(key, "Content-Length", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(key, "Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
+                && headers.ContainsKey(key))
+            {
+                return false;
+            }
             string val = line[(colon + 1)..].Trim();
             headers[key] = val;
         }
 
+        if (headers.ContainsKey("Transfer-Encoding") && headers.ContainsKey("Content-Length"))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsValidHttpHeaderName(string name)
+    {
+        if (string.IsNullOrEmpty(name))
+        {
+            return false;
+        }
+        for (int i = 0; i < name.Length; i++)
+        {
+            char c = name[i];
+            bool isAlphaNum = (c >= 'a' && c <= 'z')
+                || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9');
+            bool isTokenSymbol = c is '!' or '#' or '$' or '%' or '&' or '\'' or '*' or '+' or '-' or '.' or '^' or '_' or '`' or '|' or '~';
+            if (!isAlphaNum && !isTokenSymbol)
+            {
+                return false;
+            }
+        }
         return true;
     }
 
@@ -432,7 +474,8 @@ public partial class LanSaveUploadServer : RefCounted
         string fileName,
         string filePath,
         long contentLength,
-        CancellationToken ct)
+        CancellationToken ct,
+        Action? touchActivity = null)
     {
         string header = BuildBinaryDownloadHeaders(fileName, contentLength);
         byte[] headerBytes = Encoding.ASCII.GetBytes(header);
@@ -450,6 +493,7 @@ public partial class LanSaveUploadServer : RefCounted
             }
             await WriteWithTimeoutAsync(stream, buffer.AsMemory(0, read), ct).ConfigureAwait(false);
             remaining -= read;
+            touchActivity?.Invoke();
         }
         await FlushWithTimeoutAsync(stream, ct).ConfigureAwait(false);
     }
@@ -494,7 +538,7 @@ public partial class LanSaveUploadServer : RefCounted
         private int _initialPos;
         private readonly int _initialEnd;
         private long _remaining;
-        private readonly DateTime _deadlineUtc;
+        private readonly long _deadlineTickMs;
 
         public BoundedHttpBodyStream(
             NetworkStream inner,
@@ -507,12 +551,13 @@ public partial class LanSaveUploadServer : RefCounted
             _initialPos = initial.Offset;
             _initialEnd = initial.Offset + initial.Count;
             _remaining = contentLength;
-            _deadlineUtc = DateTime.UtcNow + (totalReadTimeout > TimeSpan.Zero ? totalReadTimeout : TimeSpan.FromSeconds(180));
+            long timeoutMs = Math.Max(1L, (long)(totalReadTimeout > TimeSpan.Zero ? totalReadTimeout : TimeSpan.FromSeconds(180)).TotalMilliseconds);
+            _deadlineTickMs = System.Environment.TickCount64 + timeoutMs;
         }
 
         private void CheckDeadline()
         {
-            if (DateTime.UtcNow > _deadlineUtc)
+            if (System.Environment.TickCount64 > _deadlineTickMs)
             {
                 throw new IOException("upload total timeout exceeded");
             }
@@ -566,7 +611,7 @@ public partial class LanSaveUploadServer : RefCounted
         private int _initialPos;
         private readonly int _initialEnd;
         private readonly long _maxTotalBytes;
-        private readonly DateTime _deadlineUtc;
+        private readonly long _deadlineTickMs;
         private long _totalRead;
         private long _chunkRemaining;
         private bool _needChunkCrlf;
@@ -579,12 +624,13 @@ public partial class LanSaveUploadServer : RefCounted
             _initialPos = initial.Offset;
             _initialEnd = initial.Offset + initial.Count;
             _maxTotalBytes = maxTotalBytes;
-            _deadlineUtc = DateTime.UtcNow + (totalReadTimeout > TimeSpan.Zero ? totalReadTimeout : TimeSpan.FromSeconds(180));
+            long timeoutMs = Math.Max(1L, (long)(totalReadTimeout > TimeSpan.Zero ? totalReadTimeout : TimeSpan.FromSeconds(180)).TotalMilliseconds);
+            _deadlineTickMs = System.Environment.TickCount64 + timeoutMs;
         }
 
         private void CheckDeadline()
         {
-            if (DateTime.UtcNow > _deadlineUtc)
+            if (System.Environment.TickCount64 > _deadlineTickMs)
             {
                 throw new IOException("chunked upload total timeout exceeded");
             }

@@ -5,6 +5,7 @@ using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text.Json;
 using Godot;
+using Lwsmf.Core;
 
 namespace Lwsmf.Presentation;
 
@@ -313,13 +314,7 @@ public partial class LanSaveUploadServer : RefCounted
     {
         normalizedIp = "";
         bytes = Array.Empty<byte>();
-        if (string.IsNullOrWhiteSpace(rawIp))
-        {
-            return false;
-        }
-        if (!IPAddress.TryParse(rawIp.Trim(), out IPAddress? ip)
-            || ip.AddressFamily != AddressFamily.InterNetwork
-            || IPAddress.IsLoopback(ip))
+        if (!LanPeerDiscoveryProtocol.TryParseRfc1918Ipv4(rawIp, out IPAddress ip, out string norm))
         {
             return false;
         }
@@ -329,14 +324,9 @@ public partial class LanSaveUploadServer : RefCounted
         {
             return false;
         }
-        // Exclude unspecified (0.0.0.0), link-local (169.254.0.0/16), and multicast/reserved (>=224).
-        if (rawBytes[0] == 0 || (rawBytes[0] == 169 && rawBytes[1] == 254) || rawBytes[0] >= 224)
-        {
-            return false;
-        }
 
         bytes = rawBytes;
-        normalizedIp = ip.ToString();
+        normalizedIp = norm;
         return true;
     }
 
@@ -392,10 +382,10 @@ public partial class LanSaveUploadServer : RefCounted
 
         void TryAddTarget(IPAddress localIp, IPAddress? mask)
         {
-            if (localIp.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(localIp))
+            if (!LanPeerDiscoveryProtocol.IsRfc1918Ipv4(localIp))
                 return;
             byte[] ipBytes = localIp.GetAddressBytes();
-            if (ipBytes.Length != 4 || ipBytes[0] == 0 || (ipBytes[0] == 169 && ipBytes[1] == 254) || ipBytes[0] >= 224)
+            if (ipBytes.Length != 4)
                 return;
             byte[] bcastBytes = new byte[4];
             if (mask != null && mask.AddressFamily == AddressFamily.InterNetwork)
@@ -416,6 +406,10 @@ public partial class LanSaveUploadServer : RefCounted
                 bcastBytes = [ipBytes[0], ipBytes[1], ipBytes[2], 255];
             }
             var bcastIp = new IPAddress(bcastBytes);
+            if (!LanPeerDiscoveryProtocol.IsRfc1918Ipv4(bcastIp))
+            {
+                bcastIp = new IPAddress([ipBytes[0], ipBytes[1], ipBytes[2], 255]);
+            }
             string key = $"{localIp}->{bcastIp}";
             if (seen.Add(key))
                 results.Add((localIp, bcastIp));

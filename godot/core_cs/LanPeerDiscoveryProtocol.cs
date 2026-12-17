@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -74,6 +75,7 @@ public sealed class LanPeerEntry
     public int SaveCount { get; init; }
     public string Version { get; init; } = "";
     public long LastSeenUtcMs { get; init; }
+    public bool IsVerified { get; init; }
 }
 
 /// <summary>
@@ -93,6 +95,39 @@ public static class LanPeerDiscoveryProtocol
     public const int MaxDeviceNameLength = 48;
     public const int MaxPlatformLength = 16;
     public const int MaxVersionLength = 24;
+
+    public static bool IsRfc1918Ipv4(IPAddress? address, bool allowLoopback = false)
+    {
+        if (address == null || address.AddressFamily != AddressFamily.InterNetwork)
+            return false;
+        byte[] bytes = address.GetAddressBytes();
+        if (bytes.Length != 4)
+            return false;
+        if (allowLoopback && bytes[0] == 127 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 1)
+            return true;
+        return bytes[0] == 10
+            || (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31)
+            || (bytes[0] == 192 && bytes[1] == 168);
+    }
+
+    public static bool TryParseRfc1918Ipv4(
+        string? rawIp,
+        out IPAddress parsedIp,
+        out string normalizedIp,
+        bool allowLoopback = false)
+    {
+        parsedIp = IPAddress.None;
+        normalizedIp = "";
+        if (string.IsNullOrWhiteSpace(rawIp))
+            return false;
+        if (!IPAddress.TryParse(rawIp.Trim(), out IPAddress? candidate))
+            return false;
+        if (!IsRfc1918Ipv4(candidate, allowLoopback))
+            return false;
+        parsedIp = candidate;
+        normalizedIp = candidate.ToString();
+        return true;
+    }
 
     public static string GenerateEphemeralDeviceId()
     {
@@ -265,6 +300,8 @@ public sealed class LanPeerRegistry
     private readonly int _maxPeers;
     private readonly int _maxPeersPerIp;
 
+    public bool AllowLoopbackForTesting { get; set; }
+
     public LanPeerRegistry(
         string selfDeviceId,
         long ttlMs = LanPeerDiscoveryProtocol.DefaultPeerTtlMs,
@@ -277,7 +314,7 @@ public sealed class LanPeerRegistry
         _maxPeersPerIp = Math.Max(1, maxPeersPerIp);
     }
 
-    public bool Upsert(LanPeerBeaconDto beacon, string senderIp, long nowUtcMs)
+    public bool Upsert(LanPeerBeaconDto beacon, string senderIp, long nowUtcMs, bool verified = false)
     {
         if (beacon == null || string.IsNullOrWhiteSpace(senderIp))
             return false;
@@ -286,71 +323,144 @@ public sealed class LanPeerRegistry
             return false;
         if (beacon.HttpPort < 1 || beacon.HttpPort > 65535)
             return false;
-        if (!IPAddress.TryParse(senderIp.Trim(), out IPAddress? parsedIp))
+        if (!LanPeerDiscoveryProtocol.TryParseRfc1918Ipv4(senderIp, out _, out string normIp, AllowLoopbackForTesting))
             return false;
-        if (parsedIp.IsIPv4MappedToIPv6)
-            parsedIp = parsedIp.MapToIPv4();
-        string normIp = parsedIp.ToString();
-
-        var entry = new LanPeerEntry
-        {
-            DeviceId = deviceId,
-            DeviceName = string.IsNullOrWhiteSpace(beacon.DeviceName)
-                ? LanPeerDiscoveryProtocol.BuildDefaultDeviceName(beacon.Platform, deviceId)
-                : LanPeerDiscoveryProtocol.SanitizeLabel(beacon.DeviceName, LanPeerDiscoveryProtocol.MaxDeviceNameLength),
-            Platform = LanPeerDiscoveryProtocol.NormalizePlatform(beacon.Platform),
-            Ip = normIp,
-            HttpPort = beacon.HttpPort,
-            SaveCount = Math.Max(0, beacon.SaveCount),
-            Version = LanPeerDiscoveryProtocol.SanitizeLabel(beacon.Version, LanPeerDiscoveryProtocol.MaxVersionLength),
-            LastSeenUtcMs = nowUtcMs,
-        };
 
         var key = (normIp, deviceId);
         lock (_gate)
         {
             EvictExpiredUnsafe(nowUtcMs);
-            if (!_peers.ContainsKey(key))
+            bool existingExists = _peers.TryGetValue(key, out LanPeerEntry? existingEntry);
+            bool effectiveVerified = verified || (existingExists && existingEntry!.IsVerified);
+
+            if (!existingExists)
             {
                 int ipCount = 0;
-                (string Ip, string DeviceId)? oldestForIp = null;
-                long oldestForIpSeen = long.MaxValue;
+                (string Ip, string DeviceId)? oldestUnverifiedForIp = null;
+                long oldestUnverifiedForIpSeen = long.MaxValue;
+                (string Ip, string DeviceId)? oldestAnyForIp = null;
+                long oldestAnyForIpSeen = long.MaxValue;
+
                 foreach (var kv in _peers)
                 {
-                    if (string.Equals(kv.Key.Ip, normIp, StringComparison.Ordinal))
+                    if (!string.Equals(kv.Key.Ip, normIp, StringComparison.Ordinal))
+                        continue;
+                    ipCount++;
+                    if (!kv.Value.IsVerified && kv.Value.LastSeenUtcMs < oldestUnverifiedForIpSeen)
                     {
-                        ipCount++;
-                        if (kv.Value.LastSeenUtcMs < oldestForIpSeen)
-                        {
-                            oldestForIpSeen = kv.Value.LastSeenUtcMs;
-                            oldestForIp = kv.Key;
-                        }
+                        oldestUnverifiedForIpSeen = kv.Value.LastSeenUtcMs;
+                        oldestUnverifiedForIp = kv.Key;
+                    }
+                    if (kv.Value.LastSeenUtcMs < oldestAnyForIpSeen)
+                    {
+                        oldestAnyForIpSeen = kv.Value.LastSeenUtcMs;
+                        oldestAnyForIp = kv.Key;
                     }
                 }
-                if (ipCount >= _maxPeersPerIp && oldestForIp is { } evictIpKey)
+
+                if (ipCount >= _maxPeersPerIp)
                 {
-                    _peers.Remove(evictIpKey);
+                    (string Ip, string DeviceId)? evictIpKey = oldestUnverifiedForIp ?? (effectiveVerified ? oldestAnyForIp : null);
+                    if (evictIpKey is not { } targetIpKey)
+                        return false;
+                    _peers.Remove(targetIpKey);
                 }
                 else if (_peers.Count >= _maxPeers)
                 {
-                    (string Ip, string DeviceId)? oldestKey = null;
-                    long oldestSeen = long.MaxValue;
+                    (string Ip, string DeviceId)? oldestUnverifiedKey = null;
+                    long oldestUnverifiedSeen = long.MaxValue;
+                    (string Ip, string DeviceId)? oldestAnyKey = null;
+                    long oldestAnySeen = long.MaxValue;
+
                     foreach (var kv in _peers)
                     {
-                        if (kv.Value.LastSeenUtcMs < oldestSeen)
+                        if (!kv.Value.IsVerified && kv.Value.LastSeenUtcMs < oldestUnverifiedSeen)
                         {
-                            oldestSeen = kv.Value.LastSeenUtcMs;
-                            oldestKey = kv.Key;
+                            oldestUnverifiedSeen = kv.Value.LastSeenUtcMs;
+                            oldestUnverifiedKey = kv.Key;
+                        }
+                        if (kv.Value.LastSeenUtcMs < oldestAnySeen)
+                        {
+                            oldestAnySeen = kv.Value.LastSeenUtcMs;
+                            oldestAnyKey = kv.Key;
                         }
                     }
-                    if (oldestKey is { } evictGlobalKey)
-                        _peers.Remove(evictGlobalKey);
+
+                    (string Ip, string DeviceId)? evictGlobalKey = oldestUnverifiedKey ?? (effectiveVerified ? oldestAnyKey : null);
+                    if (evictGlobalKey is not { } targetGlobalKey)
+                        return false;
+                    _peers.Remove(targetGlobalKey);
                 }
             }
-            _peers[key] = entry;
+
+            _peers[key] = new LanPeerEntry
+            {
+                DeviceId = deviceId,
+                DeviceName = string.IsNullOrWhiteSpace(beacon.DeviceName)
+                    ? LanPeerDiscoveryProtocol.BuildDefaultDeviceName(beacon.Platform, deviceId)
+                    : LanPeerDiscoveryProtocol.SanitizeLabel(beacon.DeviceName, LanPeerDiscoveryProtocol.MaxDeviceNameLength),
+                Platform = LanPeerDiscoveryProtocol.NormalizePlatform(beacon.Platform),
+                Ip = normIp,
+                HttpPort = beacon.HttpPort,
+                SaveCount = Math.Max(0, beacon.SaveCount),
+                Version = LanPeerDiscoveryProtocol.SanitizeLabel(beacon.Version, LanPeerDiscoveryProtocol.MaxVersionLength),
+                LastSeenUtcMs = nowUtcMs,
+                IsVerified = effectiveVerified,
+            };
             return true;
         }
     }
+
+    public bool MarkVerified(string ip, string deviceId = "")
+    {
+        if (!LanPeerDiscoveryProtocol.TryParseRfc1918Ipv4(ip, out _, out string normIp, AllowLoopbackForTesting))
+            return false;
+        string cleanDeviceId = LanPeerDiscoveryProtocol.SanitizeAsciiId(deviceId, LanPeerDiscoveryProtocol.MaxDeviceIdLength);
+
+        lock (_gate)
+        {
+            if (!string.IsNullOrEmpty(cleanDeviceId))
+            {
+                var key = (normIp, cleanDeviceId);
+                if (!_peers.TryGetValue(key, out LanPeerEntry? existing))
+                    return false;
+                if (!existing.IsVerified)
+                {
+                    _peers[key] = CloneWithVerified(existing, true);
+                }
+                return true;
+            }
+
+            bool any = false;
+            var toUpdate = new List<(string Ip, string DeviceId)>();
+            foreach (var kv in _peers)
+            {
+                if (string.Equals(kv.Key.Ip, normIp, StringComparison.Ordinal))
+                {
+                    toUpdate.Add(kv.Key);
+                }
+            }
+            foreach (var key in toUpdate)
+            {
+                _peers[key] = CloneWithVerified(_peers[key], true);
+                any = true;
+            }
+            return any;
+        }
+    }
+
+    private static LanPeerEntry CloneWithVerified(LanPeerEntry src, bool verified) => new()
+    {
+        DeviceId = src.DeviceId,
+        DeviceName = src.DeviceName,
+        Platform = src.Platform,
+        Ip = src.Ip,
+        HttpPort = src.HttpPort,
+        SaveCount = src.SaveCount,
+        Version = src.Version,
+        LastSeenUtcMs = src.LastSeenUtcMs,
+        IsVerified = verified,
+    };
 
     public List<LanPeerEntry> GetActivePeers(long nowUtcMs)
     {

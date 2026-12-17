@@ -28,6 +28,12 @@ public partial class LanPeerClient : RefCounted
     private static readonly TimeSpan TotalPullTimeout = TimeSpan.FromSeconds(180);
 
     internal TimeSpan? TotalPullTimeoutOverride { get; set; }
+    public bool AllowLoopbackForTesting { get; set; }
+
+    public void SetAllowLoopbackForTesting(bool enabled)
+    {
+        AllowLoopbackForTesting = enabled;
+    }
 
     private sealed class PullOutcome
     {
@@ -55,9 +61,15 @@ public partial class LanPeerClient : RefCounted
     {
         string trimmedIp = (ip ?? "").Trim();
         string trimmedToken = (token ?? "").Trim();
-        if (!IPAddress.TryParse(trimmedIp, out IPAddress? parsedIp) || port < 1 || port > 65535)
+        bool allowLoopback = AllowLoopbackForTesting;
+        if (port < 1 || port > 65535)
         {
             _pullGate.TrySetImmediateFailure(BuildFailure("目标设备地址或端口无效"));
+            return false;
+        }
+        if (!LanPeerDiscoveryProtocol.TryParseRfc1918Ipv4(trimmedIp, out _, out string host, allowLoopback))
+        {
+            _pullGate.TrySetImmediateFailure(BuildFailure("仅支持连接局域网私网 IPv4 地址（10/8、172.16/12、192.168/16）"));
             return false;
         }
         if (trimmedToken.Length != 6)
@@ -74,12 +86,6 @@ public partial class LanPeerClient : RefCounted
             }
         }
 
-        if (parsedIp.IsIPv4MappedToIPv6)
-            parsedIp = parsedIp.MapToIPv4();
-        string host = parsedIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6
-            ? $"[{parsedIp}]"
-            : parsedIp.ToString();
-
         string effectiveStagingRoot = string.IsNullOrWhiteSpace(stagingRoot)
             ? new ImportStagingQueue().GetStagingRoot()
             : stagingRoot;
@@ -87,7 +93,7 @@ public partial class LanPeerClient : RefCounted
         if (!_pullGate.TryBeginPull(out long generation, out CancellationTokenSource? cts) || cts == null)
             return false;
 
-        _ = Task.Run(() => ExecutePullAsync(generation, host, port, trimmedToken, effectiveStagingRoot, cts), CancellationToken.None);
+        _ = Task.Run(() => ExecutePullAsync(generation, host, port, trimmedToken, effectiveStagingRoot, allowLoopback, cts), CancellationToken.None);
         return true;
     }
 
@@ -126,7 +132,14 @@ public partial class LanPeerClient : RefCounted
         Error = PathRedactor.Redact(error),
     };
 
-    private async Task ExecutePullAsync(long generation, string host, int port, string token, string stagingRootOverride, CancellationTokenSource cts)
+    private async Task ExecutePullAsync(
+        long generation,
+        string host,
+        int port,
+        string token,
+        string stagingRootOverride,
+        bool allowLoopback,
+        CancellationTokenSource cts)
     {
         CancellationToken ct = cts.Token;
         using var totalCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -136,6 +149,10 @@ public partial class LanPeerClient : RefCounted
             totalCts.CancelAfter(totalTimeout);
         }
         CancellationToken pullCt = totalCts.Token;
+        StagingBatchLease? batchLease = null;
+        string activeBatchDir = "";
+        string activeStagingRoot = "";
+        bool batchCommitted = false;
         try
         {
             using var handler = new SocketsHttpHandler
@@ -143,6 +160,32 @@ public partial class LanPeerClient : RefCounted
                 UseProxy = false,
                 AllowAutoRedirect = false,
                 ConnectTimeout = ConnectTimeout,
+                ConnectCallback = async (context, connectCt) =>
+                {
+                    if (!LanPeerDiscoveryProtocol.TryParseRfc1918Ipv4(context.DnsEndPoint.Host, out IPAddress targetIp, out _, allowLoopback))
+                    {
+                        throw new HttpRequestException("仅支持连接局域网私网 IPv4 地址");
+                    }
+                    var socket = new System.Net.Sockets.Socket(
+                        System.Net.Sockets.AddressFamily.InterNetwork,
+                        System.Net.Sockets.SocketType.Stream,
+                        System.Net.Sockets.ProtocolType.Tcp)
+                    {
+                        NoDelay = true,
+                    };
+                    try
+                    {
+                        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(connectCt);
+                        timeoutCts.CancelAfter(ConnectTimeout);
+                        await socket.ConnectAsync(new IPEndPoint(targetIp, context.DnsEndPoint.Port), timeoutCts.Token).ConfigureAwait(false);
+                        return new System.Net.Sockets.NetworkStream(socket, ownsSocket: true);
+                    }
+                    catch
+                    {
+                        socket.Dispose();
+                        throw;
+                    }
+                },
             };
             using var http = new System.Net.Http.HttpClient(handler)
             {
@@ -213,10 +256,19 @@ public partial class LanPeerClient : RefCounted
             string stagingRoot = stagingQueue.GetStagingRoot();
             string batchId = Guid.NewGuid().ToString("N");
             string batchDir = Path.GetFullPath(Path.Combine(stagingRoot, batchId));
+            activeStagingRoot = stagingRoot;
+            activeBatchDir = batchDir;
+
+            StagingOperationResult leaseRes = ImportStagingQueue.TryAcquireBatchLease(stagingRoot, batchId, out batchLease);
+            if (!leaseRes.Ok || batchLease == null)
+            {
+                SetCompletedResult(generation, BuildFailure(string.IsNullOrEmpty(leaseRes.Error) ? "暂存队列配额不足" : leaseRes.Error));
+                return;
+            }
 
             await using Stream zipStream = await pullResp.Content.ReadAsStreamAsync(pullCt).ConfigureAwait(false);
             long expectedPullBytes = pullResp.Content.Headers.ContentLength ?? -1;
-            (bool stageOk, ImportBatchFilePayload? stagedFile, string stageErr) = await ImportStagingQueue.StageStreamAsync(
+            StagingOperationResult stageRes = await ImportStagingQueue.StageStreamAsyncWithResult(
                     zipStream,
                     stagingRoot,
                     batchId,
@@ -226,10 +278,18 @@ public partial class LanPeerClient : RefCounted
                     pullCt,
                     IdleReadTimeout,
                     maxZipBytesOverride: MaxPullZipBytes).ConfigureAwait(false);
-            if (!stageOk || stagedFile == null)
+            if (!stageRes.Ok || stageRes.StagedFile == null)
             {
                 CleanupBatchDirSafe(batchDir, stagingRoot);
-                SetCompletedResult(generation, BuildFailure(string.IsNullOrEmpty(stageErr) ? "暂存对方存档失败" : stageErr));
+                SetCompletedResult(generation, BuildFailure(string.IsNullOrEmpty(stageRes.Error) ? "暂存对方存档失败" : stageRes.Error));
+                return;
+            }
+            ImportBatchFilePayload stagedFile = stageRes.StagedFile;
+
+            if (!string.Equals(stagedFile.DetectedMagic, "zip", StringComparison.Ordinal))
+            {
+                CleanupBatchDirSafe(batchDir, stagingRoot);
+                SetCompletedResult(generation, BuildFailure("对方返回的存档包不是有效的 ZIP 压缩格式"));
                 return;
             }
 
@@ -249,12 +309,14 @@ public partial class LanPeerClient : RefCounted
                 Files = new List<ImportBatchFilePayload> { stagedFile },
                 Warnings = new List<string>(),
             };
-            if (!stagingQueue.EnqueueBatch(batch))
+            StagingOperationResult enqueueRes = stagingQueue.EnqueueBatchWithResult(batch, stagingRoot);
+            if (!enqueueRes.Ok)
             {
                 CleanupBatchDirSafe(batchDir, stagingRoot);
-                SetCompletedResult(generation, BuildFailure(string.IsNullOrEmpty(stagingQueue.LastError) ? "写入导入队列失败" : stagingQueue.LastError));
+                SetCompletedResult(generation, BuildFailure(string.IsNullOrEmpty(enqueueRes.Error) ? "写入导入队列失败" : enqueueRes.Error));
                 return;
             }
+            batchCommitted = true;
 
             string batchJson = JsonSerializer.Serialize(batch, PresentationJsonContext.SaveIndented.ImportBatchPayload);
             SetCompletedResult(generation, new PullOutcome
@@ -293,6 +355,11 @@ public partial class LanPeerClient : RefCounted
         }
         finally
         {
+            if (!batchCommitted && !string.IsNullOrEmpty(activeBatchDir) && !string.IsNullOrEmpty(activeStagingRoot))
+            {
+                CleanupBatchDirSafe(activeBatchDir, activeStagingRoot);
+            }
+            batchLease?.Dispose();
             _pullGate.CompleteExecution(cts);
         }
     }
