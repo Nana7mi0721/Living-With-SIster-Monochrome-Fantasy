@@ -621,12 +621,54 @@ static func _u64le(buf: PackedByteArray, off: int) -> int:
 	return lo | (hi << 32)
 
 
+static func _is_valid_utf8(bytes: PackedByteArray) -> bool:
+	var i := 0
+	var n := bytes.size()
+	while i < n:
+		var b0 := bytes[i]
+		if b0 <= 0x7F:
+			i += 1
+		elif b0 >= 0xC2 and b0 <= 0xDF:
+			if i + 1 >= n:
+				return false
+			var b1 := bytes[i + 1]
+			if b1 < 0x80 or b1 > 0xBF:
+				return false
+			i += 2
+		elif b0 >= 0xE0 and b0 <= 0xEF:
+			if i + 2 >= n:
+				return false
+			var b1 := bytes[i + 1]
+			var b2 := bytes[i + 2]
+			if (b0 == 0xE0 and b1 < 0xA0) or (b0 == 0xED and b1 > 0x9F) or b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF:
+				return false
+			i += 3
+		elif b0 >= 0xF0 and b0 <= 0xF4:
+			if i + 3 >= n:
+				return false
+			var b1 := bytes[i + 1]
+			var b2 := bytes[i + 2]
+			var b3 := bytes[i + 3]
+			if (b0 == 0xF0 and b1 < 0x90) or (b0 == 0xF4 and b1 > 0x8F) or b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF or b3 < 0x80 or b3 > 0xBF:
+				return false
+			i += 4
+		else:
+			return false
+	return true
+
+
 static func _preflight_zip_central_directory(zip_path: String) -> Dictionary:
 	var f := FileAccess.open(zip_path, FileAccess.READ)
 	if f == null:
 		return {"ok": false, "error": "无法打开压缩包"}
 	var file_bytes := f.get_length()
-	if file_bytes < 22 or file_bytes > SAVE_ARCHIVE_MAX_BYTES:
+	if file_bytes <= 0:
+		f.close()
+		return {"ok": false, "error": "压缩包为空文件"}
+	if file_bytes < 22:
+		f.close()
+		return {"ok": false, "error": "压缩包不完整或已被截断"}
+	if file_bytes > SAVE_ARCHIVE_MAX_BYTES:
 		f.close()
 		return {"ok": false, "error": "压缩包体积超出允许范围（上限 256 MiB）"}
 	var search_len := mini(file_bytes, 22 + 65535)
@@ -668,6 +710,7 @@ static func _preflight_zip_central_directory(zip_path: String) -> Dictionary:
 				return {"ok": false, "error": "检测到异常多 EOCD 签名，已拒绝可疑 ZIP 压缩包"}
 	var disk_num := _u16le(tail, eocd_tail_off + 4)
 	var cd_disk := _u16le(tail, eocd_tail_off + 6)
+	var disk_entries := _u16le(tail, eocd_tail_off + 8)
 	var cd_total := _u16le(tail, eocd_tail_off + 10)
 	var cd_size := _u32le(tail, eocd_tail_off + 12)
 	var cd_offset := _u32le(tail, eocd_tail_off + 16)
@@ -675,17 +718,11 @@ static func _preflight_zip_central_directory(zip_path: String) -> Dictionary:
 	var has_z64_sentinel := (
 		disk_num == 0xFFFF
 		or cd_disk == 0xFFFF
+		or disk_entries == 0xFFFF
 		or cd_total == 0xFFFF
 		or cd_size == 0xFFFFFFFF
 		or cd_offset == 0xFFFFFFFF
 	)
-	var z64_loc_count := 0
-	for k in range(0, tail.size() - 3):
-		if tail[k] == 0x50 and tail[k + 1] == 0x4B and tail[k + 2] == 0x06 and tail[k + 3] == 0x07:
-			z64_loc_count += 1
-			if z64_loc_count > 1:
-				f.close()
-				return {"ok": false, "error": "检测到异常 ZIP64 定位器，已拒绝可疑 ZIP 压缩包"}
 	if eocd_pos >= 20:
 		var loc_buf := PackedByteArray()
 		if eocd_tail_off >= 20:
@@ -757,20 +794,38 @@ static func _preflight_zip_central_directory(zip_path: String) -> Dictionary:
 	var pos := 0
 	var total_uncompressed := 0
 	var entry_sizes: Dictionary = {}
+	var seen_raw_names: Dictionary = {}
+	var seen_norm_names: Dictionary = {}
 	for _idx in range(cd_total):
 		if pos + 46 > cd_buf.size():
 			return {"ok": false, "error": "ZIP 中央目录损坏"}
 		if cd_buf[pos] != 0x50 or cd_buf[pos + 1] != 0x4B or cd_buf[pos + 2] != 0x01 or cd_buf[pos + 3] != 0x02:
 			return {"ok": false, "error": "ZIP 中央目录记录签名无效"}
+		var version_made_by := _u16le(cd_buf, pos + 4)
+		var host_os := (version_made_by >> 8) & 0xFF
 		var comp_size := _u32le(cd_buf, pos + 20)
 		var uncomp_size := _u32le(cd_buf, pos + 24)
 		var name_len := _u16le(cd_buf, pos + 28)
 		var extra_len := _u16le(cd_buf, pos + 30)
 		var comment_len := _u16le(cd_buf, pos + 32)
+		var ext_attr := _u32le(cd_buf, pos + 38)
 		var next_pos := pos + 46 + name_len + extra_len + comment_len
 		if next_pos > cd_buf.size():
 			return {"ok": false, "error": "ZIP 中央目录记录越界"}
-		var entry_name := cd_buf.slice(pos + 46, pos + 46 + name_len).get_string_from_utf8()
+		if name_len <= 0:
+			return {"ok": false, "error": "ZIP 条目文件名为空"}
+		var raw_name := cd_buf.slice(pos + 46, pos + 46 + name_len)
+		if raw_name.has(0) or not _is_valid_utf8(raw_name):
+			return {"ok": false, "error": "ZIP 条目包含无效 UTF-8 文件名"}
+		var entry_name := raw_name.get_string_from_utf8()
+		var mode_type := (ext_attr >> 16) & 0xF000
+		if (host_os == 3 or host_os == 19 or mode_type == 0xA000) and mode_type == 0xA000:
+			return {"ok": false, "error": "压缩包包含符号链接条目，已拒绝：%s" % _truncate_ui_name(entry_name)}
+		var norm_name := entry_name.replace("\\", "/").to_lower()
+		if seen_raw_names.has(entry_name) or seen_norm_names.has(norm_name):
+			return {"ok": false, "error": "压缩包内存在重复条目：%s" % _truncate_ui_name(entry_name)}
+		seen_raw_names[entry_name] = true
+		seen_norm_names[norm_name] = true
 		if uncomp_size == 0xFFFFFFFF or comp_size == 0xFFFFFFFF:
 			var ex_pos := pos + 46 + name_len
 			var ex_end := ex_pos + extra_len
@@ -808,7 +863,9 @@ static func _check_single_file_size(path: String) -> Dictionary:
 		return {"ok": false, "error": "无法读取所选存档文件"}
 	var length := f.get_length()
 	f.close()
-	if length <= 0 or length > SAVE_ARCHIVE_MAX_ENTRY_BYTES:
+	if length <= 0:
+		return {"ok": false, "error": "所选存档文件为空"}
+	if length > SAVE_ARCHIVE_MAX_ENTRY_BYTES:
 		return {"ok": false, "error": "单个存档文件大小超出允许范围（上限 32 MiB）"}
 	return {"ok": true, "length": length}
 
@@ -818,7 +875,13 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 	if f == null:
 		return {"ok": false, "error": "无法打开压缩包"}
 	var file_bytes := f.get_length()
-	if file_bytes < 4 or file_bytes > SAVE_ARCHIVE_MAX_BYTES:
+	if file_bytes <= 0:
+		f.close()
+		return {"ok": false, "error": "压缩包为空文件"}
+	if file_bytes < 4:
+		f.close()
+		return {"ok": false, "error": "压缩包不完整或已被截断"}
+	if file_bytes > SAVE_ARCHIVE_MAX_BYTES:
 		f.close()
 		return {"ok": false, "error": "压缩包体积超出允许范围（上限 256 MiB）"}
 	var magic := f.get_buffer(4)
@@ -871,6 +934,21 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 		if declared_size < 0 or declared_size > SAVE_ARCHIVE_MAX_ENTRY_BYTES:
 			reader.close()
 			return {"ok": false, "error": "单个文件超过 32 MiB 上限或目录不一致：%s" % _truncate_ui_name(entry_name)}
+		var leaf := entry_name.replace("\\", "/").get_file()
+		var leaf_lower := leaf.to_lower()
+		if leaf_lower == "config.rpgsave":
+			if seen_targets.has("config.rpgsave"):
+				reader.close()
+				return {"ok": false, "error": "压缩包内存在冲突的目标文件：%s" % leaf}
+			seen_targets["config.rpgsave"] = true
+			if declared_size <= 0:
+				reader.close()
+				return {"ok": false, "error": "%s 为空文件" % leaf}
+			metadata_entries.append(entry_name)
+			valid_names.append(leaf)
+			if not detected_formats.has("hbox.rmmv"):
+				detected_formats.append("hbox.rmmv")
+			continue
 		var data := reader.read_file(entry_name)
 		if data.size() > SAVE_ARCHIVE_MAX_ENTRY_BYTES:
 			reader.close()
@@ -879,8 +957,6 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 		if total_uncompressed > SAVE_ARCHIVE_MAX_BYTES:
 			reader.close()
 			return {"ok": false, "error": "解压总大小超过 256 MiB 上限"}
-		var leaf := entry_name.replace("\\", "/").get_file()
-		var leaf_lower := leaf.to_lower()
 
 		var thumb_slot := thumbnail_slot_from_name(leaf_lower)
 		if thumb_slot > 0:
@@ -895,13 +971,18 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 			valid_names.append(leaf)
 			var thumb_target := "save%d.jpg" % thumb_slot
 			if seen_targets.has(thumb_target):
-				issues.append("压缩包内存在重复缩略图目标：%s" % thumb_target)
+				reader.close()
+				return {"ok": false, "error": "压缩包内存在冲突的缩略图目标：%s" % thumb_target}
 			seen_targets[thumb_target] = true
 			if not save_dir.is_empty() and FileAccess.file_exists(save_dir.path_join(thumb_target)) and not conflicts.has(thumb_target):
 				conflicts.append(thumb_target)
 			continue
 
 		if leaf_lower == "hbox_localstorage.json":
+			if seen_targets.has("hbox_localstorage.json"):
+				reader.close()
+				return {"ok": false, "error": "压缩包内存在冲突的目标文件：hbox_localstorage.json"}
+			seen_targets["hbox_localstorage.json"] = true
 			var tmp_bundle := ProjectSettings.globalize_path("user://cache/inspect_hbox_%d.json" % Time.get_ticks_usec())
 			var bundle_probe: Dictionary = {}
 			if write_bytes_atomic(tmp_bundle, data):
@@ -946,11 +1027,16 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 				if not slots.has(bs):
 					slots.append(bs)
 				if seen_targets.has(b_target):
-					issues.append("压缩包内存在重复槽位目标：%s" % b_target)
+					reader.close()
+					return {"ok": false, "error": "压缩包内存在冲突的槽位目标：%s" % b_target}
 				seen_targets[b_target] = true
 				if not save_dir.is_empty() and FileAccess.file_exists(save_dir.path_join(b_target)) and not conflicts.has(b_target):
 					conflicts.append(b_target)
 			if bundle_has_system:
+				if seen_targets.has("System.json"):
+					reader.close()
+					return {"ok": false, "error": "压缩包内存在冲突的目标文件：System.json"}
+				seen_targets["System.json"] = true
 				system_entries.append(entry_name)
 				if not save_dir.is_empty() and FileAccess.file_exists(save_dir.path_join("System.json")) and not conflicts.has("System.json"):
 					conflicts.append("System.json")
@@ -958,7 +1044,11 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 			continue
 
 		if leaf_lower.ends_with(".rpgsave"):
-			if leaf_lower in ["global.rpgsave", "config.rpgsave"]:
+			if leaf_lower == "global.rpgsave":
+				if seen_targets.has("global.rpgsave"):
+					reader.close()
+					return {"ok": false, "error": "压缩包内存在冲突的目标文件：%s" % leaf}
+				seen_targets["global.rpgsave"] = true
 				if data.is_empty():
 					reader.close()
 					return {"ok": false, "error": "%s 为空文件" % leaf}
@@ -995,6 +1085,10 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 					detected_formats.append("hbox.rmmv")
 
 			if leaf_lower == "common.rpgsave":
+				if seen_targets.has("System.json"):
+					reader.close()
+					return {"ok": false, "error": "压缩包内存在冲突的目标文件：System.json"}
+				seen_targets["System.json"] = true
 				system_entries.append(entry_name)
 				valid_names.append(leaf)
 				if not save_dir.is_empty() and FileAccess.file_exists(save_dir.path_join("System.json")) and not conflicts.has("System.json"):
@@ -1016,7 +1110,8 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 				valid_names.append(leaf)
 				var r_target := "save_%02d.json" % r_slot
 				if seen_targets.has(r_target):
-					issues.append("压缩包内存在重复槽位目标：%s" % r_target)
+					reader.close()
+					return {"ok": false, "error": "压缩包内存在冲突的槽位目标：%s" % r_target}
 				seen_targets[r_target] = true
 				if not save_dir.is_empty() and FileAccess.file_exists(save_dir.path_join(r_target)) and not conflicts.has(r_target):
 					conflicts.append(r_target)
@@ -1043,6 +1138,7 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 				j_target = sys_json_target
 			elif leaf_lower == "quicksave.json":
 				has_quicksave = true
+				j_target = "quicksave.json"
 			else:
 				var j_slot := slot_from_entry_name(leaf_lower)
 				if j_slot > MAX_VISIBLE_SAVE_SLOTS:
@@ -1057,7 +1153,8 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 						slots.append(j_slot)
 					j_target = "save_%02d.json" % j_slot
 			if seen_targets.has(j_target):
-				issues.append("压缩包内存在重复目标文件：%s" % j_target)
+				reader.close()
+				return {"ok": false, "error": "压缩包内存在冲突的目标文件：%s" % j_target}
 			seen_targets[j_target] = true
 			valid_names.append(leaf)
 			if not save_dir.is_empty() and FileAccess.file_exists(save_dir.path_join(j_target)) and not conflicts.has(j_target):
@@ -1122,7 +1219,8 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 					slots.append(sav_slot)
 				sav_target = "save_%02d.json" % sav_slot
 			if seen_targets.has(sav_target):
-				issues.append("压缩包内存在重复目标文件：%s" % sav_target)
+				reader.close()
+				return {"ok": false, "error": "压缩包内存在冲突的目标文件：%s" % sav_target}
 			seen_targets[sav_target] = true
 			valid_names.append(leaf)
 			if not save_dir.is_empty() and FileAccess.file_exists(save_dir.path_join(sav_target)) and not conflicts.has(sav_target):
@@ -1645,6 +1743,8 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 		if entry_name.ends_with("/") or is_ignorable_save_archive_entry(entry_name) or not is_valid_save_archive_entry(entry_name):
 			continue
 		var leaf_lower := entry_name.replace("\\", "/").get_file().to_lower()
+		if leaf_lower == "config.rpgsave":
+			continue
 		if leaf_lower == "global.rpgsave":
 			global_rpgsave_entry = entry_name
 		elif is_system_entry_name(leaf_lower):
@@ -1661,22 +1761,56 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 	var imported_thumb_slots: Dictionary = {}
 	var issues: Array[String] = _to_string_array(check.get("issues", []))
 	var fail_error := ""
+	var total_uncompressed := 0
 	var matched_session: Object = session_ctrl if _session_matches_save_dir(session_ctrl, save_dir) else null
 	if not global_rpgsave_entry.is_empty():
 		var global_bytes := reader.read_file(global_rpgsave_entry)
-		if not global_bytes.is_empty() and global_bytes.size() <= SAVE_ARCHIVE_MAX_ENTRY_BYTES:
-			write_bytes_atomic(stage_dir.path_join("global.rpgsave"), global_bytes)
+		if global_bytes.size() > SAVE_ARCHIVE_MAX_ENTRY_BYTES:
+			fail_error = "单个文件超过 32 MiB 上限：%s" % _truncate_ui_name(global_rpgsave_entry)
+		else:
+			total_uncompressed += global_bytes.size()
+			if total_uncompressed > SAVE_ARCHIVE_MAX_BYTES:
+				fail_error = "解压总大小超过 256 MiB 上限"
+			elif not global_bytes.is_empty():
+				if not write_bytes_atomic(stage_dir.path_join("global.rpgsave"), global_bytes):
+					fail_error = "暂存全局存档元数据失败：global.rpgsave"
 
 	for entry_name in ordered_entries:
-		var data := reader.read_file(entry_name)
+		if not fail_error.is_empty():
+			break
 		var leaf := entry_name.replace("\\", "/").get_file()
 		var leaf_lower := leaf.to_lower()
+		if leaf_lower in ["global.rpgsave", "config.rpgsave"]:
+			continue
 
 		var thumb_slot := thumbnail_slot_from_name(leaf_lower)
 		if thumb_slot > 0:
 			if thumb_slot > MAX_VISIBLE_SAVE_SLOTS:
 				_append_unique_strings(issues, ["已跳过超出 %d 槽显示上限的缩略图 save%d.jpg" % [MAX_VISIBLE_SAVE_SLOTS, thumb_slot]])
 				continue
+		elif not leaf_lower.ends_with(".rpgsave") and not leaf_lower.ends_with(".sav"):
+			var pre_sys_json := retail_system_target_name(leaf_lower)
+			if pre_sys_json.is_empty() and leaf_lower != "quicksave.json":
+				var pre_j_slot := slot_from_entry_name(leaf_lower)
+				if pre_j_slot > MAX_VISIBLE_SAVE_SLOTS:
+					_append_unique_strings(issues, ["已跳过超出 %d 槽显示上限的存档 save_%02d" % [MAX_VISIBLE_SAVE_SLOTS, pre_j_slot]])
+					continue
+		elif not is_system_entry_name(leaf_lower):
+			var pre_slot := slot_from_entry_name(leaf_lower)
+			if pre_slot > MAX_VISIBLE_SAVE_SLOTS:
+				_append_unique_strings(issues, ["已跳过超出 %d 槽显示上限的存档 save_%02d" % [MAX_VISIBLE_SAVE_SLOTS, pre_slot]])
+				continue
+
+		var data := reader.read_file(entry_name)
+		if data.size() > SAVE_ARCHIVE_MAX_ENTRY_BYTES:
+			fail_error = "单个文件超过 32 MiB 上限：%s" % _truncate_ui_name(leaf)
+			break
+		total_uncompressed += data.size()
+		if total_uncompressed > SAVE_ARCHIVE_MAX_BYTES:
+			fail_error = "解压总大小超过 256 MiB 上限"
+			break
+
+		if thumb_slot > 0:
 			if not is_valid_jpeg_bytes(data):
 				issues.append("跳过无效缩略图：%s" % _truncate_ui_name(leaf))
 				continue
@@ -1686,9 +1820,6 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 				break
 			imported_thumb_slots[thumb_slot] = true
 			imported += 1
-			continue
-
-		if leaf_lower in ["global.rpgsave", "config.rpgsave"]:
 			continue
 
 		if leaf_lower == "hbox_localstorage.json":

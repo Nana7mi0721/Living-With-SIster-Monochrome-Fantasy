@@ -68,11 +68,17 @@ static func is_staged(src_root := SOURCE_ROOT, dst_root := TARGET_ROOT) -> bool:
 	var version := str(manifest.get("staging_version", "")).strip_edges()
 	if version.is_empty():
 		return false
+	var dst_abs := _resolve_root_abs(dst_root)
+	if dst_abs.is_empty() or not DirAccess.dir_exists_absolute(dst_abs):
+		return false
 	var marker_path := dst_root.path_join(MARKER_NAME)
 	if not FileAccess.file_exists(marker_path):
 		return false
 	var marker := FileAccess.get_file_as_string(marker_path).strip_edges()
 	if marker != version:
+		return false
+	var dst_manifest := _read_manifest_file(target_manifest_path(dst_root))
+	if not _verify_manifest_integrity(manifest, dst_manifest):
 		return false
 	var entries = manifest.get("files", [])
 	if not entries is Array or entries.is_empty():
@@ -86,30 +92,17 @@ static func is_staged(src_root := SOURCE_ROOT, dst_root := TARGET_ROOT) -> bool:
 		var logical := str(entry.get("logical", ""))
 		if not _safe_relative(logical):
 			return false
+		var expected_sha := str(entry.get("sha256", "")).strip_edges().to_lower()
+		if not expected_sha.is_empty() and not _is_valid_sha256_hex(expected_sha):
+			return false
 		if bool(entry.get("direct_res", false)):
 			var staged := str(entry.get("staged", ""))
 			if not _safe_relative(staged):
 				return false
-			var src_path := src_root.path_join(staged)
-			if not FileAccess.file_exists(src_path):
-				return false
-			var src_file := FileAccess.open(src_path, FileAccess.READ)
-			if src_file == null:
-				return false
-			var src_len := src_file.get_length()
-			src_file.close()
-			if src_len < expected_bytes:
+			if not _verify_file_match(src_root.path_join(staged), expected_bytes, expected_sha, true):
 				return false
 			continue
-		var path := dst_root.path_join(logical)
-		if not FileAccess.file_exists(path):
-			return false
-		var file := FileAccess.open(path, FileAccess.READ)
-		if file == null:
-			return false
-		var actual := file.get_length()
-		file.close()
-		if actual != expected_bytes:
+		if not _verify_file_match(dst_root.path_join(logical), expected_bytes, expected_sha, false):
 			return false
 	return true
 
@@ -336,7 +329,15 @@ func _begin() -> void:
 		_fail("mobile_data 清单没有文件项。")
 		return
 
+	var target_abs := _resolve_root_abs(target_root)
+	var staging_abs := staging_root_for(target_root)
+	var prev_abs := prev_root_for(target_root)
+	if target_abs.is_empty() or staging_abs.is_empty() or prev_abs.is_empty():
+		_fail("mobile_data 目标路径无效。")
+		return
+
 	var copy_jobs: Array[Dictionary] = []
+	var direct_checks: Array[Dictionary] = []
 	for entry in entries:
 		if not entry is Dictionary:
 			_fail("mobile_data 清单格式错误。")
@@ -349,6 +350,10 @@ func _begin() -> void:
 		var staged := str(entry.get("staged", ""))
 		if not _safe_relative(logical) or not _safe_relative(staged):
 			_fail("mobile_data 清单包含非法路径：%s" % logical)
+			return
+		var expected_sha := str(entry.get("sha256", "")).strip_edges().to_lower()
+		if not expected_sha.is_empty() and not _is_valid_sha256_hex(expected_sha):
+			_fail("mobile_data 清单包含无效的摘要格式：%s" % logical)
 			return
 		var source_path := source_root.path_join(staged)
 		if not FileAccess.file_exists(source_path):
@@ -365,18 +370,24 @@ func _begin() -> void:
 			if src_len < expected_bytes:
 				_fail("安装包资源大小不符：%s" % staged)
 				return
+			if not expected_sha.is_empty():
+				direct_checks.append({
+					"staged": staged,
+					"src_path": source_path,
+					"expected_bytes": expected_bytes,
+					"expected_sha256": expected_sha,
+				})
 		else:
 			_total_bytes += src_len
-			var dst_path := target_root.path_join(logical)
-			var part_path := dst_path + ".part"
+			var dst_abs := staging_abs.path_join(logical)
 			copy_jobs.append({
 				"logical": logical,
 				"staged": staged,
 				"expected_bytes": expected_bytes,
+				"expected_sha256": expected_sha,
 				"src_path": source_path,
-				"dst_abs": ProjectSettings.globalize_path(dst_path),
-				"part_abs": ProjectSettings.globalize_path(part_path),
-				"dir_abs": ProjectSettings.globalize_path(dst_path.get_base_dir()),
+				"dst_abs": dst_abs,
+				"dir_abs": dst_abs.get_base_dir(),
 			})
 		_entries.append(entry)
 
@@ -392,12 +403,17 @@ func _begin() -> void:
 
 	var job := {
 		"version": version,
+		"source_root": source_root,
 		"manifest": _manifest.duplicate(true),
 		"manifest_text": manifest_text,
 		"copy_jobs": copy_jobs,
-		"target_abs_root": ProjectSettings.globalize_path(target_root),
-		"manifest_dst_abs": ProjectSettings.globalize_path(target_manifest_path(target_root)),
-		"marker_dst_abs": ProjectSettings.globalize_path(target_root.path_join(MARKER_NAME)),
+		"direct_checks": direct_checks,
+		"target_abs_root": target_abs,
+		"staging_abs_root": staging_abs,
+		"prev_abs_root": prev_abs,
+		"manifest_dst_abs": staging_abs.path_join(MANIFEST_NAME),
+		"marker_dst_abs": staging_abs.path_join(MARKER_NAME),
+		"simulate_swap_fail": bool(get_meta("_simulate_swap_failure", false)),
 	}
 	_worker_thread = Thread.new()
 	if _worker_thread.start(_worker_run.bind(job)) != OK:
@@ -423,32 +439,58 @@ func _finish_worker(ok: bool, error_msg: String = "") -> void:
 
 
 func _worker_run(job: Dictionary) -> void:
+	var target_abs: String = job.get("target_abs_root", "")
+	var staging_abs: String = job.get("staging_abs_root", "")
+	var prev_abs: String = job.get("prev_abs_root", "")
+	if not DirAccess.dir_exists_absolute(target_abs) and DirAccess.dir_exists_absolute(prev_abs):
+		if DirAccess.rename_absolute(prev_abs, target_abs) != OK:
+			_finish_worker(false, "无法从上次中断的备份恢复数据目录。")
+			return
+	if DirAccess.dir_exists_absolute(prev_abs):
+		_SaveTransferArchiveScript.remove_dir_recursive(prev_abs)
+	if DirAccess.dir_exists_absolute(staging_abs):
+		_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+	if DirAccess.make_dir_recursive_absolute(staging_abs) != OK:
+		_finish_worker(false, "无法创建数据暂存目录。")
+		return
+
 	var copy_jobs: Array = job.get("copy_jobs", [])
 	for raw_item in copy_jobs:
 		if _is_abort_requested():
+			_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
 			return
 		var item: Dictionary = raw_item
 		var logical: String = item["logical"]
 		var staged: String = item["staged"]
 		var src_path: String = item["src_path"]
 		var dst_abs: String = item["dst_abs"]
-		var part_abs: String = item["part_abs"]
 		var dir_abs: String = item["dir_abs"]
+		var expected_bytes: int = item["expected_bytes"]
+		var expected_sha: String = item.get("expected_sha256", "")
 
 		if DirAccess.make_dir_recursive_absolute(dir_abs) != OK:
+			_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
 			_finish_worker(false, "无法创建数据目录：%s" % logical.get_base_dir())
 			return
-		if FileAccess.file_exists(part_abs):
-			DirAccess.remove_absolute(part_abs)
 
 		var src := FileAccess.open(src_path, FileAccess.READ)
 		if src == null:
+			_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
 			_finish_worker(false, "无法读取安装包资源：%s" % staged)
 			return
-		var dst := FileAccess.open(part_abs, FileAccess.WRITE)
+		var dst := FileAccess.open(dst_abs, FileAccess.WRITE)
 		if dst == null:
 			src.close()
+			_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
 			_finish_worker(false, "无法写入数据，可能是存储空间不足。")
+			return
+
+		var hasher: HashingContext = HashingContext.new() if not expected_sha.is_empty() else null
+		if hasher != null and hasher.start(HashingContext.HASH_SHA256) != OK:
+			src.close()
+			dst.close()
+			_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+			_finish_worker(false, "无法初始化数据摘要校验：%s" % logical)
 			return
 
 		var remaining := src.get_length()
@@ -456,62 +498,105 @@ func _worker_run(job: Dictionary) -> void:
 			if _is_abort_requested():
 				src.close()
 				dst.close()
-				DirAccess.remove_absolute(part_abs)
+				_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
 				return
 			var to_read := remaining if remaining < CHUNK_BYTES else CHUNK_BYTES
 			var chunk: PackedByteArray = src.get_buffer(to_read)
-			if chunk.is_empty():
+			var src_err := src.get_error()
+			if chunk.size() != to_read or (src_err != OK and src_err != ERR_FILE_EOF):
 				src.close()
 				dst.close()
-				DirAccess.remove_absolute(part_abs)
+				_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
 				_finish_worker(false, "读取安装包资源失败：%s" % logical)
 				return
 			if not dst.store_buffer(chunk) or dst.get_error() != OK:
 				src.close()
 				dst.close()
-				DirAccess.remove_absolute(part_abs)
+				_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
 				_finish_worker(false, "写入数据失败，可能是存储空间不足。")
+				return
+			if hasher != null and hasher.update(chunk) != OK:
+				src.close()
+				dst.close()
+				_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+				_finish_worker(false, "更新数据摘要校验失败：%s" % logical)
 				return
 			remaining -= chunk.size()
 			_mutex.lock()
 			_copied_bytes += chunk.size()
 			_mutex.unlock()
 
+		dst.flush()
+		var flush_err := dst.get_error()
 		src.close()
 		dst.close()
-
-		if not _SaveTransferArchiveScript._commit_part_file(part_abs, dst_abs):
-			if FileAccess.file_exists(part_abs):
-				DirAccess.remove_absolute(part_abs)
-			_finish_worker(false, "无法完成数据文件写入：%s" % logical)
+		if flush_err != OK:
+			_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+			_finish_worker(false, "刷新数据文件失败：%s" % logical)
 			return
 
-	for raw_item in copy_jobs:
-		if _is_abort_requested():
-			return
-		var item: Dictionary = raw_item
-		var logical: String = item["logical"]
-		var dst_abs: String = item["dst_abs"]
-		var expected_bytes: int = item["expected_bytes"]
 		var file := FileAccess.open(dst_abs, FileAccess.READ)
 		if file == null:
+			_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
 			_finish_worker(false, "解压后文件缺失：%s" % logical)
 			return
 		var actual := file.get_length()
 		file.close()
 		if actual != expected_bytes:
+			_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
 			_finish_worker(false, "解压后文件大小不符：%s" % logical)
 			return
+		if hasher != null:
+			var actual_sha := hasher.finish().hex_encode().to_lower()
+			if actual_sha != expected_sha:
+				_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+				_finish_worker(false, "解压后文件摘要校验失败：%s" % logical)
+				return
+
+	var direct_checks: Array = job.get("direct_checks", [])
+	for raw_direct in direct_checks:
+		if _is_abort_requested():
+			_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+			return
+		var d_item: Dictionary = raw_direct
+		var d_sha: String = str(d_item.get("expected_sha256", ""))
+		if not d_sha.is_empty():
+			var actual_d_sha := _file_sha256(str(d_item.get("src_path", "")))
+			if actual_d_sha != d_sha:
+				_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+				_finish_worker(false, "安装包资源摘要校验失败：%s" % str(d_item.get("staged", "")))
+				return
 
 	if _is_abort_requested():
+		_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
 		return
-	_prune_stale_files(job["target_abs_root"], job["manifest"])
+	if DirAccess.dir_exists_absolute(target_abs):
+		if not _preserve_save_trees(target_abs, staging_abs):
+			_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+			_finish_worker(false, "备份现有存档目录失败。")
+			return
+
+	_prune_stale_files(staging_abs, job["manifest"])
 
 	if not _write_text_atomic_abs(job["manifest_dst_abs"], job["manifest_text"]):
+		_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
 		_finish_worker(false, "无法写入 mobile_data 清单。")
 		return
 	if not _write_text_atomic_abs(job["marker_dst_abs"], str(job["version"]) + "\n"):
+		_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
 		_finish_worker(false, "无法写入数据版本标记。")
+		return
+	if not is_staged(str(job.get("source_root", SOURCE_ROOT)), staging_abs):
+		_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+		_finish_worker(false, "暂存数据完整性校验失败。")
+		return
+
+	if _is_abort_requested():
+		_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+		return
+	var swap_res := _swap_staging_dir(staging_abs, target_abs, prev_abs, bool(job.get("simulate_swap_fail", false)))
+	if not bool(swap_res.get("ok", false)):
+		_finish_worker(false, str(swap_res.get("error", "原子升级目录切换失败。")))
 		return
 
 	_finish_worker(true)
@@ -597,8 +682,255 @@ func _set_progress(done_bytes: int) -> void:
 		]
 
 
+static func _resolve_root_abs(root: String) -> String:
+	var clean := root.strip_edges()
+	if clean.is_empty():
+		return ""
+	var abs_path := ProjectSettings.globalize_path(clean) if clean.contains("://") else clean
+	return abs_path.rstrip("/\\")
+
+
+static func staging_root_for(dst_root: String = TARGET_ROOT) -> String:
+	var abs_target := _resolve_root_abs(dst_root)
+	return "" if abs_target.is_empty() else (abs_target + ".staging")
+
+
+static func prev_root_for(dst_root: String = TARGET_ROOT) -> String:
+	var abs_target := _resolve_root_abs(dst_root)
+	return "" if abs_target.is_empty() else (abs_target + ".prev")
+
+
+static func _read_manifest_file(path: String) -> Dictionary:
+	if not FileAccess.file_exists(path):
+		return {}
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return {}
+	var parsed = JSON.parse_string(file.get_as_text())
+	file.close()
+	return parsed if parsed is Dictionary else {}
+
+
+static func _is_valid_sha256_hex(hex_str: String) -> bool:
+	if hex_str.length() != 64:
+		return false
+	for i in range(64):
+		var c := hex_str.unicode_at(i)
+		var is_hex := (c >= 48 and c <= 57) or (c >= 65 and c <= 70) or (c >= 97 and c <= 102)
+		if not is_hex:
+			return false
+	return true
+
+
+static func _file_sha256(path: String) -> String:
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return ""
+	var ctx := HashingContext.new()
+	if ctx.start(HashingContext.HASH_SHA256) != OK:
+		f.close()
+		return ""
+	var remaining := f.get_length()
+	while remaining > 0:
+		var to_read := remaining if remaining < CHUNK_BYTES else CHUNK_BYTES
+		var buf := f.get_buffer(to_read)
+		var err := f.get_error()
+		if buf.size() != to_read or (err != OK and err != ERR_FILE_EOF):
+			f.close()
+			return ""
+		if ctx.update(buf) != OK:
+			f.close()
+			return ""
+		remaining -= buf.size()
+	f.close()
+	return ctx.finish().hex_encode().to_lower()
+
+
+static func _verify_file_match(path: String, expected_bytes: int, expected_sha: String, allow_larger: bool) -> bool:
+	if not FileAccess.file_exists(path):
+		return false
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return false
+	var actual := f.get_length()
+	f.close()
+	if allow_larger:
+		if actual < expected_bytes:
+			return false
+	elif actual != expected_bytes:
+		return false
+	if not expected_sha.is_empty():
+		return _file_sha256(path) == expected_sha
+	return true
+
+
+static func _verify_manifest_integrity(src_manifest: Dictionary, dst_manifest: Dictionary) -> bool:
+	if src_manifest.is_empty() or dst_manifest.is_empty():
+		return false
+	var src_ver := str(src_manifest.get("staging_version", "")).strip_edges()
+	var dst_ver := str(dst_manifest.get("staging_version", "")).strip_edges()
+	if src_ver.is_empty() or dst_ver != src_ver:
+		return false
+	for str_key in ["schema", "version"]:
+		if src_manifest.has(str_key) and str(dst_manifest.get(str_key, "")) != str(src_manifest.get(str_key, "")):
+			return false
+	if src_manifest.has("schema_version") and int(dst_manifest.get("schema_version", -1)) != int(src_manifest.get("schema_version", -1)):
+		return false
+	if src_manifest.has("payload_digest"):
+		var src_dig := str(src_manifest.get("payload_digest", "")).strip_edges().to_lower()
+		var dst_dig := str(dst_manifest.get("payload_digest", "")).strip_edges().to_lower()
+		if src_dig.is_empty() or dst_dig != src_dig:
+			return false
+	var src_files = src_manifest.get("files", [])
+	var dst_files = dst_manifest.get("files", [])
+	if not src_files is Array or not dst_files is Array or src_files.is_empty() or src_files.size() != dst_files.size():
+		return false
+	for i in range(src_files.size()):
+		var s = src_files[i]
+		var d = dst_files[i]
+		if not s is Dictionary or not d is Dictionary:
+			return false
+		if str(s.get("logical", "")) != str(d.get("logical", "")):
+			return false
+		if str(s.get("staged", "")) != str(d.get("staged", "")):
+			return false
+		var s_bytes := _entry_expected_bytes(s)
+		var d_bytes := _entry_expected_bytes(d)
+		if s_bytes < 0 or s_bytes != d_bytes:
+			return false
+		if bool(s.get("direct_res", false)) != bool(d.get("direct_res", false)):
+			return false
+		if str(s.get("sha256", "")).strip_edges().to_lower() != str(d.get("sha256", "")).strip_edges().to_lower():
+			return false
+	return true
+
+
+static func _copy_file_checked(src_path: String, dst_path: String) -> bool:
+	var dir_abs := dst_path.get_base_dir()
+	if not dir_abs.is_empty() and DirAccess.make_dir_recursive_absolute(dir_abs) != OK:
+		return false
+	var src := FileAccess.open(src_path, FileAccess.READ)
+	if src == null:
+		return false
+	var expected_len := src.get_length()
+	var dst := FileAccess.open(dst_path, FileAccess.WRITE)
+	if dst == null:
+		src.close()
+		return false
+	var remaining := expected_len
+	while remaining > 0:
+		var to_read := remaining if remaining < CHUNK_BYTES else CHUNK_BYTES
+		var chunk := src.get_buffer(to_read)
+		var src_err := src.get_error()
+		if chunk.size() != to_read or (src_err != OK and src_err != ERR_FILE_EOF):
+			src.close()
+			dst.close()
+			return false
+		if not dst.store_buffer(chunk) or dst.get_error() != OK:
+			src.close()
+			dst.close()
+			return false
+		remaining -= chunk.size()
+	dst.flush()
+	var flush_err := dst.get_error()
+	src.close()
+	dst.close()
+	if flush_err != OK:
+		return false
+	var check_f := FileAccess.open(dst_path, FileAccess.READ)
+	if check_f == null:
+		return false
+	var actual_len := check_f.get_length()
+	check_f.close()
+	return actual_len == expected_len
+
+
+static func _copy_tree_checked(src_dir: String, dst_dir: String) -> bool:
+	if DirAccess.make_dir_recursive_absolute(dst_dir) != OK:
+		return false
+	var dir := DirAccess.open(src_dir)
+	if dir == null:
+		return false
+	dir.include_hidden = true
+	dir.list_dir_begin()
+	var entry := dir.get_next()
+	var subdirs: Array[String] = []
+	var files: Array[String] = []
+	while entry != "":
+		if entry != "." and entry != "..":
+			if dir.current_is_dir():
+				subdirs.append(entry)
+			else:
+				files.append(entry)
+		entry = dir.get_next()
+	dir.list_dir_end()
+	for sub in subdirs:
+		if not _copy_tree_checked(src_dir.path_join(sub), dst_dir.path_join(sub)):
+			return false
+	for fname in files:
+		if not _copy_file_checked(src_dir.path_join(fname), dst_dir.path_join(fname)):
+			return false
+	return true
+
+
+static func _preserve_save_trees(src_dir: String, dst_dir: String) -> bool:
+	var dir := DirAccess.open(src_dir)
+	if dir == null:
+		return true
+	dir.include_hidden = true
+	var subdirs: Array[String] = []
+	dir.list_dir_begin()
+	var entry := dir.get_next()
+	while entry != "":
+		if entry != "." and entry != ".." and dir.current_is_dir():
+			subdirs.append(entry)
+		entry = dir.get_next()
+	dir.list_dir_end()
+	for sub in subdirs:
+		var child_src := src_dir.path_join(sub)
+		var child_dst := dst_dir.path_join(sub)
+		if sub.to_lower() == "save":
+			if not _copy_tree_checked(child_src, child_dst):
+				return false
+		else:
+			if not _preserve_save_trees(child_src, child_dst):
+				return false
+	return true
+
+
+static func _swap_staging_dir(staging_abs: String, target_abs: String, prev_abs: String, simulate_swap_fail: bool = false) -> Dictionary:
+	var had_target := DirAccess.dir_exists_absolute(target_abs)
+	if had_target:
+		if DirAccess.dir_exists_absolute(prev_abs):
+			_SaveTransferArchiveScript.remove_dir_recursive(prev_abs)
+		if DirAccess.rename_absolute(target_abs, prev_abs) != OK:
+			_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+			return {"ok": false, "error": "无法备份现有数据目录以进行原子升级。"}
+	else:
+		var parent_dir := target_abs.get_base_dir()
+		if not parent_dir.is_empty():
+			DirAccess.make_dir_recursive_absolute(parent_dir)
+	var activate_err := ERR_CANT_CREATE if simulate_swap_fail else DirAccess.rename_absolute(staging_abs, target_abs)
+	if activate_err != OK:
+		var rolled_back := false
+		if had_target and DirAccess.dir_exists_absolute(prev_abs):
+			rolled_back = DirAccess.rename_absolute(prev_abs, target_abs) == OK
+		_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+		if had_target:
+			return {
+				"ok": false,
+				"error": "原子升级目录切换失败，已自动回滚旧版数据。" if rolled_back else "原子升级目录切换失败，且自动回滚失败。",
+			}
+		return {"ok": false, "error": "无法激活已准备的数据目录。"}
+	if had_target and DirAccess.dir_exists_absolute(prev_abs):
+		_SaveTransferArchiveScript.remove_dir_recursive(prev_abs)
+	return {"ok": true, "error": ""}
+
+
 static func _prune_stale_files(p_target_root: String, manifest: Dictionary) -> void:
-	var abs_root := ProjectSettings.globalize_path(p_target_root) if p_target_root.contains("://") else p_target_root
+	var abs_root := _resolve_root_abs(p_target_root)
+	if abs_root.is_empty() or not DirAccess.dir_exists_absolute(abs_root):
+		return
 	var keep: Dictionary = {}
 	var entries = manifest.get("files", [])
 	if entries is Array:
@@ -610,8 +942,7 @@ static func _prune_stale_files(p_target_root: String, manifest: Dictionary) -> v
 			var logical := str(entry.get("logical", "")).replace("\\", "/")
 			if _safe_relative(logical):
 				keep[logical] = true
-	for subtree in ["game_data", "work/all"]:
-		_prune_dir(abs_root.path_join(subtree), subtree, keep)
+	_prune_dir(abs_root, "", keep)
 
 
 static func _prune_dir(abs_dir: String, rel_prefix: String, keep: Dictionary) -> bool:
@@ -638,16 +969,16 @@ static func _prune_dir(abs_dir: String, rel_prefix: String, keep: Dictionary) ->
 			has_kept = true
 			continue
 		var child_abs := abs_dir.path_join(sub)
-		var child_rel := rel_prefix + "/" + sub
+		var child_rel := sub if rel_prefix.is_empty() else (rel_prefix + "/" + sub)
 		if _prune_dir(child_abs, child_rel, keep):
 			DirAccess.remove_absolute(child_abs)
 		else:
 			has_kept = true
 	for name in files:
-		if name == MANIFEST_NAME or name == MARKER_NAME:
+		if rel_prefix.is_empty() and (name == MANIFEST_NAME or name == MARKER_NAME):
 			has_kept = true
 			continue
-		var child_rel := rel_prefix + "/" + name
+		var child_rel := name if rel_prefix.is_empty() else (rel_prefix + "/" + name)
 		if keep.has(child_rel):
 			has_kept = true
 		else:

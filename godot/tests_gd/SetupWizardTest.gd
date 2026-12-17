@@ -300,9 +300,177 @@ func _test_mobile_bootstrap(failures: Array[String]) -> void:
 			failures.append("is_staged must return false when direct_res source blob is missing")
 	direct_boot.queue_free()
 
+	# Atomic staging upgrade, manifest integrity verification, manifest-driven pruning, and rollback on failure.
+	var upg_root := test_root.path_join("atomic_upgrade")
+	var upg_src_v1 := upg_root.path_join("src_v1")
+	var upg_src_v2 := upg_root.path_join("src_v2")
+	var upg_src_bad := upg_root.path_join("src_bad")
+	var upg_dst := upg_root.path_join("mobile_data")
+	var upg_staging: String = str(bootstrap_script.staging_root_for(upg_dst))
+	var upg_prev: String = str(bootstrap_script.prev_root_for(upg_dst))
+	for sub_src in [upg_src_v1, upg_src_v2, upg_src_bad]:
+		DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(sub_src.path_join("game_data")))
+		DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(sub_src.path_join("extra_root")))
+
+	var v1_prog := "{\"v\":1}".to_utf8_buffer()
+	var v1_extra := "old_extra_payload".to_utf8_buffer()
+	_write_bytes(upg_src_v1.path_join("game_data/programs.json.blob"), v1_prog)
+	_write_bytes(upg_src_v1.path_join("extra_root/legacy.bin.blob"), v1_extra)
+	var v1_manifest := {
+		"schema": "lwsmf.mobile_data",
+		"schema_version": 1,
+		"version": "1.0.0",
+		"staging_version": "1.0.0+v1",
+		"payload_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+		"files": [
+			{
+				"logical": "game_data/programs.json",
+				"staged": "game_data/programs.json.blob",
+				"bytes": v1_prog.size(),
+				"sha256": _sha256_hex(v1_prog),
+			},
+			{
+				"logical": "extra_root/legacy.bin",
+				"staged": "extra_root/legacy.bin.blob",
+				"bytes": v1_extra.size(),
+				"sha256": _sha256_hex(v1_extra),
+			},
+		],
+	}
+	_write_bytes(bootstrap_script.source_manifest_path(upg_src_v1), JSON.stringify(v1_manifest).to_utf8_buffer())
+
+	var boot_v1 = bootstrap_script.new()
+	boot_v1.source_root = upg_src_v1
+	boot_v1.target_root = upg_dst
+	boot_v1.show_ui = false
+	add_child(boot_v1)
+	var v1_ok: bool = await boot_v1.completed
+	boot_v1.queue_free()
+	if not v1_ok or not bootstrap_script.is_staged(upg_src_v1, upg_dst):
+		failures.append("v1 atomic staging install must succeed and pass is_staged")
+
+	# Seed player save + check is_staged() rejects corrupt/incomplete target manifest.
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(upg_dst.path_join("Save")))
+	_write_bytes(upg_dst.path_join("Save/save_01.json"), "{\"slot\":1,\"v\":1}".to_utf8_buffer())
+
+	var saved_dst_manifest := FileAccess.get_file_as_string(bootstrap_script.target_manifest_path(upg_dst))
+	_write_bytes(bootstrap_script.target_manifest_path(upg_dst), "{corrupt_json".to_utf8_buffer())
+	if bootstrap_script.is_staged(upg_src_v1, upg_dst):
+		failures.append("is_staged must reject corrupt target mobile_data_manifest.json")
+	var incomplete_dst_manifest := v1_manifest.duplicate(true)
+	incomplete_dst_manifest["files"] = [v1_manifest["files"][0]]
+	_write_bytes(bootstrap_script.target_manifest_path(upg_dst), JSON.stringify(incomplete_dst_manifest).to_utf8_buffer())
+	if bootstrap_script.is_staged(upg_src_v1, upg_dst):
+		failures.append("is_staged must reject incomplete target mobile_data_manifest.json")
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(bootstrap_script.target_manifest_path(upg_dst)))
+	if bootstrap_script.is_staged(upg_src_v1, upg_dst):
+		failures.append("is_staged must reject missing target mobile_data_manifest.json")
+	_write_bytes(bootstrap_script.target_manifest_path(upg_dst), saved_dst_manifest.to_utf8_buffer())
+	if not bootstrap_script.is_staged(upg_src_v1, upg_dst):
+		failures.append("is_staged must succeed again after restoring valid target manifest")
+
+	# Upgrade v1 -> v2 with new payload & manifest-driven pruning of extra_root/legacy.bin.
+	var v2_prog := "{\"v\":2}".to_utf8_buffer()
+	_write_bytes(upg_src_v2.path_join("game_data/programs.json.blob"), v2_prog)
+	var v2_manifest := {
+		"schema": "lwsmf.mobile_data",
+		"schema_version": 1,
+		"version": "2.0.0",
+		"staging_version": "2.0.0+v2",
+		"payload_digest": "2222222222222222222222222222222222222222222222222222222222222222",
+		"files": [
+			{
+				"logical": "game_data/programs.json",
+				"staged": "game_data/programs.json.blob",
+				"bytes": v2_prog.size(),
+				"sha256": _sha256_hex(v2_prog),
+			},
+		],
+	}
+	_write_bytes(bootstrap_script.source_manifest_path(upg_src_v2), JSON.stringify(v2_manifest).to_utf8_buffer())
+
+	var boot_v2 = bootstrap_script.new()
+	boot_v2.source_root = upg_src_v2
+	boot_v2.target_root = upg_dst
+	boot_v2.show_ui = false
+	add_child(boot_v2)
+	var v2_ok: bool = await boot_v2.completed
+	boot_v2.queue_free()
+	if not v2_ok or not bootstrap_script.is_staged(upg_src_v2, upg_dst):
+		failures.append("v1 -> v2 atomic upgrade must succeed and pass is_staged")
+	if FileAccess.get_file_as_string(upg_dst.path_join("game_data/programs.json")) != "{\"v\":2}":
+		failures.append("v1 -> v2 atomic upgrade must materialize v2 programs.json")
+	if FileAccess.file_exists(upg_dst.path_join("extra_root/legacy.bin")):
+		failures.append("manifest-driven prune must remove obsolete extra_root/legacy.bin outside game_data/work")
+	if FileAccess.get_file_as_string(upg_dst.path_join("Save/save_01.json")) != "{\"slot\":1,\"v\":1}":
+		failures.append("atomic upgrade must preserve player Save/ directory contents")
+	if DirAccess.dir_exists_absolute(upg_staging) or DirAccess.dir_exists_absolute(upg_prev):
+		failures.append("successful atomic upgrade must clean up .staging and .prev directories")
+
+	# Mid-upgrade extraction failure (manifest hash mismatch) must leave live v2 mobile_data intact.
+	var v3_prog := "{\"v\":3}".to_utf8_buffer()
+	_write_bytes(upg_src_bad.path_join("game_data/programs.json.blob"), v3_prog)
+	var bad_hash_manifest := {
+		"schema": "lwsmf.mobile_data",
+		"schema_version": 1,
+		"version": "3.0.0",
+		"staging_version": "3.0.0+bad",
+		"payload_digest": "3333333333333333333333333333333333333333333333333333333333333333",
+		"files": [
+			{
+				"logical": "game_data/programs.json",
+				"staged": "game_data/programs.json.blob",
+				"bytes": v3_prog.size(),
+				"sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+			},
+		],
+	}
+	_write_bytes(bootstrap_script.source_manifest_path(upg_src_bad), JSON.stringify(bad_hash_manifest).to_utf8_buffer())
+	var boot_bad_hash = bootstrap_script.new()
+	boot_bad_hash.source_root = upg_src_bad
+	boot_bad_hash.target_root = upg_dst
+	boot_bad_hash.show_ui = false
+	add_child(boot_bad_hash)
+	var bad_hash_ok: bool = await boot_bad_hash.completed
+	boot_bad_hash.queue_free()
+	if bad_hash_ok:
+		failures.append("upgrade with manifest sha256 mismatch must fail")
+	if not bootstrap_script.is_staged(upg_src_v2, upg_dst) or FileAccess.get_file_as_string(upg_dst.path_join("game_data/programs.json")) != "{\"v\":2}":
+		failures.append("failed manifest hash check must leave live v2 mobile_data intact")
+	if DirAccess.dir_exists_absolute(upg_staging):
+		failures.append("failed extraction must clean up .staging directory")
+
+	# Simulated mid-upgrade swap failure must roll back .prev -> live mobile_data cleanly.
+	var valid_v3_manifest := bad_hash_manifest.duplicate(true)
+	valid_v3_manifest["files"][0]["sha256"] = _sha256_hex(v3_prog)
+	_write_bytes(bootstrap_script.source_manifest_path(upg_src_bad), JSON.stringify(valid_v3_manifest).to_utf8_buffer())
+	var boot_swap_fail = bootstrap_script.new()
+	boot_swap_fail.source_root = upg_src_bad
+	boot_swap_fail.target_root = upg_dst
+	boot_swap_fail.show_ui = false
+	boot_swap_fail.set_meta("_simulate_swap_failure", true)
+	add_child(boot_swap_fail)
+	var swap_fail_ok: bool = await boot_swap_fail.completed
+	boot_swap_fail.queue_free()
+	if swap_fail_ok:
+		failures.append("simulated mid-upgrade swap failure must report completed(false)")
+	if not bootstrap_script.is_staged(upg_src_v2, upg_dst) \
+			or FileAccess.get_file_as_string(upg_dst.path_join("game_data/programs.json")) != "{\"v\":2}" \
+			or FileAccess.get_file_as_string(upg_dst.path_join("Save/save_01.json")) != "{\"slot\":1,\"v\":1}":
+		failures.append("mid-upgrade swap failure must roll back leaving live v2 mobile_data and Save/ intact")
+	if DirAccess.dir_exists_absolute(upg_staging) or DirAccess.dir_exists_absolute(upg_prev):
+		failures.append("rolled-back swap failure must clean up .staging and restore .prev")
+
 	_remove_tree(ProjectSettings.globalize_path(test_root))
 	if DirAccess.dir_exists_absolute(ProjectSettings.globalize_path(test_root)):
 		failures.append("_remove_tree must delete hidden files like .staging_version")
+
+
+static func _sha256_hex(bytes: PackedByteArray) -> String:
+	var ctx := HashingContext.new()
+	ctx.start(HashingContext.HASH_SHA256)
+	ctx.update(bytes)
+	return ctx.finish().hex_encode().to_lower()
 
 
 static func _write_bytes(path: String, bytes: PackedByteArray) -> bool:

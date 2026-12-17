@@ -162,6 +162,7 @@ func run_suite() -> bool:
 	await _test_b4_overlays_isolation_and_mutex(temp_root.path_join("b4_overlays"), failures)
 	await _test_recovery_marker_and_overlay_context(temp_root.path_join("recovery_overlay"), failures)
 	await _test_round4_save_archive_and_overlay_hardening(temp_root.path_join("round4_b3"), failures)
+	_test_save_archive_precision_dedup_and_bounds(temp_root.path_join("zip_precision"), failures)
 
 	_remove_tree(temp_root)
 
@@ -1395,6 +1396,83 @@ func _build_crafted_cd_zip(entry_name: String, comp_size: int, uncomp_size: int)
 	return out
 
 
+func _crc32(data: PackedByteArray) -> int:
+	var crc := 0xFFFFFFFF
+	for b in data:
+		crc ^= int(b)
+		for _bit in range(8):
+			if (crc & 1) != 0:
+				crc = (crc >> 1) ^ 0xEDB88320
+			else:
+				crc >>= 1
+	return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+
+
+func _build_stored_zip(entries: Array[Dictionary], eocd_comment: PackedByteArray = PackedByteArray()) -> PackedByteArray:
+	var body := PackedByteArray()
+	var cd := PackedByteArray()
+	for entry in entries:
+		var name_bytes: PackedByteArray = entry.get("name_bytes", str(entry.get("name", "")).to_utf8_buffer())
+		var payload: PackedByteArray = entry.get("data", PackedByteArray())
+		var uncomp_size: int = int(entry.get("uncomp_size", payload.size()))
+		var comp_size: int = int(entry.get("comp_size", payload.size()))
+		var version_made_by: int = int(entry.get("version_made_by", 20))
+		var ext_attr: int = int(entry.get("ext_attr", 0))
+		var crc := _crc32(payload)
+		var lfh_off := body.size()
+
+		body.append_array(PackedByteArray([0x50, 0x4B, 0x03, 0x04]))
+		body.append_array(_u16le(20))
+		body.append_array(_u16le(0x0800))
+		body.append_array(_u16le(0))
+		body.append_array(_u16le(0))
+		body.append_array(_u16le(0))
+		body.append_array(_u32le(crc))
+		body.append_array(_u32le(comp_size))
+		body.append_array(_u32le(uncomp_size))
+		body.append_array(_u16le(name_bytes.size()))
+		body.append_array(_u16le(0))
+		body.append_array(name_bytes)
+		body.append_array(payload)
+
+		cd.append_array(PackedByteArray([0x50, 0x4B, 0x01, 0x02]))
+		cd.append_array(_u16le(version_made_by))
+		cd.append_array(_u16le(20))
+		cd.append_array(_u16le(0x0800))
+		cd.append_array(_u16le(0))
+		cd.append_array(_u16le(0))
+		cd.append_array(_u16le(0))
+		cd.append_array(_u32le(crc))
+		cd.append_array(_u32le(comp_size))
+		cd.append_array(_u32le(uncomp_size))
+		cd.append_array(_u16le(name_bytes.size()))
+		cd.append_array(_u16le(0))
+		cd.append_array(_u16le(0))
+		cd.append_array(_u16le(0))
+		cd.append_array(_u16le(0))
+		cd.append_array(_u32le(ext_attr))
+		cd.append_array(_u32le(lfh_off))
+		cd.append_array(name_bytes)
+
+	var cd_offset := body.size()
+	var eocd := PackedByteArray()
+	eocd.append_array(PackedByteArray([0x50, 0x4B, 0x05, 0x06]))
+	eocd.append_array(_u16le(0))
+	eocd.append_array(_u16le(0))
+	eocd.append_array(_u16le(entries.size()))
+	eocd.append_array(_u16le(entries.size()))
+	eocd.append_array(_u32le(cd.size()))
+	eocd.append_array(_u32le(cd_offset))
+	eocd.append_array(_u16le(eocd_comment.size()))
+	eocd.append_array(eocd_comment)
+
+	var out := PackedByteArray()
+	out.append_array(body)
+	out.append_array(cd)
+	out.append_array(eocd)
+	return out
+
+
 func _u16le(v: int) -> PackedByteArray:
 	return PackedByteArray([v & 0xFF, (v >> 8) & 0xFF])
 
@@ -2300,44 +2378,20 @@ func _test_round4_save_archive_and_overlay_hardening(work_dir: String, failures:
 	if bool(hidden_res.get("ok", true)) or not str(hidden_res.get("error", "")).contains("ZIP64"):
 		failures.append("inspect_save_zip must reject non-sentinel 32-bit EOCD with hidden PK\\x06\\x07 locator (got %s)" % str(hidden_res))
 
-	# Multi-locator in tail (valid sentinel ZIP64 EOCD + Locator plus extra PK\x06\x07 in comment).
-	var z64_real_eocd := PackedByteArray()
-	z64_real_eocd.append_array(PackedByteArray([0x50, 0x4B, 0x06, 0x06]))
-	z64_real_eocd.append_array(_u32le(44))
-	z64_real_eocd.append_array(_u32le(0))
-	z64_real_eocd.append_array(_u16le(45))
-	z64_real_eocd.append_array(_u16le(45))
-	z64_real_eocd.append_array(_u32le(0))
-	z64_real_eocd.append_array(_u32le(0))
-	z64_real_eocd.append_array(_u32le(1))
-	z64_real_eocd.append_array(_u32le(0))
-	z64_real_eocd.append_array(_u32le(1))
-	z64_real_eocd.append_array(_u32le(0))
-	z64_real_eocd.append_array(_u32le(cd.size()))
-	z64_real_eocd.append_array(_u32le(0))
-	z64_real_eocd.append_array(_u32le(0))
-	z64_real_eocd.append_array(_u32le(0))
-	var multi_comment := PackedByteArray([0x50, 0x4B, 0x06, 0x07, 0x00, 0x00, 0x00, 0x00])
-	var eocd_sentinel := PackedByteArray()
-	eocd_sentinel.append_array(PackedByteArray([0x50, 0x4B, 0x05, 0x06]))
-	eocd_sentinel.append_array(_u16le(0))
-	eocd_sentinel.append_array(_u16le(0))
-	eocd_sentinel.append_array(_u16le(0xFFFF))
-	eocd_sentinel.append_array(_u16le(0xFFFF))
-	eocd_sentinel.append_array(_u32le(cd.size()))
-	eocd_sentinel.append_array(_u32le(0))
-	eocd_sentinel.append_array(_u16le(multi_comment.size()))
-	var multi_loc_bytes := PackedByteArray()
-	multi_loc_bytes.append_array(cd)
-	multi_loc_bytes.append_array(z64_real_eocd)
-	multi_loc_bytes.append_array(z64_loc)
-	multi_loc_bytes.append_array(eocd_sentinel)
-	multi_loc_bytes.append_array(multi_comment)
-	var multi_loc_zip := work_dir.path_join("multi_z64_loc.zip")
-	_write_bytes(multi_loc_zip, multi_loc_bytes)
-	var multi_loc_res: Dictionary = SaveTransferArchive.inspect_save_zip(multi_loc_zip, save_dir, null)
-	if bool(multi_loc_res.get("ok", true)) or not str(multi_loc_res.get("error", "")).contains("ZIP64"):
-		failures.append("inspect_save_zip must reject multiple PK\\x06\\x07 locators in tail (got %s)" % str(multi_loc_res))
+	# Valid small ZIP whose payload and comment contain PK\x06\x07 must be ACCEPTED
+	# (only an actual ZIP64 Locator at eocd_pos - 20 on a non-sentinel EOCD is rejected).
+	var thumb_with_z64_sig := PackedByteArray([0xFF, 0xD8, 0xFF, 0xFE, 0x00, 0x10])
+	thumb_with_z64_sig.append_array(PackedByteArray([0x50, 0x4B, 0x06, 0x07, 0x50, 0x4B, 0x06, 0x07, 0x00, 0x00]))
+	thumb_with_z64_sig.append_array(PackedByteArray([0xFF, 0xD9]))
+	var small_z64_payload_bytes := _build_stored_zip([
+		{"name": "save_01.json", "data": "{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"vars\":[0]}".to_utf8_buffer()},
+		{"name": "save1.jpg", "data": thumb_with_z64_sig},
+	], PackedByteArray([0x50, 0x4B, 0x06, 0x07, 0x50, 0x4B, 0x06, 0x07]))
+	var small_z64_payload_zip := work_dir.path_join("valid_payload_pk0607.zip")
+	_write_bytes(small_z64_payload_zip, small_z64_payload_bytes)
+	var small_z64_res: Dictionary = SaveTransferArchive.inspect_save_zip(small_z64_payload_zip, save_dir, null)
+	if not bool(small_z64_res.get("ok", false)):
+		failures.append("inspect_save_zip must accept valid small ZIP containing PK\\x06\\x07 in payload/comment (got %s)" % str(small_z64_res))
 
 	# 2. cd_size > 4 MiB (SAVE_ARCHIVE_MAX_CD_BYTES) and trailing CD bytes (pos != cd_buf.size()) must be rejected.
 	if SaveTransferArchive.SAVE_ARCHIVE_MAX_CD_BYTES != 4 * 1024 * 1024:
@@ -2446,6 +2500,267 @@ func _test_round4_save_archive_and_overlay_hardening(work_dir: String, failures:
 	var exp_res: Dictionary = SaveTransferArchive.export_saves_zip(save_dir, out_zip)
 	if not bool(exp_res.get("ok", false)) or not FileAccess.file_exists(out_zip):
 		failures.append("export_saves_zip must succeed on valid save_dir (got %s)" % str(exp_res))
+
+
+func _test_save_archive_precision_dedup_and_bounds(work_dir: String, failures: Array[String]) -> void:
+	DirAccess.make_dir_recursive_absolute(work_dir)
+	var save_dir := work_dir.path_join("saves")
+	DirAccess.make_dir_recursive_absolute(save_dir)
+	var valid_save_json := "{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"vars\":[0]}".to_utf8_buffer()
+
+	# 1. Valid ZIP64 using disk_entries == 0xFFFF sentinel (while cd_total != 0xFFFF) must be parsed as ZIP64.
+	var name_bytes := "save_01.json".to_utf8_buffer()
+	var body_bytes := PackedByteArray([0x50, 0x4B, 0x03, 0x04])
+	body_bytes.append_array(_u16le(20))
+	body_bytes.append_array(_u16le(0x0800))
+	body_bytes.append_array(_u16le(0))
+	body_bytes.append_array(_u16le(0))
+	body_bytes.append_array(_u16le(0))
+	body_bytes.append_array(_u32le(_crc32(valid_save_json)))
+	body_bytes.append_array(_u32le(valid_save_json.size()))
+	body_bytes.append_array(_u32le(valid_save_json.size()))
+	body_bytes.append_array(_u16le(name_bytes.size()))
+	body_bytes.append_array(_u16le(0))
+	body_bytes.append_array(name_bytes)
+	body_bytes.append_array(valid_save_json)
+
+	var cd_offset := body_bytes.size()
+	var cd := PackedByteArray([0x50, 0x4B, 0x01, 0x02])
+	cd.append_array(_u16le(45))
+	cd.append_array(_u16le(45))
+	cd.append_array(_u16le(0x0800))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u32le(_crc32(valid_save_json)))
+	cd.append_array(_u32le(valid_save_json.size()))
+	cd.append_array(_u32le(valid_save_json.size()))
+	cd.append_array(_u16le(name_bytes.size()))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u32le(0))
+	cd.append_array(_u32le(0))
+	cd.append_array(name_bytes)
+
+	var z64_off := cd_offset + cd.size()
+	var z64_eocd := PackedByteArray([0x50, 0x4B, 0x06, 0x06])
+	z64_eocd.append_array(_u32le(44))
+	z64_eocd.append_array(_u32le(0))
+	z64_eocd.append_array(_u16le(45))
+	z64_eocd.append_array(_u16le(45))
+	z64_eocd.append_array(_u32le(0))
+	z64_eocd.append_array(_u32le(0))
+	z64_eocd.append_array(_u32le(1))
+	z64_eocd.append_array(_u32le(0))
+	z64_eocd.append_array(_u32le(1))
+	z64_eocd.append_array(_u32le(0))
+	z64_eocd.append_array(_u32le(cd.size()))
+	z64_eocd.append_array(_u32le(0))
+	z64_eocd.append_array(_u32le(cd_offset))
+	z64_eocd.append_array(_u32le(0))
+
+	var z64_loc := PackedByteArray([0x50, 0x4B, 0x06, 0x07])
+	z64_loc.append_array(_u32le(0))
+	z64_loc.append_array(_u32le(z64_off))
+	z64_loc.append_array(_u32le(0))
+	z64_loc.append_array(_u32le(1))
+
+	var eocd_disk_entries_sentinel := PackedByteArray([0x50, 0x4B, 0x05, 0x06])
+	eocd_disk_entries_sentinel.append_array(_u16le(0))
+	eocd_disk_entries_sentinel.append_array(_u16le(0))
+	eocd_disk_entries_sentinel.append_array(_u16le(0xFFFF))
+	eocd_disk_entries_sentinel.append_array(_u16le(1))
+	eocd_disk_entries_sentinel.append_array(_u32le(cd.size()))
+	eocd_disk_entries_sentinel.append_array(_u32le(cd_offset))
+	eocd_disk_entries_sentinel.append_array(_u16le(0))
+
+	var z64_de_bytes := PackedByteArray()
+	z64_de_bytes.append_array(body_bytes)
+	z64_de_bytes.append_array(cd)
+	z64_de_bytes.append_array(z64_eocd)
+	z64_de_bytes.append_array(z64_loc)
+	z64_de_bytes.append_array(eocd_disk_entries_sentinel)
+	var z64_de_zip := work_dir.path_join("z64_disk_entries_sentinel.zip")
+	_write_bytes(z64_de_zip, z64_de_bytes)
+	var z64_de_res: Dictionary = SaveTransferArchive.inspect_save_zip(z64_de_zip, save_dir, null)
+	if not bool(z64_de_res.get("ok", false)):
+		failures.append("disk_entries == 0xFFFF sentinel with valid ZIP64 EOCD must be accepted (got %s)" % str(z64_de_res))
+
+	# 2. Duplicate ZIP entry names must be rejected.
+	var dup_entry_zip := work_dir.path_join("dup_entry.zip")
+	_write_bytes(dup_entry_zip, _build_stored_zip([
+		{"name": "save_01.json", "data": valid_save_json},
+		{"name": "save_01.json", "data": valid_save_json},
+	]))
+	var dup_entry_res: Dictionary = SaveTransferArchive.inspect_save_zip(dup_entry_zip, save_dir, null)
+	if bool(dup_entry_res.get("ok", true)):
+		failures.append("inspect_save_zip must reject duplicate ZIP entry names (got %s)" % str(dup_entry_res))
+
+	# 3. Target slot collisions across different archive paths/formats must be rejected.
+	var slot_coll_zip := work_dir.path_join("slot_collision.zip")
+	_write_bytes(slot_coll_zip, _build_stored_zip([
+		{"name": "a/save_02.json", "data": valid_save_json},
+		{"name": "b/save_02.json", "data": valid_save_json},
+	]))
+	var slot_coll_res: Dictionary = SaveTransferArchive.inspect_save_zip(slot_coll_zip, save_dir, null)
+	if bool(slot_coll_res.get("ok", true)):
+		failures.append("inspect_save_zip must reject target slot collision across paths (got %s)" % str(slot_coll_res))
+
+	var cross_fmt_coll_zip := work_dir.path_join("cross_fmt_collision.zip")
+	_write_bytes(cross_fmt_coll_zip, _build_stored_zip([
+		{"name": "save_03.json", "data": valid_save_json},
+		{"name": "SaveData03.sav", "data": _make_synthetic_wolf_sav(64)},
+	]))
+	var cross_fmt_res: Dictionary = SaveTransferArchive.inspect_save_zip(cross_fmt_coll_zip, save_dir, null)
+	if bool(cross_fmt_res.get("ok", true)):
+		failures.append("inspect_save_zip must reject cross-format target slot collision save_03.json vs SaveData03.sav (got %s)" % str(cross_fmt_res))
+
+	# 4. Invalid UTF-8 entry filename must be rejected.
+	var bad_utf8_name := PackedByteArray([0x73, 0x61, 0x76, 0x65, 0xFF, 0x5F, 0x30, 0x31, 0x2E, 0x6A, 0x73, 0x6F, 0x6E])
+	var bad_utf8_zip := work_dir.path_join("bad_utf8_name.zip")
+	_write_bytes(bad_utf8_zip, _build_stored_zip([
+		{"name_bytes": bad_utf8_name, "data": valid_save_json},
+	]))
+	var bad_utf8_res: Dictionary = SaveTransferArchive.inspect_save_zip(bad_utf8_zip, save_dir, null)
+	if bool(bad_utf8_res.get("ok", true)) or not str(bad_utf8_res.get("error", "")).contains("UTF-8"):
+		failures.append("inspect_save_zip must reject invalid UTF-8 entry filename (got %s)" % str(bad_utf8_res))
+
+	# 5. Unix S_IFLNK symlink entry must be rejected.
+	var symlink_zip := work_dir.path_join("unix_symlink.zip")
+	_write_bytes(symlink_zip, _build_stored_zip([
+		{"name": "save_01.json", "data": "/etc/passwd".to_utf8_buffer(), "version_made_by": 0x031E, "ext_attr": 0xA1FF0000},
+	]))
+	var symlink_res: Dictionary = SaveTransferArchive.inspect_save_zip(symlink_zip, save_dir, null)
+	if bool(symlink_res.get("ok", true)) or not str(symlink_res.get("error", "")).contains("符号链接"):
+		failures.append("inspect_save_zip must reject Unix S_IFLNK symlink entry (got %s)" % str(symlink_res))
+
+	# 6. config.rpgsave must be skipped BEFORE decompressing/reading its bytes.
+	#    Craft an entry whose compression method is unsupported (99) so any read_file() call fails/errors,
+	#    combined with valid save_01.json -> inspect & apply must both succeed and never create config.rpgsave.
+	var cfg_name := "config.rpgsave".to_utf8_buffer()
+	var s1_name := "save_04.json".to_utf8_buffer()
+	var bad_cfg_payload := "CORRUPT_NOT_DECOMPRESSED".to_utf8_buffer()
+	var cfg_body := PackedByteArray([0x50, 0x4B, 0x03, 0x04])
+	cfg_body.append_array(_u16le(20))
+	cfg_body.append_array(_u16le(0x0800))
+	cfg_body.append_array(_u16le(99))
+	cfg_body.append_array(_u16le(0))
+	cfg_body.append_array(_u16le(0))
+	cfg_body.append_array(_u32le(0))
+	cfg_body.append_array(_u32le(bad_cfg_payload.size()))
+	cfg_body.append_array(_u32le(64))
+	cfg_body.append_array(_u16le(cfg_name.size()))
+	cfg_body.append_array(_u16le(0))
+	cfg_body.append_array(cfg_name)
+	cfg_body.append_array(bad_cfg_payload)
+
+	var s1_off := cfg_body.size()
+	cfg_body.append_array(PackedByteArray([0x50, 0x4B, 0x03, 0x04]))
+	cfg_body.append_array(_u16le(20))
+	cfg_body.append_array(_u16le(0x0800))
+	cfg_body.append_array(_u16le(0))
+	cfg_body.append_array(_u16le(0))
+	cfg_body.append_array(_u16le(0))
+	cfg_body.append_array(_u32le(_crc32(valid_save_json)))
+	cfg_body.append_array(_u32le(valid_save_json.size()))
+	cfg_body.append_array(_u32le(valid_save_json.size()))
+	cfg_body.append_array(_u16le(s1_name.size()))
+	cfg_body.append_array(_u16le(0))
+	cfg_body.append_array(s1_name)
+	cfg_body.append_array(valid_save_json)
+
+	var cfg_cd_off := cfg_body.size()
+	var cfg_cd := PackedByteArray([0x50, 0x4B, 0x01, 0x02])
+	cfg_cd.append_array(_u16le(20))
+	cfg_cd.append_array(_u16le(20))
+	cfg_cd.append_array(_u16le(0x0800))
+	cfg_cd.append_array(_u16le(99))
+	cfg_cd.append_array(_u16le(0))
+	cfg_cd.append_array(_u16le(0))
+	cfg_cd.append_array(_u32le(0))
+	cfg_cd.append_array(_u32le(bad_cfg_payload.size()))
+	cfg_cd.append_array(_u32le(64))
+	cfg_cd.append_array(_u16le(cfg_name.size()))
+	cfg_cd.append_array(_u16le(0))
+	cfg_cd.append_array(_u16le(0))
+	cfg_cd.append_array(_u16le(0))
+	cfg_cd.append_array(_u16le(0))
+	cfg_cd.append_array(_u32le(0))
+	cfg_cd.append_array(_u32le(0))
+	cfg_cd.append_array(cfg_name)
+
+	cfg_cd.append_array(PackedByteArray([0x50, 0x4B, 0x01, 0x02]))
+	cfg_cd.append_array(_u16le(20))
+	cfg_cd.append_array(_u16le(20))
+	cfg_cd.append_array(_u16le(0x0800))
+	cfg_cd.append_array(_u16le(0))
+	cfg_cd.append_array(_u16le(0))
+	cfg_cd.append_array(_u16le(0))
+	cfg_cd.append_array(_u32le(_crc32(valid_save_json)))
+	cfg_cd.append_array(_u32le(valid_save_json.size()))
+	cfg_cd.append_array(_u32le(valid_save_json.size()))
+	cfg_cd.append_array(_u16le(s1_name.size()))
+	cfg_cd.append_array(_u16le(0))
+	cfg_cd.append_array(_u16le(0))
+	cfg_cd.append_array(_u16le(0))
+	cfg_cd.append_array(_u16le(0))
+	cfg_cd.append_array(_u32le(0))
+	cfg_cd.append_array(_u32le(s1_off))
+	cfg_cd.append_array(s1_name)
+
+	var cfg_eocd := PackedByteArray([0x50, 0x4B, 0x05, 0x06])
+	cfg_eocd.append_array(_u16le(0))
+	cfg_eocd.append_array(_u16le(0))
+	cfg_eocd.append_array(_u16le(2))
+	cfg_eocd.append_array(_u16le(2))
+	cfg_eocd.append_array(_u32le(cfg_cd.size()))
+	cfg_eocd.append_array(_u32le(cfg_cd_off))
+	cfg_eocd.append_array(_u16le(0))
+
+	var cfg_zip := work_dir.path_join("skip_config_rpgsave.zip")
+	var cfg_bytes := PackedByteArray()
+	cfg_bytes.append_array(cfg_body)
+	cfg_bytes.append_array(cfg_cd)
+	cfg_bytes.append_array(cfg_eocd)
+	_write_bytes(cfg_zip, cfg_bytes)
+	var cfg_insp: Dictionary = SaveTransferArchive.inspect_save_zip(cfg_zip, save_dir, null)
+	if not bool(cfg_insp.get("ok", false)):
+		failures.append("inspect_save_zip must skip config.rpgsave before decompressing (got %s)" % str(cfg_insp))
+	var cfg_apply: Dictionary = SaveTransferArchive.apply_save_zip(cfg_zip, save_dir, work_dir.path_join("bak"), null)
+	if not bool(cfg_apply.get("ok", false)) or not FileAccess.file_exists(save_dir.path_join("save_04.json")) or FileAccess.file_exists(save_dir.path_join("config.rpgsave")):
+		failures.append("apply_save_zip must skip config.rpgsave and import save_04.json (got %s)" % str(cfg_apply))
+
+	# 7. Cumulative > 256 MiB decompressed limit must be rejected, and empty/truncated errors distinguished from oversize.
+	var cum_entries: Array[Dictionary] = []
+	for idx in range(9):
+		cum_entries.append({
+			"name": "save_%02d.json" % (idx + 1),
+			"data": valid_save_json,
+			"comp_size": 32,
+			"uncomp_size": 30 * 1024 * 1024,
+		})
+	var cum_zip := work_dir.path_join("cum_over_256m.zip")
+	_write_bytes(cum_zip, _build_stored_zip(cum_entries))
+	var cum_res: Dictionary = SaveTransferArchive.inspect_save_zip(cum_zip, save_dir, null)
+	if bool(cum_res.get("ok", true)) or not str(cum_res.get("error", "")).contains("256 MiB"):
+		failures.append("inspect_save_zip must reject cumulative >256 MiB uncompressed bytes (got %s)" % str(cum_res))
+	var cum_apply: Dictionary = SaveTransferArchive.apply_save_zip(cum_zip, save_dir, work_dir.path_join("bak"), null)
+	if bool(cum_apply.get("ok", true)) or not str(cum_apply.get("error", "")).contains("256 MiB"):
+		failures.append("apply_save_zip must reject cumulative >256 MiB uncompressed bytes (got %s)" % str(cum_apply))
+
+	var empty_zip := work_dir.path_join("empty.zip")
+	_write_bytes(empty_zip, PackedByteArray())
+	var empty_res: Dictionary = SaveTransferArchive.inspect_save_zip(empty_zip, save_dir, null)
+	if bool(empty_res.get("ok", true)) or not str(empty_res.get("error", "")).contains("空"):
+		failures.append("inspect_save_zip must report empty error for 0-byte zip (got %s)" % str(empty_res))
+
+	var trunc_zip := work_dir.path_join("trunc.zip")
+	_write_bytes(trunc_zip, PackedByteArray([0x50, 0x4B, 0x03, 0x04, 0x14, 0x00]))
+	var trunc_res: Dictionary = SaveTransferArchive.inspect_save_zip(trunc_zip, save_dir, null)
+	if bool(trunc_res.get("ok", true)) or not (str(trunc_res.get("error", "")).contains("截断") or str(trunc_res.get("error", "")).contains("不完整")):
+		failures.append("inspect_save_zip must distinguish truncated zip from 256 MiB limit error (got %s)" % str(trunc_res))
 
 
 func _remove_tree(dir_path: String) -> void:
