@@ -22,6 +22,14 @@ public sealed class GameDatabase
     public const int FirstEmptyColumn = -1;
     public const int RowClearColumn = -2;
     public const int ExtensionRowBase = 100;
+    public const int MaxRowCount = 100_000;
+    public const int MaxFirstEmptySteps = 100_000;
+
+    /// <summary>
+    /// Optional hook to charge FirstEmptyRowCore scan iterations against a caller step budget.
+    /// Return false to abort scanning early when the budget is exhausted.
+    /// </summary>
+    public Func<int, bool>? StepBudgetCharge { get; set; }
 
     // crates/wolf-game/src/db.rs: the engine owns the coordinate scale and the
     // system window skin even though CDataBase type 18 rows 97/98 store 0.
@@ -421,14 +429,14 @@ public sealed class GameDatabase
         if (overlays == null) return;
         foreach (var rc in overlays.RowCounts)
         {
-            if (rc.Container is < 0 or > 2 || rc.Type < 0 || rc.Count < 0) continue;
+            if (rc.Container is < 0 or > 2 || rc.Type < 0 || rc.Count is < 0 or > MaxRowCount) continue;
             var container = (DbContainer)rc.Container;
             if (rc.Count == BaseRowCount(container, rc.Type)) continue;
             _rowCounts[(container, rc.Type)] = rc.Count;
         }
         foreach (var cell in overlays.Nums)
         {
-            if (cell.Container is < 0 or > 2 || cell.Type < 0 || cell.Row < 0 || cell.Column < 0) continue;
+            if (cell.Container is < 0 or > 2 || cell.Type < 0 || cell.Row is < 0 or > MaxRowCount || cell.Column < 0) continue;
             var container = (DbContainer)cell.Container;
             var key = (container, cell.Type, cell.Row, cell.Column);
             if (!_engineCells.ContainsKey(key) && !_engineTexts.ContainsKey(key)
@@ -441,7 +449,7 @@ public sealed class GameDatabase
         }
         foreach (var cell in overlays.Texts)
         {
-            if (cell.Container is < 0 or > 2 || cell.Type < 0 || cell.Row < 0 || cell.Column < 0) continue;
+            if (cell.Container is < 0 or > 2 || cell.Type < 0 || cell.Row is < 0 or > MaxRowCount || cell.Column < 0) continue;
             var container = (DbContainer)cell.Container;
             string textVal = cell.Value ?? "";
             var key = (container, cell.Type, cell.Row, cell.Column);
@@ -551,7 +559,7 @@ public sealed class GameDatabase
             {
                 foreach (var rc in overlays.RowCounts)
                 {
-                    if (rc.Container is < 0 or > 2 || rc.Type < 0 || rc.Count < 0) continue;
+                    if (rc.Container is < 0 or > 2 || rc.Type < 0 || rc.Count is < 0 or > MaxRowCount) continue;
                     idx.RowCounts[((DbContainer)rc.Container, rc.Type)] = rc.Count;
                 }
             }
@@ -559,7 +567,7 @@ public sealed class GameDatabase
             {
                 foreach (var c in overlays.Nums)
                 {
-                    if (c.Container is < 0 or > 2 || c.Type < 0 || c.Row < 0 || c.Column < 0) continue;
+                    if (c.Container is < 0 or > 2 || c.Type < 0 || c.Row is < 0 or > MaxRowCount || c.Column < 0) continue;
                     idx.Nums[((DbContainer)c.Container, c.Type, c.Row, c.Column)] = c.Value;
                 }
             }
@@ -567,7 +575,7 @@ public sealed class GameDatabase
             {
                 foreach (var c in overlays.Texts)
                 {
-                    if (c.Container is < 0 or > 2 || c.Type < 0 || c.Row < 0 || c.Column < 0) continue;
+                    if (c.Container is < 0 or > 2 || c.Type < 0 || c.Row is < 0 or > MaxRowCount || c.Column < 0) continue;
                     idx.Texts[((DbContainer)c.Container, c.Type, c.Row, c.Column)] = c.Value ?? "";
                 }
             }
@@ -652,10 +660,11 @@ public sealed class GameDatabase
         foreach (var pair in rowCounts)
         {
             if (pair.Key < 0 || pair.Value < 0) continue;
-            if (pair.Value == BaseRowCount(DbContainer.CData, pair.Key))
+            int clamped = Math.Min(pair.Value, MaxRowCount);
+            if (clamped == BaseRowCount(DbContainer.CData, pair.Key))
                 _rowCounts.Remove((DbContainer.CData, pair.Key));
             else
-                _rowCounts[(DbContainer.CData, pair.Key)] = pair.Value;
+                _rowCounts[(DbContainer.CData, pair.Key)] = clamped;
         }
     }
 
@@ -670,7 +679,7 @@ public sealed class GameDatabase
         int row = op.DataId;
 
         bool hasOverlayRowCount = TryFindOverlayRowCount(overlays, container, dbType, out int overlayRowCount);
-        int effectiveRowCount = hasOverlayRowCount ? overlayRowCount : BaseRowCount(container, dbType);
+        int effectiveRowCount = hasOverlayRowCount ? Math.Clamp(overlayRowCount, 0, MaxRowCount) : BaseRowCount(container, dbType);
         if (row == RowCountQuery) return NumValue(effectiveRowCount);
         if (column == FirstEmptyColumn) return NumValue(FirstEmptyRowWithOverlay(container, dbType, effectiveRowCount, overlays));
         bool wantsText = IsTextDestination(op.Destination);
@@ -965,7 +974,7 @@ public sealed class GameDatabase
 
     private void SetRowCount(DbContainer container, int dbType, int count)
     {
-        count = Math.Max(0, count);
+        count = Math.Clamp(count, 0, MaxRowCount);
         _rowCounts[(container, dbType)] = count;
         foreach (var key in new List<(DbContainer, int, int, int)>(_cells.Keys))
         {
@@ -1057,14 +1066,26 @@ public sealed class GameDatabase
         Func<int, int, int> readNum)
     {
         if (count <= 0) return 0;
+        int rowLimit = Math.Min(count, MaxRowCount);
         int fieldCount = FieldCount(container, dbType);
         if (fieldCount <= 0) return 0;
         var fields = _tables[container][dbType].Fields;
-        for (int row = 0; row < count; row++)
+        var budgetHook = StepBudgetCharge;
+        int totalSteps = 0;
+        int pendingBudgetSteps = 0;
+        for (int row = 0; row < rowLimit; row++)
         {
             bool empty = true;
             for (int column = 0; column < fieldCount; column++)
             {
+                totalSteps++;
+                pendingBudgetSteps++;
+                if (totalSteps > MaxFirstEmptySteps)
+                {
+                    if (pendingBudgetSteps > 0)
+                        budgetHook?.Invoke(pendingBudgetSteps);
+                    return rowLimit;
+                }
                 if (fields[column].IsString)
                 {
                     if (readText(row, column).Length != 0) { empty = false; break; }
@@ -1074,9 +1095,22 @@ public sealed class GameDatabase
                     if (readNum(row, column) != 0) { empty = false; break; }
                 }
             }
-            if (empty) return row;
+            if (empty)
+            {
+                if (pendingBudgetSteps > 0)
+                    budgetHook?.Invoke(pendingBudgetSteps);
+                return row;
+            }
+            if ((row & 0xFF) == 0xFF && budgetHook != null && pendingBudgetSteps > 0)
+            {
+                if (!budgetHook(pendingBudgetSteps))
+                    return rowLimit;
+                pendingBudgetSteps = 0;
+            }
         }
-        return count;
+        if (pendingBudgetSteps > 0)
+            budgetHook?.Invoke(pendingBudgetSteps);
+        return rowLimit;
     }
 
     private bool TryEngineNum(DbContainer container, int dbType, int row, int column, out int value)

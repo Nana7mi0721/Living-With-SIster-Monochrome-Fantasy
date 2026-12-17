@@ -288,19 +288,25 @@ public sealed class WolfArchiveReader : IDisposable
 
     private static ulong ReadBitsMsb(ReadOnlySpan<byte> src, ref int bitPos, int count)
     {
+        if (count < 0 || bitPos < 0 || (long)bitPos + count > (long)src.Length * 8L)
+            throw new InvalidDataException("Huffman header bitstream truncated.");
+
         ulong val = 0;
         for (int i = 0; i < count; i++)
         {
             int byteIdx = bitPos >> 3;
             int bitIdx = 7 - (bitPos & 7);
-            int bit = byteIdx < src.Length ? ((src[byteIdx] >> bitIdx) & 1) : 0;
+            int bit = (src[byteIdx] >> bitIdx) & 1;
             val = (val << 1) | (uint)bit;
             bitPos++;
         }
         return val;
     }
 
-    public static byte[] HuffmanDecode(ReadOnlySpan<byte> src)
+    public static byte[] HuffmanDecode(ReadOnlySpan<byte> src) =>
+        HuffmanDecodeCore(src, (ulong)MaxEntryBytes, long.MaxValue);
+
+    private static byte[] HuffmanDecodeCore(ReadOnlySpan<byte> src, ulong maxOutputBytes, long maxDecodeSteps)
     {
         if (src.Length < 4)
             throw new InvalidDataException("Huffman stream is too short.");
@@ -310,7 +316,7 @@ public sealed class WolfArchiveReader : IDisposable
         if (origBits > 32)
             throw new InvalidDataException($"Invalid Huffman original size bit width: {origBits}.");
         ulong origSize = ReadBitsMsb(src, ref bitPos, origBits);
-        if (origSize > (ulong)MaxEntryBytes)
+        if (origSize > maxOutputBytes || origSize > (ulong)MaxEntryBytes)
             throw new InvalidDataException($"Huffman output size exceeds limit: {origSize}.");
 
         int pressBits = (int)ReadBitsMsb(src, ref bitPos, 6) + 1;
@@ -337,8 +343,14 @@ public sealed class WolfArchiveReader : IDisposable
         }
 
         int bodyByteOffset = (bitPos + 7) >> 3;
+        if (bodyByteOffset > src.Length)
+            throw new InvalidDataException("Huffman header exceeds input length.");
         if (origSize == 0)
             return Array.Empty<byte>();
+
+        long availableBodyBits = ((long)src.Length - bodyByteOffset) * 8L;
+        if (origSize > (ulong)availableBodyBits)
+            throw new InvalidDataException("Huffman bitstream truncated before declared output size.");
 
         // Build exact DXLib 511-node Huffman tree (0..255 leaves, 256..510 internal, root = 510).
         ulong[] nodeWeight = new ulong[511];
@@ -385,15 +397,23 @@ public sealed class WolfArchiveReader : IDisposable
         int bp = bodyByteOffset;
         int bitCount = 0;
         int curByte = 0;
+        long totalBitSteps = 0;
 
         for (int o = 0; o < output.Length; o++)
         {
             int node = 510;
+            int treeDepth = 0;
             while (node > 255)
             {
+                if (++treeDepth > 256)
+                    throw new InvalidDataException("Huffman tree traversal depth exceeded.");
+                if (++totalBitSteps > maxDecodeSteps)
+                    throw new InvalidDataException("Huffman decode step budget exceeded.");
                 if (bitCount == 0)
                 {
-                    curByte = bp < src.Length ? src[bp++] : 0;
+                    if (bp >= src.Length)
+                        throw new InvalidDataException("Huffman bitstream truncated.");
+                    curByte = src[bp++];
                     bitCount = 8;
                 }
                 int bit = curByte & 1;
@@ -591,9 +611,14 @@ public sealed class WolfArchiveReader : IDisposable
 
         byte[][] keyCandidates = SelectV8KeyCandidates(CryptVersion, IsEncrypted);
         Exception? lastErr = null;
+        const int maxKeyAttempts = 8;
+        int attempt = 0;
 
         foreach (byte[] candidateKeyStr in keyCandidates)
         {
+            if (++attempt > maxKeyAttempts)
+                break;
+
             try
             {
                 byte[] candidateGlobalKey = IsEncrypted ? KeyCreateV8(candidateKeyStr) : Array.Empty<byte>();
@@ -606,7 +631,14 @@ public sealed class WolfArchiveReader : IDisposable
                 byte[] headBytes;
                 if (headCompressed)
                 {
-                    byte[] huffDecoded = HuffmanDecode(working);
+                    ulong maxHuffOut = Math.Min((ulong)MaxEntryBytes, (ulong)headSize * 2UL + 65536UL);
+                    long maxHuffSteps = Math.Min((long)working.Length * 8L, Math.Max(4096L, (long)maxHuffOut * 16L));
+                    byte[] huffDecoded = HuffmanDecodeCore(working, maxHuffOut, maxHuffSteps);
+                    if (huffDecoded.Length < 9)
+                        throw new InvalidDataException("DXArchive v8 compressed header is too short.");
+                    uint lzDestSize = BinaryPrimitives.ReadUInt32LittleEndian(huffDecoded.AsSpan(0, 4));
+                    if (lzDestSize != headSize)
+                        throw new InvalidDataException($"DXArchive v8 LZ header size mismatch: got {lzDestSize}, expected {headSize}.");
                     headBytes = LzDecode(huffDecoded);
                 }
                 else
@@ -619,6 +651,7 @@ public sealed class WolfArchiveReader : IDisposable
 
                 var entries = new List<WolfArchiveEntry>();
                 long totalNameBytes = 0;
+                int dirStepBudget = MaxEntries * 2;
                 WalkDirectoryV8(
                     headBytes,
                     fileTabOffset: checked((int)fileTabRel),
@@ -629,7 +662,8 @@ public sealed class WolfArchiveReader : IDisposable
                     visitedDirs: new HashSet<ulong>(),
                     depth: 0,
                     entries: entries,
-                    totalNameBytes: ref totalNameBytes);
+                    totalNameBytes: ref totalNameBytes,
+                    stepBudget: ref dirStepBudget);
 
                 _keyString = candidateKeyStr;
                 _globalKey = candidateGlobalKey;
@@ -742,10 +776,13 @@ public sealed class WolfArchiveReader : IDisposable
         HashSet<ulong> visitedDirs,
         int depth,
         List<WolfArchiveEntry> entries,
-        ref long totalNameBytes)
+        ref long totalNameBytes,
+        ref int stepBudget)
     {
         if (depth > 64)
             throw new InvalidDataException("DXArchive directory nesting exceeds 64 levels.");
+        if (--stepBudget < 0)
+            throw new InvalidDataException("DXArchive directory traversal step budget exceeded.");
         if (!visitedDirs.Add(dirRelOffset))
             throw new InvalidDataException("DXArchive cyclic directory detected.");
 
@@ -757,9 +794,13 @@ public sealed class WolfArchiveReader : IDisposable
         ulong fileHeadAddr = BinaryPrimitives.ReadUInt64LittleEndian(head.AsSpan(dirPos + 24, 8));
         if (fileHeadNum > (ulong)MaxEntries)
             throw new InvalidDataException($"DXArchive v8 directory entry count exceeds limit: {fileHeadNum}.");
+        if (dirTabOffset >= fileTabOffset && fileHeadNum > (ulong)((dirTabOffset - fileTabOffset) / 72))
+            throw new InvalidDataException($"DXArchive v8 directory entry count exceeds file table capacity: {fileHeadNum}.");
 
         for (ulong i = 0; i < fileHeadNum; i++)
         {
+            if (--stepBudget < 0)
+                throw new InvalidDataException("DXArchive directory traversal step budget exceeded.");
             if (entries.Count >= MaxEntries)
                 throw new InvalidDataException($"DXArchive total entries exceed limit ({MaxEntries}).");
 
@@ -787,7 +828,7 @@ public sealed class WolfArchiveReader : IDisposable
                 byte[][] childAncestors = new byte[ancestorsBottomUp.Length + 1][];
                 childAncestors[0] = upperBytes;
                 Array.Copy(ancestorsBottomUp, 0, childAncestors, 1, ancestorsBottomUp.Length);
-                WalkDirectoryV8(head, fileTabOffset, dirTabOffset, dataAddr, fullRel, childAncestors, visitedDirs, depth + 1, entries, ref totalNameBytes);
+                WalkDirectoryV8(head, fileTabOffset, dirTabOffset, dataAddr, fullRel, childAncestors, visitedDirs, depth + 1, entries, ref totalNameBytes, ref stepBudget);
             }
             else
             {

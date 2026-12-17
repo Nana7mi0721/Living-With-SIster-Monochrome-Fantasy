@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Text;
 using Lwsmf.Core;
 using Xunit;
@@ -502,5 +503,375 @@ public sealed class Round5CoreAuditTests
         Assert.Equal(99, result.Recovered.Variables["2"]);
         Assert.Equal(Variables.MaxSlots - 1, result.Recovered.Variables[(Variables.MaxSlots - 1).ToString()]);
         Assert.False(result.Recovered.Variables.ContainsKey(Variables.MaxSlots.ToString()));
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. WolfArchiveReader Huffman/ParseV8 truncation & key-fallback bounds
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void WolfArchiveReader_HuffmanDecodeAndParseV8_RejectTruncatedStreamsWithoutZeroPadding()
+    {
+        // Truncated header (only 16 bytes) must fail immediately rather than zero-padding.
+        Assert.Throws<InvalidDataException>(() => WolfArchiveReader.HuffmanDecode(new byte[16]));
+
+        // Full 256-weight header declaring 64 MiB output but zero body bytes must fail before LOH allocation.
+        byte[] truncatedBody = BuildHuffmanHeaderOnly(64u * 1024u * 1024u);
+        Assert.Throws<InvalidDataException>(() => WolfArchiveReader.HuffmanDecode(truncatedBody));
+
+        // Unknown CryptVersion triggers multi-key fallback in ParseV8; truncated compressed head must fail fast.
+        byte[] v8Header = new byte[64 + 32];
+        BinaryPrimitives.WriteUInt16LittleEndian(v8Header.AsSpan(0, 2), WolfArchiveReader.MagicDx);
+        BinaryPrimitives.WriteUInt16LittleEndian(v8Header.AsSpan(2, 2), 8);
+        BinaryPrimitives.WriteUInt32LittleEndian(v8Header.AsSpan(4, 4), 1024); // headSize
+        BinaryPrimitives.WriteUInt64LittleEndian(v8Header.AsSpan(8, 8), 64);   // dataStart
+        BinaryPrimitives.WriteUInt64LittleEndian(v8Header.AsSpan(16, 8), 64);  // nameTabStart
+        BinaryPrimitives.WriteUInt32LittleEndian(v8Header.AsSpan(44, 4), 0x9999u << 16); // encrypted + compressed head, unknown cryptVersion
+        Array.Fill(v8Header, (byte)0xA5, 64, 32);
+
+        Assert.Throws<InvalidDataException>(() => WolfArchiveReader.OpenBytes(v8Header));
+    }
+
+    private static byte[] BuildHuffmanHeaderOnly(uint origSize)
+    {
+        var bits = new List<int>(64 + 256 * 6);
+        void WriteBitsMsb(uint value, int count)
+        {
+            for (int i = count - 1; i >= 0; i--)
+                bits.Add((int)((value >> i) & 1));
+        }
+
+        WriteBitsMsb(31u, 6); // origBits = 32
+        WriteBitsMsb(origSize, 32);
+        WriteBitsMsb(15u, 6); // pressBits = 16
+        WriteBitsMsb(0u, 16);
+        for (int i = 0; i < 256; i++)
+        {
+            WriteBitsMsb(0u, 3);
+            WriteBitsMsb(0u, 1);
+            WriteBitsMsb(i == 0 ? 1u : 0u, 2);
+        }
+        while ((bits.Count & 7) != 0)
+            bits.Add(0);
+
+        byte[] bytes = new byte[bits.Count / 8];
+        for (int i = 0; i < bits.Count; i++)
+        {
+            if (bits[i] != 0)
+                bytes[i >> 3] |= (byte)(1 << (7 - (i & 7)));
+        }
+        return bytes;
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. WolfDataLoader CommonEvent bounds & checked u32 overflow conversion
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void WolfDataLoader_ParseCommonEvents_ValidatesRecordCountAndOverflows()
+    {
+        // Forged huge count in tiny buffer must throw InvalidDataException without huge dictionary allocation.
+        byte[] badCount = BuildCommonEventHeader(count: 1000, bodyBytes: 32);
+        Assert.Throws<InvalidDataException>(() => WolfDataLoader.ParseCommonEvents(badCount));
+
+        byte[] overCap = BuildCommonEventHeader(count: (uint)WolfDataLoader.MaxCommonEvents + 1u, bodyBytes: 32);
+        Assert.Throws<InvalidDataException>(() => WolfDataLoader.ParseCommonEvents(overCap));
+
+        // CommonEvent id > int.MaxValue must throw InvalidDataException (not OverflowException).
+        byte[] overflowId = BuildSingleCommonEventStream(eid: 0x8000_0001u, argPageCount: 0);
+        Assert.Throws<InvalidDataException>(() => WolfDataLoader.ParseCommonEvents(overflowId));
+
+        // argPageCount > Remaining must throw InvalidDataException (not OverflowException).
+        byte[] badArgPage = BuildSingleCommonEventStream(eid: 1u, argPageCount: 0x8000_0050u);
+        Assert.Throws<InvalidDataException>(() => WolfDataLoader.ParseCommonEvents(badArgPage));
+    }
+
+    private static byte[] BuildCommonEventHeader(uint count, int bodyBytes)
+    {
+        using var ms = new MemoryStream();
+        ms.Write([0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C]);
+        ms.WriteByte(0x55);
+        ms.Write([(byte)'F', (byte)'C', 0x00]);
+        ms.WriteByte(0xC9);
+        Span<byte> u32 = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32LittleEndian(u32, count);
+        ms.Write(u32);
+        ms.Write(new byte[bodyBytes]);
+        return ms.ToArray();
+    }
+
+    private static byte[] BuildSingleCommonEventStream(uint eid, uint argPageCount)
+    {
+        using var ms = new MemoryStream();
+        void WriteU32(uint v)
+        {
+            Span<byte> b = stackalloc byte[4];
+            BinaryPrimitives.WriteUInt32LittleEndian(b, v);
+            ms.Write(b);
+        }
+
+        ms.Write([0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C]);
+        ms.WriteByte(0x55);
+        ms.Write([(byte)'F', (byte)'C', 0x00]);
+        ms.WriteByte(0xC9);
+        WriteU32(1); // count = 1
+        ms.WriteByte(0x8E);
+        WriteU32(eid);
+        ms.WriteByte(0); // rawCondition
+        WriteU32(0); // condVar
+        WriteU32(0); // condVal
+        ms.WriteByte(0); // arg_num_count
+        ms.WriteByte(0); // arg_str_count
+        WriteU32(0); // title empty
+        WriteU32(0); // lineCount = 0
+        ms.Write([0x01, 0x00, 0x00, 0x00, 0x00]); // CommonUnknown4
+        WriteU32(0); // memo empty
+        ms.WriteByte(0x8F);
+        WriteU32(0); // arg_names count = 0
+        WriteU32(argPageCount);
+        ms.Write(new byte[512]);
+        return ms.ToArray();
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. ModVfs ZIP streaming bounds, nested patch flush, & script ownership
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void ModVfs_StreamingZipBounds_NestedPatchFlush_AndConsolidatedScriptRules()
+    {
+        string tmp = CreateTempDir("modvfs_b2");
+        try
+        {
+            // Craft a ZIP whose Central Directory & Local Header claim 64_000_000 bytes for a 4-byte stored entry.
+            string forgedZip = Path.Combine(tmp, "forged_len.zip");
+            byte[] smallPayload = [0x89, 0x50, 0x4E, 0x47];
+            using (var fs = new FileStream(forgedZip, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var archive = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: false))
+            {
+                ZipArchiveEntry e = archive.CreateEntry("Data/Picture/forged.png", CompressionLevel.NoCompression);
+                using Stream es = e.Open();
+                es.Write(smallPayload);
+            }
+            byte[] zipBytes = File.ReadAllBytes(forgedZip);
+            // Patch the declared uncompressed size (from 4 to 60_000_000) in both Local File Header and Central Directory.
+            PatchZipUncompressedSize(zipBytes, expectedOrigSize: (uint)smallPayload.Length, forgedSize: 60_000_000u);
+            File.WriteAllBytes(forgedZip, zipBytes);
+
+            var cfg = new ModConfigFileDto
+            {
+                Mods = new List<ModEntryDto>
+                {
+                    new() { Id = "forged", Name = "Forged", SourcePath = "forged_len.zip", Enabled = true, Order = 1 },
+                },
+            };
+            using (var vfs = new ModVfs())
+            {
+                vfs.Mount(tmp, cfg);
+                int maxRented = 0;
+                bool readOk = vfs.TryReadTextureBytes(
+                    "Picture/forged.png",
+                    size =>
+                    {
+                        if (size > maxRented) maxRented = size;
+                        return new byte[size];
+                    },
+                    _ => { },
+                    out byte[]? buf,
+                    out int len,
+                    out _,
+                    out _);
+                Assert.True(readOk);
+                Assert.NotNull(buf);
+                Assert.Equal(smallPayload.Length, len);
+                Assert.True(maxRented <= smallPayload.Length, $"rentBuffer was called with {maxRented} instead of streaming.");
+            }
+
+            // Consolidated script override directory ownership checks.
+            Assert.True(ModVfs.IsScriptOverridePath("BasicData/CommonEvent.dat"));
+            Assert.True(ModVfs.IsScriptOverridePath("CommonEvent.dat"));
+            Assert.True(ModVfs.IsScriptOverridePath("MapData/Map001.mps"));
+            Assert.False(ModVfs.IsScriptOverridePath("Picture/CommonEvent.dat"));
+            Assert.False(ModVfs.IsScriptOverridePath("Picture/fake.mps"));
+            Assert.False(ModVfs.IsScriptOverridePath("BasicData/Game.dat"));
+
+            string nonScriptZip = Path.Combine(tmp, "non_script_misplaced.zip");
+            using (var fs = new FileStream(nonScriptZip, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var archive = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: false))
+            {
+                using (var s1 = archive.CreateEntry("Data/Picture/CommonEvent.dat").Open())
+                    s1.Write([1, 2, 3]);
+                using (var s2 = archive.CreateEntry("Data/Picture/fake.mps").Open())
+                    s2.Write([1, 2, 3]);
+            }
+            ModZipInspectionResult misplacedInspect = ModVfs.InspectZipArchive(nonScriptZip);
+            Assert.True(misplacedInspect.Ok);
+            Assert.False(misplacedInspect.HasScriptChanges);
+
+            using (var vfs2 = new ModVfs())
+            {
+                vfs2.Mount(tmp, new ModConfigFileDto
+                {
+                    Mods = new List<ModEntryDto>
+                    {
+                        new() { Id = "misplaced", Name = "Misplaced", SourcePath = "non_script_misplaced.zip", Enabled = true, Order = 1 },
+                    },
+                });
+                Assert.False(vfs2.HasActiveScriptOverrides);
+                Assert.Equal("", vfs2.ScriptProfileHash);
+            }
+
+            // Nested patch extraction from directory flushes cleanly to disk and yields a valid archive.
+            string srcDir = Path.Combine(tmp, "bundle_dir");
+            Directory.CreateDirectory(Path.Combine(srcDir, "Data", "Picture"));
+            Directory.CreateDirectory(Path.Combine(srcDir, "Hotfix", "Data", "Picture"));
+            File.WriteAllBytes(Path.Combine(srcDir, "Data", "Picture", "a.png"), [0x89, 0x50]);
+            File.WriteAllBytes(Path.Combine(srcDir, "Hotfix", "Data", "Picture", "b.png"), [0x89, 0x50, 0x4E, 0x47]);
+
+            string extractedPatch = Path.Combine(tmp, "extracted_hotfix.zip");
+            Assert.True(ModVfs.TryExtractNestedPatchZip(srcDir, isZip: false, "Hotfix", extractedPatch, out int count, out string err), err);
+            Assert.Equal(1, count);
+            using var checkZip = ZipFile.OpenRead(extractedPatch);
+            Assert.NotNull(checkZip.GetEntry("Data/Picture/b.png"));
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    private static void PatchZipUncompressedSize(byte[] zipBytes, uint expectedOrigSize, uint forgedSize)
+    {
+        int patched = 0;
+        for (int i = 0; i <= zipBytes.Length - 30; i++)
+        {
+            if (zipBytes[i] == 0x50 && zipBytes[i + 1] == 0x4B && zipBytes[i + 2] == 0x03 && zipBytes[i + 3] == 0x04)
+            {
+                if (BinaryPrimitives.ReadUInt32LittleEndian(zipBytes.AsSpan(i + 22, 4)) == expectedOrigSize)
+                {
+                    BinaryPrimitives.WriteUInt32LittleEndian(zipBytes.AsSpan(i + 22, 4), forgedSize);
+                    patched++;
+                }
+            }
+            else if (i <= zipBytes.Length - 46 && zipBytes[i] == 0x50 && zipBytes[i + 1] == 0x4B && zipBytes[i + 2] == 0x01 && zipBytes[i + 3] == 0x02)
+            {
+                if (BinaryPrimitives.ReadUInt32LittleEndian(zipBytes.AsSpan(i + 24, 4)) == expectedOrigSize)
+                {
+                    BinaryPrimitives.WriteUInt32LittleEndian(zipBytes.AsSpan(i + 24, 4), forgedSize);
+                    patched++;
+                }
+            }
+        }
+        Assert.Equal(2, patched);
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. GameDatabase row cap & FirstEmptyRowCore step budget
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void GameDatabase_EnforcesRowCountCap_AndFirstEmptyRowStepBudget()
+    {
+        var cdata = new GameDatabase.ContainerDto
+        {
+            Types =
+            {
+                new GameDatabase.TypeDto
+                {
+                    Fields =
+                    {
+                        new GameDatabase.FieldDto { Kind = "num", Index = 0 },
+                        new GameDatabase.FieldDto { Kind = "str", Index = 0 },
+                    },
+                    Rows =
+                    {
+                        new GameDatabase.RowDto { Numbers = { 1 }, Strings = { "x" } },
+                        new GameDatabase.RowDto { Numbers = { 2 }, Strings = { "y" } },
+                    },
+                },
+            },
+        };
+        GameDatabase db = GameDatabase.CreateFromContainers(cdata, null, null);
+
+        // Op 250 SetRowCount clamps to GameDatabase.MaxRowCount (100_000) and 0.
+        db.Execute(new DbOp
+        {
+            Container = DbContainer.CData,
+            Direction = DbDirection.Write,
+            DbType = 0,
+            DataId = GameDatabase.RowCountSet,
+            Source = new DbValue(int.MaxValue),
+        });
+        Assert.Equal(GameDatabase.MaxRowCount, db.RowCount(DbContainer.CData, 0));
+
+        db.Execute(new DbOp
+        {
+            Container = DbContainer.CData,
+            Direction = DbDirection.Write,
+            DbType = 0,
+            DataId = GameDatabase.RowCountSet,
+            Source = new DbValue(-50),
+        });
+        Assert.Equal(0, db.RowCount(DbContainer.CData, 0));
+
+        // RestoreOverlays rejects row counts > MaxRowCount.
+        var badOverlays = new SavedDbOverlays
+        {
+            RowCounts = { new SavedDbRowCount { Container = (int)DbContainer.CData, Type = 0, Count = 500_000 } },
+        };
+        db.RestoreOverlays(badOverlays);
+        Assert.Equal(2, db.RowCount(DbContainer.CData, 0));
+        Assert.Null(GameDatabase.OverlayIndex.Build(badOverlays) is { } idx && idx.RowCounts.ContainsKey((DbContainer.CData, 0)) ? idx : null);
+
+        // FirstEmptyRowCore charges StepBudgetCharge and stops early when budget returns false.
+        int chargedSteps = 0;
+        db.StepBudgetCharge = steps =>
+        {
+            chargedSteps += steps;
+            return false;
+        };
+        DbValue? firstEmpty = db.Read(new DbOp
+        {
+            Container = DbContainer.CData,
+            Direction = DbDirection.Read,
+            DbType = 0,
+            ItemId = GameDatabase.FirstEmptyColumn,
+        });
+        Assert.NotNull(firstEmpty);
+        Assert.Equal(2, firstEmpty!.Num);
+        Assert.True(chargedSteps > 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. ProgramLoader.LoadArtifact controlled failure on I/O & parse errors
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void ProgramLoader_LoadArtifact_ReturnsControlledFailureOnCorruptOrMissingSchema()
+    {
+        string tmp = CreateTempDir("prog_load_fail");
+        try
+        {
+            ProgramLoader.ClearCache();
+
+            string corruptJson = Path.Combine(tmp, "corrupt_programs.json");
+            File.WriteAllText(corruptJson, "{ \"common_events\": [ { \"id\": ");
+            Assert.Empty(ProgramLoader.LoadCommonEvents(corruptJson));
+            Assert.Null(ProgramLoader.LoadMap(corruptJson, "M1.mps", 1));
+            Assert.Empty(ProgramLoader.GetBaseMapIdsByFileName(corruptJson));
+
+            string missingFieldJson = Path.Combine(tmp, "missing_id.json");
+            File.WriteAllText(missingFieldJson, "{ \"common_events\": [ { \"title\": \"no_id\" } ] }");
+            Assert.Empty(ProgramLoader.LoadCommonEvents(missingFieldJson));
+
+            string corruptBr = Path.Combine(tmp, "corrupt_br.json.br");
+            File.WriteAllBytes(corruptBr, [0xFF, 0x00, 0xAA, 0x55, 0x12]);
+            Assert.Empty(ProgramLoader.LoadCommonEvents(Path.Combine(tmp, "corrupt_br.json")));
+        }
+        finally
+        {
+            ProgramLoader.ClearCache();
+            Directory.Delete(tmp, recursive: true);
+        }
     }
 }

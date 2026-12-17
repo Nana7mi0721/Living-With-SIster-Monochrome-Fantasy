@@ -71,11 +71,16 @@ public sealed class ModZipInspectionResult
 public sealed class ModVfs : IDisposable
 {
     public const long MaxEntryReadBytes = 64L * 1024L * 1024L;
+    public const int MaxInitialStreamBufferBytes = 64 * 1024;
     public const long MaxEmbeddedWolfBytes = 128L * 1024L * 1024L;
     public const long MaxTotalEmbeddedWolfBytes = 256L * 1024L * 1024L;
     public const long MaxNestedPatchTotalBytes = 256L * 1024L * 1024L;
     public const int MaxZipEntriesPerArchive = 100_000;
     public const int MaxDiagnosticSampleConflicts = 10;
+    public const string BasicDataDirName = "basicdata";
+    public const string MapDataDirName = "mapdata";
+    private const string BasicDataDirPrefix = BasicDataDirName + "/";
+    private const string MapDataDirPrefix = MapDataDirName + "/";
 
     public static readonly string[] TextureExtensions = { ".png", ".jpg", ".jpeg", ".bmp", ".webp" };
     public static readonly string[] AudioExtensions = { ".ogg", ".mp3", ".wav" };
@@ -423,14 +428,47 @@ public sealed class ModVfs : IDisposable
     {
         if (string.IsNullOrEmpty(logicalPath))
             return false;
-        string lower = logicalPath.ToLowerInvariant();
-        if (lower.EndsWith(".mps", StringComparison.Ordinal))
+        string lower = StripLeadingDataPrefix(logicalPath.Replace('\\', '/').TrimStart('/').ToLowerInvariant());
+        if (lower.Length == 0)
+            return false;
+        return IsMapScriptPath(lower) || IsBasicDataScriptFile(lower);
+    }
+
+    internal static (string Primary, string Fallback) GetBasicDataPathPair(string fileName)
+    {
+        string lower = fileName.Trim().ToLowerInvariant();
+        return (BasicDataDirPrefix + lower, lower);
+    }
+
+    private static bool IsMapScriptPath(string normalizedLowerPath) =>
+        normalizedLowerPath.StartsWith(MapDataDirPrefix, StringComparison.Ordinal)
+        && normalizedLowerPath.EndsWith(".mps", StringComparison.Ordinal);
+
+    private static bool IsBasicDataScriptFile(string normalizedLowerPath)
+    {
+        string rel = normalizedLowerPath.StartsWith(BasicDataDirPrefix, StringComparison.Ordinal)
+            ? normalizedLowerPath[BasicDataDirPrefix.Length..]
+            : normalizedLowerPath;
+        if (rel.IndexOf('/') >= 0)
+            return false;
+        return ScriptDatFileNames.Contains(rel);
+    }
+
+    internal static bool IsScriptHeuristicPath(string normalizedLowerPath)
+    {
+        if (string.IsNullOrEmpty(normalizedLowerPath))
+            return false;
+        if (IsScriptOverridePath(normalizedLowerPath))
             return true;
-        int slash = lower.LastIndexOf('/');
-        string fileName = slash >= 0 ? lower[(slash + 1)..] : lower;
-        if (ScriptDatFileNames.Contains(fileName))
+        string ext = GetLowerExtension(normalizedLowerPath);
+        if (!ScriptExtSet.Contains(ext))
+            return false;
+        if (ext == ".wolf")
             return true;
-        return false;
+        if (ext == ".mps")
+            return normalizedLowerPath.StartsWith(MapDataDirPrefix, StringComparison.Ordinal);
+        return normalizedLowerPath.StartsWith(BasicDataDirPrefix, StringComparison.Ordinal)
+            || normalizedLowerPath.IndexOf('/') < 0;
     }
 
     public static string NormalizeLogicalPath(string? rawPath, bool isDirectory = false)
@@ -852,7 +890,7 @@ public sealed class ModVfs : IDisposable
                 if (IsSaveFileName(fileName, ext))
                     hasSave = true;
 
-                if (ScriptExtSet.Contains(ext))
+                if (IsScriptHeuristicPath(logical))
                 {
                     hasScripts = true;
                     hasMod = true;
@@ -1152,7 +1190,7 @@ public sealed class ModVfs : IDisposable
                     if (ze == null || ze.Length <= 0 || ze.Length > MaxEmbeddedWolfBytes || ze.Length > remainingBudget)
                         return;
                     using Stream zs = ze.Open();
-                    wolfBytes = ReadBoundedBytes(zs, (int)ze.Length, Math.Min(MaxEmbeddedWolfBytes, remainingBudget));
+                    wolfBytes = ReadBoundedBytes(zs, (int)Math.Min(ze.Length, MaxInitialStreamBufferBytes), Math.Min(MaxEmbeddedWolfBytes, remainingBudget));
                 }
                 if (wolfBytes == null || wolfBytes.Length == 0)
                     return;
@@ -1460,7 +1498,7 @@ public sealed class ModVfs : IDisposable
                     return null;
 
                 using Stream stream = entry.Open();
-                return ReadBoundedBytes(stream, (int)Math.Min(entry.Length, MaxEntryReadBytes), MaxEntryReadBytes);
+                return ReadBoundedBytes(stream, (int)Math.Min(entry.Length, MaxInitialStreamBufferBytes), MaxEntryReadBytes);
             }
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ObjectDisposedException or OverflowException)
@@ -1520,50 +1558,27 @@ public sealed class ModVfs : IDisposable
                 if (entry == null || entry.Length <= 0 || entry.Length > MaxEntryReadBytes)
                     return false;
 
-                int declared = (int)entry.Length;
-                rented = rentBuffer(declared);
+                int initialCap = (int)Math.Min(entry.Length, MaxInitialStreamBufferBytes);
                 using Stream stream = entry.Open();
-                int total = 0;
-                while (total < declared)
+                using var ms = new MemoryStream(initialCap);
+                byte[] chunk = new byte[16384];
+                long total = 0;
+                int n;
+                while ((n = stream.Read(chunk, 0, chunk.Length)) > 0)
                 {
-                    int n = stream.Read(rented, total, declared - total);
-                    if (n <= 0)
-                        break;
                     total += n;
-                }
-                // Guard against entries whose decompressed stream exceeds the declared Central Directory size.
-                Span<byte> probe = stackalloc byte[1];
-                int extra = stream.Read(probe);
-                if (extra > 0)
-                {
-                    if (total + 1 > MaxEntryReadBytes)
+                    if (total > MaxEntryReadBytes)
                         return false;
-                    using var ms = new MemoryStream(total + 4096);
-                    ms.Write(rented, 0, total);
-                    ms.WriteByte(probe[0]);
-                    byte[] chunk = new byte[8192];
-                    int n;
-                    while ((n = stream.Read(chunk, 0, chunk.Length)) > 0)
-                    {
-                        if (ms.Length + n > MaxEntryReadBytes)
-                            return false;
-                        ms.Write(chunk, 0, n);
-                    }
-                    returnBuffer(rented);
-                    rented = null;
-                    int finalLen = (int)ms.Length;
-                    rented = rentBuffer(finalLen);
-                    ms.GetBuffer().AsSpan(0, finalLen).CopyTo(rented);
-                    buffer = rented;
-                    length = finalLen;
-                    rented = null;
-                    return true;
+                    ms.Write(chunk, 0, n);
                 }
-
                 if (total <= 0)
                     return false;
+
+                int finalLen = (int)total;
+                rented = rentBuffer(finalLen);
+                ms.GetBuffer().AsSpan(0, finalLen).CopyTo(rented);
                 buffer = rented;
-                length = total;
+                length = finalLen;
                 rented = null;
                 return true;
             }
@@ -1581,7 +1596,8 @@ public sealed class ModVfs : IDisposable
 
     private static byte[]? ReadBoundedBytes(Stream stream, int initialCapacity, long maxBytes)
     {
-        using var ms = new MemoryStream(Math.Max(0, initialCapacity));
+        int cappedInitial = Math.Clamp(initialCapacity, 0, MaxInitialStreamBufferBytes);
+        using var ms = new MemoryStream(cappedInitial);
         byte[] chunk = new byte[16384];
         long total = 0;
         int n;
@@ -1837,45 +1853,48 @@ public sealed class ModVfs : IDisposable
                     Directory.CreateDirectory(destDir);
 
                 using (var outFs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
-                using (var outArchive = new ZipArchive(outFs, ZipArchiveMode.Create, leaveOpen: false))
                 {
-                    var written = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    long totalExtractedBytes = 0;
-                    for (int i = 0; i < rawItems.Count; i++)
+                    using (var outArchive = new ZipArchive(outFs, ZipArchiveMode.Create, leaveOpen: true))
                     {
-                        string rel = stripped[i];
-                        if (!rel.StartsWith(targetPrefix, StringComparison.OrdinalIgnoreCase))
-                            continue;
-                        string inner = rel[targetPrefix.Length..];
-                        if (inner.Length == 0 || !IsSafeArchiveEntryPath(inner, out string safeInner))
-                            continue;
-                        if (rawItems[i].SizeBytes < 0 || rawItems[i].SizeBytes > MaxEmbeddedWolfBytes)
+                        var written = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        long totalExtractedBytes = 0;
+                        for (int i = 0; i < rawItems.Count; i++)
                         {
-                            error = $"补丁条目大小超出限制: {safeInner}";
-                            return false;
+                            string rel = stripped[i];
+                            if (!rel.StartsWith(targetPrefix, StringComparison.OrdinalIgnoreCase))
+                                continue;
+                            string inner = rel[targetPrefix.Length..];
+                            if (inner.Length == 0 || !IsSafeArchiveEntryPath(inner, out string safeInner))
+                                continue;
+                            if (rawItems[i].SizeBytes < 0 || rawItems[i].SizeBytes > MaxEmbeddedWolfBytes)
+                            {
+                                error = $"补丁条目大小超出限制: {safeInner}";
+                                return false;
+                            }
+                            long remainingBudget = MaxNestedPatchTotalBytes - totalExtractedBytes;
+                            if (remainingBudget <= 0 || rawItems[i].SizeBytes > remainingBudget)
+                            {
+                                error = $"补丁累计解压大小超出上限 ({MaxNestedPatchTotalBytes} bytes)";
+                                return false;
+                            }
+                            string outEntryName = "Data/" + safeInner;
+                            if (!written.Add(outEntryName))
+                                continue;
+                            ZipArchiveEntry? srcEntry = srcArchive.GetEntry(rawItems[i].RawLocator);
+                            if (srcEntry == null)
+                                continue;
+                            CompressionLevel level = IsPrecompressedExtension(GetLowerExtension(safeInner))
+                                ? CompressionLevel.NoCompression
+                                : CompressionLevel.Fastest;
+                            ZipArchiveEntry dstEntry = outArchive.CreateEntry(outEntryName, level);
+                            using Stream inStream = srcEntry.Open();
+                            using Stream outStream = dstEntry.Open();
+                            long copied = CopyBounded(inStream, outStream, Math.Min(MaxEmbeddedWolfBytes, remainingBudget));
+                            totalExtractedBytes += copied;
+                            entryCount++;
                         }
-                        long remainingBudget = MaxNestedPatchTotalBytes - totalExtractedBytes;
-                        if (remainingBudget <= 0 || rawItems[i].SizeBytes > remainingBudget)
-                        {
-                            error = $"补丁累计解压大小超出上限 ({MaxNestedPatchTotalBytes} bytes)";
-                            return false;
-                        }
-                        string outEntryName = "Data/" + safeInner;
-                        if (!written.Add(outEntryName))
-                            continue;
-                        ZipArchiveEntry? srcEntry = srcArchive.GetEntry(rawItems[i].RawLocator);
-                        if (srcEntry == null)
-                            continue;
-                        CompressionLevel level = IsPrecompressedExtension(GetLowerExtension(safeInner))
-                            ? CompressionLevel.NoCompression
-                            : CompressionLevel.Fastest;
-                        ZipArchiveEntry dstEntry = outArchive.CreateEntry(outEntryName, level);
-                        using Stream inStream = srcEntry.Open();
-                        using Stream outStream = dstEntry.Open();
-                        long copied = CopyBounded(inStream, outStream, Math.Min(MaxEmbeddedWolfBytes, remainingBudget));
-                        totalExtractedBytes += copied;
-                        entryCount++;
                     }
+                    outFs.Flush(flushToDisk: true);
                 }
             }
             else
@@ -1913,42 +1932,45 @@ public sealed class ModVfs : IDisposable
                     Directory.CreateDirectory(destDir);
 
                 using (var outFs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
-                using (var outArchive = new ZipArchive(outFs, ZipArchiveMode.Create, leaveOpen: false))
                 {
-                    var written = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    long totalExtractedBytes = 0;
-                    for (int i = 0; i < rawItems.Count; i++)
+                    using (var outArchive = new ZipArchive(outFs, ZipArchiveMode.Create, leaveOpen: true))
                     {
-                        string rel = stripped[i];
-                        if (!rel.StartsWith(targetPrefix, StringComparison.OrdinalIgnoreCase))
-                            continue;
-                        string inner = rel[targetPrefix.Length..];
-                        if (inner.Length == 0 || !IsSafeArchiveEntryPath(inner, out string safeInner))
-                            continue;
-                        if (rawItems[i].SizeBytes < 0 || rawItems[i].SizeBytes > MaxEmbeddedWolfBytes)
+                        var written = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        long totalExtractedBytes = 0;
+                        for (int i = 0; i < rawItems.Count; i++)
                         {
-                            error = $"补丁条目大小超出限制: {safeInner}";
-                            return false;
+                            string rel = stripped[i];
+                            if (!rel.StartsWith(targetPrefix, StringComparison.OrdinalIgnoreCase))
+                                continue;
+                            string inner = rel[targetPrefix.Length..];
+                            if (inner.Length == 0 || !IsSafeArchiveEntryPath(inner, out string safeInner))
+                                continue;
+                            if (rawItems[i].SizeBytes < 0 || rawItems[i].SizeBytes > MaxEmbeddedWolfBytes)
+                            {
+                                error = $"补丁条目大小超出限制: {safeInner}";
+                                return false;
+                            }
+                            long remainingBudget = MaxNestedPatchTotalBytes - totalExtractedBytes;
+                            if (remainingBudget <= 0 || rawItems[i].SizeBytes > remainingBudget)
+                            {
+                                error = $"补丁累计解压大小超出上限 ({MaxNestedPatchTotalBytes} bytes)";
+                                return false;
+                            }
+                            string outEntryName = "Data/" + safeInner;
+                            if (!written.Add(outEntryName))
+                                continue;
+                            CompressionLevel level = IsPrecompressedExtension(GetLowerExtension(safeInner))
+                                ? CompressionLevel.NoCompression
+                                : CompressionLevel.Fastest;
+                            ZipArchiveEntry dstEntry = outArchive.CreateEntry(outEntryName, level);
+                            using var inStream = new FileStream(rawItems[i].RawLocator, FileMode.Open, FileAccess.Read, FileShare.Read);
+                            using Stream outStream = dstEntry.Open();
+                            long copied = CopyBounded(inStream, outStream, Math.Min(MaxEmbeddedWolfBytes, remainingBudget));
+                            totalExtractedBytes += copied;
+                            entryCount++;
                         }
-                        long remainingBudget = MaxNestedPatchTotalBytes - totalExtractedBytes;
-                        if (remainingBudget <= 0 || rawItems[i].SizeBytes > remainingBudget)
-                        {
-                            error = $"补丁累计解压大小超出上限 ({MaxNestedPatchTotalBytes} bytes)";
-                            return false;
-                        }
-                        string outEntryName = "Data/" + safeInner;
-                        if (!written.Add(outEntryName))
-                            continue;
-                        CompressionLevel level = IsPrecompressedExtension(GetLowerExtension(safeInner))
-                            ? CompressionLevel.NoCompression
-                            : CompressionLevel.Fastest;
-                        ZipArchiveEntry dstEntry = outArchive.CreateEntry(outEntryName, level);
-                        using var inStream = new FileStream(rawItems[i].RawLocator, FileMode.Open, FileAccess.Read, FileShare.Read);
-                        using Stream outStream = dstEntry.Open();
-                        long copied = CopyBounded(inStream, outStream, Math.Min(MaxEmbeddedWolfBytes, remainingBudget));
-                        totalExtractedBytes += copied;
-                        entryCount++;
                     }
+                    outFs.Flush(flushToDisk: true);
                 }
             }
 
@@ -2027,31 +2049,35 @@ public sealed class ModVfs : IDisposable
                 return;
             foreach (string file in EnumerateSafeDirectoryFiles(dirPath))
             {
-                fileCount++;
-                string ext = Path.GetExtension(file);
-                string leaf = Path.GetFileName(file).ToLowerInvariant();
-                if (ScriptExtSet.Contains(ext))
-                    hasScripts = true;
-                if (FontExtSet.Contains(ext))
-                    hasFont = true;
-                if (leaf == "basicdata.wolf") hasBasicDataWolf = true;
-                if (leaf == "mapdata.wolf") hasMapDataWolf = true;
-                if (leaf == "story.ini") hasStoryIni = true;
                 string rawRel = Path.GetRelativePath(dirPath, file);
                 if (IsSafeArchiveEntryPath(rawRel, out string safeRel) && !IsIgnorableEntry(safeRel))
                     safeRels.Add(safeRel);
-                string rel = rawRel.Replace('\\', '/').ToLowerInvariant();
-                rel = StripLeadingDataPrefix(rel);
-                int slash = rel.IndexOf('/');
-                if (slash > 0 && LanguageTopDirs.Contains(rel[..slash]))
-                    hasLangDir = true;
             }
-            likelyLangPack = DetectLikelyLanguagePack(hasBasicDataWolf, hasMapDataWolf, hasStoryIni, hasLangDir, hasFont, fileCount);
             if (safeRels.Count > 0)
             {
                 List<string> stripped = StripCommonWrapperDirs(safeRels);
                 nestedPatchDirs = DetectNestedPatchDataDirs(stripped);
+                fileCount = stripped.Count;
+                foreach (string rel in stripped)
+                {
+                    string logical = StripLeadingDataPrefix(rel.ToLowerInvariant());
+                    if (logical.Length == 0)
+                        continue;
+                    string leaf = logical.Contains('/') ? logical[(logical.LastIndexOf('/') + 1)..] : logical;
+                    string ext = GetLowerExtension(leaf);
+                    if (IsScriptHeuristicPath(logical))
+                        hasScripts = true;
+                    if (FontExtSet.Contains(ext))
+                        hasFont = true;
+                    if (leaf == "basicdata.wolf") hasBasicDataWolf = true;
+                    if (leaf == "mapdata.wolf") hasMapDataWolf = true;
+                    if (leaf == "story.ini") hasStoryIni = true;
+                    int slash = logical.IndexOf('/');
+                    if (slash > 0 && LanguageTopDirs.Contains(logical[..slash]))
+                        hasLangDir = true;
+                }
             }
+            likelyLangPack = DetectLikelyLanguagePack(hasBasicDataWolf, hasMapDataWolf, hasStoryIni, hasLangDir, hasFont, fileCount);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

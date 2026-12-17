@@ -97,6 +97,8 @@ public static class WolfDataLoader
 {
     public const int MaxTotalSlotsPerFile = 2_000_000;
     public const int MaxTotalRouteCommandsPerFile = 500_000;
+    public const int MaxCommonEvents = 65_536;
+    private const int MinCommonEventRecordBytes = 475;
 
     private static readonly byte[] CommonMagic = { 0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C };
     private static readonly byte[] CommonMagicType = { (byte)'F', (byte)'C', 0x00 };
@@ -144,6 +146,14 @@ public static class WolfDataLoader
         public ushort ReadU16() => BinaryPrimitives.ReadUInt16LittleEndian(Take(2));
         public uint ReadU32() => BinaryPrimitives.ReadUInt32LittleEndian(Take(4));
         public int ReadI32() => BinaryPrimitives.ReadInt32LittleEndian(Take(4));
+
+        public int ReadNonNegativeI32(string what)
+        {
+            uint val = ReadU32();
+            if (val > int.MaxValue)
+                throw new InvalidDataException($"{what} value {val} exceeds Int32.MaxValue at {Pos - 4}.");
+            return (int)val;
+        }
 
         public void ExpectBytes(ReadOnlySpan<byte> expected, string what)
         {
@@ -279,8 +289,8 @@ public static class WolfDataLoader
             throw new InvalidDataException($"CommonEvent.dat unsupported version: 0x{version:X2}.");
 
         uint count = r.ReadU32();
-        if (count > (uint)(r.Remaining / 8))
-            throw new InvalidDataException($"CommonEvent.dat count {count} exceeds remaining bytes.");
+        if (count > MaxCommonEvents || count > (uint)(r.Remaining / MinCommonEventRecordBytes))
+            throw new InvalidDataException($"CommonEvent.dat count {count} exceeds limit or remaining bytes.");
 
         var events = new Dictionary<int, Program>((int)count);
         int totalSlots = 0;
@@ -564,7 +574,8 @@ public static class WolfDataLoader
     {
         string profileHash = vfs.ScriptProfileHash;
         string mainFont = "";
-        byte[]? gameDatBytes = vfs.ReadBytes("basicdata/game.dat") ?? vfs.ReadBytes("game.dat");
+        (string gamePrimary, string gameFallback) = ModVfs.GetBasicDataPathPair("game.dat");
+        byte[]? gameDatBytes = vfs.ReadBytes(gamePrimary) ?? vfs.ReadBytes(gameFallback);
         if (gameDatBytes != null && gameDatBytes.Length > 0)
             mainFont = ReadGameDatMainFont(gameDatBytes);
 
@@ -579,15 +590,15 @@ public static class WolfDataLoader
 
         string? cacheDir = PrepareCacheDirectory(cacheRootDir, profileHash);
 
-        byte[]? ceBytes = ReadPayloadWithCache(vfs, cacheDir, "basicdata/commonevent.dat", "commonevent.dat");
-        byte[]? dbBytes = ReadPayloadWithCache(vfs, cacheDir, "basicdata/database.dat", "database.dat");
-        byte[]? cdbBytes = ReadPayloadWithCache(vfs, cacheDir, "basicdata/cdatabase.dat", "cdatabase.dat");
-        byte[]? sysBytes = ReadPayloadWithCache(vfs, cacheDir, "basicdata/sysdatabase.dat", "sysdatabase.dat");
-        byte[]? tsBytes = ReadPayloadWithCache(vfs, cacheDir, "basicdata/tilesetdata.dat", "tilesetdata.dat");
+        byte[]? ceBytes = ReadBasicDataPayload(vfs, cacheDir, "commonevent.dat");
+        byte[]? dbBytes = ReadBasicDataPayload(vfs, cacheDir, "database.dat");
+        byte[]? cdbBytes = ReadBasicDataPayload(vfs, cacheDir, "cdatabase.dat");
+        byte[]? sysBytes = ReadBasicDataPayload(vfs, cacheDir, "sysdatabase.dat");
+        byte[]? tsBytes = ReadBasicDataPayload(vfs, cacheDir, "tilesetdata.dat");
 
-        byte[]? dbProj = ReadPayloadWithCache(vfs, cacheDir, "basicdata/database.project", "database.project");
-        byte[]? cdbProj = ReadPayloadWithCache(vfs, cacheDir, "basicdata/cdatabase.project", "cdatabase.project");
-        byte[]? sysProj = ReadPayloadWithCache(vfs, cacheDir, "basicdata/sysdatabase.project", "sysdatabase.project");
+        byte[]? dbProj = ReadBasicDataPayload(vfs, cacheDir, "database.project");
+        byte[]? cdbProj = ReadBasicDataPayload(vfs, cacheDir, "cdatabase.project");
+        byte[]? sysProj = ReadBasicDataPayload(vfs, cacheDir, "sysdatabase.project");
 
         Dictionary<int, Program>? commonEvents = ceBytes != null ? ParseCommonEvents(ceBytes) : null;
         GameDatabase.ContainerDto? db = dbBytes != null ? ParseDatabase(dbBytes) : null;
@@ -609,11 +620,11 @@ public static class WolfDataLoader
             Tilesets = tilesets,
         };
 
-        List<string> mapPaths = vfs.ListLogicalPathsWithPrefix("mapdata");
+        List<string> mapPaths = vfs.ListLogicalPathsWithPrefix(ModVfs.MapDataDirName);
         var mpsPaths = new List<string>();
         foreach (string p in mapPaths)
         {
-            if (p.EndsWith(".mps", StringComparison.OrdinalIgnoreCase))
+            if (ModVfs.IsScriptOverridePath(p))
                 mpsPaths.Add(p);
         }
         mpsPaths.Sort(StringComparer.OrdinalIgnoreCase);
@@ -671,7 +682,7 @@ public static class WolfDataLoader
     private static Program ReadCommonEvent(ref BinaryCursor r, ref int totalSlots, ref int totalRouteCommands)
     {
         r.ExpectU8(0x8E, "CommonEvent start marker");
-        int eid = checked((int)r.ReadU32());
+        int eid = r.ReadNonNegativeI32("CommonEvent id");
         byte rawCondition = r.ReadU8();
         int condVar = unchecked((int)r.ReadU32());
         int condVal = unchecked((int)r.ReadU32());
@@ -694,11 +705,17 @@ public static class WolfDataLoader
         r.ExpectU8(0x8F, "CommonEvent sep1");
         r.SkipTStrArray(); // arg_names
         uint argPageCount = r.ReadU32();
-        r.Skip(checked((int)argPageCount));
+        if (argPageCount > (uint)r.Remaining)
+            throw new InvalidDataException($"CommonEvent {eid} argPageCount {argPageCount} exceeds remaining bytes.");
+        r.Skip((int)argPageCount);
         uint strPageCount = r.ReadU32();
+        if (strPageCount > (uint)(r.Remaining / 4))
+            throw new InvalidDataException($"CommonEvent {eid} strPageCount {strPageCount} exceeds remaining bytes.");
         for (uint p = 0; p < strPageCount; p++)
             r.SkipTStrArray();
         uint valPageCount = r.ReadU32();
+        if (valPageCount > (uint)(r.Remaining / 4))
+            throw new InvalidDataException($"CommonEvent {eid} valPageCount {valPageCount} exceeds remaining bytes.");
         for (uint p = 0; p < valPageCount; p++)
             r.SkipTU32Array();
         r.SkipTI32Array(); // default_values
@@ -735,11 +752,11 @@ public static class WolfDataLoader
         if (magic2 != 12345)
             throw new InvalidDataException($"{fileName}: event magic2 expected 12345, got {magic2}.");
 
-        int eventId = checked((int)r.ReadU32());
+        int eventId = r.ReadNonNegativeI32($"{fileName}: event id");
         string name = r.ReadTStr();
-        int x = checked((int)r.ReadU32());
-        int y = checked((int)r.ReadU32());
-        int pageCount = checked((int)r.ReadU32());
+        int x = r.ReadNonNegativeI32($"{fileName}: event {eventId} x");
+        int y = r.ReadNonNegativeI32($"{fileName}: event {eventId} y");
+        int pageCount = r.ReadNonNegativeI32($"{fileName}: event {eventId} pageCount");
         uint sep = r.ReadU32();
         if (sep != 0)
             throw new InvalidDataException($"{fileName}: event {eventId} separator expected 0, got {sep}.");
@@ -870,7 +887,7 @@ public static class WolfDataLoader
             return new Slot { Opcode = 0 };
         }
 
-        int opcode = checked((int)r.ReadU32());
+        int opcode = r.ReadNonNegativeI32($"Slot opcode at pc {pc}");
         int[] parameters = paramCount > 1 ? new int[paramCount - 1] : Array.Empty<int>();
         for (int i = 0; i < parameters.Length; i++)
             parameters[i] = unchecked((int)r.ReadU32());
@@ -970,6 +987,12 @@ public static class WolfDataLoader
         {
             return null;
         }
+    }
+
+    private static byte[]? ReadBasicDataPayload(ModVfs vfs, string? cacheDir, string fileName)
+    {
+        (string primary, string fallback) = ModVfs.GetBasicDataPathPair(fileName);
+        return ReadPayloadWithCache(vfs, cacheDir, primary, fallback);
     }
 
     private static byte[]? ReadPayloadWithCache(ModVfs vfs, string? cacheDir, string primaryPath, string? fallbackPath)

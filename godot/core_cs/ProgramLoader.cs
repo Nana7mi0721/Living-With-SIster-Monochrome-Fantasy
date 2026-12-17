@@ -63,60 +63,91 @@ public static class ProgramLoader
 
     private static CachedPrograms? LoadArtifact(string jsonPath)
     {
-        string? key = JsonArtifactIo.ResolvePath(jsonPath);
-        if (key == null) return null;
-        var info = new FileInfo(key);
-        if (!info.Exists) return null;
-
-        lock (CacheLock)
+        try
         {
-            if (Artifacts.TryGetValue(key, out var cached))
-            {
-                if (cached.Length == info.Length && cached.WriteTimeUtc == info.LastWriteTimeUtc)
-                {
-                    return cached;
-                }
-                Artifacts.Remove(key);
-            }
-        }
+            string? key = JsonArtifactIo.ResolvePath(jsonPath);
+            if (key == null) return null;
+            var info = new FileInfo(key);
+            if (!info.Exists) return null;
 
-        var commonEvents = new Dictionary<int, Program>();
-        var maps = new List<ParsedMap>();
-        using (var stream = JsonArtifactIo.OpenReadStream(key))
-        using (var document = JsonDocument.Parse(stream))
-        {
-            var root = document.RootElement;
-            if (root.TryGetProperty("common_events", out var ceList) && ceList.ValueKind == JsonValueKind.Array)
+            long fileLength = info.Length;
+            DateTime writeTimeUtc = info.LastWriteTimeUtc;
+            lock (CacheLock)
             {
-                foreach (var elem in ceList.EnumerateArray())
+                if (Artifacts.TryGetValue(key, out var cached))
                 {
-                    var localElem = elem;
-                    var prog = ParseProgram(ref localElem);
-                    commonEvents[prog.Id] = prog;
+                    if (cached.Length == fileLength && cached.WriteTimeUtc == writeTimeUtc)
+                    {
+                        return cached;
+                    }
+                    Artifacts.Remove(key);
                 }
             }
-            if (root.TryGetProperty("maps", out var mapList) && mapList.ValueKind == JsonValueKind.Array)
+
+            var commonEvents = new Dictionary<int, Program>();
+            var maps = new List<ParsedMap>();
+            JsonDocument document;
+            try
             {
-                foreach (var mapElem in mapList.EnumerateArray())
+                using Stream stream = JsonArtifactIo.OpenReadStream(key);
+                document = JsonDocument.Parse(stream);
+            }
+            catch (InvalidDataException ex)
+            {
+                Console.Error.WriteLine($"[ProgramLoader] failed to decompress {SafeLogFileName(key, "programs.json")}: {ex.GetType().Name}");
+                return null;
+            }
+
+            using (document)
+            {
+                var root = document.RootElement;
+                if (root.TryGetProperty("common_events", out var ceList) && ceList.ValueKind == JsonValueKind.Array)
                 {
-                    maps.Add(ParseMapEntry(mapElem));
+                    foreach (var elem in ceList.EnumerateArray())
+                    {
+                        var localElem = elem;
+                        var prog = ParseProgram(ref localElem);
+                        commonEvents[prog.Id] = prog;
+                    }
+                }
+                if (root.TryGetProperty("maps", out var mapList) && mapList.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var mapElem in mapList.EnumerateArray())
+                    {
+                        maps.Add(ParseMapEntry(mapElem));
+                    }
                 }
             }
-        }
 
-        var parsed = new CachedPrograms
-        {
-            Length = info.Length,
-            WriteTimeUtc = info.LastWriteTimeUtc,
-            CommonEvents = commonEvents,
-            Maps = maps
-        };
+            var parsed = new CachedPrograms
+            {
+                Length = fileLength,
+                WriteTimeUtc = writeTimeUtc,
+                CommonEvents = commonEvents,
+                Maps = maps
+            };
 
-        lock (CacheLock)
-        {
-            Artifacts[key] = parsed;
+            lock (CacheLock)
+            {
+                Artifacts[key] = parsed;
+            }
+            return parsed;
         }
-        return parsed;
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException
+                                   or FormatException or InvalidOperationException or KeyNotFoundException
+                                   or OverflowException or NotSupportedException or ArgumentException)
+        {
+            Console.Error.WriteLine($"[ProgramLoader] failed to read {SafeLogFileName(jsonPath, "programs.json")}: {ex.GetType().Name}");
+            return null;
+        }
+    }
+
+    private static string SafeLogFileName(string? path, string fallback)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return fallback;
+        string name = Path.GetFileName(path);
+        return string.IsNullOrEmpty(name) ? fallback : name;
     }
 
     /// <summary>Number of parsed artifacts currently held (tests assert the cache is shared).</summary>
