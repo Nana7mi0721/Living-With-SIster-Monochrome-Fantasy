@@ -77,6 +77,8 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+validate_semver_version "$VERSION" || exit 2
+
 if [ "$DELTA" = true ] && [ "$LOSSLESS" != true ]; then
   echo "ERROR: --delta requires --lossless" >&2
   exit 2
@@ -177,15 +179,17 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-for required in game_data work/all; do
-  if [ ! -d "$ROOT/$required" ]; then
-    echo "ERROR: $required/ not found; release package must be self-contained." >&2
+if [ "$DEMO" != true ]; then
+  for required in game_data work/all; do
+    if [ ! -d "$ROOT/$required" ]; then
+      echo "ERROR: $required/ not found; release package must be self-contained." >&2
+      exit 2
+    fi
+  done
+  if [ -z "$MEDIA_PAK_OPT" ] && [ ! -f "$ROOT/work/all/media.pak" ]; then
+    echo "ERROR: work/all/media.pak not found." >&2
     exit 2
   fi
-done
-if [ -z "$MEDIA_PAK_OPT" ] && [ ! -f "$ROOT/work/all/media.pak" ]; then
-  echo "ERROR: work/all/media.pak not found." >&2
-  exit 2
 fi
 
 mkdir -p "$LOG_DIR" "$ROOT/dist" "$STAGE/game"

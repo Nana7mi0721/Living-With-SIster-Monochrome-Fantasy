@@ -258,12 +258,16 @@ def _current_windows_user() -> str:
     return ""
 
 
+def _unique_temp_sibling(path: Path) -> Path:
+    return path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+
+
 def _write_restricted_text_file(path: Path, content: str) -> None:
     """Write a secret/config file readable only by the current user."""
     if path.is_symlink():
         raise GitHubCIError(f"Refusing to write credential file through symlink: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    tmp_path = _unique_temp_sibling(path)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow
     fd = os.open(tmp_path, flags, 0o600)
@@ -467,7 +471,7 @@ class RayBurstDownloader:
                                 f"Refusing RayBurst RPC file outside download directory: {src_path}"
                             )
                         if resolved_src.is_file() and resolved_src != dest.resolve():
-                            tmp_dest = dest.with_name(f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+                            tmp_dest = _unique_temp_sibling(dest)
                             try:
                                 shutil.move(str(resolved_src), str(tmp_dest))
                                 os.replace(tmp_dest, dest)
@@ -564,7 +568,7 @@ class RayBurstDownloader:
                             f"{self.cfg.download_dir or 'RayBurst download folder'} (check --rayburst-dir)"
                         )
                     dest.parent.mkdir(parents=True, exist_ok=True)
-                    tmp_dest = dest.with_name(dest.name + ".tmp")
+                    tmp_dest = _unique_temp_sibling(dest)
                     try:
                         shutil.move(str(src), str(tmp_dest))
                         os.replace(tmp_dest, dest)
@@ -1039,7 +1043,7 @@ def extract_ipa_from_artifact_zip(artifact_zip: Path, out_dir: Path) -> Path:
                 continue
             if name.lower().endswith(".ipa") or name == "SHA256SUMS.txt":
                 dest = out_dir / name
-                tmp = dest.with_name(dest.name + ".tmp")
+                tmp = _unique_temp_sibling(dest)
                 try:
                     with zf.open(info, "r") as src, tmp.open("wb") as dst:
                         shutil.copyfileobj(src, dst, length=1 << 20)
@@ -1225,7 +1229,7 @@ def extract_template_from_artifact_zip(artifact_zip: Path, expected_filename: st
             if name != expected_filename:
                 continue
             dest = out_dir / expected_filename
-            tmp = dest.with_name(dest.name + ".tmp")
+            tmp = _unique_temp_sibling(dest)
             try:
                 with zf.open(info, "r") as src, tmp.open("wb") as dst:
                     shutil.copyfileobj(src, dst, length=1 << 20)

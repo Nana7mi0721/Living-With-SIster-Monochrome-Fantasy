@@ -23,6 +23,7 @@ import os
 import re
 import struct
 import sys
+import tempfile
 import zlib
 from collections import defaultdict
 from dataclasses import dataclass
@@ -484,7 +485,7 @@ def _polish_webp_lossless_m6(raw: bytes) -> bytes:
 
 
 def _is_valid_delta_base_path(path: str) -> bool:
-    if not path or len(path) > 0xFFFF:
+    if not path or len(path.encode("utf-8")) > 0xFFFF:
         return False
     if "\x00" in path or "\\" in path or ":" in path or path.startswith("/"):
         return False
@@ -1181,7 +1182,12 @@ def _apply_delta_packing(
 def write_pak(entries: list[tuple[str, bytes]], out_path: Path) -> tuple[int, int]:
     """Write entries into a valid WOLFMPK1 archive atomically via a temp sibling."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{out_path.name}.",
+        suffix=".tmp",
+        dir=str(out_path.parent),
+    )
+    tmp_path = Path(tmp_name)
 
     # Sort deterministically, deduplicating case-insensitively.
     seen: set[str] = set()
@@ -1197,48 +1203,52 @@ def write_pak(entries: list[tuple[str, bytes]], out_path: Path) -> tuple[int, in
     total_raw = 0
     toc_parts: list[bytes] = []
 
-    with tmp_path.open("wb") as f:
-        f.write(b"\x00" * HEADER_SIZE)
-        cursor = HEADER_SIZE
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(b"\x00" * HEADER_SIZE)
+            cursor = HEADER_SIZE
 
-        for rel, raw in ordered:
+            for rel, raw in ordered:
+                pad = (-cursor) & (DATA_ALIGNMENT - 1)
+                if pad:
+                    f.write(b"\x00" * pad)
+                    cursor += pad
+                crc = zlib.crc32(raw) & 0xFFFFFFFF
+                enc = xor_bytes(raw, cursor)
+                f.write(enc)
+                path_bytes = rel.encode("utf-8")
+                toc_parts.append(struct.pack("<HQQI", len(path_bytes), cursor, len(raw), crc) + path_bytes)
+                cursor += len(raw)
+                total_raw += len(raw)
+
             pad = (-cursor) & (DATA_ALIGNMENT - 1)
             if pad:
                 f.write(b"\x00" * pad)
                 cursor += pad
-            crc = zlib.crc32(raw) & 0xFFFFFFFF
-            enc = xor_bytes(raw, cursor)
-            f.write(enc)
-            path_bytes = rel.encode("utf-8")
-            toc_parts.append(struct.pack("<HQQI", len(path_bytes), cursor, len(raw), crc) + path_bytes)
-            cursor += len(raw)
-            total_raw += len(raw)
 
-        pad = (-cursor) & (DATA_ALIGNMENT - 1)
-        if pad:
-            f.write(b"\x00" * pad)
-            cursor += pad
+            index_offset = cursor
+            index_plain = b"".join(toc_parts)
+            index_enc = xor_bytes(index_plain, index_offset)
+            f.write(index_enc)
 
-        index_offset = cursor
-        index_plain = b"".join(toc_parts)
-        index_enc = xor_bytes(index_plain, index_offset)
-        f.write(index_enc)
+            f.seek(0)
+            header = struct.pack(
+                "<8sHHIQQ",
+                MAGIC,
+                VERSION,
+                0,
+                len(ordered),
+                index_offset,
+                len(index_plain),
+            )
+            f.write(header)
+            f.flush()
+            os.fsync(f.fileno())
 
-        f.seek(0)
-        header = struct.pack(
-            "<8sHHIQQ",
-            MAGIC,
-            VERSION,
-            0,
-            len(ordered),
-            index_offset,
-            len(index_plain),
-        )
-        f.write(header)
-        f.flush()
-        os.fsync(f.fileno())
-
-    os.replace(tmp_path, out_path)
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return len(ordered), total_raw
 
 
@@ -1326,20 +1336,28 @@ def main(argv: list[str] | None = None) -> int:
             existing.add(low)
             extra_added += 1
 
+    _existing_deltas, protected_base_indices = _collect_existing_delta_protection(raw_items)
+    protected_base_keys = {_norm_asset_key(raw_items[idx][0]) for idx in protected_base_indices}
+
     pruned_count = 0
     if args.prune_game_data:
-        available = {rel.replace("\\", "/").lstrip("/").lower() for rel, _ in raw_items}
+        available = {_norm_asset_key(rel) for rel, _ in raw_items}
         live_keys = collect_live_asset_keys(args.prune_game_data, available)
+        keep_keys = live_keys | protected_base_keys
         before_count = len(raw_items)
         raw_items = [
             (rel, data)
             for rel, data in raw_items
-            if rel.replace("\\", "/").lstrip("/").lower() in live_keys
+            if _norm_asset_key(rel) in keep_keys
         ]
         pruned_count = before_count - len(raw_items)
 
     if args.lossless and not args.keep_mapchip:
-        raw_items = [(rel, data) for rel, data in raw_items if not rel.lower().startswith("mapchip/")]
+        raw_items = [
+            (rel, data)
+            for rel, data in raw_items
+            if not rel.lower().startswith("mapchip/") or _norm_asset_key(rel) in protected_base_keys
+        ]
 
     orig_total = sum(len(d) for _, d in raw_items)
     stats = {"webp_lossless": 0, "kept": 0, "delta": 0}

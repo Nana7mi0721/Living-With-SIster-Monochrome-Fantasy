@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -312,69 +313,69 @@ def audit_program_assets(programs_json: Path, pak_paths: set[str]) -> tuple[int,
     return len(refs), missing
 
 
+def _git_env() -> dict[str, str]:
+    env = dict(os.environ)
+    for key in list(env):
+        if key == "GIT_CONFIG_COUNT" or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+            env.pop(key)
+    return env
+
+
 def repo_scan(repo_root: Path) -> list[str]:
-    """Scan tracked production, build, tool, and core godot doc files for leaks."""
+    """Scan tracked repository text files for privacy and hardcoded path leaks."""
     errors: list[str] = []
     candidates: list[str] = []
+    used_git = False
     if (repo_root / ".git").exists():
-        proc = subprocess.run(
-            ["git", "-C", str(repo_root), "ls-files"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode == 0:
-            candidates = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-    if not candidates:
-        skip_dirs = {".git", ".godot", "work", "dist", "target", "build", "__pycache__", "node_modules"}
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo_root), "ls-files", "-z"],
+                capture_output=True,
+                check=False,
+                env=_git_env(),
+            )
+            if proc.returncode == 0:
+                used_git = True
+                candidates = [
+                    item.decode("utf-8", errors="replace").strip()
+                    for item in proc.stdout.split(b"\0")
+                    if item
+                ]
+        except OSError:
+            used_git = False
+    if not used_git:
+        skip_dirs = {
+            ".git", ".godot", "work", "dist", "release", "target", "build",
+            "__pycache__", "node_modules", ".recon", "_wolfref", "mod", "game_data",
+        }
         for p in sorted(repo_root.rglob("*")):
             if not p.is_file():
                 continue
             rel = p.relative_to(repo_root).as_posix()
-            if any(part in skip_dirs for part in p.relative_to(repo_root).parts[:-1]):
+            parts = p.relative_to(repo_root).parts[:-1]
+            if any(part in skip_dirs for part in parts) or rel.startswith("godot/mobile_data/"):
                 continue
             candidates.append(rel)
-    include_prefixes = (
-        "AGENTS.md",
-        "CHANGELOG.md",
-        "CONTRIBUTING.md",
-        "DISCLAIMER.md",
-        "PLAYER_GUIDE.md",
-        "README",
-        ".github/",
-        "converter/",
-        "docs/",
-        "godot/addons/",
-        "godot/core_cs/",
-        "godot/core_cs.Tests/",
-        "godot/platform/",
-        "godot/presentation/",
-        "godot/presentation_gd/",
-        "godot/scenes/",
-        "godot/tests/",
-        "godot/tests_gd/",
-        "godot/export_presets.cfg",
-        "godot/project.godot",
-        "godot/Lwsmf.csproj",
-        "godot/HOTKEYS.md",
-        "godot/README.md",
-        "oracle/",
-        "tools/",
-    )
+
+    exclude_prefixes = ("docs/vendor/", "docs/review/", "docs/archive/")
+    exclude_files = {"tools/local_privacy_patterns.txt", "tools/local.env.sh"}
     text_exts = {
         ".cs", ".gd", ".py", ".sh", ".ps1", ".cfg", ".godot", ".csproj",
         ".yml", ".yaml", ".md", ".txt", ".bat", ".tscn", ".rs", ".toml", ".json",
         ".kt", ".kts", ".xml", ".properties", ".pro", ".mm", ".m", ".h",
-        ".tmpl", ".iss", ".csv", ".ct",
+        ".tmpl", ".iss", ".csv", ".ct", ".import", ".uid",
     }
+    text_names = {".editorconfig", ".gitattributes", ".gitignore"}
     extra_patterns = _load_local_privacy_patterns(repo_root, errors)
     for rel in candidates:
         if not rel:
             continue
-        if not rel.startswith(include_prefixes):
+        if rel in exclude_files or rel.startswith(exclude_prefixes):
             continue
         p = repo_root / rel
-        if not p.is_file() or p.suffix.lower() not in text_exts:
+        if not p.is_file():
+            continue
+        if p.suffix.lower() not in text_exts and p.name not in text_names:
             continue
         _scan_text_privacy(p, rel, errors, extra_patterns)
     return errors

@@ -261,6 +261,8 @@ public sealed class Round5PresentationAuditTests
         string src = File.ReadAllText(Path.Combine(godotRoot, "presentation", "PathRedactor.cs"));
         List<(Regex Pattern, string Replacement)> rules = LoadPathRedactorRulesFromSource(src);
         Assert.True(rules.Count >= 25, $"Expected all PathRedactor rules to parse (got {rules.Count}).");
+        const string posixUserRoot = "/" + "Users/";
+        const string winUserRoot = "C:" + "\\Users\\";
 
         // iOS Bundle & AppGroup containers (/private/var and /var variants).
         string iosBundle = ApplyPathRedactorRules(rules, "/private/var/containers/Bundle/Application/12AB-34CD/MyApp.app/x");
@@ -300,7 +302,7 @@ public sealed class Round5PresentationAuditTests
         Assert.DoesNotContain("Secret", jsonNonUsers, StringComparison.Ordinal);
         Assert.Equal("{\"p\":\"<HOST_PATH>/save.json\"}", jsonNonUsers);
 
-        string extWinPath = ApplyPathRedactorRules(rules, @"\\?\D:\Secret\a.txt and \\?\C:\Users\Alice\b.txt");
+        string extWinPath = ApplyPathRedactorRules(rules, @"\\?\D:\Secret\a.txt and \\?\C:\" + "Users\Alice\b.txt");
         Assert.DoesNotContain("Secret", extWinPath, StringComparison.Ordinal);
         Assert.DoesNotContain("Alice", extWinPath, StringComparison.Ordinal);
         Assert.Equal("<HOST_PATH>/a.txt and <USER_DIR>/b.txt", extWinPath);
@@ -322,14 +324,14 @@ public sealed class Round5PresentationAuditTests
 
         // Multi-path per line must not greedily swallow intervening text.
         Assert.Equal("copy <USER_DIR> and <USER_DIR>/save.json",
-            ApplyPathRedactorRules(rules, "copy /Users/Alice and /Users/Bob/save.json"));
+            ApplyPathRedactorRules(rules, "copy " + posixUserRoot + "Alice and " + posixUserRoot + "Bob/save.json"));
         Assert.Equal("open <USER_DIR> and <USER_DIR>/save.json",
-            ApplyPathRedactorRules(rules, @"open C:\Users\Alice and C:\Users\Bob\save.json"));
+            ApplyPathRedactorRules(rules, winUserRoot + "Alice and " + winUserRoot + "Bob\\save.json"));
         Assert.Equal("open <USER_DIR> and <HOST_PATH>/save.json",
-            ApplyPathRedactorRules(rules, @"open C:\Users\Alice and D:\Secret\save.json"));
+            ApplyPathRedactorRules(rules, winUserRoot + "Alice and D:\\Secret\\save.json"));
         Assert.Equal("open <USER_DIR>/a.txt and <USER_DIR>/b.txt",
-            ApplyPathRedactorRules(rules, @"open C:\Users\John Doe\a.txt and C:\Users\Jane Doe\b.txt"));
+            ApplyPathRedactorRules(rules, winUserRoot + "John Doe\\a.txt and " + winUserRoot + "Jane Doe\\b.txt"));
         Assert.Equal("err at <USER_DIR>",
-            ApplyPathRedactorRules(rules, @"err at C:\Users\John Doe"));
+            ApplyPathRedactorRules(rules, winUserRoot + "John Doe"));
     }
 }

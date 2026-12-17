@@ -163,6 +163,8 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+validate_semver_version "$VERSION" || exit 2
+
 [ -n "$PYTHON_BIN" ] || { echo "ERROR: python not found" >&2; exit 2; }
 if [ "$DELTA" = true ] && [ "$LOSSLESS" != true ]; then
   echo "ERROR: --delta requires --lossless" >&2
@@ -242,15 +244,15 @@ PROJECT_FILE="$ROOT/godot/project.godot"
 PROJECT_BAK="$ROOT/work/out/project.android.$$.godot"
 PLUGIN_DIR="$ROOT/godot/addons/lwsmf_android_importer"
 PLUGIN_GRADLE_DIR="$PLUGIN_DIR/android_plugin"
-PLUGIN_BOOTSTRAP_DIR="$ROOT/work/out/android/plugin_gradle_bootstrap"
-CUSTOM_ANDROID_SRC_ZIP="$ROOT/work/out/android/custom_android_source.$$.zip"
+PLUGIN_BOOTSTRAP_DIR="$ROOT/work/out/android/plugin_gradle_bootstrap.$$.$RANDOM"
+CUSTOM_ANDROID_SRC_ZIP="$ROOT/work/out/android/custom_android_source.$$.$RANDOM.zip"
 ANDROID_BUILD_DIR="$ROOT/godot/android"
 ANDROID_BUILD_CREATED=false
-ANDROID_BUILD_BAK="$ROOT/work/out/android/android_dir.bak.$$"
-LOSSLESS_PAK="$ROOT/work/out/android/media-lossless.pak"
-COPY_PAK="$ROOT/work/out/android/media-copy.pak"
-MEDIA_OVERLAY="$ROOT/work/out/android/media_overlay.$$"
-ICON_OUT="$ROOT/work/out/release_icons.android.$$"
+ANDROID_BUILD_BAK="$ROOT/work/out/android/android_dir.bak.$$.$RANDOM"
+LOSSLESS_PAK="$ROOT/work/out/android/media-lossless.$$.$RANDOM.pak"
+COPY_PAK="$ROOT/work/out/android/media-copy.$$.$RANDOM.pak"
+MEDIA_OVERLAY="$ROOT/work/out/android/media_overlay.$$.$RANDOM"
+ICON_OUT="$ROOT/work/out/release_icons.android.$$.$RANDOM"
 ICON_STAGE="$ROOT/godot/assets/boot/generated"
 ICON_STAGE_CREATED=false
 SLN="$ROOT/godot/Lwsmf.sln"
@@ -279,7 +281,7 @@ cleanup() {
   if [ "$ICON_STAGE_CREATED" = true ]; then
     rm -rf "$ICON_STAGE"
   fi
-  rm -rf "$ICON_OUT" "$MEDIA_OVERLAY" "$CUSTOM_ANDROID_SRC_ZIP" "$COPY_PAK"
+  rm -rf "$ICON_OUT" "$MEDIA_OVERLAY" "$CUSTOM_ANDROID_SRC_ZIP" "$COPY_PAK" "$LOSSLESS_PAK" "$PLUGIN_BOOTSTRAP_DIR"
   cleanup_temp_solution
 }
 trap cleanup EXIT INT TERM
@@ -535,7 +537,7 @@ prepare_gradle_android_source_zip() {
   local out_zip="$3"
   local gradle_jdk="$4"
   "$PYTHON_BIN" - "$(to_win_path "$base_zip")" "$(to_win_path "$custom_tpl_apk")" "$(to_win_path "$out_zip")" "$(to_win_path "$gradle_jdk")" <<'PY'
-import io, os, re, sys, zipfile
+import io, os, re, sys, tempfile, zipfile
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -547,7 +549,9 @@ custom_apk = Path(sys.argv[2]) if sys.argv[2] else None
 out_zip = Path(sys.argv[3])
 gradle_jdk = sys.argv[4].replace("\\", "/")
 out_zip.parent.mkdir(parents=True, exist_ok=True)
-tmp_zip = out_zip.with_name(out_zip.name + ".tmp")
+tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{out_zip.name}.", suffix=".tmp", dir=str(out_zip.parent))
+os.close(tmp_fd)
+tmp_zip = Path(tmp_name)
 
 custom_so = None
 if custom_apk and custom_apk.is_file():
@@ -587,27 +591,31 @@ for r in mirror_repos:
         raise SystemExit(f"ERROR: invalid LWSMF_GRADLE_MIRROR_REPOS entry: {r!r}")
 mirror_groovy = "\n".join(f'        maven {{ url "{r}" }}' for r in mirror_repos)
 
-with zipfile.ZipFile(base_zip, "r") as zin, zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-    for info in zin.infolist():
-        data = zin.read(info)
-        if custom_so is not None and info.filename == "libs/release/godot-lib.template_release.aar":
-            data = patch_godot_aar(data)
-        elif info.filename == "gradle.properties":
-            text = data.decode("utf-8", errors="replace").rstrip("\n")
-            data = (text + "\n" + "\n".join(extra_props) + "\n").encode("utf-8")
-        elif info.filename == "build.gradle":
-            text = data.decode("utf-8", errors="replace")
-            if "noCompress" not in text:
-                text = text.replace("aaptOptions {\n", "aaptOptions {\n            noCompress 'cfb'\n", 1)
-            if mirror_groovy:
+try:
+    with zipfile.ZipFile(base_zip, "r") as zin, zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for info in zin.infolist():
+            data = zin.read(info)
+            if custom_so is not None and info.filename == "libs/release/godot-lib.template_release.aar":
+                data = patch_godot_aar(data)
+            elif info.filename == "gradle.properties":
+                text = data.decode("utf-8", errors="replace").rstrip("\n")
+                data = (text + "\n" + "\n".join(extra_props) + "\n").encode("utf-8")
+            elif info.filename == "build.gradle":
+                text = data.decode("utf-8", errors="replace")
+                if "noCompress" not in text:
+                    text = text.replace("aaptOptions {\n", "aaptOptions {\n            noCompress 'cfb'\n", 1)
+                if mirror_groovy:
+                    text = text.replace("repositories {\n", f"repositories {{\n{mirror_groovy}\n")
+                data = text.encode("utf-8")
+            elif mirror_groovy and info.filename == "settings.gradle":
+                text = data.decode("utf-8", errors="replace")
                 text = text.replace("repositories {\n", f"repositories {{\n{mirror_groovy}\n")
-            data = text.encode("utf-8")
-        elif mirror_groovy and info.filename == "settings.gradle":
-            text = data.decode("utf-8", errors="replace")
-            text = text.replace("repositories {\n", f"repositories {{\n{mirror_groovy}\n")
-            data = text.encode("utf-8")
-        zout.writestr(info, data)
-os.replace(tmp_zip, out_zip)
+                data = text.encode("utf-8")
+            zout.writestr(info, data)
+    os.replace(tmp_zip, out_zip)
+finally:
+    if tmp_zip.exists():
+        tmp_zip.unlink(missing_ok=True)
 PY
 }
 

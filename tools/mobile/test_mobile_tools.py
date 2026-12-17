@@ -41,7 +41,6 @@ import release_tui  # noqa: E402
 import run_godot_headless  # noqa: E402
 import run_godot_test  # noqa: E402
 import strip_android_static_libs  # noqa: E402
-import sync_boot_assets  # noqa: E402
 import sync_release_icons  # noqa: E402
 import windows_pe  # noqa: E402
 
@@ -1189,55 +1188,6 @@ class MobileToolsTest(unittest.TestCase):
                 0,
             )
 
-    def test_sync_boot_assets_pillow_and_stdlib_fallback(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            t = Path(tmp)
-            # 1024x576 black splash with a centered 200x200 white square logo.
-            w, h = 1024, 576
-            rgba = bytearray(w * h * 4)
-            for i in range(3, len(rgba), 4):
-                rgba[i] = 255
-            for y in range(188, 388):
-                for x in range(412, 612):
-                    off = (y * w + x) * 4
-                    rgba[off] = 240
-                    rgba[off + 1] = 240
-                    rgba[off + 2] = 240
-            src = t / "splash_static.png"
-            sync_boot_assets.write_png_rgba(src, w, h, rgba)
-
-            for label, use_pillow in (("pillow", True), ("stdlib", False)):
-                out_dir = t / label
-                outputs = sync_boot_assets.sync_boot_assets(src, out_dir=out_dir, use_pillow=use_pillow)
-                self.assertEqual(len(outputs), 3)
-                icon_path = out_dir / "android_icon_192.png"
-                fg_path = out_dir / "android_adaptive_fg_432.png"
-                bg_path = out_dir / "android_adaptive_bg_432.png"
-                self.assertEqual(sync_boot_assets.read_png_dimensions(icon_path), (192, 192))
-                self.assertEqual(sync_boot_assets.read_png_dimensions(fg_path), (432, 432))
-                self.assertEqual(sync_boot_assets.read_png_dimensions(bg_path), (432, 432))
-
-                # Adaptive foreground keeps corners transparent outside the 72% safe zone
-                # and renders the centered logo at the center pixel.
-                fg_w, fg_h, fg_rgba = sync_boot_assets.read_png_rgba(fg_path)
-                self.assertEqual((fg_w, fg_h), (432, 432))
-                self.assertEqual(fg_rgba[3], 0, f"{label}: top-left corner must be transparent")
-                center_off = ((216 * 432) + 216) * 4
-                self.assertGreater(fg_rgba[center_off], 200, f"{label}: center logo pixel missing")
-                self.assertEqual(fg_rgba[center_off + 3], 255)
-
-                # Adaptive background must be pure black #000000.
-                bg_w, bg_h, bg_rgba = sync_boot_assets.read_png_rgba(bg_path)
-                self.assertEqual((bg_w, bg_h), (432, 432))
-                self.assertEqual(tuple(bg_rgba[:4]), (0, 0, 0, 255))
-
-            # Repo placeholder assets must exist with exact dimensions.
-            boot_dir = REPO_ROOT / "godot/assets/boot"
-            self.assertEqual(sync_boot_assets.read_png_dimensions(boot_dir / "splash_static.png"), (1024, 576))
-            self.assertEqual(sync_boot_assets.read_png_dimensions(boot_dir / "android_icon_192.png"), (192, 192))
-            self.assertEqual(sync_boot_assets.read_png_dimensions(boot_dir / "android_adaptive_fg_432.png"), (432, 432))
-            self.assertEqual(sync_boot_assets.read_png_dimensions(boot_dir / "android_adaptive_bg_432.png"), (432, 432))
-
     def test_ios_inject_streams_without_full_read_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -1386,45 +1336,12 @@ class MobileToolsTest(unittest.TestCase):
         self.assertIn("GetAncestor(hwnd, GaRoot)", window_icons)
         self.assertIn("_refresh_windows_window_icons.call_deferred", game_root)
 
-    def test_sync_boot_assets_from_retail_logo_and_pak(self) -> None:
-        import io as _io
-        from PIL import Image
-
-        with tempfile.TemporaryDirectory() as tmp:
-            t = Path(tmp)
-            buf = _io.BytesIO()
-            img = Image.new("RGB", (64, 36), (0, 0, 0))
-            for y in range(12, 24):
-                for x in range(24, 40):
-                    img.putpixel((x, y), (240, 240, 240))
-            img.save(buf, format="JPEG")
-            jpg_bytes = buf.getvalue()
-
-            # 1. Derive directly from media.pak when loose logo.jpg is absent.
-            pak = t / "media.pak"
-            pack_media.write_pak([("SystemFile/logo.jpg", jpg_bytes)], pak)
-            out_pak = t / "out_pak"
-            rc = sync_boot_assets.main(
-                ["--from-retail", "--retail-logo", str(t / "missing_logo.jpg"), "--media-pak", str(pak), "--out-dir", str(out_pak)]
-            )
-            self.assertEqual(rc, 0)
-            self.assertEqual(sync_boot_assets.read_png_dimensions(out_pak / "splash_static.png"), (64, 36))
-            self.assertEqual(sync_boot_assets.read_png_dimensions(out_pak / "android_icon_192.png"), (192, 192))
-            self.assertEqual(sync_boot_assets.read_png_dimensions(out_pak / "android_adaptive_fg_432.png"), (432, 432))
-            self.assertEqual(sync_boot_assets.read_png_dimensions(out_pak / "android_adaptive_bg_432.png"), (432, 432))
-
-            # 2. Loose retail SystemFile/logo.jpg takes precedence when present.
-            loose_logo = t / "logo.jpg"
-            loose_logo.write_bytes(jpg_bytes)
-            out_loose = t / "out_loose"
-            rc2 = sync_boot_assets.main(
-                ["--from-retail", "--retail-logo", str(loose_logo), "--out-dir", str(out_loose)]
-            )
-            self.assertEqual(rc2, 0)
-            self.assertEqual(sync_boot_assets.read_png_dimensions(out_loose / "splash_static.png"), (64, 36))
-
     def test_sync_release_icons_and_installer_artwork(self) -> None:
         from PIL import Image
+
+        def _png_size(path: Path) -> tuple[int, int]:
+            with Image.open(path) as img:
+                return img.size
 
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -1452,11 +1369,11 @@ class MobileToolsTest(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc, 0)
-            self.assertEqual(sync_boot_assets.read_png_dimensions(out / "res/android_icon_192.png"), (192, 192))
-            self.assertEqual(sync_boot_assets.read_png_dimensions(out / "res/android_adaptive_fg_432.png"), (432, 432))
-            self.assertEqual(sync_boot_assets.read_png_dimensions(out / "res/android_adaptive_bg_432.png"), (432, 432))
-            self.assertEqual(sync_boot_assets.read_png_dimensions(out / "res/ios_icon_1024.png"), (1024, 1024))
-            self.assertEqual(sync_boot_assets.read_png_dimensions(out / "res/icon_pc_taskbar.png"), (256, 256))
+            self.assertEqual(_png_size(out / "res/android_icon_192.png"), (192, 192))
+            self.assertEqual(_png_size(out / "res/android_adaptive_fg_432.png"), (432, 432))
+            self.assertEqual(_png_size(out / "res/android_adaptive_bg_432.png"), (432, 432))
+            self.assertEqual(_png_size(out / "res/ios_icon_1024.png"), (1024, 1024))
+            self.assertEqual(_png_size(out / "res/icon_pc_taskbar.png"), (256, 256))
             with Image.open(out / "res/android_adaptive_fg_432.png") as fg:
                 bbox = fg.getchannel("A").getbbox()
                 self.assertLessEqual(bbox[0], 72)
@@ -1465,10 +1382,10 @@ class MobileToolsTest(unittest.TestCase):
                 self.assertGreaterEqual(bbox[3], 360)
             with Image.open(out / "res/android_adaptive_bg_432.png") as bg:
                 self.assertGreaterEqual(min(bg.convert("RGB").getpixel((0, 0))), 220)
-            self.assertEqual(sync_boot_assets.read_png_dimensions(out / "installer/setup_welcome.png"), (1536, 864))
+            self.assertEqual(_png_size(out / "installer/setup_welcome.png"), (1536, 864))
             with Image.open(out / "installer/setup_finish.png") as finish_poster:
                 self.assertEqual(finish_poster.size, (904, 1174))
-            self.assertEqual(sync_boot_assets.read_png_dimensions(out / "installer/setup_small.png"), (55, 55))
+            self.assertEqual(_png_size(out / "installer/setup_small.png"), (55, 55))
             self.assertEqual(
                 (out / "installer/setup_welcome.png").read_bytes(),
                 (source / "setup_welcome.png").read_bytes(),
@@ -2494,7 +2411,7 @@ class MobileToolsTest(unittest.TestCase):
         self.assertIn("LWSMF_IOS_EXPORT", mm_text)
 
         tpl_wf = (REPO_ROOT / ".github/workflows/custom-templates.yml").read_text(encoding="utf-8")
-        self.assertIn("scons pillow", tpl_wf)
+        self.assertIn("scons==4.11.1 pillow==12.3.0", tpl_wf)
         self.assertIn('VENV_DIR="$RUNNER_TEMP/pyvenv"', tpl_wf)
         self.assertIn('echo "PYTHON_BIN=$VENV_DIR/bin/python" >> "$GITHUB_ENV"', tpl_wf)
         self.assertIn("--allow-placeholder", tpl_wf)
@@ -2507,8 +2424,8 @@ class MobileToolsTest(unittest.TestCase):
 
         ci_wf = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         for target in (
-            "python -m compileall -q tools",
-            'for f in tools/*.sh; do bash -n "$f"; done',
+            "python -m compileall -q tools converter oracle",
+            "find tools -name '*.sh' -exec bash -n {} +",
             "-warnaserror",
             "GodotTargetPlatform=android",
         ):

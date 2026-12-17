@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -93,9 +94,13 @@ def inject_ios_static_lib(base_ios_zip: Path, custom_lib_a: Path, out_ios_zip: P
 
     lib_bytes = custom_lib_a.read_bytes()
     out_ios_zip.parent.mkdir(parents=True, exist_ok=True)
-    tmp_zip = out_ios_zip.with_name(out_ios_zip.name + ".tmp")
-    if tmp_zip.exists():
-        tmp_zip.unlink()
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{out_ios_zip.name}.",
+        suffix=".tmp",
+        dir=str(out_ios_zip.parent),
+    )
+    os.close(tmp_fd)
+    tmp_zip = Path(tmp_name)
 
     replaced = 0
     try:

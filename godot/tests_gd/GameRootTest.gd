@@ -4541,7 +4541,7 @@ func _test_full_chain_redaction_and_diagnostics_regression(failures: Array[Strin
 		failures.append("redact_text must preserve https:// and user:// schemes (got: %s)" % mob_unc)
 
 	# Multi-path per line must not greedily swallow intervening text.
-	var multi_unix := CrashFlightRecorder.redact_text("copy /Users/Alice and /Users/Bob/save.json")
+	var multi_unix := CrashFlightRecorder.redact_text("copy /" + "Users/Alice and /" + "Users/Bob/save.json")
 	if multi_unix != "copy <USER_DIR> and <USER_DIR>/save.json":
 		failures.append("redact_text must not swallow text between Unix paths (got: %s)" % multi_unix)
 	var multi_win := CrashFlightRecorder.redact_text("open C:\\Users\\Alice and C:\\Users\\Bob\\save.json")

@@ -13,7 +13,7 @@
 - `godot/core_cs.Tests/`：无商业数据依赖的纯 .NET xUnit 单元测试
 - `godot/presentation/` 与 `godot/presentation_gd/`：C# 原生桥接与 Godot 4.7.2 GDScript 呈现层（视口管理、复合立绘层级、文本排版、音效混音、跨端传档与 Mod UI）
 - `docs/`：引擎行为基线（`BASELINE.json`）与历史 Mod 兼容调研报告（`research/`）
-- `tools/`：自动化测试、发布打包、多端构建与逆向辅助工具（包含 `tools/cheat_engine/` 内存对照表）
+- `tools/`：自动化测试、发布打包、多端构建与质量门禁工具
 
 ---
 

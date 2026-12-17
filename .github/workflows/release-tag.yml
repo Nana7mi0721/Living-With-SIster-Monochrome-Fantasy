@@ -77,20 +77,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          EXTRA_ARGS=()
           if [ "$IS_PRERELEASE" = "true" ]; then
-            EXTRA_ARGS+=(--prerelease)
+            PRERELEASE_FLAG="--prerelease"
+          else
+            PRERELEASE_FLAG="--prerelease=false"
           fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" \
-              --draft \
-              --title "LWSMF $TAG" \
-              --notes-file release_notes.md \
-              "${EXTRA_ARGS[@]}"
+          if IS_DRAFT="$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+            EDIT_ARGS=(
+              --title "LWSMF $TAG"
+              --notes-file release_notes.md
+              "$PRERELEASE_FLAG"
+            )
+            if [ "$IS_DRAFT" = "true" ]; then
+              EDIT_ARGS+=(--draft)
+            fi
+            gh release edit "$TAG" "${EDIT_ARGS[@]}"
           else
             gh release create "$TAG" \
               --draft \
               --title "LWSMF $TAG" \
               --notes-file release_notes.md \
-              "${EXTRA_ARGS[@]}"
+              "$PRERELEASE_FLAG"
           fi

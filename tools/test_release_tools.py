@@ -72,6 +72,10 @@ class ReleaseToolsTest(unittest.TestCase):
         self.assertIn("actions/cache@v5", ci_text)
         self.assertIn(r"\.nuget\packages", ci_text)
         self.assertIn("permissions:\n  contents: read", ci_text)
+        self.assertIn("python -m compileall -q tools converter oracle", ci_text)
+        self.assertIn("find tools -name '*.sh' -exec bash -n {} +", ci_text)
+        self.assertIn("pillow==", ci_text)
+        self.assertIn("numpy==", ci_text)
 
         rel_text = (REPO_ROOT / ".github/workflows/release-tag.yml").read_text(encoding="utf-8")
         self.assertIn("'v*'", rel_text)
@@ -79,7 +83,9 @@ class ReleaseToolsTest(unittest.TestCase):
         self.assertIn("tools/release_audit.py --repo-scan", rel_text)
         self.assertIn("tools/extract_release_notes.py", rel_text)
         self.assertIn("--draft", rel_text)
-        self.assertIn("--prerelease", rel_text)
+        self.assertIn("--prerelease=false", rel_text)
+        self.assertIn("gh release view", rel_text)
+        self.assertIn("isDraft", rel_text)
         self.assertIn("permissions:\n  contents: read", rel_text)
         self.assertIn("^v[0-9]+\\.[0-9]+\\.[0-9]+([-.][A-Za-z0-9.]+)?$", rel_text)
         self.assertNotIn("${{ inputs.tag }}", rel_text.split("run: |", 1)[1])
@@ -92,6 +98,7 @@ class ReleaseToolsTest(unittest.TestCase):
         self.assertIn("GODOT_EXPORT_TEMPLATES_SHA256", ios_wf)
         self.assertIn("shasum -a 256 -c -", ios_wf)
         self.assertIn("^[0-9]+\\.[0-9]+\\.[0-9]+", ios_wf)
+        self.assertIn("pillow==", ios_wf)
 
         tpl_wf = (REPO_ROOT / ".github/workflows/custom-templates.yml").read_text(encoding="utf-8")
         self.assertIn("permissions:\n  contents: read", tpl_wf)
@@ -102,6 +109,8 @@ class ReleaseToolsTest(unittest.TestCase):
         self.assertIn("GODOT_EXPORT_TEMPLATES_SHA256", tpl_wf)
         self.assertIn("sha256sum -c -", tpl_wf)
         self.assertIn("shasum -a 256 -c -", tpl_wf)
+        self.assertIn("scons==", tpl_wf)
+        self.assertIn("pillow==", tpl_wf)
         self.assertIn("92f8681e349ef1f90891b792da95e3b2b0bd1ed610b78018c58feb2d87e15a9d", ci_text)
         self.assertIn("sha256sum -c -", ci_text)
 
@@ -145,11 +154,43 @@ class ReleaseToolsTest(unittest.TestCase):
                     self.assertEqual(release_audit.main(["--asset-audit", "--strict"]), 1)
 
     def test_package_scripts_validate_proxy_mirror_and_semver(self) -> None:
+        import shutil
+
+        common_sh = (REPO_ROOT / "tools/lib_release_common.sh").read_text(encoding="utf-8")
+        self.assertIn("validate_semver_version", common_sh)
         android_sh = (REPO_ROOT / "tools/package_android.sh").read_text(encoding="utf-8")
         self.assertIn("SAFE_PROXY_HOST_RE", android_sh)
         self.assertIn("SAFE_MIRROR_URL_RE", android_sh)
+        self.assertIn("validate_semver_version", android_sh)
         ios_sh = (REPO_ROOT / "tools/package_ios.sh").read_text(encoding="utf-8")
-        self.assertIn("^[0-9]+\\.[0-9]+\\.[0-9]+", ios_sh)
+        self.assertIn("validate_semver_version", ios_sh)
+        rel_sh = (REPO_ROOT / "tools/package_release.sh").read_text(encoding="utf-8")
+        self.assertIn("validate_semver_version", rel_sh)
+        self.assertIn('if [ "$DEMO" != true ]; then', rel_sh)
+
+        bash_bin = shutil.which("bash")
+        if bash_bin:
+            common_posix = (REPO_ROOT / "tools/lib_release_common.sh").as_posix()
+            proc = subprocess.run(
+                [
+                    bash_bin,
+                    "-c",
+                    (
+                        f'source "{common_posix}"\n'
+                        'validate_semver_version "0.1.1"\n'
+                        'validate_semver_version "0.2.0-rc.1"\n'
+                        '! validate_semver_version "01.0.0" 2>/dev/null\n'
+                        '! validate_semver_version "0.1.1-01" 2>/dev/null\n'
+                        '! validate_semver_version "bad/../1" 2>/dev/null\n'
+                        'echo SEMVER_OK\n'
+                    ),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
+            self.assertIn("SEMVER_OK", proc.stdout)
 
     def test_release_packager_bat_disables_delayed_expansion_and_avoids_call_on_args(self) -> None:
         bat_path = REPO_ROOT / "tools/release_packager.bat"
@@ -268,6 +309,106 @@ class ReleaseToolsTest(unittest.TestCase):
                 entries = pack_media.collect_loose_entries(root)
 
             self.assertEqual([rel for rel, _ in entries], ["Pictures/normal.png"])
+
+    def test_pack_media_prune_protects_delta_base_and_checks_utf8_len(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            im = Image.new("RGBA", (32, 32), (10, 20, 30, 255))
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            base_bytes = buf.getvalue()
+
+            patch_im = Image.new("RGBA", (8, 8), (200, 10, 10, 255))
+            patch_bytes = pack_media._encode_delta_webp(patch_im, method=6, exact=True)
+            delta_bytes = pack_media._pack_delta_blob(
+                1, "cg/unreferenced_base.png", base_bytes, 32, 32, 0, 0, 8, 8, patch_bytes
+            )
+            mapchip_base_delta = pack_media._pack_delta_blob(
+                1, "MapChip/base_tile.png", base_bytes, 32, 32, 0, 0, 8, 8, patch_bytes
+            )
+
+            src_pak = t / "src.pak"
+            pack_media.write_pak(
+                [
+                    ("cg/unreferenced_base.png", base_bytes),
+                    ("cg/live_variant.png", delta_bytes),
+                    ("MapChip/base_tile.png", base_bytes),
+                    ("cg/mapchip_variant.png", mapchip_base_delta),
+                    ("cg/dead.png", base_bytes),
+                ],
+                src_pak,
+            )
+
+            gd = t / "game_data"
+            gd.mkdir()
+            (gd / "programs.json").write_text(
+                '{"common_events": [{"commands": [{"op": 140, "strings": ["cg/live_variant.png", "cg/mapchip_variant.png"]}]}]}',
+                encoding="utf-8",
+            )
+            (gd / "database.json").write_text("{}", encoding="utf-8")
+            (gd / "map_tiles.json").write_text("{}", encoding="utf-8")
+            (gd / "manifest.json").write_text('{"assets": []}', encoding="utf-8")
+
+            # Copy-prune mode must protect existing delta base images from pruning.
+            out_copy = t / "out_copy.pak"
+            rc_copy = pack_media.main(
+                ["--from-pak", str(src_pak), "--prune-game-data", str(gd), "--out", str(out_copy)]
+            )
+            self.assertEqual(rc_copy, 0)
+            copy_entries = dict(pack_media.read_pak_entries(out_copy))
+            self.assertIn("cg/unreferenced_base.png", copy_entries)
+            self.assertIn("cg/live_variant.png", copy_entries)
+            self.assertIn("MapChip/base_tile.png", copy_entries)
+            self.assertNotIn("cg/dead.png", copy_entries)
+
+            # Lossless-prune mode must protect both unreferenced and MapChip delta bases.
+            out_lossless = t / "out_lossless.pak"
+            rc_lossless = pack_media.main(
+                ["--from-pak", str(src_pak), "--prune-game-data", str(gd), "--lossless", "--out", str(out_lossless), "--jobs", "1"]
+            )
+            self.assertEqual(rc_lossless, 0)
+            lossless_entries = dict(pack_media.read_pak_entries(out_lossless))
+            self.assertEqual(lossless_entries["cg/unreferenced_base.png"], base_bytes)
+            self.assertEqual(lossless_entries["MapChip/base_tile.png"], base_bytes)
+            self.assertIn("cg/live_variant.png", lossless_entries)
+            self.assertIn("cg/mapchip_variant.png", lossless_entries)
+            self.assertNotIn("cg/dead.png", lossless_entries)
+
+            # UTF-8 byte length validation (> 65535 bytes must be rejected even if char count <= 65535).
+            cjk_over = "cg/" + ("妹" * 25000) + ".png"
+            self.assertLessEqual(len(cjk_over), 0xFFFF)
+            self.assertGreater(len(cjk_over.encode("utf-8")), 0xFFFF)
+            self.assertFalse(pack_media._is_valid_delta_base_path(cjk_over))
+            self.assertTrue(pack_media._is_valid_delta_base_path("cg/正常_base.png"))
+
+    def test_release_audit_repo_scan_uses_git_ls_files_and_excludes_safe_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".git").mkdir()
+            (root / "custom_dir").mkdir()
+            (root / "docs/vendor").mkdir(parents=True)
+            (root / "tools").mkdir()
+            win_home = "C:" + "/Users/" + "alice/secret"
+            (root / "custom_dir/leak.txt").write_text(f"Leak: {win_home}\n", encoding="utf-8")
+            (root / "docs/vendor/NOTICE.txt").write_text(f"Ignored vendor path: {win_home}\n", encoding="utf-8")
+            (root / "tools/local_privacy_patterns.txt").write_text("LOCAL_ONLY_TOKEN\n", encoding="utf-8")
+            (root / "custom_dir/binary.png").write_bytes(b"\x89PNG\r\n\x1a\n" + win_home.encode("utf-8"))
+
+            git_stdout = b"\0".join(
+                [
+                    b"custom_dir/leak.txt",
+                    b"docs/vendor/NOTICE.txt",
+                    b"tools/local_privacy_patterns.txt",
+                    b"custom_dir/binary.png",
+                ]
+            ) + b"\0"
+            fake_proc = subprocess.CompletedProcess(["git", "ls-files", "-z"], 0, stdout=git_stdout, stderr=b"")
+            with mock.patch.object(release_audit.subprocess, "run", return_value=fake_proc):
+                leaks = release_audit.repo_scan(root)
+            self.assertEqual(len(leaks), 1, leaks)
+            self.assertIn("custom_dir/leak.txt", leaks[0])
 
 
 if __name__ == "__main__":

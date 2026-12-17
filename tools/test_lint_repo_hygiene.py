@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lint_repo_hygiene as lrh
@@ -32,6 +33,19 @@ class TestRepoHygieneLint(unittest.TestCase):
             [
                 "Data.wolf",
                 "work/all/a.json",
+                "game_data/programs.json",
+                "godot/mobile_data/manifest.json",
+                "dist/out.zip",
+                "release/pkg.zip",
+                ".recon/notes.txt",
+                "_wolfref/ref.txt",
+                "mod/patch.zip",
+                "media.pak",
+                "Map001.mps",
+                "DataBase.dat",
+                "DataBase.project",
+                "app.apk",
+                "app.ipa",
                 "output.txt",
                 "release.keystore",
                 "signing.jks",
@@ -39,10 +53,42 @@ class TestRepoHygieneLint(unittest.TestCase):
                 "profile.mobileprovision",
                 "priv.pem",
                 "secret.key",
+                "docs/vendor/secret.pak",
+                "godot/tests/fixtures/media_pack_tiny.pak",
                 "ok.py",
             ]
         )
-        self.assertEqual(len(errs), 9)
+        self.assertEqual(len(errs), 23)
+
+    def test_vendor_docs_exemption_is_restricted_to_text_docs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "docs/vendor").mkdir(parents=True)
+            (root / "docs/vendor/LICENSE.txt").write_bytes(b"MIT License\r\n")
+            (root / "docs/vendor/notes.md").write_bytes(b"MIT License\r\n")
+            (root / "docs/vendor/helper.py").write_bytes(b"# MIT License\r\n")
+            files = ["docs/vendor/LICENSE.txt", "docs/vendor/notes.md", "docs/vendor/helper.py"]
+            self.assertEqual(lrh.check_no_oss_license(root, files), [])
+            eol_errs = lrh.check_encoding_and_eol(root, files)
+            self.assertEqual(len(eol_errs), 1)
+            self.assertIn("docs/vendor/helper.py", eol_errs[0])
+
+    def test_non_git_fallback_lists_work_and_game_data(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "work/all").mkdir(parents=True)
+            (root / "game_data").mkdir(parents=True)
+            (root / "godot/core_cs").mkdir(parents=True)
+            (root / "work/all/dummy.txt").write_text("x", encoding="utf-8")
+            (root / "game_data/programs.json").write_text("{}", encoding="utf-8")
+            (root / "godot/core_cs/GameSpecificPatches.cs").write_text("/// PATCH-01\n", encoding="utf-8")
+            with mock.patch("subprocess.run", side_effect=OSError("no git")):
+                listed = lrh.list_repo_files(root)
+                self.assertIn("work/all/dummy.txt", listed)
+                self.assertIn("game_data/programs.json", listed)
+                errs = lrh.run_all_checks(root)
+            self.assertTrue(any("work/all/dummy.txt" in e for e in errs), errs)
+            self.assertTrue(any("game_data/programs.json" in e for e in errs), errs)
 
     def test_rejects_bom_and_crlf_but_allows_bat_crlf(self) -> None:
         with tempfile.TemporaryDirectory() as td:

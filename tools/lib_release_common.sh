@@ -52,6 +52,17 @@ cleanup_temp_solution() {
   fi
 }
 
+SEMVER_ERE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
+
+validate_semver_version() {
+  local version="$1"
+  if [[ ! "$version" =~ $SEMVER_ERE ]]; then
+    echo "ERROR: invalid --version '$version' (expected strict SemVer X.Y.Z[-prerelease])" >&2
+    return 2
+  fi
+  return 0
+}
+
 GODOT_EXPORT_FATAL_ERE="SCRIPT ERROR:|Parse Error:|no solution file was found|Sdk not found|Export \.NET Project: Failed|Cannot export|ERROR: Failed to export|ERROR: Project export for preset|ERROR: 导出:|BUILD FAILED"
 
 check_godot_export_log_fatal() {

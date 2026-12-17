@@ -44,7 +44,11 @@ __pycache__/
 /mod/
 /ce.txt
 *.CT
-!tools/cheat_engine/妹相随 全能修改表 v4.CT
+*.pak
+!/godot/tests/fixtures/*.pak
+*.mps
+*.dat
+*.project
 /docs/gpt调研/
 /docs/调研/
 /docs/执行计划/

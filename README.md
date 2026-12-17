@@ -117,11 +117,9 @@ Living-With-Sister-Monochrome-Fantasy/
 │   └── Lwsmf.csproj         # C# 工程项目定义文件
 ├── oracle/                  # Oracle 运行轨迹夹具与双向差分核验工具
 ├── tools/                   # 自动化门禁测试（godot_check.sh）、打包、多端构建与分析工具
-│   ├── cheat_engine/        # 逆向工程内存分析表与 618 具名变量偏移对照表
 │   ├── installer/           # Windows Inno Setup 安装包模板
 │   ├── mobile/              # Android / iOS 移动端打包与环境体检工具
-│   ├── templates/           # 自定义 2D / GLES3 导出模板构建脚本
-│   └── translation/         # 多语言本地化流水线
+│   └── templates/           # 自定义 2D / GLES3 导出模板构建脚本
 ├── .editorconfig            # 统一代码风格与缩进规范
 ├── .gitattributes           # 统一 LF 换行规则与二进制文件声明
 ├── .gitignore               # 严格的受保护商业资产与构建生成物隔离规则

@@ -27,10 +27,22 @@ CODE_COMMENT_EXTS = {".py", ".cs", ".gd", ".sh", ".kt", ".mm"}
 
 FORBIDDEN_EXTS = {
     ".wolf", ".sav", ".dump", ".tmp", ".bak",
+    ".pak", ".mps", ".dat", ".project", ".apk", ".ipa",
     ".keystore", ".jks", ".p12", ".mobileprovision", ".pem", ".key",
 }
-FORBIDDEN_PREFIXES = ("work/", "game_data/")
+ALLOWED_PAK_PREFIXES = ("godot/tests/fixtures/",)
+FORBIDDEN_PREFIXES = (
+    "work/",
+    "game_data/",
+    "godot/mobile_data/",
+    "dist/",
+    "release/",
+    ".recon/",
+    "_wolfref/",
+    "mod/",
+)
 FORBIDDEN_EXACT_NAMES = {"output.txt"}
+VENDOR_DOC_EXTS = {".md", ".txt", ".rst"}
 
 PUBLIC_DOCS_NO_OSS = {
     "README.md",
@@ -119,18 +131,26 @@ def list_repo_files(repo_root: Path) -> list[str]:
             if not path.is_file():
                 continue
             rel = path.relative_to(repo_root).as_posix()
-            if rel.startswith(
-                (".git/", ".godot/", ".recon/", "mod/", "work/", "dist/", "game_data/")
-            ):
+            if rel.startswith((".git/", ".godot/", "godot/.godot/")):
                 continue
             out.append(rel)
         return sorted(out)
 
 
+def _is_vendor_doc_text(rel: str) -> bool:
+    if not rel.startswith("docs/vendor/"):
+        return False
+    p = Path(rel)
+    ext = p.suffix.lower()
+    if ext in VENDOR_DOC_EXTS:
+        return True
+    return ext == "" and p.name.upper().startswith(("LICENSE", "COPYING", "NOTICE"))
+
+
 def check_no_oss_license(repo_root: Path, rel_files: list[str]) -> list[str]:
     errors: list[str] = []
     for rel in rel_files:
-        if rel.startswith("docs/vendor/"):
+        if _is_vendor_doc_text(rel):
             continue
         name_upper = Path(rel).name.upper()
         if name_upper.startswith(("LICENSE", "COPYING")):
@@ -148,12 +168,13 @@ def check_no_oss_license(repo_root: Path, rel_files: list[str]) -> list[str]:
 def check_no_forbidden_assets(rel_files: list[str]) -> list[str]:
     errors: list[str] = []
     for rel in rel_files:
-        if rel.startswith("docs/vendor/"):
-            continue
         p = Path(rel)
+        ext = p.suffix.lower()
         if any(rel.startswith(prefix) for prefix in FORBIDDEN_PREFIXES):
             errors.append(f"forbidden runtime/unpacked path tracked: {rel}")
-        elif p.suffix.lower() in FORBIDDEN_EXTS:
+        elif ext in FORBIDDEN_EXTS:
+            if ext == ".pak" and any(rel.startswith(prefix) for prefix in ALLOWED_PAK_PREFIXES):
+                continue
             errors.append(f"forbidden asset/temp extension tracked: {rel}")
         elif p.name in FORBIDDEN_EXACT_NAMES:
             errors.append(f"forbidden temp artifact tracked: {rel}")
@@ -163,7 +184,7 @@ def check_no_forbidden_assets(rel_files: list[str]) -> list[str]:
 def check_encoding_and_eol(repo_root: Path, rel_files: list[str]) -> list[str]:
     errors: list[str] = []
     for rel in rel_files:
-        if rel.startswith("docs/vendor/"):
+        if _is_vendor_doc_text(rel):
             continue
         p = Path(rel)
         ext = p.suffix.lower()

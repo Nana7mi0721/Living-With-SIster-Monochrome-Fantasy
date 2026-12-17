@@ -42,7 +42,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install SCons & Pillow
-        run: python -m pip install --disable-pip-version-check scons pillow
+        run: python -m pip install --disable-pip-version-check scons==4.11.1 pillow==12.3.0
 
       - name: Setup MSVC x64
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
@@ -184,7 +184,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install SCons
-        run: python -m pip install --disable-pip-version-check scons
+        run: python -m pip install --disable-pip-version-check scons==4.11.1
 
       - name: Setup JDK 17
         uses: actions/setup-java@v4
@@ -304,7 +304,7 @@ jobs:
           set -euo pipefail
           VENV_DIR="$RUNNER_TEMP/pyvenv"
           python3 -m venv "$VENV_DIR"
-          "$VENV_DIR/bin/python" -m pip install --disable-pip-version-check scons pillow
+          "$VENV_DIR/bin/python" -m pip install --disable-pip-version-check scons==4.11.1 pillow==12.3.0
           echo "PYTHON_BIN=$VENV_DIR/bin/python" >> "$GITHUB_ENV"
           echo "$VENV_DIR/bin" >> "$GITHUB_PATH"
 

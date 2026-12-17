@@ -117,11 +117,9 @@ Living-With-Sister-Monochrome-Fantasy/
 │   └── Lwsmf.csproj         # C# project definition
 ├── oracle/                  # Oracle trace fixtures and differential validation scripts
 ├── tools/                   # Automated check scripts (godot_check.sh), packaging, and tooling
-│   ├── cheat_engine/        # CE tables and 618 variable offset mappings for research
 │   ├── installer/           # Windows Inno Setup packaging scripts
 │   ├── mobile/              # Android / iOS packaging and environment verification
-│   ├── templates/           # Custom 2D / GLES3 export template pipelines
-│   └── translation/         # Localization and text extraction pipeline
+│   └── templates/           # Custom 2D / GLES3 export template pipelines
 ├── .editorconfig            # Code style and indentation guidelines
 ├── .gitattributes           # Git line ending normalization (LF)
 ├── .gitignore               # Strict commercial asset & build artifact isolation
