@@ -188,4 +188,37 @@ public sealed class Round5PresentationAuditTests
         Assert.Contains("StagingFailureKind", stagingSrc, StringComparison.Ordinal);
         Assert.Contains("GetPullTempDirectory", stagingSrc, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Presentation_IosFilePickerBridge_And_Utf8FilenameContract_MatchCrossPlatformSpec()
+    {
+        string godotRoot = FindGodotRoot();
+        string presDir = Path.Combine(godotRoot, "presentation");
+
+        string bridgeSrc = File.ReadAllText(Path.Combine(presDir, "IosFilePickerBridge.cs"));
+        Assert.DoesNotContain("_emptyResult", bridgeSrc, StringComparison.Ordinal);
+        Assert.Contains("dict.MakeReadOnly();", bridgeSrc, StringComparison.Ordinal);
+        Assert.Contains("private readonly object _syncLock = new();", bridgeSrc, StringComparison.Ordinal);
+        Assert.Contains("lock (_syncLock)", bridgeSrc, StringComparison.Ordinal);
+        Assert.Contains("TryRegisterDllImportResolver(", bridgeSrc, StringComparison.Ordinal);
+        Assert.Contains("catch (InvalidOperationException)", bridgeSrc, StringComparison.Ordinal);
+        Assert.Contains("ArgumentException or PlatformNotSupportedException or NotSupportedException", bridgeSrc, StringComparison.Ordinal);
+
+        string stagingSrc = File.ReadAllText(Path.Combine(presDir, "ImportStagingQueue.cs"));
+        Assert.Contains("private const int MaxFileNameUtf8Bytes = 200;", stagingSrc, StringComparison.Ordinal);
+        Assert.Contains("TruncateUtf8Runes(", stagingSrc, StringComparison.Ordinal);
+        Assert.Contains("Rune.DecodeFromUtf16", stagingSrc, StringComparison.Ordinal);
+        Assert.Contains("Encoding.UTF8.GetByteCount", stagingSrc, StringComparison.Ordinal);
+
+        // Verify iOS and Android native sanitizers share the exact 200 UTF-8 byte cap.
+        string iosSrc = File.ReadAllText(Path.Combine(godotRoot, "platform", "ios", "LwsmfIosFilePicker.mm"));
+        Assert.Contains("kMaxFilenameUtf8Bytes = 200", iosSrc, StringComparison.Ordinal);
+        Assert.Contains("LwsmfTruncateUtf8Scalars", iosSrc, StringComparison.Ordinal);
+
+        string androidPolicySrc = File.ReadAllText(Path.Combine(
+            godotRoot, "addons", "lwsmf_android_importer", "android_plugin",
+            "src", "main", "java", "com", "lwsmf", "remake", "importer", "StagingSecurityPolicy.kt"));
+        Assert.Contains("MAX_DISPLAY_NAME_UTF8_BYTES = 200", androidPolicySrc, StringComparison.Ordinal);
+        Assert.Contains("truncateUtf8Scalars", androidPolicySrc, StringComparison.Ordinal);
+    }
 }

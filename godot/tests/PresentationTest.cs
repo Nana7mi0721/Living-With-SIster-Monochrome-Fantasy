@@ -1418,6 +1418,60 @@ public partial class PresentationTest : Node
         Check(ImportStagingQueue.TrySanitizeFileName("save_01.tar.gz", out _, out _),
             "TrySanitizeFileName must allow safe multi-extension filename");
 
+        static bool IsValidUtf16String(string s)
+        {
+            for (int idx = 0; idx < s.Length;)
+            {
+                if (System.Text.Rune.DecodeFromUtf16(s.AsSpan(idx), out _, out int consumed) != System.Buffers.OperationStatus.Done)
+                {
+                    return false;
+                }
+                idx += consumed;
+            }
+            return true;
+        }
+
+        string cjkRaw = string.Concat(System.Linq.Enumerable.Repeat("存档文件", 30)) + ".rpgsave";
+        Check(ImportStagingQueue.TrySanitizeFileName(cjkRaw, out string cjkSafe, out string cjkErr)
+              && Encoding.UTF8.GetByteCount(cjkSafe) <= 200
+              && cjkSafe.EndsWith(".rpgsave", StringComparison.Ordinal)
+              && IsValidUtf16String(cjkSafe),
+            $"TrySanitizeFileName must truncate 120 CJK chars <= 200 UTF-8 bytes preserving .rpgsave: {cjkErr}");
+
+        string emojiRaw = string.Concat(System.Linq.Enumerable.Repeat("\uD83D\uDE00", 80)) + ".sav";
+        Check(ImportStagingQueue.TrySanitizeFileName(emojiRaw, out string emojiSafe, out string emojiErr)
+              && Encoding.UTF8.GetByteCount(emojiSafe) == 200
+              && emojiSafe.EndsWith(".sav", StringComparison.Ordinal)
+              && IsValidUtf16String(emojiSafe),
+            $"TrySanitizeFileName must truncate 80 emojis to 200 UTF-8 bytes preserving .sav and surrogate pairs: {emojiErr}");
+
+        string unpairedRaw = "save_\uD83D_01.sav";
+        Check(ImportStagingQueue.TrySanitizeFileName(unpairedRaw, out string unpairedSafe, out _)
+              && IsValidUtf16String(unpairedSafe)
+              && unpairedSafe == "save__01.sav",
+            "TrySanitizeFileName must strip unpaired surrogates cleanly");
+
+        string hugeExtRaw = "a." + new string('x', 240);
+        Check(ImportStagingQueue.TrySanitizeFileName(hugeExtRaw, out string hugeExtSafe, out _)
+              && Encoding.UTF8.GetByteCount(hugeExtSafe) <= 200,
+            "TrySanitizeFileName must truncate ultra-long extensions <= 200 UTF-8 bytes");
+
+        using (var iosBridge = new IosFilePickerBridge())
+        {
+            Godot.Collections.Dictionary empty1 = iosBridge.PollResult();
+            Godot.Collections.Dictionary empty2 = iosBridge.PollResult();
+            Check(empty1.Count == 0 && empty1.IsReadOnly,
+                "IosFilePickerBridge.PollResult must return a read-only empty dictionary");
+            Check(!ReferenceEquals(empty1, empty2),
+                "IosFilePickerBridge.PollResult must not return a shared mutable dictionary instance");
+            Check(IosFilePickerBridge.TryRegisterDllImportResolver(() => throw new InvalidOperationException("dup"), out bool alreadyReg, out string regErr)
+                  && alreadyReg && string.IsNullOrEmpty(regErr),
+                "TryRegisterDllImportResolver must handle duplicate resolver InvalidOperationException");
+            Check(!IosFilePickerBridge.TryRegisterDllImportResolver(() => throw new PlatformNotSupportedException("unsupported"), out bool alreadyReg2, out string regErr2)
+                  && !alreadyReg2 && regErr2.Contains("unsupported", StringComparison.Ordinal),
+                "TryRegisterDllImportResolver must catch PlatformNotSupportedException cleanly");
+        }
+
         string quotaRoot = Path.Combine(Path.GetTempPath(), "lwsmf-r4-quota-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(quotaRoot);
         try

@@ -18,6 +18,7 @@ import org.godotengine.godot.plugin.UsedByGodot
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.OutputStream
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -83,6 +84,33 @@ internal class IoExecutorLifecycle(
         synchronized(ioExecutorLock) {
             return ioExecutor
         }
+    }
+}
+
+internal object AndroidExportHelpers {
+    fun tryResolveCanonicalSourcePath(
+        sourceFile: File,
+        canonicalizer: (File) -> String = { it.canonicalPath },
+        onError: (String) -> Unit,
+    ): String? {
+        return try {
+            canonicalizer(sourceFile)
+        } catch (e: Exception) {
+            val detail = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+            onError("读取导出源文件路径失败：$detail")
+            null
+        }
+    }
+
+    fun openOutputStreamWithFallback(
+        openWithMode: (String) -> OutputStream?,
+    ): OutputStream {
+        val stream = try {
+            openWithMode("wt")
+        } catch (_: Exception) {
+            null
+        } ?: openWithMode("w")
+        return stream ?: throw IllegalStateException("openOutputStream returned null")
     }
 }
 
@@ -264,7 +292,10 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
         val appCtx = activeActivity.applicationContext
         val safeName = StagingSecurityPolicy.sanitizeDisplayName(displayName, 0, null)
         val mimeType = StagingSecurityPolicy.mimeTypeForExportName(safeName)
-        val pending = PendingLocalExport(sourceFile.canonicalPath, safeName, mimeType)
+        val canonicalSourcePath = AndroidExportHelpers.tryResolveCanonicalSourcePath(sourceFile) { reason ->
+            emitSaveExportFailed(reason)
+        } ?: return false
+        val pending = PendingLocalExport(canonicalSourcePath, safeName, mimeType)
         pendingLocalExport.set(pending)
 
         val createDocIntent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
@@ -356,9 +387,9 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
         }
         try {
             val resolver = context.contentResolver
-            val out = resolver.openOutputStream(destUri, "wt")
-                ?: resolver.openOutputStream(destUri, "w")
-                ?: throw IllegalStateException("openOutputStream returned null")
+            val out = AndroidExportHelpers.openOutputStreamWithFallback { mode ->
+                resolver.openOutputStream(destUri, mode)
+            }
             out.use { target ->
                 FileInputStream(sourceFile).use { input ->
                     val buf = ByteArray(STREAM_BUFFER_SIZE)

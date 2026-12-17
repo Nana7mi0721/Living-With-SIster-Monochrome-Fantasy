@@ -20,6 +20,7 @@ internal object StagingSecurityPolicy {
     const val MAX_ZIP_ENTRIES = 1024
     const val MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES = 256L * 1024L * 1024L
     const val MIN_FREE_BYTES_UNKNOWN_SIZE = 64L * 1024L * 1024L
+    const val MAX_DISPLAY_NAME_UTF8_BYTES = 200
 
     data class StagedFileEntry(
         val stagingPath: String,
@@ -69,34 +70,80 @@ internal object StagingSecurityPolicy {
         }
 
         val cleanedBuilder = StringBuilder(leaf.length)
-        for (ch in leaf) {
-            val code = ch.code
-            if (code < 0x20 || code == 0x7F || ch in "<>:\"/\\|?*") {
+        var idx = 0
+        while (idx < leaf.length) {
+            val cp = leaf.codePointAt(idx)
+            val charCount = Character.charCount(cp)
+            if (Character.isSurrogate(leaf[idx]) && charCount == 1) {
+                idx += 1
+                continue
+            }
+            if (cp < 0x20 || cp == 0x7F || (cp < 0x80 && cp.toChar() in "<>:\"/\\|?*")) {
                 cleanedBuilder.append('_')
             } else {
-                cleanedBuilder.append(ch)
+                cleanedBuilder.appendCodePoint(cp)
             }
+            idx += charCount
         }
         var cleaned = cleanedBuilder.toString().trim().trim('.')
         if (cleaned.isEmpty() || cleaned == "." || cleaned == ".." || cleaned.contains("..")) {
             return fallback
         }
 
-        if (cleaned.length > 120) {
+        if (cleaned.toByteArray(Charsets.UTF_8).size > MAX_DISPLAY_NAME_UTF8_BYTES) {
             val dotIdx = cleaned.lastIndexOf('.')
-            val extLen = if (dotIdx in 1 until cleaned.length - 1) cleaned.length - dotIdx else 0
-            if (extLen in 2..32 && dotIdx >= 1) {
+            if (dotIdx in 1 until cleaned.length - 1) {
                 val ext = cleaned.substring(dotIdx)
-                val stemMax = (120 - ext.length).coerceAtMost(dotIdx)
-                cleaned = cleaned.substring(0, stemMax) + ext
-            } else {
-                cleaned = cleaned.substring(0, 120).trimEnd('.')
-                if (cleaned.isEmpty()) {
-                    return fallback
+                val extBytes = ext.toByteArray(Charsets.UTF_8).size
+                if (extBytes in 2..32) {
+                    val stem = cleaned.substring(0, dotIdx)
+                    val cutStem = truncateUtf8Scalars(stem, MAX_DISPLAY_NAME_UTF8_BYTES - extBytes).trimEnd('.')
+                    cleaned = if (cutStem.isNotEmpty()) {
+                        cutStem + ext
+                    } else {
+                        truncateUtf8Scalars(cleaned, MAX_DISPLAY_NAME_UTF8_BYTES).trimEnd('.')
+                    }
+                } else {
+                    cleaned = truncateUtf8Scalars(cleaned, MAX_DISPLAY_NAME_UTF8_BYTES).trimEnd('.')
                 }
+            } else {
+                cleaned = truncateUtf8Scalars(cleaned, MAX_DISPLAY_NAME_UTF8_BYTES).trimEnd('.')
+            }
+            if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
+                return fallback
             }
         }
         return cleaned
+    }
+
+    private fun truncateUtf8Scalars(input: String, maxBytes: Int): String {
+        if (maxBytes <= 0 || input.isEmpty()) {
+            return ""
+        }
+        val out = StringBuilder(input.length.coerceAtMost(maxBytes))
+        var usedBytes = 0
+        var i = 0
+        while (i < input.length) {
+            val cp = input.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            if (Character.isSurrogate(input[i]) && charCount == 1) {
+                i += 1
+                continue
+            }
+            val cpUtf8Bytes = when {
+                cp <= 0x7F -> 1
+                cp <= 0x7FF -> 2
+                cp <= 0xFFFF -> 3
+                else -> 4
+            }
+            if (usedBytes + cpUtf8Bytes > maxBytes) {
+                break
+            }
+            out.appendCodePoint(cp)
+            usedBytes += cpUtf8Bytes
+            i += charCount
+        }
+        return out.toString()
     }
 
     private fun extensionForMime(mimeType: String?): String {

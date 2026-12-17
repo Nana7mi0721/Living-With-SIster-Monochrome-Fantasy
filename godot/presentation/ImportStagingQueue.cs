@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
@@ -145,7 +146,7 @@ public partial class ImportStagingQueue : RefCounted
 
     private const int StreamCopyBufferBytes = 65536;
     private const int MagicHeadBufferBytes = 4096;
-    private const int MaxFileNameLength = 180;
+    private const int MaxFileNameUtf8Bytes = 200;
     private const long DiskRecheckIntervalBytes = 1024L * 1024L;
     private const long ReservationQuantumBytes = 1024L * 1024L;
     internal const long MinimumDiskHeadroomBytes = 4096L;
@@ -1314,6 +1315,37 @@ public partial class ImportStagingQueue : RefCounted
         }
     }
 
+    private static string TruncateUtf8Runes(string input, int maxBytes)
+    {
+        if (maxBytes <= 0 || string.IsNullOrEmpty(input))
+        {
+            return "";
+        }
+
+        var sb = new StringBuilder(Math.Min(input.Length, maxBytes));
+        Span<char> runeBuf = stackalloc char[2];
+        int usedBytes = 0;
+        int i = 0;
+        while (i < input.Length)
+        {
+            if (Rune.DecodeFromUtf16(input.AsSpan(i), out Rune rune, out int consumed) != OperationStatus.Done)
+            {
+                i += Math.Max(1, consumed);
+                continue;
+            }
+            int utf8Bytes = rune.Utf8SequenceLength;
+            if (usedBytes + utf8Bytes > maxBytes)
+            {
+                break;
+            }
+            int written = rune.EncodeToUtf16(runeBuf);
+            sb.Append(runeBuf[..written]);
+            usedBytes += utf8Bytes;
+            i += consumed;
+        }
+        return sb.ToString();
+    }
+
     public static bool TrySanitizeFileName(string? rawName, out string safeName, out string error)
     {
         safeName = "";
@@ -1346,16 +1378,68 @@ public partial class ImportStagingQueue : RefCounted
         }
 
         string candidate = rawName.Trim();
-        if (candidate.Length == 0 || candidate.Length > MaxFileNameLength)
+        if (candidate.Length == 0)
         {
-            error = $"文件名长度无效（允许 1..{MaxFileNameLength} 字符）";
+            error = "文件名不能为空";
             return false;
+        }
+
+        bool hasUnpairedSurrogate = false;
+        for (int i = 0; i < candidate.Length;)
+        {
+            if (Rune.DecodeFromUtf16(candidate.AsSpan(i), out _, out int consumed) != OperationStatus.Done)
+            {
+                hasUnpairedSurrogate = true;
+                break;
+            }
+            i += consumed;
+        }
+        if (hasUnpairedSurrogate)
+        {
+            candidate = TruncateUtf8Runes(candidate, int.MaxValue).Trim().TrimEnd('.');
+            if (candidate.Length == 0 || candidate is "." or "..")
+            {
+                error = "文件名包含无效的 Unicode 字符";
+                return false;
+            }
         }
 
         if (candidate is "." or ".." || candidate.EndsWith('.'))
         {
             error = "文件名不能为 . / .. 或以点号结尾";
             return false;
+        }
+
+        if (Encoding.UTF8.GetByteCount(candidate) > MaxFileNameUtf8Bytes)
+        {
+            int dotIdx = candidate.LastIndexOf('.');
+            if (dotIdx > 0 && dotIdx < candidate.Length - 1)
+            {
+                string ext = candidate[dotIdx..];
+                int extBytes = Encoding.UTF8.GetByteCount(ext);
+                if (extBytes is >= 2 and <= 32)
+                {
+                    string stem = candidate[..dotIdx];
+                    string cutStem = TruncateUtf8Runes(stem, MaxFileNameUtf8Bytes - extBytes).TrimEnd('.');
+                    candidate = cutStem.Length > 0
+                        ? cutStem + ext
+                        : TruncateUtf8Runes(candidate, MaxFileNameUtf8Bytes).TrimEnd('.');
+                }
+                else
+                {
+                    candidate = TruncateUtf8Runes(candidate, MaxFileNameUtf8Bytes).TrimEnd('.');
+                }
+            }
+            else
+            {
+                candidate = TruncateUtf8Runes(candidate, MaxFileNameUtf8Bytes).TrimEnd('.');
+            }
+
+            if (candidate.Length == 0 || candidate is "." or ".." || candidate.EndsWith('.'))
+            {
+                error = $"文件名截断后无效（UTF-8 上限 {MaxFileNameUtf8Bytes} 字节）";
+                return false;
+            }
         }
 
         int firstDot = candidate.IndexOf('.');

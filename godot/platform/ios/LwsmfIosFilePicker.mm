@@ -96,7 +96,48 @@ static NSMutableDictionary<NSString *, NSNumber *> *sRecentHandledUrls = nil;
 static NSMutableDictionary<NSString *, NSValue *> *sOriginalImps = nil;
 static NSMutableSet<NSString *> *sHookedClassSelectors = nil;
 
+static NSString *LwsmfTruncateUtf8Scalars(NSString *input, NSUInteger maxBytes) {
+    if (input == nil || input.length == 0 || maxBytes == 0) {
+        return @"";
+    }
+    NSMutableString *out = [NSMutableString stringWithCapacity:MIN(input.length, maxBytes)];
+    NSUInteger usedBytes = 0;
+    NSUInteger i = 0;
+    NSUInteger len = input.length;
+    while (i < len) {
+        unichar c1 = [input characterAtIndex:i];
+        uint32_t cp = c1;
+        NSUInteger step = 1;
+        if (c1 >= 0xD800 && c1 <= 0xDBFF) {
+            if (i + 1 < len) {
+                unichar c2 = [input characterAtIndex:(i + 1)];
+                if (c2 >= 0xDC00 && c2 <= 0xDFFF) {
+                    cp = 0x10000u + (((uint32_t)(c1 - 0xD800) << 10) | (uint32_t)(c2 - 0xDC00));
+                    step = 2;
+                } else {
+                    i += 1;
+                    continue;
+                }
+            } else {
+                break;
+            }
+        } else if (c1 >= 0xDC00 && c1 <= 0xDFFF) {
+            i += 1;
+            continue;
+        }
+        NSUInteger cpBytes = (cp <= 0x7Fu) ? 1 : (cp <= 0x7FFu ? 2 : (cp <= 0xFFFFu ? 3 : 4));
+        if (usedBytes + cpBytes > maxBytes) {
+            break;
+        }
+        [out appendString:[input substringWithRange:NSMakeRange(i, step)]];
+        usedBytes += cpBytes;
+        i += step;
+    }
+    return out;
+}
+
 static NSString *LwsmfSanitizeFilename(NSString *rawName, NSString *fallback) {
+    static constexpr NSUInteger kMaxFilenameUtf8Bytes = 200;
     if (rawName == nil || rawName.length == 0) {
         return fallback;
     }
@@ -125,16 +166,35 @@ static NSString *LwsmfSanitizeFilename(NSString *rawName, NSString *fallback) {
     if (trimmed.length == 0 || [trimmed isEqualToString:@"."] || [trimmed isEqualToString:@".."]) {
         return fallback;
     }
-    if (trimmed.length > 200) {
-        NSString *ext = trimmed.pathExtension;
-        NSString *stem = [trimmed stringByDeletingPathExtension];
-        if (ext.length > 0 && ext.length < 32) {
-            NSUInteger maxStem = 200 - 1 - ext.length;
-            NSString *cutStem = stem.length > maxStem ? [stem substringToIndex:maxStem] : stem;
-            trimmed = [NSString stringWithFormat:@"%@.%@", cutStem, ext];
+    // Strip any unpaired UTF-16 surrogates even when total length is small.
+    NSUInteger utf8Bytes = [trimmed lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    if (utf8Bytes == 0) {
+        trimmed = LwsmfTruncateUtf8Scalars(trimmed, kMaxFilenameUtf8Bytes);
+        utf8Bytes = [trimmed lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    }
+    if (utf8Bytes > kMaxFilenameUtf8Bytes) {
+        NSRange dotRange = [trimmed rangeOfString:@"." options:NSBackwardsSearch];
+        if (dotRange.location != NSNotFound && dotRange.location > 0 && dotRange.location + 1 < trimmed.length) {
+            NSString *ext = [trimmed substringFromIndex:dotRange.location];
+            NSUInteger extBytes = [ext lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+            if (extBytes >= 2 && extBytes <= 32) {
+                NSString *stem = [trimmed substringToIndex:dotRange.location];
+                NSString *cutStem = LwsmfTruncateUtf8Scalars(stem, kMaxFilenameUtf8Bytes - extBytes);
+                if (cutStem.length > 0) {
+                    trimmed = [cutStem stringByAppendingString:ext];
+                } else {
+                    trimmed = LwsmfTruncateUtf8Scalars(trimmed, kMaxFilenameUtf8Bytes);
+                }
+            } else {
+                trimmed = LwsmfTruncateUtf8Scalars(trimmed, kMaxFilenameUtf8Bytes);
+            }
         } else {
-            trimmed = [trimmed substringToIndex:200];
+            trimmed = LwsmfTruncateUtf8Scalars(trimmed, kMaxFilenameUtf8Bytes);
         }
+    }
+    trimmed = [trimmed stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0 || [trimmed isEqualToString:@"."] || [trimmed isEqualToString:@".."]) {
+        return fallback;
     }
     return trimmed;
 }
@@ -157,15 +217,35 @@ static BOOL LwsmfIsSafeBatchId(NSString *batchId) {
     return YES;
 }
 
+static NSString *LwsmfNormalizeVarPrefix(NSString *path) {
+    if (path == nil || path.length == 0) {
+        return path;
+    }
+    NSString *std = path.stringByStandardizingPath;
+    if ([std isEqualToString:@"/var"]) {
+        return @"/private/var";
+    }
+    if ([std hasPrefix:@"/var/"]) {
+        return [@"/private" stringByAppendingString:std];
+    }
+    if ([std isEqualToString:@"/tmp"]) {
+        return @"/private/tmp";
+    }
+    if ([std hasPrefix:@"/tmp/"]) {
+        return [@"/private" stringByAppendingString:std];
+    }
+    return std;
+}
+
 static NSString *LwsmfCanonicalizePath(NSString *path) {
     if (path == nil || path.length == 0) {
         return nil;
     }
     char resolved[PATH_MAX];
     if (realpath(path.fileSystemRepresentation, resolved) != nullptr) {
-        return [NSString stringWithUTF8String:resolved];
+        return LwsmfNormalizeVarPrefix([NSString stringWithUTF8String:resolved]);
     }
-    return path.stringByStandardizingPath;
+    return LwsmfNormalizeVarPrefix(path);
 }
 
 static NSString *LwsmfStagingRootDir() {
@@ -207,10 +287,12 @@ static BOOL LwsmfPathEqualsOrInsideDir(NSString *candidate, NSString *dir) {
     if (candidate == nil || dir == nil || dir.length == 0) {
         return NO;
     }
-    if ([candidate isEqualToString:dir]) {
+    NSString *normCand = LwsmfNormalizeVarPrefix(candidate);
+    NSString *normDir = LwsmfNormalizeVarPrefix(dir);
+    if ([normCand isEqualToString:normDir]) {
         return YES;
     }
-    return [candidate hasPrefix:[dir stringByAppendingString:@"/"]];
+    return [normCand hasPrefix:[normDir stringByAppendingString:@"/"]];
 }
 
 static NSString *LwsmfPendingManifestPath(NSString *stagingRoot) {
@@ -220,44 +302,89 @@ static NSString *LwsmfPendingManifestPath(NSString *stagingRoot) {
     return [stagingRoot stringByAppendingPathComponent:@"pending_imports.json"];
 }
 
-static void LwsmfLoadPendingBatchesLocked() {
+static BOOL LwsmfLoadPendingBatchesLocked() {
     if (sPendingBatchesLoaded) {
-        return;
+        return YES;
     }
-    sPendingBatchesLoaded = YES;
-    sPendingBatches = [NSMutableArray array];
+    if (sPendingBatches == nil) {
+        sPendingBatches = [NSMutableArray array];
+    }
 
     NSString *manifestPath = LwsmfPendingManifestPath(LwsmfStagingRootDir());
     if (manifestPath == nil) {
-        return;
+        return NO;
     }
-    NSData *data = [NSData dataWithContentsOfFile:manifestPath];
-    if (data == nil || data.length == 0) {
-        return;
+
+    int fd = open(manifestPath.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            sPendingBatches = [NSMutableArray array];
+            sPendingBatchesLoaded = YES;
+            return YES;
+        }
+        return NO;
     }
-    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-    NSArray *items = nil;
-    if ([parsed isKindOfClass:[NSArray class]]) {
-        items = (NSArray *)parsed;
-    } else if ([parsed isKindOfClass:[NSDictionary class]]) {
-        id batchesObj = ((NSDictionary *)parsed)[@"batches"];
-        if ([batchesObj isKindOfClass:[NSArray class]]) {
-            items = (NSArray *)batchesObj;
+
+    static constexpr size_t kMaxManifestReadBytes = 16U * 1024U * 1024U;
+    NSMutableData *data = [NSMutableData data];
+    uint8_t buf[8192];
+    BOOL readOk = YES;
+    while (true) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            readOk = NO;
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        if (data.length + (NSUInteger)n > kMaxManifestReadBytes) {
+            readOk = NO;
+            break;
+        }
+        [data appendBytes:buf length:(NSUInteger)n];
+    }
+    close(fd);
+
+    if (!readOk) {
+        return NO;
+    }
+
+    NSMutableArray<NSDictionary *> *loaded = [NSMutableArray array];
+    if (data.length > 0) {
+        NSError *jsonErr = nil;
+        id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonErr];
+        if (jsonErr == nil && parsed != nil) {
+            NSArray *items = nil;
+            if ([parsed isKindOfClass:[NSArray class]]) {
+                items = (NSArray *)parsed;
+            } else if ([parsed isKindOfClass:[NSDictionary class]]) {
+                id batchesObj = ((NSDictionary *)parsed)[@"batches"];
+                if ([batchesObj isKindOfClass:[NSArray class]]) {
+                    items = (NSArray *)batchesObj;
+                }
+            }
+            if (items != nil) {
+                for (id entry in items) {
+                    if (![entry isKindOfClass:[NSDictionary class]]) {
+                        continue;
+                    }
+                    NSDictionary *dict = (NSDictionary *)entry;
+                    id batchId = dict[@"batch_id"];
+                    if ([batchId isKindOfClass:[NSString class]] && LwsmfIsSafeBatchId((NSString *)batchId)) {
+                        [loaded addObject:dict];
+                    }
+                }
+            }
         }
     }
-    if (items == nil) {
-        return;
-    }
-    for (id entry in items) {
-        if (![entry isKindOfClass:[NSDictionary class]]) {
-            continue;
-        }
-        NSDictionary *dict = (NSDictionary *)entry;
-        id batchId = dict[@"batch_id"];
-        if ([batchId isKindOfClass:[NSString class]] && LwsmfIsSafeBatchId((NSString *)batchId)) {
-            [sPendingBatches addObject:dict];
-        }
-    }
+
+    sPendingBatches = loaded;
+    sPendingBatchesLoaded = YES;
+    return YES;
 }
 
 static BOOL LwsmfSavePendingBatchesLocked() {
@@ -326,14 +453,20 @@ static void LwsmfScheduleStagingOrphanCleanupOnce() {
                     return;
                 }
                 NSMutableSet<NSString *> *activeBatchIds = [NSMutableSet set];
+                BOOL loadedOk = NO;
                 @synchronized(LwsmfStagingLock()) {
-                    LwsmfLoadPendingBatchesLocked();
-                    for (NSDictionary *batch in sPendingBatches) {
-                        id bid = batch[@"batch_id"];
-                        if ([bid isKindOfClass:[NSString class]]) {
-                            [activeBatchIds addObject:(NSString *)bid];
+                    loadedOk = LwsmfLoadPendingBatchesLocked();
+                    if (loadedOk) {
+                        for (NSDictionary *batch in sPendingBatches) {
+                            id bid = batch[@"batch_id"];
+                            if ([bid isKindOfClass:[NSString class]]) {
+                                [activeBatchIds addObject:(NSString *)bid];
+                            }
                         }
                     }
+                }
+                if (!loadedOk) {
+                    return;
                 }
 
                 NSFileManager *fm = [[NSFileManager alloc] init];
@@ -537,6 +670,277 @@ static NSString *LwsmfRedactIosSandboxPaths(NSString *raw) {
     return redacted;
 }
 
+struct LwsmfStreamCopyResult {
+    BOOL ok = NO;
+    BOOL zeroBytes = NO;
+    BOOL batchLimitExceeded = NO;
+    uint64_t totalRead = 0;
+    uint8_t header[64] = {};
+    size_t headerLen = 0;
+    uint8_t sha256[CC_SHA256_DIGEST_LENGTH] = {};
+    NSString *resolvedSrcPath = nil;
+    NSString *failureReason = nil;
+};
+
+static BOOL LwsmfStreamCopyLocalFile(
+    NSString *srcPath,
+    NSString *destPath,
+    NSString *destParentDir,
+    NSString *displayLabel,
+    NSString *canonicalStagingRoot,
+    NSString *canonicalLibraryDir,
+    NSString *canonicalDocumentsDir,
+    NSString *canonicalInboxDir,
+    NSString *canonicalForbiddenDestRoot,
+    uint64_t maxAllowedBytes,
+    BOOL computeSha256,
+    LwsmfStreamCopyResult *outResult)
+{
+    if (srcPath == nil || srcPath.length == 0 || destPath == nil || destPath.length == 0) {
+        if (outResult != nullptr) {
+            outResult->failureReason = @"invalid source or destination path";
+        }
+        return NO;
+    }
+
+    int srcFd = open(srcPath.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (srcFd < 0) {
+        if (outResult != nullptr) {
+            outResult->failureReason = [NSString stringWithFormat:@"failed to open source stream for %@", displayLabel];
+        }
+        return NO;
+    }
+
+    struct stat st {};
+    if (fstat(srcFd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(srcFd);
+        if (outResult != nullptr) {
+            outResult->failureReason = [NSString stringWithFormat:@"rejected non-regular source file: %@", displayLabel];
+        }
+        return NO;
+    }
+
+    if (st.st_size <= 0) {
+        close(srcFd);
+        if (outResult != nullptr) {
+            outResult->zeroBytes = YES;
+            outResult->failureReason = [NSString stringWithFormat:@"rejected empty file: %@", displayLabel];
+        }
+        return NO;
+    }
+
+    uint64_t fileBytes = (uint64_t)st.st_size;
+    if (fileBytes > kLwsmfMaxImportBytes) {
+        close(srcFd);
+        if (outResult != nullptr) {
+            outResult->failureReason = [NSString stringWithFormat:@"rejected oversized file (%llu bytes): %@",
+                (unsigned long long)fileBytes, displayLabel];
+        }
+        return NO;
+    }
+    if (fileBytes > maxAllowedBytes) {
+        close(srcFd);
+        if (outResult != nullptr) {
+            outResult->batchLimitExceeded = YES;
+            outResult->failureReason = [NSString stringWithFormat:@"batch cumulative size exceeded 256 MiB limit: %@", displayLabel];
+        }
+        return NO;
+    }
+
+    char fdPathBuf[PATH_MAX] = {};
+    if (fcntl(srcFd, F_GETPATH, fdPathBuf) != 0) {
+        close(srcFd);
+        if (outResult != nullptr) {
+            outResult->failureReason = [NSString stringWithFormat:@"failed to resolve descriptor path for %@", displayLabel];
+        }
+        return NO;
+    }
+    NSString *resolvedSrc = LwsmfNormalizeVarPrefix([NSString stringWithUTF8String:fdPathBuf]);
+    if (resolvedSrc == nil || resolvedSrc.length == 0) {
+        close(srcFd);
+        if (outResult != nullptr) {
+            outResult->failureReason = [NSString stringWithFormat:@"invalid descriptor path for %@", displayLabel];
+        }
+        return NO;
+    }
+
+    if (LwsmfPathEqualsOrInsideDir(resolvedSrc, canonicalStagingRoot)) {
+        close(srcFd);
+        if (outResult != nullptr) {
+            outResult->failureReason = @"rejected self-staging url";
+        }
+        return NO;
+    }
+    if (LwsmfPathEqualsOrInsideDir(resolvedSrc, canonicalLibraryDir)) {
+        close(srcFd);
+        if (outResult != nullptr) {
+            outResult->failureReason = @"rejected self-library sandbox url";
+        }
+        return NO;
+    }
+    if (LwsmfPathEqualsOrInsideDir(resolvedSrc, canonicalDocumentsDir) &&
+        !LwsmfPathEqualsOrInsideDir(resolvedSrc, canonicalInboxDir)) {
+        close(srcFd);
+        if (outResult != nullptr) {
+            outResult->failureReason = @"rejected self-documents sandbox url";
+        }
+        return NO;
+    }
+    if (LwsmfPathEqualsOrInsideDir(resolvedSrc, canonicalForbiddenDestRoot)) {
+        close(srcFd);
+        if (outResult != nullptr) {
+            outResult->failureReason = @"rejected destination self-reference";
+        }
+        return NO;
+    }
+
+    if (!LwsmfCheckAvailableDiskSpace(destParentDir, fileBytes)) {
+        close(srcFd);
+        if (outResult != nullptr) {
+            outResult->failureReason = [NSString stringWithFormat:@"insufficient disk space for %@", displayLabel];
+        }
+        return NO;
+    }
+
+    int dstFd = open(destPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (dstFd < 0) {
+        close(srcFd);
+        if (outResult != nullptr) {
+            outResult->failureReason = [NSString stringWithFormat:@"failed to create staging file for %@", displayLabel];
+        }
+        return NO;
+    }
+
+    uint8_t *chunk = (uint8_t *)malloc(kLwsmfStreamChunkBytes);
+    if (chunk == nullptr) {
+        close(srcFd);
+        close(dstFd);
+        unlink(destPath.fileSystemRepresentation);
+        if (outResult != nullptr) {
+            outResult->failureReason = @"out of memory allocating stream buffer";
+        }
+        return NO;
+    }
+
+    CC_SHA256_CTX shaCtx;
+    if (computeSha256) {
+        CC_SHA256_Init(&shaCtx);
+    }
+    uint8_t header[64] = {};
+    size_t headerLen = 0;
+    uint64_t totalRead = 0;
+    uint64_t hardLimit = kLwsmfMaxImportBytes;
+    BOOL limitResolved = NO;
+    BOOL streamOk = YES;
+    NSString *failReason = nil;
+
+    while (true) {
+        ssize_t nread = read(srcFd, chunk, kLwsmfStreamChunkBytes);
+        if (nread < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            streamOk = NO;
+            failReason = [NSString stringWithFormat:@"failed to read source stream for %@", displayLabel];
+            break;
+        }
+        if (nread == 0) {
+            break;
+        }
+
+        if (headerLen < sizeof(header)) {
+            size_t toCopy = sizeof(header) - headerLen;
+            if ((size_t)nread < toCopy) {
+                toCopy = (size_t)nread;
+            }
+            memcpy(header + headerLen, chunk, toCopy);
+            headerLen += toCopy;
+        }
+
+        if (!limitResolved && headerLen >= 4) {
+            hardLimit = LwsmfIsZipMagic(header, headerLen) ? kLwsmfMaxImportBytes : kLwsmfMaxSingleSaveBytes;
+            limitResolved = YES;
+            if (fileBytes > hardLimit) {
+                streamOk = NO;
+                failReason = [NSString stringWithFormat:@"rejected oversized file (%llu bytes): %@",
+                    (unsigned long long)fileBytes, displayLabel];
+                break;
+            }
+        }
+
+        totalRead += (uint64_t)nread;
+        if (totalRead > maxAllowedBytes) {
+            if (outResult != nullptr) {
+                outResult->batchLimitExceeded = YES;
+            }
+            streamOk = NO;
+            failReason = [NSString stringWithFormat:@"batch cumulative size exceeded 256 MiB limit: %@", displayLabel];
+            break;
+        }
+        if (totalRead > hardLimit) {
+            streamOk = NO;
+            failReason = [NSString stringWithFormat:@"stream exceeded size limit (%llu bytes): %@",
+                (unsigned long long)hardLimit, displayLabel];
+            break;
+        }
+
+        if (computeSha256) {
+            CC_SHA256_Update(&shaCtx, chunk, (CC_LONG)nread);
+        }
+
+        const uint8_t *wptr = chunk;
+        size_t wrem = (size_t)nread;
+        while (wrem > 0) {
+            ssize_t nwritten = write(dstFd, wptr, wrem);
+            if (nwritten < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                streamOk = NO;
+                failReason = [NSString stringWithFormat:@"failed to write staging file for %@", displayLabel];
+                break;
+            }
+            wptr += nwritten;
+            wrem -= (size_t)nwritten;
+        }
+        if (!streamOk) {
+            break;
+        }
+    }
+
+    free(chunk);
+    close(srcFd);
+    if (streamOk && totalRead > 0) {
+        (void)fsync(dstFd);
+    }
+    close(dstFd);
+
+    if (!streamOk || totalRead == 0) {
+        unlink(destPath.fileSystemRepresentation);
+        if (outResult != nullptr) {
+            outResult->zeroBytes = (totalRead == 0 && streamOk);
+            outResult->failureReason = (totalRead == 0 && streamOk)
+                ? [NSString stringWithFormat:@"rejected empty file: %@", displayLabel]
+                : failReason;
+        }
+        return NO;
+    }
+
+    if (outResult != nullptr) {
+        outResult->ok = YES;
+        outResult->totalRead = totalRead;
+        outResult->headerLen = headerLen;
+        if (headerLen > 0) {
+            memcpy(outResult->header, header, headerLen);
+        }
+        if (computeSha256) {
+            CC_SHA256_Final(outResult->sha256, &shaCtx);
+        }
+        outResult->resolvedSrcPath = resolvedSrc;
+    }
+    return YES;
+}
+
 static BOOL LwsmfStreamStageSingleUrl(
     NSURL *sourceUrl,
     NSString *batchDir,
@@ -571,23 +975,6 @@ static BOOL LwsmfStreamStageSingleUrl(
             return;
         }
 
-        NSString *canonicalSrc = LwsmfCanonicalizePath(srcPath);
-        if (canonicalSrc != nil) {
-            if (LwsmfPathEqualsOrInsideDir(canonicalSrc, canonicalStagingRoot)) {
-                [warnings addObject:@"rejected self-staging url"];
-                return;
-            }
-            if (LwsmfPathEqualsOrInsideDir(canonicalSrc, canonicalLibraryDir)) {
-                [warnings addObject:@"rejected self-library sandbox url"];
-                return;
-            }
-            if (LwsmfPathEqualsOrInsideDir(canonicalSrc, canonicalDocumentsDir) &&
-                !LwsmfPathEqualsOrInsideDir(canonicalSrc, canonicalInboxDir)) {
-                [warnings addObject:@"rejected self-documents sandbox url"];
-                return;
-            }
-        }
-
         NSString *declaredMime = @"application/octet-stream";
         UTType *utType = nil;
         if ([newURL getResourceValue:&utType forKey:NSURLContentTypeKey error:nil] && utType != nil) {
@@ -611,164 +998,38 @@ static BOOL LwsmfStreamStageSingleUrl(
             return;
         }
 
-        uint64_t expectedBytes = 0;
-        NSNumber *sizeNum = nil;
-        if ([newURL getResourceValue:&sizeNum forKey:NSURLFileSizeKey error:nil] && sizeNum != nil) {
-            expectedBytes = [sizeNum unsignedLongLongValue];
-        } else {
-            struct stat st {};
-            if (stat(srcPath.fileSystemRepresentation, &st) == 0) {
-                if (S_ISDIR(st.st_mode)) {
-                    [warnings addObject:@"skipped directory file"];
-                    return;
-                }
-                expectedBytes = (uint64_t)st.st_size;
-            }
-        }
-
         uint64_t currentBatchBytes = (inOutBatchBytes != nullptr) ? *inOutBatchBytes : 0ULL;
         uint64_t remainingBatchBudget = (kLwsmfMaxBatchBytes > currentBatchBytes)
             ? (kLwsmfMaxBatchBytes - currentBatchBytes)
             : 0ULL;
-
-        // Allow up to 256 MiB prior to reading the first 4 bytes so renamed/extensionless ZIPs
-        // are not rejected before magic inspection; non-ZIP streams are capped at 32 MiB below.
-        if (expectedBytes > kLwsmfMaxImportBytes) {
-            [warnings addObject:[NSString stringWithFormat:@"rejected oversized file (%llu bytes): %@",
-                (unsigned long long)expectedBytes, uniqueName]];
-            return;
-        }
-        if (remainingBatchBudget == 0ULL || (expectedBytes > 0ULL && expectedBytes > remainingBatchBudget)) {
+        if (remainingBatchBudget == 0ULL) {
             if (outBatchLimitExceeded != nullptr) {
                 *outBatchLimitExceeded = YES;
             }
             [warnings addObject:[NSString stringWithFormat:@"batch cumulative size exceeded 256 MiB limit: %@", uniqueName]];
             return;
         }
-        uint64_t spaceCheckSize = expectedBytes > 0 ? expectedBytes : (4ULL * 1024ULL * 1024ULL);
-        if (!LwsmfCheckAvailableDiskSpace(batchDir, spaceCheckSize)) {
-            [warnings addObject:[NSString stringWithFormat:@"insufficient disk space for %@", uniqueName]];
-            return;
-        }
 
-        int srcFd = open(srcPath.fileSystemRepresentation, O_RDONLY);
-        if (srcFd < 0) {
-            [warnings addObject:[NSString stringWithFormat:@"failed to open source stream for %@", uniqueName]];
-            return;
-        }
-        int dstFd = open(destPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL, 0600);
-        if (dstFd < 0) {
-            close(srcFd);
-            [warnings addObject:[NSString stringWithFormat:@"failed to create staging file for %@", uniqueName]];
-            return;
-        }
-
-        uint8_t *chunk = (uint8_t *)malloc(kLwsmfStreamChunkBytes);
-        if (chunk == nullptr) {
-            close(srcFd);
-            close(dstFd);
-            unlink(destPath.fileSystemRepresentation);
-            [warnings addObject:@"out of memory allocating stream buffer"];
-            return;
-        }
-
-        CC_SHA256_CTX shaCtx;
-        CC_SHA256_Init(&shaCtx);
-        uint8_t header[64];
-        size_t headerLen = 0;
-        uint64_t totalRead = 0;
-        uint64_t hardLimit = kLwsmfMaxImportBytes;
-        BOOL limitResolved = NO;
-        BOOL streamOk = YES;
-
-        while (true) {
-            ssize_t nread = read(srcFd, chunk, kLwsmfStreamChunkBytes);
-            if (nread < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                streamOk = NO;
-                break;
+        LwsmfStreamCopyResult copyRes;
+        if (!LwsmfStreamCopyLocalFile(
+                srcPath,
+                destPath,
+                batchDir,
+                uniqueName,
+                canonicalStagingRoot,
+                canonicalLibraryDir,
+                canonicalDocumentsDir,
+                canonicalInboxDir,
+                canonicalBatchDir,
+                remainingBatchBudget,
+                YES,
+                &copyRes)) {
+            if (copyRes.batchLimitExceeded && outBatchLimitExceeded != nullptr) {
+                *outBatchLimitExceeded = YES;
             }
-            if (nread == 0) {
-                break;
+            if (copyRes.failureReason != nil) {
+                [warnings addObject:copyRes.failureReason];
             }
-
-            if (headerLen < sizeof(header)) {
-                size_t toCopy = sizeof(header) - headerLen;
-                if ((size_t)nread < toCopy) {
-                    toCopy = (size_t)nread;
-                }
-                memcpy(header + headerLen, chunk, toCopy);
-                headerLen += toCopy;
-            }
-
-            if (!limitResolved && headerLen >= 4) {
-                hardLimit = LwsmfIsZipMagic(header, headerLen) ? kLwsmfMaxImportBytes : kLwsmfMaxSingleSaveBytes;
-                limitResolved = YES;
-                if (expectedBytes > hardLimit) {
-                    streamOk = NO;
-                    [warnings addObject:[NSString stringWithFormat:@"rejected oversized file (%llu bytes): %@",
-                        (unsigned long long)expectedBytes, uniqueName]];
-                    break;
-                }
-            }
-
-            totalRead += (uint64_t)nread;
-            if (totalRead > remainingBatchBudget) {
-                if (outBatchLimitExceeded != nullptr) {
-                    *outBatchLimitExceeded = YES;
-                }
-                streamOk = NO;
-                [warnings addObject:[NSString stringWithFormat:@"batch cumulative size exceeded 256 MiB limit: %@", uniqueName]];
-                break;
-            }
-            if (totalRead > hardLimit) {
-                streamOk = NO;
-                [warnings addObject:[NSString stringWithFormat:@"stream exceeded size limit (%llu bytes): %@",
-                    (unsigned long long)hardLimit, uniqueName]];
-                break;
-            }
-
-            CC_SHA256_Update(&shaCtx, chunk, (CC_LONG)nread);
-
-            const uint8_t *wptr = chunk;
-            size_t wrem = (size_t)nread;
-            while (wrem > 0) {
-                ssize_t nwritten = write(dstFd, wptr, wrem);
-                if (nwritten < 0) {
-                    if (errno == EINTR) {
-                        continue;
-                    }
-                    streamOk = NO;
-                    break;
-                }
-                wptr += nwritten;
-                wrem -= (size_t)nwritten;
-            }
-            if (!streamOk) {
-                break;
-            }
-        }
-
-        free(chunk);
-        close(srcFd);
-        if (streamOk) {
-            (void)fsync(dstFd);
-        }
-        close(dstFd);
-
-        if (!streamOk || totalRead == 0) {
-            unlink(destPath.fileSystemRepresentation);
-            if (totalRead == 0 && streamOk) {
-                [warnings addObject:[NSString stringWithFormat:@"rejected empty file: %@", uniqueName]];
-            }
-            return;
-        }
-
-        if (expectedBytes == 0 && !LwsmfCheckAvailableDiskSpace(batchDir, totalRead)) {
-            unlink(destPath.fileSystemRepresentation);
-            [warnings addObject:[NSString stringWithFormat:@"insufficient disk space after copy for %@", uniqueName]];
             return;
         }
 
@@ -779,31 +1040,30 @@ static BOOL LwsmfStreamStageSingleUrl(
             return;
         }
 
-        uint8_t digest[CC_SHA256_DIGEST_LENGTH];
-        CC_SHA256_Final(digest, &shaCtx);
         NSMutableString *shaHex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
         for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
-            [shaHex appendFormat:@"%02x", digest[i]];
+            [shaHex appendFormat:@"%02x", copyRes.sha256[i]];
         }
 
-        NSString *magic = LwsmfDetectMagic(header, headerLen, totalRead, uniqueName);
+        NSString *magic = LwsmfDetectMagic(copyRes.header, copyRes.headerLen, copyRes.totalRead, uniqueName);
         [stagedFiles addObject:@{
             @"staging_path": destCanon,
             @"display_name": uniqueName,
             @"declared_mime": declaredMime,
             @"detected_magic": magic,
-            @"size_bytes": @(totalRead),
+            @"size_bytes": @(copyRes.totalRead),
             @"sha256": shaHex,
         }];
         if (inOutBatchBytes != nullptr) {
-            *inOutBatchBytes += totalRead;
+            *inOutBatchBytes += copyRes.totalRead;
         }
         stagedOk = YES;
 
         // Record /Documents/Inbox/ copies for cleanup only after the full batch commits.
-        if (inboxPathsToClean != nil && canonicalInboxDir != nil && canonicalSrc != nil &&
-            [canonicalSrc hasPrefix:[canonicalInboxDir stringByAppendingString:@"/"]]) {
-            [inboxPathsToClean addObject:canonicalSrc];
+        if (inboxPathsToClean != nil && canonicalInboxDir != nil && copyRes.resolvedSrcPath != nil &&
+            LwsmfPathEqualsOrInsideDir(copyRes.resolvedSrcPath, canonicalInboxDir) &&
+            ![copyRes.resolvedSrcPath isEqualToString:canonicalInboxDir]) {
+            [inboxPathsToClean addObject:copyRes.resolvedSrcPath];
         }
     }];
 
@@ -920,12 +1180,15 @@ static void LwsmfHandleOpenURLs(NSArray<NSURL *> *urls, BOOL isColdStart) {
 
                 BOOL batchCommitted = NO;
                 @synchronized(LwsmfStagingLock()) {
-                    LwsmfLoadPendingBatchesLocked();
-                    [sPendingBatches addObject:batchPayload];
-                    if (LwsmfSavePendingBatchesLocked()) {
-                        batchCommitted = YES;
+                    if (LwsmfLoadPendingBatchesLocked()) {
+                        [sPendingBatches addObject:batchPayload];
+                        if (LwsmfSavePendingBatchesLocked()) {
+                            batchCommitted = YES;
+                        } else {
+                            [sPendingBatches removeLastObject];
+                            [fm removeItemAtPath:batchDir error:nil];
+                        }
                     } else {
-                        [sPendingBatches removeLastObject];
                         [fm removeItemAtPath:batchDir error:nil];
                     }
                 }
@@ -1258,7 +1521,11 @@ static BOOL LwsmfValidateImportUrl(NSURL *pickedUrl, NSString **outName) {
     } else {
         return NO;
     }
-    if (fileSize > kLwsmfMaxImportBytes) {
+    if (fileSize == 0 || fileSize > kLwsmfMaxImportBytes) {
+        return NO;
+    }
+    NSString *tmpRoot = LwsmfNormalizeVarPrefix(NSTemporaryDirectory());
+    if (tmpRoot == nil || tmpRoot.length == 0 || !LwsmfCheckAvailableDiskSpace(tmpRoot, fileSize)) {
         return NO;
     }
     if (outName != nullptr) {
@@ -1272,7 +1539,7 @@ static void LwsmfScheduleTempCleanupOnce() {
     dispatch_once(&onceToken, ^{
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
             @autoreleasepool {
-                NSString *tmpRoot = NSTemporaryDirectory();
+                NSString *tmpRoot = LwsmfNormalizeVarPrefix(NSTemporaryDirectory());
                 if (tmpRoot == nil || tmpRoot.length == 0) {
                     return;
                 }
@@ -1286,9 +1553,11 @@ static void LwsmfScheduleTempCleanupOnce() {
                     if (![name hasPrefix:@"Lwsmf-import-"] && ![name hasPrefix:@"Lwsmf-export-src-"]) {
                         continue;
                     }
-                    NSString *fullPath = [tmpRoot stringByAppendingPathComponent:name];
+                    NSString *fullPath = LwsmfNormalizeVarPrefix([tmpRoot stringByAppendingPathComponent:name]);
                     @synchronized(LwsmfPickerLock()) {
-                        if ([fullPath isEqualToString:sPendingImportDir] || [fullPath isEqualToString:sExportStagingDir]) {
+                        NSString *pendingNorm = LwsmfNormalizeVarPrefix(sPendingImportDir);
+                        NSString *exportNorm = LwsmfNormalizeVarPrefix(sExportStagingDir);
+                        if ([fullPath isEqualToString:pendingNorm] || [fullPath isEqualToString:exportNorm]) {
                             continue;
                         }
                     }
@@ -1392,7 +1661,12 @@ static void LwsmfScheduleTempCleanupOnce() {
             return;
         }
 
-        NSString *tempDir = [NSTemporaryDirectory()
+        NSString *tmpRoot = LwsmfNormalizeVarPrefix(NSTemporaryDirectory());
+        if (tmpRoot == nil || tmpRoot.length == 0) {
+            LwsmfFinishGeneration(gen, 2, @"");
+            return;
+        }
+        NSString *tempDir = [tmpRoot
             stringByAppendingPathComponent:[NSString stringWithFormat:@"Lwsmf-import-%@", NSUUID.UUID.UUIDString]];
         NSFileManager *fm = [NSFileManager defaultManager];
         NSError *dirErr = nil;
@@ -1400,25 +1674,14 @@ static void LwsmfScheduleTempCleanupOnce() {
             LwsmfFinishGeneration(gen, 2, @"");
             return;
         }
-
-        NSString *destPath = [tempDir stringByAppendingPathComponent:safeName];
-        NSURL *destUrl = [NSURL fileURLWithPath:destPath];
-        NSURL *tempDirUrl = [NSURL fileURLWithPath:tempDir isDirectory:YES];
-
-        // Guard moveItemAtURL with a same-volume check so it stays an instant rename and never
-        // falls back to a synchronous cross-volume copy on the main thread.
-        id srcVol = nil;
-        id dstVol = nil;
-        BOOL sameVolume = [pickedUrl getResourceValue:&srcVol forKey:NSURLVolumeIdentifierKey error:nil]
-            && [tempDirUrl getResourceValue:&dstVol forKey:NSURLVolumeIdentifierKey error:nil]
-            && srcVol != nil && [srcVol isEqual:dstVol];
-        NSError *moveErr = nil;
-        if (sameVolume && [fm moveItemAtURL:pickedUrl toURL:destUrl error:&moveErr]) {
-            if (!LwsmfFinishGenerationWithImportDir(gen, 0, destPath, tempDir)) {
-                [fm removeItemAtPath:tempDir error:nil];
-            }
+        NSString *canonicalTempDir = LwsmfCanonicalizePath(tempDir);
+        if (canonicalTempDir == nil) {
+            [fm removeItemAtPath:tempDir error:nil];
+            LwsmfFinishGeneration(gen, 2, @"");
             return;
         }
+
+        NSString *destPath = [canonicalTempDir stringByAppendingPathComponent:safeName];
 
         transferredScopeToAsync = YES;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -1434,11 +1697,51 @@ static void LwsmfScheduleTempCleanupOnce() {
                         return;
                     }
 
-                    NSError *copyErr = nil;
-                    BOOL copied = [bgFm copyItemAtURL:pickedUrl toURL:destUrl error:&copyErr];
+                    NSString *canonicalStagingRoot = LwsmfCanonicalizePath(LwsmfStagingRootDir());
+                    NSString *canonicalLibraryDir = LwsmfCanonicalLibraryDir();
+                    NSString *canonicalDocumentsDir = LwsmfCanonicalDocumentsDir();
+                    NSString *canonicalInboxDir = LwsmfDocumentsInboxDir();
+
+                    NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+                    __block NSError *coordErr = nil;
+                    __block BOOL copied = NO;
+                    [coordinator coordinateReadingItemAtURL:pickedUrl
+                                                  options:0
+                                                    error:&coordErr
+                                               byAccessor:^(NSURL *newURL) {
+                        NSNumber *isDirNum = nil;
+                        if ([newURL getResourceValue:&isDirNum forKey:NSURLIsDirectoryKey error:nil] && [isDirNum boolValue]) {
+                            return;
+                        }
+                        NSString *srcPath = newURL.path;
+                        if (srcPath == nil || srcPath.length == 0) {
+                            return;
+                        }
+                        LwsmfStreamCopyResult copyRes;
+                        copied = LwsmfStreamCopyLocalFile(
+                            srcPath,
+                            destPath,
+                            canonicalTempDir,
+                            safeName,
+                            canonicalStagingRoot,
+                            canonicalLibraryDir,
+                            canonicalDocumentsDir,
+                            canonicalInboxDir,
+                            canonicalTempDir,
+                            kLwsmfMaxImportBytes,
+                            NO,
+                            &copyRes);
+                    }];
+
                     if (copied) {
-                        if (!LwsmfFinishGenerationWithImportDir(gen, 0, destPath, tempDir)) {
+                        NSString *destCanon = LwsmfCanonicalizePath(destPath);
+                        if (destCanon != nil && LwsmfPathEqualsOrInsideDir(destCanon, canonicalTempDir)) {
+                            if (!LwsmfFinishGenerationWithImportDir(gen, 0, destCanon, canonicalTempDir)) {
+                                [bgFm removeItemAtPath:tempDir error:nil];
+                            }
+                        } else {
                             [bgFm removeItemAtPath:tempDir error:nil];
+                            LwsmfFinishGeneration(gen, 2, @"");
                         }
                     } else {
                         [bgFm removeItemAtPath:tempDir error:nil];
@@ -1499,7 +1802,9 @@ LWSMF_IOS_EXPORT int lwsmf_ios_poll_pending_batch(char *out_buf, int buf_len) {
         out_buf[0] = '\0';
 
         @synchronized(LwsmfStagingLock()) {
-            LwsmfLoadPendingBatchesLocked();
+            if (!LwsmfLoadPendingBatchesLocked()) {
+                return 0;
+            }
             if (sPendingBatches == nil || sPendingBatches.count == 0) {
                 return 0;
             }
@@ -1542,7 +1847,9 @@ LWSMF_IOS_EXPORT int lwsmf_ios_ack_pending_batch(const char *batch_id) {
 
         BOOL removed = NO;
         @synchronized(LwsmfStagingLock()) {
-            LwsmfLoadPendingBatchesLocked();
+            if (!LwsmfLoadPendingBatchesLocked()) {
+                return 0;
+            }
             if (sPendingBatches != nil) {
                 for (NSUInteger i = 0; i < sPendingBatches.count; i++) {
                     id entryId = sPendingBatches[i][@"batch_id"];

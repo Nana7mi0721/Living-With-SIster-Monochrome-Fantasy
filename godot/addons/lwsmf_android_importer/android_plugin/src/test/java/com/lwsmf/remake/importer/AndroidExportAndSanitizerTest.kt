@@ -1,0 +1,166 @@
+package com.lwsmf.remake.importer
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileNotFoundException
+import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+class AndroidExportAndSanitizerTest {
+    private fun assertValidUtf16AndUtf8(value: String, maxUtf8Bytes: Int) {
+        val utf8 = value.toByteArray(Charsets.UTF_8)
+        assertTrue("UTF-8 byte length ${utf8.size} exceeds $maxUtf8Bytes", utf8.size <= maxUtf8Bytes)
+        assertEquals(value, String(utf8, Charsets.UTF_8))
+        assertFalse(value.contains('\uFFFD'))
+
+        var i = 0
+        while (i < value.length) {
+            val ch = value[i]
+            if (Character.isHighSurrogate(ch)) {
+                assertTrue("Unpaired high surrogate at index $i", i + 1 < value.length && Character.isLowSurrogate(value[i + 1]))
+                i += 2
+            } else {
+                assertFalse("Unpaired low surrogate at index $i", Character.isLowSurrogate(ch))
+                i += 1
+            }
+        }
+    }
+
+    @Test
+    fun sanitizeDisplayNameTruncatesCjkAndEmojiByUtf8BytesPreservingExtension() {
+        val cjkRaw = "存档文件".repeat(30) + ".rpgsave" // 120 CJK chars = 360 UTF-8 bytes + 8 bytes ext
+        val sanitizedCjk = StagingSecurityPolicy.sanitizeDisplayName(cjkRaw, 0, null)
+        assertValidUtf16AndUtf8(sanitizedCjk, 200)
+        assertTrue(sanitizedCjk.endsWith(".rpgsave"))
+        assertTrue(sanitizedCjk.toByteArray(Charsets.UTF_8).size in 197..200)
+
+        val emojiRaw = "\uD83D\uDE00".repeat(80) + ".sav" // 80 4-byte emojis = 320 UTF-8 bytes + 4 bytes ext
+        val sanitizedEmoji = StagingSecurityPolicy.sanitizeDisplayName(emojiRaw, 0, null)
+        assertValidUtf16AndUtf8(sanitizedEmoji, 200)
+        assertTrue(sanitizedEmoji.endsWith(".sav"))
+        assertEquals(200, sanitizedEmoji.toByteArray(Charsets.UTF_8).size)
+
+        val mixedRaw = ("测试\uD83C\uDF1F" + "a").repeat(40) + ".json"
+        val sanitizedMixed = StagingSecurityPolicy.sanitizeDisplayName(mixedRaw, 0, null)
+        assertValidUtf16AndUtf8(sanitizedMixed, 200)
+        assertTrue(sanitizedMixed.endsWith(".json"))
+
+        // Unpaired surrogates in short inputs are stripped cleanly as well.
+        val brokenInput = "save_\uD83D_01.sav"
+        val sanitizedBroken = StagingSecurityPolicy.sanitizeDisplayName(brokenInput, 0, null)
+        assertValidUtf16AndUtf8(sanitizedBroken, 200)
+        assertEquals("save__01.sav", sanitizedBroken)
+    }
+
+    @Test
+    fun openOutputStreamWithFallbackFallsBackToWriteWhenWtThrowsOrReturnsNull() {
+        val attemptedModesThrow = mutableListOf<String>()
+        val fallbackOut = ByteArrayOutputStream()
+        val chosenFromThrow = AndroidExportHelpers.openOutputStreamWithFallback { mode ->
+            attemptedModesThrow.add(mode)
+            if (mode == "wt") {
+                throw FileNotFoundException("Unsupported mode: wt")
+            }
+            fallbackOut
+        }
+        assertEquals(listOf("wt", "w"), attemptedModesThrow)
+        assertSame(fallbackOut, chosenFromThrow)
+
+        val attemptedModesNull = mutableListOf<String>()
+        val fallbackOut2 = ByteArrayOutputStream()
+        val chosenFromNull = AndroidExportHelpers.openOutputStreamWithFallback { mode ->
+            attemptedModesNull.add(mode)
+            if (mode == "wt") null else fallbackOut2
+        }
+        assertEquals(listOf("wt", "w"), attemptedModesNull)
+        assertSame(fallbackOut2, chosenFromNull)
+
+        try {
+            AndroidExportHelpers.openOutputStreamWithFallback { null }
+            fail("Expected IllegalStateException when both wt and w return null")
+        } catch (expected: IllegalStateException) {
+            assertTrue(expected.message!!.contains("null"))
+        }
+    }
+
+    @Test
+    fun tryResolveCanonicalSourcePathCatchesIoExceptionWithoutThrowing() {
+        var capturedError: String? = null
+        val resolved = AndroidExportHelpers.tryResolveCanonicalSourcePath(
+            sourceFile = File("SaveData01.sav"),
+            canonicalizer = { throw IOException("simulated canonicalPath failure") },
+            onError = { capturedError = it },
+        )
+        assertNull(resolved)
+        assertTrue(capturedError != null && capturedError!!.contains("simulated canonicalPath failure"))
+
+        var okError: String? = null
+        val okPath = AndroidExportHelpers.tryResolveCanonicalSourcePath(
+            sourceFile = File("SaveData01.sav"),
+            canonicalizer = { "/cache/SaveData01.sav" },
+            onError = { okError = it },
+        )
+        assertEquals("/cache/SaveData01.sav", okPath)
+        assertNull(okError)
+    }
+
+    @Test
+    fun androidLanIpResolverCallbackRaceGuardIsProtectedByMonitorLock() {
+        val gen1 = AndroidLanIpResolver.beginMonitorSessionForTest()
+        assertTrue(AndroidLanIpResolver.tryApplyLinkPropertiesForGeneration(gen1, "net-1", listOf("192.168.1.50")))
+        assertEquals(mapOf("net-1" to listOf("192.168.1.50")), AndroidLanIpResolver.snapshotCachedWifiAddressesForTest())
+
+        // Coordinate an in-flight callback holding monitorLock while stop/end waits on monitorLock.
+        val enteredLock = CountDownLatch(1)
+        val allowExitLock = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val callbackFuture = pool.submit<Boolean> {
+                AndroidLanIpResolver.tryApplyLinkPropertiesForGeneration(
+                    expectedGeneration = gen1,
+                    networkKey = "net-1",
+                    ipv4s = listOf("192.168.1.51"),
+                    onInsideLock = {
+                        enteredLock.countDown()
+                        allowExitLock.await(5, TimeUnit.SECONDS)
+                    },
+                )
+            }
+            assertTrue(enteredLock.await(5, TimeUnit.SECONDS))
+
+            val stopStarted = CountDownLatch(1)
+            val stopFinished = CountDownLatch(1)
+            val stopFuture = pool.submit {
+                stopStarted.countDown()
+                AndroidLanIpResolver.endMonitorSessionForTest()
+                stopFinished.countDown()
+            }
+            assertTrue(stopStarted.await(5, TimeUnit.SECONDS))
+            // endMonitorSessionForTest must wait on monitorLock until the active callback releases it.
+            assertFalse(stopFinished.await(100, TimeUnit.MILLISECONDS))
+
+            allowExitLock.countDown()
+            assertTrue(callbackFuture.get(5, TimeUnit.SECONDS))
+            stopFuture.get(5, TimeUnit.SECONDS)
+            assertTrue(stopFinished.await(5, TimeUnit.SECONDS))
+
+            // Cache must remain empty and any late callback for gen1 must be rejected.
+            assertTrue(AndroidLanIpResolver.snapshotCachedWifiAddressesForTest().isEmpty())
+            assertFalse(AndroidLanIpResolver.tryApplyLinkPropertiesForGeneration(gen1, "net-1", listOf("192.168.1.99")))
+            assertFalse(AndroidLanIpResolver.tryHandleLostForGeneration(gen1, "net-1"))
+            assertTrue(AndroidLanIpResolver.snapshotCachedWifiAddressesForTest().isEmpty())
+        } finally {
+            pool.shutdownNow()
+            AndroidLanIpResolver.endMonitorSessionForTest()
+        }
+    }
+}

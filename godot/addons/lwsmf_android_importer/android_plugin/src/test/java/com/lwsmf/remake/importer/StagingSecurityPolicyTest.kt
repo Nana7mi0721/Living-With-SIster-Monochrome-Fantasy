@@ -26,16 +26,17 @@ class StagingSecurityPolicyTest {
         assertEquals("SaveData01.sav", StagingSecurityPolicy.sanitizeDisplayName("SaveData01.sav", 0, null))
         assertEquals("a_b_c.sav", StagingSecurityPolicy.sanitizeDisplayName("a<b\u0000c.sav", 0, null))
 
-        // Ultra-long extension (>32 chars) must still stay <= 120 chars without duplicating the extension.
-        val hugeExtName = "a." + "x".repeat(140)
+        // Ultra-long extension (>32 UTF-8 bytes) must still stay <= 200 UTF-8 bytes without duplicating the extension.
+        val hugeExtName = "a." + "x".repeat(240)
         val sanitizedHugeExt = StagingSecurityPolicy.sanitizeDisplayName(hugeExtName, 0, null)
-        assertTrue("expected <= 120 chars, got ${sanitizedHugeExt.length}", sanitizedHugeExt.length <= 120)
+        val hugeExtBytes = sanitizedHugeExt.toByteArray(Charsets.UTF_8).size
+        assertTrue("expected <= 200 UTF-8 bytes, got $hugeExtBytes", hugeExtBytes <= 200)
         assertEquals(1, sanitizedHugeExt.count { it == '.' })
 
-        // Long stem with normal extension must stay <= 120 chars and preserve extension once.
-        val longNormal = "s".repeat(150) + ".sav"
+        // Long stem with normal extension must stay <= 200 UTF-8 bytes and preserve extension once.
+        val longNormal = "s".repeat(250) + ".sav"
         val sanitizedNormal = StagingSecurityPolicy.sanitizeDisplayName(longNormal, 0, null)
-        assertEquals(120, sanitizedNormal.length)
+        assertEquals(200, sanitizedNormal.toByteArray(Charsets.UTF_8).size)
         assertTrue(sanitizedNormal.endsWith(".sav"))
     }
 

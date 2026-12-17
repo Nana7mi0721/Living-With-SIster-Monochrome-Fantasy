@@ -18,6 +18,7 @@ internal object AndroidLanIpResolver {
     private val monitorLock = Any()
     @Volatile
     private var activeCallback: ConnectivityManager.NetworkCallback? = null
+    private var activeGeneration: Long = 0L
 
     private val BLOCKED_INTERFACE_PREFIXES = arrayOf(
         "lo", "rmnet", "ccmni", "pdp_ip", "tun", "tap", "ppp", "ipsec", "dummy", "veth", "docker", "awdl", "llw", "anpi",
@@ -32,24 +33,27 @@ internal object AndroidLanIpResolver {
                 return
             }
 
+            val callbackGeneration = ++activeGeneration
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                    if (activeCallback !== this) {
-                        return
-                    }
                     val ipv4s = extractUsableIpv4FromLinkProperties(linkProperties)
-                    if (ipv4s.isNotEmpty()) {
-                        cachedWifiAddresses[network.toString()] = ipv4s
-                    } else {
-                        cachedWifiAddresses.remove(network.toString())
+                    val networkKey = network.toString()
+                    synchronized(monitorLock) {
+                        if (activeCallback !== this || activeGeneration != callbackGeneration) {
+                            return
+                        }
+                        updateCachedWifiAddressesLocked(networkKey, ipv4s)
                     }
                 }
 
                 override fun onLost(network: Network) {
-                    if (activeCallback !== this) {
-                        return
+                    val networkKey = network.toString()
+                    synchronized(monitorLock) {
+                        if (activeCallback !== this || activeGeneration != callbackGeneration) {
+                            return
+                        }
+                        cachedWifiAddresses.remove(networkKey)
                     }
-                    cachedWifiAddresses.remove(network.toString())
                 }
             }
 
@@ -65,6 +69,7 @@ internal object AndroidLanIpResolver {
             } catch (_: Exception) {
                 if (activeCallback === callback) {
                     activeCallback = null
+                    activeGeneration++
                 }
                 cachedWifiAddresses.clear()
             }
@@ -77,10 +82,71 @@ internal object AndroidLanIpResolver {
         synchronized(monitorLock) {
             val cb = activeCallback
             activeCallback = null
+            activeGeneration++
             cachedWifiAddresses.clear()
             if (cm != null && cb != null) {
                 runCatching { cm.unregisterNetworkCallback(cb) }
             }
+        }
+    }
+
+    private fun updateCachedWifiAddressesLocked(networkKey: String, ipv4s: List<String>) {
+        if (ipv4s.isNotEmpty()) {
+            cachedWifiAddresses[networkKey] = ipv4s
+        } else {
+            cachedWifiAddresses.remove(networkKey)
+        }
+    }
+
+    internal fun beginMonitorSessionForTest(): Long {
+        synchronized(monitorLock) {
+            cachedWifiAddresses.clear()
+            activeCallback = null
+            activeGeneration++
+            return activeGeneration
+        }
+    }
+
+    internal fun endMonitorSessionForTest() {
+        synchronized(monitorLock) {
+            activeCallback = null
+            activeGeneration++
+            cachedWifiAddresses.clear()
+        }
+    }
+
+    internal fun tryApplyLinkPropertiesForGeneration(
+        expectedGeneration: Long,
+        networkKey: String,
+        ipv4s: List<String>,
+        onInsideLock: (() -> Unit)? = null,
+    ): Boolean {
+        synchronized(monitorLock) {
+            onInsideLock?.invoke()
+            if (activeGeneration != expectedGeneration) {
+                return false
+            }
+            updateCachedWifiAddressesLocked(networkKey, ipv4s)
+            return true
+        }
+    }
+
+    internal fun tryHandleLostForGeneration(
+        expectedGeneration: Long,
+        networkKey: String,
+    ): Boolean {
+        synchronized(monitorLock) {
+            if (activeGeneration != expectedGeneration) {
+                return false
+            }
+            cachedWifiAddresses.remove(networkKey)
+            return true
+        }
+    }
+
+    internal fun snapshotCachedWifiAddressesForTest(): Map<String, List<String>> {
+        synchronized(monitorLock) {
+            return cachedWifiAddresses.entries.associate { it.key to it.value.toList() }
         }
     }
 
