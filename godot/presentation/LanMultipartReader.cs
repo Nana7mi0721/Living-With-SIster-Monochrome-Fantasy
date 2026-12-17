@@ -61,14 +61,22 @@ public partial class LanSaveUploadServer : RefCounted
             }
         }
 
+        private const int MaxPartHeaderLines = 32;
+
         public Dictionary<string, string> ReadPartHeaders(int maxHeaderBytes)
         {
+            if (maxHeaderBytes <= 0)
+                maxHeaderBytes = MaxPartHeaderBytes;
             int headerEnd = -1;
             while (true)
             {
                 headerEnd = _buf.AsSpan(_pos, _len - _pos).IndexOf("\r\n\r\n"u8);
                 if (headerEnd >= 0)
                 {
+                    if (headerEnd > maxHeaderBytes)
+                    {
+                        throw new UploadRejectException(400, "Bad Request", "multipart part 请求头过大");
+                    }
                     break;
                 }
                 if (_len - _pos >= maxHeaderBytes)
@@ -86,6 +94,10 @@ public partial class LanSaveUploadServer : RefCounted
 
             var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             string[] lines = headerText.Split(["\r\n"], StringSplitOptions.None);
+            if (lines.Length > MaxPartHeaderLines)
+            {
+                throw new UploadRejectException(400, "Bad Request", "multipart part 请求头行数过多");
+            }
             foreach (string line in lines)
             {
                 if (string.IsNullOrWhiteSpace(line)) continue;

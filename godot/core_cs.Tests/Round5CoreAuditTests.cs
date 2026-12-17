@@ -874,4 +874,127 @@ public sealed class Round5CoreAuditTests
             Directory.Delete(tmp, recursive: true);
         }
     }
+
+    // -------------------------------------------------------------------------
+    // 10. storage startup cleanup, .bak cache invalidation, HBOX UTF-8, SavedPicture transfers
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void SaveBatchTransaction_CleanupStaleArtifacts_RemovesStageAndTxBakOnly()
+    {
+        string tmp = CreateTempDir("stale_stage");
+        try
+        {
+            string target = Path.Combine(tmp, "save_01.json");
+            File.WriteAllText(target, "{}");
+            string stage = target + ".stage.deadbeef";
+            string txbak = target + ".txbak.deadbeef";
+            string unrelated = Path.Combine(tmp, "keep.tmp");
+            File.WriteAllText(stage, "stage");
+            File.WriteAllText(txbak, "bak");
+            File.WriteAllText(unrelated, "keep");
+
+            int removed = SaveBatchTransaction.CleanupStaleArtifacts(tmp);
+            Assert.Equal(2, removed);
+            Assert.False(File.Exists(stage));
+            Assert.False(File.Exists(txbak));
+            Assert.True(File.Exists(target));
+            Assert.True(File.Exists(unrelated));
+
+            File.WriteAllText(stage, "stage");
+            Assert.Equal(1, SaveBatchTransaction.CleanupStaleArtifacts(target));
+            Assert.False(File.Exists(stage));
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SaveSlotStore_InvalidateBakCache_AlsoEvictsCachedMainEntry()
+    {
+        string tmp = CreateTempDir("bak_cache");
+        try
+        {
+            string savePath = Path.Combine(tmp, "save_01.json");
+            var state = new SaveState
+            {
+                Schema = SaveState.SchemaName,
+                SchemaVersion = SaveState.SchemaVersionNumber,
+                MapId = 1,
+                MapFile = "SampleMapA.mps",
+                PlayFrames = 60,
+            };
+            SaveCodec.Write(savePath, state);
+            var store = new SaveSlotStore(new TestVmSession(), new TestGameView(), savePath);
+            Assert.True(store.ReadCachedSave(savePath).Exists);
+
+            long len = new FileInfo(savePath).Length;
+            DateTime stamp = File.GetLastWriteTimeUtc(savePath);
+            File.WriteAllBytes(savePath, new byte[len]);
+            File.SetLastWriteTimeUtc(savePath, stamp);
+
+            store.InvalidateSaveCache(savePath + ".bak");
+            Assert.False(store.ReadCachedSave(savePath).Exists);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void HboxRmmvSaveAdapter_RejectsLoneSurrogateTemplate()
+    {
+        string badJson = "{\"variables\":{\"_data\":[]},\"note\":\"x" + (char)0xD800 + "y\"}";
+        string compressed = LzStringCodec.CompressToBase64(badJson);
+        byte[] payload = System.Text.Encoding.ASCII.GetBytes(compressed);
+        SaveImportResult res = SaveFormatRegistry.HboxRmmv.Import(payload, new SaveImportContext());
+        Assert.False(res.Ok);
+    }
+
+    [Fact]
+    public void SavedPicture_AnimateAndEffects290_RoundtripAndLegacyCompatibility()
+    {
+        using var fxDoc = System.Text.Json.JsonDocument.Parse(
+            "{\"color_corr\":[1,2,3],\"zoom\":{\"scale\":1.25},\"effects\":[{\"kind\":5}]}");
+        var state = new SaveState
+        {
+            Schema = SaveState.SchemaName,
+            SchemaVersion = SaveState.SchemaVersionNumber,
+            MapId = 1,
+            MapFile = "SampleMapA.mps",
+            PlayFrames = 60,
+            Pictures = new List<SavedPicture>
+            {
+                new()
+                {
+                    Number = 3,
+                    Kind = 0,
+                    Action = 0,
+                    File = "Picture/hero.png",
+                    Args = new List<int> { 0, 1, 1, 1, 255, 100, 100, 100, 0 },
+                    Animate = new List<int> { 12, 0, 1, 0, 1 },
+                    Effects290 = fxDoc.RootElement.Clone(),
+                }
+            }
+        };
+        Assert.True(SaveCodec.TryToBytes(state, out byte[] bytes, out string error), error);
+        SaveState? parsed = SaveCodec.FromJson(System.Text.Encoding.UTF8.GetString(bytes));
+        Assert.NotNull(parsed);
+        SavedPicture pic = Assert.Single(parsed!.Pictures);
+        Assert.Equal(new[] { 12, 0, 1, 0, 1 }, pic.Animate);
+        Assert.NotNull(pic.Effects290);
+        Assert.Equal(System.Text.Json.JsonValueKind.Object, pic.Effects290!.Value.ValueKind);
+        Assert.Contains("\"scale\"", pic.Effects290.Value.GetRawText());
+        Assert.Contains("1.25", pic.Effects290.Value.GetRawText());
+
+        const string legacyPic = "{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"map_id\":1,\"map_file\":\"SampleMapA.mps\",\"pictures\":[{\"number\":3,\"kind\":0,\"action\":0,\"file\":\"Picture/hero.png\"}]}";
+        SaveState? legacy = SaveCodec.FromJson(legacyPic);
+        Assert.NotNull(legacy);
+        Assert.Single(legacy!.Pictures);
+        Assert.Null(legacy.Pictures[0].Animate);
+        Assert.Null(legacy.Pictures[0].Effects290);
+    }
 }

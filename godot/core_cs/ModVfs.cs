@@ -702,18 +702,32 @@ public sealed class ModVfs : IDisposable
     /// and CP932/GBK/EUC-KR fallback decoding, normalizing line endings to LF.
     /// Returns null for invalid paths (e.g. containing newlines) or missing entries.
     /// </summary>
-    public string? ReadTextFile(string rawPath)
+    public string? ReadTextFile(string rawPath) => ReadTextFile(rawPath, MaxEntryReadBytes);
+
+    public string? ReadTextFile(string rawPath, long maxBytes)
     {
         if (string.IsNullOrWhiteSpace(rawPath))
             return null;
+        if (maxBytes <= 0 || maxBytes > MaxEntryReadBytes)
+            maxBytes = MaxEntryReadBytes;
         for (int i = 0; i < rawPath.Length; i++)
         {
             char c = rawPath[i];
             if (c == '\r' || c == '\n' || c == '\0' || c < 0x20)
                 return null;
         }
-
-        byte[]? bytes = ReadBytes(rawPath);
+        string key = NormalizeLogicalPath(rawPath, isDirectory: false);
+        if (key.Length == 0)
+            return null;
+        FileRecord? rec;
+        lock (_gate)
+        {
+            if (!_files.TryGetValue(key, out rec))
+                return null;
+        }
+        if (rec.SizeBytes < 0 || rec.SizeBytes > maxBytes)
+            return null;
+        byte[]? bytes = ReadRecordBytes(rec, maxBytes);
         if (bytes == null)
             return null;
         return DecodeTextBytes(bytes);
@@ -1466,9 +1480,11 @@ public sealed class ModVfs : IDisposable
         return exact ?? stemBest;
     }
 
-    private static byte[]? ReadRecordBytes(FileRecord record)
+    private static byte[]? ReadRecordBytes(FileRecord record, long maxBytes = MaxEntryReadBytes)
     {
-        if (record.SizeBytes < 0 || record.SizeBytes > MaxEntryReadBytes)
+        if (maxBytes <= 0 || maxBytes > MaxEntryReadBytes)
+            maxBytes = MaxEntryReadBytes;
+        if (record.SizeBytes < 0 || record.SizeBytes > maxBytes)
             return null;
 
         try
@@ -1481,7 +1497,7 @@ public sealed class ModVfs : IDisposable
             if (!record.Source.IsZip)
             {
                 using var fs = new FileStream(record.RawLocator, FileMode.Open, FileAccess.Read, FileShare.Read);
-                if (fs.Length > MaxEntryReadBytes)
+                if (fs.Length > maxBytes)
                     return null;
                 byte[] buf = new byte[(int)fs.Length];
                 fs.ReadExactly(buf);
@@ -1494,11 +1510,11 @@ public sealed class ModVfs : IDisposable
                 if (archive == null)
                     return null;
                 ZipArchiveEntry? entry = archive.GetEntry(record.RawLocator);
-                if (entry == null || entry.Length > MaxEntryReadBytes)
+                if (entry == null || entry.Length > maxBytes)
                     return null;
 
                 using Stream stream = entry.Open();
-                return ReadBoundedBytes(stream, (int)Math.Min(entry.Length, MaxInitialStreamBufferBytes), MaxEntryReadBytes);
+                return ReadBoundedBytes(stream, (int)Math.Min(entry.Length, MaxInitialStreamBufferBytes), maxBytes);
             }
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ObjectDisposedException or OverflowException)

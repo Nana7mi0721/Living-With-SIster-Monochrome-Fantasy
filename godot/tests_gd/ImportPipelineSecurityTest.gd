@@ -1253,6 +1253,47 @@ func _test_track_b_lan_export_and_review_fixes(work_dir: String, failures: Array
 		failures.append("desktop fault modal must restore close button visibility")
 	modal_ov.hide_fault_modal()
 
+	# B7: FaultModal top z-index + forced close of non-fault modals + mutual-exclusion open_* + cancel dedup timestamp.
+	var modal_ov2 = _PlayOverlays.new()
+	add_child(modal_ov2)
+	modal_ov2.open_backlog()
+	modal_ov2.show_fault_modal("combo", true)
+	if modal_ov2.backlog_open():
+		failures.append("show_fault_modal must forcibly close non-fault modals")
+	if modal_ov2._fault_root == null or modal_ov2._fault_root.z_index != 200 or not modal_ov2._fault_root.visible:
+		failures.append("FaultModal must render at z_index 200 above every business modal")
+	modal_ov2.hide_fault_modal()
+	modal_ov2.open_backlog()
+	modal_ov2.open_drawer()
+	if modal_ov2.backlog_open() or not modal_ov2.drawer_open():
+		failures.append("regular open_* modals must mutually close conflicting overlays")
+	modal_ov2.close_drawer()
+	var mock_router := InputRouter.new()
+	mock_router.clock_msec_override = 4242
+	add_child(mock_router)
+	modal_ov2.open_backlog()
+	var cancel_jb := InputEventJoypadButton.new()
+	cancel_jb.device = 0
+	cancel_jb.button_index = JOY_BUTTON_B
+	cancel_jb.pressed = true
+	modal_ov2._input(cancel_jb)
+	if mock_router._last_joy_cancel_ms != 4242:
+		failures.append("PlayOverlaysTransfer._input cancel must record joy cancel timestamp on host router (got %d)" % mock_router._last_joy_cancel_ms)
+	if modal_ov2.backlog_open():
+		failures.append("gamepad cancel consumed by modal must close the modal")
+	remove_child(mock_router)
+	mock_router.free()
+	modal_ov2._ensure_transfer_context()
+	modal_ov2._mods_open = true
+	modal_ov2._ios_picker_mode = "import"
+	modal_ov2._on_mod_lan_import_pressed()
+	if not modal_ov2._mods_open or modal_ov2.save_transfer_open():
+		failures.append("mod lane import must reject busy iOS picker before closing Mod Manager")
+	modal_ov2._ios_picker_mode = ""
+	modal_ov2.close_mod_manager()
+	remove_child(modal_ov2)
+	modal_ov2.free()
+
 	# close_non_fault_modals emits save_transfer_closed when transfer was open and clears GameRoot _active_import_batch_id.
 	var transfer_closed_cnt: Array[int] = [0]
 	modal_ov.save_transfer_closed.connect(func() -> void: transfer_closed_cnt[0] += 1)
@@ -1659,6 +1700,8 @@ func _test_lan_peer_discovery_and_pull(work_dir: String, failures: Array[String]
 
 	var disc_a: Object = _LanPeerDiscovery.new()
 	var disc_b: Object = _LanPeerDiscovery.new()
+	disc_a.call("SetAllowLoopbackForTesting", true)
+	disc_b.call("SetAllowLoopbackForTesting", true)
 	var ok_a := bool(disc_a.call("Start", http_port, 1, "DeviceA", "windows", "0.1.1", "", 48731))
 	var ok_b := bool(disc_b.call("Start", http_port, 2, "DeviceB", "ios", "0.1.1", "", 48732))
 	if not ok_a or not ok_b:
@@ -1684,6 +1727,7 @@ func _test_lan_peer_discovery_and_pull(work_dir: String, failures: Array[String]
 
 	# 2. LanPeerClient: wrong pairing code rejected (403); valid code downloads filtered saves.zip.
 	var client: Object = _LanPeerClient.new()
+	client.call("SetAllowLoopbackForTesting", true)
 	var wrong_code := "000000" if token != "000000" else "999999"
 	client.call("StartPullFromPeer", "127.0.0.1", http_port, wrong_code, staging_dir)
 	var bad_res: Dictionary = {}
@@ -2071,6 +2115,7 @@ func _test_lan_client_bounds_and_mediapak_hardening(work_dir: String, failures: 
 	if mock_tcp.listen(0, "127.0.0.1") == OK:
 		var mock_port := mock_tcp.get_local_port()
 		var client: Object = _LanPeerClient.new()
+		client.call("SetAllowLoopbackForTesting", true)
 		client.call("StartPullFromPeer", "127.0.0.1", mock_port, "123456", work_dir.path_join("pull_over_meta"))
 		var accepted: StreamPeerTCP = null
 		var wait_conn := Time.get_ticks_msec() + 2000

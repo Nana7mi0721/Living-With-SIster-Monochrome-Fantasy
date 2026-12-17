@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
@@ -12,49 +13,124 @@ namespace Lwsmf.Core;
 internal static class AtomicFileIo
 {
     internal static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    internal static readonly StringComparer PathComparer = OperatingSystem.IsWindows()
+        ? StringComparer.OrdinalIgnoreCase
+        : StringComparer.Ordinal;
+    internal static readonly StringComparison PathComparison = OperatingSystem.IsWindows()
+        ? StringComparison.OrdinalIgnoreCase
+        : StringComparison.Ordinal;
     private static readonly int[] MoveRetryDelaysMs = [15, 45, 75];
+    private const int PathLockStripeCount = 64;
+    private static readonly object[] PathLockStripes = CreatePathLockStripes();
+
+    private static object[] CreatePathLockStripes()
+    {
+        var stripes = new object[PathLockStripeCount];
+        for (int i = 0; i < stripes.Length; i++) stripes[i] = new object();
+        return stripes;
+    }
+
+    internal static string NormalizePathKey(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return "";
+        try
+        {
+            string full = Path.GetFullPath(path);
+            string root = Path.GetPathRoot(full) ?? "";
+            if (full.Length > root.Length)
+                full = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            return full;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return path;
+        }
+    }
+
+    /// <summary>Process-local striped lock serializing same-path writes across saves/imports.</summary>
+    internal static object LockForPath(string path)
+    {
+        string key = NormalizePathKey(path);
+        int hash = PathComparer.GetHashCode(key) & int.MaxValue;
+        return PathLockStripes[hash % PathLockStripeCount];
+    }
 
     internal static void WriteText(string path, string content)
     {
-        EnsureParentDirectory(path);
-        string temp = CreateTempPath(path);
-        try
+        lock (LockForPath(path))
         {
-            using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
-            using (var writer = new StreamWriter(stream, Utf8NoBom))
+            EnsureParentDirectory(path);
+            string temp = CreateTempPath(path);
+            try
             {
-                writer.Write(content);
-                writer.Flush();
-                stream.Flush(true);
+                using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+                using (var writer = new StreamWriter(stream, Utf8NoBom))
+                {
+                    writer.Write(content);
+                    writer.Flush();
+                    stream.Flush(true);
+                }
+                MoveWithRetry(temp, path);
+                FsyncParentDirectory(path);
             }
-            MoveWithRetry(temp, path);
-        }
-        catch
-        {
-            TryDelete(temp);
-            throw;
+            catch
+            {
+                TryDelete(temp);
+                throw;
+            }
         }
     }
 
     internal static void WriteBytes(string path, ReadOnlySpan<byte> data)
     {
-        EnsureParentDirectory(path);
-        string temp = CreateTempPath(path);
-        try
+        lock (LockForPath(path))
         {
-            using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+            EnsureParentDirectory(path);
+            string temp = CreateTempPath(path);
+            try
             {
-                stream.Write(data);
-                stream.Flush(true);
+                using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    stream.Write(data);
+                    stream.Flush(true);
+                }
+                MoveWithRetry(temp, path);
+                FsyncParentDirectory(path);
             }
-            MoveWithRetry(temp, path);
-        }
-        catch
-        {
-            TryDelete(temp);
-            throw;
+            catch
+            {
+                TryDelete(temp);
+                throw;
+            }
         }
     }
+
+    /// <summary>POSIX durability: fsync the parent directory after the atomic rename.</summary>
+    internal static void FsyncParentDirectory(string path)
+    {
+        if (OperatingSystem.IsWindows()) return;
+        try
+        {
+            string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
+            if (string.IsNullOrEmpty(dir)) return;
+            int fd = PosixOpen(dir, 0);
+            if (fd < 0) return;
+            try { _ = PosixFsync(fd); }
+            finally { _ = PosixClose(fd); }
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+        }
+    }
+
+    [DllImport("libc", SetLastError = true, EntryPoint = "open")]
+    private static extern int PosixOpen(string path, int flags);
+
+    [DllImport("libc", SetLastError = true, EntryPoint = "fsync")]
+    private static extern int PosixFsync(int fd);
+
+    [DllImport("libc", SetLastError = true, EntryPoint = "close")]
+    private static extern int PosixClose(int fd);
 
     private static void MoveWithRetry(string temp, string path)
     {

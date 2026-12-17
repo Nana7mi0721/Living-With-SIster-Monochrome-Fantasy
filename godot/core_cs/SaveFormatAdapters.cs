@@ -721,6 +721,8 @@ public sealed class DlsiteWolfSaveAdapter : WolfSaveAdapterBase
 /// </summary>
 public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
 {
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+
     public const int RmmvVersionNumber = 161;
     public const string DefaultHboxTitle = "妹相随～黑白世界的缤纷冒险～彼梦精翻&彩绘";
     public const int MaxOpaqueTemplateBytes = 5 * 1024 * 1024;
@@ -1067,12 +1069,20 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
             ExtractHboxAudio(root, "_bgmOnSave", 0, audioList, issues);
             ExtractHboxAudio(root, "_bgsOnSave", 1, audioList, issues);
         }
-        catch (JsonException ex)
+        catch (Exception ex) when (ex is JsonException or ArgumentException or EncoderFallbackException)
         {
             return SaveImportResult.Fail("malformed HBOX JSON: " + ex.Message, SaveIssueKind.InvalidField);
         }
 
-        byte[] templateBytes = AtomicFileIo.Utf8NoBom.GetBytes(workingJson);
+        byte[] templateBytes;
+        try
+        {
+            templateBytes = StrictUtf8.GetBytes(workingJson);
+        }
+        catch (EncoderFallbackException)
+        {
+            return SaveImportResult.Fail("HBOX JSON contains invalid UTF-16 surrogate", SaveIssueKind.BadEncoding);
+        }
         bool templateOmitted = templateBytes.Length > MaxOpaqueTemplateBytes;
         string? opaqueBase64 = templateOmitted
             ? null
@@ -1324,7 +1334,7 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
             }
             writer.WriteEndArray();
         }
-        return AtomicFileIo.Utf8NoBom.GetString(ms.ToArray());
+        return StrictUtf8.GetString(ms.ToArray());
     }
 
     /// <summary>Encode <c>RPG Global</c> plain JSON with LZString Base64.</summary>
@@ -1341,13 +1351,19 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
             && SaveCodec.TryDecodeBase64Bounded(systemState.OpaquePayloadBase64, SaveCodec.MaxSaveBytes, out byte[] rawBytes)
             && rawBytes.Length > 0)
         {
-            string rawJson = AtomicFileIo.Utf8NoBom.GetString(rawBytes);
-            if (HboxVariableMap.TryParseCommonVariables(rawJson, out Dictionary<int, int> existing, out _))
+            try
             {
-                foreach (KeyValuePair<int, int> pair in existing)
+                string rawJson = StrictUtf8.GetString(rawBytes);
+                if (HboxVariableMap.TryParseCommonVariables(rawJson, out Dictionary<int, int> existing, out _))
                 {
-                    if (HboxVariableMap.IsCommonVariable(pair.Key)) values[pair.Key] = pair.Value;
+                    foreach (KeyValuePair<int, int> pair in existing)
+                    {
+                        if (HboxVariableMap.IsCommonVariable(pair.Key)) values[pair.Key] = pair.Value;
+                    }
                 }
+            }
+            catch (DecoderFallbackException)
+            {
             }
         }
         if (overrides != null)
@@ -1377,7 +1393,7 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
             writer.WriteNumber("@c", 1);
             writer.WriteEndObject();
         }
-        return AtomicFileIo.Utf8NoBom.GetString(ms.ToArray());
+        return StrictUtf8.GetString(ms.ToArray());
     }
 
     /// <summary>Encode <c>RPG Common</c> JsonEx string with LZString Base64.</summary>
@@ -1762,7 +1778,7 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
         {
             node.WriteTo(writer);
         }
-        return AtomicFileIo.Utf8NoBom.GetString(ms.ToArray());
+        return StrictUtf8.GetString(ms.ToArray());
     }
 
     private bool TryProbeBundle(ReadOnlySpan<byte> trimmedUtf8, out SaveProbeResult result)

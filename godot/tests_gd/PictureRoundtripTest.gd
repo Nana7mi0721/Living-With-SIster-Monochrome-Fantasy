@@ -112,6 +112,24 @@ func run_suite() -> bool:
 	if int(_stage._cmds.get(91, {}).get("kind", -1)) != 3:
 		failures.append("restore_pictures must replay the saved kind")
 
+	# animate array and effects_290 snapshot roundtrip survive restore_pictures.
+	_stage.draw_picture(94, 0, "SystemFile/WindowBase.png", "",
+		[0, 0, 0, 0, 255, 120, 120, 100], 0, 0, [6, 0, 1, 0, 1])
+	if not (_stage._states.get(94, {}) is Dictionary):
+		failures.append("setup: animate picture must create state")
+	var snap_anim := _stage.picture_snapshots()
+	var entry_94: Dictionary = {}
+	for entry in snap_anim:
+		if int(entry.get("number", -1)) == 94:
+			entry_94 = entry
+			break
+	if entry_94.is_empty() or not (entry_94.get("animate", null) is Array) or (entry_94["animate"] as Array) != [6, 0, 1, 0, 1]:
+		failures.append("picture_snapshots must carry animate array (got %s)" % str(entry_94.get("animate", null)))
+	_stage.clear_pictures()
+	_stage.restore_pictures(snap_anim)
+	if _stage._cmds.get(94, {}).get("animate", []) != [6, 0, 1, 0, 1]:
+		failures.append("restore_pictures must restore animate array (got %s)" % str(_stage._cmds.get(94, {}).get("animate", [])))
+
 	# Blend mode comes from flags["blend"], not args[8], and child nodes inherit parent material.
 	var add_win = _stage.draw_picture(93, 0, "SystemFile/WindowBase.png", "",
 		[0, 120, 40, 0, 255, 100, 100, 100, 3], 0, 3, [], {"blend": 1})

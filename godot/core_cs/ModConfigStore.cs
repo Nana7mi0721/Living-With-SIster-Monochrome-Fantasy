@@ -350,7 +350,29 @@ public static class ModConfigStore
         string path = GetSafeBootMarkerPath(modsDir);
         if (!File.Exists(path))
             return;
-        try { File.Delete(path); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        int[] backoffMs = [20, 50, 100];
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                File.Delete(path);
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (attempt >= backoffMs.Length)
+                {
+                    string leaf = Path.GetFileName(path);
+                    string label = string.IsNullOrEmpty(leaf) ? "<marker>" : leaf;
+                    string msg = (ex.Message ?? "I/O error").Replace(path, label, StringComparison.OrdinalIgnoreCase);
+                    if (!string.IsNullOrWhiteSpace(modsDir))
+                        msg = msg.Replace(modsDir, "<mods>", StringComparison.OrdinalIgnoreCase);
+                    Console.Error.WriteLine($"[ModConfigStore] failed to clear safe-boot marker '{label}': {msg}");
+                    return;
+                }
+                System.Threading.Thread.Sleep(backoffMs[attempt]);
+            }
+        }
     }
 
     internal static void NormalizeOrdersDescending(List<ModEntryDto> mods)

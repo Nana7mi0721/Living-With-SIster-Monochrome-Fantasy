@@ -10,6 +10,7 @@ namespace Lwsmf.Presentation;
 [JsonSerializable(typeof(List<ImportBatchPayload>))]
 [JsonSerializable(typeof(PendingImportsIndex))]
 [JsonSerializable(typeof(LanUploadResponseDto))]
+[JsonSerializable(typeof(string))]
 internal sealed partial class PresentationJsonContext : JsonSerializerContext
 {
     internal static PresentationJsonContext SaveIndented { get; } = new(new JsonSerializerOptions

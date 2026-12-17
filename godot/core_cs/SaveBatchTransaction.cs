@@ -25,8 +25,7 @@ internal sealed class SaveBatchTransaction
     private static readonly int[] RetryDelaysMs = [15, 45, 75];
     private readonly string _txId = Guid.NewGuid().ToString("N");
     private readonly List<StagedEntry> _entries = new();
-    private readonly Dictionary<string, int> _indexByPath = new(
-        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _indexByPath = new(AtomicFileIo.PathComparer);
 
     /// <summary>Stage a save slot or system JSON write along with its valid-slot <c>.bak</c> rotation.</summary>
     public void StageSave(string path, SaveState state)
@@ -197,6 +196,39 @@ internal sealed class SaveBatchTransaction
         return errors;
     }
 
+    /// <summary>Startup sweep of residual .stage.* / .txbak.* files left by a crashed save batch.</summary>
+    public static int CleanupStaleArtifacts(string directoryOrFile)
+    {
+        if (string.IsNullOrWhiteSpace(directoryOrFile)) return 0;
+        string? dir = Directory.Exists(directoryOrFile)
+            ? directoryOrFile
+            : Path.GetDirectoryName(directoryOrFile);
+        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) return 0;
+        int removed = 0;
+        try
+        {
+            foreach (string file in Directory.EnumerateFiles(dir))
+            {
+                string name = Path.GetFileName(file);
+                bool stale = name.Contains(".stage.", StringComparison.Ordinal)
+                    || name.Contains(".txbak.", StringComparison.Ordinal);
+                if (!stale) continue;
+                try
+                {
+                    File.Delete(file);
+                    removed++;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+        return removed;
+    }
+
     private static void MoveWithRetry(string sourcePath, string destPath)
     {
         for (int attempt = 0; ; attempt++)
@@ -204,6 +236,7 @@ internal sealed class SaveBatchTransaction
             try
             {
                 File.Move(sourcePath, destPath, overwrite: true);
+                AtomicFileIo.FsyncParentDirectory(destPath);
                 return;
             }
             catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException)

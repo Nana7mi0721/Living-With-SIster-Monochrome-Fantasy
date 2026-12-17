@@ -2046,9 +2046,10 @@ func restore_pictures(entries: Array) -> void:
 		if restored_args.size() > 0:
 			restored_args[0] = 0
 		var restored_flags: Dictionary = cmd.get("flags", {}) if cmd.get("flags", null) is Dictionary else {}
+		var restored_animate: Array = (cmd.get("animate", []) as Array) if cmd.get("animate", null) is Array else []
 		draw_picture(number, 0, str(cmd.get("file", "")),
 			str(cmd.get("text", "")), restored_args, int(cmd.get("anchor", 0)), int(cmd.get("kind", -1)),
-			cmd.get("animate", []), restored_flags, false)
+			restored_animate, restored_flags, false)
 		if _states.has(number):
 			var st: Dictionary = _states[number]
 			var changed := false

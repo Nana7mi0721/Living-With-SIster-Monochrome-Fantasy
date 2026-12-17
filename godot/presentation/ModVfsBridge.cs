@@ -812,9 +812,28 @@ public partial class ModVfsBridge : RefCounted
         ["error"] = error,
     };
 
+    private static bool NameOccupiedIgnoreCase(string modsDir, string fileName)
+    {
+        if (!Directory.Exists(modsDir))
+            return false;
+        try
+        {
+            foreach (string entry in Directory.EnumerateFileSystemEntries(modsDir))
+            {
+                if (string.Equals(Path.GetFileName(entry), fileName, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return File.Exists(Path.Combine(modsDir, fileName));
+        }
+        return false;
+    }
+
     private static string ResolveUniqueFileName(string modsDir, string baseFileName)
     {
-        if (!File.Exists(Path.Combine(modsDir, baseFileName)))
+        if (!NameOccupiedIgnoreCase(modsDir, baseFileName))
             return baseFileName;
         string stem = baseFileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
             ? baseFileName[..^4]
@@ -823,7 +842,7 @@ public partial class ModVfsBridge : RefCounted
         for (int i = 2; i < 10_000; i++)
         {
             string candidate = $"{stem}_{i}{ext}";
-            if (!File.Exists(Path.Combine(modsDir, candidate)))
+            if (!NameOccupiedIgnoreCase(modsDir, candidate))
                 return candidate;
         }
         return $"{stem}_{Guid.NewGuid():N}{ext}";

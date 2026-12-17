@@ -454,13 +454,17 @@ func run_suite() -> bool:
 	if pre_db.pending_prefetch_count() != 1:
 		failures.append("second prefetch_texture_async must populate pending queue")
 	pre_db.on_low_memory()
-	if pre_db.pending_prefetch_count() != 0:
-		failures.append("on_low_memory must clear pending prefetched Images")
+	if pre_db.pending_prefetch_count() != 0 or not pre_db._prefetch_task_ids.is_empty():
+		failures.append("on_low_memory must clear pending prefetched Images and drain in-flight prefetch tasks")
+	pre_db.prefetch_texture_async("Picture/p2.png")
+	pre_db.on_low_memory()
+	if pre_db.pending_prefetch_count() != 0 or not pre_db._prefetch_task_ids.is_empty():
+		failures.append("on_low_memory must cancel/drain an in-flight prefetch before trimming")
 	pre_db.prefetch_texture_async("Picture/p3.png")
 	pre_db.drain_prefetch_tasks()
 	pre_db.on_app_paused()
-	if pre_db.pending_prefetch_count() != 0:
-		failures.append("on_app_paused must unconditionally clear pending prefetched Images even on desktop")
+	if pre_db.pending_prefetch_count() != 0 or not pre_db._prefetch_task_ids.is_empty():
+		failures.append("on_app_paused must clear pending prefetched Images and drain tasks even on desktop")
 	# Budget >= 85% skips async prefetch.
 	var tight_db := AssetDB.new(pre_dir, AssetDB.MemoryPolicy.new("ios", 1024, 0.0, false))
 	tight_db.used_bytes = 900

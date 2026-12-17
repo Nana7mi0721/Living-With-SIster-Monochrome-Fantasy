@@ -202,7 +202,8 @@ def audit_database(doc: dict) -> dict:
 def run(args) -> int:
     with open(os.path.join(args.out, args.programs_name), "r", encoding="utf-8") as f:
         doc = json.load(f)
-    with open(os.path.join("docs", "BASELINE.json"), "r", encoding="utf-8") as f:
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(repo_root, "docs", "BASELINE.json"), "r", encoding="utf-8") as f:
         baseline = json.load(f)
     with open(os.path.join(args.out, args.database_name), "r", encoding="utf-8") as f:
         database = json.load(f)

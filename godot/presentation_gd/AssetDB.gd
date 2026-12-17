@@ -1443,6 +1443,7 @@ func invalidate_path(logical: String) -> void:
 
 func clear() -> void:
 	_clear_pending_prefetch()
+	drain_prefetch_tasks()
 	_cache.clear()
 	_sizes.clear()
 	_long_audio_cache.clear()
@@ -1545,6 +1546,7 @@ func _trim_pak_buffer_pools() -> void:
 ## Trim cache according to the active platform MemoryPolicy when the app enters background.
 func on_app_paused() -> int:
 	var dropped_prefetch := _clear_pending_prefetch()
+	drain_prefetch_tasks()
 	if memory_policy == null or memory_policy.background_trim_ratio >= 1.0:
 		return dropped_prefetch
 	var target := memory_policy.background_target_bytes(budget_bytes)
@@ -1560,6 +1562,7 @@ func on_app_paused() -> int:
 ## Drop all cache references under OS memory pressure while keeping live RefCounted users valid.
 func on_low_memory() -> int:
 	var dropped_prefetch := _clear_pending_prefetch()
+	drain_prefetch_tasks()
 	var evicted := trim_to(0) + _clear_long_audio_cache()
 	_trim_pak_buffer_pools()
 	return evicted + dropped_prefetch

@@ -1154,7 +1154,7 @@ public partial class VmController : Node, IHost, IVmSession
             Anchor = move.Anchor != 0 ? move.Anchor : prev.Anchor,
             Animate = move.Animate is { Length: > 0 } ? move.Animate : prev.Animate,
             ScaleMode = move.ScaleMode != 0 ? move.ScaleMode : prev.ScaleMode,
-            BlendMode = (move.BlendMode != 0 && move.BlendMode != 15) ? (byte)(move.BlendMode & 0x0F) : prev.BlendMode,
+            BlendMode = move.BlendMode != 15 ? (byte)(move.BlendMode & 0x0F) : prev.BlendMode,
             KeepShift = move.KeepShift,
             Relative = false,
             HasSpan = false,
@@ -2015,6 +2015,8 @@ public partial class VmController : Node, IHost, IVmSession
         return false;
     }
 
+    private const long MaxTextReadBytes = 2L * 1024L * 1024L;
+
     public string? ReadTextFile(string path)
     {
         if (string.IsNullOrWhiteSpace(path)) return null;
@@ -2022,12 +2024,6 @@ public partial class VmController : Node, IHost, IVmSession
         {
             char c = path[i];
             if (c == '\r' || c == '\n' || c == '\0' || c < 0x20) return null;
-        }
-
-        if (ModVfs != null)
-        {
-            string? fromMod = ModVfs.ReadTextFile(path);
-            if (fromMod != null) return fromMod;
         }
 
         string raw = path.Replace('\\', '/').Trim();
@@ -2050,10 +2046,16 @@ public partial class VmController : Node, IHost, IVmSession
 
         if (!IsAllowedTextReadExtension(strippedSegs)) return null;
 
+        if (ModVfs != null)
+        {
+            string? fromMod = ModVfs.ReadTextFile(raw, MaxTextReadBytes);
+            if (fromMod != null) return fromMod;
+        }
+
         if (MediaPak != null && MediaPak.IsOpen && logicalSlash.Length > 0 && MediaPak.Has(logicalSlash))
         {
             byte[]? pakBytes = MediaPak.Read(logicalSlash);
-            if (pakBytes != null) return ModVfs.DecodeTextBytes(pakBytes);
+            if (pakBytes != null && pakBytes.Length <= MaxTextReadBytes) return ModVfs.DecodeTextBytes(pakBytes);
         }
 
         if (!string.IsNullOrEmpty(AssetRoot) && strippedSegs.Length > 0)
@@ -2113,7 +2115,7 @@ public partial class VmController : Node, IHost, IVmSession
             if ((File.GetAttributes(filePath) & FileAttributes.ReparsePoint) != 0)
                 return null;
             using var fs = new FileStream(filePath, FileMode.Open, System.IO.FileAccess.Read, FileShare.Read);
-            if (fs.Length > ModVfs.MaxEntryReadBytes) return null;
+            if (fs.Length > MaxTextReadBytes) return null;
             byte[] buf = new byte[(int)fs.Length];
             fs.ReadExactly(buf);
             return ModVfs.DecodeTextBytes(buf);

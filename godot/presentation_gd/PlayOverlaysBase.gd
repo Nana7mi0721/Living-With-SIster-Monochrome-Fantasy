@@ -54,6 +54,7 @@ const URI_COPY_CHUNK_BYTES := 1024 * 1024
 const MOBILE_HINTS_PATH := "user://mobile_hints.cfg"
 const JOY_TOAST_DURATION_MS := 2200
 const JOY_TOAST_DEBOUNCE_MS := 1500
+const FAULT_MODAL_Z_INDEX := 200
 
 var _toast_label: Label
 var _toast_action_btn: Button
@@ -690,6 +691,7 @@ func backlog_open() -> bool:
 func open_backlog() -> void:
 	if _title_confirm_open:
 		return
+	close_other_modals("backlog")
 	if _backlog_root == null:
 		_build_backlog_overlay()
 	if _backlog_label == null:
@@ -902,6 +904,7 @@ func title_confirm_open() -> bool:
 
 
 func open_title_confirm() -> void:
+	close_other_modals("title_confirm")
 	if _backlog_open:
 		close_backlog()
 	if _title_confirm_root == null:
@@ -1073,8 +1076,9 @@ func _build_fault_modal(has_save: bool) -> void:
 			_fault_close_button.visible = not is_ios
 			_fault_close_button.disabled = is_ios
 		return
-	var shell := _create_modal_shell("FaultModal", 100, 0.72, Vector2(280.0, 130.0), false, [16, 16, 16, 16], 10)
+	var shell := _create_modal_shell("FaultModal", FAULT_MODAL_Z_INDEX, 0.72, Vector2(280.0, 130.0), false, [16, 16, 16, 16], 10)
 	_fault_root = shell["root"]
+	_fault_root.z_index = FAULT_MODAL_Z_INDEX
 	_fault_root.visible = true
 	var column: VBoxContainer = shell["column"]
 
@@ -1132,9 +1136,52 @@ func _build_fault_modal(has_save: bool) -> void:
 
 
 func show_fault_modal(reason: String, has_save: bool) -> void:
+	close_other_modals("fault")
 	_build_fault_modal(has_save)
+	if _fault_root != null:
+		_fault_root.z_index = FAULT_MODAL_Z_INDEX
+		_fault_root.visible = true
 	if _fault_reason != null:
 		_fault_reason.text = reason if not reason.is_empty() else "unhandled opcode"
+
+
+## Unified mutual-exclusion closer for regular overlays (never closes FaultModal).
+func close_other_modals(except_modal: String = "") -> void:
+	if except_modal != "mods_confirm" and _mods_confirm_open and has_method("close_mods_confirm"):
+		Callable(self, "close_mods_confirm").call()
+	if except_modal != "mods" and _mods_open and has_method("close_mod_manager"):
+		Callable(self, "close_mod_manager").call()
+	if except_modal != "safe_boot" and _safe_boot_open and has_method("close_safe_boot_notice"):
+		Callable(self, "close_safe_boot_notice").call()
+	if except_modal != "transfer" and _transfer_open and has_method("close_save_transfer"):
+		Callable(self, "close_save_transfer").call()
+	if except_modal != "backlog" and _backlog_open:
+		close_backlog()
+	if except_modal != "title_confirm" and _title_confirm_open:
+		cancel_title_confirm()
+	if except_modal != "save_confirm" and _save_confirm_open:
+		cancel_save_overwrite()
+	if except_modal != "quit_confirm" and _quit_confirm_open:
+		cancel_quit()
+	if except_modal != "drawer" and _drawer_open:
+		close_drawer()
+	if except_modal != "audio" and _audio_open:
+		close_audio_settings()
+
+
+func _record_joy_cancel_timestamp_for_host() -> void:
+	var host := get_parent()
+	if host == null:
+		return
+	if host.has_method("record_joy_cancel_timestamp"):
+		host.call("record_joy_cancel_timestamp")
+		return
+	for sibling in host.get_children():
+		if sibling == self or not is_instance_valid(sibling):
+			continue
+		if sibling.has_method("record_joy_cancel_timestamp"):
+			sibling.call("record_joy_cancel_timestamp")
+			return
 
 
 func hide_fault_modal() -> void:
@@ -1502,6 +1549,7 @@ func save_confirm_open() -> bool:
 func open_save_confirm(slot: int, pointer_pos: Vector2 = Vector2.ZERO, is_pointer: bool = false, slot_exists: bool = true, is_load_mode: bool = false) -> void:
 	if is_load_mode and not slot_exists:
 		return
+	close_other_modals("save_confirm")
 	_build_save_confirm()
 	_save_confirm_slot = maxi(1, slot)
 	_save_confirm_pos = pointer_pos
@@ -1609,6 +1657,7 @@ func quit_confirm_open() -> bool:
 
 
 func open_quit_confirm() -> void:
+	close_other_modals("quit_confirm")
 	_build_quit_confirm()
 	if _quit_confirm_root != null:
 		_quit_confirm_root.visible = true
@@ -2057,6 +2106,7 @@ func drawer_open() -> bool:
 
 
 func open_drawer() -> void:
+	close_other_modals("drawer")
 	_build_drawer()
 	_sync_gesture_guide_visibility()
 	if _drawer_root != null:
@@ -2278,6 +2328,7 @@ func audio_settings_open() -> bool:
 
 
 func open_audio_settings(retail_master_pct: int, mix: Dictionary) -> void:
+	close_other_modals("audio")
 	_build_audio_settings()
 	_audio_levels = [
 		clampi(int(mix.get("bgm", 10)), 0, 10),

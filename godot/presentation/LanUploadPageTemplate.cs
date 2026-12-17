@@ -86,7 +86,7 @@ public partial class LanSaveUploadServer : RefCounted
 </div>
 <script>
 (function() {
-  var token = "{{token}}";
+  var token = {{System.Text.Json.JsonSerializer.Serialize(token, PresentationJsonContext.Default.String)}};
   var dropzone = document.getElementById("dropzone");
   var fileInput = document.getElementById("fileInput");
   var fileList = document.getElementById("fileList");

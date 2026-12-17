@@ -614,19 +614,65 @@ func _sync_hold_joy_ok() -> void:
 
 func hide_virtual_cursor() -> void:
 	var was_visible := virtual_cursor_visible
+	var released_holds := _release_virtual_cursor_holds()
 	virtual_cursor_visible = false
 	virtual_cursor_alpha = 0.0
 	_joy_cursor_idle_sec = 0.0
 	_joy_cursor_fading_out = false
 	_joy_cursor_fade_elapsed = 0.0
 	_mouse_takeover_accum_px = 0.0
-	if was_visible:
+	if was_visible or released_holds:
 		virtual_cursor_updated.emit(virtual_cursor_position, false, 0.0, false)
+
+
+func _release_virtual_cursor_holds() -> bool:
+	var released := false
+	if _joy_emulated_left_rt:
+		_release_virtual_left_click("rt")
+		released = true
+	if _joy_emulated_left_r3:
+		_release_virtual_left_click("r3")
+		released = true
+	if _joy_emulated_right_lt:
+		_release_virtual_right_click()
+		released = true
+	if _joy_virtual_left_held:
+		_joy_virtual_left_held = false
+		_joy_virtual_left_rt = false
+		_joy_virtual_left_r3 = false
+		pointer_pressed = false
+		_joy_cursor_pointer_click = false
+		released = true
+		_emit_virtual_cursor_pointer_release(MOUSE_BUTTON_LEFT)
+	if _joy_virtual_right_held:
+		_joy_virtual_right_held = false
+		right_pressed = false
+		released = true
+		_emit_virtual_cursor_pointer_release(MOUSE_BUTTON_RIGHT)
+	return released
+
+
+func _emit_virtual_cursor_pointer_release(button_index: int) -> void:
+	var mb := InputEventMouseButton.new()
+	mb.button_index = button_index
+	mb.pressed = false
+	mb.position = virtual_cursor_position
+	mb.global_position = virtual_cursor_position
+	if modal_open_hint:
+		_push_emulated_modal_event(mb)
+		return
+	mb.device = InputEvent.DEVICE_ID_EMULATION
+	virtual_cursor_emulated_dispatches += 1
+	virtual_cursor_emulated_event.emit(mb)
+
+
+static func _clamp_virtual_cursor_pos(pos: Vector2) -> Vector2:
+	return pos.clamp(Vector2.ZERO, LOGICAL_RECT.size - Vector2.ONE)
 
 
 func _wake_virtual_cursor() -> void:
 	if not virtual_cursor_visible:
-		virtual_cursor_position = hover_position.clamp(Vector2.ZERO, LOGICAL_RECT.size) if mouse_seen else Vector2(512.0, 288.0)
+		virtual_cursor_position = _clamp_virtual_cursor_pos(hover_position) if mouse_seen else Vector2(512.0, 288.0)
 		virtual_cursor_visible = true
 		_mouse_takeover_accum_px = 0.0
 		_last_real_mouse_pos = Vector2(-1.0, -1.0)
@@ -1721,7 +1767,7 @@ func step_virtual_cursor(delta: float) -> void:
 	_joy_cursor_velocity = vel
 	if vel != Vector2.ZERO:
 		_wake_virtual_cursor()
-		var next_pos := (virtual_cursor_position + vel * delta).clamp(Vector2.ZERO, LOGICAL_RECT.size)
+		var next_pos := _clamp_virtual_cursor_pos(virtual_cursor_position + vel * delta)
 		var moved_delta := next_pos - virtual_cursor_position
 		virtual_cursor_position = next_pos
 		if not modal_open_hint:
@@ -1878,6 +1924,9 @@ func _handle_joypad_motion(jm: InputEventJoypadMotion) -> bool:
 	]:
 		return false
 	if jm.device != active_joypad_id:
+		if _is_android_platform() and jm.axis in [JOY_AXIS_TRIGGER_LEFT, JOY_AXIS_TRIGGER_RIGHT] \
+				and absf(jm.axis_value) >= JOY_TRIGGER_ANDROID_STUCK_MIN and absf(jm.axis_value) <= JOY_TRIGGER_ANDROID_STUCK_MAX:
+			return false
 		if absf(jm.axis_value) <= JOY_TAKEOVER_THRESHOLD:
 			return false
 		_activate_joypad_device(jm.device)
@@ -2170,6 +2219,7 @@ func clear_suppression() -> void:
 
 ## Clear mouse button held state, touch gesture state, and click latches (keeps wheel state untouched).
 func clear_pointer_latches(preserve_confirm_hold: bool = false) -> void:
+	_release_virtual_cursor_holds()
 	pointer_pressed = false
 	right_pressed = false
 	middle_pressed = false

@@ -302,7 +302,7 @@ public sealed class Round5PresentationAuditTests
         Assert.DoesNotContain("Secret", jsonNonUsers, StringComparison.Ordinal);
         Assert.Equal("{\"p\":\"<HOST_PATH>/save.json\"}", jsonNonUsers);
 
-        string extWinPath = ApplyPathRedactorRules(rules, @"\\?\D:\Secret\a.txt and \\?\C:\" + "Users\Alice\b.txt");
+        string extWinPath = ApplyPathRedactorRules(rules, @"\\?\D:\Secret\a.txt and \\?\C:\" + "Users\\Alice\\b.txt");
         Assert.DoesNotContain("Secret", extWinPath, StringComparison.Ordinal);
         Assert.DoesNotContain("Alice", extWinPath, StringComparison.Ordinal);
         Assert.Equal("<HOST_PATH>/a.txt and <USER_DIR>/b.txt", extWinPath);
@@ -326,12 +326,12 @@ public sealed class Round5PresentationAuditTests
         Assert.Equal("copy <USER_DIR> and <USER_DIR>/save.json",
             ApplyPathRedactorRules(rules, "copy " + posixUserRoot + "Alice and " + posixUserRoot + "Bob/save.json"));
         Assert.Equal("open <USER_DIR> and <USER_DIR>/save.json",
-            ApplyPathRedactorRules(rules, winUserRoot + "Alice and " + winUserRoot + "Bob\\save.json"));
+            ApplyPathRedactorRules(rules, "open " + winUserRoot + "Alice and " + winUserRoot + "Bob\\save.json"));
         Assert.Equal("open <USER_DIR> and <HOST_PATH>/save.json",
-            ApplyPathRedactorRules(rules, winUserRoot + "Alice and D:\\Secret\\save.json"));
+            ApplyPathRedactorRules(rules, "open " + winUserRoot + "Alice and D:\\Secret\\save.json"));
         Assert.Equal("open <USER_DIR>/a.txt and <USER_DIR>/b.txt",
-            ApplyPathRedactorRules(rules, winUserRoot + "John Doe\\a.txt and " + winUserRoot + "Jane Doe\\b.txt"));
+            ApplyPathRedactorRules(rules, "open " + winUserRoot + "John Doe\\a.txt and " + winUserRoot + "Jane Doe\\b.txt"));
         Assert.Equal("err at <USER_DIR>",
-            ApplyPathRedactorRules(rules, winUserRoot + "John Doe"));
+            ApplyPathRedactorRules(rules, "err at " + winUserRoot + "John Doe"));
     }
 }

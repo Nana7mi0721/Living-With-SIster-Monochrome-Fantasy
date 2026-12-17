@@ -26,13 +26,8 @@ internal sealed class SaveSlotStore
         public GameDatabase.OverlayIndex? OverlayIndex;
     }
 
-    private static readonly StringComparer PathComparer = OperatingSystem.IsWindows()
-        ? StringComparer.OrdinalIgnoreCase
-        : StringComparer.Ordinal;
-
-    private static readonly StringComparison PathComparison = OperatingSystem.IsWindows()
-        ? StringComparison.OrdinalIgnoreCase
-        : StringComparison.Ordinal;
+    private static readonly StringComparer PathComparer = AtomicFileIo.PathComparer;
+    private static readonly StringComparison PathComparison = AtomicFileIo.PathComparison;
 
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
@@ -56,8 +51,7 @@ internal sealed class SaveSlotStore
     private static string NormalizeCacheKey(string path)
     {
         if (string.IsNullOrEmpty(path)) return path;
-        try { return Path.GetFullPath(path); }
-        catch { return path; }
+        return AtomicFileIo.NormalizePathKey(path);
     }
 
     public string SavePath => _savePath;
@@ -118,7 +112,19 @@ internal sealed class SaveSlotStore
         }
         string key = NormalizeCacheKey(path);
         _saveReadCache.Remove(key);
-        if (string.Equals(key, _normalizedSavePath, PathComparison)
+        string mainKey = key;
+        if (key.EndsWith(".bak", StringComparison.OrdinalIgnoreCase))
+        {
+            mainKey = key[..^4];
+            _saveReadCache.Remove(mainKey);
+        }
+        else
+        {
+            _saveReadCache.Remove(key + ".bak");
+        }
+        if (string.Equals(mainKey, _normalizedSavePath, PathComparison)
+            || string.Equals(key, _normalizedSavePath, PathComparison)
+            || string.Equals(mainKey, _normalizedSaveBakPath, PathComparison)
             || string.Equals(key, _normalizedSaveBakPath, PathComparison))
         {
             _hasSaveCache = null;

@@ -38,7 +38,8 @@ def build(root: str) -> tuple:
         warnings += [{"where": name, **w} for w in m.get("warnings", [])]
         _merge_unknown_opcodes(unknown_opcodes, m.get("unknown_opcodes"))
         maps.append({
-            "id": m["id"], "file": m["file"], "width": m["width"], "height": m["height"],
+            "id": m["id"], "name": m["name"], "file": m["file"],
+            "width": m["width"], "height": m["height"],
             "tileset_id": m["tileset_id"], "event_count": m.get("event_count"),
             "page_count": m.get("page_count"), "events": m["events"],
         })

@@ -194,6 +194,14 @@ public sealed class SavedPicture
     [JsonPropertyName("flags")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Dictionary<string, int>? Flags { get; set; }
+    /// <summary>Opcode 150 transition/animation arguments carried across save/restore.</summary>
+    [JsonPropertyName("animate")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<int>? Animate { get; set; }
+    /// <summary>Persistent opcode 290 picture effect state (JSON object), preserved for load replay.</summary>
+    [JsonPropertyName("effects_290")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public JsonElement? Effects290 { get; set; }
 }
 
 /// <summary>One audio track playing when the slot was written (BGM/BGS/SE).</summary>
@@ -524,6 +532,12 @@ public static class SaveCodec
                     if (string.IsNullOrEmpty(key) || key.Length > 32) return false;
                 }
             }
+            if (pic.Animate != null && pic.Animate.Count > 32) return false;
+            if (pic.Effects290 is JsonElement fx)
+            {
+                if (fx.ValueKind != JsonValueKind.Object) return false;
+                if (fx.GetRawText().Length > 32_768) return false;
+            }
         }
 
         if (state.Audio.Count > MaxAudio) return false;
@@ -689,28 +703,31 @@ public static class SaveCodec
         {
             throw new IOException($"save JSON size out of bounds ({payload.Length} bytes, max {MaxSaveBytes})");
         }
-        string? dir = Path.GetDirectoryName(path);
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-
-        // Rotate a known-good slot to .bak. A corrupt main file must never overwrite
-        // the last good backup; the backup itself is written through a fsynced temp.
-        if (File.Exists(path))
+        lock (AtomicFileIo.LockForPath(path))
         {
-            string? current = TryReadText(path);
-            if (current != null && FromJson(current) != null)
+            string? dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+            // Rotate a known-good slot to .bak. A corrupt main file must never overwrite
+            // the last good backup; the backup itself is written through a fsynced temp.
+            if (File.Exists(path))
             {
-                try
+                string? current = TryReadText(path);
+                if (current != null && FromJson(current) != null)
                 {
-                    AtomicFileIo.WriteText(path + ".bak", current);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    // Backup is best effort; the atomic replace below still protects the target slot.
+                    try
+                    {
+                        AtomicFileIo.WriteText(path + ".bak", current);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        // Backup is best effort; the atomic replace below still protects the target slot.
+                    }
                 }
             }
-        }
 
-        AtomicFileIo.WriteBytes(path, payload);
+            AtomicFileIo.WriteBytes(path, payload);
+        }
     }
 
     /// <summary>
@@ -719,27 +736,30 @@ public static class SaveCodec
     /// </summary>
     public static SaveReadResult ReadWithSource(string path)
     {
-        var mainAudit = new SaveAuditReport { SourceKind = SaveAuditSource.NativeMain };
-        (SaveState? main, SaveReadStatus mainStatus, string mainError) = ReadOneDetailed(path, mainAudit);
-        if (main != null)
-            return new SaveReadResult(main, SaveSlotSource.Main, mainAudit, SaveReadStatus.Ok, "");
-
-        var backupAudit = new SaveAuditReport { SourceKind = SaveAuditSource.NativeBackupFallback };
-        (SaveState? backup, SaveReadStatus bakStatus, string bakError) = ReadOneDetailed(path + ".bak", backupAudit);
-        if (backup != null)
-            return new SaveReadResult(backup, SaveSlotSource.Backup, backupAudit, SaveReadStatus.Ok, "");
-
-        if (mainStatus == SaveReadStatus.NotFound && bakStatus == SaveReadStatus.NotFound)
-            return new SaveReadResult(null, SaveSlotSource.None, null, SaveReadStatus.NotFound, "");
-
-        if (mainStatus == SaveReadStatus.IoError || bakStatus == SaveReadStatus.IoError)
+        lock (AtomicFileIo.LockForPath(path))
         {
-            string err = mainStatus == SaveReadStatus.IoError ? mainError : bakError;
-            return new SaveReadResult(null, SaveSlotSource.None, null, SaveReadStatus.IoError, err);
-        }
+            var mainAudit = new SaveAuditReport { SourceKind = SaveAuditSource.NativeMain };
+            (SaveState? main, SaveReadStatus mainStatus, string mainError) = ReadOneDetailed(path, mainAudit);
+            if (main != null)
+                return new SaveReadResult(main, SaveSlotSource.Main, mainAudit, SaveReadStatus.Ok, "");
 
-        string corruptErr = !string.IsNullOrEmpty(mainError) ? mainError : bakError;
-        return new SaveReadResult(null, SaveSlotSource.None, null, SaveReadStatus.CorruptOrInvalid, corruptErr);
+            var backupAudit = new SaveAuditReport { SourceKind = SaveAuditSource.NativeBackupFallback };
+            (SaveState? backup, SaveReadStatus bakStatus, string bakError) = ReadOneDetailed(path + ".bak", backupAudit);
+            if (backup != null)
+                return new SaveReadResult(backup, SaveSlotSource.Backup, backupAudit, SaveReadStatus.Ok, "");
+
+            if (mainStatus == SaveReadStatus.NotFound && bakStatus == SaveReadStatus.NotFound)
+                return new SaveReadResult(null, SaveSlotSource.None, null, SaveReadStatus.NotFound, "");
+
+            if (mainStatus == SaveReadStatus.IoError || bakStatus == SaveReadStatus.IoError)
+            {
+                string err = mainStatus == SaveReadStatus.IoError ? mainError : bakError;
+                return new SaveReadResult(null, SaveSlotSource.None, null, SaveReadStatus.IoError, err);
+            }
+
+            string corruptErr = !string.IsNullOrEmpty(mainError) ? mainError : bakError;
+            return new SaveReadResult(null, SaveSlotSource.None, null, SaveReadStatus.CorruptOrInvalid, corruptErr);
+        }
     }
 
     public static SaveState? Read(string path) => ReadWithSource(path).State;

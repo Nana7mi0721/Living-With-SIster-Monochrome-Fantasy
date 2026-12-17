@@ -4,6 +4,7 @@ extends "res://presentation_gd/PlayOverlaysBase.gd"
 const _CrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
 
 var _share_export_mutex := Mutex.new()
+var _android_export_state_mutex := Mutex.new()
 
 
 static func _display_safe_path(path: String) -> String:
@@ -44,6 +45,7 @@ func _input(event: InputEvent) -> void:
 			if modal_jb.pressed:
 				var cancel_btn := JOY_BUTTON_A if _gamepad_swap_confirm_cancel else JOY_BUTTON_B
 				if modal_jb.button_index == cancel_btn:
+					_record_joy_cancel_timestamp_for_host()
 					if close_topmost_modal() and is_inside_tree() and get_viewport() != null:
 						get_viewport().set_input_as_handled()
 					return
@@ -96,11 +98,11 @@ func close_non_fault_modals() -> void:
 		_ios_picker_mode = "abandoned"
 	elif _ios_picker_mode.is_empty():
 		_cleanup_ios_export_temp()
-	if _android_export_in_flight:
+	if bool(_android_export_state_snapshot().get("in_flight", false)):
 		if not _android_export_temp_dir.is_empty():
 			_android_retired_export_dirs.append(_android_export_temp_dir)
 			_android_export_temp_dir = ""
-		_android_export_in_flight = false
+		_set_android_export_state(false, "save")
 	else:
 		_cleanup_android_export_temp()
 		_cleanup_retired_android_export_dirs()
@@ -776,6 +778,7 @@ func _is_transfer_session_in_gameplay() -> bool:
 
 
 func open_save_transfer(save_dir: String, session_ctrl: Object = null) -> void:
+	close_other_modals("transfer")
 	_build_save_transfer()
 	_transfer_save_dir = save_dir
 	_transfer_session = session_ctrl
@@ -792,6 +795,7 @@ func open_save_transfer(save_dir: String, session_ctrl: Object = null) -> void:
 
 
 func open_save_transfer_for_batch(batch: Dictionary, save_dir: String, session_ctrl: Object = null) -> void:
+	close_other_modals("transfer")
 	_build_save_transfer()
 	_transfer_save_dir = save_dir
 	_transfer_session = session_ctrl
@@ -816,12 +820,12 @@ func close_save_transfer() -> void:
 		_ios_picker_mode = "abandoned"
 	elif _ios_picker_mode.is_empty():
 		_cleanup_ios_export_temp()
-	if _android_export_in_flight:
+	if bool(_android_export_state_snapshot().get("in_flight", false)):
 		# Defer deleting the active temp directory so a running native background copy is never truncated.
 		if not _android_export_temp_dir.is_empty():
 			_android_retired_export_dirs.append(_android_export_temp_dir)
 			_android_export_temp_dir = ""
-		_android_export_in_flight = false
+		_set_android_export_state(false, "save")
 	else:
 		_cleanup_android_export_temp()
 	_clear_pending_import()
@@ -832,11 +836,12 @@ func close_save_transfer() -> void:
 
 
 func _exit_tree() -> void:
+	_disconnect_android_export_signals()
 	_reset_touch_scroll()
 	stop_lan_upload_server()
 	_ios_picker_mode = ""
 	_cleanup_ios_export_temp()
-	_android_export_in_flight = false
+	_set_android_export_state(false, "save")
 	_cleanup_android_export_temp()
 	_cleanup_retired_android_export_dirs()
 	_clear_pending_import()
@@ -862,6 +867,7 @@ func open_lan_qr_transfer() -> void:
 	_build_save_transfer()
 	if _reject_if_ios_picker_busy():
 		return
+	close_other_modals("transfer")
 	_clear_pending_import()
 	_set_transfer_view("lan_qr")
 	if _transfer_root != null:
@@ -1253,6 +1259,8 @@ func poll_lan_upload_server() -> void:
 			if bool(pull_res.get("ok", false)):
 				var pull_batch_json := str(pull_res.get("batch_json", ""))
 				stop_lan_upload_server()
+				if not _transfer_open:
+					open_save_transfer(_transfer_save_dir, _transfer_session)
 				var parsed_pull: Variant = JSON.parse_string(pull_batch_json)
 				if parsed_pull is Dictionary:
 					Callable(self, "present_import_batch").call(parsed_pull)
@@ -1262,6 +1270,8 @@ func poll_lan_upload_server() -> void:
 						_transfer_status.text = "拉取对方存档成功，但批次解析失败。"
 				return
 			else:
+				if not _transfer_open:
+					open_save_transfer(_transfer_save_dir, _transfer_session)
 				if _transfer_status != null:
 					_transfer_status.text = str(pull_res.get("error", "拉取对方存档失败"))
 				_lan_last_peers_sig = ""
@@ -1649,7 +1659,7 @@ func _cleanup_retired_android_export_dirs() -> void:
 
 
 func _reject_if_android_export_busy() -> bool:
-	if not _android_export_in_flight:
+	if not bool(_android_export_state_snapshot().get("in_flight", false)):
 		return false
 	if _transfer_status != null:
 		_transfer_status.text = "正在导出存档，请等待当前导出完成..."
@@ -1667,6 +1677,45 @@ func _connect_android_export_signals(importer: Object) -> void:
 		var cb_fail := Callable(self, "_on_android_save_export_failed")
 		if not importer.is_connected("save_export_failed", cb_fail):
 			importer.connect("save_export_failed", cb_fail)
+
+
+func _disconnect_android_export_signals() -> void:
+	var importers: Array = []
+	if _android_importer_override != null and is_instance_valid(_android_importer_override):
+		importers.append(_android_importer_override)
+	if Engine.has_singleton("LwsmfAndroidImporter"):
+		var singleton := Engine.get_singleton("LwsmfAndroidImporter")
+		if singleton != null and is_instance_valid(singleton):
+			importers.append(singleton)
+	for importer in importers:
+		if _android_plugin_can_connect(importer, "save_exported"):
+			var cb_ok := Callable(self, "_on_android_save_exported")
+			if importer.is_connected("save_exported", cb_ok):
+				importer.disconnect("save_exported", cb_ok)
+		if _android_plugin_can_connect(importer, "save_export_failed"):
+			var cb_fail := Callable(self, "_on_android_save_export_failed")
+			if importer.is_connected("save_export_failed", cb_fail):
+				importer.disconnect("save_export_failed", cb_fail)
+
+
+func _set_android_export_state(in_flight: bool, kind: String = "") -> void:
+	_android_export_state_mutex.lock()
+	_android_export_in_flight = in_flight
+	if not kind.is_empty():
+		_android_export_kind = kind
+	elif not in_flight:
+		_android_export_kind = "save"
+	_android_export_state_mutex.unlock()
+
+
+func _android_export_state_snapshot() -> Dictionary:
+	_android_export_state_mutex.lock()
+	var snapshot := {
+		"in_flight": _android_export_in_flight,
+		"kind": _android_export_kind,
+	}
+	_android_export_state_mutex.unlock()
+	return snapshot
 
 
 func _prepare_android_export_temp_file(format_id: String, default_name: String) -> String:
@@ -1700,13 +1749,12 @@ func _execute_android_sharesheet_export() -> void:
 	var temp_path := _prepare_android_export_temp_file(_export_format_id, default_name)
 	if temp_path.is_empty():
 		return
-	_android_export_kind = "save"
-	_android_export_in_flight = true
+	_set_android_export_state(true, "save")
 	if bool(android_importer.call("export_via_sharesheet", temp_path, default_name, "分享存档：%s" % default_name)):
 		if _transfer_status != null:
 			_transfer_status.text = "正在调起系统分享面板..."
 	else:
-		_android_export_in_flight = false
+		_set_android_export_state(false, "save")
 		_cleanup_android_export_temp()
 		if _transfer_status != null:
 			_transfer_status.text = "无法打开系统分享面板，请尝试「保存到手机目录」或「局域网扫码传档」。"
@@ -1730,13 +1778,12 @@ func _execute_android_local_export() -> void:
 		var temp_path := _prepare_android_export_temp_file(_export_format_id, default_name)
 		if temp_path.is_empty():
 			return
-		_android_export_kind = "save"
-		_android_export_in_flight = true
+		_set_android_export_state(true, "save")
 		if bool(android_importer.call("export_to_local_storage", temp_path, default_name)):
 			if _transfer_status != null:
 				_transfer_status.text = "请在系统文件管理器中选择保存目录..."
 		else:
-			_android_export_in_flight = false
+			_set_android_export_state(false, "save")
 			_cleanup_android_export_temp()
 			if _transfer_status != null:
 				_transfer_status.text = "无法调起系统目录保存，请尝试「局域网扫码传档」。"
@@ -1780,12 +1827,10 @@ func _share_exported_file_locked(source_path: String, display_name: String, choo
 		if not _android_plugin_can_call(android_importer, "export_via_sharesheet"):
 			return false
 		_connect_android_export_signals(android_importer)
-		_android_export_kind = export_kind
-		_android_export_in_flight = true
+		_set_android_export_state(true, export_kind)
 		if bool(android_importer.call("export_via_sharesheet", source_path, display_name, chooser_title)):
 			return true
-		_android_export_in_flight = false
-		_android_export_kind = "save"
+		_set_android_export_state(false, "save")
 		return false
 	if _is_ios_platform():
 		if _reject_if_ios_picker_busy():
@@ -1800,14 +1845,14 @@ func _share_exported_file_locked(source_path: String, display_name: String, choo
 
 
 func _on_android_save_exported(detail: String) -> void:
-	if not _android_retired_export_dirs.is_empty() and _android_export_in_flight and not _android_export_temp_dir.is_empty():
+	var snapshot := _android_export_state_snapshot()
+	if not _android_retired_export_dirs.is_empty() and bool(snapshot.get("in_flight", false)) and not _android_export_temp_dir.is_empty():
 		var retired_dir: String = _android_retired_export_dirs.pop_front()
 		if not retired_dir.is_empty():
 			_SaveTransferArchive.remove_dir_recursive(retired_dir)
 		return
-	var kind := _android_export_kind
-	_android_export_kind = "save"
-	_android_export_in_flight = false
+	var kind := str(snapshot.get("kind", "save"))
+	_set_android_export_state(false, "save")
 	_cleanup_android_export_temp()
 	_cleanup_retired_android_export_dirs()
 	if kind == "diagnostics":
@@ -1823,14 +1868,14 @@ func _on_android_save_exported(detail: String) -> void:
 
 
 func _on_android_save_export_failed(reason: String) -> void:
-	if not _android_retired_export_dirs.is_empty() and _android_export_in_flight and not _android_export_temp_dir.is_empty():
+	var snapshot := _android_export_state_snapshot()
+	if not _android_retired_export_dirs.is_empty() and bool(snapshot.get("in_flight", false)) and not _android_export_temp_dir.is_empty():
 		var retired_dir: String = _android_retired_export_dirs.pop_front()
 		if not retired_dir.is_empty():
 			_SaveTransferArchive.remove_dir_recursive(retired_dir)
 		return
-	var kind := _android_export_kind
-	_android_export_kind = "save"
-	_android_export_in_flight = false
+	var kind := str(snapshot.get("kind", "save"))
+	_set_android_export_state(false, "save")
 	_cleanup_android_export_temp()
 	_cleanup_retired_android_export_dirs()
 	if kind == "diagnostics":

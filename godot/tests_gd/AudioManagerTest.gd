@@ -368,6 +368,46 @@ func run_suite() -> bool:
 	mixer._output_device_override = ""
 	mixer.set_user_mix(10, 10, 10, false)
 
+	# 19. B9: non-looping tracks finish naturally, reconcile retry backoff caps, snapshot falls back to last position.
+	mixer.reset()
+	mixer.set_master_volumes(100, 100, 100)
+	mixer.set_user_mix(10, 10, 10, false)
+	_expect(mixer.play(AudioManager.CHANNEL_BGM, "Sound/stub.wav", 80, 0, 100, 0, false), "non-loop bgm play")
+	_expect(not bool(mixer.current_track(AudioManager.CHANNEL_BGM).get("loop", true)), "non-loop flag stored on track")
+	var nonloop_player := mixer.player_for(AudioManager.CHANNEL_BGM)
+	nonloop_player.finished.emit()
+	_expect(mixer.current_file(AudioManager.CHANNEL_BGM) == "", "natural end clears non-loop track")
+	mixer.reconcile_audio_output()
+	_expect(mixer.current_file(AudioManager.CHANNEL_BGM) == "", "natural end must not be restarted by reconcile")
+
+	mixer.reset()
+	mixer.play(AudioManager.CHANNEL_BGM, "Sound/stub.wav", 80, 0, 100, 0)
+	var dropped_player := mixer.player_for(AudioManager.CHANNEL_BGM)
+	dropped_player.stop()
+	mixer._last_known_positions[AudioManager.CHANNEL_BGM] = 1.25
+	var drop_snap := mixer.snapshot()
+	_expect(drop_snap.size() == 1 and int(drop_snap[0].get("position_ms", 0)) == 1250,
+		"snapshot must fall back to _last_known_positions after foreground route drop")
+
+	mixer.reset()
+	mixer.play(AudioManager.CHANNEL_BGM, "Sound/stub.wav", 80, 0, 100, 0)
+	var retry_player := mixer.player_for(AudioManager.CHANNEL_BGM)
+	retry_player.stop()
+	retry_player.stream = null
+	mixer._tracks[AudioManager.CHANNEL_BGM]["file"] = "Sound/definitely_missing.wav"
+	mixer._reconcile_failures[AudioManager.CHANNEL_BGM] = 0
+	mixer._reconcile_cooldown_until_ms[AudioManager.CHANNEL_BGM] = 0
+	mixer.reconcile_audio_output()
+	_expect(int(mixer._reconcile_failures[AudioManager.CHANNEL_BGM]) == 1, "failed reconcile records attempt 1")
+	_expect(int(mixer._reconcile_cooldown_until_ms[AudioManager.CHANNEL_BGM]) > 0, "failed reconcile sets backoff")
+	mixer.reconcile_audio_output()
+	_expect(int(mixer._reconcile_failures[AudioManager.CHANNEL_BGM]) == 1, "cooldown skips immediate retry")
+	for _retry_step in 8:
+		mixer._reconcile_cooldown_until_ms[AudioManager.CHANNEL_BGM] = 0
+		mixer.reconcile_audio_output()
+	_expect(int(mixer._reconcile_cooldown_until_ms[AudioManager.CHANNEL_BGM]) == -1,
+		"reconcile retry loop must stop after caps attempts with backoff")
+
 	mixer.reset()
 	if failures == 0:
 		print("AUDIO_MANAGER_TEST_OK checks=%d" % checks)

@@ -231,6 +231,7 @@ func open_mod_manager(
 		session_ctrl: Object = null,
 		in_gameplay: bool = false
 	) -> void:
+	close_other_modals("mods")
 	_build_mod_manager()
 	_mods_dir = mods_dir if not mods_dir.is_empty() else _effective_mods_dir()
 	if bridge != null:
@@ -647,10 +648,10 @@ func _on_mod_reload_pressed() -> void:
 
 func _on_mod_lan_import_pressed() -> void:
 	_ensure_transfer_context()
-	close_mod_manager()
-	open_save_transfer(_transfer_save_dir, _transfer_session)
 	if _reject_if_ios_picker_busy():
 		return
+	close_mod_manager()
+	open_save_transfer(_transfer_save_dir, _transfer_session)
 	if _lan_server == null and _LanSaveUploadServer != null:
 		_lan_server = _LanSaveUploadServer.new()
 	if _lan_server != null and _lan_server.has_method("SetAllowLargeModUploads"):
@@ -895,6 +896,7 @@ func show_safe_boot_notice(
 		save_dir: String = "",
 		session_ctrl: Object = null
 	) -> void:
+	close_other_modals("safe_boot")
 	_build_safe_boot_notice()
 	if not mods_dir.is_empty():
 		_mods_dir = mods_dir

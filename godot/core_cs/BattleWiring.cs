@@ -133,7 +133,7 @@ public sealed class BattleWiring
         var instances = vm.Instances;
         for (int i = 0; i < instances.Count; i++)
         {
-            if (instances[i].EventId == eventId) return true;
+            if (instances[i].IsCommonEvent && instances[i].EventId == eventId) return true;
         }
         return false;
     }
@@ -144,7 +144,7 @@ public sealed class BattleWiring
         for (int i = 0; i < instances.Count; i++)
         {
             var inst = instances[i];
-            if (inst.EventId == eventId && inst.ParentId.HasValue) return true;
+            if (inst.IsCommonEvent && inst.EventId == eventId && inst.ParentId.HasValue) return true;
         }
         return false;
     }
@@ -302,7 +302,7 @@ public sealed class BattleWiring
         for (int i = 0; i < instances.Count; i++)
         {
             var inst = instances[i];
-            if (inst.EventId is WolfIds.BattleGauge or EventTurnStart or EventCommandPhase or EventEnemyAction)
+            if (inst.IsCommonEvent && inst.EventId is WolfIds.BattleGauge or EventTurnStart or EventCommandPhase or EventEnemyAction)
             {
                 ids ??= new List<int>();
                 ids.Add(inst.Id);

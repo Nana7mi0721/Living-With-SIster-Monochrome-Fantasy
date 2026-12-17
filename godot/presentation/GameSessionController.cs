@@ -872,6 +872,21 @@ public partial class GameSessionController : Node
                     }
                     saved.Flags = parsedFlags;
                 }
+                if (entry.TryGetValue("animate", out Variant animateVar) && animateVar.VariantType == Variant.Type.Array)
+                {
+                    var animateList = new List<int>();
+                    foreach (var animItem in animateVar.AsGodotArray())
+                    {
+                        if (animItem.VariantType == Variant.Type.Int) animateList.Add(animItem.AsInt32());
+                    }
+                    if (animateList.Count > 0) saved.Animate = animateList;
+                }
+                if (entry.TryGetValue("effects_290", out Variant fxVar) && fxVar.VariantType == Variant.Type.Dictionary)
+                {
+                    string fxJson = Godot.Json.Stringify(fxVar);
+                    using var fxDoc = JsonDocument.Parse(fxJson);
+                    saved.Effects290 = fxDoc.RootElement.Clone();
+                }
                 result.Add(saved);
             }
             return result;

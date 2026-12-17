@@ -425,6 +425,7 @@ public partial class LanSaveUploadServer : RefCounted
             "Cache-Control: no-store\r\n" +
             "X-Content-Type-Options: nosniff\r\n" +
             "Referrer-Policy: no-referrer\r\n" +
+            "X-Frame-Options: DENY\r\n" +
             "Connection: close\r\n\r\n";
     }
 
@@ -463,6 +464,7 @@ public partial class LanSaveUploadServer : RefCounted
             "Cache-Control: no-store\r\n" +
             "X-Content-Type-Options: nosniff\r\n" +
             "Referrer-Policy: no-referrer\r\n" +
+            "X-Frame-Options: DENY\r\n" +
             "Connection: close\r\n\r\n";
         byte[] headerBytes = Encoding.ASCII.GetBytes(header);
         await WriteWithTimeoutAsync(stream, headerBytes, ct).ConfigureAwait(false);
@@ -514,6 +516,7 @@ public partial class LanSaveUploadServer : RefCounted
             "Cache-Control: no-store\r\n" +
             "X-Content-Type-Options: nosniff\r\n" +
             "Referrer-Policy: no-referrer\r\n" +
+            "X-Frame-Options: DENY\r\n" +
             extraHeaders +
             "Connection: close\r\n\r\n";
         byte[] headerBytes = Encoding.ASCII.GetBytes(header);

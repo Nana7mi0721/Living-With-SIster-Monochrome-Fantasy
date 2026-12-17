@@ -16,6 +16,9 @@ const SE_UNLOOP_CACHE_MAX := 16
 const SILENT_DB := -80.0
 const USER_LEVEL_MIN := 0
 const USER_LEVEL_MAX := 10
+const RECONCILE_MAX_RETRIES := 5
+const RECONCILE_BACKOFF_BASE_SEC := 0.25
+const RECONCILE_BACKOFF_MAX_SEC := 2.0
 
 var _assets: AssetDB
 var _players: Array[AudioStreamPlayer] = []
@@ -42,6 +45,9 @@ var _last_output_device := ""
 var _output_device_override := ""
 var _se_unloop_cache: Dictionary = {}  # file -> {src: AudioStream, stream: AudioStream}
 var _se_unloop_lru: Array[String] = []
+var _long_ended: Array[bool] = [false, false]
+var _reconcile_failures: Array[int] = [0, 0]
+var _reconcile_cooldown_until_ms: Array[int] = [0, 0]
 
 
 func _init(assets: AssetDB) -> void:
@@ -51,6 +57,7 @@ func _init(assets: AssetDB) -> void:
 		var player := AudioStreamPlayer.new()
 		player.name = ["Bgm", "Bgs"][channel]
 		add_child(player)
+		player.finished.connect(_on_long_player_finished.bind(channel))
 		_players.append(player)
 	for voice in SE_VOICE_COUNT:
 		var player := AudioStreamPlayer.new()
@@ -68,7 +75,7 @@ func _init(assets: AssetDB) -> void:
 
 
 ## Start one track. `frames` is the fade-in length (BGM/BGS) or the start delay (SE).
-func play(channel: int, file: String, volume: int, loop_point: int = 0, tempo: int = 100, frames: int = 0) -> bool:
+func play(channel: int, file: String, volume: int, loop_point: int = 0, tempo: int = 100, frames: int = 0, looping: bool = true) -> bool:
 	if channel < 0 or channel >= CHANNEL_COUNT:
 		return false
 	if _app_paused:
@@ -80,6 +87,7 @@ func play(channel: int, file: String, volume: int, loop_point: int = 0, tempo: i
 			_deferred_plays[channel] = {
 				"file": file,
 				"volume": volume,
+				"loop": looping,
 				"loop_point": loop_point,
 				"tempo": tempo,
 				"frames": frames,
@@ -91,28 +99,29 @@ func play(channel: int, file: String, volume: int, loop_point: int = 0, tempo: i
 		return false
 	if channel == CHANNEL_SE:
 		return _play_se(file, volume, tempo, frames)
-	return _play_long(channel, file, volume, loop_point, tempo, frames)
+	return _play_long(channel, file, volume, loop_point, tempo, frames, looping)
 
 
-func _play_long(channel: int, file: String, volume: int, loop_point: int, tempo: int, frames: int) -> bool:
+func _play_long(channel: int, file: String, volume: int, loop_point: int, tempo: int, frames: int, looping: bool = true) -> bool:
 	var norm_tempo := _normalized_tempo(tempo)
 	var track: Dictionary = _tracks[channel]
 	var player := _players[channel]
 	var same_track := not track.is_empty() \
 		and str(track.get("file", "")) == file \
 		and int(track.get("loop_point", 0)) == loop_point \
+		and bool(track.get("loop", true)) == looping \
 		and player.stream != null
 	if same_track:
 		player.stream_paused = false
 		player.pitch_scale = _tempo_scale(norm_tempo)
 		_apply_long_volume(channel, volume, frames)
-		if not player.playing:
+		if not player.playing and not _long_ended[channel]:
 			player.play()
 		track["volume"] = volume
 		track["tempo"] = norm_tempo
 		return true
 
-	var stream := _acquire_long_stream(channel, file, loop_point, true)
+	var stream := _acquire_long_stream(channel, file, loop_point, looping)
 	if stream == null:
 		push_warning("AudioManager: missing audio %s" % file)
 		stop(channel, 0)
@@ -124,6 +133,9 @@ func _play_long(channel: int, file: String, volume: int, loop_point: int, tempo:
 	var use_fade := fade > 0.0 and is_inside_tree()
 	_kill_tween(channel)
 	_last_known_positions[channel] = 0.0
+	_long_ended[channel] = false
+	_reconcile_failures[channel] = 0
+	_reconcile_cooldown_until_ms[channel] = 0
 	player.stream_paused = false
 	player.stop()
 	var target_db := _channel_volume_db(channel, volume)
@@ -142,11 +154,29 @@ func _play_long(channel: int, file: String, volume: int, loop_point: int, tempo:
 	_tracks[channel] = {
 		"file": file,
 		"volume": volume,
-		"loop": true,
+		"loop": looping,
 		"loop_point": loop_point,
 		"tempo": norm_tempo,
 	}
 	return true
+
+
+func _on_long_player_finished(channel: int) -> void:
+	if channel < 0 or channel >= 2:
+		return
+	var track: Dictionary = _tracks[channel]
+	if track.is_empty():
+		return
+	if bool(track.get("loop", true)):
+		return
+	# Natural end of a non-looping BGM/BGS: clear the live track so reconnect/snapshot never restart it.
+	var player := _players[channel]
+	if player.stream != null:
+		_last_known_positions[channel] = maxf(0.0, player.stream.get_length())
+	_long_ended[channel] = true
+	_tracks[channel] = {}
+	_paused_playing[channel] = false
+	_deferred_plays.erase(channel)
 
 
 func _play_se(file: String, volume: int, tempo: int, frames: int) -> bool:
@@ -212,6 +242,9 @@ func stop(channel: int, frames: int = 0) -> void:
 	if channel == CHANNEL_SE:
 		_stop_all_se(frames)
 		return
+	_long_ended[channel] = false
+	_reconcile_failures[channel] = 0
+	_reconcile_cooldown_until_ms[channel] = 0
 	_last_known_positions[channel] = 0.0
 	var player := _players[channel]
 	if not player.playing and not player.stream_paused:
@@ -233,6 +266,9 @@ func reset() -> void:
 	_paused_positions = [0.0, 0.0]
 	_deferred_plays.clear()
 	_last_known_positions = [0.0, 0.0]
+	_long_ended = [false, false]
+	_reconcile_failures = [0, 0]
+	_reconcile_cooldown_until_ms = [0, 0]
 	_se_unloop_cache.clear()
 	_se_unloop_lru.clear()
 	for voice in _se_players.size():
@@ -340,7 +376,8 @@ func resume_from_background() -> void:
 				int(req.get("volume", 100)),
 				int(req.get("loop_point", 0)),
 				int(req.get("tempo", 100)),
-				int(req.get("frames", 0))
+				int(req.get("frames", 0)),
+				bool(req.get("loop", true))
 			)
 			continue
 		var track: Dictionary = _tracks[channel]
@@ -403,6 +440,10 @@ func reconcile_audio_output() -> bool:
 	var current_dev := _current_output_device()
 	var device_changed := not _last_output_device.is_empty() and current_dev != _last_output_device
 	_last_output_device = current_dev
+	if device_changed:
+		for ch in [CHANNEL_BGM, CHANNEL_BGS]:
+			_reconcile_failures[ch] = 0
+			_reconcile_cooldown_until_ms[ch] = 0
 	var recovered := false
 	for channel in [CHANNEL_BGM, CHANNEL_BGS]:
 		var track: Dictionary = _tracks[channel]
@@ -411,11 +452,19 @@ func reconcile_audio_output() -> bool:
 		var player := _players[channel]
 		if player.playing:
 			_last_known_positions[channel] = maxf(0.0, player.get_playback_position())
+			_reconcile_failures[channel] = 0
+			_reconcile_cooldown_until_ms[channel] = 0
+			continue
+		if _long_ended[channel]:
 			continue
 		if player.stream_paused:
 			continue
 		var track_vol := int(track.get("volume", 100))
 		if _is_channel_effectively_muted(channel, track_vol):
+			continue
+		var now_ms := Time.get_ticks_msec()
+		var cooldown_until := int(_reconcile_cooldown_until_ms[channel])
+		if cooldown_until < 0 or now_ms < cooldown_until:
 			continue
 		if player.stream == null:
 			var reloaded := _acquire_long_stream(
@@ -427,13 +476,29 @@ func reconcile_audio_output() -> bool:
 			if reloaded != null:
 				player.stream = reloaded
 		if player.stream == null:
+			_schedule_reconcile_retry(channel, now_ms)
 			continue
 		var resume_pos := _wrapped_resume_position(player.stream, _last_known_positions[channel], bool(track.get("loop", true)))
 		player.pitch_scale = _tempo_scale(_normalized_tempo(int(track.get("tempo", 100))))
 		_reapply_long_channel_volume(channel, player, track_vol)
 		player.play(resume_pos)
-		recovered = true
+		if player.playing:
+			_reconcile_failures[channel] = 0
+			_reconcile_cooldown_until_ms[channel] = 0
+			recovered = true
+		else:
+			_schedule_reconcile_retry(channel, now_ms)
 	return recovered or device_changed
+
+
+func _schedule_reconcile_retry(channel: int, now_ms: int) -> void:
+	var attempts := int(_reconcile_failures[channel]) + 1
+	_reconcile_failures[channel] = attempts
+	if attempts >= RECONCILE_MAX_RETRIES:
+		_reconcile_cooldown_until_ms[channel] = -1
+		return
+	var delay := minf(RECONCILE_BACKOFF_MAX_SEC, RECONCILE_BACKOFF_BASE_SEC * pow(2.0, float(attempts - 1)))
+	_reconcile_cooldown_until_ms[channel] = now_ms + int(round(delay * 1000.0))
 
 
 func _acquire_long_stream(channel: int, file: String, loop_point: int, looping: bool) -> AudioStream:
@@ -478,7 +543,10 @@ func snapshot() -> Array[Dictionary]:
 			if _paused_playing[channel]:
 				position_ms = int(_paused_positions[channel] * 1000.0)
 		elif player != null:
-			position_ms = int(player.get_playback_position() * 1000.0)
+			var pos_now := maxf(0.0, player.get_playback_position())
+			if not player.playing and not player.stream_paused and _last_known_positions[channel] > pos_now:
+				pos_now = _last_known_positions[channel]
+			position_ms = int(pos_now * 1000.0)
 		result.append({
 			"channel": channel,
 			"file": track["file"],
@@ -501,7 +569,8 @@ func restore(entries: Array) -> bool:
 		var entry: Dictionary = raw
 		var channel := int(entry.get("channel", -1))
 		if not play(channel, str(entry.get("file", "")), int(entry.get("volume", 100)),
-				int(entry.get("loop_point", 0)), int(entry.get("tempo", 100)), 0):
+				int(entry.get("loop_point", 0)), int(entry.get("tempo", 100)), 0,
+				bool(entry.get("loop", true))):
 			restored = false
 			continue
 		var position_ms := int(entry.get("position_ms", 0))

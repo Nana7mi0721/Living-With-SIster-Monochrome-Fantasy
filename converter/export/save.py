@@ -302,7 +302,7 @@ def import_save_file(path: str, slot_index: int) -> dict:
 
 
 def run(args) -> int:
-    save_dir = os.path.join("work", "retail_backup", "Save")
+    save_dir = os.path.join(args.root, "work", "retail_backup", "Save")
     slots = []
     for slot in range(1, 9):
         p = os.path.join(save_dir, f"SaveData{slot:02d}.sav")

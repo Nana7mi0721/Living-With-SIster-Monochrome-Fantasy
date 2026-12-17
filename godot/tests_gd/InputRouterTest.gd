@@ -1419,8 +1419,8 @@ func run_suite() -> bool:
 	if not _router.virtual_cursor_visible or not is_equal_approx(_router.virtual_cursor_velocity().x, InputRouter.JOY_CURSOR_MAX_SPEED):
 		failures.append("right stick 1.0 (>=0.95 outer deadzone) must wake cursor at 620 px/s (vis=%s vel=%s)" % [str(_router.virtual_cursor_visible), str(_router.virtual_cursor_velocity())])
 	_router.step_virtual_cursor(3.0)
-	if not is_equal_approx(_router.hover_position.x, 1024.0) or not is_equal_approx(_router.virtual_cursor_position.x, 1024.0):
-		failures.append("virtual cursor must clamp to 1024x576 logical bounds (pos=%s)" % str(_router.hover_position))
+	if not is_equal_approx(_router.hover_position.x, 1023.0) or not is_equal_approx(_router.virtual_cursor_position.x, 1023.0):
+		failures.append("virtual cursor must clamp to 1024x576 logical bounds (size - 1) (pos=%s)" % str(_router.hover_position))
 	# Virtual cursor RT/R3 left click and LT right click in game mode.
 	var vc_act := _action
 	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_RIGHT, 0.85))
@@ -1667,6 +1667,48 @@ func run_suite() -> bool:
 		failures.append("keyboard press must immediately hide virtual cursor (vis=%s alpha=%s)" % [
 			str(_router.virtual_cursor_visible), str(_router.virtual_cursor_alpha)
 		])
+	_router.clear_joypad_state()
+
+	# 54. hiding the virtual cursor or clearing pointer latches releases held virtual clicks.
+	_router.modal_open_hint = false
+	_router.clear_joypad_state()
+	_router.handle_event(_joy_axis(JOY_AXIS_RIGHT_X, 0.9))
+	_router.step_virtual_cursor(0.05)
+	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_RIGHT, 0.9))
+	if not _router._joy_virtual_left_held or not _router.pointer_pressed:
+		failures.append("setup: virtual cursor RT hold must latch _joy_virtual_left_held and pointer_pressed")
+	var cursor_updates: Array = []
+	var cursor_cb := func(_pos, visible_flag, _alpha, pressed_flag) -> void:
+		cursor_updates.append([visible_flag, pressed_flag])
+	_router.virtual_cursor_updated.connect(cursor_cb)
+	_router.hide_virtual_cursor()
+	_router.virtual_cursor_updated.disconnect(cursor_cb)
+	if _router._joy_virtual_left_held or _router.pointer_pressed:
+		failures.append("hide_virtual_cursor must clear held virtual left click and pointer_pressed")
+	if cursor_updates.is_empty() or bool(cursor_updates[-1][0]) or bool(cursor_updates[-1][1]):
+		failures.append("hide_virtual_cursor must emit a released cursor update (got %s)" % str(cursor_updates))
+
+	_router.clear_joypad_state()
+	_router.handle_event(_joy_axis(JOY_AXIS_RIGHT_X, 0.9))
+	_router.step_virtual_cursor(0.05)
+	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_LEFT, 0.9))
+	if not _router._joy_virtual_right_held or not _router.right_pressed:
+		failures.append("setup: virtual cursor LT hold must latch _joy_virtual_right_held and right_pressed")
+	_router.clear_pointer_latches(true)
+	if _router._joy_virtual_right_held or _router.right_pressed:
+		failures.append("clear_pointer_latches(true) must release held virtual right click")
+	_router.clear_joypad_state()
+
+	# Android trigger resting bias (0.45..0.55) must not take over the joypad device.
+	_router.android_platform_override = 1
+	_router.active_joypad_id = -1
+	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_RIGHT, 0.50, 3))
+	if _router.active_joypad_id != -1:
+		failures.append("Android resting trigger bias 0.50 must not activate joypad device %d" % _router.active_joypad_id)
+	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_RIGHT, 0.90, 3))
+	if _router.active_joypad_id != 3:
+		failures.append("real Android trigger press 0.90 must activate the joypad device")
+	_router.android_platform_override = -1
 	_router.clear_joypad_state()
 
 	bridge.free()

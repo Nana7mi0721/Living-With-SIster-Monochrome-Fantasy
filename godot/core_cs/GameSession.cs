@@ -152,6 +152,7 @@ public sealed class GameSession
         _dataPath = dataPath;
         _savePath = savePath;
         _saveStore = new SaveSlotStore(vm, view, savePath);
+        SaveBatchTransaction.CleanupStaleArtifacts(savePath);
         _retailTransfer = new RetailSaveTransfer(vm, dataPath, _saveStore);
         _canStepParallelCallback = CanStepParallelInstanceImpl;
         _databaseCallback = _vm.Database;
@@ -875,7 +876,7 @@ public sealed class GameSession
 
     /// <summary>
     /// True when a valid <c>bg_resume.json</c> snapshot exists and is strictly newer than all
-    /// manual save slots (<c>save_01..99.json</c> and <c>quicksave.json</c>), ignoring system files.
+    /// manual save slots (<c>save_01..32.json</c> and <c>quicksave.json</c>), ignoring system files.
     /// </summary>
     public bool HasNewerBgResume()
     {
@@ -888,10 +889,10 @@ public sealed class GameSession
         string dir = Path.GetDirectoryName(_savePath) ?? ".";
         if (!Directory.Exists(dir)) return true;
 
-        var manualCandidates = new List<string>(100);
+        var manualCandidates = new List<string>(RetailSaveTransfer.MaxVisibleSaveSlots + 1);
         string quickPath = Path.Combine(dir, "quicksave.json");
         if (SaveCodec.Exists(quickPath)) manualCandidates.Add(quickPath);
-        for (int slot = 1; slot <= 99; slot++)
+        for (int slot = 1; slot <= RetailSaveTransfer.MaxVisibleSaveSlots; slot++)
         {
             string slotPath = Path.Combine(dir, $"save_{slot:00}.json");
             if (SaveCodec.Exists(slotPath)) manualCandidates.Add(slotPath);
