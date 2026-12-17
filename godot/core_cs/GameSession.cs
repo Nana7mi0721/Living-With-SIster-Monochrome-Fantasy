@@ -1163,14 +1163,7 @@ public sealed class GameSession
         SaveState? rollback = CanSaveMapState() && !_vm.Faulted ? BuildSaveState() : null;
         if (!ApplyLoadedState(state, audit))
         {
-            if (rollback != null && RestoreAfterFailedLoad(rollback))
-            {
-                _view.RestorePictures(FilterScenePictures(rollback.Pictures));
-                _view.RestoreAudio(rollback.Audio);
-                _view.OnLoadCompleted();
-                RestoreLoadedDialogue(rollback);
-                _view.SetStatus($"load failed: kept map {rollback.MapId} at {rollback.LeaderX},{rollback.LeaderY}");
-            }
+            RollbackFailedLoad(rollback, "load failed");
             return false;
         }
 
@@ -1306,6 +1299,18 @@ public sealed class GameSession
         return ApplyLoadedState(snapshot, audit: null, isRollback: true);
     }
 
+    private void RollbackFailedLoad(SaveState? rollback, string failurePrefix)
+    {
+        if (rollback != null && RestoreAfterFailedLoad(rollback))
+        {
+            _view.RestorePictures(FilterScenePictures(rollback.Pictures));
+            _view.RestoreAudio(rollback.Audio);
+            _view.OnLoadCompleted();
+            RestoreLoadedDialogue(rollback);
+            _view.SetStatus($"{failurePrefix}: kept map {rollback.MapId} at {rollback.LeaderX},{rollback.LeaderY}");
+        }
+    }
+
     /// <summary>Resolve a SystemDB map row or artifact id into its MapDefinition.</summary>
     private MapDefinition? ResolveMapDefinition(int mapRowId)
     {
@@ -1426,57 +1431,16 @@ public sealed class GameSession
             return false;
         }
 
-        LegacySaveImporter.RecoveredData data = slot.Recovered;
-        _vm.StopAll();
-        _vm.ResetSessionState();
-        _vm.ResetDiagnostics();
-        ResetTransientSessionState();
-        _vm.Map = null;
-        _mapRuntime = null;
-        _map = null;
-
-        Frames = (int)Math.Min(data.PlayTime.Frames, (uint)int.MaxValue);
-        _leaderX = 0;
-        _leaderY = 0;
-        _facing = 2;
-
-        var audit = new SaveAuditReport { SourceKind = SaveAuditSource.RetailImport };
-        audit.EncodingWarnings.AddRange(slot.EncodingWarnings);
-
-        List<int> numbers = RetailSaveTransfer.BuildRetailVarsList(data);
-        SaveMigrator.ApplyRetailPostLoadVars(numbers, audit);
-        SaveMigrator.InspectSuspiciousLocks(numbers, audit);
-        List<int> sysVars = RetailSaveTransfer.BuildRetailSysVarsList(data);
-        _vm.Vm.Vars.Restore(numbers, data.StringVars, sysVars, null);
-        _vm.Vm.Rng.RestoreState(WolfRng.DefaultSeed, WolfRng.EventSeedDefault, WolfRng.EventSeedDefault, 0UL);
-        if (ReseedRngOnLoad && !DeterministicRng)
+        SaveState? rollback = CanSaveMapState() && !_vm.Faulted ? BuildSaveState() : null;
+        if (!ApplyRetailSaveState(slot, out SaveAuditReport audit))
         {
-            _vm.Vm.Rng.ReseedEventFromClock();
-        }
-
-        _vm.Vm.CommonSelf.Clear();
-        foreach (KeyValuePair<int, SelfVars> bank in RetailSaveTransfer.BuildCommonSelfFromRetail(data))
-        {
-            _vm.Vm.CommonSelf[bank.Key] = bank.Value;
-        }
-
-        _vm.ApplySavedRowCounts(data.DatabaseRowCounts);
-        _vm.ApplySavedCells(data.DatabaseCells);
-        _vm.ApplySavedTextCells(data.DatabaseTextCells);
-        _view.ClearPictures();
-        Dictionary<int, SelfVars>? mapSelfVars = RetailSaveTransfer.BuildRetailMapSelfVars(data);
-        EnterMap(1, mapSelfVars, null, skipEventId: 0);
-        if (_vm.Faulted)
-        {
-            _view.SetStatus("retail load faulted: " + _vm.FaultReason);
+            RollbackFailedLoad(rollback, "retail load failed");
             return false;
         }
-        if (Phase == "failed") return false;
 
-        EnsureAutoEvents().PrimeLatched(_vm.Vm);
-        _view.RestorePictures(SaveMigrator.SanitizeRestoredPictures(data.PictureStates, audit));
+        _view.RestorePictures(SaveMigrator.SanitizeRestoredPictures(slot.Recovered.PictureStates, audit));
         var retailAudio = new List<SavedAudio>();
-        RetailSaveTransfer.AddRetailAudio(retailAudio, data);
+        RetailSaveTransfer.AddRetailAudio(retailAudio, slot.Recovered);
         _view.RestoreAudio(retailAudio);
         _view.OnLoadCompleted();
         LastSaveAudit = audit;
@@ -1485,6 +1449,67 @@ public sealed class GameSession
         _view.SetStatus($"loaded retail save {slot.File} (map 1 day {_vm.Vm.Vars.Get(WolfIds.VarDay)})");
         UpdateMapHud(false);
         return true;
+    }
+
+    private bool ApplyRetailSaveState(LegacySaveImporter.SlotResult slot, out SaveAuditReport audit)
+    {
+        LegacySaveImporter.RecoveredData data = slot.Recovered;
+        audit = new SaveAuditReport { SourceKind = SaveAuditSource.RetailImport };
+        audit.EncodingWarnings.AddRange(slot.EncodingWarnings);
+
+        try
+        {
+            _vm.StopAll();
+            _vm.ResetSessionState();
+            _vm.ResetDiagnostics();
+            ResetTransientSessionState();
+            _vm.Map = null;
+            _mapRuntime = null;
+            _map = null;
+
+            Frames = (int)Math.Min(data.PlayTime.Frames, (uint)int.MaxValue);
+            _leaderX = 0;
+            _leaderY = 0;
+            _facing = 2;
+
+            List<int> numbers = RetailSaveTransfer.BuildRetailVarsList(data);
+            SaveMigrator.ApplyRetailPostLoadVars(numbers, audit);
+            SaveMigrator.InspectSuspiciousLocks(numbers, audit);
+            List<int> sysVars = RetailSaveTransfer.BuildRetailSysVarsList(data);
+            _vm.Vm.Vars.Restore(numbers, data.StringVars, sysVars, null);
+            _vm.Vm.Rng.RestoreState(WolfRng.DefaultSeed, WolfRng.EventSeedDefault, WolfRng.EventSeedDefault, 0UL);
+            if (ReseedRngOnLoad && !DeterministicRng)
+            {
+                _vm.Vm.Rng.ReseedEventFromClock();
+            }
+
+            _vm.Vm.CommonSelf.Clear();
+            foreach (KeyValuePair<int, SelfVars> bank in RetailSaveTransfer.BuildCommonSelfFromRetail(data))
+            {
+                _vm.Vm.CommonSelf[bank.Key] = bank.Value;
+            }
+
+            _vm.ApplySavedRowCounts(data.DatabaseRowCounts);
+            _vm.ApplySavedCells(data.DatabaseCells);
+            _vm.ApplySavedTextCells(data.DatabaseTextCells);
+            _view.ClearPictures();
+            Dictionary<int, SelfVars>? mapSelfVars = RetailSaveTransfer.BuildRetailMapSelfVars(data);
+            EnterMap(1, mapSelfVars, null, skipEventId: 0);
+            if (_vm.Faulted)
+            {
+                _view.SetStatus("retail load faulted: " + _vm.FaultReason);
+                return false;
+            }
+            if (Phase == "failed") return false;
+
+            EnsureAutoEvents().PrimeLatched(_vm.Vm);
+            return true;
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or InvalidOperationException)
+        {
+            _view.SetStatus("retail load failed: " + ex.Message);
+            return false;
+        }
     }
 
     /// <summary>Drop queued loads/teleports, dialogue flags and front-end popups shared by every session restart.</summary>

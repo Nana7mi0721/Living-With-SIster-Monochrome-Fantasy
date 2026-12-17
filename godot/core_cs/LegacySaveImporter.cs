@@ -261,12 +261,15 @@ public sealed class LegacySaveImporter
 
     public static SlotResult ImportFile(string path, int slotIndex, bool rejectBadChecksum = false)
     {
-        var info = new FileInfo(path);
-        if (info.Exists && info.Length > SaveCodec.MaxSaveBytes)
+        byte[] raw;
+        try
         {
-            throw new InvalidDataException($"Save file too large: {info.Length} bytes (max {SaveCodec.MaxSaveBytes})");
+            raw = BoundedFileReader.ReadBytes(path, SaveCodec.MaxSaveBytes);
         }
-        byte[] raw = File.ReadAllBytes(path);
+        catch (BoundedFileTooLargeException ex)
+        {
+            throw new InvalidDataException($"Save file too large (max {SaveCodec.MaxSaveBytes} bytes)", ex);
+        }
         return ImportBytes(raw, slotIndex, rejectBadChecksum, Path.GetFileName(path));
     }
 
@@ -466,7 +469,7 @@ public sealed class LegacySaveImporter
             for (int j = 0; j < rc; j++)
             {
                 int val = r.ReadI32();
-                if (i == 0)
+                if (i == 0 && j < Variables.MaxSlots)
                 {
                     normalVars[j.ToString()] = val;
                 }
@@ -784,7 +787,7 @@ public sealed class LegacySaveImporter
     /// <summary>Validate a retail .sav file without altering live session state.</summary>
     public static bool ValidateFile(string path, out string error)
     {
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        if (string.IsNullOrWhiteSpace(path))
         {
             error = "retail save file not found";
             return false;
@@ -794,6 +797,11 @@ public sealed class LegacySaveImporter
             _ = ImportFile(path, 0, rejectBadChecksum: true);
             error = "";
             return true;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            error = "retail save file not found";
+            return false;
         }
         catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException or IOException or UnauthorizedAccessException)
         {

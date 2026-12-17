@@ -37,7 +37,7 @@ internal sealed class RetailSaveTransfer
             error = $"save slot {slot} out of range (must be 1..{MaxVisibleSaveSlots})";
             return false;
         }
-        if (string.IsNullOrWhiteSpace(savPath) || !File.Exists(savPath))
+        if (string.IsNullOrWhiteSpace(savPath))
         {
             error = $"retail save file not found: {savPath}";
             return false;
@@ -47,6 +47,11 @@ internal sealed class RetailSaveTransfer
         try
         {
             imported = LegacySaveImporter.ImportFile(savPath, Math.Max(0, slot - 1), rejectBadChecksum: true);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            error = $"retail save file not found: {savPath}";
+            return false;
         }
         catch (Exception ex)
         {
@@ -147,7 +152,7 @@ internal sealed class RetailSaveTransfer
 
     public bool ImportRetailSystemSaveTo(string savPath, string targetFileName, out string error)
     {
-        if (string.IsNullOrWhiteSpace(savPath) || !File.Exists(savPath))
+        if (string.IsNullOrWhiteSpace(savPath))
         {
             error = "retail system save file not found";
             return false;
@@ -162,6 +167,11 @@ internal sealed class RetailSaveTransfer
         try
         {
             parsed = LegacySaveImporter.ImportFile(savPath, 0, rejectBadChecksum: true);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            error = "retail system save file not found";
+            return false;
         }
         catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException or IOException or UnauthorizedAccessException)
         {
@@ -307,13 +317,7 @@ internal sealed class RetailSaveTransfer
                 exportedCount++;
                 if (includeThumbnails)
                 {
-                    string thumbName = $"save{slot}.jpg";
-                    string? thumbSrc = ResolveExistingFileCaseInsensitive(saveDir, thumbName);
-                    if (thumbSrc != null)
-                    {
-                        File.Copy(thumbSrc, Path.Combine(destDir, thumbName), overwrite: true);
-                        exportedCount++;
-                    }
+                    exportedCount += CopySlotThumbnailIfPresent(saveDir, destDir, slot);
                 }
             }
 
@@ -568,7 +572,7 @@ internal sealed class RetailSaveTransfer
             error = $"save slot {slot} out of range (must be 1..{MaxVisibleSaveSlots})";
             return false;
         }
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        if (string.IsNullOrWhiteSpace(path))
         {
             error = $"save file not found: {path}";
             return false;
@@ -577,18 +581,22 @@ internal sealed class RetailSaveTransfer
         byte[] raw;
         try
         {
-            var info = new FileInfo(path);
-            if (info.Length <= 0)
+            raw = BoundedFileReader.ReadBytes(path, SaveCodec.MaxSaveBytes);
+            if (raw.Length == 0)
             {
                 error = "save file is empty";
                 return false;
             }
-            if (info.Length > SaveCodec.MaxSaveBytes)
-            {
-                error = $"save file exceeds {SaveCodec.MaxSaveBytes} bytes";
-                return false;
-            }
-            raw = File.ReadAllBytes(path);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            error = $"save file not found: {path}";
+            return false;
+        }
+        catch (BoundedFileTooLargeException)
+        {
+            error = $"save file exceeds {SaveCodec.MaxSaveBytes} bytes";
+            return false;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {
@@ -672,7 +680,7 @@ internal sealed class RetailSaveTransfer
     /// <summary>Auto-detect format by content and import a system save (Steam/DLsite WOLF, Native JSON, or HBOX RPG Common).</summary>
     public bool ImportSystemSaveFile(string path, string targetFileName, out string error)
     {
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        if (string.IsNullOrWhiteSpace(path))
         {
             error = "system save file not found";
             return false;
@@ -681,13 +689,22 @@ internal sealed class RetailSaveTransfer
         byte[] raw;
         try
         {
-            var info = new FileInfo(path);
-            if (info.Length <= 0 || info.Length > SaveCodec.MaxSaveBytes)
+            raw = BoundedFileReader.ReadBytes(path, SaveCodec.MaxSaveBytes);
+            if (raw.Length == 0)
             {
-                error = $"system save file size invalid ({info.Length} bytes)";
+                error = "system save file size invalid (0 bytes)";
                 return false;
             }
-            raw = File.ReadAllBytes(path);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            error = "system save file not found";
+            return false;
+        }
+        catch (BoundedFileTooLargeException)
+        {
+            error = $"system save file exceeds {SaveCodec.MaxSaveBytes} bytes";
+            return false;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {
@@ -783,7 +800,7 @@ internal sealed class RetailSaveTransfer
     {
         importedCount = 0;
         LastImportNotice = "";
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        if (string.IsNullOrWhiteSpace(path))
         {
             error = "HBOX bundle file not found";
             return false;
@@ -792,13 +809,22 @@ internal sealed class RetailSaveTransfer
         string jsonText;
         try
         {
-            var info = new FileInfo(path);
-            if (info.Length <= 0 || info.Length > SaveCodec.MaxSaveBytes)
+            jsonText = BoundedFileReader.ReadText(path, SaveCodec.MaxSaveBytes, AtomicFileIo.Utf8NoBom);
+            if (jsonText.Length == 0)
             {
-                error = $"HBOX bundle file size invalid ({info.Length} bytes)";
+                error = "HBOX bundle file size invalid (0 bytes)";
                 return false;
             }
-            jsonText = File.ReadAllText(path, AtomicFileIo.Utf8NoBom);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            error = "HBOX bundle file not found";
+            return false;
+        }
+        catch (BoundedFileTooLargeException)
+        {
+            error = $"HBOX bundle file exceeds {SaveCodec.MaxSaveBytes} bytes";
+            return false;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {
@@ -1311,12 +1337,29 @@ internal sealed class RetailSaveTransfer
         return true;
     }
 
-    private static int CopySlotThumbnailIfPresent(string saveDir, string destDir, int slot)
+    internal static int CopySlotThumbnailIfPresent(string saveDir, string destDir, int slot)
     {
         string thumbName = $"save{slot}.jpg";
         string? thumbSrc = ResolveExistingFileCaseInsensitive(saveDir, thumbName);
         if (thumbSrc == null) return 0;
-        File.Copy(thumbSrc, Path.Combine(destDir, thumbName), overwrite: true);
+
+        byte[] thumbBytes = BoundedFileReader.ReadBytes(thumbSrc, SaveCodec.MaxSaveBytes);
+        string destPath = Path.Combine(destDir, thumbName);
+        try
+        {
+            FileAttributes destAttrs = File.GetAttributes(destPath);
+            if ((destAttrs & (FileAttributes.ReparsePoint | FileAttributes.Directory | FileAttributes.Device)) != 0)
+            {
+                throw new IOException($"Refusing symbolic link or non-regular thumbnail destination: {destPath}");
+            }
+        }
+        catch (FileNotFoundException)
+        {
+        }
+        catch (DirectoryNotFoundException)
+        {
+        }
+        AtomicFileIo.WriteBytes(destPath, thumbBytes);
         return 1;
     }
 
@@ -1356,9 +1399,8 @@ internal sealed class RetailSaveTransfer
 
         try
         {
-            var info = new FileInfo(globalPath);
-            if (info.Length <= 0 || info.Length > SaveCodec.MaxSaveBytes) return;
-            string rawGlobal = File.ReadAllText(globalPath, AtomicFileIo.Utf8NoBom);
+            string rawGlobal = BoundedFileReader.ReadText(globalPath, SaveCodec.MaxSaveBytes, AtomicFileIo.Utf8NoBom);
+            if (rawGlobal.Length == 0) return;
             Dictionary<int, long> playtimes = HboxRmmvSaveAdapter.ParseGlobalPlaytimeSeconds(rawGlobal);
             if (playtimes.Count == 0) return;
 

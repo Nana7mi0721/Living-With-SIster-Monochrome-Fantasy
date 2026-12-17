@@ -268,22 +268,17 @@ public static class SaveFormatRegistry
     /// <summary>Read and probe a file on disk, returning a JSON-serializable probe report.</summary>
     public static SaveProbeOutputDto ProbeFile(string path)
     {
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        if (string.IsNullOrWhiteSpace(path))
         {
             return new SaveProbeOutputDto { Ok = false, Error = "save file not found" };
         }
         try
         {
-            var info = new FileInfo(path);
-            if (info.Length <= 0)
+            byte[] raw = BoundedFileReader.ReadBytes(path, SaveCodec.MaxSaveBytes);
+            if (raw.Length == 0)
             {
                 return new SaveProbeOutputDto { Ok = false, Error = "save file is empty" };
             }
-            if (info.Length > SaveCodec.MaxSaveBytes)
-            {
-                return new SaveProbeOutputDto { Ok = false, Error = $"save file exceeds {SaveCodec.MaxSaveBytes} bytes" };
-            }
-            byte[] raw = File.ReadAllBytes(path);
             var ctx = new SaveProbeContext { FileName = Path.GetFileName(path) };
             var (adapter, result) = Probe(raw, ctx);
             if (adapter == null || result.Match == SaveMatch.None)
@@ -313,6 +308,14 @@ public static class SaveFormatRegistry
                 Issues = issueStrings,
                 Error = ""
             };
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return new SaveProbeOutputDto { Ok = false, Error = "save file not found" };
+        }
+        catch (BoundedFileTooLargeException)
+        {
+            return new SaveProbeOutputDto { Ok = false, Error = $"save file exceeds {SaveCodec.MaxSaveBytes} bytes" };
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {
@@ -1701,7 +1704,7 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
         }
     }
 
-    private static string? MergeCommonVariablesIntoSlotJson(string slotJson, IReadOnlyDictionary<int, int> commonVars)
+    internal static string? MergeCommonVariablesIntoSlotJson(string slotJson, IReadOnlyDictionary<int, int> commonVars)
     {
         try
         {
@@ -1711,7 +1714,7 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
 
             foreach (KeyValuePair<int, int> pair in commonVars)
             {
-                if (pair.Key <= 0 || pair.Key >= 4096) continue;
+                if (!HboxVariableMap.IsCommonVariable(pair.Key)) continue;
                 while (varData.Count <= pair.Key) varData.Add(null);
                 varData[pair.Key] = pair.Value;
             }

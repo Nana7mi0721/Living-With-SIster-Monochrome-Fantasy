@@ -454,7 +454,8 @@ public static class SaveCodec
         if (!ValidBanks(state.SelfVars) || !ValidBanks(state.CommonSelf)) return false;
         if (state.Instances.Count > MaxInstances) return false;
         if (state.MapEvents.Count > MaxInstances) return false;
-        if (state.PlayFrames > int.MaxValue) return false;
+        if (state.PlayFrames < 0 || state.PlayFrames > int.MaxValue) return false;
+        if (state.MapId < 0) return false;
         if (state.MapFile.Length > 260 || state.SavedAt.Length > 64) return false;
         if (!IsSafeAssetPath(state.MapFile)) return false;
 
@@ -652,8 +653,9 @@ public static class SaveCodec
 
     private static bool ValidInstance(SavedInstance inst)
     {
-        if (inst.Id <= 0 || inst.EventId < 0) return false;
+        if (inst.Id <= 0 || inst.Id >= int.MaxValue || inst.EventId < 0) return false;
         if (inst.Pc < 0 || inst.Pc > MaxPc) return false;
+        if (inst.ReturnTo is int returnTo && (returnTo < 0 || returnTo > MaxPc)) return false;
         if (inst.WaitKind is < 0 or > 5) return false;
         if (inst.WaitBlock < 0 || inst.WaitBlock > MaxPc) return false;
         if (inst.WaitChild < 0) return false;
@@ -758,13 +760,10 @@ public static class SaveCodec
 
     private static (SaveState? State, SaveReadStatus Status, string Error) ReadOneDetailed(string path, SaveAuditReport? report = null)
     {
+        if (string.IsNullOrWhiteSpace(path)) return (null, SaveReadStatus.NotFound, "");
         try
         {
-            var info = new FileInfo(path);
-            if (!info.Exists) return (null, SaveReadStatus.NotFound, "");
-            if (info.Length > MaxSaveBytes)
-                return (null, SaveReadStatus.CorruptOrInvalid, $"save file exceeds {MaxSaveBytes} bytes");
-            string text = File.ReadAllText(path, StrictUtf8);
+            string text = BoundedFileReader.ReadText(path, MaxSaveBytes, StrictUtf8);
             SaveState? state = FromJson(text, report);
             if (state == null)
                 return (null, SaveReadStatus.CorruptOrInvalid, "save JSON is corrupt or incompatible");
@@ -778,6 +777,10 @@ public static class SaveCodec
         {
             return (null, SaveReadStatus.NotFound, "");
         }
+        catch (BoundedFileTooLargeException)
+        {
+            return (null, SaveReadStatus.CorruptOrInvalid, $"save file exceeds {MaxSaveBytes} bytes");
+        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return (null, SaveReadStatus.IoError, ex.Message);
@@ -790,25 +793,13 @@ public static class SaveCodec
 
     internal static string? TryReadText(string path)
     {
+        if (string.IsNullOrWhiteSpace(path)) return null;
         try
         {
-            var info = new FileInfo(path);
-            if (!info.Exists || info.Length > MaxSaveBytes) return null;
-            return File.ReadAllText(path, StrictUtf8);
+            return BoundedFileReader.ReadText(path, MaxSaveBytes, StrictUtf8);
         }
-        catch (IOException)
-        {
-            return null;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return null;
-        }
-        catch (DecoderFallbackException)
-        {
-            return null;
-        }
-        catch (NotSupportedException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                                   or DecoderFallbackException or NotSupportedException)
         {
             return null;
         }

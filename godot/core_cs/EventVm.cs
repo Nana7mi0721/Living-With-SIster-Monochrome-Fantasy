@@ -175,9 +175,31 @@ public sealed partial class EventVm
     /// <summary>Reattach a coroutine loaded from a save slot without restarting its program.</summary>
     public void RestoreInstance(Instance inst)
     {
+        ArgumentNullException.ThrowIfNull(inst);
+        if (inst.Id <= 0 || inst.Id >= int.MaxValue)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(inst),
+                $"Restored instance id {inst.Id} is outside the valid range [1, {int.MaxValue - 1}].");
+        }
         Instances.Add(inst);
         if (inst.IsCommonEvent && inst.EventId == GameSpecificPatches.SaveUiCommonEventId) _saveUi131Count++;
         if (inst.Id >= _nextInstanceId) _nextInstanceId = inst.Id + 1;
+    }
+
+    private int AllocateInstanceId()
+    {
+        int candidate = _nextInstanceId;
+        if (candidate <= 0 || candidate >= int.MaxValue)
+        {
+            candidate = 1;
+        }
+        while (FindInstance(candidate) != null)
+        {
+            candidate = candidate >= int.MaxValue - 1 ? 1 : candidate + 1;
+        }
+        _nextInstanceId = candidate >= int.MaxValue - 1 ? 1 : candidate + 1;
+        return candidate;
     }
 
     /// <summary>Start a coroutine for a program that is not in the common-event set (map pages).</summary>
@@ -192,7 +214,7 @@ public sealed partial class EventVm
         }
         var inst = new Instance
         {
-            Id = _nextInstanceId++,
+            Id = AllocateInstanceId(),
             ParentId = parentId,
             EventId = program.Id,
             Program = program,
