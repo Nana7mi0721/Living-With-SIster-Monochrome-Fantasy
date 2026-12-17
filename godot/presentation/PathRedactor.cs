@@ -11,26 +11,42 @@ public static class PathRedactor
 {
     private static readonly (Regex Pattern, string Replacement)[] Rules =
     {
-        // Windows user directories with or without spaces (slash-delimited first, then unslashed fallback).
-        (new Regex(@"[A-Za-z]:[\\/]+Users[\\/]+[^\\/""'<>|\r\n]+[\\/]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
-        (new Regex(@"[A-Za-z]:[\\/]+Users[\\/]+[^\\/""'<>|\r\n,=;]+(?=$|[\r\n""'<>|,;])", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
-        (new Regex(@"[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s""'<>|]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
+        // Windows user directories with or without spaces (slash-delimited first, then delimiter/EOL, then unslashed fallback).
+        (new Regex(@"(?:\\{2,4}[?.]\\{1,2})?\b[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s""'<>|,;=()\[\]{}:]+(?: +[^\\/\s""'<>|,;=()\[\]{}:]+){0,3}[\\/]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        (new Regex(@"(?:\\{2,4}[?.]\\{1,2})?\b[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s""'<>|,;=()\[\]{}:]+(?: +[^\\/\s""'<>|,;=()\[\]{}:]+){0,3}(?=$|[\r\n""'<>|,;\)\]])", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
+        (new Regex(@"(?:\\{2,4}[?.]\\{1,2})?\b[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s""'<>|,;=()\[\]{}:]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
         // WSL /mnt/<drive>/Users/<user> paths.
-        (new Regex(@"/mnt/[a-z]/Users/[^/""'<>|\r\n]+/", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
-        (new Regex(@"/mnt/[a-z]/Users/[^/""'<>|\r\n,=;]+(?=$|[\r\n""'<>|,;])", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
-        (new Regex(@"/mnt/[a-z]/Users/[^/\s""'<>|]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
+        (new Regex(@"/mnt/[a-z]/Users/[^/\\\s""'<>|,;=()\[\]{}:]+(?: +[^/\\\s""'<>|,;=()\[\]{}:]+){0,3}/+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        (new Regex(@"/mnt/[a-z]/Users/[^/\\\s""'<>|,;=()\[\]{}:]+(?: +[^/\\\s""'<>|,;=()\[\]{}:]+){0,3}(?=$|[\r\n""'<>|,;\)\]])", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
+        (new Regex(@"/mnt/[a-z]/Users/[^/\\\s""'<>|,;=()\[\]{}:]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
+        // Windows extended UNC device paths (\\?\UNC\server\share\... and JSON-escaped variants).
+        (new Regex(@"\\{2,4}[?.]\\{1,2}UNC\\{1,2}[^\\/\s""'<>|]+\\{1,2}[^\\/\s""'<>|]+(?:\\{1,2}|/)?", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<UNC_PATH>/"),
+        // Windows non-Users drive paths (e.g. D:\Secret\..., JSON-escaped D:\\Secret\\..., and \\?\D:\...).
+        (new Regex(@"(?:\\{2,4}[?.]\\{1,2})?\b[A-Za-z]:[\\/]+(?:[^\\/""'<>|\r\n,:;=()\[\]{}\t]+(?<!\s)[\\/]+)+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<HOST_PATH>/"),
+        (new Regex(@"(?:\\{2,4}[?.]\\{1,2})?\b[A-Za-z]:[\\/]+[^\\/""'<>|\r\n,:;=()\[\]{}\t]+(?:[\\/]+[^\\/""'<>|\r\n,:;=()\[\]{}\t]+)*(?<!\s)(?=$|[\r\n""'<>|,;\)\]])", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<HOST_PATH>"),
+        (new Regex(@"(?:\\{2,4}[?.]\\{1,2})?\b[A-Za-z]:[\\/]+[^\\/\s""'<>|,;=()\[\]{}:]+(?:[\\/]+[^\\/\s""'<>|,;=()\[\]{}:]+)*", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<HOST_PATH>"),
         // Windows UNC network share paths (\\server\share\... and JSON-escaped \\\\server\\share\\...).
         (new Regex(@"\\{2,4}[^\\/\s""'<>|]+\\{1,2}[^\\/\s""'<>|]+(?:\\{1,2}|/)?", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<UNC_PATH>/"),
+        // POSIX/forward-slash UNC network share paths (//server/share/..., excluding scheme:// and ///).
+        (new Regex(@"(?<=^|[\s""'(\[=,;])//[^/\s""'<>|:\\]+/[^/\s""'<>|:\\]+/?", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<UNC_PATH>/"),
         // macOS / Linux home paths (including /root/).
-        (new Regex(@"/(?:Users|home)/[^/""'<>|\r\n]+/", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
-        (new Regex(@"/(?:Users|home)/[^/\s""'<>|]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
+        (new Regex(@"/(?:Users|home)/[^/\\\s""'<>|,;=()\[\]{}:]+(?: +[^/\\\s""'<>|,;=()\[\]{}:]+){0,3}/+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        (new Regex(@"/(?:Users|home)/[^/\\\s""'<>|,;=()\[\]{}:]+(?: +[^/\\\s""'<>|,;=()\[\]{}:]+){0,3}(?=$|[\r\n""'<>|,;\)\]])", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
+        (new Regex(@"/(?:Users|home)/[^/\\\s""'<>|,;=()\[\]{}:]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
         (new Regex(@"/root/", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
         (new Regex(@"/root(?=$|[\s""'<>|,;\)\]])", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
-        // iOS & Android app sandbox paths.
-        (new Regex(@"/(?:private/)?var/mobile/Containers/Data/Application/[0-9A-Fa-f-]+/?", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
-        (new Regex(@"/data/user/\d+/[^/\s""'<>|]+/?", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
-        (new Regex(@"/data/data/[^/\s""'<>|]+/?", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        // macOS external mounted volumes (/Volumes/...).
+        (new Regex(@"/Volumes/[^/\\\s""'<>|,;=()\[\]{}:]+(?: +[^/\\\s""'<>|,;=()\[\]{}:]+){0,3}/+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<HOST_PATH>/"),
+        (new Regex(@"/Volumes/[^/\\\s""'<>|,;=()\[\]{}:]+(?: +[^/\\\s""'<>|,;=()\[\]{}:]+){0,3}(?=$|[\r\n""'<>|,;\)\]])", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<HOST_PATH>"),
+        (new Regex(@"/Volumes/[^/\\\s""'<>|,;=()\[\]{}:]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<HOST_PATH>"),
+        // iOS & Android app sandbox and external storage paths.
+        (new Regex(@"/(?:private/)?var/(?:mobile/)?Containers/(?:Data/Application|Shared/AppGroup|Bundle/Application)/[0-9A-Fa-f-]+/?", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        (new Regex(@"/data/user(?:_de)?/\d+/[^/\s""'<>|,;\)\]]+/?", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        (new Regex(@"/data/data/[^/\s""'<>|,;\)\]]+/?", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
         (new Regex(@"/storage/emulated/\d+/?", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        (new Regex(@"/storage/[0-9A-Za-z]{4,12}(?:-[0-9A-Za-z]{4,12})+/?", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        (new Regex(@"(?:/mnt)?/sdcard/", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        (new Regex(@"(?:/mnt)?/sdcard(?=$|[\s""'<>|,;\)\]])", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
         // Credentials, LAN pairing tokens/PINs, and Authorization headers.
         (new Regex(@"\btoken=[^&\s""'<>|;,\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "token=<REDACTED>"),
         (new Regex(@"\bpin=[^&\s""'<>|;,\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "pin=<REDACTED>"),

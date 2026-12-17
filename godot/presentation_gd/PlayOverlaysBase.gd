@@ -33,6 +33,7 @@ signal audio_settings_closed
 signal audio_mix_changed(bgm_level: int, bgs_level: int, se_level: int, muted: bool)
 
 const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive.gd")
+const _BaseCrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
 const _QrCodeGenerator := preload("res://presentation_gd/QrCodeGenerator.gd")
 const _IosFilePickerBridge := preload("res://presentation/IosFilePickerBridge.cs")
 const _LanSaveUploadServer := preload("res://presentation/LanSaveUploadServer.cs")
@@ -1181,12 +1182,14 @@ func export_diagnostics(lines: PackedStringArray, max_keep: int = 5) -> String:
 		leaf = "diag_%s_%02d.txt" % [stamp, seq]
 		path = "user://diagnostics/%s" % leaf
 		seq += 1
-	var file := FileAccess.open(path, FileAccess.WRITE)
-	if file == null:
+	var redacted_lines := PackedStringArray()
+	redacted_lines.resize(lines.size())
+	for i in range(lines.size()):
+		redacted_lines[i] = _BaseCrashFlightRecorder.redact_text(lines[i])
+	var payload := "\n".join(redacted_lines) + "\n"
+	if not _SaveTransferArchive.write_text_atomic(path, payload):
 		set_fault_hint("诊断日志写入失败")
 		return ""
-	file.store_string("\n".join(lines) + "\n")
-	file.close()
 	_prune_diagnostic_logs(diag_dir_abs, maxi(1, max_keep))
 	_diagnostics_path = path
 	set_fault_hint("已导出诊断日志：%s；存档槽在修复前保持锁定。" % leaf)

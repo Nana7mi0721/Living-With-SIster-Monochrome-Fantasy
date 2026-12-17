@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
+using System.Text.RegularExpressions;
 using System.Threading;
 using Lwsmf.Core;
 using Xunit;
@@ -220,5 +221,115 @@ public sealed class Round5PresentationAuditTests
             "src", "main", "java", "com", "lwsmf", "remake", "importer", "StagingSecurityPolicy.kt"));
         Assert.Contains("MAX_DISPLAY_NAME_UTF8_BYTES = 200", androidPolicySrc, StringComparison.Ordinal);
         Assert.Contains("truncateUtf8Scalars", androidPolicySrc, StringComparison.Ordinal);
+    }
+
+    private static List<(Regex Pattern, string Replacement)> LoadPathRedactorRulesFromSource(string pathRedactorCs)
+    {
+        var ruleLineRx = new Regex(
+            @"\(new Regex\(@""((?:[^""]|"""")*)"",\s*([^,]+),\s*TimeSpan\.FromMilliseconds\(\d+\)\),\s*""([^""]*)""\)",
+            RegexOptions.Compiled);
+        var rules = new List<(Regex, string)>();
+        foreach (Match m in ruleLineRx.Matches(pathRedactorCs))
+        {
+            string pattern = m.Groups[1].Value.Replace("\"\"", "\"");
+            string optsRaw = m.Groups[2].Value;
+            string repl = m.Groups[3].Value;
+            RegexOptions opts = RegexOptions.Compiled;
+            if (optsRaw.Contains("RegexOptions.IgnoreCase", StringComparison.Ordinal))
+            {
+                opts |= RegexOptions.IgnoreCase;
+            }
+            rules.Add((new Regex(pattern, opts, TimeSpan.FromMilliseconds(200)), repl));
+        }
+        return rules;
+    }
+
+    private static string ApplyPathRedactorRules(List<(Regex Pattern, string Replacement)> rules, string input)
+    {
+        string text = input;
+        foreach (var (rx, repl) in rules)
+        {
+            text = rx.Replace(text, repl);
+        }
+        return text;
+    }
+
+    [Fact]
+    public void PathRedactor_RedactsCrossPlatformPaths_UncVariants_And_MultiPathNonGreedily()
+    {
+        string godotRoot = FindGodotRoot();
+        string src = File.ReadAllText(Path.Combine(godotRoot, "presentation", "PathRedactor.cs"));
+        List<(Regex Pattern, string Replacement)> rules = LoadPathRedactorRulesFromSource(src);
+        Assert.True(rules.Count >= 25, $"Expected all PathRedactor rules to parse (got {rules.Count}).");
+
+        // iOS Bundle & AppGroup containers (/private/var and /var variants).
+        string iosBundle = ApplyPathRedactorRules(rules, "/private/var/containers/Bundle/Application/12AB-34CD/MyApp.app/x");
+        Assert.DoesNotContain("12AB-34CD", iosBundle, StringComparison.Ordinal);
+        Assert.Equal("<USER_DIR>/MyApp.app/x", iosBundle);
+
+        string iosBundleNoPriv = ApplyPathRedactorRules(rules, "/var/containers/Bundle/Application/99AA-BBCC/MyApp.app/y");
+        Assert.DoesNotContain("99AA-BBCC", iosBundleNoPriv, StringComparison.Ordinal);
+        Assert.Equal("<USER_DIR>/MyApp.app/y", iosBundleNoPriv);
+
+        string iosAppGroup = ApplyPathRedactorRules(rules, "/private/var/mobile/Containers/Shared/AppGroup/56EF-7890/db.sqlite");
+        Assert.DoesNotContain("56EF-7890", iosAppGroup, StringComparison.Ordinal);
+        Assert.Equal("<USER_DIR>/db.sqlite", iosAppGroup);
+
+        string iosAppGroupNoPriv = ApplyPathRedactorRules(rules, "/var/mobile/Containers/Shared/AppGroup/DEAD-BEEF/prefs.json");
+        Assert.DoesNotContain("DEAD-BEEF", iosAppGroupNoPriv, StringComparison.Ordinal);
+        Assert.Equal("<USER_DIR>/prefs.json", iosAppGroupNoPriv);
+
+        // Android /data/user_de/ and external SD /storage/XXXX-XXXX/.
+        string androidDe = ApplyPathRedactorRules(rules, "/data/user_de/0/com.lwsmf.remake/files/save.json");
+        Assert.DoesNotContain("com.lwsmf.remake", androidDe, StringComparison.Ordinal);
+        Assert.Equal("<USER_DIR>/files/save.json", androidDe);
+
+        string androidSd = ApplyPathRedactorRules(rules, "/storage/1234-ABCD/LWSMF/save_01.json");
+        Assert.DoesNotContain("1234-ABCD", androidSd, StringComparison.Ordinal);
+        Assert.Equal("<USER_DIR>/LWSMF/save_01.json", androidSd);
+
+        // Windows non-Users drive paths (raw, JSON-escaped, and \\?\D:\...).
+        string winNonUsers = ApplyPathRedactorRules(rules, @"open D:\Secret\Project\save.json and E:\Study\My Repo\file.txt");
+        Assert.DoesNotContain("Secret", winNonUsers, StringComparison.Ordinal);
+        Assert.DoesNotContain("Project", winNonUsers, StringComparison.Ordinal);
+        Assert.DoesNotContain("Study", winNonUsers, StringComparison.Ordinal);
+        Assert.DoesNotContain("My Repo", winNonUsers, StringComparison.Ordinal);
+        Assert.Equal("open <HOST_PATH>/save.json and <HOST_PATH>/file.txt", winNonUsers);
+
+        string jsonNonUsers = ApplyPathRedactorRules(rules, "{\"p\":\"D:\\\\Secret\\\\save.json\"}");
+        Assert.DoesNotContain("Secret", jsonNonUsers, StringComparison.Ordinal);
+        Assert.Equal("{\"p\":\"<HOST_PATH>/save.json\"}", jsonNonUsers);
+
+        string extWinPath = ApplyPathRedactorRules(rules, @"\\?\D:\Secret\a.txt and \\?\C:\Users\Alice\b.txt");
+        Assert.DoesNotContain("Secret", extWinPath, StringComparison.Ordinal);
+        Assert.DoesNotContain("Alice", extWinPath, StringComparison.Ordinal);
+        Assert.Equal("<HOST_PATH>/a.txt and <USER_DIR>/b.txt", extWinPath);
+
+        // \\?\UNC\server\share\... (raw and JSON-escaped) and POSIX //server/share/... (preserving scheme:// and ///).
+        string extUnc = ApplyPathRedactorRules(rules, @"\\?\UNC\MyNas\PrivateShare\docs\a.txt");
+        Assert.DoesNotContain("MyNas", extUnc, StringComparison.Ordinal);
+        Assert.DoesNotContain("PrivateShare", extUnc, StringComparison.Ordinal);
+        Assert.Equal(@"<UNC_PATH>/docs\a.txt", extUnc);
+
+        string jsonExtUnc = ApplyPathRedactorRules(rules, "{\"err\":\"\\\\\\\\?\\\\UNC\\\\MyNas\\\\PrivateShare\\\\a.txt\"}");
+        Assert.DoesNotContain("MyNas", jsonExtUnc, StringComparison.Ordinal);
+        Assert.DoesNotContain("PrivateShare", jsonExtUnc, StringComparison.Ordinal);
+        Assert.Equal("{\"err\":\"<UNC_PATH>/a.txt\"}", jsonExtUnc);
+
+        string posixUnc = ApplyPathRedactorRules(rules, "open //fileserver/share/save.sav and https://example.com/ok user://diagnostics/diag.txt");
+        Assert.DoesNotContain("fileserver", posixUnc, StringComparison.Ordinal);
+        Assert.Equal("open <UNC_PATH>/save.sav and https://example.com/ok user://diagnostics/diag.txt", posixUnc);
+
+        // Multi-path per line must not greedily swallow intervening text.
+        Assert.Equal("copy <USER_DIR> and <USER_DIR>/save.json",
+            ApplyPathRedactorRules(rules, "copy /Users/Alice and /Users/Bob/save.json"));
+        Assert.Equal("open <USER_DIR> and <USER_DIR>/save.json",
+            ApplyPathRedactorRules(rules, @"open C:\Users\Alice and C:\Users\Bob\save.json"));
+        Assert.Equal("open <USER_DIR> and <HOST_PATH>/save.json",
+            ApplyPathRedactorRules(rules, @"open C:\Users\Alice and D:\Secret\save.json"));
+        Assert.Equal("open <USER_DIR>/a.txt and <USER_DIR>/b.txt",
+            ApplyPathRedactorRules(rules, @"open C:\Users\John Doe\a.txt and C:\Users\Jane Doe\b.txt"));
+        Assert.Equal("err at <USER_DIR>",
+            ApplyPathRedactorRules(rules, @"err at C:\Users\John Doe"));
     }
 }

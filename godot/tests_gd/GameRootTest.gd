@@ -999,6 +999,7 @@ func _ready() -> void:
 	_test_ios_plat_ux_p2_regression(script, failures)
 	_test_deep_review_gd_p0_p1_p2(script, failures)
 	_test_round4_runtime_and_input_regression(script, failures)
+	_test_full_chain_redaction_and_diagnostics_regression(failures)
 
 	if failures.is_empty():
 		print("GAME_ROOT_TEST_OK")
@@ -4511,3 +4512,90 @@ func _test_round4_runtime_and_input_regression(script, failures: Array[String]) 
 
 	remove_child(root)
 	root.queue_free()
+
+
+func _test_full_chain_redaction_and_diagnostics_regression(failures: Array[String]) -> void:
+	# Non-home absolute paths: Windows drive, macOS /Volumes, Android /sdcard and /storage/<UUID>.
+	var non_home := CrashFlightRecorder.redact_text(
+		"open D:\\Secret\\Project\\save.json and {\"p\":\"E:\\\\Study\\\\repo\\\\a.txt\"} "
+		+ "vol=/Volumes/Macintosh HD/data.txt sd=/sdcard/Download/a.zip ext=/storage/1234-ABCD/LWSMF/save.json"
+	)
+	for leaked in ["Secret", "Project", "Study", "Macintosh HD", "1234-ABCD"]:
+		if non_home.contains(leaked):
+			failures.append("redact_text must redact non-home absolute paths (leaked %s in %s)" % [leaked, non_home])
+	if not non_home.contains("<HOST_PATH>/save.json") or not non_home.contains("<HOST_PATH>/a.txt") or not non_home.contains("<USER_DIR>/Download/a.zip"):
+		failures.append("redact_text missing expected placeholders for non-home paths (got: %s)" % non_home)
+
+	# iOS Bundle/AppGroup, Android /data/user_de/, extended UNC & forward-slash UNC (while preserving scheme://).
+	var mob_unc := CrashFlightRecorder.redact_text(
+		"/private/var/containers/Bundle/Application/12AB-34CD/MyApp.app/x "
+		+ "/var/mobile/Containers/Shared/AppGroup/56EF-7890/db.sqlite "
+		+ "/data/user_de/0/com.lwsmf.remake/files/y "
+		+ "\\\\?\\UNC\\MyNas\\Share\\save.sav //posixas/ShareDir/a.txt "
+		+ "https://example.com/ok user://diagnostics/diag.txt"
+	)
+	for leaked in ["12AB-34CD", "56EF-7890", "com.lwsmf.remake", "MyNas", "posixas", "ShareDir"]:
+		if mob_unc.contains(leaked):
+			failures.append("redact_text must redact mobile sandbox and UNC variants (leaked %s in %s)" % [leaked, mob_unc])
+	if not mob_unc.contains("https://example.com/ok") or not mob_unc.contains("user://diagnostics/diag.txt"):
+		failures.append("redact_text must preserve https:// and user:// schemes (got: %s)" % mob_unc)
+
+	# Multi-path per line must not greedily swallow intervening text.
+	var multi_unix := CrashFlightRecorder.redact_text("copy /Users/Alice and /Users/Bob/save.json")
+	if multi_unix != "copy <USER_DIR> and <USER_DIR>/save.json":
+		failures.append("redact_text must not swallow text between Unix paths (got: %s)" % multi_unix)
+	var multi_win := CrashFlightRecorder.redact_text("open C:\\Users\\Alice and C:\\Users\\Bob\\save.json")
+	if multi_win != "open <USER_DIR> and <USER_DIR>/save.json":
+		failures.append("redact_text must not swallow text between Windows paths (got: %s)" % multi_win)
+	var multi_mixed := CrashFlightRecorder.redact_text("move D:\\Secret\\a.txt to /Volumes/ExtDrive/b.txt")
+	if multi_mixed != "move <HOST_PATH>/a.txt to <HOST_PATH>/b.txt":
+		failures.append("redact_text must not swallow text between mixed drive/volume paths (got: %s)" % multi_mixed)
+
+	# Standalone USERNAME/USER key-value & env leaks, JSON/Chinese PINs, and RFC1918 private IPv4s.
+	var prev_username := OS.get_environment("USERNAME")
+	OS.set_environment("USERNAME", "LiveAuditUser99")
+	var secrets_txt := CrashFlightRecorder.redact_text(
+		"USERNAME=WinSecretUser USER=nix_user {\"username\":\"JsonUser\",\"user\":\"j_u\"} "
+		+ "session for LiveAuditUser99 failed user://keep/this.txt "
+		+ "{\"pin\": \"654321\", \"pairing_pin\": 987654} 配对码：246810 PIN: 135790 "
+		+ "lan=10.0.0.5 gw=172.16.4.8 edge=172.31.255.1 lan2=192.168.1.99:8080 "
+		+ "pub=8.8.8.8 out=172.32.0.1 ver=0.1.1"
+	)
+	OS.set_environment("USERNAME", prev_username)
+	for leaked in ["WinSecretUser", "nix_user", "JsonUser", "j_u", "LiveAuditUser99", "654321", "987654", "246810", "135790", "10.0.0.5", "172.16.4.8", "172.31.255.1", "192.168.1.99"]:
+		if secrets_txt.contains(leaked):
+			failures.append("redact_text leaked secret %s (got: %s)" % [leaked, secrets_txt])
+	if not secrets_txt.contains("user://keep/this.txt") or not secrets_txt.contains("pub=8.8.8.8") or not secrets_txt.contains("out=172.32.0.1") or not secrets_txt.contains("ver=0.1.1"):
+		failures.append("redact_text must preserve user://, public IPs, and version strings (got: %s)" % secrets_txt)
+
+	# PlayOverlaysBase.export_diagnostics must redact every written line and write atomically without leaving .tmp files.
+	var diag_dir_abs := ProjectSettings.globalize_path("user://diagnostics")
+	_remove_test_tree(diag_dir_abs)
+	var ov := PlayOverlaysBase.new()
+	add_child(ov)
+	var exported_path := ov.export_diagnostics(PackedStringArray([
+		"fault at C:\\Users\\DirectOverlayUser\\AppData\\save.json",
+		"extra D:\\PrivateVault\\secret.txt",
+		"配对码：445566 192.168.88.12 USERNAME=OverlayLeakUser",
+	]), 5)
+	if exported_path.is_empty() or not FileAccess.file_exists(exported_path):
+		failures.append("PlayOverlaysBase.export_diagnostics must write diagnostic file atomically")
+	else:
+		var exported_body := FileAccess.get_file_as_string(exported_path)
+		for leaked in ["DirectOverlayUser", "PrivateVault", "445566", "192.168.88.12", "OverlayLeakUser"]:
+			if exported_body.contains(leaked):
+				failures.append("PlayOverlaysBase.export_diagnostics must redact %s (got: %s)" % [leaked, exported_body])
+		if not exported_body.contains("<USER_DIR>/AppData") or not exported_body.contains("<HOST_PATH>/secret.txt") or not exported_body.contains("<PRIVATE_IP>"):
+			failures.append("PlayOverlaysBase.export_diagnostics missing expected redaction placeholders (got: %s)" % exported_body)
+	var d_check := DirAccess.open(diag_dir_abs)
+	if d_check != null:
+		d_check.list_dir_begin()
+		var entry := d_check.get_next()
+		while entry != "":
+			if entry.ends_with(".tmp"):
+				failures.append("PlayOverlaysBase.export_diagnostics left behind temp file: %s" % entry)
+			entry = d_check.get_next()
+		d_check.list_dir_end()
+	remove_child(ov)
+	ov.queue_free()
+	_remove_test_tree(diag_dir_abs)

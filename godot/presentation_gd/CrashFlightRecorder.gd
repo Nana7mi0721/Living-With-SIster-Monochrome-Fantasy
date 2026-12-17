@@ -36,6 +36,63 @@ func _init(
 	_start_msec = Time.get_ticks_msec()
 
 
+const _RESERVED_USER_TOKENS := {
+	"user": true,
+	"root": true,
+	"admin": true,
+	"administrator": true,
+	"test": true,
+	"runner": true,
+	"system": true,
+	"guest": true,
+	"default": true,
+	"player": true,
+	"owner": true,
+	"nobody": true,
+	"build": true,
+	"local": true,
+	"dev": true,
+	"home": true,
+	"data": true,
+	"save": true,
+	"file": true,
+	"dir": true,
+	"path": true,
+	"true": true,
+	"false": true,
+	"null": true,
+	"none": true,
+	"error": true,
+	"fault": true,
+	"info": true,
+	"warn": true,
+	"debug": true,
+	"log": true,
+	"host": true,
+	"port": true,
+	"http": true,
+	"https": true,
+	"token": true,
+	"pin": true,
+	"user_dir": true,
+	"unc_path": true,
+	"host_path": true,
+	"private_ip": true,
+	"redacted": true,
+}
+
+
+static func _escape_regex_literal(raw: String) -> String:
+	var out := ""
+	var meta := "\\.+*?^$()[]{}|/"
+	for i in range(raw.length()):
+		var ch := raw.substr(i, 1)
+		if meta.contains(ch):
+			out += "\\"
+		out += ch
+	return out
+
+
 static func redact_text(raw: String) -> String:
 	if raw.is_empty():
 		return raw
@@ -55,39 +112,73 @@ static func redact_text(raw: String) -> String:
 			text = text.replacen(candidate + "\\", "<USER_DIR>/")
 			text = text.replacen(candidate, "<USER_DIR>")
 	var patterns: Array[Array] = [
-		# Windows user directories with or without spaces (slash-delimited first, then unslashed fallback).
-		["(?i)[A-Za-z]:[\\\\/]Users[\\\\/][^\\\\/\"'<>|\\r\\n]+[\\\\/]", "<USER_DIR>/"],
-		["(?i)[A-Za-z]:[\\\\/]Users[\\\\/][^\\\\/\"'<>|\\r\\n,=;]+(?=$|[\\r\\n\"'<>|,;])", "<USER_DIR>"],
-		["(?i)[A-Za-z]:[\\\\/]Users[\\\\/][^\\\\/\\s\"'<>|]+", "<USER_DIR>"],
+		# Windows user directories with or without spaces (slash-delimited first, then delimiter/EOL, then unslashed fallback).
+		["(?i)(?:\\\\{2,4}[?.]\\\\{1,2})?\\b[A-Za-z]:[\\\\/]+Users[\\\\/]+[^\\\\/\\s\"'<>|,;=()\\[\\]{}:]+(?: +[^\\\\/\\s\"'<>|,;=()\\[\\]{}:]+){0,3}[\\\\/]+", "<USER_DIR>/"],
+		["(?i)(?:\\\\{2,4}[?.]\\\\{1,2})?\\b[A-Za-z]:[\\\\/]+Users[\\\\/]+[^\\\\/\\s\"'<>|,;=()\\[\\]{}:]+(?: +[^\\\\/\\s\"'<>|,;=()\\[\\]{}:]+){0,3}(?=$|[\\r\\n\"'<>|,;\\)\\]])", "<USER_DIR>"],
+		["(?i)(?:\\\\{2,4}[?.]\\\\{1,2})?\\b[A-Za-z]:[\\\\/]+Users[\\\\/]+[^\\\\/\\s\"'<>|,;=()\\[\\]{}:]+", "<USER_DIR>"],
 		# WSL /mnt/<drive>/Users/<user> paths (with or without spaces).
-		["(?i)/mnt/[a-z]/Users/[^/\"'<>|\\r\\n]+/", "<USER_DIR>/"],
-		["(?i)/mnt/[a-z]/Users/[^/\"'<>|\\r\\n,=;]+(?=$|[\\r\\n\"'<>|,;])", "<USER_DIR>"],
-		["(?i)/mnt/[a-z]/Users/[^/\\s\"'<>|]+", "<USER_DIR>"],
+		["(?i)/mnt/[a-z]/Users/[^/\\\\\\s\"'<>|,;=()\\[\\]{}:]+(?: +[^/\\\\\\s\"'<>|,;=()\\[\\]{}:]+){0,3}/+", "<USER_DIR>/"],
+		["(?i)/mnt/[a-z]/Users/[^/\\\\\\s\"'<>|,;=()\\[\\]{}:]+(?: +[^/\\\\\\s\"'<>|,;=()\\[\\]{}:]+){0,3}(?=$|[\\r\\n\"'<>|,;\\)\\]])", "<USER_DIR>"],
+		["(?i)/mnt/[a-z]/Users/[^/\\\\\\s\"'<>|,;=()\\[\\]{}:]+", "<USER_DIR>"],
 		# Drive-letter style /<drive>/Users/<user> paths.
-		["(?i)/[A-Za-z]/Users/[^/\"'<>|\\r\\n]+/", "<USER_DIR>/"],
-		["(?i)/[A-Za-z]/Users/[^/\"'<>|\\r\\n,=;]+(?=$|[\\r\\n\"'<>|,;])", "<USER_DIR>"],
-		["(?i)/[A-Za-z]/Users/[^/\\s\"'<>|]+", "<USER_DIR>"],
+		["(?i)/[A-Za-z]/Users/[^/\\\\\\s\"'<>|,;=()\\[\\]{}:]+(?: +[^/\\\\\\s\"'<>|,;=()\\[\\]{}:]+){0,3}/+", "<USER_DIR>/"],
+		["(?i)/[A-Za-z]/Users/[^/\\\\\\s\"'<>|,;=()\\[\\]{}:]+(?: +[^/\\\\\\s\"'<>|,;=()\\[\\]{}:]+){0,3}(?=$|[\\r\\n\"'<>|,;\\)\\]])", "<USER_DIR>"],
+		["(?i)/[A-Za-z]/Users/[^/\\\\\\s\"'<>|,;=()\\[\\]{}:]+", "<USER_DIR>"],
+		# Windows extended UNC device paths (\\?\UNC\server\share\...).
+		["(?i)\\\\{2,4}[?.]\\\\{1,2}UNC\\\\{1,2}[^\\\\/\\s\"'<>|]+\\\\{1,2}[^\\\\/\\s\"'<>|]+(?:\\\\{1,2}|/)?", "<UNC_PATH>/"],
+		# Windows non-Users drive paths (D:\Secret\..., JSON-escaped D:\\Secret\\..., \\?\D:\...).
+		["(?i)(?:\\\\{2,4}[?.]\\\\{1,2})?\\b[A-Za-z]:[\\\\/]+(?:[^\\\\/\"'<>|\\r\\n,:;=()\\[\\]{}\\t]+(?<!\\s)[\\\\/]+)+", "<HOST_PATH>/"],
+		["(?i)(?:\\\\{2,4}[?.]\\\\{1,2})?\\b[A-Za-z]:[\\\\/]+[^\\\\/\"'<>|\\r\\n,:;=()\\[\\]{}\\t]+(?:[\\\\/]+[^\\\\/\"'<>|\\r\\n,:;=()\\[\\]{}\\t]+)*(?<!\\s)(?=$|[\\r\\n\"'<>|,;\\)\\]])", "<HOST_PATH>"],
+		["(?i)(?:\\\\{2,4}[?.]\\\\{1,2})?\\b[A-Za-z]:[\\\\/]+[^\\\\/\\s\"'<>|,;=()\\[\\]{}:]+(?:[\\\\/]+[^\\\\/\\s\"'<>|,;=()\\[\\]{}:]+)*", "<HOST_PATH>"],
 		# Windows UNC network share paths (\\server\share\...).
-		["\\\\\\\\[^\\\\/\\s\"'<>|]+\\\\[^\\\\/\\s\"'<>|]+[\\\\/]?", "<UNC_PATH>/"],
+		["\\\\{2,4}[^\\\\/\\s\"'<>|]+\\\\{1,2}[^\\\\/\\s\"'<>|]+(?:\\\\{1,2}|/)?", "<UNC_PATH>/"],
+		# POSIX/forward-slash UNC network share paths (//server/share/..., excluding scheme:// and ///).
+		["(?<=^|[\\s\"'(\\[=,;])//[^/\\s\"'<>|:\\\\]+/[^/\\s\"'<>|:\\\\]+/?", "<UNC_PATH>/"],
 		# macOS / Linux home paths (including /root/) with or without spaces.
-		["/(?:Users|home)/[^/\"'<>|\\r\\n]+/", "<USER_DIR>/"],
-		["/(?:Users|home)/[^/\\s\"'<>|]+", "<USER_DIR>"],
+		["(?i)/(?:Users|home)/[^/\\\\\\s\"'<>|,;=()\\[\\]{}:]+(?: +[^/\\\\\\s\"'<>|,;=()\\[\\]{}:]+){0,3}/+", "<USER_DIR>/"],
+		["(?i)/(?:Users|home)/[^/\\\\\\s\"'<>|,;=()\\[\\]{}:]+(?: +[^/\\\\\\s\"'<>|,;=()\\[\\]{}:]+){0,3}(?=$|[\\r\\n\"'<>|,;\\)\\]])", "<USER_DIR>"],
+		["(?i)/(?:Users|home)/[^/\\\\\\s\"'<>|,;=()\\[\\]{}:]+", "<USER_DIR>"],
 		["/root/", "<USER_DIR>/"],
 		["/root(?=$|[\\s\"'<>|,;\\)\\]])", "<USER_DIR>"],
-		# iOS & Android app sandbox paths.
-		["/(?:private/)?var/mobile/Containers/Data/Application/[0-9A-Fa-f-]+/?", "<USER_DIR>/"],
-		["/data/user/\\d+/[^/\\s\"'<>|]+/?", "<USER_DIR>/"],
-		["/data/data/[^/\\s\"'<>|]+/?", "<USER_DIR>/"],
+		# macOS external mounted volumes (/Volumes/...).
+		["(?i)/Volumes/[^/\\\\\\s\"'<>|,;=()\\[\\]{}:]+(?: +[^/\\\\\\s\"'<>|,;=()\\[\\]{}:]+){0,3}/+", "<HOST_PATH>/"],
+		["(?i)/Volumes/[^/\\\\\\s\"'<>|,;=()\\[\\]{}:]+(?: +[^/\\\\\\s\"'<>|,;=()\\[\\]{}:]+){0,3}(?=$|[\\r\\n\"'<>|,;\\)\\]])", "<HOST_PATH>"],
+		["(?i)/Volumes/[^/\\\\\\s\"'<>|,;=()\\[\\]{}:]+", "<HOST_PATH>"],
+		# iOS & Android app sandbox and external storage paths.
+		["(?i)/(?:private/)?var/(?:mobile/)?Containers/(?:Data/Application|Shared/AppGroup|Bundle/Application)/[0-9A-Fa-f-]+/?", "<USER_DIR>/"],
+		["/data/user(?:_de)?/\\d+/[^/\\s\"'<>|,;\\)\\]]+/?", "<USER_DIR>/"],
+		["/data/data/[^/\\s\"'<>|,;\\)\\]]+/?", "<USER_DIR>/"],
 		["/storage/emulated/\\d+/?", "<USER_DIR>/"],
-		# Credentials, LAN pairing PINs/tokens, and Authorization headers.
+		["/storage/[0-9A-Za-z]{4,12}(?:-[0-9A-Za-z]{4,12})+/?", "<USER_DIR>/"],
+		["(?i)(?:/mnt)?/sdcard/", "<USER_DIR>/"],
+		["(?i)(?:/mnt)?/sdcard(?=$|[\\s\"'<>|,;\\)\\]])", "<USER_DIR>"],
+		# RFC1918 private IPv4 addresses (10/8, 172.16/12, 192.168/16).
+		["(?<![0-9.])(?:10(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){3}|172\\.(?:1[6-9]|2\\d|3[01])(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){2}|192\\.168(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){2})(?![0-9.])", "<PRIVATE_IP>"],
+		# Credentials, LAN pairing PINs/tokens (query, JSON, colon, Chinese), Authorization, and USERNAME/USER leaks.
 		["(?i)\\btoken=[^&\\s\"'<>|;,\\)\\]]+", "token=<REDACTED>"],
 		["(?i)\\bpin=[^&\\s\"'<>|;,\\)\\]]+", "pin=<REDACTED>"],
 		["(?i)\\bauthorization\\s*:\\s*(?:bearer\\s+|basic\\s+|token\\s+)?[^\\r\\n\"'<>|;,\\)\\]]+", "Authorization: <REDACTED>"],
+		["(?i)(\"?(?:pairing_?pin|pair_?pin|pin_?code|pin)\"?\\s*[:=：]\\s*\")[^\"\\r\\n]*(\")", "$1<REDACTED>$2"],
+		["(?i)(\"?(?:pairing_?pin|pair_?pin|pin_?code|pin)\"?\\s*[:=：]\\s*)(?![\"'<])[^\\s\"'<>|;,\\)\\}\\]，。；（）]+", "$1<REDACTED>"],
+		["(\"?(?:配对码|连接码|PIN码|校验码)\"?\\s*[:=：]?\\s*\")[^\"\\r\\n]*(\")", "$1<REDACTED>$2"],
+		["((?:配对码|连接码|PIN码|校验码)\\s*[:=：]?\\s*)(?![\"'<])[^\\s\"'<>|;,\\)\\}\\]，。；（）]+", "$1<REDACTED>"],
+		["(?i)(\"?(?:auth_?token|access_?token|lan_?token|token)\"?\\s*[:=：]\\s*\")[^\"\\r\\n]*(\")", "$1<REDACTED>$2"],
+		["(?i)(\"?(?:auth_?token|access_?token|lan_?token|token)\"?\\s*[:=：]\\s*)(?![\"'<]|//)[^\\s\"'<>|;,\\)\\}\\]]+", "$1<REDACTED>"],
+		["(?i)(\"?(?:username|user)\"?\\s*[:=]\\s*\")[^\"\\r\\n]*(\")", "$1<REDACTED>$2"],
+		["(?i)\\b((?:username|user)\\s*[:=]\\s*)(?!(?://)|[\"'])[^\\s\"'<>|;,\\)\\}\\]]+", "$1<REDACTED>"],
 	]
 	for item in patterns:
 		var rx := RegEx.new()
 		if rx.compile(str(item[0])) == OK:
 			text = rx.sub(text, str(item[1]), true)
+	for user_env in ["USERNAME", "USER"]:
+		var user_val := OS.get_environment(user_env).strip_edges()
+		if user_val.length() < 3 or _RESERVED_USER_TOKENS.has(user_val.to_lower()):
+			continue
+		var user_rx := RegEx.new()
+		var pat := "(?i)(?<![A-Za-z0-9_<])" + _escape_regex_literal(user_val) + "(?![A-Za-z0-9_>])"
+		if user_rx.compile(pat) == OK:
+			text = user_rx.sub(text, "<REDACTED>", true)
 	return text
 
 
