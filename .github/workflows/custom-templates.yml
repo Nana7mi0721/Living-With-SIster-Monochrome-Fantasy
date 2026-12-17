@@ -98,11 +98,11 @@ jobs:
           BASE_URL="https://github.com/godotengine/godot/releases/download/${GODOT_RELEASE}"
           curl -L --fail --retry 3 -o "$TOOLS_DIR/godot.zip" "${BASE_URL}/Godot_v${GODOT_RELEASE}_mono_win64.zip"
           printf '%s  %s\n' "$GODOT_MONO_WIN64_SHA256" "$TOOLS_DIR/godot.zip" | sha256sum -c -
-          unzip -q "$TOOLS_DIR/godot.zip" -d "$TOOLS_DIR/editor"
-          GODOT_BIN="$(find "$TOOLS_DIR/editor" -name '*console.exe' | head -n1)"
+          python -m zipfile -e "$TOOLS_DIR/godot.zip" "$TOOLS_DIR/editor"
+          GODOT_BIN="$(find "$TOOLS_DIR/editor" -name '*console.exe' -print -quit)"
           curl -L --fail --retry 3 -o "$TOOLS_DIR/tpl.tpz" "${BASE_URL}/Godot_v${GODOT_RELEASE}_mono_export_templates.tpz"
           printf '%s  %s\n' "$GODOT_EXPORT_TEMPLATES_SHA256" "$TOOLS_DIR/tpl.tpz" | sha256sum -c -
-          unzip -q "$TOOLS_DIR/tpl.tpz" -d "$TOOLS_DIR/tpl"
+          python -m zipfile -e "$TOOLS_DIR/tpl.tpz" "$TOOLS_DIR/tpl"
           TPL_DIR="$APPDATA/Godot/export_templates/${GODOT_VERSION}.stable.mono"
           mkdir -p "$TPL_DIR"
           cp -R "$TOOLS_DIR/tpl/templates/." "$TPL_DIR/"
