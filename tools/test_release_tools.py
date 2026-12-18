@@ -93,7 +93,7 @@ class ReleaseToolsTest(unittest.TestCase):
 
         ios_wf = (REPO_ROOT / ".github/workflows/ios-unsigned.yml").read_text(encoding="utf-8")
         self.assertIn("permissions:\n  contents: read", ios_wf)
-        self.assertIn("default: '0.1.1'", ios_wf)
+        self.assertIn("default: '0.1.2'", ios_wf)
         self.assertIn("GODOT_MONO_MACOS_SHA256", ios_wf)
         self.assertIn("GODOT_EXPORT_TEMPLATES_SHA256", ios_wf)
         self.assertIn("shasum -a 256 -c -", ios_wf)

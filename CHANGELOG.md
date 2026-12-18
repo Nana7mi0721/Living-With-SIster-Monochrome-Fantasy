@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+---
+
+## [0.1.2] - 2026-12-18
+
 ### 跨平台原生手柄深度适配（G1–G7）
 - **引擎与跨平台导出合规加固**：`project.godot` 显式配置 `config/quit_on_go_back=false` 与 `joypads/ignore_joypad_on_unfocused_application=true`；`export_presets.cfg` iOS plist 追加 `GCSupportsControllerUserInteraction` 与 `ExtendedGamepad` 声明；移动端手柄活跃期自动启用 `DisplayServer.screen_set_keep_on(true)` 并在切后台/断连/退出时恢复。
 - **单主控隔离、断连心跳与轴向迟滞/时间连发**：`InputRouter` 引入 `active_joypad_id` 最近有效输入接管（模拟轴偏转 `> 0.35` 防微漂抢权）、`Input.joy_connection_changed` 订阅与 `GameRoot` `1.0 s` 心跳兜底、断连/失焦原子清零全键与震动；左摇杆升级为主轴迟滞死区（`0.50 / 0.30`，地图走格 `0.30 / 0.20`，`1.25×` 主副轴防斜推误偏）、D-Pad 优先 / SOCD 归零清洗及帧率无关的 `step_joypad_repeat(delta)`（`0.40 s` / `0.10 s` / 满 `1.50 s` 后 `0.055 s`，仅限方向键与 `LB`/`RB`）。

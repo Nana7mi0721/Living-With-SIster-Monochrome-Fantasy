@@ -1056,7 +1056,7 @@ func _start_lan_discovery(srv: Object, http_port: int, external_ips_json: String
 	if _lan_peer_discovery == null:
 		_lan_peer_discovery = _LanPeerDiscovery.new()
 	var plat := "ios" if _is_ios_platform() else ("android" if _is_android_platform() else OS.get_name().to_lower())
-	var app_ver := str(ProjectSettings.get_setting("application/config/version", "0.1.1"))
+	var app_ver := str(ProjectSettings.get_setting("application/config/version", "0.1.2"))
 	var save_files := _SaveTransferArchive.save_transfer_files(_transfer_save_dir)
 	var started := bool(_lan_peer_discovery.call("Start", http_port, save_files.size(), "", plat, app_ver, external_ips_json, 48721))
 	_lan_discovery_active = started

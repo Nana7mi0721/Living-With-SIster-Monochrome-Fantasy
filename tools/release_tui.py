@@ -86,7 +86,7 @@ def inspect_publish_dir(repo_root: Path, platform_name: str = "all") -> tuple[Pa
 
 @dataclass
 class ReleaseConfig:
-    version: str = "0.1.1"
+    version: str = "0.1.2"
     media_mode: str = "lossless"
     media_delta: bool | None = None
     brotli: bool = True
@@ -111,7 +111,7 @@ class ReleaseConfig:
             self.media_delta = resolved_mode == "lossless"
 
     def normalized(self) -> "ReleaseConfig":
-        ver = self.version.strip() or "0.1.1"
+        ver = self.version.strip() or "0.1.2"
         mm = self.media_mode if self.media_mode in VALID_MEDIA_MODES else "lossless"
         am = self.android_mode if self.android_mode in VALID_ANDROID_MODES else "debug"
         return ReleaseConfig(

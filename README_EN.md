@@ -8,7 +8,7 @@
   <a href="https://dotnet.microsoft.com/"><img src="https://img.shields.io/badge/Language-.NET%208.0%20C%23%20%7C%20GDScript-purple.svg" alt="Language"></a>
   <a href="https://godotengine.org/"><img src="https://img.shields.io/badge/Engine-Godot%204.7.2%20Mono-blue.svg" alt="Engine"></a>
   <a href="#"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Android%20%7C%20iOS-brightgreen.svg" alt="Platform"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.1-blueviolet.svg" alt="Version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.2-blueviolet.svg" alt="Version"></a>
   <a href="https://github.com/Nana7mi0721/Living-With-SIster-Monochrome-Fantasy/actions/workflows/ci.yml"><img src="https://github.com/Nana7mi0721/Living-With-SIster-Monochrome-Fantasy/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="DISCLAIMER.md"><img src="https://img.shields.io/badge/License-Proprietary%20%2F%20Non--Commercial-red.svg" alt="License"></a>
   <a href="AGENTS.md"><img src="https://img.shields.io/badge/Docs-Comprehensive-orange.svg" alt="Docs"></a>
@@ -137,18 +137,18 @@ Living-With-Sister-Monochrome-Fantasy/
 > 📖 **For complete installation instructions, keyboard/mouse & mobile touch controls, save transfers, and experimental mod usage across Windows / Android / iOS, see the [Player Guide (`PLAYER_GUIDE.md`)](PLAYER_GUIDE.md).**
 
 ### 1. Download Release
-Download the latest release (`0.1.1`) for your platform from the [Releases Page](https://github.com/Nana7mi0721/Living-With-Sister-Monochrome-Fantasy/releases):
+Download the latest release (`0.1.2`) for your platform from the [Releases Page](https://github.com/Nana7mi0721/Living-With-Sister-Monochrome-Fantasy/releases):
 
-- **Windows Portable / Installer**: Extract `LWSMF-0.1.1-windows-x64.zip` to an **ASCII-only path** and run `game\Lwsmf.exe`, or run `LWSMF-0.1.1-windows-x64-setup.exe`.
-- **Android APK**: Install `LWSMF-0.1.1-android-arm64.apk` on your Android 7.0+ (arm64-v8a) device.
-- **iOS IPA**: Sideload `LWSMF-0.1.1-ios-arm64-full.ipa` on iOS 15.0+ using your preferred signing/sideloading tool.
+- **Windows Portable / Installer**: Extract `LWSMF-0.1.2-windows-x64.zip` to an **ASCII-only path** and run `game\Lwsmf.exe`, or run `LWSMF-0.1.2-windows-x64-setup.exe`.
+- **Android APK**: Install `LWSMF-0.1.2-android-arm64.apk` on your Android 7.0+ (arm64-v8a) device.
+- **iOS IPA**: Sideload `LWSMF-0.1.2-ios-arm64-full.ipa` on iOS 15.0+ using your preferred signing/sideloading tool.
 
 See [`CHANGELOG.md`](CHANGELOG.md) and `godot/presentation_gd/SaveTransferArchive.gd`.
 
 ### 2. Prepare Game Assets
 > **Notice**: This **source repository** contains only engine source code, converters, tests, and technical documentation. **Neither the repository source tree nor Git packages contain any plaintext commercial media assets** (no original graphics, audio, fonts, or other assets). Official distributed **installers** are built from legitimately owned original game data at packaging time and carry converted runtime resources (`game_data/` and `media.pak`); these resources are not distributed through the Git source repository.
 
-- **Pre-built Release Packages (`0.1.1`)**: Official release packages bundle offline-converted `game_data/` and lossless delta `media.pak` and run out of the box **without Python**.
+- **Pre-built Release Packages (`0.1.2`)**: Official release packages bundle offline-converted `game_data/` and lossless delta `media.pak` and run out of the box **without Python**.
 - **Building from Source**: Ensure you have legitimately purchased and installed the original game via Steam (`SteamLibrary/steamapps/common/Living With SIster Monochrome Fantasy`), unpack its `Data` directory into `work/all/` first (see [converter/README.md](converter/README.md)), then run `python -m converter all` to generate `game_data/` before launching the project.
 
 ---

@@ -2820,7 +2820,7 @@ func diagnostics_path() -> String:
 
 
 func build_diagnostics_report() -> String:
-	var ver := str(ProjectSettings.get_setting("application/config/version", "0.1.1"))
+	var ver := str(ProjectSettings.get_setting("application/config/version", "0.1.2"))
 	var eng_ver := Engine.get_version_info()
 	var godot_ver := "%d.%d.%d" % [int(eng_ver.get("major", 4)), int(eng_ver.get("minor", 0)), int(eng_ver.get("patch", 0))]
 	var win_size := DisplayServer.window_get_size() if not _is_headless() else Vector2i(1024, 576)

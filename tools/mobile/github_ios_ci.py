@@ -964,7 +964,7 @@ class GitHubActionsClient:
         self,
         workflow: str,
         ref: str,
-        version: str = "0.1.1",
+        version: str = "0.1.2",
         *,
         use_custom_template: bool = True,
         inputs: dict[str, Any] | None = None,
@@ -1360,7 +1360,7 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--status", action="store_true", help="Show detected repo/branch/token source and recent workflow runs")
     parser.add_argument("--repo", default=detected_repo or "", help="GitHub repository owner/name (default: git origin)")
     parser.add_argument("--ref", default=detected_branch, help="Branch or tag ref for --trigger / --trigger-templates")
-    parser.add_argument("--version", default="0.1.1", help="Package version input / expected artifact version")
+    parser.add_argument("--version", default="0.1.2", help="Package version input / expected artifact version")
     parser.add_argument("--official-template", action="store_true", help="Pass use_custom_template=false to ios-unsigned.yml")
     parser.add_argument("--template-platform", choices=("all", "windows", "android", "ios"), default="all", help="Target platform(s) for custom-templates.yml")
     parser.add_argument("--workflow", default=DEFAULT_WORKFLOW, help="Workflow file name")

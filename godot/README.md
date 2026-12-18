@@ -1,4 +1,4 @@
-# godot/ — LWSMF Remake（v0.1.1）
+# godot/ — LWSMF Remake（v0.1.2）
 
 本目录是《妹相随～黑白世界的缤纷冒险～》Godot 4.7.2 .NET 重制版工程根目录，采用 **C# 确定性事件核心（`core_cs/`）+ GDScript 表现层（`presentation_gd/`）+ 跨端原生桥接（`presentation/`、`platform/`、`addons/`）** 架构，渲染后端统一为 `gl_compatibility`（GLES3）。
 

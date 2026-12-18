@@ -6,7 +6,7 @@ on:
       version:
         description: 'Package version'
         required: false
-        default: '0.1.1'
+        default: '0.1.2'
       use_custom_template:
         description: 'Use cached custom 2D GLES3+Mono iOS template when available'
         required: false
