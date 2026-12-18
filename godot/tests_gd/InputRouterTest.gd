@@ -1711,6 +1711,30 @@ func run_suite() -> bool:
 	_router.android_platform_override = -1
 	_router.clear_joypad_state()
 
+	# Opcode 123 mouse device mode (0x300): left/right/middle click (20/21/22), X/Y coords (769/770), wheel (771).
+	bridge.ResetPointer()
+	bridge.SetPointer(512.0, 250.0)
+	bridge.SetPointerPressed(true)
+	if bridge.KeyCodeForPoll(784, InputRouter.MASK_OK, 0, 0) != 20:
+		failures.append("mask 784 (0x310) with left button pressed must return 20")
+	if bridge.KeyCodeForPoll(769, InputRouter.MASK_OK, 0, 0) != 512:
+		failures.append("mask 769 (0x301) must return logical PointerX 512")
+	if bridge.KeyCodeForPoll(770, InputRouter.MASK_OK, 0, 0) != 250:
+		failures.append("mask 770 (0x302) must return logical PointerY 250")
+	if bridge.KeyCodeForPoll(771, InputRouter.MASK_OK, 0, 0) != 0:
+		failures.append("mask 771 (0x303) with zero wheel notch must return 0, not basic held keys")
+	bridge.SetPointerPressed(false)
+	if bridge.KeyCodeForPoll(784, InputRouter.MASK_OK, 0, 0) != 0:
+		failures.append("mask 784 (0x310) with left button released must return 0 even when MASK_OK is held")
+	bridge.SetPointerRightPressed(true)
+	if bridge.KeyCodeForPoll(800, 0, 0, 0) != 21:
+		failures.append("mask 800 (0x320) with right button pressed must return 21")
+	bridge.SetPointerRightPressed(false)
+	bridge.SetPointerMiddlePressed(true)
+	if bridge.KeyCodeForPoll(832, 0, 0, 0) != 22:
+		failures.append("mask 832 (0x340) with middle button pressed must return 22")
+	bridge.ResetPointer()
+
 	bridge.free()
 	return _report(failures, "INPUT_ROUTER_TEST_OK")
 

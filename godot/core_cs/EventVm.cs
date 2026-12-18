@@ -534,7 +534,7 @@ public sealed partial class EventVm
                 bool autoAvailable = AutoKeys != 0 && !_autoKeysDelivered.Contains(inst.Id);
                 bool autoConsumed = autoAvailable && KeyCodes.AcceptsWolfBits(inst.Wait.KeyMask, AutoKeys);
                 uint effectiveAuto = autoAvailable ? AutoKeys : 0;
-                int key = FilterKeyCode(Host.KeyCodeAuto(inst.Wait.KeyMask, effectiveAuto));
+                int key = FilterKeyCode(inst.Wait.KeyMask, Host.KeyCodeAuto(inst.Wait.KeyMask, effectiveAuto));
                 if (inst.Wait.KeyRequireRelease && !(autoConsumed && key != 0))
                 {
                     if (key == 0) inst.Wait.KeyRequireRelease = false;

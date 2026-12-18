@@ -1000,6 +1000,7 @@ func _ready() -> void:
 	_test_deep_review_gd_p0_p1_p2(script, failures)
 	_test_round4_runtime_and_input_regression(script, failures)
 	_test_full_chain_redaction_and_diagnostics_regression(failures)
+	_test_opcode123_mouse_device_routing_and_guards(script, failures)
 
 	if failures.is_empty():
 		print("GAME_ROOT_TEST_OK")
@@ -4599,3 +4600,45 @@ func _test_full_chain_redaction_and_diagnostics_regression(failures: Array[Strin
 	remove_child(ov)
 	ov.queue_free()
 	_remove_test_tree(diag_dir_abs)
+
+
+func _test_opcode123_mouse_device_routing_and_guards(script: GDScript, failures: Array[String]) -> void:
+	var root = script.new()
+	add_child(root)
+	if bool(root.session.ScriptedInput):
+		failures.append("fresh GameRoot session must start with ScriptedInput=false")
+	root._modal_release_guard = false
+	root._ui_hidden_for_cg = false
+	root._cg_restore_wait_key = KEY_NONE
+	root._cg_restore_wait_joy_button = -1
+
+	# Mouse device click poll (784 = 0x310) returns 20 and marks OK consumed for touch pulse dedup.
+	root.vm.BeginFrameInputPacked(512.0, 250.0, true, false, false, 0, -1)
+	if int(root._key_state(784, 0)) != 20:
+		failures.append("GameRoot._key_state(784) must return 20 when left pointer is pressed")
+	var click_code: int = int(root.vm.KeyCodeAuto(784, 0))
+	if click_code != 20 or not bool(root.vm.ConsumeOkObserved()):
+		failures.append("VmController.KeyCodeAuto(784) must return 20 and consume OK observation (code=%d)" % click_code)
+
+	# Mouse coordinate poll (769 = 0x301) returning 10 or 20 must not falsely mark OK consumed.
+	root.vm.BeginFrameInputPacked(10.0, 20.0, false, false, false, 0, -1)
+	var coord_x: int = int(root.vm.KeyCodeAuto(769, 0))
+	if coord_x != 10 or bool(root.vm.ConsumeOkObserved()):
+		failures.append("VmController.KeyCodeAuto(769) at x=10 must not mark OK consumed (x=%d)" % coord_x)
+	var coord_y: int = int(root.vm.KeyCodeAuto(770, 0))
+	if coord_y != 20 or bool(root.vm.ConsumeOkObserved()):
+		failures.append("VmController.KeyCodeAuto(770) at y=20 must not mark OK consumed (y=%d)" % coord_y)
+
+	# CG hide and modal release guard must block mouse click device polls even if pointer state was armed.
+	root.vm.BeginFrameInputPacked(512.0, 250.0, true, false, false, 0, -1)
+	root._ui_hidden_for_cg = true
+	if int(root._key_state(784, 0)) != 0:
+		failures.append("GameRoot._key_state(784) must return 0 while _ui_hidden_for_cg is active")
+	root._ui_hidden_for_cg = false
+	root._modal_release_guard = true
+	if int(root._key_state(784, 0)) != 0:
+		failures.append("GameRoot._key_state(784) must return 0 while _modal_release_guard is active")
+	root._modal_release_guard = false
+
+	remove_child(root)
+	root.queue_free()

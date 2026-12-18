@@ -1274,4 +1274,132 @@ public sealed class SaveAndVmSecurityTests
         Assert.Null(legacy.Pictures[0].Animate);
         Assert.Null(legacy.Pictures[0].Effects290);
     }
+
+    private sealed class DevicePollKeyHost : NullHost
+    {
+        public uint Held { get; set; }
+        public uint MouseButtons { get; set; }
+        public int MouseX { get; set; }
+        public int MouseY { get; set; }
+        public int WheelNotch { get; set; }
+        public bool WheelConsumed;
+
+        public override int KeyCodeAuto(uint mask, uint autoKeys) =>
+            KeyCodes.EvaluatePoll(mask, Held, autoKeys, MouseButtons, MouseX, MouseY, WheelNotch, out WheelConsumed);
+    }
+
+    [Fact]
+    public void KeyCodes_EvaluatePoll_SupportsMouseButtonsCoordinatesWheelAndDeviceIsolation()
+    {
+        // Mouse click polls (device 3, low nibble 0, button bits 0x10/0x20/0x40).
+        Assert.Equal(KeyCodes.CodeMouseLeft, KeyCodes.EvaluatePoll(0x310, KeyCodes.Ok, 0xFF, KeyCodes.MouseLeft, 512, 250, 0, out bool wc1));
+        Assert.False(wc1);
+        Assert.Equal(KeyCodes.CodeNone, KeyCodes.EvaluatePoll(0x310, KeyCodes.Ok, 0xFF, KeyCodes.MouseRight | KeyCodes.MouseMiddle, 512, 250, 0, out _));
+        Assert.Equal(KeyCodes.CodeMouseRight, KeyCodes.EvaluatePoll(0x320, 0, 0, KeyCodes.MouseRight, 512, 250, 0, out _));
+        Assert.Equal(KeyCodes.CodeMouseMiddle, KeyCodes.EvaluatePoll(0x340, 0, 0, KeyCodes.MouseMiddle, 512, 250, 0, out _));
+        Assert.Equal(KeyCodes.CodeMouseLeft, KeyCodes.EvaluatePoll(0x370, 0, 0, KeyCodes.MouseLeft | KeyCodes.MouseRight | KeyCodes.MouseMiddle, 0, 0, 0, out _));
+        Assert.Equal(KeyCodes.CodeMouseRight, KeyCodes.EvaluatePoll(0x370, 0, 0, KeyCodes.MouseRight | KeyCodes.MouseMiddle, 0, 0, 0, out _));
+        Assert.Equal(KeyCodes.CodeNone, KeyCodes.EvaluatePoll(0x300, KeyCodes.Ok, 0xFF, KeyCodes.MouseLeft, 512, 250, 1, out _));
+
+        // Mouse coordinate & wheel polls (0x301=X, 0x302=Y, 0x303=wheel).
+        Assert.Equal(512, KeyCodes.EvaluatePoll(0x301, KeyCodes.Ok, 0, 0, 512, 250, 0, out _));
+        Assert.Equal(250, KeyCodes.EvaluatePoll(0x302, KeyCodes.Ok, 0, 0, 512, 250, 0, out _));
+        Assert.Equal(0, KeyCodes.EvaluatePoll(0x301, 0, 0, 0, -1, -1, 0, out _));
+        Assert.Equal(0, KeyCodes.EvaluatePoll(0x302, 0, 0, 0, -1, -1, 0, out _));
+        Assert.Equal(1, KeyCodes.EvaluatePoll(0x303, KeyCodes.Ok, 0, 0, 0, 0, 1, out bool wcUp));
+        Assert.True(wcUp);
+        Assert.Equal(-1, KeyCodes.EvaluatePoll(0x303, KeyCodes.Ok, 0, 0, 0, 0, -1, out bool wcDown));
+        Assert.True(wcDown);
+        Assert.Equal(0, KeyCodes.EvaluatePoll(0x303, KeyCodes.Ok | KeyCodes.Down | KeyCodes.Left, 0xFF, KeyCodes.MouseLeft, 0, 0, 0, out bool wcZero));
+        Assert.False(wcZero);
+
+        // Keyboard (0x100) and Pad (0x200) device polls must not leak basic key codes.
+        Assert.Equal(KeyCodes.CodeNone, KeyCodes.EvaluatePoll(0x101, KeyCodes.Ok | KeyCodes.Up, 0xFF, KeyCodes.MouseLeft, 512, 250, 1, out _));
+        Assert.Equal(KeyCodes.CodeNone, KeyCodes.EvaluatePoll(0x200, KeyCodes.Ok | KeyCodes.Up, 0xFF, KeyCodes.MouseLeft, 512, 250, 1, out _));
+
+        // Basic input (device 0) still honors held keys and autoKeys unchanged.
+        Assert.Equal(KeyCodes.CodeOk, KeyCodes.EvaluatePoll(0x010, KeyCodes.Ok, 0, 0, 0, 0, 0, out _));
+        Assert.Equal(KeyCodes.CodeCancel, KeyCodes.EvaluatePoll(0x031, 0, 0x02, 0, 0, 0, 0, out _));
+    }
+
+    [Fact]
+    public void EventVm_Opcode123_MouseClickBlockingReleaseDedupAndDeviceDeny()
+    {
+        var host = new DevicePollKeyHost
+        {
+            MouseButtons = KeyCodes.MouseLeft,
+            MouseX = 10,
+            MouseY = 11,
+            WheelNotch = 1,
+        };
+        var vm = new EventVm { Host = host, BlockOnKeyWait = true };
+
+        // Program 1: non-blocking mouse polls while BasicAllDeny blocks Ok/Cancel/Down/Left,
+        // then DeviceDeny blocks all device polls, then DeviceDeny is lifted.
+        vm.RegisterProgram(Program.FromSlots(401, "MouseDeviceAndDeny", new List<Slot>
+        {
+            Slot.Command(126, [0x2FF]),                 // BasicAllDeny all basic keys
+            Slot.Command(123, [2_000_010, 784]),        // 0x310 mouse left -> 20
+            Slot.Command(123, [2_000_011, 769]),        // 0x301 mouse X=10 (must not be zeroed by BasicAllDeny Ok)
+            Slot.Command(123, [2_000_012, 770]),        // 0x302 mouse Y=11 (must not be zeroed by BasicAllDeny Cancel)
+            Slot.Command(123, [2_000_013, 771]),        // 0x303 wheel=+1 (must not be zeroed by BasicAllDeny Down|Left)
+            Slot.Command(126, [0x10000101]),            // DeviceDeny = true
+            Slot.Command(123, [2_000_014, 784]),        // blocked -> 0
+            Slot.Command(123, [2_000_015, 769]),        // blocked -> 0
+            Slot.Command(123, [2_000_016, 771]),        // blocked -> 0
+            Slot.Command(126, [0x10000001]),            // DeviceDeny = false
+            Slot.Command(123, [2_000_017, 784]),        // restored -> 20
+            Slot.Command(172)
+        }));
+        vm.CreateInstance(401);
+        vm.StepFrame();
+
+        Assert.Equal(KeyCodes.CodeMouseLeft, vm.Vars.Get(10));
+        Assert.Equal(10, vm.Vars.Get(11));
+        Assert.Equal(11, vm.Vars.Get(12));
+        Assert.Equal(1, vm.Vars.Get(13));
+        Assert.Equal(0, vm.Vars.Get(14));
+        Assert.Equal(0, vm.Vars.Get(15));
+        Assert.Equal(0, vm.Vars.Get(16));
+        Assert.Equal(KeyCodes.CodeMouseLeft, vm.Vars.Get(17));
+
+        // Program 2: blocking mouse left wait (912 = 0x390 = 0x300 | 0x80 | 0x10)
+        // requires release before a fresh press wakes the coroutine.
+        vm.RegisterProgram(Program.FromSlots(402, "MouseBlockingWait", new List<Slot>
+        {
+            Slot.Command(123, [2_000_020, 912]),
+            Slot.Command(121, [2_000_021, 1, 0, 0]),
+            Slot.Command(172)
+        }));
+        var inst = vm.CreateInstance(402)!;
+
+        vm.StepFrame();
+        Assert.Equal(WaitStateKind.KeyInput, inst.Wait.Kind);
+        Assert.True(inst.Wait.KeyRequireRelease);
+        Assert.Equal(0, vm.Vars.Get(21));
+
+        // Still held: stays blocked.
+        vm.StepFrame();
+        Assert.Equal(WaitStateKind.KeyInput, inst.Wait.Kind);
+        Assert.True(inst.Wait.KeyRequireRelease);
+
+        // Released: clears requireRelease, still waiting for fresh press.
+        host.MouseButtons = 0;
+        vm.StepFrame();
+        Assert.Equal(WaitStateKind.KeyInput, inst.Wait.Kind);
+        Assert.False(inst.Wait.KeyRequireRelease);
+
+        // DeviceDeny blocks even a fresh press until cleared.
+        vm.ApplyInputPermission(0x10000101u);
+        host.MouseButtons = KeyCodes.MouseLeft;
+        vm.StepFrame();
+        Assert.Equal(WaitStateKind.KeyInput, inst.Wait.Kind);
+        Assert.Equal(0, vm.Vars.Get(21));
+
+        // Clear DeviceDeny: fresh mouse left press wakes wait and stores 20.
+        vm.ApplyInputPermission(0x10000001u);
+        vm.StepFrame();
+        Assert.Equal(KeyCodes.CodeMouseLeft, vm.Vars.Get(20));
+        Assert.Equal(1, vm.Vars.Get(21));
+    }
 }

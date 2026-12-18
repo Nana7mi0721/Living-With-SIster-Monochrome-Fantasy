@@ -1094,8 +1094,13 @@ func advance_frame() -> void:
 func _key_state(mask: int, auto_keys: int) -> int:
 	if session.ScriptedInput:
 		return vm.ScriptedKeyCode
+	var device := (mask >> 8) & 0x0F
 	if _ui_hidden_for_cg or _cg_restore_wait_key != KEY_NONE or _cg_restore_wait_joy_button >= 0:
+		if device != 0:
+			return 0
 		return vm.KeyCodeForPoll(mask, 0, auto_keys, 0)
+	if _modal_release_guard and device == 3 and (mask & 0x0F) == 0:
+		return 0
 	var held := router.held_mask(not _modal_release_guard)
 	return vm.KeyCodeForPoll(mask, held, auto_keys, router.wheel_notch())
 

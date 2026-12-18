@@ -75,6 +75,17 @@ public sealed partial class EventVm
         return code;
     }
 
+    /// <summary>
+    /// Mask-aware 123 filter: device polls (keyboard/pad/mouse) respect DeviceDeny without
+    /// applying basic-key bit denials to numeric mouse coordinates, wheel notches, or button codes.
+    /// </summary>
+    public int FilterKeyCode(uint mask, int code)
+    {
+        if (KeyCodes.DeviceOf(mask) != KeyCodes.DeviceBasic)
+            return DeviceDeny ? 0 : code;
+        return FilterKeyCode(code);
+    }
+
     public int EvalNum(int raw, Instance inst)
     {
         var magic = Magic.Decode(raw);
@@ -388,7 +399,7 @@ public sealed partial class EventVm
                 bool autoAvailable = AutoKeys != 0 && !_autoKeysDelivered.Contains(inst.Id);
                 bool autoConsumed = autoAvailable && KeyCodes.AcceptsWolfBits(mask, AutoKeys);
                 uint effectiveAuto = autoAvailable ? AutoKeys : 0;
-                int key = FilterKeyCode(Host.KeyCodeAuto(mask, effectiveAuto));
+                int key = FilterKeyCode(mask, Host.KeyCodeAuto(mask, effectiveAuto));
                 if (blocking && !(autoConsumed && key != 0))
                 {
                     inst.Wait.WaitForKeyInput(target, mask, requireRelease: key != 0);

@@ -35,6 +35,77 @@ public static class KeyCodes
     public const int CodeUpLeft = 7;
     public const int CodeUpRight = 9;
 
+    public const int CodeMouseLeft = 20;
+    public const int CodeMouseRight = 21;
+    public const int CodeMouseMiddle = 22;
+
+    public const uint MouseLeft = 1u << 0;
+    public const uint MouseRight = 1u << 1;
+    public const uint MouseMiddle = 1u << 2;
+
+    public const int DeviceBasic = 0;
+    public const int DeviceKeyboard = 1;
+    public const int DevicePad = 2;
+    public const int DeviceMouse = 3;
+
+    /// <summary>Device selector nibble of an opcode-123 mask (0=basic, 1=keyboard, 2=pad, 3=mouse).</summary>
+    public static int DeviceOf(uint mask) => (int)((mask >> 8) & 0x0F);
+
+    /// <summary>
+    /// Evaluate an opcode-123 poll across basic and device modes.
+    /// Device 3 (mouse) uses low nibble 1/2/3 for logical X/Y/wheel and low nibble 0 with
+    /// bits 0x10/0x20/0x40 for left (20) / right (21) / middle (22) click states.
+    /// Device polls never accept scripted basic-input autoKeys.
+    /// </summary>
+    public static int EvaluatePoll(
+        uint mask,
+        uint held,
+        uint autoKeys,
+        uint mouseButtons,
+        int mouseX,
+        int mouseY,
+        int wheelNotch,
+        out bool wheelConsumed)
+    {
+        wheelConsumed = false;
+        int device = DeviceOf(mask);
+        if (device == DeviceBasic)
+        {
+            uint accepted = AcceptedHostMask(mask);
+            uint filtered = held & accepted;
+            bool acceptsAuto = mask == 0 || AcceptsWolfBits(mask, autoKeys);
+            if (acceptsAuto)
+            {
+                filtered |= FromWolfBits(autoKeys) & accepted;
+            }
+            return Code(filtered & AllKeys);
+        }
+
+        if (device == DeviceMouse)
+        {
+            uint mode = mask & 0x0F;
+            switch (mode)
+            {
+                case 1:
+                    return mouseX > 0 ? mouseX : 0;
+                case 2:
+                    return mouseY > 0 ? mouseY : 0;
+                case 3:
+                    if (wheelNotch != 0) wheelConsumed = true;
+                    return wheelNotch;
+                case 0:
+                    if ((mask & 0x10) != 0 && (mouseButtons & MouseLeft) != 0) return CodeMouseLeft;
+                    if ((mask & 0x20) != 0 && (mouseButtons & MouseRight) != 0) return CodeMouseRight;
+                    if ((mask & 0x40) != 0 && (mouseButtons & MouseMiddle) != 0) return CodeMouseMiddle;
+                    return CodeNone;
+                default:
+                    return CodeNone;
+            }
+        }
+
+        return CodeNone;
+    }
+
     /// <summary>The host bit a script key code corresponds to (key.rs bits_for_code).</summary>
     public static uint BitsForCode(int code) => code switch
     {

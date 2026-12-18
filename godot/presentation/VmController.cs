@@ -1674,24 +1674,29 @@ public partial class VmController : Node, IHost, IVmSession
     /// <summary>Scripted sessions answer every poll with the OK key (legacy title-path parity).</summary>
     public int ScriptedKeyCode => KeyCodes.CodeOk;
 
-    /// <summary>Expose KeyCodes.Code because C# statics are invisible to GDScript.
-    /// Mask 771 reads the signed wheel notch before held bits.</summary>
+    /// <summary>Expose KeyCodes.EvaluatePoll because C# statics are invisible to GDScript.
+    /// Evaluates basic input as well as mouse click, coordinate, and wheel device polls.</summary>
     public int KeyCodeForPoll(uint mask, uint held, uint autoKeys, int wheelNotch)
     {
-        if (mask == 771 && wheelNotch != 0)
+        uint mouseButtons = (_pointerPressed ? KeyCodes.MouseLeft : 0u)
+            | (_rightPressed ? KeyCodes.MouseRight : 0u)
+            | (_middlePressed ? KeyCodes.MouseMiddle : 0u);
+        int mouseX = PointerX >= 0f ? (int)PointerX : 0;
+        int mouseY = PointerY >= 0f ? (int)PointerY : 0;
+        int code = KeyCodes.EvaluatePoll(
+            mask,
+            held,
+            autoKeys,
+            mouseButtons,
+            mouseX,
+            mouseY,
+            wheelNotch,
+            out bool wheelConsumed);
+        if (wheelConsumed)
         {
             _wheelConsumedThisFrame = true;
-            return wheelNotch;
         }
-        uint accepted = KeyCodes.AcceptedHostMask(mask);
-        uint filtered = held & accepted;
-        // Device polls such as 771 reject scripted autoKeys; mask 0 accepts all keys.
-        bool acceptsAuto = ((mask >> 8) & 0x0F) == 0 && (mask == 0 || KeyCodes.AcceptsWolfBits(mask, autoKeys));
-        if (acceptsAuto)
-        {
-            filtered |= KeyCodes.FromWolfBits(autoKeys) & accepted;
-        }
-        return KeyCodes.Code(filtered & KeyCodes.AllKeys);
+        return code;
     }
 
     // Opcode 123 passes poll/auto-key bits; mask 771 means a signed wheel notch. Store
@@ -1725,8 +1730,17 @@ public partial class VmController : Node, IHost, IVmSession
             GD.PushError($"[VmController] KeyCodeAuto callback failed: {PathRedactor.Redact(ex.Message)}");
             code = 0;
         }
-        if (code == KeyCodes.CodeOk) _okConsumedThisFrame = true;
-        else if (code == KeyCodes.CodeCancel) _cancelConsumedThisFrame = true;
+        int device = KeyCodes.DeviceOf(mask);
+        if (device == KeyCodes.DeviceBasic)
+        {
+            if (code == KeyCodes.CodeOk) _okConsumedThisFrame = true;
+            else if (code == KeyCodes.CodeCancel) _cancelConsumedThisFrame = true;
+        }
+        else if (device == KeyCodes.DeviceMouse && (mask & 0x0F) == 0)
+        {
+            if (code == KeyCodes.CodeMouseLeft) _okConsumedThisFrame = true;
+            else if (code == KeyCodes.CodeMouseRight) _cancelConsumedThisFrame = true;
+        }
         return code;
     }
 
