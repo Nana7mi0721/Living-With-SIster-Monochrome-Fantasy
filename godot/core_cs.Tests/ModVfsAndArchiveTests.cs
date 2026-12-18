@@ -837,4 +837,70 @@ public sealed class ModVfsAndArchiveTests
         Assert.Contains("_vfs.Mount(modsDir,", deleteBody, StringComparison.Ordinal);
         Assert.Contains("finally", deleteBody, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void ModVfs_InspectAndMount_HandlesLargeEntryCountAssetModZip()
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), $"lwsmf_large_mod_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            string modZip = Path.Combine(tmp, "color_pack_2600.zip");
+            using (var fs = new FileStream(modZip, FileMode.CreateNew, FileAccess.Write))
+            using (var zip = new ZipArchive(fs, ZipArchiveMode.Create))
+            {
+                byte[] pngMagic = { 0x89, 0x50, 0x4E, 0x47 };
+                for (int i = 0; i < 2600; i++)
+                {
+                    ZipArchiveEntry e = zip.CreateEntry($"Data/Picture/cg/color_{i:D4}.png", CompressionLevel.NoCompression);
+                    using Stream s = e.Open();
+                    s.Write(pngMagic, 0, pngMagic.Length);
+                }
+            }
+
+            ModZipInspectionResult inspect = ModVfs.InspectZipArchive(modZip);
+            Assert.True(inspect.Ok, inspect.Error);
+            Assert.True(inspect.HasModSignature);
+            Assert.False(inspect.HasSaveSignature);
+            Assert.False(inspect.HasScriptChanges);
+
+            var vfs = new ModVfs();
+            try
+            {
+                var cfg = new ModConfigFileDto
+                {
+                    Mods = new List<ModEntryDto>
+                    {
+                        new()
+                        {
+                            Id = "color_pack_2600",
+                            Name = "color_pack_2600",
+                            SourcePath = "color_pack_2600.zip",
+                            Enabled = true,
+                        }
+                    }
+                };
+                vfs.Mount(tmp, cfg);
+                bool readOk = vfs.TryReadTextureBytes(
+                    "Picture/cg/color_2599.png",
+                    size => new byte[size],
+                    _ => { },
+                    out byte[]? data,
+                    out int len,
+                    out _,
+                    out _);
+                Assert.True(readOk);
+                Assert.NotNull(data);
+                Assert.Equal(4, len);
+            }
+            finally
+            {
+                vfs.Close();
+            }
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
 }

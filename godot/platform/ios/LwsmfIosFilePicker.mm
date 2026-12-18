@@ -29,6 +29,7 @@ extern "C" LWSMF_IOS_EXPORT void lwsmf_ios_handle_open_url(NSURL *url, BOOL isCo
 namespace {
 
 static constexpr uint64_t kLwsmfMaxImportBytes = 256ULL * 1024ULL * 1024ULL;
+static constexpr uint64_t kLwsmfMaxModImportBytes = 512ULL * 1024ULL * 1024ULL;
 static constexpr uint64_t kLwsmfMaxBatchBytes = 256ULL * 1024ULL * 1024ULL;
 static constexpr uint64_t kLwsmfMaxSingleSaveBytes = 32ULL * 1024ULL * 1024ULL;
 static constexpr NSUInteger kLwsmfMaxBatchFiles = 20;
@@ -83,6 +84,7 @@ static NSTimeInterval sDetachedSinceUptime = 0.0;
 static BOOL sResultReady = NO;
 static int sResultStatus = 0;
 static NSString *sResultPath = nil;
+static NSString *sResultError = nil;
 static uint64_t sGeneration = 0;
 static LwsmfDocumentPickerDelegate *sActiveDelegate = nil;
 static UIDocumentPickerViewController *sActivePicker = nil;
@@ -494,12 +496,19 @@ static void LwsmfScheduleStagingOrphanCleanupOnce() {
     });
 }
 
-static BOOL LwsmfCheckAvailableDiskSpace(NSString *dirPath, uint64_t fileBytes) {
+static BOOL LwsmfCheckAvailableDiskSpace(NSString *dirPath, uint64_t fileBytes, BOOL isModMode = NO) {
     uint64_t required = 0;
-    if (fileBytes > (UINT64_MAX / 5ULL)) {
-        return NO;
+    if (isModMode) {
+        if (fileBytes > (UINT64_MAX - 3ULL) / 5ULL) {
+            return NO;
+        }
+        required = fileBytes + ((fileBytes + 3ULL) / 4ULL);
+    } else {
+        if (fileBytes > (UINT64_MAX / 5ULL)) {
+            return NO;
+        }
+        required = (fileBytes * 5ULL + 1ULL) / 2ULL;
     }
-    required = (fileBytes * 5ULL + 1ULL) / 2ULL;
 
     NSURL *dirUrl = [NSURL fileURLWithPath:dirPath isDirectory:YES];
     NSNumber *availNum = nil;
@@ -694,11 +703,13 @@ static BOOL LwsmfStreamCopyLocalFile(
     NSString *canonicalForbiddenDestRoot,
     uint64_t maxAllowedBytes,
     BOOL computeSha256,
-    LwsmfStreamCopyResult *outResult)
+    LwsmfStreamCopyResult *outResult,
+    BOOL isModMode = NO)
 {
+    uint64_t singleMaxBytes = isModMode ? kLwsmfMaxModImportBytes : kLwsmfMaxImportBytes;
     if (srcPath == nil || srcPath.length == 0 || destPath == nil || destPath.length == 0) {
         if (outResult != nullptr) {
-            outResult->failureReason = @"invalid source or destination path";
+            outResult->failureReason = @"源文件或目标路径无效";
         }
         return NO;
     }
@@ -706,7 +717,7 @@ static BOOL LwsmfStreamCopyLocalFile(
     int srcFd = open(srcPath.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (srcFd < 0) {
         if (outResult != nullptr) {
-            outResult->failureReason = [NSString stringWithFormat:@"failed to open source stream for %@", displayLabel];
+            outResult->failureReason = [NSString stringWithFormat:@"无法读取所选文件流：%@", displayLabel];
         }
         return NO;
     }
@@ -715,7 +726,7 @@ static BOOL LwsmfStreamCopyLocalFile(
     if (fstat(srcFd, &st) != 0 || !S_ISREG(st.st_mode)) {
         close(srcFd);
         if (outResult != nullptr) {
-            outResult->failureReason = [NSString stringWithFormat:@"rejected non-regular source file: %@", displayLabel];
+            outResult->failureReason = [NSString stringWithFormat:@"所选项目不是常规文件：%@", displayLabel];
         }
         return NO;
     }
@@ -724,17 +735,18 @@ static BOOL LwsmfStreamCopyLocalFile(
         close(srcFd);
         if (outResult != nullptr) {
             outResult->zeroBytes = YES;
-            outResult->failureReason = [NSString stringWithFormat:@"rejected empty file: %@", displayLabel];
+            outResult->failureReason = [NSString stringWithFormat:@"所选文件为空（0 字节）：%@", displayLabel];
         }
         return NO;
     }
 
     uint64_t fileBytes = (uint64_t)st.st_size;
-    if (fileBytes > kLwsmfMaxImportBytes) {
+    if (fileBytes > singleMaxBytes) {
         close(srcFd);
         if (outResult != nullptr) {
-            outResult->failureReason = [NSString stringWithFormat:@"rejected oversized file (%llu bytes): %@",
-                (unsigned long long)fileBytes, displayLabel];
+            uint64_t maxMiB = singleMaxBytes / (1024ULL * 1024ULL);
+            outResult->failureReason = [NSString stringWithFormat:@"文件超过 %llu MiB 上限：%@",
+                (unsigned long long)maxMiB, displayLabel];
         }
         return NO;
     }
@@ -742,7 +754,9 @@ static BOOL LwsmfStreamCopyLocalFile(
         close(srcFd);
         if (outResult != nullptr) {
             outResult->batchLimitExceeded = YES;
-            outResult->failureReason = [NSString stringWithFormat:@"batch cumulative size exceeded 256 MiB limit: %@", displayLabel];
+            uint64_t maxMiB = maxAllowedBytes / (1024ULL * 1024ULL);
+            outResult->failureReason = [NSString stringWithFormat:@"文件超过 %llu MiB 上限：%@",
+                (unsigned long long)maxMiB, displayLabel];
         }
         return NO;
     }
@@ -794,10 +808,12 @@ static BOOL LwsmfStreamCopyLocalFile(
         return NO;
     }
 
-    if (!LwsmfCheckAvailableDiskSpace(destParentDir, fileBytes)) {
+    if (!LwsmfCheckAvailableDiskSpace(destParentDir, fileBytes, isModMode)) {
         close(srcFd);
         if (outResult != nullptr) {
-            outResult->failureReason = [NSString stringWithFormat:@"insufficient disk space for %@", displayLabel];
+            outResult->failureReason = isModMode
+                ? @"可用存储空间不足（需 >= 1.25 倍文件大小）"
+                : @"可用存储空间不足（需 >= 2.5 倍文件大小）";
         }
         return NO;
     }
@@ -829,7 +845,7 @@ static BOOL LwsmfStreamCopyLocalFile(
     uint8_t header[64] = {};
     size_t headerLen = 0;
     uint64_t totalRead = 0;
-    uint64_t hardLimit = kLwsmfMaxImportBytes;
+    uint64_t hardLimit = singleMaxBytes;
     BOOL limitResolved = NO;
     BOOL streamOk = YES;
     NSString *failReason = nil;
@@ -858,12 +874,22 @@ static BOOL LwsmfStreamCopyLocalFile(
         }
 
         if (!limitResolved && headerLen >= 4) {
-            hardLimit = LwsmfIsZipMagic(header, headerLen) ? kLwsmfMaxImportBytes : kLwsmfMaxSingleSaveBytes;
+            if (isModMode) {
+                if (!LwsmfIsZipMagic(header, headerLen)) {
+                    streamOk = NO;
+                    failReason = [NSString stringWithFormat:@"不是有效的 .zip 压缩包：%@", displayLabel];
+                    break;
+                }
+                hardLimit = kLwsmfMaxModImportBytes;
+            } else {
+                hardLimit = LwsmfIsZipMagic(header, headerLen) ? kLwsmfMaxImportBytes : kLwsmfMaxSingleSaveBytes;
+            }
             limitResolved = YES;
             if (fileBytes > hardLimit) {
                 streamOk = NO;
-                failReason = [NSString stringWithFormat:@"rejected oversized file (%llu bytes): %@",
-                    (unsigned long long)fileBytes, displayLabel];
+                uint64_t maxMiB = hardLimit / (1024ULL * 1024ULL);
+                failReason = [NSString stringWithFormat:@"文件超过 %llu MiB 上限：%@",
+                    (unsigned long long)maxMiB, displayLabel];
                 break;
             }
         }
@@ -1438,7 +1464,12 @@ static void LwsmfCleanupPendingImportDirLocked() {
     }
 }
 
-static BOOL LwsmfFinishGenerationWithImportDir(uint64_t generation, int status, NSString *path, NSString *importDir) {
+static BOOL LwsmfFinishGenerationWithImportDir(
+    uint64_t generation,
+    int status,
+    NSString *path,
+    NSString *importDir,
+    NSString *errorReason = nil) {
     @synchronized(LwsmfPickerLock()) {
         if (!sActive || sGeneration != generation) {
             return NO;
@@ -1462,13 +1493,14 @@ static BOOL LwsmfFinishGenerationWithImportDir(uint64_t generation, int status, 
         sPresentingRoot = nil;
         sResultStatus = status;
         sResultPath = path ?: @"";
+        sResultError = (status == 2 && errorReason != nil) ? errorReason : @"";
         sResultReady = YES;
         return YES;
     }
 }
 
-static void LwsmfFinishGeneration(uint64_t generation, int status, NSString *path) {
-    LwsmfFinishGenerationWithImportDir(generation, status, path, nil);
+static void LwsmfFinishGeneration(uint64_t generation, int status, NSString *path, NSString *errorReason = nil) {
+    LwsmfFinishGenerationWithImportDir(generation, status, path, nil, errorReason);
 }
 
 static void LwsmfSchedulePresentWatchdog(uint64_t gen, UIDocumentPickerViewController *picker) {
@@ -1493,18 +1525,23 @@ static void LwsmfSchedulePresentWatchdog(uint64_t gen, UIDocumentPickerViewContr
 }
 
 // Caller holds any required security-scoped access for pickedUrl.
-static BOOL LwsmfValidateImportUrl(NSURL *pickedUrl, NSString **outName) {
+static BOOL LwsmfValidateImportUrl(NSURL *pickedUrl, BOOL isModMode, NSString **outName, NSString **outError) {
+    uint64_t maxBytes = isModMode ? kLwsmfMaxModImportBytes : kLwsmfMaxImportBytes;
+    uint64_t maxMiB = maxBytes / (1024ULL * 1024ULL);
     if (pickedUrl == nil || !pickedUrl.isFileURL) {
+        if (outError != nullptr) *outError = @"所选项目不是本地文件";
         return NO;
     }
     NSNumber *isDirNum = nil;
     if ([pickedUrl getResourceValue:&isDirNum forKey:NSURLIsDirectoryKey error:nil] && [isDirNum boolValue]) {
+        if (outError != nullptr) *outError = @"不能直接选择文件夹，请选择压缩包文件";
         return NO;
     }
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *path = pickedUrl.path;
     BOOL isDir = NO;
     if (path != nil && [fm fileExistsAtPath:path isDirectory:&isDir] && isDir) {
+        if (outError != nullptr) *outError = @"不能直接选择文件夹，请选择压缩包文件";
         return NO;
     }
     uint64_t fileSize = 0;
@@ -1515,17 +1552,29 @@ static BOOL LwsmfValidateImportUrl(NSURL *pickedUrl, NSString **outName) {
         NSDictionary<NSFileAttributeKey, id> *attrs = [fm attributesOfItemAtPath:path error:nil];
         NSNumber *attrSize = attrs[NSFileSize];
         if (attrSize == nil) {
+            if (outError != nullptr) *outError = @"无法读取所选文件大小";
             return NO;
         }
         fileSize = [attrSize unsignedLongLongValue];
     } else {
+        if (outError != nullptr) *outError = @"无法读取所选文件路径";
         return NO;
     }
-    if (fileSize == 0 || fileSize > kLwsmfMaxImportBytes) {
+    if (fileSize == 0) {
+        if (outError != nullptr) *outError = @"所选文件为空（0 字节）";
+        return NO;
+    }
+    if (fileSize > maxBytes) {
+        if (outError != nullptr) *outError = [NSString stringWithFormat:@"文件超过 %llu MiB 上限", (unsigned long long)maxMiB];
         return NO;
     }
     NSString *tmpRoot = LwsmfNormalizeVarPrefix(NSTemporaryDirectory());
-    if (tmpRoot == nil || tmpRoot.length == 0 || !LwsmfCheckAvailableDiskSpace(tmpRoot, fileSize)) {
+    if (tmpRoot == nil || tmpRoot.length == 0 || !LwsmfCheckAvailableDiskSpace(tmpRoot, fileSize, isModMode)) {
+        if (outError != nullptr) {
+            *outError = isModMode
+                ? @"可用存储空间不足（需 >= 1.25 倍文件大小）"
+                : @"可用存储空间不足（需 >= 2.5 倍文件大小）";
+        }
         return NO;
     }
     if (outName != nullptr) {
@@ -1618,6 +1667,7 @@ static void LwsmfScheduleTempCleanupOnce() {
 @interface LwsmfDocumentPickerDelegate : NSObject <UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate>
 @property (nonatomic, assign) uint64_t generation;
 @property (nonatomic, assign) BOOL isExport;
+@property (nonatomic, assign) BOOL isModImport;
 @end
 
 @implementation LwsmfDocumentPickerDelegate
@@ -1644,9 +1694,10 @@ static void LwsmfScheduleTempCleanupOnce() {
         sPresentingRoot = nil;
     }
 
+    BOOL isModMode = self.isModImport;
     NSURL *pickedUrl = urls.firstObject;
     if (pickedUrl == nil || !pickedUrl.isFileURL) {
-        LwsmfFinishGeneration(gen, 2, @"");
+        LwsmfFinishGeneration(gen, 2, @"", @"所选项目不是本地文件");
         return;
     }
 
@@ -1656,14 +1707,15 @@ static void LwsmfScheduleTempCleanupOnce() {
     BOOL transferredScopeToAsync = NO;
     @try {
         NSString *safeName = nil;
-        if (!LwsmfValidateImportUrl(pickedUrl, &safeName)) {
-            LwsmfFinishGeneration(gen, 2, @"");
+        NSString *valErr = nil;
+        if (!LwsmfValidateImportUrl(pickedUrl, isModMode, &safeName, &valErr)) {
+            LwsmfFinishGeneration(gen, 2, @"", valErr ?: @"文件校验未通过");
             return;
         }
 
         NSString *tmpRoot = LwsmfNormalizeVarPrefix(NSTemporaryDirectory());
         if (tmpRoot == nil || tmpRoot.length == 0) {
-            LwsmfFinishGeneration(gen, 2, @"");
+            LwsmfFinishGeneration(gen, 2, @"", @"无法访问系统临时目录");
             return;
         }
         NSString *tempDir = [tmpRoot
@@ -1671,13 +1723,13 @@ static void LwsmfScheduleTempCleanupOnce() {
         NSFileManager *fm = [NSFileManager defaultManager];
         NSError *dirErr = nil;
         if (![fm createDirectoryAtPath:tempDir withIntermediateDirectories:YES attributes:nil error:&dirErr]) {
-            LwsmfFinishGeneration(gen, 2, @"");
+            LwsmfFinishGeneration(gen, 2, @"", @"创建导入临时目录失败");
             return;
         }
         NSString *canonicalTempDir = LwsmfCanonicalizePath(tempDir);
         if (canonicalTempDir == nil) {
             [fm removeItemAtPath:tempDir error:nil];
-            LwsmfFinishGeneration(gen, 2, @"");
+            LwsmfFinishGeneration(gen, 2, @"", @"解析导入临时目录路径失败");
             return;
         }
 
@@ -1705,16 +1757,20 @@ static void LwsmfScheduleTempCleanupOnce() {
                     NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
                     __block NSError *coordErr = nil;
                     __block BOOL copied = NO;
+                    __block NSString *copyFailReason = nil;
+                    uint64_t copyMaxBytes = isModMode ? kLwsmfMaxModImportBytes : kLwsmfMaxImportBytes;
                     [coordinator coordinateReadingItemAtURL:pickedUrl
                                                   options:0
                                                     error:&coordErr
                                                byAccessor:^(NSURL *newURL) {
                         NSNumber *isDirNum = nil;
                         if ([newURL getResourceValue:&isDirNum forKey:NSURLIsDirectoryKey error:nil] && [isDirNum boolValue]) {
+                            copyFailReason = @"不能直接选择文件夹";
                             return;
                         }
                         NSString *srcPath = newURL.path;
                         if (srcPath == nil || srcPath.length == 0) {
+                            copyFailReason = @"无法读取所选文件路径";
                             return;
                         }
                         LwsmfStreamCopyResult copyRes;
@@ -1728,9 +1784,13 @@ static void LwsmfScheduleTempCleanupOnce() {
                             canonicalDocumentsDir,
                             canonicalInboxDir,
                             canonicalTempDir,
-                            kLwsmfMaxImportBytes,
+                            copyMaxBytes,
                             NO,
-                            &copyRes);
+                            &copyRes,
+                            isModMode);
+                        if (!copied) {
+                            copyFailReason = copyRes.failureReason;
+                        }
                     }];
 
                     if (copied) {
@@ -1741,11 +1801,12 @@ static void LwsmfScheduleTempCleanupOnce() {
                             }
                         } else {
                             [bgFm removeItemAtPath:tempDir error:nil];
-                            LwsmfFinishGeneration(gen, 2, @"");
+                            LwsmfFinishGeneration(gen, 2, @"", @"导入目标路径校验失败");
                         }
                     } else {
                         [bgFm removeItemAtPath:tempDir error:nil];
-                        LwsmfFinishGeneration(gen, 2, @"");
+                        NSString *reason = copyFailReason ?: (coordErr.localizedDescription ?: @"读取所选文件失败");
+                        LwsmfFinishGeneration(gen, 2, @"", reason);
                     }
                 } @finally {
                     if (scoped) {
@@ -1879,7 +1940,7 @@ LWSMF_IOS_EXPORT int lwsmf_ios_ack_pending_batch(const char *batch_id) {
     }
 }
 
-LWSMF_IOS_EXPORT int lwsmf_ios_present_import_picker(void) {
+static int LwsmfPresentImportPickerInternal(BOOL isModImport) {
     @autoreleasepool {
         LwsmfScheduleTempCleanupOnce();
         uint64_t gen = 0;
@@ -1897,6 +1958,7 @@ LWSMF_IOS_EXPORT int lwsmf_ios_present_import_picker(void) {
             sResultReady = NO;
             sResultStatus = 0;
             sResultPath = nil;
+            sResultError = nil;
             sGeneration += 1;
             gen = sGeneration;
         }
@@ -1911,15 +1973,18 @@ LWSMF_IOS_EXPORT int lwsmf_ios_present_import_picker(void) {
 
                 UIViewController *topVC = LwsmfTopViewController();
                 if (!LwsmfCanPresentFrom(topVC)) {
-                    LwsmfFinishGeneration(gen, 2, @"");
+                    LwsmfFinishGeneration(gen, 2, @"", @"当前视图无法弹出文件选择器");
                     return;
                 }
 
+                NSArray<UTType *> *types = isModImport
+                    ? @[UTTypeZIP, UTTypeData, UTTypeItem]
+                    : @[UTTypeData, UTTypeItem, UTTypeJSON, UTTypeZIP];
                 UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
-                    initForOpeningContentTypes:@[UTTypeData, UTTypeItem, UTTypeJSON, UTTypeZIP]
+                    initForOpeningContentTypes:types
                                         asCopy:YES];
                 if (picker == nil) {
-                    LwsmfFinishGeneration(gen, 2, @"");
+                    LwsmfFinishGeneration(gen, 2, @"", @"初始化系统文件选择器失败");
                     return;
                 }
                 picker.allowsMultipleSelection = NO;
@@ -1927,6 +1992,7 @@ LWSMF_IOS_EXPORT int lwsmf_ios_present_import_picker(void) {
                 LwsmfDocumentPickerDelegate *delegate = [[LwsmfDocumentPickerDelegate alloc] init];
                 delegate.generation = gen;
                 delegate.isExport = NO;
+                delegate.isModImport = isModImport;
                 picker.delegate = delegate;
                 picker.presentationController.delegate = delegate;
 
@@ -1952,6 +2018,36 @@ LWSMF_IOS_EXPORT int lwsmf_ios_present_import_picker(void) {
             }
         });
         return 1;
+    }
+}
+
+LWSMF_IOS_EXPORT int lwsmf_ios_present_import_picker(void) {
+    return LwsmfPresentImportPickerInternal(NO);
+}
+
+LWSMF_IOS_EXPORT int lwsmf_ios_present_mod_import_picker(void) {
+    return LwsmfPresentImportPickerInternal(YES);
+}
+
+LWSMF_IOS_EXPORT int lwsmf_ios_get_last_picker_error(char *out_buf, int buf_len) {
+    @autoreleasepool {
+        if (out_buf == nullptr || buf_len <= 0) {
+            return 0;
+        }
+        out_buf[0] = '\0';
+        @synchronized(LwsmfPickerLock()) {
+            NSString *err = sResultError ?: @"";
+            if (err.length == 0) {
+                return 0;
+            }
+            const char *utf8 = err.UTF8String ?: "";
+            size_t len = strlen(utf8);
+            size_t copyLen = (len < (size_t)(buf_len - 1)) ? len : (size_t)(buf_len - 1);
+            memcpy(out_buf, utf8, copyLen);
+            out_buf[copyLen] = '\0';
+            sResultError = nil;
+            return 1;
+        }
     }
 }
 

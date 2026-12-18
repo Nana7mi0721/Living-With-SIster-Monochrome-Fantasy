@@ -52,6 +52,7 @@ public partial class LanPeerDiscovery : RefCounted
     private string _externalLanIpsJson = "";
     private int _httpPort;
     private int _saveCount;
+    private int _modCount;
     private int _targetUdpPort = LanPeerDiscoveryProtocol.DiscoveryPort;
     private int _boundUdpPort;
 
@@ -92,6 +93,14 @@ public partial class LanPeerDiscovery : RefCounted
             reg = _registry;
         }
         return reg != null && reg.MarkVerified(ip, deviceId);
+    }
+
+    public void SetModCount(int modCount)
+    {
+        lock (_gate)
+        {
+            _modCount = Math.Max(0, modCount);
+        }
     }
 
     public bool Start(
@@ -341,6 +350,7 @@ public partial class LanPeerDiscovery : RefCounted
                 ["ip"] = peer.Ip,
                 ["http_port"] = peer.HttpPort,
                 ["save_count"] = peer.SaveCount,
+                ["mod_count"] = peer.ModCount,
                 ["version"] = peer.Version,
             });
         }
@@ -402,6 +412,7 @@ public partial class LanPeerDiscovery : RefCounted
             Platform = _platform,
             HttpPort = _httpPort,
             SaveCount = _saveCount,
+            ModCount = _modCount,
             Version = _appVersion,
         };
         return LanPeerDiscoveryProtocol.TryEncodeBeacon(dto, out payload);

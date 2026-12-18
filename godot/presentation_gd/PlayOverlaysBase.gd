@@ -31,6 +31,9 @@ signal bg_resume_continue_requested
 signal bg_resume_dismiss_requested
 signal audio_settings_closed
 signal audio_mix_changed(bgm_level: int, bgs_level: int, se_level: int, muted: bool)
+signal audio_master_level_changed(step: int)
+signal auto_badge_speed_requested
+signal auto_badge_disable_requested
 
 const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive.gd")
 const _BaseCrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
@@ -201,6 +204,13 @@ var _lan_peer_discovery: Object = null
 var _lan_discovery_active := false
 var _lan_peer_client: Object = null
 var _lan_pull_in_flight := false
+var _lan_mode := "save"
+var _lan_return_to_mods := false
+var _lan_peers_title_label: Label
+var _lan_last_peers: Array = []
+var _lan_selected_peer: Dictionary = {}
+var _lan_selected_peer_mods: Array = []
+var _lan_selected_peer_code := ""
 var _lan_peers_last_poll_ms := 0
 var _lan_last_peers_sig := ""
 var _lan_current_token := ""
@@ -222,6 +232,7 @@ var _drawer_tab: Button
 var _drawer_backlog_btn: Button
 var _drawer_auto_read_btn: Button
 var _drawer_auto_speed_btn: Button
+var _drawer_hide_ui_btn: Button
 var _drawer_perf_btn: Button
 var _drawer_scale_btn: Button
 var _drawer_gamepad_swap_btn: Button
@@ -294,6 +305,9 @@ var _audio_root: Control
 var _audio_open := false
 var _audio_syncing := false
 var _audio_master_label: Label
+var _audio_master_slider: HSlider
+var _audio_master_value_label: Label
+var _audio_master_step := 5
 var _audio_sliders: Array[HSlider] = []
 var _audio_level_labels: Array[Label] = []
 var _audio_mute_btn: Button
@@ -994,6 +1008,9 @@ func consumes_touch_point(pos: Vector2) -> bool:
 	if _toast_action_btn != null and _toast_action_btn.visible:
 		if Rect2(_toast_action_btn.position, _toast_action_btn.size).has_point(pos):
 			return true
+	var badge_rect := auto_read_badge_rect()
+	if badge_rect.size.x > 0.0 and badge_rect.size.y > 0.0 and badge_rect.has_point(pos):
+		return true
 	return false
 
 
@@ -1820,6 +1837,11 @@ func _build_drawer() -> void:
 	_drawer_auto_speed_btn.pressed.connect(func() -> void: _emit_drawer_action("auto_read_speed"))
 	col.add_child(_drawer_auto_speed_btn)
 
+	_drawer_hide_ui_btn = Button.new()
+	_drawer_hide_ui_btn.text = "隐藏 UI 赏 CG"
+	_drawer_hide_ui_btn.pressed.connect(func() -> void: _emit_drawer_action("hide_ui_cg"))
+	col.add_child(_drawer_hide_ui_btn)
+
 	_drawer_quicksave_btn = Button.new()
 	_drawer_quicksave_btn.text = "快速存档"
 	_drawer_quicksave_btn.pressed.connect(func() -> void: _emit_drawer_action("quick_save"))
@@ -1851,13 +1873,13 @@ func _build_drawer() -> void:
 	col.add_child(_drawer_scale_btn)
 
 	_drawer_gamepad_swap_btn = Button.new()
-	_drawer_gamepad_swap_btn.text = "手柄确认键: A 确认 (美式)"
+	_drawer_gamepad_swap_btn.text = "手柄确认键(试验性): A 确认"
 	_drawer_gamepad_swap_btn.add_theme_font_override("font", UiSkin.system_ui_font())
 	_drawer_gamepad_swap_btn.pressed.connect(func() -> void: _emit_drawer_action("gamepad_swap"))
 	col.add_child(_drawer_gamepad_swap_btn)
 
 	_drawer_gamepad_sens_btn = Button.new()
-	_drawer_gamepad_sens_btn.text = "手柄光标速度: 1.0x"
+	_drawer_gamepad_sens_btn.text = "手柄光标速度(试验性): 1.0x"
 	_drawer_gamepad_sens_btn.add_theme_font_override("font", UiSkin.system_ui_font())
 	_drawer_gamepad_sens_btn.pressed.connect(func() -> void: _emit_drawer_action("gamepad_cursor_sens"))
 	col.add_child(_drawer_gamepad_sens_btn)
@@ -2025,6 +2047,8 @@ func update_drawer_state(in_title: bool, can_quick: bool, perf_label: String, sc
 		_drawer_auto_read_btn.text = "自动播放: %s" % ("开" if auto_read_enabled else "关")
 	if _drawer_auto_speed_btn != null:
 		_drawer_auto_speed_btn.text = "自动速度: %s" % auto_speed_label
+	if _drawer_hide_ui_btn != null:
+		_drawer_hide_ui_btn.disabled = in_title
 	if _drawer_quicksave_btn != null:
 		_drawer_quicksave_btn.disabled = in_title or not can_quick
 	if _drawer_quickload_btn != null:
@@ -2036,9 +2060,9 @@ func update_drawer_state(in_title: bool, can_quick: bool, perf_label: String, sc
 	if _drawer_scale_btn != null:
 		_drawer_scale_btn.text = "缩放模式: %s" % scale_label
 	if _drawer_gamepad_swap_btn != null:
-		_drawer_gamepad_swap_btn.text = "手柄确认键: %s" % ("B 确认 (日系)" if gamepad_swap else "A 确认 (美式)")
+		_drawer_gamepad_swap_btn.text = "手柄确认键(试验性): %s" % ("B 确认 (日系)" if gamepad_swap else "A 确认 (美式)")
 	if _drawer_gamepad_sens_btn != null:
-		_drawer_gamepad_sens_btn.text = "手柄光标速度: %s" % gamepad_sens_label
+		_drawer_gamepad_sens_btn.text = "手柄光标速度(试验性): %s" % gamepad_sens_label
 	_layout_drawer()
 
 
@@ -2048,7 +2072,9 @@ func _build_auto_badge() -> void:
 	_auto_badge_root = PanelContainer.new()
 	_auto_badge_root.name = "AutoReadBadge"
 	_auto_badge_root.z_index = 95
-	_auto_badge_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_auto_badge_root.mouse_filter = Control.MOUSE_FILTER_STOP
+	_auto_badge_root.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_auto_badge_root.tooltip_text = "左键/轻点切换自动速度，右键关闭自动播放"
 	_auto_badge_root.visible = false
 	var pill := StyleBoxFlat.new()
 	pill.bg_color = Color(0.08, 0.11, 0.16, 0.78)
@@ -2057,9 +2083,10 @@ func _build_auto_badge() -> void:
 	pill.set_corner_radius_all(11)
 	pill.content_margin_left = 10.0
 	pill.content_margin_right = 10.0
-	pill.content_margin_top = 3.0
-	pill.content_margin_bottom = 3.0
+	pill.content_margin_top = 4.0
+	pill.content_margin_bottom = 4.0
 	_auto_badge_root.add_theme_stylebox_override("panel", pill)
+	_auto_badge_root.gui_input.connect(_on_auto_badge_gui_input)
 	add_child(_auto_badge_root)
 
 	_auto_badge_label = Label.new()
@@ -2071,8 +2098,35 @@ func _build_auto_badge() -> void:
 	_auto_badge_label.add_theme_color_override("font_color", Color(0.84, 0.96, 1.0, 0.96))
 	_auto_badge_label.text = "AUTO"
 	_auto_badge_root.add_child(_auto_badge_label)
-	_auto_badge_root.size = Vector2(88.0, 24.0)
+	_auto_badge_root.custom_minimum_size = Vector2(92.0, 28.0)
+	_auto_badge_root.size = Vector2(92.0, 28.0)
 	_layout_hud_overlays()
+
+
+func _on_auto_badge_gui_input(event: InputEvent) -> void:
+	if not auto_read_badge_visible() or is_modal_open() or _cg_ui_hidden:
+		return
+	if event is InputEventMouseButton:
+		var mb := event as InputEventMouseButton
+		if mb.device == InputEvent.DEVICE_ID_EMULATION or not mb.pressed:
+			return
+		if mb.button_index == MOUSE_BUTTON_LEFT:
+			auto_badge_speed_requested.emit()
+			if is_inside_tree() and get_viewport() != null:
+				get_viewport().set_input_as_handled()
+		elif mb.button_index == MOUSE_BUTTON_RIGHT:
+			auto_badge_disable_requested.emit()
+			if is_inside_tree() and get_viewport() != null:
+				get_viewport().set_input_as_handled()
+
+
+func auto_read_badge_rect() -> Rect2:
+	if _auto_badge_root == null or not _auto_badge_root.visible or _cg_ui_hidden:
+		return Rect2()
+	var sz := _auto_badge_root.size
+	if sz.x <= 0.0 or sz.y <= 0.0:
+		sz = _auto_badge_root.custom_minimum_size
+	return Rect2(_auto_badge_root.position, sz)
 
 
 func set_auto_read_badge(active: bool, speed_label: String = "") -> void:
@@ -2144,7 +2198,7 @@ func _is_android_platform() -> bool:
 	return OS.has_feature("android")
 
 
-# Audio Settings Modal (Retail 7-level info + 3-track 0..10 mixer).
+# Audio Settings Modal (Retail 7-level master + 3-track 0..10 mixer).
 
 static func retail_master_step(master_pct: int) -> int:
 	if master_pct <= 1:
@@ -2152,17 +2206,28 @@ static func retail_master_step(master_pct: int) -> int:
 	return clampi(roundi(float(master_pct) / 20.0), 1, 6)
 
 
-static func format_retail_master_label(master_pct: int) -> String:
+static func retail_master_pct_for_step(step: int) -> int:
+	var clamped := clampi(step, 0, 6)
+	if clamped <= 0:
+		return 1
+	return clamped * 20
+
+
+static func format_retail_master_value(master_pct: int) -> String:
 	var step := retail_master_step(master_pct)
 	if step <= 0:
-		return "原版主音量（游戏内 7 级）：0 / 6（静音）"
-	return "原版主音量（游戏内 7 级）：%d / 6（%d%%）" % [step, clampi(master_pct, 0, 120)]
+		return "0 / 6（静音）"
+	return "%d / 6（%d%%）" % [step, clampi(master_pct, 0, 120)]
+
+
+static func format_retail_master_label(master_pct: int) -> String:
+	return "总音量（主音量 0–6 级）：%s" % format_retail_master_value(master_pct)
 
 
 func _build_audio_settings() -> void:
 	if _audio_root != null:
 		return
-	var shell := _create_modal_shell("AudioSettingsModal", 132, 0.72, Vector2(316.0, 196.0), true, [24, 20, 24, 20], 12)
+	var shell := _create_modal_shell("AudioSettingsModal", 132, 0.72, Vector2(332.0, 226.0), true, [24, 18, 24, 18], 12)
 	_audio_root = shell["root"]
 	var col: VBoxContainer = shell["column"]
 	var boxes := _modal_button_boxes()
@@ -2175,6 +2240,16 @@ func _build_audio_settings() -> void:
 	title.add_theme_color_override("font_color", Color(0.96, 0.97, 0.99, 1.0))
 	col.add_child(title)
 
+	var slider_bg := _make_modal_style(Color(0.18, 0.20, 0.26, 1.0), Color(0.38, 0.42, 0.50, 0.9))
+	slider_bg.content_margin_top = 4
+	slider_bg.content_margin_bottom = 4
+	var slider_fill := _make_modal_style(Color(0.42, 0.68, 0.95, 1.0), Color(0.62, 0.82, 1.0, 1.0))
+	slider_fill.content_margin_top = 4
+	slider_fill.content_margin_bottom = 4
+	var master_fill := _make_modal_style(Color(0.86, 0.74, 0.42, 1.0), Color(0.98, 0.88, 0.60, 1.0))
+	master_fill.content_margin_top = 4
+	master_fill.content_margin_bottom = 4
+
 	var master_card := PanelContainer.new()
 	var card_style := _make_modal_style(Color(0.075, 0.082, 0.106, 0.92), Color(0.32, 0.35, 0.42, 0.75))
 	card_style.set_content_margin_all(10)
@@ -2182,7 +2257,7 @@ func _build_audio_settings() -> void:
 	col.add_child(master_card)
 
 	var master_col := VBoxContainer.new()
-	master_col.add_theme_constant_override("separation", 4)
+	master_col.add_theme_constant_override("separation", 6)
 	master_card.add_child(master_col)
 
 	_audio_master_label = Label.new()
@@ -2192,8 +2267,54 @@ func _build_audio_settings() -> void:
 	_audio_master_label.add_theme_color_override("font_color", Color(0.95, 0.92, 0.78, 1.0))
 	master_col.add_child(_audio_master_label)
 
+	var master_row := HBoxContainer.new()
+	master_row.add_theme_constant_override("separation", 8)
+	master_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	master_col.add_child(master_row)
+
+	var master_minus_btn := Button.new()
+	master_minus_btn.text = "-"
+	_style_modal_button(master_minus_btn, boxes, Vector2(38, 36), 18)
+	master_minus_btn.pressed.connect(func() -> void: adjust_audio_master_step(-1))
+	master_row.add_child(master_minus_btn)
+
+	_audio_master_slider = HSlider.new()
+	_audio_master_slider.min_value = 0.0
+	_audio_master_slider.max_value = 6.0
+	_audio_master_slider.step = 1.0
+	_audio_master_slider.value = float(_audio_master_step)
+	_audio_master_slider.scrollable = true
+	_audio_master_slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_audio_master_slider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_audio_master_slider.custom_minimum_size = Vector2(200, 32)
+	_audio_master_slider.add_theme_stylebox_override("slider", slider_bg)
+	_audio_master_slider.add_theme_stylebox_override("grabber_area", master_fill)
+	_audio_master_slider.add_theme_stylebox_override("grabber_area_highlight", master_fill)
+	_audio_master_slider.value_changed.connect(func(v: float) -> void:
+		if _audio_syncing:
+			return
+		set_audio_master_step(int(round(v)))
+	)
+	master_row.add_child(_audio_master_slider)
+
+	var master_plus_btn := Button.new()
+	master_plus_btn.text = "+"
+	_style_modal_button(master_plus_btn, boxes, Vector2(38, 36), 18)
+	master_plus_btn.pressed.connect(func() -> void: adjust_audio_master_step(1))
+	master_row.add_child(master_plus_btn)
+
+	_audio_master_value_label = Label.new()
+	_audio_master_value_label.text = format_retail_master_value(100)
+	_audio_master_value_label.custom_minimum_size = Vector2(118, 0)
+	_audio_master_value_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	_audio_master_value_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_audio_master_value_label.add_theme_font_override("font", UiSkin.system_ui_bold_font())
+	_audio_master_value_label.add_theme_font_size_override("font_size", 14)
+	_audio_master_value_label.add_theme_color_override("font_color", Color(0.95, 0.92, 0.78, 1.0))
+	master_row.add_child(_audio_master_value_label)
+
 	var master_hint := Label.new()
-	master_hint.text = "以下三轨 0–10（11 级）独立混音在原版主音量基础上叠加生效，重启后保持。"
+	master_hint.text = "总音量同步游戏内 7 级主音量与左上角喇叭方块；下方三轨 0–10 独立混音叠加生效，重启后保持。"
 	master_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	master_hint.add_theme_font_override("font", UiSkin.system_ui_font())
 	master_hint.add_theme_font_size_override("font_size", 12)
@@ -2203,12 +2324,6 @@ func _build_audio_settings() -> void:
 	_audio_sliders.clear()
 	_audio_level_labels.clear()
 	var track_names: Array[String] = ["BGM 背景音乐", "BGS 环境音", "SE  音效"]
-	var slider_bg := _make_modal_style(Color(0.18, 0.20, 0.26, 1.0), Color(0.38, 0.42, 0.50, 0.9))
-	slider_bg.content_margin_top = 4
-	slider_bg.content_margin_bottom = 4
-	var slider_fill := _make_modal_style(Color(0.42, 0.68, 0.95, 1.0), Color(0.62, 0.82, 1.0, 1.0))
-	slider_fill.content_margin_top = 4
-	slider_fill.content_margin_bottom = 4
 
 	for ch in range(3):
 		var captured_ch := ch
@@ -2295,8 +2410,18 @@ func _build_audio_settings() -> void:
 
 func _refresh_audio_settings_ui(retail_master_pct: int = -1) -> void:
 	_audio_syncing = true
-	if retail_master_pct >= 0 and _audio_master_label != null:
-		_audio_master_label.text = format_retail_master_label(retail_master_pct)
+	if retail_master_pct >= 0:
+		_audio_master_step = retail_master_step(retail_master_pct)
+		if _audio_master_label != null:
+			_audio_master_label.text = format_retail_master_label(retail_master_pct)
+		if _audio_master_slider != null:
+			_audio_master_slider.value = float(_audio_master_step)
+		if _audio_master_value_label != null:
+			_audio_master_value_label.text = format_retail_master_value(retail_master_pct)
+			_audio_master_value_label.add_theme_color_override(
+				"font_color",
+				Color(0.62, 0.64, 0.70, 1.0) if _audio_master_step <= 0 else Color(0.95, 0.92, 0.78, 1.0)
+			)
 	for ch in range(3):
 		var lvl := clampi(_audio_levels[ch], 0, 10)
 		if ch < _audio_sliders.size() and _audio_sliders[ch] != null:
@@ -2361,6 +2486,24 @@ func close_audio_settings() -> void:
 	if _audio_root != null:
 		_audio_root.visible = false
 	audio_settings_closed.emit()
+
+
+func set_audio_master_step(step: int) -> void:
+	var clamped := clampi(step, 0, 6)
+	var pct := retail_master_pct_for_step(clamped)
+	if _audio_master_step == clamped and _audio_master_slider != null and int(round(_audio_master_slider.value)) == clamped:
+		return
+	_audio_master_step = clamped
+	_refresh_audio_settings_ui(pct)
+	audio_master_level_changed.emit(clamped)
+
+
+func adjust_audio_master_step(delta: int) -> void:
+	set_audio_master_step(_audio_master_step + delta)
+
+
+func audio_master_step() -> int:
+	return _audio_master_step
 
 
 func set_audio_track_level(channel: int, level: int) -> void:

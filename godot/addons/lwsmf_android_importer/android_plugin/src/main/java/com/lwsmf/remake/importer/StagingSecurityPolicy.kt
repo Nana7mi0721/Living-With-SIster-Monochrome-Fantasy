@@ -19,8 +19,15 @@ internal object StagingSecurityPolicy {
     const val MAX_BATCH_BYTES = 256L * 1024L * 1024L
     const val MAX_ZIP_ENTRIES = 1024
     const val MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES = 256L * 1024L * 1024L
+    const val MAX_MOD_ZIP_BYTES = 512L * 1024L * 1024L
+    const val MAX_MOD_ZIP_ENTRIES = 32768
     const val MIN_FREE_BYTES_UNKNOWN_SIZE = 64L * 1024L * 1024L
     const val MAX_DISPLAY_NAME_UTF8_BYTES = 200
+
+    enum class ImportMode {
+        SAVE,
+        MOD,
+    }
 
     data class StagedFileEntry(
         val stagingPath: String,
@@ -252,8 +259,11 @@ internal object StagingSecurityPolicy {
         return (b2 == 0x03 && b3 == 0x04) || (b2 == 0x05 && b3 == 0x06) || (b2 == 0x07 && b3 == 0x08)
     }
 
-    // Only verified 4-byte ZIP magic unlocks the 256 MiB cap; untrusted MIME/extensions stay capped at 32 MiB.
-    fun maxBytesForHead(head: ByteArray): Long {
+    // Only verified 4-byte ZIP magic unlocks the 256 MiB (save) or 512 MiB (mod) cap.
+    fun maxBytesForHead(head: ByteArray, mode: ImportMode = ImportMode.SAVE): Long {
+        if (mode == ImportMode.MOD) {
+            return if (isZipMagic(head)) MAX_MOD_ZIP_BYTES else 0L
+        }
         return if (isZipMagic(head)) MAX_SINGLE_ZIP_BYTES else MAX_SINGLE_SAVE_BYTES
     }
 
@@ -376,6 +386,69 @@ internal object StagingSecurityPolicy {
         }
     }
 
+    // Mod ZIPs are mounted read-only on demand without full extraction; fast-check Central Directory metadata only.
+    fun validateModZipArchiveSafety(zipFile: File): String? {
+        if (!zipFile.isFile) {
+            return "zip_file_missing"
+        }
+        val fileLen = zipFile.length()
+        if (fileLen <= 0L) {
+            return "zip_empty_archive"
+        }
+        if (fileLen > MAX_MOD_ZIP_BYTES) {
+            return "zip_size_exceeded"
+        }
+        val head = ByteArray(4)
+        val headRead = try {
+            FileInputStream(zipFile).use { it.read(head) }
+        } catch (_: Exception) {
+            -1
+        }
+        if (headRead < 4 || !isZipMagic(head)) {
+            return "zip_not_zip_magic"
+        }
+
+        val virtualRoot = File(zipFile.parentFile ?: File("."), "__zip_probe__")
+        return try {
+            var cdEntryCount = 0
+            ZipFile(zipFile).use { zf ->
+                val entries = zf.entries()
+                while (entries.hasMoreElements()) {
+                    val cdEntry = entries.nextElement()
+                    cdEntryCount++
+                    if (cdEntryCount > MAX_MOD_ZIP_ENTRIES) {
+                        return "zip_entry_count_exceeded"
+                    }
+                    val cdName = cdEntry.name.orEmpty()
+                    if (!isSafeZipEntryPath(cdName, virtualRoot, cdEntry.isDirectory)) {
+                        return "zip_slip_path"
+                    }
+                }
+            }
+            if (cdEntryCount == 0) {
+                "zip_empty_archive"
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            "zip_invalid_archive"
+        }
+    }
+
+    fun formatStagingErrorReason(code: String, mode: ImportMode = ImportMode.SAVE): String {
+        val maxMiB = if (mode == ImportMode.MOD) MAX_MOD_ZIP_BYTES / (1024L * 1024L) else MAX_SINGLE_ZIP_BYTES / (1024L * 1024L)
+        return when (code) {
+            "zip_not_zip_magic" -> "不是有效的 .zip 压缩包"
+            "zip_slip_path" -> "压缩包包含非法路径"
+            "zip_entry_count_exceeded" -> "压缩包条目数量超过安全上限"
+            "zip_size_exceeded" -> "文件超过 $maxMiB MiB 上限"
+            "zip_empty_archive" -> "压缩包为空"
+            "zip_bomb_uncompressed_limit" -> "压缩包解压体积超过安全上限"
+            "zip_cd_mismatch" -> "压缩包目录头与文件头不一致"
+            else -> "压缩包已损坏或格式无效 ($code)"
+        }
+    }
+
     internal fun isSafeZipEntryPath(rawName: String, virtualRoot: File, isDirectory: Boolean): Boolean {
         if (rawName.isEmpty() || rawName.indexOf('\u0000') >= 0) {
             return false
@@ -398,14 +471,22 @@ internal object StagingSecurityPolicy {
         return isWithinDirectory(probe, virtualRoot)
     }
 
-    fun hasEnoughDiskSpace(availableBytes: Long, declaredSizeBytes: Long): Boolean {
+    fun hasEnoughDiskSpace(
+        availableBytes: Long,
+        declaredSizeBytes: Long,
+        mode: ImportMode = ImportMode.SAVE,
+    ): Boolean {
         if (availableBytes < 0L) {
             return false
         }
         if (declaredSizeBytes <= 0L) {
             return availableBytes >= MIN_FREE_BYTES_UNKNOWN_SIZE
         }
-        val required = (declaredSizeBytes / 2L) * 5L + if (declaredSizeBytes % 2L == 1L) 3L else 0L
+        val required = if (mode == ImportMode.MOD) {
+            declaredSizeBytes + (declaredSizeBytes / 4L) + if (declaredSizeBytes % 4L != 0L) 1L else 0L
+        } else {
+            (declaredSizeBytes / 2L) * 5L + if (declaredSizeBytes % 2L == 1L) 3L else 0L
+        }
         return availableBytes >= required
     }
 

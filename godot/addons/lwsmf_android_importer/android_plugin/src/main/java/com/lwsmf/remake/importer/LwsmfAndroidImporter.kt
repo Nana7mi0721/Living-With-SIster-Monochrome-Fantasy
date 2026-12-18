@@ -119,12 +119,14 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
         private const val PLUGIN_NAME = "LwsmfAndroidImporter"
         private const val REQUEST_CODE_PICK_FILE = 41072
         private const val REQUEST_CODE_EXPORT_SAF = 41073
+        private const val REQUEST_CODE_PICK_MOD = 41074
         private const val ORPHAN_MAX_AGE_HOURS = 24
         private const val SAVE_EXPORTS_DIR_NAME = "save_exports"
         private const val SAVE_EXPORTS_MAX_AGE_MS = 3600L * 1000L
         private const val STREAM_BUFFER_SIZE = 64 * 1024
 
         private val IMPORT_BATCH_READY_SIGNAL = SignalInfo("import_batch_ready", String::class.java)
+        private val IMPORT_FAILED_SIGNAL = SignalInfo("import_failed", String::class.java)
         private val SAVE_EXPORTED_SIGNAL = SignalInfo("save_exported", String::class.java)
         private val SAVE_EXPORT_FAILED_SIGNAL = SignalInfo("save_export_failed", String::class.java)
     }
@@ -138,11 +140,13 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
     private val ioExecutorLifecycle = IoExecutorLifecycle()
     private val orphanSweepScheduled = AtomicBoolean(false)
     private val pendingLocalExport = AtomicReference<PendingLocalExport?>(null)
+    private val lastImportError = AtomicReference("")
 
     override fun getPluginName(): String = PLUGIN_NAME
 
     override fun getPluginSignals(): Set<SignalInfo> = setOf(
         IMPORT_BATCH_READY_SIGNAL,
+        IMPORT_FAILED_SIGNAL,
         SAVE_EXPORTED_SIGNAL,
         SAVE_EXPORT_FAILED_SIGNAL,
     )
@@ -179,7 +183,21 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
     fun launch_smart_file_picker(): Boolean {
         val currentActivity = activity
         if (!isActivityUsable(currentActivity)) return false
+        lastImportError.set("")
         return AntiSafImportDispatcher.dispatchSmartPicker(currentActivity!!, REQUEST_CODE_PICK_FILE)
+    }
+
+    @UsedByGodot
+    fun launch_mod_file_picker(): Boolean {
+        val currentActivity = activity
+        if (!isActivityUsable(currentActivity)) return false
+        lastImportError.set("")
+        return AntiSafImportDispatcher.dispatchSmartPicker(currentActivity!!, REQUEST_CODE_PICK_MOD)
+    }
+
+    @UsedByGodot
+    fun get_last_import_error(): String {
+        return AndroidDiagnosticRedactor.redactPaths(lastImportError.get().orEmpty())
     }
 
     @UsedByGodot
@@ -330,17 +348,30 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
     }
 
     override fun onMainActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (requestCode == REQUEST_CODE_PICK_FILE) {
+        if (requestCode == REQUEST_CODE_PICK_FILE || requestCode == REQUEST_CODE_PICK_MOD) {
             if (resultCode != Activity.RESULT_OK || data == null) {
                 return
             }
             val ctx = activity?.applicationContext ?: context ?: return
+            val isMod = requestCode == REQUEST_CODE_PICK_MOD
+            val mode = if (isMod) StagingSecurityPolicy.ImportMode.MOD else StagingSecurityPolicy.ImportMode.SAVE
+            val source = if (isMod) "android_mod_picker" else "android_oem_picker"
             submitIoTask {
-                val batch = runCatching {
-                    UriStagingImporter.importFromIntent(ctx, data, "android_oem_picker")
-                }.getOrNull()
-                if (batch != null) {
-                    emitSignal(IMPORT_BATCH_READY_SIGNAL, batch.batchId)
+                val outcome = runCatching {
+                    UriStagingImporter.importFromIntentDetailed(ctx, data, source, mode)
+                }.getOrElse { ex ->
+                    val detail = ex.message?.takeIf { it.isNotBlank() } ?: "unknown"
+                    UriStagingImporter.ImportOutcome(null, "导入文件时发生异常：$detail")
+                }
+                if (outcome.batch != null) {
+                    lastImportError.set("")
+                    emitSignal(IMPORT_BATCH_READY_SIGNAL, outcome.batch.batchId)
+                } else {
+                    val safeErr = AndroidDiagnosticRedactor.redactPaths(
+                        outcome.errorMessage.ifBlank { "所选文件未通过安全校验" },
+                    )
+                    lastImportError.set(safeErr)
+                    emitSignal(IMPORT_FAILED_SIGNAL, safeErr)
                 }
             }
             return

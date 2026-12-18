@@ -811,6 +811,8 @@ public sealed class GameSession
 
     public bool SaveGame() => SaveGameTo(_savePath);
 
+    public bool PersistRetailMasterVolume(int pct) => _saveStore.PersistRetailMasterVolume(pct, Frames);
+
     public string SlotSavePath(int slot) => _saveStore.SlotSavePath(slot);
 
     public bool SlotExists(int slot) => _saveStore.SlotExists(slot);

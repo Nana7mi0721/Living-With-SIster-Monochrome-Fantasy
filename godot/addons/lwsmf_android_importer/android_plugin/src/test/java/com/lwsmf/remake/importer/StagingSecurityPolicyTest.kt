@@ -471,4 +471,46 @@ class StagingSecurityPolicyTest {
         assertTrue(freshBatchDir.isDirectory)
         assertTrue(freshNestedFile.isFile)
     }
+
+    @Test
+    fun modModeAllowsManyEntryZipWhileSaveModeRejectsOver1024AndModStillRejectsZipSlipAndNonZip() {
+        // 1. A 2500-entry valid asset Mod ZIP must be rejected by save mode (>1024) but accepted by mod mode.
+        val largeModZip = tempFolder.newFile("color_mod_2500.zip")
+        ZipOutputStream(FileOutputStream(largeModZip)).use { zos ->
+            val payload = byteArrayOf(1, 2, 3, 4)
+            for (i in 0 until 2500) {
+                zos.putNextEntry(ZipEntry("Data/Picture/cg/frame_%04d.png".format(i)))
+                zos.write(payload)
+                zos.closeEntry()
+            }
+        }
+        assertEquals("zip_entry_count_exceeded", StagingSecurityPolicy.validateZipArchiveSafety(largeModZip))
+        assertNull(StagingSecurityPolicy.validateModZipArchiveSafety(largeModZip))
+
+        // 2. Mod mode must still strictly reject ZipSlip traversal paths.
+        val slipZip = tempFolder.newFile("mod_zipslip.zip")
+        ZipOutputStream(FileOutputStream(slipZip)).use { zos ->
+            zos.putNextEntry(ZipEntry("../evil.txt"))
+            zos.write("nope".toByteArray())
+            zos.closeEntry()
+        }
+        assertEquals("zip_slip_path", StagingSecurityPolicy.validateModZipArchiveSafety(slipZip))
+
+        // 3. Mod mode must strictly reject non-ZIP magic bytes and report 0 byte cap for non-ZIP headers.
+        val fakeZip = tempFolder.newFile("fake_mod.zip")
+        fakeZip.writeText("NOT_A_ZIP_ARCHIVE_HEADER")
+        assertEquals("zip_not_zip_magic", StagingSecurityPolicy.validateModZipArchiveSafety(fakeZip))
+        assertEquals(0L, StagingSecurityPolicy.maxBytesForHead("TEXT".toByteArray(), StagingSecurityPolicy.ImportMode.MOD))
+        assertEquals(
+            StagingSecurityPolicy.MAX_MOD_ZIP_BYTES,
+            StagingSecurityPolicy.maxBytesForHead(byteArrayOf(0x50, 0x4B, 0x03, 0x04), StagingSecurityPolicy.ImportMode.MOD),
+        )
+
+        // 4. Disk space multiplier: save mode requires 2.5x while mod mode requires 1.25x.
+        val hundredMiB = 100L * 1024L * 1024L
+        val oneFiftyMiB = 150L * 1024L * 1024L
+        assertFalse(StagingSecurityPolicy.hasEnoughDiskSpace(oneFiftyMiB, hundredMiB, StagingSecurityPolicy.ImportMode.SAVE))
+        assertTrue(StagingSecurityPolicy.hasEnoughDiskSpace(oneFiftyMiB, hundredMiB, StagingSecurityPolicy.ImportMode.MOD))
+        assertFalse(StagingSecurityPolicy.hasEnoughDiskSpace(hundredMiB, hundredMiB, StagingSecurityPolicy.ImportMode.MOD))
+    }
 }

@@ -25,9 +25,36 @@ static func _display_safe_path(path: String) -> String:
 	return _CrashFlightRecorder.redact_text(clean)
 
 func _input(event: InputEvent) -> void:
+	if not is_modal_open() and not _cg_ui_hidden and auto_read_badge_visible():
+		var badge_rect := auto_read_badge_rect()
+		if event is InputEventScreenTouch:
+			var st := event as InputEventScreenTouch
+			if badge_rect.has_point(st.position):
+				if st.pressed:
+					auto_badge_speed_requested.emit()
+				if is_inside_tree() and get_viewport() != null:
+					get_viewport().set_input_as_handled()
+				return
+		elif event is InputEventMouseButton:
+			var badge_mb := event as InputEventMouseButton
+			if badge_mb.device != InputEvent.DEVICE_ID_EMULATION and badge_rect.has_point(badge_mb.position):
+				if badge_mb.pressed:
+					if badge_mb.button_index == MOUSE_BUTTON_LEFT:
+						auto_badge_speed_requested.emit()
+						if is_inside_tree() and get_viewport() != null:
+							get_viewport().set_input_as_handled()
+						return
+					elif badge_mb.button_index == MOUSE_BUTTON_RIGHT:
+						auto_badge_disable_requested.emit()
+						if is_inside_tree() and get_viewport() != null:
+							get_viewport().set_input_as_handled()
+						return
 	if is_modal_open():
 		if _handle_modal_touch_scroll(event):
 			return
+		if event is InputEventScreenTouch and not _touch_scroll_dragging:
+			if _handle_modal_line_edit_touch(event as InputEventScreenTouch):
+				return
 		if event is InputEventMouseButton:
 			var mb := event as InputEventMouseButton
 			if mb.button_index == MOUSE_BUTTON_RIGHT and mb.pressed:
@@ -76,8 +103,53 @@ func _input(event: InputEvent) -> void:
 			if is_inside_tree() and get_viewport() != null:
 				get_viewport().set_input_as_handled()
 
+func _hide_virtual_keyboard() -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	if _is_android_platform() or _is_ios_platform() or DisplayServer.has_feature(DisplayServer.FEATURE_VIRTUAL_KEYBOARD):
+		DisplayServer.virtual_keyboard_hide()
+
+
+func _show_virtual_keyboard_for_line_edit(le: LineEdit) -> void:
+	if le == null or not is_instance_valid(le) or DisplayServer.get_name() == "headless":
+		return
+	if not (_is_android_platform() or _is_ios_platform() or DisplayServer.has_feature(DisplayServer.FEATURE_VIRTUAL_KEYBOARD)):
+		return
+	var kb_type := DisplayServer.KEYBOARD_TYPE_NUMBER \
+		if le.virtual_keyboard_type == LineEdit.KEYBOARD_TYPE_NUMBER \
+		else DisplayServer.KEYBOARD_TYPE_DEFAULT
+	DisplayServer.virtual_keyboard_show(le.text, le.get_screen_rect(), kb_type, le.max_length)
+
+
+func _find_visible_editable_line_edit_at(pos: Vector2) -> LineEdit:
+	if _lan_peer_code_input != null and is_instance_valid(_lan_peer_code_input) \
+			and _lan_peer_code_input.is_visible_in_tree() and _lan_peer_code_input.editable:
+		if _lan_peer_code_input.get_global_rect().has_point(pos):
+			return _lan_peer_code_input
+	return null
+
+
+func _handle_modal_line_edit_touch(st: InputEventScreenTouch) -> bool:
+	var hit_le := _find_visible_editable_line_edit_at(st.position)
+	if hit_le != null:
+		if st.pressed:
+			hit_le.grab_focus()
+			hit_le.caret_column = hit_le.text.length()
+			_show_virtual_keyboard_for_line_edit(hit_le)
+		if is_inside_tree() and get_viewport() != null:
+			get_viewport().set_input_as_handled()
+		return true
+	if st.pressed and is_inside_tree() and get_viewport() != null:
+		var focus_owner := get_viewport().gui_get_focus_owner()
+		if focus_owner is LineEdit:
+			focus_owner.release_focus()
+			_hide_virtual_keyboard()
+	return false
+
+
 func close_non_fault_modals() -> void:
 	_reset_touch_scroll()
+	_hide_virtual_keyboard()
 	var was_transfer_open := _transfer_open
 	_backlog_open = false
 	if _backlog_root != null:
@@ -132,6 +204,7 @@ func close_non_fault_modals() -> void:
 
 
 func close_topmost_modal() -> bool:
+	_hide_virtual_keyboard()
 	if _safe_boot_open:
 		Callable(self, "close_safe_boot_notice").call()
 		return true
@@ -305,7 +378,7 @@ func _build_save_transfer() -> void:
 	lan_row.add_child(qr_frame)
 
 	_lan_qr_texture_rect = TextureRect.new()
-	_lan_qr_texture_rect.custom_minimum_size = Vector2(168, 168)
+	_lan_qr_texture_rect.custom_minimum_size = Vector2(142, 142)
 	_lan_qr_texture_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	_lan_qr_texture_rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 	_lan_qr_texture_rect.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
@@ -390,21 +463,27 @@ func _build_save_transfer() -> void:
 	peers_hdr.add_theme_constant_override("separation", 8)
 	peers_col.add_child(peers_hdr)
 
-	var peers_title := Label.new()
-	peers_title.text = "附近在线设备（免扫码互传）"
-	peers_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	peers_title.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	peers_title.add_theme_font_override("font", UiSkin.system_ui_bold_font())
-	peers_title.add_theme_font_size_override("font_size", 14)
-	peers_title.add_theme_color_override("font_color", Color(0.90, 0.94, 1.0, 1.0))
-	peers_hdr.add_child(peers_title)
+	_lan_peers_title_label = Label.new()
+	_lan_peers_title_label.text = "附近在线设备（免扫码互传）"
+	_lan_peers_title_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_lan_peers_title_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_lan_peers_title_label.add_theme_font_override("font", UiSkin.system_ui_bold_font())
+	_lan_peers_title_label.add_theme_font_size_override("font_size", 14)
+	_lan_peers_title_label.add_theme_color_override("font_color", Color(0.90, 0.94, 1.0, 1.0))
+	peers_hdr.add_child(_lan_peers_title_label)
 
 	_lan_peer_code_input = LineEdit.new()
 	_lan_peer_code_input.placeholder_text = "输入对方 6 位配对码"
 	_lan_peer_code_input.max_length = 6
-	_lan_peer_code_input.custom_minimum_size = Vector2(174, 30)
+	_lan_peer_code_input.virtual_keyboard_enabled = true
+	_lan_peer_code_input.virtual_keyboard_type = LineEdit.KEYBOARD_TYPE_NUMBER
+	_lan_peer_code_input.focus_mode = Control.FOCUS_ALL
+	_lan_peer_code_input.mouse_filter = Control.MOUSE_FILTER_STOP
+	_lan_peer_code_input.custom_minimum_size = Vector2(174, 34)
 	_lan_peer_code_input.add_theme_font_override("font", UiSkin.system_ui_font())
 	_lan_peer_code_input.add_theme_font_size_override("font_size", 13)
+	_lan_peer_code_input.text_changed.connect(_on_lan_peer_code_changed)
+	_lan_peer_code_input.text_submitted.connect(_on_lan_peer_code_submitted)
 	peers_hdr.add_child(_lan_peer_code_input)
 
 	_lan_rescan_btn = Button.new()
@@ -737,7 +816,7 @@ func _set_transfer_view(view_name: String) -> void:
 	if _transfer_title != null:
 		match view_name:
 			"lan_qr":
-				_transfer_title.text = "局域网扫码传档"
+				_transfer_title.text = "局域网导入 Mod" if _lan_mode == "mod" else "局域网扫码传档"
 			"import_batch_confirm":
 				var is_sys := str(_pending_import_info.get("mode", "")) == "system_only"
 				_transfer_title.text = "系统档覆盖确认" if is_sys else "批量覆盖确认"
@@ -796,6 +875,7 @@ func close_save_transfer() -> void:
 	if not _transfer_open:
 		return
 	_transfer_open = false
+	_hide_virtual_keyboard()
 	if _pending_picker_owner == "transfer":
 		_pending_picker_owner = ""
 	_reset_touch_scroll()
@@ -847,13 +927,87 @@ func is_lan_discovery_active() -> bool:
 	return _lan_discovery_active
 
 
-func open_lan_qr_transfer() -> void:
+func _lan_is_mod_mode() -> bool:
+	return _lan_mode == "mod"
+
+
+func lan_transfer_mode() -> String:
+	return _lan_mode
+
+
+func _resolve_lan_mods_dir() -> String:
+	if has_method("_effective_mods_dir"):
+		return str(Callable(self, "_effective_mods_dir").call())
+	return _mods_dir
+
+
+func _on_lan_peer_code_changed(new_text: String) -> void:
+	if _lan_peer_code_input == null:
+		return
+	var filtered := ""
+	for i in range(new_text.length()):
+		var ch := new_text.unicode_at(i)
+		if ch >= 48 and ch <= 57:
+			filtered += char(ch)
+			if filtered.length() >= 6:
+				break
+	if filtered != new_text:
+		var old_caret := _lan_peer_code_input.caret_column
+		_lan_peer_code_input.text = filtered
+		_lan_peer_code_input.caret_column = mini(old_caret, filtered.length())
+
+
+func _on_lan_peer_code_submitted(submitted_text: String) -> void:
+	_hide_virtual_keyboard()
+	var code := submitted_text.strip_edges()
+	if code.length() != 6 or not _SaveTransferArchive._is_ascii_digits(code):
+		if _transfer_status != null:
+			_transfer_status.text = "请输入对方屏幕上显示的 6 位数字配对码。"
+		return
+	if _lan_last_peers.is_empty():
+		if _transfer_status != null:
+			_transfer_status.text = "尚未发现附近在线设备，请确认对方已打开局域网页面或点击「刷新扫描」。"
+		return
+	var target: Dictionary = _lan_last_peers[0] if _lan_last_peers[0] is Dictionary else {}
+	if target.is_empty():
+		return
+	var peer_ip := str(target.get("ip", ""))
+	var peer_port := int(target.get("http_port", 0))
+	var peer_name := str(target.get("device_name", "LWSMF 设备"))
+	if _lan_is_mod_mode():
+		_on_lan_view_peer_mods_pressed(peer_ip, peer_port, peer_name)
+	else:
+		_on_lan_pull_peer_pressed(peer_ip, peer_port, peer_name)
+
+
+func _apply_lan_mode_copy() -> void:
+	var is_mod := _lan_is_mod_mode()
+	if _transfer_title != null and _transfer_view == "lan_qr":
+		_transfer_title.text = "局域网导入 Mod" if is_mod else "局域网扫码传档"
+	if _lan_guide_label != null:
+		_lan_guide_label.text = "扫码上传 Mod 压缩包（.zip，上限 512 MiB），上传后自动安装到 Mod 目录；或在下方直连同局域网设备拉取 Mod" \
+			if is_mod else \
+			"扫码上传（系统相机 / Safari / Chrome）或下方直连同局域网设备；开启代理/VPN 请绕过局域网段"
+	if _lan_peers_title_label != null:
+		_lan_peers_title_label.text = "附近在线设备（免扫码拉取 Mod）" if is_mod else "附近在线设备（免扫码互传）"
+	if _lan_back_btn != null:
+		_lan_back_btn.text = "返回 Mod 管理" if _lan_return_to_mods else "关闭并返回"
+
+
+func open_lan_qr_transfer(mode: String = "save") -> void:
 	_build_save_transfer()
 	if _reject_if_ios_picker_busy():
 		return
 	close_other_modals("transfer")
 	_clear_pending_import()
+	_lan_mode = "mod" if mode.strip_edges().to_lower() == "mod" else "save"
+	_lan_return_to_mods = (_lan_mode == "mod")
+	_lan_selected_peer.clear()
+	_lan_selected_peer_mods.clear()
+	_lan_selected_peer_code = ""
+	_lan_last_peers.clear()
 	_set_transfer_view("lan_qr")
+	_apply_lan_mode_copy()
 	if _transfer_root != null:
 		_transfer_root.visible = true
 	_transfer_open = true
@@ -861,7 +1015,29 @@ func open_lan_qr_transfer() -> void:
 
 
 func close_lan_qr_view() -> void:
+	_hide_virtual_keyboard()
+	var return_to_mods := _lan_return_to_mods
+	_lan_return_to_mods = false
+	_lan_mode = "save"
+	_lan_selected_peer.clear()
+	_lan_selected_peer_mods.clear()
+	_lan_selected_peer_code = ""
 	stop_lan_upload_server()
+	if return_to_mods and has_method("open_mod_manager"):
+		_transfer_open = false
+		_set_transfer_view("main")
+		if _transfer_root != null:
+			_transfer_root.visible = false
+		Callable(self, "open_mod_manager").call(
+			_mods_dir,
+			_mods_bridge,
+			_mods_safe_boot_triggered,
+			_mods_safe_boot_manual,
+			_transfer_save_dir,
+			_transfer_session,
+			_mods_in_gameplay
+		)
+		return
 	_set_transfer_view("main")
 	if _transfer_status != null:
 		_transfer_status.text = "已关闭局域网扫码传档。"
@@ -930,6 +1106,13 @@ func _start_lan_qr_session() -> void:
 		srv.call("SetExternalLanCandidatesJson", "")
 	if srv.has_method("SetSaveDirectory"):
 		srv.call("SetSaveDirectory", _transfer_save_dir)
+	var mods_dir := _resolve_lan_mods_dir()
+	if srv.has_method("SetModsDirectory"):
+		srv.call("SetModsDirectory", mods_dir)
+	if srv.has_method("SetTransferMode"):
+		srv.call("SetTransferMode", _lan_mode)
+	elif srv.has_method("SetAllowLargeModUploads"):
+		srv.call("SetAllowLargeModUploads", _lan_is_mod_mode())
 	var external_ips_json := ""
 	if _is_android_platform():
 		_start_android_lan_monitor()
@@ -1010,7 +1193,9 @@ func _start_lan_qr_session() -> void:
 		_lan_retry_btn.visible = false
 	_apply_selected_lan_url()
 	if _transfer_status != null:
-		_transfer_status.text = "服务已启动：可扫码上传，或在下方选择同局域网在线设备输入配对码一键拉取存档。"
+		_transfer_status.text = "服务已启动：扫码上传 Mod 压缩包（.zip，上限 512 MiB），或在下方输入对方配对码点击「查看对方 Mod」一键拉取。" \
+			if _lan_is_mod_mode() else \
+			"服务已启动：可扫码上传，或在下方选择同局域网在线设备输入配对码一键拉取存档。"
 
 
 func _sync_lan_qr_no_ip(message: String) -> void:
@@ -1021,7 +1206,9 @@ func _sync_lan_qr_no_ip(message: String) -> void:
 	if _lan_token_label != null:
 		_lan_token_label.text = ""
 	if _lan_nic_label != null:
-		_lan_nic_label.text = "支持 .sav / .rpgsave / .json / .zip（单次最多 20 个文件）"
+		_lan_nic_label.text = "支持 Mod 压缩包 .zip（上限 512 MiB，上传后自动安装到 Mod 目录）" \
+			if _lan_is_mod_mode() else \
+			"支持 .sav / .rpgsave / .json / .zip（单次最多 20 个文件）"
 	if _lan_copy_btn != null:
 		_lan_copy_btn.disabled = true
 	if _lan_switch_nic_btn != null:
@@ -1042,6 +1229,9 @@ func _start_lan_discovery(srv: Object, http_port: int, external_ips_json: String
 	var plat := "ios" if _is_ios_platform() else ("android" if _is_android_platform() else OS.get_name().to_lower())
 	var app_ver := str(ProjectSettings.get_setting("application/config/version", "0.1.2"))
 	var save_files := _SaveTransferArchive.save_transfer_files(_transfer_save_dir)
+	var shareable_mods := int(srv.call("GetShareableModCount")) if (srv != null and srv.has_method("GetShareableModCount")) else 0
+	if _lan_peer_discovery.has_method("SetModCount"):
+		_lan_peer_discovery.call("SetModCount", shareable_mods)
 	var started := bool(_lan_peer_discovery.call("Start", http_port, save_files.size(), "", plat, app_ver, external_ips_json, 48721))
 	_lan_discovery_active = started
 	if started and srv != null and srv.has_method("SetDeviceIdentity"):
@@ -1070,17 +1260,118 @@ func _on_lan_rescan_pressed() -> void:
 			_transfer_status.text = "正在重新扫描同局域网在线设备…"
 
 
-func _refresh_lan_peers_ui(peers: Array) -> void:
+static func _format_lan_mod_size(size_bytes: int) -> String:
+	if size_bytes >= 1048576:
+		return "%.2f MiB" % (float(size_bytes) / 1048576.0)
+	if size_bytes >= 1024:
+		return "%.1f KiB" % (float(size_bytes) / 1024.0)
+	return "%d B" % maxi(0, size_bytes)
+
+
+func _clear_selected_peer_mods_view() -> void:
+	_lan_selected_peer.clear()
+	_lan_selected_peer_mods.clear()
+	_lan_selected_peer_code = ""
+	_lan_last_peers_sig = ""
+	_refresh_lan_peers_ui(_lan_last_peers)
+
+
+func _render_selected_peer_mods_ui() -> void:
 	if _lan_peers_box == null:
 		return
-	var sig_parts := PackedStringArray([str(_lan_pull_in_flight)])
+	for child in _lan_peers_box.get_children():
+		child.queue_free()
+
+	var boxes := _modal_button_boxes()
+	var peer_name := str(_lan_selected_peer.get("device_name", "LWSMF 设备"))
+	var peer_ip := str(_lan_selected_peer.get("ip", ""))
+	var peer_port := int(_lan_selected_peer.get("http_port", 0))
+
+	var hdr := HBoxContainer.new()
+	hdr.add_theme_constant_override("separation", 8)
+	_lan_peers_box.add_child(hdr)
+
+	var title_lbl := Label.new()
+	title_lbl.text = "「%s」可拉取的 Mod（%d 个）" % [peer_name, _lan_selected_peer_mods.size()]
+	title_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	title_lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	title_lbl.add_theme_font_override("font", UiSkin.system_ui_bold_font())
+	title_lbl.add_theme_font_size_override("font_size", 13)
+	title_lbl.add_theme_color_override("font_color", Color(0.84, 0.94, 1.0, 1.0))
+	hdr.add_child(title_lbl)
+
+	var back_peers_btn := Button.new()
+	back_peers_btn.text = "返回设备列表"
+	back_peers_btn.disabled = _lan_pull_in_flight
+	_style_modal_button(back_peers_btn, boxes, Vector2(114, 28), 12)
+	back_peers_btn.pressed.connect(_clear_selected_peer_mods_view)
+	hdr.add_child(back_peers_btn)
+
+	if _lan_selected_peer_mods.is_empty():
+		var empty_lbl := Label.new()
+		empty_lbl.text = "对方 Mod 目录内暂无可分享的 .zip Mod 压缩包。"
+		empty_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		empty_lbl.add_theme_font_override("font", UiSkin.system_ui_font())
+		empty_lbl.add_theme_font_size_override("font_size", 13)
+		empty_lbl.add_theme_color_override("font_color", Color(0.72, 0.78, 0.86, 1.0))
+		_lan_peers_box.add_child(empty_lbl)
+		return
+
+	for item in _lan_selected_peer_mods:
+		if not (item is Dictionary):
+			continue
+		var mod_item: Dictionary = item
+		var mod_name := str(mod_item.get("name", ""))
+		var mod_size := int(mod_item.get("size_bytes", 0))
+		var has_scripts := bool(mod_item.get("has_scripts", false))
+		var tag := " [含脚本]" if has_scripts else ""
+
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 8)
+		_lan_peers_box.add_child(row)
+
+		var lbl := Label.new()
+		lbl.text = "%s (%s)%s" % [mod_name, _format_lan_mod_size(mod_size), tag]
+		lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		lbl.add_theme_font_override("font", UiSkin.system_ui_font())
+		lbl.add_theme_font_size_override("font_size", 13)
+		lbl.add_theme_color_override("font_color", Color(0.92, 0.95, 1.0, 1.0))
+		row.add_child(lbl)
+
+		var install_btn := Button.new()
+		install_btn.text = "拉取中…" if _lan_pull_in_flight else "拉取并安装"
+		install_btn.disabled = _lan_pull_in_flight
+		_style_modal_button(install_btn, boxes, Vector2(108, 30), 13)
+		install_btn.pressed.connect(func() -> void: _on_lan_download_peer_mod_pressed(peer_ip, peer_port, peer_name, mod_name))
+		row.add_child(install_btn)
+
+
+func _refresh_lan_peers_ui(peers: Array) -> void:
+	_lan_last_peers = peers.duplicate()
+	if _lan_peers_box == null:
+		return
+	if _lan_is_mod_mode() and not _lan_selected_peer.is_empty():
+		var mod_sig := "mods|%s|%s|%d" % [
+			str(_lan_pull_in_flight),
+			str(_lan_selected_peer.get("ip", "")),
+			_lan_selected_peer_mods.size(),
+		]
+		if mod_sig == _lan_last_peers_sig:
+			return
+		_lan_last_peers_sig = mod_sig
+		_render_selected_peer_mods_ui()
+		return
+	var sig_parts := PackedStringArray([_lan_mode, str(_lan_pull_in_flight)])
 	for p in peers:
 		if p is Dictionary:
-			sig_parts.append("%s|%s|%d|%d" % [
+			sig_parts.append("%s|%s|%d|%d|%d" % [
 				str(p.get("device_id", "")),
 				str(p.get("ip", "")),
 				int(p.get("http_port", 0)),
 				int(p.get("save_count", 0)),
+				int(p.get("mod_count", 0)),
 			])
 	var next_sig := ";".join(sig_parts)
 	if next_sig == _lan_last_peers_sig:
@@ -1101,6 +1392,7 @@ func _refresh_lan_peers_ui(peers: Array) -> void:
 		return
 
 	var boxes := _modal_button_boxes()
+	var is_mod := _lan_is_mod_mode()
 	for item in peers:
 		if not (item is Dictionary):
 			continue
@@ -1109,13 +1401,16 @@ func _refresh_lan_peers_ui(peers: Array) -> void:
 		var peer_ip := str(peer.get("ip", ""))
 		var peer_port := int(peer.get("http_port", 0))
 		var peer_saves := int(peer.get("save_count", 0))
+		var peer_mods := int(peer.get("mod_count", 0))
 
 		var row := HBoxContainer.new()
 		row.add_theme_constant_override("separation", 8)
 		_lan_peers_box.add_child(row)
 
 		var lbl := Label.new()
-		lbl.text = "%s (%s) · %d 个存档文件" % [peer_name, peer_ip, peer_saves]
+		lbl.text = "%s (%s) · %d 个 Mod 包" % [peer_name, peer_ip, peer_mods] \
+			if is_mod else \
+			"%s (%s) · %d 个存档文件" % [peer_name, peer_ip, peer_saves]
 		lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 		lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
@@ -1125,11 +1420,75 @@ func _refresh_lan_peers_ui(peers: Array) -> void:
 		row.add_child(lbl)
 
 		var pull_btn := Button.new()
-		pull_btn.text = "拉取中…" if _lan_pull_in_flight else "拉取对方存档"
-		pull_btn.disabled = _lan_pull_in_flight
-		_style_modal_button(pull_btn, boxes, Vector2(120, 30), 13)
-		pull_btn.pressed.connect(func() -> void: _on_lan_pull_peer_pressed(peer_ip, peer_port, peer_name))
+		if is_mod:
+			pull_btn.text = "查询中…" if _lan_pull_in_flight else "查看对方 Mod"
+			pull_btn.disabled = _lan_pull_in_flight
+			_style_modal_button(pull_btn, boxes, Vector2(124, 30), 13)
+			pull_btn.pressed.connect(func() -> void: _on_lan_view_peer_mods_pressed(peer_ip, peer_port, peer_name))
+		else:
+			pull_btn.text = "拉取中…" if _lan_pull_in_flight else "拉取对方存档"
+			pull_btn.disabled = _lan_pull_in_flight
+			_style_modal_button(pull_btn, boxes, Vector2(120, 30), 13)
+			pull_btn.pressed.connect(func() -> void: _on_lan_pull_peer_pressed(peer_ip, peer_port, peer_name))
 		row.add_child(pull_btn)
+
+
+func _on_lan_view_peer_mods_pressed(peer_ip: String, peer_port: int, peer_name: String) -> void:
+	if _lan_pull_in_flight:
+		return
+	var code := _lan_peer_code_input.text.strip_edges() if _lan_peer_code_input != null else ""
+	if code.length() != 6 or not _SaveTransferArchive._is_ascii_digits(code):
+		if _transfer_status != null:
+			_transfer_status.text = "请先在右侧输入框填入「%s」屏幕上的 6 位数字配对码。" % peer_name
+		return
+	if _lan_peer_client == null and _LanPeerClient != null:
+		_lan_peer_client = _LanPeerClient.new()
+	if _lan_peer_client == null or not _lan_peer_client.has_method("StartFetchPeerModList"):
+		if _transfer_status != null:
+			_transfer_status.text = "无法初始化局域网客户端。"
+		return
+	_lan_selected_peer = {"ip": peer_ip, "http_port": peer_port, "device_name": peer_name}
+	_lan_selected_peer_code = code
+	if bool(_lan_peer_client.call("StartFetchPeerModList", peer_ip, peer_port, code)):
+		_lan_pull_in_flight = true
+		_lan_last_peers_sig = ""
+		if _transfer_status != null:
+			_transfer_status.text = "正在获取「%s」的 Mod 列表…" % peer_name
+		_refresh_lan_peers_ui(_lan_last_peers)
+	else:
+		_lan_selected_peer.clear()
+		var err_res: Variant = _lan_peer_client.call("PollPullResult")
+		if err_res is Dictionary and not str(err_res.get("error", "")).is_empty() and _transfer_status != null:
+			_transfer_status.text = str(err_res.get("error", ""))
+
+
+func _on_lan_download_peer_mod_pressed(peer_ip: String, peer_port: int, peer_name: String, mod_name: String) -> void:
+	if _lan_pull_in_flight:
+		return
+	var code := _lan_selected_peer_code
+	if code.length() != 6:
+		code = _lan_peer_code_input.text.strip_edges() if _lan_peer_code_input != null else ""
+	if code.length() != 6 or not _SaveTransferArchive._is_ascii_digits(code):
+		if _transfer_status != null:
+			_transfer_status.text = "请输入对方屏幕上的 6 位数字配对码。"
+		return
+	if _lan_peer_client == null and _LanPeerClient != null:
+		_lan_peer_client = _LanPeerClient.new()
+	if _lan_peer_client == null or not _lan_peer_client.has_method("StartDownloadPeerMod"):
+		if _transfer_status != null:
+			_transfer_status.text = "无法初始化局域网客户端。"
+		return
+	var dest_dir := _lan_staging_root_override.path_join("mod_pull") if not _lan_staging_root_override.is_empty() else ""
+	if bool(_lan_peer_client.call("StartDownloadPeerMod", peer_ip, peer_port, code, mod_name, dest_dir)):
+		_lan_pull_in_flight = true
+		_lan_last_peers_sig = ""
+		if _transfer_status != null:
+			_transfer_status.text = "正在从「%s」拉取 Mod「%s」…" % [peer_name, mod_name]
+		_render_selected_peer_mods_ui()
+	else:
+		var err_res: Variant = _lan_peer_client.call("PollPullResult")
+		if err_res is Dictionary and not str(err_res.get("error", "")).is_empty() and _transfer_status != null:
+			_transfer_status.text = str(err_res.get("error", ""))
 
 
 func _on_lan_pull_peer_pressed(peer_ip: String, peer_port: int, peer_name: String) -> void:
@@ -1174,12 +1533,15 @@ func _apply_selected_lan_url() -> void:
 	if _lan_url_label != null:
 		_lan_url_label.text = cur_url + (("  " + source_tag) if not source_tag.is_empty() else "")
 	if _lan_nic_label != null:
+		var fmt_hint := "支持 Mod 压缩包 .zip（上限 512 MiB，5 分钟无操作自动关闭）" \
+			if _lan_is_mod_mode() else \
+			"支持 .sav / .rpgsave / .json / .zip（5 分钟无操作自动关闭）"
 		if _lan_urls.size() > 1:
 			_lan_nic_label.text = "检测到 %d 个局域网地址（当前 %d/%d%s），若扫码无法访问请点击「切换网卡」" % [_lan_urls.size(), _lan_url_index + 1, _lan_urls.size(), source_tag]
 		elif not source_tag.is_empty():
-			_lan_nic_label.text = "当前通道：%s · 支持 .sav / .rpgsave / .json / .zip（5 分钟无操作自动关闭）" % source_tag.trim_prefix("（").trim_suffix("）")
+			_lan_nic_label.text = "当前通道：%s · %s" % [source_tag.trim_prefix("（").trim_suffix("）"), fmt_hint]
 		else:
-			_lan_nic_label.text = "支持 .sav / .rpgsave / .json / .zip（5 分钟无操作自动关闭）"
+			_lan_nic_label.text = fmt_hint
 	if _lan_copy_btn != null:
 		_lan_copy_btn.disabled = false
 	if _lan_switch_nic_btn != null:
@@ -1240,6 +1602,61 @@ func poll_lan_upload_server() -> void:
 		if pull_var is Dictionary and not (pull_var as Dictionary).is_empty():
 			var pull_res: Dictionary = pull_var
 			_lan_pull_in_flight = false
+			var pull_kind := str(pull_res.get("kind", "save"))
+			if pull_kind == "mod_list":
+				if bool(pull_res.get("ok", false)):
+					var parsed_mods: Variant = JSON.parse_string(str(pull_res.get("mods_json", "")))
+					if parsed_mods is Dictionary:
+						var mods_arr: Variant = (parsed_mods as Dictionary).get("mods", [])
+						_lan_selected_peer_mods = (mods_arr as Array).duplicate() if mods_arr is Array else []
+						var resolved_name := str((parsed_mods as Dictionary).get("device_name", "")).strip_edges()
+						if not resolved_name.is_empty():
+							_lan_selected_peer["device_name"] = resolved_name
+						_lan_last_peers_sig = ""
+						_render_selected_peer_mods_ui()
+						if _transfer_status != null:
+							_transfer_status.text = "已获取对方 Mod 列表（%d 个），点击「拉取并安装」即可导入。" % _lan_selected_peer_mods.size()
+					else:
+						_lan_selected_peer.clear()
+						_lan_last_peers_sig = ""
+						if _transfer_status != null:
+							_transfer_status.text = "对方返回的 Mod 列表解析失败。"
+						_refresh_lan_peers_ui(_lan_last_peers)
+				else:
+					_lan_selected_peer.clear()
+					_lan_last_peers_sig = ""
+					if _transfer_status != null:
+						_transfer_status.text = str(pull_res.get("error", "获取对方 Mod 列表失败"))
+					_refresh_lan_peers_ui(_lan_last_peers)
+				return
+			elif pull_kind == "mod_download":
+				if bool(pull_res.get("ok", false)):
+					var dl_path := str(pull_res.get("downloaded_path", ""))
+					var dl_name := str(pull_res.get("mod_name", ""))
+					stop_lan_upload_server()
+					_lan_return_to_mods = false
+					_lan_mode = "save"
+					_lan_selected_peer.clear()
+					_lan_selected_peer_mods.clear()
+					_transfer_open = false
+					_set_transfer_view("main")
+					if _transfer_root != null:
+						_transfer_root.visible = false
+					if has_method("open_mod_manager"):
+						Callable(self, "open_mod_manager").call(
+							_mods_dir, _mods_bridge, _mods_safe_boot_triggered, _mods_safe_boot_manual,
+							_transfer_save_dir, _transfer_session, _mods_in_gameplay
+						)
+					if has_method("_import_downloaded_mod_zip"):
+						Callable(self, "_import_downloaded_mod_zip").call(dl_path, dl_name)
+					elif FileAccess.file_exists(dl_path):
+						DirAccess.remove_absolute(dl_path)
+				else:
+					if _transfer_status != null:
+						_transfer_status.text = str(pull_res.get("error", "拉取对方 Mod 失败"))
+					_lan_last_peers_sig = ""
+					_render_selected_peer_mods_ui()
+				return
 			if bool(pull_res.get("ok", false)):
 				var pull_batch_json := str(pull_res.get("batch_json", ""))
 				stop_lan_upload_server()
@@ -1270,10 +1687,25 @@ func poll_lan_upload_server() -> void:
 		return
 	var batch_json := str(_lan_server.call("PollLatestBatchJson")) if _lan_server.has_method("PollLatestBatchJson") else ""
 	if not batch_json.is_empty():
+		var was_mod_mode := _lan_is_mod_mode()
 		stop_lan_upload_server()
 		var parsed: Variant = JSON.parse_string(batch_json)
 		if parsed is Dictionary:
-			Callable(self, "present_import_batch").call(parsed)
+			if was_mod_mode and has_method("present_mod_import_batch"):
+				_lan_return_to_mods = false
+				_lan_mode = "save"
+				_transfer_open = false
+				_set_transfer_view("main")
+				if _transfer_root != null:
+					_transfer_root.visible = false
+				if has_method("open_mod_manager"):
+					Callable(self, "open_mod_manager").call(
+						_mods_dir, _mods_bridge, _mods_safe_boot_triggered, _mods_safe_boot_manual,
+						_transfer_save_dir, _transfer_session, _mods_in_gameplay
+					)
+				Callable(self, "present_mod_import_batch").call(parsed)
+			else:
+				Callable(self, "present_import_batch").call(parsed)
 		else:
 			_set_transfer_view("main")
 			if _transfer_status != null:
@@ -1446,6 +1878,12 @@ func poll_ios_file_picker() -> void:
 	_ios_picker_mode = ""
 	var status := int(res.get("status", 2))
 	var path := str(res.get("path", ""))
+	var raw_err := str(res.get("error", "")).strip_edges()
+	if raw_err.is_empty() and status != 0 and status != 1:
+		raw_err = _read_ios_picker_error(_ios_picker, "")
+		if raw_err == "原生桥接不可用":
+			raw_err = ""
+	var safe_err := _CrashFlightRecorder.redact_text(raw_err) if not raw_err.is_empty() else ""
 	if mode == "import":
 		if status == 0 and not path.is_empty():
 			if _transfer_open:
@@ -1457,7 +1895,8 @@ func poll_ios_file_picker() -> void:
 				_transfer_status.text = "已取消选择导入文件。"
 		else:
 			if _transfer_status != null:
-				_transfer_status.text = "无法从“文件”应用读取所选存档。"
+				_transfer_status.text = ("无法从“文件”应用读取所选存档（%s）。" % safe_err) \
+					if not safe_err.is_empty() else "无法从“文件”应用读取所选存档。"
 	elif mode == "import_mod":
 		if status == 0 and not path.is_empty():
 			if _mods_open:
@@ -1469,7 +1908,8 @@ func poll_ios_file_picker() -> void:
 				_mods_status_label.text = "已取消选择 Mod 文件。"
 		else:
 			if _mods_status_label != null:
-				_mods_status_label.text = "无法从“文件”应用读取所选 Mod。"
+				_mods_status_label.text = ("无法从“文件”应用读取所选 Mod（%s）。" % safe_err) \
+					if not safe_err.is_empty() else "无法从“文件”应用读取所选 Mod。"
 	elif mode == "export":
 		_cleanup_ios_export_temp()
 		_set_transfer_view("main")
@@ -1660,6 +2100,26 @@ func _connect_android_export_signals(importer: Object) -> void:
 		var cb_fail := Callable(self, "_on_android_save_export_failed")
 		if not importer.is_connected("save_export_failed", cb_fail):
 			importer.connect("save_export_failed", cb_fail)
+	if _android_plugin_can_connect(importer, "import_failed"):
+		var cb_imp_fail := Callable(self, "_on_android_import_failed")
+		if not importer.is_connected("import_failed", cb_imp_fail):
+			importer.connect("import_failed", cb_imp_fail)
+
+
+func _on_android_import_failed(reason: String) -> void:
+	var safe_reason := _CrashFlightRecorder.redact_text(reason.strip_edges())
+	if safe_reason.is_empty():
+		safe_reason = "所选文件未通过安全校验"
+	var owner := _pending_picker_owner
+	_pending_picker_owner = ""
+	if owner == "mods" or _mods_open:
+		_mods_picker_active = false
+		if _mods_status_label != null:
+			_mods_status_label.text = "导入 Mod 失败：%s" % safe_reason
+		show_toast("导入 Mod 失败")
+	elif _transfer_status != null:
+		_transfer_status.text = "导入文件失败：%s" % safe_reason
+		show_toast("导入失败")
 
 
 func _disconnect_android_export_signals() -> void:
@@ -1679,6 +2139,10 @@ func _disconnect_android_export_signals() -> void:
 			var cb_fail := Callable(self, "_on_android_save_export_failed")
 			if importer.is_connected("save_export_failed", cb_fail):
 				importer.disconnect("save_export_failed", cb_fail)
+		if _android_plugin_can_connect(importer, "import_failed"):
+			var cb_imp_fail := Callable(self, "_on_android_import_failed")
+			if importer.is_connected("import_failed", cb_imp_fail):
+				importer.disconnect("import_failed", cb_imp_fail)
 
 
 func _set_android_export_state(in_flight: bool, kind: String = "") -> void:

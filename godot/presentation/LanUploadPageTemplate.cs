@@ -4,15 +4,23 @@ namespace Lwsmf.Presentation;
 
 public partial class LanSaveUploadServer : RefCounted
 {
-    internal static string BuildUploadPageHtml(string token, long maxZipMiB = 128)
+    internal static string BuildUploadPageHtml(string token, long maxZipMiB = 128, bool modMode = false)
     {
+        string pageTitle = modMode ? "妹相随 ～黑白世界的缤纷冒险～ 局域网导入 Mod" : "妹相随 ～黑白世界的缤纷冒险～ 局域网传档";
+        string heading = modMode ? "局域网导入 Mod" : "局域网存档上传";
+        string hintText = modMode
+            ? $"支持拖拽或选择 Mod 压缩包（.zip，上限 {maxZipMiB} MiB），上传后自动安装到 Mod 目录。请保持游戏停留在扫码页面。"
+            : $"支持拖拽或选择 .sav / .rpgsave / .json / .zip 存档或 Mod 压缩包（单档上限 32 MiB，ZIP 上限 {maxZipMiB} MiB，最多 20 个文件）。请保持游戏停留在扫码页面。";
+        string dropText = modMode ? "点击选择 Mod 压缩包（.zip），或拖拽文件到此区域" : "点击选择存档文件，或拖拽文件到此区域";
+        string acceptAttr = modMode ? ".zip" : ".sav,.rpgsave,.json,.zip";
+        string uploadBtnText = modMode ? "开始上传 Mod 到游戏" : "开始上传到游戏";
         return $$"""
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>妹相随 ～黑白世界的缤纷冒险～ 局域网传档</title>
+<title>{{pageTitle}}</title>
 <style>
   * { box-sizing: border-box; }
   body {
@@ -72,15 +80,15 @@ public partial class LanSaveUploadServer : RefCounted
   </div>
 </div>
 <div class="card">
-  <h1>局域网存档上传</h1>
-  <p class="hint">支持拖拽或选择 .sav / .rpgsave / .json / .zip 存档或 Mod 压缩包（单档上限 32 MiB，ZIP 上限 {{maxZipMiB}} MiB，最多 20 个文件）。请保持游戏停留在扫码页面。</p>
+  <h1>{{heading}}</h1>
+  <p class="hint">{{hintText}}</p>
   <div id="dropzone" class="dropzone">
-    <p>点击选择存档文件，或拖拽文件到此区域</p>
+    <p>{{dropText}}</p>
     <div class="sub">Token 已绑定 · 上传过程仅在本地局域网传输</div>
-    <input id="fileInput" type="file" multiple accept=".sav,.rpgsave,.json,.zip" style="display:none">
+    <input id="fileInput" type="file" multiple accept="{{acceptAttr}}" style="display:none">
   </div>
   <div id="fileList" class="file-list"></div>
-  <button id="uploadBtn" type="button" disabled>开始上传到游戏</button>
+  <button id="uploadBtn" type="button" disabled>{{uploadBtnText}}</button>
   <div id="progressWrap" class="progress-wrap"><div id="progressBar" class="progress-bar"></div></div>
   <div id="status" class="status">尚未选择文件</div>
 </div>

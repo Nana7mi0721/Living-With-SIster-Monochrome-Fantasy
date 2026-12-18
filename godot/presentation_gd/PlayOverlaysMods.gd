@@ -651,16 +651,36 @@ func _on_mod_lan_import_pressed() -> void:
 	if _reject_if_ios_picker_busy():
 		return
 	close_mod_manager()
-	open_save_transfer(_transfer_save_dir, _transfer_session)
-	if _lan_server == null and _LanSaveUploadServer != null:
-		_lan_server = _LanSaveUploadServer.new()
-	if _lan_server != null and _lan_server.has_method("SetAllowLargeModUploads"):
-		_lan_server.call("SetAllowLargeModUploads", true)
-	open_lan_qr_transfer()
-	if not _lan_server_active and _lan_server != null and _lan_server.has_method("SetAllowLargeModUploads"):
-		_lan_server.call("SetAllowLargeModUploads", false)
-	if _transfer_status != null:
-		_transfer_status.text = "扫码上传 Mod 压缩包（.zip，上限 512 MiB）将自动识别并安装到 Mod 目录（不解压）。"
+	open_lan_qr_transfer("mod")
+
+
+func _import_downloaded_mod_zip(zip_path: String, display_name: String) -> void:
+	var bridge := _ensure_mods_bridge()
+	if bridge == null or not bridge.has_method("ImportModZip"):
+		if FileAccess.file_exists(zip_path):
+			DirAccess.remove_absolute(zip_path)
+		if _mods_status_label != null:
+			_mods_status_label.text = "Mod 管理器不可用，无法安装拉取的 Mod。"
+		return
+	var res_var: Variant = bridge.call("ImportModZip", _effective_mods_dir(), zip_path, display_name)
+	if FileAccess.file_exists(zip_path):
+		DirAccess.remove_absolute(zip_path)
+	var res: Dictionary = res_var if res_var is Dictionary else {}
+	if not bool(res.get("ok", false)):
+		if _mods_status_label != null:
+			_mods_status_label.text = "安装 Mod 失败：%s" % str(res.get("error", "未知错误"))
+		return
+	var mod_name := str(res.get("name", display_name))
+	var has_scripts := bool(res.get("has_scripts", false))
+	var ignore_scripts := bool(res.get("ignore_scripts", false))
+	_mods_dirty = true
+	_refresh_mod_list()
+	if _mods_status_label != null:
+		_mods_status_label.text = _format_mod_import_status(
+			mod_name, has_scripts, ignore_scripts, res.get("nested_patch_dirs", []), false
+		)
+	show_toast("已导入 Mod：%s" % mod_name)
+	mod_imported.emit(mod_name, has_scripts)
 
 
 func _on_mod_import_pressed() -> void:
@@ -669,21 +689,33 @@ func _on_mod_import_pressed() -> void:
 		if _reject_if_ios_picker_busy():
 			return
 		var ios_picker := _ensure_ios_picker()
-		if ios_picker != null and bool(ios_picker.call("PickImportFile")):
+		var ios_launched := false
+		if ios_picker != null:
+			if ios_picker.has_method("PickModImportFile"):
+				ios_launched = bool(ios_picker.call("PickModImportFile"))
+			elif ios_picker.has_method("PickImportFile"):
+				ios_launched = bool(ios_picker.call("PickImportFile"))
+		if ios_launched:
 			_ios_picker_mode = "import_mod"
 			if _mods_status_label != null:
-				_mods_status_label.text = "请在“文件”应用中选择要导入的 Mod (.zip)..."
+				_mods_status_label.text = "请在“文件”应用中选择要导入的 Mod (.zip，上限 512 MiB)..."
 			return
 		if _mods_status_label != null:
 			_mods_status_label.text = "无法打开系统“文件”应用（%s），请尝试「局域网扫码导入」。" % _read_ios_picker_error(ios_picker, _ios_picker_last_error)
 		return
 	if _is_android_platform():
 		var android_importer := _get_android_importer()
-		if android_importer != null and _android_plugin_can_call(android_importer, "launch_smart_file_picker"):
-			if bool(android_importer.call("launch_smart_file_picker")):
+		if android_importer != null:
+			_connect_android_export_signals(android_importer)
+			var android_launched := false
+			if _android_plugin_can_call(android_importer, "launch_mod_file_picker"):
+				android_launched = bool(android_importer.call("launch_mod_file_picker"))
+			if not android_launched and _android_plugin_can_call(android_importer, "launch_smart_file_picker"):
+				android_launched = bool(android_importer.call("launch_smart_file_picker"))
+			if android_launched:
 				_pending_picker_owner = "mods"
 				if _mods_status_label != null:
-					_mods_status_label.text = "请在文件管理器中选择 Mod (.zip) 文件..."
+					_mods_status_label.text = "请在文件管理器中选择 Mod (.zip，上限 512 MiB) 文件..."
 				return
 		if _mods_status_label != null:
 			_mods_status_label.text = "未检测到可用文件选择器，请使用「局域网扫码导入」。"
@@ -699,8 +731,12 @@ func present_mod_import_batch(batch: Dictionary) -> void:
 	var files_var: Variant = batch.get("files", [])
 	var files: Array = files_var if files_var is Array else []
 	if files.is_empty():
+		var warn_text := ""
+		var warnings_var: Variant = batch.get("warnings", [])
+		if warnings_var is Array and not (warnings_var as Array).is_empty():
+			warn_text = _CrashFlightRecorder.redact_text(str((warnings_var as Array)[0]).strip_edges())
 		if _mods_status_label != null:
-			_mods_status_label.text = "未选取任何可导入的 Mod 文件。"
+			_mods_status_label.text = ("导入 Mod 失败：%s" % warn_text) if not warn_text.is_empty() else "未选取任何可导入的 Mod 文件。"
 		if not batch_id.is_empty():
 			import_batch_acknowledged.emit(batch_id)
 		return

@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using Godot;
+using Lwsmf.Core;
 
 namespace Lwsmf.Presentation;
 
@@ -23,6 +24,8 @@ public partial class IosFilePickerBridge : RefCounted
     private static readonly string StaticInitError = "";
     private static readonly bool PickerExportsAvailable;
     private static readonly string PickerProbeError = "";
+    private static readonly bool ModPickerExportAvailable;
+    private static readonly bool LastErrorExportAvailable;
     private static readonly bool PendingBatchExportsAvailable;
     private static readonly string PendingBatchProbeError = "";
     private static readonly bool LocalNetworkTriggerExportAvailable;
@@ -32,6 +35,7 @@ public partial class IosFilePickerBridge : RefCounted
 
     private readonly object _syncLock = new();
     private readonly byte[] _pollBuf = new byte[PathBufferBytes];
+    private readonly byte[] _errBuf = new byte[1024];
     private readonly byte[] _batchBuf = new byte[PendingBatchBufferBytes];
     private readonly byte[] _lanIpBuf = new byte[LanIpBufferBytes];
     private string _lastError = "";
@@ -109,6 +113,16 @@ public partial class IosFilePickerBridge : RefCounted
             "lwsmf_ios_present_export_picker",
             "lwsmf_ios_poll_picker_result");
 
+        ModPickerExportAvailable = TryProbeExports(
+            MainProgramHandle,
+            out _,
+            "lwsmf_ios_present_mod_import_picker");
+
+        LastErrorExportAvailable = TryProbeExports(
+            MainProgramHandle,
+            out _,
+            "lwsmf_ios_get_last_picker_error");
+
         PendingBatchExportsAvailable = TryProbeExports(
             MainProgramHandle,
             out PendingBatchProbeError,
@@ -175,6 +189,14 @@ public partial class IosFilePickerBridge : RefCounted
 
     [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
     private static extern int lwsmf_ios_present_import_picker();
+
+    [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int lwsmf_ios_present_mod_import_picker();
+
+    [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int lwsmf_ios_get_last_picker_error(
+        byte[] outBuf,
+        int bufLen);
 
     [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
     private static extern int lwsmf_ios_present_export_picker(
@@ -260,6 +282,41 @@ public partial class IosFilePickerBridge : RefCounted
         }
     }
 
+    /// <summary>Presents the iOS UIDocumentPickerViewController for importing a Mod .zip (up to 512 MiB).</summary>
+    public bool PickModImportFile()
+    {
+        lock (_syncLock)
+        {
+            if (!IsAvailableLocked())
+            {
+                if (string.IsNullOrEmpty(_lastError))
+                {
+                    _lastError = "iOS native file picker is unavailable on this platform.";
+                }
+                return false;
+            }
+
+            try
+            {
+                int ok = ModPickerExportAvailable
+                    ? lwsmf_ios_present_mod_import_picker()
+                    : lwsmf_ios_present_import_picker();
+                if (ok == 0)
+                {
+                    _lastError = "Native picker is busy or could not be presented.";
+                    return false;
+                }
+                _lastError = "";
+                return true;
+            }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+            {
+                _lastError = ex.Message;
+                return false;
+            }
+        }
+    }
+
     /// <summary>Presents the iOS UIDocumentPickerViewController for exporting a staged save file.</summary>
     public bool ExportFile(string sourcePath, string suggestedName)
     {
@@ -319,11 +376,26 @@ public partial class IosFilePickerBridge : RefCounted
                 int nulIndex = Array.IndexOf(_pollBuf, (byte)0);
                 int byteCount = nulIndex >= 0 ? nulIndex : _pollBuf.Length;
                 string path = byteCount > 0 ? Encoding.UTF8.GetString(_pollBuf, 0, byteCount) : "";
-                _lastError = "";
+                string errText = "";
+                if (status == 2 && LastErrorExportAvailable)
+                {
+                    _errBuf[0] = 0;
+                    if (lwsmf_ios_get_last_picker_error(_errBuf, _errBuf.Length) != 0)
+                    {
+                        int errNul = Array.IndexOf(_errBuf, (byte)0);
+                        int errLen = errNul >= 0 ? errNul : _errBuf.Length;
+                        if (errLen > 0)
+                        {
+                            errText = PathRedactor.Redact(Encoding.UTF8.GetString(_errBuf, 0, errLen));
+                        }
+                    }
+                }
+                _lastError = errText;
                 return new Godot.Collections.Dictionary
                 {
                     ["status"] = status,
                     ["path"] = path,
+                    ["error"] = errText,
                 };
             }
             catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)

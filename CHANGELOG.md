@@ -6,11 +6,19 @@
 
 ## [Unreleased]
 
+### 实机体验修复、三端操作对齐与 Mod 传输/导入升级
+- **音频设置接入 7 级总音量联动**：`AudioSettingsModal` 顶部升级为可交互「总音量（主音量 0–6 级）」滑块与 `-/+` 控件，调节时同步写入原版 `Sys[100..102]` / `Var[357]`、系统档与左上角喇叭方块（slot 119），下方三轨 `0–10` 独立混音仍不改动原版变量。
+- **Auto 模式行为修正与显性调速入口**：手动推进对话不再退出 Auto 模式（仅重置当前句计时），遇选项/弹窗/切后台/隐藏 UI 自动暂停并恢复；右上角 `AUTO` 胶囊角标支持左键/轻点切换流速（慢/中/快）及 PC 右键关闭 Auto，新增 `Shift+S` 全局流速快捷键。
+- **三端快捷键对齐与手柄试验性标注**：PC 新增 `Shift+H` 与鼠标中键纯净隐藏 UI 赏 CG、新增 `Ctrl+M` 一键静音，快捷抽屉补齐「隐藏 UI 赏 CG」入口；各文档与抽屉菜单统一将原生手柄支持标注为「试验性（Experimental）」。
+- **移动端免扫码配对码输入框触控修复**：为 `_lan_peer_code_input` 显式启用数字软键盘与数字输入清洗，并在模态触控层补充 `LineEdit` 聚焦、虚拟键盘拉起/收起与回车提交。
+- **Mod 专属局域网传输与免扫码直连拉取**：局域网弹窗拆分 `save` / `mod` 模式，新增受 6 位配对码保护的 `/api/peer/mods` 与 `/api/peer/mods/download` 端点及 `LanPeerClient` Mod 列表与流式拉取，支持局域网一键拉取并安装对方 Mod。
+- **Android / iOS 大体积多条目 Mod `.zip` 导入修复**：解耦存档与 Mod 的原生暂存校验，Mod 通道支持最高 `512 MiB`、Central Directory 快检（上限 `32768` 条目，取消全包解压误杀）与 `1.25×` 磁盘空间检查，并将真实失败原因透传至 Mod 界面。
+
 ---
 
 ## [0.1.2] - 2026-12-18
 
-### 跨平台原生手柄深度适配（G1–G7）
+### 跨平台原生手柄深度适配（试验性）
 - **引擎与跨平台导出合规加固**：`project.godot` 显式配置 `config/quit_on_go_back=false` 与 `joypads/ignore_joypad_on_unfocused_application=true`；`export_presets.cfg` iOS plist 追加 `GCSupportsControllerUserInteraction` 与 `ExtendedGamepad` 声明；移动端手柄活跃期自动启用 `DisplayServer.screen_set_keep_on(true)` 并在切后台/断连/退出时恢复。
 - **单主控隔离、断连心跳与轴向迟滞/时间连发**：`InputRouter` 引入 `active_joypad_id` 最近有效输入接管（模拟轴偏转 `> 0.35` 防微漂抢权）、`Input.joy_connection_changed` 订阅与 `GameRoot` `1.0 s` 心跳兜底、断连/失焦原子清零全键与震动；左摇杆升级为主轴迟滞死区（`0.50 / 0.30`，地图走格 `0.30 / 0.20`，`1.25×` 主副轴防斜推误偏）、D-Pad 优先 / SOCD 归零清洗及帧率无关的 `step_joypad_repeat(delta)`（`0.40 s` / `0.10 s` / 满 `1.50 s` 后 `0.055 s`，仅限方向键与 `LB`/`RB`）。
 - **模拟扳机容错与右摇杆虚拟光标双轨逃生舱**：`LT`/`RT` 引入施密特迟滞（`0.50 / 0.25`）与 Android `#108982` 释放卡 `0.5` 动态基线抬升（`0.78 / 0.62` 并 `< 0.15` 自动恢复），新增 `L3` 一键静音切换与 `RT`/`R3`/`LT` 光标点击；新增独立 `CanvasLayer` 虚拟光标 `GamepadCursorOverlay`（缩放径向死区 `0.18–0.95`、`1024×576` 标定速度曲线、`2.5 s` 空闲淡出、`> 6 px` 真实鼠标无缝交接；游戏态应用内直接注入，模态窗态通过 `DEVICE_ID_EMULATION` 合成事件投递且零自激回环）。

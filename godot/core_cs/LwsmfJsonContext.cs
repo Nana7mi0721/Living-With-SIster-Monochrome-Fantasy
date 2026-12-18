@@ -21,6 +21,8 @@ namespace Lwsmf.Core;
 [JsonSerializable(typeof(string))]
 [JsonSerializable(typeof(LanPeerBeaconDto))]
 [JsonSerializable(typeof(LanPeerMetaDto))]
+[JsonSerializable(typeof(LanPeerModItemDto))]
+[JsonSerializable(typeof(LanPeerModListDto))]
 [JsonSerializable(typeof(ModEntryDto))]
 [JsonSerializable(typeof(List<ModEntryDto>))]
 [JsonSerializable(typeof(ModConfigFileDto))]

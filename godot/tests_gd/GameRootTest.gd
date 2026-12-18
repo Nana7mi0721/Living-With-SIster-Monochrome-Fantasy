@@ -3805,6 +3805,20 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 		failures.append("Audio Settings modal changes must propagate immediately to AudioManager.user_mix() (got %s)" % str(live_mix))
 	if root.vm.GetSys(100) != sys100_before or root.vm.GetVar(357) != v357_before:
 		failures.append("3-track user mixer must never mutate retail Sys[100] or Var[357]")
+	# Interactive 7-level master volume control updates Sys[100..102], Var[357], audio output, and speaker meter slot 119.
+	root.overlays.set_audio_master_step(2)
+	if root.vm.GetSys(100) != 40 or root.vm.GetSys(101) != 40 or root.vm.GetSys(102) != 40 or root.vm.GetVar(357) != 40:
+		failures.append("setting master volume step 2 must sync Sys[100..102] and Var[357] to 40 (got sys100=%d v357=%d)" % [root.vm.GetSys(100), root.vm.GetVar(357)])
+	if not root.stage.picture_text(119).contains("□\n■"):
+		failures.append("setting master volume step 2 (40%) must update slot 119 meter squares (got %s)" % root.stage.picture_text(119))
+	root.overlays.set_audio_master_step(0)
+	if root.vm.GetSys(100) != 1 or root.vm.GetVar(357) != 1:
+		failures.append("setting master volume step 0 must sync Sys[100] and Var[357] to 1 (mute)")
+	if root.stage.picture_text(119).contains("■") or root.stage.picture_text(119).contains("□"):
+		failures.append("setting master volume step 0 must clear slot 119 meter squares")
+	root.overlays.set_audio_master_step(5)
+	if root.vm.GetSys(100) != 100 or root.vm.GetVar(357) != 100 or not root.stage.picture_text(119).contains("■\n■\n■"):
+		failures.append("setting master volume step 5 must restore 100% and 3 solid squares on slot 119")
 	# Config persistence round-trip in isolated temp cfg.
 	var audio_cfg_path := test_abs.path_join("display_audio_test.cfg")
 	root._prefs.save_display_settings(root.assets, audio_cfg_path, true)
@@ -3878,22 +3892,91 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	if not root.overlays.auto_read_badge_visible():
 		failures.append("Restoring CG UI must restore AUTO badge while Auto-Read is active")
 
-	# Choice arrival must automatically disable Auto-Read so it NEVER auto-picks a choice.
+	# Choice arrival pauses Auto-Read without disabling it so it resumes after returning to dialogue.
 	root._on_choices(["Option 1", "Option 2"], 0)
-	if root.user_auto_read_enabled or root.overlays.auto_read_badge_visible():
-		failures.append("Opening choices must automatically stop user_auto_read_enabled and hide AUTO badge")
+	if not root.user_auto_read_enabled or root.step_user_auto_read(5.0):
+		failures.append("Opening choices must keep Auto-Read enabled while pausing auto-advance")
 	root.choice.close()
 	root.message.close()
 
-	# Screen click must automatically stop Auto-Read.
-	root.set_user_auto_read_enabled(true)
-	var click_stop := InputEventMouseButton.new()
-	click_stop.button_index = MOUSE_BUTTON_LEFT
-	click_stop.pressed = true
-	click_stop.position = Vector2(512, 300)
-	root._input(click_stop)
+	# Manual screen click / dialogue advance keeps Auto-Read enabled and resets current line timer.
+	root._on_message("0123456789", -1)
+	root.message.finished = true
+	root.step_user_auto_read(0.40)
+	var click_keep := InputEventMouseButton.new()
+	click_keep.button_index = MOUSE_BUTTON_LEFT
+	click_keep.pressed = true
+	click_keep.position = Vector2(512, 300)
+	root._input(click_keep)
+	if not root.user_auto_read_enabled or not root.overlays.auto_read_badge_visible():
+		failures.append("Manual screen click must keep Auto-Read enabled and AUTO badge visible")
+	root._on_action()
+	if not root.user_auto_read_enabled or root._auto_read_timer != 0.0:
+		failures.append("Manual dialogue advance must preserve Auto-Read and reset _auto_read_timer")
+	root.message.close()
+
+	# Shift+S cycles Auto-Read speed anytime; left-clicking/tapping AUTO badge cycles speed without fall-through; right-click disables Auto.
+	root.auto_read_speed = 1
+	var shift_s_ev := InputEventKey.new()
+	shift_s_ev.keycode = KEY_S
+	shift_s_ev.shift_pressed = true
+	shift_s_ev.pressed = true
+	root._unhandled_input(shift_s_ev)
+	if root.auto_read_speed != 2 or not root.overlays.auto_read_badge_text().contains("快"):
+		failures.append("Shift+S must cycle auto_read_speed (1 -> 2) and refresh AUTO badge (got speed=%d text=%s)" % [root.auto_read_speed, root.overlays.auto_read_badge_text()])
+	var badge_rect: Rect2 = root.overlays.auto_read_badge_rect()
+	if badge_rect.size.x <= 0.0 or not root.overlays.consumes_touch_point(badge_rect.get_center()):
+		failures.append("AUTO badge must have valid rect and be registered in consumes_touch_point")
+	var badge_tap := InputEventScreenTouch.new()
+	badge_tap.index = 0
+	badge_tap.pressed = true
+	badge_tap.position = badge_rect.get_center()
+	root.overlays._input(badge_tap)
+	if root.auto_read_speed != 0 or not root.overlays.auto_read_badge_text().contains("慢"):
+		failures.append("Tapping AUTO badge must cycle speed (2 -> 0) and refresh badge text")
+	var badge_rclick := InputEventMouseButton.new()
+	badge_rclick.button_index = MOUSE_BUTTON_RIGHT
+	badge_rclick.pressed = true
+	badge_rclick.position = badge_rect.get_center()
+	root.overlays._input(badge_rclick)
 	if root.user_auto_read_enabled or root.overlays.auto_read_badge_visible():
-		failures.append("Clicking screen must automatically stop Auto-Read")
+		failures.append("Right-clicking AUTO badge must disable Auto-Read and hide badge")
+
+	# PC shortcuts: Shift+H and middle-click hide UI for CG; Ctrl+M toggles mute; drawer includes hide-UI and experimental gamepad labels.
+	root._modal_release_guard = false
+	var shift_h := InputEventKey.new()
+	shift_h.keycode = KEY_H
+	shift_h.shift_pressed = true
+	shift_h.pressed = true
+	root._unhandled_input(shift_h)
+	if not root.is_ui_hidden_for_cg():
+		failures.append("Shift+H must toggle clean CG UI hide")
+	root.set_ui_hidden_for_cg(false)
+	var mid_click := InputEventMouseButton.new()
+	mid_click.button_index = MOUSE_BUTTON_MIDDLE
+	mid_click.pressed = true
+	mid_click.position = Vector2(512, 288)
+	root._input(mid_click)
+	if not root.is_ui_hidden_for_cg():
+		failures.append("Middle mouse click must toggle clean CG UI hide")
+	root.set_ui_hidden_for_cg(false)
+	root._on_drawer_action("hide_ui_cg")
+	if not root.is_ui_hidden_for_cg():
+		failures.append("Drawer hide_ui_cg action must hide UI for CG")
+	root.set_ui_hidden_for_cg(false)
+	var was_muted: bool = bool(root._prefs.audio_muted)
+	var ctrl_m := InputEventKey.new()
+	ctrl_m.keycode = KEY_M
+	ctrl_m.ctrl_pressed = true
+	ctrl_m.pressed = true
+	root._unhandled_input(ctrl_m)
+	if bool(root._prefs.audio_muted) == was_muted:
+		failures.append("Ctrl+M must toggle user audio mute")
+	root._unhandled_input(ctrl_m)
+	root.overlays.open_drawer()
+	if root.overlays._drawer_gamepad_swap_btn == null or not root.overlays._drawer_gamepad_swap_btn.text.contains("试验性"):
+		failures.append("Quick drawer gamepad settings must be labeled as experimental (试验性)")
+	root.overlays.close_drawer()
 
 	# Auto-read speed persistence via DisplayAndHotkeyPrefs.
 	root.auto_read_speed = 0

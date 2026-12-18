@@ -335,4 +335,51 @@ public sealed class LanAndStagingSecurityTests
         Assert.Contains("StagingFailureKind", stagingSrc, StringComparison.Ordinal);
         Assert.Contains("GetPullTempDirectory", stagingSrc, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void LanPeerDiscoveryProtocol_ModCountRoundTripAndLeafNameValidation()
+    {
+        var beacon = new LanPeerBeaconDto
+        {
+            Kind = LanPeerDiscoveryProtocol.KindAnnounce,
+            DeviceId = "modpeer01",
+            DeviceName = "Desktop Mod Host",
+            Platform = "windows",
+            HttpPort = 18088,
+            SaveCount = 4,
+            ModCount = 3,
+            Version = "0.1.2",
+        };
+        Assert.True(LanPeerDiscoveryProtocol.TryEncodeBeacon(beacon, out byte[] payload));
+        Assert.True(LanPeerDiscoveryProtocol.TryDecodeBeacon(payload, out LanPeerBeaconDto? decoded));
+        Assert.NotNull(decoded);
+        Assert.Equal(4, decoded!.SaveCount);
+        Assert.Equal(3, decoded.ModCount);
+
+        // Backward compatibility: legacy beacons without mod_count decode with ModCount == 0.
+        byte[] legacyJson = System.Text.Encoding.UTF8.GetBytes(
+            "{\"proto\":\"lwsmf-lan-v1\",\"kind\":\"announce\",\"device_id\":\"oldpeer1\",\"device_name\":\"Old\",\"platform\":\"android\",\"http_port\":18080,\"save_count\":2,\"ver\":\"0.1.1\"}");
+        Assert.True(LanPeerDiscoveryProtocol.TryDecodeBeacon(legacyJson, out LanPeerBeaconDto? legacyDecoded));
+        Assert.NotNull(legacyDecoded);
+        Assert.Equal(2, legacyDecoded!.SaveCount);
+        Assert.Equal(0, legacyDecoded.ModCount);
+
+        // Peer mod leaf name validation rejects traversal, paths, NUL, and non-.zip extensions.
+        Assert.True(LanPeerDiscoveryProtocol.IsSafePeerModLeafName("FFox_Mod_1.7.zip"));
+        Assert.True(LanPeerDiscoveryProtocol.IsSafePeerModLeafName("上色轻量版MOD.zip"));
+        Assert.False(LanPeerDiscoveryProtocol.IsSafePeerModLeafName("../secret.zip"));
+        Assert.False(LanPeerDiscoveryProtocol.IsSafePeerModLeafName("sub/mod.zip"));
+        Assert.False(LanPeerDiscoveryProtocol.IsSafePeerModLeafName("sub\\mod.zip"));
+        Assert.False(LanPeerDiscoveryProtocol.IsSafePeerModLeafName("C:mod.zip"));
+        Assert.False(LanPeerDiscoveryProtocol.IsSafePeerModLeafName("mod\0.zip"));
+        Assert.False(LanPeerDiscoveryProtocol.IsSafePeerModLeafName("readme.txt"));
+        Assert.False(LanPeerDiscoveryProtocol.IsSafePeerModLeafName(".hidden.zip"));
+
+        string godotRoot = FindGodotRoot();
+        string serverSrc = File.ReadAllText(Path.Combine(godotRoot, "presentation", "LanSaveUploadServer.cs"));
+        Assert.Contains("/api/peer/mods", serverSrc, StringComparison.Ordinal);
+        Assert.Contains("/api/peer/mods/download", serverSrc, StringComparison.Ordinal);
+        Assert.Contains("X-Pairing-Pin", serverSrc, StringComparison.Ordinal);
+        Assert.Contains("IsSafePeerModLeafName", serverSrc, StringComparison.Ordinal);
+    }
 }

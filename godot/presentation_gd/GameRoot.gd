@@ -659,6 +659,9 @@ func _build_overlays() -> void:
 	overlays.bg_resume_dismiss_requested.connect(_on_bg_resume_dismiss_requested)
 	overlays.audio_settings_closed.connect(_on_audio_settings_closed)
 	overlays.audio_mix_changed.connect(_on_audio_mix_changed)
+	overlays.audio_master_level_changed.connect(_on_audio_master_level_changed)
+	overlays.auto_badge_speed_requested.connect(_on_auto_badge_speed_requested)
+	overlays.auto_badge_disable_requested.connect(_on_auto_badge_disable_requested)
 	overlays.fault_modal_closed.connect(func() -> void:
 		if is_ios_platform() and faulted:
 			overlays.show_fault_modal(_failure_reason(), _has_any_recovery_save())
@@ -1130,8 +1133,6 @@ func _on_action() -> void:
 	if _is_boot_splash_blocking() or faulted or _ui_hidden_for_cg or _modal_release_guard or _modal_window_open():
 		return
 	var pointer := router.is_pointer_input()
-	if pointer and user_auto_read_enabled:
-		set_user_auto_read_enabled(false)
 	if pointer and _try_open_audio_from_speaker_point(router.hover_position):
 		return
 	var action_denied := (int(session.BasicAllDeny) & 1) != 0
@@ -1150,6 +1151,9 @@ func _on_action() -> void:
 	if message.is_open():
 		var was_finished := message.finished
 		message.confirm()
+		if user_auto_read_enabled:
+			_auto_read_timer = 0.0
+			_auto_read_tracked_text = "" if was_finished else message.full_text
 		if pointer:
 			if was_finished:
 				_arm_modal_release_guard(false)
@@ -1175,6 +1179,9 @@ func _advance_held_message() -> void:
 	var was_finished := message.finished
 	var pointer := router != null and router.is_pointer_input()
 	message.confirm()
+	if user_auto_read_enabled:
+		_auto_read_timer = 0.0
+		_auto_read_tracked_text = "" if was_finished else message.full_text
 	if pointer:
 		if was_finished:
 			_arm_modal_release_guard(false)
@@ -1188,8 +1195,6 @@ func _advance_held_message() -> void:
 func _on_cancel() -> void:
 	if _is_boot_splash_blocking() or faulted or _ui_hidden_for_cg:
 		return
-	if user_auto_read_enabled:
-		set_user_auto_read_enabled(false)
 	if overlays != null and overlays.is_modal_open():
 		if overlays.close_topmost_modal():
 			_arm_modal_release_guard()
@@ -1389,8 +1394,6 @@ func _on_message_confirm() -> void:
 func _on_choices(options: Array, selected: int = 0) -> void:
 	_wake_from_idle_throttle()
 	_mark_empirical_tap_dirty()
-	if user_auto_read_enabled:
-		set_user_auto_read_enabled(false)
 	var packed := PackedStringArray()
 	for option in options:
 		packed.append(str(option))
@@ -1791,7 +1794,6 @@ func _notification(what: int) -> void:
 	if what == NOTIFICATION_APPLICATION_PAUSED:
 		_set_gamepad_screen_keep_on(false)
 		set_ui_hidden_for_cg(false)
-		set_user_auto_read_enabled(false)
 		_app_paused = true
 		_window_focused = false
 		_idle_throttle_sec = 0.0
@@ -2155,22 +2157,14 @@ func _input(event: InputEvent) -> void:
 				_arm_modal_release_guard()
 			_mark_input_handled()
 			return
-	if user_auto_read_enabled and not faulted and not _modal_window_open():
-		if event is InputEventMouseButton:
-			var ar_mb := event as InputEventMouseButton
-			if ar_mb.device != InputEvent.DEVICE_ID_EMULATION and ar_mb.pressed \
-					and ar_mb.button_index not in [MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN, MOUSE_BUTTON_WHEEL_LEFT, MOUSE_BUTTON_WHEEL_RIGHT]:
-				if overlays == null or not overlays.consumes_touch_point(ar_mb.position):
-					set_user_auto_read_enabled(false)
-		elif event is InputEventScreenTouch:
-			var ar_st := event as InputEventScreenTouch
-			if ar_st.pressed and (overlays == null or not overlays.consumes_touch_point(ar_st.position)):
-				set_user_auto_read_enabled(false)
 	if not faulted and not _modal_window_open() and not _modal_release_guard:
 		if event is InputEventMouseButton:
 			var sp_mb := event as InputEventMouseButton
-			if sp_mb.device != InputEvent.DEVICE_ID_EMULATION and sp_mb.pressed and sp_mb.button_index == MOUSE_BUTTON_LEFT:
-				if _try_open_audio_from_speaker_point(sp_mb.position):
+			if sp_mb.device != InputEvent.DEVICE_ID_EMULATION and sp_mb.pressed:
+				if sp_mb.button_index == MOUSE_BUTTON_LEFT and _try_open_audio_from_speaker_point(sp_mb.position):
+					_mark_input_handled()
+					return
+				if sp_mb.button_index == MOUSE_BUTTON_MIDDLE and toggle_ui_hidden_for_cg():
 					_mark_input_handled()
 					return
 		elif event is InputEventScreenTouch:
@@ -2247,6 +2241,10 @@ func _unhandled_input(event: InputEvent) -> void:
 			open_audio_settings()
 		_mark_input_handled()
 		return
+	if key.keycode == KEY_M and key.ctrl_pressed and not key.shift_pressed:
+		toggle_user_mute()
+		_mark_input_handled()
+		return
 	if key.keycode == KEY_M and key.shift_pressed:
 		if overlays != null and overlays.drawer_open():
 			overlays.close_drawer()
@@ -2256,9 +2254,18 @@ func _unhandled_input(event: InputEvent) -> void:
 			overlays.open_drawer()
 		_mark_input_handled()
 		return
+	if key.keycode == KEY_H and key.shift_pressed:
+		if not _modal_window_open():
+			toggle_ui_hidden_for_cg()
+		_mark_input_handled()
+		return
 	if key.keycode == KEY_A and key.shift_pressed:
 		if not _modal_window_open():
 			toggle_user_auto_read(true)
+		_mark_input_handled()
+		return
+	if key.keycode == KEY_S and key.shift_pressed:
+		cycle_auto_read_speed(true)
 		_mark_input_handled()
 		return
 	if key.keycode == int(_hotkeys.get("backlog", KEY_F9)):
@@ -3234,14 +3241,18 @@ func set_ui_hidden_for_cg(hidden: bool) -> bool:
 	return true
 
 
-func _on_touch_ui_hide_toggled() -> void:
+func toggle_ui_hidden_for_cg() -> bool:
 	if _is_boot_splash_blocking() or faulted:
-		return
+		return false
 	if _ui_hidden_for_cg:
 		set_ui_hidden_for_cg(false)
 		_arm_modal_release_guard()
-	else:
-		set_ui_hidden_for_cg(true)
+		return true
+	return set_ui_hidden_for_cg(true)
+
+
+func _on_touch_ui_hide_toggled() -> void:
+	toggle_ui_hidden_for_cg()
 
 
 func _on_joy_backlog_toggled() -> void:
@@ -3280,9 +3291,9 @@ func _on_joy_audio_settings_toggled() -> void:
 		open_audio_settings()
 
 
-func _on_joy_mute_toggled() -> void:
+func toggle_user_mute() -> bool:
 	if _is_boot_splash_blocking() or faulted:
-		return
+		return false
 	_prefs.audio_muted = not _prefs.audio_muted
 	_prefs.apply_audio_settings(audio)
 	_save_display_settings()
@@ -3296,6 +3307,11 @@ func _on_joy_mute_toggled() -> void:
 		overlays.update_audio_settings_display(_retail_master_pct, mix)
 	_show_toast("音频：已静音" if _prefs.audio_muted else "音频：取消静音")
 	status("audio_muted=%s" % str(_prefs.audio_muted))
+	return _prefs.audio_muted
+
+
+func _on_joy_mute_toggled() -> void:
+	toggle_user_mute()
 
 
 func _is_mobile_platform() -> bool:
@@ -3497,6 +3513,24 @@ func cycle_auto_read_speed(show_feedback: bool = true) -> int:
 	return _prefs.auto_read_speed
 
 
+func _on_auto_badge_speed_requested() -> void:
+	if _is_boot_splash_blocking() or faulted or _modal_window_open() or not user_auto_read_enabled:
+		return
+	if router != null:
+		router.clear_pointer_latches()
+		router.clear_click_latch()
+	cycle_auto_read_speed(true)
+
+
+func _on_auto_badge_disable_requested() -> void:
+	if _is_boot_splash_blocking() or faulted or _modal_window_open() or not user_auto_read_enabled:
+		return
+	if router != null:
+		router.clear_pointer_latches()
+		router.clear_click_latch()
+	set_user_auto_read_enabled(false, true)
+
+
 func _is_auto_read_eligible() -> bool:
 	if not user_auto_read_enabled or auto_advance or faulted or _app_paused:
 		return false
@@ -3574,6 +3608,8 @@ func _on_drawer_action(action: String) -> void:
 			toggle_user_auto_read(true)
 		"auto_read_speed":
 			cycle_auto_read_speed(true)
+		"hide_ui_cg":
+			set_ui_hidden_for_cg(true)
 		"quick_save":
 			if can_open_quick_ui():
 				_trigger_quick_save()
@@ -3689,6 +3725,52 @@ func _on_audio_mix_changed(bgm_level: int, bgs_level: int, se_level: int, muted:
 	if audio != null:
 		audio.set_user_mix(bgm_level, bgs_level, se_level, muted)
 	_save_display_settings()
+
+
+static func speaker_meter_text_for_pct(master_pct: int) -> String:
+	if master_pct >= 100:
+		return "\\f[8]\\space[0]\\c[9]■\n■\n■"
+	if master_pct >= 80:
+		return "\\f[8]\\space[0]\\c[9]□\n■\n■"
+	if master_pct >= 60:
+		return "\\f[8]\\space[0]\\c[9]\n■\n■"
+	if master_pct >= 40:
+		return "\\f[8]\\space[0]\\c[9]\n□\n■"
+	if master_pct >= 20:
+		return "\\f[8]\\space[0]\\c[9]\n\n■"
+	return "\\f[8]\\space[0]\\c[9]\n\n"
+
+
+func set_retail_master_step(step: int, persist_system: bool = true) -> int:
+	var clamped := clampi(step, 0, 6)
+	var pct := PlayOverlaysBase.retail_master_pct_for_step(clamped)
+	if vm != null:
+		vm.SetVar(357, pct)
+		vm.SetSys(100, pct)
+		vm.SetSys(101, pct)
+		vm.SetSys(102, pct)
+	_apply_master_audio_volumes(pct, pct, pct, pct)
+	if stage != null:
+		var speaker_visible := stage.is_picture_visible(SPEAKER_ICON_SLOT) \
+			and stage.picture_file(SPEAKER_ICON_SLOT).replace("\\", "/").strip_edges().to_lower().ends_with("speaker.png")
+		if speaker_visible or stage.is_picture_visible(SPEAKER_METER_SLOT):
+			stage.draw_picture(
+				SPEAKER_METER_SLOT,
+				0,
+				"",
+				speaker_meter_text_for_pct(pct),
+				[0, 1, 1, 1, 255, 30, 53, 100, 0],
+				0,
+				2
+			)
+	if persist_system and session != null and not bool(session.ScriptedInput):
+		session.PersistRetailMasterVolume(pct)
+	return pct
+
+
+func _on_audio_master_level_changed(step: int) -> void:
+	var pct := set_retail_master_step(step, true)
+	status("master_volume=%d%%" % pct)
 
 
 func _on_audio_settings_closed() -> void:

@@ -45,13 +45,20 @@ class MockAndroidImporter:
 	var next_local_export_result: bool = true
 	var share_calls: Array[Dictionary] = []
 	var local_export_calls: Array[Dictionary] = []
+	var mod_picker_calls: int = 0
+	var next_mod_picker_result: bool = true
 	signal import_batch_ready(batch_id: String)
+	signal import_failed(reason: String)
 	signal save_exported(detail: String)
 	signal save_export_failed(reason: String)
 
 	func launch_smart_file_picker() -> bool:
 		picker_calls += 1
 		return next_picker_result
+
+	func launch_mod_file_picker() -> bool:
+		mod_picker_calls += 1
+		return next_mod_picker_result
 
 	func poll_pending_batches() -> String:
 		return batches_json
@@ -162,6 +169,7 @@ func run_suite() -> bool:
 	await _test_recovery_marker_and_overlay_context(temp_root.path_join("recovery_overlay"), failures)
 	await _test_round4_save_archive_and_overlay_hardening(temp_root.path_join("round4_b3"), failures)
 	_test_save_archive_precision_dedup_and_bounds(temp_root.path_join("zip_precision"), failures)
+	await _test_mobile_pairing_input_mod_lan_and_error_surfacing(temp_root.path_join("mod_lan_ux"), failures)
 
 	_remove_tree(temp_root)
 
@@ -2686,6 +2694,149 @@ func _test_save_archive_precision_dedup_and_bounds(work_dir: String, failures: A
 	var trunc_res: Dictionary = SaveTransferArchive.inspect_save_zip(trunc_zip, save_dir, null)
 	if bool(trunc_res.get("ok", true)) or not (str(trunc_res.get("error", "")).contains("截断") or str(trunc_res.get("error", "")).contains("不完整")):
 		failures.append("inspect_save_zip must distinguish truncated zip from 256 MiB limit error (got %s)" % str(trunc_res))
+
+
+func _test_mobile_pairing_input_mod_lan_and_error_surfacing(work_dir: String, failures: Array[String]) -> void:
+	DirAccess.make_dir_recursive_absolute(work_dir)
+	var save_dir := work_dir.path_join("saves")
+	var mods_dir := work_dir.path_join("mods")
+	var dl_dir := work_dir.path_join("downloads")
+	DirAccess.make_dir_recursive_absolute(save_dir)
+	DirAccess.make_dir_recursive_absolute(mods_dir)
+	DirAccess.make_dir_recursive_absolute(dl_dir)
+
+	# 1. Create a valid Mod .zip inside mods_dir for peer Mod listing & streaming pull tests.
+	var mod_zip_path := mods_dir.path_join("SampleColorMod.zip")
+	var mod_zip_bytes := _make_valid_zip_bytes(work_dir.path_join("_tmp_mod.zip"), "Data/Picture/cg/sample.png", PackedByteArray([0x89, 0x50, 0x4E, 0x47]))
+	_write_bytes(mod_zip_path, mod_zip_bytes)
+
+	# 2. LanSaveUploadServer mod mode HTML, /api/peer/mods auth & listing, path-traversal reject, and LanPeerClient streaming download.
+	var srv: Object = _LanSaveUploadServer.new()
+	srv.call("SetStagingRoot", work_dir.path_join("srv_stage"))
+	srv.call("SetSaveDirectory", save_dir)
+	srv.call("SetModsDirectory", mods_dir)
+	srv.call("SetTransferMode", "mod")
+	if int(srv.call("GetShareableModCount")) != 1:
+		failures.append("GetShareableModCount must report 1 shareable .zip mod (got %d)" % int(srv.call("GetShareableModCount")))
+	var start_res: Dictionary = srv.call("StartServer")
+	if not bool(start_res.get("ok", false)):
+		failures.append("LanSaveUploadServer failed to start for mod peer test: %s" % str(start_res))
+		return
+	var port := int(start_res.get("port", 0))
+	var token := str(start_res.get("token", ""))
+
+	var mod_page := _http_exchange(port, ("GET /?token=%s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n" % token).to_utf8_buffer())
+	var page_body := str(mod_page.get("body", ""))
+	if int(mod_page.get("status", 0)) != 200 or not page_body.contains("局域网导入 Mod") or not page_body.contains("accept=\".zip\""):
+		failures.append("Mod mode LAN upload page must render Mod title and .zip filter (status=%s)" % str(mod_page.get("status", 0)))
+
+	# Unauthenticated / wrong PIN to /api/peer/mods must return 403.
+	var unauth_mods := _http_exchange(port, "GET /api/peer/mods HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pairing-Pin: 000000\r\nConnection: close\r\n\r\n".to_utf8_buffer())
+	if int(unauth_mods.get("status", 0)) != 403:
+		failures.append("GET /api/peer/mods with invalid PIN must return 403 (got %s)" % str(unauth_mods))
+
+	# Authenticated /api/peer/mods with X-Pairing-Pin returns sanitized mod list without host paths.
+	var auth_mods := _http_exchange(port, ("GET /api/peer/mods HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pairing-Pin: %s\r\nConnection: close\r\n\r\n" % token).to_utf8_buffer())
+	var mods_body := str(auth_mods.get("body", ""))
+	if int(auth_mods.get("status", 0)) != 200 or not mods_body.contains("SampleColorMod.zip") or mods_body.contains(work_dir):
+		failures.append("GET /api/peer/mods must list SampleColorMod.zip without leaking host paths (got %s)" % str(auth_mods))
+
+	# Path traversal on /api/peer/mods/download must return 400.
+	var trav_res := _http_exchange(port, ("GET /api/peer/mods/download?name=..%%2Fsecret.zip HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pairing-Pin: %s\r\nConnection: close\r\n\r\n" % token).to_utf8_buffer())
+	if int(trav_res.get("status", 0)) != 400:
+		failures.append("GET /api/peer/mods/download with traversal name must return 400 (got %s)" % str(trav_res))
+
+	# LanPeerClient fetches peer mod list and streams download.
+	var client: Object = _LanPeerClient.new()
+	client.call("SetAllowLoopbackForTesting", true)
+	if not bool(client.call("StartFetchPeerModList", "127.0.0.1", port, token)):
+		failures.append("LanPeerClient.StartFetchPeerModList failed to start")
+	var list_res: Dictionary = {}
+	for _i in range(60):
+		await get_tree().process_frame
+		list_res = client.call("PollPullResult")
+		if not list_res.is_empty():
+			break
+	if not bool(list_res.get("ok", false)) or str(list_res.get("kind", "")) != "mod_list" or not str(list_res.get("mods_json", "")).contains("SampleColorMod.zip"):
+		failures.append("LanPeerClient must fetch peer mod list cleanly (got %s)" % str(list_res))
+
+	if not bool(client.call("StartDownloadPeerMod", "127.0.0.1", port, token, "SampleColorMod.zip", dl_dir)):
+		failures.append("LanPeerClient.StartDownloadPeerMod failed to start")
+	var dl_res: Dictionary = {}
+	for _i in range(60):
+		await get_tree().process_frame
+		dl_res = client.call("PollPullResult")
+		if not dl_res.is_empty():
+			break
+	var dl_path := str(dl_res.get("downloaded_path", ""))
+	if not bool(dl_res.get("ok", false)) or str(dl_res.get("kind", "")) != "mod_download" or not FileAccess.file_exists(dl_path):
+		failures.append("LanPeerClient must stream-download peer mod .zip (got %s)" % str(dl_res))
+	srv.call("StopServer")
+
+	# 3. Overlay checks: pairing code LineEdit mobile touch focus & digit filter, Mod LAN mode UI, and native error surfacing.
+	var ov: PlayOverlays = PlayOverlays.new()
+	add_child(ov)
+	await get_tree().process_frame
+	ov._lan_staging_root_override = work_dir.path_join("ov_stage")
+	var mock_srv := MockLanServer.new()
+	ov._lan_server = mock_srv
+	ov._mods_dir = mods_dir
+	ov.open_lan_qr_transfer("mod")
+	await get_tree().process_frame
+	if ov.lan_transfer_mode() != "mod" or ov._transfer_title == null or ov._transfer_title.text != "局域网导入 Mod":
+		failures.append("open_lan_qr_transfer('mod') must set Mod mode title '局域网导入 Mod'")
+	var le: LineEdit = ov._lan_peer_code_input
+	if le == null or not le.virtual_keyboard_enabled or le.virtual_keyboard_type != LineEdit.KEYBOARD_TYPE_NUMBER \
+			or le.focus_mode != Control.FOCUS_ALL or le.mouse_filter != Control.MOUSE_FILTER_STOP:
+		failures.append("_lan_peer_code_input must enable numeric virtual keyboard, FOCUS_ALL, and MOUSE_FILTER_STOP")
+	le.text = "12ab34"
+	ov._on_lan_peer_code_changed(le.text)
+	if le.text != "1234":
+		failures.append("_lan_peer_code_input must filter non-digits (got '%s')" % le.text)
+	le.text = "12345678"
+	ov._on_lan_peer_code_changed(le.text)
+	if le.text != "123456":
+		failures.append("_lan_peer_code_input must cap at 6 digits (got '%s')" % le.text)
+	var le_rect := le.get_global_rect()
+	var touch_in := InputEventScreenTouch.new()
+	touch_in.index = 0
+	touch_in.pressed = true
+	touch_in.position = le_rect.get_center()
+	ov._input(touch_in)
+	if not le.has_focus():
+		failures.append("Screen touch inside _lan_peer_code_input must grab focus")
+	var touch_out := InputEventScreenTouch.new()
+	touch_out.index = 0
+	touch_out.pressed = true
+	touch_out.position = Vector2(4.0, 4.0)
+	ov._input(touch_out)
+	if le.has_focus():
+		failures.append("Screen touch outside _lan_peer_code_input must release focus")
+	ov.close_lan_qr_view()
+	if not ov._mods_open:
+		failures.append("Closing Mod LAN view must return directly to Mod Manager")
+
+	# Android Mod picker prefers launch_mod_file_picker() and surfaces import_failed reason in _mods_status_label.
+	var mock_android := MockAndroidImporter.new()
+	ov._android_feature_override = 1
+	ov._ios_feature_override = 0
+	ov._android_importer_override = mock_android
+	ov._on_mod_import_pressed()
+	if mock_android.mod_picker_calls != 1 or mock_android.picker_calls != 0:
+		failures.append("Android Mod import must prefer launch_mod_file_picker() over launch_smart_file_picker()")
+	mock_android.import_failed.emit("文件超过 512 MiB 上限")
+	if ov._mods_status_label == null or not ov._mods_status_label.text.contains("512 MiB"):
+		failures.append("Android import_failed signal must surface failure reason in _mods_status_label (got %s)" % (ov._mods_status_label.text if ov._mods_status_label != null else "null"))
+
+	# Mod import empty batch with warning surfaces redacted warning in _mods_status_label.
+	ov.present_mod_import_batch({"batch_id": "err_batch_1", "files": [], "warnings": ["不是有效的 .zip 压缩包"]})
+	if ov._mods_status_label == null or not ov._mods_status_label.text.contains("不是有效的 .zip"):
+		failures.append("present_mod_import_batch must surface warning reason when files is empty")
+
+	ov.close_mod_manager()
+	remove_child(ov)
+	ov.queue_free()
+	await get_tree().process_frame
 
 
 func _remove_tree(dir_path: String) -> void:

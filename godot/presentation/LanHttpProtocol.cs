@@ -69,11 +69,21 @@ public partial class LanSaveUploadServer : RefCounted
         out string method,
         out string path,
         out string queryToken,
+        out Dictionary<string, string> headers) =>
+        TryParseHttpHeaders(headerText, out method, out path, out queryToken, out _, out headers);
+
+    internal static bool TryParseHttpHeaders(
+        string headerText,
+        out string method,
+        out string path,
+        out string queryToken,
+        out string rawQuery,
         out Dictionary<string, string> headers)
     {
         method = "";
         path = "";
         queryToken = "";
+        rawQuery = "";
         headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         string[] lines = headerText.Split(["\r\n"], StringSplitOptions.None);
@@ -99,8 +109,8 @@ public partial class LanSaveUploadServer : RefCounted
         if (qIdx >= 0)
         {
             path = rawTarget[..qIdx];
-            string query = rawTarget[(qIdx + 1)..];
-            queryToken = ExtractQueryParam(query, "token");
+            rawQuery = rawTarget[(qIdx + 1)..];
+            queryToken = ExtractQueryParam(rawQuery, "token");
         }
         else
         {
@@ -367,6 +377,13 @@ public partial class LanSaveUploadServer : RefCounted
     private static async Task WriteMetaJsonResponseAsync(NetworkStream stream, LanPeerMetaDto dto, CancellationToken ct)
     {
         string json = JsonSerializer.Serialize(dto, LwsmfJsonContext.Default.LanPeerMetaDto);
+        byte[] body = AtomicFileIo.Utf8NoBom.GetBytes(json);
+        await WriteRawResponseAsync(stream, 200, "OK", "application/json; charset=utf-8", body, ct).ConfigureAwait(false);
+    }
+
+    private static async Task WriteModListJsonResponseAsync(NetworkStream stream, LanPeerModListDto dto, CancellationToken ct)
+    {
+        string json = JsonSerializer.Serialize(dto, LwsmfJsonContext.Default.LanPeerModListDto);
         byte[] body = AtomicFileIo.Utf8NoBom.GetBytes(json);
         await WriteRawResponseAsync(stream, 200, "OK", "application/json; charset=utf-8", body, ct).ConfigureAwait(false);
     }

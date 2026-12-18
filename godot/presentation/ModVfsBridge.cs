@@ -427,6 +427,8 @@ public partial class ModVfsBridge : RefCounted
         };
     }
 
+    public const long MaxModZipImportBytes = 512L * 1024L * 1024L;
+
     public Godot.Collections.Dictionary ImportModZip(string modsDir, string srcZipPath, string displayName = "")
     {
         LastError = "";
@@ -434,6 +436,24 @@ public partial class ModVfsBridge : RefCounted
         {
             LastError = "待导入的 Mod ZIP 文件不存在";
             return BuildImportError(LastError);
+        }
+        try
+        {
+            var srcInfo = new FileInfo(srcZipPath);
+            if (!srcInfo.Exists || srcInfo.Length <= 0)
+            {
+                LastError = "待导入的 Mod ZIP 为空文件";
+                return BuildImportError(LastError);
+            }
+            if (srcInfo.Length > MaxModZipImportBytes)
+            {
+                LastError = "Mod 压缩包超过 512 MiB 上限";
+                return BuildImportError(LastError);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return BuildImportError(RecordIoError(nameof(ImportModZip), ex, "读取 Mod ZIP 失败: "));
         }
 
         ModZipInspectionResult inspect = ModVfs.InspectZipArchive(srcZipPath);

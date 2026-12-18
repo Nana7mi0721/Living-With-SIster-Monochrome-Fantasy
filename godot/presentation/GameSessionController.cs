@@ -278,6 +278,7 @@ public partial class GameSessionController : Node
         }
     }
     public bool SaveGame() => TrySessionBool(s => s.SaveGame());
+    public bool PersistRetailMasterVolume(int pct) => TrySessionBool(s => s.PersistRetailMasterVolume(pct));
     public bool SaveGameToSlot(int slot, bool refreshUi = true) => TrySessionBool(s => s.SaveGameToSlot(slot, refreshUi));
     public void RefreshSaveUiForSlot(int slot) => TrySessionAction(s => s.RefreshSaveUiForSlot(slot));
     public void InvalidateSaveCache() => TrySessionAction(s => s.InvalidateSaveCache());

@@ -38,6 +38,8 @@ public partial class LanSaveUploadServer : RefCounted
     private const long ModMaxHttpRequestBytes = 512L * 1024L * 1024L + 4L * 1024L * 1024L;
     private const long MaxPullSingleEntryBytes = 32L * 1024L * 1024L;
     private const long MaxPullTotalArchiveBytes = 128L * 1024L * 1024L;
+    private const long MaxShareableModZipBytes = 512L * 1024L * 1024L;
+    private const int MaxShareableModsCount = 64;
     private const int AuthFailureDelayMs = 500;
     private const int SocketIoTimeoutMs = 15_000;
     private const int ScanPortStart = 18080;
@@ -69,6 +71,9 @@ public partial class LanSaveUploadServer : RefCounted
     private long _maxHttpRequestBytes = DefaultMaxHttpRequestBytes;
     private bool _timedOut;
     private string _saveDirectory = "";
+    private string _modsDirectory = "";
+    private string _transferMode = "save";
+    private readonly ConcurrentDictionary<string, (long Length, long LastWriteTicks, string Sha256, bool HasScripts)> _modMetaCache = new(StringComparer.OrdinalIgnoreCase);
     private string _resolvedStagingRoot = "";
     private string _deviceName = "";
     private string _platform = "";
@@ -92,6 +97,34 @@ public partial class LanSaveUploadServer : RefCounted
         {
             _saveDirectory = string.IsNullOrWhiteSpace(saveDir) ? "" : saveDir.Trim();
         }
+    }
+
+    public void SetModsDirectory(string modsDir)
+    {
+        lock (_lifecycleLock)
+        {
+            _modsDirectory = string.IsNullOrWhiteSpace(modsDir) ? "" : modsDir.Trim();
+        }
+    }
+
+    public void SetTransferMode(string mode)
+    {
+        bool isMod = string.Equals((mode ?? "").Trim(), "mod", StringComparison.OrdinalIgnoreCase);
+        lock (_lifecycleLock)
+        {
+            _transferMode = isMod ? "mod" : "save";
+        }
+        SetAllowLargeModUploads(isMod);
+    }
+
+    public int GetShareableModCount()
+    {
+        string modsDir;
+        lock (_lifecycleLock)
+        {
+            modsDir = _modsDirectory;
+        }
+        return CollectShareableModZipNames(modsDir).Count;
     }
 
     public void SetDeviceIdentity(string deviceName, string platform, string appVersion)
@@ -844,7 +877,7 @@ public partial class LanSaveUploadServer : RefCounted
         int bodyOffset = headerEnd + 4;
         var initialBody = new ArraySegment<byte>(headerBuf, bodyOffset, filled - bodyOffset);
 
-        if (!TryParseHttpHeaders(headerText, out string method, out string path, out string queryToken, out Dictionary<string, string> headers))
+        if (!TryParseHttpHeaders(headerText, out string method, out string path, out string queryToken, out string rawQuery, out Dictionary<string, string> headers))
         {
             await WriteTextResponseAsync(stream, 400, "Bad Request", "HTTP 请求格式无效", ct).ConfigureAwait(false);
             return true;
@@ -862,8 +895,12 @@ public partial class LanSaveUploadServer : RefCounted
         bool isUploadPath = string.Equals(path, "/upload", StringComparison.Ordinal);
         bool isMetaPath = string.Equals(path, "/api/meta", StringComparison.Ordinal);
         bool isPullPath = string.Equals(path, "/api/pull/saves.zip", StringComparison.Ordinal);
-        bool isApiPath = isUploadPath || isMetaPath || isPullPath;
-        string headerToken = headers.TryGetValue("X-Upload-Token", out string? hdrToken) ? hdrToken : "";
+        bool isPeerModsPath = string.Equals(path, "/api/peer/mods", StringComparison.Ordinal);
+        bool isPeerModsDownloadPath = string.Equals(path, "/api/peer/mods/download", StringComparison.Ordinal);
+        bool isApiPath = isUploadPath || isMetaPath || isPullPath || isPeerModsPath || isPeerModsDownloadPath;
+        string headerToken = headers.TryGetValue("X-Upload-Token", out string? hdrToken) && !string.IsNullOrEmpty(hdrToken)
+            ? hdrToken
+            : (headers.TryGetValue("X-Pairing-Pin", out string? pinToken) ? pinToken : "");
         string providedToken = isApiPath
             ? headerToken
             : (!string.IsNullOrEmpty(queryToken) ? queryToken : headerToken);
@@ -914,7 +951,12 @@ public partial class LanSaveUploadServer : RefCounted
         if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase) && string.Equals(path, "/", StringComparison.Ordinal))
         {
             long maxZipMiB = Interlocked.Read(ref _maxHttpRequestBytes) > DefaultMaxHttpRequestBytes ? 512 : 128;
-            string html = BuildUploadPageHtml(activeToken, maxZipMiB);
+            bool isModMode;
+            lock (_lifecycleLock)
+            {
+                isModMode = string.Equals(_transferMode, "mod", StringComparison.OrdinalIgnoreCase);
+            }
+            string html = BuildUploadPageHtml(activeToken, maxZipMiB, isModMode || maxZipMiB > 128);
             await WriteHtmlResponseAsync(stream, 200, "OK", html, ct).ConfigureAwait(false);
             return true;
         }
@@ -934,6 +976,18 @@ public partial class LanSaveUploadServer : RefCounted
         if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase) && isPullPath)
         {
             await HandlePullSavesZipGetAsync(stream, ct).ConfigureAwait(false);
+            return true;
+        }
+
+        if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase) && isPeerModsPath)
+        {
+            await HandlePeerModsListGetAsync(stream, ct).ConfigureAwait(false);
+            return true;
+        }
+
+        if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase) && isPeerModsDownloadPath)
+        {
+            await HandlePeerModDownloadGetAsync(stream, rawQuery, ct).ConfigureAwait(false);
             return true;
         }
 
@@ -1184,12 +1238,14 @@ public partial class LanSaveUploadServer : RefCounted
     private async Task HandlePeerMetaGetAsync(NetworkStream stream, CancellationToken ct)
     {
         string saveDir;
+        string modsDir;
         string deviceName;
         string platform;
         string appVersion;
         lock (_lifecycleLock)
         {
             saveDir = _saveDirectory;
+            modsDir = _modsDirectory;
             deviceName = _deviceName;
             platform = _platform;
             appVersion = _appVersion;
@@ -1197,6 +1253,7 @@ public partial class LanSaveUploadServer : RefCounted
 
         List<string> files = CollectNativeTransferableSaveFileNames(saveDir);
         int slotCount = CountSlotSaveFiles(files);
+        int modCount = CollectShareableModZipNames(modsDir).Count;
         var dto = new LanPeerMetaDto
         {
             Ok = true,
@@ -1205,10 +1262,273 @@ public partial class LanSaveUploadServer : RefCounted
                 : deviceName,
             Platform = string.IsNullOrEmpty(platform) ? "desktop" : platform,
             SaveCount = slotCount > 0 ? slotCount : files.Count,
+            ModCount = modCount,
             Files = files,
             Version = appVersion,
         };
         await WriteMetaJsonResponseAsync(stream, dto, ct).ConfigureAwait(false);
+    }
+
+    private async Task HandlePeerModsListGetAsync(NetworkStream stream, CancellationToken ct)
+    {
+        string modsDir;
+        string deviceName;
+        string platform;
+        lock (_lifecycleLock)
+        {
+            modsDir = _modsDirectory;
+            deviceName = _deviceName;
+            platform = _platform;
+        }
+
+        List<LanPeerModItemDto> items = BuildShareableModList(modsDir, ct);
+        var dto = new LanPeerModListDto
+        {
+            Ok = true,
+            DeviceName = string.IsNullOrEmpty(deviceName)
+                ? LanPeerDiscoveryProtocol.BuildDefaultDeviceName(platform, "")
+                : deviceName,
+            Platform = string.IsNullOrEmpty(platform) ? "desktop" : platform,
+            Mods = items,
+            Error = "",
+        };
+        await WriteModListJsonResponseAsync(stream, dto, ct).ConfigureAwait(false);
+    }
+
+    private async Task HandlePeerModDownloadGetAsync(NetworkStream stream, string rawQuery, CancellationToken ct)
+    {
+        string modsDir;
+        lock (_lifecycleLock)
+        {
+            modsDir = _modsDirectory;
+        }
+
+        string requestedName = ExtractQueryParam(rawQuery, "name").Trim();
+        if (!LanPeerDiscoveryProtocol.IsSafePeerModLeafName(requestedName))
+        {
+            await WriteJsonResponseAsync(stream, 400, "Bad Request", new LanUploadResponseDto
+            {
+                Ok = false,
+                Error = "Mod 文件名非法或包含路径穿越字符",
+            }, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(modsDir) || !Directory.Exists(modsDir))
+        {
+            await WriteJsonResponseAsync(stream, 404, "Not Found", new LanUploadResponseDto
+            {
+                Ok = false,
+                Error = "对方未配置可分享的 Mod 目录",
+            }, ct).ConfigureAwait(false);
+            return;
+        }
+
+        string fullModsDir = Path.GetFullPath(modsDir);
+        string candidatePath = Path.GetFullPath(Path.Combine(fullModsDir, requestedName));
+        if (!ImportStagingQueue.IsPathInsideDirectory(candidatePath, fullModsDir))
+        {
+            await WriteJsonResponseAsync(stream, 400, "Bad Request", new LanUploadResponseDto
+            {
+                Ok = false,
+                Error = "拒绝访问 Mod 目录外的文件",
+            }, ct).ConfigureAwait(false);
+            return;
+        }
+
+        FileInfo info;
+        try
+        {
+            info = new FileInfo(candidatePath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            await WriteJsonResponseAsync(stream, 404, "Not Found", new LanUploadResponseDto
+            {
+                Ok = false,
+                Error = "目标 Mod 文件不可访问",
+            }, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0)
+        {
+            await WriteJsonResponseAsync(stream, 404, "Not Found", new LanUploadResponseDto
+            {
+                Ok = false,
+                Error = "未找到指定的 Mod 压缩包",
+            }, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (info.Length <= 0 || info.Length > MaxShareableModZipBytes)
+        {
+            await WriteJsonResponseAsync(stream, 413, "Content Too Large", new LanUploadResponseDto
+            {
+                Ok = false,
+                Error = "目标 Mod 压缩包体积超出 512 MiB 上限",
+            }, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (!HasZipFileMagic(candidatePath))
+        {
+            await WriteJsonResponseAsync(stream, 400, "Bad Request", new LanUploadResponseDto
+            {
+                Ok = false,
+                Error = "目标文件不是有效的 .zip 压缩包",
+            }, ct).ConfigureAwait(false);
+            return;
+        }
+
+        bool acquiredPullSlot;
+        try
+        {
+            acquiredPullSlot = _pullSlots.Wait(0);
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+        if (!acquiredPullSlot)
+        {
+            await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new LanUploadResponseDto
+            {
+                Ok = false,
+                Error = "当前已有过多设备正在拉取文件，请稍后重试",
+            }, ct).ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            TouchActivity();
+            await WriteFileDownloadResponseAsync(stream, info.Name, candidatePath, info.Length, ct, TouchActivity).ConfigureAwait(false);
+        }
+        finally
+        {
+            try { _pullSlots.Release(); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    internal static List<string> CollectShareableModZipNames(string modsDir)
+    {
+        var names = new List<string>();
+        if (string.IsNullOrWhiteSpace(modsDir) || !Directory.Exists(modsDir))
+            return names;
+        try
+        {
+            string fullRoot = Path.GetFullPath(modsDir);
+            foreach (string fullPath in Directory.EnumerateFiles(fullRoot))
+            {
+                if (names.Count >= MaxShareableModsCount)
+                    break;
+                string leaf = Path.GetFileName(fullPath);
+                if (!LanPeerDiscoveryProtocol.IsSafePeerModLeafName(leaf))
+                    continue;
+                if (!ImportStagingQueue.IsPathInsideDirectory(fullPath, fullRoot))
+                    continue;
+                var info = new FileInfo(fullPath);
+                if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0)
+                    continue;
+                if (info.Length <= 0 || info.Length > MaxShareableModZipBytes)
+                    continue;
+                if (!HasZipFileMagic(fullPath))
+                    continue;
+                names.Add(leaf);
+            }
+            names.Sort(StringComparer.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+        return names;
+    }
+
+    private List<LanPeerModItemDto> BuildShareableModList(string modsDir, CancellationToken ct)
+    {
+        var list = new List<LanPeerModItemDto>();
+        if (string.IsNullOrWhiteSpace(modsDir) || !Directory.Exists(modsDir))
+            return list;
+        string fullRoot = Path.GetFullPath(modsDir);
+        foreach (string leaf in CollectShareableModZipNames(fullRoot))
+        {
+            ct.ThrowIfCancellationRequested();
+            string fullPath = Path.GetFullPath(Path.Combine(fullRoot, leaf));
+            if (!ImportStagingQueue.IsPathInsideDirectory(fullPath, fullRoot))
+                continue;
+            try
+            {
+                var info = new FileInfo(fullPath);
+                if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0 || info.Length <= 0 || info.Length > MaxShareableModZipBytes)
+                    continue;
+                long writeTicks = info.LastWriteTimeUtc.Ticks;
+                string sha;
+                bool hasScripts;
+                if (_modMetaCache.TryGetValue(leaf, out var cached) && cached.Length == info.Length && cached.LastWriteTicks == writeTicks)
+                {
+                    sha = cached.Sha256;
+                    hasScripts = cached.HasScripts;
+                }
+                else
+                {
+                    sha = ComputeFileSha256Hex(fullPath, ct);
+                    ModZipInspectionResult inspect = ModVfs.InspectZipArchive(fullPath);
+                    if (!inspect.Ok || inspect.HasSaveSignature)
+                        continue;
+                    hasScripts = inspect.HasScriptChanges;
+                    _modMetaCache[leaf] = (info.Length, writeTicks, sha, hasScripts);
+                }
+                list.Add(new LanPeerModItemDto
+                {
+                    Name = leaf,
+                    SizeBytes = info.Length,
+                    Sha256 = sha,
+                    HasScripts = hasScripts,
+                });
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+            }
+        }
+        return list;
+    }
+
+    private static bool HasZipFileMagic(string filePath)
+    {
+        try
+        {
+            Span<byte> hdr = stackalloc byte[4];
+            using var fs = new FileStream(filePath, FileMode.Open, System.IO.FileAccess.Read, FileShare.ReadWrite);
+            if (fs.Read(hdr) < 4)
+                return false;
+            return hdr[0] == 0x50 && hdr[1] == 0x4B
+                && ((hdr[2] == 0x03 && hdr[3] == 0x04)
+                    || (hdr[2] == 0x05 && hdr[3] == 0x06)
+                    || (hdr[2] == 0x07 && hdr[3] == 0x08));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static string ComputeFileSha256Hex(string filePath, CancellationToken ct)
+    {
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var fs = new FileStream(filePath, FileMode.Open, System.IO.FileAccess.Read, FileShare.ReadWrite, 65536);
+        byte[] buf = new byte[65536];
+        int read;
+        while ((read = fs.Read(buf, 0, buf.Length)) > 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            sha.AppendData(buf, 0, read);
+        }
+        return Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant();
     }
 
     private async Task HandlePullSavesZipGetAsync(NetworkStream stream, CancellationToken ct)

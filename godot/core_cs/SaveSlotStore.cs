@@ -323,6 +323,39 @@ internal sealed class SaveSlotStore
         }
     }
 
+    public bool PersistRetailMasterVolume(int pct, int frames)
+    {
+        int clamped = Math.Clamp(pct, 1, 120);
+        string path = ResolveSaveTarget(new SaveTarget("save/system.sav"));
+        SaveReadResult read = SaveCodec.ReadWithSource(path);
+        if (read.Status is SaveReadStatus.IoError or SaveReadStatus.CorruptOrInvalid)
+        {
+            _view.SetStatus("system volume save skipped: " + read.Error);
+            return false;
+        }
+        SaveState state = read.State ?? BuildSystemState(frames);
+        WriteSaveAddress(state, new SaveOp { Opcode = 222, Address = Magic.VarBase + 357, Value = clamped });
+        WriteSaveAddress(state, new SaveOp { Opcode = 222, Address = Magic.SysBase + 100, Value = clamped });
+        WriteSaveAddress(state, new SaveOp { Opcode = 222, Address = Magic.SysBase + 101, Value = clamped });
+        WriteSaveAddress(state, new SaveOp { Opcode = 222, Address = Magic.SysBase + 102, Value = clamped });
+        if (!ValidateSaveState(state, out byte[] payload, out string error))
+        {
+            _view.SetStatus("system volume save failed: " + error);
+            return false;
+        }
+        try
+        {
+            SaveCodec.WriteSerialized(path, payload);
+            InvalidateSaveCache(path);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _view.SetStatus("system volume save failed: " + ex.Message);
+            return false;
+        }
+    }
+
     public void LoadSystemData(string path)
     {
         SaveState? state = SaveCodec.Read(path);

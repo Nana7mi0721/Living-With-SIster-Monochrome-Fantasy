@@ -37,6 +37,9 @@ public sealed class LanPeerBeaconDto
     [JsonPropertyName("save_count")]
     public int SaveCount { get; set; }
 
+    [JsonPropertyName("mod_count")]
+    public int ModCount { get; set; }
+
     [JsonPropertyName("ver")]
     public string Version { get; set; } = "";
 }
@@ -58,11 +61,53 @@ public sealed class LanPeerMetaDto
     [JsonPropertyName("save_count")]
     public int SaveCount { get; set; }
 
+    [JsonPropertyName("mod_count")]
+    public int ModCount { get; set; }
+
     [JsonPropertyName("files")]
     public List<string> Files { get; set; } = new();
 
     [JsonPropertyName("ver")]
     public string Version { get; set; } = "";
+}
+
+/// <summary>
+/// AOT-safe Mod metadata item returned by authenticated GET /api/peer/mods.
+/// </summary>
+public sealed class LanPeerModItemDto
+{
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("size_bytes")]
+    public long SizeBytes { get; set; }
+
+    [JsonPropertyName("sha256")]
+    public string Sha256 { get; set; } = "";
+
+    [JsonPropertyName("has_scripts")]
+    public bool HasScripts { get; set; }
+}
+
+/// <summary>
+/// AOT-safe response returned by authenticated GET /api/peer/mods.
+/// </summary>
+public sealed class LanPeerModListDto
+{
+    [JsonPropertyName("ok")]
+    public bool Ok { get; set; }
+
+    [JsonPropertyName("device_name")]
+    public string DeviceName { get; set; } = "";
+
+    [JsonPropertyName("platform")]
+    public string Platform { get; set; } = "";
+
+    [JsonPropertyName("mods")]
+    public List<LanPeerModItemDto> Mods { get; set; } = new();
+
+    [JsonPropertyName("error")]
+    public string Error { get; set; } = "";
 }
 
 public sealed class LanPeerEntry
@@ -73,6 +118,7 @@ public sealed class LanPeerEntry
     public string Ip { get; init; } = "";
     public int HttpPort { get; init; }
     public int SaveCount { get; init; }
+    public int ModCount { get; init; }
     public string Version { get; init; } = "";
     public long LastSeenUtcMs { get; init; }
     public bool IsVerified { get; init; }
@@ -95,6 +141,29 @@ public static class LanPeerDiscoveryProtocol
     public const int MaxDeviceNameLength = 48;
     public const int MaxPlatformLength = 16;
     public const int MaxVersionLength = 24;
+    public const int MaxPeerModLeafLength = 128;
+
+    public static bool IsSafePeerModLeafName(string? rawName)
+    {
+        if (string.IsNullOrWhiteSpace(rawName))
+            return false;
+        string trimmed = rawName.Trim();
+        if (trimmed.Length < 5 || trimmed.Length > MaxPeerModLeafLength)
+            return false;
+        if (!trimmed.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (trimmed.Contains('/') || trimmed.Contains('\\') || trimmed.Contains('\0') || trimmed.Contains(".."))
+            return false;
+        if (trimmed[0] == '.' || trimmed.Contains(':'))
+            return false;
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            char c = trimmed[i];
+            if (char.IsControl(c) || c is '<' or '>' or '"' or '|' or '?' or '*')
+                return false;
+        }
+        return true;
+    }
 
     public static bool IsRfc1918Ipv4(IPAddress? address, bool allowLoopback = false)
     {
@@ -225,6 +294,7 @@ public static class LanPeerDiscoveryProtocol
             Platform = platform,
             HttpPort = beacon.HttpPort,
             SaveCount = Math.Max(0, beacon.SaveCount),
+            ModCount = Math.Max(0, beacon.ModCount),
             Version = SanitizeLabel(beacon.Version, MaxVersionLength),
         };
         byte[] encoded = JsonSerializer.SerializeToUtf8Bytes(clean, LwsmfJsonContext.Default.LanPeerBeaconDto);
@@ -254,7 +324,7 @@ public static class LanPeerDiscoveryProtocol
                 return false;
             if (raw.HttpPort < 1 || raw.HttpPort > 65535)
                 return false;
-            if (raw.SaveCount < 0)
+            if (raw.SaveCount < 0 || raw.ModCount < 0)
                 return false;
 
             string platform = NormalizePlatform(raw.Platform);
@@ -271,6 +341,7 @@ public static class LanPeerDiscoveryProtocol
                 Platform = platform,
                 HttpPort = raw.HttpPort,
                 SaveCount = raw.SaveCount,
+                ModCount = raw.ModCount,
                 Version = SanitizeLabel(raw.Version, MaxVersionLength),
             };
             return true;
@@ -403,6 +474,7 @@ public sealed class LanPeerRegistry
                 Ip = normIp,
                 HttpPort = beacon.HttpPort,
                 SaveCount = Math.Max(0, beacon.SaveCount),
+                ModCount = Math.Max(0, beacon.ModCount),
                 Version = LanPeerDiscoveryProtocol.SanitizeLabel(beacon.Version, LanPeerDiscoveryProtocol.MaxVersionLength),
                 LastSeenUtcMs = nowUtcMs,
                 IsVerified = effectiveVerified,
@@ -457,6 +529,7 @@ public sealed class LanPeerRegistry
         Ip = src.Ip,
         HttpPort = src.HttpPort,
         SaveCount = src.SaveCount,
+        ModCount = src.ModCount,
         Version = src.Version,
         LastSeenUtcMs = src.LastSeenUtcMs,
         IsVerified = verified,

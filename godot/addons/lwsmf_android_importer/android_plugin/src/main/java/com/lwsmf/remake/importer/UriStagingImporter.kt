@@ -71,14 +71,29 @@ internal object UriStagingImporter {
         return collected.toList()
     }
 
+    data class ImportOutcome(
+        val batch: StagingSecurityPolicy.ImportBatchPayload?,
+        val errorMessage: String = "",
+    )
+
     fun importFromIntent(
         context: Context,
         intent: Intent,
         source: String,
+        mode: StagingSecurityPolicy.ImportMode = StagingSecurityPolicy.ImportMode.SAVE,
     ): StagingSecurityPolicy.ImportBatchPayload? {
+        return importFromIntentDetailed(context, intent, source, mode).batch
+    }
+
+    fun importFromIntentDetailed(
+        context: Context,
+        intent: Intent,
+        source: String,
+        mode: StagingSecurityPolicy.ImportMode = StagingSecurityPolicy.ImportMode.SAVE,
+    ): ImportOutcome {
         val rawUris = extractUrisFromIntent(intent)
         if (rawUris.isEmpty()) {
-            return null
+            return ImportOutcome(null, "未选择任何文件")
         }
 
         val appCtx = context.applicationContext
@@ -91,11 +106,11 @@ internal object UriStagingImporter {
         val batchDir = File(stagingRoot, batchId)
         if (!batchDir.mkdirs() && !batchDir.isDirectory) {
             Log.e(TAG, "Failed to create staging batch directory: ${batchDir.absolutePath}")
-            return null
+            return ImportOutcome(null, "创建临时暂存目录失败")
         }
         if (!StagingSecurityPolicy.isWithinDirectory(batchDir, stagingRoot)) {
             batchDir.deleteRecursively()
-            return null
+            return ImportOutcome(null, "临时暂存目录路径非法")
         }
 
         val selfAuthorities = collectSelfAuthorities(appCtx)
@@ -137,6 +152,7 @@ internal object UriStagingImporter {
                 batchDir = batchDir,
                 currentBatchBytes = batchBytes,
                 warnings = warnings,
+                mode = mode,
             )
             if (entry != null) {
                 stagedFiles.add(entry)
@@ -146,7 +162,8 @@ internal object UriStagingImporter {
 
         if (stagedFiles.isEmpty()) {
             batchDir.deleteRecursively()
-            return null
+            val reason = warnings.firstOrNull()?.takeIf { it.isNotBlank() } ?: "所选文件未通过安全校验"
+            return ImportOutcome(null, reason)
         }
 
         val payload = StagingSecurityPolicy.ImportBatchPayload(
@@ -166,9 +183,9 @@ internal object UriStagingImporter {
         } catch (e: IOException) {
             batchDir.deleteRecursively()
             runCatching { Log.w(TAG, "Aborted staging queue append due to I/O error", e) }
-            return null
+            return ImportOutcome(null, "写入暂存队列失败，请重试")
         }
-        return payload
+        return ImportOutcome(payload, "")
     }
 
     internal fun appendBatchLocked(
@@ -329,6 +346,7 @@ internal object UriStagingImporter {
         batchDir: File,
         currentBatchBytes: Long,
         warnings: MutableList<String>,
+        mode: StagingSecurityPolicy.ImportMode = StagingSecurityPolicy.ImportMode.SAVE,
     ): StagingSecurityPolicy.StagedFileEntry? {
         val resolver = context.contentResolver
         val declaredMime = try {
@@ -337,17 +355,21 @@ internal object UriStagingImporter {
             null
         } ?: intentMime?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
 
+        val isModMode = mode == StagingSecurityPolicy.ImportMode.MOD
         val meta = queryUriMetadata(context, uri)
         val safeName = StagingSecurityPolicy.sanitizeDisplayName(meta.displayName, index, declaredMime)
-        val preflightUpperBound = StagingSecurityPolicy.MAX_SINGLE_ZIP_BYTES
-        val remainingBatchBudget = StagingSecurityPolicy.MAX_BATCH_BYTES - currentBatchBytes
+        val preflightUpperBound = if (isModMode) StagingSecurityPolicy.MAX_MOD_ZIP_BYTES else StagingSecurityPolicy.MAX_SINGLE_ZIP_BYTES
+        val batchCapBytes = if (isModMode) StagingSecurityPolicy.MAX_MOD_ZIP_BYTES else StagingSecurityPolicy.MAX_BATCH_BYTES
+        val remainingBatchBudget = batchCapBytes - currentBatchBytes
+        val spaceRatioLabel = if (isModMode) "1.25" else "2.5"
+        val maxMiB = preflightUpperBound / (1024L * 1024L)
 
         if (meta.declaredSize > preflightUpperBound) {
-            warnings.add("文件 $safeName 超过单文件大小上限 (${preflightUpperBound / (1024 * 1024)} MiB)")
+            warnings.add("文件超过 $maxMiB MiB 上限：$safeName")
             return null
         }
         if (meta.declaredSize > 0L && meta.declaredSize > remainingBatchBudget) {
-            warnings.add("文件 $safeName 超出单批次 256 MiB 总额限制")
+            warnings.add("文件 $safeName 超出单批次 $maxMiB MiB 总额限制")
             return null
         }
 
@@ -356,8 +378,8 @@ internal object UriStagingImporter {
         } catch (_: Exception) {
             -1L
         }
-        if (!StagingSecurityPolicy.hasEnoughDiskSpace(availableBytes, meta.declaredSize)) {
-            warnings.add("设备可用存储空间不足（需 >= 2.5 倍文件大小）")
+        if (!StagingSecurityPolicy.hasEnoughDiskSpace(availableBytes, meta.declaredSize, mode)) {
+            warnings.add("可用存储空间不足（需 >= $spaceRatioLabel 倍文件大小）")
             return null
         }
 
@@ -389,11 +411,11 @@ internal object UriStagingImporter {
             val afdLen = afdToClose?.length ?: -1L
             if (meta.declaredSize <= 0L && afdLen > 0L) {
                 if (afdLen > preflightUpperBound || afdLen > remainingBatchBudget) {
-                    warnings.add("文件 $safeName 超过大小限制")
+                    warnings.add("文件超过 $maxMiB MiB 上限：$safeName")
                     return null
                 }
-                if (!StagingSecurityPolicy.hasEnoughDiskSpace(availableBytes, afdLen)) {
-                    warnings.add("设备可用存储空间不足（需 >= 2.5 倍文件大小）")
+                if (!StagingSecurityPolicy.hasEnoughDiskSpace(availableBytes, afdLen, mode)) {
+                    warnings.add("可用存储空间不足（需 >= $spaceRatioLabel 倍文件大小）")
                     return null
                 }
             }
@@ -403,7 +425,7 @@ internal object UriStagingImporter {
             val headCapture = ByteArray(MAGIC_HEAD_BYTES)
             var headLen = 0
             var totalBytes = 0L
-            var enforcedFileLimit = StagingSecurityPolicy.MAX_SINGLE_SAVE_BYTES
+            var enforcedFileLimit = if (isModMode) StagingSecurityPolicy.MAX_MOD_ZIP_BYTES else StagingSecurityPolicy.MAX_SINGLE_SAVE_BYTES
             var magicLimitChecked = false
 
             FileOutputStream(destFile).use { out ->
@@ -419,8 +441,11 @@ internal object UriStagingImporter {
                     }
                     if (!magicLimitChecked && headLen >= 4) {
                         val headPrefix = headCapture.copyOf(4)
-                        enforcedFileLimit = StagingSecurityPolicy.maxBytesForHead(headPrefix)
+                        enforcedFileLimit = StagingSecurityPolicy.maxBytesForHead(headPrefix, mode)
                         magicLimitChecked = true
+                        if (isModMode && enforcedFileLimit <= 0L) {
+                            throw InvalidModZipException("不是有效的 .zip 压缩包：$safeName")
+                        }
                         if (meta.declaredSize > enforcedFileLimit || afdLen > enforcedFileLimit) {
                             throw LimitExceededException("exceeded_size_cap")
                         }
@@ -443,11 +468,23 @@ internal object UriStagingImporter {
 
             val headSlice = if (headLen == MAGIC_HEAD_BYTES) headCapture else headCapture.copyOf(headLen)
             val magic = StagingSecurityPolicy.detectMagic(headSlice, destFile.name)
-            if (magic == "zip") {
+            if (isModMode) {
+                if (magic != "zip") {
+                    destFile.delete()
+                    warnings.add("不是有效的 .zip 压缩包：$safeName")
+                    return null
+                }
+                val zipErr = StagingSecurityPolicy.validateModZipArchiveSafety(destFile)
+                if (zipErr != null) {
+                    destFile.delete()
+                    warnings.add("${StagingSecurityPolicy.formatStagingErrorReason(zipErr, mode)}：$safeName")
+                    return null
+                }
+            } else if (magic == "zip") {
                 val zipErr = StagingSecurityPolicy.validateZipArchiveSafety(destFile)
                 if (zipErr != null) {
                     destFile.delete()
-                    warnings.add("压缩包安全校验未通过 ($zipErr): $safeName")
+                    warnings.add("${StagingSecurityPolicy.formatStagingErrorReason(zipErr, mode)}：$safeName")
                     return null
                 }
             }
@@ -460,9 +497,14 @@ internal object UriStagingImporter {
                 sizeBytes = totalBytes,
                 sha256 = shaHex,
             )
+        } catch (e: InvalidModZipException) {
+            destFile.delete()
+            warnings.add(e.message ?: "不是有效的 .zip 压缩包：$safeName")
+            return null
         } catch (_: LimitExceededException) {
             destFile.delete()
-            warnings.add("文件 $safeName 超过 256 MiB / 32 MiB 大小限制，已中止并清理半成品")
+            val limitMsg = if (isModMode) "文件超过 $maxMiB MiB 上限：$safeName" else "文件 $safeName 超过 256 MiB / 32 MiB 大小限制，已中止并清理半成品"
+            warnings.add(limitMsg)
             return null
         } catch (e: Exception) {
             destFile.delete()
@@ -541,4 +583,5 @@ internal object UriStagingImporter {
     }
 
     private class LimitExceededException(message: String) : Exception(message)
+    private class InvalidModZipException(message: String) : Exception(message)
 }
