@@ -1,0 +1,1277 @@
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Lwsmf.Core;
+using Xunit;
+using static Lwsmf.Core.Tests.AuditTestFixtures;
+
+namespace Lwsmf.Core.Tests;
+
+public sealed class SaveAndVmSecurityTests
+{
+    [Fact]
+    public void CoroutineDegradation_ClearsDanglingParentIdAndChildWait_AndPassesValidate()
+    {
+        string tmp = CreateTempDir("coroutine_degradation");
+        try
+        {
+            string programsPath = Path.Combine(tmp, "programs.json");
+            File.WriteAllText(programsPath, """
+            {
+              "common_events": [
+                {
+                  "id": 10,
+                  "title": "ValidCE10",
+                  "slots": [
+                    { "op": 180, "params": [10], "strings": [] }
+                  ]
+                },
+                {
+                  "id": 11,
+                  "title": "ValidCE11",
+                  "slots": [
+                    { "op": 180, "params": [10], "strings": [] }
+                  ]
+                }
+              ],
+              "maps": [
+                {
+                  "id": 1005,
+                  "file": "SampleMapA.mps",
+                  "width": 10,
+                  "height": 10,
+                  "events": []
+                }
+              ]
+            }
+            """);
+
+            string saveDir = Path.Combine(tmp, "saves");
+            Directory.CreateDirectory(saveDir);
+            string slot1Path = Path.Combine(saveDir, "save_01.json");
+            string degradedSlotPath = Path.Combine(saveDir, "save_02.json");
+
+            var state = new SaveState
+            {
+                MapId = 1005,
+                MapFile = "SampleMapA.mps",
+                Instances =
+                {
+                    new SavedInstance
+                    {
+                        Id = 1,
+                        EventId = 999,
+                        Kind = "ce",
+                        Pc = 0,
+                        WaitKind = (int)WaitStateKind.Child,
+                        WaitChild = 2,
+                    },
+                    new SavedInstance
+                    {
+                        Id = 2,
+                        ParentId = 1,
+                        EventId = 10,
+                        Kind = "ce",
+                        Pc = 0,
+                        WaitKind = (int)WaitStateKind.Child,
+                        WaitChild = 3,
+                    },
+                    new SavedInstance
+                    {
+                        Id = 3,
+                        ParentId = 2,
+                        EventId = 998,
+                        Kind = "ce",
+                        Pc = 0,
+                    },
+                    new SavedInstance
+                    {
+                        Id = 4,
+                        ParentId = 2,
+                        EventId = 10,
+                        Kind = "ce",
+                        Pc = 0,
+                    },
+                    new SavedInstance
+                    {
+                        Id = 5,
+                        EventId = 10,
+                        Kind = "ce",
+                        Pc = 99,
+                    },
+                    new SavedInstance
+                    {
+                        Id = 6,
+                        ParentId = 5,
+                        EventId = 11,
+                        Kind = "ce",
+                        Pc = 0,
+                    },
+                }
+            };
+            Assert.True(SaveCodec.Validate(state));
+            SaveCodec.Write(degradedSlotPath, state);
+
+            var vm = new TestVmSession();
+            foreach (var kv in ProgramLoader.LoadCommonEvents(programsPath))
+                vm.Vm.RegisterProgram(kv.Value);
+            var view = new TestGameView();
+            var session = new GameSession(vm, view, programsPath, slot1Path);
+
+            Assert.True(session.LoadGameFrom(degradedSlotPath));
+            Assert.False(string.IsNullOrEmpty(session.LastLoadWarning));
+
+            Instance? inst2 = vm.Vm.FindInstance(2);
+            Instance? inst4 = vm.Vm.FindInstance(4);
+            Instance? inst6 = vm.Vm.FindInstance(6);
+            Assert.NotNull(inst2);
+            Assert.NotNull(inst4);
+            Assert.NotNull(inst6);
+            Assert.Null(inst2!.ParentId);
+            Assert.Equal(WaitStateKind.None, inst2.Wait.Kind);
+            Assert.True(inst2.JustResumedFromChild);
+            Assert.Equal(2, inst4!.ParentId);
+            Assert.Null(inst6!.ParentId);
+
+            SaveState? rebuilt = session.BuildSaveState();
+            Assert.NotNull(rebuilt);
+            Assert.True(SaveCodec.Validate(rebuilt!));
+
+            string reSavedPath = Path.Combine(saveDir, "save_03.json");
+            Assert.True(session.SaveGameTo(reSavedPath, 3));
+            Assert.NotNull(SaveCodec.Read(reSavedPath));
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SaveSlotStore_TransientIoError_DoesNotPoisonSaveReadCache()
+    {
+        string tmp = CreateTempDir("save_cache_io");
+        try
+        {
+            string savePath = Path.Combine(tmp, "save_01.json");
+            var state = new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", PlayFrames = 321 };
+            state.Vars.AddRange(new[] { 0, 42 });
+            SaveCodec.Write(savePath, state);
+
+            var vm = new TestVmSession();
+            var view = new TestGameView();
+            var store = new SaveSlotStore(vm, view, savePath);
+
+            // Simulate transient exclusive OS/AV lock while file stamp remains intact.
+            using (var locked = new FileStream(savePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                SaveSlotStore.CachedSaveEntry lockedEntry = store.ReadCachedSave(savePath);
+                Assert.False(lockedEntry.Exists);
+                Assert.Null(lockedEntry.State);
+            }
+
+            SaveSlotStore.CachedSaveEntry retried = store.ReadCachedSave(savePath);
+            Assert.True(retried.Exists);
+            Assert.NotNull(retried.State);
+            Assert.Equal(321L, retried.State!.PlayFrames);
+            Assert.Equal(42, retried.State.Vars[1]);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void RetailSaveTransfer_ImportSystemSaveFile_TransientLockAndCorruptPreserveSystemJson()
+    {
+        string tmp = CreateTempDir("system_import_preserve");
+        try
+        {
+            string programsPath = Path.Combine(tmp, "programs.json");
+            File.WriteAllText(programsPath, """
+            {
+              "common_events": [],
+              "maps": [ { "id": 1005, "file": "SampleMapA.mps", "width": 10, "height": 10, "events": [] } ]
+            }
+            """);
+            string saveDir = Path.Combine(tmp, "saves");
+            Directory.CreateDirectory(saveDir);
+            string slot1Path = Path.Combine(saveDir, "save_01.json");
+            string systemPath = Path.Combine(saveDir, "System.json");
+
+            var existingSystem = new SaveState { MapId = 0, PlayFrames = 555 };
+            while (existingSystem.Vars.Count <= 50) existingSystem.Vars.Add(0);
+            existingSystem.Vars[50] = 777;
+            SaveCodec.Write(systemPath, existingSystem);
+
+            string commonPath = Path.Combine(tmp, "common.rpgsave");
+            string hboxCommonJson = "{\"gameVariables\":{\"@\":\"Game_Variables\",\"_data\":[null,1,2,3]}}";
+            File.WriteAllText(commonPath, LzStringCodec.CompressToBase64(hboxCommonJson));
+
+            var vm = new TestVmSession();
+            var view = new TestGameView();
+            var store = new SaveSlotStore(vm, view, slot1Path);
+            var transfer = new RetailSaveTransfer(vm, programsPath, store);
+
+            using (var locked = new FileStream(systemPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Assert.False(transfer.ImportSystemSaveFile(commonPath, "System.json", out string lockErr));
+                Assert.False(string.IsNullOrEmpty(lockErr));
+            }
+            SaveState? afterLock = SaveCodec.Read(systemPath);
+            Assert.NotNull(afterLock);
+            Assert.Equal(777, afterLock!.Vars[50]);
+
+            string corruptText = "{corrupt_system_json";
+            File.WriteAllText(systemPath, corruptText);
+            Assert.False(transfer.ImportSystemSaveFile(commonPath, "System.json", out string corruptErr));
+            Assert.False(string.IsNullOrEmpty(corruptErr));
+            Assert.Equal(corruptText, File.ReadAllText(systemPath));
+
+            File.Delete(systemPath);
+            Assert.True(transfer.ImportSystemSaveFile(commonPath, "System.json", out string okErr), okErr);
+            SaveState? created = SaveCodec.Read(systemPath);
+            Assert.NotNull(created);
+            Assert.Equal(SaveFormatIds.HboxRmmv, created!.SourceFormat);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void GameDatabase_IsTextDestination_CoversCself5To9AndSysStr()
+    {
+        Assert.True(GameDatabase.IsTextDestination(Magic.StrBase));
+        Assert.True(GameDatabase.IsTextDestination(Magic.StrBase + 50));
+        Assert.True(GameDatabase.IsTextDestination(Magic.SelfBase + 5));
+        Assert.True(GameDatabase.IsTextDestination(Magic.SelfBase + 9));
+        Assert.True(GameDatabase.IsTextDestination(Magic.SelfBase + 605));
+        Assert.True(GameDatabase.IsTextDestination(Magic.SelfBase + 609));
+        Assert.True(GameDatabase.IsTextDestination(Magic.SysBase + Magic.SysStrOffset));
+        Assert.True(GameDatabase.IsTextDestination(Magic.SysBase + Magic.SysStrOffset + 12));
+
+        Assert.False(GameDatabase.IsTextDestination(null));
+        Assert.False(GameDatabase.IsTextDestination(Magic.SelfBase));
+        Assert.False(GameDatabase.IsTextDestination(Magic.SelfBase + 4));
+        Assert.False(GameDatabase.IsTextDestination(Magic.SelfBase + 604));
+        Assert.False(GameDatabase.IsTextDestination(Magic.VarBase + 5));
+        Assert.False(GameDatabase.IsTextDestination(Magic.SysBase + 5));
+
+        var db = GameDatabase.CreateFromContainers(null, null, null);
+        DbValue? cself5Read = db.Read(new DbOp
+        {
+            Container = DbContainer.CData,
+            Direction = DbDirection.Read,
+            DbType = 0,
+            DataId = GameDatabase.ExtensionRowBase,
+            ItemId = 0,
+            Destination = Magic.SelfBase + 5
+        });
+        Assert.NotNull(cself5Read);
+        Assert.True(cself5Read!.IsString);
+
+        DbValue? sysStrRead = db.Read(new DbOp
+        {
+            Container = DbContainer.CData,
+            Direction = DbDirection.Read,
+            DbType = 0,
+            DataId = GameDatabase.ExtensionRowBase,
+            ItemId = 0,
+            Destination = Magic.SysBase + Magic.SysStrOffset + 3
+        });
+        Assert.NotNull(sysStrRead);
+        Assert.True(sysStrRead!.IsString);
+    }
+
+    [Fact]
+    public void ProgramLoader_CapsExcessivePageAndPageCount()
+    {
+        string tmp = CreateTempDir("program_page_caps");
+        try
+        {
+            string path1 = Path.Combine(tmp, "bad_count.json");
+            File.WriteAllText(path1, """
+            {
+              "common_events": [],
+              "maps": [
+                {
+                  "id": 1,
+                  "file": "M1.mps",
+                  "width": 10,
+                  "height": 10,
+                  "events": [
+                    { "id": 1, "page": 0, "page_count": 500000000, "slots": [] }
+                  ]
+                }
+              ]
+            }
+            """);
+            Assert.Throws<InvalidDataException>(() => ProgramLoader.LoadMap(path1, "M1.mps", 1));
+
+            string path2 = Path.Combine(tmp, "bad_index.json");
+            File.WriteAllText(path2, """
+            {
+              "common_events": [],
+              "maps": [
+                {
+                  "id": 1,
+                  "file": "M1.mps",
+                  "width": 10,
+                  "height": 10,
+                  "events": [
+                    { "id": 1, "page": 500000000, "page_count": 1, "slots": [] }
+                  ]
+                }
+              ]
+            }
+            """);
+            Assert.Throws<InvalidDataException>(() => ProgramLoader.LoadMap(path2, "M1.mps", 1));
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Opcode122_CapsSingleStringLength()
+    {
+        var vm = new EventVm();
+        string chunk = new string('A', 4096);
+        vm.Vars.SetStr(0, chunk);
+        vm.Vars.SetStr(1, new string('B', 2048));
+
+        var prog = new Program
+        {
+            Id = 1,
+            Title = "StrCap",
+            Slots =
+            {
+                Slot.Command(122, new[] { Magic.StrBase + 0, 0x0101, Magic.StrBase + 0 }),
+                Slot.Command(122, new[] { Magic.StrBase + 1, 0x0900 }, new[] { "B", new string('C', 2048) }),
+                Slot.Command(172)
+            }
+        };
+        vm.RegisterProgram(prog);
+        for (int i = 0; i < 12; i++)
+        {
+            vm.CreateInstance(1);
+            vm.StepFrame();
+        }
+
+        Assert.True(vm.Vars.GetStr(0).Length <= EventVm.MaxStringChars);
+        Assert.Equal(EventVm.MaxStringChars, vm.Vars.GetStr(0).Length);
+        Assert.True(vm.Vars.GetStr(1).Length <= EventVm.MaxStringChars);
+        Assert.Equal(EventVm.MaxStringChars, vm.Vars.GetStr(1).Length);
+    }
+
+    [Fact]
+    public void SaveBatchTransaction_RedactsLogsAndPropagatesRollbackFailure()
+    {
+        string tmp = CreateTempDir("tx_rollback");
+        try
+        {
+            string fileA = Path.Combine(tmp, "save_01.json");
+            string fileB = Path.Combine(tmp, "System.json");
+            SaveCodec.Write(fileA, new SaveState { MapId = 1005, LeaderX = 1 });
+            SaveCodec.Write(fileB, new SaveState { MapId = 0, PlayFrames = 2 });
+
+            var tx = new SaveBatchTransaction();
+            tx.StageSave(fileA, new SaveState { MapId = 1005, LeaderX = 99 });
+            tx.StageSave(fileB, new SaveState { MapId = 0, PlayFrames = 88 });
+
+            TextWriter origErr = Console.Error;
+            using var capturedErr = new StringWriter();
+            Console.SetError(capturedErr);
+            try
+            {
+                IOException ex = Assert.Throws<IOException>(() =>
+                    tx.Commit(onBeforeCommit: target =>
+                    {
+                        if (string.Equals(Path.GetFileName(target), "System.json", StringComparison.OrdinalIgnoreCase))
+                        {
+                            foreach (string bak in Directory.GetFiles(tmp, "*.txbak.*"))
+                                File.Delete(bak);
+                            throw new IOException("simulated commit failure");
+                        }
+                    }));
+
+                Assert.Contains("rollback failed", ex.Message, StringComparison.OrdinalIgnoreCase);
+                Assert.IsType<AggregateException>(ex.InnerException);
+            }
+            finally
+            {
+                Console.SetError(origErr);
+            }
+
+            string errLog = capturedErr.ToString();
+            Assert.Contains("save_01.json", errLog);
+            Assert.DoesNotContain(tmp, errLog, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void LegacySaveImporter_RejectsVariableDatabaseExceedingMaxTotalDbCells()
+    {
+        byte[] baseEncrypted = LegacySaveExporter.ExportSaveState(new SaveState());
+        byte[] basePlain = LegacySaveImporter.Decrypt(baseEncrypted);
+
+        Assert.Equal((byte)0x6F, basePlain[^7]);
+        Assert.Equal((byte)0x19, basePlain[^1]);
+
+        int prefixLen = basePlain.Length - 7;
+        const int typeCount = 6;
+        const int fieldsPerType = 100;
+        const int rowsPerType = 1000;
+
+        using var ms = new MemoryStream(prefixLen + 4_000_000);
+        using var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+        bw.Write(basePlain, 0, prefixLen);
+        bw.Write((byte)0x6F);
+        bw.Write((uint)typeCount);
+
+        byte[] zeroCellRow = new byte[fieldsPerType * 4];
+        for (int t = 0; t < typeCount; t++)
+        {
+            bw.Write(fieldsPerType);
+            for (int f = 0; f < fieldsPerType; f++)
+                bw.Write(0u);
+            bw.Write((uint)rowsPerType);
+            for (int row = 0; row < rowsPerType; row++)
+                bw.Write(zeroCellRow);
+        }
+        bw.Write((byte)0);
+        bw.Write((byte)0x19);
+        bw.Flush();
+
+        byte[] craftedPlain = ms.ToArray();
+        byte checksum = 0;
+        for (int i = 0x14; i < craftedPlain.Length; i++)
+            checksum = unchecked((byte)(checksum + craftedPlain[i]));
+        craftedPlain[2] = checksum;
+
+        byte[] craftedEncrypted = LegacySaveImporter.Decrypt(craftedPlain);
+        Assert.Throws<InvalidDataException>(() => LegacySaveImporter.ImportBytes(craftedEncrypted, 0, rejectBadChecksum: true));
+    }
+
+    [Fact]
+    public void Hbox21SlotBundleProbeAndGlobalImport_Enforce32MiBBudget()
+    {
+        string slotPadding = new string('A', 860_000);
+        string slotPayload = LzStringCodec.CompressToBase64("{\"variables\":{\"@\":\"Game_Variables\",\"_data\":[null,1]},\"pad\":\"" + slotPadding + "\"}");
+        string commonPayload = LzStringCodec.CompressToBase64("{\"gameVariables\":{\"_data\":[null,1]},\"pad\":\"" + slotPadding + "\"}");
+
+        var sb = new StringBuilder("{");
+        for (int s = 1; s <= 20; s++)
+        {
+            if (s > 1) sb.Append(',');
+            sb.Append($"\"RPG File{s}\":\"{slotPayload}\"");
+        }
+        sb.Append($",\"RPG Common\":\"{commonPayload}\"");
+        sb.Append('}');
+
+        byte[] bundleUtf8 = Encoding.UTF8.GetBytes(sb.ToString());
+        var (adapter, probe) = SaveFormatRegistry.Probe(bundleUtf8);
+        Assert.Null(adapter);
+        Assert.Equal(SaveMatch.None, probe.Match);
+
+        string tmp = CreateTempDir("hbox_global_budget");
+        try
+        {
+            string programsPath = Path.Combine(tmp, "programs.json");
+            File.WriteAllText(programsPath, """
+            {
+              "common_events": [],
+              "maps": [ { "id": 1005, "file": "SampleMapA.mps", "width": 10, "height": 10, "events": [] } ]
+            }
+            """);
+            string saveDir = Path.Combine(tmp, "saves");
+            Directory.CreateDirectory(saveDir);
+            var vm = new TestVmSession();
+            var view = new TestGameView();
+            var store = new SaveSlotStore(vm, view, Path.Combine(saveDir, "save_01.json"));
+            var transfer = new RetailSaveTransfer(vm, programsPath, store);
+
+            string globalPad = new string('G', 3_200_000);
+            string globalPayload = LzStringCodec.CompressToBase64("[null,{\"playtime\":10,\"pad\":\"" + globalPad + "\"}]");
+            string bigSlotPad = new string('B', 3_400_000);
+            string bigSlotPayload = LzStringCodec.CompressToBase64("{\"variables\":{\"@\":\"Game_Variables\",\"_data\":[null,1]},\"pad\":\"" + bigSlotPad + "\"}");
+
+            var gb = new StringBuilder("{");
+            gb.Append($"\"RPG Global\":\"{globalPayload}\"");
+            for (int s = 1; s <= 4; s++)
+                gb.Append($",\"RPG File{s}\":\"{bigSlotPayload}\"");
+            gb.Append('}');
+
+            string bundlePath = Path.Combine(tmp, "global_budget_bundle.json");
+            File.WriteAllText(bundlePath, gb.ToString());
+            Assert.False(transfer.ImportHboxBundleToSaveDir(bundlePath, out _, out string err));
+            Assert.Contains("budget", err, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SaveProbeAndValidateRetailSave_HandleLockedAndMissingFilesCleanly()
+    {
+        string tempDir = CreateTempDir("locked_save_probe");
+        try
+        {
+            string lockedPath = Path.Combine(tempDir, "locked.sav");
+            File.WriteAllBytes(lockedPath, new byte[] { 1, 2, 3, 4 });
+            using var lockStream = new FileStream(lockedPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+
+            string json = GameSession.ProbeSaveFile(lockedPath);
+            Assert.Contains("\"ok\":false", json, StringComparison.Ordinal);
+
+            Assert.False(GameSession.ValidateRetailSave(lockedPath, out string err));
+            Assert.False(string.IsNullOrWhiteSpace(err));
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    [Fact]
+    public void TextExpander_NestedLongStringExpansion_CappedAtMaxExpandedChars()
+    {
+        var vars = new Variables();
+        string chunk = new string('A', 600_000);
+        vars.SetStr(1, chunk);
+        vars.SetStr(2, "\\s[1]\\s[1]");
+        vars.SetStr(3, "\\s[2]\\s[2]");
+
+        var inst = new Instance
+        {
+            Id = 1,
+            EventId = 1,
+            Program = new Program { Id = 1, Title = "test", SelfBase = Program.CommonSelfBase }
+        };
+
+        string expanded = TextExpander.Expand("\\s[3]", inst, vars);
+        Assert.Equal(TextExpander.MaxExpandedChars, expanded.Length);
+        Assert.True(expanded.Length <= EventVm.MaxStringChars);
+    }
+
+    [Fact]
+    public void LegacySaveExporter_NumericColumnAtOrAbove2000_ThrowsInvalidDataException()
+    {
+        var badState = new SaveState
+        {
+            DbOverlays = new SavedDbOverlays
+            {
+                Nums = new List<SavedDbNumCell>
+                {
+                    new()
+                    {
+                        Container = (int)DbContainer.CData,
+                        Type = 0,
+                        Row = 0,
+                        Column = 2000,
+                        Value = 42
+                    }
+                }
+            }
+        };
+
+        Assert.Throws<InvalidDataException>(() => LegacySaveExporter.ExportSaveState(badState));
+
+        var okState = new SaveState
+        {
+            DbOverlays = new SavedDbOverlays
+            {
+                Nums = new List<SavedDbNumCell>
+                {
+                    new()
+                    {
+                        Container = (int)DbContainer.CData,
+                        Type = 0,
+                        Row = 0,
+                        Column = 1999,
+                        Value = 42
+                    }
+                }
+            }
+        };
+
+        byte[] exported = LegacySaveExporter.ExportSaveState(okState);
+        Assert.NotEmpty(exported);
+    }
+
+    [Fact]
+    public void GameSession_CorruptMainWithNewerMtime_UsesBackupTimestampForBgAndRecovery()
+    {
+        string tmp = CreateTempDir("backup_timestamp");
+        try
+        {
+            string programsPath = Path.Combine(tmp, "programs.json");
+            File.WriteAllText(programsPath, """
+            {
+              "common_events": [],
+              "maps": [ { "id": 1005, "file": "SampleMapA.mps", "width": 10, "height": 10, "events": [] } ]
+            }
+            """);
+
+            string saveDir = Path.Combine(tmp, "saves");
+            Directory.CreateDirectory(saveDir);
+            string slot1Path = Path.Combine(saveDir, "save_01.json");
+            string slot2Path = Path.Combine(saveDir, "save_02.json");
+            string bgPath = Path.Combine(saveDir, GameSession.BgResumeFileName);
+
+            var vm = new TestVmSession();
+            var view = new TestGameView();
+            var session = new GameSession(vm, view, programsPath, slot1Path);
+
+            var bgOldState = new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", SavedAt = "2026-12-01T10:00:00Z", Vars = new List<int> { 0, 100 } };
+            var slot2State = new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", SavedAt = "2026-12-01T11:00:00Z", Vars = new List<int> { 0, 200 } };
+            SaveCodec.Write(bgPath + ".bak", bgOldState);
+            File.WriteAllText(bgPath, "{corrupt json");
+            SaveCodec.Write(slot2Path, slot2State);
+
+            File.SetLastWriteTimeUtc(bgPath + ".bak", new DateTime(2026, 12, 1, 10, 0, 0, DateTimeKind.Utc));
+            File.SetLastWriteTimeUtc(bgPath, new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc));
+            File.SetLastWriteTimeUtc(slot2Path, new DateTime(2026, 12, 1, 11, 0, 0, DateTimeKind.Utc));
+
+            Assert.False(session.HasNewerBgResume());
+
+            File.Delete(bgPath);
+            File.Delete(bgPath + ".bak");
+
+            var slot1OldState = new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", SavedAt = "2026-12-01T10:00:00Z", Vars = new List<int> { 0, 111 } };
+            SaveCodec.Write(slot1Path + ".bak", slot1OldState);
+            File.WriteAllText(slot1Path, "{corrupt json");
+            File.SetLastWriteTimeUtc(slot1Path + ".bak", new DateTime(2026, 12, 1, 10, 0, 0, DateTimeKind.Utc));
+            File.SetLastWriteTimeUtc(slot1Path, new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc));
+
+            Assert.True(session.LoadLatestRecoverySave());
+            Assert.Equal(200, vm.Vm.Vars.Get(1));
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SaveCodec_Validate_RejectsMaxIntInstanceId_NegativePlayFrames_NegativeMapId_AndOutOfRangeReturnTo()
+    {
+        static SaveState BaseState() => new()
+        {
+            Schema = SaveState.SchemaName,
+            SchemaVersion = SaveState.SchemaVersionNumber,
+            MapId = 1,
+            MapFile = "SampleMapA.mps",
+            PlayFrames = 120
+        };
+
+        Assert.True(SaveCodec.Validate(BaseState()));
+
+        SaveState maxIdState = BaseState();
+        maxIdState.Instances.Add(new SavedInstance { Id = int.MaxValue, EventId = 1, Kind = "ce", Pc = 0 });
+        Assert.False(SaveCodec.Validate(maxIdState));
+        Assert.Null(SaveCodec.FromJson(SaveCodec.ToJson(maxIdState)));
+
+        SaveState zeroIdState = BaseState();
+        zeroIdState.Instances.Add(new SavedInstance { Id = 0, EventId = 1, Kind = "ce", Pc = 0 });
+        Assert.False(SaveCodec.Validate(zeroIdState));
+
+        SaveState negPlayFrames = BaseState();
+        negPlayFrames.PlayFrames = -1;
+        Assert.False(SaveCodec.Validate(negPlayFrames));
+
+        SaveState negMapId = BaseState();
+        negMapId.MapId = -1;
+        Assert.False(SaveCodec.Validate(negMapId));
+
+        SaveState systemZeroMapId = BaseState();
+        systemZeroMapId.MapId = 0;
+        systemZeroMapId.MapFile = "";
+        Assert.True(SaveCodec.Validate(systemZeroMapId));
+
+        SaveState negReturnTo = BaseState();
+        negReturnTo.Instances.Add(new SavedInstance { Id = 1, EventId = 1, Kind = "ce", Pc = 0, ReturnTo = -1 });
+        Assert.False(SaveCodec.Validate(negReturnTo));
+        Assert.Null(SaveCodec.FromJson(SaveCodec.ToJson(negReturnTo)));
+
+        SaveState hugeReturnTo = BaseState();
+        hugeReturnTo.Instances.Add(new SavedInstance { Id = 1, EventId = 1, Kind = "ce", Pc = 0, ReturnTo = 10_000_001 });
+        Assert.False(SaveCodec.Validate(hugeReturnTo));
+        Assert.Null(SaveCodec.FromJson(SaveCodec.ToJson(hugeReturnTo)));
+
+        SaveState validReturnTo = BaseState();
+        validReturnTo.Instances.Add(new SavedInstance { Id = 1, EventId = 1, Kind = "ce", Pc = 0, ReturnTo = Magic.VarBase + 5 });
+        Assert.True(SaveCodec.Validate(validReturnTo));
+    }
+
+    [Fact]
+    public void EventVm_RestoreInstance_RejectsOutOfRangeIds_AndPreventsWrapAround()
+    {
+        var vm = new EventVm();
+        var prog = new Program { Id = 1, Title = "test", SelfBase = Program.CommonSelfBase };
+        vm.RegisterProgram(prog);
+
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            vm.RestoreInstance(new Instance { Id = int.MaxValue, EventId = 1, Program = prog }));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            vm.RestoreInstance(new Instance { Id = 0, EventId = 1, Program = prog }));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            vm.RestoreInstance(new Instance { Id = -5, EventId = 1, Program = prog }));
+
+        vm.RestoreInstance(new Instance { Id = int.MaxValue - 1, EventId = 1, Program = prog });
+        Instance? created1 = vm.CreateInstance(prog);
+        Instance? created2 = vm.CreateInstance(prog);
+
+        Assert.NotNull(created1);
+        Assert.NotNull(created2);
+        Assert.True(created1.Id > 0 && created1.Id < int.MaxValue);
+        Assert.True(created2.Id > 0 && created2.Id < int.MaxValue);
+        Assert.NotEqual(created1.Id, created2.Id);
+    }
+
+    [Fact]
+    public void BoundedFileReader_RejectsOversizedFiles_AndSymlinks_WithoutGiantAllocation()
+    {
+        string tmp = CreateTempDir("bounded_reader");
+        try
+        {
+            string exactFile = Path.Combine(tmp, "exact.bin");
+            byte[] exactData = new byte[1024];
+            Array.Fill(exactData, (byte)0x41);
+            File.WriteAllBytes(exactFile, exactData);
+            Assert.Equal(exactData, BoundedFileReader.ReadBytes(exactFile, 1024));
+
+            string overFile = Path.Combine(tmp, "over.bin");
+            using (var fs = new FileStream(overFile, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(new byte[32 * 1024 + 1]);
+            }
+            Assert.Throws<BoundedFileTooLargeException>(() => BoundedFileReader.ReadBytes(overFile, 32 * 1024));
+
+            string hugeSavePath = Path.Combine(tmp, "huge_save.json");
+            using (var fs = new FileStream(hugeSavePath, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                byte[] header = Encoding.UTF8.GetBytes("{\"schema\":\"lwsmf.save\",\"schema_version\":3}");
+                fs.Write(header);
+                fs.SetLength(SaveCodec.MaxSaveBytes + 128L);
+            }
+            SaveReadResult hugeRead = SaveCodec.ReadWithSource(hugeSavePath);
+            Assert.False(hugeRead.Ok);
+            Assert.Equal(SaveReadStatus.CorruptOrInvalid, hugeRead.Status);
+
+            SaveProbeOutputDto hugeProbe = SaveFormatRegistry.ProbeFile(hugeSavePath);
+            Assert.False(hugeProbe.Ok);
+            Assert.Contains("exceeds", hugeProbe.Error, StringComparison.OrdinalIgnoreCase);
+
+            Assert.Throws<InvalidDataException>(() => LegacySaveImporter.ImportFile(hugeSavePath, 0));
+
+            Assert.Throws<IOException>(() => BoundedFileReader.ReadBytes(tmp, 1024));
+
+            string targetFile = Path.Combine(tmp, "real_save.json");
+            SaveCodec.Write(targetFile, new SaveState { MapId = 1005, MapFile = "SampleMapA.mps" });
+            string linkPath = Path.Combine(tmp, "link_save.json");
+            bool symlinkCreated = false;
+            try
+            {
+                File.CreateSymbolicLink(linkPath, targetFile);
+                symlinkCreated = true;
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+            }
+
+            if (symlinkCreated)
+            {
+                Assert.Throws<IOException>(() => BoundedFileReader.ReadBytes(linkPath, SaveCodec.MaxSaveBytes));
+                SaveReadResult linkRead = SaveCodec.ReadWithSource(linkPath);
+                Assert.False(linkRead.Ok);
+                Assert.Equal(SaveReadStatus.IoError, linkRead.Status);
+
+                SaveProbeOutputDto linkProbe = SaveFormatRegistry.ProbeFile(linkPath);
+                Assert.False(linkProbe.Ok);
+            }
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void LoadRetailSave_FailureAfterMutation_RestoresPriorActiveSessionIntact()
+    {
+        string tmp = CreateTempDir("retail_rollback");
+        try
+        {
+            string programsPath = Path.Combine(tmp, "programs.json");
+            File.WriteAllText(programsPath, """
+            {
+              "common_events": [],
+              "maps": [
+                { "id": 1, "file": "Map001.mps", "width": 8, "height": 8, "events": [] },
+                { "id": 1005, "file": "SampleMapA.mps", "width": 10, "height": 10, "events": [] }
+              ]
+            }
+            """);
+
+            string saveDir = Path.Combine(tmp, "saves");
+            Directory.CreateDirectory(saveDir);
+            string slotPath = Path.Combine(saveDir, "save_01.json");
+
+            var vm = new TestVmSession();
+            var view = new TestGameView();
+            var session = new GameSession(vm, view, programsPath, slotPath);
+
+            var activeState = new SaveState
+            {
+                MapId = 1005,
+                MapFile = "SampleMapA.mps",
+                LeaderX = 4,
+                LeaderY = 6,
+                Facing = 3,
+                PlayFrames = 3600,
+                Vars = new List<int> { 0, 777, 888 },
+                Pictures = new List<SavedPicture>
+                {
+                    new() { Number = 5, Kind = 0, File = "Picture/portrait.png", Args = new List<int> { 0, 10, 20 } }
+                },
+                Audio = new List<SavedAudio>
+                {
+                    new() { Channel = 0, File = "BGM/bedroom.ogg", Volume = 80, Loop = true, Tempo = 100 }
+                }
+            };
+            SaveCodec.Write(slotPath, activeState);
+            Assert.True(session.LoadGame());
+            Assert.Equal("bedroom", session.Phase);
+            Assert.Equal(1005, session.MapData?.Id);
+            Assert.Equal(4, session.LeaderX);
+            Assert.Equal(6, session.LeaderY);
+            Assert.Equal(777, vm.Vm.Vars.Get(1));
+
+            var retailState = new SaveState
+            {
+                MapId = 1,
+                MapFile = "Map001.mps",
+                PlayFrames = 7200,
+                Vars = new List<int> { 0, 123, 456 },
+                DbOverlays = new SavedDbOverlays
+                {
+                    Nums = new List<SavedDbNumCell>
+                    {
+                        new() { Container = (int)DbContainer.CData, Type = 0, Row = 0, Column = 0, Value = 99 }
+                    }
+                }
+            };
+            string savPath = Path.Combine(tmp, "SaveData01.sav");
+            LegacySaveExporter.WriteAtomic(savPath, LegacySaveExporter.ExportSaveState(retailState));
+
+            int map1Lookups = 0;
+            vm.MapPathOverride = mapId =>
+            {
+                if (mapId == 1)
+                {
+                    map1Lookups++;
+                    return map1Lookups == 1 ? "Map001.mps" : "MissingMap.mps";
+                }
+                return mapId == 1005 ? "SampleMapA.mps" : "";
+            };
+
+            Assert.False(session.LoadRetailSave(savPath));
+
+            Assert.Equal("bedroom", session.Phase);
+            Assert.False(vm.Faulted);
+            Assert.Equal(1005, session.MapData?.Id);
+            Assert.Equal(4, session.LeaderX);
+            Assert.Equal(6, session.LeaderY);
+            Assert.Equal(3, session.Facing);
+            Assert.Equal(3600, session.Frames);
+            Assert.Equal(777, vm.Vm.Vars.Get(1));
+            Assert.Equal(888, vm.Vm.Vars.Get(2));
+            Assert.Single(view.LastPictures);
+            Assert.Equal("Picture/portrait.png", view.LastPictures[0].File);
+            Assert.Single(view.LastAudio);
+            Assert.Equal("BGM/bedroom.ogg", view.LastAudio[0].File);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void HboxRmmvSaveAdapter_MergeCommonVariablesIntoSlotJson_FiltersNonCommonIds()
+    {
+        string slotJson = """
+        {
+          "@c": 1,
+          "variables": {
+            "@c": 6,
+            "_data": [null, 10, 20, 30, 40, 50, 60, 999]
+          }
+        }
+        """;
+
+        var mixedCommon = new Dictionary<int, int>
+        {
+            [3] = 99,
+            [7] = 1,
+            [1200] = 555,
+            [1425] = 42,
+            [1463] = 88
+        };
+
+        string? merged = HboxRmmvSaveAdapter.MergeCommonVariablesIntoSlotJson(slotJson, mixedCommon);
+        Assert.NotNull(merged);
+
+        var ctx = new SaveImportContext { MapId = 1005, MapFile = "SampleMapA.mps", CommonVariables = mixedCommon };
+        SaveImportResult res = SaveFormatRegistry.HboxRmmv.ImportSlotJson(slotJson, ctx);
+        Assert.True(res.Ok);
+        Assert.NotNull(res.State);
+        Assert.Equal(30, res.State!.Vars[3]);
+        Assert.Equal(999, res.State.Vars[7]);
+
+        using var doc = System.Text.Json.JsonDocument.Parse(merged!);
+        var data = doc.RootElement.GetProperty("variables").GetProperty("_data");
+        Assert.Equal(30, data[3].GetInt32());
+        Assert.Equal(999, data[7].GetInt32());
+        Assert.Equal(System.Text.Json.JsonValueKind.Null, data[1200].ValueKind);
+        Assert.Equal(42, data[1425].GetInt32());
+        Assert.Equal(88, data[1463].GetInt32());
+    }
+
+    [Fact]
+    public void RetailSaveTransfer_ThumbnailCopy_RejectsSymlinkSourceOrDest_AndWritesRegularAtomically()
+    {
+        string tmp = CreateTempDir("thumb_copy");
+        try
+        {
+            string saveDir = Path.Combine(tmp, "save");
+            string destDir = Path.Combine(tmp, "dest");
+            Directory.CreateDirectory(saveDir);
+            Directory.CreateDirectory(destDir);
+
+            string regularThumb = Path.Combine(saveDir, "save1.jpg");
+            byte[] jpegHeader = [0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0x02, 0x03];
+            File.WriteAllBytes(regularThumb, jpegHeader);
+
+            Assert.Equal(1, RetailSaveTransfer.CopySlotThumbnailIfPresent(saveDir, destDir, 1));
+            string copiedPath = Path.Combine(destDir, "save1.jpg");
+            Assert.Equal(jpegHeader, File.ReadAllBytes(copiedPath));
+
+            string secretTarget = Path.Combine(tmp, "secret.txt");
+            File.WriteAllText(secretTarget, "untouched");
+
+            string symlinkDest = Path.Combine(destDir, "save2.jpg");
+            string regularSrc2 = Path.Combine(saveDir, "save2.jpg");
+            File.WriteAllBytes(regularSrc2, jpegHeader);
+
+            string symlinkSrc = Path.Combine(saveDir, "save3.jpg");
+
+            bool symlinkCreated = false;
+            try
+            {
+                File.CreateSymbolicLink(symlinkDest, secretTarget);
+                File.CreateSymbolicLink(symlinkSrc, secretTarget);
+                symlinkCreated = true;
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+            }
+
+            if (symlinkCreated)
+            {
+                Assert.Throws<IOException>(() => RetailSaveTransfer.CopySlotThumbnailIfPresent(saveDir, destDir, 2));
+                Assert.Equal("untouched", File.ReadAllText(secretTarget));
+                Assert.Throws<IOException>(() => RetailSaveTransfer.CopySlotThumbnailIfPresent(saveDir, destDir, 3));
+            }
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void LegacySaveImporter_TruncatesExcessVarColumnsBeyondMaxSlots()
+    {
+        var baseState = new SaveState
+        {
+            MapId = 1,
+            MapFile = "SampleMapA.mps",
+            PlayFrames = 600,
+            Vars = new List<int> { 0x13572468, 42, 99 }
+        };
+        byte[] encrypted = LegacySaveExporter.ExportSaveState(baseState);
+        byte[] plain = LegacySaveImporter.Decrypt(encrypted);
+
+        byte[] pattern =
+        [
+            0x01, 0x00, 0x00, 0x00,
+            0x20, 0x03, 0x00, 0x00,
+            0x68, 0x24, 0x57, 0x13
+        ];
+        int matchIdx = plain.AsSpan().IndexOf(pattern);
+        Assert.True(matchIdx > 0x14);
+
+        int colCountOffset = matchIdx + 4;
+        int varsEndOffset = matchIdx + 8 + 800 * 4;
+        int targetCols = Variables.MaxSlots + 123;
+        int extraCols = targetCols - 800;
+
+        byte[] expanded = new byte[plain.Length + extraCols * 4];
+        Buffer.BlockCopy(plain, 0, expanded, 0, varsEndOffset);
+        BinaryPrimitives.WriteUInt32LittleEndian(expanded.AsSpan(colCountOffset, 4), (uint)targetCols);
+        for (int k = 800; k < targetCols; k++)
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(expanded.AsSpan(matchIdx + 8 + k * 4, 4), k);
+        }
+        Buffer.BlockCopy(plain, varsEndOffset, expanded, varsEndOffset + extraCols * 4, plain.Length - varsEndOffset);
+
+        byte checksum = 0;
+        for (int i = 0x14; i < expanded.Length; i++)
+        {
+            checksum = unchecked((byte)(checksum + expanded[i]));
+        }
+        expanded[2] = checksum;
+
+        byte[] crafted = LegacySaveImporter.Decrypt(expanded);
+        LegacySaveImporter.SlotResult result = LegacySaveImporter.ImportBytes(crafted, 0, rejectBadChecksum: true);
+
+        Assert.True(result.ChecksumOk);
+        Assert.Equal(Variables.MaxSlots, result.Recovered.Variables.Count);
+        Assert.Equal(42, result.Recovered.Variables["1"]);
+        Assert.Equal(99, result.Recovered.Variables["2"]);
+        Assert.Equal(Variables.MaxSlots - 1, result.Recovered.Variables[(Variables.MaxSlots - 1).ToString()]);
+        Assert.False(result.Recovered.Variables.ContainsKey(Variables.MaxSlots.ToString()));
+    }
+
+    [Fact]
+    public void GameDatabase_EnforcesRowCountCap_AndFirstEmptyRowStepBudget()
+    {
+        var cdata = new GameDatabase.ContainerDto
+        {
+            Types =
+            {
+                new GameDatabase.TypeDto
+                {
+                    Fields =
+                    {
+                        new GameDatabase.FieldDto { Kind = "num", Index = 0 },
+                        new GameDatabase.FieldDto { Kind = "str", Index = 0 },
+                    },
+                    Rows =
+                    {
+                        new GameDatabase.RowDto { Numbers = { 1 }, Strings = { "x" } },
+                        new GameDatabase.RowDto { Numbers = { 2 }, Strings = { "y" } },
+                    },
+                },
+            },
+        };
+        GameDatabase db = GameDatabase.CreateFromContainers(cdata, null, null);
+
+        db.Execute(new DbOp
+        {
+            Container = DbContainer.CData,
+            Direction = DbDirection.Write,
+            DbType = 0,
+            DataId = GameDatabase.RowCountSet,
+            Source = new DbValue(int.MaxValue),
+        });
+        Assert.Equal(GameDatabase.MaxRowCount, db.RowCount(DbContainer.CData, 0));
+
+        db.Execute(new DbOp
+        {
+            Container = DbContainer.CData,
+            Direction = DbDirection.Write,
+            DbType = 0,
+            DataId = GameDatabase.RowCountSet,
+            Source = new DbValue(-50),
+        });
+        Assert.Equal(0, db.RowCount(DbContainer.CData, 0));
+
+        var badOverlays = new SavedDbOverlays
+        {
+            RowCounts = { new SavedDbRowCount { Container = (int)DbContainer.CData, Type = 0, Count = 500_000 } },
+        };
+        db.RestoreOverlays(badOverlays);
+        Assert.Equal(2, db.RowCount(DbContainer.CData, 0));
+        Assert.Null(GameDatabase.OverlayIndex.Build(badOverlays) is { } idx && idx.RowCounts.ContainsKey((DbContainer.CData, 0)) ? idx : null);
+
+        int chargedSteps = 0;
+        db.StepBudgetCharge = steps =>
+        {
+            chargedSteps += steps;
+            return false;
+        };
+        DbValue? firstEmpty = db.Read(new DbOp
+        {
+            Container = DbContainer.CData,
+            Direction = DbDirection.Read,
+            DbType = 0,
+            ItemId = GameDatabase.FirstEmptyColumn,
+        });
+        Assert.NotNull(firstEmpty);
+        Assert.Equal(2, firstEmpty!.Num);
+        Assert.True(chargedSteps > 0);
+    }
+
+    [Fact]
+    public void ProgramLoader_LoadArtifact_ReturnsControlledFailureOnCorruptOrMissingSchema()
+    {
+        string tmp = CreateTempDir("program_load_failure");
+        try
+        {
+            ProgramLoader.ClearCache();
+
+            string corruptJson = Path.Combine(tmp, "corrupt_programs.json");
+            File.WriteAllText(corruptJson, "{ \"common_events\": [ { \"id\": ");
+            Assert.Empty(ProgramLoader.LoadCommonEvents(corruptJson));
+            Assert.Null(ProgramLoader.LoadMap(corruptJson, "M1.mps", 1));
+            Assert.Empty(ProgramLoader.GetBaseMapIdsByFileName(corruptJson));
+
+            string missingFieldJson = Path.Combine(tmp, "missing_id.json");
+            File.WriteAllText(missingFieldJson, "{ \"common_events\": [ { \"title\": \"no_id\" } ] }");
+            Assert.Empty(ProgramLoader.LoadCommonEvents(missingFieldJson));
+
+            string corruptBr = Path.Combine(tmp, "corrupt_br.json.br");
+            File.WriteAllBytes(corruptBr, [0xFF, 0x00, 0xAA, 0x55, 0x12]);
+            Assert.Empty(ProgramLoader.LoadCommonEvents(Path.Combine(tmp, "corrupt_br.json")));
+        }
+        finally
+        {
+            ProgramLoader.ClearCache();
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SaveBatchTransaction_CleanupStaleArtifacts_RemovesStageAndTxBakOnly()
+    {
+        string tmp = CreateTempDir("stale_stage");
+        try
+        {
+            string target = Path.Combine(tmp, "save_01.json");
+            File.WriteAllText(target, "{}");
+            string stage = target + ".stage.deadbeef";
+            string txbak = target + ".txbak.deadbeef";
+            string unrelated = Path.Combine(tmp, "keep.tmp");
+            File.WriteAllText(stage, "stage");
+            File.WriteAllText(txbak, "bak");
+            File.WriteAllText(unrelated, "keep");
+
+            int removed = SaveBatchTransaction.CleanupStaleArtifacts(tmp);
+            Assert.Equal(2, removed);
+            Assert.False(File.Exists(stage));
+            Assert.False(File.Exists(txbak));
+            Assert.True(File.Exists(target));
+            Assert.True(File.Exists(unrelated));
+
+            File.WriteAllText(stage, "stage");
+            Assert.Equal(1, SaveBatchTransaction.CleanupStaleArtifacts(target));
+            Assert.False(File.Exists(stage));
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SaveSlotStore_InvalidateBakCache_AlsoEvictsCachedMainEntry()
+    {
+        string tmp = CreateTempDir("bak_cache");
+        try
+        {
+            string savePath = Path.Combine(tmp, "save_01.json");
+            var state = new SaveState
+            {
+                Schema = SaveState.SchemaName,
+                SchemaVersion = SaveState.SchemaVersionNumber,
+                MapId = 1,
+                MapFile = "SampleMapA.mps",
+                PlayFrames = 60,
+            };
+            SaveCodec.Write(savePath, state);
+            var store = new SaveSlotStore(new TestVmSession(), new TestGameView(), savePath);
+            Assert.True(store.ReadCachedSave(savePath).Exists);
+
+            long len = new FileInfo(savePath).Length;
+            DateTime stamp = File.GetLastWriteTimeUtc(savePath);
+            File.WriteAllBytes(savePath, new byte[len]);
+            File.SetLastWriteTimeUtc(savePath, stamp);
+
+            store.InvalidateSaveCache(savePath + ".bak");
+            Assert.False(store.ReadCachedSave(savePath).Exists);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void HboxRmmvSaveAdapter_RejectsLoneSurrogateTemplate()
+    {
+        string badJson = "{\"variables\":{\"_data\":[]},\"note\":\"x" + (char)0xD800 + "y\"}";
+        string compressed = LzStringCodec.CompressToBase64(badJson);
+        byte[] payload = System.Text.Encoding.ASCII.GetBytes(compressed);
+        SaveImportResult res = SaveFormatRegistry.HboxRmmv.Import(payload, new SaveImportContext());
+        Assert.False(res.Ok);
+    }
+
+    [Fact]
+    public void SavedPicture_AnimateAndEffects290_RoundtripAndLegacyCompatibility()
+    {
+        using var fxDoc = System.Text.Json.JsonDocument.Parse(
+            "{\"color_corr\":[1,2,3],\"zoom\":{\"scale\":1.25},\"effects\":[{\"kind\":5}]}");
+        var state = new SaveState
+        {
+            Schema = SaveState.SchemaName,
+            SchemaVersion = SaveState.SchemaVersionNumber,
+            MapId = 1,
+            MapFile = "SampleMapA.mps",
+            PlayFrames = 60,
+            Pictures = new List<SavedPicture>
+            {
+                new()
+                {
+                    Number = 3,
+                    Kind = 0,
+                    Action = 0,
+                    File = "Picture/hero.png",
+                    Args = new List<int> { 0, 1, 1, 1, 255, 100, 100, 100, 0 },
+                    Animate = new List<int> { 12, 0, 1, 0, 1 },
+                    Effects290 = fxDoc.RootElement.Clone(),
+                }
+            }
+        };
+        Assert.True(SaveCodec.TryToBytes(state, out byte[] bytes, out string error), error);
+        SaveState? parsed = SaveCodec.FromJson(System.Text.Encoding.UTF8.GetString(bytes));
+        Assert.NotNull(parsed);
+        SavedPicture pic = Assert.Single(parsed!.Pictures);
+        Assert.Equal(new[] { 12, 0, 1, 0, 1 }, pic.Animate);
+        Assert.NotNull(pic.Effects290);
+        Assert.Equal(System.Text.Json.JsonValueKind.Object, pic.Effects290!.Value.ValueKind);
+        Assert.Contains("\"scale\"", pic.Effects290.Value.GetRawText());
+        Assert.Contains("1.25", pic.Effects290.Value.GetRawText());
+
+        const string legacyPic = "{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"map_id\":1,\"map_file\":\"SampleMapA.mps\",\"pictures\":[{\"number\":3,\"kind\":0,\"action\":0,\"file\":\"Picture/hero.png\"}]}";
+        SaveState? legacy = SaveCodec.FromJson(legacyPic);
+        Assert.NotNull(legacy);
+        Assert.Single(legacy!.Pictures);
+        Assert.Null(legacy.Pictures[0].Animate);
+        Assert.Null(legacy.Pictures[0].Effects290);
+    }
+}

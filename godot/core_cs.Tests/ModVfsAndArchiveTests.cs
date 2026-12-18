@@ -1,0 +1,840 @@
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Text;
+using Lwsmf.Core;
+using Xunit;
+using static Lwsmf.Core.Tests.AuditTestFixtures;
+
+namespace Lwsmf.Core.Tests;
+
+public sealed class ModVfsAndArchiveTests
+{
+    [Fact]
+    public void WolfArchiveReader_RejectsMalformedPressDataSizeAndOverflow()
+    {
+        // HuffmanEncodeKB=1, valid HuffPressDataSize >= 2048, and forged PressDataSize values.
+        byte[] dummyHuffPayload = BuildStoredHuffmanPayload(2048);
+
+        byte[] archiveHugePress = BuildMinimalUnencryptedV8Archive(
+            "test.txt",
+            dataSize: 10,
+            pressDataSize: 0x7FFF_FFFFUL,
+            huffPressDataSize: (ulong)dummyHuffPayload.Length,
+            dataPayload: dummyHuffPayload,
+            huffmanKb: 1);
+
+        using (var reader = WolfArchiveReader.OpenBytes(archiveHugePress))
+        {
+            Assert.Single(reader.Entries);
+            Assert.Throws<InvalidDataException>(() => reader.ReadEntry(reader.Entries[0]));
+        }
+
+        byte[] archiveOverflowPress = BuildMinimalUnencryptedV8Archive(
+            "test.txt",
+            dataSize: 10,
+            pressDataSize: 0x1_0000_0000UL,
+            huffPressDataSize: (ulong)dummyHuffPayload.Length,
+            dataPayload: dummyHuffPayload,
+            huffmanKb: 1);
+
+        using (var reader = WolfArchiveReader.OpenBytes(archiveOverflowPress))
+        {
+            Assert.Throws<InvalidDataException>(() => reader.ReadEntry(reader.Entries[0]));
+        }
+
+        byte[] archiveOverflowOffset = BuildMinimalUnencryptedV8Archive(
+            "test.txt",
+            dataSize: 10,
+            pressDataSize: WolfArchiveReader.NoCompress,
+            huffPressDataSize: WolfArchiveReader.NoCompress,
+            dataPayload: new byte[10],
+            huffmanKb: 0xFF,
+            dataAddressOverride: ulong.MaxValue - 1);
+
+        using (var reader = WolfArchiveReader.OpenBytes(archiveOverflowOffset))
+        {
+            Assert.Throws<InvalidDataException>(() => reader.ReadEntry(reader.Entries[0]));
+        }
+    }
+
+    [Fact]
+    public void ModConfigStore_DistinguishesIoLockAndRejectsMultiDotAndTruncatedReservedNames()
+    {
+        Assert.Equal("mod.zip", ModConfigStore.SanitizeModFileName("CON.foo.zip", requireZipExtension: true));
+        Assert.Equal("mod", ModConfigStore.SanitizeModFileName("NUL.tar.gz", requireZipExtension: false));
+        Assert.Equal("mod.zip", ModConfigStore.SanitizeModFileName("COM1   .extra.zip", requireZipExtension: true));
+        Assert.Equal("mod.zip", ModConfigStore.SanitizeModFileName("CON." + new string('a', 200) + ".zip", requireZipExtension: true));
+
+        string tmp = CreateTempDir("modcfglock");
+        try
+        {
+            string missingDir = Path.Combine(tmp, "does_not_exist");
+            Assert.Empty(ModConfigStore.Load(missingDir).Mods);
+
+            Directory.CreateDirectory(Path.Combine(tmp, "mod_a"));
+            var cfg = new ModConfigFileDto
+            {
+                Mods =
+                {
+                    new ModEntryDto { Id = "mod_a", Name = "Mod A", SourcePath = "mod_a", Enabled = false, Order = 1 }
+                }
+            };
+            ModConfigStore.Save(tmp, cfg);
+            string cfgPath = ModConfigStore.GetConfigPath(tmp);
+
+            using (var locked = new FileStream(cfgPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Assert.Throws<IOException>(() => ModConfigStore.Load(tmp));
+                Assert.Throws<IOException>(() => ModConfigStore.SyncWithDirectory(tmp));
+                Assert.False(ModConfigStore.TryLoad(tmp, out _, out string err));
+                Assert.False(string.IsNullOrEmpty(err));
+            }
+
+            ModConfigFileDto reloaded = ModConfigStore.Load(tmp);
+            Assert.Single(reloaded.Mods);
+            Assert.False(reloaded.Mods[0].Enabled);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void WolfDataLoader_ZeroFieldRowCountGuard_And_MapTileData_Cap()
+    {
+        using (var ms = new MemoryStream())
+        using (var bw = new BinaryWriter(ms))
+        {
+            bw.Write(new byte[] { 0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C });
+            bw.Write((byte)0);
+            bw.Write(new byte[] { (byte)'F', (byte)'M', 0x00 });
+            bw.Write((byte)0xC2);
+            bw.Write(1u);
+            bw.Write(new byte[] { 0xFE, 0xFF, 0xFF, 0xFF });
+            bw.Write(0u);
+            bw.Write(0u);
+            bw.Write(50000u);
+            bw.Write((byte)0xC2);
+            bw.Flush();
+            Assert.Throws<InvalidDataException>(() => WolfDataLoader.ParseDatabase(ms.ToArray()));
+        }
+
+        using (var ms = new MemoryStream())
+        using (var bw = new BinaryWriter(ms))
+        {
+            bw.Write(new byte[] { 0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C });
+            bw.Write((byte)0);
+            bw.Write(new byte[] { (byte)'F', (byte)'M', 0x00 });
+            bw.Write((byte)0xC2);
+            bw.Write(1u);
+            bw.Write(new byte[] { 0xFE, 0xFF, 0xFF, 0xFF });
+            bw.Write(0u);
+            bw.Write(0u);
+            bw.Write(800u);
+            bw.Write((byte)0xC2);
+            bw.Flush();
+            GameDatabase.ContainerDto parsed = WolfDataLoader.ParseDatabase(ms.ToArray());
+            Assert.Single(parsed.Types);
+            Assert.Equal(800, parsed.Types[0].RowCount);
+        }
+
+        string tmp = CreateTempDir("mapcap");
+        try
+        {
+            string tilesPath = Path.Combine(tmp, "map_tiles.json");
+            File.WriteAllText(tilesPath, """
+            {
+              "tilesets": [ { "index": 0, "passability": "" } ],
+              "maps": [
+                { "id": 1, "file": "M1.mps", "width": 5000, "height": 5000, "tileset_id": 0, "layers": [] }
+              ]
+            }
+            """);
+            Assert.Null(MapTileData.Load(tilesPath));
+
+            var tileData = new MapTileData();
+            tileData.Tilesets.Add(new MapTileset { Index = 0, Passability = Array.Empty<uint>() });
+            tileData.Maps.Add(new MapTileEntry
+            {
+                Id = 1,
+                Width = 10,
+                Height = 10,
+                TilesetId = 0,
+                Layers = { new uint[100] }
+            });
+            Assert.Null(tileData.BuildTerrain(new MapDefinition { Id = 1, Width = 5000, Height = 5000 }));
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ModVfs_PreflightCdLiveCount_And_HboxBundleBudgetAndMapValidation()
+    {
+        string tmp = CreateTempDir("zipcd");
+        try
+        {
+            string zipPath = Path.Combine(tmp, "forged_eocd.zip");
+            using (var fs = new FileStream(zipPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+            using (var za = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: true))
+            {
+                for (int i = 0; i < 10; i++)
+                {
+                    var e = za.CreateEntry($"Data/file_{i}.txt");
+                    using var es = e.Open();
+                    es.WriteByte((byte)'x');
+                }
+            }
+
+            byte[] zipBytes = File.ReadAllBytes(zipPath);
+            int eocdOffset = FindEocdOffset(zipBytes);
+            Assert.True(eocdOffset >= 0);
+            BinaryPrimitives.WriteUInt16LittleEndian(zipBytes.AsSpan(eocdOffset + 8, 2), 1);
+            BinaryPrimitives.WriteUInt16LittleEndian(zipBytes.AsSpan(eocdOffset + 10, 2), 1);
+            File.WriteAllBytes(zipPath, zipBytes);
+
+            using (var fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Assert.False(ModVfs.TryPreflightZipEntryCount(fs, maxEntries: 5, out _));
+            }
+
+            string programsPath = Path.Combine(tmp, "programs.json");
+            File.WriteAllText(programsPath, """
+            {
+              "common_events": [],
+              "maps": [ { "id": 2000, "file": "OtherMap.mps", "width": 10, "height": 10, "events": [] } ]
+            }
+            """);
+            string saveDir = Path.Combine(tmp, "saves");
+            Directory.CreateDirectory(saveDir);
+            var vm = new TestVmSession();
+            var view = new TestGameView();
+            var store = new SaveSlotStore(vm, view, Path.Combine(saveDir, "save_01.json"));
+            var transfer = new RetailSaveTransfer(vm, programsPath, store);
+
+            string slotPayload = LzStringCodec.CompressToBase64("{\"variables\":{\"@\":\"Game_Variables\",\"_data\":[null,5]}}");
+            string bundlePath = Path.Combine(tmp, "bundle.json");
+            File.WriteAllText(bundlePath, "{\"RPG File1\":\"" + slotPayload + "\"}");
+            Assert.False(transfer.ImportHboxBundleToSaveDir(bundlePath, out _, out string mapErr));
+            Assert.Contains("不存在", mapErr);
+
+            string programsPathWithMap = Path.Combine(tmp, "programs_with_map.json");
+            File.WriteAllText(programsPathWithMap, """
+            {
+              "common_events": [],
+              "maps": [ { "id": 1005, "file": "SampleMapA.mps", "width": 10, "height": 10, "events": [] } ]
+            }
+            """);
+            var transferWithMap = new RetailSaveTransfer(vm, programsPathWithMap, store);
+            string largePadding = new string('1', 3_800_000);
+            string hugeSlotPayload = LzStringCodec.CompressToBase64("{\"variables\":{\"@\":\"Game_Variables\",\"_data\":[null,1]},\"note\":\"" + largePadding + "\"}");
+            var sb = new StringBuilder("{");
+            for (int s = 1; s <= 5; s++)
+            {
+                if (s > 1) sb.Append(',');
+                sb.Append($"\"RPG File{s}\":\"{hugeSlotPayload}\"");
+            }
+            sb.Append('}');
+            string hugeBundlePath = Path.Combine(tmp, "huge_bundle.json");
+            File.WriteAllText(hugeBundlePath, sb.ToString());
+            Assert.False(transferWithMap.ImportHboxBundleToSaveDir(hugeBundlePath, out _, out string budgetErr));
+            Assert.Contains("budget", budgetErr, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ModVfs_PreflightZipTrailingBytesAndMissingEocd_FailClosed()
+    {
+        string tmp = CreateTempDir("ziptrail");
+        try
+        {
+            static byte[] BuildZipBytes(string dir, string name, int entryCount)
+            {
+                string path = Path.Combine(dir, name);
+                using (var fs = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+                using (var za = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: true))
+                {
+                    for (int i = 0; i < entryCount; i++)
+                    {
+                        var e = za.CreateEntry($"Data/file_{i}.txt");
+                        using var es = e.Open();
+                        es.WriteByte((byte)'x');
+                    }
+                }
+                return File.ReadAllBytes(path);
+            }
+
+            static byte[] BuildOutOfBoundsEocdDecoy()
+            {
+                byte[] decoy = new byte[22];
+                decoy[0] = 0x50;
+                decoy[1] = 0x4B;
+                decoy[2] = 0x05;
+                decoy[3] = 0x06;
+                BinaryPrimitives.WriteUInt32LittleEndian(decoy.AsSpan(12, 4), 0x00100000u);
+                BinaryPrimitives.WriteUInt32LittleEndian(decoy.AsSpan(16, 4), 0x00100000u);
+                return decoy;
+            }
+
+            byte[] overZip = BuildZipBytes(tmp, "over.zip", 10);
+            string overTrailingPath = Path.Combine(tmp, "over_trailing_1byte.zip");
+            byte[] overPlusOne = new byte[overZip.Length + 1];
+            Buffer.BlockCopy(overZip, 0, overPlusOne, 0, overZip.Length);
+            overPlusOne[^1] = 0x00;
+            File.WriteAllBytes(overTrailingPath, overPlusOne);
+            using (var fs = new FileStream(overTrailingPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Assert.False(ModVfs.TryPreflightZipEntryCount(fs, maxEntries: 5, out string err));
+                Assert.False(string.IsNullOrEmpty(err));
+            }
+
+            byte[] decoy = BuildOutOfBoundsEocdDecoy();
+            string overDecoyPath = Path.Combine(tmp, "over_decoy.zip");
+            byte[] overPlusDecoy = new byte[overZip.Length + decoy.Length];
+            Buffer.BlockCopy(overZip, 0, overPlusDecoy, 0, overZip.Length);
+            Buffer.BlockCopy(decoy, 0, overPlusDecoy, overZip.Length, decoy.Length);
+            File.WriteAllBytes(overDecoyPath, overPlusDecoy);
+            using (var fs = new FileStream(overDecoyPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Assert.False(ModVfs.TryPreflightZipEntryCount(fs, maxEntries: 5, out _));
+            }
+
+            byte[] smallZip = BuildZipBytes(tmp, "small.zip", 2);
+            string smallTrailingPath = Path.Combine(tmp, "small_trailing.zip");
+            byte[] smallPlusTrailing = new byte[smallZip.Length + decoy.Length + 3];
+            Buffer.BlockCopy(smallZip, 0, smallPlusTrailing, 0, smallZip.Length);
+            Buffer.BlockCopy(decoy, 0, smallPlusTrailing, smallZip.Length, decoy.Length);
+            File.WriteAllBytes(smallTrailingPath, smallPlusTrailing);
+            using (var fs = new FileStream(smallTrailingPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Assert.True(ModVfs.TryPreflightZipEntryCount(fs, maxEntries: 5, out string okErr));
+                Assert.Equal("", okErr);
+            }
+
+            string nonZipPath = Path.Combine(tmp, "not_a_zip.bin");
+            File.WriteAllBytes(nonZipPath, new byte[64]);
+            using (var fs = new FileStream(nonZipPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Assert.False(ModVfs.TryPreflightZipEntryCount(fs, maxEntries: 5, out string missingErr));
+                Assert.False(string.IsNullOrEmpty(missingErr));
+            }
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void WolfArchiveReader_RejectsOversizedBlockBytes_UnterminatedName_AndTotalNameBudget()
+    {
+        // pack * 4 exceeds MaxNameBytes (2048).
+        byte[] badPack = BuildUnencryptedV8WithCustomName(
+            entryCount: 1,
+            pack: 513,
+            upperBytes: Encoding.ASCII.GetBytes("A.TXT"),
+            origBytes: Encoding.ASCII.GetBytes("a.txt\0"));
+        Assert.Throws<InvalidDataException>(() => WolfArchiveReader.OpenBytes(badPack));
+
+        byte[] longOrigNoNul = new byte[WolfArchiveReader.MaxNameBytes + 16];
+        Array.Fill(longOrigNoNul, (byte)'a');
+        longOrigNoNul[^1] = 0;
+        byte[] unterminatedOrig = BuildUnencryptedV8WithCustomName(
+            entryCount: 1,
+            pack: 2,
+            upperBytes: Encoding.ASCII.GetBytes("A.TXT"),
+            origBytes: longOrigNoNul);
+        Assert.Throws<InvalidDataException>(() => WolfArchiveReader.OpenBytes(unterminatedOrig));
+
+        string validLongName = new string('x', 1800);
+        byte[] longNameUpper = Encoding.ASCII.GetBytes(validLongName.ToUpperInvariant());
+        byte[] longNameOrig = Encoding.ASCII.GetBytes(validLongName + "\0");
+        ushort longPack = (ushort)((longNameUpper.Length + 1 + 3) / 4);
+        Assert.True(longPack * 4 <= WolfArchiveReader.MaxNameBytes);
+        byte[] totalNameOverflow = BuildUnencryptedV8WithCustomName(
+            entryCount: 4000,
+            pack: longPack,
+            upperBytes: longNameUpper,
+            origBytes: longNameOrig);
+        Assert.Throws<InvalidDataException>(() => WolfArchiveReader.OpenBytes(totalNameOverflow));
+    }
+
+    [Fact]
+    public void ModVfs_TryPreflightZipEntryCount_Zip64ThisDiskSentinelAndFailClosed()
+    {
+        string tmp = CreateTempDir("zip64");
+        try
+        {
+            string baseZip = Path.Combine(tmp, "base.zip");
+            using (var fs = new FileStream(baseZip, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+            using (var za = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: true))
+            {
+                var e = za.CreateEntry("Data/one.txt");
+                using var es = e.Open();
+                es.WriteByte((byte)'1');
+            }
+            byte[] baseBytes = File.ReadAllBytes(baseZip);
+            int baseEocd = FindEocdOffset(baseBytes);
+            Assert.True(baseEocd >= 0);
+            uint baseCdSize = BinaryPrimitives.ReadUInt32LittleEndian(baseBytes.AsSpan(baseEocd + 12, 4));
+            uint baseCdOff = BinaryPrimitives.ReadUInt32LittleEndian(baseBytes.AsSpan(baseEocd + 16, 4));
+
+            string z64OverPath = Path.Combine(tmp, "zip64_thisdisk_over.zip");
+            WriteSyntheticZip64Archive(
+                z64OverPath,
+                baseBytes[..baseEocd],
+                baseCdOff,
+                baseCdSize,
+                eocdThisDisk: 0xFFFF,
+                eocdCdStartDisk: 0,
+                eocdDiskEntries: 1,
+                eocdTotalEntries: 1,
+                z64DiskEntries: 150_000,
+                z64TotalEntries: 150_000,
+                includeZip64Locator: true);
+            using (var fs = new FileStream(z64OverPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Assert.False(ModVfs.TryPreflightZipEntryCount(fs, maxEntries: 1000, out string err));
+                Assert.False(string.IsNullOrEmpty(err));
+                Assert.Equal(0L, fs.Position);
+            }
+
+            string z64MissingLocPath = Path.Combine(tmp, "zip64_missing_locator.zip");
+            WriteSyntheticZip64Archive(
+                z64MissingLocPath,
+                baseBytes[..baseEocd],
+                baseCdOff,
+                baseCdSize,
+                eocdThisDisk: 0xFFFF,
+                eocdCdStartDisk: 0,
+                eocdDiskEntries: 1,
+                eocdTotalEntries: 1,
+                z64DiskEntries: 1,
+                z64TotalEntries: 1,
+                includeZip64Locator: false);
+            using (var fs = new FileStream(z64MissingLocPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Assert.False(ModVfs.TryPreflightZipEntryCount(fs, maxEntries: 1000, out string err));
+                Assert.False(string.IsNullOrEmpty(err));
+                Assert.Equal(0L, fs.Position);
+            }
+
+            string z64StartDiskMissingPath = Path.Combine(tmp, "zip64_cdstartdisk_missing.zip");
+            WriteSyntheticZip64Archive(
+                z64StartDiskMissingPath,
+                baseBytes[..baseEocd],
+                baseCdOff,
+                baseCdSize,
+                eocdThisDisk: 0,
+                eocdCdStartDisk: 0xFFFF,
+                eocdDiskEntries: 1,
+                eocdTotalEntries: 1,
+                z64DiskEntries: 1,
+                z64TotalEntries: 1,
+                includeZip64Locator: false);
+            using (var fs = new FileStream(z64StartDiskMissingPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Assert.False(ModVfs.TryPreflightZipEntryCount(fs, maxEntries: 1000, out _));
+                Assert.Equal(0L, fs.Position);
+            }
+
+            string z64ValidPath = Path.Combine(tmp, "zip64_valid.zip");
+            WriteSyntheticZip64Archive(
+                z64ValidPath,
+                baseBytes[..baseEocd],
+                baseCdOff,
+                baseCdSize,
+                eocdThisDisk: 0xFFFF,
+                eocdCdStartDisk: 0,
+                eocdDiskEntries: 1,
+                eocdTotalEntries: 1,
+                z64DiskEntries: 1,
+                z64TotalEntries: 1,
+                includeZip64Locator: true);
+            using (var fs = new FileStream(z64ValidPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Assert.True(ModVfs.TryPreflightZipEntryCount(fs, maxEntries: 10, out string okErr), okErr);
+                Assert.Equal(0L, fs.Position);
+            }
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void WolfDataLoader_RejectsCumulativeSlotsOverflow_AndMoveRouteExceedingRemainingBytes()
+    {
+        using var ceMs = new MemoryStream();
+        using var ceBw = new BinaryWriter(ceMs, Encoding.UTF8, leaveOpen: true);
+        ceBw.Write(new byte[] { 0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C });
+        ceBw.Write((byte)0x55);
+        ceBw.Write(new byte[] { (byte)'F', (byte)'C', 0x00 });
+        ceBw.Write((byte)0xC9);
+        ceBw.Write(3u);
+
+        const int slotsPerEvent = 700_000;
+        byte[] emptySlotsBlock = new byte[slotsPerEvent * 3];
+        for (int e = 0; e < 3; e++)
+        {
+            ceBw.Write((byte)0x8E);
+            ceBw.Write((uint)(e + 1));
+            ceBw.Write((byte)0);
+            ceBw.Write(0);
+            ceBw.Write(0);
+            ceBw.Write((byte)0);
+            ceBw.Write((byte)0);
+            ceBw.Write(0u);
+            ceBw.Write((uint)slotsPerEvent);
+            ceBw.Write(emptySlotsBlock);
+            ceBw.Write(new byte[] { 0x01, 0x00, 0x00, 0x00, 0x00 });
+            ceBw.Write(0u);
+            ceBw.Write((byte)0x8F);
+            ceBw.Write(0u);
+            ceBw.Write(0u);
+            ceBw.Write(0u);
+            ceBw.Write(0u);
+            ceBw.Write(0);
+            ceBw.Write((byte)0x90);
+            ceBw.Write(0u);
+            for (int s = 0; s < 100; s++) ceBw.Write(0u);
+            ceBw.Write((byte)0x91);
+            ceBw.Write(new byte[] { 0x01, 0x00, 0x00, 0x00, 0x00 });
+            ceBw.Write((byte)0x92);
+            ceBw.Write(0u);
+            ceBw.Write(0u);
+            ceBw.Write((byte)0x92);
+        }
+        ceBw.Write((byte)0x90);
+        ceBw.Flush();
+        Assert.Throws<InvalidDataException>(() => WolfDataLoader.ParseCommonEvents(ceMs.ToArray()));
+
+        using var mapMs = new MemoryStream();
+        using var mapBw = new BinaryWriter(mapMs, Encoding.UTF8, leaveOpen: true);
+        mapBw.Write(new byte[] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, (byte)'W', (byte)'O', (byte)'L', (byte)'F', (byte)'M', 0x00 });
+        mapBw.Write((byte)0x55);
+        mapBw.Write(new byte[] { 0, 0, 0 });
+        mapBw.Write(100u);
+        mapBw.Write((byte)0x65);
+        mapBw.Write(0u);
+        mapBw.Write(0u);
+        mapBw.Write(1u);
+        mapBw.Write(1u);
+        mapBw.Write(1u);
+        mapBw.Write(0xFFFFFFFFu);
+        mapBw.Write((byte)0x6F);
+        mapBw.Write(12345u);
+        mapBw.Write(1u);
+        mapBw.Write(0u);
+        mapBw.Write(0u);
+        mapBw.Write(0u);
+        mapBw.Write(1u);
+        mapBw.Write(0u);
+        mapBw.Write((byte)0x79);
+        mapBw.Write(0u);
+        mapBw.Write(0u);
+        mapBw.Write((byte)2);
+        mapBw.Write((byte)0);
+        mapBw.Write((byte)255);
+        mapBw.Write((byte)0);
+        mapBw.Write((byte)0);
+        for (int i = 0; i < 4; i++) mapBw.Write((byte)0);
+        for (int i = 0; i < 4; i++) mapBw.Write(0u);
+        for (int i = 0; i < 4; i++) mapBw.Write(0);
+        for (int i = 0; i < 6; i++) mapBw.Write((byte)0);
+        mapBw.Write(50_000u);
+        mapBw.Flush();
+        Assert.Throws<InvalidDataException>(() => WolfDataLoader.ParseMap(mapMs.ToArray(), 1, "TestMap.mps"));
+    }
+
+    [Fact]
+    public void ModVfs_TryPreflightZipEntryCount_RejectsAmbiguousCdSize32Sentinel_AndMultiDiskHeaders()
+    {
+        string tmp = CreateTempDir("zip64_ambig");
+        try
+        {
+            const int cdEntries = 110_000;
+            string ambigPath = Path.Combine(tmp, "ambiguous_cdsize32.zip");
+            using (var ms = new MemoryStream(cdEntries * 47 + 256))
+            {
+                Span<byte> cd = stackalloc byte[47];
+                cd.Clear();
+                cd[0] = 0x50; cd[1] = 0x4B; cd[2] = 0x01; cd[3] = 0x02;
+                BinaryPrimitives.WriteUInt16LittleEndian(cd.Slice(28, 2), 1);
+                cd[46] = (byte)'a';
+                for (int i = 0; i < cdEntries; i++)
+                {
+                    ms.Write(cd);
+                }
+
+                long z64EocdOffset = ms.Position;
+                Span<byte> z64 = stackalloc byte[56];
+                z64.Clear();
+                z64[0] = 0x50; z64[1] = 0x4B; z64[2] = 0x06; z64[3] = 0x06;
+                BinaryPrimitives.WriteUInt64LittleEndian(z64.Slice(4, 8), 44UL);
+                ms.Write(z64);
+
+                Span<byte> loc = stackalloc byte[20];
+                loc.Clear();
+                loc[0] = 0x50; loc[1] = 0x4B; loc[2] = 0x06; loc[3] = 0x07;
+                BinaryPrimitives.WriteUInt64LittleEndian(loc.Slice(8, 8), (ulong)z64EocdOffset);
+                BinaryPrimitives.WriteUInt32LittleEndian(loc.Slice(16, 4), 1u);
+                ms.Write(loc);
+
+                Span<byte> eocd = stackalloc byte[22];
+                eocd.Clear();
+                eocd[0] = 0x50; eocd[1] = 0x4B; eocd[2] = 0x05; eocd[3] = 0x06;
+                BinaryPrimitives.WriteUInt16LittleEndian(eocd.Slice(4, 2), 0);
+                BinaryPrimitives.WriteUInt16LittleEndian(eocd.Slice(6, 2), 0);
+                BinaryPrimitives.WriteUInt16LittleEndian(eocd.Slice(8, 2), 1);
+                BinaryPrimitives.WriteUInt16LittleEndian(eocd.Slice(10, 2), 1);
+                BinaryPrimitives.WriteUInt32LittleEndian(eocd.Slice(12, 4), 0xFFFFFFFFu);
+                BinaryPrimitives.WriteUInt32LittleEndian(eocd.Slice(16, 4), 0u);
+                ms.Write(eocd);
+
+                File.WriteAllBytes(ambigPath, ms.ToArray());
+            }
+
+            using (var fs = new FileStream(ambigPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Assert.False(ModVfs.TryPreflightZipEntryCount(fs, maxEntries: 1000, out string err));
+                Assert.False(string.IsNullOrEmpty(err));
+                Assert.Equal(0L, fs.Position);
+            }
+
+            string baseZip = Path.Combine(tmp, "base.zip");
+            using (var fs = new FileStream(baseZip, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+            using (var za = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: true))
+            {
+                var entry = za.CreateEntry("Data/one.txt");
+                using var es = entry.Open();
+                es.WriteByte((byte)'1');
+            }
+            byte[] baseBytes = File.ReadAllBytes(baseZip);
+            int eocdOff = baseBytes.Length - 22;
+            Assert.Equal((byte)0x50, baseBytes[eocdOff]);
+            Assert.Equal((byte)0x4B, baseBytes[eocdOff + 1]);
+            Assert.Equal((byte)0x05, baseBytes[eocdOff + 2]);
+            Assert.Equal((byte)0x06, baseBytes[eocdOff + 3]);
+
+            byte[] multiDisk1 = (byte[])baseBytes.Clone();
+            BinaryPrimitives.WriteUInt16LittleEndian(multiDisk1.AsSpan(eocdOff + 4, 2), 1);
+            BinaryPrimitives.WriteUInt16LittleEndian(multiDisk1.AsSpan(eocdOff + 6, 2), 1);
+            string multi1Path = Path.Combine(tmp, "multi1.zip");
+            File.WriteAllBytes(multi1Path, multiDisk1);
+            using (var fs = new FileStream(multi1Path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Assert.False(ModVfs.TryPreflightZipEntryCount(fs, maxEntries: 100, out string err));
+                Assert.False(string.IsNullOrEmpty(err));
+                Assert.Equal(0L, fs.Position);
+            }
+
+            byte[] multiDisk2 = (byte[])baseBytes.Clone();
+            BinaryPrimitives.WriteUInt16LittleEndian(multiDisk2.AsSpan(eocdOff + 8, 2), 1);
+            BinaryPrimitives.WriteUInt16LittleEndian(multiDisk2.AsSpan(eocdOff + 10, 2), 2);
+            string multi2Path = Path.Combine(tmp, "multi2.zip");
+            File.WriteAllBytes(multi2Path, multiDisk2);
+            using (var fs = new FileStream(multi2Path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Assert.False(ModVfs.TryPreflightZipEntryCount(fs, maxEntries: 100, out string err));
+                Assert.False(string.IsNullOrEmpty(err));
+                Assert.Equal(0L, fs.Position);
+            }
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void WolfArchiveReader_HuffmanDecodeAndParseV8_RejectTruncatedStreamsWithoutZeroPadding()
+    {
+        Assert.Throws<InvalidDataException>(() => WolfArchiveReader.HuffmanDecode(new byte[16]));
+
+        byte[] truncatedBody = BuildHuffmanHeaderOnly(64u * 1024u * 1024u);
+        Assert.Throws<InvalidDataException>(() => WolfArchiveReader.HuffmanDecode(truncatedBody));
+
+        byte[] v8Header = new byte[64 + 32];
+        BinaryPrimitives.WriteUInt16LittleEndian(v8Header.AsSpan(0, 2), WolfArchiveReader.MagicDx);
+        BinaryPrimitives.WriteUInt16LittleEndian(v8Header.AsSpan(2, 2), 8);
+        BinaryPrimitives.WriteUInt32LittleEndian(v8Header.AsSpan(4, 4), 1024);
+        BinaryPrimitives.WriteUInt64LittleEndian(v8Header.AsSpan(8, 8), 64);
+        BinaryPrimitives.WriteUInt64LittleEndian(v8Header.AsSpan(16, 8), 64);
+        BinaryPrimitives.WriteUInt32LittleEndian(v8Header.AsSpan(44, 4), 0x9999u << 16);
+        Array.Fill(v8Header, (byte)0xA5, 64, 32);
+
+        Assert.Throws<InvalidDataException>(() => WolfArchiveReader.OpenBytes(v8Header));
+    }
+
+    [Fact]
+    public void WolfDataLoader_ParseCommonEvents_ValidatesRecordCountAndOverflows()
+    {
+        byte[] badCount = BuildCommonEventHeader(count: 1000, bodyBytes: 32);
+        Assert.Throws<InvalidDataException>(() => WolfDataLoader.ParseCommonEvents(badCount));
+
+        byte[] overCap = BuildCommonEventHeader(count: (uint)WolfDataLoader.MaxCommonEvents + 1u, bodyBytes: 32);
+        Assert.Throws<InvalidDataException>(() => WolfDataLoader.ParseCommonEvents(overCap));
+
+        byte[] overflowId = BuildSingleCommonEventStream(eid: 0x8000_0001u, argPageCount: 0);
+        Assert.Throws<InvalidDataException>(() => WolfDataLoader.ParseCommonEvents(overflowId));
+
+        byte[] badArgPage = BuildSingleCommonEventStream(eid: 1u, argPageCount: 0x8000_0050u);
+        Assert.Throws<InvalidDataException>(() => WolfDataLoader.ParseCommonEvents(badArgPage));
+    }
+
+    [Fact]
+    public void ModVfs_StreamingZipBounds_NestedPatchFlush_AndConsolidatedScriptRules()
+    {
+        string tmp = CreateTempDir("modvfs_stream");
+        try
+        {
+            string forgedZip = Path.Combine(tmp, "forged_len.zip");
+            byte[] smallPayload = [0x89, 0x50, 0x4E, 0x47];
+            using (var fs = new FileStream(forgedZip, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var archive = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: false))
+            {
+                ZipArchiveEntry e = archive.CreateEntry("Data/Picture/forged.png", CompressionLevel.NoCompression);
+                using Stream es = e.Open();
+                es.Write(smallPayload);
+            }
+            byte[] zipBytes = File.ReadAllBytes(forgedZip);
+            PatchZipUncompressedSize(zipBytes, expectedOrigSize: (uint)smallPayload.Length, forgedSize: 60_000_000u);
+            File.WriteAllBytes(forgedZip, zipBytes);
+
+            var cfg = new ModConfigFileDto
+            {
+                Mods = new List<ModEntryDto>
+                {
+                    new() { Id = "forged", Name = "Forged", SourcePath = "forged_len.zip", Enabled = true, Order = 1 },
+                },
+            };
+            using (var vfs = new ModVfs())
+            {
+                vfs.Mount(tmp, cfg);
+                int maxRented = 0;
+                bool readOk = vfs.TryReadTextureBytes(
+                    "Picture/forged.png",
+                    size =>
+                    {
+                        if (size > maxRented) maxRented = size;
+                        return new byte[size];
+                    },
+                    _ => { },
+                    out byte[]? buf,
+                    out int len,
+                    out _,
+                    out _);
+                Assert.True(readOk);
+                Assert.NotNull(buf);
+                Assert.Equal(smallPayload.Length, len);
+                Assert.True(maxRented <= smallPayload.Length, $"rentBuffer was called with {maxRented} instead of streaming.");
+            }
+
+            Assert.True(ModVfs.IsScriptOverridePath("BasicData/CommonEvent.dat"));
+            Assert.True(ModVfs.IsScriptOverridePath("CommonEvent.dat"));
+            Assert.True(ModVfs.IsScriptOverridePath("MapData/Map001.mps"));
+            Assert.False(ModVfs.IsScriptOverridePath("Picture/CommonEvent.dat"));
+            Assert.False(ModVfs.IsScriptOverridePath("Picture/fake.mps"));
+            Assert.False(ModVfs.IsScriptOverridePath("BasicData/Game.dat"));
+
+            string nonScriptZip = Path.Combine(tmp, "non_script_misplaced.zip");
+            using (var fs = new FileStream(nonScriptZip, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var archive = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: false))
+            {
+                using (var s1 = archive.CreateEntry("Data/Picture/CommonEvent.dat").Open())
+                    s1.Write([1, 2, 3]);
+                using (var s2 = archive.CreateEntry("Data/Picture/fake.mps").Open())
+                    s2.Write([1, 2, 3]);
+            }
+            ModZipInspectionResult misplacedInspect = ModVfs.InspectZipArchive(nonScriptZip);
+            Assert.True(misplacedInspect.Ok);
+            Assert.False(misplacedInspect.HasScriptChanges);
+
+            using (var vfs2 = new ModVfs())
+            {
+                vfs2.Mount(tmp, new ModConfigFileDto
+                {
+                    Mods = new List<ModEntryDto>
+                    {
+                        new() { Id = "misplaced", Name = "Misplaced", SourcePath = "non_script_misplaced.zip", Enabled = true, Order = 1 },
+                    },
+                });
+                Assert.False(vfs2.HasActiveScriptOverrides);
+                Assert.Equal("", vfs2.ScriptProfileHash);
+            }
+
+            string srcDir = Path.Combine(tmp, "bundle_dir");
+            Directory.CreateDirectory(Path.Combine(srcDir, "Data", "Picture"));
+            Directory.CreateDirectory(Path.Combine(srcDir, "Hotfix", "Data", "Picture"));
+            File.WriteAllBytes(Path.Combine(srcDir, "Data", "Picture", "a.png"), [0x89, 0x50]);
+            File.WriteAllBytes(Path.Combine(srcDir, "Hotfix", "Data", "Picture", "b.png"), [0x89, 0x50, 0x4E, 0x47]);
+
+            string extractedPatch = Path.Combine(tmp, "extracted_hotfix.zip");
+            Assert.True(ModVfs.TryExtractNestedPatchZip(srcDir, isZip: false, "Hotfix", extractedPatch, out int count, out string err), err);
+            Assert.Equal(1, count);
+            using var checkZip = ZipFile.OpenRead(extractedPatch);
+            Assert.NotNull(checkZip.GetEntry("Data/Picture/b.png"));
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void MediaPakReader_And_ModVfsBridge_ImageHeaderPrevalidationIsFailClosed()
+    {
+        string godotRoot = FindGodotRoot();
+        string pakSrc = File.ReadAllText(Path.Combine(godotRoot, "presentation", "MediaPakReader.cs"));
+        string bridgeSrc = File.ReadAllText(Path.Combine(godotRoot, "presentation", "ModVfsBridge.cs"));
+
+        Assert.Contains("internal static bool TryValidateImageHeaderDimensions(ReadOnlySpan<byte> span, string format, out string error)", pakSrc, StringComparison.Ordinal);
+        Assert.Contains("internal static bool AreImageDimensionsWithinCap(long width, long height)", pakSrc, StringComparison.Ordinal);
+        Assert.Contains("VP8X", pakSrc, StringComparison.Ordinal);
+        Assert.Contains("VP8L", pakSrc, StringComparison.Ordinal);
+        Assert.Contains("0x2F", pakSrc, StringComparison.Ordinal);
+        Assert.Contains("0x9D", pakSrc, StringComparison.Ordinal);
+        Assert.Contains("dibSize == 12", pakSrc, StringComparison.Ordinal);
+        Assert.Contains("default:", pakSrc, StringComparison.Ordinal);
+        Assert.Contains("unsupported image format", pakSrc, StringComparison.Ordinal);
+
+        int readImgIdx = bridgeSrc.IndexOf("public Image? ReadImage(string logical)", StringComparison.Ordinal);
+        int readAudioIdx = bridgeSrc.IndexOf("public AudioStream? ReadAudioStream(string logical)", StringComparison.Ordinal);
+        Assert.True(readImgIdx > 0 && readAudioIdx > readImgIdx);
+        string readImageBody = bridgeSrc[readImgIdx..readAudioIdx];
+
+        Assert.Contains("MediaPakReader.TryValidateImageHeaderDimensions", readImageBody, StringComparison.Ordinal);
+        Assert.Contains("MediaPakReader.AreImageDimensionsWithinCap", readImageBody, StringComparison.Ordinal);
+        Assert.Contains("GD.PushWarning", readImageBody, StringComparison.Ordinal);
+        Assert.DoesNotContain("LastError", readImageBody, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ModVfsBridge_DeleteMod_OnlyClosesWhenMountedAndRemountsOnFailureOrRemaining()
+    {
+        string godotRoot = FindGodotRoot();
+        string bridgeSrc = File.ReadAllText(Path.Combine(godotRoot, "presentation", "ModVfsBridge.cs"));
+
+        int delIdx = bridgeSrc.IndexOf("public bool DeleteMod(string modsDir, string modId)", StringComparison.Ordinal);
+        int inspectIdx = bridgeSrc.IndexOf("public Godot.Collections.Dictionary InspectZipForMod", StringComparison.Ordinal);
+        Assert.True(delIdx > 0 && inspectIdx > delIdx);
+        string deleteBody = bridgeSrc[delIdx..inspectIdx];
+
+        Assert.Contains("_vfs.GetModDiagnostics(modId).Mounted", deleteBody, StringComparison.Ordinal);
+        Assert.Contains("if (wasMounted)", deleteBody, StringComparison.Ordinal);
+        Assert.Contains("_vfs.Mount(modsDir,", deleteBody, StringComparison.Ordinal);
+        Assert.Contains("finally", deleteBody, StringComparison.Ordinal);
+    }
+}
