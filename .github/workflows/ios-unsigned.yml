@@ -7,11 +7,6 @@ on:
         description: 'Package version'
         required: false
         default: '0.1.2'
-      use_custom_template:
-        description: 'Use cached custom 2D GLES3+Mono iOS template when available'
-        required: false
-        type: boolean
-        default: true
 
 # Action pinning policy: official GitHub actions/* track major tags; third-party actions pin full commit SHAs.
 permissions:
@@ -89,7 +84,6 @@ jobs:
           test -f "$TEMPLATE_DIR/ios.zip"
 
       - name: Restore custom iOS 2D/GLES3+Mono template cache
-        if: ${{ inputs.use_custom_template != false }}
         id: custom-ios-tpl
         uses: actions/cache/restore@v5
         with:
@@ -97,15 +91,17 @@ jobs:
           key: custom-tpl-${{ env.GODOT_RELEASE }}-ios-arm64-${{ hashFiles('tools/templates/build_custom_template.py', 'tools/templates/custom_2d_mono.py') }}
 
       - name: Log and verify custom iOS template cache
-        if: ${{ inputs.use_custom_template != false }}
         env:
           CACHE_HIT: ${{ steps.custom-ios-tpl.outputs.cache-hit }}
           CACHE_MATCHED_KEY: ${{ steps.custom-ios-tpl.outputs.cache-matched-key }}
         run: |
           set -euo pipefail
           echo "custom-ios-tpl cache-hit=$CACHE_HIT cache-matched-key=$CACHE_MATCHED_KEY"
-          if [ -f dist/templates/ios/ios.zip ]; then
-            "$PYTHON_BIN" - <<'PY'
+          if [ ! -f dist/templates/ios/ios.zip ]; then
+            echo "ERROR: custom iOS template cache is missing; run custom-templates.yml first" >&2
+            exit 1
+          fi
+          "$PYTHON_BIN" - <<'PY'
           import zipfile
           from pathlib import Path
 
@@ -127,20 +123,17 @@ jobs:
               invalid_reason = f"corrupt archive: {exc}"
 
           if invalid_reason:
-              print(f"::warning::Discarding invalid cached {template} ({invalid_reason}); falling back to official template.")
-              template.unlink(missing_ok=True)
+              raise SystemExit(f"invalid cached custom iOS template: {invalid_reason}")
           else:
               print(
                   f"IOS_TEMPLATE_VERIFY_OK template={template} bytes={template.stat().st_size} "
                   f"engine={main_bytes} camera={camera_bytes}"
               )
           PY
-          fi
 
       - name: Build engine-only unsigned IPA
         env:
           PACKAGE_VERSION: ${{ inputs.version }}
-          USE_CUSTOM_TEMPLATE: ${{ inputs.use_custom_template != false }}
         run: |
           ARGS=(
             --version "$PACKAGE_VERSION"
@@ -148,9 +141,6 @@ jobs:
             --allow-placeholder
             --force
           )
-          if [ "$USE_CUSTOM_TEMPLATE" = "false" ]; then
-            ARGS+=(--official-template)
-          fi
           bash tools/package_ios.sh "${ARGS[@]}"
 
       - name: Upload engine-only IPA artifact

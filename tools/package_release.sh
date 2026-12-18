@@ -34,7 +34,6 @@ BROTLI=false
 INSTALLER=false
 ALLOW_PLACEHOLDER=false
 TEMPLATE_OPT=""
-OFFICIAL_TEMPLATE=false
 MEDIA_PAK_OPT=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -45,7 +44,6 @@ while [ "$#" -gt 0 ]; do
     --brotli) BROTLI=true; shift ;;
     --installer) INSTALLER=true; shift ;;
     --allow-placeholder) ALLOW_PLACEHOLDER=true; shift ;;
-    --official-template) OFFICIAL_TEMPLATE=true; shift ;;
     --version)
       if [ "$#" -lt 2 ]; then
         echo "ERROR: --version requires a value" >&2
@@ -71,7 +69,7 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     *)
-      echo "usage: tools/package_release.sh [--demo] [--lossless [--delta]] [--media-pak FILE] [--hd] [--brotli] [--installer] [--allow-placeholder] [--version VER] [--template FILE|--official-template]" >&2
+      echo "usage: tools/package_release.sh [--demo] [--lossless [--delta]] [--media-pak FILE] [--hd] [--brotli] [--installer] [--allow-placeholder] [--version VER] [--template FILE]" >&2
       exit 2
       ;;
   esac
@@ -83,11 +81,7 @@ if [ "$DELTA" = true ] && [ "$LOSSLESS" != true ]; then
   echo "ERROR: --delta requires --lossless" >&2
   exit 2
 fi
-if [ -n "$TEMPLATE_OPT" ] && [ "$OFFICIAL_TEMPLATE" = true ]; then
-  echo "ERROR: --template and --official-template are mutually exclusive" >&2
-  exit 2
-fi
-if [ -z "$TEMPLATE_OPT" ] && [ "$OFFICIAL_TEMPLATE" != true ] && [ "${LWSMF_OFFICIAL_TEMPLATE:-0}" != "1" ]; then
+if [ -z "$TEMPLATE_OPT" ]; then
   for _tpl in \
     "$ROOT/work/out/templates/windows/windows_release_x86_64.exe" \
     "$ROOT/dist/templates/windows/windows_release_x86_64.exe"
@@ -98,6 +92,14 @@ if [ -z "$TEMPLATE_OPT" ] && [ "$OFFICIAL_TEMPLATE" != true ] && [ "${LWSMF_OFFI
       break
     fi
   done
+fi
+if [ -z "$TEMPLATE_OPT" ]; then
+  echo "ERROR: custom Windows 2D Mono template is required; use --template FILE or place it under work/out/templates/windows/" >&2
+  exit 2
+fi
+if [ ! -f "$(to_posix_path "$TEMPLATE_OPT")" ] && [ ! -f "$TEMPLATE_OPT" ]; then
+  echo "ERROR: custom release template not found: $TEMPLATE_OPT" >&2
+  exit 2
 fi
 if [ -n "$MEDIA_PAK_OPT" ] && [ "$LOSSLESS" = true ]; then
   echo "ERROR: --media-pak cannot be combined with --lossless" >&2
@@ -433,18 +435,6 @@ if [ "$HD" = true ]; then
     --out "$(to_win_path "$STAGE/work/all/media_hd.pak")"
 fi
 
-echo "== staging converter =="
-if [ -d "$ROOT/converter" ]; then
-  cp -a "$ROOT/converter" "$STAGE/converter"
-  find "$STAGE/converter" -type d -name __pycache__ -prune -exec rm -rf {} +
-  find "$STAGE/converter" -type f -name '*.pyc' -delete
-  rm -rf "$STAGE/converter/tests"
-fi
-if [ -f "$ROOT/docs/BASELINE.json" ]; then
-  mkdir -p "$STAGE/docs"
-  cp -a "$ROOT/docs/BASELINE.json" "$STAGE/docs/BASELINE.json"
-fi
-
 echo "== pre-swap release audit =="
 "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/release_audit.py")" --dist "$(to_win_path "$STAGE")"
 
@@ -498,7 +488,6 @@ buckets = {
     "game_data": sum(p.stat().st_size for p in (out_dir / "game_data").rglob("*") if p.is_file()),
     "work/all/media.pak": pak.stat().st_size,
     "work/all/other": sum(p.stat().st_size for p in (out_dir / "work/all").rglob("*") if p.is_file() and p != pak),
-    "converter": sum(p.stat().st_size for p in (out_dir / "converter").rglob("*") if p.is_file()),
 }
 total = sum(buckets.values())
 print("=== SIZE LEDGER ===")

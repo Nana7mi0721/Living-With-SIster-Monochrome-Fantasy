@@ -42,6 +42,15 @@ BROTLI_GAME_DATA_FILES = set(brotli_json.BROTLI_JSON_NAMES)
 PROJECT_FILES = ("CDataBase.project", "DataBase.project", "SysDatabase.project")
 FORBIDDEN_SAVE_RE = re.compile(r"^(savedata.*\.sav|save_\d+\.json|quicksave\.json|system\.json)(\.bak)?$", re.I)
 FORBIDDEN_APK_PREFIXES = (
+    "assets/core_cs.tests/",
+    "assets/converter/",
+    "assets/docs/",
+    "assets/mobile_data/converter/",
+    "assets/mobile_data/docs/",
+    "assets/mobile_data/oracle/",
+    "assets/mobile_data/tools/",
+    "assets/oracle/",
+    "assets/tools/",
     "addons/godot_ai/",
     "assets/tests/",
     "assets/tests_gd/",
@@ -319,6 +328,13 @@ def cmd_verify_apk(args: argparse.Namespace) -> int:
             base = PurePosixPath(name).name
             if FORBIDDEN_SAVE_RE.match(base):
                 errors.append(f"forbidden player save slot in APK: {name}")
+
+        sparse_pck = infos.get("assets/assets.sparsepck")
+        if sparse_pck is not None and sparse_pck.file_size > 0:
+            pck_bytes = zf.read(sparse_pck)
+            for marker in (b"core_cs.Tests/", b"addons/godot_ai/", b"res://tests/", b"res://tests_gd/"):
+                if marker in pck_bytes:
+                    errors.append(f"forbidden PCK content in APK: {marker.decode('ascii')}")
 
     if errors:
         print("ANDROID_APK_VERIFY_FAIL")

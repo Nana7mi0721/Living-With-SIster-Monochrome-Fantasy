@@ -38,6 +38,8 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import ios_inject_data
+
 API_BASE = "https://api.github.com"
 DEFAULT_WORKFLOW = "ios-unsigned.yml"
 CUSTOM_TEMPLATES_WORKFLOW = "custom-templates.yml"
@@ -966,13 +968,12 @@ class GitHubActionsClient:
         ref: str,
         version: str = "0.1.2",
         *,
-        use_custom_template: bool = True,
         inputs: dict[str, Any] | None = None,
     ) -> None:
         payload_inputs = (
             dict(inputs)
             if inputs is not None
-            else {"version": version, "use_custom_template": bool(use_custom_template)}
+            else {"version": version}
         )
         status, _ = self.request_json(
             "POST",
@@ -1084,7 +1085,11 @@ def download_run_ipa(
     with tempfile.TemporaryDirectory(prefix="lwsmf-gh-art-") as tmp:
         art_zip = Path(tmp) / f"{safe_art}-run{run_id}.zip"
         client.download_file(dl_url, art_zip)
-        return extract_ipa_from_artifact_zip(art_zip, out_dir)
+        ipa = extract_ipa_from_artifact_zip(art_zip, out_dir)
+    engine_issues = ios_inject_data.validate_custom_engine_ipa(ipa)
+    if engine_issues:
+        raise GitHubCIError("; ".join(engine_issues))
+    return ipa
 
 
 def fetch_latest_ios_ipa(
@@ -1193,15 +1198,14 @@ def trigger_and_download_ios_ipa(
     workflow: str = DEFAULT_WORKFLOW,
     poll_interval: int = 15,
     timeout_seconds: int = 3600,
-    use_custom_template: bool = True,
 ) -> tuple[Path, int]:
     def _dispatch() -> None:
         print(
             f"Dispatching {workflow} on {client.repo}@{ref} "
-            f"(version={version}, use_custom_template={use_custom_template})...",
+            f"(version={version}, custom template required)...",
             flush=True,
         )
-        client.dispatch_workflow(workflow, ref, version, use_custom_template=use_custom_template)
+        client.dispatch_workflow(workflow, ref, version)
 
     run_id, _ = _dispatch_and_wait_workflow(
         client,
@@ -1361,7 +1365,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", default=detected_repo or "", help="GitHub repository owner/name (default: git origin)")
     parser.add_argument("--ref", default=detected_branch, help="Branch or tag ref for --trigger / --trigger-templates")
     parser.add_argument("--version", default="0.1.2", help="Package version input / expected artifact version")
-    parser.add_argument("--official-template", action="store_true", help="Pass use_custom_template=false to ios-unsigned.yml")
     parser.add_argument("--template-platform", choices=("all", "windows", "android", "ios"), default="all", help="Target platform(s) for custom-templates.yml")
     parser.add_argument("--workflow", default=DEFAULT_WORKFLOW, help="Workflow file name")
     parser.add_argument("--out-dir", type=Path, default=None, help="Output directory (default: work/out/ios_ci/<version> or work/out/templates)")
@@ -1476,7 +1479,6 @@ def main(argv: list[str] | None = None) -> int:
                 workflow=args.workflow,
                 poll_interval=max(5, args.poll_interval),
                 timeout_seconds=max(60, ipa_timeout),
-                use_custom_template=not args.official_template,
             )
     except GitHubCIError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

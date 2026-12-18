@@ -32,9 +32,6 @@ REQUIRED_FILES = [
     "work/all/BasicData/CDataBase.project",
     "work/all/BasicData/DataBase.project",
     "work/all/BasicData/SysDatabase.project",
-    "converter/cli.py",
-    "converter/convert.bat",
-    "docs/BASELINE.json",
 ]
 
 BROTLI_OR_PLAIN_GAME_DATA = [
@@ -44,6 +41,11 @@ BROTLI_OR_PLAIN_GAME_DATA = [
 ]
 
 FORBIDDEN_STAGE_DIRS = [
+    ".github",
+    "converter",
+    "docs",
+    "oracle",
+    "tools",
     "work/all/save",
     "work/all/MapChip",
     "work/all/MapData",
@@ -176,7 +178,13 @@ def audit(
     pck_path = dist / "game/Lwsmf.pck"
     if pck_path.is_file():
         pck_bytes = pck_path.read_bytes()
-        for needle in (b"addons/godot_ai", b"res://tests/", b"res://tests_gd/", b"mobile_data/"):
+        for needle in (
+            b"core_cs.Tests/",
+            b"addons/godot_ai",
+            b"res://tests/",
+            b"res://tests_gd/",
+            b"mobile_data/",
+        ):
             if needle in pck_bytes:
                 errors.append(f"Lwsmf.pck contains excluded dev content matching {needle.decode('utf-8')}")
 
@@ -233,12 +241,6 @@ def audit(
         stats["assets"] += 1
 
     local_patterns = _load_local_privacy_patterns(Path(__file__).resolve().parent.parent, errors)
-    conv_dir = dist / "converter"
-    if conv_dir.is_dir():
-        for p in conv_dir.rglob("*"):
-            if p.is_file() and p.suffix.lower() in (".py", ".bat", ".md", ".txt"):
-                _scan_text_privacy(p, p.relative_to(dist).as_posix(), errors, local_patterns)
-
     for path in dist.rglob("*"):
         if path.is_file():
             stats["files"] += 1

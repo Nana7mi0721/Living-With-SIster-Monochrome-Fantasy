@@ -39,6 +39,7 @@ for _p in (str(TOOLS_DIR), str(MOBILE_DIR)):
 
 import env_check  # noqa: E402
 import github_ios_ci  # noqa: E402
+import ios_inject_data  # noqa: E402
 import pack_media  # noqa: E402
 import toolchain_env  # noqa: E402
 
@@ -92,7 +93,6 @@ class ReleaseConfig:
     brotli: bool = True
     win_installer: bool = True
     include_hd: bool = False
-    use_custom_templates: bool = True
     win_template: str = ""
     android_template: str = ""
     media_pak: str = ""
@@ -121,7 +121,6 @@ class ReleaseConfig:
             brotli=bool(self.brotli),
             win_installer=bool(self.win_installer),
             include_hd=bool(self.include_hd),
-            use_custom_templates=bool(self.use_custom_templates),
             win_template=self.win_template.strip(),
             android_template=self.android_template.strip(),
             media_pak=self.media_pak.strip(),
@@ -204,8 +203,6 @@ def validate_config(cfg: ReleaseConfig) -> list[str]:
         )
     if cfg.media_delta and cfg.media_mode != "lossless":
         errors.append("--delta 仅支持真无损模式（--media-mode lossless），不能与 copy 模式同时使用")
-    if not cfg.use_custom_templates and (cfg.win_template or cfg.android_template):
-        errors.append("--official-templates 不能与 --win-template 或 --android-template 同时使用")
     if cfg.media_pak and not Path(_normalize_native_path(cfg.media_pak)).is_file():
         errors.append(f"指定的 --media-pak 文件不存在: {cfg.media_pak}")
     if cfg.win_template and not Path(_normalize_native_path(cfg.win_template)).is_file():
@@ -382,7 +379,7 @@ def collect_environment(repo_root: Path, version: str = "") -> dict[str, Any]:
         dotnet_android, dotnet_android_vers = find_dotnet_by_major(local_env, min_major=9)
 
     iscc, chinese_isl = toolchain_env.find_inno_setup(repo_root)
-    templates_dir = env_check.godot_templates_dir()
+    templates_dir = env_check.godot_templates_dir(repo_root)
     custom_templates = toolchain_env.find_custom_templates(repo_root)
     publish_dir, publish_present, publish_missing = toolchain_env.inspect_publish_dir(repo_root)
     media_info = inspect_media_pak(repo_root / "work/all/media.pak")
@@ -423,9 +420,9 @@ def collect_environment(repo_root: Path, version: str = "") -> dict[str, Any]:
         "dotnet_win_vers": dotnet_win_vers,
         "dotnet_android": dotnet_android,
         "dotnet_android_vers": dotnet_android_vers,
-        "java": env_check.find_jdk_tool("java"),
-        "keytool": env_check.find_jdk_tool("keytool"),
-        "android_sdk": env_check.find_android_sdk(),
+        "java": env_check.find_jdk_tool("java", repo_root),
+        "keytool": env_check.find_jdk_tool("keytool", repo_root),
+        "android_sdk": env_check.find_android_sdk(repo_root),
         "debug_keystore": (repo_root / "work/out/android/debug.keystore").is_file(),
         "iscc": iscc,
         "chinese_isl": chinese_isl,
@@ -609,6 +606,20 @@ def format_cmd(cmd: list[str]) -> str:
     return " ".join(parts)
 
 
+def resolve_custom_template(
+    target: str,
+    cfg: ReleaseConfig,
+    env_info: dict[str, Any],
+) -> Path | None:
+    explicit = cfg.win_template if target == "windows" else cfg.android_template
+    raw = _normalize_native_path(explicit) if explicit else ""
+    candidate = Path(raw) if raw else env_info.get("custom_templates", {}).get(target)
+    if candidate is None:
+        return None
+    path = Path(candidate)
+    return path if path.is_file() else None
+
+
 def build_platform_plan(
     target: str,
     cfg: ReleaseConfig,
@@ -654,15 +665,11 @@ def build_platform_plan(
                 args.append("--installer")
             else:
                 warnings.append("未检测到完整的 Inno Setup 或 ChineseSimplified.isl，本次仅生成便携 ZIP")
-        win_tpl: Path | None = None
-        if cfg.use_custom_templates:
-            win_tpl = Path(cfg.win_template) if cfg.win_template else env_info["custom_templates"].get("windows")
+        win_tpl = resolve_custom_template("windows", cfg, env_info)
         if win_tpl:
             args.extend(["--template", to_bash_path(win_tpl)])
-        elif not cfg.use_custom_templates:
-            args.append("--official-template")
         else:
-            warnings.append("未找到 Windows 定制 2D Mono 模板，将使用官方 Mono 模板")
+            warnings.append("未找到 Windows 定制 2D Mono 模板，正式构建将被阻断")
         if cfg.allow_placeholder_icons:
             args.append("--allow-placeholder")
         return args, extra_env, warnings
@@ -701,14 +708,12 @@ def build_platform_plan(
             args.append("--brotli")
 
         # Android custom template is built with target=template_release and only applies to release mode.
-        if cfg.android_mode == "release" and cfg.use_custom_templates:
-            and_tpl = Path(cfg.android_template) if cfg.android_template else env_info["custom_templates"].get("android")
+        if cfg.android_mode == "release":
+            and_tpl = resolve_custom_template("android", cfg, env_info)
             if and_tpl:
                 args.extend(["--template", to_bash_path(and_tpl)])
             else:
-                warnings.append("未找到 Android 定制 2D Mono 模板，将使用官方 Mono 模板")
-        elif not cfg.use_custom_templates:
-            args.append("--official-template")
+                warnings.append("未找到 Android Release 定制 2D Mono 模板，正式构建将被阻断")
         if cfg.allow_placeholder_icons:
             args.append("--allow-placeholder")
         elif cfg.android_mode != "release" and "icon_mobile.jpg" in env_info.get("publish_missing", []):
@@ -787,8 +792,6 @@ def validate_target_readiness(
             blockers.append("未检测到 Git Bash / MSYS2 bash（已排除 WSL System32\\bash.exe）")
         if not env_info["godot"]:
             blockers.append("未检测到 Godot 4.7.2 Mono 控制台程序")
-        if not env_info["templates_dir"]:
-            blockers.append("未检测到 Godot 4.7.2.stable.mono 官方导出模板目录")
         if pub_missing and not cfg.allow_placeholder_icons:
             blockers.append(
                 f"发布美术母版缺失 ({len(pub_missing)}/{len(req_pub)}): " + ", ".join(pub_missing)
@@ -797,15 +800,22 @@ def validate_target_readiness(
     if target == "windows":
         if not env_info["dotnet_win"]:
             blockers.append("未检测到 .NET 8+ SDK（Windows 导出必需）")
+        if resolve_custom_template("windows", cfg, env_info) is None:
+            blockers.append("未找到 Windows 定制 2D Mono 模板，正式包禁止回退官方模板")
         if cfg.include_hd and not env_info["hd_ready"]:
             blockers.append("已开启 2× HD 选项但 work/hd/hd_manifest.json 不存在")
     elif target == "android":
+        needs_official_templates = cfg.android_gradle_build or cfg.android_mode == "debug"
+        if needs_official_templates and not env_info["templates_dir"]:
+            blockers.append("未检测到 Godot 4.7.2.stable.mono 官方导出模板目录（Android Gradle 源码或 Debug 导出必需）")
         if not env_info["dotnet_android"]:
             blockers.append("未检测到 .NET 9+ SDK（Android 导出必需）")
         if not env_info["java"] or not env_info["keytool"]:
             blockers.append("未检测到 JDK (java/keytool)")
         if not env_info["android_sdk"]:
             blockers.append("未检测到 Android SDK (platform-tools & build-tools)")
+        if cfg.android_mode == "release" and resolve_custom_template("android", cfg, env_info) is None:
+            blockers.append("未找到 Android Release 定制 2D Mono 模板，正式包禁止回退官方模板")
         if cfg.android_mode == "release" and (not cfg.android_keystore or not Path(_normalize_native_path(cfg.android_keystore)).is_file()):
             blockers.append("Android Release 模式需要有效的 --keystore 文件路径")
         if (
@@ -825,6 +835,8 @@ def validate_target_readiness(
             ipa_path = Path(_normalize_native_path(resolved_ipa)) if resolved_ipa else None
             if ipa_path is None or not ipa_path.is_file():
                 blockers.append("未提供 macOS CI 生成的 iOS 无签名引擎壳 .ipa 文件（可用 --ios-ci-fetch / --ios-ci-trigger 自动获取）")
+            else:
+                blockers.extend(ios_inject_data.validate_custom_engine_ipa(ipa_path))
         if not env_info.get("ios_icon_path") and not cfg.allow_placeholder_icons:
             blockers.append("缺失 work/all/_publish/icon_mobile.jpg（iOS 正式应用图标必需）")
     return blockers
@@ -918,13 +930,13 @@ class UI:
         and_tpl = env_info["custom_templates"].get("android")
         ios_tpl = env_info["custom_templates"].get("ios")
         tpl_detail = (
-            f"Win: {fmt_mb(win_tpl.stat().st_size) if win_tpl else '官方模板'}  |  "
-            f"Android: {fmt_mb(and_tpl.stat().st_size) if and_tpl else '官方模板'} (Debug 固定用官方模板)  |  "
-            f"iOS: {fmt_mb(ios_tpl.stat().st_size) if ios_tpl else '官方模板'}"
+            f"Win: {fmt_mb(win_tpl.stat().st_size) if win_tpl else '缺失'}  |  "
+            f"Android: {fmt_mb(and_tpl.stat().st_size) if and_tpl else '缺失'} (Release)  |  "
+            f"iOS: {fmt_mb(ios_tpl.stat().st_size) if ios_tpl else '缺失'}"
         )
         status_table.add_row(
-            "定制 2D Mono 模板",
-            badge(bool(win_tpl and and_tpl and ios_tpl), warn=True),
+            "定制 2D Mono 模板（强制）",
+            badge(bool(win_tpl and and_tpl and ios_tpl)),
             tpl_detail,
         )
 
@@ -951,6 +963,12 @@ class UI:
         status_table.add_row("发行图标/海报 (_publish)", badge(pub_ok, warn=cfg.allow_placeholder_icons), pub_detail)
 
         ios_ipa = resolve_effective_ios_ipa(cfg, env_info)
+        ios_ipa_path = Path(_normalize_native_path(ios_ipa)) if ios_ipa else None
+        ios_ipa_issues = (
+            ios_inject_data.validate_custom_engine_ipa(ios_ipa_path)
+            if ios_ipa_path is not None and ios_ipa_path.is_file()
+            else []
+        )
         gh_sources = env_info.get("github_token_sources") or []
         gh_note = (
             f"CI 鉴权={' / '.join(gh_sources)}"
@@ -968,8 +986,10 @@ class UI:
             rb_note = "RayBurst=未配置"
         status_table.add_row(
             "iOS 引擎壳 (.ipa)",
-            badge(bool(ios_ipa and Path(_normalize_native_path(ios_ipa)).is_file()), warn=True),
-            f"{ios_ipa or '本地未下载（菜单 [4] 可一键触发/拉取 ios-unsigned.yml）'}  |  {gh_note}  |  {rb_note}",
+            badge(bool(ios_ipa_path and ios_ipa_path.is_file() and not ios_ipa_issues)),
+            f"{ios_ipa or '本地未下载（菜单 [4] 可一键触发/拉取 ios-unsigned.yml）'}"
+            f"{'  |  定制模板=OK' if ios_ipa_path and ios_ipa_path.is_file() and not ios_ipa_issues else ''}"
+            f"{'  |  定制模板=FAIL' if ios_ipa_issues else ''}  |  {gh_note}  |  {rb_note}",
         )
         self.console.print(status_table)
 
@@ -983,7 +1003,7 @@ class UI:
             f"[bold]媒体模式:[/bold] [cyan]{mode_label}[/cyan]   "
             f"[bold]Brotli JSON:[/bold] {'[green]开启[/green]' if cfg.brotli else '[yellow]关闭[/yellow]'}   "
             f"[bold]Windows 安装包:[/bold] {'[green]ZIP+Setup[/green]' if cfg.win_installer else '[yellow]仅 ZIP[/yellow]'}\n"
-            f"[bold]定制模板:[/bold] {'[green]优先启用[/green]' if cfg.use_custom_templates else '[yellow]官方模板[/yellow]'}   "
+            f"[bold]定制模板:[/bold] [green]强制启用（正式包禁止回退官方模板）[/green]   "
             f"[bold]Android 签名:[/bold] [cyan]{cfg.android_mode.upper()}[/cyan]   "
             f"[bold]Android 轨道:[/bold] {'[green]Gradle + LwsmfAndroidImporter v2 插件（默认完整包）[/green]' if cfg.android_gradle_build else '[yellow]零 Gradle 快轨（不含原生插件）[/yellow]'}   "
             f"[bold]2× HD 层:[/bold] {'[green]附加[/green]' if cfg.include_hd else '[dim]关闭[/dim]'}\n"
@@ -997,7 +1017,7 @@ class UI:
             ("2", "仅导出 Windows x64（便携 ZIP + 可选 Inno Setup 安装程序）", "cyan"),
             ("3", "仅导出 Android arm64 APK（自动剥离静态库 + 16KB 对齐 + v2/v3 签名）", "cyan"),
             ("4", "iOS arm64 打包（一键触发/拉取 GitHub Actions 引擎壳 + 真无损数据与正式图标注入）", "cyan"),
-            ("5", "修改发包配置（版本号 / 无损或直通 / Brotli / Setup / 模板 / 签名 / 占位图标）", "yellow"),
+            ("5", "修改发包配置（版本号 / 无损或直通 / Brotli / Setup / 签名 / 占位图标）", "yellow"),
             ("6", "从零按活体清单剪枝并重建 Modes 1-3 差分无损 work/all/media.pak", "magenta"),
             ("7", "环境与素材深度体检（env_check + 隐私扫描 + 跨平台素材一致性 + _publish 清单）", "white"),
             ("8", "校验与查看 dist/ 产物（PE/Setup 烟测 + APK 图标/16KB + ZIP CRC + 三端哈希）", "white"),
@@ -1294,14 +1314,13 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
             f"[2] 媒体压缩模式            : {('真无损 WebP + WOLFDLT2 Modes 1-3 差分（默认）' if cfg.media_delta else '真无损 WebP（无差分）') if cfg.media_mode == 'lossless' else '原字节直通'}",
             f"[3] game_data Brotli 压缩   : {'开启' if cfg.brotli else '关闭'}",
             f"[4] Windows Inno Setup 安装 : {'开启（ZIP + Setup）' if cfg.win_installer else '关闭（仅便携 ZIP）'}",
-            f"[5] 优先使用定制 2D 模板    : {'开启' if cfg.use_custom_templates else '关闭（官方模板）'}",
-            f"[6] 附加 2× HD 媒体包       : {'开启' if cfg.include_hd else '关闭'}",
-            f"[7] Android 构建签名模式    : {android_signing_label}",
-            f"[8] iOS 引擎壳 IPA 路径     : {ipa_label}",
-            f"[9] 缺失 _publish 允许占位  : {'允许（仅测试）' if cfg.allow_placeholder_icons else '禁止（正式发包推荐）'}",
-            f"[10] Android Gradle 完整构建轨: {android_track_label(cfg)}",
-            f"[11] WOLFDLT2 Modes 1-3 差分: {'开启 (默认 --delta)' if cfg.media_delta else '关闭'}",
-            f"[12] RayBurst 下载加速      : {rb_label}",
+            f"[5] 附加 2× HD 媒体包       : {'开启' if cfg.include_hd else '关闭'}",
+            f"[6] Android 构建签名模式    : {android_signing_label}",
+            f"[7] iOS 引擎壳 IPA 路径     : {ipa_label}",
+            f"[8] 缺失 _publish 允许占位  : {'允许（仅测试）' if cfg.allow_placeholder_icons else '禁止（正式发包推荐）'}",
+            f"[9] Android Gradle 完整构建轨: {android_track_label(cfg)}",
+            f"[10] WOLFDLT2 Modes 1-3 差分: {'开启 (默认 --delta)' if cfg.media_delta else '关闭'}",
+            f"[11] RayBurst 下载加速      : {rb_label}",
             "[0] 保存并返回主菜单",
         ]
         for line in options:
@@ -1334,10 +1353,8 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
         elif choice == "4":
             cfg.win_installer = not cfg.win_installer
         elif choice == "5":
-            cfg.use_custom_templates = not cfg.use_custom_templates
-        elif choice == "6":
             cfg.include_hd = not cfg.include_hd
-        elif choice == "7":
+        elif choice == "6":
             if cfg.android_mode == "release":
                 cfg.android_mode = "debug"
                 cfg.android_ks_pass = ""
@@ -1361,18 +1378,18 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
                 key_pass = prompt_secret("Key Password（仅存内存不落盘，留空同 Keystore Password）")
                 if key_pass:
                     cfg.android_key_pass = key_pass
-        elif choice == "8":
+        elif choice == "7":
             discovered = env_info.get("ios_engine_ipas") or []
             cfg.ios_engine_ipa = _prompt_ios_ipa_candidate(discovered, cfg.ios_engine_ipa, ui)
-        elif choice == "9":
+        elif choice == "8":
             cfg.allow_placeholder_icons = not cfg.allow_placeholder_icons
-        elif choice == "10":
+        elif choice == "9":
             cfg.android_gradle_build = not cfg.android_gradle_build
-        elif choice == "11":
+        elif choice == "10":
             cfg.media_delta = not cfg.media_delta
             if cfg.media_delta:
                 cfg.media_mode = "lossless"
-        elif choice == "12":
+        elif choice == "11":
             _prompt_configure_rayburst(REPO_ROOT, ui)
             env_info["rayburst"] = github_ios_ci.inspect_rayburst(REPO_ROOT)
         cfg = cfg.normalized()
@@ -1400,8 +1417,6 @@ def acquire_ios_ipa_via_ci(
     ]
     if ref:
         cmd.extend(["--ref", ref])
-    if mode == "trigger" and not cfg.use_custom_templates:
-        cmd.append("--official-template")
     if rayburst_dir:
         cmd.extend(["--rayburst-dir", rayburst_dir])
     if no_rayburst:
@@ -1759,8 +1774,6 @@ def execute_targets(
             "--ref",
             ci_branch,
         ]
-        if not run_cfg.use_custom_templates:
-            ios_ci_cmd.append("--official-template")
 
     plans: list[tuple[str, list[str], dict[str, str]]] = []
     for t in targets:
@@ -2065,7 +2078,7 @@ def run_windows_setup_smoke(setup_exe: Path, expected_pak: Path, repo_root: Path
 
 def verify_ios_ipa_icons(ipa_path: Path) -> tuple[list[str], dict[str, Any]]:
     """Verify injected loose AppIcon PNGs and Info.plist CFBundleIcons inside an iOS IPA."""
-    issues: list[str] = []
+    issues: list[str] = ios_inject_data.validate_custom_engine_ipa(ipa_path)
     meta: dict[str, Any] = {
         "app_prefix": "",
         "icon_count": 0,
@@ -2198,6 +2211,9 @@ def verify_dist_artifacts(repo_root: Path, cfg: ReleaseConfig, ui: UI, smoke_set
                 tpl_tag = "定制 2D Mono 模板" if win_exe.stat().st_size < 70 * 1024 * 1024 else "官方 Mono 模板"
                 ui.print(f"  Windows Lwsmf.exe: {fmt_mb(win_exe.stat().st_size)} ({tpl_tag})")
                 summary_lines.append(f"[windows.exe] path={win_exe} bytes={win_exe.stat().st_size} template={tpl_tag}")
+                if tpl_tag != "定制 2D Mono 模板":
+                    rc_all = 1
+                    win_ok = False
         if win_zip.is_file():
             with zipfile.ZipFile(win_zip, "r") as zf:
                 bad_zip = zf.testzip()
@@ -2258,6 +2274,9 @@ def verify_dist_artifacts(repo_root: Path, cfg: ReleaseConfig, ui: UI, smoke_set
             f"Brotli={'开启' if meta['brotli_json'] else '未开启'} | "
             f"图标前景={meta['fg_bbox']} 背景={meta['bg_hex']}"
         )
+        if so_tag != "定制 2D Mono 模板":
+            rc_all = 1
+            and_ok = False
         if icon_issues:
             rc_all = 1
             and_ok = False
@@ -2535,7 +2554,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--android-ks-user", default="", help="Android Keystore Alias")
     parser.add_argument("--no-brotli", action="store_true", help="关闭 game_data Brotli 压缩")
     parser.add_argument("--no-installer", action="store_true", help="关闭 Windows Inno Setup 安装包")
-    parser.add_argument("--official-templates", action="store_true", help="强制使用官方模板而非定制 2D Mono 模板")
     parser.add_argument("--win-template", default="", help="显式指定 Windows 定制模板路径")
     parser.add_argument("--android-template", default="", help="显式指定 Android Release 定制模板路径")
     parser.add_argument("--hd", action="store_true", help="附加 2× HD 媒体包（Windows）")
@@ -2581,8 +2599,6 @@ def main(argv: list[str] | None = None) -> int:
         cfg.brotli = False
     if args.no_installer:
         cfg.win_installer = False
-    if args.official_templates:
-        cfg.use_custom_templates = False
     if args.win_template:
         cfg.win_template = args.win_template
     if args.android_template:

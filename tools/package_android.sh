@@ -21,7 +21,6 @@ KS_PASS_OPT="${LWSMF_ANDROID_KS_PASS:-android}"
 KEY_PASS_OPT="${LWSMF_ANDROID_KEY_PASS:-}"
 FONT_OPT=""
 TEMPLATE_OPT=""
-OFFICIAL_TEMPLATE=false
 MEDIA_PAK_OPT=""
 OUT_DIR=""
 DRY_RUN=false
@@ -116,7 +115,6 @@ Usage: tools/package_android.sh [options]
   --key-pass PASS   private-key password (default: same as --ks-pass)
   --font FILE       optional Lolita.ttf to bundle into mobile_data
   --template FILE   optional custom Android APK template (auto-detected if present)
-  --official-template  force Godot's official Android template even if a custom template exists
   --gradle-build    enable Godot Gradle build and bundle LwsmfAndroidImporter v2 plugin
   --build-android-plugin  compile LwsmfAndroidImporter AARs + run Kotlin JVM unit tests, then exit
   --skip-plugin-build     reuse prebuilt AARs in godot/addons/lwsmf_android_importer/bin/
@@ -149,7 +147,6 @@ while [ "$#" -gt 0 ]; do
     --key-pass) need_arg "$@"; KEY_PASS_OPT="$2"; shift 2 ;;
     --font)     need_arg "$@"; FONT_OPT="$2"; shift 2 ;;
     --template) need_arg "$@"; TEMPLATE_OPT="$2"; shift 2 ;;
-    --official-template) OFFICIAL_TEMPLATE=true; shift ;;
     --gradle-build) GRADLE_BUILD=true; shift ;;
     --build-android-plugin) BUILD_PLUGIN_ONLY=true; shift ;;
     --skip-plugin-build) SKIP_PLUGIN_BUILD=true; shift ;;
@@ -170,10 +167,6 @@ if [ "$DELTA" = true ] && [ "$LOSSLESS" != true ]; then
   echo "ERROR: --delta requires --lossless" >&2
   exit 2
 fi
-if [ -n "$TEMPLATE_OPT" ] && [ "$OFFICIAL_TEMPLATE" = true ]; then
-  echo "ERROR: --template and --official-template are mutually exclusive" >&2
-  exit 2
-fi
 if [ "$BUILD_MODE" = "debug" ] && [ -n "$TEMPLATE_OPT" ]; then
   case "$(basename "$TEMPLATE_OPT" | tr '[:upper:]' '[:lower:]')" in
     *release*)
@@ -185,7 +178,7 @@ if [ "$BUILD_MODE" = "debug" ] && [ -n "$TEMPLATE_OPT" ]; then
       ;;
   esac
 fi
-if [ "$BUILD_MODE" = "release" ] && [ -z "$TEMPLATE_OPT" ] && [ "$OFFICIAL_TEMPLATE" != true ] && [ "${LWSMF_OFFICIAL_TEMPLATE:-0}" != "1" ]; then
+if [ "$BUILD_MODE" = "release" ] && [ -z "$TEMPLATE_OPT" ]; then
   for _tpl in \
     "$ROOT/work/out/templates/android/android_release.apk" \
     "$ROOT/work/out/android-mono-template/android_monoRelease.apk" \
@@ -197,6 +190,10 @@ if [ "$BUILD_MODE" = "release" ] && [ -z "$TEMPLATE_OPT" ] && [ "$OFFICIAL_TEMPL
       break
     fi
   done
+fi
+if [ "$BUILD_MODE" = "release" ] && [ -z "$TEMPLATE_OPT" ]; then
+  echo "ERROR: custom Android release 2D Mono template is required; use --template FILE or place it under work/out/templates/android/" >&2
+  exit 2
 fi
 if [ "$LOSSLESS" = true ] && [ -n "$MEDIA_PAK_OPT" ]; then
   echo "ERROR: --lossless and --media-pak are mutually exclusive" >&2
@@ -773,7 +770,7 @@ PY
 )"
   if [ -n "$TPL_DIR" ] && [ -f "$TPL_DIR/android_source.zip" ]; then
     CUSTOM_TPL_FOR_ZIP=""
-    if [ "$BUILD_MODE" = "release" ] && [ -n "$TEMPLATE_OPT" ] && [ "$OFFICIAL_TEMPLATE" != true ]; then
+    if [ "$BUILD_MODE" = "release" ] && [ -n "$TEMPLATE_OPT" ]; then
       echo "== synthesizing custom android_source.zip with D-85 template =="
       CUSTOM_TPL_FOR_ZIP="$TEMPLATE_OPT"
     fi

@@ -156,11 +156,16 @@ def find_godot_bin(repo_root: Path = REPO_ROOT, local_env: dict[str, str] | None
     return None
 
 
-def godot_templates_dir() -> Path | None:
+def godot_templates_dir(repo_root: Path = REPO_ROOT) -> Path | None:
     """Return the Godot 4.7.2 export templates directory if installed."""
-    override = msys_to_native_path(os.environ.get("GODOT_TEMPLATES_DIR", "").strip())
-    if override and Path(override).is_dir():
-        return Path(override)
+    local_env = parse_local_env_sh(repo_root)
+    for raw in (
+        os.environ.get("GODOT_TEMPLATES_DIR", "").strip(),
+        local_env.get("GODOT_TEMPLATES_DIR", "").strip(),
+    ):
+        override = msys_to_native_path(raw)
+        if override and Path(override).is_dir():
+            return Path(override)
     system = platform.system()
     candidates: list[Path] = []
     if system == "Windows":

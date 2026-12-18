@@ -99,6 +99,11 @@ def _build_synthetic_ipa(ipa_path: Path, extra_member: str | None = None) -> Non
         zf.writestr(link_info, b"A")
 
         zf.writestr("Payload/Lwsmf.app/game_data/old.json", b"{}")
+        zf.writestr(
+            "Payload/Lwsmf.app/lwsmf_template.txt",
+            ios_inject_data.CUSTOM_TEMPLATE_MARKER_CONTENT,
+        )
+        zf.writestr("Payload/Lwsmf.app/Lwsmf.pck", b"GDPC\x02\x00\x00\x00")
 
         if extra_member:
             zf.writestr(extra_member, b"bad")
@@ -387,6 +392,51 @@ class MobileToolsTest(unittest.TestCase):
                 lnk_type = (zf.getinfo("Payload/Lwsmf.app/Frameworks/Current").external_attr >> 16) & stat.S_IFMT(0o170000)
                 self.assertEqual(lnk_type, stat.S_IFLNK)
 
+    def test_ios_custom_engine_ipa_validation_requires_marker_and_runtime_pck(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def write_ipa(
+                name: str,
+                *,
+                marker: bytes | None = ios_inject_data.CUSTOM_TEMPLATE_MARKER_CONTENT,
+                pck: bytes | None = b"GDPC\x02\x00\x00\x00",
+            ) -> Path:
+                path = root / name
+                with zipfile.ZipFile(path, "w") as zf:
+                    if marker is not None:
+                        zf.writestr("Payload/Lwsmf.app/lwsmf_template.txt", marker)
+                    if pck is not None:
+                        zf.writestr("Payload/Lwsmf.app/Lwsmf.pck", pck)
+                return path
+
+            self.assertEqual(ios_inject_data.validate_custom_engine_ipa(write_ipa("valid.ipa")), [])
+
+            no_marker = ios_inject_data.validate_custom_engine_ipa(write_ipa("official.ipa", marker=None))
+            self.assertTrue(any("exactly one lwsmf_template.txt" in issue for issue in no_marker), no_marker)
+
+            wrong_marker = ios_inject_data.validate_custom_engine_ipa(
+                write_ipa("wrong-marker.ipa", marker=b"official-template\n")
+            )
+            self.assertTrue(any("not built with the custom" in issue for issue in wrong_marker), wrong_marker)
+
+            no_pck = ios_inject_data.validate_custom_engine_ipa(write_ipa("no-pck.ipa", pck=None))
+            self.assertTrue(any("exactly one payload Lwsmf.pck" in issue for issue in no_pck), no_pck)
+
+            bad_pck = ios_inject_data.validate_custom_engine_ipa(write_ipa("bad-pck.ipa", pck=b"NOPE"))
+            self.assertTrue(any("invalid runtime PCK" in issue for issue in bad_pck), bad_pck)
+
+            leaked_pck = ios_inject_data.validate_custom_engine_ipa(
+                write_ipa("leaked.ipa", pck=b"GDPC\x02\x00\x00\x00res://core_cs.Tests/Foo.gd")
+            )
+            self.assertTrue(any("non-runtime content" in issue for issue in leaked_pck), leaked_pck)
+
+            loose_converter = write_ipa("loose-converter.ipa")
+            with zipfile.ZipFile(loose_converter, "a") as zf:
+                zf.writestr("Payload/Lwsmf.app/converter/cli.py", b"dev")
+            loose_issues = ios_inject_data.validate_custom_engine_ipa(loose_converter)
+            self.assertTrue(any("non-runtime payload" in issue for issue in loose_issues), loose_issues)
+
     def test_ios_inject_rejects_traversal(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -469,6 +519,7 @@ class MobileToolsTest(unittest.TestCase):
                 by_label = {label: status for status, label, _ in rows}
                 self.assertEqual(by_label["godot"], "MISSING")
                 self.assertEqual(by_label["templates_dir"], "MISSING")
+                self.assertEqual(by_label["custom_template:android"], "MISSING")
                 self.assertGreaterEqual(blockers, 5)
 
             fake_proc = mock.Mock(returncode=1, stdout="", stderr="boom stderr")
@@ -655,9 +706,6 @@ class MobileToolsTest(unittest.TestCase):
                 "game/Lwsmf.exe",
                 "game/Lwsmf.pck",
                 "game/data_Lwsmf_windows_x86_64/Lwsmf.dll",
-                "converter/cli.py",
-                "converter/convert.bat",
-                "docs/BASELINE.json",
             ):
                 p = dist_dir / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
@@ -667,6 +715,21 @@ class MobileToolsTest(unittest.TestCase):
             shutil.copy2(REPO_ROOT / "godot/tests/fixtures/media_pack_tiny.pak", dist_dir / "work/all/media.pak")
             errors, _ = release_audit.audit(dist_dir)
             self.assertEqual(errors, [], f"unexpected release_audit errors: {errors}")
+
+            for non_runtime in (".github", "converter", "docs", "oracle", "tools"):
+                (dist_dir / non_runtime).mkdir()
+                non_runtime_errors, _ = release_audit.audit(dist_dir)
+                self.assertTrue(
+                    any(non_runtime in e for e in non_runtime_errors),
+                    non_runtime_errors,
+                )
+                (dist_dir / non_runtime).rmdir()
+
+            pck = dist_dir / "game/Lwsmf.pck"
+            pck.write_bytes(b"GDPC\x02\x00\x00\x00res://core_cs.Tests/Foo.gd")
+            pck_errors, _ = release_audit.audit(dist_dir)
+            self.assertTrue(any("Lwsmf.pck contains excluded dev content" in e for e in pck_errors), pck_errors)
+            pck.write_bytes(b"stub")
 
             (dist_dir / "mods").mkdir()
             mods_errors, _ = release_audit.audit(dist_dir)
@@ -1268,6 +1331,10 @@ class MobileToolsTest(unittest.TestCase):
         self.assertIn("assets/boot/generated/*.bin", presets["Windows Desktop"]["include_filter"])
         self.assertIn("assets/boot/generated/icon_pc_taskbar.png", presets["Windows Desktop"]["include_filter"])
         self.assertNotIn("assets/boot/generated/*.png", presets["Windows Desktop"]["exclude_filter"])
+        for platform_name in ("Windows Desktop", "Android", "iOS"):
+            self.assertIn("core_cs.Tests/*", presets[platform_name]["exclude_filter"])
+            self.assertIn("NuGet/*", presets[platform_name]["exclude_filter"])
+        self.assertIn("addons/*", presets["Android"]["exclude_filter"])
         self.assertEqual(presets["iOS"]["icons/icon_1024x1024"], "res://assets/boot/generated/ios_icon_1024.png")
         self.assertNotIn("CFBundleDisplayName", presets["iOS"]["application/additional_plist_content"])
         self.assertNotIn("CFBundleName", presets["iOS"]["application/additional_plist_content"])
@@ -1503,6 +1570,18 @@ class MobileToolsTest(unittest.TestCase):
             with zipfile.ZipFile(apk, "a") as zf:
                 zf.writestr("assets/tests/smoke.tscn", "[gd_scene]\n")
             self.assertNotEqual(android_data.main(["verify-apk", str(apk)]), 0)
+
+            test_assembly_apk = t / "leaked_test_assembly.apk"
+            _build_valid_apk(test_assembly_apk, staged)
+            with zipfile.ZipFile(test_assembly_apk, "a") as zf:
+                zf.writestr("assets/core_cs.Tests/CoreCs.Tests.dll", b"MZ_STUB")
+            self.assertNotEqual(android_data.main(["verify-apk", str(test_assembly_apk)]), 0)
+
+            leaked_pck_apk = t / "leaked_pck.apk"
+            _build_valid_apk(leaked_pck_apk, staged)
+            with zipfile.ZipFile(leaked_pck_apk, "a") as zf:
+                zf.writestr("assets/assets.sparsepck", b"GDPC\x02\x00\x00\x00res://core_cs.Tests/Foo.gd")
+            self.assertNotEqual(android_data.main(["verify-apk", str(leaked_pck_apk)]), 0)
 
     def test_pack_media_prune_game_data_and_lossless_idempotent(self) -> None:
         from io import BytesIO
@@ -1798,8 +1877,9 @@ class MobileToolsTest(unittest.TestCase):
             and_tpl = t / "android_release.apk"
             ipa_in = t / "LWSMF-0.2.0-ios-arm64.ipa"
             ios_icon = t / "icon_mobile.jpg"
-            for f in (win_tpl, and_tpl, ipa_in, ios_icon):
+            for f in (win_tpl, and_tpl, ios_icon):
                 f.write_bytes(b"stub")
+            _build_synthetic_ipa(ipa_in)
 
             fake_env = {
                 "bash": "bash",
@@ -1887,22 +1967,18 @@ class MobileToolsTest(unittest.TestCase):
             no_icon_env["ios_icon_path"] = None
             self.assertTrue(any("icon_mobile.jpg" in b for b in release_tui.validate_target_readiness("ios", cfg, no_icon_env)))
 
-            official_cfg = release_tui.ReleaseConfig(
-                version="0.2.0",
-                media_mode="copy",
-                brotli=True,
-                win_installer=False,
-                use_custom_templates=False,
-                ios_engine_ipa=str(ipa_in),
+            no_tpl_env = dict(fake_env)
+            no_tpl_env["custom_templates"] = {"windows": None, "android": None, "ios": None}
+            no_tpl_cfg = release_tui.ReleaseConfig(version="0.2.0", media_mode="copy")
+            win_no_tpl_cmd, _, _ = release_tui.build_platform_plan("windows", no_tpl_cfg, no_tpl_env, REPO_ROOT)
+            and_debug_cmd, _, _ = release_tui.build_platform_plan("android", no_tpl_cfg, no_tpl_env, REPO_ROOT)
+            self.assertNotIn("--official-template", win_no_tpl_cmd)
+            self.assertNotIn("--template", win_no_tpl_cmd)
+            self.assertNotIn("--official-template", and_debug_cmd)
+            self.assertNotIn("--template", and_debug_cmd)
+            self.assertTrue(
+                any("定制" in b for b in release_tui.validate_target_readiness("windows", no_tpl_cfg, no_tpl_env))
             )
-            win_off_cmd, _, _ = release_tui.build_platform_plan("windows", official_cfg, fake_env, REPO_ROOT)
-            and_off_cmd, _, _ = release_tui.build_platform_plan("android", official_cfg, fake_env, REPO_ROOT)
-            ios_off_cmd, _, _ = release_tui.build_platform_plan("ios", official_cfg, fake_env, REPO_ROOT)
-            self.assertIn("--official-template", win_off_cmd)
-            self.assertNotIn("--template", win_off_cmd)
-            self.assertIn("--official-template", and_off_cmd)
-            self.assertNotIn("--template", and_off_cmd)
-            self.assertNotIn("--lossless", ios_off_cmd)
 
             # Windows bash path normalization keeps POSIX paths for DOTNET_BIN/GODOT_BIN.
             if os.name == "nt":
@@ -1916,11 +1992,14 @@ class MobileToolsTest(unittest.TestCase):
                 self.assertEqual(wenv["DOTNET_BIN"], "/c/Tools/dotnet8/dotnet.exe")
                 self.assertEqual(aenv["DOTNET_BIN"], "/c/Tools/dotnet9/dotnet.exe")
 
-            # Unified shell scripts auto-detect custom templates and support --official-template.
+            # Formal release scripts require custom templates and expose no official fallback.
             for rel_sh in ("tools/package_release.sh", "tools/package_android.sh", "tools/package_ios.sh"):
                 script_text = (REPO_ROOT / rel_sh).read_text(encoding="utf-8")
-                self.assertIn("--official-template", script_text)
-                self.assertIn("LWSMF_OFFICIAL_TEMPLATE", script_text)
+                self.assertNotIn("--official-template", script_text)
+                self.assertNotIn("LWSMF_OFFICIAL_TEMPLATE", script_text)
+            release_sh = (REPO_ROOT / "tools/package_release.sh").read_text(encoding="utf-8")
+            self.assertNotIn("== staging converter ==", release_sh)
+            self.assertNotIn('docs/BASELINE.json', release_sh)
 
     def test_ios_inject_lossless_and_android_icon_verify(self) -> None:
         from io import BytesIO
@@ -1945,6 +2024,11 @@ class MobileToolsTest(unittest.TestCase):
             in_ipa = t / "engine.ipa"
             with zipfile.ZipFile(in_ipa, "w") as zf:
                 zf.writestr("Payload/Lwsmf.app/Info.plist", b"plist")
+                zf.writestr(
+                    "Payload/Lwsmf.app/lwsmf_template.txt",
+                    ios_inject_data.CUSTOM_TEMPLATE_MARKER_CONTENT,
+                )
+                zf.writestr("Payload/Lwsmf.app/Lwsmf.pck", b"GDPC\x02\x00\x00\x00")
             out_ipa = t / "full.ipa"
             rc = ios_inject_data.main(
                 [
@@ -2033,6 +2117,11 @@ class MobileToolsTest(unittest.TestCase):
             in_ipa = t / "LWSMF-0.1.0-ios-arm64.ipa"
             with zipfile.ZipFile(in_ipa, "w") as zf:
                 zf.writestr("Payload/Lwsmf.app/Info.plist", plistlib.dumps(orig_plist, fmt=plistlib.FMT_BINARY))
+                zf.writestr(
+                    "Payload/Lwsmf.app/lwsmf_template.txt",
+                    ios_inject_data.CUSTOM_TEMPLATE_MARKER_CONTENT,
+                )
+                zf.writestr("Payload/Lwsmf.app/Lwsmf.pck", b"GDPC\x02\x00\x00\x00")
                 zf.writestr("Payload/Lwsmf.app/Assets.car", b"CAR-SPLASH-DATA")
                 zf.writestr("Payload/Lwsmf.app/AppIcon60x60@2x.png", b"old-placeholder")
 
@@ -2393,7 +2482,7 @@ class MobileToolsTest(unittest.TestCase):
 
         ios_wf = (REPO_ROOT / ".github/workflows/ios-unsigned.yml").read_text(encoding="utf-8")
         self.assertIn("--allow-placeholder", ios_wf)
-        self.assertIn("use_custom_template:", ios_wf)
+        self.assertNotIn("use_custom_template:", ios_wf)
         self.assertIn("actions/cache/restore@v5", ios_wf)
         self.assertIn("path: dist/templates/ios", ios_wf)
         self.assertIn(
@@ -2402,8 +2491,9 @@ class MobileToolsTest(unittest.TestCase):
         )
         self.assertNotIn("restore-keys:", ios_wf)
         self.assertIn("IOS_TEMPLATE_VERIFY_OK", ios_wf)
-        self.assertIn("template.unlink(missing_ok=True)", ios_wf)
-        self.assertIn("--official-template", ios_wf)
+        self.assertNotIn("template.unlink(missing_ok=True)", ios_wf)
+        self.assertNotIn("--official-template", ios_wf)
+        self.assertIn("custom iOS template cache is missing", ios_wf)
 
         csproj_text = (REPO_ROOT / "godot/Lwsmf.csproj").read_text(encoding="utf-8")
         self.assertNotIn("DirectPInvoke", csproj_text)
@@ -2701,11 +2791,11 @@ class MobileToolsTest(unittest.TestCase):
     def test_github_ci_custom_template_switch_and_artifact_download(self) -> None:
         client = github_ios_ci.GitHubActionsClient("org/repo", "tok")
         with mock.patch.object(client, "request_json", return_value=(204, {})) as req_mock:
-            client.dispatch_workflow("ios-unsigned.yml", "master", "0.3.0", use_custom_template=False)
+            client.dispatch_workflow("ios-unsigned.yml", "master", "0.3.0")
         req_mock.assert_called_once_with(
             "POST",
             "/repos/org/repo/actions/workflows/ios-unsigned.yml/dispatches",
-            {"ref": "master", "inputs": {"version": "0.3.0", "use_custom_template": False}},
+            {"ref": "master", "inputs": {"version": "0.3.0"}},
         )
 
         with tempfile.TemporaryDirectory() as tmp:

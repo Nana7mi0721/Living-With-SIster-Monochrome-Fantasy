@@ -25,6 +25,17 @@ for _p in (str(TOOLS_DIR), str(MOBILE_DIR)):
 import pack_media  # noqa: E402
 import release_tui  # noqa: E402
 import toolchain_env  # noqa: E402
+import ios_inject_data  # noqa: E402
+
+
+def _write_custom_engine_ipa(path: Path, pck: bytes = b"GDPC") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr(
+            "Payload/Lwsmf.app/lwsmf_template.txt",
+            ios_inject_data.CUSTOM_TEMPLATE_MARKER_CONTENT,
+        )
+        zf.writestr("Payload/Lwsmf.app/Lwsmf.pck", pck)
 
 
 class ToolchainEnvTest(unittest.TestCase):
@@ -32,11 +43,20 @@ class ToolchainEnvTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "tools").mkdir()
+            tpl_dir = root / "Godot/export_templates/4.7.2.stable.mono"
+            tpl_dir.mkdir(parents=True)
+            (tpl_dir / "version.txt").write_text("4.7.2.stable.mono\n", encoding="utf-8")
+            tpl_value = toolchain_env.to_bash_path(tpl_dir) if os.name == "nt" else str(tpl_dir)
             (root / "tools/local.env.sh").write_text(
-                '# comment\nexport GODOT="/c/Tools/Godot.exe"\nDOTNET=\'/d/sdks/dotnet/dotnet.exe\'\n',
+                '# comment\n'
+                'export GODOT="/c/Tools/Godot.exe"\n'
+                "DOTNET='/d/sdks/dotnet/dotnet.exe'\n"
+                f'export GODOT_TEMPLATES_DIR="{tpl_value}"\n',
                 encoding="utf-8",
             )
             parsed = toolchain_env.parse_local_env_sh(root)
+            with mock.patch.dict(os.environ, {"GODOT_TEMPLATES_DIR": ""}, clear=False):
+                self.assertEqual(toolchain_env.godot_templates_dir(root).resolve(), tpl_dir.resolve())
             if os.name == "nt":
                 self.assertEqual(parsed["GODOT"], "C:/Tools/Godot.exe")
                 self.assertEqual(parsed["DOTNET"], "D:/sdks/dotnet/dotnet.exe")
@@ -187,10 +207,9 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             self.assertFalse(release_tui.is_valid_version("../evil"))
             self.assertFalse(release_tui.is_valid_version("0.1.0;rm -rf"))
 
-            bad_cfg = release_tui.ReleaseConfig(version="bad/ver", use_custom_templates=False, win_template="foo.exe")
+            bad_cfg = release_tui.ReleaseConfig(version="bad/ver", win_template="foo.exe")
             errs = release_tui.validate_config(bad_cfg)
             self.assertTrue(any("无效版本号" in e for e in errs))
-            self.assertTrue(any("--official-templates" in e for e in errs))
             self.assertTrue(any("--win-template" in e for e in errs))
 
             cfg_path = t / "cfg/release_tui_config.json"
@@ -262,10 +281,14 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             root = Path(tmp)
             (root / "work/all").mkdir(parents=True)
             ipa = root / "engine.ipa"
-            ipa.write_bytes(b"ipa")
+            _write_custom_engine_ipa(ipa)
             out_ipa = root / "dist/ios/0.2.0/LWSMF-0.2.0-ios-arm64-full.ipa"
             out_ipa.parent.mkdir(parents=True)
             out_ipa.write_bytes(b"full-ipa")
+            win_tpl = root / "windows_release_x86_64.exe"
+            and_tpl = root / "android_release.apk"
+            win_tpl.write_bytes(b"MZ")
+            and_tpl.write_bytes(b"PK")
 
             fake_env = {
                 "bash": "bash",
@@ -281,7 +304,7 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                 "debug_keystore": True,
                 "iscc": None,
                 "chinese_isl": None,
-                "custom_templates": {"windows": None, "android": None, "ios": None},
+                "custom_templates": {"windows": win_tpl, "android": and_tpl, "ios": None},
                 "publish_dir": root / "_publish",
                 "publish_present": [],
                 "publish_missing": list(release_tui.PUBLISH_FILES),
@@ -399,6 +422,11 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             }
             with zipfile.ZipFile(ios_ipa, "w") as zf:
                 zf.writestr("Payload/Lwsmf.app/work/all/media.pak", b"WOLFMPK1")
+                zf.writestr(
+                    "Payload/Lwsmf.app/lwsmf_template.txt",
+                    ios_inject_data.CUSTOM_TEMPLATE_MARKER_CONTENT,
+                )
+                zf.writestr("Payload/Lwsmf.app/Lwsmf.pck", b"GDPC\x02\x00\x00\x00")
                 zf.writestr("Payload/Lwsmf.app/Info.plist", plistlib.dumps(plist, fmt=plistlib.FMT_BINARY))
                 for fname in (
                     "AppIcon60x60@2x.png",
@@ -433,7 +461,7 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ui = release_tui.UI()
-            cfg = release_tui.ReleaseConfig(version="0.5.0", use_custom_templates=False)
+            cfg = release_tui.ReleaseConfig(version="0.5.0")
 
             seen_cmds: list[list[str]] = []
             seen_kwargs: list[dict[str, object]] = []
@@ -458,7 +486,7 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             ):
                 got = release_tui.acquire_ios_ipa_via_ci(root, cfg, ui, mode="trigger")
             self.assertIsNotNone(got)
-            self.assertIn("--official-template", seen_cmds[0])
+            self.assertNotIn("--official-template", seen_cmds[0])
             self.assertTrue(seen_streams[0].closed)
             if os.name != "nt":
                 self.assertTrue(seen_kwargs[0].get("start_new_session"))
@@ -506,7 +534,6 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             stale_cfg = release_tui.ReleaseConfig(
                 version="0.2.0",
                 brotli=True,
-                use_custom_templates=True,
                 win_template=str(root / "deleted_template.exe"),
             )
             release_tui.save_config(stale_cfg, cfg_path)
@@ -536,7 +563,6 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                 version="0.2.0",
                 brotli=True,
                 win_installer=True,
-                use_custom_templates=True,
             )
             release_tui.save_config(base_cfg, cfg_path)
             fetched_ipa = root / "fetched.ipa"
@@ -546,7 +572,7 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                 mock.patch.object(release_tui, "acquire_ios_ipa_via_ci", return_value=fetched_ipa),
             ):
                 rc_fetch = release_tui.main(
-                    ["--ios-ci-fetch", "--version", "9.9.9", "--no-brotli", "--no-installer", "--official-templates"]
+                    ["--ios-ci-fetch", "--version", "9.9.9", "--no-brotli", "--no-installer"]
                 )
             self.assertEqual(rc_fetch, 0)
             reloaded = release_tui.load_config(cfg_path)
@@ -554,7 +580,6 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             self.assertEqual(reloaded.version, "0.2.0")
             self.assertTrue(reloaded.brotli)
             self.assertTrue(reloaded.win_installer)
-            self.assertTrue(reloaded.use_custom_templates)
 
     def test_android_debug_vs_release_icon_policy_and_apk_png_support(self) -> None:
         from PIL import Image
@@ -599,6 +624,27 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             self.assertEqual(release_tui.validate_target_readiness("android", debug_cfg, fake_env), [])
             _, _, debug_warns = release_tui.build_platform_plan("android", debug_cfg, fake_env, root)
             self.assertTrue(any("icon_mobile.jpg" in w for w in debug_warns))
+
+            zero_gradle_env = {**fake_env, "templates_dir": None}
+            debug_no_official = release_tui.validate_target_readiness("android", debug_cfg, zero_gradle_env)
+            self.assertTrue(any("官方导出模板目录" in blocker for blocker in debug_no_official))
+
+            ks = root / "zero_gradle_release.keystore"
+            ks.write_bytes(b"ks")
+            zero_gradle_cfg = release_tui.ReleaseConfig(
+                version="0.1.0",
+                android_mode="release",
+                android_gradle_build=False,
+                android_keystore=str(ks),
+                android_ks_pass="pw",
+                allow_placeholder_icons=False,
+            )
+            zero_gradle_blockers = release_tui.validate_target_readiness(
+                "android",
+                zero_gradle_cfg,
+                zero_gradle_env,
+            )
+            self.assertFalse(any("官方导出模板目录" in blocker for blocker in zero_gradle_blockers))
 
             ui = release_tui.UI()
             with (
@@ -663,6 +709,8 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
     def test_android_release_preflight_precedes_password_prompt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            and_tpl = root / "android_release.apk"
+            and_tpl.write_bytes(b"tpl")
             fake_env = {
                 "game_data_ok": True,
                 "projects_ok": True,
@@ -676,6 +724,7 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                 "java": "/fake/java",
                 "keytool": "/fake/keytool",
                 "android_sdk": "/fake/sdk",
+                "custom_templates": {"windows": None, "android": and_tpl, "ios": None},
             }
             ui = release_tui.UI()
 
@@ -740,7 +789,7 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
 
             # Switching from debug to release with a blank path must leave debug intact.
             with (
-                mock.patch.object(release_tui, "prompt_text", side_effect=["7", "", "0"]),
+                mock.patch.object(release_tui, "prompt_text", side_effect=["6", "", "0"]),
                 mock.patch.object(release_tui, "prompt_secret") as secret_mock,
                 mock.patch.object(release_tui, "save_config") as save_mock,
                 mock.patch.object(ui, "print"),
@@ -757,7 +806,7 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
 
             # An existing contradictory release+blank config is repaired by toggling back.
             with (
-                mock.patch.object(release_tui, "prompt_text", side_effect=["7", "0"]),
+                mock.patch.object(release_tui, "prompt_text", side_effect=["6", "0"]),
                 mock.patch.object(release_tui, "prompt_secret") as secret_mock2,
                 mock.patch.object(release_tui, "save_config") as save_mock2,
                 mock.patch.object(ui, "print"),
@@ -989,8 +1038,7 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             root = Path(tmp)
             ipa_010 = root / "work/out/ios_ci/0.1.0/LWSMF-0.1.0-ios-arm64.ipa"
             ipa_011 = root / "work/out/ios_ci/0.1.1/LWSMF-0.1.1-ios-arm64.ipa"
-            ipa_011.parent.mkdir(parents=True, exist_ok=True)
-            ipa_011.write_bytes(b"PK\x03\x04011")
+            _write_custom_engine_ipa(ipa_011)
 
             pub_dir = root / "work/all/_publish"
             pub_dir.mkdir(parents=True, exist_ok=True)
@@ -1016,13 +1064,12 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             self.assertEqual(ios_warns, [])
 
             # Existing 0.1.0 IPA when version is 0.1.1 and 0.1.1 IPA exists must prefer 0.1.1 IPA.
-            ipa_010.parent.mkdir(parents=True, exist_ok=True)
-            ipa_010.write_bytes(b"PK\x03\x04010")
+            _write_custom_engine_ipa(ipa_010)
             self.assertEqual(release_tui.resolve_effective_ios_ipa(cfg_missing, fake_env), str(ipa_011))
 
             # Explicit custom-named IPA that exists on disk is preserved.
             custom_ipa = root / "custom_engine.ipa"
-            custom_ipa.write_bytes(b"PK\x03\x04custom")
+            _write_custom_engine_ipa(custom_ipa)
             cfg_custom = release_tui.ReleaseConfig(version="0.1.1", ios_engine_ipa=str(custom_ipa))
             self.assertEqual(release_tui.resolve_effective_ios_ipa(cfg_custom, fake_env), str(custom_ipa))
 
@@ -1042,6 +1089,10 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             shared_pak = root / "work/out/release_shared/media-lossless.pak"
             shared_pak.parent.mkdir(parents=True)
             shared_pak.write_bytes(b"pak")
+            win_tpl = root / "windows_release_x86_64.exe"
+            and_tpl = root / "android_release.apk"
+            win_tpl.write_bytes(b"MZ")
+            and_tpl.write_bytes(b"PK")
 
             fake_env = {
                 "git": {"branch": "master", "commit": "abc123", "dirty": 0},
@@ -1058,7 +1109,7 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                 "debug_keystore": True,
                 "iscc": None,
                 "chinese_isl": None,
-                "custom_templates": {"windows": None, "android": None, "ios": None},
+                "custom_templates": {"windows": win_tpl, "android": and_tpl, "ios": None},
                 "publish_dir": pub_dir,
                 "publish_present": ["icon_mobile.jpg", "icon_desktop.png"],
                 "publish_missing": [],

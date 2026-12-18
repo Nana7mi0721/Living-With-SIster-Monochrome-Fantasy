@@ -40,8 +40,8 @@ def find_dotnet_bin() -> str | None:
     return toolchain_env.find_dotnet_bin(find_repo_root())
 
 
-def godot_templates_dir() -> Path | None:
-    return toolchain_env.godot_templates_dir()
+def godot_templates_dir(repo_root: Path | None = None) -> Path | None:
+    return toolchain_env.godot_templates_dir(find_repo_root() if repo_root is None else repo_root)
 
 
 def dotnet_workloads(dotnet_bin: str | None) -> tuple[set[str], str]:
@@ -123,12 +123,15 @@ def is_valid_android_sdk(sdk_dir: Path) -> bool:
     return any(p.is_dir() for p in build_tools.iterdir())
 
 
-def find_android_sdk() -> str | None:
+def find_android_sdk(repo_root: Path | None = None) -> str | None:
     candidates: list[Path] = []
+    root = find_repo_root() if repo_root is None else repo_root
+    local_env = toolchain_env.parse_local_env_sh(root)
     for var in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
-        val = toolchain_env.msys_to_native_path(os.environ.get(var, "").strip())
-        if val:
-            candidates.append(Path(val))
+        for raw in (os.environ.get(var, "").strip(), local_env.get(var, "").strip()):
+            val = toolchain_env.msys_to_native_path(raw)
+            if val:
+                candidates.append(Path(val))
     candidates.extend([
         Path.home() / "AppData/Local/Android/Sdk",
         Path.home() / "Library/Android/sdk",
@@ -143,9 +146,13 @@ def find_android_sdk() -> str | None:
     return None
 
 
-def find_jdk_tool(name: str) -> str | None:
-    java_home = toolchain_env.msys_to_native_path(os.environ.get("JAVA_HOME", "").strip())
-    if java_home:
+def find_jdk_tool(name: str, repo_root: Path | None = None) -> str | None:
+    root = find_repo_root() if repo_root is None else repo_root
+    local_env = toolchain_env.parse_local_env_sh(root)
+    for raw in (os.environ.get("JAVA_HOME", "").strip(), local_env.get("JAVA_HOME", "").strip()):
+        java_home = toolchain_env.msys_to_native_path(raw)
+        if not java_home:
+            continue
         for ext in ("", ".exe"):
             cand = Path(java_home) / "bin" / (name + ext)
             if cand.is_file():
@@ -189,7 +196,7 @@ def setup_debug_keystore(repo_root: Path) -> tuple[bool, str]:
     ks_path = repo_root / "work/out/android/debug.keystore"
     if ks_path.is_file() and ks_path.stat().st_size > 0:
         return True, f"already present: {ks_path}"
-    keytool = find_jdk_tool("keytool")
+    keytool = find_jdk_tool("keytool", repo_root)
     if not keytool:
         return False, "keytool not found (install JDK 17+ / Android Studio JDK)"
     ks_path.parent.mkdir(parents=True, exist_ok=True)
@@ -262,33 +269,48 @@ def check_environment(
         else:
             add("MISSING", "preset:iOS", "missing [preset.2] iOS in godot/export_presets.cfg", blocker=True)
 
-    # 2. Godot & templates
+    # 2. Godot, custom export templates, and Android Gradle source support
     godot_bin = find_godot_bin()
     add("OK" if godot_bin else "MISSING", "godot", godot_bin or "not on PATH (set GODOT_BIN=...)", blocker=not godot_bin)
 
-    tpl_dir = godot_templates_dir()
-    if tpl_dir:
+    custom_templates = toolchain_env.find_custom_templates(repo_root)
+    custom_targets = ["windows"] if target == "all" else []
+    if target in ("all", "android"):
+        custom_targets.append("android")
+    if target in ("all", "ios"):
+        custom_targets.append("ios")
+    for platform_name in custom_targets:
+        custom_path = custom_templates.get(platform_name)
+        add(
+            "OK" if custom_path else "MISSING",
+            f"custom_template:{platform_name}",
+            str(custom_path) if custom_path else "custom 2D Mono release template not found",
+            blocker=not custom_path,
+        )
+
+    tpl_dir = godot_templates_dir(repo_root)
+    if target in ("all", "android"):
+        if tpl_dir:
+            is_mono = "mono" in tpl_dir.name
+            add(
+                "OK" if is_mono else "MISSING",
+                "templates_dir",
+                str(tpl_dir) if is_mono else f"{tpl_dir} (non-Mono template; 4.7.2.stable.mono required)",
+                blocker=not is_mono,
+            )
+            if is_mono and (tpl_dir / "android_source.zip").is_file():
+                add("OK", "templates:android-source", "android_source.zip present")
+            else:
+                add("MISSING", "templates:android-source", "android_source.zip missing", blocker=True)
+        else:
+            add("MISSING", "templates_dir", "4.7.2.stable.mono export templates not found", blocker=True)
+    elif tpl_dir:
         is_mono = "mono" in tpl_dir.name
         add(
-            "OK" if is_mono else "MISSING",
+            "INFO" if is_mono else "WARN",
             "templates_dir",
-            str(tpl_dir) if is_mono else f"{tpl_dir} (non-Mono template; 4.7.2.stable.mono required)",
-            blocker=not is_mono,
+            str(tpl_dir) if is_mono else f"{tpl_dir} (non-Mono template; optional for custom iOS releases)",
         )
-        if target in ("all", "android"):
-            missing_a = [f for f in REQUIRED_MONO_TEMPLATES["android"] if not (tpl_dir / f).is_file()]
-            if not missing_a:
-                add("OK", "templates:android", ", ".join(REQUIRED_MONO_TEMPLATES["android"]))
-            else:
-                add("MISSING", "templates:android", "missing: " + ", ".join(missing_a), blocker=True)
-        if target in ("all", "ios"):
-            missing_i = [f for f in REQUIRED_MONO_TEMPLATES["ios"] if not (tpl_dir / f).is_file()]
-            if not missing_i:
-                add("OK", "templates:ios", "ios.zip present")
-            else:
-                add("MISSING", "templates:ios", "missing: " + ", ".join(missing_i), blocker=True)
-    else:
-        add("MISSING", "templates_dir", "4.7.2.stable.mono export templates not found", blocker=True)
 
     # 3. .NET SDK & workloads
     local_env = toolchain_env.parse_local_env_sh(repo_root)
@@ -341,11 +363,11 @@ def check_environment(
 
     # 4. Android SDK / JDK
     if target in ("all", "android"):
-        java_bin = find_jdk_tool("java")
-        keytool_bin = find_jdk_tool("keytool")
+        java_bin = find_jdk_tool("java", repo_root)
+        keytool_bin = find_jdk_tool("keytool", repo_root)
         add("OK" if java_bin else "MISSING", "jdk:java", java_bin or "not found", blocker=True)
         add("OK" if keytool_bin else "MISSING", "jdk:keytool", keytool_bin or "not found", blocker=True)
-        sdk = find_android_sdk()
+        sdk = find_android_sdk(repo_root)
         if sdk:
             add("OK", "android_sdk", sdk)
             sdk_path = Path(sdk)

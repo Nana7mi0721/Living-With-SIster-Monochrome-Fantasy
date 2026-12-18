@@ -203,6 +203,25 @@ class ToolchainAndCiTest(unittest.TestCase):
                 self.assertEqual(Path(env_check.find_android_sdk() or "").resolve(), sdk_dir.resolve())
                 self.assertEqual(Path(env_check.find_jdk_tool("java") or "").resolve(), java_exe.resolve())
 
+            (root / "tools").mkdir()
+            (root / "tools/local.env.sh").write_text(
+                f'export ANDROID_HOME="{sdk_env_val}"\nexport JAVA_HOME="{jdk_env_val}"\n',
+                encoding="utf-8",
+            )
+            with mock.patch.dict(
+                os.environ,
+                {"ANDROID_HOME": "", "ANDROID_SDK_ROOT": "", "JAVA_HOME": ""},
+                clear=False,
+            ):
+                self.assertEqual(
+                    Path(env_check.find_android_sdk(root) or "").resolve(),
+                    sdk_dir.resolve(),
+                )
+                self.assertEqual(
+                    Path(env_check.find_jdk_tool("keytool", root) or "").resolve(),
+                    keytool_exe.resolve(),
+                )
+
     def test_env_check_android_prefers_dotnet9_and_reports_plugin_sdk(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -217,6 +236,9 @@ class ToolchainAndCiTest(unittest.TestCase):
             tpl_dir.mkdir()
             for fname in env_check.REQUIRED_MONO_TEMPLATES["android"]:
                 (tpl_dir / fname).write_bytes(b"tpl")
+            custom_android = root / "work/out/templates/android/android_release.apk"
+            custom_android.parent.mkdir(parents=True)
+            custom_android.write_bytes(b"custom")
 
             sdk_dir = root / "sdk"
             (sdk_dir / "platform-tools").mkdir(parents=True)
@@ -238,12 +260,19 @@ class ToolchainAndCiTest(unittest.TestCase):
                 self.assertEqual(status_map["dotnet"][1], "/fake/dotnet9/dotnet")
                 self.assertEqual(status_map["dotnet_sdk:android"][0], "OK")
                 self.assertEqual(status_map["android_sdk:plugin"][0], "WARN")
+                self.assertEqual(status_map["custom_template:android"][0], "OK")
 
                 (sdk_dir / "platforms/android-36").mkdir(parents=True)
                 rows_ok, blockers_ok = env_check.check_environment(root, target="android")
                 self.assertEqual(blockers_ok, 0)
                 ok_map = {label: (status, detail) for status, label, detail in rows_ok}
                 self.assertEqual(ok_map["android_sdk:plugin"][0], "OK")
+
+                custom_android.unlink()
+                rows_no_custom, blockers_no_custom = env_check.check_environment(root, target="android")
+                no_custom_map = {label: (status, detail) for status, label, detail in rows_no_custom}
+                self.assertEqual(no_custom_map["custom_template:android"][0], "MISSING")
+                self.assertGreater(blockers_no_custom, 0)
 
     def test_ci_workflow_and_converter_unittest_discovery(self) -> None:
         oracle_test = (REPO_ROOT / "converter/tests/test_oracle_trace.py").read_text(encoding="utf-8")

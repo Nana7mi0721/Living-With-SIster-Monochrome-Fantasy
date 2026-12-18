@@ -32,6 +32,23 @@ import pack_media  # noqa: E402
 
 GAME_DATA_FILES = ("manifest.json", "programs.json", "database.json", "map_tiles.json")
 PROJECT_FILES = ("CDataBase.project", "DataBase.project", "SysDatabase.project")
+CUSTOM_TEMPLATE_MARKER_NAME = "lwsmf_template.txt"
+CUSTOM_TEMPLATE_MARKER_CONTENT = b"custom-2d-gles3-mono\n"
+RUNTIME_FORBIDDEN_PCK_MARKERS = (
+    b"core_cs.Tests/",
+    b"addons/godot_ai/",
+    b"res://tests/",
+    b"res://tests_gd/",
+)
+RUNTIME_FORBIDDEN_IPA_PREFIXES = (
+    "payload/lwsmf.app/converter/",
+    "payload/lwsmf.app/core_cs.tests/",
+    "payload/lwsmf.app/docs/",
+    "payload/lwsmf.app/oracle/",
+    "payload/lwsmf.app/tests/",
+    "payload/lwsmf.app/tests_gd/",
+    "payload/lwsmf.app/tools/",
+)
 STORED_EXTENSIONS = {".ipa", ".zip", ".pak", ".br", ".ogg", ".mp3", ".wav", ".webp", ".png", ".jpg", ".jpeg"}
 FONT_PAK_NAMES = {"lolita.ttf", "data/lolita.ttf"}
 STREAM_CHUNK_BYTES = 1024 * 1024
@@ -149,6 +166,44 @@ def app_prefix_from_names(names: list[str]) -> str:
     if len(apps) > 1:
         fail("IPA has multiple Payload/*.app bundles: " + ", ".join(sorted(apps)))
     return f"Payload/{next(iter(apps))}"
+
+
+def validate_custom_engine_ipa(path: Path) -> list[str]:
+    issues: list[str] = []
+    if not path.is_file() or not zipfile.is_zipfile(path):
+        return [f"engine IPA is missing or invalid: {path}"]
+    with zipfile.ZipFile(path, "r") as zf:
+        names = zf.namelist()
+        for name in names:
+            low_name = name.lower()
+            for prefix in RUNTIME_FORBIDDEN_IPA_PREFIXES:
+                if low_name.startswith(prefix):
+                    issues.append(f"engine IPA contains non-runtime payload: {name}")
+        markers = [
+            name
+            for name in names
+            if name.endswith("/" + CUSTOM_TEMPLATE_MARKER_NAME) and name.startswith("Payload/")
+        ]
+        if len(markers) != 1:
+            issues.append(f"engine IPA must contain exactly one {CUSTOM_TEMPLATE_MARKER_NAME} marker")
+        elif zf.read(markers[0]) != CUSTOM_TEMPLATE_MARKER_CONTENT:
+            issues.append(f"engine IPA was not built with the custom 2D Mono template: {markers[0]}")
+        pck_names = [
+            name
+            for name in names
+            if name.startswith("Payload/") and name.endswith("/Lwsmf.pck") and not name.endswith("/")
+        ]
+        if len(pck_names) != 1:
+            issues.append("engine IPA must contain exactly one payload Lwsmf.pck")
+        for name in pck_names:
+            pck_bytes = zf.read(name)
+            if len(pck_bytes) < 4 or pck_bytes[:4] != b"GDPC":
+                issues.append(f"engine IPA contains an invalid runtime PCK: {name}")
+                continue
+            for marker in RUNTIME_FORBIDDEN_PCK_MARKERS:
+                if marker in pck_bytes:
+                    issues.append(f"engine IPA PCK contains non-runtime content: {marker.decode('ascii')}")
+    return issues
 
 
 def clone_zipinfo(info: zipfile.ZipInfo) -> zipfile.ZipInfo:
@@ -295,6 +350,9 @@ def inject(
     source = ipa.resolve()
     if not source.is_file() or not zipfile.is_zipfile(source):
         fail(f"input IPA is missing or not a valid ZIP archive: {ipa}")
+    engine_issues = validate_custom_engine_ipa(source)
+    if engine_issues:
+        fail("; ".join(engine_issues))
 
     if output.is_symlink():
         fail(f"refusing symlink output IPA: {output}")
