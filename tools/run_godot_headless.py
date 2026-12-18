@@ -48,6 +48,14 @@ ANDROID_SETTING_KEYS = (
 )
 
 
+def _consistent_android_sdk_env(base_env: dict[str, str]) -> str:
+    for key in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        raw = base_env.get(key, "").strip()
+        if raw and Path(raw).is_dir():
+            return raw
+    return ""
+
+
 def _resolve_dotnet_exe(raw_dotnet: str | None, repo_root: Path) -> str:
     """Resolve an executable dotnet binary, normalizing MSYS paths and missing .exe on Windows."""
     local_env = run_godot_test._read_local_env(repo_root)
@@ -108,6 +116,11 @@ def _prepare_isolated_config(
             android_settings[key] = val
 
     env = dict(base_env)
+    android_sdk = _consistent_android_sdk_env(base_env)
+    if android_sdk:
+        env["ANDROID_HOME"] = android_sdk
+        env["ANDROID_SDK_ROOT"] = android_sdk
+        android_settings["export/android/android_sdk_path"] = android_sdk
     if sys.platform == "darwin":
         real_home = Path(base_env.get("HOME", "").strip() or str(Path.home()))
         env.setdefault("NUGET_PACKAGES", str(real_home / ".nuget/packages"))

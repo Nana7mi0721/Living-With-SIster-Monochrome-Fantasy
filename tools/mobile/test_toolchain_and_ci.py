@@ -28,6 +28,49 @@ import toolchain_env  # noqa: E402
 
 
 class ToolchainAndCiTest(unittest.TestCase):
+    def test_run_godot_headless_normalizes_android_sdk_environment(self) -> None:
+        import run_godot_headless
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdk_home = root / "sdk-home"
+            sdk_root = root / "sdk-root"
+            sdk_home.mkdir()
+            sdk_root.mkdir()
+            base_env = os.environ.copy()
+            base_env["ANDROID_HOME"] = str(sdk_home)
+            base_env["ANDROID_SDK_ROOT"] = str(sdk_root)
+            base_env["APPDATA"] = str(root / "appdata")
+            base_env["LOCALAPPDATA"] = str(root / "localappdata")
+
+            def fake_editor_setting(key: str) -> str:
+                if key == "export/android/android_sdk_path":
+                    return str(root / "stale-sdk")
+                return ""
+
+            with mock.patch.object(
+                run_godot_headless.env_check,
+                "godot_editor_setting",
+                side_effect=fake_editor_setting,
+            ):
+                isolated = run_godot_headless._prepare_isolated_config(
+                    root / "isolated",
+                    base_env,
+                    preserve_templates=False,
+                )
+
+            self.assertEqual(Path(isolated["ANDROID_HOME"]).resolve(), sdk_home.resolve())
+            self.assertEqual(Path(isolated["ANDROID_SDK_ROOT"]).resolve(), sdk_home.resolve())
+            cfg_dir = (
+                Path(isolated["APPDATA"]) / "Godot"
+                if os.name == "nt"
+                else Path(isolated["XDG_CONFIG_HOME"]) / "godot"
+            )
+            settings_text = (cfg_dir / "editor_settings-4.7.tres").read_text(encoding="utf-8")
+            expected = str(sdk_home).replace("\\", "/")
+            self.assertIn(f'export/android/android_sdk_path = "{expected}"', settings_text)
+            self.assertNotIn("stale-sdk", settings_text)
+
     def test_release_audit_generic_pii_local_patterns_and_platform_scan(self) -> None:
         # Repository self-scan must pass (including release_audit.py and godot/platform/*).
         self.assertEqual(release_audit.repo_scan(REPO_ROOT), [])
