@@ -1866,6 +1866,65 @@ def show_dist_artifacts(repo_root: Path, ui: UI) -> None:
             print(f"  {p.relative_to(dist_dir).as_posix():45s} {fmt_mb(p.stat().st_size)}")
 
 
+def _find_aapt2() -> str | None:
+    sdk = env_check.find_android_sdk()
+    exe_name = "aapt2.exe" if os.name == "nt" else "aapt2"
+    if sdk:
+        build_tools = Path(sdk) / "build-tools"
+        if build_tools.is_dir():
+            candidates = [p / exe_name for p in build_tools.iterdir() if (p / exe_name).is_file()]
+            candidates.sort(
+                key=lambda p: tuple(int(part) if part.isdigit() else 0 for part in re.split(r"[.-]", p.parent.name)),
+                reverse=True,
+            )
+            if candidates:
+                return str(candidates[0])
+    return shutil.which("aapt2")
+
+
+def _resolve_android_mipmap_paths(apk_path: Path) -> dict[str, str]:
+    aapt2 = _find_aapt2()
+    if not aapt2:
+        return {}
+    try:
+        proc = subprocess.run(
+            [aapt2, "dump", "resources", str(apk_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if proc.returncode != 0:
+        return {}
+
+    wanted = {"mipmap/icon_foreground", "mipmap/icon_background"}
+    current = ""
+    resolved: dict[str, str] = {}
+    defaults: dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        match = re.match(r"\s*resource\s+0x[0-9a-fA-F]+\s+(\S+)", line)
+        if match:
+            current = match.group(1)
+            continue
+        if current not in wanted:
+            continue
+        file_match = re.search(r"\b(res/\S+)", line)
+        if not file_match:
+            continue
+        if "(xxxhdpi)" in line:
+            resolved[current] = file_match.group(1)
+        elif re.match(r"\s*\(\)\s+\(file\)", line):
+            defaults[current] = file_match.group(1)
+    for resource in wanted:
+        if resource not in resolved and resource in defaults:
+            resolved[resource] = defaults[resource]
+    return resolved
+
+
 def verify_android_apk_icons(apk_path: Path) -> tuple[list[str], dict[str, Any]]:
     """Verify Android adaptive icon bounds/background and inspect template/Brotli metadata."""
     issues: list[str] = []
@@ -1907,9 +1966,15 @@ def verify_android_apk_icons(apk_path: Path) -> tuple[list[str], dict[str, Any]]
             None,
         )
         if fg_name is None or bg_name is None:
+            resolved = _resolve_android_mipmap_paths(apk_path)
+            if fg_name is None and resolved.get("mipmap/icon_foreground") in names:
+                fg_name = resolved["mipmap/icon_foreground"]
+            if bg_name is None and resolved.get("mipmap/icon_background") in names:
+                bg_name = resolved["mipmap/icon_background"]
+        if fg_name is None or bg_name is None:
             issues.append(
                 "missing xxxhdpi adaptive icon resources in APK "
-                "(res/mipmap-xxxhdpi-v4/icon_foreground(.webp/.png) / icon_background(.webp/.png))"
+                "(mipmap/icon_foreground and mipmap/icon_background)"
             )
             return issues, meta
 

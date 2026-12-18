@@ -636,6 +636,30 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                 self.assertEqual(issues, [], msg=(ext, issues))
                 self.assertEqual(meta["bg_hex"], "#FFFFFF")
 
+            obfuscated_apk = root / "test_obfuscated.apk"
+            fg_buf = io.BytesIO()
+            bg_buf = io.BytesIO()
+            Image.new("RGBA", (432, 432), (20, 40, 80, 255)).save(fg_buf, format="WEBP")
+            Image.new("RGB", (432, 432), (255, 255, 255)).save(bg_buf, format="WEBP")
+            with zipfile.ZipFile(obfuscated_apk, "w") as zf:
+                zf.writestr("res/4l.webp", fg_buf.getvalue())
+                zf.writestr("res/3E.webp", bg_buf.getvalue())
+            aapt2_output = (
+                "    type mipmap id=0a entryCount=2\n"
+                "      resource 0x7f0a0001 mipmap/icon_background\n"
+                "        (xxxhdpi) (file) res/3E.webp type=WEBP\n"
+                "      resource 0x7f0a0002 mipmap/icon_foreground\n"
+                "        (xxxhdpi) (file) res/4l.webp type=WEBP\n"
+            )
+            fake_proc = mock.Mock(returncode=0, stdout=aapt2_output)
+            with (
+                mock.patch.object(release_tui, "_find_aapt2", return_value="aapt2"),
+                mock.patch.object(release_tui.subprocess, "run", return_value=fake_proc),
+            ):
+                issues, meta = release_tui.verify_android_apk_icons(obfuscated_apk)
+            self.assertEqual(issues, [], msg=issues)
+            self.assertEqual(meta["bg_hex"], "#FFFFFF")
+
     def test_android_release_preflight_precedes_password_prompt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
