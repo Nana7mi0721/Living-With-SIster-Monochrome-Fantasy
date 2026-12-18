@@ -1405,7 +1405,7 @@ public partial class SaveImportTest : Node
                 return false;
             }
 
-            // W2: DLsite 142 (0x008E) synthetic 276 B trailer with non-all-1 custom bytes preserved verbatim.
+            // DLsite 142 (0x008E): synthetic 276 B trailer with non-all-1 custom bytes preserved verbatim.
             byte[] custom276 = new byte[LegacySaveExporter.TrailerLen142];
             for (int i = 0; i < custom276.Length; i++) custom276[i] = (byte)((i * 37 + 13) & 0xFF);
             var state142 = new SaveState
@@ -1437,7 +1437,7 @@ public partial class SaveImportTest : Node
                 return false;
             }
 
-            // W3: 0x008D synthetic 272 B trailer (no m_var123, clean 0x19 EOF).
+            // 0x008D synthetic 272 B trailer (no m_var123, clean 0x19 EOF).
             byte[] custom272 = new byte[LegacySaveExporter.TrailerLen141];
             for (int i = 0; i < custom272.Length; i++) custom272[i] = (byte)((i * 53 + 7) & 0xFF);
             var state141 = new SaveState

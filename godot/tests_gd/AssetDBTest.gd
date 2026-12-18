@@ -1,5 +1,5 @@
 extends Node
-## W2 Day 3 acceptance: the asset cache is bounded by its byte budget and loads .wav.
+## The asset cache is bounded by its byte budget and loads .wav.
 
 const TEMP_DIR := "user://assetdb_test"
 const AppPaths := preload("res://presentation_gd/AppPaths.gd")
@@ -179,7 +179,7 @@ func run_suite() -> bool:
 	if tiny.evictions <= 0:
 		failures.append("a budget smaller than the working set must evict")
 
-	# 4. .wav is supported (W2 Day 3 requirement; the retail SE tree is .ogg).
+	# 4. .wav is supported even though the retail SE tree is .ogg.
 	var stream := tiny.audio("probe.wav")
 	if stream == null:
 		failures.append("audio() should load a .wav file")

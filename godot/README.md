@@ -44,7 +44,7 @@ python tools/run_godot_test.py res://tests_gd/ImportPipelineSecurityTest.tscn --
 python tools/run_godot_test.py res://tests/SaveImportTest.tscn --timeout 60
 ```
 
-- 严禁 agent 或脚本直接裸跑 `godot --headless ...`；单场景必须经过 `tools/run_godot_test.py`（M13 长回放给 `--timeout 180 --quit-after 0`），全量回归必须经过 `tools/godot_check.sh`。
+- 严禁 agent 或脚本直接裸跑 `godot --headless ...`；单场景必须经过 `tools/run_godot_test.py`（终局长回放给 `--timeout 180 --quit-after 0`），全量回归必须经过 `tools/godot_check.sh`。
 
 ---
 

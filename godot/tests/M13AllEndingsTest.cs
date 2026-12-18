@@ -8,7 +8,7 @@ using Lwsmf.Presentation;
 namespace Lwsmf.Tests;
 
 /// <summary>
-/// C# half of the M13 remaining-seven-endings matrix. Mirrors
+/// C# half of the remaining-seven-endings matrix. Mirrors
 /// crates/wolf-game/tests/m13_all_endings.rs: static gate triples plus
 /// runtime drives that inject satisfying state and assert the ending text.
 /// </summary>

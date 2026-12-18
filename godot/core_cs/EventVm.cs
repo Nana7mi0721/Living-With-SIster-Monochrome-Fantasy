@@ -28,10 +28,8 @@ public sealed partial class EventVm
     public int UnhandledOpcodeCount { get; private set; }
     public int RejectedSpawnCount { get; private set; }
     public bool StrictMode { get; set; }
-    /// <summary>
-    /// When true (only opted-in for active script Mods), log and skip unimplemented
-    /// decorative opcodes instead of faulting the VM. Vanilla runs keep this false.
-    /// </summary>
+    /// <summary>Active script Mods may opt into skipping decorative unknown opcodes;
+    /// vanilla runs must keep this false.</summary>
     public bool LenientUnknownOpcode { get; set; }
     /// <summary>Call depth ceiling; a deeper 210/300 call is dropped (exec.rs spawn_child).</summary>
     public const int MaxCallDepth = 64;
@@ -92,10 +90,8 @@ public sealed partial class EventVm
     /// <summary>True between 161 PrepareTransition and 162 ExecuteTransition.</summary>
     public bool TransitionPrepared => _transitionPrepared;
 
-    /// <summary>O(1) indicator for whether Save/Load UI common event 131 is currently live.</summary>
     public bool HasSaveUi131 => _saveUi131Count > 0;
 
-    /// <summary>True while an instance of the specified event id is live.</summary>
     public bool HasEvent(int eventId)
     {
         if (eventId == GameSpecificPatches.SaveUiCommonEventId && _saveUi131Count > 0) return true;
@@ -106,7 +102,6 @@ public sealed partial class EventVm
         return false;
     }
 
-    /// <summary>True while a common-event instance of the specified event id is live.</summary>
     public bool HasCommonEvent(int eventId)
     {
         if (eventId == GameSpecificPatches.SaveUiCommonEventId) return _saveUi131Count > 0;
@@ -130,7 +125,6 @@ public sealed partial class EventVm
         return _titleToId.TryGetValue(title, out int id) ? GetProgram(id) : null;
     }
 
-    /// <summary>Drops the latched fault so a new game can start from a clean slate.</summary>
     public void ResetDiagnostics()
     {
         FaultReason = null;
@@ -138,7 +132,6 @@ public sealed partial class EventVm
         RejectedSpawnCount = 0;
     }
 
-    /// <summary>Number of live parents above <paramref name="inst"/>.</summary>
     public int CallDepth(Instance inst)
     {
         int depth = 0;
@@ -202,7 +195,6 @@ public sealed partial class EventVm
         return candidate;
     }
 
-    /// <summary>Start a coroutine for a program that is not in the common-event set (map pages).</summary>
     public Instance? CreateInstance(Program program, int? parentId = null, int? returnTo = null,
         SelfBankPolicy selfPolicy = SelfBankPolicy.PersistentAll)
     {
@@ -246,15 +238,11 @@ public sealed partial class EventVm
         return CreateInstance(prog, parentId, returnTo, selfPolicy);
     }
 
-    /// <summary>
-    /// Spawn a synthetic event with a blank self bank and no persistence write-back
-    /// (exec.rs start_event_fresh). CE241/CE242 have no script-issued 210 call, so their
-    /// per-invocation state must not leak through the common-event store.
-    /// </summary>
+    /// <summary>Blank self bank with no persistence write-back (exec.rs start_event_fresh);
+    /// CE241/CE242 per-invocation state must not leak through CommonSelf.</summary>
     public Instance? CreateFreshInstance(int eventId, int? parentId = null, int? returnTo = null) =>
         CreateInstance(eventId, parentId, returnTo, SelfBankPolicy.Ephemeral);
 
-    /// <summary>Start a common event with 211-style call arguments bound before its first slot.</summary>
     public Instance? StartEventWithArgs(int eventId, int[] args, string[] strings, bool parallel = false)
     {
         var inst = CreateInstance(eventId);
@@ -289,7 +277,6 @@ public sealed partial class EventVm
         return null;
     }
 
-    /// <summary>exec.rs foreground_busy: a non-parallel instance that has not finished or is blocked.</summary>
     public bool ForegroundBusy()
     {
         for (int i = 0; i < Instances.Count; i++)
@@ -317,11 +304,8 @@ public sealed partial class EventVm
         return raw >= 0 ? raw : null;
     }
 
-    /// <summary>
-    /// exec.rs store_common_self: fold a finished/stopped common event's bank back
-    /// according to its <see cref="SelfBankPolicy"/>. A running instance never sees
-    /// another instance's writes.
-    /// </summary>
+    /// <summary>Fold a stopped/finished bank back by <see cref="SelfBankPolicy"/>;
+    /// a running instance never sees another instance's writes.</summary>
     private void PersistCommonSelf(Instance inst, bool isForcedStop)
     {
         if (inst.Program.SelfBase != Program.CommonSelfBase) return;
@@ -353,7 +337,6 @@ public sealed partial class EventVm
         }
     }
 
-    /// <summary>Decode the operand table shared by 210 and 300 (exec.rs call_arguments).</summary>
     private (int[] Args, string[] Strings, int? ReturnTo) DecodeCallArguments(Slot slot, Instance inst)
     {
         int status = slot.Params.Length > 1 ? slot.Params[1] : 0;
@@ -486,8 +469,7 @@ public sealed partial class EventVm
                 }
             }
         }
-        // 125 auto input lives for up to two frames, and each coroutine may
-        // consume it once per injection (exec.rs step_frame).
+        // 125 auto input lives up to two frames; each coroutine may consume it once (exec.rs step_frame).
         if (_autoKeysTtl > 0)
         {
             _autoKeysTtl--;
@@ -576,22 +558,18 @@ public sealed partial class EventVm
         return null;
     }
 
-    /// <summary>Kill one coroutine and every coroutine it spawned, waking any parent that was waiting for it.</summary>
     public void StopInstance(int id)
     {
         var inst = FindInstance(id);
         if (inst == null) return;
 
-        // Descendants die with their ancestor: a child coroutine without its caller
-        // has nobody left to return to. This matters when a map page transitions:
-        // the old page may be parked in a 210 call chain (CE4 -> CE245 -> ... -> CE329),
-        // and leaving the chain alive leaks a whole story event into the next page.
+        // Descendants die with their ancestor; otherwise a page parked in a 210
+        // call chain would leak a whole story event into the next page.
         _stopDoomed.Clear();
         _stopDoomed.Add(id);
         StopDoomedSet();
     }
 
-    /// <summary>Kill all live common-event coroutines with <paramref name="eventId"/> and their descendants.</summary>
     public void StopCommonEvents(int eventId)
     {
         _stopDoomed.Clear();
@@ -655,7 +633,6 @@ public sealed partial class EventVm
         _stopDoomed.Clear();
     }
 
-    /// <summary>Drop every coroutine (map switch / teleport).</summary>
     public void StopAll()
     {
         EndGameRequested = false;

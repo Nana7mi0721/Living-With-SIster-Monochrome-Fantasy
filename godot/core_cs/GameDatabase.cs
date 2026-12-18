@@ -7,13 +7,9 @@ using System.Text.Json.Serialization;
 namespace Lwsmf.Core;
 
 /// <summary>
-/// Engine database store behind opcode 250: CDataBase, DataBase and SysDatabase.
-///
-/// Mirrors crates/wolf-game/src/db.rs. The exported rows are the base layer, script
-/// writes live in an overlay, and the sentinel rows/columns (-1/-2, 100+n extension
-/// slots) are answered here rather than by the VM. database.json lists fields in
-/// logical column order, so a column is the index into <c>fields</c>, not into the
-/// shorter numeric/text array.
+/// Opcode 250 database store: base .dat rows plus runtime overlays. Sentinel rows and
+/// columns (-1/-2, 100+n extension slots) are answered here; database.json columns index
+/// <c>fields</c>. Mirrors crates/wolf-game/src/db.rs.
 /// </summary>
 public sealed class GameDatabase
 {
@@ -25,10 +21,7 @@ public sealed class GameDatabase
     public const int MaxRowCount = 100_000;
     public const int MaxFirstEmptySteps = 100_000;
 
-    /// <summary>
-    /// Optional hook to charge FirstEmptyRowCore scan iterations against a caller step budget.
-    /// Return false to abort scanning early when the budget is exhausted.
-    /// </summary>
+    /// <summary>Charge scan iterations to the caller's budget; false aborts the scan.</summary>
     public Func<int, bool>? StepBudgetCharge { get; set; }
 
     // crates/wolf-game/src/db.rs: the engine owns the coordinate scale and the
@@ -146,11 +139,8 @@ public sealed class GameDatabase
         _engineTexts[(DbContainer.Data, WindowSkinType, WindowSkinRow, WindowSkinColumn)] = WindowSkinFile;
     }
 
-    /// <summary>
-    /// Loads game_data/database.json and, when available, the editor labels from the
-    /// BasicData .project companions. A missing companion only disables label drift
-    /// correction; the numeric table is still usable.
-    /// </summary>
+    /// <summary>Loads database.json and optional .project labels; a missing companion
+    /// only disables label drift correction.</summary>
     public static GameDatabase? Load(string databasePath, string? basicDataDir = null)
     {
         string? actualPath = JsonArtifactIo.ResolvePath(databasePath);
@@ -335,7 +325,6 @@ public sealed class GameDatabase
     private int TableCount(DbContainer container)
         => _tables.TryGetValue(container, out var tables) ? tables.Count : 0;
 
-    /// <summary>Editor type name for a container/type, when the .project was loaded.</summary>
     public string? TypeName(DbContainer container, int dbType)
     {
         if (!_projects.TryGetValue(container, out var project)) return null;
@@ -351,7 +340,6 @@ public sealed class GameDatabase
         return tables[dbType].Fields.Length;
     }
 
-    /// <summary>Drop every runtime 250 write (cells, texts, row counts) and return to .dat data.</summary>
     public void ClearOverlays()
     {
         _cells.Clear();
@@ -464,10 +452,8 @@ public sealed class GameDatabase
         }
     }
 
-    /// <summary>
-    /// Diff a retail VariableDatabase dump against the loaded base CDataBase tables and emit
-    /// only modified row counts and cells, keeping imported save JSON compact (~50 KB vs ~2 MB).
-    /// </summary>
+    /// <summary>Emit only VariableDatabase row counts and cells that differ from base
+    /// CDataBase tables so imported saves stay compact.</summary>
     public SavedDbOverlays? BuildSparseOverlays(
         IReadOnlyDictionary<int, int>? rowCounts,
         IReadOnlyList<LegacySaveImporter.DatabaseCell> numCells,
@@ -583,7 +569,6 @@ public sealed class GameDatabase
         }
     }
 
-    /// <summary>O(1) variant of <see cref="ReadWithOverlay"/> using a pre-indexed <see cref="OverlayIndex"/>.</summary>
     public DbValue? ReadWithOverlayIndex(DbOp op, OverlayIndex? index)
     {
         var container = op.Container;
@@ -654,7 +639,6 @@ public sealed class GameDatabase
         return null;
     }
 
-    /// <summary>Apply retail VariableDatabase row counts differing from the base .dat table.</summary>
     public void ApplySavedRowCounts(IReadOnlyDictionary<int, int> rowCounts)
     {
         foreach (var pair in rowCounts)
@@ -668,10 +652,7 @@ public sealed class GameDatabase
         }
     }
 
-    /// <summary>
-    /// Evaluate a database read against the base .dat tables plus an explicit save's
-    /// overlay layer, completely isolated from the live runtime overlay.
-    /// </summary>
+    /// <summary>Read base tables plus an explicit save overlay, isolated from runtime writes.</summary>
     public DbValue? ReadWithOverlay(DbOp op, SavedDbOverlays? overlays)
     {
         var container = op.Container;
@@ -816,10 +797,7 @@ public sealed class GameDatabase
         return dbType >= 0 && dbType < tables.Count ? tables[dbType].Rows.Count : 0;
     }
 
-    /// <summary>
-    /// Resolves the editor labels a 250 command carries onto the table/column the
-    /// .dat file uses. SysDatabase is left numeric, as in db.rs.
-    /// </summary>
+    /// <summary>Map editor labels to .dat indices; SysDatabase always stays numeric.</summary>
     public (int Type, int Column) ResolveLabels(
         DbContainer container, int dbType, int column, string? typeLabel, string? fieldLabel)
     {
@@ -844,7 +822,6 @@ public sealed class GameDatabase
         return (dbType, column);
     }
 
-    /// <summary>Handles one decoded 250 command.</summary>
     public DbValue? Execute(DbOp op)
     {
         if (op.Direction == DbDirection.Read) return Read(op);
@@ -879,7 +856,6 @@ public sealed class GameDatabase
         return null;
     }
 
-    /// <summary>Zero-allocation numeric read fast path matching <see cref="Read"/> semantics.</summary>
     public bool TryReadInt(DbContainer container, int dbType, int row, int column, out int value)
     {
         if (row == RowCountQuery)
@@ -1171,11 +1147,7 @@ public sealed class GameDatabase
         return TableText(container, dbType, row, column);
     }
 
-    /// <summary>
-    /// Test/data precondition from crates/wolf-game/src/battle_seed.rs: a fresh game never
-    /// writes the party/enemy counts, leader command slots or stats the battle events read.
-    /// Never called by GameSession; tests and fixture builders opt in explicitly.
-    /// </summary>
+    /// <summary>Battle fixture precondition from battle_seed.rs; GameSession never calls this.</summary>
     public int SeedBattleCells(int partyCount = 1, int enemyCount = 1)
     {
         int written = 0;
@@ -1198,7 +1170,6 @@ public sealed class GameDatabase
         return written;
     }
 
-    /// <summary>Overlay the numeric cells carried by a save's variable database.</summary>
     public int ApplySavedCells(IEnumerable<LegacySaveImporter.DatabaseCell> cells)
     {
         int written = 0;
@@ -1209,7 +1180,6 @@ public sealed class GameDatabase
         return written;
     }
 
-    /// <summary>Overlay the text cells carried by a save's variable database.</summary>
     public int ApplySavedTextCells(IEnumerable<LegacySaveImporter.DatabaseTextCell> cells)
     {
         int written = 0;

@@ -40,7 +40,7 @@ EXPECTED_TOTALS = dict(
 )
 
 
-# -- 合成字节流 -----------------------------------------------------------
+# 合成字节流。
 def t_str(value: str) -> bytes:
     raw = value.encode("utf-8") + b"\x00"
     return struct.pack("<I", len(raw)) + raw

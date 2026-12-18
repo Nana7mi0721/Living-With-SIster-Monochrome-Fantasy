@@ -1,5 +1,5 @@
 extends Node
-## W2 Day 5 acceptance: the picture stack rebuilt from its stored command list must render
+## The picture stack rebuilt from its stored command list must render
 ## pixel-identically. Headless only checks command bookkeeping -- the pixel comparison needs
 ## a real renderer (LWsmf_RENDER=1 ... --rendering-driver opengl3).
 

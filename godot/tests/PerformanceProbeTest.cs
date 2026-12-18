@@ -42,7 +42,7 @@ public partial class PerformanceProbeTest : Node
             string? reportDir = Path.GetDirectoryName(reportPath);
             if (!string.IsNullOrEmpty(reportDir)) Directory.CreateDirectory(reportDir);
 
-            // ---- startup: construct the real title->newgame->bedroom chain ----
+            // Startup: construct the real title -> newgame -> bedroom chain.
             long startupStart = Stopwatch.GetTimestamp();
             var harness = new SessionHarness(this, dataPath, savePath);
             bool reachedBedroom = harness.RunToBedroom(8000);
@@ -59,7 +59,7 @@ public partial class PerformanceProbeTest : Node
             if (harness.Vm.Vm.UnhandledOpcodeCount != 0)
                 failures.Add($"unhandled opcodes during startup: {harness.Vm.Vm.UnhandledOpcodeCount}");
 
-            // ---- 600-frame pacing: measure every frame boundary ----
+            // 600-frame pacing: measure every frame boundary.
             int framesAtStart = harness.Session.Frames;
             var samples = new double[MeasureFrames];
             long allocationsBefore = GC.GetTotalAllocatedBytes(true);
@@ -77,7 +77,7 @@ public partial class PerformanceProbeTest : Node
             int measuredMap = harness.Session.MapData?.Id ?? -1;
             int sessionFrames = harness.Session.Frames;
 
-            // ---- structural assertions (always) ----
+            // Structural assertions (always).
             if (measuredFrames != MeasureFrames)
                 failures.Add($"measured frames={measuredFrames}, expected {MeasureFrames}");
             if (sessionFrames != framesAtStart + MeasureFrames)
@@ -89,7 +89,7 @@ public partial class PerformanceProbeTest : Node
             if (harness.Vm.Vm.UnhandledOpcodeCount != 0)
                 failures.Add($"unhandled opcodes during 600 frames: {harness.Vm.Vm.UnhandledOpcodeCount}");
 
-            // ---- statistics ----
+            // Statistics.
             Array.Sort(samples);
             double avgMs = samples.Average();
             double p50Ms = Percentile(samples, 50);

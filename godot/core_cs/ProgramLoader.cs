@@ -8,7 +8,7 @@ namespace Lwsmf.Core;
 public static class ProgramLoader
 {
     public const int MaxPagesPerEvent = 1024;
-    // ---- shared artifact cache ------------------------------------------
+    // Shared artifact cache.
     // Parse programs.json once per path (keyed by size and mtime) into compact
     // C# dictionaries and dispose the JsonDocument immediately so the ~50 MB
     // parse tree does not stay resident.

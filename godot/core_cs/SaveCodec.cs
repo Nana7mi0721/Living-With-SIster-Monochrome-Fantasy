@@ -18,7 +18,6 @@ public sealed class EventSelfVars
     [JsonPropertyName("num_map")] public Dictionary<int, int>? NumMap { get; set; }
     [JsonPropertyName("str_map")] public Dictionary<int, string>? StrMap { get; set; }
 
-    /// <summary>Pack a 1000-slot CSelf bank as sparse index maps.</summary>
     public static EventSelfVars Pack(int id, int[] nums, string[] strings)
     {
         Dictionary<int, int>? numMap = null;
@@ -40,10 +39,8 @@ public sealed class EventSelfVars
         return new EventSelfVars { Id = id, NumMap = numMap, StrMap = strMap };
     }
 
-    /// <summary>
-    /// Expand to a dense array. Keys outside [0, SelfVars.TotalSlots) are ignored so a
-    /// hand-edited save can never allocate an unbounded array or index out of range.
-    /// </summary>
+    /// <summary>Expand to a dense array, ignoring keys outside [0, SelfVars.TotalSlots) so a
+    /// hand-edited save cannot allocate unboundedly or index out of range.</summary>
     public int[] ExpandNums()
     {
         int denseLen = Nums == null ? 0 : Math.Min(Nums.Length, SelfVars.TotalSlots);
@@ -169,7 +166,6 @@ public sealed class SavedInputState
     [JsonPropertyName("auto_keys_ttl")] public int AutoKeysTtl { get; set; }
 }
 
-/// <summary>MapRuntime per-event state: active page, live instance, counters and self variables.</summary>
 public sealed class SavedMapEvent
 {
     [JsonPropertyName("id")] public int Id { get; set; }
@@ -181,7 +177,6 @@ public sealed class SavedMapEvent
     [JsonPropertyName("self")] public EventSelfVars Self { get; set; } = new();
 }
 
-/// <summary>One live picture slot: enough to rebuild the layer after a load.</summary>
 public sealed class SavedPicture
 {
     [JsonPropertyName("number")] public int Number { get; set; }
@@ -204,7 +199,6 @@ public sealed class SavedPicture
     public JsonElement? Effects290 { get; set; }
 }
 
-/// <summary>One audio track playing when the slot was written (BGM/BGS/SE).</summary>
 public sealed class SavedAudio
 {
     [JsonPropertyName("channel")] public int Channel { get; set; }
@@ -256,17 +250,13 @@ public sealed class SavedDbOverlays
     [JsonPropertyName("texts")] public List<SavedDbTextCell> Texts { get; set; } = new();
 }
 
-/// <summary>Structured loss report recorded on cross-version or cross-engine save imports.</summary>
 public sealed class SaveLossManifest
 {
     [JsonPropertyName("categories")] public List<string> Categories { get; set; } = new();
     [JsonPropertyName("details")] public List<string> Details { get; set; } = new();
 }
 
-/// <summary>
-/// Remake save slot written under user://. Schema v3 adds optional multi-version provenance,
-/// opaque WOLF Part1 bitmap / Part2 trailer preservation, opaque template payload, and loss manifest.
-/// </summary>
+/// <summary>Remake save slot (user://); optional provenance fields preserve opaque retail data.</summary>
 public sealed class SaveState
 {
     public const string SchemaName = "lwsmf.save";
@@ -334,7 +324,6 @@ public sealed class SaveState
     public SavedInputState? InputState { get; set; }
 }
 
-/// <summary>Which file supplied a decoded slot: the main slot or its .bak rotation.</summary>
 public enum SaveSlotSource
 {
     None = 0,
@@ -342,7 +331,6 @@ public enum SaveSlotSource
     Backup = 2,
 }
 
-/// <summary>Detailed outcome of reading a save file, distinguishing absence from I/O or format errors.</summary>
 public enum SaveReadStatus
 {
     Ok = 0,
@@ -351,10 +339,8 @@ public enum SaveReadStatus
     CorruptOrInvalid = 3,
 }
 
-/// <summary>
-/// Observable result of <see cref="SaveCodec.ReadWithSource"/>: the payload plus the file
-/// it came from and detailed read status so callers never overwrite locked or corrupt saves.
-/// </summary>
+/// <summary>Payload, source file, and read status; callers must not overwrite locked or
+/// corrupt saves based on a failed read.</summary>
 public readonly struct SaveReadResult
 {
     public SaveReadResult(SaveState? state, SaveSlotSource source)
@@ -730,10 +716,8 @@ public static class SaveCodec
         }
     }
 
-    /// <summary>
-    /// Read the slot and report which file supplied it. A corrupt or missing main slot
-    /// falls back to the .bak rotation; <see cref="Read"/> stays the state-only API.
-    /// </summary>
+    /// <summary>A corrupt or missing main slot falls back to .bak; <see cref="Read"/>
+    /// remains the state-only API.</summary>
     public static SaveReadResult ReadWithSource(string path)
     {
         lock (AtomicFileIo.LockForPath(path))
@@ -764,7 +748,6 @@ public static class SaveCodec
 
     public static SaveState? Read(string path) => ReadWithSource(path).State;
 
-    /// <summary>Stable lower-case label used by F5/F9 status lines and fault hints.</summary>
     public static string SourceName(SaveSlotSource source) => source switch
     {
         SaveSlotSource.Main => "main",
@@ -825,10 +808,8 @@ public static class SaveCodec
         }
     }
 
-    /// <summary>
-    /// Serialize <paramref name="state"/> to strict UTF-8 JSON bytes within <see cref="MaxSaveBytes"/>,
-    /// rejecting lone UTF-16 surrogates and oversized payloads without unbounded buffering.
-    /// </summary>
+    /// <summary>Serialize strict UTF-8 within <see cref="MaxSaveBytes"/>, rejecting lone
+    /// surrogates and oversized payloads without unbounded buffering.</summary>
     public static bool TryToBytes(SaveState? state, out byte[] bytes, out string error)
     {
         bytes = Array.Empty<byte>();
@@ -874,7 +855,6 @@ public static class SaveCodec
         return bytes;
     }
 
-    /// <summary>True when any string field inside <paramref name="state"/> contains an unpaired UTF-16 surrogate.</summary>
     internal static bool HasLoneSurrogates(SaveState state)
     {
         if (HasLoneSurrogate(state.Schema) || HasLoneSurrogate(state.SavedAt)

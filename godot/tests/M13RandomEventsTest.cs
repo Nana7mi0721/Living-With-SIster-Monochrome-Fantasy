@@ -8,7 +8,7 @@ using Lwsmf.Presentation;
 namespace Lwsmf.Tests;
 
 /// <summary>
-/// C# half of the M13 random-event matrix. Mirrors
+/// C# half of the random-event matrix. Mirrors
 /// crates/wolf-game/tests/m13_random_events.rs: all call targets resolve,
 /// umbrella-pool dispatch samples, named block pc jumps, gate triples and
 /// the full pool sweep (the Rust file's Group E).

@@ -6,10 +6,8 @@ using System.IO;
 
 namespace Lwsmf.Core;
 
-/// <summary>
-/// The VM operations a session needs. Implemented by the presentation VmController so the
-/// core session can drive the deterministic VM without knowing about Godot signals.
-/// </summary>
+/// <summary>VM operations needed by the core session; VmController implements them without
+/// exposing Godot signals to the core.</summary>
 public interface IVmSession
 {
     EventVm Vm { get; }
@@ -19,7 +17,6 @@ public interface IVmSession
     int LeaderFacing { get; set; }
     uint MovementDeny { get; }
     uint BasicAllDeny { get; }
-    /// <summary>Whether the choice currently waiting on the host may be cancelled.</summary>
     bool ChoiceAllowsCancel => true;
     /// <summary>Map file registered for a map id (SysDatabase type 0, column 0).</summary>
     string MapPath(int mapId);
@@ -42,34 +39,23 @@ public interface IVmSession
     void DismissMessage();
     /// <summary>True when the current 101 prompt is held for the following 102 choice.</summary>
     bool MessageKeptForChoice => false;
-    /// <summary>Forget stale host-side dialogue state before replaying a loaded slot.</summary>
     void ResetDialogueState() { }
     void RestoreDialogue(string? message, string[] choices, bool allowCancel = true);
     DbValue? Database(DbOp op);
-    /// <summary>Underlying database store when available, used for schema-aware .sav exports.</summary>
     GameDatabase? DatabaseStore => null;
-    /// <summary>Snapshot runtime op250 database overlays for SaveState persistence.</summary>
     SavedDbOverlays? SnapshotDbOverlays() => null;
-    /// <summary>Clear and restore runtime op250 database overlays from a loaded SaveState.</summary>
     void RestoreDbOverlays(SavedDbOverlays? overlays) { }
-    /// <summary>Read a database cell against base .dat tables plus an explicit save's overlay layer.</summary>
     DbValue? ReadDatabaseWithOverlay(DbOp op, SavedDbOverlays? overlays) => Database(op);
-    /// <summary>O(1) variant of ReadDatabaseWithOverlay using a pre-indexed overlay dictionary.</summary>
     DbValue? ReadDatabaseWithOverlayIndex(DbOp op, GameDatabase.OverlayIndex? index) => Database(op);
-    /// <summary>Apply the 250 retail database overlay cells captured by the importer.</summary>
     void ApplySavedCells(IReadOnlyList<LegacySaveImporter.DatabaseCell> cells);
-    /// <summary>Apply the 250 retail database text overlay cells captured by the importer.</summary>
     void ApplySavedTextCells(IReadOnlyList<LegacySaveImporter.DatabaseTextCell> cells);
-    /// <summary>Apply retail VariableDatabase row counts captured by the importer.</summary>
     void ApplySavedRowCounts(IReadOnlyDictionary<int, int> rowCounts) { }
     /// <summary>220/221/222 hook: the session owns the slot files, the VM only asks.</summary>
     Func<SaveOp, int?>? SaveLoadHandler { get; set; }
 }
 
-/// <summary>
-/// Presentation surface the session drives. Implemented by the Godot controller and test views
-/// adapter and by the GameRoot.gd relay so both front-ends run the same core logic.
-/// </summary>
+/// <summary>Presentation surface driven by the session; Godot, tests, and GameRoot.gd
+/// relay through the same core logic.</summary>
 public interface IGameSessionView
 {
     void SetStatus(string text);
@@ -90,11 +76,8 @@ public interface IGameSessionView
     void OnLoadCompleted() { HideMessage(); HideChoices(); }
 }
 
-/// <summary>
-/// Core session orchestrating title, new game, map runtime, and save/load state.
-/// Owns map state, the frame clock, and the teleport queue, delegating native slot storage
-/// to <see cref="SaveSlotStore"/> and retail <c>.sav</c> conversion to <see cref="RetailSaveTransfer"/>.
-/// </summary>
+/// <summary>Owns map state, the frame clock, and teleport queue while orchestrating title,
+/// new game, and save/load; storage/conversion delegate to SaveSlotStore/RetailSaveTransfer.</summary>
 public sealed class GameSession
 {
     private readonly IVmSession _vm;
@@ -124,8 +107,7 @@ public sealed class GameSession
     private bool _hasChoices;
     private bool _pendingLoad;
     private bool _started;
-    // 220 full loads cannot run inside a coroutine, so they are queued for the frame
-    // boundary the same way teleports are (crates/wolf-game/src/game.rs save_requests).
+    // 220 full loads queue for the frame boundary like teleports (game.rs save_requests).
     private string? _pendingGameLoad;
     private readonly Queue<string> _pendingSystemLoads = new();
     private bool _ev4HasBedroomRefresh;
@@ -173,7 +155,6 @@ public sealed class GameSession
     private bool CanStepParallelInstanceImpl(Instance inst) =>
         _vm.Map!.IsParallelInstanceValid(inst, _vm.Vm);
 
-    /// <summary>Drop cached op-221 save snapshots (all entries, or one file path after write/import).</summary>
     public void InvalidateSaveCache(string? path = null) => _saveStore.InvalidateSaveCache(path);
 
     private void ErasePictureSpan(int first, int last)
@@ -202,18 +183,13 @@ public sealed class GameSession
     public bool HasChoices => _hasChoices;
     public bool ChoiceAllowsCancel { get; private set; } = true;
     public bool MessageOpen => _messageOpen;
-    /// <summary>Number of conditional common events tracked by the auto-event scheduler.</summary>
     public int AutoEventCount => EnsureAutoEvents().EventCount;
-    /// <summary>Fresh starts recorded for one auto event in this session (test hook).</summary>
     public int AutoEventStarts(int eventId) => EnsureAutoEvents().StartsFor(eventId);
 
-    /// <summary>True while a VM instance for the event is resident (test telemetry).</summary>
     public bool HasEvent(int eventId) => _vm.Vm.HasEvent(eventId);
 
-    /// <summary>True while a common-event VM instance for the event is resident.</summary>
     public bool HasCommonEvent(int eventId) => _vm.Vm.HasCommonEvent(eventId);
 
-    /// <summary>Test-only: compact live instance list (event:id@pc,parent,wait).</summary>
     public string DescribeEvent(int eventId)
     {
         MapEventState? state = _mapRuntime?.Find(eventId);
@@ -245,7 +221,6 @@ public sealed class GameSession
 
     /// <summary>Rebuilt CE242 drive (crates/wolf-game/src/battle_wiring.rs).</summary>
     public BattleWiring BattleWiring => _battleWiring;
-    /// <summary>Direction/action bits currently denied by opcode 126.</summary>
     public uint MovementDeny => _vm.MovementDeny;
     public uint BasicAllDeny => _vm.BasicAllDeny;
     private bool _scriptedInput;
@@ -256,7 +231,6 @@ public sealed class GameSession
         set => _scriptedInput = value;
     }
 
-    /// <summary>Switch the scripted input driver while keeping live WOLF VM semantics.</summary>
     public void SetLiveInputMode(bool scripted)
     {
         ScriptedInput = scripted;
@@ -268,17 +242,15 @@ public sealed class GameSession
     public bool DeterministicRng { get; set; }
     /// <summary>When true, BattleWiring may synthesize battle commands for scripted runs.</summary>
     public bool AutoBattleCommands { get; set; }
-    /// <summary>Opt-in compatibility mode for historical Rust Oracle traces; disables live WOLF VM semantics.</summary>
+    /// <summary>Compatibility mode for Rust Oracle traces; disables live WOLF VM semantics.</summary>
     public bool LegacyOracleCompatMode { get; set; }
     /// <summary>When true in live windowed play, loading a save reseeds event RNG from the clock.</summary>
     public bool ReseedRngOnLoad { get; set; }
     public bool AutoPickChoice { get; set; } = true;
     public bool HasSave => _saveStore.HasSave;
-    /// <summary>File that supplied the last successful <see cref="LoadGame"/> call.</summary>
     public SaveSlotSource LoadedFrom { get; private set; } = SaveSlotSource.None;
     public bool LoadedFromBackup => LoadedFrom == SaveSlotSource.Backup;
     public string LoadedFromName => SaveCodec.SourceName(LoadedFrom);
-    /// <summary>Read-only diagnostic audit captured on the most recent successful load or retail import.</summary>
     public SaveAuditReport? LastSaveAudit { get; private set; }
 
     /// <summary>Record a fatal data error without starting the VM.</summary>
@@ -288,7 +260,6 @@ public sealed class GameSession
         _view.SetStatus(reason);
     }
 
-    /// <summary>Close the choice window and tell the VM the selection was cancelled.</summary>
     public void CancelChoice()
     {
         _hasChoices = false;
@@ -331,14 +302,11 @@ public sealed class GameSession
         return true;
     }
 
-    /// <summary>
-    /// CE43 paints the three title rows as pictures 3/4/5 and highlights the row Sys20 names.
-    /// Run one parallel instance while the title choice is open.
-    /// </summary>
+    /// <summary>CE43 paints title rows 3/4/5, highlights Sys20, and runs in parallel while
+    /// the title choice is open.</summary>
     public bool SetTitleMenuVisible(bool visible)
     {
-        // Drop every live CE43 before restarting so a title hand-off never leaves a
-        // painter running in the map.
+        // Drop every live CE43 before restarting so no painter survives the title hand-off.
         StopTitleMenuInstances();
         if (!visible) return true;
         var inst = _vm.Vm.CreateInstance(WolfIds.TitleMenu);
@@ -349,14 +317,12 @@ public sealed class GameSession
 
     private void StopTitleMenuInstances() => _vm.Vm.StopCommonEvents(WolfIds.TitleMenu);
 
-    /// <summary>Re-run CE43 so its Sys20 branch repaints the highlighted row.</summary>
     public void RestartTitleMenu()
     {
         SetTitleMenuVisible(false);
         SetTitleMenuVisible(true);
     }
 
-    /// <summary>One VM frame; the deterministic entry point used by tests.</summary>
     public void AdvanceFrame()
     {
         if (!_started || Phase == "failed") return;
@@ -379,8 +345,7 @@ public sealed class GameSession
         _vm.Vm.CanStepParallelInstance = (!LegacyOracleCompatMode && _vm.Map != null)
             ? _canStepParallelCallback
             : null;
-        // Rust Game::frame syncs conditional common events before the VM step, so a
-        // newly-triggered event starts executing in this same frame.
+        // Rust Game::frame syncs conditional events before the VM step so new events run now.
         var autoEvents = EnsureAutoEvents();
         autoEvents.LoopVisualPainters = !LegacyOracleCompatMode;
         autoEvents.Sync(_vm.Vm);
@@ -399,9 +364,8 @@ public sealed class GameSession
         {
             ApplyPending();
             _vm.StartReservedEvent();
-            // TitleMap.mps event 2 is an autorun (trigger=1) map event: in retail WOLF it restarts
-            // from pc 0 once CE42 returns cleanly (e.g. canceling CE14/CE131 Save/Load UI) while still
-            // on the title screen, keeping the title menu operable instead of deadlocking.
+            // TitleMap event 2 restarts from pc 0 after CE42 returns (e.g. canceling Save/Load UI)
+            // so the retail title menu remains operable instead of deadlocking.
             if (Phase == "title" && _titleProgram != null
                 && !_messageOpen && !_hasChoices && !_pendingLoad
                 && _teleports.Count == 0 && _pendingGameLoad == null
@@ -509,7 +473,6 @@ public sealed class GameSession
         _view.SetMapHud(_leaderX, _leaderY, hud);
     }
 
-    // ---- dialogue -------------------------------------------------------
 
     public void ShowMessage(string text, int face)
     {
@@ -546,7 +509,6 @@ public sealed class GameSession
         _view.HideChoices();
         ClosePairedMessage();
         // Title menu: row 0 new game (the event teleports to map 3), row 1 load, row 2 quit.
-        // SaveLoadTest calls PickChoice(1) directly when HasSave is true to quick-load slot 01.
         if (Phase == "title" && index == 1 && HasSave)
         {
             _pendingLoad = true;
@@ -555,10 +517,8 @@ public sealed class GameSession
         _vm.SelectChoice(index);
     }
 
-    /// <summary>
-    /// Interactive title menu selection: forward every option (including Continue=1 -> CE42 -> CE14)
-    /// directly to the VM so clicking "继续咯" opens the 4-slot Save/Load UI.
-    /// </summary>
+    /// <summary>Forward every title option directly to the VM so Continue opens the 4-slot
+    /// Save/Load UI through CE42 -> CE14.</summary>
     public void SelectTitleChoice(int index)
     {
         _hasChoices = false;
@@ -575,7 +535,6 @@ public sealed class GameSession
         _view.HideMessage();
     }
 
-    // ---- movement and teleports ----------------------------------------
 
     public const int MaxTeleportsPerFrame = 64;
 
@@ -614,7 +573,6 @@ public sealed class GameSession
         EnterMap(request.Map);
     }
 
-    /// <summary>Turn towards the step and move one tile unless the map or an active event page blocks it.</summary>
     public void MoveLeader(int dx, int dy, int facing)
     {
         if (_map == null) return;
@@ -658,14 +616,12 @@ public sealed class GameSession
 
     public void PressActionKey() => _actionPressed = true;
 
-    // ---- save / load ----------------------------------------------------
 
     [MemberNotNullWhen(true, nameof(_map), nameof(_mapRuntime))]
     private bool CanSaveMapState() =>
         _map != null && _mapRuntime != null
         && Phase is not ("title" or "boot" or "failed" or "newgame");
 
-    /// <summary>Build the complete slot payload from the live map state.</summary>
     public SaveState? BuildSaveState()
     {
         if (!CanSaveMapState()) return null;
@@ -855,13 +811,10 @@ public sealed class GameSession
 
     public bool SaveGame() => SaveGameTo(_savePath);
 
-    /// <summary>Resolve the JSON file path for a 1-based save slot.</summary>
     public string SlotSavePath(int slot) => _saveStore.SlotSavePath(slot);
 
-    /// <summary>Return true when the given 1-based save slot exists on disk.</summary>
     public bool SlotExists(int slot) => _saveStore.SlotExists(slot);
 
-    /// <summary>Load a 1-based slot directly from disk.</summary>
     public bool LoadGameFromSlot(int slot) => LoadGameFrom(SlotSavePath(slot));
 
     public const string BgResumeFileName = "bg_resume.json";
@@ -874,10 +827,8 @@ public sealed class GameSession
 
     public bool HasBgResume() => SaveCodec.Read(BgResumePath()) != null;
 
-    /// <summary>
-    /// True when a valid <c>bg_resume.json</c> snapshot exists and is strictly newer than all
-    /// manual save slots (<c>save_01..32.json</c> and <c>quicksave.json</c>), ignoring system files.
-    /// </summary>
+    /// <summary>True when valid bg_resume.json is strictly newer than manual slots/quicksave,
+    /// ignoring system files.</summary>
     public bool HasNewerBgResume()
     {
         string bgPath = BgResumePath();
@@ -930,12 +881,8 @@ public sealed class GameSession
         return CollectRecoveryCandidates().Count > 0;
     }
 
-    /// <summary>
-    /// Fault-recovery load: compare <c>bg_resume.json</c>, <c>quicksave.json</c>, and slots <c>1..32</c>
-    /// by timestamp and load the newest valid snapshot. If <c>bg_resume.json</c> is chosen, it is kept on
-    /// disk until recovery completely succeeds and only cleared afterwards; if another slot is loaded,
-    /// any newer <c>bg_resume.json</c> is preserved untouched.
-    /// </summary>
+    /// <summary>Compare bg_resume/quicksave/slots by timestamp and load the newest valid one.
+    /// Clear bg_resume only after success; another slot leaves newer bg_resume untouched.</summary>
     public bool LoadLatestRecoverySave()
     {
         List<(string Path, DateTime MtimeUtc, DateTime SavedAtUtc, bool IsBgResume)> candidates = CollectRecoveryCandidates();
@@ -1054,10 +1001,8 @@ public sealed class GameSession
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 
-    /// <summary>Write one full slot to an explicit file (opcode 220 with a numeric slot).</summary>
     public bool SaveGameTo(string path) => SaveGameTo(path, 1);
 
-    /// <summary>Write one full slot to an explicit file and report the target slot number.</summary>
     public bool SaveGameTo(string path, int slot)
     {
         if (!CanSaveMapState())
@@ -1082,7 +1027,6 @@ public sealed class GameSession
         return true;
     }
 
-    /// <summary>Save directly to a 1-based slot, sync System.json slot markers, and optionally redraw CE131.</summary>
     public bool SaveGameToSlot(int slot, bool refreshUi = true)
     {
         int clamped = Math.Max(1, slot);
@@ -1096,7 +1040,6 @@ public sealed class GameSession
         return true;
     }
 
-    /// <summary>Sync live CE131 selection args and invoke CE94 to repaint the save slot list.</summary>
     public void RefreshSaveUiForSlot(int slot)
     {
         int clamped = Math.Max(1, slot);
@@ -1125,15 +1068,10 @@ public sealed class GameSession
         _vm.Vm.StartEventWithArgs(94, new[] { mode, row, page }, Array.Empty<string>(), parallel: true);
     }
 
-    /// <summary>
-    /// Load slot 01, preferring the main file and falling back to its .bak rotation.
-    /// <see cref="LoadedFrom"/> records which file won so F5/F9 can say "main" or "backup".
-    /// A missing or unreadable slot (and a slot whose map left programs.json) leaves the
-    /// live bedroom untouched; a late fault is rolled back to the pre-load snapshot.
-    /// </summary>
+    /// <summary>Prefer main then .bak; missing/unreadable slots and unknown maps leave live
+    /// state untouched, and late faults roll back to the pre-load snapshot.</summary>
     public bool LoadGame() => LoadGameFrom(_savePath);
 
-    /// <summary>Load one full slot from an explicit file, with .bak fallback and rollback protection.</summary>
     public bool LoadGameFrom(string path, bool preserveBgResume = false)
     {
         LoadedFrom = SaveSlotSource.None;
@@ -1147,8 +1085,7 @@ public sealed class GameSession
             return false;
         }
 
-        // Resolve the destination before touching the live VM, so a stale slot
-        // cannot strand the player outside any map.
+        // Resolve the destination before touching the live VM so a stale slot cannot strand play.
         if (!CanEnterMap(state.MapId))
         {
             _view.SetStatus($"load failed: map {state.MapId} missing from programs.json");
@@ -1210,13 +1147,11 @@ public sealed class GameSession
         }
         else if (choiceWait)
         {
-            // A legacy slot can carry a choice wait without labels; resolve it rather
-            // than leaving an invisible modal gate forever.
+        // Resolve a label-less legacy choice wait instead of leaving an invisible modal gate.
             _vm.CancelChoice();
         }
     }
 
-    // ---- script save/load (opcodes 220/221/222) -------------------------
 
     /// <summary>220/221/222 entry point. Null means the VM has nothing to store back.</summary>
     public int? HandleSaveLoad(SaveOp op) =>
@@ -1321,17 +1256,12 @@ public sealed class GameSession
             : ProgramLoader.LoadMap(_dataPath, "", mapRowId);
     }
 
-    /// <summary>True when programs.json resolves the slot's map exactly like EnterMap.</summary>
     private bool CanEnterMap(int mapId) => ResolveMapDefinition(mapId) != null;
 
-    /// <summary>Validate remake save JSON against the SaveCodec schema and semantic constraints.</summary>
     public static bool ValidateSaveJson(string json, out string error) =>
         SaveSlotStore.ValidateSaveJson(json, out error);
 
-    /// <summary>
-    /// Import a retail <c>.sav</c> file into a remake slot file (<c>save_NN.json</c>) without
-    /// mutating the active live session.
-    /// </summary>
+    /// <summary>Import a retail .sav into save_NN.json without mutating the live session.</summary>
     public bool ImportRetailSaveToSlot(string savPath, int slot, out string error)
     {
         bool ok = _retailTransfer.ImportRetailSaveToSlot(savPath, slot, out SaveAuditReport? audit, out error);
@@ -1343,7 +1273,6 @@ public sealed class GameSession
     public static bool ValidateRetailSave(string savPath, out string error) =>
         RetailSaveTransfer.ValidateRetailSave(savPath, out error);
 
-    /// <summary>Import a retail System.sav file into System.json without mutating the live session.</summary>
     public bool ImportRetailSystemSave(string savPath, out string error) =>
         ImportRetailSystemSaveTo(savPath, "System.sav", out error);
 
@@ -1355,11 +1284,9 @@ public sealed class GameSession
     public bool ExportSlotToRetailSav(int slot, string destPath, out string error) =>
         _retailTransfer.ExportSlotToRetailSav(slot, destPath, out error);
 
-    /// <summary>Export System.json to a retail WOLF System.sav file atomically.</summary>
     public bool ExportSystemToRetailSav(string destPath, out string error) =>
         _retailTransfer.ExportSystemTargetToRetailSav("Save/System.sav", destPath, "LWSMF System", out error);
 
-    /// <summary>Export all existing save_NN.json slots (plus System.json and optional thumbnails) into a directory of retail .sav files.</summary>
     public bool ExportAllToRetailSavDir(string destDir, bool includeThumbnails, out int exportedCount, out string error) =>
         _retailTransfer.ExportAllToRetailSavDir(destDir, includeThumbnails, out exportedCount, out error);
 
@@ -1378,7 +1305,6 @@ public sealed class GameSession
     public bool ImportSystemSaveFile(string path, string targetFileName, out string error) =>
         _retailTransfer.ImportSystemSaveFile(path, targetFileName, out error);
 
-    /// <summary>Import a multi-slot HBOX localStorage JSON dump into the save directory.</summary>
     public bool ImportHboxBundleToSaveDir(string path, out int importedCount, out string error) =>
         _retailTransfer.ImportHboxBundleToSaveDir(path, out importedCount, out error);
 
@@ -1386,7 +1312,6 @@ public sealed class GameSession
     public bool ExportSlotToFormat(int slot, string formatId, string destPath, out string error) =>
         _retailTransfer.ExportSlotToFormat(slot, formatId, destPath, out error);
 
-    /// <summary>Export all existing slots into a directory in the requested format.</summary>
     public bool ExportAllToFormatDir(string formatId, string destDir, bool includeThumbnails, out int exportedCount, out string error) =>
         _retailTransfer.ExportAllToFormatDir(formatId, destDir, includeThumbnails, out exportedCount, out error);
 
@@ -1398,15 +1323,10 @@ public sealed class GameSession
     public bool ImportSaveCodeToSlot(string rawText, int slot, out string summary, out string error) =>
         _retailTransfer.ImportSaveCodeToSlot(rawText, slot, out summary, out error);
 
-    /// <summary>Return a JSON array of existing <c>save_01..99.json</c> slot summaries.</summary>
     public string GetExistingSlotsJson() => _retailTransfer.GetExistingSlotsJson();
 
-    /// <summary>
-    /// Load a retail <c>.sav</c> into a live bedroom session. The save's 800 normal variables,
-    /// common-event self banks (Part3), picture layer (Part5) and 250 DB overlay cells are
-    /// restored; map 1 (SampleMapA) is used and event 0 (new-game setup) is skipped so the
-    /// loaded day is not reset to day 1. This mirrors Rust's <c>resume(slot)</c> path.
-    /// </summary>
+    /// <summary>Load retail .sav into the bedroom: restore vars, Part3 self banks, Part5 pictures,
+    /// and 250 overlays; map 1 skips event 0 so the loaded day is not reset (Rust resume).</summary>
     public bool LoadRetailSave(string path, int slotIndex = 0)
     {
         LegacySaveImporter.SlotResult slot;
@@ -1513,7 +1433,6 @@ public sealed class GameSession
         }
     }
 
-    /// <summary>Drop queued loads/teleports, dialogue flags and front-end popups shared by every session restart.</summary>
     private void ResetTransientSessionState()
     {
         _vm.Vm.ResetInputPermissions();
@@ -1543,9 +1462,8 @@ public sealed class GameSession
         return false;
     }
 
-    // CE328/CE245 exit branches call CE325 right before returning to SampleMapA ev4,
-    // which unconditionally calls CE325 a second time after Wait(15) and flashes pic 120.
-    // Anchors are resolved dynamically per loaded map so shifted script Mods remain supported.
+        // CE328/CE245 call CE325 before SampleMapA ev4 repeats it after Wait(15), flashing
+        // pic 120. Resolve anchors per loaded map so shifted script Mods remain supported.
     private bool ShouldSkipRedundantBedroomRefresh(Instance caller, int targetEventId)
     {
         if (LegacyOracleCompatMode
@@ -1604,8 +1522,7 @@ public sealed class GameSession
         Phase = "newgame";
         ClearBgResume();
         _vm.StopAll();
-        // TitleMap initializes system paths and volume variables before teleporting to map 3;
-        // preserve Vm.Vars across ResetSessionState while clearing op250 DB overlays.
+        // Preserve Vm.Vars initialized by TitleMap while clearing op250 DB overlays.
         List<int> savedNums = _vm.Vm.Vars.SnapshotNums();
         List<string> savedStrings = _vm.Vm.Vars.SnapshotStrings();
         List<int> savedSysNums = _vm.Vm.Vars.SnapshotSysNums();
@@ -1614,9 +1531,7 @@ public sealed class GameSession
         _vm.Vm.Vars.Restore(savedNums, savedStrings, savedSysNums, savedSysStrings);
         if (!ScriptedInput) _saveStore.SyncPersistentSystemVarsFromDisk();
         ResetTransientSessionState();
-        // AutoEvents is session-scoped; StopAll does not clear its edge latch. Re-arming
-        // here would replay event 38 and shift instance ids. A fresh engine boot
-        // constructs a fresh scheduler instead.
+        // AutoEvents is session-scoped; re-arming here would replay event 38 and shift IDs.
         _vm.ResetDiagnostics();
         _vm.Vm.CommonSelf.Clear();
         _vm.Map = null;
@@ -1813,8 +1728,7 @@ public sealed class GameSession
         _vm.Map = null;
         _mapRuntime = null;
 
-        // Opcode 130 carries a SystemDB row, not the artifact map id: row 1 is
-        // SampleMapA, while programs.json's id 1 is SampleMapA_1. Resolve the file first.
+        // Opcode 130 carries a SystemDB row, not the artifact map id; resolve the file first.
         _map = ResolveMapDefinition(mapId);
         if (_map == null)
         {
@@ -1843,8 +1757,7 @@ public sealed class GameSession
         {
             _mapRuntime.RestoreStates(restore.MapEvents);
             RestoreInstances(restore, audit);
-            // A skipped instance (missing program/page) must not leave a page pointing
-            // at a coroutine that does not exist; the next SelectPage would trust it.
+        // A skipped instance must not leave a page pointing at a missing coroutine.
             foreach (var state in _mapRuntime.Events)
             {
                 if (state.InstanceId is int restoredId && _vm.Vm.FindInstance(restoredId) == null)

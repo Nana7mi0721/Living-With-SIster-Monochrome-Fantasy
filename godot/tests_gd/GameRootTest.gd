@@ -1,7 +1,7 @@
 extends Node
-## W3 Day4 acceptance: GameRoot.gd boots the core GameSession, drives title -> new game ->
-## bedroom through the scripted clock, saves/loads the same slot, and keeps the D-13 fault
-## modal. The nine-band stage and VmBridge wiring from W2 stay covered here.
+## GameRoot.gd boots the core GameSession, drives title -> new game -> bedroom through the
+## scripted clock, saves/loads the same slot, and keeps the D-13 fault modal. The nine-band
+## stage and VmController wiring stay covered here.
 
 const SIGNALS := ["SoundRequested", "MessageRequested", "MessageClosed",
 	"ChoicesRequested", "TeleportRequested", "TransitionRequested", "EffectRequested"]
@@ -116,7 +116,7 @@ func _ready() -> void:
 		root.stage.clear_pictures()
 		for signal_name in SIGNALS:
 			if root.vm.get_signal_connection_list(signal_name).is_empty():
-				failures.append("VmBridge signal %s is not connected" % signal_name)
+				failures.append("VmController signal %s is not connected" % signal_name)
 		if KEY_SPACE not in root.router.ACTION_KEYS or KEY_SPACE in root.router.CANCEL_KEYS:
 			failures.append("space must confirm, not cancel")
 		root.request_return_to_title()
@@ -267,7 +267,7 @@ func _ready() -> void:
 				failures.append("confirm must commit the hovered row (got %d)" % picked[0])
 		probe.queue_free()
 
-		# W3 Day4: the session replays the retail chain under scripted input. 418 frames is
+		# The session replays the retail chain under scripted input. 418 frames is
 		# the frozen core checkpoint (oracle/fixtures/session_core_save_state.json).
 		root.session.SetScriptedInput(true)
 		var guard := 0

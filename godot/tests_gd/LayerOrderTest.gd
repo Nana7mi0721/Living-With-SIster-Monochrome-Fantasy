@@ -1,5 +1,5 @@
 extends Node
-## W2 Day 3 acceptance: the nine bands paint in the frozen order and pictures land in the
+## The nine bands paint in the frozen order and pictures land in the
 ## scene band, above the map and below every dialog band (DECISIONS D-09).
 
 const EXPECTED: Array[int] = [0, 10, 11, 20, 25, 30, 40, 41, 50]

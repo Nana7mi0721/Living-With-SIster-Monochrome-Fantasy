@@ -12,15 +12,9 @@ const MOD_PREFIX := "mod://"
 const MOD_LARGE_TEX_THRESHOLD_BYTES := 10 * 1024 * 1024
 const LARGE_TEXTURE_SIGNAL_BYTES := 4 * 1024 * 1024
 ## WOLF asset database for the GDScript presentation layer.
-##
-## Resolves WOLF logical paths ("Picture/face01.png") against the unpacked tree or media
-## pack without loading them eagerly, and caches decoded textures/audio in an LRU bounded
-## by a byte budget (default 512 MB).
-##
-## Textures are accounted by decoded pixel-format byte size; short SE audio is accounted by
-## source byte length, while long BGM/BGS tracks live in a separate 2-slot MRU cache so
-## streaming music never evicts textures from the mobile budget. Eviction drops only this
-## cache's reference so assets attached to live nodes stay alive.
+## Resolves logical paths lazily and bounds decoded textures/short SE audio in an LRU.
+## Long BGM/BGS tracks use a separate 2-slot MRU so streaming music cannot evict textures.
+## Eviction drops only cache references, so assets attached to live nodes stay alive.
 
 const DEFAULT_BUDGET_BYTES := 512 * 1024 * 1024
 const ANDROID_BUDGET_BYTES := 128 * 1024 * 1024
@@ -37,7 +31,6 @@ const MAX_PREFETCH_INFLIGHT := 4
 const MAX_PREFETCH_PENDING := 8
 
 
-## Platform cache budget and background-trim policy.
 class MemoryPolicy:
 	extends RefCounted
 
@@ -64,9 +57,7 @@ class MemoryPolicy:
 		return int(floorf(float(effective_budget) * background_trim_ratio))
 const ANDROID_MEDIA_PAK_RES := "res://mobile_data/work/all/media.pak.blob.cfb"
 const TEXTURE_EXTENSIONS: Array[String] = [".png", ".jpg", ".jpeg", ".bmp", ".webp"]
-## Bare-basename fallback order. Both the unpacked tree and the pack can store art under
-## multiple folders (SystemGraphic/TitleGraphic.png vs SystemFile, hword/ vs picture/), so
-## earlier folders in DIR_PRIORITY win deterministically.
+## Deterministic bare-basename fallback order (SystemGraphic vs SystemFile, hword vs picture).
 const DIR_PRIORITY: Array[String] = [
 	"systemgraphic",
 	"hword",
@@ -386,8 +377,7 @@ static func default_root() -> String:
 	return AppPaths.package_root().path_join("work/all").simplify_path()
 
 
-## Non-copyright 18x18 PNG / silent WAV tree used when the retail install is absent.
-## Regenerate with `python tools/make_asset_stub.py`.
+## Non-copyright 18x18 PNG / silent WAV fallback tree; regenerate via `python tools/make_asset_stub.py`.
 static func fallback_root() -> String:
 	return AppPaths.resource_root().path_join("tests/fixtures/asset_stub")
 
@@ -514,7 +504,6 @@ static func _has_ext(key: String, exts: Array[String]) -> bool:
 	return ("." + ext) in exts
 
 
-## Recursively index the tree: relative path and split texture/audio basenames, lowercase.
 func _index() -> void:
 	_loose_index.clear()
 	var dir := DirAccess.open(root_dir)
@@ -574,14 +563,12 @@ func _index_dir(dir: DirAccess, prefix: String) -> void:
 			_index_dir(sub, rel)
 
 
-## 0 is the most preferred directory; DIR_PRIORITY.size() means no preference.
 static func _dir_rank(logical: String) -> int:
 	var dir := logical.replace("\\", "/").get_base_dir().to_lower()
 	var index := DIR_PRIORITY.find(dir)
 	return index if index >= 0 else DIR_PRIORITY.size()
 
 
-## Case-insensitive lookup for pre-existing Save/ thumbnails on case-sensitive filesystems.
 static func _find_save_dir_file_ci(base_save_dir: String, lower_file_name: String) -> String:
 	if base_save_dir.is_empty() or lower_file_name.is_empty():
 		return ""
@@ -600,8 +587,7 @@ static func _find_save_dir_file_ci(base_save_dir: String, lower_file_name: Strin
 	return ""
 
 
-## Resolve a WOLF logical path to an absolute file (or media:// path), or "" when absent.
-## media_kind may be "texture", "audio", or "any".
+## Resolve a WOLF logical path to an absolute/media path, or "" when absent.
 func resolve(logical: String, media_kind: String = "any", skip_mod: bool = false) -> String:
 	if logical.is_empty():
 		return ""
@@ -616,8 +602,8 @@ func resolve(logical: String, media_kind: String = "any", skip_mod: bool = false
 	var allow_tex := kind == "texture" or kind == "any"
 	var allow_audio := kind == "audio" or kind == "any"
 
-	# CE131/CE435 write screenshots at runtime; they are deliberately outside the
-	# immutable retail/pack index and must win over any stale basename match.
+	# Runtime screenshots are outside the immutable retail/pack index and must win over stale
+	# basename matches.
 	if allow_tex and key.begins_with("save/") and not save_dir.is_empty():
 		var file_name := key.get_file()
 		var raw_name := logical.replace("\\", "/").strip_edges().get_file()
@@ -943,8 +929,7 @@ func _index_media_pak_entries(reader: Object) -> void:
 		_media_index.add_entry(key, canonical, bare, rank, is_tex, is_aud)
 
 
-## Opens <root>/media_hd.pak (or LWsmf_HD_PAK). The pack is optional: an absent,
-## malformed, or manifest-less pack leaves every lookup on the 1x path.
+## Opens the optional <root>/media_hd.pak (or LWsmf_HD_PAK); failures leave lookups on 1x.
 func _open_hd_pack() -> void:
 	if hd_pak != null:
 		hd_pak.Close()
@@ -1025,8 +1010,7 @@ func hd_entry_count() -> int:
 	return _hd_entries.size()
 
 
-## True when a 1x file or pack entry exists for this exact logical path (extension variants
-## included); HD basename fallbacks must not override it with art from another folder.
+## Exact 1x presence (extension variants included) blocks HD basename fallbacks from another folder.
 func _has_exact_1x(key: String) -> bool:
 	if _loose_index.files.has(key) or _media_index.files.has(key):
 		return true
@@ -1037,8 +1021,7 @@ func _has_exact_1x(key: String) -> bool:
 	return false
 
 
-## Resolves a logical path to its HD entry, mirroring resolve()'s alias and
-## basename fallbacks. Empty when the path has no usable 2x art.
+## Resolve through the same aliases as resolve(); empty when no usable 2x art exists.
 func _hd_entry(logical: String) -> Dictionary:
 	var key := _norm_key(logical)
 	if key.is_empty() or key.begins_with("save/"):
@@ -1080,9 +1063,7 @@ func _hd_entry_unchecked(key: String) -> Dictionary:
 	return {}
 
 
-## Logical->texture scale factor for the layout code: the HD ratio when this path decodes
-## from 2x art, 1.0 otherwise. A not-yet-decoded HD entry is decoded once here so a corrupt
-## HD file reports the 1x fallback's scale.
+## HD ratio for layout code, or 1.0. Decode once here so a corrupt HD file reports 1x.
 func hd_scale(logical: String) -> float:
 	var entry := _hd_entry(logical)
 	if entry.is_empty():
@@ -1209,9 +1190,8 @@ func has_texture_candidate(logical: String) -> bool:
 	return _loose_index.tex_basenames.has(bare) or _media_index.tex_basenames.has(bare)
 
 
-## Asynchronously read and CPU-decode a texture Image on WorkerThreadPool so a subsequent
-## texture(logical) call only needs main-thread GPU upload. Skips when already cached,
-## inflight, or memory usage is already at/above 85% of the active platform budget.
+## CPU-decode on WorkerThreadPool so texture() only uploads on the main thread. Skip when
+## cached, inflight, or at/above 85% of the active platform budget.
 func prefetch_texture_async(logical: String) -> void:
 	_reap_completed_prefetch_tasks()
 	if logical.is_empty() or budget_bytes <= 0:
@@ -1420,7 +1400,6 @@ func pending_prefetch_count() -> int:
 	return count
 
 
-## Drop one logical path after a screenshot is rewritten or deleted.
 func invalidate(logical: String) -> void:
 	var tex_key := _tex_cache_key(logical)
 	_prefetch_mutex.lock()
@@ -1520,8 +1499,7 @@ func _evict() -> void:
 	_evict_to(budget_bytes, 1)
 
 
-## Evict LRU cache references until used_bytes <= target_bytes.
-## Live scene nodes and active audio streams stay valid through RefCounted ownership.
+## Evict LRU references to target; RefCounted ownership keeps live nodes/audio valid.
 func trim_to(target_bytes: int) -> int:
 	return _evict_to(target_bytes, 0)
 
@@ -1543,7 +1521,6 @@ func _trim_pak_buffer_pools() -> void:
 		mod_vfs.call("TrimCache")
 
 
-## Trim cache according to the active platform MemoryPolicy when the app enters background.
 func on_app_paused() -> int:
 	var dropped_prefetch := _clear_pending_prefetch()
 	drain_prefetch_tasks()

@@ -369,17 +369,19 @@ public partial class PresentationTest : Node
         // 15. MediaPakReader.Open failure mid-index clears _dirs and leaves HasDir() == false.
         TestMediaPakOpenFailureClearsHasDir();
 
-        // 16. R2-B3 regressions: truncated multipart returns 400 + cleans staging, favicon bypasses 429,
-        //     non-blocking StopServer, Zone-ID IPv6 failure restores _inFlight, ValidateExternalBatch locked file,
-        //     corrupt index atomic move, PathRedactor, and MediaPakReader dimension cap.
+        // 16. Truncated multipart returns 400 and cleans staging; favicon bypasses 429;
+        //     non-blocking StopServer, Zone-ID IPv6 failure restores _inFlight,
+        //     ValidateExternalBatch locked-file handling, corrupt-index atomic move,
+        //     PathRedactor, and MediaPakReader dimension cap.
         TestTruncatedMultipartAndFaviconBypass();
         TestLanPeerClientZoneIdIpv6RestoresInFlight();
         TestImportQueueLockedBatchAndCorruptRename();
         TestPathRedactorAndMediaPakDimensionCap(bridge);
         TestModVfsBridgeLockedConfigFallbacks();
 
-        // 17. R3-B3 regressions: PathRedactor JSON/case-insensitive rules, LanPeerDiscovery TriggerScanNow+Stop stress,
-        //     ImportStagingQueue directory failure safety, DefaultSavePath boundary, and MediaPak/Terrain/ModVfs/Session redaction.
+        // 17. PathRedactor JSON/case-insensitive rules, LanPeerDiscovery TriggerScanNow+Stop stress,
+        //     ImportStagingQueue directory-failure safety, DefaultSavePath boundary, and
+        //     MediaPak/Terrain/ModVfs/Session redaction.
         TestRound3PathRedactorRules();
         TestLanPeerDiscoveryScanStopStress();
         TestImportStagingQueueDirectoryErrorSafety();

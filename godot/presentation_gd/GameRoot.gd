@@ -1,8 +1,7 @@
 extends Control
-## Presentation root: owns the fixed 1/60 s clock, the nine-band stage and the
-## dialog stack, and translates VmBridge signals into drawing calls.
-##
-## The C# core owns determinism; this node owns pixels, audio, and input routing.
+## Presentation root: owns the fixed 1/60 s clock, nine-band stage, dialog stack, and
+## VmController signal translation. The C# core owns determinism; this node owns pixels,
+## audio, and input routing.
 
 const STEP := 1.0 / 60.0
 const MAX_STEPS_PER_FRAME := 8
@@ -115,9 +114,8 @@ class EmpiricalBlankTracker extends RefCounted:
 		elif frames <= 2 and stage != null:
 			var cur_slots := stage.foreground_slot_signature()
 			if cur_slots != slots:
-				# Moving off a hovered picture-menu button (e.g. CE245/251/310) erases its
-				# hover-preview slots while keeping interactive hit polls active; accept the
-				# shrunken baseline instead of rejecting blank-space double-tap.
+				# Moving off a hovered picture-menu button erases hover-preview slots while
+				# active hit polls remain; accept a shrunk subset instead of rejecting a tap.
 				if frames == 1 and stage.has_active_hit_polls() \
 						and is_strict_nonempty_slot_subset(cur_slots, slots):
 					slots = cur_slots
@@ -180,8 +178,7 @@ var overlays: PlayOverlays
 var gamepad_cursor: _GamepadCursorOverlay = null
 var flight_recorder: _CrashFlightRecorder = null
 
-# Whole-screen fade for 161/162 (op160 is a no-op): a black ColorRect and frozen TextureRect above the stage,
-# driven by the same 1/60 s clock as the VM.
+# 161/162 full-screen fade: black ColorRect plus frozen TextureRect on the VM clock.
 var _transition_rect: ColorRect
 var _transition_freeze_rect: TextureRect
 var _transition_freeze_active := false
@@ -375,8 +372,7 @@ func _start_game(staged: bool = false) -> void:
 	add_child(stage)
 
 	_transition_rect = ColorRect.new()
-	# PictureStage bands use z_as_relative=false at z_index 0..50; 60 sits above cursor
-	# and below 90+ front-end overlays.
+	# Above PictureStage (0..50), below front-end overlays (90+).
 	_transition_rect.z_index = 60
 	_transition_rect.color = Color(0, 0, 0, 0)
 	_transition_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -804,8 +800,7 @@ func _process(delta: float) -> void:
 		if frames < 1:
 			advance_frame()
 	else:
-		# Scale catch-up budget by active fps cap (power tiers, idle throttle, and unfocused throttle)
-		# so 60Hz logic stays aligned with audio instead of dropping into slow-motion.
+		# Scale catch-up by the active fps cap so 60Hz logic stays aligned with audio.
 		var fps := maxi(1, mini(target_fps(), IDLE_THROTTLE_FPS) if _idle_throttle_active else target_fps())
 		if not _window_focused and not _is_headless() and Engine.max_fps > 0:
 			fps = maxi(1, mini(fps, Engine.max_fps))
@@ -866,7 +861,6 @@ func _process(delta: float) -> void:
 			poll_joypad_connections(Input.get_connected_joypads())
 
 
-## One deterministic frame; tests call this directly instead of waiting on the clock.
 func _consume_picture_queue(queued: String) -> bool:
 	if queued.is_empty():
 		return true
@@ -1119,7 +1113,6 @@ func _on_event_entered(event_id: int, _is_root: bool) -> void:
 				vm.SetPointerHeld(false)
 
 
-## Start a common event by id.
 func start_event(event_id: int) -> bool:
 	if not vm.StartEvent(event_id):
 		return false
@@ -1127,7 +1120,6 @@ func start_event(event_id: int) -> bool:
 	return true
 
 
-# ---- input ---------------------------------------------------------------
 
 func _on_action() -> void:
 	if _is_boot_splash_blocking() or faulted or _ui_hidden_for_cg or _modal_release_guard or _modal_window_open():
@@ -1157,8 +1149,7 @@ func _on_action() -> void:
 			if was_finished:
 				_arm_modal_release_guard(false)
 			else:
-				# Clear same-frame click latches so finishing typewriter reveal does not bleed
-				# to parallel 123/124 polls, while keeping hold-to-advance alive.
+				# Clear same-frame click latches without breaking hold-to-advance.
 				router.clear_pointer_latches(true)
 		elif was_finished:
 			_action_input_pending = true
@@ -1295,7 +1286,6 @@ func _suppress_confirmed_action_until_release() -> void:
 		router.suppress_action_until_release()
 
 
-# ---- host callbacks ------------------------------------------------------
 
 func _flush_pending_pictures() -> void:
 	if vm == null:
@@ -1641,8 +1631,7 @@ func _on_effect(kind: int, duration: int, args: Array) -> void:
 			status("effect kind=%d duration=%d (no target)" % [kind, duration])
 
 
-## Opcode 1000 kind 0/3 read/write the save-thumbnail path; other features have no
-## presentation contract here and kind 5 remains the VM's timed wait.
+## Opcode 1000 kinds 0/3 touch save thumbnails; kind 5 stays a VM timed wait.
 func _on_pro_feature(kind: int, _milliseconds: int, path: String) -> void:
 	var logical := path.replace("\\", "/").strip_edges()
 	if not logical.to_lower().begins_with("save/"):
@@ -1707,8 +1696,7 @@ func _thumbnail_source_image() -> Image:
 	return _grab_viewport_image()
 
 
-## Standard ChoiceWindow locks center.y = 288.0 (MOB-04) and uses TOUCH_LINE_HEIGHT (36.0) in touch mode;
-## Sys3/Sys4 supply non-standard overrides.
+## Standard choice window center.y=288 (touch line height 36); Sys3/Sys4 override it.
 func _choice_position() -> Vector2:
 	var x := -1
 	var y := -1
@@ -1720,7 +1708,6 @@ func _choice_position() -> Vector2:
 	return Vector2(x, y)
 
 
-# ---- title menu (CE43) ---------------------------------------------------
 
 ## CE43 paints the three rows as pictures 3/4/5 while parking the native choice box off-screen.
 func _attach_title_menu() -> void:
@@ -1763,7 +1750,6 @@ func _sync_title_menu() -> void:
 	session.RestartTitleMenu()
 
 
-# ---- lifecycle and game-flow host callbacks ------------------------------
 
 func _trim_managed_memory(aggressive: bool) -> void:
 	if _vm_trim_probe_override != null and _vm_trim_probe_override.has_method("TrimManagedMemory"):
@@ -1830,7 +1816,6 @@ func _notification(what: int) -> void:
 				get_tree().paused = true
 		elif not _is_headless():
 			OS.low_processor_usage_mode = false
-			# Keep minimized desktop throttle at 10 fps so 60Hz catch-up (6 steps <= MAX_STEPS_PER_FRAME=8) stays aligned with audio.
 			Engine.max_fps = 10
 		return
 	if what == NOTIFICATION_OS_MEMORY_WARNING:
@@ -1904,7 +1889,6 @@ func _notification(what: int) -> void:
 	_clear_held_input()
 	if not _is_headless() and is_desktop_platform():
 		OS.low_processor_usage_mode = false
-		# Keep unfocused desktop throttle at 10 fps so 60Hz logic catch-up (6 steps <= MAX_STEPS_PER_FRAME=8) stays aligned with audio.
 		Engine.max_fps = 10
 
 
@@ -1937,7 +1921,6 @@ func _on_return_to_title() -> void:
 	restart_title()
 
 
-## Opcode 175 quits the application.
 func _on_end_game() -> void:
 	_mark_empirical_tap_dirty()
 	if is_ios_platform():
@@ -1965,7 +1948,6 @@ func _sync_screen_tint() -> void:
 		map_view.modulate = Color.WHITE
 
 
-# ---- session view callbacks ----------------------------------------------
 
 func _on_session_status(line: String) -> void:
 	status(line)
@@ -2194,10 +2176,6 @@ func _input(event: InputEvent) -> void:
 					return
 
 
-## Hotkeys: F2 stats, F3 debug, F4 window growth (Shift+F4 scaling mode), F5 frame rate
-## (Shift+F5 title FPS), F6/F7 quick save/load, F8 save import/export, F9 backlog,
-## F10 diagnostic snapshot, F11 fullscreen/minimum, F12 return-to-title confirm.
-## Overridable via --hotkeys=<file> or user://hotkeys.cfg.
 func _unhandled_input(event: InputEvent) -> void:
 	if _is_boot_splash_blocking():
 		if _is_blocked_splash_input(event):
@@ -2313,7 +2291,6 @@ func _unhandled_input(event: InputEvent) -> void:
 		_mark_input_handled()
 
 
-# ---- overlay forwarders & display settings -------------------------------
 
 func _show_toast(text: String, duration_ms: int = 1500) -> void:
 	_wake_from_idle_throttle()
@@ -2476,7 +2453,6 @@ func cycle_window_size() -> String:
 	return "%dx%d" % [target.x, target.y]
 
 
-## F11: toggle between fullscreen and the 1024x576 minimum window.
 func toggle_fullscreen() -> void:
 	if not is_desktop_platform():
 		return
@@ -2568,10 +2544,8 @@ func restart_title(clear_bg_resume: bool = true) -> bool:
 	return true
 
 
-## True when live clock RNG is active (aligned with WolfRng / CoreRuntimeConfig):
-## - WOLF_LIVE_RNG=0 forces deterministic RNG everywhere (including windowed play).
-## - WOLF_LIVE_RNG set to any non-empty value other than "0" enables live RNG everywhere.
-## - When unset, windowed play enables live RNG while headless/CI stays deterministic.
+## WOLF_LIVE_RNG=0 forces deterministic RNG; non-zero forces live RNG; unset uses live RNG
+## only in windowed play, keeping headless/CI deterministic.
 func _is_live_rng_enabled() -> bool:
 	var env_val := OS.get_environment("WOLF_LIVE_RNG").strip_edges()
 	if env_val == "0":
@@ -2581,7 +2555,6 @@ func _is_live_rng_enabled() -> bool:
 	return DisplayServer.get_name() != "headless"
 
 
-## Windowed play seeds live event RNG; headless/CI keeps deterministic stream unless opted in.
 func _seed_live_rng_if_windowed() -> void:
 	var live := _is_live_rng_enabled()
 	if session != null and session.has_method("SetReseedRngOnLoad"):
@@ -2592,7 +2565,6 @@ func _seed_live_rng_if_windowed() -> void:
 	vm.SetEventSeed(seed & 0xFFFFFFFF)
 
 
-## Windowed play mirrors wall-clock seconds into Sys82; headless runs keep Sys82 at 0.
 func _live_wall_second_or_neg1() -> int:
 	if not _is_live_rng_enabled():
 		return -1
@@ -2640,8 +2612,7 @@ func _arm_modal_release_guard(reset_confirm_hold: bool = true) -> void:
 		router.clear_frame_latches()
 
 
-## Keep the guard armed until physical buttons and router latches clear so modal-closing
-## clicks cannot fall through to underlying picture buttons or map cells.
+## Keep the guard armed until buttons clear so modal-closing clicks cannot fall through.
 func _release_modal_guard_if_free() -> void:
 	if not _modal_release_guard:
 		return
@@ -2695,7 +2666,6 @@ func status(line: String, quiet: bool = false) -> void:
 		print("[GameRoot] ", clean_line)
 
 
-## Export unified live diagnostics (font, assets, save audit, VM instances, input state, pictures, logs).
 func dump_diagnostic_snapshot(write_file: bool = true) -> String:
 	var inst_summary := session.DescribeInstances() if session != null else "none"
 	var miss_count := assets.misses if assets != null else 0
@@ -2798,7 +2768,6 @@ func status_lines() -> Array[String]:
 	return _status_lines.duplicate()
 
 
-# ---- fault modal ---------------------------------------------------------
 
 ## Latch a core fault: close dialog, stop clock, lock save slots, and show diagnostics modal.
 func report_fault(reason: String) -> void:
@@ -3048,7 +3017,6 @@ func recover_to_last_save() -> bool:
 	return true
 
 
-# ---- multiplatform UX, touch drawer, save guard, perf tiers & hotkeys ----
 
 func is_ios_platform() -> bool:
 	if _ios_override >= 0:
@@ -3461,7 +3429,6 @@ func cycle_gamepad_cursor_sensitivity(show_feedback: bool = true) -> float:
 	return set_gamepad_cursor_sensitivity(levels[next_idx], show_feedback)
 
 
-# ---- Player Auto-Read (isolated from test auto_advance) ------------------
 
 static func auto_read_pause_seconds(char_count: int, speed_idx: int) -> float:
 	var n := float(maxi(0, char_count))

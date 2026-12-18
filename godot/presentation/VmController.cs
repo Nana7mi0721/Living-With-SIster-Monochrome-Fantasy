@@ -6,16 +6,8 @@ using Lwsmf.Core;
 
 namespace Lwsmf.Presentation;
 
-/// <summary>
-/// VmBridge: the boundary between the deterministic C# core and the presentation layer.
-/// Emission: PictureRequested, SoundRequested, MessageRequested, MessageClosed,
-/// ChoicesRequested, ChoiceSelected, TeleportRequested, TransitionRequested,
-/// EffectRequested, EventFinished.
-/// Queries/commands: GetVar/SetVar, GetStrVar/SetStrVar, IsWaitingForChoice,
-/// IsWaitingForMessage, IsRunning, GetCurrentChoices, SelectChoice, DismissMessage,
-/// StepFrame/StepFrames.
-/// Timing: GameRoot/GameSession owns the fixed 1/60s clock; VmBridge never adds a second one.
-/// </summary>
+/// <summary>Boundary between the deterministic core and presentation. GameRoot/GameSession
+/// owns the fixed 1/60s clock; VmController never adds another.</summary>
 [GlobalClass]
 public partial class VmController : Node, IHost, IVmSession
 {
@@ -139,12 +131,10 @@ public partial class VmController : Node, IHost, IVmSession
     /// <summary>Opcode 123 input source; the screen supplies it, the VM never guesses.</summary>
     public Func<uint, int>? KeyCodeProvider { get; set; }
 
-    /// <summary>Opcode 250 store loaded from game_data/database.json.</summary>
     public GameDatabase? DatabaseStore { get; private set; }
 
     private readonly VirtualGameDataIndex _virtualGameData = new();
 
-    /// <summary>Last human-readable load failure on this bridge.</summary>
     public string LastError { get; private set; } = "";
 
     public VmController()
@@ -299,11 +289,6 @@ public partial class VmController : Node, IHost, IVmSession
         return inst;
     }
 
-    /// <summary>
-    /// Start a common event at a specific slot. Used by focused UI regressions that need the
-    /// real event body after a long story prologue (for example CE251's menu section), without
-    /// inventing a parallel event. The program/control map is still the retail one.
-    /// </summary>
     public bool StartEventAt(int eventId, int pc)
     {
         var inst = Vm.CreateInstance(eventId);
@@ -519,7 +504,6 @@ public partial class VmController : Node, IHost, IVmSession
         _autoEvents?.Sync(Vm);
     }
 
-    /// <summary>True while an instance of the event is live (H scene spawn probes).</summary>
     public bool HasEvent(int eventId) => Vm.HasEvent(eventId);
 
     /// <summary>True while a common-event instance is live (excludes map events with matching ids).</summary>
@@ -538,8 +522,6 @@ public partial class VmController : Node, IHost, IVmSession
     public bool Faulted => Vm.Faulted;
 
     public string FaultReason => PathRedactor.Redact(Vm.FaultReason ?? "");
-
-    // --- IHost Implementation ---
 
     public void Wait(uint frames)
     {
@@ -594,12 +576,10 @@ public partial class VmController : Node, IHost, IVmSession
         return null;
     }
 
-    // Part of the IHost contract; common-event routing stays inside EventVm, while
-    // presentation-only hooks (such as CE264 speaker nameplates) are forwarded below.
+    // Common-event routing stays in EventVm; presentation hooks are forwarded below.
     public void CommonEventCall(int target, int[] args, string[] strings)
     {
-        // Retail scripts pass speaker names into CE264 (bubble message interface) right
-        // before opcode 101; forward it purely to the presentation nameplate.
+        // CE264 passes the speaker name just before opcode 101; forward only for the nameplate.
         if (target == WolfIds.SpeakerNameplate)
         {
             int windowId = args.Length > 0 ? args[0] : 0;
@@ -642,8 +622,7 @@ public partial class VmController : Node, IHost, IVmSession
     private readonly List<int> _pictureKeysToRemove = new();
     private int _pictureQueueCompactThreshold = MaxPictureQueueSize;
 
-    /// <summary>Queue picture commands as JSON for the presentation layer. Defaults on; set
-    /// false only in focused tests that still consume the legacy PictureRequested signal.</summary>
+    /// <summary>Queue JSON picture commands; disable only for tests on the frozen signal.</summary>
     public bool QueuePictureSignals { get; set; } = true;
 
     /// <summary>Test hook: drain queued pictures into track-only state instead of drawing Controls.</summary>
@@ -1161,8 +1140,7 @@ public partial class VmController : Node, IHost, IVmSession
         };
     }
 
-    // Coalesce superseded zero-delay per-slot commands in reverse order while preserving
-    // delayed commands, DelayReset semantics, and slot-creation dependencies for Moves.
+    // Coalesce zero-delay per-slot commands while preserving delayed ordering and Move dependencies.
     private void CompactPictureQueue()
     {
         int count = _pictureQueue.Count;
@@ -1235,8 +1213,8 @@ public partial class VmController : Node, IHost, IVmSession
 
             if (cmd.Action == PictureAction.Erase)
             {
-                // Keep zero-delay Erase even when a later Draw overwrites the slot unless a later
-                // Erase/DelayReset already cancels any pre-frame delayed commands for this slot.
+        // Keep zero-delay Erase even if a later Draw overwrites the slot, unless a later
+        // Erase/DelayReset already cancels pre-frame delayed commands for that slot.
                 bool delayAlreadyReset = delayResetSlots.Contains(slot) || IsCoveredByRange(delayResetSpans, slot);
                 if (overwrittenImmediateSlots.Contains(slot) && delayAlreadyReset)
                 {
@@ -1278,8 +1256,8 @@ public partial class VmController : Node, IHost, IVmSession
         }
     }
 
-    // Emit a full-stage Erase followed by all live snapshots and pending delayed commands
-    // so PictureStage converges to the authoritative C# state instead of dropping head commands.
+    // Rebuild as full-stage Erase plus live snapshots and delayed commands so PictureStage
+    // converges to authoritative C# state instead of dropping head commands.
     private void RebuildPictureQueueFromAuthoritativeState()
     {
         GD.PushWarning(
@@ -1339,10 +1317,8 @@ public partial class VmController : Node, IHost, IVmSession
         return value;
     }
 
-    /// <summary>
-    /// Cell text for \cdb/\sdb (CData) and \udb (Data) text escapes. Reads the store
-    /// directly: a display lookup must not look like a script 250/251 in the trace.
-    /// </summary>
+    /// <summary>Text for \cdb/\sdb/\udb escapes; read the store directly so display lookups
+    /// do not look like script 250/251 in the trace.</summary>
     public string DbText(int kind, int dbType, int row, int column)
     {
         var value = DatabaseStore?.Read(new DbOp
@@ -1357,10 +1333,8 @@ public partial class VmController : Node, IHost, IVmSession
         return value.IsString ? value.Str : value.Num.ToString();
     }
 
-    /// <summary>Test hook: number of opcode 250 reads against DataBase type 9.</summary>
     public int BattleDataReads { get; private set; }
 
-    /// <summary>Test hook: the most recent DataBase type 9 read, formatted.</summary>
     public string BattleDataLast { get; private set; } = string.Empty;
 
     public string DescribeBattleData()
@@ -1396,10 +1370,8 @@ public partial class VmController : Node, IHost, IVmSession
         EmitSignal(SignalName.TransitionRequested, kind, flags);
     }
 
-    /// <summary>
-    /// Set by <see cref="GameSession"/>: the session owns the slot files, so opcodes
-    /// 220/221/222 reach it through this hook instead of a second copy of the format.
-    /// </summary>
+    /// <summary><see cref="GameSession"/> owns slot files, so 220/221/222 route through
+    /// this hook instead of a second copy of the format.</summary>
     public Func<SaveOp, int?>? SaveLoadHandler { get; set; }
 
     /// <summary>220/221/222: null means the VM stores nothing back into a variable.</summary>
@@ -1415,10 +1387,8 @@ public partial class VmController : Node, IHost, IVmSession
     /// <summary>175 EndGame: the VM already cleared its instances, so the view only quits.</summary>
     public void EndGame() => EmitSignal(SignalName.EndGameRequested);
 
-    /// <summary>
-    /// Opcode 124. The geometry lives in PictureStage (it knows the real texture extent),
-    /// so the GDScript side answers the tuple; fields 8/9 answer for absent pictures too.
-    /// </summary>
+    /// <summary>Opcode 124: PictureStage owns real geometry and answers fields 8/9 even
+    /// for absent pictures.</summary>
     public int? PictureState(int number, int field)
     {
         if (_pictureStateTarget == null || !GodotObject.IsInstanceValid(_pictureStateTarget)) return null;
@@ -1435,10 +1405,8 @@ public partial class VmController : Node, IHost, IVmSession
         }
     }
 
-    /// <summary>
-    /// Opcode 124 0x1000/0x1200. Target -2 is WOLF's mouse sentinel (tile and pixel
-    /// coordinates); other positives address map events (map_runtime.rs character_state).
-    /// </summary>
+    /// <summary>Opcode 124 0x1000/0x1200: target -2 is WOLF's mouse sentinel; positive
+    /// targets address map events (map_runtime.rs character_state).</summary>
     public int? CharacterState(int target, int field)
     {
         const int tilePx = 16;
@@ -1480,11 +1448,8 @@ public partial class VmController : Node, IHost, IVmSession
         };
     }
 
-    /// <summary>
-    /// Opcode 124 0x3000. WOLF reports the three mouse buttons as a tri-state:
-    /// 0 = up, 1 = held, 2 = went down this frame.
-    /// Field 7 is left, 8 right, 9 middle; each uses the same one-frame edge latch.
-    /// </summary>
+    /// <summary>Opcode 124 0x3000 tri-state: 0=up, 1=held, 2=went down this frame.
+    /// Fields 7/8/9 are left/right/middle, each with a one-frame edge latch.</summary>
     public int? EngineState(int field)
     {
         bool firstPressObservation = field == 7 && _pointerPressFrame && !_pointerPressSeen;
@@ -1520,8 +1485,7 @@ public partial class VmController : Node, IHost, IVmSession
 
     private static int TriState(bool held, bool pressedThisFrame) => pressedThisFrame ? 2 : (held ? 1 : 0);
 
-    // Godot's C# marshalling refuses Nullable<int>, so the two IHost queries would vanish
-    // from the GDScript method table. These bridges use int.MinValue for "no answer".
+    // Godot marshalling rejects Nullable<int>; int.MinValue is the bridge's "no answer" sentinel.
     public int PictureStateBridge(int number, int field) => PictureState(number, field) ?? int.MinValue;
 
     public int EngineStateBridge(int field) => EngineState(field) ?? int.MinValue;
@@ -1533,17 +1497,14 @@ public partial class VmController : Node, IHost, IVmSession
 
     public int KeyCode(uint mask) => KeyCodeAuto(mask, 0);
 
-    /// <summary>
-    /// A GDScript lambda kept in a C# Callable field loses its binding here, so the bridge
-    /// stores the target node plus the method name and calls it through Object.Call.
-    /// </summary>
+    /// <summary>Store target plus method name and call through Object.Call because a lambda
+    /// held in a C# Callable loses its GDScript binding.</summary>
     public void SetPictureStateProvider(GodotObject target, StringName method)
     {
         _pictureStateTarget = target;
         _pictureStateMethod = method;
     }
 
-    /// <summary>Test/probe bridge for a raw opcode 126 argument (target bits + state bits).</summary>
     public void ApplyInputPermission(uint raw) => Vm.ApplyInputPermission(raw);
     public uint BasicMoveDeny => Vm.BasicMoveDeny;
     public bool DeviceDeny => Vm.DeviceDeny;
@@ -1554,7 +1515,6 @@ public partial class VmController : Node, IHost, IVmSession
         PointerY = y;
     }
 
-    /// <summary>Wheel notch sampled by the router once per frame (124 field 10).</summary>
     public void SetFrameWheel(int notch) => _wheelDelta = notch;
 
     public void SetPointerPressed(bool pressed)
@@ -1563,10 +1523,8 @@ public partial class VmController : Node, IHost, IVmSession
         _pointerPressed = pressed;
     }
 
-    /// <summary>
-    /// Set the held state without producing the one-frame "went down" edge. Menus that
-    /// poll opcode 124 for held==1 need this so a scripted click is not read as 2.
-    /// </summary>
+    /// <summary>Set held without the one-frame "went down" edge so menus polling 124==1
+    /// do not read a scripted click as 2.</summary>
     public void SetPointerHeld(bool held)
     {
         _pointerPressed = held;
@@ -1588,7 +1546,6 @@ public partial class VmController : Node, IHost, IVmSession
         _middlePressed = pressed;
     }
 
-    /// <summary>Clear position and every held/edge latch, e.g. before rebuilding the title.</summary>
     public void ResetPointer()
     {
         PointerX = -1.0f;
@@ -1618,10 +1575,7 @@ public partial class VmController : Node, IHost, IVmSession
 
     private readonly int[] _endFramePacked = new int[10];
 
-    /// <summary>
-    /// Packed per-frame input + clock update replacing SetPointer, SetPointer*Pressed,
-    /// SetFrameWheel, SetSys(82, ...), and BeginFrameInput. Pass wallSecond &lt; 0 to leave Sys82 unchanged.
-    /// </summary>
+    /// <summary>Packed frame input/clock update; wallSecond &lt; 0 leaves Sys82 unchanged.</summary>
     public void BeginFrameInputPacked(
         float pointerX,
         float pointerY,
@@ -1644,12 +1598,8 @@ public partial class VmController : Node, IHost, IVmSession
         BeginFrameInput();
     }
 
-    /// <summary>
-    /// Packed end-of-frame VM query returning a 10-element buffer:
-    /// [0]=Faulted, [1]=OkObserved, [2]=CancelObserved, [3]=WheelObserved,
-    /// [4]=Sys100(bgm), [5]=Sys101(bgs), [6]=Sys102(se), [7]=Var357,
-    /// [8]=HasCommonEvent(131) (HasSaveUi131), [9]=BasicAllDeny.
-    /// </summary>
+    /// <summary>10-element buffer: [0]=Faulted, [1]=Ok, [2]=Cancel, [3]=Wheel,
+    /// [4..6]=Sys100..102, [7]=Var357, [8]=HasSaveUi131, [9]=BasicAllDeny.</summary>
     public int[] EndFrameQueryPacked()
     {
         _endFramePacked[0] = Faulted ? 1 : 0;
@@ -1665,7 +1615,6 @@ public partial class VmController : Node, IHost, IVmSession
         return _endFramePacked;
     }
 
-    /// <summary>Turn the latched press into this frame's answer, once per 1/60 s step.</summary>
     public void BeginFrameInput()
     {
         _okConsumedThisFrame = false;
@@ -1725,12 +1674,8 @@ public partial class VmController : Node, IHost, IVmSession
     /// <summary>Scripted sessions answer every poll with the OK key (legacy title-path parity).</summary>
     public int ScriptedKeyCode => KeyCodes.CodeOk;
 
-    /// <summary>
-    /// Mask-to-code bridge for the GDScript router: C# statics are not visible from
-    /// GDScript, so KeyCodes.Code (the single source of truth) is exposed here instead of
-    /// being mirrored in presentation_gd. A save/load list polls mask 771 to
-    /// read the signed wheel notch before the held bits are consulted.
-    /// </summary>
+    /// <summary>Expose KeyCodes.Code because C# statics are invisible to GDScript.
+    /// Mask 771 reads the signed wheel notch before held bits.</summary>
     public int KeyCodeForPoll(uint mask, uint held, uint autoKeys, int wheelNotch)
     {
         if (mask == 771 && wheelNotch != 0)
@@ -1740,8 +1685,7 @@ public partial class VmController : Node, IHost, IVmSession
         }
         uint accepted = KeyCodes.AcceptedHostMask(mask);
         uint filtered = held & accepted;
-        // Device polls (((mask >> 8) & 0x0F) != 0, e.g. 771) reject scripted autoKeys;
-        // unmasked poll (mask == 0) accepts all keys.
+        // Device polls such as 771 reject scripted autoKeys; mask 0 accepts all keys.
         bool acceptsAuto = ((mask >> 8) & 0x0F) == 0 && (mask == 0 || KeyCodes.AcceptsWolfBits(mask, autoKeys));
         if (acceptsAuto)
         {
@@ -1750,9 +1694,8 @@ public partial class VmController : Node, IHost, IVmSession
         return KeyCodes.Code(filtered & KeyCodes.AllKeys);
     }
 
-    // Opcode 123 hands the poll mask plus the bits opcode 125 auto-pressed to the host, and
-    // mask 771 asks for a signed wheel notch rather than a key code. Stored as target+method
-    // (matching SetPictureStateProvider) so a freed node or lambda binding cannot dangle.
+    // Opcode 123 passes poll/auto-key bits; mask 771 means a signed wheel notch. Store
+    // target+method so freed nodes or lambda bindings cannot dangle.
     private GodotObject? _keyStateTarget;
     private StringName _keyStateMethod = "";
 
@@ -1821,10 +1764,8 @@ public partial class VmController : Node, IHost, IVmSession
     }
     public void ResetDiagnostics() => Vm.ResetDiagnostics();
 
-    /// <summary>
-    /// A rebuilt session must not inherit the previous run's 250 overlays,
-    /// variables, input policy, or UI/picture state.
-    /// </summary>
+    /// <summary>A rebuilt session must not inherit the previous run's overlays, variables,
+    /// input policy, or UI/picture state.</summary>
     public void ResetSessionState()
     {
         Vm.StopAll();
@@ -1840,8 +1781,7 @@ public partial class VmController : Node, IHost, IVmSession
         Vm.Vars.Clear();
         Vm.ResetInputPermissions();
         DatabaseStore?.ClearOverlays();
-        // Returning to the title drops every pending 211 reservation; a rebuilt
-        // session must not fire the previous run's queued events (game.rs queue).
+    // Returning to title drops pending 211 reservations; a rebuilt session must not fire them.
         _reservedEvents.Clear();
         _pendingChoiceReply = null;
         ChoiceAllowsCancel = true;
@@ -1859,19 +1799,16 @@ public partial class VmController : Node, IHost, IVmSession
         ResetPointer();
     }
 
-    /// <summary>Apply retail SavePart3 database overlay cells to the shared database.</summary>
     public void ApplySavedCells(IReadOnlyList<LegacySaveImporter.DatabaseCell> cells)
     {
         DatabaseStore?.ApplySavedCells(cells);
     }
 
-    /// <summary>Apply retail SavePart3 text overlay cells to the shared database.</summary>
     public void ApplySavedTextCells(IReadOnlyList<LegacySaveImporter.DatabaseTextCell> cells)
     {
         DatabaseStore?.ApplySavedTextCells(cells);
     }
 
-    /// <summary>Apply retail VariableDatabase row counts to the shared database.</summary>
     public void ApplySavedRowCounts(IReadOnlyDictionary<int, int> rowCounts)
     {
         DatabaseStore?.ApplySavedRowCounts(rowCounts);
@@ -1929,7 +1866,6 @@ public partial class VmController : Node, IHost, IVmSession
 
     public void SetLenientUnknownOpcode(bool enabled) => Vm.LenientUnknownOpcode = enabled;
 
-    /// <summary>Release pooled media pack scratch buffers and compact managed memory when pressured.</summary>
     public void TrimManagedMemory(bool aggressive = false)
     {
         MediaPak?.TrimBufferPool();
@@ -2330,7 +2266,6 @@ public partial class VmController : Node, IHost, IVmSession
 
     public void Reserve(int target) => Reserve(target, Array.Empty<int>(), Array.Empty<string>());
 
-    /// <summary>Pending 211 reservations, for diagnostics and tests.</summary>
     public int PendingReserveCount => _reservedEvents.Count;
 
     private const int MaxReservedEvents = 64;
@@ -2346,10 +2281,8 @@ public partial class VmController : Node, IHost, IVmSession
         _reservedEvents.Enqueue((target, args ?? Array.Empty<int>(), strings ?? Array.Empty<string>()));
     }
 
-    /// <summary>
-    /// exec.rs frame tail: at most one reservation per frame, and only while no
-    /// non-parallel instance is still running or blocked.
-    /// </summary>
+    /// <summary>exec.rs frame tail: at most one reservation per frame, only while no
+    /// non-parallel instance is running or blocked.</summary>
     public void StartReservedEvent()
     {
         if (_reservedEvents.Count == 0) return;

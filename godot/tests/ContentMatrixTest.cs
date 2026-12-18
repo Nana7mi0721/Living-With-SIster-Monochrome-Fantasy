@@ -10,10 +10,10 @@ using Lwsmf.Presentation;
 namespace Lwsmf.Tests;
 
 /// <summary>
-/// Runtime half of the M13 condition-injection matrix: 18 cases (16 DLC random
+/// Runtime half of the condition-injection matrix: 18 cases (16 DLC random
 /// events + 特4 two blocks) and 15 in-event opcode-111 gate payloads, all read from
 /// oracle/fixtures/content_matrix_injected.json — the same fixture consumed by
-/// crates/wolf-game/tests/m13_random_events_injected.rs (R10-A2 single source).
+/// crates/wolf-game/tests/m13_random_events_injected.rs.
 /// </summary>
 public static class ContentMatrixTest
 {

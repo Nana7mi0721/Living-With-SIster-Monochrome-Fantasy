@@ -1,17 +1,55 @@
 # AGENTS.md
 
-Run checks before finishing (aligned with `.github/workflows/ci.yml`):
+## Mandatory checks
+
+Before finishing, run the CI-aligned gates from `.github/workflows/ci.yml`:
 - `python3 tools/lint_repo_hygiene.py`
 - `python3 tools/lint_decisions.py`
 - `python3 tools/release_audit.py --repo-scan`
-- `python3 -m compileall -q tools converter`
-- `for f in tools/*.sh; do bash -n "$f"; done`
+- `python3 -m compileall -q tools converter oracle`
+- `find tools -name '*.sh' -exec bash -n {} +`
 - `python3 -m unittest discover -s converter/tests -p "test_*.py"`
 - `python3 -m unittest discover -s tools -p "test_*.py"`
 - `python3 -m unittest discover -s tools/mobile -p "test_*.py"`
-- `dotnet build godot/Lwsmf.csproj -c Release -warnaserror` & `dotnet test godot/core_cs.Tests/CoreCs.Tests.csproj -c Release --nologo`
-- `bash tools/godot_check.sh` (single Godot scene: `python3 tools/run_godot_test.py <scene> --timeout 60`; never invoke raw `godot --headless`).
+- `dotnet build godot/Lwsmf.csproj -c Release -warnaserror`
+- `dotnet test godot/core_cs.Tests/CoreCs.Tests.csproj -c Release --nologo`
+- `bash tools/godot_check.sh`
+- Run one Godot scene only through `python3 tools/run_godot_test.py <scene> --timeout 60`; never invoke raw `godot --headless`.
 
-Git workflow:
-- Commit autonomously once a discrete part or milestone of changes is complete and verified (staging only relevant tracked/target files, never untracked private docs or commercial assets).
-- Push to the remote branch after a round of tasks is finished and checks pass.
+## Architecture and frozen boundaries
+
+- Keep `godot/core_cs/` free of `using Godot`, `Godot.*`, and `Lwsmf.Presentation` references.
+- Route System.Text.Json through `LwsmfJsonContext` or `PresentationJsonContext`; reflection serialization is forbidden by AOT.
+- Keep `godot/core_cs/EventVm.Opcodes.Control.cs` opcode 111 operations `17/18/19` unchanged.
+- Keep `godot/core_cs/EventVm.Opcodes.Data.cs` `0x600` and `0x700` behavior unchanged.
+- Keep `converter/convert.bat:52` and `tools/release_packager.bat:33` free of `call`.
+- Keep `godot/presentation_gd/MobileDataBootstrap.gd:179` pre-unpacked `SystemFont` exception unchanged.
+- Preserve `tools/release_tui.py` and `tools/release_packager.bat`; keep the interactive TUI functional.
+- Preserve `docs/BASELINE.json`; scripts and tests depend on its schema.
+- Do not change game logic, protocol formats, UI interaction, or packaging while doing documentation or test hygiene.
+
+## Mobile, media, and privacy
+
+- Keep `pointing/emulate_mouse_from_touch=false`.
+- Keep `entitlements/increased_memory_limit=false`.
+- Keep `gradle_build/use_gradle_build=false`.
+- Never call `Input.warp_mouse()`.
+- Keep `DELTA_DEFAULT_JPG_TOLERANCE = 0`.
+- Redact paths and credentials across logs, diagnostics, reports, and release artifacts.
+- Treat saves, archives, Mods, and network input as untrusted; preserve fail-closed bounds, validation, and atomicity checks.
+
+## Comments and tests
+
+- Write self-explanatory code; comments state only invariants, constraints, binary offsets, security boundaries, and non-obvious ownership or platform rules.
+- Do not add review, work-order, bug, round, or milestone IDs (`R1-`–`R9-`, `S1-`–`S9-`, `WO-`, `BUG-`, `M0`/`M13`/`W2`) or past refactor narratives to comments.
+- Do not add decorative ASCII divider banners in code or tests.
+- Preserve every `PATCH-NN` comment; repository lint validates their sequential numbering.
+- Never delete test assertions or reduce the passing test count when reorganizing tests.
+- Group tests by domain and name methods for the behavior or invariant under test, not the execution round.
+- Keep tracked text files UTF-8 without BOM and LF unless `.gitattributes` permits CRLF.
+
+## Git workflow
+
+- Stage only relevant tracked or target files; never commit private documents or commercial assets.
+- Commit each verified milestone autonomously when requested by the active task or work order.
+- Push to the remote branch after the task round and all required checks pass.

@@ -105,7 +105,7 @@ flowchart TD
 Living-With-Sister-Monochrome-Fantasy/
 ├── .github/                 # GitHub Actions 自动化 CI 流水线与 Issue/PR 模版
 ├── converter/               # Python 离线数据工具：将 WOLF 原始二进制转换为 JSON 字节码
-├── docs/                    # 引擎行为基线（BASELINE.json）与历史 Mod 兼容调研（research/）
+├── docs/                    # 引擎行为基线（BASELINE.json）
 ├── game_data/               # （gitignored，仓库默认不含）由 converter/ 在本地或打包阶段生成的 JSON 字节码与数据库
 ├── godot/                   # Godot 4.7.2 Mono 主工程
 │   ├── core_cs/             # .NET 8 C# 确定性事件虚拟机、存档、ModVfs 与核心状态机

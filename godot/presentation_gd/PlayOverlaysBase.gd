@@ -489,7 +489,7 @@ func toast_action_button_visible() -> bool:
 	return _toast_action_btn != null and _toast_action_btn.visible
 
 
-# ---- Background Survival Resume Banner (Title Screen) -------------------
+# Background Survival Resume Banner (Title Screen).
 
 func _build_bg_resume_banner() -> void:
 	if _bg_resume_banner != null:
@@ -625,7 +625,7 @@ func bg_resume_banner_rect() -> Rect2:
 	return Rect2(_bg_resume_banner.position, _bg_resume_banner.size)
 
 
-# ---- F9 Backlog ----------------------------------------------------------
+# F9 Backlog.
 
 func _build_backlog_overlay() -> void:
 	var shell := _create_modal_shell("MessageBacklog", 120, 0.78, Vector2.ZERO, false, [14, 14, 14, 14], 8, [60, 40, 60, 40])
@@ -854,7 +854,7 @@ func _handle_modal_touch_scroll(event: InputEvent) -> bool:
 	return false
 
 
-# ---- F12 Return-to-Title Confirm -----------------------------------------
+# F12 Return-to-Title Confirm.
 
 func _build_title_confirm() -> void:
 	var shell := _create_modal_shell("ReturnToTitleConfirm", 130, 0.72, Vector2(280.0, 120.0), true, [28, 24, 28, 24], 14)
@@ -1064,7 +1064,7 @@ func _layout_hud_overlays() -> void:
 		_auto_badge_root.position = Vector2(1024.0 - 14.0 - right_inset - badge_w, maxf(34.0, 10.0 + top_inset))
 
 
-# ---- Fatal Fault Modal -------------------------------------------------
+# Fatal Fault Modal.
 
 func _build_fault_modal(has_save: bool) -> void:
 	var is_ios := _is_ios_platform()
@@ -1263,7 +1263,7 @@ static func _prune_diagnostic_logs(diag_dir_abs: String, max_keep: int) -> void:
 		DirAccess.remove_absolute(diag_dir_abs.path_join(names[i]))
 
 
-# ---- F2 Read-Only LWSMF Stats/Milestone Overlay --------------------------
+# F2 Read-Only LWSMF Stats/Milestone Overlay.
 
 func _build_stats_overlay() -> void:
 	_stats_root = PanelContainer.new()
@@ -1328,7 +1328,7 @@ func refresh_stats(vm: VmController) -> void:
 	_stats_label.text = "\n".join(parts)
 
 
-# ---- F3 Runtime Debug Overlay --------------------------------------------
+# F3 Runtime Debug Overlay.
 
 func _build_debug_overlay() -> void:
 	_debug_root = PanelContainer.new()
@@ -1395,7 +1395,7 @@ func refresh_debug(fps: float, frame_count: int, phase_name: String, active_inst
 	_debug_label.text = "\n".join(lines)
 
 
-# ---- Save Overwrite & Quit Modals ----------------------------------------
+# Save Overwrite & Quit Modals.
 
 static func _make_modal_style(bg: Color, border: Color, draw_bg: bool = true) -> StyleBoxFlat:
 	var sb := StyleBoxFlat.new()
@@ -1685,7 +1685,7 @@ func confirm_quit() -> bool:
 	return true
 
 
-# ---- Save-Page Extension Bar ---------------------------------------------
+# Save-Page Extension Bar.
 
 func _build_save_page_bar() -> void:
 	if _save_bar_root != null:
@@ -1744,7 +1744,7 @@ func save_page_bar_rect() -> Rect2:
 	return Rect2(_save_bar_root.position, _save_bar_root.size)
 
 
-# ---- Mobile Quick Drawer -------------------------------------------------
+# Mobile Quick Drawer.
 
 func _build_drawer() -> void:
 	if _drawer_root != null:
@@ -2147,7 +2147,7 @@ func _is_android_platform() -> bool:
 	return OS.has_feature("android")
 
 
-# ---- Audio Settings Modal (Retail 7-level info + 3-track 0..10 mixer) ----
+# Audio Settings Modal (Retail 7-level info + 3-track 0..10 mixer).
 
 static func retail_master_step(master_pct: int) -> int:
 	if master_pct <= 1:

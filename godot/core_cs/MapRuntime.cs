@@ -31,7 +31,6 @@ public static class MapTriggerExtensions
     public static bool IsLooping(this MapTrigger trigger) => trigger == MapTrigger.Parallel;
 }
 
-/// <summary>One page condition of a map event page.</summary>
 public sealed class PageCondition
 {
     public bool Enabled { get; set; }
@@ -100,7 +99,6 @@ public sealed class MapDefinition
     public List<MapEventDef> Events { get; } = new();
 }
 
-/// <summary>Runtime state of one map event (map_runtime.rs EventState).</summary>
 public sealed class MapEventState
 {
     public MapEventDef Def { get; init; } = null!;
@@ -112,10 +110,7 @@ public sealed class MapEventState
     public SelfVars SelfVars { get; } = new();
 }
 
-/// <summary>
-/// Map page selection and autoreserved page startup, ported from
-/// crates/wolf-game/src/map_runtime.rs (select_page / start_pending / start_trigger_page).
-/// </summary>
+/// <summary>Map page selection and automatic page startup (map_runtime.rs).</summary>
 public sealed class MapRuntime
 {
     public MapDefinition Map { get; }
@@ -128,7 +123,6 @@ public sealed class MapRuntime
 
     public void SetTerrain(Terrain? terrain) => Terrain = terrain;
 
-    /// <summary>True when an active, non-slip-through event page sits on this tile (map_runtime.rs event_occupies).</summary>
     public bool EventOccupies(int x, int y)
     {
         foreach (var state in Events)
@@ -141,7 +135,6 @@ public sealed class MapRuntime
         return false;
     }
 
-    /// <summary>Leader may enter this tile: inside the map, clear of events, and not solid terrain.</summary>
     public bool CanEnter(int x, int y)
     {
         if (x < 0 || y < 0 || x >= Map.Width || y >= Map.Height) return false;
@@ -293,7 +286,6 @@ public sealed class MapRuntime
         return state.SelfVars;
     }
 
-    /// <summary>Returns false when a queued parallel map instance's page condition no longer holds.</summary>
     public bool IsParallelInstanceValid(Instance inst, EventVm vm)
     {
         foreach (var state in Events)
@@ -306,7 +298,6 @@ public sealed class MapRuntime
         return true;
     }
 
-    /// <summary>map_runtime.rs:1224 — reap finished pages, swap pages, start automatic pages.</summary>
     public int StartPending(EventVm vm)
     {
         int started = 0;
@@ -331,11 +322,9 @@ public sealed class MapRuntime
             {
                 var live = state.InstanceId is int id ? vm.FindInstance(id) : null;
 
-                // Do not cancel an in-flight autorun coroutine while its own script clears
-                // its trigger and falls back to no page or a lower-priority Parallel page
-                // (e.g. battle Ev8 p1..p8 Autorun falling back to p0 Parallel). Transitions
-                // to another Autorun page (e.g. Ev4 p1 -> p0) and higher-priority pages
-                // (want > active) still switch immediately for full retail/Oracle parity.
+                // Keep an in-flight autorun when its script clears the trigger and falls
+                // back to no page or Parallel; another Autorun or higher-priority page
+                // still switches immediately for retail/Oracle parity.
                 bool fallingToParallel = live != null
                     && !live.IsParallel
                     && state.Active is int active
@@ -355,8 +344,8 @@ public sealed class MapRuntime
                     state.InstanceId = null;
                 }
                 state.Active = want;
-                // A new page owns a fresh autorun budget (map_runtime.rs:1281). Without
-                // this reset a page that once ran can never restart after switching back.
+                // A new page owns a fresh autorun budget (map_runtime.rs:1281); otherwise
+                // a page that once ran could never restart after switching back.
                 state.StartsOnPage = 0;
             }
 
@@ -367,8 +356,7 @@ public sealed class MapRuntime
             if (page.Program == null || !page.Trigger.IsAutomatic()) continue;
             if (state.InstanceId is int existing && vm.FindInstance(existing) != null) continue;
             // Autorun runs once per activation; only parallel pages restart on their
-            // own (map_runtime.rs:1310). Without this guard every finished autorun
-            // is recreated on the next StartPending, which replay never does.
+            // own (map_runtime.rs:1310).
             if (state.StartsOnPage > 0 && !page.Trigger.IsLooping()) continue;
 
             var inst = vm.CreateInstance(page.Program);
@@ -385,7 +373,6 @@ public sealed class MapRuntime
         return started;
     }
 
-    /// <summary>map_runtime.rs:707 — start the active page on demand (action key / touch).</summary>
     public bool StartTriggerPage(int eventId, int pageIndex, EventVm vm)
     {
         var state = Find(eventId);
@@ -409,7 +396,6 @@ public sealed class MapRuntime
         return true;
     }
 
-    /// <summary>Copy every event's self variables (save slots need the page state they carry).</summary>
     public Dictionary<int, SelfVars> SnapshotSelfVars()
     {
         var snapshot = new Dictionary<int, SelfVars>();
@@ -425,7 +411,6 @@ public sealed class MapRuntime
         }
     }
 
-    /// <summary>Snapshot page selection, counters and self variables (live instance wins over the cache).</summary>
     public List<SavedMapEvent> SnapshotStates(EventVm vm)
     {
         var saved = new List<SavedMapEvent>();
@@ -462,11 +447,8 @@ public sealed class MapRuntime
         }
     }
 
-    /// <summary>
-    /// map_runtime.rs:660 — pages that react to a key press / player touch at the leader's
-    /// tile, sorted by event id (action key first). Events without a graphic must be stood on
-    /// (map_runtime.rs:755 player_contacts).
-    /// </summary>
+    /// <summary>Action/touch pages at the leader's tile, sorted by event id; graphic-less
+    /// events require the leader to stand on their tile (map_runtime.rs:660/755).</summary>
     public List<(MapEventState State, int Page)> TriggerCandidates(
         bool actionPressed, bool touch, int leaderX, int leaderY, int facing)
     {

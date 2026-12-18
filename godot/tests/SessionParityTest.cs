@@ -6,7 +6,7 @@ using Lwsmf.Core;
 namespace Lwsmf.Tests;
 
 /// <summary>
-/// W3 Day4 parity gate, retired-adapter form: the core GameSession must reproduce the
+/// Parity gate, retired-adapter form: the core GameSession must reproduce the
 /// frozen title -> new game -> SampleMapA -> save state (oracle/fixtures/
 /// session_core_save_state.json, play_frames=418). The fixture was regenerated after D-39
 /// fixed opcode 130 to resolve SysDatabase row 1 as SampleMapA (artifact 1005).

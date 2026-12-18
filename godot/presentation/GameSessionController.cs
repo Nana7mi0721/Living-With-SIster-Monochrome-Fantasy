@@ -7,11 +7,8 @@ using Lwsmf.Core;
 
 namespace Lwsmf.Presentation;
 
-/// <summary>
-/// Godot-side adapter for <see cref="GameSession"/>: owns the core session and turns its
-/// view callbacks into calls on the GDScript presentation root (GameRoot.gd). Keeping the
-/// adapter here means the core stays free of Godot types while the scene keeps no game rules.
-/// </summary>
+/// <summary>Godot adapter for <see cref="GameSession"/>; the core stays Godot-free and
+/// GameRoot.gd owns no game rules.</summary>
 [GlobalClass]
 public partial class GameSessionController : Node
 {
@@ -75,7 +72,6 @@ public partial class GameSessionController : Node
     public string DescribeEvent(int eventId) => _session?.DescribeEvent(eventId) ?? "missing";
     public string DescribeInstances() => _session?.DescribeInstances() ?? "";
     public string GetForegroundStackSignature() => _session?.GetForegroundStackSignature() ?? "";
-    /// <summary>Read-only one-line audit summary for the latest save load or retail import, or "none".</summary>
     public string GetLastSaveAuditSummary() => _session?.LastSaveAudit?.FormatSummary() ?? "none";
     public string LastImportNotice => PathRedactor.Redact(_session?.LastImportNotice ?? "");
     public uint MovementDeny => _session?.MovementDeny ?? 0;
@@ -147,10 +143,8 @@ public partial class GameSessionController : Node
         }
     }
 
-    /// <summary>
-    /// Session recovery: replace the core session instead of reusing it. AutoEvents is session-scoped,
-    /// so a new session is the only way to re-arm a one-shot condition after a fault return.
-    /// </summary>
+    /// <summary>Replace the session because AutoEvents is session-scoped; only a fresh
+    /// session can re-arm one-shot conditions after a fault return.</summary>
     public bool Rebuild()
     {
         if (_vm == null || _ui == null) return false;
@@ -204,7 +198,7 @@ public partial class GameSessionController : Node
         if (_session != null) _session.AutoPickChoice = value;
     }
 
-    /// <summary>Scripted input without the historical Rust Oracle semantics bypass.</summary>
+    /// <summary>Scripted input with live WOLF VM semantics and compatibility mode disabled.</summary>
     public void SetLiveSemanticsScriptedInput(bool value)
     {
         _deterministicRng = false;
@@ -237,7 +231,6 @@ public partial class GameSessionController : Node
 
     public bool StartTitle() => TrySessionBool(s => s.StartTitle());
 
-    /// <summary>CE43 draws the title rows; the view drives it through this pair.</summary>
     public bool SetTitleMenuVisible(bool visible) => TrySessionBool(s => s.SetTitleMenuVisible(visible));
     public void RestartTitleMenu() => TrySessionAction(s => s.RestartTitleMenu());
     public void AdvanceFrame()
@@ -301,9 +294,7 @@ public partial class GameSessionController : Node
     public bool SaveBgResume() => TrySessionBool(s => s.SaveBgResume());
     public bool LoadBgResume() => TrySessionBool(s => s.LoadBgResume());
     public void ClearBgResume() => TrySessionAction(s => s.ClearBgResume());
-    /// <summary>Same load entry point, kept distinct for callers that want the status line.</summary>
     public bool LoadGameWithStatus() => TrySessionBool(s => s.LoadGame());
-    /// <summary>True when the last successful load came from the .bak rotation.</summary>
     public bool LoadedFromBackup => _session?.LoadedFromBackup ?? false;
     /// <summary>"main", "backup" or "none" for the last load attempt.</summary>
     public string LoadedFrom => _session?.LoadedFromName ?? "none";
@@ -329,14 +320,12 @@ public partial class GameSessionController : Node
     public bool ImportRetailSaveToSlot(string savPath, int targetSlot) =>
         TrySessionTransfer((GameSession s, out string error) => s.ImportRetailSaveToSlot(savPath, targetSlot, out error));
 
-    /// <summary>Import a retail System.sav file into System.json without altering the live session.</summary>
     public bool ImportRetailSystemSave(string savPath) => ImportRetailSystemSaveTo(savPath, "System.sav");
 
     /// <summary>Import a retail System.sav or system2.sav file into its matching JSON file without altering the live session.</summary>
     public bool ImportRetailSystemSaveTo(string savPath, string targetFileName) =>
         TrySessionTransfer((GameSession s, out string error) => s.ImportRetailSystemSaveTo(savPath, targetFileName, out error));
 
-    /// <summary>Validate a retail .sav file and return an empty string on success or an error message.</summary>
     public string ValidateRetailSave(string savPath)
     {
         try
@@ -351,11 +340,9 @@ public partial class GameSessionController : Node
         }
     }
 
-    /// <summary>Export one 1-based slot into a retail WOLF .sav file.</summary>
     public bool ExportSlotToRetailSav(int slot, string destPath) =>
         TrySessionTransfer((GameSession s, out string error) => s.ExportSlotToRetailSav(slot, destPath, out error));
 
-    /// <summary>Export System.json into a retail WOLF System.sav file.</summary>
     public bool ExportSystemToRetailSav(string destPath) =>
         TrySessionTransfer((GameSession s, out string error) => s.ExportSystemToRetailSav(destPath, out error));
 
@@ -387,11 +374,9 @@ public partial class GameSessionController : Node
         }
     }
 
-    /// <summary>Content-first auto-detect import into save_NN.json without altering the live session.</summary>
     public bool ImportSaveFileToSlot(string path, int slot) =>
         TrySessionTransfer((GameSession s, out string error) => s.ImportSaveFileToSlot(path, slot, out error));
 
-    /// <summary>Content-first auto-detect system save import (Steam/DLsite WOLF, Native JSON, or HBOX RPG Common).</summary>
     public bool ImportSystemSaveFile(string path, string targetFileName = "System.json") =>
         TrySessionTransfer((GameSession s, out string error) => s.ImportSystemSaveFile(path, targetFileName, out error));
 
@@ -400,7 +385,6 @@ public partial class GameSessionController : Node
         TrySessionCountTransfer((GameSession s, out int count, out string error) =>
             s.ImportHboxBundleToSaveDir(path, out count, out error));
 
-    /// <summary>Export one 1-based slot to a target format (steam.wolf, dlsite.wolf, hbox.rmmv, native.json).</summary>
     public bool ExportSlotToFormat(int slot, string formatId, string destPath) =>
         TrySessionTransfer((GameSession s, out string error) => s.ExportSlotToFormat(slot, formatId, destPath, out error));
 
@@ -555,7 +539,6 @@ public partial class GameSessionController : Node
         }
     }
 
-    /// <summary>Return a JSON array summarizing all existing save_01..99.json slots.</summary>
     public string GetExistingSlotsJson()
     {
         if (_session == null) return "[]";
@@ -687,17 +670,15 @@ public partial class GameSessionController : Node
         }
     }
 
-    // ProjectSettings owns the user:// mapping; the core session layer writes plain OS paths.
-    // Tests point LWsmf_SAVE_DIR at a scratch dir: opcodes 220/221/222 persist system data,
-    // and a previous run's file would otherwise flip the first-run route branches.
+    // ProjectSettings owns user://; tests isolate LWsmf_SAVE_DIR because opcodes 220/221/222
+    // persist system data that would otherwise alter first-run route branches.
     private static string DefaultSavePath(string? scriptProfileHash = null)
     {
         string? scratch = System.Environment.GetEnvironmentVariable("LWsmf_SAVE_DIR");
         string baseSavePath;
         if (!string.IsNullOrWhiteSpace(scratch))
         {
-            // One directory per test process: a shared scratch would carry system data from
-            // the previous gate step into the next, the same leak this isolates against.
+            // One directory per test process prevents system data leaking between gate steps.
             string dir = Path.Combine(scratch, "run-" + System.Environment.ProcessId);
             try
             {
@@ -746,7 +727,6 @@ public partial class GameSessionController : Node
         return Path.Combine(Path.GetDirectoryName(basePath) ?? ".", GameSession.BgResumeFileName);
     }
 
-    /// <summary>View bridge: every core callback becomes one named call on the GDScript root.</summary>
     private sealed class CallableView : IGameSessionView
     {
         private static readonly string[] SnapshotFlagKeys = { "blend", "scale_mode" };

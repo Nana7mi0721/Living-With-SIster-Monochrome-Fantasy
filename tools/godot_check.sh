@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# M0 环境门槛 / CI 入口：编译 C# 并跑 headless 冒烟、存档导入、Oracle 对拍与
+# 环境门槛 / CI 入口：编译 C# 并跑 headless 冒烟、存档导入、Oracle 对拍与
 # GDScript 表现层测试。
 # 用法： tools/godot_check.sh                       全 headless（默认并行加速）
 #        LWsmf_GODOT_JOBS=1 tools/godot_check.sh    严格串行模式
-#        LWsmf_GATE_FAST=1 tools/godot_check.sh     跳过两个 M13 终局长回放（迭代用，合并前仍跑完整门禁）
+#        LWsmf_GATE_FAST=1 tools/godot_check.sh     跳过两个终局长回放（迭代用，合并前仍跑完整门禁）
 #        LWsmf_RENDER=1 tools/godot_check.sh        额外用真实渲染器跑 101/150 像素校验
 # 退出码 0 = 引擎+C#+场景+存档+Oracle 全部通过。
 set -euo pipefail
@@ -96,7 +96,7 @@ echo "[2/38] build core library & C# unit tests"
 "$DOTNET" build "$IMO/godot/Lwsmf.csproj" -c ExportRelease -warnaserror
 "$DOTNET" test "$IMO/godot/core_cs.Tests/CoreCs.Tests.csproj" -c Release --nologo
 
-# The GDScript presentation layer (W2) resolves other scripts by class_name, so the global
+# The GDScript presentation layer resolves other scripts by class_name, so the global
 # class cache has to exist before any tests_gd scene runs in parallel.
 # Isolate editor config dirs so host EditorSettings (update checks, ADB, concurrent editor runs) cannot block --quit.
 echo "[13/38] gdscript class cache"
@@ -123,7 +123,7 @@ run_godot_marker() {
   printf '[%s] %s (%ds)\n' "$label" "$marker" "$((SECONDS - t0))"
 }
 
-# ---- individual job entrypoints (run in isolated LWsmf_SAVE_DIR) -----------
+# Individual job entrypoints run in isolated LWsmf_SAVE_DIR.
 
 job_m13_slot() {
   local slot="$1"
@@ -152,8 +152,8 @@ job_35_m4_route() {
   echo "[35/38] full M4 route trace diff OK ($((SECONDS - t0))s)"
 
   # Same long route with live player semantics (BlockOnKeyWait/RelativeCommonCalls/
-  # ResumeOnChildReturn/parallel stepping/LoopVisualPainters all enabled) instead of
-  # the historical Rust Oracle compatibility switches.
+  # ResumeOnChildReturn/parallel stepping/LoopVisualPainters all enabled) while the
+  # compatibility switches remain disabled.
   local live_t0=$SECONDS
   LWsmf_M4_LIVE_SEMANTICS=1 "$PYTHON" "$IMO/tools/run_godot_test.py" \
     --godot "$GODOT" --project "$IMO/godot" \

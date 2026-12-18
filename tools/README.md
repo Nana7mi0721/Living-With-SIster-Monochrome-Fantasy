@@ -8,7 +8,7 @@
 
 | 脚本文件 | 运行环境 | 说明 |
 | :--- | :--- | :--- |
-| `godot_check.sh` | Bash / Git-Bash | **核心交付门禁脚本**：运行 `converter validate`、`core_cs.Tests` 纯 C# 单测与全部 38 项 Godot 自动化测试；默认开启 `UnifiedGdTestRunner` 并行加速模式（可用 `LWsmf_SERIAL=1` 拆分为单场景串行、`LWsmf_GODOT_JOBS=1` 限制并发、`LWsmf_GATE_FAST=1` 跳过 M13 长回放、`LWsmf_RENDER=1` 启用真实渲染像素校验），任一项失败即阻塞交付 |
+| `godot_check.sh` | Bash / Git-Bash | **核心交付门禁脚本**：运行 `converter validate`、`core_cs.Tests` 纯 C# 单测与全部 38 项 Godot 自动化测试；默认开启 `UnifiedGdTestRunner` 并行加速模式（可用 `LWsmf_SERIAL=1` 拆分为单场景串行、`LWsmf_GODOT_JOBS=1` 限制并发、`LWsmf_GATE_FAST=1` 跳过终局长回放、`LWsmf_RENDER=1` 启用真实渲染像素校验），任一项失败即阻塞交付 |
 | `run_godot_test.py` | Python 3 | 统一 Godot 测试场景启动器（带超限时限、快速失败退出码与进程树清理），单场景调试禁止裸跑 `godot --headless` |
 | `run_godot_headless.py` | Python 3 | 共享无头导入/导出执行器（隔离编辑器配置、`DOTNET_ROOT` 强制注入、MSBuild 错误转储与退出挂起自愈） |
 | `toolchain_env.py` | Python 3 | 共享工具链探测层（统一探测 `bash`、`.NET 8/9+ SDK`、`Godot`、`MSYS2` 路径转换与本地定制模板） |

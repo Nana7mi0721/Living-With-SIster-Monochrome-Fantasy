@@ -45,7 +45,7 @@ from ..reader import Reader, WolfEof
 from ..schema import MAP_SELF_BASE, program as make_program
 from .command import read_route, read_slot
 
-# -- 常量（与 mps.rs 同名同值）--------------------------------------------
+# 常量（与 mps.rs 同名同值）。
 MAGIC = b"\x00" * 10 + b"WOLFM\x00"
 MAGIC2 = b"\x00\x00\x00"
 VERSION_HEADER = 0x55
@@ -80,7 +80,7 @@ class MapFormatError(ValueError):
     """.mps 结构损坏。消息里带文件/偏移，便于定位。"""
 
 
-# -- 小工具 ---------------------------------------------------------------
+# 小工具。
 def _expect_u8(r: Reader, want: int, what: str, file_name: str) -> None:
     at = r.pos
     got = r.u8()
@@ -108,7 +108,7 @@ def _read_conditions(page: dict) -> list:
     return out
 
 
-# -- 页 / 事件 ------------------------------------------------------------
+# 页 / 事件。
 def _read_page(r: Reader, warnings: list, file_name: str, event_id, page_index: int) -> dict:
     _expect_u8(r, PAGE_MAGIC, "page magic", file_name)
     page = {
@@ -205,7 +205,7 @@ def _read_event(r: Reader, warnings: list, file_name: str) -> dict:
     return event
 
 
-# -- 文件 ----------------------------------------------------------------
+# 文件。
 def parse_map(data: bytes, file_name: str = "") -> dict:
     """把一个 .mps 的字节读成结构（不含 program 包装）。
 

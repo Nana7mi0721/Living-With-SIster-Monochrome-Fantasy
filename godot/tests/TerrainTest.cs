@@ -8,7 +8,7 @@ using Lwsmf.Presentation;
 namespace Lwsmf.Tests;
 
 /// <summary>
-/// W3 Day3 core check: the C# Terrain port must reproduce the Rust passability oracle
+/// Core check: the C# Terrain port must reproduce the Rust passability oracle
 /// (Dungeon 348 blocked cells, SampleMapB 160, story maps 0) and decode full/quarter
 /// passability words the same way (crates/wolf-game/src/map_runtime.rs).
 /// </summary>

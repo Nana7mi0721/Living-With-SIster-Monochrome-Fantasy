@@ -1,16 +1,10 @@
 class_name PictureStage
 extends Control
-## The nine-band render stack plus a screen-tint overlay between scene and dialog.
-##
-## Every band is a full-rect Control with an absolute z_index, so draw order is a property
-## of the stage rather than of tree order:
-##   Map 0 < ScenePicture 10 < SceneText 11 < ScreenTint 12 < MessageFrame 20
-##        < MessageText 25 < Nameplate 30 < ChoicePanel 40 < ChoiceText 41 < Cursor 50
-## Top HUD and system-menu pictures ride at effective z 13 so environment tint cannot
-## wash out time, money, or save-menu text.
-##
-## Pictures are keyed by their WOLF slot number. Draw replaces the slot, Move updates it,
-## Erase frees it, and action 3 resets delayed actions without touching the visible slot.
+## Nine-band render stack plus screen tint: Map 0 < ScenePicture 10 < SceneText 11
+## < ScreenTint 12 < MessageFrame 20 < MessageText 25 < Nameplate 30 < ChoicePanel 40
+## < ChoiceText 41 < Cursor 50. HUD/system pictures use z 13 to stay above screen tint.
+## Pictures are keyed by WOLF slot: Draw replaces, Move updates, Erase frees;
+## action 3 resets delayed actions without touching the visible slot.
 
 const _WolfConst := preload("res://presentation_gd/WolfConst.gd")
 const _PictureShapes := preload("res://presentation_gd/PictureShapes.gd")
@@ -50,7 +44,6 @@ const UNCHANGED := -1000000
 const FADE_MAX := 600
 
 var assets: AssetDB
-## z_index -> band Control, in BAND_ORDER order.
 var layers: Dictionary = {}
 var _screen_tint_overlay: ColorRect
 var _text_layout := _PictureTextLayout.new()
@@ -127,7 +120,6 @@ func layer(z_index: int) -> Control:
 	return layers.get(z_index)
 
 
-## z_index values in paint order.
 func band_order() -> Array:
 	return BAND_ORDER.duplicate()
 
@@ -142,8 +134,7 @@ func cg_ui_hidden() -> bool:
 	return _cg_ui_hidden
 
 
-## Purely visual UI hide for CG viewing: toggles CanvasItem.visible on dialog/choice/cursor
-## bands (20..50) and top HUD/system slots without mutating _states or _cmds.
+## Visual-only CG hide: toggle Control.visible without mutating _states or _cmds.
 func set_cg_ui_hidden(hidden: bool) -> void:
 	if _cg_ui_hidden == hidden:
 		return
@@ -165,7 +156,6 @@ func set_cg_ui_hidden(hidden: bool) -> void:
 			_render_picture_now(num)
 
 
-# ---- opcode 151 screen tint ------------------------------------------------
 # Packs R/G/B multipliers in bits 16/8/0 as percentages (100 = neutral); bit 24 is the
 # flash flag (triangle ramp back to origin). The overlay multiplies the map and scene
 # pictures; top HUD/system pictures are lifted above it so menus stay readable.
@@ -285,7 +275,6 @@ func _sync_animating_slot(number: int) -> void:
 		_animating_slots.erase(number)
 
 
-## Slot number encoded in the node name built by _build_picture ("Pic%d").
 static func picture_number(node: Node) -> int:
 	if node.has_meta("slot_id"):
 		return int(node.get_meta("slot_id"))
@@ -305,10 +294,8 @@ func _dispatch_picture_command(number: int, action: int, file: String, text: Str
 			_queue_delayed_picture(number, action, file, text, args, anchor, kind, animate, flags, track_mode, delay)
 			return {"handled": true, "node": null}
 	if action == 2:
-		# WOLF's tips document the zero-delay case: erasing a picture immediately
-		# discards every delayed command previously queued for that picture ID.
-		# A delayed Erase is itself a queued command and must not retroactively
-		# cancel commands queued behind it.
+		# A zero-delay erase drops queued actions for that slot; a delayed Erase is queued
+		# itself and must not cancel actions queued behind it.
 		if _picture_delay(action, args) == 0:
 			_reset_pending_for_picture_range(number, _picture_endpoint(number, action, args, flags))
 		_start_erase(number, args, flags)
@@ -319,7 +306,6 @@ func _dispatch_picture_command(number: int, action: int, file: String, text: Str
 	if action == 1:
 		var first_node: Control = null
 		for slot in _move_slots(number, args, flags):
-			# A move targeting an empty slot is a no-op; never fabricate a node.
 			if track_mode:
 				if not _cmds.has(slot):
 					continue
@@ -424,15 +410,13 @@ func _can_reuse_picture(number: int, prev_cmd: Dictionary, args: Array, kind: in
 	return cols_prev == cols_new and rows_prev == rows_new
 
 
-## Merge a Move command with the slot's existing draw identity, preserving args[1..2]
-## (sprite grid / window size) and prior flags when Move leaves them UNCHANGED.
+## Merge Move with the existing draw identity, preserving UNCHANGED args and prior flags.
 func _merged_move(number: int, file: String, text: String, args: Array, anchor: int, kind: int, flags: Dictionary = {}) -> Dictionary:
 	var prev: Dictionary = _cmds.get(number, {})
 	var prev_args: Array = prev.get("args", [])
 	var merged_file := file if not file.is_empty() else str(prev.get("file", ""))
 	var merged_text := text if not text.is_empty() else str(prev.get("text", ""))
 	var merged_args: Array = args.duplicate() if not args.is_empty() else prev_args.duplicate()
-	# Keep original args[1..2] (grid cols/rows or window w/h) and args[3] if not overridden.
 	if prev_args.size() > 1:
 		while merged_args.size() <= 1:
 			merged_args.append(0)
@@ -468,8 +452,7 @@ func _merged_move(number: int, file: String, text: String, args: Array, anchor: 
 	}
 
 
-## Patch the stored command args with the resolved target pose so restore_pictures() replays
-## the post-Move geometry without re-applying UNCHANGED sentinels.
+## Patch stored args with the resolved pose so restore replays geometry, not UNCHANGED sentinels.
 func _resolved_move_args(slot: int, base_args: Array) -> Array:
 	var out: Array = base_args.duplicate()
 	var state: Dictionary = _states.get(slot, {})
@@ -527,9 +510,8 @@ func _measure_text(source: String) -> Dictionary:
 	return _text_layout.measure_text(source)
 
 
-## Opcode 124 answers. Fields 8/9 answer for missing pictures too (-1 vs 0); every other
-## field answers null. Text pictures keep their 1x1 window box as the hit box so row text
-## does not steal clicks aimed at buttons underneath.
+## Opcode 124: fields 8/9 answer -1/0 for missing slots, others null; text hit boxes stay 1x1
+## so row text does not steal clicks aimed at buttons underneath.
 func picture_state(number: int, field: int, pointer: Vector2 = Vector2.ZERO) -> Variant:
 	var exists := _cmds.has(number)
 	if field == 8:
@@ -600,7 +582,6 @@ func visible_slot_signature() -> PackedInt32Array:
 	return slots
 
 
-## Signature of foreground interactive picture slots (excludes HUD/status tint-exempt overlays).
 func foreground_slot_signature() -> PackedInt32Array:
 	var slots: PackedInt32Array = []
 	var keys: Array = _cmds.keys()
@@ -659,7 +640,6 @@ func _insert_picture_sorted(band: Control, node: Control, number: int) -> void:
 
 
 func _sort_band_by_number(band: Control) -> void:
-	# WOLF paints slots in ascending slot-number order, independent of draw call order.
 	var keys: Array[int] = []
 	var by_key: Dictionary = {}
 	for child in band.get_children():
@@ -708,8 +688,6 @@ func _base_size_for(number: int, cmd: Dictionary = {}) -> Vector2:
 	return Vector2(420, 140)
 
 
-## Cells are cut in texture pixels but drawn in design pixels; a 2x art pack
-## therefore has to divide the cell size by its scale factor.
 func _texture_cell_size(texture: Texture2D, columns: int, rows: int, scale: float = 1.0) -> Vector2:
 	return _texture_cell_size_from(texture.get_size(), columns, rows) / maxf(scale, 1.0)
 
@@ -750,10 +728,8 @@ func _preview_picture_base_size(file: String, kind: int, args: Array) -> Vector2
 	return _texture_cell_size(tex, maxi(1, _arg(args, 1, 1)), maxi(1, _arg(args, 2, 1)), assets.hd_scale(file))
 
 
-## CE94 measures cself[7] with op124(2/3) to compute 115px fit scales before replacing the
-## same slot with DLC_data/save_SD_*.png (200x200). When a save stores hero 0 (84x76),
-## those pre-computed percentages would blow the 200x200 SD portrait up to 272x302 unless
-## rebased to preserve the measured target box.
+## CE94 precomputes 115px fit percentages for hero 0 (84x76), then swaps in a 200x200 SD
+## portrait; rebase percentages to preserve the measured target box.
 func _normalize_save_sd_swap_args(
 		file: String,
 		kind: int,
@@ -876,8 +852,6 @@ func _move_slots(number: int, args: Array, flags: Dictionary) -> Array[int]:
 	return _slots_in_span(mini(number, span), maxi(number, span))
 
 
-## Compute the top-left rect origin for a picture, flipping across the anchor edge
-## whenever scale_x < 0 or scale_y < 0.
 static func _anchored_position(anchor: int, x: int, y: int, final_size: Vector2, scale_x_pct: int, scale_y_pct: int) -> Vector2:
 	var pos := UiSkin.anchor_position(anchor, x, y, final_size)
 	if scale_x_pct < 0:
@@ -937,7 +911,6 @@ func _hit_rect(number: int) -> Rect2:
 	return rect
 
 
-## Queue/track mode: maintain slot state and hit boxes without instantiating Control nodes.
 func track_picture(number: int, action: int, file: String, text: String, args: Array, anchor: int, kind: int, animate: Array = [], flags: Dictionary = {}, defer_delay: bool = true) -> void:
 	var dispatch := _dispatch_picture_command(number, action, file, text, args, anchor, kind, animate, flags, defer_delay, true)
 	if bool(dispatch["handled"]):
@@ -962,7 +935,6 @@ func track_picture(number: int, action: int, file: String, text: String, args: A
 	else:
 		base = Vector2(420, 140)
 	args = _normalize_save_sd_swap_args(file, kind, args, flags, prev_cmd, prev_base, base)
-	# Store the new command only after _begin_draw compares against the previous slot state.
 	_base_sizes[number] = base
 	_begin_draw(number, file, text, args, anchor, kind, animate, flags, prev_state)
 	_store_cmd(number, 0, file, text, _resolved_move_args(number, args), anchor, kind, animate, flags)
@@ -1224,9 +1196,8 @@ func _new_state(args: Array, anchor: int, base: Vector2, flags: Dictionary = {},
 	}
 
 
-## Show on a free slot fades in from transparent over Process Time. On an occupied slot WOLF
-## defines Show as Move: only previously invisible slots start transparent while already-visible
-## slots preserve prev_cur["opacity"], and only a same-graphic redraw keeps persistent effects.
+## Show fades in on a free slot; on an occupied slot it is Move, preserving visible opacity
+## and persistent effects only for the same graphic.
 func _begin_draw(number: int, file: String, text: String, args: Array, anchor: int, kind: int, animate: Array, flags: Dictionary = {}, previous: Dictionary = {}) -> void:
 	var prev: Dictionary = previous if not previous.is_empty() else _states.get(number, {})
 	var prev_cmd: Dictionary = _cmds.get(number, {})
@@ -1307,7 +1278,6 @@ func _begin_draw(number: int, file: String, text: String, args: Array, anchor: i
 	_render_picture(number)
 
 
-## Move updates geometry in place and optionally tweens from the current pose/alpha.
 func _begin_move(number: int, _file: String, _text: String, args: Array, anchor: int, _kind: int, animate: Array, flags: Dictionary = {}) -> void:
 	var state: Dictionary = _states.get(number, {})
 	if state.is_empty():
@@ -1416,8 +1386,7 @@ func _queue_delayed_picture(number: int, action: int, file: String, text: String
 			assets.prefetch_texture_async(trimmed)
 
 
-## Non-blocking speculative lookahead for high-density CG/portrait sequences (e.g. *_01 -> *_02
-## or stand_* -> stand_*_eye/_kuchi). Strictly bounded by AssetDB's 85% budget and inflight cap.
+## Non-blocking lookahead for adjacent CG/portrait sequences, bounded by AssetDB's 85% budget.
 func _prefetch_adjacent_scene_textures(file: String) -> void:
 	if assets == null or file.is_empty():
 		return
@@ -1461,8 +1430,7 @@ func _prefetch_adjacent_scene_textures(file: String) -> void:
 			assets.prefetch_texture_async(next_path)
 
 
-## WOLF action 3 cancels queued actions that have not started yet. It never erases,
-## hides, or otherwise mutates the picture that is currently on screen.
+## WOLF action 3 cancels not-yet-started queued actions but never mutates the visible picture.
 func _reset_delayed_pictures(number: int, args: Array, flags: Dictionary = {}) -> void:
 	var endpoint := _arg(args, 0, number) if bool(flags.get("has_span", false)) and not args.is_empty() else number
 	_reset_pending_for_picture_range(number, endpoint)
@@ -1509,7 +1477,6 @@ static func _pose_differs(a: Dictionary, b: Dictionary) -> bool:
 	return int(a.get("opacity", 255)) != int(b.get("opacity", 255))
 
 
-## Advance every animating slot once per frame.
 func tick() -> void:
 	_activate_delayed_pictures()
 	if _animating_slots.is_empty():
@@ -1698,7 +1665,6 @@ func _update_text_picture(holder: Control, text: String) -> bool:
 	return true
 
 
-## Returns true if point hits any currently visible slot in the given list.
 func has_visible_hit_in_slots(slots: Array[int], point: Vector2) -> bool:
 	for slot in slots:
 		if not _cmds.has(slot) or not is_picture_visible(slot):
@@ -1766,7 +1732,6 @@ func picture_count() -> int:
 	return _pictures.size()
 
 
-## Format active slots for diagnostics (F10 dump + tests) and optionally save user://picture_dump.txt.
 func dump_pictures(write_file: bool = true) -> String:
 	flush_renders()
 	var numbers: Array = _cmds.keys()
@@ -1870,8 +1835,7 @@ func _is_slot_hidden_for_trim(number: int, node: Control) -> bool:
 	return not node.visible
 
 
-## Drop texture references on currently invisible raster slots while preserving _cmds/_states
-## so AssetDB background eviction can actually reclaim decoded GPU/RAM textures.
+## Drop hidden raster textures while preserving _cmds/_states so AssetDB can reclaim GPU/RAM.
 func trim_hidden_textures_for_background() -> int:
 	var trimmed := 0
 	for raw_num in _pictures.keys():
@@ -1931,7 +1895,6 @@ func _restore_trimmed_slot(number: int) -> bool:
 	return true
 
 
-## Restore textures previously released by trim_hidden_textures_for_background().
 func restore_trimmed_textures() -> int:
 	if _trimmed_texture_slots.is_empty():
 		return 0
@@ -2031,7 +1994,6 @@ func picture_snapshots() -> Array:
 	return out
 
 
-## Replay a snapshot taken by picture_snapshots(); used by load-game.
 func restore_pictures(entries: Array) -> void:
 	clear_pictures()
 	_defer_band_sort = true

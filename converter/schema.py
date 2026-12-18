@@ -81,7 +81,7 @@ def write_artifact(obj: dict, path: str, rel_path: str) -> dict:
     return {"path": rel_path, "bytes": len(data), "sha256": sha256_bytes(data)}
 
 
-# -- 结构 ------------------------------------------------------------------
+# 结构。
 def slot(pc: int, op: int, params: list, branch_depth: int, strings: list, move_route=None) -> dict:
     return {
         "pc": pc,
@@ -120,7 +120,7 @@ def program(kind: str, pid: int, title: str, self_base: int, slots: list, blocks
     return out
 
 
-# -- 校验 ------------------------------------------------------------------
+# 校验。
 def validate_program(p: dict) -> list:
     errs = []
     pid = p.get("id")

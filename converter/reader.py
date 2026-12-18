@@ -20,7 +20,7 @@ class Reader:
         self.pos = pos
         self.warnings: list = []
 
-    # -- 位置 ---------------------------------------------------------------
+# 位置。
     def remaining(self) -> int:
         return len(self.buf) - self.pos
 
@@ -37,7 +37,7 @@ class Reader:
     def skip(self, n: int) -> None:
         self.take(n)
 
-    # -- 整数（全部小端，无填充）------------------------------------------
+# 整数（全部小端，无填充）。
     def u8(self) -> int:
         return self.take(1)[0]
 
@@ -70,7 +70,7 @@ class Reader:
         n = self.i32()
         return [] if n <= 0 else self.i32_array(n)
 
-    # -- 字符串 -------------------------------------------------------------
+# 字符串。
     def t_str_bytes(self) -> bytes:
         n = self.u32()
         if n == 0:

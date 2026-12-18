@@ -834,7 +834,7 @@ func _try_import_as_mod_zip(zip_path: String, orig_leaf: String) -> Dictionary:
 	}
 
 
-# ---- Safe Boot Recovery Notice -------------------------------------------
+# Safe Boot Recovery Notice.
 
 func _build_safe_boot_notice() -> void:
 	if _safe_boot_root != null:

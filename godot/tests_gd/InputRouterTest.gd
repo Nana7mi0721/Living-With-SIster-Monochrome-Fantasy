@@ -1,5 +1,5 @@
 extends Node
-## W2 Day 2 acceptance: the router is the only place input is classified.
+## The router is the only place input is classified.
 ## Asserts right-click == cancel, the wheel pages, and a resting mouse never steals the
 ## hover cursor from the keyboard (DECISIONS D-09).
 

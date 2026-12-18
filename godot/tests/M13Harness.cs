@@ -9,7 +9,7 @@ using Lwsmf.Presentation;
 namespace Lwsmf.Tests;
 
 /// <summary>
-/// Shared driver for the M13 C# matrix: same program loading, message capture,
+/// Shared driver for the C# matrix: same program loading, message capture,
 /// choice auto-pick and instance lifetime rules as ContentMatrixTest.
 /// </summary>
 internal sealed class M13Run

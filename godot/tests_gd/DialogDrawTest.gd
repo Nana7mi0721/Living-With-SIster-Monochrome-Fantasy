@@ -1,5 +1,5 @@
 extends Node
-## W2 Day 4 acceptance: opcode-101 text lays out inside the 960x168 window with no
+## Opcode-101 text lays out inside the 960x168 window with no
 ## clipped or overlapping glyphs, the tokenizer round-trips the retail corpus, and the
 ## 102 choice rows never collide. Renders one frame off-screen and saves it for review.
 

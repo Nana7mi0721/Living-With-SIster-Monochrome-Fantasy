@@ -165,7 +165,7 @@ func close_topmost_modal() -> bool:
 	return false
 
 
-# ---- Cross-Platform Save Transfer Wizard ---------------------------------
+# Cross-Platform Save Transfer Wizard.
 
 static func _format_display_name(format_id: String) -> String:
 	match format_id:
