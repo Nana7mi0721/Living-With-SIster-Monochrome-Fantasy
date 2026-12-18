@@ -2845,6 +2845,7 @@ class MobileToolsTest(unittest.TestCase):
         self.assertIn('"Network"', ios_sh)
         self.assertIn("lwsmf_ios_trigger_local_network_privacy_alert", ios_sh)
         self.assertIn("lwsmf_ios_get_classified_lan_ips", ios_sh)
+        self.assertIn("--timeout 900", ios_sh)
 
         presets_text = (REPO_ROOT / "godot/export_presets.cfg").read_text(encoding="utf-8")
         self.assertNotIn("NSAllowsArbitraryLoads", presets_text)

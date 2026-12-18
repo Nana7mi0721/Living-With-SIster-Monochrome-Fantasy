@@ -284,7 +284,7 @@ EXPORT_TARGET="$OUT_DIR/Lwsmf.xcodeproj"
   --dotnet "$DOTNET" \
   --project "$ROOT/godot" \
   --mode export \
-  --timeout 300 \
+  --timeout 900 \
   --preserve-templates \
   --expect-file "$EXPORT_TARGET" \
   --log "$IOS_EXPORT_LOG" \
