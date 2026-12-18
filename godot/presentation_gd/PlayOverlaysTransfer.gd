@@ -254,16 +254,6 @@ func _build_save_transfer() -> void:
 	_transfer_lan_qr_btn.pressed.connect(open_lan_qr_transfer)
 	main_actions.add_child(_transfer_lan_qr_btn)
 
-	var clipboard_row := HBoxContainer.new()
-	clipboard_row.alignment = BoxContainer.ALIGNMENT_CENTER
-	_transfer_main_view.add_child(clipboard_row)
-
-	_transfer_clipboard_import_btn = Button.new()
-	_transfer_clipboard_import_btn.text = "从剪贴板导入存档码"
-	_style_modal_button(_transfer_clipboard_import_btn, boxes, Vector2(292, 40), 15)
-	_transfer_clipboard_import_btn.pressed.connect(Callable(self, "_on_import_save_code_from_clipboard"))
-	clipboard_row.add_child(_transfer_clipboard_import_btn)
-
 	var main_footer := HBoxContainer.new()
 	main_footer.add_theme_constant_override("separation", 16)
 	main_footer.alignment = BoxContainer.ALIGNMENT_CENTER
@@ -650,12 +640,6 @@ func _build_save_transfer() -> void:
 	_transfer_fmt_native_btn.pressed.connect(Callable(self, "_on_export_format_chosen").bind("native.json"))
 	fmt_col.add_child(_transfer_fmt_native_btn)
 
-	_transfer_fmt_save_code_btn = Button.new()
-	_transfer_fmt_save_code_btn.text = "复制存档码（剪贴板 · 零网络单槽）"
-	_style_modal_button(_transfer_fmt_save_code_btn, boxes, Vector2(440, 40), 15)
-	_transfer_fmt_save_code_btn.pressed.connect(Callable(self, "_on_copy_save_code_chosen"))
-	fmt_col.add_child(_transfer_fmt_save_code_btn)
-
 	_transfer_android_export_box = VBoxContainer.new()
 	_transfer_android_export_box.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_transfer_android_export_box.alignment = BoxContainer.ALIGNMENT_CENTER
@@ -788,7 +772,7 @@ func open_save_transfer(save_dir: String, session_ctrl: Object = null) -> void:
 	_refresh_transfer_listing()
 	_set_transfer_view("main")
 	if _transfer_status != null:
-		_transfer_status.text = "支持 Steam / DLsite（.sav）、HBOX（.rpgsave）、重制版 JSON、剪贴板存档码与压缩包（.zip）。"
+		_transfer_status.text = "支持文件导入导出（Steam / DLsite .sav、HBOX .rpgsave、重制版 JSON、.zip）与局域网传档。"
 	if _transfer_root != null:
 		_transfer_root.visible = true
 	_transfer_open = true
@@ -1519,7 +1503,6 @@ func _clear_pending_import() -> void:
 	_pending_import_info = {}
 	_pending_multi_items.clear()
 	_pending_import_source = ""
-	_pending_import_save_code = ""
 	if not _pending_import_batch_id.is_empty():
 		var ack_id := _pending_import_batch_id
 		_pending_import_batch_id = ""

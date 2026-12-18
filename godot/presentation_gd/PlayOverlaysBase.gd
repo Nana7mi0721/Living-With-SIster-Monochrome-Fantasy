@@ -111,7 +111,6 @@ var _transfer_list: Label
 var _transfer_import_btn: Button
 var _transfer_export_btn: Button
 var _transfer_lan_qr_btn: Button
-var _transfer_clipboard_import_btn: Button
 var _transfer_close_btn: Button
 var _transfer_main_view: VBoxContainer
 var _transfer_lan_qr_view: VBoxContainer
@@ -155,7 +154,6 @@ var _transfer_fmt_steam_btn: Button
 var _transfer_fmt_dlsite_btn: Button
 var _transfer_fmt_hbox_btn: Button
 var _transfer_fmt_native_btn: Button
-var _transfer_fmt_save_code_btn: Button
 var _transfer_android_export_box: VBoxContainer
 var _transfer_android_export_label: Label
 var _transfer_android_share_btn: Button
@@ -184,7 +182,6 @@ var _pending_orig_leaf := ""
 var _pending_import_info: Dictionary = {}
 var _pending_import_batch_id := ""
 var _pending_import_source := ""
-var _pending_import_save_code := ""
 var _pending_multi_items: Array[Dictionary] = []
 var _file_dialog: FileDialog
 var _file_dialog_mode := ""

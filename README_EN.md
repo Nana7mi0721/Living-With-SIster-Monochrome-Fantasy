@@ -49,9 +49,9 @@ Powered by **Godot 4.7.2 Mono** with a **.NET 8 C# deterministic Event VM** and 
   - Native builds for **Windows Desktop**, **Android**, and **iOS**, featuring idle FPS throttling, lazy foreground texture restore, async scene/CG texture prefetch, audio route self-heal on Bluetooth/headphone switch, and iOS `bg_resume` survival snapshots.
   - **3-Track Audio Mixer & Auto-Read**: Clicking the in-game top-left speaker icon (or `Shift+V` / Quick Drawer / Joypad `Back`) opens an 11-level (0–10) independent `BGM`/`BGS`/`SE` mixer with one-click mute and read-only retail 7-level master readout; **Auto-Read** (`Shift+A` / Quick Drawer) offers Slow/Medium/Fast dynamic character-count pacing, a subtle top-right `AUTO` pill badge, and automatic stop on choices, taps, or cancel.
   - **Native Joypad & Controls**: Deep plug-and-play support for Xbox / PlayStation / Switch / Steam Deck / Bluetooth controllers featuring single-active device isolation, disconnect heartbeat & state zeroing, axial stick hysteresis with D-Pad priority / SOCD, framerate-independent repeat, Schmitt triggers with Android stuck-`0.5` tolerance, a **right-stick `1024×576` dual-track virtual cursor** (`RT`/`R3`/`LT` clicks, `L3` mute), JP confirm/cancel swap, Android `100 ms` Go-Back dedup, iOS GameController plist compliance, and mobile `1.5 s` disconnect touch-HUD grace; mobile touch gestures including double-tap cancel, long-press fast forward, and two-finger pinch/swipe-up CG hide-UI; `Shift+F12` one-click redacted diagnostics with **Crash Flight Recorder** (`[FlightRecorder]` / `[LastUncleanExit]`).
-- **💾 Seamless Bi-directional Save Migration & Zero-Network Save Codes**
+- **💾 Seamless Bi-directional Save Migration & Cross-Device Transfers**
   - Full bidirectional compatibility with original `.sav` binary files, HBOX `.rpgsave` saves, and variable databases.
-  - **Clipboard Single-Slot Save Code (`LWSMF1:`)**: Zero-network cross-platform text transfer (CRC32 + Brotli, no thumbnails) with single-slot preview, overwrite confirmation, and atomic `.bak` commit; plus LAN **zero-QR peer discovery & 6-digit pairing-code direct pull** and browser QR upload.
+  - Local file import/export, mobile system sharing, and LAN **zero-QR peer discovery & 6-digit pairing-code direct pull** with browser QR upload.
   - Atomic persistence snapshot architecture (VM state, dialogue history, 3-track audio) with `.bak` fallback notifications, significantly reducing corruption risk after unexpected power loss.
 - **🗜️ Ultra-compact Packaging & Fast Cold Start**
   - Integrated lossless Brotli compression and `WOLFDLT2` Modes 1–3 lossless delta media packing (**347.78 MiB** default `media.pak`), cutting bytecode/database footprint by **over 80%**.
@@ -183,7 +183,7 @@ bash tools/godot_check.sh
 
 | Category | Document | Description |
 | :--- | :--- | :--- |
-| **Player Guide** | [PLAYER_GUIDE.md](PLAYER_GUIDE.md) | Cross-platform installation, hotkeys/joypad/gestures, audio mixer, Auto-Read, save codes/transfers, mods, and Flight Recorder diagnostics |
+| **Player Guide** | [PLAYER_GUIDE.md](PLAYER_GUIDE.md) | Cross-platform installation, hotkeys/joypad/gestures, audio mixer, Auto-Read, file and LAN transfers, mods, and Flight Recorder diagnostics |
 | **Delivery Gates** | [AGENTS.md](AGENTS.md) | Pre-finish check commands (repo hygiene, privacy audit, converter tests, `godot_check.sh`) |
 | **Contributing** | [CONTRIBUTING.md](CONTRIBUTING.md) | Architecture breakdown, build/test workflow, and asset isolation rules |
 | **Godot & Hotkeys** | [godot/README.md](godot/README.md) · [godot/HOTKEYS.md](godot/HOTKEYS.md) | Godot project structure, gate commands, and complete desktop hotkey reference |
