@@ -116,6 +116,77 @@ class TestRepoHygieneLint(unittest.TestCase):
             errs = lrh.check_comment_hygiene(root, ["sample.py", "Plugin.kt", "Picker.mm"])
             self.assertEqual(len(errs), 4)
 
+    def test_rejects_extended_review_tags_in_comments(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "sample.py").write_text(
+                "# S1-01: setup regression\n"
+                "# s8-99: lower-case regression\n"
+                "# WO-42: work item\n"
+                "# BUG-7: defect\n"
+                "# PATCH-12: registered patch\n"
+                "# S9-01: outside the retired series\n"
+                "value = 'S2-02'\n",
+                encoding="utf-8",
+            )
+            errs = lrh.check_comment_hygiene(root, ["sample.py"])
+            self.assertEqual(len(errs), 4)
+            self.assertTrue(any("S1-01" in err for err in errs), errs)
+            self.assertTrue(any("WO-42" in err for err in errs), errs)
+            self.assertTrue(any("BUG-7" in err for err in errs), errs)
+
+    def test_rejects_decorative_banner_comments_in_code_and_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "godot/core_cs").mkdir(parents=True)
+            (root / "godot/tests").mkdir(parents=True)
+            (root / "godot/core_cs/Sample.cs").write_text(
+                "// ================\n"
+                "var separator = \"--------\";\n"
+                "// --dry-run stays valid\n",
+                encoding="utf-8",
+            )
+            (root / "godot/tests/SampleTest.cs").write_text(
+                "// -------- section banner --------\n"
+                "Assert.True(true);\n",
+                encoding="utf-8",
+            )
+            files = ["godot/core_cs/Sample.cs", "godot/tests/SampleTest.cs"]
+            errs = lrh.check_comment_hygiene(root, files)
+            self.assertEqual(len(errs), 2)
+            self.assertTrue(any(err.startswith("godot/core_cs/Sample.cs:1:") for err in errs), errs)
+            self.assertTrue(any(err.startswith("godot/tests/SampleTest.cs:1:") for err in errs), errs)
+
+    def test_agents_and_ci_required_commands_stay_aligned(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.assertEqual(len(lrh.check_agents_ci_consistency(root)), 1)
+
+            workflow = root / ".github/workflows"
+            workflow.mkdir(parents=True)
+            agents = root / "AGENTS.md"
+            ci = workflow / "ci.yml"
+            command_list = "\n".join(lrh.AGENTS_CI_REQUIRED_SNIPPETS)
+            agents.write_text(command_list, encoding="utf-8")
+            ci.write_text(command_list, encoding="utf-8")
+            self.assertEqual(lrh.check_agents_ci_consistency(root), [])
+
+            agents.write_text(
+                command_list.replace("compileall -q tools converter oracle", ""),
+                encoding="utf-8",
+            )
+            errs = lrh.check_agents_ci_consistency(root)
+            self.assertEqual(len(errs), 1)
+            self.assertIn("AGENTS.md", errs[0])
+            self.assertIn("compileall -q tools converter oracle", errs[0])
+
+            agents.write_text(command_list, encoding="utf-8")
+            ci.write_text(command_list.replace("find tools -name '*.sh'", ""), encoding="utf-8")
+            errs = lrh.check_agents_ci_consistency(root)
+            self.assertEqual(len(errs), 1)
+            self.assertIn(".github/workflows/ci.yml", errs[0])
+            self.assertIn("find tools -name '*.sh'", errs[0])
+
     def test_deviations_patch_sync(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

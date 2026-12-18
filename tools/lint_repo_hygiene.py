@@ -8,6 +8,7 @@ Replaces prose guardrails formerly maintained only in AGENTS.md:
   4. Comment hygiene: no review/milestone IDs or past-tense refactor narratives in code comments.
   5. Sequential PATCH-NN registry validation in godot/core_cs/GameSpecificPatches.cs.
   6. No raw `godot --headless` invocations in scripts outside approved test/packaging wrappers.
+  7. AGENTS.md and .github/workflows/ci.yml keep the critical verification commands aligned.
 """
 from __future__ import annotations
 
@@ -63,9 +64,11 @@ NEGATION_CONTEXT_RE = re.compile(
 )
 
 REVIEW_TAG_RE = re.compile(
-    r"\b(?:R\d+-P\d+-\d+|R\d+-[A-Z]\d+|W\d+-[A-Z]\d+(?:-\d+)?|round[-_ ]?\d+|audit[-_ ]+[0-9a-f]{6,})\b",
+    r"\b(?:R\d+-P\d+-\d+|R\d+-[A-Z]\d+|W\d+-[A-Z]\d+(?:-\d+)?|"
+    r"S[1-8]-\d{2}|WO-\d+|BUG-\d+|round[-_ ]?\d+|audit[-_ ]+[0-9a-f]{6,})\b",
     re.I,
 )
+DECORATIVE_BANNER_RE = re.compile(r"[-=*~#]{8,}")
 PAST_NARRATIVE_RE = re.compile(
     r"\b(?:previously\s+(?:was|were|did|had|used|returned|stored)|"
     r"used\s+to\s+(?:be|have|do|return|store|hold|run)|"
@@ -74,6 +77,18 @@ PAST_NARRATIVE_RE = re.compile(
 )
 PATCH_ID_RE = re.compile(r"\bPATCH-(\d{2,})\b")
 RAW_GODOT_HEADLESS_RE = re.compile(r"\bgodot(?:4)?(?:\.exe)?\s+[^\n]*--headless\b", re.I)
+AGENTS_CI_REQUIRED_SNIPPETS = (
+    "lint_repo_hygiene.py",
+    "lint_decisions.py",
+    "release_audit.py --repo-scan",
+    "compileall -q tools converter oracle",
+    "find tools -name '*.sh'",
+    "unittest discover -s converter/tests",
+    "unittest discover -s tools",
+    "unittest discover -s tools/mobile",
+    "dotnet build godot/Lwsmf.csproj",
+    "dotnet test godot/core_cs.Tests/CoreCs.Tests.csproj",
+)
 
 RAW_GODOT_ALLOWED_FILES = {
     "tools/run_godot_headless.py",
@@ -208,7 +223,7 @@ def check_encoding_and_eol(repo_root: Path, rel_files: list[str]) -> list[str]:
 def check_comment_hygiene(repo_root: Path, rel_files: list[str]) -> list[str]:
     errors: list[str] = []
     for rel in rel_files:
-        if rel in COMMENT_EXCLUDED_FILES or rel.startswith(("docs/", "godot/tests/")):
+        if rel in COMMENT_EXCLUDED_FILES or rel.startswith("docs/"):
             continue
         if Path(rel).suffix.lower() not in CODE_COMMENT_EXTS:
             continue
@@ -225,6 +240,28 @@ def check_comment_hygiene(repo_root: Path, rel_files: list[str]) -> list[str]:
             m_past = PAST_NARRATIVE_RE.search(stripped)
             if m_past:
                 errors.append(f"{rel}:{lineno}: past-tense refactor narrative in comment ({m_past.group(0)})")
+            m_banner = DECORATIVE_BANNER_RE.search(stripped)
+            if m_banner:
+                errors.append(f"{rel}:{lineno}: decorative ASCII banner in comment ({m_banner.group(0)})")
+    return errors
+
+
+def check_agents_ci_consistency(repo_root: Path) -> list[str]:
+    agents_path = repo_root / "AGENTS.md"
+    ci_path = repo_root / ".github/workflows/ci.yml"
+    if not agents_path.is_file():
+        return ["missing agent instructions: AGENTS.md"]
+    if not ci_path.is_file():
+        return ["missing CI workflow: .github/workflows/ci.yml"]
+
+    agents_text = agents_path.read_text(encoding="utf-8", errors="ignore")
+    ci_text = ci_path.read_text(encoding="utf-8", errors="ignore")
+    errors: list[str] = []
+    for snippet in AGENTS_CI_REQUIRED_SNIPPETS:
+        if snippet not in agents_text:
+            errors.append(f"AGENTS.md missing CI-aligned command fragment: {snippet}")
+        if snippet not in ci_text:
+            errors.append(f".github/workflows/ci.yml missing required command fragment: {snippet}")
     return errors
 
 
@@ -273,6 +310,7 @@ def run_all_checks(repo_root: Path) -> list[str]:
     errors.extend(check_comment_hygiene(repo_root, rel_files))
     errors.extend(check_deviations_patch_sync(repo_root))
     errors.extend(check_no_raw_godot_headless(repo_root, rel_files))
+    errors.extend(check_agents_ci_consistency(repo_root))
     return errors
 
 
