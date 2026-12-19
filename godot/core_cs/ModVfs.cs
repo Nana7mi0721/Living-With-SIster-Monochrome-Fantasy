@@ -227,6 +227,24 @@ public sealed class ModVfs : IDisposable
         public long LastWriteUtcTicks { get; init; }
     }
 
+    private static readonly string[] KnownZipDirPrefixes =
+    {
+        "data/",
+        "picture/",
+        "chara/",
+        "mapdata/",
+        "basicdata/",
+        "cg/",
+        "cutin/",
+        "hword/",
+        "systemgraphic/",
+        "systemfile/",
+        "mapchip/",
+        "bgm/",
+        "bgs/",
+        "se/",
+    };
+
     private readonly object _gate = new();
     private readonly List<MountedSource> _mounts = new();
     private readonly List<ModMountSummary> _summaries = new();
@@ -234,6 +252,8 @@ public sealed class ModVfs : IDisposable
     private readonly Dictionary<string, FileRecord> _files = new(StringComparer.Ordinal);
     private readonly HashSet<string> _dirs = new(StringComparer.Ordinal);
     private readonly Dictionary<string, FileRecord> _bestTexByStem = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, FileRecord> _bestTexByBareStem = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _ambiguousTexBareStems = new(StringComparer.Ordinal);
     private readonly Dictionary<string, FileRecord> _bestAudioByStem = new(StringComparer.Ordinal);
     private readonly List<FileRecord> _fontRecords = new();
     private FileRecord? _primaryFont;
@@ -839,11 +859,11 @@ public sealed class ModVfs : IDisposable
                 return new ModZipInspectionResult { Ok = false, Error = "拒绝符号链接 Mod ZIP" };
             }
             using var fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read);
-            if (!TryPreflightZipEntryCount(fs, MaxZipEntriesPerArchive, out string preflightErr))
+            if (!TryPreflightZipEntryCount(fs, MaxZipEntriesPerArchive, out string preflightErr, out Encoding zipEncoding))
             {
                 return new ModZipInspectionResult { Ok = false, Error = preflightErr };
             }
-            using var archive = new ZipArchive(fs, ZipArchiveMode.Read, leaveOpen: false);
+            using var archive = OpenZipArchiveForRead(fs, zipEncoding);
             if (archive.Entries.Count > MaxZipEntriesPerArchive)
             {
                 return new ModZipInspectionResult
@@ -973,6 +993,8 @@ public sealed class ModVfs : IDisposable
         _files.Clear();
         _dirs.Clear();
         _bestTexByStem.Clear();
+        _bestTexByBareStem.Clear();
+        _ambiguousTexBareStems.Clear();
         _bestAudioByStem.Clear();
         _fontRecords.Clear();
         _primaryFont = null;
@@ -1001,13 +1023,13 @@ public sealed class ModVfs : IDisposable
                 var fs = new FileStream(fullSource, FileMode.Open, FileAccess.Read, FileShare.Read);
                 try
                 {
-                    if (!TryPreflightZipEntryCount(fs, MaxZipEntriesPerArchive, out string preflightErr))
+                    if (!TryPreflightZipEntryCount(fs, MaxZipEntriesPerArchive, out string preflightErr, out Encoding zipEncoding))
                     {
                         fs.Dispose();
                         error = preflightErr;
                         return false;
                     }
-                    archive = new ZipArchive(fs, ZipArchiveMode.Read, leaveOpen: false);
+                    archive = OpenZipArchiveForRead(fs, zipEncoding);
                 }
                 catch
                 {
@@ -1323,6 +1345,24 @@ public sealed class ModVfs : IDisposable
         if (isTex)
         {
             _bestTexByStem.TryAdd(stem, record);
+            int lastSlash = stem.LastIndexOf('/');
+            string bareStem = lastSlash >= 0 ? stem[(lastSlash + 1)..] : stem;
+            if (bareStem.Length > 0 && !_ambiguousTexBareStems.Contains(bareStem))
+            {
+                if (_bestTexByBareStem.TryGetValue(bareStem, out FileRecord? existingBare))
+                {
+                    if (existingBare.Source.Rank == record.Source.Rank
+                        && !string.Equals(StripExtension(existingBare.LogicalPath), stem, StringComparison.Ordinal))
+                    {
+                        _bestTexByBareStem.Remove(bareStem);
+                        _ambiguousTexBareStems.Add(bareStem);
+                    }
+                }
+                else
+                {
+                    _bestTexByBareStem[bareStem] = record;
+                }
+            }
         }
         else if (isAudio)
         {
@@ -1444,6 +1484,12 @@ public sealed class ModVfs : IDisposable
             if (found != null)
                 return found;
         }
+
+        string bareKey = TextureExtSet.Contains(GetLowerExtension(key)) ? StripExtension(key) : key;
+        int bareSlash = bareKey.LastIndexOf('/');
+        string bareStem = bareSlash >= 0 ? bareKey[(bareSlash + 1)..] : bareKey;
+        if (bareStem.Length > 0 && _bestTexByBareStem.TryGetValue(bareStem, out found))
+            return found;
 
         return null;
     }
@@ -1826,12 +1872,12 @@ public sealed class ModVfs : IDisposable
                     return false;
                 }
                 using var fs = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-                if (!TryPreflightZipEntryCount(fs, MaxZipEntriesPerArchive, out string preflightErr))
+                if (!TryPreflightZipEntryCount(fs, MaxZipEntriesPerArchive, out string preflightErr, out Encoding zipEncoding))
                 {
                     error = preflightErr;
                     return false;
                 }
-                using var srcArchive = new ZipArchive(fs, ZipArchiveMode.Read, leaveOpen: false);
+                using var srcArchive = OpenZipArchiveForRead(fs, zipEncoding);
                 if (srcArchive.Entries.Count > MaxZipEntriesPerArchive)
                 {
                     error = $"ZIP 条目数超出上限 ({MaxZipEntriesPerArchive})";
@@ -2135,9 +2181,75 @@ public sealed class ModVfs : IDisposable
         }
     }
 
+    private static ZipArchive OpenZipArchiveForRead(FileStream fs, Encoding entryNameEncoding)
+    {
+        fs.Position = 0;
+        return new ZipArchive(fs, ZipArchiveMode.Read, leaveOpen: false, entryNameEncoding: entryNameEncoding);
+    }
+
+    private static Encoding DetectZipEntryNameEncoding(List<byte[]> rawNonAsciiNames)
+    {
+        if (rawNonAsciiNames.Count == 0)
+            return Encoding.UTF8;
+
+        Encoding[] candidates = { StrictUtf8, Cp932Strict, GbkStrict, EucKrStrict, Cp932Lossy };
+        Encoding? best = null;
+        int bestPrefixHits = -1;
+        int bestReplacements = int.MaxValue;
+        for (int c = 0; c < candidates.Length; c++)
+        {
+            Encoding enc = candidates[c];
+            int prefixHits = 0;
+            int replacements = 0;
+            bool ok = true;
+            for (int i = 0; i < rawNonAsciiNames.Count; i++)
+            {
+                string decoded;
+                try
+                {
+                    decoded = enc.GetString(rawNonAsciiNames[i]);
+                }
+                catch (DecoderFallbackException)
+                {
+                    ok = false;
+                    break;
+                }
+                for (int k = 0; k < decoded.Length; k++)
+                {
+                    if (decoded[k] == '\uFFFD')
+                        replacements++;
+                }
+                string norm = decoded.Replace('\\', '/').TrimStart('/').ToLowerInvariant();
+                for (int p = 0; p < KnownZipDirPrefixes.Length; p++)
+                {
+                    if (norm.StartsWith(KnownZipDirPrefixes[p], StringComparison.Ordinal))
+                    {
+                        prefixHits++;
+                        break;
+                    }
+                }
+            }
+            if (!ok)
+                continue;
+            if (best == null
+                || replacements < bestReplacements
+                || (replacements == bestReplacements && prefixHits > bestPrefixHits))
+            {
+                best = enc;
+                bestReplacements = replacements;
+                bestPrefixHits = prefixHits;
+            }
+        }
+        return best ?? Cp932Lossy;
+    }
+
     internal static bool TryPreflightZipEntryCount(FileStream fs, int maxEntries, out string error)
+        => TryPreflightZipEntryCount(fs, maxEntries, out error, out _);
+
+    internal static bool TryPreflightZipEntryCount(FileStream fs, int maxEntries, out string error, out Encoding entryNameEncoding)
     {
         error = "";
+        entryNameEncoding = Encoding.UTF8;
         long len = fs.Length;
         if (len < 22)
         {
@@ -2249,6 +2361,9 @@ public sealed class ModVfs : IDisposable
         }
 
         // Live-count actual Central Directory headers (PK\x01\x02) so a forged EOCD entry count cannot bypass the cap.
+        const int maxEncodingSamples = 1024;
+        const int maxSampleNameBytes = 4096;
+        List<byte[]>? nonAsciiNames = null;
         if (cdOffset <= (ulong)cdEndLimit)
         {
             long pos = (long)cdOffset;
@@ -2267,15 +2382,34 @@ public sealed class ModVfs : IDisposable
                     error = $"ZIP 条目数量超过上限 ({maxEntries})";
                     return false;
                 }
+                ushort flags = BinaryPrimitives.ReadUInt16LittleEndian(cdHdr.Slice(8, 2));
                 ushort nameLen = BinaryPrimitives.ReadUInt16LittleEndian(cdHdr.Slice(28, 2));
                 ushort extraLen = BinaryPrimitives.ReadUInt16LittleEndian(cdHdr.Slice(30, 2));
                 ushort commentLen = BinaryPrimitives.ReadUInt16LittleEndian(cdHdr.Slice(32, 2));
+                if ((flags & 0x0800) == 0 && nameLen > 0 && nameLen <= maxSampleNameBytes
+                    && pos + 46L + nameLen <= cdEndLimit
+                    && (nonAsciiNames == null || nonAsciiNames.Count < maxEncodingSamples))
+                {
+                    byte[] nameBytes = new byte[nameLen];
+                    fs.ReadExactly(nameBytes);
+                    for (int b = 0; b < nameBytes.Length; b++)
+                    {
+                        if (nameBytes[b] >= 0x80)
+                        {
+                            nonAsciiNames ??= new List<byte[]>();
+                            nonAsciiNames.Add(nameBytes);
+                            break;
+                        }
+                    }
+                }
                 long step = 46L + nameLen + extraLen + commentLen;
                 if (step <= 46L && (nameLen + extraLen + commentLen) < 0)
                     break;
                 pos += step;
             }
         }
+        if (nonAsciiNames != null)
+            entryNameEncoding = DetectZipEntryNameEncoding(nonAsciiNames);
 
         fs.Position = 0;
         return true;

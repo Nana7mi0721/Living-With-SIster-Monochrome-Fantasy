@@ -34,6 +34,7 @@ var _has_pending_touch_mode := false
 var _pending_touch_mode := false
 
 var _hover := -1
+var _show_selection_cursor := true
 var _scroll_offset := 0
 var _last_unexpanded_tokens: Array[String] = []
 var _cached_options: PackedStringArray = PackedStringArray()
@@ -199,6 +200,7 @@ func open(p_options: PackedStringArray, p_position: Vector2, p_allow_cancel: boo
 	if not visible.is_empty() and not (selected in visible):
 		selected = visible[0]
 	_sync_scroll_to_selection()
+	_show_selection_cursor = not touch_mode
 	is_open = true
 	queue_redraw()
 
@@ -240,6 +242,7 @@ func move(delta: int) -> void:
 	else:
 		selected = visible[clampi(pos + delta, 0, visible.size() - 1)]
 	_sync_scroll_to_selection()
+	_show_selection_cursor = true
 	queue_redraw()
 
 
@@ -421,7 +424,7 @@ func _draw() -> void:
 		if row.end.y > rect.end.y + 0.01:
 			break
 		var box := Rect2(rect.position.x + 5.0, row.position.y, rect.size.x - 10.0, row.size.y)
-		if i == selected:
+		if i == selected and _show_selection_cursor:
 			if cursor_tex != null:
 				UiSkin.nine_patch(self, cursor_tex, box, UiSkin.WINDOW_CORNER, assets.hd_scale(CURSOR_TEXTURE))
 			else:
@@ -444,7 +447,7 @@ func _draw() -> void:
 				break
 			var avail_w := maxf(8.0, row_right - baseline.x)
 			var color: Color = SELECTED_COLOR
-			if i != selected:
+			if i != selected or not _show_selection_cursor:
 				color = run["color"]
 			var run_size: int = run["size"]
 			var label: String = run["text"]

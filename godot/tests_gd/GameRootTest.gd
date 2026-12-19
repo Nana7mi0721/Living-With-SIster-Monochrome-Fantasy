@@ -1001,6 +1001,7 @@ func _ready() -> void:
 	_test_round4_runtime_and_input_regression(script, failures)
 	_test_full_chain_redaction_and_diagnostics_regression(failures)
 	_test_opcode123_mouse_device_routing_and_guards(script, failures)
+	_test_mobile_modal_slider_and_cancel_gestures(failures)
 
 	if failures.is_empty():
 		print("GAME_ROOT_TEST_OK")
@@ -3849,12 +3850,12 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	root._modal_release_guard = false
 	root.auto_advance = false
 	root.set_ui_hidden_for_cg(false)
-	if not is_equal_approx(root.auto_read_pause_seconds(20, 0), 2.70) \
-			or not is_equal_approx(root.auto_read_pause_seconds(200, 0), 6.0) \
-			or not is_equal_approx(root.auto_read_pause_seconds(20, 1), 1.80) \
-			or not is_equal_approx(root.auto_read_pause_seconds(200, 1), 4.5) \
-			or not is_equal_approx(root.auto_read_pause_seconds(20, 2), 1.05) \
-			or not is_equal_approx(root.auto_read_pause_seconds(200, 2), 3.0):
+	if not is_equal_approx(root.auto_read_pause_seconds(20, 0), 1.15) \
+			or not is_equal_approx(root.auto_read_pause_seconds(200, 0), 2.6) \
+			or not is_equal_approx(root.auto_read_pause_seconds(20, 1), 0.75) \
+			or not is_equal_approx(root.auto_read_pause_seconds(200, 1), 1.8) \
+			or not is_equal_approx(root.auto_read_pause_seconds(20, 2), 0.42) \
+			or not is_equal_approx(root.auto_read_pause_seconds(200, 2), 1.1):
 		failures.append("auto_read_pause_seconds must match Slow/Med/Fast formulas and caps")
 
 	# Shift+A enables user_auto_read_enabled without mutating test auto_advance, and shows AUTO badge.
@@ -3867,7 +3868,7 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 		failures.append("Shift+A must enable user_auto_read_enabled, keep auto_advance=false, and show AUTO badge")
 
 	# Auto-Read must NOT skip typewriter while message.finished == false.
-	root.auto_read_speed = 2 # Fast: 0.45 + 0.03 * 10 = 0.75s
+	root.auto_read_speed = 2 # Fast: 0.18 + 0.012 * 10 = 0.30s
 	root._on_message("0123456789", -1)
 	root.message.revealed = 3.0
 	root.message.finished = false
@@ -3877,9 +3878,9 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	# Once finished, Auto-Read waits for the dynamic pause duration and then confirms cleanly.
 	root.message.revealed = 10.0
 	root.message.finished = true
-	if root.step_user_auto_read(0.50) or not root.message.is_open():
-		failures.append("Auto-Read must wait full dynamic pause (0.75s) before advancing")
-	if not root.step_user_auto_read(0.30) or root.message.is_open():
+	if root.step_user_auto_read(0.20) or not root.message.is_open():
+		failures.append("Auto-Read must wait full dynamic pause (0.30s) before advancing")
+	if not root.step_user_auto_read(0.15) or root.message.is_open():
 		failures.append("Auto-Read must confirm and close finished message once dynamic pause elapses")
 
 	# CG UI hide must sync-hide AUTO badge and pause auto-read until restored.
@@ -3902,7 +3903,7 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	# Manual screen click / dialogue advance keeps Auto-Read enabled and resets current line timer.
 	root._on_message("0123456789", -1)
 	root.message.finished = true
-	root.step_user_auto_read(0.40)
+	root.step_user_auto_read(0.15)
 	var click_keep := InputEventMouseButton.new()
 	click_keep.button_index = MOUSE_BUTTON_LEFT
 	click_keep.pressed = true
@@ -4725,3 +4726,92 @@ func _test_opcode123_mouse_device_routing_and_guards(script: GDScript, failures:
 
 	remove_child(root)
 	root.queue_free()
+
+
+func _test_mobile_modal_slider_and_cancel_gestures(failures: Array[String]) -> void:
+	var ov := PlayOverlays.new()
+	add_child(ov)
+	ov.set_touch_ui_enabled(true)
+	ov.open_audio_settings(100, {"bgm": 5, "bgs": 5, "se": 5, "muted": false})
+	if ov._audio_close_btn != null and ov._audio_close_btn.has_focus():
+		failures.append("touch UI open_audio_settings must not auto-focus close button")
+
+	# Touch press/drag/release updates HSlider under emulate_mouse_from_touch=false.
+	var master_slider: HSlider = ov._audio_master_slider
+	master_slider.size = Vector2(200.0, 32.0)
+	master_slider.position = Vector2(200.0, 200.0)
+	var m_rect := master_slider.get_global_rect()
+	var s_down := InputEventScreenTouch.new()
+	s_down.index = 0
+	s_down.pressed = true
+	s_down.position = Vector2(m_rect.position.x + m_rect.size.x * 0.5, m_rect.get_center().y)
+	ov._input(s_down)
+	if not is_equal_approx(master_slider.value, 3.0):
+		failures.append("slider touch press at 50%% must set master slider to 3 (got %.2f)" % master_slider.value)
+	var s_drag := InputEventScreenDrag.new()
+	s_drag.index = 0
+	s_drag.position = Vector2(m_rect.end.x, m_rect.get_center().y)
+	ov._input(s_drag)
+	if not is_equal_approx(master_slider.value, 6.0):
+		failures.append("slider touch drag to end must set master slider to 6 (got %.2f)" % master_slider.value)
+	var s_up := InputEventScreenTouch.new()
+	s_up.index = 0
+	s_up.pressed = false
+	s_up.position = s_drag.position
+	ov._input(s_up)
+
+	# Two-finger tap closes topmost modal.
+	var f0_dn := InputEventScreenTouch.new()
+	f0_dn.index = 0
+	f0_dn.pressed = true
+	f0_dn.position = Vector2(20.0, 20.0)
+	var f1_dn := InputEventScreenTouch.new()
+	f1_dn.index = 1
+	f1_dn.pressed = true
+	f1_dn.position = Vector2(80.0, 20.0)
+	var f0_up := InputEventScreenTouch.new()
+	f0_up.index = 0
+	f0_up.pressed = false
+	f0_up.position = Vector2(24.0, 20.0)
+	var f1_up := InputEventScreenTouch.new()
+	f1_up.index = 1
+	f1_up.pressed = false
+	f1_up.position = Vector2(84.0, 20.0)
+	ov._input(f0_dn)
+	ov._input(f1_dn)
+	ov._input(f0_up)
+	ov._input(f1_up)
+	if ov._audio_open:
+		failures.append("two-finger tap must close audio settings modal")
+
+	# Blank-area double-tap closes modal.
+	ov.open_audio_settings(100, {"bgm": 5, "bgs": 5, "se": 5, "muted": false})
+	var b1_dn := InputEventScreenTouch.new()
+	b1_dn.index = 0
+	b1_dn.pressed = true
+	b1_dn.position = Vector2(12.0, 12.0)
+	var b1_up := InputEventScreenTouch.new()
+	b1_up.index = 0
+	b1_up.pressed = false
+	b1_up.position = Vector2(12.0, 12.0)
+	ov._input(b1_dn)
+	ov._input(b1_up)
+	if not ov._audio_open:
+		failures.append("single blank tap must not close modal")
+	ov._input(b1_dn)
+	ov._input(b1_up)
+	if ov._audio_open:
+		failures.append("blank-area double-tap must close modal")
+
+	# PC right-click closes modal.
+	ov.set_touch_ui_enabled(false)
+	ov.open_audio_settings(100, {"bgm": 5, "bgs": 5, "se": 5, "muted": false})
+	var rmb := InputEventMouseButton.new()
+	rmb.button_index = MOUSE_BUTTON_RIGHT
+	rmb.pressed = true
+	ov._input(rmb)
+	if ov._audio_open:
+		failures.append("PC right-click must close audio settings modal")
+
+	remove_child(ov)
+	ov.queue_free()

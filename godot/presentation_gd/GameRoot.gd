@@ -3455,11 +3455,11 @@ static func auto_read_pause_seconds(char_count: int, speed_idx: int) -> float:
 	var n := float(maxi(0, char_count))
 	match clampi(speed_idx, 0, 2):
 		0:
-			return minf(6.0, 1.20 + 0.075 * n)
+			return minf(2.6, 0.55 + 0.030 * n)
 		2:
-			return minf(3.0, 0.45 + 0.030 * n)
+			return minf(1.1, 0.18 + 0.012 * n)
 		_:
-			return minf(4.5, 0.80 + 0.050 * n)
+			return minf(1.8, 0.35 + 0.020 * n)
 
 
 static func auto_read_visible_char_count(raw_text: String) -> int:

@@ -224,6 +224,18 @@ var _touch_scroll_finger: int = -1
 var _touch_scroll_start_y: float = 0.0
 var _touch_scroll_last_y: float = 0.0
 var _touch_scroll_dragging := false
+const MODAL_SLIDER_TOUCH_PAD_Y := 10.0
+const MODAL_TWO_FINGER_CANCEL_MAX_MOVE_PX := 36.0
+const MODAL_DOUBLE_TAP_WINDOW_MS := 320
+const MODAL_DOUBLE_TAP_MAX_DIST_PX := 48.0
+const MODAL_INTERACTIVE_PAD_PX := 4.0
+var _touch_slider_target: HSlider = null
+var _touch_slider_finger: int = -1
+var _modal_touch_points: Dictionary = {}
+var _modal_two_finger_active := false
+var _modal_two_finger_invalid := false
+var _modal_last_blank_tap_ms: int = -10000
+var _modal_last_blank_tap_pos := Vector2.ZERO
 
 var _drawer_root: Control
 var _drawer_panel: PanelContainer
@@ -776,6 +788,205 @@ func _reset_touch_scroll() -> void:
 	_touch_scroll_dragging = false
 
 
+func _reset_modal_touch_slider() -> void:
+	_touch_slider_target = null
+	_touch_slider_finger = -1
+
+
+func _reset_modal_touch_cancel() -> void:
+	_modal_touch_points.clear()
+	_modal_two_finger_active = false
+	_modal_two_finger_invalid = false
+	_modal_last_blank_tap_ms = -10000
+	_modal_last_blank_tap_pos = Vector2.ZERO
+
+
+func _active_modal_root() -> Control:
+	if _safe_boot_open and _safe_boot_root != null:
+		return _safe_boot_root
+	if _save_confirm_open and _save_confirm_root != null:
+		return _save_confirm_root
+	if _quit_confirm_open and _quit_confirm_root != null:
+		return _quit_confirm_root
+	if _mods_confirm_open and _mods_confirm_root != null:
+		return _mods_confirm_root
+	if _mods_open and _mods_root != null:
+		return _mods_root
+	if _transfer_open and _transfer_root != null:
+		return _transfer_root
+	if _title_confirm_open and _title_confirm_root != null:
+		return _title_confirm_root
+	if _audio_open and _audio_root != null:
+		return _audio_root
+	if _drawer_open and _drawer_root != null:
+		return _drawer_root
+	if _backlog_open and _backlog_root != null:
+		return _backlog_root
+	return null
+
+
+func _modal_sliders() -> Array[HSlider]:
+	var out: Array[HSlider] = []
+	var root := _active_modal_root()
+	if root == null or not is_instance_valid(root):
+		return out
+	var stack: Array[Node] = [root]
+	while not stack.is_empty():
+		var node: Node = stack.pop_back()
+		for child in node.get_children():
+			stack.append(child)
+		if node is HSlider:
+			var slider := node as HSlider
+			if slider.is_visible_in_tree() and slider.editable:
+				out.append(slider)
+	return out
+
+
+func _apply_slider_touch_value(slider: HSlider, pos_x: float) -> void:
+	var rect := slider.get_global_rect()
+	var t := clampf((pos_x - rect.position.x) / maxf(1.0, rect.size.x), 0.0, 1.0)
+	var raw_val := lerpf(slider.min_value, slider.max_value, t)
+	var next_val := raw_val
+	if slider.step > 0.0:
+		next_val = slider.min_value + round((raw_val - slider.min_value) / slider.step) * slider.step
+	next_val = clampf(next_val, slider.min_value, slider.max_value)
+	if not is_equal_approx(slider.value, next_val):
+		slider.value = next_val
+
+
+func _handle_modal_slider_touch(event: InputEvent) -> bool:
+	if event is InputEventScreenTouch:
+		var touch := event as InputEventScreenTouch
+		if touch.pressed:
+			if _touch_slider_finger != -1 and touch.index == _touch_slider_finger:
+				_reset_modal_touch_slider()
+			if _touch_slider_finger == -1:
+				for slider in _modal_sliders():
+					var rect := slider.get_global_rect().grow_individual(0.0, MODAL_SLIDER_TOUCH_PAD_Y, 0.0, MODAL_SLIDER_TOUCH_PAD_Y)
+					if rect.has_point(touch.position):
+						_touch_slider_target = slider
+						_touch_slider_finger = touch.index
+						_reset_touch_scroll()
+						_reset_modal_touch_cancel()
+						_apply_slider_touch_value(slider, touch.position.x)
+						if is_inside_tree() and get_viewport() != null:
+							get_viewport().set_input_as_handled()
+						return true
+			return false
+		if touch.index == _touch_slider_finger:
+			_reset_modal_touch_slider()
+			if is_inside_tree() and get_viewport() != null:
+				get_viewport().set_input_as_handled()
+			return true
+		return false
+	if event is InputEventScreenDrag:
+		var drag := event as InputEventScreenDrag
+		if drag.index != _touch_slider_finger:
+			return false
+		if _touch_slider_target == null or not is_instance_valid(_touch_slider_target) or not _touch_slider_target.is_visible_in_tree():
+			_reset_modal_touch_slider()
+			return false
+		_apply_slider_touch_value(_touch_slider_target, drag.position.x)
+		if is_inside_tree() and get_viewport() != null:
+			get_viewport().set_input_as_handled()
+		return true
+	return false
+
+
+func _modal_point_hits_interactive_control(pos: Vector2) -> bool:
+	var root := _active_modal_root()
+	if root == null or not is_instance_valid(root):
+		return false
+	var stack: Array[Node] = [root]
+	while not stack.is_empty():
+		var node: Node = stack.pop_back()
+		for child in node.get_children():
+			stack.append(child)
+		if not (node is Control):
+			continue
+		var ctrl := node as Control
+		if not ctrl.is_visible_in_tree():
+			continue
+		if ctrl is BaseButton or ctrl is Range or ctrl is LineEdit or ctrl is TextEdit \
+				or ctrl is ItemList or ctrl is TabBar or ctrl is SpinBox:
+			if ctrl.get_global_rect().grow(MODAL_INTERACTIVE_PAD_PX).has_point(pos):
+				return true
+	return false
+
+
+func _handle_modal_touch_cancel(event: InputEvent) -> bool:
+	if event is InputEventScreenDrag:
+		var drag := event as InputEventScreenDrag
+		if _modal_touch_points.has(drag.index):
+			var state: Dictionary = _modal_touch_points[drag.index]
+			var start_pos: Vector2 = state["start"]
+			var move_dist := drag.position.distance_to(start_pos)
+			state["last"] = drag.position
+			state["max_move"] = maxf(float(state["max_move"]), move_dist)
+			_modal_touch_points[drag.index] = state
+			if float(state["max_move"]) >= MODAL_TWO_FINGER_CANCEL_MAX_MOVE_PX:
+				_modal_two_finger_invalid = true
+				_modal_last_blank_tap_ms = -10000
+		return false
+	if not (event is InputEventScreenTouch):
+		return false
+	var touch := event as InputEventScreenTouch
+	if touch.pressed:
+		_modal_touch_points[touch.index] = {
+			"start": touch.position,
+			"last": touch.position,
+			"max_move": 0.0,
+		}
+		var count := _modal_touch_points.size()
+		if count == 2:
+			_modal_two_finger_active = true
+			_modal_last_blank_tap_ms = -10000
+		elif count > 2:
+			_modal_two_finger_invalid = true
+			_modal_last_blank_tap_ms = -10000
+		return false
+
+	if not _modal_touch_points.has(touch.index):
+		return false
+	var entry: Dictionary = _modal_touch_points[touch.index]
+	var max_move := maxf(float(entry["max_move"]), touch.position.distance_to(entry["start"]))
+	_modal_touch_points.erase(touch.index)
+	if max_move >= MODAL_TWO_FINGER_CANCEL_MAX_MOVE_PX:
+		_modal_two_finger_invalid = true
+
+	if _modal_two_finger_active:
+		if _modal_touch_points.is_empty():
+			var should_close := not _modal_two_finger_invalid
+			_reset_modal_touch_cancel()
+			if should_close and Callable(self, "close_topmost_modal").call():
+				if is_inside_tree() and get_viewport() != null:
+					get_viewport().set_input_as_handled()
+				return true
+		return false
+
+	if _touch_scroll_dragging or max_move >= MODAL_TWO_FINGER_CANCEL_MAX_MOVE_PX:
+		_modal_last_blank_tap_ms = -10000
+		return false
+
+	if _modal_point_hits_interactive_control(touch.position):
+		_modal_last_blank_tap_ms = -10000
+		return false
+
+	var now_ms := Time.get_ticks_msec()
+	if now_ms - _modal_last_blank_tap_ms <= MODAL_DOUBLE_TAP_WINDOW_MS \
+			and touch.position.distance_to(_modal_last_blank_tap_pos) <= MODAL_DOUBLE_TAP_MAX_DIST_PX:
+		_reset_modal_touch_cancel()
+		if Callable(self, "close_topmost_modal").call():
+			if is_inside_tree() and get_viewport() != null:
+				get_viewport().set_input_as_handled()
+			return true
+		return false
+
+	_modal_last_blank_tap_ms = now_ms
+	_modal_last_blank_tap_pos = touch.position
+	return false
+
+
 func _modal_scroll_containers() -> Array[ScrollContainer]:
 	var out: Array[ScrollContainer] = []
 	for candidate in [
@@ -924,7 +1135,7 @@ func open_title_confirm() -> void:
 		return
 	_title_confirm_root.visible = true
 	_title_confirm_open = true
-	if _title_cancel_button != null and is_inside_tree():
+	if not _touch_ui_enabled and _title_cancel_button != null and is_inside_tree():
 		_title_cancel_button.grab_focus()
 
 
@@ -1583,7 +1794,7 @@ func open_save_confirm(slot: int, pointer_pos: Vector2 = Vector2.ZERO, is_pointe
 	if _save_confirm_root != null:
 		_save_confirm_root.visible = true
 	_save_confirm_open = true
-	if is_inside_tree():
+	if not _touch_ui_enabled and is_inside_tree():
 		if is_load_mode and _save_confirm_load_btn != null:
 			_save_confirm_load_btn.grab_focus()
 		elif slot_exists and _save_confirm_cancel != null:
@@ -1676,7 +1887,7 @@ func open_quit_confirm() -> void:
 	if _quit_confirm_root != null:
 		_quit_confirm_root.visible = true
 	_quit_confirm_open = true
-	if _quit_confirm_cancel != null and is_inside_tree():
+	if not _touch_ui_enabled and _quit_confirm_cancel != null and is_inside_tree():
 		_quit_confirm_cancel.grab_focus()
 
 
@@ -2462,7 +2673,7 @@ func open_audio_settings(retail_master_pct: int, mix: Dictionary) -> void:
 	if _audio_root != null:
 		_audio_root.visible = true
 	_audio_open = true
-	if _audio_close_btn != null and is_inside_tree():
+	if not _touch_ui_enabled and _audio_close_btn != null and is_inside_tree():
 		_audio_close_btn.grab_focus()
 
 

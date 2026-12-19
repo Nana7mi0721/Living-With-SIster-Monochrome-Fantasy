@@ -418,6 +418,19 @@ func run_suite() -> bool:
 	choice.move(1)
 	if choice.selected != 2:
 		failures.append("moving down past an empty option should land on original index 2 (got %d)" % choice.selected)
+
+	# 4c. Touch mode hides default pre-selection cursor on open and restores it on keyboard/gamepad move.
+	choice.set_touch_mode(true)
+	choice.open(PackedStringArray(["Yes", "No"]), Vector2(260, 220), true, 0)
+	if choice._show_selection_cursor:
+		failures.append("touch_mode open() must hide default selection cursor")
+	choice.move(1)
+	if not choice._show_selection_cursor:
+		failures.append("move() must restore selection cursor after touch_mode open()")
+	choice.set_touch_mode(false)
+	choice.open(PackedStringArray(["Yes", "No"]), Vector2(260, 220), true, 0)
+	if not choice._show_selection_cursor:
+		failures.append("desktop open() must keep selection cursor visible")
 	choice.open(PackedStringArray(["First", "Second", ""]), Vector2(260, 220), true, 0)
 	var hidden_hit := choice.hover_at(choice.row_rects()[1].get_center())
 	if hidden_hit != 1:

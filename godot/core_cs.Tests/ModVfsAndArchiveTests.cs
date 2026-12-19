@@ -903,4 +903,98 @@ public sealed class ModVfsAndArchiveTests
             Directory.Delete(tmp, recursive: true);
         }
     }
+
+    [Fact]
+    public void ModVfs_InspectAndMount_DecodesNonUtf8Cp932AndGbkZipEntries()
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        string tmp = Path.Combine(Path.GetTempPath(), $"lwsmf_cjk_zip_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            byte[] pngMagic = { 0x89, 0x50, 0x4E, 0x47 };
+            (string fileName, int codePage, string entryPath, string lookupPath)[] cases =
+            {
+                ("cp932_mod.zip", 932, "Data/Picture/立ち絵_彩.png", "Picture/立ち絵_彩.png"),
+                ("gbk_mod.zip", 936, "Data/Picture/彩色立绘.png", "Picture/彩色立绘.png"),
+            };
+
+            foreach (var (fileName, codePage, entryPath, lookupPath) in cases)
+            {
+                string zipPath = Path.Combine(tmp, fileName);
+                Encoding enc = Encoding.GetEncoding(codePage);
+                using (var fs = new FileStream(zipPath, FileMode.CreateNew, FileAccess.Write))
+                using (var zip = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: false, entryNameEncoding: enc))
+                {
+                    ZipArchiveEntry entry = zip.CreateEntry(entryPath, CompressionLevel.NoCompression);
+                    using Stream s = entry.Open();
+                    s.Write(pngMagic, 0, pngMagic.Length);
+                }
+
+                ModZipInspectionResult inspect = ModVfs.InspectZipArchive(zipPath);
+                Assert.True(inspect.Ok, $"{fileName}: {inspect.Error}");
+                Assert.True(inspect.HasModSignature, $"{fileName}: expected mod signature");
+
+                using var vfs = new ModVfs();
+                var cfg = new ModConfigFileDto
+                {
+                    Mods = new List<ModEntryDto>
+                    {
+                        new() { Id = fileName, Name = fileName, SourcePath = fileName, Enabled = true },
+                    }
+                };
+                vfs.Mount(tmp, cfg);
+                string resolved = vfs.ResolveTextureKey(lookupPath);
+                Assert.False(string.IsNullOrEmpty(resolved), $"{fileName}: failed to resolve {lookupPath}");
+                Assert.DoesNotContain('\uFFFD', resolved);
+            }
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ModVfs_TextureBareStemFallback_ResolvesUniqueAndSkipsAmbiguous()
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), $"lwsmf_bare_stem_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            string modZip = Path.Combine(tmp, "bare.zip");
+            byte[] pngMagic = { 0x89, 0x50, 0x4E, 0x47 };
+            using (var fs = new FileStream(modZip, FileMode.CreateNew, FileAccess.Write))
+            using (var zip = new ZipArchive(fs, ZipArchiveMode.Create))
+            {
+                foreach (string rel in new[]
+                {
+                    "Data/cg/unique_color.png",
+                    "Data/Picture/dup_color.png",
+                    "Data/cg/dup_color.png",
+                })
+                {
+                    ZipArchiveEntry e = zip.CreateEntry(rel, CompressionLevel.NoCompression);
+                    using Stream s = e.Open();
+                    s.Write(pngMagic, 0, pngMagic.Length);
+                }
+            }
+
+            using var vfs = new ModVfs();
+            vfs.Mount(tmp, new ModConfigFileDto
+            {
+                Mods = new List<ModEntryDto>
+                {
+                    new() { Id = "bare", Name = "bare", SourcePath = "bare.zip", Enabled = true },
+                }
+            });
+
+            Assert.Equal("cg/unique_color.png", vfs.ResolveTextureKey("picture/unique_color.png"));
+            Assert.Equal("", vfs.ResolveTextureKey("hword/dup_color.png"));
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
 }

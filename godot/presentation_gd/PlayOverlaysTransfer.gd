@@ -50,11 +50,16 @@ func _input(event: InputEvent) -> void:
 							get_viewport().set_input_as_handled()
 						return
 	if is_modal_open():
+		if _handle_modal_slider_touch(event):
+			return
 		if _handle_modal_touch_scroll(event):
 			return
 		if event is InputEventScreenTouch and not _touch_scroll_dragging:
 			if _handle_modal_line_edit_touch(event as InputEventScreenTouch):
+				_reset_modal_touch_cancel()
 				return
+		if _handle_modal_touch_cancel(event):
+			return
 		if event is InputEventMouseButton:
 			var mb := event as InputEventMouseButton
 			if mb.button_index == MOUSE_BUTTON_RIGHT and mb.pressed:
@@ -205,6 +210,9 @@ func close_non_fault_modals() -> void:
 
 func close_topmost_modal() -> bool:
 	_hide_virtual_keyboard()
+	_reset_touch_scroll()
+	_reset_modal_touch_slider()
+	_reset_modal_touch_cancel()
 	if _safe_boot_open:
 		Callable(self, "close_safe_boot_notice").call()
 		return true

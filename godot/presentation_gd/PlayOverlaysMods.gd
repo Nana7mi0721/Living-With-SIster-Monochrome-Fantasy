@@ -174,7 +174,7 @@ func close_mods_confirm() -> void:
 	_mods_confirm_mod_name = ""
 	if _mods_confirm_root != null:
 		_mods_confirm_root.visible = false
-	if _mods_open and _mods_close_btn != null and is_inside_tree():
+	if not _touch_ui_enabled and _mods_open and _mods_close_btn != null and is_inside_tree():
 		_mods_close_btn.grab_focus()
 
 
@@ -200,7 +200,7 @@ func _open_mods_confirm(kind: String, mod_id: String = "", mod_name: String = ""
 	if _mods_confirm_root != null:
 		_mods_confirm_root.visible = true
 	_mods_confirm_open = true
-	if _mods_confirm_cancel_btn != null and is_inside_tree():
+	if not _touch_ui_enabled and _mods_confirm_cancel_btn != null and is_inside_tree():
 		_mods_confirm_cancel_btn.grab_focus()
 
 
@@ -255,7 +255,7 @@ func open_mod_manager(
 	if _mods_root != null:
 		_mods_root.visible = true
 	_mods_open = true
-	if _mods_close_btn != null and is_inside_tree():
+	if not _touch_ui_enabled and _mods_close_btn != null and is_inside_tree():
 		_mods_close_btn.grab_focus()
 
 
