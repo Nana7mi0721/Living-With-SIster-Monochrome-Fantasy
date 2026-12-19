@@ -685,8 +685,8 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             )
             fake_proc = mock.Mock(returncode=0, stdout=aapt2_output)
             with (
-                mock.patch.object(release_tui, "_find_aapt2", return_value="aapt2"),
-                mock.patch.object(release_tui.subprocess, "run", return_value=fake_proc),
+                mock.patch.object(release_tui.release_verify, "_find_aapt2", return_value="aapt2"),
+                mock.patch.object(release_tui.release_verify.subprocess, "run", return_value=fake_proc),
             ):
                 issues, meta = release_tui.verify_android_apk_icons(obfuscated_apk)
             self.assertEqual(issues, [], msg=issues)

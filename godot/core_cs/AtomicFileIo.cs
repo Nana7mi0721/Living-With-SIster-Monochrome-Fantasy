@@ -162,7 +162,7 @@ internal static class AtomicFileIo
         }
     }
 
-    private static void TryDelete(string path)
+    internal static void TryDelete(string path)
     {
         if (!File.Exists(path)) return;
         try { File.Delete(path); } catch { }

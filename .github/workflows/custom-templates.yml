@@ -236,7 +236,7 @@ jobs:
         with:
           path: |
             dist/templates/android
-          key: custom-tpl-${{ env.GODOT_RELEASE }}-android-arm64-${{ hashFiles('tools/templates/build_custom_template.py', 'tools/templates/custom_2d_mono.py') }}
+          key: custom-tpl-${{ env.GODOT_RELEASE }}-android-arm64-srcv2-${{ hashFiles('tools/templates/build_custom_template.py', 'tools/templates/custom_2d_mono.py') }}
           restore-keys: |
             custom-tpl-${{ env.GODOT_RELEASE }}-android-arm64-
 
@@ -331,7 +331,7 @@ jobs:
         with:
           path: |
             dist/templates/android
-          key: custom-tpl-${{ env.GODOT_RELEASE }}-android-arm64-${{ hashFiles('tools/templates/build_custom_template.py', 'tools/templates/custom_2d_mono.py') }}
+          key: custom-tpl-${{ env.GODOT_RELEASE }}-android-arm64-srcv2-${{ hashFiles('tools/templates/build_custom_template.py', 'tools/templates/custom_2d_mono.py') }}
 
       - name: Upload Android custom template
         if: ${{ !cancelled() && (steps.tpl-cache.outputs.cache-hit == 'true' || steps.tpl-build.outcome == 'success') }}

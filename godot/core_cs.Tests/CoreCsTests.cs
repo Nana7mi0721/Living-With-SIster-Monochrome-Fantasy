@@ -1123,6 +1123,7 @@ public sealed class CoreCsTests
                 });
                 Assert.False(vfsAssetOnly.HasActiveScriptOverrides);
                 Assert.Equal("", vfsAssetOnly.ScriptProfileHash);
+                Assert.Equal("", vfsAssetOnly.LegacyScriptProfileHash);
                 Assert.Equal(baseSave, SaveSlotStore.ResolveProfileSavePath(baseSave, vfsAssetOnly.ScriptProfileHash));
             }
 

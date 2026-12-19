@@ -124,6 +124,12 @@ public partial class GameSessionController : Node
             }
             else
             {
+                string legacyHash = vm.ModVfs?.LegacyScriptProfileHash ?? "";
+                if (!string.IsNullOrWhiteSpace(profileHash) && !string.IsNullOrWhiteSpace(legacyHash))
+                {
+                    string defaultBaseSave = DefaultSavePath("");
+                    SaveSlotStore.TryMigrateLegacyProfileDir(defaultBaseSave, profileHash, legacyHash);
+                }
                 effectiveSavePath = DefaultSavePath(profileHash);
                 _activeSaveProfile = string.IsNullOrWhiteSpace(profileHash) ? "default" : profileHash;
             }

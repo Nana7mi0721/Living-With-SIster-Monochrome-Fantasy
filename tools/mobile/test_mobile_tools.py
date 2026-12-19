@@ -2490,6 +2490,11 @@ class MobileToolsTest(unittest.TestCase):
             tpl_wf.index("Upload Android custom template"),
             tpl_wf.index("Verify Android custom template structure"),
         )
+        expected_android_cache_key = (
+            "custom-tpl-${{ env.GODOT_RELEASE }}-android-arm64-srcv2-"
+            "${{ hashFiles('tools/templates/build_custom_template.py', 'tools/templates/custom_2d_mono.py') }}"
+        )
+        self.assertEqual(tpl_wf.count(f"key: {expected_android_cache_key}"), 2)
         self.assertLess(
             tpl_wf.index("Upload iOS custom template"),
             tpl_wf.index("Smoke-build unsigned iOS IPA with custom template"),

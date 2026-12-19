@@ -93,6 +93,133 @@ internal sealed class SaveSlotStore
         return sb.ToString();
     }
 
+    /// <summary>
+    /// Copies allowlisted save files from a legacy profile directory to the current profile directory
+    /// without deleting the legacy directory or overwriting any save already present in the destination.
+    /// </summary>
+    public static bool TryMigrateLegacyProfileDir(
+        string defaultSavePath,
+        string? currentProfileHash,
+        string? legacyProfileHash)
+    {
+        if (string.IsNullOrWhiteSpace(defaultSavePath)
+            || string.IsNullOrWhiteSpace(currentProfileHash)
+            || string.IsNullOrWhiteSpace(legacyProfileHash))
+        {
+            return false;
+        }
+
+        string safeCurrent = SanitizeProfileHash(currentProfileHash);
+        string safeLegacy = SanitizeProfileHash(legacyProfileHash);
+        if (safeCurrent.Length == 0 || safeLegacy.Length == 0
+            || string.Equals(safeCurrent, safeLegacy, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        string? newDir = Path.GetDirectoryName(ResolveProfileSavePath(defaultSavePath, safeCurrent));
+        string? oldDir = Path.GetDirectoryName(ResolveProfileSavePath(defaultSavePath, safeLegacy));
+        if (string.IsNullOrEmpty(newDir) || string.IsNullOrEmpty(oldDir) || !Directory.Exists(oldDir))
+            return false;
+
+        try
+        {
+            var oldDirInfo = new DirectoryInfo(oldDir);
+            if ((oldDirInfo.Attributes & FileAttributes.ReparsePoint) != 0 || oldDirInfo.LinkTarget != null)
+                return false;
+
+            var candidates = new List<FileInfo>();
+            foreach (FileInfo fi in oldDirInfo.EnumerateFiles("*", SearchOption.TopDirectoryOnly))
+            {
+                if ((fi.Attributes & FileAttributes.ReparsePoint) != 0 || fi.LinkTarget != null)
+                    continue;
+                if (IsMigratableProfileFile(fi.Name))
+                    candidates.Add(fi);
+            }
+            if (candidates.Count == 0)
+                return false;
+
+            if (Directory.Exists(newDir))
+            {
+                var newDirInfo = new DirectoryInfo(newDir);
+                if ((newDirInfo.Attributes & FileAttributes.ReparsePoint) != 0 || newDirInfo.LinkTarget != null)
+                    return false;
+                foreach (FileInfo existing in newDirInfo.EnumerateFiles("*", SearchOption.TopDirectoryOnly))
+                {
+                    if (IsSlotSaveFile(existing.Name))
+                        return false;
+                }
+            }
+            else
+            {
+                Directory.CreateDirectory(newDir);
+            }
+
+            int copied = 0;
+            foreach (FileInfo src in candidates)
+            {
+                string destPath = Path.Combine(newDir, src.Name);
+                if (File.Exists(destPath))
+                    continue;
+                if (TryCopyFileAtomicNoOverwrite(src.FullName, destPath))
+                    copied++;
+            }
+            return copied > 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsSlotSaveFile(string fileName)
+    {
+        if (string.Equals(fileName, "quicksave.json", PathComparison))
+            return true;
+        return fileName.StartsWith("save_", PathComparison) && fileName.EndsWith(".json", PathComparison);
+    }
+
+    private static bool IsMigratableProfileFile(string fileName)
+    {
+        if (IsSlotSaveFile(fileName))
+            return true;
+        if (string.Equals(fileName, "quicksave.json.bak", PathComparison)
+            || string.Equals(fileName, "System.json", PathComparison)
+            || string.Equals(fileName, "System.json.bak", PathComparison)
+            || string.Equals(fileName, "language.json", PathComparison)
+            || string.Equals(fileName, "bg_resume.json", PathComparison))
+        {
+            return true;
+        }
+        return fileName.StartsWith("save_", PathComparison) && fileName.EndsWith(".json.bak", PathComparison);
+    }
+
+    private static bool TryCopyFileAtomicNoOverwrite(string srcPath, string destPath)
+    {
+        string tempPath = $"{destPath}.migrate.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            using (var input = new FileStream(srcPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var output = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                input.CopyTo(output);
+                output.Flush(true);
+            }
+            if (File.Exists(destPath))
+            {
+                AtomicFileIo.TryDelete(tempPath);
+                return false;
+            }
+            File.Move(tempPath, destPath, overwrite: false);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            AtomicFileIo.TryDelete(tempPath);
+            return false;
+        }
+    }
+
     public bool HasSave
     {
         get

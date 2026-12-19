@@ -997,4 +997,175 @@ public sealed class ModVfsAndArchiveTests
             Directory.Delete(tmp, recursive: true);
         }
     }
+
+    [Fact]
+    public void ScriptProfileHash_IsStableAcrossMetadataAndFormButSensitiveToContent()
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), $"lwsmf_prof_hash_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            byte[] cePayload = new byte[128];
+            for (int i = 0; i < cePayload.Length; i++)
+                cePayload[i] = (byte)(i & 0xFF);
+            byte[] mapPayload = [0x4D, 0x41, 0x50, 0x00, 0x11, 0x22, 0x33, 0x44];
+
+            string zipPath = Path.Combine(tmp, "fffox_a.zip");
+            using (var zip = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+            {
+                WriteZipEntry(zip, "Data/BasicData/CommonEvent.dat", cePayload);
+                WriteZipEntry(zip, "Data/MapData/Map001.mps", mapPayload);
+            }
+            File.SetLastWriteTimeUtc(zipPath, new DateTime(2025, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+
+            string dirPath = Path.Combine(tmp, "fffox_unpacked");
+            string ceDirPath = Path.Combine(dirPath, "Data", "BasicData", "CommonEvent.dat");
+            string mapDirPath = Path.Combine(dirPath, "Data", "MapData", "Map001.mps");
+            Directory.CreateDirectory(Path.GetDirectoryName(ceDirPath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(mapDirPath)!);
+            File.WriteAllBytes(ceDirPath, cePayload);
+            File.WriteAllBytes(mapDirPath, mapPayload);
+            File.SetLastWriteTimeUtc(ceDirPath, new DateTime(2026, 6, 15, 12, 30, 0, DateTimeKind.Utc));
+            File.SetLastWriteTimeUtc(mapDirPath, new DateTime(2026, 6, 16, 8, 0, 0, DateTimeKind.Utc));
+
+            string assetZip = Path.Combine(tmp, "pure_asset.zip");
+            using (var zip = ZipFile.Open(assetZip, ZipArchiveMode.Create))
+            {
+                WriteZipEntry(zip, "Data/Picture/title.png", [0x89, 0x50, 0x4E, 0x47]);
+            }
+
+            string zipHash;
+            string legacyZipHash;
+            using (var vfsZip = new ModVfs())
+            {
+                vfsZip.Mount(tmp, new ModConfigFileDto
+                {
+                    Mods = [new() { Id = "fffox_a", Name = "FFFox A", SourcePath = "fffox_a.zip", Enabled = true, Order = 1 }],
+                });
+                zipHash = vfsZip.ScriptProfileHash;
+                legacyZipHash = vfsZip.LegacyScriptProfileHash;
+            }
+
+            Assert.Equal(16, zipHash.Length);
+            Assert.Matches("^[0-9a-f]{16}$", zipHash);
+            Assert.Equal(16, legacyZipHash.Length);
+            Assert.NotEqual(zipHash, legacyZipHash);
+
+            // Different ModId, unpacked dir form, and different mtimes yield identical content hash.
+            using (var vfsDir = new ModVfs())
+            {
+                vfsDir.Mount(tmp, new ModConfigFileDto
+                {
+                    Mods = [new() { Id = "fffox_b", Name = "FFFox B", SourcePath = "fffox_unpacked", Enabled = true, Order = 5 }],
+                });
+                Assert.Equal(zipHash, vfsDir.ScriptProfileHash);
+                Assert.NotEqual(legacyZipHash, vfsDir.LegacyScriptProfileHash);
+            }
+
+            // Adding a pure-asset Mod on top leaves ScriptProfileHash unchanged.
+            using (var vfsWithAsset = new ModVfs())
+            {
+                vfsWithAsset.Mount(tmp, new ModConfigFileDto
+                {
+                    Mods =
+                    [
+                        new() { Id = "fffox_a", Name = "FFFox A", SourcePath = "fffox_a.zip", Enabled = true, Order = 1 },
+                        new() { Id = "daseson", Name = "Asset", SourcePath = "pure_asset.zip", Enabled = true, Order = 2 },
+                    ],
+                });
+                Assert.Equal(zipHash, vfsWithAsset.ScriptProfileHash);
+            }
+
+            // Flipping a single byte while keeping file size identical must produce a different hash.
+            byte[] mutatedCe = (byte[])cePayload.Clone();
+            mutatedCe[64] ^= 0x01;
+            File.WriteAllBytes(ceDirPath, mutatedCe);
+            using (var vfsMutCe = new ModVfs())
+            {
+                vfsMutCe.Mount(tmp, new ModConfigFileDto
+                {
+                    Mods = [new() { Id = "fffox_b", Name = "FFFox B", SourcePath = "fffox_unpacked", Enabled = true, Order = 5 }],
+                });
+                Assert.NotEqual(zipHash, vfsMutCe.ScriptProfileHash);
+            }
+
+            File.WriteAllBytes(ceDirPath, cePayload);
+            byte[] mutatedMap = (byte[])mapPayload.Clone();
+            mutatedMap[5] ^= 0x01;
+            File.WriteAllBytes(mapDirPath, mutatedMap);
+            using (var vfsMutMap = new ModVfs())
+            {
+                vfsMutMap.Mount(tmp, new ModConfigFileDto
+                {
+                    Mods = [new() { Id = "fffox_b", Name = "FFFox B", SourcePath = "fffox_unpacked", Enabled = true, Order = 5 }],
+                });
+                Assert.NotEqual(zipHash, vfsMutMap.ScriptProfileHash);
+            }
+
+            // Pure-asset Mod only yields empty current and legacy hashes.
+            using (var vfsAssetOnly = new ModVfs())
+            {
+                vfsAssetOnly.Mount(tmp, new ModConfigFileDto
+                {
+                    Mods = [new() { Id = "daseson", Name = "Asset", SourcePath = "pure_asset.zip", Enabled = true, Order = 1 }],
+                });
+                Assert.Equal("", vfsAssetOnly.ScriptProfileHash);
+                Assert.Equal("", vfsAssetOnly.LegacyScriptProfileHash);
+            }
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SaveSlotStore_TryMigrateLegacyProfileDir_CopiesWithoutOverwritingAndIsIdempotent()
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), $"lwsmf_prof_mig_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            string baseSave = Path.Combine(tmp, "save_01.json");
+            string legacyHash = "1111111111111111";
+            string currentHash = "2222222222222222";
+            string oldDir = Path.GetDirectoryName(SaveSlotStore.ResolveProfileSavePath(baseSave, legacyHash))!;
+            string newDir = Path.GetDirectoryName(SaveSlotStore.ResolveProfileSavePath(baseSave, currentHash))!;
+
+            // Missing oldDir or identical hashes return false.
+            Assert.False(SaveSlotStore.TryMigrateLegacyProfileDir(baseSave, currentHash, legacyHash));
+            Assert.False(SaveSlotStore.TryMigrateLegacyProfileDir(baseSave, currentHash, currentHash));
+            Assert.False(SaveSlotStore.TryMigrateLegacyProfileDir(baseSave, "", legacyHash));
+
+            Directory.CreateDirectory(oldDir);
+            File.WriteAllText(Path.Combine(oldDir, "save_01.json"), "{\"slot\":1}", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(oldDir, "save_01.json.bak"), "{\"slot\":1,\"bak\":true}", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(oldDir, "System.json"), "{\"sys\":true}", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(oldDir, "ignored.txt"), "skip", Encoding.UTF8);
+
+            // First migration copies allowlisted files and preserves oldDir.
+            Assert.True(SaveSlotStore.TryMigrateLegacyProfileDir(baseSave, currentHash, legacyHash));
+            Assert.Equal("{\"slot\":1}", File.ReadAllText(Path.Combine(newDir, "save_01.json"), Encoding.UTF8));
+            Assert.Equal("{\"slot\":1,\"bak\":true}", File.ReadAllText(Path.Combine(newDir, "save_01.json.bak"), Encoding.UTF8));
+            Assert.Equal("{\"sys\":true}", File.ReadAllText(Path.Combine(newDir, "System.json"), Encoding.UTF8));
+            Assert.False(File.Exists(Path.Combine(newDir, "ignored.txt")));
+            Assert.True(File.Exists(Path.Combine(oldDir, "save_01.json")));
+
+            // Calling again is idempotent and returns false without overwriting newDir.
+            File.WriteAllText(Path.Combine(newDir, "save_01.json"), "{\"slot\":999}", Encoding.UTF8);
+            Assert.False(SaveSlotStore.TryMigrateLegacyProfileDir(baseSave, currentHash, legacyHash));
+            Assert.Equal("{\"slot\":999}", File.ReadAllText(Path.Combine(newDir, "save_01.json"), Encoding.UTF8));
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    private static void WriteZipEntry(ZipArchive zip, string entryName, byte[] payload)
+    {
+        ZipArchiveEntry entry = zip.CreateEntry(entryName, CompressionLevel.NoCompression);
+        using Stream stream = entry.Open();
+        stream.Write(payload, 0, payload.Length);
+    }
 }

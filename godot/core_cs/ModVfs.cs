@@ -258,6 +258,7 @@ public sealed class ModVfs : IDisposable
     private readonly List<FileRecord> _fontRecords = new();
     private FileRecord? _primaryFont;
     private string _scriptProfileHash = "";
+    private string _legacyScriptProfileHash = "";
     private long _embeddedWolfMemoryBytes;
     private bool _disposed;
 
@@ -284,6 +285,12 @@ public sealed class ModVfs : IDisposable
     public string ScriptProfileHash
     {
         get { lock (_gate) return _scriptProfileHash; }
+    }
+
+    /// <summary>Legacy metadata-based profile hash (v1) retained only for one-time save migration discovery.</summary>
+    public string LegacyScriptProfileHash
+    {
+        get { lock (_gate) return _legacyScriptProfileHash; }
     }
 
     public IReadOnlyList<string> MountErrors
@@ -440,7 +447,8 @@ public sealed class ModVfs : IDisposable
                 }
             }
 
-            _scriptProfileHash = ComputeScriptProfileHashUnsafe();
+            _scriptProfileHash = ComputeScriptProfileHashV2Unsafe();
+            _legacyScriptProfileHash = ComputeLegacyScriptProfileHashV1Unsafe();
         }
     }
 
@@ -999,6 +1007,7 @@ public sealed class ModVfs : IDisposable
         _fontRecords.Clear();
         _primaryFont = null;
         _scriptProfileHash = "";
+        _legacyScriptProfileHash = "";
         _embeddedWolfMemoryBytes = 0;
     }
 
@@ -1381,19 +1390,46 @@ public sealed class ModVfs : IDisposable
         }
     }
 
-    private string ComputeScriptProfileHashUnsafe()
+    private string ComputeScriptProfileHashV2Unsafe()
     {
-        var activeScriptRecords = new List<FileRecord>();
-        foreach (var kv in _files)
-        {
-            if (IsScriptOverridePath(kv.Key))
-                activeScriptRecords.Add(kv.Value);
-        }
-
+        List<FileRecord> activeScriptRecords = CollectActiveScriptRecordsUnsafe();
         if (activeScriptRecords.Count == 0)
             return "";
 
-        activeScriptRecords.Sort((a, b) => string.CompareOrdinal(a.LogicalPath, b.LogicalPath));
+        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hasher.AppendData(Encoding.UTF8.GetBytes("lwsmf-script-profile-v2\n"));
+
+        Span<byte> sizeBuf = stackalloc byte[8];
+        Span<byte> zeroByte = [0];
+        foreach (FileRecord rec in activeScriptRecords)
+        {
+            hasher.AppendData(Encoding.UTF8.GetBytes(rec.LogicalPath));
+            hasher.AppendData(zeroByte);
+            BinaryPrimitives.WriteInt64LittleEndian(sizeBuf, rec.SizeBytes);
+            hasher.AppendData(sizeBuf);
+
+            byte[]? content = ReadRecordBytes(rec);
+            if (content != null)
+            {
+                byte[] fileDigest = SHA256.HashData(content);
+                hasher.AppendData(fileDigest);
+            }
+            else
+            {
+                _mountErrors.Add($"ModVfs: failed to read script entry '{rec.LogicalPath}' while computing profile hash.");
+                hasher.AppendData(Encoding.UTF8.GetBytes("<unreadable>"));
+            }
+        }
+
+        byte[] digest = hasher.GetHashAndReset();
+        return Convert.ToHexString(digest, 0, 8).ToLowerInvariant();
+    }
+
+    private string ComputeLegacyScriptProfileHashV1Unsafe()
+    {
+        List<FileRecord> activeScriptRecords = CollectActiveScriptRecordsUnsafe();
+        if (activeScriptRecords.Count == 0)
+            return "";
 
         var sb = new StringBuilder(512);
         sb.Append("lwsmf-script-profile-v1\n");
@@ -1417,6 +1453,18 @@ public sealed class ModVfs : IDisposable
 
         byte[] digest = SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()));
         return Convert.ToHexString(digest, 0, 8).ToLowerInvariant();
+    }
+
+    private List<FileRecord> CollectActiveScriptRecordsUnsafe()
+    {
+        var activeScriptRecords = new List<FileRecord>();
+        foreach (var kv in _files)
+        {
+            if (IsScriptOverridePath(kv.Key))
+                activeScriptRecords.Add(kv.Value);
+        }
+        activeScriptRecords.Sort((a, b) => string.CompareOrdinal(a.LogicalPath, b.LogicalPath));
+        return activeScriptRecords;
     }
 
     private FileRecord? MatchPreferredFontUnsafe(string preferredFontName)
