@@ -2511,6 +2511,24 @@ class MobileToolsTest(unittest.TestCase):
         self.assertIn("new sln --format sln --name Lwsmf --output godot", tpl_wf)
         self.assertIn("rm -f godot/Lwsmf.sln godot/Lwsmf.slnx", tpl_wf)
         self.assertNotIn("--import --quit || true", tpl_wf)
+        self.assertEqual(tpl_wf.count("uses: actions/cache/restore@v5"), 3)
+        self.assertEqual(tpl_wf.count("uses: actions/cache/save@v5"), 3)
+        self.assertLess(
+            tpl_wf.index("Upload Windows custom template"),
+            tpl_wf.index("Smoke-export Windows Desktop with custom template"),
+        )
+        self.assertLess(
+            tpl_wf.index("Upload Android custom template"),
+            tpl_wf.index("Verify Android custom template structure"),
+        )
+        self.assertLess(
+            tpl_wf.index("Upload iOS custom template"),
+            tpl_wf.index("Smoke-build unsigned iOS IPA with custom template"),
+        )
+        self.assertIn("actions: read", ios_wf)
+        self.assertIn("lwsmf-custom-template-ios-arm64", ios_wf)
+        self.assertIn("NoAuthCrossHostRedirect", ios_wf)
+        self.assertIn("IOS_TEMPLATE_ARTIFACT_FALLBACK_OK", ios_wf)
 
         ci_wf = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         for target in (
@@ -3412,6 +3430,45 @@ class MobileToolsTest(unittest.TestCase):
         convert_bat = (REPO_ROOT / "converter/convert.bat").read_text(encoding="utf-8")
         self.assertIn("sys.version_info >= (3, 10)", convert_bat)
         self.assertIn("Microsoft Store", convert_bat)
+
+    def test_github_ios_ci_split_dispatch_and_wait_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            fake_ipa = out_dir / "LWSMF-0.1.2-ios-arm64.ipa"
+            fake_ipa.write_bytes(b"PK\x03\x04")
+            client = mock.Mock()
+            client.repo = "owner/repo"
+            client.canonicalize_repo.return_value = "owner/repo"
+            client.list_workflow_runs.side_effect = [
+                [{"id": 100, "created_at": "2026-12-18T00:00:00Z"}],
+                [{"id": 101, "created_at": "2099-01-01T00:00:00Z", "html_url": "https://example.invalid/run/101"}],
+            ]
+            client.request_json.side_effect = [
+                (200, {"id": 101, "status": "in_progress", "conclusion": None, "html_url": "https://example.invalid/run/101"}),
+                (200, {"id": 101, "status": "completed", "conclusion": "success", "html_url": "https://example.invalid/run/101"}),
+            ]
+            with (
+                mock.patch.object(github_ios_ci.time, "sleep"),
+                mock.patch.object(github_ios_ci, "download_run_ipa", return_value=fake_ipa) as dl_mock,
+            ):
+                rid, url = github_ios_ci.dispatch_ios_ipa_run(client, "master", "0.1.2", poll_interval=5, timeout_seconds=30)
+                self.assertEqual(rid, 101)
+                self.assertEqual(url, "https://example.invalid/run/101")
+                client.dispatch_workflow.assert_called_once()
+
+                got_ipa, waited_rid = github_ios_ci.wait_and_download_ios_ipa(
+                    client, rid, "0.1.2", out_dir, poll_interval=5, timeout_seconds=60
+                )
+                self.assertEqual(got_ipa, fake_ipa)
+                self.assertEqual(waited_rid, 101)
+                dl_mock.assert_called_once_with(client, 101, "0.1.2", out_dir)
+
+            with (
+                mock.patch.object(github_ios_ci, "detect_git_repo_and_branch", return_value=("owner/repo", "master")),
+                mock.patch.object(github_ios_ci, "select_working_client", return_value=(client, "env")),
+            ):
+                rc_bad = github_ios_ci.main(["--wait-run-id", "0", "--version", "0.1.2"])
+                self.assertEqual(rc_bad, 2)
 
 
 if __name__ == "__main__":

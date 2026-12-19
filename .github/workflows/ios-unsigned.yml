@@ -11,6 +11,7 @@ on:
 # Action pinning policy: official GitHub actions/* track major tags; third-party actions pin full commit SHAs.
 permissions:
   contents: read
+  actions: read
 
 env:
   DOTNET_CLI_TELEMETRY_OPTOUT: 1
@@ -94,11 +95,99 @@ jobs:
         env:
           CACHE_HIT: ${{ steps.custom-ios-tpl.outputs.cache-hit }}
           CACHE_MATCHED_KEY: ${{ steps.custom-ios-tpl.outputs.cache-matched-key }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
           echo "custom-ios-tpl cache-hit=$CACHE_HIT cache-matched-key=$CACHE_MATCHED_KEY"
           if [ ! -f dist/templates/ios/ios.zip ]; then
-            echo "ERROR: custom iOS template cache is missing; run custom-templates.yml first" >&2
+            echo "custom iOS template cache missed; attempting fallback from latest custom-templates.yml artifact"
+            "$PYTHON_BIN" - <<'PY'
+          import json
+          import os
+          import shutil
+          import urllib.parse
+          import urllib.request
+          import zipfile
+          from pathlib import Path
+
+          MAX_TEMPLATE_BYTES = 2 * 1024 * 1024 * 1024
+          repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+          token = os.environ.get("GH_TOKEN", "").strip()
+          if not repo or not token:
+              print("artifact fallback unavailable: missing GITHUB_REPOSITORY or GH_TOKEN")
+              raise SystemExit(0)
+
+          class NoAuthCrossHostRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if redirected is None:
+                      return None
+                  old_host = (urllib.parse.urlsplit(req.full_url).hostname or "").lower()
+                  new_host = (urllib.parse.urlsplit(newurl).hostname or "").lower()
+                  if old_host != new_host:
+                      for hdr in ("Authorization", "authorization"):
+                          redirected.headers.pop(hdr, None)
+                          redirected.unredirected_hdrs.pop(hdr, None)
+                  return redirected
+
+          opener = urllib.request.build_opener(NoAuthCrossHostRedirect())
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "Authorization": f"Bearer {token}",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+
+          def get_json(url: str) -> dict:
+              req = urllib.request.Request(url, headers=headers)
+              with opener.open(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          runs_url = f"https://api.github.com/repos/{repo}/actions/workflows/custom-templates.yml/runs?status=success&per_page=20"
+          runs = get_json(runs_url).get("workflow_runs") or []
+          artifact_url = ""
+          artifact_run_id = None
+          for run in runs:
+              run_id = run.get("id")
+              if not run_id:
+                  continue
+              arts = get_json(f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=50").get("artifacts") or []
+              for art in arts:
+                  if art.get("name") == "lwsmf-custom-template-ios-arm64" and not art.get("expired"):
+                      artifact_url = str(art.get("archive_download_url") or "")
+                      artifact_run_id = run_id
+                      break
+              if artifact_url:
+                  break
+
+          if not artifact_url:
+              print("no non-expired lwsmf-custom-template-ios-arm64 artifact found")
+              raise SystemExit(0)
+
+          out_dir = Path("dist/templates/ios")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          tmp_zip = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "ios-template-artifact.zip"
+          req = urllib.request.Request(artifact_url, headers=headers)
+          with opener.open(req, timeout=300) as resp, tmp_zip.open("wb") as out_fh:
+              shutil.copyfileobj(resp, out_fh, length=1024 * 1024)
+
+          target = out_dir / "ios.zip"
+          with zipfile.ZipFile(tmp_zip, "r") as zf:
+              if "ios.zip" not in zf.namelist():
+                  raise SystemExit("fallback artifact zip does not contain ios.zip")
+              info = zf.getinfo("ios.zip")
+              if info.file_size <= 0 or info.file_size > MAX_TEMPLATE_BYTES:
+                  raise SystemExit(f"fallback ios.zip size out of bounds: {info.file_size}")
+              tmp_target = out_dir / ".ios.zip.tmp"
+              with zf.open(info, "r") as src_fh, tmp_target.open("wb") as dst_fh:
+                  shutil.copyfileobj(src_fh, dst_fh, length=1024 * 1024)
+              tmp_target.replace(target)
+          tmp_zip.unlink(missing_ok=True)
+          print(f"IOS_TEMPLATE_ARTIFACT_FALLBACK_OK run_id={artifact_run_id} bytes={target.stat().st_size}")
+          PY
+          fi
+          if [ ! -f dist/templates/ios/ios.zip ]; then
+            echo "ERROR: custom iOS template cache is missing (and artifact fallback found none); run custom-templates.yml first" >&2
             exit 1
           fi
           "$PYTHON_BIN" - <<'PY'

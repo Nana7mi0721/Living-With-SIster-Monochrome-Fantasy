@@ -56,7 +56,7 @@ jobs:
 
       - name: Restore custom template cache
         id: tpl-cache
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         with:
           path: |
             dist/templates/windows
@@ -82,12 +82,30 @@ jobs:
           fetch-depth: 1
 
       - name: Build Windows 2D/GLES3+Mono release template
+        id: tpl-build
         if: steps.tpl-cache.outputs.cache-hit != 'true'
         run: |
           python tools/templates/build_custom_template.py `
             --platform windows `
             --godot-src godot-src `
             --out dist/templates/windows
+
+      - name: Save Windows custom template cache
+        if: ${{ !cancelled() && steps.tpl-build.outcome == 'success' }}
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            dist/templates/windows
+          key: custom-tpl-${{ env.GODOT_RELEASE }}-windows-x86_64-${{ hashFiles('tools/templates/build_custom_template.py', 'tools/templates/custom_2d_mono.py') }}
+
+      - name: Upload Windows custom template
+        if: ${{ !cancelled() && (steps.tpl-cache.outputs.cache-hit == 'true' || steps.tpl-build.outcome == 'success') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: lwsmf-custom-template-windows-x86_64
+          path: dist/templates/windows/windows_release_x86_64.exe
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Download Godot 4.7.2 Mono editor & base templates for export smoke test
         shell: bash
@@ -161,14 +179,6 @@ jobs:
           test -f godot/build/release/Lwsmf.exe
           godot/build/release/Lwsmf.exe --headless --quit
 
-      - name: Upload Windows custom template
-        uses: actions/upload-artifact@v4
-        with:
-          name: lwsmf-custom-template-windows-x86_64
-          path: dist/templates/windows/windows_release_x86_64.exe
-          if-no-files-found: error
-          retention-days: 30
-
   build-android:
     name: Build Android arm64 2D/GLES3+Mono Template
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'android'
@@ -222,7 +232,7 @@ jobs:
 
       - name: Restore custom template cache
         id: tpl-cache
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         with:
           path: |
             dist/templates/android
@@ -248,12 +258,30 @@ jobs:
           fetch-depth: 1
 
       - name: Build Android arm64 2D/GLES3+Mono release template
+        id: tpl-build
         if: steps.tpl-cache.outputs.cache-hit != 'true'
         run: |
           python3 tools/templates/build_custom_template.py \
             --platform android \
             --godot-src godot-src \
             --out dist/templates/android
+
+      - name: Save Android custom template cache
+        if: ${{ !cancelled() && steps.tpl-build.outcome == 'success' }}
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            dist/templates/android
+          key: custom-tpl-${{ env.GODOT_RELEASE }}-android-arm64-${{ hashFiles('tools/templates/build_custom_template.py', 'tools/templates/custom_2d_mono.py') }}
+
+      - name: Upload Android custom template
+        if: ${{ !cancelled() && (steps.tpl-cache.outputs.cache-hit == 'true' || steps.tpl-build.outcome == 'success') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: lwsmf-custom-template-android-arm64
+          path: dist/templates/android/android_release.apk
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Verify Android custom template structure
         shell: bash
@@ -276,14 +304,6 @@ jobs:
                   raise SystemExit(f"ERROR: {target} inside {apk} is empty")
               print(f"ANDROID_TEMPLATE_VERIFY_OK apk={apk} bytes={apk.stat().st_size} lib_bytes={info.file_size}")
           PY
-
-      - name: Upload Android custom template
-        uses: actions/upload-artifact@v4
-        with:
-          name: lwsmf-custom-template-android-arm64
-          path: dist/templates/android/android_release.apk
-          if-no-files-found: error
-          retention-days: 30
 
   build-ios:
     name: Build iOS arm64 2D/GLES3+Mono Template
@@ -318,7 +338,7 @@ jobs:
 
       - name: Restore custom template cache
         id: tpl-cache
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         with:
           path: |
             dist/templates/ios
@@ -364,6 +384,7 @@ jobs:
           fetch-depth: 1
 
       - name: Build iOS arm64 2D/GLES3+Mono release template
+        id: tpl-build
         if: steps.tpl-cache.outputs.cache-hit != 'true'
         run: |
           "$PYTHON_BIN" tools/templates/build_custom_template.py \
@@ -371,6 +392,23 @@ jobs:
             --godot-src godot-src \
             --base-ios-zip "$BASE_IOS_ZIP" \
             --out dist/templates/ios
+
+      - name: Save iOS custom template cache
+        if: ${{ !cancelled() && steps.tpl-build.outcome == 'success' }}
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            dist/templates/ios
+          key: custom-tpl-${{ env.GODOT_RELEASE }}-ios-arm64-${{ hashFiles('tools/templates/build_custom_template.py', 'tools/templates/custom_2d_mono.py') }}
+
+      - name: Upload iOS custom template
+        if: ${{ !cancelled() && (steps.tpl-cache.outputs.cache-hit == 'true' || steps.tpl-build.outcome == 'success') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: lwsmf-custom-template-ios-arm64
+          path: dist/templates/ios/ios.zip
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Verify iOS custom template structure
         shell: bash
@@ -405,11 +443,3 @@ jobs:
             --unsigned \
             --allow-placeholder \
             --force
-
-      - name: Upload iOS custom template
-        uses: actions/upload-artifact@v4
-        with:
-          name: lwsmf-custom-template-ios-arm64
-          path: dist/templates/ios/ios.zip
-          if-no-files-found: error
-          retention-days: 30

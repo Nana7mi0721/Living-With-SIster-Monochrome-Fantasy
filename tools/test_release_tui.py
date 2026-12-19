@@ -781,6 +781,46 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             )
             self.assertFalse(any("Keystore 密码" in blocker for blocker in preflight_blockers))
 
+            # debug.keystore with androiddebugkey skips the password prompt and readiness blocker.
+            dbg_ks = root / "debug.keystore"
+            dbg_ks.write_bytes(b"ks")
+            cfg_dbg_ks = release_tui.ReleaseConfig(
+                version="0.1.2",
+                android_mode="release",
+                android_keystore=str(dbg_ks),
+                android_ks_user="androiddebugkey",
+                allow_placeholder_icons=True,
+            )
+            self.assertFalse(
+                any("Keystore 密码" in blocker for blocker in release_tui.validate_target_readiness("android", cfg_dbg_ks, fake_env))
+            )
+            with (
+                mock.patch.object(release_tui, "collect_environment", return_value=fake_env),
+                mock.patch.object(release_tui, "prompt_secret") as dbg_secret_mock,
+                mock.patch.object(release_tui, "prompt_yes_no", return_value=True),
+                mock.patch.object(release_tui, "run_streaming_command", return_value=(0, 0.1)) as dbg_run_mock,
+                mock.patch.object(release_tui, "show_dist_artifacts"),
+                mock.patch.object(ui, "print"),
+                mock.patch.dict(os.environ, {"LWSMF_ANDROID_KS_PASS": "", "LWSMF_ANDROID_KEY_PASS": ""}, clear=False),
+            ):
+                rc_dbg_ks = release_tui.execute_targets(["android"], cfg_dbg_ks, root, ui)
+            self.assertEqual(rc_dbg_ks, 0)
+            dbg_secret_mock.assert_not_called()
+            dbg_run_mock.assert_called_once()
+            self.assertNotIn("LWSMF_ANDROID_KS_PASS", dbg_run_mock.call_args.args[1])
+
+    def test_win32_masked_secret_echoes_asterisks_and_ignores_special_keys(self) -> None:
+        stream = io.StringIO()
+        keys = iter(["a", "b", "\xe0", "K", "\x16", "\b", "c", "\x7f", "d", "\r"])
+        result = release_tui._read_masked_secret_win32("pwd: ", lambda: next(keys), stream)
+        self.assertEqual(result, "ad")
+        self.assertEqual(stream.getvalue(), "pwd: **\b \b*\b \b*\n")
+
+        with self.assertRaises(KeyboardInterrupt):
+            release_tui._read_masked_secret_win32("p: ", lambda: "\x03", io.StringIO())
+        with self.assertRaises(EOFError):
+            release_tui._read_masked_secret_win32("p: ", lambda: "\x1a", io.StringIO())
+
     def test_android_signing_menu_never_persists_release_without_keystore(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1131,8 +1171,12 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             fetched_ipa = root / "work/out/ios_ci/0.1.1/LWSMF-0.1.1-ios-arm64.ipa"
             seen_steps: list[tuple[str, list[str]]] = []
 
+            def fake_dispatch(_repo_root: Path, _cfg: release_tui.ReleaseConfig, _ui: release_tui.UI, **kwargs: object) -> int:
+                seen_steps.append(("ios-ci-dispatch", [str(kwargs.get("ref"))]))
+                return 777
+
             def fake_acquire(_repo_root: Path, _cfg: release_tui.ReleaseConfig, _ui: release_tui.UI, **kwargs: object) -> Path:
-                seen_steps.append(("ios-ci", [str(kwargs.get("mode")), str(kwargs.get("ref"))]))
+                seen_steps.append(("ios-ci-wait", [str(kwargs.get("mode")), str(kwargs.get("run_id"))]))
                 fetched_ipa.parent.mkdir(parents=True, exist_ok=True)
                 fetched_ipa.write_bytes(b"PK\x03\x04ci-ipa")
                 return fetched_ipa
@@ -1151,6 +1195,7 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                 mock.patch.object(release_tui, "CONFIG_PATH", cfg_file),
                 mock.patch.object(release_tui, "collect_environment", return_value=fake_env),
                 mock.patch.object(release_tui, "ensure_shared_lossless_media_pak", return_value=shared_pak),
+                mock.patch.object(release_tui, "dispatch_ios_ipa_via_ci", side_effect=fake_dispatch),
                 mock.patch.object(release_tui, "acquire_ios_ipa_via_ci", side_effect=fake_acquire),
                 mock.patch.object(release_tui, "run_streaming_command", side_effect=fake_run),
                 mock.patch.object(release_tui, "show_dist_artifacts"),
@@ -1166,15 +1211,19 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                 )
 
             self.assertEqual(rc, 0)
-            self.assertEqual([label for label, _ in seen_steps], ["WINDOWS 发包", "ANDROID 发包", "ios-ci", "IOS 发包"])
-            self.assertEqual(seen_steps[2][1], ["trigger", "master"])
-            ios_cmd = seen_steps[3][1]
+            self.assertEqual(
+                [label for label, _ in seen_steps],
+                ["ios-ci-dispatch", "WINDOWS 发包", "ANDROID 发包", "ios-ci-wait", "IOS 发包"],
+            )
+            self.assertEqual(seen_steps[0][1], ["master"])
+            self.assertEqual(seen_steps[3][1], ["wait", "777"])
+            ios_cmd = seen_steps[4][1]
             self.assertIn(str(fetched_ipa), ios_cmd)
             self.assertIn(str(shared_pak), ios_cmd)
             self.assertTrue((root / "dist/ios/0.1.1/SHA256SUMS.txt").is_file())
             self.assertEqual(release_tui.load_config(cfg_file).ios_engine_ipa, str(fetched_ipa))
 
-            # Interactive menu choice "1" must invoke execute_targets with trigger_ios_ci=True.
+            # Interactive menu choice "1" must invoke execute_targets with trigger_ios_ci=True and verify_after=True.
             with (
                 mock.patch.object(release_tui, "CONFIG_PATH", cfg_file),
                 mock.patch.object(release_tui, "collect_environment", return_value=fake_env),
@@ -1188,6 +1237,106 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             ):
                 self.assertEqual(release_tui.interactive_loop(root), 0)
             self.assertTrue(exec_mock.call_args.kwargs.get("trigger_ios_ci"))
+            self.assertTrue(exec_mock.call_args.kwargs.get("verify_after"))
+
+    def test_extract_failure_diagnostics_prioritizes_gradle_over_msbuild_copy_noise(self) -> None:
+        lines = [
+            "FAILURE: Build failed with an exception.",
+            "* What went wrong:",
+            "Execution failed for task ':packageMonoRelease'.",
+            "> com.android.ide.common.signing.KeytoolException: keystore password was incorrect",
+            "* Try:",
+            "=== msbuild_log diagnostics (x) ===",
+            "\tCopy: copying System.dll",
+            "=== end msbuild_log diagnostics ===",
+            "RUN_GODOT_HEADLESS_FAIL cmd=x rc=1 reason=export",
+        ]
+        diag = release_tui.extract_failure_diagnostics(lines)
+        joined = "\n".join(diag)
+        self.assertIn("KeytoolException: keystore password was incorrect", joined)
+        self.assertIn("RUN_GODOT_HEADLESS_FAIL", joined)
+        self.assertNotIn("copying System.dll", joined)
+
+        with_cs_error = [*lines[:6], "Program.cs(1,1): error CS0103: missing", *lines[7:]]
+        diag_cs = release_tui.extract_failure_diagnostics(with_cs_error)
+        self.assertIn("error CS0103: missing", "\n".join(diag_cs))
+
+    def test_execute_targets_verify_after_runs_only_on_success(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            win_tpl = root / "win.exe"
+            win_tpl.write_bytes(b"MZ")
+            fake_env = {
+                "game_data_ok": True,
+                "projects_ok": True,
+                "media_pak": {"exists": True, "bytes": 100, "entries": 1, "has_mapchip": False, "error": ""},
+                "publish_dir": root / "_publish",
+                "publish_present": list(release_tui.PUBLISH_FILES),
+                "publish_missing": [],
+                "bash": "bash",
+                "godot": "/fake/godot",
+                "templates_dir": root,
+                "dotnet_win": "/fake/dotnet",
+                "dotnet_android": "/fake/dotnet9",
+                "java": "/fake/java",
+                "keytool": "/fake/keytool",
+                "android_sdk": "/fake/sdk",
+                "iscc": None,
+                "chinese_isl": None,
+                "custom_templates": {"windows": win_tpl, "android": None, "ios": None},
+                "debug_keystore": True,
+                "font_path": None,
+                "hd_ready": False,
+                "loose_media_ready": True,
+                "pillow_ok": True,
+                "ios_engine_ipas": [],
+            }
+            cfg = release_tui.ReleaseConfig(version="0.1.2", allow_placeholder_icons=True)
+            ui = release_tui.UI()
+            with (
+                mock.patch.object(release_tui, "collect_environment", return_value=fake_env),
+                mock.patch.object(release_tui, "run_streaming_command", return_value=(0, 0.1)),
+                mock.patch.object(release_tui, "show_dist_artifacts"),
+                mock.patch.object(release_tui, "verify_dist_artifacts", return_value=0) as verify_mock,
+                mock.patch.object(ui, "print"),
+            ):
+                rc_ok = release_tui.execute_targets(["windows"], cfg, root, ui, auto_yes=True, verify_after=True)
+            self.assertEqual(rc_ok, 0)
+            verify_mock.assert_called_once()
+
+            with (
+                mock.patch.object(release_tui, "collect_environment", return_value=fake_env),
+                mock.patch.object(release_tui, "run_streaming_command", return_value=(1, 0.1)),
+                mock.patch.object(release_tui, "show_dist_artifacts"),
+                mock.patch.object(release_tui, "verify_dist_artifacts", return_value=0) as verify_mock_fail,
+                mock.patch.object(ui, "print"),
+            ):
+                rc_fail = release_tui.execute_targets(["windows"], cfg, root, ui, auto_yes=True, verify_after=True)
+            self.assertEqual(rc_fail, 1)
+            verify_mock_fail.assert_not_called()
+
+    def test_extract_failure_diagnostics_catches_signing_errors_and_tracebacks(self) -> None:
+        signing_lines = [
+            "=== msbuild_log diagnostics ===",
+            "  Copying file to bin/Lwsmf.dll",
+            "=== end msbuild_log diagnostics ===",
+            "apksigner failed: Keystore was tampered with, or password was incorrect",
+            "aapt2 error: resource drawable/icon not found",
+        ]
+        diag = release_tui.extract_failure_diagnostics(signing_lines)
+        self.assertTrue(any("Keystore was tampered with" in line for line in diag))
+        self.assertTrue(any("aapt2 error" in line for line in diag))
+        self.assertFalse(any("Copying file" in line for line in diag))
+
+        tb_lines = [
+            "step running...",
+            "Traceback (most recent call last):",
+            "ValueError: bad manifest",
+        ]
+        self.assertEqual(
+            release_tui.extract_failure_diagnostics(tb_lines),
+            ["Traceback (most recent call last):"],
+        )
 
 
 if __name__ == "__main__":

@@ -1137,45 +1137,57 @@ def fetch_latest_ios_ipa(
     )
 
 
-def _dispatch_and_wait_workflow(
+def _register_dispatched_run(
     client: GitHubActionsClient,
     workflow: str,
-    ref: str,
     *,
     dispatch_fn: Any,
     poll_interval: int = 15,
-    timeout_seconds: int = 3600,
-) -> tuple[int, str]:
+    timeout_seconds: int = 180,
+) -> tuple[int, str, float]:
     client.canonicalize_repo()
     existing_ids = {int(r["id"]) for r in client.list_workflow_runs(workflow, event="workflow_dispatch", per_page=10)}
     started_utc = datetime.now(timezone.utc)
     dispatch_fn()
 
-    run_id: int | None = None
-    run_url = ""
     t0 = time.monotonic()
     while time.monotonic() - t0 < timeout_seconds:
-        time.sleep(min(poll_interval, 5) if run_id is None else poll_interval)
+        time.sleep(min(poll_interval, 5))
         runs = client.list_workflow_runs(workflow, event="workflow_dispatch", per_page=10)
-        if run_id is None:
-            for r in runs:
-                rid = int(r["id"])
-                if rid in existing_ids:
-                    continue
-                created = _parse_iso_utc(str(r.get("created_at") or ""))
-                if (created - started_utc).total_seconds() >= -30:
-                    run_id = rid
-                    run_url = str(r.get("html_url") or "")
-                    print(f"Workflow run started: #{run_id}  {run_url}", flush=True)
-                    break
-            if run_id is None:
-                elapsed = int(time.monotonic() - t0)
-                print(f"  waiting for GitHub Actions run to register... ({elapsed}s)", flush=True)
+        for r in runs:
+            rid = int(r["id"])
+            if rid in existing_ids:
                 continue
+            created = _parse_iso_utc(str(r.get("created_at") or ""))
+            if (created - started_utc).total_seconds() >= -30:
+                run_url = str(r.get("html_url") or "")
+                print(f"Workflow run started: #{rid}  {run_url}", flush=True)
+                return rid, run_url, time.monotonic() - t0
+        elapsed = int(time.monotonic() - t0)
+        print(f"  waiting for GitHub Actions run to register... ({elapsed}s)", flush=True)
 
-        current = next((r for r in runs if int(r["id"]) == run_id), None)
-        if current is None:
-            _, current = client.request_json("GET", f"/repos/{client.repo}/actions/runs/{run_id}")
+    raise GitHubCIError(f"Timed out after {timeout_seconds}s waiting for dispatched {workflow} run to register")
+
+
+def _wait_for_workflow_run(
+    client: GitHubActionsClient,
+    workflow: str,
+    run_id: int,
+    *,
+    run_url: str = "",
+    poll_interval: int = 15,
+    timeout_seconds: int = 3600,
+    started_at: float | None = None,
+) -> tuple[int, str]:
+    t0 = started_at if started_at is not None else time.monotonic()
+    first = True
+    while time.monotonic() - t0 < timeout_seconds:
+        if not first:
+            time.sleep(poll_interval)
+        first = False
+        _, current = client.request_json("GET", f"/repos/{client.repo}/actions/runs/{run_id}")
+        if not run_url:
+            run_url = str(current.get("html_url") or "")
         status = str(current.get("status") or "unknown")
         conclusion = str(current.get("conclusion") or "")
         elapsed = int(time.monotonic() - t0)
@@ -1188,6 +1200,81 @@ def _dispatch_and_wait_workflow(
             return run_id, run_url
 
     raise GitHubCIError(f"Timed out after {timeout_seconds}s waiting for {workflow} run #{run_id}: {run_url}")
+
+
+def _dispatch_and_wait_workflow(
+    client: GitHubActionsClient,
+    workflow: str,
+    ref: str,
+    *,
+    dispatch_fn: Any,
+    poll_interval: int = 15,
+    timeout_seconds: int = 3600,
+) -> tuple[int, str]:
+    t0 = time.monotonic()
+    run_id, run_url, _ = _register_dispatched_run(
+        client,
+        workflow,
+        dispatch_fn=dispatch_fn,
+        poll_interval=poll_interval,
+        timeout_seconds=min(timeout_seconds, 300),
+    )
+    return _wait_for_workflow_run(
+        client,
+        workflow,
+        run_id,
+        run_url=run_url,
+        poll_interval=poll_interval,
+        timeout_seconds=timeout_seconds,
+        started_at=t0,
+    )
+
+
+def dispatch_ios_ipa_run(
+    client: GitHubActionsClient,
+    ref: str,
+    version: str,
+    workflow: str = DEFAULT_WORKFLOW,
+    poll_interval: int = 15,
+    timeout_seconds: int = 180,
+) -> tuple[int, str]:
+    def _dispatch() -> None:
+        print(
+            f"Dispatching {workflow} on {client.repo}@{ref} "
+            f"(version={version}, custom template required)...",
+            flush=True,
+        )
+        client.dispatch_workflow(workflow, ref, version)
+
+    run_id, run_url, _ = _register_dispatched_run(
+        client,
+        workflow,
+        dispatch_fn=_dispatch,
+        poll_interval=poll_interval,
+        timeout_seconds=timeout_seconds,
+    )
+    return run_id, run_url
+
+
+def wait_and_download_ios_ipa(
+    client: GitHubActionsClient,
+    run_id: int,
+    version: str,
+    out_dir: Path,
+    workflow: str = DEFAULT_WORKFLOW,
+    poll_interval: int = 15,
+    timeout_seconds: int = 3600,
+) -> tuple[Path, int]:
+    client.canonicalize_repo()
+    _wait_for_workflow_run(
+        client,
+        workflow,
+        run_id,
+        poll_interval=poll_interval,
+        timeout_seconds=timeout_seconds,
+    )
+    ipa = download_run_ipa(client, run_id, version, out_dir)
+    return ipa, run_id
 
 
 def trigger_and_download_ios_ipa(
@@ -1359,6 +1446,8 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--fetch-latest", action="store_true", help="Download the latest successful ios-unsigned.yml IPA artifact")
     mode.add_argument("--trigger", action="store_true", help="Trigger ios-unsigned.yml on GitHub Actions, wait, and download IPA")
+    mode.add_argument("--dispatch-only", action="store_true", help="Trigger ios-unsigned.yml, print registered run_id, and exit")
+    mode.add_argument("--wait-run-id", type=int, default=None, help="Wait for an existing ios-unsigned.yml run_id and download IPA")
     mode.add_argument("--fetch-templates", action="store_true", help="Download latest custom-templates.yml artifacts")
     mode.add_argument("--trigger-templates", action="store_true", help="Trigger custom-templates.yml, wait, and download artifacts")
     mode.add_argument("--status", action="store_true", help="Show detected repo/branch/token source and recent workflow runs")
@@ -1467,7 +1556,33 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         out_dir = args.out_dir or (repo_root / "work/out/ios_ci" / args.version)
-        if args.fetch_latest:
+        if args.dispatch_only:
+            disp_timeout = args.timeout if args.timeout is not None else 180
+            run_id, run_url = dispatch_ios_ipa_run(
+                client,
+                args.ref,
+                args.version,
+                workflow=args.workflow,
+                poll_interval=max(5, args.poll_interval),
+                timeout_seconds=max(15, disp_timeout),
+            )
+            print(f"IOS_CI_DISPATCHED run_id={run_id} url={run_url or '-'}")
+            return 0
+        if args.wait_run_id is not None:
+            if args.wait_run_id <= 0:
+                print("ERROR: --wait-run-id must be a positive integer", file=sys.stderr)
+                return 2
+            ipa_timeout = args.timeout if args.timeout is not None else 3600
+            ipa, run_id = wait_and_download_ios_ipa(
+                client,
+                args.wait_run_id,
+                args.version,
+                out_dir,
+                workflow=args.workflow,
+                poll_interval=max(5, args.poll_interval),
+                timeout_seconds=max(60, ipa_timeout),
+            )
+        elif args.fetch_latest:
             ipa, run_id = fetch_latest_ios_ipa(client, args.version, out_dir, workflow=args.workflow)
         else:
             ipa_timeout = args.timeout if args.timeout is not None else 3600
