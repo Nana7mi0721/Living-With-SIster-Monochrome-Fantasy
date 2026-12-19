@@ -317,7 +317,7 @@ public sealed partial class EventVm
                     signal = Signal.None;
                     return true;
                 }
-                Host.CommonEventCall(targetEvent.Value, childArgs, childStrings);
+                Host.CommonEventCall(targetEvent.Value, childArgs, ExpandHostCallStrings(targetEvent.Value, childStrings, inst));
                 child.IsParallel = inst.IsParallel;
                 BindCallArgs(child, childArgs, childStrings);
 
@@ -383,7 +383,7 @@ public sealed partial class EventVm
                 }
                 child.IsParallel = inst.IsParallel;
                 // Both 210 and 300 dispatch a common event, so notify the host for both.
-                Host.CommonEventCall(callee.Id, callArgs, callStrings);
+                Host.CommonEventCall(callee.Id, callArgs, ExpandHostCallStrings(callee.Id, callStrings, inst));
                 BindCallArgs(child, callArgs, callStrings);
                 inst.Wait.WaitForChild(child.Id);
                 inst.Pc++;
@@ -394,6 +394,29 @@ public sealed partial class EventVm
                 signal = Signal.None;
                 return false;
         }
+    }
+
+    private string[] ExpandHostCallStrings(int targetId, string[] rawStrings, Instance caller)
+    {
+        if (targetId != WolfIds.SpeakerNameplate || rawStrings.Length == 0)
+            return rawStrings;
+
+        string[]? expanded = null;
+        for (int i = 0; i < rawStrings.Length; i++)
+        {
+            string raw = rawStrings[i] ?? string.Empty;
+            if (!raw.Contains('\\'))
+                continue;
+
+            string resolved = Expand(raw, caller);
+            if (expanded == null)
+            {
+                expanded = new string[rawStrings.Length];
+                Array.Copy(rawStrings, expanded, rawStrings.Length);
+            }
+            expanded[i] = resolved;
+        }
+        return expanded ?? rawStrings;
     }
 
     /// <summary>Shared 498/176 logic: count down or jump back to the matching loop head.</summary>

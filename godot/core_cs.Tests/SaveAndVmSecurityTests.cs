@@ -1402,4 +1402,60 @@ public sealed class SaveAndVmSecurityTests
         Assert.Equal(KeyCodes.CodeMouseLeft, vm.Vars.Get(20));
         Assert.Equal(1, vm.Vars.Get(21));
     }
+
+    private sealed class RecordingCommonEventHost : NullHost
+    {
+        public List<(int Target, string[] Strings)> Calls { get; } = new();
+
+        public override void CommonEventCall(int target, int[] args, string[] strings)
+        {
+            Calls.Add((target, (string[])strings.Clone()));
+        }
+    }
+
+    [Fact]
+    public void SpeakerNameplateCall_ExpandsCallerEscapesForHostWithoutMutatingCalleeArgs()
+    {
+        var host = new RecordingCommonEventHost();
+        var vm = new EventVm { Host = host };
+        vm.Vars.SetStr(46, "妹");
+        vm.Vars.SetStr(53, "?");
+
+        // Callee 264 records the raw string bound to cself[5] (slot SelfBase + 5) into s[90] (mode 1 = string var source).
+        vm.RegisterProgram(Program.FromSlots(WolfIds.SpeakerNameplate, "MessageWindowInterface", new List<Slot>
+        {
+            Slot.Command(122, [3_000_090, 1, 1_600_005]),
+            Slot.Command(172)
+        }));
+        vm.RegisterProgram(Program.FromSlots(265, "OtherEvent", new List<Slot>
+        {
+            Slot.Command(172)
+        }));
+
+        // status: strCount=2 (<<4 = 32), literal bits 12 and 13 set (0x3000) -> 0x3020 = 12320.
+        const int literalTwoStringsStatus = (2 << 4) | (1 << 12) | (1 << 13);
+        vm.RegisterProgram(Program.FromSlots(410, "Caller", new List<Slot>
+        {
+            Slot.Command(210, [500_000 + WolfIds.SpeakerNameplate, literalTwoStringsStatus, 0, 0], ["", "\\s[46]\\s[53]", "\\cself[5]"]),
+            Slot.Command(300, [0, literalTwoStringsStatus, 0, 0], ["MessageWindowInterface", "\\s[46]", ""]),
+            Slot.Command(210, [500_265, literalTwoStringsStatus, 0, 0], ["", "\\s[46]", ""]),
+            Slot.Command(172)
+        }));
+
+        var caller = vm.CreateInstance(410)!;
+        caller.Self.SetStr(caller.Program.SelfBase + 5, "WinA");
+        for (int i = 0; i < 6; i++)
+            vm.StepFrame();
+
+        Assert.Equal(3, host.Calls.Count);
+        Assert.Equal(WolfIds.SpeakerNameplate, host.Calls[0].Target);
+        Assert.Equal(new[] { "妹?", "WinA" }, host.Calls[0].Strings);
+        Assert.Equal(WolfIds.SpeakerNameplate, host.Calls[1].Target);
+        Assert.Equal(new[] { "妹", "" }, host.Calls[1].Strings);
+        Assert.Equal(265, host.Calls[2].Target);
+        Assert.Equal(new[] { "\\s[46]", "" }, host.Calls[2].Strings);
+
+        // Callee's own bound argument remains raw unexpanded text.
+        Assert.Equal("\\s[46]", vm.Vars.GetStr(90));
+    }
 }
