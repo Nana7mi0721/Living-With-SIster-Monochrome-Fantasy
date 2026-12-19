@@ -373,8 +373,9 @@ internal sealed class SaveSlotStore
         string dir = Path.GetDirectoryName(_savePath) ?? ".";
         if (file.IsPath)
         {
-            string name = Path.GetFileName(file.Path.Replace('\\', '/'));
-            if (name.Length == 0) name = "System.sav";
+            string name = Path.GetFileName(file.Path.Replace('\\', '/')).Trim();
+            if (name.Length == 0 || name == "." || name == ".." || IsReservedWindowsDeviceBaseName(name))
+                name = "System.sav";
             string targetName = Path.ChangeExtension(name, ".json");
             string candidate = Path.Combine(dir, targetName);
             if (!File.Exists(candidate) && Directory.Exists(dir))
@@ -398,6 +399,17 @@ internal sealed class SaveSlotStore
         }
         int slot = file.Slot <= 1 ? 1 : file.Slot;
         return Path.Combine(dir, $"save_{slot:00}.json");
+    }
+
+    private static bool IsReservedWindowsDeviceBaseName(string fileName)
+    {
+        string baseName = fileName;
+        int dot = baseName.IndexOf('.');
+        if (dot >= 0) baseName = baseName[..dot];
+        baseName = baseName.TrimEnd(' ', '.').ToUpperInvariant();
+        return baseName is "CON" or "PRN" or "AUX" or "NUL"
+            or "COM1" or "COM2" or "COM3" or "COM4" or "COM5" or "COM6" or "COM7" or "COM8" or "COM9"
+            or "LPT1" or "LPT2" or "LPT3" or "LPT4" or "LPT5" or "LPT6" or "LPT7" or "LPT8" or "LPT9";
     }
 
     public static string FormatSlotLabel(string path)

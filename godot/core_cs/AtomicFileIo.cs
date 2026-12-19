@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -50,9 +51,56 @@ internal static class AtomicFileIo
     /// <summary>Process-local striped lock serializing same-path writes across saves/imports.</summary>
     internal static object LockForPath(string path)
     {
+        return PathLockStripes[StripeIndexForPath(path)];
+    }
+
+    internal static int StripeIndexForPath(string path)
+    {
         string key = NormalizePathKey(path);
         int hash = PathComparer.GetHashCode(key) & int.MaxValue;
-        return PathLockStripes[hash % PathLockStripeCount];
+        return hash % PathLockStripeCount;
+    }
+
+    /// <summary>Acquires path stripe locks in ascending stripe index order to prevent multi-file deadlocks.</summary>
+    internal static MultiPathLockScope AcquirePathLocks(IEnumerable<string> paths)
+    {
+        var indices = new List<int>();
+        foreach (string p in paths)
+        {
+            int idx = StripeIndexForPath(p);
+            if (!indices.Contains(idx))
+                indices.Add(idx);
+        }
+        indices.Sort();
+        var acquired = new List<object>(indices.Count);
+        try
+        {
+            foreach (int idx in indices)
+            {
+                object gate = PathLockStripes[idx];
+                Monitor.Enter(gate);
+                acquired.Add(gate);
+            }
+            return new MultiPathLockScope(acquired);
+        }
+        catch
+        {
+            for (int i = acquired.Count - 1; i >= 0; i--)
+                Monitor.Exit(acquired[i]);
+            throw;
+        }
+    }
+
+    internal readonly struct MultiPathLockScope : IDisposable
+    {
+        private readonly List<object>? _gates;
+        public MultiPathLockScope(List<object> gates) => _gates = gates;
+        public void Dispose()
+        {
+            if (_gates == null) return;
+            for (int i = _gates.Count - 1; i >= 0; i--)
+                Monitor.Exit(_gates[i]);
+        }
     }
 
     internal static void WriteText(string path, string content)

@@ -219,6 +219,7 @@ public partial class LanSaveUploadServer : RefCounted
             return false;
         }
 
+        string? foundBoundary = null;
         for (int i = 1; i < segments.Count; i++)
         {
             string seg = segments[i].Trim();
@@ -226,14 +227,26 @@ public partial class LanSaveUploadServer : RefCounted
             {
                 continue;
             }
+            if (foundBoundary != null)
+            {
+                return false;
+            }
             string raw = UnquoteHeaderValue(seg["boundary=".Length..].Trim());
             if (raw.Length > 0 && raw.Length <= MaxBoundaryBytes && IsAsciiNoControl(raw))
             {
-                boundary = raw;
-                return true;
+                foundBoundary = raw;
+            }
+            else
+            {
+                return false;
             }
         }
-        return false;
+        if (foundBoundary == null)
+        {
+            return false;
+        }
+        boundary = foundBoundary;
+        return true;
     }
 
     private static bool IsAsciiNoControl(string text)
@@ -269,6 +282,7 @@ public partial class LanSaveUploadServer : RefCounted
             string seg = parts[i].Trim();
             if (seg.StartsWith("filename*=", StringComparison.OrdinalIgnoreCase))
             {
+                if (extFileName != null) return false;
                 hasFilename = true;
                 string raw = seg["filename*=".Length..].Trim();
                 int tick = raw.IndexOf("''", StringComparison.Ordinal);
@@ -277,6 +291,7 @@ public partial class LanSaveUploadServer : RefCounted
             }
             else if (seg.StartsWith("filename=", StringComparison.OrdinalIgnoreCase))
             {
+                if (quotedFileName != null) return false;
                 hasFilename = true;
                 string raw = seg["filename=".Length..].Trim();
                 quotedFileName = UnquoteHeaderValue(raw);
@@ -355,10 +370,13 @@ public partial class LanSaveUploadServer : RefCounted
         return sb.ToString();
     }
 
+    private const string HtmlContentSecurityPolicyHeader =
+        "Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'\r\n";
+
     private static async Task WriteHtmlResponseAsync(NetworkStream stream, int statusCode, string reason, string html, CancellationToken ct)
     {
         byte[] body = AtomicFileIo.Utf8NoBom.GetBytes(html);
-        await WriteRawResponseAsync(stream, statusCode, reason, "text/html; charset=utf-8", body, ct).ConfigureAwait(false);
+        await WriteRawResponseAsync(stream, statusCode, reason, "text/html; charset=utf-8", body, ct, HtmlContentSecurityPolicyHeader).ConfigureAwait(false);
     }
 
     private static async Task WriteTextResponseAsync(NetworkStream stream, int statusCode, string reason, string text, CancellationToken ct)
@@ -491,7 +509,7 @@ public partial class LanSaveUploadServer : RefCounted
     private static async Task WriteFileDownloadResponseAsync(
         NetworkStream stream,
         string fileName,
-        string filePath,
+        FileStream openStream,
         long contentLength,
         CancellationToken ct,
         Action? touchActivity = null)
@@ -501,11 +519,10 @@ public partial class LanSaveUploadServer : RefCounted
         await WriteWithTimeoutAsync(stream, headerBytes, ct).ConfigureAwait(false);
         byte[] buffer = new byte[65536];
         long remaining = contentLength;
-        await using var fs = new FileStream(filePath, FileMode.Open, System.IO.FileAccess.Read, FileShare.Read, 65536, useAsync: true);
         while (remaining > 0)
         {
             int toRead = (int)Math.Min(buffer.Length, remaining);
-            int read = await fs.ReadAsync(buffer.AsMemory(0, toRead), ct).ConfigureAwait(false);
+            int read = await openStream.ReadAsync(buffer.AsMemory(0, toRead), ct).ConfigureAwait(false);
             if (read <= 0)
             {
                 break;
@@ -515,6 +532,18 @@ public partial class LanSaveUploadServer : RefCounted
             touchActivity?.Invoke();
         }
         await FlushWithTimeoutAsync(stream, ct).ConfigureAwait(false);
+    }
+
+    private static async Task WriteFileDownloadResponseAsync(
+        NetworkStream stream,
+        string fileName,
+        string filePath,
+        long contentLength,
+        CancellationToken ct,
+        Action? touchActivity = null)
+    {
+        await using var fs = new FileStream(filePath, FileMode.Open, System.IO.FileAccess.Read, FileShare.Read, 65536, useAsync: true);
+        await WriteFileDownloadResponseAsync(stream, fileName, fs, contentLength, ct, touchActivity).ConfigureAwait(false);
     }
 
     private static async Task WriteRawResponseAsync(
@@ -687,6 +716,13 @@ public partial class LanSaveUploadServer : RefCounted
                 }
                 if (chunkSize == 0)
                 {
+                    // Consume optional trailer lines terminated by an empty CRLF line.
+                    for (int trailerIdx = 0; trailerIdx < 32; trailerIdx++)
+                    {
+                        string trailer = ReadAsciiLine(1024);
+                        if (trailer.Length == 0)
+                            break;
+                    }
                     _eof = true;
                     return 0;
                 }
@@ -694,7 +730,12 @@ public partial class LanSaveUploadServer : RefCounted
                 _needChunkCrlf = true;
             }
 
-            int toRead = (int)Math.Min(count, _chunkRemaining);
+            long remainingBudget = _maxTotalBytes - _totalRead;
+            if (remainingBudget <= 0)
+            {
+                throw new InvalidDataException("chunked request exceeds maximum size");
+            }
+            int toRead = (int)Math.Min(Math.Min(count, _chunkRemaining), remainingBudget + 1);
             int read = ReadRawBytes(buffer, offset, toRead);
             if (read <= 0)
             {

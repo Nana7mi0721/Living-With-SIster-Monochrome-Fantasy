@@ -223,16 +223,28 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
     fun launch_smart_file_picker(): Boolean {
         val currentActivity = activity
         if (!isActivityUsable(currentActivity)) return false
+        val activeActivity = currentActivity!!
         lastImportError.set("")
-        return AntiSafImportDispatcher.dispatchSmartPicker(currentActivity!!, REQUEST_CODE_PICK_FILE)
+        activeActivity.runOnUiThread {
+            if (isActivityUsable(activeActivity)) {
+                AntiSafImportDispatcher.dispatchSmartPicker(activeActivity, REQUEST_CODE_PICK_FILE)
+            }
+        }
+        return true
     }
 
     @UsedByGodot
     fun launch_mod_file_picker(): Boolean {
         val currentActivity = activity
         if (!isActivityUsable(currentActivity)) return false
+        val activeActivity = currentActivity!!
         lastImportError.set("")
-        return AntiSafImportDispatcher.dispatchSmartPicker(currentActivity!!, REQUEST_CODE_PICK_MOD)
+        activeActivity.runOnUiThread {
+            if (isActivityUsable(activeActivity)) {
+                AntiSafImportDispatcher.dispatchSmartPicker(activeActivity, REQUEST_CODE_PICK_MOD)
+            }
+        }
+        return true
     }
 
     @UsedByGodot
@@ -354,7 +366,10 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
         val safeName = StagingSecurityPolicy.sanitizeDisplayName(displayName, 0, null)
         val mimeType = StagingSecurityPolicy.mimeTypeForExportName(safeName)
         val pending = PendingLocalExport(sourceFile.path, safeName, mimeType)
-        pendingLocalExport.set(pending)
+        if (!pendingLocalExport.compareAndSet(null, pending)) {
+            emitSaveExportFailed("已有本地导出任务正在进行，请稍候")
+            return false
+        }
 
         val createDocIntent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
@@ -362,29 +377,33 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
             putExtra(Intent.EXTRA_TITLE, safeName)
         }
 
-        return try {
-            activeActivity.startActivityForResult(createDocIntent, REQUEST_CODE_EXPORT_SAF)
-            true
-        } catch (_: ActivityNotFoundException) {
-            pendingLocalExport.compareAndSet(pending, null)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val ok = submitIoTask {
-                    exportViaMediaStoreDownloads(appCtx, pending)
-                }
-                if (!ok) {
-                    emitSaveExportFailed("导入导出服务已关闭")
-                }
-                ok
-            } else {
-                emitSaveExportFailed("当前系统不支持文档保存器")
-                false
+        activeActivity.runOnUiThread {
+            if (!isActivityUsable(activeActivity)) {
+                pendingLocalExport.compareAndSet(pending, null)
+                emitSaveExportFailed("Android Activity 正在退出，无法打开文档保存器")
+                return@runOnUiThread
             }
-        } catch (e: SecurityException) {
-            pendingLocalExport.compareAndSet(pending, null)
-            val detail = e.message?.takeIf { it.isNotBlank() } ?: "SecurityException"
-            emitSaveExportFailed("无法启动文档保存器：$detail")
-            false
+            try {
+                activeActivity.startActivityForResult(createDocIntent, REQUEST_CODE_EXPORT_SAF)
+            } catch (_: ActivityNotFoundException) {
+                pendingLocalExport.compareAndSet(pending, null)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val ok = submitIoTask {
+                        exportViaMediaStoreDownloads(appCtx, pending)
+                    }
+                    if (!ok) {
+                        emitSaveExportFailed("导入导出服务已关闭")
+                    }
+                } else {
+                    emitSaveExportFailed("当前系统不支持文档保存器")
+                }
+            } catch (e: SecurityException) {
+                pendingLocalExport.compareAndSet(pending, null)
+                val detail = e.message?.takeIf { it.isNotBlank() } ?: "SecurityException"
+                emitSaveExportFailed("无法启动文档保存器：$detail")
+            }
         }
+        return true
     }
 
     override fun onMainActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {

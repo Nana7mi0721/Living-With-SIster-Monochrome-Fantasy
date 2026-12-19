@@ -687,7 +687,7 @@ public static class LegacySaveExporter
                 }
                 if (cell.Column >= 2000)
                 {
-                    throw new InvalidDataException($"VarDb numeric column index {cell.Column} exceeds WOLF limit (< 2000).");
+                    throw new InvalidDataException($"VarDb text column index {cell.Column} exceeds WOLF limit (< 2000).");
                 }
                 if (!textsByType.TryGetValue(cell.Type, out var map))
                 {

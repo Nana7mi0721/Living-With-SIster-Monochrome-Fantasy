@@ -47,12 +47,15 @@ internal sealed class SaveBatchTransaction
             throw new IOException($"save JSON size out of bounds ({payload.Length} bytes, max {SaveCodec.MaxSaveBytes})");
         }
         string fullPath = Path.GetFullPath(path);
-        if (File.Exists(fullPath))
+        lock (AtomicFileIo.LockForPath(fullPath))
         {
-            string? current = SaveCodec.TryReadText(fullPath);
-            if (current != null && SaveCodec.FromJson(current) != null)
+            if (File.Exists(fullPath))
             {
-                StageBytes(fullPath + ".bak", AtomicFileIo.Utf8NoBom.GetBytes(current));
+                string? current = SaveCodec.TryReadText(fullPath);
+                if (current != null && SaveCodec.FromJson(current) != null)
+                {
+                    StageBytes(fullPath + ".bak", AtomicFileIo.Utf8NoBom.GetBytes(current));
+                }
             }
         }
         StageBytes(fullPath, payload);
@@ -87,7 +90,12 @@ internal sealed class SaveBatchTransaction
     {
         if (_entries.Count == 0) return;
 
+        var targetPaths = new string[_entries.Count];
+        for (int i = 0; i < _entries.Count; i++)
+            targetPaths[i] = _entries[i].TargetPath;
+
         bool committedAll = false;
+        using var lockScope = AtomicFileIo.AcquirePathLocks(targetPaths);
         try
         {
             // Write staged payloads and flush rollback backups before touching any live target

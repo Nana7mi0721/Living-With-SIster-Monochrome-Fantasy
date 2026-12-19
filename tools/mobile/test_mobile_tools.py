@@ -3443,6 +3443,34 @@ class MobileToolsTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_android_packager_safe_extract_zip_rejects_unsafe_members(self) -> None:
+        from release import android_packager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = root / "out"
+            dest.mkdir()
+
+            bad_trav = root / "trav.zip"
+            with zipfile.ZipFile(bad_trav, "w") as zf:
+                zf.writestr("../escape.txt", "boom")
+            with self.assertRaises(RuntimeError):
+                android_packager._safe_extract_zip(bad_trav, dest)
+
+            bad_sym = root / "sym.zip"
+            with zipfile.ZipFile(bad_sym, "w") as zf:
+                info = zipfile.ZipInfo("link.txt")
+                info.external_attr = (0o120777 << 16)
+                zf.writestr(info, "/etc/passwd")
+            with self.assertRaises(RuntimeError):
+                android_packager._safe_extract_zip(bad_sym, dest)
+
+            good_zip = root / "good.zip"
+            with zipfile.ZipFile(good_zip, "w") as zf:
+                zf.writestr("sub/ok.txt", "hello")
+            android_packager._safe_extract_zip(good_zip, dest)
+            self.assertEqual((dest / "sub/ok.txt").read_text(encoding="utf-8"), "hello")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1432,33 +1432,80 @@ public partial class LanSaveUploadServer : RefCounted
             return;
         }
 
-        bool acquiredPullSlot;
+        FileStream? modStream = null;
         try
         {
-            acquiredPullSlot = _pullSlots.Wait(0);
+            modStream = new FileStream(candidatePath, FileMode.Open, System.IO.FileAccess.Read, FileShare.Read, 65536, useAsync: true);
+            long openLength = modStream.Length;
+            if (openLength <= 0 || openLength > MaxShareableModZipBytes)
+            {
+                await WriteJsonResponseAsync(stream, 413, "Content Too Large", new LanUploadResponseDto
+                {
+                    Ok = false,
+                    Error = "目标 Mod 压缩包体积超出 512 MiB 上限",
+                }, ct).ConfigureAwait(false);
+                return;
+            }
+            byte[] hdr = new byte[4];
+            int hdrRead = await modStream.ReadAsync(hdr.AsMemory(0, 4), ct).ConfigureAwait(false);
+            bool validMagic = hdrRead == 4 && hdr[0] == 0x50 && hdr[1] == 0x4B
+                && ((hdr[2] == 0x03 && hdr[3] == 0x04)
+                    || (hdr[2] == 0x05 && hdr[3] == 0x06)
+                    || (hdr[2] == 0x07 && hdr[3] == 0x08));
+            if (!validMagic)
+            {
+                await WriteJsonResponseAsync(stream, 400, "Bad Request", new LanUploadResponseDto
+                {
+                    Ok = false,
+                    Error = "目标文件不是有效的 .zip 压缩包",
+                }, ct).ConfigureAwait(false);
+                return;
+            }
+            modStream.Position = 0;
+
+            bool acquiredPullSlot;
+            try
+            {
+                acquiredPullSlot = _pullSlots.Wait(0);
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+            if (!acquiredPullSlot)
+            {
+                await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new LanUploadResponseDto
+                {
+                    Ok = false,
+                    Error = "当前已有过多设备正在拉取文件，请稍后重试",
+                }, ct).ConfigureAwait(false);
+                return;
+            }
+
+            try
+            {
+                TouchActivity();
+                await WriteFileDownloadResponseAsync(stream, info.Name, modStream, openLength, ct, TouchActivity).ConfigureAwait(false);
+            }
+            finally
+            {
+                try { _pullSlots.Release(); } catch (ObjectDisposedException) { }
+            }
         }
-        catch (ObjectDisposedException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return;
-        }
-        if (!acquiredPullSlot)
-        {
-            await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new LanUploadResponseDto
+            await WriteJsonResponseAsync(stream, 404, "Not Found", new LanUploadResponseDto
             {
                 Ok = false,
-                Error = "当前已有过多设备正在拉取文件，请稍后重试",
+                Error = "目标 Mod 文件不可访问",
             }, ct).ConfigureAwait(false);
-            return;
-        }
-
-        try
-        {
-            TouchActivity();
-            await WriteFileDownloadResponseAsync(stream, info.Name, candidatePath, info.Length, ct, TouchActivity).ConfigureAwait(false);
         }
         finally
         {
-            try { _pullSlots.Release(); } catch (ObjectDisposedException) { }
+            if (modStream != null)
+            {
+                await modStream.DisposeAsync().ConfigureAwait(false);
+            }
         }
     }
 

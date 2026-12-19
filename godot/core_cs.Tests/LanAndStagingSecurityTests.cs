@@ -383,5 +383,22 @@ public sealed class LanAndStagingSecurityTests
         Assert.Contains("IsSafePeerModLeafName", serverSrc, StringComparison.Ordinal);
         Assert.Contains("TryValidateShareableModZip", serverSrc, StringComparison.Ordinal);
         Assert.Contains("disposeSemaphores: true", serverSrc, StringComparison.Ordinal);
+
+        string httpSrc = File.ReadAllText(Path.Combine(godotRoot, "presentation", "LanHttpProtocol.cs"));
+        Assert.Contains("Content-Security-Policy:", httpSrc, StringComparison.Ordinal);
+
+        string redactorSrc = File.ReadAllText(Path.Combine(godotRoot, "presentation", "PathRedactor.cs"));
+        Assert.Contains("x-upload-token", redactorSrc, StringComparison.Ordinal);
+        Assert.Contains("x-pairing-pin", redactorSrc, StringComparison.Ordinal);
+
+        string stagingSrc = File.ReadAllText(Path.Combine(godotRoot, "presentation", "ImportStagingQueue.cs"));
+        Assert.Contains("HasReparsePointInsideRoot(canonicalRoot, batchDir)", stagingSrc, StringComparison.Ordinal);
+
+        string bridgeSrc = File.ReadAllText(Path.Combine(godotRoot, "presentation", "ModVfsBridge.cs"));
+        Assert.Contains("HasReparsePointInAncestorChain", bridgeSrc, StringComparison.Ordinal);
+
+        Assert.False(SaveCodec.IsSafeAssetPath("Picture/bad\nname.png"));
+        Assert.False(SaveCodec.IsSafeAssetPath("Picture/trailing .png "));
+        Assert.True(SaveCodec.IsSafeAssetPath("Picture/valid_name.png"));
     }
 }

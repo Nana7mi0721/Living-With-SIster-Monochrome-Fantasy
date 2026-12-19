@@ -174,6 +174,7 @@ class MediaSniffer:
 
 static var _shared_media_paks: Dictionary = {}  # pak_path -> MediaPakReader
 static var _last_shared_pak_path := ""
+static var _active_instances: Array[WeakRef] = []
 
 var root_dir: String
 ## Directory shared with the active save slots; dynamic Save/*.jpg thumbnails live here.
@@ -267,7 +268,20 @@ static func get_shared_media_pak(pak_path: String = "") -> Object:
 	return null
 
 
+static func _drain_all_active_prefetches() -> void:
+	var alive: Array[WeakRef] = []
+	for ref in _active_instances:
+		if ref == null:
+			continue
+		var inst = ref.get_ref()
+		if inst != null and inst is AssetDB:
+			alive.append(ref)
+			inst.drain_prefetch_tasks()
+	_active_instances = alive
+
+
 static func release_shared_media_pak(pak_path: String = "") -> void:
+	_drain_all_active_prefetches()
 	if pak_path.is_empty():
 		for k in _shared_media_paks.keys():
 			var reader = _shared_media_paks[k]
@@ -331,6 +345,7 @@ func set_memory_policy(policy: MemoryPolicy) -> void:
 
 
 func _init(p_root: String = "", p_policy: MemoryPolicy = null, p_media_pak: Object = null, p_media_pak_path: String = "") -> void:
+	_active_instances.append(weakref(self))
 	_explicit_root = p_root != ""
 	_injected_media_pak = p_media_pak
 	_injected_media_pak_path = p_media_pak_path

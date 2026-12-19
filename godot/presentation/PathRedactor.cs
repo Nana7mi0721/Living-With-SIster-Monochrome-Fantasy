@@ -51,6 +51,8 @@ public static class PathRedactor
         (new Regex(@"\btoken=[^&\s""'<>|;,\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "token=<REDACTED>"),
         (new Regex(@"\bpin=[^&\s""'<>|;,\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "pin=<REDACTED>"),
         (new Regex(@"\bauthorization\s*:\s*(?:bearer\s+|basic\s+|token\s+)?[^\r\n""'<>|;,\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "Authorization: <REDACTED>"),
+        (new Regex(@"\bx-upload-token\s*:\s*[^\r\n""'<>|;,\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "X-Upload-Token: <REDACTED>"),
+        (new Regex(@"\bx-pairing-pin\s*:\s*[^\r\n""'<>|;,\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "X-Pairing-Pin: <REDACTED>"),
     };
 
     public static string Redact(string? detail)

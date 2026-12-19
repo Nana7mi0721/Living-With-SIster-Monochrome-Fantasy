@@ -338,6 +338,12 @@ public partial class ModVfsBridge : RefCounted
                 return false;
             }
 
+            if (HasReparsePointInAncestorChain(fullModsDir, fullTarget))
+            {
+                LastError = "拒绝删除包含符号链接或重解析点祖先目录的 Mod 路径";
+                return false;
+            }
+
             wasMounted = _vfs.GetModDiagnostics(modId).Mounted;
             if (wasMounted)
             {
@@ -347,6 +353,11 @@ public partial class ModVfsBridge : RefCounted
 
             if (File.Exists(fullTarget))
             {
+                if ((File.GetAttributes(fullTarget) & FileAttributes.ReparsePoint) != 0)
+                {
+                    LastError = "拒绝删除符号链接 Mod 文件";
+                    return false;
+                }
                 File.Delete(fullTarget);
             }
             else if (Directory.Exists(fullTarget))
@@ -920,6 +931,39 @@ public partial class ModVfsBridge : RefCounted
             }
         }
         return new byte[size];
+    }
+
+    private static bool HasReparsePointInAncestorChain(string fullRoot, string fullTarget)
+    {
+        try
+        {
+            string normRoot = Path.GetFullPath(fullRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string? cursor = Path.GetDirectoryName(Path.GetFullPath(fullTarget));
+            while (!string.IsNullOrEmpty(cursor))
+            {
+                string normCursor = cursor.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (Directory.Exists(normCursor)
+                    && (File.GetAttributes(normCursor) & FileAttributes.ReparsePoint) != 0)
+                {
+                    return true;
+                }
+                if (string.Equals(normCursor, normRoot, AtomicFileIo.PathComparison))
+                {
+                    break;
+                }
+                string? parent = Path.GetDirectoryName(normCursor);
+                if (string.IsNullOrEmpty(parent) || string.Equals(parent, normCursor, AtomicFileIo.PathComparison))
+                {
+                    break;
+                }
+                cursor = parent;
+            }
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return true;
+        }
     }
 
     private void ReturnBuffer(byte[]? buf)

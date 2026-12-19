@@ -14,7 +14,7 @@ import sys
 import tempfile
 import uuid
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Sequence
 from urllib.parse import urlparse
 
@@ -292,6 +292,28 @@ def _enable_android_importer_in_project_godot(project_file: Path) -> None:
     else:
         text = text.rstrip("\n") + f'\n\n[editor_plugins]\n\nenabled=PackedStringArray("{cfg}")\n'
     project_file.write_text(text, encoding="utf-8", newline="\n")
+
+
+def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
+    """Extract a ZIP archive after rejecting traversal, drive prefixes, backslashes, and symlinks."""
+    dest_root = dest_dir.resolve()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            name = info.filename
+            if not name or "\\" in name or name.startswith("/") or ":" in name:
+                raise RuntimeError(f"unsafe ZIP member path: {name!r}")
+            parts = PurePosixPath(name).parts
+            if any(part in ("..", "") for part in parts):
+                raise RuntimeError(f"ZIP member path traversal: {name!r}")
+            unix_mode = (info.external_attr >> 16) & 0o170000
+            if unix_mode == 0o120000:
+                raise RuntimeError(f"refusing symlink in ZIP archive: {name!r}")
+            target = (dest_root / Path(*parts)).resolve()
+            try:
+                target.relative_to(dest_root)
+            except ValueError as exc:
+                raise RuntimeError(f"ZIP member escapes destination root: {name!r}") from exc
+        zf.extractall(dest_root)
 
 
 def _prepare_gradle_android_source_zip(
@@ -749,8 +771,7 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
                 print("== installing temporary Android Gradle build template into godot/android/build ==", flush=True)
                 dest_dir = android_build_dir / "build"
                 dest_dir.mkdir(parents=True, exist_ok=True)
-                with zipfile.ZipFile(custom_android_src_zip, "r") as zf:
-                    zf.extractall(dest_dir)
+                _safe_extract_zip(custom_android_src_zip, dest_dir)
                 gw = dest_dir / "gradlew"
                 if gw.is_file():
                     gw.chmod(0o755)

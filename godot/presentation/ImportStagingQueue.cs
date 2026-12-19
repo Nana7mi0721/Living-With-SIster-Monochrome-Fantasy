@@ -1177,6 +1177,13 @@ public partial class ImportStagingQueue : RefCounted
             lease = new StagingBatchLease(canonicalRoot, safeBatchId);
         }
 
+        if (HasReparsePointInsideRoot(canonicalRoot, batchDir))
+        {
+            ReleaseStreamReservationAndLease(canonicalRoot, safeBatchId, initialReserved, lease);
+            failure = new StagingOperationResult(false, StagingFailureKind.InvalidInput, "拒绝指向符号链接或重解析点的暂存目录");
+            return false;
+        }
+
         bool createdBatchDir = !Directory.Exists(batchDir);
         try
         {
@@ -1186,6 +1193,15 @@ public partial class ImportStagingQueue : RefCounted
         {
             ReleaseStreamReservationAndLease(canonicalRoot, safeBatchId, initialReserved, lease);
             failure = new StagingOperationResult(false, StagingFailureKind.IoError, PathRedactor.Redact(ex.Message));
+            return false;
+        }
+
+        string canonicalBatchDir = ResolveCanonicalPath(batchDir);
+        if (HasReparsePointInsideRoot(canonicalRoot, batchDir) || !IsPathInsideDirectory(canonicalBatchDir, canonicalRoot))
+        {
+            if (createdBatchDir) CleanupEmptyDir(batchDir);
+            ReleaseStreamReservationAndLease(canonicalRoot, safeBatchId, initialReserved, lease);
+            failure = new StagingOperationResult(false, StagingFailureKind.InvalidInput, "暂存批次目录路径越界或包含符号链接");
             return false;
         }
 

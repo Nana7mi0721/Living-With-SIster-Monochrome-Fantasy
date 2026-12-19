@@ -296,8 +296,7 @@ public partial class LanPeerDiscovery : RefCounted
 
     public bool SendUnicastProbe(string ip, int udpPort = LanPeerDiscoveryProtocol.DiscoveryPort)
     {
-        int port = udpPort is >= 1 and <= 65535 ? udpPort : _targetUdpPort;
-
+        int port;
         UdpClient? client;
         byte[] payload;
         bool allowLoopback;
@@ -305,6 +304,7 @@ public partial class LanPeerDiscovery : RefCounted
         {
             if (_udp == null || _cts == null || _cts.IsCancellationRequested)
                 return false;
+            port = udpPort is >= 1 and <= 65535 ? udpPort : _targetUdpPort;
             client = _udp;
             allowLoopback = _allowLoopbackForTesting;
             if (!LanPeerDiscoveryProtocol.TryParseRfc1918Ipv4(ip, out _, out _, allowLoopback))

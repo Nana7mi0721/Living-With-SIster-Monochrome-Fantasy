@@ -624,12 +624,17 @@ public static class SaveCodec
     public static bool IsSafeAssetPath(string path)
     {
         if (string.IsNullOrEmpty(path)) return true;
-        if (path.IndexOf('\0') >= 0) return false;
+        foreach (char c in path)
+        {
+            if (char.IsControl(c)) return false;
+        }
         if (Path.IsPathRooted(path) || path[0] == '/' || path[0] == '\\') return false;
         if (path.Contains(':')) return false;
         foreach (string segment in path.Split('/', '\\'))
         {
             if (segment == "..") return false;
+            if (segment.Length > 0 && (segment[^1] == ' ' || (segment != "." && segment[^1] == '.')))
+                return false;
         }
         return true;
     }

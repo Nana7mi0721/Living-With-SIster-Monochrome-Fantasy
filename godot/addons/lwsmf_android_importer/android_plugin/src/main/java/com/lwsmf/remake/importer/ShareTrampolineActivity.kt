@@ -10,6 +10,7 @@ import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ProgressBar
+import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -81,17 +82,19 @@ class ShareTrampolineActivity : Activity() {
 
         if (started.compareAndSet(false, true)) {
             val appCtx = applicationContext
+            val activityRef = WeakReference(this)
             worker.execute {
                 runCatching {
                     UriStagingImporter.importFromIntent(appCtx, currentIntent, "android_share_trampoline")
                 }
-                runOnUiThread {
-                    if (!isFinishing && !isDestroyed) {
+                val host = activityRef.get() ?: return@execute
+                host.runOnUiThread {
+                    if (!host.isFinishing && !host.isDestroyed) {
                         // Avoid Android 15/16 BAL violations or stealing focus if user backgrounded mid-copy.
-                        if (isActivityVisible) {
-                            launchMainGameActivity()
+                        if (host.isActivityVisible) {
+                            host.launchMainGameActivity()
                         }
-                        finish()
+                        host.finish()
                     }
                 }
             }

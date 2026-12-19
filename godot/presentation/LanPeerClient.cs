@@ -122,7 +122,10 @@ public partial class LanPeerClient : RefCounted
         return true;
     }
 
-    public bool StartDownloadPeerMod(string ip, int port, string token, string modName, string destDir = "")
+    public bool StartDownloadPeerMod(string ip, int port, string token, string modName, string destDir = "") =>
+        StartDownloadPeerModWithHash(ip, port, token, modName, destDir, "");
+
+    public bool StartDownloadPeerModWithHash(string ip, int port, string token, string modName, string destDir, string expectedSha256)
     {
         if (!TryValidatePeerInputs(ip, port, token, "mod_download", out string host, out string trimmedToken))
             return false;
@@ -132,6 +135,7 @@ public partial class LanPeerClient : RefCounted
             _pullGate.TrySetImmediateFailure(BuildFailure("Mod 文件名无效或包含非法字符", "mod_download"));
             return false;
         }
+        string cleanExpectedSha = (expectedSha256 ?? "").Trim().ToLowerInvariant();
         bool allowLoopback = AllowLoopbackForTesting;
         string effectiveDestDir = string.IsNullOrWhiteSpace(destDir)
             ? Path.Combine(new ImportStagingQueue().GetStagingRoot(), "mod_pull")
@@ -139,7 +143,7 @@ public partial class LanPeerClient : RefCounted
         if (!_pullGate.TryBeginPull(out long generation, out CancellationTokenSource? cts) || cts == null)
             return false;
 
-        _ = Task.Run(() => DownloadPeerModAsync(generation, host, port, trimmedToken, cleanName, effectiveDestDir, allowLoopback, cts), CancellationToken.None);
+        _ = Task.Run(() => DownloadPeerModAsync(generation, host, port, trimmedToken, cleanName, effectiveDestDir, cleanExpectedSha, allowLoopback, cts), CancellationToken.None);
         return true;
     }
 
@@ -355,6 +359,7 @@ public partial class LanPeerClient : RefCounted
         string token,
         string modName,
         string destDir,
+        string expectedSha256,
         bool allowLoopback,
         CancellationTokenSource cts)
     {
@@ -459,9 +464,16 @@ public partial class LanPeerClient : RefCounted
                 return;
             }
 
+            string shaHex = Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant();
+            if (!string.IsNullOrEmpty(expectedSha256)
+                && !string.Equals(shaHex, expectedSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                SetCompletedResult(generation, BuildFailure("下载的 Mod 压缩包 SHA-256 校验不匹配，已丢弃文件", "mod_download"));
+                return;
+            }
+
             File.Move(partPath, finalPath, overwrite: true);
             committed = true;
-            string shaHex = Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant();
             SetCompletedResult(generation, new PullOutcome
             {
                 Kind = "mod_download",
@@ -591,8 +603,9 @@ public partial class LanPeerClient : RefCounted
                 LanPeerMetaDto? meta = JsonSerializer.Deserialize(metaBytes, LwsmfJsonContext.Default.LanPeerMetaDto);
                 if (meta != null)
                 {
-                    if (!string.IsNullOrWhiteSpace(meta.DeviceName))
-                        peerName = meta.DeviceName;
+                    string safePeerName = LanPeerDiscoveryProtocol.SanitizeLabel(meta.DeviceName, LanPeerDiscoveryProtocol.MaxDeviceNameLength);
+                    if (!string.IsNullOrWhiteSpace(safePeerName))
+                        peerName = safePeerName;
                     saveCount = meta.SaveCount;
                 }
             }

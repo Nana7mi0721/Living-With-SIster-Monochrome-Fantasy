@@ -223,6 +223,19 @@ class TestAllStage(unittest.TestCase):
         self.assertIn("工作目录：", proc.stdout)
         self.assertEqual(proc.stdout.count("INJECTED"), 1)
 
+    def test_cli_rejects_traversal_output_names_and_route_count_bounds(self) -> None:
+        from converter.parse import command
+
+        code, _, stderr = self._run(
+            ["manifest", "--root", self.root, "--out", self.out, "--reports", self.reports, "--programs-name", "../escape.json"]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("invalid --programs-name", stderr)
+
+        bad_route = bytes([0, 0, 0, 0, 0, 0]) + (10_000_000).to_bytes(4, "little")
+        with self.assertRaises(ValueError):
+            command.read_route(command.Reader(bad_route))
+
 
 if __name__ == "__main__":
     unittest.main()

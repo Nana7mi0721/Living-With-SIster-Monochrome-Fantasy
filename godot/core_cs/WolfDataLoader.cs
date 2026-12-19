@@ -352,9 +352,12 @@ public static class WolfDataLoader
             for (uint f = 0; f < fieldCount; f++)
             {
                 uint raw = r.ReadU32();
-                if (raw >= 2000)
+                if (raw >= 2000u)
                 {
-                    fields.Add(new GameDatabase.FieldDto { Kind = "str", Index = (int)(raw - 2000), Raw = unchecked((int)raw) });
+                    ulong strIdx = raw - 2000u;
+                    if (strIdx > (ulong)int.MaxValue)
+                        throw new InvalidDataException($"Database type {t} string field index overflow: {raw}.");
+                    fields.Add(new GameDatabase.FieldDto { Kind = "str", Index = (int)strIdx, Raw = unchecked((int)raw) });
                     strCols++;
                 }
                 else if (raw >= 1000)
@@ -1006,16 +1009,25 @@ public static class WolfDataLoader
         string? cacheFile = null;
         if (!string.IsNullOrEmpty(cacheDir))
         {
-            string safeBase = hitPath.Replace('/', '_').Replace('\\', '_');
+            var sbSafe = new StringBuilder(hitPath.Length);
+            foreach (char c in hitPath)
+            {
+                sbSafe.Append(char.IsAsciiLetterOrDigit(c) || c == '.' || c == '-' || c == '_' ? c : '_');
+            }
+            string safeBase = sbSafe.ToString().Trim('.');
+            if (safeBase.Length == 0) safeBase = "payload";
+            if (safeBase.Length > 64) safeBase = safeBase[..64];
             byte[] pathHash = SHA256.HashData(Encoding.UTF8.GetBytes(hitPath));
-            string hashSuffix = Convert.ToHexString(pathHash).Substring(0, 8).ToLowerInvariant();
+            string hashSuffix = Convert.ToHexString(pathHash).Substring(0, 12).ToLowerInvariant();
             string safeName = $"{safeBase}_{hashSuffix}";
             cacheFile = Path.Combine(cacheDir, safeName + ".bin");
             if (File.Exists(cacheFile))
             {
                 try
                 {
-                    return File.ReadAllBytes(cacheFile);
+                    byte[] cachedBytes = BoundedFileReader.ReadBytes(cacheFile, (int)ModVfs.MaxEntryReadBytes);
+                    if (cachedBytes.Length > 0)
+                        return cachedBytes;
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {

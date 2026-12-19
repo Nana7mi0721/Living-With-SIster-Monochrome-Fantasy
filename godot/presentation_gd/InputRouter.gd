@@ -2160,19 +2160,24 @@ func _reconcile_joypad_held_state() -> void:
 	_joy_cursor_velocity = compute_virtual_cursor_velocity(_joy_right_axis, virtual_cursor_sensitivity)
 
 
+const TOUCH_HOLD_ORPHAN_TIMEOUT_MS := 30000
+
+
 func _reconcile_touch_session_state() -> void:
-	if not _touch_session.has_active_points() or _touch_session.is_hold_phase():
+	if not _touch_session.has_active_points():
 		return
+	var timeout_ms := TOUCH_HOLD_ORPHAN_TIMEOUT_MS if _touch_session.is_hold_phase() else TOUCH_ORPHAN_TIMEOUT_MS
 	var now_ms := _now_msec()
 	var stale: Array = []
 	for idx in _touch_session.points.keys():
 		var pt: TouchPoint = _touch_session.points[idx]
-		if now_ms - pt.updated_ms > TOUCH_ORPHAN_TIMEOUT_MS:
+		if now_ms - pt.updated_ms > timeout_ms:
 			stale.append(idx)
 	for idx in stale:
 		_touch_session.points.erase(idx)
 	if not _touch_session.has_active_points():
 		clear_touch_state()
+		clear_confirm_hold()
 
 
 func reconcile_pointer_buttons(force_physical_check: bool = false) -> void:

@@ -671,8 +671,8 @@ public sealed class WolfArchiveReader : IDisposable
                 _entriesByPath.Clear();
                 foreach (WolfArchiveEntry e in entries)
                 {
-                    _entries.Add(e);
-                    _entriesByPath[e.RelativePath] = e;
+                    if (_entriesByPath.TryAdd(e.RelativePath, e))
+                        _entries.Add(e);
                 }
                 return;
             }
@@ -752,8 +752,8 @@ public sealed class WolfArchiveReader : IDisposable
                 _entriesByPath.Clear();
                 foreach (WolfArchiveEntry e in entries)
                 {
-                    _entries.Add(e);
-                    _entriesByPath[e.RelativePath] = e;
+                    if (_entriesByPath.TryAdd(e.RelativePath, e))
+                        _entries.Add(e);
                 }
                 return;
             }
@@ -816,6 +816,8 @@ public sealed class WolfArchiveReader : IDisposable
             ulong huffPressSize = BinaryPrimitives.ReadUInt64LittleEndian(head.AsSpan(fhPos + 64, 8));
 
             (string origName, byte[] upperBytes) = ReadAndVerifyName(head, checked((int)nameAddr), fileTabOffset);
+            if (!IsSafeArchiveSegment(origName))
+                throw new InvalidDataException($"DXArchive entry segment invalid: '{origName}'.");
             string fullRel = string.IsNullOrEmpty(dirPrefix) ? origName : $"{dirPrefix}/{origName}";
             if (fullRel.Length > MaxNameBytes)
                 throw new InvalidDataException($"DXArchive entry relative path exceeds MaxNameBytes ({fullRel.Length} > {MaxNameBytes}).");
@@ -888,6 +890,8 @@ public sealed class WolfArchiveReader : IDisposable
             uint pressSize = BinaryPrimitives.ReadUInt32LittleEndian(head.AsSpan(fhPos + 40, 4));
 
             (string origName, byte[] upperBytes) = ReadAndVerifyName(head, checked((int)nameAddr), fileTabOffset);
+            if (!IsSafeArchiveSegment(origName))
+                throw new InvalidDataException($"DXArchive entry segment invalid: '{origName}'.");
             string fullRel = string.IsNullOrEmpty(dirPrefix) ? origName : $"{dirPrefix}/{origName}";
             if (fullRel.Length > MaxNameBytes)
                 throw new InvalidDataException($"DXArchive entry relative path exceeds MaxNameBytes ({fullRel.Length} > {MaxNameBytes}).");
@@ -1039,9 +1043,11 @@ public sealed class WolfArchiveReader : IDisposable
             byte[] huffIn = ReadExactAt(dataOffset, huffLen);
             if (IsEncrypted)
                 KeyConvV8(huffIn, perFileKey, (long)entry.DataSize);
-            byte[] huffOut = HuffmanDecode(huffIn);
+            bool splitC = HuffmanEncodeKB != 0xFF && entry.PressDataSize > (ulong)(hBytes * 2);
+            ulong maxHuffOutC = splitC ? (ulong)(hBytes * 2) : Math.Min(entry.PressDataSize, (ulong)MaxEntryBytes);
+            byte[] huffOut = HuffmanDecodeCore(huffIn, maxHuffOutC, long.MaxValue);
 
-            if (HuffmanEncodeKB != 0xFF && entry.PressDataSize > (ulong)(hBytes * 2))
+            if (splitC)
             {
                 int pressLen = checked((int)entry.PressDataSize);
                 int midLen = checked(pressLen - hBytes * 2);
@@ -1074,9 +1080,11 @@ public sealed class WolfArchiveReader : IDisposable
             byte[] huffIn = ReadExactAt(dataOffset, huffLen);
             if (IsEncrypted)
                 KeyConvV8(huffIn, perFileKey, (long)entry.DataSize);
-            byte[] huffOut = HuffmanDecode(huffIn);
+            bool splitD = HuffmanEncodeKB != 0xFF && entry.DataSize > (ulong)(hBytes * 2);
+            ulong maxHuffOutD = splitD ? (ulong)(hBytes * 2) : Math.Min(entry.DataSize, (ulong)MaxEntryBytes);
+            byte[] huffOut = HuffmanDecodeCore(huffIn, maxHuffOutD, long.MaxValue);
 
-            if (HuffmanEncodeKB != 0xFF && entry.DataSize > (ulong)(hBytes * 2))
+            if (splitD)
             {
                 int outLen = checked((int)entry.DataSize);
                 int midLen = checked(outLen - hBytes * 2);
@@ -1153,6 +1161,18 @@ public sealed class WolfArchiveReader : IDisposable
             offset += anc.Length;
         }
         return KeyCreateV8(combined);
+    }
+
+    private static bool IsSafeArchiveSegment(string seg)
+    {
+        if (string.IsNullOrEmpty(seg) || seg == "." || seg == "..")
+            return false;
+        foreach (char c in seg)
+        {
+            if (c < 0x20 || c == '/' || c == '\\')
+                return false;
+        }
+        return true;
     }
 
     private byte[] ReadExactAt(long offset, int length)

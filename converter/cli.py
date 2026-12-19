@@ -242,8 +242,25 @@ STAGES = {"all": cmd_all, "manifest": cmd_manifest, "programs": cmd_programs,
           "map-tiles": cmd_map_tiles, "validate": cmd_validate}
 
 
+def _validate_output_leaf_name(name: str, flag: str) -> str | None:
+    if not name or name in (".", "..") or "\0" in name or "/" in name or "\\" in name:
+        return f"invalid {flag} value {name!r}: must be a plain file name without path separators"
+    if os.path.basename(name) != name:
+        return f"invalid {flag} value {name!r}: must not traverse outside --out"
+    return None
+
+
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    for flag, attr in (
+        ("--programs-name", "programs_name"),
+        ("--database-name", "database_name"),
+        ("--map-tiles-name", "map_tiles_name"),
+    ):
+        err = _validate_output_leaf_name(getattr(args, attr, ""), flag)
+        if err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
     fn = STAGES.get(args.stage)
     if fn is None:
         print(f"stage {args.stage!r} not implemented yet (M0 skeleton)", file=sys.stderr)

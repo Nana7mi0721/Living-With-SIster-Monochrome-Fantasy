@@ -48,6 +48,11 @@ class Reader(BaseReader):
         return b.decode("utf-8", "replace")
 
 
+def _check_count(r: Reader, count: int, min_bytes: int, label: str) -> None:
+    if count < 0 or (min_bytes > 0 and count > r.remaining() // min_bytes):
+        raise WolfEof(f"eof at {r.pos}: {label} count {count} exceeds remaining {r.remaining()}")
+
+
 def skip_object(r: Reader):
     r.u32(); r.u32(); r.u32(); r.u32(); r.u8(); r.u32()
     r.mem_data(2)
@@ -56,6 +61,7 @@ def skip_object(r: Reader):
     for _ in range(2):
         for _ in range(6): r.u8()
         c = r.u32()
+        _check_count(r, c, 3, "route")
         for _ in range(c):
             r.u8()
             n1 = r.u8(); [r.u32() for _ in range(n1)]
@@ -64,6 +70,7 @@ def skip_object(r: Reader):
     for _ in range(3): r.u8()
     c = r.u32()
     if c < 0x80000000:
+        _check_count(r, c, 4, "object vars")
         for _ in range(c): r.u32()
     r.u8(); r.u8()
     for _ in range(4): r.u32()
@@ -71,6 +78,7 @@ def skip_object(r: Reader):
     for _ in range(3): r.u32()
     raw = r.u16()
     c = raw if raw < 0x8000 else 0
+    _check_count(r, c, 2, "object strings")
     for _ in range(c): r.mem_data(2)
     r.u32(); r.u8(); r.u32(); r.u32()
     r.u32(); r.u32()
@@ -104,6 +112,7 @@ def import_save_file(path: str, slot_index: int) -> dict:
     chip_image = r.mem_data_str(4)
     for _ in range(31): r.mem_data(4)
     vars2_c = r.u32()
+    _check_count(r, vars2_c, 4, "vars2")
     switches = {}
     for i in range(vars2_c):
         val = r.u32()
@@ -111,9 +120,11 @@ def import_save_file(path: str, slot_index: int) -> dict:
             switches[str(i)] = True
 
     obj_c = r.u32()
+    _check_count(r, obj_c, 4, "objects")
     for _ in range(obj_c): skip_object(r)
     for _ in range(11): r.u32()
     vars3_c = r.u32()
+    _check_count(r, vars3_c, 4, "vars3")
     for _ in range(vars3_c): r.u32()
 
     # Part2
@@ -157,41 +168,58 @@ def import_save_file(path: str, slot_index: int) -> dict:
     for _ in range(24): r.u32()
     for _ in range(4): r.u32()
     r.mem_data(4)
-    c = r.u32(); [r.mem_data(4) for _ in range(c)]
+    c = r.u32()
+    _check_count(r, c, 4, "part2 strings")
+    [r.mem_data(4) for _ in range(c)]
 
     # Part3
     r.u32()
     v2 = r.u32()
+    _check_count(r, v2, 4, "part3 v2")
     for _ in range(v2):
         gc = r.u32()
+        _check_count(r, gc, 1, "part3 gc")
         for _ in range(gc):
             per = r.u8(); [r.u32() for _ in range(per)]
     v3 = r.u32()
+    _check_count(r, v3, 4, "part3 v3")
     normal_vars = {}
     for row_idx in range(v3):
         rc = r.u32()
+        _check_count(r, rc, 4, "part3 rc")
         words = [r.i32() for _ in range(rc)]
         if row_idx == 0:
             normal_vars = {str(j): words[j] for j in range(len(words))}
-    v4 = r.u32(); [r.mem_data(4) for _ in range(v4)]
+    v4 = r.u32()
+    _check_count(r, v4, 4, "part3 v4")
+    [r.mem_data(4) for _ in range(v4)]
     v5 = r.u32()
+    _check_count(r, v5, 1, "part3 v5")
     for _ in range(v5):
         lc = r.u8(); [r.u32() for _ in range(lc)]
     v6 = r.u32()
+    _check_count(r, v6, 1, "part3 v6")
     for _ in range(v6):
         sc = r.u8(); [r.mem_data(4) for _ in range(sc)]
 
     # Part4
     skip_object(r)
-    p4_c = r.u32(); [skip_object(r) for _ in range(p4_c)]
+    p4_c = r.u32()
+    _check_count(r, p4_c, 4, "part4 objects")
+    [skip_object(r) for _ in range(p4_c)]
     r.u8(); r.u8()
-    p4_v2 = r.u32(); [r.u32() for _ in range(p4_v2)]
-    p4_v3 = r.u32(); [r.u64() for _ in range(p4_v3)]
+    p4_v2 = r.u32()
+    _check_count(r, p4_v2, 4, "part4 v2")
+    [r.u32() for _ in range(p4_v2)]
+    p4_v3 = r.u32()
+    _check_count(r, p4_v3, 8, "part4 v3")
+    [r.u64() for _ in range(p4_v3)]
 
     # Part5
     p5_v1 = r.u16()
     pics = []
     if (p5_v1 & 0x8000) == 0:
+        _check_count(r, p5_v1, 16, "part5 pics")
         for _ in range(p5_v1):
             pic_id = r.u32()
             r.u8(); r.u8(); r.u16()
@@ -212,8 +240,11 @@ def import_save_file(path: str, slot_index: int) -> dict:
             for _ in range(21): r.u32()
             for _ in range(5): r.u32()
             sub_count = r.u32()
+            _check_count(r, sub_count, 4, "part5 sub")
             for _ in range(sub_count):
-                slen = r.u32(); [r.u32() for _ in range(slen)]
+                slen = r.u32()
+                _check_count(r, slen, 4, "part5 slen")
+                [r.u32() for _ in range(slen)]
             for _ in range(7): r.u32()
             pics.append({
                 "id": pic_id if pic_id < 0x80000000 else pic_id - 0x100000000,
@@ -225,6 +256,7 @@ def import_save_file(path: str, slot_index: int) -> dict:
     # VarDB
     r.u8()
     t_count = r.u32()
+    _check_count(r, t_count, 8, "VarDB tables")
     db_overrides = []
     for t in range(t_count):
         unk = r.i32()
@@ -260,6 +292,7 @@ def import_save_file(path: str, slot_index: int) -> dict:
     p7_v1 = r.u8()
     if p7_v1 == 1:
         c = r.u32()
+        _check_count(r, c, 2, "part7")
         for _ in range(c):
             tag = r.u8()
             if tag < 0xFA: r.u8()

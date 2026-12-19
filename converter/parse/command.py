@@ -27,6 +27,8 @@ def read_route(r: Reader) -> dict:
         "route_options": r.u8(),
     }
     count = r.u32()
+    if count > r.remaining() // 3:
+        raise ValueError(f"move route step count {count} exceeds remaining {r.remaining()} bytes")
     steps = []
     for _ in range(count):
         kind = r.u8()
