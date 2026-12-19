@@ -147,7 +147,7 @@ while [ "$#" -gt 0 ]; do
     --gradle-build) GRADLE_BUILD=true; shift ;;
     --build-android-plugin) BUILD_PLUGIN_ONLY=true; shift ;;
     --skip-plugin-build) SKIP_PLUGIN_BUILD=true; shift ;;
-    --media-pak) need_arg "$@"; MEDIA_PAK_OPT="$2"; shift 2 ;;
+    --media-pak) need_arg "$@"; MEDIA_PAK_OPT="$2"; LOSSLESS=false; DELTA=false; shift 2 ;;
     --out-dir)  need_arg "$@"; OUT_DIR="$2"; shift 2 ;;
     --dry-run)  DRY_RUN=true; shift ;;
     --force)    FORCE=true; shift ;;
