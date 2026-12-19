@@ -1168,4 +1168,82 @@ public sealed class ModVfsAndArchiveTests
         using Stream stream = entry.Open();
         stream.Write(payload, 0, payload.Length);
     }
+
+    [Fact]
+    public void TextExpander_NestedAndSelfReferentialDbEscapes_TerminateWithoutStackOverflow()
+    {
+        var prog = new Program { Id = 1, Title = "test", SelfBase = 0 };
+        var inst = new Instance { Program = prog };
+        var vars = new Variables();
+        vars.SetStr(1, "\\udb[\\s[1]:0:0]");
+
+        string selfRef = TextExpander.Expand("\\s[1]", inst, vars, (k, t, r, c) => "0");
+        Assert.NotNull(selfRef);
+
+        var deep = new StringBuilder();
+        for (int i = 0; i < 40; i++) deep.Append("\\udb[");
+        deep.Append('0');
+        for (int i = 0; i < 40; i++) deep.Append(":0:0]");
+        string nested = TextExpander.Expand(deep.ToString(), inst, vars, (k, t, r, c) => "1");
+        Assert.NotNull(nested);
+    }
+
+    [Fact]
+    public void ModConfigStore_CorruptedConfigFailsClosed_AndSyncDisablesDiscoveredMods()
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), $"lwsmf_modcfg_corrupt_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            string modZip = Path.Combine(tmp, "untrusted_mod.zip");
+            using (var zip = ZipFile.Open(modZip, ZipArchiveMode.Create))
+            {
+                WriteZipEntry(zip, "Data/Picture/title.png", [0x89, 0x50, 0x4E, 0x47]);
+            }
+            string cfgPath = ModConfigStore.GetConfigPath(tmp);
+            File.WriteAllText(cfgPath, "{corrupted json", Encoding.UTF8);
+
+            Assert.False(ModConfigStore.TryLoad(tmp, out ModConfigFileDto loaded, out string err));
+            Assert.NotEmpty(err);
+            Assert.Empty(loaded.Mods);
+            Assert.True(File.Exists(cfgPath + ".corrupt"));
+
+            ModConfigFileDto synced = ModConfigStore.SyncWithDirectory(tmp);
+            ModEntryDto entry = Assert.Single(synced.Mods);
+            Assert.False(entry.Enabled);
+            Assert.True(entry.IgnoreScripts);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ModVfs_MountRejectsDuplicateZipEntryPaths()
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), $"lwsmf_dup_zip_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            string dupZip = Path.Combine(tmp, "dup_entries.zip");
+            using (var zip = ZipFile.Open(dupZip, ZipArchiveMode.Create))
+            {
+                WriteZipEntry(zip, "Data/BasicData/CommonEvent.dat", [1, 2, 3, 4]);
+                WriteZipEntry(zip, "data/basicdata/commonevent.dat", [9, 9, 9, 9]);
+            }
+
+            using var vfs = new ModVfs();
+            vfs.Mount(tmp, new ModConfigFileDto
+            {
+                Mods = [new() { Id = "dup", Name = "Dup", SourcePath = "dup_entries.zip", Enabled = true, Order = 1 }],
+            });
+            Assert.Equal(0, vfs.MountedModCount);
+            Assert.Contains(vfs.MountErrors, msg => msg.Contains("重复条目路径", StringComparison.Ordinal));
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
 }

@@ -475,15 +475,6 @@ jobs:
             dist/templates/ios
           key: custom-tpl-${{ env.GODOT_RELEASE }}-ios-arm64-${{ hashFiles('tools/templates/build_custom_template.py', 'tools/templates/custom_2d_mono.py') }}
 
-      - name: Upload iOS custom template
-        if: ${{ !cancelled() && (steps.tpl-cache.outputs.cache-hit == 'true' || steps.tpl-build.outcome == 'success') }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: lwsmf-custom-template-ios-arm64
-          path: dist/templates/ios/ios.zip
-          if-no-files-found: error
-          retention-days: 30
-
       - name: Verify iOS custom template structure
         shell: bash
         run: |
@@ -508,6 +499,15 @@ jobs:
               f"engine={main_bytes} camera={camera_bytes}"
           )
           PY
+
+      - name: Upload iOS custom template
+        if: ${{ !cancelled() && (steps.tpl-cache.outputs.cache-hit == 'true' || steps.tpl-build.outcome == 'success') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: lwsmf-custom-template-ios-arm64
+          path: dist/templates/ios/ios.zip
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Smoke-build unsigned iOS IPA with custom template
         run: |

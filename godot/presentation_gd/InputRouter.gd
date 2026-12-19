@@ -377,6 +377,11 @@ func _notification(what: int) -> void:
 			or what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
 		clear_touch_state()
 		clear_joypad_state()
+		clear_confirm_hold()
+		pointer_pressed = false
+		right_pressed = false
+		middle_pressed = false
+		_click_latch = false
 
 
 func _unhandled_input(event: InputEvent) -> void:

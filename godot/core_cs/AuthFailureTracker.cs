@@ -217,10 +217,8 @@ public sealed class AuthFailureTracker
     {
         lock (_gate)
         {
+            // Only clear the authenticating client's counter; never lift a global brute-force lock.
             _clients.Remove(clientKey ?? "");
-            _globalFailures = 0;
-            _hasGlobalLock = false;
-            _globalLockedUntilMs = 0;
         }
     }
 

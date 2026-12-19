@@ -178,7 +178,16 @@ internal object UriStagingImporter {
         try {
             synchronized(queueLock) {
                 val indexFile = File(stagingRoot, QUEUE_INDEX_FILE)
-                appendBatchLocked(indexFile, payload)
+                val quotaErr = appendBatchWithQuotaLocked(
+                    indexFile = indexFile,
+                    stagingRoot = stagingRoot,
+                    payload = payload,
+                    newBatchBytes = batchBytes,
+                )
+                if (quotaErr != null) {
+                    batchDir.deleteRecursively()
+                    return ImportOutcome(null, quotaErr)
+                }
             }
         } catch (e: IOException) {
             batchDir.deleteRecursively()
@@ -186,6 +195,45 @@ internal object UriStagingImporter {
             return ImportOutcome(null, "写入暂存队列失败，请重试")
         }
         return ImportOutcome(payload, "")
+    }
+
+    internal fun computeStagingBytes(stagingRoot: File): Long {
+        if (!stagingRoot.isDirectory) return 0L
+        var total = 0L
+        stagingRoot.walkTopDown().forEach { f ->
+            if (f.isFile) {
+                total += f.length().coerceAtLeast(0L)
+            }
+        }
+        return total
+    }
+
+    internal fun appendBatchWithQuotaLocked(
+        indexFile: File,
+        stagingRoot: File,
+        payload: StagingSecurityPolicy.ImportBatchPayload,
+        newBatchBytes: Long,
+        maxPendingBatches: Int = StagingSecurityPolicy.MAX_PENDING_BATCHES,
+        maxTotalStagingBytes: Long = StagingSecurityPolicy.MAX_TOTAL_STAGING_BYTES,
+        readText: (File) -> String = { it.readText(Charsets.UTF_8) },
+    ): String? {
+        val existing = readBatchesLocked(indexFile, readText)
+        if (existing.size >= maxPendingBatches) {
+            return "待处理导入队列已达上限（最多 $maxPendingBatches 批），请先回到游戏内处理现有文件"
+        }
+        val currentTotalBytes = computeStagingBytes(stagingRoot)
+        // batchDir is already written under stagingRoot; compare currentTotalBytes (and guard against double count).
+        val effectiveTotal = maxOf(currentTotalBytes, newBatchBytes)
+        if (effectiveTotal > maxTotalStagingBytes) {
+            val maxMiB = maxTotalStagingBytes / (1024L * 1024L)
+            return "暂存空间总占用超出 ${maxMiB} MiB 上限，请先在游戏内处理或清空待导入文件"
+        }
+        existing.add(payload)
+        StagingSecurityPolicy.atomicWriteText(
+            indexFile,
+            StagingSecurityPolicy.batchesToJsonArrayString(existing),
+        )
+        return null
     }
 
     internal fun appendBatchLocked(

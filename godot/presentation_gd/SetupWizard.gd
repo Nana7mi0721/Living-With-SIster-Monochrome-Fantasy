@@ -461,8 +461,13 @@ func _process(_delta: float) -> void:
 		_convert_button.disabled = false
 		if _cancel_button != null:
 			_cancel_button.disabled = true
+		var crash_log_tail := ""
+		if not _log_file.is_empty() and FileAccess.file_exists(_log_file):
+			crash_log_tail = FileAccess.get_file_as_string(_log_file).right(1200)
 		_cleanup_temp_files()
 		_status.text = "转换进程已退出，但没有状态文件；请检查手动命令或日志。"
+		if not crash_log_tail.is_empty():
+			_detail.text = "[code]%s[/code]" % _escape_bbcode(crash_log_tail)
 
 
 func _exit_tree() -> void:

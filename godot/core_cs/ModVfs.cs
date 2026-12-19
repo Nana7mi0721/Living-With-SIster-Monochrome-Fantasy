@@ -220,6 +220,7 @@ public sealed class ModVfs : IDisposable
         public MountedSource Source { get; init; } = null!;
         public string LogicalPath { get; init; } = "";
         public string RawLocator { get; init; } = "";
+        public ZipArchiveEntry? ZipEntry { get; init; }
         public WolfArchiveReader? WolfArchive { get; init; }
         public WolfArchiveEntry? WolfEntry { get; init; }
         public string Extension { get; init; } = "";
@@ -1016,7 +1017,7 @@ public sealed class ModVfs : IDisposable
         mount = null;
         error = "";
         ZipArchive? archive = null;
-        var rawItems = new List<(string SafeRel, string RawLocator, long SizeBytes, long LastWriteTicks)>();
+        var rawItems = new List<(string SafeRel, string RawLocator, ZipArchiveEntry? ZipEntry, long SizeBytes, long LastWriteTicks)>();
 
         try
         {
@@ -1053,6 +1054,7 @@ public sealed class ModVfs : IDisposable
                     return false;
                 }
 
+                var seenZipPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (ZipArchiveEntry ze in archive.Entries)
                 {
                     string fullName = ze.FullName;
@@ -1068,7 +1070,13 @@ public sealed class ModVfs : IDisposable
                         continue;
                     if (IsIgnorableEntry(safePath))
                         continue;
-                    rawItems.Add((safePath, fullName, ze.Length, zipMtimeTicks));
+                    if (!seenZipPaths.Add(safePath))
+                    {
+                        archive.Dispose();
+                        error = $"ZIP 包含重复条目路径: {safePath}";
+                        return false;
+                    }
+                    rawItems.Add((safePath, fullName, ze, ze.Length, zipMtimeTicks));
                 }
             }
             else
@@ -1094,7 +1102,7 @@ public sealed class ModVfs : IDisposable
                         mtime = fi.LastWriteTimeUtc.Ticks;
                     }
                     catch { }
-                    rawItems.Add((safePath, filePath, size, mtime));
+                    rawItems.Add((safePath, filePath, null, size, mtime));
                 }
                 rawItems.Sort((a, b) => string.Compare(a.SafeRel, b.SafeRel, StringComparison.OrdinalIgnoreCase));
             }
@@ -1118,7 +1126,7 @@ public sealed class ModVfs : IDisposable
 
             FileRecord? modBestFont = null;
             int modBestFontDepth = int.MaxValue;
-            var wolfItems = new List<(string LogicalWolfPath, string RawLocator, long SizeBytes, long LastWriteTicks)>();
+            var wolfItems = new List<(string LogicalWolfPath, string RawLocator, ZipArchiveEntry? ZipEntry, long SizeBytes, long LastWriteTicks)>();
 
             bool hasBasicDataWolf = false;
             bool hasMapDataWolf = false;
@@ -1146,7 +1154,7 @@ public sealed class ModVfs : IDisposable
 
                 if (ext == ".wolf")
                 {
-                    wolfItems.Add((logical, rawItems[i].RawLocator, rawItems[i].SizeBytes, rawItems[i].LastWriteTicks));
+                    wolfItems.Add((logical, rawItems[i].RawLocator, rawItems[i].ZipEntry, rawItems[i].SizeBytes, rawItems[i].LastWriteTicks));
                     continue;
                 }
 
@@ -1164,6 +1172,7 @@ public sealed class ModVfs : IDisposable
                     Source = source,
                     LogicalPath = logical,
                     RawLocator = rawItems[i].RawLocator,
+                    ZipEntry = rawItems[i].ZipEntry,
                     Extension = ext,
                     SizeBytes = rawItems[i].SizeBytes,
                     LastWriteUtcTicks = rawItems[i].LastWriteTicks,
@@ -1175,7 +1184,7 @@ public sealed class ModVfs : IDisposable
             // Pass 2: mount nested .wolf archives in deterministic order.
             foreach (var w in wolfItems)
             {
-                MountNestedWolfUnsafe(source, entry, w.LogicalWolfPath, w.RawLocator, w.SizeBytes, w.LastWriteTicks, ref modBestFont, ref modBestFontDepth);
+                MountNestedWolfUnsafe(source, entry, w.LogicalWolfPath, w.RawLocator, w.ZipEntry, w.SizeBytes, w.LastWriteTicks, ref modBestFont, ref modBestFontDepth);
             }
 
             source.IsLikelyLanguagePack = DetectLikelyLanguagePack(
@@ -1202,6 +1211,7 @@ public sealed class ModVfs : IDisposable
         ModEntryDto entry,
         string logicalWolfPath,
         string rawLocator,
+        ZipArchiveEntry? zipEntry,
         long wolfSizeBytes,
         long mtimeTicks,
         ref FileRecord? modBestFont,
@@ -1218,6 +1228,11 @@ public sealed class ModVfs : IDisposable
         {
             if (!source.IsZip)
             {
+                if ((File.GetAttributes(rawLocator) & FileAttributes.ReparsePoint) != 0)
+                {
+                    _mountErrors.Add($"{entry.SourcePath}/{logicalWolfPath}: refusing symlink/reparse point .wolf");
+                    return;
+                }
                 reader = WolfArchiveReader.OpenFile(rawLocator);
             }
             else
@@ -1231,7 +1246,7 @@ public sealed class ModVfs : IDisposable
                 byte[]? wolfBytes;
                 lock (source.ReadLock)
                 {
-                    ZipArchiveEntry? ze = source.Archive?.GetEntry(rawLocator);
+                    ZipArchiveEntry? ze = zipEntry ?? source.Archive?.GetEntry(rawLocator);
                     if (ze == null || ze.Length <= 0 || ze.Length > MaxEmbeddedWolfBytes || ze.Length > remainingBudget)
                         return;
                     using Stream zs = ze.Open();
@@ -1590,6 +1605,8 @@ public sealed class ModVfs : IDisposable
 
             if (!record.Source.IsZip)
             {
+                if ((File.GetAttributes(record.RawLocator) & FileAttributes.ReparsePoint) != 0)
+                    return null;
                 using var fs = new FileStream(record.RawLocator, FileMode.Open, FileAccess.Read, FileShare.Read);
                 if (fs.Length > maxBytes)
                     return null;
@@ -1603,7 +1620,7 @@ public sealed class ModVfs : IDisposable
                 ZipArchive? archive = record.Source.Archive;
                 if (archive == null)
                     return null;
-                ZipArchiveEntry? entry = archive.GetEntry(record.RawLocator);
+                ZipArchiveEntry? entry = record.ZipEntry ?? archive.GetEntry(record.RawLocator);
                 if (entry == null || entry.Length > maxBytes)
                     return null;
 
@@ -1647,6 +1664,8 @@ public sealed class ModVfs : IDisposable
 
             if (!record.Source.IsZip)
             {
+                if ((File.GetAttributes(record.RawLocator) & FileAttributes.ReparsePoint) != 0)
+                    return false;
                 using var fs = new FileStream(record.RawLocator, FileMode.Open, FileAccess.Read, FileShare.Read);
                 if (fs.Length <= 0 || fs.Length > MaxEntryReadBytes)
                     return false;
@@ -1664,7 +1683,7 @@ public sealed class ModVfs : IDisposable
                 ZipArchive? archive = record.Source.Archive;
                 if (archive == null)
                     return false;
-                ZipArchiveEntry? entry = archive.GetEntry(record.RawLocator);
+                ZipArchiveEntry? entry = record.ZipEntry ?? archive.GetEntry(record.RawLocator);
                 if (entry == null || entry.Length <= 0 || entry.Length > MaxEntryReadBytes)
                     return false;
 

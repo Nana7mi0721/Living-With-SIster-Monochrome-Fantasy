@@ -31,8 +31,11 @@ namespace {
 static constexpr uint64_t kLwsmfMaxImportBytes = 256ULL * 1024ULL * 1024ULL;
 static constexpr uint64_t kLwsmfMaxModImportBytes = 512ULL * 1024ULL * 1024ULL;
 static constexpr uint64_t kLwsmfMaxBatchBytes = 256ULL * 1024ULL * 1024ULL;
+static constexpr uint64_t kLwsmfMaxTotalStagingBytes = 512ULL * 1024ULL * 1024ULL;
+static constexpr uint64_t kLwsmfMaxExportBytes = 256ULL * 1024ULL * 1024ULL;
 static constexpr uint64_t kLwsmfMaxSingleSaveBytes = 32ULL * 1024ULL * 1024ULL;
 static constexpr NSUInteger kLwsmfMaxBatchFiles = 20;
+static constexpr NSUInteger kLwsmfMaxPendingBatches = 16;
 static constexpr size_t kLwsmfStreamChunkBytes = 65536;
 static constexpr NSTimeInterval kLwsmfPresentWatchdogSeconds = 1.2;
 static constexpr NSTimeInterval kLwsmfDetachedDebounceSeconds = 0.45;
@@ -295,6 +298,107 @@ static BOOL LwsmfPathEqualsOrInsideDir(NSString *candidate, NSString *dir) {
         return YES;
     }
     return [normCand hasPrefix:[normDir stringByAppendingString:@"/"]];
+}
+
+static uint64_t LwsmfComputeDirectoryBytes(NSString *rootDir) {
+    if (rootDir == nil || rootDir.length == 0) {
+        return 0ULL;
+    }
+    NSFileManager *fm = [[NSFileManager alloc] init];
+    NSDirectoryEnumerator<NSURL *> *en = [fm enumeratorAtURL:[NSURL fileURLWithPath:rootDir]
+                                  includingPropertiesForKeys:@[NSURLIsRegularFileKey, NSURLFileSizeKey]
+                                                     options:0
+                                                errorHandler:nil];
+    uint64_t total = 0ULL;
+    for (NSURL *fileUrl in en) {
+        NSNumber *isReg = nil;
+        if (![fileUrl getResourceValue:&isReg forKey:NSURLIsRegularFileKey error:nil] || ![isReg boolValue]) {
+            continue;
+        }
+        NSNumber *sz = nil;
+        if ([fileUrl getResourceValue:&sz forKey:NSURLFileSizeKey error:nil] && sz != nil && sz.unsignedLongLongValue > 0ULL) {
+            total += sz.unsignedLongLongValue;
+        }
+    }
+    return total;
+}
+
+static NSString *LwsmfCanonicalCachesDir() {
+    NSArray<NSString *> *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+    NSString *cachesDir = caches.firstObject;
+    if (cachesDir == nil || cachesDir.length == 0) {
+        return nil;
+    }
+    return LwsmfCanonicalizePath(cachesDir);
+}
+
+static BOOL LwsmfIsAllowedExportSourcePath(NSString *canonicalPath) {
+    if (canonicalPath == nil || canonicalPath.length == 0) {
+        return NO;
+    }
+    NSString *docsDir = LwsmfCanonicalDocumentsDir();
+    NSString *cachesDir = LwsmfCanonicalCachesDir();
+    NSString *tmpDir = LwsmfCanonicalizePath(NSTemporaryDirectory());
+    return LwsmfPathEqualsOrInsideDir(canonicalPath, docsDir)
+        || LwsmfPathEqualsOrInsideDir(canonicalPath, cachesDir)
+        || LwsmfPathEqualsOrInsideDir(canonicalPath, tmpDir);
+}
+
+static BOOL LwsmfCopyExportFileNoFollow(NSString *srcPath, NSString *destPath, uint64_t maxBytes) {
+    int srcFd = open(srcPath.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (srcFd < 0) {
+        return NO;
+    }
+    struct stat st {};
+    if (fstat(srcFd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || (uint64_t)st.st_size > maxBytes) {
+        close(srcFd);
+        return NO;
+    }
+    int dstFd = open(destPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (dstFd < 0) {
+        close(srcFd);
+        return NO;
+    }
+    uint8_t buf[kLwsmfStreamChunkBytes];
+    uint64_t copied = 0ULL;
+    BOOL ok = YES;
+    while (true) {
+        ssize_t n = read(srcFd, buf, sizeof(buf));
+        if (n == 0) {
+            break;
+        }
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ok = NO;
+            break;
+        }
+        copied += (uint64_t)n;
+        if (copied > maxBytes) {
+            ok = NO;
+            break;
+        }
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(dstFd, buf + off, (size_t)(n - off));
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                ok = NO;
+                break;
+            }
+            off += w;
+        }
+        if (!ok) break;
+    }
+    close(srcFd);
+    if (ok && fsync(dstFd) != 0) {
+        ok = NO;
+    }
+    close(dstFd);
+    if (!ok || copied == 0ULL) {
+        unlink(destPath.fileSystemRepresentation);
+        return NO;
+    }
+    return YES;
 }
 
 static NSString *LwsmfPendingManifestPath(NSString *stagingRoot) {
@@ -1207,11 +1311,18 @@ static void LwsmfHandleOpenURLs(NSArray<NSURL *> *urls, BOOL isColdStart) {
                 BOOL batchCommitted = NO;
                 @synchronized(LwsmfStagingLock()) {
                     if (LwsmfLoadPendingBatchesLocked()) {
-                        [sPendingBatches addObject:batchPayload];
-                        if (LwsmfSavePendingBatchesLocked()) {
-                            batchCommitted = YES;
+                        uint64_t totalStagingBytes = LwsmfComputeDirectoryBytes(stagingRoot);
+                        BOOL withinBatchCap = (sPendingBatches.count < kLwsmfMaxPendingBatches);
+                        BOOL withinByteCap = (totalStagingBytes <= kLwsmfMaxTotalStagingBytes);
+                        if (withinBatchCap && withinByteCap) {
+                            [sPendingBatches addObject:batchPayload];
+                            if (LwsmfSavePendingBatchesLocked()) {
+                                batchCommitted = YES;
+                            } else {
+                                [sPendingBatches removeLastObject];
+                                [fm removeItemAtPath:batchDir error:nil];
+                            }
                         } else {
-                            [sPendingBatches removeLastObject];
                             [fm removeItemAtPath:batchDir error:nil];
                         }
                     } else {
@@ -2094,8 +2205,12 @@ LWSMF_IOS_EXPORT int lwsmf_ios_present_export_picker(const char *source_path, co
                 }
 
                 NSFileManager *fm = [[NSFileManager alloc] init];
+                NSString *canonicalSourcePath = LwsmfCanonicalizePath(sourcePath);
                 BOOL isDir = NO;
-                if (![fm fileExistsAtPath:sourcePath isDirectory:&isDir] || isDir) {
+                if (canonicalSourcePath == nil
+                    || !LwsmfIsAllowedExportSourcePath(canonicalSourcePath)
+                    || ![fm fileExistsAtPath:canonicalSourcePath isDirectory:&isDir]
+                    || isDir) {
                     LwsmfFinishGeneration(gen, 2, @"");
                     return;
                 }
@@ -2108,9 +2223,9 @@ LWSMF_IOS_EXPORT int lwsmf_ios_present_export_picker(const char *source_path, co
                     return;
                 }
 
-                NSString *safeName = LwsmfSanitizeFilename(suggestedName ?: sourcePath.lastPathComponent, @"export.dat");
+                NSString *safeName = LwsmfSanitizeFilename(suggestedName ?: canonicalSourcePath.lastPathComponent, @"export.dat");
                 NSString *stagedPath = [stagingDir stringByAppendingPathComponent:safeName];
-                if (![fm copyItemAtPath:sourcePath toPath:stagedPath error:&err]) {
+                if (!LwsmfCopyExportFileNoFollow(canonicalSourcePath, stagedPath, kLwsmfMaxExportBytes)) {
                     [fm removeItemAtPath:stagingDir error:nil];
                     LwsmfFinishGeneration(gen, 2, @"");
                     return;

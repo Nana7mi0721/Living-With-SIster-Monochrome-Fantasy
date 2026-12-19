@@ -8,6 +8,7 @@ namespace Lwsmf.Core;
 public static class TextExpander
 {
     public const int MaxExpandedChars = EventVm.MaxStringChars;
+    public const int MaxRecursionDepth = 16;
 
     /// <summary>
     /// Expand variable and database escapes. <paramref name="readDb"/> receives the WOLF
@@ -15,7 +16,11 @@ public static class TextExpander
     /// text; without it the database escapes stay verbatim for a caller that cannot read cells.
     /// </summary>
     public static string Expand(string text, Instance inst, Variables vars,
-        Func<int, int, int, int, string>? readDb = null)
+        Func<int, int, int, int, string>? readDb = null) =>
+        ExpandInternal(text, inst, vars, readDb, recursionDepth: 0);
+
+    private static string ExpandInternal(string text, Instance inst, Variables vars,
+        Func<int, int, int, int, string>? readDb, int recursionDepth)
     {
         if (string.IsNullOrEmpty(text))
             return text;
@@ -25,10 +30,13 @@ public static class TextExpander
         if (text.Length > MaxExpandedChars)
             return text.Substring(0, MaxExpandedChars);
 
+        if (recursionDepth >= MaxRecursionDepth)
+            return text;
+
         string current = text;
         for (int pass = 0; pass < 64; pass++)
         {
-            if (!TryExpandOnce(current, inst, vars, readDb, out string next, out bool truncated))
+            if (!TryExpandOnce(current, inst, vars, readDb, recursionDepth, out string next, out bool truncated))
                 break;
             current = next;
             if (truncated)
@@ -38,14 +46,14 @@ public static class TextExpander
     }
 
     private static bool TryExpandOnce(string text, Instance inst, Variables vars,
-        Func<int, int, int, int, string>? readDb, out string expanded, out bool truncated)
+        Func<int, int, int, int, string>? readDb, int recursionDepth, out string expanded, out bool truncated)
     {
         ReadOnlySpan<char> span = text.AsSpan();
         for (int i = span.Length - 1; i >= 0; i--)
         {
             if (span[i] != '\\') continue;
 
-            if (TryParseEscape(span, i, inst, vars, readDb, out int end, out string replacement))
+            if (TryParseEscape(span, i, inst, vars, readDb, recursionDepth, out int end, out string replacement))
             {
                 int prefixLen = Math.Min(i, MaxExpandedChars);
                 int remaining = MaxExpandedChars - prefixLen;
@@ -73,7 +81,7 @@ public static class TextExpander
     }
 
     private static bool TryParseEscape(ReadOnlySpan<char> text, int start, Instance inst, Variables vars,
-        Func<int, int, int, int, string>? readDb, out int end, out string replacement)
+        Func<int, int, int, int, string>? readDb, int recursionDepth, out int end, out string replacement)
     {
         end = start;
         replacement = "";
@@ -102,7 +110,7 @@ public static class TextExpander
             // A database escape is a cell read, not a colour: [type:row:column], each
             // field itself an expression.
             if (readDb == null) return false;
-            replacement = ReadDb(body, dbKind, inst, vars, readDb);
+            replacement = ReadDb(body, dbKind, inst, vars, readDb, recursionDepth);
             return true;
         }
 
@@ -155,7 +163,7 @@ public static class TextExpander
     /// zero so a nested escape such as \udb[\cself[90]:\cself[10]:8] keeps its fields.
     /// </summary>
     private static string ReadDb(ReadOnlySpan<char> body, int kind, Instance inst, Variables vars,
-        Func<int, int, int, int, string> readDb)
+        Func<int, int, int, int, string> readDb, int recursionDepth)
     {
         int start0 = 0, len0 = 0;
         int start1 = 0, len1 = 0;
@@ -193,7 +201,11 @@ public static class TextExpander
             {
                 return int.TryParse(slice.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int direct) ? direct : 0;
             }
-            string field = Expand(slice.ToString(), inst, vars, readDb).Trim();
+            if (recursionDepth + 1 >= MaxRecursionDepth)
+            {
+                return 0;
+            }
+            string field = ExpandInternal(slice.ToString(), inst, vars, readDb, recursionDepth + 1).Trim();
             return int.TryParse(field, NumberStyles.Integer, CultureInfo.InvariantCulture, out int value) ? value : 0;
         }
 

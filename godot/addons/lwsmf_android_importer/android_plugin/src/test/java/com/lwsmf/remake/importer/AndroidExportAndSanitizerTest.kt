@@ -173,6 +173,72 @@ class AndroidExportAndSanitizerTest {
     }
 
     @Test
+    fun uriStagingImporterQuotaEnforcesMaxBatchesAndTotalBytes() {
+        val stagingRoot = java.nio.file.Files.createTempDirectory("lwsmf_android_quota_").toFile()
+        try {
+            val indexFile = File(stagingRoot, "pending_imports.json")
+            fun makePayload(id: String) = StagingSecurityPolicy.ImportBatchPayload(
+                batchId = id,
+                source = "android_share",
+                timestampUtcMs = 1L,
+                files = listOf(
+                    StagingSecurityPolicy.StagedFileEntry(
+                        stagingPath = File(stagingRoot, "$id/save.json").path,
+                        displayName = "save.json",
+                        declaredMime = "application/json",
+                        detectedMagic = "json",
+                        sizeBytes = 1024L,
+                        sha256 = "0".repeat(64),
+                    ),
+                ),
+                warnings = emptyList(),
+            )
+
+            assertNull(
+                UriStagingImporter.appendBatchWithQuotaLocked(
+                    indexFile = indexFile,
+                    stagingRoot = stagingRoot,
+                    payload = makePayload("b1"),
+                    newBatchBytes = 1024L,
+                    maxPendingBatches = 2,
+                    maxTotalStagingBytes = 4096L,
+                ),
+            )
+            assertNull(
+                UriStagingImporter.appendBatchWithQuotaLocked(
+                    indexFile = indexFile,
+                    stagingRoot = stagingRoot,
+                    payload = makePayload("b2"),
+                    newBatchBytes = 1024L,
+                    maxPendingBatches = 2,
+                    maxTotalStagingBytes = 4096L,
+                ),
+            )
+            val batchCapErr = UriStagingImporter.appendBatchWithQuotaLocked(
+                indexFile = indexFile,
+                stagingRoot = stagingRoot,
+                payload = makePayload("b3"),
+                newBatchBytes = 1024L,
+                maxPendingBatches = 2,
+                maxTotalStagingBytes = 4096L,
+            )
+            assertTrue(batchCapErr != null && batchCapErr.contains("上限"))
+
+            val byteCapErr = UriStagingImporter.appendBatchWithQuotaLocked(
+                indexFile = indexFile,
+                stagingRoot = stagingRoot,
+                payload = makePayload("b4"),
+                newBatchBytes = 8192L,
+                maxPendingBatches = 10,
+                maxTotalStagingBytes = 4096L,
+            )
+            assertTrue(byteCapErr != null && byteCapErr.contains("暂存空间"))
+        } finally {
+            stagingRoot.deleteRecursively()
+        }
+    }
+
+    @Test
     fun androidLanIpResolverCallbackRaceGuardIsProtectedByMonitorLock() {
         val gen1 = AndroidLanIpResolver.beginMonitorSessionForTest()
         assertTrue(AndroidLanIpResolver.tryApplyLinkPropertiesForGeneration(gen1, "net-1", listOf("192.168.1.50")))

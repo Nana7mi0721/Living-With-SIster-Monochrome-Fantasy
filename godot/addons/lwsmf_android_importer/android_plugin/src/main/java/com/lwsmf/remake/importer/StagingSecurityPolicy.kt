@@ -14,6 +14,8 @@ import java.util.zip.ZipInputStream
 internal object StagingSecurityPolicy {
     const val SCHEMA_VERSION = 1
     const val MAX_BATCH_FILES = 20
+    const val MAX_PENDING_BATCHES = 16
+    const val MAX_TOTAL_STAGING_BYTES = 512L * 1024L * 1024L
     const val MAX_SINGLE_SAVE_BYTES = 32L * 1024L * 1024L
     const val MAX_SINGLE_ZIP_BYTES = 256L * 1024L * 1024L
     const val MAX_BATCH_BYTES = 256L * 1024L * 1024L

@@ -266,7 +266,10 @@ public sealed class CoreCsTests
         Assert.True(tracker.RegisterFailure("10.0.0.6").Locked);
         Assert.True(tracker.IsLocked("10.0.0.7"));
 
+        // A single client authenticating must not lift the global brute-force lock for other clients.
         tracker.Reset("10.0.0.1");
+        Assert.True(tracker.IsLocked("10.0.0.7"));
+        tracker.Clear();
         Assert.False(tracker.IsLocked("10.0.0.7"));
     }
 

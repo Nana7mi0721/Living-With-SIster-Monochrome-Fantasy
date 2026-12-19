@@ -392,6 +392,20 @@ class ReleaseToolsTest(unittest.TestCase):
             self.assertEqual(len(leaks), 1, leaks)
             self.assertIn("custom_dir/leak.txt", leaks[0])
 
+    def test_release_audit_dist_scans_text_files_for_privacy_leaks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp) / "dist"
+            (dist / "game").mkdir(parents=True)
+            (dist / "game_data").mkdir(parents=True)
+            (dist / "work/all").mkdir(parents=True)
+            win_home = "C:" + "/Users/" + "alice/secret"
+            (dist / "README.txt").write_text(f"leaked path: {win_home}\n", encoding="utf-8")
+            errors, _ = release_audit.audit(dist)
+            self.assertTrue(
+                any("privacy/path leak" in err and "README.txt" in err for err in errors),
+                errors,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

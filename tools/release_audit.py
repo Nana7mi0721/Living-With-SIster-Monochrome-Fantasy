@@ -240,11 +240,18 @@ def audit(
                 continue
         stats["assets"] += 1
 
+    dist_text_exts = {
+        ".txt", ".md", ".json", ".cfg", ".ini", ".bat", ".sh",
+        ".ps1", ".log", ".xml", ".yml", ".yaml", ".csv",
+    }
     local_patterns = _load_local_privacy_patterns(Path(__file__).resolve().parent.parent, errors)
     for path in dist.rglob("*"):
         if path.is_file():
             stats["files"] += 1
             stats["bytes"] += path.stat().st_size
+            if path.suffix.lower() in dist_text_exts:
+                rel_label = path.relative_to(dist).as_posix()
+                _scan_text_privacy(path, rel_label, errors, local_patterns)
 
     prog_path = dist / "game_data/programs.json"
     prog_br_path = dist / "game_data/programs.json.br"

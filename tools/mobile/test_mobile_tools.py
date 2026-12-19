@@ -2496,6 +2496,10 @@ class MobileToolsTest(unittest.TestCase):
         )
         self.assertEqual(tpl_wf.count(f"key: {expected_android_cache_key}"), 2)
         self.assertLess(
+            tpl_wf.index("Verify iOS custom template structure"),
+            tpl_wf.index("Upload iOS custom template"),
+        )
+        self.assertLess(
             tpl_wf.index("Upload iOS custom template"),
             tpl_wf.index("Smoke-build unsigned iOS IPA with custom template"),
         )
@@ -2504,6 +2508,8 @@ class MobileToolsTest(unittest.TestCase):
         self.assertIn("NoAuthCrossHostRedirect", ios_wf)
         self.assertIn("IOS_TEMPLATE_ARTIFACT_FALLBACK_OK", ios_wf)
         self.assertIn("runs?status=completed&per_page=20", ios_wf)
+        self.assertIn('head_branch not in ("main", "master")', ios_wf)
+        self.assertIn('conclusion != "success"', ios_wf)
         self.assertIn('printf \'%s\\n\' "${GODOT_VERSION}.stable.mono" > "$TEMPLATE_DIR/version.txt"', ios_wf)
         self.assertNotIn("Godot_v${GODOT_RELEASE}_mono_export_templates.tpz", ios_wf)
         self.assertIn("ANDROID_SOURCE_ZIP_READY", tpl_wf)

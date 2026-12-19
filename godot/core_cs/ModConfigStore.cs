@@ -161,8 +161,13 @@ public static class ModConfigStore
         return string.IsNullOrEmpty(slug) ? "mod" : slug;
     }
 
-    public static ModConfigFileDto Load(string modsDir)
+    public const int MaxConfigBytes = 1 * 1024 * 1024;
+
+    public static ModConfigFileDto Load(string modsDir) => LoadCore(modsDir, out _);
+
+    private static ModConfigFileDto LoadCore(string modsDir, out bool parseCorrupted)
     {
+        parseCorrupted = false;
         var empty = new ModConfigFileDto { SchemaVersion = CurrentSchemaVersion };
         if (string.IsNullOrWhiteSpace(modsDir))
             return empty;
@@ -172,12 +177,42 @@ public static class ModConfigStore
         {
             try
             {
+                if ((File.GetAttributes(configPath) & FileAttributes.ReparsePoint) != 0)
+                {
+                    parseCorrupted = true;
+                    return empty;
+                }
                 using var fs = new FileStream(configPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                using var reader = new StreamReader(fs, AtomicFileIo.Utf8NoBom, detectEncodingFromByteOrderMarks: true);
+                if (fs.CanSeek && fs.Length > MaxConfigBytes)
+                {
+                    parseCorrupted = true;
+                    BackupCorruptedConfigBestEffort(configPath);
+                    return empty;
+                }
+                using var ms = new MemoryStream(fs.CanSeek ? (int)Math.Min(fs.Length, MaxConfigBytes) : 4096);
+                byte[] chunk = new byte[8192];
+                long total = 0;
+                int n;
+                while ((n = fs.Read(chunk, 0, chunk.Length)) > 0)
+                {
+                    total += n;
+                    if (total > MaxConfigBytes)
+                    {
+                        parseCorrupted = true;
+                        BackupCorruptedConfigBestEffort(configPath);
+                        return empty;
+                    }
+                    ms.Write(chunk, 0, n);
+                }
+                using var reader = new StreamReader(new MemoryStream(ms.GetBuffer(), 0, (int)ms.Length, writable: false), AtomicFileIo.Utf8NoBom, detectEncodingFromByteOrderMarks: true);
                 string raw = reader.ReadToEnd();
                 ModConfigFileDto? parsed = JsonSerializer.Deserialize(raw, LwsmfJsonContext.Default.ModConfigFileDto);
                 if (parsed == null)
+                {
+                    parseCorrupted = true;
+                    BackupCorruptedConfigBestEffort(configPath);
                     return empty;
+                }
                 return Sanitize(parsed);
             }
             catch (FileNotFoundException)
@@ -190,6 +225,8 @@ public static class ModConfigStore
             }
             catch (JsonException)
             {
+                parseCorrupted = true;
+                BackupCorruptedConfigBestEffort(configPath);
                 return empty;
             }
             catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < ReadRetryDelaysMs.Length)
@@ -199,11 +236,31 @@ public static class ModConfigStore
         }
     }
 
+    private static void BackupCorruptedConfigBestEffort(string configPath)
+    {
+        try
+        {
+            string backupPath = configPath + ".corrupt";
+            if (!File.Exists(backupPath))
+            {
+                File.Copy(configPath, backupPath, overwrite: false);
+            }
+        }
+        catch
+        {
+        }
+    }
+
     public static bool TryLoad(string modsDir, out ModConfigFileDto config, out string error)
     {
         try
         {
-            config = Load(modsDir);
+            config = LoadCore(modsDir, out bool parseCorrupted);
+            if (parseCorrupted)
+            {
+                error = "mods_config.json is corrupted or exceeds size limit";
+                return false;
+            }
             error = "";
             return true;
         }
@@ -277,7 +334,10 @@ public static class ModConfigStore
         if (string.IsNullOrWhiteSpace(modsDir) || !Directory.Exists(modsDir))
             return synced;
 
-        ModConfigFileDto baseCfg = Sanitize(existing ?? Load(modsDir));
+        bool parseCorrupted = false;
+        ModConfigFileDto baseCfg = existing != null
+            ? Sanitize(existing)
+            : Sanitize(LoadCore(modsDir, out parseCorrupted));
         var diskSources = DiscoverDiskSources(modsDir);
         var diskLookup = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (string src in diskSources)
@@ -316,9 +376,10 @@ public static class ModConfigStore
                 Id = uniqueId,
                 Name = DefaultDisplayName(src),
                 SourcePath = src,
-                Enabled = true,
+                // Fail closed when mods_config.json is corrupted so previously disabled/isolated Mods are not re-activated.
+                Enabled = !parseCorrupted,
                 Order = 0,
-                IgnoreScripts = false,
+                IgnoreScripts = parseCorrupted,
             });
         }
 
@@ -394,6 +455,15 @@ public static class ModConfigStore
                 string name = Path.GetFileName(entryPath);
                 if (!IsSafeRelativeSourcePath(name))
                     continue;
+                try
+                {
+                    if ((File.GetAttributes(entryPath) & FileAttributes.ReparsePoint) != 0)
+                        continue;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    continue;
+                }
                 if (Directory.Exists(entryPath))
                 {
                     sources.Add(name);

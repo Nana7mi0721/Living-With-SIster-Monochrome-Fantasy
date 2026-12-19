@@ -145,8 +145,19 @@ jobs:
           artifact_run_id = None
           for run in runs:
               run_id = run.get("id")
-              if not run_id:
+              head_branch = str(run.get("head_branch") or "")
+              if not run_id or head_branch not in ("main", "master"):
                   continue
+              conclusion = str(run.get("conclusion") or "")
+              if conclusion != "success":
+                  # Allow a partial multi-platform run only if the iOS build job itself succeeded.
+                  jobs = get_json(f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/jobs?per_page=20").get("jobs") or []
+                  ios_ok = any(
+                      "ios" in str(j.get("name") or "").lower() and str(j.get("conclusion") or "") == "success"
+                      for j in jobs
+                  )
+                  if not ios_ok:
+                      continue
               arts = get_json(f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=50").get("artifacts") or []
               for art in arts:
                   if art.get("name") == "lwsmf-custom-template-ios-arm64" and not art.get("expired"):
