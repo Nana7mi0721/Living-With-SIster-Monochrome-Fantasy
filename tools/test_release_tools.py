@@ -154,43 +154,25 @@ class ReleaseToolsTest(unittest.TestCase):
                     self.assertEqual(release_audit.main(["--asset-audit", "--strict"]), 1)
 
     def test_package_scripts_validate_proxy_mirror_and_semver(self) -> None:
-        import shutil
+        common_py = (REPO_ROOT / "tools/release/common.py").read_text(encoding="utf-8")
+        self.assertIn("validate_semver_version", common_py)
+        android_py = (REPO_ROOT / "tools/release/android_packager.py").read_text(encoding="utf-8")
+        self.assertIn("SAFE_PROXY_HOST_RE", android_py)
+        self.assertIn("SAFE_MIRROR_URL_RE", android_py)
+        self.assertIn("validate_semver_version", android_py)
+        ios_py = (REPO_ROOT / "tools/release/ios_packager.py").read_text(encoding="utf-8")
+        self.assertIn("validate_semver_version", ios_py)
+        win_py = (REPO_ROOT / "tools/release/win_packager.py").read_text(encoding="utf-8")
+        self.assertIn("validate_semver_version", win_py)
+        self.assertIn("if not args.demo:", win_py)
 
-        common_sh = (REPO_ROOT / "tools/lib_release_common.sh").read_text(encoding="utf-8")
-        self.assertIn("validate_semver_version", common_sh)
-        android_sh = (REPO_ROOT / "tools/package_android.sh").read_text(encoding="utf-8")
-        self.assertIn("SAFE_PROXY_HOST_RE", android_sh)
-        self.assertIn("SAFE_MIRROR_URL_RE", android_sh)
-        self.assertIn("validate_semver_version", android_sh)
-        ios_sh = (REPO_ROOT / "tools/package_ios.sh").read_text(encoding="utf-8")
-        self.assertIn("validate_semver_version", ios_sh)
-        rel_sh = (REPO_ROOT / "tools/package_release.sh").read_text(encoding="utf-8")
-        self.assertIn("validate_semver_version", rel_sh)
-        self.assertIn('if [ "$DEMO" != true ]; then', rel_sh)
+        from release.common import validate_semver_version
 
-        bash_bin = shutil.which("bash")
-        if bash_bin:
-            common_posix = (REPO_ROOT / "tools/lib_release_common.sh").as_posix()
-            proc = subprocess.run(
-                [
-                    bash_bin,
-                    "-c",
-                    (
-                        f'source "{common_posix}"\n'
-                        'validate_semver_version "0.1.1"\n'
-                        'validate_semver_version "0.2.0-rc.1"\n'
-                        '! validate_semver_version "01.0.0" 2>/dev/null\n'
-                        '! validate_semver_version "0.1.1-01" 2>/dev/null\n'
-                        '! validate_semver_version "bad/../1" 2>/dev/null\n'
-                        'echo SEMVER_OK\n'
-                    ),
-                ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=True,
-            )
-            self.assertIn("SEMVER_OK", proc.stdout)
+        validate_semver_version("0.1.1")
+        validate_semver_version("0.2.0-rc.1")
+        for bad in ("01.0.0", "0.1.1-01", "bad/../1"):
+            with self.assertRaises(ValueError):
+                validate_semver_version(bad)
 
     def test_release_packager_bat_disables_delayed_expansion_and_avoids_call_on_args(self) -> None:
         bat_path = REPO_ROOT / "tools/release_packager.bat"

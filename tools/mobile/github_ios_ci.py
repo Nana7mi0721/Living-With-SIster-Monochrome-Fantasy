@@ -332,6 +332,7 @@ def save_local_rayburst_config(
     repo_root: Path,
     *,
     secret: str = "",
+    rpc_secret: str = "",
     port: int = 29110,
     rpc_port: int = 29100,
     download_dir: str = "",
@@ -352,6 +353,8 @@ def save_local_rayburst_config(
     existing["rpc_port"] = int(rpc_port)
     if secret.strip():
         existing["secret"] = secret.strip()
+    if rpc_secret.strip():
+        existing["rpc_secret"] = rpc_secret.strip()
     if download_dir.strip():
         existing["download_dir"] = download_dir.strip()
     content = json.dumps(existing, ensure_ascii=False, indent=2) + "\n"
