@@ -384,7 +384,7 @@ def check_environment(
                 add(
                     "WARN",
                     "android_sdk:plugin",
-                    f"missing {', '.join(missing_parts)} (needed for --gradle-build plugin build; zero-Gradle still works)",
+                    f"missing {', '.join(missing_parts)} (needed for Gradle plugin build)",
                 )
         else:
             add("MISSING", "android_sdk", "not found (set ANDROID_HOME or install Android SDK platform-tools/build-tools)", blocker=True)

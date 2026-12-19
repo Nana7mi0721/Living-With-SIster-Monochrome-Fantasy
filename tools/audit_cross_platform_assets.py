@@ -235,7 +235,6 @@ def audit_cross_platform(
     game_data_dir: Path,
     work_all_dir: Path,
     media_pak_path: Path,
-    hd_pak_path: Path | None = None,
     allow_missing_references: bool = False,
     pruned: bool = False,
 ) -> dict[str, Any]:
@@ -352,82 +351,6 @@ def audit_cross_platform(
             else:
                 errors.append(msg)
 
-    # 5. Optional media_hd.pak vs media.pak dimension/aspect-ratio check.
-    hd_checked = 0
-    hd_mismatches: list[str] = []
-    if hd_pak_path is not None:
-        if not hd_pak_path.is_file():
-            errors.append(f"hd_pak not found: {hd_pak_path}")
-        else:
-            try:
-                hd_toc = read_pak_toc(hd_pak_path)
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"invalid media_hd.pak: {exc}")
-                hd_toc = {}
-            if "hd_manifest.json" in hd_toc:
-                try:
-                    from PIL import Image
-                except ImportError:
-                    Image = None  # type: ignore[assignment]
-                    errors.append("Pillow is required to validate media_hd.pak image dimensions")
-                try:
-                    manifest_raw = read_pak_entry_bytes(hd_pak_path, hd_toc["hd_manifest.json"])
-                    manifest_obj = json.loads(manifest_raw.decode("utf-8"))
-                    hd_entries = manifest_obj.get("entries") or {}
-                    if not isinstance(hd_entries, dict):
-                        raise ValueError("hd_manifest.json 'entries' is not an object")
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(f"unreadable hd_manifest.json in {hd_pak_path}: {exc}")
-                    hd_entries = {}
-
-                if Image is not None:
-                    for raw_key, item in sorted(hd_entries.items()):
-                        if not isinstance(item, dict):
-                            continue
-                        key = norm_key(str(raw_key))
-                        hd_rel = norm_key(str(item.get("path", "")))
-                        scale = float(item.get("scale", 2.0))
-                        if not hd_rel or hd_rel not in hd_toc:
-                            msg = f"HD entry missing in media_hd.pak: {raw_key} -> {hd_rel}"
-                            hd_mismatches.append(msg)
-                            errors.append(msg)
-                            continue
-                        base_1x_key = resolve_key_in_index(key, pak_keys)
-                        if base_1x_key is None:
-                            continue
-                        hd_checked += 1
-                        try:
-                            hd_bytes = read_pak_entry_bytes(hd_pak_path, hd_toc[hd_rel])
-                            base_bytes = read_pak_entry_bytes(media_pak_path, pak_toc[base_1x_key])
-                            with Image.open(io.BytesIO(hd_bytes)) as img_hd:
-                                w_hd, h_hd = img_hd.size
-                            delta_hdr = pack_media.parse_delta_header(base_bytes)
-                            if delta_hdr is not None:
-                                w_1x, h_1x = delta_hdr[1], delta_hdr[2]
-                            else:
-                                with Image.open(io.BytesIO(base_bytes)) as img_1x:
-                                    w_1x, h_1x = img_1x.size
-                        except Exception as exc:  # noqa: BLE001
-                            msg = f"HD decode failed for {raw_key}: {exc}"
-                            hd_mismatches.append(msg)
-                            errors.append(msg)
-                            continue
-                        if w_1x <= 0 or h_1x <= 0 or w_hd <= 0 or h_hd <= 0:
-                            msg = f"HD invalid zero dimension for {raw_key}: 1x=({w_1x},{h_1x}) hd=({w_hd},{h_hd})"
-                            hd_mismatches.append(msg)
-                            errors.append(msg)
-                            continue
-                        aspect_delta = abs((w_hd / h_hd) - (w_1x / h_1x))
-                        width_scale = w_hd / w_1x
-                        if aspect_delta >= 1e-3 or not math.isclose(width_scale, scale, rel_tol=0.0, abs_tol=1e-6):
-                            msg = (
-                                f"HD dimension/aspect mismatch for {raw_key}: "
-                                f"1x={w_1x}x{h_1x} hd={w_hd}x{h_hd} scale={scale} "
-                                f"(w_ratio={width_scale:.6f}, aspect_delta={aspect_delta:.6f})"
-                            )
-                            hd_mismatches.append(msg)
-                            errors.append(msg)
-
     summary = {
         "pak_entries": len(pak_keys),
         "loose_entries": len(loose_keys),
@@ -439,8 +362,6 @@ def audit_cross_platform(
         "pak_not_in_loose": len(pak_not_in_loose),
         "basename_collisions": len(collisions),
         "determinism_mismatches": len(determinism_mismatches),
-        "hd_checked": hd_checked,
-        "hd_mismatches": len(hd_mismatches),
         "font_in_pak": bool(font_in_pak),
         "font_loose": bool(font_loose),
         "warnings": len(warnings),
@@ -456,7 +377,6 @@ def audit_cross_platform(
         "loose_not_in_pak": loose_not_in_pak,
         "missing_in_pak_existing": missing_in_pak_existing,
         "missing_refs": missing_refs,
-        "hd_mismatches": hd_mismatches,
     }
 
 
@@ -465,7 +385,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--game-data", type=Path, default=REPO_ROOT / "game_data")
     parser.add_argument("--work-all", type=Path, default=REPO_ROOT / "work/all")
     parser.add_argument("--media-pak", type=Path, default=None)
-    parser.add_argument("--hd-pak", type=Path, default=None)
     parser.add_argument("--json-out", type=Path, default=None)
     parser.add_argument("--allow-missing-references", action="store_true")
     parser.add_argument(
@@ -480,7 +399,6 @@ def main(argv: list[str] | None = None) -> int:
         game_data_dir=args.game_data,
         work_all_dir=args.work_all,
         media_pak_path=media_pak,
-        hd_pak_path=args.hd_pak,
         allow_missing_references=args.allow_missing_references,
         pruned=args.pruned,
     )
@@ -496,7 +414,7 @@ def main(argv: list[str] | None = None) -> int:
         f"refs={s.get('program_refs', 0)}+{s.get('database_refs', 0)} "
         f"collisions={s.get('basename_collisions', 0)} det_err={s.get('determinism_mismatches', 0)} "
         f"loose_only={s.get('loose_not_in_pak', 0)} missing_existing={s.get('existing_refs_missing_in_pak', 0)} "
-        f"missing_refs={s.get('missing_refs', 0)} hd={s.get('hd_checked', 0)}/{s.get('hd_mismatches', 0)} "
+        f"missing_refs={s.get('missing_refs', 0)} "
         f"font_pak={int(bool(s.get('font_in_pak', False)))} font_loose={int(bool(s.get('font_loose', False)))} "
         f"warnings={s.get('warnings', 0)} errors={s.get('errors', 0)}"
     )

@@ -15,9 +15,9 @@ OUT_DIR=""
 GAME_DATA_DIR=""
 WORK_ALL_DIR=""
 MEDIA_PAK_OPT=""
-LOSSLESS=false
-DELTA=false
-BROTLI=false
+LOSSLESS=true
+DELTA=true
+BROTLI=true
 FONT_OPT=""
 TEMPLATE_OPT=""
 GODOT_BIN="${GODOT_BIN:-${GODOT:-$(command -v godot 2>/dev/null || command -v Godot 2>/dev/null || true)}}"
@@ -65,7 +65,7 @@ while [ "$#" -gt 0 ]; do
     --out-dir)   need_arg "$@"; OUT_DIR="$2"; shift 2 ;;
     --game-data) need_arg "$@"; GAME_DATA_DIR="$2"; shift 2 ;;
     --work-all)  need_arg "$@"; WORK_ALL_DIR="$2"; shift 2 ;;
-    --media-pak) need_arg "$@"; MEDIA_PAK_OPT="$2"; shift 2 ;;
+    --media-pak) need_arg "$@"; MEDIA_PAK_OPT="$2"; LOSSLESS=false; DELTA=false; shift 2 ;;
     --lossless)  LOSSLESS=true; shift ;;
     --delta)     DELTA=true; shift ;;
     --brotli)    BROTLI=true; shift ;;

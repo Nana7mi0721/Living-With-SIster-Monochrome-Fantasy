@@ -42,9 +42,8 @@ VersionInfoProductVersion=@APP_VERSION@
 @EXTRA_LANGUAGES@
 
 [Files]
-Source: "@STAGE_DIR@\*"; DestDir: "{app}"; Excludes: "work\all\media.pak,work\all\media_hd.pak"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "@STAGE_DIR@\*"; DestDir: "{app}"; Excludes: "work\all\media.pak"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "@STAGE_DIR@\work\all\media.pak"; DestDir: "{app}\work\all"; Flags: ignoreversion nocompression
-Source: "@STAGE_DIR@\work\all\media_hd.pak"; DestDir: "{app}\work\all"; Flags: ignoreversion nocompression skipifsourcedoesntexist
 Source: "@SETUP_WELCOME@"; DestDir: "{tmp}"; DestName: "setup_welcome.png"; Flags: dontcopy
 
 [Icons]

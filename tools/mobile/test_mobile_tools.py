@@ -760,7 +760,6 @@ class MobileToolsTest(unittest.TestCase):
         self.assertIn("SolidCompression=yes", iss_tmpl)
         self.assertIn("LZMADictionarySize=65536", iss_tmpl)
         self.assertIn("media.pak", iss_tmpl)
-        self.assertIn("media_hd.pak", iss_tmpl)
         self.assertIn("nocompression", iss_tmpl)
         self.assertIn("SetupIconFile=@SETUP_ICON@", iss_tmpl)
         self.assertIn("WizardImageFile=@SETUP_FINISH@", iss_tmpl)
@@ -1134,16 +1133,6 @@ class MobileToolsTest(unittest.TestCase):
                 pak,
             )
 
-            hd_pak = wa / "media_hd.pak"
-            hd_manifest = {"entries": {"picture/face01.png": {"path": "picture/face01.png", "scale": 2.0}}}
-            pack_media.write_pak(
-                [
-                    ("hd_manifest.json", json.dumps(hd_manifest).encode("utf-8")),
-                    ("picture/face01.png", png_bytes(64, 32)),
-                ],
-                hd_pak,
-            )
-
             json_out = t / "report.json"
             rc = audit_cross_platform_assets.main(
                 [
@@ -1153,8 +1142,6 @@ class MobileToolsTest(unittest.TestCase):
                     str(wa),
                     "--media-pak",
                     str(pak),
-                    "--hd-pak",
-                    str(hd_pak),
                     "--json-out",
                     str(json_out),
                 ]
@@ -1162,23 +1149,6 @@ class MobileToolsTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             rep = json.loads(json_out.read_text(encoding="utf-8"))
             self.assertTrue(rep["ok"])
-            self.assertEqual(rep["summary"]["hd_checked"], 1)
-            self.assertEqual(rep["summary"]["hd_mismatches"], 0)
-
-            # Corrupt HD aspect ratio (64x48 instead of 64x32) fails.
-            pack_media.write_pak(
-                [
-                    ("hd_manifest.json", json.dumps(hd_manifest).encode("utf-8")),
-                    ("picture/face01.png", png_bytes(64, 48)),
-                ],
-                hd_pak,
-            )
-            self.assertEqual(
-                audit_cross_platform_assets.main(
-                    ["--game-data", str(gd), "--work-all", str(wa), "--media-pak", str(pak), "--hd-pak", str(hd_pak)]
-                ),
-                1,
-            )
 
             # Referenced existing loose SystemFile/charicon.png missing from media.pak fails even with --allow-missing-references.
             pack_media.write_pak([("Picture/face01.png", face_bytes), ("Lolita.ttf", b"TTF")], pak)
@@ -1860,18 +1830,15 @@ class MobileToolsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             cfg_file = t / "cfg.json"
-            cfg = release_tui.ReleaseConfig(version="0.2.0", media_mode="lossless", brotli=True, win_installer=True)
+            cfg = release_tui.ReleaseConfig(version="0.2.0", win_installer=True)
             release_tui.save_config(cfg, cfg_file)
             loaded = release_tui.load_config(cfg_file)
             self.assertEqual(loaded.version, "0.2.0")
-            self.assertEqual(loaded.media_mode, "lossless")
-            self.assertTrue(loaded.media_delta)
 
-            # Invalid media_mode falls back to lossless with Modes 1-3 delta enabled.
+            # Legacy media_mode keys are ignored cleanly on load.
             cfg_file.write_text(json.dumps({"version": "0.1.0", "media_mode": "invalid_mode"}), encoding="utf-8")
             sanitized = release_tui.load_config(cfg_file)
-            self.assertEqual(sanitized.media_mode, "lossless")
-            self.assertTrue(sanitized.media_delta)
+            self.assertEqual(sanitized.version, "0.1.0")
 
             win_tpl = t / "windows_release_x86_64.exe"
             and_tpl = t / "android_release.apk"
@@ -1936,8 +1903,6 @@ class MobileToolsTest(unittest.TestCase):
 
             and_rel_cfg = release_tui.ReleaseConfig(
                 version="0.2.0",
-                media_mode="lossless",
-                brotli=True,
                 android_mode="release",
                 android_keystore=str(t / "rel.keystore"),
                 android_ks_pass="ks-secret",
@@ -1969,7 +1934,7 @@ class MobileToolsTest(unittest.TestCase):
 
             no_tpl_env = dict(fake_env)
             no_tpl_env["custom_templates"] = {"windows": None, "android": None, "ios": None}
-            no_tpl_cfg = release_tui.ReleaseConfig(version="0.2.0", media_mode="copy")
+            no_tpl_cfg = release_tui.ReleaseConfig(version="0.2.0")
             win_no_tpl_cmd, _, _ = release_tui.build_platform_plan("windows", no_tpl_cfg, no_tpl_env, REPO_ROOT)
             and_debug_cmd, _, _ = release_tui.build_platform_plan("android", no_tpl_cfg, no_tpl_env, REPO_ROOT)
             self.assertNotIn("--official-template", win_no_tpl_cmd)
@@ -2205,7 +2170,6 @@ class MobileToolsTest(unittest.TestCase):
                 android_ks_user="releasekey",
                 android_ks_pass="super-secret-ks",
                 android_key_pass="super-secret-key",
-                include_hd=True,
             )
             release_tui.save_config(cfg, cfg_file)
             saved_text = cfg_file.read_text(encoding="utf-8")
@@ -2215,12 +2179,15 @@ class MobileToolsTest(unittest.TestCase):
             self.assertNotIn("super-secret-ks", saved_text)
             self.assertNotIn("super-secret-key", saved_text)
 
-            # Even if a config file contains legacy plaintext password keys, load_config ignores them.
+            # Legacy config keys (include_hd / android_gradle_build / media_mode) are ignored silently on load.
             cfg_file.write_text(
                 json.dumps(
                     {
                         "version": "0.3.0",
                         "android_mode": "release",
+                        "include_hd": True,
+                        "android_gradle_build": False,
+                        "media_mode": "copy",
                         "android_ks_pass": "leaked-pass",
                         "android_key_pass": "leaked-key",
                     }
@@ -2267,12 +2234,8 @@ class MobileToolsTest(unittest.TestCase):
             self.assertIn("--token=***", rendered)
             self.assertIn("--ks-user releasekey", rendered)
 
-            # windows_dist_paths respects include_hd for --verify lookups.
-            hd_dir, hd_setup = release_tui.windows_dist_paths(t, cfg)
-            self.assertEqual(hd_dir, t / "dist/LWSMF-0.3.0-windows-x64-hd")
-            self.assertEqual(hd_setup, t / "dist/LWSMF-0.3.0-windows-x64-hd-setup.exe")
-            std_cfg = release_tui.ReleaseConfig(version="0.3.0", include_hd=False)
-            std_dir, std_setup = release_tui.windows_dist_paths(t, std_cfg)
+            # windows_dist_paths returns canonical standard paths.
+            std_dir, std_setup = release_tui.windows_dist_paths(t, cfg)
             self.assertEqual(std_dir, t / "dist/LWSMF-0.3.0-windows-x64")
             self.assertEqual(std_setup, t / "dist/LWSMF-0.3.0-windows-x64-setup.exe")
 
@@ -3079,9 +3042,7 @@ class MobileToolsTest(unittest.TestCase):
             self.assertNotIn("gradle_build/target_sdk", android_opts)
 
         and_sh = (REPO_ROOT / "tools/package_android.sh").read_text(encoding="utf-8")
-        self.assertIn('--set-raw "gradle_build/use_gradle_build=false"', and_sh)
-        self.assertIn('--unset "gradle_build/min_sdk"', and_sh)
-        self.assertIn('--unset "gradle_build/target_sdk"', and_sh)
+        self.assertIn('--set-raw "gradle_build/use_gradle_build=true"', and_sh)
         self.assertIn('--set-raw "gradle_build/min_sdk=24"', and_sh)
         self.assertIn('--set-raw "gradle_build/target_sdk=36"', and_sh)
 
@@ -3092,35 +3053,19 @@ class MobileToolsTest(unittest.TestCase):
             t = Path(tmp)
             cfg_file = t / "cfg.json"
             legacy_cfg_file = t / "legacy_cfg.json"
-            bad_cfg_file = t / "bad_cfg.json"
-            legacy_cfg_file.write_text(json.dumps({"version": "0.1.0"}) + "\n", encoding="utf-8")
-            bad_cfg_file.write_text("{not-json", encoding="utf-8")
-
-            default_cfg = release_tui.ReleaseConfig()
-            self.assertTrue(default_cfg.android_gradle_build)
-            self.assertEqual(
-                release_tui.android_track_label(default_cfg),
-                "Gradle + LwsmfAndroidImporter v2 插件（默认完整包）",
+            legacy_cfg_file.write_text(
+                json.dumps({"version": "0.1.0", "android_gradle_build": False}) + "\n",
+                encoding="utf-8",
             )
 
-            with mock.patch.dict(os.environ, {}, clear=False):
-                os.environ.pop("LWSMF_ANDROID_GRADLE_BUILD", None)
-                self.assertTrue(release_tui.load_config(t / "missing.json").android_gradle_build)
-                self.assertTrue(release_tui.load_config(legacy_cfg_file).android_gradle_build)
-                self.assertTrue(release_tui.load_config(bad_cfg_file).android_gradle_build)
-
-            fast_cfg = release_tui.ReleaseConfig(version="0.4.0", android_gradle_build=False)
-            self.assertEqual(release_tui.android_track_label(fast_cfg), "零 Gradle 快轨（不含原生插件）")
-            release_tui.save_config(fast_cfg, cfg_file)
-            with mock.patch.dict(os.environ, {}, clear=False):
-                os.environ.pop("LWSMF_ANDROID_GRADLE_BUILD", None)
-                loaded_fast = release_tui.load_config(cfg_file)
-                self.assertFalse(loaded_fast.android_gradle_build)
-
-            with mock.patch.dict(os.environ, {"LWSMF_ANDROID_GRADLE_BUILD": "0"}, clear=False):
-                self.assertFalse(release_tui.load_config(t / "missing.json").android_gradle_build)
-            with mock.patch.dict(os.environ, {"LWSMF_ANDROID_GRADLE_BUILD": "1"}, clear=False):
-                self.assertTrue(release_tui.load_config(cfg_file).android_gradle_build)
+            default_cfg = release_tui.ReleaseConfig()
+            self.assertEqual(
+                release_tui.android_track_label(default_cfg),
+                "Gradle + LwsmfAndroidImporter v2 插件",
+            )
+            self.assertEqual(release_tui.load_config(legacy_cfg_file).version, "0.1.0")
+            release_tui.save_config(default_cfg, cfg_file)
+            self.assertNotIn("android_gradle_build", json.loads(cfg_file.read_text(encoding="utf-8")))
 
             win_tpl = t / "windows_release_x86_64.exe"
             and_tpl = t / "android_release.apk"
@@ -3150,7 +3095,6 @@ class MobileToolsTest(unittest.TestCase):
                 "game_data_ok": True,
                 "projects_ok": True,
                 "font_path": t / "Lolita.ttf",
-                "hd_ready": False,
                 "loose_media_ready": True,
                 "pillow_ok": True,
                 "ios_engine_ipas": [],
@@ -3178,12 +3122,6 @@ class MobileToolsTest(unittest.TestCase):
                     self.assertEqual(default_env["HTTPS_PROXY"], "https://proxy.example:8443")
                     self.assertEqual(default_env["https_proxy"], "https://proxy.example:8443")
                     self.assertEqual(release_tui.validate_target_readiness("android", default_cfg, fake_env), [])
-
-                    fast_cmd, fast_env, _ = release_tui.build_platform_plan("android", fast_cfg, fake_env, REPO_ROOT)
-                    self.assertNotIn("--gradle-build", fast_cmd)
-                    self.assertNotIn("HTTP_PROXY", fast_env)
-                    self.assertNotIn("HTTPS_PROXY", fast_env)
-                    self.assertEqual(release_tui.validate_target_readiness("android", fast_cfg, fake_env), [])
 
                 with mock.patch.object(release_tui.urllib.request, "getproxies", return_value={}):
                     _, no_proxy_env, _ = release_tui.build_platform_plan("android", default_cfg, fake_env, REPO_ROOT)
@@ -3213,10 +3151,6 @@ class MobileToolsTest(unittest.TestCase):
                 any("Android SDK" in b for b in release_tui.validate_target_readiness("android", default_cfg, no_sdk_env))
             )
 
-            with self.assertRaises(SystemExit) as cm:
-                release_tui.parse_args(["--android-gradle-build", "--no-android-gradle-build"])
-            self.assertEqual(cm.exception.code, 2)
-
             out_default = _io.StringIO()
             with (
                 mock.patch.dict(os.environ, clean_proxy_env, clear=True),
@@ -3226,18 +3160,8 @@ class MobileToolsTest(unittest.TestCase):
                 mock.patch.object(sys, "stdout", out_default),
             ):
                 self.assertEqual(release_tui.main(["--build", "android", "--plan"]), 0)
-            self.assertIn("Gradle + LwsmfAndroidImporter v2 插件（默认完整包）", out_default.getvalue())
+            self.assertIn("Gradle + LwsmfAndroidImporter v2 插件", out_default.getvalue())
             self.assertIn("--gradle-build", out_default.getvalue())
-
-            out_fast = _io.StringIO()
-            with (
-                mock.patch.object(release_tui, "CONFIG_PATH", t / "fresh_cfg.json"),
-                mock.patch.object(release_tui, "collect_environment", return_value=fake_env),
-                mock.patch.object(sys, "stdout", out_fast),
-            ):
-                self.assertEqual(release_tui.main(["--build", "android", "--plan", "--no-android-gradle-build"]), 0)
-            self.assertIn("零 Gradle 快轨（不含原生插件）", out_fast.getvalue())
-            self.assertNotIn("--gradle-build", out_fast.getvalue())
 
     def test_export_preset_set_from_env_and_missing_env_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -3406,7 +3330,7 @@ class MobileToolsTest(unittest.TestCase):
         self.assertIn('package/signed=false', and_sh)
         self.assertIn("ShareTrampolineActivity", and_sh)
         self.assertIn("android:screenOrientation", and_sh)
-        self.assertIn("merging SystemFile overlay into copy-mode media.pak for Android", and_sh)
+        self.assertIn("building true-lossless media.pak for Android (delta=true)", and_sh)
         self.assertIn("not found in --debug mode; falling back to placeholder icons", and_sh)
         self.assertIn("not found in --release mode", and_sh)
 

@@ -11,9 +11,9 @@ source "$ROOT/tools/lib_release_common.sh"
 
 VERSION="0.1.2"
 APP_LABEL="妹相随"
-LOSSLESS=false
-DELTA=false
-BROTLI=false
+LOSSLESS=true
+DELTA=true
+BROTLI=true
 BUILD_MODE="debug"
 KEYSTORE_OPT=""
 KS_USER_OPT="androiddebugkey"
@@ -26,10 +26,7 @@ OUT_DIR=""
 DRY_RUN=false
 FORCE=false
 ALLOW_PLACEHOLDER=false
-GRADLE_BUILD=false
-if [ "${LWSMF_ANDROID_GRADLE_BUILD:-0}" = "1" ]; then
-  GRADLE_BUILD=true
-fi
+GRADLE_BUILD=true
 BUILD_PLUGIN_ONLY=false
 SKIP_PLUGIN_BUILD=false
 
@@ -247,7 +244,6 @@ ANDROID_BUILD_DIR="$ROOT/godot/android"
 ANDROID_BUILD_CREATED=false
 ANDROID_BUILD_BAK="$ROOT/work/out/android/android_dir.bak.$$.$RANDOM"
 LOSSLESS_PAK="$ROOT/work/out/android/media-lossless.$$.$RANDOM.pak"
-COPY_PAK="$ROOT/work/out/android/media-copy.$$.$RANDOM.pak"
 MEDIA_OVERLAY="$ROOT/work/out/android/media_overlay.$$.$RANDOM"
 ICON_OUT="$ROOT/work/out/release_icons.android.$$.$RANDOM"
 ICON_STAGE="$ROOT/godot/assets/boot/generated"
@@ -278,7 +274,7 @@ cleanup() {
   if [ "$ICON_STAGE_CREATED" = true ]; then
     rm -rf "$ICON_STAGE"
   fi
-  rm -rf "$ICON_OUT" "$MEDIA_OVERLAY" "$CUSTOM_ANDROID_SRC_ZIP" "$COPY_PAK" "$LOSSLESS_PAK" "$PLUGIN_BOOTSTRAP_DIR"
+  rm -rf "$ICON_OUT" "$MEDIA_OVERLAY" "$CUSTOM_ANDROID_SRC_ZIP" "$LOSSLESS_PAK" "$PLUGIN_BOOTSTRAP_DIR"
   cleanup_temp_solution
 }
 trap cleanup EXIT INT TERM
@@ -631,7 +627,7 @@ WA_WIN="$(to_win_path "$ROOT/work/all")"
 
 if [ "$DRY_RUN" = true ]; then
   echo "== Android data plan (--dry-run) =="
-  echo "  track=$([ "$GRADLE_BUILD" = true ] && echo "gradle+lwsmf_android_importer" || echo "zero-gradle-template")"
+  echo "  track=gradle+lwsmf_android_importer"
   echo "  gradle_jdk=$(find_gradle_java_home || echo "none")"
   PLAN_ARGS=(plan --game-data "$GD_WIN" --work-all "$WA_WIN")
   [ -n "$MEDIA_PAK_OPT" ] && PLAN_ARGS+=(--media-pak "$(to_win_path "$MEDIA_PAK_OPT")")
@@ -671,30 +667,18 @@ if [ "$LOSSLESS" = true ] || { [ -z "$MEDIA_PAK_OPT" ] && [ -d "$ROOT/work/all/S
     cp -a "$ROOT/work/all/SystemFile/." "$MEDIA_OVERLAY/SystemFile/"
   fi
 fi
-if [ "$LOSSLESS" = true ]; then
-  echo "== building true-lossless media.pak for Android (delta=$DELTA) =="
+if [ -n "$MEDIA_PAK_OPT" ]; then
+  PAK_ARG=(--media-pak "$(to_win_path "$MEDIA_PAK_OPT")")
+else
+  echo "== building true-lossless media.pak for Android (delta=true) =="
   mkdir -p "$(dirname "$LOSSLESS_PAK")"
-  DELTA_ARGS=()
-  if [ "$DELTA" = true ]; then
-    DELTA_ARGS=(--delta)
-  fi
   "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/pack_media.py")" \
     --from-pak "$WA_WIN/media.pak" \
     --out "$(to_win_path "$LOSSLESS_PAK")" \
     --lossless \
-    "${DELTA_ARGS[@]}" \
+    --delta \
     --extra-root "$(to_win_path "$MEDIA_OVERLAY")"
   PAK_ARG=(--media-pak "$(to_win_path "$LOSSLESS_PAK")")
-elif [ -n "$MEDIA_PAK_OPT" ]; then
-  PAK_ARG=(--media-pak "$(to_win_path "$MEDIA_PAK_OPT")")
-elif [ -d "$ROOT/work/all/SystemFile" ]; then
-  echo "== merging SystemFile overlay into copy-mode media.pak for Android =="
-  mkdir -p "$(dirname "$COPY_PAK")"
-  "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/pack_media.py")" \
-    --from-pak "$WA_WIN/media.pak" \
-    --out "$(to_win_path "$COPY_PAK")" \
-    --extra-root "$(to_win_path "$MEDIA_OVERLAY")"
-  PAK_ARG=(--media-pak "$(to_win_path "$COPY_PAK")")
 fi
 
 echo "== staging godot/mobile_data =="
@@ -731,7 +715,6 @@ PATCH_SETS=(
   --set "version/name=$VERSION"
   --set-raw "version/code=$VERSION_CODE"
 )
-if [ "$GRADLE_BUILD" = true ]; then
   if [ "$SKIP_PLUGIN_BUILD" = true ]; then
     PLUGIN_AAR="$PLUGIN_DIR/bin/${BUILD_MODE}/lwsmf_android_importer-${BUILD_MODE}.aar"
     [ -f "$PLUGIN_AAR" ] || { echo "ERROR: prebuilt plugin AAR not found (--skip-plugin-build): $PLUGIN_AAR" >&2; exit 2; }
@@ -803,14 +786,6 @@ zip_fwd = str(src_zip).replace("\\", "/")
 (dest_dir.parent / ".build_version").write_text(f"{zip_fwd} [{md5_hex}]\n", encoding="utf-8", newline="\n")
 PY
   fi
-else
-  PATCH_SETS+=(
-    --set-raw "gradle_build/use_gradle_build=false"
-    --unset "gradle_build/min_sdk"
-    --unset "gradle_build/target_sdk"
-  )
-  [ -n "$TEMPLATE_OPT" ] && PATCH_SETS+=(--set "custom_template/${BUILD_MODE}=$(to_win_path "$TEMPLATE_OPT")")
-fi
 export LWSMF_PRESET_KS_PASS="$KS_PASS_OPT"
 if [ "$BUILD_MODE" = "debug" ]; then
   SIGN_KS="${KEYSTORE_OPT:-$ROOT/work/out/android/debug.keystore}"

@@ -321,7 +321,7 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                 "github_branch": "master",
                 "github_token_sources": [],
             }
-            cfg = release_tui.ReleaseConfig(version="0.2.0", media_mode="copy", ios_engine_ipa=str(ipa))
+            cfg = release_tui.ReleaseConfig(version="0.2.0", ios_engine_ipa=str(ipa))
             ui = release_tui.UI()
 
             # Single-target iOS missing icon_mobile.jpg triggers placeholder prompt and continues when confirmed.
@@ -339,6 +339,9 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             self.assertIn("LWSMF-0.2.0-ios-arm64-full.ipa", sums)
 
             # keep_going=True runs second target even when first fails.
+            prebuilt_pak = root / "prebuilt.pak"
+            prebuilt_pak.write_bytes(b"pak")
+            cfg_kg = release_tui.ReleaseConfig(version="0.2.0", media_pak=str(prebuilt_pak), ios_engine_ipa=str(ipa))
             fake_env_ok = dict(fake_env)
             fake_env_ok["publish_missing"] = []
             fake_env_ok["ios_icon_path"] = ipa
@@ -347,7 +350,7 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                 mock.patch.object(release_tui, "run_streaming_command", side_effect=[(1, 0.1), (0, 0.1)]) as run_mock2,
                 mock.patch.object(ui, "print"),
             ):
-                rc_kg = release_tui.execute_targets(["windows", "android"], cfg, root, ui, auto_yes=True, keep_going=True)
+                rc_kg = release_tui.execute_targets(["windows", "android"], cfg_kg, root, ui, auto_yes=True, keep_going=True)
             self.assertEqual(rc_kg, 1)
             self.assertEqual(run_mock2.call_count, 2)
 
@@ -533,7 +536,6 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             # Saved config with stale path warns on --check (non-blocking) but hard-blocks --plan/--build.
             stale_cfg = release_tui.ReleaseConfig(
                 version="0.2.0",
-                brotli=True,
                 win_template=str(root / "deleted_template.exe"),
             )
             release_tui.save_config(stale_cfg, cfg_path)
@@ -561,7 +563,6 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             # --ios-ci-fetch persists only ios_engine_ipa without writing transient CLI overrides.
             base_cfg = release_tui.ReleaseConfig(
                 version="0.2.0",
-                brotli=True,
                 win_installer=True,
             )
             release_tui.save_config(base_cfg, cfg_path)
@@ -572,13 +573,12 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                 mock.patch.object(release_tui, "acquire_ios_ipa_via_ci", return_value=fetched_ipa),
             ):
                 rc_fetch = release_tui.main(
-                    ["--ios-ci-fetch", "--version", "9.9.9", "--no-brotli", "--no-installer"]
+                    ["--ios-ci-fetch", "--version", "9.9.9", "--no-installer"]
                 )
             self.assertEqual(rc_fetch, 0)
             reloaded = release_tui.load_config(cfg_path)
             self.assertEqual(reloaded.ios_engine_ipa, str(fetched_ipa))
             self.assertEqual(reloaded.version, "0.2.0")
-            self.assertTrue(reloaded.brotli)
             self.assertTrue(reloaded.win_installer)
 
     def test_android_debug_vs_release_icon_policy_and_apk_png_support(self) -> None:
@@ -625,26 +625,9 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             _, _, debug_warns = release_tui.build_platform_plan("android", debug_cfg, fake_env, root)
             self.assertTrue(any("icon_mobile.jpg" in w for w in debug_warns))
 
-            zero_gradle_env = {**fake_env, "templates_dir": None}
-            debug_no_official = release_tui.validate_target_readiness("android", debug_cfg, zero_gradle_env)
+            no_official_env = {**fake_env, "templates_dir": None}
+            debug_no_official = release_tui.validate_target_readiness("android", debug_cfg, no_official_env)
             self.assertTrue(any("官方导出模板目录" in blocker for blocker in debug_no_official))
-
-            ks = root / "zero_gradle_release.keystore"
-            ks.write_bytes(b"ks")
-            zero_gradle_cfg = release_tui.ReleaseConfig(
-                version="0.1.0",
-                android_mode="release",
-                android_gradle_build=False,
-                android_keystore=str(ks),
-                android_ks_pass="pw",
-                allow_placeholder_icons=False,
-            )
-            zero_gradle_blockers = release_tui.validate_target_readiness(
-                "android",
-                zero_gradle_cfg,
-                zero_gradle_env,
-            )
-            self.assertFalse(any("官方导出模板目录" in blocker for blocker in zero_gradle_blockers))
 
             ui = release_tui.UI()
             with (
@@ -829,7 +812,7 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
 
             # Switching from debug to release with a blank path must leave debug intact.
             with (
-                mock.patch.object(release_tui, "prompt_text", side_effect=["6", "", "0"]),
+                mock.patch.object(release_tui, "prompt_text", side_effect=["3", "", "0"]),
                 mock.patch.object(release_tui, "prompt_secret") as secret_mock,
                 mock.patch.object(release_tui, "save_config") as save_mock,
                 mock.patch.object(ui, "print"),
@@ -846,7 +829,7 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
 
             # An existing contradictory release+blank config is repaired by toggling back.
             with (
-                mock.patch.object(release_tui, "prompt_text", side_effect=["6", "0"]),
+                mock.patch.object(release_tui, "prompt_text", side_effect=["3", "0"]),
                 mock.patch.object(release_tui, "prompt_secret") as secret_mock2,
                 mock.patch.object(release_tui, "save_config") as save_mock2,
                 mock.patch.object(ui, "print"),
@@ -919,10 +902,7 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             ipa.write_bytes(b"ipa")
 
             cfg_default = release_tui.ReleaseConfig()
-            self.assertEqual(cfg_default.media_mode, "lossless")
-            self.assertTrue(cfg_default.media_delta)
-            cfg_copy_auto = release_tui.ReleaseConfig(media_mode="copy")
-            self.assertFalse(cfg_copy_auto.media_delta)
+            self.assertEqual(release_tui.validate_config(cfg_default), [])
 
             fp_no_delta = release_tui.compute_lossless_media_fingerprint(root, use_delta=False)
             fp_delta = release_tui.compute_lossless_media_fingerprint(root, use_delta=True)
@@ -961,7 +941,6 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                 "game_data_ok": True,
                 "projects_ok": True,
                 "font_path": None,
-                "hd_ready": False,
                 "loose_media_ready": True,
                 "pillow_ok": True,
                 "ios_engine_ipas": [],
@@ -971,21 +950,13 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                 "git": {"branch": "master", "commit": "abc123", "dirty": 0},
             }
 
-            cfg_delta = release_tui.ReleaseConfig(media_mode="lossless", media_delta=True, ios_engine_ipa=str(ipa))
-            self.assertEqual(release_tui.validate_config(cfg_delta), [])
+            cfg_std = release_tui.ReleaseConfig(ios_engine_ipa=str(ipa))
+            self.assertEqual(release_tui.validate_config(cfg_std), [])
             for plat in ("windows", "android", "ios"):
-                cmd_delta, _, _ = release_tui.build_platform_plan(plat, cfg_delta, fake_env, root)
-                self.assertIn("--lossless", cmd_delta)
-                self.assertIn("--delta", cmd_delta)
-
-            cfg_no_delta = release_tui.ReleaseConfig(media_mode="lossless", media_delta=False, ios_engine_ipa=str(ipa))
-            for plat in ("windows", "android", "ios"):
-                cmd_plain, _, _ = release_tui.build_platform_plan(plat, cfg_no_delta, fake_env, root)
-                self.assertIn("--lossless", cmd_plain)
-                self.assertNotIn("--delta", cmd_plain)
-
-            bad_cfg = release_tui.ReleaseConfig(media_mode="copy", media_delta=True)
-            self.assertTrue(any("--delta" in err for err in release_tui.validate_config(bad_cfg)))
+                cmd_std, _, _ = release_tui.build_platform_plan(plat, cfg_std, fake_env, root)
+                self.assertIn("--lossless", cmd_std)
+                self.assertIn("--delta", cmd_std)
+                self.assertIn("--brotli", cmd_std)
 
             with (
                 mock.patch.object(release_tui, "CONFIG_PATH", root / "missing_cfg.json"),
@@ -1007,22 +978,6 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                     )
                 cp1252_buf.flush()
                 self.assertIn("PLAN windows:", cp1252_buf.buffer.getvalue().decode("cp1252"))
-                self.assertEqual(
-                    release_tui.main(["--plan", "--build", "windows", "--no-delta"]),
-                    0,
-                )
-                self.assertEqual(
-                    release_tui.main(["--plan", "--build", "windows", "--media-mode", "copy"]),
-                    0,
-                )
-                self.assertEqual(
-                    release_tui.main(["--plan", "--build", "windows", "--media-mode", "copy", "--delta"]),
-                    2,
-                )
-                self.assertEqual(
-                    release_tui.main(["--rebuild-media", "--media-mode", "copy", "--delta"]),
-                    2,
-                )
 
             # run_deep_diagnostics passes --pruned when media.pak has no MapChip.
             ui = release_tui.UI()
@@ -1050,18 +1005,6 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                     bash_env["PYTHON_BIN"] = toolchain_env.to_bash_path(sys.executable)
                 for rel_sh in ("tools/package_release.sh", "tools/package_android.sh", "tools/package_ios.sh"):
                     script_arg = toolchain_env.to_bash_path(repo_root / rel_sh)
-                    proc = subprocess.run(
-                        [bash_bin, script_arg, "--delta"],
-                        cwd=str(repo_root),
-                        env=bash_env,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        check=False,
-                    )
-                    self.assertEqual(proc.returncode, 2, msg=(rel_sh, proc.stdout, proc.stderr))
-                    self.assertIn("--delta requires --lossless", proc.stderr)
-
                     proc_slim = subprocess.run(
                         [bash_bin, script_arg, "--slim"],
                         cwd=str(repo_root),

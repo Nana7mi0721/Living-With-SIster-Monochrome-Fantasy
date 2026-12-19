@@ -389,17 +389,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo-scan", action="store_true", help="scan tracked production/tool/core-doc files for leaks")
     parser.add_argument("--asset-audit", action="store_true", help="cross-check game_data/programs.json against work/all/media.pak")
     parser.add_argument("--strict", action="store_true", help="fail non-zero if --asset-audit finds any unreferenced/stub misses")
-    parser.add_argument("--hd-root", default="", help="verify a 2x art root (hd_manifest.json) against work/retail_dat")
     args = parser.parse_args(argv)
-
-    if args.hd_root:
-        tool = Path(__file__).resolve().parent / "verify_hd_manifest.py"
-        rc = subprocess.call([sys.executable, str(tool), "--hd", args.hd_root])
-        if rc != 0:
-            print("HD_AUDIT_FAIL")
-            return 1
-        print("HD_AUDIT_OK")
-        return 0
 
     if args.asset_audit:
         repo_root = Path(__file__).resolve().parent.parent

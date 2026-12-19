@@ -71,5 +71,5 @@ python tools/run_godot_test.py res://tests/SaveImportTest.tscn --timeout 60
 
 ## 4. 高清素材层与跨端打包
 
-- **可选 2× 高清包**：`project.godot` 逻辑分辨率固定 `1024×576`（`canvas_items`），桌面端自动探测 `<root>/media_hd.pak`（移动端默认关闭），通过 `tools/upscale_assets.py` 与 `tools/pack_media.py --hd-root` 生成。
+- **分辨率基准**：`project.godot` 逻辑分辨率固定 `1024×576`（`canvas_items`），桌面端可选挂载外部 `<root>/media_hd.pak` 兼容层（移动端默认关闭）。
 - **三端打包入口**：推荐使用 `python tools/release_tui.py`（或 Windows 下 `tools/release_packager.bat`），详情见 [`../tools/release_tui.py`](../tools/release_tui.py)、[`../tools/package_release.sh`](../tools/package_release.sh) 与 [`../tools/package_android.sh`](../tools/package_android.sh)。

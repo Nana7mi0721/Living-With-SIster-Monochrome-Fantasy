@@ -88,16 +88,11 @@ def inspect_publish_dir(repo_root: Path, platform_name: str = "all") -> tuple[Pa
 @dataclass
 class ReleaseConfig:
     version: str = "0.1.2"
-    media_mode: str = "lossless"
-    media_delta: bool | None = None
-    brotli: bool = True
     win_installer: bool = True
-    include_hd: bool = False
     win_template: str = ""
     android_template: str = ""
     media_pak: str = ""
     android_mode: str = "debug"
-    android_gradle_build: bool = True
     android_keystore: str = ""
     android_ks_user: str = "androiddebugkey"
     android_ks_pass: str = ""
@@ -105,27 +100,16 @@ class ReleaseConfig:
     ios_engine_ipa: str = ""
     allow_placeholder_icons: bool = False
 
-    def __post_init__(self) -> None:
-        if self.media_delta is None:
-            resolved_mode = self.media_mode if self.media_mode in VALID_MEDIA_MODES else "lossless"
-            self.media_delta = resolved_mode == "lossless"
-
     def normalized(self) -> "ReleaseConfig":
         ver = self.version.strip() or "0.1.2"
-        mm = self.media_mode if self.media_mode in VALID_MEDIA_MODES else "lossless"
         am = self.android_mode if self.android_mode in VALID_ANDROID_MODES else "debug"
         return ReleaseConfig(
             version=ver,
-            media_mode=mm,
-            media_delta=bool(self.media_delta),
-            brotli=bool(self.brotli),
             win_installer=bool(self.win_installer),
-            include_hd=bool(self.include_hd),
             win_template=self.win_template.strip(),
             android_template=self.android_template.strip(),
             media_pak=self.media_pak.strip(),
             android_mode=am,
-            android_gradle_build=bool(self.android_gradle_build),
             android_keystore=self.android_keystore.strip(),
             android_ks_user=self.android_ks_user.strip() or "androiddebugkey",
             android_ks_pass=self.android_ks_pass,
@@ -135,12 +119,8 @@ class ReleaseConfig:
         )
 
 
-def android_track_label(cfg: ReleaseConfig) -> str:
-    return (
-        "Gradle + LwsmfAndroidImporter v2 插件（默认完整包）"
-        if cfg.android_gradle_build
-        else "零 Gradle 快轨（不含原生插件）"
-    )
+def android_track_label(_cfg: ReleaseConfig | None = None) -> str:
+    return "Gradle + LwsmfAndroidImporter v2 插件"
 
 
 def _normalize_proxy_url(raw: str) -> str:
@@ -201,8 +181,6 @@ def validate_config(cfg: ReleaseConfig) -> list[str]:
         errors.append(
             f"无效版本号 {cfg.version!r}：仅允许数字与点分段（可选 -suffix，如 0.1.0 / 0.1.0-rc1），禁止路径字符"
         )
-    if cfg.media_delta and cfg.media_mode != "lossless":
-        errors.append("--delta 仅支持真无损模式（--media-mode lossless），不能与 copy 模式同时使用")
     if cfg.media_pak and not Path(_normalize_native_path(cfg.media_pak)).is_file():
         errors.append(f"指定的 --media-pak 文件不存在: {cfg.media_pak}")
     if cfg.win_template and not Path(_normalize_native_path(cfg.win_template)).is_file():
@@ -230,11 +208,8 @@ def load_config(path: Path | None = None) -> ReleaseConfig:
     target = CONFIG_PATH if path is None else path
     env_ks_pass = os.environ.get("LWSMF_ANDROID_KS_PASS", "")
     env_key_pass = os.environ.get("LWSMF_ANDROID_KEY_PASS", "")
-    env_gradle = _parse_env_bool_override("LWSMF_ANDROID_GRADLE_BUILD")
-    default_gradle = bool(env_gradle) if env_gradle is not None else True
     if not target.is_file():
         return ReleaseConfig(
-            android_gradle_build=default_gradle,
             android_ks_pass=env_ks_pass,
             android_key_pass=env_key_pass,
         ).normalized()
@@ -242,7 +217,6 @@ def load_config(path: Path | None = None) -> ReleaseConfig:
         raw = json.loads(target.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return ReleaseConfig(
-                android_gradle_build=default_gradle,
                 android_ks_pass=env_ks_pass,
                 android_key_pass=env_key_pass,
             ).normalized()
@@ -250,14 +224,9 @@ def load_config(path: Path | None = None) -> ReleaseConfig:
         filtered = {k: v for k, v in raw.items() if k in allowed_fields}
         filtered["android_ks_pass"] = env_ks_pass
         filtered["android_key_pass"] = env_key_pass
-        if env_gradle is not None:
-            filtered["android_gradle_build"] = env_gradle
-        elif "android_gradle_build" not in filtered:
-            filtered["android_gradle_build"] = True
         return ReleaseConfig(**filtered).normalized()
     except (OSError, ValueError, TypeError):
         return ReleaseConfig(
-            android_gradle_build=default_gradle,
             android_ks_pass=env_ks_pass,
             android_key_pass=env_key_pass,
         ).normalized()
@@ -396,7 +365,6 @@ def collect_environment(repo_root: Path, version: str = "") -> dict[str, Any]:
             font_path = cand
             break
 
-    hd_ready = (repo_root / "work/hd/hd_manifest.json").is_file()
     loose_media_ready = (repo_root / "work/all/Picture").is_dir() and (repo_root / "work/all/BGM").is_dir()
 
     try:
@@ -435,7 +403,6 @@ def collect_environment(repo_root: Path, version: str = "") -> dict[str, Any]:
         "game_data_ok": gd_ok,
         "projects_ok": proj_ok,
         "font_path": font_path,
-        "hd_ready": hd_ready,
         "loose_media_ready": loose_media_ready,
         "pillow_ok": pillow_ok,
         "ios_engine_ipas": discover_ios_engine_ipas(repo_root, version=version),
@@ -652,14 +619,9 @@ def build_platform_plan(
         args = [bash, "tools/package_release.sh", "--version", cfg.version]
         if cfg.media_pak:
             args.extend(["--media-pak", to_bash_path(cfg.media_pak)])
-        elif cfg.media_mode == "lossless":
-            args.append("--lossless")
-            if cfg.media_delta:
-                args.append("--delta")
-        if cfg.brotli:
-            args.append("--brotli")
-        if cfg.include_hd:
-            args.append("--hd")
+        else:
+            args.extend(["--lossless", "--delta"])
+        args.append("--brotli")
         if cfg.win_installer:
             if env_info.get("iscc") and env_info.get("chinese_isl"):
                 args.append("--installer")
@@ -700,12 +662,9 @@ def build_platform_plan(
 
         if cfg.media_pak:
             args.extend(["--media-pak", to_bash_path(cfg.media_pak)])
-        elif cfg.media_mode == "lossless":
-            args.append("--lossless")
-            if cfg.media_delta:
-                args.append("--delta")
-        if cfg.brotli:
-            args.append("--brotli")
+        else:
+            args.extend(["--lossless", "--delta"])
+        args.append("--brotli")
 
         # Android custom template is built with target=template_release and only applies to release mode.
         if cfg.android_mode == "release":
@@ -718,9 +677,8 @@ def build_platform_plan(
             args.append("--allow-placeholder")
         elif cfg.android_mode != "release" and "icon_mobile.jpg" in env_info.get("publish_missing", []):
             warnings.append("缺失 work/all/_publish/icon_mobile.jpg，Android Debug 构建将回退使用项目默认图标")
-        if cfg.android_gradle_build:
-            args.append("--gradle-build")
-            _inject_system_proxy_env(extra_env)
+        args.append("--gradle-build")
+        _inject_system_proxy_env(extra_env)
         return args, extra_env, warnings
 
     if target == "ios":
@@ -742,18 +700,15 @@ def build_platform_plan(
         ]
         if cfg.media_pak:
             args.extend(["--media-pak", str(cfg.media_pak)])
-        elif cfg.media_mode == "lossless":
-            args.append("--lossless")
-            if cfg.media_delta:
-                args.append("--delta")
+        else:
+            args.extend(["--lossless", "--delta"])
         if env_info.get("ios_icon_path"):
             args.extend(["--icon", str(env_info["ios_icon_path"])])
         elif cfg.allow_placeholder_icons:
             warnings.append("缺失 icon_mobile.jpg，iOS 将保留云端占位图标")
         if env_info.get("font_path"):
             args.extend(["--font", str(env_info["font_path"])])
-        if cfg.brotli:
-            args.append("--brotli")
+        args.append("--brotli")
         if ipa_path is None or not ipa_path.is_file():
             warnings.append("尚未指定 macOS CI 产出的无签名引擎壳 .ipa，可通过本小程序一键触发或拉取 ios-unsigned.yml")
         return args, extra_env, warnings
@@ -810,10 +765,8 @@ def validate_target_readiness(
             blockers.append("未检测到 .NET 8+ SDK（Windows 导出必需）")
         if resolve_custom_template("windows", cfg, env_info) is None:
             blockers.append("未找到 Windows 定制 2D Mono 模板，正式包禁止回退官方模板")
-        if cfg.include_hd and not env_info["hd_ready"]:
-            blockers.append("已开启 2× HD 选项但 work/hd/hd_manifest.json 不存在")
     elif target == "android":
-        needs_official_templates = cfg.android_gradle_build or cfg.android_mode == "debug"
+        needs_official_templates = True
         if needs_official_templates and not env_info["templates_dir"]:
             blockers.append("未检测到 Godot 4.7.2.stable.mono 官方导出模板目录（Android Gradle 源码或 Debug 导出必需）")
         if not env_info["dotnet_android"]:
@@ -912,14 +865,12 @@ class UI:
             return "[bold red]MISSING[/bold red]"
 
         mode_parts = [
-            "无损差分" if (cfg.media_mode == "lossless" and cfg.media_delta) else ("无损 WebP" if cfg.media_mode == "lossless" else "原字节直通"),
-            "Brotli" if cfg.brotli else "无 Brotli",
+            "无损差分",
+            "Brotli",
             "Win 安装包+ZIP" if cfg.win_installer else "Win 仅 ZIP",
-            f"Android {cfg.android_mode.upper()}{'' if cfg.android_gradle_build else '(无插件)'}",
+            f"Android {cfg.android_mode.upper()}",
             "正式图标" if not cfg.allow_placeholder_icons else "允许占位图标",
         ]
-        if cfg.include_hd:
-            mode_parts.append("2× HD")
         status_table.add_row(
             "版本与模式",
             badge(True),
@@ -1376,16 +1327,11 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
             android_signing_label = "debug (自动调试密钥)"
         options = [
             f"[1] 版本号                  : {cfg.version}",
-            f"[2] 媒体压缩模式            : {('真无损 WebP + WOLFDLT2 Modes 1-3 差分（默认）' if cfg.media_delta else '真无损 WebP（无差分）') if cfg.media_mode == 'lossless' else '原字节直通'}",
-            f"[3] game_data Brotli 压缩   : {'开启' if cfg.brotli else '关闭'}",
-            f"[4] Windows Inno Setup 安装 : {'开启（ZIP + Setup）' if cfg.win_installer else '关闭（仅便携 ZIP）'}",
-            f"[5] 附加 2× HD 媒体包       : {'开启' if cfg.include_hd else '关闭'}",
-            f"[6] Android 构建签名模式    : {android_signing_label}",
-            f"[7] iOS 引擎壳 IPA 路径     : {ipa_label}",
-            f"[8] 缺失 _publish 允许占位  : {'允许（仅测试）' if cfg.allow_placeholder_icons else '禁止（正式发包推荐）'}",
-            f"[9] Android Gradle 完整构建轨: {android_track_label(cfg)}",
-            f"[10] WOLFDLT2 Modes 1-3 差分: {'开启 (默认 --delta)' if cfg.media_delta else '关闭'}",
-            f"[11] RayBurst 下载加速      : {rb_label}",
+            f"[2] Windows Inno Setup 安装 : {'开启（ZIP + Setup）' if cfg.win_installer else '关闭（仅便携 ZIP）'}",
+            f"[3] Android 构建签名模式    : {android_signing_label}",
+            f"[4] iOS 引擎壳 IPA 路径     : {ipa_label}",
+            f"[5] 缺失 _publish 允许占位  : {'允许（仅测试）' if cfg.allow_placeholder_icons else '禁止（正式发包推荐）'}",
+            f"[6] RayBurst 下载加速       : {rb_label}",
             "[0] 保存并返回主菜单",
         ]
         for line in options:
@@ -1410,16 +1356,8 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
             else:
                 ui.print("[red]无效版本号，仅允许数字点分段及可选 -suffix。[/red]" if HAS_RICH else "Invalid version format.")
         elif choice == "2":
-            cfg.media_mode = "copy" if cfg.media_mode == "lossless" else "lossless"
-            if cfg.media_mode != "lossless":
-                cfg.media_delta = False
-        elif choice == "3":
-            cfg.brotli = not cfg.brotli
-        elif choice == "4":
             cfg.win_installer = not cfg.win_installer
-        elif choice == "5":
-            cfg.include_hd = not cfg.include_hd
-        elif choice == "6":
+        elif choice == "3":
             if cfg.android_mode == "release":
                 cfg.android_mode = "debug"
                 cfg.android_ks_pass = ""
@@ -1448,18 +1386,12 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
                     key_pass = prompt_secret("Key Password（仅存内存不落盘，留空同 Keystore Password）")
                     if key_pass:
                         cfg.android_key_pass = key_pass
-        elif choice == "7":
+        elif choice == "4":
             discovered = env_info.get("ios_engine_ipas") or []
             cfg.ios_engine_ipa = _prompt_ios_ipa_candidate(discovered, cfg.ios_engine_ipa, ui)
-        elif choice == "8":
+        elif choice == "5":
             cfg.allow_placeholder_icons = not cfg.allow_placeholder_icons
-        elif choice == "9":
-            cfg.android_gradle_build = not cfg.android_gradle_build
-        elif choice == "10":
-            cfg.media_delta = not cfg.media_delta
-            if cfg.media_delta:
-                cfg.media_mode = "lossless"
-        elif choice == "11":
+        elif choice == "6":
             _prompt_configure_rayburst(REPO_ROOT, ui)
             env_info["rayburst"] = github_ios_ci.inspect_rayburst(REPO_ROOT)
         cfg = cfg.normalized()
@@ -1927,8 +1859,8 @@ def execute_targets(
                 ui.print(f"  - {b}")
             return 2
 
-    if len(targets) >= 2 and run_cfg.media_mode == "lossless" and not run_cfg.media_pak:
-        shared_pak = ensure_shared_lossless_media_pak(repo_root, ui, use_delta=run_cfg.media_delta)
+    if len(targets) >= 2 and not run_cfg.media_pak:
+        shared_pak = ensure_shared_lossless_media_pak(repo_root, ui, use_delta=True)
         if shared_pak is None:
             return 1
         run_cfg.media_pak = str(shared_pak)
@@ -2370,7 +2302,7 @@ def verify_sha256_manifest(manifest_path: Path, base_dir: Path) -> list[str]:
 def windows_dist_paths(repo_root: Path, cfg: ReleaseConfig) -> tuple[Path, Path]:
     """Return (dist_dir, setup_exe) matching package_release.sh naming for cfg."""
     cfg = cfg.normalized()
-    pkg_name = f"LWSMF-{cfg.version}-windows-x64{'-hd' if cfg.include_hd else ''}"
+    pkg_name = f"LWSMF-{cfg.version}-windows-x64"
     dist_root = repo_root / "dist"
     return dist_root / pkg_name, dist_root / f"{pkg_name}-setup.exe"
 
@@ -2383,7 +2315,7 @@ def verify_dist_artifacts(repo_root: Path, cfg: ReleaseConfig, ui: UI, smoke_set
     summary_lines: list[str] = [
         f"LWSMF Release Verification Summary (version={cfg.version})",
         f"timestamp={time.strftime('%Y-%m-%d %H:%M:%S')}",
-        f"media_mode={cfg.media_mode} brotli={cfg.brotli} include_hd={cfg.include_hd}",
+        f"media_mode=lossless delta=True brotli=True",
         "",
     ]
 
@@ -2710,7 +2642,7 @@ def _advanced_menu_loop(cfg: ReleaseConfig, env_info: dict[str, Any], repo_root:
             if not env_info["loose_media_ready"]:
                 ui.print("[red]错误: work/all/ 缺少解包素材目录，无法从零重建 media.pak。[/red]" if HAS_RICH else "ERROR: loose work/all missing.")
             elif prompt_yes_no("确认按 game_data 活体清单剪枝死资产并重建真无损 work/all/media.pak？", default=True):
-                cmd = build_rebuild_media_command(repo_root, cfg.media_mode, cfg.media_delta)
+                cmd = build_rebuild_media_command(repo_root, "lossless", True)
                 run_streaming_command(cmd, {}, repo_root, "重建剪枝真无损 media.pak", ui)
         elif sub == "7":
             run_deep_diagnostics(repo_root, ui)
@@ -2774,48 +2706,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--smoke-setup", action="store_true", help="与 --verify 或 --build 联用：执行 Windows Setup 静默装卸烟测")
     parser.add_argument("--rebuild-media", action="store_true", help="按活体清单剪枝并重建 Modes 1-3 差分无损 work/all/media.pak")
     parser.add_argument("--version", default="", help="覆盖版本号（如 0.1.0）")
-    parser.add_argument("--media-mode", choices=VALID_MEDIA_MODES, default="", help="媒体模式: lossless 或 copy")
-    delta_group = parser.add_mutually_exclusive_group()
-    delta_group.add_argument(
-        "--delta",
-        dest="media_delta",
-        action="store_const",
-        const=True,
-        default=None,
-        help="无损模式下启用 WOLFDLT2 Modes 1-3 差分压缩（默认开启）",
-    )
-    delta_group.add_argument(
-        "--no-delta",
-        dest="media_delta",
-        action="store_const",
-        const=False,
-        help="无损模式下关闭 WOLFDLT2 差分压缩，仅使用基础真无损 WebP",
-    )
     parser.add_argument("--media-pak", default="", help="指定预构建的 media.pak 路径")
     parser.add_argument("--android-mode", choices=VALID_ANDROID_MODES, default="", help="Android 签名模式: debug 或 release")
-    gradle_group = parser.add_mutually_exclusive_group()
-    gradle_group.add_argument(
-        "--android-gradle-build",
-        dest="android_gradle_build",
-        action="store_const",
-        const=True,
-        default=None,
-        help="开启 Gradle + LwsmfAndroidImporter v2 插件完整构建（默认开启，传 --gradle-build）",
-    )
-    gradle_group.add_argument(
-        "--no-android-gradle-build",
-        dest="android_gradle_build",
-        action="store_const",
-        const=False,
-        help="改用零 Gradle 快轨导出 Android（不含原生插件，不传 --gradle-build）",
-    )
     parser.add_argument("--android-keystore", default="", help="Android Release Keystore 路径")
     parser.add_argument("--android-ks-user", default="", help="Android Keystore Alias")
-    parser.add_argument("--no-brotli", action="store_true", help="关闭 game_data Brotli 压缩")
     parser.add_argument("--no-installer", action="store_true", help="关闭 Windows Inno Setup 安装包")
     parser.add_argument("--win-template", default="", help="显式指定 Windows 定制模板路径")
     parser.add_argument("--android-template", default="", help="显式指定 Android Release 定制模板路径")
-    parser.add_argument("--hd", action="store_true", help="附加 2× HD 媒体包（Windows）")
     parser.add_argument("--ios-ipa", default="", help="指定无签名 iOS 引擎壳 .ipa 路径")
     parser.add_argument("--ios-ci-fetch", action="store_true", help="从 GitHub Actions 拉取最近一次成功的 ios-unsigned.yml 引擎壳")
     parser.add_argument("--ios-ci-trigger", action="store_true", help="触发 GitHub Actions ios-unsigned.yml 并等待拉取引擎壳")
@@ -2838,32 +2735,20 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config()
     if args.version:
         cfg.version = args.version
-    if args.media_mode:
-        cfg.media_mode = args.media_mode
-        if args.media_mode != "lossless" and args.media_delta is None:
-            cfg.media_delta = False
-    if args.media_delta is not None:
-        cfg.media_delta = args.media_delta
     if args.media_pak:
         cfg.media_pak = args.media_pak
     if args.android_mode:
         cfg.android_mode = args.android_mode
-    if args.android_gradle_build is not None:
-        cfg.android_gradle_build = args.android_gradle_build
     if args.android_keystore:
         cfg.android_keystore = args.android_keystore
     if args.android_ks_user:
         cfg.android_ks_user = args.android_ks_user
-    if args.no_brotli:
-        cfg.brotli = False
     if args.no_installer:
         cfg.win_installer = False
     if args.win_template:
         cfg.win_template = args.win_template
     if args.android_template:
         cfg.android_template = args.android_template
-    if args.hd:
-        cfg.include_hd = True
     if args.ios_ipa:
         cfg.ios_engine_ipa = args.ios_ipa
     if args.allow_placeholder:
@@ -2884,7 +2769,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     cfg_errors = validate_config(cfg)
     if cfg_errors:
-        if args.build or args.plan or args.rebuild_media or args.media_delta is not None:
+        if args.build or args.plan or args.rebuild_media:
             for err in cfg_errors:
                 _safe_print(f"ERROR: {err}", file=sys.stderr)
             return 2
@@ -2916,7 +2801,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.rebuild_media:
-        cmd = build_rebuild_media_command(REPO_ROOT, cfg.media_mode, cfg.media_delta)
+        cmd = build_rebuild_media_command(REPO_ROOT, "lossless", True)
         rc, _ = run_streaming_command(cmd, {}, REPO_ROOT, "重建剪枝真无损 media.pak", ui)
         return rc
 
@@ -2953,7 +2838,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.plan:
             ui.render_dashboard(cfg, env_info)
             plan_cfg = dataclasses.replace(cfg)
-            if len(targets) >= 2 and plan_cfg.media_mode == "lossless" and not plan_cfg.media_pak:
+            if len(targets) >= 2 and not plan_cfg.media_pak:
                 plan_cfg.media_pak = str(shared_lossless_media_pak_path(REPO_ROOT))
                 _safe_print(f"PLAN SHARED_MEDIA: {plan_cfg.media_pak}")
             for t in targets:

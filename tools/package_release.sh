@@ -27,10 +27,9 @@ PYTHON_BIN="${PYTHON_BIN:-${PYTHON:-$(command -v python3 2>/dev/null || command 
 VERSION="0.1.2"
 WINDOWS_APP_NAME="妹相随～黑白世界的缤纷冒险～"
 DEMO=false
-LOSSLESS=false
-DELTA=false
-HD=false
-BROTLI=false
+LOSSLESS=true
+DELTA=true
+BROTLI=true
 INSTALLER=false
 ALLOW_PLACEHOLDER=false
 TEMPLATE_OPT=""
@@ -40,7 +39,6 @@ while [ "$#" -gt 0 ]; do
     --demo) DEMO=true; ALLOW_PLACEHOLDER=true; shift ;;
     --lossless) LOSSLESS=true; shift ;;
     --delta) DELTA=true; shift ;;
-    --hd) HD=true; shift ;;
     --brotli) BROTLI=true; shift ;;
     --installer) INSTALLER=true; shift ;;
     --allow-placeholder) ALLOW_PLACEHOLDER=true; shift ;;
@@ -66,10 +64,12 @@ while [ "$#" -gt 0 ]; do
         exit 2
       fi
       MEDIA_PAK_OPT="$2"
+      LOSSLESS=false
+      DELTA=false
       shift 2
       ;;
     *)
-      echo "usage: tools/package_release.sh [--demo] [--lossless [--delta]] [--media-pak FILE] [--hd] [--brotli] [--installer] [--allow-placeholder] [--version VER] [--template FILE]" >&2
+      echo "usage: tools/package_release.sh [--demo] [--lossless [--delta]] [--media-pak FILE] [--brotli] [--installer] [--allow-placeholder] [--version VER] [--template FILE]" >&2
       exit 2
       ;;
   esac
@@ -134,9 +134,6 @@ export UseSharedCompilation=false
 export MSBUILDDISABLENODEREUSE=1
 
 PKG_NAME="LWSMF-${VERSION}-windows-x64"
-if [ "$HD" = true ]; then
-  PKG_NAME="$PKG_NAME-hd"
-fi
 ZIP_NAME="${PKG_NAME}.zip"
 
 OUT="$ROOT/dist/$PKG_NAME"
@@ -405,34 +402,14 @@ MEDIA_EXTRA_ARGS=(--extra-root "$(to_win_path "$MEDIA_OVERLAY")")
 if [ -n "$MEDIA_PAK_OPT" ]; then
   echo "== copying prebuilt media.pak ($MEDIA_PAK_OPT) =="
   cp -a "$(to_posix_path "$MEDIA_PAK_OPT")" "$STAGE/work/all/media.pak"
-elif [ "$LOSSLESS" = true ]; then
-  echo "== building true-lossless media.pak (delta=$DELTA) =="
-  DELTA_ARGS=()
-  if [ "$DELTA" = true ]; then
-    DELTA_ARGS=(--delta)
-  fi
+else
+  echo "== building true-lossless media.pak (delta=true) =="
   "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/pack_media.py")" \
     --from-pak "$(to_win_path "$ROOT/work/all/media.pak")" \
     --out "$(to_win_path "$STAGE/work/all/media.pak")" \
     --lossless \
-    "${DELTA_ARGS[@]}" \
+    --delta \
     "${MEDIA_EXTRA_ARGS[@]}"
-else
-  "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/pack_media.py")" \
-    --from-pak "$(to_win_path "$ROOT/work/all/media.pak")" \
-    --out "$(to_win_path "$STAGE/work/all/media.pak")" \
-    "${MEDIA_EXTRA_ARGS[@]}"
-fi
-
-if [ "$HD" = true ]; then
-  echo "== packing 2x media_hd.pak =="
-  if [ ! -f "$ROOT/work/hd/hd_manifest.json" ]; then
-    echo "ERROR: --hd needs work/hd/hd_manifest.json (run tools/upscale_assets.py first)." >&2
-    exit 3
-  fi
-  "$PYTHON_BIN" "$(to_win_path "$ROOT/tools/pack_media.py")" \
-    --hd-root "$(to_win_path "$ROOT/work/hd")" \
-    --out "$(to_win_path "$STAGE/work/all/media_hd.pak")"
 fi
 
 echo "== pre-swap release audit =="
@@ -472,8 +449,7 @@ def sha256_file(path: Path) -> str:
 sha_lines = [f"{sha256_file(zip_path)}  {zip_path.name}"]
 exe = out_dir / "game/Lwsmf.exe"
 pak = out_dir / "work/all/media.pak"
-pak_hd = out_dir / "work/all/media_hd.pak"
-for item in (exe, pak, pak_hd):
+for item in (exe, pak):
     if item.is_file():
         sha_lines.append(f"{sha256_file(item)}  {out_dir.name}/{item.relative_to(out_dir).as_posix()}")
 sha_file = zip_path.with_name(f"{zip_path.name}.sha256")
