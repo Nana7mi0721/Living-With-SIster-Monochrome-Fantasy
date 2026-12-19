@@ -381,5 +381,7 @@ public sealed class LanAndStagingSecurityTests
         Assert.Contains("/api/peer/mods/download", serverSrc, StringComparison.Ordinal);
         Assert.Contains("X-Pairing-Pin", serverSrc, StringComparison.Ordinal);
         Assert.Contains("IsSafePeerModLeafName", serverSrc, StringComparison.Ordinal);
+        Assert.Contains("TryValidateShareableModZip", serverSrc, StringComparison.Ordinal);
+        Assert.Contains("disposeSemaphores: true", serverSrc, StringComparison.Ordinal);
     }
 }

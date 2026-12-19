@@ -3378,6 +3378,65 @@ class MobileToolsTest(unittest.TestCase):
                 rc_bad = github_ios_ci.main(["--wait-run-id", "0", "--version", "0.1.2"])
                 self.assertEqual(rc_bad, 2)
 
+    def test_rayburst_downloader_bypasses_system_proxy(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        seen_paths: list[str] = []
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                seen_paths.append(self.path)
+                body = json.dumps({"product": "rayburst"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                seen_paths.append(self.path)
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                body = json.dumps({"jsonrpc": "2.0", "id": "lwsmf", "result": {"version": "1.37"}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = HTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            proxy_env = {
+                "HTTP_PROXY": "http://127.0.0.1:9",
+                "http_proxy": "http://127.0.0.1:9",
+                "HTTPS_PROXY": "http://127.0.0.1:9",
+                "https_proxy": "http://127.0.0.1:9",
+            }
+            with mock.patch.dict(os.environ, proxy_env, clear=False):
+                cfg = github_ios_ci.RayBurstConfig(
+                    host="127.0.0.1",
+                    port=port,
+                    rpc_port=port,
+                    secret="ext-secret-123",
+                    rpc_secret="rpc-secret-456",
+                )
+                dl = github_ios_ci.RayBurstDownloader(cfg)
+                caps = dl.check_capabilities()
+                self.assertEqual(caps.get("product"), "rayburst")
+                ver = dl._rpc_call("aria2.getVersion", [])
+                self.assertEqual(ver, {"version": "1.37"})
+            self.assertEqual(seen_paths, ["/downloads/capabilities", "/jsonrpc"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

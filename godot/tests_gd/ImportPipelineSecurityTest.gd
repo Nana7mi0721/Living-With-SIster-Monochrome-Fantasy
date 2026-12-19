@@ -2709,6 +2709,9 @@ func _test_mobile_pairing_input_mod_lan_and_error_surfacing(work_dir: String, fa
 	var mod_zip_path := mods_dir.path_join("SampleColorMod.zip")
 	var mod_zip_bytes := _make_valid_zip_bytes(work_dir.path_join("_tmp_mod.zip"), "Data/Picture/cg/sample.png", PackedByteArray([0x89, 0x50, 0x4E, 0x47]))
 	_write_bytes(mod_zip_path, mod_zip_bytes)
+	var hidden_save_zip_path := mods_dir.path_join("HiddenSaveBackup.zip")
+	var hidden_save_zip_bytes := _make_valid_zip_bytes(work_dir.path_join("_tmp_hidden_save.zip"), "save_01.json", "{\"slot\":1}".to_utf8_buffer())
+	_write_bytes(hidden_save_zip_path, hidden_save_zip_bytes)
 
 	# 2. LanSaveUploadServer mod mode HTML, /api/peer/mods auth & listing, path-traversal reject, and LanPeerClient streaming download.
 	var srv: Object = _LanSaveUploadServer.new()
@@ -2735,11 +2738,16 @@ func _test_mobile_pairing_input_mod_lan_and_error_surfacing(work_dir: String, fa
 	if int(unauth_mods.get("status", 0)) != 403:
 		failures.append("GET /api/peer/mods with invalid PIN must return 403 (got %s)" % str(unauth_mods))
 
-	# Authenticated /api/peer/mods with X-Pairing-Pin returns sanitized mod list without host paths.
+	# Authenticated /api/peer/mods with X-Pairing-Pin returns sanitized mod list without host paths or save-backup zips.
 	var auth_mods := _http_exchange(port, ("GET /api/peer/mods HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pairing-Pin: %s\r\nConnection: close\r\n\r\n" % token).to_utf8_buffer())
 	var mods_body := str(auth_mods.get("body", ""))
-	if int(auth_mods.get("status", 0)) != 200 or not mods_body.contains("SampleColorMod.zip") or mods_body.contains(work_dir):
-		failures.append("GET /api/peer/mods must list SampleColorMod.zip without leaking host paths (got %s)" % str(auth_mods))
+	if int(auth_mods.get("status", 0)) != 200 or not mods_body.contains("SampleColorMod.zip") or mods_body.contains("HiddenSaveBackup.zip") or mods_body.contains(work_dir):
+		failures.append("GET /api/peer/mods must list SampleColorMod.zip and omit HiddenSaveBackup.zip without leaking host paths (got %s)" % str(auth_mods))
+
+	# Direct download of a save-backup .zip placed in mods/ must be rejected with 404 (matching /api/peer/mods filter).
+	var hidden_dl := _http_exchange(port, ("GET /api/peer/mods/download?name=HiddenSaveBackup.zip HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pairing-Pin: %s\r\nConnection: close\r\n\r\n" % token).to_utf8_buffer())
+	if int(hidden_dl.get("status", 0)) != 404:
+		failures.append("GET /api/peer/mods/download for save-signature zip must return 404 (got %s)" % str(hidden_dl))
 
 	# Path traversal on /api/peer/mods/download must return 400.
 	var trav_res := _http_exchange(port, ("GET /api/peer/mods/download?name=..%%2Fsecret.zip HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pairing-Pin: %s\r\nConnection: close\r\n\r\n" % token).to_utf8_buffer())

@@ -1284,6 +1284,49 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             ["Traceback (most recent call last):"],
         )
 
+    def test_secret_collection_redaction_and_non_shell_clear(self) -> None:
+        env_tokens = {
+            "LWSMF_RAYBURST_SECRET": "rb-ext-tok-999",
+            "LWSMF_RAYBURST_RPC_SECRET": "rb-rpc-tok-888",
+            "GITHUB_TOKEN": "ghp_secret_token_777",
+            "GH_TOKEN": "gho_secret_token_666",
+        }
+        with mock.patch.dict(os.environ, env_tokens, clear=False):
+            secrets = release_tui._collect_env_secrets(
+                {"LWSMF_ANDROID_KS_PASS": "ks-pass-555"},
+                ("cli-rb-secret-444",),
+            )
+        for expected in (
+            "ks-pass-555",
+            "rb-ext-tok-999",
+            "rb-rpc-tok-888",
+            "ghp_secret_token_777",
+            "gho_secret_token_666",
+            "cli-rb-secret-444",
+        ):
+            self.assertIn(expected, secrets)
+
+        cmd = [
+            "python",
+            "tools/mobile/github_ios_ci.py",
+            "--rayburst-secret",
+            "cli-rb-secret-444",
+            "--rayburst-rpc-secret=rb-rpc-tok-888",
+        ]
+        rendered = release_tui._sanitize_text(release_tui.format_cmd(cmd), secrets)
+        self.assertNotIn("cli-rb-secret-444", rendered)
+        self.assertNotIn("rb-rpc-tok-888", rendered)
+        self.assertIn("--rayburst-secret ***", rendered)
+        self.assertIn("--rayburst-rpc-secret=***", rendered)
+
+        ui = release_tui.UI()
+        ui.console = None
+        buf = io.StringIO()
+        with mock.patch.object(release_tui.os, "system") as sys_mock, mock.patch.object(release_tui.sys, "stdout", buf):
+            ui.clear()
+        sys_mock.assert_not_called()
+        self.assertEqual(buf.getvalue(), "\x1b[2J\x1b[H")
+
 
 if __name__ == "__main__":
     unittest.main()

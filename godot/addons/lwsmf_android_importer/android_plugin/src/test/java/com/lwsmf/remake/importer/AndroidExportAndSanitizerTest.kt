@@ -114,6 +114,65 @@ class AndroidExportAndSanitizerTest {
     }
 
     @Test
+    fun resolveAllowedExportSourceEnforcesAllowedDirectoryBoundary() {
+        val sandbox = java.nio.file.Files.createTempDirectory("lwsmf_android_export_bound_").toFile()
+        try {
+            val filesDir = File(sandbox, "files").apply { mkdirs() }
+            val cacheDir = File(sandbox, "cache").apply { mkdirs() }
+            val siblingEvilDir = File(sandbox, "files_evil").apply { mkdirs() }
+
+            val validSave = File(filesDir, "exports/save_01.json").apply {
+                parentFile?.mkdirs()
+                writeText("{\"slot\":1}")
+            }
+            val emptySave = File(cacheDir, "empty.json").apply { writeText("") }
+            val siblingSave = File(siblingEvilDir, "leak.json").apply { writeText("secret") }
+            val traversalPath = File(filesDir, "../files_evil/leak.json").path
+
+            var err: String? = null
+            val ok = AndroidExportHelpers.resolveAllowedExportSource(
+                sourcePath = validSave.path,
+                allowedRoots = listOf(filesDir, cacheDir, null),
+                onError = { err = it },
+            )
+            assertEquals(validSave.canonicalFile, ok)
+            assertNull(err)
+
+            err = null
+            assertNull(
+                AndroidExportHelpers.resolveAllowedExportSource(
+                    sourcePath = siblingSave.path,
+                    allowedRoots = listOf(filesDir, cacheDir),
+                    onError = { err = it },
+                ),
+            )
+            assertTrue(err != null && err!!.contains("越界"))
+
+            err = null
+            assertNull(
+                AndroidExportHelpers.resolveAllowedExportSource(
+                    sourcePath = traversalPath,
+                    allowedRoots = listOf(filesDir, cacheDir),
+                    onError = { err = it },
+                ),
+            )
+            assertTrue(err != null && err!!.contains("越界"))
+
+            err = null
+            assertNull(
+                AndroidExportHelpers.resolveAllowedExportSource(
+                    sourcePath = emptySave.path,
+                    allowedRoots = listOf(filesDir, cacheDir),
+                    onError = { err = it },
+                ),
+            )
+            assertTrue(err != null && err!!.contains("不存在或为空"))
+        } finally {
+            sandbox.deleteRecursively()
+        }
+    }
+
+    @Test
     fun androidLanIpResolverCallbackRaceGuardIsProtectedByMonitorLock() {
         val gen1 = AndroidLanIpResolver.beginMonitorSessionForTest()
         assertTrue(AndroidLanIpResolver.tryApplyLinkPropertiesForGeneration(gen1, "net-1", listOf("192.168.1.50")))

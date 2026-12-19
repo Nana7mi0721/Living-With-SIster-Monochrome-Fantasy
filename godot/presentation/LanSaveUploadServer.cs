@@ -61,6 +61,7 @@ public partial class LanSaveUploadServer : RefCounted
     private CancellationTokenSource? _cts;
     private Task? _acceptTask;
     private Task? _watchdogTask;
+    private Task _pendingDrainTask = Task.CompletedTask;
     private string _token = "";
     private int _port;
     private int _clientIdSeq;
@@ -124,7 +125,28 @@ public partial class LanSaveUploadServer : RefCounted
         {
             modsDir = _modsDirectory;
         }
-        return CollectShareableModZipNames(modsDir).Count;
+        if (string.IsNullOrWhiteSpace(modsDir) || !Directory.Exists(modsDir))
+            return 0;
+        string fullRoot = Path.GetFullPath(modsDir);
+        int count = 0;
+        foreach (string leaf in CollectShareableModZipNames(fullRoot))
+        {
+            string fullPath = Path.GetFullPath(Path.Combine(fullRoot, leaf));
+            if (!ImportStagingQueue.IsPathInsideDirectory(fullPath, fullRoot))
+                continue;
+            try
+            {
+                var info = new FileInfo(fullPath);
+                if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0 || info.Length <= 0 || info.Length > MaxShareableModZipBytes)
+                    continue;
+                if (TryValidateShareableModZip(leaf, fullPath, info, requireSha256: false, CancellationToken.None, out _, out _))
+                    count++;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+            }
+        }
+        return count;
     }
 
     public void SetDeviceIdentity(string deviceName, string platform, string appVersion)
@@ -254,7 +276,7 @@ public partial class LanSaveUploadServer : RefCounted
             {
                 StoppedServerResources res = DetachServerUnsafe();
                 try { listener?.Stop(); } catch { }
-                ScheduleDrainAndDispose(res);
+                _pendingDrainTask = ScheduleDrainAndDispose(res, _pendingDrainTask, disposeSemaphores: false);
                 string code = IsAccessDeniedSocketError(ex) ? "EACCES" : "SOCKET_ERROR";
                 LastError = code == "EACCES"
                     ? "缺少网络监听权限（EACCES），请确认已授予 INTERNET 网络权限"
@@ -265,7 +287,7 @@ public partial class LanSaveUploadServer : RefCounted
             {
                 StoppedServerResources res = DetachServerUnsafe();
                 try { listener?.Stop(); } catch { }
-                ScheduleDrainAndDispose(res);
+                _pendingDrainTask = ScheduleDrainAndDispose(res, _pendingDrainTask, disposeSemaphores: false);
                 LastError = $"无法启动局域网上传服务: {PathRedactor.Redact(ex.Message)}";
                 return BuildStartFailureResult(LastError, "START_FAILED");
             }
@@ -404,8 +426,8 @@ public partial class LanSaveUploadServer : RefCounted
         lock (_lifecycleLock)
         {
             res = DetachServerUnsafe();
+            _pendingDrainTask = ScheduleDrainAndDispose(res, _pendingDrainTask, disposeSemaphores: false);
         }
-        ScheduleDrainAndDispose(res);
     }
 
     public string PollLatestBatchJson()
@@ -441,10 +463,11 @@ public partial class LanSaveUploadServer : RefCounted
     {
         if (disposing && Interlocked.Exchange(ref _disposed, 1) == 0)
         {
-            StopServer();
-            _clientSlots.Dispose();
-            _fastRejectSlots.Dispose();
-            _pullSlots.Dispose();
+            lock (_lifecycleLock)
+            {
+                StoppedServerResources res = DetachServerUnsafe();
+                _pendingDrainTask = ScheduleDrainAndDispose(res, _pendingDrainTask, disposeSemaphores: true);
+            }
         }
         base.Dispose(disposing);
     }
@@ -497,9 +520,10 @@ public partial class LanSaveUploadServer : RefCounted
         return res;
     }
 
-    private static void ScheduleDrainAndDispose(StoppedServerResources res)
+    private Task ScheduleDrainAndDispose(StoppedServerResources res, Task priorDrainTask, bool disposeSemaphores)
     {
-        var toWait = new List<Task>(res.ClientTasks.Length + 2);
+        var toWait = new List<Task>(res.ClientTasks.Length + 3);
+        if (!priorDrainTask.IsCompleted) toWait.Add(priorDrainTask);
         if (res.AcceptTask != null) toWait.Add(res.AcceptTask);
         if (res.WatchdogTask != null) toWait.Add(res.WatchdogTask);
         foreach (Task t in res.ClientTasks)
@@ -510,14 +534,23 @@ public partial class LanSaveUploadServer : RefCounted
         if (toWait.Count == 0)
         {
             try { res.Cts?.Dispose(); } catch { }
-            return;
+            if (disposeSemaphores)
+            {
+                DisposeSemaphoresSafe();
+            }
+            return Task.CompletedTask;
         }
 
-        _ = Task.Run(async () =>
+        return Task.Run(async () =>
         {
             try
             {
-                await Task.WhenAll(toWait).ConfigureAwait(false);
+                Task all = Task.WhenAll(toWait);
+                Task completed = await Task.WhenAny(all, Task.Delay(5000)).ConfigureAwait(false);
+                if (completed == all)
+                {
+                    await all.ConfigureAwait(false);
+                }
             }
             catch
             {
@@ -525,8 +558,19 @@ public partial class LanSaveUploadServer : RefCounted
             finally
             {
                 try { res.Cts?.Dispose(); } catch { }
+                if (disposeSemaphores)
+                {
+                    DisposeSemaphoresSafe();
+                }
             }
         }, CancellationToken.None);
+    }
+
+    private void DisposeSemaphoresSafe()
+    {
+        try { _clientSlots.Dispose(); } catch { }
+        try { _fastRejectSlots.Dispose(); } catch { }
+        try { _pullSlots.Dispose(); } catch { }
     }
 
     private void TouchActivity()
@@ -557,13 +601,10 @@ public partial class LanSaveUploadServer : RefCounted
             {
                 _timedOut = true;
                 stopped = DetachServerUnsafe();
+                // Called from WatchdogLoopAsync or caller thread; avoid self-waiting on WatchdogTask.
+                stopped.WatchdogTask = null;
+                _pendingDrainTask = ScheduleDrainAndDispose(stopped, _pendingDrainTask, disposeSemaphores: false);
             }
-        }
-        if (stopped != null)
-        {
-            // Called from WatchdogLoopAsync or caller thread; avoid self-waiting on WatchdogTask.
-            stopped.WatchdogTask = null;
-            ScheduleDrainAndDispose(stopped);
         }
     }
 
@@ -1381,6 +1422,16 @@ public partial class LanSaveUploadServer : RefCounted
             return;
         }
 
+        if (!TryValidateShareableModZip(requestedName, candidatePath, info, requireSha256: false, ct, out _, out _))
+        {
+            await WriteJsonResponseAsync(stream, 404, "Not Found", new LanUploadResponseDto
+            {
+                Ok = false,
+                Error = "未找到指定的 Mod 压缩包",
+            }, ct).ConfigureAwait(false);
+            return;
+        }
+
         bool acquiredPullSlot;
         try
         {
@@ -1462,23 +1513,8 @@ public partial class LanSaveUploadServer : RefCounted
                 var info = new FileInfo(fullPath);
                 if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0 || info.Length <= 0 || info.Length > MaxShareableModZipBytes)
                     continue;
-                long writeTicks = info.LastWriteTimeUtc.Ticks;
-                string sha;
-                bool hasScripts;
-                if (_modMetaCache.TryGetValue(leaf, out var cached) && cached.Length == info.Length && cached.LastWriteTicks == writeTicks)
-                {
-                    sha = cached.Sha256;
-                    hasScripts = cached.HasScripts;
-                }
-                else
-                {
-                    sha = ComputeFileSha256Hex(fullPath, ct);
-                    ModZipInspectionResult inspect = ModVfs.InspectZipArchive(fullPath);
-                    if (!inspect.Ok || inspect.HasSaveSignature)
-                        continue;
-                    hasScripts = inspect.HasScriptChanges;
-                    _modMetaCache[leaf] = (info.Length, writeTicks, sha, hasScripts);
-                }
+                if (!TryValidateShareableModZip(leaf, fullPath, info, requireSha256: true, ct, out string sha, out bool hasScripts))
+                    continue;
                 list.Add(new LanPeerModItemDto
                 {
                     Name = leaf,
@@ -1496,6 +1532,43 @@ public partial class LanSaveUploadServer : RefCounted
             }
         }
         return list;
+    }
+
+    private bool TryValidateShareableModZip(
+        string leaf,
+        string fullPath,
+        FileInfo info,
+        bool requireSha256,
+        CancellationToken ct,
+        out string sha256,
+        out bool hasScripts)
+    {
+        sha256 = "";
+        hasScripts = false;
+        long writeTicks = info.LastWriteTimeUtc.Ticks;
+        if (_modMetaCache.TryGetValue(leaf, out var cached)
+            && cached.Length == info.Length
+            && cached.LastWriteTicks == writeTicks)
+        {
+            sha256 = cached.Sha256;
+            hasScripts = cached.HasScripts;
+            return true;
+        }
+
+        ModZipInspectionResult inspect = ModVfs.InspectZipArchive(fullPath);
+        if (!inspect.Ok || inspect.HasSaveSignature)
+        {
+            _modMetaCache.TryRemove(leaf, out _);
+            return false;
+        }
+
+        hasScripts = inspect.HasScriptChanges;
+        if (requireSha256)
+        {
+            sha256 = ComputeFileSha256Hex(fullPath, ct);
+            _modMetaCache[leaf] = (info.Length, writeTicks, sha256, hasScripts);
+        }
+        return true;
     }
 
     private static bool HasZipFileMagic(string filePath)

@@ -837,7 +837,8 @@ class UI:
         if self.console:
             self.console.clear()
         else:
-            os.system("cls" if os.name == "nt" else "clear")
+            sys.stdout.write("\x1b[2J\x1b[H")
+            sys.stdout.flush()
 
     def print(self, *args: Any, **kwargs: Any) -> None:
         if self.console:
@@ -1073,12 +1074,31 @@ def extract_failure_diagnostics(lines: list[str]) -> list[str]:
     ][-20:]
 
 
-def _collect_env_secrets(extra_env: dict[str, str]) -> list[str]:
+_SENSITIVE_ENV_KEYS = (
+    "LWSMF_ANDROID_KS_PASS",
+    "LWSMF_ANDROID_KEY_PASS",
+    "LWSMF_RAYBURST_SECRET",
+    "LWSMF_RAYBURST_RPC_SECRET",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+)
+
+
+def _collect_env_secrets(
+    extra_env: dict[str, str],
+    extra_secrets: list[str] | tuple[str, ...] = (),
+) -> list[str]:
     secrets: list[str] = []
-    for key in ("LWSMF_ANDROID_KS_PASS", "LWSMF_ANDROID_KEY_PASS"):
+    seen: set[str] = set()
+    for key in _SENSITIVE_ENV_KEYS:
         for src in (extra_env.get(key, ""), os.environ.get(key, "")):
-            if src:
+            if src and src not in seen:
+                seen.add(src)
                 secrets.append(src)
+    for src in extra_secrets:
+        if src and src not in seen:
+            seen.add(src)
+            secrets.append(src)
     return secrets
 
 
@@ -1539,12 +1559,14 @@ def acquire_ios_ipa_via_ci(
         cmd.extend(["--rayburst-dir", rayburst_dir])
     if no_rayburst:
         cmd.append("--no-rayburst")
-    ui.print(Rule(f"执行: {label}") if HAS_RICH else f"\n=== 执行: {label} ===")
-    ui.print(f"[dim]$ {format_cmd(cmd)}[/dim]" if HAS_RICH else f"$ {format_cmd(cmd)}")
     env = os.environ.copy()
     env.setdefault("PYTHONUTF8", "1")
     if rayburst_secret:
         env["LWSMF_RAYBURST_SECRET"] = rayburst_secret
+    secrets = _collect_env_secrets(env, (rayburst_secret,) if rayburst_secret else ())
+    ui.print(Rule(f"执行: {label}") if HAS_RICH else f"\n=== 执行: {label} ===")
+    cmd_str = _sanitize_text(format_cmd(cmd), secrets)
+    ui.print(f"[dim]$ {cmd_str}[/dim]" if HAS_RICH else f"$ {cmd_str}")
     t0 = time.monotonic()
     ipa_path: Path | None = None
     popen_kwargs: dict[str, Any] = {}
@@ -1564,7 +1586,7 @@ def acquire_ios_ipa_via_ci(
     assert proc.stdout is not None
     try:
         for line in proc.stdout:
-            stripped = line.rstrip("\r\n")
+            stripped = _sanitize_text(line.rstrip("\r\n"), secrets)
             print(stripped, flush=True)
             m = re.match(r"^IOS_CI_IPA_OK\s+path=(.+?)\s+run_id=", stripped)
             if m:
@@ -1632,12 +1654,14 @@ def acquire_custom_templates_via_ci(
         if mode == "trigger"
         else f"GitHub Actions 拉取最新 custom-templates.yml ({platform})"
     )
-    ui.print(Rule(f"执行: {label}") if HAS_RICH else f"\n=== 执行: {label} ===")
-    ui.print(f"[dim]$ {format_cmd(cmd)}[/dim]" if HAS_RICH else f"$ {format_cmd(cmd)}")
     env = os.environ.copy()
     env.setdefault("PYTHONUTF8", "1")
     if rayburst_secret:
         env["LWSMF_RAYBURST_SECRET"] = rayburst_secret
+    secrets = _collect_env_secrets(env, (rayburst_secret,) if rayburst_secret else ())
+    ui.print(Rule(f"执行: {label}") if HAS_RICH else f"\n=== 执行: {label} ===")
+    cmd_str = _sanitize_text(format_cmd(cmd), secrets)
+    ui.print(f"[dim]$ {cmd_str}[/dim]" if HAS_RICH else f"$ {cmd_str}")
     downloaded: dict[str, Path] = {}
     popen_kwargs: dict[str, Any] = {}
     if os.name != "nt":
@@ -1656,7 +1680,7 @@ def acquire_custom_templates_via_ci(
     assert proc.stdout is not None
     try:
         for line in proc.stdout:
-            stripped = line.rstrip("\r\n")
+            stripped = _sanitize_text(line.rstrip("\r\n"), secrets)
             print(stripped, flush=True)
             m = re.match(r"^CUSTOM_TEMPLATE_CI_OK\s+platform=(\S+)\s+path=(.+?)\s+run_id=", stripped)
             if m:

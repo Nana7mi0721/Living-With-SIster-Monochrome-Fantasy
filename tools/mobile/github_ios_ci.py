@@ -368,6 +368,8 @@ class RayBurstDownloader:
     def __init__(self, cfg: RayBurstConfig) -> None:
         cfg.host = _validate_loopback_host(cfg.host)
         self.cfg = cfg
+        # Loopback-only downloader must never route local API/RPC secrets through system HTTP(S) proxies.
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     @property
     def base_url(self) -> str:
@@ -392,7 +394,7 @@ class RayBurstDownloader:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with self._opener.open(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 return json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as exc:
@@ -411,7 +413,7 @@ class RayBurstDownloader:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with self._opener.open(req, timeout=timeout) as resp:
                 parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
         except (urllib.error.URLError, TimeoutError, ValueError) as exc:
             raise GitHubCIError(f"RayBurst RPC {method} error: {exc}") from exc

@@ -102,6 +102,46 @@ internal object AndroidExportHelpers {
         }
     }
 
+    fun resolveAllowedExportSource(
+        sourcePath: String,
+        allowedRoots: Collection<File?>,
+        canonicalizer: (File) -> File = { it.canonicalFile },
+        onError: (String) -> Unit,
+    ): File? {
+        if (sourcePath.isBlank()) {
+            onError("导出源文件不存在或为空")
+            return null
+        }
+        val canonicalSource = try {
+            canonicalizer(File(sourcePath))
+        } catch (e: Exception) {
+            val detail = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+            onError("读取导出源文件路径失败：$detail")
+            return null
+        }
+        if (!canonicalSource.isFile || !canonicalSource.canRead() || canonicalSource.length() <= 0L) {
+            onError("导出源文件不存在或为空")
+            return null
+        }
+        val sourceNorm = canonicalSource.path
+        val insideAllowedRoot = allowedRoots.any { root ->
+            if (root == null) return@any false
+            val canonicalRoot = try {
+                canonicalizer(root)
+            } catch (_: Exception) {
+                return@any false
+            }
+            val rootPath = canonicalRoot.path
+            val prefix = if (rootPath.endsWith(File.separator)) rootPath else rootPath + File.separator
+            sourceNorm.startsWith(prefix)
+        }
+        if (!insideAllowedRoot) {
+            onError("导出源文件路径越界，仅允许导出应用私有或缓存目录内的文件")
+            return null
+        }
+        return canonicalSource
+    }
+
     fun openOutputStreamWithFallback(
         openWithMode: (String) -> OutputStream?,
     ): OutputStream {
@@ -219,6 +259,9 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
         return UriStagingImporter.ackBatch(ctx, batchId)
     }
 
+    private fun allowedExportRoots(appCtx: Context): List<File?> =
+        listOf(appCtx.filesDir, appCtx.cacheDir, appCtx.getExternalFilesDir(null), appCtx.externalCacheDir)
+
     @UsedByGodot
     fun export_via_sharesheet(sourcePath: String, displayName: String, chooserTitle: String): Boolean {
         val currentActivity = activity
@@ -227,13 +270,13 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
             return false
         }
         val activeActivity = currentActivity!!
-        val sourceFile = File(sourcePath)
-        if (!sourceFile.isFile || sourceFile.length() <= 0L) {
-            emitSaveExportFailed("导出源文件不存在或为空")
-            return false
-        }
-
         val appCtx = activeActivity.applicationContext
+        val sourceFile = AndroidExportHelpers.resolveAllowedExportSource(
+            sourcePath = sourcePath,
+            allowedRoots = allowedExportRoots(appCtx),
+        ) { reason ->
+            emitSaveExportFailed(reason)
+        } ?: return false
         val safeName = StagingSecurityPolicy.sanitizeDisplayName(displayName, 0, null)
         val mimeType = StagingSecurityPolicy.mimeTypeForExportName(safeName)
         val title = chooserTitle.ifBlank { "分享存档" }
@@ -301,19 +344,16 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
             return false
         }
         val activeActivity = currentActivity!!
-        val sourceFile = File(sourcePath)
-        if (!sourceFile.isFile || sourceFile.length() <= 0L) {
-            emitSaveExportFailed("导出源文件不存在或为空")
-            return false
-        }
-
         val appCtx = activeActivity.applicationContext
-        val safeName = StagingSecurityPolicy.sanitizeDisplayName(displayName, 0, null)
-        val mimeType = StagingSecurityPolicy.mimeTypeForExportName(safeName)
-        val canonicalSourcePath = AndroidExportHelpers.tryResolveCanonicalSourcePath(sourceFile) { reason ->
+        val sourceFile = AndroidExportHelpers.resolveAllowedExportSource(
+            sourcePath = sourcePath,
+            allowedRoots = allowedExportRoots(appCtx),
+        ) { reason ->
             emitSaveExportFailed(reason)
         } ?: return false
-        val pending = PendingLocalExport(canonicalSourcePath, safeName, mimeType)
+        val safeName = StagingSecurityPolicy.sanitizeDisplayName(displayName, 0, null)
+        val mimeType = StagingSecurityPolicy.mimeTypeForExportName(safeName)
+        val pending = PendingLocalExport(sourceFile.path, safeName, mimeType)
         pendingLocalExport.set(pending)
 
         val createDocIntent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
