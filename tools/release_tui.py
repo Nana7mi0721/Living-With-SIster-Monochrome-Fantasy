@@ -379,11 +379,23 @@ def collect_environment(repo_root: Path, version: str = "") -> dict[str, Any]:
     gh_token_sources = [label for _, label in github_ios_ci.iter_github_token_candidates(repo_root)]
     rayburst_info = github_ios_ci.inspect_rayburst(repo_root)
 
+    custom_android_source = next(
+        (
+            cand
+            for cand in (
+                repo_root / "work/out/templates/android/android_source.zip",
+                repo_root / "dist/templates/android/android_source.zip",
+            )
+            if cand.is_file() and cand.stat().st_size > 0
+        ),
+        None,
+    )
     return {
         "git": inspect_git_info(repo_root),
         "bash": toolchain_env.find_bash_bin(),
         "godot": godot,
         "templates_dir": templates_dir,
+        "custom_android_source": custom_android_source,
         "dotnet_win": dotnet_win,
         "dotnet_win_vers": dotnet_win_vers,
         "dotnet_android": dotnet_android,
@@ -766,9 +778,9 @@ def validate_target_readiness(
         if resolve_custom_template("windows", cfg, env_info) is None:
             blockers.append("未找到 Windows 定制 2D Mono 模板，正式包禁止回退官方模板")
     elif target == "android":
-        needs_official_templates = True
-        if needs_official_templates and not env_info["templates_dir"]:
-            blockers.append("未检测到 Godot 4.7.2.stable.mono 官方导出模板目录（Android Gradle 源码或 Debug 导出必需）")
+        has_custom_android_src = bool(env_info.get("custom_android_source"))
+        if not has_custom_android_src and not env_info["templates_dir"]:
+            blockers.append("未检测到 android_source.zip 或 Godot 4.7.2.stable.mono 官方导出模板目录（请拉取定制模板或安装官方模板）")
         if not env_info["dotnet_android"]:
             blockers.append("未检测到 .NET 9+ SDK（Android 导出必需）")
         if not env_info["java"] or not env_info["keytool"]:

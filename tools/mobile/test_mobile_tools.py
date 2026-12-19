@@ -2492,6 +2492,12 @@ class MobileToolsTest(unittest.TestCase):
         self.assertIn("lwsmf-custom-template-ios-arm64", ios_wf)
         self.assertIn("NoAuthCrossHostRedirect", ios_wf)
         self.assertIn("IOS_TEMPLATE_ARTIFACT_FALLBACK_OK", ios_wf)
+        self.assertIn("runs?status=completed&per_page=20", ios_wf)
+        self.assertIn('printf \'%s\\n\' "${GODOT_VERSION}.stable.mono" > "$TEMPLATE_DIR/version.txt"', ios_wf)
+        self.assertNotIn("Godot_v${GODOT_RELEASE}_mono_export_templates.tpz", ios_wf)
+        self.assertIn("ANDROID_SOURCE_ZIP_READY", tpl_wf)
+        self.assertIn("dist/templates/android/android_source.zip", tpl_wf)
+        self.assertIn("ANDROID_SOURCE_VERIFY_OK", tpl_wf)
 
         ci_wf = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         for target in (

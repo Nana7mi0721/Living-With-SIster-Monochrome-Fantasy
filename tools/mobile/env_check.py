@@ -289,8 +289,23 @@ def check_environment(
         )
 
     tpl_dir = godot_templates_dir(repo_root)
+    custom_android_src = next(
+        (
+            cand
+            for cand in (
+                repo_root / "work/out/templates/android/android_source.zip",
+                repo_root / "dist/templates/android/android_source.zip",
+            )
+            if cand.is_file() and cand.stat().st_size > 0
+        ),
+        None,
+    )
     if target in ("all", "android"):
-        if tpl_dir:
+        if custom_android_src is not None:
+            add("OK", "templates:android-source", f"custom android_source.zip present ({custom_android_src})")
+            if tpl_dir:
+                add("INFO", "templates_dir", f"{tpl_dir} (optional; custom android_source.zip present)")
+        elif tpl_dir:
             is_mono = "mono" in tpl_dir.name
             add(
                 "OK" if is_mono else "MISSING",

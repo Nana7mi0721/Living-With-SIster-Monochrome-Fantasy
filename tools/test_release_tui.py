@@ -629,6 +629,9 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             debug_no_official = release_tui.validate_target_readiness("android", debug_cfg, no_official_env)
             self.assertTrue(any("官方导出模板目录" in blocker for blocker in debug_no_official))
 
+            custom_src_env = {**fake_env, "templates_dir": None, "custom_android_source": root / "android_source.zip"}
+            self.assertEqual(release_tui.validate_target_readiness("android", debug_cfg, custom_src_env), [])
+
             ui = release_tui.UI()
             with (
                 mock.patch.object(release_tui, "collect_environment", return_value=fake_env),

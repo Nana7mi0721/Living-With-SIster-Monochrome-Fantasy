@@ -266,8 +266,67 @@ jobs:
             --godot-src godot-src \
             --out dist/templates/android
 
+      - name: Prepare pre-injected Android Gradle source template
+        id: tpl-android-src
+        if: ${{ !cancelled() && (steps.tpl-cache.outputs.cache-hit == 'true' || steps.tpl-build.outcome == 'success') }}
+        shell: bash
+        env:
+          BUILD_OUTCOME: ${{ steps.tpl-build.outcome }}
+        run: |
+          set -euo pipefail
+          if [ -s dist/templates/android/android_source.zip ] && [ "$BUILD_OUTCOME" != "success" ]; then
+            echo "Reusing cached pre-injected dist/templates/android/android_source.zip"
+            exit 0
+          fi
+          TOOLS_DIR="$RUNNER_TEMP/godot-android-base"
+          mkdir -p "$TOOLS_DIR"
+          BASE_URL="https://github.com/godotengine/godot/releases/download/${GODOT_RELEASE}"
+          curl -L --fail --retry 3 -o "$TOOLS_DIR/tpl.tpz" "${BASE_URL}/Godot_v${GODOT_RELEASE}_mono_export_templates.tpz"
+          printf '%s  %s\n' "$GODOT_EXPORT_TEMPLATES_SHA256" "$TOOLS_DIR/tpl.tpz" | sha256sum -c -
+          python3 - "$TOOLS_DIR/tpl.tpz" "dist/templates/android/android_release.apk" "dist/templates/android/android_source.zip" <<'PY'
+          import io, sys, zipfile
+          from pathlib import Path
+
+          tpz_path = Path(sys.argv[1])
+          custom_apk = Path(sys.argv[2])
+          out_zip = Path(sys.argv[3])
+          out_zip.parent.mkdir(parents=True, exist_ok=True)
+          with zipfile.ZipFile(custom_apk, "r") as apk_zf:
+              custom_so = apk_zf.read("lib/arm64-v8a/libgodot_android.so")
+
+          def patch_aar(aar_bytes: bytes) -> bytes:
+              buf = io.BytesIO()
+              with zipfile.ZipFile(io.BytesIO(aar_bytes), "r") as ain, zipfile.ZipFile(
+                  buf, "w", compression=zipfile.ZIP_DEFLATED
+              ) as aout:
+                  replaced = False
+                  for info in ain.infolist():
+                      if info.filename == "jni/arm64-v8a/libgodot_android.so":
+                          aout.writestr(info, custom_so)
+                          replaced = True
+                      else:
+                          aout.writestr(info, ain.read(info))
+                  if not replaced:
+                      raise SystemExit("ERROR: godot-lib.template_release.aar missing jni/arm64-v8a/libgodot_android.so")
+              return buf.getvalue()
+
+          with zipfile.ZipFile(tpz_path, "r") as tpz_zf:
+              base_bytes = tpz_zf.read("templates/android_source.zip")
+          tmp_zip = out_zip.with_suffix(".zip.tmp")
+          with zipfile.ZipFile(io.BytesIO(base_bytes), "r") as zin, zipfile.ZipFile(
+              tmp_zip, "w", compression=zipfile.ZIP_DEFLATED
+          ) as zout:
+              for info in zin.infolist():
+                  data = zin.read(info)
+                  if info.filename == "libs/release/godot-lib.template_release.aar":
+                      data = patch_aar(data)
+                  zout.writestr(info, data)
+          tmp_zip.replace(out_zip)
+          print(f"ANDROID_SOURCE_ZIP_READY path={out_zip} bytes={out_zip.stat().st_size}")
+          PY
+
       - name: Save Android custom template cache
-        if: ${{ !cancelled() && steps.tpl-build.outcome == 'success' }}
+        if: ${{ !cancelled() && (steps.tpl-build.outcome == 'success' || (steps.tpl-android-src.outcome == 'success' && steps.tpl-cache.outputs.cache-hit != 'true')) }}
         uses: actions/cache/save@v5
         with:
           path: |
@@ -279,7 +338,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: lwsmf-custom-template-android-arm64
-          path: dist/templates/android/android_release.apk
+          path: |
+            dist/templates/android/android_release.apk
+            dist/templates/android/android_source.zip
           if-no-files-found: error
           retention-days: 30
 
@@ -303,6 +364,19 @@ jobs:
               if info.file_size <= 0:
                   raise SystemExit(f"ERROR: {target} inside {apk} is empty")
               print(f"ANDROID_TEMPLATE_VERIFY_OK apk={apk} bytes={apk.stat().st_size} lib_bytes={info.file_size}")
+          src_zip = Path("dist/templates/android/android_source.zip")
+          if not src_zip.is_file():
+              raise SystemExit(f"ERROR: missing Android source template: {src_zip}")
+          with zipfile.ZipFile(src_zip, "r") as zf:
+              src_names = set(zf.namelist())
+              for req in (
+                  "gradlew",
+                  "libs/debug/godot-lib.template_debug.aar",
+                  "libs/release/godot-lib.template_release.aar",
+              ):
+                  if req not in src_names:
+                      raise SystemExit(f"ERROR: {src_zip} missing {req}")
+          print(f"ANDROID_SOURCE_VERIFY_OK zip={src_zip} bytes={src_zip.stat().st_size}")
           PY
 
   build-ios:

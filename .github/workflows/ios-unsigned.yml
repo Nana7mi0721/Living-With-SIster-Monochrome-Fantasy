@@ -75,14 +75,10 @@ jobs:
           echo "GODOT_BIN=$GODOT_BIN" >> "$GITHUB_ENV"
           echo "$TOOLS_DIR/bin" >> "$GITHUB_PATH"
 
-          curl -L --fail --retry 3 -o "$TOOLS_DIR/templates-mono.tpz" \
-            "${BASE_URL}/Godot_v${GODOT_RELEASE}_mono_export_templates.tpz"
-          printf '%s  %s\n' "$GODOT_EXPORT_TEMPLATES_SHA256" "$TOOLS_DIR/templates-mono.tpz" | shasum -a 256 -c -
-          unzip -q "$TOOLS_DIR/templates-mono.tpz" -d "$TOOLS_DIR/templates"
           TEMPLATE_DIR="$HOME/Library/Application Support/Godot/export_templates/${GODOT_VERSION}.stable.mono"
           mkdir -p "$TEMPLATE_DIR"
-          cp -R "$TOOLS_DIR/templates/templates/." "$TEMPLATE_DIR/"
-          test -f "$TEMPLATE_DIR/ios.zip"
+          printf '%s\n' "${GODOT_VERSION}.stable.mono" > "$TEMPLATE_DIR/version.txt"
+          test -f "$TEMPLATE_DIR/version.txt"
 
       - name: Restore custom iOS 2D/GLES3+Mono template cache
         id: custom-ios-tpl
@@ -143,7 +139,7 @@ jobs:
               with opener.open(req, timeout=30) as resp:
                   return json.loads(resp.read().decode("utf-8"))
 
-          runs_url = f"https://api.github.com/repos/{repo}/actions/workflows/custom-templates.yml/runs?status=success&per_page=20"
+          runs_url = f"https://api.github.com/repos/{repo}/actions/workflows/custom-templates.yml/runs?status=completed&per_page=20"
           runs = get_json(runs_url).get("workflow_runs") or []
           artifact_url = ""
           artifact_run_id = None

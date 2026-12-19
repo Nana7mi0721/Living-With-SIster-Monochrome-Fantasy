@@ -343,8 +343,16 @@ if fallback:
 PY
 }
 
-build_android_importer_plugin() {
-  echo "== building LwsmfAndroidImporter Android v2 plugin (Gradle + Kotlin tests) =="
+resolve_android_source_zip() {
+  for cand in \
+    "$ROOT/work/out/templates/android/android_source.zip" \
+    "$ROOT/dist/templates/android/android_source.zip"
+  do
+    if [ -s "$cand" ]; then
+      echo "$cand"
+      return 0
+    fi
+  done
   local tpl_dir
   tpl_dir="$("$PYTHON_BIN" - "$(to_win_path "$ROOT/tools/mobile")" <<'PY'
 import sys
@@ -354,9 +362,20 @@ tpl = env_check.godot_templates_dir()
 print(str(tpl) if tpl else "")
 PY
 )"
-  local android_src_zip="$tpl_dir/android_source.zip"
-  [ -f "$(to_posix_path "$android_src_zip")" ] || [ -f "$android_src_zip" ] || {
-    echo "ERROR: Godot android_source.zip not found under templates dir ($tpl_dir)" >&2
+  if [ -n "$tpl_dir" ] && [ -f "$tpl_dir/android_source.zip" ]; then
+    echo "$tpl_dir/android_source.zip"
+    return 0
+  fi
+  echo ""
+  return 1
+}
+
+build_android_importer_plugin() {
+  echo "== building LwsmfAndroidImporter Android v2 plugin (Gradle + Kotlin tests) =="
+  local android_src_zip
+  android_src_zip="$(resolve_android_source_zip || true)"
+  [ -n "$android_src_zip" ] || {
+    echo "ERROR: android_source.zip not found under work/out/templates/android/ or Godot export templates dir" >&2
     exit 2
   }
 
@@ -743,21 +762,14 @@ PY
     --set-raw "gradle_build/min_sdk=24"
     --set-raw "gradle_build/target_sdk=36"
   )
-  TPL_DIR="$("$PYTHON_BIN" - "$(to_win_path "$ROOT/tools/mobile")" <<'PY'
-import sys
-sys.path.insert(0, sys.argv[1])
-import env_check
-tpl = env_check.godot_templates_dir()
-print(str(tpl) if tpl else "")
-PY
-)"
-  if [ -n "$TPL_DIR" ] && [ -f "$TPL_DIR/android_source.zip" ]; then
+  ANDROID_SRC_ZIP="$(resolve_android_source_zip || true)"
+  if [ -n "$ANDROID_SRC_ZIP" ] && [ -f "$ANDROID_SRC_ZIP" ]; then
     CUSTOM_TPL_FOR_ZIP=""
     if [ "$BUILD_MODE" = "release" ] && [ -n "$TEMPLATE_OPT" ]; then
       echo "== synthesizing custom android_source.zip with D-85 template =="
       CUSTOM_TPL_FOR_ZIP="$TEMPLATE_OPT"
     fi
-    prepare_gradle_android_source_zip "$TPL_DIR/android_source.zip" "$CUSTOM_TPL_FOR_ZIP" "$CUSTOM_ANDROID_SRC_ZIP" "${GRADLE_JDK:-}"
+    prepare_gradle_android_source_zip "$ANDROID_SRC_ZIP" "$CUSTOM_TPL_FOR_ZIP" "$CUSTOM_ANDROID_SRC_ZIP" "${GRADLE_JDK:-}"
     PATCH_SETS+=(--set "gradle_build/android_source_template=$(to_win_path "$CUSTOM_ANDROID_SRC_ZIP")")
     if [ -d "$ANDROID_BUILD_DIR" ]; then
       echo "== backing up pre-existing godot/android before refreshing Gradle template =="

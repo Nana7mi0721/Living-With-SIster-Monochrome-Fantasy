@@ -1369,6 +1369,11 @@ def download_custom_templates(
             art_zip = Path(tmp) / f"{safe_art}-run{run_id}.zip"
             client.download_file(dl_url, art_zip)
             downloaded[plat] = extract_template_from_artifact_zip(art_zip, filename, out_root / plat)
+            if plat == "android":
+                try:
+                    extract_template_from_artifact_zip(art_zip, "android_source.zip", out_root / plat)
+                except GitHubCIError:
+                    pass
     if not downloaded:
         raise GitHubCIError(f"Workflow run #{run_id} has no downloadable custom template artifacts for {platforms}")
     return downloaded
