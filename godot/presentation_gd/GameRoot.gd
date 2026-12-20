@@ -161,7 +161,11 @@ var vm: VmController
 var session: GameSessionController
 var map_view: MapLayer
 var assets: AssetDB
-var mod_vfs: Object = null
+var _mounted_mod_count := 0
+var mod_vfs: Object = null:
+	set(value):
+		mod_vfs = value
+		_refresh_mounted_mod_count()
 var _safe_boot_triggered := false
 var _safe_boot_manual := false
 var _safe_boot_notice_shown := false
@@ -264,6 +268,8 @@ var auto_read_speed: int:
 			overlays.set_auto_read_badge(true, auto_read_speed_label())
 var _auto_read_timer := 0.0
 var _auto_read_tracked_text := ""
+var _auto_read_char_count_text := ""
+var _auto_read_char_count := 0
 var faulted := false
 var _accumulator := 0.0
 var _status_lines: Array[String] = []
@@ -356,7 +362,7 @@ func _start_game(staged: bool = false) -> void:
 	if mod_vfs != null:
 		assets.set_mod_vfs(mod_vfs)
 	_record_flight("MODS_MOUNTED", "mounted=%d safe_boot=%s" % [
-		int(mod_vfs.get("MountedModCount")) if mod_vfs != null else 0,
+		_mounted_mod_count,
 		str(_safe_boot_triggered),
 	])
 	if _boot_splash != null:
@@ -572,6 +578,14 @@ func _maybe_show_script_mod_hint_toast() -> void:
 	_show_toast("已加载脚本 Mod · 按 Shift+%s 可随时管理或卸载" % key_name, 5500)
 
 
+func _refresh_mounted_mod_count() -> void:
+	if mod_vfs == null:
+		_mounted_mod_count = 0
+		return
+	var raw: Variant = mod_vfs.get("MountedModCount")
+	_mounted_mod_count = int(raw) if raw != null else 0
+
+
 func _init_mod_vfs() -> void:
 	if mod_vfs != null and mod_vfs.has_method("Close"):
 		mod_vfs.call("Close")
@@ -642,6 +656,7 @@ func _build_overlays() -> void:
 	overlays.save_transfer_closed.connect(_on_save_transfer_closed)
 	overlays.save_transfer_imported.connect(_on_save_transfer_imported)
 	overlays.mod_manager_closed.connect(func() -> void:
+		_refresh_mounted_mod_count()
 		_arm_modal_release_guard()
 		if not _pending_import_batches.is_empty() or _has_external_import_sources():
 			call_deferred("poll_pending_import_batches"))
@@ -3109,8 +3124,9 @@ static func safe_area_insets(win_size: Vector2i, safe: Rect2i, base: Vector2i, i
 func _compute_drawer_tab_context(save_ui: bool) -> String:
 	if save_ui:
 		return "save"
-	var has_mounted_mods := mod_vfs != null and int(mod_vfs.get("MountedModCount")) > 0
-	if phase == "title" and ((choice != null and choice.is_open) or has_mounted_mods):
+	if phase != "title":
+		return "hidden"
+	if (choice != null and choice.is_open) or _mounted_mod_count > 0:
 		return "title"
 	return "hidden"
 
@@ -3555,12 +3571,15 @@ func step_user_auto_read(delta: float) -> bool:
 			_auto_read_timer = 0.0
 			_auto_read_tracked_text = ""
 		return false
-	if _auto_read_tracked_text != message.full_text:
-		_auto_read_tracked_text = message.full_text
+	var current_text := message.full_text
+	if _auto_read_tracked_text != current_text:
+		_auto_read_tracked_text = current_text
 		_auto_read_timer = 0.0
+	if _auto_read_char_count_text != current_text:
+		_auto_read_char_count_text = current_text
+		_auto_read_char_count = auto_read_visible_char_count(current_text)
 	_auto_read_timer += maxf(0.0, delta)
-	var char_count := auto_read_visible_char_count(message.full_text)
-	var target := auto_read_pause_seconds(char_count, auto_read_speed)
+	var target := auto_read_pause_seconds(_auto_read_char_count, auto_read_speed)
 	if _auto_read_timer < target:
 		return false
 	_auto_read_timer = 0.0

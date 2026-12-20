@@ -20,6 +20,10 @@
     <PackageReference Include="System.Text.Encoding.CodePages" Version="8.0.0" />
   </ItemGroup>
 
+  <ItemGroup Condition="'$(GodotTargetPlatform)' != 'android'">
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="5" />
+  </ItemGroup>
+
   <ItemGroup>
     <Compile Remove="core_cs.Tests/**/*.cs" />
   </ItemGroup>

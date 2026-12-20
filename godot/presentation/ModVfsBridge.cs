@@ -15,12 +15,62 @@ namespace Lwsmf.Presentation;
 public partial class ModVfsBridge : RefCounted
 {
     private const int SharedPoolMaxBytes = 1024 * 1024;
-    private const int LargePoolMaxBytes = 16 * 1024 * 1024;
-    private const int LargePoolSlotCount = 2;
+    private const int LargePoolRetainMaxBytes = 4 * 1024 * 1024;
+    private const int DesktopLargePoolMaxSlots = 2;
+    private const int MobileLargePoolMaxSlots = 1;
 
     private readonly ModVfs _vfs = new();
     private readonly object _largePoolGate = new();
-    private readonly byte[]?[] _largeBufferPool = new byte[LargePoolSlotCount][];
+    private readonly byte[]?[] _largeBufferPool;
+
+    public ModVfsBridge() : this(IsMobileRuntime())
+    {
+    }
+
+    private ModVfsBridge(bool isMobile) : this(ResolveLargePoolMaxSlots(isMobile))
+    {
+    }
+
+    internal ModVfsBridge(int largePoolMaxSlots)
+    {
+        _largeBufferPool = new byte[Math.Max(1, largePoolMaxSlots)][];
+    }
+
+    internal static int ResolveLargePoolMaxSlots(bool isMobile) =>
+        isMobile ? MobileLargePoolMaxSlots : DesktopLargePoolMaxSlots;
+
+    private static bool IsMobileRuntime()
+    {
+        if (OperatingSystem.IsAndroid() || OperatingSystem.IsIOS())
+            return true;
+        try
+        {
+            return OS.HasFeature("mobile");
+        }
+        catch (Exception ex) when (ex is TypeInitializationException or DllNotFoundException or EntryPointNotFoundException)
+        {
+            return false;
+        }
+    }
+
+    internal int LargeBufferPoolCapacity => _largeBufferPool.Length;
+
+    internal int RetainedLargeBufferCount()
+    {
+        lock (_largePoolGate)
+        {
+            int count = 0;
+            for (int i = 0; i < _largeBufferPool.Length; i++)
+            {
+                if (_largeBufferPool[i] != null) count++;
+            }
+            return count;
+        }
+    }
+
+    internal byte[] RentScratchBuffer(int size) => RentBuffer(size);
+
+    internal void ReturnScratchBuffer(byte[]? buf) => ReturnBuffer(buf);
 
     internal ModVfs Inner => _vfs;
 
@@ -907,7 +957,7 @@ public partial class ModVfsBridge : RefCounted
         if (size <= SharedPoolMaxBytes)
             return ArrayPool<byte>.Shared.Rent(size);
 
-        if (size <= LargePoolMaxBytes)
+        if (size <= LargePoolRetainMaxBytes)
         {
             lock (_largePoolGate)
             {
@@ -975,7 +1025,7 @@ public partial class ModVfsBridge : RefCounted
             ArrayPool<byte>.Shared.Return(buf);
             return;
         }
-        if (buf.Length <= LargePoolMaxBytes)
+        if (buf.Length <= LargePoolRetainMaxBytes)
         {
             lock (_largePoolGate)
             {

@@ -1741,6 +1741,11 @@ public partial class SaveLoadTest : Node
         Check(MediaPakReader.ResolveLargePoolMaxSlots(false) == 2
               && MediaPakReader.ResolveLargePoolMaxSlots(true) == 1,
             "MediaPakReader must resolve 2 large pool slots on desktop and 1 slot on mobile");
+        Check(MediaPakReader.ResolveBaseImageCacheMaxSlots(false) == 4
+              && MediaPakReader.ResolveBaseImageCacheMaxBytes(false) == 8L * 1024 * 1024
+              && MediaPakReader.ResolveBaseImageCacheMaxSlots(true) == 2
+              && MediaPakReader.ResolveBaseImageCacheMaxBytes(true) == 6L * 1024 * 1024,
+            "MediaPakReader base LRU must resolve 4 slots / 8 MiB on desktop and 2 slots / 6 MiB on mobile");
         using (var mobilePak = new MediaPakReader(MediaPakReader.ResolveLargePoolMaxSlots(true)))
         {
             Check(mobilePak.LargeBufferPoolCapacity == 1,
@@ -1758,6 +1763,34 @@ public partial class SaveLoadTest : Node
             Check(mobilePak.RetainedLargeBufferCount() == 0,
                 "VmController.TrimManagedMemory must trim retained MediaPakReader large buffers");
             vm.SetMediaPak(null);
+        }
+
+        Check(ModVfsBridge.ResolveLargePoolMaxSlots(false) == 2
+              && ModVfsBridge.ResolveLargePoolMaxSlots(true) == 1,
+            "ModVfsBridge must resolve 2 large pool slots on desktop and 1 slot on mobile");
+        using (var mobileBridge = new ModVfsBridge(ModVfsBridge.ResolveLargePoolMaxSlots(true)))
+        {
+            Check(mobileBridge.LargeBufferPoolCapacity == 1,
+                $"mobile ModVfsBridge pool capacity must be 1 (got {mobileBridge.LargeBufferPoolCapacity})");
+            mobileBridge.ReturnScratchBuffer(new byte[2 * 1024 * 1024]);
+            mobileBridge.ReturnScratchBuffer(new byte[3 * 1024 * 1024]);
+            Check(mobileBridge.RetainedLargeBufferCount() == 1,
+                $"mobile ModVfsBridge pool must retain at most 1 large buffer (got {mobileBridge.RetainedLargeBufferCount()})");
+        }
+        using (var desktopBridge = new ModVfsBridge(ModVfsBridge.ResolveLargePoolMaxSlots(false)))
+        {
+            Check(desktopBridge.LargeBufferPoolCapacity == 2,
+                $"desktop ModVfsBridge pool capacity must be 2 (got {desktopBridge.LargeBufferPoolCapacity})");
+            desktopBridge.ReturnScratchBuffer(new byte[4 * 1024 * 1024 + 1]);
+            Check(desktopBridge.RetainedLargeBufferCount() == 0,
+                "ModVfsBridge must discard returned buffers larger than 4 MiB without retaining");
+            desktopBridge.ReturnScratchBuffer(new byte[2 * 1024 * 1024]);
+            desktopBridge.ReturnScratchBuffer(new byte[3 * 1024 * 1024]);
+            Check(desktopBridge.RetainedLargeBufferCount() == 2,
+                $"desktop ModVfsBridge pool must retain up to 2 buffers <= 4 MiB (got {desktopBridge.RetainedLargeBufferCount()})");
+            desktopBridge.TrimCache();
+            Check(desktopBridge.RetainedLargeBufferCount() == 0,
+                "ModVfsBridge.TrimCache must release all retained large buffers");
         }
 
         // 16. WOLFDLT2 Mode 1 decoding, base LRU caching, TrimBufferPool eviction, and defensive rejections.

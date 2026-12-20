@@ -105,7 +105,9 @@ var _quit_confirm_open := false
 var _save_bar_root: PanelContainer
 var _save_bar_button: Button
 var _save_bar_in_title := false
-var _save_bar_last_sig := ""
+var _save_bar_state_valid := false
+var _save_bar_last_visible := false
+var _save_bar_last_in_title := false
 
 var _transfer_root: Control
 var _transfer_title: Label
@@ -259,7 +261,19 @@ var _auto_badge_speed_label := "中"
 var _drawer_open := false
 var _touch_ui_enabled := false
 var _drawer_tab_context := "hidden"
-var _drawer_last_sig := ""
+var _drawer_state_valid := false
+var _drawer_last_in_title := false
+var _drawer_last_can_quick := false
+var _drawer_last_perf_label := ""
+var _drawer_last_scale_label := ""
+var _drawer_last_tab_context := ""
+var _drawer_last_touch_ui_enabled := false
+var _drawer_last_open := false
+var _drawer_last_modal_open := false
+var _drawer_last_auto_read_enabled := false
+var _drawer_last_auto_speed_label := ""
+var _drawer_last_gamepad_swap := false
+var _drawer_last_gamepad_sens_label := ""
 var _drawer_gesture_card: PanelContainer
 var _drawer_gesture_dismissed := false
 var _mobile_hints_path := MOBILE_HINTS_PATH
@@ -608,8 +622,8 @@ func set_cg_ui_hidden(hidden: bool) -> void:
 	if _cg_ui_hidden == hidden:
 		return
 	_cg_ui_hidden = hidden
-	_drawer_last_sig = ""
-	_save_bar_last_sig = ""
+	_drawer_state_valid = false
+	_save_bar_state_valid = false
 	_layout_drawer()
 	if _save_bar_root != null and hidden:
 		_save_bar_root.visible = false
@@ -1952,10 +1966,11 @@ func update_save_page_bar(visible_flag: bool, in_title: bool) -> void:
 	if not visible_flag and _save_bar_root == null:
 		return
 	_build_save_page_bar()
-	var sig := "%s:%s" % [str(visible_flag), str(in_title)]
-	if sig == _save_bar_last_sig:
+	if _save_bar_state_valid and _save_bar_last_visible == visible_flag and _save_bar_last_in_title == in_title:
 		return
-	_save_bar_last_sig = sig
+	_save_bar_state_valid = true
+	_save_bar_last_visible = visible_flag
+	_save_bar_last_in_title = in_title
 	_save_bar_in_title = in_title
 	if _save_bar_button != null:
 		_save_bar_button.text = "导入 / 导出存档" if in_title else "回到标题"
@@ -2137,7 +2152,7 @@ func _emit_drawer_action(action: String) -> void:
 
 func set_touch_ui_enabled(enabled: bool) -> void:
 	_touch_ui_enabled = enabled
-	_drawer_last_sig = ""
+	_drawer_state_valid = false
 	if enabled and _drawer_root == null:
 		_build_drawer()
 	_sync_gesture_guide_visibility()
@@ -2241,18 +2256,38 @@ func update_drawer_state(in_title: bool, can_quick: bool, perf_label: String, sc
 	if typeof(tab_context) == TYPE_BOOL:
 		_drawer_tab_context = ("title" if in_title else "save") if bool(tab_context) else "hidden"
 	else:
-		var ctx := str(tab_context)
-		_drawer_tab_context = ctx if ctx in ["title", "save"] else "hidden"
+		var ctx: String = tab_context if tab_context is String else str(tab_context)
+		_drawer_tab_context = ctx if (ctx == "title" or ctx == "save") else "hidden"
 	if _drawer_root == null:
 		return
-	var sig := "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s" % [
-		str(in_title), str(can_quick), perf_label, scale_label,
-		_drawer_tab_context, str(_touch_ui_enabled), str(_drawer_open), str(is_modal_open()),
-		str(auto_read_enabled), auto_speed_label, str(gamepad_swap), gamepad_sens_label,
-	]
-	if sig == _drawer_last_sig:
+	var modal_open := is_modal_open()
+	if _drawer_state_valid \
+			and _drawer_last_in_title == in_title \
+			and _drawer_last_can_quick == can_quick \
+			and _drawer_last_perf_label == perf_label \
+			and _drawer_last_scale_label == scale_label \
+			and _drawer_last_tab_context == _drawer_tab_context \
+			and _drawer_last_touch_ui_enabled == _touch_ui_enabled \
+			and _drawer_last_open == _drawer_open \
+			and _drawer_last_modal_open == modal_open \
+			and _drawer_last_auto_read_enabled == auto_read_enabled \
+			and _drawer_last_auto_speed_label == auto_speed_label \
+			and _drawer_last_gamepad_swap == gamepad_swap \
+			and _drawer_last_gamepad_sens_label == gamepad_sens_label:
 		return
-	_drawer_last_sig = sig
+	_drawer_state_valid = true
+	_drawer_last_in_title = in_title
+	_drawer_last_can_quick = can_quick
+	_drawer_last_perf_label = perf_label
+	_drawer_last_scale_label = scale_label
+	_drawer_last_tab_context = _drawer_tab_context
+	_drawer_last_touch_ui_enabled = _touch_ui_enabled
+	_drawer_last_open = _drawer_open
+	_drawer_last_modal_open = modal_open
+	_drawer_last_auto_read_enabled = auto_read_enabled
+	_drawer_last_auto_speed_label = auto_speed_label
+	_drawer_last_gamepad_swap = gamepad_swap
+	_drawer_last_gamepad_sens_label = gamepad_sens_label
 	if _drawer_auto_read_btn != null:
 		_drawer_auto_read_btn.disabled = in_title
 		_drawer_auto_read_btn.text = "自动播放: %s" % ("开" if auto_read_enabled else "关")

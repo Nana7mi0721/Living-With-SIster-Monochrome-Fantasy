@@ -1311,8 +1311,12 @@ public partial class VmController : Node, IHost, IVmSession
         if (op.Container == DbContainer.Data && op.DbType == 9)
         {
             BattleDataReads++;
-            BattleDataLast = "row=" + op.DataId + " col=" + op.ItemId + " dir=" + op.Direction
-                + " -> " + (value != null ? (value.IsString ? "s:" + value.Str : value.Num.ToString()) : "null");
+            _hasBattleDataLast = true;
+            _battleDataLastRow = op.DataId;
+            _battleDataLastCol = op.ItemId;
+            _battleDataLastDir = op.Direction;
+            _battleDataLastValue = value;
+            _battleDataLastCached = null;
         }
         return value;
     }
@@ -1333,9 +1337,27 @@ public partial class VmController : Node, IHost, IVmSession
         return value.IsString ? value.Str : value.Num.ToString();
     }
 
+    private bool _hasBattleDataLast;
+    private int _battleDataLastRow;
+    private int _battleDataLastCol;
+    private DbDirection _battleDataLastDir;
+    private DbValue? _battleDataLastValue;
+    private string? _battleDataLastCached;
+
     public int BattleDataReads { get; private set; }
 
-    public string BattleDataLast { get; private set; } = string.Empty;
+    public string BattleDataLast
+    {
+        get
+        {
+            if (!_hasBattleDataLast) return string.Empty;
+            return _battleDataLastCached ??= "row=" + _battleDataLastRow + " col=" + _battleDataLastCol
+                + " dir=" + _battleDataLastDir + " -> "
+                + (_battleDataLastValue != null
+                    ? (_battleDataLastValue.IsString ? "s:" + _battleDataLastValue.Str : _battleDataLastValue.Num.ToString())
+                    : "null");
+        }
+    }
 
     public string DescribeBattleData()
     {

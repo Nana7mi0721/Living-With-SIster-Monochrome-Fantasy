@@ -128,30 +128,58 @@ public sealed class BattleWiring
 
     public static int CommandIndexForRow(int row) => Math.Clamp(row, 1, 8);
 
-    private static bool HasInstance(EventVm vm, int eventId)
+    private static void ScanBattleInstances(
+        EventVm vm,
+        out bool hasDispatch,
+        out bool hasCallerChild,
+        out bool hasTurnStart,
+        out bool hasCommandPhase,
+        out bool hasEnemyAction)
     {
+        hasDispatch = false;
+        hasCallerChild = false;
+        hasTurnStart = false;
+        hasCommandPhase = false;
+        hasEnemyAction = false;
         var instances = vm.Instances;
         for (int i = 0; i < instances.Count; i++)
         {
-            if (instances[i].IsCommonEvent && instances[i].EventId == eventId) return true;
+            var inst = instances[i];
+            if (!inst.IsCommonEvent) continue;
+            switch (inst.EventId)
+            {
+                case EventBattleDispatch:
+                    hasDispatch = true;
+                    break;
+                case EventBattleCaller:
+                    if (inst.ParentId.HasValue) hasCallerChild = true;
+                    break;
+                case EventTurnStart:
+                    hasTurnStart = true;
+                    break;
+                case EventCommandPhase:
+                    hasCommandPhase = true;
+                    break;
+                case EventEnemyAction:
+                    hasEnemyAction = true;
+                    break;
+            }
         }
-        return false;
     }
 
-    private static bool HasChildInstance(EventVm vm, int eventId)
+    /// <summary>True when CE253 is resident or CE239 was started by a parent script.</summary>
+    public static bool RealBattleRunning(EventVm vm)
     {
         var instances = vm.Instances;
         for (int i = 0; i < instances.Count; i++)
         {
             var inst = instances[i];
-            if (inst.IsCommonEvent && inst.EventId == eventId && inst.ParentId.HasValue) return true;
+            if (!inst.IsCommonEvent) continue;
+            if (inst.EventId == EventBattleDispatch) return true;
+            if (inst.EventId == EventBattleCaller && inst.ParentId.HasValue) return true;
         }
         return false;
     }
-
-    /// <summary>True when CE253 is resident or CE239 was started by a parent script.</summary>
-    public static bool RealBattleRunning(EventVm vm)
-        => HasInstance(vm, EventBattleDispatch) || HasChildInstance(vm, EventBattleCaller);
 
     /// <summary>
     /// Harvest command rows (CData type 14) once CE157 has advanced the committed cursor
@@ -222,14 +250,10 @@ public sealed class BattleWiring
     /// </summary>
     public int? Tick(EventVm vm, Func<DbOp, DbValue?> database, bool allowAutoCommands)
     {
-        if (!_sawDispatch)
-        {
-            _sawDispatch = HasInstance(vm, EventBattleDispatch);
-        }
-        if (!_sawCaller)
-        {
-            _sawCaller = HasChildInstance(vm, EventBattleCaller);
-        }
+        ScanBattleInstances(vm, out bool hasDispatch, out bool hasCallerChild, out bool c241, out bool c242, out bool c243);
+        if (!_sawDispatch && hasDispatch) _sawDispatch = true;
+        if (!_sawCaller && hasCallerChild) _sawCaller = true;
+
         bool wasBattleActive = _prevBattleActive;
         bool battleActive = vm.Vars.Get(VarBattleActive) != 0;
         bool rising = battleActive && !wasBattleActive;
@@ -245,10 +269,11 @@ public sealed class BattleWiring
             if (!allowAutoCommands)
             {
                 StopBattleInstances(vm);
+                ScanBattleInstances(vm, out hasDispatch, out hasCallerChild, out c241, out c242, out c243);
             }
         }
 
-        bool auto = _autoArm && RealBattleRunning(vm);
+        bool auto = _autoArm && (hasDispatch || hasCallerChild);
         bool drive = _manualEnable ?? auto;
 
         // Harvest even when the drive is off: the menu is confirmed in ordinary map state,
@@ -271,9 +296,6 @@ public sealed class BattleWiring
         if (vm.Vars.Get(VarBattleDecided) != 0) return null;
 
         int phase = vm.Vars.Get(VarCommandPhase);
-        bool c241 = HasInstance(vm, EventTurnStart);
-        bool c242 = HasInstance(vm, EventCommandPhase);
-        bool c243 = HasInstance(vm, EventEnemyAction);
 
         if (autoCommands && rising && phase == 0 && !c242 && !c241 && !c243)
         {

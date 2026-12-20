@@ -90,6 +90,8 @@ var _cursor_time := 0.0
 var _last_blink_phase: int = -1
 var _cursor_frame_count := 1
 var _cursor_frame_count_resolved := false
+var _cursor_texture: Texture2D = null
+var _cursor_hd_scale := 1.0
 var _center_content_height := CENTER_LINE_HEIGHT
 var _bubble_content_height := float(LINE_HEIGHT)
 var _boundary_events: Array = []
@@ -162,8 +164,7 @@ func open(text: String, p_face: int = 0) -> void:
 	_pause_timer = 0.0
 	_char_timer = 0.0
 	_last_blink_phase = -1
-	_cursor_frame_count = 1
-	_cursor_frame_count_resolved = false
+	_invalidate_cursor_cache()
 	_layout(false)
 	_dispatch_boundary_events(0)
 	_sync_backing_nodes()
@@ -176,8 +177,7 @@ func close() -> void:
 	waiting_for_continue = false
 	finished = false
 	_choice_attached = false
-	_cursor_frame_count = 1
-	_cursor_frame_count_resolved = false
+	_invalidate_cursor_cache()
 	_chars.clear()
 	_draw_batches.clear()
 	_char_speeds.clear()
@@ -635,11 +635,20 @@ static func cursor_frame_count(tex_size: Vector2, art_scale: float) -> int:
 	return 1
 
 
+func _invalidate_cursor_cache() -> void:
+	_cursor_frame_count = 1
+	_cursor_frame_count_resolved = false
+	_cursor_texture = null
+	_cursor_hd_scale = 1.0
+
+
 func _resolve_cursor_frame_count() -> int:
 	if _cursor_frame_count_resolved:
 		return _cursor_frame_count
 	_cursor_frame_count_resolved = true
 	_cursor_frame_count = 1
+	_cursor_texture = null
+	_cursor_hd_scale = 1.0
 	if assets == null:
 		return 1
 	var cursor: Texture2D = assets.texture(CURSOR_TEXTURE)
@@ -648,7 +657,9 @@ func _resolve_cursor_frame_count() -> int:
 		cursor = assets.texture(CURSOR_FALLBACK_TEXTURE)
 		cursor_path = CURSOR_FALLBACK_TEXTURE if cursor != null else ""
 	if cursor != null:
-		_cursor_frame_count = cursor_frame_count(cursor.get_size(), assets.hd_scale(cursor_path))
+		_cursor_texture = cursor
+		_cursor_hd_scale = assets.hd_scale(cursor_path)
+		_cursor_frame_count = cursor_frame_count(cursor.get_size(), _cursor_hd_scale)
 	return _cursor_frame_count
 
 
@@ -678,29 +689,15 @@ static func cursor_layout(tex_size: Vector2, art_scale: float, bubble: Rect2, cu
 
 
 func _draw_cursor(bubble: Rect2) -> void:
-	var cursor: Texture2D = null
-	var cursor_path := ""
-	if assets != null:
-		cursor = assets.texture(CURSOR_TEXTURE)
-		if cursor != null:
-			cursor_path = CURSOR_TEXTURE
-		else:
-			cursor = assets.texture(CURSOR_FALLBACK_TEXTURE)
-			if cursor != null:
-				cursor_path = CURSOR_FALLBACK_TEXTURE
-	if cursor != null:
-		var art_scale := assets.hd_scale(cursor_path) if assets != null and not cursor_path.is_empty() else 1.0
-		var layout := cursor_layout(cursor.get_size(), art_scale, bubble, _cursor_time)
-		_cursor_frame_count = int(layout["frame_count"])
-		_cursor_frame_count_resolved = true
+	_resolve_cursor_frame_count()
+	if _cursor_texture != null:
+		var layout := cursor_layout(_cursor_texture.get_size(), _cursor_hd_scale, bubble, _cursor_time)
 		var dst_rect: Rect2 = layout["dst_rect"]
-		if int(layout["frame_count"]) > 1:
-			draw_texture_rect_region(cursor, dst_rect, layout["src_rect"])
+		if _cursor_frame_count > 1:
+			draw_texture_rect_region(_cursor_texture, dst_rect, layout["src_rect"])
 		else:
-			draw_texture_rect(cursor, dst_rect, false)
+			draw_texture_rect(_cursor_texture, dst_rect, false)
 	else:
-		_cursor_frame_count = 1
-		_cursor_frame_count_resolved = true
 		var pos := Vector2(bubble.position.x + bubble.size.x * 0.5 - 6.0, bubble.end.y - 14.0)
 		draw_colored_polygon(PackedVector2Array([
 			pos,

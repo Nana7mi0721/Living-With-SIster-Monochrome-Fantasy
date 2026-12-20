@@ -70,6 +70,33 @@ static func measure_run_width(draw_font: Font, text: String, px: int) -> float:
 	return total
 
 
+static func _split_gauge_run(draw_font: Font, text: String, px: int) -> Dictionary:
+	var total := 0.0
+	var ops: Array = []
+	var span_start := 0
+	var n := text.length()
+	for i in n:
+		var ch := text.substr(i, 1)
+		if GAUGE_GLYPHS.contains(ch):
+			if i > span_start:
+				var span := text.substr(span_start, i - span_start)
+				ops.append({"kind": 0, "dx": total, "text": span})
+				total += draw_font.get_string_size(span, HORIZONTAL_ALIGNMENT_LEFT, -1, px).x
+			var step := gauge_cell_step(draw_font, ch, px)
+			if ch == "■" or ch == "□":
+				ops.append({"kind": 1, "dx": total, "filled": ch == "■"})
+			else:
+				var glyph_w := draw_font.get_string_size(ch, HORIZONTAL_ALIGNMENT_LEFT, -1, px).x
+				ops.append({"kind": 0, "dx": total + maxf(0.0, (step - glyph_w) * 0.5), "text": ch})
+			total += step
+			span_start = i + 1
+	if span_start < n:
+		var tail := text.substr(span_start, n - span_start)
+		ops.append({"kind": 0, "dx": total, "text": tail})
+		total += draw_font.get_string_size(tail, HORIZONTAL_ALIGNMENT_LEFT, -1, px).x
+	return {"width": total, "ops": ops}
+
+
 ## Multi-run text renderer used for WOLF opcode-150 kind-2/4 text pictures.
 ## Inherits Label so existing node/text/size contracts hold while _draw() paints mixed
 ## \f[n] sizes, \c[n] colors, \E outlines, and <R> tails on a common baseline.
@@ -117,6 +144,16 @@ class PictureTextLabel:
 			if bool(r.get("has_color", false)):
 				col = r.get("color", Color.WHITE)
 			var has_outline := bool(r.get("outline", false))
+			if r.has("gauge_ops"):
+				var ops: Array = r["gauge_ops"]
+				for op_entry in ops:
+					var op: Dictionary = op_entry
+					var op_x := pos.x + float(op["dx"])
+					if int(op["kind"]) == 1:
+						_paint_square_gauge(draw_font, op_x, pos.y, px, bool(op["filled"]), col, has_outline, outline_color)
+					else:
+						_paint_span(draw_font, Vector2(op_x, pos.y), str(op["text"]), px, col, has_outline, outline_color)
+				continue
 			if not PictureTextLayout.contains_gauge_glyph(r_text):
 				_paint_span(draw_font, pos, r_text, px, col, has_outline, outline_color)
 				continue
@@ -180,7 +217,14 @@ func measure_text(source: String) -> Dictionary:
 		var chunks: Array = line["chunks"]
 		for c in chunks:
 			var px := int(c["size"])
-			var run_w := measure_run_width(draw_font, str(c["text"]), px)
+			var run_text := str(c["text"])
+			var run_w := 0.0
+			if contains_gauge_glyph(run_text):
+				var split := _split_gauge_run(draw_font, run_text, px)
+				run_w = float(split["width"])
+				c["gauge_ops"] = split["ops"]
+			elif not run_text.is_empty():
+				run_w = draw_font.get_string_size(run_text, HORIZONTAL_ALIGNMENT_LEFT, -1, px).x
 			c["width"] = run_w
 			lw += run_w
 			max_px = maxi(max_px, px)
@@ -222,14 +266,17 @@ func measure_text(source: String) -> Dictionary:
 			else:
 				x_left += float(c["width"])
 			var idx := int(c["color_idx"])
-			placed_runs.append({
+			var run_entry := {
 				"text": str(c["text"]),
 				"pos": Vector2(run_x, y_cursor + max_ascent),
 				"size": int(c["size"]),
 				"has_color": idx >= 0,
 				"color": _UiSkin.color_for_index(idx) if idx >= 0 else Color.WHITE,
 				"outline": bool(c["outline"]),
-			})
+			}
+			if c.has("gauge_ops"):
+				run_entry["gauge_ops"] = c["gauge_ops"]
+			placed_runs.append(run_entry)
 		if li < line_count - 1:
 			y_cursor += ceilf(float(max_px) * LINE_PITCH_RATIO)
 		else:

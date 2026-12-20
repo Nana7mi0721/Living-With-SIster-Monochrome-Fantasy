@@ -86,6 +86,11 @@ public enum DbDirection
 
 public sealed class DbValue
 {
+    private const int CacheMin = -1;
+    private const int CacheMax = 256;
+    private static readonly DbValue[] IntCache = BuildIntCache();
+    public static readonly DbValue EmptyString = new("");
+
     public bool IsString { get; }
     public int Num { get; }
     public string Str { get; }
@@ -102,6 +107,24 @@ public sealed class DbValue
         IsString = true;
         Num = 0;
         Str = str ?? "";
+    }
+
+    public static DbValue FromInt(int num)
+        => num >= CacheMin && num <= CacheMax
+            ? IntCache[num - CacheMin]
+            : new DbValue(num);
+
+    public static DbValue FromString(string? str)
+        => string.IsNullOrEmpty(str) ? EmptyString : new DbValue(str);
+
+    private static DbValue[] BuildIntCache()
+    {
+        var cache = new DbValue[CacheMax - CacheMin + 1];
+        for (int i = 0; i < cache.Length; i++)
+        {
+            cache[i] = new DbValue(CacheMin + i);
+        }
+        return cache;
     }
 }
 

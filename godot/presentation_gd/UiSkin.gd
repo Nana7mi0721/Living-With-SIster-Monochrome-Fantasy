@@ -85,10 +85,16 @@ static var _bold_font: Font = null
 static var _base_retail_font: FontFile = null
 static var _base_retail_source: String = ""
 static var _base_retail_probed := false
+static var _base_retail_is_retail_lolita := false
 static var _sys_ui_font: Font = null
 static var _sys_ui_bold_font: Font = null
 static var _base_sys_ui_font: FontFile = null
+static var _base_sys_ui_source: String = ""
 static var _base_sys_ui_probed := false
+static var _sys_bold_face: Font = null
+static var _sys_bold_face_probed := false
+static var _sys_font_regular: Font = null
+static var _sys_font_bold: Font = null
 static var _strict_font_override: int = -1
 static var _font_source: String = "unloaded"
 static var _font_logged := false
@@ -136,9 +142,11 @@ static func reset_font_cache() -> void:
 	_base_retail_font = null
 	_base_retail_source = ""
 	_base_retail_probed = false
+	_base_retail_is_retail_lolita = false
 	_sys_ui_font = null
 	_sys_ui_bold_font = null
 	_base_sys_ui_font = null
+	_base_sys_ui_source = ""
 	_base_sys_ui_probed = false
 	_font_source = "unloaded"
 	_font_logged = false
@@ -158,7 +166,9 @@ static func set_strict_font_mode(enabled: bool) -> void:
 	_font = null
 	_bold_font = null
 	_base_retail_font = null
+	_base_retail_source = ""
 	_base_retail_probed = false
+	_base_retail_is_retail_lolita = false
 
 
 static func clear_strict_font_mode_override() -> void:
@@ -166,7 +176,9 @@ static func clear_strict_font_mode_override() -> void:
 	_font = null
 	_bold_font = null
 	_base_retail_font = null
+	_base_retail_source = ""
 	_base_retail_probed = false
+	_base_retail_is_retail_lolita = false
 
 
 static func _find_retail_font_path(include_env: bool = true) -> String:
@@ -281,6 +293,9 @@ static func _system_font_names() -> Array[String]:
 
 
 static func _find_system_bold_face() -> Font:
+	if _sys_bold_face_probed:
+		return _sys_bold_face
+	_sys_bold_face_probed = true
 	for font_name in _system_font_names():
 		if font_name == "sans-serif":
 			continue
@@ -296,15 +311,21 @@ static func _find_system_bold_face() -> Font:
 		ff.hinting = TextServer.HINTING_NORMAL
 		ff.generate_mipmaps = false
 		ff.allow_system_fallback = true
-		return ff
+		_sys_bold_face = ff
+		return _sys_bold_face
 	return null
 
 
 static func _make_system_font(bold: bool) -> Font:
 	if bold:
+		if _sys_font_bold != null:
+			return _sys_font_bold
 		var bold_face := _find_system_bold_face()
 		if bold_face != null:
-			return bold_face
+			_sys_font_bold = bold_face
+			return _sys_font_bold
+	elif _sys_font_regular != null:
+		return _sys_font_regular
 	var sys := SystemFont.new()
 	sys.font_names = PackedStringArray(_system_font_names())
 	if bold:
@@ -317,8 +338,10 @@ static func _make_system_font(bold: bool) -> Font:
 		var fv := FontVariation.new()
 		fv.base_font = sys
 		fv.variation_embolden = FALLBACK_EMBOLDEN
-		return fv
-	return sys
+		_sys_font_bold = fv
+		return _sys_font_bold
+	_sys_font_regular = sys
+	return _sys_font_regular
 
 
 static func _configure_font_file(ff: FontFile, bold: bool, strict: bool) -> Font:
@@ -692,6 +715,7 @@ static func _load_base_retail_font(strict: bool) -> FontFile:
 	if _base_retail_probed:
 		return _base_retail_font
 	_base_retail_probed = true
+	_base_retail_is_retail_lolita = false
 
 	var env_font := OS.get_environment("LWSMF_FONT_PATH").strip_edges()
 	if not env_font.is_empty() and FileAccess.file_exists(env_font):
@@ -709,11 +733,19 @@ static func _load_base_retail_font(strict: bool) -> FontFile:
 		_base_retail_source = mod_src[0] if not mod_src.is_empty() else "mod:font"
 		return _base_retail_font
 
+	# Reuse the already-loaded non-strict retail font when no Mod/env override is active.
+	if not strict and _base_sys_ui_probed and _base_sys_ui_font != null:
+		_base_retail_font = _base_sys_ui_font
+		_base_retail_source = _base_sys_ui_source if not _base_sys_ui_source.is_empty() else "retail"
+		_base_retail_is_retail_lolita = true
+		return _base_retail_font
+
 	var retail_src: Array[String] = []
 	var retail_font := _load_retail_lolita_font(strict, false, retail_src)
 	if retail_font != null:
 		_base_retail_font = retail_font
 		_base_retail_source = retail_src[0] if not retail_src.is_empty() else "retail"
+		_base_retail_is_retail_lolita = not strict
 		return _base_retail_font
 	return null
 
@@ -740,6 +772,9 @@ static func _build_font(bold: bool) -> Font:
 	var base := _load_base_retail_font(strict)
 	if base != null:
 		if bold:
+			if not strict and _base_retail_is_retail_lolita and _sys_ui_bold_font != null and _base_sys_ui_font == base:
+				_record_font_source(_base_retail_source, _sys_ui_bold_font)
+				return _sys_ui_bold_font
 			var fv := FontVariation.new()
 			fv.base_font = base
 			fv.variation_embolden = RETAIL_EMBOLDEN
@@ -757,8 +792,14 @@ static func _load_base_system_ui_font() -> FontFile:
 	if _base_sys_ui_probed:
 		return _base_sys_ui_font
 	_base_sys_ui_probed = true
+	# Share the non-strict retail Lolita FontFile when already loaded without a Mod/env override.
+	if _base_retail_probed and _base_retail_is_retail_lolita and _base_retail_font != null:
+		_base_sys_ui_font = _base_retail_font
+		_base_sys_ui_source = _base_retail_source
+		return _base_sys_ui_font
 	var sys_src: Array[String] = []
 	_base_sys_ui_font = _load_retail_lolita_font(false, false, sys_src)
+	_base_sys_ui_source = sys_src[0] if not sys_src.is_empty() else "retail"
 	return _base_sys_ui_font
 
 
@@ -766,6 +807,8 @@ static func _build_system_ui_font(bold: bool) -> Font:
 	var base := _load_base_system_ui_font()
 	if base != null:
 		if bold:
+			if not is_strict_font_mode() and _base_retail_is_retail_lolita and _bold_font != null and _base_retail_font == base:
+				return _bold_font
 			var fv := FontVariation.new()
 			fv.base_font = base
 			fv.variation_embolden = RETAIL_EMBOLDEN

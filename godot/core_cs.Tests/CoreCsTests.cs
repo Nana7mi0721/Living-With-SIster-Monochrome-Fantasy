@@ -2013,6 +2013,194 @@ public sealed class CoreCsTests
         }
     }
 
+    [Fact]
+    public void DbValue_CachesSmallIntRangeAndAvoidsHarvestAllocations()
+    {
+        for (int v = -1; v <= 256; v++)
+        {
+            DbValue a = DbValue.FromInt(v);
+            DbValue b = DbValue.FromInt(v);
+            Assert.Same(a, b);
+            Assert.False(a.IsString);
+            Assert.Equal(v, a.Num);
+            Assert.Equal("", a.Str);
+        }
+
+        DbValue below = DbValue.FromInt(-2);
+        DbValue above = DbValue.FromInt(257);
+        Assert.Equal(-2, below.Num);
+        Assert.Equal(257, above.Num);
+        Assert.NotSame(below, DbValue.FromInt(-2));
+        Assert.NotSame(above, DbValue.FromInt(257));
+
+        Assert.Same(DbValue.EmptyString, DbValue.FromString(null));
+        Assert.Same(DbValue.EmptyString, DbValue.FromString(""));
+        Assert.Equal("skill", DbValue.FromString("skill").Str);
+
+        string tmp = CreateTempTestDir("dbcache");
+        try
+        {
+            string dbPath = Path.Combine(tmp, "database.json");
+            File.WriteAllText(dbPath, """
+            {
+              "cdata": { "types": [] },
+              "database": { "types": [] },
+              "system": { "types": [] }
+            }
+            """);
+            GameDatabase db = GameDatabase.Load(dbPath)!;
+            void WriteCursor(int val) => db.Execute(new DbOp
+            {
+                Container = DbContainer.CData,
+                Direction = DbDirection.Write,
+                DbType = 18,
+                DataId = 73,
+                ItemId = 0,
+                Source = DbValue.FromInt(val)
+            });
+            WriteCursor(1);
+            DbOp cursorOp = new()
+            {
+                Container = DbContainer.CData,
+                Direction = DbDirection.Read,
+                DbType = 18,
+                DataId = 73,
+                ItemId = 0
+            };
+            Assert.Same(DbValue.FromInt(1), db.Read(cursorOp));
+            WriteCursor(256);
+            Assert.Same(DbValue.FromInt(256), db.Read(cursorOp));
+            WriteCursor(-1);
+            Assert.Same(DbValue.FromInt(-1), db.Read(cursorOp));
+
+            WriteCursor(1);
+            var vm = new EventVm();
+            var wiring = new BattleWiring();
+            Func<DbOp, DbValue?> reader = db.Execute;
+            Assert.Equal(0, wiring.HarvestMenuRegistrations(vm, reader));
+
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 1000; i++)
+            {
+                wiring.HarvestMenuRegistrations(vm, reader);
+            }
+            long after = GC.GetAllocatedBytesForCurrentThread();
+            Assert.Equal(0L, after - before);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void BattleWiring_SinglePassScan_TracksTelemetryGuardsAndFallingEdgeRescan()
+    {
+        var vm = new EventVm();
+        vm.RegisterProgram(Program.FromSlots(WolfIds.BattleDispatch, "Dispatch", [Slot.Command(180, [10])]));
+        vm.RegisterProgram(Program.FromSlots(WolfIds.BattleCaller, "Caller", [Slot.Command(180, [10])]));
+        vm.RegisterProgram(Program.FromSlots(WolfIds.BattleGauge, "Gauge", [Slot.Command(180, [10])]));
+        vm.RegisterProgram(Program.FromSlots(WolfIds.BattleTurnStart, "Turn", [Slot.Command(180, [10])]));
+        vm.RegisterProgram(Program.FromSlots(WolfIds.BattleCommandPhase, "Cmd", [Slot.Command(180, [10])]));
+        vm.RegisterProgram(Program.FromSlots(WolfIds.BattleEnemyAction, "Enemy", [Slot.Command(180, [10])]));
+
+        var wiring = new BattleWiring();
+        var rootCaller = vm.CreateInstance(WolfIds.BattleCaller)!;
+        Assert.False(BattleWiring.RealBattleRunning(vm));
+
+        vm.CreateInstance(WolfIds.BattleDispatch);
+        Assert.True(BattleWiring.RealBattleRunning(vm));
+
+        vm.Vars.Set(WolfIds.VarBattleActive, 1);
+        vm.Vars.Set(WolfIds.VarBattleCommandPhase, 0);
+        int? first = wiring.Tick(vm, _ => null, allowAutoCommands: true);
+        Assert.Equal(WolfIds.BattleCommandPhase, first);
+        Assert.True(wiring.SawDispatch);
+        Assert.False(wiring.SawCaller);
+
+        // Child CE239 arms SawCaller; active CE242 blocks duplicate start.
+        vm.CreateInstance(WolfIds.BattleCaller, parentId: rootCaller.Id);
+        Assert.Null(wiring.Tick(vm, _ => null, allowAutoCommands: true));
+        Assert.True(wiring.SawCaller);
+
+        // Active CE243 blocks CE241 start on phase 2.
+        vm.Vars.Set(WolfIds.VarBattleCommandPhase, 2);
+        var enemy = vm.CreateInstance(WolfIds.BattleEnemyAction)!;
+        Assert.Null(wiring.Tick(vm, _ => null, allowAutoCommands: true));
+
+        // Stopping CE243 and CE242 allows CE241 start on phase 2.
+        vm.StopInstance(enemy.Id);
+        foreach (var inst in vm.Instances.ToArray())
+        {
+            if (inst.EventId == WolfIds.BattleCommandPhase) vm.StopInstance(inst.Id);
+        }
+        Assert.Equal(WolfIds.BattleTurnStart, wiring.Tick(vm, _ => null, allowAutoCommands: true));
+
+        // Falling edge in manual mode stops battle coroutines and rescans cleanly.
+        vm.CreateInstance(WolfIds.BattleGauge);
+        vm.Vars.Set(WolfIds.VarBattleActive, 0);
+        Assert.Null(wiring.Tick(vm, _ => null, allowAutoCommands: false));
+        Assert.DoesNotContain(vm.Instances, i => i.EventId is WolfIds.BattleGauge or WolfIds.BattleTurnStart or WolfIds.BattleCommandPhase or WolfIds.BattleEnemyAction);
+        Assert.True(BattleWiring.RealBattleRunning(vm));
+    }
+
+    [Fact]
+    public void MapRuntime_StartPending_UsesLiveSelfVarsAndStopsReplacedInstance()
+    {
+        var map = new MapDefinition { Id = 1, File = "Test.mps", Name = "test", Width = 8, Height = 8 };
+        var evDef = new MapEventDef { Id = 1, Name = "ev", X = 1, Y = 1, PageCount = 2 };
+        evDef.Pages.Add(new MapEventPage
+        {
+            Page = 0,
+            Trigger = MapTrigger.Parallel,
+            Program = Program.FromSlots(101, "p0", [Slot.Command(180, [5]), Slot.Command(172)]),
+            Conditions =
+            [
+                new PageCondition { Enabled = true, Operator = 2, Variable = Magic.SelfBase + 0, Value = 0 },
+                new PageCondition(),
+                new PageCondition(),
+                new PageCondition()
+            ]
+        });
+        evDef.Pages.Add(new MapEventPage
+        {
+            Page = 1,
+            Trigger = MapTrigger.Autorun,
+            Program = Program.FromSlots(102, "p1", [Slot.Command(121, [Magic.VarBase + 50, 77, 0, 0]), Slot.Command(172)]),
+            Conditions =
+            [
+                new PageCondition { Enabled = true, Operator = 2, Variable = Magic.SelfBase + 0, Value = 1 },
+                new PageCondition(),
+                new PageCondition(),
+                new PageCondition()
+            ]
+        });
+        map.Events.Add(evDef);
+
+        var vm = new EventVm();
+        var runtime = new MapRuntime(map);
+
+        // Starts page 0 (parallel) because self[0] == 0.
+        Assert.Equal(1, runtime.StartPending(vm));
+        int p0Id = runtime.Events[0].InstanceId!.Value;
+        Instance p0Inst = vm.FindInstance(p0Id)!;
+
+        // While live, condition check reads live.Self[0], not stale state.SelfVars[0].
+        // Flipping live.Self[0] = 1 switches page 0 -> page 1, copies selfVars, stops p0, starts p1.
+        p0Inst.Self.Set(0, 1);
+        Assert.Equal(1, runtime.StartPending(vm));
+        Assert.Null(vm.FindInstance(p0Id));
+        Assert.Equal(1, runtime.Events[0].Active);
+        Assert.Equal(1, runtime.Events[0].SelfVars.Get(0));
+
+        // Stepping finishes page 1; next StartPending reaps finished instance and does not restart autorun.
+        vm.StepFrame();
+        Assert.Equal(77, vm.Vars.Get(50));
+        Assert.Equal(0, runtime.StartPending(vm));
+        Assert.Null(runtime.Events[0].InstanceId);
+        Assert.Equal(1, runtime.Events[0].StartsOnPage);
+    }
+
     private sealed class CallbackHost : NullHost
     {
         private readonly Func<SaveOp, int?> _onSaveLoad;

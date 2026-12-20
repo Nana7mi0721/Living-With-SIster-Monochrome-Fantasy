@@ -243,9 +243,11 @@ public sealed class MapRuntime
     }
 
     /// <summary>map_runtime.rs:1402 — the last page whose conditions all hold wins.</summary>
-    public int? SelectPage(MapEventState state, EventVm vm)
+    public int? SelectPage(MapEventState state, EventVm vm) =>
+        SelectPage(state, vm, SelfVarsFor(state, vm));
+
+    private static int? SelectPage(MapEventState state, EventVm vm, SelfVars selfVars)
     {
-        var selfVars = SelfVarsFor(state, vm);
         for (int i = state.Def.Pages.Count - 1; i >= 0; i--)
         {
             var page = state.Def.Pages[i];
@@ -303,25 +305,24 @@ public sealed class MapRuntime
         int started = 0;
         foreach (var state in Events)
         {
-            if (state.InstanceId is int runningId)
+            Instance? live = state.InstanceId is int runningId ? vm.FindInstance(runningId) : null;
+            if (state.InstanceId.HasValue)
             {
-                var live = vm.FindInstance(runningId);
                 if (live == null || (live.Pc >= live.Program.Len && live.Wait.Kind == WaitStateKind.None))
                 {
                     if (live != null)
                     {
                         state.SelfVars.CopyFrom(live.Self);
                         vm.StopInstance(live.Id);
+                        live = null;
                     }
                     state.InstanceId = null;
                 }
             }
 
-            int? want = SelectPage(state, vm);
+            int? want = SelectPage(state, vm, live?.Self ?? state.SelfVars);
             if (state.Active != want)
             {
-                var live = state.InstanceId is int id ? vm.FindInstance(id) : null;
-
                 // Keep an in-flight autorun when its script clears the trigger and falls
                 // back to no page or Parallel; another Autorun or higher-priority page
                 // still switches immediately for retail/Oracle parity.
@@ -341,6 +342,7 @@ public sealed class MapRuntime
                 {
                     state.SelfVars.CopyFrom(live.Self);
                     vm.StopInstance(live.Id);
+                    live = null;
                     state.InstanceId = null;
                 }
                 state.Active = want;
@@ -354,7 +356,7 @@ public sealed class MapRuntime
 
             var page = state.Def.Pages[pageIndex];
             if (page.Program == null || !page.Trigger.IsAutomatic()) continue;
-            if (state.InstanceId is int existing && vm.FindInstance(existing) != null) continue;
+            if (live != null) continue;
             // Autorun runs once per activation; only parallel pages restart on their
             // own (map_runtime.rs:1310).
             if (state.StartsOnPage > 0 && !page.Trigger.IsLooping()) continue;

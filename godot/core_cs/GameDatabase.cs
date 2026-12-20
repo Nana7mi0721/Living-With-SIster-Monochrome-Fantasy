@@ -578,10 +578,10 @@ public sealed class GameDatabase
         int overlayRowCount = 0;
         bool hasOverlayRowCount = index != null && index.RowCounts.TryGetValue((container, dbType), out overlayRowCount);
         int effectiveRowCount = hasOverlayRowCount ? overlayRowCount : BaseRowCount(container, dbType);
-        if (row == RowCountQuery) return new DbValue(effectiveRowCount);
+        if (row == RowCountQuery) return NumValue(effectiveRowCount);
         if (column == FirstEmptyColumn)
         {
-            return new DbValue(FirstEmptyRowCore(
+            return NumValue(FirstEmptyRowCore(
                 container,
                 dbType,
                 effectiveRowCount,
@@ -1209,12 +1209,12 @@ public sealed class GameDatabase
     internal static bool IsTextDestination(int? destination)
         => destination is int raw && Magic.Decode(raw).IsStringSlot;
 
-    private static readonly DbValue EmptyStr = new("");
-    private static readonly DbValue EmptyNum = new(0);
+    private static readonly DbValue EmptyStr = DbValue.EmptyString;
+    private static readonly DbValue EmptyNum = DbValue.FromInt(0);
 
     private static DbValue EmptyLike(bool wantsText) => wantsText ? EmptyStr : EmptyNum;
-    private static DbValue NumValue(int value) => value == 0 ? EmptyNum : new DbValue(value);
-    private static DbValue StrValue(string value) => string.IsNullOrEmpty(value) ? EmptyStr : new DbValue(value);
+    private static DbValue NumValue(int value) => DbValue.FromInt(value);
+    private static DbValue StrValue(string value) => DbValue.FromString(value);
 
     private static string NormaliseLabel(string? label)
     {

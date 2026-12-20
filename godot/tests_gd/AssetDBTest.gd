@@ -33,6 +33,17 @@ class _StubTrimMediaPak extends RefCounted:
 		trim_calls += 1
 
 
+class _StubModProbe extends RefCounted:
+	var resolve_tex_calls := 0
+
+	func ResolveTextureKey(_logical: String) -> String:
+		resolve_tex_calls += 1
+		return ""
+
+	func TrimCache() -> void:
+		pass
+
+
 func _ready() -> void:
 	if get_meta("_unified_runner", false):
 		return
@@ -133,8 +144,12 @@ func run_suite() -> bool:
 		failures.append("AssetDB should decode audio from the pack")
 
 	# 2. Platform cache budgets & package root resolution.
-	if AssetDB.DEFAULT_BUDGET_BYTES != 512 * 1024 * 1024:
-		failures.append("default budget should be 512 MB")
+	if AssetDB.DEFAULT_BUDGET_BYTES != 256 * 1024 * 1024:
+		failures.append("default budget should be 256 MB")
+	if AssetDB.DEFAULT_LONG_AUDIO_BUDGET_BYTES != 32 * 1024 * 1024:
+		failures.append("default long audio budget should be 32 MB")
+	if AssetDB.IOS_LONG_AUDIO_BUDGET_BYTES != 16 * 1024 * 1024:
+		failures.append("iOS long audio budget should be 16 MB")
 	if AssetDB.ANDROID_BUDGET_BYTES != 128 * 1024 * 1024:
 		failures.append("Android budget should be 128 MB")
 	if AssetDB.IOS_BUDGET_BYTES != 64 * 1024 * 1024:
@@ -266,12 +281,12 @@ func run_suite() -> bool:
 	var desktop_policy := AssetDB.platform_memory_policy(false, false, false)
 	var android_policy := AssetDB.platform_memory_policy(true, false, true)
 	var ios_policy := AssetDB.platform_memory_policy(false, true, true)
-	if desktop_policy.budget_bytes != AssetDB.DEFAULT_BUDGET_BYTES or not is_equal_approx(desktop_policy.background_trim_ratio, 1.0) or not desktop_policy.hd_enabled:
-		failures.append("desktop MemoryPolicy must use 512 MiB, ratio 1.0, hd_enabled=true")
-	if android_policy.budget_bytes != AssetDB.ANDROID_BUDGET_BYTES or not is_equal_approx(android_policy.background_trim_ratio, 0.25) or android_policy.hd_enabled:
-		failures.append("Android MemoryPolicy must use 128 MiB, ratio 0.25, hd_enabled=false")
-	if ios_policy.budget_bytes != AssetDB.IOS_BUDGET_BYTES or not is_equal_approx(ios_policy.background_trim_ratio, 0.0) or ios_policy.hd_enabled:
-		failures.append("iOS MemoryPolicy must use 64 MiB, ratio 0.0, hd_enabled=false")
+	if desktop_policy.budget_bytes != AssetDB.DEFAULT_BUDGET_BYTES or not is_equal_approx(desktop_policy.background_trim_ratio, 1.0) or not desktop_policy.hd_enabled or desktop_policy.long_audio_budget_bytes != AssetDB.DEFAULT_LONG_AUDIO_BUDGET_BYTES:
+		failures.append("desktop MemoryPolicy must use 256 MiB, ratio 1.0, hd_enabled=true, 32 MiB long audio")
+	if android_policy.budget_bytes != AssetDB.ANDROID_BUDGET_BYTES or not is_equal_approx(android_policy.background_trim_ratio, 0.25) or android_policy.hd_enabled or android_policy.long_audio_budget_bytes != AssetDB.DEFAULT_LONG_AUDIO_BUDGET_BYTES:
+		failures.append("Android MemoryPolicy must use 128 MiB, ratio 0.25, hd_enabled=false, 32 MiB long audio")
+	if ios_policy.budget_bytes != AssetDB.IOS_BUDGET_BYTES or not is_equal_approx(ios_policy.background_trim_ratio, 0.0) or ios_policy.hd_enabled or ios_policy.long_audio_budget_bytes != AssetDB.IOS_LONG_AUDIO_BUDGET_BYTES:
+		failures.append("iOS MemoryPolicy must use 64 MiB, ratio 0.0, hd_enabled=false, 16 MiB long audio")
 
 	var desktop_db := AssetDB.new(base, AssetDB.MemoryPolicy.new("desktop", 16384, 1.0, true))
 	for i in 4:
@@ -368,12 +383,14 @@ func run_suite() -> bool:
 	# 10. Long-audio 2-slot MRU cache isolates BGM/BGS from texture byte budget, and on_low_memory clears both.
 	var bgm_dir := base.path_join("bgm_probe")
 	DirAccess.make_dir_recursive_absolute(bgm_dir.path_join("BGM"))
+	DirAccess.make_dir_recursive_absolute(bgm_dir.path_join("DLC_data"))
 	DirAccess.make_dir_recursive_absolute(bgm_dir.path_join("Picture"))
 	var pic_img := Image.create(32, 32, false, Image.FORMAT_RGBA8)
 	pic_img.fill(Color.WHITE)
 	pic_img.save_png(bgm_dir.path_join("Picture/keep.png"))
 	for i in range(1, 4):
 		_write_silence_wav(bgm_dir.path_join("BGM/bgm_%d.wav" % i), 16)
+	_write_silence_wav(bgm_dir.path_join("DLC_data/bgm_dlc.wav"), 16)
 	var bgm_only_db := AssetDB.new(bgm_dir, AssetDB.MemoryPolicy.new("ios", 4096, 0.0, false))
 	if bgm_only_db.audio("BGM/bgm_1.wav") == null or bgm_only_db.audio("BGM/bgm_2.wav") == null or bgm_only_db.audio("BGM/bgm_3.wav") == null:
 		failures.append("BGM wav files should decode")
@@ -381,6 +398,22 @@ func run_suite() -> bool:
 		failures.append("BGM/BGS tracks must not add to main cache used_bytes (got %d)" % bgm_only_db.used_bytes)
 	if bgm_only_db.has_cached("BGM/bgm_1.wav", "audio") or not bgm_only_db.has_cached("BGM/bgm_2.wav", "audio") or not bgm_only_db.has_cached("BGM/bgm_3.wav", "audio"):
 		failures.append("2-slot long audio cache must evict oldest entry and keep latest 2")
+	if bgm_only_db.long_audio_used_bytes <= 0:
+		failures.append("long_audio_used_bytes must track cached BGM/BGS byte footprint")
+	if not AssetDB._is_long_audio_key("DLC_data/bgm_dlc.wav") or bgm_only_db.audio("DLC_data/bgm_dlc.wav") == null:
+		failures.append("DLC_data/bgm* must be classified as long audio and decode")
+	elif bgm_only_db.used_bytes != 0 or not bgm_only_db.has_cached("DLC_data/bgm_dlc.wav", "audio"):
+		failures.append("DLC_data/bgm* must enter _long_audio_cache without adding to main cache used_bytes")
+
+	var bounded_bgm_db := AssetDB.new(bgm_dir, AssetDB.MemoryPolicy.new("desktop", 4096, 1.0, false, 100))
+	if bounded_bgm_db.audio("BGM/bgm_1.wav") == null or bounded_bgm_db.audio("BGM/bgm_2.wav") == null:
+		failures.append("bounded long audio wav files should decode")
+	if bounded_bgm_db.used_bytes != 0 or bounded_bgm_db.long_audio_used_bytes > 100 or bounded_bgm_db._long_audio_cache.size() != 1:
+		failures.append("long audio cache must enforce independent byte cap without affecting used_bytes (used=%d long_used=%d entries=%d)" % [
+			bounded_bgm_db.used_bytes, bounded_bgm_db.long_audio_used_bytes, bounded_bgm_db._long_audio_cache.size()
+		])
+	if bounded_bgm_db.has_cached("BGM/bgm_1.wav", "audio") or not bounded_bgm_db.has_cached("BGM/bgm_2.wav", "audio"):
+		failures.append("long audio byte cap must evict oldest long audio entry and keep latest fitting entry")
 
 	var mix_db := AssetDB.new(bgm_dir, AssetDB.MemoryPolicy.new("ios", 4096, 0.0, false))
 	if mix_db.texture("Picture/keep.png") == null:
@@ -391,10 +424,11 @@ func run_suite() -> bool:
 	if not mix_db.has_cached("Picture/keep.png", "texture") or mix_db.used_bytes != tex_bytes_before_bgm:
 		failures.append("loading 3 BGM tracks must not evict pre-cached textures or change used_bytes")
 	var cleared_total := mix_db.on_low_memory()
-	if cleared_total != 3 or mix_db.used_bytes != 0 or mix_db.has_cached("Picture/keep.png", "texture") or mix_db.has_cached("BGM/bgm_2.wav", "audio") or mix_db.has_cached("BGM/bgm_3.wav", "audio"):
+	if cleared_total != 3 or mix_db.used_bytes != 0 or mix_db.long_audio_used_bytes != 0 or mix_db.has_cached("Picture/keep.png", "texture") or mix_db.has_cached("BGM/bgm_2.wav", "audio") or mix_db.has_cached("BGM/bgm_3.wav", "audio"):
 		failures.append("on_low_memory must clear both _cache and _long_audio_cache (evicted=%d used=%d)" % [cleared_total, mix_db.used_bytes])
 
-	# 11. on_app_paused (target==0) and on_low_memory invoke media_pak.TrimBufferPool().
+	# 11. on_app_paused across all platforms and on_low_memory invoke media_pak.TrimBufferPool()
+	#     and clear idle _long_audio_cache without counting pool/long-audio reclaim as desktop/mobile evictions.
 	var trim_pak := _StubTrimMediaPak.new()
 	var trim_db := AssetDB.new(bgm_dir, AssetDB.MemoryPolicy.new("ios", 4096, 0.0, false), trim_pak)
 	trim_db.on_app_paused()
@@ -403,6 +437,40 @@ func run_suite() -> bool:
 	trim_db.on_low_memory()
 	if trim_pak.trim_calls != 2:
 		failures.append("on_low_memory must invoke media_pak.TrimBufferPool() (calls=%d)" % trim_pak.trim_calls)
+
+	var desk_trim_pak := _StubTrimMediaPak.new()
+	var desk_trim_db := AssetDB.new(bgm_dir, AssetDB.MemoryPolicy.new("desktop", 16384, 1.0, false), desk_trim_pak)
+	desk_trim_db.texture("Picture/keep.png")
+	desk_trim_db.audio("BGM/bgm_1.wav")
+	var desk_used_before := desk_trim_db.used_bytes
+	var desk_pause_ret := desk_trim_db.on_app_paused()
+	if desk_pause_ret != 0 or desk_trim_db.evictions != 0 or desk_trim_db.background_trims != 0 or desk_trim_db.used_bytes != desk_used_before:
+		failures.append("desktop on_app_paused must return 0, keep evictions=0, and preserve textures (ret=%d ev=%d trims=%d)" % [
+			desk_pause_ret, desk_trim_db.evictions, desk_trim_db.background_trims
+		])
+	if desk_trim_pak.trim_calls != 1 or desk_trim_db.has_cached("BGM/bgm_1.wav", "audio") or desk_trim_db.long_audio_used_bytes != 0:
+		failures.append("desktop on_app_paused must trim buffer pools and clear idle long audio cache (trim_calls=%d long_used=%d)" % [
+			desk_trim_pak.trim_calls, desk_trim_db.long_audio_used_bytes
+		])
+
+	var and_trim_pak := _StubTrimMediaPak.new()
+	var and_trim_db := AssetDB.new(bgm_dir, AssetDB.MemoryPolicy.new("android", 16384, 0.25, false), and_trim_pak)
+	and_trim_db.texture("Picture/keep.png")
+	and_trim_db.audio("BGM/bgm_1.wav")
+	var and_pause_ret := and_trim_db.on_app_paused()
+	if and_trim_pak.trim_calls != 1 or and_trim_db.has_cached("BGM/bgm_1.wav", "audio") or and_pause_ret != 0 or and_trim_db.evictions != 0:
+		failures.append("Android on_app_paused must trim buffer pools and clear long audio without counting them as cache evictions (calls=%d ret=%d ev=%d)" % [
+			and_trim_pak.trim_calls, and_pause_ret, and_trim_db.evictions
+		])
+
+	# 11b. Empty _hd_entries short-circuits _hd_entry() before calling ModVfsBridge.ResolveTextureKey().
+	var mod_probe := _StubModProbe.new()
+	var hd_short_db := AssetDB.new(bgm_dir, AssetDB.MemoryPolicy.new("desktop", 16384, 1.0, true))
+	hd_short_db.mod_vfs = mod_probe
+	if not is_equal_approx(hd_short_db.hd_scale("Picture/keep.png"), 1.0) or not hd_short_db.hd_path("Picture/keep.png").is_empty():
+		failures.append("empty HD table must report hd_scale=1.0 and empty hd_path")
+	if mod_probe.resolve_tex_calls != 0:
+		failures.append("_hd_entry() must short-circuit when _hd_entries is empty without calling ResolveTextureKey (calls=%d)" % mod_probe.resolve_tex_calls)
 
 	# 12. AssetDB decodes WOLFDLT2 Mode 1 deltas via MediaPakReader, rejects bad base_crc32,
 	#     and clears cached base images on on_low_memory().
@@ -967,20 +1035,76 @@ func _test_mod_vfs_and_font_integration(base: String, delta_pack_path: String, f
 	if empty_vfs.MountFromModsDir(empty_cjk_root, false) and empty_vfs.MountedModCount == 1:
 		UiSkin.set_mod_vfs(empty_vfs)
 		var mod_story_font: Font = UiSkin.font()
+		var mod_story_bold_font: Font = UiSkin.bold_font()
 		var sys_font: Font = UiSkin.system_ui_font()
 		var sys_bold_font: Font = UiSkin.system_ui_bold_font()
 		if UiSkin.mod_font_empty_cjk_samples().size() < 3:
 			failures.append("UiSkin must record empty-outline CJK samples when loading defective Mod font (got %s)" % str(UiSkin.mod_font_empty_cjk_samples()))
-		if sys_font == null or sys_bold_font == null or sys_font == mod_story_font:
-			failures.append("UiSkin.system_ui_font() must stay isolated from mounted Mod font")
+		if sys_font == null or sys_bold_font == null or sys_font == mod_story_font or sys_bold_font == mod_story_bold_font:
+			failures.append("UiSkin.system_ui_font()/system_ui_bold_font() must stay isolated from mounted Mod font")
 		for probe_cp in [0x9ED1, 0x542F, 0x6863]:
 			if not sys_font.has_char(probe_cp) or not sys_bold_font.has_char(probe_cp):
 				failures.append("UiSkin system UI font missing U+%04X while Mod font mounted" % probe_cp)
+		UiSkin.reset_font_cache()
+		var rev_sys_font: Font = UiSkin.system_ui_font()
+		var rev_sys_bold_font: Font = UiSkin.system_ui_bold_font()
+		var rev_mod_font: Font = UiSkin.font()
+		var rev_mod_bold_font: Font = UiSkin.bold_font()
+		if rev_sys_font == null or rev_sys_bold_font == null or rev_mod_font == rev_sys_font or rev_mod_bold_font == rev_sys_bold_font:
+			failures.append("UiSkin Mod font and system UI font must stay isolated in reverse call order")
 		empty_vfs.Close()
 	else:
 		failures.append("failed to mount empty-outline CJK test Mod")
 	UiSkin.set_mod_vfs(null)
+	var prev_strict_env := OS.get_environment("LWsmf_STRICT_FONT")
+	OS.set_environment("LWsmf_STRICT_FONT", "")
+	OS.set_environment("LWSMF_FONT_PATH", "")
+	UiSkin.clear_strict_font_mode_override()
+	UiSkin.reset_font_cache()
+
+	# Non-strict default shares retail/system font instances across both call orders.
+	var def_story: Font = UiSkin.font()
+	var def_story_bold: Font = UiSkin.bold_font()
+	var def_sys: Font = UiSkin.system_ui_font()
+	var def_sys_bold: Font = UiSkin.system_ui_bold_font()
+	if def_story == null or def_story_bold == null or def_story != def_sys or def_story_bold != def_sys_bold:
+		failures.append("non-strict default UiSkin must share font/bold_font instances with system_ui channels (forward order)")
+	if not def_story_bold.has_char(0x9ED1) or not def_sys_bold.has_char(0x9ED1):
+		failures.append("non-strict default bold_font/system_ui_bold_font must support U+9ED1 (forward order)")
+	UiSkin.reset_font_cache()
+	var rev_def_sys: Font = UiSkin.system_ui_font()
+	var rev_def_sys_bold: Font = UiSkin.system_ui_bold_font()
+	var rev_def_story: Font = UiSkin.font()
+	var rev_def_story_bold: Font = UiSkin.bold_font()
+	if rev_def_story == null or rev_def_story_bold == null or rev_def_story != rev_def_sys or rev_def_story_bold != rev_def_sys_bold:
+		failures.append("non-strict default UiSkin must share font/bold_font instances with system_ui channels (reverse order)")
+	if not rev_def_story_bold.has_char(0x9ED1) or not rev_def_sys_bold.has_char(0x9ED1):
+		failures.append("non-strict default bold_font/system_ui_bold_font must support U+9ED1 (reverse order)")
+
+	# Strict mode separates story font instances from the non-strict system UI channel.
+	UiSkin.reset_font_cache()
+	var strict_sys: Font = UiSkin.system_ui_font()
+	var strict_sys_bold: Font = UiSkin.system_ui_bold_font()
+	UiSkin.set_strict_font_mode(true)
+	var strict_story: Font = UiSkin.font()
+	var strict_story_bold: Font = UiSkin.bold_font()
+	if strict_story == null or strict_story_bold == null:
+		failures.append("strict mode UiSkin font/bold_font must not be null")
+	elif not UiSkin._find_retail_font_path(false).is_empty():
+		if strict_story == strict_sys or strict_story_bold == strict_sys_bold \
+				or strict_story == UiSkin.system_ui_font() or strict_story_bold == UiSkin.system_ui_bold_font():
+			failures.append("strict mode UiSkin font/bold_font must stay separated from system_ui channels")
+
+	# System fallback bold font is cached as a singleton with CJK glyph support.
+	var sys_fb_a: Font = UiSkin._make_system_font(true)
+	var sys_fb_b: Font = UiSkin._make_system_font(true)
+	if sys_fb_a == null or sys_fb_a != sys_fb_b or not sys_fb_a.has_char(0x9ED1):
+		failures.append("UiSkin._make_system_font(true) must return a cached instance supporting U+9ED1")
+
+	UiSkin.clear_strict_font_mode_override()
+	OS.set_environment("LWsmf_STRICT_FONT", prev_strict_env)
 	OS.set_environment("LWSMF_FONT_PATH", prev_font_env)
+	UiSkin.reset_font_cache()
 
 	# 13d3. Multi-Data patch archive detection & one-click ExtractNestedPatchZip overlay in ModVfsBridge.
 	var multi_dir := base.path_join("mods_multi_patch_test")

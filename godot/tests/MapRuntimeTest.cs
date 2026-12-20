@@ -384,6 +384,9 @@ public partial class MapRuntimeTest : Node
         Check(packed[0] == 0 && packed[4] == 80 && packed[5] == 70 && packed[6] == 60 && packed[7] == 90 && packed[8] == 1,
             "EndFrameQueryPacked reports audio volumes and HasEvent(131)");
 
+        Check(vm.BattleDataReads == 0 && vm.BattleDataLast == string.Empty,
+            "BattleDataLast defaults to empty string before Data[9] reads");
+
         var session = new GameSessionController { Name = "PackedBridgeTestSession" };
         AddChild(session);
         int[] sPacked = session.EndFrameSessionPacked();
@@ -430,8 +433,87 @@ public partial class MapRuntimeTest : Node
             """;
             string progPath = Path.Combine(tmpDir, "programs.json");
             string tilesPath = Path.Combine(tmpDir, "map_tiles.json");
+            string dbPath = Path.Combine(tmpDir, "database.json");
             File.WriteAllText(progPath, progJson);
             File.WriteAllText(tilesPath, tilesJson);
+            File.WriteAllText(dbPath, """
+            {
+              "cdata": { "types": [] },
+              "database": { "types": [] },
+              "system": { "types": [] }
+            }
+            """);
+
+            var battleDbVm = new VmController { Name = "BattleDataLazyTestVm" };
+            AddChild(battleDbVm);
+            try
+            {
+                Check(battleDbVm.LoadPrograms(progPath), "synthetic LoadPrograms succeeds");
+                battleDbVm.DatabaseStore!.Execute(new DbOp
+                {
+                    Container = DbContainer.Data,
+                    Direction = DbDirection.Write,
+                    DbType = 9,
+                    DataId = 2,
+                    ItemId = 3,
+                    Source = DbValue.FromInt(42)
+                });
+                battleDbVm.Database(new DbOp
+                {
+                    Container = DbContainer.Data,
+                    Direction = DbDirection.Read,
+                    DbType = 9,
+                    DataId = 2,
+                    ItemId = 3
+                });
+                Check(battleDbVm.BattleDataReads == 1 && battleDbVm.BattleDataLast == "row=2 col=3 dir=Read -> 42",
+                    $"BattleDataLast lazy format mismatch for numeric read: {battleDbVm.BattleDataLast}");
+                battleDbVm.Database(new DbOp
+                {
+                    Container = DbContainer.CData,
+                    Direction = DbDirection.Read,
+                    DbType = 9,
+                    DataId = 0,
+                    ItemId = 0
+                });
+                Check(battleDbVm.BattleDataReads == 1, "non-Data container read must not increment BattleDataReads");
+                battleDbVm.DatabaseStore.Execute(new DbOp
+                {
+                    Container = DbContainer.Data,
+                    Direction = DbDirection.Write,
+                    DbType = 9,
+                    DataId = 1,
+                    ItemId = 0,
+                    Destination = Magic.StrBase,
+                    Source = DbValue.FromString("atk")
+                });
+                battleDbVm.Database(new DbOp
+                {
+                    Container = DbContainer.Data,
+                    Direction = DbDirection.Read,
+                    DbType = 9,
+                    DataId = 1,
+                    ItemId = 0,
+                    Destination = Magic.StrBase
+                });
+                Check(battleDbVm.BattleDataReads == 2 && battleDbVm.BattleDataLast == "row=1 col=0 dir=Read -> s:atk",
+                    $"BattleDataLast lazy format mismatch for string read: {battleDbVm.BattleDataLast}");
+                battleDbVm.Database(new DbOp
+                {
+                    Container = DbContainer.Data,
+                    Direction = DbDirection.Write,
+                    DbType = 9,
+                    DataId = 4,
+                    ItemId = 5,
+                    Source = DbValue.FromInt(7)
+                });
+                Check(battleDbVm.BattleDataReads == 3 && battleDbVm.BattleDataLast == "row=4 col=5 dir=Write -> null",
+                    $"BattleDataLast lazy format mismatch for null result: {battleDbVm.BattleDataLast}");
+            }
+            finally
+            {
+                battleDbVm.QueueFree();
+            }
             Check(bridge.LoadMapFromTiles(1, tilesPath, progPath), "synthetic LoadMapFromTiles succeeds");
             byte[] masks = bridge.GetAllMasks();
             Check(masks.Length == 4, $"GetAllMasks expected 4 bytes, got {masks.Length}");

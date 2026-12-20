@@ -33,8 +33,8 @@ public partial class MediaPakReader : RefCounted
     private const int LargePoolMaxBytes = 16 * 1024 * 1024;
     private const int DesktopLargePoolMaxSlots = 2;
     private const int MobileLargePoolMaxSlots = 1;
-    private const int DesktopBaseImageCacheMaxSlots = 8;
-    private const long DesktopBaseImageCacheMaxBytes = 16L * 1024 * 1024;
+    private const int DesktopBaseImageCacheMaxSlots = 4;
+    private const long DesktopBaseImageCacheMaxBytes = 8L * 1024 * 1024;
     private const int MobileBaseImageCacheMaxSlots = 2;
     private const long MobileBaseImageCacheMaxBytes = 6L * 1024 * 1024;
     private const ulong MaxIndexBytes = 64UL * 1024 * 1024;

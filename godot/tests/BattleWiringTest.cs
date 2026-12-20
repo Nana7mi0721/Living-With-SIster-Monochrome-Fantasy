@@ -81,6 +81,13 @@ public static class BattleWiringTest
         wiring.Tick(vm, _ => null, allowAutoCommands: false);
         Check(!Array.Exists(vm.Instances.ToArray(), i => i.EventId is WolfIds.BattleGauge or WolfIds.BattleTurnStart or WolfIds.BattleCommandPhase),
             "battle exit must stop lingering CE240/241/242 instances");
+
+        // Re-entering battle on a later frame after StopBattleInstances rescan must arm turn-start again.
+        vm.Vars.Set(WolfIds.VarBattleActive, 1);
+        vm.Vars.Set(WolfIds.VarBattleCommandPhase, 2);
+        int? secondBattleTurn = wiring.Tick(vm, _ => null, allowAutoCommands: false);
+        Check(secondBattleTurn == WolfIds.BattleTurnStart,
+            "second battle after StopBattleInstances must trigger CE241 on phase 2");
     }
 
     private static void TestSecondBattleReharvestAndReset()
