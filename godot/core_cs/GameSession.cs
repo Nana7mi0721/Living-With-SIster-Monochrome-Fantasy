@@ -842,25 +842,30 @@ public sealed class GameSession
         string dir = Path.GetDirectoryName(_savePath) ?? ".";
         if (!Directory.Exists(dir)) return true;
 
-        var manualCandidates = new List<string>(RetailSaveTransfer.MaxVisibleSaveSlots + 1);
         string quickPath = Path.Combine(dir, "quicksave.json");
-        if (SaveCodec.Exists(quickPath)) manualCandidates.Add(quickPath);
+        if (IsManualSlotAtLeastAsNew(quickPath, bgMtime, bgSavedAt))
+            return false;
+
         for (int slot = 1; slot <= RetailSaveTransfer.MaxVisibleSaveSlots; slot++)
         {
             string slotPath = Path.Combine(dir, $"save_{slot:00}.json");
-            if (SaveCodec.Exists(slotPath)) manualCandidates.Add(slotPath);
-        }
-
-        foreach (string manualPath in manualCandidates)
-        {
-            SaveReadResult manualRead = SaveCodec.ReadWithSource(manualPath);
-            if (manualRead.State == null) continue;
-            string manualActualPath = manualRead.Source == SaveSlotSource.Backup ? manualPath + ".bak" : manualPath;
-            (DateTime manualMtime, DateTime manualSavedAt) = ReadSaveTimestamp(manualActualPath, manualRead.State);
-            if (bgMtime < manualMtime) return false;
-            if (bgMtime == manualMtime && bgSavedAt <= manualSavedAt) return false;
+            if (IsManualSlotAtLeastAsNew(slotPath, bgMtime, bgSavedAt))
+                return false;
         }
         return true;
+    }
+
+    private static bool IsManualSlotAtLeastAsNew(string manualPath, DateTime bgMtime, DateTime bgSavedAt)
+    {
+        if (!TryGetSlotMaxMtimeUtc(manualPath, out DateTime maxMtime)) return false;
+        if (maxMtime < bgMtime) return false;
+
+        SaveReadResult manualRead = SaveCodec.ReadWithSource(manualPath);
+        if (manualRead.State == null) return false;
+        string manualActualPath = manualRead.Source == SaveSlotSource.Backup ? manualPath + ".bak" : manualPath;
+        (DateTime manualMtime, DateTime manualSavedAt) = ReadSaveTimestamp(manualActualPath, manualRead.State);
+        if (bgMtime < manualMtime) return true;
+        return bgMtime == manualMtime && bgSavedAt <= manualSavedAt;
     }
 
     /// <summary>Atomically persist an in-game background survival snapshot without touching quicksave.json.</summary>
@@ -880,73 +885,159 @@ public sealed class GameSession
     /// <summary>True when any valid recovery snapshot exists (bg_resume.json, quicksave.json, or save_01..32.json).</summary>
     public bool HasAnyRecoverySave()
     {
-        return CollectRecoveryCandidates().Count > 0;
+        foreach ((string candidatePath, _) in EnumerateRecoveryCandidatePaths())
+        {
+            if (!SaveCodec.Exists(candidatePath)) continue;
+            if (SaveCodec.ReadWithSource(candidatePath).State != null) return true;
+        }
+        return false;
     }
 
     /// <summary>Compare bg_resume/quicksave/slots by timestamp and load the newest valid one.
     /// Clear bg_resume only after success; another slot leaves newer bg_resume untouched.</summary>
     public bool LoadLatestRecoverySave()
     {
-        List<(string Path, DateTime MtimeUtc, DateTime SavedAtUtc, bool IsBgResume)> candidates = CollectRecoveryCandidates();
-        if (candidates.Count == 0)
+        var queue = new PriorityQueue<(string Path, bool IsBgResume, bool Parsed), RecoveryQueueKey>();
+        int seq = 0;
+        foreach ((string candidatePath, bool isBg) in EnumerateRecoveryCandidatePaths())
+        {
+            if (!TryGetSlotMaxMtimeUtc(candidatePath, out DateTime maxMtime)) continue;
+            queue.Enqueue((candidatePath, isBg, false), new RecoveryQueueKey(maxMtime, false, DateTime.MinValue, isBg, seq++));
+        }
+
+        if (queue.Count == 0)
         {
             _view.SetStatus("fault recovery: no valid save candidate");
             return false;
         }
 
-        foreach (var cand in candidates)
+        bool foundAnyValid = false;
+        while (queue.TryDequeue(out var item, out RecoveryQueueKey key))
         {
-            if (LoadGameFrom(cand.Path, preserveBgResume: true))
+            if (!item.Parsed)
             {
-                if (cand.IsBgResume)
+                SaveReadResult read = SaveCodec.ReadWithSource(item.Path);
+                if (read.State == null) continue;
+                foundAnyValid = true;
+                string actualPath = read.Source == SaveSlotSource.Backup ? item.Path + ".bak" : item.Path;
+                (DateTime mtime, DateTime savedAt) = ReadSaveTimestamp(actualPath, read.State);
+                queue.Enqueue(
+                    (item.Path, item.IsBgResume, true),
+                    new RecoveryQueueKey(mtime, true, savedAt, item.IsBgResume, key.Seq));
+                continue;
+            }
+
+            if (LoadGameFrom(item.Path, preserveBgResume: true))
+            {
+                if (item.IsBgResume)
                 {
                     ClearBgResume();
                 }
                 return true;
             }
         }
+
+        if (!foundAnyValid)
+        {
+            _view.SetStatus("fault recovery: no valid save candidate");
+        }
         return false;
     }
 
-    private List<(string Path, DateTime MtimeUtc, DateTime SavedAtUtc, bool IsBgResume)> CollectRecoveryCandidates()
+    private readonly record struct RecoveryQueueKey(
+        DateTime MtimeUtc,
+        bool Parsed,
+        DateTime SavedAtUtc,
+        bool IsBgResume,
+        int Seq) : IComparable<RecoveryQueueKey>
     {
-        var result = new List<(string Path, DateTime MtimeUtc, DateTime SavedAtUtc, bool IsBgResume)>();
+        public int CompareTo(RecoveryQueueKey other)
+        {
+            int cmpMtime = other.MtimeUtc.CompareTo(MtimeUtc);
+            if (cmpMtime != 0) return cmpMtime;
+            // At identical mtime, evaluate unparsed candidates before committing to a parsed one
+            // so SavedAtUtc and IsBgResume tie-breakers stay identical to an eager full scan.
+            if (Parsed != other.Parsed) return Parsed ? 1 : -1;
+            int cmpSavedAt = other.SavedAtUtc.CompareTo(SavedAtUtc);
+            if (cmpSavedAt != 0) return cmpSavedAt;
+            int cmpBg = other.IsBgResume.CompareTo(IsBgResume);
+            if (cmpBg != 0) return cmpBg;
+            return Seq.CompareTo(other.Seq);
+        }
+    }
+
+    private IEnumerable<(string Path, bool IsBgResume)> EnumerateRecoveryCandidatePaths()
+    {
         var seen = new HashSet<string>(
             OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
-        void TryAddCandidate(string candidatePath, bool isBg)
+        bool TryTrack(string candidatePath)
         {
-            if (string.IsNullOrWhiteSpace(candidatePath)) return;
+            if (string.IsNullOrWhiteSpace(candidatePath)) return false;
             string full;
             try { full = Path.GetFullPath(candidatePath); }
             catch { full = candidatePath; }
-            if (!seen.Add(full)) return;
-            if (!SaveCodec.Exists(candidatePath)) return;
-            SaveReadResult read = SaveCodec.ReadWithSource(candidatePath);
-            if (read.State == null) return;
-            string actualPath = read.Source == SaveSlotSource.Backup ? candidatePath + ".bak" : candidatePath;
-            (DateTime mtime, DateTime savedAt) = ReadSaveTimestamp(actualPath, read.State);
-            result.Add((candidatePath, mtime, savedAt, isBg));
+            return seen.Add(full);
         }
 
-        TryAddCandidate(BgResumePath(), isBg: true);
+        string bgPath = BgResumePath();
+        if (TryTrack(bgPath)) yield return (bgPath, true);
         string dir = Path.GetDirectoryName(_savePath) ?? ".";
-        TryAddCandidate(Path.Combine(dir, "quicksave.json"), isBg: false);
-        TryAddCandidate(_savePath, isBg: false);
+        string quickPath = Path.Combine(dir, "quicksave.json");
+        if (TryTrack(quickPath)) yield return (quickPath, false);
+        if (TryTrack(_savePath)) yield return (_savePath, false);
         for (int slot = 1; slot <= RetailSaveTransfer.MaxVisibleSaveSlots; slot++)
         {
-            TryAddCandidate(SlotSavePath(slot), isBg: false);
+            string slotPath = SlotSavePath(slot);
+            if (TryTrack(slotPath)) yield return (slotPath, false);
+        }
+    }
+
+    private static bool TryGetSlotMaxMtimeUtc(string basePath, out DateTime maxMtime)
+    {
+        bool anyExists = false;
+        maxMtime = DateTime.MinValue;
+        if (TryGetFileMtimeUtc(basePath, out DateTime mainMtime, out bool mainError))
+        {
+            anyExists = true;
+            if (mainMtime > maxMtime) maxMtime = mainMtime;
+        }
+        else if (mainError)
+        {
+            maxMtime = DateTime.MaxValue;
+            return true;
         }
 
-        result.Sort((a, b) =>
+        if (TryGetFileMtimeUtc(basePath + ".bak", out DateTime bakMtime, out bool bakError))
         {
-            int cmpMtime = b.MtimeUtc.CompareTo(a.MtimeUtc);
-            if (cmpMtime != 0) return cmpMtime;
-            int cmpSavedAt = b.SavedAtUtc.CompareTo(a.SavedAtUtc);
-            if (cmpSavedAt != 0) return cmpSavedAt;
-            return b.IsBgResume.CompareTo(a.IsBgResume);
-        });
-        return result;
+            anyExists = true;
+            if (bakMtime > maxMtime) maxMtime = bakMtime;
+        }
+        else if (bakError)
+        {
+            maxMtime = DateTime.MaxValue;
+            return true;
+        }
+
+        return anyExists;
+    }
+
+    private static bool TryGetFileMtimeUtc(string path, out DateTime mtimeUtc, out bool ioError)
+    {
+        mtimeUtc = DateTime.MinValue;
+        ioError = false;
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists) return false;
+            mtimeUtc = info.LastWriteTimeUtc;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            ioError = true;
+            return false;
+        }
     }
 
     public void ClearBgResume()

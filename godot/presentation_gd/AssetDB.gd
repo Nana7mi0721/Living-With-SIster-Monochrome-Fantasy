@@ -221,6 +221,9 @@ var mod_vfs: Object = null
 var _logged_large_mod_textures: Dictionary = {}
 var _emitted_large_textures: Dictionary = {}
 var _faulted_mod_assets: Dictionary = {}    # "<kind>:<norm_logical>" -> {kind, mod, path}
+var _mod_tex_misses: Dictionary = {}        # norm_logical -> true for current (mod_vfs, MountEpoch)
+var _mod_tex_miss_vfs_id: int = 0
+var _mod_tex_miss_epoch: int = -1
 var media_pak_path := ""
 var media_pak = null                        # MediaPakReader, or null when no pack is present
 var _media_index := AssetIndex.new()
@@ -491,7 +494,28 @@ func set_mod_vfs(vfs: Object) -> void:
 	_logged_large_mod_textures.clear()
 	_emitted_large_textures.clear()
 	_faulted_mod_assets.clear()
+	_clear_mod_tex_miss_cache()
 	clear()
+
+
+func _clear_mod_tex_miss_cache() -> void:
+	_mod_tex_misses.clear()
+	_mod_tex_miss_vfs_id = 0
+	_mod_tex_miss_epoch = -1
+
+
+func _sync_mod_vfs_cache_state() -> void:
+	if mod_vfs == null or not is_instance_valid(mod_vfs):
+		if _mod_tex_miss_vfs_id != 0 or _mod_tex_miss_epoch != -1 or not _mod_tex_misses.is_empty():
+			_clear_mod_tex_miss_cache()
+		return
+	var vfs_id := mod_vfs.get_instance_id()
+	var raw_epoch: Variant = mod_vfs.get("MountEpoch")
+	var epoch := int(raw_epoch) if raw_epoch != null else -1
+	if vfs_id != _mod_tex_miss_vfs_id or epoch != _mod_tex_miss_epoch:
+		_mod_tex_misses.clear()
+		_mod_tex_miss_vfs_id = vfs_id
+		_mod_tex_miss_epoch = epoch
 
 
 func faulted_mod_assets() -> Array[Dictionary]:
@@ -507,17 +531,19 @@ func faulted_mod_asset_count() -> int:
 	return _faulted_mod_assets.size()
 
 
-func _trip_mod_asset_circuit_breaker(kind: String, norm_log: String, logical: String, resolved_key: String) -> void:
+func _trip_mod_asset_circuit_breaker(kind: String, norm_log: String, logical: String, resolved_key: String, mod_name_override: String = "") -> void:
 	var fault_key := "%s:%s" % [kind, norm_log]
 	if _faulted_mod_assets.has(fault_key):
 		return
-	var mod_name := "Mod"
-	if mod_vfs != null:
-		var src_method := "ResolveTextureSourceName" if kind == "texture" else "ResolveAudioSourceName"
-		if mod_vfs.has_method(src_method):
-			var resolved_mod := str(mod_vfs.call(src_method, logical)).strip_edges()
-			if not resolved_mod.is_empty():
-				mod_name = resolved_mod
+	var mod_name := mod_name_override.strip_edges()
+	if mod_name.is_empty():
+		mod_name = "Mod"
+		if mod_vfs != null and is_instance_valid(mod_vfs):
+			var src_method := "ResolveTextureSourceName" if kind == "texture" else "ResolveAudioSourceName"
+			if mod_vfs.has_method(src_method):
+				var resolved_mod := str(mod_vfs.call(src_method, logical)).strip_edges()
+				if not resolved_mod.is_empty():
+					mod_name = resolved_mod
 	var safe_path := resolved_key if not resolved_key.is_empty() else norm_log
 	_faulted_mod_assets[fault_key] = {
 		"kind": kind,
@@ -529,15 +555,21 @@ func _trip_mod_asset_circuit_breaker(kind: String, norm_log: String, logical: St
 
 
 func _mod_has_texture(logical: String) -> bool:
-	if mod_vfs == null:
+	if mod_vfs == null or not is_instance_valid(mod_vfs):
 		return false
 	var key := _norm_key(logical)
 	if key.is_empty() or key.begins_with("save/"):
 		return false
 	if _faulted_mod_assets.has("texture:" + key):
 		return false
+	_sync_mod_vfs_cache_state()
+	if _mod_tex_misses.has(key):
+		return false
 	if mod_vfs.has_method("ResolveTextureKey"):
-		return not str(mod_vfs.call("ResolveTextureKey", logical)).is_empty()
+		var found := not str(mod_vfs.call("ResolveTextureKey", logical)).is_empty()
+		if not found:
+			_mod_tex_misses[key] = true
+		return found
 	return false
 
 
@@ -665,11 +697,14 @@ func resolve(logical: String, media_kind: String = "any", skip_mod: bool = false
 		if not matched.is_empty():
 			return matched
 
-	if not skip_mod and mod_vfs != null and not key.begins_with("save/"):
+	if not skip_mod and mod_vfs != null and is_instance_valid(mod_vfs) and not key.begins_with("save/"):
 		if allow_tex and not _faulted_mod_assets.has("texture:" + key) and mod_vfs.has_method("ResolveTextureKey"):
-			var mod_tex_key := str(mod_vfs.call("ResolveTextureKey", logical))
-			if not mod_tex_key.is_empty():
-				return MOD_PREFIX + mod_tex_key
+			_sync_mod_vfs_cache_state()
+			if not _mod_tex_misses.has(key):
+				var mod_tex_key := str(mod_vfs.call("ResolveTextureKey", logical))
+				if not mod_tex_key.is_empty():
+					return MOD_PREFIX + mod_tex_key
+				_mod_tex_misses[key] = true
 		if allow_audio and not _faulted_mod_assets.has("audio:" + key) and mod_vfs.has_method("ResolveAudioKey"):
 			var mod_aud_key := str(mod_vfs.call("ResolveAudioKey", logical))
 			if not mod_aud_key.is_empty():
@@ -762,26 +797,45 @@ func texture(logical: String) -> Texture2D:
 	misses += 1
 	var norm_log := _norm_key(logical)
 	var tex_fault_key := "texture:" + norm_log
-	if mod_vfs != null and not norm_log.begins_with("save/") and not _faulted_mod_assets.has(tex_fault_key) and mod_vfs.has_method("ReadImage"):
-		var mod_tex_key := str(mod_vfs.call("ResolveTextureKey", logical)) if mod_vfs.has_method("ResolveTextureKey") else ""
-		if not mod_tex_key.is_empty():
-			var mod_image: Image = mod_vfs.call("ReadImage", logical)
-			if mod_image != null:
-				var mod_bytes := _image_byte_size(mod_image)
-				if mod_bytes > MOD_LARGE_TEX_THRESHOLD_BYTES and not _logged_large_mod_textures.has(norm_log):
-					_logged_large_mod_textures[norm_log] = true
-					print("[MOD_LARGE_TEX] %s (%dx%d, %.2f MiB)" % [
-						logical,
-						mod_image.get_width(),
-						mod_image.get_height(),
-						float(mod_bytes) / (1024.0 * 1024.0),
-					])
-				var mod_tex := ImageTexture.create_from_image(mod_image)
-				_store(key, mod_tex, mod_bytes)
-				_emit_large_texture_if_needed(logical, mod_image, mod_bytes)
-				return mod_tex
-			_trip_mod_asset_circuit_breaker("texture", norm_log, logical, mod_tex_key)
-	var hd_image := _image_from_hd(hd_path(logical))
+	if mod_vfs != null and is_instance_valid(mod_vfs) and not norm_log.begins_with("save/") and not _faulted_mod_assets.has(tex_fault_key):
+		_sync_mod_vfs_cache_state()
+		if not _mod_tex_misses.has(norm_log):
+			if mod_vfs.has_method("TryReadImage"):
+				var mod_res: Variant = mod_vfs.call("TryReadImage", logical)
+				if mod_res is Dictionary:
+					var res_dict := mod_res as Dictionary
+					var status := str(res_dict.get("status", "miss"))
+					if status == "ok":
+						var mod_image: Image = res_dict.get("image", null)
+						if mod_image != null:
+							return _commit_mod_texture(key, norm_log, logical, mod_image)
+						_trip_mod_asset_circuit_breaker(
+							"texture",
+							norm_log,
+							logical,
+							str(res_dict.get("resolved_key", "")),
+							str(res_dict.get("mod_name", ""))
+						)
+					elif status == "decode_failed":
+						_trip_mod_asset_circuit_breaker(
+							"texture",
+							norm_log,
+							logical,
+							str(res_dict.get("resolved_key", "")),
+							str(res_dict.get("mod_name", ""))
+						)
+					else:
+						_mod_tex_misses[norm_log] = true
+			elif mod_vfs.has_method("ReadImage"):
+				var mod_tex_key := str(mod_vfs.call("ResolveTextureKey", logical)) if mod_vfs.has_method("ResolveTextureKey") else ""
+				if not mod_tex_key.is_empty():
+					var mod_image: Image = mod_vfs.call("ReadImage", logical)
+					if mod_image != null:
+						return _commit_mod_texture(key, norm_log, logical, mod_image)
+					_trip_mod_asset_circuit_breaker("texture", norm_log, logical, mod_tex_key)
+				elif mod_vfs.has_method("ResolveTextureKey"):
+					_mod_tex_misses[norm_log] = true
+	var hd_image := _image_from_hd(hd_path(logical, true))
 	if hd_image != null:
 		var hd_bytes := _image_byte_size(hd_image)
 		var hd_tex := ImageTexture.create_from_image(hd_image)
@@ -805,6 +859,22 @@ func texture(logical: String) -> Texture2D:
 	_store(key, tex, decoded_bytes)
 	_emit_large_texture_if_needed(logical, image, decoded_bytes)
 	return tex
+
+
+func _commit_mod_texture(key: String, norm_log: String, logical: String, mod_image: Image) -> Texture2D:
+	var mod_bytes := _image_byte_size(mod_image)
+	if mod_bytes > MOD_LARGE_TEX_THRESHOLD_BYTES and not _logged_large_mod_textures.has(norm_log):
+		_logged_large_mod_textures[norm_log] = true
+		print("[MOD_LARGE_TEX] %s (%dx%d, %.2f MiB)" % [
+			logical,
+			mod_image.get_width(),
+			mod_image.get_height(),
+			float(mod_bytes) / (1024.0 * 1024.0),
+		])
+	var mod_tex := ImageTexture.create_from_image(mod_image)
+	_store(key, mod_tex, mod_bytes)
+	_emit_large_texture_if_needed(logical, mod_image, mod_bytes)
+	return mod_tex
 
 
 func _emit_large_texture_if_needed(logical: String, image: Image, decoded_bytes: int) -> void:
@@ -1066,13 +1136,13 @@ func _has_exact_1x(key: String) -> bool:
 
 
 ## Resolve through the same aliases as resolve(); empty when no usable 2x art exists.
-func _hd_entry(logical: String) -> Dictionary:
+func _hd_entry(logical: String, skip_mod_check: bool = false) -> Dictionary:
 	if _hd_entries.is_empty():
 		return {}
 	var key := _norm_key(logical)
 	if key.is_empty() or key.begins_with("save/"):
 		return {}
-	if _mod_has_texture(logical):
+	if not skip_mod_check and _mod_has_texture(logical):
 		return {}
 	var entry := _hd_entry_unchecked(key)
 	if entry.is_empty() or _hd_failed.has(str(entry.get("path", ""))):
@@ -1122,8 +1192,8 @@ func hd_scale(logical: String) -> float:
 	return float(entry.get("scale", 1.0))
 
 
-func hd_path(logical: String) -> String:
-	var entry := _hd_entry(logical)
+func hd_path(logical: String, skip_mod_check: bool = false) -> String:
+	var entry := _hd_entry(logical, skip_mod_check)
 	return str(entry.get("path", "")) if not entry.is_empty() else ""
 
 
@@ -1216,7 +1286,11 @@ func has_texture_candidate(logical: String) -> bool:
 		return false
 	if _mod_has_texture(logical):
 		return true
-	if not _hd_entry(logical).is_empty():
+	return _has_non_mod_texture_candidate(key, logical)
+
+
+func _has_non_mod_texture_candidate(key: String, logical: String) -> bool:
+	if not _hd_entry(logical, true).is_empty():
 		return true
 	if (_loose_index.files.has(key) or _media_index.files.has(key)) and not _has_ext(key, AUDIO_EXTENSIONS):
 		return true
@@ -1248,7 +1322,8 @@ func prefetch_texture_async(logical: String) -> void:
 	var key := _tex_cache_key(logical)
 	if _cache.has(key) and _cache[key] is Texture2D:
 		return
-	if not has_texture_candidate(logical):
+	var has_mod_tex := _mod_has_texture(logical)
+	if not has_mod_tex and not _has_non_mod_texture_candidate(norm_log, logical):
 		return
 	var max_prefetch_bytes := int(floorf(float(budget_bytes) * PREFETCH_BUDGET_RATIO))
 	_prefetch_mutex.lock()
@@ -1265,12 +1340,12 @@ func prefetch_texture_async(logical: String) -> void:
 	var source_kind := ""
 	var target_path := ""
 	var source_reader: Object = null
-	if _mod_has_texture(logical) and mod_vfs != null and mod_vfs.has_method("ReadImage"):
+	if has_mod_tex and mod_vfs != null and is_instance_valid(mod_vfs) and (mod_vfs.has_method("TryReadImage") or mod_vfs.has_method("ReadImage")):
 		source_kind = "mod"
 		target_path = logical
 		source_reader = mod_vfs
 	else:
-		var hd_p := hd_path(logical)
+		var hd_p := hd_path(logical, true)
 		if not hd_p.is_empty() and hd_pak != null:
 			source_kind = "hd"
 			target_path = hd_p
@@ -1327,8 +1402,17 @@ func _run_prefetch_decode(
 	var image: Image = null
 	match source_kind:
 		"mod":
-			if source_reader != null and source_reader.has_method("ReadImage"):
-				image = source_reader.call("ReadImage", target_path)
+			if source_reader != null:
+				if source_reader.has_method("TryReadImage"):
+					var mod_res: Variant = source_reader.call("TryReadImage", target_path)
+					if mod_res is Dictionary:
+						var res_dict := mod_res as Dictionary
+						if str(res_dict.get("status", "")) == "ok":
+							var decoded: Variant = res_dict.get("image", null)
+							if decoded is Image:
+								image = decoded
+				elif source_reader.has_method("ReadImage"):
+					image = source_reader.call("ReadImage", target_path)
 		"hd", "media":
 			if source_reader != null:
 				if source_reader.has_method("ReadImage"):
@@ -1463,6 +1547,7 @@ func invalidate(logical: String) -> void:
 		long_audio_used_bytes = maxi(0, long_audio_used_bytes - int(_long_audio_sizes[aud_key]))
 		_long_audio_sizes.erase(aud_key)
 	_logged_misses.erase(_norm_key(logical))
+	_mod_tex_misses.erase(_norm_key(logical))
 
 
 func invalidate_path(logical: String) -> void:
@@ -1480,6 +1565,7 @@ func clear() -> void:
 	_logged_misses.clear()
 	_logged_large_mod_textures.clear()
 	_emitted_large_textures.clear()
+	_clear_mod_tex_miss_cache()
 	miss_paths.clear()
 	used_bytes = 0
 

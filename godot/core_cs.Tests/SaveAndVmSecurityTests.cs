@@ -3,6 +3,8 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using Lwsmf.Core;
 using Xunit;
 using static Lwsmf.Core.Tests.AuditTestFixtures;
@@ -1457,5 +1459,262 @@ public sealed class SaveAndVmSecurityTests
 
         // Callee's own bound argument remains raw unexpanded text.
         Assert.Equal("\\s[46]", vm.Vars.GetStr(90));
+    }
+
+    [Fact]
+    public void SaveCodec_RejectsMissingOrInvalidSchema_InvalidUtf8_AndLoneSurrogates()
+    {
+        string[] rejectedJsonInputs =
+        [
+            "{}",
+            "{\"schema_version\":3}",
+            "{\"schema_version\":3,\"map_id\":1005,\"map_file\":\"SampleMapA.mps\"}",
+            "{\"map_id\":1005,\"map_file\":\"SampleMapA.mps\"}",
+            "{\"schema\":123,\"schema_version\":3}",
+            "{\"schema\":true,\"schema_version\":3}",
+            "{\"schema\":null,\"schema_version\":3}",
+            "{\"schema\":{},\"schema_version\":3}",
+            "{\"schema\":[],\"schema_version\":3}",
+            "{\"schema\":\"lwsmf.other\",\"schema_version\":3}",
+            "[]",
+            "null",
+            "123",
+            "\"lwsmf.save\"",
+            "{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"map_file\":\"bad\\uD800.mps\"}",
+            "{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"map_file\":\"bad\\uDC00.mps\"}",
+            "{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"map_file\":\"bad" + '\uD800' + ".mps\"}",
+            "{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"map_file\":\"bad" + '\uDC00' + ".mps\"}",
+        ];
+
+        foreach (string badJson in rejectedJsonInputs)
+        {
+            Assert.Null(SaveCodec.FromJson(badJson));
+            Assert.False(GameSession.ValidateSaveJson(badJson, out string err));
+            Assert.False(string.IsNullOrWhiteSpace(err));
+        }
+
+        string[] rejectedUtf8JsonStrings =
+        [
+            "{}",
+            "{\"schema_version\":3}",
+            "{\"schema_version\":3,\"map_id\":1005,\"map_file\":\"SampleMapA.mps\"}",
+            "{\"schema\":123,\"schema_version\":3}",
+            "{\"schema\":true,\"schema_version\":3}",
+            "{\"schema\":null,\"schema_version\":3}",
+            "{\"schema\":{},\"schema_version\":3}",
+            "{\"schema\":[],\"schema_version\":3}",
+            "{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"map_file\":\"bad\\uD800.mps\"}",
+            "{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"map_file\":\"bad\\uDC00.mps\"}",
+        ];
+
+        foreach (string badText in rejectedUtf8JsonStrings)
+        {
+            Assert.Null(SaveCodec.FromBytes(Encoding.UTF8.GetBytes(badText)));
+        }
+
+        byte[] truncatedUtf8 =
+        [
+            .. Encoding.UTF8.GetBytes("{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"map_file\":\""),
+            0xE4, 0xB8,
+            .. Encoding.UTF8.GetBytes("\"}")
+        ];
+        byte[] overlongUtf8 =
+        [
+            .. Encoding.UTF8.GetBytes("{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"map_file\":\""),
+            0xC0, 0xAF,
+            .. Encoding.UTF8.GetBytes("\"}")
+        ];
+        byte[][] invalidUtf8Payloads =
+        [
+            new byte[] { 0xFF, 0xFE },
+            truncatedUtf8,
+            overlongUtf8,
+        ];
+
+        string tmp = CreateTempDir("invalid_utf8_codec");
+        try
+        {
+            int idx = 0;
+            foreach (byte[] badBytes in invalidUtf8Payloads)
+            {
+                Assert.Null(SaveCodec.FromBytes(badBytes));
+                string filePath = Path.Combine(tmp, $"bad_{idx++}.json");
+                File.WriteAllBytes(filePath, badBytes);
+                SaveReadResult read = SaveCodec.ReadWithSource(filePath);
+                Assert.False(read.Ok);
+                Assert.Equal(SaveReadStatus.CorruptOrInvalid, read.Status);
+            }
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task SaveCodec_WriteSerializedAndSaveBatchTransaction_DoNotDeadlockConcurrently()
+    {
+        string tmp = CreateTempDir("write_batch_lock_order");
+        try
+        {
+            // Pick a filename whose .bak path hashes to a smaller lock stripe than the main path
+            // so reversed lock acquisition would expose an AB-BA deadlock.
+            string targetPath = Path.Combine(tmp, "slot_0.json");
+            for (int i = 0; i < 256; i++)
+            {
+                string candidate = Path.Combine(tmp, $"slot_{i}.json");
+                if (AtomicFileIo.StripeIndexForPath(candidate + ".bak") < AtomicFileIo.StripeIndexForPath(candidate))
+                {
+                    targetPath = candidate;
+                    break;
+                }
+            }
+
+            var initialState = new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", PlayFrames = 60, Vars = new List<int> { 0, 1 } };
+            var stateA = new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", PlayFrames = 120, Vars = new List<int> { 0, 2 } };
+            var stateB = new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", PlayFrames = 180, Vars = new List<int> { 0, 3 } };
+            byte[] payloadA = SaveCodec.ToBytes(stateA);
+            byte[] payloadB = SaveCodec.ToBytes(stateB);
+            SaveCodec.Write(targetPath, initialState);
+
+            using var startGate = new ManualResetEventSlim(false);
+            Exception? writerError = null;
+            Exception? batchError = null;
+
+            Task writerTask = Task.Factory.StartNew(() =>
+            {
+                startGate.Wait();
+                try
+                {
+                    for (int i = 0; i < 40; i++)
+                    {
+                        SaveCodec.WriteSerialized(targetPath, payloadA);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    writerError = ex;
+                }
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+            Task batchTask = Task.Factory.StartNew(() =>
+            {
+                startGate.Wait();
+                try
+                {
+                    for (int i = 0; i < 40; i++)
+                    {
+                        var tx = new SaveBatchTransaction();
+                        tx.StageSaveBytes(targetPath, payloadB);
+                        tx.Commit();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    batchError = ex;
+                }
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+            startGate.Set();
+            Task both = Task.WhenAll(writerTask, batchTask);
+            Task completed = await Task.WhenAny(both, Task.Delay(TimeSpan.FromSeconds(15)));
+            Assert.True(completed == both, "Concurrent WriteSerialized and SaveBatchTransaction timed out (potential lock-order deadlock).");
+            await both;
+            Assert.Null(writerError);
+            Assert.Null(batchError);
+            SaveReadResult finalRead = SaveCodec.ReadWithSource(targetPath);
+            Assert.True(finalRead.Ok);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void GameSession_HasNewerBgResume_PrunesOlderSlotsAndHandlesCorruptMainBackupFallback()
+    {
+        string tmp = CreateTempDir("bg_resume_pruning_34_slots");
+        try
+        {
+            string programsPath = Path.Combine(tmp, "programs.json");
+            File.WriteAllText(programsPath, """
+            {
+              "common_events": [],
+              "maps": [ { "id": 1005, "file": "SampleMapA.mps", "width": 10, "height": 10, "events": [] } ]
+            }
+            """);
+
+            string saveDir = Path.Combine(tmp, "saves");
+            Directory.CreateDirectory(saveDir);
+            string slot1Path = Path.Combine(saveDir, "save_01.json");
+            string quickPath = Path.Combine(saveDir, "quicksave.json");
+            string bgPath = Path.Combine(saveDir, GameSession.BgResumeFileName);
+
+            var vm = new TestVmSession();
+            var view = new TestGameView();
+            var session = new GameSession(vm, view, programsPath, slot1Path);
+
+            DateTime olderMtime = new(2026, 12, 1, 10, 0, 0, DateTimeKind.Utc);
+            DateTime bgMtime = new(2026, 12, 1, 11, 0, 0, DateTimeKind.Utc);
+            DateTime newerMtime = new(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc);
+
+            var quickState = new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", SavedAt = "2026-12-01T10:00:00Z", Vars = new List<int> { 0, 10 } };
+            SaveCodec.Write(quickPath, quickState);
+            File.SetLastWriteTimeUtc(quickPath, olderMtime);
+
+            for (int slot = 1; slot <= RetailSaveTransfer.MaxVisibleSaveSlots; slot++)
+            {
+                string path = Path.Combine(saveDir, $"save_{slot:00}.json");
+                var state = new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", SavedAt = "2026-12-01T10:00:00Z", Vars = new List<int> { 0, slot } };
+                SaveCodec.Write(path, state);
+                File.SetLastWriteTimeUtc(path, olderMtime);
+            }
+
+            // Slot 15 has corrupt main older than bg_resume; slot 20 has corrupt main newer than bg_resume
+            // but valid .bak older than bg_resume: bg_resume must still win.
+            File.WriteAllText(Path.Combine(saveDir, "save_15.json"), "{corrupt");
+            File.SetLastWriteTimeUtc(Path.Combine(saveDir, "save_15.json"), new DateTime(2026, 12, 1, 9, 0, 0, DateTimeKind.Utc));
+
+            string slot20Path = Path.Combine(saveDir, "save_20.json");
+            SaveCodec.Write(slot20Path + ".bak", new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", SavedAt = "2026-12-01T10:00:00Z", Vars = new List<int> { 0, 20 } });
+            File.SetLastWriteTimeUtc(slot20Path + ".bak", olderMtime);
+            File.WriteAllText(slot20Path, "{corrupt main");
+            File.SetLastWriteTimeUtc(slot20Path, newerMtime);
+
+            var bgState = new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", SavedAt = "2026-12-01T11:00:00Z", Vars = new List<int> { 0, 999 } };
+            SaveCodec.Write(bgPath, bgState);
+            File.SetLastWriteTimeUtc(bgPath, bgMtime);
+
+            Assert.True(session.HasNewerBgResume());
+            Assert.True(session.HasAnyRecoverySave());
+
+            // Same mtime on slot 32: SavedAt tie-breaker decides.
+            string slot32Path = Path.Combine(saveDir, "save_32.json");
+            SaveCodec.Write(slot32Path, new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", SavedAt = "2026-12-01T10:59:59Z", Vars = new List<int> { 0, 32 } });
+            File.SetLastWriteTimeUtc(slot32Path, bgMtime);
+            Assert.True(session.HasNewerBgResume());
+
+            SaveCodec.Write(slot32Path, new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", SavedAt = "2026-12-01T11:00:00Z", Vars = new List<int> { 0, 32 } });
+            File.SetLastWriteTimeUtc(slot32Path, bgMtime);
+            Assert.False(session.HasNewerBgResume());
+
+            // Reset slot 32 back to older, then make slot 25 .bak newer than bg_resume with corrupt main.
+            File.SetLastWriteTimeUtc(slot32Path, olderMtime);
+            string slot25Path = Path.Combine(saveDir, "save_25.json");
+            SaveCodec.Write(slot25Path + ".bak", new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", SavedAt = "2026-12-01T12:00:00Z", Vars = new List<int> { 0, 250 } });
+            File.SetLastWriteTimeUtc(slot25Path + ".bak", newerMtime);
+            File.WriteAllText(slot25Path, "{corrupt main");
+            File.SetLastWriteTimeUtc(slot25Path, newerMtime.AddMinutes(5));
+            Assert.False(session.HasNewerBgResume());
+
+            // LoadLatestRecoverySave selects slot 25 (.bak at 12:00:00Z) over bg_resume (11:00:00Z).
+            Assert.True(session.LoadLatestRecoverySave());
+            Assert.Equal(250, vm.Vm.Vars.Get(1));
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
     }
 }

@@ -29,8 +29,6 @@ internal sealed class SaveSlotStore
     private static readonly StringComparer PathComparer = AtomicFileIo.PathComparer;
     private static readonly StringComparison PathComparison = AtomicFileIo.PathComparison;
 
-    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
-
     private readonly IVmSession _vm;
     private readonly IGameSessionView _view;
     private readonly string _savePath;
@@ -909,49 +907,15 @@ internal sealed class SaveSlotStore
     /// <summary>Validate remake save JSON against the SaveCodec schema and semantic constraints.</summary>
     public static bool ValidateSaveJson(string json, out string error)
     {
-        if (string.IsNullOrWhiteSpace(json))
+        if (!SaveCodec.TryFromJson(json, out SaveState? state, out error))
         {
-            error = "save JSON is empty";
             return false;
         }
-        try
+        if (state == null || !state.HasExplicitSchemaVersion)
         {
-            if (StrictUtf8.GetByteCount(json) > SaveCodec.MaxSaveBytes)
-            {
-                error = $"save JSON exceeds {SaveCodec.MaxSaveBytes} bytes";
-                return false;
-            }
-            using JsonDocument doc = JsonDocument.Parse(json);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object)
-            {
-                error = "save JSON root must be an object";
-                return false;
-            }
-            if (!doc.RootElement.TryGetProperty("schema", out JsonElement schemaProp)
-                || schemaProp.ValueKind != JsonValueKind.String
-                || schemaProp.GetString() != SaveState.SchemaName)
-            {
-                error = $"missing or invalid save schema (expected {SaveState.SchemaName})";
-                return false;
-            }
-            if (!doc.RootElement.TryGetProperty("schema_version", out JsonElement verProp)
-                || verProp.ValueKind != JsonValueKind.Number)
-            {
-                error = "missing or invalid save schema_version";
-                return false;
-            }
-        }
-        catch (Exception ex) when (ex is JsonException or ArgumentException or EncoderFallbackException)
-        {
-            error = "malformed save JSON: " + ex.Message;
+            error = "missing or invalid save schema_version";
             return false;
         }
-        if (SaveCodec.FromJson(json) == null)
-        {
-            error = "save JSON failed schema or semantic validation";
-            return false;
-        }
-        error = "";
         return true;
     }
 }

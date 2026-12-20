@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -1795,6 +1796,7 @@ public partial class SaveLoadTest : Node
 
         // 16. WOLFDLT2 Mode 1 decoding, base LRU caching, TrimBufferPool eviction, and defensive rejections.
         RunWolfDelta2Tests(saveDir);
+        RunWolfDelta2ParityAndPerfTests(saveDir);
 
         string sweepDeltaPak = System.Environment.GetEnvironmentVariable("LWsmf_DELTA_SWEEP_PAK") ?? "";
         string sweepBasePak = System.Environment.GetEnvironmentVariable("LWsmf_BASELINE_PAK") ?? "";
@@ -2087,6 +2089,449 @@ public partial class SaveLoadTest : Node
             using Image? rejected = pak.ReadImage(badPath);
             Check(rejected == null && pak.LastError.Length > 0,
                 $"WOLFDLT2 malformed/unsafe entry {badPath} must return null and populate LastError");
+        }
+    }
+
+    private static void RunWolfDelta2ParityAndPerfTests(string tempRoot)
+    {
+        static byte[] BuildDeltaPayload(
+            string basePath,
+            ushort canvasW,
+            ushort canvasH,
+            ushort patchX,
+            ushort patchY,
+            ushort patchW,
+            ushort patchH,
+            uint baseCrc32,
+            byte[] patchBytes,
+            byte mode)
+        {
+            byte[] pathBytes = Encoding.UTF8.GetBytes(basePath);
+            byte[] blob = new byte[WolfDeltaHeader.HeaderSize + pathBytes.Length + patchBytes.Length];
+            WolfDeltaHeader.Magic.CopyTo(blob);
+            blob[8] = mode;
+            blob[9] = 0;
+            BinaryPrimitives.WriteUInt16LittleEndian(blob.AsSpan(10, 2), (ushort)pathBytes.Length);
+            BinaryPrimitives.WriteUInt16LittleEndian(blob.AsSpan(12, 2), canvasW);
+            BinaryPrimitives.WriteUInt16LittleEndian(blob.AsSpan(14, 2), canvasH);
+            BinaryPrimitives.WriteUInt16LittleEndian(blob.AsSpan(16, 2), patchX);
+            BinaryPrimitives.WriteUInt16LittleEndian(blob.AsSpan(18, 2), patchY);
+            BinaryPrimitives.WriteUInt16LittleEndian(blob.AsSpan(20, 2), patchW);
+            BinaryPrimitives.WriteUInt16LittleEndian(blob.AsSpan(22, 2), patchH);
+            BinaryPrimitives.WriteUInt32LittleEndian(blob.AsSpan(24, 4), baseCrc32);
+            pathBytes.CopyTo(blob, WolfDeltaHeader.HeaderSize);
+            patchBytes.CopyTo(blob, WolfDeltaHeader.HeaderSize + pathBytes.Length);
+            return blob;
+        }
+
+        static void WriteWolfMpk1(string pakPath, IReadOnlyList<(string Path, byte[] Data)> items)
+        {
+            using var ms = new MemoryStream();
+            Span<byte> blankHeader = stackalloc byte[32];
+            ms.Write(blankHeader);
+            var toc = new List<(string Path, ulong Offset, ulong Size, uint Crc)>(items.Count);
+            foreach ((string rel, byte[] raw) in items.OrderBy(x => x.Path, StringComparer.OrdinalIgnoreCase))
+            {
+                long pad = (-ms.Position) & 15;
+                for (int p = 0; p < pad; p++) ms.WriteByte(0);
+                ulong off = (ulong)ms.Position;
+                uint crc = MediaPakReader.Crc32(raw);
+                byte[] enc = (byte[])raw.Clone();
+                MediaPakReader.XorBytes(enc, off);
+                ms.Write(enc);
+                toc.Add((rel, off, (ulong)raw.Length, crc));
+            }
+            long idxPad = (-ms.Position) & 15;
+            for (int p = 0; p < idxPad; p++) ms.WriteByte(0);
+            ulong indexOffset = (ulong)ms.Position;
+            using var idxStream = new MemoryStream();
+            Span<byte> rec = stackalloc byte[22];
+            foreach ((string rel, ulong off, ulong sz, uint crc) in toc)
+            {
+                byte[] pathBytes = Encoding.UTF8.GetBytes(rel);
+                BinaryPrimitives.WriteUInt16LittleEndian(rec.Slice(0, 2), (ushort)pathBytes.Length);
+                BinaryPrimitives.WriteUInt64LittleEndian(rec.Slice(2, 8), off);
+                BinaryPrimitives.WriteUInt64LittleEndian(rec.Slice(10, 8), sz);
+                BinaryPrimitives.WriteUInt32LittleEndian(rec.Slice(18, 4), crc);
+                idxStream.Write(rec);
+                idxStream.Write(pathBytes);
+            }
+            byte[] idxBytes = idxStream.ToArray();
+            MediaPakReader.XorBytes(idxBytes, indexOffset);
+            ms.Write(idxBytes);
+            ms.Position = 0;
+            Span<byte> hdr = stackalloc byte[32];
+            "WOLFMPK1"u8.CopyTo(hdr);
+            BinaryPrimitives.WriteUInt16LittleEndian(hdr.Slice(8, 2), 1);
+            BinaryPrimitives.WriteUInt16LittleEndian(hdr.Slice(10, 2), 0);
+            BinaryPrimitives.WriteUInt32LittleEndian(hdr.Slice(12, 4), (uint)toc.Count);
+            BinaryPrimitives.WriteUInt64LittleEndian(hdr.Slice(16, 8), indexOffset);
+            BinaryPrimitives.WriteUInt64LittleEndian(hdr.Slice(24, 8), (ulong)idxBytes.Length);
+            ms.Write(hdr);
+            File.WriteAllBytes(pakPath, ms.ToArray());
+        }
+
+        static byte[] ReferenceApplyMode1Rgba8(byte[] baseRgba, int cw, int px, int py, int pw, int ph, byte[] patchRgba)
+        {
+            byte[] dst = (byte[])baseRgba.Clone();
+            int rowBytes = pw * 4;
+            for (int ry = 0; ry < ph; ry++)
+            {
+                int dstRow = ((py + ry) * cw + px) * 4;
+                int srcRow = ry * rowBytes;
+                Buffer.BlockCopy(patchRgba, srcRow, dst, dstRow, rowBytes);
+            }
+            return dst;
+        }
+
+        static byte[] ReferenceApplyMode2Rgba8(byte[] baseRgba, int cw, int px, int py, int pw, int ph, byte[] patchRgba)
+        {
+            byte[] dst = (byte[])baseRgba.Clone();
+            int rowBytes = pw * 4;
+            for (int ry = 0; ry < ph; ry++)
+            {
+                int dstRow = ((py + ry) * cw + px) * 4;
+                int srcRow = ry * rowBytes;
+                for (int k = 0; k < rowBytes; k += 4)
+                {
+                    byte a = patchRgba[srcRow + k + 3];
+                    if (a != 0)
+                    {
+                        dst[dstRow + k] = patchRgba[srcRow + k];
+                        dst[dstRow + k + 1] = patchRgba[srcRow + k + 1];
+                        dst[dstRow + k + 2] = patchRgba[srcRow + k + 2];
+                        dst[dstRow + k + 3] = a;
+                    }
+                }
+            }
+            return dst;
+        }
+
+        static byte[] ReferenceApplyMode3Rgba8(byte[] baseRgba, int cw, int px, int py, int pw, int ph, byte[] patchRgba)
+        {
+            byte[] dst = (byte[])baseRgba.Clone();
+            int rowBytes = pw * 4;
+            for (int ry = 0; ry < ph; ry++)
+            {
+                int dstRow = ((py + ry) * cw + px) * 4;
+                int srcRow = ry * rowBytes;
+                for (int k = 0; k < rowBytes; k++)
+                {
+                    int z = patchRgba[srcRow + k];
+                    int diff = (z >> 1) ^ -(z & 1);
+                    dst[dstRow + k] = unchecked((byte)(dst[dstRow + k] + diff));
+                }
+            }
+            return dst;
+        }
+
+        static byte[] ExtractRgba8Bytes(Image img)
+        {
+            if (img.GetFormat() == Image.Format.Rgba8)
+                return img.GetData();
+            using var copy = (Image)img.Duplicate();
+            copy.Convert(Image.Format.Rgba8);
+            return copy.GetData();
+        }
+
+        var rng = new Random(20261220);
+        const int cw = 67;
+        const int ch = 43;
+        byte[] baseRgba = new byte[cw * ch * 4];
+        rng.NextBytes(baseRgba);
+        using var baseRgbaImg = Image.CreateFromData(cw, ch, false, Image.Format.Rgba8, baseRgba);
+        byte[] baseRgbaPng = baseRgbaImg.SavePngToBuffer();
+        uint baseRgbaCrc = MediaPakReader.Crc32(baseRgbaPng);
+
+        byte[] baseRgbRaw = new byte[cw * ch * 3];
+        rng.NextBytes(baseRgbRaw);
+        using var baseRgbImg = Image.CreateFromData(cw, ch, false, Image.Format.Rgb8, baseRgbRaw);
+        byte[] baseRgbPng = baseRgbImg.SavePngToBuffer();
+        uint baseRgbCrc = MediaPakReader.Crc32(baseRgbPng);
+        byte[] baseRgbAsRgba = ExtractRgba8Bytes(baseRgbImg);
+
+        var items = new List<(string Path, byte[] Data)>
+        {
+            ("cg/rand_rgba.png", baseRgbaPng),
+            ("cg/rand_rgb.png", baseRgbPng),
+        };
+        var expectedByPath = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+
+        // Cover pure scalar widths (1, 3), sub-256-bit (7), unaligned SIMD + tail (17, 33), and aligned SIMD (16).
+        (int px, int py, int pw, int ph)[] rects =
+        [
+            (1, 3, 1, 5),
+            (3, 2, 3, 7),
+            (5, 4, 7, 6),
+            (7, 5, 17, 9),
+            (0, 0, 16, 8),
+            (13, 11, 33, 13),
+        ];
+
+        for (int i = 0; i < rects.Length; i++)
+        {
+            (int px, int py, int pw, int ph) = rects[i];
+
+            byte[] p1 = new byte[pw * ph * 4];
+            rng.NextBytes(p1);
+            using var p1Img = Image.CreateFromData(pw, ph, false, Image.Format.Rgba8, p1);
+            byte[] p1Png = p1Img.SavePngToBuffer();
+            string m1Path = $"cg/m1_{i}.png";
+            items.Add((m1Path, BuildDeltaPayload("cg/rand_rgba.png", cw, ch, (ushort)px, (ushort)py, (ushort)pw, (ushort)ph, baseRgbaCrc, p1Png, WolfDeltaHeader.ModeRectPatchOverBase)));
+            expectedByPath[m1Path] = ReferenceApplyMode1Rgba8(baseRgba, cw, px, py, pw, ph, p1);
+
+            byte[] p2 = new byte[pw * ph * 4];
+            rng.NextBytes(p2);
+            for (int pxIdx = 0; pxIdx < pw * ph; pxIdx++)
+            {
+                int aOff = pxIdx * 4 + 3;
+                int roll = pxIdx % 5;
+                if (roll == 0 || roll == 2)
+                    p2[aOff] = 0;
+                else if (roll == 1)
+                    p2[aOff] = (byte)(1 + (pxIdx % 254));
+                else
+                    p2[aOff] = 255;
+            }
+            using var p2Img = Image.CreateFromData(pw, ph, false, Image.Format.Rgba8, p2);
+            byte[] p2Png = p2Img.SavePngToBuffer();
+            string m2Path = $"cg/m2_{i}.png";
+            items.Add((m2Path, BuildDeltaPayload("cg/rand_rgba.png", cw, ch, (ushort)px, (ushort)py, (ushort)pw, (ushort)ph, baseRgbaCrc, p2Png, WolfDeltaHeader.ModeMaskedPatchOverBase)));
+            expectedByPath[m2Path] = ReferenceApplyMode2Rgba8(baseRgba, cw, px, py, pw, ph, p2);
+
+            byte[] p3 = new byte[pw * ph * 4];
+            rng.NextBytes(p3);
+            for (int b = 0; b < Math.Min(256, p3.Length); b++)
+            {
+                p3[b] = (byte)b;
+            }
+            using var p3Img = Image.CreateFromData(pw, ph, false, Image.Format.Rgba8, p3);
+            byte[] p3Png = p3Img.SavePngToBuffer();
+            string m3Path = $"cg/m3_{i}.png";
+            items.Add((m3Path, BuildDeltaPayload("cg/rand_rgba.png", cw, ch, (ushort)px, (ushort)py, (ushort)pw, (ushort)ph, baseRgbaCrc, p3Png, WolfDeltaHeader.ModeResidualPatchOverBase)));
+            expectedByPath[m3Path] = ReferenceApplyMode3Rgba8(baseRgba, cw, px, py, pw, ph, p3);
+        }
+
+        // Cross-format RGB8 base coverage across all 3 modes.
+        byte[] rgbPatchBytes = new byte[17 * 9 * 3];
+        rng.NextBytes(rgbPatchBytes);
+        using var rgbPatchImg = Image.CreateFromData(17, 9, false, Image.Format.Rgb8, rgbPatchBytes);
+        byte[] rgbPatchPng = rgbPatchImg.SavePngToBuffer();
+        byte[] rgbPatchAsRgba = ExtractRgba8Bytes(rgbPatchImg);
+        items.Add(("cg/m1_rgb_cross.png", BuildDeltaPayload("cg/rand_rgb.png", cw, ch, 9, 7, 17, 9, baseRgbCrc, rgbPatchPng, WolfDeltaHeader.ModeRectPatchOverBase)));
+        expectedByPath["cg/m1_rgb_cross.png"] = ReferenceApplyMode1Rgba8(baseRgbAsRgba, cw, 9, 7, 17, 9, rgbPatchAsRgba);
+
+        byte[] rgbaPatchForRgbBase = new byte[17 * 9 * 4];
+        rng.NextBytes(rgbaPatchForRgbBase);
+        for (int pxIdx = 0; pxIdx < 17 * 9; pxIdx++)
+        {
+            if (pxIdx % 3 == 0) rgbaPatchForRgbBase[pxIdx * 4 + 3] = 0;
+        }
+        using var rgbaPatchImg = Image.CreateFromData(17, 9, false, Image.Format.Rgba8, rgbaPatchForRgbBase);
+        byte[] rgbaPatchPng = rgbaPatchImg.SavePngToBuffer();
+        items.Add(("cg/m2_rgb_cross.png", BuildDeltaPayload("cg/rand_rgb.png", cw, ch, 9, 7, 17, 9, baseRgbCrc, rgbaPatchPng, WolfDeltaHeader.ModeMaskedPatchOverBase)));
+        expectedByPath["cg/m2_rgb_cross.png"] = ReferenceApplyMode2Rgba8(baseRgbAsRgba, cw, 9, 7, 17, 9, rgbaPatchForRgbBase);
+        items.Add(("cg/m3_rgb_cross.png", BuildDeltaPayload("cg/rand_rgb.png", cw, ch, 9, 7, 17, 9, baseRgbCrc, rgbaPatchPng, WolfDeltaHeader.ModeResidualPatchOverBase)));
+        expectedByPath["cg/m3_rgb_cross.png"] = ReferenceApplyMode3Rgba8(baseRgbAsRgba, cw, 9, 7, 17, 9, rgbaPatchForRgbBase);
+
+        // Chained depth 1 -> 2 -> 3 -> 4 (depth 4 must be rejected) and 2-node indirect cycle.
+        byte[] d1Payload = items.First(x => x.Path == "cg/m2_3.png").Data;
+        uint d1Crc = MediaPakReader.Crc32(d1Payload);
+        byte[] d1Expected = expectedByPath["cg/m2_3.png"];
+
+        byte[] d2Patch = new byte[19 * 7 * 4];
+        rng.NextBytes(d2Patch);
+        using var d2PatchImg = Image.CreateFromData(19, 7, false, Image.Format.Rgba8, d2Patch);
+        byte[] d2PatchPng = d2PatchImg.SavePngToBuffer();
+        byte[] d2Payload = BuildDeltaPayload("cg/m2_3.png", cw, ch, 3, 19, 19, 7, d1Crc, d2PatchPng, WolfDeltaHeader.ModeResidualPatchOverBase);
+        uint d2Crc = MediaPakReader.Crc32(d2Payload);
+        byte[] d2Expected = ReferenceApplyMode3Rgba8(d1Expected, cw, 3, 19, 19, 7, d2Patch);
+        items.Add(("cg/chain_d2.png", d2Payload));
+        expectedByPath["cg/chain_d2.png"] = d2Expected;
+
+        byte[] d3Patch = new byte[11 * 5 * 4];
+        rng.NextBytes(d3Patch);
+        for (int pxIdx = 0; pxIdx < 11 * 5; pxIdx++)
+        {
+            if (pxIdx % 2 == 0) d3Patch[pxIdx * 4 + 3] = 0;
+        }
+        using var d3PatchImg = Image.CreateFromData(11, 5, false, Image.Format.Rgba8, d3Patch);
+        byte[] d3PatchPng = d3PatchImg.SavePngToBuffer();
+        byte[] d3Payload = BuildDeltaPayload("cg/chain_d2.png", cw, ch, 21, 15, 11, 5, d2Crc, d3PatchPng, WolfDeltaHeader.ModeMaskedPatchOverBase);
+        uint d3Crc = MediaPakReader.Crc32(d3Payload);
+        byte[] d3Expected = ReferenceApplyMode2Rgba8(d2Expected, cw, 21, 15, 11, 5, d3Patch);
+        items.Add(("cg/chain_d3.png", d3Payload));
+        expectedByPath["cg/chain_d3.png"] = d3Expected;
+
+        byte[] d4Payload = BuildDeltaPayload("cg/chain_d3.png", cw, ch, 0, 0, 11, 5, d3Crc, d3PatchPng, WolfDeltaHeader.ModeRectPatchOverBase);
+        items.Add(("cg/chain_d4.png", d4Payload));
+
+        byte[] cycPatch = new byte[4 * 4 * 4];
+        using var cycPatchImg = Image.CreateFromData(4, 4, false, Image.Format.Rgba8, cycPatch);
+        byte[] cycPatchPng = cycPatchImg.SavePngToBuffer();
+        byte[] cycB = BuildDeltaPayload("cg/cyc_a.png", cw, ch, 0, 0, 4, 4, 0u, cycPatchPng, WolfDeltaHeader.ModeRectPatchOverBase);
+        uint cycBCrc = MediaPakReader.Crc32(cycB);
+        byte[] cycA = BuildDeltaPayload("cg/cyc_b.png", cw, ch, 0, 0, 4, 4, cycBCrc, cycPatchPng, WolfDeltaHeader.ModeRectPatchOverBase);
+        items.Add(("cg/cyc_a.png", cycA));
+        items.Add(("cg/cyc_b.png", cycB));
+
+        // Out-of-bounds rectangles, zero dimensions, and CRC mismatches across all modes.
+        byte[] tinyPatch = new byte[4 * 4 * 4];
+        using var tinyImg = Image.CreateFromData(4, 4, false, Image.Format.Rgba8, tinyPatch);
+        byte[] tinyPng = tinyImg.SavePngToBuffer();
+        string[] rejectPaths =
+        [
+            "cg/oob_x_m1.png",
+            "cg/oob_y_m2.png",
+            "cg/oob_zero_w_m3.png",
+            "cg/oob_zero_canvas.png",
+            "cg/crc_bad_m1.png",
+            "cg/crc_bad_m2.png",
+            "cg/crc_bad_m3.png",
+            "cg/base_dim_mismatch.png",
+            "cg/chain_d4.png",
+            "cg/cyc_a.png",
+        ];
+        items.Add(("cg/oob_x_m1.png", BuildDeltaPayload("cg/rand_rgba.png", cw, ch, (ushort)(cw - 2), 0, 4, 4, baseRgbaCrc, tinyPng, WolfDeltaHeader.ModeRectPatchOverBase)));
+        items.Add(("cg/oob_y_m2.png", BuildDeltaPayload("cg/rand_rgba.png", cw, ch, 0, (ushort)(ch - 2), 4, 4, baseRgbaCrc, tinyPng, WolfDeltaHeader.ModeMaskedPatchOverBase)));
+        items.Add(("cg/oob_zero_w_m3.png", BuildDeltaPayload("cg/rand_rgba.png", cw, ch, 0, 0, 0, 4, baseRgbaCrc, tinyPng, WolfDeltaHeader.ModeResidualPatchOverBase)));
+        items.Add(("cg/oob_zero_canvas.png", BuildDeltaPayload("cg/rand_rgba.png", 0, ch, 0, 0, 4, 4, baseRgbaCrc, tinyPng, WolfDeltaHeader.ModeRectPatchOverBase)));
+        items.Add(("cg/crc_bad_m1.png", BuildDeltaPayload("cg/rand_rgba.png", cw, ch, 0, 0, 4, 4, baseRgbaCrc ^ 1u, tinyPng, WolfDeltaHeader.ModeRectPatchOverBase)));
+        items.Add(("cg/crc_bad_m2.png", BuildDeltaPayload("cg/rand_rgba.png", cw, ch, 0, 0, 4, 4, baseRgbaCrc ^ 1u, tinyPng, WolfDeltaHeader.ModeMaskedPatchOverBase)));
+        items.Add(("cg/crc_bad_m3.png", BuildDeltaPayload("cg/rand_rgba.png", cw, ch, 0, 0, 4, 4, baseRgbaCrc ^ 1u, tinyPng, WolfDeltaHeader.ModeResidualPatchOverBase)));
+        items.Add(("cg/base_dim_mismatch.png", BuildDeltaPayload("cg/rand_rgba.png", cw + 1, ch, 0, 0, 4, 4, baseRgbaCrc, tinyPng, WolfDeltaHeader.ModeMaskedPatchOverBase)));
+
+        // Direct SIMD vs scalar parity across widths 1..36 and unaligned offsets (covers 128/256/512-bit vectors + scalar tails).
+        const int directCw = 71;
+        const int directCh = 12;
+        byte[] directBase = new byte[directCw * directCh * 4];
+        rng.NextBytes(directBase);
+        for (int pw = 1; pw <= 36; pw++)
+        {
+            int ph = 3;
+            int px = pw % 5;
+            int py = 2;
+            byte[] srcM2 = new byte[pw * ph * 4];
+            rng.NextBytes(srcM2);
+            for (int p = 0; p < pw * ph; p++)
+            {
+                if (p % 3 == 0) srcM2[p * 4 + 3] = 0;
+                else if (p % 3 == 1) srcM2[p * 4 + 3] = 1;
+            }
+            byte[] simdDstM2 = (byte[])directBase.Clone();
+            byte[] refDstM2 = ReferenceApplyMode2Rgba8(directBase, directCw, px, py, pw, ph, srcM2);
+            MediaPakReader.ApplyMaskedPatchRgba8(simdDstM2, srcM2, directCw, px, py, pw, ph);
+            Check(simdDstM2.AsSpan().SequenceEqual(refDstM2),
+                $"Direct SIMD Mode 2 parity mismatch at width={pw}, px={px}");
+
+            byte[] srcM3 = new byte[pw * ph * 4];
+            rng.NextBytes(srcM3);
+            if (srcM3.Length >= 4)
+            {
+                srcM3[0] = 0;
+                srcM3[1] = 1;
+                srcM3[2] = 254;
+                srcM3[3] = 255;
+            }
+            byte[] simdDstM3 = (byte[])directBase.Clone();
+            byte[] refDstM3 = ReferenceApplyMode3Rgba8(directBase, directCw, px, py, pw, ph, srcM3);
+            MediaPakReader.ApplyResidualPatchRgba8(simdDstM3, srcM3, directCw, px, py, pw, ph);
+            Check(simdDstM3.AsSpan().SequenceEqual(refDstM3),
+                $"Direct SIMD Mode 3 parity mismatch at width={pw}, px={px}");
+        }
+
+        // Large 640x512 base (> 1 MiB SharedPoolMaxBytes, LOH) with 64x64 (< 85 KB SOH) Mode 2/3 patches for pool reuse & zero-LOH audit.
+        const int benchW = 640;
+        const int benchH = 512;
+        byte[] benchBase = new byte[benchW * benchH * 4];
+        rng.NextBytes(benchBase);
+        using var benchBaseImg = Image.CreateFromData(benchW, benchH, false, Image.Format.Rgba8, benchBase);
+        byte[] benchBasePng = benchBaseImg.SavePngToBuffer();
+        uint benchBaseCrc = MediaPakReader.Crc32(benchBasePng);
+        items.Add(("cg/bench_base.png", benchBasePng));
+
+        byte[] benchPatch2 = new byte[64 * 64 * 4];
+        rng.NextBytes(benchPatch2);
+        for (int p = 0; p < 64 * 64; p++)
+        {
+            if ((p & 1) == 0) benchPatch2[p * 4 + 3] = 0;
+        }
+        using var benchPatch2Img = Image.CreateFromData(64, 64, false, Image.Format.Rgba8, benchPatch2);
+        byte[] benchPatch2Png = benchPatch2Img.SavePngToBuffer();
+
+        byte[] benchPatch3 = new byte[64 * 64 * 4];
+        rng.NextBytes(benchPatch3);
+        using var benchPatch3Img = Image.CreateFromData(64, 64, false, Image.Format.Rgba8, benchPatch3);
+        byte[] benchPatch3Png = benchPatch3Img.SavePngToBuffer();
+
+        var benchEntries = new List<string>(16);
+        for (int b = 0; b < 8; b++)
+        {
+            string m2Name = $"cg/bench_m2_{b}.png";
+            string m3Name = $"cg/bench_m3_{b}.png";
+            ushort bx = (ushort)(b * 32);
+            ushort by = (ushort)(b * 24);
+            items.Add((m2Name, BuildDeltaPayload("cg/bench_base.png", benchW, benchH, bx, by, 64, 64, benchBaseCrc, benchPatch2Png, WolfDeltaHeader.ModeMaskedPatchOverBase)));
+            items.Add((m3Name, BuildDeltaPayload("cg/bench_base.png", benchW, benchH, bx, by, 64, 64, benchBaseCrc, benchPatch3Png, WolfDeltaHeader.ModeResidualPatchOverBase)));
+            benchEntries.Add(m2Name);
+            benchEntries.Add(m3Name);
+        }
+
+        string parityPakPath = Path.Combine(tempRoot, "wolfdlt2_parity.pak");
+        WriteWolfMpk1(parityPakPath, items);
+
+        using var pak = new MediaPakReader(largePoolMaxSlots: 2, baseImageCacheMaxSlots: 4, baseImageCacheMaxBytes: 8 * 1024 * 1024);
+        Check(pak.Open(parityPakPath), $"WOLFDLT2 parity pak must open (err={pak.LastError})");
+
+        foreach ((string path, byte[] expectedRgba) in expectedByPath)
+        {
+            using Image? decoded = pak.ReadImage(path);
+            Check(decoded != null, $"WOLFDLT2 parity ReadImage({path}) must succeed (err={pak.LastError})");
+            if (decoded != null)
+            {
+                byte[] actualRgba = ExtractRgba8Bytes(decoded);
+                Check(actualRgba.AsSpan().SequenceEqual(expectedRgba),
+                    $"WOLFDLT2 byte-for-byte parity mismatch for {path}");
+            }
+        }
+
+        // Warmup base LRU and buffer pool with first decode, then benchmark cache-hit sequence.
+        using (Image? warm = pak.ReadImage(benchEntries[0]))
+        {
+            Check(warm != null, $"WOLFDLT2 bench warmup must succeed (err={pak.LastError})");
+        }
+        Check(pak.RetainedLargeBufferCount() == 1,
+            $"Warmup decode of 640x512 delta must retain 1 pooled large scratch buffer (got {pak.RetainedLargeBufferCount()})");
+
+        long maxPerDecodeBytes = 0;
+        long totalBenchBytes = 0;
+        var sw = Stopwatch.StartNew();
+        for (int iter = 0; iter < benchEntries.Count; iter++)
+        {
+            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            using Image? img = pak.ReadImage(benchEntries[iter]);
+            long allocDelta = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+            totalBenchBytes += allocDelta;
+            if (allocDelta > maxPerDecodeBytes) maxPerDecodeBytes = allocDelta;
+            Check(img != null && img.GetWidth() == benchW && img.GetHeight() == benchH,
+                $"WOLFDLT2 bench decode {benchEntries[iter]} must return 640x512 image");
+        }
+        sw.Stop();
+        GD.Print($"WOLFDLT2_BENCH_STATS decodes={benchEntries.Count} elapsed_ms={sw.Elapsed.TotalMilliseconds:F2} total_alloc_bytes={totalBenchBytes} max_per_decode_bytes={maxPerDecodeBytes}");
+        Check(maxPerDecodeBytes < 85_000,
+            $"Cached Mode 2/3 delta decode must incur 0 LOH allocations (<85000 B/decode, got {maxPerDecodeBytes})");
+        Check(pak.RetainedLargeBufferCount() == 1,
+            $"Repeated Mode 2/3 delta decodes must reuse the single pooled large scratch buffer (got {pak.RetainedLargeBufferCount()})");
+
+        pak.TrimBufferPool();
+        Check(pak.BaseImageCacheCount() == 0 && pak.BaseImageCacheBytes() == 0 && pak.RetainedLargeBufferCount() == 0,
+            "TrimBufferPool must clear both base image cache and retained large scratch buffers");
+
+        foreach (string badPath in rejectPaths)
+        {
+            using Image? rejected = pak.ReadImage(badPath);
+            Check(rejected == null && pak.LastError.Length > 0,
+                $"WOLFDLT2 invalid entry {badPath} must return null and set LastError");
         }
     }
 

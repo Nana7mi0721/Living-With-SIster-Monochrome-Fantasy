@@ -44,19 +44,157 @@ public static class ProgramLoader
         lock (CacheLock) _modOverlay = null;
     }
 
+    public static string ActiveModProfileHash
+    {
+        get { lock (CacheLock) return _modOverlay?.ProfileHash ?? ""; }
+    }
+
     public static Dictionary<string, int> GetBaseMapIdsByFileName(string jsonPath)
     {
         var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        var artifact = LoadArtifact(jsonPath);
-        if (artifact == null)
+        string? resolvedPrograms = JsonArtifactIo.ResolvePath(jsonPath);
+        if (resolvedPrograms == null)
             return map;
-        foreach (var entry in artifact.Maps)
+
+        try
         {
-            string leaf = Path.GetFileName(entry.File.Replace('\\', '/'));
-            if (!string.IsNullOrEmpty(leaf))
-                map.TryAdd(leaf, entry.Id);
+            var info = new FileInfo(resolvedPrograms);
+            if (!info.Exists)
+                return map;
+            long fileLength = info.Length;
+            DateTime writeTimeUtc = info.LastWriteTimeUtc;
+            lock (CacheLock)
+            {
+                if (Artifacts.TryGetValue(resolvedPrograms, out var cached))
+                {
+                    if (cached.Length == fileLength && cached.WriteTimeUtc == writeTimeUtc)
+                    {
+                        foreach (var entry in cached.Maps)
+                        {
+                            string leaf = Path.GetFileName(entry.File.Replace('\\', '/'));
+                            if (!string.IsNullOrEmpty(leaf))
+                                map.TryAdd(leaf, entry.Id);
+                        }
+                        return map;
+                    }
+                    Artifacts.Remove(resolvedPrograms);
+                }
+            }
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return map;
+        }
+
+        // Prefer lightweight sibling map_tiles.json so mounting a script Mod never parses/caches full programs.json.
+        if (TryReadMapIdsFromMapTiles(resolvedPrograms, map))
+            return map;
+
+        TryReadMapIdsFromProgramsWithoutCaching(resolvedPrograms, jsonPath, map);
         return map;
+    }
+
+    private static bool TryReadMapIdsFromMapTiles(string resolvedProgramsPath, Dictionary<string, int> map)
+    {
+        string progName = Path.GetFileName(resolvedProgramsPath);
+        if (!string.Equals(progName, "programs.json", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(progName, "programs.json.br", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string tilesPath = MapTileData.Alongside(resolvedProgramsPath);
+        string? resolvedTiles = JsonArtifactIo.ResolvePath(tilesPath);
+        if (resolvedTiles == null)
+            return false;
+
+        try
+        {
+            using Stream stream = JsonArtifactIo.OpenReadStream(resolvedTiles);
+            using JsonDocument doc = JsonDocument.Parse(stream);
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("maps", out JsonElement mapsElem)
+                || mapsElem.ValueKind != JsonValueKind.Array)
+            {
+                return false;
+            }
+
+            var parsed = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (JsonElement elem in mapsElem.EnumerateArray())
+            {
+                if (elem.ValueKind != JsonValueKind.Object)
+                    continue;
+                if (!elem.TryGetProperty("id", out JsonElement idProp) || !idProp.TryGetInt32(out int id))
+                    continue;
+                if (!elem.TryGetProperty("file", out JsonElement fileProp) || fileProp.ValueKind != JsonValueKind.String)
+                    continue;
+                string? rawFile = fileProp.GetString();
+                if (string.IsNullOrEmpty(rawFile))
+                    continue;
+                string leaf = Path.GetFileName(rawFile.Replace('\\', '/'));
+                if (!string.IsNullOrEmpty(leaf))
+                    parsed.TryAdd(leaf, id);
+            }
+
+            if (parsed.Count == 0)
+                return false;
+
+            foreach (var kv in parsed)
+                map.TryAdd(kv.Key, kv.Value);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException
+                                   or JsonException or FormatException or InvalidOperationException
+                                   or OverflowException or NotSupportedException or ArgumentException)
+        {
+            return false;
+        }
+    }
+
+    private static void TryReadMapIdsFromProgramsWithoutCaching(
+        string resolvedProgramsPath,
+        string originalJsonPath,
+        Dictionary<string, int> map)
+    {
+        try
+        {
+            using Stream stream = JsonArtifactIo.OpenReadStream(resolvedProgramsPath);
+            using JsonDocument document = JsonDocument.Parse(stream);
+            JsonElement root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("maps", out JsonElement mapList)
+                || mapList.ValueKind != JsonValueKind.Array)
+            {
+                return;
+            }
+
+            foreach (JsonElement mapElem in mapList.EnumerateArray())
+            {
+                if (mapElem.ValueKind != JsonValueKind.Object)
+                    continue;
+                if (!mapElem.TryGetProperty("id", out JsonElement idProp) || !idProp.TryGetInt32(out int id))
+                    continue;
+                if (!mapElem.TryGetProperty("file", out JsonElement fileProp) || fileProp.ValueKind != JsonValueKind.String)
+                    continue;
+                string? rawFile = fileProp.GetString();
+                if (string.IsNullOrEmpty(rawFile))
+                    continue;
+                string leaf = Path.GetFileName(rawFile.Replace('\\', '/'));
+                if (!string.IsNullOrEmpty(leaf))
+                    map.TryAdd(leaf, id);
+            }
+        }
+        catch (InvalidDataException ex)
+        {
+            Console.Error.WriteLine($"[ProgramLoader] failed to decompress {SafeLogFileName(resolvedProgramsPath, "programs.json")}: {ex.GetType().Name}");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException
+                                   or FormatException or InvalidOperationException or KeyNotFoundException
+                                   or OverflowException or NotSupportedException or ArgumentException)
+        {
+            Console.Error.WriteLine($"[ProgramLoader] failed to read {SafeLogFileName(originalJsonPath, "programs.json")}: {ex.GetType().Name}");
+        }
     }
 
     public static bool Exists(string jsonPath) => JsonArtifactIo.ResolvePath(jsonPath) != null;
@@ -535,16 +673,26 @@ public sealed class VirtualGameDataIndex
 
     public void RegisterLoadedPrograms(string programsJsonPath, bool hasCommonEvents, IEnumerable<string>? extraMapFiles = null)
     {
+        IEnumerable<string>? baseMapFiles = !string.IsNullOrWhiteSpace(programsJsonPath)
+            ? ProgramLoader.GetBaseMapIdsByFileName(programsJsonPath).Keys
+            : null;
+        RegisterLoadedProgramsCore(hasCommonEvents, baseMapFiles, extraMapFiles);
+    }
+
+    internal void RegisterLoadedProgramsCore(
+        bool hasCommonEvents,
+        IEnumerable<string>? baseMapFiles,
+        IEnumerable<string>? extraMapFiles)
+    {
         if (hasCommonEvents)
         {
             Register("basicdata");
             Register("basicdata/commonevent.dat");
         }
 
-        if (!string.IsNullOrWhiteSpace(programsJsonPath))
+        if (baseMapFiles != null)
         {
-            Dictionary<string, int> baseMaps = ProgramLoader.GetBaseMapIdsByFileName(programsJsonPath);
-            foreach (string mapFile in baseMaps.Keys)
+            foreach (string mapFile in baseMapFiles)
                 RegisterMapFile(mapFile);
         }
 

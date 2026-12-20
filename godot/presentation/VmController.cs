@@ -128,10 +128,24 @@ public partial class VmController : Node, IHost, IVmSession
     private float _prevPointerY = -1f;
     private readonly Queue<(int EventId, int[] Args, string[] Strings)> _reservedEvents = new();
 
+    private Func<uint, int>? _keyCodeProvider;
+
     /// <summary>Opcode 123 input source; the screen supplies it, the VM never guesses.</summary>
-    public Func<uint, int>? KeyCodeProvider { get; set; }
+    public Func<uint, int>? KeyCodeProvider
+    {
+        get => _keyCodeProvider;
+        set
+        {
+            _keyCodeProvider = value;
+            _packedInputEvalEnabled = false;
+            _packedInputEvalActive = false;
+        }
+    }
 
     public GameDatabase? DatabaseStore { get; private set; }
+
+    private static readonly object ModCacheTransitionLock = new();
+    private static string _lastAppliedScriptProfileHash = "";
 
     private readonly VirtualGameDataIndex _virtualGameData = new();
 
@@ -175,12 +189,27 @@ public partial class VmController : Node, IHost, IVmSession
             }
 
             ModRuntimeData? modData = null;
+            Dictionary<string, int>? baseMapIds = null;
+            string prevProfileHash;
+            lock (ModCacheTransitionLock)
+            {
+                prevProfileHash = !string.IsNullOrEmpty(_lastAppliedScriptProfileHash)
+                    ? _lastAppliedScriptProfileHash
+                    : ProgramLoader.ActiveModProfileHash;
+            }
             if (ModVfs != null && ModVfs.HasActiveScriptOverrides)
             {
-                var baseMapIds = ProgramLoader.GetBaseMapIdsByFileName(path);
+                baseMapIds = ProgramLoader.GetBaseMapIdsByFileName(path);
                 modData = WolfDataLoader.LoadFromModVfs(ModVfs, ModCacheDir, baseMapIds);
+                if (!string.IsNullOrEmpty(prevProfileHash)
+                    && !string.Equals(prevProfileHash, modData.ProfileHash, StringComparison.Ordinal))
+                {
+                    ProgramLoader.ClearCache();
+                    MapTileData.ClearCache();
+                }
                 ProgramLoader.SetModOverlay(modData.ToProgramOverlay());
                 MapTileData.SetModOverlay(modData.ToTileOverlay());
+                lock (ModCacheTransitionLock) _lastAppliedScriptProfileHash = modData.ProfileHash;
                 Vm.LenientUnknownOpcode = AllowLenientModOpcodes;
                 GD.Print($"[VmController] Applied Mod binary overlay profile={modData.ProfileHash} ce={modData.CommonEvents?.Count ?? 0} maps={modData.Maps.Count}.");
             }
@@ -188,6 +217,13 @@ public partial class VmController : Node, IHost, IVmSession
             {
                 ProgramLoader.ClearModOverlay();
                 MapTileData.ClearModOverlay();
+                if (!string.IsNullOrEmpty(prevProfileHash))
+                {
+                    // Drop caches when unloading a script Mod back to vanilla so no Mod-era state lingers.
+                    ProgramLoader.ClearCache();
+                    MapTileData.ClearCache();
+                }
+                lock (ModCacheTransitionLock) _lastAppliedScriptProfileHash = "";
                 Vm.LenientUnknownOpcode = false;
             }
 
@@ -209,8 +245,7 @@ public partial class VmController : Node, IHost, IVmSession
                 LastError = PathRedactor.Redact($"缺失或无法解析游戏数据库 database.json: {databasePath}");
                 Vm.Programs.Clear();
                 _virtualGameData.Clear();
-                ProgramLoader.ClearModOverlay();
-                MapTileData.ClearModOverlay();
+                RollbackModOverlayOnLoadFailure();
                 Vm.LenientUnknownOpcode = false;
                 GD.PrintErr($"[VmController] {LastError}");
                 return false;
@@ -228,7 +263,18 @@ public partial class VmController : Node, IHost, IVmSession
                 foreach (WolfParsedMap m in modData.Maps)
                     modMapFiles.Add(m.File);
             }
-            _virtualGameData.RegisterLoadedPrograms(path, programs.Count > 0, modMapFiles);
+            if (baseMapIds != null)
+            {
+                _virtualGameData.RegisterLoadedProgramsCore(programs.Count > 0, baseMapIds.Keys, modMapFiles);
+            }
+            else
+            {
+                _virtualGameData.RegisterLoadedPrograms(path, programs.Count > 0, modMapFiles);
+            }
+            if (modData != null && baseMapIds != null && IsFullScriptOverride(modData, baseMapIds))
+            {
+                ProgramLoader.ClearCache();
+            }
             _virtualGameData.RegisterLoadedDatabase(DatabaseStore);
             return true;
         }
@@ -240,8 +286,7 @@ public partial class VmController : Node, IHost, IVmSession
             Vm.Programs.Clear();
             DatabaseStore = null;
             _virtualGameData.Clear();
-            ProgramLoader.ClearModOverlay();
-            MapTileData.ClearModOverlay();
+            RollbackModOverlayOnLoadFailure();
             Vm.LenientUnknownOpcode = false;
             GD.PrintErr($"[VmController] Missing data while loading programs from '{safePath}': {safeMsg}");
             return false;
@@ -255,8 +300,7 @@ public partial class VmController : Node, IHost, IVmSession
             Vm.Programs.Clear();
             DatabaseStore = null;
             _virtualGameData.Clear();
-            ProgramLoader.ClearModOverlay();
-            MapTileData.ClearModOverlay();
+            RollbackModOverlayOnLoadFailure();
             Vm.LenientUnknownOpcode = false;
             GD.PrintErr($"[VmController] Malformed data/Mod while loading programs from '{safePath}': {safeMsg}");
             return false;
@@ -269,12 +313,45 @@ public partial class VmController : Node, IHost, IVmSession
             Vm.Programs.Clear();
             DatabaseStore = null;
             _virtualGameData.Clear();
-            ProgramLoader.ClearModOverlay();
-            MapTileData.ClearModOverlay();
+            RollbackModOverlayOnLoadFailure();
             Vm.LenientUnknownOpcode = false;
             GD.PrintErr($"[VmController] I/O failure loading programs from '{safePath}': {safeMsg}");
             return false;
         }
+    }
+
+    private static void RollbackModOverlayOnLoadFailure()
+    {
+        ProgramLoader.ClearModOverlay();
+        MapTileData.ClearModOverlay();
+        lock (ModCacheTransitionLock) _lastAppliedScriptProfileHash = "";
+    }
+
+    private static bool IsFullScriptOverride(ModRuntimeData modData, IReadOnlyDictionary<string, int> baseMapIds)
+    {
+        if (modData.CommonEvents == null || modData.CommonEvents.Count == 0)
+            return false;
+        if (baseMapIds.Count == 0)
+            return true;
+        if (modData.Maps.Count < baseMapIds.Count)
+            return false;
+
+        var overriddenIds = new HashSet<int>();
+        var overriddenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (WolfParsedMap m in modData.Maps)
+        {
+            overriddenIds.Add(m.Id);
+            string leaf = Path.GetFileName(m.File.Replace('\\', '/'));
+            if (!string.IsNullOrEmpty(leaf))
+                overriddenFiles.Add(leaf);
+        }
+
+        foreach (var kv in baseMapIds)
+        {
+            if (!overriddenIds.Contains(kv.Value) && !overriddenFiles.Contains(kv.Key))
+                return false;
+        }
+        return true;
     }
 
     public Instance? StartCommonEvent(int eventId)
@@ -1620,6 +1697,37 @@ public partial class VmController : Node, IHost, IVmSession
         BeginFrameInput();
     }
 
+    /// <summary>Packed frame input/clock update plus folded opcode-123 key-eval state.</summary>
+    public void BeginFrameInputWithKeyStatePacked(
+        float pointerX,
+        float pointerY,
+        bool leftPressed,
+        bool rightPressed,
+        bool middlePressed,
+        int wheelNotch,
+        int wallSecond,
+        uint heldMask,
+        bool cgInputBlocked,
+        bool modalReleaseGuard,
+        bool scriptedInput)
+    {
+        BeginFrameInputPacked(pointerX, pointerY, leftPressed, rightPressed, middlePressed, wheelNotch, wallSecond);
+        SyncPackedKeyState(heldMask, cgInputBlocked, modalReleaseGuard, scriptedInput);
+    }
+
+    public void SyncPackedKeyState(
+        uint heldMask,
+        bool cgInputBlocked,
+        bool modalReleaseGuard,
+        bool scriptedInput)
+    {
+        _packedHeldMask = heldMask;
+        _packedCgInputBlocked = cgInputBlocked;
+        _packedModalReleaseGuard = modalReleaseGuard;
+        _packedScriptedInput = scriptedInput;
+        _packedInputEvalActive = _packedInputEvalEnabled;
+    }
+
     /// <summary>10-element buffer: [0]=Faulted, [1]=Ok, [2]=Cancel, [3]=Wheel,
     /// [4..6]=Sys100..102, [7]=Var357, [8]=HasSaveUi131, [9]=BasicAllDeny.</summary>
     public int[] EndFrameQueryPacked()
@@ -1639,6 +1747,7 @@ public partial class VmController : Node, IHost, IVmSession
 
     public void BeginFrameInput()
     {
+        _packedInputEvalActive = false;
         _okConsumedThisFrame = false;
         _cancelConsumedThisFrame = false;
         _wheelConsumedThisFrame = false;
@@ -1725,32 +1834,78 @@ public partial class VmController : Node, IHost, IVmSession
     // target+method so freed nodes or lambda bindings cannot dangle.
     private GodotObject? _keyStateTarget;
     private StringName _keyStateMethod = "";
+    private bool _packedInputEvalEnabled;
+    private bool _packedInputEvalActive;
+    private uint _packedHeldMask;
+    private bool _packedCgInputBlocked;
+    private bool _packedModalReleaseGuard;
+    private bool _packedScriptedInput;
 
     public void SetKeyStateProvider(GodotObject target, StringName method)
     {
         _keyStateTarget = target;
         _keyStateMethod = method;
+        _packedInputEvalEnabled = false;
+        _packedInputEvalActive = false;
+    }
+
+    public void SetPackedInputEvalEnabled(bool enabled)
+    {
+        _packedInputEvalEnabled = enabled;
+        if (!enabled)
+        {
+            _packedInputEvalActive = false;
+        }
+    }
+
+    private int EvaluatePackedKeyCode(uint mask, uint autoKeys)
+    {
+        if (_packedScriptedInput)
+        {
+            return ScriptedKeyCode;
+        }
+        int device = KeyCodes.DeviceOf(mask);
+        if (_packedCgInputBlocked)
+        {
+            if (device != 0)
+            {
+                return 0;
+            }
+            return KeyCodeForPoll(mask, 0u, autoKeys, 0);
+        }
+        if (_packedModalReleaseGuard && device == KeyCodes.DeviceMouse && (mask & 0x0F) == 0)
+        {
+            return 0;
+        }
+        return KeyCodeForPoll(mask, _packedHeldMask, autoKeys, _wheelDelta);
     }
 
     public int KeyCodeAuto(uint mask, uint autoKeys)
     {
         int code = 0;
-        try
+        if (_packedInputEvalEnabled && _packedInputEvalActive)
         {
-            if (_keyStateTarget != null && GodotObject.IsInstanceValid(_keyStateTarget))
-            {
-                Variant raw = _keyStateTarget.Call(_keyStateMethod, (long)mask, (long)autoKeys);
-                code = raw.VariantType == Variant.Type.Int ? raw.AsInt32() : 0;
-            }
-            else
-            {
-                code = KeyCodeProvider?.Invoke(mask) ?? 0;
-            }
+            code = EvaluatePackedKeyCode(mask, autoKeys);
         }
-        catch (Exception ex)
+        else
         {
-            GD.PushError($"[VmController] KeyCodeAuto callback failed: {PathRedactor.Redact(ex.Message)}");
-            code = 0;
+            try
+            {
+                if (_keyStateTarget != null && GodotObject.IsInstanceValid(_keyStateTarget))
+                {
+                    Variant raw = _keyStateTarget.Call(_keyStateMethod, (long)mask, (long)autoKeys);
+                    code = raw.VariantType == Variant.Type.Int ? raw.AsInt32() : 0;
+                }
+                else
+                {
+                    code = KeyCodeProvider?.Invoke(mask) ?? 0;
+                }
+            }
+            catch (Exception ex)
+            {
+                GD.PushError($"[VmController] KeyCodeAuto callback failed: {PathRedactor.Redact(ex.Message)}");
+                code = 0;
+            }
         }
         int device = KeyCodes.DeviceOf(mask);
         if (device == KeyCodes.DeviceBasic)
@@ -1832,6 +1987,11 @@ public partial class VmController : Node, IHost, IVmSession
         _pictureQueueCompactThreshold = MaxPictureQueueSize;
         Vm.ReturnToTitleRequested = false;
         Vm.EndGameRequested = false;
+        _packedHeldMask = 0;
+        _packedCgInputBlocked = false;
+        _packedModalReleaseGuard = false;
+        _packedScriptedInput = false;
+        _packedInputEvalActive = false;
         ResetPointer();
     }
 
@@ -1890,7 +2050,31 @@ public partial class VmController : Node, IHost, IVmSession
 
     public void SetMediaPak(MediaPakReader? pak) => MediaPak = pak;
 
-    public void SetModVfs(ModVfsBridge? bridge) => ModVfs = bridge?.Inner;
+    public void SetModVfs(ModVfsBridge? bridge)
+    {
+        ModVfs? next = bridge?.Inner;
+        string prevHash;
+        lock (ModCacheTransitionLock)
+        {
+            prevHash = ModVfs is { HasActiveScriptOverrides: true } prev
+                ? prev.ScriptProfileHash
+                : (!string.IsNullOrEmpty(ProgramLoader.ActiveModProfileHash)
+                    ? ProgramLoader.ActiveModProfileHash
+                    : _lastAppliedScriptProfileHash);
+        }
+        string nextHash = next is { HasActiveScriptOverrides: true }
+            ? next.ScriptProfileHash
+            : "";
+        ModVfs = next;
+        if (!string.IsNullOrEmpty(prevHash) && !string.Equals(prevHash, nextHash, StringComparison.Ordinal))
+        {
+            ProgramLoader.ClearModOverlay();
+            MapTileData.ClearModOverlay();
+            ProgramLoader.ClearCache();
+            MapTileData.ClearCache();
+            lock (ModCacheTransitionLock) _lastAppliedScriptProfileHash = "";
+        }
+    }
 
     public void SetAssetRoot(string root) => AssetRoot = root ?? "";
 

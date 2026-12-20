@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.IO;
+using System.Threading;
 using Godot;
 using Lwsmf.Core;
 
@@ -22,6 +23,7 @@ public partial class ModVfsBridge : RefCounted
     private readonly ModVfs _vfs = new();
     private readonly object _largePoolGate = new();
     private readonly byte[]?[] _largeBufferPool;
+    private long _mountEpoch;
 
     public ModVfsBridge() : this(IsMobileRuntime())
     {
@@ -80,6 +82,7 @@ public partial class ModVfsBridge : RefCounted
     public int DirectoryCount => _vfs.DirectoryCount;
     public bool HasActiveScriptOverrides => _vfs.HasActiveScriptOverrides;
     public string ScriptProfileHash => _vfs.ScriptProfileHash;
+    public long MountEpoch => Interlocked.Read(ref _mountEpoch);
 
     protected override void Dispose(bool disposing)
     {
@@ -87,6 +90,7 @@ public partial class ModVfsBridge : RefCounted
         {
             TrimCache();
             _vfs.Dispose();
+            Interlocked.Increment(ref _mountEpoch);
         }
         base.Dispose(disposing);
     }
@@ -95,6 +99,7 @@ public partial class ModVfsBridge : RefCounted
     {
         TrimCache();
         _vfs.Close();
+        Interlocked.Increment(ref _mountEpoch);
     }
 
     public void TrimCache()
@@ -136,14 +141,17 @@ public partial class ModVfsBridge : RefCounted
         if (string.IsNullOrWhiteSpace(modsDir) || !Directory.Exists(modsDir))
         {
             _vfs.Close();
+            Interlocked.Increment(ref _mountEpoch);
             return false;
         }
         if (!TrySyncConfig(modsDir, nameof(MountFromModsDir), out ModConfigFileDto cfg))
         {
             _vfs.Close();
+            Interlocked.Increment(ref _mountEpoch);
             return false;
         }
         _vfs.Mount(modsDir, cfg, skipAll);
+        Interlocked.Increment(ref _mountEpoch);
         return _vfs.MountedModCount > 0;
     }
 
@@ -399,6 +407,7 @@ public partial class ModVfsBridge : RefCounted
             {
                 // Close open ZIP handles only after path validation succeeds and only when target mod is mounted.
                 _vfs.Close();
+                Interlocked.Increment(ref _mountEpoch);
             }
 
             if (File.Exists(fullTarget))
@@ -460,6 +469,7 @@ public partial class ModVfsBridge : RefCounted
                 if ((!deleted || hasEnabled) && remountCfg != null)
                 {
                     _vfs.Mount(modsDir, remountCfg);
+                    Interlocked.Increment(ref _mountEpoch);
                 }
             }
         }
@@ -754,6 +764,95 @@ public partial class ModVfsBridge : RefCounted
         if (gameDat == null || gameDat.Length == 0)
             return "";
         return WolfDataLoader.ReadGameDatMainFont(gameDat);
+    }
+
+    /// <summary>
+    /// Resolves and decodes a Mod texture in a single thread-safe call.
+    /// Status is returned exclusively by value ("miss", "ok", or "decode_failed") so concurrent
+    /// WorkerThreadPool prefetches never race on shared instance fields.
+    /// </summary>
+    public Godot.Collections.Dictionary TryReadImage(string logical)
+    {
+        byte[]? rented = null;
+        try
+        {
+            if (!_vfs.TryReadTextureBytes(logical, RentBuffer, ReturnBuffer, out rented, out int size, out string ext, out string resolvedKey)
+                || rented == null || size <= 0)
+            {
+                if (string.IsNullOrEmpty(resolvedKey))
+                {
+                    return new Godot.Collections.Dictionary
+                    {
+                        ["status"] = "miss",
+                        ["resolved_key"] = "",
+                    };
+                }
+                return new Godot.Collections.Dictionary
+                {
+                    ["status"] = "decode_failed",
+                    ["resolved_key"] = resolvedKey,
+                    ["mod_name"] = _vfs.ResolveTextureSourceName(logical),
+                };
+            }
+
+            ReadOnlySpan<byte> span = rented.AsSpan(0, size);
+            string fallbackExt = string.IsNullOrEmpty(ext) ? Path.GetExtension(resolvedKey) : ext;
+            string format = MediaPakReader.SniffImageFormat(span, fallbackExt);
+            if (!MediaPakReader.TryValidateImageHeaderDimensions(span, format, out string dimErr))
+            {
+                GD.PushWarning($"[ModVfsBridge] {PathRedactor.Redact($"rejected mod image {resolvedKey} ({format}): {dimErr}")}");
+                return new Godot.Collections.Dictionary
+                {
+                    ["status"] = "decode_failed",
+                    ["resolved_key"] = resolvedKey,
+                    ["mod_name"] = _vfs.ResolveTextureSourceName(logical),
+                };
+            }
+            var image = new Image();
+            Error err = format switch
+            {
+                "png" => image.LoadPngFromBuffer(span),
+                "jpg" or "jpeg" => image.LoadJpgFromBuffer(span),
+                "webp" => image.LoadWebpFromBuffer(span),
+                "bmp" => image.LoadBmpFromBuffer(span),
+                "tga" => image.LoadTgaFromBuffer(span),
+                _ => Error.FileUnrecognized,
+            };
+            if (err != Error.Ok)
+            {
+                image.Dispose();
+                GD.PushWarning($"[ModVfsBridge] {PathRedactor.Redact($"failed to decode mod image {resolvedKey} ({format}): {err}")}");
+                return new Godot.Collections.Dictionary
+                {
+                    ["status"] = "decode_failed",
+                    ["resolved_key"] = resolvedKey,
+                    ["mod_name"] = _vfs.ResolveTextureSourceName(logical),
+                };
+            }
+            int width = image.GetWidth();
+            int height = image.GetHeight();
+            if (!MediaPakReader.AreImageDimensionsWithinCap(width, height))
+            {
+                image.Dispose();
+                GD.PushWarning($"[ModVfsBridge] {PathRedactor.Redact($"decoded mod image {resolvedKey} ({format}) exceeds dimension/pixel cap ({width}x{height})")}");
+                return new Godot.Collections.Dictionary
+                {
+                    ["status"] = "decode_failed",
+                    ["resolved_key"] = resolvedKey,
+                    ["mod_name"] = _vfs.ResolveTextureSourceName(logical),
+                };
+            }
+            return new Godot.Collections.Dictionary
+            {
+                ["status"] = "ok",
+                ["resolved_key"] = resolvedKey,
+                ["image"] = image,
+            };
+        }
+        finally
+        {
+            ReturnBuffer(rented);
+        }
     }
 
     public Image? ReadImage(string logical)

@@ -197,7 +197,7 @@ public sealed class ModVfs : IDisposable
         public bool IsLikelyLanguagePack { get; set; }
         public List<string> NestedPatchDirs { get; } = new();
         public int FileCount { get; set; }
-        public HashSet<string> SeenLogicalKeys { get; } = new(StringComparer.Ordinal);
+        public int UniqueLogicalKeyCount { get; set; }
         public int WinningFiles { get; set; }
         public int OverriddenCount { get; set; }
         public Dictionary<string, (int Rank, string Name)> OverriddenByMap { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -606,7 +606,7 @@ public sealed class ModVfs : IDisposable
             {
                 ModId = match.ModId,
                 Mounted = true,
-                TotalFiles = match.SeenLogicalKeys.Count,
+                TotalFiles = match.UniqueLogicalKeyCount,
                 WinningFiles = match.WinningFiles,
                 OverriddenCount = match.OverriddenCount,
                 OverriddenBy = overriddenBy,
@@ -1126,6 +1126,7 @@ public sealed class ModVfs : IDisposable
 
             FileRecord? modBestFont = null;
             int modBestFontDepth = int.MaxValue;
+            var seenLogicalKeys = new HashSet<string>(StringComparer.Ordinal);
             var wolfItems = new List<(string LogicalWolfPath, string RawLocator, ZipArchiveEntry? ZipEntry, long SizeBytes, long LastWriteTicks)>();
 
             bool hasBasicDataWolf = false;
@@ -1178,14 +1179,16 @@ public sealed class ModVfs : IDisposable
                     LastWriteUtcTicks = rawItems[i].LastWriteTicks,
                 };
 
-                RegisterRecordUnsafe(source, record, ref modBestFont, ref modBestFontDepth);
+                RegisterRecordUnsafe(source, record, seenLogicalKeys, ref modBestFont, ref modBestFontDepth);
             }
 
             // Pass 2: mount nested .wolf archives in deterministic order.
             foreach (var w in wolfItems)
             {
-                MountNestedWolfUnsafe(source, entry, w.LogicalWolfPath, w.RawLocator, w.ZipEntry, w.SizeBytes, w.LastWriteTicks, ref modBestFont, ref modBestFontDepth);
+                MountNestedWolfUnsafe(source, entry, w.LogicalWolfPath, w.RawLocator, w.ZipEntry, w.SizeBytes, w.LastWriteTicks, seenLogicalKeys, ref modBestFont, ref modBestFontDepth);
             }
+
+            source.UniqueLogicalKeyCount = seenLogicalKeys.Count;
 
             source.IsLikelyLanguagePack = DetectLikelyLanguagePack(
                 hasBasicDataWolf, hasMapDataWolf, hasStoryIni, hasLangDir, hasFont, rawItems.Count);
@@ -1214,6 +1217,7 @@ public sealed class ModVfs : IDisposable
         ZipArchiveEntry? zipEntry,
         long wolfSizeBytes,
         long mtimeTicks,
+        HashSet<string> seenLogicalKeys,
         ref FileRecord? modBestFont,
         ref int modBestFontDepth)
     {
@@ -1300,7 +1304,7 @@ public sealed class ModVfs : IDisposable
                     LastWriteUtcTicks = mtimeTicks,
                 };
 
-                RegisterRecordUnsafe(source, record, ref modBestFont, ref modBestFontDepth);
+                RegisterRecordUnsafe(source, record, seenLogicalKeys, ref modBestFont, ref modBestFontDepth);
             }
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or OverflowException)
@@ -1313,6 +1317,7 @@ public sealed class ModVfs : IDisposable
     private void RegisterRecordUnsafe(
         MountedSource source,
         FileRecord record,
+        HashSet<string> seenLogicalKeys,
         ref FileRecord? modBestFont,
         ref int modBestFontDepth)
     {
@@ -1323,7 +1328,7 @@ public sealed class ModVfs : IDisposable
         bool isAudio = !isTex && AudioExtSet.Contains(record.Extension);
         string stem = (isTex || isAudio) ? StripExtension(record.LogicalPath) : "";
 
-        if (source.SeenLogicalKeys.Add(record.LogicalPath))
+        if (seenLogicalKeys.Add(record.LogicalPath))
         {
             FileRecord? winner = null;
             if (_files.TryGetValue(record.LogicalPath, out FileRecord? exactWinner)

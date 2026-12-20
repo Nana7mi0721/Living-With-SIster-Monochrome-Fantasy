@@ -1246,4 +1246,68 @@ public sealed class ModVfsAndArchiveTests
             Directory.Delete(tmp, recursive: true);
         }
     }
+
+    [Fact]
+    public void ModVfs_GetModDiagnostics_DeduplicatesIntraModLogicalKeysAndTracksOverrides()
+    {
+        string tmp = CreateTempDir("diag_dedup");
+        try
+        {
+            byte[] pngStub = [0x89, 0x50, 0x4E, 0x47];
+            byte[] wolfBytes = BuildMinimalUnencryptedV8Archive(
+                "dup.png",
+                dataSize: (ulong)pngStub.Length,
+                pressDataSize: WolfArchiveReader.NoCompress,
+                huffPressDataSize: WolfArchiveReader.NoCompress,
+                dataPayload: pngStub,
+                huffmanKb: 0xFF);
+
+            string highZip = Path.Combine(tmp, "high.zip");
+            using (var zip = ZipFile.Open(highZip, ZipArchiveMode.Create))
+            {
+                WriteZipEntry(zip, "Data/Picture/shared.png", pngStub);
+            }
+
+            string lowZip = Path.Combine(tmp, "low.zip");
+            using (var zip = ZipFile.Open(lowZip, ZipArchiveMode.Create))
+            {
+                WriteZipEntry(zip, "Data/Picture/shared.png", pngStub);
+                WriteZipEntry(zip, "Data/Picture/dup.png", pngStub);
+                WriteZipEntry(zip, "Data/Picture/unique.png", pngStub);
+                WriteZipEntry(zip, "Data/Picture.wolf", wolfBytes);
+            }
+
+            using var vfs = new ModVfs();
+            vfs.Mount(tmp, new ModConfigFileDto
+            {
+                Mods =
+                [
+                    new() { Id = "high", Name = "HighMod", SourcePath = "high.zip", Enabled = true, Order = 2 },
+                    new() { Id = "low", Name = "LowMod", SourcePath = "low.zip", Enabled = true, Order = 1 },
+                ],
+            });
+
+            ModDiagnostics highDiag = vfs.GetModDiagnostics("high");
+            Assert.True(highDiag.Mounted);
+            Assert.Equal(1, highDiag.TotalFiles);
+            Assert.Equal(1, highDiag.WinningFiles);
+            Assert.Equal(0, highDiag.OverriddenCount);
+
+            ModDiagnostics lowDiag = vfs.GetModDiagnostics("low");
+            Assert.True(lowDiag.Mounted);
+            Assert.Equal(3, lowDiag.TotalFiles);
+            Assert.Equal(2, lowDiag.WinningFiles);
+            Assert.Equal(1, lowDiag.OverriddenCount);
+            Assert.Equal(["HighMod"], lowDiag.OverriddenBy);
+
+            ModMountSummary lowSummary = Assert.Single(vfs.Summaries, s => s.Id == "low");
+            Assert.Equal(4, lowSummary.FileCount);
+            Assert.Equal(2, lowSummary.WinningFiles);
+            Assert.Equal(1, lowSummary.OverriddenCount);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
 }

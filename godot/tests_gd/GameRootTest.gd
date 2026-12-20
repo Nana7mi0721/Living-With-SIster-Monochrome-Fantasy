@@ -48,6 +48,16 @@ class MockDrainOrderVfs:
 			pending_tasks_empty_on_close = assets_ref._prefetch_task_ids.is_empty()
 
 
+class MockKeyStateProvider:
+	extends Object
+	var calls := 0
+	var fixed_code := 12
+
+	func key_state(_mask: int, _auto_keys: int) -> int:
+		calls += 1
+		return fixed_code
+
+
 func _ready() -> void:
 	print("GAME_ROOT_TEST_START")
 	var failures: Array[String] = []
@@ -1001,6 +1011,7 @@ func _ready() -> void:
 	_test_round4_runtime_and_input_regression(script, failures)
 	_test_full_chain_redaction_and_diagnostics_regression(failures)
 	_test_opcode123_mouse_device_routing_and_guards(script, failures)
+	_test_folded_opcode123_eval_and_resync(script, failures)
 	_test_mobile_modal_slider_and_cancel_gestures(failures)
 
 	if failures.is_empty():
@@ -4724,6 +4735,118 @@ func _test_opcode123_mouse_device_routing_and_guards(script: GDScript, failures:
 		failures.append("GameRoot._key_state(784) must return 0 while _modal_release_guard is active")
 	root._modal_release_guard = false
 
+	remove_child(root)
+	root.queue_free()
+
+
+func _test_folded_opcode123_eval_and_resync(script: GDScript, failures: Array[String]) -> void:
+	var root = script.new()
+	add_child(root)
+	root._modal_release_guard = false
+	root._ui_hidden_for_cg = false
+	root._cg_restore_wait_key = KEY_NONE
+	root._cg_restore_wait_joy_button = -1
+	root.router.clear_suppression()
+	root.router.scripted_key_mask = 0
+
+	# Folded C# evaluation reads pushed heldMask directly without invoking GDScript _key_state.
+	root.vm.BeginFrameInputWithKeyStatePacked(512.0, 250.0, true, false, false, 0, -1, InputRouter.MASK_OK, false, false, false)
+	if int(root.vm.KeyCodeAuto(0, 0)) != 10 or not bool(root.vm.ConsumeOkObserved()):
+		failures.append("folded KeyCodeAuto(0) must return 10 and consume OK when pushed heldMask has MASK_OK")
+	if int(root.vm.KeyCodeAuto(784, 0)) != 20 or not bool(root.vm.ConsumeOkObserved()):
+		failures.append("folded KeyCodeAuto(784) must return 20 and consume OK when left pointer is pressed")
+
+	# scriptedInput overrides held/cg/modal guards with ScriptedKeyCode (10).
+	root.vm.BeginFrameInputWithKeyStatePacked(512.0, 250.0, false, false, false, 0, -1, 0, true, true, true)
+	if int(root.vm.KeyCodeAuto(0, 0)) != 10 or int(root.vm.KeyCodeAuto(784, 0)) != 10:
+		failures.append("folded scriptedInput must return ScriptedKeyCode (10) across basic and device polls")
+	root.vm.ConsumeOkObserved()
+
+	# cgInputBlocked blocks device != 0 (mouse/wheel) and strips heldMask for device == 0 while keeping autoKeys.
+	root.vm.BeginFrameInputWithKeyStatePacked(512.0, 250.0, true, true, true, 2, -1, InputRouter.MASK_OK | InputRouter.MASK_UP, true, false, false)
+	if int(root.vm.KeyCodeAuto(0, 0)) != 0:
+		failures.append("folded cgInputBlocked must strip heldMask for basic poll")
+	if int(root.vm.KeyCodeAuto(0, 0x02)) != 11 or not bool(root.vm.ConsumeCancelObserved()):
+		failures.append("folded cgInputBlocked must still evaluate autoKeys on device 0")
+	if int(root.vm.KeyCodeAuto(784, 0)) != 0 or int(root.vm.KeyCodeAuto(769, 0)) != 0 or int(root.vm.KeyCodeAuto(771, 0)) != 0:
+		failures.append("folded cgInputBlocked must block device 3 mouse click, coords, and wheel")
+	if bool(root.vm.ConsumeWheelObserved()):
+		failures.append("folded cgInputBlocked must not mark wheel consumed")
+
+	# modalReleaseGuard blocks device 3 button mask (low nibble 0) while allowing device 3 coords/wheel and device 0 directions.
+	root.vm.BeginFrameInputWithKeyStatePacked(512.0, 250.0, true, true, true, -1, -1, InputRouter.MASK_UP, false, true, false)
+	if int(root.vm.KeyCodeAuto(784, 0)) != 0 or int(root.vm.KeyCodeAuto(800, 0)) != 0 or int(root.vm.KeyCodeAuto(832, 0)) != 0:
+		failures.append("folded modalReleaseGuard must block device 3 click polls")
+	if int(root.vm.KeyCodeAuto(769, 0)) != 512 or int(root.vm.KeyCodeAuto(770, 0)) != 250:
+		failures.append("folded modalReleaseGuard must preserve device 3 pointer coordinate polls")
+	if int(root.vm.KeyCodeAuto(771, 0)) != -1 or not bool(root.vm.ConsumeWheelObserved()):
+		failures.append("folded modalReleaseGuard must preserve device 3 wheel poll and observation")
+	if int(root.vm.KeyCodeAuto(0, 0)) != 8:
+		failures.append("folded modalReleaseGuard must keep non-suppressed heldMask bits on device 0")
+
+	# Unguarded device 3 right/middle clicks evaluate to 21/22 and right click marks cancel observed.
+	root.vm.BeginFrameInputWithKeyStatePacked(512.0, 250.0, true, true, true, 0, -1, 0, false, false, false)
+	if int(root.vm.KeyCodeAuto(784, 0)) != 20 or not bool(root.vm.ConsumeOkObserved()):
+		failures.append("folded unguarded 784 must return 20 and consume OK")
+	if int(root.vm.KeyCodeAuto(800, 0)) != 21 or not bool(root.vm.ConsumeCancelObserved()):
+		failures.append("folded unguarded 800 must return 21 and consume Cancel")
+	if int(root.vm.KeyCodeAuto(832, 0)) != 22:
+		failures.append("folded unguarded 832 must return 22")
+
+	# Intra-frame ForegroundEventEntered suppression immediately re-pushes heldMask and pointer state to C#.
+	root.phase = "bedroom"
+	root.router.pointer_pressed = true
+	root.router.scripted_key_mask = InputRouter.MASK_OK | InputRouter.MASK_UP
+	var held_before_entry: int = root.router.held_mask(true)
+	root.vm.BeginFrameInputWithKeyStatePacked(512.0, 250.0, true, false, false, 0, -1, held_before_entry, false, false, false)
+	if int(root.vm.KeyCodeAuto(0, 0)) != 10 or int(root.vm.KeyCodeAuto(784, 0)) != 20:
+		failures.append("intra-frame suppression setup must observe held OK and LMB before event entry")
+	root.vm.ConsumeOkObserved()
+	root.vm.EventEntered(128, true)
+	if not root.router.action_entry_suppressed():
+		failures.append("ForegroundEventEntered must arm action suppression when action input is held")
+	if int(root.vm.KeyCodeAuto(0, 0)) != 8:
+		failures.append("intra-frame ForegroundEventEntered re-sync must strip MASK_OK while preserving MASK_UP in same frame")
+	if int(root.vm.KeyCodeAuto(784, 0)) != 0:
+		failures.append("intra-frame ForegroundEventEntered re-sync must drop left pointer held in same frame")
+
+	# _arm_modal_release_guard and set_ui_hidden_for_cg immediately re-sync cached C# state.
+	root.router.pointer_pressed = false
+	root.router.clear_suppression()
+	root.router.scripted_key_mask = InputRouter.MASK_UP
+	root.vm.BeginFrameInputWithKeyStatePacked(512.0, 250.0, true, false, false, 2, -1, InputRouter.MASK_UP, false, false, false)
+	root._arm_modal_release_guard()
+	if int(root.vm.KeyCodeAuto(784, 0)) != 0 or int(root.vm.KeyCodeAuto(0, 0)) != 8:
+		failures.append("_arm_modal_release_guard must immediately re-sync modalReleaseGuard to C#")
+	root._modal_release_guard = false
+	root._sync_packed_key_state()
+	if not root.set_ui_hidden_for_cg(true):
+		failures.append("set_ui_hidden_for_cg(true) setup failed in bedroom phase")
+	if int(root.vm.KeyCodeAuto(0, 0)) != 0 or int(root.vm.KeyCodeAuto(771, 0)) != 0:
+		failures.append("set_ui_hidden_for_cg(true) must immediately re-sync cgInputBlocked to C#")
+	root.set_ui_hidden_for_cg(false)
+
+	# Custom SetKeyStateProvider and legacy 7-arg BeginFrameInputPacked fall back to GDScript callback.
+	var custom_provider := MockKeyStateProvider.new()
+	root.vm.SetKeyStateProvider(custom_provider, "key_state")
+	root.vm.BeginFrameInputWithKeyStatePacked(512.0, 250.0, true, false, false, 0, -1, InputRouter.MASK_OK, false, false, false)
+	if int(root.vm.KeyCodeAuto(0, 0)) != 12 or custom_provider.calls != 1:
+		failures.append("custom SetKeyStateProvider must bypass folded eval and invoke custom callback")
+	custom_provider.free()
+	root.vm.SetKeyStateProvider(root, "_key_state")
+	root.vm.SetPackedInputEvalEnabled(true)
+	root.router.scripted_key_mask = 0
+	root.vm.BeginFrameInputWithKeyStatePacked(512.0, 250.0, false, false, false, 0, -1, InputRouter.MASK_UP, false, false, false)
+	if int(root.vm.KeyCodeAuto(0, 0)) != 8:
+		failures.append("re-enabling SetPackedInputEvalEnabled must resume folded C# evaluation")
+	root.vm.BeginFrameInputPacked(512.0, 250.0, false, false, false, 0, -1)
+	if int(root.vm.KeyCodeAuto(0, 0)) != 0:
+		failures.append("legacy 7-arg BeginFrameInputPacked must fall back to _key_state")
+
+	root.router.scripted_key_mask = -1
+	root.router.pointer_pressed = false
+	root.router.clear_suppression()
+	root._modal_release_guard = false
 	remove_child(root)
 	root.queue_free()
 

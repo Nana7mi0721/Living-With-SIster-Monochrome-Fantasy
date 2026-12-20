@@ -262,8 +262,23 @@ public sealed class SaveState
     public const string SchemaName = "lwsmf.save";
     public const int SchemaVersionNumber = 3;
 
-    [JsonPropertyName("schema")] public string Schema { get; set; } = SchemaName;
-    [JsonPropertyName("schema_version")] public int SchemaVersion { get; set; } = SchemaVersionNumber;
+    private int _schemaVersion = SchemaVersionNumber;
+    internal bool HasExplicitSchemaVersion { get; private set; }
+
+    [JsonPropertyName("schema")]
+    [JsonRequired]
+    public string Schema { get; set; } = SchemaName;
+
+    [JsonPropertyName("schema_version")]
+    public int SchemaVersion
+    {
+        get => _schemaVersion;
+        set
+        {
+            _schemaVersion = value;
+            HasExplicitSchemaVersion = true;
+        }
+    }
     [JsonPropertyName("saved_at")] public string SavedAt { get; set; } = "";
     [JsonPropertyName("play_frames")] public long PlayFrames { get; set; }
     [JsonPropertyName("map_id")] public int MapId { get; set; }
@@ -395,42 +410,70 @@ public static class SaveCodec
     public static string ToJson(SaveState state) =>
         JsonSerializer.Serialize(state, LwsmfJsonContext.SaveIndented.SaveState);
 
-    public static SaveState? FromJson(string json, SaveAuditReport? report = null)
+    public static SaveState? FromJson(string json, SaveAuditReport? report = null) =>
+        TryFromJson(json, out SaveState? state, out _, report) ? state : null;
+
+    internal static bool TryFromJson(string json, out SaveState? state, out string error, SaveAuditReport? report = null)
     {
-        if (string.IsNullOrEmpty(json)) return null;
+        state = null;
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            error = "save JSON is empty";
+            return false;
+        }
         try
         {
-            if (StrictUtf8.GetByteCount(json) > MaxSaveBytes) return null;
-            using (JsonDocument doc = JsonDocument.Parse(json))
+            if (StrictUtf8.GetByteCount(json) > MaxSaveBytes)
             {
-                if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
-                if (!doc.RootElement.TryGetProperty("schema", out JsonElement schemaProp)
-                    || schemaProp.ValueKind != JsonValueKind.String
-                    || schemaProp.GetString() != SaveState.SchemaName)
-                {
-                    return null;
-                }
+                error = $"save JSON exceeds {MaxSaveBytes} bytes";
+                return false;
             }
-            var state = JsonSerializer.Deserialize(json, LwsmfJsonContext.SaveIndented.SaveState);
-            if (state == null) return null;
-            if (state.Schema != SaveState.SchemaName) return null;
-            if (state.SchemaVersion < 0 || state.SchemaVersion > SaveState.SchemaVersionNumber) return null;
-            SaveMigrator.Normalize(state, report);
-            if (state.SchemaVersion < 1 || state.SchemaVersion > SaveState.SchemaVersionNumber) return null;
-            return Validate(state) ? state : null;
+            SaveState? parsed = JsonSerializer.Deserialize(json, LwsmfJsonContext.SaveIndented.SaveState);
+            return FinalizeParsedState(parsed, report, out state, out error);
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or NotSupportedException or EncoderFallbackException or ArgumentException)
         {
-            return null;
+            error = "malformed save JSON: " + ex.Message;
+            return false;
         }
-        catch (NotSupportedException)
+    }
+
+    private static bool FinalizeParsedState(
+        SaveState? parsed,
+        SaveAuditReport? report,
+        out SaveState? state,
+        out string error)
+    {
+        state = null;
+        if (parsed == null)
         {
-            return null;
+            error = "save JSON root must be an object";
+            return false;
         }
-        catch (EncoderFallbackException)
+        if (parsed.Schema != SaveState.SchemaName)
         {
-            return null;
+            error = $"missing or invalid save schema (expected {SaveState.SchemaName})";
+            return false;
         }
+        if (parsed.SchemaVersion < 0 || parsed.SchemaVersion > SaveState.SchemaVersionNumber)
+        {
+            error = $"unsupported save schema_version {parsed.SchemaVersion}";
+            return false;
+        }
+        SaveMigrator.Normalize(parsed, report);
+        if (parsed.SchemaVersion < 1 || parsed.SchemaVersion > SaveState.SchemaVersionNumber)
+        {
+            error = $"unsupported save schema_version {parsed.SchemaVersion}";
+            return false;
+        }
+        if (!Validate(parsed))
+        {
+            error = "save JSON failed schema or semantic validation";
+            return false;
+        }
+        state = parsed;
+        error = "";
+        return true;
     }
 
     /// <summary>
@@ -694,31 +737,30 @@ public static class SaveCodec
         {
             throw new IOException($"save JSON size out of bounds ({payload.Length} bytes, max {MaxSaveBytes})");
         }
-        lock (AtomicFileIo.LockForPath(path))
-        {
-            string? dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        string bakPath = path + ".bak";
+        using var lockScope = AtomicFileIo.AcquirePathLocks([path, bakPath]);
+        string? dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
-            // Rotate a known-good slot to .bak. A corrupt main file must never overwrite
-            // the last good backup; the backup itself is written through a fsynced temp.
-            if (File.Exists(path))
+        // Rotate a known-good slot to .bak. A corrupt main file must never overwrite
+        // the last good backup; the backup itself is written through a fsynced temp.
+        if (File.Exists(path))
+        {
+            byte[]? currentBytes = TryReadBytes(path);
+            if (currentBytes != null && FromUtf8Bytes(currentBytes, stripBom: true) != null)
             {
-                string? current = TryReadText(path);
-                if (current != null && FromJson(current) != null)
+                try
                 {
-                    try
-                    {
-                        AtomicFileIo.WriteText(path + ".bak", current);
-                    }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                    {
-                        // Backup is best effort; the atomic replace below still protects the target slot.
-                    }
+                    AtomicFileIo.WriteBytes(bakPath, currentBytes);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Backup is best effort; the atomic replace below still protects the target slot.
                 }
             }
-
-            AtomicFileIo.WriteBytes(path, payload);
         }
+
+        AtomicFileIo.WriteBytes(path, payload);
     }
 
     /// <summary>A corrupt or missing main slot falls back to .bak; <see cref="Read"/>
@@ -771,8 +813,8 @@ public static class SaveCodec
         if (string.IsNullOrWhiteSpace(path)) return (null, SaveReadStatus.NotFound, "");
         try
         {
-            string text = BoundedFileReader.ReadText(path, MaxSaveBytes, StrictUtf8);
-            SaveState? state = FromJson(text, report);
+            byte[] bytes = BoundedFileReader.ReadBytes(path, MaxSaveBytes);
+            SaveState? state = FromUtf8Bytes(bytes, stripBom: true, report);
             if (state == null)
                 return (null, SaveReadStatus.CorruptOrInvalid, "save JSON is corrupt or incompatible");
             return (state, SaveReadStatus.Ok, "");
@@ -796,6 +838,19 @@ public static class SaveCodec
         catch (Exception ex) when (ex is DecoderFallbackException or NotSupportedException)
         {
             return (null, SaveReadStatus.CorruptOrInvalid, ex.Message);
+        }
+    }
+
+    internal static byte[]? TryReadBytes(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        try
+        {
+            return BoundedFileReader.ReadBytes(path, MaxSaveBytes);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return null;
         }
     }
 
@@ -1040,12 +1095,25 @@ public static class SaveCodec
 
     public static SaveState? FromBytes(byte[]? bytes, SaveAuditReport? report = null)
     {
-        if (bytes == null || bytes.Length == 0 || bytes.Length > MaxSaveBytes) return null;
+        if (bytes == null) return null;
+        return FromUtf8Bytes(bytes, stripBom: false, report);
+    }
+
+    internal static SaveState? FromUtf8Bytes(ReadOnlySpan<byte> bytes, bool stripBom, SaveAuditReport? report = null)
+    {
+        if (bytes.Length == 0 || bytes.Length > MaxSaveBytes) return null;
         try
         {
-            return FromJson(StrictUtf8.GetString(bytes), report);
+            _ = StrictUtf8.GetCharCount(bytes);
+            if (stripBom && bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+            {
+                bytes = bytes[3..];
+                if (bytes.Length == 0) return null;
+            }
+            SaveState? parsed = JsonSerializer.Deserialize(bytes, LwsmfJsonContext.SaveIndented.SaveState);
+            return FinalizeParsedState(parsed, report, out SaveState? state, out _) ? state : null;
         }
-        catch (DecoderFallbackException)
+        catch (Exception ex) when (ex is JsonException or NotSupportedException or DecoderFallbackException or ArgumentException)
         {
             return null;
         }

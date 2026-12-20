@@ -218,6 +218,7 @@ var _pending_import_batches: Array[Dictionary] = []
 var _active_import_batch_id := ""
 var _orphan_cleanup_task_id: int = -1
 var _use_packed_vm_bridge := false
+var _use_packed_key_eval := false
 var _use_o1_sys_ui := false
 var _stage_has_defer_render := false
 const IDLE_THROTTLE_DELAY_SEC := 0.5
@@ -498,6 +499,13 @@ func _start_game(staged: bool = false) -> void:
 		and vm.has_method("BeginFrameInputPacked") \
 		and vm.has_method("EndFrameQueryPacked") \
 		and session.has_method("EndFrameSessionPacked")
+	_use_packed_key_eval = _use_packed_vm_bridge \
+		and vm.has_method("SetPackedInputEvalEnabled") \
+		and vm.has_method("BeginFrameInputWithKeyStatePacked") \
+		and vm.has_method("SyncPackedKeyState")
+	if _use_packed_key_eval:
+		vm.SetPackedInputEvalEnabled(true)
+		_sync_packed_key_state()
 	if _boot_splash != null:
 		_boot_splash.call("set_progress", 0.55)
 	if staged and is_inside_tree():
@@ -1024,7 +1032,16 @@ func advance_frame() -> void:
 	var wheel_n := 0 if _ui_hidden_for_cg else router.wheel_notch()
 	if _use_packed_vm_bridge:
 		var wall_sec := _live_wall_second_or_neg1()
-		vm.BeginFrameInputPacked(pointer.x, pointer.y, left_p, right_p, middle_p, wheel_n, wall_sec)
+		if _use_packed_key_eval:
+			var cg_blocked := _is_cg_input_blocked()
+			var scripted := session != null and bool(session.ScriptedInput)
+			var held := 0 if (scripted or cg_blocked or router == null) else router.held_mask(not _modal_release_guard)
+			vm.BeginFrameInputWithKeyStatePacked(
+				pointer.x, pointer.y, left_p, right_p, middle_p, wheel_n, wall_sec,
+				held, cg_blocked, _modal_release_guard, scripted
+			)
+		else:
+			vm.BeginFrameInputPacked(pointer.x, pointer.y, left_p, right_p, middle_p, wheel_n, wall_sec)
 	else:
 		vm.SetPointer(pointer.x, pointer.y)
 		vm.SetPointerPressed(left_p)
@@ -1108,12 +1125,25 @@ func advance_frame() -> void:
 	_action_input_pending = false
 
 
+func _is_cg_input_blocked() -> bool:
+	return _ui_hidden_for_cg or _cg_restore_wait_key != KEY_NONE or _cg_restore_wait_joy_button >= 0
+
+
+func _sync_packed_key_state() -> void:
+	if not _use_packed_key_eval or vm == null:
+		return
+	var cg_blocked := _is_cg_input_blocked()
+	var scripted := session != null and bool(session.ScriptedInput)
+	var held := 0 if (scripted or cg_blocked or router == null) else router.held_mask(not _modal_release_guard)
+	vm.SyncPackedKeyState(held, cg_blocked, _modal_release_guard, scripted)
+
+
 ## Opcode 123 polls through this bound method so the Callable stays alive across the session.
 func _key_state(mask: int, auto_keys: int) -> int:
 	if session.ScriptedInput:
 		return vm.ScriptedKeyCode
 	var device := (mask >> 8) & 0x0F
-	if _ui_hidden_for_cg or _cg_restore_wait_key != KEY_NONE or _cg_restore_wait_joy_button >= 0:
+	if _is_cg_input_blocked():
 		if device != 0:
 			return 0
 		return vm.KeyCodeForPoll(mask, 0, auto_keys, 0)
@@ -1134,6 +1164,7 @@ func _on_event_entered(event_id: int, _is_root: bool) -> void:
 		if phase != "title" or event_id == 128 or event_id == 131:
 			if vm != null:
 				vm.SetPointerHeld(false)
+		_sync_packed_key_state()
 
 
 func start_event(event_id: int) -> bool:
@@ -1175,6 +1206,7 @@ func _on_action() -> void:
 			else:
 				# Clear same-frame click latches without breaking hold-to-advance.
 				router.clear_pointer_latches(true)
+				_sync_packed_key_state()
 		elif was_finished:
 			_action_input_pending = true
 			_suppress_confirmed_action_until_release()
@@ -1202,6 +1234,7 @@ func _advance_held_message() -> void:
 			_arm_modal_release_guard(false)
 		elif router != null:
 			router.clear_pointer_latches(true)
+			_sync_packed_key_state()
 	elif was_finished:
 		_action_input_pending = true
 		_suppress_confirmed_action_until_release()
@@ -1309,6 +1342,7 @@ func _on_choice_chosen(index: int) -> void:
 func _suppress_confirmed_action_until_release() -> void:
 	if router != null and router.action_input_held():
 		router.suppress_action_until_release()
+		_sync_packed_key_state()
 
 
 
@@ -1932,6 +1966,7 @@ func _clear_held_input() -> void:
 		router.clear_suppression()
 		router.clear_frame_latches()
 		router.reset_double_tap_state()
+	_sync_packed_key_state()
 	Input.flush_buffered_events()
 
 
@@ -2044,6 +2079,7 @@ func _reset_presentation_transient_state() -> void:
 		router.clear_confirm_hold()
 	_sync_screen_tint()
 	_sync_save_arrow_hover(false)
+	_sync_packed_key_state()
 
 
 ## A successful load invalidates every transient overlay and screen state from the pre-load frame.
@@ -2124,6 +2160,7 @@ func _input(event: InputEvent) -> void:
 	if event is InputEventKey and not (event as InputEventKey).pressed \
 			and (event as InputEventKey).keycode == _cg_restore_wait_key:
 		_cg_restore_wait_key = KEY_NONE
+		_sync_packed_key_state()
 	if event is InputEventJoypadButton:
 		var raw_jb := event as InputEventJoypadButton
 		if raw_jb.pressed:
@@ -2133,6 +2170,7 @@ func _input(event: InputEvent) -> void:
 			_set_gamepad_screen_keep_on(true)
 		elif raw_jb.button_index == _cg_restore_wait_joy_button:
 			_cg_restore_wait_joy_button = -1
+			_sync_packed_key_state()
 	if event is InputEventScreenTouch and (event as InputEventScreenTouch).pressed:
 		_joy_touch_restore_grace_sec = -1.0
 		_touch_mode_before_joypad = false
@@ -2637,6 +2675,7 @@ func _arm_modal_release_guard(reset_confirm_hold: bool = true) -> void:
 	if router != null:
 		router.clear_pointer_latches(not reset_confirm_hold)
 		router.clear_frame_latches()
+	_sync_packed_key_state()
 
 
 ## Keep the guard armed until buttons clear so modal-closing clicks cannot fall through.
@@ -2653,17 +2692,24 @@ func _release_modal_guard_if_free() -> void:
 			return
 	if router != null and (router.pointer_pressed or router.right_pressed or router.middle_pressed or router.is_confirm_hold_pointer_held()):
 		return
+	var state_changed := false
 	if _cg_restore_wait_key != KEY_NONE:
 		if Input.is_key_pressed(_cg_restore_wait_key):
 			return
 		_cg_restore_wait_key = KEY_NONE
+		state_changed = true
 	var connected_joypads := Input.get_connected_joypads()
 	if _cg_restore_wait_joy_button >= 0:
 		for dev_id in connected_joypads:
 			if Input.is_joy_button_pressed(dev_id, _cg_restore_wait_joy_button):
+				if state_changed:
+					_sync_packed_key_state()
 				return
 		_cg_restore_wait_joy_button = -1
+		state_changed = true
 	if router != null and router.has_joypad_button_held():
+		if state_changed:
+			_sync_packed_key_state()
 		return
 	var ok_btn: int = router.joy_confirm_button() if router != null else JOY_BUTTON_A
 	var cancel_btn: int = router.joy_cancel_button() if router != null else JOY_BUTTON_B
@@ -2672,13 +2718,18 @@ func _release_modal_guard_if_free() -> void:
 		if active_dev >= 0 and dev_id != active_dev:
 			continue
 		if Input.is_joy_button_pressed(dev_id, ok_btn) or Input.is_joy_button_pressed(dev_id, cancel_btn):
+			if state_changed:
+				_sync_packed_key_state()
 			return
 	for key in [KEY_ESCAPE, KEY_X, KEY_BACKSPACE, KEY_Z, KEY_ENTER, KEY_KP_ENTER, KEY_SPACE]:
 		if Input.is_key_pressed(key):
+			if state_changed:
+				_sync_packed_key_state()
 			return
 	_modal_release_guard = false
 	if router != null:
 		router.clear_frame_latches()
+	_sync_packed_key_state()
 
 
 func status(line: String, quiet: bool = false) -> void:
@@ -3246,6 +3297,7 @@ func set_ui_hidden_for_cg(hidden: bool) -> bool:
 			router.hide_virtual_cursor()
 			router.clear_pointer_latches()
 			router.clear_frame_latches()
+		_sync_packed_key_state()
 		return true
 	if not _ui_hidden_for_cg:
 		return false
@@ -3254,6 +3306,7 @@ func set_ui_hidden_for_cg(hidden: bool) -> bool:
 		stage.set_cg_ui_hidden(false)
 	if overlays != null:
 		overlays.set_cg_ui_hidden(false)
+	_sync_packed_key_state()
 	return true
 
 
@@ -3535,6 +3588,7 @@ func _on_auto_badge_speed_requested() -> void:
 	if router != null:
 		router.clear_pointer_latches()
 		router.clear_click_latch()
+		_sync_packed_key_state()
 	cycle_auto_read_speed(true)
 
 
@@ -3544,6 +3598,7 @@ func _on_auto_badge_disable_requested() -> void:
 	if router != null:
 		router.clear_pointer_latches()
 		router.clear_click_latch()
+		_sync_packed_key_state()
 	set_user_auto_read_enabled(false, true)
 
 
@@ -4105,6 +4160,7 @@ func _trigger_save_page_turn(direction: int) -> void:
 		router.suppress_action_until_release()
 	if vm != null:
 		vm.SetPointerHeld(false)
+	_sync_packed_key_state()
 	if router == null or session == null or direction == 0:
 		return
 	var cur_page: int = maxi(0, int(session.GetCommonEventSelf(131, 11)))
@@ -4234,6 +4290,7 @@ func _maybe_handle_save_ui_action(is_pointer: bool) -> bool:
 		router.suppress_action_until_release()
 	if vm != null:
 		vm.SetPointerHeld(false)
+	_sync_packed_key_state()
 	if is_load_mode and not slot_exists:
 		return true
 	if overlays != null:

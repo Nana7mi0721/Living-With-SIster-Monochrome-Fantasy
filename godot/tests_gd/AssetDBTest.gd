@@ -44,6 +44,68 @@ class _StubModProbe extends RefCounted:
 		pass
 
 
+class _CountingModBridgeStub extends RefCounted:
+	var inner: Object = null
+	var MountEpoch: int = 0
+	var try_read_calls := 0
+	var resolve_tex_calls := 0
+	var read_image_calls := 0
+	var source_name_calls := 0
+
+	func _init(p_inner: Object) -> void:
+		inner = p_inner
+		if inner != null:
+			var raw_ep: Variant = inner.get("MountEpoch")
+			MountEpoch = int(raw_ep) if raw_ep != null else 0
+
+	func sync_epoch() -> void:
+		if inner != null:
+			var raw_ep: Variant = inner.get("MountEpoch")
+			MountEpoch = int(raw_ep) if raw_ep != null else 0
+
+	func TryReadImage(logical: String) -> Dictionary:
+		try_read_calls += 1
+		return inner.call("TryReadImage", logical)
+
+	func ResolveTextureKey(logical: String) -> String:
+		resolve_tex_calls += 1
+		return str(inner.call("ResolveTextureKey", logical))
+
+	func ReadImage(logical: String) -> Image:
+		read_image_calls += 1
+		return inner.call("ReadImage", logical)
+
+	func ResolveTextureSourceName(logical: String) -> String:
+		source_name_calls += 1
+		return str(inner.call("ResolveTextureSourceName", logical))
+
+	func TrimCache() -> void:
+		if inner != null and inner.has_method("TrimCache"):
+			inner.call("TrimCache")
+
+
+class _LegacyModStub extends RefCounted:
+	var images: Dictionary = {}
+	var resolve_calls := 0
+	var read_calls := 0
+
+	func ResolveTextureKey(logical: String) -> String:
+		resolve_calls += 1
+		var norm := logical.replace("\\", "/").to_lower()
+		return norm if images.has(norm) else ""
+
+	func ReadImage(logical: String) -> Image:
+		read_calls += 1
+		var norm := logical.replace("\\", "/").to_lower()
+		return images.get(norm, null)
+
+	func ResolveTextureSourceName(_logical: String) -> String:
+		return "LegacyStubMod"
+
+	func TrimCache() -> void:
+		pass
+
+
 func _ready() -> void:
 	if get_meta("_unified_runner", false):
 		return
@@ -702,6 +764,10 @@ func run_suite() -> bool:
 	if loaded_b == null or pend_db.used_bytes + pend_db._pending_prefetch_bytes() > 1536:
 		failures.append("AssetDB unified budget must account for _pending_images (used=%d pending=%d budget=1536)" % [pend_db.used_bytes, pend_db._pending_prefetch_bytes()])
 
+	# 17. Mod TryReadImage single-call 3-state semantics, bridge call reduction, legacy stub fallback,
+	#     MountEpoch negative-cache invalidation, and WorkerThreadPool Mod prefetch safety.
+	_test_mod_try_read_image_and_epoch_cache(base, failures)
+
 	if failures.is_empty():
 		print("ASSETDB_TEST_OK")
 		return true
@@ -1208,5 +1274,157 @@ func _test_mod_vfs_and_font_integration(base: String, delta_pack_path: String, f
 	overlays.close_safe_boot_notice()
 	OS.set_environment("LWSMF_MODS_DIR", prev_mods_env)
 	overlays.queue_free()
+
+	vfs.Close()
+
+
+func _test_mod_try_read_image_and_epoch_cache(base: String, failures: Array[String]) -> void:
+	var retail_dir := base.path_join("mod_try_read_retail")
+	DirAccess.make_dir_recursive_absolute(retail_dir.path_join("Picture"))
+	var retail_valid := Image.create(8, 8, false, Image.FORMAT_RGBA8)
+	retail_valid.fill(Color8(20, 40, 200, 255))
+	retail_valid.save_png(retail_dir.path_join("Picture/valid.png"))
+	retail_valid.save_png(retail_dir.path_join("Picture/corrupt.png"))
+	retail_valid.save_png(retail_dir.path_join("Picture/unmodded.png"))
+
+	var mods_dir := base.path_join("mod_try_read_mods")
+	var mod_a_pic := mods_dir.path_join("ModA/Data/Picture")
+	DirAccess.make_dir_recursive_absolute(mod_a_pic)
+	var mod_valid := Image.create(8, 8, false, Image.FORMAT_RGBA8)
+	mod_valid.fill(Color8(230, 50, 70, 255))
+	mod_valid.save_png(mod_a_pic.path_join("valid.png"))
+	var bad_file := FileAccess.open(mod_a_pic.path_join("corrupt.png"), FileAccess.WRITE)
+	if bad_file != null:
+		bad_file.store_string("CORRUPT_MOD_IMAGE")
+		bad_file.close()
+
+	var vfs = ModVfsBridge.new()
+	var ep0 := int(vfs.MountEpoch)
+	var pre_mount_res: Dictionary = vfs.TryReadImage("Picture/valid.png")
+	if str(pre_mount_res.get("status", "")) != "miss" or not str(pre_mount_res.get("resolved_key", "")).is_empty():
+		failures.append("unmounted TryReadImage must return status=miss (got %s)" % str(pre_mount_res))
+
+	if not vfs.MountFromModsDir(mods_dir, false) or int(vfs.MountEpoch) <= ep0:
+		failures.append("MountFromModsDir must mount ModA and advance MountEpoch")
+		vfs.Close()
+		return
+
+	var miss_res: Dictionary = vfs.TryReadImage("Picture/unmodded.png")
+	if str(miss_res.get("status", "")) != "miss" or not str(miss_res.get("resolved_key", "")).is_empty() or miss_res.has("image"):
+		failures.append("ModVfsBridge.TryReadImage miss contract failed: %s" % str(miss_res))
+
+	var ok_res: Dictionary = vfs.TryReadImage("Picture/valid.png")
+	var ok_img: Variant = ok_res.get("image", null)
+	if str(ok_res.get("status", "")) != "ok" or str(ok_res.get("resolved_key", "")) != "picture/valid.png" or not (ok_img is Image):
+		failures.append("ModVfsBridge.TryReadImage ok contract failed: %s" % str(ok_res))
+
+	var fail_res: Dictionary = vfs.TryReadImage("Picture/corrupt.png")
+	if str(fail_res.get("status", "")) != "decode_failed" or str(fail_res.get("resolved_key", "")) != "picture/corrupt.png" or str(fail_res.get("mod_name", "")) != "ModA":
+		failures.append("ModVfsBridge.TryReadImage decode_failed contract failed: %s" % str(fail_res))
+
+	# Bridge call reduction + circuit breaker + HD negative-cache reuse.
+	var counting_stub := _CountingModBridgeStub.new(vfs)
+	var db := AssetDB.new(retail_dir, AssetDB.MemoryPolicy.new("desktop", 16 * 1024 * 1024, 1.0, false))
+	var hd_stub := _StubHdPak.new()
+	var hd_img := Image.create(16, 16, false, Image.FORMAT_RGBA8)
+	hd_img.fill(Color8(10, 220, 10, 255))
+	hd_stub.files["picture/unmodded.png"] = hd_img.save_png_to_buffer()
+	db.hd_pak = hd_stub
+	db._index_hd_entries({"Picture/unmodded.png": {"path": "picture/unmodded.png", "scale": 2.0}})
+	var fb_events: Array[Dictionary] = []
+	db.mod_asset_fallback.connect(func(mod_name: String, logical_path: String, kind: String) -> void:
+		fb_events.append({"mod": mod_name, "path": logical_path, "kind": kind})
+	)
+	db.set_mod_vfs(counting_stub)
+
+	var loaded_mod := db.texture("Picture/valid.png")
+	if loaded_mod == null or not is_equal_approx(loaded_mod.get_image().get_pixel(0, 0).r, 230.0 / 255.0):
+		failures.append("AssetDB.texture must decode Mod texture via TryReadImage")
+	if counting_stub.try_read_calls != 1 or counting_stub.resolve_tex_calls != 0 or counting_stub.read_image_calls != 0:
+		failures.append("uncached Mod texture must use exactly 1 TryReadImage call (try=%d resolve=%d read=%d)" % [
+			counting_stub.try_read_calls, counting_stub.resolve_tex_calls, counting_stub.read_image_calls
+		])
+
+	var loaded_unmodded := db.texture("Picture/unmodded.png")
+	if loaded_unmodded == null or loaded_unmodded.get_size() != Vector2(16, 16):
+		failures.append("unmodded texture must fall back silently to HD/retail")
+	if counting_stub.try_read_calls != 2 or counting_stub.resolve_tex_calls != 0:
+		failures.append("unmodded texture with HD pack must issue 1 TryReadImage call and 0 ResolveTextureKey calls (try=%d resolve=%d)" % [
+			counting_stub.try_read_calls, counting_stub.resolve_tex_calls
+		])
+	if db.has_texture_candidate("Picture/unmodded.png") != true or counting_stub.resolve_tex_calls != 0:
+		failures.append("negative cache must suppress repeated ResolveTextureKey probes for unmodded textures")
+
+	var loaded_corrupt_fb := db.texture("Picture/corrupt.png")
+	if loaded_corrupt_fb == null or not is_equal_approx(loaded_corrupt_fb.get_image().get_pixel(0, 0).b, 200.0 / 255.0):
+		failures.append("decode_failed Mod texture must trip circuit breaker and fall back to retail")
+	if fb_events.size() != 1 or db.faulted_mod_asset_count() != 1 or counting_stub.try_read_calls != 3:
+		failures.append("decode_failed must trip circuit breaker once in 1 TryReadImage call (fb=%d faulted=%d try=%d)" % [
+			fb_events.size(), db.faulted_mod_asset_count(), counting_stub.try_read_calls
+		])
+	db.invalidate("Picture/corrupt.png")
+	db.texture("Picture/corrupt.png")
+	if fb_events.size() != 1 or counting_stub.try_read_calls != 3:
+		failures.append("faulted Mod texture must short-circuit without re-calling TryReadImage")
+
+	# Direct MountFromModsDir() and Close() invalidate negative cache via MountEpoch; clear() / set_mod_vfs() also clear it.
+	var dyn_mods_dir := base.path_join("mod_epoch_dyn_mods")
+	var dyn_pic := dyn_mods_dir.path_join("DynMod/Data/Picture")
+	DirAccess.make_dir_recursive_absolute(dyn_pic)
+	mod_valid.save_png(dyn_pic.path_join("only_in_mod.png"))
+	var dyn_vfs = ModVfsBridge.new()
+	var dyn_db := AssetDB.new(retail_dir, AssetDB.MemoryPolicy.new("desktop", 16 * 1024 * 1024, 1.0, false))
+	dyn_db.set_mod_vfs(dyn_vfs)
+	if dyn_db.has_texture_candidate("Picture/only_in_mod.png") or not dyn_db.resolve("Picture/only_in_mod.png", "texture").is_empty():
+		failures.append("unmounted dyn_vfs must not find Picture/only_in_mod.png")
+	if not dyn_vfs.MountFromModsDir(dyn_mods_dir, false):
+		failures.append("dyn_vfs MountFromModsDir failed")
+	if not dyn_db.has_texture_candidate("Picture/only_in_mod.png") or dyn_db.texture("Picture/only_in_mod.png") == null:
+		failures.append("direct MountFromModsDir() must invalidate negative cache via MountEpoch")
+	dyn_vfs.Close()
+	dyn_db._cache.clear()
+	dyn_db._sizes.clear()
+	dyn_db.used_bytes = 0
+	if dyn_db.has_texture_candidate("Picture/only_in_mod.png") or not dyn_db.resolve("Picture/only_in_mod.png", "texture").is_empty():
+		failures.append("direct Close() must invalidate negative cache via MountEpoch")
+	dyn_vfs.MountFromModsDir(dyn_mods_dir, false)
+	dyn_db.clear()
+	if not dyn_db.has_texture_candidate("Picture/only_in_mod.png"):
+		failures.append("clear() must clear negative cache")
+	dyn_vfs.Close()
+
+	# WorkerThreadPool prefetch with Mod override and corrupt Mod texture.
+	var pre_stub := _CountingModBridgeStub.new(vfs)
+	var pre_db := AssetDB.new(retail_dir, AssetDB.MemoryPolicy.new("desktop", 16 * 1024 * 1024, 1.0, false))
+	pre_db.set_mod_vfs(pre_stub)
+	pre_db.prefetch_texture_async("Picture/valid.png")
+	pre_db.drain_prefetch_tasks()
+	if pre_stub.resolve_tex_calls != 1 or pre_stub.try_read_calls != 1 or pre_stub.read_image_calls != 0:
+		failures.append("prefetch_texture_async Mod hit must resolve once on main thread and decode once on worker (resolve=%d try=%d read=%d)" % [
+			pre_stub.resolve_tex_calls, pre_stub.try_read_calls, pre_stub.read_image_calls
+		])
+	var pre_mod_tex := pre_db.texture("Picture/valid.png")
+	if pre_mod_tex == null or pre_db.prefetch_hits != 1:
+		failures.append("texture() must consume prefetched Mod Image")
+	pre_db.prefetch_texture_async("Picture/corrupt.png")
+	pre_db.drain_prefetch_tasks()
+	if pre_db.pending_prefetch_count() != 0:
+		failures.append("corrupt Mod prefetch must not queue pending Image")
+	var post_pre_fb := pre_db.texture("Picture/corrupt.png")
+	if post_pre_fb == null or pre_db.faulted_mod_asset_count() != 1:
+		failures.append("corrupt Mod texture after failed prefetch must trip circuit breaker on main thread")
+
+	# Legacy stub without TryReadImage still works and trips circuit breaker when ReadImage returns null.
+	var legacy_stub := _LegacyModStub.new()
+	legacy_stub.images["picture/valid.png"] = mod_valid
+	legacy_stub.images["picture/corrupt.png"] = null
+	var legacy_db := AssetDB.new(retail_dir, AssetDB.MemoryPolicy.new("desktop", 16 * 1024 * 1024, 1.0, false))
+	legacy_db.set_mod_vfs(legacy_stub)
+	var leg_tex := legacy_db.texture("Picture/valid.png")
+	if leg_tex == null or not is_equal_approx(leg_tex.get_image().get_pixel(0, 0).r, 230.0 / 255.0):
+		failures.append("legacy stub without TryReadImage must still load valid Mod texture")
+	var leg_fb := legacy_db.texture("Picture/corrupt.png")
+	if leg_fb == null or legacy_db.faulted_mod_asset_count() != 1:
+		failures.append("legacy stub ReadImage==null must trip circuit breaker and fall back to retail")
 
 	vfs.Close()
