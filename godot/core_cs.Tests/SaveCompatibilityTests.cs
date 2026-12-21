@@ -1,0 +1,1066 @@
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using Xunit;
+
+namespace Lwsmf.Core.Tests;
+
+public sealed class SaveCompatibilityTests
+{
+    private static SaveState SampleState(int slot) => new()
+    {
+        Schema = SaveState.SchemaName,
+        SchemaVersion = SaveState.SchemaVersionNumber,
+        SavedAt = $"2026-12-21T00:00:{slot:00}Z",
+        MapId = 1005,
+        MapFile = "SampleMapA.mps",
+        LeaderX = slot,
+        LeaderY = slot + 1,
+        PlayFrames = 3600L * slot,
+        Vars = new List<int>(Enumerable.Range(0, 800).Select(index => index == 0 ? slot : index % 97)),
+        StrVars = new List<string> { $"slot-{slot}", "妹！生活" },
+        Audio = new List<SavedAudio>
+        {
+            new() { Channel = 0, File = "BGM/title.ogg", Volume = 80, Tempo = 100 },
+        },
+        Part1BitmapWords = [1, 2, 3, 4],
+    };
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void NativeSlot_OlderSchemaVersion_ImportsAsCurrentVersion(int schemaVersion)
+    {
+        SaveState source = SampleState(1);
+        string json = SaveCodec.ToJson(source).Replace(
+            $"\"schema_version\": {SaveState.SchemaVersionNumber}",
+            $"\"schema_version\": {schemaVersion}",
+            StringComparison.Ordinal);
+
+        byte[] payload = System.Text.Encoding.UTF8.GetBytes(json);
+        (ISaveFormatAdapter? adapter, SaveProbeResult probe) = SaveFormatRegistry.Probe(payload);
+        SaveImportResult imported = SaveFormatRegistry.NativeJson.Import(payload, new SaveImportContext());
+
+        Assert.NotNull(adapter);
+        Assert.Equal(SaveFormatIds.NativeJson, adapter!.FormatId);
+        Assert.Equal(SaveMatch.Exact, probe.Match);
+        Assert.True(imported.Ok, imported.Error);
+        Assert.NotNull(imported.State);
+        Assert.Equal(SaveState.SchemaVersionNumber, imported.State!.SchemaVersion);
+        Assert.Equal(source.PlayFrames, imported.State.PlayFrames);
+        Assert.Equal(source.LeaderX, imported.State.LeaderX);
+        Assert.Equal(source.StrVars, imported.State.StrVars);
+    }
+
+    [Fact]
+    public void NativeSlot_FutureSchemaVersion_IsRejected()
+    {
+        string json = SaveCodec.ToJson(SampleState(1)).Replace(
+            $"\"schema_version\": {SaveState.SchemaVersionNumber}",
+            $"\"schema_version\": {SaveState.SchemaVersionNumber + 1}",
+            StringComparison.Ordinal);
+
+        SaveImportResult imported = SaveFormatRegistry.NativeJson.Import(
+            System.Text.Encoding.UTF8.GetBytes(json), new SaveImportContext());
+
+        Assert.False(imported.Ok);
+        Assert.Null(imported.State);
+    }
+
+    [Theory]
+    [InlineData(SaveFormatIds.SteamWolf, 0x008C)]
+    [InlineData(SaveFormatIds.DlsiteWolf, 0x008E)]
+    public void ExportedWolfSlot_ReimportsIntoOriginalFormat(string formatId, int expectedVersion)
+    {
+        SaveState source = SampleState(4);
+        byte[]? expectedTrailer = null;
+        if (formatId == SaveFormatIds.DlsiteWolf)
+        {
+            expectedTrailer = Enumerable.Repeat((byte)0x7F, LegacySaveExporter.TrailerLen142).ToArray();
+            source.Part2TrailerBase64 = Convert.ToBase64String(expectedTrailer);
+        }
+        ISaveFormatAdapter adapter = SaveFormatRegistry.GetById(formatId)!;
+        SaveExportResult exported = adapter.Export(source, new SaveExportContext { SlotNumber = 4 });
+        Assert.True(exported.Ok, exported.Error);
+
+        const string fileName = "SaveData04.sav";
+        (ISaveFormatAdapter? probedAdapter, SaveProbeResult probe) = SaveFormatRegistry.Probe(
+            exported.Payload, new SaveProbeContext { FileName = fileName });
+        SaveImportResult imported = adapter.Import(exported.Payload, new SaveImportContext { SlotIndex = 4, FileName = fileName });
+
+        Assert.NotNull(probedAdapter);
+        Assert.Equal(formatId, probedAdapter!.FormatId);
+        Assert.Equal(SaveMatch.Exact, probe.Match);
+        Assert.Equal(expectedVersion, probe.SourceVersion);
+        Assert.True(imported.Ok, imported.Error);
+        Assert.NotNull(imported.State);
+        Assert.Equal(source.PlayFrames, imported.State!.PlayFrames);
+        Assert.Equal(source.Vars.Take(32), imported.State.Vars.Take(32));
+        Assert.Equal(source.Audio[0].File, imported.State.Audio[0].File);
+        Assert.Equal(source.Part1BitmapWords, imported.State.Part1BitmapWords);
+        Assert.Equal(expectedTrailer == null ? null : Convert.ToBase64String(expectedTrailer),
+            imported.State.Part2TrailerBase64);
+    }
+
+    [Fact]
+    public void ExportedHboxSlot_ReimportsIntoOriginalFormat()
+    {
+        SaveState source = SampleState(5);
+        ISaveFormatAdapter adapter = SaveFormatRegistry.HboxRmmv;
+        SaveExportResult exported = adapter.Export(source, new SaveExportContext { SlotNumber = 5 });
+        Assert.True(exported.Ok, exported.Error);
+
+        (ISaveFormatAdapter? probedAdapter, SaveProbeResult probe) = SaveFormatRegistry.Probe(
+            exported.Payload, new SaveProbeContext { FileName = "file5.rpgsave" });
+        SaveImportResult imported = adapter.Import(exported.Payload,
+            new SaveImportContext { SlotIndex = 5, FileName = "file5.rpgsave" });
+
+        Assert.NotNull(probedAdapter);
+        Assert.Equal(SaveFormatIds.HboxRmmv, probedAdapter!.FormatId);
+        Assert.Equal(SaveMatch.Exact, probe.Match);
+        Assert.True(imported.Ok, imported.Error);
+        Assert.NotNull(imported.State);
+        Assert.Equal(source.PlayFrames, imported.State!.PlayFrames);
+        Assert.Equal(source.Vars[WolfIds.VarDay], imported.State.Vars[WolfIds.VarDay]);
+        Assert.Equal(0, imported.State.Vars[0]);
+    }
+
+    [Fact]
+    public void OriginalSteamSave_ProbesAndImportsWithoutWritingSource()
+    {
+        string? saveDir = Environment.GetEnvironmentVariable("LWSMF_COMPAT_RETAIL_SAVE_DIR");
+        if (string.IsNullOrWhiteSpace(saveDir) || !Directory.Exists(saveDir))
+        {
+            return;
+        }
+
+        int importedCount = 0;
+        foreach (string slotFile in Directory.EnumerateFiles(saveDir, "SaveData??.sav")
+                     .Concat(Directory.EnumerateFiles(saveDir, "SAVEDATA??.SAV")))
+        {
+            byte[] raw = File.ReadAllBytes(slotFile);
+            (ISaveFormatAdapter? probeAdapter, SaveProbeResult probe) = SaveFormatRegistry.Probe(
+                raw, new SaveProbeContext { FileName = Path.GetFileName(slotFile) });
+            Assert.NotNull(probeAdapter);
+            Assert.Equal(SaveMatch.Exact, probe.Match);
+            SaveImportResult imported = probeAdapter!.Import(raw,
+                new SaveImportContext { FileName = Path.GetFileName(slotFile) });
+
+            Assert.True(imported.Ok, $"{slotFile}: {imported.Error}");
+            Assert.NotNull(imported.State);
+            Assert.Equal(SaveState.SchemaVersionNumber, imported.State!.SchemaVersion);
+            importedCount++;
+        }
+
+        Assert.True(importedCount > 0, "LWSMF_COMPAT_RETAIL_SAVE_DIR contained no SaveData??.sav files");
+    }
+
+    [Fact]
+    public void OriginalDlsiteSave_ProbesAsDlsite_AndExportsToAllFormats()
+    {
+        string? saveDir = Environment.GetEnvironmentVariable("LWSMF_COMPAT_DLSITE_SAVE_DIR");
+        if (string.IsNullOrWhiteSpace(saveDir) || !Directory.Exists(saveDir))
+        {
+            return;
+        }
+
+        string[] slotFiles = Directory.EnumerateFiles(saveDir, "SaveData??.sav")
+            .Concat(Directory.EnumerateFiles(saveDir, "SAVEDATA??.SAV"))
+            .OrderBy(path => path)
+            .ToArray();
+        Assert.True(slotFiles.Length > 0, "LWSMF_COMPAT_DLSITE_SAVE_DIR contained no SaveData??.sav files");
+
+        foreach (string slotFile in slotFiles)
+        {
+            byte[] raw = File.ReadAllBytes(slotFile);
+            (ISaveFormatAdapter? adapter, SaveProbeResult probe) = SaveFormatRegistry.Probe(
+                raw, new SaveProbeContext { FileName = Path.GetFileName(slotFile) });
+            Assert.NotNull(adapter);
+            Assert.Equal(SaveFormatIds.DlsiteWolf, adapter!.FormatId);
+            Assert.Equal(SaveMatch.Exact, probe.Match);
+            Assert.InRange(probe.SourceVersion ?? 0, LegacySaveExporter.Dlsite141FileVersion,
+                LegacySaveExporter.DlsiteFileVersion);
+
+            SaveImportResult imported = adapter.Import(raw,
+                new SaveImportContext { FileName = Path.GetFileName(slotFile), SlotIndex = 1 });
+            Assert.True(imported.Ok, imported.Error);
+            Assert.NotNull(imported.State);
+
+            foreach (string formatId in new[]
+                     { SaveFormatIds.NativeJson, SaveFormatIds.SteamWolf, SaveFormatIds.DlsiteWolf, SaveFormatIds.HboxRmmv })
+            {
+                ISaveFormatAdapter exportAdapter = SaveFormatRegistry.GetById(formatId)!;
+                SaveExportResult exported = exportAdapter.Export(imported.State!, new SaveExportContext { SlotNumber = 1 });
+                Assert.True(exported.Ok, exported.Error);
+
+                (ISaveFormatAdapter? reProbeAdapter, SaveProbeResult reProbe) = SaveFormatRegistry.Probe(
+                    exported.Payload, new SaveProbeContext { FileName = "save_01.json" });
+                Assert.NotNull(reProbeAdapter);
+                Assert.Equal(formatId, reProbeAdapter!.FormatId);
+                Assert.Equal(SaveMatch.Exact, reProbe.Match);
+
+                SaveImportResult reimported = exportAdapter.Import(exported.Payload,
+                    new SaveImportContext { FileName = "save_01.json", SlotIndex = 1 });
+                Assert.True(reimported.Ok, reimported.Error);
+                Assert.NotNull(reimported.State);
+            }
+        }
+
+        string systemFile = Path.Combine(saveDir, "system.sav");
+        if (File.Exists(systemFile))
+        {
+            byte[] raw = File.ReadAllBytes(systemFile);
+            (ISaveFormatAdapter? adapter, SaveProbeResult probe) = SaveFormatRegistry.Probe(
+                raw, new SaveProbeContext { FileName = "system.sav" });
+            Assert.NotNull(adapter);
+            Assert.Equal(SaveFormatIds.DlsiteWolf, adapter!.FormatId);
+            Assert.True(probe.IsSystem, "lowercase system.sav must be detected as a system save");
+            SaveImportResult imported = adapter.Import(raw,
+                new SaveImportContext { FileName = "system.sav", IsSystem = true });
+            Assert.True(imported.Ok, imported.Error);
+            Assert.NotNull(imported.State);
+        }
+    }
+
+    [Fact]
+    public void ExportedNativeJson_ReimportsFromOriginalSaveAreaLayout()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), "lwsmf-compat-" + Guid.NewGuid().ToString("N"));
+        string originalSaveArea = Path.Combine(tempRoot, "Save");
+        string exportedArea = Path.Combine(tempRoot, "Exported");
+        Directory.CreateDirectory(originalSaveArea);
+        Directory.CreateDirectory(exportedArea);
+
+        try
+        {
+            SaveState source = SampleState(2);
+            string originalPath = Path.Combine(originalSaveArea, "save_02.json");
+            File.WriteAllBytes(originalPath, SaveCodec.ToBytes(source));
+            byte[] originalBytes = File.ReadAllBytes(originalPath);
+
+            SaveState loaded = SaveCodec.Read(originalPath)!;
+            Assert.NotNull(loaded);
+            SaveExportResult exported = SaveFormatRegistry.NativeJson.Export(loaded, new SaveExportContext { SlotNumber = 2 });
+            Assert.True(exported.Ok, exported.Error);
+
+            string exportedPath = Path.Combine(exportedArea, "save_02.json");
+            File.WriteAllBytes(exportedPath, exported.Payload);
+            SaveImportResult imported = SaveFormatRegistry.NativeJson.Import(
+                File.ReadAllBytes(exportedPath), new SaveImportContext { FileName = "save_02.json", SlotIndex = 2 });
+
+            Assert.True(imported.Ok, imported.Error);
+            Assert.NotNull(imported.State);
+            Assert.Equal(source.PlayFrames, imported.State!.PlayFrames);
+            Assert.Equal(source.Vars, imported.State.Vars);
+            Assert.Equal(originalBytes, File.ReadAllBytes(originalPath));
+        }
+        finally
+        {
+            Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void BatchExport_WolfAndHboxFiles_ReimportAfterBeingPlacedInSaveArea()
+    {
+        SaveState source = SampleState(6);
+        string tempRoot = Path.Combine(Path.GetTempPath(), "lwsmf-compat-" + Guid.NewGuid().ToString("N"));
+        string saveArea = Path.Combine(tempRoot, "Save");
+        Directory.CreateDirectory(saveArea);
+
+        try
+        {
+            foreach (string formatId in new[]
+                     {
+                         SaveFormatIds.SteamWolf, SaveFormatIds.DlsiteWolf, SaveFormatIds.HboxRmmv
+                     })
+            {
+                string subDir = Path.Combine(saveArea, formatId.Replace('.', '_'));
+                Directory.CreateDirectory(subDir);
+                string fileName = formatId == SaveFormatIds.HboxRmmv ? "file1.rpgsave" : "SaveData01.sav";
+                string exportedPath = Path.Combine(subDir, fileName);
+
+                ISaveFormatAdapter adapter = SaveFormatRegistry.GetById(formatId)!;
+                SaveExportResult exported = adapter.Export(source, new SaveExportContext { SlotNumber = 1 });
+                Assert.True(exported.Ok, exported.Error);
+                File.WriteAllBytes(exportedPath, exported.Payload);
+
+                byte[] fromSaveArea = File.ReadAllBytes(exportedPath);
+                (ISaveFormatAdapter? probedAdapter, SaveProbeResult probe) = SaveFormatRegistry.Probe(
+                    fromSaveArea, new SaveProbeContext { FileName = fileName });
+                Assert.NotNull(probedAdapter);
+                Assert.Equal(formatId, probedAdapter!.FormatId);
+                Assert.Equal(SaveMatch.Exact, probe.Match);
+
+                SaveImportResult imported = adapter.Import(fromSaveArea,
+                    new SaveImportContext { SlotIndex = 1, FileName = fileName });
+                Assert.True(imported.Ok, imported.Error);
+                Assert.NotNull(imported.State);
+                Assert.Equal(source.PlayFrames, imported.State!.PlayFrames);
+                Assert.Equal(SaveState.SchemaVersionNumber, imported.State.SchemaVersion);
+            }
+
+            Assert.Equal(3, Directory.GetFiles(saveArea, "*", SearchOption.AllDirectories).Length);
+        }
+        finally
+        {
+            Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void OriginalSteamSave_ExportFormats_ReimportFromRestoredSaveArea()
+    {
+        string? sourceDir = Environment.GetEnvironmentVariable("LWSMF_COMPAT_RETAIL_SAVE_DIR");
+        if (string.IsNullOrWhiteSpace(sourceDir) || !Directory.Exists(sourceDir))
+        {
+            return;
+        }
+
+        string sourcePath = Path.Combine(sourceDir, "SaveData01.sav");
+        if (!File.Exists(sourcePath))
+        {
+            sourcePath = Directory.EnumerateFiles(sourceDir, "SaveData??.sav").OrderBy(path => path).FirstOrDefault() ?? "";
+        }
+        Assert.False(string.IsNullOrEmpty(sourcePath), "no retail SaveData??.sav source found");
+
+        byte[] originalBytes = File.ReadAllBytes(sourcePath);
+        SaveImportResult imported = SaveFormatRegistry.SteamWolf.Import(originalBytes,
+            new SaveImportContext { FileName = Path.GetFileName(sourcePath), SlotIndex = 1 });
+        Assert.True(imported.Ok, imported.Error);
+        Assert.NotNull(imported.State);
+
+        string saveArea = Path.Combine(Path.GetTempPath(), "lwsmf-compat-" + Guid.NewGuid().ToString("N"), "Save");
+        Directory.CreateDirectory(saveArea);
+        try
+        {
+            foreach ((string formatId, string fileName) in new[]
+                     {
+                         (SaveFormatIds.SteamWolf, "SaveData01.sav"),
+                         (SaveFormatIds.DlsiteWolf, "SaveData01.sav"),
+                         (SaveFormatIds.HboxRmmv, "file1.rpgsave"),
+                         (SaveFormatIds.NativeJson, "save_01.json"),
+                     })
+            {
+                ISaveFormatAdapter adapter = SaveFormatRegistry.GetById(formatId)!;
+                SaveExportResult exported = adapter.Export(imported.State!, new SaveExportContext { SlotNumber = 1 });
+                Assert.True(exported.Ok, exported.Error);
+
+                string exportedPath = Path.Combine(saveArea, fileName);
+                File.WriteAllBytes(exportedPath, exported.Payload);
+                byte[] fromSaveArea = File.ReadAllBytes(exportedPath);
+
+                (ISaveFormatAdapter? probedAdapter, SaveProbeResult probe) = SaveFormatRegistry.Probe(
+                    fromSaveArea, new SaveProbeContext { FileName = fileName });
+                Assert.NotNull(probedAdapter);
+                Assert.Equal(formatId, probedAdapter!.FormatId);
+                Assert.Equal(SaveMatch.Exact, probe.Match);
+
+                SaveImportResult reimported = adapter.Import(fromSaveArea,
+                    new SaveImportContext { FileName = fileName, SlotIndex = 1 });
+                Assert.True(reimported.Ok, reimported.Error);
+                Assert.NotNull(reimported.State);
+                Assert.Equal(SaveState.SchemaVersionNumber, reimported.State!.SchemaVersion);
+            }
+
+            Assert.Equal(originalBytes, File.ReadAllBytes(sourcePath));
+        }
+        finally
+        {
+            Directory.Delete(Directory.GetParent(saveArea)!.FullName, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void HboxDiscoverySave_ExportsToAllFormats_AndReimports()
+    {
+        string? sourceRoot = Environment.GetEnvironmentVariable("LWSMF_COMPAT_HBOX_SAVE_DIR");
+        string hboxPath = "";
+        if (!string.IsNullOrWhiteSpace(sourceRoot) && Directory.Exists(sourceRoot))
+        {
+            hboxPath = Directory.EnumerateFiles(sourceRoot, "file1.rpgsave").FirstOrDefault() ?? "";
+        }
+        if (string.IsNullOrEmpty(hboxPath))
+        {
+            return;
+        }
+
+        byte[] raw = File.ReadAllBytes(hboxPath);
+        (ISaveFormatAdapter? probeAdapter, SaveProbeResult probe) = SaveFormatRegistry.Probe(
+            raw, new SaveProbeContext { FileName = "file1.rpgsave" });
+        Assert.NotNull(probeAdapter);
+        Assert.Equal(SaveFormatIds.HboxRmmv, probeAdapter!.FormatId);
+        Assert.Equal(SaveMatch.Exact, probe.Match);
+
+        SaveImportResult imported = SaveFormatRegistry.HboxRmmv.Import(raw,
+            new SaveImportContext { FileName = "file1.rpgsave", SlotIndex = 1 });
+        Assert.True(imported.Ok, imported.Error);
+        Assert.NotNull(imported.State);
+
+        foreach (string formatId in new[]
+                 { SaveFormatIds.NativeJson, SaveFormatIds.SteamWolf, SaveFormatIds.DlsiteWolf, SaveFormatIds.HboxRmmv })
+        {
+            ISaveFormatAdapter adapter = SaveFormatRegistry.GetById(formatId)!;
+            SaveExportResult exported = adapter.Export(imported.State!, new SaveExportContext { SlotNumber = 1 });
+            Assert.True(exported.Ok, exported.Error);
+
+            (ISaveFormatAdapter? reProbeAdapter, SaveProbeResult reProbe) = SaveFormatRegistry.Probe(
+                exported.Payload, new SaveProbeContext { FileName = "save_01.json" });
+            Assert.NotNull(reProbeAdapter);
+            Assert.Equal(formatId, reProbeAdapter!.FormatId);
+            Assert.Equal(SaveMatch.Exact, reProbe.Match);
+
+            SaveImportResult reimported = adapter.Import(exported.Payload,
+                new SaveImportContext { FileName = "save_01.json", SlotIndex = 1 });
+            Assert.True(reimported.Ok, reimported.Error);
+            Assert.NotNull(reimported.State);
+            Assert.Equal(SaveState.SchemaVersionNumber, reimported.State!.SchemaVersion);
+        }
+
+        Assert.Equal(raw, File.ReadAllBytes(hboxPath));
+    }
+
+    [Fact]
+    public void CrossVersionMatrix_ImportRealSaves_ExportOtherFormats_AndReimport()
+    {
+        var inputs = new (string Label, string? Env, string FileName, string ExpectedSourceFormat)[]
+        {
+            ("steam", "LWSMF_COMPAT_RETAIL_SAVE_DIR", "SaveData01.sav", SaveFormatIds.SteamWolf),
+            ("dlsite", "LWSMF_COMPAT_DLSITE_SAVE_DIR", "SaveData02.sav", SaveFormatIds.DlsiteWolf),
+            ("hbox", "LWSMF_COMPAT_HBOX_SAVE_DIR", "file1.rpgsave", SaveFormatIds.HboxRmmv),
+        };
+        string[] targets = [SaveFormatIds.NativeJson, SaveFormatIds.SteamWolf, SaveFormatIds.DlsiteWolf, SaveFormatIds.HboxRmmv];
+        string? outputDir = Environment.GetEnvironmentVariable("LWSMF_COMPAT_CROSS_OUTPUT_DIR");
+        if (!string.IsNullOrWhiteSpace(outputDir))
+        {
+            Directory.CreateDirectory(outputDir);
+        }
+
+        foreach ((string label, string? env, string fileName, string expectedSourceFormat) in inputs)
+        {
+            string? sourceDir = env == null ? null : Environment.GetEnvironmentVariable(env);
+            if (string.IsNullOrWhiteSpace(sourceDir) || !Directory.Exists(sourceDir))
+            {
+                continue;
+            }
+
+            string sourcePath = Directory.EnumerateFiles(sourceDir, fileName, SearchOption.AllDirectories).FirstOrDefault() ?? "";
+            if (string.IsNullOrEmpty(sourcePath))
+            {
+                continue;
+            }
+
+            byte[] raw = File.ReadAllBytes(sourcePath);
+            (ISaveFormatAdapter? sourceAdapter, SaveProbeResult sourceProbe) = SaveFormatRegistry.Probe(
+                raw, new SaveProbeContext { FileName = fileName });
+            Assert.NotNull(sourceAdapter);
+            Assert.Equal(expectedSourceFormat, sourceAdapter!.FormatId);
+            Assert.Equal(SaveMatch.Exact, sourceProbe.Match);
+
+            SaveImportResult baseImport = sourceAdapter.Import(raw,
+                new SaveImportContext { FileName = fileName, SlotIndex = 1 });
+            Assert.True(baseImport.Ok, $"{label}: {baseImport.Error}");
+            Assert.NotNull(baseImport.State);
+
+            foreach (string targetFormat in targets)
+            {
+                ISaveFormatAdapter exportAdapter = SaveFormatRegistry.GetById(targetFormat)!;
+                SaveExportResult exported = exportAdapter.Export(baseImport.State!, new SaveExportContext { SlotNumber = 1 });
+                Assert.True(exported.Ok, $"{label}->{targetFormat}: {exported.Error}");
+
+                if (!string.IsNullOrWhiteSpace(outputDir))
+                {
+                    string extension = targetFormat switch
+                    {
+                        SaveFormatIds.NativeJson => "json",
+                        SaveFormatIds.HboxRmmv => "rpgsave",
+                        _ => "sav",
+                    };
+                    string outputPath = Path.Combine(outputDir, $"{label}_to_{targetFormat}.{extension}");
+                    File.WriteAllBytes(outputPath, exported.Payload);
+                }
+
+                (ISaveFormatAdapter? reProbeAdapter, SaveProbeResult reProbe) = SaveFormatRegistry.Probe(
+                    exported.Payload, new SaveProbeContext { FileName = "save_01.json" });
+                Assert.NotNull(reProbeAdapter);
+                Assert.Equal(targetFormat, reProbeAdapter!.FormatId);
+                Assert.Equal(SaveMatch.Exact, reProbe.Match);
+
+                SaveImportResult reimported = reProbeAdapter.Import(exported.Payload,
+                    new SaveImportContext { FileName = "save_01.json", SlotIndex = 1 });
+                Assert.True(reimported.Ok, $"{label}->{targetFormat}: {reimported.Error}");
+                Assert.NotNull(reimported.State);
+                Assert.Equal(SaveState.SchemaVersionNumber, reimported.State!.SchemaVersion);
+                Assert.Equal(baseImport.State!.PlayFrames, reimported.State.PlayFrames);
+            }
+        }
+    }
+
+    private static string WriteSyntheticDatabaseJson(string dir)
+    {
+        string dbPath = Path.Combine(dir, "database.json");
+        const string json = """
+        {
+          "cdata": {
+            "types": [
+              {
+                "data_id_method": 1,
+                "fields": [
+                  { "index": 0, "kind": "str", "raw": 2000 },
+                  { "index": 0, "kind": "num", "raw": 1000 },
+                  { "index": 1, "kind": "str", "raw": 2001 }
+                ],
+                "row_count": 2,
+                "rows": [
+                  { "numbers": [11], "strings": ["hero", "face_a.png"] },
+                  { "numbers": [22], "strings": ["sister", "face_b.png"] }
+                ]
+              },
+              {
+                "data_id_method": 2,
+                "fields": [
+                  { "index": 0, "kind": "num", "raw": 1000 },
+                  { "index": 1, "kind": "num", "raw": 1001 }
+                ],
+                "row_count": 2,
+                "rows": [
+                  { "numbers": [101, 202], "strings": [] },
+                  { "numbers": [303, 404], "strings": [] }
+                ]
+              },
+              {
+                "data_id_method": 20002,
+                "fields": [
+                  { "index": 0, "kind": "num", "raw": 1000 },
+                  { "index": 0, "kind": "str", "raw": 2000 }
+                ],
+                "row_count": 1,
+                "rows": [
+                  { "numbers": [77], "strings": ["untouched_base"] }
+                ]
+              }
+            ]
+          },
+          "database": { "types": [] },
+          "system": { "types": [] }
+        }
+        """;
+        File.WriteAllText(dbPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        return dbPath;
+    }
+
+    private sealed record ParsedWolfExport(
+        byte HeaderUtf8Flag,
+        string Title,
+        ushort FileVersion,
+        int VarRowCount,
+        int[] VarRowLengths,
+        int StrVarCount,
+        List<string> StrVars,
+        List<(int Id, byte IsText, byte IsWin, string Name, int[] Vars61To63, int[] Vars85To89)> Pictures,
+        List<(int DataIdMethod, uint[] FieldCfg, int RowCount, List<int[]> NumRows, List<string[]> StrRows)> VarDbTables);
+
+    private static byte[] DecryptWolfPayload(byte[] encrypted)
+    {
+        byte[] buf = (byte[])encrypted.Clone();
+        byte[] seeds = [buf[0], buf[3], buf[9]];
+        int[] steps = [1, 2, 5];
+        for (int p = 0; p < 3; p++)
+        {
+            uint state = seeds[p];
+            int step = steps[p];
+            for (int at = 0x14; at < buf.Length; at += step)
+            {
+                state = unchecked(state * 214013u + 2531011u);
+                uint rnd = (state >> 16) & 0x7FFFu;
+                buf[at] ^= (byte)((rnd >> 12) & 0xFFu);
+            }
+        }
+        return buf;
+    }
+
+    private static ParsedWolfExport InspectExportedWolfSav(byte[] encrypted)
+    {
+        byte[] dec = DecryptWolfPayload(encrypted);
+        Assert.Equal((byte)0x19, dec[0x14]);
+        Assert.Equal((byte)0x19, dec[^1]);
+        byte expectedChecksum = 0;
+        for (int i = 0x14; i < dec.Length; i++) expectedChecksum = unchecked((byte)(expectedChecksum + dec[i]));
+        Assert.Equal(expectedChecksum, encrypted[2]);
+
+        using var ms = new MemoryStream(dec, 0x14, dec.Length - 0x14, writable: false);
+        using var br = new BinaryReader(ms, Encoding.UTF8);
+
+        static string ReadMemStr(BinaryReader r, int width)
+        {
+            int len = width == 2 ? r.ReadUInt16() : checked((int)r.ReadUInt32());
+            byte[] raw = len > 0 ? r.ReadBytes(len) : Array.Empty<byte>();
+            int end = raw.Length;
+            while (end > 0 && raw[end - 1] == 0) end--;
+            return Encoding.UTF8.GetString(raw, 0, end);
+        }
+
+        static void SkipObject(BinaryReader r)
+        {
+            r.ReadBytes(16 + 1 + 4);
+            ReadMemStr(r, 2);
+            r.ReadBytes(8 + 2);
+            for (int s = 0; s < 2; s++)
+            {
+                r.ReadBytes(6);
+                uint cnt = r.ReadUInt32();
+                if (cnt < 0x8000_0000u)
+                {
+                    for (uint i = 0; i < cnt; i++)
+                    {
+                        r.ReadByte();
+                        uint sub = r.ReadUInt32();
+                        r.ReadBytes(checked((int)sub * 4));
+                    }
+                }
+            }
+            r.ReadBytes(12 + 3);
+            uint c1 = r.ReadUInt32();
+            if (c1 < 0x8000_0000u) r.ReadBytes(checked((int)c1 * 4));
+            r.ReadBytes(2 + 16 + 4 + 12);
+            ushort sc = r.ReadUInt16();
+            if ((sc & 0x8000) == 0)
+            {
+                for (ushort i = 0; i < sc; i++) ReadMemStr(r, 4);
+            }
+            r.ReadBytes(4 + 1 + 16);
+        }
+
+        Assert.Equal((byte)0x19, br.ReadByte());
+        string title = ReadMemStr(br, 2);
+        ushort fileVer = br.ReadUInt16();
+
+        // Part1
+        br.ReadBytes(12);
+        uint mw = br.ReadUInt32();
+        uint mh = br.ReadUInt32();
+        uint sent = br.ReadUInt32();
+        if (sent != uint.MaxValue) br.ReadBytes(checked((int)(mw * mh * 3 - 1) * 4));
+        ReadMemStr(br, 4);
+        for (int i = 0; i < 31; i++) ReadMemStr(br, 4);
+        uint bmCnt = br.ReadUInt32();
+        if (bmCnt < 0x8000_0000u) br.ReadBytes(checked((int)bmCnt * 4));
+        uint p1ObjCnt = br.ReadUInt32();
+        if (p1ObjCnt < 0x8000_0000u) for (uint i = 0; i < p1ObjCnt; i++) SkipObject(br);
+        br.ReadBytes(44);
+        uint p1V3Cnt = br.ReadUInt32();
+        if (p1V3Cnt < 0x8000_0000u) br.ReadBytes(checked((int)p1V3Cnt * 4));
+
+        // Part2
+        br.ReadBytes(2 + 19 * 4 + 6 + 4 + 6 + 9 * 4 + 1 + 2 + 8 + 8 + 12 + 1 + 4 + 8);
+        br.ReadBytes(9);
+        uint b100V1 = br.ReadUInt32();
+        if (b100V1 < 0x8000_0000u) br.ReadBytes(checked((int)b100V1 * 4));
+        uint b100V2 = br.ReadUInt32();
+        if (b100V2 < 0x8000_0000u) br.ReadBytes(checked((int)b100V2 * 4));
+        br.ReadBytes(11 * 4 + 2);
+        ReadMemStr(br, 2);
+        ReadMemStr(br, 2);
+        br.ReadBytes(4 + 12);
+        for (int a = 0; a < 2; a++) { ReadMemStr(br, 2); br.ReadBytes(12); }
+        ReadMemStr(br, 2); ReadMemStr(br, 2); br.ReadByte();
+        br.ReadByte();
+        for (int m = 0; m < 3; m++) ReadMemStr(br, 2);
+        br.ReadBytes(9 * 4); br.ReadBytes(16); br.ReadBytes(2);
+        br.ReadBytes(32 * 4);
+        ReadMemStr(br, 4);
+        uint mds2Cnt = br.ReadUInt32();
+        if (mds2Cnt < 0x8000_0000u) for (uint i = 0; i < mds2Cnt; i++) ReadMemStr(br, 4);
+        if (fileVer >= LegacySaveExporter.Dlsite141FileVersion)
+        {
+            br.ReadBytes(fileVer >= LegacySaveExporter.DlsiteFileVersion
+                ? LegacySaveExporter.TrailerLen142
+                : LegacySaveExporter.TrailerLen141);
+        }
+
+        // Part3
+        br.ReadUInt32();
+        uint mapEvGroups = br.ReadUInt32();
+        if (mapEvGroups < 0x8000_0000u)
+        {
+            for (uint g = 0; g < mapEvGroups; g++)
+            {
+                uint gc = br.ReadUInt32();
+                if (gc >= 0x8000_0000u) continue;
+                for (uint e = 0; e < gc; e++)
+                {
+                    byte per = br.ReadByte();
+                    br.ReadBytes(per * 4);
+                }
+            }
+        }
+        int varRowCount = checked((int)br.ReadUInt32());
+        int[] varRowLengths = new int[varRowCount];
+        for (int rIdx = 0; rIdx < varRowCount; rIdx++)
+        {
+            int len = checked((int)br.ReadUInt32());
+            varRowLengths[rIdx] = len;
+            br.ReadBytes(len * 4);
+        }
+        int strVarCount = checked((int)br.ReadUInt32());
+        var strVars = new List<string>(strVarCount);
+        for (int i = 0; i < strVarCount; i++) strVars.Add(ReadMemStr(br, 4));
+        uint cselfNumGroups = br.ReadUInt32();
+        for (uint g = 0; g < cselfNumGroups; g++) { byte lc = br.ReadByte(); br.ReadBytes(lc * 4); }
+        uint cselfStrGroups = br.ReadUInt32();
+        for (uint g = 0; g < cselfStrGroups; g++) { byte sc = br.ReadByte(); for (int k = 0; k < sc; k++) ReadMemStr(br, 4); }
+
+        // Part4
+        SkipObject(br);
+        uint p4ObjCnt = br.ReadUInt32();
+        if (p4ObjCnt < 0x8000_0000u) for (uint i = 0; i < p4ObjCnt; i++) SkipObject(br);
+        br.ReadBytes(2);
+        uint p4V2 = br.ReadUInt32();
+        if (p4V2 < 0x8000_0000u) br.ReadBytes(checked((int)p4V2 * 4));
+        uint p4V3 = br.ReadUInt32();
+        if (p4V3 < 0x8000_0000u) br.ReadBytes(checked((int)p4V3 * 8));
+
+        // Part5
+        ushort picCnt = br.ReadUInt16();
+        var pics = new List<(int, byte, byte, string, int[], int[])>();
+        if ((picCnt & 0x8000) == 0)
+        {
+            for (int p = 0; p < picCnt; p++)
+            {
+                int pid = br.ReadInt32();
+                br.ReadBytes(4);
+                byte isText = br.ReadByte();
+                byte isWin = br.ReadByte();
+                string nm = ReadMemStr(br, 2);
+                br.ReadBytes((12 + 6 + 18) * 4 + 3 + (4 + 4 + 4 + 5 + 6 + 6) * 4);
+                int[] v61 = [br.ReadInt32(), br.ReadInt32(), br.ReadInt32()];
+                br.ReadBytes(21 * 4);
+                int[] v85 = [br.ReadInt32(), br.ReadInt32(), br.ReadInt32(), br.ReadInt32(), br.ReadInt32()];
+                uint subCnt = br.ReadUInt32();
+                if (subCnt < 0x8000_0000u)
+                {
+                    for (uint s = 0; s < subCnt; s++)
+                    {
+                        uint sl = br.ReadUInt32();
+                        if (sl < 0x8000_0000u) br.ReadBytes(checked((int)sl * 4));
+                    }
+                }
+                br.ReadBytes(7 * 4);
+                pics.Add((pid, isText, isWin, nm, v61, v85));
+            }
+        }
+
+        // VarDb
+        Assert.Equal((byte)0x6F, br.ReadByte());
+        uint typeCount = br.ReadUInt32();
+        var tables = new List<(int, uint[], int, List<int[]>, List<string[]>)>();
+        for (uint t = 0; t < typeCount; t++)
+        {
+            Assert.Equal(-2, br.ReadInt32());
+            int dataIdMethod = br.ReadInt32();
+            int fc = checked((int)br.ReadUInt32());
+            uint[] cfg = new uint[fc];
+            int numCols = 0;
+            int strCols = 0;
+            for (int k = 0; k < fc; k++)
+            {
+                cfg[k] = br.ReadUInt32();
+                if (cfg[k] >= 2000u) strCols++;
+                else numCols++;
+            }
+            int rc = checked((int)br.ReadUInt32());
+            var numRows = new List<int[]>(rc);
+            var strRows = new List<string[]>(rc);
+            for (int row = 0; row < rc; row++)
+            {
+                int[] nums = new int[numCols];
+                for (int k = 0; k < numCols; k++) nums[k] = br.ReadInt32();
+                string[] strs = new string[strCols];
+                for (int k = 0; k < strCols; k++) strs[k] = ReadMemStr(br, 4);
+                numRows.Add(nums);
+                strRows.Add(strs);
+            }
+            tables.Add((dataIdMethod, cfg, rc, numRows, strRows));
+        }
+
+        Assert.Equal((byte)0, br.ReadByte());
+        Assert.Equal((byte)0x19, br.ReadByte());
+        Assert.Equal(ms.Length, ms.Position);
+
+        return new ParsedWolfExport(encrypted[6], title, fileVer, varRowCount, varRowLengths, strVarCount, strVars, pics, tables);
+    }
+
+    [Theory]
+    [InlineData(SaveFormatIds.SteamWolf, LegacySaveExporter.SteamFileVersion, LegacySaveExporter.DefaultSteamTitle, false)]
+    [InlineData(SaveFormatIds.DlsiteWolf, LegacySaveExporter.DlsiteFileVersion, LegacySaveExporter.DefaultDlsiteTitle, false)]
+    [InlineData(SaveFormatIds.SteamWolf, LegacySaveExporter.SteamFileVersion, LegacySaveExporter.DefaultSteamTitle, true)]
+    [InlineData(SaveFormatIds.DlsiteWolf, LegacySaveExporter.DlsiteFileVersion, LegacySaveExporter.DefaultDlsiteTitle, true)]
+    public void ExportedWolfSlot_WithGameDatabase_EmitsFullVarDbSchemaAndRetailLayout(
+        string formatId,
+        ushort expectedVersion,
+        string expectedTitle,
+        bool simulateHboxSource)
+    {
+        string tempDir = AuditTestFixtures.CreateTempDir("wolf_export_schema");
+        try
+        {
+            string dbPath = WriteSyntheticDatabaseJson(tempDir);
+            GameDatabase? db = GameDatabase.Load(dbPath);
+            Assert.NotNull(db);
+            Assert.Equal(3, db!.CDataTableCount);
+
+            SaveState state = SampleState(2);
+            if (simulateHboxSource)
+            {
+                state.SourceFormat = SaveFormatIds.HboxRmmv;
+                state.DbOverlays = null;
+                state.StrVars = new List<string>();
+                state.SelfVars = new List<EventSelfVars>();
+                state.Pictures = new List<SavedPicture>();
+                state.Vars[64] = 0;
+                state.Vars[65] = 0;
+                state.Vars[69] = 0;
+            }
+            else
+            {
+                state.DbOverlays = new SavedDbOverlays
+                {
+                    Nums = [new SavedDbNumCell { Container = (int)DbContainer.CData, Type = 0, Row = 0, Column = 1, Value = 999 }],
+                    Texts = [new SavedDbTextCell { Container = (int)DbContainer.CData, Type = 0, Row = 1, Column = 0, Value = "imouto_override" }],
+                };
+                state.Pictures =
+                [
+                    new SavedPicture { Number = 10, Kind = 0, File = "cg/bg_01_home_d.jpg", Args = [0, 1, 1, 1, 255, 0, 0, 100, 0] },
+                    new SavedPicture { Number = 11, Kind = 2, Text = "hello", Args = [0, 1, 1, 1, 255, 10, 20, 100, 0] },
+                    new SavedPicture { Number = 999, Kind = 4, File = "<SQUARE>", Args = [0, 100, 50, 1, 0, 0, 0, 100, 0] },
+                    new SavedPicture { Number = 1993, Kind = 4, File = "<GRADX-444-000>", Args = [0, 215, 4, 1, 255, 530, 58, 40, 0] },
+                    new SavedPicture { Number = 1994, Kind = 4, File = "<SQUARE><FRAME>", Args = [0, 470, 8, 1, 255, 512, 60, 100, 0] },
+                    new SavedPicture { Number = 1995, Kind = 4, File = "<GRADY-779-000>", Args = [0, 20, 40, 1, 255, 10, 10, 100, 0] },
+                    new SavedPicture { Number = 1996, Kind = 4, File = "<CIRCLE>", Args = [0, 20, 20, 1, 255, 10, 10, 100, 0] },
+                    new SavedPicture { Number = 36000, Kind = 4, File = "BalloonBase_CafeLatte/base.png", Args = [0, 100, 50, 1, 0, 0, 0, 100, 0] },
+                ];
+            }
+
+            ISaveFormatAdapter adapter = SaveFormatRegistry.GetById(formatId)!;
+            SaveExportResult exported = adapter.Export(state, new SaveExportContext
+            {
+                Database = db,
+                SlotNumber = 2,
+                Title = "LWSMF Save 02",
+            });
+            Assert.True(exported.Ok, exported.Error);
+
+            ParsedWolfExport parsed = InspectExportedWolfSav(exported.Payload);
+            Assert.Equal((byte)0x55, parsed.HeaderUtf8Flag);
+            Assert.Equal(expectedTitle, parsed.Title);
+            Assert.Equal(expectedVersion, parsed.FileVersion);
+            Assert.Equal(10, parsed.VarRowCount);
+            Assert.Equal([800, 4, 7, 4, 1, 1, 1, 6, 1, 10], parsed.VarRowLengths);
+            Assert.True(parsed.StrVarCount >= LegacySaveExporter.RetailStrVarCount);
+
+            // VarDb must contain all 3 CDataBase tables with exact data_id_method and cfg[k] >= 1000.
+            Assert.Equal(3, parsed.VarDbTables.Count);
+            Assert.Equal(1, parsed.VarDbTables[0].DataIdMethod);
+            Assert.Equal([2000u, 1000u, 2001u], parsed.VarDbTables[0].FieldCfg);
+            Assert.Equal(2, parsed.VarDbTables[0].RowCount);
+            Assert.Equal(2, parsed.VarDbTables[1].DataIdMethod);
+            Assert.Equal([1000u, 1001u], parsed.VarDbTables[1].FieldCfg);
+            Assert.Equal(2, parsed.VarDbTables[1].RowCount);
+            Assert.Equal([101, 202], parsed.VarDbTables[1].NumRows[0]);
+            Assert.Equal(20002, parsed.VarDbTables[2].DataIdMethod);
+            Assert.Equal([1000u, 2000u], parsed.VarDbTables[2].FieldCfg);
+            Assert.Equal(1, parsed.VarDbTables[2].RowCount);
+            Assert.Equal(77, parsed.VarDbTables[2].NumRows[0][0]);
+            Assert.Equal("untouched_base", parsed.VarDbTables[2].StrRows[0][0]);
+            foreach (var table in parsed.VarDbTables)
+            {
+                Assert.All(table.FieldCfg, cfgVal => Assert.True(cfgVal >= 1000u, $"invalid cfg entry {cfgVal} < 1000"));
+            }
+
+            if (simulateHboxSource)
+            {
+                Assert.Equal(11, parsed.VarDbTables[0].NumRows[0][0]);
+                Assert.Equal("save/system.sav", parsed.StrVars[8]);
+                Assert.Equal("save/system2.sav", parsed.StrVars[10]);
+
+                LegacySaveImporter.SlotResult reimp = LegacySaveImporter.ImportBytes(exported.Payload, 2, rejectBadChecksum: true, "SaveData02.sav");
+                Assert.Equal(1, reimp.Recovered.Variables["69"]);
+                Assert.True(reimp.Recovered.MapEventSelfVars.TryGetValue(1, out var map1)
+                    && map1 != null
+                    && map1.TryGetValue(0, out int[]? ev0)
+                    && ev0 != null
+                    && ev0.Length > 0
+                    && ev0[0] == 1);
+            }
+            else
+            {
+                Assert.Equal(999, parsed.VarDbTables[0].NumRows[0][0]);
+                Assert.Equal("imouto_override", parsed.VarDbTables[0].StrRows[1][0]);
+
+                var byId = parsed.Pictures.ToDictionary(p => p.Id);
+                Assert.Equal([-1, -1, 1], byId[10].Vars61To63);
+                Assert.Equal([0, 1, 0, 100, 100], byId[10].Vars85To89);
+                Assert.Equal(-1, byId[11].Vars85To89[0]);
+                Assert.Equal(-1, byId[11].Vars85To89[1]);
+                Assert.Equal([0, -1, 1], byId[999].Vars61To63);
+                Assert.Equal([-1, -1, 0, 0, -1], byId[999].Vars85To89);
+                Assert.Equal([4, 444000, 1], byId[1993].Vars61To63);
+                Assert.Equal([-1, -1, 0, 0, -1], byId[1993].Vars85To89);
+                Assert.Equal([0, -1, 0], byId[1994].Vars61To63);
+                Assert.Equal([5, 779000, 1], byId[1995].Vars61To63);
+                Assert.Equal([1, -1, 1], byId[1996].Vars61To63);
+                Assert.Equal([-1, -1, 1], byId[36000].Vars61To63);
+                Assert.Equal([0, 1, 0, 100, 100], byId[36000].Vars85To89);
+            }
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(LegacySaveExporter.SteamFileVersion, LegacySaveExporter.DefaultSteamTitle)]
+    [InlineData(LegacySaveExporter.DlsiteFileVersion, LegacySaveExporter.DefaultDlsiteTitle)]
+    public void ExportSystemState_WithGameDatabase_EmitsCompleteVarDbWithoutPictures(
+        ushort targetVersion,
+        string expectedTitle)
+    {
+        string tempDir = AuditTestFixtures.CreateTempDir("wolf_export_system");
+        try
+        {
+            GameDatabase? db = GameDatabase.Load(WriteSyntheticDatabaseJson(tempDir));
+            Assert.NotNull(db);
+
+            SaveState sysState = SampleState(1);
+            sysState.Pictures = [new SavedPicture { Number = 10, Kind = 0, File = "cg/bg_01_home_d.jpg", Args = [0, 1, 1, 1, 255, 0, 0, 100, 0] }];
+
+            byte[] encoded = LegacySaveExporter.ExportSystemState(sysState, "LWSMF System", targetVersion, db);
+            ParsedWolfExport parsed = InspectExportedWolfSav(encoded);
+
+            Assert.Equal((byte)0x55, parsed.HeaderUtf8Flag);
+            Assert.Equal(expectedTitle, parsed.Title);
+            Assert.Equal(targetVersion, parsed.FileVersion);
+            Assert.Empty(parsed.Pictures);
+            Assert.Equal(db!.CDataTableCount, parsed.VarDbTables.Count);
+            Assert.True(parsed.StrVarCount >= LegacySaveExporter.RetailStrVarCount);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void RetailSaveTransfer_WolfExport_RequiresCDataBaseAndFallsBackToSiblingDatabaseJson()
+    {
+        string tempDir = AuditTestFixtures.CreateTempDir("wolf_export_db_guard");
+        try
+        {
+            string dataDir = Path.Combine(tempDir, "game_data");
+            string saveDir = Path.Combine(tempDir, "saves");
+            string outDir = Path.Combine(tempDir, "out");
+            Directory.CreateDirectory(dataDir);
+            Directory.CreateDirectory(saveDir);
+            Directory.CreateDirectory(outDir);
+
+            string programsPath = Path.Combine(dataDir, "programs.json");
+            File.WriteAllText(programsPath, "{\"common_events\":[],\"maps\":[]}");
+            string slot1Path = Path.Combine(saveDir, "save_01.json");
+            SaveCodec.Write(slot1Path, SampleState(1));
+
+            var vm = new TestVmSession();
+            var view = new TestGameView();
+            var session = new GameSession(vm, view, programsPath, slot1Path);
+
+            // Without DatabaseStore or sibling database.json, WOLF exports must fail explicitly.
+            string outSav = Path.Combine(outDir, "SaveData01.sav");
+            Assert.False(session.ExportSlotToFormat(1, SaveFormatIds.SteamWolf, outSav, out string err1));
+            Assert.Contains("CDataBase", err1, StringComparison.Ordinal);
+            Assert.False(File.Exists(outSav));
+
+            Assert.False(session.ExportAllToFormatDir(SaveFormatIds.DlsiteWolf, Path.Combine(outDir, "dl_fail"), false, out int cntFail, out string err2));
+            Assert.Equal(0, cntFail);
+            Assert.Contains("CDataBase", err2, StringComparison.Ordinal);
+
+            Assert.False(session.ExportSlotToRetailSav(1, outSav, out string err3));
+            Assert.Contains("CDataBase", err3, StringComparison.Ordinal);
+
+            // Placing a valid sibling database.json alongside programs.json enables WOLF export even with vm.DatabaseStore == null.
+            WriteSyntheticDatabaseJson(dataDir);
+            Assert.True(session.ExportSlotToFormat(1, SaveFormatIds.SteamWolf, outSav, out string errOk), errOk);
+            Assert.True(File.Exists(outSav));
+            ParsedWolfExport parsed = InspectExportedWolfSav(File.ReadAllBytes(outSav));
+            Assert.Equal(3, parsed.VarDbTables.Count);
+            Assert.Equal(LegacySaveExporter.DefaultSteamTitle, parsed.Title);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SaveMigrator_HboxAndZeroPictureSampleMapASaves_NormalizeForBedroomRedraw()
+    {
+        var hboxZero = new SaveState
+        {
+            MapId = 1005,
+            MapFile = "SampleMapA.mps",
+            SourceFormat = SaveFormatIds.HboxRmmv,
+            Vars = new List<int>(new int[800]),
+            Pictures = new List<SavedPicture>(),
+            Instances = new List<SavedInstance>(),
+        };
+        var hboxAudit = new SaveAuditReport();
+        SaveMigrator.ApplyRetailPostLoadTriggerIfNeeded(hboxZero, hboxAudit);
+
+        Assert.True(hboxAudit.RetailPostLoadTriggerApplied);
+        Assert.Equal(2, hboxZero.Vars[302]);
+        Assert.Equal(1, hboxZero.Vars[69]);
+        Assert.Equal(0, hboxZero.Vars[64]);
+        Assert.Equal(0, hboxZero.Vars[65]);
+        Assert.Contains(hboxZero.SelfVars, s => s.Id == 0 && s.NumMap != null && s.NumMap.TryGetValue(100, out int v) && v == 1);
+
+        // Late-night HBOX save with zero pictures also normalizes to bedroom redraw.
+        var hboxLateNight = new SaveState
+        {
+            MapId = 1005,
+            MapFile = "SampleMapA.mps",
+            SourceFormat = SaveFormatIds.HboxRmmv,
+            Vars = new List<int>(new int[800]),
+            Pictures = new List<SavedPicture>(),
+            Instances = new List<SavedInstance>(),
+        };
+        hboxLateNight.Vars[64] = 1;
+        var lateAudit = new SaveAuditReport();
+        SaveMigrator.ApplyRetailPostLoadTriggerIfNeeded(hboxLateNight, lateAudit);
+        Assert.True(lateAudit.RetailPostLoadTriggerApplied);
+        Assert.Equal(2, hboxLateNight.Vars[302]);
+        Assert.Equal(1, hboxLateNight.Vars[69]);
+        Assert.Equal(0, hboxLateNight.Vars[64]);
+
+        // Non-HBOX coroutine-less SampleMapA save with zero scene pictures also triggers redraw.
+        var emptyScene = new SaveState
+        {
+            MapId = 1005,
+            MapFile = "SampleMapA.mps",
+            SourceFormat = SaveFormatIds.NativeJson,
+            Vars = new List<int>(new int[800]),
+            Pictures = [new SavedPicture { Number = 12050, Kind = 0, File = "SystemFile/WindowBase.png" }],
+            Instances = new List<SavedInstance>(),
+        };
+        var emptyAudit = new SaveAuditReport();
+        SaveMigrator.ApplyRetailPostLoadTriggerIfNeeded(emptyScene, emptyAudit);
+        Assert.True(emptyAudit.RetailPostLoadTriggerApplied);
+        Assert.Equal(2, emptyScene.Vars[302]);
+        Assert.Equal(1, emptyScene.Vars[69]);
+        Assert.Contains(emptyScene.SelfVars, s => s.Id == 0 && s.NumMap != null && s.NumMap.TryGetValue(100, out int v) && v == 1);
+    }
+}

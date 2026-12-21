@@ -679,7 +679,7 @@ public abstract class WolfSaveAdapterBase : ISaveFormatAdapter
         try
         {
             byte[] encoded = ctx.IsSystem
-                ? LegacySaveExporter.ExportSystemState(state, ctx.Title, targetVersion)
+                ? LegacySaveExporter.ExportSystemState(state, ctx.Title, targetVersion, ctx.Database)
                 : LegacySaveExporter.ExportSaveState(state, ctx.Database, ctx.Title, targetVersion);
             return new SaveExportResult
             {
@@ -1138,7 +1138,12 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
             Runs = false,
             Starts = 1,
             StartsOnPage = 1,
-            Self = new EventSelfVars { Id = 0 }
+            Self = new EventSelfVars { Id = 0, NumMap = new Dictionary<int, int> { [100] = 1 } }
+        });
+        state.SelfVars.Add(new EventSelfVars
+        {
+            Id = 0,
+            NumMap = new Dictionary<int, int> { [100] = 1 }
         });
 
         var audit = new SaveAuditReport { SourceKind = SaveAuditSource.RetailImport };

@@ -74,6 +74,7 @@ public sealed class GameDatabase
     {
         public bool IsString { get; init; }
         public int Index { get; init; }
+        public int Raw { get; init; }
     }
 
     private sealed class Row
@@ -84,6 +85,7 @@ public sealed class GameDatabase
 
     private sealed class Table
     {
+        public int DataIdMethod { get; init; }
         public Field[] Fields { get; init; } = Array.Empty<Field>();
         public List<Row> Rows { get; init; } = new();
     }
@@ -112,6 +114,8 @@ public sealed class GameDatabase
     public bool HasMapTreeMetadata { get; private set; }
     public bool HasTilesetsMetadata { get; private set; }
 
+    public int CDataTableCount => TableCount(DbContainer.CData);
+
     /// <summary>Inspect a CDataBase type's field string/numeric flags and base row count for .sav export.</summary>
     public bool TryGetCDataSchema(int dbType, out bool[] fieldIsString, out int baseRowCount)
     {
@@ -129,6 +133,47 @@ public sealed class GameDatabase
         fieldIsString = Array.Empty<bool>();
         baseRowCount = 0;
         return false;
+    }
+
+    /// <summary>Inspect a CDataBase type's retail VariableDatabase header metadata and raw field cfg entries.</summary>
+    public bool TryGetCDataExportSchema(int dbType, out int dataIdMethod, out uint[] fieldRawCfg, out int baseRowCount)
+    {
+        if (_tables.TryGetValue(DbContainer.CData, out var tables) && dbType >= 0 && dbType < tables.Count)
+        {
+            Table table = tables[dbType];
+            dataIdMethod = table.DataIdMethod;
+            fieldRawCfg = new uint[table.Fields.Length];
+            for (int i = 0; i < table.Fields.Length; i++)
+            {
+                fieldRawCfg[i] = unchecked((uint)table.Fields[i].Raw);
+            }
+            baseRowCount = table.Rows.Count;
+            return true;
+        }
+        dataIdMethod = 0;
+        fieldRawCfg = Array.Empty<uint>();
+        baseRowCount = 0;
+        return false;
+    }
+
+    /// <summary>Read base CDataBase numeric cell (including static engine cells, excluding live session overlays).</summary>
+    public int ReadBaseCDataNum(int dbType, int row, int column)
+    {
+        if (_engineCells.TryGetValue((DbContainer.CData, dbType, row, column), out int engineNum))
+        {
+            return engineNum;
+        }
+        return TryTableNum(DbContainer.CData, dbType, row, column, out int baseNum) ? baseNum : 0;
+    }
+
+    /// <summary>Read base CDataBase text cell (including static engine cells, excluding live session overlays).</summary>
+    public string ReadBaseCDataText(int dbType, int row, int column)
+    {
+        if (_engineTexts.TryGetValue((DbContainer.CData, dbType, row, column), out string? engineText))
+        {
+            return engineText ?? "";
+        }
+        return TryTableText(DbContainer.CData, dbType, row, column, out string baseText) ? baseText : "";
     }
 
     private GameDatabase(string sourcePath)
@@ -239,7 +284,11 @@ public sealed class GameDatabase
                 for (int i = 0; i < fields.Length; i++)
                 {
                     var field = typeDto.Fields[i];
-                    fields[i] = new Field { IsString = field.Kind == "str", Index = field.Index };
+                    bool isStr = field.Kind == "str";
+                    int raw = field.Raw > 0
+                        ? field.Raw
+                        : (isStr ? 2000 + field.Index : 1000 + field.Index);
+                    fields[i] = new Field { IsString = isStr, Index = field.Index, Raw = raw };
                 }
                 var rows = new List<Row>(typeDto.Rows.Count);
                 foreach (var rowDto in typeDto.Rows)
@@ -250,7 +299,7 @@ public sealed class GameDatabase
                         Strings = rowDto.Strings.ToArray()
                     });
                 }
-                tables.Add(new Table { Fields = fields, Rows = rows });
+                tables.Add(new Table { DataIdMethod = typeDto.DataIdMethod, Fields = fields, Rows = rows });
             }
         }
         _tables[container] = tables;

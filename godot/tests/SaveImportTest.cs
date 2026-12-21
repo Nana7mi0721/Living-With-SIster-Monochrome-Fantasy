@@ -1025,7 +1025,7 @@ public partial class SaveImportTest : Node
                 || rec.PlayTime.Formatted != "00:34:18"
                 || rec.ChoiceAnchor[0] != 480 || rec.ChoiceAnchor[1] != 260
                 || rec.SysVars.Length < 9 || rec.SysVars[8] != 20
-                || rec.StringVars.Count != 3 || rec.StringVars[0] != "周六" || rec.StringVars[2] != "save/system.sav"
+                || rec.StringVars.Count != LegacySaveExporter.RetailStrVarCount || rec.StringVars[0] != "周六" || rec.StringVars[2] != "save/system.sav"
                 || rec.Variables["0"] != 3 || rec.Variables["160"] != 25 || rec.Variables["550"] != 22 || rec.Variables["799"] != -99
                 || rec.CommonSelfNumbers[12][0] != 777 || rec.CommonSelfNumbers[12][4] != -42
                 || rec.CommonSelfStrings[12][0] != "你好世界" || rec.CommonSelfStrings[12][4] != "tail"
@@ -2112,6 +2112,58 @@ public partial class SaveImportTest : Node
             {
                 GD.PrintErr("HBOX_FAILED: H5 exported global.rpgsave is invalid or contains JsonEx @c");
                 return false;
+            }
+
+            // Headless gray-screen regression: loading an HBOX zero-picture save (v302=0, v68=0, v9=0, v69=0)
+            // must trigger SampleMapA Ev3 bedroom redraw with visible pictures and zero VM faults.
+            string hboxLoadDir = Path.Combine(tempDir, "hbox_load_redraw");
+            Directory.CreateDirectory(hboxLoadDir);
+            string hboxLoadSlot1 = Path.Combine(hboxLoadDir, "save_01.json");
+            var hboxRedrawState = new SaveState
+            {
+                MapId = 1005,
+                MapFile = "SampleMapA.mps",
+                SourceFormat = SaveFormatIds.HboxRmmv,
+                Vars = new List<int>(new int[800]),
+                Pictures = new List<SavedPicture>(),
+                Instances = new List<SavedInstance>()
+            };
+            hboxRedrawState.Vars[160] = 3;
+            hboxRedrawState.Vars[7] = 2398;
+            SaveCodec.Write(Path.Combine(hboxLoadDir, "save_08.json"), hboxRedrawState);
+            var hboxHarness = new SessionHarness(this, dataPath, hboxLoadSlot1);
+            try
+            {
+                hboxHarness.Vm.QueuePictureSignals = false;
+                hboxHarness.Vm.PictureRequested += (num, act, file, text, args) =>
+                    hboxHarness.View.DrawPicture(new PictureCmd
+                    {
+                        Number = num,
+                        Action = (PictureAction)act,
+                        File = file,
+                        Text = text,
+                        Args = args,
+                        Kind = (byte)hboxHarness.Vm.LastPictureKind,
+                        Anchor = (byte)hboxHarness.Vm.LastPictureAnchor
+                    });
+                if (!hboxHarness.Session.LoadGameFromSlot(8))
+                {
+                    GD.PrintErr("HBOX_FAILED: LoadGameFromSlot(8) failed for zero-picture HBOX save");
+                    return false;
+                }
+                for (int f = 0; f < 30; f++) hboxHarness.Session.AdvanceFrame();
+                if (hboxHarness.Vm.Faulted
+                    || hboxHarness.Session.LastSaveAudit?.RetailPostLoadTriggerApplied != true
+                    || hboxHarness.View.Pictures.Count == 0
+                    || hboxHarness.Vm.Vm.Vars.Get(302) != 0)
+                {
+                    GD.PrintErr($"HBOX_FAILED: zero-picture HBOX bedroom redraw failed (fault={hboxHarness.Vm.Faulted} trigger={hboxHarness.Session.LastSaveAudit?.RetailPostLoadTriggerApplied} pics={hboxHarness.View.Pictures.Count} v302={hboxHarness.Vm.Vm.Vars.Get(302)})");
+                    return false;
+                }
+            }
+            finally
+            {
+                hboxHarness.Vm.QueueFree();
             }
         }
         finally

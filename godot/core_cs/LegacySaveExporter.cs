@@ -28,6 +28,7 @@ public static class LegacySaveExporter
     private const byte EndByte = 0x19;
     private const byte Utf8Flag = 0x55;
     private const int NormalVarCount = 800;
+    public const int RetailStrVarCount = 26;
     private const int EventGroups = 550;
     private const int SelfNumCount = 100;
     private const int SelfStrCount = 5;
@@ -35,8 +36,24 @@ public static class LegacySaveExporter
     private const int MapSelfMinSlots = 10;
     private const int MapSelfMaxSlots = 100;
     private const int MaxMapEventId = 4096;
+    private const string DefaultMapChipImage = "MapChip/kiri_project.png";
+    private const string DefaultBackgroundImage = "cg/bg_01_home_d.jpg";
+    private const uint NeutralPictureRgb = 0x0064_6464u;
 
     private static readonly uint[] Part1TailVars = [0, 0, 0, 0, 100, 100, 0, 0, 0, 0, 100];
+    private static readonly int[] DefaultRetailSysVars = [1, 8, 2000, 512, 240, 0, 1, 2, 0, 0, 0, 0, 0];
+    private static readonly int[][] RetailExtraVarBanks =
+    [
+        [0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0],
+        [0],
+        [0],
+        [0],
+        [512, 288, 512, 288, 24, 19],
+        [0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ];
 
     /// <summary>Encode a slot <see cref="SaveState"/> into encrypted retail <c>.sav</c> bytes.</summary>
     public static byte[] ExportSaveState(SaveState state, GameDatabase? db = null, string title = "",
@@ -50,11 +67,12 @@ public static class LegacySaveExporter
 
     /// <summary>Encode a system <see cref="SaveState"/> into encrypted retail <c>System.sav</c> bytes.</summary>
     public static byte[] ExportSystemState(SaveState systemState, string title = "",
-        ushort targetFileVersion = SteamFileVersion)
+        ushort targetFileVersion = SteamFileVersion, GameDatabase? db = null)
     {
         ArgumentNullException.ThrowIfNull(systemState);
-        byte[] plain = BuildPlaintext(systemState, null, ResolveTitle(title, targetFileVersion),
-            targetFileVersion, includePictures: false, includeVarDb: false);
+        bool includeVarDb = db != null || systemState.DbOverlays != null;
+        byte[] plain = BuildPlaintext(systemState, db, ResolveTitle(title, targetFileVersion),
+            targetFileVersion, includePictures: false, includeVarDb: includeVarDb);
         return LegacySaveImporter.Decrypt(plain);
     }
 
@@ -62,7 +80,9 @@ public static class LegacySaveExporter
     {
         if (!string.IsNullOrWhiteSpace(title)
             && !string.Equals(title, "LWSMF Save", StringComparison.Ordinal)
-            && !string.Equals(title, "LWSMF System", StringComparison.Ordinal))
+            && !title.StartsWith("LWSMF Save ", StringComparison.Ordinal)
+            && !string.Equals(title, "LWSMF System", StringComparison.Ordinal)
+            && !title.StartsWith("LWSMF System", StringComparison.Ordinal))
         {
             return title;
         }
@@ -176,10 +196,10 @@ public static class LegacySaveExporter
 
         WritePart1(bw, state);
         WritePart2(bw, state, targetFileVersion);
-        WritePart3(bw, state, db);
+        WritePart3(bw, state, db, includePictures);
         WritePart4(bw);
         WritePart5(bw, includePictures ? state.Pictures : null);
-        WriteVarDb(bw, includeVarDb ? state.DbOverlays : null, db);
+        WriteVarDb(bw, includeVarDb ? state.DbOverlays : null, includeVarDb ? db : null, includeVarDb);
 
         // SavePart7 gate byte (0 = empty) + trailing EndByte.
         bw.Write((byte)0);
@@ -204,8 +224,8 @@ public static class LegacySaveExporter
         bw.Write(64u);
         bw.Write(36u);
         bw.Write(uint.MaxValue); // No map snapshot sentinel.
-        bw.Write(0u); // Empty chip_image MemData<u32>.
-        for (int i = 0; i < 31; i++) bw.Write(0u); // 31 empty auto_tiles.
+        WriteMemDataString(bw, DefaultMapChipImage, 4, alwaysNul: true);
+        for (int i = 0; i < 31; i++) WriteMemDataString(bw, "", 4, alwaysNul: true); // 31 NUL auto_tiles.
         if (state.Part1BitmapWords is { Length: > 0 } bitmapWords)
         {
             bw.Write((uint)bitmapWords.Length);
@@ -226,48 +246,66 @@ public static class LegacySaveExporter
         bw.Write((byte)0);
         bw.Write((byte)0);
 
+        uint playSeconds = state.PlayFrames > 0 ? PlaySecondsFromFrames((ulong)state.PlayFrames) : 0u;
         uint[] vars3_21 = new uint[19];
-        vars3_21[0] = state.PlayFrames > 0 ? PlaySecondsFromFrames((ulong)state.PlayFrames) : 0u;
-        if (state.SysVars != null)
+        vars3_21[0] = playSeconds;
+        vars3_21[1] = 0u;
+        vars3_21[2] = unchecked((uint)-3);
+        vars3_21[3] = unchecked((uint)-3);
+        vars3_21[4] = 0x3F80_0000u; // IEEE 754 float 1.0f.
+        vars3_21[5] = 0u;
+        if (state.SysVars is { Count: > 0 })
         {
             int sysCopy = Math.Min(state.SysVars.Count, 13);
             for (int i = 0; i < sysCopy; i++)
             {
                 vars3_21[6 + i] = unchecked((uint)state.SysVars[i]);
             }
+            if (state.SysVars.Count <= WolfIds.SysChoiceAnchorX)
+            {
+                vars3_21[6 + WolfIds.SysChoiceAnchorX] = 512u;
+            }
+            if (state.SysVars.Count <= WolfIds.SysChoiceAnchorY)
+            {
+                vars3_21[6 + WolfIds.SysChoiceAnchorY] = 240u;
+            }
         }
-        int sys3 = state.SysVars != null && state.SysVars.Count > WolfIds.SysChoiceAnchorX
-            ? state.SysVars[WolfIds.SysChoiceAnchorX] : 512;
-        int sys4 = state.SysVars != null && state.SysVars.Count > WolfIds.SysChoiceAnchorY
-            ? state.SysVars[WolfIds.SysChoiceAnchorY] : 240;
-        vars3_21[9] = unchecked((uint)sys3);
-        vars3_21[10] = unchecked((uint)sys4);
+        else
+        {
+            for (int i = 0; i < DefaultRetailSysVars.Length; i++)
+            {
+                vars3_21[6 + i] = unchecked((uint)DefaultRetailSysVars[i]);
+            }
+        }
         for (int i = 0; i < 19; i++) bw.Write(vars3_21[i]);
 
-        for (int i = 0; i < 3; i++) bw.Write((ushort)0); // vars22_24
+        bw.Write((ushort)0); bw.Write(ushort.MaxValue); bw.Write(ushort.MaxValue); // vars22_24
         bw.Write(0u); // var25
-        for (int i = 0; i < 3; i++) bw.Write((ushort)0); // vars26_28
-        for (int i = 0; i < 9; i++) bw.Write(0u); // vars29_37
+        bw.Write((ushort)0); bw.Write(ushort.MaxValue); bw.Write(ushort.MaxValue); // vars26_28
+        bw.Write(20u); bw.Write(2u); bw.Write(0u); bw.Write(0u); bw.Write(uint.MaxValue);
+        bw.Write(0u); bw.Write(0u); bw.Write(0u); bw.Write(255u); // vars29_37
         bw.Write((byte)0); // var38
-        bw.Write((ushort)0); // var39
-        bw.Write(0u); bw.Write(0u); // vars40_41
-        for (int i = 0; i < 4; i++) bw.Write((ushort)0); // vars42_45
-        for (int i = 0; i < 3; i++) bw.Write(0u); // vars46_48
-        bw.Write((byte)0); // var49
+        bw.Write((ushort)2); // var39
+        bw.Write(14u); bw.Write(8u); // vars40_41
+        bw.Write((ushort)160); bw.Write((ushort)68); bw.Write((ushort)75); bw.Write((ushort)200); // vars42_45
+        bw.Write(120u); bw.Write(1_000_000u); bw.Write(6u); // vars46_48
+        bw.Write((byte)1); // var49
         bw.Write(0u); // var51 (var50 omitted at file_version > 96)
         bw.Write(0u); bw.Write(0u); // vars52_53
 
         // block100
-        bw.Write(0u); bw.Write(0u); bw.Write((byte)0);
+        bw.Write(uint.MaxValue); bw.Write(10u); bw.Write((byte)1);
         bw.Write(0u); // vars1 count
-        bw.Write(0u); // vars2 count
-        for (int i = 0; i < 5; i++) bw.Write(0u); // vars59_63
+        bw.Write(5u); // vars2 count
+        for (int i = 0; i < 5; i++) bw.Write(uint.MaxValue);
+        bw.Write(1u); bw.Write(1u); bw.Write(0u); bw.Write(0u); bw.Write(0u); // vars59_63
 
-        for (int i = 0; i < 6; i++) bw.Write(0u); // vars64_69
-        bw.Write((ushort)0); // var70
-        bw.Write((ushort)0); bw.Write((ushort)0); // md1, md2
-        bw.Write(0u); // var71
-        for (int i = 0; i < 3; i++) bw.Write(0u); // vars72_74
+        bw.Write(144u); bw.Write(16u); bw.Write(145u); bw.Write(32u); bw.Write(146u); bw.Write(64u); // vars64_69
+        bw.Write((ushort)2); // var70
+        WriteMemDataString(bw, "", 2, alwaysNul: true); // md1
+        WriteMemDataString(bw, "", 2, alwaysNul: true); // md2
+        bw.Write(unchecked((uint)Math.Min(Math.Max(0L, state.PlayFrames), uint.MaxValue))); // var71
+        bw.Write(60u); bw.Write(60u); bw.Write(60u); // vars72_74 (master BGM/BGS/SE volume)
 
         // bgm (file_version >= 108): channel 0 BGM and channel 1 BGS.
         SavedAudio? bgm = FindAudioSlot(state.Audio, 0);
@@ -276,21 +314,24 @@ public static class LegacySaveExporter
         WriteAudioSlot(bw, bgs);
 
         // block109
-        bw.Write((ushort)0); bw.Write((ushort)0); bw.Write((byte)0);
-        bw.Write((byte)0); // var82
-        for (int i = 0; i < 3; i++) bw.Write((ushort)0); // mds7_9
-        for (int i = 0; i < 5; i++) bw.Write(0u); // var83..87
-        bw.Write(0u); bw.Write(0u); // vars88_89
+        WriteMemDataString(bw, DefaultBackgroundImage, 2, alwaysNul: true);
+        WriteMemDataString(bw, "", 2, alwaysNul: true);
+        bw.Write((byte)1);
+        bw.Write((byte)1); // var82
+        for (int i = 0; i < 3; i++) WriteMemDataString(bw, "", 2, alwaysNul: true); // mds7_9
+        bw.Write(0u); bw.Write(1u); bw.Write(0u); bw.Write(12u); bw.Write(0u); // var83..87
+        bw.Write(0u); bw.Write(5u); // vars88_89
         bw.Write(0u); bw.Write(0u); // var90, var91
-        for (int i = 0; i < 4; i++) bw.Write(0u); // vars92_95
-        bw.Write((byte)0); bw.Write((byte)0); // var96, var97
+        bw.Write(100u); bw.Write(100u); bw.Write(0u); bw.Write(0u); // vars92_95
+        bw.Write((byte)1); bw.Write((byte)1); // var96, var97
         // block137
-        for (int i = 0; i < 4; i++) bw.Write(0u);
+        bw.Write(1u); bw.Write(0u); bw.Write(0u); bw.Write(0u);
         for (int i = 0; i < 24; i++) bw.Write(0u);
         // block8a
-        for (int i = 0; i < 4; i++) bw.Write(0u);
-        bw.Write(0u); // md10
-        bw.Write(0u); // mds2 count
+        bw.Write(0u); bw.Write(14u); bw.Write(14u); bw.Write(uint.MaxValue);
+        WriteMemDataString(bw, "", 4, alwaysNul: true); // md10
+        bw.Write(5u); // mds2 count
+        for (int i = 0; i < 5; i++) WriteMemDataString(bw, "", 4, alwaysNul: true);
 
         // SavePart2.h version trailer: written strictly according to targetFileVersion, never Part1 bitmap length.
         if (targetFileVersion == Dlsite141FileVersion)
@@ -333,7 +374,7 @@ public static class LegacySaveExporter
     {
         if (audio == null || string.IsNullOrEmpty(audio.File))
         {
-            bw.Write((ushort)0);
+            WriteMemDataString(bw, "", 2, alwaysNul: true);
             bw.Write(0u); bw.Write(0u); bw.Write(0u);
             return;
         }
@@ -343,25 +384,48 @@ public static class LegacySaveExporter
         bw.Write((uint)Math.Max(0, audio.LoopPoint));
     }
 
-    private static void WritePart3(BinaryWriter bw, SaveState state, GameDatabase? db)
+    private static void WritePart3(BinaryWriter bw, SaveState state, GameDatabase? db, bool isSlotSave)
     {
+        bool isHboxSlot = isSlotSave
+            && string.Equals(state.SourceFormat, SaveFormatIds.HboxRmmv, StringComparison.Ordinal);
         bw.Write(0u);
-        WriteMapEventSelfVars(bw, state, db);
+        WriteMapEventSelfVars(bw, state, db, ensureSampleMapAIntroDone: isHboxSlot);
 
-        // Row 0: 800 normal variables.
-        bw.Write(1u);
+        // All 10 retail variable banks (row 0 = 800 normal vars, rows 1..9 = fixed retail auxiliary banks).
+        bw.Write((uint)(1 + RetailExtraVarBanks.Length));
         bw.Write((uint)NormalVarCount);
         var vars = state.Vars;
+        bool forceHomeFlag = isHboxSlot
+            && (vars == null || vars.Count <= 69 || (vars[64] == 0 && vars[65] == 0 && vars[69] == 0));
         for (int i = 0; i < NormalVarCount; i++)
         {
-            bw.Write(vars != null && i < vars.Count ? vars[i] : 0);
+            int val = vars != null && i < vars.Count ? vars[i] : 0;
+            if (forceHomeFlag && i == 69) val = 1;
+            bw.Write(val);
+        }
+        for (int bankIdx = 0; bankIdx < RetailExtraVarBanks.Length; bankIdx++)
+        {
+            int[] bank = RetailExtraVarBanks[bankIdx];
+            bw.Write((uint)bank.Length);
+            for (int j = 0; j < bank.Length; j++) bw.Write(bank[j]);
         }
 
-        int strCount = state.StrVars?.Count ?? 0;
+        int existingStrCount = state.StrVars?.Count ?? 0;
+        int strCount = Math.Max(RetailStrVarCount, existingStrCount);
         bw.Write((uint)strCount); // mds1Count
         for (int i = 0; i < strCount; i++)
         {
-            WriteMemDataString(bw, state.StrVars![i] ?? "", 4, alwaysNul: true);
+            string s = i < existingStrCount ? (state.StrVars![i] ?? "") : "";
+            if (isHboxSlot && s.Length == 0)
+            {
+                s = i switch
+                {
+                    8 or 9 or 15 => "save/system.sav",
+                    10 or 23 => "save/system2.sav",
+                    _ => ""
+                };
+            }
+            WriteMemDataString(bw, s, 4, alwaysNul: true);
         }
 
         // Index CommonSelf banks by event id.
@@ -417,57 +481,74 @@ public static class LegacySaveExporter
 
     private static void WritePart4(BinaryWriter bw)
     {
-        WriteEmptyObject(bw);
-        bw.Write(0u);
+        WriteRetailActorObject(bw, unchecked((uint)-2), 62u, 18u, isPlayer: true);
+        bw.Write(5u); // 5 follower objects matching retail SampleMapA layout.
+        for (int i = 0; i < 5; i++)
+        {
+            WriteRetailActorObject(bw, unchecked((uint)(-3 - i)), 62u, (uint)(20 + Math.Min(i, 3) * 2), isPlayer: false);
+        }
         bw.Write((byte)0); bw.Write((byte)0); // var2, var3
-        bw.Write(0u); // vars2 count
+        bw.Write(100u); // vars2 count (movement history buffer)
+        for (int i = 0; i < 100; i++) bw.Write(0u);
         bw.Write(0u); // vars3 count
     }
 
-    private static void WriteMapEventSelfVars(BinaryWriter bw, SaveState state, GameDatabase? db)
+    private static void WriteMapEventSelfVars(BinaryWriter bw, SaveState state, GameDatabase? db, bool ensureSampleMapAIntroDone)
     {
-        if (state.SelfVars == null || state.SelfVars.Count == 0)
-        {
-            bw.Write(0u);
-            return;
-        }
-
         var byEvent = new Dictionary<int, (int[] Values, int Per)>();
         int maxEventId = -1;
-        foreach (EventSelfVars bank in state.SelfVars)
+        if (state.SelfVars != null)
         {
-            if (bank == null || bank.Id is < 0 or > MaxMapEventId) continue;
-            int[]? values = null;
-            int maxSlot = -1;
-
-            if (bank.NumMap != null && bank.NumMap.Count > 0)
+            foreach (EventSelfVars bank in state.SelfVars)
             {
-                foreach (KeyValuePair<int, int> pair in bank.NumMap)
-                {
-                    int k = pair.Key - MapSelfBase;
-                    if (k is < 0 or >= MapSelfMaxSlots || pair.Value == 0) continue;
-                    values ??= new int[MapSelfMaxSlots];
-                    values[k] = pair.Value;
-                    if (k > maxSlot) maxSlot = k;
-                }
-            }
-            else if (bank.Nums != null && bank.Nums.Length > MapSelfBase)
-            {
-                int limit = Math.Min(bank.Nums.Length - MapSelfBase, MapSelfMaxSlots);
-                for (int k = 0; k < limit; k++)
-                {
-                    int val = bank.Nums[MapSelfBase + k];
-                    if (val == 0) continue;
-                    values ??= new int[MapSelfMaxSlots];
-                    values[k] = val;
-                    if (k > maxSlot) maxSlot = k;
-                }
-            }
+                if (bank == null || bank.Id is < 0 or > MaxMapEventId) continue;
+                int[]? values = null;
+                int maxSlot = -1;
 
-            if (values == null || maxSlot < 0) continue;
-            int per = Math.Max(MapSelfMinSlots, maxSlot + 1);
-            byEvent[bank.Id] = (values, per);
-            if (bank.Id > maxEventId) maxEventId = bank.Id;
+                if (bank.NumMap != null && bank.NumMap.Count > 0)
+                {
+                    foreach (KeyValuePair<int, int> pair in bank.NumMap)
+                    {
+                        int k = pair.Key - MapSelfBase;
+                        if (k is < 0 or >= MapSelfMaxSlots || pair.Value == 0) continue;
+                        values ??= new int[MapSelfMaxSlots];
+                        values[k] = pair.Value;
+                        if (k > maxSlot) maxSlot = k;
+                    }
+                }
+                else if (bank.Nums != null && bank.Nums.Length > MapSelfBase)
+                {
+                    int limit = Math.Min(bank.Nums.Length - MapSelfBase, MapSelfMaxSlots);
+                    for (int k = 0; k < limit; k++)
+                    {
+                        int val = bank.Nums[MapSelfBase + k];
+                        if (val == 0) continue;
+                        values ??= new int[MapSelfMaxSlots];
+                        values[k] = val;
+                        if (k > maxSlot) maxSlot = k;
+                    }
+                }
+
+                if (values == null || maxSlot < 0) continue;
+                int per = Math.Max(MapSelfMinSlots, maxSlot + 1);
+                byEvent[bank.Id] = (values, per);
+                if (bank.Id > maxEventId) maxEventId = bank.Id;
+            }
+        }
+
+        if (ensureSampleMapAIntroDone)
+        {
+            if (byEvent.TryGetValue(0, out var ev0))
+            {
+                if (ev0.Values[0] == 0) ev0.Values[0] = 1;
+            }
+            else
+            {
+                var ev0Vals = new int[MapSelfMaxSlots];
+                ev0Vals[0] = 1;
+                byEvent[0] = (ev0Vals, MapSelfMinSlots);
+                if (maxEventId < 0) maxEventId = 0;
+            }
         }
 
         if (byEvent.Count == 0 || maxEventId < 0)
@@ -528,32 +609,33 @@ public static class LegacySaveExporter
         return state.MapId is >= 0 and <= 255 ? state.MapId : 1;
     }
 
-    private static void WriteEmptyObject(BinaryWriter bw)
+    private static void WriteRetailActorObject(BinaryWriter bw, uint actorId, uint x, uint y, bool isPlayer)
     {
-        bw.Write(0u); bw.Write(0u); bw.Write(0u); bw.Write(0u); // var1..4
+        bw.Write(actorId); bw.Write(x); bw.Write(y); bw.Write(0u); // var1..4
         bw.Write((byte)0); // var5
-        bw.Write(0u); // var6
-        bw.Write((ushort)0); // md1
-        for (int i = 0; i < 4; i++) bw.Write((ushort)0); // var7..10
-        bw.Write((byte)0); bw.Write((byte)0); // var11, var12
+        bw.Write(uint.MaxValue); // var6
+        WriteMemDataString(bw, "", 2, alwaysNul: true); // md1
+        bw.Write((ushort)0); bw.Write((ushort)0); bw.Write((ushort)2); bw.Write((ushort)1); // var7..10
+        bw.Write((byte)0); bw.Write(isPlayer ? (byte)0 : (byte)1); // var11, var12
         for (int s = 0; s < 2; s++) // sp1, sp2
         {
             for (int i = 0; i < 6; i++) bw.Write((byte)0);
             bw.Write(0u);
         }
-        for (int i = 0; i < 6; i++) bw.Write((ushort)0); // var13..18
+        bw.Write((ushort)0); bw.Write((ushort)6); bw.Write((ushort)6);
+        bw.Write((ushort)2); bw.Write((ushort)0); bw.Write((ushort)0); // var13..18
         for (int i = 0; i < 3; i++) bw.Write((byte)0); // var19..21
         bw.Write(0u); // vars1 count
-        bw.Write((byte)0); bw.Write((byte)0); // var23, var24
+        bw.Write((byte)1); bw.Write(isPlayer ? (byte)1 : (byte)0); // var23, var24
         for (int i = 0; i < 4; i++) bw.Write(0u); // var25..28
-        bw.Write(0u); // var29
+        bw.Write(1u); // var29
         for (int i = 0; i < 3; i++) bw.Write(0u); // var30..32
         bw.Write((ushort)0); // mds1 count
         bw.Write(0u); // var34
         bw.Write((byte)0); // var35
         bw.Write(0u); bw.Write(0u); // var36, var37
         bw.Write(0u); // var38
-        bw.Write(0u); // var39
+        bw.Write(131073u); // var39
     }
 
     private static void WritePart5(BinaryWriter bw, List<SavedPicture>? pictures)
@@ -618,26 +700,111 @@ public static class LegacySaveExporter
             bw.Write(toneDeltaR);
             bw.Write(toneDeltaG);
             bw.Write(toneDeltaB);
-            for (int k = 0; k < 18; k++) bw.Write(0u); // vars19_36
+            // vars19_36: neutral RGB multipliers (100,100,100 = 0x00646464) and scale factors (100,100).
+            bw.Write(NeutralPictureRgb);
+            bw.Write(NeutralPictureRgb);
+            for (int k = 2; k < 16; k++) bw.Write(0u);
+            bw.Write(100u);
+            bw.Write(100u);
             bw.Write((byte)0); bw.Write((byte)0); bw.Write((byte)0); // var37..39
             for (int k = 0; k < 4; k++) bw.Write(0u);  // vals2
             for (int k = 0; k < 4; k++) bw.Write(0u);  // vals3
             for (int k = 0; k < 4; k++) bw.Write(0u);  // vars40_43
             for (int k = 0; k < 5; k++) bw.Write(0u);  // vars44_48
             for (int k = 0; k < 6; k++) bw.Write(0u);  // vars49_54
-            for (int k = 0; k < 6; k++) bw.Write(0u);  // vars55_60
-            for (int k = 0; k < 3; k++) bw.Write(0u);  // vars61_63
-            for (int k = 0; k < 21; k++) bw.Write(0u); // vars64_84
-            for (int k = 0; k < 5; k++) bw.Write(0u);  // vars85_89
+            int windowShape = 0;
+            int windowParam = -1;
+            bool hasWindowFrame = false;
+            bool isSyntheticWindow = isWin == 1
+                && TryParseSyntheticWindowTag(pic.File, out windowShape, out windowParam, out hasWindowFrame);
+            bw.Write(uint.MaxValue); bw.Write(uint.MaxValue); bw.Write(0u);
+            bw.Write(uint.MaxValue); bw.Write(uint.MaxValue); bw.Write(uint.MaxValue); // vars55_60
+            // Synthetic <SQUARE>/<CIRCLE>/<GRADX>/<GRADY> windows require non-negative vars61_63[0]
+            // and vars85_89[0..1] == -1 so retail WOLF renders the procedural shape instead of
+            // dereferencing an image-backed window-skin texture.
+            bw.Write(isSyntheticWindow ? unchecked((uint)windowShape) : uint.MaxValue);
+            bw.Write(isSyntheticWindow ? unchecked((uint)windowParam) : uint.MaxValue);
+            bw.Write(isSyntheticWindow && hasWindowFrame ? 0u : 1u); // vars61_63
+            for (int k = 0; k < 6; k++) bw.Write(0u);
+            for (int k = 6; k < 10; k++) bw.Write(100u);
+            for (int k = 10; k < 21; k++) bw.Write(0u); // vars64_84
+            if (isSyntheticWindow)
+            {
+                bw.Write(uint.MaxValue); bw.Write(uint.MaxValue); bw.Write(0u); bw.Write(0u); bw.Write(uint.MaxValue);
+            }
+            else if (isText == 1)
+            {
+                bw.Write(uint.MaxValue); bw.Write(uint.MaxValue); bw.Write(0u); bw.Write(0u); bw.Write(32u);
+            }
+            else
+            {
+                bw.Write(0u); bw.Write(1u); bw.Write(0u); bw.Write(100u); bw.Write(100u);
+            } // vars85_89
             bw.Write(0u);                              // var90 (sub_tables count)
-            for (int k = 0; k < 7; k++) bw.Write(0u);  // vars91_97
+            bw.Write(0u); bw.Write(uint.MaxValue);
+            for (int k = 2; k < 7; k++) bw.Write(0u);  // vars91_97
         }
     }
 
-    private static void WriteVarDb(BinaryWriter bw, SavedDbOverlays? overlays, GameDatabase? db)
+    private static bool TryParseSyntheticWindowTag(string? file, out int shapeKind, out int shapeParam, out bool hasFrame)
+    {
+        shapeKind = 0;
+        shapeParam = -1;
+        hasFrame = false;
+        if (string.IsNullOrEmpty(file)) return false;
+        ReadOnlySpan<char> span = file.AsSpan().Trim();
+        if (span.Length == 0 || span[0] != '<') return false;
+
+        hasFrame = span.IndexOf("<FRAME>".AsSpan(), StringComparison.OrdinalIgnoreCase) >= 0;
+        if (span.StartsWith("<GRADX-".AsSpan(), StringComparison.OrdinalIgnoreCase)
+            && TryParseGradientColors(span.Slice(7), out int gradXParam))
+        {
+            shapeKind = 4;
+            shapeParam = gradXParam;
+            return true;
+        }
+        if (span.StartsWith("<GRADY-".AsSpan(), StringComparison.OrdinalIgnoreCase)
+            && TryParseGradientColors(span.Slice(7), out int gradYParam))
+        {
+            shapeKind = 5;
+            shapeParam = gradYParam;
+            return true;
+        }
+        if (span.StartsWith("<CIRCLE>".AsSpan(), StringComparison.OrdinalIgnoreCase))
+        {
+            shapeKind = 1;
+            shapeParam = -1;
+            return true;
+        }
+        shapeKind = 0;
+        shapeParam = -1;
+        return true;
+    }
+
+    private static bool TryParseGradientColors(ReadOnlySpan<char> rest, out int packed)
+    {
+        packed = -1;
+        // Format: "AAA-BBB>" where AAA and BBB are 3-digit decimal RGB triples (000..999).
+        if (rest.Length < 8 || rest[3] != '-' || rest[7] != '>') return false;
+        int a = 0;
+        int b = 0;
+        for (int i = 0; i < 3; i++)
+        {
+            char ca = rest[i];
+            char cb = rest[4 + i];
+            if (ca is < '0' or > '9' || cb is < '0' or > '9') return false;
+            a = a * 10 + (ca - '0');
+            b = b * 10 + (cb - '0');
+        }
+        packed = a * 1000 + b;
+        return true;
+    }
+
+    private static void WriteVarDb(BinaryWriter bw, SavedDbOverlays? overlays, GameDatabase? db, bool includeVarDb)
     {
         bw.Write((byte)0x6F);
-        if (overlays == null)
+        int baseTypeCount = includeVarDb && db != null ? db.CDataTableCount : 0;
+        if (!includeVarDb || (overlays == null && baseTypeCount <= 0))
         {
             bw.Write(0u);
             return;
@@ -646,9 +813,9 @@ public static class LegacySaveExporter
         var numsByType = new Dictionary<int, Dictionary<(int Row, int Col), int>>();
         var textsByType = new Dictionary<int, Dictionary<(int Row, int Col), string>>();
         var rowCountsByType = new Dictionary<int, int>();
-        int maxType = -1;
+        int maxType = baseTypeCount - 1;
 
-        if (overlays.Nums != null)
+        if (overlays?.Nums != null)
         {
             foreach (var cell in overlays.Nums)
             {
@@ -673,7 +840,7 @@ public static class LegacySaveExporter
                 if (cell.Type > maxType) maxType = cell.Type;
             }
         }
-        if (overlays.Texts != null)
+        if (overlays?.Texts != null)
         {
             foreach (var cell in overlays.Texts)
             {
@@ -698,7 +865,7 @@ public static class LegacySaveExporter
                 if (cell.Type > maxType) maxType = cell.Type;
             }
         }
-        if (overlays.RowCounts != null)
+        if (overlays?.RowCounts != null)
         {
             foreach (var rc in overlays.RowCounts)
             {
@@ -735,8 +902,12 @@ public static class LegacySaveExporter
             numsByType.TryGetValue(t, out var tNums);
             textsByType.TryGetValue(t, out var tTexts);
             bool hasRowCount = rowCountsByType.TryGetValue(t, out int explicitRows);
+            int dataIdMethod = 0;
+            uint[] baseCfg = Array.Empty<uint>();
+            int baseRows = 0;
+            bool hasBaseSchema = db != null && db.TryGetCDataExportSchema(t, out dataIdMethod, out baseCfg, out baseRows);
             bool touched = (tNums is { Count: > 0 }) || (tTexts is { Count: > 0 }) || hasRowCount;
-            if (!touched)
+            if (!hasBaseSchema && !touched)
             {
                 bw.Write(-2);
                 bw.Write(0);
@@ -745,14 +916,7 @@ public static class LegacySaveExporter
                 continue;
             }
 
-            bool[] schemaStrings = Array.Empty<bool>();
-            int baseRows = 0;
-            if (db != null)
-            {
-                db.TryGetCDataSchema(t, out schemaStrings, out baseRows);
-            }
-
-            int maxCol = schemaStrings.Length - 1;
+            int maxCol = baseCfg.Length - 1;
             int maxRow = (hasRowCount ? explicitRows : baseRows) - 1;
             var textCols = new HashSet<int>();
             if (tNums != null)
@@ -775,19 +939,56 @@ public static class LegacySaveExporter
 
             int fieldCount = Math.Max(0, maxCol + 1);
             int rowCount = Math.Max(0, maxRow + 1);
+            uint[] cfg = new uint[fieldCount];
+            int nextNumIdx = 0;
+            int nextStrIdx = 0;
+            int strFieldCount = 0;
+            for (int k = 0; k < fieldCount; k++)
+            {
+                if (k < baseCfg.Length)
+                {
+                    uint raw = baseCfg[k];
+                    cfg[k] = raw;
+                    if (raw >= 2000u)
+                    {
+                        strFieldCount++;
+                        int si = (int)(raw - 2000u);
+                        if (si >= nextStrIdx) nextStrIdx = si + 1;
+                    }
+                    else if (raw >= 1000u)
+                    {
+                        int ni = (int)(raw - 1000u);
+                        if (ni >= nextNumIdx) nextNumIdx = ni + 1;
+                    }
+                    else
+                    {
+                        nextNumIdx++;
+                    }
+                    continue;
+                }
+                bool isStr = textCols.Contains(k);
+                if (isStr)
+                {
+                    cfg[k] = (uint)(2000 + nextStrIdx++);
+                    strFieldCount++;
+                }
+                else
+                {
+                    if (k >= 2000)
+                    {
+                        throw new InvalidDataException($"VarDb numeric column index {k} exceeds WOLF limit (< 2000).");
+                    }
+                    int ni = nextNumIdx++;
+                    // WOLF numeric field IDs use INT_START (1000) + index while staying strictly < STRING_START (2000).
+                    cfg[k] = ni < 1000 ? (uint)(1000 + ni) : (uint)ni;
+                }
+            }
+
             long tableCells;
             try
             {
                 tableCells = checked((long)rowCount * fieldCount);
                 totalCells = checked(totalCells + tableCells);
-                int strFieldCount = 0;
-                for (int k = 0; k < fieldCount; k++)
-                {
-                    if (k < schemaStrings.Length ? schemaStrings[k] : textCols.Contains(k))
-                    {
-                        strFieldCount++;
-                    }
-                }
                 long textPayloadBytes = 0;
                 if (tTexts != null)
                 {
@@ -816,19 +1017,9 @@ public static class LegacySaveExporter
                 throw new InvalidDataException(
                     $"VarDb table {t} exceeds safe export limit ({rowCount}x{fieldCount}={tableCells} cells, total={totalCells}, estimatedBytes={estimatedBytes}).");
             }
-            uint[] cfg = new uint[fieldCount];
-            for (int k = 0; k < fieldCount; k++)
-            {
-                bool isStr = k < schemaStrings.Length ? schemaStrings[k] : textCols.Contains(k);
-                if (!isStr && k >= 2000)
-                {
-                    throw new InvalidDataException($"VarDb numeric column index {k} exceeds WOLF limit (< 2000).");
-                }
-                cfg[k] = isStr ? (uint)(2000 + k) : (uint)k;
-            }
 
             bw.Write(-2);
-            bw.Write(0);
+            bw.Write(dataIdMethod);
             bw.Write((uint)fieldCount);
             for (int k = 0; k < fieldCount; k++) bw.Write(cfg[k]);
             bw.Write((uint)rowCount);
@@ -846,15 +1037,7 @@ public static class LegacySaveExporter
                     }
                     else if (db != null)
                     {
-                        var baseVal = db.ReadWithOverlay(new DbOp
-                        {
-                            Container = DbContainer.CData,
-                            Direction = DbDirection.Read,
-                            DbType = t,
-                            DataId = row,
-                            ItemId = k
-                        }, null);
-                        val = baseVal?.Num ?? 0;
+                        val = db.ReadBaseCDataNum(t, row, k);
                     }
                     else
                     {
@@ -873,16 +1056,7 @@ public static class LegacySaveExporter
                     }
                     else if (db != null)
                     {
-                        var baseVal = db.ReadWithOverlay(new DbOp
-                        {
-                            Container = DbContainer.CData,
-                            Direction = DbDirection.Read,
-                            DbType = t,
-                            DataId = row,
-                            ItemId = k,
-                            Destination = Magic.StrBase
-                        }, null);
-                        str = baseVal?.Str ?? "";
+                        str = db.ReadBaseCDataText(t, row, k);
                     }
                     else
                     {

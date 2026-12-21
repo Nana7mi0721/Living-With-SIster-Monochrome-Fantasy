@@ -98,9 +98,10 @@ public static class SaveMigrator
     /// var[68]/var[9] (which SampleMapA Ev3 p0 pc=24..25 unconditionally clears when v65 == 0)
     /// so MapRuntime's multi-autorun dispatch cannot start Ev4 p0 before Ev3 finishes.
     /// </summary>
-    public static void ApplyRetailPostLoadVars(List<int>? vars, SaveAuditReport? report = null)
+    public static void ApplyRetailPostLoadVars(List<int>? vars, SaveAuditReport? report = null, bool force = false)
     {
-        if (vars == null || !NeedsRetailPostLoadTrigger(vars)) return;
+        if (vars == null || vars.Count <= 302) return;
+        if (!force && !NeedsRetailPostLoadTrigger(vars)) return;
         vars[302] = 2;
         int v65 = vars.Count > 65 ? vars[65] : 0;
         if (v65 == 0)
@@ -111,13 +112,80 @@ public static class SaveMigrator
         if (report != null) report.RetailPostLoadTriggerApplied = true;
     }
 
+    private static bool HasScenePicture(IReadOnlyList<SavedPicture>? pictures)
+    {
+        if (pictures == null || pictures.Count == 0) return false;
+        for (int i = 0; i < pictures.Count; i++)
+        {
+            SavedPicture? pic = pictures[i];
+            if (pic != null && !IsTransientUiPicture(pic.Number))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// <summary>Apply retail post-load var[302] = 2 trigger when loading a coroutine-less SampleMapA save.</summary>
     public static void ApplyRetailPostLoadTriggerIfNeeded(SaveState state, SaveAuditReport? report = null)
     {
         bool isSampleMapA = state.MapId == 1005
             || string.Equals(state.MapFile, "SampleMapA.mps", StringComparison.OrdinalIgnoreCase);
         if (!isSampleMapA || state.Instances.Count > 0) return;
+
+        bool isHbox = string.Equals(state.SourceFormat, SaveFormatIds.HboxRmmv, StringComparison.Ordinal);
+        bool lacksScenePictures = !HasScenePicture(state.Pictures);
+        if (isHbox || lacksScenePictures)
+        {
+            if (isHbox && state.Vars != null && state.Vars.Count <= 302)
+            {
+                while (state.Vars.Count <= 302) state.Vars.Add(0);
+            }
+            if (lacksScenePictures && state.Vars != null && state.Vars.Count > 302)
+            {
+                int v64 = state.Vars[64];
+                int v65 = state.Vars[65];
+                int v69 = state.Vars[69];
+                // SampleMapA Ev3 delegates bedroom redraw to CE325, which only renders when v64==0, v65==0, v69==1.
+                if (isHbox || (v64 == 0 && v65 == 0 && v69 == 0))
+                {
+                    state.Vars[64] = 0;
+                    state.Vars[65] = 0;
+                    state.Vars[69] = 1;
+                }
+            }
+            EnsureSampleMapAIntroCompleted(state);
+            ApplyRetailPostLoadVars(state.Vars, report, force: true);
+            return;
+        }
         ApplyRetailPostLoadVars(state.Vars, report);
+    }
+
+    private static void EnsureSampleMapAIntroCompleted(SaveState state)
+    {
+        state.SelfVars ??= new List<EventSelfVars>();
+        EventSelfVars? ev0 = null;
+        for (int i = 0; i < state.SelfVars.Count; i++)
+        {
+            if (state.SelfVars[i]?.Id == 0)
+            {
+                ev0 = state.SelfVars[i];
+                break;
+            }
+        }
+        if (ev0 == null)
+        {
+            state.SelfVars.Add(new EventSelfVars
+            {
+                Id = 0,
+                NumMap = new Dictionary<int, int> { [100] = 1 }
+            });
+            return;
+        }
+        if (ev0.NumMap != null && ev0.NumMap.TryGetValue(100, out int mapped) && mapped != 0) return;
+        if (ev0.Nums != null && ev0.Nums.Length > 100 && ev0.Nums[100] != 0) return;
+        ev0.NumMap ??= new Dictionary<int, int>();
+        ev0.NumMap[100] = 1;
     }
 
     /// <summary>

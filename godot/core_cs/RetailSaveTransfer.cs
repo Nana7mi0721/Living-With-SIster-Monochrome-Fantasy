@@ -18,6 +18,7 @@ internal sealed class RetailSaveTransfer
     private readonly IVmSession _vm;
     private readonly string _dataPath;
     private readonly SaveSlotStore _saveStore;
+    private GameDatabase? _cachedFallbackDb;
 
     public RetailSaveTransfer(IVmSession vm, string dataPath, SaveSlotStore saveStore)
     {
@@ -25,6 +26,36 @@ internal sealed class RetailSaveTransfer
         _dataPath = dataPath;
         _saveStore = saveStore;
     }
+
+    private GameDatabase? ResolveExportDatabase()
+    {
+        if (_vm.DatabaseStore is { HasCData: true } liveDb)
+        {
+            return liveDb;
+        }
+        if (_cachedFallbackDb is { HasCData: true })
+        {
+            return _cachedFallbackDb;
+        }
+        if (!string.IsNullOrWhiteSpace(_dataPath))
+        {
+            string? dataDir = Path.GetDirectoryName(_dataPath);
+            if (!string.IsNullOrEmpty(dataDir))
+            {
+                GameDatabase? loaded = GameDatabase.Load(Path.Combine(dataDir, "database.json"));
+                if (loaded is { HasCData: true })
+                {
+                    _cachedFallbackDb = loaded;
+                    return loaded;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static bool IsWolfFormat(string formatId) =>
+        string.Equals(formatId, SaveFormatIds.SteamWolf, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(formatId, SaveFormatIds.DlsiteWolf, StringComparison.OrdinalIgnoreCase);
 
     public string LastImportNotice { get; private set; } = "";
 
@@ -244,9 +275,15 @@ internal sealed class RetailSaveTransfer
             error = $"save slot {slot:00} not found or unreadable";
             return false;
         }
+        GameDatabase? exportDb = ResolveExportDatabase();
+        if (exportDb == null)
+        {
+            error = "retail export failed: game database (database.json) with CDataBase is required";
+            return false;
+        }
         try
         {
-            byte[] encoded = LegacySaveExporter.ExportSaveState(state, _vm.DatabaseStore, $"LWSMF Save {slot:00}");
+            byte[] encoded = LegacySaveExporter.ExportSaveState(state, exportDb, "");
             LegacySaveExporter.WriteAtomic(destPath, encoded);
             error = "";
             return true;
@@ -272,9 +309,15 @@ internal sealed class RetailSaveTransfer
             error = $"{Path.GetFileName(systemPath)} not found or unreadable";
             return false;
         }
+        GameDatabase? exportDb = ResolveExportDatabase();
+        if (exportDb == null)
+        {
+            error = "retail system export failed: game database (database.json) with CDataBase is required";
+            return false;
+        }
         try
         {
-            byte[] encoded = LegacySaveExporter.ExportSystemState(state, label);
+            byte[] encoded = LegacySaveExporter.ExportSystemState(state, label, LegacySaveExporter.SteamFileVersion, exportDb);
             LegacySaveExporter.WriteAtomic(destPath, encoded);
             error = "";
             return true;
@@ -1064,9 +1107,16 @@ internal sealed class RetailSaveTransfer
             return false;
         }
 
+        GameDatabase? exportDb = IsWolfFormat(adapter.FormatId) ? ResolveExportDatabase() : _vm.DatabaseStore;
+        if (IsWolfFormat(adapter.FormatId) && exportDb == null)
+        {
+            error = "WOLF export failed: game database (database.json) with CDataBase is required";
+            return false;
+        }
+
         SaveExportResult exported = adapter.Export(state, new SaveExportContext
         {
-            Database = _vm.DatabaseStore,
+            Database = exportDb,
             SlotNumber = slot,
             IsSystem = false,
             Title = ""
@@ -1126,6 +1176,12 @@ internal sealed class RetailSaveTransfer
 
             bool isDlsite = adapter.FormatId == SaveFormatIds.DlsiteWolf;
             ushort targetVer = isDlsite ? LegacySaveExporter.DlsiteFileVersion : LegacySaveExporter.SteamFileVersion;
+            GameDatabase? exportDb = ResolveExportDatabase();
+            if (exportDb == null)
+            {
+                error = "WOLF batch export failed: game database (database.json) with CDataBase is required";
+                return false;
+            }
             for (int slot = 1; slot <= MaxVisibleSaveSlots; slot++)
             {
                 string srcPath = _saveStore.SlotSavePath(slot);
@@ -1153,7 +1209,7 @@ internal sealed class RetailSaveTransfer
                 string systemPath = _saveStore.ResolveSaveTarget(new SaveTarget(sysTarget));
                 SaveState? sysState = SaveCodec.Exists(systemPath) ? SaveCodec.Read(systemPath) : null;
                 if (sysState == null) continue;
-                byte[] encoded = LegacySaveExporter.ExportSystemState(sysState, "", targetVer);
+                byte[] encoded = LegacySaveExporter.ExportSystemState(sysState, "", targetVer, exportDb);
                 AtomicFileIo.WriteBytes(Path.Combine(destDir, outLeaf), encoded);
                 exportedCount++;
             }
