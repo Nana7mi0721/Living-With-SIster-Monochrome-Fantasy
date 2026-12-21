@@ -693,9 +693,11 @@ func resolve(logical: String, media_kind: String = "any", skip_mod: bool = false
 		for candidate in candidates:
 			if FileAccess.file_exists(candidate):
 				return candidate
-		var matched := _find_save_dir_file_ci(save_dir, file_name)
-		if not matched.is_empty():
-			return matched
+		# Windows paths are already matched case-insensitively by FileAccess.file_exists.
+		if OS.get_name() != "Windows":
+			var matched := _find_save_dir_file_ci(save_dir, file_name)
+			if not matched.is_empty():
+				return matched
 
 	if not skip_mod and mod_vfs != null and is_instance_valid(mod_vfs) and not key.begins_with("save/"):
 		if allow_tex and not _faulted_mod_assets.has("texture:" + key) and mod_vfs.has_method("ResolveTextureKey"):

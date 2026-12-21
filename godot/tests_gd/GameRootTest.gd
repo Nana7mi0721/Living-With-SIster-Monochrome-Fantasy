@@ -1013,6 +1013,10 @@ func _ready() -> void:
 	_test_opcode123_mouse_device_routing_and_guards(script, failures)
 	_test_folded_opcode123_eval_and_resync(script, failures)
 	_test_mobile_modal_slider_and_cancel_gestures(failures)
+	_test_display_fps_tiers_pacing_and_low_power_prefs(failures)
+	_test_save_thumbnail_lazy_capture_and_async_serialization(script, failures)
+	_test_subframe_visual_interpolation_and_hitboxes(failures)
+	_test_low_power_idle_toggle_and_drawer_behavior(script, failures)
 
 	if failures.is_empty():
 		print("GAME_ROOT_TEST_OK")
@@ -2771,6 +2775,8 @@ func _test_ios_plat_ux_p2_regression(script, failures: Array[String]) -> void:
 	root._bottom_safe_inset = 0.0
 
 	# 6. _can_use_low_processor_mode() covers static menus/choices/finished messages and blocks active animations/typewriter/ios_picker.
+	var prev_low_power_6: bool = bool(root._prefs.low_power_idle_throttle)
+	root._prefs.low_power_idle_throttle = true
 	if DisplayServer.get_name() == "headless" and root._can_use_low_processor_mode():
 		failures.append("_can_use_low_processor_mode() must remain false in headless mode")
 	root._window_focused = true
@@ -2814,6 +2820,7 @@ func _test_ios_plat_ux_p2_regression(script, failures: Array[String]) -> void:
 	fading_ctrl.free()
 	if not root._can_use_low_processor_mode(true) or root._boot_splash_fading != null:
 		failures.append("_can_use_low_processor_mode(true) must clear freed _boot_splash_fading to null")
+	root._prefs.low_power_idle_throttle = prev_low_power_6
 
 	# 7. _step_mobile_hover_toast() fires once per category (shop CE 35/84 and status CE 234) on touch UI.
 	var stub_ev := _TestStubEventSource.new()
@@ -3287,6 +3294,8 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	root.router.clear_frame_latches()
 
 	# 9. _can_use_low_processor_mode blocks active Toast and pending delayed SE.
+	var prev_low_power_9: bool = bool(root._prefs.low_power_idle_throttle)
+	root._prefs.low_power_idle_throttle = true
 	root._window_focused = true
 	root.faulted = false
 	root.auto_advance = false
@@ -3304,6 +3313,7 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	if root._can_use_low_processor_mode(true):
 		failures.append("_can_use_low_processor_mode(true) must block while delayed SE is pending")
 	root.audio._se_pending[0] = false
+	root._prefs.low_power_idle_throttle = prev_low_power_9
 
 	# 10. MobileDataBootstrap completion while backgrounded defers reload until RESUMED.
 	root._app_paused = true
@@ -3521,6 +3531,8 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 			failures.append("ClearBgResume must remove both bg_resume.json and bg_resume.json.bak")
 
 	# 19. Idle FPS throttle engages after 0.5s in static wait (dialogue/choice) and wakes immediately on input.
+	var prev_low_power_19: bool = bool(root._prefs.low_power_idle_throttle)
+	root._prefs.low_power_idle_throttle = true
 	root.restart_title()
 	root.vm.StopAll()
 	root.stage.clear_pictures()
@@ -3552,6 +3564,7 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	if root.is_idle_throttled() or root._idle_throttle_sec != 0.0:
 		failures.append("any input event must immediately wake GameRoot from idle FPS throttle")
 	root.message.close()
+	root._prefs.low_power_idle_throttle = prev_low_power_19
 
 	# 20. Redacted diagnostics export (Shift+F12, drawer action, path redaction, 5-file retention) and .bak/.tmp transfer exclusion.
 	var win_sample := "C:" + "\\Users\\" + "player_win\\AppData\\Roaming\\save.json"
@@ -4938,3 +4951,337 @@ func _test_mobile_modal_slider_and_cancel_gestures(failures: Array[String]) -> v
 
 	remove_child(ov)
 	ov.queue_free()
+
+
+func _test_display_fps_tiers_pacing_and_low_power_prefs(failures: Array[String]) -> void:
+	var tier_cases: Array = [
+		[60.0, [60, 30, 15]],
+		[75.0, [60, 30, 15]],
+		[88.4, [60, 30, 15]],
+		[88.5, [90, 60, 30, 15]],
+		[90.0, [90, 60, 30, 15]],
+		[100.0, [90, 60, 30, 15]],
+		[118.4, [90, 60, 30, 15]],
+		[118.5, [120, 90, 60, 30, 15]],
+		[119.88, [120, 90, 60, 30, 15]],
+		[144.0, [120, 90, 60, 30, 15]],
+		[240.0, [120, 90, 60, 30, 15]],
+		[-1.0, [60, 30, 15]],
+		[0.0, [60, 30, 15]],
+		[NAN, [60, 30, 15]],
+	]
+	for entry in tier_cases:
+		var hz := float(entry[0])
+		var expected: Array = entry[1]
+		var got := DisplayAndHotkeyPrefs.available_fps_tiers(hz)
+		if got != expected:
+			failures.append("available_fps_tiers(%s) expected %s got %s" % [str(hz), str(expected), str(got)])
+
+	var tmp_dir := OS.get_user_data_dir().path_join("fps_prefs_test")
+	DirAccess.make_dir_recursive_absolute(tmp_dir)
+	var legacy_path := tmp_dir.path_join("legacy_display.cfg")
+	for pair in [[0, 60], [1, 30], [2, 15]]:
+		var f := FileAccess.open(legacy_path, FileAccess.WRITE)
+		f.store_string("[display]\nperf_tier=%d\n" % int(pair[0]))
+		f.close()
+		var p := DisplayAndHotkeyPrefs.new()
+		p.load_display_settings(null, null, null, legacy_path, true)
+		if p.preferred_target_fps != int(pair[1]) or p.target_fps() != int(pair[1]):
+			failures.append("legacy perf_tier=%d must migrate to %d fps (got pref=%d eff=%d)" % [
+				int(pair[0]), int(pair[1]), p.preferred_target_fps, p.target_fps()
+			])
+
+	var clamp_prefs := DisplayAndHotkeyPrefs.new()
+	clamp_prefs.refresh_rate_override_hz = 144.0
+	clamp_prefs.set_preferred_target_fps(120)
+	if clamp_prefs.effective_target_fps() != 120:
+		failures.append("144 Hz must allow 120 fps (got %d)" % clamp_prefs.effective_target_fps())
+	clamp_prefs.refresh_rate_override_hz = 100.0
+	if clamp_prefs.effective_target_fps() != 90 or clamp_prefs.preferred_target_fps != 120:
+		failures.append("moving to 100 Hz must clamp 120 -> 90 while keeping preferred=120 (got eff=%d pref=%d)" % [
+			clamp_prefs.effective_target_fps(), clamp_prefs.preferred_target_fps
+		])
+	clamp_prefs.refresh_rate_override_hz = 60.0
+	if clamp_prefs.effective_target_fps() != 60:
+		failures.append("moving to 60 Hz must clamp 120 -> 60 (got %d)" % clamp_prefs.effective_target_fps())
+	clamp_prefs.refresh_rate_override_hz = 144.0
+	if clamp_prefs.effective_target_fps() != 120:
+		failures.append("moving back to 144 Hz must restore 120 fps (got %d)" % clamp_prefs.effective_target_fps())
+
+	# Cycle order on 100 Hz excludes 120; 240 Hz includes both 120 and 90.
+	clamp_prefs.refresh_rate_override_hz = 100.0
+	clamp_prefs.set_preferred_target_fps(60)
+	var seq_100: Array[int] = [
+		clamp_prefs.cycle_target_fps(),
+		clamp_prefs.cycle_target_fps(),
+		clamp_prefs.cycle_target_fps(),
+		clamp_prefs.cycle_target_fps(),
+	]
+	if seq_100 != [30, 15, 90, 60]:
+		failures.append("100 Hz FPS cycle must exclude 120 (got %s)" % str(seq_100))
+	clamp_prefs.refresh_rate_override_hz = 240.0
+	clamp_prefs.set_preferred_target_fps(60)
+	var seq_240: Array[int] = [
+		clamp_prefs.cycle_target_fps(),
+		clamp_prefs.cycle_target_fps(),
+		clamp_prefs.cycle_target_fps(),
+		clamp_prefs.cycle_target_fps(),
+		clamp_prefs.cycle_target_fps(),
+	]
+	if seq_240 != [30, 15, 120, 90, 60]:
+		failures.append("240 Hz FPS cycle must include 120 and 90 (got %s)" % str(seq_240))
+
+	# Frame pacing policy matrix.
+	var pol_match := DisplayAndHotkeyPrefs.compute_frame_pacing_policy(60, 60.0, true, true, false)
+	if int(pol_match["vsync_mode"]) != DisplayServer.VSYNC_ENABLED or int(pol_match["engine_max_fps"]) != 0 or bool(pol_match["use_win_pacer"]):
+		failures.append("60 Hz @ 60 fps must hand pacing to hardware VSync with max_fps=0 (got %s)" % str(pol_match))
+	var pol_240_win := DisplayAndHotkeyPrefs.compute_frame_pacing_policy(60, 240.0, true, true, false)
+	if int(pol_240_win["vsync_mode"]) != DisplayServer.VSYNC_DISABLED or int(pol_240_win["engine_max_fps"]) != 0 or not bool(pol_240_win["use_win_pacer"]):
+		failures.append("240 Hz Windows windowed @ 60 fps must use DWM VSYNC_DISABLED + WindowsFramePacing (got %s)" % str(pol_240_win))
+	var pol_240_excl := DisplayAndHotkeyPrefs.compute_frame_pacing_policy(60, 240.0, true, true, true)
+	if int(pol_240_excl["vsync_mode"]) != DisplayServer.VSYNC_ENABLED or int(pol_240_excl["engine_max_fps"]) != 60 or bool(pol_240_excl["use_win_pacer"]):
+		failures.append("exclusive fullscreen must keep safe VSYNC_ENABLED (got %s)" % str(pol_240_excl))
+	var pol_30 := DisplayAndHotkeyPrefs.compute_frame_pacing_policy(30, 240.0, true, true, false)
+	if int(pol_30["vsync_mode"]) != DisplayServer.VSYNC_ENABLED or int(pol_30["engine_max_fps"]) != 30 or bool(pol_30["use_win_pacer"]):
+		failures.append("30 fps power-saving tier must keep VSYNC_ENABLED + max_fps=30 (got %s)" % str(pol_30))
+	var pol_mob := DisplayAndHotkeyPrefs.compute_frame_pacing_policy(120, 120.0, false, false, false)
+	if int(pol_mob["vsync_mode"]) != DisplayServer.VSYNC_ENABLED or int(pol_mob["engine_max_fps"]) != 120 or bool(pol_mob["use_win_pacer"]):
+		failures.append("mobile platform must keep VSYNC_ENABLED + max_fps=target (got %s)" % str(pol_mob))
+
+	# Platform defaults and persistence roundtrip for target_fps & low_power_idle_throttle.
+	var desktop_prefs := DisplayAndHotkeyPrefs.new()
+	desktop_prefs.platform_mobile_override = 0
+	var missing_path := tmp_dir.path_join("does_not_exist.cfg")
+	DirAccess.remove_absolute(missing_path)
+	desktop_prefs.load_display_settings(null, null, null, missing_path, true)
+	if desktop_prefs.low_power_idle_throttle:
+		failures.append("desktop default low_power_idle_throttle must be false")
+	var mobile_prefs := DisplayAndHotkeyPrefs.new()
+	mobile_prefs.platform_mobile_override = 1
+	mobile_prefs.load_display_settings(null, null, null, missing_path, true)
+	if not mobile_prefs.low_power_idle_throttle:
+		failures.append("mobile default low_power_idle_throttle must be true")
+
+	var rt_path := tmp_dir.path_join("roundtrip_display.cfg")
+	desktop_prefs.set_preferred_target_fps(120)
+	desktop_prefs.low_power_idle_throttle = true
+	desktop_prefs.save_display_settings(null, rt_path, true)
+	var reloaded := DisplayAndHotkeyPrefs.new()
+	reloaded.platform_mobile_override = 0
+	reloaded.refresh_rate_override_hz = 240.0
+	reloaded.load_display_settings(null, null, null, rt_path, true)
+	if reloaded.preferred_target_fps != 120 or reloaded.target_fps() != 120 or not reloaded.low_power_idle_throttle:
+		failures.append("target_fps=120 and low_power_idle_throttle=true must persist across reload (fps=%d low=%s)" % [
+			reloaded.target_fps(), str(reloaded.low_power_idle_throttle)
+		])
+	DirAccess.remove_absolute(legacy_path)
+	DirAccess.remove_absolute(rt_path)
+	DirAccess.remove_absolute(tmp_dir)
+
+	# WindowsFramePacing Acquire/Release/ResetSchedule must be idempotent and leak-free.
+	var pacer_script := load("res://presentation/WindowsFramePacing.cs")
+	if pacer_script != null:
+		var pacer: RefCounted = pacer_script.new()
+		var acquired := bool(pacer.call("Acquire"))
+		if DisplayAndHotkeyPrefs.is_windows_platform() and not acquired:
+			failures.append("WindowsFramePacing.Acquire() must succeed on Windows")
+		pacer.call("ResetSchedule")
+		pacer.call("Release")
+		pacer.call("Release")
+		if bool(pacer.get("IsActive")):
+			failures.append("WindowsFramePacing.Release() must deactivate timer period")
+
+
+func _test_save_thumbnail_lazy_capture_and_async_serialization(script: GDScript, failures: Array[String]) -> void:
+	var root := Control.new()
+	root.set_script(script)
+	add_child(root)
+
+	# Opening, updating (page flip), and closing system UI must never trigger _grab_viewport_image().
+	root.stage.clear_pictures()
+	root._viewport_grab_count = 0
+	var open_batch := JSON.stringify([{"number": 12000, "action": 0, "file": "", "text": "save_bg", "args": [0, 1, 1, 1, 255, 0, 0, 100], "anchor": 0, "kind": 2}])
+	var flip_batch := JSON.stringify([{"number": 12010, "action": 0, "file": "", "text": "page2", "args": [0, 1, 1, 1, 255, 10, 10, 100], "anchor": 0, "kind": 2}])
+	var close_batch := JSON.stringify([
+		{"number": 12000, "action": 2, "file": "", "text": "", "args": [0], "anchor": 0, "kind": 2},
+		{"number": 12010, "action": 2, "file": "", "text": "", "args": [0], "anchor": 0, "kind": 2},
+	])
+	root._consume_picture_queue(open_batch)
+	root._consume_picture_queue(flip_batch)
+	root._consume_picture_queue(close_batch)
+	if root._viewport_grab_count != 0:
+		failures.append("opening/flipping/closing system UI must not invoke _grab_viewport_image (count=%d)" % root._viewport_grab_count)
+
+	# System UI temporary capture hiding must toggle visibility without mutating logical state.
+	root.stage.draw_picture(12000, 0, "", "sys_overlay", [0, 1, 1, 1, 255, 0, 0, 100], 0, 2)
+	root.stage.draw_picture(100, 0, "", "scene_layer", [0, 1, 1, 1, 255, 0, 0, 100], 0, 2)
+	var sys_node: Control = root.stage.picture_node(12000)
+	var scene_node: Control = root.stage.picture_node(100)
+	root.stage.set_system_ui_capture_hidden(true)
+	if sys_node == null or sys_node.visible:
+		failures.append("set_system_ui_capture_hidden(true) must hide 12000..12599 node")
+	if scene_node == null or not scene_node.visible:
+		failures.append("set_system_ui_capture_hidden(true) must keep non-system scene nodes visible")
+	if not root.stage.has_visible_system_ui():
+		failures.append("set_system_ui_capture_hidden(true) must not mutate logical has_visible_system_ui()")
+	root.stage.set_system_ui_capture_hidden(false)
+	if not sys_node.visible:
+		failures.append("set_system_ui_capture_hidden(false) must restore system UI node visibility")
+
+	# Async WorkerThreadPool thumbnail resize + atomic write, overwrite ordering, and delete race guard.
+	var slot_name := "save97.jpg"
+	var slot_path: String = root.session.SaveDirectory.path_join(slot_name)
+	DirAccess.remove_absolute(slot_path)
+	root._force_async_thumbnails = true
+	var img_red := Image.create(320, 180, false, Image.FORMAT_RGB8)
+	img_red.fill(Color(0.9, 0.1, 0.1))
+	var img_blue := Image.create(320, 180, false, Image.FORMAT_RGB8)
+	img_blue.fill(Color(0.1, 0.2, 0.9))
+
+	root._clean_scene_image = img_red
+	root._on_pro_feature(0, 0, "Save/" + slot_name)
+	root._clean_scene_image = img_blue
+	root._on_pro_feature(0, 0, "Save/" + slot_name)
+	root.flush_pending_thumbnail_tasks()
+	if not FileAccess.file_exists(slot_path):
+		failures.append("async thumbnail write must produce save97.jpg on disk")
+	else:
+		var loaded := Image.load_from_file(slot_path)
+		if loaded == null or loaded.get_width() != 1024 or loaded.get_height() != 576:
+			failures.append("async thumbnail must resize output JPEG to 1024x576")
+		else:
+			var center_px := loaded.get_pixel(512, 288)
+			if center_px.b <= center_px.r:
+				failures.append("second overwrite must win over superseded first async thumbnail (px=%s)" % str(center_px))
+
+	# Delete immediately after enqueueing an async write must leave no stale file behind.
+	root._clean_scene_image = img_red
+	root._on_pro_feature(0, 0, "Save/" + slot_name)
+	root._on_pro_feature(3, 0, "Save/" + slot_name)
+	root.flush_pending_thumbnail_tasks()
+	if FileAccess.file_exists(slot_path):
+		failures.append("ProFeature kind 3 after async write must leave no stale thumbnail file")
+
+	root._force_async_thumbnails = false
+	root._clean_scene_image = null
+	remove_child(root)
+	root.queue_free()
+
+
+func _test_subframe_visual_interpolation_and_hitboxes(failures: Array[String]) -> void:
+	var st := PictureStage.new()
+	add_child(st)
+
+	# 60 FPS tier: interpolation disabled by default -> apply_visual_interpolation is a no-op.
+	if st.is_visual_interpolation_enabled():
+		failures.append("PictureStage visual interpolation must default to disabled for <= 60 FPS")
+	st.draw_picture(1, 0, "", "move_probe", [0, 1, 1, 1, 255, 100, 100, 100], 0, 2)
+	st.draw_picture(1, 1, "", "", [10, 1, 1, 1, 55, 200, 100, 100], 0, 2)
+	st.tick()
+	var node_60 := st.picture_node(1)
+	var pos_before_60 := node_60.position
+	st.apply_visual_interpolation(0.5)
+	if not node_60.position.is_equal_approx(pos_before_60):
+		failures.append("disabled interpolation must not alter node position")
+
+	# 120 FPS tier: moving + fading picture interpolates midpoint at alpha=0.5 while Opcode 124 hitbox stays logical.
+	st.clear_pictures()
+	st.set_visual_interpolation_enabled(true)
+	st.draw_picture(2, 0, "", "interp_probe", [0, 1, 1, 1, 200, 100, 50, 100], 0, 2)
+	var node := st.picture_node(2)
+	var start_x := node.position.x
+	var start_a := node.modulate.a
+	st.draw_picture(2, 1, "", "", [2, 1, 1, 1, 100, 200, 50, 100], 0, 2)
+	st.tick()  # Tick 1 of 2: logical x = 150, opacity = 150
+	var logical_x_before := int(st.picture_state(2, 0))
+	var logical_rect_before := st.picture_rect(2)
+	st.apply_visual_interpolation(0.5)
+	var expected_mid_x := lerpf(start_x, start_x + 50.0, 0.5)
+	var expected_mid_a := lerpf(start_a, 150.0 / 255.0, 0.5)
+	if absf(node.position.x - expected_mid_x) > 0.5:
+		failures.append("120 FPS interpolation at alpha=0.5 expected x=%.2f got %.2f" % [expected_mid_x, node.position.x])
+	if absf(node.modulate.a - expected_mid_a) > 0.02:
+		failures.append("120 FPS interpolation at alpha=0.5 expected alpha=%.3f got %.3f" % [expected_mid_a, node.modulate.a])
+	if int(st.picture_state(2, 0)) != logical_x_before or st.picture_rect(2) != logical_rect_before:
+		failures.append("sub-frame interpolation must never mutate Opcode 124 logical pose or hitbox")
+
+	# Instant teleport (duration=0) and new picture must snap without mid-air interpolation.
+	st.draw_picture(2, 1, "", "", [0, 1, 1, 1, 255, 500, 50, 100], 0, 2)
+	st.apply_visual_interpolation(0.5)
+	if absf(node.position.x - 500.0) > 0.5:
+		failures.append("instant duration=0 move must snap without interpolating from old position (got %.2f)" % node.position.x)
+
+	# Screen tint fade interpolates smoothly while screen_tint_multiplier() stays on logical tick.
+	st.reset_screen_tint()
+	st.begin_visual_step()
+	st.set_screen_tint(0x000000, 2)
+	st.tick_screen_tint()
+	st.apply_visual_interpolation(0.5)
+	var overlay_r := st.screen_tint_overlay().color.r
+	if absf(overlay_r - 0.75) > 0.03:
+		failures.append("screen tint visual interpolation at alpha=0.5 expected r~0.75 got %.3f" % overlay_r)
+	if absf(st.screen_tint_multiplier().r - 0.5) > 0.02:
+		failures.append("screen_tint_multiplier() must stay on logical tick value (got %.3f)" % st.screen_tint_multiplier().r)
+
+	# Disabling interpolation snaps nodes back to exact logical pose.
+	st.set_visual_interpolation_enabled(false)
+	if absf(st.screen_tint_overlay().color.r - 0.5) > 0.02:
+		failures.append("disabling visual interpolation must snap screen tint overlay to logical color")
+
+	remove_child(st)
+	st.queue_free()
+
+
+func _test_low_power_idle_toggle_and_drawer_behavior(script: GDScript, failures: Array[String]) -> void:
+	var root := Control.new()
+	root.set_script(script)
+	add_child(root)
+
+	# On desktop defaults, low_power_idle_throttle is off so a static title never throttles or enters low_processor_usage_mode.
+	if DisplayAndHotkeyPrefs.is_desktop_platform():
+		if root.low_power_idle_throttle_enabled():
+			failures.append("desktop GameRoot must default low_power_idle_throttle to false")
+		root.phase = "title"
+		root._window_focused = true
+		root._app_paused = false
+		root.faulted = false
+		if root._can_use_low_processor_mode(true):
+			failures.append("_can_use_low_processor_mode(true) must return false when low_power_idle_throttle is off")
+		if root._step_idle_throttle(2.0, true) or root.is_idle_throttled():
+			failures.append("idle throttle must not engage on static title screen when low_power_idle_throttle is off")
+
+	# Drawer button toggles low_power_idle_throttle without closing drawer and immediately wakes idle throttle when disabled.
+	root.overlays.set_touch_ui_enabled(true)
+	root.overlays.open_drawer()
+	root._sync_mobile_and_overlay_state(0.016)
+	var before: bool = bool(root.low_power_idle_throttle_enabled())
+	root.overlays._emit_drawer_action("low_power_idle")
+	if not root.overlays.drawer_open():
+		failures.append("clicking low_power_idle in drawer must keep drawer open")
+	if root.low_power_idle_throttle_enabled() == before:
+		failures.append("drawer action low_power_idle must toggle low_power_idle_throttle")
+	root._sync_mobile_and_overlay_state(0.016)
+	var expected_txt := "低功耗停帧: %s" % ("开" if not before else "关")
+	if root.overlays._drawer_low_power_btn == null or root.overlays._drawer_low_power_btn.text != expected_txt:
+		failures.append("drawer low_power_idle button label mismatch (expected %s)" % expected_txt)
+
+	# Enabling allows idle throttle; disabling immediately wakes out of idle throttle.
+	root.set_low_power_idle_throttle(true, false)
+	root.vm.StopAll()
+	root.stage.clear_pictures()
+	root.overlays.close_non_fault_modals()
+	root.overlays._toast_label.visible = false
+	root.message.close()
+	root.choice.close()
+	root.phase = "title"
+	root._window_focused = true
+	root._app_paused = false
+	root.faulted = false
+	if not root._step_idle_throttle(1.0, true) or not root.is_idle_throttled():
+		failures.append("enabling low_power_idle_throttle must allow idle throttle to engage")
+	root.set_low_power_idle_throttle(false, false)
+	if root.is_idle_throttled() or root._can_use_low_processor_mode(true):
+		failures.append("disabling low_power_idle_throttle must immediately wake from idle throttle")
+
+	remove_child(root)
+	root.queue_free()

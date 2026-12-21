@@ -248,6 +248,7 @@ var _drawer_auto_read_btn: Button
 var _drawer_auto_speed_btn: Button
 var _drawer_hide_ui_btn: Button
 var _drawer_perf_btn: Button
+var _drawer_low_power_btn: Button
 var _drawer_scale_btn: Button
 var _drawer_gamepad_swap_btn: Button
 var _drawer_gamepad_sens_btn: Button
@@ -265,6 +266,7 @@ var _drawer_state_valid := false
 var _drawer_last_in_title := false
 var _drawer_last_can_quick := false
 var _drawer_last_perf_label := ""
+var _drawer_last_low_power_label := ""
 var _drawer_last_scale_label := ""
 var _drawer_last_tab_context := ""
 var _drawer_last_touch_ui_enabled := false
@@ -2093,6 +2095,11 @@ func _build_drawer() -> void:
 	_drawer_perf_btn.pressed.connect(func() -> void: _emit_drawer_action("perf_tier"))
 	col.add_child(_drawer_perf_btn)
 
+	_drawer_low_power_btn = Button.new()
+	_drawer_low_power_btn.text = "低功耗停帧: 关"
+	_drawer_low_power_btn.pressed.connect(func() -> void: _emit_drawer_action("low_power_idle"))
+	col.add_child(_drawer_low_power_btn)
+
 	_drawer_scale_btn = Button.new()
 	_drawer_scale_btn.text = "缩放模式"
 	_drawer_scale_btn.pressed.connect(func() -> void: _emit_drawer_action("scale_mode"))
@@ -2144,7 +2151,7 @@ func _layout_drawer() -> void:
 
 
 func _emit_drawer_action(action: String) -> void:
-	if action != "perf_tier" and action != "scale_mode" and action != "auto_read_speed" \
+	if action != "perf_tier" and action != "low_power_idle" and action != "scale_mode" and action != "auto_read_speed" \
 			and action != "gamepad_swap" and action != "gamepad_cursor_sens":
 		close_drawer()
 	drawer_action_requested.emit(action)
@@ -2252,7 +2259,7 @@ func hide_gesture_guide_card() -> void:
 	set_gesture_guide_dismissed(true, true)
 
 
-func update_drawer_state(in_title: bool, can_quick: bool, perf_label: String, scale_label: String, tab_context: Variant = "hidden", auto_read_enabled: bool = false, auto_speed_label: String = "中", gamepad_swap: bool = false, gamepad_sens_label: String = "1.0x") -> void:
+func update_drawer_state(in_title: bool, can_quick: bool, perf_label: String, scale_label: String, tab_context: Variant = "hidden", auto_read_enabled: bool = false, auto_speed_label: String = "中", gamepad_swap: bool = false, gamepad_sens_label: String = "1.0x", low_power_label: String = "关") -> void:
 	if typeof(tab_context) == TYPE_BOOL:
 		_drawer_tab_context = ("title" if in_title else "save") if bool(tab_context) else "hidden"
 	else:
@@ -2265,6 +2272,7 @@ func update_drawer_state(in_title: bool, can_quick: bool, perf_label: String, sc
 			and _drawer_last_in_title == in_title \
 			and _drawer_last_can_quick == can_quick \
 			and _drawer_last_perf_label == perf_label \
+			and _drawer_last_low_power_label == low_power_label \
 			and _drawer_last_scale_label == scale_label \
 			and _drawer_last_tab_context == _drawer_tab_context \
 			and _drawer_last_touch_ui_enabled == _touch_ui_enabled \
@@ -2279,6 +2287,7 @@ func update_drawer_state(in_title: bool, can_quick: bool, perf_label: String, sc
 	_drawer_last_in_title = in_title
 	_drawer_last_can_quick = can_quick
 	_drawer_last_perf_label = perf_label
+	_drawer_last_low_power_label = low_power_label
 	_drawer_last_scale_label = scale_label
 	_drawer_last_tab_context = _drawer_tab_context
 	_drawer_last_touch_ui_enabled = _touch_ui_enabled
@@ -2303,6 +2312,8 @@ func update_drawer_state(in_title: bool, can_quick: bool, perf_label: String, sc
 		_drawer_title_btn.disabled = in_title
 	if _drawer_perf_btn != null:
 		_drawer_perf_btn.text = "帧率档位: %s" % perf_label
+	if _drawer_low_power_btn != null:
+		_drawer_low_power_btn.text = "低功耗停帧: %s" % low_power_label
 	if _drawer_scale_btn != null:
 		_drawer_scale_btn.text = "缩放模式: %s" % scale_label
 	if _drawer_gamepad_swap_btn != null:

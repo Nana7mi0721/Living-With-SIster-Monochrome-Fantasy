@@ -17,6 +17,7 @@ const _DisplayAndHotkeyPrefs := preload("res://presentation_gd/DisplayAndHotkeyP
 const _CrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
 const _GamepadCursorOverlay := preload("res://presentation_gd/GamepadCursorOverlay.gd")
 const _WindowIconsScript := preload("res://presentation/WindowIcons.cs")
+const _WindowsFramePacingScript := preload("res://presentation/WindowsFramePacing.cs")
 const _ImportStagingQueue := preload("res://presentation/ImportStagingQueue.cs")
 const _IosFilePickerBridge := preload("res://presentation/IosFilePickerBridge.cs")
 const _ModVfsBridge := preload("res://presentation/ModVfsBridge.cs")
@@ -192,6 +193,8 @@ var _vm_trim_probe_override: Object = null
 var _transition_mode := 0
 var _transition_frames := 0
 var _transition_elapsed := 0
+var _prev_transition_alpha := 0.0
+var _curr_transition_alpha := 0.0
 var _boot_splash: Control = null
 var _boot_splash_fading: Control = null
 
@@ -205,6 +208,14 @@ var _window_focused := true
 var _app_paused := false
 var _pending_bootstrap_reload := false
 var _window_icons: RefCounted = null
+var _frame_pacing: RefCounted = null
+var _frame_pre_draw_connected := false
+var _in_offscreen_capture := false
+var _viewport_grab_count := 0
+var _thumb_mutex := Mutex.new()
+var _thumb_generations: Dictionary = {}
+var _thumb_tasks: Dictionary = {}
+var _force_async_thumbnails := false
 var _bottom_safe_inset := 0.0
 var _save_arrow_hover_slot := 0
 var _ios_override: int = -1
@@ -473,6 +484,7 @@ func _start_game(staged: bool = false) -> void:
 		var win := get_window()
 		if win != null and not win.size_changed.is_connected(_on_window_size_changed):
 			win.size_changed.connect(_on_window_size_changed)
+	_init_windows_frame_pacing()
 	_load_display_settings()
 	_apply_safe_area()
 	_apply_windows_window_icons()
@@ -708,6 +720,11 @@ func _on_mobile_data_bootstrap_completed(ok: bool) -> void:
 
 
 func _exit_tree() -> void:
+	flush_pending_thumbnail_tasks()
+	if _frame_pre_draw_connected and RenderingServer.frame_pre_draw.is_connected(_on_frame_pre_draw):
+		RenderingServer.frame_pre_draw.disconnect(_on_frame_pre_draw)
+	_frame_pre_draw_connected = false
+	_release_frame_pacing()
 	if assets != null and assets.has_method("drain_prefetch_tasks"):
 		assets.drain_prefetch_tasks()
 	if _orphan_cleanup_task_id >= 0:
@@ -723,6 +740,8 @@ func _exit_tree() -> void:
 
 
 func _can_use_low_processor_mode(allow_headless: bool = false) -> bool:
+	if _prefs != null and not _prefs.low_power_idle_throttle:
+		return false
 	if (not allow_headless and _is_headless()) or not _window_focused or faulted:
 		return false
 	if phase in ["boot", "setup", "bootstrap", "failed"]:
@@ -759,7 +778,8 @@ func _can_idle_throttle(allow_headless: bool = false) -> bool:
 		return false
 	if OS.get_environment("LWsmf_PERF_STRICT") == "1":
 		return false
-	if not _idle_throttle_active and not allow_headless and Engine.max_fps == 0:
+	if not _idle_throttle_active and not allow_headless and Engine.max_fps == 0 \
+			and (_prefs == null or not _prefs.uses_managed_frame_pacing()):
 		return false
 	if not _can_use_low_processor_mode(allow_headless):
 		return false
@@ -782,6 +802,8 @@ func _step_idle_throttle(delta: float, allow_headless: bool = false) -> bool:
 		if _idle_throttle_sec >= IDLE_THROTTLE_DELAY_SEC and not _idle_throttle_active:
 			_idle_throttle_active = true
 			if not _is_headless():
+				_release_frame_pacing()
+				_prefs.set_background_vsync_safe()
 				Engine.max_fps = mini(IDLE_THROTTLE_FPS, _prefs.target_fps())
 	else:
 		_wake_from_idle_throttle()
@@ -793,7 +815,7 @@ func _wake_from_idle_throttle() -> void:
 	if _idle_throttle_active:
 		_idle_throttle_active = false
 		if not _is_headless() and _window_focused and not _app_paused:
-			_prefs.apply_performance_tier()
+			_apply_performance_tier()
 
 
 func is_idle_throttled() -> bool:
@@ -842,6 +864,10 @@ func _process(delta: float) -> void:
 			guard += 1
 		if deferring_render and stage != null:
 			stage.set_defer_render(false)
+	if stage != null and stage.is_visual_interpolation_enabled():
+		var render_alpha := 1.0 if (splash_blocking or _modal_window_open() or _app_paused or faulted) else clampf(_accumulator / STEP, 0.0, 1.0)
+		stage.apply_visual_interpolation(render_alpha)
+		_apply_transition_interpolation(render_alpha)
 	if not splash_blocking:
 		if router != null and not _ui_hidden_for_cg:
 			router.step_joypad_repeat(delta)
@@ -894,8 +920,6 @@ func _consume_picture_queue(queued: String) -> bool:
 	if not batch is Array:
 		push_error("picture queue JSON is not an array: %s" % queued.left(120))
 		return false
-	if _batch_opens_system_ui(batch) and not _system_ui_visible():
-		_clean_scene_image = _grab_viewport_image()
 	for p in batch:
 		if not p is Dictionary:
 			continue
@@ -979,6 +1003,7 @@ static func crop_image_to_content_rect(image: Image, vp_transform: Transform2D =
 
 
 func _grab_viewport_image() -> Image:
+	_viewport_grab_count += 1
 	if _is_headless() or not is_inside_tree():
 		return null
 	var viewport := get_viewport()
@@ -1052,6 +1077,8 @@ func advance_frame() -> void:
 		vm.BeginFrameInput()
 	if stage != null:
 		stage.rotate_hit_polls()
+		if stage.is_visual_interpolation_enabled():
+			stage.begin_visual_step()
 	var defer_step := _stage_has_defer_render and stage != null
 	if defer_step:
 		stage.set_defer_render(true)
@@ -1479,6 +1506,8 @@ func _clear_transition_overlays() -> void:
 	_transition_mode = 0
 	_transition_freeze_active = false
 	_transition_freeze_frames = 0
+	_prev_transition_alpha = 0.0
+	_curr_transition_alpha = 0.0
 	if _transition_rect != null:
 		_transition_rect.color.a = 0.0
 		_transition_rect.visible = false
@@ -1634,6 +1663,8 @@ func _on_transition(kind: int, flags: int) -> void:
 	_transition_elapsed = 0
 	if phase_mode == 2:
 		_transition_mode = 1
+		_prev_transition_alpha = 1.0
+		_curr_transition_alpha = 1.0
 		if _transition_freeze_active and _transition_freeze_rect != null and _transition_freeze_rect.texture != null:
 			_transition_freeze_rect.visible = true
 			_transition_freeze_rect.modulate.a = 1.0
@@ -1648,10 +1679,25 @@ func _on_transition(kind: int, flags: int) -> void:
 			_transition_freeze_rect.visible = false
 			_transition_freeze_rect.texture = null
 		_transition_mode = 0
+		_prev_transition_alpha = 0.0
+		_curr_transition_alpha = 0.0
 		if _transition_rect != null:
 			_transition_rect.visible = true
 			_transition_rect.color.a = 0.0
 	status("transition kind=%d flags=%d (fade %d frames)" % [kind, flags, _transition_frames])
+
+
+func _apply_transition_interpolation(alpha: float) -> void:
+	if _transition_frames <= 0:
+		return
+	var interp_alpha := lerpf(_prev_transition_alpha, _curr_transition_alpha, clampf(alpha, 0.0, 1.0))
+	if _transition_mode == 1:
+		if _transition_freeze_active and _transition_freeze_rect != null:
+			_transition_freeze_rect.modulate.a = interp_alpha
+		elif _transition_rect != null:
+			_transition_rect.color.a = interp_alpha
+	elif _transition_rect != null:
+		_transition_rect.color.a = interp_alpha
 
 
 ## Mode 0: black triangle wave 0 -> 1 -> 0; Mode 1: crossfade/fadeout 1 -> 0.
@@ -1666,6 +1712,7 @@ func _tick_transition() -> void:
 			if idle or _transition_freeze_frames >= MAX_TRANSITION_FREEZE_FRAMES:
 				_clear_transition_overlays()
 		return
+	_prev_transition_alpha = _curr_transition_alpha
 	_transition_elapsed += 1
 	if _transition_elapsed >= _transition_frames:
 		_clear_transition_overlays()
@@ -1673,12 +1720,15 @@ func _tick_transition() -> void:
 	var t := clampf(float(_transition_elapsed) / float(_transition_frames), 0.0, 1.0)
 	if _transition_mode == 1:
 		var alpha := 1.0 - t
+		_curr_transition_alpha = alpha
 		if _transition_freeze_active and _transition_freeze_rect != null:
 			_transition_freeze_rect.modulate.a = alpha
 		elif _transition_rect != null:
 			_transition_rect.color.a = alpha
 	elif _transition_rect != null:
-		_transition_rect.color.a = 1.0 - absf(2.0 * t - 1.0)
+		var tri := 1.0 - absf(2.0 * t - 1.0)
+		_curr_transition_alpha = tri
+		_transition_rect.color.a = tri
 
 
 func _on_effect(kind: int, duration: int, args: Array) -> void:
@@ -1690,6 +1740,43 @@ func _on_effect(kind: int, duration: int, args: Array) -> void:
 
 ## Opcode 1000 kinds 0/3 touch save thumbnails; kind 5 stays a VM timed wait.
 func _on_pro_feature(kind: int, _milliseconds: int, path: String) -> void:
+	_handle_save_thumbnail_request(kind, path, 0)
+
+
+func _bump_thumbnail_generation(task_key: String) -> int:
+	_thumb_mutex.lock()
+	var next_gen := int(_thumb_generations.get(task_key, 0)) + 1
+	_thumb_generations[task_key] = next_gen
+	_thumb_mutex.unlock()
+	return next_gen
+
+
+func _is_thumbnail_generation_current(task_key: String, gen: int) -> bool:
+	_thumb_mutex.lock()
+	var current := int(_thumb_generations.get(task_key, 0)) == gen
+	_thumb_mutex.unlock()
+	return current
+
+
+func _wait_thumbnail_task(task_key: String) -> void:
+	if not _thumb_tasks.has(task_key):
+		return
+	var entry: Variant = _thumb_tasks[task_key]
+	_thumb_tasks.erase(task_key)
+	var task_id := int(entry.get("id", -1)) if entry is Dictionary else int(entry)
+	if task_id >= 0:
+		WorkerThreadPool.wait_for_task_completion(task_id)
+
+
+func flush_pending_thumbnail_tasks() -> void:
+	if _thumb_tasks.is_empty():
+		return
+	var keys := _thumb_tasks.keys()
+	for raw_key in keys:
+		_wait_thumbnail_task(str(raw_key))
+
+
+func _handle_save_thumbnail_request(kind: int, path: String, refresh_slot: int) -> void:
 	var logical := path.replace("\\", "/").strip_edges()
 	if not logical.to_lower().begins_with("save/"):
 		return
@@ -1708,27 +1795,31 @@ func _on_pro_feature(kind: int, _milliseconds: int, path: String) -> void:
 		status("pro-feature %d: save directory unavailable" % kind)
 		return
 	var target: String = directory.path_join(file_name)
+	var task_key := target.replace("\\", "/").to_lower()
 	match kind:
 		0:
 			var image := _thumbnail_source_image()
 			if image == null:
 				status("save thumbnail failed: no viewport image")
 				return
-			if image.get_width() != 1024 or image.get_height() != 576:
-				image.resize(1024, 576, Image.INTERPOLATE_BILINEAR)
 			var dir_error := DirAccess.make_dir_recursive_absolute(directory)
 			if dir_error != OK:
 				status("save thumbnail failed: %s" % error_string(dir_error))
 				return
-			var save_error := image.save_jpg(target, 0.90)
-			if save_error != OK:
-				status("save thumbnail failed: %s" % error_string(save_error))
-				return
-			if assets != null:
-				assets.invalidate_path(logical)
-				assets.invalidate_path("save/" + file_name)
-			status("save thumbnail written: %s" % file_name)
+			# Supersede any prior in-flight write for this slot before waiting so stale work exits early.
+			var gen := _bump_thumbnail_generation(task_key)
+			_wait_thumbnail_task(task_key)
+			var run_async := (not _is_headless()) or _force_async_thumbnails
+			if run_async:
+				var task_id := WorkerThreadPool.add_task(
+					Callable(self, "_run_thumbnail_write_worker").bind(image, target, task_key, gen, logical, file_name, refresh_slot, true)
+				)
+				_thumb_tasks[task_key] = {"id": task_id, "gen": gen}
+			else:
+				_run_thumbnail_write_worker(image, target, task_key, gen, logical, file_name, refresh_slot, false)
 		3:
+			_bump_thumbnail_generation(task_key)
+			_wait_thumbnail_task(task_key)
 			if FileAccess.file_exists(target):
 				var delete_error := DirAccess.remove_absolute(target)
 				if delete_error != OK:
@@ -1747,10 +1838,86 @@ func _on_pro_feature(kind: int, _milliseconds: int, path: String) -> void:
 			status("save thumbnail deleted: %s" % file_name)
 
 
+func _run_thumbnail_write_worker(
+		image: Image,
+		target: String,
+		task_key: String,
+		gen: int,
+		logical: String,
+		file_name: String,
+		refresh_slot: int,
+		deferred_finish: bool
+	) -> void:
+	if not _is_thumbnail_generation_current(task_key, gen):
+		return
+	if image.get_width() != 1024 or image.get_height() != 576:
+		image.resize(1024, 576, Image.INTERPOLATE_BILINEAR)
+	if not _is_thumbnail_generation_current(task_key, gen):
+		return
+	var jpg_bytes := image.save_jpg_to_buffer(0.90)
+	var ok := false
+	if not jpg_bytes.is_empty() and _is_thumbnail_generation_current(task_key, gen):
+		ok = _SaveTransferArchive.write_bytes_atomic(target, jpg_bytes)
+	if not _is_thumbnail_generation_current(task_key, gen):
+		return
+	if deferred_finish:
+		call_deferred("_on_thumbnail_write_completed", task_key, gen, logical, file_name, ok, refresh_slot)
+	else:
+		_on_thumbnail_write_completed(task_key, gen, logical, file_name, ok, refresh_slot)
+
+
+func _on_thumbnail_write_completed(
+		task_key: String,
+		gen: int,
+		logical: String,
+		file_name: String,
+		ok: bool,
+		refresh_slot: int
+	) -> void:
+	if _thumb_tasks.has(task_key):
+		var entry: Variant = _thumb_tasks[task_key]
+		if entry is Dictionary and int(entry.get("gen", -1)) == gen:
+			_wait_thumbnail_task(task_key)
+	if not _is_thumbnail_generation_current(task_key, gen):
+		return
+	if not ok:
+		status("save thumbnail failed: %s" % file_name)
+		return
+	if assets != null:
+		assets.invalidate_path(logical)
+		assets.invalidate_path("save/" + file_name)
+	if refresh_slot > 0 and session != null and _save_load_ui_active():
+		session.RefreshSaveUiForSlot(refresh_slot)
+	status("save thumbnail written: %s" % file_name)
+
+
 func _thumbnail_source_image() -> Image:
 	if _system_ui_visible() and _clean_scene_image != null:
-		return _clean_scene_image
-	return _grab_viewport_image()
+		return _clean_scene_image.duplicate()
+	if _is_headless() or not is_inside_tree():
+		return null
+	var hide_sys_ui := _system_ui_visible() and stage != null
+	var hide_overlays := overlays != null and overlays.visible
+	var hide_cursor := gamepad_cursor != null and gamepad_cursor.visible
+	if not hide_sys_ui and not hide_overlays and not hide_cursor:
+		return _grab_viewport_image()
+	if hide_sys_ui:
+		stage.set_system_ui_capture_hidden(true)
+	if hide_overlays:
+		overlays.visible = false
+	if hide_cursor:
+		gamepad_cursor.visible = false
+	_in_offscreen_capture = true
+	RenderingServer.force_draw(false, 0.0)
+	_in_offscreen_capture = false
+	var img := _grab_viewport_image()
+	if hide_sys_ui:
+		stage.set_system_ui_capture_hidden(false)
+	if hide_overlays:
+		overlays.visible = true
+	if hide_cursor:
+		gamepad_cursor.visible = true
+	return img
 
 
 ## Standard choice window center.y=288 (touch line height 36); Sys3/Sys4 override it.
@@ -1871,6 +2038,8 @@ func _notification(what: int) -> void:
 			if is_inside_tree():
 				get_tree().paused = true
 		elif not _is_headless():
+			_release_frame_pacing()
+			_prefs.set_background_vsync_safe()
 			OS.low_processor_usage_mode = false
 			Engine.max_fps = 10
 		return
@@ -1913,9 +2082,13 @@ func _notification(what: int) -> void:
 			_window_focused = false
 			_idle_throttle_sec = 0.0
 			_idle_throttle_active = false
+			_release_frame_pacing()
+			_prefs.set_background_vsync_safe()
 			OS.low_processor_usage_mode = false
 			# Keep minimized desktop throttle at 10 fps so 60Hz catch-up (6 steps <= MAX_STEPS_PER_FRAME=8) stays aligned with audio.
 			Engine.max_fps = 10
+		elif not _is_headless() and _window_focused and not _app_paused:
+			_apply_performance_tier()
 		return
 	if what == NOTIFICATION_APPLICATION_FOCUS_IN or what == NOTIFICATION_WM_WINDOW_FOCUS_IN:
 		_restore_render_and_tree()
@@ -1944,6 +2117,8 @@ func _notification(what: int) -> void:
 	_idle_throttle_active = false
 	_clear_held_input()
 	if not _is_headless() and is_desktop_platform():
+		_release_frame_pacing()
+		_prefs.set_background_vsync_safe()
 		OS.low_processor_usage_mode = false
 		Engine.max_fps = 10
 
@@ -2486,9 +2661,50 @@ func _refresh_windows_window_icons(delay: float) -> void:
 		return
 
 
+func _init_windows_frame_pacing() -> void:
+	if _is_headless() or not _DisplayAndHotkeyPrefs.is_windows_platform():
+		return
+	if _frame_pacing == null:
+		_frame_pacing = _WindowsFramePacingScript.new()
+	if not _frame_pre_draw_connected and not RenderingServer.frame_pre_draw.is_connected(_on_frame_pre_draw):
+		RenderingServer.frame_pre_draw.connect(_on_frame_pre_draw)
+		_frame_pre_draw_connected = true
+
+
+func _release_frame_pacing() -> void:
+	if _frame_pacing != null and _frame_pacing.has_method("Release"):
+		_frame_pacing.call("Release")
+
+
+func _sync_frame_pacing_and_interp() -> void:
+	if stage != null and stage.has_method("set_visual_interpolation_enabled"):
+		stage.set_visual_interpolation_enabled(target_fps() > 60)
+	if _is_headless() or _frame_pacing == null:
+		return
+	if not _window_focused or _app_paused or _idle_throttle_active:
+		_release_frame_pacing()
+		return
+	if _prefs.should_use_windows_timer_period():
+		_frame_pacing.call("Acquire")
+		_frame_pacing.call("ResetSchedule")
+	else:
+		_release_frame_pacing()
+
+
+func _on_frame_pre_draw() -> void:
+	if _in_offscreen_capture or _is_headless() or _app_paused or not _window_focused:
+		return
+	if _idle_throttle_active:
+		return
+	if _frame_pacing == null or not _prefs.should_use_windows_frame_pacer():
+		return
+	_frame_pacing.call("WaitForNextFrame", target_fps())
+
+
 func _load_display_settings() -> void:
 	_prefs.load_display_settings(self, assets, audio)
 	_display_settings_loaded = true
+	_apply_performance_tier()
 	_apply_gamepad_prefs()
 
 
@@ -2503,16 +2719,19 @@ func cycle_window_size() -> String:
 		return headless_label
 	if _prefs.display_is_fullscreen():
 		_prefs.apply_windowed_size(self, BASE_WINDOW_SIZE, overlays, assets)
+		_apply_performance_tier()
 		_show_toast("窗口: 最小 1024×576")
 		status("window=1024x576")
 		return "1024x576"
 	var target := window_growth_target(DisplayServer.window_get_size(), DisplayServer.screen_get_usable_rect())
 	if target == Vector2i.ZERO:
 		_prefs.enter_fullscreen(assets)
+		_apply_performance_tier()
 		_show_toast("窗口: 全屏")
 		status("window=fullscreen")
 		return "fullscreen"
 	_prefs.apply_windowed_size(self, target, overlays, assets)
+	_apply_performance_tier()
 	_show_toast("窗口: %d×%d" % [target.x, target.y])
 	status("window=%dx%d" % [target.x, target.y])
 	return "%dx%d" % [target.x, target.y]
@@ -2527,9 +2746,11 @@ func toggle_fullscreen() -> void:
 		return
 	if _prefs.display_is_fullscreen():
 		_prefs.apply_windowed_size(self, BASE_WINDOW_SIZE, overlays, assets)
+		_apply_performance_tier()
 		_show_toast("窗口: 最小 1024×576")
 	else:
 		_prefs.enter_fullscreen(assets)
+		_apply_performance_tier()
 		_show_toast("窗口: 全屏")
 	status("fullscreen=%s" % str(_prefs.fullscreen))
 
@@ -3119,19 +3340,41 @@ func target_fps() -> int:
 func _apply_performance_tier() -> void:
 	_idle_throttle_sec = 0.0
 	_idle_throttle_active = false
-	_prefs.apply_performance_tier()
+	_prefs.apply_performance_tier(_frame_pacing != null)
+	_sync_frame_pacing_and_interp()
 
 
 func cycle_performance_tier() -> int:
 	_idle_throttle_sec = 0.0
 	_idle_throttle_active = false
-	_prefs.perf_tier = (_prefs.perf_tier + 1) % PERF_FPS_LEVELS.size()
-	_prefs.apply_performance_tier()
+	_prefs.cycle_target_fps()
+	_apply_performance_tier()
 	_save_display_settings()
 	var label := _prefs.perf_label()
 	_show_toast("帧率: %s" % label)
 	status("frame_rate=%s" % label)
 	return _prefs.target_fps()
+
+
+func low_power_idle_throttle_enabled() -> bool:
+	return _prefs.low_power_idle_throttle
+
+
+func set_low_power_idle_throttle(enabled: bool, show_feedback: bool = true) -> bool:
+	_prefs.low_power_idle_throttle = enabled
+	if not enabled:
+		if not _is_headless():
+			OS.low_processor_usage_mode = false
+		_wake_from_idle_throttle()
+	_save_display_settings()
+	if show_feedback:
+		_show_toast("低功耗停帧: %s" % _prefs.low_power_idle_label())
+	status("low_power_idle=%s" % str(enabled))
+	return enabled
+
+
+func toggle_low_power_idle_throttle(show_feedback: bool = true) -> bool:
+	return set_low_power_idle_throttle(not _prefs.low_power_idle_throttle, show_feedback)
 
 
 func toggle_titlebar_fps() -> bool:
@@ -3204,7 +3447,8 @@ func _sync_mobile_and_overlay_state(delta: float) -> void:
 			user_auto_read_enabled,
 			auto_read_speed_label(),
 			_prefs.gamepad_swap_confirm_cancel,
-			_prefs.gamepad_sensitivity_label()
+			_prefs.gamepad_sensitivity_label(),
+			_prefs.low_power_idle_label()
 		)
 		overlays.sync_bg_resume_banner_visibility(phase == "title" and not save_ui and not faulted)
 	_prefs.poll_safe_area_and_title_fps(delta, self, overlays)
@@ -3425,6 +3669,16 @@ func _on_joy_connection_notice(connected: bool, device_name: String) -> void:
 func poll_joypad_connections(current_ids: Array) -> void:
 	if router == null:
 		return
+	if current_ids.is_empty() and _joy_connected_snapshot.is_empty():
+		return
+	if current_ids.size() == _joy_connected_snapshot.size():
+		var unchanged := true
+		for i in range(current_ids.size()):
+			if int(current_ids[i]) != _joy_connected_snapshot[i]:
+				unchanged = false
+				break
+		if unchanged:
+			return
 	var current_set: Dictionary = {}
 	for raw_id in current_ids:
 		current_set[int(raw_id)] = true
@@ -3696,6 +3950,8 @@ func _on_drawer_action(action: String) -> void:
 			open_mod_manager()
 		"perf_tier":
 			cycle_performance_tier()
+		"low_power_idle":
+			toggle_low_power_idle_throttle(true)
 		"scale_mode":
 			cycle_scaling_mode()
 		"gamepad_swap":
@@ -3719,6 +3975,7 @@ func can_open_quick_ui() -> bool:
 func open_save_transfer() -> void:
 	if overlays == null or session == null or faulted or phase in ["setup", "bootstrap", "failed"]:
 		return
+	flush_pending_thumbnail_tasks()
 	set_ui_hidden_for_cg(false)
 	_pending_post_import_refresh = false
 	overlays.open_save_transfer(session.SaveDirectory, session)
@@ -4305,7 +4562,7 @@ func _on_save_slot_save_requested(slot: int, _pointer_pos: Vector2, _is_pointer:
 	_arm_modal_release_guard()
 	if ok:
 		var thumb_logical := "Save/save%d.jpg" % slot
-		_on_pro_feature(0, 0, thumb_logical)
+		_handle_save_thumbnail_request(0, thumb_logical, slot)
 		if assets != null:
 			assets.invalidate_path(thumb_logical)
 		session.RefreshSaveUiForSlot(slot)

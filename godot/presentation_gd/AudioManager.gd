@@ -10,6 +10,7 @@ extends Node
 const CHANNEL_BGM := 0
 const CHANNEL_BGS := 1
 const CHANNEL_SE := 2
+const _LONG_CHANNELS: Array[int] = [CHANNEL_BGM, CHANNEL_BGS]
 const CHANNEL_COUNT := 3
 const SE_VOICE_COUNT := 6
 const SE_UNLOOP_CACHE_MAX := 16
@@ -441,11 +442,11 @@ func reconcile_audio_output() -> bool:
 	var device_changed := not _last_output_device.is_empty() and current_dev != _last_output_device
 	_last_output_device = current_dev
 	if device_changed:
-		for ch in [CHANNEL_BGM, CHANNEL_BGS]:
+		for ch in _LONG_CHANNELS:
 			_reconcile_failures[ch] = 0
 			_reconcile_cooldown_until_ms[ch] = 0
 	var recovered := false
-	for channel in [CHANNEL_BGM, CHANNEL_BGS]:
+	for channel in _LONG_CHANNELS:
 		var track: Dictionary = _tracks[channel]
 		if track.is_empty():
 			continue

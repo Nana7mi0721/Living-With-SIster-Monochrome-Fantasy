@@ -2320,6 +2320,9 @@ public partial class VmController : Node, IHost, IVmSession
                 }
             }
 
+            if (OperatingSystem.IsWindows())
+                return false;
+
             foreach (string existing in Directory.EnumerateFiles(saveDir))
             {
                 string existingName = Path.GetFileName(existing);

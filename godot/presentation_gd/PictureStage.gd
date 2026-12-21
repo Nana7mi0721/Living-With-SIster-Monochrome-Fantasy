@@ -71,6 +71,17 @@ var _restoring_snapshot := false
 var _dirty_render_slots: Dictionary = {}
 var _trimmed_texture_slots: Dictionary = {}  # number -> resolved_file
 var _cg_ui_hidden := false
+var _system_ui_capture_hidden := false
+var _visual_interp_enabled := false
+var _visual_step_prepared := false
+var _prev_visual: Dictionary = {}            # number -> visual snapshot dict
+var _curr_visual: Dictionary = {}            # number -> visual snapshot dict
+var _interp_slots: Dictionary = {}           # number -> true while prev != curr
+var _snap_visual_slots: Dictionary = {}      # number -> true when next render must snap
+var _prev_screen_tint := Color(1, 1, 1)
+var _curr_screen_tint := Color(1, 1, 1)
+var _screen_tint_interp_active := false
+var _render_alpha := 1.0
 var _shapes := _PictureShapes.new()
 var _effects := _PictureEffects.new()
 
@@ -156,6 +167,172 @@ func set_cg_ui_hidden(hidden: bool) -> void:
 			_render_picture_now(num)
 
 
+## Visual-only temporary hide for slots 12000..12599 during on-demand save thumbnail capture.
+func set_system_ui_capture_hidden(hidden: bool) -> void:
+	if _system_ui_capture_hidden == hidden:
+		return
+	_system_ui_capture_hidden = hidden
+	for slot_key in _pictures.keys():
+		var num := int(slot_key)
+		if num >= 12000 and num <= 12599:
+			if hidden:
+				var node: Control = _pictures[slot_key]
+				if node != null and is_instance_valid(node):
+					node.visible = false
+			else:
+				_render_picture_now(num)
+
+
+func is_visual_interpolation_enabled() -> bool:
+	return _visual_interp_enabled
+
+
+func set_visual_interpolation_enabled(enabled: bool) -> void:
+	if _visual_interp_enabled == enabled:
+		return
+	_visual_interp_enabled = enabled
+	_visual_step_prepared = false
+	_render_alpha = 1.0
+	if not enabled:
+		for raw_slot in _interp_slots.keys():
+			var slot := int(raw_slot)
+			var curr: Variant = _curr_visual.get(slot, null)
+			if curr is Dictionary:
+				_apply_visual_snapshot(slot, curr as Dictionary)
+		if _screen_tint_interp_active:
+			_apply_screen_tint_visual(_curr_screen_tint)
+		_prev_visual.clear()
+		_curr_visual.clear()
+		_interp_slots.clear()
+		_snap_visual_slots.clear()
+		_screen_tint_interp_active = false
+		return
+	_prev_visual.clear()
+	_curr_visual.clear()
+	_interp_slots.clear()
+	_snap_visual_slots.clear()
+	for raw_slot in _pictures.keys():
+		var slot := int(raw_slot)
+		var node: Control = _pictures[raw_slot]
+		if node == null or not is_instance_valid(node) or not node.visible:
+			continue
+		var snap := _capture_node_visual(node)
+		_prev_visual[slot] = snap
+		_curr_visual[slot] = snap
+	_prev_screen_tint = screen_tint
+	_curr_screen_tint = screen_tint
+	_screen_tint_interp_active = false
+
+
+func begin_visual_step() -> void:
+	if not _visual_interp_enabled:
+		return
+	_visual_step_prepared = true
+	if not _interp_slots.is_empty():
+		for raw_slot in _interp_slots.keys():
+			var slot := int(raw_slot)
+			var curr: Variant = _curr_visual.get(slot, null)
+			if curr is Dictionary:
+				_prev_visual[slot] = curr
+				_apply_visual_snapshot(slot, curr as Dictionary)
+		_interp_slots.clear()
+	if _screen_tint_interp_active:
+		_prev_screen_tint = _curr_screen_tint
+		_apply_screen_tint_visual(_curr_screen_tint)
+		_screen_tint_interp_active = false
+
+
+func apply_visual_interpolation(alpha: float) -> void:
+	if not _visual_interp_enabled:
+		return
+	var a := clampf(alpha, 0.0, 1.0)
+	_render_alpha = a
+	for raw_slot in _interp_slots.keys():
+		var slot := int(raw_slot)
+		var node: Control = _pictures.get(slot, null)
+		if node == null or not is_instance_valid(node) or not node.visible:
+			continue
+		var p: Dictionary = _prev_visual.get(slot, {})
+		var c: Dictionary = _curr_visual.get(slot, {})
+		if p.is_empty() or c.is_empty():
+			continue
+		var sz: Vector2 = (p["size"] as Vector2).lerp(c["size"] as Vector2, a)
+		node.size = sz
+		node.position = (p["pos"] as Vector2).lerp(c["pos"] as Vector2, a)
+		node.pivot_offset = sz * 0.5
+		var p_scale: Vector2 = p["scale"]
+		var c_scale: Vector2 = c["scale"]
+		var sx := c_scale.x if (p_scale.x * c_scale.x < 0.0) else lerpf(p_scale.x, c_scale.x, a)
+		var sy := c_scale.y if (p_scale.y * c_scale.y < 0.0) else lerpf(p_scale.y, c_scale.y, a)
+		node.scale = Vector2(sx, sy)
+		node.rotation = lerpf(float(p["rot"]), float(c["rot"]), a)
+		node.modulate = (p["mod"] as Color).lerp(c["mod"] as Color, a)
+	if _screen_tint_interp_active:
+		_apply_screen_tint_visual(_prev_screen_tint.lerp(_curr_screen_tint, a))
+
+
+static func _capture_node_visual(node: Control) -> Dictionary:
+	return {
+		"pos": node.position,
+		"size": node.size,
+		"scale": node.scale,
+		"rot": node.rotation,
+		"mod": node.modulate,
+	}
+
+
+static func _visual_snapshots_differ(a: Dictionary, b: Dictionary) -> bool:
+	if not (a["pos"] as Vector2).is_equal_approx(b["pos"] as Vector2):
+		return true
+	if not (a["size"] as Vector2).is_equal_approx(b["size"] as Vector2):
+		return true
+	if not (a["scale"] as Vector2).is_equal_approx(b["scale"] as Vector2):
+		return true
+	if not is_equal_approx(float(a["rot"]), float(b["rot"])):
+		return true
+	return not (a["mod"] as Color).is_equal_approx(b["mod"] as Color)
+
+
+func _apply_visual_snapshot(slot: int, snap: Dictionary) -> void:
+	var node: Control = _pictures.get(slot, null)
+	if node == null or not is_instance_valid(node):
+		return
+	var sz: Vector2 = snap["size"]
+	node.size = sz
+	node.position = snap["pos"]
+	node.pivot_offset = sz * 0.5
+	node.scale = snap["scale"]
+	node.rotation = float(snap["rot"])
+	node.modulate = snap["mod"]
+
+
+func _record_rendered_visual(number: int, node: Control) -> void:
+	if not _visual_interp_enabled:
+		return
+	var snap := _capture_node_visual(node)
+	var must_snap := _snap_visual_slots.has(number) or not _curr_visual.has(number)
+	if must_snap:
+		_snap_visual_slots.erase(number)
+		_prev_visual[number] = snap
+		_curr_visual[number] = snap
+		_interp_slots.erase(number)
+		return
+	if not _prev_visual.has(number):
+		_prev_visual[number] = _curr_visual[number]
+	_curr_visual[number] = snap
+	if _visual_snapshots_differ(_prev_visual[number], snap):
+		_interp_slots[number] = true
+	else:
+		_interp_slots.erase(number)
+
+
+func _clear_visual_slot(number: int) -> void:
+	_prev_visual.erase(number)
+	_curr_visual.erase(number)
+	_interp_slots.erase(number)
+	_snap_visual_slots.erase(number)
+
+
 # Packs R/G/B multipliers in bits 16/8/0 as percentages (100 = neutral); bit 24 is the
 # flash flag (triangle ramp back to origin). The overlay multiplies the map and scene
 # pictures; top HUD/system pictures are lifted above it so menus stay readable.
@@ -173,14 +350,14 @@ func set_screen_tint(packed: int, frames: int) -> void:
 	_tint_flash = (packed & _WolfConst.PIC_FLAG_TINT_FLASH) != 0
 	_tint_duration = maxi(frames, 0)
 	_tint_elapsed = 0
-	_apply_screen_tint()
+	_apply_screen_tint(_tint_duration == 0)
 
 
 func tick_screen_tint() -> void:
 	if _tint_elapsed >= _tint_duration:
 		return
 	_tint_elapsed += 1
-	_apply_screen_tint()
+	_apply_screen_tint(false)
 
 
 func reset_screen_tint() -> void:
@@ -189,7 +366,7 @@ func reset_screen_tint() -> void:
 	_tint_elapsed = 0
 	_tint_duration = 0
 	_tint_flash = false
-	_apply_screen_tint()
+	_apply_screen_tint(true)
 
 
 func screen_tint_multiplier() -> Color:
@@ -211,7 +388,17 @@ static func packed_multiplier(packed: int) -> Color:
 		float(packed & 0xFF) / 100.0)
 
 
-func _apply_screen_tint() -> void:
+func _apply_screen_tint_visual(tint_color: Color) -> void:
+	if _screen_tint_overlay == null:
+		_build_layers()
+	var next_color := Color(tint_color.r, tint_color.g, tint_color.b, 1.0)
+	var next_visible := not next_color.is_equal_approx(Color.WHITE)
+	if _screen_tint_overlay.color != next_color or _screen_tint_overlay.visible != next_visible:
+		_screen_tint_overlay.color = next_color
+		_screen_tint_overlay.visible = next_visible
+
+
+func _apply_screen_tint(snap_visual: bool = false) -> void:
 	var next_tint := _tint_now()
 	if _screen_tint_overlay == null:
 		_build_layers()
@@ -223,6 +410,14 @@ func _apply_screen_tint() -> void:
 		screen_tint = next_tint
 		_screen_tint_overlay.color = next_color
 		_screen_tint_overlay.visible = next_visible
+	if _visual_interp_enabled:
+		if snap_visual:
+			_prev_screen_tint = next_tint
+			_curr_screen_tint = next_tint
+			_screen_tint_interp_active = false
+		else:
+			_curr_screen_tint = next_tint
+			_screen_tint_interp_active = not _prev_screen_tint.is_equal_approx(_curr_screen_tint)
 
 
 func is_deferring_render() -> bool:
@@ -496,6 +691,7 @@ func _free_picture(number: int) -> void:
 	_visible_system_ui_slots.erase(number)
 	_dirty_render_slots.erase(number)
 	_trimmed_texture_slots.erase(number)
+	_clear_visual_slot(number)
 	if _pictures.has(number):
 		var node: Control = _pictures[number]
 		_pictures.erase(number)
@@ -1273,6 +1469,8 @@ func _begin_draw(number: int, file: String, text: String, args: Array, anchor: i
 		}
 	else:
 		state["current"] = state["target"].duplicate()
+		if _visual_interp_enabled and duration == 0:
+			_snap_visual_slots[number] = true
 	_states[number] = state
 	_sync_animating_slot(number)
 	_render_picture(number)
@@ -1318,6 +1516,8 @@ func _begin_move(number: int, _file: String, _text: String, args: Array, anchor:
 		state["fade"] = 0
 		state["transition"] = null
 		state["current"] = target.duplicate()
+		if _visual_interp_enabled and duration == 0:
+			_snap_visual_slots[number] = true
 	_states[number] = state
 	_sync_animating_slot(number)
 	_render_picture(number)
@@ -1478,6 +1678,9 @@ static func _pose_differs(a: Dictionary, b: Dictionary) -> bool:
 
 
 func tick() -> void:
+	if _visual_interp_enabled and not _visual_step_prepared:
+		begin_visual_step()
+	_visual_step_prepared = false
 	_activate_delayed_pictures()
 	if _animating_slots.is_empty():
 		return
@@ -1595,16 +1798,19 @@ func _render_picture_now(number: int) -> void:
 	node.z_index = SCREEN_TINT_UI_PICTURE_Z if _is_screen_tint_ui(number) else 0
 	if bool(state.get("hidden", false)):
 		node.visible = false
+		_clear_visual_slot(number)
 		return
 	var pose: Dictionary = state["current"]
 	var scale_x_pct := int(pose.get("scale", 100))
 	var scale_y_pct := int(pose.get("scale_y", 100))
 	if scale_x_pct == 0 or scale_y_pct == 0:
 		node.visible = false
+		_clear_visual_slot(number)
 		return
 	if int(pose.get("opacity", 255)) > 0 and _trimmed_texture_slots.has(number):
 		_restore_trimmed_slot(number)
-	node.visible = not (_cg_ui_hidden and _is_screen_tint_ui(number))
+	node.visible = not (_cg_ui_hidden and _is_screen_tint_ui(number)) \
+		and not (_system_ui_capture_hidden and number >= 12000 and number <= 12599)
 	var base: Vector2 = _base_sizes.get(number, state.get("base_size", Vector2.ZERO))
 	var scale_x := absf(float(scale_x_pct)) / 100.0
 	var scale_y := absf(float(scale_y_pct)) / 100.0
@@ -1643,6 +1849,10 @@ func _render_picture_now(number: int) -> void:
 	node.modulate = tint
 	_apply_pattern_cell(node, state)
 	_effects.apply_blend(node, blend)
+	if node.visible:
+		_record_rendered_visual(number, node)
+	else:
+		_clear_visual_slot(number)
 
 
 func _update_text_picture(holder: Control, text: String) -> bool:
@@ -1734,6 +1944,8 @@ func picture_count() -> int:
 
 func dump_pictures(write_file: bool = true) -> String:
 	flush_renders()
+	if _visual_interp_enabled:
+		apply_visual_interpolation(1.0)
 	var numbers: Array = _cmds.keys()
 	numbers.sort()
 	var lines := PackedStringArray(["number | file | kind | anchor | blend | tone | corr | opacity | rect | resolved | tex_size | hd_scale | split | base_size | scale"])
@@ -1926,6 +2138,12 @@ func clear_pictures() -> void:
 	_visible_system_ui_slots.clear()
 	_dirty_render_slots.clear()
 	_trimmed_texture_slots.clear()
+	_prev_visual.clear()
+	_curr_visual.clear()
+	_interp_slots.clear()
+	_snap_visual_slots.clear()
+	_visual_step_prepared = false
+	_system_ui_capture_hidden = false
 	_dirty_band_sort = false
 	_delay_queue.clear()
 	_polled_hit_slots.clear()
@@ -2048,3 +2266,8 @@ func restore_pictures(entries: Array) -> void:
 	if band != null and is_instance_valid(band) and not entries.is_empty():
 		_sort_band_by_number(band)
 	set_defer_render(false)
+	if _visual_interp_enabled:
+		for raw_slot in _curr_visual.keys():
+			_prev_visual[raw_slot] = _curr_visual[raw_slot]
+		_interp_slots.clear()
+		_snap_visual_slots.clear()

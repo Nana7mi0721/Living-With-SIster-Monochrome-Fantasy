@@ -6,8 +6,18 @@ extends RefCounted
 const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive.gd")
 
 const SCALE_MODES: Array[String] = ["Integer", "Fit-Nearest", "Fit-Linear"]
+const ALL_FPS_TIERS: Array[int] = [120, 90, 60, 30, 15]
+const FPS_TIER_LABELS: Dictionary = {
+	120: "极高 (120 fps)",
+	90: "高刷 (90 fps)",
+	60: "高 (60 fps)",
+	30: "中 (30 fps)",
+	15: "低 (15 fps)",
+}
 const PERF_FPS_LEVELS: Array[int] = [60, 30, 15]
 const PERF_FPS_LABELS: Array[String] = ["高 (60 fps)", "中 (30 fps)", "低 (15 fps)"]
+const REFRESH_RATE_TOLERANCE_HZ := 1.5
+const REFRESH_POLL_EVERY_N_TICKS := 4
 const AUTO_READ_SPEED_LABELS: Array[String] = ["慢", "中", "快"]
 const GAMEPAD_SENS_LEVELS: Array[float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
 const BASE_WINDOW_SIZE := Vector2i(1024, 576)
@@ -40,11 +50,25 @@ var fullscreen := false
 var windowed_position := Vector2i.ZERO
 var windowed_size := Vector2i.ZERO
 var scale_mode_idx := 2  # Default Fit-Linear
+var preferred_target_fps := 60
 var perf_tier := 0
+var low_power_idle_throttle := false
+var refresh_rate_override_hz := -1.0
+var platform_mobile_override := -1
 var show_title_fps := false
 var title_fps_timer := 0.0
 var last_safe_area := Rect2i()
 var safe_area_poll_timer := 0.0
+var _last_screen_id := -1
+var _last_refresh_hz := -1.0
+var _refresh_poll_tick := 0
+var _applied_vsync_mode := -1
+var _active_pacing_policy: Dictionary = {
+	"vsync_mode": DisplayServer.VSYNC_ENABLED,
+	"engine_max_fps": 60,
+	"use_win_pacer": false,
+	"use_win_timer_period": false,
+}
 var audio_bgm_level := 10
 var audio_bgs_level := 10
 var audio_se_level := 10
@@ -55,12 +79,94 @@ var gamepad_cursor_sensitivity := 1.0
 var hotkeys: Dictionary = DEFAULT_HOTKEYS.duplicate()
 
 
+func _init() -> void:
+	low_power_idle_throttle = default_low_power_idle_throttle()
+
+
 static func is_headless() -> bool:
 	return DisplayServer.get_name() == "headless" or OS.has_feature("headless")
 
 
 static func is_desktop_platform() -> bool:
 	return not (OS.has_feature("android") or OS.has_feature("ios") or OS.has_feature("mobile"))
+
+
+static func is_mobile_platform() -> bool:
+	return not is_desktop_platform()
+
+
+static func is_windows_platform() -> bool:
+	return OS.has_feature("windows") or OS.get_name() == "Windows"
+
+
+func is_mobile_effective() -> bool:
+	if platform_mobile_override >= 0:
+		return platform_mobile_override == 1
+	return is_mobile_platform()
+
+
+func default_low_power_idle_throttle() -> bool:
+	return is_mobile_effective()
+
+
+static func available_fps_tiers(refresh_hz: float) -> Array[int]:
+	if not is_finite(refresh_hz) or refresh_hz <= 0.0:
+		return [60, 30, 15]
+	if refresh_hz >= 120.0 - REFRESH_RATE_TOLERANCE_HZ:
+		return [120, 90, 60, 30, 15]
+	if refresh_hz >= 90.0 - REFRESH_RATE_TOLERANCE_HZ:
+		return [90, 60, 30, 15]
+	return [60, 30, 15]
+
+
+static func clamp_target_fps_to_refresh(preferred_fps: int, refresh_hz: float) -> int:
+	var tiers := available_fps_tiers(refresh_hz)
+	var normalized := preferred_fps if preferred_fps in ALL_FPS_TIERS else 60
+	if normalized in tiers:
+		return normalized
+	for tier in tiers:
+		if tier <= normalized:
+			return tier
+	return tiers[tiers.size() - 1]
+
+
+static func compute_frame_pacing_policy(
+		target: int,
+		refresh_hz: float,
+		is_windows: bool,
+		is_desktop: bool,
+		is_exclusive_fullscreen: bool
+	) -> Dictionary:
+	if not is_desktop or target < 60:
+		return {
+			"vsync_mode": DisplayServer.VSYNC_ENABLED,
+			"engine_max_fps": target,
+			"use_win_pacer": false,
+			"use_win_timer_period": false,
+		}
+	var safe_refresh := refresh_hz if (is_finite(refresh_hz) and refresh_hz > 0.0) else 60.0
+	if absf(safe_refresh - float(target)) <= REFRESH_RATE_TOLERANCE_HZ:
+		return {
+			"vsync_mode": DisplayServer.VSYNC_ENABLED,
+			"engine_max_fps": 0,
+			"use_win_pacer": false,
+			"use_win_timer_period": is_windows,
+		}
+	if safe_refresh > float(target) + REFRESH_RATE_TOLERANCE_HZ and is_windows and not is_exclusive_fullscreen:
+		# DWM composites windowed and borderless fullscreen frames without tearing on Windows;
+		# pre-present QPC pacing avoids Godot's post-present max_fps sleep turning CPU variance into Present jitter.
+		return {
+			"vsync_mode": DisplayServer.VSYNC_DISABLED,
+			"engine_max_fps": 0,
+			"use_win_pacer": true,
+			"use_win_timer_period": true,
+		}
+	return {
+		"vsync_mode": DisplayServer.VSYNC_ENABLED,
+		"engine_max_fps": target,
+		"use_win_pacer": false,
+		"use_win_timer_period": is_windows,
+	}
 
 
 static func clamp_window_size(desired: Vector2i, usable: Rect2i) -> Vector2i:
@@ -210,12 +316,77 @@ func load_hotkeys(settings_path: String = HOTKEYS_SETTINGS_PATH) -> void:
 	hotkeys = parsed
 
 
+func current_refresh_rate_hz() -> float:
+	if is_finite(refresh_rate_override_hz) and refresh_rate_override_hz > 0.0:
+		return refresh_rate_override_hz
+	if is_headless():
+		return 60.0
+	var screen := DisplayServer.window_get_current_screen()
+	var hz := DisplayServer.screen_get_refresh_rate(screen)
+	return hz if (is_finite(hz) and hz > 0.0) else 60.0
+
+
+func available_tiers_for_current_screen() -> Array[int]:
+	return available_fps_tiers(current_refresh_rate_hz())
+
+
+func effective_target_fps() -> int:
+	return clamp_target_fps_to_refresh(preferred_target_fps, current_refresh_rate_hz())
+
+
 func target_fps() -> int:
-	return PERF_FPS_LEVELS[perf_tier]
+	return effective_target_fps()
+
+
+func set_preferred_target_fps(fps: int) -> int:
+	preferred_target_fps = fps if fps in ALL_FPS_TIERS else 60
+	_sync_legacy_perf_tier()
+	return effective_target_fps()
+
+
+func cycle_target_fps() -> int:
+	var tiers := available_tiers_for_current_screen()
+	var cur := effective_target_fps()
+	var idx := tiers.find(cur)
+	var next_fps: int = tiers[(idx + 1) % tiers.size()] if idx >= 0 else 60
+	preferred_target_fps = next_fps
+	_sync_legacy_perf_tier()
+	return effective_target_fps()
+
+
+func _sync_legacy_perf_tier() -> void:
+	var eff := effective_target_fps()
+	if eff <= 15:
+		perf_tier = 2
+	elif eff <= 30:
+		perf_tier = 1
+	else:
+		perf_tier = 0
 
 
 func perf_label() -> String:
-	return PERF_FPS_LABELS[perf_tier]
+	var fps := effective_target_fps()
+	return str(FPS_TIER_LABELS.get(fps, "%d fps" % fps))
+
+
+func low_power_idle_label() -> String:
+	return "开" if low_power_idle_throttle else "关"
+
+
+func should_use_windows_frame_pacer() -> bool:
+	return bool(_active_pacing_policy.get("use_win_pacer", false))
+
+
+func should_use_windows_timer_period() -> bool:
+	return bool(_active_pacing_policy.get("use_win_timer_period", false))
+
+
+func uses_managed_frame_pacing() -> bool:
+	return int(_active_pacing_policy.get("engine_max_fps", 60)) == 0
+
+
+func active_pacing_policy() -> Dictionary:
+	return _active_pacing_policy.duplicate()
 
 
 func scaling_mode_name() -> String:
@@ -267,11 +438,49 @@ func gamepad_sensitivity_label() -> String:
 	return "%.2fx" % v
 
 
-func apply_performance_tier() -> void:
+func apply_performance_tier(win_pacer_available: bool = true) -> Dictionary:
+	_sync_legacy_perf_tier()
 	if is_headless():
+		_active_pacing_policy = {
+			"vsync_mode": DisplayServer.VSYNC_ENABLED,
+			"engine_max_fps": 0,
+			"use_win_pacer": false,
+			"use_win_timer_period": false,
+		}
 		Engine.max_fps = 0
+		return _active_pacing_policy
+	var screen := DisplayServer.window_get_current_screen()
+	var refresh_hz := current_refresh_rate_hz()
+	_last_screen_id = screen
+	_last_refresh_hz = refresh_hz
+	var target := clamp_target_fps_to_refresh(preferred_target_fps, refresh_hz)
+	var exclusive_fs := DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_EXCLUSIVE_FULLSCREEN
+	var policy := compute_frame_pacing_policy(
+		target,
+		refresh_hz,
+		is_windows_platform(),
+		not is_mobile_effective(),
+		exclusive_fs
+	)
+	if bool(policy["use_win_pacer"]) and not win_pacer_available:
+		policy["use_win_pacer"] = false
+		policy["vsync_mode"] = DisplayServer.VSYNC_ENABLED
+		policy["engine_max_fps"] = target
+	_active_pacing_policy = policy
+	var desired_vsync := int(policy["vsync_mode"])
+	if _applied_vsync_mode != desired_vsync:
+		DisplayServer.window_set_vsync_mode(desired_vsync)
+		_applied_vsync_mode = desired_vsync
+	Engine.max_fps = int(policy["engine_max_fps"])
+	return _active_pacing_policy
+
+
+func set_background_vsync_safe() -> void:
+	if is_headless():
 		return
-	Engine.max_fps = PERF_FPS_LEVELS[perf_tier]
+	if _applied_vsync_mode != DisplayServer.VSYNC_ENABLED:
+		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_ENABLED)
+		_applied_vsync_mode = DisplayServer.VSYNC_ENABLED
 
 
 func fit_window_to_usable_area() -> void:
@@ -338,7 +547,9 @@ func save_display_settings(assets: Object, settings_path: String = DISPLAY_SETTI
 		win_size = DisplayServer.window_get_size()
 	cfg.set_value("display", "scale_mode", scale_mode_idx)
 	cfg.set_value("display", "fullscreen", fullscreen)
-	cfg.set_value("display", "perf_tier", perf_tier)
+	cfg.set_value("display", "target_fps", preferred_target_fps)
+	cfg.set_value("display", "perf_tier", 2 if preferred_target_fps <= 15 else (1 if preferred_target_fps <= 30 else 0))
+	cfg.set_value("display", "low_power_idle_throttle", low_power_idle_throttle)
 	cfg.set_value("display", "show_title_fps", show_title_fps)
 	if assets != null:
 		cfg.set_value("display", "hd_textures", assets.hd_enabled)
@@ -361,6 +572,9 @@ func load_display_settings(host: Node, assets: Object, audio: Object = null, set
 		return
 	var cfg := ConfigFile.new()
 	if cfg.load(settings_path) != OK:
+		preferred_target_fps = 60
+		_sync_legacy_perf_tier()
+		low_power_idle_throttle = default_low_power_idle_throttle()
 		apply_audio_settings(audio)
 		if not is_headless():
 			fit_window_to_usable_area()
@@ -368,7 +582,15 @@ func load_display_settings(host: Node, assets: Object, audio: Object = null, set
 			apply_performance_tier()
 		return
 	scale_mode_idx = clampi(_safe_int(cfg.get_value("display", "scale_mode", scale_mode_idx), scale_mode_idx), 0, SCALE_MODES.size() - 1)
-	perf_tier = clampi(_safe_int(cfg.get_value("display", "perf_tier", 0), 0), 0, PERF_FPS_LEVELS.size() - 1)
+	if cfg.has_section_key("display", "target_fps"):
+		var raw_fps := _safe_int(cfg.get_value("display", "target_fps", 60), 60)
+		preferred_target_fps = raw_fps if raw_fps in ALL_FPS_TIERS else 60
+	else:
+		var legacy_tier := clampi(_safe_int(cfg.get_value("display", "perf_tier", 0), 0), 0, PERF_FPS_LEVELS.size() - 1)
+		preferred_target_fps = PERF_FPS_LEVELS[legacy_tier]
+	_sync_legacy_perf_tier()
+	var default_low_power := default_low_power_idle_throttle()
+	low_power_idle_throttle = _safe_bool(cfg.get_value("display", "low_power_idle_throttle", default_low_power), default_low_power)
 	show_title_fps = _safe_bool(cfg.get_value("display", "show_title_fps", false), false)
 	var bgm_raw: Variant = cfg.get_value("audio", "audio_bgm_level", cfg.get_value("display", "audio_bgm_level", 10))
 	var bgs_raw: Variant = cfg.get_value("audio", "audio_bgs_level", cfg.get_value("display", "audio_bgs_level", 10))
@@ -484,12 +706,30 @@ func poll_safe_area_and_title_fps(delta: float, host: Node, overlays: Control) -
 		safe_area_poll_timer += delta
 		if safe_area_poll_timer >= 0.5:
 			safe_area_poll_timer = 0.0
-			var current_safe := DisplayServer.get_display_safe_area()
-			if current_safe != last_safe_area:
-				if host != null and host.has_method("_apply_safe_area"):
-					host.call("_apply_safe_area")
-				else:
-					apply_safe_area(host, overlays)
+			var screen_changed := false
+			var cur_screen := DisplayServer.window_get_current_screen()
+			_refresh_poll_tick += 1
+			if cur_screen != _last_screen_id:
+				screen_changed = true
+				_refresh_poll_tick = 0
+			if screen_changed or _refresh_poll_tick >= REFRESH_POLL_EVERY_N_TICKS:
+				_refresh_poll_tick = 0
+				var cur_hz := current_refresh_rate_hz()
+				if screen_changed or absf(cur_hz - _last_refresh_hz) > 0.5:
+					_last_screen_id = cur_screen
+					_last_refresh_hz = cur_hz
+					if host != null and host.has_method("_apply_performance_tier"):
+						host.call("_apply_performance_tier")
+					else:
+						apply_performance_tier()
+			# Desktop windows only change safe area on resize/screen move; mobile polls cutouts continuously.
+			if is_mobile_effective() or screen_changed:
+				var current_safe := DisplayServer.get_display_safe_area()
+				if current_safe != last_safe_area:
+					if host != null and host.has_method("_apply_safe_area"):
+						host.call("_apply_safe_area")
+					else:
+						apply_safe_area(host, overlays)
 	if show_title_fps and not is_headless() and is_desktop_platform():
 		title_fps_timer += delta
 		if title_fps_timer >= 0.5:
