@@ -372,7 +372,11 @@ public static class LegacySaveExporter
 
     private static void WriteAudioSlot(BinaryWriter bw, SavedAudio? audio)
     {
-        if (audio == null || string.IsNullOrEmpty(audio.File))
+        // Retail WOLF engines open SavePart2 audio paths verbatim and fail with "Sound File Rear Error"
+        // on extensionless names (e.g. HBOX RPG Maker MV "BGM/yuuyake"); omit unresolved audio slots.
+        if (audio == null
+            || string.IsNullOrEmpty(audio.File)
+            || string.IsNullOrEmpty(Path.GetExtension(audio.File)))
         {
             WriteMemDataString(bw, "", 2, alwaysNul: true);
             bw.Write(0u); bw.Write(0u); bw.Write(0u);
@@ -400,6 +404,9 @@ public static class LegacySaveExporter
         for (int i = 0; i < NormalVarCount; i++)
         {
             int val = vars != null && i < vars.Count ? vars[i] : 0;
+            // Retail WOLF parallel common event CE43 redraws title-screen menu buttons whenever var[0] == 0;
+            // HBOX leaves slot 0 unmapped, so mark gameplay active (var[0] = 1) when exporting HBOX slots to WOLF.
+            if (isHboxSlot && i == 0 && val == 0) val = 1;
             if (forceHomeFlag && i == 69) val = 1;
             bw.Write(val);
         }

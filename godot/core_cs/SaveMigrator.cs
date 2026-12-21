@@ -143,11 +143,14 @@ public static class SaveMigrator
             }
             if (lacksScenePictures && state.Vars != null && state.Vars.Count > 302)
             {
+                int v62 = state.Vars[62];
                 int v64 = state.Vars[64];
                 int v65 = state.Vars[65];
                 int v69 = state.Vars[69];
                 // SampleMapA Ev3 delegates bedroom redraw to CE325, which only renders when v64==0, v65==0, v69==1.
-                if (isHbox || (v64 == 0 && v65 == 0 && v69 == 0))
+                // When v62 != 0 (active late-night mischief H-scene), Ev9..Ev39 redraw the H-scene automatically
+                // and Ev23/Ev37 require v64 >= 1, so preserve v64/v65/v69 instead of overlaying the night bedroom.
+                if (v62 == 0 && (isHbox || (v64 == 0 && v65 == 0 && v69 == 0)))
                 {
                     state.Vars[64] = 0;
                     state.Vars[65] = 0;

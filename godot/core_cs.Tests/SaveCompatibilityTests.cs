@@ -1063,4 +1063,204 @@ public sealed class SaveCompatibilityTests
         Assert.Equal(1, emptyScene.Vars[69]);
         Assert.Contains(emptyScene.SelfVars, s => s.Id == 0 && s.NumMap != null && s.NumMap.TryGetValue(100, out int v) && v == 1);
     }
+
+    [Fact]
+    public void SaveMigrator_HboxMischiefScene_PreservesLateNightFlagsWithoutBedroomOverlay()
+    {
+        var hboxMischief = new SaveState
+        {
+            MapId = 1005,
+            MapFile = "SampleMapA.mps",
+            SourceFormat = SaveFormatIds.HboxRmmv,
+            Vars = new List<int>(new int[800]),
+            Pictures = new List<SavedPicture>(),
+            Instances = new List<SavedInstance>(),
+        };
+        hboxMischief.Vars[62] = 1;
+        hboxMischief.Vars[64] = 1;
+        hboxMischief.Vars[65] = 0;
+        hboxMischief.Vars[69] = 0;
+        hboxMischief.Vars[302] = 0;
+
+        var audit = new SaveAuditReport();
+        SaveMigrator.ApplyRetailPostLoadTriggerIfNeeded(hboxMischief, audit);
+
+        Assert.True(audit.RetailPostLoadTriggerApplied);
+        Assert.Equal(2, hboxMischief.Vars[302]);
+        Assert.Equal(1, hboxMischief.Vars[62]);
+        Assert.Equal(1, hboxMischief.Vars[64]);
+        Assert.Equal(0, hboxMischief.Vars[65]);
+        Assert.Equal(0, hboxMischief.Vars[69]);
+        Assert.Contains(hboxMischief.SelfVars, s => s.Id == 0 && s.NumMap != null && s.NumMap.TryGetValue(100, out int v) && v == 1);
+    }
+
+    [Fact]
+    public void HboxMinimalExport_EmitsCompleteMvRuntimePluginStateAndUniqueJsonExIds()
+    {
+        var wolfState = new SaveState
+        {
+            MapId = 1005,
+            MapFile = "SampleMapA.mps",
+            SourceFormat = SaveFormatIds.SteamWolf,
+            PlayFrames = 42540,
+            Vars = new List<int>(new int[800]),
+            Audio = [new SavedAudio { Channel = 0, File = "BGM/yuuyake.mp3", Volume = 70, Tempo = 100 }],
+        };
+        wolfState.Vars[1] = 1;
+        wolfState.Vars[4] = 23;
+        wolfState.Vars[5] = 34;
+        wolfState.Vars[7] = 2974;
+        wolfState.Vars[60] = 2;
+        wolfState.Vars[62] = 1;
+        wolfState.Vars[64] = 1;
+        wolfState.Vars[65] = 0;
+        wolfState.Vars[69] = 0;
+        wolfState.Vars[124] = 1;
+        wolfState.Vars[160] = 3;
+        wolfState.Vars[165] = 1;
+        wolfState.Vars[302] = 1;
+        wolfState.Vars[519] = 21;
+
+        SaveExportResult exported = SaveFormatRegistry.HboxRmmv.Export(wolfState, new SaveExportContext { SlotNumber = 1 });
+        Assert.True(exported.Ok, exported.Error);
+
+        string? json = LzStringCodec.DecompressFromBase64(Encoding.ASCII.GetString(exported.Payload));
+        Assert.False(string.IsNullOrEmpty(json));
+
+        using JsonDocument doc = JsonDocument.Parse(json!);
+        JsonElement root = doc.RootElement;
+
+        // Every JsonEx @c object identifier must be strictly unique to prevent circular-ref collisions.
+        var seenIds = new HashSet<int>();
+        void CollectJsonExIds(JsonElement elem)
+        {
+            if (elem.ValueKind == JsonValueKind.Object)
+            {
+                foreach (JsonProperty prop in elem.EnumerateObject())
+                {
+                    if (prop.Name == "@c")
+                    {
+                        int id = prop.Value.GetInt32();
+                        Assert.True(seenIds.Add(id), $"duplicate JsonEx @c id {id}");
+                    }
+                    else
+                    {
+                        CollectJsonExIds(prop.Value);
+                    }
+                }
+            }
+            else if (elem.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement item in elem.EnumerateArray()) CollectJsonExIds(item);
+            }
+        }
+        CollectJsonExIds(root);
+        Assert.True(seenIds.Count >= 20);
+
+        JsonElement system = root.GetProperty("system");
+        Assert.Equal(0, system.GetProperty("_versionId").GetInt32());
+        Assert.False(system.GetProperty("_menuEnabled").GetBoolean());
+        Assert.False(system.GetProperty("disableFastForward").GetBoolean());
+
+        JsonElement screen = root.GetProperty("screen");
+        Assert.Equal(JsonValueKind.Array, screen.GetProperty("_pictureCidArray").ValueKind);
+        Assert.Equal(JsonValueKind.Array, screen.GetProperty("_pictureSidArray").ValueKind);
+        Assert.Equal(JsonValueKind.Array, screen.GetProperty("_picturePidArray").ValueKind);
+        Assert.Equal(JsonValueKind.Array, screen.GetProperty("_pictureTransparentArray").ValueKind);
+        Assert.Equal(1, screen.GetProperty("_paCellNumber").GetInt32());
+        Assert.Equal(1, screen.GetProperty("_paFrameNumber").GetInt32());
+
+        Assert.True(root.GetProperty("selfSwitches").GetProperty("_data").GetProperty("1,1,A").GetBoolean());
+        JsonElement switchesData = root.GetProperty("switches").GetProperty("_data");
+        Assert.Equal(HboxVariableMap.HboxSwitchSlotCount, switchesData.GetArrayLength());
+        Assert.True(switchesData[429].GetBoolean());
+
+        JsonElement varsData = root.GetProperty("variables").GetProperty("_data");
+        Assert.Equal(JsonValueKind.Null, varsData[0].ValueKind);
+        Assert.Equal(2974, varsData[7].GetInt32());
+        Assert.Equal(3, varsData[160].GetInt32());
+        Assert.Equal(0, varsData[60].GetInt32());
+        Assert.Equal(0, varsData[62].GetInt32());
+        Assert.Equal(0, varsData[64].GetInt32());
+        Assert.Equal(0, varsData[65].GetInt32());
+        Assert.Equal(1, varsData[69].GetInt32());
+        Assert.Equal(0, varsData[124].GetInt32());
+        Assert.Equal(0, varsData[165].GetInt32());
+        Assert.Equal(0, varsData[302].GetInt32());
+        Assert.Equal(JsonValueKind.Null, varsData[519].ValueKind);
+        Assert.Equal(21, varsData[1289].GetInt32());
+
+        JsonElement actor1 = root.GetProperty("actors").GetProperty("_data")[1];
+        Assert.Equal("Game_Actor", actor1.GetProperty("@").GetString());
+        Assert.Equal(1, actor1.GetProperty("_actorId").GetInt32());
+
+        JsonElement party = root.GetProperty("party");
+        Assert.False(party.GetProperty("_inBattle").GetBoolean());
+        Assert.Equal(1, party.GetProperty("_actors")[0].GetInt32());
+        Assert.Equal(JsonValueKind.Array, party.GetProperty("_psmMessage").ValueKind);
+
+        JsonElement map = root.GetProperty("map");
+        Assert.Equal(3, map.GetProperty("_vehicles").GetArrayLength());
+        JsonElement interp = map.GetProperty("_interpreter");
+        Assert.Equal(JsonValueKind.Object, interp.GetProperty("_branch").ValueKind);
+        Assert.Equal(JsonValueKind.Array, interp.GetProperty("_params").ValueKind);
+        Assert.Equal(0, interp.GetProperty("_indent").GetInt32());
+        Assert.Equal(0, interp.GetProperty("_frameCount").GetInt32());
+        Assert.Equal(0, interp.GetProperty("_freezeChecker").GetInt32());
+
+        JsonElement followers = root.GetProperty("player").GetProperty("_followers").GetProperty("_data");
+        Assert.Equal(3, followers.GetArrayLength());
+    }
+
+    [Theory]
+    [InlineData(SaveFormatIds.SteamWolf)]
+    [InlineData(SaveFormatIds.DlsiteWolf)]
+    public void WolfExport_HboxSlot_SetsVar0AndOmitsExtensionlessAudioWhilePreservingFullExtensions(string formatId)
+    {
+        string tempDir = AuditTestFixtures.CreateTempDir("wolf_export_hbox_audio_var0");
+        try
+        {
+            GameDatabase? db = GameDatabase.Load(WriteSyntheticDatabaseJson(tempDir));
+            Assert.NotNull(db);
+            ISaveFormatAdapter adapter = SaveFormatRegistry.GetById(formatId)!;
+
+            var hboxState = new SaveState
+            {
+                MapId = 1005,
+                MapFile = "SampleMapA.mps",
+                SourceFormat = SaveFormatIds.HboxRmmv,
+                PlayFrames = 6121,
+                Vars = new List<int>(new int[800]),
+                Audio =
+                [
+                    new SavedAudio { Channel = 0, File = "BGM/yuuyake", Volume = 70, Tempo = 100 },
+                    new SavedAudio { Channel = 1, File = "BGM/se_akimusi2", Volume = 75, Tempo = 100 },
+                ],
+            };
+            hboxState.Vars[0] = 0;
+            hboxState.Vars[69] = 1;
+            hboxState.Vars[7] = 2427;
+
+            SaveExportResult hboxExported = adapter.Export(hboxState, new SaveExportContext { SlotNumber = 2, Database = db });
+            Assert.True(hboxExported.Ok, hboxExported.Error);
+            LegacySaveImporter.SlotResult reimpHbox = LegacySaveImporter.ImportBytes(hboxExported.Payload, 2, rejectBadChecksum: true, "SaveData02.sav");
+            Assert.Equal(1, reimpHbox.Recovered.Variables["0"]);
+            Assert.Equal(2427, reimpHbox.Recovered.Variables["7"]);
+            SaveImportResult reimpHboxState = adapter.Import(hboxExported.Payload, new SaveImportContext { SlotIndex = 2, FileName = "SaveData02.sav" });
+            Assert.True(reimpHboxState.Ok, reimpHboxState.Error);
+            Assert.Empty(reimpHboxState.State!.Audio);
+
+            var nativeState = SampleState(2);
+            nativeState.Audio = [new SavedAudio { Channel = 0, File = "BGM/yuuyake.mp3", Volume = 70, Tempo = 100 }];
+            SaveExportResult nativeExported = adapter.Export(nativeState, new SaveExportContext { SlotNumber = 2, Database = db });
+            Assert.True(nativeExported.Ok, nativeExported.Error);
+            SaveImportResult reimpNativeState = adapter.Import(nativeExported.Payload, new SaveImportContext { SlotIndex = 2, FileName = "SaveData02.sav" });
+            Assert.True(reimpNativeState.Ok, reimpNativeState.Error);
+            Assert.Contains(reimpNativeState.State!.Audio, a => a.Channel == 0 && a.File == "BGM/yuuyake.mp3");
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }

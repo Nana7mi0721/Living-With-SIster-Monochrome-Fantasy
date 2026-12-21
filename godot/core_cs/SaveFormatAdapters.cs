@@ -1515,28 +1515,57 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
 
     private static string BuildMinimalJsonExSlot(SaveState state)
     {
+        int nextC = 1;
+        int NextId() => nextC++;
+
+        int rootId = NextId();
+
         var switchesArr = new JsonArray();
         for (int i = 0; i < HboxVariableMap.HboxSwitchSlotCount; i++) switchesArr.Add(null);
+        // Switch 429 triggers HBOX's sole autorun common event (CE595), which self-disarms and calls CE325 + CE232
+        // to render the bedroom, sister, buttons, and HUD after Map001 reloads.
+        if (switchesArr.Count > 429)
+        {
+            switchesArr[429] = true;
+        }
 
         var varsArr = new JsonArray();
         for (int i = 0; i < HboxVariableMap.HboxVariableSlotCount; i++) varsArr.Add(null);
         PatchMappedVariables(varsArr, state.Vars);
+        // Without a preserved HBOX picture/interpreter snapshot, cross-engine saves must land in the safe bedroom
+        // (var[69]=1, var[64]=0, var[65]=0) with mid-scene parallel flags cleared so CE325 renders cleanly.
+        varsArr[9] = 0;
+        varsArr[60] = 0;
+        varsArr[62] = 0;
+        varsArr[64] = 0;
+        varsArr[65] = 0;
+        varsArr[68] = 0;
+        varsArr[69] = 1;
+        varsArr[123] = 0;
+        varsArr[124] = 0;
+        varsArr[165] = 0;
+        varsArr[302] = 0;
+        varsArr[437] = 0;
+        varsArr[460] = 0;
 
         int gold = state.Vars != null && state.Vars.Count > 7 ? state.Vars[7] : 0;
+
         var root = new JsonObject
         {
             ["system"] = new JsonObject
             {
                 ["@"] = "Game_System",
-                ["@c"] = 2,
+                ["@c"] = NextId(),
                 ["_saveEnabled"] = true,
-                ["_menuEnabled"] = true,
+                ["_menuEnabled"] = false,
                 ["_encounterEnabled"] = true,
                 ["_formationEnabled"] = true,
                 ["_battleCount"] = 0,
                 ["_winCount"] = 0,
                 ["_escapeCount"] = 0,
                 ["_saveCount"] = 1,
+                // Zero versionId differs from HBOX System.json (56865138), forcing Scene_Load.reloadMapIfUpdated()
+                // to rebuild Map001 events and parallel common events cleanly on load.
                 ["_versionId"] = 0,
                 ["_framesOnSave"] = Math.Max(0L, state.PlayFrames),
                 ["_bgmOnSave"] = BuildHboxAudioNode(state.Audio, 0),
@@ -1546,12 +1575,13 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
                 ["_victoryMe"] = null,
                 ["_defeatMe"] = null,
                 ["_savedBgm"] = null,
-                ["_walkingBgm"] = null
+                ["_walkingBgm"] = null,
+                ["disableFastForward"] = false
             },
             ["screen"] = new JsonObject
             {
                 ["@"] = "Game_Screen",
-                ["@c"] = 3,
+                ["@c"] = NextId(),
                 ["_brightness"] = 255,
                 ["_fadeOutDuration"] = 0,
                 ["_fadeInDuration"] = 0,
@@ -1574,67 +1604,79 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
                 ["_weatherPower"] = 0,
                 ["_weatherPowerTarget"] = 0,
                 ["_weatherDuration"] = 0,
-                ["_pictures"] = new JsonArray((JsonNode?)null)
+                ["_pictures"] = new JsonArray((JsonNode?)null),
+                // PictureCallCommon + PictureAnimation plugin fields initialized in Game_Screen.initialize.
+                ["_pictureCidArray"] = new JsonArray(),
+                ["_pictureSidArray"] = new JsonArray(),
+                ["_picturePidArray"] = new JsonArray(),
+                ["_pictureTransparentArray"] = new JsonArray(),
+                ["_paCellNumber"] = 1,
+                ["_paFrameNumber"] = 1,
+                ["_paDirection"] = "",
+                ["_paFadeDuration"] = 0,
+                ["_paSounds"] = null
             },
             ["timer"] = new JsonObject
             {
                 ["@"] = "Game_Timer",
-                ["@c"] = 4,
+                ["@c"] = NextId(),
                 ["_frames"] = 0,
                 ["_working"] = false
             },
             ["switches"] = new JsonObject
             {
                 ["@"] = "Game_Switches",
-                ["@c"] = 5,
+                ["@c"] = NextId(),
                 ["_data"] = switchesArr
             },
             ["variables"] = new JsonObject
             {
                 ["@"] = "Game_Variables",
-                ["@c"] = 6,
+                ["@c"] = NextId(),
                 ["_data"] = varsArr
             },
             ["selfSwitches"] = new JsonObject
             {
                 ["@"] = "Game_SelfSwitches",
-                ["@c"] = 7,
-                ["_data"] = new JsonObject()
+                ["@c"] = NextId(),
+                ["_data"] = new JsonObject
+                {
+                    // Marks Map001 Ev1 (new-game initialization) complete so cross-engine loads never reset progress.
+                    ["1,1,A"] = true,
+                    ["@c"] = NextId()
+                }
             },
             ["actors"] = new JsonObject
             {
                 ["@"] = "Game_Actors",
-                ["@c"] = 8,
-                ["_data"] = new JsonArray((JsonNode?)null)
+                ["@c"] = NextId(),
+                ["_data"] = new JsonArray((JsonNode?)null, BuildDefaultHboxActor(NextId))
             },
             ["party"] = new JsonObject
             {
                 ["@"] = "Game_Party",
-                ["@c"] = 9,
+                ["@c"] = NextId(),
+                ["_inBattle"] = false,
                 ["_gold"] = gold,
                 ["_steps"] = 0,
-                ["_lastItem"] = new JsonObject
-                {
-                    ["@"] = "Game_Item",
-                    ["@c"] = 10,
-                    ["_dataClass"] = "",
-                    ["_itemId"] = 0
-                },
+                ["_lastItem"] = BuildHboxGameItem("", 0, NextId),
                 ["_menuActorId"] = 0,
                 ["_targetActorId"] = 0,
-                ["_actors"] = new JsonArray(),
-                ["_items"] = new JsonObject(),
-                ["_weapons"] = new JsonObject(),
-                ["_armors"] = new JsonObject()
+                ["_actors"] = new JsonArray(1),
+                ["_items"] = new JsonObject { ["@c"] = NextId() },
+                ["_weapons"] = new JsonObject { ["@c"] = NextId() },
+                ["_armors"] = new JsonObject { ["@c"] = NextId() },
+                // FTKR_PopupSpriteMessage plugin storage initialized in Game_Party.initialize.
+                ["_psmMessage"] = new JsonArray()
             },
             ["map"] = new JsonObject
             {
                 ["@"] = "Game_Map",
-                ["@c"] = 11,
+                ["@c"] = NextId(),
                 ["_interpreter"] = new JsonObject
                 {
                     ["@"] = "Game_Interpreter",
-                    ["@c"] = 12,
+                    ["@c"] = NextId(),
                     ["_depth"] = 0,
                     ["_mapId"] = 1,
                     ["_eventId"] = 0,
@@ -1644,14 +1686,27 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
                     ["_waitMode"] = "",
                     ["_comments"] = "",
                     ["_character"] = null,
-                    ["_childInterpreter"] = null
+                    ["_childInterpreter"] = null,
+                    ["_branch"] = new JsonObject { ["@c"] = NextId() },
+                    ["_params"] = new JsonArray(),
+                    ["_indent"] = 0,
+                    ["_frameCount"] = 0,
+                    ["_freezeChecker"] = 0
                 },
                 ["_mapId"] = 1,
                 ["_tilesetId"] = 1,
                 ["_events"] = new JsonArray((JsonNode?)null),
                 ["_commonEvents"] = new JsonArray(),
+                ["_vehicles"] = new JsonArray(
+                    BuildHboxVehicle("boat", 0, 4, 1, NextId),
+                    BuildHboxVehicle("ship", 1, 5, 1, NextId),
+                    BuildHboxVehicle("airship", 3, 6, 0, NextId)),
                 ["_displayX"] = 0,
                 ["_displayY"] = 0,
+                ["_nameDisplay"] = true,
+                ["_scrollDirection"] = 2,
+                ["_scrollRest"] = 0,
+                ["_scrollSpeed"] = 4,
                 ["_parallaxName"] = "",
                 ["_parallaxZero"] = false,
                 ["_parallaxLoopX"] = false,
@@ -1661,24 +1716,189 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
                 ["_parallaxX"] = 0,
                 ["_parallaxY"] = 0,
                 ["_battleback1Name"] = null,
-                ["_battleback2Name"] = null
+                ["_battleback2Name"] = null,
+                ["_needsRefresh"] = false,
+                ["tileEvents"] = new JsonArray(),
+                ["_spriteRequest"] = null,
+                ["_delSpriteRequest"] = false
             },
-            ["player"] = new JsonObject
-            {
-                ["@"] = "Game_Player",
-                ["@c"] = 13,
-                ["_x"] = 8,
-                ["_y"] = 6,
-                ["_realX"] = 8,
-                ["_realY"] = 6,
-                ["_direction"] = 2,
-                ["_moveSpeed"] = 4,
-                ["_moveFrequency"] = 6
-            },
-            ["@c"] = 1
+            ["player"] = BuildDefaultHboxPlayer(NextId),
+            ["@c"] = rootId
         };
 
         return WriteJsonNodeCompact(root);
+    }
+
+    private static JsonObject BuildHboxGameItem(string dataClass, int itemId, Func<int> nextId) => new()
+    {
+        ["@"] = "Game_Item",
+        ["@c"] = nextId(),
+        ["_dataClass"] = dataClass,
+        ["_itemId"] = itemId
+    };
+
+    private static JsonObject BuildDefaultHboxActor(Func<int> nextId) => new()
+    {
+        ["@"] = "Game_Actor",
+        ["@c"] = nextId(),
+        ["_hp"] = 450,
+        ["_mp"] = 90,
+        ["_tp"] = 0,
+        ["_hidden"] = false,
+        ["_paramPlus"] = new JsonArray(0, 0, 0, 0, 0, 0, 0, 0),
+        ["_states"] = new JsonArray(),
+        ["_stateTurns"] = new JsonObject { ["@c"] = nextId() },
+        ["_stateSteps"] = new JsonObject { ["@c"] = nextId() },
+        ["_buffs"] = new JsonArray(0, 0, 0, 0, 0, 0, 0, 0),
+        ["_buffTurns"] = new JsonArray(0, 0, 0, 0, 0, 0, 0, 0),
+        ["_actions"] = new JsonArray(),
+        ["_speed"] = 0,
+        ["_result"] = new JsonObject
+        {
+            ["@"] = "Game_ActionResult",
+            ["@c"] = nextId(),
+            ["used"] = false,
+            ["missed"] = false,
+            ["evaded"] = false,
+            ["physical"] = false,
+            ["drain"] = false,
+            ["critical"] = false,
+            ["success"] = false,
+            ["hpAffected"] = false,
+            ["hpDamage"] = 0,
+            ["mpDamage"] = 0,
+            ["tpDamage"] = 0,
+            ["addedStates"] = new JsonArray(),
+            ["removedStates"] = new JsonArray(),
+            ["addedBuffs"] = new JsonArray(),
+            ["addedDebuffs"] = new JsonArray(),
+            ["removedBuffs"] = new JsonArray()
+        },
+        ["_actionState"] = "",
+        ["_lastTargetIndex"] = 0,
+        ["_animations"] = new JsonArray(),
+        ["_damagePopup"] = false,
+        ["_effectType"] = null,
+        ["_motionType"] = null,
+        ["_weaponImageId"] = 0,
+        ["_motionRefresh"] = false,
+        ["_selected"] = false,
+        ["_actorId"] = 1,
+        ["_name"] = "いもうと",
+        ["_nickname"] = "",
+        ["_classId"] = 1,
+        ["_level"] = 1,
+        ["_characterName"] = "",
+        ["_characterIndex"] = 0,
+        ["_faceName"] = "1",
+        ["_faceIndex"] = 6,
+        ["_battlerName"] = "",
+        ["_exp"] = new JsonObject { ["1"] = 0, ["@c"] = nextId() },
+        ["_skills"] = new JsonArray(8, 10),
+        ["_equips"] = new JsonArray(
+            BuildHboxGameItem("weapon", 1, nextId),
+            BuildHboxGameItem("armor", 1, nextId),
+            BuildHboxGameItem("armor", 2, nextId),
+            BuildHboxGameItem("armor", 3, nextId),
+            BuildHboxGameItem("armor", 0, nextId)),
+        ["_actionInputIndex"] = 0,
+        ["_lastMenuSkill"] = BuildHboxGameItem("", 0, nextId),
+        ["_lastBattleSkill"] = BuildHboxGameItem("", 0, nextId),
+        ["_lastCommandSymbol"] = "",
+        ["_profile"] = ""
+    };
+
+    private static JsonObject BuildHboxCharacterBase(
+        int x, int y, int moveSpeed, int direction, int priorityType,
+        string charName, int charIndex, bool walkAnime, bool through, Func<int> nextId) => new()
+        {
+            ["_x"] = x,
+            ["_y"] = y,
+            ["_realX"] = x,
+            ["_realY"] = y,
+            ["_moveSpeed"] = moveSpeed,
+            ["_moveFrequency"] = 6,
+            ["_opacity"] = 255,
+            ["_blendMode"] = 0,
+            ["_direction"] = direction,
+            ["_pattern"] = 1,
+            ["_priorityType"] = priorityType,
+            ["_tileId"] = 0,
+            ["_characterName"] = charName,
+            ["_characterIndex"] = charIndex,
+            ["_isObjectCharacter"] = null,
+            ["_walkAnime"] = walkAnime,
+            ["_stepAnime"] = false,
+            ["_directionFix"] = false,
+            ["_through"] = through,
+            ["_transparent"] = true,
+            ["_bushDepth"] = 0,
+            ["_animationId"] = 0,
+            ["_balloonId"] = 0,
+            ["_animationPlaying"] = false,
+            ["_balloonPlaying"] = false,
+            ["_animationCount"] = 0,
+            ["_stopCount"] = 0,
+            ["_jumpCount"] = 0,
+            ["_jumpPeak"] = 0,
+            ["_movementSuccess"] = true,
+            ["_moveRouteForcing"] = false,
+            ["_moveRoute"] = null,
+            ["_moveRouteIndex"] = 0,
+            ["_originalMoveRoute"] = null,
+            ["_originalMoveRouteIndex"] = 0,
+            ["_waitCount"] = 0,
+            ["@c"] = nextId()
+        };
+
+    private static JsonObject BuildHboxVehicle(
+        string type, int charIndex, int moveSpeed, int priorityType, Func<int> nextId)
+    {
+        JsonObject obj = BuildHboxCharacterBase(0, 0, moveSpeed, 4, priorityType, "Vehicle", charIndex, false, false, nextId);
+        obj["_type"] = type;
+        obj["_mapId"] = 0;
+        obj["_altitude"] = 0;
+        obj["_driving"] = false;
+        obj["_bgm"] = null;
+        obj["@"] = "Game_Vehicle";
+        return obj;
+    }
+
+    private static JsonObject BuildHboxFollower(int memberIndex, Func<int> nextId)
+    {
+        JsonObject obj = BuildHboxCharacterBase(8, 6, 4, 2, 1, "", 0, true, true, nextId);
+        obj["_memberIndex"] = memberIndex;
+        obj["@"] = "Game_Follower";
+        return obj;
+    }
+
+    private static JsonObject BuildDefaultHboxPlayer(Func<int> nextId)
+    {
+        JsonObject obj = BuildHboxCharacterBase(8, 6, 4, 2, 1, "", 0, true, false, nextId);
+        obj["_vehicleType"] = "walk";
+        obj["_vehicleGettingOn"] = false;
+        obj["_vehicleGettingOff"] = false;
+        obj["_dashing"] = false;
+        obj["_needsMapReload"] = false;
+        obj["_transferring"] = false;
+        obj["_newMapId"] = 0;
+        obj["_newX"] = 0;
+        obj["_newY"] = 0;
+        obj["_newDirection"] = 0;
+        obj["_followers"] = new JsonObject
+        {
+            ["@"] = "Game_Followers",
+            ["@c"] = nextId(),
+            ["_visible"] = false,
+            ["_gathering"] = false,
+            ["_data"] = new JsonArray(
+                BuildHboxFollower(1, nextId),
+                BuildHboxFollower(2, nextId),
+                BuildHboxFollower(3, nextId))
+        };
+        obj["_encounterCount"] = 30;
+        obj["@"] = "Game_Player";
+        return obj;
     }
 
     private static JsonNode? BuildHboxAudioNode(List<SavedAudio>? audio, int channel)
