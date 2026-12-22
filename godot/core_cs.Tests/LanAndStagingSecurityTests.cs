@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Threading;
+using System.Threading.Tasks;
 using Lwsmf.Core;
 using Xunit;
 using static Lwsmf.Core.Tests.AuditTestFixtures;
@@ -403,46 +404,91 @@ public sealed class LanAndStagingSecurityTests
     }
 
     [Fact]
-    public void LanSaveUploadServer_CommittedDownloadHeaders_AreNotFollowedByASecondStatusLine()
+    public void LanResponseCommitState_AfterHeadersCommitted_RejectsErrorResponse()
     {
-        string godotRoot = FindGodotRoot();
-        string serverSrc = File.ReadAllText(Path.Combine(godotRoot, "presentation", "LanSaveUploadServer.cs"));
+        var state = new LanResponseCommitState();
 
-        Assert.Contains("bool headersCommitted = false;", serverSrc, StringComparison.Ordinal);
-        Assert.Contains("() => headersCommitted = true", serverSrc, StringComparison.Ordinal);
-
-        int guardIdx = serverSrc.IndexOf("if (headersCommitted)", StringComparison.Ordinal);
-        Assert.True(guardIdx > 0);
-        string guardBody = serverSrc[guardIdx..];
-        int notFoundIdx = guardBody.IndexOf("await WriteJsonResponseAsync(stream, 404, \"Not Found\"", StringComparison.Ordinal);
-        Assert.True(notFoundIdx > 0);
-        Assert.Contains("return;", guardBody[..notFoundIdx], StringComparison.Ordinal);
+        Assert.True(state.CanWriteErrorResponse);
+        state.MarkCommitted();
+        Assert.True(state.IsCommitted);
+        Assert.False(state.CanWriteErrorResponse);
     }
 
     [Fact]
-    public void LanSaveUploadServer_SeparatesSaveAndModStagingZipLimits_AndBoundsPeerModListRequests()
+    public void LanUploadLimits_SaveAndModModesHaveIsolatedCeilings()
     {
-        string godotRoot = FindGodotRoot();
-        string serverSrc = File.ReadAllText(Path.Combine(godotRoot, "presentation", "LanSaveUploadServer.cs"));
-
-        Assert.Contains("private const long SaveModeMaxZipBytes = 128L * 1024L * 1024L;", serverSrc, StringComparison.Ordinal);
-        Assert.Contains("private const long ModModeMaxZipBytes = ImportStagingQueue.MaxZipFileBytes;", serverSrc, StringComparison.Ordinal);
-        Assert.Contains("GetMaxZipBytesForCurrentMode()", serverSrc, StringComparison.Ordinal);
-        Assert.Contains("private const int PeerModsListTimeoutMs = 30_000;", serverSrc, StringComparison.Ordinal);
-        Assert.Contains("EvictStaleModMetaCache", serverSrc, StringComparison.Ordinal);
-        Assert.Contains("listCts.CancelAfter(PeerModsListTimeoutMs)", serverSrc, StringComparison.Ordinal);
+        Assert.Equal(128L * 1024L * 1024L, LanUploadLimits.GetMaxZipBytes(false));
+        Assert.Equal(512L * 1024L * 1024L, LanUploadLimits.GetMaxZipBytes(true));
+        Assert.True(LanUploadLimits.ModModeMaxZipBytes > LanUploadLimits.SaveModeMaxZipBytes);
     }
 
     [Fact]
-    public void LanHttpProtocol_RejectsDuplicateContentType_AndStreamsBodiesAsynchronously()
+    public async Task LanHttpRequestParser_RejectsDuplicateContentType_AndBodyStreamHonorsCancellation()
     {
-        string godotRoot = FindGodotRoot();
-        string httpSrc = File.ReadAllText(Path.Combine(godotRoot, "presentation", "LanHttpProtocol.cs"));
+        Assert.False(LanHttpRequestParser.TryParseHeaders(
+            "POST /api/peer/save HTTP/1.1\r\nContent-Type: multipart/form-data\r\ncontent-type: multipart/form-data\r\nContent-Length: 4",
+            out _,
+            out _,
+            out _,
+            out _,
+            out _));
+        Assert.True(LanHttpRequestParser.TryParseHeaders(
+            "POST /api/peer/save?token=abc HTTP/1.1\r\nContent-Type: multipart/form-data\r\nContent-Length: 4",
+            out string method,
+            out string path,
+            out string queryToken,
+            out string rawQuery,
+            out Dictionary<string, string> headers));
+        Assert.Equal("POST", method);
+        Assert.Equal("/api/peer/save", path);
+        Assert.Equal("abc", queryToken);
+        Assert.Equal("token=abc", rawQuery);
+        Assert.Equal("multipart/form-data", headers["Content-Type"]);
 
-        Assert.Contains("string.Equals(key, \"Content-Type\", StringComparison.OrdinalIgnoreCase)", httpSrc, StringComparison.Ordinal);
-        Assert.Contains("public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)", httpSrc, StringComparison.Ordinal);
-        Assert.Contains("public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)", httpSrc, StringComparison.Ordinal);
-        Assert.Contains("cancellationToken.ThrowIfCancellationRequested();", httpSrc, StringComparison.Ordinal);
-        Assert.Contains("onHeadersCommitted?.Invoke();", httpSrc, StringComparison.Ordinal);
+        using var source = new CancellationAwareReadStream();
+        await using var body = new LanBoundedHttpBodyStream(
+            source,
+            new ArraySegment<byte>(Array.Empty<byte>()),
+            contentLength: 1);
+        using var cancellation = new CancellationTokenSource();
+        Task<int> pendingRead = body.ReadAsync(
+            new byte[1].AsMemory(),
+            cancellation.Token).AsTask();
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            async () => await pendingRead);
+        Assert.True(source.ObservedCancellation);
+    }
+
+    private sealed class CancellationAwareReadStream : Stream
+    {
+        internal bool ObservedCancellation { get; private set; }
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) =>
+            throw new NotSupportedException();
+
+        public override async ValueTask<int> ReadAsync(
+            Memory<byte> buffer,
+            CancellationToken cancellationToken = default)
+        {
+            ObservedCancellation = cancellationToken.CanBeCanceled;
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return 0;
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 }

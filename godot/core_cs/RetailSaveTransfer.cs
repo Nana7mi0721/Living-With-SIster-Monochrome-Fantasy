@@ -415,6 +415,7 @@ internal sealed class RetailSaveTransfer
     }
 
     private const string ExportStagingDirMarker = ".lwsmf_export_tmp_";
+    private const string ExportBackupDirMarker = ".lwsmf_export_backup_";
 
     /// <summary>Stage exports in a sibling directory so promotion stays a same-volume rename.</summary>
     private static string CreateExportStagingDir(string destDir, out string error)
@@ -461,34 +462,73 @@ internal sealed class RetailSaveTransfer
     }
 
     /// <summary>Move staged exports into the destination; a partial promotion is rolled back so no half set remains.</summary>
-    private static bool PromoteExportStagingDir(string stagingDir, string destDir, out string error)
+    internal static bool PromoteExportStagingDir(string stagingDir, string destDir, out string error)
     {
         error = "";
-        var promoted = new List<string>();
+        string backupDir = "";
+        var promotionStates = new List<(string Destination, string? BackupPath, bool NewFileInstalled)>();
         try
         {
-            Directory.CreateDirectory(destDir);
-            foreach (string src in Directory.EnumerateFiles(stagingDir))
+            string fullDest = Path.GetFullPath(destDir);
+            Directory.CreateDirectory(fullDest);
+            backupDir = Path.Combine(
+                fullDest,
+                ExportBackupDirMarker + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(backupDir);
+
+            string[] stagedFiles = Directory.GetFiles(stagingDir);
+            Array.Sort(stagedFiles, StringComparer.Ordinal);
+            foreach (string src in stagedFiles)
             {
-                string dst = Path.Combine(destDir, Path.GetFileName(src));
-                File.Move(src, dst, overwrite: true);
-                promoted.Add(dst);
+                string dst = Path.Combine(fullDest, Path.GetFileName(src));
+                string? backupPath = null;
+                if (File.Exists(dst))
+                {
+                    backupPath = Path.Combine(backupDir, Path.GetFileName(dst));
+                    File.Move(dst, backupPath, overwrite: false);
+                }
+
+                int stateIndex = promotionStates.Count;
+                promotionStates.Add((dst, backupPath, false));
+                File.Move(src, dst, overwrite: false);
+                promotionStates[stateIndex] = (dst, backupPath, true);
             }
+
+            CleanupExportStagingDir(backupDir);
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            foreach (string path in promoted)
+            bool rollbackComplete = true;
+            for (int i = promotionStates.Count - 1; i >= 0; i--)
             {
+                var state = promotionStates[i];
                 try
                 {
-                    if (File.Exists(path)) File.Delete(path);
+                    if (state.NewFileInstalled && File.Exists(state.Destination))
+                    {
+                        File.Delete(state.Destination);
+                    }
+                    if (!string.IsNullOrEmpty(state.BackupPath)
+                        && File.Exists(state.BackupPath))
+                    {
+                        File.Move(state.BackupPath, state.Destination, overwrite: false);
+                    }
                 }
-                catch (Exception cleanupEx) when (cleanupEx is IOException or UnauthorizedAccessException)
+                catch (Exception rollbackEx) when (rollbackEx is IOException or UnauthorizedAccessException)
                 {
+                    rollbackComplete = false;
                 }
             }
+            if (rollbackComplete)
+            {
+                CleanupExportStagingDir(backupDir);
+            }
             error = "failed to move exported files into destination: " + ex.Message;
+            if (!rollbackComplete)
+            {
+                error += "; rollback incomplete, previous files retained in export backup directory";
+            }
             return false;
         }
     }

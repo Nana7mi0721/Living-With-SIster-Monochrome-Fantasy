@@ -70,7 +70,13 @@ public partial class LanSaveUploadServer : RefCounted
         out string path,
         out string queryToken,
         out Dictionary<string, string> headers) =>
-        TryParseHttpHeaders(headerText, out method, out path, out queryToken, out _, out headers);
+        LanHttpRequestParser.TryParseHeaders(
+            headerText,
+            out method,
+            out path,
+            out queryToken,
+            out _,
+            out headers);
 
     internal static bool TryParseHttpHeaders(
         string headerText,
@@ -78,133 +84,14 @@ public partial class LanSaveUploadServer : RefCounted
         out string path,
         out string queryToken,
         out string rawQuery,
-        out Dictionary<string, string> headers)
-    {
-        method = "";
-        path = "";
-        queryToken = "";
-        rawQuery = "";
-        headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-
-        string[] lines = headerText.Split(["\r\n"], StringSplitOptions.None);
-        if (lines.Length == 0 || lines.Length > 65)
-        {
-            return false;
-        }
-
-        string[] requestParts = lines[0].Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
-        if (requestParts.Length < 2)
-        {
-            return false;
-        }
-
-        method = requestParts[0].Trim();
-        string rawTarget = requestParts[1].Trim();
-        if (string.IsNullOrEmpty(method) || string.IsNullOrEmpty(rawTarget))
-        {
-            return false;
-        }
-
-        int qIdx = rawTarget.IndexOf('?');
-        if (qIdx >= 0)
-        {
-            path = rawTarget[..qIdx];
-            rawQuery = rawTarget[(qIdx + 1)..];
-            queryToken = ExtractQueryParam(rawQuery, "token");
-        }
-        else
-        {
-            path = rawTarget;
-        }
-
-        for (int i = 1; i < lines.Length; i++)
-        {
-            string line = lines[i];
-            if (string.IsNullOrWhiteSpace(line))
-            {
-                return false;
-            }
-            int colon = line.IndexOf(':');
-            if (colon <= 0)
-            {
-                return false;
-            }
-            string key = line[..colon];
-            if (!IsValidHttpHeaderName(key))
-            {
-                return false;
-            }
-            if ((string.Equals(key, "Content-Length", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(key, "Transfer-Encoding", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(key, "Content-Type", StringComparison.OrdinalIgnoreCase))
-                && headers.ContainsKey(key))
-            {
-                return false;
-            }
-            string val = line[(colon + 1)..].Trim();
-            headers[key] = val;
-        }
-
-        if (headers.ContainsKey("Transfer-Encoding") && headers.ContainsKey("Content-Length"))
-        {
-            return false;
-        }
-
-        return true;
-    }
-
-    private static bool IsValidHttpHeaderName(string name)
-    {
-        if (string.IsNullOrEmpty(name))
-        {
-            return false;
-        }
-        for (int i = 0; i < name.Length; i++)
-        {
-            char c = name[i];
-            bool isAlphaNum = (c >= 'a' && c <= 'z')
-                || (c >= 'A' && c <= 'Z')
-                || (c >= '0' && c <= '9');
-            bool isTokenSymbol = c is '!' or '#' or '$' or '%' or '&' or '\'' or '*' or '+' or '-' or '.' or '^' or '_' or '`' or '|' or '~';
-            if (!isAlphaNum && !isTokenSymbol)
-            {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private static string ExtractQueryParam(string query, string paramName)
-    {
-        if (string.IsNullOrEmpty(query)) return "";
-        string[] pairs = query.Split('&', StringSplitOptions.RemoveEmptyEntries);
-        foreach (string pair in pairs)
-        {
-            int eq = pair.IndexOf('=');
-            if (eq <= 0) continue;
-            string k;
-            try
-            {
-                k = Uri.UnescapeDataString(pair[..eq].Replace('+', ' '));
-            }
-            catch (UriFormatException)
-            {
-                continue;
-            }
-            if (string.Equals(k, paramName, StringComparison.Ordinal))
-            {
-                try
-                {
-                    return Uri.UnescapeDataString(pair[(eq + 1)..].Replace('+', ' '));
-                }
-                catch (UriFormatException)
-                {
-                    return "";
-                }
-            }
-        }
-        return "";
-    }
+        out Dictionary<string, string> headers) =>
+        LanHttpRequestParser.TryParseHeaders(
+            headerText,
+            out method,
+            out path,
+            out queryToken,
+            out rawQuery,
+            out headers);
 
     private static bool TryExtractMultipartBoundary(string contentType, out string boundary)
     {
@@ -582,114 +469,6 @@ public partial class LanSaveUploadServer : RefCounted
     {
         public int StatusCode { get; } = statusCode;
         public string ReasonPhrase { get; } = reasonPhrase;
-    }
-
-    private sealed class BoundedHttpBodyStream : Stream
-    {
-        private readonly NetworkStream _inner;
-        private readonly byte[] _initialBuffer;
-        private int _initialPos;
-        private readonly int _initialEnd;
-        private long _remaining;
-        private readonly long _deadlineTickMs;
-
-        public BoundedHttpBodyStream(
-            NetworkStream inner,
-            ArraySegment<byte> initial,
-            long contentLength,
-            TimeSpan totalReadTimeout = default)
-        {
-            _inner = inner;
-            _initialBuffer = initial.Array ?? Array.Empty<byte>();
-            _initialPos = initial.Offset;
-            _initialEnd = initial.Offset + initial.Count;
-            _remaining = contentLength;
-            long timeoutMs = Math.Max(1L, (long)(totalReadTimeout > TimeSpan.Zero ? totalReadTimeout : TimeSpan.FromSeconds(180)).TotalMilliseconds);
-            _deadlineTickMs = System.Environment.TickCount64 + timeoutMs;
-        }
-
-        private void CheckDeadline()
-        {
-            if (System.Environment.TickCount64 > _deadlineTickMs)
-            {
-                throw new IOException("upload total timeout exceeded");
-            }
-        }
-
-        public override bool CanRead => true;
-        public override bool CanSeek => false;
-        public override bool CanWrite => false;
-        public override long Length => throw new NotSupportedException();
-        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
-
-        public override int Read(byte[] buffer, int offset, int count)
-        {
-            if (_remaining <= 0 || count <= 0)
-            {
-                return 0;
-            }
-            CheckDeadline();
-
-            int toRead = (int)Math.Min(count, _remaining);
-            if (_initialPos < _initialEnd)
-            {
-                int avail = _initialEnd - _initialPos;
-                int copy = Math.Min(toRead, avail);
-                Buffer.BlockCopy(_initialBuffer, _initialPos, buffer, offset, copy);
-                _initialPos += copy;
-                _remaining -= copy;
-                return copy;
-            }
-
-            int read = _inner.Read(buffer, offset, toRead);
-            if (read <= 0)
-            {
-                throw new IOException("unexpected EOF before Content-Length reached");
-            }
-            CheckDeadline();
-            _remaining -= read;
-            return read;
-        }
-
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
-        {
-            return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
-        }
-
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-        {
-            if (_remaining <= 0 || buffer.Length <= 0)
-            {
-                return 0;
-            }
-            cancellationToken.ThrowIfCancellationRequested();
-            CheckDeadline();
-
-            int toRead = (int)Math.Min(buffer.Length, _remaining);
-            if (_initialPos < _initialEnd)
-            {
-                int avail = _initialEnd - _initialPos;
-                int copy = Math.Min(toRead, avail);
-                _initialBuffer.AsMemory(_initialPos, copy).CopyTo(buffer);
-                _initialPos += copy;
-                _remaining -= copy;
-                return copy;
-            }
-
-            int read = await _inner.ReadAsync(buffer[..toRead], cancellationToken).ConfigureAwait(false);
-            if (read <= 0)
-            {
-                throw new IOException("unexpected EOF before Content-Length reached");
-            }
-            CheckDeadline();
-            _remaining -= read;
-            return read;
-        }
-
-        public override void Flush() => throw new NotSupportedException();
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     private sealed class ChunkedHttpBodyStream : Stream

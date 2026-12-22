@@ -36,8 +36,6 @@ public partial class LanSaveUploadServer : RefCounted
     private const int MaxBoundaryBytes = 128;
     private const long DefaultMaxHttpRequestBytes = 128L * 1024L * 1024L + 4L * 1024L * 1024L;
     private const long ModMaxHttpRequestBytes = 512L * 1024L * 1024L + 4L * 1024L * 1024L;
-    private const long SaveModeMaxZipBytes = 128L * 1024L * 1024L;
-    private const long ModModeMaxZipBytes = ImportStagingQueue.MaxZipFileBytes;
     private const int PeerModsListTimeoutMs = 30_000;
     private const long MaxPullSingleEntryBytes = 32L * 1024L * 1024L;
     private const long MaxPullTotalArchiveBytes = 128L * 1024L * 1024L;
@@ -187,7 +185,7 @@ public partial class LanSaveUploadServer : RefCounted
         {
             isModMode = string.Equals(_transferMode, "mod", StringComparison.OrdinalIgnoreCase);
         }
-        return isModMode ? ModModeMaxZipBytes : SaveModeMaxZipBytes;
+        return LanUploadLimits.GetMaxZipBytes(isModMode);
     }
 
     public void SetExternalLanCandidatesJson(string candidatesJson)
@@ -1131,7 +1129,7 @@ public partial class LanSaveUploadServer : RefCounted
             maxRequestBytesLimit > DefaultMaxHttpRequestBytes ? 600 : MaxChunkedUploadTotalSeconds);
         using Stream bodyStream = isChunked
             ? new ChunkedHttpBodyStream(stream, initialBody, maxRequestBytesLimit, uploadTotalTimeout)
-            : new BoundedHttpBodyStream(stream, initialBody, contentLength, uploadTotalTimeout);
+            : new LanBoundedHttpBodyStream(stream, initialBody, contentLength, uploadTotalTimeout);
 
         string batchId = Guid.NewGuid().ToString("N");
         string batchDir = Path.GetFullPath(Path.Combine(stagingRoot, batchId));
@@ -1478,14 +1476,14 @@ public partial class LanSaveUploadServer : RefCounted
         }
 
         FileStream? modStream = null;
-        bool headersCommitted = false;
+        var responseCommitState = new LanResponseCommitState();
         try
         {
             modStream = new FileStream(candidatePath, FileMode.Open, System.IO.FileAccess.Read, FileShare.Read, 65536, useAsync: true);
             long openLength = modStream.Length;
             if (openLength <= 0 || openLength > MaxShareableModZipBytes)
             {
-                headersCommitted = true;
+                responseCommitState.MarkCommitted();
                 await WriteJsonResponseAsync(stream, 413, "Content Too Large", new LanUploadResponseDto
                 {
                     Ok = false,
@@ -1521,7 +1519,7 @@ public partial class LanSaveUploadServer : RefCounted
             }
             if (!acquiredPullSlot)
             {
-                headersCommitted = true;
+                responseCommitState.MarkCommitted();
                 await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new LanUploadResponseDto
                 {
                     Ok = false,
@@ -1540,7 +1538,7 @@ public partial class LanSaveUploadServer : RefCounted
                     openLength,
                     ct,
                     TouchActivity,
-                    () => headersCommitted = true).ConfigureAwait(false);
+                    responseCommitState.MarkCommitted).ConfigureAwait(false);
             }
             finally
             {
@@ -1550,7 +1548,7 @@ public partial class LanSaveUploadServer : RefCounted
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             // A committed 200 response must never be followed by a second status line on the same stream.
-            if (headersCommitted)
+            if (!responseCommitState.CanWriteErrorResponse)
             {
                 return;
             }

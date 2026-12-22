@@ -244,8 +244,24 @@ public static class ModConfigStore
         try
         {
             string stamp = DateTime.UtcNow.ToString("yyyyMMddHHmmssfff", CultureInfo.InvariantCulture);
-            string backupPath = configPath + ".corrupt." + stamp;
-            File.Copy(configPath, backupPath, overwrite: false);
+            string baseBackupPath = configPath + ".corrupt." + stamp;
+            for (int suffix = 0; suffix < 1000; suffix++)
+            {
+                string backupPath = suffix == 0
+                    ? baseBackupPath
+                    : baseBackupPath + "." + suffix.ToString(CultureInfo.InvariantCulture);
+                try
+                {
+                    File.Copy(configPath, backupPath, overwrite: false);
+                    return;
+                }
+                catch (IOException) when (File.Exists(backupPath) || Directory.Exists(backupPath))
+                {
+                }
+                catch (UnauthorizedAccessException) when (File.Exists(backupPath) || Directory.Exists(backupPath))
+                {
+                }
+            }
         }
         catch
         {

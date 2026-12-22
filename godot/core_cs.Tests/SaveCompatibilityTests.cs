@@ -1051,6 +1051,41 @@ public sealed class SaveCompatibilityTests
     }
 
     [Fact]
+    public void RetailSaveTransfer_PromotionFailure_RestoresExistingDestinationFiles()
+    {
+        string tempDir = AuditTestFixtures.CreateTempDir("retail_batch_rollback");
+        try
+        {
+            string stagingDir = Path.Combine(tempDir, "staging");
+            string destDir = Path.Combine(tempDir, "destination");
+            Directory.CreateDirectory(stagingDir);
+            Directory.CreateDirectory(destDir);
+
+            File.WriteAllText(Path.Combine(stagingDir, "SaveData01.sav"), "new-save-1");
+            File.WriteAllText(Path.Combine(stagingDir, "SaveData02.sav"), "new-save-2");
+            File.WriteAllText(Path.Combine(destDir, "SaveData01.sav"), "existing-save-1");
+            Directory.CreateDirectory(Path.Combine(destDir, "SaveData02.sav"));
+
+            Assert.False(
+                RetailSaveTransfer.PromoteExportStagingDir(stagingDir, destDir, out string error));
+            Assert.NotEmpty(error);
+            Assert.Equal(
+                "existing-save-1",
+                File.ReadAllText(Path.Combine(destDir, "SaveData01.sav")));
+            Assert.True(Directory.Exists(Path.Combine(destDir, "SaveData02.sav")));
+            Assert.Empty(
+                Directory.GetDirectories(
+                    tempDir,
+                    "*.lwsmf_export_backup_*",
+                    SearchOption.AllDirectories));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
     public void SaveMigrator_HboxAndZeroPictureSampleMapASaves_NormalizeForBedroomRedraw()
     {
         var hboxZero = new SaveState

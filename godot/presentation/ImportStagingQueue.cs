@@ -135,7 +135,7 @@ public partial class ImportStagingQueue : RefCounted
 {
     public const int CurrentSchemaVersion = 1;
     public const long MaxRegularFileBytes = 32L * 1024L * 1024L;
-    public const long MaxZipFileBytes = 512L * 1024L * 1024L;
+    public const long MaxZipFileBytes = LanUploadLimits.ModModeMaxZipBytes;
     public const int MaxFilesPerBatch = 20;
     public const int MaxPendingBatches = 16;
     public const long MaxTotalStagingBytes = 1024L * 1024L * 1024L;
