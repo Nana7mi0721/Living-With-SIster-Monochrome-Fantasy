@@ -294,6 +294,7 @@ var _auto_read_char_count := 0
 var faulted := false
 var _accumulator := 0.0
 var _status_lines: Array[String] = []
+var _status_seq := 0
 var _recent_logs: Array[String] = []
 
 
@@ -689,6 +690,12 @@ func _build_overlays() -> void:
 	overlays.import_batch_acknowledged.connect(ack_import_batch)
 	overlays.save_page_return_title_requested.connect(request_return_to_title)
 	overlays.save_page_transfer_requested.connect(open_save_transfer)
+	overlays.save_page_quick_save_requested.connect(func() -> void:
+		if can_open_quick_ui():
+			_trigger_quick_save())
+	overlays.save_page_quick_load_requested.connect(func() -> void:
+		if can_open_quick_ui():
+			_trigger_quick_load())
 	overlays.drawer_action_requested.connect(_on_drawer_action)
 	overlays.fault_export_requested.connect(export_diagnostics)
 	overlays.fault_recover_requested.connect(recover_to_last_save)
@@ -2556,10 +2563,12 @@ func _unhandled_input(event: InputEvent) -> void:
 		_mark_input_handled()
 		return
 	if key.keycode == int(_hotkeys.get("quick_save", KEY_F6)):
-		_trigger_quick_save()
+		if can_open_quick_ui():
+			_trigger_quick_save()
 		_mark_input_handled()
 	elif key.keycode == int(_hotkeys.get("quick_load", KEY_F7)):
-		_trigger_quick_load()
+		if can_open_quick_ui():
+			_trigger_quick_load()
 		_mark_input_handled()
 
 
@@ -2998,6 +3007,7 @@ func _release_modal_guard_if_free() -> void:
 
 func status(line: String, quiet: bool = false) -> void:
 	var clean_line := _CrashFlightRecorder.redact_text(line)
+	_status_seq += 1
 	_status_lines.append(clean_line)
 	while _status_lines.size() > 3:
 		_status_lines.pop_front()
@@ -3490,11 +3500,12 @@ func _sync_mobile_and_overlay_state(delta: float) -> void:
 			and not _modal_window_open() and not save_ui and not _system_ui_visible() \
 			and (choice == null or not choice.is_open) and (message == null or not message.is_open())
 	if overlays != null:
-		overlays.update_save_page_bar(save_ui and not _modal_window_open(), phase == "title")
+		var can_quick := can_open_quick_ui()
+		overlays.update_save_page_bar(save_ui and not _modal_window_open(), phase == "title", can_quick)
 		var drawer_tab_ctx := _compute_drawer_tab_context(save_ui)
 		overlays.update_drawer_state(
 			phase == "title",
-			can_open_quick_ui(),
+			can_quick,
 			_prefs.perf_label(),
 			scaling_mode_name(),
 			drawer_tab_ctx,
@@ -4404,6 +4415,12 @@ func _trigger_quick_save() -> void:
 
 
 func _trigger_quick_load() -> void:
+	var qs_path: String = str(session.QuickSavePath())
+	if not FileAccess.file_exists(qs_path) and not FileAccess.file_exists(qs_path + ".bak"):
+		status("no quicksave")
+		_show_toast("暂无快速存档")
+		return
+	var prev_status_seq := _status_seq
 	var loaded := session.LoadQuick()
 	frames = session.Frames
 	phase = session.Phase
@@ -4415,10 +4432,24 @@ func _trigger_quick_load() -> void:
 	elif loaded:
 		if overlays != null:
 			overlays.close_non_fault_modals()
-		status("loaded %s (quick)" % session.QuickSavePath().replace("\\", "/").get_file())
+		status("loaded %s (quick)" % qs_path.replace("\\", "/").get_file())
 		_show_load_result_toast("已读档")
+	elif str(session.LastLoadStatus) == "not_found":
+		status("no quicksave")
+		_show_toast("暂无快速存档")
 	else:
-		status("load failed")
+		# Keep the detailed C# failure status line when LoadGameFrom already emitted it.
+		var core_logged := _status_seq > prev_status_seq and not _status_lines.is_empty() \
+			and (_status_lines[-1].begins_with("load:") or _status_lines[-1].begins_with("load failed"))
+		if not core_logged:
+			var err_detail: String = str(session.LastLoadError)
+			var status_kind: String = str(session.LastLoadStatus)
+			if not err_detail.is_empty():
+				status("load failed (%s): %s" % [status_kind, err_detail])
+			elif not status_kind.is_empty() and status_kind != "ok":
+				status("load failed (%s)" % status_kind)
+			else:
+				status("load failed")
 		_show_toast("读档失败")
 
 

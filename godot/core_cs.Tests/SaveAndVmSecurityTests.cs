@@ -1816,4 +1816,222 @@ public sealed class SaveAndVmSecurityTests
             Directory.Delete(tmp, recursive: true);
         }
     }
+
+    [Fact]
+    public void LoadGameFrom_DistinguishesNotFoundCorruptAndIoError_AndFormatsQuickSaveLabel()
+    {
+        string tmp = CreateTempDir("load_status_reasons");
+        try
+        {
+            string programsPath = Path.Combine(tmp, "programs.json");
+            File.WriteAllText(programsPath, """
+            {
+              "common_events": [],
+              "maps": [ { "id": 1005, "file": "SampleMapA.mps", "width": 10, "height": 10, "events": [] } ]
+            }
+            """);
+
+            string saveDir = Path.Combine(tmp, "saves");
+            Directory.CreateDirectory(saveDir);
+            string slot1Path = Path.Combine(saveDir, "save_01.json");
+            var vm = new TestVmSession();
+            var view = new TestGameView();
+            var session = new GameSession(vm, view, programsPath, slot1Path);
+
+            // 1. Missing slot reports NotFound.
+            string missingPath = session.SlotSavePath(5);
+            Assert.False(session.LoadGameFrom(missingPath));
+            Assert.Equal(SaveReadStatus.NotFound, session.LastLoadStatus);
+            Assert.Equal("load: slot 05 not found", view.LastStatus);
+
+            // 2. Corrupt slot reports CorruptOrInvalid with detail.
+            string corruptPath = session.SlotSavePath(6);
+            File.WriteAllText(corruptPath, "{corrupt json");
+            Assert.False(session.LoadGameFrom(corruptPath));
+            Assert.Equal(SaveReadStatus.CorruptOrInvalid, session.LastLoadStatus);
+            Assert.StartsWith("load: slot 06 corrupt or invalid", view.LastStatus, StringComparison.Ordinal);
+            Assert.False(string.IsNullOrEmpty(session.LastLoadError));
+
+            // 3. Transient I/O lock reports IoError, is not cached, and recovers once unlocked.
+            string lockedPath = session.SlotSavePath(7);
+            SaveCodec.Write(lockedPath, new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", PlayFrames = 77 });
+            using (var hold = new FileStream(lockedPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Assert.False(session.LoadGameFrom(lockedPath));
+                Assert.Equal(SaveReadStatus.IoError, session.LastLoadStatus);
+                Assert.StartsWith("load: slot 07 I/O error", view.LastStatus, StringComparison.Ordinal);
+            }
+            Assert.True(session.LoadGameFrom(lockedPath));
+            Assert.Equal(SaveReadStatus.Ok, session.LastLoadStatus);
+            Assert.Equal(77, session.Frames);
+
+            // 4. Saving quicksave.json logs "saved quicksave" instead of "saved slot 01".
+            string quickPath = Path.Combine(saveDir, "quicksave.json");
+            Assert.True(session.SaveGameTo(quickPath));
+            Assert.StartsWith("saved quicksave (", view.LastStatus, StringComparison.Ordinal);
+        }
+        finally
+        {
+            ProgramLoader.ClearCache();
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void LoadSystemData_DistinguishesNotFoundCorruptAndIoError()
+    {
+        string tmp = CreateTempDir("load_system_status");
+        try
+        {
+            string sysPath = Path.Combine(tmp, "System.json");
+            var vm = new TestVmSession();
+            var view = new TestGameView();
+            var store = new SaveSlotStore(vm, view, Path.Combine(tmp, "save_01.json"));
+
+            store.LoadSystemData(sysPath);
+            Assert.Equal("system load: no system data at System.json", view.LastStatus);
+
+            File.WriteAllText(sysPath, "{not valid json");
+            store.LoadSystemData(sysPath);
+            Assert.StartsWith("system load: corrupt or invalid System.json", view.LastStatus, StringComparison.Ordinal);
+
+            var validSys = new SaveState { Vars = new List<int> { 0, 55 } };
+            SaveCodec.Write(sysPath, validSys);
+            using (var hold = new FileStream(sysPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                store.LoadSystemData(sysPath);
+                Assert.StartsWith("system load: I/O error reading System.json", view.LastStatus, StringComparison.Ordinal);
+            }
+
+            store.LoadSystemData(sysPath);
+            Assert.Equal("system load: restored System.json", view.LastStatus);
+            Assert.Equal(55, vm.Vm.Vars.Get(1));
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void RetailSaveTransfer_GetExistingSlotsJson_UsesSlotStoreCache_AndOp221ExistsCheckWorks()
+    {
+        string tmp = CreateTempDir("slots_json_cache");
+        try
+        {
+            string programsPath = Path.Combine(tmp, "programs.json");
+            File.WriteAllText(programsPath, """
+            {
+              "common_events": [],
+              "maps": [ { "id": 1005, "file": "SampleMapA.mps", "width": 10, "height": 10, "events": [] } ]
+            }
+            """);
+
+            string saveDir = Path.Combine(tmp, "saves");
+            Directory.CreateDirectory(saveDir);
+            string slot1Path = Path.Combine(saveDir, "save_01.json");
+            var vm = new TestVmSession();
+            var view = new TestGameView();
+            var store = new SaveSlotStore(vm, view, slot1Path);
+            var transfer = new RetailSaveTransfer(vm, programsPath, store);
+
+            string slot2Path = store.SlotSavePath(2);
+            SaveCodec.Write(slot2Path, new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", PlayFrames = 3600 });
+
+            string json1 = transfer.GetExistingSlotsJson();
+            Assert.Contains("\"slot\":2", json1, StringComparison.Ordinal);
+
+            // Second call returns consistent cached summaries and op221 SysBase+24 reports slot presence.
+            string json2 = transfer.GetExistingSlotsJson();
+            Assert.Equal(json1, json2);
+            int? exists2 = store.HandleSaveLoad(
+                new SaveOp { Opcode = 221, File = new SaveTarget(2), Address = Magic.SysBase + 24 },
+                0,
+                _ => { },
+                _ => { },
+                (_, _) => false);
+            int? exists3 = store.HandleSaveLoad(
+                new SaveOp { Opcode = 221, File = new SaveTarget(3), Address = Magic.SysBase + 24 },
+                0,
+                _ => { },
+                _ => { },
+                (_, _) => false);
+            Assert.Equal(1, exists2);
+            Assert.Equal(0, exists3);
+
+            // Rewriting slot 2 invalidates by stamp and surfaces the updated summary.
+            SaveCodec.Write(slot2Path, new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", PlayFrames = 7200, SourceFormat = "wolf_sav" });
+            string json3 = transfer.GetExistingSlotsJson();
+            Assert.Contains("wolf_sav", json3, StringComparison.Ordinal);
+        }
+        finally
+        {
+            ProgramLoader.ClearCache();
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SaveCodec_WriteSerialized_HitsVerifiedStampFastPath_AndRefusesCorruptBakOverwrite()
+    {
+        string tmp = CreateTempDir("write_stamp_fastpath");
+        try
+        {
+            string slotPath = Path.Combine(tmp, "save_01.json");
+            string bakPath = slotPath + ".bak";
+
+            SaveCodec.Write(slotPath, new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", PlayFrames = 101 });
+            long hitsBefore = SaveCodec.VerifiedWriteRotationHits;
+            SaveCodec.Write(slotPath, new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", PlayFrames = 202 });
+            Assert.True(SaveCodec.VerifiedWriteRotationHits > hitsBefore);
+            Assert.Equal(101, SaveCodec.Read(bakPath)?.PlayFrames);
+
+            // Corrupt main with exact same byte length and timestamp; hash mismatch forces fallback and protects .bak.
+            byte[] prevMain = File.ReadAllBytes(slotPath);
+            DateTime prevMtime = File.GetLastWriteTimeUtc(slotPath);
+            byte[] corruptSameLen = new byte[prevMain.Length];
+            Array.Fill(corruptSameLen, (byte)'!');
+            File.WriteAllBytes(slotPath, corruptSameLen);
+            File.SetLastWriteTimeUtc(slotPath, prevMtime);
+
+            long hitsBeforeCorrupt = SaveCodec.VerifiedWriteRotationHits;
+            SaveCodec.Write(slotPath, new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", PlayFrames = 303 });
+            Assert.Equal(hitsBeforeCorrupt, SaveCodec.VerifiedWriteRotationHits);
+            Assert.Equal(101, SaveCodec.Read(bakPath)?.PlayFrames);
+            Assert.Equal(303, SaveCodec.Read(slotPath)?.PlayFrames);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SaveCodec_Validate_EnforcesEffects290ByteLimit()
+    {
+        using var okDoc = System.Text.Json.JsonDocument.Parse("{\"scale\":1.25}");
+        var okState = new SaveState
+        {
+            MapId = 1005,
+            MapFile = "SampleMapA.mps",
+            Pictures =
+            {
+                new SavedPicture { Number = 1, Kind = 0, File = "Picture/a.png", Effects290 = okDoc.RootElement.Clone() }
+            }
+        };
+        Assert.True(SaveCodec.Validate(okState));
+
+        string hugeVal = new string('x', 33_000);
+        using var hugeDoc = System.Text.Json.JsonDocument.Parse($"{{\"blob\":\"{hugeVal}\"}}");
+        var hugeState = new SaveState
+        {
+            MapId = 1005,
+            MapFile = "SampleMapA.mps",
+            Pictures =
+            {
+                new SavedPicture { Number = 1, Kind = 0, File = "Picture/a.png", Effects290 = hugeDoc.RootElement.Clone() }
+            }
+        };
+        Assert.False(SaveCodec.Validate(hugeState));
+    }
 }

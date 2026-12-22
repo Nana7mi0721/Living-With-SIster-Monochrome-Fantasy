@@ -1411,8 +1411,7 @@ internal sealed class RetailSaveTransfer
         for (int slot = 1; slot <= MaxVisibleSaveSlots; slot++)
         {
             string path = _saveStore.SlotSavePath(slot);
-            if (!SaveCodec.Exists(path)) continue;
-            SaveState? state = SaveCodec.Read(path);
+            SaveState? state = _saveStore.ReadCachedSave(path).State;
             if (state == null) continue;
             list.Add(new SaveSlotSummaryDto
             {

@@ -1,9 +1,12 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
 
 namespace Lwsmf.Core;
 
@@ -574,7 +577,7 @@ public static class SaveCodec
             if (pic.Effects290 is JsonElement fx)
             {
                 if (fx.ValueKind != JsonValueKind.Object) return false;
-                if (fx.GetRawText().Length > 32_768) return false;
+                if (ExceedsJsonByteLimit(fx, 32_768)) return false;
             }
         }
 
@@ -776,21 +779,107 @@ public static class SaveCodec
         // the last good backup; the backup itself is written through a fsynced temp.
         if (File.Exists(path))
         {
+            bool hasStamp = TryGetFileStamp(path, out long currentLen, out long currentTicks);
             byte[]? currentBytes = TryReadBytes(path);
-            if (currentBytes != null && FromUtf8Bytes(currentBytes, stripBom: true) != null)
+            if (currentBytes != null)
             {
-                try
+                bool currentValid;
+                if (hasStamp && MatchesVerifiedWriteStamp(path, currentLen, currentTicks, currentBytes))
                 {
-                    AtomicFileIo.WriteBytes(bakPath, currentBytes);
+                    Interlocked.Increment(ref _verifiedWriteRotationHits);
+                    currentValid = true;
                 }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                else
                 {
-                    // Backup is best effort; the atomic replace below still protects the target slot.
+                    currentValid = FromUtf8Bytes(currentBytes, stripBom: true) != null;
+                }
+                if (currentValid)
+                {
+                    try
+                    {
+                        AtomicFileIo.WriteBytes(bakPath, currentBytes);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        // Backup is best effort; the atomic replace below still protects the target slot.
+                    }
                 }
             }
         }
 
         AtomicFileIo.WriteBytes(path, payload);
+        if (TryGetFileStamp(path, out long writtenLen, out long writtenTicks) && writtenLen == payload.Length)
+        {
+            RecordVerifiedWriteStamp(path, writtenLen, writtenTicks, SHA256.HashData(payload));
+        }
+    }
+
+    private const int MaxVerifiedWriteStamps = 64;
+    private readonly record struct VerifiedWriteStamp(long Length, long LastWriteTimeUtcTicks, byte[] Sha256);
+    private static readonly object VerifiedWriteStampsLock = new();
+    private static readonly Dictionary<string, VerifiedWriteStamp> VerifiedWriteStamps = new(AtomicFileIo.PathComparer);
+    private static readonly LinkedList<string> VerifiedWriteStampOrder = new();
+    private static readonly Dictionary<string, LinkedListNode<string>> VerifiedWriteStampNodes = new(AtomicFileIo.PathComparer);
+    private static long _verifiedWriteRotationHits;
+
+    internal static long VerifiedWriteRotationHits => Volatile.Read(ref _verifiedWriteRotationHits);
+
+    private static bool TryGetFileStamp(string path, out long length, out long writeTicks)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (info.Exists)
+            {
+                length = info.Length;
+                writeTicks = info.LastWriteTimeUtc.Ticks;
+                return true;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+        length = -1;
+        writeTicks = 0;
+        return false;
+    }
+
+    private static bool MatchesVerifiedWriteStamp(string path, long length, long writeTicks, ReadOnlySpan<byte> content)
+    {
+        string key = AtomicFileIo.NormalizePathKey(path);
+        VerifiedWriteStamp cached;
+        lock (VerifiedWriteStampsLock)
+        {
+            if (!VerifiedWriteStamps.TryGetValue(key, out cached)) return false;
+        }
+        if (cached.Length != length || cached.LastWriteTimeUtcTicks != writeTicks || content.Length != length)
+            return false;
+        Span<byte> digest = stackalloc byte[32];
+        SHA256.HashData(content, digest);
+        return CryptographicOperations.FixedTimeEquals(cached.Sha256, digest);
+    }
+
+    private static void RecordVerifiedWriteStamp(string path, long length, long writeTicks, byte[] digest)
+    {
+        string key = AtomicFileIo.NormalizePathKey(path);
+        lock (VerifiedWriteStampsLock)
+        {
+            if (VerifiedWriteStampNodes.TryGetValue(key, out LinkedListNode<string>? existingNode))
+            {
+                VerifiedWriteStampOrder.Remove(existingNode);
+                VerifiedWriteStampNodes.Remove(key);
+            }
+            VerifiedWriteStamps[key] = new VerifiedWriteStamp(length, writeTicks, digest);
+            VerifiedWriteStampNodes[key] = VerifiedWriteStampOrder.AddLast(key);
+            while (VerifiedWriteStamps.Count > MaxVerifiedWriteStamps)
+            {
+                LinkedListNode<string>? oldest = VerifiedWriteStampOrder.First;
+                if (oldest == null) break;
+                VerifiedWriteStampOrder.RemoveFirst();
+                VerifiedWriteStampNodes.Remove(oldest.Value);
+                VerifiedWriteStamps.Remove(oldest.Value);
+            }
+        }
     }
 
     /// <summary>A corrupt or missing main slot falls back to .bak; <see cref="Read"/>
@@ -1129,6 +1218,72 @@ public static class SaveCodec
         {
             if (disposing) _inner.Dispose();
             base.Dispose(disposing);
+        }
+    }
+
+    private static bool ExceedsJsonByteLimit(JsonElement element, int maxBytes)
+    {
+        using var counter = new BoundedJsonByteCounter(maxBytes);
+        try
+        {
+            using var writer = new Utf8JsonWriter(counter, new JsonWriterOptions { SkipValidation = true });
+            element.WriteTo(writer);
+            writer.Flush();
+            return counter.WrittenBytes > maxBytes;
+        }
+        catch (SaveSizeLimitExceededException)
+        {
+            return true;
+        }
+    }
+
+    private sealed class BoundedJsonByteCounter : IBufferWriter<byte>, IDisposable
+    {
+        private readonly int _maxBytes;
+        private byte[] _buffer;
+        public int WrittenBytes { get; private set; }
+
+        public BoundedJsonByteCounter(int maxBytes)
+        {
+            _maxBytes = maxBytes;
+            _buffer = ArrayPool<byte>.Shared.Rent(4096);
+        }
+
+        public void Advance(int count)
+        {
+            if (count < 0) throw new ArgumentOutOfRangeException(nameof(count));
+            WrittenBytes += count;
+            if (WrittenBytes > _maxBytes) throw new SaveSizeLimitExceededException();
+        }
+
+        public Memory<byte> GetMemory(int sizeHint = 0)
+        {
+            EnsureCapacity(sizeHint);
+            return _buffer;
+        }
+
+        public Span<byte> GetSpan(int sizeHint = 0)
+        {
+            EnsureCapacity(sizeHint);
+            return _buffer;
+        }
+
+        private void EnsureCapacity(int sizeHint)
+        {
+            int needed = Math.Max(sizeHint, 1);
+            if (needed <= _buffer.Length) return;
+            byte[] next = ArrayPool<byte>.Shared.Rent(needed);
+            ArrayPool<byte>.Shared.Return(_buffer);
+            _buffer = next;
+        }
+
+        public void Dispose()
+        {
+            if (_buffer.Length > 0)
+            {
+                ArrayPool<byte>.Shared.Return(_buffer);
+                _buffer = Array.Empty<byte>();
+            }
         }
     }
 

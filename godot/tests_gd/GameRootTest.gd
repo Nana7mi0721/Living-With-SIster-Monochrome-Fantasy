@@ -829,8 +829,12 @@ func _ready() -> void:
 		if ce131_row < 0 or ce131_page < 0:
 			failures.append("CE131 cursor/page cself[10/11] must be non-negative (got row=%d page=%d)" % [ce131_row, ce131_page])
 		var bar_rect: Rect2 = title_root.overlays.save_page_bar_rect()
-		if bar_rect.size.x <= 0.0 or bar_rect.position.y < 300.0 or bar_rect.end.y > 358.0 or bar_rect.end.x >= 976.0:
-			failures.append("SavePageBar must sit between notice box (y<=300) and preview (y>=358) clear of arrow 12005: %s" % str(bar_rect))
+		if bar_rect.size.x <= 0.0 or bar_rect.position.y < 300.0 or bar_rect.end.y > 402.0 or bar_rect.end.x >= 976.0:
+			failures.append("SavePageBar must sit between notice box (y<=300) and shifted preview (y>=402) clear of arrow 12005: %s" % str(bar_rect))
+		if title_root.overlays._save_bar_quicksave_btn == null or title_root.overlays._save_bar_quickload_btn == null:
+			failures.append("SavePageBar must build quick-save and quick-load buttons")
+		elif not title_root.overlays._save_bar_quicksave_btn.disabled or title_root.overlays._save_bar_quickload_btn.disabled:
+			failures.append("On title save screen, SavePageBar quick-save must be disabled and quick-load enabled")
 		var _click_save_pos := func(pos: Vector2) -> void:
 			var l_dn := InputEventMouseButton.new()
 			l_dn.button_index = MOUSE_BUTTON_LEFT
@@ -1037,6 +1041,7 @@ func _ready() -> void:
 	_test_save_thumbnail_lazy_capture_and_async_serialization(script, failures)
 	_test_subframe_visual_interpolation_and_hitboxes(failures)
 	_test_low_power_idle_toggle_and_drawer_behavior(script, failures)
+	_test_save_page_quick_buttons_and_quickload_status(script, failures)
 
 	if failures.is_empty():
 		print("GAME_ROOT_TEST_OK")
@@ -5355,6 +5360,120 @@ func _test_low_power_idle_toggle_and_drawer_behavior(script: GDScript, failures:
 	root.set_low_power_idle_throttle(false, false)
 	if root.is_idle_throttled() or root._can_use_low_processor_mode(true):
 		failures.append("disabling low_power_idle_throttle must immediately wake from idle throttle")
+
+	remove_child(root)
+	root.queue_free()
+
+
+func _test_save_page_quick_buttons_and_quickload_status(script: GDScript, failures: Array[String]) -> void:
+	var root := Control.new()
+	root.set_script(script)
+	add_child(root)
+	root._modal_release_guard = false
+	root._boot_splash = null
+
+	# 1. SavePageBar quick-save / quick-load disabled states stay in sync with drawer rules.
+	root.overlays.set_touch_ui_enabled(true)
+	root.overlays.update_save_page_bar(true, true, true)
+	root.overlays.update_drawer_state(true, true, "60 fps", "适应", "save")
+	if root.overlays._save_bar_button == null or root.overlays._save_bar_button.text != "导入 / 导出存档":
+		failures.append("SavePageBar row-1 button must show '导入 / 导出存档' in title phase")
+	if root.overlays._save_bar_quicksave_btn == null or root.overlays._save_bar_quickload_btn == null:
+		failures.append("SavePageBar must create quick-save and quick-load buttons")
+	else:
+		if root.overlays._save_bar_quicksave_btn.disabled != root.overlays._drawer_quicksave_btn.disabled \
+				or root.overlays._save_bar_quickload_btn.disabled != root.overlays._drawer_quickload_btn.disabled:
+			failures.append("SavePageBar quick buttons must match drawer disabled state on title screen")
+		if not root.overlays._save_bar_quicksave_btn.disabled or root.overlays._save_bar_quickload_btn.disabled:
+			failures.append("Title SavePageBar must disable quick-save and enable quick-load when can_quick=true")
+
+		root.overlays.update_save_page_bar(true, false, true)
+		root.overlays.update_drawer_state(false, true, "60 fps", "适应", "save")
+		if root.overlays._save_bar_button.text != "回到标题":
+			failures.append("SavePageBar row-1 button must show '回到标题' in gameplay phase")
+		if root.overlays._save_bar_quicksave_btn.disabled or root.overlays._save_bar_quickload_btn.disabled:
+			failures.append("Gameplay SavePageBar must enable both quick-save and quick-load when can_quick=true")
+
+		root.overlays.update_save_page_bar(true, false, false)
+		root.overlays.update_drawer_state(false, false, "60 fps", "适应", "save")
+		if not root.overlays._save_bar_quicksave_btn.disabled or not root.overlays._save_bar_quickload_btn.disabled:
+			failures.append("SavePageBar must disable both quick buttons when can_quick=false")
+		if root.overlays._save_bar_quicksave_btn.disabled != root.overlays._drawer_quicksave_btn.disabled \
+				or root.overlays._save_bar_quickload_btn.disabled != root.overlays._drawer_quickload_btn.disabled:
+			failures.append("SavePageBar quick buttons must match drawer disabled state when can_quick=false")
+
+	# 2. Missing quicksave reports '暂无快速存档' and logs 'no quicksave'; corrupt quicksave preserves C# detail.
+	var qs_path: String = str(root.session.QuickSavePath())
+	var had_qs := FileAccess.file_exists(qs_path)
+	var prev_qs := FileAccess.get_file_as_bytes(qs_path) if had_qs else PackedByteArray()
+	var had_bak := FileAccess.file_exists(qs_path + ".bak")
+	var prev_bak := FileAccess.get_file_as_bytes(qs_path + ".bak") if had_bak else PackedByteArray()
+	if FileAccess.file_exists(qs_path):
+		DirAccess.remove_absolute(qs_path)
+	if FileAccess.file_exists(qs_path + ".bak"):
+		DirAccess.remove_absolute(qs_path + ".bak")
+	root.session.InvalidateSaveCache()
+
+	root._trigger_quick_load()
+	var lines_missing: Array = root.status_lines()
+	if lines_missing.is_empty() or lines_missing[-1] != "no quicksave":
+		failures.append("Missing quicksave must log 'no quicksave' (got %s)" % str(lines_missing))
+	if root.overlays._toast_label == null or root.overlays._toast_label.text != "暂无快速存档":
+		failures.append("Missing quicksave must show toast '暂无快速存档' (got %s)" % str(root.overlays._toast_label.text if root.overlays._toast_label != null else ""))
+
+	var wf := FileAccess.open(qs_path, FileAccess.WRITE)
+	if wf != null:
+		wf.store_string("{corrupt")
+		wf.close()
+	root.session.InvalidateSaveCache()
+	root._trigger_quick_load()
+	var lines_corrupt: Array = root.status_lines()
+	if root.overlays._toast_label == null or root.overlays._toast_label.text != "读档失败":
+		failures.append("Corrupt quicksave must show toast '读档失败'")
+	if lines_corrupt.is_empty() or not lines_corrupt[-1].contains("corrupt or invalid"):
+		failures.append("Corrupt quicksave must preserve C# diagnostic status (got %s)" % str(lines_corrupt))
+
+	# 3. F6/F7 hotkeys respect can_open_quick_ui() during transition freeze.
+	if FileAccess.file_exists(qs_path):
+		DirAccess.remove_absolute(qs_path)
+	root.session.InvalidateSaveCache()
+	root.session.QueueTeleport(0, 1, 5, 5, 0)
+	for _step_idx in 6:
+		root.advance_frame()
+	root._transition_frames = 3
+	var f6_ev := InputEventKey.new()
+	f6_ev.keycode = KEY_F6
+	f6_ev.pressed = true
+	f6_ev.echo = false
+	root._unhandled_input(f6_ev)
+	if FileAccess.file_exists(qs_path):
+		failures.append("F6 quick_save hotkey must be blocked while transition freeze is active")
+	var seq_before_f7: int = root._status_seq
+	var f7_ev := InputEventKey.new()
+	f7_ev.keycode = KEY_F7
+	f7_ev.pressed = true
+	f7_ev.echo = false
+	root._unhandled_input(f7_ev)
+	if root._status_seq != seq_before_f7:
+		failures.append("F7 quick_load hotkey must be blocked while transition freeze is active")
+	root._transition_frames = 0
+
+	# Restore pre-existing quicksave files.
+	if had_qs:
+		var rq := FileAccess.open(qs_path, FileAccess.WRITE)
+		if rq != null:
+			rq.store_buffer(prev_qs)
+			rq.close()
+	elif FileAccess.file_exists(qs_path):
+		DirAccess.remove_absolute(qs_path)
+	if had_bak:
+		var rb := FileAccess.open(qs_path + ".bak", FileAccess.WRITE)
+		if rb != null:
+			rb.store_buffer(prev_bak)
+			rb.close()
+	elif FileAccess.file_exists(qs_path + ".bak"):
+		DirAccess.remove_absolute(qs_path + ".bak")
+	root.session.InvalidateSaveCache()
 
 	remove_child(root)
 	root.queue_free()

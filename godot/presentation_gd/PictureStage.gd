@@ -515,6 +515,7 @@ func _dispatch_picture_command(number: int, action: int, file: String, text: Str
 				move_anchor = int(prev_slot_cmd.get("anchor", 0))
 			var moved := _merged_move(slot, file, text, args, move_anchor, norm_kind, flags)
 			var moved_args := _normalize_save1_autosave_label_args(slot, int(moved["kind"]), str(moved["text"]), moved["args"], flags)
+			moved_args = _normalize_save_preview_card_args(slot, int(moved["kind"]), moved_args)
 			_begin_move(slot, str(moved["file"]), str(moved["text"]), moved_args, int(moved["anchor"]), int(moved["kind"]), animate, flags)
 			var cmd_args := _resolved_move_args(slot, moved_args)
 			_store_cmd(slot, 0, str(moved["file"]), str(moved["text"]), cmd_args, int(moved["anchor"]), int(moved["kind"]), animate, moved["flags"])
@@ -533,6 +534,7 @@ func draw_picture(number: int, action: int, file: String, text: String, args: Ar
 		return dispatch["node"]
 	kind = int(dispatch["kind"])
 	args = _normalize_save1_autosave_label_args(number, kind, text, args, flags)
+	args = _normalize_save_preview_card_args(number, kind, args)
 
 	var prev_state: Dictionary = _states.get(number, {}).duplicate()
 	var prev_cmd: Dictionary = _cmds.get(number, {})
@@ -994,6 +996,23 @@ func _normalize_save1_autosave_label_args(number: int, kind: int, text: String, 
 	return out
 
 
+func _normalize_save_preview_card_args(number: int, kind: int, args: Array) -> Array:
+	# Retail CE131 centers the 256x144 save hover preview (#12502) at (855,430) -> y=358..502.
+	# Shift only that exact origin down to y=474 (y=402..546) so the two-row SavePageBar
+	# (y=307..393) clears both CE94's autosave notice (y=100..300) and the preview thumbnail.
+	if _restoring_snapshot or number != 12502 or (kind != 0 and kind != 1) or args.size() <= 6:
+		return args
+	var raw_x := int(args[5])
+	var raw_y := int(args[6])
+	if raw_x == UNCHANGED or raw_y == UNCHANGED:
+		return args
+	if roundi(UiSkin.unit(raw_x)) != 855 or roundi(UiSkin.unit(raw_y)) != 430:
+		return args
+	var out := args.duplicate()
+	out[6] = 474
+	return out
+
+
 func picture_rect(number: int) -> Rect2:
 	if not _cmds.has(number):
 		return Rect2()
@@ -1121,6 +1140,7 @@ func track_picture(number: int, action: int, file: String, text: String, args: A
 		return
 	kind = int(dispatch["kind"])
 	args = _normalize_save1_autosave_label_args(number, kind, text, args, flags)
+	args = _normalize_save_preview_card_args(number, kind, args)
 	var prev_state: Dictionary = _states.get(number, {}).duplicate()
 	var prev_cmd: Dictionary = _cmds.get(number, {})
 	var prev_base: Vector2 = _base_sizes.get(number, prev_state.get("base_size", Vector2.ZERO))

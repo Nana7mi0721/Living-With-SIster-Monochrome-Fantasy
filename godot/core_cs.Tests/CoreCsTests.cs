@@ -2201,6 +2201,118 @@ public sealed class CoreCsTests
         Assert.Equal(1, runtime.Events[0].StartsOnPage);
     }
 
+    [Fact]
+    public void EventVm_RunInstances_DoesNotSkipNextInstance_WhenCurrentOrEarlierInstanceIsStopped()
+    {
+        // Case 1: index 0 stops itself during StepInstance; index 1 must still execute in the same pass.
+        var vm1 = new EventVm();
+        vm1.RegisterProgram(Program.FromSlots(10, "self-stop", new List<Slot>
+        {
+            Slot.Command(210, [10, 0]), // unreachable placeholder replaced below via callback
+        }));
+        var progA = Program.FromSlots(10, "A", new List<Slot>
+        {
+            Slot.Command(121, [Magic.VarBase + 1, 1, 0, 0]),
+            Slot.Command(220, [1, 0]), // invokes SaveLoad callback which stops A
+        });
+        var progB = Program.FromSlots(11, "B", new List<Slot>
+        {
+            Slot.Command(121, [Magic.VarBase + 2, 1, 0, 0]),
+        });
+        var progC = Program.FromSlots(12, "C", new List<Slot>
+        {
+            Slot.Command(121, [Magic.VarBase + 3, 1, 0, 0]),
+        });
+        vm1.RegisterProgram(progA);
+        vm1.RegisterProgram(progB);
+        vm1.RegisterProgram(progC);
+
+        Instance instA = vm1.CreateInstance(10)!;
+        vm1.CreateInstance(11);
+        vm1.CreateInstance(12);
+        vm1.Host = new CallbackHost(_ =>
+        {
+            vm1.StopInstance(instA.Id);
+            return null;
+        });
+
+        int budget1 = 1000;
+        vm1.RunInstances(ref budget1);
+        Assert.Equal(1, vm1.Vars.Get(1));
+        Assert.Equal(1, vm1.Vars.Get(2));
+        Assert.Equal(1, vm1.Vars.Get(3));
+
+        // Case 2: index 1 stops index 0; index 2 must still execute in the same pass.
+        var vm2 = new EventVm();
+        vm2.RegisterProgram(Program.FromSlots(20, "A2", new List<Slot>
+        {
+            Slot.Command(121, [Magic.VarBase + 10, 1, 0, 0]),
+        }));
+        vm2.RegisterProgram(Program.FromSlots(21, "B2", new List<Slot>
+        {
+            Slot.Command(121, [Magic.VarBase + 11, 1, 0, 0]),
+            Slot.Command(220, [1, 0]), // stops A2
+        }));
+        vm2.RegisterProgram(Program.FromSlots(22, "C2", new List<Slot>
+        {
+            Slot.Command(121, [Magic.VarBase + 12, 1, 0, 0]),
+        }));
+
+        Instance instA2 = vm2.CreateInstance(20)!;
+        vm2.CreateInstance(21);
+        vm2.CreateInstance(22);
+        vm2.Host = new CallbackHost(_ =>
+        {
+            vm2.StopInstance(instA2.Id);
+            return null;
+        });
+
+        int budget2 = 1000;
+        vm2.RunInstances(ref budget2);
+        Assert.Equal(1, vm2.Vars.Get(10));
+        Assert.Equal(1, vm2.Vars.Get(11));
+        Assert.Equal(1, vm2.Vars.Get(12));
+    }
+
+    [Fact]
+    public void EventVm_StopInstance_SetsParentJustResumedFromChild_AndReapFinishedClearsAutoKeysDelivered()
+    {
+        var vm = new EventVm();
+        vm.RegisterProgram(Program.FromSlots(30, "parent", new List<Slot>
+        {
+            Slot.Command(210, [31, 0]),
+            Slot.Command(180, [5]),
+        }));
+        vm.RegisterProgram(Program.FromSlots(31, "child", new List<Slot>
+        {
+            Slot.Command(180, [10]),
+        }));
+
+        Instance parent = vm.CreateInstance(30)!;
+        int budget = 100;
+        vm.RunInstances(ref budget);
+        Assert.Equal(WaitStateKind.Child, parent.Wait.Kind);
+        int childId = parent.Wait.ChildId;
+
+        vm.StopInstance(childId);
+        Assert.Equal(WaitStateKind.None, parent.Wait.Kind);
+        Assert.True(parent.JustResumedFromChild);
+
+        // ReapFinished clears _autoKeysDelivered entries for naturally completed coroutines.
+        vm.StopAll();
+        vm.RegisterProgram(Program.FromSlots(40, "auto-key-reader", new List<Slot>
+        {
+            Slot.Command(125, [0x01]),
+            Slot.Command(123, [Magic.VarBase + 5, 0x10]),
+        }));
+        vm.CreateInstance(40);
+        int budget2 = 100;
+        vm.RunInstances(ref budget2);
+        Assert.Equal(1, vm.AutoKeysDeliveredCount);
+        vm.ReapFinished();
+        Assert.Equal(0, vm.AutoKeysDeliveredCount);
+    }
+
     private sealed class CallbackHost : NullHost
     {
         private readonly Func<SaveOp, int?> _onSaveLoad;

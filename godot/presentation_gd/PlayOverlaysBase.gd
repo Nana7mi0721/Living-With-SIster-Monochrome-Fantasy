@@ -22,6 +22,8 @@ signal save_transfer_imported(count: int)
 signal import_batch_acknowledged(batch_id: String)
 signal save_page_return_title_requested
 signal save_page_transfer_requested
+signal save_page_quick_save_requested
+signal save_page_quick_load_requested
 signal drawer_action_requested(action: String)
 signal mod_manager_closed
 signal mods_reload_requested
@@ -104,10 +106,13 @@ var _quit_confirm_open := false
 
 var _save_bar_root: PanelContainer
 var _save_bar_button: Button
+var _save_bar_quicksave_btn: Button
+var _save_bar_quickload_btn: Button
 var _save_bar_in_title := false
 var _save_bar_state_valid := false
 var _save_bar_last_visible := false
 var _save_bar_last_in_title := false
+var _save_bar_last_can_quick := false
 
 var _transfer_root: Control
 var _transfer_title: Label
@@ -1659,6 +1664,7 @@ static func _modal_button_boxes() -> Dictionary:
 		"normal": _make_modal_style(Color(0.145, 0.157, 0.200, 0.95), Color(0.45, 0.48, 0.56, 0.85)),
 		"hover": _make_modal_style(Color(0.22, 0.245, 0.31, 1.0), Color(0.96, 0.97, 1.0, 0.98)),
 		"pressed": _make_modal_style(Color(0.28, 0.31, 0.39, 1.0), Color(0.96, 0.97, 1.0, 0.98)),
+		"disabled": _make_modal_style(Color(0.11, 0.12, 0.15, 0.80), Color(0.32, 0.35, 0.42, 0.55)),
 		# Keep focus center transparent so Button draws only the crisp highlight frame around its label.
 		"focus": _make_modal_style(Color(0.22, 0.245, 0.31, 0.0), Color(0.96, 0.97, 1.0, 0.98), false),
 	}
@@ -1672,9 +1678,12 @@ static func _style_modal_button(btn: Button, boxes: Dictionary, min_size: Vector
 	btn.add_theme_color_override("font_hover_color", Color(1.0, 1.0, 1.0, 1.0))
 	btn.add_theme_color_override("font_focus_color", Color(1.0, 1.0, 1.0, 1.0))
 	btn.add_theme_color_override("font_pressed_color", Color(1.0, 1.0, 1.0, 1.0))
+	btn.add_theme_color_override("font_disabled_color", Color(0.56, 0.59, 0.66, 0.85))
 	btn.add_theme_stylebox_override("normal", boxes["normal"])
 	btn.add_theme_stylebox_override("hover", boxes["hover"])
 	btn.add_theme_stylebox_override("pressed", boxes["pressed"])
+	if boxes.has("disabled"):
+		btn.add_theme_stylebox_override("disabled", boxes["disabled"])
 	btn.add_theme_stylebox_override("focus", boxes["focus"])
 
 
@@ -1935,47 +1944,92 @@ func _build_save_page_bar() -> void:
 	_save_bar_root.name = "SavePageBar"
 	_save_bar_root.z_index = 96
 	_save_bar_root.visible = false
+	_save_bar_root.mouse_filter = Control.MOUSE_FILTER_STOP
 	var empty_panel := StyleBoxEmpty.new()
 	_save_bar_root.add_theme_stylebox_override("panel", empty_panel)
 	add_child(_save_bar_root)
 
+	var vbox := VBoxContainer.new()
+	vbox.add_theme_constant_override("separation", 6)
+	vbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	vbox.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_save_bar_root.add_child(vbox)
+
+	var boxes := _modal_button_boxes()
 	_save_bar_button = Button.new()
-	_style_modal_button(_save_bar_button, _modal_button_boxes(), Vector2(216, 44), 17)
+	_style_modal_button(_save_bar_button, boxes, Vector2(216, 44), 17)
+	_save_bar_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_save_bar_button.mouse_filter = Control.MOUSE_FILTER_STOP
+	_save_bar_button.focus_mode = Control.FOCUS_ALL
 	_save_bar_button.pressed.connect(func() -> void:
 		if _save_bar_in_title:
 			save_page_transfer_requested.emit()
 		else:
 			save_page_return_title_requested.emit()
 	)
-	_save_bar_root.add_child(_save_bar_button)
+	vbox.add_child(_save_bar_button)
+
+	var quick_row := HBoxContainer.new()
+	quick_row.add_theme_constant_override("separation", 8)
+	quick_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	quick_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vbox.add_child(quick_row)
+
+	_save_bar_quicksave_btn = Button.new()
+	_save_bar_quicksave_btn.text = "快速存档"
+	_style_modal_button(_save_bar_quicksave_btn, boxes, Vector2(104, 36), 15)
+	_save_bar_quicksave_btn.mouse_filter = Control.MOUSE_FILTER_STOP
+	_save_bar_quicksave_btn.focus_mode = Control.FOCUS_ALL
+	_save_bar_quicksave_btn.pressed.connect(func() -> void:
+		save_page_quick_save_requested.emit()
+	)
+	quick_row.add_child(_save_bar_quicksave_btn)
+
+	_save_bar_quickload_btn = Button.new()
+	_save_bar_quickload_btn.text = "快速读档"
+	_style_modal_button(_save_bar_quickload_btn, boxes, Vector2(104, 36), 15)
+	_save_bar_quickload_btn.mouse_filter = Control.MOUSE_FILTER_STOP
+	_save_bar_quickload_btn.focus_mode = Control.FOCUS_ALL
+	_save_bar_quickload_btn.pressed.connect(func() -> void:
+		save_page_quick_load_requested.emit()
+	)
+	quick_row.add_child(_save_bar_quickload_btn)
 	_layout_save_page_bar()
 
 
-# Center the shortcut bar horizontally between CE94's autosave notice (y=100..300)
-# and the hover preview card (y=358..502), keeping clear of the right page arrow (x>=976).
+# Position the two-row shortcut bar between CE94's autosave notice (y=100..300)
+# and the shifted hover preview card (y=402..546), keeping clear of the right page arrow (x>=976).
 func _layout_save_page_bar() -> void:
 	if _save_bar_root == null:
 		return
 	var right_inset := float(_safe_insets.get("right", 0.0))
 	var bar_w := 216.0
-	var bar_h := 44.0
+	var bar_h := 86.0
 	var bar_x := minf(732.0, 1008.0 - right_inset - bar_w)
 	_save_bar_root.position = Vector2(bar_x, 307.0)
 	_save_bar_root.size = Vector2(bar_w, bar_h)
 
 
-func update_save_page_bar(visible_flag: bool, in_title: bool) -> void:
+func update_save_page_bar(visible_flag: bool, in_title: bool, can_quick: bool = false) -> void:
 	if not visible_flag and _save_bar_root == null:
 		return
 	_build_save_page_bar()
-	if _save_bar_state_valid and _save_bar_last_visible == visible_flag and _save_bar_last_in_title == in_title:
+	if _save_bar_state_valid \
+			and _save_bar_last_visible == visible_flag \
+			and _save_bar_last_in_title == in_title \
+			and _save_bar_last_can_quick == can_quick:
 		return
 	_save_bar_state_valid = true
 	_save_bar_last_visible = visible_flag
 	_save_bar_last_in_title = in_title
+	_save_bar_last_can_quick = can_quick
 	_save_bar_in_title = in_title
 	if _save_bar_button != null:
 		_save_bar_button.text = "导入 / 导出存档" if in_title else "回到标题"
+	if _save_bar_quicksave_btn != null:
+		_save_bar_quicksave_btn.disabled = in_title or not can_quick
+	if _save_bar_quickload_btn != null:
+		_save_bar_quickload_btn.disabled = not can_quick
 	if _save_bar_root != null:
 		_save_bar_root.visible = visible_flag and not _cg_ui_hidden
 

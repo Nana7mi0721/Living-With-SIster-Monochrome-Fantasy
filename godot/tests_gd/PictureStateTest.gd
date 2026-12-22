@@ -1251,6 +1251,27 @@ func _test_save1_autosave_label_offset(stage: PictureStage) -> void:
 	check(int(stage.picture_state(12600, 0)) == 48 and int(stage.picture_state(12600, 1)) == 86,
 		"slot above 12599 must stay at (48, 86)")
 
+	# Save hover preview card (#12502) shifts exact retail origin (855,430) down to (855,474) idempotently.
+	stage.clear_pictures()
+	var preview_args := [0, 1, 1, 1, 255, 855, 430, 25, 0]
+	stage.draw_picture(12502, 0, "SystemFile/WindowBase.png", "", preview_args, 1, 0)
+	check(preview_args[5] == 855 and preview_args[6] == 430,
+		"save preview card shift must not mutate caller args array")
+	check(int(stage.picture_state(12502, 0)) == 855 and int(stage.picture_state(12502, 1)) == 474,
+		"save preview card #12502 must shift (855,430) to (855,474) (got %s,%s)" % [
+			str(stage.picture_state(12502, 0)), str(stage.picture_state(12502, 1))])
+	var prev_snap := stage.picture_snapshots()
+	stage.restore_pictures(prev_snap)
+	check(int(stage.picture_state(12502, 0)) == 855 and int(stage.picture_state(12502, 1)) == 474,
+		"restore_pictures must preserve #12502 at (855,474) without double-shifting")
+	stage.clear_pictures()
+	stage.track_picture(12502, 0, "SystemFile/WindowBase.png", "", preview_args, 1, 1)
+	check(int(stage.picture_state(12502, 0)) == 855 and int(stage.picture_state(12502, 1)) == 474,
+		"track_picture must apply the same (855,474) shift for #12502")
+	stage.draw_picture(12503, 0, "SystemFile/WindowBase.png", "", preview_args, 1, 0)
+	check(int(stage.picture_state(12503, 0)) == 855 and int(stage.picture_state(12503, 1)) == 430,
+		"non-12502 slots must stay at original (855,430)")
+
 
 func _test_background_hidden_texture_trim_and_defer_batching(stage: PictureStage) -> void:
 	stage.clear_pictures()

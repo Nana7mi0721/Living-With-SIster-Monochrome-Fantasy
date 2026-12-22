@@ -28,6 +28,10 @@ internal sealed class SaveSlotStore
         public SaveSlotSource Source;
         /// <summary>Decode audit captured with the cached state.</summary>
         public SaveAuditReport? Audit;
+        /// <summary>Decode status returned by <see cref="SaveCodec.ReadWithSource"/>.</summary>
+        public SaveReadStatus Status;
+        /// <summary>Failure reason when <see cref="Status"/> is not <see cref="SaveReadStatus.Ok"/>.</summary>
+        public string Error = "";
     }
 
     private static readonly StringComparer PathComparer = AtomicFileIo.PathComparer;
@@ -280,6 +284,8 @@ internal sealed class SaveSlotStore
                 BakWriteTicks = bakTicks,
                 State = null,
                 OverlayIndex = null,
+                Status = SaveReadStatus.IoError,
+                Error = "unable to read save file metadata",
             };
         }
 
@@ -296,6 +302,8 @@ internal sealed class SaveSlotStore
         SaveState? state = null;
         SaveSlotSource source = SaveSlotSource.None;
         SaveAuditReport? audit = null;
+        SaveReadStatus status = SaveReadStatus.NotFound;
+        string error = "";
         if (mainExists || bakExists)
         {
             SaveReadResult readResult = SaveCodec.ReadWithSource(key);
@@ -311,11 +319,15 @@ internal sealed class SaveSlotStore
                     BakWriteTicks = bakTicks,
                     State = null,
                     OverlayIndex = null,
+                    Status = SaveReadStatus.IoError,
+                    Error = readResult.Error ?? "",
                 };
             }
             state = readResult.State;
             source = readResult.Source;
             audit = readResult.Audit;
+            status = readResult.Status;
+            error = readResult.Error ?? "";
         }
 
         var entry = new CachedSaveEntry
@@ -329,6 +341,8 @@ internal sealed class SaveSlotStore
             OverlayIndex = state != null ? GameDatabase.OverlayIndex.Build(state.DbOverlays) : null,
             Source = source,
             Audit = audit,
+            Status = status,
+            Error = error,
         };
         StoreSaveReadCache(key, entry);
         return entry;
@@ -543,14 +557,22 @@ internal sealed class SaveSlotStore
 
     public void LoadSystemData(string path)
     {
-        SaveState? state = SaveCodec.Read(path);
-        if (state == null)
+        string fileName = Path.GetFileName(path);
+        SaveReadResult read = SaveCodec.ReadWithSource(path);
+        if (read.State == null)
         {
-            _view.SetStatus("system load: no system data at " + Path.GetFileName(path));
+            string detail = string.IsNullOrEmpty(read.Error) ? "" : $": {read.Error}";
+            string msg = read.Status switch
+            {
+                SaveReadStatus.NotFound => "system load: no system data at " + fileName,
+                SaveReadStatus.IoError => $"system load: I/O error reading {fileName}{detail}",
+                _ => $"system load: corrupt or invalid {fileName}{detail}",
+            };
+            _view.SetStatus(msg);
             return;
         }
-        _vm.Vm.Vars.Restore(state.Vars, state.StrVars, state.SysVars, state.SysStrVars);
-        _view.SetStatus("system load: restored " + Path.GetFileName(path));
+        _vm.Vm.Vars.Restore(read.State.Vars, read.State.StrVars, read.State.SysVars, read.State.SysStrVars);
+        _view.SetStatus("system load: restored " + fileName);
     }
 
     public bool WriteSlot(string path, int slot, SaveState state)
@@ -642,7 +664,6 @@ internal sealed class SaveSlotStore
             {
                 if (op.Address == Magic.SysBase + 24)
                 {
-                    if (!SaveCodec.Exists(path)) return 0;
                     return ReadCachedSave(path).Exists ? 1 : 0;
                 }
                 CachedSaveEntry cached = ReadCachedSave(path);

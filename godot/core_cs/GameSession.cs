@@ -126,6 +126,10 @@ public sealed class GameSession
 
     /// <summary>Structured warning emitted when a loaded save had unrecoverable coroutines dropped.</summary>
     public string LastLoadWarning { get; private set; } = "";
+    /// <summary>Decode status of the most recent <see cref="LoadGameFrom"/> attempt.</summary>
+    public SaveReadStatus LastLoadStatus { get; private set; } = SaveReadStatus.Ok;
+    /// <summary>Failure detail from the most recent failed <see cref="LoadGameFrom"/> attempt.</summary>
+    public string LastLoadError { get; private set; } = "";
 
     public GameSession(IVmSession vm, IGameSessionView view, string dataPath, string savePath)
     {
@@ -827,14 +831,14 @@ public sealed class GameSession
         return Path.Combine(dir, BgResumeFileName);
     }
 
-    public bool HasBgResume() => SaveCodec.Read(BgResumePath()) != null;
+    public bool HasBgResume() => _saveStore.ReadCachedSave(BgResumePath()).State != null;
 
     /// <summary>True when valid bg_resume.json is strictly newer than manual slots/quicksave,
     /// ignoring system files.</summary>
     public bool HasNewerBgResume()
     {
         string bgPath = BgResumePath();
-        SaveReadResult bgRead = SaveCodec.ReadWithSource(bgPath);
+        SaveSlotStore.CachedSaveEntry bgRead = _saveStore.ReadCachedSave(bgPath);
         if (bgRead.State == null) return false;
 
         string bgActualPath = bgRead.Source == SaveSlotSource.Backup ? bgPath + ".bak" : bgPath;
@@ -855,12 +859,12 @@ public sealed class GameSession
         return true;
     }
 
-    private static bool IsManualSlotAtLeastAsNew(string manualPath, DateTime bgMtime, DateTime bgSavedAt)
+    private bool IsManualSlotAtLeastAsNew(string manualPath, DateTime bgMtime, DateTime bgSavedAt)
     {
         if (!TryGetSlotMaxMtimeUtc(manualPath, out DateTime maxMtime)) return false;
         if (maxMtime < bgMtime) return false;
 
-        SaveReadResult manualRead = SaveCodec.ReadWithSource(manualPath);
+        SaveSlotStore.CachedSaveEntry manualRead = _saveStore.ReadCachedSave(manualPath);
         if (manualRead.State == null) return false;
         string manualActualPath = manualRead.Source == SaveSlotSource.Backup ? manualPath + ".bak" : manualPath;
         (DateTime manualMtime, DateTime manualSavedAt) = ReadSaveTimestamp(manualActualPath, manualRead.State);
@@ -888,7 +892,7 @@ public sealed class GameSession
         foreach ((string candidatePath, _) in EnumerateRecoveryCandidatePaths())
         {
             if (!SaveCodec.Exists(candidatePath)) continue;
-            if (SaveCodec.ReadWithSource(candidatePath).State != null) return true;
+            if (_saveStore.ReadCachedSave(candidatePath).State != null) return true;
         }
         return false;
     }
@@ -916,7 +920,7 @@ public sealed class GameSession
         {
             if (!item.Parsed)
             {
-                SaveReadResult read = SaveCodec.ReadWithSource(item.Path);
+                SaveSlotStore.CachedSaveEntry read = _saveStore.ReadCachedSave(item.Path);
                 if (read.State == null) continue;
                 foundAnyValid = true;
                 string actualPath = read.Source == SaveSlotSource.Backup ? item.Path + ".bak" : item.Path;
@@ -1115,7 +1119,8 @@ public sealed class GameSession
         if (state == null) return false;
         if (!_saveStore.WriteSlot(path, slot, state)) return false;
 
-        _view.SetStatus($"saved slot {Math.Max(1, slot):00} (map {state.MapId} {state.LeaderX},{state.LeaderY})");
+        string slotLabel = SaveSlotStore.FormatSlotLabel(path);
+        _view.SetStatus($"saved {slotLabel} (map {state.MapId} {state.LeaderX},{state.LeaderY})");
         UpdateMapHud(false);
         return true;
     }
@@ -1169,6 +1174,8 @@ public sealed class GameSession
     {
         LoadedFrom = SaveSlotSource.None;
         LastLoadWarning = "";
+        LastLoadStatus = SaveReadStatus.Ok;
+        LastLoadError = "";
         string slotLabel = SaveSlotStore.FormatSlotLabel(path);
         // The slot probe cache already decoded this slot for the load screen; reuse it
         // instead of reading and parsing the same JSON a second time.
@@ -1176,14 +1183,25 @@ public sealed class GameSession
         SaveState? state = cached.State;
         if (state == null)
         {
-            _view.SetStatus($"load: {slotLabel} missing or unreadable");
+            LastLoadStatus = cached.Status == SaveReadStatus.Ok ? SaveReadStatus.CorruptOrInvalid : cached.Status;
+            LastLoadError = cached.Error ?? "";
+            string detail = string.IsNullOrEmpty(LastLoadError) ? "" : $": {LastLoadError}";
+            string msg = LastLoadStatus switch
+            {
+                SaveReadStatus.NotFound => $"load: {slotLabel} not found",
+                SaveReadStatus.IoError => $"load: {slotLabel} I/O error{detail}",
+                _ => $"load: {slotLabel} corrupt or invalid{detail}",
+            };
+            _view.SetStatus(msg);
             return false;
         }
 
         // Resolve the destination before touching the live VM so a stale slot cannot strand play.
         if (!CanEnterMap(state.MapId))
         {
-            _view.SetStatus($"load failed: map {state.MapId} missing from programs.json");
+            LastLoadStatus = SaveReadStatus.CorruptOrInvalid;
+            LastLoadError = $"map {state.MapId} missing from programs.json";
+            _view.SetStatus($"load failed: {LastLoadError}");
             return false;
         }
 
@@ -1191,7 +1209,9 @@ public sealed class GameSession
         // must not cost a full live-state snapshot.
         if (!SaveCodec.ValidateLoadShape(state))
         {
-            _view.SetStatus($"load failed: {slotLabel} has an unusable save structure");
+            LastLoadStatus = SaveReadStatus.CorruptOrInvalid;
+            LastLoadError = $"{slotLabel} has an unusable save structure";
+            _view.SetStatus($"load failed: {LastLoadError}");
             return false;
         }
 
@@ -1202,6 +1222,8 @@ public sealed class GameSession
         SaveState? rollback = CanSaveMapState() && !_vm.Faulted ? BuildSaveState() : null;
         if (!ApplyLoadedState(state, audit))
         {
+            LastLoadStatus = SaveReadStatus.CorruptOrInvalid;
+            LastLoadError = _vm.Faulted ? _vm.FaultReason : "failed to apply save state";
             RollbackFailedLoad(rollback, "load failed");
             return false;
         }

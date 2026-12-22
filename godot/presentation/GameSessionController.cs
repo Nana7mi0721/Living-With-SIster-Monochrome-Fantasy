@@ -298,6 +298,14 @@ public partial class GameSessionController : Node
     public bool HasAnyRecoverySave() => _session?.HasAnyRecoverySave() ?? HasSave;
     public bool LoadLatestRecoverySave() => TrySessionBool(s => s.LoadLatestRecoverySave());
     public string LastLoadWarning => PathRedactor.Redact(_session?.LastLoadWarning ?? "");
+    public string LastLoadStatus => _session?.LastLoadStatus switch
+    {
+        SaveReadStatus.NotFound => "not_found",
+        SaveReadStatus.CorruptOrInvalid => "corrupt",
+        SaveReadStatus.IoError => "io_error",
+        _ => "ok",
+    };
+    public string LastLoadError => PathRedactor.Redact(_session?.LastLoadError ?? "");
     public bool SaveBgResume() => TrySessionBool(s => s.SaveBgResume());
     public bool LoadBgResume() => TrySessionBool(s => s.LoadBgResume());
     public void ClearBgResume() => TrySessionAction(s => s.ClearBgResume());

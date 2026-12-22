@@ -86,6 +86,8 @@ public sealed partial class EventVm
     private int _transitionFlags;
     private bool _transitionPrepared;
     private int _runCursor;
+    private int _iterIndex = -1;
+    private int _iterStart = -1;
 
     /// <summary>True between 161 PrepareTransition and 162 ExecuteTransition.</summary>
     public bool TransitionPrepared => _transitionPrepared;
@@ -619,7 +621,7 @@ public sealed partial class EventVm
                     && other.EventId == GameSpecificPatches.SaveUiCommonEventId
                     && _saveUi131Count > 0)
                     _saveUi131Count--;
-                Instances.RemoveAt(i);
+                RemoveInstanceAt(i);
             }
         }
         for (int i = 0; i < Instances.Count; i++)
@@ -628,9 +630,19 @@ public sealed partial class EventVm
             if (other.Wait.Kind == WaitStateKind.Child && _stopDoomed.Contains(other.Wait.ChildId))
             {
                 other.Wait.Clear();
+                other.JustResumedFromChild = true;
             }
         }
         _stopDoomed.Clear();
+    }
+
+    private void RemoveInstanceAt(int index)
+    {
+        Instances.RemoveAt(index);
+        if (_iterIndex >= 0 && index <= _iterIndex)
+            _iterIndex--;
+        if (_iterStart > 0 && index < _iterStart)
+            _iterStart--;
     }
 
     public void StopAll()
@@ -648,6 +660,8 @@ public sealed partial class EventVm
         _runCursor = 0;
         _saveUi131Count = 0;
         Instances.Clear();
+        if (_iterIndex >= 0) _iterIndex = -1;
+        if (_iterStart >= 0) _iterStart = 0;
     }
 
     private void ResetTransitionState()
@@ -669,23 +683,33 @@ public sealed partial class EventVm
             _runCursor = 0;
             return;
         }
-        int start = _runCursor % Instances.Count;
+        int prevIterIndex = _iterIndex;
+        int prevIterStart = _iterStart;
+        _iterStart = _runCursor % Instances.Count;
         bool stopped = false;
 
-        for (int i = start; i < Instances.Count; i++)
+        try
         {
-            if (!StepInstanceAt(i, ref budget, budgetExhausted, out stopped)) break;
-        }
-        if (!stopped)
-        {
-            for (int i = 0; i < start && i < Instances.Count; i++)
+            for (_iterIndex = _iterStart; _iterIndex < Instances.Count; _iterIndex++)
             {
-                if (!StepInstanceAt(i, ref budget, budgetExhausted, out stopped)) break;
+                if (!StepInstanceAt(_iterIndex, ref budget, budgetExhausted, out stopped)) break;
+            }
+            if (!stopped)
+            {
+                for (_iterIndex = 0; _iterIndex < _iterStart && _iterIndex < Instances.Count; _iterIndex++)
+                {
+                    if (!StepInstanceAt(_iterIndex, ref budget, budgetExhausted, out stopped)) break;
+                }
+            }
+            if (!stopped)
+            {
+                _runCursor = 0;
             }
         }
-        if (!stopped)
+        finally
         {
-            _runCursor = 0;
+            _iterIndex = prevIterIndex;
+            _iterStart = prevIterStart;
         }
     }
 
@@ -751,6 +775,7 @@ public sealed partial class EventVm
                 // exec.rs reap_finished: capture the bank before dropping it.
                 PersistCommonSelf(inst, isForcedStop: false);
                 _enteredInstanceIds.Remove(inst.Id);
+                _autoKeysDelivered.Remove(inst.Id);
                 OnInstanceFinished?.Invoke(inst);
 
                 if (parent != null && parent.Wait.Kind == WaitStateKind.Child && parent.Wait.ChildId == inst.Id)
@@ -764,7 +789,7 @@ public sealed partial class EventVm
                     && inst.EventId == GameSpecificPatches.SaveUiCommonEventId
                     && _saveUi131Count > 0)
                     _saveUi131Count--;
-                Instances.RemoveAt(i);
+                RemoveInstanceAt(i);
             }
         }
         return woken;

@@ -2189,7 +2189,7 @@ public static class VmTest
             string missingSlot5 = session.SlotSavePath(5);
             if (session.LoadGameFrom(missingSlot5))
                 throw new Exception("missing slot 05 must fail load");
-            if (stubView.LastStatus != "load: slot 05 missing or unreadable")
+            if (stubView.LastStatus != "load: slot 05 not found")
                 throw new Exception($"missing slot 05 status mismatch: '{stubView.LastStatus}'");
 
             int hudCallsAfterLoad = stubView.HudCalls;
