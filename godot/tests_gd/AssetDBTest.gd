@@ -603,6 +603,34 @@ func run_suite() -> bool:
 	if tight_db.pending_prefetch_count() != 0:
 		failures.append("prefetch_texture_async must skip when used_bytes >= 85% of budget")
 
+	# A single-key invalidation retires only that key: an unrelated prefetch that
+	# is still decoding must survive it.
+	var epoch_db := AssetDB.new(pre_dir, AssetDB.MemoryPolicy.new("desktop", 32 * 1024 * 1024, 1.0, false))
+	var key_p1 := AssetDB._tex_cache_key("Picture/p1.png")
+	var key_p2 := AssetDB._tex_cache_key("Picture/p2.png")
+	var shared_epoch_before := epoch_db._prefetch_epoch
+	epoch_db.invalidate("Picture/p1.png")
+	if epoch_db._prefetch_epoch != shared_epoch_before:
+		failures.append("single-key invalidate must not bump the shared prefetch epoch")
+	if int(epoch_db._prefetch_key_epochs.get(key_p1, 0)) <= 0:
+		failures.append("single-key invalidate must record an epoch for the invalidated texture")
+	if epoch_db._prefetch_key_epochs.has(key_p2):
+		failures.append("single-key invalidate must not record an epoch for unrelated texture keys")
+
+	var keep_db := AssetDB.new(pre_dir, AssetDB.MemoryPolicy.new("desktop", 32 * 1024 * 1024, 1.0, false))
+	keep_db.prefetch_texture_async("Picture/p2.png")
+	keep_db.invalidate("Picture/p1.png")
+	keep_db.drain_prefetch_tasks()
+	if not keep_db.has_pending_prefetch("Picture/p2.png"):
+		failures.append("single-key invalidate must not discard an unrelated in-flight prefetch")
+
+	var drop_db := AssetDB.new(pre_dir, AssetDB.MemoryPolicy.new("desktop", 32 * 1024 * 1024, 1.0, false))
+	drop_db.prefetch_texture_async("Picture/p2.png")
+	drop_db.invalidate("Picture/p2.png")
+	drop_db.drain_prefetch_tasks()
+	if drop_db.has_pending_prefetch("Picture/p2.png"):
+		failures.append("single-key invalidate must discard the prefetch of the invalidated texture")
+
 	# 14b. A1/A2/A3: set_mod_vfs() & PREDELETE drain inflight prefetches cleanly; has_texture_candidate()
 	# avoids miss pollution; large_texture_loaded fires once for >= 4 MiB textures.
 	var drain_db := AssetDB.new(pre_dir, AssetDB.MemoryPolicy.new("desktop", 32 * 1024 * 1024, 1.0, false))

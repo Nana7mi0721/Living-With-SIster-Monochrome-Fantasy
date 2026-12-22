@@ -201,11 +201,17 @@ internal object UriStagingImporter {
         if (!stagingRoot.isDirectory) return 0L
         var total = 0L
         stagingRoot.walkTopDown().forEach { f ->
-            if (f.isFile) {
-                total += f.length().coerceAtLeast(0L)
-            }
+            if (!f.isFile) return@forEach
+            // Queue metadata is not staged payload and must not consume the payload quota.
+            if (isStagingMetadataFile(f.name)) return@forEach
+            total += f.length().coerceAtLeast(0L)
         }
         return total
+    }
+
+    internal fun isStagingMetadataFile(name: String): Boolean {
+        if (name == QUEUE_INDEX_FILE) return true
+        return name.startsWith(QUEUE_INDEX_FILE + ".corrupt.")
     }
 
     internal fun appendBatchWithQuotaLocked(
@@ -348,7 +354,19 @@ internal object UriStagingImporter {
             StagingSecurityPolicy.parseBatchesJson(raw)
         } catch (e: JSONException) {
             runCatching { Log.w(TAG, "Corrupt pending_imports.json reset", e) }
+            backupCorruptIndexFile(indexFile)
             mutableListOf()
+        }
+    }
+
+    private fun backupCorruptIndexFile(indexFile: File) {
+        runCatching {
+            if (!indexFile.isFile) return@runCatching
+            val parent = indexFile.parentFile ?: return@runCatching
+            val backup = File(parent, "${indexFile.name}.corrupt.${System.currentTimeMillis()}")
+            if (!indexFile.renameTo(backup)) {
+                indexFile.copyTo(backup, overwrite = true)
+            }
         }
     }
 

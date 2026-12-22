@@ -237,6 +237,10 @@ const MASK_RIGHT := 128
 const ACTION_KEYS: Array[int] = [KEY_Z, KEY_ENTER, KEY_KP_ENTER, KEY_SPACE]
 const CANCEL_KEYS: Array[int] = [KEY_X, KEY_ESCAPE, KEY_BACKSPACE]
 const SUB_KEYS: Array[int] = [KEY_C, KEY_SHIFT]
+const UP_KEYS: Array[int] = [KEY_UP, KEY_W]
+const DOWN_KEYS: Array[int] = [KEY_DOWN, KEY_S]
+const LEFT_KEYS: Array[int] = [KEY_LEFT, KEY_A]
+const RIGHT_KEYS: Array[int] = [KEY_RIGHT, KEY_D]
 
 ## Last hover position in 1024x576 logical coordinates.
 var hover_position := Vector2.ZERO
@@ -328,6 +332,7 @@ var _joy_emulated_right_lt := false
 var _joy_held_buttons: Dictionary = {}
 var _joy_dpad_held: Dictionary = {}
 var _joy_shoulder_held: Dictionary = {}
+var _joy_release_scratch: Array = []
 var _joy_connected_ids: Dictionary = {}
 var _joy_known_names: Dictionary = {}
 var _joy_axis_x := 0.0
@@ -358,6 +363,10 @@ var _confirm_hold_cooldown := 0
 var _confirm_hold_gap_frames := 0
 var _confirm_hold_engaged := false
 var _confirm_hold_blocked := false
+var _last_pointer_reconcile_frame := -1
+var _last_joy_reconcile_frame := -1
+var _joy_connected_frame := -1
+var _joy_connected_snapshot: Array[int] = []
 
 
 func _ready() -> void:
@@ -446,6 +455,7 @@ func _on_joy_connection_changed(device: int, connected: bool) -> void:
 func handle_joy_connection_changed(device: int, connected: bool, device_name_override: String = "") -> void:
 	if device < 0:
 		return
+	_joy_connected_frame = -1
 	var dev_name := device_name_override.strip_edges()
 	if dev_name.is_empty():
 		dev_name = Input.get_joy_name(device).strip_edges()
@@ -2006,13 +2016,13 @@ func _physical_mask() -> int:
 		mask |= MASK_CANCEL
 	if _any_pressed(SUB_KEYS):
 		mask |= MASK_SUB
-	if _any_pressed([KEY_UP, KEY_W]):
+	if _any_pressed(UP_KEYS):
 		mask |= MASK_UP
-	if _any_pressed([KEY_DOWN, KEY_S]):
+	if _any_pressed(DOWN_KEYS):
 		mask |= MASK_DOWN
-	if _any_pressed([KEY_LEFT, KEY_A]):
+	if _any_pressed(LEFT_KEYS):
 		mask |= MASK_LEFT
-	if _any_pressed([KEY_RIGHT, KEY_D]):
+	if _any_pressed(RIGHT_KEYS):
 		mask |= MASK_RIGHT
 	mask |= _joypad_mask()
 	return mask
@@ -2081,6 +2091,13 @@ func action_entry_suppressed() -> bool:
 func _reconcile_pointer_buttons(force_physical_check: bool = false) -> void:
 	if not force_physical_check and (DisplayServer.get_name() == "headless" or OS.has_feature("headless") or scripted_key_mask >= 0):
 		return
+	# Several systems poll the router inside a single frame, so the physical state
+	# only has to be reconciled once per rendered frame.
+	if not force_physical_check:
+		var frame := Engine.get_process_frames()
+		if frame == _last_pointer_reconcile_frame:
+			return
+		_last_pointer_reconcile_frame = frame
 	if pointer_pressed and not _joy_virtual_left_held and not Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
 		pointer_pressed = false
 	if _hold_mouse_left and not Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
@@ -2091,36 +2108,38 @@ func _reconcile_pointer_buttons(force_physical_check: bool = false) -> void:
 		right_pressed = false
 	if middle_pressed and not Input.is_mouse_button_pressed(MOUSE_BUTTON_MIDDLE):
 		middle_pressed = false
-	_reconcile_joypad_held_state()
+	_reconcile_joypad_held_state(force_physical_check)
 	_reconcile_touch_session_state()
 
 
-func _reconcile_joypad_held_state() -> void:
+func _connected_joypad_ids() -> Array[int]:
+	var frame := Engine.get_process_frames()
+	if frame != _joy_connected_frame:
+		_joy_connected_frame = frame
+		_joy_connected_snapshot = Input.get_connected_joypads()
+	return _joy_connected_snapshot
+
+
+func _reconcile_joypad_held_state(force: bool = false) -> void:
+	if not force:
+		var frame := Engine.get_process_frames()
+		if frame == _last_joy_reconcile_frame:
+			return
+		_last_joy_reconcile_frame = frame
 	if active_joypad_id < 0:
 		if has_joypad_button_held() or logical_joy_dir != Vector2i.ZERO or _joy_cursor_velocity != Vector2.ZERO or virtual_cursor_visible:
 			_reset_joypad_controls(true)
 		return
-	var connected_ids := Input.get_connected_joypads()
-	if not connected_ids.has(active_joypad_id):
+	if not _connected_joypad_ids().has(active_joypad_id):
 		_joy_connected_ids.erase(active_joypad_id)
 		_reset_joypad_controls(true)
 		active_joypad_id = -1
 		return
-	for btn_raw in _joy_held_buttons.keys():
-		if not Input.is_joy_button_pressed(active_joypad_id, int(btn_raw)):
-			_joy_held_buttons.erase(btn_raw)
-	var dpad_changed := false
-	for dpad_raw in _joy_dpad_held.keys():
-		if not Input.is_joy_button_pressed(active_joypad_id, int(dpad_raw)):
-			_joy_dpad_held.erase(dpad_raw)
-			dpad_changed = true
+	_release_stale_joy_buttons(_joy_held_buttons)
+	var dpad_changed := _release_stale_joy_buttons(_joy_dpad_held)
 	if dpad_changed:
 		_recompute_logical_joy_dir(false)
-	var shoulder_changed := false
-	for sh_raw in _joy_shoulder_held.keys():
-		if not Input.is_joy_button_pressed(active_joypad_id, int(sh_raw)):
-			_joy_shoulder_held.erase(sh_raw)
-			shoulder_changed = true
+	var shoulder_changed := _release_stale_joy_buttons(_joy_shoulder_held)
 	if shoulder_changed:
 		_recompute_joy_shoulder_repeat()
 	if _joy_ok_btn_held and not Input.is_joy_button_pressed(active_joypad_id, joy_confirm_button()):
@@ -2158,6 +2177,20 @@ func _reconcile_joypad_held_state() -> void:
 	if _joy_right_axis.length() <= JOY_CURSOR_INNER_DEADZONE:
 		_joy_right_axis = Vector2.ZERO
 	_joy_cursor_velocity = compute_virtual_cursor_velocity(_joy_right_axis, virtual_cursor_sensitivity)
+
+
+## Drops the entries the pad no longer reports. The stale keys are collected in a
+## reusable buffer so the per-frame state does not copy the key set.
+func _release_stale_joy_buttons(held: Dictionary) -> bool:
+	var changed := false
+	_joy_release_scratch.clear()
+	for btn_raw in held:
+		if not Input.is_joy_button_pressed(active_joypad_id, int(btn_raw)):
+			_joy_release_scratch.append(btn_raw)
+	for btn_raw in _joy_release_scratch:
+		held.erase(btn_raw)
+		changed = true
+	return changed
 
 
 const TOUCH_HOLD_ORPHAN_TIMEOUT_MS := 30000

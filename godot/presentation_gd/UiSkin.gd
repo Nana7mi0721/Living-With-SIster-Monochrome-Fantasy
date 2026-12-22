@@ -591,6 +591,44 @@ static func _compute_font_fingerprint(font_bytes: PackedByteArray) -> String:
 	return digest.hex_encode()
 
 
+## True when the cached font still is the file that was written for the current fingerprint.
+## The cache leaf is content-addressed, so the recorded length and mtime are enough to
+## skip reading and re-hashing the whole font on every cold start.
+static func _font_cache_meta_matches(meta_path: String, cache_path: String, expected_length: int) -> bool:
+	if not FileAccess.file_exists(meta_path):
+		return false
+	if not FileAccess.file_exists(cache_path):
+		return false
+	var parts := FileAccess.get_file_as_string(meta_path).strip_edges().split(":")
+	if parts.size() != 2:
+		return false
+	if parts[0].to_int() != expected_length:
+		return false
+	if parts[1].to_int() != int(FileAccess.get_modified_time(cache_path)):
+		return false
+	var cached := FileAccess.open(cache_path, FileAccess.READ)
+	if cached == null:
+		return false
+	var length := int(cached.get_length())
+	cached.close()
+	return length == expected_length
+
+
+static func _write_font_cache_meta(meta_path: String, cache_path: String) -> void:
+	if not FileAccess.file_exists(cache_path):
+		return
+	var cached := FileAccess.open(cache_path, FileAccess.READ)
+	if cached == null:
+		return
+	var length := int(cached.get_length())
+	cached.close()
+	var meta := FileAccess.open(meta_path, FileAccess.WRITE)
+	if meta == null:
+		return
+	meta.store_string("%d:%d" % [length, int(FileAccess.get_modified_time(cache_path))])
+	meta.close()
+
+
 static func _write_bytes_atomic_font(target_abs: String, data: PackedByteArray) -> bool:
 	var base_dir := target_abs.get_base_dir()
 	if base_dir.is_empty() or DirAccess.make_dir_recursive_absolute(base_dir) != OK:
@@ -653,15 +691,17 @@ static func _load_mod_primary_font(strict: bool, out_source: Array[String]) -> F
 	var content_hash := _compute_font_fingerprint(font_bytes)
 	var safe_leaf := _sanitize_font_cache_leaf("%s_%s_%s" % [mod_id.left(32), content_hash, file_name.right(64)])
 	var cache_path := cache_dir.path_join(safe_leaf)
+	var meta_path := cache_path + ".meta"
 	var needs_write := true
 	if FileAccess.file_exists(cache_path):
-		var existing_bytes := FileAccess.get_file_as_bytes(cache_path)
-		if existing_bytes.size() == font_bytes.size() and _compute_font_fingerprint(existing_bytes) == content_hash:
+		if _font_cache_meta_matches(meta_path, cache_path, font_bytes.size()):
 			needs_write = false
 		else:
 			DirAccess.remove_absolute(cache_path)
+			DirAccess.remove_absolute(meta_path)
 	if needs_write:
 		_write_bytes_atomic_font(cache_path, font_bytes)
+		_write_font_cache_meta(meta_path, cache_path)
 
 	var ff := FontFile.new()
 	var loaded := false
@@ -671,18 +711,21 @@ static func _load_mod_primary_font(strict: bool, out_source: Array[String]) -> F
 		if FileAccess.file_exists(cache_path):
 			DirAccess.remove_absolute(cache_path)
 		if not needs_write and _write_bytes_atomic_font(cache_path, font_bytes):
+			_write_font_cache_meta(meta_path, cache_path)
 			ff = FontFile.new()
 			if ff.load_dynamic_font(cache_path) == OK and ff.get_face_count() > 0:
 				loaded = true
 		if not loaded:
 			if FileAccess.file_exists(cache_path):
 				DirAccess.remove_absolute(cache_path)
+			DirAccess.remove_absolute(meta_path)
 			ff = FontFile.new()
 			ff.data = font_bytes
 			loaded = ff.get_face_count() > 0
 	if not loaded:
 		if FileAccess.file_exists(cache_path):
 			DirAccess.remove_absolute(cache_path)
+		DirAccess.remove_absolute(meta_path)
 		_record_faulted_mod_font(mod_name, font_path)
 		return null
 

@@ -1955,6 +1955,8 @@ public sealed class ModVfs : IDisposable
                     error = $"ZIP 条目数超出上限 ({MaxZipEntriesPerArchive})";
                     return false;
                 }
+                var seenRawNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var seenSafeRels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (ZipArchiveEntry ze in srcArchive.Entries)
                 {
                     string fullName = ze.FullName;
@@ -1967,6 +1969,16 @@ public sealed class ModVfs : IDisposable
                     }
                     if (IsIgnorableEntry(safeRel))
                         continue;
+                    if (!seenRawNames.Add(fullName))
+                    {
+                        error = $"补丁 ZIP 包含重复条目路径: {fullName}";
+                        return false;
+                    }
+                    if (!seenSafeRels.Add(safeRel))
+                    {
+                        error = $"补丁 ZIP 包含重复条目路径: {safeRel}";
+                        return false;
+                    }
                     rawItems.Add((safeRel, fullName, ze.Length));
                 }
 

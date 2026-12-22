@@ -537,8 +537,8 @@ static BOOL LwsmfSavePendingBatchesLocked() {
         ptr += written;
         remaining -= (size_t)written;
     }
-    if (writeOk) {
-        (void)fsync(fd);
+    if (writeOk && fsync(fd) != 0) {
+        writeOk = NO;
     }
     close(fd);
 
@@ -1004,7 +1004,9 @@ static BOOL LwsmfStreamCopyLocalFile(
                 outResult->batchLimitExceeded = YES;
             }
             streamOk = NO;
-            failReason = [NSString stringWithFormat:@"batch cumulative size exceeded 256 MiB limit: %@", displayLabel];
+            uint64_t batchMiB = maxAllowedBytes / (1024ULL * 1024ULL);
+            failReason = [NSString stringWithFormat:@"batch cumulative size exceeded %llu MiB limit: %@",
+                (unsigned long long)batchMiB, displayLabel];
             break;
         }
         if (totalRead > hardLimit) {
@@ -1040,8 +1042,9 @@ static BOOL LwsmfStreamCopyLocalFile(
 
     free(chunk);
     close(srcFd);
-    if (streamOk && totalRead > 0) {
-        (void)fsync(dstFd);
+    if (streamOk && totalRead > 0 && fsync(dstFd) != 0) {
+        streamOk = NO;
+        failReason = [NSString stringWithFormat:@"failed to flush staged file for %@", displayLabel];
     }
     close(dstFd);
 
@@ -2192,6 +2195,7 @@ LWSMF_IOS_EXPORT int lwsmf_ios_present_export_picker(const char *source_path, co
             sResultReady = NO;
             sResultStatus = 0;
             sResultPath = nil;
+            sResultError = nil;
             sGeneration += 1;
             gen = sGeneration;
         }
@@ -2211,7 +2215,7 @@ LWSMF_IOS_EXPORT int lwsmf_ios_present_export_picker(const char *source_path, co
                     || !LwsmfIsAllowedExportSourcePath(canonicalSourcePath)
                     || ![fm fileExistsAtPath:canonicalSourcePath isDirectory:&isDir]
                     || isDir) {
-                    LwsmfFinishGeneration(gen, 2, @"");
+                    LwsmfFinishGeneration(gen, 2, @"", @"导出源文件不可用或不被允许");
                     return;
                 }
 
@@ -2219,7 +2223,7 @@ LWSMF_IOS_EXPORT int lwsmf_ios_present_export_picker(const char *source_path, co
                     stringByAppendingPathComponent:[NSString stringWithFormat:@"Lwsmf-export-src-%@", NSUUID.UUID.UUIDString]];
                 NSError *err = nil;
                 if (![fm createDirectoryAtPath:stagingDir withIntermediateDirectories:YES attributes:nil error:&err]) {
-                    LwsmfFinishGeneration(gen, 2, @"");
+                    LwsmfFinishGeneration(gen, 2, @"", @"创建导出暂存目录失败");
                     return;
                 }
 
@@ -2227,7 +2231,7 @@ LWSMF_IOS_EXPORT int lwsmf_ios_present_export_picker(const char *source_path, co
                 NSString *stagedPath = [stagingDir stringByAppendingPathComponent:safeName];
                 if (!LwsmfCopyExportFileNoFollow(canonicalSourcePath, stagedPath, kLwsmfMaxExportBytes)) {
                     [fm removeItemAtPath:stagingDir error:nil];
-                    LwsmfFinishGeneration(gen, 2, @"");
+                    LwsmfFinishGeneration(gen, 2, @"", @"复制导出文件失败");
                     return;
                 }
 
@@ -2254,7 +2258,7 @@ LWSMF_IOS_EXPORT int lwsmf_ios_present_export_picker(const char *source_path, co
 
                         UIViewController *topVC = LwsmfTopViewController();
                         if (!LwsmfCanPresentFrom(topVC)) {
-                            LwsmfFinishGeneration(gen, 2, @"");
+                            LwsmfFinishGeneration(gen, 2, @"", @"当前视图无法弹出文件选择器");
                             return;
                         }
 
@@ -2262,7 +2266,7 @@ LWSMF_IOS_EXPORT int lwsmf_ios_present_export_picker(const char *source_path, co
                             initForExportingURLs:@[[NSURL fileURLWithPath:stagedPath]]
                                           asCopy:YES];
                         if (picker == nil) {
-                            LwsmfFinishGeneration(gen, 2, @"");
+                            LwsmfFinishGeneration(gen, 2, @"", @"初始化系统文件选择器失败");
                             return;
                         }
 
@@ -2429,6 +2433,8 @@ static void LwsmfSnapshotPathInterfaces(NSSet<NSString *> **outWifi, NSSet<NSStr
     static dispatch_semaphore_t sInitialSem = nil;
     static BOOL sInitialReady = NO;
     static BOOL sInitialWaitConsumed = NO;
+    static NSSet<NSString *> *sLastWifiIfs = nil;
+    static NSSet<NSString *> *sLastWiredIfs = nil;
     static dispatch_once_t onceToken;
 
     dispatch_once(&onceToken, ^{
@@ -2483,16 +2489,28 @@ static void LwsmfSnapshotPathInterfaces(NSSet<NSString *> **outWifi, NSSet<NSStr
         }
     }
     if (needWait && sInitialSem != nil) {
-        // Wait briefly on the background monitor queue so the main thread cannot deadlock.
-        dispatch_semaphore_wait(sInitialSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)));
+        // Godot polls this from the main thread, so keep the wait short and fall back to the cached snapshot.
+        dispatch_semaphore_wait(sInitialSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_MSEC)));
     }
 
     @synchronized(LwsmfNetLock()) {
+        NSSet<NSString *> *wifi = [sWifiIfs copy] ?: [NSSet set];
+        NSSet<NSString *> *wired = [sWiredIfs copy] ?: [NSSet set];
+        if (wifi.count > 0) {
+            sLastWifiIfs = wifi;
+        } else if (sLastWifiIfs != nil) {
+            wifi = sLastWifiIfs;
+        }
+        if (wired.count > 0) {
+            sLastWiredIfs = wired;
+        } else if (sLastWiredIfs != nil) {
+            wired = sLastWiredIfs;
+        }
         if (outWifi != nullptr) {
-            *outWifi = [sWifiIfs copy] ?: [NSSet set];
+            *outWifi = wifi;
         }
         if (outWired != nullptr) {
-            *outWired = [sWiredIfs copy] ?: [NSSet set];
+            *outWired = wired;
         }
     }
 }

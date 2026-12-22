@@ -135,7 +135,8 @@ public partial class LanSaveUploadServer : RefCounted
                 return false;
             }
             if ((string.Equals(key, "Content-Length", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(key, "Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
+                    || string.Equals(key, "Transfer-Encoding", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(key, "Content-Type", StringComparison.OrdinalIgnoreCase))
                 && headers.ContainsKey(key))
             {
                 return false;
@@ -512,11 +513,13 @@ public partial class LanSaveUploadServer : RefCounted
         FileStream openStream,
         long contentLength,
         CancellationToken ct,
-        Action? touchActivity = null)
+        Action? touchActivity = null,
+        Action? onHeadersCommitted = null)
     {
         string header = BuildBinaryDownloadHeaders(fileName, contentLength);
         byte[] headerBytes = Encoding.ASCII.GetBytes(header);
         await WriteWithTimeoutAsync(stream, headerBytes, ct).ConfigureAwait(false);
+        onHeadersCommitted?.Invoke();
         byte[] buffer = new byte[65536];
         long remaining = contentLength;
         while (remaining > 0)
@@ -540,10 +543,11 @@ public partial class LanSaveUploadServer : RefCounted
         string filePath,
         long contentLength,
         CancellationToken ct,
-        Action? touchActivity = null)
+        Action? touchActivity = null,
+        Action? onHeadersCommitted = null)
     {
         await using var fs = new FileStream(filePath, FileMode.Open, System.IO.FileAccess.Read, FileShare.Read, 65536, useAsync: true);
-        await WriteFileDownloadResponseAsync(stream, fileName, fs, contentLength, ct, touchActivity).ConfigureAwait(false);
+        await WriteFileDownloadResponseAsync(stream, fileName, fs, contentLength, ct, touchActivity, onHeadersCommitted).ConfigureAwait(false);
     }
 
     private static async Task WriteRawResponseAsync(
@@ -647,6 +651,41 @@ public partial class LanSaveUploadServer : RefCounted
             return read;
         }
 
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_remaining <= 0 || buffer.Length <= 0)
+            {
+                return 0;
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            CheckDeadline();
+
+            int toRead = (int)Math.Min(buffer.Length, _remaining);
+            if (_initialPos < _initialEnd)
+            {
+                int avail = _initialEnd - _initialPos;
+                int copy = Math.Min(toRead, avail);
+                _initialBuffer.AsMemory(_initialPos, copy).CopyTo(buffer);
+                _initialPos += copy;
+                _remaining -= copy;
+                return copy;
+            }
+
+            int read = await _inner.ReadAsync(buffer[..toRead], cancellationToken).ConfigureAwait(false);
+            if (read <= 0)
+            {
+                throw new IOException("unexpected EOF before Content-Length reached");
+            }
+            CheckDeadline();
+            _remaining -= read;
+            return read;
+        }
+
         public override void Flush() => throw new NotSupportedException();
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
@@ -665,6 +704,7 @@ public partial class LanSaveUploadServer : RefCounted
         private long _chunkRemaining;
         private bool _needChunkCrlf;
         private bool _eof;
+        private readonly byte[] _singleByte = new byte[1];
 
         public ChunkedHttpBodyStream(NetworkStream inner, ArraySegment<byte> initial, long maxTotalBytes, TimeSpan totalReadTimeout)
         {
@@ -750,6 +790,71 @@ public partial class LanSaveUploadServer : RefCounted
             return read;
         }
 
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_eof || buffer.Length <= 0)
+            {
+                return 0;
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            CheckDeadline();
+
+            if (_chunkRemaining == 0)
+            {
+                if (_needChunkCrlf)
+                {
+                    await ExpectCrlfAsync(cancellationToken).ConfigureAwait(false);
+                    _needChunkCrlf = false;
+                }
+
+                string line = await ReadAsciiLineAsync(128, cancellationToken).ConfigureAwait(false);
+                int semi = line.IndexOf(';');
+                string hex = (semi >= 0 ? line[..semi] : line).Trim();
+                if (!long.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out long chunkSize) || chunkSize < 0)
+                {
+                    throw new InvalidDataException("invalid HTTP chunk size");
+                }
+                if (chunkSize == 0)
+                {
+                    // Consume optional trailer lines terminated by an empty CRLF line.
+                    for (int trailerIdx = 0; trailerIdx < 32; trailerIdx++)
+                    {
+                        string trailer = await ReadAsciiLineAsync(1024, cancellationToken).ConfigureAwait(false);
+                        if (trailer.Length == 0)
+                            break;
+                    }
+                    _eof = true;
+                    return 0;
+                }
+                _chunkRemaining = chunkSize;
+                _needChunkCrlf = true;
+            }
+
+            long remainingBudget = _maxTotalBytes - _totalRead;
+            if (remainingBudget <= 0)
+            {
+                throw new InvalidDataException("chunked request exceeds maximum size");
+            }
+            int toRead = (int)Math.Min(Math.Min(buffer.Length, _chunkRemaining), remainingBudget + 1);
+            int read = await ReadRawBytesAsync(buffer[..toRead], cancellationToken).ConfigureAwait(false);
+            if (read <= 0)
+            {
+                throw new IOException("unexpected EOF inside HTTP chunk");
+            }
+            _chunkRemaining -= read;
+            _totalRead += read;
+            if (_totalRead > _maxTotalBytes)
+            {
+                throw new InvalidDataException("chunked request exceeds maximum size");
+            }
+            return read;
+        }
+
         private int ReadRawBytes(byte[] buffer, int offset, int count)
         {
             if (_initialPos < _initialEnd)
@@ -762,6 +867,18 @@ public partial class LanSaveUploadServer : RefCounted
             return _inner.Read(buffer, offset, count);
         }
 
+        private async ValueTask<int> ReadRawBytesAsync(Memory<byte> buffer, CancellationToken ct)
+        {
+            if (_initialPos < _initialEnd)
+            {
+                int copy = Math.Min(buffer.Length, _initialEnd - _initialPos);
+                _initialBuffer.AsMemory(_initialPos, copy).CopyTo(buffer);
+                _initialPos += copy;
+                return copy;
+            }
+            return await _inner.ReadAsync(buffer, ct).ConfigureAwait(false);
+        }
+
         private int ReadByteRaw()
         {
             CheckDeadline();
@@ -770,6 +887,18 @@ public partial class LanSaveUploadServer : RefCounted
                 return _initialBuffer[_initialPos++];
             }
             return _inner.ReadByte();
+        }
+
+        private async ValueTask<int> ReadByteRawAsync(CancellationToken ct)
+        {
+            CheckDeadline();
+            if (_initialPos < _initialEnd)
+            {
+                return _initialBuffer[_initialPos++];
+            }
+            _singleByte[0] = 0;
+            int read = await _inner.ReadAsync(_singleByte.AsMemory(0, 1), ct).ConfigureAwait(false);
+            return read <= 0 ? -1 : _singleByte[0];
         }
 
         private string ReadAsciiLine(int maxLen)
@@ -790,12 +919,44 @@ public partial class LanSaveUploadServer : RefCounted
             }
         }
 
+        private async ValueTask<string> ReadAsciiLineAsync(int maxLen, CancellationToken ct)
+        {
+            byte[] lineBuf = new byte[maxLen];
+            int idx = 0;
+            while (true)
+            {
+                int b = await ReadByteRawAsync(ct).ConfigureAwait(false);
+                if (b < 0) throw new IOException("unexpected EOF reading chunk header");
+                if (b == '\n')
+                {
+                    int len = idx > 0 && lineBuf[idx - 1] == '\r' ? idx - 1 : idx;
+                    return Encoding.ASCII.GetString(lineBuf, 0, len);
+                }
+                if (idx >= maxLen) throw new InvalidDataException("chunk header line too long");
+                lineBuf[idx++] = (byte)b;
+            }
+        }
+
         private void ExpectCrlf()
         {
             int first = ReadByteRaw();
             if (first == '\r')
             {
                 if (ReadByteRaw() != '\n') throw new InvalidDataException("invalid chunk terminator");
+                return;
+            }
+            if (first != '\n')
+            {
+                throw new InvalidDataException("missing chunk CRLF");
+            }
+        }
+
+        private async ValueTask ExpectCrlfAsync(CancellationToken ct)
+        {
+            int first = await ReadByteRawAsync(ct).ConfigureAwait(false);
+            if (first == '\r')
+            {
+                if (await ReadByteRawAsync(ct).ConfigureAwait(false) != '\n') throw new InvalidDataException("invalid chunk terminator");
                 return;
             }
             if (first != '\n')

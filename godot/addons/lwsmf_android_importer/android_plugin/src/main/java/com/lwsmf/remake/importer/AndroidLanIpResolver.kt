@@ -240,7 +240,7 @@ internal object AndroidLanIpResolver {
             if (!isAllowedFallbackInterfaceName(ifName)) {
                 continue
             }
-            val addrs = nic.inetAddresses
+            val addrs = runCatching { nic.inetAddresses }.getOrNull() ?: continue
             while (addrs.hasMoreElements()) {
                 val addr = addrs.nextElement()
                 if (addr is Inet4Address) {

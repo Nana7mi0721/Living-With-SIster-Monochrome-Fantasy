@@ -1007,6 +1007,50 @@ public sealed class SaveCompatibilityTests
     }
 
     [Fact]
+    public void RetailSaveTransfer_BatchExportFailure_LeavesNoPartialSavSetInDestination()
+    {
+        string tempDir = AuditTestFixtures.CreateTempDir("retail_batch_atomic");
+        try
+        {
+            string dataDir = Path.Combine(tempDir, "game_data");
+            string saveDir = Path.Combine(tempDir, "saves");
+            Directory.CreateDirectory(dataDir);
+            Directory.CreateDirectory(saveDir);
+
+            string programsPath = Path.Combine(dataDir, "programs.json");
+            File.WriteAllText(programsPath, "{\"common_events\":[],\"maps\":[]}");
+            WriteSyntheticDatabaseJson(dataDir);
+
+            string slot1Path = Path.Combine(saveDir, "save_01.json");
+            SaveCodec.Write(slot1Path, SampleState(1));
+
+            var vm = new TestVmSession();
+            var view = new TestGameView();
+            var session = new GameSession(vm, view, programsPath, slot1Path);
+
+            // Healthy batch: the exported .sav set lands in the destination directory.
+            string okDir = Path.Combine(tempDir, "out_ok");
+            Assert.True(session.ExportAllToRetailSavDir(okDir, false, out int okCount, out string okErr), okErr);
+            Assert.True(okCount >= 1);
+            Assert.True(File.Exists(Path.Combine(okDir, "SaveData01.sav")));
+
+            // Slot 2 exists but is unreadable, so the batch must abort after slot 1 was already staged.
+            File.WriteAllText(Path.Combine(saveDir, "save_02.json"), "{not-valid-json");
+            string outDir = Path.Combine(tempDir, "out_fail");
+            Directory.CreateDirectory(outDir);
+            Assert.False(session.ExportAllToRetailSavDir(outDir, false, out int failCount, out string failErr));
+            Assert.Equal(0, failCount);
+            Assert.NotEmpty(failErr);
+            Assert.Empty(Directory.GetFiles(outDir, "SaveData*.sav"));
+            Assert.Empty(Directory.GetDirectories(tempDir, "*.lwsmf_export_tmp_*"));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
     public void SaveMigrator_HboxAndZeroPictureSampleMapASaves_NormalizeForBedroomRedraw()
     {
         var hboxZero = new SaveState

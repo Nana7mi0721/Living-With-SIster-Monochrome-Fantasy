@@ -42,6 +42,8 @@ const BAND_ORDER: Array[int] = [
 const SCREEN_SIZE := Vector2(1024, 576)
 const UNCHANGED := -1000000
 const FADE_MAX := 600
+const SAVE_ARROW_SLOTS: Array[int] = [12004, 12005]
+const SAVE_ARROW_FILES: Array[String] = ["<TRI-LEFT>", "<TRI-RIGHT>"]
 
 var assets: AssetDB
 var layers: Dictionary = {}
@@ -57,6 +59,7 @@ var _cmds: Dictionary = {}         # number -> draw command snapshot
 var _base_sizes: Dictionary = {}   # number -> unscaled hit-box source size
 var _states: Dictionary = {}       # number -> animation/effect state (fade, slide, 290)
 var _animating_slots: Dictionary = {}        # number -> true while _state_animating is true
+var _animating_scratch: Array[int] = []       # reusable copy of the animating slot set
 var _visible_system_ui_slots: Dictionary = {} # 12000..12599 slot -> true when rect.size.x > 0
 var _polled_hit_slots: Dictionary = {}
 var _last_polled_hit_slots: Dictionary = {}
@@ -247,7 +250,7 @@ func apply_visual_interpolation(alpha: float) -> void:
 		return
 	var a := clampf(alpha, 0.0, 1.0)
 	_render_alpha = a
-	for raw_slot in _interp_slots.keys():
+	for raw_slot in _interp_slots:
 		var slot := int(raw_slot)
 		var node: Control = _pictures.get(slot, null)
 		if node == null or not is_instance_valid(node) or not node.visible:
@@ -1016,8 +1019,13 @@ func set_save_arrow_hover(slot: int) -> void:
 	if _save_arrow_hover_slot == normalized:
 		return
 	_save_arrow_hover_slot = normalized
-	for arrow_slot in [12004, 12005]:
+	for arrow_slot in SAVE_ARROW_SLOTS:
 		if _pictures.has(arrow_slot):
+			# The hover pose is rendered outside the visual step, so the snapshot pair
+			# has to be snapped; otherwise a high-refresh display interpolates the
+			# arrow from its previous pose.
+			if _visual_interp_enabled:
+				_snap_visual_slots[arrow_slot] = true
 			_render_picture(arrow_slot)
 
 
@@ -1684,8 +1692,12 @@ func tick() -> void:
 	_activate_delayed_pictures()
 	if _animating_slots.is_empty():
 		return
-	for raw_number in _animating_slots.keys():
-		var number := int(raw_number)
+	# Finished slots are removed while iterating, so the slot set is copied into a
+# reusable buffer instead of allocating a key array every frame.
+	_animating_scratch.clear()
+	for raw_number in _animating_slots:
+		_animating_scratch.append(int(raw_number))
+	for number in _animating_scratch:
 		if not _states.has(number):
 			_animating_slots.erase(number)
 			continue
@@ -1836,7 +1848,9 @@ func _render_picture_now(number: int) -> void:
 	node.pivot_offset = size * 0.5
 	node.scale = Vector2(-1.0 if scale_x_pct < 0 else 1.0, -1.0 if scale_y_pct < 0 else 1.0)
 	node.rotation = deg_to_rad(float(pose.get("angle", 0)) / 10.0)
-	var is_save_arrow := bool(node.get_meta("save_page_arrow", false)) or ((number == 12004 or number == 12005) and str(_cmds.get(number, {}).get("file", "")).strip_edges().to_upper() in ["<TRI-LEFT>", "<TRI-RIGHT>"])
+	var is_save_arrow := bool(node.get_meta("save_page_arrow", false))
+	if not is_save_arrow and (number == 12004 or number == 12005):
+		is_save_arrow = _is_save_page_arrow_file(number)
 	# Save-page arrows draw under ADD blend over light backgrounds and wash out; force normal alpha mix.
 	var blend := 0 if is_save_arrow else int(pose.get("blend", 0))
 	var tint := _effects.tone_color(state)
@@ -1853,6 +1867,15 @@ func _render_picture_now(number: int) -> void:
 		_record_rendered_visual(number, node)
 	else:
 		_clear_visual_slot(number)
+
+
+## Save-page arrows are drawn as system graphics; only those slots need the file
+## name check, so the command table is only consulted for them.
+func _is_save_page_arrow_file(number: int) -> bool:
+	var cmd: Dictionary = _cmds.get(number, {})
+	if cmd.is_empty():
+		return false
+	return str(cmd.get("file", "")).strip_edges().to_upper() in SAVE_ARROW_FILES
 
 
 func _update_text_picture(holder: Control, text: String) -> bool:

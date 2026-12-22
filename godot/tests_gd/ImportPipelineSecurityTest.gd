@@ -94,6 +94,19 @@ class MockAndroidImporter:
 		return next_local_export_result
 
 
+class MockModsBridge:
+	extends Object
+	var import_calls: Array = []
+
+	func ImportModZip(mods_dir: String, zip_path: String, display_name: String) -> Dictionary:
+		import_calls.append({
+			"mods_dir": mods_dir,
+			"zip_path": zip_path,
+			"display_name": display_name,
+		})
+		return {"ok": false, "error": "probe"}
+
+
 class MockIosLanBridge:
 	extends Object
 	var privacy_alert_calls: int = 0
@@ -170,6 +183,7 @@ func run_suite() -> bool:
 	await _test_round4_save_archive_and_overlay_hardening(temp_root.path_join("round4_b3"), failures)
 	_test_save_archive_precision_dedup_and_bounds(temp_root.path_join("zip_precision"), failures)
 	await _test_mobile_pairing_input_mod_lan_and_error_surfacing(temp_root.path_join("mod_lan_ux"), failures)
+	await _test_fallback_file_dialog_mod_zip_routing(temp_root.path_join("fallback_dialog"), failures)
 
 	_remove_tree(temp_root)
 
@@ -2844,6 +2858,40 @@ func _test_mobile_pairing_input_mod_lan_and_error_surfacing(work_dir: String, fa
 	ov.close_mod_manager()
 	remove_child(ov)
 	ov.queue_free()
+	await get_tree().process_frame
+
+
+## The fallback FileDialog routes by the recorded mode, mirroring the native dialog callback.
+func _test_fallback_file_dialog_mod_zip_routing(work_dir: String, failures: Array[String]) -> void:
+	DirAccess.make_dir_recursive_absolute(work_dir)
+	var overlays = _PlayOverlays.new()
+	add_child(overlays)
+	var save_dir := work_dir.path_join("saves")
+	DirAccess.make_dir_recursive_absolute(save_dir)
+	var zip_path := work_dir.path_join("probe_mod.zip")
+	_write_bytes(zip_path, "PK".to_utf8_buffer())
+
+	var bridge := MockModsBridge.new()
+	overlays._mods_bridge = bridge
+	overlays.open_save_transfer(save_dir, null)
+
+	overlays._file_dialog_mode = "import_mod_zip"
+	overlays._mods_open = true
+	overlays._on_file_dialog_file_selected(zip_path)
+	if bridge.import_calls.size() != 1:
+		failures.append("fallback FileDialog import_mod_zip must route to the Mod ZIP importer (calls=%d)" % bridge.import_calls.size())
+	elif str((bridge.import_calls[0] as Dictionary).get("zip_path", "")) != zip_path:
+		failures.append("fallback FileDialog must forward the selected path to the Mod ZIP importer")
+
+	bridge.import_calls.clear()
+	overlays._file_dialog_mode = "import_any"
+	overlays._mods_open = false
+	overlays.close_save_transfer()
+	overlays._on_file_dialog_file_selected(zip_path)
+	if not bridge.import_calls.is_empty():
+		failures.append("fallback FileDialog must route non-Mod modes away from the Mod ZIP importer")
+
+	overlays.queue_free()
 	await get_tree().process_frame
 
 

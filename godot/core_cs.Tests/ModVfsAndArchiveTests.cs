@@ -1206,7 +1206,8 @@ public sealed class ModVfsAndArchiveTests
             Assert.False(ModConfigStore.TryLoad(tmp, out ModConfigFileDto loaded, out string err));
             Assert.NotEmpty(err);
             Assert.Empty(loaded.Mods);
-            Assert.True(File.Exists(cfgPath + ".corrupt"));
+            string[] corruptBackups = Directory.GetFiles(tmp, Path.GetFileName(cfgPath) + ".corrupt.*");
+            Assert.NotEmpty(corruptBackups);
 
             ModConfigFileDto synced = ModConfigStore.SyncWithDirectory(tmp);
             ModEntryDto entry = Assert.Single(synced.Mods);
@@ -1245,6 +1246,43 @@ public sealed class ModVfsAndArchiveTests
         {
             Directory.Delete(tmp, recursive: true);
         }
+    }
+
+    [Fact]
+    public void ModVfs_TryExtractNestedPatchZip_RejectsDuplicateEntryPaths()
+    {
+        string tmp = CreateTempDir("modvfs_nested_dup");
+        try
+        {
+            string dupZip = Path.Combine(tmp, "nested_dup.zip");
+            using (var fs = new FileStream(dupZip, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var archive = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: false))
+            {
+                WriteZipEntry(archive, "Hotfix/Data/Picture/dup.png", [0x89, 0x50, 0x4E, 0x47]);
+                WriteZipEntry(archive, "Hotfix/Data/Picture/dup.png", [0x89, 0x50, 0x4E, 0x47]);
+            }
+
+            string extracted = Path.Combine(tmp, "nested_dup_extracted.zip");
+            Assert.False(ModVfs.TryExtractNestedPatchZip(dupZip, isZip: true, "Hotfix", extracted, out int count, out string err));
+            Assert.Equal(0, count);
+            Assert.Contains("重复条目路径", err, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ModConfigStore_IsSafeRelativeSourcePath_RejectsWindowsReservedDeviceNames()
+    {
+        Assert.False(ModConfigStore.IsSafeRelativeSourcePath("CON"));
+        Assert.False(ModConfigStore.IsSafeRelativeSourcePath("CON.zip"));
+        Assert.False(ModConfigStore.IsSafeRelativeSourcePath("nul.zip"));
+        Assert.False(ModConfigStore.IsSafeRelativeSourcePath("COM1"));
+        Assert.False(ModConfigStore.IsSafeRelativeSourcePath("LPT9.txt"));
+        Assert.True(ModConfigStore.IsSafeRelativeSourcePath("my_mod.zip"));
+        Assert.True(ModConfigStore.IsSafeRelativeSourcePath("CONsole.zip"));
     }
 
     [Fact]

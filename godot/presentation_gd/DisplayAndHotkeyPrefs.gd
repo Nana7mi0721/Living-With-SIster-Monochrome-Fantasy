@@ -50,19 +50,31 @@ var fullscreen := false
 var windowed_position := Vector2i.ZERO
 var windowed_size := Vector2i.ZERO
 var scale_mode_idx := 2  # Default Fit-Linear
-var preferred_target_fps := 60
+var preferred_target_fps: int = 60:
+	set(value):
+		preferred_target_fps = value
+		_invalidate_target_fps_cache()
 var perf_tier := 0
 var low_power_idle_throttle := false
-var refresh_rate_override_hz := -1.0
+var refresh_rate_override_hz: float = -1.0:
+	set(value):
+		refresh_rate_override_hz = value
+		_invalidate_target_fps_cache()
 var platform_mobile_override := -1
 var show_title_fps := false
 var title_fps_timer := 0.0
 var last_safe_area := Rect2i()
 var safe_area_poll_timer := 0.0
 var _last_screen_id := -1
-var _last_refresh_hz := -1.0
+var _last_refresh_hz: float = -1.0:
+	set(value):
+		_last_refresh_hz = value
+		_invalidate_target_fps_cache()
 var _refresh_poll_tick := 0
 var _applied_vsync_mode := -1
+var _effective_target_fps_cache: int = 0
+var _perf_label_cache: String = ""
+var _gamepad_sensitivity_label_cache: String = ""
 var _active_pacing_policy: Dictionary = {
 	"vsync_mode": DisplayServer.VSYNC_ENABLED,
 	"engine_max_fps": 60,
@@ -75,7 +87,10 @@ var audio_se_level := 10
 var audio_muted := false
 var auto_read_speed := 1
 var gamepad_swap_confirm_cancel := false
-var gamepad_cursor_sensitivity := 1.0
+var gamepad_cursor_sensitivity: float = 1.0:
+	set(value):
+		gamepad_cursor_sensitivity = value
+		_invalidate_gamepad_label_cache()
 var hotkeys: Dictionary = DEFAULT_HOTKEYS.duplicate()
 
 
@@ -345,8 +360,23 @@ func available_tiers_for_current_screen() -> Array[int]:
 	return available_fps_tiers(current_refresh_rate_hz())
 
 
+## The target tier and its label are read every frame, so both are cached until a
+## tier, refresh rate or override changes.
+func _invalidate_target_fps_cache() -> void:
+	_effective_target_fps_cache = 0
+	_perf_label_cache = ""
+
+
+func _invalidate_gamepad_label_cache() -> void:
+	_gamepad_sensitivity_label_cache = ""
+
+
 func effective_target_fps() -> int:
-	return clamp_target_fps_to_refresh(preferred_target_fps, current_refresh_rate_hz())
+	if _effective_target_fps_cache > 0:
+		return _effective_target_fps_cache
+	var refresh_hz := current_refresh_rate_hz()
+	_effective_target_fps_cache = clamp_target_fps_to_refresh(preferred_target_fps, refresh_hz)
+	return _effective_target_fps_cache
 
 
 func target_fps() -> int:
@@ -381,8 +411,11 @@ func _sync_legacy_perf_tier() -> void:
 
 
 func perf_label() -> String:
+	if not _perf_label_cache.is_empty():
+		return _perf_label_cache
 	var fps := effective_target_fps()
-	return str(FPS_TIER_LABELS.get(fps, "%d fps" % fps))
+	_perf_label_cache = str(FPS_TIER_LABELS.get(fps, "%d fps" % fps))
+	return _perf_label_cache
 
 
 func low_power_idle_label() -> String:
@@ -448,10 +481,14 @@ func gamepad_swap_label() -> String:
 
 
 func gamepad_sensitivity_label() -> String:
+	if not _gamepad_sensitivity_label_cache.is_empty():
+		return _gamepad_sensitivity_label_cache
 	var v := snappedf(clampf(gamepad_cursor_sensitivity, 0.5, 2.0), 0.05)
 	if is_equal_approx(v * 10.0, roundf(v * 10.0)):
-		return "%.1fx" % v
-	return "%.2fx" % v
+		_gamepad_sensitivity_label_cache = "%.1fx" % v
+	else:
+		_gamepad_sensitivity_label_cache = "%.2fx" % v
+	return _gamepad_sensitivity_label_cache
 
 
 func apply_performance_tier(win_pacer_available: bool = true) -> Dictionary:

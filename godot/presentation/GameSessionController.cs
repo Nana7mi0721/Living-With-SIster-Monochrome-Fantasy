@@ -670,8 +670,86 @@ public partial class GameSessionController : Node
 
         public void ClearPictures() => CallHost("_on_clear_pictures");
 
-        public void RestorePictures(IReadOnlyList<SavedPicture> pictures) =>
-            CallHost("_on_restore_pictures", JsonSerializer.Serialize(pictures, LwsmfJsonContext.Default.IReadOnlyListSavedPicture));
+        public void RestorePictures(IReadOnlyList<SavedPicture> pictures)
+        {
+            var entries = new Godot.Collections.Array();
+            for (int i = 0; i < pictures.Count; i++)
+            {
+                SavedPicture? picture = pictures[i];
+                if (picture == null) continue;
+                entries.Add(ToGodotPicture(picture));
+            }
+            CallHost("_on_restore_pictures", entries);
+        }
+
+        /// <summary>Builds the picture slot entry the presentation layer consumes directly.</summary>
+        private static Godot.Collections.Dictionary ToGodotPicture(SavedPicture picture)
+        {
+            var entry = new Godot.Collections.Dictionary
+            {
+                ["number"] = picture.Number,
+                ["kind"] = picture.Kind,
+                ["action"] = picture.Action,
+                ["file"] = picture.File,
+                ["text"] = picture.Text,
+                ["anchor"] = picture.Anchor,
+            };
+            var args = new Godot.Collections.Array();
+            for (int i = 0; i < picture.Args.Count; i++) args.Add(picture.Args[i]);
+            entry["args"] = args;
+            if (picture.Flags != null)
+            {
+                var flags = new Godot.Collections.Dictionary();
+                foreach (KeyValuePair<string, int> flag in picture.Flags) flags[flag.Key] = flag.Value;
+                entry["flags"] = flags;
+            }
+            if (picture.Animate != null)
+            {
+                var animate = new Godot.Collections.Array();
+                for (int i = 0; i < picture.Animate.Count; i++) animate.Add(picture.Animate[i]);
+                entry["animate"] = animate;
+            }
+            if (picture.Effects290 is JsonElement effects) entry["effects_290"] = ToGodotJson(effects);
+            return entry;
+        }
+
+        /// <summary>Converts a decoded JSON value into the matching Godot container without re-encoding it.</summary>
+        private static Variant ToGodotJson(JsonElement element)
+        {
+            switch (element.ValueKind)
+            {
+                case JsonValueKind.Object:
+                {
+                    var obj = new Godot.Collections.Dictionary();
+                    foreach (JsonProperty property in element.EnumerateObject())
+                    {
+                        obj[property.Name] = ToGodotJson(property.Value);
+                    }
+                    return obj;
+                }
+                case JsonValueKind.Array:
+                {
+                    var array = new Godot.Collections.Array();
+                    foreach (JsonElement item in element.EnumerateArray()) array.Add(ToGodotJson(item));
+                    return array;
+                }
+                case JsonValueKind.String:
+                    return element.GetString() ?? "";
+                case JsonValueKind.Number:
+                    if (element.TryGetInt64(out long integral)
+                        && integral >= int.MinValue && integral <= int.MaxValue)
+                    {
+                        return (int)integral;
+                    }
+                    return element.GetDouble();
+                case JsonValueKind.True:
+                    return true;
+                case JsonValueKind.False:
+                    return false;
+                default:
+                    return default;
+            }
+        }
 
         public IReadOnlyList<SavedPicture> SnapshotPictures()
         {
@@ -683,6 +761,9 @@ public partial class GameSessionController : Node
                 if (item.VariantType != Variant.Type.Dictionary) continue;
                 var entry = item.AsGodotDictionary();
                 if (!TryGetInt(entry, "number", out int number)) continue;
+                // Transient UI slots never reach a save file, so the snapshot skips them
+                // before they cost a slot object and an effect-state conversion.
+                if (SaveMigrator.IsTransientUiPicture(number)) continue;
                 var saved = new SavedPicture
                 {
                     Number = number,
@@ -733,8 +814,26 @@ public partial class GameSessionController : Node
             return result;
         }
 
-        public void RestoreAudio(IReadOnlyList<SavedAudio> audio) =>
-            CallHost("_on_restore_audio", JsonSerializer.Serialize(audio, LwsmfJsonContext.Default.IReadOnlyListSavedAudio));
+        public void RestoreAudio(IReadOnlyList<SavedAudio> audio)
+        {
+            var entries = new Godot.Collections.Array();
+            for (int i = 0; i < audio.Count; i++)
+            {
+                SavedAudio? track = audio[i];
+                if (track == null) continue;
+                entries.Add(new Godot.Collections.Dictionary
+                {
+                    ["channel"] = track.Channel,
+                    ["file"] = track.File,
+                    ["volume"] = track.Volume,
+                    ["loop"] = track.Loop,
+                    ["loop_point"] = track.LoopPoint,
+                    ["tempo"] = track.Tempo,
+                    ["position_ms"] = track.PositionMs,
+                });
+            }
+            CallHost("_on_restore_audio", entries);
+        }
 
         public IReadOnlyList<SavedAudio> SnapshotAudio()
         {

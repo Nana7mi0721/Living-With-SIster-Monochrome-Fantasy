@@ -19,7 +19,10 @@ public partial class WindowsFramePacing : RefCounted
     private const uint TimerrNoError = 0;
     private const uint CreateWaitableTimerHighResolution = 0x00000002;
     private const uint TimerAllAccess = 0x001F0003;
-    private const double HighResSpinLeadSeconds = 0.00085;
+    private const double HighResSpinLeadSeconds = 0.00125;
+    private const double MinSpinLeadSeconds = 0.00085;
+    private const double MaxSpinLeadSeconds = 0.00160;
+    private const double SpinLeadOvershootAlpha = 0.10;
     private const double FallbackSpinLeadSeconds = 0.00180;
 
     private static readonly object s_globalPeriodGate = new();
@@ -103,6 +106,7 @@ public partial class WindowsFramePacing : RefCounted
     private long _anchorTicks;
     private long _frameIndex;
     private int _scheduledFps;
+    private double _spinLeadOvershootSeconds;
 
     public bool IsActive => _resources.IsAcquired;
 
@@ -170,10 +174,18 @@ public partial class WindowsFramePacing : RefCounted
             if (now >= deadline)
             {
                 long periodTicks = Math.Max(1L, freq / targetFps);
-                if (now - deadline > periodTicks / 2)
+                long overshootTicks = now - deadline;
+                if (overshootTicks > periodTicks / 2)
                 {
                     _anchorTicks = now;
                     _frameIndex = 0;
+                }
+                else if (overshootTicks > 0)
+                {
+                    // A mild overshoot must not compress the next slot: sliding the grid
+                    // with the overshoot keeps the cadence at one full period instead of
+                    // period - overshoot, which would show up as a one-frame sawtooth.
+                    _anchorTicks += overshootTicks;
                 }
                 return;
             }
@@ -182,7 +194,7 @@ public partial class WindowsFramePacing : RefCounted
         WaitUntilTicks(deadline, freq, timerHandle);
     }
 
-    private static void WaitUntilTicks(long deadline, long freq, IntPtr timerHandle)
+    private void WaitUntilTicks(long deadline, long freq, IntPtr timerHandle)
     {
         long remaining = deadline - Stopwatch.GetTimestamp();
         if (remaining <= 0)
@@ -190,30 +202,61 @@ public partial class WindowsFramePacing : RefCounted
 
         if (timerHandle != IntPtr.Zero)
         {
-            long spinLeadTicks = (long)(HighResSpinLeadSeconds * freq);
+            long spinLeadTicks = (long)(SpinLeadSeconds() * freq);
             if (remaining > spinLeadTicks)
             {
+                long wakeTargetTicks = deadline - spinLeadTicks;
                 long sleepTicks = remaining - spinLeadTicks;
                 long dueTime100Ns = -(long)(((Int128)sleepTicks * 10_000_000L) / freq);
                 if (dueTime100Ns < 0
                     && SetWaitableTimer(timerHandle, ref dueTime100Ns, 0, IntPtr.Zero, IntPtr.Zero, false))
                 {
                     WaitForSingleObject(timerHandle, 200);
+                    RecordWakeOvershoot(Stopwatch.GetTimestamp() - wakeTargetTicks, freq);
                 }
             }
         }
         else
         {
-            long spinLeadTicks = (long)(FallbackSpinLeadSeconds * freq);
-            while ((remaining = deadline - Stopwatch.GetTimestamp()) > spinLeadTicks)
+            long fallbackSpinLeadTicks = (long)(FallbackSpinLeadSeconds * freq);
+            while ((remaining = deadline - Stopwatch.GetTimestamp()) > fallbackSpinLeadTicks)
             {
-                int sleepMs = (int)((remaining - spinLeadTicks) * 1000L / freq);
+                int sleepMs = (int)((remaining - fallbackSpinLeadTicks) * 1000L / freq);
                 Thread.Sleep(Math.Max(1, sleepMs));
             }
         }
 
         while (Stopwatch.GetTimestamp() < deadline)
             Thread.SpinWait(16);
+    }
+
+    // The high-resolution waitable timer occasionally wakes past its due time. The
+    // exponential average of that overshoot widens the spin lead so the deadline is
+    // still met, bounded by the fixed minimum/maximum so the busy wait stays cheap.
+    private double SpinLeadSeconds()
+    {
+        double lead = HighResSpinLeadSeconds + _spinLeadOvershootSeconds;
+        if (lead < MinSpinLeadSeconds)
+            return MinSpinLeadSeconds;
+        if (lead > MaxSpinLeadSeconds)
+            return MaxSpinLeadSeconds;
+        return lead;
+    }
+
+    private void RecordWakeOvershoot(long overshootTicks, long freq)
+    {
+        if (freq <= 0)
+            return;
+        double sample = (double)overshootTicks / freq;
+        if (sample < 0.0)
+            sample = 0.0;
+        double next = (_spinLeadOvershootSeconds * (1.0 - SpinLeadOvershootAlpha)) + (sample * SpinLeadOvershootAlpha);
+        double maxOvershoot = MaxSpinLeadSeconds - HighResSpinLeadSeconds;
+        if (next > maxOvershoot)
+            next = maxOvershoot;
+        if (next < 0.0)
+            next = 0.0;
+        _spinLeadOvershootSeconds = next;
     }
 
     private void ResetScheduleLocked()

@@ -31,6 +31,7 @@ const IOS_BACKGROUND_TRIM_RATIO := 0.0
 const PREFETCH_BUDGET_RATIO := 0.85
 const MAX_PREFETCH_INFLIGHT := 4
 const MAX_PREFETCH_PENDING := 8
+const MAX_PREFETCH_KEY_EPOCHS := 512
 
 
 class MemoryPolicy:
@@ -246,6 +247,8 @@ var _injected_media_pak_path := ""
 var _owns_media_pak := false
 var _prefetch_mutex := Mutex.new()
 var _prefetch_epoch: int = 0
+var _prefetch_key_epochs: Dictionary = {}   # texture cache key -> invalidation counter
+var _prefetch_key_epoch_counter: int = 0
 var _prefetch_live_used_bytes: int = 0
 var _prefetch_live_budget_bytes: int = DEFAULT_BUDGET_BYTES
 var _inflight_decode: Dictionary = {}
@@ -362,11 +365,14 @@ func set_memory_policy(policy: MemoryPolicy) -> void:
 	_evict_long_audio(long_audio_budget_bytes, LONG_AUDIO_CACHE_CAPACITY)
 
 
-func _init(p_root: String = "", p_policy: MemoryPolicy = null, p_media_pak: Object = null, p_media_pak_path: String = "") -> void:
+func _init(p_root: String = "", p_policy: MemoryPolicy = null, p_media_pak: Object = null, p_media_pak_path: String = "", p_mod_vfs: Object = null) -> void:
 	_active_instances.append(weakref(self))
 	_explicit_root = p_root != ""
 	_injected_media_pak = p_media_pak
 	_injected_media_pak_path = p_media_pak_path
+	# Bind the Mod VFS before the indexes are built so the first lookup pass already
+	# resolves Mod assets and the index tables are never rebuilt afterwards.
+	mod_vfs = p_mod_vfs
 	root_dir = p_root if _explicit_root else default_root()
 	if p_policy != null:
 		memory_policy = p_policy
@@ -1375,12 +1381,13 @@ func prefetch_texture_async(logical: String) -> void:
 		return
 	_inflight_decode[key] = true
 	var task_epoch := _prefetch_epoch
+	var task_key_epoch := int(_prefetch_key_epochs.get(key, 0))
 	_prefetch_live_used_bytes = used_bytes
 	_prefetch_live_budget_bytes = budget_bytes
 	_prefetch_mutex.unlock()
 
 	var task_id := WorkerThreadPool.add_task(
-		_run_prefetch_decode.bind(key, logical, norm_log, source_kind, target_path, source_reader, task_epoch),
+		_run_prefetch_decode.bind(key, logical, norm_log, source_kind, target_path, source_reader, task_epoch, task_key_epoch),
 		false,
 		"AssetDB.prefetch"
 	)
@@ -1399,7 +1406,8 @@ func _run_prefetch_decode(
 		source_kind: String,
 		target_path: String,
 		source_reader: Object,
-		task_epoch: int
+		task_epoch: int,
+		task_key_epoch: int
 	) -> void:
 	var image: Image = null
 	match source_kind:
@@ -1431,6 +1439,7 @@ func _run_prefetch_decode(
 	var live_used := _prefetch_live_used_bytes
 	var live_budget := _prefetch_live_budget_bytes
 	if image != null and task_epoch == _prefetch_epoch \
+			and int(_prefetch_key_epochs.get(key, 0)) == task_key_epoch \
 			and _pending_images.size() < MAX_PREFETCH_PENDING \
 			and (live_used + _pending_bytes + img_bytes <= live_budget):
 		_pending_images[key] = {
@@ -1535,7 +1544,12 @@ func pending_prefetch_count() -> int:
 func invalidate(logical: String) -> void:
 	var tex_key := _tex_cache_key(logical)
 	_prefetch_mutex.lock()
-	_prefetch_epoch += 1
+	# Only the invalidated key is retired: bumping the shared epoch here would
+	# discard every unrelated prefetch that is still decoding.
+	_prefetch_key_epoch_counter += 1
+	_prefetch_key_epochs[tex_key] = _prefetch_key_epoch_counter
+	if _prefetch_key_epochs.size() > MAX_PREFETCH_KEY_EPOCHS:
+		_prune_prefetch_key_epochs()
 	if _pending_images.has(tex_key):
 		var old_entry: Dictionary = _pending_images[tex_key]
 		_pending_images.erase(tex_key)
@@ -1550,6 +1564,24 @@ func invalidate(logical: String) -> void:
 		_long_audio_sizes.erase(aud_key)
 	_logged_misses.erase(_norm_key(logical))
 	_mod_tex_misses.erase(_norm_key(logical))
+
+
+## Keeps the per-key invalidation table bounded. Dropping an entry only makes an
+## in-flight prefetch for that key look stale, so prefetches for other keys are
+## never discarded by the pruning.
+func _prune_prefetch_key_epochs() -> void:
+	var target := MAX_PREFETCH_KEY_EPOCHS / 2
+	while _prefetch_key_epochs.size() > target:
+		var oldest := -1
+		for key in _prefetch_key_epochs:
+			var epoch := int(_prefetch_key_epochs[key])
+			if oldest < 0 or epoch < oldest:
+				oldest = epoch
+		if oldest < 0:
+			break
+		for key in _prefetch_key_epochs.keys():
+			if int(_prefetch_key_epochs[key]) == oldest:
+				_prefetch_key_epochs.erase(key)
 
 
 func invalidate_path(logical: String) -> void:

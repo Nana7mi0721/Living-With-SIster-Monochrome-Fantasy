@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Text.Json;
@@ -74,6 +75,8 @@ public static class ModConfigStore
         if (trimmed == "." || trimmed == ".." || trimmed.StartsWith('.'))
             return false;
         if (trimmed.Contains('/') || trimmed.Contains('\\') || trimmed.Contains(':') || trimmed.Contains('\0'))
+            return false;
+        if (IsWindowsReservedName(trimmed))
             return false;
         return true;
     }
@@ -240,11 +243,9 @@ public static class ModConfigStore
     {
         try
         {
-            string backupPath = configPath + ".corrupt";
-            if (!File.Exists(backupPath))
-            {
-                File.Copy(configPath, backupPath, overwrite: false);
-            }
+            string stamp = DateTime.UtcNow.ToString("yyyyMMddHHmmssfff", CultureInfo.InvariantCulture);
+            string backupPath = configPath + ".corrupt." + stamp;
+            File.Copy(configPath, backupPath, overwrite: false);
         }
         catch
         {

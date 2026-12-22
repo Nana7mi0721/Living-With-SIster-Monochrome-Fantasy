@@ -195,6 +195,7 @@ var _transition_frames := 0
 var _transition_elapsed := 0
 var _prev_transition_alpha := 0.0
 var _curr_transition_alpha := 0.0
+var _transition_finalize_pending := false
 var _boot_splash: Control = null
 var _boot_splash_fading: Control = null
 
@@ -209,7 +210,12 @@ var _app_paused := false
 var _pending_bootstrap_reload := false
 var _window_icons: RefCounted = null
 var _frame_pacing: RefCounted = null
+var _frame_pacing_wait_callable := Callable()
+var _frame_pacing_wait_ready := false
+var _frame_pacing_target_fps := 60
 var _frame_pre_draw_connected := false
+var _last_window_screen_id := -1
+var _last_window_mode := -1
 var _in_offscreen_capture := false
 var _viewport_grab_count := 0
 var _thumb_mutex := Mutex.new()
@@ -230,6 +236,9 @@ var _active_import_batch_id := ""
 var _orphan_cleanup_task_id: int = -1
 var _use_packed_vm_bridge := false
 var _use_packed_key_eval := false
+var _vm_has_wait_key_input := false
+var _live_wall_second_cache := -1
+var _live_wall_second_checked_ms := -1000
 var _use_o1_sys_ui := false
 var _stage_has_defer_render := false
 const IDLE_THROTTLE_DELAY_SEC := 0.5
@@ -368,11 +377,10 @@ func _start_game(staged: bool = false) -> void:
 		flight_recorder = _CrashFlightRecorder.new()
 		flight_recorder.begin_session(true)
 	_init_mod_vfs()
-	assets = AssetDB.new()
+	# The Mod VFS is bound at construction so the asset indexes are built once.
+	assets = AssetDB.new("", null, null, "", mod_vfs)
 	assets.mod_asset_fallback.connect(_on_mod_asset_fallback)
 	assets.large_texture_loaded.connect(_on_large_texture_loaded)
-	if mod_vfs != null:
-		assets.set_mod_vfs(mod_vfs)
 	_record_flight("MODS_MOUNTED", "mounted=%d safe_boot=%s" % [
 		_mounted_mod_count,
 		str(_safe_boot_triggered),
@@ -381,6 +389,8 @@ func _start_game(staged: bool = false) -> void:
 		if not bool(_boot_splash.call("has_retail_textures")):
 			_boot_splash.call("load_retail_textures", assets)
 		_boot_splash.call("set_progress", 0.35)
+	# One frame yield keeps the splash visible before the heavy scene build; the later
+	# yields only re-rendered an unchanged splash and cost a full frame each.
 	if staged and is_inside_tree():
 		await get_tree().process_frame
 		if not is_inside_tree():
@@ -456,6 +466,7 @@ func _start_game(staged: bool = false) -> void:
 
 	vm = VmController.new()
 	vm.StrictMode = true
+	_vm_has_wait_key_input = vm.has_method("IsWaitingForKeyInput")
 	# Drain Picture() through TakePicturesJson to avoid cross-language Variant payload churn.
 	vm.QueuePictureSignals = true
 	vm.name = "Vm"
@@ -520,10 +531,6 @@ func _start_game(staged: bool = false) -> void:
 		_sync_packed_key_state()
 	if _boot_splash != null:
 		_boot_splash.call("set_progress", 0.55)
-	if staged and is_inside_tree():
-		await get_tree().process_frame
-		if not is_inside_tree():
-			return
 
 	if not vm.LoadPrograms(""):
 		_dismiss_boot_splash(0.0)
@@ -536,10 +543,6 @@ func _start_game(staged: bool = false) -> void:
 		return
 	if _boot_splash != null:
 		_boot_splash.call("set_progress", 0.85)
-	if staged and is_inside_tree():
-		await get_tree().process_frame
-		if not is_inside_tree():
-			return
 	_seed_live_rng_if_windowed()
 	if not session.StartTitle():
 		_dismiss_boot_splash(0.0)
@@ -727,6 +730,9 @@ func _exit_tree() -> void:
 	_release_frame_pacing()
 	if assets != null and assets.has_method("drain_prefetch_tasks"):
 		assets.drain_prefetch_tasks()
+	# Close the shared media pak pool and drop the dead instance weak references so the
+	# process does not keep the pack file and its readers alive after the scene is gone.
+	AssetDB.release_shared_media_pak()
 	if _orphan_cleanup_task_id >= 0:
 		WorkerThreadPool.wait_for_task_completion(_orphan_cleanup_task_id)
 		_orphan_cleanup_task_id = -1
@@ -791,7 +797,7 @@ func _can_idle_throttle(allow_headless: bool = false) -> bool:
 		return true
 	if vm.IsWaitingForChoice() and choice != null and choice.is_open:
 		return true
-	if vm.has_method("IsWaitingForKeyInput") and bool(vm.call("IsWaitingForKeyInput")):
+	if _vm_has_wait_key_input and bool(vm.call("IsWaitingForKeyInput")):
 		return true
 	return false
 
@@ -1504,6 +1510,7 @@ func _clear_transition_overlays() -> void:
 	_transition_frames = 0
 	_transition_elapsed = 0
 	_transition_mode = 0
+	_transition_finalize_pending = false
 	_transition_freeze_active = false
 	_transition_freeze_frames = 0
 	_prev_transition_alpha = 0.0
@@ -1661,6 +1668,7 @@ func _on_transition(kind: int, flags: int) -> void:
 		return
 	_transition_frames = maxi(1, flags & 0xFF)
 	_transition_elapsed = 0
+	_transition_finalize_pending = false
 	if phase_mode == 2:
 		_transition_mode = 1
 		_prev_transition_alpha = 1.0
@@ -1688,21 +1696,29 @@ func _on_transition(kind: int, flags: int) -> void:
 
 
 func _apply_transition_interpolation(alpha: float) -> void:
-	if _transition_frames <= 0:
+	if _transition_frames <= 0 and not _transition_finalize_pending:
 		return
 	var interp_alpha := lerpf(_prev_transition_alpha, _curr_transition_alpha, clampf(alpha, 0.0, 1.0))
+	_apply_transition_overlay_alpha(interp_alpha)
+
+
+func _apply_transition_overlay_alpha(alpha: float) -> void:
 	if _transition_mode == 1:
 		if _transition_freeze_active and _transition_freeze_rect != null:
-			_transition_freeze_rect.modulate.a = interp_alpha
+			_transition_freeze_rect.modulate.a = alpha
 		elif _transition_rect != null:
-			_transition_rect.color.a = interp_alpha
+			_transition_rect.color.a = alpha
 	elif _transition_rect != null:
-		_transition_rect.color.a = interp_alpha
+		_transition_rect.color.a = alpha
 
 
 ## Mode 0: black triangle wave 0 -> 1 -> 0; Mode 1: crossfade/fadeout 1 -> 0.
 func _tick_transition() -> void:
 	if _transition_frames <= 0:
+		if _transition_finalize_pending:
+			# The final sub-frame segment already reached the target alpha, so the
+			# overlays can go without leaving a half-faded frame behind.
+			_clear_transition_overlays()
 		if _transition_freeze_active:
 			_transition_freeze_frames += 1
 			var vm_probe: Object = _vm_transition_probe_override if _vm_transition_probe_override != null else vm
@@ -1715,20 +1731,32 @@ func _tick_transition() -> void:
 	_prev_transition_alpha = _curr_transition_alpha
 	_transition_elapsed += 1
 	if _transition_elapsed >= _transition_frames:
-		_clear_transition_overlays()
+		# Land on the target alpha and keep the overlay alive for the last
+		# sub-frame segment; clearing it right here would drop the overlay in a
+		# single frame on high-refresh displays.
+		_curr_transition_alpha = _transition_target_alpha()
+		_apply_transition_overlay_alpha(_curr_transition_alpha)
+		_transition_frames = 0
+		_transition_elapsed = 0
+		_transition_finalize_pending = true
 		return
 	var t := clampf(float(_transition_elapsed) / float(_transition_frames), 0.0, 1.0)
 	if _transition_mode == 1:
 		var alpha := 1.0 - t
 		_curr_transition_alpha = alpha
-		if _transition_freeze_active and _transition_freeze_rect != null:
-			_transition_freeze_rect.modulate.a = alpha
-		elif _transition_rect != null:
-			_transition_rect.color.a = alpha
-	elif _transition_rect != null:
+		_apply_transition_overlay_alpha(alpha)
+	else:
 		var tri := 1.0 - absf(2.0 * t - 1.0)
 		_curr_transition_alpha = tri
-		_transition_rect.color.a = tri
+		_apply_transition_overlay_alpha(tri)
+
+
+## Opacity the transition converges to once every frame of the fade has elapsed.
+func _transition_target_alpha() -> float:
+	var t := 1.0
+	if _transition_mode == 1:
+		return 1.0 - t
+	return 1.0 - absf(2.0 * t - 1.0)
 
 
 func _on_effect(kind: int, duration: int, args: Array) -> void:
@@ -2085,10 +2113,16 @@ func _notification(what: int) -> void:
 			_release_frame_pacing()
 			_prefs.set_background_vsync_safe()
 			OS.low_processor_usage_mode = false
+			_last_window_mode = DisplayServer.WINDOW_MODE_MINIMIZED
 			# Keep minimized desktop throttle at 10 fps so 60Hz catch-up (6 steps <= MAX_STEPS_PER_FRAME=8) stays aligned with audio.
 			Engine.max_fps = 10
 		elif not _is_headless() and _window_focused and not _app_paused:
-			_apply_performance_tier()
+			# Resizing the window keeps the pacing policy unless the window moved to
+			# another display or changed its fullscreen/borderless mode.
+			var screen_id := DisplayServer.window_get_current_screen()
+			var window_mode := DisplayServer.window_get_mode()
+			if screen_id != _last_window_screen_id or window_mode != _last_window_mode:
+				_apply_performance_tier()
 		return
 	if what == NOTIFICATION_APPLICATION_FOCUS_IN or what == NOTIFICATION_WM_WINDOW_FOCUS_IN:
 		_restore_render_and_tree()
@@ -2282,13 +2316,12 @@ func _on_clear_pictures() -> void:
 		stage.clear_pictures()
 
 
-func _on_restore_pictures(json: String) -> void:
+func _on_restore_pictures(entries: Array) -> void:
 	if overlays != null:
 		overlays.close_non_fault_modals()
 		overlays.clear_backlog()
-	var parsed = JSON.parse_string(json)
-	if parsed is Array:
-		stage.restore_pictures(parsed)
+	if stage != null:
+		stage.restore_pictures(entries)
 
 
 func _on_snapshot_pictures() -> Array:
@@ -2300,10 +2333,9 @@ func _on_snapshot_audio() -> Array:
 	return audio.snapshot()
 
 
-func _on_restore_audio(json: String) -> void:
-	var parsed = JSON.parse_string(json)
-	if parsed is Array:
-		audio.restore(parsed)
+func _on_restore_audio(entries: Array) -> void:
+	if audio != null:
+		audio.restore(entries)
 
 
 func _on_has_message() -> bool:
@@ -2666,6 +2698,8 @@ func _init_windows_frame_pacing() -> void:
 		return
 	if _frame_pacing == null:
 		_frame_pacing = _WindowsFramePacingScript.new()
+		_frame_pacing_wait_callable = Callable(_frame_pacing, "WaitForNextFrame")
+		_frame_pacing_wait_ready = _frame_pacing_wait_callable.is_valid()
 	if not _frame_pre_draw_connected and not RenderingServer.frame_pre_draw.is_connected(_on_frame_pre_draw):
 		RenderingServer.frame_pre_draw.connect(_on_frame_pre_draw)
 		_frame_pre_draw_connected = true
@@ -2698,7 +2732,10 @@ func _on_frame_pre_draw() -> void:
 		return
 	if _frame_pacing == null or not _prefs.should_use_windows_frame_pacer():
 		return
-	_frame_pacing.call("WaitForNextFrame", target_fps())
+	if _frame_pacing_wait_ready:
+		_frame_pacing_wait_callable.call(_frame_pacing_target_fps)
+	else:
+		_frame_pacing.call("WaitForNextFrame", _frame_pacing_target_fps)
 
 
 func _load_display_settings() -> void:
@@ -2854,8 +2891,14 @@ func _seed_live_rng_if_windowed() -> void:
 func _live_wall_second_or_neg1() -> int:
 	if not _is_live_rng_enabled():
 		return -1
-	var dt := Time.get_datetime_dict_from_system()
-	return int(dt.get("second", 0))
+	# The wall clock second only advances once per second, so the local clock is
+	# resampled at 1 Hz instead of allocating a datetime dictionary every frame.
+	var now_ms := Time.get_ticks_msec()
+	if _live_wall_second_cache >= 0 and now_ms - _live_wall_second_checked_ms < 1000:
+		return _live_wall_second_cache
+	_live_wall_second_checked_ms = now_ms
+	_live_wall_second_cache = int(Time.get_datetime_dict_from_system().get("second", 0))
+	return _live_wall_second_cache
 
 
 func _sync_live_clock_if_windowed() -> void:
@@ -3341,7 +3384,18 @@ func _apply_performance_tier() -> void:
 	_idle_throttle_sec = 0.0
 	_idle_throttle_active = false
 	_prefs.apply_performance_tier(_frame_pacing != null)
+	_frame_pacing_target_fps = _prefs.target_fps()
+	_refresh_window_display_state()
 	_sync_frame_pacing_and_interp()
+
+
+## Tracks the display the window lives on and its fullscreen/borderless mode so a
+## plain window resize does not re-apply the pacing policy.
+func _refresh_window_display_state() -> void:
+	if _is_headless():
+		return
+	_last_window_screen_id = DisplayServer.window_get_current_screen()
+	_last_window_mode = DisplayServer.window_get_mode()
 
 
 func cycle_performance_tier() -> int:

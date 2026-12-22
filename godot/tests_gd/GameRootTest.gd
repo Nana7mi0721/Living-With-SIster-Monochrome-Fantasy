@@ -110,8 +110,28 @@ func _ready() -> void:
 		if root._transition_frames != 3:
 			failures.append("3-frame transition must stay active after 2 ticks")
 		root._tick_transition()
-		if root._transition_frames != 0 or root._transition_rect.visible:
-			failures.append("3-frame transition must finish on tick 3 without 1-frame off-by-one")
+		if root._transition_frames != 0:
+			failures.append("3-frame transition must finish its frame count on tick 3 without 1-frame off-by-one")
+		if root._transition_rect.color.a > 0.0:
+			failures.append("the last transition tick must land the overlay on the target alpha")
+		root._tick_transition()
+		if root._transition_rect.visible:
+			failures.append("the transition overlay must be cleared after the final sub-frame segment")
+		# The final segment must still interpolate down to the target alpha instead
+		# of dropping the overlay in a single frame on a high-refresh display.
+		root._transition_frames = 2
+		root._transition_elapsed = 0
+		root._transition_mode = 1
+		root._transition_rect.visible = true
+		root._transition_rect.color.a = 1.0
+		root._tick_transition()
+		root._tick_transition()
+		root._apply_transition_interpolation(0.5)
+		if root._transition_rect.color.a >= 0.5:
+			failures.append("the final transition segment must interpolate below the previous alpha (alpha=%.3f)" % root._transition_rect.color.a)
+		root._tick_transition()
+		if root._transition_rect.visible:
+			failures.append("the transition overlay must be cleared once the final sub-frame segment finished")
 		root._transition_freeze_active = true
 		root._transition_freeze_rect.visible = true
 		root._on_session_map(1005, 62, 35)
@@ -5032,6 +5052,34 @@ func _test_display_fps_tiers_pacing_and_low_power_prefs(failures: Array[String])
 	cache_prefs._last_refresh_hz = 144.0
 	if cache_prefs.update_refresh_rate_cache() != 60.0 or cache_prefs._last_refresh_hz != 60.0:
 		failures.append("update_refresh_rate_cache() must resample the headless 60 Hz fallback into the cache")
+
+	# The tier and label lookups are cached per frame, so a cached read has to
+	# return the same value and every tier or refresh rate change has to drop it.
+	var tier_cache := DisplayAndHotkeyPrefs.new()
+	tier_cache.refresh_rate_override_hz = 144.0
+	tier_cache.set_preferred_target_fps(120)
+	var cached_label := str(DisplayAndHotkeyPrefs.FPS_TIER_LABELS[120])
+	if tier_cache.effective_target_fps() != 120 or tier_cache.perf_label() != cached_label:
+		failures.append("cached 144 Hz tier must resolve 120 fps (fps=%d label=%s)" % [
+			tier_cache.effective_target_fps(), tier_cache.perf_label()
+		])
+	if tier_cache.effective_target_fps() != 120 or tier_cache.perf_label() != cached_label:
+		failures.append("repeated cached tier reads must stay stable")
+	tier_cache.set_preferred_target_fps(60)
+	if tier_cache.effective_target_fps() != 60 or tier_cache.perf_label() != str(DisplayAndHotkeyPrefs.FPS_TIER_LABELS[60]):
+		failures.append("changing the preferred tier must invalidate the cached tier and label (fps=%d label=%s)" % [
+			tier_cache.effective_target_fps(), tier_cache.perf_label()
+		])
+	tier_cache.refresh_rate_override_hz = 60.0
+	tier_cache.set_preferred_target_fps(120)
+	if tier_cache.effective_target_fps() != 60:
+		failures.append("a 60 Hz refresh must clamp the cached tier to 60 fps (got %d)" % tier_cache.effective_target_fps())
+	tier_cache.gamepad_cursor_sensitivity = 1.25
+	if tier_cache.gamepad_sensitivity_label() != "1.25x":
+		failures.append("gamepad sensitivity label must format 1.25 as 1.25x (got %s)" % tier_cache.gamepad_sensitivity_label())
+	tier_cache.gamepad_cursor_sensitivity = 1.0
+	if tier_cache.gamepad_sensitivity_label() != "1.0x":
+		failures.append("gamepad sensitivity label must be invalidated on change (got %s)" % tier_cache.gamepad_sensitivity_label())
 
 	# Cycle order on 100 Hz excludes 120; 240 Hz includes both 120 and 90.
 	clamp_prefs.refresh_rate_override_hz = 100.0

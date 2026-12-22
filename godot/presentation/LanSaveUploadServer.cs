@@ -36,6 +36,9 @@ public partial class LanSaveUploadServer : RefCounted
     private const int MaxBoundaryBytes = 128;
     private const long DefaultMaxHttpRequestBytes = 128L * 1024L * 1024L + 4L * 1024L * 1024L;
     private const long ModMaxHttpRequestBytes = 512L * 1024L * 1024L + 4L * 1024L * 1024L;
+    private const long SaveModeMaxZipBytes = 128L * 1024L * 1024L;
+    private const long ModModeMaxZipBytes = ImportStagingQueue.MaxZipFileBytes;
+    private const int PeerModsListTimeoutMs = 30_000;
     private const long MaxPullSingleEntryBytes = 32L * 1024L * 1024L;
     private const long MaxPullTotalArchiveBytes = 128L * 1024L * 1024L;
     private const long MaxShareableModZipBytes = 512L * 1024L * 1024L;
@@ -174,6 +177,17 @@ public partial class LanSaveUploadServer : RefCounted
     public void SetAllowLargeModUploads(bool allow)
     {
         Interlocked.Exchange(ref _maxHttpRequestBytes, allow ? ModMaxHttpRequestBytes : DefaultMaxHttpRequestBytes);
+    }
+
+    /// <summary>Staged ZIP ceiling for the active transfer mode; save mode must not accept Mod-sized archives.</summary>
+    private long GetMaxZipBytesForCurrentMode()
+    {
+        bool isModMode;
+        lock (_lifecycleLock)
+        {
+            isModMode = string.Equals(_transferMode, "mod", StringComparison.OrdinalIgnoreCase);
+        }
+        return isModMode ? ModModeMaxZipBytes : SaveModeMaxZipBytes;
     }
 
     public void SetExternalLanCandidatesJson(string candidatesJson)
@@ -1192,7 +1206,8 @@ public partial class LanSaveUploadServer : RefCounted
                         batchId,
                         safeName,
                         string.IsNullOrWhiteSpace(partMime) ? "application/octet-stream" : partMime,
-                        -1);
+                        -1,
+                        GetMaxZipBytesForCurrentMode());
                     if (!stageRes.Ok || stageRes.StagedFile == null)
                     {
                         throw new UploadRejectException(stageRes.RecommendedHttpStatus, stageRes.RecommendedHttpReason, stageRes.Error);
@@ -1322,7 +1337,25 @@ public partial class LanSaveUploadServer : RefCounted
             platform = _platform;
         }
 
-        List<LanPeerModItemDto> items = BuildShareableModList(modsDir, ct);
+        List<LanPeerModItemDto> items;
+        using (var listCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            listCts.CancelAfter(PeerModsListTimeoutMs);
+            try
+            {
+                items = BuildShareableModList(modsDir, listCts.Token, out HashSet<string> visitedLeaves);
+                EvictStaleModMetaCache(visitedLeaves);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new LanUploadResponseDto
+                {
+                    Ok = false,
+                    Error = "生成 Mod 列表超时，请稍后重试",
+                }, ct).ConfigureAwait(false);
+                return;
+            }
+        }
         var dto = new LanPeerModListDto
         {
             Ok = true,
@@ -1334,6 +1367,18 @@ public partial class LanSaveUploadServer : RefCounted
             Error = "",
         };
         await WriteModListJsonResponseAsync(stream, dto, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Drop cached metadata for archives that were deleted or renamed since the last listing.</summary>
+    private void EvictStaleModMetaCache(HashSet<string> liveLeaves)
+    {
+        foreach (string key in _modMetaCache.Keys)
+        {
+            if (!liveLeaves.Contains(key))
+            {
+                _modMetaCache.TryRemove(key, out _);
+            }
+        }
     }
 
     private async Task HandlePeerModDownloadGetAsync(NetworkStream stream, string rawQuery, CancellationToken ct)
@@ -1433,12 +1478,14 @@ public partial class LanSaveUploadServer : RefCounted
         }
 
         FileStream? modStream = null;
+        bool headersCommitted = false;
         try
         {
             modStream = new FileStream(candidatePath, FileMode.Open, System.IO.FileAccess.Read, FileShare.Read, 65536, useAsync: true);
             long openLength = modStream.Length;
             if (openLength <= 0 || openLength > MaxShareableModZipBytes)
             {
+                headersCommitted = true;
                 await WriteJsonResponseAsync(stream, 413, "Content Too Large", new LanUploadResponseDto
                 {
                     Ok = false,
@@ -1474,6 +1521,7 @@ public partial class LanSaveUploadServer : RefCounted
             }
             if (!acquiredPullSlot)
             {
+                headersCommitted = true;
                 await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new LanUploadResponseDto
                 {
                     Ok = false,
@@ -1485,7 +1533,14 @@ public partial class LanSaveUploadServer : RefCounted
             try
             {
                 TouchActivity();
-                await WriteFileDownloadResponseAsync(stream, info.Name, modStream, openLength, ct, TouchActivity).ConfigureAwait(false);
+                await WriteFileDownloadResponseAsync(
+                    stream,
+                    info.Name,
+                    modStream,
+                    openLength,
+                    ct,
+                    TouchActivity,
+                    () => headersCommitted = true).ConfigureAwait(false);
             }
             finally
             {
@@ -1494,6 +1549,11 @@ public partial class LanSaveUploadServer : RefCounted
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            // A committed 200 response must never be followed by a second status line on the same stream.
+            if (headersCommitted)
+            {
+                return;
+            }
             await WriteJsonResponseAsync(stream, 404, "Not Found", new LanUploadResponseDto
             {
                 Ok = false,
@@ -1543,15 +1603,17 @@ public partial class LanSaveUploadServer : RefCounted
         return names;
     }
 
-    private List<LanPeerModItemDto> BuildShareableModList(string modsDir, CancellationToken ct)
+    private List<LanPeerModItemDto> BuildShareableModList(string modsDir, CancellationToken ct, out HashSet<string> visitedLeaves)
     {
         var list = new List<LanPeerModItemDto>();
+        visitedLeaves = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (string.IsNullOrWhiteSpace(modsDir) || !Directory.Exists(modsDir))
             return list;
         string fullRoot = Path.GetFullPath(modsDir);
         foreach (string leaf in CollectShareableModZipNames(fullRoot))
         {
             ct.ThrowIfCancellationRequested();
+            visitedLeaves.Add(leaf);
             string fullPath = Path.GetFullPath(Path.Combine(fullRoot, leaf));
             if (!ImportStagingQueue.IsPathInsideDirectory(fullPath, fullRoot))
                 continue;

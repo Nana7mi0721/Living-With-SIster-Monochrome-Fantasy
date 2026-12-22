@@ -344,23 +344,31 @@ internal sealed class RetailSaveTransfer
             return false;
         }
 
+        string stagingDir = CreateExportStagingDir(destDir, out string stagingErr);
+        if (string.IsNullOrEmpty(stagingDir))
+        {
+            error = stagingErr;
+            return false;
+        }
+
         try
         {
-            Directory.CreateDirectory(destDir);
             for (int slot = 1; slot <= MaxVisibleSaveSlots; slot++)
             {
                 string srcPath = _saveStore.SlotSavePath(slot);
                 if (!SaveCodec.Exists(srcPath)) continue;
-                string outSav = Path.Combine(destDir, $"SaveData{slot:00}.sav");
+                string outSav = Path.Combine(stagingDir, $"SaveData{slot:00}.sav");
                 if (!ExportSlotToRetailSav(slot, outSav, out string slotErr))
                 {
                     error = slotErr;
+                    CleanupExportStagingDir(stagingDir);
+                    exportedCount = 0;
                     return false;
                 }
                 exportedCount++;
                 if (includeThumbnails)
                 {
-                    exportedCount += CopySlotThumbnailIfPresent(saveDir, destDir, slot);
+                    exportedCount += CopySlotThumbnailIfPresent(saveDir, stagingDir, slot);
                 }
             }
 
@@ -372,7 +380,7 @@ internal sealed class RetailSaveTransfer
             {
                 string systemPath = _saveStore.ResolveSaveTarget(new SaveTarget(sysTarget));
                 if (SaveCodec.Exists(systemPath)
-                    && ExportSystemTargetToRetailSav(sysTarget, Path.Combine(destDir, outLeaf), label, out _))
+                    && ExportSystemTargetToRetailSav(sysTarget, Path.Combine(stagingDir, outLeaf), label, out _))
                 {
                     exportedCount++;
                 }
@@ -381,14 +389,106 @@ internal sealed class RetailSaveTransfer
             if (exportedCount == 0)
             {
                 error = "no save slots found to export";
+                CleanupExportStagingDir(stagingDir);
+                exportedCount = 0;
                 return false;
             }
+
+            if (!PromoteExportStagingDir(stagingDir, destDir, out string promoteErr))
+            {
+                CleanupExportStagingDir(stagingDir);
+                exportedCount = 0;
+                error = promoteErr;
+                return false;
+            }
+            CleanupExportStagingDir(stagingDir);
             error = "";
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            CleanupExportStagingDir(stagingDir);
+            exportedCount = 0;
             error = "batch retail export failed: " + ex.Message;
+            return false;
+        }
+    }
+
+    private const string ExportStagingDirMarker = ".lwsmf_export_tmp_";
+
+    /// <summary>Stage exports in a sibling directory so promotion stays a same-volume rename.</summary>
+    private static string CreateExportStagingDir(string destDir, out string error)
+    {
+        error = "";
+        try
+        {
+            string fullDest = Path.GetFullPath(destDir);
+            string? parent = Path.GetDirectoryName(fullDest);
+            if (string.IsNullOrEmpty(parent))
+            {
+                parent = ".";
+            }
+            Directory.CreateDirectory(parent);
+            string leaf = Path.GetFileName(fullDest);
+            if (string.IsNullOrEmpty(leaf))
+            {
+                leaf = "export";
+            }
+            string staging = Path.Combine(parent, leaf + ExportStagingDirMarker + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(staging);
+            return staging;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            error = "failed to create export staging directory: " + ex.Message;
+            return "";
+        }
+    }
+
+    private static void CleanupExportStagingDir(string stagingDir)
+    {
+        if (string.IsNullOrEmpty(stagingDir)) return;
+        try
+        {
+            if (Directory.Exists(stagingDir))
+            {
+                Directory.Delete(stagingDir, true);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    /// <summary>Move staged exports into the destination; a partial promotion is rolled back so no half set remains.</summary>
+    private static bool PromoteExportStagingDir(string stagingDir, string destDir, out string error)
+    {
+        error = "";
+        var promoted = new List<string>();
+        try
+        {
+            Directory.CreateDirectory(destDir);
+            foreach (string src in Directory.EnumerateFiles(stagingDir))
+            {
+                string dst = Path.Combine(destDir, Path.GetFileName(src));
+                File.Move(src, dst, overwrite: true);
+                promoted.Add(dst);
+            }
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            foreach (string path in promoted)
+            {
+                try
+                {
+                    if (File.Exists(path)) File.Delete(path);
+                }
+                catch (Exception cleanupEx) when (cleanupEx is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+            error = "failed to move exported files into destination: " + ex.Message;
             return false;
         }
     }
@@ -1162,68 +1262,103 @@ internal sealed class RetailSaveTransfer
             return false;
         }
 
+        string stagingDir = CreateExportStagingDir(destDir, out string stagingErr);
+        if (string.IsNullOrEmpty(stagingDir))
+        {
+            error = stagingErr;
+            return false;
+        }
+
         try
         {
-            Directory.CreateDirectory(destDir);
             if (adapter.FormatId == SaveFormatIds.HboxRmmv)
             {
-                return ExportAllToHboxDir(destDir, out exportedCount, out error);
-            }
-            if (adapter.FormatId == SaveFormatIds.NativeJson)
-            {
-                return ExportAllToNativeDir(saveDir, destDir, includeThumbnails, out exportedCount, out error);
-            }
-
-            bool isDlsite = adapter.FormatId == SaveFormatIds.DlsiteWolf;
-            ushort targetVer = isDlsite ? LegacySaveExporter.DlsiteFileVersion : LegacySaveExporter.SteamFileVersion;
-            GameDatabase? exportDb = ResolveExportDatabase();
-            if (exportDb == null)
-            {
-                error = "WOLF batch export failed: game database (database.json) with CDataBase is required";
-                return false;
-            }
-            for (int slot = 1; slot <= MaxVisibleSaveSlots; slot++)
-            {
-                string srcPath = _saveStore.SlotSavePath(slot);
-                if (!SaveCodec.Exists(srcPath)) continue;
-                string outSav = Path.Combine(destDir, $"SaveData{slot:00}.sav");
-                if (!ExportSlotToFormat(slot, adapter.FormatId, outSav, out string slotErr))
+                if (!ExportAllToHboxDir(stagingDir, out exportedCount, out error))
                 {
-                    error = slotErr;
+                    CleanupExportStagingDir(stagingDir);
+                    exportedCount = 0;
                     return false;
                 }
-                exportedCount++;
-                if (includeThumbnails)
+            }
+            else if (adapter.FormatId == SaveFormatIds.NativeJson)
+            {
+                if (!ExportAllToNativeDir(saveDir, stagingDir, includeThumbnails, out exportedCount, out error))
                 {
-                    exportedCount += CopySlotThumbnailIfPresent(saveDir, destDir, slot);
+                    CleanupExportStagingDir(stagingDir);
+                    exportedCount = 0;
+                    return false;
+                }
+            }
+            else
+            {
+                bool isDlsite = adapter.FormatId == SaveFormatIds.DlsiteWolf;
+                ushort targetVer = isDlsite ? LegacySaveExporter.DlsiteFileVersion : LegacySaveExporter.SteamFileVersion;
+                GameDatabase? exportDb = ResolveExportDatabase();
+                if (exportDb == null)
+                {
+                    error = "WOLF batch export failed: game database (database.json) with CDataBase is required";
+                    CleanupExportStagingDir(stagingDir);
+                    exportedCount = 0;
+                    return false;
+                }
+                for (int slot = 1; slot <= MaxVisibleSaveSlots; slot++)
+                {
+                    string srcPath = _saveStore.SlotSavePath(slot);
+                    if (!SaveCodec.Exists(srcPath)) continue;
+                    string outSav = Path.Combine(stagingDir, $"SaveData{slot:00}.sav");
+                    if (!ExportSlotToFormat(slot, adapter.FormatId, outSav, out string slotErr))
+                    {
+                        error = slotErr;
+                        CleanupExportStagingDir(stagingDir);
+                        exportedCount = 0;
+                        return false;
+                    }
+                    exportedCount++;
+                    if (includeThumbnails)
+                    {
+                        exportedCount += CopySlotThumbnailIfPresent(saveDir, stagingDir, slot);
+                    }
+                }
+
+                string sys1OutName = isDlsite ? "system.sav" : "System.sav";
+                foreach (var (sysTarget, outLeaf) in new[]
+                {
+                    ("Save/System.sav", sys1OutName),
+                    ("save/system2.sav", "system2.sav")
+                })
+                {
+                    string systemPath = _saveStore.ResolveSaveTarget(new SaveTarget(sysTarget));
+                    SaveState? sysState = SaveCodec.Exists(systemPath) ? SaveCodec.Read(systemPath) : null;
+                    if (sysState == null) continue;
+                    byte[] encoded = LegacySaveExporter.ExportSystemState(sysState, "", targetVer, exportDb);
+                    AtomicFileIo.WriteBytes(Path.Combine(stagingDir, outLeaf), encoded);
+                    exportedCount++;
+                }
+
+                if (exportedCount == 0)
+                {
+                    error = "no save slots found to export";
+                    CleanupExportStagingDir(stagingDir);
+                    exportedCount = 0;
+                    return false;
                 }
             }
 
-            string sys1OutName = isDlsite ? "system.sav" : "System.sav";
-            foreach (var (sysTarget, outLeaf) in new[]
+            if (!PromoteExportStagingDir(stagingDir, destDir, out string promoteErr))
             {
-                ("Save/System.sav", sys1OutName),
-                ("save/system2.sav", "system2.sav")
-            })
-            {
-                string systemPath = _saveStore.ResolveSaveTarget(new SaveTarget(sysTarget));
-                SaveState? sysState = SaveCodec.Exists(systemPath) ? SaveCodec.Read(systemPath) : null;
-                if (sysState == null) continue;
-                byte[] encoded = LegacySaveExporter.ExportSystemState(sysState, "", targetVer, exportDb);
-                AtomicFileIo.WriteBytes(Path.Combine(destDir, outLeaf), encoded);
-                exportedCount++;
-            }
-
-            if (exportedCount == 0)
-            {
-                error = "no save slots found to export";
+                CleanupExportStagingDir(stagingDir);
+                exportedCount = 0;
+                error = promoteErr;
                 return false;
             }
+            CleanupExportStagingDir(stagingDir);
             error = "";
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
         {
+            CleanupExportStagingDir(stagingDir);
+            exportedCount = 0;
             error = "batch format export failed: " + ex.Message;
             return false;
         }

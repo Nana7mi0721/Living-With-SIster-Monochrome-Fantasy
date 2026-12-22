@@ -152,6 +152,105 @@ public sealed class SaveAndVmSecurityTests
     }
 
     [Fact]
+    public void SaveSlotStore_ReadCache_EvictsOnlyTheLeastRecentlyUsedSlotOnOverflow()
+    {
+        string tmp = CreateTempDir("save_cache_lru");
+        try
+        {
+            var store = new SaveSlotStore(
+                new TestVmSession(),
+                new TestGameView(),
+                Path.Combine(tmp, "save_01.json"));
+            var paths = new List<string>();
+            for (int i = 0; i < 40; i++)
+            {
+                string path = Path.Combine(tmp, $"slot_{i:00}.json");
+                SaveCodec.Write(path, new SaveState
+                {
+                    MapId = 1005,
+                    MapFile = "SampleMapA.mps",
+                    PlayFrames = i,
+                });
+                paths.Add(path);
+            }
+
+            SaveSlotStore.CachedSaveEntry first = store.ReadCachedSave(paths[0]);
+            Assert.True(first.Exists);
+
+            SaveSlotStore.CachedSaveEntry newest = first;
+            for (int i = 1; i < paths.Count; i++)
+            {
+                newest = store.ReadCachedSave(paths[i]);
+            }
+
+            // The most recently used slot stays cached; only the coldest slot is dropped.
+            Assert.Same(newest, store.ReadCachedSave(paths[paths.Count - 1]));
+
+            SaveSlotStore.CachedSaveEntry firstAgain = store.ReadCachedSave(paths[0]);
+            Assert.NotSame(first, firstAgain);
+            Assert.NotNull(firstAgain.State);
+            Assert.Equal(0L, firstAgain.State!.PlayFrames);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void LoadGameFrom_ReusesTheDecodedSlot_AndRefreshesAfterTheSlotChanged()
+    {
+        string tmp = CreateTempDir("load_cached_slot");
+        try
+        {
+            string programsPath = Path.Combine(tmp, "programs.json");
+            File.WriteAllText(programsPath, """
+            {
+              "common_events": [],
+              "maps": [
+                { "id": 1005, "file": "SampleMapA.mps", "width": 10, "height": 10, "events": [] }
+              ]
+            }
+            """);
+
+            string saveDir = Path.Combine(tmp, "saves");
+            Directory.CreateDirectory(saveDir);
+            string slotPath = Path.Combine(saveDir, "save_01.json");
+            SaveCodec.Write(slotPath, new SaveState
+            {
+                MapId = 1005,
+                MapFile = "SampleMapA.mps",
+                PlayFrames = 11,
+            });
+
+            var vm = new TestVmSession();
+            var view = new TestGameView();
+            var session = new GameSession(vm, view, programsPath, slotPath);
+
+            Assert.True(session.LoadGameFrom(slotPath));
+            Assert.Equal(11, session.Frames);
+
+            // The decoded slot is reused, so a second load must stay consistent.
+            Assert.True(session.LoadGameFrom(slotPath));
+            Assert.Equal(11, session.Frames);
+
+            // A rewritten slot changes length and write time, so the cached decode must be dropped.
+            SaveCodec.Write(slotPath, new SaveState
+            {
+                MapId = 1005,
+                MapFile = "SampleMapA.mps",
+                PlayFrames = 4242,
+            });
+            Assert.True(session.LoadGameFrom(slotPath));
+            Assert.Equal(4242, session.Frames);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
     public void SaveSlotStore_TransientIoError_DoesNotPoisonSaveReadCache()
     {
         string tmp = CreateTempDir("save_cache_io");

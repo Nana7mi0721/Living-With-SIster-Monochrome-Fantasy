@@ -1170,8 +1170,10 @@ public sealed class GameSession
         LoadedFrom = SaveSlotSource.None;
         LastLoadWarning = "";
         string slotLabel = SaveSlotStore.FormatSlotLabel(path);
-        SaveReadResult read = SaveCodec.ReadWithSource(path);
-        SaveState? state = read.State;
+        // The slot probe cache already decoded this slot for the load screen; reuse it
+        // instead of reading and parsing the same JSON a second time.
+        SaveSlotStore.CachedSaveEntry cached = _saveStore.ReadCachedSave(path);
+        SaveState? state = cached.State;
         if (state == null)
         {
             _view.SetStatus($"load: {slotLabel} missing or unreadable");
@@ -1185,12 +1187,18 @@ public sealed class GameSession
             return false;
         }
 
-        SaveAuditReport audit = read.Audit ?? new SaveAuditReport
+        // Structural gate before the rollback snapshot is paid for: an unusable slot
+        // must not cost a full live-state snapshot.
+        if (!SaveCodec.ValidateLoadShape(state))
         {
-            SourceKind = read.Source == SaveSlotSource.Backup
+            _view.SetStatus($"load failed: {slotLabel} has an unusable save structure");
+            return false;
+        }
+
+        SaveAuditReport audit = SaveSlotStore.CopyAudit(cached.Audit,
+            cached.Source == SaveSlotSource.Backup
                 ? SaveAuditSource.NativeBackupFallback
-                : SaveAuditSource.NativeMain
-        };
+                : SaveAuditSource.NativeMain);
         SaveState? rollback = CanSaveMapState() && !_vm.Faulted ? BuildSaveState() : null;
         if (!ApplyLoadedState(state, audit))
         {
@@ -1198,7 +1206,7 @@ public sealed class GameSession
             return false;
         }
 
-        LoadedFrom = read.Source;
+        LoadedFrom = cached.Source;
         LastSaveAudit = audit;
         // EnterMap -> ShowMap clears the layer, so the saved slots are replayed after it.
         _view.RestorePictures(FilterScenePictures(state.Pictures));
@@ -1206,7 +1214,7 @@ public sealed class GameSession
         _view.RestoreAudio(state.Audio);
         _view.OnLoadCompleted();
         RestoreLoadedDialogue(state);
-        string statusMsg = $"loaded {slotLabel} from {SaveCodec.SourceName(read.Source)} (map {state.MapId} {state.LeaderX},{state.LeaderY})";
+        string statusMsg = $"loaded {slotLabel} from {SaveCodec.SourceName(cached.Source)} (map {state.MapId} {state.LeaderX},{state.LeaderY})";
         if (!string.IsNullOrEmpty(LastLoadWarning))
         {
             statusMsg += " | " + LastLoadWarning;
@@ -1253,6 +1261,12 @@ public sealed class GameSession
     /// <summary>Apply a slot that already passed the codec gates and the map-file check.</summary>
     private bool ApplyLoadedState(SaveState state, SaveAuditReport? audit = null, bool isRollback = false)
     {
+        // Structural gate first: a payload that cannot be applied must not tear down live state.
+        if (!SaveCodec.ValidateLoadShape(state))
+        {
+            _view.SetStatus("load failed: save structure is unusable");
+            return false;
+        }
         _vm.StopAll();
         _vm.ResetDiagnostics();
         ResetTransientSessionState();

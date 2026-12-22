@@ -24,6 +24,10 @@ internal sealed class SaveSlotStore
         public long BakWriteTicks;
         public SaveState? State;
         public GameDatabase.OverlayIndex? OverlayIndex;
+        /// <summary>Slot the cached state was decoded from (main file or .bak fallback).</summary>
+        public SaveSlotSource Source;
+        /// <summary>Decode audit captured with the cached state.</summary>
+        public SaveAuditReport? Audit;
     }
 
     private static readonly StringComparer PathComparer = AtomicFileIo.PathComparer;
@@ -35,6 +39,9 @@ internal sealed class SaveSlotStore
     private readonly string _normalizedSavePath;
     private readonly string _normalizedSaveBakPath;
     private readonly Dictionary<string, CachedSaveEntry> _saveReadCache = new(PathComparer);
+    // Insertion-ordered key list backing the read cache; the tail is the most recently used slot.
+    private readonly LinkedList<string> _saveReadCacheOrder = new();
+    private readonly Dictionary<string, LinkedListNode<string>> _saveReadCacheOrderNodes = new(PathComparer);
     private bool? _hasSaveCache;
 
     public SaveSlotStore(IVmSession vm, IGameSessionView view, string savePath)
@@ -231,21 +238,21 @@ internal sealed class SaveSlotStore
     {
         if (string.IsNullOrEmpty(path))
         {
-            _saveReadCache.Clear();
+            ClearSaveReadCache();
             _hasSaveCache = null;
             return;
         }
         string key = NormalizeCacheKey(path);
-        _saveReadCache.Remove(key);
+        RemoveSaveReadCacheKey(key);
         string mainKey = key;
         if (key.EndsWith(".bak", StringComparison.OrdinalIgnoreCase))
         {
             mainKey = key[..^4];
-            _saveReadCache.Remove(mainKey);
+            RemoveSaveReadCacheKey(mainKey);
         }
         else
         {
-            _saveReadCache.Remove(key + ".bak");
+            RemoveSaveReadCacheKey(key + ".bak");
         }
         if (string.Equals(mainKey, _normalizedSavePath, PathComparison)
             || string.Equals(key, _normalizedSavePath, PathComparison)
@@ -282,15 +289,13 @@ internal sealed class SaveSlotStore
             && cached.BakLength == bakLen
             && cached.BakWriteTicks == bakTicks)
         {
+            TouchSaveReadCache(key);
             return cached;
         }
 
-        if (_saveReadCache.Count >= SaveReadCacheLimit)
-        {
-            _saveReadCache.Clear();
-        }
-
         SaveState? state = null;
+        SaveSlotSource source = SaveSlotSource.None;
+        SaveAuditReport? audit = null;
         if (mainExists || bakExists)
         {
             SaveReadResult readResult = SaveCodec.ReadWithSource(key);
@@ -309,6 +314,8 @@ internal sealed class SaveSlotStore
                 };
             }
             state = readResult.State;
+            source = readResult.Source;
+            audit = readResult.Audit;
         }
 
         var entry = new CachedSaveEntry
@@ -320,9 +327,50 @@ internal sealed class SaveSlotStore
             BakWriteTicks = bakTicks,
             State = state,
             OverlayIndex = state != null ? GameDatabase.OverlayIndex.Build(state.DbOverlays) : null,
+            Source = source,
+            Audit = audit,
         };
-        _saveReadCache[key] = entry;
+        StoreSaveReadCache(key, entry);
         return entry;
+    }
+
+    /// <summary>Inserts a cache entry and evicts the least recently used slot when the cap is hit.</summary>
+    private void StoreSaveReadCache(string key, CachedSaveEntry entry)
+    {
+        RemoveSaveReadCacheKey(key);
+        _saveReadCache[key] = entry;
+        _saveReadCacheOrderNodes[key] = _saveReadCacheOrder.AddLast(key);
+        while (_saveReadCache.Count > SaveReadCacheLimit)
+        {
+            LinkedListNode<string>? oldest = _saveReadCacheOrder.First;
+            if (oldest == null) break;
+            _saveReadCacheOrder.RemoveFirst();
+            _saveReadCacheOrderNodes.Remove(oldest.Value);
+            _saveReadCache.Remove(oldest.Value);
+        }
+    }
+
+    /// <summary>Marks a slot as most recently used so the hot save slot survives eviction.</summary>
+    private void TouchSaveReadCache(string key)
+    {
+        if (!_saveReadCacheOrderNodes.TryGetValue(key, out LinkedListNode<string>? node)) return;
+        _saveReadCacheOrder.Remove(node);
+        _saveReadCacheOrder.AddLast(node);
+    }
+
+    private void RemoveSaveReadCacheKey(string key)
+    {
+        _saveReadCache.Remove(key);
+        if (!_saveReadCacheOrderNodes.TryGetValue(key, out LinkedListNode<string>? node)) return;
+        _saveReadCacheOrder.Remove(node);
+        _saveReadCacheOrderNodes.Remove(key);
+    }
+
+    private void ClearSaveReadCache()
+    {
+        _saveReadCache.Clear();
+        _saveReadCacheOrder.Clear();
+        _saveReadCacheOrderNodes.Clear();
     }
 
     private static void TryReadFileStamp(string filePath, out bool exists, out long length, out long writeTicks, out bool ioError)
@@ -624,7 +672,7 @@ internal sealed class SaveSlotStore
                     }
                     catch (Exception ex)
                     {
-                        _view.SetStatus("save write failed: " + ex.Message);
+                        _view.SetStatus($"save write failed ({ex.GetType().Name}): " + ex.Message);
                     }
                 }
                 return null;
@@ -869,6 +917,25 @@ internal sealed class SaveSlotStore
     public static bool ValidateSaveState(SaveState? state, out string error) =>
         ValidateSaveState(state, out _, out error);
 
+    /// <summary>Copies a decode audit so each load owns its own diagnostic state.</summary>
+    public static SaveAuditReport CopyAudit(SaveAuditReport? source, SaveAuditSource fallbackKind)
+    {
+        var copy = new SaveAuditReport
+        {
+            SourceKind = source?.SourceKind ?? fallbackKind,
+        };
+        if (source == null) return copy;
+        copy.MigratedFromSchema = source.MigratedFromSchema;
+        copy.StrippedTransientPictures = source.StrippedTransientPictures;
+        copy.StrippedLeakedToiletEye = source.StrippedLeakedToiletEye;
+        copy.StrippedTransientSe = source.StrippedTransientSe;
+        copy.RetailPostLoadTriggerApplied = source.RetailPostLoadTriggerApplied;
+        copy.EncodingWarnings.AddRange(source.EncodingWarnings);
+        copy.SuspiciousLocks.AddRange(source.SuspiciousLocks);
+        copy.DroppedCoroutines.AddRange(source.DroppedCoroutines);
+        return copy;
+    }
+
     /// <summary>
     /// Validate an in-memory <see cref="SaveState"/> and output its serialized UTF-8 JSON bytes
     /// so writers can persist the validated payload without serializing twice.
@@ -896,12 +963,12 @@ internal sealed class SaveSlotStore
             error = "save state contains invalid lone UTF-16 surrogate";
             return false;
         }
-        if (!SaveCodec.Validate(state))
+        if (!SaveCodec.Validate(state, checkSurrogates: false))
         {
             error = "save state failed schema or semantic validation";
             return false;
         }
-        return SaveCodec.TryToBytes(state, out serializedBytes, out error);
+        return SaveCodec.TryToBytesValidated(state, out serializedBytes, out error);
     }
 
     /// <summary>Validate remake save JSON against the SaveCodec schema and semantic constraints.</summary>

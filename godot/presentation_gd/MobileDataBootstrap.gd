@@ -99,7 +99,9 @@ static func is_staged(src_root := SOURCE_ROOT, dst_root := TARGET_ROOT) -> bool:
 			var staged := str(entry.get("staged", ""))
 			if not _safe_relative(staged):
 				return false
-			if not _verify_file_match(src_root.path_join(staged), expected_bytes, expected_sha, true):
+			# The staging version marker already pins the packaged payload, so a direct
+			# resource only needs its size; re-hashing media.pak on every boot is wasteful.
+			if not _verify_file_match(src_root.path_join(staged), expected_bytes, "", true):
 				return false
 			continue
 		if not _verify_file_match(dst_root.path_join(logical), expected_bytes, expected_sha, false):
@@ -115,6 +117,26 @@ static func _entry_expected_bytes(entry: Dictionary) -> int:
 		return -1
 	var count := int(raw)
 	return count if count >= 0 else -1
+
+
+## Cheap completeness gate for a finished staging run: the packaged payload is pinned by
+## the staging version marker, so the copied files do not need a second hash pass.
+static func _staging_markers_present(src_root: String, dst_root: String, version: String) -> bool:
+	var manifest := _read_manifest(src_root)
+	if manifest.is_empty():
+		return false
+	var staging_version := str(manifest.get("staging_version", "")).strip_edges()
+	if staging_version.is_empty() or staging_version != version.strip_edges():
+		return false
+	var marker_path := dst_root.path_join(MARKER_NAME)
+	if not FileAccess.file_exists(marker_path):
+		return false
+	if FileAccess.get_file_as_string(marker_path).strip_edges() != staging_version:
+		return false
+	var dst_manifest := _read_manifest_file(target_manifest_path(dst_root))
+	if dst_manifest.is_empty():
+		return false
+	return str(dst_manifest.get("staging_version", "")).strip_edges() == staging_version
 
 
 static func _read_manifest(root: String) -> Dictionary:
@@ -378,6 +400,11 @@ func _begin() -> void:
 					"expected_sha256": expected_sha,
 				})
 		else:
+			# The staged payload is copied byte for byte, so a size mismatch can fail
+			# before the copy starts instead of after the whole file was written.
+			if src_len != expected_bytes:
+				_fail("安装包资源大小不符：%s" % staged)
+				return
 			_total_bytes += src_len
 			var dst_abs := staging_abs.path_join(logical)
 			copy_jobs.append({
@@ -586,7 +613,9 @@ func _worker_run(job: Dictionary) -> void:
 		_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
 		_finish_worker(false, "无法写入数据版本标记。")
 		return
-	if not is_staged(str(job.get("source_root", SOURCE_ROOT)), staging_abs):
+	# The worker already verified every copied file and every direct resource, so the
+	# final gate only checks the staged manifest and the version marker.
+	if not _staging_markers_present(str(job.get("source_root", SOURCE_ROOT)), staging_abs, str(job["version"])):
 		_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
 		_finish_worker(false, "暂存数据完整性校验失败。")
 		return

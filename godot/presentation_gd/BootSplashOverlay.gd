@@ -12,6 +12,9 @@ const BASE_LOGO_STEM := "logo"
 const PROGRESS_LOGO_STEM := "logo2"
 const LOGO_EXTENSIONS: Array[String] = ["jpg", "png", "webp"]
 const REVEAL_SPEED := 3.2
+## Convergence speed once the target reached the end: the overlay must not gate the
+## first playable frame after the load finished.
+const REVEAL_FINISH_SPEED := 16.0
 
 
 ## Reusable two-layer horizontal logo reveal stage shared by BootSplashOverlay and MobileDataBootstrap.
@@ -182,7 +185,8 @@ func is_reveal_complete() -> bool:
 
 func _process(delta: float) -> void:
 	if absf(_display_progress - _target_progress) > 0.0001:
-		_display_progress = move_toward(_display_progress, _target_progress, maxf(delta, 0.0) * REVEAL_SPEED)
+		var speed := REVEAL_FINISH_SPEED if _target_progress >= 0.999 else REVEAL_SPEED
+		_display_progress = move_toward(_display_progress, _target_progress, maxf(delta, 0.0) * speed)
 		_sync_reveal_geometry()
 
 

@@ -15,7 +15,7 @@ internal object StagingSecurityPolicy {
     const val SCHEMA_VERSION = 1
     const val MAX_BATCH_FILES = 20
     const val MAX_PENDING_BATCHES = 16
-    const val MAX_TOTAL_STAGING_BYTES = 512L * 1024L * 1024L
+    const val MAX_TOTAL_STAGING_BYTES = 768L * 1024L * 1024L
     const val MAX_SINGLE_SAVE_BYTES = 32L * 1024L * 1024L
     const val MAX_SINGLE_ZIP_BYTES = 256L * 1024L * 1024L
     const val MAX_BATCH_BYTES = 256L * 1024L * 1024L
@@ -24,6 +24,7 @@ internal object StagingSecurityPolicy {
     const val MAX_MOD_ZIP_BYTES = 512L * 1024L * 1024L
     const val MAX_MOD_ZIP_ENTRIES = 32768
     const val MIN_FREE_BYTES_UNKNOWN_SIZE = 64L * 1024L * 1024L
+    const val MIN_FREE_BYTES_UNKNOWN_SIZE_MOD = 640L * 1024L * 1024L
     const val MAX_DISPLAY_NAME_UTF8_BYTES = 200
 
     enum class ImportMode {
@@ -482,7 +483,9 @@ internal object StagingSecurityPolicy {
             return false
         }
         if (declaredSizeBytes <= 0L) {
-            return availableBytes >= MIN_FREE_BYTES_UNKNOWN_SIZE
+            // Unknown-length Mod archives may still reach the Mod ZIP ceiling, so reserve that headroom too.
+            val floor = if (mode == ImportMode.MOD) MIN_FREE_BYTES_UNKNOWN_SIZE_MOD else MIN_FREE_BYTES_UNKNOWN_SIZE
+            return availableBytes >= floor
         }
         val required = if (mode == ImportMode.MOD) {
             declaredSizeBytes + (declaredSizeBytes / 4L) + if (declaredSizeBytes % 4L != 0L) 1L else 0L

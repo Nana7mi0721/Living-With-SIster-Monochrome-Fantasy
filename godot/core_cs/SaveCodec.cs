@@ -482,10 +482,19 @@ public static class SaveCodec
     /// </summary>
     public static bool Validate(SaveState state)
     {
+        return Validate(state, checkSurrogates: true);
+    }
+
+    /// <summary>
+    /// Semantic gate for callers that already scanned the payload for lone surrogates;
+    /// the string scan is the expensive part of the gate and must not run twice.
+    /// </summary>
+    internal static bool Validate(SaveState state, bool checkSurrogates)
+    {
         if (state == null) return false;
         if (state.Schema != SaveState.SchemaName) return false;
         if (state.SchemaVersion < 1 || state.SchemaVersion > SaveState.SchemaVersionNumber) return false;
-        if (HasLoneSurrogates(state)) return false;
+        if (checkSurrogates && HasLoneSurrogates(state)) return false;
         if (!ValidVars(state.Vars, state.StrVars)) return false;
         if (!ValidVars(state.SysVars, state.SysStrVars)) return false;
         if (!ValidBanks(state.SelfVars) || !ValidBanks(state.CommonSelf)) return false;
@@ -629,6 +638,27 @@ public static class SaveCodec
         {
             if (state.InputState.AutoKeysTtl is < 0 or > 16) return false;
         }
+        return true;
+    }
+
+    /// <summary>
+    /// Cheap structural gate for a decoded slot: rejects payloads that cannot be applied
+    /// before live state is torn down. Semantic validation already ran while decoding.
+    /// </summary>
+    internal static bool ValidateLoadShape(SaveState? state)
+    {
+        if (state == null) return false;
+        if (state.Schema != SaveState.SchemaName) return false;
+        if (state.SchemaVersion < 1 || state.SchemaVersion > SaveState.SchemaVersionNumber) return false;
+        if (state.MapId < 0) return false;
+        if (state.MapFile == null || state.SavedAt == null) return false;
+        if (state.MapFile.Length > 260 || state.SavedAt.Length > 64) return false;
+        if (!IsSafeAssetPath(state.MapFile)) return false;
+        if (state.Vars == null || state.StrVars == null || state.SysVars == null || state.SysStrVars == null) return false;
+        if (state.SelfVars == null || state.CommonSelf == null) return false;
+        if (state.MapEvents == null || state.Instances == null) return false;
+        if (state.Pictures == null || state.Audio == null) return false;
+        if (state.Instances.Count > MaxInstances || state.MapEvents.Count > MaxInstances) return false;
         return true;
     }
 
@@ -883,12 +913,21 @@ public static class SaveCodec
             error = "save state contains invalid lone UTF-16 surrogate";
             return false;
         }
+        return TryToBytesValidated(state, out bytes, out error);
+    }
+
+    /// <summary>
+    /// Serialize a state whose lone-surrogate scan already passed. The serializer emits
+    /// well-formed UTF-8, so the produced bytes need no second strict-UTF-8 traversal.
+    /// </summary>
+    internal static bool TryToBytesValidated(SaveState state, out byte[] bytes, out string error)
+    {
+        bytes = Array.Empty<byte>();
         try
         {
             using var bounded = new BoundedMemoryStream(MaxSaveBytes);
             JsonSerializer.Serialize(bounded, state, LwsmfJsonContext.SaveIndented.SaveState);
             byte[] utf8 = bounded.ToArray();
-            _ = StrictUtf8.GetCharCount(utf8);
             bytes = utf8;
             error = "";
             return true;

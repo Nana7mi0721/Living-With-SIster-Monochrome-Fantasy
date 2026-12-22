@@ -1679,8 +1679,6 @@ func poll_lan_upload_server() -> void:
 						_transfer_status.text = "拉取对方存档成功，但批次解析失败。"
 				return
 			else:
-				if not _transfer_open:
-					open_save_transfer(_transfer_save_dir, _transfer_session)
 				if _transfer_status != null:
 					_transfer_status.text = str(pull_res.get("error", "拉取对方存档失败"))
 				_lan_last_peers_sig = ""
@@ -1975,15 +1973,54 @@ func _on_native_file_dialog_result(status: bool, selected_paths: PackedStringArr
 		Callable(self, "_on_transfer_file_selected").call(selected_paths[0])
 
 
+## Fallback FileDialog has no per-platform result callback, so route by the recorded mode.
+func _on_file_dialog_file_selected(path: String) -> void:
+	if _file_dialog_mode == "import_mod_zip":
+		if _mods_open and not path.is_empty():
+			Callable(self, "_on_mod_zip_file_selected").call(path)
+		return
+	Callable(self, "_on_transfer_file_selected").call(path)
+
+
+## iOS has no save-file dialog, so materialize the export locally and hand it to the system picker.
+func _export_via_ios_picker(mode: String, default_name: String) -> bool:
+	if _reject_if_ios_picker_busy():
+		return false
+	var ios_picker := _ensure_ios_picker()
+	if ios_picker == null:
+		if _transfer_status != null:
+			_transfer_status.text = "无法打开系统“文件”应用进行导出（%s）" % _read_ios_picker_error(null, _ios_picker_last_error)
+		return false
+	_cleanup_ios_export_temp()
+	var temp_dir := ProjectSettings.globalize_path("user://cache/transfer/ios_export_%d" % Time.get_ticks_usec())
+	DirAccess.make_dir_recursive_absolute(temp_dir)
+	var temp_path := temp_dir.path_join(default_name)
+	var export_ok := bool(Callable(self, "_execute_single_export").call(_export_slot, _export_format_id, temp_path, false)) \
+		if mode == "export_wizard_single" \
+		else bool(Callable(self, "_execute_all_export").call(_export_format_id, temp_path, false))
+	if not export_ok or not FileAccess.file_exists(temp_path):
+		_SaveTransferArchive.remove_dir_recursive(temp_dir)
+		if _transfer_status != null:
+			_transfer_status.text = "导出失败：未能生成待导出文件。"
+		return false
+	if bool(ios_picker.call("ExportFile", temp_path, default_name)):
+		_ios_picker_mode = "export"
+		_ios_export_temp_dir = temp_dir
+		if _transfer_status != null:
+			_transfer_status.text = "请在“文件”应用中选择导出保存位置..."
+		return true
+	_SaveTransferArchive.remove_dir_recursive(temp_dir)
+	if _transfer_status != null:
+		_transfer_status.text = "无法打开系统“文件”应用进行导出（%s）" % _read_ios_picker_error(ios_picker, "调用系统导出选择器失败")
+	return false
+
+
 func _open_file_dialog(mode: String, filters: PackedStringArray, default_name: String = "") -> void:
 	_file_dialog_mode = mode
 	var is_save := mode.begins_with("export_")
 	if _is_ios_platform():
 		if is_save:
-			var exp_picker := _ensure_ios_picker()
-			var exp_err := _read_ios_picker_error(exp_picker, _ios_picker_last_error)
-			if _transfer_status != null:
-				_transfer_status.text = "无法打开系统“文件”应用进行导出（%s）" % exp_err
+			_export_via_ios_picker(mode, default_name)
 			return
 		if _reject_if_ios_picker_busy():
 			return
@@ -2032,7 +2069,7 @@ func _open_file_dialog(mode: String, filters: PackedStringArray, default_name: S
 			var user_dir := OS.get_user_data_dir()
 			if not user_dir.is_empty() and DirAccess.dir_exists_absolute(user_dir):
 				_file_dialog.current_dir = user_dir
-		_file_dialog.file_selected.connect(Callable(self, "_on_transfer_file_selected"))
+		_file_dialog.file_selected.connect(Callable(self, "_on_file_dialog_file_selected"))
 		add_child(_file_dialog)
 	if is_android and _transfer_status != null:
 		_transfer_status.text = "Android 回退目录为应用私有目录，或请优先通过「局域网扫码传档」或系统分享导入。"

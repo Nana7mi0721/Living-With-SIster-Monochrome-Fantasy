@@ -293,6 +293,7 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
         val mimeType = StagingSecurityPolicy.mimeTypeForExportName(safeName)
         val title = chooserTitle.ifBlank { "分享存档" }
 
+        var stagedFile: File? = null
         val submitted = submitIoTask {
             try {
                 val exportsDir = File(appCtx.cacheDir, SAVE_EXPORTS_DIR_NAME)
@@ -302,15 +303,16 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
                 }
                 cleanupExpiredSaveExports(exportsDir)
 
-                val stagedFile = StagingSecurityPolicy.prepareSharesheetStagedFile(exportsDir, safeName)
-                if (stagedFile == null) {
+                val prepared = StagingSecurityPolicy.prepareSharesheetStagedFile(exportsDir, safeName)
+                if (prepared == null) {
                     emitSaveExportFailed("创建分享暂存批次目录失败或路径越界")
                     return@submitIoTask
                 }
-                copyFileStream(sourceFile, stagedFile)
+                stagedFile = prepared
+                copyFileStream(sourceFile, prepared)
 
                 val authority = "${appCtx.packageName}.saveshare.fileprovider"
-                val contentUri = FileProvider.getUriForFile(appCtx, authority, stagedFile)
+                val contentUri = FileProvider.getUriForFile(appCtx, authority, prepared)
 
                 val sendIntent = Intent(Intent.ACTION_SEND).apply {
                     type = mimeType
@@ -325,6 +327,7 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
 
                 activeActivity.runOnUiThread {
                     if (!isActivityUsable(activeActivity)) {
+                        cleanupStagedSharesheetFile(stagedFile)
                         emitSaveExportFailed("Android Activity 正在退出，无法打开分享面板")
                         return@runOnUiThread
                     }
@@ -332,11 +335,13 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
                         activeActivity.startActivity(chooserIntent)
                         emitSignal(SAVE_EXPORTED_SIGNAL, "已打开系统分享面板：$safeName")
                     } catch (e: Exception) {
+                        cleanupStagedSharesheetFile(stagedFile)
                         val detail = e.message?.takeIf { it.isNotBlank() } ?: "unknown"
                         emitSaveExportFailed("打开系统分享面板失败：$detail")
                     }
                 }
             } catch (e: Exception) {
+                cleanupStagedSharesheetFile(stagedFile)
                 val detail = e.message?.takeIf { it.isNotBlank() } ?: "unknown"
                 emitSaveExportFailed("准备分享文件失败：$detail")
             }
@@ -346,6 +351,13 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
             return false
         }
         return true
+    }
+
+    private fun cleanupStagedSharesheetFile(stagedFile: File?) {
+        val target = stagedFile ?: return
+        runCatching { if (target.exists()) target.delete() }
+        val batchDir = target.parentFile ?: return
+        runCatching { if (batchDir.isDirectory) batchDir.deleteRecursively() }
     }
 
     @UsedByGodot

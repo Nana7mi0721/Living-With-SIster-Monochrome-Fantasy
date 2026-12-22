@@ -93,24 +93,15 @@ static func _escape_regex_literal(raw: String) -> String:
 	return out
 
 
-static func redact_text(raw: String) -> String:
-	if raw.is_empty():
-		return raw
-	var text := raw
-	for env_name in ["USERPROFILE", "HOME"]:
-		var env_val := OS.get_environment(env_name).strip_edges()
-		if env_val.is_empty():
-			continue
-		var norm_env := env_val.replace("\\", "/").rstrip("/")
-		if norm_env.length() < 4:
-			continue
-		var win_env := norm_env.replace("/", "\\")
-		for candidate in [norm_env, win_env]:
-			if candidate.is_empty():
-				continue
-			text = text.replacen(candidate + "/", "<USER_DIR>/")
-			text = text.replacen(candidate + "\\", "<USER_DIR>/")
-			text = text.replacen(candidate, "<USER_DIR>")
+## Compiled redaction rules; the pattern set is static, so the regexes compile only once.
+static var _redact_rules: Array = []
+## Per-user literal regexes keyed by the user name they were compiled for.
+static var _user_redact_regexes: Dictionary = {}
+
+
+static func _redact_rules_cached() -> Array:
+	if not _redact_rules.is_empty():
+		return _redact_rules
 	var patterns: Array[Array] = [
 		# Windows user directories with or without spaces (slash-delimited first, then delimiter/EOL, then unslashed fallback).
 		["(?i)(?:\\\\{2,4}[?.]\\\\{1,2})?\\b[A-Za-z]:[\\\\/]+Users[\\\\/]+[^\\\\/\\s\"'<>|,;=()\\[\\]{}:]+(?: +[^\\\\/\\s\"'<>|,;=()\\[\\]{}:]+){0,3}[\\\\/]+", "<USER_DIR>/"],
@@ -167,17 +158,54 @@ static func redact_text(raw: String) -> String:
 		["(?i)(\"?(?:username|user)\"?\\s*[:=]\\s*\")[^\"\\r\\n]*(\")", "$1<REDACTED>$2"],
 		["(?i)\\b((?:username|user)\\s*[:=]\\s*)(?!(?://)|[\"'])[^\\s\"'<>|;,\\)\\}\\]]+", "$1<REDACTED>"],
 	]
+	var rules: Array = []
 	for item in patterns:
 		var rx := RegEx.new()
 		if rx.compile(str(item[0])) == OK:
-			text = rx.sub(text, str(item[1]), true)
+			rules.append([rx, str(item[1])])
+	_redact_rules = rules
+	return _redact_rules
+
+
+static func _user_redact_regex(user_val: String) -> RegEx:
+	if _user_redact_regexes.has(user_val):
+		return _user_redact_regexes[user_val] as RegEx
+	var rx := RegEx.new()
+	var pat := "(?i)(?<![A-Za-z0-9_<])" + _escape_regex_literal(user_val) + "(?![A-Za-z0-9_>])"
+	if rx.compile(pat) != OK:
+		_user_redact_regexes[user_val] = null
+		return null
+	_user_redact_regexes[user_val] = rx
+	return rx
+
+
+static func redact_text(raw: String) -> String:
+	if raw.is_empty():
+		return raw
+	var text := raw
+	for env_name in ["USERPROFILE", "HOME"]:
+		var env_val := OS.get_environment(env_name).strip_edges()
+		if env_val.is_empty():
+			continue
+		var norm_env := env_val.replace("\\", "/").rstrip("/")
+		if norm_env.length() < 4:
+			continue
+		var win_env := norm_env.replace("/", "\\")
+		for candidate in [norm_env, win_env]:
+			if candidate.is_empty():
+				continue
+			text = text.replacen(candidate + "/", "<USER_DIR>/")
+			text = text.replacen(candidate + "\\", "<USER_DIR>/")
+			text = text.replacen(candidate, "<USER_DIR>")
+	for rule in _redact_rules_cached():
+		var rx: RegEx = rule[0]
+		text = rx.sub(text, str(rule[1]), true)
 	for user_env in ["USERNAME", "USER"]:
 		var user_val := OS.get_environment(user_env).strip_edges()
 		if user_val.length() < 3 or _RESERVED_USER_TOKENS.has(user_val.to_lower()):
 			continue
-		var user_rx := RegEx.new()
-		var pat := "(?i)(?<![A-Za-z0-9_<])" + _escape_regex_literal(user_val) + "(?![A-Za-z0-9_>])"
-		if user_rx.compile(pat) == OK:
+		var user_rx := _user_redact_regex(user_val)
+		if user_rx != null:
 			text = user_rx.sub(text, "<REDACTED>", true)
 	return text
 
@@ -189,6 +217,38 @@ static func _last_non_empty_line(raw: String) -> String:
 		if not trimmed.is_empty():
 			return trimmed
 	return ""
+
+
+## Read at most the trailing max_bytes of a log file so an oversized or corrupted log cannot be fully loaded.
+static func _read_log_tail(path: String, max_bytes: int) -> String:
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return ""
+	var length := f.get_length()
+	if length <= 0:
+		f.close()
+		return ""
+	var start := maxi(0, length - maxi(0, max_bytes))
+	f.seek(start)
+	var wanted := length - start
+	var data := f.get_buffer(wanted)
+	var read_err := f.get_error()
+	f.close()
+	if read_err != OK or data.size() != wanted:
+		return ""
+	return data.get_string_from_utf8()
+
+
+## Extract the leading event tag of a flight-log line such as "<utc> +1.0s [CLEAN_EXIT] detail".
+static func _line_event_tag(line: String) -> String:
+	var trimmed := line.strip_edges()
+	var open := trimmed.find("[")
+	if open < 0:
+		return ""
+	var close := trimmed.find("]", open + 1)
+	if close < 0:
+		return ""
+	return trimmed.substr(open + 1, close - open - 1)
 
 
 static func _cap_lines_to_bytes(lines: Array[String], max_bytes: int) -> String:
@@ -247,9 +307,9 @@ func begin_session(persist_snapshot: bool = true) -> bool:
 	_last_unclean_log = ""
 
 	if FileAccess.file_exists(flight_log_path):
-		var prev_raw := FileAccess.get_file_as_string(flight_log_path)
+		var prev_raw := _read_log_tail(flight_log_path, MAX_FILE_BYTES)
 		var last_line := _last_non_empty_line(prev_raw)
-		if not last_line.is_empty() and not last_line.contains("[%s]" % CLEAN_EXIT_TAG):
+		if not last_line.is_empty() and _line_event_tag(last_line) != CLEAN_EXIT_TAG:
 			had_unclean_last_exit = true
 			var prev_lines: Array[String] = []
 			for ln in prev_raw.split("\n", false):
@@ -263,7 +323,7 @@ func begin_session(persist_snapshot: bool = true) -> bool:
 				_SaveTransferArchive.write_text_atomic(last_crash_path, _last_unclean_log + "\n")
 
 	if _last_unclean_log.is_empty() and FileAccess.file_exists(last_crash_path):
-		var saved_raw := FileAccess.get_file_as_string(last_crash_path)
+		var saved_raw := _read_log_tail(last_crash_path, MAX_FILE_BYTES)
 		var saved_lines: Array[String] = []
 		for ln in saved_raw.split("\n", false):
 			var t := _sanitize_inline(ln, 240)

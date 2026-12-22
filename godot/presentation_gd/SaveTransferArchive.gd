@@ -572,8 +572,14 @@ static func export_saves_zip(save_dir: String, dest_zip: String) -> Dictionary:
 		var f := FileAccess.open(save_dir.path_join(name), FileAccess.READ)
 		if f == null:
 			continue
-		var data := f.get_buffer(f.get_length())
+		var expected_len := f.get_length()
+		var data := f.get_buffer(expected_len)
+		var read_err := f.get_error()
 		f.close()
+		if read_err != OK or data.size() != expected_len:
+			packer.close()
+			DirAccess.remove_absolute(tmp_zip)
+			return {"ok": false, "error": "读取存档文件失败：%s" % name, "count": 0, "path": ""}
 		if packer.start_file(name) != OK:
 			packer.close()
 			DirAccess.remove_absolute(tmp_zip)

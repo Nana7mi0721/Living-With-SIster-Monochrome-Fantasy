@@ -401,4 +401,48 @@ public sealed class LanAndStagingSecurityTests
         Assert.False(SaveCodec.IsSafeAssetPath("Picture/trailing .png "));
         Assert.True(SaveCodec.IsSafeAssetPath("Picture/valid_name.png"));
     }
+
+    [Fact]
+    public void LanSaveUploadServer_CommittedDownloadHeaders_AreNotFollowedByASecondStatusLine()
+    {
+        string godotRoot = FindGodotRoot();
+        string serverSrc = File.ReadAllText(Path.Combine(godotRoot, "presentation", "LanSaveUploadServer.cs"));
+
+        Assert.Contains("bool headersCommitted = false;", serverSrc, StringComparison.Ordinal);
+        Assert.Contains("() => headersCommitted = true", serverSrc, StringComparison.Ordinal);
+
+        int guardIdx = serverSrc.IndexOf("if (headersCommitted)", StringComparison.Ordinal);
+        Assert.True(guardIdx > 0);
+        string guardBody = serverSrc[guardIdx..];
+        int notFoundIdx = guardBody.IndexOf("await WriteJsonResponseAsync(stream, 404, \"Not Found\"", StringComparison.Ordinal);
+        Assert.True(notFoundIdx > 0);
+        Assert.Contains("return;", guardBody[..notFoundIdx], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void LanSaveUploadServer_SeparatesSaveAndModStagingZipLimits_AndBoundsPeerModListRequests()
+    {
+        string godotRoot = FindGodotRoot();
+        string serverSrc = File.ReadAllText(Path.Combine(godotRoot, "presentation", "LanSaveUploadServer.cs"));
+
+        Assert.Contains("private const long SaveModeMaxZipBytes = 128L * 1024L * 1024L;", serverSrc, StringComparison.Ordinal);
+        Assert.Contains("private const long ModModeMaxZipBytes = ImportStagingQueue.MaxZipFileBytes;", serverSrc, StringComparison.Ordinal);
+        Assert.Contains("GetMaxZipBytesForCurrentMode()", serverSrc, StringComparison.Ordinal);
+        Assert.Contains("private const int PeerModsListTimeoutMs = 30_000;", serverSrc, StringComparison.Ordinal);
+        Assert.Contains("EvictStaleModMetaCache", serverSrc, StringComparison.Ordinal);
+        Assert.Contains("listCts.CancelAfter(PeerModsListTimeoutMs)", serverSrc, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void LanHttpProtocol_RejectsDuplicateContentType_AndStreamsBodiesAsynchronously()
+    {
+        string godotRoot = FindGodotRoot();
+        string httpSrc = File.ReadAllText(Path.Combine(godotRoot, "presentation", "LanHttpProtocol.cs"));
+
+        Assert.Contains("string.Equals(key, \"Content-Type\", StringComparison.OrdinalIgnoreCase)", httpSrc, StringComparison.Ordinal);
+        Assert.Contains("public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)", httpSrc, StringComparison.Ordinal);
+        Assert.Contains("public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)", httpSrc, StringComparison.Ordinal);
+        Assert.Contains("cancellationToken.ThrowIfCancellationRequested();", httpSrc, StringComparison.Ordinal);
+        Assert.Contains("onHeadersCommitted?.Invoke();", httpSrc, StringComparison.Ordinal);
+    }
 }
