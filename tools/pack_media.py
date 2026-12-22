@@ -1217,6 +1217,10 @@ def write_pak(entries: list[tuple[str, bytes]], out_path: Path) -> tuple[int, in
                 enc = xor_bytes(raw, cursor)
                 f.write(enc)
                 path_bytes = rel.encode("utf-8")
+                if len(path_bytes) > 0xFFFF:
+                    raise ValueError(
+                        f"media.pak entry path exceeds 65535 UTF-8 bytes ({len(path_bytes)} bytes): {rel[:80]!r}"
+                    )
                 toc_parts.append(struct.pack("<HQQI", len(path_bytes), cursor, len(raw), crc) + path_bytes)
                 cursor += len(raw)
                 total_raw += len(raw)

@@ -334,8 +334,29 @@ def import_save_file(path: str, slot_index: int) -> dict:
     }
 
 
+DEFAULT_SAVE_DIR = os.path.join("work", "retail_backup", "Save")
+
+
+def resolve_save_dir(args) -> str:
+    explicit = getattr(args, "save_dir", None)
+    if explicit:
+        return explicit
+    root = getattr(args, "root", None)
+    if root:
+        under_root = os.path.join(root, "work", "retail_backup", "Save")
+        if os.path.isdir(under_root):
+            return under_root
+        norm_root = os.path.normpath(root)
+        if os.path.basename(norm_root).lower() == "all":
+            work_dir = os.path.dirname(norm_root)
+            if os.path.basename(work_dir).lower() == "work":
+                repo_dir = os.path.dirname(work_dir)
+                return os.path.join(repo_dir, "work", "retail_backup", "Save") if repo_dir else DEFAULT_SAVE_DIR
+    return DEFAULT_SAVE_DIR
+
+
 def run(args) -> int:
-    save_dir = os.path.join(args.root, "work", "retail_backup", "Save")
+    save_dir = resolve_save_dir(args)
     slots = []
     for slot in range(1, 9):
         p = os.path.join(save_dir, f"SaveData{slot:02d}.sav")

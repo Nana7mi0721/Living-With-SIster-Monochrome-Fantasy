@@ -406,6 +406,69 @@ class ReleaseToolsTest(unittest.TestCase):
                 errors,
             )
 
+    def test_pack_media_write_pak_rejects_path_exceeding_u16_utf8_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_pak = Path(tmp) / "too_long.pak"
+            over_path = "cg/" + ("妹" * 22000) + ".png"
+            self.assertGreater(len(over_path.encode("utf-8")), 0xFFFF)
+            with self.assertRaises(ValueError):
+                pack_media.write_pak([(over_path, b"data")], out_pak)
+            self.assertFalse(out_pak.exists())
+
+    def test_verify_release_runs_zipalign_16kb_check_and_reports_skip_when_missing(self) -> None:
+        import zipfile
+        from tools.release import verify as release_verify
+
+        class _FakeUi:
+            def __init__(self) -> None:
+                self.lines: list[str] = []
+
+            def print(self, msg: str = "", *_args, **_kwargs) -> None:
+                self.lines.append(str(msg))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            apk = root / "dist/android/0.1.2/LWSMF-0.1.2-android-arm64.apk"
+            apk.parent.mkdir(parents=True)
+            with zipfile.ZipFile(apk, "w") as zf:
+                zf.writestr("lib/arm64-v8a/libgodot_android.so", b"\x00" * 1024)
+
+            commands: list[list[str]] = []
+
+            def _fake_run_cmd(cmd, _env, _cwd, _label, _ui):
+                commands.append(list(cmd))
+                return 0, []
+
+            ui_with_tool = _FakeUi()
+            with (
+                mock.patch.object(release_verify, "_find_zipalign", return_value="/sdk/build-tools/36.1.0/zipalign"),
+                mock.patch.object(
+                    release_verify,
+                    "verify_android_apk_icons",
+                    return_value=([], {"libgodot_bytes": 1024, "brotli_json": True, "fg_bbox": (0, 0, 1, 1), "bg_hex": "#ffffff"}),
+                ),
+            ):
+                rc = release_verify.verify_dist_artifacts(root, "0.1.2", ui_with_tool, _fake_run_cmd)
+            self.assertEqual(rc, 0)
+            self.assertTrue(
+                any(cmd[:5] == ["/sdk/build-tools/36.1.0/zipalign", "-c", "-P", "16", "4"] for cmd in commands),
+                commands,
+            )
+
+            commands.clear()
+            ui_no_tool = _FakeUi()
+            with (
+                mock.patch.object(release_verify, "_find_zipalign", return_value=None),
+                mock.patch.object(
+                    release_verify,
+                    "verify_android_apk_icons",
+                    return_value=([], {"libgodot_bytes": 1024, "brotli_json": True, "fg_bbox": (0, 0, 1, 1), "bg_hex": "#ffffff"}),
+                ),
+            ):
+                rc_skip = release_verify.verify_dist_artifacts(root, "0.1.2", ui_no_tool, _fake_run_cmd)
+            self.assertEqual(rc_skip, 0)
+            self.assertTrue(any("SKIP" in line and "zipalign" in line for line in ui_no_tool.lines), ui_no_tool.lines)
+
 
 if __name__ == "__main__":
     unittest.main()

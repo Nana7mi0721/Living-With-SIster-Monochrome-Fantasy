@@ -1632,7 +1632,12 @@ static void LwsmfSchedulePresentWatchdog(uint64_t gen, UIDocumentPickerViewContr
                     }
                 }
                 if (shouldFail) {
-                    LwsmfFinishGeneration(gen, 2, @"");
+                    LwsmfFinishGeneration(
+                        gen,
+                        2,
+                        @"",
+                        @"picker presentation timed out or was dismissed before appearing"
+                    );
                 }
             }
         });
@@ -2466,6 +2471,8 @@ static void LwsmfSnapshotPathInterfaces(NSSet<NSString *> **outWifi, NSSet<NSStr
                 @synchronized(LwsmfNetLock()) {
                     sWifiIfs = wifi;
                     sWiredIfs = wired;
+                    sLastWifiIfs = [wifi copy];
+                    sLastWiredIfs = [wired copy];
                     if (!sInitialReady) {
                         sInitialReady = YES;
                         shouldSignal = YES;
@@ -2496,15 +2503,15 @@ static void LwsmfSnapshotPathInterfaces(NSSet<NSString *> **outWifi, NSSet<NSStr
     @synchronized(LwsmfNetLock()) {
         NSSet<NSString *> *wifi = [sWifiIfs copy] ?: [NSSet set];
         NSSet<NSString *> *wired = [sWiredIfs copy] ?: [NSSet set];
-        if (wifi.count > 0) {
-            sLastWifiIfs = wifi;
-        } else if (sLastWifiIfs != nil) {
-            wifi = sLastWifiIfs;
-        }
-        if (wired.count > 0) {
-            sLastWiredIfs = wired;
-        } else if (sLastWiredIfs != nil) {
-            wired = sLastWiredIfs;
+        // Fall back to cached snapshots only before the initial nw_path_monitor callback arrives;
+        // once live snapshots arrive, an empty set indicates an explicit disconnect.
+        if (!sInitialReady) {
+            if (wifi.count == 0 && sLastWifiIfs != nil) {
+                wifi = sLastWifiIfs;
+            }
+            if (wired.count == 0 && sLastWiredIfs != nil) {
+                wired = sLastWiredIfs;
+            }
         }
         if (outWifi != nullptr) {
             *outWifi = wifi;

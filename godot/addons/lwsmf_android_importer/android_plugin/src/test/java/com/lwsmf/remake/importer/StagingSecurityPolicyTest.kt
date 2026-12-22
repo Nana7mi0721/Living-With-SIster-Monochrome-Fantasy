@@ -333,6 +333,8 @@ class StagingSecurityPolicyTest {
         }
 
         assertEquals("zip_bomb_uncompressed_limit", StagingSecurityPolicy.validateZipArchiveSafety(craftedZip))
+        assertFalse(StagingSecurityPolicy.hasContiguousLfhLayout(craftedZip, 1))
+        assertTrue(StagingSecurityPolicy.hasContiguousLfhLayout(benignZip, 1))
     }
 
     private fun writeIntLe(buf: ByteArray, offset: Int, value: Int) {

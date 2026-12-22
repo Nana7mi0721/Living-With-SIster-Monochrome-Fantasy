@@ -370,6 +370,15 @@ def inject(
     effective_media_pak = media_pak_override
     try:
         sysfile_dir = work_all_dir / "SystemFile"
+        if sysfile_dir.is_symlink():
+            fail(f"refusing symlink SystemFile directory: {sysfile_dir}")
+        if sysfile_dir.is_dir():
+            for dirpath, dirnames, filenames in os.walk(sysfile_dir, followlinks=False):
+                base = Path(dirpath)
+                for entry_name in (*dirnames, *filenames):
+                    candidate = base / entry_name
+                    if candidate.is_symlink():
+                        fail(f"refusing symlink inside SystemFile: {candidate}")
         has_sysfile_overlay = sysfile_dir.is_dir() and any(p.is_file() for p in sysfile_dir.rglob("*"))
         if (use_lossless or (media_pak_override is None and has_sysfile_overlay)) and not dry_run:
             src_pak = (work_all_dir / "media.pak").resolve()
@@ -384,7 +393,18 @@ def inject(
                     pack_args.append("--delta")
             if sysfile_dir.is_dir():
                 overlay_dir = lossless_tmp / "overlay"
-                shutil.copytree(sysfile_dir, overlay_dir / "SystemFile")
+
+                def _copy_no_symlink(src: str, dst: str) -> str:
+                    if Path(src).is_symlink():
+                        fail(f"refusing symlink inside SystemFile: {src}")
+                    return shutil.copy2(src, dst)
+
+                shutil.copytree(
+                    sysfile_dir,
+                    overlay_dir / "SystemFile",
+                    symlinks=False,
+                    copy_function=_copy_no_symlink,
+                )
                 pack_args.extend(["--extra-root", str(overlay_dir)])
             rc = pack_media.main(pack_args)
             if rc != 0 or not repacked_pak.is_file():

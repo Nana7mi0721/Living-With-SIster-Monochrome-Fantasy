@@ -201,7 +201,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("manifest", parents=[common], help="生成 manifest.json（含 sha256 基准校验）")
     sub.add_parser("programs", parents=[common], help="导出 programs.json")
     sub.add_parser("database", parents=[common], help="导出 database.json")
-    sub.add_parser("save", parents=[common], help="导出 save_import.json（读 .sav）")
+    save_parser = sub.add_parser("save", parents=[common], help="导出 save_import.json（读 .sav）")
+    save_parser.add_argument(
+        "--save-dir",
+        default=None,
+        help="原版 SaveDataNN.sav 目录（默认 work/retail_backup/Save）",
+    )
     sub.add_parser("map-tiles", parents=[common], help="导出 map_tiles.json（三层图块 + tileset 通行度）")
     sub.add_parser("validate", parents=[common], help="对账并写 reports/reconcile.json")
     return ap

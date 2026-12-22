@@ -3471,6 +3471,92 @@ class MobileToolsTest(unittest.TestCase):
             android_packager._safe_extract_zip(good_zip, dest)
             self.assertEqual((dest / "sub/ok.txt").read_text(encoding="utf-8"), "hello")
 
+    def test_android_manifest_narrows_view_intent_and_ios_picker_guards(self) -> None:
+        import xml.etree.ElementTree as ET
+
+        manifest_path = (
+            REPO_ROOT / "godot/addons/lwsmf_android_importer/android_plugin/src/main/AndroidManifest.xml"
+        )
+        root = ET.fromstring(manifest_path.read_text(encoding="utf-8"))
+        ns = {"android": "http://schemas.android.com/apk/res/android"}
+        view_filters = []
+        send_filters = []
+        for filt in root.findall(".//activity/intent-filter"):
+            actions = {a.attrib.get(f"{{{ns['android']}}}name") for a in filt.findall("action")}
+            if "android.intent.action.VIEW" in actions:
+                view_filters.append(filt)
+            if "android.intent.action.SEND" in actions or "android.intent.action.SEND_MULTIPLE" in actions:
+                send_filters.append(filt)
+        self.assertEqual(len(view_filters), 1)
+        view_cats = {c.attrib.get(f"{{{ns['android']}}}name") for c in view_filters[0].findall("category")}
+        view_mimes = {
+            d.attrib.get(f"{{{ns['android']}}}mimeType")
+            for d in view_filters[0].findall("data")
+            if f"{{{ns['android']}}}mimeType" in d.attrib
+        }
+        self.assertNotIn("android.intent.category.BROWSABLE", view_cats)
+        self.assertNotIn("*/*", view_mimes)
+        self.assertIn("application/zip", view_mimes)
+        self.assertIn("application/json", view_mimes)
+        self.assertIn("application/octet-stream", view_mimes)
+        self.assertEqual(len(send_filters), 2)
+        for sf in send_filters:
+            sf_mimes = {d.attrib.get(f"{{{ns['android']}}}mimeType") for d in sf.findall("data")}
+            self.assertIn("*/*", sf_mimes)
+
+        mm_text = (REPO_ROOT / "godot/platform/ios/LwsmfIosFilePicker.mm").read_text(encoding="utf-8")
+        self.assertIn("picker presentation timed out or was dismissed before appearing", mm_text)
+        self.assertIn("if (!sInitialReady)", mm_text)
+        self.assertIn("sLastWifiIfs = [wifi copy];", mm_text)
+        self.assertIn("sLastWiredIfs = [wired copy];", mm_text)
+
+    def test_ios_inject_data_rejects_symlinks_in_systemfile_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            gd = t / "game_data"
+            wa = t / "work/all"
+            gd.mkdir(parents=True)
+            wa.mkdir(parents=True)
+            for name in ios_inject_data.GAME_DATA_FILES:
+                (gd / name).write_text("{}", encoding="utf-8")
+            (wa / "BasicData").mkdir(parents=True)
+            for name in ios_inject_data.PROJECT_FILES:
+                (wa / "BasicData" / name).write_bytes(b"proj")
+            pack_media.write_pak([("Lolita.ttf", b"TTF")], wa / "media.pak")
+
+            ipa = t / "in.ipa"
+            with zipfile.ZipFile(ipa, "w") as zf:
+                zf.writestr("Payload/Lwsmf.app/Info.plist", b"plist")
+                zf.writestr("Payload/Lwsmf.app/Lwsmf.pck", b"GDPC\x02\x00\x00\x00")
+                zf.writestr(
+                    f"Payload/Lwsmf.app/{ios_inject_data.CUSTOM_TEMPLATE_MARKER_NAME}",
+                    ios_inject_data.CUSTOM_TEMPLATE_MARKER_CONTENT,
+                )
+
+            outside = t / "secret.txt"
+            outside.write_text("secret", encoding="utf-8")
+            sysfile_dir = wa / "SystemFile"
+            sysfile_dir.mkdir(parents=True)
+            link_path = sysfile_dir / "escape.png"
+            try:
+                link_path.symlink_to(outside)
+            except OSError:
+                # Windows without Developer Mode may disallow real symlinks; mock Path.is_symlink.
+                real_file = sysfile_dir / "escape.png"
+                real_file.write_bytes(b"x")
+                orig_is_symlink = Path.is_symlink
+
+                def _fake_is_symlink(p: Path) -> bool:
+                    return p.name == "escape.png" or orig_is_symlink(p)
+
+                with mock.patch.object(Path, "is_symlink", autospec=True, side_effect=_fake_is_symlink):
+                    with self.assertRaises(SystemExit):
+                        ios_inject_data.inject(ipa, gd, wa, t / "out.ipa", None, None, True)
+                return
+
+            with self.assertRaises(SystemExit):
+                ios_inject_data.inject(ipa, gd, wa, t / "out.ipa", None, None, True)
+
 
 if __name__ == "__main__":
     unittest.main()

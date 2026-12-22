@@ -212,6 +212,45 @@ class TestSaveImport(unittest.TestCase):
                     schema.write_artifact({"ok": True}, target, "out.json")
             self.assertEqual(os.listdir(tmp), [])
 
+    def test_cli_save_resolves_default_root_and_explicit_save_dir(self):
+        import json
+        from converter import cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work_all = os.path.join(tmp, "work", "all")
+            save_dir = os.path.join(tmp, "work", "retail_backup", "Save")
+            reports_dir = os.path.join(tmp, "reports")
+            os.makedirs(work_all, exist_ok=True)
+            os.makedirs(save_dir, exist_ok=True)
+            with open(os.path.join(save_dir, "SaveData01.sav"), "wb") as f:
+                f.write(_build_synthetic_save(123))
+
+            # Default --root pattern (<repo>/work/all) resolves sibling <repo>/work/retail_backup/Save.
+            args = cli.build_parser().parse_args(["save", "--root", work_all, "--reports", reports_dir])
+            self.assertEqual(save.resolve_save_dir(args), save_dir)
+            self.assertEqual(save.run(args), 0)
+            with open(os.path.join(reports_dir, "save_import.json"), "r", encoding="utf-8") as f:
+                report = json.load(f)
+            self.assertEqual(len(report["slots"]), 1)
+            self.assertEqual(report["slots"][0]["index"], 1)
+
+            # Default --root='work/all' resolves relative work/retail_backup/Save (not work/all/work/...).
+            default_args = cli.build_parser().parse_args(["save"])
+            self.assertEqual(os.path.normpath(save.resolve_save_dir(default_args)), os.path.normpath(save.DEFAULT_SAVE_DIR))
+
+            # Explicit --save-dir overrides --root resolution.
+            custom_dir = os.path.join(tmp, "custom_saves")
+            os.makedirs(custom_dir, exist_ok=True)
+            with open(os.path.join(custom_dir, "SaveData02.sav"), "wb") as f:
+                f.write(_build_synthetic_save(456))
+            args_custom = cli.build_parser().parse_args(
+                ["save", "--root", work_all, "--save-dir", custom_dir, "--reports", reports_dir]
+            )
+            self.assertEqual(save.run(args_custom), 0)
+            with open(os.path.join(reports_dir, "save_import.json"), "r", encoding="utf-8") as f:
+                report2 = json.load(f)
+            self.assertEqual([s["index"] for s in report2["slots"]], [2])
+
 
 if __name__ == "__main__":
     unittest.main()

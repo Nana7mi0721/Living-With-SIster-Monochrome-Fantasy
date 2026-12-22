@@ -288,4 +288,31 @@ class AndroidExportAndSanitizerTest {
             AndroidLanIpResolver.endMonitorSessionForTest()
         }
     }
+
+    @Test
+    fun pendingLocalExportStorePersistsAcrossActivityRecreationAndCleansUpOnConsume() {
+        val sandbox = java.nio.file.Files.createTempDirectory("lwsmf_pending_export_").toFile()
+        try {
+            val storeFile = PendingLocalExportStore.storeFile(sandbox)
+            val original = PendingLocalExport(
+                sourcePath = File(sandbox, "save_01.json").path,
+                safeName = "save_01.json",
+                mimeType = "application/json",
+            )
+            PendingLocalExportStore.save(storeFile, original)
+            assertTrue(storeFile.isFile)
+
+            val restored = PendingLocalExportStore.consume(storeFile)
+            assertEquals(original, restored)
+            assertFalse(storeFile.exists())
+            assertNull(PendingLocalExportStore.consume(storeFile))
+
+            // Corrupt store payload returns null and still deletes the stale file.
+            storeFile.writeText("{not-json")
+            assertNull(PendingLocalExportStore.consume(storeFile))
+            assertFalse(storeFile.exists())
+        } finally {
+            sandbox.deleteRecursively()
+        }
+    }
 }

@@ -28,9 +28,9 @@ def fmt_mb(num_bytes: int) -> str:
     return f"{num_bytes / (1024 * 1024):.2f} MiB"
 
 
-def _find_aapt2() -> str | None:
+def _find_android_build_tool(tool_name: str) -> str | None:
     sdk = env_check.find_android_sdk()
-    exe_name = "aapt2.exe" if os.name == "nt" else "aapt2"
+    exe_name = f"{tool_name}.exe" if os.name == "nt" else tool_name
     if sdk:
         build_tools = Path(sdk) / "build-tools"
         if build_tools.is_dir():
@@ -41,7 +41,15 @@ def _find_aapt2() -> str | None:
             )
             if candidates:
                 return str(candidates[0])
-    return shutil.which("aapt2")
+    return shutil.which(tool_name)
+
+
+def _find_aapt2() -> str | None:
+    return _find_android_build_tool("aapt2")
+
+
+def _find_zipalign() -> str | None:
+    return _find_android_build_tool("zipalign")
 
 
 def _resolve_android_mipmap_paths(apk_path: Path) -> dict[str, str]:
@@ -445,12 +453,30 @@ def verify_dist_artifacts(
             [sys.executable, str(repo_root / "tools/mobile/android_data.py"), "verify-apk", str(apk_path)],
             {},
             repo_root,
-            "Android APK 结构与 16KB 验真 (verify-apk)",
+            "Android APK 结构验真 (verify-apk)",
             ui,
         )
         if rc3 != 0:
             rc_all = 1
             and_ok = False
+        zipalign = _find_zipalign()
+        if zipalign:
+            rc_align, _ = run_cmd(
+                [zipalign, "-c", "-P", "16", "4", str(apk_path)],
+                {},
+                repo_root,
+                "Android APK 16KB 页对齐验真 (zipalign -c -P 16 4)",
+                ui,
+            )
+            if rc_align != 0:
+                rc_all = 1
+                and_ok = False
+        else:
+            ui.print(
+                "[yellow]⊘ 跳过 Android 16KB 页对齐验真：未找到 zipalign[/yellow]"
+                if has_rich
+                else "SKIP: Android 16KB alignment check (zipalign not found)"
+            )
         icon_issues, meta = verify_android_apk_icons(apk_path)
         so_tag = "定制 2D Mono 模板" if 0 < meta["libgodot_bytes"] < 60 * 1024 * 1024 else "官方 Mono 模板"
         ui.print(

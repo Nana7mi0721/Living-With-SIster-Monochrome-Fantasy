@@ -6,6 +6,7 @@ import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.util.Locale
 import java.util.UUID
 import java.util.zip.ZipFile
@@ -282,6 +283,158 @@ internal object StagingSecurityPolicy {
 
     private fun normalizeZipEntryName(rawName: String): String = rawName.replace('\\', '/')
 
+    private data class CentralDirectorySpan(
+        val flags: Int,
+        val method: Int,
+        val compressedSize: Long,
+        val localHeaderOffset: Long,
+    )
+
+    private fun readUInt16Le(buf: ByteArray, offset: Int): Int {
+        return (buf[offset].toInt() and 0xFF) or ((buf[offset + 1].toInt() and 0xFF) shl 8)
+    }
+
+    private fun readUInt32Le(buf: ByteArray, offset: Int): Long {
+        return (buf[offset].toLong() and 0xFFL) or
+            ((buf[offset + 1].toLong() and 0xFFL) shl 8) or
+            ((buf[offset + 2].toLong() and 0xFFL) shl 16) or
+            ((buf[offset + 3].toLong() and 0xFFL) shl 24)
+    }
+
+    // Verify that the Central Directory entries map 1-to-1 to contiguous Local File Headers starting
+    // at byte 0 and ending at the Central Directory offset. When true, one ZipInputStream pass
+    // validates the exact same byte ranges that ZipFile reads without a second decompression pass.
+    internal fun hasContiguousLfhLayout(zipFile: File, expectedEntryCount: Int): Boolean {
+        if (expectedEntryCount <= 0) return false
+        return try {
+            RandomAccessFile(zipFile, "r").use { raf ->
+                val fileLen = raf.length()
+                if (fileLen < 22L) return false
+                val tailLen = minOf(fileLen, 65_535L + 22L).toInt()
+                val tailStart = fileLen - tailLen
+                val tail = ByteArray(tailLen)
+                raf.seek(tailStart)
+                raf.readFully(tail)
+
+                var eocdRel = -1
+                for (i in tailLen - 22 downTo 0) {
+                    if (tail[i] == 0x50.toByte() &&
+                        tail[i + 1] == 0x4B.toByte() &&
+                        tail[i + 2] == 0x05.toByte() &&
+                        tail[i + 3] == 0x06.toByte()
+                    ) {
+                        val commentLen = readUInt16Le(tail, i + 20)
+                        if (i + 22 + commentLen == tailLen) {
+                            eocdRel = i
+                            break
+                        }
+                    }
+                }
+                if (eocdRel < 0) return false
+                val eocdOffset = tailStart + eocdRel
+                val diskNum = readUInt16Le(tail, eocdRel + 4)
+                val cdDisk = readUInt16Le(tail, eocdRel + 6)
+                val diskEntries = readUInt16Le(tail, eocdRel + 8)
+                val totalEntries = readUInt16Le(tail, eocdRel + 10)
+                val cdSize = readUInt32Le(tail, eocdRel + 12)
+                val cdOffset = readUInt32Le(tail, eocdRel + 16)
+                if (diskNum != 0 || cdDisk != 0 || diskEntries != totalEntries ||
+                    totalEntries == 0xFFFF || totalEntries != expectedEntryCount ||
+                    cdSize == 0xFFFFFFFFL || cdOffset == 0xFFFFFFFFL ||
+                    cdOffset < 0L || cdOffset + cdSize > eocdOffset
+                ) {
+                    return false
+                }
+
+                val spans = ArrayList<CentralDirectorySpan>(expectedEntryCount)
+                val cdFixed = ByteArray(46)
+                var cdPos = cdOffset
+                for (k in 0 until expectedEntryCount) {
+                    if (cdPos + 46L > cdOffset + cdSize) return false
+                    raf.seek(cdPos)
+                    raf.readFully(cdFixed)
+                    if (readUInt32Le(cdFixed, 0) != 0x02014B50L) return false
+                    val flags = readUInt16Le(cdFixed, 8)
+                    val method = readUInt16Le(cdFixed, 10)
+                    val compSize = readUInt32Le(cdFixed, 20)
+                    val uncompSize = readUInt32Le(cdFixed, 24)
+                    val nameLen = readUInt16Le(cdFixed, 28)
+                    val extraLen = readUInt16Le(cdFixed, 30)
+                    val commentLen = readUInt16Le(cdFixed, 32)
+                    val lfhOffset = readUInt32Le(cdFixed, 42)
+                    if (compSize == 0xFFFFFFFFL || uncompSize == 0xFFFFFFFFL || lfhOffset == 0xFFFFFFFFL) {
+                        return false
+                    }
+                    spans.add(CentralDirectorySpan(flags, method, compSize, lfhOffset))
+                    cdPos += 46L + nameLen + extraLen + commentLen
+                }
+                if (cdPos != cdOffset + cdSize) return false
+
+                spans.sortBy { it.localHeaderOffset }
+                if (spans[0].localHeaderOffset != 0L) return false
+
+                val lfhFixed = ByteArray(30)
+                val ddSig = ByteArray(4)
+                for (k in spans.indices) {
+                    val span = spans[k]
+                    if (k > 0 && span.localHeaderOffset <= spans[k - 1].localHeaderOffset) return false
+                    if (span.localHeaderOffset + 30L > cdOffset) return false
+                    raf.seek(span.localHeaderOffset)
+                    raf.readFully(lfhFixed)
+                    if (readUInt32Le(lfhFixed, 0) != 0x04034B50L) return false
+                    val lfhFlags = readUInt16Le(lfhFixed, 6)
+                    val lfhMethod = readUInt16Le(lfhFixed, 8)
+                    if (lfhFlags != span.flags || lfhMethod != span.method) return false
+                    val lfhNameLen = readUInt16Le(lfhFixed, 26)
+                    val lfhExtraLen = readUInt16Le(lfhFixed, 28)
+                    val payloadEnd = span.localHeaderOffset + 30L + lfhNameLen + lfhExtraLen + span.compressedSize
+                    val nextOffset = if (k + 1 < spans.size) spans[k + 1].localHeaderOffset else cdOffset
+                    if ((lfhFlags and 0x0008) == 0) {
+                        if (payloadEnd != nextOffset) return false
+                    } else if (nextOffset == payloadEnd + 16L) {
+                        raf.seek(payloadEnd)
+                        raf.readFully(ddSig)
+                        if (readUInt32Le(ddSig, 0) != 0x08074B50L) return false
+                    } else if (nextOffset != payloadEnd + 12L) {
+                        return false
+                    }
+                }
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun validateZipFileStreamsUncompressedLimit(zipFile: File, buffer: ByteArray): String? {
+        var cdTotalUncompressed = 0L
+        ZipFile(zipFile).use { zf ->
+            val entries = zf.entries()
+            while (entries.hasMoreElements()) {
+                val cdEntry = entries.nextElement()
+                var cdEntryUncompressed = 0L
+                val cdStream = zf.getInputStream(cdEntry) ?: return "zip_invalid_archive"
+                cdStream.use { stream ->
+                    while (true) {
+                        val read = stream.read(buffer)
+                        if (read <= 0) {
+                            break
+                        }
+                        cdEntryUncompressed += read.toLong()
+                        if (cdEntryUncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES) {
+                            return "zip_bomb_uncompressed_limit"
+                        }
+                        cdTotalUncompressed += read.toLong()
+                        if (cdTotalUncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES) {
+                            return "zip_bomb_uncompressed_limit"
+                        }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
     // CERT IDS04-J preflight: verify entry count, CD/LFH name parity, canonical containment, and true streamed uncompressed bytes.
     fun validateZipArchiveSafety(zipFile: File): String? {
         if (!zipFile.isFile) {
@@ -293,9 +446,8 @@ internal object StagingSecurityPolicy {
         var totalUncompressed = 0L
 
         return try {
-            // Pass 1: inspect Central Directory via ZipFile, streaming true entry bytes rather than trusting cdEntry.size.
+            // Pass 1: inspect Central Directory metadata via ZipFile without decompressing entries.
             var cdEntryCount = 0
-            var cdTotalUncompressed = 0L
             val cdEntryNameCounts = HashMap<String, Int>()
             ZipFile(zipFile).use { zf ->
                 val entries = zf.entries()
@@ -316,31 +468,15 @@ internal object StagingSecurityPolicy {
                     if (declared > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES) {
                         return "zip_bomb_uncompressed_limit"
                     }
-                    var cdEntryUncompressed = 0L
-                    val cdStream = zf.getInputStream(cdEntry) ?: return "zip_invalid_archive"
-                    cdStream.use { stream ->
-                        while (true) {
-                            val read = stream.read(buffer)
-                            if (read <= 0) {
-                                break
-                            }
-                            cdEntryUncompressed += read.toLong()
-                            if (cdEntryUncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES) {
-                                return "zip_bomb_uncompressed_limit"
-                            }
-                            cdTotalUncompressed += read.toLong()
-                            if (cdTotalUncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES) {
-                                return "zip_bomb_uncompressed_limit"
-                            }
-                        }
-                    }
                 }
             }
             if (cdEntryCount == 0) {
                 return "zip_empty_archive"
             }
 
-            // Pass 2: stream Local File Headers sequentially and require exact LFH/CD entry name set & count parity.
+            val contiguousLfh = hasContiguousLfhLayout(zipFile, cdEntryCount)
+
+            // Pass 2: stream Local File Headers once to enforce true uncompressed byte bounds and LFH/CD parity.
             val lfhEntryNameCounts = HashMap<String, Int>()
             ZipInputStream(BufferedInputStream(FileInputStream(zipFile))).use { zis ->
                 while (true) {
@@ -378,12 +514,20 @@ internal object StagingSecurityPolicy {
                 }
             }
             if (entryCount == 0) {
-                "zip_empty_archive"
-            } else if (entryCount != cdEntryCount || lfhEntryNameCounts != cdEntryNameCounts) {
-                "zip_cd_mismatch"
-            } else {
-                null
+                return "zip_empty_archive"
             }
+            if (entryCount != cdEntryCount || lfhEntryNameCounts != cdEntryNameCounts) {
+                return "zip_cd_mismatch"
+            }
+            // Non-contiguous or ZIP64 layouts may point CD entries at offsets unvisited by ZipInputStream;
+            // stream ZipFile targets only in that fallback case so normal archives decompress once.
+            if (!contiguousLfh) {
+                val cdStreamErr = validateZipFileStreamsUncompressedLimit(zipFile, buffer)
+                if (cdStreamErr != null) {
+                    return cdStreamErr
+                }
+            }
+            null
         } catch (_: Exception) {
             "zip_invalid_archive"
         }
