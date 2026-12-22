@@ -312,9 +312,22 @@ public sealed class LanAndStagingSecurityTests
         Assert.Contains("LanPeerDiscoveryProtocol.TryParseRfc1918Ipv4", resolverSrc, StringComparison.Ordinal);
         Assert.Contains("LanPeerDiscoveryProtocol.IsRfc1918Ipv4", resolverSrc, StringComparison.Ordinal);
 
+        Assert.False(LanHttpRequestParser.TryParseHeaders(
+            "POST /api/peer/save HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 1",
+            out _,
+            out _,
+            out _,
+            out _,
+            out _));
+        Assert.False(LanHttpRequestParser.TryParseHeaders(
+            "POST /api/peer/save HTTP/1.1\r\nX Invalid: value",
+            out _,
+            out _,
+            out _,
+            out _,
+            out _));
+
         string httpSrc = File.ReadAllText(Path.Combine(presDir, "LanHttpProtocol.cs"));
-        Assert.Contains("IsValidHttpHeaderName", httpSrc, StringComparison.Ordinal);
-        Assert.Contains("headers.ContainsKey(\"Transfer-Encoding\") && headers.ContainsKey(\"Content-Length\")", httpSrc, StringComparison.Ordinal);
         Assert.Contains("Environment.TickCount64", httpSrc, StringComparison.Ordinal);
         Assert.Contains("touchActivity?.Invoke()", httpSrc, StringComparison.Ordinal);
         Assert.DoesNotContain("DateTime.UtcNow", httpSrc, StringComparison.Ordinal);

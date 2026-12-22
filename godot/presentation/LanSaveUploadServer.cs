@@ -1387,7 +1387,7 @@ public partial class LanSaveUploadServer : RefCounted
             modsDir = _modsDirectory;
         }
 
-        string requestedName = ExtractQueryParam(rawQuery, "name").Trim();
+        string requestedName = LanHttpRequestParser.ExtractQueryParam(rawQuery, "name").Trim();
         if (!LanPeerDiscoveryProtocol.IsSafePeerModLeafName(requestedName))
         {
             await WriteJsonResponseAsync(stream, 400, "Bad Request", new LanUploadResponseDto

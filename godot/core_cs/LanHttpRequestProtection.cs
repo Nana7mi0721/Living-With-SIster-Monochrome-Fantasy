@@ -106,7 +106,7 @@ internal static class LanHttpRequestParser
         return true;
     }
 
-    private static string ExtractQueryParam(string query, string paramName)
+    internal static string ExtractQueryParam(string query, string paramName)
     {
         if (string.IsNullOrEmpty(query))
         {
