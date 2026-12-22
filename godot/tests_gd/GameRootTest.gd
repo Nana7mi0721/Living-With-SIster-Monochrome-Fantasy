@@ -5008,6 +5008,31 @@ func _test_display_fps_tiers_pacing_and_low_power_prefs(failures: Array[String])
 	if clamp_prefs.effective_target_fps() != 120:
 		failures.append("moving back to 144 Hz must restore 120 fps (got %d)" % clamp_prefs.effective_target_fps())
 
+	# Per-frame target/label lookups must resolve from the cached refresh rate, not query the OS each frame.
+	var cache_prefs := DisplayAndHotkeyPrefs.new()
+	cache_prefs._last_refresh_hz = 144.0
+	cache_prefs.set_preferred_target_fps(120)
+	if cache_prefs.current_refresh_rate_hz() != 144.0 or cache_prefs.target_fps() != 120:
+		failures.append("cached 144 Hz must resolve 120 fps without a display query (hz=%s fps=%d)" % [
+			str(cache_prefs.current_refresh_rate_hz()), cache_prefs.target_fps()
+		])
+	if cache_prefs.perf_label() != "极高 (120 fps)":
+		failures.append("cached 144 Hz must drive perf_label (got %s)" % cache_prefs.perf_label())
+	cache_prefs._last_refresh_hz = 60.0
+	if cache_prefs.target_fps() != 60 or cache_prefs.perf_label() != "高 (60 fps)":
+		failures.append("refreshed 60 Hz cache must clamp 120 -> 60 (fps=%d label=%s)" % [
+			cache_prefs.target_fps(), cache_prefs.perf_label()
+		])
+	cache_prefs.refresh_rate_override_hz = 90.0
+	if cache_prefs.current_refresh_rate_hz() != 90.0 or cache_prefs.target_fps() != 90:
+		failures.append("refresh_rate_override_hz must win over the cached rate (hz=%s fps=%d)" % [
+			str(cache_prefs.current_refresh_rate_hz()), cache_prefs.target_fps()
+		])
+	cache_prefs.refresh_rate_override_hz = -1.0
+	cache_prefs._last_refresh_hz = 144.0
+	if cache_prefs.update_refresh_rate_cache() != 60.0 or cache_prefs._last_refresh_hz != 60.0:
+		failures.append("update_refresh_rate_cache() must resample the headless 60 Hz fallback into the cache")
+
 	# Cycle order on 100 Hz excludes 120; 240 Hz includes both 120 and 90.
 	clamp_prefs.refresh_rate_override_hz = 100.0
 	clamp_prefs.set_preferred_target_fps(60)

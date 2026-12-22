@@ -316,7 +316,9 @@ func load_hotkeys(settings_path: String = HOTKEYS_SETTINGS_PATH) -> void:
 	hotkeys = parsed
 
 
-func current_refresh_rate_hz() -> float:
+## Windows screen_get_refresh_rate() runs QueryDisplayConfig/EnumDisplayMonitors, so the OS is
+## sampled only on explicit refresh/poll and cached for per-frame target_fps/perf_label callers.
+func _sample_refresh_rate_hz() -> float:
 	if is_finite(refresh_rate_override_hz) and refresh_rate_override_hz > 0.0:
 		return refresh_rate_override_hz
 	if is_headless():
@@ -324,6 +326,19 @@ func current_refresh_rate_hz() -> float:
 	var screen := DisplayServer.window_get_current_screen()
 	var hz := DisplayServer.screen_get_refresh_rate(screen)
 	return hz if (is_finite(hz) and hz > 0.0) else 60.0
+
+
+func update_refresh_rate_cache() -> float:
+	_last_refresh_hz = _sample_refresh_rate_hz()
+	return _last_refresh_hz
+
+
+func current_refresh_rate_hz() -> float:
+	if is_finite(refresh_rate_override_hz) and refresh_rate_override_hz > 0.0:
+		return refresh_rate_override_hz
+	if is_finite(_last_refresh_hz) and _last_refresh_hz > 0.0:
+		return _last_refresh_hz
+	return update_refresh_rate_cache()
 
 
 func available_tiers_for_current_screen() -> Array[int]:
@@ -345,6 +360,7 @@ func set_preferred_target_fps(fps: int) -> int:
 
 
 func cycle_target_fps() -> int:
+	update_refresh_rate_cache()
 	var tiers := available_tiers_for_current_screen()
 	var cur := effective_target_fps()
 	var idx := tiers.find(cur)
@@ -439,8 +455,8 @@ func gamepad_sensitivity_label() -> String:
 
 
 func apply_performance_tier(win_pacer_available: bool = true) -> Dictionary:
-	_sync_legacy_perf_tier()
 	if is_headless():
+		_sync_legacy_perf_tier()
 		_active_pacing_policy = {
 			"vsync_mode": DisplayServer.VSYNC_ENABLED,
 			"engine_max_fps": 0,
@@ -450,9 +466,9 @@ func apply_performance_tier(win_pacer_available: bool = true) -> Dictionary:
 		Engine.max_fps = 0
 		return _active_pacing_policy
 	var screen := DisplayServer.window_get_current_screen()
-	var refresh_hz := current_refresh_rate_hz()
+	var refresh_hz := update_refresh_rate_cache()
 	_last_screen_id = screen
-	_last_refresh_hz = refresh_hz
+	_sync_legacy_perf_tier()
 	var target := clamp_target_fps_to_refresh(preferred_target_fps, refresh_hz)
 	var exclusive_fs := DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_EXCLUSIVE_FULLSCREEN
 	var policy := compute_frame_pacing_policy(
@@ -714,7 +730,7 @@ func poll_safe_area_and_title_fps(delta: float, host: Node, overlays: Control) -
 				_refresh_poll_tick = 0
 			if screen_changed or _refresh_poll_tick >= REFRESH_POLL_EVERY_N_TICKS:
 				_refresh_poll_tick = 0
-				var cur_hz := current_refresh_rate_hz()
+				var cur_hz := _sample_refresh_rate_hz()
 				if screen_changed or absf(cur_hz - _last_refresh_hz) > 0.5:
 					_last_screen_id = cur_screen
 					_last_refresh_hz = cur_hz
