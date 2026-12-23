@@ -1649,4 +1649,80 @@ public sealed class SaveCompatibilityTests
             Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Theory]
+    [InlineData(SaveFormatIds.SteamWolf)]
+    [InlineData(SaveFormatIds.DlsiteWolf)]
+    public void WolfExport_BlendSentinelAndAlignmentTags_NormalizeForRetailSafety(string formatId)
+    {
+        string tempDir = AuditTestFixtures.CreateTempDir("wolf_export_blend_and_tags");
+        try
+        {
+            GameDatabase? db = GameDatabase.Load(WriteSyntheticDatabaseJson(tempDir));
+            Assert.NotNull(db);
+            ISaveFormatAdapter adapter = SaveFormatRegistry.GetById(formatId)!;
+
+            var state = SampleState(14);
+            state.Pictures =
+            [
+                new SavedPicture
+                {
+                    Number = 1605,
+                    Kind = 2,
+                    Text = "\\c[15]\\f[14]6\n",
+                    Anchor = 1,
+                    Args = [0, 1, 1, 1, 255, 278, 114, 100, 0],
+                    Flags = new Dictionary<string, int> { ["blend"] = 15 },
+                },
+                new SavedPicture
+                {
+                    Number = 80000,
+                    Kind = 0,
+                    File = "Picture/circle_w.png",
+                    Anchor = 1,
+                    Args = [0, 1, 1, 1, 255, 512, 288, 15, 0],
+                    Flags = new Dictionary<string, int> { ["blend"] = 1 },
+                },
+                new SavedPicture
+                {
+                    Number = 119,
+                    Kind = 2,
+                    Text = "\\f[8]\\space[0]\\c[9]\n■",
+                    Anchor = 0,
+                    Args = [0, 1, 1, 1, 255, 30, 53, 100, 0],
+                },
+                new SavedPicture
+                {
+                    Number = 1621,
+                    Kind = 2,
+                    Text = "\\E\n<R>\\f[18]",
+                    Anchor = 3,
+                    Args = [0, 1, 1, 1, 255, 1000, 60, 100, 0],
+                },
+            ];
+
+            SaveExportResult exported = adapter.Export(state, new SaveExportContext { SlotNumber = 14, Database = db });
+            Assert.True(exported.Ok, exported.Error);
+
+            SaveImportResult reimp = adapter.Import(
+                exported.Payload, new SaveImportContext { SlotIndex = 14, FileName = "SaveData14.sav" });
+            Assert.True(reimp.Ok, reimp.Error);
+
+            SavedPicture stat = Assert.Single(reimp.State!.Pictures, p => p.Number == 1605);
+            Assert.True(stat.Flags == null || !stat.Flags.TryGetValue("blend", out int sb) || sb == 0);
+
+            SavedPicture glow = Assert.Single(reimp.State.Pictures, p => p.Number == 80000);
+            Assert.NotNull(glow.Flags);
+            Assert.Equal(1, glow.Flags!["blend"]);
+
+            byte[] encodedAlign = LegacySaveExporter.EncodePictureText("<L><C><R>");
+            Assert.Equal(new byte[] { 1, 2, 0x13, 1, 2, 0x14, 1, 2, 0x15, 0 }, encodedAlign);
+            byte[] encodedSpace = LegacySaveExporter.EncodePictureText("\\space[0]");
+            Assert.Equal(new byte[] { 1, 4, 0x12, 0x1D, 0x36, 0 }, encodedSpace);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }

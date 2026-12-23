@@ -203,6 +203,12 @@ public static class LegacySaveExporter
                 i += consumed;
                 continue;
             }
+            if (text[i] == '<' && TryEncodeAlignTag(text, i, escapeBuf, out int alignConsumed, out int alignWritten))
+            {
+                ms.Write(escapeBuf[..alignWritten]);
+                i += alignConsumed;
+                continue;
+            }
             int charLen = char.IsHighSurrogate(text[i]) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]) ? 2 : 1;
             int writtenUtf8 = Encoding.UTF8.GetBytes(text.AsSpan(i, charLen), utf8Buf);
             ms.Write(utf8Buf[..writtenUtf8]);
@@ -225,6 +231,17 @@ public static class LegacySaveExporter
             dst[1] = 2;
             dst[2] = 5;
             written = 3;
+            return true;
+        }
+        if (text.AsSpan(index).StartsWith("\\space[0]".AsSpan(), StringComparison.Ordinal))
+        {
+            consumed = 9;
+            dst[0] = 1;
+            dst[1] = 4;
+            dst[2] = 0x12;
+            dst[3] = 0x1D;
+            dst[4] = 0x36;
+            written = 5;
             return true;
         }
         if ((kind == 'f' || kind == 'c') && index + 2 < text.Length && text[index + 2] == '[')
@@ -267,6 +284,27 @@ public static class LegacySaveExporter
             return true;
         }
         return false;
+    }
+
+    private static bool TryEncodeAlignTag(string text, int index, Span<byte> dst, out int consumed, out int written)
+    {
+        consumed = 0;
+        written = 0;
+        if (index + 2 >= text.Length || text[index + 2] != '>') return false;
+        byte code = text[index + 1] switch
+        {
+            'L' => 0x13,
+            'C' => 0x14,
+            'R' => 0x15,
+            _ => 0,
+        };
+        if (code == 0) return false;
+        consumed = 3;
+        dst[0] = 1;
+        dst[1] = 2;
+        dst[2] = code;
+        written = 3;
+        return true;
     }
 
     private static byte[] BuildPlaintext(SaveState state, GameDatabase? db, string title,
@@ -790,7 +828,10 @@ public static class LegacySaveExporter
                 && pic.Args != null && pic.Args.Count > 16 && pic.Args[16] != 0)
                 ? pic.Args[16]
                 : scale;
-            int blend = pic.Flags != null && pic.Flags.TryGetValue("blend", out int b) ? b : 0;
+            // Opcode 150 uses blend == 15 (0x0F) as the "keep previous / normal" sentinel;
+            // retail WOLF SavePart5 vars7_18[6] indexes DXLib blend modes (0..3) directly.
+            int rawBlend = pic.Flags != null && pic.Flags.TryGetValue("blend", out int b) ? b : 0;
+            int blend = rawBlend is >= 0 and <= 3 ? rawBlend : 0;
 
             // Reverse mapping of LegacySaveImporter: vars7_18 = (x,y,w,h,pattern,opacity,blend,-1,fade,scale,vscale,0).
             // Clamp split cols/rows/window dims and 1-based pattern >= 1 so retail WOLF never divides by zero.

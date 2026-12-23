@@ -5542,5 +5542,30 @@ func _test_load_curtain_and_visible_scene_detection(script: GDScript, failures: 
 	if root.is_load_curtain_visible():
 		failures.append("load curtain must clear once MAX_LOAD_CURTAIN_FRAMES elapses")
 
+	# 5. PictureStage.picture_snapshots must normalize opcode-150 blend sentinel 15 while keeping valid blends.
+	root.stage.clear_pictures()
+	root.stage.draw_picture(1605, 0, "", "\\f[14]6", [0, 1, 1, 1, 255, 278, 114, 100, 0], 1, 2, [], {"blend": 15})
+	root.stage.draw_picture(80000, 0, "SystemFile/WindowBase.png", "", [0, 1, 1, 1, 255, 512, 288, 100, 0], 1, 0, [], {"blend": 1})
+	var snaps: Array = root.stage.picture_snapshots()
+	var saw_1605 := false
+	var saw_80000 := false
+	for snap in snaps:
+		if not snap is Dictionary:
+			continue
+		var sdict := snap as Dictionary
+		var snum := int(sdict.get("number", 0))
+		if snum == 1605:
+			saw_1605 = true
+			var f1605: Variant = sdict.get("flags", null)
+			if f1605 is Dictionary and (f1605 as Dictionary).has("blend"):
+				failures.append("snapshot must strip opcode-150 blend sentinel 15 (got %s)" % str(f1605))
+		elif snum == 80000:
+			saw_80000 = true
+			var f80000: Variant = sdict.get("flags", null)
+			if not (f80000 is Dictionary and int((f80000 as Dictionary).get("blend", 0)) == 1):
+				failures.append("snapshot must preserve additive blend=1 (got %s)" % str(f80000))
+	if not saw_1605 or not saw_80000:
+		failures.append("picture_snapshots missing expected blend test slots")
+
 	remove_child(root)
 	root.queue_free()

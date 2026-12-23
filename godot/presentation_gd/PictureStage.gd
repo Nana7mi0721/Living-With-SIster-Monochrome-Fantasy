@@ -2239,6 +2239,20 @@ func picture_snapshots() -> Array:
 			continue
 		var cmd: Dictionary = _cmds[number].duplicate(true)
 		cmd["number"] = number
+		# Replace raw opcode-150 sentinel blend (15 = keep previous) with resolved blend (0..3).
+		var snap_flags: Variant = cmd.get("flags", null)
+		if snap_flags is Dictionary:
+			var fdict := (snap_flags as Dictionary).duplicate()
+			var cur_pose: Variant = st.get("current", null)
+			var resolved_blend := int((cur_pose as Dictionary).get("blend", 0)) if cur_pose is Dictionary else int(fdict.get("blend", 0))
+			if resolved_blend >= 1 and resolved_blend <= 3:
+				fdict["blend"] = resolved_blend
+			else:
+				fdict.erase("blend")
+			if fdict.is_empty():
+				cmd.erase("flags")
+			else:
+				cmd["flags"] = fdict
 		if not st.is_empty():
 			var tone: Array = (st.get("tone", [100, 100, 100]) as Array).duplicate()
 			cmd["tone"] = tone
