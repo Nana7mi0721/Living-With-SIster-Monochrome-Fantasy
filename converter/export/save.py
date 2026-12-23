@@ -97,7 +97,7 @@ def import_save_file(path: str, slot_index: int) -> dict:
 
     r = Reader(dec, 0x15)
     _save_name = r.mem_data_str(2)
-    _fv = r.u16()
+    file_version = r.u16()
 
     # Part1
     r.u32(); r.u32(); r.u32()
@@ -171,6 +171,14 @@ def import_save_file(path: str, slot_index: int) -> dict:
     c = r.u32()
     _check_count(r, c, 4, "part2 strings")
     [r.mem_data(4) for _ in range(c)]
+
+    # SavePart2.h version trailer: 0x8D appends 272 B, 0x8E appends 276 B
+    # (aligned with C# LegacySaveImporter; never Part1 bitmap length).
+    part2_trailer = b""
+    if file_version >= 0x008E:
+        part2_trailer = r.take(276)
+    elif file_version >= 0x008D:
+        part2_trailer = r.take(272)
 
     # Part3
     r.u32()

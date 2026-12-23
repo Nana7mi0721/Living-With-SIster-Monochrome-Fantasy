@@ -132,6 +132,39 @@ public sealed class SaveCompatibilityTests
     }
 
     [Fact]
+    public void HboxImport_MapFileMatchesCanonicalRuntimeSaveFormat()
+    {
+        // GameSession.BuildSaveState writes MapId=1005 and MapFile="SampleMapA.mps"
+        // (programs.json / map_tiles.json leaf name); ProgramLoader.MapMatches also
+        // resolves MapData/SampleMapA.mps via leaf match. Keep HBOX import on the
+        // same canonical MapFile used by runtime saves.
+        SaveState state = SampleState(1);
+        state.SourceFormat = SaveFormatIds.HboxRmmv;
+        state.MapId = 1005;
+        state.MapFile = "SampleMapA.mps";
+        state.Vars = new List<int>(new int[800]);
+        state.Vars[WolfIds.VarDay] = 1;
+
+        ISaveFormatAdapter hbox = SaveFormatRegistry.HboxRmmv;
+        SaveExportResult exported = hbox.Export(state, new SaveExportContext { SlotNumber = 1 });
+        Assert.True(exported.Ok, exported.Error);
+
+        SaveImportResult imported = hbox.Import(exported.Payload, new SaveImportContext
+        {
+            SlotIndex = 0,
+            FileName = "file1.rpgsave",
+            MapId = 1005,
+            MapFile = "SampleMapA.mps",
+        });
+        Assert.True(imported.Ok, imported.Error);
+        Assert.NotNull(imported.State);
+        Assert.Equal(1005, imported.State!.MapId);
+        Assert.Equal("SampleMapA.mps", imported.State.MapFile);
+        Assert.Equal(SaveFormatIds.HboxRmmv, imported.State.SourceFormat);
+        Assert.Equal(1, imported.State.Vars[WolfIds.VarDay]);
+    }
+
+    [Fact]
     public void OriginalSteamSave_ProbesAndImportsWithoutWritingSource()
     {
         string? saveDir = Environment.GetEnvironmentVariable("LWSMF_COMPAT_RETAIL_SAVE_DIR");

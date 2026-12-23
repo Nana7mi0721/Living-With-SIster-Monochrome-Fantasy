@@ -17,7 +17,11 @@ SAVE_DIR = os.path.join(ROOT, "work", "retail_backup", "Save")
 HAVE_SAVES = os.path.isdir(SAVE_DIR)
 
 
-def _build_synthetic_save(play_time_seconds: int) -> bytes:
+def _build_synthetic_save(
+    play_time_seconds: int,
+    file_version: int = 0x008C,
+    trailer_bytes: bytes | None = None,
+) -> bytes:
     """构造仅包含解析所需最小字段的加密存档字节流。"""
     def pack_str_u16(text: str = "") -> bytes:
         raw = text.encode("utf-8") + (b"\x00" if text else b"")
@@ -25,7 +29,7 @@ def _build_synthetic_save(play_time_seconds: int) -> bytes:
 
     body = bytearray()
     body += pack_str_u16("")  # save_name
-    body += struct.pack("<H", 0)  # fv
+    body += struct.pack("<H", file_version)  # fv
 
     # Part1
     body += b"\x00" * 12  # 3x u32
@@ -47,6 +51,18 @@ def _build_synthetic_save(play_time_seconds: int) -> bytes:
         + 14 + 14 + 5 + 1 + 6 + 20 + 8 + 8 + 16
         + 2 + 16 + 96 + 16 + 4 + 4
     )
+
+    # SavePart2.h version trailer (272 B for 0x8D, 276 B for 0x8E)
+    if file_version >= 0x008E:
+        default_trailer = b"\x01" * 273 + b"\x00" * 3
+    elif file_version >= 0x008D:
+        default_trailer = b"\x01" * 272
+    else:
+        default_trailer = b""
+    if trailer_bytes is not None:
+        body += trailer_bytes
+    else:
+        body += default_trailer
 
     # Part3
     body += struct.pack("<6I", 0, 0, 0, 0, 0, 0)
@@ -250,6 +266,66 @@ class TestSaveImport(unittest.TestCase):
             with open(os.path.join(reports_dir, "save_import.json"), "r", encoding="utf-8") as f:
                 report2 = json.load(f)
             self.assertEqual([s["index"] for s in report2["slots"]], [2])
+
+    def test_wolf_08d_and_08e_part2_trailer_is_skipped_before_part3(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for version, expected_trailer_len in (
+                (0x008C, 0),
+                (0x008D, 272),
+                (0x008E, 276),
+            ):
+                # Distinct non-zero tail bytes catch under- or over-reading the trailer.
+                trailer = bytes(
+                    (i % 251) + 1 for i in range(expected_trailer_len)
+                )
+                raw = _build_synthetic_save(
+                    3210, file_version=version, trailer_bytes=trailer
+                )
+                path = os.path.join(tmp, f"SaveData01_{version:02X}.sav")
+                with open(path, "wb") as handle:
+                    handle.write(raw)
+
+                res = save.import_save_file(path, 1)
+                self.assertTrue(res["checksum_ok"], f"version 0x{version:02X}")
+                self.assertEqual(res["bytes"], len(raw))
+                self.assertEqual(
+                    res["recovered"]["play_time"]["seconds"], 3210
+                )
+                self.assertEqual(
+                    res["recovered"]["play_time"]["frames"], 3210 * 60
+                )
+
+            # End-to-end CLI on a DLsite 0x8E file writes save_import.json.
+            save_dir = os.path.join(tmp, "retail_dlsite")
+            reports_dir = os.path.join(tmp, "reports")
+            os.makedirs(save_dir, exist_ok=True)
+            with open(os.path.join(save_dir, "SaveData02.sav"), "wb") as handle:
+                handle.write(_build_synthetic_save(654, file_version=0x008E))
+            from converter import cli
+            args = cli.build_parser().parse_args([
+                "save", "--save-dir", save_dir, "--reports", reports_dir
+            ])
+            self.assertEqual(save.run(args), 0)
+            import json
+            with open(os.path.join(reports_dir, "save_import.json"), encoding="utf-8") as handle:
+                report = json.load(handle)
+            self.assertEqual(len(report["slots"]), 1)
+            self.assertEqual(report["slots"][0]["recovered"]["play_time"]["seconds"], 654)
+
+    def test_wolf_08e_truncated_trailer_is_rejected_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Full 0x8E layout minus 276 trailer bytes cannot pretend trailer absent.
+            full = _build_synthetic_save(100, file_version=0x008E)
+            truncated = full[: -276]
+            # Recompute checksum over corrupted range so only trailer skip catches it.
+            dec = bytearray(save.decrypt(truncated))
+            dec[2] = sum(dec[0x14:]) & 0xFF
+            raw_bad = save.decrypt(bytes(dec))
+            path = os.path.join(tmp, "SaveData01.sav")
+            with open(path, "wb") as handle:
+                handle.write(raw_bad)
+            with self.assertRaises(WolfEof):
+                save.import_save_file(path, 1)
 
 
 if __name__ == "__main__":
