@@ -1033,6 +1033,26 @@ func is_picture_visible(number: int) -> bool:
 	return rect.size.x > 0.0 and rect.size.y > 0.0
 
 
+## True when at least one non-transient scene picture has non-zero opacity and visible area.
+func has_visible_scene_picture() -> bool:
+	for raw_num in _cmds.keys():
+		var number := int(raw_num)
+		if (number >= 12000 and number <= 12599) \
+				or (number >= 15000 and number <= 15999) \
+				or (number >= 16000 and number <= 16999):
+			continue
+		var st: Dictionary = _states.get(number, {})
+		if bool(st.get("hidden", false)) or bool(st.get("erase_after", false)):
+			continue
+		var cur: Variant = st.get("current", null)
+		if cur is Dictionary and int((cur as Dictionary).get("opacity", 255)) <= 0:
+			continue
+		var rect := _hit_rect(number)
+		if rect.size.x > 0.0 and rect.size.y > 0.0:
+			return true
+	return false
+
+
 func set_save_arrow_hover(slot: int) -> void:
 	var normalized := slot if (slot == 12004 or slot == 12005) else 0
 	if _save_arrow_hover_slot == normalized:

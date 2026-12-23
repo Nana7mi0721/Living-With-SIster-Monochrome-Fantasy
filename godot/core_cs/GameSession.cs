@@ -1346,6 +1346,10 @@ public sealed class GameSession
 
         EnterMap(state.MapId, selfVars, state, skipEventId: null, audit: audit);
         EnsureAutoEvents().PrimeLatched(_vm.Vm);
+        if (SaveMigrator.NeedsLateNightHudRefresh(state) && _vm.Vm.GetProgram(331) != null)
+        {
+            _vm.Vm.CreateInstance(331);
+        }
         if (_vm.Faulted)
         {
             _view.SetStatus("load faulted: " + _vm.FaultReason);

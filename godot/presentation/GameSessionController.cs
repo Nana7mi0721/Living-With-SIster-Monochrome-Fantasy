@@ -785,7 +785,13 @@ public partial class GameSessionController : Node
                 {
                     foreach (var arg in argsVar.AsGodotArray())
                     {
-                        saved.Args.Add(arg.VariantType == Variant.Type.Int ? arg.AsInt32() : 0);
+                        // JSON.parse_string in PictureStage yields Variant.Type.Float for integer args.
+                        saved.Args.Add(arg.VariantType switch
+                        {
+                            Variant.Type.Int => arg.AsInt32(),
+                            Variant.Type.Float => (int)Math.Round(arg.AsDouble()),
+                            _ => 0,
+                        });
                     }
                 }
                 if (entry.TryGetValue("flags", out Variant flagsVar) && flagsVar.VariantType == Variant.Type.Dictionary)
@@ -808,6 +814,7 @@ public partial class GameSessionController : Node
                     foreach (var animItem in animateVar.AsGodotArray())
                     {
                         if (animItem.VariantType == Variant.Type.Int) animateList.Add(animItem.AsInt32());
+                        else if (animItem.VariantType == Variant.Type.Float) animateList.Add((int)Math.Round(animItem.AsDouble()));
                     }
                     if (animateList.Count > 0) saved.Animate = animateList;
                 }

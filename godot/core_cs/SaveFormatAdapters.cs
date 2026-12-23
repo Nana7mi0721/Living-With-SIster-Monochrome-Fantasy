@@ -1122,6 +1122,7 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
             LeaderY = 0,
             Facing = 2,
             Vars = vars,
+            SysVars = new List<int>(LegacySaveExporter.DefaultRetailSysVars),
             Audio = audioList,
             SourceFormat = FormatId,
             SourceVersion = RmmvVersionNumber,

@@ -41,7 +41,37 @@ public static class LegacySaveExporter
     private const uint NeutralPictureRgb = 0x0064_6464u;
 
     private static readonly uint[] Part1TailVars = [0, 0, 0, 0, 100, 100, 0, 0, 0, 0, 100];
-    private static readonly int[] DefaultRetailSysVars = [1, 8, 2000, 512, 240, 0, 1, 2, 0, 0, 0, 0, 0];
+    internal static readonly int[] DefaultRetailSysVars = [1, 8, 2000, 512, 240, 0, 1, 2, 0, 0, 0, 0, 0];
+
+    // Static tileset passability bitmap for SampleMapA (MapChip/kiri_project.png, TileSet[0][0..191],
+    // 89 non-zero words; byte-identical across all retail Steam 0x8C and DLsite 0x8E slot saves).
+    internal static readonly uint[] DefaultSampleMapAPart1BitmapWords =
+    [
+        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu, 0x00000210u,
+        0x00000200u, 0x00000200u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x0000000Fu, 0x0000000Fu,
+        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+        0x00000040u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+        0x0000000Fu, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu,
+        0x0000000Fu, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu,
+        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+        0x00000300u, 0x00000300u, 0x00000300u, 0x00000300u, 0x00000300u, 0x00000000u, 0x00000300u, 0x00000300u,
+        0x00000300u, 0x00000300u, 0x00000300u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+        0x00000300u, 0x00000300u, 0x00000300u, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu, 0x00000000u,
+        0x00000300u, 0x0000000Fu, 0x00000300u, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu,
+        0x0000000Au, 0x0000000Fu, 0x0000000Cu, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu,
+        0x00000002u, 0x00000000u, 0x00000004u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+        0x00000002u, 0x00000000u, 0x00000004u, 0x00000002u, 0x00000004u, 0x00000000u, 0x0000000Eu, 0x00000000u,
+        0x00000000u, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu, 0x00000000u, 0x00000000u, 0x00000000u,
+        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+        0x00000300u, 0x00000300u, 0x00000300u, 0x00000300u, 0x00000300u, 0x00000300u, 0x00000300u, 0x00000300u,
+        0x00000300u, 0x00000300u, 0x00000300u, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu,
+        0x00000000u, 0x0000000Fu, 0x00000000u, 0x0000000Fu, 0x0000000Fu, 0x0000000Fu, 0x00000000u, 0x00000000u,
+        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+    ];
     private static readonly int[][] RetailExtraVarBanks =
     [
         [0, 0, 0, 0],
@@ -60,9 +90,71 @@ public static class LegacySaveExporter
         ushort targetFileVersion = SteamFileVersion)
     {
         ArgumentNullException.ThrowIfNull(state);
-        byte[] plain = BuildPlaintext(state, db, ResolveTitle(title, targetFileVersion),
-            targetFileVersion, includePictures: true, includeVarDb: true);
+        SaveState exportView = BuildSlotExportView(state, out bool ensureSampleMapAIntroDone);
+        byte[] plain = BuildPlaintext(exportView, db, ResolveTitle(title, targetFileVersion),
+            targetFileVersion, includePictures: true, includeVarDb: true,
+            ensureSampleMapAIntroDone: ensureSampleMapAIntroDone);
         return LegacySaveImporter.Decrypt(plain);
+    }
+
+    /// <summary>
+    /// Build a zero-side-effect shallow export view for slot <c>.sav</c> serialization.
+    /// WOLF <c>.sav</c> files omit coroutine stacks, so states with active instances or a
+    /// pending Save-UI lock (<c>var[302] == 1</c>) are normalized on the copy to trigger
+    /// SampleMapA Ev3 (<c>var[302] = 2</c>), mark Ev0 intro complete, and drop transient UI pictures.
+    /// </summary>
+    private static SaveState BuildSlotExportView(SaveState source, out bool ensureSampleMapAIntroDone)
+    {
+        bool isHbox = string.Equals(source.SourceFormat, SaveFormatIds.HboxRmmv, StringComparison.Ordinal);
+        bool needsCoroutineLessLanding = (source.Instances is { Count: > 0 })
+            || SaveMigrator.NeedsRetailPostLoadTrigger(source.Vars);
+        ensureSampleMapAIntroDone = isHbox || needsCoroutineLessLanding;
+
+        List<int> exportVars;
+        if (needsCoroutineLessLanding)
+        {
+            int srcCount = source.Vars?.Count ?? 0;
+            exportVars = new List<int>(Math.Max(srcCount, 303));
+            if (source.Vars != null) exportVars.AddRange(source.Vars);
+            while (exportVars.Count <= 302) exportVars.Add(0);
+            SaveMigrator.ApplyRetailPostLoadVars(exportVars, report: null, force: true);
+        }
+        else
+        {
+            exportVars = source.Vars ?? new List<int>();
+        }
+
+        List<SavedPicture> exportPictures = source.Pictures is { Count: > 0 }
+            ? SaveMigrator.SanitizeRestoredPictures(source.Pictures)
+            : new List<SavedPicture>();
+
+        return new SaveState
+        {
+            Schema = source.Schema,
+            SchemaVersion = source.SchemaVersion,
+            SavedAt = source.SavedAt,
+            PlayFrames = source.PlayFrames,
+            MapId = source.MapId,
+            MapFile = source.MapFile,
+            LeaderX = source.LeaderX,
+            LeaderY = source.LeaderY,
+            Facing = source.Facing,
+            Vars = exportVars,
+            StrVars = source.StrVars,
+            SysVars = source.SysVars,
+            SysStrVars = source.SysStrVars,
+            SelfVars = source.SelfVars,
+            CommonSelf = source.CommonSelf,
+            MapEvents = source.MapEvents,
+            Instances = new List<SavedInstance>(),
+            Pictures = exportPictures,
+            Audio = source.Audio,
+            DbOverlays = source.DbOverlays,
+            Part1BitmapWords = source.Part1BitmapWords,
+            Part2TrailerBase64 = source.Part2TrailerBase64,
+            SourceFormat = source.SourceFormat,
+            SourceVersion = source.SourceVersion,
+        };
     }
 
     /// <summary>Encode a system <see cref="SaveState"/> into encrypted retail <c>System.sav</c> bytes.</summary>
@@ -72,7 +164,8 @@ public static class LegacySaveExporter
         ArgumentNullException.ThrowIfNull(systemState);
         bool includeVarDb = db != null || systemState.DbOverlays != null;
         byte[] plain = BuildPlaintext(systemState, db, ResolveTitle(title, targetFileVersion),
-            targetFileVersion, includePictures: false, includeVarDb: includeVarDb);
+            targetFileVersion, includePictures: false, includeVarDb: includeVarDb,
+            ensureSampleMapAIntroDone: false);
         return LegacySaveImporter.Decrypt(plain);
     }
 
@@ -177,7 +270,7 @@ public static class LegacySaveExporter
     }
 
     private static byte[] BuildPlaintext(SaveState state, GameDatabase? db, string title,
-        ushort targetFileVersion, bool includePictures, bool includeVarDb)
+        ushort targetFileVersion, bool includePictures, bool includeVarDb, bool ensureSampleMapAIntroDone)
     {
         using var ms = new MemoryStream(64 * 1024);
         using var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
@@ -195,8 +288,8 @@ public static class LegacySaveExporter
         bw.Write(targetFileVersion);
 
         WritePart1(bw, state);
-        WritePart2(bw, state, targetFileVersion);
-        WritePart3(bw, state, db, includePictures);
+        WritePart2(bw, state, targetFileVersion, isSlotSave: includePictures);
+        WritePart3(bw, state, db, includePictures, ensureSampleMapAIntroDone);
         WritePart4(bw);
         WritePart5(bw, includePictures ? state.Pictures : null);
         WriteVarDb(bw, includeVarDb ? state.DbOverlays : null, includeVarDb ? db : null, includeVarDb);
@@ -226,22 +319,17 @@ public static class LegacySaveExporter
         bw.Write(uint.MaxValue); // No map snapshot sentinel.
         WriteMemDataString(bw, DefaultMapChipImage, 4, alwaysNul: true);
         for (int i = 0; i < 31; i++) WriteMemDataString(bw, "", 4, alwaysNul: true); // 31 NUL auto_tiles.
-        if (state.Part1BitmapWords is { Length: > 0 } bitmapWords)
-        {
-            bw.Write((uint)bitmapWords.Length);
-            for (int i = 0; i < bitmapWords.Length; i++) bw.Write(bitmapWords[i]);
-        }
-        else
-        {
-            bw.Write(192u);
-            for (int i = 0; i < 192; i++) bw.Write(0u);
-        }
+        uint[] bitmapWords = state.Part1BitmapWords is { Length: > 0 } savedBitmap
+            ? savedBitmap
+            : DefaultSampleMapAPart1BitmapWords;
+        bw.Write((uint)bitmapWords.Length);
+        for (int i = 0; i < bitmapWords.Length; i++) bw.Write(bitmapWords[i]);
         bw.Write(0u); // 0 objects.
         for (int i = 0; i < Part1TailVars.Length; i++) bw.Write(Part1TailVars[i]);
         bw.Write(0u); // 0 vars3.
     }
 
-    private static void WritePart2(BinaryWriter bw, SaveState state, ushort targetFileVersion)
+    private static void WritePart2(BinaryWriter bw, SaveState state, ushort targetFileVersion, bool isSlotSave)
     {
         bw.Write((byte)0);
         bw.Write((byte)0);
@@ -260,6 +348,19 @@ public static class LegacySaveExporter
             for (int i = 0; i < sysCopy; i++)
             {
                 vars3_21[6 + i] = unchecked((uint)state.SysVars[i]);
+            }
+            if (isSlotSave)
+            {
+                // Native saves leave uninitialized retail system defaults (Sys[1]=8, Sys[2]=2000,
+                // Sys[6]=1, Sys[7]=2) as 0; backfill non-zero retail defaults so WOLF does not
+                // divide by zero or reject uninitialized system slots on load.
+                for (int i = 0; i < DefaultRetailSysVars.Length; i++)
+                {
+                    if (DefaultRetailSysVars[i] != 0 && vars3_21[6 + i] == 0u)
+                    {
+                        vars3_21[6 + i] = unchecked((uint)DefaultRetailSysVars[i]);
+                    }
+                }
             }
             if (state.SysVars.Count <= WolfIds.SysChoiceAnchorX)
             {
@@ -388,12 +489,13 @@ public static class LegacySaveExporter
         bw.Write((uint)Math.Max(0, audio.LoopPoint));
     }
 
-    private static void WritePart3(BinaryWriter bw, SaveState state, GameDatabase? db, bool isSlotSave)
+    private static void WritePart3(BinaryWriter bw, SaveState state, GameDatabase? db, bool isSlotSave,
+        bool ensureSampleMapAIntroDone)
     {
         bool isHboxSlot = isSlotSave
             && string.Equals(state.SourceFormat, SaveFormatIds.HboxRmmv, StringComparison.Ordinal);
         bw.Write(0u);
-        WriteMapEventSelfVars(bw, state, db, ensureSampleMapAIntroDone: isHboxSlot);
+        WriteMapEventSelfVars(bw, state, db, ensureSampleMapAIntroDone: isHboxSlot || ensureSampleMapAIntroDone);
 
         // All 10 retail variable banks (row 0 = 800 normal vars, rows 1..9 = fixed retail auxiliary banks).
         bw.Write((uint)(1 + RetailExtraVarBanks.Length));
@@ -666,7 +768,14 @@ public static class LegacySaveExporter
             bw.Write((byte)0);
             bw.Write((ushort)Math.Clamp(pic.Anchor, 0, ushort.MaxValue));
             byte isText = pic.Kind == 2 ? (byte)1 : (byte)0;
-            byte isWin = pic.Kind == 4 ? (byte)1 : (byte)0;
+            int windowShape = 0;
+            int windowParam = -1;
+            bool hasWindowFrame = false;
+            bool hasSyntheticTag = isText == 0
+                && TryParseSyntheticWindowTag(pic.File, out windowShape, out windowParam, out hasWindowFrame);
+            // Live VM opcode 150 emits kind == 3 for free-window / procedural <SQUARE>/<GRADX>
+            // shapes whereas LegacySaveImporter emits kind == 4; both must serialize as isWin == 1.
+            byte isWin = (pic.Kind == 3 || pic.Kind == 4 || hasSyntheticTag) ? (byte)1 : (byte)0;
             bw.Write(isText);
             bw.Write(isWin);
 
@@ -684,11 +793,12 @@ public static class LegacySaveExporter
             int blend = pic.Flags != null && pic.Flags.TryGetValue("blend", out int b) ? b : 0;
 
             // Reverse mapping of LegacySaveImporter: vars7_18 = (x,y,w,h,pattern,opacity,blend,-1,fade,scale,vscale,0).
+            // Clamp split cols/rows/window dims and 1-based pattern >= 1 so retail WOLF never divides by zero.
             bw.Write(Arg(5, 0));
             bw.Write(Arg(6, 0));
-            bw.Write(Math.Max(0, Arg(1, 1)));
-            bw.Write(Math.Max(0, Arg(2, 1)));
-            bw.Write(Arg(3, 1));
+            bw.Write(Math.Max(1, Arg(1, 1)));
+            bw.Write(Math.Max(1, Arg(2, 1)));
+            bw.Write(Math.Max(1, Arg(3, 1)));
             bw.Write(Arg(4, 255));
             bw.Write(blend);
             bw.Write(unchecked((int)uint.MaxValue));
@@ -719,11 +829,7 @@ public static class LegacySaveExporter
             for (int k = 0; k < 4; k++) bw.Write(0u);  // vars40_43
             for (int k = 0; k < 5; k++) bw.Write(0u);  // vars44_48
             for (int k = 0; k < 6; k++) bw.Write(0u);  // vars49_54
-            int windowShape = 0;
-            int windowParam = -1;
-            bool hasWindowFrame = false;
-            bool isSyntheticWindow = isWin == 1
-                && TryParseSyntheticWindowTag(pic.File, out windowShape, out windowParam, out hasWindowFrame);
+            bool isSyntheticWindow = isWin == 1 && hasSyntheticTag;
             bw.Write(uint.MaxValue); bw.Write(uint.MaxValue); bw.Write(0u);
             bw.Write(uint.MaxValue); bw.Write(uint.MaxValue); bw.Write(uint.MaxValue); // vars55_60
             // Synthetic <SQUARE>/<CIRCLE>/<GRADX>/<GRADY> windows require non-negative vars61_63[0]

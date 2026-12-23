@@ -1042,6 +1042,7 @@ func _ready() -> void:
 	_test_subframe_visual_interpolation_and_hitboxes(failures)
 	_test_low_power_idle_toggle_and_drawer_behavior(script, failures)
 	_test_save_page_quick_buttons_and_quickload_status(script, failures)
+	_test_load_curtain_and_visible_scene_detection(script, failures)
 
 	if failures.is_empty():
 		print("GAME_ROOT_TEST_OK")
@@ -5474,6 +5475,72 @@ func _test_save_page_quick_buttons_and_quickload_status(script: GDScript, failur
 	elif FileAccess.file_exists(qs_path + ".bak"):
 		DirAccess.remove_absolute(qs_path + ".bak")
 	root.session.InvalidateSaveCache()
+
+	remove_child(root)
+	root.queue_free()
+
+
+func _test_load_curtain_and_visible_scene_detection(script: GDScript, failures: Array[String]) -> void:
+	var root := Control.new()
+	root.set_script(script)
+	add_child(root)
+	root._modal_release_guard = false
+	root._boot_splash = null
+	root.phase = "bedroom"
+
+	# 1. PictureStage.has_visible_scene_picture ignores transient overlays and zero-opacity scene slots.
+	root.stage.clear_pictures()
+	if root.stage.has_visible_scene_picture():
+		failures.append("empty stage must report no visible scene picture")
+	root.stage.draw_picture(12050, 0, "SystemFile/WindowBase.png", "", [0, 1, 1, 1, 255, 512, 288, 100, 0], 1, 0)
+	root.stage.draw_picture(15010, 0, "SystemFile/WindowBase.png", "", [0, 1, 1, 1, 255, 512, 288, 100, 0], 1, 0)
+	root.stage.draw_picture(16010, 0, "SystemFile/WindowBase.png", "", [0, 1, 1, 1, 255, 512, 288, 100, 0], 1, 0)
+	root.stage.draw_picture(10000, 0, "<SQUARE>", "", [0, 800, 400, 1, 0, 512, 290, 100, 0], 0, 3)
+	if root.stage.has_visible_scene_picture():
+		failures.append("transient UI overlays and zero-opacity scene pictures must not count as a visible scene")
+
+	# 2. Load curtain stays unarmed when var[302] != 2, arms when empty + var[302] == 2,
+	#    blocks quick UI while active, and clears once a visible scene picture renders.
+	root.vm.SetVar(302, 0)
+	root._on_load_completed()
+	if root.is_load_curtain_visible():
+		failures.append("load curtain must not arm when var[302] != 2")
+
+	root.vm.SetVar(302, 2)
+	root._on_load_completed()
+	if not root.is_load_curtain_visible():
+		failures.append("load curtain must arm on empty scene load with var[302] == 2")
+	if root.can_open_quick_ui():
+		failures.append("quick UI must stay gated while load curtain is active")
+	root._tick_load_curtain()
+	if not root.is_load_curtain_visible():
+		failures.append("load curtain must remain visible while stage still lacks a visible scene picture")
+
+	root.stage.draw_picture(-7, 0, "SystemFile/WindowBase.png", "", [0, 1, 1, 1, 255, 0, 0, 100, 0], 0, 0)
+	if not root.stage.has_visible_scene_picture():
+		failures.append("visible non-transient picture must satisfy has_visible_scene_picture")
+	root._tick_load_curtain()
+	if root.is_load_curtain_visible():
+		failures.append("headless load curtain must clear once a visible scene picture arrives")
+	if not root.can_open_quick_ui():
+		failures.append("quick UI must reopen once load curtain clears")
+
+	# 3. Load curtain does not arm when the loaded save already restored a visible scene picture.
+	root.vm.SetVar(302, 2)
+	root._on_load_completed()
+	if root.is_load_curtain_visible():
+		failures.append("load curtain must stay hidden when a visible scene picture is already present")
+
+	# 4. Load curtain enforces MAX_LOAD_CURTAIN_FRAMES safety timeout even without scene pictures.
+	root.stage.clear_pictures()
+	root.vm.SetVar(302, 2)
+	root._on_load_completed()
+	if not root.is_load_curtain_visible():
+		failures.append("load curtain must re-arm for safety-cap check")
+	for _tick in range(root.MAX_LOAD_CURTAIN_FRAMES):
+		root._tick_load_curtain()
+	if root.is_load_curtain_visible():
+		failures.append("load curtain must clear once MAX_LOAD_CURTAIN_FRAMES elapses")
 
 	remove_child(root)
 	root.queue_free()

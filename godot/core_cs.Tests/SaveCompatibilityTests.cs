@@ -1140,7 +1140,7 @@ public sealed class SaveCompatibilityTests
         Assert.Equal(0, hboxZero.Vars[65]);
         Assert.Contains(hboxZero.SelfVars, s => s.Id == 0 && s.NumMap != null && s.NumMap.TryGetValue(100, out int v) && v == 1);
 
-        // Late-night HBOX save with zero pictures also normalizes to bedroom redraw.
+        // Late-night HBOX save with zero pictures preserves v64 = 1 and seeds late-night scene pictures.
         var hboxLateNight = new SaveState
         {
             MapId = 1005,
@@ -1151,12 +1151,21 @@ public sealed class SaveCompatibilityTests
             Instances = new List<SavedInstance>(),
         };
         hboxLateNight.Vars[64] = 1;
+        hboxLateNight.Vars[20] = 80;
         var lateAudit = new SaveAuditReport();
         SaveMigrator.ApplyRetailPostLoadTriggerIfNeeded(hboxLateNight, lateAudit);
         Assert.True(lateAudit.RetailPostLoadTriggerApplied);
         Assert.Equal(2, hboxLateNight.Vars[302]);
         Assert.Equal(1, hboxLateNight.Vars[69]);
-        Assert.Equal(0, hboxLateNight.Vars[64]);
+        Assert.Equal(1, hboxLateNight.Vars[64]);
+        Assert.Equal(0, hboxLateNight.Vars[65]);
+        Assert.Equal(80, hboxLateNight.Vars[20]);
+        Assert.Contains(hboxLateNight.Pictures, p => p.Number == -7 && p.File == "cg/bg_01_home_f.jpg");
+        Assert.Contains(hboxLateNight.Pictures, p => p.Number == -1 && p.File == "cg/blackscreen.jpg" && p.Args.Count > 6 && p.Args[4] == 128 && p.Args[6] == 36);
+        Assert.Contains(hboxLateNight.Pictures, p => p.Number == 6000 && p.File == "hscene/header_bar.jpg");
+        Assert.Contains(hboxLateNight.Pictures, p => p.Number == 107 && p.File == "Picture/sub_button01.png");
+        Assert.Contains(hboxLateNight.Pictures, p => p.Number == 108 && p.File == "Picture/sub_button02.png");
+        Assert.Contains(hboxLateNight.Pictures, p => p.Number == 109 && p.File == "Picture/sub_button03.png");
 
         // Non-HBOX coroutine-less SampleMapA save with zero scene pictures also triggers redraw.
         var emptyScene = new SaveState
@@ -1369,6 +1378,271 @@ public sealed class SaveCompatibilityTests
             SaveImportResult reimpNativeState = adapter.Import(nativeExported.Payload, new SaveImportContext { SlotIndex = 2, FileName = "SaveData02.sav" });
             Assert.True(reimpNativeState.Ok, reimpNativeState.Error);
             Assert.Contains(reimpNativeState.State!.Audio, a => a.Channel == 0 && a.File == "BGM/yuuyake.mp3");
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SaveMigrator_HboxLateNight_PreservesFlagsClearsTransientTriggersAndFlagsHudRefresh()
+    {
+        var state = new SaveState
+        {
+            MapId = 1005,
+            MapFile = "SampleMapA.mps",
+            SourceFormat = SaveFormatIds.HboxRmmv,
+            Vars = new List<int>(new int[800]),
+            Pictures = new List<SavedPicture>(),
+            Instances = new List<SavedInstance>(),
+        };
+        state.Vars[4] = 22;
+        state.Vars[5] = 30;
+        state.Vars[20] = 80;
+        state.Vars[62] = 0;
+        state.Vars[64] = 1;
+        state.Vars[65] = 0;
+        state.Vars[69] = 1;
+        state.Vars[334] = 1;
+        // Simulate residual menu, sleep-prompt, and UI-lock flags from HBOX export.
+        state.Vars[9] = 1;
+        state.Vars[25] = 1;
+        state.Vars[26] = 1;
+        state.Vars[57] = 1;
+        state.Vars[63] = 1;
+        state.Vars[67] = 1;
+        state.Vars[68] = 1;
+        state.Vars[107] = 1;
+        state.Vars[304] = 1;
+        state.Vars[464] = 1;
+        state.Vars[467] = 1;
+
+        var audit = new SaveAuditReport();
+        SaveMigrator.ApplyRetailPostLoadTriggerIfNeeded(state, audit);
+
+        Assert.True(audit.RetailPostLoadTriggerApplied);
+        Assert.Equal(1, state.Vars[64]);
+        Assert.Equal(0, state.Vars[65]);
+        Assert.Equal(1, state.Vars[69]);
+        Assert.Equal(80, state.Vars[20]);
+        Assert.Equal(2, state.Vars[302]);
+        Assert.Equal(0, state.Vars[9]);
+        Assert.Equal(0, state.Vars[25]);
+        Assert.Equal(0, state.Vars[26]);
+        Assert.Equal(0, state.Vars[57]);
+        Assert.Equal(0, state.Vars[63]);
+        Assert.Equal(0, state.Vars[67]);
+        Assert.Equal(0, state.Vars[68]);
+        Assert.Equal(0, state.Vars[107]);
+        Assert.Equal(0, state.Vars[304]);
+        Assert.Equal(0, state.Vars[464]);
+        Assert.Equal(0, state.Vars[467]);
+        Assert.Contains(state.SelfVars, s => s.Id == 0 && s.NumMap != null && s.NumMap.TryGetValue(100, out int v) && v == 1);
+        Assert.Contains(state.Pictures, p => p.Number == -7 && p.File == "cg/bg_01_home_f.jpg");
+        Assert.Contains(state.Pictures, p => p.Number == -1 && p.File == "cg/blackscreen.jpg");
+        Assert.Contains(state.Pictures, p => p.Number == 6000 && p.File == "hscene/header_bar.jpg");
+        Assert.Contains(state.Pictures, p => p.Number == 110 && p.File == "Picture/sub_button04.png");
+        Assert.True(SaveMigrator.NeedsLateNightHudRefresh(state));
+
+        state.Pictures.Add(new SavedPicture { Number = 6200, Kind = 2, Text = "\\f[24]22:30" });
+        Assert.False(SaveMigrator.NeedsLateNightHudRefresh(state));
+    }
+
+    [Fact]
+    public void HboxImport_InitializesDefaultRetailSysVarsForChoiceCentering()
+    {
+        string minimalHboxJson = """
+            {
+              "system": { "_framesOnSave": 3600 },
+              "variables": { "_data": [null, 1, 0, 0, 19, 30] },
+              "switches": { "_data": [null] },
+              "map": { "_mapId": 1 }
+            }
+            """;
+        byte[] payload = Encoding.ASCII.GetBytes(LzStringCodec.CompressToBase64(minimalHboxJson));
+        SaveImportResult imported = SaveFormatRegistry.HboxRmmv.Import(
+            payload,
+            new SaveImportContext { SlotIndex = 1, FileName = "file1.rpgsave" });
+
+        Assert.True(imported.Ok, imported.Error);
+        Assert.NotNull(imported.State);
+        Assert.True(imported.State!.SysVars.Count >= LegacySaveExporter.DefaultRetailSysVars.Length);
+        Assert.Equal(1, imported.State.SysVars[0]);
+        Assert.Equal(8, imported.State.SysVars[1]);
+        Assert.Equal(2000, imported.State.SysVars[2]);
+        Assert.Equal(512, imported.State.SysVars[3]);
+        Assert.Equal(240, imported.State.SysVars[4]);
+        Assert.Equal(1, imported.State.SysVars[6]);
+        Assert.Equal(2, imported.State.SysVars[7]);
+    }
+
+    [Theory]
+    [InlineData(SaveFormatIds.SteamWolf)]
+    [InlineData(SaveFormatIds.DlsiteWolf)]
+    public void WolfExport_NativeJsonSave_BackfillsBitmapSysVarsPostLoadAndWindowKindWithoutMutatingSource(string formatId)
+    {
+        string tempDir = AuditTestFixtures.CreateTempDir("wolf_export_native_json_compat");
+        try
+        {
+            GameDatabase? db = GameDatabase.Load(WriteSyntheticDatabaseJson(tempDir));
+            Assert.NotNull(db);
+            ISaveFormatAdapter adapter = SaveFormatRegistry.GetById(formatId)!;
+
+            var nativeState = new SaveState
+            {
+                MapId = 1005,
+                MapFile = "SampleMapA.mps",
+                SourceFormat = SaveFormatIds.NativeJson,
+                PlayFrames = 12345,
+                LeaderX = 62,
+                LeaderY = 35,
+                Facing = 2,
+                Vars = new List<int>(new int[800]),
+                SysVars = [1, 0, 0, 512, 240, 0, 0, 0, 0, 0, 0, 0, 0],
+                Part1BitmapWords = null,
+                SelfVars = new List<EventSelfVars>(),
+                Instances =
+                [
+                    new SavedInstance { Id = 1, EventId = 15, Kind = "map", Page = 0, Pc = 18 }
+                ],
+                Pictures =
+                [
+                    new SavedPicture
+                    {
+                        Number = 12050,
+                        Kind = 0,
+                        File = "SystemFile/WindowBase.png",
+                        Args = [0, 1, 1, 1, 255, 512, 288, 100, 0],
+                    },
+                    new SavedPicture
+                    {
+                        Number = -7,
+                        Kind = 0,
+                        File = "cg/bg_01_home_d.jpg",
+                        Args = [0, 0, 0, 0, 255, 0, 0, 100, 0],
+                    },
+                    new SavedPicture
+                    {
+                        Number = 6231,
+                        Kind = 3,
+                        File = "<SQUARE><FRAME>",
+                        Args = [0, 0, 0, 0, 255, 450, 10, 100, 0],
+                    },
+                    new SavedPicture
+                    {
+                        Number = 6200,
+                        Kind = 2,
+                        Text = "\\f[24]19:30",
+                        Args = [0, 0, 0, 0, 255, 140, 7, 100, 0],
+                    },
+                ],
+            };
+            nativeState.Vars[0] = 1;
+            nativeState.Vars[4] = 19;
+            nativeState.Vars[5] = 30;
+            nativeState.Vars[68] = 1;
+            nativeState.Vars[9] = 1;
+            nativeState.Vars[69] = 1;
+            nativeState.Vars[302] = 1;
+
+            SaveExportResult exported = adapter.Export(nativeState, new SaveExportContext { SlotNumber = 14, Database = db });
+            Assert.True(exported.Ok, exported.Error);
+
+            // Caller SaveState must remain untouched by export normalization.
+            Assert.Single(nativeState.Instances);
+            Assert.Equal(1, nativeState.Vars[302]);
+            Assert.Equal(1, nativeState.Vars[68]);
+            Assert.Equal(1, nativeState.Vars[9]);
+            Assert.Null(nativeState.Part1BitmapWords);
+            Assert.Empty(nativeState.SelfVars);
+            Assert.Equal(0, nativeState.SysVars[1]);
+            Assert.Contains(nativeState.Pictures, p => p.Number == 12050);
+
+            LegacySaveImporter.SlotResult reimp = LegacySaveImporter.ImportBytes(
+                exported.Payload, 14, rejectBadChecksum: true, "SaveData14.sav");
+            Assert.True(reimp.ChecksumOk);
+            Assert.Equal(2, reimp.Recovered.Variables["302"]);
+            Assert.Equal(0, reimp.Recovered.Variables["68"]);
+            Assert.Equal(0, reimp.Recovered.Variables["9"]);
+            Assert.True(reimp.Recovered.Part1BitmapWords.Length >= LegacySaveExporter.DefaultSampleMapAPart1BitmapWords.Length);
+            int nonZeroBitmapWords = 0;
+            for (int i = 0; i < LegacySaveExporter.DefaultSampleMapAPart1BitmapWords.Length; i++)
+            {
+                Assert.Equal(LegacySaveExporter.DefaultSampleMapAPart1BitmapWords[i], reimp.Recovered.Part1BitmapWords[i]);
+                if (reimp.Recovered.Part1BitmapWords[i] != 0) nonZeroBitmapWords++;
+            }
+            Assert.Equal(89, nonZeroBitmapWords);
+
+            SaveImportResult reimpState = adapter.Import(
+                exported.Payload, new SaveImportContext { SlotIndex = 14, FileName = "SaveData14.sav" });
+            Assert.True(reimpState.Ok, reimpState.Error);
+            SaveState decoded = reimpState.State!;
+            Assert.Equal(8, decoded.SysVars[1]);
+            Assert.Equal(2000, decoded.SysVars[2]);
+            Assert.Equal(512, decoded.SysVars[3]);
+            Assert.Equal(240, decoded.SysVars[4]);
+            Assert.Equal(1, decoded.SysVars[6]);
+            Assert.Equal(2, decoded.SysVars[7]);
+            Assert.Contains(decoded.SelfVars, s => s.Id == 0 && s.NumMap != null && s.NumMap.TryGetValue(100, out int v) && v == 1);
+            Assert.DoesNotContain(decoded.Pictures, p => p.Number == 12050);
+
+            SavedPicture bg = Assert.Single(decoded.Pictures, p => p.Number == -7);
+            Assert.Equal(0, bg.Kind);
+            Assert.True(bg.Args[1] >= 1 && bg.Args[2] >= 1 && bg.Args[3] >= 1);
+
+            SavedPicture win = Assert.Single(decoded.Pictures, p => p.Number == 6231);
+            Assert.Equal(4, win.Kind);
+            Assert.Equal("<SQUARE><FRAME>", win.File);
+            Assert.True(win.Args[1] >= 1 && win.Args[2] >= 1 && win.Args[3] >= 1);
+
+            SavedPicture txt = Assert.Single(decoded.Pictures, p => p.Number == 6200);
+            Assert.Equal(2, txt.Kind);
+            Assert.True(txt.Args[1] >= 1 && txt.Args[2] >= 1 && txt.Args[3] >= 1);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(SaveFormatIds.SteamWolf)]
+    [InlineData(SaveFormatIds.DlsiteWolf)]
+    public void WolfExport_RetailSaveWithExistingBitmap_PreservesCustomBitmapWords(string formatId)
+    {
+        string tempDir = AuditTestFixtures.CreateTempDir("wolf_export_preserve_bitmap");
+        try
+        {
+            GameDatabase? db = GameDatabase.Load(WriteSyntheticDatabaseJson(tempDir));
+            Assert.NotNull(db);
+            ISaveFormatAdapter adapter = SaveFormatRegistry.GetById(formatId)!;
+
+            var customBitmap = new uint[200];
+            customBitmap[0] = 0x12345678u;
+            customBitmap[7] = 0x9ABCDEF0u;
+            var retailState = SampleState(2);
+            retailState.SourceFormat = formatId;
+            retailState.Part1BitmapWords = customBitmap;
+            retailState.Pictures =
+            [
+                new SavedPicture
+                {
+                    Number = -7,
+                    Kind = 0,
+                    File = "cg/bg_01_home_f.jpg",
+                    Args = [0, 1, 1, 1, 255, 0, 0, 100, 0],
+                },
+            ];
+
+            SaveExportResult exported = adapter.Export(retailState, new SaveExportContext { SlotNumber = 2, Database = db });
+            Assert.True(exported.Ok, exported.Error);
+            LegacySaveImporter.SlotResult reimp = LegacySaveImporter.ImportBytes(
+                exported.Payload, 2, rejectBadChecksum: true, "SaveData02.sav");
+            Assert.True(reimp.ChecksumOk);
+            Assert.Equal(0x12345678u, reimp.Recovered.Part1BitmapWords[0]);
+            Assert.Equal(0x9ABCDEF0u, reimp.Recovered.Part1BitmapWords[7]);
+            Assert.Contains(reimp.Recovered.PictureStates, p => p.Number == -7 && p.File == "cg/bg_01_home_f.jpg");
         }
         finally
         {

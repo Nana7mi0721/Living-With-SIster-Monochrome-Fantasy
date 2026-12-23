@@ -126,6 +126,86 @@ public static class SaveMigrator
         return false;
     }
 
+    private static bool HasPictureSlot(IReadOnlyList<SavedPicture>? pictures, int slot)
+    {
+        if (pictures == null) return false;
+        for (int i = 0; i < pictures.Count; i++)
+        {
+            if (pictures[i]?.Number == slot) return true;
+        }
+        return false;
+    }
+
+    private static SavedPicture BuildScenePicture(int number, string file, int opacity, int x, int y) => new()
+    {
+        Number = number,
+        Kind = 0,
+        Action = 0,
+        File = file,
+        Text = "",
+        Anchor = 0,
+        Args = [0, 1, 1, 1, opacity, x, y, 100, 0]
+    };
+
+    /// <summary>
+    /// Populate the retail late-night bedroom backdrop, dark shade, and sub-buttons matching
+    /// CE328 pc=820 and CE331 pc=3..16 so coroutine-less late-night imports (whose CE325 exits
+    /// early when v64 == 1) render cleanly on both LWSMF and exported retail WOLF .sav files.
+    /// </summary>
+    private static void PopulateLateNightBedroomPictures(SaveState state)
+    {
+        state.Pictures ??= new List<SavedPicture>();
+        var pics = state.Pictures;
+        if (!HasPictureSlot(pics, -7))
+            pics.Add(BuildScenePicture(-7, "cg/bg_01_home_f.jpg", 255, 0, 0));
+        if (!HasPictureSlot(pics, -1))
+            pics.Add(BuildScenePicture(-1, "cg/blackscreen.jpg", 128, 0, 36));
+        if (!HasPictureSlot(pics, 6000))
+            pics.Add(BuildScenePicture(6000, "hscene/header_bar.jpg", 255, 0, 4));
+        int v545 = state.Vars != null && state.Vars.Count > 545 ? state.Vars[545] : 0;
+        if (v545 == 0)
+        {
+            if (!HasPictureSlot(pics, 107))
+                pics.Add(BuildScenePicture(107, "Picture/sub_button01.png", 255, 20, 505));
+            if (!HasPictureSlot(pics, 108))
+                pics.Add(BuildScenePicture(108, "Picture/sub_button02.png", 255, 20, 430));
+            if (!HasPictureSlot(pics, 109))
+                pics.Add(BuildScenePicture(109, "Picture/sub_button03.png", 255, 950, 430));
+            int v334 = state.Vars != null && state.Vars.Count > 334 ? state.Vars[334] : 0;
+            if (v334 >= 1 && !HasPictureSlot(pics, 110))
+                pics.Add(BuildScenePicture(110, "Picture/sub_button04.png", 255, 950, 505));
+        }
+    }
+
+    private static void ClearTransientBedroomMenuVars(List<int> vars)
+    {
+        // Clear transient menu/sleep-confirm/UI-lock flags so coroutine-less HBOX bedroom
+        // landings enter free roam instead of triggering Ev4 (CE327->CE328) or blocking clicks.
+        ReadOnlySpan<int> transientIds = [9, 25, 26, 57, 63, 67, 68, 304, 464];
+        for (int i = 0; i < transientIds.Length; i++)
+        {
+            int idx = transientIds[i];
+            if (idx < vars.Count) vars[idx] = 0;
+        }
+    }
+
+    /// <summary>
+    /// True when loading a coroutine-less SampleMapA late-night idle state (v64 >= 1, v62 == 0,
+    /// v65 == 0) whose picture list lacks the live HUD clock text (#6200) and needs CE331 to draw
+    /// the header stats via CE232(1).
+    /// </summary>
+    internal static bool NeedsLateNightHudRefresh(SaveState state)
+    {
+        bool isSampleMapA = state.MapId == 1005
+            || string.Equals(state.MapFile, "SampleMapA.mps", StringComparison.OrdinalIgnoreCase);
+        if (!isSampleMapA || state.Instances.Count > 0) return false;
+        if (state.Vars == null || state.Vars.Count <= 65) return false;
+        return state.Vars[62] == 0
+            && state.Vars[64] >= 1
+            && state.Vars[65] == 0
+            && !HasPictureSlot(state.Pictures, 6200);
+    }
+
     /// <summary>Apply retail post-load var[302] = 2 trigger when loading a coroutine-less SampleMapA save.</summary>
     public static void ApplyRetailPostLoadTriggerIfNeeded(SaveState state, SaveAuditReport? report = null)
     {
@@ -141,20 +221,37 @@ public static class SaveMigrator
             {
                 while (state.Vars.Count <= 302) state.Vars.Add(0);
             }
-            if (lacksScenePictures && state.Vars != null && state.Vars.Count > 302)
+            if (state.Vars != null && state.Vars.Count > 302)
             {
                 int v62 = state.Vars[62];
                 int v64 = state.Vars[64];
                 int v65 = state.Vars[65];
                 int v69 = state.Vars[69];
-                // SampleMapA Ev3 delegates bedroom redraw to CE325, which only renders when v64==0, v65==0, v69==1.
-                // When v62 != 0 (active late-night mischief H-scene), Ev9..Ev39 redraw the H-scene automatically
-                // and Ev23/Ev37 require v64 >= 1, so preserve v64/v65/v69 instead of overlaying the night bedroom.
-                if (v62 == 0 && (isHbox || (v64 == 0 && v65 == 0 && v69 == 0)))
+                if (v62 == 0 && v64 >= 1 && v65 == 0)
                 {
+                    // Late-night bedroom idle: CE325 exits early whenever v64 == 1, so preserve
+                    // v64 >= 1 and v69 = 1 while seeding the CE328/CE331 backdrop + dark overlay.
+                    state.Vars[65] = 0;
+                    state.Vars[69] = 1;
+                    if (state.Vars.Count > 107) state.Vars[107] = 0;
+                    if (state.Vars.Count > 467) state.Vars[467] = 0;
+                    if (lacksScenePictures)
+                    {
+                        PopulateLateNightBedroomPictures(state);
+                    }
+                }
+                else if (lacksScenePictures && v62 == 0 && (isHbox || (v64 == 0 && v65 == 0 && v69 == 0)))
+                {
+                    // Evening bedroom landing: SampleMapA Ev3 delegates redraw to CE325, which
+                    // renders only when v64 == 0, v65 == 0, v69 == 1. Active mischief H-scenes
+                    // (v62 != 0) are left untouched so Ev9..Ev39 / Ev23 / Ev37 resume intact.
                     state.Vars[64] = 0;
                     state.Vars[65] = 0;
                     state.Vars[69] = 1;
+                }
+                if (isHbox && v62 == 0)
+                {
+                    ClearTransientBedroomMenuVars(state.Vars);
                 }
             }
             EnsureSampleMapAIntroCompleted(state);

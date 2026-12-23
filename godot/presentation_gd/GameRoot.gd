@@ -6,6 +6,8 @@ extends Control
 const STEP := 1.0 / 60.0
 const MAX_STEPS_PER_FRAME := 8
 const MAX_TRANSITION_FREEZE_FRAMES := 180
+const MAX_LOAD_CURTAIN_FRAMES := 30
+const LOAD_CURTAIN_FADE_FRAMES := 6
 const SetupWizardScript := preload("res://presentation_gd/SetupWizard.gd")
 const MobileDataBootstrapScript := preload("res://presentation_gd/MobileDataBootstrap.gd")
 const BootSplashOverlayScript := preload("res://presentation_gd/BootSplashOverlay.gd")
@@ -196,6 +198,10 @@ var _transition_elapsed := 0
 var _prev_transition_alpha := 0.0
 var _curr_transition_alpha := 0.0
 var _transition_finalize_pending := false
+var _load_curtain_rect: ColorRect = null
+var _load_curtain_active := false
+var _load_curtain_frames := 0
+var _load_curtain_fade_frames := 0
 var _boot_splash: Control = null
 var _boot_splash_fading: Control = null
 
@@ -417,6 +423,15 @@ func _start_game(staged: bool = false) -> void:
 	_transition_freeze_rect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_transition_freeze_rect.visible = false
 	add_child(_transition_freeze_rect)
+
+	_load_curtain_rect = ColorRect.new()
+	_load_curtain_rect.name = "LoadCurtain"
+	_load_curtain_rect.z_index = 61
+	_load_curtain_rect.color = Color(0, 0, 0, 1)
+	_load_curtain_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_load_curtain_rect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_load_curtain_rect.visible = false
+	add_child(_load_curtain_rect)
 
 	message = MessageWindow.new(assets)
 	stage.layer(PictureStage.LAYER_MESSAGE_FRAME).add_child(message)
@@ -761,7 +776,7 @@ func _can_use_low_processor_mode(allow_headless: bool = false) -> bool:
 		return false
 	if auto_advance or _modal_window_open():
 		return false
-	if _transition_frames > 0 or _transition_freeze_active:
+	if _transition_frames > 0 or _transition_freeze_active or _load_curtain_active or _load_curtain_fade_frames > 0:
 		return false
 	if _boot_splash_fading != null:
 		if is_instance_valid(_boot_splash_fading) and not _boot_splash_fading.is_queued_for_deletion():
@@ -1125,6 +1140,7 @@ func advance_frame() -> void:
 		stage.set_defer_render(false)
 	_sync_screen_tint()
 	_tick_transition()
+	_tick_load_curtain()
 	if _clean_scene_image != null and not _system_ui_visible():
 		_clean_scene_image = null
 	if _use_packed_vm_bridge:
@@ -1529,6 +1545,52 @@ func _clear_transition_overlays() -> void:
 		_transition_freeze_rect.modulate.a = 0.0
 		_transition_freeze_rect.visible = false
 		_transition_freeze_rect.texture = null
+
+
+func is_load_curtain_visible() -> bool:
+	return _load_curtain_rect != null and _load_curtain_rect.visible
+
+
+func _clear_load_curtain() -> void:
+	_load_curtain_active = false
+	_load_curtain_frames = 0
+	_load_curtain_fade_frames = 0
+	if _load_curtain_rect != null:
+		_load_curtain_rect.color.a = 0.0
+		_load_curtain_rect.visible = false
+
+
+func _maybe_arm_load_curtain() -> void:
+	if _load_curtain_rect == null or stage == null or vm == null:
+		return
+	if stage.has_visible_scene_picture():
+		return
+	if vm.GetVar(302) != 2:
+		return
+	_load_curtain_active = true
+	_load_curtain_frames = 0
+	_load_curtain_fade_frames = 0
+	_load_curtain_rect.color = Color(0, 0, 0, 1.0)
+	_load_curtain_rect.visible = true
+
+
+func _tick_load_curtain() -> void:
+	if _load_curtain_active:
+		_load_curtain_frames += 1
+		var scene_ready := stage != null and stage.has_visible_scene_picture()
+		if scene_ready or _load_curtain_frames >= MAX_LOAD_CURTAIN_FRAMES:
+			_load_curtain_active = false
+			if _load_curtain_rect == null or _is_headless() or LOAD_CURTAIN_FADE_FRAMES <= 0:
+				_clear_load_curtain()
+			else:
+				_load_curtain_fade_frames = LOAD_CURTAIN_FADE_FRAMES
+		return
+	if _load_curtain_fade_frames > 0:
+		_load_curtain_fade_frames -= 1
+		if _load_curtain_fade_frames <= 0:
+			_clear_load_curtain()
+		elif _load_curtain_rect != null:
+			_load_curtain_rect.color.a = float(_load_curtain_fade_frames) / float(LOAD_CURTAIN_FADE_FRAMES)
 
 
 ## Battle two-step touch gate: keep single taps hover-only unless hitting an active action slot.
@@ -2246,6 +2308,7 @@ func _on_session_map(map_id: int, leader_x: int, leader_y: int) -> void:
 	if overlays != null:
 		overlays.hide_bg_resume_banner()
 	_clear_transition_overlays()
+	_clear_load_curtain()
 	_active_speaker = ""
 	_active_msg_pos_mode = _WolfConst.MSG_POS_BOTTOM
 	if message != null:
@@ -2286,6 +2349,7 @@ func _reset_presentation_transient_state() -> void:
 		overlays.close_non_fault_modals()
 		overlays.clear_backlog()
 	_clear_transition_overlays()
+	_clear_load_curtain()
 	_clean_scene_image = null
 	_reset_battle_skill1_prev_visible()
 	if stage != null:
@@ -2304,6 +2368,7 @@ func _on_load_completed() -> void:
 	if overlays != null:
 		overlays.hide_bg_resume_banner()
 	_reset_presentation_transient_state()
+	_maybe_arm_load_curtain()
 	_arm_modal_release_guard()
 	if session != null and bool(session.LoadedFromBackup):
 		status("[SaveBackup] recovered from .bak fallback")
@@ -3132,6 +3197,7 @@ func report_fault(reason: String) -> void:
 	phase = "faulted"
 	_dismiss_boot_splash(0.0)
 	_clear_transition_overlays()
+	_clear_load_curtain()
 	if choice != null:
 		choice.close()
 	if message != null:
@@ -3584,7 +3650,7 @@ func _can_hide_ui_for_cg() -> bool:
 		return false
 	if _modal_window_open() or _save_load_ui_active():
 		return false
-	if _transition_frames > 0 or _transition_freeze_active:
+	if _transition_frames > 0 or _transition_freeze_active or _load_curtain_active or _load_curtain_fade_frames > 0:
 		return false
 	if vm != null and vm.GetVar(340) == 1 and (vm.GetVar(350) == 0 or _battle_action_buttons_visible()):
 		return false
@@ -3928,7 +3994,7 @@ func _is_auto_read_eligible() -> bool:
 		return false
 	if _modal_window_open() or _ui_hidden_for_cg or _save_load_ui_active():
 		return false
-	if _transition_frames > 0 or _transition_freeze_active:
+	if _transition_frames > 0 or _transition_freeze_active or _load_curtain_active or _load_curtain_fade_frames > 0:
 		return false
 	if choice != null and choice.is_open:
 		return false
@@ -4032,7 +4098,7 @@ func _on_drawer_action(action: String) -> void:
 func can_open_quick_ui() -> bool:
 	if faulted or phase in ["boot", "setup", "bootstrap", "failed"]:
 		return false
-	if _transition_frames > 0 or _transition_freeze_active:
+	if _transition_frames > 0 or _transition_freeze_active or _load_curtain_active or _load_curtain_fade_frames > 0:
 		return false
 	return true
 
@@ -4348,7 +4414,7 @@ func _can_present_pending_import_batch() -> bool:
 		return false
 	if _app_paused or _is_boot_splash_blocking():
 		return false
-	if _transition_frames > 0 or _transition_freeze_active:
+	if _transition_frames > 0 or _transition_freeze_active or _load_curtain_active or _load_curtain_fade_frames > 0:
 		return false
 	var picker_owner: String = overlays.pending_picker_owner() if overlays.has_method("pending_picker_owner") else ""
 	if not picker_owner.is_empty() and overlays.has_method("is_blocking_modal_for_picker"):
