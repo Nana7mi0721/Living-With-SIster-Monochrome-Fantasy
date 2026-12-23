@@ -12,6 +12,7 @@
 /godot/.mono/
 /godot/bin/
 /godot/obj/
+/godot/NuGet/
 /godot/build/
 /godot/core_cs.Tests/bin/
 /godot/core_cs.Tests/obj/
@@ -53,6 +54,7 @@ __pycache__/
 /docs/调研/
 /docs/执行计划/
 /docs/review/
+/docs/archive/
 /docs/攻略/
 /docs/攻略文档/
 /游戏示例图片/

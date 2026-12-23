@@ -30,11 +30,8 @@ EXCLUDED_PREFIXES = (
     "work/",
     "dist/",
 )
-EXCLUDED_FILES = {
-    "docs/milestones/lwsmf_session_handoff_edb6e906.md",
-}
 REVIEW_SCAN_EXCLUDED_PREFIXES = (
-    "docs/reviews/",
+    "docs/review/",
     "docs/archive/",
     ".git/",
     ".godot/",
@@ -91,8 +88,6 @@ def lint_decisions(decisions_path: Path) -> list[str]:
 
 
 def _is_excluded_rel(rel_posix: str) -> bool:
-    if rel_posix in EXCLUDED_FILES:
-        return True
     return any(rel_posix.startswith(prefix) for prefix in EXCLUDED_PREFIXES)
 
 
