@@ -376,16 +376,6 @@ func cancel() -> void:
 ## Rows in screen space for hit testing and layout assertions (clipped strictly within rect.end.y).
 func row_rects() -> Array:
 	if not override_rects.is_empty():
-		if is_touch_armed() and _touch_armed_index < override_rects.size() and override_rects[_touch_armed_index] is Rect2:
-			var armed_rect: Rect2 = override_rects[_touch_armed_index]
-			draw_rect(armed_rect, Color(1.0, 0.94, 0.72, 0.16))
-			draw_rect(armed_rect, Color(1.0, 0.92, 0.64, 0.92), false, 2.0)
-			var hint_font := UiSkin.system_ui_bold_font()
-			var hint_text := "再点确认"
-			var hint_w := hint_font.get_string_size(hint_text, HORIZONTAL_ALIGNMENT_LEFT, -1, 13).x
-			var badge := Rect2(armed_rect.end.x - hint_w - 14.0, armed_rect.position.y + maxf(2.0, (armed_rect.size.y - 20.0) * 0.5), hint_w + 10.0, 20.0)
-			draw_rect(badge, Color(0.08, 0.10, 0.14, 0.88))
-			draw_string(hint_font, Vector2(badge.position.x + 5.0, badge.position.y + 15.0), hint_text, HORIZONTAL_ALIGNMENT_LEFT, -1, 13, Color(1.0, 0.92, 0.64, 1.0))
 		return override_rects
 	var rects: Array = []
 	var visible := _visible_indices()

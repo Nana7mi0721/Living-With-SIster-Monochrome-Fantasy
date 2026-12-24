@@ -6054,6 +6054,26 @@ func _test_mobile_ux_settings_double_tap_and_title_save_delete(script: GDScript,
 	if picked[0] != 1 or root.choice.is_open:
 		failures.append("second touch tap within 80..2000ms on armed row must confirm row 1 (got %d)" % picked[0])
 
+	# Armed override_rects hit-testing outside _draw() must stay pure and confirm cleanly on second tap.
+	picked[0] = -99
+	root._modal_release_guard = false
+	root.choice.open(PackedStringArray(["标题项A", "标题项B"]), Vector2(512.0, 288.0), true, 0)
+	var override_boxes := [Rect2(120.0, 120.0, 220.0, 44.0), Rect2(120.0, 180.0, 220.0, 44.0)]
+	root.choice.set_override_rects(override_boxes)
+	root.choice.clock_msec_override = 4000
+	root.router.last_input_source = "touch"
+	root.router.hover_position = (override_boxes[0] as Rect2).get_center()
+	root._on_action()
+	if picked[0] != -99 or not root.choice.is_touch_armed(4050) or root.choice.touch_armed_index() != 0:
+		failures.append("override_rects first touch tap with double-tap enabled must arm row 0 without confirming")
+	var armed_override_rects: Array = root.choice.row_rects()
+	if armed_override_rects.size() != 2 or not root.choice.hits_any_row((override_boxes[0] as Rect2).get_center()):
+		failures.append("armed override_rects hit-testing must return override rects cleanly outside _draw()")
+	root.choice.clock_msec_override = 4200
+	root._on_action()
+	if picked[0] != 0 or root.choice.is_open:
+		failures.append("override_rects second touch tap within confirm window must confirm row 0 (got %d)" % picked[0])
+
 	# Mouse click confirms immediately on first click even when touch_choice_double_tap=true.
 	picked[0] = -99
 	root._modal_release_guard = false
