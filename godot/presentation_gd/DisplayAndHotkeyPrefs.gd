@@ -6,10 +6,11 @@ extends RefCounted
 const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive.gd")
 
 const SCALE_MODES: Array[String] = ["Integer", "Fit-Nearest", "Fit-Linear"]
-const ALL_FPS_TIERS: Array[int] = [120, 90, 60, 30, 15]
+const ALL_FPS_TIERS: Array[int] = [120, 90, 80, 60, 30, 15]
 const FPS_TIER_LABELS: Dictionary = {
 	120: "极高 (120 fps)",
 	90: "高刷 (90 fps)",
+	80: "高刷 (80 fps)",
 	60: "高 (60 fps)",
 	30: "中 (30 fps)",
 	15: "低 (15 fps)",
@@ -17,6 +18,8 @@ const FPS_TIER_LABELS: Dictionary = {
 const PERF_FPS_LEVELS: Array[int] = [60, 30, 15]
 const PERF_FPS_LABELS: Array[String] = ["高 (60 fps)", "中 (30 fps)", "低 (15 fps)"]
 const REFRESH_RATE_TOLERANCE_HZ := 1.5
+const IOS_PROMOTION_MIN_HZ := 119.5
+const ANDROID_120_MIN_HZ := 119.5
 const REFRESH_POLL_EVERY_N_TICKS := 4
 const AUTO_READ_SPEED_LABELS: Array[String] = ["慢", "中", "快"]
 const GAMEPAD_SENS_LEVELS: Array[float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
@@ -60,7 +63,28 @@ var refresh_rate_override_hz: float = -1.0:
 	set(value):
 		refresh_rate_override_hz = value
 		_invalidate_target_fps_cache()
-var platform_mobile_override := -1
+var screen_refresh_rate_override_hz: float = -1.0:
+	set(value):
+		screen_refresh_rate_override_hz = value
+		_invalidate_target_fps_cache()
+var platform_mobile_override := -1:
+	set(value):
+		platform_mobile_override = value
+		_invalidate_target_fps_cache()
+var platform_kind_override: String = "":
+	set(value):
+		platform_kind_override = value
+		_invalidate_target_fps_cache()
+var android_plugin_override: Object = null:
+	set(value):
+		android_plugin_override = value
+		_cached_supported_hz = PackedFloat32Array()
+		_last_android_applied_fps = -1
+		_invalidate_target_fps_cache()
+var ios_refresh_bridge_override: Object = null:
+	set(value):
+		ios_refresh_bridge_override = value
+		_invalidate_target_fps_cache()
 var show_title_fps := false
 var title_fps_timer := 0.0
 var last_safe_area := Rect2i()
@@ -70,6 +94,8 @@ var _last_refresh_hz: float = -1.0:
 	set(value):
 		_last_refresh_hz = value
 		_invalidate_target_fps_cache()
+var _cached_supported_hz := PackedFloat32Array()
+var _last_android_applied_fps: int = -1
 var _refresh_poll_tick := 0
 var _applied_vsync_mode := -1
 var _effective_target_fps_cache: int = 0
@@ -114,7 +140,23 @@ static func is_windows_platform() -> bool:
 	return OS.has_feature("windows") or OS.get_name() == "Windows"
 
 
+func effective_platform_kind() -> String:
+	if not platform_kind_override.is_empty():
+		return platform_kind_override
+	if platform_mobile_override == 0:
+		return "desktop"
+	if OS.has_feature("ios"):
+		return "ios"
+	if OS.has_feature("android"):
+		return "android"
+	if platform_mobile_override == 1:
+		return "android"
+	return "desktop"
+
+
 func is_mobile_effective() -> bool:
+	if not platform_kind_override.is_empty():
+		return platform_kind_override == "android" or platform_kind_override == "ios"
 	if platform_mobile_override >= 0:
 		return platform_mobile_override == 1
 	return is_mobile_platform()
@@ -124,7 +166,79 @@ func default_low_power_idle_throttle() -> bool:
 	return is_mobile_effective()
 
 
-static func available_fps_tiers(refresh_hz: float) -> Array[int]:
+static func parse_supported_refresh_rates(raw: Variant) -> PackedFloat32Array:
+	var vals: Array[float] = []
+	if raw is PackedFloat32Array:
+		for v in raw:
+			if is_finite(v) and v > 0.0:
+				vals.append(float(v))
+	elif raw is PackedFloat64Array:
+		for v in raw:
+			if is_finite(v) and v > 0.0:
+				vals.append(float(v))
+	elif raw is Array:
+		for item in raw:
+			if item is float or item is int:
+				var f := float(item)
+				if is_finite(f) and f > 0.0:
+					vals.append(f)
+	elif raw is String:
+		var s := (raw as String).strip_edges()
+		if s.begins_with("["):
+			var parsed: Variant = JSON.parse_string(s)
+			if parsed is Array:
+				return parse_supported_refresh_rates(parsed)
+		elif not s.is_empty():
+			for tok in s.split(",", false):
+				var t := tok.strip_edges()
+				if t.is_valid_float():
+					var f := float(t)
+					if is_finite(f) and f > 0.0:
+						vals.append(f)
+	vals.sort()
+	vals.reverse()
+	var out := PackedFloat32Array()
+	for v in vals:
+		if out.is_empty() or absf(out[out.size() - 1] - v) > 0.15:
+			out.append(v)
+	return out
+
+
+static func available_fps_tiers(
+		refresh_hz: float,
+		platform_kind: String = "desktop",
+		supported_hz: PackedFloat32Array = PackedFloat32Array()
+	) -> Array[int]:
+	if platform_kind == "ios":
+		var max_hz := refresh_hz if (is_finite(refresh_hz) and refresh_hz > 0.0) else 0.0
+		for hz in supported_hz:
+			if is_finite(hz) and hz > max_hz:
+				max_hz = hz
+		if max_hz >= IOS_PROMOTION_MIN_HZ:
+			return [120, 80, 60, 30, 15]
+		return [60, 30, 15]
+	if platform_kind == "android" and not supported_hz.is_empty():
+		var has_valid := false
+		var has_120 := false
+		var has_90 := false
+		for hz in supported_hz:
+			if not is_finite(hz) or hz <= 0.0:
+				continue
+			has_valid = true
+			if absf(hz - 120.0) <= REFRESH_RATE_TOLERANCE_HZ or hz >= ANDROID_120_MIN_HZ:
+				has_120 = true
+			if absf(hz - 90.0) <= REFRESH_RATE_TOLERANCE_HZ:
+				has_90 = true
+		if has_valid:
+			var tiers: Array[int] = []
+			if has_120:
+				tiers.append(120)
+			if has_90:
+				tiers.append(90)
+			tiers.append(60)
+			tiers.append(30)
+			tiers.append(15)
+			return tiers
 	if not is_finite(refresh_hz) or refresh_hz <= 0.0:
 		return [60, 30, 15]
 	if refresh_hz >= 120.0 - REFRESH_RATE_TOLERANCE_HZ:
@@ -134,8 +248,13 @@ static func available_fps_tiers(refresh_hz: float) -> Array[int]:
 	return [60, 30, 15]
 
 
-static func clamp_target_fps_to_refresh(preferred_fps: int, refresh_hz: float) -> int:
-	var tiers := available_fps_tiers(refresh_hz)
+static func clamp_target_fps_to_refresh(
+		preferred_fps: int,
+		refresh_hz: float,
+		platform_kind: String = "desktop",
+		supported_hz: PackedFloat32Array = PackedFloat32Array()
+	) -> int:
+	var tiers := available_fps_tiers(refresh_hz, platform_kind, supported_hz)
 	var normalized := preferred_fps if preferred_fps in ALL_FPS_TIERS else 60
 	if normalized in tiers:
 		return normalized
@@ -331,16 +450,86 @@ func load_hotkeys(settings_path: String = HOTKEYS_SETTINGS_PATH) -> void:
 	hotkeys = parsed
 
 
-## Windows screen_get_refresh_rate() runs QueryDisplayConfig/EnumDisplayMonitors, so the OS is
-## sampled only on explicit refresh/poll and cached for per-frame target_fps/perf_label callers.
-func _sample_refresh_rate_hz() -> float:
-	if is_finite(refresh_rate_override_hz) and refresh_rate_override_hz > 0.0:
-		return refresh_rate_override_hz
+# Godot 4 JNISingleton reports false for @UsedByGodot methods in has_method().
+static func _plugin_can_call(obj: Object, method_name: String) -> bool:
+	if obj == null:
+		return false
+	if obj.get_class() == "JNISingleton" or obj.is_class("JNISingleton"):
+		return true
+	return obj.has_method(method_name)
+
+
+func _get_android_refresh_plugin() -> Object:
+	if android_plugin_override != null:
+		return android_plugin_override
+	if effective_platform_kind() != "android":
+		return null
+	if Engine.has_singleton("LwsmfAndroidImporter"):
+		return Engine.get_singleton("LwsmfAndroidImporter")
+	return null
+
+
+func query_supported_refresh_rates() -> PackedFloat32Array:
+	if effective_platform_kind() != "android" and android_plugin_override == null:
+		_cached_supported_hz = PackedFloat32Array()
+		return _cached_supported_hz
+	var plugin := _get_android_refresh_plugin()
+	if _plugin_can_call(plugin, "getSupportedRefreshRates"):
+		var raw: Variant = plugin.call("getSupportedRefreshRates")
+		_cached_supported_hz = parse_supported_refresh_rates(raw)
+		return _cached_supported_hz
+	_cached_supported_hz = PackedFloat32Array()
+	return _cached_supported_hz
+
+
+func supported_refresh_rates_hz() -> PackedFloat32Array:
+	if effective_platform_kind() != "android" and android_plugin_override == null:
+		return PackedFloat32Array()
+	if _cached_supported_hz.is_empty():
+		return query_supported_refresh_rates()
+	return _cached_supported_hz
+
+
+func _query_ios_max_refresh_rate_hz() -> float:
+	if ios_refresh_bridge_override != null and ios_refresh_bridge_override.has_method("GetMaxSupportedRefreshRateHz"):
+		var hz := float(ios_refresh_bridge_override.call("GetMaxSupportedRefreshRateHz"))
+		if is_finite(hz) and hz > 0.0:
+			return hz
+	return 0.0
+
+
+func raw_screen_refresh_rate_hz() -> float:
+	if is_finite(screen_refresh_rate_override_hz) and screen_refresh_rate_override_hz > 0.0:
+		return screen_refresh_rate_override_hz
 	if is_headless():
 		return 60.0
 	var screen := DisplayServer.window_get_current_screen()
 	var hz := DisplayServer.screen_get_refresh_rate(screen)
 	return hz if (is_finite(hz) and hz > 0.0) else 60.0
+
+
+## Windows screen_get_refresh_rate() runs QueryDisplayConfig/EnumDisplayMonitors, so the OS is
+## sampled only on explicit refresh/poll and cached for per-frame target_fps/perf_label callers.
+## On Android LTPO screens, prefer the plugin's hardware mode ceiling so idle downclocking
+## never clamps an active 90/120 fps preference back down to 60 fps.
+func _sample_refresh_rate_hz() -> float:
+	if is_finite(refresh_rate_override_hz) and refresh_rate_override_hz > 0.0:
+		return refresh_rate_override_hz
+	var kind := effective_platform_kind()
+	var screen_hz := raw_screen_refresh_rate_hz()
+	if kind == "android":
+		var rates := query_supported_refresh_rates()
+		if not rates.is_empty():
+			var max_hz := rates[0]
+			for r in rates:
+				if r > max_hz:
+					max_hz = r
+			return maxf(max_hz, screen_hz)
+	elif kind == "ios":
+		var ios_hz := _query_ios_max_refresh_rate_hz()
+		if is_finite(ios_hz) and ios_hz > 0.0:
+			return maxf(ios_hz, screen_hz)
+	return screen_hz
 
 
 func update_refresh_rate_cache() -> float:
@@ -357,7 +546,11 @@ func current_refresh_rate_hz() -> float:
 
 
 func available_tiers_for_current_screen() -> Array[int]:
-	return available_fps_tiers(current_refresh_rate_hz())
+	return available_fps_tiers(
+		current_refresh_rate_hz(),
+		effective_platform_kind(),
+		supported_refresh_rates_hz()
+	)
 
 
 ## The target tier and its label are read every frame, so both are cached until a
@@ -375,7 +568,12 @@ func effective_target_fps() -> int:
 	if _effective_target_fps_cache > 0:
 		return _effective_target_fps_cache
 	var refresh_hz := current_refresh_rate_hz()
-	_effective_target_fps_cache = clamp_target_fps_to_refresh(preferred_target_fps, refresh_hz)
+	_effective_target_fps_cache = clamp_target_fps_to_refresh(
+		preferred_target_fps,
+		refresh_hz,
+		effective_platform_kind(),
+		supported_refresh_rates_hz()
+	)
 	return _effective_target_fps_cache
 
 
@@ -491,9 +689,36 @@ func gamepad_sensitivity_label() -> String:
 	return _gamepad_sensitivity_label_cache
 
 
-func apply_performance_tier(win_pacer_available: bool = true) -> Dictionary:
+func reset_android_applied_frame_rate() -> void:
+	_last_android_applied_fps = -1
+
+
+func sync_android_target_frame_rate(target: int, force: bool = false) -> bool:
+	if effective_platform_kind() != "android" and android_plugin_override == null:
+		return false
+	if not force and _last_android_applied_fps == target:
+		return false
+	var plugin := _get_android_refresh_plugin()
+	if not _plugin_can_call(plugin, "setTargetFrameRate"):
+		return false
+	var applied := bool(plugin.call("setTargetFrameRate", target))
+	if applied:
+		_last_android_applied_fps = target
+	return applied
+
+
+func apply_performance_tier(win_pacer_available: bool = true, force_native_refresh_sync: bool = false) -> Dictionary:
 	if is_headless():
+		var headless_refresh := update_refresh_rate_cache()
 		_sync_legacy_perf_tier()
+		if android_plugin_override != null:
+			var headless_target := clamp_target_fps_to_refresh(
+				preferred_target_fps,
+				headless_refresh,
+				effective_platform_kind(),
+				supported_refresh_rates_hz()
+			)
+			sync_android_target_frame_rate(headless_target, force_native_refresh_sync)
 		_active_pacing_policy = {
 			"vsync_mode": DisplayServer.VSYNC_ENABLED,
 			"engine_max_fps": 0,
@@ -506,7 +731,12 @@ func apply_performance_tier(win_pacer_available: bool = true) -> Dictionary:
 	var refresh_hz := update_refresh_rate_cache()
 	_last_screen_id = screen
 	_sync_legacy_perf_tier()
-	var target := clamp_target_fps_to_refresh(preferred_target_fps, refresh_hz)
+	var target := clamp_target_fps_to_refresh(
+		preferred_target_fps,
+		refresh_hz,
+		effective_platform_kind(),
+		supported_refresh_rates_hz()
+	)
 	var exclusive_fs := DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_EXCLUSIVE_FULLSCREEN
 	var policy := compute_frame_pacing_policy(
 		target,
@@ -525,6 +755,7 @@ func apply_performance_tier(win_pacer_available: bool = true) -> Dictionary:
 		DisplayServer.window_set_vsync_mode(desired_vsync)
 		_applied_vsync_mode = desired_vsync
 	Engine.max_fps = int(policy["engine_max_fps"])
+	sync_android_target_frame_rate(target, force_native_refresh_sync)
 	return _active_pacing_policy
 
 

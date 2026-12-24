@@ -1725,4 +1725,182 @@ public sealed class SaveCompatibilityTests
             Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    private sealed class CapturingSessionView : IGameSessionView
+    {
+        public int ShownMapId { get; private set; } = -1;
+        public List<SavedPicture> LivePictures { get; } = new();
+        public List<SavedAudio> LiveAudio { get; } = new();
+        public string LastStatus { get; private set; } = "";
+        public Action<int>? OnShowMap { get; set; }
+
+        public void SetStatus(string line) => LastStatus = line;
+        public void SetMapHud(int x, int y, string text) { }
+        public void ShowMap(MapDefinition map, MapRuntime runtime, int leaderX, int leaderY)
+        {
+            ShownMapId = map.Id;
+            OnShowMap?.Invoke(map.Id);
+        }
+        public void ShowMessage(string text, int face) { }
+        public void HideMessage() { }
+        public void ShowChoices(string[] options, int selected) { }
+        public void HideChoices() { }
+        public void ClearPictures() => LivePictures.Clear();
+        public void RestorePictures(IReadOnlyList<SavedPicture> pictures)
+        {
+            LivePictures.Clear();
+            LivePictures.AddRange(pictures);
+        }
+        public IReadOnlyList<SavedPicture> SnapshotPictures() => new List<SavedPicture>(LivePictures);
+        public IReadOnlyList<SavedAudio> SnapshotAudio() => new List<SavedAudio>(LiveAudio);
+        public void RestoreAudio(IReadOnlyList<SavedAudio> audio)
+        {
+            LiveAudio.Clear();
+            LiveAudio.AddRange(audio);
+        }
+        public bool HasMessage => false;
+        public string MessageText => "";
+    }
+
+    [Fact]
+    public void GameSession_FailedOrFaultingLoad_RollsBackLiveStateAndSlotPrefetchPrioritizesVisible()
+    {
+        string tempDir = AuditTestFixtures.CreateTempDir("session_rollback_prefetch");
+        try
+        {
+            ProgramLoader.ClearCache();
+            string programsPath = Path.Combine(tempDir, "programs.json");
+            File.WriteAllText(programsPath, """
+            {
+              "common_events": [
+                {
+                  "id": 1,
+                  "title": "IdleCE",
+                  "slots": [ { "op": 172, "params": [], "strings": [] } ]
+                },
+                {
+                  "id": 2,
+                  "title": "FaultCE",
+                  "slots": [ { "op": 999, "params": [], "strings": [] } ]
+                }
+              ],
+              "maps": [
+                {
+                  "id": 1,
+                  "file": "Map001.mps",
+                  "name": "SafeMap",
+                  "width": 10,
+                  "height": 10,
+                  "tileset_id": 0,
+                  "events": []
+                },
+                {
+                  "id": 2,
+                  "file": "Map002.mps",
+                  "name": "FaultMap",
+                  "width": 10,
+                  "height": 10,
+                  "tileset_id": 0,
+                  "events": [
+                    {
+                      "id": 1,
+                      "page": 0,
+                      "page_count": 1,
+                      "trigger": 1,
+                      "stats": { "real_instructions": 1 },
+                      "slots": [ { "op": 999, "params": [], "strings": [] } ]
+                    }
+                  ]
+                }
+              ]
+            }
+            """);
+
+            string saveDir = Path.Combine(tempDir, "saves");
+            Directory.CreateDirectory(saveDir);
+            string slot1Path = Path.Combine(saveDir, "save_01.json");
+
+            var vm = new TestVmSession();
+            foreach (Program ce in ProgramLoader.LoadCommonEvents(programsPath).Values)
+                vm.Vm.RegisterProgram(ce);
+            var view = new CapturingSessionView();
+            var session = new GameSession(vm, view, programsPath, slot1Path);
+
+            // Establish a clean live gameplay state on map 1 via slot 1.
+            SaveState liveSeed = SampleState(1);
+            liveSeed.MapId = 1;
+            liveSeed.MapFile = "Map001.mps";
+            liveSeed.LeaderX = 4;
+            liveSeed.LeaderY = 7;
+            liveSeed.Vars[160] = 9;
+            liveSeed.Pictures =
+            [
+                new SavedPicture { Number = 10, Kind = 0, File = "cg/hidden_bg.jpg", Args = [0, 1, 1, 1, 0, 0, 0, 100, 0] },
+                new SavedPicture { Number = 11, Kind = 0, File = "cg/visible_bg.jpg", Args = [0, 1, 1, 1, 255, 0, 0, 100, 0] },
+                new SavedPicture { Number = 12, Kind = 0, File = "cg/visible_bg.jpg", Args = [0, 1, 1, 1, 255, 0, 0, 100, 0] },
+                new SavedPicture { Number = 13, Kind = 4, File = "<SQUARE>", Args = [0, 10, 10, 1, 255, 0, 0, 100, 0] },
+                new SavedPicture { Number = 12010, Kind = 0, File = "Picture/ui_transient.png", Args = [0, 1, 1, 1, 255, 0, 0, 100, 0] },
+            ];
+            liveSeed.Audio =
+            [
+                new SavedAudio { Channel = 0, File = "BGM/home.ogg", Volume = 100 },
+            ];
+            SaveCodec.Write(slot1Path, liveSeed);
+            Assert.True(session.LoadGameFromSlot(1));
+            Assert.Equal(1, session.MapData?.Id);
+            Assert.Equal(9, vm.Vm.Vars.Get(160));
+            Assert.False(vm.Faulted);
+
+            // Slot prefetch lists visible non-synthetic pictures before hidden ones and omits transient UI.
+            var (prefetchMapId, prefetchPics, prefetchAudio) = session.GetCachedSlotPrefetchAssets(1);
+            Assert.Equal(1, prefetchMapId);
+            Assert.Equal(["cg/visible_bg.jpg", "cg/hidden_bg.jpg"], prefetchPics);
+            Assert.Equal(["BGM/home.ogg"], prefetchAudio);
+
+            // Corrupt JSON load fails without mutating live map/vars/pictures.
+            string corruptPath = Path.Combine(saveDir, "save_02.json");
+            File.WriteAllText(corruptPath, "{ corrupt");
+            Assert.False(session.LoadGameFromSlot(2));
+            Assert.Equal(1, session.MapData?.Id);
+            Assert.Equal(9, vm.Vm.Vars.Get(160));
+            Assert.Equal(4, view.LivePictures.Count);
+
+            // Missing map load fails without mutating live state.
+            SaveState missingMap = SampleState(3);
+            missingMap.MapId = 9999;
+            missingMap.MapFile = "Missing.mps";
+            string slot3Path = Path.Combine(saveDir, "save_03.json");
+            SaveCodec.Write(slot3Path, missingMap);
+            Assert.False(session.LoadGameFromSlot(3));
+            Assert.Equal(1, session.MapData?.Id);
+            Assert.Equal(9, vm.Vm.Vars.Get(160));
+
+            // Late-faulting load (unhandled opcode during EnterMap) rolls back cleanly to map 1.
+            view.OnShowMap = mapId =>
+            {
+                if (mapId == 2)
+                {
+                    vm.Vm.CreateInstance(2);
+                    vm.Vm.StepFrame();
+                }
+            };
+            SaveState faulting = SampleState(4);
+            faulting.MapId = 2;
+            faulting.MapFile = "Map002.mps";
+            faulting.Vars[160] = 77;
+            string slot4Path = Path.Combine(saveDir, "save_04.json");
+            SaveCodec.Write(slot4Path, faulting);
+            Assert.False(session.LoadGameFromSlot(4));
+            Assert.False(vm.Faulted);
+            Assert.Equal(1, session.MapData?.Id);
+            Assert.Equal(1, view.ShownMapId);
+            Assert.Equal(9, vm.Vm.Vars.Get(160));
+            Assert.Equal(4, view.LivePictures.Count);
+        }
+        finally
+        {
+            ProgramLoader.ClearCache();
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }

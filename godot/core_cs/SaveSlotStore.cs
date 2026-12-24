@@ -267,8 +267,11 @@ internal sealed class SaveSlotStore
         }
     }
 
+    public bool LastReadWasCacheHit { get; private set; }
+
     public CachedSaveEntry ReadCachedSave(string path)
     {
+        LastReadWasCacheHit = false;
         string key = NormalizeCacheKey(path);
         TryReadFileStamp(key, out bool mainExists, out long mainLen, out long mainTicks, out bool mainStampIoError);
         TryReadFileStamp(key + ".bak", out bool bakExists, out long bakLen, out long bakTicks, out bool bakStampIoError);
@@ -295,6 +298,7 @@ internal sealed class SaveSlotStore
             && cached.BakLength == bakLen
             && cached.BakWriteTicks == bakTicks)
         {
+            LastReadWasCacheHit = true;
             TouchSaveReadCache(key);
             return cached;
         }

@@ -10,7 +10,13 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.view.Display
+import android.view.Surface
+import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup
 import androidx.core.content.FileProvider
+import kotlin.math.abs
 import org.godotengine.godot.Godot
 import org.godotengine.godot.plugin.GodotPlugin
 import org.godotengine.godot.plugin.SignalInfo
@@ -206,6 +212,108 @@ internal object PendingLocalExportStore {
     }
 }
 
+internal data class DisplayModeSpec(
+    val modeId: Int,
+    val physicalWidth: Int,
+    val physicalHeight: Int,
+    val refreshRate: Float,
+)
+
+internal data class TargetFrameRatePlan(
+    val preferredDisplayModeId: Int,
+    val preferredRefreshRate: Float,
+    val surfaceFrameRate: Float,
+)
+
+internal object AndroidDisplayRefreshHelper {
+    const val REFRESH_TOLERANCE_HZ = 1.5f
+    private const val RATE_DEDUP_EPSILON_HZ = 0.15f
+
+    fun filterSameResolutionModes(
+        modes: List<DisplayModeSpec>,
+        activeWidth: Int,
+        activeHeight: Int,
+    ): List<DisplayModeSpec> {
+        val valid = modes.filter { it.refreshRate.isFinite() && it.refreshRate > 0f }
+        if (valid.isEmpty()) {
+            return emptyList()
+        }
+        if (activeWidth > 0 && activeHeight > 0) {
+            val sameRes = valid.filter { it.physicalWidth == activeWidth && it.physicalHeight == activeHeight }
+            if (sameRes.isNotEmpty()) {
+                return sameRes
+            }
+        }
+        return valid
+    }
+
+    fun collectSupportedRefreshRates(
+        modes: List<DisplayModeSpec>,
+        activeWidth: Int,
+        activeHeight: Int,
+    ): FloatArray {
+        val filtered = filterSameResolutionModes(modes, activeWidth, activeHeight)
+        if (filtered.isEmpty()) {
+            return FloatArray(0)
+        }
+        val sortedDesc = filtered.map { it.refreshRate }.sortedDescending()
+        val deduped = ArrayList<Float>(sortedDesc.size)
+        for (rate in sortedDesc) {
+            if (deduped.isEmpty() || abs(deduped[deduped.size - 1] - rate) > RATE_DEDUP_EPSILON_HZ) {
+                deduped.add(rate)
+            }
+        }
+        return deduped.toFloatArray()
+    }
+
+    fun selectDisplayModeForTarget(
+        modes: List<DisplayModeSpec>,
+        activeWidth: Int,
+        activeHeight: Int,
+        targetFps: Int,
+        toleranceHz: Float = REFRESH_TOLERANCE_HZ,
+    ): DisplayModeSpec? {
+        if (targetFps <= 60) {
+            return null
+        }
+        val filtered = filterSameResolutionModes(modes, activeWidth, activeHeight)
+        if (filtered.isEmpty()) {
+            return null
+        }
+        val target = targetFps.toFloat()
+        val eligible = filtered.filter { it.refreshRate >= target - toleranceHz }
+        if (eligible.isEmpty()) {
+            return null
+        }
+        return eligible.minWithOrNull(
+            compareBy<DisplayModeSpec> { abs(it.refreshRate - target) }
+                .thenBy { it.modeId },
+        )
+    }
+
+    fun buildTargetFrameRatePlan(
+        modes: List<DisplayModeSpec>,
+        activeWidth: Int,
+        activeHeight: Int,
+        targetFps: Int,
+    ): TargetFrameRatePlan {
+        if (targetFps <= 60) {
+            return TargetFrameRatePlan(
+                preferredDisplayModeId = 0,
+                preferredRefreshRate = 0f,
+                surfaceFrameRate = 0f,
+            )
+        }
+        val matched = selectDisplayModeForTarget(modes, activeWidth, activeHeight, targetFps)
+        val target = targetFps.toFloat()
+        return TargetFrameRatePlan(
+            preferredDisplayModeId = matched?.modeId ?: 0,
+            preferredRefreshRate = target,
+            surfaceFrameRate = target,
+        )
+    }
+}
+
 class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
     companion object {
         private const val PLUGIN_NAME = "LwsmfAndroidImporter"
@@ -253,6 +361,130 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
     fun get_lan_ipv4_list(): String {
         val ctx = activity?.applicationContext ?: context ?: return "[]"
         return AndroidLanIpResolver.getLanIpv4ListJson(ctx)
+    }
+
+    private fun resolveActiveDisplay(activeActivity: Activity): Display? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val modern = runCatching { activeActivity.display }.getOrNull()
+            if (modern != null) {
+                return modern
+            }
+        }
+        @Suppress("DEPRECATION")
+        return runCatching { activeActivity.windowManager?.defaultDisplay }.getOrNull()
+    }
+
+    private fun snapshotDisplayModes(display: Display): Triple<List<DisplayModeSpec>, Int, Int> {
+        val activeMode = runCatching { display.mode }.getOrNull()
+        val activeWidth = activeMode?.physicalWidth ?: 0
+        val activeHeight = activeMode?.physicalHeight ?: 0
+        val rawModes = runCatching { display.supportedModes }.getOrNull().orEmpty()
+        val specs = ArrayList<DisplayModeSpec>(rawModes.size)
+        for (mode in rawModes) {
+            specs.add(
+                DisplayModeSpec(
+                    modeId = mode.modeId,
+                    physicalWidth = mode.physicalWidth,
+                    physicalHeight = mode.physicalHeight,
+                    refreshRate = mode.refreshRate,
+                ),
+            )
+        }
+        return Triple(specs, activeWidth, activeHeight)
+    }
+
+    private fun findValidSurfaceView(root: View?): SurfaceView? {
+        if (root == null) {
+            return null
+        }
+        if (root is SurfaceView) {
+            val surface = runCatching { root.holder?.surface }.getOrNull()
+            if (surface != null && surface.isValid) {
+                return root
+            }
+        }
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                val found = findValidSurfaceView(root.getChildAt(i))
+                if (found != null) {
+                    return found
+                }
+            }
+        }
+        return null
+    }
+
+    @UsedByGodot
+    fun getSupportedRefreshRates(): FloatArray {
+        return runCatching {
+            val currentActivity = activity
+            if (!isActivityUsable(currentActivity)) {
+                return@runCatching FloatArray(0)
+            }
+            val display = resolveActiveDisplay(currentActivity!!) ?: return@runCatching FloatArray(0)
+            val (modes, activeWidth, activeHeight) = snapshotDisplayModes(display)
+            AndroidDisplayRefreshHelper.collectSupportedRefreshRates(modes, activeWidth, activeHeight)
+        }.getOrElse { FloatArray(0) }
+    }
+
+    @UsedByGodot
+    fun setTargetFrameRate(targetFps: Int): Boolean {
+        val currentActivity = activity
+        if (!isActivityUsable(currentActivity)) {
+            return false
+        }
+        val activeActivity = currentActivity!!
+        activeActivity.runOnUiThread {
+            if (!isActivityUsable(activeActivity)) {
+                return@runOnUiThread
+            }
+            runCatching {
+                val window = activeActivity.window ?: return@runCatching
+                val display = resolveActiveDisplay(activeActivity)
+                val (modes, activeWidth, activeHeight) = if (display != null) {
+                    snapshotDisplayModes(display)
+                } else {
+                    Triple(emptyList(), 0, 0)
+                }
+                val plan = AndroidDisplayRefreshHelper.buildTargetFrameRatePlan(
+                    modes = modes,
+                    activeWidth = activeWidth,
+                    activeHeight = activeHeight,
+                    targetFps = targetFps,
+                )
+                val attrs = window.attributes
+                attrs.preferredDisplayModeId = plan.preferredDisplayModeId
+                @Suppress("DEPRECATION")
+                attrs.preferredRefreshRate = plan.preferredRefreshRate
+                window.attributes = attrs
+
+                // Android 15 caps games without Swappy at 60 Hz unless the render surface declares
+                // its target frame rate explicitly via Surface.setFrameRate().
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val surfaceView = findValidSurfaceView(window.decorView)
+                    val surface = surfaceView?.holder?.surface
+                    if (surface != null && surface.isValid) {
+                        val rate = plan.surfaceFrameRate
+                        val compat = if (rate > 0f) {
+                            Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+                        } else {
+                            Surface.FRAME_RATE_COMPATIBILITY_DEFAULT
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            val changeStrategy = if (rate > 0f) {
+                                Surface.CHANGE_FRAME_RATE_ALWAYS
+                            } else {
+                                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
+                            }
+                            surface.setFrameRate(rate, compat, changeStrategy)
+                        } else {
+                            surface.setFrameRate(rate, compat)
+                        }
+                    }
+                }
+            }
+        }
+        return true
     }
 
     private fun submitIoTask(task: Runnable): Boolean = ioExecutorLifecycle.submit(task)

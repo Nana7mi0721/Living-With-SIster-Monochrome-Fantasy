@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.IO;
@@ -821,6 +822,50 @@ public sealed class GameSession
 
     public bool SlotExists(int slot) => _saveStore.SlotExists(slot);
 
+    /// <summary>
+    /// Collect unique non-synthetic texture and audio paths from a cached save slot so
+    /// the presentation layer can decode them asynchronously while the load confirmation
+    /// dialog is open. Visible pictures (opacity != 0) are prioritized ahead of hidden slots.
+    /// </summary>
+    public (int MapId, List<string> PictureFiles, List<string> AudioFiles) GetCachedSlotPrefetchAssets(int slot)
+    {
+        var pictures = new List<string>();
+        var audio = new List<string>();
+        if (slot <= 0) return (-1, pictures, audio);
+
+        SaveSlotStore.CachedSaveEntry cached = _saveStore.ReadCachedSave(SlotSavePath(slot));
+        SaveState? state = cached.State;
+        if (state == null) return (-1, pictures, audio);
+
+        var seenPic = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var hiddenPics = new List<string>();
+        for (int i = 0; i < state.Pictures.Count; i++)
+        {
+            SavedPicture? pic = state.Pictures[i];
+            if (pic == null || SaveMigrator.IsTransientUiPicture(pic.Number)) continue;
+            string file = pic.File?.Trim() ?? "";
+            if (file.Length == 0 || file[0] == '<') continue;
+            if (!seenPic.Add(file)) continue;
+            bool visible = pic.Args.Count <= 4 || pic.Args[4] != 0;
+            if (visible)
+                pictures.Add(file);
+            else
+                hiddenPics.Add(file);
+        }
+        pictures.AddRange(hiddenPics);
+
+        var seenAudio = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < state.Audio.Count; i++)
+        {
+            SavedAudio? aud = state.Audio[i];
+            string file = aud?.File?.Trim() ?? "";
+            if (file.Length > 0 && seenAudio.Add(file))
+                audio.Add(file);
+        }
+
+        return (state.MapId, pictures, audio);
+    }
+
     public bool LoadGameFromSlot(int slot) => LoadGameFrom(SlotSavePath(slot));
 
     public const string BgResumeFileName = "bg_resume.json";
@@ -1170,8 +1215,14 @@ public sealed class GameSession
     /// state untouched, and late faults roll back to the pre-load snapshot.</summary>
     public bool LoadGame() => LoadGameFrom(_savePath);
 
+    private static readonly bool ProfileEnabled =
+        string.Equals(Environment.GetEnvironmentVariable("LWsmf_PROFILE"), "1", StringComparison.Ordinal);
+
+    private long _lastEnterMapTicks;
+
     public bool LoadGameFrom(string path, bool preserveBgResume = false)
     {
+        long tStart = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
         LoadedFrom = SaveSlotSource.None;
         LastLoadWarning = "";
         LastLoadStatus = SaveReadStatus.Ok;
@@ -1179,7 +1230,10 @@ public sealed class GameSession
         string slotLabel = SaveSlotStore.FormatSlotLabel(path);
         // The slot probe cache already decoded this slot for the load screen; reuse it
         // instead of reading and parsing the same JSON a second time.
+        long t1Start = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
         SaveSlotStore.CachedSaveEntry cached = _saveStore.ReadCachedSave(path);
+        long t1End = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
+        bool t1Hit = _saveStore.LastReadWasCacheHit;
         SaveState? state = cached.State;
         if (state == null)
         {
@@ -1219,7 +1273,11 @@ public sealed class GameSession
             cached.Source == SaveSlotSource.Backup
                 ? SaveAuditSource.NativeBackupFallback
                 : SaveAuditSource.NativeMain);
+        long t2Start = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
         SaveState? rollback = CanSaveMapState() && !_vm.Faulted ? BuildSaveState() : null;
+        long t2End = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
+        long t3Start = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
+        _lastEnterMapTicks = 0;
         if (!ApplyLoadedState(state, audit))
         {
             LastLoadStatus = SaveReadStatus.CorruptOrInvalid;
@@ -1227,15 +1285,22 @@ public sealed class GameSession
             RollbackFailedLoad(rollback, "load failed");
             return false;
         }
+        long t3End = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
 
         LoadedFrom = cached.Source;
         LastSaveAudit = audit;
         // EnterMap -> ShowMap clears the layer, so the saved slots are replayed after it.
+        long t45Start = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
         _view.RestorePictures(FilterScenePictures(state.Pictures));
+        long t45End = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
         // Audio last: the map load above may start its own track, and the slot wins.
+        long tAudStart = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
         _view.RestoreAudio(state.Audio);
+        long tAudEnd = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
+        long tDoneStart = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
         _view.OnLoadCompleted();
         RestoreLoadedDialogue(state);
+        long tDoneEnd = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
         string statusMsg = $"loaded {slotLabel} from {SaveCodec.SourceName(cached.Source)} (map {state.MapId} {state.LeaderX},{state.LeaderY})";
         if (!string.IsNullOrEmpty(LastLoadWarning))
         {
@@ -1244,6 +1309,17 @@ public sealed class GameSession
         _view.SetStatus(statusMsg);
         if (!preserveBgResume && !IsBgResumePath(path)) ClearBgResume();
         UpdateMapHud(false);
+        if (ProfileEnabled)
+        {
+            double toMs = 1000.0 / Stopwatch.Frequency;
+            _view.SetStatus(
+                $"[LOAD_PROFILE] slot={slotLabel} T1_read_ms={(t1End - t1Start) * toMs:F3} (hit={t1Hit}) " +
+                $"T2_rollback_ms={(t2End - t2Start) * toMs:F3} (built={rollback != null}) " +
+                $"T3_apply_ms={(t3End - t3Start) * toMs:F3} (enter_map_ms={_lastEnterMapTicks * toMs:F3}) " +
+                $"T4_5_pics_ms={(t45End - t45Start) * toMs:F3} (pics={state.Pictures.Count}) " +
+                $"audio_ms={(tAudEnd - tAudStart) * toMs:F3} done_ms={(tDoneEnd - tDoneStart) * toMs:F3} " +
+                $"total_ms={(Stopwatch.GetTimestamp() - tStart) * toMs:F3}");
+        }
         return true;
     }
 
@@ -1344,7 +1420,9 @@ public sealed class GameSession
             selfVars[saved.Id] = vars;
         }
 
+        long emStart = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
         EnterMap(state.MapId, selfVars, state, skipEventId: null, audit: audit);
+        if (ProfileEnabled) _lastEnterMapTicks = Stopwatch.GetTimestamp() - emStart;
         EnsureAutoEvents().PrimeLatched(_vm.Vm);
         if (SaveMigrator.NeedsLateNightHudRefresh(state) && _vm.Vm.GetProgram(331) != null)
         {

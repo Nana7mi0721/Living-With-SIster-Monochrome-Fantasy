@@ -1534,6 +1534,78 @@ func has_pending_prefetch(logical: String) -> bool:
 	return found
 
 
+func has_pending_prefetches() -> bool:
+	_prefetch_mutex.lock()
+	var any_ready := not _pending_images.is_empty() or not _inflight_decode.is_empty()
+	_prefetch_mutex.unlock()
+	return any_ready
+
+
+func can_accept_prefetch() -> bool:
+	_reap_completed_prefetch_tasks()
+	if budget_bytes <= 0:
+		return false
+	var max_prefetch_bytes := int(floorf(float(budget_bytes) * PREFETCH_BUDGET_RATIO))
+	_prefetch_mutex.lock()
+	var ok := _inflight_decode.size() < MAX_PREFETCH_INFLIGHT \
+		and _pending_images.size() < MAX_PREFETCH_PENDING \
+		and (used_bytes + _pending_bytes) < max_prefetch_bytes
+	_prefetch_mutex.unlock()
+	return ok
+
+
+## Promote up to [param max_items] worker-decoded images into the main texture LRU on the
+## main thread so subsequent async prefetch batches can decode without hitting MAX_PREFETCH_PENDING.
+func commit_ready_prefetches(max_items: int = 4) -> int:
+	_reap_completed_prefetch_tasks()
+	var limit := maxi(1, max_items)
+	var ready_entries: Array[Dictionary] = []
+	_prefetch_mutex.lock()
+	var keys := _pending_images.keys()
+	var take_count := mini(limit, keys.size())
+	for i in take_count:
+		var k: String = str(keys[i])
+		var entry: Dictionary = _pending_images[k]
+		_pending_images.erase(k)
+		_pending_bytes = maxi(0, _pending_bytes - int(entry.get("bytes", 0)))
+		entry["_cache_key"] = k
+		ready_entries.append(entry)
+	if _pending_images.is_empty():
+		_pending_bytes = 0
+	_prefetch_mutex.unlock()
+
+	var committed := 0
+	for entry in ready_entries:
+		var key: String = str(entry.get("_cache_key", ""))
+		if key.is_empty() or (_cache.has(key) and _cache[key] is Texture2D):
+			continue
+		var pre_img: Image = entry.get("image", null)
+		if pre_img == null:
+			continue
+		var pre_bytes := int(entry.get("bytes", _image_byte_size(pre_img)))
+		var pre_source := str(entry.get("source", ""))
+		var pre_norm := str(entry.get("norm_log", ""))
+		var logical := str(entry.get("logical", pre_norm))
+		if pre_source == "hd":
+			var pre_hd_path := str(entry.get("hd_path", ""))
+			if not pre_hd_path.is_empty():
+				_hd_verified[pre_hd_path] = true
+		elif pre_source == "mod" and pre_bytes > MOD_LARGE_TEX_THRESHOLD_BYTES and not _logged_large_mod_textures.has(pre_norm):
+			_logged_large_mod_textures[pre_norm] = true
+			print("[MOD_LARGE_TEX] %s (%dx%d, %.2f MiB)" % [
+				logical,
+				pre_img.get_width(),
+				pre_img.get_height(),
+				float(pre_bytes) / (1024.0 * 1024.0),
+			])
+		var pre_tex := ImageTexture.create_from_image(pre_img)
+		_store(key, pre_tex, pre_bytes)
+		_emit_large_texture_if_needed(logical, pre_img, pre_bytes)
+		prefetch_hits += 1
+		committed += 1
+	return committed
+
+
 func pending_prefetch_count() -> int:
 	_prefetch_mutex.lock()
 	var count := _pending_images.size()

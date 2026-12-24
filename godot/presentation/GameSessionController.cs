@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 using Godot;
 using Lwsmf.Core;
 
@@ -289,8 +291,51 @@ public partial class GameSessionController : Node
     public void RefreshSaveUiForSlot(int slot) => TrySessionAction(s => s.RefreshSaveUiForSlot(slot));
     public void InvalidateSaveCache() => TrySessionAction(s => s.InvalidateSaveCache());
     public bool LoadGame() => TrySessionBool(s => s.LoadGame());
+    private int _mapTilesWarmStarted;
+
     public bool LoadGameFrom(string path) => TrySessionBool(s => s.LoadGameFrom(path));
     public bool LoadGameFromSlot(int slot) => TrySessionBool(s => s.LoadGameFromSlot(slot));
+
+    public Godot.Collections.Dictionary GetCachedSlotPrefetchAssets(int slot)
+    {
+        var result = new Godot.Collections.Dictionary
+        {
+            ["map_id"] = -1,
+            ["pictures"] = Array.Empty<string>(),
+            ["audio"] = Array.Empty<string>(),
+        };
+        if (_session == null) return result;
+        try
+        {
+            var (mapId, pictures, audio) = _session.GetCachedSlotPrefetchAssets(slot);
+            result["map_id"] = mapId;
+            result["pictures"] = pictures.ToArray();
+            result["audio"] = audio.ToArray();
+        }
+        catch (Exception ex)
+        {
+            GD.PushError($"[GameSessionController] GetCachedSlotPrefetchAssets({slot}) failed: {PathRedactor.Redact(ex.Message)}");
+        }
+        return result;
+    }
+
+    public void WarmMapTilesAsync(string mapTilesPath)
+    {
+        if (string.IsNullOrWhiteSpace(mapTilesPath)) return;
+        if (Interlocked.CompareExchange(ref _mapTilesWarmStarted, 1, 0) != 0) return;
+        string pathCopy = mapTilesPath;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                MapTileData.Load(pathCopy);
+            }
+            catch
+            {
+                Interlocked.Exchange(ref _mapTilesWarmStarted, 0);
+            }
+        });
+    }
     public bool SaveQuick() => TrySessionBool(s => s.SaveGameTo(QuickSavePath()));
     public bool LoadQuick() => TrySessionBool(s => s.LoadGameFrom(QuickSavePath()));
     public bool HasBgResume() => _session?.HasBgResume() ?? (SaveCodec.Read(BgResumePath()) != null);
@@ -678,8 +723,12 @@ public partial class GameSessionController : Node
 
         public void ClearPictures() => CallHost("_on_clear_pictures");
 
+        private static readonly bool ProfileEnabled =
+            string.Equals(System.Environment.GetEnvironmentVariable("LWsmf_PROFILE"), "1", StringComparison.Ordinal);
+
         public void RestorePictures(IReadOnlyList<SavedPicture> pictures)
         {
+            long t0 = ProfileEnabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             var entries = new Godot.Collections.Array();
             for (int i = 0; i < pictures.Count; i++)
             {
@@ -687,7 +736,15 @@ public partial class GameSessionController : Node
                 if (picture == null) continue;
                 entries.Add(ToGodotPicture(picture));
             }
+            long t1 = ProfileEnabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             CallHost("_on_restore_pictures", entries);
+            if (ProfileEnabled)
+            {
+                long t2 = System.Diagnostics.Stopwatch.GetTimestamp();
+                double toMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                GD.Print(
+                    $"[LOAD_PROFILE_PICS] count={entries.Count} T4_bridge_ms={(t1 - t0) * toMs:F3} T5_host_ms={(t2 - t1) * toMs:F3}");
+            }
         }
 
         /// <summary>Builds the picture slot entry the presentation layer consumes directly.</summary>

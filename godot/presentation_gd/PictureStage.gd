@@ -561,7 +561,8 @@ func draw_picture(number: int, action: int, file: String, text: String, args: Ar
 				_sync_system_ui_slot(number)
 				return existing
 
-	args = _normalize_save_sd_swap_args(file, kind, args, flags, prev_cmd, prev_base, _preview_picture_base_size(file, kind, args))
+	if not _restoring_snapshot and not prev_cmd.is_empty():
+		args = _normalize_save_sd_swap_args(file, kind, args, flags, prev_cmd, prev_base, _preview_picture_base_size(file, kind, args))
 	_free_picture(number)
 	var node := _build_picture(number, file, text, args, anchor, kind, flags)
 	if node == null:
@@ -1240,7 +1241,6 @@ func _build_picture(number: int, file: String, text: String, args: Array, anchor
 		var layout := _measure_text(text)
 		size = layout["size"]
 		var label := _PictureTextLayout.PictureTextLabel.new()
-		label.text = layout["text"]
 		label.runs = layout["runs"]
 		label.position = Vector2.ZERO
 		label.size = size
@@ -1251,7 +1251,7 @@ func _build_picture(number: int, file: String, text: String, args: Array, anchor
 		label.add_theme_font_size_override("font_size", int(layout["font_size"]))
 		label.add_theme_constant_override("outline_size", 0)
 		label.add_theme_color_override("font_color", Color(0, 0, 0, 0))
-		label.queue_redraw()
+		label.text = layout["text"]
 		holder.add_child(label)
 	elif file.replace("\\", "/").to_lower().begins_with("save/"):
 		# Save-slot thumbnails absent for empty slots must stay transparent under blend=3.
@@ -1842,7 +1842,12 @@ func _render_picture(number: int) -> void:
 	_render_picture_now(number)
 
 
+var _profile_enabled := OS.get_environment("LWsmf_PROFILE") == "1"
+var _profile_render_now_count := 0
+
 func _render_picture_now(number: int) -> void:
+	if _profile_enabled:
+		_profile_render_now_count += 1
 	var node: Control = _pictures.get(number, null)
 	var state: Dictionary = _states.get(number, {})
 	if node == null or not is_instance_valid(node) or state.is_empty():
@@ -2290,7 +2295,12 @@ func picture_snapshots() -> Array:
 
 
 func restore_pictures(entries: Array) -> void:
+	var t0 := Time.get_ticks_usec() if _profile_enabled else 0
+	var render_before := _profile_render_now_count
+	var tex_misses := 0
+	var tex_hits := 0
 	clear_pictures()
+	var t1 := Time.get_ticks_usec() if _profile_enabled else 0
 	_defer_band_sort = true
 	_restoring_snapshot = true
 	set_defer_render(true)
@@ -2299,12 +2309,18 @@ func restore_pictures(entries: Array) -> void:
 			continue
 		var cmd: Dictionary = entry
 		var number := int(cmd.get("number", 0))
+		var file_str := str(cmd.get("file", ""))
+		if _profile_enabled and not file_str.is_empty() and not file_str.begins_with("<") and assets != null:
+			if assets.has_cached(file_str, "texture"):
+				tex_hits += 1
+			else:
+				tex_misses += 1
 		var restored_args: Array = (cmd.get("args", []) as Array).duplicate()
 		if restored_args.size() > 0:
 			restored_args[0] = 0
 		var restored_flags: Dictionary = cmd.get("flags", {}) if cmd.get("flags", null) is Dictionary else {}
 		var restored_animate: Array = (cmd.get("animate", []) as Array) if cmd.get("animate", null) is Array else []
-		draw_picture(number, 0, str(cmd.get("file", "")),
+		draw_picture(number, 0, file_str,
 			str(cmd.get("text", "")), restored_args, int(cmd.get("anchor", 0)), int(cmd.get("kind", -1)),
 			restored_animate, restored_flags, false)
 		if _states.has(number):
@@ -2336,15 +2352,30 @@ func restore_pictures(entries: Array) -> void:
 				_states[number] = st
 				_sync_animating_slot(number)
 				_sync_system_ui_slot(number)
-				_render_picture(number)
+				_dirty_render_slots[number] = true
+	var t2 := Time.get_ticks_usec() if _profile_enabled else 0
 	_restoring_snapshot = false
 	_defer_band_sort = false
 	var band := layer(LAYER_SCENE_PICTURE)
 	if band != null and is_instance_valid(band) and not entries.is_empty():
 		_sort_band_by_number(band)
+	var t3 := Time.get_ticks_usec() if _profile_enabled else 0
 	set_defer_render(false)
+	var t4 := Time.get_ticks_usec() if _profile_enabled else 0
 	if _visual_interp_enabled:
 		for raw_slot in _curr_visual.keys():
 			_prev_visual[raw_slot] = _curr_visual[raw_slot]
 		_interp_slots.clear()
 		_snap_visual_slots.clear()
+	if _profile_enabled:
+		print("[LOAD_PROFILE_STAGE] entries=%d render_now=%d tex_hits=%d tex_misses=%d T5_clear_ms=%.3f T5_draw_ms=%.3f T5_sort_ms=%.3f T5_flush_ms=%.3f T5_total_ms=%.3f" % [
+			entries.size(),
+			_profile_render_now_count - render_before,
+			tex_hits,
+			tex_misses,
+			float(t1 - t0) / 1000.0,
+			float(t2 - t1) / 1000.0,
+			float(t3 - t2) / 1000.0,
+			float(t4 - t3) / 1000.0,
+			float(t4 - t0) / 1000.0,
+		])

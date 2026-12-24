@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Text;
+using System.Text.Json;
 using Lwsmf.Core;
 using Xunit;
 using static Lwsmf.Core.Tests.AuditTestFixtures;
@@ -450,6 +451,240 @@ public sealed class ProgramLoaderModCacheTests
             ProgramLoader.ClearCache();
             MapTileData.ClearCache();
             Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void StreamingParser_MatchesJsonDocumentOnEdgeCasesChunkBoundariesAndBrotli()
+    {
+        string tmp = CreateTempDir("prog_stream_equiv");
+        try
+        {
+            ProgramLoader.ClearModOverlay();
+            ProgramLoader.ClearCache();
+
+            // Build a payload exceeding the 128 KiB streaming chunk size with a large string
+            // and out-of-order fields, BOM prefix, u32 bit-pattern operands, move_route, and multi-page events.
+            string longPadding = new string('A', 150_000);
+            string json = $$"""
+            {
+              "extra_ignored": { "nested": [1, 2, { "k": "v" }] },
+              "common_events": [
+                {
+                  "slots": [
+                    {
+                      "branch_depth": 2,
+                      "params": [4294967295, -2147483648, 2147483647, "non_num", 0],
+                      "strings": ["", "hello \"world\"\nline2", "{{longPadding}}"],
+                      "move_route": {
+                        "animation_frequency": 3,
+                        "behavior_options": 7,
+                        "move_frequency": 4,
+                        "move_route_mode": 1,
+                        "move_speed": 5,
+                        "route_options": 2,
+                        "commands": [
+                          { "kind": 12, "u32_args": [4294967295, 10], "u8_args": [1, 2] },
+                          { "kind": 0, "u32_args": [], "u8_args": [] }
+                        ]
+                      },
+                      "op": 201
+                    },
+                    { "op": 172, "params": [], "strings": [] }
+                  ],
+                  "run_condition_op_var_val": [2, 1, 2000005, 4294967295],
+                  "return_value_id": 1600001,
+                  "self_base": 600,
+                  "title": "OutOfOrderCE",
+                  "id": 77
+                }
+              ],
+              "maps": [
+                {
+                  "events": [
+                    {
+                      "stats": { "real_instructions": 1, "extra": 99 },
+                      "trigger_conditions": [
+                        { "enabled": true, "operator_code": 2, "variable": 2000010, "value": 4294967295 },
+                        { "enabled": false, "operator_code": 0, "variable": 0, "value": 0 },
+                        { "enabled": true, "operator_code": 1, "variable": 1, "value": 2 },
+                        { "enabled": true, "operator_code": 3, "variable": 3, "value": 4 },
+                        { "enabled": true, "operator_code": 9, "variable": 9, "value": 9 }
+                      ],
+                      "slots": [
+                        { "op": 101, "params": [1], "strings": ["ev_p0"], "branch_depth": 0 }
+                      ],
+                      "event_name": "FallbackName",
+                      "title": null,
+                      "page_count": 3,
+                      "page": 0,
+                      "x": 11,
+                      "y": 22,
+                      "graphic": "chara.png",
+                      "trigger": 1,
+                      "direction": 4,
+                      "features": 5,
+                      "collision_width": 1,
+                      "collision_height": 2,
+                      "id": 5
+                    },
+                    {
+                      "id": 5,
+                      "page": 2,
+                      "page_count": 3,
+                      "title": "Page2Title",
+                      "graphic": "chara2.png",
+                      "stats": { "real_instructions": 0 },
+                      "slots": []
+                    },
+                    {
+                      "id": 5,
+                      "page": -1,
+                      "page_count": 3,
+                      "slots": []
+                    }
+                  ],
+                  "tileset_id": 4,
+                  "height": 30,
+                  "width": 20,
+                  "name": "TestMap",
+                  "file": "MapData/Map099.mps",
+                  "id": 99
+                }
+              ]
+            }
+            """;
+
+            string bomJsonPath = Path.Combine(tmp, "programs.json");
+            byte[] utf8WithBom = new byte[] { 0xEF, 0xBB, 0xBF };
+            byte[] bodyBytes = Encoding.UTF8.GetBytes(json);
+            byte[] combined = new byte[utf8WithBom.Length + bodyBytes.Length];
+            Buffer.BlockCopy(utf8WithBom, 0, combined, 0, utf8WithBom.Length);
+            Buffer.BlockCopy(bodyBytes, 0, combined, utf8WithBom.Length, bodyBytes.Length);
+            File.WriteAllBytes(bomJsonPath, combined);
+
+            // Reference DOM parse for CE 77.
+            using JsonDocument refDoc = JsonDocument.Parse(json);
+            JsonElement refCeElem = refDoc.RootElement.GetProperty("common_events")[0];
+            Program refCe = ProgramLoader.ParseProgram(ref refCeElem);
+
+            // Streaming plain JSON with UTF-8 BOM.
+            Dictionary<int, Program> streamedCes = ProgramLoader.LoadCommonEvents(bomJsonPath);
+            Assert.Single(streamedCes);
+            AssertProgramsEqual(refCe, streamedCes[77]);
+
+            MapDefinition? streamedMap = ProgramLoader.LoadMap(bomJsonPath, "Map099.mps", 99);
+            Assert.NotNull(streamedMap);
+            Assert.Equal(99, streamedMap!.Id);
+            Assert.Equal("TestMap", streamedMap.Name);
+            Assert.Equal(20, streamedMap.Width);
+            Assert.Equal(30, streamedMap.Height);
+            Assert.Equal(4, streamedMap.TilesetId);
+            Assert.Single(streamedMap.Events);
+            MapEventDef ev = streamedMap.Events[0];
+            Assert.Equal("FallbackName", ev.Name);
+            Assert.Equal(11, ev.X);
+            Assert.Equal(22, ev.Y);
+            Assert.Equal(3, ev.Pages.Count);
+            Assert.NotNull(ev.Pages[0].Program);
+            Assert.Equal(1, ev.Pages[0].RealInstructions);
+            Assert.True(ev.Pages[0].Conditions[0].Enabled);
+            Assert.Equal(unchecked((int)4294967295u), ev.Pages[0].Conditions[0].Value);
+            Assert.Null(ev.Pages[2].Program);
+            Assert.Equal("chara2.png", ev.Pages[2].Graphic);
+
+            // Streaming Brotli .json.br must produce identical results and support map ID lookup without caching.
+            ProgramLoader.ClearCache();
+            string brLogical = Path.Combine(tmp, "br_programs.json");
+            WriteBrotli(brLogical + ".br", "\uFEFF" + json);
+
+            Dictionary<string, int> brMapIds = ProgramLoader.GetBaseMapIdsByFileName(brLogical);
+            Assert.Single(brMapIds);
+            Assert.Equal(99, brMapIds["Map099.mps"]);
+            Assert.Equal(0, ProgramLoader.CachedArtifactCount);
+
+            Dictionary<int, Program> brCes = ProgramLoader.LoadCommonEvents(brLogical);
+            Assert.Single(brCes);
+            AssertProgramsEqual(refCe, brCes[77]);
+        }
+        finally
+        {
+            ProgramLoader.ClearModOverlay();
+            ProgramLoader.ClearCache();
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void StreamingParser_HandlesMalformedInputsSafely()
+    {
+        string tmp = CreateTempDir("prog_stream_malformed");
+        try
+        {
+            ProgramLoader.ClearCache();
+
+            string[] badCases =
+            {
+                "[]",
+                "{ \"common_events\": [ { \"id\": 1, \"slots\": [ { \"params\": [1] } ] } ] }",
+                "{ \"common_events\": [] } trailing_garbage",
+                "{ \"common_events\": [ { \"id\": 1, \"title\": 123 } ] }",
+            };
+            for (int i = 0; i < badCases.Length; i++)
+            {
+                string p = Path.Combine(tmp, $"bad_{i}.json");
+                File.WriteAllText(p, badCases[i]);
+                Assert.Empty(ProgramLoader.LoadCommonEvents(p));
+                Assert.Null(ProgramLoader.LoadMap(p, "Map001.mps", 1));
+            }
+        }
+        finally
+        {
+            ProgramLoader.ClearCache();
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    private static void AssertProgramsEqual(Program expected, Program actual)
+    {
+        Assert.Equal(expected.Id, actual.Id);
+        Assert.Equal(expected.Title, actual.Title);
+        Assert.Equal(expected.ReturnValueId, actual.ReturnValueId);
+        Assert.Equal(expected.SelfBase, actual.SelfBase);
+        Assert.Equal(expected.RunCondition, actual.RunCondition);
+        Assert.Equal(expected.ConditionOperator, actual.ConditionOperator);
+        Assert.Equal(expected.ConditionVariable, actual.ConditionVariable);
+        Assert.Equal(expected.ConditionValue, actual.ConditionValue);
+        Assert.Equal(expected.Slots.Count, actual.Slots.Count);
+        for (int i = 0; i < expected.Slots.Count; i++)
+        {
+            Slot es = expected.Slots[i];
+            Slot aslot = actual.Slots[i];
+            Assert.Equal(es.Opcode, aslot.Opcode);
+            Assert.Equal(es.BranchDepth, aslot.BranchDepth);
+            Assert.Equal(es.Params, aslot.Params);
+            Assert.Equal(es.Strings, aslot.Strings);
+            if (es.MoveRoute == null)
+            {
+                Assert.Null(aslot.MoveRoute);
+            }
+            else
+            {
+                Assert.NotNull(aslot.MoveRoute);
+                Assert.Equal(es.MoveRoute.AnimationFrequency, aslot.MoveRoute!.AnimationFrequency);
+                Assert.Equal(es.MoveRoute.BehaviorOptions, aslot.MoveRoute.BehaviorOptions);
+                Assert.Equal(es.MoveRoute.MoveFrequency, aslot.MoveRoute.MoveFrequency);
+                Assert.Equal(es.MoveRoute.MoveRouteMode, aslot.MoveRoute.MoveRouteMode);
+                Assert.Equal(es.MoveRoute.MoveSpeed, aslot.MoveRoute.MoveSpeed);
+                Assert.Equal(es.MoveRoute.RouteOptions, aslot.MoveRoute.RouteOptions);
+                Assert.Equal(es.MoveRoute.Commands.Count, aslot.MoveRoute.Commands.Count);
+                for (int j = 0; j < es.MoveRoute.Commands.Count; j++)
+                {
+                    Assert.Equal(es.MoveRoute.Commands[j].Kind, aslot.MoveRoute.Commands[j].Kind);
+                    Assert.Equal(es.MoveRoute.Commands[j].U32Args, aslot.MoveRoute.Commands[j].U32Args);
+                    Assert.Equal(es.MoveRoute.Commands[j].U8Args, aslot.MoveRoute.Commands[j].U8Args);
+                }
+            }
         }
     }
 

@@ -6,6 +6,7 @@
 #import <objc/runtime.h>
 
 #include <arpa/inet.h>
+#include <atomic>
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -100,6 +101,27 @@ static BOOL sPendingBatchesLoaded = NO;
 static NSMutableDictionary<NSString *, NSNumber *> *sRecentHandledUrls = nil;
 static NSMutableDictionary<NSString *, NSValue *> *sOriginalImps = nil;
 static NSMutableSet<NSString *> *sHookedClassSelectors = nil;
+static std::atomic<int> sCachedMaxRefreshRateHz{0};
+
+static void LwsmfRefreshCachedMaxRefreshRateOnMain(void) {
+    NSInteger maxFps = 0;
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if ([scene isKindOfClass:[UIWindowScene class]]) {
+                UIWindowScene *winScene = (UIWindowScene *)scene;
+                if (winScene.screen != nil && winScene.screen.maximumFramesPerSecond > maxFps) {
+                    maxFps = winScene.screen.maximumFramesPerSecond;
+                }
+            }
+        }
+    }
+    if (maxFps <= 0) {
+        maxFps = UIScreen.mainScreen.maximumFramesPerSecond;
+    }
+    if (maxFps > 0 && maxFps <= 1000) {
+        sCachedMaxRefreshRateHz.store((int)maxFps, std::memory_order_relaxed);
+    }
+}
 
 static NSString *LwsmfTruncateUtf8Scalars(NSString *input, NSUInteger maxBytes) {
     if (input == nil || input.length == 0 || maxBytes == 0) {
@@ -1420,6 +1442,7 @@ static void LwsmfHookApplicationDelegate(id delegate) {
         @selector(application:didFinishLaunchingWithOptions:),
         ^IMP(Class hookedCls, SEL targetSel) {
             return imp_implementationWithBlock(^BOOL(id receiver, UIApplication *application, NSDictionary *launchOptions) {
+                LwsmfRefreshCachedMaxRefreshRateOnMain();
                 id launchUrl = launchOptions[UIApplicationLaunchOptionsURLKey];
                 if ([launchUrl isKindOfClass:[NSURL class]]) {
                     lwsmf_ios_handle_open_url((NSURL *)launchUrl, YES);
@@ -2674,6 +2697,21 @@ LWSMF_IOS_EXPORT int lwsmf_ios_get_classified_lan_ips(char *out_buf, int buf_len
         memcpy(out_buf, jsonData.bytes, len);
         out_buf[len] = '\0';
         return 1;
+    }
+}
+
+LWSMF_IOS_EXPORT int lwsmf_ios_get_max_refresh_rate_hz(void) {
+    @autoreleasepool {
+        if ([NSThread isMainThread]) {
+            LwsmfRefreshCachedMaxRefreshRateOnMain();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @autoreleasepool {
+                    LwsmfRefreshCachedMaxRefreshRateOnMain();
+                }
+            });
+        }
+        return sCachedMaxRefreshRateHz.load(std::memory_order_relaxed);
     }
 }
 

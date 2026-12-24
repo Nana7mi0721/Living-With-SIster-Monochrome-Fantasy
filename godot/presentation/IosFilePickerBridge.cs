@@ -32,6 +32,7 @@ public partial class IosFilePickerBridge : RefCounted
     private static readonly string LocalNetworkTriggerProbeError = "";
     private static readonly bool LanIpQueryExportAvailable;
     private static readonly string LanIpQueryProbeError = "";
+    private static readonly bool MaxRefreshRateExportAvailable;
 
     private readonly object _syncLock = new();
     private readonly byte[] _pollBuf = new byte[PathBufferBytes];
@@ -138,6 +139,11 @@ public partial class IosFilePickerBridge : RefCounted
             MainProgramHandle,
             out LanIpQueryProbeError,
             "lwsmf_ios_get_classified_lan_ips");
+
+        MaxRefreshRateExportAvailable = TryProbeExports(
+            MainProgramHandle,
+            out _,
+            "lwsmf_ios_get_max_refresh_rate_hz");
     }
 
     internal static bool TryRegisterDllImportResolver(
@@ -225,6 +231,9 @@ public partial class IosFilePickerBridge : RefCounted
     private static extern int lwsmf_ios_get_classified_lan_ips(
         byte[] outBuf,
         int bufLen);
+
+    [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int lwsmf_ios_get_max_refresh_rate_hz();
 
     /// <summary>Returns true when running on iOS and all picker native exports are resolved.</summary>
     public bool IsAvailable()
@@ -572,6 +581,24 @@ public partial class IosFilePickerBridge : RefCounted
                 _lastError = ex.Message;
                 return "";
             }
+        }
+    }
+
+    /// <summary>Returns the hardware maximum refresh rate in Hz on iOS, or 0 when unavailable.</summary>
+    public int GetMaxSupportedRefreshRateHz()
+    {
+        if (!OperatingSystem.IsIOS() || !MaxRefreshRateExportAvailable)
+        {
+            return 0;
+        }
+        try
+        {
+            int hz = lwsmf_ios_get_max_refresh_rate_hz();
+            return hz > 0 ? hz : 0;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return 0;
         }
     }
 

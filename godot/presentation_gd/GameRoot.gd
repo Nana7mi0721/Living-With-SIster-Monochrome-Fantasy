@@ -230,6 +230,7 @@ var _thumb_tasks: Dictionary = {}
 var _force_async_thumbnails := false
 var _bottom_safe_inset := 0.0
 var _save_arrow_hover_slot := 0
+var _save_slot_prefetch_queue: Array[String] = []
 var _ios_override: int = -1
 var _last_restart_ok := false
 var _pending_post_import_refresh := false
@@ -832,7 +833,9 @@ func _step_idle_throttle(delta: float, allow_headless: bool = false) -> bool:
 			if not _is_headless():
 				_release_frame_pacing()
 				_prefs.set_background_vsync_safe()
-				Engine.max_fps = mini(IDLE_THROTTLE_FPS, _prefs.target_fps())
+				var idle_fps := mini(IDLE_THROTTLE_FPS, _prefs.target_fps())
+				Engine.max_fps = idle_fps
+				_prefs.sync_android_target_frame_rate(idle_fps)
 	else:
 		_wake_from_idle_throttle()
 	return _idle_throttle_active
@@ -855,6 +858,7 @@ func _process(delta: float) -> void:
 		overlays.tick_toast()
 		overlays.poll_ios_file_picker()
 		overlays.poll_lan_upload_server()
+	_pump_save_slot_prefetch()
 	if message != null:
 		message.paused = _app_paused or _modal_window_open()
 	if _app_paused:
@@ -2111,6 +2115,7 @@ func _notification(what: int) -> void:
 		_window_focused = false
 		_idle_throttle_sec = 0.0
 		_idle_throttle_active = false
+		_prefs.reset_android_applied_frame_rate()
 		if _can_save_bg_resume():
 			session.SaveBgResume()
 		_save_display_settings()
@@ -2167,7 +2172,7 @@ func _notification(what: int) -> void:
 		_apply_safe_area()
 		if overlays != null:
 			overlays.poll_ios_file_picker()
-		_apply_performance_tier()
+		_apply_performance_tier(true)
 		if _pending_bootstrap_reload:
 			_pending_bootstrap_reload = false
 			get_tree().call_deferred("reload_current_scene")
@@ -2206,7 +2211,7 @@ func _notification(what: int) -> void:
 		if router != null:
 			router.reconcile_pointer_buttons(true)
 		_arm_modal_release_guard()
-		_apply_performance_tier()
+		_apply_performance_tier(true)
 		if _pending_bootstrap_reload:
 			_pending_bootstrap_reload = false
 			get_tree().call_deferred("reload_current_scene")
@@ -2350,6 +2355,7 @@ func _reset_presentation_transient_state() -> void:
 		overlays.clear_backlog()
 	_clear_transition_overlays()
 	_clear_load_curtain()
+	_save_slot_prefetch_queue.clear()
 	_clean_scene_image = null
 	_reset_battle_skill1_prev_visible()
 	if stage != null:
@@ -3261,11 +3267,18 @@ func build_diagnostics_report() -> String:
 		win_size.y,
 		str(safe_rect),
 	])
-	lines.append("renderer=%s perf_tier=%s target_fps=%d max_fps=%d" % [
+	var supported_hz := _prefs.supported_refresh_rates_hz()
+	var supported_hz_parts := PackedStringArray()
+	for hz in supported_hz:
+		supported_hz_parts.append("%.2f" % hz)
+	lines.append("renderer=%s perf_tier=%s target_fps=%d max_fps=%d max_supported_hz=%.2f screen_hz=%.2f supported_hz=[%s]" % [
 		render_driver,
 		_prefs.perf_label(),
 		target_fps(),
 		Engine.max_fps,
+		_prefs.current_refresh_rate_hz(),
+		_prefs.raw_screen_refresh_rate_hz(),
+		",".join(supported_hz_parts),
 	])
 	lines.append("phase=%s frames=%d faulted=%s reason=%s" % [
 		phase,
@@ -3456,10 +3469,20 @@ func target_fps() -> int:
 	return _prefs.target_fps()
 
 
-func _apply_performance_tier() -> void:
+func _sync_prefs_platform_bridges() -> void:
+	if _android_importer_override != null and _prefs.android_plugin_override != _android_importer_override:
+		_prefs.android_plugin_override = _android_importer_override
+	if is_ios_platform() and _prefs.ios_refresh_bridge_override == null:
+		var ios_bridge := _ensure_ios_import_bridge()
+		if ios_bridge != null:
+			_prefs.ios_refresh_bridge_override = ios_bridge
+
+
+func _apply_performance_tier(force_native_refresh_sync: bool = false) -> void:
 	_idle_throttle_sec = 0.0
 	_idle_throttle_active = false
-	_prefs.apply_performance_tier(_frame_pacing != null)
+	_sync_prefs_platform_bridges()
+	_prefs.apply_performance_tier(_frame_pacing != null, force_native_refresh_sync)
 	_frame_pacing_target_fps = _prefs.target_fps()
 	_refresh_window_display_state()
 	_sync_frame_pacing_and_interp()
@@ -4703,7 +4726,55 @@ func _maybe_handle_save_ui_action(is_pointer: bool) -> bool:
 		return true
 	if overlays != null:
 		overlays.open_save_confirm(slot, router.hover_position, is_pointer, slot_exists, is_load_mode)
+	if slot_exists:
+		_prefetch_save_slot_assets(slot)
 	return true
+
+
+func _prefetch_save_slot_assets(slot: int) -> void:
+	_save_slot_prefetch_queue.clear()
+	if session != null and session.has_method("WarmMapTilesAsync"):
+		var tiles_path := AppPaths.package_root().path_join("game_data/map_tiles.json").simplify_path()
+		session.call("WarmMapTilesAsync", tiles_path)
+	if assets == null or session == null or not session.has_method("GetCachedSlotPrefetchAssets"):
+		return
+	var info: Variant = session.call("GetCachedSlotPrefetchAssets", slot)
+	if not (info is Dictionary):
+		return
+	var pics: Variant = (info as Dictionary).get("pictures", [])
+	if pics is PackedStringArray or pics is Array:
+		for raw_path in pics:
+			var p := str(raw_path)
+			if p.is_empty() or assets.has_cached(p, "texture"):
+				continue
+			_save_slot_prefetch_queue.append(p)
+	_pump_save_slot_prefetch()
+
+
+func _pump_save_slot_prefetch() -> void:
+	if assets == null:
+		_save_slot_prefetch_queue.clear()
+		return
+	if overlays != null and not overlays.save_confirm_open():
+		if not _save_slot_prefetch_queue.is_empty():
+			_save_slot_prefetch_queue.clear()
+		return
+	if assets.has_method("commit_ready_prefetches"):
+		assets.call("commit_ready_prefetches", 4)
+	if _save_slot_prefetch_queue.is_empty():
+		return
+	var dispatched := 0
+	var has_cap_check := assets.has_method("can_accept_prefetch")
+	while not _save_slot_prefetch_queue.is_empty() and dispatched < 4:
+		var path := _save_slot_prefetch_queue[0]
+		if assets.has_cached(path, "texture"):
+			_save_slot_prefetch_queue.remove_at(0)
+			continue
+		if has_cap_check and not bool(assets.call("can_accept_prefetch")):
+			break
+		_save_slot_prefetch_queue.remove_at(0)
+		assets.prefetch_texture_async(path)
+		dispatched += 1
 
 
 func _on_save_slot_save_requested(slot: int, _pointer_pos: Vector2, _is_pointer: bool) -> void:

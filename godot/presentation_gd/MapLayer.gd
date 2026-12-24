@@ -86,8 +86,9 @@ func load_from_file(path: String, wanted_id: int) -> bool:
 	var next_file: String = str(next_bridge.MapFile)
 	var next_tileset: int = int(next_bridge.TilesetId)
 	var next_layers: Array[PackedInt64Array] = []
-	for layer_idx in next_bridge.LayerCount:
-		next_layers.append(PackedInt64Array(next_bridge.GetLayerWords(layer_idx)))
+	if _debug_visuals:
+		for layer_idx in next_bridge.LayerCount:
+			next_layers.append(PackedInt64Array(next_bridge.GetLayerWords(layer_idx)))
 
 	if _terrain_bridge != null and is_instance_valid(_terrain_bridge):
 		if _terrain_bridge.get_parent() == self:
@@ -202,18 +203,23 @@ func _build_tiles() -> void:
 	_origin = Vector2i(
 		maxi(0, (SCREEN_SIZE.x - map_width * TILE_SIZE) / 2),
 		maxi(0, (SCREEN_SIZE.y - map_height * TILE_SIZE) / 2))
-	var tileset := _get_tileset()
+	var show_tiles := _debug_visuals and visible
+	if show_tiles and _layers.is_empty() and _terrain_bridge != null and is_instance_valid(_terrain_bridge):
+		for layer_idx in _terrain_bridge.LayerCount:
+			_layers.append(PackedInt64Array(_terrain_bridge.GetLayerWords(layer_idx)))
+	var tileset := _get_tileset() if show_tiles else null
 	for layer_index in LAYER_COUNT:
 		var node := TileMapLayer.new()
 		node.name = "Layer%d" % layer_index
-		node.tile_set = tileset
+		if tileset != null:
+			node.tile_set = tileset
 		node.z_index = layer_index
 		node.position = Vector2(_origin)
-		node.visible = _debug_visuals and visible
+		node.visible = show_tiles
 		node.modulate = Color(1, 1, 1, 1.0 if _debug_visuals else 0.0)
 		add_child(node)
 		_tile_layers.append(node)
-		if not node.visible or layer_index >= _layers.size():
+		if not show_tiles or layer_index >= _layers.size():
 			continue
 		var layer := _layers[layer_index]
 		if layer.size() < map_width * map_height:

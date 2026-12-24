@@ -1310,6 +1310,11 @@ class MobileToolsTest(unittest.TestCase):
         self.assertEqual(presets["iOS"]["icons/icon_1024x1024"], "res://assets/boot/generated/ios_icon_1024.png")
         self.assertNotIn("CFBundleDisplayName", presets["iOS"]["application/additional_plist_content"])
         self.assertNotIn("CFBundleName", presets["iOS"]["application/additional_plist_content"])
+        self.assertIn(
+            "<key>CADisableMinimumFrameDurationOnPhone</key><true/>",
+            presets["iOS"]["application/additional_plist_content"],
+        )
+        self.assertEqual(presets["Android"]["gradle_build/use_gradle_build"], "false")
         self.assertEqual(presets["iOS"]["entitlements/increased_memory_limit"], "false")
         self.assertEqual(presets["iOS"]["storyboard/use_launch_screen_storyboard"], "true")
         self.assertEqual(presets["iOS"]["storyboard/image_scale_mode"], "1")
@@ -2930,6 +2935,7 @@ class MobileToolsTest(unittest.TestCase):
         self.assertIn('"Network"', ios_py)
         self.assertIn("lwsmf_ios_trigger_local_network_privacy_alert", ios_py)
         self.assertIn("lwsmf_ios_get_classified_lan_ips", ios_py)
+        self.assertIn("lwsmf_ios_get_max_refresh_rate_hz", ios_py)
         self.assertIn('"900"', ios_py)
 
         presets_text = (REPO_ROOT / "godot/export_presets.cfg").read_text(encoding="utf-8")
@@ -2951,6 +2957,7 @@ class MobileToolsTest(unittest.TestCase):
                 patched.get("NSLocalNetworkUsageDescription"),
                 "用于在局域网内启动临时存档传输服务，供您的电脑或其他设备扫码导入导出游戏存档。",
             )
+            self.assertIs(patched.get("CADisableMinimumFrameDurationOnPhone"), True)
             self.assertNotIn("NSAppTransportSecurity", patched)
             utis = {u["UTTypeIdentifier"]: u for u in patched["UTExportedTypeDeclarations"]}
             self.assertEqual(utis["com.lwsmf.remake.wolf-save"]["UTTypeConformsTo"], ["public.data"])

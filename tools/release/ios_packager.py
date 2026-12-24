@@ -51,6 +51,7 @@ REQUIRED_PICKER_SYMBOLS = (
     "lwsmf_ios_ack_pending_batch",
     "lwsmf_ios_trigger_local_network_privacy_alert",
     "lwsmf_ios_get_classified_lan_ips",
+    "lwsmf_ios_get_max_refresh_rate_hz",
 )
 FORBIDDEN_ENTITLEMENTS = (
     "com.apple.developer.networking.multicast",
@@ -329,6 +330,7 @@ def patch_info_plists_and_privacy(out_dir: Path, privacy_stage: Path) -> None:
         data["CFBundleName"] = APP_LABEL_DEFAULT
         data["LSSupportsOpeningDocumentsInPlace"] = True
         data["UIFileSharingEnabled"] = True
+        data["CADisableMinimumFrameDurationOnPhone"] = True
         data["NSLocalNetworkUsageDescription"] = (
             "用于在局域网内启动临时存档传输服务，供您的电脑或其他设备扫码导入导出游戏存档。"
         )

@@ -3820,6 +3820,8 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	var diag_with_flight: String = str(root.build_diagnostics_report())
 	if not diag_with_flight.contains("[FlightRecorder]") or not diag_with_flight.contains("[LastUncleanExit]") or diag_with_flight.contains("secret_user"):
 		failures.append("build_diagnostics_report must include redacted [FlightRecorder] and [LastUncleanExit] sections")
+	if not diag_with_flight.contains("max_supported_hz=") or not diag_with_flight.contains("screen_hz=") or not diag_with_flight.contains("supported_hz=["):
+		failures.append("build_diagnostics_report must include max_supported_hz, screen_hz, and supported_hz refresh diagnostics")
 	rec_next.record_clean_exit(root.assets)
 	var rec_clean := _CrashFlightRecorder.new(f_log, f_crash)
 	if rec_clean.begin_session(true):
@@ -5169,6 +5171,97 @@ func _test_display_fps_tiers_pacing_and_low_power_prefs(failures: Array[String])
 		pacer.call("Release")
 		if bool(pacer.get("IsActive")):
 			failures.append("WindowsFramePacing.Release() must deactivate timer period")
+
+	# Platform-specific FPS tiers: iOS ProMotion (120/80, no 90) and Android native mode lists.
+	if DisplayAndHotkeyPrefs.available_fps_tiers(120.0, "ios") != [120, 80, 60, 30, 15]:
+		failures.append("iOS 120 Hz must expose [120, 80, 60, 30, 15], got %s" % str(DisplayAndHotkeyPrefs.available_fps_tiers(120.0, "ios")))
+	if DisplayAndHotkeyPrefs.available_fps_tiers(60.0, "ios") != [60, 30, 15]:
+		failures.append("iOS 60 Hz must expose [60, 30, 15], got %s" % str(DisplayAndHotkeyPrefs.available_fps_tiers(60.0, "ios")))
+	if DisplayAndHotkeyPrefs.clamp_target_fps_to_refresh(90, 120.0, "ios") != 80:
+		failures.append("iOS ProMotion must clamp legacy 90 fps down to 80 fps")
+	if DisplayAndHotkeyPrefs.clamp_target_fps_to_refresh(90, 60.0, "ios") != 60:
+		failures.append("iOS 60 Hz must clamp legacy 90 fps down to 60 fps")
+	if str(DisplayAndHotkeyPrefs.FPS_TIER_LABELS.get(80, "")) != "高刷 (80 fps)":
+		failures.append("80 fps tier label must be '高刷 (80 fps)'")
+
+	var ios_bridge_stub_script := GDScript.new()
+	ios_bridge_stub_script.source_code = "extends RefCounted\nvar max_hz := 120\nfunc GetMaxSupportedRefreshRateHz() -> int:\n\treturn max_hz\n"
+	ios_bridge_stub_script.reload()
+	var ios_prefs := DisplayAndHotkeyPrefs.new()
+	ios_prefs.platform_kind_override = "ios"
+	ios_prefs.screen_refresh_rate_override_hz = 60.0
+	ios_prefs.ios_refresh_bridge_override = ios_bridge_stub_script.new()
+	ios_prefs.update_refresh_rate_cache()
+	if ios_prefs.available_tiers_for_current_screen() != [120, 80, 60, 30, 15]:
+		failures.append("iOS bridge 120 Hz fallback must unlock [120, 80, 60, 30, 15], got %s" % str(ios_prefs.available_tiers_for_current_screen()))
+	ios_prefs.set_preferred_target_fps(80)
+	if ios_prefs.effective_target_fps() != 80 or ios_prefs.perf_label() != "高刷 (80 fps)":
+		failures.append("iOS ProMotion must select 80 fps tier cleanly (fps=%d label=%s)" % [ios_prefs.effective_target_fps(), ios_prefs.perf_label()])
+
+	var android_stub_script := GDScript.new()
+	android_stub_script.source_code = (
+		"extends RefCounted\n"
+		+ "var rates := PackedFloat32Array([120.0, 60.0])\n"
+		+ "var applied_targets: Array[int] = []\n"
+		+ "func getSupportedRefreshRates() -> PackedFloat32Array:\n\treturn rates\n"
+		+ "func setTargetFrameRate(target_fps: int) -> bool:\n\tapplied_targets.append(target_fps)\n\treturn true\n"
+	)
+	android_stub_script.reload()
+
+	# Android 60/120 panel must expose [120, 60, 30, 15] without 90.
+	var android_60_120 := DisplayAndHotkeyPrefs.new()
+	android_60_120.platform_kind_override = "android"
+	android_60_120.screen_refresh_rate_override_hz = 60.0
+	var stub_60_120: RefCounted = android_stub_script.new()
+	stub_60_120.rates = PackedFloat32Array([120.0, 60.0])
+	android_60_120.android_plugin_override = stub_60_120
+	android_60_120.update_refresh_rate_cache()
+	if android_60_120.available_tiers_for_current_screen() != [120, 60, 30, 15]:
+		failures.append("Android 60/120 panel must exclude 90 tier, got %s" % str(android_60_120.available_tiers_for_current_screen()))
+	android_60_120.set_preferred_target_fps(90)
+	if android_60_120.effective_target_fps() != 60:
+		failures.append("Android 60/120 panel must clamp 90 -> 60 (got %d)" % android_60_120.effective_target_fps())
+
+	# Android 60/90/120 LTPO panel: instantaneous drop to 60/10 Hz must not snap active 120 fps back to 60.
+	var android_ltpo := DisplayAndHotkeyPrefs.new()
+	android_ltpo.platform_kind_override = "android"
+	android_ltpo.screen_refresh_rate_override_hz = 60.0
+	var stub_ltpo: RefCounted = android_stub_script.new()
+	stub_ltpo.rates = PackedFloat32Array([120.0, 90.0, 60.0])
+	android_ltpo.android_plugin_override = stub_ltpo
+	android_ltpo.update_refresh_rate_cache()
+	if android_ltpo.available_tiers_for_current_screen() != [120, 90, 60, 30, 15]:
+		failures.append("Android 60/90/120 panel must expose [120, 90, 60, 30, 15], got %s" % str(android_ltpo.available_tiers_for_current_screen()))
+	android_ltpo.set_preferred_target_fps(120)
+	android_ltpo.apply_performance_tier()
+	if stub_ltpo.applied_targets != [120]:
+		failures.append("Android apply_performance_tier must call setTargetFrameRate(120), got %s" % str(stub_ltpo.applied_targets))
+	# Repeated apply without change skips redundant JNI call; forced focus/resume sync re-applies.
+	android_ltpo.apply_performance_tier(true, false)
+	if stub_ltpo.applied_targets != [120]:
+		failures.append("Android repeated apply with same target should not spam setTargetFrameRate, got %s" % str(stub_ltpo.applied_targets))
+	android_ltpo.apply_performance_tier(true, true)
+	if stub_ltpo.applied_targets != [120, 120]:
+		failures.append("Android forced resume/focus sync must re-call setTargetFrameRate(120), got %s" % str(stub_ltpo.applied_targets))
+	# LTPO drops instantaneous screen refresh rate to 10 Hz: hardware mode ceiling keeps 120 fps intact.
+	android_ltpo.screen_refresh_rate_override_hz = 10.0
+	var resampled_hz := android_ltpo.update_refresh_rate_cache()
+	if resampled_hz < 119.5 or android_ltpo.effective_target_fps() != 120:
+		failures.append("Android LTPO drop to 10 Hz must not clamp active 120 fps (hz=%s fps=%d)" % [str(resampled_hz), android_ltpo.effective_target_fps()])
+	# Idle throttle lowers native rate temporarily without mutating preferred_target_fps, then wake restores 120.
+	android_ltpo.sync_android_target_frame_rate(15)
+	if android_ltpo.preferred_target_fps != 120:
+		failures.append("idle native frame rate sync must not overwrite preferred_target_fps")
+	android_ltpo.apply_performance_tier()
+	if stub_ltpo.applied_targets != [120, 120, 15, 120]:
+		failures.append("idle throttle -> wake must sync 15 then restore 120, got %s" % str(stub_ltpo.applied_targets))
+
+	# Android without plugin safely falls back to instantaneous screen refresh rate.
+	var android_no_plugin := DisplayAndHotkeyPrefs.new()
+	android_no_plugin.platform_kind_override = "android"
+	android_no_plugin.refresh_rate_override_hz = 120.0
+	if android_no_plugin.available_tiers_for_current_screen() != [120, 90, 60, 30, 15]:
+		failures.append("Android fallback without plugin must use refresh_hz tiers, got %s" % str(android_no_plugin.available_tiers_for_current_screen()))
 
 
 func _test_save_thumbnail_lazy_capture_and_async_serialization(script: GDScript, failures: Array[String]) -> void:

@@ -623,6 +623,13 @@ func run_suite() -> bool:
 	keep_db.drain_prefetch_tasks()
 	if not keep_db.has_pending_prefetch("Picture/p2.png"):
 		failures.append("single-key invalidate must not discard an unrelated in-flight prefetch")
+	if not keep_db.can_accept_prefetch():
+		failures.append("can_accept_prefetch must be true under budget and pending cap")
+	var committed_count := keep_db.commit_ready_prefetches(4)
+	if committed_count != 1 or not keep_db.has_cached("Picture/p2.png", "texture") or keep_db.pending_prefetch_count() != 0:
+		failures.append("commit_ready_prefetches must promote pending decoded images into texture cache (committed=%d cached=%s pending=%d)" % [
+			committed_count, str(keep_db.has_cached("Picture/p2.png", "texture")), keep_db.pending_prefetch_count()
+		])
 
 	var drop_db := AssetDB.new(pre_dir, AssetDB.MemoryPolicy.new("desktop", 32 * 1024 * 1024, 1.0, false))
 	drop_db.prefetch_texture_async("Picture/p2.png")
