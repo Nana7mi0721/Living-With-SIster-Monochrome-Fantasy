@@ -14,6 +14,7 @@ signal fault_restart_requested
 signal fault_modal_closed
 signal save_overwrite_confirmed(slot: int, pointer_pos: Vector2, is_pointer: bool)
 signal save_load_confirmed(slot: int)
+signal save_delete_confirmed(slot: int)
 signal save_overwrite_cancelled
 signal quit_confirmed
 signal quit_cancelled
@@ -34,6 +35,15 @@ signal bg_resume_dismiss_requested
 signal audio_settings_closed
 signal audio_mix_changed(bgm_level: int, bgs_level: int, se_level: int, muted: bool)
 signal audio_master_level_changed(step: int)
+signal settings_closed
+signal settings_fps_selected(fps: int)
+signal settings_scale_mode_selected(mode_idx: int)
+signal settings_low_power_toggled(enabled: bool)
+signal settings_touch_double_tap_toggled(enabled: bool)
+signal settings_auto_read_speed_selected(speed_idx: int)
+signal settings_gamepad_swap_selected(swapped: bool)
+signal settings_gamepad_sensitivity_selected(sens: float)
+signal settings_tab_reset_requested(tab: String)
 signal auto_badge_speed_requested
 signal auto_badge_disable_requested
 
@@ -93,12 +103,19 @@ var _save_confirm_label: Label
 var _save_confirm_save_btn: Button
 var _save_confirm_load_btn: Button
 var _save_confirm_cancel: Button
+var _save_confirm_delete_btn: Button
 var _save_confirm_open := false
 var _save_confirm_slot := 0
 var _save_confirm_pos := Vector2.ZERO
 var _save_confirm_is_pointer := false
 var _save_confirm_slot_exists := true
 var _save_confirm_is_load_mode := false
+var _save_confirm_in_title := false
+var _save_delete_confirm_root: Control
+var _save_delete_confirm_label: Label
+var _save_delete_confirm_cancel_btn: Button
+var _save_delete_confirm_ok_btn: Button
+var _save_delete_confirm_open := false
 
 var _quit_confirm_root: Control
 var _quit_confirm_cancel: Button
@@ -248,18 +265,20 @@ var _drawer_root: Control
 var _drawer_panel: PanelContainer
 var _drawer_scroll: ScrollContainer
 var _drawer_tab: Button
+var _drawer_gameplay_box: VBoxContainer
+var _drawer_thumb_grid: GridContainer
+var _drawer_auto_row: HBoxContainer
 var _drawer_backlog_btn: Button
 var _drawer_auto_read_btn: Button
 var _drawer_auto_speed_btn: Button
 var _drawer_hide_ui_btn: Button
-var _drawer_perf_btn: Button
-var _drawer_low_power_btn: Button
-var _drawer_scale_btn: Button
-var _drawer_gamepad_swap_btn: Button
-var _drawer_gamepad_sens_btn: Button
+var _drawer_transfer_btn: Button
+var _drawer_mods_btn: Button
+var _drawer_settings_btn: Button
 var _drawer_title_btn: Button
 var _drawer_quicksave_btn: Button
 var _drawer_quickload_btn: Button
+var _drawer_close_btn: Button
 var _auto_badge_root: PanelContainer
 var _auto_badge_label: Label
 var _auto_badge_active := false
@@ -347,6 +366,33 @@ var _audio_mute_btn: Button
 var _audio_close_btn: Button
 var _audio_levels: Array[int] = [10, 10, 10]
 var _audio_muted := false
+
+var _settings_root: Control
+var _settings_panel: PanelContainer
+var _settings_scroll: ScrollContainer
+var _settings_open := false
+var _settings_active_tab := "display"
+var _settings_tab_buttons: Dictionary = {}
+var _settings_tab_containers: Dictionary = {}
+var _settings_reset_btn: Button
+var _settings_close_btn: Button
+var _settings_refresh_subtitle: Label
+var _settings_fps_row: HBoxContainer
+var _settings_fps_buttons: Dictionary = {}
+var _settings_fps_tiers_cache: Array[int] = []
+var _settings_scale_buttons: Array[Button] = []
+var _settings_low_power_btn: Button
+var _settings_touch_double_tap_btn: Button
+var _settings_auto_speed_buttons: Array[Button] = []
+var _settings_gesture_toggle_btn: Button
+var _settings_gamepad_toggle_btn: Button
+var _settings_gamepad_body: VBoxContainer
+var _settings_gamepad_expanded := false
+var _settings_gamepad_user_toggled := false
+var _settings_gamepad_swap_buttons: Array[Button] = []
+var _settings_gamepad_sens_buttons: Array[Button] = []
+var _settings_status_label: Label
+var _settings_snapshot: Dictionary = {}
 
 
 func _init() -> void:
@@ -825,6 +871,8 @@ func _reset_modal_touch_cancel() -> void:
 func _active_modal_root() -> Control:
 	if _safe_boot_open and _safe_boot_root != null:
 		return _safe_boot_root
+	if _save_delete_confirm_open and _save_delete_confirm_root != null:
+		return _save_delete_confirm_root
 	if _save_confirm_open and _save_confirm_root != null:
 		return _save_confirm_root
 	if _quit_confirm_open and _quit_confirm_root != null:
@@ -837,8 +885,8 @@ func _active_modal_root() -> Control:
 		return _transfer_root
 	if _title_confirm_open and _title_confirm_root != null:
 		return _title_confirm_root
-	if _audio_open and _audio_root != null:
-		return _audio_root
+	if _settings_open and _settings_root != null:
+		return _settings_root
 	if _drawer_open and _drawer_root != null:
 		return _drawer_root
 	if _backlog_open and _backlog_root != null:
@@ -1011,6 +1059,7 @@ func _handle_modal_touch_cancel(event: InputEvent) -> bool:
 func _modal_scroll_containers() -> Array[ScrollContainer]:
 	var out: Array[ScrollContainer] = []
 	for candidate in [
+		_settings_scroll,
 		_transfer_slot_scroll,
 		_transfer_export_slot_scroll,
 		_transfer_batch_scroll,
@@ -1195,17 +1244,18 @@ func set_transfer_context(save_dir: String, session_ctrl: Object = null) -> void
 
 
 func is_modal_open() -> bool:
-	return _backlog_open or _title_confirm_open or _save_confirm_open or _quit_confirm_open or _transfer_open or _mods_open or _mods_confirm_open or _safe_boot_open or _audio_open or _drawer_open
+	return _backlog_open or _title_confirm_open or _save_confirm_open or _save_delete_confirm_open or _quit_confirm_open or _transfer_open or _mods_open or _mods_confirm_open or _safe_boot_open or _settings_open or _audio_open or _drawer_open
 
 
 func is_blocking_modal_open() -> bool:
-	return _backlog_open or _title_confirm_open or _save_confirm_open or _quit_confirm_open or _transfer_open or _mods_open or _mods_confirm_open or _safe_boot_open or _audio_open or fault_modal_visible()
+	return _backlog_open or _title_confirm_open or _save_confirm_open or _save_delete_confirm_open or _quit_confirm_open or _transfer_open or _mods_open or _mods_confirm_open or _safe_boot_open or _settings_open or _audio_open or fault_modal_visible()
 
 
 ## True when a modal OTHER than the initiating Android file-picker owner is open.
 func is_blocking_modal_for_picker(picker_owner: String) -> bool:
 	if fault_modal_visible() or _backlog_open or _title_confirm_open or _save_confirm_open \
-			or _quit_confirm_open or _safe_boot_open or _audio_open or _drawer_open or _mods_confirm_open:
+			or _save_delete_confirm_open or _quit_confirm_open or _safe_boot_open \
+			or _settings_open or _audio_open or _drawer_open or _mods_confirm_open:
 		return true
 	if picker_owner == "mods":
 		return _transfer_open
@@ -1262,6 +1312,8 @@ func _sync_touch_hint_labels() -> void:
 		_mods_close_btn.text = "关闭" if _touch_ui_enabled else "关闭（Esc）"
 	if _audio_close_btn != null:
 		_audio_close_btn.text = "关闭" if _touch_ui_enabled else "关闭（Esc）"
+	if _settings_close_btn != null:
+		_settings_close_btn.text = "关闭" if _touch_ui_enabled else "关闭（Esc）"
 
 
 func apply_safe_area(insets: Dictionary) -> void:
@@ -1281,6 +1333,7 @@ func apply_safe_area(insets: Dictionary) -> void:
 	_layout_save_page_bar()
 	_layout_bg_resume_banner()
 	_layout_drawer()
+	_layout_settings_modal()
 
 
 func bottom_safe_inset() -> float:
@@ -1405,14 +1458,16 @@ func close_other_modals(except_modal: String = "") -> void:
 		close_backlog()
 	if except_modal != "title_confirm" and _title_confirm_open:
 		cancel_title_confirm()
+	if except_modal != "save_confirm" and _save_delete_confirm_open:
+		cancel_save_delete_confirm()
 	if except_modal != "save_confirm" and _save_confirm_open:
 		cancel_save_overwrite()
 	if except_modal != "quit_confirm" and _quit_confirm_open:
 		cancel_quit()
 	if except_modal != "drawer" and _drawer_open:
 		close_drawer()
-	if except_modal != "audio" and _audio_open:
-		close_audio_settings()
+	if except_modal != "audio" and except_modal != "settings" and (_settings_open or _audio_open):
+		close_settings()
 
 
 func _record_joy_cancel_timestamp_for_host() -> void:
@@ -1670,6 +1725,26 @@ static func _modal_button_boxes() -> Dictionary:
 	}
 
 
+static func _modal_danger_button_boxes() -> Dictionary:
+	return {
+		"normal": _make_modal_style(Color(0.24, 0.085, 0.095, 0.95), Color(0.80, 0.28, 0.30, 0.90)),
+		"hover": _make_modal_style(Color(0.36, 0.115, 0.130, 1.0), Color(0.98, 0.48, 0.48, 0.98)),
+		"pressed": _make_modal_style(Color(0.44, 0.140, 0.155, 1.0), Color(1.0, 0.62, 0.62, 1.0)),
+		"disabled": _make_modal_style(Color(0.16, 0.10, 0.11, 0.78), Color(0.42, 0.24, 0.25, 0.55)),
+		"focus": _make_modal_style(Color(0.36, 0.115, 0.130, 0.0), Color(1.0, 0.62, 0.62, 0.98), false),
+	}
+
+
+static func _modal_active_segment_boxes() -> Dictionary:
+	return {
+		"normal": _make_modal_style(Color(0.24, 0.36, 0.54, 0.98), Color(0.68, 0.86, 1.0, 0.98)),
+		"hover": _make_modal_style(Color(0.28, 0.42, 0.62, 1.0), Color(0.84, 0.94, 1.0, 1.0)),
+		"pressed": _make_modal_style(Color(0.30, 0.45, 0.66, 1.0), Color(0.88, 0.96, 1.0, 1.0)),
+		"disabled": _make_modal_style(Color(0.18, 0.24, 0.34, 0.85), Color(0.46, 0.58, 0.74, 0.65)),
+		"focus": _make_modal_style(Color(0.28, 0.42, 0.62, 0.0), Color(0.96, 0.98, 1.0, 0.98), false),
+	}
+
+
 static func _style_modal_button(btn: Button, boxes: Dictionary, min_size: Vector2 = Vector2(148, 44), font_size: int = 18) -> void:
 	btn.custom_minimum_size = min_size
 	btn.add_theme_font_override("font", UiSkin.system_ui_font())
@@ -1744,7 +1819,7 @@ func _create_modal_shell(
 func _build_save_confirm() -> void:
 	if _save_confirm_root != null:
 		return
-	var shell := _create_modal_shell("SaveOverwriteConfirm", 135, 0.72, Vector2(280.0, 120.0), true, [28, 24, 28, 24], 14)
+	var shell := _create_modal_shell("SaveOverwriteConfirm", 135, 0.72, Vector2(280.0, 146.0), true, [28, 22, 28, 20], 12)
 	_save_confirm_root = shell["root"]
 	var column: VBoxContainer = shell["column"]
 
@@ -1791,21 +1866,87 @@ func _build_save_confirm() -> void:
 	_save_confirm_cancel.pressed.connect(cancel_save_overwrite)
 	buttons.add_child(_save_confirm_cancel)
 
+	var danger_row := HBoxContainer.new()
+	danger_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	column.add_child(danger_row)
+
+	_save_confirm_delete_btn = Button.new()
+	_save_confirm_delete_btn.name = "DeleteSaveSlotButton"
+	_save_confirm_delete_btn.text = "删除此存档"
+	_style_modal_button(_save_confirm_delete_btn, _modal_danger_button_boxes(), Vector2(148, 36), 15)
+	_save_confirm_delete_btn.add_theme_color_override("font_color", Color(1.0, 0.78, 0.78, 1.0))
+	_save_confirm_delete_btn.visible = false
+	_save_confirm_delete_btn.pressed.connect(open_save_delete_confirm)
+	danger_row.add_child(_save_confirm_delete_btn)
+
+
+func _build_save_delete_confirm() -> void:
+	if _save_delete_confirm_root != null:
+		return
+	var shell := _create_modal_shell("SaveDeleteConfirm", 138, 0.76, Vector2(260.0, 118.0), true, [26, 22, 26, 22], 14)
+	_save_delete_confirm_root = shell["root"]
+	var column: VBoxContainer = shell["column"]
+
+	var title := Label.new()
+	title.text = "确认删除存档？"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_font_override("font", UiSkin.system_ui_bold_font())
+	title.add_theme_font_size_override("font_size", 24)
+	title.add_theme_color_override("font_color", Color(1.0, 0.80, 0.80, 1.0))
+	column.add_child(title)
+
+	_save_delete_confirm_label = Label.new()
+	_save_delete_confirm_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_save_delete_confirm_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_save_delete_confirm_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_save_delete_confirm_label.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_save_delete_confirm_label.add_theme_font_override("font", UiSkin.system_ui_font())
+	_save_delete_confirm_label.add_theme_font_size_override("font_size", 17)
+	_save_delete_confirm_label.add_theme_color_override("font_color", Color(0.90, 0.92, 0.96, 1.0))
+	column.add_child(_save_delete_confirm_label)
+
+	var buttons := HBoxContainer.new()
+	buttons.add_theme_constant_override("separation", 18)
+	buttons.alignment = BoxContainer.ALIGNMENT_CENTER
+	column.add_child(buttons)
+
+	_save_delete_confirm_cancel_btn = Button.new()
+	_save_delete_confirm_cancel_btn.name = "SaveDeleteCancelButton"
+	_save_delete_confirm_cancel_btn.text = "取消"
+	_style_modal_button(_save_delete_confirm_cancel_btn, _modal_button_boxes(), Vector2(140, 42), 17)
+	_save_delete_confirm_cancel_btn.pressed.connect(cancel_save_delete_confirm)
+	buttons.add_child(_save_delete_confirm_cancel_btn)
+
+	_save_delete_confirm_ok_btn = Button.new()
+	_save_delete_confirm_ok_btn.name = "SaveDeleteConfirmButton"
+	_save_delete_confirm_ok_btn.text = "确认删除"
+	_style_modal_button(_save_delete_confirm_ok_btn, _modal_danger_button_boxes(), Vector2(140, 42), 17)
+	_save_delete_confirm_ok_btn.add_theme_color_override("font_color", Color(1.0, 0.82, 0.82, 1.0))
+	_save_delete_confirm_ok_btn.pressed.connect(confirm_save_delete)
+	buttons.add_child(_save_delete_confirm_ok_btn)
+
 
 func save_confirm_open() -> bool:
 	return _save_confirm_open
 
 
-func open_save_confirm(slot: int, pointer_pos: Vector2 = Vector2.ZERO, is_pointer: bool = false, slot_exists: bool = true, is_load_mode: bool = false) -> void:
+func save_delete_confirm_open() -> bool:
+	return _save_delete_confirm_open
+
+
+func open_save_confirm(slot: int, pointer_pos: Vector2 = Vector2.ZERO, is_pointer: bool = false, slot_exists: bool = true, is_load_mode: bool = false, in_title: bool = false) -> void:
 	if is_load_mode and not slot_exists:
 		return
 	close_other_modals("save_confirm")
 	_build_save_confirm()
+	cancel_save_delete_confirm()
+	var can_delete := in_title and slot_exists and is_load_mode and slot > 0
 	_save_confirm_slot = maxi(1, slot)
 	_save_confirm_pos = pointer_pos
 	_save_confirm_is_pointer = is_pointer
 	_save_confirm_slot_exists = slot_exists
 	_save_confirm_is_load_mode = is_load_mode
+	_save_confirm_in_title = in_title
 	if _save_confirm_title != null:
 		_save_confirm_title.text = "存档槽 %d" % _save_confirm_slot
 	if _save_confirm_label != null:
@@ -1816,6 +1957,8 @@ func open_save_confirm(slot: int, pointer_pos: Vector2 = Vector2.ZERO, is_pointe
 		_save_confirm_load_btn.visible = slot_exists
 	if _save_confirm_cancel != null:
 		_save_confirm_cancel.visible = true
+	if _save_confirm_delete_btn != null:
+		_save_confirm_delete_btn.visible = can_delete
 	if _save_confirm_root != null:
 		_save_confirm_root.visible = true
 	_save_confirm_open = true
@@ -1828,7 +1971,49 @@ func open_save_confirm(slot: int, pointer_pos: Vector2 = Vector2.ZERO, is_pointe
 			_save_confirm_save_btn.grab_focus()
 
 
+func open_save_delete_confirm() -> bool:
+	if not _save_confirm_open or not _save_confirm_in_title or not _save_confirm_is_load_mode \
+			or not _save_confirm_slot_exists or _save_confirm_slot <= 0:
+		return false
+	if _save_confirm_delete_btn == null or not _save_confirm_delete_btn.visible:
+		return false
+	_build_save_delete_confirm()
+	if _save_delete_confirm_label != null:
+		_save_delete_confirm_label.text = "确认删除槽位 %02d？此操作不可撤销" % _save_confirm_slot
+	if _save_delete_confirm_root != null:
+		_save_delete_confirm_root.visible = true
+	_save_delete_confirm_open = true
+	if _save_delete_confirm_cancel_btn != null and is_inside_tree():
+		_save_delete_confirm_cancel_btn.grab_focus()
+	return true
+
+
+func cancel_save_delete_confirm() -> void:
+	if not _save_delete_confirm_open:
+		return
+	_save_delete_confirm_open = false
+	if _save_delete_confirm_root != null:
+		_save_delete_confirm_root.visible = false
+	if not _touch_ui_enabled and _save_confirm_open and _save_confirm_cancel != null and is_inside_tree():
+		_save_confirm_cancel.grab_focus()
+
+
+func confirm_save_delete() -> bool:
+	if not _save_delete_confirm_open or not _save_confirm_open or not _save_confirm_in_title or _save_confirm_slot <= 0:
+		return false
+	var target_slot := _save_confirm_slot
+	_save_delete_confirm_open = false
+	if _save_delete_confirm_root != null:
+		_save_delete_confirm_root.visible = false
+	_save_confirm_open = false
+	if _save_confirm_root != null:
+		_save_confirm_root.visible = false
+	save_delete_confirmed.emit(target_slot)
+	return true
+
+
 func cancel_save_overwrite() -> void:
+	cancel_save_delete_confirm()
 	if not _save_confirm_open:
 		return
 	_save_confirm_open = false
@@ -1838,6 +2023,7 @@ func cancel_save_overwrite() -> void:
 
 
 func confirm_save_overwrite() -> bool:
+	cancel_save_delete_confirm()
 	if not _save_confirm_open:
 		return false
 	_save_confirm_open = false
@@ -1848,6 +2034,7 @@ func confirm_save_overwrite() -> bool:
 
 
 func confirm_save_load() -> bool:
+	cancel_save_delete_confirm()
 	if not _save_confirm_open:
 		return false
 	_save_confirm_open = false
@@ -1861,11 +2048,14 @@ func save_confirm_mode_state() -> Dictionary:
 	return {
 		"open": _save_confirm_open,
 		"slot": _save_confirm_slot,
+		"in_title": _save_confirm_in_title,
 		"title": _save_confirm_title.text if _save_confirm_title != null else "",
 		"body": _save_confirm_label.text if _save_confirm_label != null else "",
 		"can_save": _save_confirm_open and _save_confirm_save_btn != null and _save_confirm_save_btn.visible,
 		"can_load": _save_confirm_open and _save_confirm_load_btn != null and _save_confirm_load_btn.visible,
 		"can_cancel": _save_confirm_open and _save_confirm_cancel != null and _save_confirm_cancel.visible,
+		"can_delete": _save_confirm_open and _save_confirm_delete_btn != null and _save_confirm_delete_btn.visible,
+		"delete_confirm_open": _save_delete_confirm_open,
 	}
 
 
@@ -2040,16 +2230,17 @@ func save_page_bar_rect() -> Rect2:
 	return Rect2(_save_bar_root.position, _save_bar_root.size)
 
 
-# Mobile Quick Drawer.
+# Mobile Quick Drawer (2-tier layout; DrawerTab stays fixed at 64x34 z=96).
 
 func _build_drawer() -> void:
 	if _drawer_root != null:
 		return
+	var boxes := _modal_button_boxes()
 	_drawer_tab = Button.new()
 	_drawer_tab.name = "DrawerTab"
 	_drawer_tab.text = "菜单"
 	_drawer_tab.z_index = 96
-	_style_modal_button(_drawer_tab, _modal_button_boxes(), Vector2(64, 34), 16)
+	_style_modal_button(_drawer_tab, boxes, Vector2(64, 34), 16)
 	_drawer_tab.size = Vector2(64, 34)
 	_drawer_tab.visible = false
 	_drawer_tab.pressed.connect(toggle_drawer)
@@ -2071,122 +2262,155 @@ func _build_drawer() -> void:
 	_drawer_root.add_child(scrim)
 
 	_drawer_panel = PanelContainer.new()
+	_drawer_panel.add_theme_stylebox_override("panel", _make_modal_card_style())
 	_drawer_root.add_child(_drawer_panel)
 
 	var margin := MarginContainer.new()
-	for side in ["left", "top", "right", "bottom"]:
-		margin.add_theme_constant_override("margin_" + side, 10)
+	margin.add_theme_constant_override("margin_left", 8)
+	margin.add_theme_constant_override("margin_right", 8)
+	margin.add_theme_constant_override("margin_top", 10)
+	margin.add_theme_constant_override("margin_bottom", 10)
 	_drawer_panel.add_child(margin)
+
+	var outer_col := VBoxContainer.new()
+	outer_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	outer_col.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	outer_col.add_theme_constant_override("separation", 8)
+	margin.add_child(outer_col)
+
+	var header := Label.new()
+	header.text = "快捷菜单"
+	header.add_theme_font_override("font", UiSkin.system_ui_bold_font())
+	header.add_theme_font_size_override("font_size", 18)
+	header.add_theme_color_override("font_color", Color(0.96, 0.97, 0.99, 1.0))
+	outer_col.add_child(header)
 
 	var scroll := ScrollContainer.new()
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
 	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	margin.add_child(scroll)
+	outer_col.add_child(scroll)
 	_drawer_scroll = scroll
 
 	var col := VBoxContainer.new()
 	col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	col.add_theme_constant_override("separation", 5)
+	col.add_theme_constant_override("separation", 8)
 	scroll.add_child(col)
 
-	var header := Label.new()
-	header.text = "快捷菜单"
-	header.add_theme_font_size_override("font_size", 18)
-	col.add_child(header)
+	_drawer_gameplay_box = VBoxContainer.new()
+	_drawer_gameplay_box.name = "DrawerGameplaySection"
+	_drawer_gameplay_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_drawer_gameplay_box.add_theme_constant_override("separation", 8)
+	col.add_child(_drawer_gameplay_box)
 
-	_build_drawer_gesture_card(col)
+	_drawer_thumb_grid = GridContainer.new()
+	_drawer_thumb_grid.name = "DrawerThumbGrid"
+	_drawer_thumb_grid.columns = 2
+	_drawer_thumb_grid.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_drawer_thumb_grid.add_theme_constant_override("h_separation", 8)
+	_drawer_thumb_grid.add_theme_constant_override("v_separation", 8)
+	_drawer_gameplay_box.add_child(_drawer_thumb_grid)
 
-	var backlog_btn := Button.new()
-	_drawer_backlog_btn = backlog_btn
-	backlog_btn.text = "消息回顾"
-	backlog_btn.pressed.connect(func() -> void: _emit_drawer_action("backlog"))
-	col.add_child(backlog_btn)
+	_drawer_quicksave_btn = Button.new()
+	_drawer_quicksave_btn.text = "快存"
+	_drawer_quicksave_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_style_modal_button(_drawer_quicksave_btn, boxes, Vector2(110, 44), 15)
+	_drawer_quicksave_btn.pressed.connect(func() -> void: _emit_drawer_action("quick_save"))
+	_drawer_thumb_grid.add_child(_drawer_quicksave_btn)
 
-	var audio_btn := Button.new()
-	audio_btn.text = "音频设置"
-	audio_btn.pressed.connect(func() -> void: _emit_drawer_action("audio_settings"))
-	col.add_child(audio_btn)
+	_drawer_quickload_btn = Button.new()
+	_drawer_quickload_btn.text = "快读"
+	_drawer_quickload_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_style_modal_button(_drawer_quickload_btn, boxes, Vector2(110, 44), 15)
+	_drawer_quickload_btn.pressed.connect(func() -> void: _emit_drawer_action("quick_load"))
+	_drawer_thumb_grid.add_child(_drawer_quickload_btn)
+
+	_drawer_backlog_btn = Button.new()
+	_drawer_backlog_btn.text = "消息回顾"
+	_drawer_backlog_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_style_modal_button(_drawer_backlog_btn, boxes, Vector2(110, 44), 15)
+	_drawer_backlog_btn.pressed.connect(func() -> void: _emit_drawer_action("backlog"))
+	_drawer_thumb_grid.add_child(_drawer_backlog_btn)
+
+	_drawer_hide_ui_btn = Button.new()
+	_drawer_hide_ui_btn.text = "隐藏UI赏CG"
+	_drawer_hide_ui_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_style_modal_button(_drawer_hide_ui_btn, boxes, Vector2(110, 44), 14)
+	_drawer_hide_ui_btn.pressed.connect(func() -> void: _emit_drawer_action("hide_ui_cg"))
+	_drawer_thumb_grid.add_child(_drawer_hide_ui_btn)
+
+	_drawer_auto_row = HBoxContainer.new()
+	_drawer_auto_row.name = "DrawerAutoReadRow"
+	_drawer_auto_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_drawer_auto_row.add_theme_constant_override("separation", 6)
+	_drawer_gameplay_box.add_child(_drawer_auto_row)
 
 	_drawer_auto_read_btn = Button.new()
 	_drawer_auto_read_btn.text = "自动播放: 关"
+	_drawer_auto_read_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_style_modal_button(_drawer_auto_read_btn, boxes, Vector2(140, 44), 14)
 	_drawer_auto_read_btn.pressed.connect(func() -> void: _emit_drawer_action("toggle_auto_read"))
-	col.add_child(_drawer_auto_read_btn)
+	_drawer_auto_row.add_child(_drawer_auto_read_btn)
 
 	_drawer_auto_speed_btn = Button.new()
-	_drawer_auto_speed_btn.text = "自动速度: 中"
+	_drawer_auto_speed_btn.text = "速度: 中"
+	_style_modal_button(_drawer_auto_speed_btn, boxes, Vector2(82, 44), 14)
 	_drawer_auto_speed_btn.pressed.connect(func() -> void: _emit_drawer_action("auto_read_speed"))
-	col.add_child(_drawer_auto_speed_btn)
+	_drawer_auto_row.add_child(_drawer_auto_speed_btn)
 
-	_drawer_hide_ui_btn = Button.new()
-	_drawer_hide_ui_btn.text = "隐藏 UI 赏 CG"
-	_drawer_hide_ui_btn.pressed.connect(func() -> void: _emit_drawer_action("hide_ui_cg"))
-	col.add_child(_drawer_hide_ui_btn)
+	var mid_col := VBoxContainer.new()
+	mid_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	mid_col.add_theme_constant_override("separation", 6)
+	col.add_child(mid_col)
 
-	_drawer_quicksave_btn = Button.new()
-	_drawer_quicksave_btn.text = "快速存档"
-	_drawer_quicksave_btn.pressed.connect(func() -> void: _emit_drawer_action("quick_save"))
-	col.add_child(_drawer_quicksave_btn)
+	_drawer_transfer_btn = Button.new()
+	_drawer_transfer_btn.text = "存档导入/导出"
+	_drawer_transfer_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_style_modal_button(_drawer_transfer_btn, boxes, Vector2(0, 40), 15)
+	_drawer_transfer_btn.pressed.connect(func() -> void: _emit_drawer_action("save_transfer"))
+	mid_col.add_child(_drawer_transfer_btn)
 
-	_drawer_quickload_btn = Button.new()
-	_drawer_quickload_btn.text = "快速读档"
-	_drawer_quickload_btn.pressed.connect(func() -> void: _emit_drawer_action("quick_load"))
-	col.add_child(_drawer_quickload_btn)
+	_drawer_mods_btn = Button.new()
+	_drawer_mods_btn.text = "Mod 管理"
+	_drawer_mods_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_style_modal_button(_drawer_mods_btn, boxes, Vector2(0, 40), 15)
+	_drawer_mods_btn.pressed.connect(func() -> void: _emit_drawer_action("mod_manager"))
+	mid_col.add_child(_drawer_mods_btn)
 
-	var transfer_btn := Button.new()
-	transfer_btn.text = "存档导入 / 导出"
-	transfer_btn.pressed.connect(func() -> void: _emit_drawer_action("save_transfer"))
-	col.add_child(transfer_btn)
-
-	var mods_btn := Button.new()
-	mods_btn.text = "Mod 管理"
-	mods_btn.pressed.connect(func() -> void: _emit_drawer_action("mod_manager"))
-	col.add_child(mods_btn)
-
-	_drawer_perf_btn = Button.new()
-	_drawer_perf_btn.text = "帧率档位: 60 fps"
-	_drawer_perf_btn.pressed.connect(func() -> void: _emit_drawer_action("perf_tier"))
-	col.add_child(_drawer_perf_btn)
-
-	_drawer_low_power_btn = Button.new()
-	_drawer_low_power_btn.text = "低功耗停帧: 关"
-	_drawer_low_power_btn.pressed.connect(func() -> void: _emit_drawer_action("low_power_idle"))
-	col.add_child(_drawer_low_power_btn)
-
-	_drawer_scale_btn = Button.new()
-	_drawer_scale_btn.text = "缩放模式"
-	_drawer_scale_btn.pressed.connect(func() -> void: _emit_drawer_action("scale_mode"))
-	col.add_child(_drawer_scale_btn)
-
-	_drawer_gamepad_swap_btn = Button.new()
-	_drawer_gamepad_swap_btn.text = "手柄确认键(试验性): A 确认"
-	_drawer_gamepad_swap_btn.add_theme_font_override("font", UiSkin.system_ui_font())
-	_drawer_gamepad_swap_btn.pressed.connect(func() -> void: _emit_drawer_action("gamepad_swap"))
-	col.add_child(_drawer_gamepad_swap_btn)
-
-	_drawer_gamepad_sens_btn = Button.new()
-	_drawer_gamepad_sens_btn.text = "手柄光标速度(试验性): 1.0x"
-	_drawer_gamepad_sens_btn.add_theme_font_override("font", UiSkin.system_ui_font())
-	_drawer_gamepad_sens_btn.pressed.connect(func() -> void: _emit_drawer_action("gamepad_cursor_sens"))
-	col.add_child(_drawer_gamepad_sens_btn)
+	_drawer_settings_btn = Button.new()
+	_drawer_settings_btn.text = "系统设置"
+	_drawer_settings_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_style_modal_button(_drawer_settings_btn, boxes, Vector2(0, 40), 15)
+	_drawer_settings_btn.pressed.connect(func() -> void: _emit_drawer_action("system_settings"))
+	mid_col.add_child(_drawer_settings_btn)
 
 	_drawer_title_btn = Button.new()
 	_drawer_title_btn.text = "返回标题"
+	_drawer_title_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_style_modal_button(_drawer_title_btn, boxes, Vector2(0, 40), 15)
 	_drawer_title_btn.pressed.connect(func() -> void: _emit_drawer_action("return_title"))
-	col.add_child(_drawer_title_btn)
+	mid_col.add_child(_drawer_title_btn)
 
-	var diag_btn := Button.new()
-	diag_btn.text = "导出诊断日志"
-	diag_btn.pressed.connect(func() -> void: _emit_drawer_action("export_diagnostics"))
-	col.add_child(diag_btn)
+	_drawer_close_btn = Button.new()
+	_drawer_close_btn.name = "DrawerCloseButton"
+	_drawer_close_btn.text = "收起菜单"
+	_drawer_close_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_style_modal_button(_drawer_close_btn, boxes, Vector2(0, 40), 15)
+	_drawer_close_btn.pressed.connect(close_drawer)
+	outer_col.add_child(_drawer_close_btn)
 
-	var close_btn := Button.new()
-	close_btn.text = "收起菜单"
-	close_btn.pressed.connect(close_drawer)
-	col.add_child(close_btn)
-
+	_apply_drawer_mode_visibility(_drawer_last_in_title)
 	_layout_drawer()
+
+
+func _apply_drawer_mode_visibility(in_title: bool) -> void:
+	if _drawer_gameplay_box != null:
+		_drawer_gameplay_box.visible = not in_title
+	if _drawer_mods_btn != null:
+		_drawer_mods_btn.visible = in_title
+	if _drawer_title_btn != null:
+		_drawer_title_btn.visible = not in_title
 
 
 func _layout_drawer() -> void:
@@ -2201,7 +2425,7 @@ func _layout_drawer() -> void:
 		_drawer_tab.visible = _touch_ui_enabled and _drawer_tab_context != "hidden" and not _drawer_open and not is_modal_open() and not _cg_ui_hidden
 	if _drawer_panel != null:
 		_drawer_panel.position = Vector2(12.0 + left_inset, 12.0 + top_inset)
-		_drawer_panel.size = Vector2(236.0, 552.0 - top_inset - bottom_inset)
+		_drawer_panel.size = Vector2(252.0, maxf(180.0, 552.0 - top_inset - bottom_inset))
 
 
 func _emit_drawer_action(action: String) -> void:
@@ -2226,22 +2450,22 @@ func _build_drawer_gesture_card(parent_col: VBoxContainer) -> void:
 	_drawer_gesture_card = PanelContainer.new()
 	_drawer_gesture_card.name = "DrawerGestureGuideCard"
 	var card_style := StyleBoxFlat.new()
-	card_style.bg_color = Color(0.14, 0.16, 0.21, 0.92)
+	card_style.bg_color = Color(0.10, 0.12, 0.16, 0.94)
 	card_style.border_color = Color(0.36, 0.42, 0.52, 0.85)
 	card_style.set_border_width_all(1)
-	card_style.set_corner_radius_all(6)
+	card_style.set_corner_radius_all(4)
 	_drawer_gesture_card.add_theme_stylebox_override("panel", card_style)
 	parent_col.add_child(_drawer_gesture_card)
 
 	var card_margin := MarginContainer.new()
 	for side in ["left", "right"]:
-		card_margin.add_theme_constant_override("margin_" + side, 8)
+		card_margin.add_theme_constant_override("margin_" + side, 10)
 	for side in ["top", "bottom"]:
-		card_margin.add_theme_constant_override("margin_" + side, 6)
+		card_margin.add_theme_constant_override("margin_" + side, 8)
 	_drawer_gesture_card.add_child(card_margin)
 
 	var card_col := VBoxContainer.new()
-	card_col.add_theme_constant_override("separation", 3)
+	card_col.add_theme_constant_override("separation", 4)
 	card_margin.add_child(card_col)
 
 	for tip in [
@@ -2254,14 +2478,16 @@ func _build_drawer_gesture_card(parent_col: VBoxContainer) -> void:
 		var lbl := Label.new()
 		lbl.text = tip
 		lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-		lbl.add_theme_font_size_override("font_size", 12)
+		lbl.add_theme_font_override("font", UiSkin.system_ui_font())
+		lbl.add_theme_font_size_override("font_size", 13)
 		lbl.add_theme_color_override("font_color", Color(0.86, 0.90, 0.96, 1.0))
 		card_col.add_child(lbl)
 
 	var dismiss_btn := Button.new()
 	dismiss_btn.text = "收起提示"
-	dismiss_btn.custom_minimum_size = Vector2(0, 24)
-	dismiss_btn.add_theme_font_size_override("font_size", 12)
+	dismiss_btn.custom_minimum_size = Vector2(0, 28)
+	dismiss_btn.add_theme_font_override("font", UiSkin.system_ui_font())
+	dismiss_btn.add_theme_font_size_override("font_size", 13)
 	dismiss_btn.pressed.connect(hide_gesture_guide_card)
 	card_col.add_child(dismiss_btn)
 	_sync_gesture_guide_visibility()
@@ -2286,8 +2512,11 @@ func _save_mobile_hints() -> void:
 
 
 func _sync_gesture_guide_visibility() -> void:
+	var expanded := not _drawer_gesture_dismissed
 	if _drawer_gesture_card != null:
-		_drawer_gesture_card.visible = _touch_ui_enabled and not _drawer_gesture_dismissed
+		_drawer_gesture_card.visible = expanded
+	if _settings_gesture_toggle_btn != null:
+		_settings_gesture_toggle_btn.text = ("▼ 触控手势指南" if expanded else "▶ 触控手势指南")
 
 
 func set_mobile_hints_path(path: String) -> void:
@@ -2320,6 +2549,10 @@ func update_drawer_state(in_title: bool, can_quick: bool, perf_label: String, sc
 		var ctx: String = tab_context if tab_context is String else str(tab_context)
 		_drawer_tab_context = ctx if (ctx == "title" or ctx == "save") else "hidden"
 	if _drawer_root == null:
+		_drawer_last_in_title = in_title
+		_drawer_last_can_quick = can_quick
+		_drawer_last_auto_read_enabled = auto_read_enabled
+		_drawer_last_auto_speed_label = auto_speed_label
 		return
 	var modal_open := is_modal_open()
 	if _drawer_state_valid \
@@ -2351,11 +2584,12 @@ func update_drawer_state(in_title: bool, can_quick: bool, perf_label: String, sc
 	_drawer_last_auto_speed_label = auto_speed_label
 	_drawer_last_gamepad_swap = gamepad_swap
 	_drawer_last_gamepad_sens_label = gamepad_sens_label
+	_apply_drawer_mode_visibility(in_title)
 	if _drawer_auto_read_btn != null:
 		_drawer_auto_read_btn.disabled = in_title
 		_drawer_auto_read_btn.text = "自动播放: %s" % ("开" if auto_read_enabled else "关")
 	if _drawer_auto_speed_btn != null:
-		_drawer_auto_speed_btn.text = "自动速度: %s" % auto_speed_label
+		_drawer_auto_speed_btn.text = "速度: %s" % auto_speed_label
 	if _drawer_hide_ui_btn != null:
 		_drawer_hide_ui_btn.disabled = in_title
 	if _drawer_quicksave_btn != null:
@@ -2364,17 +2598,13 @@ func update_drawer_state(in_title: bool, can_quick: bool, perf_label: String, sc
 		_drawer_quickload_btn.disabled = not can_quick
 	if _drawer_title_btn != null:
 		_drawer_title_btn.disabled = in_title
-	if _drawer_perf_btn != null:
-		_drawer_perf_btn.text = "帧率档位: %s" % perf_label
-	if _drawer_low_power_btn != null:
-		_drawer_low_power_btn.text = "低功耗停帧: %s" % low_power_label
-	if _drawer_scale_btn != null:
-		_drawer_scale_btn.text = "缩放模式: %s" % scale_label
-	if _drawer_gamepad_swap_btn != null:
-		_drawer_gamepad_swap_btn.text = "手柄确认键(试验性): %s" % ("B 确认 (日系)" if gamepad_swap else "A 确认 (美式)")
-	if _drawer_gamepad_sens_btn != null:
-		_drawer_gamepad_sens_btn.text = "手柄光标速度(试验性): %s" % gamepad_sens_label
 	_layout_drawer()
+
+
+func set_drawer_auto_speed_label(label: String) -> void:
+	_drawer_last_auto_speed_label = label
+	if _drawer_auto_speed_btn != null:
+		_drawer_auto_speed_btn.text = "速度: %s" % label
 
 
 func _build_auto_badge() -> void:
@@ -2470,13 +2700,16 @@ func drawer_open() -> bool:
 func open_drawer() -> void:
 	close_other_modals("drawer")
 	_build_drawer()
-	_sync_gesture_guide_visibility()
+	_apply_drawer_mode_visibility(_drawer_last_in_title)
 	if _drawer_root != null:
 		_drawer_root.visible = true
 	_drawer_open = true
 	_layout_drawer()
-	if not _touch_ui_enabled and _drawer_backlog_btn != null and is_inside_tree():
-		_drawer_backlog_btn.grab_focus()
+	if not _touch_ui_enabled and is_inside_tree():
+		if _drawer_last_in_title and _drawer_transfer_btn != null and _drawer_transfer_btn.visible:
+			_drawer_transfer_btn.grab_focus()
+		elif _drawer_backlog_btn != null and _drawer_backlog_btn.visible:
+			_drawer_backlog_btn.grab_focus()
 
 
 func close_drawer() -> void:
@@ -2509,7 +2742,7 @@ func _is_android_platform() -> bool:
 	return OS.has_feature("android")
 
 
-# Audio Settings Modal (Retail 7-level master + 3-track 0..10 mixer).
+# System Settings Modal (4-tab unified settings: Display / Audio / Controls / Tools).
 
 static func retail_master_step(master_pct: int) -> int:
 	if master_pct <= 1:
@@ -2535,22 +2768,33 @@ static func format_retail_master_label(master_pct: int) -> String:
 	return "总音量（主音量 0–6 级）：%s" % format_retail_master_value(master_pct)
 
 
-func _build_audio_settings() -> void:
-	if _audio_root != null:
-		return
-	var shell := _create_modal_shell("AudioSettingsModal", 132, 0.72, Vector2(332.0, 226.0), true, [24, 18, 24, 18], 12)
-	_audio_root = shell["root"]
-	var col: VBoxContainer = shell["column"]
-	var boxes := _modal_button_boxes()
+func _style_segment_button(btn: Button, selected: bool, min_size: Vector2 = Vector2(0, 38), font_size: int = 14) -> void:
+	var boxes := _modal_active_segment_boxes() if selected else _modal_button_boxes()
+	_style_modal_button(btn, boxes, min_size, font_size)
+	btn.add_theme_font_override("font", UiSkin.system_ui_bold_font() if selected else UiSkin.system_ui_font())
+	btn.add_theme_color_override("font_color", Color(1.0, 1.0, 1.0, 1.0) if selected else Color(0.86, 0.89, 0.94, 1.0))
 
-	var title := Label.new()
-	title.text = "音频设置"
-	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	title.add_theme_font_override("font", UiSkin.system_ui_bold_font())
-	title.add_theme_font_size_override("font_size", 23)
-	title.add_theme_color_override("font_color", Color(0.96, 0.97, 0.99, 1.0))
-	col.add_child(title)
 
+func _make_settings_section_title(text: String) -> Label:
+	var lbl := Label.new()
+	lbl.text = text
+	lbl.add_theme_font_override("font", UiSkin.system_ui_bold_font())
+	lbl.add_theme_font_size_override("font_size", 15)
+	lbl.add_theme_color_override("font_color", Color(0.95, 0.96, 0.99, 1.0))
+	return lbl
+
+
+func _make_settings_hint_label(text: String) -> Label:
+	var lbl := Label.new()
+	lbl.text = text
+	lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	lbl.add_theme_font_override("font", UiSkin.system_ui_font())
+	lbl.add_theme_font_size_override("font_size", 12)
+	lbl.add_theme_color_override("font_color", Color(0.74, 0.78, 0.86, 1.0))
+	return lbl
+
+
+func _build_audio_tab_content(col: VBoxContainer, boxes: Dictionary) -> void:
 	var slider_bg := _make_modal_style(Color(0.18, 0.20, 0.26, 1.0), Color(0.38, 0.42, 0.50, 0.9))
 	slider_bg.content_margin_top = 4
 	slider_bg.content_margin_bottom = 4
@@ -2624,12 +2868,7 @@ func _build_audio_settings() -> void:
 	_audio_master_value_label.add_theme_color_override("font_color", Color(0.95, 0.92, 0.78, 1.0))
 	master_row.add_child(_audio_master_value_label)
 
-	var master_hint := Label.new()
-	master_hint.text = "总音量同步游戏内 7 级主音量与左上角喇叭方块；下方三轨 0–10 独立混音叠加生效，重启后保持。"
-	master_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	master_hint.add_theme_font_override("font", UiSkin.system_ui_font())
-	master_hint.add_theme_font_size_override("font_size", 12)
-	master_hint.add_theme_color_override("font_color", Color(0.76, 0.80, 0.88, 1.0))
+	var master_hint := _make_settings_hint_label("总音量同步游戏内 7 级主音量与左上角喇叭方块；下方三轨 0–10 独立混音叠加生效，重启后保持。")
 	master_col.add_child(master_hint)
 
 	_audio_sliders.clear()
@@ -2695,28 +2934,498 @@ func _build_audio_settings() -> void:
 		row.add_child(val_lbl)
 		_audio_level_labels.append(val_lbl)
 
-	var footer := HBoxContainer.new()
-	footer.alignment = BoxContainer.ALIGNMENT_CENTER
-	footer.add_theme_constant_override("separation", 12)
-	col.add_child(footer)
+	var mute_row := HBoxContainer.new()
+	mute_row.alignment = BoxContainer.ALIGNMENT_BEGIN
+	mute_row.add_theme_constant_override("separation", 10)
+	col.add_child(mute_row)
 
 	_audio_mute_btn = Button.new()
 	_audio_mute_btn.text = "一键静音"
-	_style_modal_button(_audio_mute_btn, boxes, Vector2(138, 42), 15)
+	_style_modal_button(_audio_mute_btn, boxes, Vector2(144, 38), 15)
 	_audio_mute_btn.pressed.connect(toggle_audio_mute)
-	footer.add_child(_audio_mute_btn)
+	mute_row.add_child(_audio_mute_btn)
 
-	var reset_btn := Button.new()
-	reset_btn.text = "恢复默认（全 10 级）"
-	_style_modal_button(reset_btn, boxes, Vector2(174, 42), 15)
-	reset_btn.pressed.connect(reset_audio_mix_defaults)
-	footer.add_child(reset_btn)
 
-	_audio_close_btn = Button.new()
-	_audio_close_btn.text = "关闭" if _touch_ui_enabled else "关闭（Esc）"
-	_style_modal_button(_audio_close_btn, boxes, Vector2(124, 42), 15)
-	_audio_close_btn.pressed.connect(close_audio_settings)
-	footer.add_child(_audio_close_btn)
+func _build_settings_modal() -> void:
+	if _settings_root != null:
+		return
+	var shell := _create_modal_shell("SystemSettingsModal", 132, 0.72, Vector2(360.0, 238.0), true, [18, 14, 18, 14], 10)
+	_settings_root = shell["root"]
+	_audio_root = _settings_root
+	_settings_panel = shell["panel"]
+	_settings_panel.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	var col: VBoxContainer = shell["column"]
+	var boxes := _modal_button_boxes()
+
+	# Top 4 equal-width tabs (44px high).
+	var tab_bar := HBoxContainer.new()
+	tab_bar.name = "SettingsTabBar"
+	tab_bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	tab_bar.add_theme_constant_override("separation", 6)
+	col.add_child(tab_bar)
+
+	_settings_tab_buttons.clear()
+	_settings_tab_containers.clear()
+	for spec in [
+		{"id": "display", "label": "画面"},
+		{"id": "audio", "label": "音频"},
+		{"id": "controls", "label": "操控"},
+		{"id": "tools", "label": "工具"},
+	]:
+		var tab_id: String = spec["id"]
+		var btn := Button.new()
+		btn.name = "SettingsTab_" + tab_id
+		btn.text = spec["label"]
+		btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		_style_segment_button(btn, tab_id == _settings_active_tab, Vector2(0, 44), 16)
+		btn.pressed.connect(func() -> void: select_settings_tab(tab_id))
+		tab_bar.add_child(btn)
+		_settings_tab_buttons[tab_id] = btn
+
+	_settings_scroll = ScrollContainer.new()
+	_settings_scroll.name = "SettingsContentScroll"
+	_settings_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_settings_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
+	_settings_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_settings_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	col.add_child(_settings_scroll)
+
+	var content_root := VBoxContainer.new()
+	content_root.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	content_root.add_theme_constant_override("separation", 10)
+	_settings_scroll.add_child(content_root)
+
+	# Tab 1: Display.
+	var display_tab := VBoxContainer.new()
+	display_tab.name = "SettingsTabContent_display"
+	display_tab.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	display_tab.add_theme_constant_override("separation", 10)
+	content_root.add_child(display_tab)
+	_settings_tab_containers["display"] = display_tab
+
+	display_tab.add_child(_make_settings_section_title("帧率档位"))
+	_settings_refresh_subtitle = _make_settings_hint_label("当前设备最大刷新率：60 Hz")
+	display_tab.add_child(_settings_refresh_subtitle)
+	_settings_fps_row = HBoxContainer.new()
+	_settings_fps_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_settings_fps_row.add_theme_constant_override("separation", 6)
+	display_tab.add_child(_settings_fps_row)
+
+	display_tab.add_child(_make_settings_section_title("画面缩放"))
+	var scale_row := HBoxContainer.new()
+	scale_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scale_row.add_theme_constant_override("separation", 8)
+	display_tab.add_child(scale_row)
+	_settings_scale_buttons.clear()
+	var scale_labels := ["整数倍", "邻近", "平滑"]
+	for idx in range(scale_labels.size()):
+		var captured_idx := idx
+		var sbtn := Button.new()
+		sbtn.text = scale_labels[idx]
+		sbtn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		_style_segment_button(sbtn, idx == 2, Vector2(0, 40), 15)
+		sbtn.pressed.connect(func() -> void: settings_scale_mode_selected.emit(captured_idx))
+		scale_row.add_child(sbtn)
+		_settings_scale_buttons.append(sbtn)
+
+	var lp_row := HBoxContainer.new()
+	lp_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	lp_row.add_theme_constant_override("separation", 12)
+	display_tab.add_child(lp_row)
+	var lp_text_col := VBoxContainer.new()
+	lp_text_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	lp_text_col.add_theme_constant_override("separation", 2)
+	lp_text_col.add_child(_make_settings_section_title("低功耗停帧"))
+	lp_text_col.add_child(_make_settings_hint_label("静止画面时自动降低刷新率以省电降热"))
+	lp_row.add_child(lp_text_col)
+	_settings_low_power_btn = Button.new()
+	_settings_low_power_btn.name = "SettingsLowPowerToggle"
+	_settings_low_power_btn.text = "关"
+	_style_segment_button(_settings_low_power_btn, false, Vector2(116, 40), 15)
+	_settings_low_power_btn.pressed.connect(func() -> void:
+		var next_val := not bool(_settings_snapshot.get("low_power_idle", false))
+		settings_low_power_toggled.emit(next_val)
+	)
+	lp_row.add_child(_settings_low_power_btn)
+
+	# Tab 2: Audio (reuses existing master + 3-track mixer).
+	var audio_tab := VBoxContainer.new()
+	audio_tab.name = "SettingsTabContent_audio"
+	audio_tab.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	audio_tab.add_theme_constant_override("separation", 10)
+	content_root.add_child(audio_tab)
+	_settings_tab_containers["audio"] = audio_tab
+	_build_audio_tab_content(audio_tab, boxes)
+
+	# Tab 3: Controls.
+	var controls_tab := VBoxContainer.new()
+	controls_tab.name = "SettingsTabContent_controls"
+	controls_tab.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	controls_tab.add_theme_constant_override("separation", 10)
+	content_root.add_child(controls_tab)
+	_settings_tab_containers["controls"] = controls_tab
+
+	var dt_row := HBoxContainer.new()
+	dt_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	dt_row.add_theme_constant_override("separation", 12)
+	controls_tab.add_child(dt_row)
+	var dt_text_col := VBoxContainer.new()
+	dt_text_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	dt_text_col.add_theme_constant_override("separation", 2)
+	dt_text_col.add_child(_make_settings_section_title("触控选项二次确认（防误触）"))
+	dt_text_col.add_child(_make_settings_hint_label("仅触控点击选项窗口生效：首次轻点高亮，2 秒内再点确认（默认关闭）"))
+	dt_row.add_child(dt_text_col)
+	_settings_touch_double_tap_btn = Button.new()
+	_settings_touch_double_tap_btn.name = "SettingsTouchDoubleTapToggle"
+	_settings_touch_double_tap_btn.text = "关"
+	_style_segment_button(_settings_touch_double_tap_btn, false, Vector2(116, 40), 15)
+	_settings_touch_double_tap_btn.pressed.connect(func() -> void:
+		var next_val := not bool(_settings_snapshot.get("touch_choice_double_tap", false))
+		settings_touch_double_tap_toggled.emit(next_val)
+	)
+	dt_row.add_child(_settings_touch_double_tap_btn)
+
+	controls_tab.add_child(_make_settings_section_title("自动播放速度"))
+	var auto_speed_row := HBoxContainer.new()
+	auto_speed_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	auto_speed_row.add_theme_constant_override("separation", 8)
+	controls_tab.add_child(auto_speed_row)
+	_settings_auto_speed_buttons.clear()
+	var speed_labels := ["慢", "中", "快"]
+	for sp_idx in range(speed_labels.size()):
+		var captured_sp := sp_idx
+		var sp_btn := Button.new()
+		sp_btn.text = speed_labels[sp_idx]
+		sp_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		_style_segment_button(sp_btn, sp_idx == 1, Vector2(0, 38), 15)
+		sp_btn.pressed.connect(func() -> void: settings_auto_read_speed_selected.emit(captured_sp))
+		auto_speed_row.add_child(sp_btn)
+		_settings_auto_speed_buttons.append(sp_btn)
+
+	_settings_gesture_toggle_btn = Button.new()
+	_settings_gesture_toggle_btn.name = "SettingsGestureGuideToggle"
+	_settings_gesture_toggle_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	_settings_gesture_toggle_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_style_modal_button(_settings_gesture_toggle_btn, boxes, Vector2(0, 36), 14)
+	_settings_gesture_toggle_btn.pressed.connect(func() -> void:
+		set_gesture_guide_dismissed(not _drawer_gesture_dismissed, true)
+	)
+	controls_tab.add_child(_settings_gesture_toggle_btn)
+	_build_drawer_gesture_card(controls_tab)
+
+	_settings_gamepad_toggle_btn = Button.new()
+	_settings_gamepad_toggle_btn.name = "SettingsGamepadToggle"
+	_settings_gamepad_toggle_btn.text = "▶ 手柄设置（试验性）"
+	_settings_gamepad_toggle_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	_settings_gamepad_toggle_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_style_modal_button(_settings_gamepad_toggle_btn, boxes, Vector2(0, 36), 14)
+	_settings_gamepad_toggle_btn.pressed.connect(func() -> void:
+		_settings_gamepad_user_toggled = true
+		_settings_gamepad_expanded = not _settings_gamepad_expanded
+		_sync_settings_gamepad_fold()
+	)
+	controls_tab.add_child(_settings_gamepad_toggle_btn)
+
+	_settings_gamepad_body = VBoxContainer.new()
+	_settings_gamepad_body.name = "SettingsGamepadBody"
+	_settings_gamepad_body.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_settings_gamepad_body.add_theme_constant_override("separation", 8)
+	_settings_gamepad_body.visible = false
+	controls_tab.add_child(_settings_gamepad_body)
+
+	var gp_swap_row := HBoxContainer.new()
+	gp_swap_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	gp_swap_row.add_theme_constant_override("separation", 8)
+	_settings_gamepad_body.add_child(gp_swap_row)
+	_settings_gamepad_swap_buttons.clear()
+	for pair in [["A 确认 (美式)", false], ["B 确认 (日系)", true]]:
+		var swap_val: bool = pair[1]
+		var gbtn := Button.new()
+		gbtn.text = pair[0]
+		gbtn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		_style_segment_button(gbtn, not swap_val, Vector2(0, 36), 14)
+		gbtn.pressed.connect(func() -> void: settings_gamepad_swap_selected.emit(swap_val))
+		gp_swap_row.add_child(gbtn)
+		_settings_gamepad_swap_buttons.append(gbtn)
+
+	_settings_gamepad_body.add_child(_make_settings_hint_label("手柄虚拟光标速度（试验性）"))
+	var gp_sens_row := HBoxContainer.new()
+	gp_sens_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	gp_sens_row.add_theme_constant_override("separation", 6)
+	_settings_gamepad_body.add_child(gp_sens_row)
+	_settings_gamepad_sens_buttons.clear()
+	for sens in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]:
+		var captured_sens: float = float(sens)
+		var sens_btn := Button.new()
+		sens_btn.text = ("%.1fx" if is_equal_approx(captured_sens * 10.0, roundf(captured_sens * 10.0)) else "%.2fx") % captured_sens
+		sens_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		_style_segment_button(sens_btn, is_equal_approx(captured_sens, 1.0), Vector2(0, 34), 13)
+		sens_btn.pressed.connect(func() -> void: settings_gamepad_sensitivity_selected.emit(captured_sens))
+		gp_sens_row.add_child(sens_btn)
+		_settings_gamepad_sens_buttons.append(sens_btn)
+
+	# Tab 4: Tools.
+	var tools_tab := VBoxContainer.new()
+	tools_tab.name = "SettingsTabContent_tools"
+	tools_tab.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	tools_tab.add_theme_constant_override("separation", 10)
+	content_root.add_child(tools_tab)
+	_settings_tab_containers["tools"] = tools_tab
+
+	var tool_actions := HBoxContainer.new()
+	tool_actions.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	tool_actions.add_theme_constant_override("separation", 10)
+	tools_tab.add_child(tool_actions)
+
+	var tools_mod_btn := Button.new()
+	tools_mod_btn.name = "SettingsToolsModManagerButton"
+	tools_mod_btn.text = "Mod 管理"
+	tools_mod_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_style_modal_button(tools_mod_btn, boxes, Vector2(0, 42), 15)
+	tools_mod_btn.pressed.connect(func() -> void:
+		close_settings()
+		drawer_action_requested.emit("mod_manager")
+	)
+	tool_actions.add_child(tools_mod_btn)
+
+	var tools_diag_btn := Button.new()
+	tools_diag_btn.name = "SettingsToolsExportDiagButton"
+	tools_diag_btn.text = "导出诊断日志"
+	tools_diag_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_style_modal_button(tools_diag_btn, boxes, Vector2(0, 42), 15)
+	tools_diag_btn.pressed.connect(func() -> void:
+		drawer_action_requested.emit("export_diagnostics")
+	)
+	tool_actions.add_child(tools_diag_btn)
+
+	tools_tab.add_child(_make_settings_section_title("运行状态摘要（只读）"))
+	var status_card := PanelContainer.new()
+	var status_style := _make_modal_style(Color(0.075, 0.082, 0.106, 0.92), Color(0.32, 0.35, 0.42, 0.75))
+	status_style.set_content_margin_all(12)
+	status_card.add_theme_stylebox_override("panel", status_style)
+	tools_tab.add_child(status_card)
+
+	_settings_status_label = Label.new()
+	_settings_status_label.name = "SettingsRuntimeStatusLabel"
+	_settings_status_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_settings_status_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_settings_status_label.add_theme_font_override("font", UiSkin.system_ui_font())
+	_settings_status_label.add_theme_font_size_override("font_size", 14)
+	_settings_status_label.add_theme_color_override("font_color", Color(0.86, 0.90, 0.96, 1.0))
+	_settings_status_label.text = "正在读取运行状态…"
+	status_card.add_child(_settings_status_label)
+
+	# Fixed footer bar.
+	var footer := HBoxContainer.new()
+	footer.alignment = BoxContainer.ALIGNMENT_END
+	footer.add_theme_constant_override("separation", 12)
+	col.add_child(footer)
+
+	_settings_reset_btn = Button.new()
+	_settings_reset_btn.name = "SettingsResetTabButton"
+	_settings_reset_btn.text = "恢复本页默认"
+	_style_modal_button(_settings_reset_btn, boxes, Vector2(150, 42), 15)
+	_settings_reset_btn.pressed.connect(reset_current_settings_tab)
+	footer.add_child(_settings_reset_btn)
+
+	_settings_close_btn = Button.new()
+	_settings_close_btn.name = "SettingsCloseButton"
+	_settings_close_btn.text = "关闭" if _touch_ui_enabled else "关闭（Esc）"
+	_style_modal_button(_settings_close_btn, boxes, Vector2(130, 42), 15)
+	_settings_close_btn.pressed.connect(close_settings)
+	footer.add_child(_settings_close_btn)
+	_audio_close_btn = _settings_close_btn
+
+	_layout_settings_modal()
+	select_settings_tab(_settings_active_tab)
+
+
+func _build_audio_settings() -> void:
+	_build_settings_modal()
+
+
+func _layout_settings_modal() -> void:
+	if _settings_panel == null:
+		return
+	var left_inset := float(_safe_insets.get("left", 0.0))
+	var top_inset := float(_safe_insets.get("top", 0.0))
+	var right_inset := float(_safe_insets.get("right", 0.0))
+	var bottom_inset := float(_safe_insets.get("bottom", 0.0))
+	var safe_w := maxf(320.0, 1024.0 - left_inset - right_inset)
+	var safe_h := maxf(240.0, 576.0 - top_inset - bottom_inset)
+	var panel_w := minf(720.0, maxf(300.0, safe_w - 24.0))
+	var panel_h := minf(476.0, maxf(220.0, safe_h - 24.0))
+	_settings_panel.position = Vector2(
+		left_inset + (safe_w - panel_w) * 0.5,
+		top_inset + (safe_h - panel_h) * 0.5
+	)
+	_settings_panel.size = Vector2(panel_w, panel_h)
+
+
+func _sync_settings_gamepad_fold() -> void:
+	if _settings_gamepad_body != null:
+		_settings_gamepad_body.visible = _settings_gamepad_expanded
+	if _settings_gamepad_toggle_btn != null:
+		_settings_gamepad_toggle_btn.text = ("▼ 手柄设置（试验性）" if _settings_gamepad_expanded else "▶ 手柄设置（试验性）")
+
+
+func _rebuild_settings_fps_buttons(tiers: Array[int], active_fps: int) -> void:
+	if _settings_fps_row == null:
+		return
+	var normalized: Array[int] = tiers.duplicate()
+	if normalized.is_empty():
+		normalized = [60, 30, 15]
+	if _settings_fps_tiers_cache != normalized or _settings_fps_buttons.is_empty():
+		_settings_fps_tiers_cache = normalized.duplicate()
+		_settings_fps_buttons.clear()
+		for child in _settings_fps_row.get_children():
+			child.queue_free()
+		for tier in normalized:
+			var captured_fps: int = int(tier)
+			var fbtn := Button.new()
+			fbtn.name = "SettingsFps_%d" % captured_fps
+			fbtn.text = "%d fps" % captured_fps
+			fbtn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			fbtn.pressed.connect(func() -> void: settings_fps_selected.emit(captured_fps))
+			_settings_fps_row.add_child(fbtn)
+			_settings_fps_buttons[captured_fps] = fbtn
+	for tier_key in _settings_fps_buttons.keys():
+		var btn: Button = _settings_fps_buttons[tier_key]
+		if btn != null and is_instance_valid(btn):
+			_style_segment_button(btn, int(tier_key) == active_fps, Vector2(0, 40), 14)
+
+
+func _refresh_settings_ui() -> void:
+	if _settings_root == null:
+		return
+	var tiers_raw: Variant = _settings_snapshot.get("fps_tiers", [60, 30, 15])
+	var tiers: Array[int] = []
+	if tiers_raw is Array:
+		for item in tiers_raw:
+			tiers.append(int(item))
+	var active_fps := int(_settings_snapshot.get("target_fps", 60))
+	var max_hz := float(_settings_snapshot.get("max_refresh_hz", 60.0))
+	if _settings_refresh_subtitle != null:
+		_settings_refresh_subtitle.text = "当前设备最大刷新率：%d Hz" % maxi(1, int(round(max_hz)))
+	_rebuild_settings_fps_buttons(tiers, active_fps)
+
+	var scale_idx := clampi(int(_settings_snapshot.get("scale_mode_idx", 2)), 0, 2)
+	for idx in range(_settings_scale_buttons.size()):
+		_style_segment_button(_settings_scale_buttons[idx], idx == scale_idx, Vector2(0, 40), 15)
+
+	var lp_on := bool(_settings_snapshot.get("low_power_idle", false))
+	if _settings_low_power_btn != null:
+		_settings_low_power_btn.text = "已开启" if lp_on else "已关闭"
+		_style_segment_button(_settings_low_power_btn, lp_on, Vector2(116, 40), 15)
+
+	var dt_on := bool(_settings_snapshot.get("touch_choice_double_tap", false))
+	if _settings_touch_double_tap_btn != null:
+		_settings_touch_double_tap_btn.text = "已开启" if dt_on else "已关闭"
+		_style_segment_button(_settings_touch_double_tap_btn, dt_on, Vector2(116, 40), 15)
+
+	var auto_idx := clampi(int(_settings_snapshot.get("auto_read_speed", 1)), 0, 2)
+	for idx in range(_settings_auto_speed_buttons.size()):
+		_style_segment_button(_settings_auto_speed_buttons[idx], idx == auto_idx, Vector2(0, 38), 15)
+
+	var gp_swap := bool(_settings_snapshot.get("gamepad_swap", false))
+	if _settings_gamepad_swap_buttons.size() == 2:
+		_style_segment_button(_settings_gamepad_swap_buttons[0], not gp_swap, Vector2(0, 36), 14)
+		_style_segment_button(_settings_gamepad_swap_buttons[1], gp_swap, Vector2(0, 36), 14)
+
+	var gp_sens := float(_settings_snapshot.get("gamepad_sensitivity", 1.0))
+	var sens_levels := [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+	for idx in range(mini(_settings_gamepad_sens_buttons.size(), sens_levels.size())):
+		_style_segment_button(_settings_gamepad_sens_buttons[idx], absf(gp_sens - float(sens_levels[idx])) < 0.03, Vector2(0, 34), 13)
+
+	if not _settings_gamepad_user_toggled:
+		_settings_gamepad_expanded = bool(_settings_snapshot.get("gamepad_connected", false))
+	_sync_settings_gamepad_fold()
+	_sync_gesture_guide_visibility()
+
+	if _settings_status_label != null:
+		var status_text := str(_settings_snapshot.get("runtime_status_text", ""))
+		if not status_text.is_empty():
+			_settings_status_label.text = status_text
+
+
+func select_settings_tab(tab: String) -> void:
+	var target := tab if tab in ["display", "audio", "controls", "tools"] else "display"
+	_settings_active_tab = target
+	for tab_id in _settings_tab_buttons.keys():
+		var btn: Button = _settings_tab_buttons[tab_id]
+		if btn != null:
+			_style_segment_button(btn, str(tab_id) == target, Vector2(0, 44), 16)
+	for tab_id in _settings_tab_containers.keys():
+		var box: Control = _settings_tab_containers[tab_id]
+		if box != null:
+			box.visible = (str(tab_id) == target)
+	if _settings_reset_btn != null:
+		_settings_reset_btn.visible = target != "tools"
+		_settings_reset_btn.disabled = target == "tools"
+	if _settings_scroll != null:
+		_settings_scroll.scroll_vertical = 0
+
+
+func settings_open() -> bool:
+	return _settings_open
+
+
+func settings_active_tab() -> String:
+	return _settings_active_tab
+
+
+func open_settings(tab: String = "display", snapshot: Dictionary = {}) -> void:
+	close_other_modals("settings")
+	_build_settings_modal()
+	_settings_gamepad_user_toggled = false
+	if not snapshot.is_empty():
+		update_settings_state(snapshot)
+	select_settings_tab(tab)
+	_layout_settings_modal()
+	if _settings_root != null:
+		_settings_root.visible = true
+	_settings_open = true
+	_audio_open = true
+	if not _touch_ui_enabled and _settings_close_btn != null and is_inside_tree():
+		_settings_close_btn.grab_focus()
+
+
+func update_settings_state(snapshot: Dictionary) -> void:
+	for k in snapshot.keys():
+		_settings_snapshot[k] = snapshot[k]
+	if snapshot.has("audio_mix") and snapshot["audio_mix"] is Dictionary:
+		var mix: Dictionary = snapshot["audio_mix"]
+		_audio_levels = [
+			clampi(int(mix.get("bgm", _audio_levels[0])), 0, 10),
+			clampi(int(mix.get("bgs", _audio_levels[1])), 0, 10),
+			clampi(int(mix.get("se", _audio_levels[2])), 0, 10),
+		]
+		_audio_muted = bool(mix.get("muted", _audio_muted))
+	var master_pct := int(snapshot.get("retail_master_pct", -1))
+	if _settings_root != null:
+		_refresh_settings_ui()
+		_refresh_audio_settings_ui(master_pct)
+
+
+func reset_current_settings_tab() -> void:
+	if _settings_active_tab == "tools":
+		return
+	if _settings_active_tab == "audio":
+		reset_audio_mix_defaults()
+		return
+	settings_tab_reset_requested.emit(_settings_active_tab)
+
+
+func close_settings() -> void:
+	if not _settings_open and not _audio_open:
+		return
+	_settings_open = false
+	_audio_open = false
+	_reset_touch_scroll()
+	if _settings_root != null:
+		_settings_root.visible = false
+	settings_closed.emit()
+	audio_settings_closed.emit()
 
 
 func _refresh_audio_settings_ui(retail_master_pct: int = -1) -> void:
@@ -2757,28 +3466,18 @@ func _emit_audio_mix_changed() -> void:
 
 
 func audio_settings_open() -> bool:
-	return _audio_open
+	return _settings_open or _audio_open
 
 
 func open_audio_settings(retail_master_pct: int, mix: Dictionary) -> void:
-	close_other_modals("audio")
-	_build_audio_settings()
-	_audio_levels = [
-		clampi(int(mix.get("bgm", 10)), 0, 10),
-		clampi(int(mix.get("bgs", 10)), 0, 10),
-		clampi(int(mix.get("se", 10)), 0, 10),
-	]
-	_audio_muted = bool(mix.get("muted", false))
-	_refresh_audio_settings_ui(retail_master_pct)
-	if _audio_root != null:
-		_audio_root.visible = true
-	_audio_open = true
-	if not _touch_ui_enabled and _audio_close_btn != null and is_inside_tree():
-		_audio_close_btn.grab_focus()
+	open_settings("audio", {
+		"retail_master_pct": retail_master_pct,
+		"audio_mix": mix,
+	})
 
 
 func update_audio_settings_display(retail_master_pct: int, mix: Dictionary) -> void:
-	if _audio_root == null:
+	if _settings_root == null:
 		return
 	_audio_levels = [
 		clampi(int(mix.get("bgm", _audio_levels[0])), 0, 10),
@@ -2790,13 +3489,7 @@ func update_audio_settings_display(retail_master_pct: int, mix: Dictionary) -> v
 
 
 func close_audio_settings() -> void:
-	if not _audio_open:
-		return
-	_audio_open = false
-	_reset_touch_scroll()
-	if _audio_root != null:
-		_audio_root.visible = false
-	audio_settings_closed.emit()
+	close_settings()
 
 
 func set_audio_master_step(step: int) -> void:

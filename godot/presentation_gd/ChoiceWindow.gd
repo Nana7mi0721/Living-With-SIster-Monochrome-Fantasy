@@ -21,6 +21,8 @@ const MAX_HEIGHT := 488.0
 const SELECTED_COLOR := Color.WHITE
 const DEFAULT_POSITION_SENTINEL := -1.0
 const CURSOR_TEXTURE := "SystemFile/CursorBase.png"
+const TOUCH_CONFIRM_DEBOUNCE_MSEC := 80
+const TOUCH_CONFIRM_WINDOW_MSEC := 2000
 
 var assets: AssetDB
 var options: PackedStringArray = PackedStringArray()
@@ -30,8 +32,12 @@ var position_hint := Vector2(260, 220)
 ## When true the last option may be cancelled with the cancel key (arg bit 4 clear).
 var allow_cancel := true
 var touch_mode := false
+var touch_double_tap_enabled := false
+var clock_msec_override := -1
 var _has_pending_touch_mode := false
 var _pending_touch_mode := false
+var _touch_armed_index := -1
+var _touch_armed_ms := -1
 
 var _hover := -1
 var _show_selection_cursor := true
@@ -73,6 +79,78 @@ func set_touch_mode(active: bool) -> void:
 	_has_pending_touch_mode = false
 	if touch_mode != active:
 		touch_mode = active
+
+
+func _now_msec() -> int:
+	return clock_msec_override if clock_msec_override >= 0 else Time.get_ticks_msec()
+
+
+func set_touch_double_tap_enabled(enabled: bool) -> void:
+	if touch_double_tap_enabled == enabled:
+		return
+	touch_double_tap_enabled = enabled
+	if not enabled:
+		clear_touch_confirm_arm()
+
+
+func clear_touch_confirm_arm() -> void:
+	if _touch_armed_index != -1 or _touch_armed_ms != -1:
+		_touch_armed_index = -1
+		_touch_armed_ms = -1
+		if is_open:
+			queue_redraw()
+
+
+func touch_armed_index() -> int:
+	return _touch_armed_index
+
+
+func is_touch_armed(now_ms: int = -1) -> bool:
+	if not is_open or not touch_double_tap_enabled or _touch_armed_index < 0 or _touch_armed_ms < 0:
+		return false
+	var now := now_ms if now_ms >= 0 else _now_msec()
+	var elapsed := now - _touch_armed_ms
+	return elapsed >= 0 and elapsed <= TOUCH_CONFIRM_WINDOW_MSEC
+
+
+func tick_touch_confirm(now_ms: int = -1) -> bool:
+	if _touch_armed_index < 0 or _touch_armed_ms < 0:
+		return false
+	var now := now_ms if now_ms >= 0 else _now_msec()
+	var elapsed := now - _touch_armed_ms
+	if elapsed < 0 or elapsed > TOUCH_CONFIRM_WINDOW_MSEC:
+		clear_touch_confirm_arm()
+		return true
+	return false
+
+
+## Touch-only two-step confirmation guard for ChoiceWindow rows.
+## Returns true when the tap should commit selection, false when absorbed to highlight/arm or inside the 80ms blind zone.
+func handle_touch_tap(point: Vector2, now_ms: int = -1) -> bool:
+	if not is_open:
+		clear_touch_confirm_arm()
+		return false
+	var idx := hover_at(point)
+	if idx < 0:
+		clear_touch_confirm_arm()
+		return false
+	if not touch_double_tap_enabled:
+		clear_touch_confirm_arm()
+		return true
+	var now := now_ms if now_ms >= 0 else _now_msec()
+	if _touch_armed_index == idx and _touch_armed_ms >= 0:
+		var elapsed := now - _touch_armed_ms
+		if elapsed >= 0 and elapsed < TOUCH_CONFIRM_DEBOUNCE_MSEC:
+			return false
+		if elapsed >= TOUCH_CONFIRM_DEBOUNCE_MSEC and elapsed <= TOUCH_CONFIRM_WINDOW_MSEC:
+			clear_touch_confirm_arm()
+			return true
+	_touch_armed_index = idx
+	_touch_armed_ms = now
+	selected = idx
+	_show_selection_cursor = true
+	queue_redraw()
+	return false
 
 
 func hits_any_row(point: Vector2) -> bool:
@@ -194,6 +272,8 @@ func open(p_options: PackedStringArray, p_position: Vector2, p_allow_cancel: boo
 	override_rects = []
 	_hover = -1
 	_scroll_offset = 0
+	_touch_armed_index = -1
+	_touch_armed_ms = -1
 	_rebuild_option_cache()
 	selected = clampi(p_selected, 0, maxi(options.size() - 1, 0))
 	var visible := _visible_indices()
@@ -214,6 +294,8 @@ func close() -> void:
 	override_rects = []
 	_hover = -1
 	_scroll_offset = 0
+	_touch_armed_index = -1
+	_touch_armed_ms = -1
 	_rebuild_option_cache()
 	queue_redraw()
 
@@ -222,6 +304,8 @@ func close() -> void:
 func set_override_rects(rects: Array) -> void:
 	override_rects = rects
 	_scroll_offset = 0
+	_touch_armed_index = -1
+	_touch_armed_ms = -1
 	_rebuild_option_cache()
 	queue_redraw()
 
@@ -241,6 +325,8 @@ func move(delta: int) -> void:
 		selected = visible[0]
 	else:
 		selected = visible[clampi(pos + delta, 0, visible.size() - 1)]
+	_touch_armed_index = -1
+	_touch_armed_ms = -1
 	_sync_scroll_to_selection()
 	_show_selection_cursor = true
 	queue_redraw()
@@ -290,6 +376,16 @@ func cancel() -> void:
 ## Rows in screen space for hit testing and layout assertions (clipped strictly within rect.end.y).
 func row_rects() -> Array:
 	if not override_rects.is_empty():
+		if is_touch_armed() and _touch_armed_index < override_rects.size() and override_rects[_touch_armed_index] is Rect2:
+			var armed_rect: Rect2 = override_rects[_touch_armed_index]
+			draw_rect(armed_rect, Color(1.0, 0.94, 0.72, 0.16))
+			draw_rect(armed_rect, Color(1.0, 0.92, 0.64, 0.92), false, 2.0)
+			var hint_font := UiSkin.system_ui_bold_font()
+			var hint_text := "再点确认"
+			var hint_w := hint_font.get_string_size(hint_text, HORIZONTAL_ALIGNMENT_LEFT, -1, 13).x
+			var badge := Rect2(armed_rect.end.x - hint_w - 14.0, armed_rect.position.y + maxf(2.0, (armed_rect.size.y - 20.0) * 0.5), hint_w + 10.0, 20.0)
+			draw_rect(badge, Color(0.08, 0.10, 0.14, 0.88))
+			draw_string(hint_font, Vector2(badge.position.x + 5.0, badge.position.y + 15.0), hint_text, HORIZONTAL_ALIGNMENT_LEFT, -1, 13, Color(1.0, 0.92, 0.64, 1.0))
 		return override_rects
 	var rects: Array = []
 	var visible := _visible_indices()
@@ -401,6 +497,16 @@ func _draw() -> void:
 	if not is_open or options.is_empty() or is_offscreen_parked():
 		return
 	if not override_rects.is_empty():
+		if is_touch_armed() and _touch_armed_index < override_rects.size() and override_rects[_touch_armed_index] is Rect2:
+			var armed_rect: Rect2 = override_rects[_touch_armed_index]
+			draw_rect(armed_rect, Color(1.0, 0.94, 0.72, 0.16))
+			draw_rect(armed_rect, Color(1.0, 0.92, 0.64, 0.92), false, 2.0)
+			var hint_font := UiSkin.system_ui_bold_font()
+			var hint_text := "再点确认"
+			var hint_w := hint_font.get_string_size(hint_text, HORIZONTAL_ALIGNMENT_LEFT, -1, 13).x
+			var badge := Rect2(armed_rect.end.x - hint_w - 14.0, armed_rect.position.y + maxf(2.0, (armed_rect.size.y - 20.0) * 0.5), hint_w + 10.0, 20.0)
+			draw_rect(badge, Color(0.08, 0.10, 0.14, 0.88))
+			draw_string(hint_font, Vector2(badge.position.x + 5.0, badge.position.y + 15.0), hint_text, HORIZONTAL_ALIGNMENT_LEFT, -1, 13, Color(1.0, 0.92, 0.64, 1.0))
 		return
 	var visible := _visible_indices()
 	if visible.is_empty():
@@ -455,6 +561,17 @@ func _draw() -> void:
 				draw_string_outline(font, baseline, label, HORIZONTAL_ALIGNMENT_LEFT, avail_w, run_size, UiSkin.TEXT_OUTLINE_SIZE, outline_col)
 			draw_string(font, baseline, label, HORIZONTAL_ALIGNMENT_LEFT, avail_w, run_size, color)
 			baseline.x += font.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, run_size).x
+		if is_touch_armed() and i == _touch_armed_index:
+			var confirm_font := UiSkin.system_ui_bold_font()
+			var confirm_text := "再点确认"
+			var confirm_w := confirm_font.get_string_size(confirm_text, HORIZONTAL_ALIGNMENT_LEFT, -1, 13).x
+			var badge_w := confirm_w + 10.0
+			var badge_h := minf(20.0, maxf(16.0, row.size.y - 4.0))
+			var badge_x := rect.end.x - PADDING_X - badge_w - 2.0
+			var badge_y := row.position.y + (row.size.y - badge_h) * 0.5
+			draw_rect(Rect2(badge_x, badge_y, badge_w, badge_h), Color(0.10, 0.12, 0.18, 0.88))
+			draw_rect(Rect2(badge_x, badge_y, badge_w, badge_h), Color(1.0, 0.88, 0.55, 0.85), false, 1.0)
+			draw_string(confirm_font, Vector2(badge_x + 5.0, badge_y + badge_h - 5.0), confirm_text, HORIZONTAL_ALIGNMENT_LEFT, -1, 13, Color(1.0, 0.92, 0.64, 1.0))
 	if visible.size() > rects.size() and rects.size() > 0:
 		var track_top := rect.position.y + PADDING_Y
 		var track_h := maxf(8.0, rect.size.y - PADDING_Y * 2.0)

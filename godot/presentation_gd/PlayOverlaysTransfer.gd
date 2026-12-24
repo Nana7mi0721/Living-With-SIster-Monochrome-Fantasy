@@ -162,6 +162,9 @@ func close_non_fault_modals() -> void:
 	_title_confirm_open = false
 	if _title_confirm_root != null:
 		_title_confirm_root.visible = false
+	_save_delete_confirm_open = false
+	if _save_delete_confirm_root != null:
+		_save_delete_confirm_root.visible = false
 	_save_confirm_open = false
 	if _save_confirm_root != null:
 		_save_confirm_root.visible = false
@@ -198,8 +201,11 @@ func close_non_fault_modals() -> void:
 	_safe_boot_open = false
 	if _safe_boot_root != null:
 		_safe_boot_root.visible = false
+	_settings_open = false
 	_audio_open = false
-	if _audio_root != null:
+	if _settings_root != null:
+		_settings_root.visible = false
+	elif _audio_root != null:
 		_audio_root.visible = false
 	_drawer_open = false
 	if _drawer_root != null:
@@ -215,6 +221,9 @@ func close_topmost_modal() -> bool:
 	_reset_modal_touch_cancel()
 	if _safe_boot_open:
 		Callable(self, "close_safe_boot_notice").call()
+		return true
+	if _save_delete_confirm_open:
+		cancel_save_delete_confirm()
 		return true
 	if _save_confirm_open:
 		cancel_save_overwrite()
@@ -234,8 +243,8 @@ func close_topmost_modal() -> bool:
 	if _title_confirm_open:
 		cancel_title_confirm()
 		return true
-	if _audio_open:
-		close_audio_settings()
+	if _settings_open or _audio_open:
+		close_settings()
 		return true
 	if _drawer_open:
 		close_drawer()

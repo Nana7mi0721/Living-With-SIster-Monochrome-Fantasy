@@ -1045,6 +1045,7 @@ func _ready() -> void:
 	_test_load_curtain_and_visible_scene_detection(script, failures)
 	_test_curtain_modal_restore_guard_and_prefetch_queue(script, failures)
 	_test_accumulator_flight_folding_and_android_memory_diagnostics(script, failures)
+	_test_mobile_ux_settings_double_tap_and_title_save_delete(script, failures)
 
 	if failures.is_empty():
 		print("GAME_ROOT_TEST_OK")
@@ -2768,28 +2769,28 @@ func _test_ios_plat_ux_p2_regression(script, failures: Array[String]) -> void:
 	root.overlays.close_save_transfer()
 	root.overlays._ios_picker = null
 
-	# 4. Drawer gesture guide card visibility & dismissal persistence on isolated test path.
+	# 4. Collapsible gesture guide visibility & dismissal persistence inside SystemSettingsModal Controls tab.
 	var test_hints_path := "user://test_mobile_hints_regression.cfg"
 	var test_hints_abs := ProjectSettings.globalize_path(test_hints_path)
 	if FileAccess.file_exists(test_hints_abs):
 		DirAccess.remove_absolute(test_hints_abs)
 	root.overlays.set_mobile_hints_path(test_hints_path)
 	root.overlays.set_touch_ui_enabled(true)
-	root.overlays.open_drawer()
+	root.open_settings("controls")
 	if root.overlays._drawer_gesture_card == null or not root.overlays.gesture_guide_visible():
-		failures.append("Mobile quick drawer must show gesture guide card on touch UI by default")
+		failures.append("SystemSettingsModal controls tab must show gesture guide card by default when not dismissed")
 	root.overlays.hide_gesture_guide_card()
 	if root.overlays.gesture_guide_visible():
-		failures.append("hide_gesture_guide_card() must hide gesture guide card immediately")
+		failures.append("hide_gesture_guide_card() must collapse gesture guide card immediately")
 	var verify_overlays := PlayOverlays.new()
 	verify_overlays.set_mobile_hints_path(test_hints_path)
 	verify_overlays.set_touch_ui_enabled(true)
-	verify_overlays.open_drawer()
+	verify_overlays.open_settings("controls")
 	if verify_overlays.gesture_guide_visible():
 		failures.append("Dismissed gesture guide card state must persist across PlayOverlays instances")
-	verify_overlays.close_drawer()
+	verify_overlays.close_settings()
 	verify_overlays.free()
-	root.overlays.close_drawer()
+	root.close_settings()
 	if FileAccess.file_exists(test_hints_abs):
 		DirAccess.remove_absolute(test_hints_abs)
 
@@ -4028,10 +4029,10 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	if bool(root._prefs.audio_muted) == was_muted:
 		failures.append("Ctrl+M must toggle user audio mute")
 	root._unhandled_input(ctrl_m)
-	root.overlays.open_drawer()
-	if root.overlays._drawer_gamepad_swap_btn == null or not root.overlays._drawer_gamepad_swap_btn.text.contains("试验性"):
-		failures.append("Quick drawer gamepad settings must be labeled as experimental (试验性)")
-	root.overlays.close_drawer()
+	root.open_settings("controls")
+	if root.overlays._settings_gamepad_toggle_btn == null or not root.overlays._settings_gamepad_toggle_btn.text.contains("试验性"):
+		failures.append("SystemSettingsModal controls tab gamepad section must be labeled as experimental (试验性)")
+	root.close_settings()
 
 	# Auto-read speed persistence via DisplayAndHotkeyPrefs.
 	root.auto_read_speed = 0
@@ -5450,20 +5451,34 @@ func _test_low_power_idle_toggle_and_drawer_behavior(script: GDScript, failures:
 		if root._step_idle_throttle(2.0, true) or root.is_idle_throttled():
 			failures.append("idle throttle must not engage on static title screen when low_power_idle_throttle is off")
 
-	# Drawer button toggles low_power_idle_throttle without closing drawer and immediately wakes idle throttle when disabled.
+	# Settings Display tab toggles low_power_idle_throttle and immediately updates toggle label.
 	root.overlays.set_touch_ui_enabled(true)
+	root.open_settings("display")
+	var before: bool = bool(root.low_power_idle_throttle_enabled())
+	root.overlays._settings_low_power_btn.pressed.emit()
+	if not root.settings_open():
+		failures.append("toggling low_power_idle in SystemSettingsModal must keep settings modal open")
+	if root.low_power_idle_throttle_enabled() == before:
+		failures.append("settings low_power_idle toggle must update low_power_idle_throttle")
+	var expected_lp_txt := "已开启" if not before else "已关闭"
+	if root.overlays._settings_low_power_btn == null or root.overlays._settings_low_power_btn.text != expected_lp_txt:
+		failures.append("settings low_power_idle button label mismatch (expected %s)" % expected_lp_txt)
+	root.close_settings()
+
+	# Drawer auto-read speed button stays open and updates label immediately.
+	root.phase = "bedroom"
 	root.overlays.open_drawer()
 	root._sync_mobile_and_overlay_state(0.016)
-	var before: bool = bool(root.low_power_idle_throttle_enabled())
-	root.overlays._emit_drawer_action("low_power_idle")
+	var speed_before: int = int(root._prefs.auto_read_speed)
+	root.overlays._drawer_auto_speed_btn.pressed.emit()
 	if not root.overlays.drawer_open():
-		failures.append("clicking low_power_idle in drawer must keep drawer open")
-	if root.low_power_idle_throttle_enabled() == before:
-		failures.append("drawer action low_power_idle must toggle low_power_idle_throttle")
-	root._sync_mobile_and_overlay_state(0.016)
-	var expected_txt := "低功耗停帧: %s" % ("开" if not before else "关")
-	if root.overlays._drawer_low_power_btn == null or root.overlays._drawer_low_power_btn.text != expected_txt:
-		failures.append("drawer low_power_idle button label mismatch (expected %s)" % expected_txt)
+		failures.append("clicking auto_read_speed in MobileQuickDrawer must keep drawer open")
+	if int(root._prefs.auto_read_speed) == speed_before:
+		failures.append("clicking auto_read_speed in MobileQuickDrawer must cycle auto_read_speed")
+	var expected_speed_txt := "速度: %s" % root.auto_read_speed_label()
+	if root.overlays._drawer_auto_speed_btn.text != expected_speed_txt:
+		failures.append("drawer auto speed label mismatch (expected %s got %s)" % [expected_speed_txt, root.overlays._drawer_auto_speed_btn.text])
+	root.overlays.close_drawer()
 
 	# Enabling allows idle throttle; disabling immediately wakes out of idle throttle.
 	root.set_low_power_idle_throttle(true, false)
@@ -5891,5 +5906,236 @@ func _test_accumulator_flight_folding_and_android_memory_diagnostics(script: GDS
 	var diag: String = str(root.build_diagnostics_report())
 	if not diag.contains("dropped_steps=7") or not diag.contains("low_memory_count:1") or not diag.contains("android_memory=avail:2147483648"):
 		failures.append("build_diagnostics_report must include dropped_steps, low_memory_count, and android_memory")
+	remove_child(root)
+	root.queue_free()
+
+
+func _test_mobile_ux_settings_double_tap_and_title_save_delete(script: GDScript, failures: Array[String]) -> void:
+	var root := Control.new()
+	root.set_script(script)
+	add_child(root)
+	root._modal_release_guard = false
+	root._boot_splash = null
+
+	# 1. MobileQuickDrawer 2-tier layout & DrawerTab geometric preservation.
+	root.overlays.set_touch_ui_enabled(true)
+	root.phase = "bedroom"
+	root.overlays.update_drawer_state(false, true, "60 fps", "平滑", "save", false, "中", false, "1.0x", "关")
+	if root.overlays._drawer_tab == null or root.overlays._drawer_tab.z_index != 96 \
+			or root.overlays._drawer_tab.size != Vector2(64.0, 34.0):
+		failures.append("DrawerTab must stay 64x34 at z_index=96")
+	root.overlays.open_drawer()
+	if root.overlays._drawer_root.z_index != 125 or not is_equal_approx(root.overlays._drawer_panel.size.x, 252.0):
+		failures.append("MobileQuickDrawer must be 252px wide at z_index=125 (got w=%.1f z=%d)" % [
+			root.overlays._drawer_panel.size.x, root.overlays._drawer_root.z_index
+		])
+	if not root.overlays._drawer_gameplay_box.visible or not root.overlays._drawer_title_btn.visible \
+			or root.overlays._drawer_mods_btn.visible or not root.overlays._drawer_settings_btn.visible:
+		failures.append("Gameplay drawer must show thumb grid, auto-read row, transfer, settings, return_title and hide Mod Manager")
+	if root.overlays._drawer_close_btn == null or root.overlays._drawer_scroll.is_ancestor_of(root.overlays._drawer_close_btn):
+		failures.append("Drawer close footer button must stay pinned outside the scroll container")
+
+	# Title mode hides gameplay sections and return_title, showing Transfer / Mod Manager / Settings / Close.
+	root.overlays.update_drawer_state(true, true, "60 fps", "平滑", "title", false, "中", false, "1.0x", "关")
+	if root.overlays._drawer_gameplay_box.visible or root.overlays._drawer_title_btn.visible \
+			or not root.overlays._drawer_mods_btn.visible or not root.overlays._drawer_transfer_btn.visible \
+			or not root.overlays._drawer_settings_btn.visible:
+		failures.append("Title drawer must hide gameplay grid/auto-read/return_title and show Transfer, Mod Manager, Settings")
+	root.overlays.close_drawer()
+
+	# 2. SystemSettingsModal 4 tabs, safe-area clamp, open_audio_settings routing, direct setters, and per-tab reset.
+	root.open_audio_settings()
+	if not root.settings_open() or not root.audio_settings_open() \
+			or root.overlays.settings_active_tab() != "audio" \
+			or root.overlays._settings_root.z_index != 132:
+		failures.append("open_audio_settings must open SystemSettingsModal on audio tab at z_index=132")
+	if root.overlays._settings_panel.size != Vector2(720.0, 476.0):
+		failures.append("SystemSettingsModal default size must be 720x476 (got %s)" % str(root.overlays._settings_panel.size))
+	root.overlays.apply_safe_area({"left": 64.0, "right": 64.0, "top": 56.0, "bottom": 56.0})
+	if root.overlays._settings_panel.size.y > (576.0 - 112.0 - 24.0) + 0.1:
+		failures.append("SystemSettingsModal must clamp within safe area minus 24px (got %s)" % str(root.overlays._settings_panel.size))
+	root.overlays.apply_safe_area({})
+
+	# Display tab direct controls + per-tab reset isolation.
+	root.overlays.select_settings_tab("display")
+	root.set_target_fps(30, false)
+	root.set_scaling_mode(0, false)
+	root.set_low_power_idle_throttle(true, false)
+	root.set_touch_choice_double_tap(true, false)
+	if not root.touch_choice_double_tap_enabled():
+		failures.append("set_touch_choice_double_tap(true) must update preference")
+	root.overlays.reset_current_settings_tab()
+	if root.target_fps() != 60 or root._prefs.scale_mode_idx != 2 or not root.touch_choice_double_tap_enabled():
+		failures.append("resetting Display tab must restore Display defaults without touching Controls tab")
+
+	# Controls tab: gamepad auto-expands when connected, and resetting Controls restores touch_choice_double_tap=false.
+	root.router.handle_joy_connection_changed(0, true, "TestPad")
+	root.open_settings("controls")
+	if not root.overlays._settings_gamepad_expanded:
+		failures.append("SystemSettingsModal controls tab must auto-expand gamepad section when a gamepad is connected")
+	root.overlays.reset_current_settings_tab()
+	if root.touch_choice_double_tap_enabled() or root._prefs.auto_read_speed != 1:
+		failures.append("resetting Controls tab must restore touch_choice_double_tap=false and auto_read_speed=1")
+	root.router.handle_joy_connection_changed(0, false, "TestPad")
+
+	# Tools tab shows read-only runtime status and disables reset button.
+	root.overlays.select_settings_tab("tools")
+	var tools_txt: String = root.overlays._settings_status_label.text
+	if not root.overlays._settings_reset_btn.disabled or not tools_txt.contains("帧率档位") or not tools_txt.contains("丢步计数"):
+		failures.append("SystemSettingsModal tools tab must disable reset button and render runtime status card")
+	root.close_settings()
+
+	# 3. touch_choice_double_tap defaults to false, persists in config, and gates touch-only ChoiceWindow taps.
+	var fresh_prefs := DisplayAndHotkeyPrefs.new()
+	if fresh_prefs.touch_choice_double_tap:
+		failures.append("touch_choice_double_tap must default to false")
+	var dt_cfg := ProjectSettings.globalize_path("user://touch_double_tap_test.cfg")
+	fresh_prefs.touch_choice_double_tap = true
+	fresh_prefs.save_display_settings(null, dt_cfg, true)
+	var reload_prefs := DisplayAndHotkeyPrefs.new()
+	reload_prefs.load_display_settings(null, null, null, dt_cfg, true)
+	if not reload_prefs.touch_choice_double_tap:
+		failures.append("touch_choice_double_tap must persist across save/load display settings")
+	if FileAccess.file_exists(dt_cfg):
+		DirAccess.remove_absolute(dt_cfg)
+
+	# State machine verification: default OFF confirms on single tap; ON enforces 80ms blind zone + 2000ms window.
+	root.phase = "bedroom"
+	root._modal_release_guard = false
+	root.choice.set_touch_mode(true)
+	var picked := [-99]
+	var pick_cb := func(idx: int) -> void: picked[0] = idx
+	root.choice.chosen.connect(pick_cb)
+
+	# Default OFF: single touch tap commits immediately.
+	root.set_touch_choice_double_tap(false, false)
+	root.choice.open(PackedStringArray(["选项A", "选项B"]), Vector2(512.0, 288.0), true, 0)
+	var rows_off: Array = root.choice.row_rects()
+	var row0_center: Vector2 = (rows_off[0] as Rect2).get_center()
+	var row1_center: Vector2 = (rows_off[1] as Rect2).get_center()
+	root.router.last_input_source = "touch"
+	root.router.hover_position = row1_center
+	root.router.mouse_seen = true
+	root._on_action()
+	if picked[0] != 1:
+		failures.append("touch_choice_double_tap=false must confirm choice on first touch tap (got %d)" % picked[0])
+
+	# Enabled ON: first tap highlights & arms without confirming; <80ms ignored; 80..2000ms confirms; >2000ms re-arms; different row switches.
+	picked[0] = -99
+	root.set_touch_choice_double_tap(true, false)
+	root.choice.open(PackedStringArray(["选项A", "选项B"]), Vector2(512.0, 288.0), true, 0)
+	root.choice.clock_msec_override = 1000
+	root._modal_release_guard = false
+	root.router.last_input_source = "touch"
+	root.router.hover_position = row0_center
+	root._on_action()
+	if picked[0] != -99 or not root.choice.is_open or root.choice.touch_armed_index() != 0:
+		failures.append("first touch tap with double-tap enabled must arm row 0 without confirming")
+	# Bounce inside 80ms blind zone is ignored.
+	root.choice.clock_msec_override = 1040
+	root._on_action()
+	if picked[0] != -99 or root.choice.touch_armed_index() != 0:
+		failures.append("touch bounce within 80ms blind zone must not confirm")
+	# Tap on another row switches highlight and resets timer without confirming.
+	root.choice.clock_msec_override = 1300
+	root.router.hover_position = row1_center
+	root._on_action()
+	if picked[0] != -99 or root.choice.selected != 1 or root.choice.touch_armed_index() != 1:
+		failures.append("tapping a different row must switch armed highlight to row 1 without confirming")
+	# Tap after 2000ms window re-arms instead of confirming.
+	root.choice.clock_msec_override = 3400
+	root._on_action()
+	if picked[0] != -99 or root.choice.touch_armed_index() != 1:
+		failures.append("touch tap after 2000ms timeout must re-arm without confirming")
+	# Second tap within [80ms, 2000ms] confirms row 1.
+	root.choice.clock_msec_override = 3650
+	root._on_action()
+	if picked[0] != 1 or root.choice.is_open:
+		failures.append("second touch tap within 80..2000ms on armed row must confirm row 1 (got %d)" % picked[0])
+
+	# Mouse click confirms immediately on first click even when touch_choice_double_tap=true.
+	picked[0] = -99
+	root._modal_release_guard = false
+	root.choice.open(PackedStringArray(["选项A", "选项B"]), Vector2(512.0, 288.0), true, 0)
+	root.router.last_input_source = "mouse"
+	root.router.hover_position = row0_center
+	root._on_action()
+	if picked[0] != 0 or root.choice.is_open:
+		failures.append("mouse click must still confirm choice immediately when touch_choice_double_tap=true")
+	root.choice.chosen.disconnect(pick_cb)
+	root.choice.clock_msec_override = -1
+	root.set_touch_choice_double_tap(false, false)
+
+	# 4. Title-only save deletion inside open_save_confirm + secondary confirm focus on Cancel + page preservation.
+	var del_slot := 28
+	var del_path: String = str(root.session.SlotSavePath(del_slot))
+	var del_bak := del_path + ".bak"
+	var del_thumb: String = str(root.session.SaveDirectory).path_join("save%d.jpg" % del_slot)
+	var sample_save := FileAccess.open(del_path, FileAccess.WRITE)
+	if sample_save != null:
+		sample_save.store_string("{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"map_id\":1005,\"map_file\":\"SampleMapA.mps\"}")
+		sample_save.close()
+	var sample_bak := FileAccess.open(del_bak, FileAccess.WRITE)
+	if sample_bak != null:
+		sample_bak.store_string("{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"map_id\":1005,\"map_file\":\"SampleMapA.mps\"}")
+		sample_bak.close()
+	var sample_thumb := FileAccess.open(del_thumb, FileAccess.WRITE)
+	if sample_thumb != null:
+		sample_thumb.store_buffer(PackedByteArray([0xFF, 0xD8, 0xFF, 0xD9]))
+		sample_thumb.close()
+	root.session.InvalidateSaveCache()
+
+	# Gameplay mode must NEVER show delete button.
+	root.overlays.set_touch_ui_enabled(false)
+	root.overlays.open_save_confirm(del_slot, Vector2.ZERO, false, true, true, false)
+	if bool(root.overlays.save_confirm_mode_state().get("can_delete", true)):
+		failures.append("in-game open_save_confirm must strictly hide delete button")
+	root.overlays.cancel_save_overwrite()
+
+	# Title save mode (not load mode) and slot 0 (autosave) must NEVER show delete button.
+	root.overlays.open_save_confirm(del_slot, Vector2.ZERO, false, true, false, true)
+	if bool(root.overlays.save_confirm_mode_state().get("can_delete", true)):
+		failures.append("non-load open_save_confirm must hide delete button")
+	root.overlays.cancel_save_overwrite()
+	root.overlays.open_save_confirm(0, Vector2.ZERO, false, true, true, true)
+	if bool(root.overlays.save_confirm_mode_state().get("can_delete", true)):
+		failures.append("slot 0 autosave must never show delete button")
+	root.overlays.cancel_save_overwrite()
+
+	# Title load confirm on non-empty manual slot shows delete button without initial focus.
+	root.phase = "title"
+	root.vm.StartEvent(131)
+	root.overlays.open_save_confirm(del_slot, Vector2.ZERO, false, true, true, true)
+	var st_title_del: Dictionary = root.overlays.save_confirm_mode_state()
+	if not bool(st_title_del.get("can_delete", false)):
+		failures.append("title load confirm on non-empty manual slot must show delete button")
+	if root.overlays._save_confirm_delete_btn.has_focus():
+		failures.append("delete button must never be initial focus in open_save_confirm")
+
+	# Clicking delete opens secondary confirm with slot number and initial focus forced on Cancel.
+	if not root.overlays.open_save_delete_confirm() or not root.overlays.save_delete_confirm_open():
+		failures.append("open_save_delete_confirm must open secondary delete confirmation modal")
+	if not root.overlays._save_delete_confirm_label.text.contains("28"):
+		failures.append("secondary delete confirmation must name slot 28 (got %s)" % root.overlays._save_delete_confirm_label.text)
+	if not root.overlays._save_delete_confirm_cancel_btn.has_focus():
+		failures.append("secondary delete confirmation must force initial focus onto Cancel button")
+	# Cancelling secondary confirm leaves save intact and primary confirm open.
+	root.overlays.cancel_save_delete_confirm()
+	if root.overlays.save_delete_confirm_open() or not root.overlays.save_confirm_open() or not FileAccess.file_exists(del_path):
+		failures.append("cancelling secondary delete confirm must preserve save file and primary modal")
+
+	# Confirming deletion removes main + bak + thumb, invalidates cache, closes both modals, and preserves page index.
+	root.overlays.open_save_delete_confirm()
+	if not root.overlays.confirm_save_delete():
+		failures.append("confirm_save_delete must return true when confirmed")
+	if root.overlays.save_delete_confirm_open() or root.overlays.save_confirm_open():
+		failures.append("confirm_save_delete must close both confirmation modals")
+	if FileAccess.file_exists(del_path) or FileAccess.file_exists(del_bak) or FileAccess.file_exists(del_thumb) or root.session.SlotExists(del_slot):
+		failures.append("confirm_save_delete must atomically delete save file, backup, thumbnail, and invalidate cache")
+	var expected_page := int((del_slot - 1) / 4)
+	if int(root.session.GetCommonEventSelf(131, 11)) != expected_page:
+		failures.append("title save delete refresh must preserve current page %d (got %d)" % [expected_page, int(root.session.GetCommonEventSelf(131, 11))])
+
+	root.vm.StopAll()
 	remove_child(root)
 	root.queue_free()

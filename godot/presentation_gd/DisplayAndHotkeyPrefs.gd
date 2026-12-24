@@ -113,6 +113,7 @@ var audio_bgs_level := 10
 var audio_se_level := 10
 var audio_muted := false
 var auto_read_speed := 1
+var touch_choice_double_tap := false
 var gamepad_swap_confirm_cancel := false
 var gamepad_cursor_sensitivity: float = 1.0:
 	set(value):
@@ -873,6 +874,7 @@ func save_display_settings(assets: Object, settings_path: String = DISPLAY_SETTI
 	cfg.set_value("audio", "audio_se_level", clampi(audio_se_level, 0, 10))
 	cfg.set_value("audio", "audio_muted", audio_muted)
 	cfg.set_value("gameplay", "auto_read_speed", clampi(auto_read_speed, 0, AUTO_READ_SPEED_LABELS.size() - 1))
+	cfg.set_value("gameplay", "touch_choice_double_tap", touch_choice_double_tap)
 	cfg.set_value("gamepad", "swap_confirm_cancel", gamepad_swap_confirm_cancel)
 	cfg.set_value("gamepad", "cursor_sensitivity", clampf(gamepad_cursor_sensitivity, 0.5, 2.0))
 	_SaveTransferArchive.write_text_atomic(settings_path, cfg.encode_to_text())
@@ -911,6 +913,8 @@ func load_display_settings(host: Node, assets: Object, audio: Object = null, set
 	set_audio_mix(_safe_int(bgm_raw, 10), _safe_int(bgs_raw, 10), _safe_int(se_raw, 10), _safe_bool(muted_raw, false))
 	var speed_raw: Variant = cfg.get_value("gameplay", "auto_read_speed", cfg.get_value("display", "auto_read_speed", 1))
 	auto_read_speed = clampi(_safe_int(speed_raw, 1), 0, AUTO_READ_SPEED_LABELS.size() - 1)
+	var double_tap_raw: Variant = cfg.get_value("gameplay", "touch_choice_double_tap", cfg.get_value("display", "touch_choice_double_tap", false))
+	touch_choice_double_tap = _safe_bool(double_tap_raw, false)
 	gamepad_swap_confirm_cancel = _safe_bool(cfg.get_value("gamepad", "swap_confirm_cancel", false), false)
 	gamepad_cursor_sensitivity = clampf(_safe_float(cfg.get_value("gamepad", "cursor_sensitivity", 1.0), 1.0), 0.5, 2.0)
 	apply_audio_settings(audio)

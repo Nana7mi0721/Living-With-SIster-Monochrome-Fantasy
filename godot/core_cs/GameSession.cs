@@ -1189,6 +1189,14 @@ public sealed class GameSession
         return true;
     }
 
+    public bool DeleteSlot(int slot, bool refreshUi = true)
+    {
+        if (slot <= 0) return false;
+        bool ok = _saveStore.DeleteSlot(slot);
+        if (ok && refreshUi) RefreshSaveUiForSlot(slot);
+        return ok;
+    }
+
     public void RefreshSaveUiForSlot(int slot)
     {
         int clamped = Math.Max(1, slot);

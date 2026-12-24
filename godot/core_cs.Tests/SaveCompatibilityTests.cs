@@ -2138,4 +2138,56 @@ public sealed class SaveCompatibilityTests
             Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void DeleteSlot_RemovesMainBackupThumbnailInvalidatesCacheAndRejectsSlotZero()
+    {
+        string tempDir = AuditTestFixtures.CreateTempDir("delete_slot_atomic");
+        try
+        {
+            string dataDir = Path.Combine(tempDir, "game_data");
+            string saveDir = Path.Combine(tempDir, "saves");
+            Directory.CreateDirectory(dataDir);
+            Directory.CreateDirectory(saveDir);
+
+            string programsPath = Path.Combine(dataDir, "programs.json");
+            File.WriteAllText(programsPath, "{\"common_events\":[],\"maps\":[]}");
+            string slot1Path = Path.Combine(saveDir, "save_01.json");
+            string slot5Path = Path.Combine(saveDir, "save_05.json");
+            string slot5BakPath = slot5Path + ".bak";
+            string slot5ThumbPath = Path.Combine(saveDir, "save5.jpg");
+
+            SaveState state = SampleState(5);
+            SaveCodec.Write(slot5Path, state);
+            File.Copy(slot5Path, slot5BakPath, overwrite: true);
+            File.WriteAllBytes(slot5ThumbPath, [0xFF, 0xD8, 0xFF, 0xD9]);
+
+            var vm = new TestVmSession();
+            var view = new TestGameView();
+            var session = new GameSession(vm, view, programsPath, slot1Path);
+
+            // Slot 0 and negative slots are strictly rejected.
+            Assert.False(session.DeleteSlot(0, refreshUi: false));
+            Assert.False(session.DeleteSlot(-1, refreshUi: false));
+
+            // Prime the slot read cache before deleting slot 5.
+            Assert.True(session.SlotExists(5));
+            Assert.Equal(1, session.HandleSaveLoad(new SaveOp { Opcode = 221, File = new SaveTarget(5), Address = Magic.SysBase + 24 }));
+
+            Assert.True(session.DeleteSlot(5, refreshUi: false));
+            Assert.False(File.Exists(slot5Path));
+            Assert.False(File.Exists(slot5BakPath));
+            Assert.False(File.Exists(slot5ThumbPath));
+            Assert.False(session.SlotExists(5));
+            Assert.Equal(0, session.HandleSaveLoad(new SaveOp { Opcode = 221, File = new SaveTarget(5), Address = Magic.SysBase + 24 }));
+
+            // Deleting an already-absent slot returns false cleanly.
+            Assert.False(session.DeleteSlot(5, refreshUi: false));
+        }
+        finally
+        {
+            ProgramLoader.ClearCache();
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }

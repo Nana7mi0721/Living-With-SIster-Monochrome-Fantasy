@@ -436,6 +436,63 @@ internal sealed class SaveSlotStore
         return SaveCodec.Exists(path);
     }
 
+    /// <summary>Atomically removes a manual save slot (slot >= 1), its backup, and matching thumbnail,
+    /// then invalidates the slot cache. Refuses slot <= 0 (autosave/system slots).</summary>
+    public bool DeleteSlot(int slot)
+    {
+        if (slot <= 0) return false;
+        string mainPath = SlotSavePath(slot);
+        string bakPath = mainPath + ".bak";
+        bool hadMain = File.Exists(mainPath);
+        bool hadBak = File.Exists(bakPath);
+        if (!hadMain && !hadBak)
+        {
+            InvalidateSaveCache(mainPath);
+            InvalidateSaveCache(bakPath);
+            return false;
+        }
+
+        string? mainTombstone = null;
+        string? bakTombstone = null;
+        try
+        {
+            if (hadMain)
+            {
+                mainTombstone = $"{mainPath}.del.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+                File.Move(mainPath, mainTombstone, overwrite: true);
+            }
+            if (hadBak)
+            {
+                bakTombstone = $"{bakPath}.del.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+                File.Move(bakPath, bakTombstone, overwrite: true);
+            }
+            if (mainTombstone != null) AtomicFileIo.TryDelete(mainTombstone);
+            if (bakTombstone != null) AtomicFileIo.TryDelete(bakTombstone);
+
+            string dir = Path.GetDirectoryName(mainPath) ?? ".";
+            foreach (string ext in new[] { ".jpg", ".png", ".bmp" })
+            {
+                string thumbPath = Path.Combine(dir, $"save{slot}{ext}");
+                if (File.Exists(thumbPath)) AtomicFileIo.TryDelete(thumbPath);
+            }
+
+            InvalidateSaveCache(mainPath);
+            InvalidateSaveCache(bakPath);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            if (bakTombstone != null && File.Exists(bakTombstone) && !File.Exists(bakPath))
+                try { File.Move(bakTombstone, bakPath); } catch { }
+            if (mainTombstone != null && File.Exists(mainTombstone) && !File.Exists(mainPath))
+                try { File.Move(mainTombstone, mainPath); } catch { }
+            InvalidateSaveCache(mainPath);
+            InvalidateSaveCache(bakPath);
+            _view.SetStatus($"delete slot {slot:00} failed: {ex.Message}");
+            return false;
+        }
+    }
+
     /// <summary>
     /// Map a 220/221/222 file operand onto this port's slots. A numeric slot is one-based
     /// (WOLF names them SaveDataNN); an explicit path keeps only its file name and lives

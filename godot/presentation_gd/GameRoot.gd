@@ -718,6 +718,7 @@ func _build_overlays() -> void:
 	overlays.title_confirmed.connect(_on_title_confirmed)
 	overlays.save_overwrite_confirmed.connect(_on_save_slot_save_requested)
 	overlays.save_load_confirmed.connect(_on_save_slot_load_requested)
+	overlays.save_delete_confirmed.connect(_on_save_slot_delete_requested)
 	overlays.save_overwrite_cancelled.connect(func() -> void: _arm_modal_release_guard())
 	overlays.quit_confirmed.connect(_on_quit_confirmed)
 	overlays.quit_cancelled.connect(func() -> void: _arm_modal_release_guard())
@@ -749,6 +750,14 @@ func _build_overlays() -> void:
 	overlays.audio_settings_closed.connect(_on_audio_settings_closed)
 	overlays.audio_mix_changed.connect(_on_audio_mix_changed)
 	overlays.audio_master_level_changed.connect(_on_audio_master_level_changed)
+	overlays.settings_fps_selected.connect(func(fps: int) -> void: set_target_fps(fps, true))
+	overlays.settings_scale_mode_selected.connect(func(mode_idx: int) -> void: set_scaling_mode(mode_idx, true))
+	overlays.settings_low_power_toggled.connect(func(enabled: bool) -> void: set_low_power_idle_throttle(enabled, true))
+	overlays.settings_touch_double_tap_toggled.connect(func(enabled: bool) -> void: set_touch_choice_double_tap(enabled, true))
+	overlays.settings_auto_read_speed_selected.connect(func(speed_idx: int) -> void: set_auto_read_speed(speed_idx, true))
+	overlays.settings_gamepad_swap_selected.connect(func(swapped: bool) -> void: set_gamepad_swap_confirm_cancel(swapped, true))
+	overlays.settings_gamepad_sensitivity_selected.connect(func(sens: float) -> void: set_gamepad_cursor_sensitivity(sens, true))
+	overlays.settings_tab_reset_requested.connect(_on_settings_tab_reset_requested)
 	overlays.auto_badge_speed_requested.connect(_on_auto_badge_speed_requested)
 	overlays.auto_badge_disable_requested.connect(_on_auto_badge_disable_requested)
 	overlays.fault_modal_closed.connect(func() -> void:
@@ -1148,6 +1157,8 @@ func advance_frame() -> void:
 		_reset_battle_skill1_prev_visible()
 		_tick_load_curtain()
 		return
+	if choice != null and choice.is_open and choice.is_touch_armed():
+		choice.tick_touch_confirm()
 	if _ui_hidden_for_cg and not _can_hide_ui_for_cg():
 		set_ui_hidden_for_cg(false)
 	if not _ui_hidden_for_cg:
@@ -1338,6 +1349,12 @@ func _on_action() -> void:
 		if pointer and choice.hover_at(router.hover_position) < 0:
 			router.clear_click_latch()
 			return
+		var is_touch_tap := router != null and router.last_input_source == "touch"
+		if is_touch_tap and _prefs.touch_choice_double_tap:
+			if not choice.handle_touch_tap(router.hover_position):
+				router.consume_touch_ok()
+				router.clear_click_latch()
+				return
 		if pointer:
 			_arm_modal_release_guard()
 		_action_input_pending = true
@@ -2789,14 +2806,20 @@ func scaling_mode_name() -> String:
 	return _prefs.scaling_mode_name()
 
 
-func cycle_scaling_mode() -> String:
-	_prefs.scale_mode_idx = (_prefs.scale_mode_idx + 1) % SCALE_MODES.size()
+func set_scaling_mode(mode_idx: int, show_feedback: bool = true) -> String:
+	_prefs.scale_mode_idx = clampi(mode_idx, 0, SCALE_MODES.size() - 1)
 	_prefs.apply_scaling_mode(self)
 	_save_display_settings()
 	var mode_name := _prefs.scaling_mode_name()
-	_show_toast("缩放模式: %s" % mode_name)
+	if show_feedback:
+		_show_toast("缩放模式: %s" % mode_name)
 	status("scale_mode=%s" % mode_name)
+	_refresh_open_settings_modal()
 	return mode_name
+
+
+func cycle_scaling_mode() -> String:
+	return set_scaling_mode((_prefs.scale_mode_idx + 1) % SCALE_MODES.size(), true)
 
 
 static func _is_headless() -> bool:
@@ -2919,6 +2942,8 @@ func _load_display_settings() -> void:
 	_display_settings_loaded = true
 	_apply_performance_tier()
 	_apply_gamepad_prefs()
+	if choice != null:
+		choice.set_touch_double_tap_enabled(_prefs.touch_choice_double_tap)
 
 
 ## F4: minimum -> 2x -> 4x ... -> fullscreen -> minimum.
@@ -3604,6 +3629,20 @@ func _refresh_window_display_state() -> void:
 	_last_window_mode = DisplayServer.window_get_mode()
 
 
+func set_target_fps(fps: int, show_feedback: bool = true) -> int:
+	_idle_throttle_sec = 0.0
+	_idle_throttle_active = false
+	_prefs.set_preferred_target_fps(fps)
+	_apply_performance_tier()
+	_save_display_settings()
+	var label := _prefs.perf_label()
+	if show_feedback:
+		_show_toast("帧率: %s" % label)
+	status("frame_rate=%s" % label)
+	_refresh_open_settings_modal()
+	return _prefs.target_fps()
+
+
 func cycle_performance_tier() -> int:
 	_idle_throttle_sec = 0.0
 	_idle_throttle_active = false
@@ -3613,6 +3652,7 @@ func cycle_performance_tier() -> int:
 	var label := _prefs.perf_label()
 	_show_toast("帧率: %s" % label)
 	status("frame_rate=%s" % label)
+	_refresh_open_settings_modal()
 	return _prefs.target_fps()
 
 
@@ -3630,6 +3670,7 @@ func set_low_power_idle_throttle(enabled: bool, show_feedback: bool = true) -> b
 	if show_feedback:
 		_show_toast("低功耗停帧: %s" % _prefs.low_power_idle_label())
 	status("low_power_idle=%s" % str(enabled))
+	_refresh_open_settings_modal()
 	return enabled
 
 
@@ -4007,6 +4048,7 @@ func set_gamepad_swap_confirm_cancel(swapped: bool, show_feedback: bool = false)
 	if show_feedback:
 		_show_toast("手柄确认键：%s" % _prefs.gamepad_swap_label())
 	status("gamepad_swap=%s" % str(swapped))
+	_refresh_open_settings_modal()
 	return swapped
 
 
@@ -4021,7 +4063,24 @@ func set_gamepad_cursor_sensitivity(sens: float, show_feedback: bool = false) ->
 	if show_feedback:
 		_show_toast("手柄光标速度：%s" % _prefs.gamepad_sensitivity_label())
 	status("gamepad_cursor_sensitivity=%s" % _prefs.gamepad_sensitivity_label())
+	_refresh_open_settings_modal()
 	return _prefs.gamepad_cursor_sensitivity
+
+
+func touch_choice_double_tap_enabled() -> bool:
+	return _prefs.touch_choice_double_tap
+
+
+func set_touch_choice_double_tap(enabled: bool, show_feedback: bool = true) -> bool:
+	_prefs.touch_choice_double_tap = enabled
+	if choice != null:
+		choice.set_touch_double_tap_enabled(enabled)
+	_save_display_settings()
+	if show_feedback:
+		_show_toast("触控选项二次确认：%s" % ("开" if enabled else "关"))
+	status("touch_choice_double_tap=%s" % str(enabled))
+	_refresh_open_settings_modal()
+	return enabled
 
 
 func cycle_gamepad_cursor_sensitivity(show_feedback: bool = true) -> float:
@@ -4085,16 +4144,23 @@ func toggle_user_auto_read(show_feedback: bool = true) -> bool:
 	return set_user_auto_read_enabled(not user_auto_read_enabled, show_feedback)
 
 
-func cycle_auto_read_speed(show_feedback: bool = true) -> int:
-	_prefs.auto_read_speed = (_prefs.auto_read_speed + 1) % AUTO_READ_SPEED_LABELS.size()
+func set_auto_read_speed(speed_idx: int, show_feedback: bool = true) -> int:
+	_prefs.auto_read_speed = clampi(speed_idx, 0, AUTO_READ_SPEED_LABELS.size() - 1)
 	_save_display_settings()
 	var label := auto_read_speed_label()
-	if overlays != null and user_auto_read_enabled:
-		overlays.set_auto_read_badge(true, label)
+	if overlays != null:
+		overlays.set_drawer_auto_speed_label(label)
+		if user_auto_read_enabled:
+			overlays.set_auto_read_badge(true, label)
 	if show_feedback:
 		_show_toast("自动速度：%s" % label)
 	status("auto_read_speed=%s" % label)
+	_refresh_open_settings_modal()
 	return _prefs.auto_read_speed
+
+
+func cycle_auto_read_speed(show_feedback: bool = true) -> int:
+	return set_auto_read_speed((_prefs.auto_read_speed + 1) % AUTO_READ_SPEED_LABELS.size(), show_feedback)
 
 
 func _on_auto_badge_speed_requested() -> void:
@@ -4193,6 +4259,8 @@ func _on_drawer_action(action: String) -> void:
 			open_backlog()
 		"audio_settings":
 			open_audio_settings()
+		"system_settings":
+			open_settings("display")
 		"toggle_auto_read":
 			toggle_user_auto_read(true)
 		"auto_read_speed":
@@ -4294,22 +4362,118 @@ func _try_open_audio_from_speaker_point(point: Vector2) -> bool:
 	return true
 
 
+func settings_open() -> bool:
+	return overlays != null and overlays.settings_open()
+
+
 func audio_settings_open() -> bool:
 	return overlays != null and overlays.audio_settings_open()
 
 
-func open_audio_settings() -> void:
+func _format_settings_runtime_status() -> String:
+	var ver := str(ProjectSettings.get_setting("application/config/version", "0.1.3"))
+	var plat := OS.get_name()
+	var res_vec := Vector2i(1024, 576) if _is_headless() else DisplayServer.window_get_size()
+	var refresh_hz := int(round(_prefs.current_refresh_rate_hz()))
+	var used_mb := float(assets.used_bytes) / (1024.0 * 1024.0) if assets != null else 0.0
+	var budget_mb := float(assets.budget_bytes) / (1024.0 * 1024.0) if assets != null else 0.0
+	var low_mem_cnt := int(assets.low_memory_count) if assets != null else 0
+	var lines := PackedStringArray([
+		"版本：v%s" % ver,
+		"平台 / 分辨率：%s · %d×%d" % [plat, res_vec.x, res_vec.y],
+		"帧率档位：%s（屏幕上限 %d Hz）" % [_prefs.perf_label(), maxi(1, refresh_hz)],
+		"资源缓存：%.1f / %.1f MB | 低内存触发：%d 次 | 丢步计数：%d" % [used_mb, budget_mb, low_mem_cnt, dropped_steps],
+	])
+	var android_mem := _prefs.query_android_memory_info()
+	if not android_mem.is_empty():
+		var avail_mb := float(int(android_mem.get("availMem", 0))) / (1024.0 * 1024.0)
+		var total_mb := float(int(android_mem.get("totalMem", 0))) / (1024.0 * 1024.0)
+		lines.append("系统可用内存：%.0f / %.0f MB（lowMemory=%s）" % [avail_mb, total_mb, str(bool(android_mem.get("lowMemory", false)))])
+	return "\n".join(lines)
+
+
+func _build_settings_snapshot() -> Dictionary:
+	var mix := audio.user_mix() if audio != null else {
+		"bgm": _prefs.audio_bgm_level,
+		"bgs": _prefs.audio_bgs_level,
+		"se": _prefs.audio_se_level,
+		"muted": _prefs.audio_muted,
+	}
+	var gp_connected := (router != null and router.joy_connected_count() > 0) or (not _is_headless() and not Input.get_connected_joypads().is_empty())
+	return {
+		"fps_tiers": _prefs.available_tiers_for_current_screen(),
+		"target_fps": _prefs.target_fps(),
+		"max_refresh_hz": _prefs.current_refresh_rate_hz(),
+		"scale_mode_idx": _prefs.scale_mode_idx,
+		"low_power_idle": _prefs.low_power_idle_throttle,
+		"retail_master_pct": _retail_master_pct,
+		"audio_mix": mix,
+		"touch_choice_double_tap": _prefs.touch_choice_double_tap,
+		"auto_read_speed": _prefs.auto_read_speed,
+		"gamepad_connected": gp_connected,
+		"gamepad_swap": _prefs.gamepad_swap_confirm_cancel,
+		"gamepad_sensitivity": _prefs.gamepad_cursor_sensitivity,
+		"runtime_status_text": _format_settings_runtime_status(),
+	}
+
+
+func _refresh_open_settings_modal() -> void:
+	if overlays != null and overlays.settings_open():
+		overlays.update_settings_state(_build_settings_snapshot())
+
+
+func open_settings(tab: String = "display") -> void:
 	if overlays == null or faulted or phase in ["boot", "setup", "bootstrap", "failed"]:
 		return
 	set_ui_hidden_for_cg(false)
-	var mix := audio.user_mix() if audio != null else {"bgm": 10, "bgs": 10, "se": 10, "muted": false}
-	overlays.open_audio_settings(_retail_master_pct, mix)
-	status("audio settings opened")
+	overlays.open_settings(tab, _build_settings_snapshot())
+	status("settings opened (%s)" % tab)
+
+
+func close_settings() -> void:
+	if overlays != null and overlays.settings_open():
+		overlays.close_settings()
+
+
+func open_audio_settings() -> void:
+	open_settings("audio")
 
 
 func close_audio_settings() -> void:
-	if overlays != null and overlays.audio_settings_open():
-		overlays.close_audio_settings()
+	close_settings()
+
+
+func _on_settings_tab_reset_requested(tab: String) -> void:
+	match tab:
+		"display":
+			_prefs.set_preferred_target_fps(60)
+			_prefs.scale_mode_idx = 2
+			_prefs.low_power_idle_throttle = _prefs.default_low_power_idle_throttle()
+			_prefs.apply_scaling_mode(self)
+			_apply_performance_tier()
+			if not _prefs.low_power_idle_throttle:
+				if not _is_headless():
+					OS.low_processor_usage_mode = false
+				_wake_from_idle_throttle()
+			_save_display_settings()
+			_show_toast("已恢复画面页默认设置")
+			status("settings reset (display)")
+			_refresh_open_settings_modal()
+		"controls":
+			_prefs.touch_choice_double_tap = false
+			if choice != null:
+				choice.set_touch_double_tap_enabled(false)
+			_prefs.auto_read_speed = 1
+			_prefs.set_gamepad_prefs(false, 1.0)
+			if router != null:
+				router.clear_joypad_state()
+			_apply_gamepad_prefs()
+			if overlays != null and user_auto_read_enabled:
+				overlays.set_auto_read_badge(true, auto_read_speed_label())
+			_save_display_settings()
+			_show_toast("已恢复操控页默认设置")
+			status("settings reset (controls)")
+			_refresh_open_settings_modal()
 
 
 func _on_audio_mix_changed(bgm_level: int, bgs_level: int, se_level: int, muted: bool) -> void:
@@ -4832,7 +4996,7 @@ func _maybe_handle_save_ui_action(is_pointer: bool) -> bool:
 	if is_load_mode and not slot_exists:
 		return true
 	if overlays != null:
-		overlays.open_save_confirm(slot, router.hover_position, is_pointer, slot_exists, is_load_mode)
+		overlays.open_save_confirm(slot, router.hover_position, is_pointer, slot_exists, is_load_mode, phase == "title")
 	if slot_exists:
 		_prefetch_save_slot_assets(slot)
 	return true
@@ -4913,6 +5077,23 @@ func _on_save_slot_load_requested(slot: int) -> void:
 		_show_load_result_toast("已读取存档槽 %02d" % slot)
 	else:
 		_show_toast("读档失败")
+
+
+func _on_save_slot_delete_requested(slot: int) -> void:
+	_arm_modal_release_guard()
+	if phase != "title" or slot <= 0 or session == null or faulted:
+		return
+	flush_pending_thumbnail_tasks()
+	var deleted: bool = bool(session.DeleteSlot(slot, true))
+	if assets != null:
+		for ext in [".jpg", ".png", ".bmp"]:
+			assets.invalidate_path("Save/save%d%s" % [slot, ext])
+			assets.invalidate_path("save/save%d%s" % [slot, ext])
+	if deleted:
+		_show_toast("已删除存档槽 %02d" % slot)
+		status("deleted save slot %02d" % slot)
+	else:
+		_show_toast("删除存档失败")
 
 
 func _show_load_result_toast(default_msg: String) -> void:
