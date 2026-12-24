@@ -1046,6 +1046,7 @@ func _ready() -> void:
 	_test_curtain_modal_restore_guard_and_prefetch_queue(script, failures)
 	_test_accumulator_flight_folding_and_android_memory_diagnostics(script, failures)
 	_test_mobile_ux_settings_double_tap_and_title_save_delete(script, failures)
+	_test_r24_save_transfer_and_golden_slot_loads(script, failures)
 
 	if failures.is_empty():
 		print("GAME_ROOT_TEST_OK")
@@ -6139,3 +6140,142 @@ func _test_mobile_ux_settings_double_tap_and_title_save_delete(script: GDScript,
 	root.vm.StopAll()
 	remove_child(root)
 	root.queue_free()
+
+
+func _test_r24_save_transfer_and_golden_slot_loads(script, failures: Array[String]) -> void:
+	var root = script.new()
+	add_child(root)
+	root.overlays.open_save_transfer(root.session.SaveDirectory, root.session)
+
+	# 1. Transfer modal stays strictly file-based with zero clipboard save-code UI.
+	var clipboard_hits: Array[String] = []
+	var queue: Array[Node] = [root.overlays._transfer_root]
+	while not queue.is_empty():
+		var node: Node = queue.pop_front()
+		if node is TextEdit:
+			clipboard_hits.append("unexpected TextEdit in SaveTransferModal: %s" % node.name)
+		elif node is LineEdit and not root.overlays._transfer_lan_qr_view.is_ancestor_of(node):
+			clipboard_hits.append("unexpected non-LAN LineEdit in SaveTransferModal: %s" % node.name)
+		elif node is Button:
+			var label_txt: String = (node as Button).text
+			for banned in ["剪贴板", "粘贴存档", "复制存档", "存档码"]:
+				if label_txt.contains(banned):
+					clipboard_hits.append("unexpected clipboard save button: %s" % label_txt)
+		for child in node.get_children():
+			queue.append(child)
+	for hit in clipboard_hits:
+		failures.append(hit)
+
+	# Export Step 2 exposes .wsv + Z1 for single-slot scope and B1 for all-slot scope.
+	root.overlays._open_export_step2("single", 1)
+	if not root.overlays._transfer_fmt_r24_wsv_btn.visible \
+			or not root.overlays._transfer_fmt_r24_z1_btn.visible \
+			or root.overlays._transfer_fmt_r24_b1_btn.visible:
+		failures.append("Export Step 2 single scope must show r24.wsv/r24.z1 and hide r24.b1")
+	root.overlays._open_export_step2("all", 1)
+	if root.overlays._transfer_fmt_r24_wsv_btn.visible \
+			or root.overlays._transfer_fmt_r24_z1_btn.visible \
+			or not root.overlays._transfer_fmt_r24_b1_btn.visible:
+		failures.append("Export Step 2 all scope must show r24.b1 and hide r24.wsv/r24.z1")
+	root.overlays._set_transfer_view("main")
+
+	# 2. Inspect and import the golden Unity R24 WOLFSAVE-B1 bundle through the file-import UI path.
+	var golden_path := ProjectSettings.globalize_path("res://core_cs.Tests/Fixtures/WolfSave_all_20261224_1710.txt")
+	if not FileAccess.file_exists(golden_path):
+		failures.append("missing golden R24 fixture at %s" % golden_path)
+	else:
+		var inspect_b1: Dictionary = PlayOverlays.inspect_import_file(
+			golden_path, root.session, root.session.SaveDirectory, "WolfSave_all_20261224_1710.txt"
+		)
+		if not bool(inspect_b1.get("ok", false)) \
+				or str(inspect_b1.get("mode", "")) != "batch" \
+				or str(inspect_b1.get("source_kind", "")) != "r24_bundle" \
+				or str(inspect_b1.get("format_id", "")) != "r24.wsv" \
+				or int(inspect_b1.get("slot_count", 0)) != 3:
+			failures.append("inspect_import_file on golden R24 B1 bundle failed: %s" % str(inspect_b1))
+
+		root.overlays._on_transfer_file_selected(golden_path)
+		if root.overlays.save_transfer_view() != "import_batch_confirm":
+			failures.append("selecting R24 B1 bundle must open import_batch_confirm view (got %s)" % root.overlays.save_transfer_view())
+		root.overlays._confirm_batch_import()
+		root.overlays.close_save_transfer()
+		for slot_id in [1, 2, 3]:
+			if not root.session.SlotExists(slot_id):
+				failures.append("R24 B1 bundle import must materialize slot %d" % slot_id)
+
+		# 3. Load all three golden slots into live GameRoot and step frames without VM faults.
+		var slot_checks: Array[Dictionary] = [
+			{"slot": 1, "v4": 20, "v62": 0, "v64": 0, "v7": 2446, "bgm_tail": "yuuyake.mp3"},
+			{"slot": 2, "v4": 23, "v62": 0, "v64": 1, "v7": 8886, "bgm_tail": "nc51105.ogg"},
+			{"slot": 3, "v4": 23, "v62": 5, "v64": 1, "v7": 8886, "bgm_tail": "se_akimusi2.ogg"},
+		]
+		for sc in slot_checks:
+			var slot_num := int(sc["slot"])
+			if not root.session.LoadGameFromSlot(slot_num):
+				failures.append("GameRoot failed to load imported R24 golden slot %d: %s" % [slot_num, root.session.LastError])
+				continue
+			for _step in range(10):
+				root.advance_frame()
+			if root.vm.Faulted:
+				failures.append("R24 golden slot %d faulted the VM during live playback" % slot_num)
+			if root.session.Phase != "bedroom" or root.session.MapId != 1005:
+				failures.append("R24 golden slot %d must enter playable SampleMapA bedroom (phase=%s map=%d)" % [slot_num, root.session.Phase, root.session.MapId])
+			if root.vm.GetVar(4) != int(sc["v4"]) or root.vm.GetVar(62) != int(sc["v62"]) or root.vm.GetVar(64) != int(sc["v64"]):
+				failures.append("R24 golden slot %d state vars mismatch (v4=%d v62=%d v64=%d)" % [slot_num, root.vm.GetVar(4), root.vm.GetVar(62), root.vm.GetVar(64)])
+			if root.vm.GetVar(7) != int(sc["v7"]):
+				failures.append("R24 golden slot %d money var7 mismatch (got %d, want %d)" % [slot_num, root.vm.GetVar(7), int(sc["v7"])])
+			var bgm_file: String = root.audio.current_file(AudioManager.CHANNEL_BGM)
+			if not bgm_file.to_lower().ends_with(str(sc["bgm_tail"])):
+				failures.append("R24 golden slot %d BGM mismatch (got %s, want *%s)" % [slot_num, bgm_file, str(sc["bgm_tail"])])
+
+		# 4. Export .wsv, WOLFSAVE-Z1 .txt, and WOLFSAVE-B1 .txt via PlayOverlays and round-trip inspect/import.
+		root.overlays.open_save_transfer(root.session.SaveDirectory, root.session)
+		var r24_dir := ProjectSettings.globalize_path("user://test_r24_transfer_e2e")
+		_remove_test_tree(r24_dir)
+		DirAccess.make_dir_recursive_absolute(r24_dir)
+		var out_wsv := r24_dir.path_join("slot3.wsv")
+		var out_z1 := r24_dir.path_join("WolfSave_slot03.txt")
+		var out_b1 := r24_dir.path_join("WolfSave_all.txt")
+
+		if not root.overlays._execute_single_export(3, "r24.wsv", out_wsv, false) or not FileAccess.file_exists(out_wsv):
+			failures.append("PlayOverlays single export r24.wsv failed")
+		else:
+			var wsv_info: Dictionary = PlayOverlays.inspect_import_file(out_wsv, root.session)
+			if not bool(wsv_info.get("ok", false)) or str(wsv_info.get("format_id", "")) != "r24.wsv" or str(wsv_info.get("mode", "")) != "single":
+				failures.append("re-inspect exported r24.wsv failed: %s" % str(wsv_info))
+			var wsv_imp: Dictionary = PlayOverlays.apply_single_import_to_slot(wsv_info, out_wsv, 19, root.session.SaveDirectory, root.session)
+			if not bool(wsv_imp.get("ok", false)) or not root.session.LoadGameFromSlot(19) or root.vm.GetVar(62) != 5:
+				failures.append("re-importing exported r24.wsv into slot 19 failed: %s" % str(wsv_imp))
+
+		if not root.overlays._execute_single_export(3, "r24.z1", out_z1, false) or not FileAccess.file_exists(out_z1):
+			failures.append("PlayOverlays single export r24.z1 failed")
+		else:
+			var z1_info: Dictionary = PlayOverlays.inspect_import_file(out_z1, root.session)
+			if not bool(z1_info.get("ok", false)) or str(z1_info.get("format_id", "")) != "r24.wsv" or int(z1_info.get("suggested_slot", -1)) != 3:
+				failures.append("re-inspect exported r24.z1 failed: %s" % str(z1_info))
+			var z1_imp: Dictionary = PlayOverlays.apply_single_import_to_slot(z1_info, out_z1, 20, root.session.SaveDirectory, root.session)
+			if not bool(z1_imp.get("ok", false)) or not root.session.LoadGameFromSlot(20) or root.vm.GetVar(64) != 1:
+				failures.append("re-importing exported r24.z1 into slot 20 failed: %s" % str(z1_imp))
+
+		if not root.overlays._execute_all_export("r24.b1", out_b1, false) or not FileAccess.file_exists(out_b1):
+			failures.append("PlayOverlays all export r24.b1 failed")
+		else:
+			var b1_info: Dictionary = PlayOverlays.inspect_import_file(out_b1, root.session)
+			if not bool(b1_info.get("ok", false)) or str(b1_info.get("source_kind", "")) != "r24_bundle" or int(b1_info.get("slot_count", 0)) < 3:
+				failures.append("re-inspect exported r24.b1 failed: %s" % str(b1_info))
+
+		_remove_test_tree(r24_dir)
+		DirAccess.remove_absolute(r24_dir)
+
+	root.overlays.close_save_transfer()
+	for clean_slot in [1, 2, 3, 19, 20]:
+		var sp: String = root.session.SlotSavePath(clean_slot)
+		if FileAccess.file_exists(sp):
+			DirAccess.remove_absolute(sp)
+		if FileAccess.file_exists(sp + ".bak"):
+			DirAccess.remove_absolute(sp + ".bak")
+	root.session.InvalidateSaveCache()
+
+	root.vm.StopAll()
+	remove_child(root)
+	root.free()

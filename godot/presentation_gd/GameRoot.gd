@@ -2508,6 +2508,7 @@ func _on_clear_pictures() -> void:
 
 
 func _on_restore_pictures(entries: Array) -> void:
+	_pending_post_import_refresh = false
 	if overlays != null:
 		overlays.close_non_fault_modals()
 		overlays.clear_backlog()

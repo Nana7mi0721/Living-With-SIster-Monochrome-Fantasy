@@ -17,6 +17,9 @@ public static class SaveFormatIds
     public const string SteamWolf = "steam.wolf";
     public const string DlsiteWolf = "dlsite.wolf";
     public const string HboxRmmv = "hbox.rmmv";
+    public const string R24Wsv = "r24.wsv";
+    public const string R24Z1 = "r24.z1";
+    public const string R24B1 = "r24.b1";
 }
 
 public enum SaveMatch
@@ -195,6 +198,8 @@ public static class SaveFormatRegistry
     public static readonly SteamWolfSaveAdapter SteamWolf = new();
     public static readonly DlsiteWolfSaveAdapter DlsiteWolf = new();
     public static readonly HboxRmmvSaveAdapter HboxRmmv = new();
+    public static readonly R24WsvSaveAdapter R24Wsv = new();
+    public static readonly R24Z1SaveAdapter R24Z1 = new();
 
     private static readonly ISaveFormatAdapter[] Adapters =
     [
@@ -202,6 +207,8 @@ public static class SaveFormatRegistry
         SteamWolf,
         DlsiteWolf,
         HboxRmmv,
+        R24Wsv,
+        R24Z1,
     ];
 
     public static IReadOnlyList<ISaveFormatAdapter> All => Adapters;
@@ -234,6 +241,7 @@ public static class SaveFormatRegistry
 
         ISaveFormatAdapter? bestAdapter = null;
         SaveProbeResult bestResult = SaveProbeResult.None("unrecognized save format");
+        string? specificFailureReason = null;
         bool wolfDecoded = false;
         LegacySaveImporter.SlotResult? wolfParsed = null;
         for (int i = 0; i < Adapters.Length; i++)
@@ -261,6 +269,16 @@ public static class SaveFormatRegistry
                 bestAdapter = Adapters[i];
                 bestResult = res;
             }
+            else if (res.Match == SaveMatch.None
+                && specificFailureReason == null
+                && !string.IsNullOrEmpty(res.Reason))
+            {
+                specificFailureReason = res.Reason;
+            }
+        }
+        if (bestResult.Match == SaveMatch.None && !string.IsNullOrEmpty(specificFailureReason))
+        {
+            bestResult = SaveProbeResult.None(specificFailureReason);
         }
         return (bestAdapter, bestResult);
     }

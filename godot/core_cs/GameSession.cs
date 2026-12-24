@@ -1543,9 +1543,15 @@ public sealed class GameSession
     public bool ImportHboxBundleToSaveDir(string path, out int importedCount, out string error) =>
         _retailTransfer.ImportHboxBundleToSaveDir(path, out importedCount, out error);
 
-    /// <summary>Export one 1-based JSON slot to any supported format (<c>steam.wolf</c>, <c>dlsite.wolf</c>, <c>hbox.rmmv</c>, <c>native.json</c>).</summary>
+    public bool ImportR24BundleToSaveDir(string path, out int importedCount, out string error) =>
+        _retailTransfer.ImportR24BundleToSaveDir(path, out importedCount, out error);
+
+    /// <summary>Export one 1-based JSON slot to any supported format (<c>steam.wolf</c>, <c>dlsite.wolf</c>, <c>hbox.rmmv</c>, <c>native.json</c>, <c>r24.wsv</c>, <c>r24.z1</c>).</summary>
     public bool ExportSlotToFormat(int slot, string formatId, string destPath, out string error) =>
         _retailTransfer.ExportSlotToFormat(slot, formatId, destPath, out error);
+
+    public bool ExportAllToR24BundleFile(string destPath, out int exportedCount, out string error) =>
+        _retailTransfer.ExportAllToR24BundleFile(destPath, out exportedCount, out error);
 
     public bool ExportAllToFormatDir(string formatId, string destDir, bool includeThumbnails, out int exportedCount, out string error) =>
         _retailTransfer.ExportAllToFormatDir(formatId, destDir, includeThumbnails, out exportedCount, out error);

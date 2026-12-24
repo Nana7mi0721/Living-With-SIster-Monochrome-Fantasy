@@ -162,6 +162,7 @@ internal object StagingSecurityPolicy {
         return when {
             lower == "application/zip" || lower == "application/x-zip-compressed" -> ".zip"
             lower == "application/json" || lower == "text/json" -> ".json"
+            lower == "text/plain" -> ".txt"
             else -> ".dat"
         }
     }
@@ -276,7 +277,8 @@ internal object StagingSecurityPolicy {
         return when {
             lower.endsWith(".json") -> "application/json"
             lower.endsWith(".zip") -> "application/zip"
-            lower.endsWith(".sav") || lower.endsWith(".rpgsave") -> "application/octet-stream"
+            lower.endsWith(".txt") -> "text/plain"
+            lower.endsWith(".sav") || lower.endsWith(".rpgsave") || lower.endsWith(".wsv") -> "application/octet-stream"
             else -> "application/octet-stream"
         }
     }
@@ -672,6 +674,13 @@ internal object StagingSecurityPolicy {
         }
 
         val lowerName = displayName.lowercase(Locale.ROOT)
+        val trimmedTextHead = String(head, idx, head.size - idx, Charsets.UTF_8).trimStart()
+        if (trimmedTextHead.startsWith("WOLFSAVE 1") ||
+            trimmedTextHead.startsWith("WOLFSAVE-Z1 ") ||
+            trimmedTextHead.startsWith("WOLFSAVE-B1 ")
+        ) {
+            return "r24_wsv"
+        }
         if (isPureBase64OrText(head)) {
             val asciiHead = String(head, Charsets.US_ASCII).trimStart()
             if (lowerName.endsWith(".rpgsave") || asciiHead.startsWith("N4Ig")) {

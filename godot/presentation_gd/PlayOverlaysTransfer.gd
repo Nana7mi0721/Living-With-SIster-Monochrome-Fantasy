@@ -265,6 +265,12 @@ static func _format_display_name(format_id: String) -> String:
 			return "DLsite 日文版（WOLF .sav · 142）"
 		"hbox.rmmv":
 			return "HBOX 安卓版（RPG Maker MV .rpgsave）"
+		"r24.wsv":
+			return "Unity R24 单槽（.wsv）"
+		"r24.z1":
+			return "Unity R24 单槽包（WOLFSAVE-Z1 .txt）"
+		"r24.b1":
+			return "Unity R24 全槽包（WOLFSAVE-B1 .txt）"
 		"native.json":
 			return "重制版原生备份（JSON）"
 		_:
@@ -708,31 +714,49 @@ func _build_save_transfer() -> void:
 	var fmt_col := VBoxContainer.new()
 	fmt_col.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	fmt_col.alignment = BoxContainer.ALIGNMENT_CENTER
-	fmt_col.add_theme_constant_override("separation", 8)
+	fmt_col.add_theme_constant_override("separation", 6)
 	_transfer_export_fmt_col = fmt_col
 	_transfer_export_step2_view.add_child(fmt_col)
 
 	_transfer_fmt_steam_btn = Button.new()
 	_transfer_fmt_steam_btn.text = "Steam 版（WOLF .sav · 140）"
-	_style_modal_button(_transfer_fmt_steam_btn, boxes, Vector2(440, 42), 16)
+	_style_modal_button(_transfer_fmt_steam_btn, boxes, Vector2(440, 36), 15)
 	_transfer_fmt_steam_btn.pressed.connect(Callable(self, "_on_export_format_chosen").bind("steam.wolf"))
 	fmt_col.add_child(_transfer_fmt_steam_btn)
 
 	_transfer_fmt_dlsite_btn = Button.new()
 	_transfer_fmt_dlsite_btn.text = "DLsite 日文版（WOLF .sav · 142）"
-	_style_modal_button(_transfer_fmt_dlsite_btn, boxes, Vector2(440, 42), 16)
+	_style_modal_button(_transfer_fmt_dlsite_btn, boxes, Vector2(440, 36), 15)
 	_transfer_fmt_dlsite_btn.pressed.connect(Callable(self, "_on_export_format_chosen").bind("dlsite.wolf"))
 	fmt_col.add_child(_transfer_fmt_dlsite_btn)
 
 	_transfer_fmt_hbox_btn = Button.new()
 	_transfer_fmt_hbox_btn.text = "HBOX 安卓版（RPG Maker MV .rpgsave）"
-	_style_modal_button(_transfer_fmt_hbox_btn, boxes, Vector2(440, 42), 16)
+	_style_modal_button(_transfer_fmt_hbox_btn, boxes, Vector2(440, 36), 15)
 	_transfer_fmt_hbox_btn.pressed.connect(Callable(self, "_on_export_format_chosen").bind("hbox.rmmv"))
 	fmt_col.add_child(_transfer_fmt_hbox_btn)
 
+	_transfer_fmt_r24_wsv_btn = Button.new()
+	_transfer_fmt_r24_wsv_btn.text = "Unity R24 单槽文件（.wsv）"
+	_style_modal_button(_transfer_fmt_r24_wsv_btn, boxes, Vector2(440, 36), 15)
+	_transfer_fmt_r24_wsv_btn.pressed.connect(Callable(self, "_on_export_format_chosen").bind("r24.wsv"))
+	fmt_col.add_child(_transfer_fmt_r24_wsv_btn)
+
+	_transfer_fmt_r24_z1_btn = Button.new()
+	_transfer_fmt_r24_z1_btn.text = "Unity R24 单槽包（WOLFSAVE-Z1 .txt）"
+	_style_modal_button(_transfer_fmt_r24_z1_btn, boxes, Vector2(440, 36), 15)
+	_transfer_fmt_r24_z1_btn.pressed.connect(Callable(self, "_on_export_format_chosen").bind("r24.z1"))
+	fmt_col.add_child(_transfer_fmt_r24_z1_btn)
+
+	_transfer_fmt_r24_b1_btn = Button.new()
+	_transfer_fmt_r24_b1_btn.text = "Unity R24 全槽包（WOLFSAVE-B1 .txt）"
+	_style_modal_button(_transfer_fmt_r24_b1_btn, boxes, Vector2(440, 36), 15)
+	_transfer_fmt_r24_b1_btn.pressed.connect(Callable(self, "_on_export_format_chosen").bind("r24.b1"))
+	fmt_col.add_child(_transfer_fmt_r24_b1_btn)
+
 	_transfer_fmt_native_btn = Button.new()
 	_transfer_fmt_native_btn.text = "重制版原生备份（JSON）"
-	_style_modal_button(_transfer_fmt_native_btn, boxes, Vector2(440, 40), 15)
+	_style_modal_button(_transfer_fmt_native_btn, boxes, Vector2(440, 36), 15)
 	_transfer_fmt_native_btn.pressed.connect(Callable(self, "_on_export_format_chosen").bind("native.json"))
 	fmt_col.add_child(_transfer_fmt_native_btn)
 
@@ -868,7 +892,7 @@ func open_save_transfer(save_dir: String, session_ctrl: Object = null) -> void:
 	_refresh_transfer_listing()
 	_set_transfer_view("main")
 	if _transfer_status != null:
-		_transfer_status.text = "支持文件导入导出（Steam / DLsite .sav、HBOX .rpgsave、重制版 JSON、.zip）与局域网传档。"
+		_transfer_status.text = "支持文件导入导出（Steam / DLsite .sav、HBOX .rpgsave、Unity R24 .wsv/.txt、重制版 JSON、.zip）与局域网传档。"
 	if _transfer_root != null:
 		_transfer_root.visible = true
 	_transfer_open = true
@@ -2095,7 +2119,7 @@ func _open_file_dialog(mode: String, filters: PackedStringArray, default_name: S
 func _on_transfer_import_pressed() -> void:
 	_open_file_dialog(
 		"import_any",
-		PackedStringArray(["*.sav, *.rpgsave, *.json, *.zip ; 存档文件 (*.sav, *.rpgsave, *.json, *.zip)"])
+		PackedStringArray(["*.sav, *.rpgsave, *.json, *.wsv, *.txt, *.zip ; 存档文件 (*.sav, *.rpgsave, *.json, *.wsv, *.txt, *.zip)"])
 	)
 
 

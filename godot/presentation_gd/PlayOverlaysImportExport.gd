@@ -109,12 +109,18 @@ func _open_export_step2(scope: String, slot: int = 1) -> void:
 	_export_slot = clampi(slot, 1, MAX_VISIBLE_SAVE_SLOTS)
 	if _transfer_export_fmt_col != null:
 		_transfer_export_fmt_col.visible = true
+	if _transfer_fmt_r24_wsv_btn != null:
+		_transfer_fmt_r24_wsv_btn.visible = _export_scope == "single"
+	if _transfer_fmt_r24_z1_btn != null:
+		_transfer_fmt_r24_z1_btn.visible = _export_scope == "single"
+	if _transfer_fmt_r24_b1_btn != null:
+		_transfer_fmt_r24_b1_btn.visible = _export_scope == "all"
 	if _transfer_android_export_box != null:
 		_transfer_android_export_box.visible = false
 	if _transfer_export_scope_lbl != null:
 		_transfer_export_scope_lbl.text = ("导出范围：单存档：栏位 %02d" % _export_slot) \
 			if _export_scope == "single" \
-			else "导出范围：全部存档（含缩略图与系统档，.zip）"
+			else "导出范围：全部存档（.zip / Unity R24 .txt）"
 	_set_transfer_view("export_step2")
 	if _transfer_status != null:
 		_transfer_status.text = "请选择目标版本存档格式。"
@@ -146,13 +152,23 @@ func _on_export_format_chosen(format_id: String) -> void:
 			"hbox.rmmv":
 				default_name = "file%d.rpgsave" % _export_slot
 				filters = PackedStringArray(["*.rpgsave ; RPG Maker MV 存档 (*.rpgsave)"])
+			"r24.wsv":
+				default_name = "slot%d.wsv" % _export_slot
+				filters = PackedStringArray(["*.wsv ; Unity R24 单槽存档 (*.wsv)"])
+			"r24.z1":
+				default_name = "WolfSave_slot%02d_%s.txt" % [_export_slot, stamp]
+				filters = PackedStringArray(["*.txt ; Unity R24 单槽存档包 (*.txt)"])
 			_:
 				default_name = "save_%02d.json" % _export_slot
 				filters = PackedStringArray(["*.json ; 重制版原生 JSON (*.json)"])
 	else:
-		var tag := format_id.replace(".", "_")
-		default_name = "lwsmf_%s_%s.zip" % [tag, stamp]
-		filters = PackedStringArray(["*.zip ; ZIP 存档包 (*.zip)"])
+		if format_id == "r24.b1":
+			default_name = "WolfSave_all_%s.txt" % stamp
+			filters = PackedStringArray(["*.txt ; Unity R24 全槽存档包 (*.txt)"])
+		else:
+			var tag := format_id.replace(".", "_")
+			default_name = "lwsmf_%s_%s.zip" % [tag, stamp]
+			filters = PackedStringArray(["*.zip ; ZIP 存档包 (*.zip)"])
 
 	if _is_ios_platform():
 		if _reject_if_ios_picker_busy():
@@ -222,7 +238,15 @@ func _execute_single_export(slot: int, format_id: String, dest_path: String, pre
 			err = "无法创建导出缓存目录"
 			write_target = ""
 		else:
-			var ext := "sav" if (format_id == "steam.wolf" or format_id == "dlsite.wolf") else ("rpgsave" if format_id == "hbox.rmmv" else "json")
+			var ext := "json"
+			if format_id == "steam.wolf" or format_id == "dlsite.wolf":
+				ext = "sav"
+			elif format_id == "hbox.rmmv":
+				ext = "rpgsave"
+			elif format_id == "r24.wsv":
+				ext = "wsv"
+			elif format_id == "r24.z1":
+				ext = "txt"
 			write_target = transfer_dir.path_join("single_export_%d.%s" % [Time.get_ticks_usec(), ext])
 
 	if not write_target.is_empty():
@@ -266,7 +290,36 @@ func _execute_single_export(slot: int, format_id: String, dest_path: String, pre
 
 func _execute_all_export(format_id: String, dest_path: String, present_success: bool = true) -> bool:
 	var res: Dictionary
-	if format_id == "native.json" and (_transfer_session == null or not _transfer_session.has_method("ExportAllToFormatDir")):
+	if format_id == "r24.b1":
+		var ok_b1 := false
+		var count_b1 := 0
+		var err_b1 := ""
+		var is_content_uri := dest_path.begins_with("content://")
+		var write_target := dest_path
+		if is_content_uri:
+			var transfer_dir := ProjectSettings.globalize_path("user://cache/transfer")
+			if DirAccess.make_dir_recursive_absolute(transfer_dir) != OK:
+				err_b1 = "无法创建导出缓存目录"
+				write_target = ""
+			else:
+				write_target = transfer_dir.path_join("r24_b1_export_%d.txt" % Time.get_ticks_usec())
+		if not write_target.is_empty():
+			if _transfer_session != null and _transfer_session.has_method("ExportAllToR24BundleFile"):
+				count_b1 = int(_transfer_session.call("ExportAllToR24BundleFile", write_target))
+				ok_b1 = count_b1 > 0
+				if not ok_b1:
+					err_b1 = str(_transfer_session.get("LastError"))
+			else:
+				err_b1 = "当前会话不支持 Unity R24 全槽导出"
+		if is_content_uri and not write_target.is_empty():
+			if ok_b1:
+				ok_b1 = _SaveTransferArchive.commit_staged_file_to_uri(write_target, dest_path)
+				if not ok_b1:
+					err_b1 = "无法写入目标导出路径"
+			if FileAccess.file_exists(write_target):
+				DirAccess.remove_absolute(write_target)
+		res = {"ok": ok_b1, "count": count_b1, "path": dest_path, "error": err_b1}
+	elif format_id == "native.json" and (_transfer_session == null or not _transfer_session.has_method("ExportAllToFormatDir")):
 		res = export_saves_zip(_transfer_save_dir, dest_path)
 	else:
 		res = export_format_zip(format_id, dest_path, _transfer_session, true)
@@ -617,6 +670,12 @@ func _inspect_multi_batch_files(files: Array, batch_warnings: Array[String]) -> 
 				if hs <= MAX_VISIBLE_SAVE_SLOTS and not slots.has(hs):
 					slots.append(hs)
 			items.append({"kind": "hbox_bundle", "path": staged_path, "leaf": orig_leaf, "info": info})
+		elif source_kind == "r24_bundle":
+			save_item_count += 1
+			for rs in _SaveTransferArchive._to_int_array(info.get("slots", [])):
+				if rs <= MAX_VISIBLE_SAVE_SLOTS and not slots.has(rs):
+					slots.append(rs)
+			items.append({"kind": "r24_bundle", "path": staged_path, "leaf": orig_leaf, "info": info})
 		elif item_mode == "system_only":
 			save_item_count += 1
 			has_system = true
@@ -731,6 +790,16 @@ func _apply_multi_batch_items(items: Array[Dictionary], backup_dir: String) -> D
 					fail_err = str(raw_herr) if raw_herr != null and not str(raw_herr).is_empty() else "存档包中未包含有效槽位"
 					break
 				imported += h_cnt
+			"r24_bundle":
+				if matched_session == null or not matched_session.has_method("ImportR24BundleToSaveDir"):
+					fail_err = "当前会话不支持 Unity R24 存档包导入"
+					break
+				var r_cnt := int(matched_session.call("ImportR24BundleToSaveDir", path))
+				if r_cnt <= 0:
+					var raw_rerr: Variant = matched_session.get("LastError")
+					fail_err = str(raw_rerr) if raw_rerr != null and not str(raw_rerr).is_empty() else "Unity R24 存档包中未包含有效槽位"
+					break
+				imported += r_cnt
 			"system":
 				var sys_res := _SaveTransferArchive.apply_system_import(path, leaf, _transfer_save_dir, _transfer_session, item.get("info", {}))
 				if not bool(sys_res.get("ok", false)):
@@ -878,6 +947,35 @@ func _confirm_batch_import() -> void:
 				rolled_back = bool(hbox_rb.get("ok", false))
 				rollback_error = str(hbox_rb.get("error", ""))
 				rollback_dir = str(hbox_rb.get("snapshot_dir", ""))
+	elif source_kind == "r24_bundle":
+		if not _save_transfer_files(_transfer_save_dir).is_empty():
+			var bak_r24 := export_saves_zip(_transfer_save_dir, backup_dir.path_join("pre_import_backup_%d.zip" % int(Time.get_unix_time_from_system())))
+			if bool(bak_r24.get("ok", false)):
+				backup_path = str(bak_r24.get("path", ""))
+				_SaveTransferArchive.prune_backup_archives(backup_dir)
+		var r24_snap := _SaveTransferArchive._snapshot_save_dir(_transfer_save_dir)
+		if not bool(r24_snap.get("ok", false)):
+			_SaveTransferArchive.remove_dir_recursive(str(r24_snap.get("dir", "")))
+			err = "无法创建存档回滚快照"
+		else:
+			var matched_r24_session: Object = _transfer_session if _SaveTransferArchive._session_matches_save_dir(_transfer_session, _transfer_save_dir) else null
+			if matched_r24_session != null and matched_r24_session.has_method("ImportR24BundleToSaveDir"):
+				count = int(matched_r24_session.call("ImportR24BundleToSaveDir", _pending_import_path))
+				ok = count > 0
+				if not ok:
+					var raw_r24_err: Variant = matched_r24_session.get("LastError")
+					err = str(raw_r24_err) if raw_r24_err != null else ""
+					if err.is_empty():
+						err = "Unity R24 存档包中未包含有效槽位"
+			else:
+				err = "当前会话不支持 Unity R24 存档包导入"
+			if ok:
+				_SaveTransferArchive.remove_dir_recursive(str(r24_snap.get("dir", "")))
+			else:
+				var r24_rb := _SaveTransferArchive._rollback_save_dir_detailed(_transfer_save_dir, r24_snap)
+				rolled_back = bool(r24_rb.get("ok", false))
+				rollback_error = str(r24_rb.get("error", ""))
+				rollback_dir = str(r24_rb.get("snapshot_dir", ""))
 	elif mode == "system_only":
 		var sres := _SaveTransferArchive.apply_system_import(_pending_import_path, _pending_orig_leaf, _transfer_save_dir, _transfer_session, _pending_import_info)
 		ok = bool(sres.get("ok", false))

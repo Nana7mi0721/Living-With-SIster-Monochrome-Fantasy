@@ -179,6 +179,9 @@ class StagingSecurityPolicyTest {
         assertEquals("unknown", StagingSecurityPolicy.detectMagic(byteArrayOf(0x50, 0x4B, 0x01, 0x02), "fake.zip"))
         assertEquals("json_text", StagingSecurityPolicy.detectMagic("  {\"slot\":1}".toByteArray(), "save_01.json"))
         assertEquals("hbox_rpgsave", StagingSecurityPolicy.detectMagic("N4Igrgdg".toByteArray(), "file1.rpgsave"))
+        assertEquals("r24_wsv", StagingSecurityPolicy.detectMagic("WOLFSAVE 1\nevent 245\n".toByteArray(), "slot1.wsv"))
+        assertEquals("r24_wsv", StagingSecurityPolicy.detectMagic("WOLFSAVE-Z1 1 01234567 H4sI".toByteArray(), "WolfSave_slot01.txt"))
+        assertEquals("r24_wsv", StagingSecurityPolicy.detectMagic("WOLFSAVE-B1 3 0659e9e3 H4sI".toByteArray(), "WolfSave_all.txt"))
 
         // Construct minimal valid WOLF .sav header where 3 LCG passes decrypt raw[0x14] to 0x19.
         val wolfHead = ByteArray(32)
@@ -212,6 +215,8 @@ class StagingSecurityPolicyTest {
         assertEquals("application/zip", StagingSecurityPolicy.mimeTypeForExportName("saves.ZIP"))
         assertEquals("application/octet-stream", StagingSecurityPolicy.mimeTypeForExportName("SaveData01.sav"))
         assertEquals("application/octet-stream", StagingSecurityPolicy.mimeTypeForExportName("file1.rpgsave"))
+        assertEquals("application/octet-stream", StagingSecurityPolicy.mimeTypeForExportName("slot1.wsv"))
+        assertEquals("text/plain", StagingSecurityPolicy.mimeTypeForExportName("WolfSave_all.txt"))
         assertEquals("application/octet-stream", StagingSecurityPolicy.mimeTypeForExportName("unknown.bin"))
     }
 

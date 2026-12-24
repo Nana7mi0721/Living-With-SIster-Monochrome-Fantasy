@@ -801,7 +801,9 @@ internal sealed class RetailSaveTransfer
         }
         if (probe.IsBundle)
         {
-            error = "file is a multi-slot HBOX bundle; use ImportHboxBundleToSaveDir";
+            error = adapter.FormatId == SaveFormatIds.R24Wsv
+                ? "file is a multi-slot WOLFSAVE-B1 bundle; use ImportR24BundleToSaveDir"
+                : "file is a multi-slot HBOX bundle; use ImportHboxBundleToSaveDir";
             return false;
         }
         if (probe.IsSystem)
@@ -909,12 +911,14 @@ internal sealed class RetailSaveTransfer
         }
         if (probe.IsBundle)
         {
-            error = "file is a multi-slot HBOX bundle; use ImportHboxBundleToSaveDir";
+            error = adapter.FormatId == SaveFormatIds.R24Wsv
+                ? "file is a multi-slot WOLFSAVE-B1 bundle; use ImportR24BundleToSaveDir"
+                : "file is a multi-slot HBOX bundle; use ImportHboxBundleToSaveDir";
             return false;
         }
-        if (adapter.FormatId == SaveFormatIds.HboxRmmv && !probe.IsSystem)
+        if ((adapter.FormatId == SaveFormatIds.HboxRmmv || adapter.FormatId == SaveFormatIds.R24Wsv) && !probe.IsSystem)
         {
-            error = "HBOX gameplay slot cannot be imported as a system save";
+            error = $"{adapter.FormatLabel} gameplay slot cannot be imported as a system save";
             return false;
         }
 
@@ -1219,6 +1223,183 @@ internal sealed class RetailSaveTransfer
         return true;
     }
 
+    /// <summary>Import a multi-slot Unity R24 <c>WOLFSAVE-B1</c> text bundle into the save directory atomically.</summary>
+    public bool ImportR24BundleToSaveDir(string path, out int importedCount, out string error)
+    {
+        importedCount = 0;
+        LastImportNotice = "";
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            error = "Unity R24 bundle file not found";
+            return false;
+        }
+
+        string text;
+        try
+        {
+            text = BoundedFileReader.ReadText(path, SaveCodec.MaxSaveBytes, AtomicFileIo.Utf8NoBom);
+            if (text.Length == 0)
+            {
+                error = "Unity R24 bundle file is empty";
+                return false;
+            }
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            error = "Unity R24 bundle file not found";
+            return false;
+        }
+        catch (BoundedFileTooLargeException)
+        {
+            error = $"Unity R24 bundle file exceeds {SaveCodec.MaxSaveBytes} bytes";
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            error = "failed to read Unity R24 bundle: " + ex.Message;
+            return false;
+        }
+
+        if (!R24WsvSaveAdapter.ParseB1(text, out R24BundleDocument? bundle, out string parseErr) || bundle == null)
+        {
+            error = string.IsNullOrEmpty(parseErr) ? "file is not a valid WOLFSAVE-B1 bundle" : parseErr;
+            return false;
+        }
+
+        (int mapId, string mapFile) = ResolveSafeBedroomMap();
+        var sortedSlots = new List<int>(bundle.Slots.Keys);
+        sortedSlots.Sort();
+        var preparedSlots = new List<(int Slot, SaveState State)>(sortedSlots.Count);
+        var skippedSlots = new List<int>(bundle.SkippedSlots);
+        foreach (int slot in sortedSlots)
+        {
+            if (slot < 1 || slot > MaxVisibleSaveSlots)
+            {
+                if (!skippedSlots.Contains(slot)) skippedSlots.Add(slot);
+                continue;
+            }
+            R24WsvDocument doc = bundle.Slots[slot];
+            SaveState state = R24WsvSaveAdapter.ToSaveState(
+                doc,
+                new SaveImportContext
+                {
+                    Database = _vm.DatabaseStore,
+                    SlotIndex = slot - 1,
+                    IsSystem = false,
+                    MapId = mapId,
+                    MapFile = mapFile,
+                    FileName = $"slot{slot}.wsv",
+                },
+                out _,
+                out _,
+                out _);
+            if (!SaveSlotStore.ValidateSaveState(state, out string slotValError))
+            {
+                error = $"Unity R24 bundle slot {slot} failed validation: {slotValError}";
+                return false;
+            }
+            if (!ValidateImportMapExists(state, out error))
+            {
+                return false;
+            }
+            preparedSlots.Add((slot, state));
+        }
+
+        if (preparedSlots.Count == 0)
+        {
+            error = skippedSlots.Count > 0
+                ? $"WOLFSAVE-B1 contained no importable slots within 1..{MaxVisibleSaveSlots} (skipped: {string.Join(", ", skippedSlots)})"
+                : "WOLFSAVE-B1 contained no importable slots";
+            return false;
+        }
+
+        string systemPath = _saveStore.ResolveSaveTarget(new SaveTarget("Save/System.sav"));
+        SaveReadResult sysRead = SaveCodec.ReadWithSource(systemPath);
+        if (sysRead.State == null && sysRead.Status != SaveReadStatus.NotFound)
+        {
+            error = "cannot sync Unity R24 slots into unreadable/corrupt System.json: " + sysRead.Error;
+            return false;
+        }
+        SaveState finalSystemState = sysRead.State ?? new SaveState();
+        foreach (var (slot, state) in preparedSlots)
+        {
+            SyncSystemMarkers(finalSystemState, state, slot);
+        }
+        if (!SaveSlotStore.ValidateSaveState(finalSystemState, out string finalSysErr))
+        {
+            error = "Unity R24 bundle system sync failed validation: " + finalSysErr;
+            return false;
+        }
+
+        string dir = Path.GetDirectoryName(_saveStore.SavePath) ?? ".";
+        var tx = new SaveBatchTransaction();
+        try
+        {
+            foreach (var (slot, state) in preparedSlots)
+            {
+                string targetPath = Path.Combine(dir, $"save_{slot:00}.json");
+                tx.StageSave(targetPath, state);
+            }
+            tx.StageSave(systemPath, finalSystemState);
+            tx.Commit(_saveStore.InvalidateSaveCache);
+            importedCount = preparedSlots.Count;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            importedCount = 0;
+            error = "Unity R24 bundle write failed: " + ex.Message;
+            return false;
+        }
+
+        LastImportNotice = skippedSlots.Count > 0
+            ? $"Imported {importedCount} Unity R24 slot(s); skipped slot(s): {string.Join(", ", skippedSlots)}"
+            : $"Imported {importedCount} Unity R24 slot(s)";
+        error = "";
+        return true;
+    }
+
+    /// <summary>Export all existing manual slots (1..32, excluding slot 0) into a single <c>WOLFSAVE-B1</c> text file.</summary>
+    public bool ExportAllToR24BundleFile(string destPath, out int exportedCount, out string error)
+    {
+        exportedCount = 0;
+        if (string.IsNullOrWhiteSpace(destPath))
+        {
+            error = "destination path is empty";
+            return false;
+        }
+
+        var docs = new Dictionary<int, R24WsvDocument>();
+        for (int slot = 1; slot <= MaxVisibleSaveSlots; slot++)
+        {
+            string srcPath = _saveStore.SlotSavePath(slot);
+            if (!SaveCodec.Exists(srcPath)) continue;
+            SaveState? state = SaveCodec.Read(srcPath);
+            if (state == null) continue;
+            docs[slot] = R24WsvSaveAdapter.FromSaveState(state);
+        }
+
+        if (docs.Count == 0)
+        {
+            error = "no manual save slots found to export";
+            return false;
+        }
+
+        try
+        {
+            string b1 = R24WsvSaveAdapter.SerializeB1(docs);
+            AtomicFileIo.WriteBytes(destPath, AtomicFileIo.Utf8NoBom.GetBytes(b1));
+            exportedCount = docs.Count;
+            error = "";
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            exportedCount = 0;
+            error = "Unity R24 bundle export failed: " + ex.Message;
+            return false;
+        }
+    }
+
     /// <summary>Export one 1-based JSON slot to any supported format (<c>steam.wolf</c>, <c>dlsite.wolf</c>, <c>hbox.rmmv</c>, <c>native.json</c>).</summary>
     public bool ExportSlotToFormat(int slot, string formatId, string destPath, out string error)
     {
@@ -1323,6 +1504,15 @@ internal sealed class RetailSaveTransfer
             else if (adapter.FormatId == SaveFormatIds.NativeJson)
             {
                 if (!ExportAllToNativeDir(saveDir, stagingDir, includeThumbnails, out exportedCount, out error))
+                {
+                    CleanupExportStagingDir(stagingDir);
+                    exportedCount = 0;
+                    return false;
+                }
+            }
+            else if (adapter.FormatId == SaveFormatIds.R24Wsv || adapter.FormatId == SaveFormatIds.R24Z1)
+            {
+                if (!ExportAllToR24Dir(stagingDir, out exportedCount, out error))
                 {
                     CleanupExportStagingDir(stagingDir);
                     exportedCount = 0;
@@ -1473,6 +1663,32 @@ internal sealed class RetailSaveTransfer
         AtomicFileIo.WriteText(Path.Combine(destDir, "hbox_localstorage.json"), bundleJson);
         exportedCount++;
 
+        error = "";
+        return true;
+    }
+
+    private bool ExportAllToR24Dir(string destDir, out int exportedCount, out string error)
+    {
+        exportedCount = 0;
+        var docs = new Dictionary<int, R24WsvDocument>();
+        for (int slot = 1; slot <= MaxVisibleSaveSlots; slot++)
+        {
+            string srcPath = _saveStore.SlotSavePath(slot);
+            if (!SaveCodec.Exists(srcPath)) continue;
+            SaveState? state = SaveCodec.Read(srcPath);
+            if (state == null) continue;
+            R24WsvDocument doc = R24WsvSaveAdapter.FromSaveState(state);
+            docs[slot] = doc;
+            AtomicFileIo.WriteText(Path.Combine(destDir, $"slot{slot}.wsv"), R24WsvSaveAdapter.SerializeWsv(doc));
+            exportedCount++;
+        }
+        if (docs.Count == 0)
+        {
+            error = "no save slots found to export";
+            return false;
+        }
+        AtomicFileIo.WriteText(Path.Combine(destDir, "WolfSave_all_B1.txt"), R24WsvSaveAdapter.SerializeB1(docs));
+        exportedCount++;
         error = "";
         return true;
     }

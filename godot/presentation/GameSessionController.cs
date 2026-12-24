@@ -449,8 +449,18 @@ public partial class GameSessionController : Node
         TrySessionCountTransfer((GameSession s, out int count, out string error) =>
             s.ImportHboxBundleToSaveDir(path, out count, out error));
 
+    /// <summary>Import a multi-slot Unity R24 WOLFSAVE-B1 text bundle into the save directory; returns imported count or -1 on error.</summary>
+    public int ImportR24BundleToSaveDir(string path) =>
+        TrySessionCountTransfer((GameSession s, out int count, out string error) =>
+            s.ImportR24BundleToSaveDir(path, out count, out error));
+
     public bool ExportSlotToFormat(int slot, string formatId, string destPath) =>
         TrySessionTransfer((GameSession s, out string error) => s.ExportSlotToFormat(slot, formatId, destPath, out error));
+
+    /// <summary>Export all existing manual slots into a Unity R24 WOLFSAVE-B1 text file; returns slot count or -1 on error.</summary>
+    public int ExportAllToR24BundleFile(string destPath) =>
+        TrySessionCountTransfer((GameSession s, out int count, out string error) =>
+            s.ExportAllToR24BundleFile(destPath, out count, out error));
 
     /// <summary>Export all existing slots into destDir in a target format; returns file count or -1 on error.</summary>
     public int ExportAllToFormatDir(string formatId, string destDir, bool includeThumbnails = true) =>

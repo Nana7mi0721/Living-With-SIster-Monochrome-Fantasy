@@ -210,6 +210,12 @@ static func slot_from_entry_name(file_name: String) -> int:
 			var r_slot := int(r_digits)
 			if r_slot >= 1 and r_slot <= 99:
 				return r_slot
+	if lower.begins_with("slot") and lower.ends_with(".wsv"):
+		var w_digits := lower.substr(4, lower.length() - 8)
+		if w_digits.length() >= 1 and w_digits.length() <= 2 and _is_ascii_digits(w_digits):
+			var w_slot := int(w_digits)
+			if w_slot >= 1 and w_slot <= 99:
+				return w_slot
 	return -1
 
 
@@ -352,6 +358,12 @@ static func _default_format_label(format_id: String) -> String:
 			return "DLsite 日文版（WOLF .sav）"
 		"hbox.rmmv":
 			return "HBOX 安卓版（RPG Maker MV）"
+		"r24.wsv":
+			return "Unity 重制版 R24（.wsv）"
+		"r24.z1":
+			return "Unity 重制版 R24（WOLFSAVE-Z1）"
+		"r24.b1":
+			return "Unity 重制版 R24 整包（WOLFSAVE-B1）"
 		"native.json":
 			return "重制版原生存档（JSON）"
 		"mixed":
@@ -470,7 +482,7 @@ static func stage_uri_to_temp_file(src_path: String, temp_dir: String) -> String
 		src.close()
 		return ""
 	var ext := src_path.get_extension().to_lower()
-	if ext not in ["zip", "sav", "rpgsave", "json"]:
+	if ext not in ["zip", "sav", "rpgsave", "json", "wsv", "txt"]:
 		ext = "bin"
 	var dst_path := temp_dir.path_join("transfer_%d.%s" % [Time.get_ticks_usec(), ext])
 	var dst := FileAccess.open(dst_path, FileAccess.WRITE)
@@ -1231,6 +1243,51 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 			valid_names.append(leaf)
 			if not save_dir.is_empty() and FileAccess.file_exists(save_dir.path_join(sav_target)) and not conflicts.has(sav_target):
 				conflicts.append(sav_target)
+			continue
+
+		if leaf_lower.ends_with(".wsv"):
+			var tmp_wsv := ProjectSettings.globalize_path("user://cache/inspect_%d.wsv" % Time.get_ticks_usec())
+			var wsv_probe: Dictionary = {}
+			if write_bytes_atomic(tmp_wsv, data):
+				wsv_probe = _probe_via_session(tmp_wsv, session_ctrl)
+				DirAccess.remove_absolute(tmp_wsv)
+			if not wsv_probe.is_empty():
+				if not bool(wsv_probe.get("ok", false)):
+					reader.close()
+					return {"ok": false, "error": "%s 校验失败：%s" % [leaf, str(wsv_probe.get("error", "无效 .wsv 存档"))]}
+				var wf := str(wsv_probe.get("format_id", "r24.wsv"))
+				if not detected_formats.has(wf):
+					detected_formats.append(wf)
+				if detected_format_label.is_empty():
+					detected_format_label = str(wsv_probe.get("format_label", _default_format_label(wf)))
+				if summary.is_empty():
+					summary = str(wsv_probe.get("summary", ""))
+			else:
+				if not detected_formats.has("r24.wsv"):
+					detected_formats.append("r24.wsv")
+				if detected_format_label.is_empty():
+					detected_format_label = _default_format_label("r24.wsv")
+			var wsv_slot := slot_from_entry_name(leaf_lower)
+			if wsv_slot <= 0:
+				reader.close()
+				return {"ok": false, "error": "不支持的 Unity R24 存档槽位名：%s" % leaf}
+			if wsv_slot > MAX_VISIBLE_SAVE_SLOTS:
+				var w_label := "save_%02d" % wsv_slot
+				_append_unique_strings(issues, ["已跳过超出 %d 槽显示上限的存档 %s" % [MAX_VISIBLE_SAVE_SLOTS, w_label]])
+				if not skipped_over_limit.has(w_label):
+					skipped_over_limit.append(w_label)
+				continue
+			slot_entries.append(entry_name)
+			if not slots.has(wsv_slot):
+				slots.append(wsv_slot)
+			var wsv_target := "save_%02d.json" % wsv_slot
+			if seen_targets.has(wsv_target):
+				reader.close()
+				return {"ok": false, "error": "压缩包内存在冲突的目标文件：%s" % wsv_target}
+			seen_targets[wsv_target] = true
+			valid_names.append(leaf)
+			if not save_dir.is_empty() and FileAccess.file_exists(save_dir.path_join(wsv_target)) and not conflicts.has(wsv_target):
+				conflicts.append(wsv_target)
 
 	reader.close()
 	var has_any_save := not slot_entries.is_empty() or not system_entries.is_empty() or has_hbox_bundle or has_quicksave
@@ -1369,11 +1426,12 @@ static func inspect_import_file(path: String, session_ctrl: Object = null, save_
 		var issues := _to_string_array(probe.get("issues", []))
 		var summary := str(probe.get("summary", ""))
 		if is_bundle:
+			var bundle_source_kind := "r24_bundle" if fmt_id == "r24.wsv" else "hbox_bundle"
 			return {
 				"ok": true,
 				"error": "",
 				"mode": "batch",
-				"source_kind": "hbox_bundle",
+				"source_kind": bundle_source_kind,
 				"format_id": fmt_id,
 				"format_label": fmt_label,
 				"source_version": src_ver,
@@ -1412,6 +1470,8 @@ static func inspect_import_file(path: String, session_ctrl: Object = null, save_
 				"zip_info": {},
 			}
 		var sug := slot_from_entry_name(leaf_for_hint)
+		if sug <= 0 and bundle_slots.size() == 1:
+			sug = int(bundle_slots[0])
 		var single_slots: Array[int] = []
 		if sug > 0:
 			single_slots.append(sug)
@@ -1847,13 +1907,13 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 			imported += b_cnt
 			continue
 
-		if leaf_lower.ends_with(".sav") or leaf_lower.ends_with(".rpgsave"):
+		if leaf_lower.ends_with(".sav") or leaf_lower.ends_with(".rpgsave") or leaf_lower.ends_with(".wsv"):
 			if not is_system_entry_name(leaf_lower):
 				var pre_slot := slot_from_entry_name(leaf_lower)
 				if pre_slot > MAX_VISIBLE_SAVE_SLOTS:
 					_append_unique_strings(issues, ["已跳过超出 %d 槽显示上限的存档 save_%02d" % [MAX_VISIBLE_SAVE_SLOTS, pre_slot]])
 					continue
-			var ext := "sav" if leaf_lower.ends_with(".sav") else "rpgsave"
+			var ext := "sav" if leaf_lower.ends_with(".sav") else ("wsv" if leaf_lower.ends_with(".wsv") else "rpgsave")
 			var slot_num := -1 if is_system_entry_name(leaf_lower) else slot_from_entry_name(leaf_lower)
 			var tmp_name := ("file%d.rpgsave" % slot_num) if (ext == "rpgsave" and slot_num > 0) else ("apply_%d.%s" % [imported, ext])
 			var tmp_file := stage_dir.path_join(tmp_name)

@@ -180,6 +180,9 @@ var _transfer_export_fmt_col: VBoxContainer
 var _transfer_fmt_steam_btn: Button
 var _transfer_fmt_dlsite_btn: Button
 var _transfer_fmt_hbox_btn: Button
+var _transfer_fmt_r24_wsv_btn: Button
+var _transfer_fmt_r24_z1_btn: Button
+var _transfer_fmt_r24_b1_btn: Button
 var _transfer_fmt_native_btn: Button
 var _transfer_android_export_box: VBoxContainer
 var _transfer_android_export_label: Label
