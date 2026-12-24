@@ -1273,12 +1273,15 @@ public sealed class GameSession
             cached.Source == SaveSlotSource.Backup
                 ? SaveAuditSource.NativeBackupFallback
                 : SaveAuditSource.NativeMain);
+        // Isolate post-load normalization mutations from the cached SaveState so op221 and
+        // retries after a failed load always see the unmodified disk snapshot.
+        SaveState workingState = state.CloneForLoadMutation();
         long t2Start = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
         SaveState? rollback = CanSaveMapState() && !_vm.Faulted ? BuildSaveState() : null;
         long t2End = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
         long t3Start = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
         _lastEnterMapTicks = 0;
-        if (!ApplyLoadedState(state, audit))
+        if (!ApplyLoadedState(workingState, audit))
         {
             LastLoadStatus = SaveReadStatus.CorruptOrInvalid;
             LastLoadError = _vm.Faulted ? _vm.FaultReason : "failed to apply save state";
@@ -1291,17 +1294,17 @@ public sealed class GameSession
         LastSaveAudit = audit;
         // EnterMap -> ShowMap clears the layer, so the saved slots are replayed after it.
         long t45Start = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
-        _view.RestorePictures(FilterScenePictures(state.Pictures));
+        _view.RestorePictures(FilterScenePictures(workingState.Pictures));
         long t45End = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
         // Audio last: the map load above may start its own track, and the slot wins.
         long tAudStart = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
-        _view.RestoreAudio(state.Audio);
+        _view.RestoreAudio(workingState.Audio);
         long tAudEnd = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
         long tDoneStart = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
         _view.OnLoadCompleted();
-        RestoreLoadedDialogue(state);
+        RestoreLoadedDialogue(workingState);
         long tDoneEnd = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
-        string statusMsg = $"loaded {slotLabel} from {SaveCodec.SourceName(cached.Source)} (map {state.MapId} {state.LeaderX},{state.LeaderY})";
+        string statusMsg = $"loaded {slotLabel} from {SaveCodec.SourceName(cached.Source)} (map {workingState.MapId} {workingState.LeaderX},{workingState.LeaderY})";
         if (!string.IsNullOrEmpty(LastLoadWarning))
         {
             statusMsg += " | " + LastLoadWarning;
@@ -1316,7 +1319,7 @@ public sealed class GameSession
                 $"[LOAD_PROFILE] slot={slotLabel} T1_read_ms={(t1End - t1Start) * toMs:F3} (hit={t1Hit}) " +
                 $"T2_rollback_ms={(t2End - t2Start) * toMs:F3} (built={rollback != null}) " +
                 $"T3_apply_ms={(t3End - t3Start) * toMs:F3} (enter_map_ms={_lastEnterMapTicks * toMs:F3}) " +
-                $"T4_5_pics_ms={(t45End - t45Start) * toMs:F3} (pics={state.Pictures.Count}) " +
+                $"T4_5_pics_ms={(t45End - t45Start) * toMs:F3} (pics={workingState.Pictures.Count}) " +
                 $"audio_ms={(tAudEnd - tAudStart) * toMs:F3} done_ms={(tDoneEnd - tDoneStart) * toMs:F3} " +
                 $"total_ms={(Stopwatch.GetTimestamp() - tStart) * toMs:F3}");
         }

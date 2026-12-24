@@ -2297,13 +2297,47 @@ func picture_snapshots() -> Array:
 func restore_pictures(entries: Array) -> void:
 	var t0 := Time.get_ticks_usec() if _profile_enabled else 0
 	var render_before := _profile_render_now_count
-	var tex_misses := 0
-	var tex_hits := 0
 	clear_pictures()
 	var t1 := Time.get_ticks_usec() if _profile_enabled else 0
 	_defer_band_sort = true
 	_restoring_snapshot = true
 	set_defer_render(true)
+	# Isolate per-entry replay in a helper so any malformed entry error still unwinds the
+	# render/sort deferral flags cleanly instead of wedging future draws.
+	var stats: Variant = _restore_pictures_inner(entries)
+	var t2 := Time.get_ticks_usec() if _profile_enabled else 0
+	_restoring_snapshot = false
+	_defer_band_sort = false
+	var band := layer(LAYER_SCENE_PICTURE)
+	if band != null and is_instance_valid(band) and not entries.is_empty():
+		_sort_band_by_number(band)
+	var t3 := Time.get_ticks_usec() if _profile_enabled else 0
+	set_defer_render(false)
+	var t4 := Time.get_ticks_usec() if _profile_enabled else 0
+	if _visual_interp_enabled:
+		for raw_slot in _curr_visual.keys():
+			_prev_visual[raw_slot] = _curr_visual[raw_slot]
+		_interp_slots.clear()
+		_snap_visual_slots.clear()
+	if _profile_enabled:
+		var tex_hits := int((stats as Dictionary).get("tex_hits", 0)) if stats is Dictionary else 0
+		var tex_misses := int((stats as Dictionary).get("tex_misses", 0)) if stats is Dictionary else 0
+		print("[LOAD_PROFILE_STAGE] entries=%d render_now=%d tex_hits=%d tex_misses=%d T5_clear_ms=%.3f T5_draw_ms=%.3f T5_sort_ms=%.3f T5_flush_ms=%.3f T5_total_ms=%.3f" % [
+			entries.size(),
+			_profile_render_now_count - render_before,
+			tex_hits,
+			tex_misses,
+			float(t1 - t0) / 1000.0,
+			float(t2 - t1) / 1000.0,
+			float(t3 - t2) / 1000.0,
+			float(t4 - t3) / 1000.0,
+			float(t4 - t0) / 1000.0,
+		])
+
+
+func _restore_pictures_inner(entries: Array) -> Dictionary:
+	var tex_misses := 0
+	var tex_hits := 0
 	for entry in entries:
 		if not entry is Dictionary:
 			continue
@@ -2315,11 +2349,22 @@ func restore_pictures(entries: Array) -> void:
 				tex_hits += 1
 			else:
 				tex_misses += 1
-		var restored_args: Array = (cmd.get("args", []) as Array).duplicate()
+		var raw_args: Variant = cmd.get("args", null)
+		var restored_args: Array = []
+		if raw_args is Array:
+			restored_args = (raw_args as Array).duplicate()
+		elif raw_args is PackedInt32Array:
+			restored_args = Array(raw_args as PackedInt32Array)
 		if restored_args.size() > 0:
 			restored_args[0] = 0
-		var restored_flags: Dictionary = cmd.get("flags", {}) if cmd.get("flags", null) is Dictionary else {}
-		var restored_animate: Array = (cmd.get("animate", []) as Array) if cmd.get("animate", null) is Array else []
+		var raw_flags: Variant = cmd.get("flags", null)
+		var restored_flags: Dictionary = raw_flags if raw_flags is Dictionary else {}
+		var raw_animate: Variant = cmd.get("animate", null)
+		var restored_animate: Array = []
+		if raw_animate is Array:
+			restored_animate = raw_animate as Array
+		elif raw_animate is PackedInt32Array:
+			restored_animate = Array(raw_animate as PackedInt32Array)
 		draw_picture(number, 0, file_str,
 			str(cmd.get("text", "")), restored_args, int(cmd.get("anchor", 0)), int(cmd.get("kind", -1)),
 			restored_animate, restored_flags, false)
@@ -2353,29 +2398,4 @@ func restore_pictures(entries: Array) -> void:
 				_sync_animating_slot(number)
 				_sync_system_ui_slot(number)
 				_dirty_render_slots[number] = true
-	var t2 := Time.get_ticks_usec() if _profile_enabled else 0
-	_restoring_snapshot = false
-	_defer_band_sort = false
-	var band := layer(LAYER_SCENE_PICTURE)
-	if band != null and is_instance_valid(band) and not entries.is_empty():
-		_sort_band_by_number(band)
-	var t3 := Time.get_ticks_usec() if _profile_enabled else 0
-	set_defer_render(false)
-	var t4 := Time.get_ticks_usec() if _profile_enabled else 0
-	if _visual_interp_enabled:
-		for raw_slot in _curr_visual.keys():
-			_prev_visual[raw_slot] = _curr_visual[raw_slot]
-		_interp_slots.clear()
-		_snap_visual_slots.clear()
-	if _profile_enabled:
-		print("[LOAD_PROFILE_STAGE] entries=%d render_now=%d tex_hits=%d tex_misses=%d T5_clear_ms=%.3f T5_draw_ms=%.3f T5_sort_ms=%.3f T5_flush_ms=%.3f T5_total_ms=%.3f" % [
-			entries.size(),
-			_profile_render_now_count - render_before,
-			tex_hits,
-			tex_misses,
-			float(t1 - t0) / 1000.0,
-			float(t2 - t1) / 1000.0,
-			float(t3 - t2) / 1000.0,
-			float(t4 - t3) / 1000.0,
-			float(t4 - t0) / 1000.0,
-		])
+	return {"tex_hits": tex_hits, "tex_misses": tex_misses}

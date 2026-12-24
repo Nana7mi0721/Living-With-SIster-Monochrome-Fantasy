@@ -9,6 +9,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Looper
 import android.provider.MediaStore
 import android.view.Display
 import android.view.Surface
@@ -26,9 +27,11 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.OutputStream
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -312,6 +315,33 @@ internal object AndroidDisplayRefreshHelper {
             surfaceFrameRate = target,
         )
     }
+
+    /**
+     * Applies window attributes and (on API 30+) Surface.setFrameRate, returning true only when
+     * every required native call succeeded so callers never cache a failed/deferred frame-rate sync.
+     */
+    fun applyTargetFrameRatePlan(
+        requiresSurfaceApi: Boolean,
+        plan: TargetFrameRatePlan,
+        applyWindowAttributes: () -> Boolean,
+        hasValidSurface: () -> Boolean,
+        applySurfaceFrameRate: (rate: Float, fixedSource: Boolean, changeAlways: Boolean) -> Boolean,
+    ): Boolean {
+        val windowApplied = runCatching { applyWindowAttributes() }.getOrDefault(false)
+        if (!windowApplied) {
+            return false
+        }
+        if (!requiresSurfaceApi) {
+            return true
+        }
+        val surfaceReady = runCatching { hasValidSurface() }.getOrDefault(false)
+        if (!surfaceReady) {
+            return false
+        }
+        val rate = plan.surfaceFrameRate
+        val fixedSource = rate > 0f
+        return runCatching { applySurfaceFrameRate(rate, fixedSource, fixedSource) }.getOrDefault(false)
+    }
 }
 
 class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
@@ -434,57 +464,103 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
             return false
         }
         val activeActivity = currentActivity!!
-        activeActivity.runOnUiThread {
+        val applyAction = {
             if (!isActivityUsable(activeActivity)) {
-                return@runOnUiThread
-            }
-            runCatching {
-                val window = activeActivity.window ?: return@runCatching
-                val display = resolveActiveDisplay(activeActivity)
-                val (modes, activeWidth, activeHeight) = if (display != null) {
-                    snapshotDisplayModes(display)
+                false
+            } else {
+                val window = activeActivity.window
+                if (window == null) {
+                    false
                 } else {
-                    Triple(emptyList(), 0, 0)
-                }
-                val plan = AndroidDisplayRefreshHelper.buildTargetFrameRatePlan(
-                    modes = modes,
-                    activeWidth = activeWidth,
-                    activeHeight = activeHeight,
-                    targetFps = targetFps,
-                )
-                val attrs = window.attributes
-                attrs.preferredDisplayModeId = plan.preferredDisplayModeId
-                @Suppress("DEPRECATION")
-                attrs.preferredRefreshRate = plan.preferredRefreshRate
-                window.attributes = attrs
-
-                // Android 15 caps games without Swappy at 60 Hz unless the render surface declares
-                // its target frame rate explicitly via Surface.setFrameRate().
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    val surfaceView = findValidSurfaceView(window.decorView)
-                    val surface = surfaceView?.holder?.surface
-                    if (surface != null && surface.isValid) {
-                        val rate = plan.surfaceFrameRate
-                        val compat = if (rate > 0f) {
-                            Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
-                        } else {
-                            Surface.FRAME_RATE_COMPATIBILITY_DEFAULT
-                        }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                            val changeStrategy = if (rate > 0f) {
-                                Surface.CHANGE_FRAME_RATE_ALWAYS
-                            } else {
-                                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
-                            }
-                            surface.setFrameRate(rate, compat, changeStrategy)
-                        } else {
-                            surface.setFrameRate(rate, compat)
-                        }
+                    val display = resolveActiveDisplay(activeActivity)
+                    val (modes, activeWidth, activeHeight) = if (display != null) {
+                        snapshotDisplayModes(display)
+                    } else {
+                        Triple(emptyList(), 0, 0)
                     }
+                    val plan = AndroidDisplayRefreshHelper.buildTargetFrameRatePlan(
+                        modes = modes,
+                        activeWidth = activeWidth,
+                        activeHeight = activeHeight,
+                        targetFps = targetFps,
+                    )
+                    // Android 15 caps games without Swappy at 60 Hz unless the render surface declares
+                    // its target frame rate explicitly via Surface.setFrameRate().
+                    val requiresSurfaceApi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                    var cachedSurface: Surface? = null
+                    AndroidDisplayRefreshHelper.applyTargetFrameRatePlan(
+                        requiresSurfaceApi = requiresSurfaceApi,
+                        plan = plan,
+                        applyWindowAttributes = {
+                            val attrs = window.attributes
+                            attrs.preferredDisplayModeId = plan.preferredDisplayModeId
+                            @Suppress("DEPRECATION")
+                            attrs.preferredRefreshRate = plan.preferredRefreshRate
+                            window.attributes = attrs
+                            true
+                        },
+                        hasValidSurface = {
+                            val surface = findValidSurfaceView(window.decorView)?.holder?.surface
+                            if (surface != null && surface.isValid) {
+                                cachedSurface = surface
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                        applySurfaceFrameRate = { rate, fixedSource, changeAlways ->
+                            val surface = cachedSurface
+                            if (surface == null || !surface.isValid) {
+                                false
+                            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                val compat = if (fixedSource) {
+                                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+                                } else {
+                                    Surface.FRAME_RATE_COMPATIBILITY_DEFAULT
+                                }
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                    val changeStrategy = if (changeAlways) {
+                                        Surface.CHANGE_FRAME_RATE_ALWAYS
+                                    } else {
+                                        Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
+                                    }
+                                    surface.setFrameRate(rate, compat, changeStrategy)
+                                } else {
+                                    surface.setFrameRate(rate, compat)
+                                }
+                                true
+                            } else {
+                                true
+                            }
+                        },
+                    )
                 }
             }
         }
-        return true
+
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return runCatching { applyAction() }.getOrDefault(false)
+        }
+
+        val applied = AtomicBoolean(false)
+        val latch = CountDownLatch(1)
+        activeActivity.runOnUiThread {
+            try {
+                applied.set(runCatching { applyAction() }.getOrDefault(false))
+            } finally {
+                latch.countDown()
+            }
+        }
+        return try {
+            if (latch.await(150L, TimeUnit.MILLISECONDS)) {
+                applied.get()
+            } else {
+                false
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
     }
 
     private fun submitIoTask(task: Runnable): Boolean = ioExecutorLifecycle.submit(task)

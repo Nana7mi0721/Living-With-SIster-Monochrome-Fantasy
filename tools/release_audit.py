@@ -338,7 +338,7 @@ def repo_scan(repo_root: Path) -> list[str]:
     if (repo_root / ".git").exists():
         try:
             proc = subprocess.run(
-                ["git", "-C", str(repo_root), "ls-files", "-z"],
+                ["git", "-C", str(repo_root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
                 capture_output=True,
                 check=False,
                 env=_git_env(),
@@ -371,7 +371,8 @@ def repo_scan(repo_root: Path) -> list[str]:
     text_exts = {
         ".cs", ".gd", ".py", ".sh", ".ps1", ".cfg", ".godot", ".csproj",
         ".yml", ".yaml", ".md", ".txt", ".bat", ".tscn", ".rs", ".toml", ".json",
-        ".kt", ".kts", ".xml", ".properties", ".pro", ".mm", ".m", ".h",
+        ".kt", ".kts", ".java", ".js", ".html", ".css", ".ini", ".gradle", ".swift",
+        ".xml", ".properties", ".pro", ".mm", ".m", ".h",
         ".tmpl", ".iss", ".csv", ".ct", ".import", ".uid",
     }
     text_names = {".editorconfig", ".gitattributes", ".gitignore"}

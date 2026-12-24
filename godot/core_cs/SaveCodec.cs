@@ -340,6 +340,37 @@ public sealed class SaveState
     [JsonPropertyName("input_state")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public SavedInputState? InputState { get; set; }
+
+    /// <summary>
+    /// Shallow-clones the save header and copies every collection mutated by post-load
+    /// normalization (<c>Vars</c>, <c>Pictures</c>, and <c>SelfVars</c> entries) so loading
+    /// a cached slot never mutates the read-cache snapshot.
+    /// </summary>
+    internal SaveState CloneForLoadMutation()
+    {
+        var copy = (SaveState)MemberwiseClone();
+        copy.Vars = Vars != null ? new List<int>(Vars) : new List<int>();
+        copy.Pictures = Pictures != null ? new List<SavedPicture>(Pictures) : new List<SavedPicture>();
+        var clonedSelf = new List<EventSelfVars>(SelfVars?.Count ?? 0);
+        if (SelfVars != null)
+        {
+            for (int i = 0; i < SelfVars.Count; i++)
+            {
+                EventSelfVars? bank = SelfVars[i];
+                if (bank == null) continue;
+                clonedSelf.Add(new EventSelfVars
+                {
+                    Id = bank.Id,
+                    Nums = bank.Nums is { Length: > 0 } ? (int[])bank.Nums.Clone() : Array.Empty<int>(),
+                    Strings = bank.Strings is { Length: > 0 } ? (string[])bank.Strings.Clone() : Array.Empty<string>(),
+                    NumMap = bank.NumMap != null ? new Dictionary<int, int>(bank.NumMap) : null,
+                    StrMap = bank.StrMap != null ? new Dictionary<int, string>(bank.StrMap) : null,
+                });
+            }
+        }
+        copy.SelfVars = clonedSelf;
+        return copy;
+    }
 }
 
 public enum SaveSlotSource

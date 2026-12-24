@@ -49,6 +49,8 @@ python -m unittest discover -s converter/tests -p "test_*.py"
 python -m unittest discover -s tools -p "test_*.py"
 python -m unittest discover -s tools/mobile -p "test_*.py"
 dotnet test godot/core_cs.Tests/CoreCs.Tests.csproj -c Release --nologo
+# 若改动了 Android Kotlin 插件，同时验证 Gradle 插件单测（对齐 CI android-plugin-test）
+python tools/release/android_packager.py --build-android-plugin
 
 # 3. 执行本地全量 38 项 Godot 核心门禁测试（需 Godot 与合法原版数据）
 bash tools/godot_check.sh

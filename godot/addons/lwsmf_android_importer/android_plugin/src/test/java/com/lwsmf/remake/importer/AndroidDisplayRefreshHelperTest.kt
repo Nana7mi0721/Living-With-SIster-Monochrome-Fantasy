@@ -2,7 +2,9 @@ package com.lwsmf.remake.importer
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AndroidDisplayRefreshHelperTest {
@@ -100,5 +102,94 @@ class AndroidDisplayRefreshHelperTest {
             assertEquals(0.0f, resetPlan.preferredRefreshRate, 0.001f)
             assertEquals(0.0f, resetPlan.surfaceFrameRate, 0.001f)
         }
+    }
+
+    @Test
+    fun applyTargetFrameRatePlanReturnsFalseWithoutValidSurfaceOnApi30Plus() {
+        val plan = TargetFrameRatePlan(preferredDisplayModeId = 2, preferredRefreshRate = 120f, surfaceFrameRate = 120f)
+        var surfaceCalled = false
+
+        val appliedMissingSurface = AndroidDisplayRefreshHelper.applyTargetFrameRatePlan(
+            requiresSurfaceApi = true,
+            plan = plan,
+            applyWindowAttributes = { true },
+            hasValidSurface = { false },
+            applySurfaceFrameRate = { _, _, _ ->
+                surfaceCalled = true
+                true
+            },
+        )
+        assertFalse(appliedMissingSurface)
+        assertFalse(surfaceCalled)
+
+        val appliedSurfaceThrows = AndroidDisplayRefreshHelper.applyTargetFrameRatePlan(
+            requiresSurfaceApi = true,
+            plan = plan,
+            applyWindowAttributes = { true },
+            hasValidSurface = { true },
+            applySurfaceFrameRate = { _, _, _ -> throw IllegalStateException("surface destroyed") },
+        )
+        assertFalse(appliedSurfaceThrows)
+
+        val appliedWindowThrows = AndroidDisplayRefreshHelper.applyTargetFrameRatePlan(
+            requiresSurfaceApi = false,
+            plan = plan,
+            applyWindowAttributes = { throw SecurityException("window detached") },
+            hasValidSurface = { false },
+            applySurfaceFrameRate = { _, _, _ -> true },
+        )
+        assertFalse(appliedWindowThrows)
+    }
+
+    @Test
+    fun applyTargetFrameRatePlanReportsTrueWhenRequiredCallsSucceed() {
+        val highPlan = TargetFrameRatePlan(preferredDisplayModeId = 3, preferredRefreshRate = 120f, surfaceFrameRate = 120f)
+        var capturedRate = -1f
+        var capturedFixed = false
+        var capturedAlways = false
+
+        val appliedHigh = AndroidDisplayRefreshHelper.applyTargetFrameRatePlan(
+            requiresSurfaceApi = true,
+            plan = highPlan,
+            applyWindowAttributes = { true },
+            hasValidSurface = { true },
+            applySurfaceFrameRate = { rate, fixed, always ->
+                capturedRate = rate
+                capturedFixed = fixed
+                capturedAlways = always
+                true
+            },
+        )
+        assertTrue(appliedHigh)
+        assertEquals(120f, capturedRate, 0.001f)
+        assertTrue(capturedFixed)
+        assertTrue(capturedAlways)
+
+        val resetPlan = TargetFrameRatePlan(preferredDisplayModeId = 0, preferredRefreshRate = 0f, surfaceFrameRate = 0f)
+        val appliedReset = AndroidDisplayRefreshHelper.applyTargetFrameRatePlan(
+            requiresSurfaceApi = true,
+            plan = resetPlan,
+            applyWindowAttributes = { true },
+            hasValidSurface = { true },
+            applySurfaceFrameRate = { rate, fixed, always ->
+                capturedRate = rate
+                capturedFixed = fixed
+                capturedAlways = always
+                true
+            },
+        )
+        assertTrue(appliedReset)
+        assertEquals(0f, capturedRate, 0.001f)
+        assertFalse(capturedFixed)
+        assertFalse(capturedAlways)
+
+        val appliedLegacy = AndroidDisplayRefreshHelper.applyTargetFrameRatePlan(
+            requiresSurfaceApi = false,
+            plan = highPlan,
+            applyWindowAttributes = { true },
+            hasValidSurface = { false },
+            applySurfaceFrameRate = { _, _, _ -> false },
+        )
+        assertTrue(appliedLegacy)
     }
 }

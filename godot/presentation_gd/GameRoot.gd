@@ -1055,9 +1055,11 @@ func advance_frame() -> void:
 	_release_modal_guard_if_free()
 	if router != null:
 		router.release_action_suppression_if_free()
-	# Pause the deterministic clock while a modal overlay (backlog/title confirm) is open.
+	# Pause the deterministic clock while a modal overlay (backlog/title confirm) is open,
+	# but keep advancing the load curtain so opening F8/F9 never freezes a full-screen blackout.
 	if _modal_window_open():
 		_reset_battle_skill1_prev_visible()
+		_tick_load_curtain()
 		return
 	if _ui_hidden_for_cg and not _can_hide_ui_for_cg():
 		set_ui_hidden_for_cg(false)

@@ -96,6 +96,7 @@ var _last_refresh_hz: float = -1.0:
 		_invalidate_target_fps_cache()
 var _cached_supported_hz := PackedFloat32Array()
 var _last_android_applied_fps: int = -1
+var _android_sync_fail_logged_fps: int = -1
 var _refresh_poll_tick := 0
 var _applied_vsync_mode := -1
 var _effective_target_fps_cache: int = 0
@@ -691,6 +692,7 @@ func gamepad_sensitivity_label() -> String:
 
 func reset_android_applied_frame_rate() -> void:
 	_last_android_applied_fps = -1
+	_android_sync_fail_logged_fps = -1
 
 
 func sync_android_target_frame_rate(target: int, force: bool = false) -> bool:
@@ -704,6 +706,13 @@ func sync_android_target_frame_rate(target: int, force: bool = false) -> bool:
 	var applied := bool(plugin.call("setTargetFrameRate", target))
 	if applied:
 		_last_android_applied_fps = target
+		_android_sync_fail_logged_fps = -1
+	else:
+		if force:
+			_last_android_applied_fps = -1
+		if _android_sync_fail_logged_fps != target:
+			_android_sync_fail_logged_fps = target
+			push_warning("[DisplayAndHotkeyPrefs] Android setTargetFrameRate(%d) returned false; keeping retry open" % target)
 	return applied
 
 

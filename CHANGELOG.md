@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 移动端高刷适配、启动与读档性能优化、跨源存档兼容修复
+- **Android 15 / iOS ProMotion 高刷支持**：Android Gradle v2 插件新增原生显示模式探测（`getSupportedRefreshRates`）与 `Surface.setFrameRate` / `preferredDisplayModeId` 真实回执锁帧（`setTargetFrameRate`），iOS 启用 `CADisableMinimumFrameDurationOnPhone` 与主线程安全的 `lwsmf_ios_get_max_refresh_rate_hz`；`DisplayAndHotkeyPrefs` 按平台暴露可用档位（含 iOS `80 fps`、Android 按同分辨率模式列表），切后台/恢复强制重同步并防范 LTPO 动态降频回落。
+- **冷启动 `programs.json` 流式解析与读档链路优化**：`ProgramLoader` 切换为基于 `ArrayPool<byte>` 与 `Utf8JsonReader` 的流式解析，显著降低冷启动解析耗时与托管内存峰值；读档确认弹窗期间异步预热槽位可见贴图与地图瓦片，`PictureTextLabel` 避免重复排版，`MapLayer` 延迟初始化调试图层。
+- **跨源存档兼容加固**：修复 HBOX 1.2.8 导出音频目录归属（`se_akimusi2` 归入 `_bgsOnSave`、`Clock-Second_Hand03-1(Loop-1)` 归入 `_bgmOnSave`、`RAIN_&_Co` 规范化为 `RAIN___Co`，剥离 HBOX 不支持的音频避免 `AudioStreaming.js` 404 崩溃）；补齐 WOLF `.sav` 图片文本解码对 `<L>/<C>/<R>` 与 `\space[0]` 的对称还原；隔离读档缓存副本避免后处理原地污染。
+
 ### 实机体验修复、三端操作对齐与 Mod 传输/导入升级
 - **音频设置接入 7 级总音量联动**：`AudioSettingsModal` 顶部升级为可交互「总音量（主音量 0–6 级）」滑块与 `-/+` 控件，调节时同步写入原版 `Sys[100..102]` / `Var[357]`、系统档与左上角喇叭方块（slot 119），下方三轨 `0–10` 独立混音仍不改动原版变量。
 - **Auto 模式行为修正与显性调速入口**：手动推进对话不再退出 Auto 模式（仅重置当前句计时），遇选项/弹窗/切后台/隐藏 UI 自动暂停并恢复；右上角 `AUTO` 胶囊角标支持左键/轻点切换流速（慢/中/快）及 PC 右键关闭 Auto，新增 `Shift+S` 全局流速快捷键。

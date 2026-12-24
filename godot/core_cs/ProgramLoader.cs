@@ -159,16 +159,19 @@ public static class ProgramLoader
     {
         try
         {
+            var parsed = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             using Stream stream = JsonArtifactIo.OpenReadStream(resolvedProgramsPath);
             var reader = new Utf8StreamJsonReader(stream);
             try
             {
-                ReadMapIdsStreaming(ref reader, map);
+                ReadMapIdsStreaming(ref reader, parsed);
             }
             finally
             {
                 reader.Dispose();
             }
+            foreach (var kv in parsed)
+                map.TryAdd(kv.Key, kv.Value);
         }
         catch (StreamDecompressException ex)
         {
@@ -418,7 +421,7 @@ public static class ProgramLoader
     private static void ReadMapIdsStreaming(ref Utf8StreamJsonReader reader, Dictionary<string, int> map)
     {
         if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
-            return;
+            throw new JsonException("Expected root JSON object.");
 
         while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
         {
@@ -427,7 +430,14 @@ public static class ProgramLoader
             bool isMaps = reader.ValueTextEquals("maps"u8);
             if (!reader.Read())
                 throw new JsonException("Unexpected end of JSON after root property name.");
-            if (!isMaps || reader.TokenType != JsonTokenType.StartArray)
+            if (!isMaps)
+            {
+                reader.SkipValue();
+                continue;
+            }
+            // Match JsonDocument last-property-wins semantics when "maps" repeats.
+            map.Clear();
+            if (reader.TokenType != JsonTokenType.StartArray)
             {
                 reader.SkipValue();
                 continue;
@@ -451,20 +461,38 @@ public static class ProgramLoader
                     bool isFile = !isId && reader.ValueTextEquals("file"u8);
                     if (!reader.Read())
                         throw new JsonException("Unexpected end of JSON in map entry.");
-                    if (isId && reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out int parsedId))
+                    if (isId)
                     {
-                        id = parsedId;
-                        hasId = true;
+                        if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out int parsedId))
+                        {
+                            id = parsedId;
+                            hasId = true;
+                        }
+                        else
+                        {
+                            hasId = false;
+                            reader.SkipValue();
+                        }
                     }
-                    else if (isFile && reader.TokenType == JsonTokenType.String)
+                    else if (isFile)
                     {
-                        rawFile = reader.GetString();
+                        if (reader.TokenType == JsonTokenType.String)
+                        {
+                            rawFile = reader.GetString();
+                        }
+                        else
+                        {
+                            rawFile = null;
+                            reader.SkipValue();
+                        }
                     }
                     else
                     {
                         reader.SkipValue();
                     }
                 }
+                if (reader.TokenType != JsonTokenType.EndObject)
+                    throw new JsonException("Unexpected EOF inside map entry.");
                 if (hasId && !string.IsNullOrEmpty(rawFile))
                 {
                     string leaf = Path.GetFileName(rawFile.Replace('\\', '/'));
@@ -472,7 +500,13 @@ public static class ProgramLoader
                         map.TryAdd(leaf, id);
                 }
             }
+            if (reader.TokenType != JsonTokenType.EndArray)
+                throw new JsonException("Unexpected EOF inside maps array.");
         }
+        if (reader.TokenType != JsonTokenType.EndObject)
+            throw new JsonException("Unexpected EOF inside root object.");
+        if (reader.Read())
+            throw new JsonException("Unexpected trailing JSON tokens.");
     }
 
     private static void ParseRootStreaming(
@@ -493,19 +527,39 @@ public static class ProgramLoader
             if (!reader.Read())
                 throw new JsonException("Unexpected end of JSON after root property name.");
 
-            if (isCommonEvents && reader.TokenType == JsonTokenType.StartArray)
+            if (isCommonEvents)
             {
-                while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+                commonEvents.Clear();
+                if (reader.TokenType == JsonTokenType.StartArray)
                 {
-                    Program prog = ParseProgramStreaming(ref reader, scratch);
-                    commonEvents[prog.Id] = prog;
+                    while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+                    {
+                        Program prog = ParseProgramStreaming(ref reader, scratch);
+                        commonEvents[prog.Id] = prog;
+                    }
+                    if (reader.TokenType != JsonTokenType.EndArray)
+                        throw new JsonException("Unexpected EOF inside common_events array.");
+                }
+                else
+                {
+                    reader.SkipValue();
                 }
             }
-            else if (isMaps && reader.TokenType == JsonTokenType.StartArray)
+            else if (isMaps)
             {
-                while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+                maps.Clear();
+                if (reader.TokenType == JsonTokenType.StartArray)
                 {
-                    maps.Add(ParseMapEntryStreaming(ref reader, scratch));
+                    while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+                    {
+                        maps.Add(ParseMapEntryStreaming(ref reader, scratch));
+                    }
+                    if (reader.TokenType != JsonTokenType.EndArray)
+                        throw new JsonException("Unexpected EOF inside maps array.");
+                }
+                else
+                {
+                    reader.SkipValue();
                 }
             }
             else
@@ -514,6 +568,8 @@ public static class ProgramLoader
             }
         }
 
+        if (reader.TokenType != JsonTokenType.EndObject)
+            throw new JsonException("Unexpected EOF inside root object.");
         if (reader.Read())
             throw new JsonException("Unexpected trailing JSON tokens.");
     }
@@ -776,10 +832,13 @@ public static class ProgramLoader
             else if (reader.ValueTextEquals("slots"u8))
             {
                 if (!reader.Read()) throw new JsonException("Unexpected EOF in program.slots.");
+                slots.Clear();
                 if (reader.TokenType == JsonTokenType.StartArray)
                 {
                     while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
                         slots.Add(ParseSlotStreaming(ref reader, scratch));
+                    if (reader.TokenType != JsonTokenType.EndArray)
+                        throw new JsonException("Unexpected EOF inside program.slots.");
                 }
                 else
                 {
@@ -789,11 +848,14 @@ public static class ProgramLoader
             else if (reader.ValueTextEquals("run_condition_op_var_val"u8))
             {
                 if (!reader.Read()) throw new JsonException("Unexpected EOF in program.run_condition_op_var_val.");
+                hasRunCond = false;
                 if (reader.TokenType == JsonTokenType.StartArray)
                 {
                     scratch.RunCondition.Clear();
                     while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
                         scratch.RunCondition.Add(ReadInt32Streaming(ref reader));
+                    if (reader.TokenType != JsonTokenType.EndArray)
+                        throw new JsonException("Unexpected EOF inside run_condition_op_var_val.");
                     if (scratch.RunCondition.Count >= 4)
                     {
                         hasRunCond = true;
@@ -884,12 +946,17 @@ public static class ProgramLoader
             else if (reader.ValueTextEquals("events"u8))
             {
                 if (!reader.Read()) throw new JsonException("Unexpected EOF in map.events.");
+                mapEvents.Clear();
+                rawEvents.Clear();
+                byId.Clear();
                 if (reader.TokenType == JsonTokenType.StartArray)
                 {
                     while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
                     {
                         ParseMapEventStreaming(ref reader, scratch, mapId, rawEvents, mapEvents, byId);
                     }
+                    if (reader.TokenType != JsonTokenType.EndArray)
+                        throw new JsonException("Unexpected EOF inside map.events.");
                 }
                 else
                 {
@@ -979,7 +1046,9 @@ public static class ProgramLoader
                 }
                 else
                 {
-                    progTitle = reader.GetString() ?? "";
+                    progTitle = "";
+                    titleString = null;
+                    reader.SkipValue();
                 }
             }
             else if (reader.ValueTextEquals("event_name"u8))
@@ -988,7 +1057,10 @@ public static class ProgramLoader
                 if (reader.TokenType == JsonTokenType.String)
                     eventNameString = reader.GetString() ?? "";
                 else
+                {
+                    eventNameString = null;
                     reader.SkipValue();
+                }
             }
             else if (reader.ValueTextEquals("return_value_id"u8))
             {
@@ -1003,10 +1075,13 @@ public static class ProgramLoader
             else if (reader.ValueTextEquals("slots"u8))
             {
                 if (!reader.Read()) throw new JsonException("Unexpected EOF in event.slots.");
+                slots.Clear();
                 if (reader.TokenType == JsonTokenType.StartArray)
                 {
                     while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
                         slots.Add(ParseSlotStreaming(ref reader, scratch));
+                    if (reader.TokenType != JsonTokenType.EndArray)
+                        throw new JsonException("Unexpected EOF inside event.slots.");
                 }
                 else
                 {
@@ -1016,11 +1091,14 @@ public static class ProgramLoader
             else if (reader.ValueTextEquals("run_condition_op_var_val"u8))
             {
                 if (!reader.Read()) throw new JsonException("Unexpected EOF.");
+                hasRunCond = false;
                 if (reader.TokenType == JsonTokenType.StartArray)
                 {
                     scratch.RunCondition.Clear();
                     while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
                         scratch.RunCondition.Add(ReadInt32Streaming(ref reader));
+                    if (reader.TokenType != JsonTokenType.EndArray)
+                        throw new JsonException("Unexpected EOF inside event.run_condition_op_var_val.");
                     if (scratch.RunCondition.Count >= 4)
                     {
                         hasRunCond = true;
@@ -1110,6 +1188,7 @@ public static class ProgramLoader
             else if (reader.ValueTextEquals("trigger_conditions"u8))
             {
                 if (!reader.Read()) throw new JsonException("Unexpected EOF.");
+                Array.Clear(pageConditions);
                 if (reader.TokenType == JsonTokenType.StartArray)
                 {
                     int condIdx = 0;

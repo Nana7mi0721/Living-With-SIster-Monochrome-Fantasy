@@ -13,6 +13,7 @@ Before finishing, run the CI-aligned gates from `.github/workflows/ci.yml`:
 - `python3 -m unittest discover -s tools/mobile -p "test_*.py"`
 - `dotnet build godot/Lwsmf.csproj -c Release -warnaserror`
 - `dotnet test godot/core_cs.Tests/CoreCs.Tests.csproj -c Release --nologo`
+- `python3 tools/release/android_packager.py --build-android-plugin` (or CI `android-plugin-test` Gradle `:test` on `godot/addons/lwsmf_android_importer/android_plugin`)
 - `bash tools/godot_check.sh`
 - Run one Godot scene only through `python3 tools/run_godot_test.py <scene> --timeout 60`; never invoke raw `godot --headless`.
 
@@ -23,7 +24,7 @@ Before finishing, run the CI-aligned gates from `.github/workflows/ci.yml`:
 - Keep `godot/core_cs/EventVm.Opcodes.Control.cs` opcode 111 operations `17/18/19` unchanged.
 - Keep `godot/core_cs/EventVm.Opcodes.Data.cs` `0x600` and `0x700` behavior unchanged.
 - Keep `converter/convert.bat:52` and `tools/release_packager.bat:33` free of `call`.
-- Keep `godot/presentation_gd/MobileDataBootstrap.gd:179` pre-unpacked `SystemFont` exception unchanged.
+- Keep `godot/presentation_gd/MobileDataBootstrap.gd` (`_apply_bootstrap_theme()`, lines 191–211) pre-unpacked `SystemFont` exception unchanged.
 - Preserve `tools/release_tui.py` and `tools/release_packager.bat`; keep the interactive TUI functional.
 - Preserve `docs/BASELINE.json`; scripts and tests depend on its schema.
 - Do not change game logic, protocol formats, UI interaction, or packaging while doing documentation or test hygiene.

@@ -868,6 +868,18 @@ public sealed class LegacySaveImporter
                 case 2 when bytes[payload] == 5:
                     sb.Append("\\E");
                     break;
+                case 2 when bytes[payload] == 0x13:
+                    sb.Append("<L>");
+                    break;
+                case 2 when bytes[payload] == 0x14:
+                    sb.Append("<C>");
+                    break;
+                case 2 when bytes[payload] == 0x15:
+                    sb.Append("<R>");
+                    break;
+                case 4 when bytes[payload] == 0x12 && bytes[payload + 1] == 0x1D && bytes[payload + 2] == 0x36:
+                    sb.Append("\\space[0]");
+                    break;
                 case 4:
                 {
                     int size = bytes[payload] - 10;

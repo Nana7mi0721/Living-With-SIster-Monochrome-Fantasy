@@ -25,6 +25,7 @@ for _p in (str(TOOLS_DIR), str(MOBILE_DIR)):
         sys.path.insert(0, _p)
 
 import env_check  # noqa: E402
+import toolchain_env  # noqa: E402
 from release.common import (  # noqa: E402
     APP_LABEL_DEFAULT,
     REPO_ROOT,
@@ -126,27 +127,36 @@ def _java_major(java_exe: Path) -> int:
 
 def find_gradle_java_home() -> Path | None:
     candidates: list[Path] = []
+    local_env = toolchain_env.parse_local_env_sh(REPO_ROOT)
     for env_name in ("GRADLE_JAVA_HOME", "JAVA_HOME"):
-        raw = os.environ.get(env_name, "").strip()
+        raw = os.environ.get(env_name, "").strip() or local_env.get(env_name, "").strip()
         if raw:
-            candidates.append(Path(raw))
+            candidates.append(Path(toolchain_env.msys_to_native_path(raw)))
 
-    for root_str in (
-        "D:/Program Files/Java",
-        "C:/Program Files/Java",
-        "C:/Program Files/Eclipse Adoptium",
-        "D:/Program/Java",
-        "/usr/lib/jvm",
-        "/Library/Java/JavaVirtualMachines",
-    ):
-        root = Path(root_str)
+    scan_roots: list[Path] = []
+    if os.name == "nt":
+        pf_roots: list[str] = []
+        for pf_env in ("ProgramFiles", "ProgramW6432"):
+            pf = os.environ.get(pf_env, "").strip()
+            if pf and pf not in pf_roots:
+                pf_roots.append(pf)
+        if not pf_roots:
+            pf_roots.append("C:/Program Files")
+        for pf in pf_roots:
+            for vendor in ("Java", "Eclipse Adoptium", "Microsoft", "Zulu", "Amazon Corretto"):
+                scan_roots.append(Path(pf) / vendor)
+    else:
+        scan_roots.extend((Path("/usr/lib/jvm"), Path("/Library/Java/JavaVirtualMachines")))
+
+    for root in scan_roots:
         if root.is_dir():
             for child in sorted(root.iterdir(), reverse=True):
                 candidates.append(child / "Contents/Home" if (child / "Contents/Home").is_dir() else child)
 
-    which_java = shutil.which("java")
-    if which_java:
-        candidates.append(Path(which_java).resolve().parent.parent)
+    for tool_name in ("java", "javac"):
+        which_bin = shutil.which(tool_name)
+        if which_bin:
+            candidates.append(Path(which_bin).resolve().parent.parent)
 
     fallback: Path | None = None
     seen: set[str] = set()

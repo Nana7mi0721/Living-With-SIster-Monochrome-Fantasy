@@ -1896,6 +1896,219 @@ public sealed class SaveCompatibilityTests
             Assert.Equal(1, view.ShownMapId);
             Assert.Equal(9, vm.Vm.Vars.Get(160));
             Assert.Equal(4, view.LivePictures.Count);
+
+            // Prefetch boundary checks: invalid slot, uncached/missing slot, hidden-only and transient-only slots.
+            var (negMap, negPics, negAud) = session.GetCachedSlotPrefetchAssets(0);
+            Assert.Equal(-1, negMap);
+            Assert.Empty(negPics);
+            Assert.Empty(negAud);
+
+            var (missMap, missPics, missAud) = session.GetCachedSlotPrefetchAssets(19);
+            Assert.Equal(-1, missMap);
+            Assert.Empty(missPics);
+            Assert.Empty(missAud);
+
+            SaveState hiddenAndTransient = SampleState(5);
+            hiddenAndTransient.MapId = 1;
+            hiddenAndTransient.MapFile = "Map001.mps";
+            hiddenAndTransient.Audio.Clear();
+            hiddenAndTransient.Pictures =
+            [
+                new SavedPicture { Number = 12001, Kind = 0, File = "Picture/transient_only.png", Args = [0, 1, 1, 1, 255, 0, 0, 100, 0] },
+                new SavedPicture { Number = 15, Kind = 0, File = "cg/hidden_only.jpg", Args = [0, 1, 1, 1, 0, 0, 0, 100, 0] },
+            ];
+            SaveCodec.Write(Path.Combine(saveDir, "save_05.json"), hiddenAndTransient);
+            var (slot5Map, slot5Pics, slot5Aud) = session.GetCachedSlotPrefetchAssets(5);
+            Assert.Equal(1, slot5Map);
+            Assert.Equal(["cg/hidden_only.jpg"], slot5Pics);
+            Assert.Empty(slot5Aud);
+        }
+        finally
+        {
+            ProgramLoader.ClearCache();
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void HboxExport_ReclassifiesBgsAndBgmTracksAndStripsUnknownAudio()
+    {
+        ISaveFormatAdapter adapter = SaveFormatRegistry.GetById(SaveFormatIds.HboxRmmv)!;
+
+        // Mischief save pattern: WOLF ch0=se_akimusi2 (HBOX BGS-only) + ch1=Clock-Second_Hand03-1(Loop-1) (dual).
+        SaveState mischief = SampleState(6);
+        mischief.Audio =
+        [
+            new SavedAudio { Channel = 0, File = "BGM/se_akimusi2.ogg", Volume = 75, Tempo = 100 },
+            new SavedAudio { Channel = 1, File = "BGM/clock-second_hand03-1(loop-1).mp3", Volume = 55, Tempo = 100 },
+        ];
+        SaveExportResult mischiefExport = adapter.Export(mischief, new SaveExportContext { SlotNumber = 6 });
+        Assert.True(mischiefExport.Ok, mischiefExport.Error);
+        string? mischiefJson = LzStringCodec.DecompressFromBase64(Encoding.ASCII.GetString(mischiefExport.Payload));
+        Assert.NotNull(mischiefJson);
+        using (JsonDocument doc = JsonDocument.Parse(mischiefJson!))
+        {
+            JsonElement sys = doc.RootElement.GetProperty("system");
+            Assert.Equal("Clock-Second_Hand03-1(Loop-1)", sys.GetProperty("_bgmOnSave").GetProperty("name").GetString());
+            Assert.Equal(55, sys.GetProperty("_bgmOnSave").GetProperty("volume").GetInt32());
+            Assert.Equal("se_akimusi2", sys.GetProperty("_bgsOnSave").GetProperty("name").GetString());
+            Assert.Equal(75, sys.GetProperty("_bgsOnSave").GetProperty("volume").GetInt32());
+        }
+        Assert.DoesNotContain("hbox_audio_stripped", mischiefExport.Losses.Categories);
+
+        // Retail WOLF RAIN_&_Co maps to canonical HBOX RAIN___Co; unknown tracks are stripped without 404 nodes.
+        SaveState aliasAndUnknown = SampleState(7);
+        aliasAndUnknown.Audio =
+        [
+            new SavedAudio { Channel = 0, File = "BGM/RAIN_&_Co.ogg", Volume = 80, Tempo = 100 },
+            new SavedAudio { Channel = 1, File = "BGM/custom_mod_track_404.ogg", Volume = 60, Tempo = 100 },
+        ];
+        SaveExportResult aliasExport = adapter.Export(aliasAndUnknown, new SaveExportContext { SlotNumber = 7 });
+        Assert.True(aliasExport.Ok, aliasExport.Error);
+        string? aliasJson = LzStringCodec.DecompressFromBase64(Encoding.ASCII.GetString(aliasExport.Payload));
+        Assert.NotNull(aliasJson);
+        using (JsonDocument doc = JsonDocument.Parse(aliasJson!))
+        {
+            JsonElement sys = doc.RootElement.GetProperty("system");
+            Assert.Equal("RAIN___Co", sys.GetProperty("_bgmOnSave").GetProperty("name").GetString());
+            Assert.Equal(JsonValueKind.Null, sys.GetProperty("_bgsOnSave").ValueKind);
+        }
+        Assert.Contains("hbox_audio_stripped", aliasExport.Losses.Categories);
+        Assert.Contains(aliasExport.Losses.Details, d => d.Contains("custom_mod_track_404", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void LegacySavePictureText_RoundTripsAlignmentSpaceAndFontControlCodes()
+    {
+        string[] samples =
+        [
+            "<L>Left<C>Center<R>Right",
+            "\\space[0]",
+            "\\f[8]Small\\f[14]Normal\\c[2]Color\\E",
+            "\\E\n<L>\\space[0]\\f[14]妹\\c[3]テスト<C>123<R>\\f[8]END",
+        ];
+
+        foreach (string sample in samples)
+        {
+            byte[] encoded = LegacySaveExporter.EncodePictureText(sample);
+            string decoded = LegacySaveImporter.DecodePictureText(encoded);
+            Assert.Equal(sample, decoded);
+        }
+
+        // Retail 4-byte font-size control code (non-space[0] payload) still decodes as \f[8].
+        byte[] legacy4ByteFont8 = [1, 4, 18, 0, 0, (byte)'A', 0];
+        Assert.Equal("\\f[8]A", LegacySaveImporter.DecodePictureText(legacy4ByteFont8));
+    }
+
+    [Fact]
+    public void GameSession_PostLoadTriggerNormalization_DoesNotMutateSaveReadCache()
+    {
+        string tempDir = AuditTestFixtures.CreateTempDir("save_cache_immutable");
+        try
+        {
+            string programsPath = Path.Combine(tempDir, "programs.json");
+            File.WriteAllText(programsPath, """
+            {
+              "common_events": [
+                { "id": 1, "title": "Noop", "slots": [ { "op": 0, "params": [], "strings": [] } ] },
+                { "id": 2, "title": "Fault", "slots": [ { "op": 999, "params": [], "strings": [] } ] }
+              ],
+              "maps": [
+                {
+                  "id": 1005,
+                  "file": "SampleMapA.mps",
+                  "name": "Bedroom",
+                  "width": 10,
+                  "height": 10,
+                  "tileset_id": 0,
+                  "events": []
+                }
+              ]
+            }
+            """);
+
+            string saveDir = Path.Combine(tempDir, "saves");
+            Directory.CreateDirectory(saveDir);
+            string slot1Path = Path.Combine(saveDir, "save_01.json");
+
+            SaveState hboxEvening = SampleState(1);
+            hboxEvening.MapId = 1005;
+            hboxEvening.MapFile = "SampleMapA.mps";
+            hboxEvening.SourceFormat = SaveFormatIds.HboxRmmv;
+            hboxEvening.PlayFrames = 3600;
+            hboxEvening.Vars = new List<int>(new int[800]);
+            hboxEvening.Pictures.Clear();
+            hboxEvening.Instances.Clear();
+            hboxEvening.SelfVars.Clear();
+            hboxEvening.Vars[4] = 22;
+            hboxEvening.Vars[62] = 0;
+            hboxEvening.Vars[64] = 0;
+            hboxEvening.Vars[65] = 0;
+            hboxEvening.Vars[69] = 0;
+            hboxEvening.Vars[302] = 0;
+            SaveCodec.Write(slot1Path, hboxEvening);
+
+            var vm = new TestVmSession();
+            foreach (Program ce in ProgramLoader.LoadCommonEvents(programsPath).Values)
+                vm.Vm.RegisterProgram(ce);
+            var view = new CapturingSessionView();
+            var session = new GameSession(vm, view, programsPath, slot1Path);
+
+            // Probe via op221 to warm the read cache with raw disk values (var[69]=0, var[302]=0).
+            static SaveOp ReadVarOp(int slot, int varId) => new()
+            {
+                Opcode = 221,
+                File = new SaveTarget(slot),
+                Address = Magic.VarBase + varId,
+            };
+
+            int? preVar69 = session.HandleSaveLoad(ReadVarOp(1, 69));
+            int? preVar302 = session.HandleSaveLoad(ReadVarOp(1, 302));
+            Assert.Equal(0, preVar69);
+            Assert.Equal(0, preVar302);
+
+            // Load slot 1: live VM receives post-load normalization (var[69]=1, var[302]=2),
+            // while cached slot read via op221 must still report raw disk values (0, 0).
+            Assert.True(session.LoadGameFromSlot(1));
+            Assert.Equal(1, vm.Vm.Vars.Get(69));
+            Assert.Equal(2, vm.Vm.Vars.Get(302));
+            Assert.Equal(0, session.HandleSaveLoad(ReadVarOp(1, 69)));
+            Assert.Equal(0, session.HandleSaveLoad(ReadVarOp(1, 302)));
+
+            // Failed load followed by rollback must also leave cached slot 2 untouched.
+            string slot2Path = Path.Combine(saveDir, "save_02.json");
+            SaveState hboxLateNight = SampleState(2);
+            hboxLateNight.MapId = 1005;
+            hboxLateNight.MapFile = "SampleMapA.mps";
+            hboxLateNight.SourceFormat = SaveFormatIds.HboxRmmv;
+            hboxLateNight.PlayFrames = 7200;
+            hboxLateNight.Vars = new List<int>(new int[800]);
+            hboxLateNight.Pictures.Clear();
+            hboxLateNight.Instances.Clear();
+            hboxLateNight.SelfVars.Clear();
+            hboxLateNight.Vars[64] = 1;
+            hboxLateNight.Vars[69] = 0;
+            hboxLateNight.Vars[302] = 0;
+            SaveCodec.Write(slot2Path, hboxLateNight);
+
+            Assert.Equal(0, session.HandleSaveLoad(ReadVarOp(2, 69)));
+            Assert.Equal(0, session.HandleSaveLoad(ReadVarOp(2, 302)));
+
+            bool armedFault = true;
+            view.OnShowMap = _ =>
+            {
+                if (armedFault)
+                {
+                    armedFault = false;
+                    vm.Vm.CreateInstance(2);
+                    vm.Vm.StepFrame();
+                }
+            };
+            Assert.False(session.LoadGameFromSlot(2));
+            Assert.Equal(0, session.HandleSaveLoad(ReadVarOp(2, 69)));
+            Assert.Equal(0, session.HandleSaveLoad(ReadVarOp(2, 302)));
+            var (_, slot2Pics, _) = session.GetCachedSlotPrefetchAssets(2);
+            Assert.Empty(slot2Pics);
         }
         finally
         {

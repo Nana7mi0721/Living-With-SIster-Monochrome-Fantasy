@@ -1043,6 +1043,7 @@ func _ready() -> void:
 	_test_low_power_idle_toggle_and_drawer_behavior(script, failures)
 	_test_save_page_quick_buttons_and_quickload_status(script, failures)
 	_test_load_curtain_and_visible_scene_detection(script, failures)
+	_test_curtain_modal_restore_guard_and_prefetch_queue(script, failures)
 
 	if failures.is_empty():
 		print("GAME_ROOT_TEST_OK")
@@ -5263,6 +5264,32 @@ func _test_display_fps_tiers_pacing_and_low_power_prefs(failures: Array[String])
 	if android_no_plugin.available_tiers_for_current_screen() != [120, 90, 60, 30, 15]:
 		failures.append("Android fallback without plugin must use refresh_hz tiers, got %s" % str(android_no_plugin.available_tiers_for_current_screen()))
 
+	# Android setTargetFrameRate failure must not cache _last_android_applied_fps and must retry.
+	var fail_once_script := GDScript.new()
+	fail_once_script.source_code = (
+		"extends RefCounted\n"
+		+ "var rates := PackedFloat32Array([120.0, 60.0])\n"
+		+ "var next_result := false\n"
+		+ "var calls: Array[int] = []\n"
+		+ "func getSupportedRefreshRates() -> PackedFloat32Array:\n\treturn rates\n"
+		+ "func setTargetFrameRate(target_fps: int) -> bool:\n\tcalls.append(target_fps)\n\treturn next_result\n"
+	)
+	fail_once_script.reload()
+	var android_retry := DisplayAndHotkeyPrefs.new()
+	android_retry.platform_kind_override = "android"
+	android_retry.screen_refresh_rate_override_hz = 60.0
+	var retry_stub: RefCounted = fail_once_script.new()
+	android_retry.android_plugin_override = retry_stub
+	android_retry.update_refresh_rate_cache()
+	android_retry.set_preferred_target_fps(120)
+	android_retry.apply_performance_tier()
+	if retry_stub.calls != [120] or android_retry._last_android_applied_fps != -1:
+		failures.append("failed Android setTargetFrameRate must keep _last_android_applied_fps=-1 for retry (calls=%s cached=%d)" % [str(retry_stub.calls), android_retry._last_android_applied_fps])
+	retry_stub.next_result = true
+	android_retry.apply_performance_tier()
+	if retry_stub.calls != [120, 120] or android_retry._last_android_applied_fps != 120:
+		failures.append("subsequent Android apply_performance_tier must retry and cache 120 on success (calls=%s cached=%d)" % [str(retry_stub.calls), android_retry._last_android_applied_fps])
+
 
 func _test_save_thumbnail_lazy_capture_and_async_serialization(script: GDScript, failures: Array[String]) -> void:
 	var root := Control.new()
@@ -5659,6 +5686,133 @@ func _test_load_curtain_and_visible_scene_detection(script: GDScript, failures: 
 				failures.append("snapshot must preserve additive blend=1 (got %s)" % str(f80000))
 	if not saw_1605 or not saw_80000:
 		failures.append("picture_snapshots missing expected blend test slots")
+
+	remove_child(root)
+	root.queue_free()
+
+
+func _test_curtain_modal_restore_guard_and_prefetch_queue(script: GDScript, failures: Array[String]) -> void:
+	var root := Control.new()
+	root.set_script(script)
+	add_child(root)
+	root._modal_release_guard = false
+	root._boot_splash = null
+	root.phase = "bedroom"
+
+	# 1. Load curtain keeps advancing during modal open (F8/F9) and clears instead of freezing.
+	root.stage.clear_pictures()
+	root.vm.SetVar(302, 2)
+	root._on_load_completed()
+	if not root.is_load_curtain_visible():
+		failures.append("curtain modal test setup: load curtain must arm")
+	root.open_backlog()
+	if not root._modal_window_open():
+		failures.append("curtain modal test setup: backlog modal must open")
+	for _tick in range(root.MAX_LOAD_CURTAIN_FRAMES + root.LOAD_CURTAIN_FADE_FRAMES + 2):
+		root.advance_frame()
+	if root.is_load_curtain_visible():
+		failures.append("load curtain must still clear while a modal window (backlog/transfer) is open")
+	root.close_backlog()
+
+	# 2. PictureStage.restore_pictures tolerates malformed args and unwinds deferral guards.
+	root.stage.restore_pictures([
+		{"number": 70, "file": "", "text": "bad_args", "args": 12345, "anchor": 0, "kind": 2},
+		{"number": 71, "file": "", "text": "null_args", "args": null, "anchor": 0, "kind": 2},
+		{"number": 72, "file": "", "text": "packed_args", "args": PackedInt32Array([0, 1, 1, 1, 255, 10, 20, 100, 0]), "anchor": 0, "kind": 2},
+	])
+	if root.stage._restoring_snapshot or root.stage._defer_band_sort or root.stage._defer_render_depth != 0:
+		failures.append("restore_pictures must unwind _restoring_snapshot/_defer_band_sort/_defer_render_depth on malformed args")
+	root.stage.draw_picture(73, 0, "", "after_malformed", [0, 1, 1, 1, 255, 30, 40, 100, 0], 0, 2)
+	if not root.stage.is_picture_visible(73):
+		failures.append("PictureStage must continue rendering normally after malformed restore_pictures input")
+
+	# 3. Save slot prefetch queue respects 4-per-pump cap, budget cap, modal close, and transient reset.
+	var stub_assets_script := GDScript.new()
+	stub_assets_script.source_code = (
+		"extends \"res://presentation_gd/AssetDB.gd\"\n"
+		+ "var stub_cached: Dictionary = {}\n"
+		+ "var prefetched: Array[String] = []\n"
+		+ "var commit_calls := 0\n"
+		+ "var accept_limit := 100\n"
+		+ "func has_cached(path: String, _kind: String = \"texture\") -> bool:\n\treturn stub_cached.has(path)\n"
+		+ "func can_accept_prefetch() -> bool:\n\treturn prefetched.size() < accept_limit\n"
+		+ "func commit_ready_prefetches(_max_items: int = 4) -> int:\n\tcommit_calls += 1\n\treturn 0\n"
+		+ "func prefetch_texture_async(path: String) -> void:\n\tprefetched.append(path)\n"
+	)
+	stub_assets_script.reload()
+
+	var slot_path: String = str(root.session.SlotSavePath(29))
+	var save_payload := JSON.stringify({
+		"schema": "lwsmf.save",
+		"schema_version": 3,
+		"map_id": 1005,
+		"map_file": "SampleMapA.mps",
+		"vars": [],
+		"str_vars": [],
+		"sys_vars": [],
+		"sys_str_vars": [],
+		"pictures": [
+			{"number": 10, "kind": 0, "file": "cg/already_cached.jpg", "args": [0, 1, 1, 1, 255, 0, 0, 100, 0]},
+			{"number": 11, "kind": 0, "file": "cg/p1.jpg", "args": [0, 1, 1, 1, 255, 0, 0, 100, 0]},
+			{"number": 12, "kind": 0, "file": "cg/p2.jpg", "args": [0, 1, 1, 1, 255, 0, 0, 100, 0]},
+			{"number": 13, "kind": 0, "file": "cg/p3.jpg", "args": [0, 1, 1, 1, 255, 0, 0, 100, 0]},
+			{"number": 14, "kind": 0, "file": "cg/p4.jpg", "args": [0, 1, 1, 1, 255, 0, 0, 100, 0]},
+			{"number": 15, "kind": 0, "file": "cg/p5.jpg", "args": [0, 1, 1, 1, 255, 0, 0, 100, 0]},
+			{"number": 16, "kind": 0, "file": "cg/p6.jpg", "args": [0, 1, 1, 1, 0, 0, 0, 100, 0]},
+			{"number": 12005, "kind": 0, "file": "Picture/transient_ui.png", "args": [0, 1, 1, 1, 255, 0, 0, 100, 0]},
+		],
+	})
+	var sf := FileAccess.open(slot_path, FileAccess.WRITE)
+	if sf != null:
+		sf.store_string(save_payload)
+		sf.close()
+	root.session.InvalidateSaveCache()
+
+	var orig_assets: AssetDB = root.assets
+	var stub_assets: AssetDB = stub_assets_script.new(AssetDB.fallback_root())
+	stub_assets.set("stub_cached", {"cg/already_cached.jpg": true})
+	root.assets = stub_assets
+	root.overlays.open_save_confirm(29, Vector2.ZERO, false, true, true)
+	root._prefetch_save_slot_assets(29)
+	var prefetched_arr: Array = stub_assets.get("prefetched")
+	if prefetched_arr.size() != 4 or prefetched_arr.has("cg/already_cached.jpg") or prefetched_arr.has("Picture/transient_ui.png"):
+		failures.append("initial prefetch pump must skip cached/transient entries and dispatch at most 4 items (got %s)" % str(prefetched_arr))
+	if root._save_slot_prefetch_queue.size() != 2:
+		failures.append("remaining prefetch queue after first pump expected 2 (got %d)" % root._save_slot_prefetch_queue.size())
+
+	# Budget cap prevents popping entries prematurely; lifting cap resumes draining.
+	stub_assets.set("accept_limit", 4)
+	root._pump_save_slot_prefetch()
+	if prefetched_arr.size() != 4 or root._save_slot_prefetch_queue.size() != 2:
+		failures.append("prefetch pump must pause without dropping queue items when can_accept_prefetch() is false")
+	stub_assets.set("accept_limit", 10)
+	root._pump_save_slot_prefetch()
+	if prefetched_arr.size() != 6 or not root._save_slot_prefetch_queue.is_empty():
+		failures.append("prefetch pump must resume draining remaining items once budget reopens")
+	if int(stub_assets.get("commit_calls")) < 2:
+		failures.append("prefetch pump must invoke commit_ready_prefetches on active pumps")
+
+	# Closing save confirm modal clears any remaining queue on next pump.
+	root._save_slot_prefetch_queue.assign(["cg/extra1.jpg", "cg/extra2.jpg"])
+	root.overlays.close_non_fault_modals()
+	root._pump_save_slot_prefetch()
+	if not root._save_slot_prefetch_queue.is_empty():
+		failures.append("closing save confirm modal must discard remaining prefetch queue")
+
+	# Transient reset clears queued prefetches.
+	root._save_slot_prefetch_queue.assign(["cg/extra3.jpg"])
+	root.assets = orig_assets
+	root._reset_presentation_transient_state()
+	if not root._save_slot_prefetch_queue.is_empty():
+		failures.append("_reset_presentation_transient_state must clear _save_slot_prefetch_queue")
+
+	if FileAccess.file_exists(slot_path):
+		DirAccess.remove_absolute(slot_path)
+	root.session.InvalidateSaveCache()
+
+	# AssetDB.has_pending_prefetches starts false on clean AssetDB.
+	if root.assets.has_pending_prefetches():
+		failures.append("clean AssetDB must report has_pending_prefetches() == false")
 
 	remove_child(root)
 	root.queue_free()

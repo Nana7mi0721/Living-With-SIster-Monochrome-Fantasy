@@ -37,7 +37,7 @@
 | :--- | :--- |
 | `F4` | 窗口尺寸循环：最小 `1024×576` → 每次放大一倍 → 下一档超出屏幕可用区域时进入全屏 → 全屏再按回到最小窗口 |
 | `Shift+F4` | 切换缩放过滤：`Integer` / `Fit-Nearest` / `Fit-Linear` |
-| `F5` | 帧率循环：`60` → `30` → `15` fps（自动写入 `user://display_settings.cfg`） |
+| `F5` | 帧率循环：按当前屏幕/平台可用档位循环（含 `120` / `90` / `80` / `60` / `30` / `15` fps；桌面 120 Hz 支持 `120/90/60/30/15`，iOS ProMotion 为 `120/80/60/30/15`，Android 按原生显示模式列表；自动写入 `user://display_settings.cfg`） |
 | `Shift+F5` | 开关窗口标题栏的实时帧率信息 |
 | `F11` | 全屏 ↔ 最小窗口 `1024×576`（从全屏退出固定回到最小窗口） |
 
@@ -159,7 +159,7 @@ quick_load=F7
 ### 5.2 支持的互通格式
 
 - **重制版原生存档**：全量打包（`.zip`，含缩略图与系统设置档）或单栏位（`.json`）。
-- **Steam / DLsite 原版存档（`.sav`）**：支持 `SaveData01.sav` ~ `SaveData32.sav` 与系统全局档 `CommonData*.sav` / `.zip` 双向导入与导出。
+- **Steam / DLsite 原版存档（`.sav`）**：支持 `SaveData01.sav` ~ `SaveData32.sav` 与系统全局档 `System.sav` / `system2.sav`（及 `.zip` 打包）双向导入与导出。
 - **HBOX 版存档（`.rpgsave`）**：支持 `file1.rpgsave` 等格式与本重构版互导。
 
 ### 5.3 移动端传档途径

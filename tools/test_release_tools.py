@@ -381,16 +381,27 @@ class ReleaseToolsTest(unittest.TestCase):
             git_stdout = b"\0".join(
                 [
                     b"custom_dir/leak.txt",
+                    b"custom_dir/untracked_leak.java",
                     b"docs/vendor/NOTICE.txt",
                     b"tools/local_privacy_patterns.txt",
                     b"custom_dir/binary.png",
                 ]
             ) + b"\0"
-            fake_proc = subprocess.CompletedProcess(["git", "ls-files", "-z"], 0, stdout=git_stdout, stderr=b"")
-            with mock.patch.object(release_audit.subprocess, "run", return_value=fake_proc):
+            (root / "custom_dir/untracked_leak.java").write_text(f"// {win_home}\n", encoding="utf-8")
+            fake_proc = subprocess.CompletedProcess(
+                ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                0,
+                stdout=git_stdout,
+                stderr=b"",
+            )
+            with mock.patch.object(release_audit.subprocess, "run", return_value=fake_proc) as run_mock:
                 leaks = release_audit.repo_scan(root)
-            self.assertEqual(len(leaks), 1, leaks)
-            self.assertIn("custom_dir/leak.txt", leaks[0])
+            run_args = run_mock.call_args.args[0]
+            self.assertIn("--others", run_args)
+            self.assertIn("--exclude-standard", run_args)
+            self.assertEqual(len(leaks), 2, leaks)
+            self.assertTrue(any("custom_dir/leak.txt" in item for item in leaks), leaks)
+            self.assertTrue(any("custom_dir/untracked_leak.java" in item for item in leaks), leaks)
 
     def test_release_audit_dist_scans_text_files_for_privacy_leaks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

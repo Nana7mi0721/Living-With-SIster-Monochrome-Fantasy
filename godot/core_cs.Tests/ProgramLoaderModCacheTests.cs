@@ -637,6 +637,95 @@ public sealed class ProgramLoaderModCacheTests
                 Assert.Empty(ProgramLoader.LoadCommonEvents(p));
                 Assert.Null(ProgramLoader.LoadMap(p, "Map001.mps", 1));
             }
+
+            // ReadMapIdsStreaming must reject trailing tokens and truncated roots without returning partial IDs.
+            string trailingMaps = Path.Combine(tmp, "trailing_maps.json");
+            File.WriteAllText(trailingMaps, "{ \"maps\": [ { \"id\": 2, \"file\": \"Map002.mps\" } ] } garbage");
+            Assert.Empty(ProgramLoader.GetBaseMapIdsByFileName(trailingMaps));
+
+            string truncatedMaps = Path.Combine(tmp, "truncated_maps.json");
+            File.WriteAllText(truncatedMaps, "{ \"maps\": [ { \"id\": 2, \"file\": \"Map002.mps\" } ");
+            Assert.Empty(ProgramLoader.GetBaseMapIdsByFileName(truncatedMaps));
+        }
+        finally
+        {
+            ProgramLoader.ClearCache();
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void StreamingParser_MatchesDomDuplicateKeyOverwriteAndMapEventTitleFallback()
+    {
+        string tmp = CreateTempDir("prog_stream_dup_keys");
+        try
+        {
+            ProgramLoader.ClearCache();
+
+            string jsonPath = Path.Combine(tmp, "programs.json");
+            File.WriteAllText(jsonPath, """
+            {
+              "common_events": [
+                { "id": 1, "title": "stale_ce", "slots": [ { "op": 101, "params": [1], "strings": ["old"] } ] }
+              ],
+              "common_events": [
+                {
+                  "id": 2,
+                  "title": "final_ce",
+                  "slots": [ { "op": 101, "params": [1], "strings": ["first"] } ],
+                  "slots": [ { "op": 102, "params": [2], "strings": ["last"] } ]
+                }
+              ],
+              "maps": [
+                { "id": 9, "file": "OldMap.mps", "name": "Old", "width": 5, "height": 5, "events": [] }
+              ],
+              "maps": [
+                {
+                  "id": 5,
+                  "file": "FinalMap.mps",
+                  "name": "Final",
+                  "width": 10,
+                  "height": 10,
+                  "events": [
+                    { "id": 1, "title": "old_ev", "page": 0, "page_count": 1, "slots": [] }
+                  ],
+                  "events": [
+                    {
+                      "id": 7,
+                      "title": 42,
+                      "event_name": "FallbackEventName",
+                      "page": 0,
+                      "page_count": 1,
+                      "stats": { "real_instructions": 1 },
+                      "slots": [ { "op": 101, "params": [9], "strings": ["first"] } ],
+                      "slots": [ { "op": 103, "params": [8], "strings": ["last"] } ]
+                    }
+                  ]
+                }
+              ]
+            }
+            """);
+
+            Dictionary<string, int> mapIds = ProgramLoader.GetBaseMapIdsByFileName(jsonPath);
+            Assert.Single(mapIds);
+            Assert.Equal(5, mapIds["FinalMap.mps"]);
+
+            Dictionary<int, Program> ces = ProgramLoader.LoadCommonEvents(jsonPath);
+            Assert.Single(ces);
+            Assert.True(ces.ContainsKey(2));
+            Assert.False(ces.ContainsKey(1));
+            Assert.Single(ces[2].Slots);
+            Assert.Equal(102, ces[2].Slots[0].Opcode);
+
+            Assert.Null(ProgramLoader.LoadMap(jsonPath, "OldMap.mps", 9));
+            MapDefinition? map = ProgramLoader.LoadMap(jsonPath, "FinalMap.mps", 5);
+            Assert.NotNull(map);
+            Assert.Single(map!.Events);
+            Assert.Equal(7, map.Events[0].Id);
+            Assert.Equal("FallbackEventName", map.Events[0].Name);
+            Assert.NotNull(map.Events[0].Pages[0].Program);
+            Assert.Single(map.Events[0].Pages[0].Program!.Slots);
+            Assert.Equal(103, map.Events[0].Pages[0].Program!.Slots[0].Opcode);
         }
         finally
         {

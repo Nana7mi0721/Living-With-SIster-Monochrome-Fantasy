@@ -328,7 +328,10 @@ public partial class GameSessionController : Node
         {
             try
             {
-                MapTileData.Load(pathCopy);
+                if (MapTileData.Load(pathCopy) == null)
+                {
+                    Interlocked.Exchange(ref _mapTilesWarmStarted, 0);
+                }
             }
             catch
             {

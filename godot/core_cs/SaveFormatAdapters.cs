@@ -876,16 +876,23 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
         ArgumentNullException.ThrowIfNull(state);
         try
         {
+            List<string>? audioWarnings = ctx.IsSystem ? null : new List<string>();
             string json = ctx.IsSystem
                 ? BuildCommonJson(state)
-                : BuildSlotJson(state);
+                : BuildSlotJson(state, audioWarnings);
             string compressed = LzStringCodec.CompressToBase64(json);
+            SaveLossManifest losses = BuildExportLossManifest();
+            if (audioWarnings != null && audioWarnings.Count > 0)
+            {
+                losses.Categories.Add("hbox_audio_stripped");
+                losses.Details.AddRange(audioWarnings);
+            }
             return new SaveExportResult
             {
                 Ok = true,
                 Payload = Encoding.ASCII.GetBytes(compressed),
                 SourceVersion = RmmvVersionNumber,
-                Losses = BuildExportLossManifest()
+                Losses = losses
             };
         }
         catch (Exception ex) when (ex is JsonException or InvalidDataException or ArgumentException)
@@ -1454,13 +1461,15 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
     }
 
     /// <summary>Build a JsonEx slot string by patching a preserved HBOX template or synthesizing a clean minimal MV save.</summary>
-    public static string BuildSlotJson(SaveState state)
+    public static string BuildSlotJson(SaveState state) => BuildSlotJson(state, null);
+
+    internal static string BuildSlotJson(SaveState state, List<string>? audioWarnings)
     {
         if (TryPatchTemplate(state, out string patched))
         {
             return patched;
         }
-        return BuildMinimalJsonExSlot(state);
+        return BuildMinimalJsonExSlot(state, audioWarnings);
     }
 
     private static bool TryPatchTemplate(SaveState state, out string resultJson)
@@ -1514,7 +1523,7 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
         return true;
     }
 
-    private static string BuildMinimalJsonExSlot(SaveState state)
+    private static string BuildMinimalJsonExSlot(SaveState state, List<string>? audioWarnings = null)
     {
         int nextC = 1;
         int NextId() => nextC++;
@@ -1550,6 +1559,7 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
         varsArr[460] = 0;
 
         int gold = state.Vars != null && state.Vars.Count > 7 ? state.Vars[7] : 0;
+        (JsonNode? bgmOnSave, JsonNode? bgsOnSave) = BuildHboxAudioNodes(state.Audio, audioWarnings);
 
         var root = new JsonObject
         {
@@ -1569,8 +1579,8 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
                 // to rebuild Map001 events and parallel common events cleanly on load.
                 ["_versionId"] = 0,
                 ["_framesOnSave"] = Math.Max(0L, state.PlayFrames),
-                ["_bgmOnSave"] = BuildHboxAudioNode(state.Audio, 0),
-                ["_bgsOnSave"] = BuildHboxAudioNode(state.Audio, 1),
+                ["_bgmOnSave"] = bgmOnSave,
+                ["_bgsOnSave"] = bgsOnSave,
                 ["_windowTone"] = null,
                 ["_battleBgm"] = null,
                 ["_victoryMe"] = null,
@@ -1902,24 +1912,128 @@ public sealed class HboxRmmvSaveAdapter : ISaveFormatAdapter
         return obj;
     }
 
-    private static JsonNode? BuildHboxAudioNode(List<SavedAudio>? audio, int channel)
-    {
-        if (audio == null) return null;
-        foreach (SavedAudio entry in audio)
+    // Canonical HBOX 1.2.8 (jp.hbox.ImoutoFantasy.DLC) audio/bgm/ and audio/bgs/ stems.
+    // HBOX AudioStreaming.js turns any missing audio 404 into a fatal load exception, so
+    // exported nodes must use exact HBOX directory placement and casing or be omitted.
+    private static readonly Dictionary<string, string> HboxBgmCanonicalNames = BuildCanonicalAudioMap(
+        new[]
         {
-            if (entry != null && entry.Channel == channel && !string.IsNullOrEmpty(entry.File))
+            "03 2NEONS", "Acoustic_High_Collar", "Across_-Battle_Results-", "Be_yourself",
+            "Clock-Second_Hand03-1(Loop-1)", "Die_Letzte_Revolution", "InstaVista", "Killer_Roll",
+            "Migratory_Birds", "Our_Construction", "RAIN___Co", "Sunshine!", "Tenseness",
+            "The_End_of_Destruction", "Veil_Nebula", "We_are_Going", "White_Base", "ango",
+            "autumncome", "bgm01", "bgm02", "bgm03", "bgm04", "bgm06", "bgm07", "bgm08", "bgm09",
+            "centennial_loop", "decision21", "decision27", "destiny", "gulp_down_water1",
+            "karuizawa-birds-1", "line", "madoromu2", "morning", "nagare", "nc51105", "nekomimi",
+            "nemesis_loop", "nonbiri", "okiraku", "oyasumi no kiss wo1", "p_egg_loop", "sirorenga",
+            "soul_engage_loop", "sparrows", "straightcontrast", "summer", "syuuenn", "takibi",
+            "train", "waste_loop", "wave1", "wind1_night", "windletter", "you_wind", "yuuyake"
+        },
+        new[] { ("RAIN_&_Co", "RAIN___Co") });
+
+    private static readonly Dictionary<string, string> HboxBgsCanonicalNames = BuildCanonicalAudioMap(
+        new[]
+        {
+            "City", "Clock-Second_Hand03-1(Loop-1)", "Darkness", "Drips", "Night", "Quake",
+            "River", "Sea", "Storm1", "Storm2", "Wind", "rain_loop", "se_akimusi2",
+            "se_minmin", "se_ofuro", "se_ofuro2", "stream", "wave1"
+        });
+
+    private static Dictionary<string, string> BuildCanonicalAudioMap(
+        string[] canonicalNames,
+        (string Alias, string Canonical)[]? aliases = null)
+    {
+        var map = new Dictionary<string, string>(
+            canonicalNames.Length + (aliases?.Length ?? 0),
+            StringComparer.OrdinalIgnoreCase);
+        foreach (string name in canonicalNames)
+        {
+            map[name] = name;
+        }
+        if (aliases != null)
+        {
+            foreach ((string alias, string canonical) in aliases)
             {
-                string name = Path.GetFileNameWithoutExtension(entry.File.Replace('\\', '/'));
-                return new JsonObject
-                {
-                    ["name"] = name,
-                    ["volume"] = Math.Clamp(entry.Volume, 0, 100),
-                    ["pitch"] = Math.Clamp(entry.Tempo <= 0 ? 100 : entry.Tempo, 50, 150),
-                    ["pan"] = 0
-                };
+                map[alias] = canonical;
             }
         }
-        return null;
+        return map;
+    }
+
+    private static JsonObject CreateHboxAudioJsonObject(string canonicalName, SavedAudio entry) => new()
+    {
+        ["name"] = canonicalName,
+        ["volume"] = Math.Clamp(entry.Volume, 0, 100),
+        ["pitch"] = Math.Clamp(entry.Tempo <= 0 ? 100 : entry.Tempo, 50, 150),
+        ["pan"] = 0
+    };
+
+    private static (JsonNode? BgmNode, JsonNode? BgsNode) BuildHboxAudioNodes(
+        List<SavedAudio>? audio,
+        List<string>? warnings)
+    {
+        if (audio == null || audio.Count == 0) return (null, null);
+
+        SavedAudio? ch0 = null;
+        SavedAudio? ch1 = null;
+        foreach (SavedAudio entry in audio)
+        {
+            if (entry == null || string.IsNullOrWhiteSpace(entry.File)) continue;
+            if (entry.Channel == 0 && ch0 == null) ch0 = entry;
+            else if (entry.Channel == 1 && ch1 == null) ch1 = entry;
+        }
+
+        JsonNode? bgmNode = null;
+        JsonNode? bgsNode = null;
+        var dualCandidates = new List<(SavedAudio Entry, string BgmName, string BgsName)>(2);
+
+        void Classify(SavedAudio? entry)
+        {
+            if (entry == null) return;
+            string stem = Path.GetFileNameWithoutExtension(entry.File.Replace('\\', '/')).Trim();
+            if (string.IsNullOrEmpty(stem)) return;
+
+            bool inBgm = HboxBgmCanonicalNames.TryGetValue(stem, out string? bgmName);
+            bool inBgs = HboxBgsCanonicalNames.TryGetValue(stem, out string? bgsName);
+            if (inBgm && !inBgs)
+            {
+                bgmNode ??= CreateHboxAudioJsonObject(bgmName!, entry);
+                return;
+            }
+            if (!inBgm && inBgs)
+            {
+                bgsNode ??= CreateHboxAudioJsonObject(bgsName!, entry);
+                return;
+            }
+            if (inBgm && inBgs)
+            {
+                dualCandidates.Add((entry, bgmName!, bgsName!));
+                return;
+            }
+
+            string warn = $"stripped unsupported HBOX audio '{stem}' from channel {entry.Channel}";
+            warnings?.Add(warn);
+            Console.Error.WriteLine($"[HboxRmmvSaveAdapter] {warn}");
+        }
+
+        // Place single-directory tracks first (e.g. se_akimusi2 -> _bgsOnSave) so dual-directory
+        // tracks (e.g. Clock-Second_Hand03-1(Loop-1)) claim the complementary slot cleanly.
+        Classify(ch0);
+        Classify(ch1);
+
+        foreach ((SavedAudio entry, string bgmName, string bgsName) in dualCandidates)
+        {
+            if (bgmNode == null)
+            {
+                bgmNode = CreateHboxAudioJsonObject(bgmName, entry);
+            }
+            else if (bgsNode == null)
+            {
+                bgsNode = CreateHboxAudioJsonObject(bgsName, entry);
+            }
+        }
+
+        return (bgmNode, bgsNode);
     }
 
     private static void PatchMappedVariables(JsonArray varData, List<int>? wolfVars)
