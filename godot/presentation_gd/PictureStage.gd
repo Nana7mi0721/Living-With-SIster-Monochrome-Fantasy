@@ -1842,7 +1842,7 @@ func _render_picture(number: int) -> void:
 	_render_picture_now(number)
 
 
-var _profile_enabled := OS.get_environment("LWsmf_PROFILE") == "1"
+var _profile_enabled := OS.get_environment("LWSMF_PROFILE") == "1" or OS.get_environment("LWsmf_PROFILE") == "1"
 var _profile_render_now_count := 0
 
 func _render_picture_now(number: int) -> void:

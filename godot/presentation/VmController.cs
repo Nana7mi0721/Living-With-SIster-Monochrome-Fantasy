@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 using Godot;
 using Lwsmf.Core;
 
@@ -169,6 +171,62 @@ public partial class VmController : Node, IHost, IVmSession
 
     public void SetModCacheDir(string dir) => ModCacheDir = dir ?? "";
 
+    private string _bootPreloadProgramsPath = "";
+    private Task<Dictionary<int, Program>>? _bootPreloadProgramsTask;
+    private Task<GameDatabase?>? _bootPreloadDatabaseTask;
+    private int _deferredMapsWarmStarted;
+
+    /// <summary>
+    /// Starts pure-managed background loading of programs.json (common events + TitleMap) and
+    /// database.json while the main thread initializes AssetDB and Godot UI nodes.
+    /// Background workers never touch Godot APIs.
+    /// </summary>
+    public void BeginBackgroundBootPreload(string? path = null)
+    {
+        if (ModVfs != null && ModVfs.HasActiveScriptOverrides)
+            return;
+        string programsPath = string.IsNullOrEmpty(path)
+            ? Path.GetFullPath(Path.Combine(AppPaths.PackageRoot(), "game_data", "programs.json"))
+            : Path.GetFullPath(path);
+        if (!ProgramLoader.Exists(programsPath))
+            return;
+        string dataDir = Path.GetDirectoryName(programsPath) ?? ".";
+        string basicDir = Path.GetFullPath(Path.Combine(AppPaths.PackageRoot(), "work", "all", "BasicData"));
+        string databasePath = Path.Combine(dataDir, "database.json");
+        _bootPreloadProgramsPath = programsPath;
+        _bootPreloadProgramsTask = Task.Run(() => ProgramLoader.PreloadCommonEventsForBoot(programsPath));
+        _bootPreloadDatabaseTask = Task.Run(() => GameDatabase.Load(databasePath, basicDir));
+    }
+
+    /// <summary>
+    /// Materializes deferred gameplay maps on a background thread during title idle frames
+    /// so the first save-load or new-game transition never blocks on SampleMapA.mps parsing.
+    /// </summary>
+    public void WarmDeferredMapsAsync(string? path = null)
+    {
+        if (ModVfs != null && ModVfs.HasActiveScriptOverrides)
+            return;
+        if (Interlocked.CompareExchange(ref _deferredMapsWarmStarted, 1, 0) != 0)
+            return;
+        string programsPath = string.IsNullOrEmpty(path)
+            ? Path.GetFullPath(Path.Combine(AppPaths.PackageRoot(), "game_data", "programs.json"))
+            : Path.GetFullPath(path);
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                if (!ProgramLoader.WarmDeferredMaps(programsPath))
+                {
+                    Interlocked.Exchange(ref _deferredMapsWarmStarted, 0);
+                }
+            }
+            catch
+            {
+                Interlocked.Exchange(ref _deferredMapsWarmStarted, 0);
+            }
+        });
+    }
+
     public bool LoadPrograms(string? path = null)
     {
         LastError = "";
@@ -228,18 +286,40 @@ public partial class VmController : Node, IHost, IVmSession
             }
 
             Vm.Programs.Clear();
-            var programs = ProgramLoader.LoadCommonEvents(path);
+            string resolvedFullPath = Path.GetFullPath(path);
+            string dataDir = Path.GetDirectoryName(resolvedFullPath) ?? ".";
+            string projectRoot = AppPaths.PackageRoot();
+            string basicDir = Path.GetFullPath(Path.Combine(projectRoot, "work", "all", "BasicData"));
+            string databasePath = Path.Combine(dataDir, "database.json");
+
+            Task<Dictionary<int, Program>>? preloadedProgramsTask = null;
+            Task<GameDatabase?>? preloadedDbTask = null;
+            if (modData == null
+                && _bootPreloadProgramsTask != null
+                && string.Equals(_bootPreloadProgramsPath, resolvedFullPath,
+                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+            {
+                preloadedProgramsTask = _bootPreloadProgramsTask;
+                preloadedDbTask = _bootPreloadDatabaseTask;
+            }
+            _bootPreloadProgramsPath = "";
+            _bootPreloadProgramsTask = null;
+            _bootPreloadDatabaseTask = null;
+
+            // When not already kicked off before AssetDB init, overlap database and programs loads.
+            Task<GameDatabase?> dbTask = preloadedDbTask ?? Task.Run(() => GameDatabase.Load(databasePath, basicDir));
+            Dictionary<int, Program> programs = preloadedProgramsTask != null
+                ? preloadedProgramsTask.GetAwaiter().GetResult()
+                : (modData == null
+                    ? ProgramLoader.PreloadCommonEventsForBoot(path)
+                    : ProgramLoader.LoadCommonEvents(path));
             foreach (var prog in programs.Values)
             {
                 Vm.RegisterProgram(prog);
             }
             GD.Print($"[VmController] Loaded {programs.Count} common event programs.");
 
-            string dataDir = Path.GetDirectoryName(Path.GetFullPath(path)) ?? ".";
-            string projectRoot = AppPaths.PackageRoot();
-            string basicDir = Path.GetFullPath(Path.Combine(projectRoot, "work", "all", "BasicData"));
-            string databasePath = Path.Combine(dataDir, "database.json");
-            DatabaseStore = GameDatabase.Load(databasePath, basicDir);
+            DatabaseStore = dbTask.GetAwaiter().GetResult();
             if (DatabaseStore == null)
             {
                 LastError = PathRedactor.Redact($"缺失或无法解析游戏数据库 database.json: {databasePath}");

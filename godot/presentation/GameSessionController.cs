@@ -727,7 +727,8 @@ public partial class GameSessionController : Node
         public void ClearPictures() => CallHost("_on_clear_pictures");
 
         private static readonly bool ProfileEnabled =
-            string.Equals(System.Environment.GetEnvironmentVariable("LWsmf_PROFILE"), "1", StringComparison.Ordinal);
+            string.Equals(System.Environment.GetEnvironmentVariable("LWSMF_PROFILE"), "1", StringComparison.Ordinal)
+            || string.Equals(System.Environment.GetEnvironmentVariable("LWsmf_PROFILE"), "1", StringComparison.Ordinal);
 
         public void RestorePictures(IReadOnlyList<SavedPicture> pictures)
         {
@@ -757,27 +758,25 @@ public partial class GameSessionController : Node
             {
                 ["number"] = picture.Number,
                 ["kind"] = picture.Kind,
-                ["action"] = picture.Action,
-                ["file"] = picture.File,
-                ["text"] = picture.Text,
-                ["anchor"] = picture.Anchor,
             };
-            var args = new Godot.Collections.Array();
-            for (int i = 0; i < picture.Args.Count; i++) args.Add(picture.Args[i]);
-            entry["args"] = args;
-            if (picture.Flags != null)
+            if (!string.IsNullOrEmpty(picture.File)) entry["file"] = picture.File;
+            if (!string.IsNullOrEmpty(picture.Text)) entry["text"] = picture.Text;
+            if (picture.Anchor != 0) entry["anchor"] = picture.Anchor;
+            if (picture.Args.Count > 0) entry["args"] = picture.Args.ToArray();
+            if (picture.Flags != null && picture.Flags.Count > 0)
             {
                 var flags = new Godot.Collections.Dictionary();
                 foreach (KeyValuePair<string, int> flag in picture.Flags) flags[flag.Key] = flag.Value;
                 entry["flags"] = flags;
             }
-            if (picture.Animate != null)
+            if (picture.Animate != null && picture.Animate.Count > 0)
             {
-                var animate = new Godot.Collections.Array();
-                for (int i = 0; i < picture.Animate.Count; i++) animate.Add(picture.Animate[i]);
-                entry["animate"] = animate;
+                entry["animate"] = picture.Animate.ToArray();
             }
-            if (picture.Effects290 is JsonElement effects) entry["effects_290"] = ToGodotJson(effects);
+            if (picture.RollbackEffects290 is Godot.Collections.Dictionary rawEffects)
+                entry["effects_290"] = rawEffects;
+            else if (picture.Effects290 is JsonElement effects)
+                entry["effects_290"] = ToGodotJson(effects);
             return entry;
         }
 
@@ -819,7 +818,11 @@ public partial class GameSessionController : Node
             }
         }
 
-        public IReadOnlyList<SavedPicture> SnapshotPictures()
+        public IReadOnlyList<SavedPicture> SnapshotPictures() => SnapshotPicturesCore(forRollback: false);
+
+        public IReadOnlyList<SavedPicture> SnapshotPicturesForRollback() => SnapshotPicturesCore(forRollback: true);
+
+        private IReadOnlyList<SavedPicture> SnapshotPicturesCore(bool forRollback)
         {
             var result = new List<SavedPicture>();
             if (!TryCallHost("_on_snapshot_pictures", out Variant raw) || raw.VariantType != Variant.Type.Array)
@@ -880,9 +883,18 @@ public partial class GameSessionController : Node
                 }
                 if (entry.TryGetValue("effects_290", out Variant fxVar) && fxVar.VariantType == Variant.Type.Dictionary)
                 {
-                    string fxJson = Godot.Json.Stringify(fxVar);
-                    using var fxDoc = JsonDocument.Parse(fxJson);
-                    saved.Effects290 = fxDoc.RootElement.Clone();
+                    if (forRollback)
+                    {
+                        // Rollback snapshots stay in memory and are discarded on successful loads,
+                        // so preserve the Godot dictionary directly instead of Stringify -> Parse -> Clone.
+                        saved.RollbackEffects290 = fxVar.AsGodotDictionary();
+                    }
+                    else
+                    {
+                        string fxJson = Godot.Json.Stringify(fxVar);
+                        using var fxDoc = JsonDocument.Parse(fxJson);
+                        saved.Effects290 = fxDoc.RootElement.Clone();
+                    }
                 }
                 result.Add(saved);
             }

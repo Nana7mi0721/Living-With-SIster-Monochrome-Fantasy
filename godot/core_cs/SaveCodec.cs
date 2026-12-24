@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Unicode;
 using System.Threading;
 
 namespace Lwsmf.Core;
@@ -200,6 +201,9 @@ public sealed class SavedPicture
     [JsonPropertyName("effects_290")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public JsonElement? Effects290 { get; set; }
+    /// <summary>In-memory presentation payload preserved for rollback snapshots to skip JSON roundtrips.</summary>
+    [JsonIgnore]
+    internal object? RollbackEffects290 { get; set; }
 }
 
 public sealed class SavedAudio
@@ -1329,12 +1333,12 @@ public static class SaveCodec
         if (bytes.Length == 0 || bytes.Length > MaxSaveBytes) return null;
         try
         {
-            _ = StrictUtf8.GetCharCount(bytes);
             if (stripBom && bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
             {
                 bytes = bytes[3..];
                 if (bytes.Length == 0) return null;
             }
+            if (!Utf8.IsValid(bytes)) return null;
             SaveState? parsed = JsonSerializer.Deserialize(bytes, LwsmfJsonContext.SaveIndented.SaveState);
             return FinalizeParsedState(parsed, report, out SaveState? state, out _) ? state : null;
         }

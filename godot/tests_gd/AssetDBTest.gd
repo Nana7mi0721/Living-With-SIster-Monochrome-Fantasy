@@ -401,6 +401,26 @@ func run_suite() -> bool:
 	if str(stats.get("platform", "")) != "android" or int(stats.get("used_bytes", -1)) != 0 or int(stats.get("budget_bytes", -1)) != 16384 or int(stats.get("background_trims", -1)) != 1 or int(stats.get("evictions", -1)) != android_db.evictions:
 		failures.append("memory_stats must expose accurate platform/used/budget/evictions/background_trims: %s" % str(stats))
 
+	# 7b. Low-memory preload circuit breaker suspends background prefetch for 60s and counts pressure events.
+	var cb_db := AssetDB.new(base, AssetDB.MemoryPolicy.new("android", 16384, 0.25, false))
+	cb_db._now_msec_override = 10_000
+	if cb_db.low_memory_count != 0 or cb_db.is_preload_suspended() or not cb_db.can_accept_prefetch():
+		failures.append("fresh AssetDB must start with low_memory_count=0 and preload enabled")
+	cb_db.texture("probe_0.png")
+	cb_db.on_low_memory()
+	if cb_db.low_memory_count != 1 or not cb_db.is_preload_suspended() or cb_db.can_accept_prefetch():
+		failures.append("on_low_memory must increment low_memory_count and suspend prefetch circuit breaker")
+	cb_db.prefetch_texture_async("probe_1.png")
+	cb_db.drain_prefetch_tasks()
+	if cb_db.pending_prefetch_count() != 0:
+		failures.append("prefetch_texture_async must short-circuit while low-memory circuit breaker is open")
+	var cb_stats := cb_db.memory_stats()
+	if int(cb_stats.get("low_memory_count", 0)) != 1 or not bool(cb_stats.get("preload_suspended", false)):
+		failures.append("memory_stats must expose low_memory_count=1 and preload_suspended=true")
+	cb_db._now_msec_override = 10_000 + AssetDB.LOW_MEMORY_PRELOAD_COOLDOWN_MSEC
+	if cb_db.is_preload_suspended() or not cb_db.can_accept_prefetch():
+		failures.append("low-memory circuit breaker must re-enable prefetch after cooldown expires")
+
 	# 8. set_memory_policy syncs hd_enabled and enforces budget immediately; static decode & shared pak reuse.
 	var policy_db := AssetDB.new(base, AssetDB.MemoryPolicy.new("desktop", 16384, 1.0, true))
 	policy_db.set_memory_policy(AssetDB.MemoryPolicy.new("android", 16384, 0.25, false))

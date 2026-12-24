@@ -1,6 +1,7 @@
 package com.lwsmf.remake.importer
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ContentValues
@@ -228,6 +229,25 @@ internal data class TargetFrameRatePlan(
     val surfaceFrameRate: Float,
 )
 
+internal data class AndroidMemorySnapshot(
+    val availMem: Long,
+    val totalMem: Long,
+    val threshold: Long,
+    val lowMemory: Boolean,
+)
+
+internal object AndroidMemoryInfoHelper {
+    fun formatJson(snapshot: AndroidMemorySnapshot): String {
+        val obj = JSONObject().apply {
+            put("availMem", snapshot.availMem.coerceAtLeast(0L))
+            put("totalMem", snapshot.totalMem.coerceAtLeast(0L))
+            put("threshold", snapshot.threshold.coerceAtLeast(0L))
+            put("lowMemory", snapshot.lowMemory)
+        }
+        return obj.toString()
+    }
+}
+
 internal object AndroidDisplayRefreshHelper {
     const val REFRESH_TOLERANCE_HZ = 1.5f
     private const val RATE_DEDUP_EPSILON_HZ = 0.15f
@@ -442,6 +462,28 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
             }
         }
         return null
+    }
+
+    @UsedByGodot
+    fun getMemoryInfo(): String {
+        return runCatching {
+            val currentActivity = activity
+            if (!isActivityUsable(currentActivity)) {
+                return@runCatching "{}"
+            }
+            val am = currentActivity!!.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                ?: return@runCatching "{}"
+            val memInfo = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(memInfo)
+            AndroidMemoryInfoHelper.formatJson(
+                AndroidMemorySnapshot(
+                    availMem = memInfo.availMem,
+                    totalMem = memInfo.totalMem,
+                    threshold = memInfo.threshold,
+                    lowMemory = memInfo.lowMemory,
+                ),
+            )
+        }.getOrElse { "{}" }
     }
 
     @UsedByGodot

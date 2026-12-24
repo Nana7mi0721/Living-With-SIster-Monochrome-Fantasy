@@ -192,4 +192,33 @@ class AndroidDisplayRefreshHelperTest {
         )
         assertTrue(appliedLegacy)
     }
+
+    @Test
+    fun androidMemoryInfoHelperFormatsBoundedJsonSnapshot() {
+        val json = AndroidMemoryInfoHelper.formatJson(
+            AndroidMemorySnapshot(
+                availMem = 2_147_483_648L,
+                totalMem = 12_884_901_888L,
+                threshold = 268_435_456L,
+                lowMemory = true,
+            ),
+        )
+        assertTrue(json.contains("\"availMem\":2147483648"))
+        assertTrue(json.contains("\"totalMem\":12884901888"))
+        assertTrue(json.contains("\"threshold\":268435456"))
+        assertTrue(json.contains("\"lowMemory\":true"))
+
+        val clamped = AndroidMemoryInfoHelper.formatJson(
+            AndroidMemorySnapshot(
+                availMem = -10L,
+                totalMem = -20L,
+                threshold = -1L,
+                lowMemory = false,
+            ),
+        )
+        assertTrue(clamped.contains("\"availMem\":0"))
+        assertTrue(clamped.contains("\"totalMem\":0"))
+        assertTrue(clamped.contains("\"threshold\":0"))
+        assertTrue(clamped.contains("\"lowMemory\":false"))
+    }
 }

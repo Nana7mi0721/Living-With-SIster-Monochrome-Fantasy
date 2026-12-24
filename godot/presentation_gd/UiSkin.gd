@@ -192,7 +192,7 @@ static func _find_retail_font_path(include_env: bool = true) -> String:
 	var exe_dir := OS.get_executable_path().get_base_dir()
 	var user_root := ProjectSettings.globalize_path("user://")
 	var data_root := pkg_root.path_join("work/all").simplify_path()
-	var dirs := [
+	var raw_dirs: Array[String] = [
 		data_root,
 		data_root.path_join("Data"),
 		pkg_root,
@@ -200,13 +200,26 @@ static func _find_retail_font_path(include_env: bool = true) -> String:
 		res_root.path_join("Data"),
 		exe_dir.path_join("Data"),
 		exe_dir.path_join("work/all"),
-		pkg_root.path_join("work/out/retail_pairing/game").simplify_path(),
 		exe_dir,
 		res_root,
 		res_root.path_join("work/all"),
 		user_root,
 		user_root.path_join("Data"),
 	]
+	if OS.has_feature("editor"):
+		raw_dirs.insert(7, pkg_root.path_join("work/out/retail_pairing/game").simplify_path())
+	var dirs: Array[String] = []
+	var seen_dirs: Dictionary = {}
+	for raw_d in raw_dirs:
+		if raw_d.is_empty():
+			continue
+		var norm_d := raw_d.simplify_path()
+		var key_d := norm_d.to_lower() if OS.has_feature("windows") else norm_d
+		if seen_dirs.has(key_d):
+			continue
+		seen_dirs[key_d] = true
+		if DirAccess.dir_exists_absolute(norm_d):
+			dirs.append(norm_d)
 	for d in dirs:
 		for name in ["Lolita.ttf", "LOLITA.TTF", "lolita.ttf"]:
 			candidates.append(d.path_join(name))
@@ -214,8 +227,6 @@ static func _find_retail_font_path(include_env: bool = true) -> String:
 		if not p.is_empty() and FileAccess.file_exists(p):
 			return p
 	for d in dirs:
-		if d.is_empty() or not DirAccess.dir_exists_absolute(d):
-			continue
 		var dir := DirAccess.open(d)
 		if dir == null:
 			continue

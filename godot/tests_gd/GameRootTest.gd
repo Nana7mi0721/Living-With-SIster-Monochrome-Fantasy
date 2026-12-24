@@ -1044,6 +1044,7 @@ func _ready() -> void:
 	_test_save_page_quick_buttons_and_quickload_status(script, failures)
 	_test_load_curtain_and_visible_scene_detection(script, failures)
 	_test_curtain_modal_restore_guard_and_prefetch_queue(script, failures)
+	_test_accumulator_flight_folding_and_android_memory_diagnostics(script, failures)
 
 	if failures.is_empty():
 		print("GAME_ROOT_TEST_OK")
@@ -5814,5 +5815,81 @@ func _test_curtain_modal_restore_guard_and_prefetch_queue(script: GDScript, fail
 	if root.assets.has_pending_prefetches():
 		failures.append("clean AssetDB must report has_pending_prefetches() == false")
 
+	remove_child(root)
+	root.queue_free()
+
+
+func _test_accumulator_flight_folding_and_android_memory_diagnostics(script: GDScript, failures: Array[String]) -> void:
+	# 1. Fixed 60 Hz accumulator exact 1/N snap (1/60, 1/90, 1/120) accumulates zero drift over long runs.
+	for case_cfg in [
+		{"name": "60Hz", "dt": 1.0 / 60.0, "ticks": 6000, "expected_steps": 6000},
+		{"name": "90Hz", "dt": 1.0 / 90.0, "ticks": 9000, "expected_steps": 6000},
+		{"name": "120Hz", "dt": 1.0 / 120.0, "ticks": 12000, "expected_steps": 6000},
+	]:
+		var acc := 0.0
+		var total_steps := 0
+		var total_dropped := 0
+		var dt := float(case_cfg["dt"])
+		for _i in range(int(case_cfg["ticks"])):
+			var res: Dictionary = script.step_fixed_accumulator(acc, dt, 4)
+			acc = float(res["accumulator"])
+			total_steps += int(res["steps"])
+			total_dropped += int(res["dropped"])
+		if total_steps != int(case_cfg["expected_steps"]) or total_dropped != 0 or acc > 1e-11:
+			failures.append("60Hz accumulator %s drifted: steps=%d expected=%d dropped=%d rem=%.15f" % [
+				str(case_cfg["name"]), total_steps, int(case_cfg["expected_steps"]), total_dropped, acc
+			])
+
+	# Anti-spiral cap maxSteps=4 clamps large stalls and reports DroppedSteps accurately.
+	var stall_res: Dictionary = script.step_fixed_accumulator(0.0, 0.5, 4)
+	if int(stall_res["steps"]) != 4 or int(stall_res["dropped"]) != 26:
+		failures.append("60Hz accumulator 0.5s stall expected steps=4 dropped=26 (got %s)" % str(stall_res))
+
+	# 2. CrashFlightRecorder folds consecutive identical entries while preserving redaction and ring cap.
+	var fold_dir := ProjectSettings.globalize_path("user://flight_fold_test")
+	DirAccess.make_dir_recursive_absolute(fold_dir)
+	var fold_log := fold_dir.path_join("flight_recorder.log")
+	var fold_crash := fold_dir.path_join("last_crash_flight.log")
+	var rec := _CrashFlightRecorder.new(fold_log, fold_crash)
+	rec.begin_session(false)
+	rec.record("WARN_SPAM", "failed open C:\\Users\\secret_user\\save.json", null, false)
+	rec.record("WARN_SPAM", "failed open C:\\Users\\secret_user\\save.json", null, false)
+	rec.record("WARN_SPAM", "failed open C:\\Users\\secret_user\\save.json", null, false)
+	if rec.entry_count() != 1:
+		failures.append("consecutive identical flight logs must fold into 1 entry (got %d)" % rec.entry_count())
+	var folded_entries := rec.entries()
+	if folded_entries.is_empty() or not folded_entries[0].contains("同上再重复 2 次") or folded_entries[0].contains("secret_user"):
+		failures.append("folded flight entry must contain repeat count and redact paths (got %s)" % str(folded_entries))
+	rec.record("OTHER_EVENT", "distinct", null, false)
+	rec.record("WARN_SPAM", "failed open C:\\Users\\secret_user\\save.json", null, false)
+	if rec.entry_count() != 3:
+		failures.append("non-consecutive identical flight log must start a new entry (got %d)" % rec.entry_count())
+	rec.flush_to_disk()
+	var disk_txt := FileAccess.get_file_as_string(fold_log)
+	if not disk_txt.contains("同上再重复 2 次") or disk_txt.contains("secret_user"):
+		failures.append("flushed flight log must keep folded repeat suffix and redaction")
+
+	# 3. Android on-demand getMemoryInfo, mobile heartbeat, low_memory_count, and dropped_steps diagnostics.
+	var root := Control.new()
+	root.set_script(script)
+	add_child(root)
+	var mem_stub_script := GDScript.new()
+	mem_stub_script.source_code = (
+		"extends RefCounted\n"
+		+ "func getSupportedRefreshRates() -> PackedFloat32Array:\n\treturn PackedFloat32Array([120.0, 60.0])\n"
+		+ "func setTargetFrameRate(_fps: int) -> bool:\n\treturn true\n"
+		+ "func getMemoryInfo() -> String:\n\treturn \"{\\\"availMem\\\":2147483648,\\\"totalMem\\\":12884901888,\\\"threshold\\\":268435456,\\\"lowMemory\\\":false}\"\n"
+	)
+	mem_stub_script.reload()
+	root._prefs.platform_kind_override = "android"
+	root._prefs.android_plugin_override = mem_stub_script.new()
+	root.dropped_steps = 7
+	root.assets.on_low_memory()
+	var hb_line: String = str(root._record_mobile_heartbeat())
+	if not hb_line.contains("[HEARTBEAT]") or not hb_line.contains("low_mem=1") or not hb_line.contains("dropped_steps=7") or not hb_line.contains("android_mem=2048/12288MiB"):
+		failures.append("mobile heartbeat must record low_mem, dropped_steps, and Android memory info (got %s)" % hb_line)
+	var diag: String = str(root.build_diagnostics_report())
+	if not diag.contains("dropped_steps=7") or not diag.contains("low_memory_count:1") or not diag.contains("android_memory=avail:2147483648"):
+		failures.append("build_diagnostics_report must include dropped_steps, low_memory_count, and android_memory")
 	remove_child(root)
 	root.queue_free()

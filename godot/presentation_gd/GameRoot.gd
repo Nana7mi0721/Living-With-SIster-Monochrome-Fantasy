@@ -4,10 +4,13 @@ extends Control
 ## audio, and input routing.
 
 const STEP := 1.0 / 60.0
+const ACCUMULATOR_SNAP_EPSILON := 1e-12
+const DEFAULT_MAX_STEPS := 4
 const MAX_STEPS_PER_FRAME := 8
 const MAX_TRANSITION_FREEZE_FRAMES := 180
 const MAX_LOAD_CURTAIN_FRAMES := 30
-const LOAD_CURTAIN_FADE_FRAMES := 6
+const LOAD_CURTAIN_FADE_FRAMES := 1
+const MOBILE_HEARTBEAT_INTERVAL_SEC := 45.0
 const SetupWizardScript := preload("res://presentation_gd/SetupWizard.gd")
 const MobileDataBootstrapScript := preload("res://presentation_gd/MobileDataBootstrap.gd")
 const BootSplashOverlayScript := preload("res://presentation_gd/BootSplashOverlay.gd")
@@ -159,7 +162,10 @@ class EmpiricalBlankTracker extends RefCounted:
 		return true
 
 var PROF := {}
-var _profile_enabled := OS.get_environment("LWsmf_PROFILE") == "1"
+var _profile_enabled := OS.get_environment("LWSMF_PROFILE") == "1" or OS.get_environment("LWsmf_PROFILE") == "1"
+var dropped_steps: int = 0
+var _mobile_heartbeat_timer: float = 0.0
+var _low_memory_events: int = 0
 var vm: VmController
 var session: GameSessionController
 var map_view: MapLayer
@@ -385,6 +391,17 @@ func _start_game(staged: bool = false) -> void:
 		flight_recorder = _CrashFlightRecorder.new()
 		flight_recorder.begin_session(true)
 	_init_mod_vfs()
+	# Start pure-managed programs.json + database.json preload on background threads before
+	# AssetDB scans disk/packs and Godot builds the UI tree.
+	vm = VmController.new()
+	vm.StrictMode = true
+	_vm_has_wait_key_input = vm.has_method("IsWaitingForKeyInput")
+	vm.QueuePictureSignals = true
+	vm.name = "Vm"
+	vm.SetModVfs(mod_vfs)
+	vm.SetModCacheDir(AppPaths.mods_dir().path_join(".cache"))
+	if mod_vfs == null or not bool(mod_vfs.get("HasActiveScriptOverrides")):
+		vm.BeginBackgroundBootPreload("")
 	# The Mod VFS is bound at construction so the asset indexes are built once.
 	assets = AssetDB.new("", null, null, "", mod_vfs)
 	assets.mod_asset_fallback.connect(_on_mod_asset_fallback)
@@ -481,17 +498,18 @@ func _start_game(staged: bool = false) -> void:
 	choice.chosen.connect(_on_choice_chosen)
 	message.confirm_requested.connect(_on_message_confirm)
 
-	vm = VmController.new()
-	vm.StrictMode = true
-	_vm_has_wait_key_input = vm.has_method("IsWaitingForKeyInput")
-	# Drain Picture() through TakePicturesJson to avoid cross-language Variant payload churn.
-	vm.QueuePictureSignals = true
-	vm.name = "Vm"
+	if vm == null:
+		vm = VmController.new()
+		vm.StrictMode = true
+		_vm_has_wait_key_input = vm.has_method("IsWaitingForKeyInput")
+		# Drain Picture() through TakePicturesJson to avoid cross-language Variant payload churn.
+		vm.QueuePictureSignals = true
+		vm.name = "Vm"
+		vm.SetModVfs(mod_vfs)
+		vm.SetModCacheDir(AppPaths.mods_dir().path_join(".cache"))
 	vm.SetKeyStateProvider(self, "_key_state")
 	vm.SetPictureStateProvider(self, "_picture_state")
 	vm.SetMediaPak(assets.media_pak)
-	vm.SetModVfs(mod_vfs)
-	vm.SetModCacheDir(AppPaths.mods_dir().path_join(".cache"))
 	vm.SetAssetRoot(assets.root_dir)
 	add_child(vm)
 
@@ -568,7 +586,6 @@ func _start_game(staged: bool = false) -> void:
 		return
 	phase = session.Phase
 	_record_flight("BOOT_COMPLETE", "phase=%s" % phase)
-	_refresh_bg_resume_banner_on_title()
 	_clear_mod_safe_boot_marker()
 	_check_faulted_mod_fonts()
 	if overlays != null and session != null:
@@ -584,8 +601,19 @@ func _start_game(staged: bool = false) -> void:
 	else:
 		_maybe_show_script_mod_hint_toast()
 	if _boot_splash != null:
-		_boot_splash.call("set_progress", 1.0)
+		# Snap reveal bar to 100% immediately so boot completion never stalls behind catch-up animation.
+		_boot_splash.call("set_progress", 1.0, true)
+	call_deferred("_on_title_first_frame_idle")
 	call_deferred("_on_startup_import_init")
+
+
+func _on_title_first_frame_idle() -> void:
+	_refresh_bg_resume_banner_on_title()
+	if session != null and session.has_method("WarmMapTilesAsync"):
+		var tiles_path := AppPaths.package_root().path_join("game_data/map_tiles.json").simplify_path()
+		session.call("WarmMapTilesAsync", tiles_path)
+	if vm != null and vm.has_method("WarmDeferredMapsAsync"):
+		vm.call("WarmDeferredMapsAsync", "")
 
 
 func _probe_shift_key_held() -> bool:
@@ -853,6 +881,60 @@ func is_idle_throttled() -> bool:
 	return _idle_throttle_active
 
 
+static func step_fixed_accumulator(acc: float, delta: float, step_budget: int = DEFAULT_MAX_STEPS) -> Dictionary:
+	var max_steps := maxi(1, step_budget)
+	var next_acc := acc + maxf(delta, 0.0)
+	var steps := 0
+	# Snap exact 1/60, 1/90, and 1/120 refresh fractions within 1e-12 s so long high-FPS
+	# runs accumulate zero ULP drift.
+	while next_acc + ACCUMULATOR_SNAP_EPSILON >= STEP and steps < max_steps:
+		next_acc -= STEP
+		if next_acc < ACCUMULATOR_SNAP_EPSILON:
+			next_acc = 0.0
+		steps += 1
+	var dropped := 0
+	if next_acc + ACCUMULATOR_SNAP_EPSILON >= STEP:
+		dropped = int(floor((next_acc + ACCUMULATOR_SNAP_EPSILON) / STEP))
+		next_acc = fmod(next_acc, STEP)
+		if next_acc < ACCUMULATOR_SNAP_EPSILON or absf(next_acc - STEP) < ACCUMULATOR_SNAP_EPSILON:
+			next_acc = 0.0
+	return {
+		"steps": steps,
+		"accumulator": next_acc,
+		"dropped": dropped,
+	}
+
+
+func dropped_step_count() -> int:
+	return dropped_steps
+
+
+func _format_android_memory_fragment(mem: Dictionary) -> String:
+	if mem.is_empty():
+		return ""
+	var avail_mb := float(int(mem.get("availMem", 0))) / (1024.0 * 1024.0)
+	var total_mb := float(int(mem.get("totalMem", 0))) / (1024.0 * 1024.0)
+	var thresh_mb := float(int(mem.get("threshold", 0))) / (1024.0 * 1024.0)
+	var low_flag := bool(mem.get("lowMemory", false))
+	return " android_mem=%.0f/%.0fMiB(thr=%.0fMiB,low=%s)" % [avail_mb, total_mb, thresh_mb, str(low_flag)]
+
+
+func _record_mobile_heartbeat() -> String:
+	var map_id: int = int(session.MapId) if session != null else -1
+	var low_mem_cnt: int = assets.low_memory_count if assets != null else _low_memory_events
+	var android_mem := _prefs.query_android_memory_info()
+	var detail := "phase=%s map=%d low_mem=%d dropped_steps=%d%s" % [
+		phase,
+		map_id,
+		low_mem_cnt,
+		dropped_steps,
+		_format_android_memory_fragment(android_mem),
+	]
+	if flight_recorder != null:
+		return flight_recorder.record("HEARTBEAT", detail, assets, true)
+	return detail
+
+
 func _process(delta: float) -> void:
 	if overlays != null:
 		overlays.tick_toast()
@@ -880,20 +962,20 @@ func _process(delta: float) -> void:
 		if frames < 1:
 			advance_frame()
 	else:
-		# Scale catch-up by the active fps cap so 60Hz logic stays aligned with audio.
+		# Keep maxSteps=4 for >=30 fps anti-spiral protection while allowing 15/10 fps throttle to stay aligned with audio.
 		var fps := maxi(1, mini(target_fps(), IDLE_THROTTLE_FPS) if _idle_throttle_active else target_fps())
 		if not _window_focused and not _is_headless() and Engine.max_fps > 0:
 			fps = maxi(1, mini(fps, Engine.max_fps))
-		var step_budget := clampi(maxi(2, ceili(60.0 / float(fps)) * 2), 2, MAX_STEPS_PER_FRAME)
-		_accumulator = minf(_accumulator + minf(delta, STEP * float(step_budget)), STEP * float(step_budget + 1))
-		var guard := 0
-		var deferring_render := _stage_has_defer_render and stage != null and _accumulator >= STEP * 2.0
+		var step_budget := DEFAULT_MAX_STEPS if fps >= 30 else clampi(ceili(60.0 / float(fps)) * 2, DEFAULT_MAX_STEPS, MAX_STEPS_PER_FRAME)
+		var step_res := step_fixed_accumulator(_accumulator, delta, step_budget)
+		_accumulator = float(step_res["accumulator"])
+		var steps_to_run := int(step_res["steps"])
+		dropped_steps += int(step_res["dropped"])
+		var deferring_render := _stage_has_defer_render and stage != null and steps_to_run >= 2
 		if deferring_render:
 			stage.set_defer_render(true)
-		while _accumulator >= STEP and guard < step_budget:
-			_accumulator -= STEP
+		for _step_idx in range(steps_to_run):
 			advance_frame()
-			guard += 1
 		if deferring_render and stage != null:
 			stage.set_defer_render(false)
 	if stage != null and stage.is_visual_interpolation_enabled():
@@ -933,6 +1015,11 @@ func _process(delta: float) -> void:
 		if OS.low_processor_usage_mode != want_low_proc:
 			OS.low_processor_usage_mode = want_low_proc
 		_step_idle_throttle(delta)
+		if _prefs.is_mobile_effective() and not _idle_throttle_active:
+			_mobile_heartbeat_timer += maxf(0.0, delta)
+			if _mobile_heartbeat_timer >= MOBILE_HEARTBEAT_INTERVAL_SEC:
+				_mobile_heartbeat_timer = 0.0
+				_record_mobile_heartbeat()
 	if not _idle_throttle_active and audio != null:
 		_audio_reconcile_timer += maxf(0.0, delta)
 		if _audio_reconcile_timer >= AUDIO_RECONCILE_POLL_SEC:
@@ -2148,6 +2235,7 @@ func _notification(what: int) -> void:
 			Engine.max_fps = 10
 		return
 	if what == NOTIFICATION_OS_MEMORY_WARNING:
+		_low_memory_events += 1
 		if audio != null:
 			audio.trim_for_memory_pressure()
 		if stage != null:
@@ -2156,7 +2244,13 @@ func _notification(what: int) -> void:
 		if assets != null:
 			assets.on_low_memory()
 		_trim_managed_memory(true)
-		_record_flight("OS_MEMORY_WARNING", "phase=%s" % phase)
+		var low_mem_cnt: int = assets.low_memory_count if assets != null else _low_memory_events
+		var android_mem := _prefs.query_android_memory_info()
+		_record_flight("OS_MEMORY_WARNING", "phase=%s count=%d%s" % [
+			phase,
+			low_mem_cnt,
+			_format_android_memory_fragment(android_mem),
+		])
 		return
 	if what == NOTIFICATION_APPLICATION_RESUMED:
 		_restore_render_and_tree()
@@ -3122,12 +3216,12 @@ func dump_diagnostic_snapshot(write_file: bool = true) -> String:
 		"[Font] %s" % UiSkin.font_status(),
 		"[Mods] mounted=%d files=%d profile=%s safe_boot=%s" % [mod_mounted, mod_files, mod_profile, str(_safe_boot_triggered)],
 		"[Assets] misses=%d paths=[%s]" % [miss_count, miss_list],
-		"[AssetDB] used_bytes=%d budget_bytes=%d evictions=%d background_trims=%d" % [
-			asset_used, asset_budget, asset_evictions, asset_bg_trims
+		"[AssetDB] used_bytes=%d budget_bytes=%d evictions=%d background_trims=%d low_memory_count=%d" % [
+			asset_used, asset_budget, asset_evictions, asset_bg_trims, int(asset_stats.get("low_memory_count", _low_memory_events))
 		],
 		"[SaveAudit] %s" % save_audit,
-		"[VM] phase=%s frames=%d modal=%s leader=%s instances=%s" % [
-			phase, frames, str(_modal_window_open()), leader_text, inst_summary
+		"[VM] phase=%s frames=%d dropped_steps=%d modal=%s leader=%s instances=%s" % [
+			phase, frames, dropped_steps, str(_modal_window_open()), leader_text, inst_summary
 		],
 		"[Input] hover=%s left=%s right=%s suppressed=%s click_latch=%s" % [
 			ptr_pos, ptr_pressed, right_pressed, suppressed, click_latched
@@ -3282,9 +3376,10 @@ func build_diagnostics_report() -> String:
 		_prefs.raw_screen_refresh_rate_hz(),
 		",".join(supported_hz_parts),
 	])
-	lines.append("phase=%s frames=%d faulted=%s reason=%s" % [
+	lines.append("phase=%s frames=%d dropped_steps=%d faulted=%s reason=%s" % [
 		phase,
 		frames,
+		dropped_steps,
 		str(faulted),
 		vm.FaultReason if vm != null else "",
 	])
@@ -3299,7 +3394,7 @@ func build_diagnostics_report() -> String:
 	])
 	lines.append("instances=%s" % (session.DescribeInstances() if session != null else "none"))
 	lines.append("save_audit=%s loaded_from_backup=%s" % [save_audit, str(from_backup)])
-	lines.append("assetdb=platform:%s used:%d budget:%d cached:%d long_audio:%d evictions:%d bg_trims:%d prefetch_hits:%d" % [
+	lines.append("assetdb=platform:%s used:%d budget:%d cached:%d long_audio:%d evictions:%d bg_trims:%d prefetch_hits:%d low_memory_count:%d preload_suspended:%s" % [
 		str(asset_stats.get("platform", "desktop")),
 		int(asset_stats.get("used_bytes", 0)),
 		int(asset_stats.get("budget_bytes", 0)),
@@ -3308,7 +3403,17 @@ func build_diagnostics_report() -> String:
 		int(asset_stats.get("evictions", 0)),
 		int(asset_stats.get("background_trims", 0)),
 		int(asset_stats.get("prefetch_hits", 0)),
+		int(asset_stats.get("low_memory_count", _low_memory_events)),
+		str(bool(asset_stats.get("preload_suspended", false))),
 	])
+	var diag_android_mem := _prefs.query_android_memory_info()
+	if not diag_android_mem.is_empty():
+		lines.append("android_memory=avail:%d total:%d threshold:%d low_memory:%s" % [
+			int(diag_android_mem.get("availMem", 0)),
+			int(diag_android_mem.get("totalMem", 0)),
+			int(diag_android_mem.get("threshold", 0)),
+			str(bool(diag_android_mem.get("lowMemory", false))),
+		])
 	lines.append("font=%s" % UiSkin.font_status())
 	var mod_count := int(mod_vfs.get("MountedModCount")) if mod_vfs != null else 0
 	var mod_profile := str(mod_vfs.get("ScriptProfileHash")) if mod_vfs != null else ""

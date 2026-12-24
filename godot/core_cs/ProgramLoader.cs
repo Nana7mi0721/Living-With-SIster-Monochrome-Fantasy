@@ -3,6 +3,7 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
+using System.Threading.Tasks;
 
 namespace Lwsmf.Core;
 
@@ -19,6 +20,7 @@ public static class ProgramLoader
         public string File = "";
         public MapDefinition Definition = null!;
         public List<Program> Events = new();
+        public bool EventsDeferred;
     }
 
     private sealed class CachedPrograms
@@ -27,9 +29,12 @@ public static class ProgramLoader
         public DateTime WriteTimeUtc;
         public Dictionary<int, Program> CommonEvents = new();
         public List<ParsedMap> Maps = new();
+        public bool HasDeferredMaps;
     }
 
     private static readonly Dictionary<string, CachedPrograms> Artifacts =
+        new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+    private static readonly Dictionary<string, Task<CachedPrograms?>> InFlightFullLoads =
         new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     private static readonly object CacheLock = new();
     private static ModProgramOverlay? _modOverlay;
@@ -191,7 +196,39 @@ public static class ProgramLoader
 
     public static bool Exists(string jsonPath) => JsonArtifactIo.ResolvePath(jsonPath) != null;
 
-    private static CachedPrograms? LoadArtifact(string jsonPath)
+    /// <summary>
+    /// Fast cold-boot preload: parses common events and TitleMap.mps immediately while deferring
+    /// event materialization for gameplay maps until idle warmup or first map entry.
+    /// </summary>
+    public static Dictionary<int, Program> PreloadCommonEventsForBoot(string jsonPath)
+    {
+        ModProgramOverlay? overlay;
+        lock (CacheLock) overlay = _modOverlay;
+        if (overlay?.CommonEvents != null)
+            return new Dictionary<int, Program>(overlay.CommonEvents);
+        CachedPrograms? artifact = LoadArtifact(jsonPath, deferNonTitleMaps: true);
+        return artifact != null
+            ? new Dictionary<int, Program>(artifact.CommonEvents)
+            : new Dictionary<int, Program>();
+    }
+
+    /// <summary>
+    /// Materializes deferred gameplay maps in the background so the first save-load or new-game
+    /// transition finds SampleMapA.mps already parsed in the shared cache.
+    /// </summary>
+    public static bool WarmDeferredMaps(string jsonPath)
+    {
+        string? key = JsonArtifactIo.ResolvePath(jsonPath);
+        if (key == null) return false;
+        lock (CacheLock)
+        {
+            if (Artifacts.TryGetValue(key, out CachedPrograms? cached) && !cached.HasDeferredMaps)
+                return true;
+        }
+        return LoadArtifact(jsonPath, deferNonTitleMaps: false) != null;
+    }
+
+    private static CachedPrograms? LoadArtifact(string jsonPath, bool deferNonTitleMaps = false)
     {
         try
         {
@@ -202,52 +239,86 @@ public static class ProgramLoader
 
             long fileLength = info.Length;
             DateTime writeTimeUtc = info.LastWriteTimeUtc;
+            Task<CachedPrograms?>? sharedTask = null;
+            TaskCompletionSource<CachedPrograms?>? ownedTcs = null;
+
             lock (CacheLock)
             {
                 if (Artifacts.TryGetValue(key, out var cached))
                 {
                     if (cached.Length == fileLength && cached.WriteTimeUtc == writeTimeUtc)
                     {
-                        return cached;
+                        if (deferNonTitleMaps || !cached.HasDeferredMaps)
+                            return cached;
                     }
-                    Artifacts.Remove(key);
+                    else
+                    {
+                        Artifacts.Remove(key);
+                    }
+                }
+                if (!deferNonTitleMaps)
+                {
+                    if (InFlightFullLoads.TryGetValue(key, out sharedTask))
+                    {
+                        // Join the single in-flight full parse instead of decompressing programs.json twice.
+                    }
+                    else
+                    {
+                        ownedTcs = new TaskCompletionSource<CachedPrograms?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        InFlightFullLoads[key] = ownedTcs.Task;
+                    }
                 }
             }
 
-            var commonEvents = new Dictionary<int, Program>(512);
-            var maps = new List<ParsedMap>(16);
+            if (sharedTask != null)
+            {
+                return sharedTask.GetAwaiter().GetResult();
+            }
+
             try
             {
-                using Stream stream = JsonArtifactIo.OpenReadStream(key);
-                var reader = new Utf8StreamJsonReader(stream);
-                try
+                CachedPrograms? parsed = ParseArtifactFromDisk(key, jsonPath, fileLength, writeTimeUtc, deferNonTitleMaps);
+                if (parsed != null)
                 {
-                    ParseRootStreaming(ref reader, commonEvents, maps);
+                    lock (CacheLock)
+                    {
+                        // Never downgrade a fully materialized cache entry back to a deferred-maps entry.
+                        if (!Artifacts.TryGetValue(key, out CachedPrograms? existing)
+                            || existing.Length != fileLength
+                            || existing.WriteTimeUtc != writeTimeUtc
+                            || existing.HasDeferredMaps
+                            || !parsed.HasDeferredMaps)
+                        {
+                            Artifacts[key] = parsed;
+                        }
+                        else
+                        {
+                            parsed = existing;
+                        }
+                    }
                 }
-                finally
+                ownedTcs?.TrySetResult(parsed);
+                return parsed;
+            }
+            catch
+            {
+                ownedTcs?.TrySetResult(null);
+                throw;
+            }
+            finally
+            {
+                if (ownedTcs != null)
                 {
-                    reader.Dispose();
+                    lock (CacheLock)
+                    {
+                        if (InFlightFullLoads.TryGetValue(key, out Task<CachedPrograms?>? current)
+                            && ReferenceEquals(current, ownedTcs.Task))
+                        {
+                            InFlightFullLoads.Remove(key);
+                        }
+                    }
                 }
             }
-            catch (StreamDecompressException ex)
-            {
-                Console.Error.WriteLine($"[ProgramLoader] failed to decompress {SafeLogFileName(key, "programs.json")}: {ex.InnerException?.GetType().Name ?? nameof(InvalidDataException)}");
-                return null;
-            }
-
-            var parsed = new CachedPrograms
-            {
-                Length = fileLength,
-                WriteTimeUtc = writeTimeUtc,
-                CommonEvents = commonEvents,
-                Maps = maps
-            };
-
-            lock (CacheLock)
-            {
-                Artifacts[key] = parsed;
-            }
-            return parsed;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException
                                    or FormatException or InvalidOperationException or KeyNotFoundException
@@ -256,6 +327,54 @@ public static class ProgramLoader
             Console.Error.WriteLine($"[ProgramLoader] failed to read {SafeLogFileName(jsonPath, "programs.json")}: {ex.GetType().Name}");
             return null;
         }
+    }
+
+    private static CachedPrograms? ParseArtifactFromDisk(
+        string key,
+        string jsonPath,
+        long fileLength,
+        DateTime writeTimeUtc,
+        bool deferNonTitleMaps)
+    {
+        var commonEvents = new Dictionary<int, Program>(512);
+        var maps = new List<ParsedMap>(16);
+        try
+        {
+            using Stream stream = JsonArtifactIo.OpenReadStream(key);
+            var reader = new Utf8StreamJsonReader(stream);
+            try
+            {
+                ParseRootStreaming(ref reader, commonEvents, maps, deferNonTitleMaps);
+            }
+            finally
+            {
+                reader.Dispose();
+            }
+        }
+        catch (StreamDecompressException ex)
+        {
+            Console.Error.WriteLine($"[ProgramLoader] failed to decompress {SafeLogFileName(key, "programs.json")}: {ex.InnerException?.GetType().Name ?? nameof(InvalidDataException)}");
+            return null;
+        }
+
+        bool hasDeferredMaps = false;
+        for (int i = 0; i < maps.Count; i++)
+        {
+            if (maps[i].EventsDeferred)
+            {
+                hasDeferredMaps = true;
+                break;
+            }
+        }
+
+        return new CachedPrograms
+        {
+            Length = fileLength,
+            WriteTimeUtc = writeTimeUtc,
+            CommonEvents = commonEvents,
+            Maps = maps,
+            HasDeferredMaps = hasDeferredMaps
+        };
     }
 
     private sealed class StreamDecompressException : Exception
@@ -512,7 +631,8 @@ public static class ProgramLoader
     private static void ParseRootStreaming(
         ref Utf8StreamJsonReader reader,
         Dictionary<int, Program> commonEvents,
-        List<ParsedMap> maps)
+        List<ParsedMap> maps,
+        bool deferNonTitleMaps = false)
     {
         if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
             throw new JsonException("Expected root JSON object.");
@@ -552,7 +672,7 @@ public static class ProgramLoader
                 {
                     while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
                     {
-                        maps.Add(ParseMapEntryStreaming(ref reader, scratch));
+                        maps.Add(ParseMapEntryStreaming(ref reader, scratch, deferNonTitleMaps));
                     }
                     if (reader.TokenType != JsonTokenType.EndArray)
                         throw new JsonException("Unexpected EOF inside maps array.");
@@ -893,7 +1013,17 @@ public static class ProgramLoader
         return prog;
     }
 
-    private static ParsedMap ParseMapEntryStreaming(ref Utf8StreamJsonReader reader, StreamingParseScratch scratch)
+    private static bool IsTitleMapFile(string mapFile)
+    {
+        if (string.IsNullOrEmpty(mapFile)) return false;
+        string leaf = Path.GetFileName(mapFile.Replace('\\', '/'));
+        return string.Equals(leaf, "TitleMap.mps", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static ParsedMap ParseMapEntryStreaming(
+        ref Utf8StreamJsonReader reader,
+        StreamingParseScratch scratch,
+        bool deferNonTitleMaps = false)
     {
         if (reader.TokenType != JsonTokenType.StartObject)
             throw new InvalidOperationException("Expected map JSON object.");
@@ -904,6 +1034,7 @@ public static class ProgramLoader
         int width = 0;
         int height = 0;
         int tilesetId = 0;
+        bool eventsDeferred = false;
         var mapEvents = new List<MapEventDef>();
         var rawEvents = new List<Program>();
         var byId = new Dictionary<int, MapEventDef>();
@@ -949,7 +1080,20 @@ public static class ProgramLoader
                 mapEvents.Clear();
                 rawEvents.Clear();
                 byId.Clear();
-                if (reader.TokenType == JsonTokenType.StartArray)
+                eventsDeferred = false;
+                if (deferNonTitleMaps && !string.IsNullOrEmpty(mapFile) && !IsTitleMapFile(mapFile))
+                {
+                    if (reader.TokenType == JsonTokenType.StartArray)
+                    {
+                        reader.SkipValue();
+                        eventsDeferred = true;
+                    }
+                    else
+                    {
+                        reader.SkipValue();
+                    }
+                }
+                else if (reader.TokenType == JsonTokenType.StartArray)
                 {
                     while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
                     {
@@ -986,7 +1130,14 @@ public static class ProgramLoader
             TilesetId = tilesetId
         };
         map.Events.AddRange(mapEvents);
-        return new ParsedMap { Id = map.Id, File = map.File, Definition = map, Events = rawEvents };
+        return new ParsedMap
+        {
+            Id = map.Id,
+            File = map.File,
+            Definition = map,
+            Events = rawEvents,
+            EventsDeferred = eventsDeferred
+        };
     }
 
     private static void ParseMapEventStreaming(
@@ -1336,7 +1487,11 @@ public static class ProgramLoader
     /// <summary>Forget parsed artifacts (tests that rewrite programs.json in place).</summary>
     public static void ClearCache()
     {
-        lock (CacheLock) Artifacts.Clear();
+        lock (CacheLock)
+        {
+            Artifacts.Clear();
+            InFlightFullLoads.Clear();
+        }
     }
 
     public static Slot ParseSlot(ref JsonElement elem)
@@ -1528,9 +1683,16 @@ public static class ProgramLoader
         WolfParsedMap? modMap = FindOverlayMap(mapFile, mapId);
         if (modMap != null)
             return new List<Program>(modMap.Events);
-        var artifact = LoadArtifact(jsonPath);
+        bool preferDeferred = IsTitleMapFile(mapFile);
+        var artifact = LoadArtifact(jsonPath, deferNonTitleMaps: preferDeferred);
         if (artifact == null) return new List<Program>();
         var entry = FindMap(artifact, mapFile, mapId);
+        if (entry != null && entry.EventsDeferred)
+        {
+            artifact = LoadArtifact(jsonPath, deferNonTitleMaps: false);
+            if (artifact == null) return new List<Program>();
+            entry = FindMap(artifact, mapFile, mapId);
+        }
         return entry != null ? new List<Program>(entry.Events) : new List<Program>();
     }
 
@@ -1544,9 +1706,17 @@ public static class ProgramLoader
         WolfParsedMap? modMap = FindOverlayMap(mapFile, mapId);
         if (modMap != null)
             return modMap.Definition;
-        var artifact = LoadArtifact(jsonPath);
+        bool preferDeferred = IsTitleMapFile(mapFile);
+        var artifact = LoadArtifact(jsonPath, deferNonTitleMaps: preferDeferred);
         if (artifact == null) return null;
-        return FindMap(artifact, mapFile, mapId)?.Definition;
+        var entry = FindMap(artifact, mapFile, mapId);
+        if (entry != null && entry.EventsDeferred)
+        {
+            artifact = LoadArtifact(jsonPath, deferNonTitleMaps: false);
+            if (artifact == null) return null;
+            entry = FindMap(artifact, mapFile, mapId);
+        }
+        return entry?.Definition;
     }
 
     /// <summary>First page of one map event, or null.</summary>
@@ -1565,10 +1735,9 @@ public static class ProgramLoader
         lock (CacheLock) overlay = _modOverlay;
         if (overlay?.CommonEvents != null)
             return new Dictionary<int, Program>(overlay.CommonEvents);
-        var artifact = LoadArtifact(jsonPath);
-        return artifact != null
-            ? new Dictionary<int, Program>(artifact.CommonEvents)
-            : new Dictionary<int, Program>();
+        var artifact = LoadArtifact(jsonPath, deferNonTitleMaps: false);
+        if (artifact == null) return new Dictionary<int, Program>();
+        return new Dictionary<int, Program>(artifact.CommonEvents);
     }
 
     public static Program? LoadSingleCommonEvent(string jsonPath, int targetId)
@@ -1577,7 +1746,7 @@ public static class ProgramLoader
         lock (CacheLock) overlay = _modOverlay;
         if (overlay?.CommonEvents != null)
             return overlay.CommonEvents.TryGetValue(targetId, out var modProg) ? modProg : null;
-        var artifact = LoadArtifact(jsonPath);
+        var artifact = LoadArtifact(jsonPath, deferNonTitleMaps: false);
         if (artifact == null) return null;
         return artifact.CommonEvents.TryGetValue(targetId, out var prog) ? prog : null;
     }

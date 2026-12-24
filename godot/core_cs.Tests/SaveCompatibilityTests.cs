@@ -1729,6 +1729,8 @@ public sealed class SaveCompatibilityTests
     private sealed class CapturingSessionView : IGameSessionView
     {
         public int ShownMapId { get; private set; } = -1;
+        public int SnapshotPicturesCalls { get; private set; }
+        public int SnapshotPicturesForRollbackCalls { get; private set; }
         public List<SavedPicture> LivePictures { get; } = new();
         public List<SavedAudio> LiveAudio { get; } = new();
         public string LastStatus { get; private set; } = "";
@@ -1751,7 +1753,16 @@ public sealed class SaveCompatibilityTests
             LivePictures.Clear();
             LivePictures.AddRange(pictures);
         }
-        public IReadOnlyList<SavedPicture> SnapshotPictures() => new List<SavedPicture>(LivePictures);
+        public IReadOnlyList<SavedPicture> SnapshotPictures()
+        {
+            SnapshotPicturesCalls++;
+            return new List<SavedPicture>(LivePictures);
+        }
+        public IReadOnlyList<SavedPicture> SnapshotPicturesForRollback()
+        {
+            SnapshotPicturesForRollbackCalls++;
+            return new List<SavedPicture>(LivePictures);
+        }
         public IReadOnlyList<SavedAudio> SnapshotAudio() => new List<SavedAudio>(LiveAudio);
         public void RestoreAudio(IReadOnlyList<SavedAudio> audio)
         {
@@ -1896,6 +1907,8 @@ public sealed class SaveCompatibilityTests
             Assert.Equal(1, view.ShownMapId);
             Assert.Equal(9, vm.Vm.Vars.Get(160));
             Assert.Equal(4, view.LivePictures.Count);
+            Assert.True(view.SnapshotPicturesForRollbackCalls > 0);
+            Assert.Equal(0, view.SnapshotPicturesCalls);
 
             // Prefetch boundary checks: invalid slot, uncached/missing slot, hidden-only and transient-only slots.
             var (negMap, negPics, negAud) = session.GetCachedSlotPrefetchAssets(0);
@@ -2109,6 +2122,15 @@ public sealed class SaveCompatibilityTests
             Assert.Equal(0, session.HandleSaveLoad(ReadVarOp(2, 302)));
             var (_, slot2Pics, _) = session.GetCachedSlotPrefetchAssets(2);
             Assert.Empty(slot2Pics);
+
+            // Invalid UTF-8 inside an unknown/skipped JSON property is still rejected by SaveCodec.FromBytes.
+            byte[] badUnknownPropUtf8 =
+            [
+                .. Encoding.UTF8.GetBytes("{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"extra\":\""),
+                0xC0, 0xAF,
+                .. Encoding.UTF8.GetBytes("\"}")
+            ];
+            Assert.Null(SaveCodec.FromBytes(badUnknownPropUtf8));
         }
         finally
         {

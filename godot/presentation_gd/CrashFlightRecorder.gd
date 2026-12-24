@@ -23,6 +23,9 @@ var _last_unclean_log: String = ""
 var _start_msec: int = 0
 var _flush_count: int = 0
 var _clean_exit_recorded: bool = false
+var _last_entry_key: String = ""
+var _last_entry_base: String = ""
+var _last_repeat_count: int = 0
 
 
 func _init(
@@ -305,6 +308,9 @@ func begin_session(persist_snapshot: bool = true) -> bool:
 	_clean_exit_recorded = false
 	had_unclean_last_exit = false
 	_last_unclean_log = ""
+	_last_entry_key = ""
+	_last_entry_base = ""
+	_last_repeat_count = 0
 
 	if FileAccess.file_exists(flight_log_path):
 		var prev_raw := _read_log_tail(flight_log_path, MAX_FILE_BYTES)
@@ -341,6 +347,14 @@ func record(tag: String, detail: String = "", assets: Object = null, flush: bool
 	if clean_tag.is_empty():
 		clean_tag = "EVENT"
 	var clean_detail := _sanitize_inline(detail)
+	var entry_key := "%s\u001f%s" % [clean_tag, clean_detail]
+	if clean_tag != CLEAN_EXIT_TAG and not _entries.is_empty() and entry_key == _last_entry_key:
+		_last_repeat_count += 1
+		var folded := redact_text("%s (同上再重复 %d 次)" % [_last_entry_base, _last_repeat_count])
+		_entries[_entries.size() - 1] = folded
+		if flush:
+			flush_to_disk()
+		return folded
 	var uptime_sec := maxf(0.0, float(Time.get_ticks_msec() - _start_msec) / 1000.0)
 	var utc_str := Time.get_datetime_string_from_system(true) + "Z"
 	var mem_suffix := _format_memory_summary(assets)
@@ -355,6 +369,13 @@ func record(tag: String, detail: String = "", assets: Object = null, flush: bool
 		_entries.pop_front()
 	if clean_tag == CLEAN_EXIT_TAG:
 		_clean_exit_recorded = true
+		_last_entry_key = ""
+		_last_entry_base = ""
+		_last_repeat_count = 0
+	else:
+		_last_entry_key = entry_key
+		_last_entry_base = line
+		_last_repeat_count = 0
 	if flush:
 		flush_to_disk()
 	return line

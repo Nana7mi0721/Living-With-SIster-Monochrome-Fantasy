@@ -695,6 +695,25 @@ func reset_android_applied_frame_rate() -> void:
 	_android_sync_fail_logged_fps = -1
 
 
+## On-demand Android ActivityManager.MemoryInfo snapshot (never call per-frame).
+func query_android_memory_info() -> Dictionary:
+	if effective_platform_kind() != "android" and android_plugin_override == null:
+		return {}
+	var plugin := _get_android_refresh_plugin()
+	if not _plugin_can_call(plugin, "getMemoryInfo"):
+		return {}
+	var raw_var: Variant = plugin.call("getMemoryInfo")
+	if raw_var is Dictionary:
+		return (raw_var as Dictionary).duplicate()
+	var raw_text := str(raw_var).strip_edges()
+	if raw_text.is_empty() or raw_text == "{}":
+		return {}
+	var parsed: Variant = JSON.parse_string(raw_text)
+	if parsed is Dictionary:
+		return parsed as Dictionary
+	return {}
+
+
 func sync_android_target_frame_rate(target: int, force: bool = false) -> bool:
 	if effective_platform_kind() != "android" and android_plugin_override == null:
 		return false

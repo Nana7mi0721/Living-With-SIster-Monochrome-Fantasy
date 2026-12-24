@@ -734,6 +734,90 @@ public sealed class ProgramLoaderModCacheTests
         }
     }
 
+    [Fact]
+    public void BootPreload_DefersNonTitleMapsUntilWarmOrOnDemandLoad()
+    {
+        string tmp = CreateTempDir("prog_boot_deferred_maps");
+        try
+        {
+            ProgramLoader.ClearCache();
+
+            string jsonPath = Path.Combine(tmp, "programs.json");
+            File.WriteAllText(jsonPath, """
+            {
+              "common_events": [
+                { "id": 1, "title": "BootCe", "slots": [ { "op": 101, "params": [1], "strings": ["hi"] } ] }
+              ],
+              "maps": [
+                {
+                  "id": 1005,
+                  "file": "SampleMapA.mps",
+                  "name": "Bedroom",
+                  "width": 16,
+                  "height": 12,
+                  "events": [
+                    {
+                      "id": 3,
+                      "title": "BedroomRedraw",
+                      "page": 0,
+                      "page_count": 1,
+                      "stats": { "real_instructions": 1 },
+                      "slots": [ { "op": 121, "params": [302, 2], "strings": [] } ]
+                    }
+                  ]
+                },
+                {
+                  "id": 1008,
+                  "file": "TitleMap.mps",
+                  "name": "Title",
+                  "width": 10,
+                  "height": 10,
+                  "events": [
+                    {
+                      "id": 2,
+                      "title": "TitleEvent",
+                      "page": 0,
+                      "page_count": 1,
+                      "stats": { "real_instructions": 1 },
+                      "slots": [ { "op": 0, "params": [], "strings": [] } ]
+                    }
+                  ]
+                }
+              ]
+            }
+            """);
+
+            // Boot preload materializes common events and TitleMap.mps immediately.
+            Dictionary<int, Program> ces = ProgramLoader.PreloadCommonEventsForBoot(jsonPath);
+            Assert.Single(ces);
+            Assert.Equal("BootCe", ces[1].Title);
+            Program? titleEv = ProgramLoader.LoadMapEvent(jsonPath, "TitleMap.mps", 2);
+            Assert.NotNull(titleEv);
+            Assert.Equal("TitleEvent", titleEv!.Title);
+
+            // Loading a deferred gameplay map materializes its full events transparently.
+            MapDefinition? bedroom = ProgramLoader.LoadMap(jsonPath, "SampleMapA.mps", 1005);
+            Assert.NotNull(bedroom);
+            Assert.Single(bedroom!.Events);
+            Assert.Equal(3, bedroom.Events[0].Id);
+            Assert.NotNull(bedroom.Events[0].Pages[0].Program);
+            Assert.Equal(121, bedroom.Events[0].Pages[0].Program!.Slots[0].Opcode);
+
+            // Reset and verify explicit background warm also materializes SampleMapA.mps cleanly.
+            ProgramLoader.ClearCache();
+            Assert.Single(ProgramLoader.PreloadCommonEventsForBoot(jsonPath));
+            Assert.True(ProgramLoader.WarmDeferredMaps(jsonPath));
+            List<Program> warmEvents = ProgramLoader.LoadMapEvents(jsonPath, "SampleMapA.mps", 1005);
+            Assert.Single(warmEvents);
+            Assert.Equal("BedroomRedraw", warmEvents[0].Title);
+        }
+        finally
+        {
+            ProgramLoader.ClearCache();
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
     private static void AssertProgramsEqual(Program expected, Program actual)
     {
         Assert.Equal(expected.Id, actual.Id);

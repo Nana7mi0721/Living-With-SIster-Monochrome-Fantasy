@@ -561,7 +561,35 @@ func snapshot() -> Array[Dictionary]:
 
 
 func restore(entries: Array) -> bool:
-	reset()
+	_paused_playing = [false, false]
+	_paused_positions = [0.0, 0.0]
+	_deferred_plays.clear()
+	for voice in _se_players.size():
+		_invalidate_se_voice(voice)
+		_se_players[voice].stream = null
+	_tracks[CHANNEL_SE] = {}
+
+	var target_channels := {}
+	for raw in entries:
+		if raw is Dictionary:
+			var ch := int((raw as Dictionary).get("channel", -1))
+			var f := str((raw as Dictionary).get("file", ""))
+			if (ch == CHANNEL_BGM or ch == CHANNEL_BGS) and not f.is_empty():
+				target_channels[ch] = true
+
+	# Stop channels absent from the restored snapshot while keeping matching BGM/BGS streams alive.
+	for ch in [CHANNEL_BGM, CHANNEL_BGS]:
+		if not target_channels.has(ch):
+			_kill_tween(ch)
+			_last_known_positions[ch] = 0.0
+			_long_ended[ch] = false
+			_reconcile_failures[ch] = 0
+			_reconcile_cooldown_until_ms[ch] = 0
+			_players[ch].stream_paused = false
+			_players[ch].stop()
+			_players[ch].stream = null
+			_tracks[ch] = {}
+
 	var restored := true
 	for raw in entries:
 		if not (raw is Dictionary):
@@ -569,9 +597,21 @@ func restore(entries: Array) -> bool:
 			continue
 		var entry: Dictionary = raw
 		var channel := int(entry.get("channel", -1))
-		if not play(channel, str(entry.get("file", "")), int(entry.get("volume", 100)),
-				int(entry.get("loop_point", 0)), int(entry.get("tempo", 100)), 0,
-				bool(entry.get("loop", true))):
+		var file := str(entry.get("file", ""))
+		var volume := int(entry.get("volume", 100))
+		var loop_point := int(entry.get("loop_point", 0))
+		var tempo := int(entry.get("tempo", 100))
+		var looping := bool(entry.get("loop", true))
+		var reused_same_track := false
+		if channel == CHANNEL_BGM or channel == CHANNEL_BGS:
+			var cur_track: Dictionary = _tracks[channel]
+			var cur_player := _players[channel]
+			reused_same_track = not cur_track.is_empty() \
+				and str(cur_track.get("file", "")) == file \
+				and int(cur_track.get("loop_point", 0)) == loop_point \
+				and bool(cur_track.get("loop", true)) == looping \
+				and cur_player.stream != null
+		if not play(channel, file, volume, loop_point, tempo, 0, looping):
 			restored = false
 			continue
 		var position_ms := int(entry.get("position_ms", 0))
@@ -579,7 +619,8 @@ func restore(entries: Array) -> bool:
 			var player := player_for(channel)
 			if player != null:
 				var seek_sec := float(position_ms) / 1000.0
-				player.seek(seek_sec)
+				if not reused_same_track or absf(player.get_playback_position() - seek_sec) > 0.25:
+					player.seek(seek_sec)
 				if channel >= 0 and channel < _last_known_positions.size():
 					_last_known_positions[channel] = seek_sec
 	return restored

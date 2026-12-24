@@ -32,6 +32,7 @@ const PREFETCH_BUDGET_RATIO := 0.85
 const MAX_PREFETCH_INFLIGHT := 4
 const MAX_PREFETCH_PENDING := 8
 const MAX_PREFETCH_KEY_EPOCHS := 512
+const LOW_MEMORY_PRELOAD_COOLDOWN_MSEC := 60_000
 
 
 class MemoryPolicy:
@@ -255,6 +256,9 @@ var _inflight_decode: Dictionary = {}
 var _pending_images: Dictionary = {}
 var _pending_bytes: int = 0
 var _prefetch_task_ids: Array[int] = []
+var low_memory_count: int = 0
+var _preload_suspended_until_msec: int = 0
+var _now_msec_override: int = -1
 
 
 static func acquire_shared_media_pak(pak_path: String) -> Object:
@@ -1318,11 +1322,23 @@ func _has_non_mod_texture_candidate(key: String, logical: String) -> bool:
 	return _loose_index.tex_basenames.has(bare) or _media_index.tex_basenames.has(bare)
 
 
+func _current_msec() -> int:
+	return _now_msec_override if _now_msec_override >= 0 else Time.get_ticks_msec()
+
+
+func is_preload_suspended() -> bool:
+	return _preload_suspended_until_msec > 0 and _current_msec() < _preload_suspended_until_msec
+
+
+func clear_preload_suspension() -> void:
+	_preload_suspended_until_msec = 0
+
+
 ## CPU-decode on WorkerThreadPool so texture() only uploads on the main thread. Skip when
-## cached, inflight, or at/above 85% of the active platform budget.
+## cached, inflight, suspended by low-memory circuit breaker, or at/above 85% of budget.
 func prefetch_texture_async(logical: String) -> void:
 	_reap_completed_prefetch_tasks()
-	if logical.is_empty() or budget_bytes <= 0:
+	if logical.is_empty() or budget_bytes <= 0 or is_preload_suspended():
 		return
 	var norm_log := _norm_key(logical)
 	if norm_log.is_empty() or norm_log.begins_with("save/") or norm_log.begins_with("<"):
@@ -1543,7 +1559,7 @@ func has_pending_prefetches() -> bool:
 
 func can_accept_prefetch() -> bool:
 	_reap_completed_prefetch_tasks()
-	if budget_bytes <= 0:
+	if budget_bytes <= 0 or is_preload_suspended():
 		return false
 	var max_prefetch_bytes := int(floorf(float(budget_bytes) * PREFETCH_BUDGET_RATIO))
 	_prefetch_mutex.lock()
@@ -1805,7 +1821,10 @@ func on_app_paused() -> int:
 
 
 ## Drop all cache references under OS memory pressure while keeping live RefCounted users valid.
+## Engages a 60 s preload circuit breaker so low-RAM mobile devices never thrash evict -> prefetch.
 func on_low_memory() -> int:
+	low_memory_count += 1
+	_preload_suspended_until_msec = _current_msec() + LOW_MEMORY_PRELOAD_COOLDOWN_MSEC
 	var dropped_prefetch := _clear_pending_prefetch()
 	drain_prefetch_tasks()
 	var evicted := trim_to(0) + _clear_long_audio_cache(true)
@@ -1828,6 +1847,8 @@ func memory_stats() -> Dictionary:
 		"pending_prefetch": pending_prefetch_count(),
 		"pending_bytes": _pending_prefetch_bytes(),
 		"prefetch_hits": prefetch_hits,
+		"low_memory_count": low_memory_count,
+		"preload_suspended": is_preload_suspended(),
 	}
 
 

@@ -23,7 +23,8 @@ internal sealed class SaveSlotStore
         public long BakLength;
         public long BakWriteTicks;
         public SaveState? State;
-        public GameDatabase.OverlayIndex? OverlayIndex;
+        private GameDatabase.OverlayIndex? _overlayIndex;
+        private bool _overlayIndexBuilt;
         /// <summary>Slot the cached state was decoded from (main file or .bak fallback).</summary>
         public SaveSlotSource Source;
         /// <summary>Decode audit captured with the cached state.</summary>
@@ -32,6 +33,17 @@ internal sealed class SaveSlotStore
         public SaveReadStatus Status;
         /// <summary>Failure reason when <see cref="Status"/> is not <see cref="SaveReadStatus.Ok"/>.</summary>
         public string Error = "";
+
+        /// <summary>Lazily builds the O(1) CData overlay index only when op221 reads database cells.</summary>
+        public GameDatabase.OverlayIndex? GetOrBuildOverlayIndex()
+        {
+            if (!_overlayIndexBuilt)
+            {
+                _overlayIndex = State != null ? GameDatabase.OverlayIndex.Build(State.DbOverlays) : null;
+                _overlayIndexBuilt = true;
+            }
+            return _overlayIndex;
+        }
     }
 
     private static readonly StringComparer PathComparer = AtomicFileIo.PathComparer;
@@ -286,7 +298,6 @@ internal sealed class SaveSlotStore
                 BakLength = bakLen,
                 BakWriteTicks = bakTicks,
                 State = null,
-                OverlayIndex = null,
                 Status = SaveReadStatus.IoError,
                 Error = "unable to read save file metadata",
             };
@@ -322,7 +333,6 @@ internal sealed class SaveSlotStore
                     BakLength = bakLen,
                     BakWriteTicks = bakTicks,
                     State = null,
-                    OverlayIndex = null,
                     Status = SaveReadStatus.IoError,
                     Error = readResult.Error ?? "",
                 };
@@ -342,7 +352,6 @@ internal sealed class SaveSlotStore
             BakLength = bakLen,
             BakWriteTicks = bakTicks,
             State = state,
-            OverlayIndex = state != null ? GameDatabase.OverlayIndex.Build(state.DbOverlays) : null,
             Source = source,
             Audit = audit,
             Status = status,
@@ -672,7 +681,7 @@ internal sealed class SaveSlotStore
                 }
                 CachedSaveEntry cached = ReadCachedSave(path);
                 // A missing tier is the normal "no data here" answer for the existence probes.
-                return cached.State == null ? 0 : ReadSaveAddress(cached.State, cached.OverlayIndex, op);
+                return cached.State == null ? 0 : ReadSaveAddress(cached.State, cached, op);
             }
             case 222:
             {
@@ -706,8 +715,8 @@ internal sealed class SaveSlotStore
         return null;
     }
 
-    /// <summary>Read a 221 address: CData cells read target save's overlay via O(1) index; variable banks decode via Magic.</summary>
-    private int ReadSaveAddress(SaveState state, GameDatabase.OverlayIndex? overlayIndex, SaveOp op)
+    /// <summary>Read a 221 address: CData cells read target save's overlay via lazy O(1) index; variable banks decode via Magic.</summary>
+    private int ReadSaveAddress(SaveState state, CachedSaveEntry cached, SaveOp op)
     {
         int address = op.Address;
         if (address is >= 1_100_000_000 and < 1_200_000_000)
@@ -727,7 +736,7 @@ internal sealed class SaveSlotStore
                 Destination = op.Destination
             };
             DbValue? cell = _vm.DatabaseStore != null
-                ? _vm.ReadDatabaseWithOverlayIndex(dbOp, overlayIndex)
+                ? _vm.ReadDatabaseWithOverlayIndex(dbOp, cached.GetOrBuildOverlayIndex())
                 : _vm.ReadDatabaseWithOverlay(dbOp, state.DbOverlays);
             if (cell == null) return 0;
             if (cell.IsString)

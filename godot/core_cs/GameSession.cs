@@ -69,6 +69,8 @@ public interface IGameSessionView
     void ClearPictures();
     void RestorePictures(IReadOnlyList<SavedPicture> pictures);
     IReadOnlyList<SavedPicture> SnapshotPictures();
+    /// <summary>Lightweight rollback picture capture that may bypass JSON encoding for in-memory rollback.</summary>
+    IReadOnlyList<SavedPicture> SnapshotPicturesForRollback() => SnapshotPictures();
     void RestoreAudio(IReadOnlyList<SavedAudio> audio);
     IReadOnlyList<SavedAudio> SnapshotAudio();
     bool HasMessage { get; }
@@ -627,14 +629,16 @@ public sealed class GameSession
         _map != null && _mapRuntime != null
         && Phase is not ("title" or "boot" or "failed" or "newgame");
 
-    public SaveState? BuildSaveState()
+    public SaveState? BuildSaveState() => BuildSaveState(forRollback: false);
+
+    private SaveState? BuildSaveState(bool forRollback)
     {
         if (!CanSaveMapState()) return null;
         if (_vm.Faulted) return null;
 
         var state = new SaveState
         {
-            SavedAt = DateTime.UtcNow.ToString("o"),
+            SavedAt = forRollback ? "" : DateTime.UtcNow.ToString("o"),
             PlayFrames = Frames,
             MapId = _map.Id,
             MapFile = _map.File,
@@ -743,7 +747,9 @@ public sealed class GameSession
             };
         }
 
-        AddFilteredScenePictures(state.Pictures, _view.SnapshotPictures());
+        AddFilteredScenePictures(
+            state.Pictures,
+            forRollback ? _view.SnapshotPicturesForRollback() : _view.SnapshotPictures());
         state.Audio.AddRange(_view.SnapshotAudio());
         state.DbOverlays = _vm.SnapshotDbOverlays();
 
@@ -1216,7 +1222,8 @@ public sealed class GameSession
     public bool LoadGame() => LoadGameFrom(_savePath);
 
     private static readonly bool ProfileEnabled =
-        string.Equals(Environment.GetEnvironmentVariable("LWsmf_PROFILE"), "1", StringComparison.Ordinal);
+        string.Equals(Environment.GetEnvironmentVariable("LWSMF_PROFILE"), "1", StringComparison.Ordinal)
+        || string.Equals(Environment.GetEnvironmentVariable("LWsmf_PROFILE"), "1", StringComparison.Ordinal);
 
     private long _lastEnterMapTicks;
 
@@ -1250,8 +1257,10 @@ public sealed class GameSession
             return false;
         }
 
-        // Resolve the destination before touching the live VM so a stale slot cannot strand play.
-        if (!CanEnterMap(state.MapId))
+        // Resolve the destination once before touching the live VM so a stale slot cannot strand play
+        // and EnterMap reuses the resolved definition without looking it up a second time.
+        MapDefinition? resolvedMap = ResolveMapDefinition(state.MapId);
+        if (resolvedMap == null)
         {
             LastLoadStatus = SaveReadStatus.CorruptOrInvalid;
             LastLoadError = $"map {state.MapId} missing from programs.json";
@@ -1277,11 +1286,11 @@ public sealed class GameSession
         // retries after a failed load always see the unmodified disk snapshot.
         SaveState workingState = state.CloneForLoadMutation();
         long t2Start = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
-        SaveState? rollback = CanSaveMapState() && !_vm.Faulted ? BuildSaveState() : null;
+        SaveState? rollback = CanSaveMapState() && !_vm.Faulted ? BuildSaveState(forRollback: true) : null;
         long t2End = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
         long t3Start = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
         _lastEnterMapTicks = 0;
-        if (!ApplyLoadedState(workingState, audit))
+        if (!ApplyLoadedState(workingState, audit, isRollback: false, preResolvedMap: resolvedMap))
         {
             LastLoadStatus = SaveReadStatus.CorruptOrInvalid;
             LastLoadError = _vm.Faulted ? _vm.FaultReason : "failed to apply save state";
@@ -1360,7 +1369,11 @@ public sealed class GameSession
         _saveStore.HandleSaveLoad(op, Frames, _queueGameLoadCallback, _queueSystemLoadCallback, _saveGameToCallback);
 
     /// <summary>Apply a slot that already passed the codec gates and the map-file check.</summary>
-    private bool ApplyLoadedState(SaveState state, SaveAuditReport? audit = null, bool isRollback = false)
+    private bool ApplyLoadedState(
+        SaveState state,
+        SaveAuditReport? audit = null,
+        bool isRollback = false,
+        MapDefinition? preResolvedMap = null)
     {
         // Structural gate first: a payload that cannot be applied must not tear down live state.
         if (!SaveCodec.ValidateLoadShape(state))
@@ -1424,7 +1437,7 @@ public sealed class GameSession
         }
 
         long emStart = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
-        EnterMap(state.MapId, selfVars, state, skipEventId: null, audit: audit);
+        EnterMap(state.MapId, selfVars, state, skipEventId: null, audit: audit, preResolvedMap: preResolvedMap);
         if (ProfileEnabled) _lastEnterMapTicks = Stopwatch.GetTimestamp() - emStart;
         EnsureAutoEvents().PrimeLatched(_vm.Vm);
         if (SaveMigrator.NeedsLateNightHudRefresh(state) && _vm.Vm.GetProgram(331) != null)
@@ -1558,7 +1571,7 @@ public sealed class GameSession
             return false;
         }
 
-        SaveState? rollback = CanSaveMapState() && !_vm.Faulted ? BuildSaveState() : null;
+        SaveState? rollback = CanSaveMapState() && !_vm.Faulted ? BuildSaveState(forRollback: true) : null;
         if (!ApplyRetailSaveState(slot, out SaveAuditReport audit))
         {
             RollbackFailedLoad(rollback, "retail load failed");
@@ -1921,7 +1934,7 @@ public sealed class GameSession
     }
 
     private void EnterMap(int mapId, Dictionary<int, SelfVars>? selfVars = null, SaveState? restore = null,
-        int? skipEventId = null, SaveAuditReport? audit = null)
+        int? skipEventId = null, SaveAuditReport? audit = null, MapDefinition? preResolvedMap = null)
     {
         _vm.StopAll();
         _vm.ResetDialogueState();
@@ -1935,7 +1948,7 @@ public sealed class GameSession
         _mapRuntime = null;
 
         // Opcode 130 carries a SystemDB row, not the artifact map id; resolve the file first.
-        _map = ResolveMapDefinition(mapId);
+        _map = preResolvedMap ?? ResolveMapDefinition(mapId);
         if (_map == null)
         {
             _bedroomRefreshAnchors = null;

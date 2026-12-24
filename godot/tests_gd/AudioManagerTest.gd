@@ -408,6 +408,24 @@ func run_suite() -> bool:
 	_expect(int(mixer._reconcile_cooldown_until_ms[AudioManager.CHANNEL_BGM]) == -1,
 		"reconcile retry loop must stop after caps attempts with backoff")
 
+	# 20. restore() reuses matching live BGM/BGS streams without reset() and stops omitted channels.
+	mixer.reset()
+	_expect(mixer.play(AudioManager.CHANNEL_BGM, "Sound/stub.wav", 80, 0, 100, 0), "restore-reuse bgm start")
+	_expect(mixer.play(AudioManager.CHANNEL_BGS, "Sound/stub.wav", 50, 30, 100, 0), "restore-reuse bgs start")
+	var live_bgm_stream := mixer.player_for(AudioManager.CHANNEL_BGM).stream
+	var reuse_ok := mixer.restore([
+		{"channel": AudioManager.CHANNEL_BGM, "file": "Sound/stub.wav", "volume": 65, "loop": true, "loop_point": 0, "tempo": 110, "position_ms": 0},
+	])
+	_expect(reuse_ok, "restore same-track returns true")
+	_expect(mixer.player_for(AudioManager.CHANNEL_BGM).stream == live_bgm_stream,
+		"restore() must reuse active BGM AudioStream when track matches instead of resetting")
+	_expect(int(mixer.current_track(AudioManager.CHANNEL_BGM).get("volume", -1)) == 65,
+		"restore() updates volume smoothly on reused BGM track")
+	_expect(is_equal_approx(mixer.player_for(AudioManager.CHANNEL_BGM).pitch_scale, 1.1),
+		"restore() updates tempo pitch_scale on reused BGM track")
+	_expect(mixer.current_file(AudioManager.CHANNEL_BGS) == "" and mixer.player_for(AudioManager.CHANNEL_BGS).stream == null,
+		"restore() stops channels omitted from target snapshot")
+
 	mixer.reset()
 	if failures == 0:
 		print("AUDIO_MANAGER_TEST_OK checks=%d" % checks)
