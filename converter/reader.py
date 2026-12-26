@@ -53,14 +53,19 @@ class Reader:
     def u64(self) -> int:
         return struct.unpack("<Q", self.take(8))[0]
 
+    def check_count(self, n: int, min_bytes: int, label: str = "count") -> int:
+        if n < 0 or (min_bytes > 0 and n > self.remaining() // min_bytes):
+            raise WolfEof(
+                f"eof at {self.pos}: {label} count {n} exceeds remaining {self.remaining()}"
+            )
+        return n
+
     def u32_array(self, n: int) -> list:
-        if n > self.remaining() // 4:
-            raise WolfEof(f"eof at {self.pos}: u32_array({n}) needs {n * 4}, have {self.remaining()}")
+        self.check_count(n, 4, "u32_array")
         return list(struct.unpack("<%dI" % n, self.take(4 * n))) if n else []
 
     def i32_array(self, n: int) -> list:
-        if n > self.remaining() // 4:
-            raise WolfEof(f"eof at {self.pos}: i32_array({n}) needs {n * 4}, have {self.remaining()}")
+        self.check_count(n, 4, "i32_array")
         return list(struct.unpack("<%di" % n, self.take(4 * n))) if n else []
 
     def t_u32_array(self) -> list:
@@ -89,4 +94,5 @@ class Reader:
             return raw.decode("utf-8", "replace")
 
     def t_str_array(self) -> list:
-        return [self.t_str() for _ in range(self.u32())]
+        n = self.check_count(self.u32(), 4, "t_str_array")
+        return [self.t_str() for _ in range(n)]

@@ -41,6 +41,7 @@ import env_check  # noqa: E402
 import github_ios_ci  # noqa: E402
 import ios_inject_data  # noqa: E402
 import pack_media  # noqa: E402
+from release import common as release_common  # noqa: E402
 from release import verify as release_verify  # noqa: E402
 import toolchain_env  # noqa: E402
 
@@ -320,16 +321,19 @@ def inspect_git_info(repo_root: Path) -> dict[str, Any]:
             ["git", "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"],
             text=True,
             stderr=subprocess.DEVNULL,
+            timeout=15,
         ).strip()
         info["commit"] = subprocess.check_output(
             ["git", "-C", str(repo_root), "rev-parse", "--short", "HEAD"],
             text=True,
             stderr=subprocess.DEVNULL,
+            timeout=15,
         ).strip()
         status = subprocess.check_output(
             ["git", "-C", str(repo_root), "status", "--porcelain"],
             text=True,
             stderr=subprocess.DEVNULL,
+            timeout=15,
         )
         info["dirty"] = len([line for line in status.splitlines() if line.strip()])
     except Exception:  # noqa: BLE001
@@ -976,33 +980,10 @@ class UI:
             self.console.print(t)
         else:
             for k, desc, _ in items:
-                print(f"  [{k}] {desc}")
+                _safe_print(f"  [{k}] {desc}")
 
 
-def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is not None:
-        return
-    if os.name == "nt":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-    else:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-    try:
-        proc.wait(timeout=3.0)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=2.0)
+_kill_process_tree = release_common.kill_process_tree
 
 
 def extract_failure_diagnostics(lines: list[str]) -> list[str]:
@@ -1110,6 +1091,7 @@ def run_streaming_command(
     ui: UI,
     *,
     log_dir: Path | None = None,
+    timeout: float | None = 3600.0,
 ) -> tuple[int, float]:
     merged_env = os.environ.copy()
     merged_env.update(extra_env)
@@ -1127,84 +1109,47 @@ def run_streaming_command(
     log_path = target_log_dir / f"{ts}_{safe_label}.log"
 
     t0 = time.monotonic()
-    popen_kwargs: dict[str, Any] = {}
-    if os.name != "nt":
-        popen_kwargs["start_new_session"] = True
-
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(cwd),
-        env=merged_env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-        **popen_kwargs,
-    )
-    assert proc.stdout is not None
-    line_q: queue.Queue[str | None] = queue.Queue()
-
-    def _reader() -> None:
-        assert proc.stdout is not None
-        try:
-            for raw in proc.stdout:
-                line_q.put(raw.rstrip("\r\n"))
-        finally:
-            line_q.put(None)
-
-    thread = threading.Thread(target=_reader, daemon=True)
-    thread.start()
-
     captured: list[str] = []
-    interrupted = False
-    try:
-        with log_path.open("w", encoding="utf-8", newline="\n") as log_file:
-            log_file.write(f"$ {cmd_str}\n")
-            eof = False
-            while not eof:
-                try:
-                    item = line_q.get(timeout=0.1)
-                except queue.Empty:
-                    if proc.poll() is not None and not thread.is_alive():
-                        eof = True
-                    continue
-                if item is None:
-                    eof = True
-                    break
-                sanitized = _sanitize_text(item, secrets)
-                captured.append(sanitized)
-                _safe_print(sanitized, flush=True)
-                log_file.write(sanitized + "\n")
-                log_file.flush()
-    except KeyboardInterrupt:
-        interrupted = True
-        ui.print(
-            "[yellow]检测到中断 (Ctrl+C)，等待子进程执行 cleanup（最多 5s）...[/yellow]"
-            if HAS_RICH
-            else "Interrupted (Ctrl+C), waiting up to 5s for child cleanup..."
+    with log_path.open("w", encoding="utf-8", newline="\n") as log_file:
+        log_file.write(f"$ {cmd_str}\n")
+
+        def _on_line(item: str) -> None:
+            sanitized = _sanitize_text(item, secrets)
+            captured.append(sanitized)
+            _safe_print(sanitized, flush=True)
+            log_file.write(sanitized + "\n")
+            log_file.flush()
+
+        def _on_interrupt() -> None:
+            ui.print(
+                "[yellow]检测到中断 (Ctrl+C)，等待子进程执行 cleanup（最多 5s）...[/yellow]"
+                if HAS_RICH
+                else "Interrupted (Ctrl+C), waiting up to 5s for child cleanup..."
+            )
+
+        rc, interrupted, timed_out = release_common.run_streaming_popen(
+            cmd,
+            cwd=cwd,
+            env=merged_env,
+            timeout=timeout,
+            on_line=_on_line,
+            on_interrupt=_on_interrupt,
+            popen_fn=subprocess.Popen,
+            kill_fn=_kill_process_tree,
+            queue_cls=queue.Queue,
         )
-        if os.name != "nt" and proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGINT)
-            except (ProcessLookupError, PermissionError):
-                pass
-        try:
-            proc.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            _kill_process_tree(proc)
+    if interrupted:
         ui.print(
             "[yellow]提示: 若中断发生在导出途中，请执行 `git status` 检查 godot/export_presets.cfg 或 godot/project.godot 是否已还原。[/yellow]"
             if HAS_RICH
             else "NOTE: Check `git status` to confirm godot/export_presets.cfg and godot/project.godot are clean."
         )
-    finally:
-        thread.join(timeout=1.5)
-        if proc.stdout is not None:
-            proc.stdout.close()
-
-    rc = 130 if interrupted else proc.wait()
+    elif timed_out:
+        ui.print(
+            f"[bold red]✗ {label} 超时 ({timeout:.0f}s)，已终止进程树[/bold red]"
+            if HAS_RICH
+            else f"FAIL: {label} timed out after {timeout:.0f}s"
+        )
     elapsed = time.monotonic() - t0
     if rc == 0:
         ui.print(
@@ -1459,43 +1404,28 @@ def dispatch_ios_ipa_via_ci(
     env.setdefault("PYTHONUTF8", "1")
     t0 = time.monotonic()
     run_id: int | None = None
-    popen_kwargs: dict[str, Any] = {}
-    if os.name != "nt":
-        popen_kwargs["start_new_session"] = True
-    proc = subprocess.Popen(
+    secrets = _collect_env_secrets(env)
+
+    def _on_line(stripped: str) -> None:
+        nonlocal run_id
+        safe = _sanitize_text(stripped, secrets)
+        _safe_print(safe, flush=True)
+        m = re.match(r"^IOS_CI_DISPATCHED\s+run_id=(\d+)\b", safe)
+        if m:
+            run_id = int(m.group(1))
+
+    rc, interrupted, _timed_out = release_common.run_streaming_popen(
         cmd,
-        cwd=str(repo_root),
+        cwd=repo_root,
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        **popen_kwargs,
+        timeout=120.0,
+        on_line=_on_line,
+        popen_fn=subprocess.Popen,
+        kill_fn=_kill_process_tree,
+        queue_cls=queue.Queue,
     )
-    assert proc.stdout is not None
-    try:
-        for line in proc.stdout:
-            stripped = line.rstrip("\r\n")
-            print(stripped, flush=True)
-            m = re.match(r"^IOS_CI_DISPATCHED\s+run_id=(\d+)\b", stripped)
-            if m:
-                run_id = int(m.group(1))
-        rc = proc.wait()
-    except KeyboardInterrupt:
-        if os.name != "nt" and proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGINT)
-            except (ProcessLookupError, PermissionError):
-                pass
-        try:
-            proc.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            _kill_process_tree(proc)
+    if interrupted:
         return None
-    finally:
-        if proc.stdout is not None:
-            proc.stdout.close()
     elapsed = time.monotonic() - t0
     if rc == 0 and run_id is not None and run_id > 0:
         ui.print(
@@ -1569,43 +1499,27 @@ def acquire_ios_ipa_via_ci(
     ui.print(f"[dim]$ {cmd_str}[/dim]" if HAS_RICH else f"$ {cmd_str}")
     t0 = time.monotonic()
     ipa_path: Path | None = None
-    popen_kwargs: dict[str, Any] = {}
-    if os.name != "nt":
-        popen_kwargs["start_new_session"] = True
-    proc = subprocess.Popen(
+
+    def _on_line(raw: str) -> None:
+        nonlocal ipa_path
+        stripped = _sanitize_text(raw, secrets)
+        _safe_print(stripped, flush=True)
+        m = re.match(r"^IOS_CI_IPA_OK\s+path=(.+?)\s+run_id=", stripped)
+        if m:
+            ipa_path = Path(m.group(1).strip())
+
+    rc, interrupted, _timed_out = release_common.run_streaming_popen(
         cmd,
-        cwd=str(repo_root),
+        cwd=repo_root,
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        **popen_kwargs,
+        timeout=3600.0,
+        on_line=_on_line,
+        popen_fn=subprocess.Popen,
+        kill_fn=_kill_process_tree,
+        queue_cls=queue.Queue,
     )
-    assert proc.stdout is not None
-    try:
-        for line in proc.stdout:
-            stripped = _sanitize_text(line.rstrip("\r\n"), secrets)
-            print(stripped, flush=True)
-            m = re.match(r"^IOS_CI_IPA_OK\s+path=(.+?)\s+run_id=", stripped)
-            if m:
-                ipa_path = Path(m.group(1).strip())
-        rc = proc.wait()
-    except KeyboardInterrupt:
-        if os.name != "nt" and proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGINT)
-            except (ProcessLookupError, PermissionError):
-                pass
-        try:
-            proc.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            _kill_process_tree(proc)
+    if interrupted:
         return None
-    finally:
-        if proc.stdout is not None:
-            proc.stdout.close()
     elapsed = time.monotonic() - t0
     if rc == 0 and ipa_path is not None and ipa_path.is_file():
         ui.print(
@@ -1663,43 +1577,26 @@ def acquire_custom_templates_via_ci(
     cmd_str = _sanitize_text(format_cmd(cmd), secrets)
     ui.print(f"[dim]$ {cmd_str}[/dim]" if HAS_RICH else f"$ {cmd_str}")
     downloaded: dict[str, Path] = {}
-    popen_kwargs: dict[str, Any] = {}
-    if os.name != "nt":
-        popen_kwargs["start_new_session"] = True
-    proc = subprocess.Popen(
+
+    def _on_line(raw: str) -> None:
+        stripped = _sanitize_text(raw, secrets)
+        _safe_print(stripped, flush=True)
+        m = re.match(r"^CUSTOM_TEMPLATE_CI_OK\s+platform=(\S+)\s+path=(.+?)\s+run_id=", stripped)
+        if m:
+            downloaded[m.group(1)] = Path(m.group(2).strip())
+
+    rc, interrupted, _timed_out = release_common.run_streaming_popen(
         cmd,
-        cwd=str(repo_root),
+        cwd=repo_root,
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        **popen_kwargs,
+        timeout=3600.0,
+        on_line=_on_line,
+        popen_fn=subprocess.Popen,
+        kill_fn=_kill_process_tree,
+        queue_cls=queue.Queue,
     )
-    assert proc.stdout is not None
-    try:
-        for line in proc.stdout:
-            stripped = _sanitize_text(line.rstrip("\r\n"), secrets)
-            print(stripped, flush=True)
-            m = re.match(r"^CUSTOM_TEMPLATE_CI_OK\s+platform=(\S+)\s+path=(.+?)\s+run_id=", stripped)
-            if m:
-                downloaded[m.group(1)] = Path(m.group(2).strip())
-        rc = proc.wait()
-    except KeyboardInterrupt:
-        if os.name != "nt" and proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGINT)
-            except (ProcessLookupError, PermissionError):
-                pass
-        try:
-            proc.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            _kill_process_tree(proc)
+    if interrupted:
         return {}
-    finally:
-        if proc.stdout is not None:
-            proc.stdout.close()
     if rc == 0 and downloaded:
         ui.print(
             f"[bold green]✓ 已更新 {len(downloaded)} 个定制模板 -> work/out/templates/[/bold green]"
@@ -2056,7 +1953,7 @@ def show_dist_artifacts(repo_root: Path, ui: UI) -> None:
         ui.console.print(t)
     else:
         for p in filtered[:20]:
-            print(f"  {p.relative_to(dist_dir).as_posix():45s} {fmt_mb(p.stat().st_size)}")
+            _safe_print(f"  {p.relative_to(dist_dir).as_posix():45s} {fmt_mb(p.stat().st_size)}")
 
 
 _find_aapt2 = release_verify._find_aapt2

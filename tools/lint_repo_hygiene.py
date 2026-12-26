@@ -64,7 +64,7 @@ NEGATION_CONTEXT_RE = re.compile(
 )
 
 REVIEW_TAG_RE = re.compile(
-    r"\b(?:R\d+-P\d+-\d+|R\d+-[A-Z]\d+|W\d+-[A-Z]\d+(?:-\d+)?|"
+    r"\b(?:R\d+-P\d+-\d+|R\d+-[A-Z]\d+|R\d+-\d+|W\d+-[A-Z]\d+(?:-\d+)?|"
     r"S[1-8]-\d{2}|WO-\d+|BUG-\d+|round[-_ ]?\d+|audit[-_ ]+[0-9a-f]{6,})\b",
     re.I,
 )

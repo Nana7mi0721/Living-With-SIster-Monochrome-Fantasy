@@ -76,7 +76,7 @@ def find_java(java: str | None = None) -> str:
     raise AssertionError("unreachable")
 
 
-def _run(command: list[str], label: str, *, env: dict[str, str] | None = None) -> None:
+def _run(command: list[str], label: str, *, env: dict[str, str] | None = None, timeout: float = 300.0) -> None:
     try:
         proc = subprocess.run(
             command,
@@ -85,8 +85,11 @@ def _run(command: list[str], label: str, *, env: dict[str, str] | None = None) -
             encoding="utf-8",
             errors="replace",
             env=env,
+            timeout=timeout,
             check=False,
         )
+    except subprocess.TimeoutExpired:
+        fail(f"{label} timed out after {timeout:.0f}s")
     except OSError as exc:
         fail(f"{label} could not start: {exc}")
     if proc.returncode == 0:
@@ -181,6 +184,8 @@ def postprocess(
             ],
             "zipalign check",
         )
+        if not keep_work:
+            stripped.unlink(missing_ok=True)
 
         print("== signing APK (v2/v3) ==")
         sign_env = os.environ.copy()
@@ -213,6 +218,8 @@ def postprocess(
             "apksigner sign",
             env=sign_env,
         )
+        if not keep_work:
+            aligned.unlink(missing_ok=True)
         _run(
             [java, "-jar", str(apksigner_jar), "verify", "--verbose", "--print-certs", str(signed)],
             "apksigner verify",

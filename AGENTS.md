@@ -29,6 +29,14 @@ Before finishing, run the CI-aligned gates from `.github/workflows/ci.yml`:
 - Preserve `docs/BASELINE.json`; scripts and tests depend on its schema.
 - Do not change game logic, protocol formats, UI interaction, or packaging while doing documentation or test hygiene.
 
+## Cross-language bridge map
+
+- GDScript -> C# presentation bridges (`godot/presentation_gd/` -> `godot/presentation/`): `GameRoot.gd`, `PlayOverlays*.gd`, and `DisplayAndHotkeyPrefs.gd` invoke `VmController.cs`, `GameSessionController.cs`, `ModVfsBridge.cs`, `ImportStagingQueue.cs`, `LanSaveUploadServer.cs`, `LanPeerDiscovery.cs`, `LanPeerClient.cs`, `MediaPakReader.cs`, `TerrainBridge.cs`, `AppPaths.cs`, `WindowIcons.cs`, `WindowsFramePacing.cs`, and `IosFilePickerBridge.cs`.
+- C# presentation -> pure C# core (`godot/presentation/` -> `godot/core_cs/`): presentation bridges call deterministic VM, save, ModVFS, and LAN protocol logic without leaking Godot or `Lwsmf.Presentation` references into `core_cs/`.
+- Android JNI plugin (`godot/presentation_gd/` -> Kotlin): `DisplayAndHotkeyPrefs.gd`, `GameRoot.gd`, and `PlayOverlaysTransfer.gd` call the `LwsmfAndroidImporter` Godot v2 singleton backed by `godot/addons/lwsmf_android_importer/android_plugin/src/main/java/com/lwsmf/remake/importer/` (`LwsmfAndroidImporter.kt`, `AndroidLanIpResolver.kt`, `ShareTrampolineActivity.kt`, `LwsmfSaveFileProvider.kt`).
+- iOS static library (`godot/presentation/` -> ObjC++): `IosFilePickerBridge.cs` (`[DllImport("__Internal")]`) binds to `godot/platform/ios/LwsmfIosFilePicker.mm`.
+- Windows native interop (`godot/presentation/` -> Win32): `WindowIcons.cs` binds `user32.dll`; `WindowsFramePacing.cs` binds `winmm.dll` and `kernel32.dll`.
+
 ## Mobile, media, and privacy
 
 - Keep `pointing/emulate_mouse_from_touch=false`.

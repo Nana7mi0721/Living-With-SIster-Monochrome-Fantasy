@@ -27,7 +27,7 @@ const _ImportStagingQueue := preload("res://presentation/ImportStagingQueue.cs")
 const _IosFilePickerBridge := preload("res://presentation/IosFilePickerBridge.cs")
 const _ModVfsBridge := preload("res://presentation/ModVfsBridge.cs")
 
-const SCALE_MODES: Array[String] = ["Integer", "Fit-Nearest", "Fit-Linear"]
+const SCALE_MODES := _DisplayAndHotkeyPrefs.SCALE_MODES
 # Action/skill picture slots polled for execution in Map1005 Ev8 battle click logic.
 const BATTLE_TOUCH_ACTION_SLOTS: Array[int] = [3090, 3200, 3201, 3202, 3203, 3204, 3205, 3206]
 # Retail speaker icon (Map1005 Ev34/35: Picture/speaker.png at (4,53)) and adjacent 3-block volume meter.
@@ -40,29 +40,18 @@ const MAP_SCENE_PREFETCH_CANDIDATES: Array[String] = [
 	"Picture/policy.png",
 	"Picture/sub_button01.png",
 ]
-const PERF_FPS_LEVELS: Array[int] = [60, 30, 15]
-const PERF_FPS_LABELS: Array[String] = ["高 (60 fps)", "中 (30 fps)", "低 (15 fps)"]
-const AUTO_READ_SPEED_LABELS: Array[String] = ["慢", "中", "快"]
-const BASE_WINDOW_SIZE := Vector2i(1024, 576)
-const DESKTOP_WINDOW_TITLE := "妹相随～黑白世界的缤纷冒险～"
+const PERF_FPS_LEVELS := _DisplayAndHotkeyPrefs.PERF_FPS_LEVELS
+const PERF_FPS_LABELS := _DisplayAndHotkeyPrefs.PERF_FPS_LABELS
+const AUTO_READ_SPEED_LABELS := _DisplayAndHotkeyPrefs.AUTO_READ_SPEED_LABELS
+const BASE_WINDOW_SIZE := _DisplayAndHotkeyPrefs.BASE_WINDOW_SIZE
+const DESKTOP_WINDOW_TITLE := _DisplayAndHotkeyPrefs.DESKTOP_WINDOW_TITLE
 const WINDOW_DOCKBAR_ICON := "res://assets/boot/generated/icon_pc_dockbar.bin"
 const WINDOW_CORNER_ICON := "res://assets/boot/generated/icon_pc_corner.bin"
-const DISPLAY_SETTINGS_PATH := "user://display_settings.cfg"
-const HOTKEYS_SETTINGS_PATH := "user://hotkeys.cfg"
-const HOTKEYS_CONFIG_VERSION := 2
-const DEFAULT_HOTKEYS: Dictionary = {
-	"stats": KEY_F2,
-	"debug": KEY_F3,
-	"window_size": KEY_F4,
-	"frame_rate": KEY_F5,
-	"quick_save": KEY_F6,
-	"quick_load": KEY_F7,
-	"save_transfer": KEY_F8,
-	"backlog": KEY_F9,
-	"diag_snapshot": KEY_F10,
-	"fullscreen": KEY_F11,
-	"return_to_title": KEY_F12,
-}
+const DISPLAY_SETTINGS_PATH := _DisplayAndHotkeyPrefs.DISPLAY_SETTINGS_PATH
+const HOTKEYS_SETTINGS_PATH := _DisplayAndHotkeyPrefs.HOTKEYS_SETTINGS_PATH
+const HOTKEYS_CONFIG_VERSION := _DisplayAndHotkeyPrefs.HOTKEYS_CONFIG_VERSION
+const DEFAULT_HOTKEYS := _DisplayAndHotkeyPrefs.DEFAULT_HOTKEYS
+const DEFAULT_APP_VERSION := "0.1.2"
 const SESSION_PHASE_NAMES: Array[String] = ["boot", "title", "newgame", "bedroom", "failed"]
 
 
@@ -2435,10 +2424,6 @@ func _on_map_cell_clicked(_cell: Vector2i) -> void:
 	pass
 
 
-func _on_map_cell_hovered(_cell: Vector2i) -> void:
-	pass
-
-
 func _on_session_hud(x: int, y: int, text: String) -> void:
 	if map_view != null and map_view.visible:
 		map_view.set_leader_cell(Vector2i(x, y))
@@ -2460,8 +2445,6 @@ func _on_session_map(map_id: int, leader_x: int, leader_y: int) -> void:
 	if (phase == "title" or phase == "faulted") and overlays != null:
 		overlays.close_non_fault_modals()
 		overlays.clear_backlog()
-	if not map_view.cell_hovered.is_connected(_on_map_cell_hovered):
-		map_view.cell_hovered.connect(_on_map_cell_hovered)
 	map_view.visible = true
 	var path := AppPaths.package_root().path_join("game_data/map_tiles.json").simplify_path()
 	if not map_view.load_from_file(path, map_id):
@@ -3396,7 +3379,7 @@ func diagnostics_path() -> String:
 
 
 func build_diagnostics_report() -> String:
-	var ver := str(ProjectSettings.get_setting("application/config/version", "0.1.2"))
+	var ver := str(ProjectSettings.get_setting("application/config/version", DEFAULT_APP_VERSION))
 	var eng_ver := Engine.get_version_info()
 	var godot_ver := "%d.%d.%d" % [int(eng_ver.get("major", 4)), int(eng_ver.get("minor", 0)), int(eng_ver.get("patch", 0))]
 	var win_size := DisplayServer.window_get_size() if not _is_headless() else Vector2i(1024, 576)
@@ -4402,7 +4385,7 @@ func audio_settings_open() -> bool:
 
 
 func _format_settings_runtime_status() -> String:
-	var ver := str(ProjectSettings.get_setting("application/config/version", "0.1.3"))
+	var ver := str(ProjectSettings.get_setting("application/config/version", DEFAULT_APP_VERSION))
 	var plat := OS.get_name()
 	var res_vec := Vector2i(1024, 576) if _is_headless() else DisplayServer.window_get_size()
 	var refresh_hz := int(round(_prefs.current_refresh_rate_hz()))

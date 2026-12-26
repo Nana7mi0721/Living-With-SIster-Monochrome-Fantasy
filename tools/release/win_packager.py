@@ -6,6 +6,7 @@ import argparse
 import os
 import shutil
 import sys
+import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -39,6 +40,7 @@ from release.common import (  # noqa: E402
     validate_semver_version,
     win_four_part_version,
     write_sha256_file,
+    write_text_atomic,
 )
 
 
@@ -59,12 +61,52 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _validate_iss_token_value(key: str, value: str) -> str:
+    if any(ch in value for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"invalid control character in Inno Setup field {key}")
+    return value
+
+
+def _escape_iss_value(value: str) -> str:
+    """Escape double quotes for Inno Setup directive strings."""
+    return value.replace('"', '""')
+
+
+def _escape_iss_pascal(value: str) -> str:
+    """Escape single quotes for Inno Setup [Code] Pascal string literals."""
+    return value.replace("'", "''")
+
+
+def render_iss_template(template: str, replacements: dict[str, str], *, extra_langs: str) -> str:
+    """Render an Inno Setup template while escaping quotes for directives and [Code] strings."""
+    validated = {k: _validate_iss_token_value(k, v) for k, v in replacements.items()}
+    _validate_iss_token_value("EXTRA_LANGUAGES", extra_langs)
+    marker = "\n[Code]"
+    if marker in template:
+        head, code = template.split(marker, 1)
+        code = marker + code
+    else:
+        head, code = template, ""
+    for key, val in validated.items():
+        head = head.replace(key, _escape_iss_value(val))
+        code = code.replace(key, _escape_iss_pascal(val))
+    head = head.replace("\n@EXTRA_LANGUAGES@\n", f"\n{extra_langs}\n").replace("@EXTRA_LANGUAGES@", extra_langs)
+    return head + code
+
+
 def _create_zip_and_ledger(out_dir: Path, zip_path: Path) -> None:
-    zip_path.unlink(missing_ok=True)
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for p in sorted(out_dir.rglob("*")):
-            if p.is_file():
-                zf.write(p, f"{out_dir.name}/{p.relative_to(out_dir).as_posix()}")
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{zip_path.name}.", suffix=".tmp", dir=str(zip_path.parent))
+    os.close(fd)
+    tmp_zip = Path(tmp_name)
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for p in sorted(out_dir.rglob("*")):
+                if p.is_file():
+                    zf.write(p, f"{out_dir.name}/{p.relative_to(out_dir).as_posix()}")
+        os.replace(tmp_zip, zip_path)
+    finally:
+        tmp_zip.unlink(missing_ok=True)
 
     sha_entries: list[tuple[Path, str]] = [(zip_path, zip_path.name)]
     exe = out_dir / "game/Lwsmf.exe"
@@ -148,27 +190,30 @@ def _build_inno_installer(
         finish_w, finish_h = finish_img.size
 
     setup_base = f"{pkg_name}-setup"
-    extra_langs = f'Name: "chinesesimplified"; MessagesFile: "{str(chinese_isl.resolve()).replace(chr(47), chr(92))}"'
+    isl_win = _escape_iss_value(_validate_iss_token_value("CHINESE_ISL", str(chinese_isl.resolve()).replace("/", "\\")))
+    extra_langs = f'Name: "chinesesimplified"; MessagesFile: "{isl_win}"'
     tmpl = (repo_root / "tools/installer/lwsmf.iss.tmpl").read_text(encoding="utf-8")
-    rendered = (
-        tmpl.replace("@APP_NAME@", WINDOWS_APP_NAME)
-        .replace("@APP_VERSION@", version)
-        .replace("@STAGE_DIR@", str(out_dir.resolve()).replace("/", "\\"))
-        .replace("@OUTPUT_DIR@", str((repo_root / "dist").resolve()).replace("/", "\\"))
-        .replace("@OUTPUT_BASE_FILENAME@", setup_base)
-        .replace("@SETUP_ICON@", str(setup_icon.resolve()).replace("/", "\\"))
-        .replace("@SETUP_WELCOME@", str(setup_welcome.resolve()).replace("/", "\\"))
-        .replace("@SETUP_FINISH@", str(setup_finish.resolve()).replace("/", "\\"))
-        .replace("@SETUP_SMALL@", str(setup_small.resolve()).replace("/", "\\"))
-        .replace("@WELCOME_POSTER_WIDTH@", str(welcome_w))
-        .replace("@WELCOME_POSTER_HEIGHT@", str(welcome_h))
-        .replace("@FINISH_POSTER_WIDTH@", str(finish_w))
-        .replace("@FINISH_POSTER_HEIGHT@", str(finish_h))
-        .replace("\n@EXTRA_LANGUAGES@\n", f"\n{extra_langs}\n")
-        .replace("@EXTRA_LANGUAGES@", extra_langs)
+    rendered = render_iss_template(
+        tmpl,
+        {
+            "@APP_NAME@": WINDOWS_APP_NAME,
+            "@APP_VERSION@": version,
+            "@STAGE_DIR@": str(out_dir.resolve()).replace("/", "\\"),
+            "@OUTPUT_DIR@": str((repo_root / "dist").resolve()).replace("/", "\\"),
+            "@OUTPUT_BASE_FILENAME@": setup_base,
+            "@SETUP_ICON@": str(setup_icon.resolve()).replace("/", "\\"),
+            "@SETUP_WELCOME@": str(setup_welcome.resolve()).replace("/", "\\"),
+            "@SETUP_FINISH@": str(setup_finish.resolve()).replace("/", "\\"),
+            "@SETUP_SMALL@": str(setup_small.resolve()).replace("/", "\\"),
+            "@WELCOME_POSTER_WIDTH@": str(welcome_w),
+            "@WELCOME_POSTER_HEIGHT@": str(welcome_h),
+            "@FINISH_POSTER_WIDTH@": str(finish_w),
+            "@FINISH_POSTER_HEIGHT@": str(finish_h),
+        },
+        extra_langs=extra_langs,
     )
     iss_path = log_dir / f"lwsmf-{pkg_name}.iss"
-    iss_path.write_text(rendered, encoding="utf-8")
+    write_text_atomic(iss_path, rendered)
 
     try:
         if iscc_path.resolve().is_relative_to((repo_root / "work/out").resolve()):
@@ -176,7 +221,7 @@ def _build_inno_installer(
     except ValueError:
         pass
 
-    run_step([str(iscc_path), str(iss_path)], cwd=repo_root)
+    run_step([str(iscc_path), str(iss_path)], cwd=repo_root, timeout=900)
     setup_exe = repo_root / "dist" / f"{setup_base}.exe"
     print(f"INSTALLER_OK exe={setup_exe}", flush=True)
     if setup_exe.is_file():

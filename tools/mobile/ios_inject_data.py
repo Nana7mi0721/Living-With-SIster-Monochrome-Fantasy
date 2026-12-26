@@ -195,14 +195,31 @@ def validate_custom_engine_ipa(path: Path) -> list[str]:
         ]
         if len(pck_names) != 1:
             issues.append("engine IPA must contain exactly one payload Lwsmf.pck")
+        max_marker_len = max(len(m) for m in RUNTIME_FORBIDDEN_PCK_MARKERS)
         for name in pck_names:
-            pck_bytes = zf.read(name)
-            if len(pck_bytes) < 4 or pck_bytes[:4] != b"GDPC":
+            found_markers: set[bytes] = set()
+            overlap = b""
+            first_chunk = True
+            valid_magic = True
+            with zf.open(name, "r") as pck_stream:
+                while True:
+                    chunk = pck_stream.read(STREAM_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    if first_chunk:
+                        first_chunk = False
+                        if len(chunk) < 4 or chunk[:4] != b"GDPC":
+                            issues.append(f"engine IPA contains an invalid runtime PCK: {name}")
+                            valid_magic = False
+                            break
+                    window = overlap + chunk
+                    for marker in RUNTIME_FORBIDDEN_PCK_MARKERS:
+                        if marker not in found_markers and marker in window:
+                            found_markers.add(marker)
+                            issues.append(f"engine IPA PCK contains non-runtime content: {marker.decode('ascii')}")
+                    overlap = window[-(max_marker_len - 1) :] if max_marker_len > 1 else b""
+            if first_chunk and valid_magic:
                 issues.append(f"engine IPA contains an invalid runtime PCK: {name}")
-                continue
-            for marker in RUNTIME_FORBIDDEN_PCK_MARKERS:
-                if marker in pck_bytes:
-                    issues.append(f"engine IPA PCK contains non-runtime content: {marker.decode('ascii')}")
     return issues
 
 

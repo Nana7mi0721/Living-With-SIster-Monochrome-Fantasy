@@ -103,7 +103,7 @@ flowchart TD
 ## 📁 仓库目录结构
 
 ```text
-Living-With-Sister-Monochrome-Fantasy/
+Living-With-SIster-Monochrome-Fantasy/
 ├── .github/                 # GitHub Actions 自动化 CI 流水线与 Issue/PR 模版
 ├── converter/               # Python 离线数据工具：将 WOLF 原始二进制转换为 JSON 字节码
 ├── docs/                    # 引擎行为基线（BASELINE.json）
@@ -139,7 +139,7 @@ Living-With-Sister-Monochrome-Fantasy/
 
 ### 1. 获取发行包
 
-请前往 [Releases 页面](https://github.com/Nana7mi0721/Living-With-Sister-Monochrome-Fantasy/releases) 下载适合您平台的最新版本（当前版本：`0.1.2`）。
+请前往 [Releases 页面](https://github.com/Nana7mi0721/Living-With-SIster-Monochrome-Fantasy/releases) 下载适合您平台的最新版本（当前版本：`0.1.2`）。
 
 - **Windows 独立便携版 / 安装包**：解压 `LWSMF-0.1.2-windows-x64.zip` 至任意本地**纯英文路径**运行 `game\Lwsmf.exe`，或直接运行 `LWSMF-0.1.2-windows-x64-setup.exe`。
 - **Android 安装包**：下载 `LWSMF-0.1.2-android-arm64.apk` 安装至设备。
@@ -169,8 +169,8 @@ Windows 版产品名为“妹相随～黑白世界的缤纷冒险～”，Androi
 
 ```bash
 # 1. 克隆代码仓库
-git clone https://github.com/Nana7mi0721/Living-With-Sister-Monochrome-Fantasy.git
-cd Living-With-Sister-Monochrome-Fantasy
+git clone https://github.com/Nana7mi0721/Living-With-SIster-Monochrome-Fantasy.git
+cd Living-With-SIster-Monochrome-Fantasy
 
 # 2. 编译 Godot C# 核心库（0 errors, 0 warnings）
 dotnet build godot/Lwsmf.csproj -c Release

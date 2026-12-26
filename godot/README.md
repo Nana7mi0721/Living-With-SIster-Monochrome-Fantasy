@@ -57,7 +57,7 @@ python tools/run_godot_test.py res://tests/SaveImportTest.tscn --timeout 60
 | 右键 / Esc / X / Backspace | 取消 |
 | F2 / F3 | 游玩倾向统计浮层 / 运行时调试浮层 |
 | F4 / Shift+F4 | 窗口整数倍增（1024×576 起） / 缩放与纹理过滤切换 |
-| F5 / Shift+F5 | 帧率切换（60 / 30 / 15 fps） / 标题栏 FPS 显示 |
+| F5 / Shift+F5 | 动态帧率档位切换（按屏幕刷新率开放 120 / 90 / 80 / 60 / 30 / 15 fps） / 标题栏 FPS 显示 |
 | F6 / F7 / F8 | 快速保存 / 读取（`user://quicksave.json`） / 存档导入导出向导 |
 | Shift+F8 / 启动时按住 Shift | 随时打开「Mod 管理」 / 强制安全模式启动（跳过 Mod 挂载） |
 | F9 / F10 | 消息回顾 / 导出诊断快照（`user://diagnostic_snapshot.txt`） |

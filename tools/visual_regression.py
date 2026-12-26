@@ -308,27 +308,40 @@ def main(argv: list[str] | None = None) -> int:
             env["LWsmf_HD_PAK"] = str((repo_root / args.hd_pak).resolve() if not Path(args.hd_pak).is_absolute() else Path(args.hd_pak))
         if retail_save_dir is not None:
             env["LWsmf_RETAIL_SAVE_DIR"] = str(retail_save_dir)
+        popen_kwargs: dict[str, object] = {}
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(
+            [godot, "--path", str(repo_root / "godot"), "--rendering-driver", "opengl3", "-s", str(script_path)],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **popen_kwargs,
+        )
         try:
-            proc = subprocess.run(
-                [godot, "--path", str(repo_root / "godot"), "--rendering-driver", "opengl3", "-s", str(script_path)],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=90,
-                check=False,
-            )
+            stdout, stderr = proc.communicate(timeout=90)
         except subprocess.TimeoutExpired as exc:
+            run_godot_test._kill_process_tree(proc)
             print(f"ERROR: Godot visual regression timed out after {exc.timeout}s", file=sys.stderr)
             if exc.stdout:
                 print(exc.stdout)
             if exc.stderr:
                 print(exc.stderr, file=sys.stderr)
             return 1
-        if proc.returncode != 0 or "VISUAL_REGRESSION_CAPTURE_OK" not in proc.stdout:
-            print(proc.stdout)
-            print(proc.stderr, file=sys.stderr)
+        except BaseException:
+            run_godot_test._kill_process_tree(proc)
+            raise
+        if proc.returncode != 0 or "VISUAL_REGRESSION_CAPTURE_OK" not in stdout:
+            print(stdout)
+            print(stderr, file=sys.stderr)
             return 1
-        for line in proc.stdout.splitlines():
+        for line in stdout.splitlines():
             if line.startswith(("DLC_SAVE_LOADED", "ASSETS_CHECK")):
                 print(line)
 

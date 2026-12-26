@@ -214,6 +214,27 @@ class PageTest(unittest.TestCase):
         with self.assertRaises(mps.MapFormatError):
             mps.parse_map(data, "t.mps")
 
+    def test_oversized_event_page_and_tile_counts_are_rejected(self):
+        with self.assertRaises(mps.MapFormatError):
+            mps.parse_map(build_map(event_count=0x7FFFFFFF), "t.mps")
+
+        bad_event = bytearray(build_event(pages=[build_page()]))
+        pc_off = bad_event.index(struct.pack("<I", 1), 15)
+        bad_event[pc_off:pc_off + 4] = struct.pack("<I", 0x7FFFFFFF)
+        with self.assertRaises(mps.MapFormatError):
+            mps.parse_map(build_map([bytes(bad_event)]), "t.mps")
+
+        bad_tiles = bytearray(build_map(width=1, height=1, tiles=True))
+        # Patch width to trigger oversized tile count check.
+        name_len = struct.unpack_from("<I", bad_tiles, 25)[0]
+        w_off = 25 + 4 + name_len + 4
+        bad_tiles[w_off:w_off + 4] = struct.pack("<I", 100_000)
+        with self.assertRaises(mps.MapFormatError):
+            mps.parse_map(bytes(bad_tiles), "t.mps")
+
+    def test_known_opcodes_shared_from_schema(self):
+        self.assertIs(mps.KNOWN_OPCODES, schema.KNOWN_OPCODES)
+
 
 class ProgramTest(unittest.TestCase):
     def test_program_shape_without_compiler(self):

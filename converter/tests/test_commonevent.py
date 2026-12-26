@@ -57,6 +57,44 @@ class TestCommonEventSynthetic(unittest.TestCase):
         finally:
             os.unlink(temp_path)
 
+    def test_oversized_counts_are_rejected(self):
+        from converter.reader import Reader, WolfEof
+
+        header = (
+            commonevent.MAGIC
+            + bytes([commonevent.VERSION_HEADER])
+            + commonevent.MAGIC_TYPE
+            + bytes([commonevent.VERSION])
+            + struct.pack("<I", 0x7FFFFFFF)
+        )
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(header)
+            temp_path = f.name
+        try:
+            with self.assertRaises(commonevent.CommonEventFormatError):
+                commonevent.load(temp_path)
+        finally:
+            os.unlink(temp_path)
+
+        # Oversized arg_page_count inside parse_event must fail closed via check_count.
+        ev = bytearray([commonevent.EVENT_START])
+        ev += struct.pack("<I", 0)  # id
+        ev += bytes([0])  # raw_condition
+        ev += struct.pack("<II", 0, 0)  # cond_var, cond_val
+        ev += bytes([0, 0])  # arg counts
+        ev += struct.pack("<I", 0)  # empty title
+        ev += struct.pack("<I", 0)  # line_count = 0
+        ev += commonevent.UNKNOWN_4
+        ev += struct.pack("<I", 0)  # empty memo
+        ev += bytes([commonevent.SEP_1])
+        ev += struct.pack("<I", 0)  # arg_names = []
+        ev += struct.pack("<I", 0x7FFFFFFF)  # oversized arg_page_count
+        with self.assertRaises(WolfEof):
+            commonevent.parse_event(Reader(bytes(ev)))
+
+    def test_known_opcodes_shared_from_schema(self):
+        self.assertIs(commonevent.KNOWN_OPCODES, schema.KNOWN_OPCODES)
+
 
 if __name__ == "__main__":
     unittest.main()

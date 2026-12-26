@@ -103,7 +103,7 @@ flowchart TD
 ## 📁 Repository Structure
 
 ```text
-Living-With-Sister-Monochrome-Fantasy/
+Living-With-SIster-Monochrome-Fantasy/
 ├── .github/                 # GitHub Actions CI workflow & Issue/PR templates
 ├── converter/               # Python tool compiling WOLF binary data into JSON bytecode
 ├── docs/                    # Engine behaviour baseline data (BASELINE.json)
@@ -138,7 +138,7 @@ Living-With-Sister-Monochrome-Fantasy/
 > 📖 **For complete installation instructions, keyboard/mouse & mobile touch controls, save transfers, and experimental mod usage across Windows / Android / iOS, see the [Player Guide (`PLAYER_GUIDE.md`)](PLAYER_GUIDE.md).**
 
 ### 1. Download Release
-Download the latest release (`0.1.2`) for your platform from the [Releases Page](https://github.com/Nana7mi0721/Living-With-Sister-Monochrome-Fantasy/releases):
+Download the latest release (`0.1.2`) for your platform from the [Releases Page](https://github.com/Nana7mi0721/Living-With-SIster-Monochrome-Fantasy/releases):
 
 - **Windows Portable / Installer**: Extract `LWSMF-0.1.2-windows-x64.zip` to an **ASCII-only path** and run `game\Lwsmf.exe`, or run `LWSMF-0.1.2-windows-x64-setup.exe`.
 - **Android APK**: Install `LWSMF-0.1.2-android-arm64.apk` on your Android 7.0+ (arm64-v8a) device.
@@ -165,8 +165,8 @@ See [`CHANGELOG.md`](CHANGELOG.md) and `godot/presentation_gd/SaveTransferArchiv
 ### Build from Source
 ```bash
 # Clone the repository
-git clone https://github.com/Nana7mi0721/Living-With-Sister-Monochrome-Fantasy.git
-cd Living-With-Sister-Monochrome-Fantasy
+git clone https://github.com/Nana7mi0721/Living-With-SIster-Monochrome-Fantasy.git
+cd Living-With-SIster-Monochrome-Fantasy
 
 # Build the C# core library (0 errors, 0 warnings)
 dotnet build godot/Lwsmf.csproj -c Release

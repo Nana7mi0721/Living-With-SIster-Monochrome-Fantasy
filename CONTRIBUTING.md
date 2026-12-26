@@ -12,7 +12,8 @@
 - `godot/core_cs/`：C# 12（.NET 8 / 9）确定性虚拟机调度器、存档、原生 Mod VFS 与游戏状态机（无帧率依赖，纯逻辑流转）
 - `godot/core_cs.Tests/`：无商业数据依赖的纯 .NET xUnit 单元测试
 - `godot/presentation/` 与 `godot/presentation_gd/`：C# 原生桥接与 Godot 4.7.2 GDScript 呈现层（视口管理、复合立绘层级、文本排版、音效混音、跨端传档与 Mod UI）
-- `docs/`：引擎行为基线（`BASELINE.json`）与历史 Mod 兼容调研报告（`research/`）
+- `docs/`：引擎行为基线（`BASELINE.json`）
+- `oracle/`：Oracle 运行轨迹夹具与双向差分核验工具
 - `tools/`：自动化测试、发布打包、多端构建与质量门禁工具
 
 ---

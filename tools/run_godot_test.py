@@ -151,23 +151,36 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
     if proc.poll() is not None:
         return
     if os.name == "nt":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
     else:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
     try:
         proc.wait(timeout=3.0)
     except subprocess.TimeoutExpired:
         proc.kill()
-        proc.wait(timeout=2.0)
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def match_fatal_line(line: str) -> str | None:
@@ -271,7 +284,11 @@ def _stream_run(
                 if matched is not None:
                     fatal_reason = matched
 
-    rc = proc.wait()
+    try:
+        rc = proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        rc = proc.wait(timeout=2.0)
     if timed_out:
         return 124, lines, f"timeout after {timeout_sec:.1f}s"
     if fatal_reason is not None:

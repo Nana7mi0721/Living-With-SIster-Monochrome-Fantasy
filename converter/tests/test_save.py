@@ -309,8 +309,137 @@ class TestSaveImport(unittest.TestCase):
             import json
             with open(os.path.join(reports_dir, "save_import.json"), encoding="utf-8") as handle:
                 report = json.load(handle)
+            self.assertEqual(report["producer"], schema.PRODUCER)
             self.assertEqual(len(report["slots"]), 1)
             self.assertEqual(report["slots"][0]["recovered"]["play_time"]["seconds"], 654)
+
+    def test_save_missing_save_dir_returns_exit_2(self):
+        import contextlib
+        import io
+        from converter import cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_dir = os.path.join(tmp, "no_such_saves")
+            reports_dir = os.path.join(tmp, "reports")
+            args = cli.build_parser().parse_args([
+                "save", "--save-dir", missing_dir, "--reports", reports_dir
+            ])
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = save.run(args)
+            self.assertEqual(code, 2)
+            self.assertIn("not found", stderr.getvalue())
+            self.assertFalse(os.path.exists(os.path.join(reports_dir, "save_import.json")))
+
+    def test_save_checksum_mismatch_emits_warning(self):
+        import contextlib
+        import io
+        import json
+        from converter import cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            save_dir = os.path.join(tmp, "saves")
+            reports_dir = os.path.join(tmp, "reports")
+            os.makedirs(save_dir, exist_ok=True)
+            bad = bytearray(_build_synthetic_save(42))
+            bad[2] ^= 0xFF
+            p = os.path.join(save_dir, "SaveData01.sav")
+            with open(p, "wb") as f:
+                f.write(bytes(bad))
+
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                res = save.import_save_file(p, 1)
+            self.assertFalse(res["checksum_ok"])
+            self.assertIn("warning:", stderr.getvalue())
+            self.assertIn("checksum mismatch", stderr.getvalue())
+
+            args = cli.build_parser().parse_args([
+                "save", "--save-dir", save_dir, "--reports", reports_dir
+            ])
+            stderr_cli = io.StringIO()
+            with contextlib.redirect_stderr(stderr_cli):
+                self.assertEqual(save.run(args), 0)
+            self.assertIn("checksum mismatch", stderr_cli.getvalue())
+            with open(os.path.join(reports_dir, "save_import.json"), encoding="utf-8") as f:
+                report = json.load(f)
+            self.assertEqual(report["producer"], schema.PRODUCER)
+            self.assertFalse(report["slots"][0]["checksum_ok"])
+
+    def test_database_tileset_uses_reader_decode_and_check_count_bounds(self):
+        from converter.reader import Reader
+
+        r = Reader(b"\x00" * 8)
+        self.assertEqual(r.check_count(2, 4, "ok"), 2)
+        with self.assertRaises(WolfEof):
+            r.check_count(-1, 4, "neg")
+        with self.assertRaises(WolfEof):
+            r.check_count(3, 4, "over")
+        with self.assertRaises(WolfEof):
+            r.u32_array(-1)
+        with self.assertRaises(WolfEof):
+            r.i32_array(-1)
+        with self.assertRaises(WolfEof):
+            Reader(struct.pack("<I", 1000)).t_str_array()
+
+        def pack_t_str(raw: bytes) -> bytes:
+            data = raw + b"\x00"
+            return struct.pack("<I", len(data)) + data
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Valid TileSetData.dat (version 209 -> 15 autotile slots) with invalid UTF-8 bytes
+            # in autotile[0] must record a decode warning via Reader.decode(raw).
+            tileset_path = os.path.join(tmp, "TileSetData.dat")
+            body = bytearray()
+            body += database.TILE_MAGIC
+            body.append(0x55)
+            body += database.TILE_MAGIC_TYPE
+            body.append(database.TILE_VERSION_209)
+            body += struct.pack("<I", 1)  # count
+            body += pack_t_str(b"ts")  # name
+            body += pack_t_str(b"base")  # base_image
+            body += pack_t_str(b"\xff\xfe")  # invalid UTF-8 autotile
+            for _ in range(14):
+                body += struct.pack("<I", 0)
+            body.append(database.TILE_SEPARATOR)
+            body += struct.pack("<I", 0)  # tag_count
+            body.append(database.TILE_SEPARATOR)
+            body += struct.pack("<I", 0)  # passable_count
+            body.append(database.TILE_FOOTER)
+            with open(tileset_path, "wb") as f:
+                f.write(bytes(body))
+            tilesets, warnings = database.parse_tileset_file(tileset_path)
+            self.assertIn("\ufffd", tilesets[0]["autotiles"][0])
+            self.assertEqual(len(warnings), 1)
+
+            # Oversized count checks across Game.dat, TileSetData.dat, MapTree.dat.
+            game_bad = os.path.join(tmp, "Game_bad.dat")
+            with open(game_bad, "wb") as f:
+                f.write(database.GAME_MAGIC + b"\x55" + struct.pack("<I", 0x7FFFFFFF))
+            with self.assertRaises(WolfEof):
+                database.parse_game_dat(game_bad)
+
+            tile_bad = os.path.join(tmp, "Tile_bad.dat")
+            with open(tile_bad, "wb") as f:
+                f.write(
+                    database.TILE_MAGIC
+                    + b"\x55"
+                    + database.TILE_MAGIC_TYPE
+                    + bytes([database.TILE_VERSION_210])
+                    + struct.pack("<I", 0x7FFFFFFF)
+                )
+            with self.assertRaises(WolfEof):
+                database.parse_tileset_file(tile_bad)
+
+            maptree_bad = os.path.join(tmp, "MapTree_bad.dat")
+            with open(maptree_bad, "wb") as f:
+                f.write(
+                    database.MAPTREE_MAGIC
+                    + bytes([database.MAPTREE_VERSION])
+                    + struct.pack("<I", 0x7FFFFFFF)
+                )
+            with self.assertRaises(WolfEof):
+                database.parse_maptree_file(maptree_bad)
 
     def test_wolf_08e_truncated_trailer_is_rejected_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:

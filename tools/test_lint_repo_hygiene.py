@@ -135,6 +135,23 @@ class TestRepoHygieneLint(unittest.TestCase):
             self.assertTrue(any("WO-42" in err for err in errs), errs)
             self.assertTrue(any("BUG-7" in err for err in errs), errs)
 
+    def test_rejects_numeric_round_review_tags_in_comments(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "sample.cs").write_text(
+                "// R3-17: JSON-escaped path rule\n"
+                "// r4-02: lower-case round defect\n"
+                "// R10-01: multi-digit round defect\n"
+                "// PATCH-03: registered patch stays allowed\n"
+                "string label = \"R3-17\";\n",
+                encoding="utf-8",
+            )
+            errs = lrh.check_comment_hygiene(root, ["sample.cs"])
+            self.assertEqual(len(errs), 3)
+            self.assertTrue(any("R3-17" in err for err in errs), errs)
+            self.assertTrue(any("r4-02" in err for err in errs), errs)
+            self.assertTrue(any("R10-01" in err for err in errs), errs)
+
     def test_rejects_decorative_banner_comments_in_code_and_tests(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

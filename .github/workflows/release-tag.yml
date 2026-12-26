@@ -10,6 +10,11 @@ on:
         description: 'Release tag to prepare (e.g. v0.1.2 or v0.1.2-rc1)'
         required: true
         type: string
+      allow_published_overwrite:
+        description: 'Allow updating an already-published (non-draft) Release'
+        required: false
+        type: boolean
+        default: false
 
 # Action pinning policy: official GitHub actions/* track major tags; third-party actions pin full commit SHAs.
 permissions:
@@ -74,6 +79,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
           IS_PRERELEASE: ${{ steps.notes.outputs.is_prerelease }}
+          ALLOW_PUBLISHED_OVERWRITE: ${{ inputs.allow_published_overwrite == true }}
         shell: bash
         run: |
           set -euo pipefail
@@ -83,6 +89,10 @@ jobs:
             PRERELEASE_FLAG="--prerelease=false"
           fi
           if IS_DRAFT="$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+            if [ "$IS_DRAFT" != "true" ] && [ "$ALLOW_PUBLISHED_OVERWRITE" != "true" ]; then
+              echo "ERROR: Refusing to overwrite already-published Release $TAG (isDraft=$IS_DRAFT). Re-run via workflow_dispatch with allow_published_overwrite=true to update it explicitly." >&2
+              exit 1
+            fi
             EDIT_ARGS=(
               --title "LWSMF $TAG"
               --notes-file release_notes.md

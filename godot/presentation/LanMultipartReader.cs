@@ -9,7 +9,7 @@ namespace Lwsmf.Presentation;
 
 public partial class LanSaveUploadServer : RefCounted
 {
-    private sealed class MultipartStreamReader
+    internal sealed class MultipartStreamReader
     {
         private readonly Stream _body;
         private readonly byte[] _dashBoundary;

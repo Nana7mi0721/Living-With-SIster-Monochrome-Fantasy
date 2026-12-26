@@ -713,4 +713,211 @@ public sealed class LanAndStagingSecurityTests
         Assert.Contains("FileSha256Cache.TryGet", stagingSrc, StringComparison.Ordinal);
         Assert.Contains("FileSha256Cache.Set", stagingSrc, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void LanHttpRequestParser_ParsesValidRequestAndRejectsSmugglingOrMalformedHeaders()
+    {
+        bool ok = LanHttpRequestParser.TryParseHeaders(
+            "POST /upload?token=abc%20123&mode=mod HTTP/1.1\r\n" +
+            "Host: 192.168.1.5:18080\r\n" +
+            "Content-Type: multipart/form-data; boundary=xyz\r\n" +
+            "X-Custom: first\r\n" +
+            "X-Custom: second\r\n" +
+            "Content-Length: 42",
+            out string method,
+            out string path,
+            out string queryToken,
+            out string rawQuery,
+            out Dictionary<string, string> headers);
+
+        Assert.True(ok);
+        Assert.Equal("POST", method);
+        Assert.Equal("/upload", path);
+        Assert.Equal("abc 123", queryToken);
+        Assert.Equal("token=abc%20123&mode=mod", rawQuery);
+        Assert.Equal("42", headers["Content-Length"]);
+        Assert.Equal("second", headers["X-Custom"]);
+
+        // Reject duplicate single-value headers and Transfer-Encoding + Content-Length coexistence.
+        Assert.False(LanHttpRequestParser.TryParseHeaders(
+            "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1\r\nContent-Length: 1",
+            out _, out _, out _, out _, out _));
+        Assert.False(LanHttpRequestParser.TryParseHeaders(
+            "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Upload-Token: a\r\nX-Upload-Token: b",
+            out _, out _, out _, out _, out _));
+        Assert.False(LanHttpRequestParser.TryParseHeaders(
+            "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 0",
+            out _, out _, out _, out _, out _));
+
+        // Reject duplicate token query parameter, bad header name, missing colon, blank line, and excessive header lines.
+        Assert.False(LanHttpRequestParser.TryParseHeaders(
+            "GET /upload?token=a&token=b HTTP/1.1\r\nHost: 127.0.0.1",
+            out _, out _, out _, out _, out _));
+        Assert.False(LanHttpRequestParser.TryParseHeaders(
+            "GET /upload HTTP/1.1\r\nBad Name: 1",
+            out _, out _, out _, out _, out _));
+        Assert.False(LanHttpRequestParser.TryParseHeaders(
+            "GET /upload HTTP/1.1\r\nMissingColon",
+            out _, out _, out _, out _, out _));
+        Assert.False(LanHttpRequestParser.TryParseHeaders(
+            "GET /upload HTTP/1.1\r\n\r\nHost: 127.0.0.1",
+            out _, out _, out _, out _, out _));
+        Assert.False(LanHttpRequestParser.TryParseHeaders(
+            "GET",
+            out _, out _, out _, out _, out _));
+
+        var tooMany = new System.Text.StringBuilder("GET / HTTP/1.1");
+        for (int i = 0; i < 65; i++)
+        {
+            tooMany.Append("\r\nX-H").Append(i).Append(": v");
+        }
+        Assert.False(LanHttpRequestParser.TryParseHeaders(
+            tooMany.ToString(), out _, out _, out _, out _, out _));
+    }
+
+    [Fact]
+    public void LanHttpRequestParser_QueryParamHelpersHandleEscapingAndDuplicates()
+    {
+        Assert.True(LanHttpRequestParser.TryExtractSingleQueryParam("", "token", out string empty));
+        Assert.Equal("", empty);
+        Assert.True(LanHttpRequestParser.TryExtractSingleQueryParam("a=1&token=hello+world%21", "token", out string decoded));
+        Assert.Equal("hello world!", decoded);
+        Assert.True(LanHttpRequestParser.TryExtractSingleQueryParam("a=1&token=%ZZ", "token", out string badPct));
+        Assert.Equal("%ZZ", badPct);
+        Assert.False(LanHttpRequestParser.TryExtractSingleQueryParam("token=a&token=b", "token", out string dup));
+        Assert.Equal("", dup);
+
+        Assert.Equal("val", LanHttpRequestParser.ExtractQueryParam("foo=%ZZ&bar=val", "bar"));
+        Assert.Equal("", LanHttpRequestParser.ExtractQueryParam("foo=1", "missing"));
+        Assert.Equal("", LanHttpRequestParser.ExtractQueryParam("", "missing"));
+        Assert.Equal("%ZZ", LanHttpRequestParser.ExtractQueryParam("bar=%ZZ", "bar"));
+    }
+
+    [Fact]
+    public void LanResponseCommitState_AndUploadLimits_EnforceContracts()
+    {
+        var state = new LanResponseCommitState();
+        Assert.False(state.IsCommitted);
+        Assert.True(state.CanWriteErrorResponse);
+        state.MarkCommitted();
+        Assert.True(state.IsCommitted);
+        Assert.False(state.CanWriteErrorResponse);
+
+        Assert.Equal(128L * 1024L * 1024L, LanUploadLimits.GetMaxZipBytes(isModMode: false));
+        Assert.Equal(512L * 1024L * 1024L, LanUploadLimits.GetMaxZipBytes(isModMode: true));
+    }
+
+    [Fact]
+    public void LanUploadThroughputWatchdog_AdvancesWindowAndRejectsStalledStreams()
+    {
+        long clock = 1000;
+        var watchdog = new LanUploadThroughputWatchdog(windowMs: 1000, minBytesPerWindow: 100, nowMs: () => clock);
+
+        // Before the window elapses, even zero bytes is permitted.
+        Assert.True(watchdog.RecordBytesAndCheck(40, out bool advanced));
+        Assert.False(advanced);
+
+        // Meeting minimum throughput across the window boundary advances and resets the counter.
+        clock = 2000;
+        Assert.True(watchdog.RecordBytesAndCheck(60, out advanced));
+        Assert.True(advanced);
+
+        // Next window with insufficient throughput stalls and throws.
+        clock = 3000;
+        Assert.Throws<IOException>(() => watchdog.ThrowIfStalled(10));
+    }
+
+    [Fact]
+    public void StagingSha256Cache_EvictsLruAndRemovesOnlyMatchingDirectoryPrefix()
+    {
+        var cache = new StagingSha256Cache(maxEntries: 2, ignoreCase: true);
+        string dirA = Path.Combine(Path.GetTempPath(), "lwsmf_cache_a");
+        string dirA2 = dirA + "2";
+        string k1 = Path.Combine(dirA, "one.zip");
+        string k2 = Path.Combine(dirA2, "two.zip");
+        string k3 = Path.Combine(dirA, "three.zip");
+
+        cache.Set(k1, 10, 100, "sha1", "zip");
+        cache.Set(k2, 20, 200, "sha2", "zip");
+        // Touch k1 so k2 becomes the least-recently-used entry.
+        Assert.True(cache.TryGet(k1.ToUpperInvariant(), 10, 100, out string sha, out string magic));
+        Assert.Equal("sha1", sha);
+        Assert.Equal("zip", magic);
+        Assert.False(cache.TryGet(k1, 11, 100, out _, out _));
+
+        // Adding k3 must evict k2, keeping k1.
+        cache.Set(k3, 30, 300, "sha3", "zip");
+        Assert.True(cache.TryGet(k1, 10, 100, out _, out _));
+        Assert.False(cache.TryGet(k2, 20, 200, out _, out _));
+
+        // Prefix removal on dirA must not remove entries under sibling dirA2.
+        cache.Set(k2, 20, 200, "sha2", "zip");
+        cache.RemoveByDirectoryPrefix(dirA);
+        Assert.False(cache.TryGet(k1, 10, 100, out _, out _));
+        Assert.False(cache.TryGet(k3, 30, 300, out _, out _));
+        Assert.True(cache.TryGet(k2, 20, 200, out _, out _));
+
+        cache.Clear();
+        Assert.False(cache.TryGet(k2, 20, 200, out _, out _));
+    }
+
+    [Fact]
+    public async Task LanBoundedHttpBodyStream_ReadsInitialAndInnerStreamAndEnforcesBounds()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new LanBoundedHttpBodyStream(Stream.Null, ArraySegment<byte>.Empty, -1));
+
+        byte[] initial = System.Text.Encoding.ASCII.GetBytes("hello ");
+        byte[] rest = System.Text.Encoding.ASCII.GetBytes("world!");
+        using var inner = new MemoryStream(rest);
+        using var bounded = new LanBoundedHttpBodyStream(
+            inner,
+            new ArraySegment<byte>(initial),
+            contentLength: initial.Length + rest.Length,
+            totalReadTimeout: TimeSpan.FromSeconds(5));
+
+        Assert.True(bounded.CanRead);
+        Assert.False(bounded.CanSeek);
+        Assert.False(bounded.CanWrite);
+        Assert.Throws<NotSupportedException>(() => bounded.Length);
+        Assert.Throws<NotSupportedException>(() => bounded.Position);
+        Assert.Throws<NotSupportedException>(() => bounded.Seek(0, SeekOrigin.Begin));
+        Assert.Throws<NotSupportedException>(() => bounded.SetLength(0));
+        Assert.Throws<NotSupportedException>(() => bounded.Write(initial, 0, 1));
+        Assert.Throws<NotSupportedException>(() => bounded.Flush());
+
+        byte[] outBuf = new byte[32];
+        int total = 0;
+        int n;
+        while ((n = await bounded.ReadAsync(outBuf, total, 4, CancellationToken.None)) > 0)
+        {
+            total += n;
+        }
+        Assert.Equal("hello world!", System.Text.Encoding.ASCII.GetString(outBuf, 0, total));
+
+        // Unexpected EOF before Content-Length must throw IOException.
+        using var shortInner = new MemoryStream(new byte[] { 1, 2 });
+        using var truncated = new LanBoundedHttpBodyStream(
+            shortInner,
+            ArraySegment<byte>.Empty,
+            contentLength: 5,
+            totalReadTimeout: TimeSpan.FromSeconds(5));
+        byte[] small = new byte[5];
+        int first = truncated.Read(small, 0, 5);
+        Assert.Equal(2, first);
+        Assert.Throws<IOException>(() => truncated.Read(small, 2, 3));
+
+        // Exceeded throughput watchdog throws IOException on inner stream read.
+        long clock = 0;
+        var stalledWatchdog = new LanUploadThroughputWatchdog(windowMs: 10, minBytesPerWindow: 1000, nowMs: () => clock);
+        clock = 100;
+        using var dataInner = new MemoryStream(new byte[8]);
+        using var watched = new LanBoundedHttpBodyStream(
+            dataInner,
+            ArraySegment<byte>.Empty,
+            contentLength: 8,
+            totalReadTimeout: TimeSpan.FromSeconds(5),
+            throughputWatchdog: stalledWatchdog);
+        Assert.Throws<IOException>(() => watched.Read(new byte[8], 0, 8));
+    }
 }

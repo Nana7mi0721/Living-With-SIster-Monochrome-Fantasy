@@ -619,26 +619,296 @@ class ToolchainAndCiTest(unittest.TestCase):
                 kill_mock.assert_called_once_with(fake_proc)
 
             seen_env: dict[str, str] = {}
+            seen_cmds: list[list[str]] = []
 
-            def fake_subproc_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            def _record_and_capture(cmd: list[str], **kwargs: object) -> None:
+                seen_cmds.append(list(cmd))
                 seen_env.update(kwargs["env"])  # type: ignore[arg-type]
                 out_dir = Path(seen_env["LWsmf_VISUAL_OUT"])
                 from PIL import Image
 
                 Image.new("RGB", (16, 16), (0, 0, 0)).save(out_dir / "shot.png")
+
+            class _FakeProc:
+                pid = 1234
+                returncode = 0
+
+                def __init__(self, *, text: bool) -> None:
+                    self._text = text
+
+                def poll(self) -> int:
+                    return 0
+
+                def communicate(self, timeout: float | None = None) -> tuple[str | bytes, str | bytes]:
+                    _ = timeout
+                    if self._text:
+                        return "VISUAL_REGRESSION_CAPTURE_OK\n", ""
+                    return b"VISUAL_REGRESSION_CAPTURE_OK\n", b""
+
+                def __enter__(self) -> "_FakeProc":
+                    return self
+
+                def __exit__(self, *_args: object) -> None:
+                    return None
+
+            def fake_subproc_popen(cmd: list[str], **kwargs: object) -> _FakeProc:
+                _record_and_capture(cmd, **kwargs)
+                return _FakeProc(text=bool(kwargs.get("text", False) or kwargs.get("universal_newlines", False)))
+
+            def fake_subproc_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                _record_and_capture(cmd, **kwargs)
                 return subprocess.CompletedProcess(cmd, 0, stdout="VISUAL_REGRESSION_CAPTURE_OK\n", stderr="")
 
             with (
                 mock.patch.dict(os.environ, base_env, clear=False),
                 mock.patch.object(visual_regression, "find_godot", return_value="godot"),
                 mock.patch.object(visual_regression, "find_retail_save_dir", return_value=None),
+                mock.patch.object(visual_regression.subprocess, "Popen", side_effect=fake_subproc_popen),
                 mock.patch.object(visual_regression.subprocess, "run", side_effect=fake_subproc_run),
             ):
                 rc = visual_regression.main(["--out-dir", str(root / "vis_out")])
             self.assertEqual(rc, 0)
+            self.assertEqual(len(seen_cmds), 1)
             self.assertNotIn("WOLF_LIVE_RNG", seen_env)
             for key in ("APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "HOME", "USERPROFILE"):
                 self.assertNotEqual(seen_env[key], base_env[key])
+
+    def test_extract_ipa_and_download_verify_sha256sums_and_artifact_digest(self) -> None:
+        import hashlib
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ipa_src = root / "LWSMF-0.1.2-ios-arm64.ipa"
+            with zipfile.ZipFile(ipa_src, "w") as zf:
+                zf.writestr("Payload/Lwsmf.app/Info.plist", b"plist")
+            ipa_bytes = ipa_src.read_bytes()
+            ipa_sha = hashlib.sha256(ipa_bytes).hexdigest()
+
+            art_ok = root / "art_ok.zip"
+            with zipfile.ZipFile(art_ok, "w") as zf:
+                zf.writestr("LWSMF-0.1.2-ios-arm64.ipa", ipa_bytes)
+                zf.writestr("SHA256SUMS.txt", f"{ipa_sha}  LWSMF-0.1.2-ios-arm64.ipa\n")
+            art_ok_sha = hashlib.sha256(art_ok.read_bytes()).hexdigest()
+
+            out_ok = root / "out_ok"
+            extracted = github_ios_ci.extract_ipa_from_artifact_zip(
+                art_ok, out_ok, expected_digest=f"sha256:{art_ok_sha}"
+            )
+            self.assertEqual(extracted.read_bytes(), ipa_bytes)
+            self.assertTrue((out_ok / "SHA256SUMS.txt").is_file())
+
+            # Wrong artifact digest is rejected before any file is committed to out_dir.
+            out_bad_digest = root / "out_bad_digest"
+            with self.assertRaises(github_ios_ci.GitHubCIError):
+                github_ios_ci.extract_ipa_from_artifact_zip(
+                    art_ok, out_bad_digest, expected_digest=f"sha256:{'0' * 64}"
+                )
+            self.assertFalse((out_bad_digest / "LWSMF-0.1.2-ios-arm64.ipa").exists())
+
+            # Unsupported or malformed artifact digest fails closed.
+            for bad_digest in ("sha512:" + "a" * 128, "sha256:not-hex"):
+                with self.assertRaises(github_ios_ci.GitHubCIError):
+                    github_ios_ci.extract_ipa_from_artifact_zip(
+                        art_ok, root / "out_fmt", expected_digest=bad_digest
+                    )
+
+            # Mismatched SHA256SUMS.txt entry rejects extraction and cleans up temp files.
+            art_bad_sum = root / "art_bad_sum.zip"
+            with zipfile.ZipFile(art_bad_sum, "w") as zf:
+                zf.writestr("LWSMF-0.1.2-ios-arm64.ipa", ipa_bytes)
+                zf.writestr("SHA256SUMS.txt", f"{'f' * 64}  LWSMF-0.1.2-ios-arm64.ipa\n")
+            out_bad_sum = root / "out_bad_sum"
+            with self.assertRaises(github_ios_ci.GitHubCIError):
+                github_ios_ci.extract_ipa_from_artifact_zip(art_bad_sum, out_bad_sum)
+            self.assertFalse((out_bad_sum / "LWSMF-0.1.2-ios-arm64.ipa").exists())
+            self.assertEqual(list(out_bad_sum.glob(".*.tmp")), [])
+
+            # Missing SHA256SUMS.txt fails closed.
+            art_no_sum = root / "art_no_sum.zip"
+            with zipfile.ZipFile(art_no_sum, "w") as zf:
+                zf.writestr("LWSMF-0.1.2-ios-arm64.ipa", ipa_bytes)
+            with self.assertRaises(github_ios_ci.GitHubCIError):
+                github_ios_ci.extract_ipa_from_artifact_zip(art_no_sum, root / "out_no_sum")
+
+            # download_run_ipa enforces API metadata digest end-to-end.
+            fake_client = mock.Mock()
+            fake_client.download_file.side_effect = lambda _url, dst: dst.write_bytes(art_ok.read_bytes())
+            art_meta_ok = {
+                "name": "LWSMF-0.1.2-ios-arm64",
+                "archive_download_url": "https://example.invalid/art.zip",
+                "size_in_bytes": len(art_ok.read_bytes()),
+                "digest": f"sha256:{art_ok_sha}",
+            }
+            with mock.patch.object(github_ios_ci.ios_inject_data, "validate_custom_engine_ipa", return_value=[]):
+                got = github_ios_ci.download_run_ipa(
+                    fake_client, 77, "0.1.2", root / "dl_ok", artifacts=[art_meta_ok]
+                )
+            self.assertEqual(got.read_bytes(), ipa_bytes)
+
+            art_meta_bad = dict(art_meta_ok, digest=f"sha256:{'1' * 64}")
+            with self.assertRaises(github_ios_ci.GitHubCIError):
+                github_ios_ci.download_run_ipa(
+                    fake_client, 77, "0.1.2", root / "dl_bad", artifacts=[art_meta_bad]
+                )
+
+    def test_register_dispatched_run_filters_by_head_branch(self) -> None:
+        client = mock.Mock()
+        client.repo = "owner/repo"
+        client.canonicalize_repo.return_value = "owner/repo"
+        client.list_workflow_runs.side_effect = [
+            [{"id": 10, "head_branch": "master", "created_at": "2026-01-01T00:00:00Z"}],
+            [
+                {"id": 11, "head_branch": "feature/other", "created_at": "2099-01-01T00:00:00Z", "html_url": "https://example.invalid/11"},
+                {"id": 12, "created_at": "2099-01-01T00:00:00Z", "html_url": "https://example.invalid/12"},
+            ],
+            [
+                {"id": 11, "head_branch": "feature/other", "created_at": "2099-01-01T00:00:00Z", "html_url": "https://example.invalid/11"},
+                {"id": 13, "head_branch": "release/0.1.2", "created_at": "2099-01-01T00:00:00Z", "html_url": "https://example.invalid/13"},
+            ],
+        ]
+        with mock.patch.object(github_ios_ci.time, "sleep"):
+            rid, url, _elapsed = github_ios_ci._register_dispatched_run(
+                client,
+                "ios-unsigned.yml",
+                ref="release/0.1.2",
+                dispatch_fn=lambda: None,
+                poll_interval=1,
+                timeout_seconds=30,
+            )
+        self.assertEqual(rid, 13)
+        self.assertEqual(url, "https://example.invalid/13")
+
+    def test_wait_for_workflow_run_persists_checkpoint_and_tolerates_transient_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = Path(tmp) / "last_run.json"
+            client = mock.Mock()
+            client.repo = "owner/repo"
+            client.request_json.side_effect = [
+                github_ios_ci.GitHubCIError("GitHub API GET /x failed (HTTP 502): Bad Gateway"),
+                github_ios_ci.GitHubCIError("GitHub API network error (/x): reset after 4 attempts"),
+                (200, {"id": 55, "status": "in_progress", "conclusion": None, "html_url": "https://example.invalid/55"}),
+                github_ios_ci.GitHubCIError("GitHub API GET /x failed (HTTP 503): Service Unavailable"),
+                (200, {"id": 55, "status": "completed", "conclusion": "success", "html_url": "https://example.invalid/55"}),
+            ]
+            with (
+                mock.patch.object(github_ios_ci.time, "sleep"),
+                mock.patch("sys.stderr", new=io.StringIO()),
+            ):
+                rid, url = github_ios_ci._wait_for_workflow_run(
+                    client,
+                    "ios-unsigned.yml",
+                    55,
+                    poll_interval=1,
+                    timeout_seconds=60,
+                    checkpoint_path=cp,
+                    max_consecutive_errors=3,
+                )
+            self.assertEqual((rid, url), (55, "https://example.invalid/55"))
+            self.assertTrue(cp.is_file())
+            data = json.loads(cp.read_text(encoding="utf-8"))
+            self.assertEqual(data["run_id"], 55)
+            self.assertEqual(data["status"], "completed")
+            self.assertEqual(data["conclusion"], "success")
+            self.assertEqual(data["workflow"], "ios-unsigned.yml")
+            self.assertEqual(list(cp.parent.glob(".*.tmp")), [])
+
+            # Non-transient HTTP errors (e.g. 404) fail immediately.
+            client_404 = mock.Mock()
+            client_404.repo = "owner/repo"
+            client_404.request_json.side_effect = github_ios_ci.GitHubCIError(
+                "GitHub API GET /x failed (HTTP 404): Not Found"
+            )
+            with self.assertRaises(github_ios_ci.GitHubCIError):
+                github_ios_ci._wait_for_workflow_run(
+                    client_404, "ios-unsigned.yml", 56, checkpoint_path=cp, max_consecutive_errors=5
+                )
+
+            # Consecutive transient errors exceeding the limit still abort.
+            client_503 = mock.Mock()
+            client_503.repo = "owner/repo"
+            client_503.request_json.side_effect = [
+                github_ios_ci.GitHubCIError("GitHub API GET /x failed (HTTP 503): down"),
+                github_ios_ci.GitHubCIError("GitHub API GET /x failed (HTTP 503): down"),
+            ]
+            with (
+                mock.patch.object(github_ios_ci.time, "sleep"),
+                mock.patch("sys.stderr", new=io.StringIO()),
+            ):
+                with self.assertRaises(github_ios_ci.GitHubCIError):
+                    github_ios_ci._wait_for_workflow_run(
+                        client_503, "ios-unsigned.yml", 57, checkpoint_path=cp, max_consecutive_errors=2
+                    )
+
+    def test_download_file_atomic_replace_and_cleanup_on_http_error(self) -> None:
+        import urllib.error
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = root / "artifact.zip"
+            dest.write_bytes(b"original-bytes")
+            client = github_ios_ci.GitHubActionsClient("owner/repo", "tok", max_attempts=1, retry_base_delay=0.0)
+
+            http_err = urllib.error.HTTPError("https://example.invalid/art.zip", 404, "Not Found", {}, None)
+            with mock.patch.object(client._opener, "open", side_effect=http_err):
+                with self.assertRaises(github_ios_ci.GitHubCIError):
+                    client.download_file("https://example.invalid/art.zip", dest)
+            self.assertEqual(dest.read_bytes(), b"original-bytes")
+            self.assertEqual(list(root.glob(".*.tmp")), [])
+
+            # Partial stream failure must preserve existing dest and remove temp sibling.
+            class PartialResp:
+                headers = {"Content-Length": "100"}
+
+                def __init__(self) -> None:
+                    self._sent = False
+
+                def __enter__(self) -> "PartialResp":
+                    return self
+
+                def __exit__(self, *_args: object) -> None:
+                    return None
+
+                def read(self, _n: int = -1) -> bytes:
+                    if not self._sent:
+                        self._sent = True
+                        return b"partial"
+                    raise OSError("disk read boom")
+
+            with mock.patch.object(client._opener, "open", return_value=PartialResp()):
+                with self.assertRaises(OSError):
+                    client.download_file("https://example.invalid/art.zip", dest)
+            self.assertEqual(dest.read_bytes(), b"original-bytes")
+            self.assertEqual(list(root.glob(".*.tmp")), [])
+
+    def test_workflow_yaml_integrity_ordering_and_release_guards(self) -> None:
+        custom_tpl = (REPO_ROOT / ".github/workflows/custom-templates.yml").read_text(encoding="utf-8")
+        verify_idx = custom_tpl.index("name: Verify Android custom template structure")
+        upload_idx = custom_tpl.index("name: Upload Android custom template")
+        self.assertLess(verify_idx, upload_idx)
+        android_verify_block = custom_tpl[verify_idx:upload_idx]
+        self.assertIn("steps.tpl-android-src.outcome == 'success'", android_verify_block)
+        self.assertIn("id: tpl-android-verify", android_verify_block)
+        self.assertIn("head_sha", android_verify_block)
+        android_upload_block = custom_tpl[upload_idx:custom_tpl.index("build-ios:", upload_idx)]
+        self.assertIn("steps.tpl-android-verify.outcome == 'success'", android_upload_block)
+        self.assertNotIn("zf.read(main_lib) == zf.read(camera_lib)", custom_tpl)
+        self.assertIn("stream_sha256", custom_tpl)
+        self.assertIn("id: tpl-ios-verify", custom_tpl)
+        self.assertIn("steps.tpl-ios-verify.outcome == 'success'", custom_tpl)
+
+        ios_wf = (REPO_ROOT / ".github/workflows/ios-unsigned.yml").read_text(encoding="utf-8")
+        self.assertNotIn("zf.read(main_lib) == zf.read(camera_lib)", ios_wf)
+        self.assertIn("stream_sha256", ios_wf)
+        self.assertIn('art.get("digest")', ios_wf)
+        self.assertIn("fallback artifact digest mismatch", ios_wf)
+        self.assertIn("head_sha", ios_wf)
+
+        rel_wf = (REPO_ROOT / ".github/workflows/release-tag.yml").read_text(encoding="utf-8")
+        self.assertIn("allow_published_overwrite:", rel_wf)
+        self.assertIn('"$IS_DRAFT" != "true"', rel_wf)
+        self.assertIn('"$ALLOW_PUBLISHED_OVERWRITE" != "true"', rel_wf)
+        self.assertIn("Refusing to overwrite already-published Release", rel_wf)
 
 
 if __name__ == "__main__":

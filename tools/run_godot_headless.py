@@ -8,6 +8,7 @@ import queue
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -91,6 +92,7 @@ def _link_or_copy_dir(src: Path, dst: Path) -> None:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            timeout=15,
             check=False,
         )
         if res.returncode == 0 and dst.exists():
@@ -163,7 +165,7 @@ def _prepare_isolated_config(
         "export/android/shutdown_adb_on_exit = false",
     ]
     for key, val in android_settings.items():
-        escaped = val.replace("\\", "/")
+        escaped = val.replace("\\", "/").replace('"', '\\"').replace("\r", "").replace("\n", "")
         lines.append(f'{key} = "{escaped}"')
     (godot_cfg_dir / "editor_settings-4.7.tres").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return env
@@ -423,30 +425,41 @@ def main(argv: list[str] | None = None) -> int:
     host_log_roots = _host_msbuild_log_roots(env)
     run_started_epoch = time.time() - 2.0
 
-    with tempfile.TemporaryDirectory(prefix="lwsmf_godot_headless_") as tmp:
-        isolated_env = _prepare_isolated_config(
-            Path(tmp),
-            env,
-            preserve_templates=args.preserve_templates,
-        )
-        rc, lines, reason = _run_with_teardown_guard(
-            cmd,
-            env=isolated_env,
-            mode=args.mode,
-            timeout_sec=args.timeout,
-            shutdown_grace_sec=args.shutdown_grace,
-            expect_files=expect_files,
-            quiet=args.quiet,
-        )
-        if rc != 0:
-            diag_lines = _collect_msbuild_diagnostics(
+    prev_sigterm = None
+    has_sigterm = hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread()
+    if has_sigterm:
+        def _on_sigterm(signum: int, _frame: object) -> None:
+            raise SystemExit(128 + signum)
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="lwsmf_godot_headless_") as tmp:
+            isolated_env = _prepare_isolated_config(
                 Path(tmp),
-                extra_roots=[project_dir / ".godot/mono/build_logs", *host_log_roots],
-                min_mtime=run_started_epoch,
+                env,
+                preserve_templates=args.preserve_templates,
             )
-            for diag_line in diag_lines:
-                print(diag_line, file=sys.stderr, flush=True)
-            lines.extend(diag_lines)
+            rc, lines, reason = _run_with_teardown_guard(
+                cmd,
+                env=isolated_env,
+                mode=args.mode,
+                timeout_sec=args.timeout,
+                shutdown_grace_sec=args.shutdown_grace,
+                expect_files=expect_files,
+                quiet=args.quiet,
+            )
+            if rc != 0:
+                diag_lines = _collect_msbuild_diagnostics(
+                    Path(tmp),
+                    extra_roots=[project_dir / ".godot/mono/build_logs", *host_log_roots],
+                    min_mtime=run_started_epoch,
+                )
+                for diag_line in diag_lines:
+                    print(diag_line, file=sys.stderr, flush=True)
+                lines.extend(diag_lines)
+    finally:
+        if has_sigterm and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
     if log_path is not None:
         log_path.parent.mkdir(parents=True, exist_ok=True)

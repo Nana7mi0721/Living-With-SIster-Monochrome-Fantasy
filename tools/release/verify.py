@@ -20,6 +20,7 @@ for _p in (str(TOOLS_DIR), str(MOBILE_DIR)):
         sys.path.insert(0, _p)
 
 import env_check  # noqa: E402
+import generate_release_checksums  # noqa: E402
 import ios_inject_data  # noqa: E402
 from release.common import sha256_file, write_text_atomic  # noqa: E402
 
@@ -239,26 +240,9 @@ def verify_ios_ipa_icons(ipa_path: Path) -> tuple[list[str], dict[str, Any]]:
 
 def verify_sha256_manifest(manifest_path: Path, base_dir: Path) -> list[str]:
     """Verify every `<sha256>  <relpath>` line in a .sha256 or SHA256SUMS.txt file."""
-    issues: list[str] = []
     if not manifest_path.is_file():
         return [f"missing hash manifest: {manifest_path}"]
-    lines = [ln.strip() for ln in manifest_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
-    if not lines:
-        return [f"empty hash manifest: {manifest_path}"]
-    for line in lines:
-        match = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+)$", line)
-        if not match:
-            issues.append(f"malformed hash line in {manifest_path.name}: {line}")
-            continue
-        expected_hash, rel = match.group(1).lower(), match.group(2).strip()
-        target = base_dir / rel
-        if not target.is_file():
-            issues.append(f"hashed file missing ({manifest_path.name}): {rel}")
-            continue
-        actual_hash = sha256_file(target)
-        if actual_hash != expected_hash:
-            issues.append(f"SHA-256 mismatch for {rel}: expected {expected_hash} != {actual_hash}")
-    return issues
+    return generate_release_checksums.verify_checksums(manifest_path, base_dir)
 
 
 def windows_dist_paths(repo_root: Path, version: str) -> tuple[Path, Path]:

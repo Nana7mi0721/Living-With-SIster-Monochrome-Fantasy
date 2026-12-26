@@ -235,8 +235,8 @@ def _build_android_importer_plugin(repo_root: Path, bootstrap_dir: Path) -> None
     plugin_gradle_dir = plugin_dir / "android_plugin"
     rel_aar = bootstrap_dir / "libs/release/godot-lib.template_release.aar"
     wrapper_jar = bootstrap_dir / "gradle/wrapper/gradle-wrapper.jar"
-    extra_opts = shlex.split(os.environ.get("GRADLE_OPTS", ""))
-    gradle_cli_args = shlex.split(os.environ.get("LWSMF_GRADLE_ARGS", ""))
+    extra_opts = shlex.split(os.environ.get("GRADLE_OPTS", ""), posix=(os.name != "nt"))
+    gradle_cli_args = shlex.split(os.environ.get("LWSMF_GRADLE_ARGS", ""), posix=(os.name != "nt"))
 
     proxy_init_lines = []
     for scheme, host, port in _collect_proxy_pairs():
@@ -244,7 +244,7 @@ def _build_android_importer_plugin(repo_root: Path, bootstrap_dir: Path) -> None
         proxy_init_lines.append(f'System.setProperty("{scheme}.proxyPort", "{port}")')
     if proxy_init_lines:
         init_script = bootstrap_dir / "proxy.init.gradle"
-        init_script.write_text("\n".join(proxy_init_lines) + "\n", encoding="utf-8")
+        write_text_atomic(init_script, "\n".join(proxy_init_lines) + "\n")
         gradle_cli_args.extend(["--init-script", str(init_script)])
 
     env = os.environ.copy()
@@ -301,7 +301,7 @@ def _enable_android_importer_in_project_godot(project_file: Path) -> None:
             text = text.replace("[editor_plugins]\n", f'[editor_plugins]\n\nenabled=PackedStringArray("{cfg}")\n', 1)
     else:
         text = text.rstrip("\n") + f'\n\n[editor_plugins]\n\nenabled=PackedStringArray("{cfg}")\n'
-    project_file.write_text(text, encoding="utf-8", newline="\n")
+    write_text_atomic(project_file, text)
 
 
 def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
@@ -420,6 +420,7 @@ def _verify_apk_manifest_with_aapt2(apk_path: Path) -> None:
         text=True,
         encoding="utf-8",
         errors="replace",
+        timeout=60,
         check=False,
     )
     if perms_proc.returncode != 0:
@@ -439,6 +440,7 @@ def _verify_apk_manifest_with_aapt2(apk_path: Path) -> None:
         text=True,
         encoding="utf-8",
         errors="replace",
+        timeout=60,
         check=False,
     )
     if xml_proc.returncode != 0:
@@ -550,6 +552,7 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
     plugin_bootstrap_dir = repo_root / f"work/out/android/plugin_gradle_bootstrap.{tag}"
     custom_android_src_zip = repo_root / f"work/out/android/custom_android_source.{tag}.zip"
     android_build_dir = repo_root / "godot/android"
+    android_build_stage = android_build_dir.with_name(f".{android_build_dir.name}.stage.{tag}")
     android_build_bak = repo_root / f"work/out/android/android_dir.bak.{tag}"
     android_build_created = False
     lossless_pak = repo_root / f"work/out/android/media-lossless.{tag}.pak"
@@ -724,16 +727,6 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
 
         with backup_files((preset_file, project_file)), temp_solution(repo_root, dotnet_bin, env=env):
             _enable_android_importer_in_project_godot(project_file)
-            preset_settings: list[tuple[str, str]] = [
-                ("package/name", APP_LABEL_DEFAULT),
-                ("version/name", args.version),
-                ("version/code", str(version_code)),
-                ("gradle_build/use_gradle_build", "true"),
-                ("gradle_build/export_format", "0"),
-                ("gradle_build/compress_native_libraries", "false"),
-                ("gradle_build/min_sdk", "24"),
-                ("gradle_build/target_sdk", "36"),
-            ]
             # Preserve exact raw typing via export_preset_template.py.
             preset_cmd = [
                 sys.executable,
@@ -759,7 +752,6 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
                 "--set-raw",
                 "gradle_build/target_sdk=36",
             ]
-            del preset_settings
 
             android_src_zip = resolve_android_source_zip(repo_root)
             if android_src_zip is not None and android_src_zip.is_file():
@@ -779,14 +771,16 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
                     android_build_created = True
 
                 print("== installing temporary Android Gradle build template into godot/android/build ==", flush=True)
-                dest_dir = android_build_dir / "build"
-                dest_dir.mkdir(parents=True, exist_ok=True)
-                _safe_extract_zip(custom_android_src_zip, dest_dir)
-                gw = dest_dir / "gradlew"
+                shutil.rmtree(android_build_stage, ignore_errors=True)
+                stage_dest = android_build_stage / "build"
+                stage_dest.mkdir(parents=True, exist_ok=True)
+                _safe_extract_zip(custom_android_src_zip, stage_dest)
+                gw = stage_dest / "gradlew"
                 if gw.is_file():
                     gw.chmod(0o755)
                 md5_hex = hashlib.md5(custom_android_src_zip.read_bytes()).hexdigest()
-                write_text_atomic(dest_dir.parent / ".build_version", f"{to_godot_path(custom_android_src_zip)} [{md5_hex}]\n")
+                write_text_atomic(android_build_stage / ".build_version", f"{to_godot_path(custom_android_src_zip)} [{md5_hex}]\n")
+                os.replace(android_build_stage, android_build_dir)
 
             preset_env = dict(env)
             preset_env["LWSMF_PRESET_KS_PASS"] = ks_pass
@@ -915,9 +909,14 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
         return 1
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
+        shutil.rmtree(android_build_stage, ignore_errors=True)
         if android_build_bak.is_dir():
-            shutil.rmtree(android_build_dir, ignore_errors=True)
+            stale_dir = android_build_dir.with_name(f".{android_build_dir.name}.stale.{tag}")
+            if android_build_dir.exists():
+                shutil.rmtree(stale_dir, ignore_errors=True)
+                shutil.move(str(android_build_dir), str(stale_dir))
             shutil.move(str(android_build_bak), str(android_build_dir))
+            shutil.rmtree(stale_dir, ignore_errors=True)
         elif android_build_created and android_build_dir.exists():
             shutil.rmtree(android_build_dir, ignore_errors=True)
         if icon_stage_created and icon_stage.exists():

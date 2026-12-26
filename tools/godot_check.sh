@@ -21,10 +21,28 @@ PYTHON="${PYTHON:-${PYTHON_BIN:-$(command -v python3 2>/dev/null || command -v p
 # slot, and a previous run's file would change the first-run route branches (Ce253 day 3).
 # GameSessionController.DefaultSavePath honours LWsmf_SAVE_DIR.
 ROOT_TEMP="$(mktemp -d)"
+CLEANUP_DONE=0
 cleanup_gate() {
+  if [ "$CLEANUP_DONE" -eq 1 ]; then
+    return
+  fi
+  CLEANUP_DONE=1
   local p
   for p in "${ACTIVE_PIDS[@]+"${ACTIVE_PIDS[@]}"}"; do
-    kill "$p" 2>/dev/null || true
+    if command -v pkill >/dev/null 2>&1; then
+      pkill -TERM -P "$p" 2>/dev/null || true
+    fi
+    kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true
+  done
+  if [ "${#ACTIVE_PIDS[@]}" -gt 0 ]; then
+    sleep 0.2
+  fi
+  for p in "${ACTIVE_PIDS[@]+"${ACTIVE_PIDS[@]}"}"; do
+    if command -v pkill >/dev/null 2>&1; then
+      pkill -KILL -P "$p" 2>/dev/null || true
+    fi
+    kill -KILL -- "-$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true
+    wait "$p" 2>/dev/null || true
   done
   rm -rf "$ROOT_TEMP"
 }
@@ -409,7 +427,14 @@ for i in "${!JOB_CMDS[@]}"; do
     reap_finished
   done
   IFS=$'\x1f' read -r -a cmd_parts <<< "${JOB_CMDS[$i]}"
-  run_job_wrapper "$i" "${JOB_LABELS[$i]}" "${cmd_parts[@]}" &
+  if command -v setsid >/dev/null 2>&1; then
+    setsid bash -c '
+      set -euo pipefail
+      "$@"
+    ' _ run_job_wrapper "$i" "${JOB_LABELS[$i]}" "${cmd_parts[@]}" &
+  else
+    run_job_wrapper "$i" "${JOB_LABELS[$i]}" "${cmd_parts[@]}" &
+  fi
   ACTIVE_PIDS+=("$!")
 done
 

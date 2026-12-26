@@ -1393,6 +1393,75 @@ func _test_malformed_effect_arrays_guarded(stage: PictureStage) -> void:
 		"restore_pictures rejects undersized color_corr and shift arrays")
 	stage.clear_pictures()
 
+	_run_picture_delay_queue_tests()
+
+
+func _run_picture_delay_queue_tests() -> void:
+	var dq := PictureDelayQueue.new()
+	check(dq.is_empty() and dq.size() == 0, "PictureDelayQueue starts empty")
+
+	# delay_frames reads args[11] for Show/Move, args[1] for Erase, clamps negative to 0.
+	var show_args: Array = [9, 0, 0, 0, 255, 0, 0, 100, 0, 0, 0, 4, 12]
+	check(PictureDelayQueue.delay_frames(0, show_args) == 4, "delay_frames reads Show delay from args[11]")
+	check(PictureDelayQueue.delay_frames(1, show_args) == 4, "delay_frames reads Move delay from args[11]")
+	check(PictureDelayQueue.delay_frames(2, [9, 3, 0, 15]) == 3, "delay_frames reads Erase delay from args[1]")
+	check(PictureDelayQueue.delay_frames(0, [9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -5]) == 0, "delay_frames clamps negative Show delay")
+	check(PictureDelayQueue.delay_frames(2, [9, -2]) == 0, "delay_frames clamps negative Erase delay")
+	check(PictureDelayQueue.delay_frames(0, []) == 0 and PictureDelayQueue.delay_frames(2, []) == 0, "delay_frames handles short args")
+	check(PictureDelayQueue.delay_frames(3, show_args) == 0, "delay_frames returns 0 for DelayReset")
+
+	# endpoint honours has_span flag and reads args[12] (Show/Move) or args[3] (Erase).
+	check(PictureDelayQueue.endpoint(10, 0, show_args, {}) == 10, "endpoint ignores span when has_span is false")
+	check(PictureDelayQueue.endpoint(10, 0, show_args, {"has_span": true}) == 12, "endpoint reads Show span from args[12]")
+	check(PictureDelayQueue.endpoint(10, 2, [0, 0, 0, 15], {"has_span": true}) == 15, "endpoint reads Erase span from args[3]")
+	check(PictureDelayQueue.endpoint(10, 2, [0, 0], {"has_span": true}) == 10, "endpoint falls back when Erase args short")
+
+	# enqueue clones mutable containers, clears has_span, and assigns per-slot entries.
+	var args_src: Array = [0, 0, 0, 0, 255, 10, 20, 100, 0, 0, 0, 0]
+	var anim_src: Array = [1, 2]
+	var flags_src: Dictionary = {"has_span": true, "tag": "orig"}
+	var slots_a: Array[int] = [10, 11]
+	dq.enqueue(slots_a, 0, "a.png", "", args_src, 0, 0, anim_src, flags_src, false, 0)
+	var slots_b: Array[int] = [12]
+	dq.enqueue(slots_b, 1, "b.png", "", args_src, 0, 0, anim_src, flags_src, true, 2)
+	args_src[5] = 999
+	anim_src.append(3)
+	flags_src["tag"] = "mutated"
+	check(not dq.is_empty() and dq.size() == 3, "enqueue stores one entry per slot")
+	check(dq.entries[0]["args"][5] == 10 and dq.entries[0]["animate"].size() == 2, "enqueue isolates args and animate copies")
+	check(dq.entries[0]["flags"].get("has_span", true) == false and dq.entries[0]["flags"].get("tag", "") == "orig",
+		"enqueue clears has_span and isolates flags copy")
+
+	# collect_slots_in_range deduplicates across seen and queued entries.
+	var seen: Dictionary = {11: true}
+	var collected: Array[int] = []
+	dq.collect_slots_in_range(10, 12, seen, collected)
+	check(collected == [10, 12], "collect_slots_in_range skips seen slots and preserves order")
+
+	# reset_range cancels only the targeted slot range without touching neighbours.
+	dq.reset_range(10, 10)
+	check(dq.size() == 2, "reset_range cancels only slot 10")
+	check(int(dq.entries[0]["number"]) == 11 and int(dq.entries[1]["number"]) == 12, "reset_range preserves neighbouring slots")
+
+	# Ordering & stepping: delay=0 fires on 1st pop_due, delay=2 fires on 3rd pop_due.
+	var slots_c: Array[int] = [20]
+	dq.enqueue(slots_c, 2, "", "late", [], 0, 0, [], {}, false, 0)
+	var tick1: Array = dq.pop_due()
+	check(tick1.size() == 2 and int(tick1[0]["number"]) == 11 and int(tick1[1]["number"]) == 20,
+		"pop_due fires delay=0 entries on first tick in FIFO order")
+	var tick2: Array = dq.pop_due()
+	check(tick2.is_empty() and dq.size() == 1, "delay=2 entry waits during second tick")
+	var tick3: Array = dq.pop_due()
+	check(tick3.size() == 1 and int(tick3[0]["number"]) == 12 and bool(tick3[0]["track"]) == true,
+		"delay=2 entry fires on third tick preserving track mode")
+	check(dq.is_empty(), "queue is empty after all entries fire")
+
+	# clear discards pending entries.
+	var slots_d: Array[int] = [30, 31]
+	dq.enqueue(slots_d, 0, "c.png", "", [], 0, 0, [], {}, false, 5)
+	dq.clear()
+	check(dq.is_empty() and dq.size() == 0 and dq.pop_due().is_empty(), "clear removes all pending entries")
+
 
 func _remove_dir_recursive(path: String) -> void:
 	if path.is_empty() or not DirAccess.dir_exists_absolute(path):

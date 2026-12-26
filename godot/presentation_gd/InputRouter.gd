@@ -44,6 +44,7 @@ const CONFIRM_HOLD_PULSE_TTL_FRAMES := 2
 const TOUCH_POINTER_HOLD_DELAY_FRAMES := 12
 const TOUCH_HOLD_CANCEL_DIST := 32.0
 const TOUCH_ORPHAN_TIMEOUT_MS := 15000
+const TOUCH_HOLD_ORPHAN_TIMEOUT_MS := 30000
 const JOY_AXIS_DEADZONE := 0.45
 const JOY_TAKEOVER_THRESHOLD := 0.35
 const JOY_STICK_ENTER := 0.50
@@ -2207,9 +2208,6 @@ func _release_stale_joy_buttons(held: Dictionary) -> bool:
 		held.erase(btn_raw)
 		changed = true
 	return changed
-
-
-const TOUCH_HOLD_ORPHAN_TIMEOUT_MS := 30000
 
 
 func _reconcile_touch_session_state() -> void:

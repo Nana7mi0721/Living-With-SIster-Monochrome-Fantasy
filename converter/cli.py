@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
+import shutil
 import sys
 import tempfile
 
@@ -164,22 +166,91 @@ def cmd_manifest(args) -> int:
     return 0
 
 
+def _make_stage_dir(target_dir: str) -> str:
+    """在与目标目录同文件系统的位置创建暂存目录，保证 os.replace 原子提交。"""
+    abs_dir = os.path.abspath(target_dir)
+    parent = os.path.dirname(abs_dir)
+    if parent and parent != abs_dir:
+        try:
+            return tempfile.mkdtemp(prefix=".convert-stage-", dir=parent)
+        except OSError:
+            pass
+    return tempfile.mkdtemp(prefix=".convert-stage-", dir=abs_dir)
+
+
+def _commit_stage_files(stage_dir: str, target_dir: str) -> None:
+    """将暂存目录中的产物逐个原子替换进目标目录；任一替换失败时回滚已写入文件。"""
+    staged_files: list[str] = []
+    for dirpath, _dirnames, filenames in os.walk(stage_dir):
+        for fname in sorted(filenames):
+            src = os.path.join(dirpath, fname)
+            if os.path.islink(src):
+                continue
+            staged_files.append(src)
+    if not staged_files:
+        return
+
+    backup_dir = tempfile.mkdtemp(prefix=".convert-backup-", dir=target_dir)
+    replaced: list[tuple[str, str | None]] = []
+    try:
+        for src in staged_files:
+            rel = os.path.relpath(src, stage_dir)
+            dst = os.path.join(target_dir, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            backup_path: str | None = None
+            if os.path.exists(dst):
+                backup_path = os.path.join(backup_dir, rel)
+                os.makedirs(os.path.dirname(backup_path), exist_ok=True)
+                shutil.copy2(dst, backup_path)
+            os.replace(src, dst)
+            replaced.append((dst, backup_path))
+    except OSError:
+        for dst, backup_path in reversed(replaced):
+            try:
+                if backup_path is not None and os.path.exists(backup_path):
+                    os.replace(backup_path, dst)
+                elif os.path.exists(dst):
+                    os.unlink(dst)
+            except OSError:
+                pass
+        raise
+    finally:
+        shutil.rmtree(backup_dir, ignore_errors=True)
+
+
 def cmd_all(args) -> int:
-    """按 programs -> database -> map-tiles -> manifest -> validate 顺序执行完整转换。"""
+    """按 programs -> database -> map-tiles -> manifest -> validate 顺序执行完整转换。
+
+    全部阶段（含 validate）先在临时目录中执行，仅在校验通过后原子提交到 --out / --reports。
+    """
     problem = _preflight_all(args)
     if problem:
         print(f"integrity check failed: {problem}", file=sys.stderr)
         return 2
 
-    total = len(ALL_STAGES)
-    for index, name in enumerate(ALL_STAGES, 1):
-        print(f"[{index}/{total}] {name} ...", flush=True)
-        code = STAGES[name](args)
-        if code != 0:
-            print(f"[{index}/{total}] {name} FAILED (exit {code})", file=sys.stderr,
-                  flush=True)
-            return code if code > 0 else 1
-        print(f"[{index}/{total}] {name} OK", flush=True)
+    out_stage = _make_stage_dir(args.out)
+    reports_stage = _make_stage_dir(args.reports)
+    try:
+        staged_args = copy.copy(args)
+        staged_args.out = out_stage
+        staged_args.reports = reports_stage
+
+        total = len(ALL_STAGES)
+        for index, name in enumerate(ALL_STAGES, 1):
+            print(f"[{index}/{total}] {name} ...", flush=True)
+            code = STAGES[name](staged_args)
+            if code != 0:
+                print(f"[{index}/{total}] {name} FAILED (exit {code})", file=sys.stderr,
+                      flush=True)
+                return code if code > 0 else 1
+            print(f"[{index}/{total}] {name} OK", flush=True)
+
+        _commit_stage_files(out_stage, args.out)
+        _commit_stage_files(reports_stage, args.reports)
+    finally:
+        shutil.rmtree(out_stage, ignore_errors=True)
+        shutil.rmtree(reports_stage, ignore_errors=True)
+
     print(f"CONVERT_ALL_OK root={args.root} out={args.out} reports={args.reports}",
           flush=True)
     return 0

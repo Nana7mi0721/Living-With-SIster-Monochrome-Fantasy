@@ -232,49 +232,68 @@ def xor_bytes(data: bytes | bytearray, offset: int) -> bytes:
     return val.to_bytes(n, "little")
 
 
+def _read_pak_toc_entries(f: object, pak_path: Path) -> tuple[int, list[tuple[str, int, int, int]]]:
+    """Parse and bounds-check the WOLFMPK1 header and encrypted TOC from an open binary file."""
+    f.seek(0, os.SEEK_END)  # type: ignore[attr-defined]
+    file_size = f.tell()  # type: ignore[attr-defined]
+    if file_size < HEADER_SIZE:
+        raise ValueError(f"{pak_path} is not a valid WOLFMPK1 pack")
+    f.seek(0)  # type: ignore[attr-defined]
+    header = f.read(HEADER_SIZE)  # type: ignore[attr-defined]
+    if len(header) < HEADER_SIZE or header[:8] != MAGIC:
+        raise ValueError(f"{pak_path} is not a valid WOLFMPK1 pack")
+    ver, flags, count, index_offset, index_size = struct.unpack("<HHIQQ", header[8:])
+    if ver != VERSION or flags != 0:
+        raise ValueError(f"unsupported header version={ver} flags={flags}")
+    if index_offset < HEADER_SIZE or index_offset > file_size:
+        raise ValueError(f"invalid WOLFMPK1 index offset={index_offset} for file size={file_size}")
+    if index_size > file_size - index_offset:
+        raise ValueError(f"truncated WOLFMPK1 index: offset={index_offset} size={index_size} file_size={file_size}")
+    f.seek(index_offset)  # type: ignore[attr-defined]
+    enc_idx = f.read(index_size)  # type: ignore[attr-defined]
+    if len(enc_idx) != index_size:
+        raise ValueError(f"truncated WOLFMPK1 index in {pak_path}")
+    idx = xor_bytes(enc_idx, index_offset)
+
+    entries: list[tuple[str, int, int, int]] = []
+    pos = 0
+    for _ in range(count):
+        if pos + 22 > len(idx):
+            raise ValueError(f"truncated WOLFMPK1 TOC entry in {pak_path}")
+        plen, off, sz, crc = struct.unpack_from("<HQQI", idx, pos)
+        pos += 22
+        if pos + plen > len(idx):
+            raise ValueError(f"truncated WOLFMPK1 TOC path in {pak_path}")
+        if off < HEADER_SIZE or off > index_offset or sz > index_offset - off:
+            raise ValueError(
+                f"WOLFMPK1 entry out of bounds in {pak_path}: offset={off} size={sz} index_offset={index_offset}"
+            )
+        rel = idx[pos : pos + plen].decode("utf-8")
+        pos += plen
+        entries.append((rel, off, sz, crc))
+    if pos != len(idx):
+        raise ValueError(f"trailing bytes in WOLFMPK1 index: parsed={pos} index_size={len(idx)}")
+    return index_offset, entries
+
+
 def read_pak_index(pak_path: Path) -> set[str]:
     """Read only the lowercase logical path TOC from an existing WOLFMPK1 file."""
     with pak_path.open("rb") as f:
-        header = f.read(HEADER_SIZE)
-        if len(header) < HEADER_SIZE or header[:8] != MAGIC:
-            raise ValueError(f"{pak_path} is not a valid WOLFMPK1 pack")
-        ver, flags, count, index_offset, index_size = struct.unpack("<HHIQQ", header[8:])
-        if ver != VERSION or flags != 0:
-            raise ValueError(f"unsupported header version={ver} flags={flags}")
-        f.seek(index_offset)
-        idx = xor_bytes(f.read(index_size), index_offset)
-        names: set[str] = set()
-        pos = 0
-        for _ in range(count):
-            plen, _off, _sz, _crc = struct.unpack_from("<HQQI", idx, pos)
-            pos += 22
-            rel = idx[pos : pos + plen].decode("utf-8").replace("\\", "/").lower()
-            pos += plen
-            names.add(rel)
-        return names
+        _index_offset, entries = _read_pak_toc_entries(f, pak_path)
+        return {rel.replace("\\", "/").lower() for rel, _off, _sz, _crc in entries}
 
 
 def read_pak_entries(pak_path: Path) -> list[tuple[str, bytes]]:
     """Read and verify all decrypted entries from an existing WOLFMPK1 file."""
     with pak_path.open("rb") as f:
-        header = f.read(HEADER_SIZE)
-        if len(header) < HEADER_SIZE or header[:8] != MAGIC:
-            raise ValueError(f"{pak_path} is not a valid WOLFMPK1 pack")
-        ver, flags, count, index_offset, index_size = struct.unpack("<HHIQQ", header[8:])
-        if ver != VERSION or flags != 0:
-            raise ValueError(f"unsupported header version={ver} flags={flags}")
-        f.seek(index_offset)
-        idx = xor_bytes(f.read(index_size), index_offset)
-
+        _index_offset, toc = _read_pak_toc_entries(f, pak_path)
         items: list[tuple[str, bytes]] = []
-        pos = 0
-        for _ in range(count):
-            plen, off, sz, crc = struct.unpack_from("<HQQI", idx, pos)
-            pos += 22
-            rel = idx[pos : pos + plen].decode("utf-8")
-            pos += plen
+        for rel, off, sz, crc in toc:
             f.seek(off)
-            plain = xor_bytes(f.read(sz), off)
+            enc = f.read(sz)
+            if len(enc) != sz:
+                raise ValueError(f"truncated WOLFMPK1 entry {rel}: expected {sz} bytes, got {len(enc)}")
+            plain = xor_bytes(enc, off)
             actual = zlib.crc32(plain) & 0xFFFFFFFF
             if actual != crc:
                 raise ValueError(f"CRC mismatch on {rel}: expected {crc:08X}, got {actual:08X}")
@@ -1374,15 +1393,18 @@ def main(argv: list[str] | None = None) -> int:
             return _lossless_entry(rel, raw)
 
         indexed_items = list(enumerate(raw_items))
+        del raw_items
         if args.jobs > 1:
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
                 results = list(pool.map(_lossless_worker, indexed_items))
         else:
             results = [_lossless_worker(item) for item in indexed_items]
+        del indexed_items
         final_items: list[tuple[str, bytes]] = []
         for rel, data, kind in results:
             final_items.append((rel, data))
             stats[kind] += 1
+        del results
         if args.delta:
             final_items, delta_count = _apply_delta_packing(
                 final_items,
@@ -1394,6 +1416,7 @@ def main(argv: list[str] | None = None) -> int:
             stats["delta"] = delta_count
     else:
         final_items = raw_items
+        del raw_items
         stats["kept"] = len(final_items)
 
     count, packed_raw = write_pak(final_items, args.out)

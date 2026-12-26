@@ -151,7 +151,8 @@ internal sealed class SaveBatchTransaction
             {
                 StagedEntry entry = txEntries[i];
                 onBeforeCommit?.Invoke(entry.TargetPath);
-                MoveWithRetry(entry.StagePath, entry.TargetPath);
+                AtomicFileIo.MoveWithRetry(entry.StagePath, entry.TargetPath);
+                AtomicFileIo.FsyncParentDirectory(entry.TargetPath);
                 entry.Committed = true;
                 invalidateCache?.Invoke(entry.TargetPath);
             }
@@ -197,7 +198,8 @@ internal sealed class SaveBatchTransaction
                 {
                     if (File.Exists(entry.BackupPath))
                     {
-                        MoveWithRetry(entry.BackupPath, entry.TargetPath);
+                        AtomicFileIo.MoveWithRetry(entry.BackupPath, entry.TargetPath);
+                        AtomicFileIo.FsyncParentDirectory(entry.TargetPath);
                     }
                     else
                     {
@@ -358,25 +360,6 @@ internal sealed class SaveBatchTransaction
         {
             // Fail closed when process liveness cannot be queried.
             return true;
-        }
-    }
-
-    private static void MoveWithRetry(string sourcePath, string destPath)
-    {
-        for (int attempt = 0; ; attempt++)
-        {
-            try
-            {
-                File.Move(sourcePath, destPath, overwrite: true);
-                AtomicFileIo.FsyncParentDirectory(destPath);
-                return;
-            }
-            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException)
-                                       && attempt < RetryDelaysMs.Length
-                                       && File.Exists(sourcePath))
-            {
-                Thread.Sleep(RetryDelaysMs[attempt]);
-            }
         }
     }
 

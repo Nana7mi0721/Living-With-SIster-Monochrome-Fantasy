@@ -21,6 +21,7 @@ import re
 import shutil
 import struct
 import sys
+import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 
@@ -217,50 +218,85 @@ def cmd_stage(args: argparse.Namespace) -> int:
         args.font,
         allow_missing_font=args.allow_missing_font,
     )
-    digest = payload_digest(items, use_brotli=args.brotli)
-    staging_version = f"{args.version.strip()}+{digest[:16]}"
+    safe_dest.parent.mkdir(parents=True, exist_ok=True)
+    stage_tmp = Path(tempfile.mkdtemp(prefix=f".{safe_dest.name}.", dir=str(safe_dest.parent)))
+    backup_tmp: Path | None = None
+    swapped = False
+    try:
+        digest_h = hashlib.sha256()
+        if args.brotli:
+            digest_h.update(b"brotli=1\0")
 
-    if safe_dest.exists():
-        shutil.rmtree(safe_dest)
-    safe_dest.mkdir(parents=True, exist_ok=True)
+        staged_files: list[dict[str, object]] = []
+        # Single pass over sorted logical paths: compress once, write to staging, and hash identically to payload_digest().
+        for logical, src, compact in sorted(items, key=lambda kv: kv[0]):
+            if FORBIDDEN_SAVE_RE.match(PurePosixPath(logical).name):
+                fail(f"refusing player save file in mobile stage: {logical}")
+            digest_h.update(logical.encode("utf-8") + b"\0")
+            direct_res = logical.endswith("media.pak")
+            logical_out = (logical + ".br") if (args.brotli and compact) else logical
+            suffix = MEDIA_BLOB_SUFFIX if direct_res else BLOB_SUFFIX
+            rel_out = logical_out + suffix
+            dst = stage_tmp / rel_out
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if compact:
+                raw = _compact_json_bytes(src)
+                if args.brotli:
+                    raw = brotli_json.compress_bytes(raw, quality=11)
+                digest_h.update(raw)
+                dst.write_bytes(raw)
+                size_bytes = len(raw)
+            else:
+                shutil.copy2(src, dst)
+                with dst.open("rb") as fh:
+                    for chunk in iter(lambda: fh.read(1 << 20), b""):
+                        digest_h.update(chunk)
+                size_bytes = dst.stat().st_size
+            digest_h.update(b"\0")
+            staged_files.append(
+                {
+                    "logical": logical_out,
+                    "staged": rel_out,
+                    "bytes": size_bytes,
+                    "direct_res": direct_res,
+                }
+            )
 
-    staged_files: list[dict[str, object]] = []
-    for logical, src, compact in items:
-        if FORBIDDEN_SAVE_RE.match(PurePosixPath(logical).name):
-            fail(f"refusing player save file in mobile stage: {logical}")
-        direct_res = logical.endswith("media.pak")
-        logical_out = (logical + ".br") if (args.brotli and compact) else logical
-        suffix = MEDIA_BLOB_SUFFIX if direct_res else BLOB_SUFFIX
-        rel_out = logical_out + suffix
-        dst = safe_dest / rel_out
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        if compact:
-            raw = _compact_json_bytes(src)
-            if args.brotli:
-                raw = brotli_json.compress_bytes(raw, quality=11)
-            dst.write_bytes(raw)
-        else:
-            shutil.copy2(src, dst)
-        staged_files.append(
-            {
-                "logical": logical_out,
-                "staged": rel_out,
-                "bytes": dst.stat().st_size,
-                "direct_res": direct_res,
-            }
-        )
+        digest = digest_h.hexdigest()
+        staging_version = f"{args.version.strip()}+{digest[:16]}"
+        manifest_obj = {
+            "schema": "lwsmf.mobile_data",
+            "schema_version": 1,
+            "version": args.version.strip(),
+            "staging_version": staging_version,
+            "payload_digest": digest,
+            "files": staged_files,
+        }
+        manifest_tmp = stage_tmp / (MANIFEST_FILENAME + ".tmp")
+        manifest_tmp.write_text(json.dumps(manifest_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(manifest_tmp, stage_tmp / MANIFEST_FILENAME)
 
-    manifest_obj = {
-        "schema": "lwsmf.mobile_data",
-        "schema_version": 1,
-        "version": args.version.strip(),
-        "staging_version": staging_version,
-        "payload_digest": digest,
-        "files": staged_files,
-    }
-    manifest_tmp = safe_dest / (MANIFEST_FILENAME + ".tmp")
-    manifest_tmp.write_text(json.dumps(manifest_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(manifest_tmp, safe_dest / MANIFEST_FILENAME)
+        if safe_dest.exists():
+            backup_tmp = safe_dest.with_name(f".{safe_dest.name}.bak.{os.getpid()}")
+            if backup_tmp.exists():
+                shutil.rmtree(backup_tmp, ignore_errors=True)
+            os.replace(safe_dest, backup_tmp)
+        try:
+            os.replace(stage_tmp, safe_dest)
+            swapped = True
+        except BaseException:
+            if backup_tmp is not None and backup_tmp.exists() and not safe_dest.exists():
+                os.replace(backup_tmp, safe_dest)
+                backup_tmp = None
+            raise
+        if backup_tmp is not None and backup_tmp.exists():
+            shutil.rmtree(backup_tmp, ignore_errors=True)
+            backup_tmp = None
+    finally:
+        if not swapped and stage_tmp.exists():
+            shutil.rmtree(stage_tmp, ignore_errors=True)
+        if backup_tmp is not None and backup_tmp.exists() and safe_dest.exists():
+            shutil.rmtree(backup_tmp, ignore_errors=True)
 
     total_bytes = sum(int(f["bytes"]) for f in staged_files)
     print(f"ANDROID_DATA_STAGE_OK dest={safe_dest} version={staging_version} files={len(staged_files)} bytes={total_bytes}")

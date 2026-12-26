@@ -1053,28 +1053,16 @@ public partial class ModVfsBridge : RefCounted
     /// Status is returned exclusively by value ("miss", "ok", or "decode_failed") so concurrent
     /// WorkerThreadPool prefetches never race on shared instance fields.
     /// </summary>
-    public Godot.Collections.Dictionary TryReadImage(string logical)
+    private bool TryDecodeImage(string logical, out Image? image, out string resolvedKey)
     {
+        image = null;
         byte[]? rented = null;
         try
         {
-            if (!_vfs.TryReadTextureBytes(logical, RentBuffer, ReturnBuffer, out rented, out int size, out string ext, out string resolvedKey)
+            if (!_vfs.TryReadTextureBytes(logical, RentBuffer, ReturnBuffer, out rented, out int size, out string ext, out resolvedKey)
                 || rented == null || size <= 0)
             {
-                if (string.IsNullOrEmpty(resolvedKey))
-                {
-                    return new Godot.Collections.Dictionary
-                    {
-                        ["status"] = "miss",
-                        ["resolved_key"] = "",
-                    };
-                }
-                return new Godot.Collections.Dictionary
-                {
-                    ["status"] = "decode_failed",
-                    ["resolved_key"] = resolvedKey,
-                    ["mod_name"] = _vfs.ResolveTextureSourceName(logical),
-                };
+                return false;
             }
 
             ReadOnlySpan<byte> span = rented.AsSpan(0, size);
@@ -1083,47 +1071,45 @@ public partial class ModVfsBridge : RefCounted
             if (!MediaPakReader.TryValidateImageHeaderDimensions(span, format, out string dimErr))
             {
                 GD.PushWarning($"[ModVfsBridge] {PathRedactor.Redact($"rejected mod image {resolvedKey} ({format}): {dimErr}")}");
-                return new Godot.Collections.Dictionary
-                {
-                    ["status"] = "decode_failed",
-                    ["resolved_key"] = resolvedKey,
-                    ["mod_name"] = _vfs.ResolveTextureSourceName(logical),
-                };
+                return false;
             }
-            var image = new Image();
+            var decoded = new Image();
             Error err = format switch
             {
-                "png" => image.LoadPngFromBuffer(span),
-                "jpg" or "jpeg" => image.LoadJpgFromBuffer(span),
-                "webp" => image.LoadWebpFromBuffer(span),
-                "bmp" => image.LoadBmpFromBuffer(span),
-                "tga" => image.LoadTgaFromBuffer(span),
+                "png" => decoded.LoadPngFromBuffer(span),
+                "jpg" or "jpeg" => decoded.LoadJpgFromBuffer(span),
+                "webp" => decoded.LoadWebpFromBuffer(span),
+                "bmp" => decoded.LoadBmpFromBuffer(span),
+                "tga" => decoded.LoadTgaFromBuffer(span),
                 _ => Error.FileUnrecognized,
             };
             if (err != Error.Ok)
             {
-                image.Dispose();
+                decoded.Dispose();
                 GD.PushWarning($"[ModVfsBridge] {PathRedactor.Redact($"failed to decode mod image {resolvedKey} ({format}): {err}")}");
-                return new Godot.Collections.Dictionary
-                {
-                    ["status"] = "decode_failed",
-                    ["resolved_key"] = resolvedKey,
-                    ["mod_name"] = _vfs.ResolveTextureSourceName(logical),
-                };
+                return false;
             }
-            int width = image.GetWidth();
-            int height = image.GetHeight();
+            int width = decoded.GetWidth();
+            int height = decoded.GetHeight();
             if (!MediaPakReader.AreImageDimensionsWithinCap(width, height))
             {
-                image.Dispose();
+                decoded.Dispose();
                 GD.PushWarning($"[ModVfsBridge] {PathRedactor.Redact($"decoded mod image {resolvedKey} ({format}) exceeds dimension/pixel cap ({width}x{height})")}");
-                return new Godot.Collections.Dictionary
-                {
-                    ["status"] = "decode_failed",
-                    ["resolved_key"] = resolvedKey,
-                    ["mod_name"] = _vfs.ResolveTextureSourceName(logical),
-                };
+                return false;
             }
+            image = decoded;
+            return true;
+        }
+        finally
+        {
+            ReturnBuffer(rented);
+        }
+    }
+
+    public Godot.Collections.Dictionary TryReadImage(string logical)
+    {
+        if (TryDecodeImage(logical, out Image? image, out string resolvedKey) && image != null)
+        {
             return new Godot.Collections.Dictionary
             {
                 ["status"] = "ok",
@@ -1131,62 +1117,24 @@ public partial class ModVfsBridge : RefCounted
                 ["image"] = image,
             };
         }
-        finally
+        if (string.IsNullOrEmpty(resolvedKey))
         {
-            ReturnBuffer(rented);
-        }
-    }
-
-    public Image? ReadImage(string logical)
-    {
-        byte[]? rented = null;
-        try
-        {
-            if (!_vfs.TryReadTextureBytes(logical, RentBuffer, ReturnBuffer, out rented, out int size, out string ext, out string resolvedKey)
-                || rented == null || size <= 0)
+            return new Godot.Collections.Dictionary
             {
-                return null;
-            }
-
-            ReadOnlySpan<byte> span = rented.AsSpan(0, size);
-            string fallbackExt = string.IsNullOrEmpty(ext) ? Path.GetExtension(resolvedKey) : ext;
-            string format = MediaPakReader.SniffImageFormat(span, fallbackExt);
-            if (!MediaPakReader.TryValidateImageHeaderDimensions(span, format, out string dimErr))
-            {
-                GD.PushWarning($"[ModVfsBridge] {PathRedactor.Redact($"rejected mod image {resolvedKey} ({format}): {dimErr}")}");
-                return null;
-            }
-            var image = new Image();
-            Error err = format switch
-            {
-                "png" => image.LoadPngFromBuffer(span),
-                "jpg" or "jpeg" => image.LoadJpgFromBuffer(span),
-                "webp" => image.LoadWebpFromBuffer(span),
-                "bmp" => image.LoadBmpFromBuffer(span),
-                "tga" => image.LoadTgaFromBuffer(span),
-                _ => Error.FileUnrecognized,
+                ["status"] = "miss",
+                ["resolved_key"] = "",
             };
-            if (err != Error.Ok)
-            {
-                image.Dispose();
-                GD.PushWarning($"[ModVfsBridge] {PathRedactor.Redact($"failed to decode mod image {resolvedKey} ({format}): {err}")}");
-                return null;
-            }
-            int width = image.GetWidth();
-            int height = image.GetHeight();
-            if (!MediaPakReader.AreImageDimensionsWithinCap(width, height))
-            {
-                image.Dispose();
-                GD.PushWarning($"[ModVfsBridge] {PathRedactor.Redact($"decoded mod image {resolvedKey} ({format}) exceeds dimension/pixel cap ({width}x{height})")}");
-                return null;
-            }
-            return image;
         }
-        finally
+        return new Godot.Collections.Dictionary
         {
-            ReturnBuffer(rented);
-        }
+            ["status"] = "decode_failed",
+            ["resolved_key"] = resolvedKey,
+            ["mod_name"] = _vfs.ResolveTextureSourceName(logical),
+        };
     }
+
+    public Image? ReadImage(string logical) =>
+        TryDecodeImage(logical, out Image? image, out _) ? image : null;
 
     public AudioStream? ReadAudioStream(string logical)
     {

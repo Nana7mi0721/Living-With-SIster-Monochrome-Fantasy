@@ -56,6 +56,14 @@ class TestSchemaContract(unittest.TestCase):
             parsed = json.loads(Path(p1).read_text(encoding="utf-8"))
             self.assertEqual(parsed["schema"], "wolf.programs")
 
+    def test_known_opcodes_single_source_of_truth(self) -> None:
+        from converter.parse import commonevent, mps
+
+        self.assertIsInstance(schema.KNOWN_OPCODES, frozenset)
+        self.assertEqual(len(schema.KNOWN_OPCODES), 50)
+        self.assertIs(commonevent.KNOWN_OPCODES, schema.KNOWN_OPCODES)
+        self.assertIs(mps.KNOWN_OPCODES, schema.KNOWN_OPCODES)
+
 
 if __name__ == "__main__":
     unittest.main()

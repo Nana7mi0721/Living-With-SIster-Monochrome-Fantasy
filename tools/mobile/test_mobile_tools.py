@@ -2149,10 +2149,13 @@ class MobileToolsTest(unittest.TestCase):
                 github_ios_ci.parse_github_repo_from_remote("git@github.com:org/repo.git"),
                 "org/repo",
             )
+            import hashlib as _hashlib
+
             art_zip = t / "artifact.zip"
+            ipa_sha = _hashlib.sha256(in_ipa.read_bytes()).hexdigest()
             with zipfile.ZipFile(art_zip, "w") as zf:
                 zf.write(in_ipa, "LWSMF-0.1.0-ios-arm64.ipa")
-                zf.writestr("SHA256SUMS.txt", "abc  LWSMF-0.1.0-ios-arm64.ipa\n")
+                zf.writestr("SHA256SUMS.txt", f"{ipa_sha}  LWSMF-0.1.0-ios-arm64.ipa\n")
             extracted = github_ios_ci.extract_ipa_from_artifact_zip(art_zip, t / "ci_out")
             self.assertEqual(extracted.name, "LWSMF-0.1.0-ios-arm64.ipa")
             self.assertTrue((t / "ci_out/SHA256SUMS.txt").is_file())
@@ -2492,8 +2495,8 @@ class MobileToolsTest(unittest.TestCase):
             tpl_wf.index("Smoke-export Windows Desktop with custom template"),
         )
         self.assertLess(
-            tpl_wf.index("Upload Android custom template"),
             tpl_wf.index("Verify Android custom template structure"),
+            tpl_wf.index("Upload Android custom template"),
         )
         expected_android_cache_key = (
             "custom-tpl-${{ env.GODOT_RELEASE }}-android-arm64-srcv2-"
@@ -3361,8 +3364,8 @@ class MobileToolsTest(unittest.TestCase):
             client.repo = "owner/repo"
             client.canonicalize_repo.return_value = "owner/repo"
             client.list_workflow_runs.side_effect = [
-                [{"id": 100, "created_at": "2026-12-18T00:00:00Z"}],
-                [{"id": 101, "created_at": "2099-01-01T00:00:00Z", "html_url": "https://example.invalid/run/101"}],
+                [{"id": 100, "created_at": "2026-12-18T00:00:00Z", "head_branch": "master"}],
+                [{"id": 101, "created_at": "2099-01-01T00:00:00Z", "head_branch": "master", "html_url": "https://example.invalid/run/101"}],
             ]
             client.request_json.side_effect = [
                 (200, {"id": 101, "status": "in_progress", "conclusion": None, "html_url": "https://example.invalid/run/101"}),
@@ -3563,6 +3566,135 @@ class MobileToolsTest(unittest.TestCase):
 
             with self.assertRaises(SystemExit):
                 ios_inject_data.inject(ipa, gd, wa, t / "out.ipa", None, None, True)
+
+    def test_android_stage_single_pass_brotli_and_atomic_replace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            gd, wa = _make_fake_payload(t / "src")
+            dest = t / "stage_out"
+            dest.mkdir()
+            sentinel = dest / "keep_on_error.txt"
+            sentinel.write_text("old", encoding="utf-8")
+
+            items = android_data.collect_plan(gd, wa)
+            expected_digest = android_data.payload_digest(items, use_brotli=True)
+
+            with mock.patch.object(
+                android_data.brotli_json,
+                "compress_bytes",
+                wraps=android_data.brotli_json.compress_bytes,
+            ) as comp_mock:
+                rc = android_data.main(
+                    [
+                        "stage",
+                        "--game-data",
+                        str(gd),
+                        "--work-all",
+                        str(wa),
+                        "--dest",
+                        str(dest),
+                        "--version",
+                        "0.1.2",
+                        "--brotli",
+                        "--allow-temp",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(comp_mock.call_count, 3)
+            manifest = json.loads((dest / android_data.MANIFEST_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(manifest["payload_digest"], expected_digest)
+            self.assertFalse(sentinel.exists())
+
+            # Failure during staging leaves previous destination untouched and removes temp staging dir.
+            keep_file = dest / "previous.txt"
+            keep_file.write_text("intact", encoding="utf-8")
+            with mock.patch.object(android_data.brotli_json, "compress_bytes", side_effect=RuntimeError("boom")):
+                with self.assertRaises(RuntimeError):
+                    android_data.main(
+                        [
+                            "stage",
+                            "--game-data",
+                            str(gd),
+                            "--work-all",
+                            str(wa),
+                            "--dest",
+                            str(dest),
+                            "--version",
+                            "0.1.3",
+                            "--brotli",
+                            "--allow-temp",
+                        ]
+                    )
+            self.assertTrue(keep_file.is_file())
+            self.assertEqual([p.name for p in t.iterdir() if p.name.startswith(".stage_out.")], [])
+
+    def test_android_postprocess_deletes_intermediates_promptly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            apk = t / "app.apk"
+            keystore = t / "debug.keystore"
+            keystore.write_bytes(b"ks")
+            with zipfile.ZipFile(apk, "w") as zf:
+                zf.writestr("AndroidManifest.xml", b"manifest")
+                zf.writestr("classes.dex", b"dex")
+                zf.writestr("lib/arm64-v8a/libmonosgen-2.0.so", b"\x7fELF", compress_type=zipfile.ZIP_STORED)
+                zf.writestr(postprocess_android_apk.MEDIA_ENTRY, b"WOLFMPK1", compress_type=zipfile.ZIP_STORED)
+
+            zipalign = t / "zipalign"
+            apksigner_jar = t / "apksigner.jar"
+            zipalign.write_bytes(b"")
+            apksigner_jar.write_bytes(b"")
+            observed: dict[str, bool] = {}
+
+            def fake_run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                if "-f" in command:
+                    shutil.copy2(command[-2], command[-1])
+                elif "sign" in command:
+                    work_dir = Path(command[-1]).parent
+                    observed["stripped_exists_at_sign"] = (work_dir / "stripped.apk").exists()
+                    shutil.copy2(command[-1], command[-2])
+                elif "verify" in command:
+                    work_dir = Path(command[-1]).parent
+                    observed["aligned_exists_at_verify"] = (work_dir / "aligned.apk").exists()
+                return subprocess.CompletedProcess(command, 0, "", "")
+
+            with mock.patch.object(postprocess_android_apk.subprocess, "run", side_effect=fake_run):
+                rc = postprocess_android_apk.postprocess(
+                    apk=apk,
+                    keystore=keystore,
+                    ks_user="androiddebugkey",
+                    ks_pass="android",
+                    key_pass=None,
+                    java="java",
+                    zipalign=zipalign,
+                    apksigner_jar=apksigner_jar,
+                )
+            self.assertEqual(rc, 0)
+            self.assertFalse(observed["stripped_exists_at_sign"])
+            self.assertFalse(observed["aligned_exists_at_verify"])
+
+    def test_ios_validate_custom_engine_ipa_streams_pck_and_catches_split_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ipa = Path(tmp) / "split.ipa"
+            chunk = ios_inject_data.STREAM_CHUNK_BYTES
+            marker = b"addons/godot_ai/"
+            prefix = b"GDPC" + b"\x00" * (chunk - 4 - 5)
+            pck = prefix + marker + b"\x00" * 64
+            with zipfile.ZipFile(ipa, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr("Payload/Lwsmf.app/lwsmf_template.txt", ios_inject_data.CUSTOM_TEMPLATE_MARKER_CONTENT)
+                zf.writestr("Payload/Lwsmf.app/Lwsmf.pck", pck)
+
+            orig_read = zipfile.ZipFile.read
+
+            def guarded_read(self_zf: zipfile.ZipFile, name: str | zipfile.ZipInfo, pwd: bytes | None = None) -> bytes:
+                arcname = name.filename if isinstance(name, zipfile.ZipInfo) else name
+                if arcname.endswith("Lwsmf.pck"):
+                    raise AssertionError("validate_custom_engine_ipa must stream Lwsmf.pck instead of calling zf.read()")
+                return orig_read(self_zf, name, pwd)
+
+            with mock.patch.object(zipfile.ZipFile, "read", autospec=True, side_effect=guarded_read):
+                issues = ios_inject_data.validate_custom_engine_ipa(ipa)
+            self.assertTrue(any("addons/godot_ai/" in issue for issue in issues), issues)
 
 
 if __name__ == "__main__":

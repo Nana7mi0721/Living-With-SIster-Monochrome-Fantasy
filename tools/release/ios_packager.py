@@ -39,6 +39,7 @@ from release.common import (  # noqa: E402
     temp_solution,
     to_godot_path,
     validate_semver_version,
+    write_bytes_atomic,
     write_text_atomic,
 )
 
@@ -246,7 +247,7 @@ def patch_pbxproj_ldflags(pbxproj_path: Path, picker_lib: Path) -> int:
         out_parts.append(new_body)
         cursor = end
     out_parts.append(text[cursor:])
-    pbxproj_path.write_text("".join(out_parts), encoding="utf-8")
+    write_text_atomic(pbxproj_path, "".join(out_parts))
     print(f"IOS_PBXPROJ_PATCH_OK configs={len(replacements)} lib={picker_lib}", flush=True)
     return len(replacements)
 
@@ -349,7 +350,7 @@ def patch_info_plists_and_privacy(out_dir: Path, privacy_stage: Path) -> None:
             if isinstance(item, dict) and not (set(item.get("LSItemContentTypes") or []) & managed_doc_types)
         ]
         data["CFBundleDocumentTypes"] = required_doc_types + existing_docs
-        plist_path.write_bytes(plistlib.dumps(data, fmt=fmt))
+        write_bytes_atomic(plist_path, plistlib.dumps(data, fmt=fmt))
         if plutil_bin:
             run_step([plutil_bin, "-lint", str(plist_path)])
         print(f"IOS_PLIST_PATCH_OK path={plist_path}", flush=True)
@@ -366,15 +367,15 @@ def patch_info_plists_and_privacy(out_dir: Path, privacy_stage: Path) -> None:
             priv_data = plistlib.loads(raw_priv)
             if not isinstance(priv_data, dict):
                 raise RuntimeError(f"PrivacyInfo.xcprivacy root is not a dictionary: {priv_path}")
-            priv_path.write_bytes(plistlib.dumps(_merge_privacy_dict(priv_data), fmt=fmt_priv))
+            write_bytes_atomic(priv_path, plistlib.dumps(_merge_privacy_dict(priv_data), fmt=fmt_priv))
             if plutil_bin:
                 run_step([plutil_bin, "-lint", str(priv_path)])
             print(f"IOS_PRIVACY_MERGE_OK path={priv_path}", flush=True)
     else:
         target_priv = plists[0].parent / "PrivacyInfo.xcprivacy"
         payload = plistlib.dumps(_merge_privacy_dict({}), fmt=plistlib.FMT_XML)
-        target_priv.write_bytes(payload)
-        privacy_stage.write_bytes(payload)
+        write_bytes_atomic(target_priv, payload)
+        write_bytes_atomic(privacy_stage, payload)
         if plutil_bin:
             run_step([plutil_bin, "-lint", str(target_priv)])
         print(f"IOS_PRIVACY_CREATE_OK path={target_priv}", flush=True)
@@ -485,7 +486,7 @@ def register_privacy_in_pbxproj(pbxproj_path: Path, out_dir: Path) -> None:
         changed = True
 
     if changed:
-        pbxproj_path.write_text(text, encoding="utf-8")
+        write_text_atomic(pbxproj_path, text)
     print(f"IOS_PBXPROJ_PRIVACY_OK changed={int(changed)} rel={rel_path} phases={len(phase_updates)}", flush=True)
 
 
@@ -765,7 +766,7 @@ def package_ios(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> int:
             print("== verifying iOS launch screen SplashImage.imageset ==", flush=True)
             verify_launch_splash(out_dir, repo_root / "godot/assets/boot/splash_static.png")
 
-            list_proc = subprocess.run(["xcodebuild", "-list", "-project", str(xcodeproj)], capture_output=True, text=True, check=True)
+            list_proc = subprocess.run(["xcodebuild", "-list", "-project", str(xcodeproj)], capture_output=True, text=True, timeout=60, check=True)
             schemes: list[str] = []
             in_schemes = False
             for line in list_proc.stdout.splitlines():
@@ -825,8 +826,8 @@ def package_ios(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> int:
             if not app_bin.is_file():
                 raise RuntimeError(f".app executable missing: {app_bin}")
 
-            nm_out = subprocess.run(["xcrun", "nm", "-gU", str(app_bin)], capture_output=True, text=True, check=False).stdout
-            dyld_out = subprocess.run(["xcrun", "dyld_info", "-exports", str(app_bin)], capture_output=True, text=True, check=False).stdout
+            nm_out = subprocess.run(["xcrun", "nm", "-gU", str(app_bin)], capture_output=True, text=True, timeout=60, check=False).stdout
+            dyld_out = subprocess.run(["xcrun", "dyld_info", "-exports", str(app_bin)], capture_output=True, text=True, timeout=60, check=False).stdout
             syms_text = nm_out + "\n" + dyld_out
             for sym in REQUIRED_PICKER_SYMBOLS:
                 if sym not in syms_text:
@@ -839,7 +840,7 @@ def package_ios(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> int:
             privacy_stage.unlink(missing_ok=True)
             if not (app_src / "PrivacyInfo.xcprivacy").is_file():
                 raise RuntimeError(f"PrivacyInfo.xcprivacy missing from built .app: {app_src}")
-            (app_src / "lwsmf_template.txt").write_text("custom-2d-gles3-mono\n", encoding="utf-8", newline="\n")
+            write_text_atomic(app_src / "lwsmf_template.txt", "custom-2d-gles3-mono\n")
 
             stage_dir = out_dir / "ipa-stage"
             if stage_dir.exists():

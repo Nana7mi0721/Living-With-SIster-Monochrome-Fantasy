@@ -907,10 +907,12 @@ class GitHubActionsClient:
                         flush=True,
                     )
 
+        dest.parent.mkdir(parents=True, exist_ok=True)
         for attempt in range(1, self.max_attempts + 1):
             req = urllib.request.Request(url, headers=self._headers(), method="GET")
+            tmp = _unique_temp_sibling(dest)
             try:
-                with self._opener.open(req, timeout=180) as resp, dest.open("wb") as out:
+                with self._opener.open(req, timeout=180) as resp, tmp.open("wb") as out:
                     expected_raw = resp.headers.get("Content-Length") if resp.headers else None
                     expected = int(expected_raw) if expected_raw and expected_raw.isdigit() else None
                     copied = 0
@@ -922,17 +924,20 @@ class GitHubActionsClient:
                         copied += len(chunk)
                     if expected is not None and copied != expected:
                         raise http.client.IncompleteRead(b"", max(0, expected - copied))
+                os.replace(tmp, dest)
                 return
             except urllib.error.HTTPError as exc:
+                tmp.unlink(missing_ok=True)
                 retryable = exc.code in RETRYABLE_HTTP_STATUS
                 if retryable and attempt < self.max_attempts:
                     retry_after = exc.headers.get("Retry-After") if exc.headers else None
                     exc.close()
                     self._retry_delay(attempt, retry_after)
                     continue
+                exc.close()
                 raise GitHubCIError(f"Failed to download artifact (HTTP {exc.code})") from exc
             except (*RETRYABLE_TRANSPORT_ERRORS, urllib.error.URLError) as exc:
-                dest.unlink(missing_ok=True)
+                tmp.unlink(missing_ok=True)
                 if attempt < self.max_attempts:
                     self._retry_delay(attempt)
                     continue
@@ -941,6 +946,9 @@ class GitHubActionsClient:
                     f"Network error downloading artifact: {type(exc).__name__}: {reason} "
                     f"after {self.max_attempts} attempts"
                 ) from exc
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
 
     def canonicalize_repo(self) -> str:
         """Follow GitHub repository rename redirects so POST workflow_dispatch hits the canonical repo."""
@@ -1009,12 +1017,100 @@ class GitHubActionsClient:
         return [a for a in arts if isinstance(a, dict) and not a.get("expired")]
 
 
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
 def _sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _verify_artifact_digest(artifact_zip: Path, raw_digest: str) -> None:
+    digest = raw_digest.strip()
+    if not digest:
+        return
+    if not digest.lower().startswith("sha256:"):
+        raise GitHubCIError(f"Unsupported artifact digest algorithm: {digest}")
+    expected = digest.split(":", 1)[1].strip().lower()
+    if not _SHA256_HEX_RE.match(expected):
+        raise GitHubCIError(f"Invalid artifact digest format: {digest}")
+    actual = _sha256(artifact_zip)
+    if actual != expected:
+        raise GitHubCIError(
+            f"Artifact digest mismatch for {artifact_zip.name}: expected={expected} actual={actual}"
+        )
+
+
+def _verify_ipa_sha256sums(ipa_path: Path, sums_path: Path, *, expected_name: str | None = None) -> None:
+    target_name = expected_name or ipa_path.name
+    entries: dict[str, str] = {}
+    for raw_line in sums_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest_hex = parts[0].strip().lower()
+        name = Path(parts[1].strip().lstrip("*")).name
+        if name:
+            entries[name] = digest_hex
+    expected = entries.get(target_name)
+    if not expected:
+        raise GitHubCIError(f"SHA256SUMS.txt is missing an entry for {target_name}")
+    if not _SHA256_HEX_RE.match(expected):
+        raise GitHubCIError(f"Invalid SHA-256 entry in SHA256SUMS.txt for {target_name}")
+    actual = _sha256(ipa_path)
+    if actual != expected:
+        raise GitHubCIError(
+            f"IPA checksum mismatch for {target_name}: expected={expected} actual={actual}"
+        )
+
+
+def _default_last_run_checkpoint_path(repo_root: Path | None = None) -> Path:
+    base = repo_root if repo_root is not None else Path(__file__).resolve().parents[2]
+    return base / "work/out/ios_ci/last_run.json"
+
+
+def _write_last_run_checkpoint(
+    checkpoint_path: Path,
+    *,
+    repo: str,
+    workflow: str,
+    run_id: int,
+    run_url: str,
+    status: str,
+    conclusion: str,
+) -> None:
+    payload = {
+        "repo": repo,
+        "workflow": workflow,
+        "run_id": int(run_id),
+        "run_url": run_url,
+        "status": status,
+        "conclusion": conclusion,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    tmp = _unique_temp_sibling(checkpoint_path)
+    try:
+        checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, checkpoint_path)
+    except OSError as exc:
+        print(f"WARNING: failed to persist checkpoint {checkpoint_path.name}: {exc}", file=sys.stderr, flush=True)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _is_transient_poll_error(exc: GitHubCIError) -> bool:
+    msg = str(exc)
+    lower = msg.lower()
+    if "network error" in lower or "incomplete json" in lower:
+        return True
+    return any(f"(HTTP {code})" in msg for code in RETRYABLE_HTTP_STATUS)
 
 
 def _parse_iso_utc(text: str) -> datetime:
@@ -1034,37 +1130,70 @@ def _select_ipa_artifact(artifacts: list[dict[str, Any]], version: str) -> dict[
     return artifacts[0] if artifacts else None
 
 
-def extract_ipa_from_artifact_zip(artifact_zip: Path, out_dir: Path) -> Path:
+def extract_ipa_from_artifact_zip(
+    artifact_zip: Path,
+    out_dir: Path,
+    *,
+    expected_digest: str = "",
+    verify_checksums: bool = True,
+) -> Path:
+    _verify_artifact_digest(artifact_zip, expected_digest)
     out_dir.mkdir(parents=True, exist_ok=True)
-    extracted_ipa: Path | None = None
-    with zipfile.ZipFile(artifact_zip, "r") as zf:
-        bad = zf.testzip()
-        if bad is not None:
-            raise GitHubCIError(f"Downloaded artifact ZIP failed CRC check at {bad}")
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            name = Path(info.filename).name
-            if not name or name in (".", ".."):
-                continue
-            if name.lower().endswith(".ipa") or name == "SHA256SUMS.txt":
+    staged_ipa: tuple[Path, Path] | None = None
+    staged_sums: tuple[Path, Path] | None = None
+    try:
+        with zipfile.ZipFile(artifact_zip, "r") as zf:
+            bad = zf.testzip()
+            if bad is not None:
+                raise GitHubCIError(f"Downloaded artifact ZIP failed CRC check at {bad}")
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                name = Path(info.filename).name
+                if not name or name in (".", ".."):
+                    continue
+                is_ipa = name.lower().endswith(".ipa")
+                is_sums = name == "SHA256SUMS.txt"
+                if not (is_ipa or is_sums):
+                    continue
                 dest = out_dir / name
                 tmp = _unique_temp_sibling(dest)
                 try:
                     with zf.open(info, "r") as src, tmp.open("wb") as dst:
                         shutil.copyfileobj(src, dst, length=1 << 20)
-                    os.replace(tmp, dest)
-                finally:
-                    if tmp.exists():
-                        tmp.unlink(missing_ok=True)
-                if name.lower().endswith(".ipa"):
-                    extracted_ipa = dest
-    if extracted_ipa is None or not extracted_ipa.is_file():
-        raise GitHubCIError("Artifact ZIP did not contain an .ipa file")
-    with zipfile.ZipFile(extracted_ipa, "r") as zf:
-        if zf.testzip() is not None:
-            raise GitHubCIError(f"Extracted IPA failed ZIP CRC check: {extracted_ipa}")
-    return extracted_ipa
+                except BaseException:
+                    tmp.unlink(missing_ok=True)
+                    raise
+                if is_ipa:
+                    if staged_ipa is not None:
+                        staged_ipa[0].unlink(missing_ok=True)
+                    staged_ipa = (tmp, dest)
+                else:
+                    if staged_sums is not None:
+                        staged_sums[0].unlink(missing_ok=True)
+                    staged_sums = (tmp, dest)
+
+        if staged_ipa is None:
+            raise GitHubCIError("Artifact ZIP did not contain an .ipa file")
+        tmp_ipa, dest_ipa = staged_ipa
+        with zipfile.ZipFile(tmp_ipa, "r") as zf:
+            if zf.testzip() is not None:
+                raise GitHubCIError(f"Extracted IPA failed ZIP CRC check: {dest_ipa.name}")
+        if verify_checksums:
+            if staged_sums is None:
+                raise GitHubCIError("Artifact ZIP did not contain SHA256SUMS.txt")
+            _verify_ipa_sha256sums(tmp_ipa, staged_sums[0], expected_name=dest_ipa.name)
+        if staged_sums is not None:
+            os.replace(staged_sums[0], staged_sums[1])
+            staged_sums = None
+        os.replace(tmp_ipa, dest_ipa)
+        staged_ipa = None
+        return dest_ipa
+    finally:
+        if staged_ipa is not None:
+            staged_ipa[0].unlink(missing_ok=True)
+        if staged_sums is not None:
+            staged_sums[0].unlink(missing_ok=True)
 
 
 def download_run_ipa(
@@ -1090,7 +1219,12 @@ def download_run_ipa(
     with tempfile.TemporaryDirectory(prefix="lwsmf-gh-art-") as tmp:
         art_zip = Path(tmp) / f"{safe_art}-run{run_id}.zip"
         client.download_file(dl_url, art_zip)
-        ipa = extract_ipa_from_artifact_zip(art_zip, out_dir)
+        ipa = extract_ipa_from_artifact_zip(
+            art_zip,
+            out_dir,
+            expected_digest=str(chosen.get("digest") or ""),
+            verify_checksums=True,
+        )
     engine_issues = ios_inject_data.validate_custom_engine_ipa(ipa)
     if engine_issues:
         raise GitHubCIError("; ".join(engine_issues))
@@ -1146,6 +1280,7 @@ def _register_dispatched_run(
     client: GitHubActionsClient,
     workflow: str,
     *,
+    ref: str | None = None,
     dispatch_fn: Any,
     poll_interval: int = 15,
     timeout_seconds: int = 180,
@@ -1162,6 +1297,8 @@ def _register_dispatched_run(
         for r in runs:
             rid = int(r["id"])
             if rid in existing_ids:
+                continue
+            if ref is not None and str(r.get("head_branch") or "") != ref:
                 continue
             created = _parse_iso_utc(str(r.get("created_at") or ""))
             if (created - started_utc).total_seconds() >= -30:
@@ -1183,18 +1320,56 @@ def _wait_for_workflow_run(
     poll_interval: int = 15,
     timeout_seconds: int = 3600,
     started_at: float | None = None,
+    checkpoint_path: Path | None = None,
+    max_consecutive_errors: int = 5,
 ) -> tuple[int, str]:
+    cp_path = checkpoint_path if checkpoint_path is not None else _default_last_run_checkpoint_path()
+    _write_last_run_checkpoint(
+        cp_path,
+        repo=client.repo,
+        workflow=workflow,
+        run_id=run_id,
+        run_url=run_url,
+        status="pending",
+        conclusion="",
+    )
     t0 = started_at if started_at is not None else time.monotonic()
     first = True
+    consecutive_errors = 0
+    error_limit = max(1, max_consecutive_errors)
     while time.monotonic() - t0 < timeout_seconds:
         if not first:
             time.sleep(poll_interval)
         first = False
-        _, current = client.request_json("GET", f"/repos/{client.repo}/actions/runs/{run_id}")
+        try:
+            _, current = client.request_json("GET", f"/repos/{client.repo}/actions/runs/{run_id}")
+        except GitHubCIError as exc:
+            if not _is_transient_poll_error(exc):
+                raise
+            consecutive_errors += 1
+            if consecutive_errors >= error_limit:
+                raise
+            print(
+                f"  WARNING: transient error polling run #{run_id} "
+                f"({consecutive_errors}/{error_limit - 1}): {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            continue
+        consecutive_errors = 0
         if not run_url:
             run_url = str(current.get("html_url") or "")
         status = str(current.get("status") or "unknown")
         conclusion = str(current.get("conclusion") or "")
+        _write_last_run_checkpoint(
+            cp_path,
+            repo=client.repo,
+            workflow=workflow,
+            run_id=run_id,
+            run_url=run_url,
+            status=status,
+            conclusion=conclusion,
+        )
         elapsed = int(time.monotonic() - t0)
         print(f"  run #{run_id}: status={status} conclusion={conclusion or '-'} ({elapsed}s)", flush=True)
         if status == "completed":
@@ -1215,11 +1390,13 @@ def _dispatch_and_wait_workflow(
     dispatch_fn: Any,
     poll_interval: int = 15,
     timeout_seconds: int = 3600,
+    checkpoint_path: Path | None = None,
 ) -> tuple[int, str]:
     t0 = time.monotonic()
     run_id, run_url, _ = _register_dispatched_run(
         client,
         workflow,
+        ref=ref,
         dispatch_fn=dispatch_fn,
         poll_interval=poll_interval,
         timeout_seconds=min(timeout_seconds, 300),
@@ -1232,6 +1409,7 @@ def _dispatch_and_wait_workflow(
         poll_interval=poll_interval,
         timeout_seconds=timeout_seconds,
         started_at=t0,
+        checkpoint_path=checkpoint_path,
     )
 
 
@@ -1242,6 +1420,8 @@ def dispatch_ios_ipa_run(
     workflow: str = DEFAULT_WORKFLOW,
     poll_interval: int = 15,
     timeout_seconds: int = 180,
+    *,
+    checkpoint_path: Path | None = None,
 ) -> tuple[int, str]:
     def _dispatch() -> None:
         print(
@@ -1254,10 +1434,21 @@ def dispatch_ios_ipa_run(
     run_id, run_url, _ = _register_dispatched_run(
         client,
         workflow,
+        ref=ref,
         dispatch_fn=_dispatch,
         poll_interval=poll_interval,
         timeout_seconds=timeout_seconds,
     )
+    if checkpoint_path is not None:
+        _write_last_run_checkpoint(
+            checkpoint_path,
+            repo=client.repo,
+            workflow=workflow,
+            run_id=run_id,
+            run_url=run_url,
+            status="queued",
+            conclusion="",
+        )
     return run_id, run_url
 
 
@@ -1277,6 +1468,7 @@ def wait_and_download_ios_ipa(
         run_id,
         poll_interval=poll_interval,
         timeout_seconds=timeout_seconds,
+        checkpoint_path=out_dir / "last_run.json",
     )
     ipa = download_run_ipa(client, run_id, version, out_dir)
     return ipa, run_id
@@ -1306,6 +1498,7 @@ def trigger_and_download_ios_ipa(
         dispatch_fn=_dispatch,
         poll_interval=poll_interval,
         timeout_seconds=timeout_seconds,
+        checkpoint_path=out_dir / "last_run.json",
     )
     ipa = download_run_ipa(client, run_id, version, out_dir)
     return ipa, run_id
@@ -1443,6 +1636,7 @@ def trigger_and_download_custom_templates(
         dispatch_fn=_dispatch,
         poll_interval=poll_interval,
         timeout_seconds=timeout_seconds,
+        checkpoint_path=out_root / "last_run.json",
     )
     downloaded = download_custom_templates(client, run_id, out_root, wanted)
     return downloaded, run_id
@@ -1575,6 +1769,7 @@ def main(argv: list[str] | None = None) -> int:
                 workflow=args.workflow,
                 poll_interval=max(5, args.poll_interval),
                 timeout_seconds=max(15, disp_timeout),
+                checkpoint_path=out_dir / "last_run.json",
             )
             print(f"IOS_CI_DISPATCHED run_id={run_id} url={run_url or '-'}")
             return 0

@@ -78,7 +78,12 @@ class TestAllStage(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertEqual([call[0] for call in calls], list(cli.ALL_STAGES))
-        self.assertEqual([call[1:] for call in calls], [(self.root, self.out, self.reports)] * 5)
+        stage_dirs = {(call[1], call[2], call[3]) for call in calls}
+        self.assertEqual(len(stage_dirs), 1)
+        stage_root, stage_out, stage_reports = next(iter(stage_dirs))
+        self.assertEqual(stage_root, self.root)
+        self.assertNotEqual(os.path.abspath(stage_out), os.path.abspath(self.out))
+        self.assertNotEqual(os.path.abspath(stage_reports), os.path.abspath(self.reports))
         self.assertIn("CONVERT_ALL_OK ", stdout)
         self.assertIn(
             f"CONVERT_ALL_OK root={self.root} out={self.out} reports={self.reports}",
@@ -87,6 +92,66 @@ class TestAllStage(unittest.TestCase):
         self.assertIn("[1/5] programs ...", stdout)
         self.assertIn("[5/5] validate OK", stdout)
         self.assertEqual(stderr, "")
+
+    def test_all_commits_staged_outputs_on_success_and_cleans_stage_dirs(self) -> None:
+        def make(name: str):
+            def fake(args) -> int:
+                if name == "programs":
+                    with open(os.path.join(args.out, "programs.json"), "w", encoding="utf-8") as f:
+                        f.write('{"v": "new"}\n')
+                elif name == "validate":
+                    with open(os.path.join(args.reports, "reconcile.json"), "w", encoding="utf-8") as f:
+                        f.write('{"ok": true}\n')
+                return 0
+
+            return fake
+
+        with mock.patch.dict(cli.STAGES, {name: make(name) for name in cli.ALL_STAGES}):
+            code, stdout, stderr = self._run(self._argv())
+
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("CONVERT_ALL_OK", stdout)
+        with open(os.path.join(self.out, "programs.json"), "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), '{"v": "new"}\n')
+        with open(os.path.join(self.reports, "reconcile.json"), "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), '{"ok": true}\n')
+        leftovers = [n for n in os.listdir(self.base) if n.startswith(".convert-stage-")]
+        self.assertEqual(leftovers, [])
+
+    def test_all_preserves_existing_out_when_validate_fails(self) -> None:
+        os.makedirs(self.out, exist_ok=True)
+        existing_path = os.path.join(self.out, "programs.json")
+        with open(existing_path, "w", encoding="utf-8") as f:
+            f.write('{"v": "old"}\n')
+
+        def make(name: str):
+            def fake(args) -> int:
+                if name == "programs":
+                    with open(os.path.join(args.out, "programs.json"), "w", encoding="utf-8") as f:
+                        f.write('{"v": "new"}\n')
+                elif name == "database":
+                    with open(os.path.join(args.out, "database.json"), "w", encoding="utf-8") as f:
+                        f.write('{"db": true}\n')
+                elif name == "validate":
+                    with open(os.path.join(args.reports, "reconcile.json"), "w", encoding="utf-8") as f:
+                        f.write('{"ok": false}\n')
+                    return 1
+                return 0
+
+            return fake
+
+        with mock.patch.dict(cli.STAGES, {name: make(name) for name in cli.ALL_STAGES}):
+            code, stdout, stderr = self._run(self._argv())
+
+        self.assertEqual(code, 1)
+        self.assertNotIn("CONVERT_ALL_OK", stdout)
+        self.assertIn("validate FAILED (exit 1)", stderr)
+        with open(existing_path, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), '{"v": "old"}\n')
+        self.assertFalse(os.path.exists(os.path.join(self.out, "database.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.reports, "reconcile.json")))
+        leftovers = [n for n in os.listdir(self.base) if n.startswith(".convert-stage-")]
+        self.assertEqual(leftovers, [])
 
     def test_all_stops_at_first_failure(self) -> None:
         calls: list[tuple[str, str, str, str]] = []

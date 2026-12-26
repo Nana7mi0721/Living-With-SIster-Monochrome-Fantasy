@@ -26,8 +26,7 @@ public partial class SleepSoakTest : Node
             Fail("database.json failed to load");
             return;
         }
-        database.SeedBattleCells(1, 1);
-        database.SeedBattleMenuText();
+        Lwsmf.Presentation.VmController.SeedBattleDatabase(database, 1, 1);
         var host = new TraceRecorderHost
         {
             DatabaseProvider = op => database.Execute(op),

@@ -1,4 +1,4 @@
-"""Oracle Trace Diff tool (M0).
+"""Oracle Trace Diff tool.
 
 Compares two execution traces against the trace record contract asserted in
 converter/tests/test_oracle_trace.py.

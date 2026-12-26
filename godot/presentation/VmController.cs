@@ -1532,12 +1532,37 @@ public partial class VmController : Node, IHost, IVmSession
     public string MapPath(int mapId) =>
         DatabaseStore?.ReadText(DbContainer.Sys, 0, mapId, 0) ?? "";
 
-    /// <summary>Battle data precondition (battle_seed.rs); tests call this, the game never does.</summary>
+    /// <summary>Seeds battle fixture cells into <paramref name="store"/> for test harnesses only.</summary>
+    internal static int SeedBattleDatabase(GameDatabase store, int partyCount = 1, int enemyCount = 1)
+    {
+        var cells = new List<LegacySaveImporter.DatabaseCell>
+        {
+            new() { Type = 18, Row = 4, Column = 0, Value = partyCount },
+            new() { Type = 18, Row = 69, Column = 0, Value = enemyCount },
+        };
+        int[] commandSlots = [3, 4, 6, 7, 0, 0, 0, 0];
+        for (int i = 0; i < commandSlots.Length; i++)
+            cells.Add(new LegacySaveImporter.DatabaseCell { Type = 0, Row = 12, Column = 47 + i, Value = commandSlots[i] });
+        int[] leaderStats = [100, 100, 50, 50, 20, 15, 10, 30, 30, 20, 10, 10];
+        int[] leaderColumns = [20, 21, 22, 23, 24, 25, 26, 27, 28, 9, 10, 4];
+        for (int i = 0; i < leaderStats.Length; i++)
+            cells.Add(new LegacySaveImporter.DatabaseCell { Type = 0, Row = 12, Column = leaderColumns[i], Value = leaderStats[i] });
+        cells.Add(new LegacySaveImporter.DatabaseCell { Type = 7, Row = 0, Column = 0, Value = 1 });
+        cells.Add(new LegacySaveImporter.DatabaseCell { Type = 8, Row = 0, Column = 0, Value = 1 });
+        cells.Add(new LegacySaveImporter.DatabaseCell { Type = 8, Row = 1, Column = 0, Value = 1 });
+        cells.Add(new LegacySaveImporter.DatabaseCell { Type = 8, Row = 2, Column = 0, Value = 1 });
+
+        string[] labels = ["蓄力", "防御", "强斩", "反击", "普通攻击", "普通攻击", "普通攻击", "普通攻击"];
+        var textCells = new List<LegacySaveImporter.DatabaseTextCell>(labels.Length);
+        for (int row = 0; row < labels.Length; row++)
+            textCells.Add(new LegacySaveImporter.DatabaseTextCell { Type = 19, Row = row, Column = 0, Value = labels[row] });
+
+        return store.ApplySavedCells(cells) + store.ApplySavedTextCells(textCells);
+    }
+
+    /// <summary>Battle data precondition; tests call this, the game never does.</summary>
     public int SeedBattle(int partyCount = 1, int enemyCount = 1) =>
-        DatabaseStore == null
-            ? 0
-            : DatabaseStore.SeedBattleCells(partyCount, enemyCount)
-              + DatabaseStore.SeedBattleMenuText();
+        DatabaseStore == null ? 0 : SeedBattleDatabase(DatabaseStore, partyCount, enemyCount);
 
     public void Teleport(int target, int map, int x, int y, int options)
     {
@@ -1584,14 +1609,13 @@ public partial class VmController : Node, IHost, IVmSession
         }
     }
 
-    /// <summary>Opcode 124 0x1000/0x1200: target -2 is WOLF's mouse sentinel; positive
-    /// targets address map events (map_runtime.rs character_state).</summary>
+    /// <summary>Opcode 124 0x1000/0x1200: target -2 is the party leader; positive targets
+    /// address map events.</summary>
     public int? CharacterState(int target, int field)
     {
         const int tilePx = 16;
         if (target == -2)
         {
-            // -2 is the party leader (game.rs character_state), not the mouse.
             return field switch
             {
                 0 => LeaderX,

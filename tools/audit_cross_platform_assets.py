@@ -77,33 +77,22 @@ def pick_deterministic_winner(paths: list[str]) -> str:
 def read_pak_toc(pak_path: Path) -> dict[str, tuple[str, int, int, int]]:
     """Return lowercase_path -> (canonical_path, offset, size, crc) from a WOLFMPK1 pack."""
     with pak_path.open("rb") as f:
-        header = f.read(pack_media.HEADER_SIZE)
-        if len(header) < pack_media.HEADER_SIZE or header[:8] != pack_media.MAGIC:
-            raise ValueError(f"{pak_path} is not a valid WOLFMPK1 pack")
-        ver, flags, count, index_offset, index_size = struct.unpack("<HHIQQ", header[8:])
-        if ver != pack_media.VERSION or flags != 0:
-            raise ValueError(f"unsupported WOLFMPK1 header version={ver} flags={flags}")
-        f.seek(index_offset)
-        enc_idx = f.read(index_size)
-        if len(enc_idx) != index_size:
-            raise ValueError(f"truncated index in {pak_path}")
-        idx = pack_media.xor_bytes(enc_idx, index_offset)
-        toc: dict[str, tuple[str, int, int, int]] = {}
-        pos = 0
-        for _ in range(count):
-            plen, off, sz, crc = struct.unpack_from("<HQQI", idx, pos)
-            pos += 22
-            canonical = idx[pos : pos + plen].decode("utf-8")
-            pos += plen
-            toc[norm_key(canonical)] = (canonical, off, sz, crc)
-        return toc
+        _index_offset, entries = pack_media._read_pak_toc_entries(f, pak_path)
+    return {norm_key(canonical): (canonical, off, sz, crc) for canonical, off, sz, crc in entries}
 
 
 def read_pak_entry_bytes(pak_path: Path, entry: tuple[str, int, int, int]) -> bytes:
     canonical, off, sz, crc = entry
     with pak_path.open("rb") as f:
+        f.seek(0, os.SEEK_END)
+        file_size = f.tell()
+        if off < pack_media.HEADER_SIZE or off > file_size or sz > file_size - off:
+            raise ValueError(f"WOLFMPK1 entry out of bounds on {canonical}: offset={off} size={sz} file_size={file_size}")
         f.seek(off)
-        plain = pack_media.xor_bytes(f.read(sz), off)
+        enc = f.read(sz)
+    if len(enc) != sz:
+        raise ValueError(f"truncated WOLFMPK1 entry on {canonical}: expected {sz} bytes, got {len(enc)}")
+    plain = pack_media.xor_bytes(enc, off)
     actual = zlib.crc32(plain) & 0xFFFFFFFF
     if actual != crc:
         raise ValueError(f"CRC mismatch on {canonical}: expected {crc:08X}, got {actual:08X}")

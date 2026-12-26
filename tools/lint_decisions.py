@@ -9,6 +9,11 @@ import sys
 from pathlib import Path
 from urllib.parse import unquote
 
+try:
+    from tools.lint_repo_hygiene import git_env as sanitized_git_env
+except ImportError:  # pragma: no cover - direct script execution under tools/
+    from lint_repo_hygiene import git_env as sanitized_git_env
+
 AUTHORITATIVE_DOCS = (
     "README.md",
     "AGENTS.md",
@@ -100,6 +105,8 @@ def collect_active_markdown_files(repo_root: Path) -> list[Path]:
             cwd=repo_root,
             capture_output=True,
             check=True,
+            env=sanitized_git_env(),
+            timeout=30,
         )
         raw_items = [item.decode("utf-8", errors="replace") for item in proc.stdout.split(b"\0") if item]
         for rel_posix in raw_items:
@@ -166,6 +173,8 @@ def lint_review_ids(repo_root: Path) -> list[str]:
             cwd=repo_root,
             capture_output=True,
             check=True,
+            env=sanitized_git_env(),
+            timeout=30,
         )
         candidates = [
             item.decode("utf-8", errors="replace")

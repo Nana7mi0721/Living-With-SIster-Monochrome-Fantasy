@@ -385,7 +385,8 @@ public partial class PresentationTest : Node
         // 17. PathRedactor JSON/case-insensitive rules, LanPeerDiscovery TriggerScanNow+Stop stress,
         //     ImportStagingQueue directory-failure safety, DefaultSavePath boundary, and
         //     MediaPak/Terrain/ModVfs/Session redaction.
-        TestRound3PathRedactorRules();
+        TestPathRedactorRules();
+        TestMultipartStreamReaderDirect();
         TestLanPeerDiscoveryScanStopStress();
         TestImportStagingQueueDirectoryErrorSafety();
         TestRound3BridgeErrorRedactionAndDefaultSavePath(bridge, uiStub);
@@ -971,9 +972,213 @@ public partial class PresentationTest : Node
         }
     }
 
-    private void TestRound3PathRedactorRules()
+    private sealed class ChunkedReadStream(byte[] data, int maxChunk) : Stream
     {
-        // R3-17: JSON-escaped Windows double-backslash paths.
+        private readonly byte[] _data = data;
+        private readonly int _maxChunk = Math.Max(1, maxChunk);
+        private int _pos;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (_pos >= _data.Length || count <= 0) return 0;
+            int n = Math.Min(Math.Min(count, _maxChunk), _data.Length - _pos);
+            Buffer.BlockCopy(_data, _pos, buffer, offset, n);
+            _pos += n;
+            return n;
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private void TestMultipartStreamReaderDirect()
+    {
+        const string boundary = "bnd-1234";
+        int touches = 0;
+
+        // Valid multi-part payload with preamble, split across tiny 3-byte reads to exercise boundary overlap.
+        string validPayload =
+            "preamble\r\n" +
+            $"--{boundary}\r\n" +
+            "Content-Disposition: form-data; name=\"note\"\r\n\r\n" +
+            "hello" +
+            $"\r\n--{boundary}\r\n" +
+            "Content-Disposition: form-data; name=\"file\"; filename=\"a.zip\"\r\n" +
+            "Content-Type: application/zip\r\n\r\n" +
+            "PK\x03\x04payload-bytes" +
+            $"\r\n--{boundary}--\r\n";
+        using (var body = new ChunkedReadStream(Encoding.UTF8.GetBytes(validPayload), maxChunk: 3))
+        {
+            var reader = new LanSaveUploadServer.MultipartStreamReader(body, boundary, () => touches++);
+            Check(reader.MoveToFirstPart() && reader.HasCurrentPart,
+                "MultipartStreamReader.MoveToFirstPart must locate first part after preamble");
+            Dictionary<string, string> h1 = reader.ReadPartHeaders(1024);
+            Check(h1.ContainsKey("Content-Disposition") && h1["Content-Disposition"].Contains("name=\"note\"", StringComparison.Ordinal),
+                "MultipartStreamReader must parse first part headers");
+            using (Stream part1 = reader.OpenPartBodyStream())
+            {
+                Check(part1.CanRead && !part1.CanSeek && !part1.CanWrite,
+                    "MultipartPartBodyStream must report read-only non-seekable capabilities");
+                using var ms = new MemoryStream();
+                part1.CopyTo(ms);
+                Check(Encoding.UTF8.GetString(ms.ToArray()) == "hello",
+                    "MultipartStreamReader must preserve exact body across 3-byte chunk boundaries");
+                // Calling Read after end-of-part must return 0 cleanly.
+                Check(part1.Read(new byte[4], 0, 4) == 0,
+                    "MultipartPartBodyStream must stay at EOF after boundary");
+            }
+            Check(reader.AdvanceAfterPartEnd() && reader.HasCurrentPart,
+                "MultipartStreamReader.AdvanceAfterPartEnd must advance to second part");
+
+            Dictionary<string, string> h2 = reader.ReadPartHeaders(1024);
+            Check(h2.TryGetValue("Content-Type", out string? ct) && ct == "application/zip",
+                "MultipartStreamReader must parse second part Content-Type header");
+            using (Stream part2 = reader.OpenPartBodyStream())
+            using (var ms2 = new MemoryStream())
+            {
+                part2.CopyTo(ms2);
+                Check(Encoding.UTF8.GetString(ms2.ToArray()) == "PK\x03\x04payload-bytes",
+                    "MultipartStreamReader must read second part payload cleanly");
+            }
+            Check(!reader.AdvanceAfterPartEnd() && !reader.HasCurrentPart,
+                "MultipartStreamReader must stop on closing -- boundary");
+            Check(touches > 0, "MultipartStreamReader must invoke activity callback while reading body");
+        }
+
+        // Empty multipart body (--boundary--) returns false immediately.
+        using (var emptyBody = new MemoryStream(Encoding.ASCII.GetBytes($"--{boundary}--\r\n")))
+        {
+            var reader = new LanSaveUploadServer.MultipartStreamReader(emptyBody, boundary, () => { });
+            Check(!reader.MoveToFirstPart() && !reader.HasCurrentPart,
+                "MultipartStreamReader must return false for immediate closing boundary");
+        }
+
+        // Oversized part header throws UploadRejectException.
+        string bigHeader = $"--{boundary}\r\nX-Big: {new string('A', 128)}\r\n\r\nbody\r\n--{boundary}--\r\n";
+        using (var ms = new MemoryStream(Encoding.ASCII.GetBytes(bigHeader)))
+        {
+            var reader = new LanSaveUploadServer.MultipartStreamReader(ms, boundary, () => { });
+            Check(reader.MoveToFirstPart(), "MoveToFirstPart succeeds before header-size check");
+            bool rejected = false;
+            try { _ = reader.ReadPartHeaders(64); }
+            catch (Exception ex) when (ex.GetType().Name == "UploadRejectException") { rejected = true; }
+            Check(rejected, "MultipartStreamReader must reject oversized part headers");
+        }
+
+        // Too many part header lines (>32) throws UploadRejectException.
+        var manyHeaders = new StringBuilder($"--{boundary}\r\n");
+        for (int i = 0; i < 33; i++) manyHeaders.Append($"X-H{i}: v\r\n");
+        manyHeaders.Append($"\r\nbody\r\n--{boundary}--\r\n");
+        using (var ms = new MemoryStream(Encoding.ASCII.GetBytes(manyHeaders.ToString())))
+        {
+            var reader = new LanSaveUploadServer.MultipartStreamReader(ms, boundary, () => { });
+            Check(reader.MoveToFirstPart(), "MoveToFirstPart succeeds before header-count check");
+            bool rejected = false;
+            try { _ = reader.ReadPartHeaders(4096); }
+            catch (Exception ex) when (ex.GetType().Name == "UploadRejectException") { rejected = true; }
+            Check(rejected, "MultipartStreamReader must reject >32 part header lines");
+        }
+
+        // Duplicate single-value part header throws UploadRejectException.
+        string dupHeader =
+            $"--{boundary}\r\n" +
+            "Content-Disposition: form-data; name=\"a\"\r\n" +
+            "Content-Disposition: form-data; name=\"b\"\r\n\r\n" +
+            $"x\r\n--{boundary}--\r\n";
+        using (var ms = new MemoryStream(Encoding.ASCII.GetBytes(dupHeader)))
+        {
+            var reader = new LanSaveUploadServer.MultipartStreamReader(ms, boundary, () => { });
+            Check(reader.MoveToFirstPart(), "MoveToFirstPart succeeds before duplicate header check");
+            bool rejected = false;
+            try { _ = reader.ReadPartHeaders(1024); }
+            catch (Exception ex) when (ex.GetType().Name == "UploadRejectException") { rejected = true; }
+            Check(rejected, "MultipartStreamReader must reject duplicate Content-Disposition header");
+        }
+
+        // Malformed part header (missing colon) throws UploadRejectException.
+        string badHeader = $"--{boundary}\r\nNotAHeader\r\n\r\nx\r\n--{boundary}--\r\n";
+        using (var ms = new MemoryStream(Encoding.ASCII.GetBytes(badHeader)))
+        {
+            var reader = new LanSaveUploadServer.MultipartStreamReader(ms, boundary, () => { });
+            Check(reader.MoveToFirstPart(), "MoveToFirstPart succeeds before malformed header check");
+            bool rejected = false;
+            try { _ = reader.ReadPartHeaders(1024); }
+            catch (Exception ex) when (ex.GetType().Name == "UploadRejectException") { rejected = true; }
+            Check(rejected, "MultipartStreamReader must reject malformed part headers without colon");
+        }
+
+        // DrainCurrentPart rejects fields exceeding maxBytes.
+        string longField = $"--{boundary}\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n0123456789\r\n--{boundary}--\r\n";
+        using (var ms = new MemoryStream(Encoding.ASCII.GetBytes(longField)))
+        {
+            var reader = new LanSaveUploadServer.MultipartStreamReader(ms, boundary, () => { });
+            Check(reader.MoveToFirstPart(), "MoveToFirstPart succeeds before DrainCurrentPart");
+            _ = reader.ReadPartHeaders(1024);
+            bool rejected = false;
+            try { reader.DrainCurrentPart(5); }
+            catch (Exception ex) when (ex.GetType().Name == "UploadRejectException") { rejected = true; }
+            Check(rejected, "MultipartStreamReader.DrainCurrentPart must enforce maxBytes");
+        }
+
+        // Truncated part headers and truncated body throw InvalidDataException.
+        using (var ms = new MemoryStream(Encoding.ASCII.GetBytes($"--{boundary}\r\nX-A: 1")))
+        {
+            var reader = new LanSaveUploadServer.MultipartStreamReader(ms, boundary, () => { });
+            Check(reader.MoveToFirstPart(), "MoveToFirstPart succeeds before truncated header read");
+            bool threw = false;
+            try { _ = reader.ReadPartHeaders(1024); }
+            catch (InvalidDataException) { threw = true; }
+            Check(threw, "MultipartStreamReader must throw InvalidDataException on truncated headers");
+        }
+
+        using (var ms = new MemoryStream(Encoding.ASCII.GetBytes($"--{boundary}\r\nX-A: 1\r\n\r\nunterminated")))
+        {
+            var reader = new LanSaveUploadServer.MultipartStreamReader(ms, boundary, () => { });
+            Check(reader.MoveToFirstPart(), "MoveToFirstPart succeeds before truncated body read");
+            _ = reader.ReadPartHeaders(1024);
+            bool threw = false;
+            try { reader.DrainCurrentPart(1024); }
+            catch (InvalidDataException) { threw = true; }
+            Check(threw, "MultipartStreamReader must throw InvalidDataException on missing closing boundary");
+        }
+
+        // Bad boundary suffix throws InvalidDataException.
+        using (var ms = new MemoryStream(Encoding.ASCII.GetBytes($"--{boundary}XX")))
+        {
+            var reader = new LanSaveUploadServer.MultipartStreamReader(ms, boundary, () => { });
+            bool threw = false;
+            try { _ = reader.MoveToFirstPart(); }
+            catch (InvalidDataException) { threw = true; }
+            Check(threw, "MultipartStreamReader must reject invalid boundary suffix");
+        }
+
+        // LF-only boundary suffix is accepted for non-CRLF clients.
+        string lfOnly = $"--{boundary}\nContent-Disposition: form-data; name=\"k\"\r\n\r\nv\r\n--{boundary}--\r\n";
+        using (var ms = new MemoryStream(Encoding.ASCII.GetBytes(lfOnly)))
+        {
+            var reader = new LanSaveUploadServer.MultipartStreamReader(ms, boundary, () => { });
+            Check(reader.MoveToFirstPart(), "MultipartStreamReader must accept LF-only boundary suffix");
+            _ = reader.ReadPartHeaders(1024);
+            using var part = reader.OpenPartBodyStream();
+            using var outMs = new MemoryStream();
+            part.CopyTo(outMs);
+            Check(Encoding.UTF8.GetString(outMs.ToArray()) == "v",
+                "MultipartStreamReader must decode LF-only part body");
+            Check(!reader.AdvanceAfterPartEnd(), "MultipartStreamReader must finish LF-only closing boundary");
+        }
+    }
+
+    private void TestPathRedactorRules()
+    {
+        // JSON-escaped Windows double-backslash paths.
         string jsonEscapedWin = "{\"error\":\"cannot open C:\\\\Users\\\\Alice\\\\save.json\"}";
         string redactedWin = PathRedactor.Redact(jsonEscapedWin);
         Check(!redactedWin.Contains("Alice", StringComparison.Ordinal)
@@ -986,7 +1191,7 @@ public partial class PresentationTest : Node
             && redactedNoSlash.Contains("<USER_DIR>", StringComparison.Ordinal),
             $"PathRedactor must redact JSON-escaped Windows dir without trailing slash (got: {redactedNoSlash})");
 
-        // R3-17: Case-insensitive Unix /users and /home paths (macOS APFS).
+        // Case-insensitive Unix /users and /home paths (macOS APFS).
         string lowerUsers = PathRedactor.Redact("failed reading /users/Alice/Documents/save_01.json");
         Check(!lowerUsers.Contains("Alice", StringComparison.Ordinal)
             && lowerUsers.Contains("<USER_DIR>/Documents/save_01.json", StringComparison.Ordinal),
@@ -1165,7 +1370,7 @@ public partial class PresentationTest : Node
                         $"GameSessionController.ValidateRetailSave must redact host paths (got: {valErr})");
                 }
 
-                // R3-10: DefaultSavePath must not throw across GodotSharp boundary if LWsmf_SAVE_DIR points to a file.
+                // DefaultSavePath must not throw across GodotSharp boundary if LWsmf_SAVE_DIR points to a file.
                 string blockerFile = Path.Combine(tmpDir, "save_dir_blocker.txt");
                 File.WriteAllText(blockerFile, "not a directory");
                 System.Environment.SetEnvironmentVariable("LWsmf_SAVE_DIR", blockerFile);

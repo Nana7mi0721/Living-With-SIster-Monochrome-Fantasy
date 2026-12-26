@@ -28,9 +28,8 @@ command_count 个 Slot、u32 features、u8 shadow_graphic、u8 collision_width�
 u8 collision_height、[features > 3 时多 1 字节]、u8 0x7A。
 
 职责边界：本模块只把字节读成结构，不做指令流的预编译。blocks / labels /
-stats 里的块级统计归 converter/compile/precompile.py（公共事件与地图页共用同一
-份实现，避免两套跳转表算法分叉）。这里通过可选的 compile_fn 注入，缺省时
-blocks=[]、labels={}、stats 只给槽级三元组。
+stats 里的块级统计由可选的 compile_fn 注入（公共事件与地图页共用同一份实现，
+避免两套跳转表算法分叉）；缺省时 blocks=[]、labels={}、stats 只给槽级三元组。
 
 页里没有 "priority" 字段：mps.rs 的结构体与那 37 字节条件块都没有它，WOLF 的
 显示优先级就是「页码越大越优先」（docs/FORMAT_SPEC.md §5.6.3），所以输出里保留
@@ -42,7 +41,7 @@ import os
 from collections import Counter
 
 from ..reader import Reader, WolfEof
-from ..schema import MAP_SELF_BASE, program as make_program
+from ..schema import KNOWN_OPCODES, MAP_SELF_BASE, program as make_program
 from .command import read_route, read_slot
 
 # 常量（与 mps.rs 同名同值）。
@@ -65,15 +64,6 @@ CONDITION_SLOTS = 4
 
 #: 页激活条件的比较运算符（trigger_switches[i] 高 4 位）。
 CONDITION_OPERATORS = {0: ">", 1: ">=", 2: "==", 3: "<=", 4: "<", 5: "!="}
-
-#: docs/OPCODE_SPEC.md §0 的 50 种 opcode（公共事件 47 + 只在地图的 3）。
-#: 只用于「未知 opcode」报告；解析本身对任何 opcode 都照常输出。
-KNOWN_OPCODES = frozenset({
-    99, 101, 102, 103, 104, 105, 106, 107, 111, 112, 121, 122, 123, 124, 125,
-    126, 130, 140, 150, 151, 160, 161, 162, 170, 171, 172, 174, 175, 176, 179,
-    180, 201, 210, 211, 212, 213, 220, 221, 222, 250, 270, 281, 290, 300, 401,
-    420, 421, 498, 499, 1000,
-})
 
 
 class MapFormatError(ValueError):
@@ -126,11 +116,13 @@ def _read_page(r: Reader, warnings: list, file_name: str, event_id, page_index: 
     page["route"] = read_route(r)
 
     command_count = r.u32()
-    if command_count > r.remaining() // 3:
+    try:
+        r.check_count(command_count, 3, f"command_count (event {event_id} page {page_index})")
+    except WolfEof as exc:
         raise MapFormatError(
             "%s: 事件 %s 第 %d 页声明 %d 条指令，但只剩 %d 字节"
             % (file_name, event_id, page_index, command_count, r.remaining())
-        )
+        ) from exc
     page["command_count"] = command_count
     page["slots"] = [read_slot(r, pc) for pc in range(command_count)]
 
@@ -192,11 +184,13 @@ def _read_event(r: Reader, warnings: list, file_name: str) -> dict:
             "%s: 事件 %s separator @ %d: 期望 0，实际 %d"
             % (file_name, event["id"], at, separator)
         )
-    if page_count > r.remaining() // 8:
+    try:
+        r.check_count(page_count, 8, f"page_count (event {event['id']})")
+    except WolfEof as exc:
         raise MapFormatError(
             "%s: 事件 %s 声明 %d 页，但只剩 %d 字节"
             % (file_name, event["id"], page_count, r.remaining())
-        )
+        ) from exc
     event["page_count"] = page_count
     event["pages"] = [
         _read_page(r, warnings, file_name, event["id"], i) for i in range(page_count)
@@ -239,26 +233,30 @@ def parse_map(data: bytes, file_name: str = "") -> dict:
             "height": r.u32(),
         }
         event_count = r.u32()
-        if event_count > r.remaining() // 8:
+        try:
+            r.check_count(event_count, 8, "map event_count")
+        except WolfEof as exc:
             raise MapFormatError(
                 "%s: 头部声明 %d 个事件，但只剩 %d 字节"
                 % (file_name, event_count, r.remaining())
-            )
+            ) from exc
         out["event_count"] = event_count
 
         first_pixel = r.u32()
         out["has_tile_data"] = first_pixel != EMPTY_TILE
         if out["has_tile_data"]:
-            pixels = out["width"] * out["height"] * LAYER_COUNT * 4
-            needed = pixels - 4  # 首字已经读过
-            if needed > r.remaining():
+            count = out["width"] * out["height"] * LAYER_COUNT
+            pixels = count * 4
+            try:
+                if count > 1:
+                    r.check_count(count - 1, 4, "map tile layer")
+            except WolfEof as exc:
                 raise MapFormatError(
                     "%s: 图层需要 %d 字节，文件只剩 %d 字节"
                     % (file_name, pixels, r.remaining())
-                )
+                ) from exc
             # Layer-major tile words: whole layer0, then layer1, then layer2
             # (docs/FORMAT_SPEC.md §5.3). Terrain and the map layer consume these.
-            count = pixels // 4
             words = [first_pixel]
             words.extend(r.u32() for _ in range(count - 1))
             stride = out["width"] * out["height"]
@@ -295,7 +293,7 @@ def parse_map(data: bytes, file_name: str = "") -> dict:
 
 
 def slot_stats(slots: list) -> dict:
-    """槽级对账三元组（块级统计由 converter/compile/precompile.py 提供）。"""
+    """槽级对账三元组（块级统计由可选的 compile_fn 提供）。"""
     blank = sum(1 for s in slots if not s.get("op"))
     return {
         "slots": len(slots),

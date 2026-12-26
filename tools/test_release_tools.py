@@ -480,6 +480,142 @@ class ReleaseToolsTest(unittest.TestCase):
             self.assertEqual(rc_skip, 0)
             self.assertTrue(any("SKIP" in line and "zipalign" in line for line in ui_no_tool.lines), ui_no_tool.lines)
 
+    def test_verify_sha256_manifest_rejects_traversal_and_symlink(self) -> None:
+        from tools.release import verify as release_verify
+
+        digest = "b" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "artifact.zip"
+            target.write_bytes(b"ok")
+            good_sha = generate_release_checksums.sha256_file(target)
+            manifest = root / "SHA256SUMS.txt"
+            manifest.write_text(f"{good_sha}  artifact.zip\n", encoding="utf-8")
+            self.assertEqual(release_verify.verify_sha256_manifest(manifest, root), [])
+
+            manifest.write_text(f"{digest}  ../escape.zip\n{digest}  /abs.zip\n", encoding="utf-8")
+            errs = release_verify.verify_sha256_manifest(manifest, root)
+            self.assertEqual(len(errs), 2, errs)
+            self.assertTrue(all("unsafe artifact path" in e for e in errs), errs)
+
+            manifest.write_text(f"{good_sha}  artifact.zip\n", encoding="utf-8")
+            orig_is_symlink = Path.is_symlink
+
+            def fake_symlink(self_path: Path) -> bool:
+                return self_path.name == "artifact.zip" or orig_is_symlink(self_path)
+
+            with mock.patch.object(Path, "is_symlink", autospec=True, side_effect=fake_symlink):
+                sym_errs = release_verify.verify_sha256_manifest(manifest, root)
+            self.assertTrue(any("symlink" in e for e in sym_errs), sym_errs)
+
+    def test_release_common_atomic_writes_and_template_dir_fallback(self) -> None:
+        from tools.release import common as release_common
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = root / "out.txt"
+            release_common.write_text_atomic(dest, "line1\r\nline2\n")
+            self.assertEqual(dest.read_bytes(), b"line1\nline2\n")
+            self.assertEqual([p.name for p in root.iterdir()], ["out.txt"])
+
+            with mock.patch.object(release_common.os, "replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    release_common.write_text_atomic(dest, "should-not-replace")
+            self.assertEqual(dest.read_bytes(), b"line1\nline2\n")
+            self.assertEqual([p.name for p in root.iterdir()], ["out.txt"])
+
+            tpl_dir = root / "templates"
+            tpl_dir.mkdir()
+            (tpl_dir / "android_source.zip").write_bytes(b"PK")
+            with mock.patch.object(release_common.env_check, "godot_templates_dir", return_value=tpl_dir):
+                found = release_common.resolve_android_source_zip(root)
+            self.assertEqual(found, tpl_dir / "android_source.zip")
+
+    def test_win_packager_render_iss_template_escapes_quotes_and_rejects_newlines(self) -> None:
+        from tools.release import win_packager
+
+        tmpl = (
+            "[Setup]\n"
+            'AppName=@APP_NAME@\n'
+            "[Languages]\n"
+            "@EXTRA_LANGUAGES@\n"
+            "[Files]\n"
+            'Source: "@STAGE_DIR@\\*"; DestDir: "{app}"\n'
+            "[Code]\n"
+            "  WelcomeTitle.Caption := 'Install @APP_NAME@ @APP_VERSION@';\n"
+        )
+        rendered = win_packager.render_iss_template(
+            tmpl,
+            {
+                "@APP_NAME@": 'Bob\'s "Game"',
+                "@APP_VERSION@": "1.0.0",
+                "@STAGE_DIR@": r'C:\pkg "dir"',
+            },
+            extra_langs='Name: "chinesesimplified"; MessagesFile: "C:\\isl\\zh.isl"',
+        )
+        self.assertIn('AppName=Bob\'s ""Game""', rendered)
+        self.assertIn('Source: "C:\\pkg ""dir""\\*"', rendered)
+        self.assertIn("WelcomeTitle.Caption := 'Install Bob''s \"Game\" 1.0.0';", rendered)
+
+        with self.assertRaises(ValueError):
+            win_packager.render_iss_template(
+                tmpl,
+                {"@APP_NAME@": "bad\n[Run]\nFilename: evil", "@APP_VERSION@": "1.0.0", "@STAGE_DIR@": "C:\\x"},
+                extra_langs='Name: "en"; MessagesFile: "en.isl"',
+            )
+
+    def test_wolfmpk1_bounds_validation_in_pack_media_and_audit(self) -> None:
+        import struct
+        from tools import audit_cross_platform_assets
+
+        def _build_pak_with_entry(path: Path, off: int, sz: int, *, index_off_override: int | None = None, index_sz_override: int | None = None) -> None:
+            name = b"a.bin"
+            idx_plain = struct.pack("<HQQI", len(name), off, sz, 0) + name
+            body = b"\x00" * 16
+            idx_off = pack_media.HEADER_SIZE + len(body)
+            hdr_idx_off = idx_off if index_off_override is None else index_off_override
+            hdr_idx_sz = len(idx_plain) if index_sz_override is None else index_sz_override
+            header = struct.pack("<8sHHIQQ", pack_media.MAGIC, pack_media.VERSION, 0, 1, hdr_idx_off, hdr_idx_sz)
+            path.write_bytes(header + body + pack_media.xor_bytes(idx_plain, idx_off))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Entry offset pointing into header.
+            bad_hdr_off = root / "bad_hdr_off.pak"
+            _build_pak_with_entry(bad_hdr_off, 4, 8)
+            with self.assertRaises(ValueError):
+                pack_media.read_pak_index(bad_hdr_off)
+            with self.assertRaises(ValueError):
+                audit_cross_platform_assets.read_pak_toc(bad_hdr_off)
+
+            # Entry size overlapping into index section.
+            bad_overlap = root / "bad_overlap.pak"
+            _build_pak_with_entry(bad_overlap, pack_media.HEADER_SIZE, 32)
+            with self.assertRaises(ValueError):
+                pack_media.read_pak_entries(bad_overlap)
+            with self.assertRaises(ValueError):
+                audit_cross_platform_assets.read_pak_toc(bad_overlap)
+
+            # Header index_offset past EOF.
+            bad_idx_off = root / "bad_idx_off.pak"
+            _build_pak_with_entry(bad_idx_off, pack_media.HEADER_SIZE, 4, index_off_override=999999)
+            with self.assertRaises(ValueError):
+                pack_media.read_pak_index(bad_idx_off)
+
+            # Header index_size exceeding remaining bytes.
+            bad_idx_sz = root / "bad_idx_sz.pak"
+            _build_pak_with_entry(bad_idx_sz, pack_media.HEADER_SIZE, 4, index_sz_override=9999)
+            with self.assertRaises(ValueError):
+                audit_cross_platform_assets.read_pak_toc(bad_idx_sz)
+
+    def test_lint_decisions_uses_sanitized_git_env(self) -> None:
+        from tools import lint_decisions
+
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.x"}, clear=False):
+            env = lint_decisions.sanitized_git_env()
+        self.assertNotIn("GIT_CONFIG_COUNT", env)
+        self.assertNotIn("GIT_CONFIG_KEY_0", env)
+
 
 if __name__ == "__main__":
     unittest.main()

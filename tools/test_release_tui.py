@@ -480,6 +480,9 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                     self.stdout = io.StringIO(f"IOS_CI_IPA_OK path={ipa} run_id=123\n")
                     seen_streams.append(self.stdout)
 
+                def poll(self) -> int:
+                    return 0
+
                 def wait(self, timeout: float | None = None) -> int:
                     return 0
 
@@ -500,9 +503,9 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             fake_proc.poll.return_value = None
             fake_proc.wait.return_value = 0
             with (
-                mock.patch.object(release_tui.os, "name", "posix"),
-                mock.patch.object(release_tui.os, "killpg", create=True, side_effect=PermissionError("denied")),
-                mock.patch.object(release_tui.signal, "SIGKILL", create=True, new=9),
+                mock.patch.object(release_tui.release_common.os, "name", "posix"),
+                mock.patch.object(release_tui.release_common.os, "killpg", create=True, side_effect=PermissionError("denied")),
+                mock.patch.object(release_tui.release_common.signal, "SIGKILL", create=True, new=9),
             ):
                 release_tui._kill_process_tree(fake_proc)
             fake_proc.kill.assert_called_once()
@@ -1326,6 +1329,80 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             ui.clear()
         sys_mock.assert_not_called()
         self.assertEqual(buf.getvalue(), "\x1b[2J\x1b[H")
+
+    def test_run_streaming_popen_timeout_and_tree_cleanup(self) -> None:
+        from release import common as release_common
+
+        rc, interrupted, timed_out = release_common.run_streaming_popen(
+            [sys.executable, "-c", "import time; time.sleep(10)"],
+            timeout=0.3,
+        )
+        self.assertEqual(rc, 124)
+        self.assertFalse(interrupted)
+        self.assertTrue(timed_out)
+
+        def _boom(_line: str) -> None:
+            raise RuntimeError("callback failure")
+
+        fake_proc = mock.Mock()
+        fake_proc.pid = 55555
+        fake_proc.stdout = io.StringIO("line1\n")
+        fake_proc.poll.return_value = None
+        fake_proc.wait.return_value = 0
+        kill_mock = mock.Mock()
+        with self.assertRaises(RuntimeError):
+            release_common.run_streaming_popen(
+                [sys.executable, "-V"],
+                on_line=_boom,
+                popen_fn=lambda *_a, **_kw: fake_proc,
+                kill_fn=kill_mock,
+            )
+        kill_mock.assert_called_once_with(fake_proc)
+        self.assertTrue(fake_proc.stdout.closed)
+
+    def test_ci_streaming_helpers_handle_non_ascii_on_cp1252(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ui = release_tui.UI()
+            cfg = release_tui.ReleaseConfig(version="0.5.0")
+            fake_proc = mock.Mock()
+            fake_proc.pid = 1234
+            fake_proc.stdout = io.StringIO("中文日志\nIOS_CI_DISPATCHED run_id=77\n")
+            fake_proc.poll.return_value = 0
+            fake_proc.wait.return_value = 0
+            cp1252_buf = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict")
+            with (
+                mock.patch.object(release_tui.subprocess, "Popen", return_value=fake_proc),
+                mock.patch.object(sys, "stdout", cp1252_buf),
+                mock.patch.object(ui, "print"),
+            ):
+                rid = release_tui.dispatch_ios_ipa_via_ci(root, cfg, ui)
+            self.assertEqual(rid, 77)
+            self.assertTrue(fake_proc.stdout.closed)
+
+    def test_run_godot_headless_escapes_tres_quotes_and_handles_sigterm(self) -> None:
+        import run_godot_headless
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("ANDROID_HOME", "ANDROID_SDK_ROOT")}
+            with mock.patch.object(
+                run_godot_headless.env_check,
+                "godot_editor_setting",
+                side_effect=lambda k: 'C:\\SDK "test"\nline2' if k == "export/android/android_sdk_path" else None,
+            ):
+                env = run_godot_headless._prepare_isolated_config(t, clean_env, preserve_templates=False)
+            if os.name == "nt":
+                tres_path = Path(env["APPDATA"]) / "Godot/editor_settings-4.7.tres"
+            elif sys.platform == "darwin":
+                tres_path = Path(env["HOME"]) / "Library/Application Support/Godot/editor_settings-4.7.tres"
+            else:
+                tres_path = Path(env["XDG_CONFIG_HOME"]) / "godot/editor_settings-4.7.tres"
+            tres_text = tres_path.read_text(encoding="utf-8")
+            self.assertIn('export/android/android_sdk_path = "C:/SDK \\"test\\"line2"', tres_text)
+
+            src = (REPO_ROOT / "tools/run_godot_headless.py").read_text(encoding="utf-8")
+            self.assertIn("signal.signal(signal.SIGTERM, _on_sigterm)", src)
 
 
 if __name__ == "__main__":

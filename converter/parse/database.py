@@ -36,13 +36,13 @@ def parse_game_dat(path: str) -> tuple[dict, list]:
     if magic != GAME_MAGIC:
         raise ValueError(f"Game.dat bad magic: {magic!r}")
     version_header = r.u8()
-    u8_len = r.u32()
+    u8_len = r.check_count(r.u32(), 1, "Game.dat u8_settings")
     u8_settings = list(r.take(u8_len))
-    string_count = r.u32()
+    string_count = r.check_count(r.u32(), 4, "Game.dat strings")
     strings = [r.t_str() for _ in range(string_count)]
     recorded_size = r.u32()
     unknown_size = r.u32()
-    u16_len = r.u32()
+    u16_len = r.check_count(r.u32(), 2, "Game.dat u16_settings")
     u16_settings = [r.u16() for _ in range(u16_len)]
     random_a = r.u32()
     random_b = r.u32()
@@ -78,8 +78,12 @@ def parse_database_file(path: str) -> tuple[dict, list]:
         raise ValueError(f"{path} unsupported version: 0x{version:02X}")
 
     type_count = r.u32()
-    if type_count > r.remaining() // 16:
-        raise ValueError(f"{path} type_count={type_count} exceeds remaining bytes ({r.remaining()})")
+    try:
+        r.check_count(type_count, 16, "database type_count")
+    except WolfEof as exc:
+        raise ValueError(
+            f"{path} type_count={type_count} exceeds remaining bytes ({r.remaining()})"
+        ) from exc
     types = []
     total_zero_field_rows = 0
     for _ in range(type_count):
@@ -90,8 +94,12 @@ def parse_database_file(path: str) -> tuple[dict, list]:
         field_count = r.u32()
         if data_id_method == 0x0001D4C0:
             _ = r.t_str()
-        if field_count > r.remaining() // 4:
-            raise ValueError(f"{path} field_count={field_count} exceeds remaining bytes ({r.remaining()})")
+        try:
+            r.check_count(field_count, 4, "database field_count")
+        except WolfEof as exc:
+            raise ValueError(
+                f"{path} field_count={field_count} exceeds remaining bytes ({r.remaining()})"
+            ) from exc
         fields_raw = [r.u32() for _ in range(field_count)]
         fields = []
         for raw in fields_raw:
@@ -112,10 +120,13 @@ def parse_database_file(path: str) -> tuple[dict, list]:
                     f"{path} invalid type: field_count=0 with excessive cumulative row_count={total_zero_field_rows}"
                 )
         min_row_bytes = num_cols * 4 + str_cols * 4
-        if min_row_bytes > 0 and row_count > r.remaining() // min_row_bytes:
-            raise ValueError(
-                f"{path} row_count={row_count} exceeds remaining bytes ({r.remaining()} // {min_row_bytes})"
-            )
+        if min_row_bytes > 0:
+            try:
+                r.check_count(row_count, min_row_bytes, "database row_count")
+            except WolfEof as exc:
+                raise ValueError(
+                    f"{path} row_count={row_count} exceeds remaining bytes ({r.remaining()} // {min_row_bytes})"
+                ) from exc
 
         rows = []
         for _ in range(row_count):
@@ -158,6 +169,7 @@ def parse_tileset_file(path: str) -> tuple[list, list]:
 
     count = r.u32()
     slots = 31 if version == TILE_VERSION_210 else 15
+    r.check_count(count, slots * 4 + 18, "tileset count")
     tilesets = []
     for _ in range(count):
         name = r.t_str()
@@ -165,16 +177,16 @@ def parse_tileset_file(path: str) -> tuple[list, list]:
         autotiles = []
         for _ in range(slots):
             raw = r.t_str_bytes()
-            autotiles.append(raw.decode("utf-8", "replace"))
+            autotiles.append(r.decode(raw))
         sep1 = r.u8()
         if sep1 != TILE_SEPARATOR:
             raise ValueError(f"{path} bad sep1: 0x{sep1:02X}")
-        tag_count = r.u32()
+        tag_count = r.check_count(r.u32(), 1, "tileset tag_count")
         tags = list(r.take(tag_count))
         sep2 = r.u8()
         if sep2 != TILE_SEPARATOR:
             raise ValueError(f"{path} bad sep2: 0x{sep2:02X}")
-        passable_count = r.u32()
+        passable_count = r.check_count(r.u32(), 4, "tileset passable_count")
         passability = [r.u32() for _ in range(passable_count)]
         tilesets.append({
             "name": name,
@@ -201,7 +213,7 @@ def parse_maptree_file(path: str) -> tuple[dict, list]:
     version = r.u8()
     if version != MAPTREE_VERSION:
         raise ValueError(f"{path} bad version: 0x{version:02X}")
-    entry_count = r.u32()
+    entry_count = r.check_count(r.u32(), 8, "maptree entry_count")
     entries = []
     for _ in range(entry_count):
         parent = r.i32()

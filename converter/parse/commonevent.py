@@ -48,7 +48,7 @@ import os
 from collections import Counter
 
 from ..reader import Reader, WolfEof
-from ..schema import COMMON_SELF_BASE, program as make_program
+from ..schema import COMMON_SELF_BASE, KNOWN_OPCODES, program as make_program
 from .command import read_slot
 
 MAGIC = b"\x00\x57\x00\x00\x4F\x4C"
@@ -63,13 +63,6 @@ SEP_2 = 0x90
 SEP_3 = 0x91
 SEP_4 = 0x92
 SELF_VARIABLE_SLOTS = 100
-
-KNOWN_OPCODES = frozenset({
-    99, 101, 102, 103, 104, 105, 106, 107, 111, 112, 121, 122, 123, 124, 125,
-    126, 130, 140, 150, 151, 160, 161, 162, 170, 171, 172, 174, 175, 176, 179,
-    180, 201, 210, 211, 212, 213, 220, 221, 222, 250, 270, 281, 290, 300, 401,
-    420, 421, 498, 499, 1000,
-})
 
 
 class CommonEventFormatError(ValueError):
@@ -114,10 +107,12 @@ def parse_event(r: Reader, compile_fn=None) -> dict:
     title = r.t_str()
 
     line_count = r.u32()
-    if line_count > r.remaining() // 3:
+    try:
+        r.check_count(line_count, 3, f"event {eid} lines")
+    except WolfEof as exc:
         raise CommonEventFormatError(
             f"event {eid} declares {line_count} lines but only {r.remaining()} bytes remain"
-        )
+        ) from exc
     slots = [read_slot(r, pc) for pc in range(line_count)]
 
     _expect_bytes(r, UNKNOWN_4, "common event unknown4")
@@ -126,13 +121,13 @@ def parse_event(r: Reader, compile_fn=None) -> dict:
     _expect_u8(r, SEP_1, "common event separator 1")
     arg_names = r.t_str_array()
 
-    arg_page_count = r.u32()
+    arg_page_count = r.check_count(r.u32(), 1, f"event {eid} arg_page_count")
     arg_special_spec = list(r.take(arg_page_count))
 
-    string_page_count = r.u32()
+    string_page_count = r.check_count(r.u32(), 4, f"event {eid} string_page_count")
     arg_string_pages = [r.t_str_array() for _ in range(string_page_count)]
 
-    value_page_count = r.u32()
+    value_page_count = r.check_count(r.u32(), 4, f"event {eid} value_page_count")
     arg_value_pages = [r.t_u32_array() for _ in range(value_page_count)]
 
     default_values = r.t_i32_array()
@@ -193,31 +188,38 @@ def load(path: str, compile_fn=None) -> dict:
         data = f.read()
 
     r = Reader(data)
-    _expect_bytes(r, MAGIC, "CommonEvent.dat magic")
-    version_header = r.u8()
-    if version_header != VERSION_HEADER:
-        raise CommonEventFormatError(f"bad version header: 0x{version_header:02X}")
-    _expect_bytes(r, MAGIC_TYPE, "CommonEvent.dat type suffix")
-    version = r.u8()
-    if version != VERSION:
-        raise CommonEventFormatError(f"bad version: 0x{version:02X}")
+    try:
+        _expect_bytes(r, MAGIC, "CommonEvent.dat magic")
+        version_header = r.u8()
+        if version_header != VERSION_HEADER:
+            raise CommonEventFormatError(f"bad version header: 0x{version_header:02X}")
+        _expect_bytes(r, MAGIC_TYPE, "CommonEvent.dat type suffix")
+        version = r.u8()
+        if version != VERSION:
+            raise CommonEventFormatError(f"bad version: 0x{version:02X}")
 
-    count = r.u32()
-    if count > r.remaining() // 8:
-        raise CommonEventFormatError(f"{count} events do not fit in {r.remaining()} bytes")
+        count = r.u32()
+        try:
+            r.check_count(count, 8, "common event count")
+        except WolfEof as exc:
+            raise CommonEventFormatError(
+                f"{count} events do not fit in {r.remaining()} bytes"
+            ) from exc
 
-    events = []
-    for _ in range(count):
-        events.append(parse_event(r, compile_fn=compile_fn))
+        events = []
+        for _ in range(count):
+            events.append(parse_event(r, compile_fn=compile_fn))
 
-    footer = r.u8()
-    if footer != FOOTER:
-        raise CommonEventFormatError(f"bad footer: 0x{footer:02X}")
+        footer = r.u8()
+        if footer != FOOTER:
+            raise CommonEventFormatError(f"bad footer: 0x{footer:02X}")
 
-    while not r.at_end():
-        b = r.u8()
-        if b != 0:
-            raise CommonEventFormatError(f"trailing non-zero byte 0x{b:02X} at {r.pos - 1}")
+        while not r.at_end():
+            b = r.u8()
+            if b != 0:
+                raise CommonEventFormatError(f"trailing non-zero byte 0x{b:02X} at {r.pos - 1}")
+    except WolfEof as exc:
+        raise CommonEventFormatError(f"unexpected end of file: {exc}") from exc
 
     warnings = [{"kind": "utf8_decode", **w} for w in r.warnings]
 

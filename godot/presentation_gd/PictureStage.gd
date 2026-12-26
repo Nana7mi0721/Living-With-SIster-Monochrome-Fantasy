@@ -1304,12 +1304,29 @@ func _apply_picture_geometry(holder: Control, number: int, _file: String, args: 
 	var scale := 0.0 if scale_percent == 0 else absf(scale_percent) / 100.0
 	var scale_y := 0.0 if scale_y_percent == 0 else absf(scale_y_percent) / 100.0
 	var final_size := base_size * Vector2(scale, scale_y)
-	holder.size = final_size
-	holder.position = _anchored_position(anchor, x, y, final_size, scale_percent, scale_y_percent)
+	var xform := _compute_slot_transform(
+		_anchored_position(anchor, x, y, final_size, scale_percent, scale_y_percent),
+		final_size,
+		scale_percent,
+		scale_y_percent,
+		angle_tenths
+	)
+	holder.size = xform["size"]
+	holder.position = xform["position"]
 	holder.modulate = Color(1, 1, 1, clampf(opacity, 0, 255) / 255.0)
-	holder.pivot_offset = final_size * 0.5
-	holder.scale = Vector2(-1.0 if scale_percent < 0 else 1.0, -1.0 if scale_y_percent < 0 else 1.0)
-	holder.rotation = deg_to_rad(float(angle_tenths) / 10.0)
+	holder.pivot_offset = xform["pivot_offset"]
+	holder.scale = xform["scale"]
+	holder.rotation = float(xform["rotation"])
+
+
+static func _compute_slot_transform(pos: Vector2, size: Vector2, scale_x_pct: int, scale_y_pct: int, angle_tenths: int) -> Dictionary:
+	return {
+		"size": size,
+		"position": pos,
+		"pivot_offset": size * 0.5,
+		"scale": Vector2(-1.0 if scale_x_pct < 0 else 1.0, -1.0 if scale_y_pct < 0 else 1.0),
+		"rotation": deg_to_rad(float(angle_tenths) / 10.0),
+	}
 
 
 func _pose_from_args(args: Array, anchor: int, flags: Dictionary = {}) -> Dictionary:
@@ -1888,11 +1905,12 @@ func _render_picture_now(number: int) -> void:
 		position -= (next_size - size) * 0.5
 		size = next_size
 	position += _PictureEffects.effect_offset(state)
-	node.size = size
-	node.position = position
-	node.pivot_offset = size * 0.5
-	node.scale = Vector2(-1.0 if scale_x_pct < 0 else 1.0, -1.0 if scale_y_pct < 0 else 1.0)
-	node.rotation = deg_to_rad(float(pose.get("angle", 0)) / 10.0)
+	var xform := _compute_slot_transform(position, size, scale_x_pct, scale_y_pct, int(pose.get("angle", 0)))
+	node.size = xform["size"]
+	node.position = xform["position"]
+	node.pivot_offset = xform["pivot_offset"]
+	node.scale = xform["scale"]
+	node.rotation = float(xform["rotation"])
 	var is_save_arrow := bool(node.get_meta("save_page_arrow", false))
 	if not is_save_arrow and (number == 12004 or number == 12005):
 		is_save_arrow = _is_save_page_arrow_file(number)

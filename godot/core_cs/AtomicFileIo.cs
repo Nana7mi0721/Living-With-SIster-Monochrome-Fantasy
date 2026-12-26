@@ -216,7 +216,7 @@ internal static class AtomicFileIo
     [DllImport("libc", SetLastError = true, EntryPoint = "close")]
     private static extern int PosixClose(int fd);
 
-    private static void MoveWithRetry(string temp, string path)
+    internal static void MoveWithRetry(string temp, string path)
     {
         for (int attempt = 0; ; attempt++)
         {

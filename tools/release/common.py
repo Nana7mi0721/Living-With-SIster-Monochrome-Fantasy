@@ -3,14 +3,18 @@ from __future__ import annotations
 
 import hashlib
 import os
+import queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 TOOLS_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = TOOLS_DIR.parent
@@ -64,11 +68,30 @@ def to_godot_path(path: Path) -> str:
     return str(path.resolve()).replace("\\", "/")
 
 
-def write_text_atomic(path: Path, text: str) -> None:
+def write_bytes_atomic(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8", newline="\n")
-    os.replace(tmp, path)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    write_bytes_atomic(path, text.replace("\r\n", "\n").encode("utf-8"))
 
 
 def sha256_file(path: Path) -> str:
@@ -184,7 +207,7 @@ def resolve_android_source_zip(repo_root: Path = REPO_ROOT) -> Path | None:
     ):
         if cand.is_file() and cand.stat().st_size > 0:
             return cand
-    tpl_dir = env_check.find_godot_export_templates_dir()
+    tpl_dir = env_check.godot_templates_dir(repo_root)
     if tpl_dir and (tpl_dir / "android_source.zip").is_file():
         return tpl_dir / "android_source.zip"
     return None
@@ -233,6 +256,160 @@ def make_dotnet_env(dotnet_bin: str, base_env: dict[str, str] | None = None) -> 
     return env
 
 
+def kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Terminate a process and all descendants, tolerating already-exited processes."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+    try:
+        proc.wait(timeout=3.0)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def run_streaming_popen(
+    cmd: Sequence[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: float | None = None,
+    on_line: Callable[[str], None] | None = None,
+    on_interrupt: Callable[[], None] | None = None,
+    interrupt_grace: float = 5.0,
+    popen_fn: Callable[..., subprocess.Popen[str]] | None = None,
+    kill_fn: Callable[[subprocess.Popen[str]], None] | None = None,
+    queue_cls: type[queue.Queue[str | None]] | None = None,
+) -> tuple[int, bool, bool]:
+    """Run a subprocess with streaming line callback, timeout, and guaranteed tree cleanup.
+
+    Returns ``(returncode, interrupted, timed_out)``.
+    """
+    popen_kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    active_popen = subprocess.Popen if popen_fn is None else popen_fn
+    active_kill = kill_process_tree if kill_fn is None else kill_fn
+    active_queue_cls = queue.Queue if queue_cls is None else queue_cls
+
+    proc = active_popen(
+        list(cmd),
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        **popen_kwargs,
+    )
+    assert proc.stdout is not None
+    line_q: queue.Queue[str | None] = active_queue_cls()
+
+    def _reader() -> None:
+        assert proc.stdout is not None
+        try:
+            for raw in proc.stdout:
+                line_q.put(raw.rstrip("\r\n"))
+        finally:
+            line_q.put(None)
+
+    thread = threading.Thread(target=_reader, daemon=True)
+    thread.start()
+
+    interrupted = False
+    timed_out = False
+    killed = False
+    deadline = (time.monotonic() + timeout) if (timeout is not None and timeout > 0) else None
+    try:
+        eof = False
+        while not eof:
+            if deadline is not None and time.monotonic() >= deadline:
+                timed_out = True
+                active_kill(proc)
+                killed = True
+                break
+            try:
+                item = line_q.get(timeout=0.1)
+            except queue.Empty:
+                if proc.poll() is not None and not thread.is_alive():
+                    eof = True
+                continue
+            if item is None:
+                eof = True
+                break
+            if on_line is not None:
+                on_line(item)
+    except KeyboardInterrupt:
+        interrupted = True
+        if on_interrupt is not None:
+            on_interrupt()
+        if os.name != "nt" and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGINT)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        try:
+            proc.wait(timeout=interrupt_grace)
+        except subprocess.TimeoutExpired:
+            active_kill(proc)
+            killed = True
+    finally:
+        if not killed and proc.poll() is None:
+            active_kill(proc)
+        thread.join(timeout=1.5)
+        if proc.stdout is not None:
+            proc.stdout.close()
+
+    while not interrupted and not timed_out:
+        try:
+            extra = line_q.get_nowait()
+        except queue.Empty:
+            break
+        if extra is not None and on_line is not None:
+            on_line(extra)
+
+    if interrupted:
+        return 130, True, False
+    if timed_out:
+        return 124, False, True
+    try:
+        rc = proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        active_kill(proc)
+        rc = proc.wait(timeout=2.0)
+    return rc, False, False
+
+
 def run_step(
     cmd: Sequence[str],
     *,
@@ -241,34 +418,44 @@ def run_step(
     log_path: Path | None = None,
     append_log: bool = False,
     check: bool = True,
+    timeout: float | None = None,
 ) -> int:
     """Run a command streaming output directly to stdout and optionally mirroring to a log file."""
     if log_path is None:
-        proc = subprocess.run(list(cmd), cwd=str(cwd) if cwd else None, env=env, check=False)
-        if check and proc.returncode != 0:
-            raise RuntimeError(f"command failed (exit={proc.returncode}): {' '.join(cmd)}")
-        return proc.returncode
+        try:
+            proc = subprocess.run(
+                list(cmd),
+                cwd=str(cwd) if cwd else None,
+                env=env,
+                timeout=timeout,
+                check=False,
+            )
+            rc = proc.returncode
+        except subprocess.TimeoutExpired as exc:
+            if check:
+                raise RuntimeError(f"command timed out after {exc.timeout}s: {' '.join(cmd)}") from exc
+            return 124
+        if check and rc != 0:
+            raise RuntimeError(f"command failed (exit={rc}): {' '.join(cmd)}")
+        return rc
 
     log_path.parent.mkdir(parents=True, exist_ok=True)
     mode = "a" if append_log else "w"
     with log_path.open(mode, encoding="utf-8", errors="replace") as log_file:
-        proc = subprocess.Popen(
-            list(cmd),
-            cwd=str(cwd) if cwd else None,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-        )
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            sys.stdout.write(line)
+        def _emit(line: str) -> None:
+            sys.stdout.write(line + "\n")
             sys.stdout.flush()
-            log_file.write(line)
-        rc = proc.wait()
+            log_file.write(line + "\n")
+
+        rc, _interrupted, timed_out = run_streaming_popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            timeout=timeout,
+            on_line=_emit,
+        )
+    if check and timed_out:
+        raise RuntimeError(f"command timed out after {timeout}s: {' '.join(cmd)}")
     if check and rc != 0:
         raise RuntimeError(f"command failed (exit={rc}): {' '.join(cmd)}")
     return rc
@@ -313,7 +500,7 @@ def patch_project_godot_icon(project_file: Path, icon_res_path: str) -> None:
         raise RuntimeError(f"{project_file} is missing [application]")
     line = f'config/icon="{icon_res_path}"\n'
     text = text.replace("[application]\n", "[application]\n\n" + line, 1)
-    project_file.write_text(text, encoding="utf-8", newline="\n")
+    write_text_atomic(project_file, text)
 
 
 def normalize_ntfs_integrity(target: Path) -> None:
@@ -326,37 +513,49 @@ def normalize_ntfs_integrity(target: Path) -> None:
     env["MSYS2_ARG_CONV_EXCL"] = "*"
     win_target = str(target)
     for _ in range(3):
-        proc = subprocess.run(
-            [icacls, win_target, "/setintegritylevel", "M", "/T"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=env,
-            check=False,
-        )
-        if proc.returncode == 0:
-            print(f"INTEGRITY_OK {target}", flush=True)
-            return
+        try:
+            proc = subprocess.run(
+                [icacls, win_target, "/setintegritylevel", "M", "/T"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode == 0:
+                print(f"INTEGRITY_OK {target}", flush=True)
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
         time.sleep(1.0)
     user = os.environ.get("USERNAME") or os.environ.get("USER") or ""
     if user:
-        subprocess.run(
-            [icacls, win_target, "/grant", f"{user}:(OI)(CI)F"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=env,
-            check=False,
-        )
+        try:
+            subprocess.run(
+                [icacls, win_target, "/grant", f"{user}:(OI)(CI)F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
     for _ in range(3):
-        proc = subprocess.run(
-            [icacls, win_target, "/setintegritylevel", "M", "/T"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=env,
-            check=False,
-        )
-        if proc.returncode == 0:
-            print(f"INTEGRITY_OK {target}", flush=True)
-            return
+        try:
+            proc = subprocess.run(
+                [icacls, win_target, "/setintegritylevel", "M", "/T"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode == 0:
+                print(f"INTEGRITY_OK {target}", flush=True)
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
         time.sleep(1.0)
     print(f"WARN: unable to normalize NTFS integrity level for {target}", file=sys.stderr, flush=True)
 
@@ -374,6 +573,7 @@ def temp_solution(repo_root: Path, dotnet_bin: str, env: dict[str, str] | None =
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             env=env,
+            timeout=60,
             check=False,
         ).returncode
         if rc != 0:
@@ -405,7 +605,7 @@ def backup_files(paths: Sequence[Path]) -> Iterator[None]:
                 if data is None:
                     p.unlink(missing_ok=True)
                 else:
-                    p.write_bytes(data)
+                    write_bytes_atomic(p, data)
             except OSError:
                 pass
 

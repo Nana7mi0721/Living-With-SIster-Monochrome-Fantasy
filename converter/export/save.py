@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 
 from .. import schema
 from ..reader import Reader as BaseReader, WolfEof
@@ -49,8 +50,7 @@ class Reader(BaseReader):
 
 
 def _check_count(r: Reader, count: int, min_bytes: int, label: str) -> None:
-    if count < 0 or (min_bytes > 0 and count > r.remaining() // min_bytes):
-        raise WolfEof(f"eof at {r.pos}: {label} count {count} exceeds remaining {r.remaining()}")
+    r.check_count(count, min_bytes, label)
 
 
 def skip_object(r: Reader):
@@ -94,6 +94,12 @@ def import_save_file(path: str, slot_index: int) -> dict:
     stored_chk = raw[2]
     computed_chk = sum(dec[0x14:]) & 0xFF
     checksum_ok = (stored_chk == computed_chk)
+    if not checksum_ok:
+        print(
+            f"warning: checksum mismatch in {os.path.basename(path)} (slot {slot_index}): "
+            f"stored=0x{stored_chk:02X} computed=0x{computed_chk:02X}",
+            file=sys.stderr,
+        )
 
     r = Reader(dec, 0x15)
     _save_name = r.mem_data_str(2)
@@ -146,8 +152,8 @@ def import_save_file(path: str, slot_index: int) -> dict:
     r.u8(); r.u32(); r.u32(); r.u32()
 
     r.u32(); r.u32(); r.u8()
-    c = r.u32(); [r.mem_data(4) for _ in range(c)]
-    c = r.u32(); [r.u32() for _ in range(c)]
+    c = r.u32(); _check_count(r, c, 4, "part2 list"); [r.mem_data(4) for _ in range(c)]
+    c = r.u32(); _check_count(r, c, 4, "part2 u32s"); [r.u32() for _ in range(c)]
     for _ in range(5): r.u32()
     for _ in range(6): r.u32()
     r.u16()
@@ -365,17 +371,17 @@ def resolve_save_dir(args) -> str:
 
 def run(args) -> int:
     save_dir = resolve_save_dir(args)
+    if not os.path.isdir(save_dir):
+        print(f"error: save directory not found: {save_dir}", file=sys.stderr)
+        return 2
     slots = []
     for slot in range(1, 9):
         p = os.path.join(save_dir, f"SaveData{slot:02d}.sav")
         if os.path.isfile(p):
             slots.append(import_save_file(p, slot))
 
-    report = {
-        "schema": "wolf.save_import",
-        "schema_version": 1,
-        "slots": slots,
-    }
+    report = schema.envelope(schema.SCHEMA_SAVE_IMPORT)
+    report["slots"] = slots
     os.makedirs(args.reports, exist_ok=True)
     report_path = os.path.join(args.reports, "save_import.json")
     info = schema.write_artifact(report, report_path, "save_import.json")

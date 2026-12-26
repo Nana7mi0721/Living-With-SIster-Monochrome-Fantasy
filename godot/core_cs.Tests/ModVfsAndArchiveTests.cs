@@ -810,15 +810,17 @@ public sealed class ModVfsAndArchiveTests
         Assert.Contains("default:", pakSrc, StringComparison.Ordinal);
         Assert.Contains("unsupported image format", pakSrc, StringComparison.Ordinal);
 
+        int decodeIdx = bridgeSrc.IndexOf("private bool TryDecodeImage(string logical", StringComparison.Ordinal);
         int readImgIdx = bridgeSrc.IndexOf("public Image? ReadImage(string logical)", StringComparison.Ordinal);
         int readAudioIdx = bridgeSrc.IndexOf("public AudioStream? ReadAudioStream(string logical)", StringComparison.Ordinal);
-        Assert.True(readImgIdx > 0 && readAudioIdx > readImgIdx);
-        string readImageBody = bridgeSrc[readImgIdx..readAudioIdx];
+        Assert.True(decodeIdx > 0 && readImgIdx > decodeIdx && readAudioIdx > readImgIdx);
+        string decodeBody = bridgeSrc[decodeIdx..readAudioIdx];
 
-        Assert.Contains("MediaPakReader.TryValidateImageHeaderDimensions", readImageBody, StringComparison.Ordinal);
-        Assert.Contains("MediaPakReader.AreImageDimensionsWithinCap", readImageBody, StringComparison.Ordinal);
-        Assert.Contains("GD.PushWarning", readImageBody, StringComparison.Ordinal);
-        Assert.DoesNotContain("LastError", readImageBody, StringComparison.Ordinal);
+        Assert.Contains("MediaPakReader.TryValidateImageHeaderDimensions", decodeBody, StringComparison.Ordinal);
+        Assert.Contains("MediaPakReader.AreImageDimensionsWithinCap", decodeBody, StringComparison.Ordinal);
+        Assert.Contains("GD.PushWarning", decodeBody, StringComparison.Ordinal);
+        Assert.Contains("TryDecodeImage(", bridgeSrc[readImgIdx..readAudioIdx], StringComparison.Ordinal);
+        Assert.DoesNotContain("LastError", decodeBody, StringComparison.Ordinal);
     }
 
     [Fact]
