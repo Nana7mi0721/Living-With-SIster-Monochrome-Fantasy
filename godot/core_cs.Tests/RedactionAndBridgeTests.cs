@@ -282,4 +282,70 @@ public sealed class RedactionAndBridgeTests
         Assert.Equal(77, cmd.Args[1]);
         Assert.Equal(literalWithBit24, cmd.Args[2]);
     }
+
+    [Fact]
+    public void PathRedactor_RedactsJsonCredentialsAndCookieHeaders()
+    {
+        string godotRoot = FindGodotRoot();
+        string src = File.ReadAllText(Path.Combine(godotRoot, "presentation", "PathRedactor.cs"));
+        List<(Regex Pattern, string Replacement)> rules = LoadPathRedactorRulesFromSource(src);
+
+        string jsonStrCreds = "{\"token\":\"sec-abc\\\"123\",\"pin\":\"482910\",\"ok\":true}";
+        string redactedStr = ApplyPathRedactorRules(rules, jsonStrCreds);
+        Assert.DoesNotContain("sec-abc", redactedStr, StringComparison.Ordinal);
+        Assert.DoesNotContain("482910", redactedStr, StringComparison.Ordinal);
+        Assert.Equal("{\"token\":\"<REDACTED>\",\"pin\":\"<REDACTED>\",\"ok\":true}", redactedStr);
+
+        string jsonBareCreds = "{\"token\": 998877, \"pin\": 123456}";
+        string redactedBare = ApplyPathRedactorRules(rules, jsonBareCreds);
+        Assert.DoesNotContain("998877", redactedBare, StringComparison.Ordinal);
+        Assert.DoesNotContain("123456", redactedBare, StringComparison.Ordinal);
+        Assert.Equal("{\"token\": <REDACTED>, \"pin\": <REDACTED>}", redactedBare);
+
+        string headers = "cookie: sid=secret123; theme=dark\r\nSet-Cookie: auth=xyz789; HttpOnly\r\nHost: 127.0.0.1";
+        string redactedHeaders = ApplyPathRedactorRules(rules, headers);
+        Assert.DoesNotContain("secret123", redactedHeaders, StringComparison.Ordinal);
+        Assert.DoesNotContain("xyz789", redactedHeaders, StringComparison.Ordinal);
+        Assert.Contains("Cookie: <REDACTED>", redactedHeaders, StringComparison.Ordinal);
+        Assert.Contains("Set-Cookie: <REDACTED>", redactedHeaders, StringComparison.Ordinal);
+        Assert.Contains("Host: 127.0.0.1", redactedHeaders, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PathRedactor_RedactsExtendedEnvDirsBeforeUserProfile()
+    {
+        string godotRoot = FindGodotRoot();
+        string src = File.ReadAllText(Path.Combine(godotRoot, "presentation", "PathRedactor.cs"));
+
+        int tempIdx = src.IndexOf("GetEnvironmentVariable(\"TEMP\")", StringComparison.Ordinal);
+        int tmpIdx = src.IndexOf("GetEnvironmentVariable(\"TMP\")", StringComparison.Ordinal);
+        int localAppIdx = src.IndexOf("GetEnvironmentVariable(\"LOCALAPPDATA\")", StringComparison.Ordinal);
+        int appIdx = src.IndexOf("GetEnvironmentVariable(\"APPDATA\")", StringComparison.Ordinal);
+        int userProfIdx = src.IndexOf("GetEnvironmentVariable(\"USERPROFILE\")", StringComparison.Ordinal);
+        int homeIdx = src.IndexOf("GetEnvironmentVariable(\"HOME\")", StringComparison.Ordinal);
+
+        Assert.True(tempIdx > 0 && tmpIdx > 0 && localAppIdx > 0 && appIdx > 0 && userProfIdx > 0 && homeIdx > 0);
+        Assert.True(tempIdx < userProfIdx && tmpIdx < userProfIdx && localAppIdx < userProfIdx && appIdx < userProfIdx);
+    }
+
+    [Fact]
+    public void MediaPakReader_And_ModVfsBridge_ProvideThreadSafeOutErrorOverloadsAndStrictUtf8()
+    {
+        string godotRoot = FindGodotRoot();
+        string presDir = Path.Combine(godotRoot, "presentation");
+
+        string pakSrc = File.ReadAllText(Path.Combine(presDir, "MediaPakReader.cs"));
+        Assert.Contains("public byte[]? Read(string name, out string? error)", pakSrc, StringComparison.Ordinal);
+        Assert.Contains("public Image? ReadImage(string name, out string? error)", pakSrc, StringComparison.Ordinal);
+        Assert.Contains("public AudioStream? ReadAudioStream(string name, out string? error)", pakSrc, StringComparison.Ordinal);
+        Assert.Contains("throwOnInvalidBytes: true", pakSrc, StringComparison.Ordinal);
+
+        string bridgeSrc = File.ReadAllText(Path.Combine(presDir, "ModVfsBridge.cs"));
+        Assert.Contains("public AudioStream? ReadAudioStream(string logical, out string? error)", bridgeSrc, StringComparison.Ordinal);
+
+        string pacingSrc = File.ReadAllText(Path.Combine(presDir, "WindowsFramePacing.cs"));
+        Assert.Contains("SafeWaitHandle", pacingSrc, StringComparison.Ordinal);
+        Assert.Contains("DangerousAddRef", pacingSrc, StringComparison.Ordinal);
+        Assert.Contains("DangerousRelease", pacingSrc, StringComparison.Ordinal);
+    }
 }

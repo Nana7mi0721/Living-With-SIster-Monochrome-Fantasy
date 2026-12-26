@@ -1271,6 +1271,9 @@ public sealed class SaveAndVmSecurityTests
             File.WriteAllText(stage, "stage");
             File.WriteAllText(txbak, "bak");
             File.WriteAllText(unrelated, "keep");
+            DateTime oldTime = DateTime.UtcNow.AddMinutes(-10);
+            File.SetLastWriteTimeUtc(stage, oldTime);
+            File.SetLastWriteTimeUtc(txbak, oldTime);
 
             int removed = SaveBatchTransaction.CleanupStaleArtifacts(tmp);
             Assert.Equal(2, removed);
@@ -1280,6 +1283,7 @@ public sealed class SaveAndVmSecurityTests
             Assert.True(File.Exists(unrelated));
 
             File.WriteAllText(stage, "stage");
+            File.SetLastWriteTimeUtc(stage, oldTime);
             Assert.Equal(1, SaveBatchTransaction.CleanupStaleArtifacts(target));
             Assert.False(File.Exists(stage));
         }
@@ -2033,5 +2037,422 @@ public sealed class SaveAndVmSecurityTests
             }
         };
         Assert.False(SaveCodec.Validate(hugeState));
+    }
+
+    [Fact]
+    public void SaveBatchTransaction_CleanupStaleArtifacts_PreservesRecentLivePidAndRollbackFailedBackups()
+    {
+        string tmp = CreateTempDir("tx_cleanup_guards");
+        try
+        {
+            string target = Path.Combine(tmp, "save_01.json");
+            DateTime oldTime = DateTime.UtcNow.AddMinutes(-10);
+            long oldUnixMs = DateTimeOffset.UtcNow.AddMinutes(-10).ToUnixTimeMilliseconds();
+            const int deadPid = 999_999;
+
+            string recentDeadStage = $"{target}.stage.{deadPid}.{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}.recent";
+            string oldLiveStage = $"{target}.stage.{Environment.ProcessId}.{oldUnixMs}.live";
+            string oldRollbackFailedBak = $"{target}.txbak.{deadPid}.{oldUnixMs}.failed{SaveBatchTransaction.RollbackFailedSuffix}";
+            string oldMarkerProtectedBak = $"{target}.txbak.{deadPid}.{oldUnixMs}.marked";
+            string oldMarkerFile = oldMarkerProtectedBak + SaveBatchTransaction.RollbackFailedSuffix;
+            string oldDeadStage = $"{target}.stage.{deadPid}.{oldUnixMs}.stale";
+
+            File.WriteAllText(recentDeadStage, "recent");
+            File.WriteAllText(oldLiveStage, "live");
+            File.WriteAllText(oldRollbackFailedBak, "rf");
+            File.WriteAllText(oldMarkerProtectedBak, "marked");
+            File.WriteAllText(oldMarkerFile, "");
+            File.WriteAllText(oldDeadStage, "stale");
+
+            File.SetLastWriteTimeUtc(oldLiveStage, oldTime);
+            File.SetLastWriteTimeUtc(oldRollbackFailedBak, oldTime);
+            File.SetLastWriteTimeUtc(oldMarkerProtectedBak, oldTime);
+            File.SetLastWriteTimeUtc(oldMarkerFile, oldTime);
+            File.SetLastWriteTimeUtc(oldDeadStage, oldTime);
+
+            int removed = SaveBatchTransaction.CleanupStaleArtifacts(tmp);
+            Assert.Equal(1, removed);
+            Assert.False(File.Exists(oldDeadStage));
+            Assert.True(File.Exists(recentDeadStage));
+            Assert.True(File.Exists(oldLiveStage));
+            Assert.True(File.Exists(oldRollbackFailedBak));
+            Assert.True(File.Exists(oldMarkerProtectedBak));
+            Assert.True(File.Exists(oldMarkerFile));
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SaveBatchTransaction_RollbackFailure_MarksBackupAndSurvivesCleanup()
+    {
+        string tmp = CreateTempDir("tx_rollback_marker");
+        try
+        {
+            string fileA = Path.Combine(tmp, "save_01.json");
+            string fileB = Path.Combine(tmp, "System.json");
+            SaveCodec.Write(fileA, new SaveState { MapId = 1005, LeaderX = 1 });
+            SaveCodec.Write(fileB, new SaveState { MapId = 0, PlayFrames = 2 });
+
+            var tx = new SaveBatchTransaction();
+            tx.StageSave(fileA, new SaveState { MapId = 1005, LeaderX = 77 });
+            tx.StageSave(fileB, new SaveState { MapId = 0, PlayFrames = 88 });
+
+            FileStream? holdLock = null;
+            TextWriter origErr = Console.Error;
+            using var capturedErr = new StringWriter();
+            Console.SetError(capturedErr);
+            try
+            {
+                IOException ex = Assert.Throws<IOException>(() =>
+                    tx.Commit(onBeforeCommit: target =>
+                    {
+                        if (string.Equals(Path.GetFileName(target), "System.json", StringComparison.OrdinalIgnoreCase))
+                        {
+                            // Lock backup file during rollback so MoveWithRetry fails and marks it preserved.
+                            string? bakA = Directory.GetFiles(tmp, "save_01.json.txbak.*").Length > 0
+                                ? Directory.GetFiles(tmp, "save_01.json.txbak.*")[0]
+                                : null;
+                            if (bakA != null)
+                            {
+                                holdLock = new FileStream(bakA, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                            }
+                            throw new IOException("simulated failure");
+                        }
+                    }));
+                Assert.Contains("rollback failed", ex.Message, StringComparison.OrdinalIgnoreCase);
+            }
+            finally
+            {
+                holdLock?.Dispose();
+                Console.SetError(origErr);
+            }
+
+            string[] markedFiles = Directory.GetFiles(tmp, $"*{SaveBatchTransaction.RollbackFailedSuffix}");
+            Assert.NotEmpty(markedFiles);
+            DateTime oldTime = DateTime.UtcNow.AddMinutes(-10);
+            foreach (string path in Directory.GetFiles(tmp, "*.txbak.*"))
+            {
+                File.SetLastWriteTimeUtc(path, oldTime);
+            }
+            Assert.Equal(0, SaveBatchTransaction.CleanupStaleArtifacts(tmp));
+            foreach (string marked in markedFiles)
+            {
+                Assert.True(File.Exists(marked));
+            }
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SaveBatchTransaction_StageSaveBytes_SnapshotsBakInsideCommitLock()
+    {
+        string tmp = CreateTempDir("tx_bak_commit_lock");
+        try
+        {
+            string slotPath = Path.Combine(tmp, "save_01.json");
+            SaveCodec.Write(slotPath, new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", PlayFrames = 11 });
+
+            var tx = new SaveBatchTransaction();
+            tx.StageSave(slotPath, new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", PlayFrames = 33 });
+
+            // External write happens between StageSave and Commit.
+            SaveCodec.Write(slotPath, new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", PlayFrames = 22 });
+
+            tx.Commit();
+
+            Assert.Equal(33L, SaveCodec.Read(slotPath)?.PlayFrames);
+            Assert.Equal(22L, SaveCodec.Read(slotPath + ".bak")?.PlayFrames);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task SaveSlotStore_ConcurrentDeleteAndOpcode222Writes_CompleteWithoutDeadlockOrCorruption()
+    {
+        string tmp = CreateTempDir("concurrent_slot_ops");
+        try
+        {
+            string slot1Path = Path.Combine(tmp, "save_01.json");
+            var vm = new TestVmSession();
+            var view = new TestGameView();
+            var store = new SaveSlotStore(vm, view, slot1Path);
+            string slot5Path = store.SlotSavePath(5);
+            SaveCodec.Write(slot5Path, new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", PlayFrames = 1 });
+
+            var tasks = new List<Task>();
+            for (int t = 0; t < 4; t++)
+            {
+                int worker = t;
+                tasks.Add(Task.Run(() =>
+                {
+                    for (int i = 0; i < 40; i++)
+                    {
+                        if ((worker + i) % 3 == 0)
+                        {
+                            store.DeleteSlot(5);
+                        }
+                        else
+                        {
+                            store.HandleSaveLoad(
+                                new SaveOp
+                                {
+                                    Opcode = 222,
+                                    File = new SaveTarget(5),
+                                    Address = Magic.VarBase + 10,
+                                    Value = worker * 1000 + i,
+                                },
+                                i,
+                                _ => { },
+                                _ => { },
+                                (_, _) => false);
+                        }
+                    }
+                }));
+            }
+
+            await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(15));
+            SaveReadResult finalRead = SaveCodec.ReadWithSource(slot5Path);
+            Assert.True(finalRead.Status is SaveReadStatus.Ok or SaveReadStatus.NotFound, finalRead.Error);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SaveState_CloneForLoadMutation_DeepCopiesAllMutableCollectionsAndNestedObjects()
+    {
+        using var fxDoc = System.Text.Json.JsonDocument.Parse("{\"tint\":5}");
+        var original = new SaveState
+        {
+            MapId = 1005,
+            MapFile = "SampleMapA.mps",
+            Vars = new List<int> { 1, 2 },
+            StrVars = new List<string> { "a" },
+            SysVars = new List<int> { 3 },
+            SysStrVars = new List<string> { "sys" },
+            SelfVars = new List<EventSelfVars>
+            {
+                new() { Id = 1, Nums = [7], Strings = ["s"], NumMap = new() { [2] = 9 }, StrMap = new() { [3] = "m" } }
+            },
+            CommonSelf = new List<EventSelfVars>
+            {
+                new() { Id = 4, NumMap = new() { [600] = 11 }, StrMap = new() { [605] = "ce" } }
+            },
+            MapEvents = new List<SavedMapEvent>
+            {
+                new() { Id = 10, Active = 1, Self = new EventSelfVars { Id = 10, NumMap = new() { [100] = 1 } } }
+            },
+            Instances = new List<SavedInstance>
+            {
+                new()
+                {
+                    Id = 1,
+                    EventId = 10,
+                    Loops = new List<SavedLoop> { new() { Block = 2, Remaining = 5 } },
+                    Self = new EventSelfVars { Id = 10, NumMap = new() { [101] = 8 } }
+                }
+            },
+            Pictures = new List<SavedPicture>
+            {
+                new()
+                {
+                    Number = 1,
+                    Args = new List<int> { 10, 20 },
+                    Flags = new Dictionary<string, int> { ["blend"] = 1 },
+                    Animate = new List<int> { 1, 2, 3 },
+                    Effects290 = fxDoc.RootElement.Clone(),
+                }
+            },
+            Audio = new List<SavedAudio>
+            {
+                new() { Channel = 0, File = "BGM/a.ogg", Volume = 80 }
+            },
+            Dialogue = new SavedDialogue
+            {
+                Message = "hi",
+                Choices = new List<string> { "yes" },
+                AllowCancel = true,
+            },
+            DbOverlays = new SavedDbOverlays
+            {
+                RowCounts = new List<SavedDbRowCount> { new() { Container = 0, Type = 1, Count = 4 } },
+                Nums = new List<SavedDbNumCell> { new() { Container = 0, Type = 1, Row = 2, Column = 3, Value = 42 } },
+                Texts = new List<SavedDbTextCell> { new() { Container = 0, Type = 1, Row = 2, Column = 4, Value = "orig" } },
+            },
+            Part1BitmapWords = [0x1111u, 0x2222u],
+            LossManifest = new SaveLossManifest
+            {
+                Categories = new List<string> { "cat" },
+                Details = new List<string> { "det" },
+            },
+            InputState = new SavedInputState
+            {
+                BasicMoveDeny = 1,
+                BasicAllDeny = 2,
+                DeviceDeny = true,
+                AutoKeys = 3,
+                AutoKeysTtl = 4,
+            },
+        };
+
+        SaveState clone = original.CloneForLoadMutation();
+
+        clone.Vars[0] = 999;
+        clone.StrVars[0] = "changed";
+        clone.SysVars[0] = 888;
+        clone.SysStrVars[0] = "changed_sys";
+        clone.SelfVars[0].Nums[0] = 99;
+        clone.SelfVars[0].Strings[0] = "x";
+        clone.SelfVars[0].NumMap![2] = 999;
+        clone.SelfVars[0].StrMap![3] = "z";
+        clone.CommonSelf[0].NumMap![600] = 999;
+        clone.CommonSelf[0].StrMap![605] = "zz";
+        clone.MapEvents[0].Active = 0;
+        clone.MapEvents[0].Self.NumMap![100] = 0;
+        clone.Instances[0].Loops[0].Remaining = 0;
+        clone.Instances[0].Self.NumMap![101] = 0;
+        clone.Pictures[0].Number = 99;
+        clone.Pictures[0].Args[0] = 999;
+        clone.Pictures[0].Flags!["blend"] = 99;
+        clone.Pictures[0].Animate![0] = 99;
+        clone.Audio[0].Volume = 0;
+        clone.Dialogue!.Message = "bye";
+        clone.Dialogue.Choices[0] = "no";
+        clone.DbOverlays!.RowCounts[0].Count = 999;
+        clone.DbOverlays.Nums[0].Value = 999;
+        clone.DbOverlays.Texts[0].Value = "mutated";
+        clone.Part1BitmapWords![0] = 0xDEADu;
+        clone.LossManifest!.Categories[0] = "mut";
+        clone.LossManifest.Details[0] = "mut_det";
+        clone.InputState!.AutoKeysTtl = 9;
+
+        Assert.Equal(1, original.Vars[0]);
+        Assert.Equal("a", original.StrVars[0]);
+        Assert.Equal(3, original.SysVars[0]);
+        Assert.Equal("sys", original.SysStrVars[0]);
+        Assert.Equal(7, original.SelfVars[0].Nums[0]);
+        Assert.Equal("s", original.SelfVars[0].Strings[0]);
+        Assert.Equal(9, original.SelfVars[0].NumMap![2]);
+        Assert.Equal("m", original.SelfVars[0].StrMap![3]);
+        Assert.Equal(11, original.CommonSelf[0].NumMap![600]);
+        Assert.Equal("ce", original.CommonSelf[0].StrMap![605]);
+        Assert.Equal(1, original.MapEvents[0].Active);
+        Assert.Equal(1, original.MapEvents[0].Self.NumMap![100]);
+        Assert.Equal(5, original.Instances[0].Loops[0].Remaining);
+        Assert.Equal(8, original.Instances[0].Self.NumMap![101]);
+        Assert.Equal(1, original.Pictures[0].Number);
+        Assert.Equal(10, original.Pictures[0].Args[0]);
+        Assert.Equal(1, original.Pictures[0].Flags!["blend"]);
+        Assert.Equal(1, original.Pictures[0].Animate![0]);
+        Assert.Equal(80, original.Audio[0].Volume);
+        Assert.Equal("hi", original.Dialogue!.Message);
+        Assert.Equal("yes", original.Dialogue.Choices[0]);
+        Assert.Equal(4, original.DbOverlays!.RowCounts[0].Count);
+        Assert.Equal(42, original.DbOverlays.Nums[0].Value);
+        Assert.Equal("orig", original.DbOverlays.Texts[0].Value);
+        Assert.Equal(0x1111u, original.Part1BitmapWords![0]);
+        Assert.Equal("cat", original.LossManifest!.Categories[0]);
+        Assert.Equal("det", original.LossManifest.Details[0]);
+        Assert.Equal(4, original.InputState!.AutoKeysTtl);
+    }
+
+    [Fact]
+    public void LzStringCodec_DecompressFromBase64_RejectsHighExpansionPayloads()
+    {
+        string hugeInput = new string('A', LzStringCodec.DefaultMaxOutputChars + 512 * 1024);
+        string bombCompressed = LzStringCodec.CompressToBase64(hugeInput);
+        Assert.True(bombCompressed.Length < 100_000);
+        Assert.Null(LzStringCodec.DecompressFromBase64(bombCompressed));
+
+        string medium = new string('Z', 65_536);
+        string mediumCompressed = LzStringCodec.CompressToBase64(medium);
+        Assert.Null(LzStringCodec.DecompressFromBase64(mediumCompressed, maxOutputChars: 1024));
+        Assert.Equal(medium, LzStringCodec.DecompressFromBase64(mediumCompressed, maxOutputChars: 65_536));
+    }
+
+    [Fact]
+    public void JsonArtifactIo_OpenReadStream_EnforcesBrotliByteCapAndRejectsSymlink()
+    {
+        string tmp = CreateTempDir("json_artifact_io");
+        try
+        {
+            byte[] payload = Encoding.UTF8.GetBytes("{\"data\":\"" + new string('B', 65_536) + "\"}");
+            string brPath = Path.Combine(tmp, "sample.json.br");
+            using (var fs = new FileStream(brPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var br = new System.IO.Compression.BrotliStream(fs, System.IO.Compression.CompressionLevel.Optimal))
+            {
+                br.Write(payload);
+            }
+
+            Assert.Throws<InvalidDataException>(() =>
+            {
+                using Stream stream = JsonArtifactIo.OpenReadStream(brPath, maxDecompressedBytes: 1024);
+                using var ms = new MemoryStream();
+                stream.CopyTo(ms);
+            });
+
+            using (Stream exact = JsonArtifactIo.OpenReadStream(brPath, maxDecompressedBytes: payload.Length))
+            using (var ms = new MemoryStream())
+            {
+                exact.CopyTo(ms);
+                Assert.Equal(payload, ms.ToArray());
+            }
+
+            string rawTarget = Path.Combine(tmp, "target.json");
+            File.WriteAllText(rawTarget, "{}");
+            string linkPath = Path.Combine(tmp, "link.json");
+            bool linkCreated = false;
+            try
+            {
+                File.CreateSymbolicLink(linkPath, rawTarget);
+                linkCreated = true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+            {
+            }
+            if (linkCreated)
+            {
+                Assert.Throws<IOException>(() => JsonArtifactIo.OpenReadStream(linkPath));
+            }
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void AtomicFileIo_WriteTextAndBytes_EmitUtf8NoBomAndCleanTempFiles()
+    {
+        string tmp = CreateTempDir("atomic_io_createnew");
+        try
+        {
+            string textPath = Path.Combine(tmp, "note.json");
+            AtomicFileIo.WriteText(textPath, "{\"ok\":true}");
+            byte[] textBytes = File.ReadAllBytes(textPath);
+            Assert.False(textBytes.Length >= 3 && textBytes[0] == 0xEF && textBytes[1] == 0xBB && textBytes[2] == 0xBF);
+            Assert.Equal("{\"ok\":true}", Encoding.UTF8.GetString(textBytes));
+
+            string binPath = Path.Combine(tmp, "blob.bin");
+            byte[] expected = [1, 2, 3, 4, 5];
+            AtomicFileIo.WriteBytes(binPath, expected);
+            Assert.Equal(expected, File.ReadAllBytes(binPath));
+            Assert.Empty(Directory.GetFiles(tmp, "*.tmp"));
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
     }
 }

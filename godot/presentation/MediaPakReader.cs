@@ -56,6 +56,7 @@ public partial class MediaPakReader : RefCounted
     private static readonly ulong[] SeedWords = BuildSeedWords();
     private static readonly string[] ProbeExtensions = { "png", "jpg", "bmp", "jpeg", "webp" };
     private static readonly uint[] CrcTables = BuildCrcTables();
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
     private sealed class Entry
     {
@@ -518,23 +519,34 @@ public partial class MediaPakReader : RefCounted
     /// </summary>
     public byte[]? Read(string name)
     {
+        byte[]? bytes = Read(name, out string? error);
+        SetLastError(error ?? "");
+        return bytes;
+    }
+
+    /// <summary>
+    /// Thread-safe read overload that reports any failure through <paramref name="error"/>
+    /// without mutating <see cref="LastError"/>.
+    /// </summary>
+    public byte[]? Read(string name, out string? error)
+    {
+        error = null;
         Entry entry;
         byte[] bytes;
         lock (_gate)
         {
             if (_file == null)
             {
-                _lastError = "media pack is not open";
+                error = "media pack is not open";
                 return null;
             }
             if (!TryFind(name, out Entry? found) || found == null)
             {
-                _lastError = "";
                 return null;
             }
             if (!IsEntryWithinFile(found, _file.Length))
             {
-                _lastError = $"{found.Path} exceeds maximum readable entry size";
+                error = PathRedactor.Redact($"{found.Path} exceeds maximum readable entry size");
                 return null;
             }
 
@@ -545,9 +557,9 @@ public partial class MediaPakReader : RefCounted
                 _file.ReadExactly(bytes);
                 entry = found;
             }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ObjectDisposedException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException)
             {
-                _lastError = PathRedactor.Redact(error.Message);
+                error = PathRedactor.Redact(ex.Message);
                 return null;
             }
         }
@@ -556,10 +568,9 @@ public partial class MediaPakReader : RefCounted
         uint actual = Crc32(bytes);
         if (actual != entry.Crc)
         {
-            SetLastError($"media pack CRC mismatch for {entry.Path}: expected {entry.Crc:X8}, got {actual:X8}");
+            error = PathRedactor.Redact($"media pack CRC mismatch for {entry.Path}: expected {entry.Crc:X8}, got {actual:X8}");
             return null;
         }
-        SetLastError("");
         return bytes;
     }
 
@@ -569,8 +580,19 @@ public partial class MediaPakReader : RefCounted
     /// Supports <c>WOLFDLT2</c> Modes 1–3 deltas up to <see cref="WolfDeltaHeader.MaxDeltaDepth"/>
     /// hops backed by an internal base LRU.
     /// </summary>
-    public Image? ReadImage(string name) =>
-        ReadImageInternal(name, depth: 0, expectedCrc: null, ancestor0: null, ancestor1: null, ancestor2: null, out _);
+    public Image? ReadImage(string name)
+    {
+        Image? image = ReadImage(name, out string? error);
+        SetLastError(error ?? "");
+        return image;
+    }
+
+    /// <summary>
+    /// Thread-safe image decode overload that reports any failure through <paramref name="error"/>
+    /// without mutating <see cref="LastError"/>.
+    /// </summary>
+    public Image? ReadImage(string name, out string? error) =>
+        ReadImageInternal(name, depth: 0, expectedCrc: null, ancestor0: null, ancestor1: null, ancestor2: null, out _, out error);
 
     private static bool MatchesAncestor(string path, string? a0, string? a1, string? a2) =>
         (a0 != null && string.Equals(path, a0, StringComparison.OrdinalIgnoreCase))
@@ -731,7 +753,6 @@ public partial class MediaPakReader : RefCounted
                 ApplyResidualPatchRgba8(dst, patch, hdr);
             canvas.SetData(hdr.CanvasWidth, hdr.CanvasHeight, false, Image.Format.Rgba8, dst);
         }
-        SetLastError("");
         return canvas;
     }
 
@@ -742,9 +763,11 @@ public partial class MediaPakReader : RefCounted
         string? ancestor0,
         string? ancestor1,
         string? ancestor2,
-        out long entryGeneration)
+        out long entryGeneration,
+        out string? error)
     {
         entryGeneration = 0;
+        error = null;
         WolfDeltaHeader deltaHeader = default;
         bool isDelta = false;
         Entry entry;
@@ -753,13 +776,13 @@ public partial class MediaPakReader : RefCounted
         byte[]? rented = null;
         try
         {
-            if (!TryReadAndDecodeEntry(name, out entry, out rented, out int size, out entryGeneration))
+            if (!TryReadAndDecodeEntry(name, out entry, out rented, out int size, out entryGeneration, out error))
             {
                 return null;
             }
             if (expectedCrc.HasValue && entry.Crc != expectedCrc.Value)
             {
-                SetLastError(
+                error = PathRedactor.Redact(
                     $"media pack delta base CRC mismatch for {entry.Path}: expected {expectedCrc.Value:X8}, got {entry.Crc:X8}");
                 return null;
             }
@@ -769,21 +792,21 @@ public partial class MediaPakReader : RefCounted
             {
                 if (depth >= WolfDeltaHeader.MaxDeltaDepth)
                 {
-                    SetLastError($"delta chain exceeds maximum depth {WolfDeltaHeader.MaxDeltaDepth}: {entry.Path}");
+                    error = PathRedactor.Redact($"delta chain exceeds maximum depth {WolfDeltaHeader.MaxDeltaDepth}: {entry.Path}");
                     return null;
                 }
                 if (MatchesAncestor(entry.Path, ancestor0, ancestor1, ancestor2))
                 {
-                    SetLastError($"delta cycle detected at {entry.Path}");
+                    error = PathRedactor.Redact($"delta cycle detected at {entry.Path}");
                     return null;
                 }
                 if (!WolfDeltaHeader.TryParse(span, out deltaHeader, out string parseError))
                 {
-                    SetLastError($"invalid delta header in {entry.Path}: {parseError}");
+                    error = PathRedactor.Redact($"invalid delta header in {entry.Path}: {parseError}");
                     return null;
                 }
                 ReadOnlySpan<byte> patchSpan = span.Slice(deltaHeader.PatchOffset);
-                patchOrFullImage = DecodeStandardImage(patchSpan, "", $"{entry.Path} (patch)");
+                patchOrFullImage = DecodeStandardImage(patchSpan, "", $"{entry.Path} (patch)", out error);
                 if (patchOrFullImage == null)
                 {
                     return null;
@@ -794,7 +817,7 @@ public partial class MediaPakReader : RefCounted
                     int actualW = patchOrFullImage.GetWidth();
                     int actualH = patchOrFullImage.GetHeight();
                     patchOrFullImage.Dispose();
-                    SetLastError(
+                    error = PathRedactor.Redact(
                         $"delta patch size mismatch in {entry.Path}: expected {deltaHeader.PatchWidth}x{deltaHeader.PatchHeight}, got {actualW}x{actualH}");
                     return null;
                 }
@@ -802,12 +825,11 @@ public partial class MediaPakReader : RefCounted
             }
             else
             {
-                patchOrFullImage = DecodeStandardImage(span, Path.GetExtension(entry.Path), entry.Path);
+                patchOrFullImage = DecodeStandardImage(span, Path.GetExtension(entry.Path), entry.Path, out error);
                 if (patchOrFullImage == null)
                 {
                     return null;
                 }
-                SetLastError("");
                 return patchOrFullImage;
             }
         }
@@ -828,17 +850,17 @@ public partial class MediaPakReader : RefCounted
         {
             if (_file == null)
             {
-                SetLastError("media pack is not open");
+                error = "media pack is not open";
                 return null;
             }
             if (!TryFind(deltaHeader.BasePath, out baseEntry) || baseEntry == null)
             {
-                SetLastError($"delta base not found in pack for {entry.Path}: {deltaHeader.BasePath}");
+                error = PathRedactor.Redact($"delta base not found in pack for {entry.Path}: {deltaHeader.BasePath}");
                 return null;
             }
             if (baseEntry.Crc != deltaHeader.BaseCrc32)
             {
-                SetLastError(
+                error = PathRedactor.Redact(
                     $"delta base CRC mismatch for {entry.Path} -> {baseEntry.Path}: expected {deltaHeader.BaseCrc32:X8}, got {baseEntry.Crc:X8}");
                 return null;
             }
@@ -847,7 +869,7 @@ public partial class MediaPakReader : RefCounted
         if (string.Equals(baseEntry.Path, entry.Path, StringComparison.OrdinalIgnoreCase)
             || MatchesAncestor(baseEntry.Path, ancestor0, ancestor1, ancestor2))
         {
-            SetLastError($"delta cycle detected: {entry.Path} -> {baseEntry.Path}");
+            error = PathRedactor.Redact($"delta cycle detected: {entry.Path} -> {baseEntry.Path}");
             return null;
         }
 
@@ -867,7 +889,7 @@ public partial class MediaPakReader : RefCounted
 
         if (lookup == CachedBaseLookup.DimensionMismatch)
         {
-            SetLastError(
+            error = PathRedactor.Redact(
                 $"cached delta base size mismatch for {entry.Path}: expected {deltaHeader.CanvasWidth}x{deltaHeader.CanvasHeight}, got {cachedW}x{cachedH}");
             return null;
         }
@@ -881,7 +903,8 @@ public partial class MediaPakReader : RefCounted
                 nextA0,
                 nextA1,
                 nextA2,
-                out long baseGeneration);
+                out long baseGeneration,
+                out error);
             if (decodedBase == null)
             {
                 return null;
@@ -892,7 +915,7 @@ public partial class MediaPakReader : RefCounted
                 int baseW = decodedBase.GetWidth();
                 int baseH = decodedBase.GetHeight();
                 decodedBase.Dispose();
-                SetLastError(
+                error = PathRedactor.Redact(
                     $"delta base size mismatch for {entry.Path}: expected {deltaHeader.CanvasWidth}x{deltaHeader.CanvasHeight}, got {baseW}x{baseH}");
                 return null;
             }
@@ -932,7 +955,6 @@ public partial class MediaPakReader : RefCounted
                     deltaPatch,
                     new Rect2I(0, 0, deltaHeader.PatchWidth, deltaHeader.PatchHeight),
                     new Vector2I(deltaHeader.PatchX, deltaHeader.PatchY));
-                SetLastError("");
                 return decodedBase;
             }
 
@@ -941,7 +963,7 @@ public partial class MediaPakReader : RefCounted
 
         if (baseRgba8 == null)
         {
-            SetLastError($"delta base cache returned empty buffer for {entry.Path}");
+            error = PathRedactor.Redact($"delta base cache returned empty buffer for {entry.Path}");
             return null;
         }
 
@@ -961,7 +983,6 @@ public partial class MediaPakReader : RefCounted
                 deltaPatch,
                 new Rect2I(0, 0, deltaHeader.PatchWidth, deltaHeader.PatchHeight),
                 new Vector2I(deltaHeader.PatchX, deltaHeader.PatchY));
-            SetLastError("");
             return canvas;
         }
 
@@ -986,7 +1007,6 @@ public partial class MediaPakReader : RefCounted
                 false,
                 Image.Format.Rgba8,
                 dstSpan);
-            SetLastError("");
             return canvas;
         }
         finally
@@ -1225,20 +1245,21 @@ public partial class MediaPakReader : RefCounted
         }
     }
 
-    private bool ValidateHeaderDimensionsBeforeDecode(ReadOnlySpan<byte> span, string format, string label)
+    private static bool ValidateHeaderDimensionsBeforeDecode(ReadOnlySpan<byte> span, string format, string label, out string? error)
     {
         if (!TryValidateImageHeaderDimensions(span, format, out string dimError))
         {
-            SetLastError($"image {label} ({format}) {dimError}");
+            error = PathRedactor.Redact($"image {label} ({format}) {dimError}");
             return false;
         }
+        error = null;
         return true;
     }
 
-    private Image? DecodeStandardImage(ReadOnlySpan<byte> span, string fallbackExtension, string label)
+    private static Image? DecodeStandardImage(ReadOnlySpan<byte> span, string fallbackExtension, string label, out string? error)
     {
         string format = SniffImageFormat(span, fallbackExtension);
-        if (!ValidateHeaderDimensionsBeforeDecode(span, format, label))
+        if (!ValidateHeaderDimensionsBeforeDecode(span, format, label, out error))
         {
             return null;
         }
@@ -1255,7 +1276,7 @@ public partial class MediaPakReader : RefCounted
         if (err != Error.Ok)
         {
             image.Dispose();
-            SetLastError($"failed to decode image {label} ({format}): {err}");
+            error = PathRedactor.Redact($"failed to decode image {label} ({format}): {err}");
             return null;
         }
         int width = image.GetWidth();
@@ -1263,9 +1284,10 @@ public partial class MediaPakReader : RefCounted
         if (!AreImageDimensionsWithinCap(width, height))
         {
             image.Dispose();
-            SetLastError($"decoded image {label} ({format}) exceeds dimension/pixel cap ({width}x{height})");
+            error = PathRedactor.Redact($"decoded image {label} ({format}) exceeds dimension/pixel cap ({width}x{height})");
             return null;
         }
+        error = null;
         return image;
     }
 
@@ -1383,10 +1405,22 @@ public partial class MediaPakReader : RefCounted
     /// </summary>
     public AudioStream? ReadAudioStream(string name)
     {
+        AudioStream? stream = ReadAudioStream(name, out string? error);
+        SetLastError(error ?? "");
+        return stream;
+    }
+
+    /// <summary>
+    /// Thread-safe audio decode overload that reports any failure through <paramref name="error"/>
+    /// without mutating <see cref="LastError"/>.
+    /// </summary>
+    public AudioStream? ReadAudioStream(string name, out string? error)
+    {
+        error = null;
         byte[]? rented = null;
         try
         {
-            if (!TryReadAndDecodeEntry(name, out Entry entry, out rented, out int size, out _))
+            if (!TryReadAndDecodeEntry(name, out Entry entry, out rented, out int size, out _, out error))
             {
                 return null;
             }
@@ -1402,10 +1436,9 @@ public partial class MediaPakReader : RefCounted
             };
             if (stream == null)
             {
-                SetLastError($"failed to decode audio {entry.Path} ({format})");
+                error = PathRedactor.Redact($"failed to decode audio {entry.Path} ({format})");
                 return null;
             }
-            SetLastError("");
             return stream;
         }
         finally
@@ -1414,12 +1447,13 @@ public partial class MediaPakReader : RefCounted
         }
     }
 
-    private bool TryReadAndDecodeEntry(string name, out Entry entry, out byte[]? rented, out int size, out long generation)
+    private bool TryReadAndDecodeEntry(string name, out Entry entry, out byte[]? rented, out int size, out long generation, out string? error)
     {
         entry = null!;
         rented = null;
         size = 0;
         generation = 0;
+        error = null;
 
         byte[]? buf = null;
         try
@@ -1428,24 +1462,23 @@ public partial class MediaPakReader : RefCounted
             {
                 if (_file == null)
                 {
-                    _lastError = "media pack is not open";
+                    error = "media pack is not open";
                     return false;
                 }
                 generation = _packGeneration;
                 if (!TryFind(name, out Entry? found) || found == null)
                 {
-                    _lastError = "";
                     return false;
                 }
                 if (!IsEntryWithinFile(found, _file.Length))
                 {
-                    _lastError = $"{found.Path} exceeds maximum readable entry size";
+                    error = PathRedactor.Redact($"{found.Path} exceeds maximum readable entry size");
                     return false;
                 }
                 size = (int)found.Size;
                 if (size <= 0)
                 {
-                    _lastError = $"media pack entry {found.Path} is empty";
+                    error = PathRedactor.Redact($"media pack entry {found.Path} is empty");
                     return false;
                 }
 
@@ -1460,7 +1493,7 @@ public partial class MediaPakReader : RefCounted
             uint actual = Crc32(span);
             if (actual != entry.Crc)
             {
-                SetLastError($"media pack CRC mismatch for {entry.Path}: expected {entry.Crc:X8}, got {actual:X8}");
+                error = PathRedactor.Redact($"media pack CRC mismatch for {entry.Path}: expected {entry.Crc:X8}, got {actual:X8}");
                 return false;
             }
 
@@ -1468,9 +1501,9 @@ public partial class MediaPakReader : RefCounted
             buf = null;
             return true;
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ObjectDisposedException or ArgumentException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException or ArgumentException)
         {
-            SetLastError(PathRedactor.Redact(error.Message));
+            error = PathRedactor.Redact(ex.Message);
             return false;
         }
         finally
@@ -1654,7 +1687,16 @@ public partial class MediaPakReader : RefCounted
                 error = $"media pack entry {number} has a truncated path";
                 return false;
             }
-            string path = Encoding.UTF8.GetString(index.Slice(cursor, pathLength));
+            string path;
+            try
+            {
+                path = StrictUtf8.GetString(index.Slice(cursor, pathLength));
+            }
+            catch (DecoderFallbackException)
+            {
+                error = $"media pack entry {number} has invalid UTF-8 in path";
+                return false;
+            }
             cursor += pathLength;
             if (!IsValidPath(path))
             {

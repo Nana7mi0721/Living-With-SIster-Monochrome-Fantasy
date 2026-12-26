@@ -350,6 +350,22 @@ public sealed class ModVfs : IDisposable
                 string fullSource = Path.GetFullPath(Path.Combine(fullModsDir, entry.SourcePath));
                 if (!IsPathInsideRoot(fullSource, fullModsDir))
                     continue;
+                if (HasReparsePointInAncestorChain(fullModsDir, fullSource))
+                {
+                    _summaries.Add(new ModMountSummary
+                    {
+                        Id = entry.Id,
+                        Name = entry.Name,
+                        SourcePath = entry.SourcePath,
+                        Kind = entry.SourcePath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ? "zip" : "dir",
+                        Enabled = entry.Enabled,
+                        Order = entry.Order,
+                        IgnoreScripts = entry.IgnoreScripts,
+                        Mounted = false,
+                        Error = "refusing mod path with reparse point ancestor",
+                    });
+                    continue;
+                }
 
                 bool isDir = Directory.Exists(fullSource);
                 bool isZip = !isDir && File.Exists(fullSource) && entry.SourcePath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
@@ -1126,7 +1142,7 @@ public sealed class ModVfs : IDisposable
 
             FileRecord? modBestFont = null;
             int modBestFontDepth = int.MaxValue;
-            var seenLogicalKeys = new HashSet<string>(StringComparer.Ordinal);
+            var seenLogicalKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var wolfItems = new List<(string LogicalWolfPath, string RawLocator, ZipArchiveEntry? ZipEntry, long SizeBytes, long LastWriteTicks)>();
 
             bool hasBasicDataWolf = false;
@@ -1232,7 +1248,8 @@ public sealed class ModVfs : IDisposable
         {
             if (!source.IsZip)
             {
-                if ((File.GetAttributes(rawLocator) & FileAttributes.ReparsePoint) != 0)
+                if (HasReparsePointInAncestorChain(source.RootPath, rawLocator)
+                    || (File.GetAttributes(rawLocator) & FileAttributes.ReparsePoint) != 0)
                 {
                     _mountErrors.Add($"{entry.SourcePath}/{logicalWolfPath}: refusing symlink/reparse point .wolf");
                     return;
@@ -1610,7 +1627,8 @@ public sealed class ModVfs : IDisposable
 
             if (!record.Source.IsZip)
             {
-                if ((File.GetAttributes(record.RawLocator) & FileAttributes.ReparsePoint) != 0)
+                if (HasReparsePointInAncestorChain(record.Source.RootPath, record.RawLocator)
+                    || (File.GetAttributes(record.RawLocator) & FileAttributes.ReparsePoint) != 0)
                     return null;
                 using var fs = new FileStream(record.RawLocator, FileMode.Open, FileAccess.Read, FileShare.Read);
                 if (fs.Length > maxBytes)
@@ -1669,7 +1687,8 @@ public sealed class ModVfs : IDisposable
 
             if (!record.Source.IsZip)
             {
-                if ((File.GetAttributes(record.RawLocator) & FileAttributes.ReparsePoint) != 0)
+                if (HasReparsePointInAncestorChain(record.Source.RootPath, record.RawLocator)
+                    || (File.GetAttributes(record.RawLocator) & FileAttributes.ReparsePoint) != 0)
                     return false;
                 using var fs = new FileStream(record.RawLocator, FileMode.Open, FileAccess.Read, FileShare.Read);
                 if (fs.Length <= 0 || fs.Length > MaxEntryReadBytes)
@@ -2539,15 +2558,58 @@ public sealed class ModVfs : IDisposable
         return true;
     }
 
+    /// <summary>
+    /// Returns true when any ancestor directory from <paramref name="fullTarget"/>'s parent up to
+    /// and including <paramref name="fullRoot"/> is a symlink/junction/reparse point, or when
+    /// inspection fails (fail closed).
+    /// </summary>
+    internal static bool HasReparsePointInAncestorChain(string fullRoot, string fullTarget)
+    {
+        if (string.IsNullOrWhiteSpace(fullRoot) || string.IsNullOrWhiteSpace(fullTarget))
+            return true;
+        try
+        {
+            string normRoot = Path.GetFullPath(fullRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string normTarget = Path.GetFullPath(fullTarget).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.Equals(normTarget, normRoot, AtomicFileIo.PathComparison))
+            {
+                return (Directory.Exists(normRoot) || File.Exists(normRoot))
+                    && (File.GetAttributes(normRoot) & FileAttributes.ReparsePoint) != 0;
+            }
+            string? cursor = Path.GetDirectoryName(normTarget);
+            while (!string.IsNullOrEmpty(cursor))
+            {
+                string normCursor = cursor.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (Directory.Exists(normCursor)
+                    && (File.GetAttributes(normCursor) & FileAttributes.ReparsePoint) != 0)
+                {
+                    return true;
+                }
+                if (string.Equals(normCursor, normRoot, AtomicFileIo.PathComparison))
+                {
+                    break;
+                }
+                string? parent = Path.GetDirectoryName(normCursor);
+                if (string.IsNullOrEmpty(parent) || string.Equals(parent, normCursor, AtomicFileIo.PathComparison))
+                {
+                    break;
+                }
+                cursor = parent;
+            }
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return true;
+        }
+    }
+
     private static bool IsPathInsideRoot(string fullTarget, string fullRoot)
     {
         string rootWithSep = fullRoot.EndsWith(Path.DirectorySeparatorChar)
             ? fullRoot
             : fullRoot + Path.DirectorySeparatorChar;
-        StringComparison cmp = OperatingSystem.IsWindows()
-            ? StringComparison.OrdinalIgnoreCase
-            : StringComparison.Ordinal;
-        return fullTarget.StartsWith(rootWithSep, cmp);
+        return fullTarget.StartsWith(rootWithSep, AtomicFileIo.PathComparison);
     }
 
     private static string GetLowerExtension(string path)

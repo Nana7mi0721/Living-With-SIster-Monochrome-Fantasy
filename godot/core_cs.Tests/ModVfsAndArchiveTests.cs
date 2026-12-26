@@ -1348,4 +1348,171 @@ public sealed class ModVfsAndArchiveTests
             Directory.Delete(tmp, recursive: true);
         }
     }
+
+    [Fact]
+    public void ModVfs_HasReparsePointInAncestorChain_RejectsParentReparseOnDiskReadAndMount()
+    {
+        string tmp = CreateTempDir("ancestor_reparse");
+        string? linkToDelete = null;
+        string? modLinkToDelete = null;
+        try
+        {
+            string modsDir = Path.Combine(tmp, "mods");
+            string modRoot = Path.Combine(modsDir, "mod_a");
+            string subDir = Path.Combine(modRoot, "Data", "sub");
+            string secretDir = Path.Combine(tmp, "secret");
+            Directory.CreateDirectory(subDir);
+            Directory.CreateDirectory(secretDir);
+            string normalFile = Path.Combine(subDir, "asset.txt");
+            File.WriteAllText(normalFile, "NORMAL", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(secretDir, "asset.txt"), "SECRET", Encoding.UTF8);
+
+            Assert.False(ModVfs.HasReparsePointInAncestorChain(modRoot, normalFile));
+
+            using var vfs = new ModVfs();
+            vfs.Mount(modsDir, new ModConfigFileDto
+            {
+                Mods = [new() { Id = "mod_a", Name = "ModA", SourcePath = "mod_a", Enabled = true, Order = 1 }],
+            });
+            Assert.Equal("NORMAL", vfs.ReadTextFile("sub/asset.txt"));
+
+            // Replace mounted subdirectory with a symlink/junction pointing outside the mod root.
+            Directory.Delete(subDir, recursive: true);
+            if (!TryCreateDirectoryLink(subDir, secretDir))
+            {
+                return;
+            }
+            linkToDelete = subDir;
+
+            Assert.True(ModVfs.HasReparsePointInAncestorChain(modRoot, normalFile));
+            Assert.Null(vfs.ReadBytes("sub/asset.txt"));
+            Assert.False(vfs.TryReadTextureBytes(
+                "sub/asset.txt",
+                size => new byte[size],
+                _ => { },
+                out _,
+                out _,
+                out _,
+                out _));
+
+            // Mounting a mod whose root directory (an ancestor of the mod entry) is a reparse point must fail closed.
+            string linkedModsDir = Path.Combine(tmp, "linked_mods");
+            if (TryCreateDirectoryLink(linkedModsDir, secretDir))
+            {
+                modLinkToDelete = linkedModsDir;
+                string nestedDir = Path.Combine(secretDir, "inner_mod");
+                Directory.CreateDirectory(nestedDir);
+                File.WriteAllText(Path.Combine(nestedDir, "pic.png"), "x", Encoding.UTF8);
+                using var vfs2 = new ModVfs();
+                vfs2.Mount(linkedModsDir, new ModConfigFileDto
+                {
+                    Mods = [new() { Id = "linked", Name = "Linked", SourcePath = "inner_mod", Enabled = true, Order = 1 }],
+                });
+                Assert.Equal(0, vfs2.MountedModCount);
+                Assert.Contains(vfs2.Summaries, s => s.Id == "linked" && !s.Mounted && !string.IsNullOrEmpty(s.Error));
+            }
+        }
+        finally
+        {
+            if (linkToDelete != null && Directory.Exists(linkToDelete))
+            {
+                try { Directory.Delete(linkToDelete, recursive: false); } catch { }
+            }
+            if (modLinkToDelete != null && Directory.Exists(modLinkToDelete))
+            {
+                try { Directory.Delete(modLinkToDelete, recursive: false); } catch { }
+            }
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ModVfsBridge_SharesAncestorReparseHelperAcrossAllPaths()
+    {
+        string godotRoot = FindGodotRoot();
+        string bridgeSrc = File.ReadAllText(Path.Combine(godotRoot, "presentation", "ModVfsBridge.cs"));
+
+        Assert.DoesNotContain("private static bool HasReparsePointInAncestorChain", bridgeSrc, StringComparison.Ordinal);
+
+        string getModListBody = ExtractMethodBody(bridgeSrc, "public Godot.Collections.Array GetModList", "public bool SetModEnabled");
+        string deleteModBody = ExtractMethodBody(bridgeSrc, "public bool DeleteMod", "public Godot.Collections.Dictionary InspectZipForMod");
+        string importBody = ExtractMethodBody(bridgeSrc, "public Godot.Collections.Dictionary ImportModZip", "public Godot.Collections.Dictionary ExtractNestedPatchZip");
+        string extractBody = ExtractMethodBody(bridgeSrc, "public Godot.Collections.Dictionary ExtractNestedPatchZip", "public bool HasFile");
+
+        Assert.Contains("ModVfs.HasReparsePointInAncestorChain", getModListBody, StringComparison.Ordinal);
+        Assert.Contains("ModVfs.HasReparsePointInAncestorChain", deleteModBody, StringComparison.Ordinal);
+        Assert.Contains("ModVfs.HasReparsePointInAncestorChain", importBody, StringComparison.Ordinal);
+        Assert.Contains("ModVfs.HasReparsePointInAncestorChain", extractBody, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void WolfProjectParser_RejectsInvalidUtf8Names()
+    {
+        using var ms = new MemoryStream();
+        using var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+        bw.Write(1u);
+        byte[] invalidName = [0xFF, 0xFE, 0x41, 0x00];
+        bw.Write((uint)invalidName.Length);
+        bw.Write(invalidName);
+        bw.Flush();
+
+        WolfProjectParser.ProjectType?[]? parsed = WolfProjectParser.Parse(ms.ToArray(), typeCount: 1);
+        Assert.NotNull(parsed);
+        Assert.Single(parsed);
+        Assert.Null(parsed[0]);
+    }
+
+    [Fact]
+    public void ModVfs_UsesUnifiedCaseInsensitiveComparersForDuplicateAndLogicalTracking()
+    {
+        string godotRoot = FindGodotRoot();
+        string vfsSrc = File.ReadAllText(Path.Combine(godotRoot, "core_cs", "ModVfs.cs"));
+        Assert.Contains("var seenZipPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);", vfsSrc, StringComparison.Ordinal);
+        Assert.Contains("var seenLogicalKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);", vfsSrc, StringComparison.Ordinal);
+    }
+
+    private static string ExtractMethodBody(string source, string startMarker, string endMarker)
+    {
+        int start = source.IndexOf(startMarker, StringComparison.Ordinal);
+        int end = source.IndexOf(endMarker, StringComparison.Ordinal);
+        Assert.True(start >= 0 && end > start, $"Could not locate range [{startMarker}]..[{endMarker}].");
+        return source[start..end];
+    }
+
+    private static bool TryCreateDirectoryLink(string linkPath, string targetPath)
+    {
+        try
+        {
+            Directory.CreateSymbolicLink(linkPath, targetPath);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+        }
+
+        if (!OperatingSystem.IsWindows())
+            return false;
+
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                Arguments = $"/c mklink /J \"{linkPath}\" \"{targetPath}\"",
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            using var proc = System.Diagnostics.Process.Start(psi);
+            if (proc == null)
+                return false;
+            proc.WaitForExit(5000);
+            return proc.ExitCode == 0 && Directory.Exists(linkPath);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
 }

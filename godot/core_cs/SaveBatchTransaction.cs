@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Threading;
 
@@ -20,9 +22,14 @@ internal sealed class SaveBatchTransaction
         public bool HasBackup { get; set; }
         public bool Committed { get; set; }
         public bool RollbackFailed { get; set; }
+        public bool RotateBackup { get; set; }
     }
 
+    internal const string RollbackFailedSuffix = ".rollback_failed";
+    private static readonly TimeSpan StaleArtifactMinAge = TimeSpan.FromMinutes(5);
     private static readonly int[] RetryDelaysMs = [15, 45, 75];
+    private readonly int _pid = Environment.ProcessId;
+    private readonly long _createdUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     private readonly string _txId = Guid.NewGuid().ToString("N");
     private readonly List<StagedEntry> _entries = new();
     private readonly Dictionary<string, int> _indexByPath = new(AtomicFileIo.PathComparer);
@@ -47,33 +54,19 @@ internal sealed class SaveBatchTransaction
             throw new IOException($"save JSON size out of bounds ({payload.Length} bytes, max {SaveCodec.MaxSaveBytes})");
         }
         string fullPath = Path.GetFullPath(path);
-        lock (AtomicFileIo.LockForPath(fullPath))
-        {
-            if (File.Exists(fullPath))
-            {
-                string? current = SaveCodec.TryReadText(fullPath);
-                if (current != null && SaveCodec.FromJson(current) != null)
-                {
-                    StageBytes(fullPath + ".bak", AtomicFileIo.Utf8NoBom.GetBytes(current));
-                }
-            }
-        }
-        StageBytes(fullPath, payload);
+        StagedEntry entry = StageBytesCore(fullPath, payload);
+        entry.RotateBackup = true;
     }
 
     /// <summary>Stage raw bytes for atomic replacement as part of this transaction.</summary>
-    public void StageBytes(string path, byte[] bytes)
+    public void StageBytes(string path, byte[] bytes) => _ = StageBytesCore(path, bytes);
+
+    private StagedEntry StageBytesCore(string path, byte[] bytes)
     {
         if (string.IsNullOrWhiteSpace(path)) throw new ArgumentException("Target path cannot be empty.", nameof(path));
         ArgumentNullException.ThrowIfNull(bytes);
         string fullPath = Path.GetFullPath(path);
-        var entry = new StagedEntry
-        {
-            TargetPath = fullPath,
-            Bytes = bytes,
-            StagePath = $"{fullPath}.stage.{_txId}",
-            BackupPath = $"{fullPath}.txbak.{_txId}",
-        };
+        var entry = CreateEntry(fullPath, bytes);
         if (_indexByPath.TryGetValue(fullPath, out int existingIndex))
         {
             _entries[existingIndex] = entry;
@@ -83,32 +76,66 @@ internal sealed class SaveBatchTransaction
             _indexByPath[fullPath] = _entries.Count;
             _entries.Add(entry);
         }
+        return entry;
     }
+
+    private StagedEntry CreateEntry(string fullPath, byte[] bytes) => new()
+    {
+        TargetPath = fullPath,
+        Bytes = bytes,
+        StagePath = $"{fullPath}.stage.{_pid}.{_createdUnixMs}.{_txId}",
+        BackupPath = $"{fullPath}.txbak.{_pid}.{_createdUnixMs}.{_txId}",
+    };
 
     /// <summary>Write all staged files, commit them atomically, and roll back in reverse on any failure.</summary>
     public void Commit(Action<string>? invalidateCache = null, Action<string>? onBeforeCommit = null)
     {
         if (_entries.Count == 0) return;
 
-        var targetPaths = new string[_entries.Count];
+        var targetPaths = new List<string>(_entries.Count * 2);
         for (int i = 0; i < _entries.Count; i++)
-            targetPaths[i] = _entries[i].TargetPath;
+        {
+            targetPaths.Add(_entries[i].TargetPath);
+            if (_entries[i].RotateBackup)
+                targetPaths.Add(_entries[i].TargetPath + ".bak");
+        }
 
         bool committedAll = false;
+        var txEntries = new List<StagedEntry>(_entries.Count * 2);
         using var lockScope = AtomicFileIo.AcquirePathLocks(targetPaths);
         try
         {
-            // Write staged payloads and flush rollback backups before touching any live target
-            // so the commit phase performs a single atomic replace per file without a missing-target window.
+            // Snapshot valid .bak rotations inside the commit lock so concurrent writers cannot
+            // cause a stale backup snapshot taken during staging to overwrite a newer slot.
             for (int i = 0; i < _entries.Count; i++)
             {
                 StagedEntry entry = _entries[i];
+                if (entry.RotateBackup)
+                {
+                    string bakPath = entry.TargetPath + ".bak";
+                    if (!_indexByPath.ContainsKey(bakPath) && File.Exists(entry.TargetPath))
+                    {
+                        byte[]? currentBytes = SaveCodec.TryReadBytes(entry.TargetPath);
+                        if (currentBytes != null && SaveCodec.FromUtf8Bytes(currentBytes, stripBom: true) != null)
+                        {
+                            txEntries.Add(CreateEntry(bakPath, currentBytes));
+                        }
+                    }
+                }
+                txEntries.Add(entry);
+            }
+
+            // Write staged payloads and flush rollback backups before touching any live target
+            // so the commit phase performs a single atomic replace per file without a missing-target window.
+            for (int i = 0; i < txEntries.Count; i++)
+            {
+                StagedEntry entry = txEntries[i];
                 string? dir = Path.GetDirectoryName(entry.TargetPath);
                 if (!string.IsNullOrEmpty(dir))
                 {
                     Directory.CreateDirectory(dir);
                 }
-                using (var stream = new FileStream(entry.StagePath, FileMode.Create, FileAccess.Write, FileShare.None))
+                using (var stream = new FileStream(entry.StagePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
                     stream.Write(entry.Bytes, 0, entry.Bytes.Length);
                     stream.Flush(flushToDisk: true);
@@ -120,9 +147,9 @@ internal sealed class SaveBatchTransaction
                 }
             }
 
-            for (int i = 0; i < _entries.Count; i++)
+            for (int i = 0; i < txEntries.Count; i++)
             {
-                StagedEntry entry = _entries[i];
+                StagedEntry entry = txEntries[i];
                 onBeforeCommit?.Invoke(entry.TargetPath);
                 MoveWithRetry(entry.StagePath, entry.TargetPath);
                 entry.Committed = true;
@@ -132,7 +159,7 @@ internal sealed class SaveBatchTransaction
         }
         catch (Exception commitEx)
         {
-            List<Exception>? rollbackErrors = Rollback(invalidateCache);
+            List<Exception>? rollbackErrors = Rollback(txEntries, invalidateCache);
             if (rollbackErrors is { Count: > 0 })
             {
                 var all = new List<Exception>(1 + rollbackErrors.Count) { commitEx };
@@ -145,9 +172,9 @@ internal sealed class SaveBatchTransaction
         }
         finally
         {
-            for (int i = 0; i < _entries.Count; i++)
+            for (int i = 0; i < txEntries.Count; i++)
             {
-                StagedEntry entry = _entries[i];
+                StagedEntry entry = txEntries[i];
                 TryDelete(entry.StagePath);
                 if (committedAll || !entry.RollbackFailed)
                 {
@@ -157,12 +184,12 @@ internal sealed class SaveBatchTransaction
         }
     }
 
-    private List<Exception>? Rollback(Action<string>? invalidateCache)
+    private static List<Exception>? Rollback(List<StagedEntry> txEntries, Action<string>? invalidateCache)
     {
         List<Exception>? errors = null;
-        for (int i = _entries.Count - 1; i >= 0; i--)
+        for (int i = txEntries.Count - 1; i >= 0; i--)
         {
-            StagedEntry entry = _entries[i];
+            StagedEntry entry = txEntries[i];
             if (!entry.Committed) continue;
             try
             {
@@ -191,8 +218,9 @@ internal sealed class SaveBatchTransaction
             catch (Exception ex)
             {
                 entry.RollbackFailed = true;
+                string preservedPath = MarkRollbackFailedBackup(entry.BackupPath);
                 string label = RedactPathLabel(entry.TargetPath);
-                string bakLabel = RedactPathLabel(entry.BackupPath);
+                string bakLabel = RedactPathLabel(preservedPath);
                 string safeMessage = RedactErrorMessage(ex.Message, entry);
                 Console.Error.WriteLine(
                     $"[SaveBatchTransaction] rollback failed for '{label}' (backup preserved at '{bakLabel}'): {safeMessage}");
@@ -204,7 +232,33 @@ internal sealed class SaveBatchTransaction
         return errors;
     }
 
-    /// <summary>Startup sweep of residual .stage.* / .txbak.* files left by a crashed save batch.</summary>
+    private static string MarkRollbackFailedBackup(string backupPath)
+    {
+        if (string.IsNullOrEmpty(backupPath) || !File.Exists(backupPath)) return backupPath;
+        string markedPath = backupPath + RollbackFailedSuffix;
+        try
+        {
+            File.Move(backupPath, markedPath, overwrite: true);
+            return markedPath;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            try
+            {
+                using var marker = new FileStream(markedPath, FileMode.Create, FileAccess.Write, FileShare.Read);
+                marker.Flush(flushToDisk: true);
+            }
+            catch (Exception markerEx) when (markerEx is IOException or UnauthorizedAccessException or NotSupportedException)
+            {
+            }
+            return backupPath;
+        }
+    }
+
+    /// <summary>
+    /// Startup sweep of residual .stage.* / .txbak.* files left by a crashed save batch.
+    /// Preserves rollback-failed backups, files younger than 5 minutes, and artifacts owned by live PIDs.
+    /// </summary>
     public static int CleanupStaleArtifacts(string directoryOrFile)
     {
         if (string.IsNullOrWhiteSpace(directoryOrFile)) return 0;
@@ -212,15 +266,35 @@ internal sealed class SaveBatchTransaction
             ? directoryOrFile
             : Path.GetDirectoryName(directoryOrFile);
         if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) return 0;
+        DateTime nowUtc = DateTime.UtcNow;
         int removed = 0;
         try
         {
             foreach (string file in Directory.EnumerateFiles(dir))
             {
                 string name = Path.GetFileName(file);
-                bool stale = name.Contains(".stage.", StringComparison.Ordinal)
-                    || name.Contains(".txbak.", StringComparison.Ordinal);
-                if (!stale) continue;
+                if (name.Contains(RollbackFailedSuffix, StringComparison.Ordinal))
+                    continue;
+                int markerEnd = FindArtifactSuffixStart(name);
+                if (markerEnd < 0) continue;
+                if (File.Exists(file + RollbackFailedSuffix))
+                    continue;
+
+                DateTime lastWriteUtc;
+                try
+                {
+                    lastWriteUtc = File.GetLastWriteTimeUtc(file);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    continue;
+                }
+                if (nowUtc - lastWriteUtc < StaleArtifactMinAge)
+                    continue;
+
+                if (TryParseArtifactPid(name.AsSpan(markerEnd), out int pid) && IsProcessAlive(pid))
+                    continue;
+
                 try
                 {
                     File.Delete(file);
@@ -235,6 +309,56 @@ internal sealed class SaveBatchTransaction
         {
         }
         return removed;
+    }
+
+    private static int FindArtifactSuffixStart(string fileName)
+    {
+        const string stageMarker = ".stage.";
+        const string bakMarker = ".txbak.";
+        int idx = fileName.IndexOf(stageMarker, StringComparison.Ordinal);
+        if (idx >= 0) return idx + stageMarker.Length;
+        idx = fileName.IndexOf(bakMarker, StringComparison.Ordinal);
+        if (idx >= 0) return idx + bakMarker.Length;
+        return -1;
+    }
+
+    private static bool TryParseArtifactPid(ReadOnlySpan<char> suffix, out int pid)
+    {
+        pid = 0;
+        int firstDot = suffix.IndexOf('.');
+        if (firstDot <= 0) return false;
+        ReadOnlySpan<char> rest = suffix[(firstDot + 1)..];
+        int secondDot = rest.IndexOf('.');
+        if (secondDot <= 0) return false;
+        ReadOnlySpan<char> pidSpan = suffix[..firstDot];
+        ReadOnlySpan<char> tsSpan = rest[..secondDot];
+        return int.TryParse(pidSpan, NumberStyles.None, CultureInfo.InvariantCulture, out pid)
+            && pid > 0
+            && long.TryParse(tsSpan, NumberStyles.None, CultureInfo.InvariantCulture, out long ts)
+            && ts > 0;
+    }
+
+    private static bool IsProcessAlive(int pid)
+    {
+        if (pid == Environment.ProcessId) return true;
+        try
+        {
+            using Process proc = Process.GetProcessById(pid);
+            return !proc.HasExited;
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or UnauthorizedAccessException or NotSupportedException)
+        {
+            // Fail closed when process liveness cannot be queried.
+            return true;
+        }
     }
 
     private static void MoveWithRetry(string sourcePath, string destPath)
@@ -298,7 +422,7 @@ internal sealed class SaveBatchTransaction
     private static void CopyFileAndFlush(string sourcePath, string destPath)
     {
         using var src = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        using var dst = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None);
+        using var dst = new FileStream(destPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         src.CopyTo(dst);
         dst.Flush(flushToDisk: true);
     }

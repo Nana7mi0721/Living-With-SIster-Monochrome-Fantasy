@@ -184,6 +184,7 @@ func run_suite() -> bool:
 	_test_save_archive_precision_dedup_and_bounds(temp_root.path_join("zip_precision"), failures)
 	await _test_mobile_pairing_input_mod_lan_and_error_surfacing(temp_root.path_join("mod_lan_ux"), failures)
 	await _test_fallback_file_dialog_mod_zip_routing(temp_root.path_join("fallback_dialog"), failures)
+	await _test_transfer_and_modal_hardening(temp_root.path_join("modal_hardening"), failures)
 
 	_remove_tree(temp_root)
 
@@ -2890,6 +2891,168 @@ func _test_fallback_file_dialog_mod_zip_routing(work_dir: String, failures: Arra
 	overlays._on_file_dialog_file_selected(zip_path)
 	if not bridge.import_calls.is_empty():
 		failures.append("fallback FileDialog must route non-Mod modes away from the Mod ZIP importer")
+
+	overlays.queue_free()
+	await get_tree().process_frame
+
+
+func _test_transfer_and_modal_hardening(work_dir: String, failures: Array[String]) -> void:
+	DirAccess.make_dir_recursive_absolute(work_dir)
+	var save_dir := work_dir.path_join("saves")
+	DirAccess.make_dir_recursive_absolute(save_dir)
+
+	# Safe area calculation subtracts desktop window origin before computing insets.
+	var offset_insets: Dictionary = _GameRoot.safe_area_insets(
+		Vector2i(1280, 720), Rect2i(0, 40, 1920, 1040), Vector2i(1024, 576), false, Vector2i(0, 100)
+	)
+	if float(offset_insets.get("top", -1.0)) != 0.0:
+		failures.append("safe_area_insets must subtract window position so top cutout above window yields 0 inset (got %s)" % str(offset_insets))
+
+	# stage_uri_to_temp_file honors explicit max_bytes limit.
+	var sample_file := work_dir.path_join("sample.zip")
+	var sample_bytes := PackedByteArray()
+	sample_bytes.resize(128)
+	sample_bytes.fill(0x41)
+	_write_bytes(sample_file, sample_bytes)
+	var stage_dir := work_dir.path_join("stage")
+	if not SaveTransferArchive.stage_uri_to_temp_file(sample_file, stage_dir, 64).is_empty():
+		failures.append("stage_uri_to_temp_file must reject files exceeding custom max_bytes")
+	var staged_ok := SaveTransferArchive.stage_uri_to_temp_file(sample_file, stage_dir, 256)
+	if staged_ok.is_empty():
+		failures.append("stage_uri_to_temp_file must accept files within custom max_bytes")
+	elif FileAccess.file_exists(staged_ok):
+		DirAccess.remove_absolute(staged_ok)
+
+	# unique_backup_path produces distinct archive filenames back-to-back.
+	var bak_a := SaveTransferArchive.unique_backup_path(work_dir)
+	var bak_b := SaveTransferArchive.unique_backup_path(work_dir)
+	if bak_a == bak_b:
+		failures.append("unique_backup_path must generate unique names for consecutive calls")
+
+	# cleanup_stale_transfer_caches cleans export prefixes while preserving active paths.
+	var transfer_cache := ProjectSettings.globalize_path("user://cache/transfer")
+	DirAccess.make_dir_recursive_absolute(transfer_cache)
+	var stale_export := transfer_cache.path_join("export_stale_probe.zip")
+	var stale_single := transfer_cache.path_join("single_export_stale_probe.sav")
+	var stale_r24 := transfer_cache.path_join("r24_b1_export_stale_probe.txt")
+	var active_export := transfer_cache.path_join("export_active_probe.zip")
+	for p in [stale_export, stale_single, stale_r24, active_export]:
+		_write_bytes(p, sample_bytes)
+	SaveTransferArchive.register_active_transfer_path(active_export)
+	SaveTransferArchive.cleanup_stale_transfer_caches(save_dir)
+	SaveTransferArchive.unregister_active_transfer_path(active_export)
+	if FileAccess.file_exists(stale_export) or FileAccess.file_exists(stale_single) or FileAccess.file_exists(stale_r24):
+		failures.append("cleanup_stale_transfer_caches must clean export_*, single_export_*, and r24_b1_export_* files")
+	if not FileAccess.file_exists(active_export):
+		failures.append("cleanup_stale_transfer_caches must skip registered active task paths")
+	else:
+		DirAccess.remove_absolute(active_export)
+
+	# ZIP preflight rejects mismatched local header uncompressed size.
+	var valid_zip := work_dir.path_join("valid_hdr.zip")
+	var packer := ZIPPacker.new()
+	if packer.open(valid_zip) == OK:
+		packer.start_file("save_01.json")
+		packer.write_file("{\"ok\":1}".to_utf8_buffer())
+		packer.close_file()
+		packer.close()
+	var zbytes := FileAccess.get_file_as_bytes(valid_zip)
+	if zbytes.size() > 30 and zbytes[0] == 0x50 and zbytes[1] == 0x4B and zbytes[2] == 0x03 and zbytes[3] == 0x04:
+		var flags := int(zbytes[6]) | (int(zbytes[7]) << 8)
+		if (flags & 0x08) == 0:
+			zbytes[22] = (zbytes[22] + 1) & 0xFF
+			var bad_zip := work_dir.path_join("bad_lfh.zip")
+			_write_bytes(bad_zip, zbytes)
+			var bad_res := SaveTransferArchive.inspect_save_zip(bad_zip, save_dir, null)
+			if bool(bad_res.get("ok", false)):
+				failures.append("inspect_save_zip must reject local header vs central directory uncomp_size mismatch")
+
+	# Modals clamp within safe area, step back wizard views, and keep export tokens isolated.
+	var overlays = _PlayOverlays.new()
+	add_child(overlays)
+	overlays._touch_ui_enabled = false
+	overlays.open_save_transfer(save_dir, null)
+	overlays.apply_safe_area({"left": 90.0, "top": 60.0, "right": 90.0, "bottom": 60.0})
+	if overlays._transfer_root != null:
+		var panel: Control = null
+		for ch in overlays._transfer_root.get_children():
+			if ch is PanelContainer:
+				panel = ch as Control
+				break
+		if panel != null:
+			var pr := Rect2(panel.position, panel.size)
+			if pr.position.x < 89.9 or pr.position.y < 59.9 or pr.end.x > 1024.0 - 89.9 or pr.end.y > 576.0 - 59.9:
+				failures.append("centered modal must clamp strictly inside safe area (got %s)" % str(pr))
+
+	overlays._set_transfer_view("export_step2")
+	overlays.close_topmost_modal()
+	if overlays.save_transfer_view() != "export_step1":
+		failures.append("close_topmost_modal on export_step2 must step back to export_step1 (got %s)" % overlays.save_transfer_view())
+	overlays.close_topmost_modal()
+	if overlays.save_transfer_view() != "main" or not overlays._transfer_open:
+		failures.append("close_topmost_modal on export_step1 must step back to main without closing modal")
+
+	# Stale token callback must not delete the newer active Android export temp dir.
+	var old_dir := work_dir.path_join("android_export_old")
+	var new_dir := work_dir.path_join("android_export_new")
+	DirAccess.make_dir_recursive_absolute(old_dir)
+	DirAccess.make_dir_recursive_absolute(new_dir)
+	overlays._android_export_temp_dir = old_dir
+	overlays._set_android_export_state(true, "save", 10)
+	overlays._retire_active_android_export(10)
+	overlays._android_export_temp_dir = new_dir
+	overlays._set_android_export_state(true, "save", 11)
+	overlays._on_android_save_exported_for_token(10, "stale")
+	if DirAccess.dir_exists_absolute(old_dir):
+		failures.append("stale Android export callback must clean its own retired dir")
+	if not DirAccess.dir_exists_absolute(new_dir) or not bool(overlays._android_export_state_snapshot().get("in_flight", false)):
+		failures.append("stale Android export callback must not disturb newer active export")
+	overlays._on_android_save_exported_for_token(11, "ok")
+
+	# _reject_if_ios_picker_busy reports to _mods_status_label when requested for mods.
+	var mod_bridge := MockModsBridge.new()
+	overlays.open_mod_manager(work_dir.path_join("mods"), mod_bridge, false, false, save_dir, null, false)
+	overlays._ios_picker_mode = "import"
+	if not overlays._reject_if_ios_picker_busy("mods"):
+		failures.append("_reject_if_ios_picker_busy must return true while picker active")
+	elif overlays._mods_status_label == null or not overlays._mods_status_label.text.contains("请先完成或取消"):
+		failures.append("_reject_if_ios_picker_busy('mods') must report to _mods_status_label")
+	overlays._ios_picker_mode = ""
+
+	# _on_mod_import_pressed resets _mods_picker_active when launcher fails.
+	overlays._android_feature_override = 1
+	overlays._ios_feature_override = 0
+	var bad_imp := MockAndroidImporter.new()
+	bad_imp.next_mod_picker_result = false
+	bad_imp.next_picker_result = false
+	overlays._android_importer_override = bad_imp
+	overlays._on_mod_import_pressed()
+	if overlays._mods_picker_active:
+		failures.append("_on_mod_import_pressed must reset _mods_picker_active=false on early return")
+	overlays._android_importer_override = null
+	overlays._android_feature_override = -1
+	overlays._ios_feature_override = -1
+	bad_imp.free()
+
+	# Env var helper prefers uppercase LWSMF_* over legacy LWsmf_* (distinct names on case-insensitive Windows).
+	OS.set_environment("LWSMF_HARDEN_UPPER_ONLY", "upper")
+	if _GameRoot._env_value("LWSMF_HARDEN_UPPER_ONLY", "LWsmf_HARDEN_LEGACY_MISSING") != "upper":
+		failures.append("_env_value must prefer uppercase LWSMF_* env var")
+	OS.set_environment("LWsmf_HARDEN_LEGACY_ONLY", "legacy")
+	if _GameRoot._env_value("LWSMF_HARDEN_UPPER_MISSING", "LWsmf_HARDEN_LEGACY_ONLY") != "legacy":
+		failures.append("_env_value must fall back to legacy LWsmf_* env var")
+	OS.set_environment("LWSMF_HARDEN_UPPER_ONLY", "")
+	OS.set_environment("LWsmf_HARDEN_LEGACY_ONLY", "")
+
+	# poll_lan_upload_server returns early outside the scene tree.
+	overlays.close_mod_manager()
+	overlays._mods_bridge = null
+	mod_bridge.free()
+	overlays.close_save_transfer()
+	var detached_ov = _PlayOverlays.new()
+	detached_ov._lan_server_active = true
+	detached_ov.poll_lan_upload_server()
+	detached_ov.free()
 
 	overlays.queue_free()
 	await get_tree().process_frame

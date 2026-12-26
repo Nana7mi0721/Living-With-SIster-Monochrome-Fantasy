@@ -201,15 +201,15 @@ public partial class ModVfsBridge : RefCounted
         string rootWithSep = fullModsDir.EndsWith(Path.DirectorySeparatorChar)
             ? fullModsDir
             : fullModsDir + Path.DirectorySeparatorChar;
-        StringComparison pathCmp = OperatingSystem.IsWindows()
-            ? StringComparison.OrdinalIgnoreCase
-            : StringComparison.Ordinal;
+        StringComparison pathCmp = AtomicFileIo.PathComparison;
         foreach (ModEntryDto entry in cfg.Mods)
         {
             bool hasSummary = summaryById.TryGetValue(entry.Id, out ModMountSummary? sum) && sum != null;
             bool safePath = ModConfigStore.IsSafeRelativeSourcePath(entry.SourcePath);
             string fullSrc = safePath ? Path.GetFullPath(Path.Combine(fullModsDir, entry.SourcePath)) : "";
             if (safePath && !fullSrc.StartsWith(rootWithSep, pathCmp))
+                safePath = false;
+            if (safePath && (ModVfs.HasReparsePointInAncestorChain(fullModsDir, fullSrc) || IsReparsePointPath(fullSrc)))
                 safePath = false;
             bool isZip = safePath && entry.SourcePath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) && File.Exists(fullSrc);
             bool isDir = safePath && !isZip && Directory.Exists(fullSrc);
@@ -396,7 +396,7 @@ public partial class ModVfsBridge : RefCounted
                 return false;
             }
 
-            if (HasReparsePointInAncestorChain(fullModsDir, fullTarget))
+            if (ModVfs.HasReparsePointInAncestorChain(fullModsDir, fullTarget))
             {
                 LastError = "拒绝删除包含符号链接或重解析点祖先目录的 Mod 路径";
                 return false;
@@ -510,10 +510,22 @@ public partial class ModVfsBridge : RefCounted
         }
         try
         {
-            var srcInfo = new FileInfo(srcZipPath);
+            string fullSrcZip = Path.GetFullPath(srcZipPath);
+            var srcInfo = new FileInfo(fullSrcZip);
             if (!srcInfo.Exists || srcInfo.Length <= 0)
             {
                 LastError = "待导入的 Mod ZIP 为空文件";
+                return BuildImportError(LastError);
+            }
+            if ((srcInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                LastError = "拒绝导入符号链接 Mod ZIP";
+                return BuildImportError(LastError);
+            }
+            string? srcParent = Path.GetDirectoryName(fullSrcZip);
+            if (!string.IsNullOrEmpty(srcParent) && ModVfs.HasReparsePointInAncestorChain(srcParent, fullSrcZip))
+            {
+                LastError = "拒绝导入位于符号链接或重解析点祖先目录中的 Mod ZIP";
                 return BuildImportError(LastError);
             }
             if (srcInfo.Length > MaxModZipImportBytes)
@@ -547,11 +559,26 @@ public partial class ModVfsBridge : RefCounted
         string writtenZipPath = "";
         try
         {
-            Directory.CreateDirectory(modsDir);
+            string fullModsDir = Path.GetFullPath(modsDir);
+            if (Directory.Exists(fullModsDir) && ModVfs.HasReparsePointInAncestorChain(fullModsDir, fullModsDir))
+            {
+                LastError = "拒绝导入到符号链接或重解析点 Mod 目录";
+                return BuildImportError(LastError);
+            }
+            Directory.CreateDirectory(fullModsDir);
             string rawName = string.IsNullOrWhiteSpace(displayName) ? Path.GetFileName(srcZipPath) : displayName;
             string safeFileName = ModConfigStore.SanitizeModFileName(rawName, requireZipExtension: true);
-            string targetFileName = ResolveUniqueFileName(modsDir, safeFileName);
-            string targetFullPath = Path.Combine(modsDir, targetFileName);
+            string targetFileName = ResolveUniqueFileName(fullModsDir, safeFileName);
+            string targetFullPath = Path.GetFullPath(Path.Combine(fullModsDir, targetFileName));
+            string rootWithSep = fullModsDir.EndsWith(Path.DirectorySeparatorChar)
+                ? fullModsDir
+                : fullModsDir + Path.DirectorySeparatorChar;
+            if (!targetFullPath.StartsWith(rootWithSep, AtomicFileIo.PathComparison)
+                || ModVfs.HasReparsePointInAncestorChain(fullModsDir, targetFullPath))
+            {
+                LastError = "Mod 导入目标路径不安全或包含重解析点祖先目录";
+                return BuildImportError(LastError);
+            }
 
             CopyFileAtomic(srcZipPath, targetFullPath);
             writtenZipPath = targetFullPath;
@@ -658,6 +685,11 @@ public partial class ModVfsBridge : RefCounted
                 LastError = "Mod 源路径越界";
                 return BuildImportError(LastError);
             }
+            if (ModVfs.HasReparsePointInAncestorChain(fullModsDir, fullSrc) || IsReparsePointPath(fullSrc))
+            {
+                LastError = "拒绝从包含符号链接或重解析点的 Mod 路径提取补丁层";
+                return BuildImportError(LastError);
+            }
 
             bool isDir = Directory.Exists(fullSrc);
             bool isZip = !isDir && File.Exists(fullSrc) && parent.SourcePath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
@@ -674,7 +706,13 @@ public partial class ModVfsBridge : RefCounted
             string rawOutName = $"{parent.Name} - {patchLeaf}.zip";
             string safeFileName = ModConfigStore.SanitizeModFileName(rawOutName, requireZipExtension: true);
             string targetFileName = ResolveUniqueFileName(fullModsDir, safeFileName);
-            string targetFullPath = Path.Combine(fullModsDir, targetFileName);
+            string targetFullPath = Path.GetFullPath(Path.Combine(fullModsDir, targetFileName));
+            if (!targetFullPath.StartsWith(rootWithSep, cmp)
+                || ModVfs.HasReparsePointInAncestorChain(fullModsDir, targetFullPath))
+            {
+                LastError = "补丁层目标路径越界或包含重解析点祖先目录";
+                return BuildImportError(LastError);
+            }
 
             if (!ModVfs.TryExtractNestedPatchZip(fullSrc, isZip, patchDir, targetFullPath, out int entryCount, out string err))
             {
@@ -908,6 +946,21 @@ public partial class ModVfsBridge : RefCounted
 
     public AudioStream? ReadAudioStream(string logical)
     {
+        AudioStream? stream = ReadAudioStream(logical, out string? error);
+        if (stream != null)
+            LastError = "";
+        else if (error != null)
+            LastError = error;
+        return stream;
+    }
+
+    /// <summary>
+    /// Thread-safe audio decode overload that reports any decode failure through <paramref name="error"/>
+    /// without mutating <see cref="LastError"/>.
+    /// </summary>
+    public AudioStream? ReadAudioStream(string logical, out string? error)
+    {
+        error = null;
         byte[]? rented = null;
         try
         {
@@ -928,10 +981,9 @@ public partial class ModVfsBridge : RefCounted
             };
             if (stream == null)
             {
-                LastError = PathRedactor.Redact($"failed to decode mod audio {resolvedKey} ({format})");
+                error = PathRedactor.Redact($"failed to decode mod audio {resolvedKey} ({format})");
                 return null;
             }
-            LastError = "";
             return stream;
         }
         finally
@@ -1034,7 +1086,7 @@ public partial class ModVfsBridge : RefCounted
         try
         {
             using (var src = new FileStream(srcPath, FileMode.Open, System.IO.FileAccess.Read, FileShare.Read))
-            using (var dst = new FileStream(tempPath, FileMode.Create, System.IO.FileAccess.Write, FileShare.None))
+            using (var dst = new FileStream(tempPath, FileMode.CreateNew, System.IO.FileAccess.Write, FileShare.None))
             {
                 src.CopyTo(dst, 65536);
                 dst.Flush(true);
@@ -1082,32 +1134,12 @@ public partial class ModVfsBridge : RefCounted
         return new byte[size];
     }
 
-    private static bool HasReparsePointInAncestorChain(string fullRoot, string fullTarget)
+    private static bool IsReparsePointPath(string path)
     {
         try
         {
-            string normRoot = Path.GetFullPath(fullRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            string? cursor = Path.GetDirectoryName(Path.GetFullPath(fullTarget));
-            while (!string.IsNullOrEmpty(cursor))
-            {
-                string normCursor = cursor.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                if (Directory.Exists(normCursor)
-                    && (File.GetAttributes(normCursor) & FileAttributes.ReparsePoint) != 0)
-                {
-                    return true;
-                }
-                if (string.Equals(normCursor, normRoot, AtomicFileIo.PathComparison))
-                {
-                    break;
-                }
-                string? parent = Path.GetDirectoryName(normCursor);
-                if (string.IsNullOrEmpty(parent) || string.Equals(parent, normCursor, AtomicFileIo.PathComparison))
-                {
-                    break;
-                }
-                cursor = parent;
-            }
-            return false;
+            return (File.Exists(path) || Directory.Exists(path))
+                && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {

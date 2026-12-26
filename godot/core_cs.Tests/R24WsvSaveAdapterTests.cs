@@ -356,4 +356,75 @@ public sealed class R24WsvSaveAdapterTests
         Assert.DoesNotContain(0, mixedBundle.Slots.Keys);
         Assert.Equal([2], mixedBundle.Slots.Keys.ToArray());
     }
+
+    [Fact]
+    public void SerializeWsv_RejectsCrlfAndControlCharactersInHeaderTimestamps()
+    {
+        var injectedTimeCrLf = new R24WsvDocument
+        {
+            Event = 245,
+            Time = "2026-12-26 12:00:00\r\nn 2000007 999999",
+        };
+        Assert.Throws<ArgumentException>(() => R24WsvSaveAdapter.SerializeWsv(injectedTimeCrLf));
+
+        var injectedTimeLf = new R24WsvDocument
+        {
+            Event = 245,
+            Time = "2026-12-26 12:00:00\nscene 2",
+        };
+        Assert.Throws<ArgumentException>(() => R24WsvSaveAdapter.SerializeWsv(injectedTimeLf));
+
+        var injectedCreated = new R24WsvDocument
+        {
+            Event = 245,
+            Time = "2026-12-26 12:00:00",
+            Created = "2026-12-26 12:00:00\nevent 999",
+        };
+        Assert.Throws<ArgumentException>(() => R24WsvSaveAdapter.SerializeWsv(injectedCreated));
+    }
+
+    [Fact]
+    public void ParseB1_RejectsDeclaredCountMismatchAndDuplicateSlotMismatch()
+    {
+        var doc = new R24WsvDocument { Event = 245, HasEvent = true, Hub = 245, PlaySeconds = 12 };
+        string wsvBody = R24WsvSaveAdapter.SerializeWsv(doc);
+
+        string twoSlotsPkg = "WOLFSAVE-PKG 1\n=slot 1\n" + wsvBody + "=slot 2\n" + wsvBody;
+        byte[] twoSlotsGz = R24WsvSaveAdapter.CompressGzip(Encoding.UTF8.GetBytes(twoSlotsPkg));
+        string twoSlotsCrc = R24WsvSaveAdapter.ComputeCrc32Hex(twoSlotsGz);
+        string twoSlotsB64 = Convert.ToBase64String(twoSlotsGz);
+
+        Assert.False(R24WsvSaveAdapter.ParseB1($"WOLFSAVE-B1 3 {twoSlotsCrc} {twoSlotsB64}", out _, out string overErr));
+        Assert.Contains("count mismatch", overErr, StringComparison.OrdinalIgnoreCase);
+
+        Assert.False(R24WsvSaveAdapter.ParseB1($"WOLFSAVE-B1 1 {twoSlotsCrc} {twoSlotsB64}", out _, out string underErr));
+        Assert.Contains("count mismatch", underErr, StringComparison.OrdinalIgnoreCase);
+
+        string dupSlotPkg = "WOLFSAVE-PKG 1\n=slot 1\n" + wsvBody + "=slot 1\n" + wsvBody;
+        byte[] dupGz = R24WsvSaveAdapter.CompressGzip(Encoding.UTF8.GetBytes(dupSlotPkg));
+        string dupCrc = R24WsvSaveAdapter.ComputeCrc32Hex(dupGz);
+        Assert.False(R24WsvSaveAdapter.ParseB1($"WOLFSAVE-B1 2 {dupCrc} {Convert.ToBase64String(dupGz)}", out _, out string dupErr));
+        Assert.Contains("count mismatch", dupErr, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void ToSaveState_DropsUnsafeBgmAndMapFilePaths()
+    {
+        var doc = new R24WsvDocument
+        {
+            Event = 245,
+            HasEvent = true,
+            Bgm = "../../etc/passwd",
+            BgmVolume = 50,
+        };
+        var ctx = new SaveImportContext { MapId = 1005, MapFile = "C:/Windows/System32/cmd.exe" };
+
+        SaveState state = R24WsvSaveAdapter.ToSaveState(doc, ctx, out _, out SaveLossManifest losses, out List<SaveIssue> issues);
+        Assert.Empty(state.Audio);
+        Assert.Equal("SampleMapA.mps", state.MapFile);
+        Assert.Contains("unsafe_bgm_path", losses.Categories);
+        Assert.Contains(issues, i => i.Field == "bgm");
+        Assert.Contains(issues, i => i.Field == "map_file");
+        Assert.True(SaveCodec.Validate(state));
+    }
 }

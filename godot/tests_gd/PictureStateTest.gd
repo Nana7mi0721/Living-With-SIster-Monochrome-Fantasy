@@ -860,6 +860,7 @@ func run_suite() -> bool:
 	_test_save1_autosave_label_offset(stage)
 	_test_background_hidden_texture_trim_and_defer_batching(stage)
 	_test_picture_dump_redaction()
+	_test_malformed_effect_arrays_guarded(stage)
 
 	await get_tree().process_frame
 	await get_tree().process_frame
@@ -1357,6 +1358,40 @@ func _test_picture_dump_redaction() -> void:
 		DirAccess.remove_absolute(dump_abs)
 	remove_child(ext_stage)
 	ext_stage.free()
+
+
+func _test_malformed_effect_arrays_guarded(stage: PictureStage) -> void:
+	var fx := PictureEffects.new()
+	var short_state := {
+		"tone": [80],
+		"color_corr": [10],
+		"shift": [5],
+		"zero_tone_hidden": true,
+		"effects": [{"kind": 5, "duration": 4, "age": 2, "target": [20]}],
+		"shake": {"period": 2, "elapsed": 0, "offset": [3]},
+	}
+	var col := fx.tone_color(short_state)
+	check(col.r >= 0.0 and col.g >= 0.0 and col.b >= 0.0, "tone_color handles short tone/corr/target arrays safely")
+	PictureEffects.sync_zero_tone_visibility({"zero_tone_hidden": true, "color_corr": "bad", "effects": []})
+	var off := PictureEffects.effect_offset(short_state)
+	check(is_equal_approx(off.x, 8.0) and is_equal_approx(off.y, 0.0), "effect_offset guards short shift and shake offset arrays")
+	var bg := PictureEffects.breath_growth({"amp": [12], "period": 4, "rest": 0, "elapsed": 2})
+	check(bg.x > 0.0 and is_equal_approx(bg.y, 0.0), "breath_growth guards short amp array")
+	stage.clear_pictures()
+	stage.restore_pictures([
+		{
+			"number": 1601,
+			"file": "",
+			"text": "guard",
+			"args": [0, 1, 1, 1, 255, 100, 100, 100, 0],
+			"anchor": 0,
+			"kind": 2,
+			"effects_290": {"color_corr": [10, 20], "shift": [5]},
+		}
+	])
+	check(stage._states.has(1601) and stage._states[1601].get("color_corr", []) == [0, 0, 0] and stage._states[1601].get("shift", []) == [0, 0],
+		"restore_pictures rejects undersized color_corr and shift arrays")
+	stage.clear_pictures()
 
 
 func _remove_dir_recursive(path: String) -> void:

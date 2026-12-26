@@ -426,6 +426,27 @@ func run_suite() -> bool:
 	_expect(mixer.current_file(AudioManager.CHANNEL_BGS) == "" and mixer.player_for(AudioManager.CHANNEL_BGS).stream == null,
 		"restore() stops channels omitted from target snapshot")
 
+	# 21. Loop offset and restore seek_sec clamp safely to stream length.
+	mixer.reset()
+	var ogg := AudioStreamOggVorbis.new()
+	mixer._apply_loop(ogg, true, 999999)
+	_expect(ogg.loop_offset >= 0.0, "ogg loop_offset stays non-negative")
+	var mp3 := AudioStreamMP3.new()
+	mixer._apply_loop(mp3, true, -50)
+	_expect(is_equal_approx(mp3.loop_offset, 0.0), "negative loop_point clamps mp3 loop_offset to 0")
+	var wav_short := AudioStreamWAV.new()
+	wav_short.mix_rate = 8000
+	wav_short.format = AudioStreamWAV.FORMAT_8_BITS
+	var pcm := PackedByteArray()
+	pcm.resize(800) # 0.1s
+	wav_short.data = pcm
+	assets._cache[assets._audio_cache_key("Sound/short_seek.wav")] = wav_short
+	_expect(mixer.restore([
+		{"channel": AudioManager.CHANNEL_BGM, "file": "Sound/short_seek.wav", "volume": 80, "loop": true, "loop_point": 0, "tempo": 100, "position_ms": 60000},
+	]), "restore clamps oversized seek position cleanly")
+	_expect(float(mixer._last_known_positions[AudioManager.CHANNEL_BGM]) < 0.1,
+		"restore clamps _last_known_positions within stream length")
+
 	mixer.reset()
 	if failures == 0:
 		print("AUDIO_MANAGER_TEST_OK checks=%d" % checks)

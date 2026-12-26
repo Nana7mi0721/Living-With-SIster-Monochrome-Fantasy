@@ -232,6 +232,7 @@ internal sealed class SaveSlotStore
                 return false;
             }
             File.Move(tempPath, destPath, overwrite: false);
+            AtomicFileIo.FsyncParentDirectory(destPath);
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
@@ -443,6 +444,7 @@ internal sealed class SaveSlotStore
         if (slot <= 0) return false;
         string mainPath = SlotSavePath(slot);
         string bakPath = mainPath + ".bak";
+        using var lockScope = AtomicFileIo.AcquirePathLocks([mainPath, bakPath]);
         bool hadMain = File.Exists(mainPath);
         bool hadBak = File.Exists(bakPath);
         if (!hadMain && !hadBak)
@@ -476,6 +478,7 @@ internal sealed class SaveSlotStore
                 if (File.Exists(thumbPath)) AtomicFileIo.TryDelete(thumbPath);
             }
 
+            AtomicFileIo.FsyncParentDirectory(mainPath);
             InvalidateSaveCache(mainPath);
             InvalidateSaveCache(bakPath);
             return true;
@@ -742,6 +745,9 @@ internal sealed class SaveSlotStore
             }
             case 222:
             {
+                // Lock both slot and .bak in canonical stripe order to match WriteSerialized/DeleteSlot
+                // and prevent AB-BA deadlocks during read-modify-write.
+                using var lockScope = AtomicFileIo.AcquirePathLocks([path, path + ".bak"]);
                 SaveReadResult read = SaveCodec.ReadWithSource(path);
                 if (read.State == null && read.Status != SaveReadStatus.NotFound)
                 {

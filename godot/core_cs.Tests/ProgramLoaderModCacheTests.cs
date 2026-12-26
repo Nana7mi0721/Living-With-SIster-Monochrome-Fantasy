@@ -818,6 +818,409 @@ public sealed class ProgramLoaderModCacheTests
         }
     }
 
+    [Fact]
+    public void ParseMapEventStreaming_DefaultsSelfBaseToMapSelfBaseWhileCommonEventsKeepCommonSelfBase()
+    {
+        string tmp = CreateTempDir("prog_map_self_base");
+        try
+        {
+            ProgramLoader.ClearCache();
+            string jsonPath = Path.Combine(tmp, "programs.json");
+            File.WriteAllText(jsonPath, """
+            {
+              "common_events": [
+                { "id": 1, "title": "CeDefault", "slots": [ { "op": 172 } ] }
+              ],
+              "maps": [
+                {
+                  "events": [
+                    {
+                      "id": 10,
+                      "page": 0,
+                      "page_count": 1,
+                      "slots": [ { "op": 172 } ],
+                      "stats": { "real_instructions": 1 },
+                      "title": "DefaultMapEv"
+                    },
+                    {
+                      "id": 11,
+                      "page": 0,
+                      "page_count": 1,
+                      "self_base": 250,
+                      "slots": [ { "op": 172 } ],
+                      "stats": { "real_instructions": 1 },
+                      "title": "ExplicitMapEv"
+                    }
+                  ],
+                  "file": "SampleMapA.mps",
+                  "height": 10,
+                  "id": 1005,
+                  "name": "Bedroom",
+                  "tileset_id": 0,
+                  "width": 10
+                }
+              ]
+            }
+            """);
+
+            Dictionary<int, Program> ces = ProgramLoader.LoadCommonEvents(jsonPath);
+            Assert.Equal(Program.CommonSelfBase, ces[1].SelfBase);
+
+            MapDefinition? map = ProgramLoader.LoadMap(jsonPath, "SampleMapA.mps", 1005);
+            Assert.NotNull(map);
+            Assert.Equal(2, map!.Events.Count);
+            Assert.Equal(Program.MapSelfBase, map.Events[0].Pages[0].Program!.SelfBase);
+            Assert.Equal(250, map.Events[1].Pages[0].Program!.SelfBase);
+        }
+        finally
+        {
+            ProgramLoader.ClearCache();
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void BootPreload_WithSortedKeys_DefersNonTitleMapsAndHydratesOnDemand()
+    {
+        string tmp = CreateTempDir("prog_sorted_keys_defer");
+        try
+        {
+            ProgramLoader.ClearCache();
+
+            // Case 1: valid sorted-keys artifact with TitleMap.mps events spanning >128 KiB streaming refill boundary.
+            string titlePadding = new string('T', 150_000);
+            string validPath = Path.Combine(tmp, "sorted_valid.json");
+            File.WriteAllText(validPath, $$"""
+            {
+              "common_events": [
+                { "id": 1, "slots": [ { "op": 101, "params": [1], "strings": ["boot"] } ], "title": "BootCe" }
+              ],
+              "maps": [
+                {
+                  "events": [
+                    {
+                      "id": 3,
+                      "page": 0,
+                      "page_count": 1,
+                      "slots": [ { "op": 121, "params": [302, 2], "strings": [] } ],
+                      "stats": { "real_instructions": 1 },
+                      "title": "BedroomRedraw"
+                    }
+                  ],
+                  "file": "SampleMapA.mps",
+                  "height": 12,
+                  "id": 1005,
+                  "name": "Bedroom",
+                  "tileset_id": 0,
+                  "width": 16
+                },
+                {
+                  "events": [
+                    {
+                      "id": 2,
+                      "page": 0,
+                      "page_count": 1,
+                      "slots": [ { "op": 101, "params": [0], "strings": ["{{titlePadding}}"] } ],
+                      "stats": { "real_instructions": 1 },
+                      "title": "TitleEvent"
+                    }
+                  ],
+                  "file": "MapData/TitleMap.mps",
+                  "height": 10,
+                  "id": 1008,
+                  "name": "Title",
+                  "tileset_id": 0,
+                  "width": 10
+                }
+              ]
+            }
+            """);
+
+            Dictionary<int, Program> ces = ProgramLoader.PreloadCommonEventsForBoot(validPath);
+            Assert.Single(ces);
+            Assert.Equal("BootCe", ces[1].Title);
+
+            Program? titleEv = ProgramLoader.LoadMapEvent(validPath, "TitleMap.mps", 2);
+            Assert.NotNull(titleEv);
+            Assert.Equal("TitleEvent", titleEv!.Title);
+            Assert.Equal(titlePadding.Length, titleEv.Slots[0].Strings[0].Length);
+
+            MapDefinition? bedroom = ProgramLoader.LoadMap(validPath, "SampleMapA.mps", 1005);
+            Assert.NotNull(bedroom);
+            Assert.Single(bedroom!.Events);
+            Assert.Equal("BedroomRedraw", bedroom.Events[0].Name);
+            Assert.Equal(Program.MapSelfBase, bedroom.Events[0].Pages[0].Program!.SelfBase);
+
+            ProgramLoader.ClearCache();
+            Assert.Single(ProgramLoader.PreloadCommonEventsForBoot(validPath));
+            Assert.True(ProgramLoader.WarmDeferredMaps(validPath));
+            List<Program> warmed = ProgramLoader.LoadMapEvents(validPath, "SampleMapA.mps", 1005);
+            Assert.Single(warmed);
+            Assert.Equal("BedroomRedraw", warmed[0].Title);
+
+            // Case 2: sorted-keys non-title map containing an invalid token must be skipped during boot preload
+            // and fail with FormatException only when hydrated on demand.
+            ProgramLoader.ClearCache();
+            string invalidDeferredPath = Path.Combine(tmp, "sorted_deferred_bad.json");
+            File.WriteAllText(invalidDeferredPath, """
+            {
+              "common_events": [
+                { "id": 1, "slots": [ { "op": 172 } ], "title": "BootCe" }
+              ],
+              "maps": [
+                {
+                  "events": [
+                    {
+                      "id": 3,
+                      "page": 0,
+                      "page_count": "not_an_int",
+                      "slots": [],
+                      "stats": { "real_instructions": 0 }
+                    }
+                  ],
+                  "file": "SampleMapA.mps",
+                  "height": 12,
+                  "id": 1005,
+                  "name": "Bedroom",
+                  "tileset_id": 0,
+                  "width": 16
+                },
+                {
+                  "events": [
+                    {
+                      "id": 2,
+                      "page": 0,
+                      "page_count": 1,
+                      "slots": [ { "op": 172 } ],
+                      "stats": { "real_instructions": 1 },
+                      "title": "TitleEvent"
+                    }
+                  ],
+                  "file": "TitleMap.mps",
+                  "height": 10,
+                  "id": 1008,
+                  "name": "Title",
+                  "tileset_id": 0,
+                  "width": 10
+                }
+              ]
+            }
+            """);
+
+            Dictionary<int, Program> bootCes = ProgramLoader.PreloadCommonEventsForBoot(invalidDeferredPath);
+            Assert.Single(bootCes);
+            Program? eagerTitle = ProgramLoader.LoadMapEvent(invalidDeferredPath, "TitleMap.mps", 2);
+            Assert.NotNull(eagerTitle);
+            Assert.Equal("TitleEvent", eagerTitle!.Title);
+
+            string stderr = CaptureStderr(() => Assert.Null(ProgramLoader.LoadMap(invalidDeferredPath, "SampleMapA.mps", 1005)));
+            Assert.Contains(nameof(FormatException), stderr, StringComparison.Ordinal);
+
+            // Case 3: sorted-keys TitleMap.mps exceeding the inline capture cap falls back to targeted hydration
+            // while still leaving non-title maps deferred.
+            ProgramLoader.ClearCache();
+            string hugeTitlePadding = new string('H', 4 * 1024 * 1024 + 1024);
+            string largeTitlePath = Path.Combine(tmp, "sorted_large_title.json");
+            File.WriteAllText(largeTitlePath, $$"""
+            {
+              "common_events": [
+                { "id": 1, "slots": [ { "op": 172 } ], "title": "BootCe" }
+              ],
+              "maps": [
+                {
+                  "events": [
+                    {
+                      "id": 9,
+                      "page": 0,
+                      "page_count": "still_deferred",
+                      "slots": [],
+                      "stats": { "real_instructions": 0 }
+                    }
+                  ],
+                  "file": "SampleMapA.mps",
+                  "height": 10,
+                  "id": 1005,
+                  "name": "Bedroom",
+                  "tileset_id": 0,
+                  "width": 10
+                },
+                {
+                  "events": [
+                    {
+                      "id": 2,
+                      "page": 0,
+                      "page_count": 1,
+                      "slots": [ { "op": 101, "params": [0], "strings": ["{{hugeTitlePadding}}"] } ],
+                      "stats": { "real_instructions": 1 },
+                      "title": "HugeTitleEvent"
+                    }
+                  ],
+                  "file": "TitleMap.mps",
+                  "height": 10,
+                  "id": 1008,
+                  "name": "Title",
+                  "tileset_id": 0,
+                  "width": 10
+                }
+              ]
+            }
+            """);
+
+            Assert.Single(ProgramLoader.PreloadCommonEventsForBoot(largeTitlePath));
+            Program? hugeTitle = ProgramLoader.LoadMapEvent(largeTitlePath, "TitleMap.mps", 2);
+            Assert.NotNull(hugeTitle);
+            Assert.Equal("HugeTitleEvent", hugeTitle!.Title);
+            Assert.Equal(hugeTitlePadding.Length, hugeTitle.Slots[0].Strings[0].Length);
+        }
+        finally
+        {
+            ProgramLoader.ClearCache();
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ArtifactCaches_CanonicalizeRelativeAndAbsolutePathsAndEnforceEvictionBounds()
+    {
+        string tmp = CreateTempDir("prog_cache_canon_bounds");
+        string originalCwd = Directory.GetCurrentDirectory();
+        try
+        {
+            ProgramLoader.ClearModOverlay();
+            MapTileData.ClearModOverlay();
+            ProgramLoader.ClearCache();
+            MapTileData.ClearCache();
+
+            string subDir = Path.Combine(tmp, "sub");
+            Directory.CreateDirectory(subDir);
+            string programsPath = Path.Combine(tmp, "programs.json");
+            string mapTilesPath = Path.Combine(tmp, "map_tiles.json");
+            File.WriteAllText(programsPath, SampleProgramsJson);
+            File.WriteAllText(mapTilesPath, SampleMapTilesJson);
+
+            Directory.SetCurrentDirectory(tmp);
+            string dotSegmentPrograms = Path.Combine(subDir, "..", "programs.json");
+            string dotSegmentTiles = Path.Combine(subDir, "..", "map_tiles.json");
+
+            Assert.Single(ProgramLoader.LoadCommonEvents("programs.json"));
+            Assert.Single(ProgramLoader.LoadCommonEvents(dotSegmentPrograms));
+            Assert.Single(ProgramLoader.LoadCommonEvents(programsPath));
+            Assert.Equal(1, ProgramLoader.CachedArtifactCount);
+
+            Assert.NotNull(MapTileData.Load("map_tiles.json"));
+            Assert.NotNull(MapTileData.Load(dotSegmentTiles));
+            Assert.NotNull(MapTileData.Load(mapTilesPath));
+            Assert.Equal(1, MapTileData.CachedArtifactCount);
+
+            ProgramLoader.ClearCache();
+            Assert.Equal(0, ProgramLoader.CachedArtifactCount);
+            int totalPrograms = ProgramLoader.MaxCachedArtifacts + 2;
+            for (int i = 0; i < totalPrograms; i++)
+            {
+                string p = Path.Combine(tmp, $"programs_{i}.json");
+                File.WriteAllText(p, SampleProgramsJson);
+                Assert.Single(ProgramLoader.LoadCommonEvents(p));
+                Assert.True(ProgramLoader.CachedArtifactCount <= ProgramLoader.MaxCachedArtifacts);
+            }
+            Assert.Equal(ProgramLoader.MaxCachedArtifacts, ProgramLoader.CachedArtifactCount);
+            ProgramLoader.ClearCache();
+            Assert.Equal(0, ProgramLoader.CachedArtifactCount);
+
+            MapTileData.ClearCache();
+            Assert.Equal(0, MapTileData.CachedArtifactCount);
+            int totalTiles = MapTileData.MaxCachedArtifacts + 2;
+            for (int i = 0; i < totalTiles; i++)
+            {
+                string p = Path.Combine(tmp, $"map_tiles_{i}.json");
+                File.WriteAllText(p, SampleMapTilesJson);
+                Assert.NotNull(MapTileData.Load(p));
+                Assert.True(MapTileData.CachedArtifactCount <= MapTileData.MaxCachedArtifacts);
+            }
+            Assert.Equal(MapTileData.MaxCachedArtifacts, MapTileData.CachedArtifactCount);
+            MapTileData.ClearCache();
+            Assert.Equal(0, MapTileData.CachedArtifactCount);
+        }
+        finally
+        {
+            Directory.SetCurrentDirectory(originalCwd);
+            ProgramLoader.ClearModOverlay();
+            MapTileData.ClearModOverlay();
+            ProgramLoader.ClearCache();
+            MapTileData.ClearCache();
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void StreamingParser_RejectsInvalidNumericTokenTypesWithFormatException()
+    {
+        string tmp = CreateTempDir("prog_bad_numeric_tokens");
+        try
+        {
+            ProgramLoader.ClearCache();
+            string[] badCases =
+            {
+                "{ \"common_events\": [ { \"id\": 1, \"slots\": [ { \"op\": \"101\" } ] } ] }",
+                "{ \"common_events\": [ { \"id\": 1, \"slots\": [ { \"op\": 101, \"branch_depth\": true } ] } ] }",
+                "{ \"common_events\": [ { \"id\": 1.5, \"slots\": [] } ] }",
+                "{ \"common_events\": [ { \"id\": 1, \"return_value_id\": -1, \"slots\": [] } ] }",
+                "{ \"common_events\": [ { \"id\": 1, \"return_value_id\": \"42\", \"slots\": [] } ] }",
+                "{ \"common_events\": [ { \"id\": 1, \"self_base\": null, \"slots\": [] } ] }",
+                "{ \"maps\": [ { \"id\": \"5\", \"file\": \"Map.mps\", \"events\": [] } ] }",
+                "{ \"maps\": [ { \"id\": 5, \"file\": \"Map.mps\", \"width\": [], \"events\": [] } ] }",
+                "{ \"maps\": [ { \"id\": 5, \"file\": \"Map.mps\", \"height\": {}, \"events\": [] } ] }",
+                "{ \"maps\": [ { \"id\": 5, \"file\": \"Map.mps\", \"tileset_id\": false, \"events\": [] } ] }",
+                "{ \"maps\": [ { \"id\": 5, \"file\": \"Map.mps\", \"events\": [ { \"id\": \"1\" } ] } ] }",
+                "{ \"maps\": [ { \"id\": 5, \"file\": \"Map.mps\", \"events\": [ { \"id\": 1, \"return_value_id\": -5 } ] } ] }",
+                "{ \"maps\": [ { \"id\": 5, \"file\": \"Map.mps\", \"events\": [ { \"id\": 1, \"self_base\": \"100\" } ] } ] }",
+                "{ \"maps\": [ { \"id\": 5, \"file\": \"Map.mps\", \"events\": [ { \"id\": 1, \"page_count\": true } ] } ] }",
+                "{ \"maps\": [ { \"id\": 5, \"file\": \"Map.mps\", \"events\": [ { \"id\": 1, \"x\": \"3\" } ] } ] }",
+                "{ \"maps\": [ { \"id\": 5, \"file\": \"Map.mps\", \"events\": [ { \"id\": 1, \"y\": null } ] } ] }",
+                "{ \"maps\": [ { \"id\": 5, \"file\": \"Map.mps\", \"events\": [ { \"id\": 1, \"page\": 0.5 } ] } ] }",
+                "{ \"maps\": [ { \"id\": 5, \"file\": \"Map.mps\", \"events\": [ { \"id\": 1, \"trigger\": [] } ] } ] }",
+                "{ \"maps\": [ { \"id\": 5, \"file\": \"Map.mps\", \"events\": [ { \"id\": 1, \"direction\": {} } ] } ] }",
+                "{ \"maps\": [ { \"id\": 5, \"file\": \"Map.mps\", \"events\": [ { \"id\": 1, \"features\": \"0\" } ] } ] }",
+                "{ \"maps\": [ { \"id\": 5, \"file\": \"Map.mps\", \"events\": [ { \"id\": 1, \"collision_width\": \"1\" } ] } ] }",
+                "{ \"maps\": [ { \"id\": 5, \"file\": \"Map.mps\", \"events\": [ { \"id\": 1, \"collision_height\": \"1\" } ] } ] }",
+                "{ \"maps\": [ { \"id\": 5, \"file\": \"Map.mps\", \"events\": [ { \"id\": 1, \"stats\": { \"real_instructions\": \"2\" } } ] } ] }",
+                "{ \"maps\": [ { \"id\": 5, \"file\": \"Map.mps\", \"events\": [ { \"id\": 1, \"trigger_conditions\": [ { \"enabled\": true, \"operator_code\": \"2\" } ] } ] } ] }",
+            };
+
+            for (int i = 0; i < badCases.Length; i++)
+            {
+                string p = Path.Combine(tmp, $"bad_num_{i}.json");
+                File.WriteAllText(p, badCases[i]);
+                string stderr = CaptureStderr(() =>
+                {
+                    Assert.Empty(ProgramLoader.LoadCommonEvents(p));
+                    Assert.Null(ProgramLoader.LoadMap(p, "Map.mps", 5));
+                });
+                Assert.Contains(nameof(FormatException), stderr, StringComparison.Ordinal);
+            }
+        }
+        finally
+        {
+            ProgramLoader.ClearCache();
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    private static string CaptureStderr(Action action)
+    {
+        TextWriter previous = Console.Error;
+        using var writer = new StringWriter();
+        Console.SetError(writer);
+        try
+        {
+            action();
+            return writer.ToString();
+        }
+        finally
+        {
+            Console.SetError(previous);
+        }
+    }
+
     private static void AssertProgramsEqual(Program expected, Program actual)
     {
         Assert.Equal(expected.Id, actual.Id);

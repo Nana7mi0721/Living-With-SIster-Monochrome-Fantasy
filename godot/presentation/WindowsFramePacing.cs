@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Godot;
+using Microsoft.Win32.SafeHandles;
 
 namespace Lwsmf.Presentation;
 
@@ -28,11 +29,12 @@ public partial class WindowsFramePacing : RefCounted
     private static readonly object s_globalPeriodGate = new();
     private static int s_globalPeriodRefCount;
 
-    // Owns the Win32 waitable timer handle and global period reference independently of
-    // GodotObject's native finalizer so explicit Release() never suppresses RefCounted cleanup.
+    // Owns the Win32 waitable timer handle (as a ref-counted SafeWaitHandle) and global period
+    // reference independently of GodotObject's native finalizer so explicit Release() never
+    // closes a handle while a waiter thread is inside WaitForSingleObject.
     private sealed class NativeResources
     {
-        private IntPtr _timerHandle;
+        private SafeWaitHandle? _timerHandle;
         private int _periodAcquired;
 
         public bool Acquire()
@@ -49,25 +51,56 @@ public partial class WindowsFramePacing : RefCounted
                 }
             }
 
-            if (Volatile.Read(ref _timerHandle) == IntPtr.Zero)
+            SafeWaitHandle? current = Volatile.Read(ref _timerHandle);
+            if (current == null || current.IsInvalid || current.IsClosed)
             {
                 IntPtr created = CreateWaitableTimerExW(
                     IntPtr.Zero,
                     IntPtr.Zero,
                     CreateWaitableTimerHighResolution,
                     TimerAllAccess);
-                if (created != IntPtr.Zero)
+                if (created != IntPtr.Zero && created != new IntPtr(-1))
                 {
-                    IntPtr prev = Interlocked.CompareExchange(ref _timerHandle, created, IntPtr.Zero);
-                    if (prev != IntPtr.Zero)
-                        CloseHandle(created);
+                    var handle = new SafeWaitHandle(created, ownsHandle: true);
+                    SafeWaitHandle? prev = Interlocked.CompareExchange(ref _timerHandle, handle, current);
+                    if (!ReferenceEquals(prev, current))
+                    {
+                        handle.Dispose();
+                    }
+                    else
+                    {
+                        prev?.Dispose();
+                    }
                 }
             }
 
             return true;
         }
 
-        public IntPtr TimerHandle => Volatile.Read(ref _timerHandle);
+        // Acquires a SafeWaitHandle reference for one WaitUntilTicks call so concurrent
+        // Release()/Dispose() defers CloseHandle until DangerousRelease runs.
+        public SafeWaitHandle? TryAcquireTimerHandle(out bool addedRef)
+        {
+            addedRef = false;
+            SafeWaitHandle? handle = Volatile.Read(ref _timerHandle);
+            if (handle == null || handle.IsInvalid || handle.IsClosed)
+                return null;
+            try
+            {
+                handle.DangerousAddRef(ref addedRef);
+                return handle;
+            }
+            catch (ObjectDisposedException)
+            {
+                if (addedRef)
+                {
+                    handle.DangerousRelease();
+                    addedRef = false;
+                }
+                return null;
+            }
+        }
+
         public bool IsAcquired => Volatile.Read(ref _periodAcquired) != 0;
 
         public void Release()
@@ -89,9 +122,8 @@ public partial class WindowsFramePacing : RefCounted
 
         private void CloseTimerHandle()
         {
-            IntPtr handle = Interlocked.Exchange(ref _timerHandle, IntPtr.Zero);
-            if (handle != IntPtr.Zero && OperatingSystem.IsWindows())
-                CloseHandle(handle);
+            SafeWaitHandle? handle = Interlocked.Exchange(ref _timerHandle, null);
+            handle?.Dispose();
         }
 
         private void ReleasePeriodIfHeld()
@@ -107,6 +139,7 @@ public partial class WindowsFramePacing : RefCounted
     private long _frameIndex;
     private int _scheduledFps;
     private double _spinLeadOvershootSeconds;
+    private bool _disposed;
 
     public bool IsActive => _resources.IsAcquired;
 
@@ -116,6 +149,8 @@ public partial class WindowsFramePacing : RefCounted
             return false;
         lock (_gate)
         {
+            if (_disposed)
+                return false;
             bool wasActive = _resources.IsAcquired;
             bool ok = _resources.Acquire();
             if (ok && !wasActive)
@@ -146,7 +181,8 @@ public partial class WindowsFramePacing : RefCounted
         if (!OperatingSystem.IsWindows() || targetFps <= 0)
             return;
 
-        IntPtr timerHandle;
+        SafeWaitHandle? timerHandle = null;
+        bool addedRef = false;
         long deadline;
         long freq = Stopwatch.Frequency;
         if (freq <= 0)
@@ -154,9 +190,10 @@ public partial class WindowsFramePacing : RefCounted
 
         lock (_gate)
         {
+            if (_disposed)
+                return;
             if (!_resources.IsAcquired && !_resources.Acquire())
                 return;
-            timerHandle = _resources.TimerHandle;
 
             long now = Stopwatch.GetTimestamp();
             if (_anchorTicks == 0 || _scheduledFps != targetFps)
@@ -189,29 +226,40 @@ public partial class WindowsFramePacing : RefCounted
                 }
                 return;
             }
+
+            timerHandle = _resources.TryAcquireTimerHandle(out addedRef);
         }
 
-        WaitUntilTicks(deadline, freq, timerHandle);
+        try
+        {
+            WaitUntilTicks(deadline, freq, addedRef ? timerHandle : null);
+        }
+        finally
+        {
+            if (addedRef && timerHandle != null)
+                timerHandle.DangerousRelease();
+        }
     }
 
-    private void WaitUntilTicks(long deadline, long freq, IntPtr timerHandle)
+    private void WaitUntilTicks(long deadline, long freq, SafeWaitHandle? timerHandle)
     {
         long remaining = deadline - Stopwatch.GetTimestamp();
         if (remaining <= 0)
             return;
 
-        if (timerHandle != IntPtr.Zero)
+        if (timerHandle != null)
         {
+            IntPtr rawHandle = timerHandle.DangerousGetHandle();
             long spinLeadTicks = (long)(SpinLeadSeconds() * freq);
-            if (remaining > spinLeadTicks)
+            if (rawHandle != IntPtr.Zero && remaining > spinLeadTicks)
             {
                 long wakeTargetTicks = deadline - spinLeadTicks;
                 long sleepTicks = remaining - spinLeadTicks;
                 long dueTime100Ns = -(long)(((Int128)sleepTicks * 10_000_000L) / freq);
                 if (dueTime100Ns < 0
-                    && SetWaitableTimer(timerHandle, ref dueTime100Ns, 0, IntPtr.Zero, IntPtr.Zero, false))
+                    && SetWaitableTimer(rawHandle, ref dueTime100Ns, 0, IntPtr.Zero, IntPtr.Zero, false))
                 {
-                    WaitForSingleObject(timerHandle, 200);
+                    WaitForSingleObject(rawHandle, 200);
                     RecordWakeOvershoot(Stopwatch.GetTimestamp() - wakeTargetTicks, freq);
                 }
             }
@@ -219,14 +267,14 @@ public partial class WindowsFramePacing : RefCounted
         else
         {
             long fallbackSpinLeadTicks = (long)(FallbackSpinLeadSeconds * freq);
-            while ((remaining = deadline - Stopwatch.GetTimestamp()) > fallbackSpinLeadTicks)
+            while (!Volatile.Read(ref _disposed) && (remaining = deadline - Stopwatch.GetTimestamp()) > fallbackSpinLeadTicks)
             {
                 int sleepMs = (int)((remaining - fallbackSpinLeadTicks) * 1000L / freq);
                 Thread.Sleep(Math.Max(1, sleepMs));
             }
         }
 
-        while (Stopwatch.GetTimestamp() < deadline)
+        while (!Volatile.Read(ref _disposed) && Stopwatch.GetTimestamp() < deadline)
             Thread.SpinWait(16);
     }
 
@@ -235,7 +283,10 @@ public partial class WindowsFramePacing : RefCounted
     // still met, bounded by the fixed minimum/maximum so the busy wait stays cheap.
     private double SpinLeadSeconds()
     {
-        double lead = HighResSpinLeadSeconds + _spinLeadOvershootSeconds;
+        double overshoot;
+        lock (_gate)
+            overshoot = _spinLeadOvershootSeconds;
+        double lead = HighResSpinLeadSeconds + overshoot;
         if (lead < MinSpinLeadSeconds)
             return MinSpinLeadSeconds;
         if (lead > MaxSpinLeadSeconds)
@@ -250,13 +301,16 @@ public partial class WindowsFramePacing : RefCounted
         double sample = (double)overshootTicks / freq;
         if (sample < 0.0)
             sample = 0.0;
-        double next = (_spinLeadOvershootSeconds * (1.0 - SpinLeadOvershootAlpha)) + (sample * SpinLeadOvershootAlpha);
-        double maxOvershoot = MaxSpinLeadSeconds - HighResSpinLeadSeconds;
-        if (next > maxOvershoot)
-            next = maxOvershoot;
-        if (next < 0.0)
-            next = 0.0;
-        _spinLeadOvershootSeconds = next;
+        lock (_gate)
+        {
+            double next = (_spinLeadOvershootSeconds * (1.0 - SpinLeadOvershootAlpha)) + (sample * SpinLeadOvershootAlpha);
+            double maxOvershoot = MaxSpinLeadSeconds - HighResSpinLeadSeconds;
+            if (next > maxOvershoot)
+                next = maxOvershoot;
+            if (next < 0.0)
+                next = 0.0;
+            _spinLeadOvershootSeconds = next;
+        }
     }
 
     private void ResetScheduleLocked()
@@ -272,12 +326,14 @@ public partial class WindowsFramePacing : RefCounted
         {
             lock (_gate)
             {
+                _disposed = true;
                 ResetScheduleLocked();
                 _resources.DisposeFinal();
             }
         }
         else
         {
+            Volatile.Write(ref _disposed, true);
             _resources.Release();
         }
         base.Dispose(disposing);
@@ -337,8 +393,4 @@ public partial class WindowsFramePacing : RefCounted
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CloseHandle(IntPtr hObject);
 }

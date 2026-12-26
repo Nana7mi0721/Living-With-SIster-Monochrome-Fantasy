@@ -332,8 +332,8 @@ public sealed class R24WsvSaveAdapter : ISaveFormatAdapter
     {
         ArgumentNullException.ThrowIfNull(doc);
         string nowText = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
-        string timeText = string.IsNullOrWhiteSpace(doc.Time) ? nowText : doc.Time.Trim();
-        string createdText = string.IsNullOrWhiteSpace(doc.Created) ? timeText : doc.Created.Trim();
+        string timeText = ValidateHeaderTimestamp(doc.Time, nowText, nameof(doc.Time));
+        string createdText = ValidateHeaderTimestamp(doc.Created, timeText, nameof(doc.Created));
 
         var sb = new StringBuilder(4096);
         sb.Append("WOLFSAVE 1\n");
@@ -412,6 +412,18 @@ public sealed class R24WsvSaveAdapter : ISaveFormatAdapter
         }
 
         return sb.ToString();
+    }
+
+    private static string ValidateHeaderTimestamp(string? raw, string fallback, string fieldName)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return fallback;
+        string trimmed = raw.Trim();
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            if (char.IsControl(trimmed[i]))
+                throw new ArgumentException($"R24 .wsv header field '{fieldName}' cannot contain control characters or newlines.", fieldName);
+        }
+        return trimmed;
     }
 
     private static bool IsValidHex8(string token)
@@ -566,6 +578,7 @@ public sealed class R24WsvSaveAdapter : ISaveFormatAdapter
 
         int currentSlot = -1;
         bool inSlot = false;
+        int skippedSlotZeroCount = 0;
         var currentBody = new StringBuilder();
 
         bool FlushCurrentSlot(out string flushErr)
@@ -578,6 +591,7 @@ public sealed class R24WsvSaveAdapter : ISaveFormatAdapter
             if (currentSlot == 0)
             {
                 result.SkippedSlotZero = true;
+                skippedSlotZeroCount++;
                 if (!result.SkippedSlots.Contains(0)) result.SkippedSlots.Add(0);
                 return true;
             }
@@ -624,6 +638,12 @@ public sealed class R24WsvSaveAdapter : ISaveFormatAdapter
             error = result.SkippedSlotZero
                 ? "WOLFSAVE-B1 contains only autosave slot 0, which cannot be imported"
                 : "WOLFSAVE-B1 contains no valid save slots";
+            return false;
+        }
+        int expectedTotal = result.Slots.Count + skippedSlotZeroCount;
+        if (declaredCount != result.Slots.Count && !(result.SkippedSlotZero && declaredCount == expectedTotal))
+        {
+            error = $"WOLFSAVE-B1 slot count mismatch (declared {declaredCount}, parsed {result.Slots.Count})";
             return false;
         }
 
@@ -817,12 +837,25 @@ public sealed class R24WsvSaveAdapter : ISaveFormatAdapter
         string savedAt = ParseR24TimestampToIso(doc.Time);
         long playFrames = Math.Clamp((long)Math.Max(0, doc.PlaySeconds) * 60L, 0L, int.MaxValue);
 
+        string mapFile = !string.IsNullOrWhiteSpace(ctx.MapFile) ? ctx.MapFile : "SampleMapA.mps";
+        if (!SaveCodec.IsSafeAssetPath(mapFile))
+        {
+            issues.Add(new SaveIssue
+            {
+                Kind = SaveIssueKind.InvalidField,
+                Field = "map_file",
+                Severity = SaveIssueSeverity.Warning,
+                Message = "ignored unsafe map_file path"
+            });
+            mapFile = "SampleMapA.mps";
+        }
+
         var state = new SaveState
         {
             SavedAt = savedAt,
             PlayFrames = playFrames,
             MapId = ctx.MapId > 0 ? ctx.MapId : 1005,
-            MapFile = !string.IsNullOrWhiteSpace(ctx.MapFile) ? ctx.MapFile : "SampleMapA.mps",
+            MapFile = mapFile,
             LeaderX = 0,
             LeaderY = 0,
             Facing = 2,
@@ -851,14 +884,29 @@ public sealed class R24WsvSaveAdapter : ISaveFormatAdapter
         if (!string.IsNullOrWhiteSpace(doc.Bgm))
         {
             string bgmPath = doc.Bgm.Replace('\\', '/').Trim();
-            state.Audio.Add(new SavedAudio
+            if (SaveCodec.IsSafeAssetPath(bgmPath))
             {
-                Channel = 0,
-                File = bgmPath,
-                Volume = Math.Clamp(doc.BgmVolume, 0, 100),
-                Loop = true,
-                Tempo = 100,
-            });
+                state.Audio.Add(new SavedAudio
+                {
+                    Channel = 0,
+                    File = bgmPath,
+                    Volume = Math.Clamp(doc.BgmVolume, 0, 100),
+                    Loop = true,
+                    Tempo = 100,
+                });
+            }
+            else
+            {
+                issues.Add(new SaveIssue
+                {
+                    Kind = SaveIssueKind.InvalidField,
+                    Field = "bgm",
+                    Severity = SaveIssueSeverity.Warning,
+                    Message = "ignored unsafe BGM asset path"
+                });
+                losses.Categories.Add("unsafe_bgm_path");
+                losses.Details.Add("dropped unsafe BGM asset path during R24 import");
+            }
         }
 
         if (unmappedNumbers > 0)

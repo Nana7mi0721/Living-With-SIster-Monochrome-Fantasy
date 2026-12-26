@@ -37,17 +37,20 @@ public sealed class MapTileEntry
 public sealed class MapTileData
 {
     public const int MaxMapDimension = 4096;
+    public const int MaxCachedArtifacts = 8;
 
     private sealed class Cached
     {
         public long Length { get; init; }
         public DateTime WriteTimeUtc { get; init; }
         public MapTileData Data { get; init; } = null!;
+        public long LastAccessSeq { get; set; }
     }
 
     private static readonly Dictionary<string, Cached> Cache =
         new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     private static readonly object CacheLock = new();
+    private static long _cacheAccessSequence;
     private static ModTileOverlay? _modOverlay;
 
     public static void SetModOverlay(ModTileOverlay? overlay)
@@ -85,6 +88,7 @@ public sealed class MapTileData
                 if (Cache.TryGetValue(key, out Cached? cached) &&
                     cached.Length == info.Length && cached.WriteTimeUtc == info.LastWriteTimeUtc)
                 {
+                    cached.LastAccessSeq = ++_cacheAccessSequence;
                     baseData = cached.Data;
                 }
             }
@@ -141,11 +145,13 @@ public sealed class MapTileData
 
             lock (CacheLock)
             {
+                EvictCacheIfNeededLocked(key);
                 Cache[key] = new Cached
                 {
                     Length = info.Length,
                     WriteTimeUtc = info.LastWriteTimeUtc,
-                    Data = data
+                    Data = data,
+                    LastAccessSeq = ++_cacheAccessSequence
                 };
                 overlay = _modOverlay;
             }
@@ -206,7 +212,31 @@ public sealed class MapTileData
 
     public static void ClearCache()
     {
-        lock (CacheLock) Cache.Clear();
+        lock (CacheLock)
+        {
+            Cache.Clear();
+            _cacheAccessSequence = 0;
+        }
+    }
+
+    private static void EvictCacheIfNeededLocked(string incomingKey)
+    {
+        while (Cache.Count >= MaxCachedArtifacts && !Cache.ContainsKey(incomingKey))
+        {
+            string? oldestKey = null;
+            long oldestSeq = long.MaxValue;
+            foreach (var kv in Cache)
+            {
+                if (kv.Value.LastAccessSeq < oldestSeq)
+                {
+                    oldestSeq = kv.Value.LastAccessSeq;
+                    oldestKey = kv.Key;
+                }
+            }
+            if (oldestKey == null)
+                break;
+            Cache.Remove(oldestKey);
+        }
     }
 
     private static MapTileData ApplyOverlay(MapTileData baseData, ModTileOverlay? overlay)

@@ -20,7 +20,9 @@ internal static class AtomicFileIo
     internal static readonly StringComparison PathComparison = OperatingSystem.IsWindows()
         ? StringComparison.OrdinalIgnoreCase
         : StringComparison.Ordinal;
-    private static readonly int[] MoveRetryDelaysMs = [15, 45, 75];
+    private static readonly int[] MoveRetryDelaysMs = OperatingSystem.IsWindows()
+        ? [25, 50, 100, 150, 200]
+        : [15, 45, 75];
     private const int PathLockStripeCount = 64;
     private static readonly object[] PathLockStripes = CreatePathLockStripes();
 
@@ -111,7 +113,7 @@ internal static class AtomicFileIo
             string temp = CreateTempPath(path);
             try
             {
-                using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+                using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 using (var writer = new StreamWriter(stream, Utf8NoBom))
                 {
                     writer.Write(content);
@@ -137,7 +139,7 @@ internal static class AtomicFileIo
             string temp = CreateTempPath(path);
             try
             {
-                using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+                using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
                     stream.Write(data);
                     stream.Flush(true);
@@ -161,14 +163,48 @@ internal static class AtomicFileIo
         {
             string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
             if (string.IsNullOrEmpty(dir)) return;
-            int fd = PosixOpen(dir, 0);
+            int fd = PosixOpen(dir, PosixOpenDirectoryFlags());
             if (fd < 0) return;
-            try { _ = PosixFsync(fd); }
+            try
+            {
+                int rc = PosixFsync(fd);
+                if (rc != 0)
+                {
+                    int errno = Marshal.GetLastPInvokeError();
+                    // EINVAL (22) and EROFS (30) occur on virtual/read-only filesystems that disallow directory fsync.
+                    if (errno != 22 && errno != 30)
+                    {
+                        Console.Error.WriteLine($"[AtomicFileIo] directory fsync failed (errno={errno})");
+                    }
+                }
+            }
             finally { _ = PosixClose(fd); }
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
         {
         }
+    }
+
+    private static int PosixOpenDirectoryFlags()
+    {
+        const int O_RDONLY = 0;
+        if (OperatingSystem.IsMacOS() || OperatingSystem.IsIOS() || OperatingSystem.IsTvOS() || OperatingSystem.IsWatchOS())
+        {
+            return O_RDONLY | 0x0010_0000 | 0x0100_0000;
+        }
+        if (OperatingSystem.IsFreeBSD())
+        {
+            return O_RDONLY | 0x0002_0000 | 0x0010_0000;
+        }
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsAndroid())
+        {
+            int oDirectory = RuntimeInformation.ProcessArchitecture is Architecture.Arm or Architecture.Arm64
+                ? 0x0000_4000
+                : 0x0001_0000;
+            const int oCloexec = 0x0008_0000;
+            return O_RDONLY | oDirectory | oCloexec;
+        }
+        return O_RDONLY;
     }
 
     [DllImport("libc", SetLastError = true, EntryPoint = "open")]

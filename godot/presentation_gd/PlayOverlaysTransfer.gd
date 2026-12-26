@@ -108,6 +108,14 @@ func _input(event: InputEvent) -> void:
 			if is_inside_tree() and get_viewport() != null:
 				get_viewport().set_input_as_handled()
 
+
+func _unhandled_input(event: InputEvent) -> void:
+	if not is_modal_open() or not is_inside_tree() or get_viewport() == null:
+		return
+	if event is InputEventKey or event is InputEventMouseButton \
+			or event is InputEventScreenTouch or event is InputEventJoypadButton:
+		get_viewport().set_input_as_handled()
+
 func _hide_virtual_keyboard() -> void:
 	if DisplayServer.get_name() == "headless":
 		return
@@ -178,11 +186,9 @@ func close_non_fault_modals() -> void:
 		_ios_picker_mode = "abandoned"
 	elif _ios_picker_mode.is_empty():
 		_cleanup_ios_export_temp()
-	if bool(_android_export_state_snapshot().get("in_flight", false)):
-		if not _android_export_temp_dir.is_empty():
-			_android_retired_export_dirs.append(_android_export_temp_dir)
-			_android_export_temp_dir = ""
-		_set_android_export_state(false, "save")
+	var active_android_snap := _android_export_state_snapshot()
+	if bool(active_android_snap.get("in_flight", false)):
+		_retire_active_android_export(int(active_android_snap.get("token", 0)))
 	else:
 		_cleanup_android_export_temp()
 		_cleanup_retired_android_export_dirs()
@@ -215,6 +221,13 @@ func close_non_fault_modals() -> void:
 
 
 func close_topmost_modal() -> bool:
+	if is_inside_tree() and get_viewport() != null:
+		var focus_owner := get_viewport().gui_get_focus_owner()
+		if focus_owner is LineEdit:
+			focus_owner.release_focus()
+			_hide_virtual_keyboard()
+			_reset_modal_touch_cancel()
+			return true
 	_hide_virtual_keyboard()
 	_reset_touch_scroll()
 	_reset_modal_touch_slider()
@@ -238,8 +251,32 @@ func close_topmost_modal() -> bool:
 		Callable(self, "close_mod_manager").call()
 		return true
 	if _transfer_open:
-		close_save_transfer()
-		return true
+		match _transfer_view:
+			"export_step2":
+				Callable(self, "_on_export_step2_back").call()
+				return true
+			"export_step1":
+				_set_transfer_view("main")
+				return true
+			"lan_qr":
+				if _lan_return_to_mods:
+					_lan_return_to_mods = false
+					_lan_mode = "save"
+					close_save_transfer()
+					if has_method("open_mod_manager"):
+						Callable(self, "open_mod_manager").call(
+							_mods_dir, _mods_bridge, _mods_safe_boot_triggered, _mods_safe_boot_manual,
+							_transfer_save_dir, _transfer_session, _mods_in_gameplay
+						)
+				else:
+					_set_transfer_view("main")
+				return true
+			"import_batch_confirm", "import_slot_pick":
+				_cancel_pending_import()
+				return true
+			_:
+				close_save_transfer()
+				return true
 	if _title_confirm_open:
 		cancel_title_confirm()
 		return true
@@ -896,6 +933,8 @@ func open_save_transfer(save_dir: String, session_ctrl: Object = null) -> void:
 	if _transfer_root != null:
 		_transfer_root.visible = true
 	_transfer_open = true
+	if not _touch_ui_enabled and _transfer_close_btn != null and is_inside_tree():
+		_transfer_close_btn.grab_focus()
 
 
 func open_save_transfer_for_batch(batch: Dictionary, save_dir: String, session_ctrl: Object = null) -> void:
@@ -910,6 +949,8 @@ func open_save_transfer_for_batch(batch: Dictionary, save_dir: String, session_c
 		_transfer_root.visible = true
 	_transfer_open = true
 	Callable(self, "present_import_batch").call(batch)
+	if not _touch_ui_enabled and _transfer_close_btn != null and is_inside_tree():
+		_transfer_close_btn.grab_focus()
 
 
 func close_save_transfer() -> void:
@@ -925,12 +966,10 @@ func close_save_transfer() -> void:
 		_ios_picker_mode = "abandoned"
 	elif _ios_picker_mode.is_empty():
 		_cleanup_ios_export_temp()
-	if bool(_android_export_state_snapshot().get("in_flight", false)):
+	var active_android_snap := _android_export_state_snapshot()
+	if bool(active_android_snap.get("in_flight", false)):
 		# Defer deleting the active temp directory so a running native background copy is never truncated.
-		if not _android_export_temp_dir.is_empty():
-			_android_retired_export_dirs.append(_android_export_temp_dir)
-			_android_export_temp_dir = ""
-		_set_android_export_state(false, "save")
+		_retire_active_android_export(int(active_android_snap.get("token", 0)))
 	else:
 		_cleanup_android_export_temp()
 	_clear_pending_import()
@@ -1638,6 +1677,8 @@ func stop_lan_upload_server(reason_status: String = "") -> void:
 
 
 func poll_lan_upload_server() -> void:
+	if not is_inside_tree():
+		return
 	if _lan_peer_client != null and _lan_peer_client.has_method("PollPullResult"):
 		var pull_var: Variant = _lan_peer_client.call("PollPullResult")
 		if pull_var is Dictionary and not (pull_var as Dictionary).is_empty():
@@ -1674,11 +1715,17 @@ func poll_lan_upload_server() -> void:
 				if bool(pull_res.get("ok", false)):
 					var dl_path := str(pull_res.get("downloaded_path", ""))
 					var dl_name := str(pull_res.get("mod_name", ""))
+					var was_open := _transfer_open
 					stop_lan_upload_server()
 					_lan_return_to_mods = false
 					_lan_mode = "save"
 					_lan_selected_peer.clear()
 					_lan_selected_peer_mods.clear()
+					if not was_open:
+						if FileAccess.file_exists(dl_path):
+							DirAccess.remove_absolute(dl_path)
+						show_toast("已取消拉取 Mod（窗口已关闭）")
+						return
 					_transfer_open = false
 					_set_transfer_view("main")
 					if _transfer_root != null:
@@ -1700,9 +1747,11 @@ func poll_lan_upload_server() -> void:
 				return
 			if bool(pull_res.get("ok", false)):
 				var pull_batch_json := str(pull_res.get("batch_json", ""))
+				var was_transfer_open := _transfer_open
 				stop_lan_upload_server()
-				if not _transfer_open:
-					open_save_transfer(_transfer_save_dir, _transfer_session)
+				if not was_transfer_open:
+					show_toast("已取消导入拉取的存档（窗口已关闭）")
+					return
 				var parsed_pull: Variant = JSON.parse_string(pull_batch_json)
 				if parsed_pull is Dictionary:
 					Callable(self, "present_import_batch").call(parsed_pull)
@@ -1727,7 +1776,11 @@ func poll_lan_upload_server() -> void:
 	var batch_json := str(_lan_server.call("PollLatestBatchJson")) if _lan_server.has_method("PollLatestBatchJson") else ""
 	if not batch_json.is_empty():
 		var was_mod_mode := _lan_is_mod_mode()
+		var was_open := _transfer_open
 		stop_lan_upload_server()
+		if not was_open:
+			show_toast("收到局域网上传，但窗口已关闭，请重新打开后再传。")
+			return
 		var parsed: Variant = JSON.parse_string(batch_json)
 		if parsed is Dictionary:
 			if was_mod_mode and has_method("present_mod_import_batch"):
@@ -1835,6 +1888,7 @@ static func _cleanup_temp_import_file(file_path: String) -> void:
 
 func _cleanup_ios_export_temp() -> void:
 	if not _ios_export_temp_dir.is_empty():
+		_SaveTransferArchive.unregister_active_transfer_path(_ios_export_temp_dir)
 		_SaveTransferArchive.remove_dir_recursive(_ios_export_temp_dir)
 		_ios_export_temp_dir = ""
 
@@ -1843,13 +1897,17 @@ func is_ios_picker_active() -> bool:
 	return not _ios_picker_mode.is_empty()
 
 
-func _reject_if_ios_picker_busy() -> bool:
+func _reject_if_ios_picker_busy(target_panel: String = "") -> bool:
 	if _ios_picker_mode == "abandoned":
 		poll_ios_file_picker()
 	if _ios_picker_mode.is_empty():
 		return false
-	if _transfer_status != null:
-		_transfer_status.text = "请先完成或取消当前系统文件选择。"
+	var msg := "请先完成或取消当前系统文件选择。"
+	var use_mods := target_panel == "mods" or (target_panel.is_empty() and _mods_open and not _transfer_open)
+	if use_mods and _mods_status_label != null:
+		_mods_status_label.text = msg
+	elif _transfer_status != null:
+		_transfer_status.text = msg
 	return true
 
 
@@ -2039,6 +2097,7 @@ func _export_via_ios_picker(mode: String, default_name: String) -> bool:
 	if bool(ios_picker.call("ExportFile", temp_path, default_name)):
 		_ios_picker_mode = "export"
 		_ios_export_temp_dir = temp_dir
+		_SaveTransferArchive.register_active_transfer_path(temp_dir)
 		if _transfer_status != null:
 			_transfer_status.text = "请在“文件”应用中选择导出保存位置..."
 		return true
@@ -2148,15 +2207,51 @@ func _refresh_android_export_options() -> void:
 
 func _cleanup_android_export_temp() -> void:
 	if not _android_export_temp_dir.is_empty():
+		_SaveTransferArchive.unregister_active_transfer_path(_android_export_temp_dir)
 		_SaveTransferArchive.remove_dir_recursive(_android_export_temp_dir)
 		_android_export_temp_dir = ""
 
 
+func _retire_active_android_export(token: int) -> void:
+	if not _android_export_temp_dir.is_empty():
+		var dir_path := _android_export_temp_dir
+		_android_retired_export_dirs.append(dir_path)
+		_android_retired_export_tokens.append({"token": token, "dir": dir_path})
+		_android_export_temp_dir = ""
+	_set_android_export_state(false, "save", 0)
+
+
 func _cleanup_retired_android_export_dirs() -> void:
+	_android_retired_export_tokens.clear()
 	while not _android_retired_export_dirs.is_empty():
 		var dir_path: String = _android_retired_export_dirs.pop_front()
 		if not dir_path.is_empty():
+			_SaveTransferArchive.unregister_active_transfer_path(dir_path)
 			_SaveTransferArchive.remove_dir_recursive(dir_path)
+
+
+func _pop_retired_android_export_dir(expected_token: int = -1) -> String:
+	if expected_token >= 0:
+		for i in range(_android_retired_export_tokens.size()):
+			var entry: Dictionary = _android_retired_export_tokens[i]
+			if int(entry.get("token", -1)) == expected_token:
+				var match_dir := str(entry.get("dir", ""))
+				_android_retired_export_tokens.remove_at(i)
+				var dir_idx := _android_retired_export_dirs.find(match_dir)
+				if dir_idx >= 0:
+					_android_retired_export_dirs.remove_at(dir_idx)
+				return match_dir
+		return ""
+	if not _android_retired_export_tokens.is_empty():
+		var oldest: Dictionary = _android_retired_export_tokens.pop_front()
+		var old_dir := str(oldest.get("dir", ""))
+		var old_idx := _android_retired_export_dirs.find(old_dir)
+		if old_idx >= 0:
+			_android_retired_export_dirs.remove_at(old_idx)
+		return old_dir
+	if not _android_retired_export_dirs.is_empty():
+		return _android_retired_export_dirs.pop_front()
+	return ""
 
 
 func _reject_if_android_export_busy() -> bool:
@@ -2223,9 +2318,21 @@ func _disconnect_android_export_signals() -> void:
 				importer.disconnect("import_failed", cb_imp_fail)
 
 
-func _set_android_export_state(in_flight: bool, kind: String = "") -> void:
+func _next_android_export_token() -> int:
+	_android_export_state_mutex.lock()
+	_android_export_seq += 1
+	var token := _android_export_seq
+	_android_export_state_mutex.unlock()
+	return token
+
+
+func _set_android_export_state(in_flight: bool, kind: String = "", token: int = -1) -> void:
 	_android_export_state_mutex.lock()
 	_android_export_in_flight = in_flight
+	if token >= 0:
+		_android_export_token = token
+	elif not in_flight:
+		_android_export_token = 0
 	if not kind.is_empty():
 		_android_export_kind = kind
 	elif not in_flight:
@@ -2238,15 +2345,16 @@ func _android_export_state_snapshot() -> Dictionary:
 	var snapshot := {
 		"in_flight": _android_export_in_flight,
 		"kind": _android_export_kind,
+		"token": _android_export_token,
 	}
 	_android_export_state_mutex.unlock()
 	return snapshot
 
 
-func _prepare_android_export_temp_file(format_id: String, default_name: String) -> String:
+func _prepare_android_export_temp_file(format_id: String, default_name: String, export_token: int = -1) -> String:
 	_cleanup_android_export_temp()
-	_android_export_seq += 1
-	var temp_dir := ProjectSettings.globalize_path("user://cache/transfer/android_export_%d_%d" % [Time.get_ticks_usec(), _android_export_seq])
+	var seq := export_token if export_token > 0 else _next_android_export_token()
+	var temp_dir := ProjectSettings.globalize_path("user://cache/transfer/android_export_%d_%d" % [Time.get_ticks_usec(), seq])
 	DirAccess.make_dir_recursive_absolute(temp_dir)
 	var temp_path := temp_dir.path_join(default_name)
 	var export_ok := bool(Callable(self, "_execute_single_export").call(_export_slot, format_id, temp_path, false)) \
@@ -2258,6 +2366,7 @@ func _prepare_android_export_temp_file(format_id: String, default_name: String) 
 			_transfer_status.text = "导出失败：未能生成待导出文件。"
 		return ""
 	_android_export_temp_dir = temp_dir
+	_SaveTransferArchive.register_active_transfer_path(temp_dir)
 	return temp_path
 
 
@@ -2271,15 +2380,16 @@ func _execute_android_sharesheet_export() -> void:
 		return
 	_connect_android_export_signals(android_importer)
 	var default_name := _pending_android_export_name
-	var temp_path := _prepare_android_export_temp_file(_export_format_id, default_name)
+	var token := _next_android_export_token()
+	var temp_path := _prepare_android_export_temp_file(_export_format_id, default_name, token)
 	if temp_path.is_empty():
 		return
-	_set_android_export_state(true, "save")
+	_set_android_export_state(true, "save", token)
 	if bool(android_importer.call("export_via_sharesheet", temp_path, default_name, "分享存档：%s" % default_name)):
 		if _transfer_status != null:
 			_transfer_status.text = "正在调起系统分享面板..."
 	else:
-		_set_android_export_state(false, "save")
+		_set_android_export_state(false, "save", 0)
 		_cleanup_android_export_temp()
 		if _transfer_status != null:
 			_transfer_status.text = "无法打开系统分享面板，请尝试「保存到手机目录」或「局域网扫码传档」。"
@@ -2300,15 +2410,16 @@ func _execute_android_local_export() -> void:
 	var android_importer := _get_android_importer()
 	if _android_plugin_can_call(android_importer, "export_to_local_storage"):
 		_connect_android_export_signals(android_importer)
-		var temp_path := _prepare_android_export_temp_file(_export_format_id, default_name)
+		var token := _next_android_export_token()
+		var temp_path := _prepare_android_export_temp_file(_export_format_id, default_name, token)
 		if temp_path.is_empty():
 			return
-		_set_android_export_state(true, "save")
+		_set_android_export_state(true, "save", token)
 		if bool(android_importer.call("export_to_local_storage", temp_path, default_name)):
 			if _transfer_status != null:
 				_transfer_status.text = "请在系统文件管理器中选择保存目录..."
 		else:
-			_set_android_export_state(false, "save")
+			_set_android_export_state(false, "save", 0)
 			_cleanup_android_export_temp()
 			if _transfer_status != null:
 				_transfer_status.text = "无法调起系统目录保存，请尝试「局域网扫码传档」。"
@@ -2352,10 +2463,11 @@ func _share_exported_file_locked(source_path: String, display_name: String, choo
 		if not _android_plugin_can_call(android_importer, "export_via_sharesheet"):
 			return false
 		_connect_android_export_signals(android_importer)
-		_set_android_export_state(true, export_kind)
+		var token := _next_android_export_token()
+		_set_android_export_state(true, export_kind, token)
 		if bool(android_importer.call("export_via_sharesheet", source_path, display_name, chooser_title)):
 			return true
-		_set_android_export_state(false, "save")
+		_set_android_export_state(false, "save", 0)
 		return false
 	if _is_ios_platform():
 		if _reject_if_ios_picker_busy():
@@ -2370,46 +2482,55 @@ func _share_exported_file_locked(source_path: String, display_name: String, choo
 
 
 func _on_android_save_exported(detail: String) -> void:
-	var snapshot := _android_export_state_snapshot()
-	if not _android_retired_export_dirs.is_empty() and bool(snapshot.get("in_flight", false)) and not _android_export_temp_dir.is_empty():
-		var retired_dir: String = _android_retired_export_dirs.pop_front()
-		if not retired_dir.is_empty():
-			_SaveTransferArchive.remove_dir_recursive(retired_dir)
-		return
-	var kind := str(snapshot.get("kind", "save"))
-	_set_android_export_state(false, "save")
-	_cleanup_android_export_temp()
-	_cleanup_retired_android_export_dirs()
-	if kind == "diagnostics":
-		show_toast("诊断日志已调起系统分享")
-		return
-	if not _transfer_open:
-		return
-	_set_transfer_view("main")
-	if _transfer_status != null:
-		var clean_detail := detail.strip_edges()
-		_transfer_status.text = "导出成功：%s" % clean_detail if not clean_detail.is_empty() else "存档导出成功。"
-	show_toast("存档导出成功")
+	_handle_android_export_callback(true, detail, -1)
 
 
 func _on_android_save_export_failed(reason: String) -> void:
+	_handle_android_export_callback(false, reason, -1)
+
+
+func _on_android_save_exported_for_token(token: int, detail: String) -> void:
+	_handle_android_export_callback(true, detail, token)
+
+
+func _on_android_save_export_failed_for_token(token: int, reason: String) -> void:
+	_handle_android_export_callback(false, reason, token)
+
+
+func _handle_android_export_callback(succeeded: bool, message: String, callback_token: int) -> void:
 	var snapshot := _android_export_state_snapshot()
-	if not _android_retired_export_dirs.is_empty() and bool(snapshot.get("in_flight", false)) and not _android_export_temp_dir.is_empty():
-		var retired_dir: String = _android_retired_export_dirs.pop_front()
-		if not retired_dir.is_empty():
-			_SaveTransferArchive.remove_dir_recursive(retired_dir)
+	var active_in_flight := bool(snapshot.get("in_flight", false))
+	var active_token := int(snapshot.get("token", 0))
+	if callback_token > 0 and callback_token != active_token:
+		var stale_dir := _pop_retired_android_export_dir(callback_token)
+		if not stale_dir.is_empty():
+			_SaveTransferArchive.unregister_active_transfer_path(stale_dir)
+			_SaveTransferArchive.remove_dir_recursive(stale_dir)
 		return
+	if callback_token < 0 and (not _android_retired_export_tokens.is_empty() or not _android_retired_export_dirs.is_empty()):
+		if active_in_flight and not _android_export_temp_dir.is_empty():
+			var retired_dir := _pop_retired_android_export_dir(-1)
+			if not retired_dir.is_empty():
+				_SaveTransferArchive.unregister_active_transfer_path(retired_dir)
+				_SaveTransferArchive.remove_dir_recursive(retired_dir)
+			return
 	var kind := str(snapshot.get("kind", "save"))
-	_set_android_export_state(false, "save")
+	_set_android_export_state(false, "save", 0)
 	_cleanup_android_export_temp()
 	_cleanup_retired_android_export_dirs()
 	if kind == "diagnostics":
-		show_toast("诊断日志已复制到剪贴板")
+		show_toast("诊断日志已调起系统分享" if succeeded else "诊断日志已复制到剪贴板")
 		return
 	if not _transfer_open:
 		return
-	if _transfer_status != null:
-		var clean_reason := reason.strip_edges()
+	if succeeded:
+		_set_transfer_view("main")
+		if _transfer_status != null:
+			var clean_detail := message.strip_edges()
+			_transfer_status.text = "导出成功：%s" % clean_detail if not clean_detail.is_empty() else "存档导出成功。"
+		show_toast("存档导出成功")
+	elif _transfer_status != null:
+		var clean_reason := message.strip_edges()
 		_transfer_status.text = "导出未完成：%s" % clean_reason if not clean_reason.is_empty() else "导出失败，请重试或使用「局域网扫码传档」。"
 
 

@@ -15,6 +15,7 @@ internal static class WolfProjectParser
     private const uint MaxRows = 100_000;
     private const uint MaxEntries = 100_000;
     private const uint MaxNameBytes = 4096;
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
     internal sealed class ProjectType
     {
@@ -130,7 +131,14 @@ internal static class WolfProjectParser
         int start = at + 4;
         int count = (int)length;
         if (data[start + count - 1] != 0) return false;
-        name = Encoding.UTF8.GetString(data, start, count - 1);
+        try
+        {
+            name = StrictUtf8.GetString(data, start, count - 1);
+        }
+        catch (DecoderFallbackException)
+        {
+            return false;
+        }
         next = start + count;
         return true;
     }

@@ -161,8 +161,36 @@ class EmpiricalBlankTracker extends RefCounted:
 			return false
 		return true
 
+static func _env_value(upper_name: String, legacy_name: String) -> String:
+	var val := OS.get_environment(upper_name)
+	if not val.is_empty():
+		return val
+	return OS.get_environment(legacy_name)
+
+
+func _invalidate_slot_thumbnails(slot: int) -> void:
+	if assets == null or slot <= 0:
+		return
+	for ext in [".jpg", ".png", ".bmp"]:
+		assets.invalidate_path("Save/save%d%s" % [slot, ext])
+		assets.invalidate_path("save/save%d%s" % [slot, ext])
+
+
+func _invalidate_thumbnail_file(logical: String, file_name: String) -> void:
+	if assets == null:
+		return
+	if not logical.is_empty():
+		assets.invalidate_path(logical)
+	if not file_name.is_empty():
+		assets.invalidate_path("Save/" + file_name)
+		assets.invalidate_path("save/" + file_name)
+		var slot := _SaveTransferArchive.thumbnail_slot_from_name(file_name)
+		if slot > 0:
+			_invalidate_slot_thumbnails(slot)
+
+
 var PROF := {}
-var _profile_enabled := OS.get_environment("LWSMF_PROFILE") == "1" or OS.get_environment("LWsmf_PROFILE") == "1"
+var _profile_enabled := _env_value("LWSMF_PROFILE", "LWsmf_PROFILE") == "1"
 var dropped_steps: int = 0
 var _mobile_heartbeat_timer: float = 0.0
 var _low_memory_events: int = 0
@@ -625,7 +653,7 @@ func _probe_shift_key_held() -> bool:
 func _is_force_safe_boot_requested() -> bool:
 	if _force_safe_boot_override >= 0:
 		return _force_safe_boot_override == 1
-	if OS.get_environment("LWSMF_SAFE_BOOT") == "1":
+	if _env_value("LWSMF_SAFE_BOOT", "LWsmf_SAFE_BOOT") == "1":
 		return true
 	return _startup_shift_held or _probe_shift_key_held()
 
@@ -842,7 +870,7 @@ func _can_idle_throttle(allow_headless: bool = false) -> bool:
 		return false
 	if auto_advance or (session != null and session.ScriptedInput):
 		return false
-	if OS.get_environment("LWsmf_PERF_STRICT") == "1":
+	if _env_value("LWSMF_PERF_STRICT", "LWsmf_PERF_STRICT") == "1":
 		return false
 	if not _idle_throttle_active and not allow_headless and Engine.max_fps == 0 \
 			and (_prefs == null or not _prefs.uses_managed_frame_pacing()):
@@ -1941,7 +1969,7 @@ func _transition_target_alpha() -> float:
 func _on_effect(kind: int, duration: int, args: Array) -> void:
 	_flush_pending_pictures()
 	if not stage.effect(kind, duration, args):
-		if OS.get_environment("LWsmf_TRACE_EFFECTS") == "1":
+		if _env_value("LWSMF_TRACE_EFFECTS", "LWsmf_TRACE_EFFECTS") == "1":
 			status("effect kind=%d duration=%d (no target)" % [kind, duration])
 
 
@@ -2039,9 +2067,7 @@ func _handle_save_thumbnail_request(kind: int, path: String, refresh_slot: int) 
 					if raw_delete_error != OK:
 						status("save thumbnail delete failed: %s" % error_string(raw_delete_error))
 						return
-			if assets != null:
-				assets.invalidate_path(logical)
-				assets.invalidate_path("save/" + file_name)
+			_invalidate_thumbnail_file(logical, file_name)
 			status("save thumbnail deleted: %s" % file_name)
 
 
@@ -2090,9 +2116,7 @@ func _on_thumbnail_write_completed(
 	if not ok:
 		status("save thumbnail failed: %s" % file_name)
 		return
-	if assets != null:
-		assets.invalidate_path(logical)
-		assets.invalidate_path("save/" + file_name)
+	_invalidate_thumbnail_file(logical, file_name)
 	if refresh_slot > 0 and session != null and _save_load_ui_active():
 		session.RefreshSaveUiForSlot(refresh_slot)
 	status("save thumbnail written: %s" % file_name)
@@ -2418,7 +2442,7 @@ func _on_map_cell_hovered(_cell: Vector2i) -> void:
 func _on_session_hud(x: int, y: int, text: String) -> void:
 	if map_view != null and map_view.visible:
 		map_view.set_leader_cell(Vector2i(x, y))
-	status(text, OS.get_environment("LWsmf_VERBOSE_HUD") != "1")
+	status(text, _env_value("LWSMF_VERBOSE_HUD", "LWsmf_VERBOSE_HUD") != "1")
 
 
 func _on_session_map(map_id: int, leader_x: int, leader_y: int) -> void:
@@ -3713,8 +3737,8 @@ func _apply_safe_area() -> void:
 		message.set_bottom_safe_inset(bottom_inset)
 
 
-static func safe_area_insets(win_size: Vector2i, safe: Rect2i, base: Vector2i, integer_stretch: bool = false) -> Dictionary:
-	return _DisplayAndHotkeyPrefs.safe_area_insets(win_size, safe, base, integer_stretch)
+static func safe_area_insets(win_size: Vector2i, safe: Rect2i, base: Vector2i, integer_stretch: bool = false, win_pos: Vector2i = Vector2i.ZERO) -> Dictionary:
+	return _DisplayAndHotkeyPrefs.safe_area_insets(win_size, safe, base, integer_stretch, win_pos)
 
 
 func _compute_drawer_tab_context(save_ui: bool) -> String:
@@ -4571,7 +4595,7 @@ func _on_save_transfer_imported(_count: int) -> void:
 		session.InvalidateSaveCache()
 	if assets != null:
 		for slot in range(1, 100):
-			assets.invalidate_path("Save/save%d.jpg" % slot)
+			_invalidate_slot_thumbnails(slot)
 
 
 func _on_save_transfer_closed() -> void:
@@ -5057,8 +5081,7 @@ func _on_save_slot_save_requested(slot: int, _pointer_pos: Vector2, _is_pointer:
 	if ok:
 		var thumb_logical := "Save/save%d.jpg" % slot
 		_handle_save_thumbnail_request(0, thumb_logical, slot)
-		if assets != null:
-			assets.invalidate_path(thumb_logical)
+		_invalidate_slot_thumbnails(slot)
 		session.RefreshSaveUiForSlot(slot)
 		_show_toast("已保存至存档槽 %02d" % slot)
 	else:
@@ -5086,10 +5109,7 @@ func _on_save_slot_delete_requested(slot: int) -> void:
 		return
 	flush_pending_thumbnail_tasks()
 	var deleted: bool = bool(session.DeleteSlot(slot, true))
-	if assets != null:
-		for ext in [".jpg", ".png", ".bmp"]:
-			assets.invalidate_path("Save/save%d%s" % [slot, ext])
-			assets.invalidate_path("save/save%d%s" % [slot, ext])
+	_invalidate_slot_thumbnails(slot)
 	if deleted:
 		_show_toast("已删除存档槽 %02d" % slot)
 		status("deleted save slot %02d" % slot)

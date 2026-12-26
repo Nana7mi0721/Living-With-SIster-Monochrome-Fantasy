@@ -350,19 +350,21 @@ static func integer_scale_fits(window_size: Vector2i, base_size: Vector2i) -> bo
 
 ## Display safe-area insets in design pixels. Under aspect keep the content is centred
 ## with letterbox bars, so only the part of the cutout that overlaps the content counts.
-static func safe_area_insets(win_size: Vector2i, safe: Rect2i, base: Vector2i, integer_stretch: bool = false) -> Dictionary:
+static func safe_area_insets(win_size: Vector2i, safe: Rect2i, base: Vector2i, integer_stretch: bool = false, win_pos: Vector2i = Vector2i.ZERO) -> Dictionary:
 	if win_size.x <= 0 or win_size.y <= 0 or base.x <= 0 or base.y <= 0:
 		return {}
+	# Translate display-space safe rect into window-local coordinates.
+	var local_safe := Rect2i(safe.position - win_pos, safe.size)
 	var ratio := minf(float(win_size.x) / float(base.x), float(win_size.y) / float(base.y))
 	if integer_stretch and ratio >= 1.0:
 		ratio = floorf(ratio)
 	var bar_x := maxf(0.0, (float(win_size.x) - float(base.x) * ratio) * 0.5)
 	var bar_y := maxf(0.0, (float(win_size.y) - float(base.y) * ratio) * 0.5)
 	return {
-		"left": maxf(0.0, float(safe.position.x) - bar_x) / ratio,
-		"top": maxf(0.0, float(safe.position.y) - bar_y) / ratio,
-		"right": maxf(0.0, float(win_size.x - safe.end.x) - bar_x) / ratio,
-		"bottom": maxf(0.0, float(win_size.y - safe.end.y) - bar_y) / ratio,
+		"left": maxf(0.0, float(local_safe.position.x) - bar_x) / ratio,
+		"top": maxf(0.0, float(local_safe.position.y) - bar_y) / ratio,
+		"right": maxf(0.0, float(win_size.x - local_safe.end.x) - bar_x) / ratio,
+		"bottom": maxf(0.0, float(win_size.y - local_safe.end.y) - bar_y) / ratio,
 	}
 
 
@@ -999,6 +1001,7 @@ func apply_safe_area(host: Node, overlays: Control) -> Dictionary:
 	if is_headless():
 		overlays.apply_safe_area({})
 		return {}
+	var win_pos := DisplayServer.window_get_position()
 	var win_size := DisplayServer.window_get_size()
 	var safe := DisplayServer.get_display_safe_area()
 	last_safe_area = safe
@@ -1012,7 +1015,7 @@ func apply_safe_area(host: Node, overlays: Control) -> Dictionary:
 		if win.content_scale_size.x > 0 and win.content_scale_size.y > 0:
 			base = win.content_scale_size
 		integer_stretch = win.content_scale_stretch == Window.CONTENT_SCALE_STRETCH_INTEGER
-	var insets := safe_area_insets(win_size, safe, base, integer_stretch)
+	var insets := safe_area_insets(win_size, safe, base, integer_stretch, win_pos)
 	overlays.apply_safe_area(insets)
 	return insets
 

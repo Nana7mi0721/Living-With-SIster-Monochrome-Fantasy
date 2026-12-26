@@ -346,34 +346,247 @@ public sealed class SaveState
     public SavedInputState? InputState { get; set; }
 
     /// <summary>
-    /// Shallow-clones the save header and copies every collection mutated by post-load
-    /// normalization (<c>Vars</c>, <c>Pictures</c>, and <c>SelfVars</c> entries) so loading
-    /// a cached slot never mutates the read-cache snapshot.
+    /// Deep-copies all mutable collections and nested objects so post-load normalization
+    /// and runtime mutations never pollute cached slot snapshots.
     /// </summary>
     internal SaveState CloneForLoadMutation()
     {
         var copy = (SaveState)MemberwiseClone();
         copy.Vars = Vars != null ? new List<int>(Vars) : new List<int>();
-        copy.Pictures = Pictures != null ? new List<SavedPicture>(Pictures) : new List<SavedPicture>();
-        var clonedSelf = new List<EventSelfVars>(SelfVars?.Count ?? 0);
-        if (SelfVars != null)
-        {
-            for (int i = 0; i < SelfVars.Count; i++)
+        copy.StrVars = StrVars != null ? new List<string>(StrVars) : new List<string>();
+        copy.SysVars = SysVars != null ? new List<int>(SysVars) : new List<int>();
+        copy.SysStrVars = SysStrVars != null ? new List<string>(SysStrVars) : new List<string>();
+        copy.SelfVars = CloneSelfVarsList(SelfVars);
+        copy.CommonSelf = CloneSelfVarsList(CommonSelf);
+        copy.MapEvents = CloneMapEvents(MapEvents);
+        copy.Instances = CloneInstances(Instances);
+        copy.Pictures = ClonePictures(Pictures);
+        copy.Audio = CloneAudioList(Audio);
+        copy.Dialogue = Dialogue != null
+            ? new SavedDialogue
             {
-                EventSelfVars? bank = SelfVars[i];
-                if (bank == null) continue;
-                clonedSelf.Add(new EventSelfVars
+                Message = Dialogue.Message,
+                Choices = Dialogue.Choices != null ? new List<string>(Dialogue.Choices) : new List<string>(),
+                AllowCancel = Dialogue.AllowCancel,
+            }
+            : null;
+        copy.DbOverlays = CloneDbOverlays(DbOverlays);
+        copy.Part1BitmapWords = Part1BitmapWords != null ? (uint[])Part1BitmapWords.Clone() : null;
+        copy.LossManifest = LossManifest != null
+            ? new SaveLossManifest
+            {
+                Categories = LossManifest.Categories != null ? new List<string>(LossManifest.Categories) : new List<string>(),
+                Details = LossManifest.Details != null ? new List<string>(LossManifest.Details) : new List<string>(),
+            }
+            : null;
+        copy.InputState = InputState != null
+            ? new SavedInputState
+            {
+                BasicMoveDeny = InputState.BasicMoveDeny,
+                BasicAllDeny = InputState.BasicAllDeny,
+                DeviceDeny = InputState.DeviceDeny,
+                AutoKeys = InputState.AutoKeys,
+                AutoKeysTtl = InputState.AutoKeysTtl,
+            }
+            : null;
+        return copy;
+    }
+
+    private static EventSelfVars CloneSelfVars(EventSelfVars? bank)
+    {
+        if (bank == null) return new EventSelfVars();
+        return new EventSelfVars
+        {
+            Id = bank.Id,
+            Nums = bank.Nums is { Length: > 0 } ? (int[])bank.Nums.Clone() : Array.Empty<int>(),
+            Strings = bank.Strings is { Length: > 0 } ? (string[])bank.Strings.Clone() : Array.Empty<string>(),
+            NumMap = bank.NumMap != null ? new Dictionary<int, int>(bank.NumMap) : null,
+            StrMap = bank.StrMap != null ? new Dictionary<int, string>(bank.StrMap) : null,
+        };
+    }
+
+    private static List<EventSelfVars> CloneSelfVarsList(List<EventSelfVars>? source)
+    {
+        var result = new List<EventSelfVars>(source?.Count ?? 0);
+        if (source == null) return result;
+        for (int i = 0; i < source.Count; i++)
+        {
+            if (source[i] == null) continue;
+            result.Add(CloneSelfVars(source[i]));
+        }
+        return result;
+    }
+
+    private static List<SavedMapEvent> CloneMapEvents(List<SavedMapEvent>? source)
+    {
+        var result = new List<SavedMapEvent>(source?.Count ?? 0);
+        if (source == null) return result;
+        for (int i = 0; i < source.Count; i++)
+        {
+            SavedMapEvent? ev = source[i];
+            if (ev == null) continue;
+            result.Add(new SavedMapEvent
+            {
+                Id = ev.Id,
+                Active = ev.Active,
+                InstanceId = ev.InstanceId,
+                Runs = ev.Runs,
+                Starts = ev.Starts,
+                StartsOnPage = ev.StartsOnPage,
+                Self = CloneSelfVars(ev.Self),
+            });
+        }
+        return result;
+    }
+
+    private static List<SavedInstance> CloneInstances(List<SavedInstance>? source)
+    {
+        var result = new List<SavedInstance>(source?.Count ?? 0);
+        if (source == null) return result;
+        for (int i = 0; i < source.Count; i++)
+        {
+            SavedInstance? inst = source[i];
+            if (inst == null) continue;
+            var loops = new List<SavedLoop>(inst.Loops?.Count ?? 0);
+            if (inst.Loops != null)
+            {
+                for (int j = 0; j < inst.Loops.Count; j++)
                 {
-                    Id = bank.Id,
-                    Nums = bank.Nums is { Length: > 0 } ? (int[])bank.Nums.Clone() : Array.Empty<int>(),
-                    Strings = bank.Strings is { Length: > 0 } ? (string[])bank.Strings.Clone() : Array.Empty<string>(),
-                    NumMap = bank.NumMap != null ? new Dictionary<int, int>(bank.NumMap) : null,
-                    StrMap = bank.StrMap != null ? new Dictionary<int, string>(bank.StrMap) : null,
+                    SavedLoop? loop = inst.Loops[j];
+                    if (loop == null) continue;
+                    loops.Add(new SavedLoop { Block = loop.Block, Remaining = loop.Remaining });
+                }
+            }
+            result.Add(new SavedInstance
+            {
+                Id = inst.Id,
+                ParentId = inst.ParentId,
+                EventId = inst.EventId,
+                Pc = inst.Pc,
+                ReturnTo = inst.ReturnTo,
+                Kind = inst.Kind,
+                Page = inst.Page,
+                IsParallel = inst.IsParallel,
+                WaitKind = inst.WaitKind,
+                WaitFrames = inst.WaitFrames,
+                WaitBlock = inst.WaitBlock,
+                WaitChild = inst.WaitChild,
+                WaitKeyTarget = inst.WaitKeyTarget,
+                WaitKeyMask = inst.WaitKeyMask,
+                Loops = loops,
+                Self = CloneSelfVars(inst.Self),
+                SelfPolicy = inst.SelfPolicy,
+            });
+        }
+        return result;
+    }
+
+    private static List<SavedPicture> ClonePictures(List<SavedPicture>? source)
+    {
+        var result = new List<SavedPicture>(source?.Count ?? 0);
+        if (source == null) return result;
+        for (int i = 0; i < source.Count; i++)
+        {
+            SavedPicture? pic = source[i];
+            if (pic == null) continue;
+            result.Add(new SavedPicture
+            {
+                Number = pic.Number,
+                Kind = pic.Kind,
+                Action = pic.Action,
+                File = pic.File,
+                Text = pic.Text,
+                Args = pic.Args != null ? new List<int>(pic.Args) : new List<int>(),
+                Anchor = pic.Anchor,
+                Flags = pic.Flags != null ? new Dictionary<string, int>(pic.Flags) : null,
+                Animate = pic.Animate != null ? new List<int>(pic.Animate) : null,
+                Effects290 = pic.Effects290?.Clone(),
+                RollbackEffects290 = pic.RollbackEffects290,
+            });
+        }
+        return result;
+    }
+
+    private static List<SavedAudio> CloneAudioList(List<SavedAudio>? source)
+    {
+        var result = new List<SavedAudio>(source?.Count ?? 0);
+        if (source == null) return result;
+        for (int i = 0; i < source.Count; i++)
+        {
+            SavedAudio? audio = source[i];
+            if (audio == null) continue;
+            result.Add(new SavedAudio
+            {
+                Channel = audio.Channel,
+                File = audio.File,
+                Volume = audio.Volume,
+                Loop = audio.Loop,
+                LoopPoint = audio.LoopPoint,
+                Tempo = audio.Tempo,
+                PositionMs = audio.PositionMs,
+            });
+        }
+        return result;
+    }
+
+    private static SavedDbOverlays? CloneDbOverlays(SavedDbOverlays? source)
+    {
+        if (source == null) return null;
+        var rowCounts = new List<SavedDbRowCount>(source.RowCounts?.Count ?? 0);
+        if (source.RowCounts != null)
+        {
+            for (int i = 0; i < source.RowCounts.Count; i++)
+            {
+                SavedDbRowCount? rc = source.RowCounts[i];
+                if (rc == null) continue;
+                rowCounts.Add(new SavedDbRowCount
+                {
+                    Container = rc.Container,
+                    Type = rc.Type,
+                    Count = rc.Count,
                 });
             }
         }
-        copy.SelfVars = clonedSelf;
-        return copy;
+        var nums = new List<SavedDbNumCell>(source.Nums?.Count ?? 0);
+        if (source.Nums != null)
+        {
+            for (int i = 0; i < source.Nums.Count; i++)
+            {
+                SavedDbNumCell? cell = source.Nums[i];
+                if (cell == null) continue;
+                nums.Add(new SavedDbNumCell
+                {
+                    Container = cell.Container,
+                    Type = cell.Type,
+                    Row = cell.Row,
+                    Column = cell.Column,
+                    Value = cell.Value,
+                });
+            }
+        }
+        var texts = new List<SavedDbTextCell>(source.Texts?.Count ?? 0);
+        if (source.Texts != null)
+        {
+            for (int i = 0; i < source.Texts.Count; i++)
+            {
+                SavedDbTextCell? cell = source.Texts[i];
+                if (cell == null) continue;
+                texts.Add(new SavedDbTextCell
+                {
+                    Container = cell.Container,
+                    Type = cell.Type,
+                    Row = cell.Row,
+                    Column = cell.Column,
+                    Value = cell.Value,
+                });
+            }
+        }
+        return new SavedDbOverlays
+        {
+            RowCounts = rowCounts,
+            Nums = nums,
+            Texts = texts,
+        };
     }
 }
 

@@ -21,28 +21,38 @@ var _blend_materials: Dictionary = {}  # blend mode -> shared Material
 ## framebuffer (transparent), while 290 kind=5 (BLINK) or kind=1 (COLOR_CORRECT) raises RGB
 ## cleanly from 0 upward.
 func tone_color(state: Dictionary) -> Color:
-	var tone: Array = state.get("tone", [100, 100, 100])
-	var corr: Array = state.get("color_corr", [0, 0, 0])
+	var raw_tone: Variant = state.get("tone", [100, 100, 100])
+	var tone: Array = raw_tone as Array if raw_tone is Array else [100, 100, 100]
+	var raw_corr: Variant = state.get("color_corr", [0, 0, 0])
+	var corr: Array = raw_corr as Array if raw_corr is Array else [0, 0, 0]
 	var out := Color(1, 1, 1, 1)
 	for channel in 3:
-		var base := clampi(int(tone[channel]) + int(corr[channel]), 0, 200)
+		var t_val := int(tone[channel]) if channel < tone.size() else 100
+		var c_val := int(corr[channel]) if channel < corr.size() else 0
+		var base := clampi(t_val + c_val, 0, 200)
 		var value := clampi((base * 255 + 50) / 100, 0, 510)
-		for effect in state.get("effects", []):
+		var raw_effects: Variant = state.get("effects", [])
+		var effects_arr: Array = raw_effects as Array if raw_effects is Array else []
+		for effect in effects_arr:
+			if not (effect is Dictionary):
+				continue
 			var fx: Dictionary = effect
 			var duration := maxi(1, int(fx.get("duration", 1)))
 			var age := int(fx.get("age", 0))
-			var target: Array = fx.get("target", [0, 0, 0])
+			var raw_target: Variant = fx.get("target", [0, 0, 0])
+			var target: Array = raw_target as Array if raw_target is Array else [0, 0, 0]
+			var target_val := int(target[channel]) if channel < target.size() else 0
 			if int(fx.get("kind", 0)) == 5:
 				# Symmetric 2*duration triangle wave (0 -> 1 -> 0) for smooth BLINK pulsing.
 				var cycle := duration * 2
 				var pos := age % cycle
 				var dist := pos if pos <= duration else cycle - pos
 				var wave := float(dist) / float(duration)
-				var blink := float(base) + float(target[channel]) * wave
+				var blink := float(base) + float(target_val) * wave
 				value = clampi(int(round(blink * 2.55)), 0, 510)
 			else:
 				var phase := mini(age, duration)
-				var from_value := 100 + int(target[channel])
+				var from_value := 100 + target_val
 				var numerator := from_value * (duration - phase) + 100 * phase
 				var denominator := 100 * duration
 				value = int((value * numerator + denominator / 2) / denominator)
@@ -94,7 +104,8 @@ static func has_visible_tone_effect(state: Dictionary) -> bool:
 static func sync_zero_tone_visibility(state: Dictionary) -> void:
 	if not bool(state.get("zero_tone_hidden", false)):
 		return
-	var corr: Array = state.get("color_corr", [0, 0, 0])
+	var raw_corr: Variant = state.get("color_corr", [0, 0, 0])
+	var corr: Array = raw_corr as Array if raw_corr is Array else [0, 0, 0]
 	var has_pos_corr := corr.size() >= 3 and (int(corr[0]) > 0 or int(corr[1]) > 0 or int(corr[2]) > 0)
 	state["hidden"] = not (has_pos_corr or has_visible_tone_effect(state))
 
@@ -221,14 +232,21 @@ func tick_effects(state: Dictionary) -> void:
 
 
 static func effect_offset(state: Dictionary) -> Vector2:
-	var shift: Array = state.get("shift", [0, 0])
-	var offset := Vector2(float(shift[0]), float(shift[1]))
+	var raw_shift: Variant = state.get("shift", [0, 0])
+	var shift: Array = raw_shift as Array if raw_shift is Array else [0, 0]
+	var sx := float(shift[0]) if shift.size() > 0 else 0.0
+	var sy := float(shift[1]) if shift.size() > 1 else 0.0
+	var offset := Vector2(sx, sy)
 	var shake: Variant = state.get("shake", null)
-	if shake != null:
-		var period := maxi(1, int(shake.get("period", 1)))
-		var sign := 1.0 if (int(shake.get("elapsed", 0)) / period) % 2 == 0 else -1.0
-		var raw: Array = shake.get("offset", [0, 0])
-		offset += Vector2(float(raw[0]) * sign, float(raw[1]) * sign)
+	if shake is Dictionary:
+		var sh: Dictionary = shake
+		var period := maxi(1, int(sh.get("period", 1)))
+		var sign := 1.0 if (int(sh.get("elapsed", 0)) / period) % 2 == 0 else -1.0
+		var raw_off: Variant = sh.get("offset", [0, 0])
+		var raw: Array = raw_off as Array if raw_off is Array else [0, 0]
+		var rx := float(raw[0]) if raw.size() > 0 else 0.0
+		var ry := float(raw[1]) if raw.size() > 1 else 0.0
+		offset += Vector2(rx * sign, ry * sign)
 	return offset
 
 
@@ -269,7 +287,7 @@ static func zoom_percent(zoom: Variant) -> float:
 
 
 static func breath_growth(breath: Variant) -> Vector2:
-	if breath == null:
+	if not (breath is Dictionary):
 		return Vector2.ZERO
 	var b: Dictionary = breath
 	var period := maxi(1, int(b.get("period", 1)))
@@ -277,6 +295,9 @@ static func breath_growth(breath: Variant) -> Vector2:
 	var phase := int(b.get("elapsed", 0)) % (period + rest)
 	if phase >= period:
 		return Vector2.ZERO
-	var amp: Array = b.get("amp", [0, 0])
+	var raw_amp: Variant = b.get("amp", [0, 0])
+	var amp: Array = raw_amp as Array if raw_amp is Array else [0, 0]
+	var ax := float(amp[0]) if amp.size() > 0 else 0.0
+	var ay := float(amp[1]) if amp.size() > 1 else 0.0
 	var t := sin(PI * float(phase) / float(period))
-	return Vector2(float(amp[0]) * t, float(amp[1]) * t)
+	return Vector2(ax * t, ay * t)

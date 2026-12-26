@@ -203,7 +203,9 @@ var _pending_android_export_name := ""
 var _pending_android_export_filters: PackedStringArray = PackedStringArray()
 var _android_export_temp_dir := ""
 var _android_retired_export_dirs: Array[String] = []
+var _android_retired_export_tokens: Array[Dictionary] = []
 var _android_export_seq: int = 0
+var _android_export_token: int = 0
 var _android_export_in_flight := false
 var _android_export_kind := "save"
 var _pending_import_path := ""
@@ -349,7 +351,9 @@ var _mods_confirm_mod_name := ""
 var _pending_picker_owner := ""
 var _safe_boot_root: Control
 var _safe_boot_body_label: Label
+var _safe_boot_ok_btn: Button
 var _safe_boot_open := false
+var _centered_modal_shells: Array[Dictionary] = []
 var _bg_resume_banner: PanelContainer
 var _bg_resume_continue_btn: Button
 var _bg_resume_dismiss_btn: Button
@@ -799,6 +803,8 @@ func open_backlog() -> void:
 	_backlog_root.visible = true
 	_backlog_open = true
 	_backlog_scroll.set_deferred("scroll_vertical", 2147483647)
+	if not _touch_ui_enabled and _backlog_close_btn != null and is_inside_tree():
+		_backlog_close_btn.grab_focus()
 
 
 func close_backlog() -> void:
@@ -1336,7 +1342,48 @@ func apply_safe_area(insets: Dictionary) -> void:
 	_layout_save_page_bar()
 	_layout_bg_resume_banner()
 	_layout_drawer()
+	_layout_centered_modals()
 	_layout_settings_modal()
+
+
+func _canvas_size() -> Vector2:
+	if is_inside_tree() and get_viewport() != null:
+		var vr := get_viewport_rect().size
+		if vr.x > 0.0 and vr.y > 0.0:
+			return vr
+	return Vector2(1024.0, 576.0)
+
+
+func _layout_centered_modal(panel: PanelContainer, desired_half_size: Vector2) -> void:
+	if panel == null or not is_instance_valid(panel):
+		return
+	var canvas := _canvas_size()
+	var left_inset := float(_safe_insets.get("left", 0.0))
+	var top_inset := float(_safe_insets.get("top", 0.0))
+	var right_inset := float(_safe_insets.get("right", 0.0))
+	var bottom_inset := float(_safe_insets.get("bottom", 0.0))
+	var safe_w := maxf(240.0, canvas.x - left_inset - right_inset)
+	var safe_h := maxf(180.0, canvas.y - top_inset - bottom_inset)
+	var margin_x := 16.0 if safe_w > 280.0 else 4.0
+	var margin_y := 16.0 if safe_h > 220.0 else 4.0
+	var panel_w := minf(desired_half_size.x * 2.0, maxf(220.0, safe_w - margin_x))
+	var panel_h := minf(desired_half_size.y * 2.0, maxf(160.0, safe_h - margin_y))
+	panel.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	panel.position = Vector2(
+		clampf(left_inset + (safe_w - panel_w) * 0.5, left_inset, maxf(left_inset, canvas.x - right_inset - panel_w)),
+		clampf(top_inset + (safe_h - panel_h) * 0.5, top_inset, maxf(top_inset, canvas.y - bottom_inset - panel_h))
+	)
+	panel.size = Vector2(panel_w, panel_h)
+
+
+func _layout_centered_modals() -> void:
+	var kept: Array[Dictionary] = []
+	for entry in _centered_modal_shells:
+		var panel: Variant = entry.get("panel", null)
+		if panel is PanelContainer and is_instance_valid(panel):
+			_layout_centered_modal(panel as PanelContainer, entry.get("half_size", Vector2(280.0, 140.0)))
+			kept.append(entry)
+	_centered_modal_shells = kept
 
 
 func bottom_safe_inset() -> float:
@@ -1353,6 +1400,7 @@ func _layout_backlog_overlay() -> void:
 
 
 func _layout_hud_overlays() -> void:
+	var canvas := _canvas_size()
 	var left_inset := float(_safe_insets.get("left", 0.0))
 	var top_inset := float(_safe_insets.get("top", 0.0))
 	var right_inset := float(_safe_insets.get("right", 0.0))
@@ -1360,10 +1408,10 @@ func _layout_hud_overlays() -> void:
 		_stats_root.position = Vector2(16.0 + left_inset, 16.0 + top_inset)
 	if _debug_root != null:
 		var debug_w := maxf(328.0, _debug_root.size.x)
-		_debug_root.position = Vector2(1024.0 - 16.0 - right_inset - debug_w, 16.0 + top_inset)
+		_debug_root.position = Vector2(canvas.x - 16.0 - right_inset - debug_w, 16.0 + top_inset)
 	if _auto_badge_root != null:
 		var badge_w := maxf(84.0, _auto_badge_root.size.x)
-		_auto_badge_root.position = Vector2(1024.0 - 14.0 - right_inset - badge_w, maxf(34.0, 10.0 + top_inset))
+		_auto_badge_root.position = Vector2(canvas.x - 14.0 - right_inset - badge_w, maxf(34.0, 10.0 + top_inset))
 
 
 # Fatal Fault Modal.
@@ -1445,6 +1493,11 @@ func show_fault_modal(reason: String, has_save: bool) -> void:
 		_fault_root.visible = true
 	if _fault_reason != null:
 		_fault_reason.text = reason if not reason.is_empty() else "unhandled opcode"
+	if not _touch_ui_enabled and is_inside_tree():
+		if _fault_close_button != null and _fault_close_button.visible and not _fault_close_button.disabled:
+			_fault_close_button.grab_focus()
+		elif _fault_recover_button != null and not _fault_recover_button.disabled:
+			_fault_recover_button.grab_focus()
 
 
 ## Unified mutual-exclusion closer for regular overlays (never closes FaultModal).
@@ -1797,11 +1850,9 @@ func _create_modal_shell(
 		panel.offset_right = -float(full_rect_margins[2])
 		panel.offset_bottom = -float(full_rect_margins[3])
 	else:
-		panel.set_anchors_preset(Control.PRESET_CENTER)
-		panel.offset_left = -panel_half_size.x
-		panel.offset_right = panel_half_size.x
-		panel.offset_top = -panel_half_size.y
-		panel.offset_bottom = panel_half_size.y
+		_layout_centered_modal(panel, panel_half_size)
+		if modal_name != "SystemSettingsModal":
+			_centered_modal_shells.append({"panel": panel, "half_size": panel_half_size})
 	if use_card_style:
 		panel.add_theme_stylebox_override("panel", _make_modal_card_style())
 	root.add_child(panel)
@@ -1815,7 +1866,18 @@ func _create_modal_shell(
 
 	var column := VBoxContainer.new()
 	column.add_theme_constant_override("separation", separation)
-	margin.add_child(column)
+	if full_rect_margins.size() != 4 and modal_name != "SystemSettingsModal":
+		var scroll := ScrollContainer.new()
+		scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+		scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
+		scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+		margin.add_child(scroll)
+		column.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		column.size_flags_vertical = Control.SIZE_EXPAND_FILL
+		scroll.add_child(column)
+	else:
+		margin.add_child(column)
 	return {"root": root, "panel": panel, "column": column}
 
 
@@ -3250,17 +3312,18 @@ func _build_audio_settings() -> void:
 func _layout_settings_modal() -> void:
 	if _settings_panel == null:
 		return
+	var canvas := _canvas_size()
 	var left_inset := float(_safe_insets.get("left", 0.0))
 	var top_inset := float(_safe_insets.get("top", 0.0))
 	var right_inset := float(_safe_insets.get("right", 0.0))
 	var bottom_inset := float(_safe_insets.get("bottom", 0.0))
-	var safe_w := maxf(320.0, 1024.0 - left_inset - right_inset)
-	var safe_h := maxf(240.0, 576.0 - top_inset - bottom_inset)
+	var safe_w := maxf(320.0, canvas.x - left_inset - right_inset)
+	var safe_h := maxf(240.0, canvas.y - top_inset - bottom_inset)
 	var panel_w := minf(720.0, maxf(300.0, safe_w - 24.0))
 	var panel_h := minf(476.0, maxf(220.0, safe_h - 24.0))
 	_settings_panel.position = Vector2(
-		left_inset + (safe_w - panel_w) * 0.5,
-		top_inset + (safe_h - panel_h) * 0.5
+		clampf(left_inset + (safe_w - panel_w) * 0.5, left_inset, maxf(left_inset, canvas.x - right_inset - panel_w)),
+		clampf(top_inset + (safe_h - panel_h) * 0.5, top_inset, maxf(top_inset, canvas.y - bottom_inset - panel_h))
 	)
 	_settings_panel.size = Vector2(panel_w, panel_h)
 

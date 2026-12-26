@@ -47,12 +47,18 @@ public static class PathRedactor
         (new Regex(@"/storage/[0-9A-Za-z]{4,12}(?:-[0-9A-Za-z]{4,12})+/?", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
         (new Regex(@"(?:/mnt)?/sdcard/", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
         (new Regex(@"(?:/mnt)?/sdcard(?=$|[\s""'<>|,;\)\]])", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
-        // Credentials, LAN pairing tokens/PINs, and Authorization headers.
+        // Credentials, LAN pairing tokens/PINs, Authorization, and Cookie headers.
         (new Regex(@"\btoken=[^&\s""'<>|;,\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "token=<REDACTED>"),
         (new Regex(@"\bpin=[^&\s""'<>|;,\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "pin=<REDACTED>"),
+        (new Regex(@"(""token""\s*:\s*"")(?:\\.|[^""\\])*("")", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "$1<REDACTED>$2"),
+        (new Regex(@"(""token""\s*:\s*)[^""\s,\}\]<>]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "$1<REDACTED>"),
+        (new Regex(@"(""pin""\s*:\s*"")(?:\\.|[^""\\])*("")", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "$1<REDACTED>$2"),
+        (new Regex(@"(""pin""\s*:\s*)[^""\s,\}\]<>]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "$1<REDACTED>"),
         (new Regex(@"\bauthorization\s*:\s*(?:bearer\s+|basic\s+|token\s+)?[^\r\n""'<>|;,\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "Authorization: <REDACTED>"),
         (new Regex(@"\bx-upload-token\s*:\s*[^\r\n""'<>|;,\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "X-Upload-Token: <REDACTED>"),
         (new Regex(@"\bx-pairing-pin\s*:\s*[^\r\n""'<>|;,\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "X-Pairing-Pin: <REDACTED>"),
+        (new Regex(@"\bset-cookie\s*:\s*[^\r\n""'<>|\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "Set-Cookie: <REDACTED>"),
+        (new Regex(@"\bcookie\s*:\s*[^\r\n""'<>|\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "Cookie: <REDACTED>"),
     };
 
     public static string Redact(string? detail)
@@ -63,6 +69,11 @@ public static class PathRedactor
         }
 
         string text = detail;
+        // Replace more specific directories before USERPROFILE/HOME so nested paths collapse cleanly.
+        text = RedactEnvDir(text, Environment.GetEnvironmentVariable("TEMP"));
+        text = RedactEnvDir(text, Environment.GetEnvironmentVariable("TMP"));
+        text = RedactEnvDir(text, Environment.GetEnvironmentVariable("LOCALAPPDATA"));
+        text = RedactEnvDir(text, Environment.GetEnvironmentVariable("APPDATA"));
         text = RedactEnvDir(text, Environment.GetEnvironmentVariable("USERPROFILE"));
         text = RedactEnvDir(text, Environment.GetEnvironmentVariable("HOME"));
 

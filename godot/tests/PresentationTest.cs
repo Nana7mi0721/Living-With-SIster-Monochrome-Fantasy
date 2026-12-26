@@ -1,7 +1,9 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
@@ -149,6 +151,7 @@ public partial class PresentationTest : Node
             Check(!vm.Faulted, "presentation chain faulted the VM (" + vm.FaultReason + ")");
 
             RunBridgeRegressions(harness);
+            RunPacingVfsAndRedactionRegressions();
 
             if (_failures.Count > 0)
             {
@@ -2131,5 +2134,303 @@ public partial class PresentationTest : Node
             try { serverTask?.Wait(1000); } catch { }
             try { Directory.Delete(stageRoot, true); } catch (IOException) { }
         }
+    }
+
+    private void RunPacingVfsAndRedactionRegressions()
+    {
+        TestWindowsFramePacingConcurrentDisposeStress();
+        TestPathRedactorRuntimeCredentialsAndEnvDirs();
+        TestMediaPakReaderConcurrentErrorIsolationAndStrictUtf8();
+        TestModVfsBridgeConcurrentAudioErrorIsolation();
+    }
+
+    private void TestWindowsFramePacingConcurrentDisposeStress()
+    {
+        var errors = new ConcurrentQueue<Exception>();
+        for (int round = 0; round < 16; round++)
+        {
+            var pacing = new WindowsFramePacing();
+            pacing.Acquire();
+            pacing.WaitForNextFrame(120);
+            using var start = new ManualResetEventSlim(false);
+            var tasks = new Task[5];
+            for (int w = 0; w < 4; w++)
+            {
+                tasks[w] = Task.Run(() =>
+                {
+                    try
+                    {
+                        start.Wait();
+                        for (int i = 0; i < 6; i++)
+                        {
+                            pacing.WaitForNextFrame(120);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        errors.Enqueue(ex);
+                    }
+                });
+            }
+            tasks[4] = Task.Run(() =>
+            {
+                try
+                {
+                    start.Wait();
+                    Thread.Sleep(1);
+                    pacing.Release();
+                    pacing.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    errors.Enqueue(ex);
+                }
+            });
+            start.Set();
+            Task.WaitAll(tasks);
+        }
+        Check(errors.IsEmpty,
+            $"WindowsFramePacing concurrent WaitForNextFrame + Dispose must not throw (got {errors.Count} errors: {(errors.TryPeek(out var first) ? first.Message : "")})");
+    }
+
+    private void TestPathRedactorRuntimeCredentialsAndEnvDirs()
+    {
+        string jsonCred = PathRedactor.Redact("{\"token\":\"tok-987\",\"pin\":654321}");
+        Check(!jsonCred.Contains("tok-987", StringComparison.Ordinal) && !jsonCred.Contains("654321", StringComparison.Ordinal),
+            $"PathRedactor.Redact must redact JSON token/pin (got: {jsonCred})");
+
+        string cookieHdr = PathRedactor.Redact("Cookie: sid=alpha123; lang=ja\r\nSet-Cookie: sid=beta456; HttpOnly");
+        Check(!cookieHdr.Contains("alpha123", StringComparison.Ordinal) && !cookieHdr.Contains("beta456", StringComparison.Ordinal),
+            $"PathRedactor.Redact must redact Cookie/Set-Cookie headers (got: {cookieHdr})");
+
+        string[] keys = { "TEMP", "TMP", "LOCALAPPDATA", "APPDATA" };
+        var saved = new Dictionary<string, string?>();
+        try
+        {
+            foreach (string key in keys)
+                saved[key] = System.Environment.GetEnvironmentVariable(key);
+
+            string fakeAppData = OperatingSystem.IsWindows() ? @"Z:\SyntheticProfile\RoamingSecret" : "/tmp/SyntheticRoamingSecret";
+            string fakeLocal = OperatingSystem.IsWindows() ? @"Z:\SyntheticProfile\LocalSecret" : "/tmp/SyntheticLocalSecret";
+            string fakeTemp = OperatingSystem.IsWindows() ? @"Z:\SyntheticProfile\TempSecret" : "/tmp/SyntheticTempSecret";
+            string fakeTmp = OperatingSystem.IsWindows() ? @"Z:\SyntheticProfile\TmpSecret" : "/tmp/SyntheticTmpSecret";
+
+            System.Environment.SetEnvironmentVariable("APPDATA", fakeAppData);
+            System.Environment.SetEnvironmentVariable("LOCALAPPDATA", fakeLocal);
+            System.Environment.SetEnvironmentVariable("TEMP", fakeTemp);
+            System.Environment.SetEnvironmentVariable("TMP", fakeTmp);
+
+            Check(!PathRedactor.Redact(Path.Combine(fakeAppData, "cfg.json")).Contains("RoamingSecret", StringComparison.Ordinal),
+                "PathRedactor.Redact must redact APPDATA directory");
+            Check(!PathRedactor.Redact(Path.Combine(fakeLocal, "cache.bin")).Contains("LocalSecret", StringComparison.Ordinal),
+                "PathRedactor.Redact must redact LOCALAPPDATA directory");
+            Check(!PathRedactor.Redact(Path.Combine(fakeTemp, "a.tmp")).Contains("TempSecret", StringComparison.Ordinal),
+                "PathRedactor.Redact must redact TEMP directory");
+            Check(!PathRedactor.Redact(Path.Combine(fakeTmp, "b.tmp")).Contains("TmpSecret", StringComparison.Ordinal),
+                "PathRedactor.Redact must redact TMP directory");
+        }
+        finally
+        {
+            foreach (var kv in saved)
+                System.Environment.SetEnvironmentVariable(kv.Key, kv.Value);
+        }
+    }
+
+    private void TestMediaPakReaderConcurrentErrorIsolationAndStrictUtf8()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "lwsmf-pak-iso-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            byte[] goodPayload = Encoding.UTF8.GetBytes("GOOD_MEDIA_PAYLOAD_12345");
+            byte[] badPayload = Encoding.UTF8.GetBytes("BAD_MEDIA_PAYLOAD_99999");
+
+            string pakPath = Path.Combine(tmpDir, "iso.pak");
+            WriteSyntheticMediaPak(pakPath, new[]
+            {
+                ("Data/good.bin", goodPayload, MediaPakReader.Crc32(goodPayload)),
+                ("Data/bad.bin", badPayload, MediaPakReader.Crc32(badPayload) ^ 0xFFFF_FFFFu),
+            });
+
+            using var pak = new MediaPakReader();
+            Check(pak.Open(pakPath), $"synthetic media.pak must open (err={pak.LastError})");
+            Check(pak.LastError == "", "MediaPakReader.LastError must start empty after Open");
+
+            var errors = new ConcurrentQueue<string>();
+            Parallel.For(0, 40, i =>
+            {
+                if (i % 3 == 0)
+                {
+                    byte[]? data = pak.Read("Data/good.bin", out string? err);
+                    if (data == null || !data.SequenceEqual(goodPayload) || err != null)
+                        errors.Enqueue($"good read failed: len={data?.Length ?? -1} err={err}");
+                }
+                else if (i % 3 == 1)
+                {
+                    byte[]? data = pak.Read("Data/bad.bin", out string? err);
+                    if (data != null || err == null || !err.Contains("CRC mismatch", StringComparison.Ordinal))
+                        errors.Enqueue($"bad read mismatch: dataNull={data == null} err={err}");
+                }
+                else
+                {
+                    byte[]? data = pak.Read("Data/missing.bin", out string? err);
+                    if (data != null || err != null)
+                        errors.Enqueue($"missing read polluted: dataNull={data == null} err={err}");
+                }
+            });
+            Check(errors.IsEmpty, $"concurrent MediaPakReader.Read(out error) must stay isolated (first: {(errors.TryPeek(out var e) ? e : "")})");
+            Check(pak.LastError == "", $"thread-safe Read overload must not mutate LastError (got '{pak.LastError}')");
+
+            string badUtf8Pak = Path.Combine(tmpDir, "bad_utf8.pak");
+            WriteSyntheticMediaPakRawPath(badUtf8Pak, [0x44, 0x61, 0x74, 0x61, 0x2F, 0xFF, 0xFE], goodPayload);
+            using var utf8Reader = new MediaPakReader();
+            Check(!utf8Reader.Open(badUtf8Pak) && utf8Reader.LastError.Contains("UTF-8", StringComparison.Ordinal),
+                $"MediaPakReader.Open must reject invalid UTF-8 index paths (err='{utf8Reader.LastError}')");
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    private void TestModVfsBridgeConcurrentAudioErrorIsolation()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "lwsmf-mod-aud-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string zipPath = Path.Combine(tmpDir, "audio_iso.zip");
+            byte[] validWav = BuildMinimalPcmWav(sampleRate: 8000, samples: 80);
+            byte[] invalidOgg = Encoding.ASCII.GetBytes("OggS_CORRUPTED_DATA_NOT_VORBIS");
+            using (var zip = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+            {
+                using (var s1 = zip.CreateEntry("Data/SE/good.wav", CompressionLevel.NoCompression).Open())
+                    s1.Write(validWav, 0, validWav.Length);
+                using (var s2 = zip.CreateEntry("Data/BGM/bad.ogg", CompressionLevel.NoCompression).Open())
+                    s2.Write(invalidOgg, 0, invalidOgg.Length);
+            }
+
+            ModConfigStore.Save(tmpDir, new ModConfigFileDto
+            {
+                Mods =
+                {
+                    new ModEntryDto
+                    {
+                        Id = "audio_iso",
+                        Name = "AudioIso",
+                        SourcePath = "audio_iso.zip",
+                        Enabled = true,
+                        Order = 1,
+                    }
+                }
+            });
+
+            using var bridge = new ModVfsBridge();
+            Check(bridge.MountFromModsDir(tmpDir), "ModVfsBridge must mount synthetic audio mod zip");
+            var errors = new ConcurrentQueue<string>();
+            Parallel.For(0, 24, i =>
+            {
+                if (i % 3 == 0)
+                {
+                    using AudioStream? stream = bridge.ReadAudioStream("SE/good.wav", out string? err);
+                    if (stream == null || err != null)
+                        errors.Enqueue($"good wav failed: streamNull={stream == null} err={err}");
+                }
+                else if (i % 3 == 1)
+                {
+                    using AudioStream? stream = bridge.ReadAudioStream("BGM/bad.ogg", out string? err);
+                    if (stream != null || string.IsNullOrEmpty(err))
+                        errors.Enqueue($"bad ogg mismatch: streamNull={stream == null} err={err}");
+                }
+                else
+                {
+                    using AudioStream? stream = bridge.ReadAudioStream("SE/missing.wav", out string? err);
+                    if (stream != null || err != null)
+                        errors.Enqueue($"missing wav mismatch: streamNull={stream == null} err={err}");
+                }
+            });
+            Check(errors.IsEmpty, $"concurrent ModVfsBridge.ReadAudioStream(out error) must stay isolated (first: {(errors.TryPeek(out var e) ? e : "")})");
+            Check(bridge.LastError == "", $"thread-safe ReadAudioStream overload must not mutate LastError (got '{bridge.LastError}')");
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    private static void WriteSyntheticMediaPak(string outPath, (string Path, byte[] Payload, uint Crc)[] entries)
+    {
+        var rawEntries = entries
+            .Select(e => (Encoding.UTF8.GetBytes(e.Path), e.Payload, e.Crc))
+            .ToArray();
+        WriteSyntheticMediaPakRaw(outPath, rawEntries);
+    }
+
+    private static void WriteSyntheticMediaPakRawPath(string outPath, byte[] rawPath, byte[] payload)
+    {
+        WriteSyntheticMediaPakRaw(outPath, new[] { (rawPath, payload, MediaPakReader.Crc32(payload)) });
+    }
+
+    private static void WriteSyntheticMediaPakRaw(string outPath, (byte[] PathBytes, byte[] Payload, uint Crc)[] entries)
+    {
+        using var ms = new MemoryStream();
+        ms.Write(new byte[32]); // header placeholder
+        var offsets = new ulong[entries.Length];
+        for (int i = 0; i < entries.Length; i++)
+        {
+            while ((ms.Position & 15) != 0)
+                ms.WriteByte(0);
+            offsets[i] = (ulong)ms.Position;
+            byte[] encoded = (byte[])entries[i].Payload.Clone();
+            MediaPakReader.XorBytes(encoded, offsets[i]);
+            ms.Write(encoded);
+        }
+        while ((ms.Position & 15) != 0)
+            ms.WriteByte(0);
+        ulong indexOffset = (ulong)ms.Position;
+
+        using var idxMs = new MemoryStream();
+        Span<byte> hdr = stackalloc byte[22];
+        for (int i = 0; i < entries.Length; i++)
+        {
+            BinaryPrimitives.WriteUInt16LittleEndian(hdr.Slice(0, 2), (ushort)entries[i].PathBytes.Length);
+            BinaryPrimitives.WriteUInt64LittleEndian(hdr.Slice(2, 8), offsets[i]);
+            BinaryPrimitives.WriteUInt64LittleEndian(hdr.Slice(10, 8), (ulong)entries[i].Payload.Length);
+            BinaryPrimitives.WriteUInt32LittleEndian(hdr.Slice(18, 4), entries[i].Crc);
+            idxMs.Write(hdr);
+            idxMs.Write(entries[i].PathBytes);
+        }
+        byte[] indexBytes = idxMs.ToArray();
+        MediaPakReader.XorBytes(indexBytes, indexOffset);
+        ms.Write(indexBytes);
+
+        byte[] full = ms.ToArray();
+        "WOLFMPK1"u8.CopyTo(full.AsSpan(0, 8));
+        BinaryPrimitives.WriteUInt16LittleEndian(full.AsSpan(8, 2), 1);
+        BinaryPrimitives.WriteUInt16LittleEndian(full.AsSpan(10, 2), 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(full.AsSpan(12, 4), (uint)entries.Length);
+        BinaryPrimitives.WriteUInt64LittleEndian(full.AsSpan(16, 8), indexOffset);
+        BinaryPrimitives.WriteUInt64LittleEndian(full.AsSpan(24, 8), (ulong)indexBytes.Length);
+        File.WriteAllBytes(outPath, full);
+    }
+
+    private static byte[] BuildMinimalPcmWav(int sampleRate, int samples)
+    {
+        int dataBytes = samples * 2;
+        byte[] wav = new byte[44 + dataBytes];
+        "RIFF"u8.CopyTo(wav.AsSpan(0, 4));
+        BinaryPrimitives.WriteInt32LittleEndian(wav.AsSpan(4, 4), 36 + dataBytes);
+        "WAVE"u8.CopyTo(wav.AsSpan(8, 4));
+        "fmt "u8.CopyTo(wav.AsSpan(12, 4));
+        BinaryPrimitives.WriteInt32LittleEndian(wav.AsSpan(16, 4), 16);
+        BinaryPrimitives.WriteInt16LittleEndian(wav.AsSpan(20, 2), 1);
+        BinaryPrimitives.WriteInt16LittleEndian(wav.AsSpan(22, 2), 1);
+        BinaryPrimitives.WriteInt32LittleEndian(wav.AsSpan(24, 4), sampleRate);
+        BinaryPrimitives.WriteInt32LittleEndian(wav.AsSpan(28, 4), sampleRate * 2);
+        BinaryPrimitives.WriteInt16LittleEndian(wav.AsSpan(32, 2), 2);
+        BinaryPrimitives.WriteInt16LittleEndian(wav.AsSpan(34, 2), 16);
+        "data"u8.CopyTo(wav.AsSpan(36, 4));
+        BinaryPrimitives.WriteInt32LittleEndian(wav.AsSpan(40, 4), dataBytes);
+        return wav;
     }
 }

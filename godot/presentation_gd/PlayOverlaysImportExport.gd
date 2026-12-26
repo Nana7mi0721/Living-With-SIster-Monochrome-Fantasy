@@ -727,7 +727,7 @@ func _inspect_multi_batch_files(files: Array, batch_warnings: Array[String]) -> 
 func _apply_multi_batch_items(items: Array[Dictionary], backup_dir: String) -> Dictionary:
 	var backup_path := ""
 	if not _save_transfer_files(_transfer_save_dir).is_empty() and not backup_dir.is_empty():
-		var bak := export_saves_zip(_transfer_save_dir, backup_dir.path_join("pre_import_backup_%d.zip" % int(Time.get_unix_time_from_system())))
+		var bak := export_saves_zip(_transfer_save_dir, _SaveTransferArchive.unique_backup_path(backup_dir))
 		if bool(bak.get("ok", false)):
 			backup_path = str(bak.get("path", ""))
 			_SaveTransferArchive.prune_backup_archives(backup_dir)
@@ -769,13 +769,13 @@ func _apply_multi_batch_items(items: Array[Dictionary], backup_dir: String) -> D
 					break
 				imported += 1
 			"slot":
-				var sres := apply_single_import_to_slot(item.get("info", {}), path, int(item.get("slot", 0)), _transfer_save_dir, _transfer_session)
+				var sres := _SaveTransferArchive.apply_single_import_to_slot(item.get("info", {}), path, int(item.get("slot", 0)), _transfer_save_dir, _transfer_session, false)
 				if not bool(sres.get("ok", false)):
 					fail_err = "%s：%s" % [leaf, str(sres.get("error", "导入失败"))]
 					break
 				imported += int(sres.get("imported", 1))
 			"zip":
-				var zres := apply_save_zip(path, _transfer_save_dir, "", _transfer_session)
+				var zres := _SaveTransferArchive.apply_save_zip(path, _transfer_save_dir, "", _transfer_session, false)
 				if not bool(zres.get("ok", false)):
 					fail_err = "%s：%s" % [leaf, str(zres.get("error", "ZIP 导入失败"))]
 					break
@@ -801,7 +801,7 @@ func _apply_multi_batch_items(items: Array[Dictionary], backup_dir: String) -> D
 					break
 				imported += r_cnt
 			"system":
-				var sys_res := _SaveTransferArchive.apply_system_import(path, leaf, _transfer_save_dir, _transfer_session, item.get("info", {}))
+				var sys_res := _SaveTransferArchive.apply_system_import(path, leaf, _transfer_save_dir, _transfer_session, item.get("info", {}), false)
 				if not bool(sys_res.get("ok", false)):
 					fail_err = "%s：%s" % [leaf, str(sys_res.get("error", "系统档导入失败"))]
 					break
@@ -920,7 +920,7 @@ func _confirm_batch_import() -> void:
 		_SaveTransferArchive._append_unique_strings(batch_issues, _SaveTransferArchive._to_string_array(res.get("issues", [])))
 	elif source_kind == "hbox_bundle":
 		if not _save_transfer_files(_transfer_save_dir).is_empty():
-			var bak := export_saves_zip(_transfer_save_dir, backup_dir.path_join("pre_import_backup_%d.zip" % int(Time.get_unix_time_from_system())))
+			var bak := export_saves_zip(_transfer_save_dir, _SaveTransferArchive.unique_backup_path(backup_dir))
 			if bool(bak.get("ok", false)):
 				backup_path = str(bak.get("path", ""))
 				_SaveTransferArchive.prune_backup_archives(backup_dir)
@@ -949,7 +949,7 @@ func _confirm_batch_import() -> void:
 				rollback_dir = str(hbox_rb.get("snapshot_dir", ""))
 	elif source_kind == "r24_bundle":
 		if not _save_transfer_files(_transfer_save_dir).is_empty():
-			var bak_r24 := export_saves_zip(_transfer_save_dir, backup_dir.path_join("pre_import_backup_%d.zip" % int(Time.get_unix_time_from_system())))
+			var bak_r24 := export_saves_zip(_transfer_save_dir, _SaveTransferArchive.unique_backup_path(backup_dir))
 			if bool(bak_r24.get("ok", false)):
 				backup_path = str(bak_r24.get("path", ""))
 				_SaveTransferArchive.prune_backup_archives(backup_dir)

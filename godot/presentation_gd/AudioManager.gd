@@ -618,7 +618,11 @@ func restore(entries: Array) -> bool:
 		if position_ms > 0:
 			var player := player_for(channel)
 			if player != null:
-				var seek_sec := float(position_ms) / 1000.0
+				var seek_sec := maxf(0.0, float(position_ms) / 1000.0)
+				if player.stream != null:
+					var stream_len := _safe_stream_length(player.stream)
+					if stream_len > 0.0:
+						seek_sec = clampf(seek_sec, 0.0, maxf(0.0, stream_len - 0.001))
 				if not reused_same_track or absf(player.get_playback_position() - seek_sec) > 0.25:
 					player.seek(seek_sec)
 				if channel >= 0 and channel < _last_known_positions.size():
@@ -793,11 +797,27 @@ static func _tempo_scale(tempo: int) -> float:
 	return clampf(float(tempo) / 100.0, 0.25, 4.0)
 
 
+static func _safe_stream_length(stream: AudioStream) -> float:
+	if stream == null:
+		return 0.0
+	if stream is AudioStreamOggVorbis and (stream as AudioStreamOggVorbis).packet_sequence == null:
+		return 0.0
+	if stream is AudioStreamMP3 and (stream as AudioStreamMP3).data.is_empty():
+		return 0.0
+	if stream is AudioStreamWAV and (stream as AudioStreamWAV).data.is_empty():
+		return 0.0
+	return stream.get_length()
+
+
 func _apply_loop(stream: AudioStream, looping: bool, loop_point: int) -> void:
 	if "loop" in stream:
 		stream.set("loop", looping)
 	if "loop_offset" in stream:
-		stream.set("loop_offset", float(maxi(loop_point, 0)) / 60.0)
+		var loop_offset := maxf(0.0, float(maxi(loop_point, 0)) / 60.0)
+		var stream_len := _safe_stream_length(stream)
+		if stream_len > 0.0:
+			loop_offset = clampf(loop_offset, 0.0, maxf(0.0, stream_len - 0.001))
+		stream.set("loop_offset", loop_offset)
 	if "loop_mode" in stream and stream is AudioStreamWAV:
 		var wav := stream as AudioStreamWAV
 		wav.loop_mode = AudioStreamWAV.LOOP_FORWARD if looping else AudioStreamWAV.LOOP_DISABLED

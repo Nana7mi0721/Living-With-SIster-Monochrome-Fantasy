@@ -391,6 +391,16 @@ func _notification(what: int) -> void:
 		right_pressed = false
 		middle_pressed = false
 		_click_latch = false
+		_right_click_latch = false
+		_middle_click_latch = false
+		_wheel_bits = 0
+		_wheel_dir = 0
+		_wheel_pulse_dir = 0
+		_wheel_pulse_ttl = 0
+		_touch_ok_ttl = 0
+		_touch_cancel_ttl = 0
+		_joy_cursor_pointer_click = false
+		clear_suppression()
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -1044,17 +1054,23 @@ func handle_event(event: InputEvent) -> bool:
 			return true
 		match event.keycode:
 			KEY_UP, KEY_W:
+				if event.keycode == KEY_W and (event.shift_pressed or event.ctrl_pressed or event.alt_pressed):
+					return false
 				move_pressed.emit(0, -1)
 				return true
 			KEY_DOWN, KEY_S:
+				if event.keycode == KEY_S and (event.shift_pressed or event.ctrl_pressed or event.alt_pressed):
+					return false
 				move_pressed.emit(0, 1)
 				return true
 			KEY_LEFT, KEY_A:
-				if event.keycode == KEY_A and event.shift_pressed:
+				if event.keycode == KEY_A and (event.shift_pressed or event.ctrl_pressed or event.alt_pressed):
 					return false
 				move_pressed.emit(-1, 0)
 				return true
 			KEY_RIGHT, KEY_D:
+				if event.keycode == KEY_D and (event.shift_pressed or event.ctrl_pressed or event.alt_pressed):
+					return false
 				move_pressed.emit(1, 0)
 				return true
 		return false

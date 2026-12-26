@@ -1735,6 +1735,52 @@ func run_suite() -> bool:
 		failures.append("mask 832 (0x340) with middle button pressed must return 22")
 	bridge.ResetPointer()
 
+	# Modified WASD keys must pass through without emitting movement.
+	var mod_moves_before := _moves.size()
+	for mod_key in [KEY_W, KEY_S, KEY_A, KEY_D]:
+		for mod_name in ["shift", "ctrl", "alt"]:
+			var mev := _key(mod_key)
+			if mod_name == "shift":
+				mev.shift_pressed = true
+			elif mod_name == "ctrl":
+				mev.ctrl_pressed = true
+			else:
+				mev.alt_pressed = true
+			if _router.handle_event(mev):
+				failures.append("modified %s+%s must return false" % [mod_name, OS.get_keycode_string(mod_key)])
+	if _moves.size() != mod_moves_before:
+		failures.append("modified WASD keys must not emit move_pressed")
+	# Unmodified WASD keys continue emitting movement.
+	for plain_key in [KEY_W, KEY_S, KEY_A, KEY_D]:
+		if not _router.handle_event(_key(plain_key)):
+			failures.append("unmodified %s should be handled" % OS.get_keycode_string(plain_key))
+	if _moves.size() != mod_moves_before + 4:
+		failures.append("unmodified WASD keys should emit 4 movement events (got %d)" % (_moves.size() - mod_moves_before))
+
+	# Focus loss clears all latched pointer, wheel, touch pulse, and suppression states.
+	_router.pointer_pressed = true
+	_router.right_pressed = true
+	_router.middle_pressed = true
+	_router._click_latch = true
+	_router._right_click_latch = true
+	_router._middle_click_latch = true
+	_router._wheel_bits = InputRouter.MASK_UP
+	_router._wheel_dir = 3
+	_router._wheel_pulse_dir = -1
+	_router._wheel_pulse_ttl = 4
+	_router._touch_ok_ttl = 3
+	_router._touch_cancel_ttl = 3
+	_router._action_entry_suppressed = true
+	_router._joy_cursor_pointer_click = true
+	_router.notification(Node.NOTIFICATION_WM_WINDOW_FOCUS_OUT)
+	if _router.pointer_pressed or _router.right_pressed or _router.middle_pressed \
+			or _router._click_latch or _router._right_click_latch or _router._middle_click_latch \
+			or _router._wheel_bits != 0 or _router._wheel_dir != 0 \
+			or _router._wheel_pulse_dir != 0 or _router._wheel_pulse_ttl != 0 \
+			or _router._touch_ok_ttl != 0 or _router._touch_cancel_ttl != 0 \
+			or _router._action_entry_suppressed or _router._joy_cursor_pointer_click:
+		failures.append("focus loss notification must clear all latched input states")
+
 	bridge.free()
 	return _report(failures, "INPUT_ROUTER_TEST_OK")
 

@@ -2273,12 +2273,18 @@ func picture_snapshots() -> Array:
 					args[15] = int(tone[2]) if tone.size() > 2 else 100
 					cmd["args"] = args
 			var fx_state := {}
-			var corr: Array = st.get("color_corr", [0, 0, 0])
-			if corr != [0, 0, 0]:
-				fx_state["color_corr"] = corr.duplicate()
-			var shift: Array = st.get("shift", [0, 0])
-			if shift != [0, 0]:
-				fx_state["shift"] = shift.duplicate()
+			var raw_corr: Variant = st.get("color_corr", [0, 0, 0])
+			if raw_corr is Array and (raw_corr as Array).size() >= 3:
+				var corr_arr: Array = raw_corr
+				var norm_corr := [int(corr_arr[0]), int(corr_arr[1]), int(corr_arr[2])]
+				if norm_corr != [0, 0, 0]:
+					fx_state["color_corr"] = norm_corr
+			var raw_shift: Variant = st.get("shift", [0, 0])
+			if raw_shift is Array and (raw_shift as Array).size() >= 2:
+				var shift_arr: Array = raw_shift
+				var norm_shift := [int(shift_arr[0]), int(shift_arr[1])]
+				if norm_shift != [0, 0]:
+					fx_state["shift"] = norm_shift
 			for fx_key in ["shake", "zoom", "breath", "pattern"]:
 				if st.get(fx_key, null) is Dictionary:
 					fx_state[fx_key] = (st[fx_key] as Dictionary).duplicate(true)
@@ -2378,11 +2384,15 @@ func _restore_pictures_inner(entries: Array) -> Dictionary:
 			var fx_state = cmd.get("effects_290", null)
 			if fx_state is Dictionary:
 				var fxd: Dictionary = fx_state
-				if fxd.get("color_corr", null) is Array:
-					st["color_corr"] = (fxd["color_corr"] as Array).duplicate()
+				var raw_corr: Variant = fxd.get("color_corr", null)
+				if raw_corr is Array and (raw_corr as Array).size() >= 3:
+					var corr_arr: Array = raw_corr
+					st["color_corr"] = [int(corr_arr[0]), int(corr_arr[1]), int(corr_arr[2])]
 					changed = true
-				if fxd.get("shift", null) is Array:
-					st["shift"] = (fxd["shift"] as Array).duplicate()
+				var raw_shift: Variant = fxd.get("shift", null)
+				if raw_shift is Array and (raw_shift as Array).size() >= 2:
+					var shift_arr: Array = raw_shift
+					st["shift"] = [int(shift_arr[0]), int(shift_arr[1])]
 					changed = true
 				for fx_key in ["shake", "zoom", "breath", "pattern"]:
 					if fxd.get(fx_key, null) is Dictionary:

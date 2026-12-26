@@ -648,7 +648,7 @@ func _on_mod_reload_pressed() -> void:
 
 func _on_mod_lan_import_pressed() -> void:
 	_ensure_transfer_context()
-	if _reject_if_ios_picker_busy():
+	if _reject_if_ios_picker_busy("mods"):
 		return
 	close_mod_manager()
 	open_lan_qr_transfer("mod")
@@ -684,9 +684,10 @@ func _import_downloaded_mod_zip(zip_path: String, display_name: String) -> void:
 
 
 func _on_mod_import_pressed() -> void:
-	_mods_picker_active = true
+	_mods_picker_active = false
 	if _is_ios_platform():
-		if _reject_if_ios_picker_busy():
+		if _reject_if_ios_picker_busy("mods"):
+			_mods_picker_active = false
 			return
 		var ios_picker := _ensure_ios_picker()
 		var ios_launched := false
@@ -696,10 +697,12 @@ func _on_mod_import_pressed() -> void:
 			elif ios_picker.has_method("PickImportFile"):
 				ios_launched = bool(ios_picker.call("PickImportFile"))
 		if ios_launched:
+			_mods_picker_active = true
 			_ios_picker_mode = "import_mod"
 			if _mods_status_label != null:
 				_mods_status_label.text = "请在“文件”应用中选择要导入的 Mod (.zip，上限 512 MiB)..."
 			return
+		_mods_picker_active = false
 		if _mods_status_label != null:
 			_mods_status_label.text = "无法打开系统“文件”应用（%s），请尝试「局域网扫码导入」。" % _read_ios_picker_error(ios_picker, _ios_picker_last_error)
 		return
@@ -713,13 +716,16 @@ func _on_mod_import_pressed() -> void:
 			if not android_launched and _android_plugin_can_call(android_importer, "launch_smart_file_picker"):
 				android_launched = bool(android_importer.call("launch_smart_file_picker"))
 			if android_launched:
+				_mods_picker_active = true
 				_pending_picker_owner = "mods"
 				if _mods_status_label != null:
 					_mods_status_label.text = "请在文件管理器中选择 Mod (.zip，上限 512 MiB) 文件..."
 				return
+		_mods_picker_active = false
 		if _mods_status_label != null:
 			_mods_status_label.text = "未检测到可用文件选择器，请使用「局域网扫码导入」。"
 		return
+	_mods_picker_active = true
 	_open_file_dialog("import_mod_zip", PackedStringArray(["*.zip ; Mod 压缩包 (*.zip)"]))
 
 
@@ -800,10 +806,10 @@ func _on_mod_zip_file_selected(path: String) -> void:
 	var is_temp := _is_ios_import_temp_path(path)
 	if path.begins_with("content://") or path.begins_with("res://") or path.begins_with("user://"):
 		var cache_dir := ProjectSettings.globalize_path("user://cache/transfer")
-		resolved_path = stage_uri_to_temp_file(path, cache_dir)
+		resolved_path = _SaveTransferArchive.stage_uri_to_temp_file(path, cache_dir, _SaveTransferArchive.MOD_ARCHIVE_MAX_BYTES)
 		if resolved_path.is_empty():
 			if _mods_status_label != null:
-				_mods_status_label.text = "读取所选 Mod 文件失败或超过大小限制。"
+				_mods_status_label.text = "读取所选 Mod 文件失败或超过 512 MiB 大小限制。"
 			return
 		is_temp = true
 
@@ -915,6 +921,7 @@ func _build_safe_boot_notice() -> void:
 	buttons.add_child(open_btn)
 
 	var ok_btn := Button.new()
+	_safe_boot_ok_btn = ok_btn
 	ok_btn.text = "以原版继续"
 	_style_modal_button(ok_btn, boxes, Vector2(148, 44), 16)
 	ok_btn.pressed.connect(close_safe_boot_notice)
@@ -950,6 +957,8 @@ func show_safe_boot_notice(
 	if _safe_boot_root != null:
 		_safe_boot_root.visible = true
 	_safe_boot_open = true
+	if not _touch_ui_enabled and _safe_boot_ok_btn != null and is_inside_tree():
+		_safe_boot_ok_btn.grab_focus()
 
 
 func close_safe_boot_notice() -> void:
