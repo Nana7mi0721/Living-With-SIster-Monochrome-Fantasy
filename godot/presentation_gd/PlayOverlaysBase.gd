@@ -1754,6 +1754,12 @@ func refresh_debug(fps: float, frame_count: int, phase_name: String, active_inst
 
 # Save Overwrite & Quit Modals.
 
+static var _shared_modal_card_style: StyleBoxFlat = null
+static var _shared_modal_button_boxes: Dictionary = {}
+static var _shared_modal_danger_button_boxes: Dictionary = {}
+static var _shared_modal_active_segment_boxes: Dictionary = {}
+
+
 static func _make_modal_style(bg: Color, border: Color, draw_bg: bool = true) -> StyleBoxFlat:
 	var sb := StyleBoxFlat.new()
 	sb.draw_center = draw_bg
@@ -1765,40 +1771,48 @@ static func _make_modal_style(bg: Color, border: Color, draw_bg: bool = true) ->
 
 
 static func _make_modal_card_style() -> StyleBoxFlat:
-	var card_style := _make_modal_style(Color(0.106, 0.114, 0.145, 0.96), Color(0.92, 0.94, 0.98, 0.90))
-	card_style.set_content_margin_all(0)
-	return card_style
+	if _shared_modal_card_style == null:
+		var card_style := _make_modal_style(Color(0.106, 0.114, 0.145, 0.96), Color(0.92, 0.94, 0.98, 0.90))
+		card_style.set_content_margin_all(0)
+		_shared_modal_card_style = card_style
+	return _shared_modal_card_style
 
 
 static func _modal_button_boxes() -> Dictionary:
-	return {
-		"normal": _make_modal_style(Color(0.145, 0.157, 0.200, 0.95), Color(0.45, 0.48, 0.56, 0.85)),
-		"hover": _make_modal_style(Color(0.22, 0.245, 0.31, 1.0), Color(0.96, 0.97, 1.0, 0.98)),
-		"pressed": _make_modal_style(Color(0.28, 0.31, 0.39, 1.0), Color(0.96, 0.97, 1.0, 0.98)),
-		"disabled": _make_modal_style(Color(0.11, 0.12, 0.15, 0.80), Color(0.32, 0.35, 0.42, 0.55)),
-		# Keep focus center transparent so Button draws only the crisp highlight frame around its label.
-		"focus": _make_modal_style(Color(0.22, 0.245, 0.31, 0.0), Color(0.96, 0.97, 1.0, 0.98), false),
-	}
+	if _shared_modal_button_boxes.is_empty():
+		_shared_modal_button_boxes = {
+			"normal": _make_modal_style(Color(0.145, 0.157, 0.200, 0.95), Color(0.45, 0.48, 0.56, 0.85)),
+			"hover": _make_modal_style(Color(0.22, 0.245, 0.31, 1.0), Color(0.96, 0.97, 1.0, 0.98)),
+			"pressed": _make_modal_style(Color(0.28, 0.31, 0.39, 1.0), Color(0.96, 0.97, 1.0, 0.98)),
+			"disabled": _make_modal_style(Color(0.11, 0.12, 0.15, 0.80), Color(0.32, 0.35, 0.42, 0.55)),
+			# Keep focus center transparent so Button draws only the crisp highlight frame around its label.
+			"focus": _make_modal_style(Color(0.22, 0.245, 0.31, 0.0), Color(0.96, 0.97, 1.0, 0.98), false),
+		}
+	return _shared_modal_button_boxes
 
 
 static func _modal_danger_button_boxes() -> Dictionary:
-	return {
-		"normal": _make_modal_style(Color(0.24, 0.085, 0.095, 0.95), Color(0.80, 0.28, 0.30, 0.90)),
-		"hover": _make_modal_style(Color(0.36, 0.115, 0.130, 1.0), Color(0.98, 0.48, 0.48, 0.98)),
-		"pressed": _make_modal_style(Color(0.44, 0.140, 0.155, 1.0), Color(1.0, 0.62, 0.62, 1.0)),
-		"disabled": _make_modal_style(Color(0.16, 0.10, 0.11, 0.78), Color(0.42, 0.24, 0.25, 0.55)),
-		"focus": _make_modal_style(Color(0.36, 0.115, 0.130, 0.0), Color(1.0, 0.62, 0.62, 0.98), false),
-	}
+	if _shared_modal_danger_button_boxes.is_empty():
+		_shared_modal_danger_button_boxes = {
+			"normal": _make_modal_style(Color(0.24, 0.085, 0.095, 0.95), Color(0.80, 0.28, 0.30, 0.90)),
+			"hover": _make_modal_style(Color(0.36, 0.115, 0.130, 1.0), Color(0.98, 0.48, 0.48, 0.98)),
+			"pressed": _make_modal_style(Color(0.44, 0.140, 0.155, 1.0), Color(1.0, 0.62, 0.62, 1.0)),
+			"disabled": _make_modal_style(Color(0.16, 0.10, 0.11, 0.78), Color(0.42, 0.24, 0.25, 0.55)),
+			"focus": _make_modal_style(Color(0.36, 0.115, 0.130, 0.0), Color(1.0, 0.62, 0.62, 0.98), false),
+		}
+	return _shared_modal_danger_button_boxes
 
 
 static func _modal_active_segment_boxes() -> Dictionary:
-	return {
-		"normal": _make_modal_style(Color(0.24, 0.36, 0.54, 0.98), Color(0.68, 0.86, 1.0, 0.98)),
-		"hover": _make_modal_style(Color(0.28, 0.42, 0.62, 1.0), Color(0.84, 0.94, 1.0, 1.0)),
-		"pressed": _make_modal_style(Color(0.30, 0.45, 0.66, 1.0), Color(0.88, 0.96, 1.0, 1.0)),
-		"disabled": _make_modal_style(Color(0.18, 0.24, 0.34, 0.85), Color(0.46, 0.58, 0.74, 0.65)),
-		"focus": _make_modal_style(Color(0.28, 0.42, 0.62, 0.0), Color(0.96, 0.98, 1.0, 0.98), false),
-	}
+	if _shared_modal_active_segment_boxes.is_empty():
+		_shared_modal_active_segment_boxes = {
+			"normal": _make_modal_style(Color(0.24, 0.36, 0.54, 0.98), Color(0.68, 0.86, 1.0, 0.98)),
+			"hover": _make_modal_style(Color(0.28, 0.42, 0.62, 1.0), Color(0.84, 0.94, 1.0, 1.0)),
+			"pressed": _make_modal_style(Color(0.30, 0.45, 0.66, 1.0), Color(0.88, 0.96, 1.0, 1.0)),
+			"disabled": _make_modal_style(Color(0.18, 0.24, 0.34, 0.85), Color(0.46, 0.58, 0.74, 0.65)),
+			"focus": _make_modal_style(Color(0.28, 0.42, 0.62, 0.0), Color(0.96, 0.98, 1.0, 0.98), false),
+		}
+	return _shared_modal_active_segment_boxes
 
 
 static func _style_modal_button(btn: Button, boxes: Dictionary, min_size: Vector2 = Vector2(148, 44), font_size: int = 18) -> void:

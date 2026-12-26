@@ -41,6 +41,9 @@ public partial class LanSaveUploadServer : RefCounted
     private const long MaxPullTotalArchiveBytes = 128L * 1024L * 1024L;
     private const long MaxShareableModZipBytes = 512L * 1024L * 1024L;
     private const int MaxShareableModsCount = 64;
+    private const int MaxModMetaCacheEntries = 128;
+    private const int MinUploadThroughputWindowMs = 15_000;
+    private const long MinUploadThroughputBytesPerWindow = 64L * 1024L;
     private const int AuthFailureDelayMs = 500;
     private const int SocketIoTimeoutMs = 15_000;
     private const int ScanPortStart = 18080;
@@ -225,9 +228,19 @@ public partial class LanSaveUploadServer : RefCounted
     public Godot.Collections.Dictionary StartServer()
     {
         LastError = "";
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            LastError = "服务已释放";
+            return BuildStartFailureResult(LastError, "DISPOSED");
+        }
         StopServer();
         lock (_lifecycleLock)
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                LastError = "服务已释放";
+                return BuildStartFailureResult(LastError, "DISPOSED");
+            }
             while (_completedBatches.TryDequeue(out _)) { }
             _uploadedCount = 0;
             _timedOut = false;
@@ -592,6 +605,10 @@ public partial class LanSaveUploadServer : RefCounted
 
     private void CheckIdleTimeout()
     {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
         long timeoutMs = Interlocked.Read(ref _idleTimeoutMs);
         long lastMs = Interlocked.Read(ref _lastActivityTicksMs);
         long nowMs = System.Environment.TickCount64;
@@ -603,7 +620,7 @@ public partial class LanSaveUploadServer : RefCounted
         StoppedServerResources? stopped = null;
         lock (_lifecycleLock)
         {
-            if (_listener == null || _cts == null || _cts.IsCancellationRequested)
+            if (Volatile.Read(ref _disposed) != 0 || _listener == null || _cts == null || _cts.IsCancellationRequested)
             {
                 return;
             }
@@ -751,87 +768,123 @@ public partial class LanSaveUploadServer : RefCounted
         object perIpGate)
     {
         CancellationToken ct = serverCts.Token;
-        while (!ct.IsCancellationRequested)
+        try
         {
-            TcpClient client;
-            try
+            while (!ct.IsCancellationRequested)
             {
-                client = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (ObjectDisposedException)
-            {
-                break;
-            }
-            catch (SocketException)
-            {
-                if (ct.IsCancellationRequested) break;
-                continue;
-            }
-
-            string remoteIp = ExtractRemoteIp(client);
-            long retryAfterMs = _authFailures.RemainingLockoutMs(remoteIp);
-            if (retryAfterMs > 0)
-            {
-                DispatchFastReject(client, 429, retryAfterMs, ct);
-                continue;
-            }
-
-            if (!TryAcquirePerIpSlot(perIpCounts, perIpGate, remoteIp))
-            {
-                DispatchFastReject(client, 503, 0, ct);
-                continue;
-            }
-
-            bool acquired;
-            try
-            {
-                acquired = await _clientSlots.WaitAsync(100, ct).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                ReleasePerIpSlot(perIpCounts, perIpGate, remoteIp);
-                try { client.Close(); } catch { }
-                break;
-            }
-            catch (ObjectDisposedException)
-            {
-                ReleasePerIpSlot(perIpCounts, perIpGate, remoteIp);
-                try { client.Close(); } catch { }
-                break;
-            }
-            if (!acquired)
-            {
-                ReleasePerIpSlot(perIpCounts, perIpGate, remoteIp);
-                try { client.Close(); } catch { }
-                continue;
-            }
-
-            int clientId = Interlocked.Increment(ref _clientIdSeq);
-            var registered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            bool acceptedIntoActive = false;
-            lock (_lifecycleLock)
-            {
-                if (!ct.IsCancellationRequested && ReferenceEquals(_cts, serverCts))
+                TcpClient client;
+                try
                 {
-                    _activeClients[clientId] = client;
-                    Task clientTask = Task.Run(
-                        () => HandleClientSafeAsync(clientId, client, remoteIp, perIpCounts, perIpGate, ct, registered.Task),
-                        CancellationToken.None);
-                    _clientTasks[clientId] = clientTask;
-                    acceptedIntoActive = true;
+                    client = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (SocketException ex)
+                {
+                    if (ct.IsCancellationRequested
+                        || ex.SocketErrorCode is SocketError.OperationAborted
+                            or SocketError.NotSocket
+                            or SocketError.InvalidArgument
+                            or SocketError.NetworkDown)
+                    {
+                        break;
+                    }
+                    try
+                    {
+                        await Task.Delay(50, ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
+                string remoteIp = ExtractRemoteIp(client);
+                long retryAfterMs = _authFailures.RemainingLockoutMs(remoteIp);
+                if (retryAfterMs > 0)
+                {
+                    DispatchFastReject(client, 429, retryAfterMs, ct);
+                    continue;
+                }
+
+                if (!TryAcquirePerIpSlot(perIpCounts, perIpGate, remoteIp))
+                {
+                    DispatchFastReject(client, 503, 0, ct);
+                    continue;
+                }
+
+                bool acquired;
+                try
+                {
+                    acquired = await _clientSlots.WaitAsync(100, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    ReleasePerIpSlot(perIpCounts, perIpGate, remoteIp);
+                    try { client.Close(); } catch { }
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    ReleasePerIpSlot(perIpCounts, perIpGate, remoteIp);
+                    try { client.Close(); } catch { }
+                    break;
+                }
+                if (!acquired)
+                {
+                    ReleasePerIpSlot(perIpCounts, perIpGate, remoteIp);
+                    try { client.Close(); } catch { }
+                    continue;
+                }
+
+                int clientId = Interlocked.Increment(ref _clientIdSeq);
+                var registered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                bool acceptedIntoActive = false;
+                lock (_lifecycleLock)
+                {
+                    if (!ct.IsCancellationRequested && ReferenceEquals(_cts, serverCts))
+                    {
+                        _activeClients[clientId] = client;
+                        Task clientTask = Task.Run(
+                            () => HandleClientSafeAsync(clientId, client, remoteIp, perIpCounts, perIpGate, ct, registered.Task),
+                            CancellationToken.None);
+                        _clientTasks[clientId] = clientTask;
+                        acceptedIntoActive = true;
+                    }
+                }
+                registered.TrySetResult();
+                if (!acceptedIntoActive)
+                {
+                    ReleasePerIpSlot(perIpCounts, perIpGate, remoteIp);
+                    try { client.Close(); } catch { }
+                    try { _clientSlots.Release(); } catch (ObjectDisposedException) { }
+                    break;
                 }
             }
-            registered.TrySetResult();
-            if (!acceptedIntoActive)
+        }
+        finally
+        {
+            StoppedServerResources? detached = null;
+            lock (_lifecycleLock)
             {
-                ReleasePerIpSlot(perIpCounts, perIpGate, remoteIp);
-                try { client.Close(); } catch { }
-                try { _clientSlots.Release(); } catch (ObjectDisposedException) { }
-                break;
+                if (ReferenceEquals(_cts, serverCts) || ReferenceEquals(_listener, listener))
+                {
+                    detached = DetachServerUnsafe();
+                    // Avoid self-waiting on AcceptTask when tearing down from the accept loop itself.
+                    detached.AcceptTask = null;
+                    _pendingDrainTask = ScheduleDrainAndDispose(detached, _pendingDrainTask, disposeSemaphores: false);
+                }
+            }
+            if (detached == null)
+            {
+                try { listener.Stop(); } catch { }
             }
         }
     }
@@ -964,9 +1017,10 @@ public partial class LanSaveUploadServer : RefCounted
             activeToken = _token;
         }
 
-        if (_authFailures.IsLocked(remoteIp))
+        long remainingLockoutMs = _authFailures.RemainingLockoutMs(remoteIp);
+        if (remainingLockoutMs > 0)
         {
-            await WriteRateLimitResponseAsync(stream, isApiPath, _authFailures.RemainingLockoutMs(remoteIp), ct).ConfigureAwait(false);
+            await WriteRateLimitResponseAsync(stream, isApiPath, remainingLockoutMs, ct).ConfigureAwait(false);
             return true;
         }
 
@@ -1127,9 +1181,12 @@ public partial class LanSaveUploadServer : RefCounted
         long maxRequestBytesLimit = Interlocked.Read(ref _maxHttpRequestBytes);
         TimeSpan uploadTotalTimeout = TimeSpan.FromSeconds(
             maxRequestBytesLimit > DefaultMaxHttpRequestBytes ? 600 : MaxChunkedUploadTotalSeconds);
+        var throughputWatchdog = new LanUploadThroughputWatchdog(
+            MinUploadThroughputWindowMs,
+            MinUploadThroughputBytesPerWindow);
         using Stream bodyStream = isChunked
-            ? new ChunkedHttpBodyStream(stream, initialBody, maxRequestBytesLimit, uploadTotalTimeout)
-            : new LanBoundedHttpBodyStream(stream, initialBody, contentLength, uploadTotalTimeout);
+            ? new ChunkedHttpBodyStream(stream, initialBody, maxRequestBytesLimit, uploadTotalTimeout, throughputWatchdog)
+            : new LanBoundedHttpBodyStream(stream, initialBody, contentLength, uploadTotalTimeout, throughputWatchdog);
 
         string batchId = Guid.NewGuid().ToString("N");
         string batchDir = Path.GetFullPath(Path.Combine(stagingRoot, batchId));
@@ -1147,7 +1204,7 @@ public partial class LanSaveUploadServer : RefCounted
                 throw new UploadRejectException(leaseRes.RecommendedHttpStatus, leaseRes.RecommendedHttpReason, leaseRes.Error);
             }
 
-            var reader = new MultipartStreamReader(bodyStream, boundary, TouchActivity);
+            var reader = new MultipartStreamReader(bodyStream, boundary, TouchActivity, throughputWatchdog);
             if (!reader.MoveToFirstPart())
             {
                 throw new UploadRejectException(400, "Bad Request", "未解析到有效的 multipart 数据");
@@ -1325,49 +1382,75 @@ public partial class LanSaveUploadServer : RefCounted
 
     private async Task HandlePeerModsListGetAsync(NetworkStream stream, CancellationToken ct)
     {
-        string modsDir;
-        string deviceName;
-        string platform;
-        lock (_lifecycleLock)
+        bool acquiredPullSlot;
+        try
         {
-            modsDir = _modsDirectory;
-            deviceName = _deviceName;
-            platform = _platform;
+            acquiredPullSlot = _pullSlots.Wait(0);
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+        if (!acquiredPullSlot)
+        {
+            await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new LanUploadResponseDto
+            {
+                Ok = false,
+                Error = "当前已有过多设备正在读取 Mod 列表，请稍后重试",
+            }, ct).ConfigureAwait(false);
+            return;
         }
 
-        List<LanPeerModItemDto> items;
-        using (var listCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        try
         {
-            listCts.CancelAfter(PeerModsListTimeoutMs);
-            try
+            string modsDir;
+            string deviceName;
+            string platform;
+            lock (_lifecycleLock)
             {
-                items = BuildShareableModList(modsDir, listCts.Token, out HashSet<string> visitedLeaves);
-                EvictStaleModMetaCache(visitedLeaves);
+                modsDir = _modsDirectory;
+                deviceName = _deviceName;
+                platform = _platform;
             }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+
+            List<LanPeerModItemDto> items;
+            using (var listCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
-                await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new LanUploadResponseDto
+                listCts.CancelAfter(PeerModsListTimeoutMs);
+                try
                 {
-                    Ok = false,
-                    Error = "生成 Mod 列表超时，请稍后重试",
-                }, ct).ConfigureAwait(false);
-                return;
+                    items = BuildShareableModList(modsDir, listCts.Token, out HashSet<string> visitedLeaves);
+                    EvictStaleModMetaCache(visitedLeaves);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new LanUploadResponseDto
+                    {
+                        Ok = false,
+                        Error = "生成 Mod 列表超时，请稍后重试",
+                    }, ct).ConfigureAwait(false);
+                    return;
+                }
             }
+            var dto = new LanPeerModListDto
+            {
+                Ok = true,
+                DeviceName = string.IsNullOrEmpty(deviceName)
+                    ? LanPeerDiscoveryProtocol.BuildDefaultDeviceName(platform, "")
+                    : deviceName,
+                Platform = string.IsNullOrEmpty(platform) ? "desktop" : platform,
+                Mods = items,
+                Error = "",
+            };
+            await WriteModListJsonResponseAsync(stream, dto, ct).ConfigureAwait(false);
         }
-        var dto = new LanPeerModListDto
+        finally
         {
-            Ok = true,
-            DeviceName = string.IsNullOrEmpty(deviceName)
-                ? LanPeerDiscoveryProtocol.BuildDefaultDeviceName(platform, "")
-                : deviceName,
-            Platform = string.IsNullOrEmpty(platform) ? "desktop" : platform,
-            Mods = items,
-            Error = "",
-        };
-        await WriteModListJsonResponseAsync(stream, dto, ct).ConfigureAwait(false);
+            try { _pullSlots.Release(); } catch (ObjectDisposedException) { }
+        }
     }
 
-    /// <summary>Drop cached metadata for archives that were deleted or renamed since the last listing.</summary>
+    /// <summary>Drop cached metadata for archives that were deleted or renamed since the last listing and enforce cache budget.</summary>
     private void EvictStaleModMetaCache(HashSet<string> liveLeaves)
     {
         foreach (string key in _modMetaCache.Keys)
@@ -1377,6 +1460,87 @@ public partial class LanSaveUploadServer : RefCounted
                 _modMetaCache.TryRemove(key, out _);
             }
         }
+        TrimModMetaCacheBudget();
+    }
+
+    private void TrimModMetaCacheBudget()
+    {
+        if (_modMetaCache.Count <= MaxModMetaCacheEntries)
+        {
+            return;
+        }
+        int toRemove = _modMetaCache.Count - MaxModMetaCacheEntries;
+        foreach (string key in _modMetaCache.Keys)
+        {
+            if (toRemove <= 0)
+            {
+                break;
+            }
+            if (_modMetaCache.TryRemove(key, out _))
+            {
+                toRemove--;
+            }
+        }
+    }
+
+    private static readonly HashSet<string> PeerModSaveExactFileNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "system.json",
+        "system.sav",
+        "save_system.json",
+        "save_manifest.json",
+        "hbox_localstorage.json",
+        "global.rpgsave",
+        "common.rpgsave",
+        "config.rpgsave",
+    };
+
+    private static bool ValidateOpenModZipStream(FileStream modStream, CancellationToken ct)
+    {
+        modStream.Position = 0;
+        if (!ModVfs.TryPreflightZipEntryCount(modStream, ModVfs.MaxZipEntriesPerArchive, out _, out Encoding zipEncoding))
+        {
+            return false;
+        }
+        ct.ThrowIfCancellationRequested();
+        modStream.Position = 0;
+        using var archive = new ZipArchive(modStream, ZipArchiveMode.Read, leaveOpen: true, entryNameEncoding: zipEncoding);
+        if (archive.Entries.Count > ModVfs.MaxZipEntriesPerArchive)
+        {
+            return false;
+        }
+        int fileCount = 0;
+        foreach (ZipArchiveEntry entry in archive.Entries)
+        {
+            ct.ThrowIfCancellationRequested();
+            string fullName = entry.FullName;
+            if (string.IsNullOrEmpty(fullName))
+            {
+                continue;
+            }
+            if (!ModVfs.IsSafeArchiveEntryPath(fullName, out string safePath))
+            {
+                return false;
+            }
+            if (fullName.EndsWith('/') || fullName.EndsWith('\\'))
+            {
+                continue;
+            }
+            string lower = safePath.ToLowerInvariant();
+            int slash = lower.LastIndexOf('/');
+            string fileName = slash >= 0 ? lower[(slash + 1)..] : lower;
+            int dot = fileName.LastIndexOf('.');
+            string ext = dot >= 0 ? fileName[dot..] : "";
+            if (ext is ".sav" or ".rpgsave"
+                || PeerModSaveExactFileNames.Contains(fileName)
+                || (ext == ".json" && (fileName.StartsWith("save_", StringComparison.Ordinal)
+                    || fileName.StartsWith("slot_", StringComparison.Ordinal))))
+            {
+                return false;
+            }
+            fileCount++;
+        }
+        return fileCount > 0;
     }
 
     private async Task HandlePeerModDownloadGetAsync(NetworkStream stream, string rawQuery, CancellationToken ct)
@@ -1420,57 +1584,21 @@ public partial class LanSaveUploadServer : RefCounted
             return;
         }
 
-        FileInfo info;
+        bool acquiredPullSlot;
         try
         {
-            info = new FileInfo(candidatePath);
+            acquiredPullSlot = _pullSlots.Wait(0);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        catch (ObjectDisposedException)
         {
-            await WriteJsonResponseAsync(stream, 404, "Not Found", new LanUploadResponseDto
-            {
-                Ok = false,
-                Error = "目标 Mod 文件不可访问",
-            }, ct).ConfigureAwait(false);
             return;
         }
-
-        if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0)
+        if (!acquiredPullSlot)
         {
-            await WriteJsonResponseAsync(stream, 404, "Not Found", new LanUploadResponseDto
+            await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new LanUploadResponseDto
             {
                 Ok = false,
-                Error = "未找到指定的 Mod 压缩包",
-            }, ct).ConfigureAwait(false);
-            return;
-        }
-
-        if (info.Length <= 0 || info.Length > MaxShareableModZipBytes)
-        {
-            await WriteJsonResponseAsync(stream, 413, "Content Too Large", new LanUploadResponseDto
-            {
-                Ok = false,
-                Error = "目标 Mod 压缩包体积超出 512 MiB 上限",
-            }, ct).ConfigureAwait(false);
-            return;
-        }
-
-        if (!HasZipFileMagic(candidatePath))
-        {
-            await WriteJsonResponseAsync(stream, 400, "Bad Request", new LanUploadResponseDto
-            {
-                Ok = false,
-                Error = "目标文件不是有效的 .zip 压缩包",
-            }, ct).ConfigureAwait(false);
-            return;
-        }
-
-        if (!TryValidateShareableModZip(requestedName, candidatePath, info, requireSha256: false, ct, out _, out _))
-        {
-            await WriteJsonResponseAsync(stream, 404, "Not Found", new LanUploadResponseDto
-            {
-                Ok = false,
-                Error = "未找到指定的 Mod 压缩包",
+                Error = "当前已有过多设备正在拉取文件，请稍后重试",
             }, ct).ConfigureAwait(false);
             return;
         }
@@ -1479,6 +1607,31 @@ public partial class LanSaveUploadServer : RefCounted
         var responseCommitState = new LanResponseCommitState();
         try
         {
+            FileAttributes attrs;
+            try
+            {
+                attrs = File.GetAttributes(candidatePath);
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                await WriteJsonResponseAsync(stream, 404, "Not Found", new LanUploadResponseDto
+                {
+                    Ok = false,
+                    Error = "未找到指定的 Mod 压缩包",
+                }, ct).ConfigureAwait(false);
+                return;
+            }
+            if ((attrs & FileAttributes.ReparsePoint) != 0 || (attrs & FileAttributes.Directory) != 0)
+            {
+                await WriteJsonResponseAsync(stream, 404, "Not Found", new LanUploadResponseDto
+                {
+                    Ok = false,
+                    Error = "未找到指定的 Mod 压缩包",
+                }, ct).ConfigureAwait(false);
+                return;
+            }
+
+            // Open a single read-locked handle and perform size, magic, archive validation, and streaming against it.
             modStream = new FileStream(candidatePath, FileMode.Open, System.IO.FileAccess.Read, FileShare.Read, 65536, useAsync: true);
             long openLength = modStream.Length;
             if (openLength <= 0 || openLength > MaxShareableModZipBytes)
@@ -1491,6 +1644,7 @@ public partial class LanSaveUploadServer : RefCounted
                 }, ct).ConfigureAwait(false);
                 return;
             }
+
             byte[] hdr = new byte[4];
             int hdrRead = await modStream.ReadAsync(hdr.AsMemory(0, 4), ct).ConfigureAwait(false);
             bool validMagic = hdrRead == 4 && hdr[0] == 0x50 && hdr[1] == 0x4B
@@ -1506,44 +1660,36 @@ public partial class LanSaveUploadServer : RefCounted
                 }, ct).ConfigureAwait(false);
                 return;
             }
-            modStream.Position = 0;
 
-            bool acquiredPullSlot;
+            bool validArchive;
             try
             {
-                acquiredPullSlot = _pullSlots.Wait(0);
+                validArchive = ValidateOpenModZipStream(modStream, ct);
             }
-            catch (ObjectDisposedException)
+            catch (InvalidDataException)
             {
-                return;
+                validArchive = false;
             }
-            if (!acquiredPullSlot)
+            if (!validArchive)
             {
-                responseCommitState.MarkCommitted();
-                await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new LanUploadResponseDto
+                await WriteJsonResponseAsync(stream, 404, "Not Found", new LanUploadResponseDto
                 {
                     Ok = false,
-                    Error = "当前已有过多设备正在拉取文件，请稍后重试",
+                    Error = "未找到指定的 Mod 压缩包",
                 }, ct).ConfigureAwait(false);
                 return;
             }
 
-            try
-            {
-                TouchActivity();
-                await WriteFileDownloadResponseAsync(
-                    stream,
-                    info.Name,
-                    modStream,
-                    openLength,
-                    ct,
-                    TouchActivity,
-                    responseCommitState.MarkCommitted).ConfigureAwait(false);
-            }
-            finally
-            {
-                try { _pullSlots.Release(); } catch (ObjectDisposedException) { }
-            }
+            modStream.Position = 0;
+            TouchActivity();
+            await WriteFileDownloadResponseAsync(
+                stream,
+                requestedName,
+                modStream,
+                openLength,
+                ct,
+                TouchActivity,
+                responseCommitState.MarkCommitted).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -1564,6 +1710,7 @@ public partial class LanSaveUploadServer : RefCounted
             {
                 await modStream.DisposeAsync().ConfigureAwait(false);
             }
+            try { _pullSlots.Release(); } catch (ObjectDisposedException) { }
         }
     }
 
@@ -1662,7 +1809,9 @@ public partial class LanSaveUploadServer : RefCounted
             return true;
         }
 
+        ct.ThrowIfCancellationRequested();
         ModZipInspectionResult inspect = ModVfs.InspectZipArchive(fullPath);
+        ct.ThrowIfCancellationRequested();
         if (!inspect.Ok || inspect.HasSaveSignature)
         {
             _modMetaCache.TryRemove(leaf, out _);
@@ -1673,6 +1822,10 @@ public partial class LanSaveUploadServer : RefCounted
         if (requireSha256)
         {
             sha256 = ComputeFileSha256Hex(fullPath, ct);
+            if (!_modMetaCache.ContainsKey(leaf) && _modMetaCache.Count >= MaxModMetaCacheEntries)
+            {
+                TrimModMetaCacheBudget();
+            }
             _modMetaCache[leaf] = (info.Length, writeTicks, sha256, hasScripts);
         }
         return true;

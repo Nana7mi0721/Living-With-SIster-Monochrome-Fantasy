@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -1793,22 +1794,27 @@ public sealed class SaveAndVmSecurityTests
             Assert.True(session.HasAnyRecoverySave());
 
             // Same mtime on slot 32: SavedAt tie-breaker decides.
+            // Invalidate the save cache after same-length/same-mtime rewrites so NTFS tick granularity cannot return stale data.
             string slot32Path = Path.Combine(saveDir, "save_32.json");
             SaveCodec.Write(slot32Path, new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", SavedAt = "2026-12-01T10:59:59Z", Vars = new List<int> { 0, 32 } });
             File.SetLastWriteTimeUtc(slot32Path, bgMtime);
+            session.InvalidateSaveCache(slot32Path);
             Assert.True(session.HasNewerBgResume());
 
             SaveCodec.Write(slot32Path, new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", SavedAt = "2026-12-01T11:00:00Z", Vars = new List<int> { 0, 32 } });
             File.SetLastWriteTimeUtc(slot32Path, bgMtime);
+            session.InvalidateSaveCache(slot32Path);
             Assert.False(session.HasNewerBgResume());
 
             // Reset slot 32 back to older, then make slot 25 .bak newer than bg_resume with corrupt main.
             File.SetLastWriteTimeUtc(slot32Path, olderMtime);
+            session.InvalidateSaveCache(slot32Path);
             string slot25Path = Path.Combine(saveDir, "save_25.json");
             SaveCodec.Write(slot25Path + ".bak", new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", SavedAt = "2026-12-01T12:00:00Z", Vars = new List<int> { 0, 250 } });
             File.SetLastWriteTimeUtc(slot25Path + ".bak", newerMtime);
             File.WriteAllText(slot25Path, "{corrupt main");
             File.SetLastWriteTimeUtc(slot25Path, newerMtime.AddMinutes(5));
+            session.InvalidateSaveCache(slot25Path);
             Assert.False(session.HasNewerBgResume());
 
             // LoadLatestRecoverySave selects slot 25 (.bak at 12:00:00Z) over bg_resume (11:00:00Z).
@@ -2454,5 +2460,293 @@ public sealed class SaveAndVmSecurityTests
         {
             Directory.Delete(tmp, recursive: true);
         }
+    }
+
+    [Fact]
+    public void EventVm_RestoreInstance_RejectsInvalidWaitKindDuplicateIdAndMaxInstances()
+    {
+        var vm = new EventVm();
+        var prog = new Program { Id = 1, Title = "test", SelfBase = Program.CommonSelfBase };
+        vm.RegisterProgram(prog);
+
+        var negativeWait = new Instance { Id = 1, EventId = 1, Program = prog };
+        negativeWait.Wait.Kind = (WaitStateKind)(-1);
+        Assert.Throws<ArgumentOutOfRangeException>(() => vm.RestoreInstance(negativeWait));
+
+        var overflowWait = new Instance { Id = 2, EventId = 1, Program = prog };
+        overflowWait.Wait.Kind = (WaitStateKind)((int)WaitStateKind.KeyInput + 1);
+        Assert.Throws<ArgumentOutOfRangeException>(() => vm.RestoreInstance(overflowWait));
+        Assert.Empty(vm.Instances);
+
+        vm.RestoreInstance(new Instance { Id = 10, EventId = 1, Program = prog });
+        Assert.Throws<InvalidOperationException>(() =>
+            vm.RestoreInstance(new Instance { Id = 10, EventId = 1, Program = prog }));
+        Assert.Single(vm.Instances);
+
+        for (int i = 2; i <= EventVm.MaxInstances; i++)
+        {
+            vm.RestoreInstance(new Instance { Id = 100 + i, EventId = 1, Program = prog });
+        }
+        Assert.Equal(EventVm.MaxInstances, vm.Instances.Count);
+        Assert.Throws<InvalidOperationException>(() =>
+            vm.RestoreInstance(new Instance { Id = 99_999, EventId = 1, Program = prog }));
+    }
+
+    [Fact]
+    public void GameSession_RestoreInstances_DropsInvalidWaitKindDuplicatesAndExcessInstances()
+    {
+        string tmp = CreateTempDir("restore_instances_validation");
+        try
+        {
+            string programsPath = Path.Combine(tmp, "programs.json");
+            File.WriteAllText(programsPath, """
+            {
+              "common_events": [
+                {
+                  "id": 10,
+                  "title": "ValidCE10",
+                  "slots": [ { "op": 180, "params": [10], "strings": [] } ]
+                }
+              ],
+              "maps": [
+                { "id": 1005, "file": "SampleMapA.mps", "width": 10, "height": 10, "events": [] }
+              ]
+            }
+            """);
+
+            string savePath = Path.Combine(tmp, "save_01.json");
+            var vm = new TestVmSession();
+            var view = new TestGameView();
+            var session = new GameSession(vm, view, programsPath, savePath);
+            vm.Vm.RegisterProgram(Program.FromSlots(10, "ValidCE10", [Slot.Command(180, [10])]));
+
+            var state = new SaveState
+            {
+                MapId = 1005,
+                MapFile = "SampleMapA.mps",
+                Instances = new List<SavedInstance>
+                {
+                    new() { Id = 1, Kind = "ce", EventId = 10, Pc = 0, WaitKind = 0 },
+                    new() { Id = 1, Kind = "ce", EventId = 10, Pc = 0, WaitKind = 0 },
+                    new() { Id = 2, ParentId = 1, Kind = "ce", EventId = 10, Pc = 0, WaitKind = 0 },
+                    new() { Id = 3, Kind = "ce", EventId = 10, Pc = 0, WaitKind = 99 },
+                    new() { Id = 4, Kind = "ce", EventId = 10, Pc = 0, WaitKind = -1 },
+                }
+            };
+            var audit = new SaveAuditReport();
+            MethodInfo restoreMethod = typeof(GameSession).GetMethod(
+                "RestoreInstances",
+                BindingFlags.Instance | BindingFlags.NonPublic)!;
+            restoreMethod.Invoke(session, [state, audit]);
+
+            Assert.Equal(2, vm.Vm.Instances.Count);
+            Assert.NotNull(vm.Vm.FindInstance(1));
+            Instance? child = vm.Vm.FindInstance(2);
+            Assert.NotNull(child);
+            Assert.Equal(1, child!.ParentId);
+            Assert.Null(vm.Vm.FindInstance(3));
+            Assert.Null(vm.Vm.FindInstance(4));
+            Assert.Equal(3, audit.DroppedCoroutines.Count);
+
+            // Verify MaxInstances cap across restore.
+            vm.Vm.StopAll();
+            var huge = new SaveState { MapId = 1005, MapFile = "SampleMapA.mps" };
+            for (int i = 1; i <= EventVm.MaxInstances + 5; i++)
+            {
+                huge.Instances.Add(new SavedInstance { Id = i, Kind = "ce", EventId = 10, Pc = 0, WaitKind = 0 });
+            }
+            var capAudit = new SaveAuditReport();
+            restoreMethod.Invoke(session, [huge, capAudit]);
+            Assert.Equal(EventVm.MaxInstances, vm.Vm.Instances.Count);
+            Assert.Equal(5, capAudit.DroppedCoroutines.Count);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void GameSession_MissingMapTeleport_PreservesLiveState_AndMap3GuardBlocksNonTitle()
+    {
+        string tmp = CreateTempDir("teleport_guards");
+        try
+        {
+            string programsPath = Path.Combine(tmp, "programs.json");
+            File.WriteAllText(programsPath, """
+            {
+              "common_events": [
+                {
+                  "id": 10,
+                  "title": "LiveCE",
+                  "slots": [ { "op": 180, "params": [10], "strings": [] } ]
+                }
+              ],
+              "maps": [
+                { "id": 1005, "file": "SampleMapA.mps", "width": 10, "height": 10, "events": [] }
+              ]
+            }
+            """);
+
+            string savePath = Path.Combine(tmp, "save_01.json");
+            var vm = new TestVmSession();
+            foreach (var kv in ProgramLoader.LoadCommonEvents(programsPath))
+                vm.Vm.RegisterProgram(kv.Value);
+            var view = new TestGameView();
+            var session = new GameSession(vm, view, programsPath, savePath);
+            SaveCodec.Write(savePath, new SaveState
+            {
+                MapId = 1005,
+                MapFile = "SampleMapA.mps",
+                LeaderX = 4,
+                LeaderY = 7,
+                Vars = new List<int> { 0, 77 },
+                Instances = new List<SavedInstance>
+                {
+                    new() { Id = 1, Kind = "ce", EventId = 10, Pc = 0, WaitKind = (int)WaitStateKind.Frames, WaitFrames = 10 }
+                }
+            });
+
+            Assert.True(session.LoadGameFrom(savePath));
+            Assert.Equal("bedroom", session.Phase);
+            Assert.Equal(1005, session.MapData?.Id);
+            Assert.Equal(4, session.LeaderX);
+            Assert.Equal(7, session.LeaderY);
+            Assert.Single(vm.Vm.Instances);
+
+            // Teleport to a missing map must preserve phase, map, leader position, and live VM state.
+            session.QueueTeleport(-1, 9999, 1, 2, 0);
+            session.AdvanceFrame();
+            Assert.Equal("bedroom", session.Phase);
+            Assert.Equal(1005, session.MapData?.Id);
+            Assert.Equal(4, session.LeaderX);
+            Assert.Equal(7, session.LeaderY);
+            Assert.Single(vm.Vm.Instances);
+            Assert.Equal(77, vm.Vm.Vars.Get(1));
+            Assert.Contains("missing", view.LastStatus, StringComparison.OrdinalIgnoreCase);
+
+            // Teleport to map 3 outside title phase must not call StartNewGameNow().
+            session.QueueTeleport(-1, 3, 2, 3, 0);
+            session.AdvanceFrame();
+            Assert.Equal("bedroom", session.Phase);
+            Assert.Equal(1005, session.MapData?.Id);
+            Assert.Equal(4, session.LeaderX);
+            Assert.Equal(7, session.LeaderY);
+            Assert.Single(vm.Vm.Instances);
+            Assert.Equal(77, vm.Vm.Vars.Get(1));
+            Assert.Contains("title", view.LastStatus, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void EventVm_ReapFinished_RemovesBeforeCallbackAndToleratesReentrantMutation()
+    {
+        var vm = new EventVm();
+        var parentProg = Program.FromSlots(10, "Parent", [Slot.Command(210, [500_020, 0]), Slot.Command(172)]);
+        var childProg = Program.FromSlots(20, "Child", [Slot.Command(172)]);
+        var extraProg = Program.FromSlots(30, "Extra", [Slot.Command(180, [5])]);
+        vm.RegisterProgram(parentProg);
+        vm.RegisterProgram(childProg);
+        vm.RegisterProgram(extraProg);
+
+        var parent = vm.CreateInstance(10)!;
+        parent.Pc = 1;
+        var child = vm.CreateInstance(20, parentId: parent.Id)!;
+        child.Pc = child.Program.Len;
+        parent.Wait.WaitForChild(child.Id);
+        var sibling = vm.CreateInstance(20)!;
+        sibling.Pc = sibling.Program.Len;
+
+        var seen = new List<int>();
+        bool sawChildAlreadyRemoved = false;
+        bool sawParentStillWaiting = false;
+        vm.OnInstanceFinished = inst =>
+        {
+            seen.Add(inst.Id);
+            if (inst.Id == child.Id)
+            {
+                sawChildAlreadyRemoved = vm.FindInstance(child.Id) == null;
+                sawParentStillWaiting = parent.Wait.Kind == WaitStateKind.Child && parent.Wait.ChildId == child.Id;
+                vm.CreateInstance(extraProg);
+            }
+            // Re-entrant ReapFinished must be safe and must not double-notify already-reaped coroutines.
+            vm.ReapFinished();
+        };
+
+        int woken = vm.ReapFinished();
+        Assert.Equal(1, woken);
+        Assert.True(sawChildAlreadyRemoved);
+        Assert.True(sawParentStillWaiting);
+        Assert.Equal(2, seen.Count);
+        Assert.Contains(child.Id, seen);
+        Assert.Contains(sibling.Id, seen);
+        Assert.Equal(WaitStateKind.None, parent.Wait.Kind);
+        Assert.True(parent.JustResumedFromChild);
+        Assert.Contains(vm.Instances, i => i.EventId == 30);
+    }
+
+    private sealed class OrderedCallHost : NullHost
+    {
+        public List<(int Target, bool ArgBoundWhenNotified)> Events { get; } = new();
+        public EventVm? Vm { get; set; }
+
+        public override void CommonEventCall(int target, int[] args, string[] strings)
+        {
+            Instance? callee = null;
+            if (Vm != null)
+            {
+                for (int i = Vm.Instances.Count - 1; i >= 0; i--)
+                {
+                    if (Vm.Instances[i].EventId == target)
+                    {
+                        callee = Vm.Instances[i];
+                        break;
+                    }
+                }
+            }
+            bool bound = callee != null && callee.Self.Get(Magic.SelfArgBase) == (args.Length > 0 ? args[0] : -1);
+            Events.Add((target, bound));
+        }
+    }
+
+    [Fact]
+    public void EventVm_CallByName300_PreservesHostOrderingParallelFlagAndShouldSkipCallScope()
+    {
+        var host = new OrderedCallHost();
+        var vm = new EventVm { Host = host };
+        host.Vm = vm;
+
+        int skipHookCalls = 0;
+        vm.ShouldSkipCall = (_, _) =>
+        {
+            skipHookCalls++;
+            return true;
+        };
+
+        vm.RegisterProgram(Program.FromSlots(55, "TargetByName", [Slot.Command(180, [10])]));
+        // status: 1 numeric arg (low nibble = 1), literal arg 42.
+        vm.RegisterProgram(Program.FromSlots(66, "Caller300",
+        [
+            Slot.Command(300, [0, 1, 42], ["TargetByName"]),
+            Slot.Command(172)
+        ]));
+
+        var caller = vm.CreateInstance(66)!;
+        caller.IsParallel = true;
+        vm.StepFrame();
+
+        Assert.Equal(0, skipHookCalls);
+        Assert.Single(host.Events);
+        Assert.Equal(55, host.Events[0].Target);
+        Assert.False(host.Events[0].ArgBoundWhenNotified);
+
+        var spawned = vm.Instances.Find(i => i.EventId == 55);
+        Assert.NotNull(spawned);
+        Assert.True(spawned!.IsParallel);
+        Assert.Equal(42, spawned.Self.Get(Magic.SelfArgBase));
     }
 }

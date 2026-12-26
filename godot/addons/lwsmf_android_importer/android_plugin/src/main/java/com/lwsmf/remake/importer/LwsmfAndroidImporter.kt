@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Looper
+import android.os.StatFs
 import android.provider.MediaStore
 import android.view.Display
 import android.view.Surface
@@ -151,6 +152,36 @@ internal object AndroidExportHelpers {
             return null
         }
         return canonicalSource
+    }
+
+    fun hasEnoughSpaceForExport(
+        availableBytes: Long,
+        fileSizeBytes: Long,
+    ): Boolean {
+        if (availableBytes < 0L || fileSizeBytes <= 0L) {
+            return false
+        }
+        return availableBytes >= fileSizeBytes
+    }
+
+    fun validateExportSourceAndSpace(
+        sourcePath: String,
+        allowedRoots: Collection<File?>,
+        availableBytes: Long,
+        canonicalizer: (File) -> File = { it.canonicalFile },
+        onError: (String) -> Unit,
+    ): File? {
+        val sourceFile = resolveAllowedExportSource(
+            sourcePath = sourcePath,
+            allowedRoots = allowedRoots,
+            canonicalizer = canonicalizer,
+            onError = onError,
+        ) ?: return null
+        if (!hasEnoughSpaceForExport(availableBytes, sourceFile.length())) {
+            onError("可用存储空间不足，无法导出文件")
+            return null
+        }
+        return sourceFile
     }
 
     fun openOutputStreamWithFallback(
@@ -624,6 +655,10 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
         activeActivity.runOnUiThread {
             if (isActivityUsable(activeActivity)) {
                 AntiSafImportDispatcher.dispatchSmartPicker(activeActivity, REQUEST_CODE_PICK_FILE)
+            } else {
+                val safeErr = "Android Activity 正在退出，无法打开文件选择器"
+                lastImportError.set(safeErr)
+                emitSignal(IMPORT_FAILED_SIGNAL, safeErr)
             }
         }
         return true
@@ -638,6 +673,10 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
         activeActivity.runOnUiThread {
             if (isActivityUsable(activeActivity)) {
                 AntiSafImportDispatcher.dispatchSmartPicker(activeActivity, REQUEST_CODE_PICK_MOD)
+            } else {
+                val safeErr = "Android Activity 正在退出，无法打开文件选择器"
+                lastImportError.set(safeErr)
+                emitSignal(IMPORT_FAILED_SIGNAL, safeErr)
             }
         }
         return true
@@ -697,6 +736,12 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
                     return@submitIoTask
                 }
                 cleanupExpiredSaveExports(exportsDir)
+
+                val availableBytes = queryAvailableBytes(exportsDir)
+                if (!AndroidExportHelpers.hasEnoughSpaceForExport(availableBytes, sourceFile.length())) {
+                    emitSaveExportFailed("可用存储空间不足，无法准备分享文件")
+                    return@submitIoTask
+                }
 
                 val prepared = StagingSecurityPolicy.prepareSharesheetStagedFile(exportsDir, safeName)
                 if (prepared == null) {
@@ -828,29 +873,40 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
     override fun onMainActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode == REQUEST_CODE_PICK_FILE || requestCode == REQUEST_CODE_PICK_MOD) {
             if (resultCode != Activity.RESULT_OK || data == null) {
+                val safeErr = if (resultCode == Activity.RESULT_CANCELED) {
+                    "已取消选择文件"
+                } else {
+                    "未获取到所选文件"
+                }
+                lastImportError.set(safeErr)
+                emitSignal(IMPORT_FAILED_SIGNAL, safeErr)
                 return
             }
             val ctx = activity?.applicationContext ?: context ?: return
             val isMod = requestCode == REQUEST_CODE_PICK_MOD
             val mode = if (isMod) StagingSecurityPolicy.ImportMode.MOD else StagingSecurityPolicy.ImportMode.SAVE
             val source = if (isMod) "android_mod_picker" else "android_oem_picker"
-            submitIoTask {
-                val outcome = runCatching {
-                    UriStagingImporter.importFromIntentDetailed(ctx, data, source, mode)
-                }.getOrElse { ex ->
-                    val detail = ex.message?.takeIf { it.isNotBlank() } ?: "unknown"
-                    UriStagingImporter.ImportOutcome(null, "导入文件时发生异常：$detail")
-                }
-                if (outcome.batch != null) {
-                    lastImportError.set("")
-                    emitSignal(IMPORT_BATCH_READY_SIGNAL, outcome.batch.batchId)
-                } else {
-                    val safeErr = AndroidDiagnosticRedactor.redactPaths(
-                        outcome.errorMessage.ifBlank { "所选文件未通过安全校验" },
-                    )
-                    lastImportError.set(safeErr)
-                    emitSignal(IMPORT_FAILED_SIGNAL, safeErr)
-                }
+            if (!submitIoTask {
+                    val outcome = runCatching {
+                        UriStagingImporter.importFromIntentDetailed(ctx, data, source, mode)
+                    }.getOrElse { ex ->
+                        val detail = ex.message?.takeIf { it.isNotBlank() } ?: "unknown"
+                        UriStagingImporter.ImportOutcome(null, "导入文件时发生异常：$detail")
+                    }
+                    if (outcome.batch != null) {
+                        lastImportError.set("")
+                        emitSignal(IMPORT_BATCH_READY_SIGNAL, outcome.batch.batchId)
+                    } else {
+                        val safeErr = AndroidDiagnosticRedactor.redactPaths(
+                            outcome.errorMessage.ifBlank { "所选文件未通过安全校验" },
+                        )
+                        lastImportError.set(safeErr)
+                        emitSignal(IMPORT_FAILED_SIGNAL, safeErr)
+                    }
+                }) {
+                val safeErr = "导入导出服务已关闭"
+                lastImportError.set(safeErr)
+                emitSignal(IMPORT_FAILED_SIGNAL, safeErr)
             }
             return
         }
@@ -920,16 +976,34 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
         }
     }
 
+    private fun queryAvailableBytes(dir: File?): Long {
+        if (dir == null) {
+            return -1L
+        }
+        return try {
+            StatFs(dir.absolutePath).availableBytes
+        } catch (_: Exception) {
+            -1L
+        }
+    }
+
     private fun exportViaMediaStoreDownloads(context: Context, pending: PendingLocalExport) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             emitSaveExportFailed("MediaStore 下载回退仅支持 Android 10+")
             return
         }
-        val sourceFile = File(pending.sourcePath)
-        if (!sourceFile.isFile) {
-            emitSaveExportFailed("导出源文件不存在")
-            return
-        }
+        val statsDir = runCatching {
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        }.getOrNull()?.takeIf { it.exists() }
+            ?: runCatching { context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) }.getOrNull()
+            ?: context.cacheDir
+        val sourceFile = AndroidExportHelpers.validateExportSourceAndSpace(
+            sourcePath = pending.sourcePath,
+            allowedRoots = allowedExportRoots(context),
+            availableBytes = queryAvailableBytes(statsDir),
+        ) { reason ->
+            emitSaveExportFailed(reason)
+        } ?: return
         val resolver = context.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, pending.safeName)

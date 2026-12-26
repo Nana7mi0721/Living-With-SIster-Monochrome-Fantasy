@@ -128,13 +128,20 @@ func _run_offline_tests(failures: Array[String]) -> void:
 	if stage.picture_rect(12) != Rect2(10, 20, 16, 12):
 		failures.append("track_picture 2x2 split rect under 2x expected (10,20,16,12), got %s" % str(stage.picture_rect(12)))
 
-	# Corrupt HD decode falls back to 1x and reports scale=1.0 regardless of call order.
+	# hd_scale() must never trigger synchronous texture decoding; after a decode fails
+	# via texture(), hd_scale() reports 1.0 and the fallback texture renders at 1x.
+	var reads_before_scale := pak.read_calls.size()
 	var corrupt_scale_first := db.hd_scale("Picture/corrupt_hd.png")
-	if absf(corrupt_scale_first - 1.0) > 0.001:
-		failures.append("corrupt HD queried via hd_scale first must return 1.0, got %.3f" % corrupt_scale_first)
+	if pak.read_calls.size() != reads_before_scale:
+		failures.append("hd_scale() must not trigger synchronous hd_pak reads (before=%d after=%d)" % [reads_before_scale, pak.read_calls.size()])
+	if absf(corrupt_scale_first - 2.0) > 0.001:
+		failures.append("unverified HD manifest entry queried via hd_scale must return manifest scale 2.0, got %.3f" % corrupt_scale_first)
 	var corrupt_tex := db.texture("Picture/corrupt_hd.png")
 	if corrupt_tex == null or corrupt_tex.get_size() != Vector2(18, 12):
 		failures.append("corrupt HD must fall back to 1x 18x12 texture")
+	var corrupt_scale_after_fail := db.hd_scale("Picture/corrupt_hd.png")
+	if absf(corrupt_scale_after_fail - 1.0) > 0.001:
+		failures.append("corrupt HD queried after failed decode must return 1.0, got %.3f" % corrupt_scale_after_fail)
 	stage.track_picture(13, 0, "Picture/corrupt_hd.png", "", [0, 1, 1, 1, 255, 5, 5, 100], 0, 0)
 	if stage.picture_rect(13) != Rect2(5, 5, 18, 12):
 		failures.append("corrupt HD fallback hit rect expected (5,5,18,12), got %s" % str(stage.picture_rect(13)))

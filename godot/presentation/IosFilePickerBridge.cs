@@ -15,6 +15,7 @@ namespace Lwsmf.Presentation;
 public partial class IosFilePickerBridge : RefCounted
 {
     private const int PathBufferBytes = 4096;
+    private const int MaxPathBufferBytes = 65536;
     private const int PendingBatchBufferBytes = 65536;
     private const int MaxPendingBatchBufferBytes = 4 * 1024 * 1024;
     private const int LanIpBufferBytes = 1024;
@@ -377,14 +378,38 @@ public partial class IosFilePickerBridge : RefCounted
             try
             {
                 _pollBuf[0] = 0;
-                if (lwsmf_ios_poll_picker_result(_pollBuf, _pollBuf.Length, out int status) == 0)
+                byte[] activeBuf = _pollBuf;
+                int rc = lwsmf_ios_poll_picker_result(activeBuf, activeBuf.Length, out int status);
+                if (rc == 0)
                 {
                     return EmptyResult();
                 }
 
-                int nulIndex = Array.IndexOf(_pollBuf, (byte)0);
-                int byteCount = nulIndex >= 0 ? nulIndex : _pollBuf.Length;
-                string path = byteCount > 0 ? Encoding.UTF8.GetString(_pollBuf, 0, byteCount) : "";
+                if (rc < 0)
+                {
+                    long needed = -(long)rc;
+                    if (needed <= 0 || needed > MaxPathBufferBytes)
+                    {
+                        _lastError = $"Picker result path exceeds buffer limit ({needed} bytes).";
+                        return new Godot.Collections.Dictionary
+                        {
+                            ["status"] = 2,
+                            ["path"] = "",
+                            ["error"] = _lastError,
+                        };
+                    }
+                    activeBuf = new byte[(int)needed];
+                    activeBuf[0] = 0;
+                    rc = lwsmf_ios_poll_picker_result(activeBuf, activeBuf.Length, out status);
+                    if (rc <= 0)
+                    {
+                        return EmptyResult();
+                    }
+                }
+
+                int nulIndex = Array.IndexOf(activeBuf, (byte)0);
+                int byteCount = nulIndex >= 0 ? nulIndex : activeBuf.Length;
+                string path = byteCount > 0 ? Encoding.UTF8.GetString(activeBuf, 0, byteCount) : "";
                 string errText = "";
                 if (status == 2 && LastErrorExportAvailable)
                 {

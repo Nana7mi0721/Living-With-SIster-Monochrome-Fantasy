@@ -160,7 +160,7 @@ public sealed class GameSession
     }
 
     private bool CanStepParallelInstanceImpl(Instance inst) =>
-        _vm.Map!.IsParallelInstanceValid(inst, _vm.Vm);
+        _vm.Map is { } map && map.IsParallelInstanceValid(inst, _vm.Vm);
 
     public void InvalidateSaveCache(string? path = null) => _saveStore.InvalidateSaveCache(path);
 
@@ -568,16 +568,25 @@ public sealed class GameSession
         }
         if (request.Map == 3)
         {
-            StartNewGameNow();
+            if (Phase == "title")
+            {
+                StartNewGameNow();
+                return;
+            }
+            _view.SetStatus("teleport map=3 ignored outside title phase");
             return;
         }
         MapDefinition? resolvedTarget = ResolveMapDefinition(request.Map);
-        int targetMapId = resolvedTarget?.Id ?? request.Map;
-        if (_map != null && _map.Id == targetMapId && _leaderX == request.X && _leaderY == request.Y) return;
+        if (resolvedTarget == null)
+        {
+            _view.SetStatus($"map {request.Map} missing from programs.json");
+            return;
+        }
+        if (_map != null && _map.Id == resolvedTarget.Id && _leaderX == request.X && _leaderY == request.Y) return;
 
         _leaderX = request.X;
         _leaderY = request.Y;
-        EnterMap(request.Map);
+        EnterMap(request.Map, preResolvedMap: resolvedTarget);
     }
 
     public void MoveLeader(int dx, int dy, int facing)
@@ -1230,8 +1239,11 @@ public sealed class GameSession
     public bool LoadGame() => LoadGameFrom(_savePath);
 
     private static readonly bool ProfileEnabled =
-        string.Equals(Environment.GetEnvironmentVariable("LWSMF_PROFILE"), "1", StringComparison.Ordinal)
-        || string.Equals(Environment.GetEnvironmentVariable("LWsmf_PROFILE"), "1", StringComparison.Ordinal);
+        string.Equals(
+            Environment.GetEnvironmentVariable("LWSMF_PROFILE")
+                ?? Environment.GetEnvironmentVariable("LWsmf_PROFILE"),
+            "1",
+            StringComparison.Ordinal);
 
     private long _lastEnterMapTicks;
 
@@ -1785,13 +1797,50 @@ public sealed class GameSession
     private void RestoreInstances(SaveState state, SaveAuditReport? audit = null)
     {
         var savedById = new Dictionary<int, SavedInstance>(state.Instances.Count);
-        foreach (SavedInstance saved in state.Instances) savedById[saved.Id] = saved;
+        foreach (SavedInstance saved in state.Instances) savedById.TryAdd(saved.Id, saved);
+        var seenIds = new HashSet<int>(state.Instances.Count);
         var droppedIds = new HashSet<int>();
         var restoredIds = new HashSet<int>(state.Instances.Count);
-        var pending = new List<(SavedInstance Saved, Program Program, bool IsParallel, bool RetainAfterFinish, SelfBankPolicy SelfPolicy)>(state.Instances.Count);
+        var pending = new List<(SavedInstance Saved, Program Program, bool IsParallel, bool RetainAfterFinish, SelfBankPolicy SelfPolicy)>(
+            Math.Min(state.Instances.Count, EventVm.MaxInstances));
         int droppedCount = 0;
         foreach (SavedInstance saved in state.Instances)
         {
+            if (saved.Id <= 0 || saved.Id >= int.MaxValue)
+            {
+                string detail = $"instance={saved.Id} kind={saved.Kind} event={saved.EventId} invalid_id";
+                Console.Error.WriteLine($"[Session] cannot restore instance {saved.Id}: id out of range");
+                audit?.DroppedCoroutines.Add(detail);
+                droppedIds.Add(saved.Id);
+                droppedCount++;
+                continue;
+            }
+            if (!seenIds.Add(saved.Id))
+            {
+                string detail = $"instance={saved.Id} kind={saved.Kind} event={saved.EventId} duplicate_id";
+                Console.Error.WriteLine($"[Session] cannot restore instance {saved.Id}: duplicate id");
+                audit?.DroppedCoroutines.Add(detail);
+                droppedCount++;
+                continue;
+            }
+            if (saved.WaitKind is < (int)WaitStateKind.None or > (int)WaitStateKind.KeyInput)
+            {
+                string detail = $"instance={saved.Id} kind={saved.Kind} event={saved.EventId} wait_kind={saved.WaitKind} invalid";
+                Console.Error.WriteLine($"[Session] cannot restore instance {saved.Id}: invalid wait kind {saved.WaitKind}");
+                audit?.DroppedCoroutines.Add(detail);
+                droppedIds.Add(saved.Id);
+                droppedCount++;
+                continue;
+            }
+            if (_vm.Vm.Instances.Count + pending.Count >= EventVm.MaxInstances)
+            {
+                string detail = $"instance={saved.Id} kind={saved.Kind} event={saved.EventId} instance_limit";
+                Console.Error.WriteLine($"[Session] cannot restore instance {saved.Id}: instance limit ({EventVm.MaxInstances}) reached");
+                audit?.DroppedCoroutines.Add(detail);
+                droppedIds.Add(saved.Id);
+                droppedCount++;
+                continue;
+            }
             if (HasSaveUiAncestor(saved, savedById))
             {
                 droppedIds.Add(saved.Id);
@@ -1887,6 +1936,14 @@ public sealed class GameSession
             {
                 inst.Loops.Add(new LoopCtx { Block = loop.Block, Remaining = loop.Remaining });
             }
+            if (_vm.Vm.Instances.Count >= EventVm.MaxInstances || _vm.Vm.FindInstance(inst.Id) != null)
+            {
+                string detail = $"instance={saved.Id} kind={saved.Kind} event={saved.EventId} collision_or_limit";
+                Console.Error.WriteLine($"[Session] cannot restore instance {saved.Id}: live id collision or instance limit");
+                audit?.DroppedCoroutines.Add(detail);
+                droppedCount++;
+                continue;
+            }
             _vm.Vm.RestoreInstance(inst);
         }
         ClearMissingChildWaits();
@@ -1950,6 +2007,16 @@ public sealed class GameSession
     private void EnterMap(int mapId, Dictionary<int, SelfVars>? selfVars = null, SaveState? restore = null,
         int? skipEventId = null, SaveAuditReport? audit = null, MapDefinition? preResolvedMap = null)
     {
+        // Opcode 130 carries a SystemDB row, not the artifact map id; resolve the file first
+        // so a missing destination leaves the live VM, dialogue, and map state untouched.
+        MapDefinition? resolvedMap = preResolvedMap ?? ResolveMapDefinition(mapId);
+        if (resolvedMap == null)
+        {
+            _view.SetStatus($"map {mapId} missing from programs.json");
+            if (_map == null) Phase = "failed";
+            return;
+        }
+
         _vm.StopAll();
         _vm.ResetDialogueState();
         _messageOpen = false;
@@ -1960,16 +2027,7 @@ public sealed class GameSession
         _view.HideChoices();
         _vm.Map = null;
         _mapRuntime = null;
-
-        // Opcode 130 carries a SystemDB row, not the artifact map id; resolve the file first.
-        _map = preResolvedMap ?? ResolveMapDefinition(mapId);
-        if (_map == null)
-        {
-            _bedroomRefreshAnchors = null;
-            _view.SetStatus($"map {mapId} missing from programs.json");
-            Phase = "failed";
-            return;
-        }
+        _map = resolvedMap;
 
         _ev4HasBedroomRefresh = false;
         _bedroomRefreshAnchors = GameSpecificPatches.TryFindBedroomRefreshAnchors(_map, out var anchors)

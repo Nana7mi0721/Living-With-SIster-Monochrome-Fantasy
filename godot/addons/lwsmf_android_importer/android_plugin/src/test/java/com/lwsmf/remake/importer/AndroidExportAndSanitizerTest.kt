@@ -239,6 +239,146 @@ class AndroidExportAndSanitizerTest {
     }
 
     @Test
+    fun precheckAndStageBatchLeavesZeroFilesWhenOverBatchOrByteQuota() {
+        val stagingRoot = java.nio.file.Files.createTempDirectory("lwsmf_android_precheck_").toFile()
+        try {
+            val indexFile = File(stagingRoot, "pending_imports.json")
+            val existingPayload = StagingSecurityPolicy.ImportBatchPayload(
+                batchId = "existing-1",
+                source = "android_share",
+                timestampUtcMs = 1L,
+                files = listOf(
+                    StagingSecurityPolicy.StagedFileEntry(
+                        stagingPath = File(stagingRoot, "existing-1/save.json").path,
+                        displayName = "save.json",
+                        declaredMime = "application/json",
+                        detectedMagic = "json_text",
+                        sizeBytes = 3000L,
+                        sha256 = "0".repeat(64),
+                    ),
+                ),
+                warnings = emptyList(),
+            )
+            val existingDir = File(stagingRoot, "existing-1").apply { mkdirs() }
+            File(existingDir, "save.json").writeBytes(ByteArray(3000) { 0x41 })
+            StagingSecurityPolicy.atomicWriteText(
+                indexFile,
+                StagingSecurityPolicy.batchesToJsonArrayString(listOf(existingPayload)),
+            )
+
+            // Batch count already at limit: stageBatch must not be invoked and no new file/dir created.
+            var stageInvoked = false
+            val batchCapOutcome = UriStagingImporter.precheckAndStageBatch(
+                indexFile = indexFile,
+                stagingRoot = stagingRoot,
+                declaredIncomingBytes = 100L,
+                maxPendingBatches = 1,
+                maxTotalStagingBytes = 8192L,
+                stageBatch = {
+                    stageInvoked = true
+                    null
+                },
+            )
+            assertNull(batchCapOutcome.batch)
+            assertTrue(batchCapOutcome.errorMessage.contains("上限"))
+            assertFalse(stageInvoked)
+            assertEquals(setOf("pending_imports.json", "existing-1"), stagingRoot.list()?.toSet())
+
+            // Byte quota would be exceeded: stageBatch must not be invoked and no new file/dir created.
+            stageInvoked = false
+            val byteCapOutcome = UriStagingImporter.precheckAndStageBatch(
+                indexFile = indexFile,
+                stagingRoot = stagingRoot,
+                declaredIncomingBytes = 2000L,
+                maxPendingBatches = 5,
+                maxTotalStagingBytes = 4096L,
+                stageBatch = {
+                    stageInvoked = true
+                    null
+                },
+            )
+            assertNull(byteCapOutcome.batch)
+            assertTrue(byteCapOutcome.errorMessage.contains("暂存空间"))
+            assertFalse(stageInvoked)
+            assertEquals(setOf("pending_imports.json", "existing-1"), stagingRoot.list()?.toSet())
+
+            // Unknown declared size fits under precheck, but if actual written batch exceeds cap on commit it is cleaned up.
+            var remainingSeen = -1L
+            val raceOutcome = UriStagingImporter.precheckAndStageBatch(
+                indexFile = indexFile,
+                stagingRoot = stagingRoot,
+                declaredIncomingBytes = 0L,
+                maxPendingBatches = 5,
+                maxTotalStagingBytes = 4096L,
+                stageBatch = { remaining ->
+                    remainingSeen = remaining
+                    val dir = File(stagingRoot, "overflow-batch").apply { mkdirs() }
+                    File(dir, "big.bin").writeBytes(ByteArray(2000) { 0x42 })
+                    dir to existingPayload.copy(batchId = "overflow-batch")
+                },
+            )
+            assertEquals(1096L, remainingSeen)
+            assertNull(raceOutcome.batch)
+            assertTrue(raceOutcome.errorMessage.contains("暂存空间"))
+            assertFalse(File(stagingRoot, "overflow-batch").exists())
+            assertEquals(setOf("pending_imports.json", "existing-1"), stagingRoot.list()?.toSet())
+        } finally {
+            stagingRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun validateExportSourceAndSpaceReusesPathBoundaryAndChecksFreeSpace() {
+        val sandbox = java.nio.file.Files.createTempDirectory("lwsmf_android_export_space_").toFile()
+        try {
+            val filesDir = File(sandbox, "files").apply { mkdirs() }
+            val outsideDir = File(sandbox, "outside").apply { mkdirs() }
+            val validFile = File(filesDir, "save_01.json").apply { writeBytes(ByteArray(1024) { 0x7B }) }
+            val outsideFile = File(outsideDir, "secret.json").apply { writeBytes(ByteArray(64) { 0x7B }) }
+
+            var err: String? = null
+            assertNull(
+                AndroidExportHelpers.validateExportSourceAndSpace(
+                    sourcePath = outsideFile.path,
+                    allowedRoots = listOf(filesDir),
+                    availableBytes = 10_000L,
+                    onError = { err = it },
+                ),
+            )
+            assertTrue(err != null && err!!.contains("越界"))
+
+            err = null
+            assertNull(
+                AndroidExportHelpers.validateExportSourceAndSpace(
+                    sourcePath = validFile.path,
+                    allowedRoots = listOf(filesDir),
+                    availableBytes = 1023L,
+                    onError = { err = it },
+                ),
+            )
+            assertTrue(err != null && err!!.contains("空间不足"))
+
+            err = null
+            assertEquals(
+                validFile.canonicalFile,
+                AndroidExportHelpers.validateExportSourceAndSpace(
+                    sourcePath = validFile.path,
+                    allowedRoots = listOf(filesDir),
+                    availableBytes = 1024L,
+                    onError = { err = it },
+                ),
+            )
+            assertNull(err)
+
+            assertFalse(AndroidExportHelpers.hasEnoughSpaceForExport(-1L, 100L))
+            assertFalse(AndroidExportHelpers.hasEnoughSpaceForExport(100L, 0L))
+            assertTrue(AndroidExportHelpers.hasEnoughSpaceForExport(100L, 100L))
+        } finally {
+            sandbox.deleteRecursively()
+        }
+    }
+
+    @Test
     fun androidLanIpResolverCallbackRaceGuardIsProtectedByMonitorLock() {
         val gen1 = AndroidLanIpResolver.beginMonitorSessionForTest()
         assertTrue(AndroidLanIpResolver.tryApplyLinkPropertiesForGeneration(gen1, "net-1", listOf("192.168.1.50")))

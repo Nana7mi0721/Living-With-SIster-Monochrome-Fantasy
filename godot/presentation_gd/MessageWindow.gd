@@ -98,6 +98,7 @@ var _boundary_events: Array = []
 var _event_cursor := 0
 
 var _face_node: _MessageFaceLayer
+var _cursor_node: _MessageCursorLayer
 var _bubble_rect_node: ColorRect
 var _bubble_material: ShaderMaterial
 
@@ -117,6 +118,18 @@ class _MessageFaceLayer extends Control:
 	func _draw() -> void:
 		if owner_window != null and owner_window.visible_window and owner_window.face_number > 0:
 			owner_window.draw_face_on(self)
+
+
+class _MessageCursorLayer extends Control:
+	var owner_window: MessageWindow
+	func _init(p_owner: MessageWindow) -> void:
+		owner_window = p_owner
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+		size = Vector2(1024, 576)
+		visible = false
+	func _draw() -> void:
+		if owner_window != null and owner_window._should_show_cursor():
+			owner_window._draw_cursor_on(self, owner_window.bubble_rect())
 
 
 func _init(p_assets: AssetDB = null) -> void:
@@ -140,6 +153,9 @@ func _init(p_assets: AssetDB = null) -> void:
 	_bubble_rect_node.material = _bubble_material
 	_bubble_rect_node.visible = false
 	add_child(_bubble_rect_node)
+
+	_cursor_node = _MessageCursorLayer.new(self)
+	add_child(_cursor_node)
 	resized.connect(_sync_backing_nodes)
 
 
@@ -217,6 +233,7 @@ func confirm() -> void:
 		_last_blink_phase = -1
 		if int(revealed) >= _chars.size():
 			_finish_reveal()
+		_sync_cursor_node()
 		queue_redraw()
 		return
 	if not finished:
@@ -231,6 +248,7 @@ func confirm() -> void:
 					_pause_timer = 0.0
 					waiting_for_continue = true
 					_last_blink_phase = -1
+					_sync_cursor_node()
 					queue_redraw()
 					return
 		revealed = float(_chars.size())
@@ -246,11 +264,16 @@ func _process(delta: float) -> void:
 		return
 	_cursor_time += delta
 	if finished or waiting_for_continue:
-		var blink_hz := 8.0 if (visible_window and _resolve_cursor_frame_count() > 1) else 4.0
-		var blink_phase := int(floor(_cursor_time * blink_hz))
-		if blink_phase != _last_blink_phase:
-			_last_blink_phase = blink_phase
-			queue_redraw()
+		var show_cursor := _should_show_cursor()
+		if _cursor_node != null and _cursor_node.visible != show_cursor:
+			_cursor_node.visible = show_cursor
+		if show_cursor:
+			var blink_hz := 8.0 if _resolve_cursor_frame_count() > 1 else 4.0
+			var blink_phase := int(floor(_cursor_time * blink_hz))
+			if blink_phase != _last_blink_phase:
+				_last_blink_phase = blink_phase
+				if _cursor_node != null:
+					_cursor_node.queue_redraw()
 		return
 	if _pause_timer > 0.0:
 		_pause_timer = maxf(0.0, _pause_timer - delta)
@@ -275,6 +298,8 @@ func _process(delta: float) -> void:
 	if int(revealed) >= _chars.size() and not waiting_for_continue:
 		_finish_reveal()
 	elif int(revealed) != prev_revealed or waiting_for_continue != prev_waiting:
+		if waiting_for_continue != prev_waiting:
+			_sync_cursor_node()
 		queue_redraw()
 
 
@@ -309,6 +334,7 @@ func _finish_reveal() -> void:
 	waiting_for_continue = false
 	_pause_timer = 0.0
 	_last_blink_phase = -1
+	_sync_cursor_node()
 	queue_redraw()
 	reveal_finished.emit()
 
@@ -547,10 +573,24 @@ func face_rect() -> Rect2:
 	return Rect2(Vector2(1024.0 - FACE_SIZE.x, 576.0 - FACE_SIZE.y), FACE_SIZE)
 
 
+func _should_show_cursor() -> bool:
+	return visible_window and (waiting_for_confirm or waiting_for_continue) and not hover_enabled and not _choice_attached
+
+
+func _sync_cursor_node() -> void:
+	if _cursor_node == null:
+		return
+	var show := _should_show_cursor()
+	_cursor_node.visible = show
+	if show:
+		_cursor_node.queue_redraw()
+
+
 func _sync_backing_nodes() -> void:
 	if _face_node != null:
 		_face_node.visible = visible_window and face_number > 0
 		_face_node.queue_redraw()
+	_sync_cursor_node()
 	if _bubble_rect_node == null:
 		return
 	if not visible_window:
@@ -590,8 +630,6 @@ func _draw() -> void:
 				HORIZONTAL_ALIGNMENT_LEFT, max_draw_w, size, UiSkin.TEXT_OUTLINE_SIZE, outline_color)
 		draw_string(font, baseline, text,
 			HORIZONTAL_ALIGNMENT_LEFT, max_draw_w, size, batch["color"])
-	if (waiting_for_confirm or waiting_for_continue) and not hover_enabled and not _choice_attached:
-		_draw_cursor(rect)
 
 
 func character_size(index: int) -> int:
@@ -689,17 +727,21 @@ static func cursor_layout(tex_size: Vector2, art_scale: float, bubble: Rect2, cu
 
 
 func _draw_cursor(bubble: Rect2) -> void:
+	_draw_cursor_on(self, bubble)
+
+
+func _draw_cursor_on(target: CanvasItem, bubble: Rect2) -> void:
 	_resolve_cursor_frame_count()
 	if _cursor_texture != null:
 		var layout := cursor_layout(_cursor_texture.get_size(), _cursor_hd_scale, bubble, _cursor_time)
 		var dst_rect: Rect2 = layout["dst_rect"]
 		if _cursor_frame_count > 1:
-			draw_texture_rect_region(_cursor_texture, dst_rect, layout["src_rect"])
+			target.draw_texture_rect_region(_cursor_texture, dst_rect, layout["src_rect"])
 		else:
-			draw_texture_rect(_cursor_texture, dst_rect, false)
+			target.draw_texture_rect(_cursor_texture, dst_rect, false)
 	else:
 		var pos := Vector2(bubble.position.x + bubble.size.x * 0.5 - 6.0, bubble.end.y - 14.0)
-		draw_colored_polygon(PackedVector2Array([
+		target.draw_colored_polygon(PackedVector2Array([
 			pos,
 			pos + Vector2(12, 0),
 			pos + Vector2(6, 10),

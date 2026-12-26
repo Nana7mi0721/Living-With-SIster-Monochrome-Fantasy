@@ -110,6 +110,13 @@ const _MOD_FONT_EMPTY_CJK_PROBES: Array[int] = [
 	0x6E38, # 游
 	0x9ED8, # 默
 ]
+const MOD_FONT_CACHE_MAX_FILES := 5
+const MOD_FONT_CACHE_MAX_BYTES := 64 * 1024 * 1024
+
+
+static func _env_value(upper_name: String, legacy_name: String) -> String:
+	var val := OS.get_environment(upper_name)
+	return val if not val.is_empty() else OS.get_environment(legacy_name)
 
 
 static func set_mod_vfs(vfs: Object) -> void:
@@ -153,12 +160,12 @@ static func reset_font_cache() -> void:
 	_mod_font_empty_cjk_samples = PackedStringArray()
 
 
-## Strict retail font mode: when enabled (or LWsmf_STRICT_FONT=1), skip the OS/CJK
+## Strict retail font mode: when enabled (or LWSMF_STRICT_FONT=1 / LWsmf_STRICT_FONT=1), skip the OS/CJK
 ## fallback chain once Lolita.ttf loads, so out-of-corpus glyphs behave like DxLib.
 static func is_strict_font_mode() -> bool:
 	if _strict_font_override >= 0:
 		return _strict_font_override == 1
-	return OS.get_environment("LWsmf_STRICT_FONT") == "1"
+	return _env_value("LWSMF_STRICT_FONT", "LWsmf_STRICT_FONT") == "1"
 
 
 static func set_strict_font_mode(enabled: bool) -> void:
@@ -253,7 +260,7 @@ static func _read_font_entry_from_pak(reader: Object) -> Dictionary:
 
 
 static func _find_retail_font_bytes_in_pak() -> Dictionary:
-	var env_pak := OS.get_environment("LWsmf_MEDIA_PAK").strip_edges()
+	var env_pak := _env_value("LWSMF_MEDIA_PAK", "LWsmf_MEDIA_PAK").strip_edges()
 	if not env_pak.is_empty() and FileAccess.file_exists(env_pak):
 		var env_reader = _MediaPakReader.new()
 		if env_reader.Open(env_pak):
@@ -611,7 +618,7 @@ static func _font_cache_meta_matches(meta_path: String, cache_path: String, expe
 	if not FileAccess.file_exists(cache_path):
 		return false
 	var parts := FileAccess.get_file_as_string(meta_path).strip_edges().split(":")
-	if parts.size() != 2:
+	if parts.size() < 2:
 		return false
 	if parts[0].to_int() != expected_length:
 		return false
@@ -636,8 +643,81 @@ static func _write_font_cache_meta(meta_path: String, cache_path: String) -> voi
 	var meta := FileAccess.open(meta_path, FileAccess.WRITE)
 	if meta == null:
 		return
-	meta.store_string("%d:%d" % [length, int(FileAccess.get_modified_time(cache_path))])
+	var access_usec := int(Time.get_unix_time_from_system() * 1000000.0)
+	meta.store_string("%d:%d:%d" % [length, int(FileAccess.get_modified_time(cache_path)), access_usec])
 	meta.close()
+
+
+static func _read_font_cache_access_key(font_path: String, meta_path: String) -> int:
+	if FileAccess.file_exists(meta_path):
+		var parts := FileAccess.get_file_as_string(meta_path).strip_edges().split(":")
+		if parts.size() >= 3:
+			var ts := parts[2].to_int()
+			if ts > 0:
+				return ts
+		return maxi(int(FileAccess.get_modified_time(meta_path)), int(FileAccess.get_modified_time(font_path))) * 1000000
+	return int(FileAccess.get_modified_time(font_path)) * 1000000
+
+
+## Keep at most max_files font entries and max_bytes total in the Mod font cache (LRU).
+static func _prune_mod_font_cache(
+		cache_dir: String,
+		protect_path: String = "",
+		max_files: int = MOD_FONT_CACHE_MAX_FILES,
+		max_bytes: int = MOD_FONT_CACHE_MAX_BYTES
+	) -> void:
+	var dir := DirAccess.open(cache_dir)
+	if dir == null:
+		return
+	var norm_protect := protect_path.replace("\\", "/").simplify_path() if not protect_path.is_empty() else ""
+	var items: Array[Dictionary] = []
+	dir.list_dir_begin()
+	var entry := dir.get_next()
+	while not entry.is_empty():
+		if entry != "." and entry != ".." and not dir.current_is_dir() and not entry.ends_with(".meta") and not entry.ends_with(".tmp"):
+			var full := cache_dir.path_join(entry)
+			var norm_full := full.replace("\\", "/").simplify_path()
+			var meta_p := full + ".meta"
+			var fh := FileAccess.open(full, FileAccess.READ)
+			var fsize := int(fh.get_length()) if fh != null else 0
+			if fh != null:
+				fh.close()
+			items.append({
+				"path": full,
+				"meta_path": meta_p,
+				"size": fsize,
+				"access": _read_font_cache_access_key(full, meta_p),
+				"protected": not norm_protect.is_empty() and norm_full == norm_protect,
+			})
+		entry = dir.get_next()
+	dir.list_dir_end()
+	items.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		var ap := bool(a.get("protected", false))
+		var bp := bool(b.get("protected", false))
+		if ap != bp:
+			return ap
+		var at := int(a.get("access", 0))
+		var bt := int(b.get("access", 0))
+		if at != bt:
+			return at > bt
+		return str(a.get("path", "")) > str(b.get("path", ""))
+	)
+	var kept_count := 0
+	var kept_bytes := 0
+	for item in items:
+		var is_prot := bool(item.get("protected", false))
+		var item_size := maxi(0, int(item.get("size", 0)))
+		var fits := kept_count < max_files and (kept_bytes + item_size <= max_bytes)
+		if is_prot or fits:
+			kept_count += 1
+			kept_bytes += item_size
+		else:
+			var f_path := str(item.get("path", ""))
+			var m_path := str(item.get("meta_path", ""))
+			if FileAccess.file_exists(f_path):
+				DirAccess.remove_absolute(f_path)
+			if FileAccess.file_exists(m_path):
+				DirAccess.remove_absolute(m_path)
 
 
 static func _write_bytes_atomic_font(target_abs: String, data: PackedByteArray) -> bool:
@@ -713,6 +793,9 @@ static func _load_mod_primary_font(strict: bool, out_source: Array[String]) -> F
 	if needs_write:
 		_write_bytes_atomic_font(cache_path, font_bytes)
 		_write_font_cache_meta(meta_path, cache_path)
+	else:
+		_write_font_cache_meta(meta_path, cache_path)
+	_prune_mod_font_cache(cache_dir, cache_path)
 
 	var ff := FontFile.new()
 	var loaded := false

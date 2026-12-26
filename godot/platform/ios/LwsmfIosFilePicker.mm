@@ -366,19 +366,38 @@ static BOOL LwsmfIsAllowedExportSourcePath(NSString *canonicalPath) {
         || LwsmfPathEqualsOrInsideDir(canonicalPath, tmpDir);
 }
 
-static BOOL LwsmfCopyExportFileNoFollow(NSString *srcPath, NSString *destPath, uint64_t maxBytes) {
+static BOOL LwsmfCheckAvailableDiskSpace(NSString *dirPath, uint64_t fileBytes, BOOL isModMode = NO);
+
+static BOOL LwsmfCopyExportFileNoFollow(NSString *srcPath, NSString *destPath, uint64_t maxBytes, NSString **outError = nullptr) {
     int srcFd = open(srcPath.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (srcFd < 0) {
+        if (outError != nullptr) {
+            *outError = @"无法读取导出源文件";
+        }
         return NO;
     }
     struct stat st {};
     if (fstat(srcFd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || (uint64_t)st.st_size > maxBytes) {
         close(srcFd);
+        if (outError != nullptr) {
+            *outError = @"导出源文件不可用或超过大小上限";
+        }
+        return NO;
+    }
+    NSString *destParent = LwsmfNormalizeVarPrefix(destPath.stringByDeletingLastPathComponent);
+    if (destParent == nil || destParent.length == 0 || !LwsmfCheckAvailableDiskSpace(destParent, (uint64_t)st.st_size, NO)) {
+        close(srcFd);
+        if (outError != nullptr) {
+            *outError = @"可用存储空间不足（需 >= 2.5 倍文件大小）";
+        }
         return NO;
     }
     int dstFd = open(destPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (dstFd < 0) {
         close(srcFd);
+        if (outError != nullptr) {
+            *outError = @"创建导出暂存文件失败";
+        }
         return NO;
     }
     uint8_t buf[kLwsmfStreamChunkBytes];
@@ -418,6 +437,9 @@ static BOOL LwsmfCopyExportFileNoFollow(NSString *srcPath, NSString *destPath, u
     close(dstFd);
     if (!ok || copied == 0ULL) {
         unlink(destPath.fileSystemRepresentation);
+        if (outError != nullptr) {
+            *outError = @"复制导出文件失败";
+        }
         return NO;
     }
     return YES;
@@ -622,7 +644,7 @@ static void LwsmfScheduleStagingOrphanCleanupOnce() {
     });
 }
 
-static BOOL LwsmfCheckAvailableDiskSpace(NSString *dirPath, uint64_t fileBytes, BOOL isModMode = NO) {
+static BOOL LwsmfCheckAvailableDiskSpace(NSString *dirPath, uint64_t fileBytes, BOOL isModMode) {
     uint64_t required = 0;
     if (isModMode) {
         if (fileBytes > (UINT64_MAX - 3ULL) / 5ULL) {
@@ -1236,6 +1258,23 @@ static BOOL LwsmfStreamStageSingleUrl(
     return stagedOk;
 }
 
+static void LwsmfRecordOpenUrlError(NSString *reason) {
+    if (reason == nil || reason.length == 0) {
+        return;
+    }
+    NSString *redacted = LwsmfRedactIosSandboxPaths(reason) ?: reason;
+    @synchronized(LwsmfPickerLock()) {
+        // Preserve active picker flows and any unpolled picker result.
+        if (sActive || sResultReady) {
+            return;
+        }
+        sResultStatus = 2;
+        sResultPath = @"";
+        sResultError = redacted;
+        sResultReady = YES;
+    }
+}
+
 static void LwsmfHandleOpenURLs(NSArray<NSURL *> *urls, BOOL isColdStart) {
     if (urls == nil || urls.count == 0) {
         return;
@@ -1272,10 +1311,12 @@ static void LwsmfHandleOpenURLs(NSArray<NSURL *> *urls, BOOL isColdStart) {
             @try {
                 NSString *stagingRoot = LwsmfStagingRootDir();
                 if (stagingRoot == nil || stagingRoot.length == 0) {
+                    LwsmfRecordOpenUrlError(@"无法访问导入暂存根目录");
                     return;
                 }
                 NSFileManager *fm = [[NSFileManager alloc] init];
                 if (![fm createDirectoryAtPath:stagingRoot withIntermediateDirectories:YES attributes:nil error:nil]) {
+                    LwsmfRecordOpenUrlError(@"无法创建导入暂存根目录");
                     return;
                 }
                 NSString *canonicalStagingRoot = LwsmfCanonicalizePath(stagingRoot);
@@ -1286,11 +1327,13 @@ static void LwsmfHandleOpenURLs(NSArray<NSURL *> *urls, BOOL isColdStart) {
                 NSString *batchId = NSUUID.UUID.UUIDString.lowercaseString;
                 NSString *batchDir = [stagingRoot stringByAppendingPathComponent:batchId];
                 if (![fm createDirectoryAtPath:batchDir withIntermediateDirectories:YES attributes:nil error:nil]) {
+                    LwsmfRecordOpenUrlError(@"无法创建导入暂存目录");
                     return;
                 }
                 NSString *canonicalBatchDir = LwsmfCanonicalizePath(batchDir);
                 if (canonicalBatchDir == nil) {
                     [fm removeItemAtPath:batchDir error:nil];
+                    LwsmfRecordOpenUrlError(@"解析导入暂存目录路径失败");
                     return;
                 }
 
@@ -1321,6 +1364,10 @@ static void LwsmfHandleOpenURLs(NSArray<NSURL *> *urls, BOOL isColdStart) {
 
                 if (batchLimitExceeded || stagedFiles.count == 0) {
                     [fm removeItemAtPath:batchDir error:nil];
+                    NSString *reason = batchLimitExceeded
+                        ? (warnings.lastObject ?: @"导入批次超出 256 MiB 上限")
+                        : (warnings.firstObject ?: @"所选文件未通过安全校验");
+                    LwsmfRecordOpenUrlError(reason);
                     return;
                 }
 
@@ -1334,6 +1381,7 @@ static void LwsmfHandleOpenURLs(NSArray<NSURL *> *urls, BOOL isColdStart) {
                 };
 
                 BOOL batchCommitted = NO;
+                NSString *commitError = nil;
                 @synchronized(LwsmfStagingLock()) {
                     if (LwsmfLoadPendingBatchesLocked()) {
                         uint64_t totalStagingBytes = LwsmfComputeDirectoryBytes(stagingRoot);
@@ -1346,19 +1394,28 @@ static void LwsmfHandleOpenURLs(NSArray<NSURL *> *urls, BOOL isColdStart) {
                             } else {
                                 [sPendingBatches removeLastObject];
                                 [fm removeItemAtPath:batchDir error:nil];
+                                commitError = @"写入待导入队列失败";
                             }
                         } else {
                             [fm removeItemAtPath:batchDir error:nil];
+                            commitError = !withinBatchCap
+                                ? [NSString stringWithFormat:@"待处理导入队列已达上限（最多 %lu 批）", (unsigned long)kLwsmfMaxPendingBatches]
+                                : [NSString stringWithFormat:@"暂存空间总占用超出 %llu MiB 上限", (unsigned long long)(kLwsmfMaxTotalStagingBytes / (1024ULL * 1024ULL))];
                         }
                     } else {
                         [fm removeItemAtPath:batchDir error:nil];
+                        commitError = @"读取待导入队列失败";
                     }
                 }
                 if (batchCommitted) {
                     for (NSString *inboxPath in inboxPathsToClean) {
                         [fm removeItemAtPath:inboxPath error:nil];
                     }
+                } else if (commitError != nil) {
+                    LwsmfRecordOpenUrlError(commitError);
                 }
+            } @catch (NSException *ex) {
+                LwsmfRecordOpenUrlError(ex.reason ?: @"处理外部打开文件时发生异常");
             } @finally {
                 for (NSDictionary *item in accepted) {
                     if ([item[@"scoped"] boolValue]) {
@@ -2049,23 +2106,36 @@ LWSMF_IOS_EXPORT int lwsmf_ios_ack_pending_batch(const char *batch_id) {
         }
 
         BOOL removed = NO;
+        BOOL saveFailed = NO;
         @synchronized(LwsmfStagingLock()) {
             if (!LwsmfLoadPendingBatchesLocked()) {
                 return 0;
             }
             if (sPendingBatches != nil) {
+                NSUInteger foundIndex = NSNotFound;
+                NSDictionary *foundBatch = nil;
                 for (NSUInteger i = 0; i < sPendingBatches.count; i++) {
                     id entryId = sPendingBatches[i][@"batch_id"];
                     if ([entryId isKindOfClass:[NSString class]] && [(NSString *)entryId isEqualToString:batchId]) {
-                        [sPendingBatches removeObjectAtIndex:i];
-                        removed = YES;
+                        foundIndex = i;
+                        foundBatch = sPendingBatches[i];
                         break;
                     }
                 }
-                if (removed) {
-                    LwsmfSavePendingBatchesLocked();
+                if (foundIndex != NSNotFound) {
+                    [sPendingBatches removeObjectAtIndex:foundIndex];
+                    if (LwsmfSavePendingBatchesLocked()) {
+                        removed = YES;
+                    } else {
+                        [sPendingBatches insertObject:foundBatch atIndex:foundIndex];
+                        saveFailed = YES;
+                    }
                 }
             }
+        }
+
+        if (saveFailed) {
+            return 0;
         }
 
         NSString *stagingRoot = LwsmfStagingRootDir();
@@ -2182,9 +2252,15 @@ LWSMF_IOS_EXPORT int lwsmf_ios_get_last_picker_error(char *out_buf, int buf_len)
             if (err.length == 0) {
                 return 0;
             }
-            const char *utf8 = err.UTF8String ?: "";
+            NSUInteger maxBytes = (NSUInteger)(buf_len - 1);
+            NSString *safeErr = LwsmfTruncateUtf8Scalars(err, maxBytes);
+            const char *utf8 = safeErr.UTF8String ?: "";
             size_t len = strlen(utf8);
-            size_t copyLen = (len < (size_t)(buf_len - 1)) ? len : (size_t)(buf_len - 1);
+            size_t copyLen = (len <= maxBytes) ? len : maxBytes;
+            // Never split a multi-byte UTF-8 sequence when clamping to buf_len - 1.
+            while (copyLen > 0 && copyLen < len && (static_cast<unsigned char>(utf8[copyLen]) & 0xC0u) == 0x80u) {
+                copyLen--;
+            }
             memcpy(out_buf, utf8, copyLen);
             out_buf[copyLen] = '\0';
             sResultError = nil;
@@ -2247,19 +2323,45 @@ LWSMF_IOS_EXPORT int lwsmf_ios_present_export_picker(const char *source_path, co
                     return;
                 }
 
-                NSString *stagingDir = [NSTemporaryDirectory()
-                    stringByAppendingPathComponent:[NSString stringWithFormat:@"Lwsmf-export-src-%@", NSUUID.UUID.UUIDString]];
+                NSString *tmpRoot = LwsmfNormalizeVarPrefix(NSTemporaryDirectory());
+                if (tmpRoot == nil || tmpRoot.length == 0) {
+                    LwsmfFinishGeneration(gen, 2, @"", @"无法访问系统临时目录");
+                    return;
+                }
+
+                struct stat srcStat {};
+                if (lstat(canonicalSourcePath.fileSystemRepresentation, &srcStat) != 0
+                    || !S_ISREG(srcStat.st_mode)
+                    || srcStat.st_size <= 0
+                    || (uint64_t)srcStat.st_size > kLwsmfMaxExportBytes) {
+                    LwsmfFinishGeneration(gen, 2, @"", @"导出源文件不可用或超过大小上限");
+                    return;
+                }
+                if (!LwsmfCheckAvailableDiskSpace(tmpRoot, (uint64_t)srcStat.st_size, NO)) {
+                    LwsmfFinishGeneration(gen, 2, @"", @"可用存储空间不足（需 >= 2.5 倍文件大小）");
+                    return;
+                }
+
+                NSString *stagingDir = LwsmfNormalizeVarPrefix([tmpRoot
+                    stringByAppendingPathComponent:[NSString stringWithFormat:@"Lwsmf-export-src-%@", NSUUID.UUID.UUIDString]]);
                 NSError *err = nil;
                 if (![fm createDirectoryAtPath:stagingDir withIntermediateDirectories:YES attributes:nil error:&err]) {
                     LwsmfFinishGeneration(gen, 2, @"", @"创建导出暂存目录失败");
                     return;
                 }
+                NSString *canonicalStagingDir = LwsmfCanonicalizePath(stagingDir);
+                if (canonicalStagingDir == nil) {
+                    [fm removeItemAtPath:stagingDir error:nil];
+                    LwsmfFinishGeneration(gen, 2, @"", @"解析导出暂存目录路径失败");
+                    return;
+                }
 
                 NSString *safeName = LwsmfSanitizeFilename(suggestedName ?: canonicalSourcePath.lastPathComponent, @"export.dat");
-                NSString *stagedPath = [stagingDir stringByAppendingPathComponent:safeName];
-                if (!LwsmfCopyExportFileNoFollow(canonicalSourcePath, stagedPath, kLwsmfMaxExportBytes)) {
-                    [fm removeItemAtPath:stagingDir error:nil];
-                    LwsmfFinishGeneration(gen, 2, @"", @"复制导出文件失败");
+                NSString *stagedPath = [canonicalStagingDir stringByAppendingPathComponent:safeName];
+                NSString *copyErr = nil;
+                if (!LwsmfCopyExportFileNoFollow(canonicalSourcePath, stagedPath, kLwsmfMaxExportBytes, &copyErr)) {
+                    [fm removeItemAtPath:canonicalStagingDir error:nil];
+                    LwsmfFinishGeneration(gen, 2, @"", copyErr ?: @"复制导出文件失败");
                     return;
                 }
 
@@ -2268,11 +2370,11 @@ LWSMF_IOS_EXPORT int lwsmf_ios_present_export_picker(const char *source_path, co
                     stillActive = (sActive && sGeneration == gen);
                     if (stillActive) {
                         LwsmfCleanupStagingDirLocked();
-                        sExportStagingDir = stagingDir;
+                        sExportStagingDir = canonicalStagingDir;
                     }
                 }
                 if (!stillActive) {
-                    [fm removeItemAtPath:stagingDir error:nil];
+                    [fm removeItemAtPath:canonicalStagingDir error:nil];
                     return;
                 }
 
@@ -2346,15 +2448,28 @@ LWSMF_IOS_EXPORT int lwsmf_ios_poll_picker_result(char *out_buf, int buf_len, in
                 NSString *path = sResultPath ?: @"";
                 const char *utf8 = path.UTF8String ?: "";
                 size_t len = strlen(utf8);
-                if (len < (size_t)buf_len) {
-                    memcpy(out_buf, utf8, len + 1);
-                    // Transfer ownership of the import temp directory to the caller once delivered.
-                    sPendingImportDir = nil;
-                } else {
+                if (len + 1 > (size_t)buf_len) {
                     out_buf[0] = '\0';
-                    status = 2;
-                    LwsmfCleanupPendingImportDirLocked();
+                    if (len + 1 > (size_t)INT_MAX) {
+                        if (out_status != nullptr) {
+                            *out_status = 2;
+                        }
+                        sResultError = @"返回路径超过缓冲区上限";
+                        sResultReady = NO;
+                        sResultStatus = 0;
+                        sResultPath = nil;
+                        LwsmfCleanupPendingImportDirLocked();
+                        return 1;
+                    }
+                    // Retain the pending result and staged directory so the caller can retry with a larger buffer.
+                    if (out_status != nullptr) {
+                        *out_status = status;
+                    }
+                    return -(int)(len + 1);
                 }
+                memcpy(out_buf, utf8, len + 1);
+                // Transfer ownership of the import temp directory to the caller once delivered.
+                sPendingImportDir = nil;
                 if (out_status != nullptr) {
                     *out_status = status;
                 }
@@ -2449,6 +2564,10 @@ static BOOL LwsmfIsUsableLanIpv4(uint32_t hostAddr) {
         return NO;
     }
     if (b0 == 169 && b1 == 254) {
+        return NO;
+    }
+    // Exclude RFC 6598 CGNAT (100.64.0.0/10) carrier and VPN tunnel addresses.
+    if ((hostAddr & 0xFFC00000u) == 0x64400000u) {
         return NO;
     }
     return YES;

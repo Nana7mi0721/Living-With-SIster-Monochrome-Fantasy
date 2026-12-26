@@ -14,6 +14,7 @@ public partial class LanSaveUploadServer : RefCounted
         string dropText = modMode ? "点击选择 Mod 压缩包（.zip），或拖拽文件到此区域" : "点击选择存档文件，或拖拽文件到此区域";
         string acceptAttr = modMode ? ".zip" : ".sav,.rpgsave,.json,.zip";
         string uploadBtnText = modMode ? "开始上传 Mod 到游戏" : "开始上传到游戏";
+        int uploadTimeoutMs = modMode ? 600_000 : 180_000;
         return $$"""
 <!DOCTYPE html>
 <html lang="zh-CN">
@@ -89,21 +90,44 @@ public partial class LanSaveUploadServer : RefCounted
   </div>
   <div id="fileList" class="file-list"></div>
   <button id="uploadBtn" type="button" disabled>{{uploadBtnText}}</button>
+  <button id="cancelBtn" type="button" class="btn-secondary" style="display:none">取消上传</button>
   <div id="progressWrap" class="progress-wrap"><div id="progressBar" class="progress-bar"></div></div>
   <div id="status" class="status">尚未选择文件</div>
 </div>
 <script>
 (function() {
+  var initialPageUrl = window.location.href;
+  try {
+    if (window.history && typeof window.history.replaceState === "function" && window.location && window.location.search) {
+      window.history.replaceState(null, "", "/");
+    }
+  } catch (e) {}
   var token = {{System.Text.Json.JsonSerializer.Serialize(token, PresentationJsonContext.Default.String)}};
+  var UPLOAD_TIMEOUT_MS = {{uploadTimeoutMs}};
   var dropzone = document.getElementById("dropzone");
   var fileInput = document.getElementById("fileInput");
   var fileList = document.getElementById("fileList");
   var uploadBtn = document.getElementById("uploadBtn");
+  var cancelBtn = document.getElementById("cancelBtn");
   var progressWrap = document.getElementById("progressWrap");
   var progressBar = document.getElementById("progressBar");
   var statusEl = document.getElementById("status");
   var selectedFiles = [];
   var renderToken = 0;
+  var activeXhr = null;
+
+  function finishUpload(clearSelection) {
+    activeXhr = null;
+    if (cancelBtn) cancelBtn.style.display = "none";
+    if (clearSelection) {
+      selectedFiles = [];
+      fileInput.value = "";
+      fileList.innerHTML = "";
+      uploadBtn.disabled = true;
+    } else {
+      uploadBtn.disabled = selectedFiles.length === 0;
+    }
+  }
 
   function setStatus(msg, cls) {
     statusEl.textContent = msg;
@@ -210,19 +234,30 @@ public partial class LanSaveUploadServer : RefCounted
     }
   });
 
+  if (cancelBtn) {
+    cancelBtn.addEventListener("click", function() {
+      if (activeXhr) {
+        activeXhr.abort();
+      }
+    });
+  }
+
   uploadBtn.addEventListener("click", function() {
-    if (selectedFiles.length === 0) return;
+    if (selectedFiles.length === 0 || activeXhr) return;
     var formData = new FormData();
     for (var i = 0; i < selectedFiles.length; i++) {
       formData.append("files", selectedFiles[i], selectedFiles[i].name);
     }
     uploadBtn.disabled = true;
+    if (cancelBtn) cancelBtn.style.display = "block";
     progressWrap.style.display = "block";
     progressBar.style.width = "0%";
     setStatus("正在上传，请勿离开游戏画面...", "");
 
     var xhr = new XMLHttpRequest();
+    activeXhr = xhr;
     xhr.open("POST", "/upload", true);
+    xhr.timeout = UPLOAD_TIMEOUT_MS;
     xhr.setRequestHeader("X-Upload-Token", token);
     xhr.upload.onprogress = function(e) {
       if (e.lengthComputable && e.total > 0) {
@@ -232,12 +267,12 @@ public partial class LanSaveUploadServer : RefCounted
       }
     };
     xhr.onload = function() {
-      uploadBtn.disabled = false;
       var msg = "";
       try {
         var data = JSON.parse(xhr.responseText || "{}");
         if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
           progressBar.style.width = "100%";
+          finishUpload(true);
           setStatus("上传成功！共接收 " + data.file_count + " 个文件，请在游戏内确认导入。", "ok");
           return;
         }
@@ -245,11 +280,20 @@ public partial class LanSaveUploadServer : RefCounted
       } catch (err) {
         msg = "上传失败 (HTTP " + xhr.status + ")";
       }
+      finishUpload(false);
       setStatus(msg, "err");
     };
     xhr.onerror = function() {
-      uploadBtn.disabled = false;
+      finishUpload(false);
       setStatus("网络连接中断，请确认手机与电脑处于同一局域网且游戏保持前台。", "err");
+    };
+    xhr.ontimeout = function() {
+      finishUpload(false);
+      setStatus("上传超时，请检查网络连接后重试。", "err");
+    };
+    xhr.onabort = function() {
+      finishUpload(false);
+      setStatus("已取消上传。", "warn");
     };
     xhr.send(formData);
   });
@@ -277,7 +321,7 @@ public partial class LanSaveUploadServer : RefCounted
   }
   if (copyUrlBtn) {
     copyUrlBtn.addEventListener("click", function() {
-      var currentUrl = window.location.href;
+      var currentUrl = initialPageUrl || window.location.href;
       function markCopied(ok) {
         if (!wechatCopyHint) return;
         wechatCopyHint.textContent = ok

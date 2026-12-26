@@ -1433,27 +1433,39 @@ func _refresh_lan_peers_ui(peers: Array) -> void:
 	if _lan_peers_box == null:
 		return
 	if _lan_is_mod_mode() and not _lan_selected_peer.is_empty():
-		var mod_sig := "mods|%s|%s|%d" % [
-			str(_lan_pull_in_flight),
+		var mod_items_sig: Array = []
+		for mod_item in _lan_selected_peer_mods:
+			if mod_item is Dictionary:
+				mod_items_sig.append([
+					str(mod_item.get("name", "")),
+					int(mod_item.get("size_bytes", 0)),
+					bool(mod_item.get("has_scripts", false)),
+				])
+		var mod_sig := JSON.stringify([
+			"mods",
+			_lan_pull_in_flight,
 			str(_lan_selected_peer.get("ip", "")),
-			_lan_selected_peer_mods.size(),
-		]
+			int(_lan_selected_peer.get("http_port", 0)),
+			str(_lan_selected_peer.get("device_name", "")),
+			mod_items_sig,
+		])
 		if mod_sig == _lan_last_peers_sig:
 			return
 		_lan_last_peers_sig = mod_sig
 		_render_selected_peer_mods_ui()
 		return
-	var sig_parts := PackedStringArray([_lan_mode, str(_lan_pull_in_flight)])
+	var peer_sig_rows: Array = []
 	for p in peers:
 		if p is Dictionary:
-			sig_parts.append("%s|%s|%d|%d|%d" % [
+			peer_sig_rows.append([
 				str(p.get("device_id", "")),
+				str(p.get("device_name", "")),
 				str(p.get("ip", "")),
 				int(p.get("http_port", 0)),
 				int(p.get("save_count", 0)),
 				int(p.get("mod_count", 0)),
 			])
-	var next_sig := ";".join(sig_parts)
+	var next_sig := JSON.stringify([_lan_mode, _lan_pull_in_flight, _lan_discovery_active, peer_sig_rows])
 	if next_sig == _lan_last_peers_sig:
 		return
 	_lan_last_peers_sig = next_sig
@@ -1609,7 +1621,7 @@ func _apply_selected_lan_url() -> void:
 	var cur_host := _extract_url_host(cur_url)
 	var source_tag := str(_lan_ip_labels.get(cur_host, ""))
 	if _lan_qr_texture_rect != null:
-		_lan_qr_texture_rect.texture = _QrCodeGenerator.create_texture(cur_url, 6, 4)
+		_lan_qr_texture_rect.texture = _QrCodeGenerator.create_texture(cur_url, 1, 4)
 	if _lan_url_label != null:
 		_lan_url_label.text = cur_url + (("  " + source_tag) if not source_tag.is_empty() else "")
 	if _lan_nic_label != null:

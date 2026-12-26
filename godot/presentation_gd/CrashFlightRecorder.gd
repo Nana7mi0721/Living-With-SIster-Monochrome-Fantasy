@@ -223,7 +223,10 @@ static func _last_non_empty_line(raw: String) -> String:
 
 
 ## Read at most the trailing max_bytes of a log file so an oversized or corrupted log cannot be fully loaded.
+## When seeking into the middle of a file, advance past leading UTF-8 continuation bytes.
 static func _read_log_tail(path: String, max_bytes: int) -> String:
+	if max_bytes <= 0:
+		return ""
 	var f := FileAccess.open(path, FileAccess.READ)
 	if f == null:
 		return ""
@@ -231,7 +234,7 @@ static func _read_log_tail(path: String, max_bytes: int) -> String:
 	if length <= 0:
 		f.close()
 		return ""
-	var start := maxi(0, length - maxi(0, max_bytes))
+	var start := maxi(0, length - max_bytes)
 	f.seek(start)
 	var wanted := length - start
 	var data := f.get_buffer(wanted)
@@ -239,7 +242,13 @@ static func _read_log_tail(path: String, max_bytes: int) -> String:
 	f.close()
 	if read_err != OK or data.size() != wanted:
 		return ""
-	return data.get_string_from_utf8()
+	var offset := 0
+	if start > 0:
+		while offset < data.size() and (data[offset] & 0xC0) == 0x80:
+			offset += 1
+		if offset >= data.size():
+			return ""
+	return data.slice(offset).get_string_from_utf8()
 
 
 ## Extract the leading event tag of a flight-log line such as "<utc> +1.0s [CLEAN_EXIT] detail".

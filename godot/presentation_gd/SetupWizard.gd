@@ -8,8 +8,10 @@ extends Control
 signal setup_completed
 
 const AppPaths := preload("res://presentation_gd/AppPaths.gd")
+const _CrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
 const DATA_FILES := ["manifest.json", "programs.json", "database.json", "map_tiles.json"]
 const BROTLI_CAPABLE_FILES := ["programs.json", "database.json", "map_tiles.json"]
+const LOG_TAIL_MAX_BYTES := 8192
 const RETAIL_FILES := [
 	"BasicData/CommonEvent.dat",
 	"BasicData/Game.dat",
@@ -30,6 +32,11 @@ var _retry_button: Button
 var _pid := -1
 var _status_file := ""
 var _log_file := ""
+var _probe_thread: Thread = null
+var _probe_mutex := Mutex.new()
+var _probe_in_flight := false
+var _probe_cancelled := false
+var _pending_root := ""
 
 ## App directory differs between the editor (res://) and an exported build (exe folder).
 static func app_dir() -> String:
@@ -375,25 +382,52 @@ func _cleanup_temp_files() -> void:
 			DirAccess.remove_absolute(path)
 
 
-func start_conversion() -> bool:
-	if is_mobile_platform():
-		return false
-	if _pid > 0 and OS.is_process_running(_pid):
-		_status.text = "转换仍在进行，请稍候…"
-		return false
-	var root := _root_edit.text.strip_edges()
-	var missing := check_retail_root(root)
-	if not missing.is_empty():
-		_status.text = "零售目录不完整：%s" % ", ".join(missing)
-		return false
-	var launcher := find_convert_launcher()
-	if launcher.is_empty():
-		_status.text = "未找到 converter/。请把发布包与 converter 目录放在一起，或按下面的手动命令运行。"
-		return false
+static func _read_log_tail(path: String, max_bytes: int = LOG_TAIL_MAX_BYTES) -> String:
+	return _CrashFlightRecorder._read_log_tail(path, max_bytes)
+
+
+func _join_probe_thread() -> void:
+	if _probe_thread != null:
+		if _probe_thread.is_started():
+			_probe_thread.wait_to_finish()
+		_probe_thread = null
+
+
+func _is_probe_cancelled() -> bool:
+	_probe_mutex.lock()
+	var cancelled := _probe_cancelled
+	_probe_mutex.unlock()
+	return cancelled
+
+
+func _run_python_probe_worker() -> void:
 	var python_exe := find_python_executable()
+	if _is_probe_cancelled():
+		return
+	call_deferred("_on_python_probe_finished", python_exe)
+
+
+func _on_python_probe_finished(python_exe: String) -> void:
+	_join_probe_thread()
+	if not _probe_in_flight:
+		return
+	_probe_in_flight = false
+	var root := _pending_root
+	_pending_root = ""
+	if _is_probe_cancelled():
+		return
 	if python_exe.is_empty():
-		_status.text = "未找到 Python 3.10+。请先安装 Python 3.10+ 或按下面的手动命令运行。"
-		return false
+		if _convert_button != null:
+			_convert_button.disabled = false
+		if _cancel_button != null:
+			_cancel_button.disabled = true
+		if _status != null:
+			_status.text = "未找到 Python 3.10+。请先安装 Python 3.10+ 或按下面的手动命令运行。"
+		return
+	_spawn_conversion_process(python_exe, root)
+
+
+func _spawn_conversion_process(python_exe: String, root: String) -> bool:
 	var base := package_root()
 	_status_file = ProjectSettings.globalize_path("user://setup_conversion_status.txt")
 	_log_file = ProjectSettings.globalize_path("user://setup_conversion.log")
@@ -410,16 +444,72 @@ func start_conversion() -> bool:
 	_pid = OS.create_process(python_exe, args, false)
 	if _pid <= 0:
 		_cleanup_temp_files()
-		_status.text = "无法启动转换进程。请按手动命令运行。"
+		if _convert_button != null:
+			_convert_button.disabled = false
+		if _cancel_button != null:
+			_cancel_button.disabled = true
+		if _status != null:
+			_status.text = "无法启动转换进程。请按手动命令运行。"
 		return false
-	_status.text = "转换已启动，完成后会自动检查 game_data…"
-	_convert_button.disabled = true
+	if _status != null:
+		_status.text = "转换已启动，完成后会自动检查 game_data…"
+	if _convert_button != null:
+		_convert_button.disabled = true
 	if _cancel_button != null:
 		_cancel_button.disabled = false
 	return true
 
 
+func start_conversion() -> bool:
+	if is_mobile_platform():
+		return false
+	if _probe_in_flight or (_pid > 0 and OS.is_process_running(_pid)):
+		_status.text = "转换仍在进行，请稍候…"
+		return false
+	var root := _root_edit.text.strip_edges()
+	var missing := check_retail_root(root)
+	if not missing.is_empty():
+		_status.text = "零售目录不完整：%s" % ", ".join(missing)
+		return false
+	var launcher := find_convert_launcher()
+	if launcher.is_empty():
+		_status.text = "未找到 converter/。请把发布包与 converter 目录放在一起，或按下面的手动命令运行。"
+		return false
+	_join_probe_thread()
+	_probe_mutex.lock()
+	_probe_cancelled = false
+	_probe_mutex.unlock()
+	_pending_root = root
+	_probe_in_flight = true
+	_status.text = "正在检测 Python 3.10+ 环境…"
+	_convert_button.disabled = true
+	if _cancel_button != null:
+		_cancel_button.disabled = false
+	_probe_thread = Thread.new()
+	if _probe_thread.start(_run_python_probe_worker) != OK:
+		_probe_thread = null
+		_probe_in_flight = false
+		_pending_root = ""
+		var fallback_exe := find_python_executable()
+		if fallback_exe.is_empty():
+			_convert_button.disabled = false
+			if _cancel_button != null:
+				_cancel_button.disabled = true
+			_status.text = "未找到 Python 3.10+。请先安装 Python 3.10+ 或按下面的手动命令运行。"
+			return false
+		return _spawn_conversion_process(fallback_exe, root)
+	return true
+
+
 func cancel_conversion() -> bool:
+	var had_probe := _probe_in_flight
+	if had_probe:
+		_probe_mutex.lock()
+		_probe_cancelled = true
+		_probe_mutex.unlock()
+		_probe_in_flight = false
+		_pending_root = ""
+		_join_probe_thread()
 	var had_process := _pid > 0
 	if _pid > 0:
 		if OS.is_process_running(_pid):
@@ -430,9 +520,9 @@ func cancel_conversion() -> bool:
 		_convert_button.disabled = false
 	if _cancel_button != null:
 		_cancel_button.disabled = true
-	if _status != null and had_process:
+	if _status != null and (had_process or had_probe):
 		_status.text = "已取消转换。"
-	return had_process
+	return had_process or had_probe
 
 
 func _process(_delta: float) -> void:
@@ -446,7 +536,7 @@ func _process(_delta: float) -> void:
 			_cancel_button.disabled = true
 		var log_tail := ""
 		if not _log_file.is_empty() and FileAccess.file_exists(_log_file):
-			log_tail = FileAccess.get_file_as_string(_log_file).right(1200)
+			log_tail = _read_log_tail(_log_file, LOG_TAIL_MAX_BYTES).right(1200)
 		_cleanup_temp_files()
 		if code == "0" and data_ready():
 			_status.text = "转换完成，game_data 已就绪。正在重新载入…"
@@ -463,7 +553,7 @@ func _process(_delta: float) -> void:
 			_cancel_button.disabled = true
 		var crash_log_tail := ""
 		if not _log_file.is_empty() and FileAccess.file_exists(_log_file):
-			crash_log_tail = FileAccess.get_file_as_string(_log_file).right(1200)
+			crash_log_tail = _read_log_tail(_log_file, LOG_TAIL_MAX_BYTES).right(1200)
 		_cleanup_temp_files()
 		_status.text = "转换进程已退出，但没有状态文件；请检查手动命令或日志。"
 		if not crash_log_tail.is_empty():
@@ -471,6 +561,12 @@ func _process(_delta: float) -> void:
 
 
 func _exit_tree() -> void:
+	_probe_mutex.lock()
+	_probe_cancelled = true
+	_probe_mutex.unlock()
+	_probe_in_flight = false
+	_pending_root = ""
+	_join_probe_thread()
 	if _pid > 0:
 		if OS.is_process_running(_pid):
 			OS.kill(_pid)

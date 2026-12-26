@@ -504,4 +504,213 @@ public sealed class LanAndStagingSecurityTests
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
+
+    [Fact]
+    public void LanUploadThroughputWatchdog_RejectsSlowlorisTrickleAndAllowsHealthyUploads()
+    {
+        long now = 1_000;
+        var watchdog = new LanUploadThroughputWatchdog(
+            windowMs: 15_000,
+            minBytesPerWindow: 64 * 1024,
+            nowMs: () => now);
+
+        // Sending 1 byte per second across 15 seconds must fail the minimum throughput check.
+        for (int sec = 1; sec < 15; sec++)
+        {
+            now += 1_000;
+            Assert.True(watchdog.RecordBytesAndCheck(1, out bool advanced));
+            Assert.False(advanced);
+        }
+        now += 1_000;
+        Assert.False(watchdog.RecordBytesAndCheck(1, out _));
+        Assert.Throws<IOException>(() => watchdog.ThrowIfStalled(1));
+
+        // Healthy upload delivering >= 64 KiB within the window advances cleanly.
+        now = 10_000;
+        var healthy = new LanUploadThroughputWatchdog(
+            windowMs: 15_000,
+            minBytesPerWindow: 64 * 1024,
+            nowMs: () => now);
+        Assert.True(healthy.RecordBytesAndCheck(64 * 1024, out bool earlyAdvance));
+        Assert.False(earlyAdvance);
+        now += 15_000;
+        Assert.True(healthy.RecordBytesAndCheck(1, out bool windowAdvanced));
+        Assert.True(windowAdvanced);
+        // After advancing, the next window starts fresh at 0 bytes.
+        now += 15_000;
+        Assert.False(healthy.RecordBytesAndCheck(1024, out _));
+
+        // Bounded body stream enforces the watchdog on reads.
+        now = 20_000;
+        var streamWatchdog = new LanUploadThroughputWatchdog(
+            windowMs: 15_000,
+            minBytesPerWindow: 64 * 1024,
+            nowMs: () => now);
+        using var inner = new MemoryStream(new byte[16]);
+        using var bounded = new LanBoundedHttpBodyStream(
+            inner,
+            new ArraySegment<byte>(Array.Empty<byte>()),
+            contentLength: 16,
+            throughputWatchdog: streamWatchdog);
+        byte[] buf = new byte[1];
+        Assert.Equal(1, bounded.Read(buf, 0, 1));
+        now += 15_001;
+        Assert.Throws<IOException>(() => bounded.Read(buf, 0, 1));
+    }
+
+    [Fact]
+    public void AuthFailureTracker_GlobalFailuresDecayAcrossSlidingWindow()
+    {
+        long now = 1_000;
+        var tracker = new AuthFailureTracker(
+            perClientThreshold: 10,
+            globalThreshold: 5,
+            lockoutMs: 10_000,
+            nowMs: () => now,
+            globalWindowMs: 10_000);
+
+        // Spread 20 failures across distinct clients at 3s intervals (never >= 5 within any 10s window).
+        for (int i = 0; i < 20; i++)
+        {
+            AuthFailureResult res = tracker.RegisterFailure($"10.0.1.{i}");
+            Assert.False(res.Locked);
+            Assert.True(res.GlobalFailures < 5);
+            now += 3_000;
+        }
+
+        // Wait past the window; sporadic failures must decay completely to zero.
+        now += 15_000;
+        Assert.Equal(0, tracker.GlobalFailureCount);
+        Assert.False(tracker.IsLocked("10.0.1.99"));
+
+        // Burst of 5 failures within the same window still triggers global lockout.
+        for (int i = 0; i < 4; i++)
+        {
+            Assert.False(tracker.RegisterFailure($"10.0.2.{i}").Locked);
+        }
+        AuthFailureResult burstLocked = tracker.RegisterFailure("10.0.2.4");
+        Assert.True(burstLocked.Locked);
+        Assert.Equal(10_000, burstLocked.RetryAfterMs);
+        Assert.True(tracker.IsLocked("10.0.2.99"));
+    }
+
+    [Theory]
+    [InlineData("GET / HTTP/1.1\r\nHost: a\r\nHost: b")]
+    [InlineData("POST /upload HTTP/1.1\r\nX-Upload-Token: 111111\r\nx-upload-token: 222222\r\nContent-Length: 0")]
+    [InlineData("POST /upload HTTP/1.1\r\nX-Pairing-Pin: 111111\r\nX-Pairing-Pin: 222222\r\nContent-Length: 0")]
+    [InlineData("POST /upload HTTP/1.1\r\nContent-Disposition: form-data; name=\"a\"\r\nContent-Disposition: form-data; name=\"b\"\r\nContent-Length: 0")]
+    [InlineData("GET /?token=111111&token=222222 HTTP/1.1\r\nHost: 192.168.1.1")]
+    [InlineData("GET /?token=&token=222222 HTTP/1.1\r\nHost: 192.168.1.1")]
+    [InlineData("GET /?token&token=222222 HTTP/1.1\r\nHost: 192.168.1.1")]
+    public void LanHttpRequestParser_RejectsDuplicateSensitiveHeadersAndMultipleTokenParams(string request)
+    {
+        Assert.False(LanHttpRequestParser.TryParseHeaders(
+            request,
+            out _,
+            out _,
+            out _,
+            out _,
+            out _));
+    }
+
+    [Fact]
+    public void StagingSha256Cache_ReusesEntriesUntilSizeOrTimestampChangesAndBoundsCapacity()
+    {
+        var cache = new StagingSha256Cache(maxEntries: 2, ignoreCase: false);
+        cache.Set("/tmp/batch1/a.sav", 100, 1000, "sha_a", "wolf_sav");
+
+        Assert.True(cache.TryGet("/tmp/batch1/a.sav", 100, 1000, out string sha, out string magic));
+        Assert.Equal("sha_a", sha);
+        Assert.Equal("wolf_sav", magic);
+
+        // Size change invalidates cache hit.
+        Assert.False(cache.TryGet("/tmp/batch1/a.sav", 101, 1000, out _, out _));
+        // Timestamp change invalidates cache hit.
+        Assert.False(cache.TryGet("/tmp/batch1/a.sav", 100, 1001, out _, out _));
+
+        // Directory prefix eviction removes entries inside the acknowledged batch directory.
+        cache.Set("/tmp/batch2/b.sav", 200, 2000, "sha_b", "wolf_sav");
+        cache.RemoveByDirectoryPrefix("/tmp/batch1");
+        Assert.False(cache.TryGet("/tmp/batch1/a.sav", 100, 1000, out _, out _));
+        Assert.True(cache.TryGet("/tmp/batch2/b.sav", 200, 2000, out _, out _));
+
+        // Capacity cap evicts oldest entry.
+        cache.Set("/tmp/batch3/c.sav", 300, 3000, "sha_c", "zip");
+        cache.Set("/tmp/batch4/d.sav", 400, 4000, "sha_d", "zip");
+        Assert.False(cache.TryGet("/tmp/batch2/b.sav", 200, 2000, out _, out _));
+        Assert.True(cache.TryGet("/tmp/batch3/c.sav", 300, 3000, out _, out _));
+        Assert.True(cache.TryGet("/tmp/batch4/d.sav", 400, 4000, out _, out _));
+    }
+
+    [Fact]
+    public void Presentation_LanHardening_CoversThrottlingLifecycleSingleHandleAndPageControls()
+    {
+        string godotRoot = FindGodotRoot();
+        string presDir = Path.Combine(godotRoot, "presentation");
+
+        // Peer mods list is throttled behind _pullSlots with cancellation and cache budget.
+        string serverSrc = File.ReadAllText(Path.Combine(presDir, "LanSaveUploadServer.cs"));
+        int modsListIdx = serverSrc.IndexOf("private async Task HandlePeerModsListGetAsync(", StringComparison.Ordinal);
+        int modsEvictIdx = serverSrc.IndexOf("private void EvictStaleModMetaCache(", StringComparison.Ordinal);
+        Assert.True(modsListIdx > 0 && modsEvictIdx > modsListIdx);
+        string modsListBody = serverSrc[modsListIdx..modsEvictIdx];
+        Assert.Contains("_pullSlots.Wait(0)", modsListBody, StringComparison.Ordinal);
+        Assert.Contains("_pullSlots.Release()", modsListBody, StringComparison.Ordinal);
+        Assert.Contains("MaxModMetaCacheEntries", serverSrc, StringComparison.Ordinal);
+
+        // Listener exit clears _listener/_cts via AcceptLoopAsync finally and StartServer/CheckIdleTimeout guard _disposed.
+        int acceptIdx = serverSrc.IndexOf("private async Task AcceptLoopAsync(", StringComparison.Ordinal);
+        int handleSafeIdx = serverSrc.IndexOf("private async Task HandleClientSafeAsync(", StringComparison.Ordinal);
+        Assert.True(acceptIdx > 0 && handleSafeIdx > acceptIdx);
+        string acceptBody = serverSrc[acceptIdx..handleSafeIdx];
+        Assert.Contains("finally", acceptBody, StringComparison.Ordinal);
+        Assert.Contains("DetachServerUnsafe()", acceptBody, StringComparison.Ordinal);
+        Assert.Contains("Volatile.Read(ref _disposed) != 0", serverSrc, StringComparison.Ordinal);
+
+        // Single RemainingLockoutMs check in HandleHttpRequestAsync.
+        Assert.DoesNotContain("_authFailures.IsLocked(remoteIp)", serverSrc, StringComparison.Ordinal);
+
+        // Download uses single open handle validation and LanHttpProtocol throws IOException on premature EOF.
+        int dlIdx = serverSrc.IndexOf("private async Task HandlePeerModDownloadGetAsync(", StringComparison.Ordinal);
+        int collectIdx = serverSrc.IndexOf("internal static List<string> CollectShareableModZipNames(", StringComparison.Ordinal);
+        Assert.True(dlIdx > 0 && collectIdx > dlIdx);
+        string dlBody = serverSrc[dlIdx..collectIdx];
+        Assert.Contains("ValidateOpenModZipStream(modStream, ct)", dlBody, StringComparison.Ordinal);
+        Assert.DoesNotContain("HasZipFileMagic(candidatePath)", dlBody, StringComparison.Ordinal);
+
+        string httpSrc = File.ReadAllText(Path.Combine(presDir, "LanHttpProtocol.cs"));
+        Assert.Contains("unexpected EOF while streaming download file", httpSrc, StringComparison.Ordinal);
+
+        // Multipart reader rejects duplicate single-value headers and enforces throughput watchdog.
+        string mpSrc = File.ReadAllText(Path.Combine(presDir, "LanMultipartReader.cs"));
+        Assert.Contains("IsSingleValueHeader", mpSrc, StringComparison.Ordinal);
+        Assert.Contains("LanUploadThroughputWatchdog", mpSrc, StringComparison.Ordinal);
+
+        // Discovery backs off 50 ms on SocketException.
+        string discoverySrc = File.ReadAllText(Path.Combine(presDir, "LanPeerDiscovery.cs"));
+        Assert.Contains("await Task.Delay(50, ct)", discoverySrc, StringComparison.Ordinal);
+
+        // Virtual NIC keywords include proxy/VPN adapters.
+        string resolverSrc = File.ReadAllText(Path.Combine(presDir, "LanNetworkInterfaceResolver.cs"));
+        foreach (string kw in new[] { "clash", "mihomo", "sing-box", "wireguard", "openvpn", "anyconnect" })
+        {
+            Assert.Contains($"\"{kw}\"", resolverSrc, StringComparison.Ordinal);
+        }
+
+        // Upload page sets XHR timeout, cancel button, clears selectedFiles on success, and scrubs URL query params.
+        string pageSrc = File.ReadAllText(Path.Combine(presDir, "LanUploadPageTemplate.cs"));
+        Assert.Contains("xhr.timeout = UPLOAD_TIMEOUT_MS;", pageSrc, StringComparison.Ordinal);
+        Assert.Contains("cancelBtn", pageSrc, StringComparison.Ordinal);
+        Assert.Contains("activeXhr.abort()", pageSrc, StringComparison.Ordinal);
+        Assert.Contains("selectedFiles = [];", pageSrc, StringComparison.Ordinal);
+        Assert.Contains("window.history.replaceState(null, \"\", \"/\")", pageSrc, StringComparison.Ordinal);
+
+        // Staging queue unlocks StageBytes/CleanupOrphanStagingDirs, tracks StagedBytes separately from ReservedBytes,
+        // and caches SHA-256 by (Length, LastWriteTimeUtc.Ticks).
+        string stagingSrc = File.ReadAllText(Path.Combine(presDir, "ImportStagingQueue.cs"));
+        Assert.Contains("public long StagedBytes;", stagingSrc, StringComparison.Ordinal);
+        Assert.Contains("DeletingBatchIds", stagingSrc, StringComparison.Ordinal);
+        Assert.Contains("FileSha256Cache.TryGet", stagingSrc, StringComparison.Ordinal);
+        Assert.Contains("FileSha256Cache.Set", stagingSrc, StringComparison.Ordinal);
+    }
 }

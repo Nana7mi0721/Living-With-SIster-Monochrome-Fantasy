@@ -17,6 +17,7 @@ public partial class LanSaveUploadServer : RefCounted
         "docker", "br-", "veth", "tailscale", "zerotier", "utun", "wintun",
         "hamachi", "loopback", "teredo", "isatap", "pseudo",
         "rmnet", "ccmni", "pdp_ip", "awdl", "llw", "anpi", "ipsec",
+        "clash", "mihomo", "sing-box", "wireguard", "openvpn", "anyconnect",
     ];
 
     private static readonly string[] VirtualAdapterTokenKeywords =
@@ -330,7 +331,7 @@ public partial class LanSaveUploadServer : RefCounted
         return true;
     }
 
-    private static bool IsVirtualAdapter(string? text)
+    internal static bool IsVirtualAdapter(string? text)
     {
         if (string.IsNullOrEmpty(text)) return false;
         foreach (string kw in VirtualAdapterKeywords)

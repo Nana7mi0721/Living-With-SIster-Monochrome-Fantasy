@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using Godot;
+using Lwsmf.Core;
 
 namespace Lwsmf.Presentation;
 
@@ -14,6 +15,7 @@ public partial class LanSaveUploadServer : RefCounted
         private readonly byte[] _dashBoundary;
         private readonly byte[] _crlfDashBoundary;
         private readonly Action _touchActivity;
+        private readonly LanUploadThroughputWatchdog? _throughputWatchdog;
         private readonly byte[] _buf;
         private int _pos;
         private int _len;
@@ -21,10 +23,15 @@ public partial class LanSaveUploadServer : RefCounted
 
         public bool HasCurrentPart { get; private set; }
 
-        public MultipartStreamReader(Stream body, string boundary, Action touchActivity)
+        public MultipartStreamReader(
+            Stream body,
+            string boundary,
+            Action touchActivity,
+            LanUploadThroughputWatchdog? throughputWatchdog = null)
         {
             _body = body;
             _touchActivity = touchActivity;
+            _throughputWatchdog = throughputWatchdog;
             _dashBoundary = Encoding.ASCII.GetBytes("--" + boundary);
             _crlfDashBoundary = Encoding.ASCII.GetBytes("\r\n--" + boundary);
             _buf = new byte[128 * 1024 + _crlfDashBoundary.Length + 16];
@@ -106,7 +113,12 @@ public partial class LanSaveUploadServer : RefCounted
                 {
                     throw new UploadRejectException(400, "Bad Request", "multipart part 请求头格式无效");
                 }
-                headers[line[..colon].Trim()] = line[(colon + 1)..].Trim();
+                string headerName = line[..colon].Trim();
+                if (LanHttpRequestParser.IsSingleValueHeader(headerName) && headers.ContainsKey(headerName))
+                {
+                    throw new UploadRejectException(400, "Bad Request", "multipart part 包含重复请求头");
+                }
+                headers[headerName] = line[(colon + 1)..].Trim();
             }
             return headers;
         }
@@ -163,7 +175,7 @@ public partial class LanSaveUploadServer : RefCounted
                     int toCopy = Math.Min(count, idx);
                     Buffer.BlockCopy(_buf, _pos, dest, offset, toCopy);
                     _pos += toCopy;
-                    _touchActivity();
+                    RecordReadProgress(toCopy);
                     return toCopy;
                 }
 
@@ -178,11 +190,28 @@ public partial class LanSaveUploadServer : RefCounted
                     int toCopy = Math.Min(count, safeCount);
                     Buffer.BlockCopy(_buf, _pos, dest, offset, toCopy);
                     _pos += toCopy;
-                    _touchActivity();
+                    RecordReadProgress(toCopy);
                     return toCopy;
                 }
 
                 FillBuffer();
+            }
+        }
+
+        private void RecordReadProgress(int bytesRead)
+        {
+            if (_throughputWatchdog == null)
+            {
+                _touchActivity();
+                return;
+            }
+            if (!_throughputWatchdog.RecordBytesAndCheck(bytesRead, out bool windowAdvanced))
+            {
+                throw new IOException("upload minimum throughput not met");
+            }
+            if (windowAdvanced)
+            {
+                _touchActivity();
             }
         }
 

@@ -210,6 +210,38 @@ class StagingSecurityPolicyTest {
         assertFalse(StagingSecurityPolicy.hasEnoughDiskSpace(2499L, 1000L))
         assertTrue(StagingSecurityPolicy.hasEnoughDiskSpace(64L * 1024L * 1024L, -1L))
         assertFalse(StagingSecurityPolicy.hasEnoughDiskSpace(63L * 1024L * 1024L, -1L))
+        assertTrue(
+            StagingSecurityPolicy.hasEnoughDiskSpace(
+                availableBytes = 640L * 1024L * 1024L,
+                declaredSizeBytes = -1L,
+                mode = StagingSecurityPolicy.ImportMode.SAVE,
+                isZipDetected = true,
+            ),
+        )
+        assertFalse(
+            StagingSecurityPolicy.hasEnoughDiskSpace(
+                availableBytes = 639L * 1024L * 1024L,
+                declaredSizeBytes = -1L,
+                mode = StagingSecurityPolicy.ImportMode.SAVE,
+                isZipDetected = true,
+            ),
+        )
+        assertTrue(
+            StagingSecurityPolicy.hasEnoughDiskSpace(
+                availableBytes = 640L * 1024L * 1024L,
+                declaredSizeBytes = 0L,
+                mode = StagingSecurityPolicy.ImportMode.MOD,
+                isZipDetected = true,
+            ),
+        )
+        assertFalse(
+            StagingSecurityPolicy.hasEnoughDiskSpace(
+                availableBytes = 639L * 1024L * 1024L,
+                declaredSizeBytes = 0L,
+                mode = StagingSecurityPolicy.ImportMode.MOD,
+                isZipDetected = true,
+            ),
+        )
 
         assertEquals("application/json", StagingSecurityPolicy.mimeTypeForExportName("save_01.json"))
         assertEquals("application/zip", StagingSecurityPolicy.mimeTypeForExportName("saves.ZIP"))

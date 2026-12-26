@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
@@ -149,6 +150,15 @@ public sealed class WolfArchiveReader : IDisposable
         }
     }
 
+    internal static WolfArchiveReader OpenStream(Stream stream, bool leaveOpen = false)
+    {
+        if (stream == null)
+            throw new ArgumentNullException(nameof(stream));
+        var reader = new WolfArchiveReader(stream, leaveOpen);
+        reader.ParseHeaderAndDirectory();
+        return reader;
+    }
+
     public bool TryGetEntry(string relativePath, out WolfArchiveEntry? entry)
     {
         string norm = relativePath.Replace('\\', '/').TrimStart('/');
@@ -189,6 +199,57 @@ public sealed class WolfArchiveReader : IDisposable
         }
     }
 
+    internal bool TryReadEntryIntoBuffer(
+        WolfArchiveEntry entry,
+        Func<int, byte[]> rentBuffer,
+        Action<byte[]> returnBuffer,
+        out byte[]? buffer,
+        out int length)
+    {
+        buffer = null;
+        length = 0;
+        if (entry == null || _disposed)
+            return false;
+        if (entry.DataSize == 0 || entry.DataSize > (ulong)MaxEntryBytes)
+            return false;
+        if (entry.PressDataSize != NoCompress && entry.PressDataSize > (ulong)MaxEntryBytes)
+            return false;
+        if (entry.HuffPressDataSize != NoCompress && entry.HuffPressDataSize > (ulong)MaxEntryBytes)
+            return false;
+
+        byte[]? rented = null;
+        lock (_readLock)
+        {
+            if (_disposed)
+                return false;
+            try
+            {
+                int targetLen = checked((int)entry.DataSize);
+                rented = rentBuffer(targetLen);
+                Span<byte> dest = rented.AsSpan(0, targetLen);
+                bool ok = Version >= 8
+                    ? ReadEntryV8IntoLocked(entry, dest)
+                    : ReadEntryV6IntoLocked(entry, dest);
+                if (!ok)
+                {
+                    returnBuffer(rented);
+                    rented = null;
+                    return false;
+                }
+                buffer = rented;
+                length = targetLen;
+                rented = null;
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ObjectDisposedException or OverflowException)
+            {
+                if (rented != null)
+                    returnBuffer(rented);
+                return false;
+            }
+        }
+    }
+
     public void Dispose()
     {
         lock (_readLock)
@@ -206,41 +267,59 @@ public sealed class WolfArchiveReader : IDisposable
     /// </summary>
     public static byte[] KeyCreateV8(ReadOnlySpan<byte> source)
     {
-        byte[] effective;
-        if (source.Length < 4)
+        int effectiveLen = source.Length < 4 ? source.Length + ShortKeyPad.Length : source.Length;
+        byte[]? effectivePool = null;
+        Span<byte> effective = effectiveLen <= 256
+            ? stackalloc byte[effectiveLen]
+            : (effectivePool = ArrayPool<byte>.Shared.Rent(effectiveLen)).AsSpan(0, effectiveLen);
+        int evenCount = (effectiveLen + 1) / 2;
+        int oddCount = effectiveLen / 2;
+        byte[]? evenPool = null;
+        byte[]? oddPool = null;
+        try
         {
-            effective = new byte[source.Length + ShortKeyPad.Length];
-            source.CopyTo(effective);
-            ShortKeyPad.CopyTo(effective, source.Length);
-        }
-        else
-        {
-            effective = source.ToArray();
-        }
-
-        int evenCount = (effective.Length + 1) / 2;
-        int oddCount = effective.Length / 2;
-        byte[] even = new byte[evenCount];
-        byte[] odd = new byte[oddCount];
-        for (int i = 0; i < effective.Length; i++)
-        {
-            if ((i & 1) == 0)
-                even[i >> 1] = effective[i];
+            if (source.Length < 4)
+            {
+                source.CopyTo(effective);
+                ShortKeyPad.CopyTo(effective.Slice(source.Length));
+            }
             else
-                odd[i >> 1] = effective[i];
+            {
+                source.CopyTo(effective);
+            }
+
+            Span<byte> even = evenCount <= 128
+                ? stackalloc byte[evenCount]
+                : (evenPool = ArrayPool<byte>.Shared.Rent(evenCount)).AsSpan(0, evenCount);
+            Span<byte> odd = oddCount <= 128
+                ? stackalloc byte[oddCount]
+                : (oddPool = ArrayPool<byte>.Shared.Rent(oddCount)).AsSpan(0, oddCount);
+            for (int i = 0; i < effectiveLen; i++)
+            {
+                if ((i & 1) == 0)
+                    even[i >> 1] = effective[i];
+                else
+                    odd[i >> 1] = effective[i];
+            }
+
+            uint crc0 = ComputeCrc32(even);
+            uint crc1 = ComputeCrc32(odd);
+
+            byte[] key = new byte[7];
+            BinaryPrimitives.WriteUInt32LittleEndian(key.AsSpan(0, 4), crc0);
+            Span<byte> tmp = stackalloc byte[4];
+            BinaryPrimitives.WriteUInt32LittleEndian(tmp, crc1);
+            key[4] = tmp[0];
+            key[5] = tmp[1];
+            key[6] = tmp[2];
+            return key;
         }
-
-        uint crc0 = ComputeCrc32(even);
-        uint crc1 = ComputeCrc32(odd);
-
-        byte[] key = new byte[7];
-        BinaryPrimitives.WriteUInt32LittleEndian(key.AsSpan(0, 4), crc0);
-        Span<byte> tmp = stackalloc byte[4];
-        BinaryPrimitives.WriteUInt32LittleEndian(tmp, crc1);
-        key[4] = tmp[0];
-        key[5] = tmp[1];
-        key[6] = tmp[2];
-        return key;
+        finally
+        {
+            if (oddPool != null) ArrayPool<byte>.Shared.Return(oddPool);
+            if (evenPool != null) ArrayPool<byte>.Shared.Return(evenPool);
+            if (effectivePool != null) ArrayPool<byte>.Shared.Return(effectivePool);
+        }
     }
 
     public static void KeyConvV8(Span<byte> data, ReadOnlySpan<byte> key7, long position)
@@ -303,10 +382,92 @@ public sealed class WolfArchiveReader : IDisposable
         return val;
     }
 
-    public static byte[] HuffmanDecode(ReadOnlySpan<byte> src) =>
-        HuffmanDecodeCore(src, (ulong)MaxEntryBytes, long.MaxValue);
+    public static byte[] HuffmanDecode(ReadOnlySpan<byte> src)
+    {
+        byte[]? rented = HuffmanDecodePooled(src, (ulong)MaxEntryBytes, long.MaxValue, out int length);
+        if (rented == null || length == 0)
+            return Array.Empty<byte>();
+        try
+        {
+            byte[] exact = new byte[length];
+            Buffer.BlockCopy(rented, 0, exact, 0, length);
+            return exact;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
 
-    private static byte[] HuffmanDecodeCore(ReadOnlySpan<byte> src, ulong maxOutputBytes, long maxDecodeSteps)
+    private static byte[]? HuffmanDecodePooled(
+        ReadOnlySpan<byte> src,
+        ulong maxOutputBytes,
+        long maxDecodeSteps,
+        out int length)
+    {
+        if (!TryParseHuffmanHeaderAndBuildTree(
+            src,
+            maxOutputBytes,
+            out int origSize,
+            out int bodyByteOffset,
+            stackalloc int[511],
+            stackalloc int[511],
+            out Span<int> child0,
+            out Span<int> child1))
+        {
+            length = 0;
+            return null;
+        }
+
+        byte[] output = ArrayPool<byte>.Shared.Rent(origSize);
+        try
+        {
+            DecodeHuffmanBody(src, bodyByteOffset, output.AsSpan(0, origSize), child0, child1, maxDecodeSteps);
+            length = origSize;
+            return output;
+        }
+        catch
+        {
+            ArrayPool<byte>.Shared.Return(output);
+            throw;
+        }
+    }
+
+    private static int HuffmanDecodeInto(
+        ReadOnlySpan<byte> src,
+        ulong maxOutputBytes,
+        long maxDecodeSteps,
+        Span<byte> destination)
+    {
+        if (!TryParseHuffmanHeaderAndBuildTree(
+            src,
+            maxOutputBytes,
+            out int origSize,
+            out int bodyByteOffset,
+            stackalloc int[511],
+            stackalloc int[511],
+            out Span<int> child0,
+            out Span<int> child1))
+        {
+            return 0;
+        }
+
+        if (origSize > destination.Length)
+            throw new InvalidDataException($"Huffman output size ({origSize}) exceeds destination ({destination.Length}).");
+
+        DecodeHuffmanBody(src, bodyByteOffset, destination.Slice(0, origSize), child0, child1, maxDecodeSteps);
+        return origSize;
+    }
+
+    private static bool TryParseHuffmanHeaderAndBuildTree(
+        ReadOnlySpan<byte> src,
+        ulong maxOutputBytes,
+        out int origSizeOut,
+        out int bodyByteOffset,
+        Span<int> child0Buf,
+        Span<int> child1Buf,
+        out Span<int> child0,
+        out Span<int> child1)
     {
         if (src.Length < 4)
             throw new InvalidDataException("Huffman stream is too short.");
@@ -324,7 +485,7 @@ public sealed class WolfArchiveReader : IDisposable
             throw new InvalidDataException($"Invalid Huffman compressed size bit width: {pressBits}.");
         _ = ReadBitsMsb(src, ref bitPos, pressBits);
 
-        ushort[] weights = new ushort[256];
+        Span<ushort> weights = stackalloc ushort[256];
         for (int i = 0; i < 256; i++)
         {
             int bitNum = ((int)ReadBitsMsb(src, ref bitPos, 3) + 1) * 2;
@@ -342,22 +503,27 @@ public sealed class WolfArchiveReader : IDisposable
             }
         }
 
-        int bodyByteOffset = (bitPos + 7) >> 3;
+        bodyByteOffset = (bitPos + 7) >> 3;
         if (bodyByteOffset > src.Length)
             throw new InvalidDataException("Huffman header exceeds input length.");
         if (origSize == 0)
-            return Array.Empty<byte>();
+        {
+            origSizeOut = 0;
+            child0 = default;
+            child1 = default;
+            return false;
+        }
 
         long availableBodyBits = ((long)src.Length - bodyByteOffset) * 8L;
         if (origSize > (ulong)availableBodyBits)
             throw new InvalidDataException("Huffman bitstream truncated before declared output size.");
 
-        // Build exact DXLib 511-node Huffman tree (0..255 leaves, 256..510 internal, root = 510).
-        ulong[] nodeWeight = new ulong[511];
-        int[] parent = new int[511];
-        int[] child0 = new int[511];
-        int[] child1 = new int[511];
-        Array.Fill(parent, -1);
+        // Build exact DXLib 511-node Huffman tree (0..255 leaves, 256..510 internal, root = 510) on the stack.
+        Span<ulong> nodeWeight = stackalloc ulong[511];
+        Span<int> parent = stackalloc int[511];
+        parent.Fill(-1);
+        child0Buf.Clear();
+        child1Buf.Clear();
 
         for (int i = 0; i < 256; i++)
             nodeWeight[i] = weights[i];
@@ -367,37 +533,57 @@ public sealed class WolfArchiveReader : IDisposable
         {
             int min1 = -1;
             int min2 = -1;
+            ulong w1 = 0;
+            ulong w2 = 0;
             for (int j = 0; j < nodeNum; j++)
             {
                 if (parent[j] != -1)
                     continue;
-                if (min1 == -1 || nodeWeight[min1] > nodeWeight[j])
+                ulong wj = nodeWeight[j];
+                if (min1 == -1 || w1 > wj)
                 {
                     min2 = min1;
+                    w2 = w1;
                     min1 = j;
+                    w1 = wj;
                 }
-                else if (min2 == -1 || nodeWeight[min2] > nodeWeight[j])
+                else if (min2 == -1 || w2 > wj)
                 {
                     min2 = j;
+                    w2 = wj;
                 }
             }
 
             if (min1 == -1 || min2 == -1)
                 throw new InvalidDataException("Failed to construct Huffman tree.");
 
-            child0[nodeNum] = min1;
-            child1[nodeNum] = min2;
-            nodeWeight[nodeNum] = nodeWeight[min1] + nodeWeight[min2];
+            child0Buf[nodeNum] = min1;
+            child1Buf[nodeNum] = min2;
+            nodeWeight[nodeNum] = w1 + w2;
             parent[min1] = nodeNum;
             parent[min2] = nodeNum;
             nodeNum++;
         }
 
-        byte[] output = new byte[(int)origSize];
+        origSizeOut = (int)origSize;
+        child0 = child0Buf;
+        child1 = child1Buf;
+        return true;
+    }
+
+    private static void DecodeHuffmanBody(
+        ReadOnlySpan<byte> src,
+        int bodyByteOffset,
+        Span<byte> output,
+        ReadOnlySpan<int> child0,
+        ReadOnlySpan<int> child1,
+        long maxDecodeSteps)
+    {
         int bp = bodyByteOffset;
         int bitCount = 0;
         int curByte = 0;
         long totalBitSteps = 0;
+        int srcLen = src.Length;
 
         for (int o = 0; o < output.Length; o++)
         {
@@ -411,7 +597,7 @@ public sealed class WolfArchiveReader : IDisposable
                     throw new InvalidDataException("Huffman decode step budget exceeded.");
                 if (bitCount == 0)
                 {
-                    if (bp >= src.Length)
+                    if (bp >= srcLen)
                         throw new InvalidDataException("Huffman bitstream truncated.");
                     curByte = src[bp++];
                     bitCount = 8;
@@ -423,11 +609,23 @@ public sealed class WolfArchiveReader : IDisposable
             }
             output[o] = (byte)node;
         }
-
-        return output;
     }
 
     public static byte[] LzDecode(ReadOnlySpan<byte> src)
+    {
+        if (src.Length < 9)
+            throw new InvalidDataException("DXArchive LZ block is shorter than 9-byte header.");
+        uint destSize = BinaryPrimitives.ReadUInt32LittleEndian(src.Slice(0, 4));
+        if (destSize > (uint)MaxEntryBytes)
+            throw new InvalidDataException($"DXArchive LZ output size exceeds limit: {destSize}.");
+        byte[] output = new byte[destSize];
+        int written = LzDecodeInto(src, output);
+        if (written != output.Length)
+            throw new InvalidDataException($"DXArchive LZ output length mismatch: got {written}, expected {output.Length}.");
+        return output;
+    }
+
+    private static int LzDecodeInto(ReadOnlySpan<byte> src, Span<byte> output)
     {
         if (src.Length < 9)
             throw new InvalidDataException("DXArchive LZ block is shorter than 9-byte header.");
@@ -436,13 +634,15 @@ public sealed class WolfArchiveReader : IDisposable
         uint srcSizeTotal = BinaryPrimitives.ReadUInt32LittleEndian(src.Slice(4, 4));
         if (destSize > (uint)MaxEntryBytes)
             throw new InvalidDataException($"DXArchive LZ output size exceeds limit: {destSize}.");
+        if (destSize > (uint)output.Length)
+            throw new InvalidDataException($"DXArchive LZ output size ({destSize}) exceeds destination ({output.Length}).");
         if (srcSizeTotal < 9 || srcSizeTotal > (uint)src.Length)
             throw new InvalidDataException($"DXArchive LZ compressed size out of bounds: {srcSizeTotal} (available {src.Length}).");
 
+        int destLen = (int)destSize;
         byte keycode = src[8];
         int sp = 9;
         int srcRem = (int)(srcSizeTotal - 9);
-        byte[] output = new byte[destSize];
         int op = 0;
 
         while (srcRem > 0)
@@ -453,7 +653,7 @@ public sealed class WolfArchiveReader : IDisposable
             byte b = src[sp];
             if (b != keycode)
             {
-                if (op >= output.Length)
+                if (op >= destLen)
                     throw new InvalidDataException("DXArchive LZ literal overflow.");
                 output[op++] = b;
                 sp++;
@@ -467,7 +667,7 @@ public sealed class WolfArchiveReader : IDisposable
             byte next = src[sp + 1];
             if (next == keycode)
             {
-                if (op >= output.Length)
+                if (op >= destLen)
                     throw new InvalidDataException("DXArchive LZ escaped literal overflow.");
                 output[op++] = keycode;
                 sp += 2;
@@ -522,8 +722,8 @@ public sealed class WolfArchiveReader : IDisposable
             }
 
             index += 1;
-            if (index <= 0 || index > op || op + conbo > output.Length)
-                throw new InvalidDataException($"DXArchive LZ back-reference out of bounds (op={op}, index={index}, len={conbo}, dest={output.Length}).");
+            if (index <= 0 || index > op || op + conbo > destLen)
+                throw new InvalidDataException($"DXArchive LZ back-reference out of bounds (op={op}, index={index}, len={conbo}, dest={destLen}).");
 
             // Byte-by-byte copy preserves self-overlapping run-length references (conbo > index).
             for (int k = 0; k < conbo; k++)
@@ -533,10 +733,10 @@ public sealed class WolfArchiveReader : IDisposable
             }
         }
 
-        if (op != output.Length)
-            throw new InvalidDataException($"DXArchive LZ output length mismatch: got {op}, expected {output.Length}.");
+        if (op != destLen)
+            throw new InvalidDataException($"DXArchive LZ output length mismatch: got {op}, expected {destLen}.");
 
-        return output;
+        return op;
     }
 
     private void ParseHeaderAndDirectory()
@@ -605,84 +805,105 @@ public sealed class WolfArchiveReader : IDisposable
             throw new InvalidDataException($"DXArchive v8 head region length invalid: {rawHeadLen}.");
 
         // Must read all bytes from FileNameTableStartAddress through EOF so small archives never truncate Huffman streams.
-        byte[] rawHead = new byte[rawHeadLen];
-        _stream.Seek((long)nameTabStart, SeekOrigin.Begin);
-        _stream.ReadExactly(rawHead);
-
-        byte[][] keyCandidates = SelectV8KeyCandidates(CryptVersion, IsEncrypted);
-        Exception? lastErr = null;
-        const int maxKeyAttempts = 8;
-        int attempt = 0;
-
-        foreach (byte[] candidateKeyStr in keyCandidates)
+        byte[] rawHead = ArrayPool<byte>.Shared.Rent((int)rawHeadLen);
+        byte[] working = ArrayPool<byte>.Shared.Rent((int)rawHeadLen);
+        try
         {
-            if (++attempt > maxKeyAttempts)
-                break;
+            _stream.Seek((long)nameTabStart, SeekOrigin.Begin);
+            _stream.ReadExactly(rawHead.AsSpan(0, (int)rawHeadLen));
 
-            try
+            byte[][] keyCandidates = SelectV8KeyCandidates(CryptVersion, IsEncrypted);
+            Exception? lastErr = null;
+            const int maxKeyAttempts = 8;
+            int attempt = 0;
+
+            foreach (byte[] candidateKeyStr in keyCandidates)
             {
-                byte[] candidateGlobalKey = IsEncrypted ? KeyCreateV8(candidateKeyStr) : Array.Empty<byte>();
-                byte[] working = new byte[rawHead.Length];
-                Buffer.BlockCopy(rawHead, 0, working, 0, rawHead.Length);
+                if (++attempt > maxKeyAttempts)
+                    break;
 
-                if (IsEncrypted)
-                    KeyConvV8(working, candidateGlobalKey, 0);
-
-                byte[] headBytes;
-                if (headCompressed)
+                byte[]? huffPooled = null;
+                byte[]? headPooled = null;
+                try
                 {
-                    ulong maxHuffOut = Math.Min((ulong)MaxEntryBytes, (ulong)headSize * 2UL + 65536UL);
-                    long maxHuffSteps = Math.Min((long)working.Length * 8L, Math.Max(4096L, (long)maxHuffOut * 16L));
-                    byte[] huffDecoded = HuffmanDecodeCore(working, maxHuffOut, maxHuffSteps);
-                    if (huffDecoded.Length < 9)
-                        throw new InvalidDataException("DXArchive v8 compressed header is too short.");
-                    uint lzDestSize = BinaryPrimitives.ReadUInt32LittleEndian(huffDecoded.AsSpan(0, 4));
-                    if (lzDestSize != headSize)
-                        throw new InvalidDataException($"DXArchive v8 LZ header size mismatch: got {lzDestSize}, expected {headSize}.");
-                    headBytes = LzDecode(huffDecoded);
+                    byte[] candidateGlobalKey = IsEncrypted ? KeyCreateV8(candidateKeyStr) : Array.Empty<byte>();
+                    Span<byte> workSpan = working.AsSpan(0, (int)rawHeadLen);
+                    rawHead.AsSpan(0, (int)rawHeadLen).CopyTo(workSpan);
+
+                    if (IsEncrypted)
+                        KeyConvV8(workSpan, candidateGlobalKey, 0);
+
+                    byte[] headArr;
+                    int headLen;
+                    if (headCompressed)
+                    {
+                        ulong maxHuffOut = Math.Min((ulong)MaxEntryBytes, (ulong)headSize * 2UL + 65536UL);
+                        long maxHuffSteps = Math.Min((long)rawHeadLen * 8L, Math.Max(4096L, (long)maxHuffOut * 16L));
+                        huffPooled = HuffmanDecodePooled(workSpan, maxHuffOut, maxHuffSteps, out int huffLen);
+                        if (huffPooled == null || huffLen < 9)
+                            throw new InvalidDataException("DXArchive v8 compressed header is too short.");
+                        ReadOnlySpan<byte> huffSpan = huffPooled.AsSpan(0, huffLen);
+                        uint lzDestSize = BinaryPrimitives.ReadUInt32LittleEndian(huffSpan.Slice(0, 4));
+                        if (lzDestSize != headSize)
+                            throw new InvalidDataException($"DXArchive v8 LZ header size mismatch: got {lzDestSize}, expected {headSize}.");
+                        headPooled = ArrayPool<byte>.Shared.Rent((int)headSize);
+                        headLen = LzDecodeInto(huffSpan, headPooled.AsSpan(0, (int)headSize));
+                        headArr = headPooled;
+                    }
+                    else
+                    {
+                        headArr = working;
+                        headLen = (int)rawHeadLen;
+                    }
+
+                    if (headLen != (int)headSize)
+                        throw new InvalidDataException($"DXArchive v8 decompressed head size mismatch: got {headLen}, expected {headSize}.");
+
+                    var entries = new List<WolfArchiveEntry>();
+                    long totalNameBytes = 0;
+                    int dirStepBudget = MaxEntries * 2;
+                    WalkDirectoryV8(
+                        headArr,
+                        fileTabOffset: checked((int)fileTabRel),
+                        dirTabOffset: checked((int)dirTabRel),
+                        dirRelOffset: 0,
+                        dirPrefix: "",
+                        ancestorsBottomUp: Array.Empty<byte[]>(),
+                        visitedDirs: new HashSet<ulong>(),
+                        depth: 0,
+                        entries: entries,
+                        totalNameBytes: ref totalNameBytes,
+                        stepBudget: ref dirStepBudget);
+
+                    _keyString = candidateKeyStr;
+                    _globalKey = candidateGlobalKey;
+                    _entries.Clear();
+                    _entriesByPath.Clear();
+                    foreach (WolfArchiveEntry e in entries)
+                    {
+                        if (_entriesByPath.TryAdd(e.RelativePath, e))
+                            _entries.Add(e);
+                    }
+                    return;
                 }
-                else
+                catch (Exception ex) when (ex is InvalidDataException or ArgumentOutOfRangeException or OverflowException)
                 {
-                    headBytes = working;
+                    lastErr = ex;
                 }
-
-                if (headBytes.Length != (int)headSize)
-                    throw new InvalidDataException($"DXArchive v8 decompressed head size mismatch: got {headBytes.Length}, expected {headSize}.");
-
-                var entries = new List<WolfArchiveEntry>();
-                long totalNameBytes = 0;
-                int dirStepBudget = MaxEntries * 2;
-                WalkDirectoryV8(
-                    headBytes,
-                    fileTabOffset: checked((int)fileTabRel),
-                    dirTabOffset: checked((int)dirTabRel),
-                    dirRelOffset: 0,
-                    dirPrefix: "",
-                    ancestorsBottomUp: Array.Empty<byte[]>(),
-                    visitedDirs: new HashSet<ulong>(),
-                    depth: 0,
-                    entries: entries,
-                    totalNameBytes: ref totalNameBytes,
-                    stepBudget: ref dirStepBudget);
-
-                _keyString = candidateKeyStr;
-                _globalKey = candidateGlobalKey;
-                _entries.Clear();
-                _entriesByPath.Clear();
-                foreach (WolfArchiveEntry e in entries)
+                finally
                 {
-                    if (_entriesByPath.TryAdd(e.RelativePath, e))
-                        _entries.Add(e);
+                    if (headPooled != null) ArrayPool<byte>.Shared.Return(headPooled);
+                    if (huffPooled != null) ArrayPool<byte>.Shared.Return(huffPooled);
                 }
-                return;
             }
-            catch (Exception ex) when (ex is InvalidDataException or ArgumentOutOfRangeException or OverflowException)
-            {
-                lastErr = ex;
-            }
+
+            throw new InvalidDataException($"Failed to parse DXArchive v8 (cryptVersion=0x{CryptVersion:X}): {lastErr?.Message}", lastErr);
         }
-
-        throw new InvalidDataException($"Failed to parse DXArchive v8 (cryptVersion=0x{CryptVersion:X}): {lastErr?.Message}", lastErr);
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(working);
+            ArrayPool<byte>.Shared.Return(rawHead);
+        }
     }
 
     private void ParseV6OrV7()
@@ -716,54 +937,64 @@ public sealed class WolfArchiveReader : IDisposable
         if (rawHeadLen < headSize)
             throw new InvalidDataException($"DXArchive v{Version} head region truncated.");
 
-        byte[] rawHead = new byte[headSize];
-        _stream.Seek(nameTabStart, SeekOrigin.Begin);
-        _stream.ReadExactly(rawHead);
-
-        byte[][] candidates = { Array.Empty<byte>(), KeyV220, KeyV2225, KeyV210, KeyV201 };
-        Exception? lastErr = null;
-        foreach (byte[] key in candidates)
+        int headIntLen = checked((int)headSize);
+        byte[] rawHead = ArrayPool<byte>.Shared.Rent(headIntLen);
+        byte[] working = ArrayPool<byte>.Shared.Rent(headIntLen);
+        try
         {
-            try
+            _stream.Seek(nameTabStart, SeekOrigin.Begin);
+            _stream.ReadExactly(rawHead.AsSpan(0, headIntLen));
+
+            byte[][] candidates = { Array.Empty<byte>(), KeyV220, KeyV2225, KeyV210, KeyV201 };
+            Exception? lastErr = null;
+            foreach (byte[] key in candidates)
             {
-                byte[] working = new byte[rawHead.Length];
-                Buffer.BlockCopy(rawHead, 0, working, 0, rawHead.Length);
-                bool encrypted = key.Length > 0;
-                if (encrypted)
-                    KeyConvV6(working, key, 0);
-
-                var entries = new List<WolfArchiveEntry>();
-                long totalNameBytes = 0;
-                WalkDirectoryV6(
-                    working,
-                    fileTabOffset: checked((int)fileTabRel),
-                    dirTabOffset: checked((int)dirTabRel),
-                    dirRelOffset: 0,
-                    dirPrefix: "",
-                    visitedDirs: new HashSet<ulong>(),
-                    depth: 0,
-                    entries: entries,
-                    totalNameBytes: ref totalNameBytes);
-
-                IsEncrypted = encrypted;
-                _keyString = key;
-                _globalKey = key;
-                _entries.Clear();
-                _entriesByPath.Clear();
-                foreach (WolfArchiveEntry e in entries)
+                try
                 {
-                    if (_entriesByPath.TryAdd(e.RelativePath, e))
-                        _entries.Add(e);
-                }
-                return;
-            }
-            catch (Exception ex) when (ex is InvalidDataException or ArgumentOutOfRangeException or OverflowException)
-            {
-                lastErr = ex;
-            }
-        }
+                    Span<byte> workSpan = working.AsSpan(0, headIntLen);
+                    rawHead.AsSpan(0, headIntLen).CopyTo(workSpan);
+                    bool encrypted = key.Length > 0;
+                    if (encrypted)
+                        KeyConvV6(workSpan, key, 0);
 
-        throw new InvalidDataException($"Failed to parse DXArchive v{Version}: {lastErr?.Message}", lastErr);
+                    var entries = new List<WolfArchiveEntry>();
+                    long totalNameBytes = 0;
+                    WalkDirectoryV6(
+                        working,
+                        fileTabOffset: checked((int)fileTabRel),
+                        dirTabOffset: checked((int)dirTabRel),
+                        dirRelOffset: 0,
+                        dirPrefix: "",
+                        visitedDirs: new HashSet<ulong>(),
+                        depth: 0,
+                        entries: entries,
+                        totalNameBytes: ref totalNameBytes);
+
+                    IsEncrypted = encrypted;
+                    _keyString = key;
+                    _globalKey = key;
+                    _entries.Clear();
+                    _entriesByPath.Clear();
+                    foreach (WolfArchiveEntry e in entries)
+                    {
+                        if (_entriesByPath.TryAdd(e.RelativePath, e))
+                            _entries.Add(e);
+                    }
+                    return;
+                }
+                catch (Exception ex) when (ex is InvalidDataException or ArgumentOutOfRangeException or OverflowException)
+                {
+                    lastErr = ex;
+                }
+            }
+
+            throw new InvalidDataException($"Failed to parse DXArchive v{Version}: {lastErr?.Message}", lastErr);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(working);
+            ArrayPool<byte>.Shared.Return(rawHead);
+        }
     }
 
     private void WalkDirectoryV8(
@@ -999,6 +1230,19 @@ public sealed class WolfArchiveReader : IDisposable
 
     private byte[] ReadEntryV8Locked(WolfArchiveEntry entry)
     {
+        byte[] result = new byte[checked((int)entry.DataSize)];
+        if (!ReadEntryV8IntoLocked(entry, result))
+            throw new InvalidDataException($"Entry '{entry.RelativePath}' decode failed.");
+        return result;
+    }
+
+    private bool ReadEntryV8IntoLocked(WolfArchiveEntry entry, Span<byte> destination)
+    {
+        int expectedLen = checked((int)entry.DataSize);
+        if (destination.Length < expectedLen)
+            throw new InvalidDataException($"Entry '{entry.RelativePath}' destination buffer too small.");
+        Span<byte> outSpan = destination.Slice(0, expectedLen);
+
         byte[] perFileKey = IsEncrypted ? DerivePerFileKeyV8(entry) : Array.Empty<byte>();
         ulong rawOffset = checked(_dataStartAddress + entry.DataAddress);
         long dataOffset = checked((long)rawOffset);
@@ -1009,113 +1253,158 @@ public sealed class WolfArchiveReader : IDisposable
         bool hasLz = entry.PressDataSize != NoCompress;
         bool hasHuff = entry.HuffPressDataSize != NoCompress;
         int hBytes = HuffmanEncodeKB * 1024;
+        int decodedLen;
 
-        byte[] result;
         if (!hasLz && !hasHuff)
         {
-            // Branch A: uncompressed
             if (entry.DataSize > (ulong)remaining)
                 throw new InvalidDataException($"Entry '{entry.RelativePath}' exceeds remaining archive bytes.");
-            int len = checked((int)entry.DataSize);
-            result = ReadExactAt(dataOffset, len);
+            ReadExactInto(dataOffset, outSpan);
             if (IsEncrypted)
-                KeyConvV8(result, perFileKey, (long)entry.DataSize);
+                KeyConvV8(outSpan, perFileKey, (long)entry.DataSize);
+            decodedLen = expectedLen;
         }
         else if (hasLz && !hasHuff)
         {
-            // Branch B: LZ only
             if (entry.PressDataSize > (ulong)MaxEntryBytes || entry.PressDataSize > (ulong)remaining)
                 throw new InvalidDataException($"Entry '{entry.RelativePath}' compressed size out of bounds ({entry.PressDataSize} bytes).");
             int pressLen = checked((int)entry.PressDataSize);
-            byte[] compressed = ReadExactAt(dataOffset, pressLen);
-            if (IsEncrypted)
-                KeyConvV8(compressed, perFileKey, (long)entry.DataSize);
-            result = LzDecode(compressed);
+            byte[] compressed = ArrayPool<byte>.Shared.Rent(pressLen);
+            try
+            {
+                Span<byte> compSpan = compressed.AsSpan(0, pressLen);
+                ReadExactInto(dataOffset, compSpan);
+                if (IsEncrypted)
+                    KeyConvV8(compSpan, perFileKey, (long)entry.DataSize);
+                decodedLen = LzDecodeInto(compSpan, outSpan);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(compressed);
+            }
         }
         else if (hasLz && hasHuff)
         {
-            // Branch C: Huffman + LZ (with optional head/tail split)
             if (entry.HuffPressDataSize > (ulong)MaxEntryBytes || entry.HuffPressDataSize > (ulong)remaining)
                 throw new InvalidDataException($"Entry '{entry.RelativePath}' Huffman size out of bounds ({entry.HuffPressDataSize} bytes).");
             if (entry.PressDataSize > (ulong)MaxEntryBytes)
                 throw new InvalidDataException($"Entry '{entry.RelativePath}' compressed size exceeds maximum ({entry.PressDataSize} bytes).");
             int huffLen = checked((int)entry.HuffPressDataSize);
-            byte[] huffIn = ReadExactAt(dataOffset, huffLen);
-            if (IsEncrypted)
-                KeyConvV8(huffIn, perFileKey, (long)entry.DataSize);
-            bool splitC = HuffmanEncodeKB != 0xFF && entry.PressDataSize > (ulong)(hBytes * 2);
-            ulong maxHuffOutC = splitC ? (ulong)(hBytes * 2) : Math.Min(entry.PressDataSize, (ulong)MaxEntryBytes);
-            byte[] huffOut = HuffmanDecodeCore(huffIn, maxHuffOutC, long.MaxValue);
-
-            if (splitC)
+            byte[] huffIn = ArrayPool<byte>.Shared.Rent(huffLen);
+            byte[]? huffOut = null;
+            byte[]? lzIn = null;
+            try
             {
-                int pressLen = checked((int)entry.PressDataSize);
-                int midLen = checked(pressLen - hBytes * 2);
-                long afterHuff = checked(dataOffset + huffLen);
-                if (midLen < 0 || afterHuff > _stream.Length || midLen > _stream.Length - afterHuff)
-                    throw new InvalidDataException($"Entry '{entry.RelativePath}' compressed mid-span exceeds remaining archive bytes.");
-                if (huffOut.Length < hBytes * 2)
-                    throw new InvalidDataException($"Entry '{entry.RelativePath}' Huffman head/tail output too small.");
-
-                byte[] lzIn = new byte[pressLen];
-                Buffer.BlockCopy(huffOut, 0, lzIn, 0, hBytes);
-                byte[] mid = ReadExactAt(afterHuff, midLen);
+                Span<byte> huffInSpan = huffIn.AsSpan(0, huffLen);
+                ReadExactInto(dataOffset, huffInSpan);
                 if (IsEncrypted)
-                    KeyConvV8(mid, perFileKey, (long)entry.DataSize + huffLen);
-                Buffer.BlockCopy(mid, 0, lzIn, hBytes, midLen);
-                Buffer.BlockCopy(huffOut, hBytes, lzIn, pressLen - hBytes, hBytes);
-                result = LzDecode(lzIn);
+                    KeyConvV8(huffInSpan, perFileKey, (long)entry.DataSize);
+                bool splitC = HuffmanEncodeKB != 0xFF && entry.PressDataSize > (ulong)(hBytes * 2);
+                ulong maxHuffOutC = splitC ? (ulong)(hBytes * 2) : Math.Min(entry.PressDataSize, (ulong)MaxEntryBytes);
+                huffOut = HuffmanDecodePooled(huffInSpan, maxHuffOutC, long.MaxValue, out int huffOutLen);
+                ReadOnlySpan<byte> huffOutSpan = huffOut != null ? huffOut.AsSpan(0, huffOutLen) : ReadOnlySpan<byte>.Empty;
+
+                if (splitC)
+                {
+                    int pressLen = checked((int)entry.PressDataSize);
+                    int midLen = checked(pressLen - hBytes * 2);
+                    long afterHuff = checked(dataOffset + huffLen);
+                    if (midLen < 0 || afterHuff > _stream.Length || midLen > _stream.Length - afterHuff)
+                        throw new InvalidDataException($"Entry '{entry.RelativePath}' compressed mid-span exceeds remaining archive bytes.");
+                    if (huffOutSpan.Length < hBytes * 2)
+                        throw new InvalidDataException($"Entry '{entry.RelativePath}' Huffman head/tail output too small.");
+
+                    lzIn = ArrayPool<byte>.Shared.Rent(pressLen);
+                    Span<byte> lzInSpan = lzIn.AsSpan(0, pressLen);
+                    huffOutSpan.Slice(0, hBytes).CopyTo(lzInSpan);
+                    Span<byte> midSpan = lzInSpan.Slice(hBytes, midLen);
+                    ReadExactInto(afterHuff, midSpan);
+                    if (IsEncrypted)
+                        KeyConvV8(midSpan, perFileKey, (long)entry.DataSize + huffLen);
+                    huffOutSpan.Slice(hBytes, hBytes).CopyTo(lzInSpan.Slice(pressLen - hBytes, hBytes));
+                    decodedLen = LzDecodeInto(lzInSpan, outSpan);
+                }
+                else
+                {
+                    decodedLen = LzDecodeInto(huffOutSpan, outSpan);
+                }
             }
-            else
+            finally
             {
-                result = LzDecode(huffOut);
+                if (lzIn != null) ArrayPool<byte>.Shared.Return(lzIn);
+                if (huffOut != null) ArrayPool<byte>.Shared.Return(huffOut);
+                ArrayPool<byte>.Shared.Return(huffIn);
             }
         }
         else
         {
-            // Branch D: Huffman only (with optional head/tail split)
             if (entry.HuffPressDataSize > (ulong)MaxEntryBytes || entry.HuffPressDataSize > (ulong)remaining)
                 throw new InvalidDataException($"Entry '{entry.RelativePath}' Huffman size out of bounds ({entry.HuffPressDataSize} bytes).");
             int huffLen = checked((int)entry.HuffPressDataSize);
-            byte[] huffIn = ReadExactAt(dataOffset, huffLen);
-            if (IsEncrypted)
-                KeyConvV8(huffIn, perFileKey, (long)entry.DataSize);
-            bool splitD = HuffmanEncodeKB != 0xFF && entry.DataSize > (ulong)(hBytes * 2);
-            ulong maxHuffOutD = splitD ? (ulong)(hBytes * 2) : Math.Min(entry.DataSize, (ulong)MaxEntryBytes);
-            byte[] huffOut = HuffmanDecodeCore(huffIn, maxHuffOutD, long.MaxValue);
-
-            if (splitD)
+            byte[] huffIn = ArrayPool<byte>.Shared.Rent(huffLen);
+            byte[]? huffOut = null;
+            try
             {
-                int outLen = checked((int)entry.DataSize);
-                int midLen = checked(outLen - hBytes * 2);
-                long afterHuff = checked(dataOffset + huffLen);
-                if (midLen < 0 || afterHuff > _stream.Length || midLen > _stream.Length - afterHuff)
-                    throw new InvalidDataException($"Entry '{entry.RelativePath}' mid-span exceeds remaining archive bytes.");
-                if (huffOut.Length < hBytes * 2)
-                    throw new InvalidDataException($"Entry '{entry.RelativePath}' Huffman head/tail output too small.");
-
-                result = new byte[outLen];
-                Buffer.BlockCopy(huffOut, 0, result, 0, hBytes);
-                byte[] mid = ReadExactAt(afterHuff, midLen);
+                Span<byte> huffInSpan = huffIn.AsSpan(0, huffLen);
+                ReadExactInto(dataOffset, huffInSpan);
                 if (IsEncrypted)
-                    KeyConvV8(mid, perFileKey, (long)entry.DataSize + huffLen);
-                Buffer.BlockCopy(mid, 0, result, hBytes, midLen);
-                Buffer.BlockCopy(huffOut, hBytes, result, outLen - hBytes, hBytes);
+                    KeyConvV8(huffInSpan, perFileKey, (long)entry.DataSize);
+                bool splitD = HuffmanEncodeKB != 0xFF && entry.DataSize > (ulong)(hBytes * 2);
+                ulong maxHuffOutD = splitD ? (ulong)(hBytes * 2) : Math.Min(entry.DataSize, (ulong)MaxEntryBytes);
+
+                if (splitD)
+                {
+                    huffOut = HuffmanDecodePooled(huffInSpan, maxHuffOutD, long.MaxValue, out int huffOutLen);
+                    int outLen = expectedLen;
+                    int midLen = checked(outLen - hBytes * 2);
+                    long afterHuff = checked(dataOffset + huffLen);
+                    if (midLen < 0 || afterHuff > _stream.Length || midLen > _stream.Length - afterHuff)
+                        throw new InvalidDataException($"Entry '{entry.RelativePath}' mid-span exceeds remaining archive bytes.");
+                    if (huffOut == null || huffOutLen < hBytes * 2)
+                        throw new InvalidDataException($"Entry '{entry.RelativePath}' Huffman head/tail output too small.");
+
+                    ReadOnlySpan<byte> huffOutSpan = huffOut.AsSpan(0, huffOutLen);
+                    huffOutSpan.Slice(0, hBytes).CopyTo(outSpan);
+                    Span<byte> midSpan = outSpan.Slice(hBytes, midLen);
+                    ReadExactInto(afterHuff, midSpan);
+                    if (IsEncrypted)
+                        KeyConvV8(midSpan, perFileKey, (long)entry.DataSize + huffLen);
+                    huffOutSpan.Slice(hBytes, hBytes).CopyTo(outSpan.Slice(outLen - hBytes, hBytes));
+                    decodedLen = outLen;
+                }
+                else
+                {
+                    decodedLen = HuffmanDecodeInto(huffInSpan, maxHuffOutD, long.MaxValue, outSpan);
+                }
             }
-            else
+            finally
             {
-                result = huffOut;
+                if (huffOut != null) ArrayPool<byte>.Shared.Return(huffOut);
+                ArrayPool<byte>.Shared.Return(huffIn);
             }
         }
 
-        if ((ulong)result.Length != entry.DataSize)
-            throw new InvalidDataException($"Entry '{entry.RelativePath}' decoded size mismatch: got {result.Length}, expected {entry.DataSize}.");
+        if (decodedLen != expectedLen)
+            throw new InvalidDataException($"Entry '{entry.RelativePath}' decoded size mismatch: got {decodedLen}, expected {entry.DataSize}.");
 
-        return result;
+        return true;
     }
 
     private byte[] ReadEntryV6Locked(WolfArchiveEntry entry)
     {
+        byte[] result = new byte[checked((int)entry.DataSize)];
+        if (!ReadEntryV6IntoLocked(entry, result))
+            throw new InvalidDataException($"Entry '{entry.RelativePath}' decode failed.");
+        return result;
+    }
+
+    private bool ReadEntryV6IntoLocked(WolfArchiveEntry entry, Span<byte> destination)
+    {
+        int expectedLen = checked((int)entry.DataSize);
+        if (destination.Length < expectedLen)
+            throw new InvalidDataException($"Entry '{entry.RelativePath}' destination buffer too small.");
+        Span<byte> outSpan = destination.Slice(0, expectedLen);
+
         ulong rawOffset = checked(_dataStartAddress + entry.DataAddress);
         long dataOffset = checked((long)rawOffset);
         if (dataOffset < 0 || dataOffset > _stream.Length)
@@ -1125,21 +1414,31 @@ public sealed class WolfArchiveReader : IDisposable
         {
             if (entry.DataSize > (ulong)remaining)
                 throw new InvalidDataException($"Entry '{entry.RelativePath}' exceeds remaining archive bytes.");
-            byte[] buf = ReadExactAt(dataOffset, checked((int)entry.DataSize));
+            ReadExactInto(dataOffset, outSpan);
             if (IsEncrypted)
-                KeyConvV6(buf, _globalKey, 0);
-            return buf;
+                KeyConvV6(outSpan, _globalKey, 0);
+            return true;
         }
 
         if (entry.PressDataSize > (ulong)MaxEntryBytes || entry.PressDataSize > (ulong)remaining)
             throw new InvalidDataException($"Entry '{entry.RelativePath}' compressed size out of bounds ({entry.PressDataSize} bytes).");
-        byte[] press = ReadExactAt(dataOffset, checked((int)entry.PressDataSize));
-        if (IsEncrypted)
-            KeyConvV6(press, _globalKey, 0);
-        byte[] decoded = LzDecode(press);
-        if ((ulong)decoded.Length != entry.DataSize)
-            throw new InvalidDataException($"Entry '{entry.RelativePath}' decoded size mismatch.");
-        return decoded;
+        int pressLen = checked((int)entry.PressDataSize);
+        byte[] press = ArrayPool<byte>.Shared.Rent(pressLen);
+        try
+        {
+            Span<byte> pressSpan = press.AsSpan(0, pressLen);
+            ReadExactInto(dataOffset, pressSpan);
+            if (IsEncrypted)
+                KeyConvV6(pressSpan, _globalKey, 0);
+            int decodedLen = LzDecodeInto(pressSpan, outSpan);
+            if (decodedLen != expectedLen)
+                throw new InvalidDataException($"Entry '{entry.RelativePath}' decoded size mismatch.");
+            return true;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(press);
+        }
     }
 
     private byte[] DerivePerFileKeyV8(WolfArchiveEntry entry)
@@ -1148,19 +1447,29 @@ public sealed class WolfArchiveReader : IDisposable
         for (int i = 0; i < entry.AncestorUpperNameBytes.Length; i++)
             totalLen += entry.AncestorUpperNameBytes[i].Length;
 
-        byte[] combined = new byte[totalLen];
-        int offset = 0;
-        Buffer.BlockCopy(_keyString, 0, combined, offset, _keyString.Length);
-        offset += _keyString.Length;
-        Buffer.BlockCopy(entry.UpperNameBytes, 0, combined, offset, entry.UpperNameBytes.Length);
-        offset += entry.UpperNameBytes.Length;
-        for (int i = 0; i < entry.AncestorUpperNameBytes.Length; i++)
+        byte[]? pooled = null;
+        try
         {
-            byte[] anc = entry.AncestorUpperNameBytes[i];
-            Buffer.BlockCopy(anc, 0, combined, offset, anc.Length);
-            offset += anc.Length;
+            Span<byte> combined = totalLen <= 256
+                ? stackalloc byte[totalLen]
+                : (pooled = ArrayPool<byte>.Shared.Rent(totalLen)).AsSpan(0, totalLen);
+            int offset = 0;
+            _keyString.AsSpan().CopyTo(combined.Slice(offset));
+            offset += _keyString.Length;
+            entry.UpperNameBytes.AsSpan().CopyTo(combined.Slice(offset));
+            offset += entry.UpperNameBytes.Length;
+            for (int i = 0; i < entry.AncestorUpperNameBytes.Length; i++)
+            {
+                byte[] anc = entry.AncestorUpperNameBytes[i];
+                anc.AsSpan().CopyTo(combined.Slice(offset));
+                offset += anc.Length;
+            }
+            return KeyCreateV8(combined);
         }
-        return KeyCreateV8(combined);
+        finally
+        {
+            if (pooled != null) ArrayPool<byte>.Shared.Return(pooled);
+        }
     }
 
     private static bool IsSafeArchiveSegment(string seg)
@@ -1175,16 +1484,14 @@ public sealed class WolfArchiveReader : IDisposable
         return true;
     }
 
-    private byte[] ReadExactAt(long offset, int length)
+    private void ReadExactInto(long offset, Span<byte> destination)
     {
-        if (length < 0 || length > MaxEntryBytes)
-            throw new InvalidDataException($"Read length out of bounds: {length}.");
-        if (offset < 0 || offset + length > _stream.Length)
-            throw new InvalidDataException($"Read span [{offset}..{offset + length}) exceeds archive length {_stream.Length}.");
-        byte[] buf = new byte[length];
+        if (destination.Length < 0 || destination.Length > MaxEntryBytes)
+            throw new InvalidDataException($"Read length out of bounds: {destination.Length}.");
+        if (offset < 0 || offset + destination.Length > _stream.Length)
+            throw new InvalidDataException($"Read span [{offset}..{offset + destination.Length}) exceeds archive length {_stream.Length}.");
         _stream.Seek(offset, SeekOrigin.Begin);
-        _stream.ReadExactly(buf);
-        return buf;
+        _stream.ReadExactly(destination);
     }
 
     private static byte[][] SelectV8KeyCandidates(ushort cryptVersion, bool isEncrypted)

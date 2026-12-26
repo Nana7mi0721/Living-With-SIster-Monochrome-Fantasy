@@ -30,7 +30,7 @@ public partial class MediaPakReader : RefCounted
     private const int IndexFixed = 22;
     private const ulong DataAlignment = 16;
     private const int StreamBlockSize = 64;
-    private const int GodotReadChunkSize = 512 * 1024;
+    private const int GodotReadChunkSize = 64 * 1024;
     private const int SharedPoolMaxBytes = 1024 * 1024;
     private const int LargePoolMaxBytes = 16 * 1024 * 1024;
     private const int DesktopLargePoolMaxSlots = 2;

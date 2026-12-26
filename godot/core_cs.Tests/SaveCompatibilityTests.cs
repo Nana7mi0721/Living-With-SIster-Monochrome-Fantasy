@@ -2190,4 +2190,57 @@ public sealed class SaveCompatibilityTests
             Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void NativeJsonSaveAdapter_Probe_SinglePassHandlesValidLegacyMissingAndInvalidPayloads()
+    {
+        SaveState sample = SampleState(3);
+        sample.LossManifest = new SaveLossManifest { Categories = ["map_position"] };
+        byte[] bom = [0xEF, 0xBB, 0xBF, (byte)' ', (byte)'\n'];
+        byte[] validJson = Encoding.UTF8.GetBytes(SaveCodec.ToJson(sample));
+        byte[] withBom = [.. bom, .. validJson];
+
+        SaveProbeResult validProbe = SaveFormatRegistry.NativeJson.Probe(withBom, new SaveProbeContext { FileName = "save_03.json" });
+        Assert.Equal(SaveMatch.Exact, validProbe.Match);
+        Assert.Equal(SaveFormatIds.NativeJson, validProbe.FormatId);
+        Assert.Equal(SaveState.SchemaVersionNumber, validProbe.SourceVersion);
+        Assert.False(validProbe.IsSystem);
+        Assert.Equal(["map_position"], validProbe.Losses);
+        Assert.Contains("Day ", validProbe.Summary, StringComparison.Ordinal);
+
+        // Pre-normalization schema_version is preserved in Probe output.
+        string legacyJson = SaveCodec.ToJson(sample).Replace(
+            $"\"schema_version\": {SaveState.SchemaVersionNumber}",
+            "\"schema_version\": 1",
+            StringComparison.Ordinal);
+        SaveProbeResult legacyProbe = SaveFormatRegistry.NativeJson.Probe(
+            Encoding.UTF8.GetBytes(legacyJson), new SaveProbeContext { FileName = "save_03.json" });
+        Assert.Equal(SaveMatch.Exact, legacyProbe.Match);
+        Assert.Equal(1, legacyProbe.SourceVersion);
+        Assert.EndsWith("(v1)", legacyProbe.FormatLabel, StringComparison.Ordinal);
+
+        SaveProbeResult systemProbe = SaveFormatRegistry.NativeJson.Probe(
+            validJson, new SaveProbeContext { FileName = "System.json" });
+        Assert.Equal(SaveMatch.Exact, systemProbe.Match);
+        Assert.True(systemProbe.IsSystem);
+        Assert.Contains("System save", systemProbe.Summary, StringComparison.Ordinal);
+
+        SaveProbeResult missingVer = SaveFormatRegistry.NativeJson.Probe(
+            "{\"schema\":\"lwsmf.save\"}"u8, new SaveProbeContext());
+        Assert.Equal(SaveMatch.None, missingVer.Match);
+        Assert.Equal("missing schema_version", missingVer.Reason);
+
+        Assert.Equal(SaveMatch.None, SaveFormatRegistry.NativeJson.Probe(
+            "{\"schema\":\"other\",\"schema_version\":3}"u8, new SaveProbeContext()).Match);
+        Assert.Equal(SaveMatch.None, SaveFormatRegistry.NativeJson.Probe(
+            "{\"schema\":\"lwsmf.save\",\"schema_version\":\"3\"}"u8, new SaveProbeContext()).Match);
+        Assert.Equal(SaveMatch.None, SaveFormatRegistry.NativeJson.Probe(
+            "{\"RPG File1\":\"abc\"}"u8, new SaveProbeContext()).Match);
+
+        byte[] invalidUtf8 = [.. Encoding.UTF8.GetBytes("{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"extra\":\""), 0xC0, 0xAF, (byte)'"', (byte)'}'];
+        Assert.Equal(SaveMatch.None, SaveFormatRegistry.NativeJson.Probe(invalidUtf8, new SaveProbeContext()).Match);
+
+        Assert.Equal(SaveMatch.None, SaveFormatRegistry.NativeJson.Probe(
+            validJson, new SaveProbeContext { MaxBytes = 10 }).Match);
+    }
 }

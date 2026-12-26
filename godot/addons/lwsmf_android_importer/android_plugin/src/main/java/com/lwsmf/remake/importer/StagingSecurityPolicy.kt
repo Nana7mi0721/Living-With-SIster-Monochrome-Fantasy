@@ -25,6 +25,7 @@ internal object StagingSecurityPolicy {
     const val MAX_MOD_ZIP_BYTES = 512L * 1024L * 1024L
     const val MAX_MOD_ZIP_ENTRIES = 32768
     const val MIN_FREE_BYTES_UNKNOWN_SIZE = 64L * 1024L * 1024L
+    const val MIN_FREE_BYTES_UNKNOWN_SIZE_SAVE_ZIP = 640L * 1024L * 1024L
     const val MIN_FREE_BYTES_UNKNOWN_SIZE_MOD = 640L * 1024L * 1024L
     const val MAX_DISPLAY_NAME_UTF8_BYTES = 200
 
@@ -624,13 +625,18 @@ internal object StagingSecurityPolicy {
         availableBytes: Long,
         declaredSizeBytes: Long,
         mode: ImportMode = ImportMode.SAVE,
+        isZipDetected: Boolean = false,
     ): Boolean {
         if (availableBytes < 0L) {
             return false
         }
         if (declaredSizeBytes <= 0L) {
-            // Unknown-length Mod archives may still reach the Mod ZIP ceiling, so reserve that headroom too.
-            val floor = if (mode == ImportMode.MOD) MIN_FREE_BYTES_UNKNOWN_SIZE_MOD else MIN_FREE_BYTES_UNKNOWN_SIZE
+            // Unknown-length ZIP streams may reach the full archive ceiling, so reserve matching headroom.
+            val floor = when {
+                mode == ImportMode.MOD -> MIN_FREE_BYTES_UNKNOWN_SIZE_MOD
+                isZipDetected -> MIN_FREE_BYTES_UNKNOWN_SIZE_SAVE_ZIP
+                else -> MIN_FREE_BYTES_UNKNOWN_SIZE
+            }
             return availableBytes >= floor
         }
         val required = if (mode == ImportMode.MOD) {

@@ -24,17 +24,19 @@ public static class TextExpander
     {
         if (string.IsNullOrEmpty(text))
             return text;
-        if (!text.Contains('\\'))
-            return text.Length > MaxExpandedChars ? text.Substring(0, MaxExpandedChars) : text;
-
         if (text.Length > MaxExpandedChars)
             return text.Substring(0, MaxExpandedChars);
-
+        if (!text.Contains('\\'))
+            return text;
         if (recursionDepth >= MaxRecursionDepth)
             return text;
 
+        const int maxExpansions = 64;
+        if (TryExpandSinglePass(text, inst, vars, readDb, recursionDepth, maxExpansions, out string singlePass))
+            return singlePass;
+
         string current = text;
-        for (int pass = 0; pass < 64; pass++)
+        for (int pass = 0; pass < maxExpansions; pass++)
         {
             if (!TryExpandOnce(current, inst, vars, readDb, recursionDepth, out string next, out bool truncated))
                 break;
@@ -45,6 +47,86 @@ public static class TextExpander
         return current;
     }
 
+    private static bool TryExpandSinglePass(string text, Instance inst, Variables vars,
+        Func<int, int, int, int, string>? readDb, int recursionDepth, int maxExpansions, out string result)
+    {
+        ReadOnlySpan<char> span = text.AsSpan();
+        StringBuilder? sb = null;
+        int copyFrom = 0;
+        int expansions = 0;
+        int openBrackets = 0;
+        int scanBracketFrom = 0;
+        int i = 0;
+
+        while (i < span.Length)
+        {
+            int rel = span.Slice(i).IndexOf('\\');
+            if (rel < 0)
+                break;
+            int bs = i + rel;
+
+            for (int k = scanBracketFrom; k < bs; k++)
+            {
+                char ch = span[k];
+                if (ch == '[') openBrackets++;
+                else if (ch == ']' && openBrackets > 0) openBrackets--;
+            }
+            scanBracketFrom = bs;
+
+            if (!TryParseEscape(span, bs, inst, vars, readDb, recursionDepth, out int end, out string replacement, out bool bodyHasBackslash))
+            {
+                i = bs + 1;
+                continue;
+            }
+
+            // Escapes inside unclosed brackets, nested escapes, replacements introducing escapes,
+            // or boundary limits fall back to the right-to-left loop so precedence, budget, and
+            // truncation stay identical.
+            if (openBrackets > 0 || bodyHasBackslash || replacement.Contains('\\') || expansions >= maxExpansions)
+            {
+                result = text;
+                return false;
+            }
+
+            int litLen = bs - copyFrom;
+            int currentLen = sb?.Length ?? 0;
+            if (currentLen + litLen + replacement.Length > MaxExpandedChars)
+            {
+                result = text;
+                return false;
+            }
+
+            sb ??= new StringBuilder(Math.Min(MaxExpandedChars, Math.Max(text.Length, 32)));
+            if (litLen > 0)
+                sb.Append(text, copyFrom, litLen);
+            if (replacement.Length > 0)
+                sb.Append(replacement);
+
+            copyFrom = end;
+            scanBracketFrom = end;
+            i = end;
+            expansions++;
+        }
+
+        if (sb == null)
+        {
+            result = text;
+            return true;
+        }
+
+        int tailLen = text.Length - copyFrom;
+        if (sb.Length + tailLen > MaxExpandedChars)
+        {
+            result = text;
+            return false;
+        }
+        if (tailLen > 0)
+            sb.Append(text, copyFrom, tailLen);
+
+        result = sb.ToString();
+        return true;
+    }
+
     private static bool TryExpandOnce(string text, Instance inst, Variables vars,
         Func<int, int, int, int, string>? readDb, int recursionDepth, out string expanded, out bool truncated)
     {
@@ -53,7 +135,7 @@ public static class TextExpander
         {
             if (span[i] != '\\') continue;
 
-            if (TryParseEscape(span, i, inst, vars, readDb, recursionDepth, out int end, out string replacement))
+            if (TryParseEscape(span, i, inst, vars, readDb, recursionDepth, out int end, out string replacement, out _))
             {
                 int prefixLen = Math.Min(i, MaxExpandedChars);
                 int remaining = MaxExpandedChars - prefixLen;
@@ -81,10 +163,12 @@ public static class TextExpander
     }
 
     private static bool TryParseEscape(ReadOnlySpan<char> text, int start, Instance inst, Variables vars,
-        Func<int, int, int, int, string>? readDb, int recursionDepth, out int end, out string replacement)
+        Func<int, int, int, int, string>? readDb, int recursionDepth, out int end, out string replacement,
+        out bool bodyHasBackslash)
     {
         end = start;
         replacement = "";
+        bodyHasBackslash = false;
 
         int j = start + 1;
         while (j < text.Length && (char.IsAsciiLetter(text[j]) || text[j] == '_'))
@@ -99,6 +183,7 @@ public static class TextExpander
         int close = FindClose(text, j);
         if (close < 0) return false;
         ReadOnlySpan<char> body = text.Slice(j + 1, close - (j + 1));
+        bodyHasBackslash = body.Contains('\\');
         end = close + 1;
 
         int dbKind = name.Equals("udb", StringComparison.OrdinalIgnoreCase) ? 2

@@ -392,60 +392,48 @@ public sealed class NativeJsonSaveAdapter : ISaveFormatAdapter
     public SaveProbeResult Probe(ReadOnlySpan<byte> payload, SaveProbeContext ctx)
     {
         ReadOnlySpan<byte> trimmed = SaveFormatRegistry.SkipBomAndWhitespace(payload);
-        if (trimmed.Length == 0 || trimmed[0] != (byte)'{') return SaveProbeResult.None();
+        if (trimmed.Length == 0 || trimmed[0] != (byte)'{' || trimmed.Length > ctx.MaxBytes)
+            return SaveProbeResult.None();
+        if (!System.Text.Unicode.Utf8.IsValid(trimmed))
+            return SaveProbeResult.None();
 
-        string json;
+        SaveState? state;
         try
         {
-            json = new UTF8Encoding(false, true).GetString(trimmed);
+            state = JsonSerializer.Deserialize(trimmed, LwsmfJsonContext.SaveIndented.SaveState);
         }
-        catch (DecoderFallbackException)
+        catch (Exception ex) when (ex is JsonException or NotSupportedException or ArgumentException)
         {
             return SaveProbeResult.None();
         }
-
-        try
-        {
-            using JsonDocument doc = JsonDocument.Parse(json);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object) return SaveProbeResult.None();
-            if (!doc.RootElement.TryGetProperty("schema", out JsonElement schemaProp)
-                || schemaProp.ValueKind != JsonValueKind.String
-                || schemaProp.GetString() != SaveState.SchemaName)
-            {
-                return SaveProbeResult.None();
-            }
-            if (!doc.RootElement.TryGetProperty("schema_version", out JsonElement verProp)
-                || verProp.ValueKind != JsonValueKind.Number
-                || !verProp.TryGetInt32(out int schemaVersion))
-            {
-                return SaveProbeResult.None("missing schema_version");
-            }
-            SaveState? state = SaveCodec.FromJson(json);
-            if (state == null)
-            {
-                return SaveProbeResult.None("native save JSON failed validation");
-            }
-
-            bool isSystem = SaveFormatRegistry.IsSystemFileName(ctx.FileName)
-                || (state.MapId == 0 && string.IsNullOrEmpty(state.MapFile));
-            string summary = isSystem
-                ? $"System save (schema v{schemaVersion})"
-                : SaveFormatRegistry.FormatProgressSummary(state.Vars, state.PlayFrames);
-            return new SaveProbeResult
-            {
-                Match = SaveMatch.Exact,
-                FormatId = FormatId,
-                FormatLabel = $"{FormatLabel} (v{schemaVersion})",
-                SourceVersion = schemaVersion,
-                IsSystem = isSystem,
-                Summary = summary,
-                Losses = state.LossManifest != null ? new List<string>(state.LossManifest.Categories) : new List<string>()
-            };
-        }
-        catch (JsonException)
-        {
+        if (state == null || state.Schema != SaveState.SchemaName)
             return SaveProbeResult.None();
-        }
+        if (!state.HasExplicitSchemaVersion)
+            return SaveProbeResult.None("missing schema_version");
+
+        int schemaVersion = state.SchemaVersion;
+        if (schemaVersion < 0 || schemaVersion > SaveState.SchemaVersionNumber)
+            return SaveProbeResult.None("native save JSON failed validation");
+
+        SaveMigrator.Normalize(state, report: null);
+        if (state.SchemaVersion < 1 || state.SchemaVersion > SaveState.SchemaVersionNumber || !SaveCodec.Validate(state))
+            return SaveProbeResult.None("native save JSON failed validation");
+
+        bool isSystem = SaveFormatRegistry.IsSystemFileName(ctx.FileName)
+            || (state.MapId == 0 && string.IsNullOrEmpty(state.MapFile));
+        string summary = isSystem
+            ? $"System save (schema v{schemaVersion})"
+            : SaveFormatRegistry.FormatProgressSummary(state.Vars, state.PlayFrames);
+        return new SaveProbeResult
+        {
+            Match = SaveMatch.Exact,
+            FormatId = FormatId,
+            FormatLabel = $"{FormatLabel} (v{schemaVersion})",
+            SourceVersion = schemaVersion,
+            IsSystem = isSystem,
+            Summary = summary,
+            Losses = state.LossManifest != null ? new List<string>(state.LossManifest.Categories) : new List<string>()
+        };
     }
 
     public SaveImportResult Import(ReadOnlyMemory<byte> payload, SaveImportContext ctx)

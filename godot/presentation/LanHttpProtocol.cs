@@ -415,7 +415,7 @@ public partial class LanSaveUploadServer : RefCounted
             int read = await openStream.ReadAsync(buffer.AsMemory(0, toRead), ct).ConfigureAwait(false);
             if (read <= 0)
             {
-                break;
+                throw new IOException("unexpected EOF while streaming download file");
             }
             await WriteWithTimeoutAsync(stream, buffer.AsMemory(0, read), ct).ConfigureAwait(false);
             remaining -= read;
@@ -479,19 +479,26 @@ public partial class LanSaveUploadServer : RefCounted
         private readonly int _initialEnd;
         private readonly long _maxTotalBytes;
         private readonly long _deadlineTickMs;
+        private readonly LanUploadThroughputWatchdog? _throughputWatchdog;
         private long _totalRead;
         private long _chunkRemaining;
         private bool _needChunkCrlf;
         private bool _eof;
         private readonly byte[] _singleByte = new byte[1];
 
-        public ChunkedHttpBodyStream(NetworkStream inner, ArraySegment<byte> initial, long maxTotalBytes, TimeSpan totalReadTimeout)
+        public ChunkedHttpBodyStream(
+            NetworkStream inner,
+            ArraySegment<byte> initial,
+            long maxTotalBytes,
+            TimeSpan totalReadTimeout,
+            LanUploadThroughputWatchdog? throughputWatchdog = null)
         {
             _inner = inner;
             _initialBuffer = initial.Array ?? Array.Empty<byte>();
             _initialPos = initial.Offset;
             _initialEnd = initial.Offset + initial.Count;
             _maxTotalBytes = maxTotalBytes;
+            _throughputWatchdog = throughputWatchdog;
             long timeoutMs = Math.Max(1L, (long)(totalReadTimeout > TimeSpan.Zero ? totalReadTimeout : TimeSpan.FromSeconds(180)).TotalMilliseconds);
             _deadlineTickMs = System.Environment.TickCount64 + timeoutMs;
         }
@@ -560,6 +567,7 @@ public partial class LanSaveUploadServer : RefCounted
             {
                 throw new IOException("unexpected EOF inside HTTP chunk");
             }
+            _throughputWatchdog?.ThrowIfStalled(read);
             _chunkRemaining -= read;
             _totalRead += read;
             if (_totalRead > _maxTotalBytes)
@@ -625,6 +633,7 @@ public partial class LanSaveUploadServer : RefCounted
             {
                 throw new IOException("unexpected EOF inside HTTP chunk");
             }
+            _throughputWatchdog?.ThrowIfStalled(read);
             _chunkRemaining -= read;
             _totalRead += read;
             if (_totalRead > _maxTotalBytes)

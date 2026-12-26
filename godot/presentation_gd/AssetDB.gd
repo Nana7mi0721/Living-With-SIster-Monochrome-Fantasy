@@ -32,6 +32,9 @@ const PREFETCH_BUDGET_RATIO := 0.85
 const MAX_PREFETCH_INFLIGHT := 4
 const MAX_PREFETCH_PENDING := 8
 const MAX_PREFETCH_KEY_EPOCHS := 512
+const MAX_MISS_CACHE_ENTRIES := 1024
+const ESTIMATED_AUDIO_BYTES_PER_SEC := 24 * 1024 # ~192 kbps fallback when encoded byte size is unknown
+const MIN_ESTIMATED_AUDIO_BYTES := 64 * 1024
 const LOW_MEMORY_PRELOAD_COOLDOWN_MSEC := 60_000
 
 
@@ -451,11 +454,42 @@ static func _is_long_audio_key(logical: String) -> bool:
 		or norm.contains("/dlc_data/bgm")
 
 
+static func _env_value(upper_name: String, legacy_name: String) -> String:
+	var val := OS.get_environment(upper_name)
+	return val if not val.is_empty() else OS.get_environment(legacy_name)
+
+
+static func _record_capped_flag(dict: Dictionary, key: String, cap: int = MAX_MISS_CACHE_ENTRIES) -> void:
+	if dict.has(key):
+		return
+	if dict.size() >= cap:
+		var oldest := ""
+		for k in dict:
+			oldest = str(k)
+			break
+		if not oldest.is_empty():
+			dict.erase(oldest)
+	dict[key] = true
+
+
 static func _audio_byte_size(stream: AudioStream, fallback_bytes: int) -> int:
 	if fallback_bytes > 0:
 		return fallback_bytes
 	if stream is AudioStreamWAV:
 		return (stream as AudioStreamWAV).data.size()
+	if stream is AudioStreamOggVorbis:
+		var ogg := stream as AudioStreamOggVorbis
+		if ogg.packet_sequence == null:
+			return MIN_ESTIMATED_AUDIO_BYTES
+		var ogg_dur := ogg.get_length()
+		if ogg_dur > 0.0 and is_finite(ogg_dur):
+			return maxi(MIN_ESTIMATED_AUDIO_BYTES, int(ceilf(ogg_dur * float(ESTIMATED_AUDIO_BYTES_PER_SEC))))
+		return MIN_ESTIMATED_AUDIO_BYTES
+	if stream is AudioStreamMP3:
+		var mp3_dur := stream.get_length()
+		if mp3_dur > 0.0 and is_finite(mp3_dur):
+			return maxi(MIN_ESTIMATED_AUDIO_BYTES, int(ceilf(mp3_dur * float(ESTIMATED_AUDIO_BYTES_PER_SEC))))
+		return MIN_ESTIMATED_AUDIO_BYTES
 	return 0
 
 
@@ -578,7 +612,7 @@ func _mod_has_texture(logical: String) -> bool:
 	if mod_vfs.has_method("ResolveTextureKey"):
 		var found := not str(mod_vfs.call("ResolveTextureKey", logical)).is_empty()
 		if not found:
-			_mod_tex_misses[key] = true
+			_record_capped_flag(_mod_tex_misses, key)
 		return found
 	return false
 
@@ -716,7 +750,7 @@ func resolve(logical: String, media_kind: String = "any", skip_mod: bool = false
 				var mod_tex_key := str(mod_vfs.call("ResolveTextureKey", logical))
 				if not mod_tex_key.is_empty():
 					return MOD_PREFIX + mod_tex_key
-				_mod_tex_misses[key] = true
+				_record_capped_flag(_mod_tex_misses, key)
 		if allow_audio and not _faulted_mod_assets.has("audio:" + key) and mod_vfs.has_method("ResolveAudioKey"):
 			var mod_aud_key := str(mod_vfs.call("ResolveAudioKey", logical))
 			if not mod_aud_key.is_empty():
@@ -770,7 +804,7 @@ func resolve(logical: String, media_kind: String = "any", skip_mod: bool = false
 			return MEDIA_PREFIX + str(_media_index.audio_basenames[bare])
 
 	if not key.begins_with("<") and not _logged_misses.has(key):
-		_logged_misses[key] = true
+		_record_capped_flag(_logged_misses, key)
 		push_warning("[ASSET_MISS] %s" % logical)
 	return ""
 
@@ -837,7 +871,7 @@ func texture(logical: String) -> Texture2D:
 							str(res_dict.get("mod_name", ""))
 						)
 					else:
-						_mod_tex_misses[norm_log] = true
+						_record_capped_flag(_mod_tex_misses, norm_log)
 			elif mod_vfs.has_method("ReadImage"):
 				var mod_tex_key := str(mod_vfs.call("ResolveTextureKey", logical)) if mod_vfs.has_method("ResolveTextureKey") else ""
 				if not mod_tex_key.is_empty():
@@ -846,7 +880,7 @@ func texture(logical: String) -> Texture2D:
 						return _commit_mod_texture(key, norm_log, logical, mod_image)
 					_trip_mod_asset_circuit_breaker("texture", norm_log, logical, mod_tex_key)
 				elif mod_vfs.has_method("ResolveTextureKey"):
-					_mod_tex_misses[norm_log] = true
+					_record_capped_flag(_mod_tex_misses, norm_log)
 	var hd_image := _image_from_hd(hd_path(logical, true))
 	if hd_image != null:
 		var hd_bytes := _image_byte_size(hd_image)
@@ -923,10 +957,11 @@ func audio(logical: String) -> AudioStream:
 					(mod_stream as AudioStreamWAV).loop_mode = AudioStreamWAV.LOOP_DISABLED
 				var mod_size := maxi(0, int(mod_vfs.call("GetAudioEntrySize", logical))) if mod_vfs.has_method("GetAudioEntrySize") else 0
 				var mod_is_long := _is_long_audio_key(logical) or _is_long_audio_key(mod_aud_key)
+				var accounted_mod_size := _audio_byte_size(mod_stream, mod_size)
 				if mod_is_long:
-					_store_long_audio(key, mod_stream, _audio_byte_size(mod_stream, mod_size))
+					_store_long_audio(key, mod_stream, accounted_mod_size)
 				else:
-					_store(key, mod_stream, mod_size)
+					_store(key, mod_stream, accounted_mod_size)
 				return mod_stream
 			_trip_mod_asset_circuit_breaker("audio", norm_aud, logical, mod_aud_key)
 	var path := resolve(logical, "audio", true)
@@ -979,10 +1014,11 @@ func audio(logical: String) -> AudioStream:
 		stream.set("loop", false)
 	if "loop_mode" in stream and stream is AudioStreamWAV:
 		(stream as AudioStreamWAV).loop_mode = AudioStreamWAV.LOOP_DISABLED
+	var accounted_size := _audio_byte_size(stream, size)
 	if is_long:
-		_store_long_audio(key, stream, _audio_byte_size(stream, size))
+		_store_long_audio(key, stream, accounted_size)
 	else:
-		_store(key, stream, size)
+		_store(key, stream, accounted_size)
 	return stream
 
 
@@ -994,7 +1030,7 @@ func media_pak_count() -> int:
 	return media_pak.Count if media_pak != null else 0
 
 
-## Opens <root>/media.pak, or the path in LWsmf_MEDIA_PAK when set.
+## Opens <root>/media.pak, or the path in LWSMF_MEDIA_PAK (fallback LWsmf_MEDIA_PAK) when set.
 ## An absent or malformed pack leaves the loose tree in charge.
 func _open_media_pack() -> void:
 	if _owns_media_pak and media_pak != null and media_pak.has_method("Close"):
@@ -1009,7 +1045,7 @@ func _open_media_pack() -> void:
 		_index_media_pak_entries(media_pak)
 		return
 	var candidates: Array[String] = []
-	var override := OS.get_environment("LWsmf_MEDIA_PAK")
+	var override := _env_value("LWSMF_MEDIA_PAK", "LWsmf_MEDIA_PAK")
 	if not override.is_empty():
 		candidates.append(override)
 	candidates.append(root_dir.path_join("media.pak"))
@@ -1055,7 +1091,7 @@ func _index_media_pak_entries(reader: Object) -> void:
 		_media_index.add_entry(key, canonical, bare, rank, is_tex, is_aud)
 
 
-## Opens the optional <root>/media_hd.pak (or LWsmf_HD_PAK); failures leave lookups on 1x.
+## Opens the optional <root>/media_hd.pak (or LWSMF_HD_PAK / LWsmf_HD_PAK); failures leave lookups on 1x.
 func _open_hd_pack() -> void:
 	if hd_pak != null:
 		hd_pak.Close()
@@ -1068,7 +1104,7 @@ func _open_hd_pack() -> void:
 	if not hd_enabled:
 		return
 	var candidates: Array[String] = []
-	var override := OS.get_environment("LWsmf_HD_PAK")
+	var override := _env_value("LWSMF_HD_PAK", "LWsmf_HD_PAK")
 	if not override.is_empty():
 		candidates.append(override)
 	candidates.append(root_dir.path_join("media_hd.pak"))
@@ -1191,16 +1227,12 @@ func _hd_entry_unchecked(key: String) -> Dictionary:
 	return {}
 
 
-## HD ratio for layout code, or 1.0. Decode once here so a corrupt HD file reports 1x.
+## HD ratio for layout code, or 1.0. Never triggers synchronous texture decoding;
+## entries marked failed by prior decode attempts report 1.0.
 func hd_scale(logical: String) -> float:
 	var entry := _hd_entry(logical)
 	if entry.is_empty():
 		return 1.0
-	if not _hd_verified.has(str(entry.get("path", ""))):
-		texture(logical)
-		entry = _hd_entry(logical)
-		if entry.is_empty():
-			return 1.0
 	return float(entry.get("scale", 1.0))
 
 
@@ -1793,6 +1825,10 @@ func _clear_long_audio_cache(count_as_eviction: bool = true) -> int:
 		if count_as_eviction:
 			evictions += extra
 	return extra
+
+
+func trim_buffer_pools() -> void:
+	_trim_pak_buffer_pools()
 
 
 func _trim_pak_buffer_pools() -> void:

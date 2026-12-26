@@ -40,6 +40,7 @@ const ALIGNMENT_COORDS: Array = [
 
 static var _gf_exp: PackedInt32Array = PackedInt32Array()
 static var _gf_log: PackedInt32Array = PackedInt32Array()
+static var _rs_gen_cache: Dictionary = {}
 
 
 static func _ensure_gf_tables() -> void:
@@ -65,6 +66,8 @@ static func _gf_mul(a: int, b: int) -> int:
 
 
 static func _rs_generator(ec_len: int) -> PackedInt32Array:
+	if _rs_gen_cache.has(ec_len):
+		return _rs_gen_cache[ec_len]
 	_ensure_gf_tables()
 	var poly := PackedInt32Array([1])
 	for i in range(ec_len):
@@ -76,6 +79,7 @@ static func _rs_generator(ec_len: int) -> PackedInt32Array:
 			next[j] ^= poly[j]
 			next[j + 1] ^= _gf_mul(poly[j], root)
 		poly = next
+	_rs_gen_cache[ec_len] = poly
 	return poly
 
 
@@ -520,9 +524,10 @@ static func encode_matrix(text: String) -> Dictionary:
 
 
 ## Renders [param text] into a sharp RGBA8 Image with a light quiet zone.
+## Defaults to 1px per module; display with TEXTURE_FILTER_NEAREST scaling.
 static func create_image(
 		text: String,
-		module_px: int = 6,
+		module_px: int = 1,
 		quiet_zone: int = 4,
 		dark_color: Color = Color.BLACK,
 		light_color: Color = Color.WHITE
@@ -544,10 +549,10 @@ static func create_image(
 	return img
 
 
-## Creates an ImageTexture suitable for TextureRect display.
+## Creates an ImageTexture suitable for TextureRect display with TEXTURE_FILTER_NEAREST.
 static func create_texture(
 		text: String,
-		module_px: int = 6,
+		module_px: int = 1,
 		quiet_zone: int = 4,
 		dark_color: Color = Color.BLACK,
 		light_color: Color = Color.WHITE

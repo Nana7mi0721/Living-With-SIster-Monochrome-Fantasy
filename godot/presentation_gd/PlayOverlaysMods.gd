@@ -6,6 +6,206 @@ const _AppPathsMods := preload("res://presentation_gd/AppPaths.gd")
 const _ModVfsBridgeScript := preload("res://presentation/ModVfsBridge.cs")
 
 var _mods_expanded_ids: Dictionary = {}
+var _active_mod_job: Dictionary = {}
+var _pending_mod_jobs: Array[Dictionary] = []
+
+
+func is_mod_job_busy() -> bool:
+	return not _active_mod_job.is_empty()
+
+
+func _process(_delta: float) -> void:
+	poll_async_mod_jobs()
+
+
+func _has_async_mod_job_api(bridge: Object, start_method: String) -> bool:
+	return bridge != null \
+		and bridge.has_method(start_method) \
+		and bridge.has_method("PollAsyncModJob") \
+		and is_inside_tree()
+
+
+func _start_or_queue_mod_job(job_spec: Dictionary) -> void:
+	if _active_mod_job.is_empty():
+		_launch_mod_job(job_spec)
+	else:
+		_pending_mod_jobs.append(job_spec)
+		if _mods_status_label != null:
+			_mods_status_label.text = "当前有 Mod 任务正在处理，已加入队列（待处理 %d 项）…" % _pending_mod_jobs.size()
+
+
+func _launch_mod_job(job_spec: Dictionary) -> void:
+	var bridge: Object = job_spec.get("bridge", null)
+	var kind: String = str(job_spec.get("kind", ""))
+	var job_id := -1
+	if bridge != null:
+		if kind == "extract_patch":
+			job_id = int(bridge.call(
+				"StartExtractNestedPatchZipAsync",
+				str(job_spec.get("mods_dir", "")),
+				str(job_spec.get("mod_id", "")),
+				str(job_spec.get("patch_dir", ""))
+			))
+		elif kind == "import_zip":
+			job_id = int(bridge.call(
+				"StartImportModZipAsync",
+				str(job_spec.get("mods_dir", "")),
+				str(job_spec.get("zip_path", "")),
+				str(job_spec.get("display_name", ""))
+			))
+	if job_id <= 0:
+		var err_text := str(bridge.get("LastError")) if bridge != null else "Mod 引擎不可用"
+		if err_text.is_empty():
+			err_text = "无法启动后台 Mod 任务"
+		_finish_mod_job(job_spec, {"ok": false, "error": err_text})
+		_drain_next_mod_job()
+		return
+	var active := job_spec.duplicate()
+	active["job_id"] = job_id
+	_active_mod_job = active
+	set_process(true)
+	if _mods_status_label != null:
+		if kind == "extract_patch":
+			_mods_status_label.text = "正在从「%s」后台提取补丁层「%s」…" % [
+				str(job_spec.get("mod_name", "")),
+				str(job_spec.get("patch_dir", "")),
+			]
+		else:
+			_mods_status_label.text = "正在后台导入 Mod「%s」…" % _SaveTransferArchive._truncate_ui_name(str(job_spec.get("display_name", "")))
+
+
+func _drain_next_mod_job() -> void:
+	if not _active_mod_job.is_empty():
+		return
+	if not _pending_mod_jobs.is_empty():
+		var next_spec: Dictionary = _pending_mod_jobs.pop_front()
+		_launch_mod_job(next_spec)
+	else:
+		set_process(false)
+
+
+## Poll an active async Mod import/extraction job. Returns true when a job finished this call.
+func poll_async_mod_jobs() -> bool:
+	if _active_mod_job.is_empty():
+		set_process(false)
+		return false
+	var bridge: Object = _active_mod_job.get("bridge", null)
+	var job_id := int(_active_mod_job.get("job_id", -1))
+	if bridge == null or job_id <= 0 or not bridge.has_method("PollAsyncModJob"):
+		var lost := _active_mod_job
+		_active_mod_job = {}
+		_finish_mod_job(lost, {"ok": false, "error": "Mod 后台任务状态丢失"})
+		_drain_next_mod_job()
+		return true
+	var poll_var: Variant = bridge.call("PollAsyncModJob", job_id)
+	if not (poll_var is Dictionary):
+		return false
+	var poll: Dictionary = poll_var
+	if not bool(poll.get("done", false)):
+		return false
+	var res_var: Variant = poll.get("result", {})
+	var res: Dictionary = res_var if res_var is Dictionary else {}
+	var completed := _active_mod_job
+	_active_mod_job = {}
+	_finish_mod_job(completed, res)
+	_drain_next_mod_job()
+	return true
+
+
+func _cleanup_mod_job_temp(job_spec: Dictionary) -> void:
+	if not bool(job_spec.get("delete_temp", false)):
+		return
+	var temp_path := str(job_spec.get("zip_path", ""))
+	if temp_path.is_empty():
+		return
+	if bool(job_spec.get("use_transfer_cleanup", false)):
+		_cleanup_temp_import_file(temp_path)
+	elif FileAccess.file_exists(temp_path):
+		DirAccess.remove_absolute(temp_path)
+
+
+func _finish_mod_job(job_spec: Dictionary, res: Dictionary) -> void:
+	_cleanup_mod_job_temp(job_spec)
+	var kind := str(job_spec.get("kind", ""))
+	if kind == "extract_patch":
+		var mod_name := str(job_spec.get("mod_name", ""))
+		var patch_dir := str(job_spec.get("patch_dir", ""))
+		if bool(res.get("ok", false)):
+			var patch_name := str(res.get("name", patch_dir))
+			var entry_count := int(res.get("entry_count", 0))
+			_mods_dirty = true
+			_refresh_mod_list()
+			if _mods_status_label != null:
+				_mods_status_label.text = "已从「%s」提取叠加补丁层「%s」（%d 个文件）并置于主 Mod 之上，点击「重载生效」后生效。" % [
+					mod_name, patch_name, entry_count
+				]
+			show_toast("已提取补丁层：%s" % patch_name, 3500)
+		elif _mods_status_label != null:
+			var bridge: Object = job_spec.get("bridge", null)
+			var err_fallback := str(bridge.get("LastError")) if bridge != null else ""
+			_mods_status_label.text = "提取补丁层失败：%s" % str(res.get("error", err_fallback))
+		return
+
+	var batch_state_var: Variant = job_spec.get("batch_state", null)
+	if batch_state_var is Dictionary:
+		var batch_state: Dictionary = batch_state_var
+		var display_name := str(job_spec.get("display_name", ""))
+		if bool(res.get("ok", false)):
+			var mod_name := str(res.get("name", display_name))
+			var has_scripts := bool(res.get("has_scripts", false))
+			var ignore_scripts := bool(res.get("ignore_scripts", false))
+			var nested_patches: Variant = res.get("nested_patch_dirs", [])
+			var names: PackedStringArray = batch_state["imported_names"]
+			names.append(mod_name)
+			batch_state["imported_names"] = names
+			batch_state["last_status"] = _format_mod_import_status(mod_name, has_scripts, ignore_scripts, nested_patches, false)
+			mod_imported.emit(mod_name, has_scripts)
+		else:
+			batch_state["last_error"] = str(res.get("error", "所选文件不是有效的 Mod 压缩包（.zip）"))
+		var rem := int(batch_state.get("remaining", 1)) - 1
+		batch_state["remaining"] = rem
+		if rem <= 0:
+			var all_names: PackedStringArray = batch_state["imported_names"]
+			if not all_names.is_empty():
+				_mods_dirty = true
+				_refresh_mod_list()
+				if _mods_status_label != null:
+					if all_names.size() == 1:
+						_mods_status_label.text = str(batch_state.get("last_status", ""))
+					else:
+						_mods_status_label.text = "已导入 %d 个 Mod（%s），点击「重载生效」或重启生效。" % [
+							all_names.size(), ", ".join(all_names)
+						]
+				show_toast("已导入 Mod：%s" % all_names[0])
+			elif _mods_status_label != null:
+				var last_err := str(batch_state.get("last_error", ""))
+				_mods_status_label.text = "导入失败：%s" % (last_err if not last_err.is_empty() else "无效的 Mod 压缩包")
+			var batch_id := str(batch_state.get("batch_id", ""))
+			if not batch_id.is_empty():
+				import_batch_acknowledged.emit(batch_id)
+		return
+
+	var disp := str(job_spec.get("display_name", ""))
+	var is_lan := bool(job_spec.get("is_lan", false))
+	if not bool(res.get("ok", false)):
+		if _mods_status_label != null:
+			var prefix := "安装 Mod 失败：%s" if is_lan else "导入失败：%s"
+			var fallback := "未知错误" if is_lan else "无效的 Mod 压缩包"
+			_mods_status_label.text = prefix % str(res.get("error", fallback))
+		return
+	var imported_name := str(res.get("name", disp))
+	var imported_scripts := bool(res.get("has_scripts", false))
+	var imported_ignore := bool(res.get("ignore_scripts", false))
+	var imported_patches: Variant = res.get("nested_patch_dirs", [])
+	_mods_dirty = true
+	_refresh_mod_list()
+	if _mods_status_label != null:
+		_mods_status_label.text = _format_mod_import_status(
+			imported_name, imported_scripts, imported_ignore, imported_patches, false
+		)
+	var has_patches := imported_patches is Array and not (imported_patches as Array).is_empty()
+	show_toast("已导入 Mod：%s" % imported_name, 3500 if has_patches else 1500)
+	mod_imported.emit(imported_name, imported_scripts)
 
 
 func _ensure_mods_bridge() -> Object:
@@ -592,22 +792,24 @@ func _execute_mod_delete(mod_id: String, mod_name: String) -> void:
 
 func _on_mod_extract_patch(mod_id: String, mod_name: String, patch_dir: String) -> void:
 	var bridge := _ensure_mods_bridge()
-	if bridge == null or not bridge.has_method("ExtractNestedPatchZip"):
+	if bridge == null:
+		return
+	var job_spec := {
+		"kind": "extract_patch",
+		"bridge": bridge,
+		"mods_dir": _effective_mods_dir(),
+		"mod_id": mod_id,
+		"mod_name": mod_name,
+		"patch_dir": patch_dir,
+	}
+	if _has_async_mod_job_api(bridge, "StartExtractNestedPatchZipAsync"):
+		_start_or_queue_mod_job(job_spec)
+		return
+	if not bridge.has_method("ExtractNestedPatchZip"):
 		return
 	var res_var: Variant = bridge.call("ExtractNestedPatchZip", _effective_mods_dir(), mod_id, patch_dir)
 	var res: Dictionary = res_var if res_var is Dictionary else {}
-	if bool(res.get("ok", false)):
-		var patch_name := str(res.get("name", patch_dir))
-		var entry_count := int(res.get("entry_count", 0))
-		_mods_dirty = true
-		_refresh_mod_list()
-		if _mods_status_label != null:
-			_mods_status_label.text = "已从「%s」提取叠加补丁层「%s」（%d 个文件）并置于主 Mod 之上，点击「重载生效」后生效。" % [
-				mod_name, patch_name, entry_count
-			]
-		show_toast("已提取补丁层：%s" % patch_name, 3500)
-	elif _mods_status_label != null:
-		_mods_status_label.text = "提取补丁层失败：%s" % str(res.get("error", bridge.get("LastError")))
+	_finish_mod_job(job_spec, res)
 
 
 static func _format_mod_import_status(
@@ -656,34 +858,35 @@ func _on_mod_lan_import_pressed() -> void:
 
 func _import_downloaded_mod_zip(zip_path: String, display_name: String) -> void:
 	var bridge := _ensure_mods_bridge()
-	if bridge == null or not bridge.has_method("ImportModZip"):
+	if bridge == null or (not bridge.has_method("ImportModZip") and not bridge.has_method("StartImportModZipAsync")):
 		if FileAccess.file_exists(zip_path):
 			DirAccess.remove_absolute(zip_path)
 		if _mods_status_label != null:
 			_mods_status_label.text = "Mod 管理器不可用，无法安装拉取的 Mod。"
 		return
-	var res_var: Variant = bridge.call("ImportModZip", _effective_mods_dir(), zip_path, display_name)
-	if FileAccess.file_exists(zip_path):
-		DirAccess.remove_absolute(zip_path)
-	var res: Dictionary = res_var if res_var is Dictionary else {}
-	if not bool(res.get("ok", false)):
-		if _mods_status_label != null:
-			_mods_status_label.text = "安装 Mod 失败：%s" % str(res.get("error", "未知错误"))
+	var job_spec := {
+		"kind": "import_zip",
+		"bridge": bridge,
+		"mods_dir": _effective_mods_dir(),
+		"zip_path": zip_path,
+		"display_name": display_name,
+		"delete_temp": true,
+		"use_transfer_cleanup": false,
+		"is_lan": true,
+	}
+	if _has_async_mod_job_api(bridge, "StartImportModZipAsync"):
+		_start_or_queue_mod_job(job_spec)
 		return
-	var mod_name := str(res.get("name", display_name))
-	var has_scripts := bool(res.get("has_scripts", false))
-	var ignore_scripts := bool(res.get("ignore_scripts", false))
-	_mods_dirty = true
-	_refresh_mod_list()
-	if _mods_status_label != null:
-		_mods_status_label.text = _format_mod_import_status(
-			mod_name, has_scripts, ignore_scripts, res.get("nested_patch_dirs", []), false
-		)
-	show_toast("已导入 Mod：%s" % mod_name)
-	mod_imported.emit(mod_name, has_scripts)
+	var res_var: Variant = bridge.call("ImportModZip", _effective_mods_dir(), zip_path, display_name)
+	var res: Dictionary = res_var if res_var is Dictionary else {}
+	_finish_mod_job(job_spec, res)
 
 
 func _on_mod_import_pressed() -> void:
+	if is_mod_job_busy():
+		if _mods_status_label != null:
+			_mods_status_label.text = "当前有 Mod 导入/提取任务正在进行，请稍候…"
+		return
 	_mods_picker_active = false
 	if _is_ios_platform():
 		if _reject_if_ios_picker_busy("mods"):
@@ -748,15 +951,15 @@ func present_mod_import_batch(batch: Dictionary) -> void:
 		return
 
 	var bridge := _ensure_mods_bridge()
-	if bridge == null or not bridge.has_method("ImportModZip"):
+	if bridge == null or (not bridge.has_method("ImportModZip") and not bridge.has_method("StartImportModZipAsync")):
 		if _mods_status_label != null:
 			_mods_status_label.text = "Mod 引擎尚未就绪，无法导入。"
 		if not batch_id.is_empty():
 			import_batch_acknowledged.emit(batch_id)
 		return
 
-	var imported_names := PackedStringArray()
-	var last_status := ""
+	var use_async := _has_async_mod_job_api(bridge, "StartImportModZipAsync")
+	var valid_jobs: Array[Dictionary] = []
 	var last_error := ""
 	for raw_entry in files:
 		if not (raw_entry is Dictionary):
@@ -767,35 +970,48 @@ func present_mod_import_batch(batch: Dictionary) -> void:
 		if staged_path.is_empty() or not FileAccess.file_exists(staged_path):
 			last_error = "所选文件不存在：%s" % _SaveTransferArchive._truncate_ui_name(orig_leaf)
 			continue
-		var res_var: Variant = bridge.call("ImportModZip", _effective_mods_dir(), staged_path, orig_leaf)
-		var res: Dictionary = res_var if res_var is Dictionary else {}
-		if bool(res.get("ok", false)):
-			var mod_name := str(res.get("name", orig_leaf))
-			var has_scripts := bool(res.get("has_scripts", false))
-			var ignore_scripts := bool(res.get("ignore_scripts", false))
-			var nested_patches: Variant = res.get("nested_patch_dirs", [])
-			imported_names.append(mod_name)
-			last_status = _format_mod_import_status(mod_name, has_scripts, ignore_scripts, nested_patches, false)
-			mod_imported.emit(mod_name, has_scripts)
-		else:
-			last_error = str(res.get("error", "所选文件不是有效的 Mod 压缩包（.zip）"))
+		valid_jobs.append({"zip_path": staged_path, "display_name": orig_leaf})
 
-	if not imported_names.is_empty():
-		_mods_dirty = true
-		_refresh_mod_list()
+	if valid_jobs.is_empty():
 		if _mods_status_label != null:
-			if imported_names.size() == 1:
-				_mods_status_label.text = last_status
-			else:
-				_mods_status_label.text = "已导入 %d 个 Mod（%s），点击「重载生效」或重启生效。" % [
-					imported_names.size(), ", ".join(imported_names)
-				]
-		show_toast("已导入 Mod：%s" % imported_names[0])
-	elif _mods_status_label != null:
-		_mods_status_label.text = "导入失败：%s" % (last_error if not last_error.is_empty() else "无效的 Mod 压缩包")
+			_mods_status_label.text = "导入失败：%s" % (last_error if not last_error.is_empty() else "无效的 Mod 压缩包")
+		if not batch_id.is_empty():
+			import_batch_acknowledged.emit(batch_id)
+		return
 
-	if not batch_id.is_empty():
-		import_batch_acknowledged.emit(batch_id)
+	var batch_state := {
+		"batch_id": batch_id,
+		"remaining": valid_jobs.size(),
+		"imported_names": PackedStringArray(),
+		"last_status": "",
+		"last_error": last_error,
+	}
+	if use_async:
+		for item in valid_jobs:
+			_start_or_queue_mod_job({
+				"kind": "import_zip",
+				"bridge": bridge,
+				"mods_dir": _effective_mods_dir(),
+				"zip_path": str(item["zip_path"]),
+				"display_name": str(item["display_name"]),
+				"delete_temp": false,
+				"batch_state": batch_state,
+			})
+		return
+
+	for item in valid_jobs:
+		var job_spec := {
+			"kind": "import_zip",
+			"bridge": bridge,
+			"mods_dir": _effective_mods_dir(),
+			"zip_path": str(item["zip_path"]),
+			"display_name": str(item["display_name"]),
+			"delete_temp": false,
+			"batch_state": batch_state,
+		}
+		var res_var: Variant = bridge.call("ImportModZip", _effective_mods_dir(), str(item["zip_path"]), str(item["display_name"]))
+		var res: Dictionary = res_var if res_var is Dictionary else {}
+		_finish_mod_job(job_spec, res)
 
 
 func _on_mod_zip_file_selected(path: String) -> void:
@@ -815,29 +1031,28 @@ func _on_mod_zip_file_selected(path: String) -> void:
 
 	var orig_leaf := path.get_file().uri_decode().get_file()
 	var bridge := _ensure_mods_bridge()
-	if bridge == null or not bridge.has_method("ImportModZip"):
+	if bridge == null or (not bridge.has_method("ImportModZip") and not bridge.has_method("StartImportModZipAsync")):
 		if is_temp:
 			_cleanup_temp_import_file(resolved_path)
 		return
 
+	var job_spec := {
+		"kind": "import_zip",
+		"bridge": bridge,
+		"mods_dir": _effective_mods_dir(),
+		"zip_path": resolved_path,
+		"display_name": orig_leaf,
+		"delete_temp": is_temp,
+		"use_transfer_cleanup": true,
+		"is_lan": false,
+	}
+	if _has_async_mod_job_api(bridge, "StartImportModZipAsync"):
+		_start_or_queue_mod_job(job_spec)
+		return
+
 	var res_var: Variant = bridge.call("ImportModZip", _effective_mods_dir(), resolved_path, orig_leaf)
-	if is_temp:
-		_cleanup_temp_import_file(resolved_path)
 	var res: Dictionary = res_var if res_var is Dictionary else {}
-	if bool(res.get("ok", false)):
-		var mod_name := str(res.get("name", orig_leaf))
-		var has_scripts := bool(res.get("has_scripts", false))
-		var ignore_scripts := bool(res.get("ignore_scripts", false))
-		var nested_patches: Variant = res.get("nested_patch_dirs", [])
-		_mods_dirty = true
-		_refresh_mod_list()
-		if _mods_status_label != null:
-			_mods_status_label.text = _format_mod_import_status(mod_name, has_scripts, ignore_scripts, nested_patches, false)
-		show_toast("已导入 Mod：%s" % mod_name, 3500 if (nested_patches is Array and not nested_patches.is_empty()) else 1500)
-		mod_imported.emit(mod_name, has_scripts)
-	else:
-		if _mods_status_label != null:
-			_mods_status_label.text = "导入失败：%s" % str(res.get("error", "无效的 Mod 压缩包"))
+	_finish_mod_job(job_spec, res)
 
 
 ## Inspects a .zip file; if it matches a Mod archive (and has no save files), atomically installs

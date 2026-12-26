@@ -327,29 +327,13 @@ func _begin() -> void:
 	_running = true
 	_entries.clear()
 	_mutex.lock()
+	_total_bytes = 0
 	_copied_bytes = 0
 	_abort_requested = false
 	_worker_done = false
 	_worker_ok = false
 	_worker_error = ""
 	_mutex.unlock()
-	_total_bytes = 0
-
-	if not FileAccess.file_exists(source_manifest_path(source_root)):
-		_fail("安装包内缺少游戏数据包清单（%s），请重新安装完整 APK。" % MANIFEST_NAME)
-		return
-	_manifest = _read_manifest(source_root)
-	if _manifest.is_empty():
-		_fail("安装包内缺少可读取的 %s。" % MANIFEST_NAME)
-		return
-	var version := str(_manifest.get("staging_version", "")).strip_edges()
-	if version.is_empty():
-		_fail("mobile_data 清单缺少 staging_version。")
-		return
-	var entries = _manifest.get("files", [])
-	if not entries is Array or entries.is_empty():
-		_fail("mobile_data 清单没有文件项。")
-		return
 
 	var target_abs := _resolve_root_abs(target_root)
 	var staging_abs := staging_root_for(target_root)
@@ -358,83 +342,15 @@ func _begin() -> void:
 		_fail("mobile_data 目标路径无效。")
 		return
 
-	var copy_jobs: Array[Dictionary] = []
-	var direct_checks: Array[Dictionary] = []
-	for entry in entries:
-		if not entry is Dictionary:
-			_fail("mobile_data 清单格式错误。")
-			return
-		var expected_bytes := _entry_expected_bytes(entry)
-		if expected_bytes < 0:
-			_fail("mobile_data 清单缺少有效的文件大小。")
-			return
-		var logical := str(entry.get("logical", ""))
-		var staged := str(entry.get("staged", ""))
-		if not _safe_relative(logical) or not _safe_relative(staged):
-			_fail("mobile_data 清单包含非法路径：%s" % logical)
-			return
-		var expected_sha := str(entry.get("sha256", "")).strip_edges().to_lower()
-		if not expected_sha.is_empty() and not _is_valid_sha256_hex(expected_sha):
-			_fail("mobile_data 清单包含无效的摘要格式：%s" % logical)
-			return
-		var source_path := source_root.path_join(staged)
-		if not FileAccess.file_exists(source_path):
-			_fail("安装包内缺少资源：%s" % staged)
-			return
-		var source_file := FileAccess.open(source_path, FileAccess.READ)
-		if source_file == null:
-			_fail("无法读取安装包资源：%s" % staged)
-			return
-		var src_len := source_file.get_length()
-		source_file.close()
-		var direct_res := bool(entry.get("direct_res", false))
-		if direct_res:
-			if src_len < expected_bytes:
-				_fail("安装包资源大小不符：%s" % staged)
-				return
-			if not expected_sha.is_empty():
-				direct_checks.append({
-					"staged": staged,
-					"src_path": source_path,
-					"expected_bytes": expected_bytes,
-					"expected_sha256": expected_sha,
-				})
-		else:
-			# The staged payload is copied byte for byte, so a size mismatch can fail
-			# before the copy starts instead of after the whole file was written.
-			if src_len != expected_bytes:
-				_fail("安装包资源大小不符：%s" % staged)
-				return
-			_total_bytes += src_len
-			var dst_abs := staging_abs.path_join(logical)
-			copy_jobs.append({
-				"logical": logical,
-				"staged": staged,
-				"expected_bytes": expected_bytes,
-				"expected_sha256": expected_sha,
-				"src_path": source_path,
-				"dst_abs": dst_abs,
-				"dir_abs": dst_abs.get_base_dir(),
-			})
-		_entries.append(entry)
-
-	var manifest_text := FileAccess.get_file_as_string(source_manifest_path(source_root))
-	if manifest_text.is_empty():
-		_fail("无法读取 mobile_data 清单文本。")
-		return
-
 	if _retry != null:
 		_retry.visible = false
-	_set_progress(0)
+	_set_progress(0, 0)
 	set_process(true)
 
+	# Perform manifest parsing and source file pre-scan inside worker phase 1
+	# so the main thread does not block on asset I/O.
 	var job := {
-		"version": version,
 		"source_root": source_root,
-		"manifest": _manifest.duplicate(true),
-		"manifest_text": manifest_text,
-		"copy_jobs": copy_jobs,
-		"direct_checks": direct_checks,
 		"target_abs_root": target_abs,
 		"staging_abs_root": staging_abs,
 		"prev_abs_root": prev_abs,
@@ -466,9 +382,102 @@ func _finish_worker(ok: bool, error_msg: String = "") -> void:
 
 
 func _worker_run(job: Dictionary) -> void:
+	if _is_abort_requested():
+		return
+	var job_source_root: String = str(job.get("source_root", SOURCE_ROOT))
+	var manifest_src_path := source_manifest_path(job_source_root)
+	if not FileAccess.file_exists(manifest_src_path):
+		_finish_worker(false, "安装包内缺少游戏数据包清单（%s），请重新安装完整 APK。" % MANIFEST_NAME)
+		return
+	var manifest_text := FileAccess.get_file_as_string(manifest_src_path)
+	if manifest_text.is_empty():
+		_finish_worker(false, "无法读取 mobile_data 清单文本。")
+		return
+	var parsed_manifest: Variant = JSON.parse_string(manifest_text)
+	if not (parsed_manifest is Dictionary) or (parsed_manifest as Dictionary).is_empty():
+		_finish_worker(false, "安装包内缺少可读取的 %s。" % MANIFEST_NAME)
+		return
+	var manifest: Dictionary = parsed_manifest
+	var version := str(manifest.get("staging_version", "")).strip_edges()
+	if version.is_empty():
+		_finish_worker(false, "mobile_data 清单缺少 staging_version。")
+		return
+	var entries: Variant = manifest.get("files", [])
+	if not (entries is Array) or (entries as Array).is_empty():
+		_finish_worker(false, "mobile_data 清单没有文件项。")
+		return
+
 	var target_abs: String = job.get("target_abs_root", "")
 	var staging_abs: String = job.get("staging_abs_root", "")
 	var prev_abs: String = job.get("prev_abs_root", "")
+	var copy_jobs: Array[Dictionary] = []
+	var direct_checks: Array[Dictionary] = []
+	var scan_total_bytes := 0
+	for entry in (entries as Array):
+		if _is_abort_requested():
+			return
+		if not (entry is Dictionary):
+			_finish_worker(false, "mobile_data 清单格式错误。")
+			return
+		var expected_bytes := _entry_expected_bytes(entry)
+		if expected_bytes < 0:
+			_finish_worker(false, "mobile_data 清单缺少有效的文件大小。")
+			return
+		var logical := str(entry.get("logical", ""))
+		var staged := str(entry.get("staged", ""))
+		if not _safe_relative(logical) or not _safe_relative(staged):
+			_finish_worker(false, "mobile_data 清单包含非法路径：%s" % logical)
+			return
+		var expected_sha := str(entry.get("sha256", "")).strip_edges().to_lower()
+		if not expected_sha.is_empty() and not _is_valid_sha256_hex(expected_sha):
+			_finish_worker(false, "mobile_data 清单包含无效的摘要格式：%s" % logical)
+			return
+		var source_path := job_source_root.path_join(staged)
+		if not FileAccess.file_exists(source_path):
+			_finish_worker(false, "安装包内缺少资源：%s" % staged)
+			return
+		var source_file := FileAccess.open(source_path, FileAccess.READ)
+		if source_file == null:
+			_finish_worker(false, "无法读取安装包资源：%s" % staged)
+			return
+		var src_len := source_file.get_length()
+		source_file.close()
+		var direct_res := bool(entry.get("direct_res", false))
+		if direct_res:
+			if src_len < expected_bytes:
+				_finish_worker(false, "安装包资源大小不符：%s" % staged)
+				return
+			if not expected_sha.is_empty():
+				direct_checks.append({
+					"staged": staged,
+					"src_path": source_path,
+					"expected_bytes": expected_bytes,
+					"expected_sha256": expected_sha,
+				})
+		else:
+			if src_len != expected_bytes:
+				_finish_worker(false, "安装包资源大小不符：%s" % staged)
+				return
+			scan_total_bytes += src_len
+			var dst_abs := staging_abs.path_join(logical)
+			copy_jobs.append({
+				"logical": logical,
+				"staged": staged,
+				"expected_bytes": expected_bytes,
+				"expected_sha256": expected_sha,
+				"src_path": source_path,
+				"dst_abs": dst_abs,
+				"dir_abs": dst_abs.get_base_dir(),
+			})
+
+	_mutex.lock()
+	_manifest = manifest.duplicate(true)
+	_entries = (entries as Array).duplicate(true)
+	_total_bytes = scan_total_bytes
+	_mutex.unlock()
+
+	if _is_abort_requested():
+		return
 	if not DirAccess.dir_exists_absolute(target_abs) and DirAccess.dir_exists_absolute(prev_abs):
 		if DirAccess.rename_absolute(prev_abs, target_abs) != OK:
 			_finish_worker(false, "无法从上次中断的备份恢复数据目录。")
@@ -481,7 +490,6 @@ func _worker_run(job: Dictionary) -> void:
 		_finish_worker(false, "无法创建数据暂存目录。")
 		return
 
-	var copy_jobs: Array = job.get("copy_jobs", [])
 	for raw_item in copy_jobs:
 		if _is_abort_requested():
 			_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
@@ -580,7 +588,6 @@ func _worker_run(job: Dictionary) -> void:
 				_finish_worker(false, "解压后文件摘要校验失败：%s" % logical)
 				return
 
-	var direct_checks: Array = job.get("direct_checks", [])
 	for raw_direct in direct_checks:
 		if _is_abort_requested():
 			_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
@@ -603,19 +610,19 @@ func _worker_run(job: Dictionary) -> void:
 			_finish_worker(false, "备份现有存档目录失败。")
 			return
 
-	_prune_stale_files(staging_abs, job["manifest"])
+	_prune_stale_files(staging_abs, manifest)
 
-	if not _write_text_atomic_abs(job["manifest_dst_abs"], job["manifest_text"]):
+	if not _write_text_atomic_abs(job["manifest_dst_abs"], manifest_text):
 		_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
 		_finish_worker(false, "无法写入 mobile_data 清单。")
 		return
-	if not _write_text_atomic_abs(job["marker_dst_abs"], str(job["version"]) + "\n"):
+	if not _write_text_atomic_abs(job["marker_dst_abs"], version + "\n"):
 		_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
 		_finish_worker(false, "无法写入数据版本标记。")
 		return
 	# The worker already verified every copied file and every direct resource, so the
 	# final gate only checks the staged manifest and the version marker.
-	if not _staging_markers_present(str(job.get("source_root", SOURCE_ROOT)), staging_abs, str(job["version"])):
+	if not _staging_markers_present(job_source_root, staging_abs, version):
 		_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
 		_finish_worker(false, "暂存数据完整性校验失败。")
 		return
@@ -673,8 +680,9 @@ func _process(delta: float) -> void:
 		return
 	_mutex.lock()
 	var copied := _copied_bytes
+	var total := _total_bytes
 	_mutex.unlock()
-	_set_progress(copied)
+	_set_progress(copied, total)
 
 
 func _on_worker_finished() -> void:
@@ -684,13 +692,14 @@ func _on_worker_finished() -> void:
 	_mutex.lock()
 	var ok := _worker_ok
 	var err := _worker_error
+	var total := _total_bytes
 	_mutex.unlock()
 	if not ok:
 		_fail(err)
 		return
 	_running = false
 	set_process(false)
-	_set_progress(_total_bytes)
+	_set_progress(total, total)
 	_splash_display_progress = 1.0
 	_sync_splash_reveal()
 	if _status != null:
@@ -698,16 +707,17 @@ func _on_worker_finished() -> void:
 	completed.emit(true)
 
 
-func _set_progress(done_bytes: int) -> void:
-	var ratio := 1.0 if _total_bytes <= 0 else clampf(float(done_bytes) / float(_total_bytes), 0.0, 1.0)
+func _set_progress(done_bytes: int, total_bytes: int = -1) -> void:
+	var eff_total := _total_bytes if total_bytes < 0 else total_bytes
+	var ratio := 1.0 if eff_total <= 0 else clampf(float(done_bytes) / float(eff_total), 0.0, 1.0)
 	_splash_target_progress = ratio
 	_sync_splash_reveal()
 	if _bar != null:
 		_bar.value = 100.0 * ratio
-	if _status != null and _total_bytes > 0:
+	if _status != null and eff_total > 0:
 		_status.text = "已准备 %.1f / %.1f MB" % [
 			float(done_bytes) / 1048576.0,
-			float(_total_bytes) / 1048576.0,
+			float(eff_total) / 1048576.0,
 		]
 
 

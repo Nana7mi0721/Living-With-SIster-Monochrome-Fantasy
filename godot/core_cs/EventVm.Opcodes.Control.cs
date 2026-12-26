@@ -382,7 +382,8 @@ public sealed partial class EventVm
                     return true;
                 }
                 child.IsParallel = inst.IsParallel;
-                // Both 210 and 300 dispatch a common event, so notify the host for both.
+                // Preserve 210/300 parity: notify Host.CommonEventCall before BindCallArgs, and keep
+                // ShouldSkipCall scoped strictly to opcode 210 until an Oracle fixture proves otherwise.
                 Host.CommonEventCall(callee.Id, callArgs, ExpandHostCallStrings(callee.Id, callStrings, inst));
                 BindCallArgs(child, callArgs, callStrings);
                 inst.Wait.WaitForChild(child.Id);

@@ -260,11 +260,12 @@ public sealed class BattleWiring
         _prevBattleActive = battleActive;
         if (wasBattleActive && !battleActive)
         {
-            // Keep cumulative telemetry (StartedRounds/TurnStarts/Saw*/MenuSelections) for callers,
-            // while clearing per-battle cursor/queue so the next battle harvests cleanly.
+            // Keep cumulative round/turn counters while clearing per-battle menu state
+            // so stale selections cannot accumulate across battles.
             _menuCursor = -1;
             _harvestedRows.Clear();
             _menuQueue.Clear();
+            _menuSelections.Clear();
             _cursor = 0;
             if (!allowAutoCommands)
             {

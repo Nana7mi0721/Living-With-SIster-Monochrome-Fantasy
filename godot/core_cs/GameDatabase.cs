@@ -618,75 +618,8 @@ public sealed class GameDatabase
         }
     }
 
-    public DbValue? ReadWithOverlayIndex(DbOp op, OverlayIndex? index)
-    {
-        var container = op.Container;
-        var (dbType, column) = ResolveLabels(container, op.DbType, op.ItemId, op.TypeLabel, op.FieldLabel);
-        int row = op.DataId;
-
-        int overlayRowCount = 0;
-        bool hasOverlayRowCount = index != null && index.RowCounts.TryGetValue((container, dbType), out overlayRowCount);
-        int effectiveRowCount = hasOverlayRowCount ? overlayRowCount : BaseRowCount(container, dbType);
-        if (row == RowCountQuery) return NumValue(effectiveRowCount);
-        if (column == FirstEmptyColumn)
-        {
-            return NumValue(FirstEmptyRowCore(
-                container,
-                dbType,
-                effectiveRowCount,
-                (r, c) => index != null && index.Texts.TryGetValue((container, dbType, r, c), out string? ov) ? ov : TableText(container, dbType, r, c),
-                (r, c) => index != null && index.Nums.TryGetValue((container, dbType, r, c), out int ov) ? ov : TableNum(container, dbType, r, c)));
-        }
-        bool wantsText = IsTextDestination(op.Destination);
-        if (column < 0) return EmptyLike(wantsText);
-
-        var key = (container, dbType, row, column);
-        if (!wantsText)
-        {
-            if ((index != null && index.Nums.TryGetValue(key, out int number))
-                || _engineCells.TryGetValue(key, out number))
-            {
-                return NumValue(number);
-            }
-            if (index != null && index.Texts.TryGetValue(key, out string? overlayText))
-            {
-                return StrValue(overlayText);
-            }
-            if (_engineTexts.TryGetValue(key, out string? engineText))
-            {
-                return StrValue(engineText);
-            }
-        }
-        else
-        {
-            if (index != null && index.Texts.TryGetValue(key, out string? overlayText))
-            {
-                return StrValue(overlayText);
-            }
-            if (_engineTexts.TryGetValue(key, out string? engineText))
-            {
-                return StrValue(engineText);
-            }
-            if ((index != null && index.Nums.TryGetValue(key, out int number))
-                || _engineCells.TryGetValue(key, out number))
-            {
-                return NumValue(number);
-            }
-        }
-
-        bool hasTable = _tables.TryGetValue(container, out var tables)
-            && dbType >= 0 && dbType < tables.Count;
-        if (hasTable && row >= 0 && row < effectiveRowCount)
-        {
-            if (TryTableNum(container, dbType, row, column, out int tableNum)) return NumValue(tableNum);
-            if (TryTableText(container, dbType, row, column, out string tableText)) return StrValue(tableText);
-        }
-        if (row >= ExtensionRowBase) return EmptyLike(wantsText);
-        if (row >= 0 && hasOverlayRowCount) return EmptyLike(wantsText);
-        int fieldCount = FieldCount(container, dbType);
-        if (fieldCount >= 0 && column >= fieldCount) return EmptyLike(wantsText);
-        return null;
-    }
+    public DbValue? ReadWithOverlayIndex(DbOp op, OverlayIndex? index) =>
+        ReadWithSource(op, index, overlays: null, liveRuntime: false);
 
     public void ApplySavedRowCounts(IReadOnlyDictionary<int, int> rowCounts)
     {
@@ -702,65 +635,115 @@ public sealed class GameDatabase
     }
 
     /// <summary>Read base tables plus an explicit save overlay, isolated from runtime writes.</summary>
-    public DbValue? ReadWithOverlay(DbOp op, SavedDbOverlays? overlays)
+    public DbValue? ReadWithOverlay(DbOp op, SavedDbOverlays? overlays) =>
+        ReadWithSource(op, index: null, overlays, liveRuntime: false);
+
+    private DbValue? ReadWithSource(DbOp op, OverlayIndex? index, SavedDbOverlays? overlays, bool liveRuntime)
     {
         var container = op.Container;
         var (dbType, column) = ResolveLabels(container, op.DbType, op.ItemId, op.TypeLabel, op.FieldLabel);
         int row = op.DataId;
 
-        bool hasOverlayRowCount = TryFindOverlayRowCount(overlays, container, dbType, out int overlayRowCount);
-        int effectiveRowCount = hasOverlayRowCount ? Math.Clamp(overlayRowCount, 0, MaxRowCount) : BaseRowCount(container, dbType);
-        if (row == RowCountQuery) return NumValue(effectiveRowCount);
-        if (column == FirstEmptyColumn) return NumValue(FirstEmptyRowWithOverlay(container, dbType, effectiveRowCount, overlays));
-        bool wantsText = IsTextDestination(op.Destination);
-        if (column < 0) return EmptyLike(wantsText);
-
-        int number;
-        if (!wantsText)
+        bool hasRowCountOverride;
+        int effectiveRowCount;
+        if (liveRuntime)
         {
-            if (TryFindOverlayNum(overlays, container, dbType, row, column, out number)
-                || _engineCells.TryGetValue((container, dbType, row, column), out number))
-            {
-                return NumValue(number);
-            }
-            if (TryFindOverlayText(overlays, container, dbType, row, column, out string overlayText))
-            {
-                return StrValue(overlayText);
-            }
-            if (_engineTexts.TryGetValue((container, dbType, row, column), out string? engineText))
-            {
-                return StrValue(engineText);
-            }
+            hasRowCountOverride = _rowCounts.TryGetValue((container, dbType), out int runtimeRowCount);
+            effectiveRowCount = hasRowCountOverride ? runtimeRowCount : BaseRowCount(container, dbType);
+        }
+        else if (index != null)
+        {
+            hasRowCountOverride = index.RowCounts.TryGetValue((container, dbType), out int overlayRowCount);
+            effectiveRowCount = hasRowCountOverride ? overlayRowCount : BaseRowCount(container, dbType);
         }
         else
         {
-            if (TryFindOverlayText(overlays, container, dbType, row, column, out string overlayText))
-            {
-                return StrValue(overlayText);
-            }
-            if (_engineTexts.TryGetValue((container, dbType, row, column), out string? engineText))
-            {
-                return StrValue(engineText);
-            }
-            if (TryFindOverlayNum(overlays, container, dbType, row, column, out number)
-                || _engineCells.TryGetValue((container, dbType, row, column), out number))
-            {
+            hasRowCountOverride = TryFindOverlayRowCount(overlays, container, dbType, out int overlayRowCount);
+            effectiveRowCount = hasRowCountOverride ? Math.Clamp(overlayRowCount, 0, MaxRowCount) : BaseRowCount(container, dbType);
+        }
+
+        if (row == RowCountQuery) return NumValue(effectiveRowCount);
+        if (column == FirstEmptyColumn)
+        {
+            int firstEmpty = liveRuntime
+                ? FirstEmptyRow(container, dbType)
+                : index != null
+                    ? FirstEmptyRowWithIndex(container, dbType, effectiveRowCount, index)
+                    : FirstEmptyRowWithOverlay(container, dbType, effectiveRowCount, overlays);
+            return NumValue(firstEmpty);
+        }
+        bool wantsText = IsTextDestination(op.Destination);
+        if (column < 0) return EmptyLike(wantsText);
+
+        var key = (container, dbType, row, column);
+        if (!wantsText)
+        {
+            if (TryReadRuntimeOrOverlayNum(key, index, overlays, liveRuntime, out int number))
                 return NumValue(number);
-            }
+            if (TryReadRuntimeOrOverlayText(key, index, overlays, liveRuntime, out string text))
+                return StrValue(text);
+        }
+        else
+        {
+            if (TryReadRuntimeOrOverlayText(key, index, overlays, liveRuntime, out string text))
+                return StrValue(text);
+            if (TryReadRuntimeOrOverlayNum(key, index, overlays, liveRuntime, out int number))
+                return NumValue(number);
         }
 
         bool hasTable = _tables.TryGetValue(container, out var tables)
             && dbType >= 0 && dbType < tables.Count;
         if (hasTable && row >= 0 && row < effectiveRowCount)
         {
-            if (TryTableNum(container, dbType, row, column, out number)) return NumValue(number);
+            if (TryTableNum(container, dbType, row, column, out int tableNum)) return NumValue(tableNum);
             if (TryTableText(container, dbType, row, column, out string tableText)) return StrValue(tableText);
         }
         if (row >= ExtensionRowBase) return EmptyLike(wantsText);
-        if (row >= 0 && hasOverlayRowCount) return EmptyLike(wantsText);
+        if (row >= 0 && hasRowCountOverride) return EmptyLike(wantsText);
         int fieldCount = FieldCount(container, dbType);
         if (fieldCount >= 0 && column >= fieldCount) return EmptyLike(wantsText);
         return null;
+    }
+
+    private bool TryReadRuntimeOrOverlayNum(
+        (DbContainer Container, int DbType, int Row, int Column) key,
+        OverlayIndex? index,
+        SavedDbOverlays? overlays,
+        bool liveRuntime,
+        out int value)
+    {
+        if (liveRuntime)
+            return TryEngineNum(key.Container, key.DbType, key.Row, key.Column, out value);
+        if (index != null && index.Nums.TryGetValue(key, out value))
+            return true;
+        if (overlays != null && TryFindOverlayNum(overlays, key.Container, key.DbType, key.Row, key.Column, out value))
+            return true;
+        return _engineCells.TryGetValue(key, out value);
+    }
+
+    private bool TryReadRuntimeOrOverlayText(
+        (DbContainer Container, int DbType, int Row, int Column) key,
+        OverlayIndex? index,
+        SavedDbOverlays? overlays,
+        bool liveRuntime,
+        out string value)
+    {
+        if (liveRuntime)
+            return TryEngineText(key.Container, key.DbType, key.Row, key.Column, out value);
+        if (index != null && index.Texts.TryGetValue(key, out string? indexedText))
+        {
+            value = indexedText;
+            return true;
+        }
+        if (overlays != null && TryFindOverlayText(overlays, key.Container, key.DbType, key.Row, key.Column, out value))
+            return true;
+        if (_engineTexts.TryGetValue(key, out string? engineText))
+        {
+            value = engineText;
+            return true;
+        }
+        value = "";
+        return false;
     }
 
     private int BaseRowCount(DbContainer container, int dbType)
@@ -826,6 +809,18 @@ public sealed class GameDatabase
         return false;
     }
 
+    private int FirstEmptyRowWithIndex(DbContainer container, int dbType, int count, OverlayIndex index) =>
+        FirstEmptyRowCore(
+            container,
+            dbType,
+            count,
+            (row, column) => index.Texts.TryGetValue((container, dbType, row, column), out string? overlay)
+                ? overlay
+                : TableText(container, dbType, row, column),
+            (row, column) => index.Nums.TryGetValue((container, dbType, row, column), out int overlay)
+                ? overlay
+                : TableNum(container, dbType, row, column));
+
     private int FirstEmptyRowWithOverlay(DbContainer container, int dbType, int count, SavedDbOverlays? overlays) =>
         FirstEmptyRowCore(
             container,
@@ -878,32 +873,7 @@ public sealed class GameDatabase
         return null;
     }
 
-    public DbValue? Read(DbOp op)
-    {
-        var container = op.Container;
-        var (dbType, column) = ResolveLabels(container, op.DbType, op.ItemId, op.TypeLabel, op.FieldLabel);
-        int row = op.DataId;
-        if (row == RowCountQuery) return NumValue(RowCount(container, dbType));
-        if (column == FirstEmptyColumn) return NumValue(FirstEmptyRow(container, dbType));
-        bool wantsText = IsTextDestination(op.Destination);
-        if (column < 0) return EmptyLike(wantsText);
-
-        if (TryEngineNum(container, dbType, row, column, out int number)) return NumValue(number);
-        if (TryEngineText(container, dbType, row, column, out string text)) return StrValue(text);
-
-        bool hasTable = _tables.TryGetValue(container, out var tables)
-            && dbType >= 0 && dbType < tables.Count;
-        if (hasTable && RowExists(container, dbType, row))
-        {
-            if (TryTableNum(container, dbType, row, column, out number)) return NumValue(number);
-            if (TryTableText(container, dbType, row, column, out string tableText)) return StrValue(tableText);
-        }
-        if (row >= ExtensionRowBase) return EmptyLike(wantsText);
-        if (row >= 0 && _rowCounts.ContainsKey((container, dbType))) return EmptyLike(wantsText);
-        int fieldCount = FieldCount(container, dbType);
-        if (fieldCount >= 0 && column >= fieldCount) return EmptyLike(wantsText);
-        return null;
-    }
+    public DbValue? Read(DbOp op) => ReadWithSource(op, index: null, overlays: null, liveRuntime: true);
 
     public bool TryReadInt(DbContainer container, int dbType, int row, int column, out int value)
     {

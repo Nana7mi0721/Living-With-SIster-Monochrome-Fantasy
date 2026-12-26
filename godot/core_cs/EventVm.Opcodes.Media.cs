@@ -5,6 +5,41 @@ namespace Lwsmf.Core;
 
 public sealed partial class EventVm
 {
+    private static readonly int[][] SharedZeroInts = BuildSharedZeroInts(24);
+
+    private static int[][] BuildSharedZeroInts(int maxLen)
+    {
+        var table = new int[maxLen + 1][];
+        table[0] = Array.Empty<int>();
+        for (int i = 1; i <= maxLen; i++)
+            table[i] = new int[i];
+        return table;
+    }
+
+    private static int[] GetSharedZeroInts(int len) =>
+        len <= 0 ? Array.Empty<int>()
+        : len < SharedZeroInts.Length ? SharedZeroInts[len]
+        : new int[len];
+
+    private static int[] SliceAnimateArgs(int[] args, int start)
+    {
+        int len = args.Length - start;
+        if (len <= 0)
+            return Array.Empty<int>();
+        bool allZero = true;
+        for (int i = start; i < args.Length; i++)
+        {
+            if (args[i] != 0)
+            {
+                allZero = false;
+                break;
+            }
+        }
+        if (allZero && len < SharedZeroInts.Length)
+            return SharedZeroInts[len];
+        return args[start..];
+    }
+
     private Signal BeginChoiceWait(Instance inst, Slot slot, int blockIdx)
     {
         string[] options = slot.Strings.Length == 0
@@ -31,7 +66,7 @@ public sealed partial class EventVm
                 string expanded = Expand(raw, inst);
                 int? face = null;
                 string messageText = expanded;
-                if (expanded.StartsWith('@') && expanded.Length >= 2 && char.IsAsciiDigit(expanded[1]))
+                if (expanded.Length >= 2 && expanded[0] == '@' && char.IsAsciiDigit(expanded[1]))
                 {
                     int end = 1;
                     while (end < expanded.Length && char.IsAsciiDigit(expanded[end]))
@@ -190,7 +225,7 @@ public sealed partial class EventVm
                     }
                 }
 
-                int[] animate = args.Length > 11 ? args[11..] : Array.Empty<int>();
+                int[] animate = SliceAnimateArgs(args, 11);
 
                 var cmd = new PictureCmd
                 {
@@ -264,10 +299,28 @@ public sealed partial class EventVm
             {
                 // Every operand is magic, not a constant: the balloon library passes
                 // self variables as picture ids.
-                int[] effArgs = slot.Params.Length == 0 ? Array.Empty<int>() : new int[slot.Params.Length];
-                for (int i = 0; i < effArgs.Length; i++)
+                int paramCount = slot.Params.Length;
+                int[] effArgs = Array.Empty<int>();
+                if (paramCount > 0)
                 {
-                    effArgs[i] = EvalNum(slot.Params[i], inst);
+                    bool allZero = true;
+                    for (int i = 0; i < paramCount; i++)
+                    {
+                        int val = EvalNum(slot.Params[i], inst);
+                        if (val != 0)
+                        {
+                            allZero = false;
+                            effArgs = new int[paramCount];
+                            effArgs[i] = val;
+                            for (int j = i + 1; j < paramCount; j++)
+                            {
+                                effArgs[j] = EvalNum(slot.Params[j], inst);
+                            }
+                            break;
+                        }
+                    }
+                    if (allZero)
+                        effArgs = GetSharedZeroInts(paramCount);
                 }
                 int effKind = effArgs.Length > 0 ? effArgs[0] >> 4 : 0;
                 int effDuration = effArgs.Length > 1 ? effArgs[1] : 0;
@@ -305,10 +358,25 @@ public sealed partial class EventVm
         int nl = raw.IndexOf('\n');
         if (nl < 0)
             return (raw.TrimEnd('\r'), null, null);
-        string[] lines = raw.Replace("\r\n", "\n").Split('\n');
-        string file = lines[0].TrimEnd();
-        int? vol = lines.Length > 1 && int.TryParse(lines[1].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int v) ? v : null;
-        int? tempo = lines.Length > 2 && int.TryParse(lines[2].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int t) ? t : null;
+
+        ReadOnlySpan<char> span = raw.AsSpan();
+        ReadOnlySpan<char> fileSpan = span.Slice(0, nl).TrimEnd();
+        string file = fileSpan.Length == 0 ? "" : fileSpan.ToString();
+
+        ReadOnlySpan<char> rest = span.Slice(nl + 1);
+        int nl2 = rest.IndexOf('\n');
+        ReadOnlySpan<char> volSpan = (nl2 >= 0 ? rest.Slice(0, nl2) : rest).Trim();
+        int? vol = int.TryParse(volSpan, NumberStyles.Integer, CultureInfo.InvariantCulture, out int v) ? v : null;
+
+        int? tempo = null;
+        if (nl2 >= 0)
+        {
+            ReadOnlySpan<char> rest2 = rest.Slice(nl2 + 1);
+            int nl3 = rest2.IndexOf('\n');
+            ReadOnlySpan<char> tempoSpan = (nl3 >= 0 ? rest2.Slice(0, nl3) : rest2).Trim();
+            if (int.TryParse(tempoSpan, NumberStyles.Integer, CultureInfo.InvariantCulture, out int t))
+                tempo = t;
+        }
         return (file, vol, tempo);
     }
 }

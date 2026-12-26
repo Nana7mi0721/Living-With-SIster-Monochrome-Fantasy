@@ -89,10 +89,139 @@ func run_suite() -> bool:
 		_remove_tree(cancel_dir)
 		wizard.queue_free()
 	await _test_mobile_bootstrap(failures)
+	await _test_tail_qr_and_overlay_perf(failures)
 	print("SETUP_WIZARD_TEST_" + ("OK" if failures.is_empty() else "FAILED"))
 	for f in failures:
 		print("FAIL: " + f)
 	return failures.is_empty()
+
+
+class _StubAsyncModBridge extends RefCounted:
+	var LastError := ""
+	var start_import_calls := 0
+	var start_extract_calls := 0
+	var poll_calls := 0
+	var _jobs: Dictionary = {}
+	var _next_id := 1
+
+	func GetModList(_mods_dir: String) -> Array:
+		return []
+
+	func StartImportModZipAsync(_mods_dir: String, _zip_path: String, display_name: String) -> int:
+		start_import_calls += 1
+		var id := _next_id
+		_next_id += 1
+		_jobs[id] = {"polls": 0, "result": {"ok": true, "name": display_name, "has_scripts": false, "ignore_scripts": false, "nested_patch_dirs": []}}
+		return id
+
+	func StartExtractNestedPatchZipAsync(_mods_dir: String, _mod_id: String, patch_dir: String) -> int:
+		start_extract_calls += 1
+		var id := _next_id
+		_next_id += 1
+		_jobs[id] = {"polls": 0, "result": {"ok": true, "name": patch_dir, "entry_count": 3}}
+		return id
+
+	func PollAsyncModJob(job_id: int) -> Dictionary:
+		poll_calls += 1
+		if not _jobs.has(job_id):
+			return {"done": true, "result": {"ok": false, "error": "missing job"}}
+		var entry: Dictionary = _jobs[job_id]
+		entry["polls"] = int(entry["polls"]) + 1
+		if int(entry["polls"]) < 2:
+			return {"done": false}
+		var res: Dictionary = entry["result"]
+		_jobs.erase(job_id)
+		return {"done": true, "result": res}
+
+
+func _test_tail_qr_and_overlay_perf(failures: Array[String]) -> void:
+	# CrashFlightRecorder._read_log_tail (>8 KiB + split multi-byte UTF-8 boundary).
+	var cfr := load("res://presentation_gd/CrashFlightRecorder.gd")
+	var tail_path := ProjectSettings.globalize_path("user://utf8_tail_probe.log")
+	var prefix_bytes := PackedByteArray()
+	prefix_bytes.resize(1200)
+	prefix_bytes.fill(0x41) # 'A'
+	# Append 3-byte UTF-8 CJK characters ("中") so an 8192-byte seek lands mid-character.
+	var cjk_unit := "中".to_utf8_buffer()
+	var buf := prefix_bytes.duplicate()
+	while buf.size() < 9000:
+		buf.append_array(cjk_unit)
+	buf.append_array("\nEND_MARKER\n".to_utf8_buffer())
+	# Force exact alignment where (buf.size() - 8192) lands on a UTF-8 continuation byte.
+	if (buf[buf.size() - 8192] & 0xC0) != 0x80:
+		buf.insert(0, 0x41)
+	if (buf[buf.size() - 8192] & 0xC0) != 0x80:
+		buf.insert(0, 0x41)
+	_write_bytes(tail_path, buf)
+	var tail_text: String = cfr._read_log_tail(tail_path, 8192)
+	if tail_text.is_empty() or not tail_text.ends_with("END_MARKER\n") or tail_text.contains(char(0xFFFD)):
+		failures.append("_read_log_tail must align >8 KiB UTF-8 seek cleanly without replacement chars (len=%d)" % tail_text.length())
+	DirAccess.remove_absolute(tail_path)
+
+	# QrCodeGenerator RS polynomial cache & default 1px/module output.
+	var qr := load("res://presentation_gd/QrCodeGenerator.gd")
+	qr._rs_gen_cache.clear()
+	var p1: PackedInt32Array = qr._rs_generator(16)
+	if not qr._rs_gen_cache.has(16):
+		failures.append("QrCodeGenerator must cache _rs_generator polynomial")
+	var p2: PackedInt32Array = qr._rs_generator(16)
+	if p1 != p2:
+		failures.append("QrCodeGenerator cached RS polynomial must match")
+	var qr_img: Image = qr.create_image("http://127.0.0.1:8080")
+	var qr_mat: Dictionary = qr.encode_matrix("http://127.0.0.1:8080")
+	var expected_dim := int(qr_mat["size"]) + 8
+	if qr_img == null or qr_img.get_width() != expected_dim or qr_img.get_height() != expected_dim:
+		failures.append("QrCodeGenerator.create_image default must output 1px/module (expected %d, got %s)" % [expected_dim, str(qr_img.get_size() if qr_img != null else Vector2i.ZERO)])
+
+	# PlayOverlaysBase shared StyleBoxFlat reuse.
+	var base_ov := PlayOverlays.new()
+	add_child(base_ov)
+	if base_ov._modal_button_boxes()["normal"] != base_ov._modal_button_boxes()["normal"]:
+		failures.append("PlayOverlaysBase._modal_button_boxes must reuse shared StyleBoxFlat instances")
+	if base_ov._make_modal_card_style() != base_ov._make_modal_card_style():
+		failures.append("PlayOverlaysBase._make_modal_card_style must reuse shared StyleBoxFlat instance")
+
+	# PlayOverlaysTransfer._refresh_lan_peers_ui includes device_name and discovery state in signature.
+	base_ov._lan_peers_box = VBoxContainer.new()
+	add_child(base_ov._lan_peers_box)
+	base_ov._lan_discovery_active = true
+	base_ov._refresh_lan_peers_ui([{"device_id": "d1", "device_name": "Alpha", "ip": "192.168.1.2", "http_port": 8080, "save_count": 1, "mod_count": 0}])
+	var sig_a := base_ov._lan_last_peers_sig
+	base_ov._refresh_lan_peers_ui([{"device_id": "d1", "device_name": "Beta", "ip": "192.168.1.2", "http_port": 8080, "save_count": 1, "mod_count": 0}])
+	var sig_b := base_ov._lan_last_peers_sig
+	if sig_a == sig_b:
+		failures.append("_refresh_lan_peers_ui signature must include device_name")
+	base_ov._refresh_lan_peers_ui([])
+	var sig_empty_on := base_ov._lan_last_peers_sig
+	base_ov._lan_discovery_active = false
+	base_ov._refresh_lan_peers_ui([])
+	if sig_empty_on == base_ov._lan_last_peers_sig:
+		failures.append("_refresh_lan_peers_ui signature must include discovery active state")
+	base_ov._lan_peers_box.queue_free()
+
+	# PlayOverlaysMods async bridge wiring + temp cleanup after completion.
+	var stub_bridge := _StubAsyncModBridge.new()
+	base_ov._build_mod_manager()
+	base_ov._mods_bridge = stub_bridge
+	var temp_zip := ProjectSettings.globalize_path("user://async_mod_probe.zip")
+	_write_bytes(temp_zip, "PK\u0003\u0004".to_utf8_buffer())
+	base_ov._import_downloaded_mod_zip(temp_zip, "ProbeMod.zip")
+	if stub_bridge.start_import_calls != 1 or not base_ov.is_mod_job_busy() or not FileAccess.file_exists(temp_zip):
+		failures.append("PlayOverlaysMods must start async import and keep temp zip until job completes")
+	base_ov.poll_async_mod_jobs()
+	if not base_ov.is_mod_job_busy():
+		failures.append("PlayOverlaysMods must stay busy while PollAsyncModJob returns done=false")
+	base_ov.poll_async_mod_jobs()
+	if base_ov.is_mod_job_busy() or FileAccess.file_exists(temp_zip):
+		failures.append("PlayOverlaysMods must finish job and delete temp zip after done=true")
+	base_ov._on_mod_extract_patch("m1", "MainMod", "PatchA")
+	if stub_bridge.start_extract_calls != 1 or not base_ov.is_mod_job_busy():
+		failures.append("PlayOverlaysMods must route ExtractNestedPatchZip through StartExtractNestedPatchZipAsync")
+	base_ov.poll_async_mod_jobs()
+	base_ov.poll_async_mod_jobs()
+	if base_ov.is_mod_job_busy():
+		failures.append("PlayOverlaysMods must clear busy state after async patch extraction completes")
+	base_ov.queue_free()
 
 
 func _test_mobile_bootstrap(failures: Array[String]) -> void:

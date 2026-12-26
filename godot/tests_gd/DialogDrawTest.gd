@@ -731,6 +731,35 @@ func run_suite() -> bool:
 		failures.append("ChoiceWindow.move(25) must scroll window and hover_at must map to scrolled index (sel=%d hover=%d)" % [choice.selected, last_hover])
 	choice.close()
 
+	# 4f. Static MessageWindow must not redraw its main Control while the pause cursor blinks.
+	var blink_win := MessageWindow.new(assets)
+	add_child(blink_win)
+	var main_draw_count := [0]
+	var cursor_draw_count := [0]
+	blink_win.draw.connect(func() -> void: main_draw_count[0] += 1)
+	if blink_win._cursor_node == null:
+		failures.append("MessageWindow must create a dedicated _cursor_node child for pause cursor blinking")
+	else:
+		blink_win._cursor_node.draw.connect(func() -> void: cursor_draw_count[0] += 1)
+	blink_win.open("Hello")
+	blink_win._process(1.0)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if not blink_win.finished or not blink_win.waiting_for_confirm:
+		failures.append("blink probe MessageWindow should be finished and waiting for confirm")
+	main_draw_count[0] = 0
+	cursor_draw_count[0] = 0
+	for _i in range(6):
+		blink_win._process(0.30)
+		await get_tree().process_frame
+	if main_draw_count[0] != 0:
+		failures.append("static waiting MessageWindow must not trigger main _draw() on pause-cursor blink frames (got %d)" % main_draw_count[0])
+	if blink_win._cursor_node != null and not blink_win._cursor_node.visible:
+		failures.append("pause cursor child node must stay visible while waiting for confirm")
+	if DisplayServer.get_name() != "headless" and cursor_draw_count[0] <= 0:
+		failures.append("pause cursor child node should redraw during blink frames")
+	blink_win.queue_free()
+
 	# 5. Off-screen render: the window rect must actually contain lit pixels. The dummy
 	# renderer that --headless selects has no textures at all, so the pixel assertion only
 	# runs when a real renderer is present (windowed run, or the gate's LWsmf_RENDER=1).

@@ -823,12 +823,108 @@ func run_suite() -> bool:
 	#     MountEpoch negative-cache invalidation, and WorkerThreadPool Mod prefetch safety.
 	_test_mod_try_read_image_and_epoch_cache(base, failures)
 
+	# 18. Bounded miss caches (1024 cap), duration-based OGG/MP3 byte estimate, LWSMF_* env precedence,
+	#     and UiSkin mod_fonts LRU disk cap.
+	_test_bounded_miss_and_font_caches(base, pack_path, failures)
+
 	if failures.is_empty():
 		print("ASSETDB_TEST_OK")
 		return true
 	for failure in failures:
 		print("ASSETDB_TEST_FAILED: ", failure)
 	return false
+
+
+func _test_bounded_miss_and_font_caches(base: String, pack_path: String, failures: Array[String]) -> void:
+	# Miss caches must remain capped at 1024 entries.
+	var miss_db := AssetDB.new(base, AssetDB.MemoryPolicy.new("desktop", 16384, 1.0, false))
+	var mod_probe := _StubModProbe.new()
+	miss_db.mod_vfs = mod_probe
+	for i in range(1100):
+		var key := "missing_%d" % i
+		AssetDB._record_capped_flag(miss_db._logged_misses, key)
+		AssetDB._record_capped_flag(miss_db._mod_tex_misses, key)
+	if miss_db._logged_misses.size() != AssetDB.MAX_MISS_CACHE_ENTRIES:
+		failures.append("_logged_misses must cap at %d (got %d)" % [AssetDB.MAX_MISS_CACHE_ENTRIES, miss_db._logged_misses.size()])
+	if miss_db._mod_tex_misses.size() != AssetDB.MAX_MISS_CACHE_ENTRIES:
+		failures.append("_mod_tex_misses must cap at %d (got %d)" % [AssetDB.MAX_MISS_CACHE_ENTRIES, miss_db._mod_tex_misses.size()])
+	if miss_db._logged_misses.has("missing_0") or not miss_db._logged_misses.has("missing_1099"):
+		failures.append("_logged_misses FIFO eviction must drop oldest entry and retain newest")
+
+	# OGG/MP3 byte estimation fallback when byte size is unknown.
+	var mp3_stream := AudioStreamMP3.new()
+	if AssetDB._audio_byte_size(mp3_stream, 0) < AssetDB.MIN_ESTIMATED_AUDIO_BYTES:
+		failures.append("unknown-size AudioStreamMP3 must estimate at least MIN_ESTIMATED_AUDIO_BYTES")
+	var ogg_stream := AudioStreamOggVorbis.new()
+	if AssetDB._audio_byte_size(ogg_stream, 0) < AssetDB.MIN_ESTIMATED_AUDIO_BYTES:
+		failures.append("unknown-size AudioStreamOggVorbis must estimate at least MIN_ESTIMATED_AUDIO_BYTES")
+	if AssetDB._audio_byte_size(mp3_stream, 1234) != 1234:
+		failures.append("_audio_byte_size must keep explicit positive fallback bytes")
+
+	# LWSMF_* env vars take precedence over legacy LWsmf_* fallbacks.
+	OS.set_environment("LWsmf_MEDIA_PAK", "/nonexistent/legacy.pak")
+	OS.set_environment("LWSMF_MEDIA_PAK", pack_path)
+	var upper_db := AssetDB.new(base)
+	OS.set_environment("LWSMF_MEDIA_PAK", "")
+	OS.set_environment("LWsmf_MEDIA_PAK", "")
+	if not upper_db.is_media_pack_open():
+		failures.append("AssetDB must prefer LWSMF_MEDIA_PAK over legacy LWsmf_MEDIA_PAK")
+	OS.set_environment("LWsmf_STRICT_FONT", "0")
+	OS.set_environment("LWSMF_STRICT_FONT", "1")
+	UiSkin.clear_strict_font_mode_override()
+	if not UiSkin.is_strict_font_mode():
+		failures.append("UiSkin must prefer LWSMF_STRICT_FONT over legacy LWsmf_STRICT_FONT")
+	OS.set_environment("LWSMF_STRICT_FONT", "")
+	OS.set_environment("LWsmf_STRICT_FONT", "1")
+	if not UiSkin.is_strict_font_mode():
+		failures.append("UiSkin must still fall back to legacy LWsmf_STRICT_FONT")
+	OS.set_environment("LWsmf_STRICT_FONT", "")
+
+	# UiSkin mod_fonts LRU cap: max 5 files and max byte budget.
+	var lru_dir := base.path_join("mod_font_lru_probe")
+	DirAccess.make_dir_recursive_absolute(lru_dir)
+	var payload := PackedByteArray()
+	payload.resize(2048)
+	payload.fill(0x5A)
+	for i in range(8):
+		var fp := lru_dir.path_join("font_%d.ttf" % i)
+		var fh := FileAccess.open(fp, FileAccess.WRITE)
+		if fh != null:
+			fh.store_buffer(payload)
+			fh.close()
+		var mf := FileAccess.open(fp + ".meta", FileAccess.WRITE)
+		if mf != null:
+			mf.store_string("%d:%d:%d" % [payload.size(), int(FileAccess.get_modified_time(fp)), 1000 + i])
+			mf.close()
+	UiSkin._prune_mod_font_cache(lru_dir, lru_dir.path_join("font_7.ttf"))
+	var kept_fonts: Array[String] = []
+	var d := DirAccess.open(lru_dir)
+	if d != null:
+		d.list_dir_begin()
+		var nm := d.get_next()
+		while not nm.is_empty():
+			if not d.current_is_dir() and nm.ends_with(".ttf"):
+				kept_fonts.append(nm)
+			nm = d.get_next()
+		d.list_dir_end()
+	kept_fonts.sort()
+	if kept_fonts != ["font_3.ttf", "font_4.ttf", "font_5.ttf", "font_6.ttf", "font_7.ttf"]:
+		failures.append("UiSkin mod_fonts LRU must keep latest 5 font files (got %s)" % str(kept_fonts))
+	if FileAccess.file_exists(lru_dir.path_join("font_0.ttf.meta")):
+		failures.append("UiSkin mod_fonts LRU must also remove paired .meta files")
+	UiSkin._prune_mod_font_cache(lru_dir, lru_dir.path_join("font_7.ttf"), 5, 4096)
+	var byte_kept: Array[String] = []
+	var d2 := DirAccess.open(lru_dir)
+	if d2 != null:
+		d2.list_dir_begin()
+		var nm2 := d2.get_next()
+		while not nm2.is_empty():
+			if not d2.current_is_dir() and nm2.ends_with(".ttf"):
+				byte_kept.append(nm2)
+			nm2 = d2.get_next()
+		d2.list_dir_end()
+	if byte_kept.size() != 2:
+		failures.append("UiSkin mod_fonts LRU must enforce byte cap (expected 2 x 2048 <= 4096, got %s)" % str(byte_kept))
 
 
 ## Minimal 16-bit mono PCM WAV so the loader has a real file to open.

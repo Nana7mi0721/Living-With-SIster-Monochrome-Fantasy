@@ -439,6 +439,14 @@ public partial class LanPeerDiscovery : RefCounted
             {
                 if (ct.IsCancellationRequested)
                     break;
+                try
+                {
+                    await Task.Delay(50, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
                 continue;
             }
 

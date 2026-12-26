@@ -1,10 +1,12 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 
 namespace Lwsmf.Core;
 
@@ -191,6 +193,7 @@ public sealed class ModVfs : IDisposable
         public string RootPath { get; init; } = "";
         public ZipArchive? Archive { get; init; }
         public List<WolfArchiveReader> WolfArchives { get; } = new();
+        public List<string> TempFiles { get; } = new();
         public object ReadLock { get; } = new();
         public bool HasScripts { get; set; }
         public bool EffectiveScripts { get; set; }
@@ -211,6 +214,9 @@ public sealed class ModVfs : IDisposable
                     wolf.Dispose();
                 WolfArchives.Clear();
                 Archive?.Dispose();
+                foreach (string tempPath in TempFiles)
+                    TryDeleteTempFile(tempPath);
+                TempFiles.Clear();
             }
         }
     }
@@ -220,6 +226,7 @@ public sealed class ModVfs : IDisposable
         public MountedSource Source { get; init; } = null!;
         public string LogicalPath { get; init; } = "";
         public string RawLocator { get; init; } = "";
+        public string CacheScope { get; init; } = "";
         public ZipArchiveEntry? ZipEntry { get; init; }
         public WolfArchiveReader? WolfArchive { get; init; }
         public WolfArchiveEntry? WolfEntry { get; init; }
@@ -227,6 +234,16 @@ public sealed class ModVfs : IDisposable
         public long SizeBytes { get; init; }
         public long LastWriteUtcTicks { get; init; }
     }
+
+    private readonly record struct ScriptHashCacheKey(
+        string SourceRoot,
+        bool IsZip,
+        string CacheScope,
+        string Locator,
+        long SizeBytes,
+        long LastWriteUtcTicks);
+
+    private const int MaxScriptHashCacheEntries = 512;
 
     private static readonly string[] KnownZipDirPrefixes =
     {
@@ -247,6 +264,8 @@ public sealed class ModVfs : IDisposable
     };
 
     private readonly object _gate = new();
+    private readonly object _scriptHashCacheGate = new();
+    private readonly Dictionary<ScriptHashCacheKey, byte[]> _scriptHashCache = new();
     private readonly List<MountedSource> _mounts = new();
     private readonly List<ModMountSummary> _summaries = new();
     private readonly List<string> _mountErrors = new();
@@ -260,8 +279,34 @@ public sealed class ModVfs : IDisposable
     private FileRecord? _primaryFont;
     private string _scriptProfileHash = "";
     private string _legacyScriptProfileHash = "";
-    private long _embeddedWolfMemoryBytes;
+    private long _embeddedWolfSpilledBytes;
+    private long _mountGeneration;
+    private long _scriptHashCacheHits;
+    private long _scriptHashCacheMisses;
     private bool _disposed;
+
+    internal long ScriptHashCacheHits => Interlocked.Read(ref _scriptHashCacheHits);
+    internal long ScriptHashCacheMisses => Interlocked.Read(ref _scriptHashCacheMisses);
+    internal int ScriptHashCacheCount
+    {
+        get { lock (_scriptHashCacheGate) return _scriptHashCache.Count; }
+    }
+
+    internal IReadOnlyList<string> GetNestedWolfTempPaths()
+    {
+        lock (_gate)
+        {
+            var paths = new List<string>();
+            foreach (MountedSource m in _mounts)
+            {
+                lock (m.ReadLock)
+                {
+                    paths.AddRange(m.TempFiles);
+                }
+            }
+            return paths;
+        }
+    }
 
     public int MountedModCount
     {
@@ -313,6 +358,10 @@ public sealed class ModVfs : IDisposable
             ClearUnsafe();
             _disposed = true;
         }
+        lock (_scriptHashCacheGate)
+        {
+            _scriptHashCache.Clear();
+        }
     }
 
     public void Close()
@@ -325,6 +374,8 @@ public sealed class ModVfs : IDisposable
 
     public void Mount(string modsDir, ModConfigFileDto config, bool skipAll = false)
     {
+        List<FileRecord> activeScriptRecords;
+        long gen;
         lock (_gate)
         {
             if (_disposed)
@@ -464,8 +515,25 @@ public sealed class ModVfs : IDisposable
                 }
             }
 
-            _scriptProfileHash = ComputeScriptProfileHashV2Unsafe();
-            _legacyScriptProfileHash = ComputeLegacyScriptProfileHashV1Unsafe();
+            activeScriptRecords = CollectActiveScriptRecordsUnsafe();
+            _legacyScriptProfileHash = ComputeLegacyScriptProfileHashV1Unsafe(activeScriptRecords);
+            _scriptProfileHash = "";
+            gen = Volatile.Read(ref _mountGeneration);
+        }
+
+        if (activeScriptRecords.Count == 0)
+            return;
+
+        // Compute content SHA-256 outside _gate so concurrent asset reads are not stalled.
+        string v2Hash = ComputeScriptProfileHashV2(activeScriptRecords, gen, out List<string>? hashErrors);
+        lock (_gate)
+        {
+            if (!_disposed && Volatile.Read(ref _mountGeneration) == gen)
+            {
+                _scriptProfileHash = v2Hash;
+                if (hashErrors != null && hashErrors.Count > 0)
+                    _mountErrors.AddRange(hashErrors);
+            }
         }
     }
 
@@ -1010,6 +1078,7 @@ public sealed class ModVfs : IDisposable
 
     private void ClearUnsafe()
     {
+        Interlocked.Increment(ref _mountGeneration);
         foreach (MountedSource mount in _mounts)
             mount.Dispose();
         _mounts.Clear();
@@ -1025,7 +1094,21 @@ public sealed class ModVfs : IDisposable
         _primaryFont = null;
         _scriptProfileHash = "";
         _legacyScriptProfileHash = "";
-        _embeddedWolfMemoryBytes = 0;
+        _embeddedWolfSpilledBytes = 0;
+    }
+
+    private static void TryDeleteTempFile(string tempPath)
+    {
+        if (string.IsNullOrEmpty(tempPath))
+            return;
+        try
+        {
+            if (File.Exists(tempPath))
+                File.Delete(tempPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
     }
 
     private bool TryMountSource(ModEntryDto entry, string fullSource, bool isZip, int rank, out MountedSource? mount, out string error)
@@ -1244,6 +1327,10 @@ public sealed class ModVfs : IDisposable
         }
 
         WolfArchiveReader? reader = null;
+        FileStream? tempFs = null;
+        string? tempPath = null;
+        long spilledBytes = 0;
+        bool ownedBySource = false;
         try
         {
             if (!source.IsZip)
@@ -1258,28 +1345,57 @@ public sealed class ModVfs : IDisposable
             }
             else
             {
-                long remainingBudget = MaxTotalEmbeddedWolfBytes - _embeddedWolfMemoryBytes;
+                long remainingBudget = MaxTotalEmbeddedWolfBytes - _embeddedWolfSpilledBytes;
                 if (remainingBudget <= 0 || wolfSizeBytes > remainingBudget)
                 {
-                    _mountErrors.Add($"{entry.SourcePath}/{logicalWolfPath}: embedded .wolf total memory budget ({MaxTotalEmbeddedWolfBytes} bytes) exceeded");
+                    _mountErrors.Add($"{entry.SourcePath}/{logicalWolfPath}: embedded .wolf total budget ({MaxTotalEmbeddedWolfBytes} bytes) exceeded");
                     return;
                 }
-                byte[]? wolfBytes;
-                lock (source.ReadLock)
+                long maxAllowed = Math.Min(MaxEmbeddedWolfBytes, remainingBudget);
+                tempPath = Path.Combine(Path.GetTempPath(), $"lwsmf_wolf_{Environment.ProcessId}_{Guid.NewGuid():N}.tmp");
+                FileOptions options = OperatingSystem.IsWindows() ? FileOptions.DeleteOnClose : FileOptions.None;
+                tempFs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, bufferSize: 65536, options);
+                byte[] copyBuf = ArrayPool<byte>.Shared.Rent(65536);
+                try
                 {
-                    ZipArchiveEntry? ze = zipEntry ?? source.Archive?.GetEntry(rawLocator);
-                    if (ze == null || ze.Length <= 0 || ze.Length > MaxEmbeddedWolfBytes || ze.Length > remainingBudget)
-                        return;
-                    using Stream zs = ze.Open();
-                    wolfBytes = ReadBoundedBytes(zs, (int)Math.Min(ze.Length, MaxInitialStreamBufferBytes), Math.Min(MaxEmbeddedWolfBytes, remainingBudget));
+                    lock (source.ReadLock)
+                    {
+                        ZipArchiveEntry? ze = zipEntry ?? source.Archive?.GetEntry(rawLocator);
+                        if (ze == null || ze.Length <= 0 || ze.Length > MaxEmbeddedWolfBytes || ze.Length > remainingBudget)
+                        {
+                            return;
+                        }
+                        using Stream zs = ze.Open();
+                        int n;
+                        while ((n = zs.Read(copyBuf, 0, Math.Min(copyBuf.Length, 65536))) > 0)
+                        {
+                            spilledBytes += n;
+                            if (spilledBytes > maxAllowed)
+                                throw new InvalidDataException($"embedded .wolf exceeds size limit ({maxAllowed} bytes)");
+                            tempFs.Write(copyBuf, 0, n);
+                        }
+                    }
                 }
-                if (wolfBytes == null || wolfBytes.Length == 0)
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(copyBuf);
+                }
+                if (spilledBytes <= 0)
                     return;
-                reader = WolfArchiveReader.OpenBytes(wolfBytes);
-                _embeddedWolfMemoryBytes += wolfBytes.Length;
+
+                tempFs.Flush(flushToDisk: false);
+                tempFs.Seek(0, SeekOrigin.Begin);
+                reader = WolfArchiveReader.OpenStream(tempFs, leaveOpen: false);
+                tempFs = null;
             }
 
             source.WolfArchives.Add(reader);
+            if (tempPath != null)
+            {
+                source.TempFiles.Add(tempPath);
+                _embeddedWolfSpilledBytes += spilledBytes;
+            }
+            ownedBySource = true;
             string virtualPrefix = StripExtension(logicalWolfPath);
             if (virtualPrefix.Length > 0)
             {
@@ -1314,6 +1430,7 @@ public sealed class ModVfs : IDisposable
                     Source = source,
                     LogicalPath = combined,
                     RawLocator = we.RelativePath,
+                    CacheScope = logicalWolfPath,
                     WolfArchive = reader,
                     WolfEntry = we,
                     Extension = ext,
@@ -1326,8 +1443,17 @@ public sealed class ModVfs : IDisposable
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or OverflowException)
         {
-            reader?.Dispose();
             _mountErrors.Add($"{entry.SourcePath}/{logicalWolfPath}: {ex.Message}");
+        }
+        finally
+        {
+            if (!ownedBySource)
+            {
+                reader?.Dispose();
+                tempFs?.Dispose();
+                if (tempPath != null)
+                    TryDeleteTempFile(tempPath);
+            }
         }
     }
 
@@ -1427,44 +1553,90 @@ public sealed class ModVfs : IDisposable
         }
     }
 
-    private string ComputeScriptProfileHashV2Unsafe()
+    private string ComputeScriptProfileHashV2(
+        List<FileRecord> activeScriptRecords,
+        long mountGen,
+        out List<string>? errors)
     {
-        List<FileRecord> activeScriptRecords = CollectActiveScriptRecordsUnsafe();
+        errors = null;
         if (activeScriptRecords.Count == 0)
             return "";
 
         using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        hasher.AppendData(Encoding.UTF8.GetBytes("lwsmf-script-profile-v2\n"));
+        hasher.AppendData("lwsmf-script-profile-v2\n"u8);
 
         Span<byte> sizeBuf = stackalloc byte[8];
         Span<byte> zeroByte = [0];
         foreach (FileRecord rec in activeScriptRecords)
         {
+            if (Volatile.Read(ref _mountGeneration) != mountGen)
+                return "";
+
             hasher.AppendData(Encoding.UTF8.GetBytes(rec.LogicalPath));
             hasher.AppendData(zeroByte);
             BinaryPrimitives.WriteInt64LittleEndian(sizeBuf, rec.SizeBytes);
             hasher.AppendData(sizeBuf);
 
-            byte[]? content = ReadRecordBytes(rec);
-            if (content != null)
+            byte[]? fileDigest = null;
+            bool canCache = rec.SizeBytes >= 0 && rec.LastWriteUtcTicks > 0;
+            ScriptHashCacheKey cacheKey = default;
+            if (canCache)
             {
-                byte[] fileDigest = SHA256.HashData(content);
+                cacheKey = new ScriptHashCacheKey(
+                    rec.Source.RootPath,
+                    rec.Source.IsZip,
+                    rec.CacheScope,
+                    rec.RawLocator,
+                    rec.SizeBytes,
+                    rec.LastWriteUtcTicks);
+                lock (_scriptHashCacheGate)
+                {
+                    if (_scriptHashCache.TryGetValue(cacheKey, out byte[]? cached))
+                    {
+                        fileDigest = cached;
+                        Interlocked.Increment(ref _scriptHashCacheHits);
+                    }
+                }
+            }
+
+            if (fileDigest == null)
+            {
+                byte[]? content = ReadRecordBytes(rec);
+                if (content != null)
+                {
+                    fileDigest = SHA256.HashData(content);
+                    Interlocked.Increment(ref _scriptHashCacheMisses);
+                    if (canCache)
+                    {
+                        lock (_scriptHashCacheGate)
+                        {
+                            if (_scriptHashCache.Count >= MaxScriptHashCacheEntries)
+                                _scriptHashCache.Clear();
+                            _scriptHashCache[cacheKey] = fileDigest;
+                        }
+                    }
+                }
+                else
+                {
+                    if (Volatile.Read(ref _mountGeneration) != mountGen)
+                        return "";
+                    errors ??= new List<string>();
+                    errors.Add($"ModVfs: failed to read script entry '{rec.LogicalPath}' while computing profile hash.");
+                }
+            }
+
+            if (fileDigest != null)
                 hasher.AppendData(fileDigest);
-            }
             else
-            {
-                _mountErrors.Add($"ModVfs: failed to read script entry '{rec.LogicalPath}' while computing profile hash.");
-                hasher.AppendData(Encoding.UTF8.GetBytes("<unreadable>"));
-            }
+                hasher.AppendData("<unreadable>"u8);
         }
 
         byte[] digest = hasher.GetHashAndReset();
         return Convert.ToHexString(digest, 0, 8).ToLowerInvariant();
     }
 
-    private string ComputeLegacyScriptProfileHashV1Unsafe()
+    private string ComputeLegacyScriptProfileHashV1Unsafe(List<FileRecord> activeScriptRecords)
     {
-        List<FileRecord> activeScriptRecords = CollectActiveScriptRecordsUnsafe();
         if (activeScriptRecords.Count == 0)
             return "";
 
@@ -1674,15 +1846,12 @@ public sealed class ModVfs : IDisposable
         {
             if (record.WolfArchive != null && record.WolfEntry != null)
             {
-                byte[] decoded = record.WolfArchive.ReadEntry(record.WolfEntry);
-                if (decoded.Length == 0 || decoded.Length > MaxEntryReadBytes)
-                    return false;
-                rented = rentBuffer(decoded.Length);
-                decoded.CopyTo(rented, 0);
-                buffer = rented;
-                length = decoded.Length;
-                rented = null;
-                return true;
+                return record.WolfArchive.TryReadEntryIntoBuffer(
+                    record.WolfEntry,
+                    rentBuffer,
+                    returnBuffer,
+                    out buffer,
+                    out length);
             }
 
             if (!record.Source.IsZip)
@@ -1711,29 +1880,46 @@ public sealed class ModVfs : IDisposable
                 if (entry == null || entry.Length <= 0 || entry.Length > MaxEntryReadBytes)
                     return false;
 
-                int initialCap = (int)Math.Min(entry.Length, MaxInitialStreamBufferBytes);
                 using Stream stream = entry.Open();
-                using var ms = new MemoryStream(initialCap);
-                byte[] chunk = new byte[16384];
-                long total = 0;
-                int n;
-                while ((n = stream.Read(chunk, 0, chunk.Length)) > 0)
+                byte[] poolBuf = ArrayPool<byte>.Shared.Rent(16384);
+                try
                 {
-                    total += n;
-                    if (total > MaxEntryReadBytes)
-                        return false;
-                    ms.Write(chunk, 0, n);
-                }
-                if (total <= 0)
-                    return false;
+                    int total = 0;
+                    while (true)
+                    {
+                        if (total >= poolBuf.Length)
+                        {
+                            long nextCapLong = Math.Min((long)poolBuf.Length * 2L, MaxEntryReadBytes);
+                            if (nextCapLong <= total)
+                                return false;
+                            byte[] grown = ArrayPool<byte>.Shared.Rent((int)nextCapLong);
+                            poolBuf.AsSpan(0, total).CopyTo(grown);
+                            ArrayPool<byte>.Shared.Return(poolBuf);
+                            poolBuf = grown;
+                        }
 
-                int finalLen = (int)total;
-                rented = rentBuffer(finalLen);
-                ms.GetBuffer().AsSpan(0, finalLen).CopyTo(rented);
-                buffer = rented;
-                length = finalLen;
-                rented = null;
-                return true;
+                        int remaining = (int)Math.Min(poolBuf.Length - total, MaxEntryReadBytes - total + 1);
+                        int n = stream.Read(poolBuf, total, remaining);
+                        if (n <= 0)
+                            break;
+                        total += n;
+                        if (total > MaxEntryReadBytes)
+                            return false;
+                    }
+                    if (total <= 0)
+                        return false;
+
+                    rented = rentBuffer(total);
+                    poolBuf.AsSpan(0, total).CopyTo(rented);
+                    buffer = rented;
+                    length = total;
+                    rented = null;
+                    return true;
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(poolBuf);
+                }
             }
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ObjectDisposedException or OverflowException)

@@ -2313,6 +2313,98 @@ public sealed class CoreCsTests
         Assert.Equal(0, vm.AutoKeysDeliveredCount);
     }
 
+    [Fact]
+    public void GameDatabase_Read_MatchesOverlayWantsTextPrecedence()
+    {
+        var db = GameDatabase.CreateFromContainers(cdata: null, data: null, sys: null, "test://db");
+
+        // Engine cell (CData 18, 97, 0) holds numeric 32; overlay writes text for the same key.
+        var numDest = new DbOp
+        {
+            Container = DbContainer.CData,
+            Direction = DbDirection.Read,
+            DbType = 18,
+            DataId = 97,
+            ItemId = 0,
+            Destination = 2_000_000
+        };
+        var strDest = new DbOp
+        {
+            Container = DbContainer.CData,
+            Direction = DbDirection.Read,
+            DbType = 18,
+            DataId = 97,
+            ItemId = 0,
+            Destination = 3_000_000
+        };
+        var textOverlay = new SavedDbOverlays
+        {
+            Texts = [new SavedDbTextCell { Container = (int)DbContainer.CData, Type = 18, Row = 97, Column = 0, Value = "overlay-text" }]
+        };
+        var textIndex = GameDatabase.OverlayIndex.Build(textOverlay);
+
+        db.Execute(new DbOp
+        {
+            Container = DbContainer.CData,
+            Direction = DbDirection.Write,
+            DbType = 18,
+            DataId = 97,
+            ItemId = 0,
+            Source = DbValue.FromString("overlay-text")
+        });
+
+        Assert.Equal(32, db.Read(numDest)!.Num);
+        Assert.Equal(32, db.ReadWithOverlay(numDest, textOverlay)!.Num);
+        Assert.Equal(32, db.ReadWithOverlayIndex(numDest, textIndex)!.Num);
+
+        Assert.Equal("overlay-text", db.Read(strDest)!.Str);
+        Assert.Equal("overlay-text", db.ReadWithOverlay(strDest, textOverlay)!.Str);
+        Assert.Equal("overlay-text", db.ReadWithOverlayIndex(strDest, textIndex)!.Str);
+
+        // Engine text cell (Data 18, 0, 24) holds window skin path; overlay writes numeric 42 for the same key.
+        var skinNumDest = new DbOp
+        {
+            Container = DbContainer.Data,
+            Direction = DbDirection.Read,
+            DbType = 18,
+            DataId = 0,
+            ItemId = 24,
+            Destination = 2_000_000
+        };
+        var skinStrDest = new DbOp
+        {
+            Container = DbContainer.Data,
+            Direction = DbDirection.Read,
+            DbType = 18,
+            DataId = 0,
+            ItemId = 24,
+            Destination = 3_000_000
+        };
+        var numOverlay = new SavedDbOverlays
+        {
+            Nums = [new SavedDbNumCell { Container = (int)DbContainer.Data, Type = 18, Row = 0, Column = 24, Value = 42 }]
+        };
+        var numIndex = GameDatabase.OverlayIndex.Build(numOverlay);
+
+        db.Execute(new DbOp
+        {
+            Container = DbContainer.Data,
+            Direction = DbDirection.Write,
+            DbType = 18,
+            DataId = 0,
+            ItemId = 24,
+            Source = DbValue.FromInt(42)
+        });
+
+        Assert.Equal(42, db.Read(skinNumDest)!.Num);
+        Assert.Equal(42, db.ReadWithOverlay(skinNumDest, numOverlay)!.Num);
+        Assert.Equal(42, db.ReadWithOverlayIndex(skinNumDest, numIndex)!.Num);
+
+        Assert.Equal("SystemFile/WindowBase.png", db.Read(skinStrDest)!.Str);
+        Assert.Equal("SystemFile/WindowBase.png", db.ReadWithOverlay(skinStrDest, numOverlay)!.Str);
+        Assert.Equal("SystemFile/WindowBase.png", db.ReadWithOverlayIndex(skinStrDest, numIndex)!.Str);
+    }
+
     private sealed class CallbackHost : NullHost
     {
         private readonly Func<SaveOp, int?> _onSaveLoad;

@@ -1515,4 +1515,410 @@ public sealed class ModVfsAndArchiveTests
             return false;
         }
     }
+
+    [Fact]
+    public void ModVfs_NestedWolfTempFile_ReadsWithoutDoubleCopyAndCleansUpOnClose()
+    {
+        string tmp = CreateTempDir("nested_wolf_tmp");
+        try
+        {
+            byte[] payload = new byte[128];
+            for (int i = 0; i < payload.Length; i++)
+                payload[i] = (byte)(i * 3 + 7);
+            byte[] wolfBytes = BuildMinimalUnencryptedV8Archive(
+                "wolf_img.png",
+                dataSize: (ulong)payload.Length,
+                pressDataSize: WolfArchiveReader.NoCompress,
+                huffPressDataSize: WolfArchiveReader.NoCompress,
+                dataPayload: payload,
+                huffmanKb: 0xFF);
+
+            string modZip = Path.Combine(tmp, "wolf_mod.zip");
+            using (var zip = ZipFile.Open(modZip, ZipArchiveMode.Create))
+            {
+                WriteZipEntry(zip, "Data/Picture.wolf", wolfBytes);
+            }
+
+            IReadOnlyList<string> tempPaths;
+            using (var vfs = new ModVfs())
+            {
+                vfs.Mount(tmp, new ModConfigFileDto
+                {
+                    Mods = [new() { Id = "wm", Name = "WolfMod", SourcePath = "wolf_mod.zip", Enabled = true, Order = 1 }],
+                });
+
+                tempPaths = vfs.GetNestedWolfTempPaths();
+                Assert.Single(tempPaths);
+                Assert.True(File.Exists(tempPaths[0]));
+
+                byte[]? direct = vfs.ReadBytes("Picture/wolf_img.png");
+                Assert.NotNull(direct);
+                Assert.Equal(payload, direct);
+
+                int rentCalls = 0;
+                int lastRented = 0;
+                bool ok = vfs.TryReadTextureBytes(
+                    "Picture/wolf_img.png",
+                    size =>
+                    {
+                        rentCalls++;
+                        lastRented = size;
+                        return new byte[size];
+                    },
+                    _ => { },
+                    out byte[]? buf,
+                    out int len,
+                    out _,
+                    out _);
+                Assert.True(ok);
+                Assert.NotNull(buf);
+                Assert.Equal(payload.Length, len);
+                Assert.Equal(1, rentCalls);
+                Assert.Equal(payload.Length, lastRented);
+                Assert.Equal(payload, buf![..len]);
+
+                vfs.Close();
+                Assert.Empty(vfs.GetNestedWolfTempPaths());
+                Assert.False(File.Exists(tempPaths[0]));
+            }
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void WolfArchiveReader_MultiKeyFallbackAndHuffmanDecode_PreserveOutputParity()
+    {
+        byte[] payload = Encoding.UTF8.GetBytes("hello-multi-key-wolf-archive-parity");
+        byte[] archive = BuildEncryptedV8Archive(
+            "secret.txt",
+            payload,
+            WolfArchiveReader.KeyV220,
+            cryptVersion: 0x0000);
+
+        using (var reader = WolfArchiveReader.OpenBytes(archive))
+        {
+            Assert.True(reader.IsEncrypted);
+            Assert.Single(reader.Entries);
+            byte[] read = reader.ReadEntry(reader.Entries[0]);
+            Assert.Equal(payload, read);
+
+            bool ok = reader.TryReadEntryIntoBuffer(
+                reader.Entries[0],
+                size => new byte[size],
+                _ => { },
+                out byte[]? buf,
+                out int len);
+            Assert.True(ok);
+            Assert.NotNull(buf);
+            Assert.Equal(payload.Length, len);
+            Assert.Equal(payload, buf![..len]);
+        }
+
+        byte[] huffInput = BuildEncodedHuffmanPayload("ABRACADABRA_HUFFMAN_PARITY"u8);
+        byte[] decoded1 = WolfArchiveReader.HuffmanDecode(huffInput);
+        byte[] decoded2 = WolfArchiveReader.HuffmanDecode(huffInput);
+        Assert.Equal("ABRACADABRA_HUFFMAN_PARITY"u8.ToArray(), decoded1);
+        Assert.Equal(decoded1, decoded2);
+
+        string godotRoot = FindGodotRoot();
+        string pakSrc = File.ReadAllText(Path.Combine(godotRoot, "presentation", "MediaPakReader.cs"));
+        Assert.Contains("private const int GodotReadChunkSize = 64 * 1024;", pakSrc, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void TextExpander_SinglePass_PreservesParityForFlatNestedAndBoundaryEscapes()
+    {
+        var prog = new Program { Id = 1, Title = "t", SelfBase = 0 };
+        var inst = new Instance { Program = prog };
+        inst.Self.Set(3, 77);
+        var vars = new Variables();
+        vars.Set(1, 42);
+        vars.SetStr(2, "Alice");
+        vars.SetSys(4, 9);
+        vars.SetStr(10, "\\v[1]");
+        vars.Set(11, 2);
+
+        string noEsc = "plain text with no escapes";
+        Assert.Same(noEsc, TextExpander.Expand(noEsc, inst, vars));
+
+        string flat = "\\c[2]Hi \\s[2] v=\\v[1] self=\\cself[3] sys=\\sys[4] db=\\udb[1:2:3]!";
+        string flatOut = TextExpander.Expand(flat, inst, vars, (k, t, r, c) => $"{k}-{t}-{r}-{c}");
+        Assert.Equal("\\c[2]Hi Alice v=42 self=77 sys=9 db=2-1-2-3!", flatOut);
+
+        Assert.Equal("\\42", TextExpander.Expand("\\\\v[1]", inst, vars));
+        Assert.Equal("Alice", TextExpander.Expand("\\s[\\v[11]]", inst, vars));
+        Assert.Equal("42", TextExpander.Expand("\\s[10]", inst, vars));
+
+        var many = new StringBuilder();
+        for (int i = 0; i < 70; i++)
+            many.Append("\\v[1],");
+        string manyOut = TextExpander.Expand(many.ToString(), inst, vars);
+        Assert.StartsWith("\\v[1],\\v[1],\\v[1],\\v[1],\\v[1],\\v[1],42,", manyOut, StringComparison.Ordinal);
+        Assert.EndsWith("42,", manyOut, StringComparison.Ordinal);
+
+        vars.SetStr(20, new string('X', TextExpander.MaxExpandedChars + 10));
+        string truncOut = TextExpander.Expand("A\\s[20]Z", inst, vars);
+        Assert.Equal(TextExpander.MaxExpandedChars, truncOut.Length);
+        Assert.StartsWith("AX", truncOut, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BattleWiring_ClearsMenuSelectionsAfterBattleEnds()
+    {
+        var store = new Dictionary<(int, int, int), int>();
+        DbValue? ReadCell(DbOp op) =>
+            store.TryGetValue((op.DbType, op.DataId, op.ItemId), out int v)
+                ? new DbValue(v)
+                : new DbValue(0);
+
+        var vm = new EventVm();
+        var wiring = new BattleWiring();
+        wiring.SetEnabled(false);
+
+        store[(18, 73, 0)] = 1;
+        vm.Vars.Set(BattleWiring.VarBattleActive, 1);
+        wiring.Tick(vm, ReadCell);
+
+        store[(BattleWiring.CmdListType, 1, 0)] = 1;
+        store[(BattleWiring.CmdListType, 1, 3)] = 26;
+        store[(18, 73, 0)] = 2;
+        Assert.Equal(1, wiring.HarvestMenuRegistrations(vm, ReadCell));
+        Assert.Single(wiring.MenuSelections);
+
+        vm.Vars.Set(BattleWiring.VarBattleActive, 0);
+        wiring.Tick(vm, ReadCell);
+        Assert.Empty(wiring.MenuSelections);
+        Assert.Equal(0, wiring.MenuQueueLength);
+
+        // Next battle harvests cleanly without carrying prior entries.
+        store[(18, 73, 0)] = 1;
+        vm.Vars.Set(BattleWiring.VarBattleActive, 1);
+        wiring.Tick(vm, ReadCell);
+        store[(BattleWiring.CmdListType, 1, 0)] = 1;
+        store[(BattleWiring.CmdListType, 1, 3)] = 99;
+        store[(18, 73, 0)] = 2;
+        Assert.Equal(1, wiring.HarvestMenuRegistrations(vm, ReadCell));
+        Assert.Single(wiring.MenuSelections);
+        Assert.Equal(99, wiring.MenuSelections[0].Skill);
+    }
+
+    [Fact]
+    public void ModVfs_ComputeScriptProfileHashV2_CachesAndInvalidatesOnChange()
+    {
+        string tmp = CreateTempDir("script_hash_cache");
+        try
+        {
+            string modDir = Path.Combine(tmp, "mod_a");
+            string cePath = Path.Combine(modDir, "Data", "BasicData", "CommonEvent.dat");
+            Directory.CreateDirectory(Path.GetDirectoryName(cePath)!);
+            File.WriteAllBytes(cePath, [1, 2, 3, 4, 5, 6, 7, 8]);
+            File.SetLastWriteTimeUtc(cePath, new DateTime(2026, 1, 10, 0, 0, 0, DateTimeKind.Utc));
+
+            var cfg = new ModConfigFileDto
+            {
+                Mods = [new() { Id = "mod_a", Name = "ModA", SourcePath = "mod_a", Enabled = true, Order = 1 }],
+            };
+
+            using var vfs = new ModVfs();
+            vfs.Mount(tmp, cfg);
+            string hash1 = vfs.ScriptProfileHash;
+            Assert.Equal(16, hash1.Length);
+            Assert.Equal(1, vfs.ScriptHashCacheMisses);
+            Assert.Equal(0, vfs.ScriptHashCacheHits);
+
+            // Remounting the unchanged entry hits the cache and keeps the exact hash.
+            vfs.Mount(tmp, cfg);
+            Assert.Equal(hash1, vfs.ScriptProfileHash);
+            Assert.Equal(1, vfs.ScriptHashCacheMisses);
+            Assert.Equal(1, vfs.ScriptHashCacheHits);
+
+            // Updating file content/mtime invalidates the cache entry and changes the hash.
+            File.WriteAllBytes(cePath, [9, 8, 7, 6, 5, 4, 3, 2, 1]);
+            File.SetLastWriteTimeUtc(cePath, new DateTime(2026, 1, 11, 0, 0, 0, DateTimeKind.Utc));
+            vfs.Mount(tmp, cfg);
+            string hash2 = vfs.ScriptProfileHash;
+            Assert.NotEqual(hash1, hash2);
+            Assert.Equal(2, vfs.ScriptHashCacheMisses);
+            Assert.Equal(1, vfs.ScriptHashCacheHits);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    private static byte[] BuildEncryptedV8Archive(string fileName, byte[] plainPayload, byte[] keyString, ushort cryptVersion)
+    {
+        byte[] globalKey = WolfArchiveReader.KeyCreateV8(keyString);
+        byte[] upper = Encoding.ASCII.GetBytes(fileName.ToUpperInvariant());
+        byte[] orig = Encoding.UTF8.GetBytes(fileName);
+        int alignedLen = ((Math.Max(upper.Length, orig.Length) + 1 + 3) / 4) * 4;
+        ushort pack = (ushort)(alignedLen / 4);
+        ushort parity = 0;
+        foreach (byte b in upper) parity = unchecked((ushort)(parity + b));
+
+        using var nameMs = new MemoryStream();
+        nameMs.Write(new byte[4], 0, 4);
+        ulong nameAddr = (ulong)nameMs.Position;
+        Span<byte> hdr4 = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt16LittleEndian(hdr4.Slice(0, 2), pack);
+        BinaryPrimitives.WriteUInt16LittleEndian(hdr4.Slice(2, 2), parity);
+        nameMs.Write(hdr4);
+        byte[] upperBlock = new byte[alignedLen];
+        Buffer.BlockCopy(upper, 0, upperBlock, 0, upper.Length);
+        nameMs.Write(upperBlock, 0, alignedLen);
+        byte[] origBlock = new byte[alignedLen];
+        Buffer.BlockCopy(orig, 0, origBlock, 0, orig.Length);
+        nameMs.Write(origBlock, 0, alignedLen);
+
+        ulong fileTableRel = (ulong)nameMs.Position;
+        using var headMs = new MemoryStream();
+        headMs.Write(nameMs.ToArray());
+        Span<byte> fh = stackalloc byte[72];
+        fh.Clear();
+        headMs.Write(fh);
+        fh.Clear();
+        BinaryPrimitives.WriteUInt64LittleEndian(fh.Slice(0, 8), nameAddr);
+        BinaryPrimitives.WriteUInt64LittleEndian(fh.Slice(8, 8), 0x20UL);
+        BinaryPrimitives.WriteUInt64LittleEndian(fh.Slice(40, 8), 0UL);
+        BinaryPrimitives.WriteUInt64LittleEndian(fh.Slice(48, 8), (ulong)plainPayload.Length);
+        BinaryPrimitives.WriteUInt64LittleEndian(fh.Slice(56, 8), WolfArchiveReader.NoCompress);
+        BinaryPrimitives.WriteUInt64LittleEndian(fh.Slice(64, 8), WolfArchiveReader.NoCompress);
+        headMs.Write(fh);
+
+        ulong dirTableRel = (ulong)headMs.Position;
+        Span<byte> dir = stackalloc byte[32];
+        dir.Clear();
+        BinaryPrimitives.WriteUInt64LittleEndian(dir.Slice(8, 8), ulong.MaxValue);
+        BinaryPrimitives.WriteUInt64LittleEndian(dir.Slice(16, 8), 1UL);
+        BinaryPrimitives.WriteUInt64LittleEndian(dir.Slice(24, 8), 72UL);
+        headMs.Write(dir);
+
+        byte[] headBytes = headMs.ToArray();
+        WolfArchiveReader.KeyConvV8(headBytes, globalKey, 0);
+
+        byte[] combinedKeySrc = new byte[keyString.Length + upper.Length];
+        Buffer.BlockCopy(keyString, 0, combinedKeySrc, 0, keyString.Length);
+        Buffer.BlockCopy(upper, 0, combinedKeySrc, keyString.Length, upper.Length);
+        byte[] perFileKey = WolfArchiveReader.KeyCreateV8(combinedKeySrc);
+
+        byte[] encPayload = (byte[])plainPayload.Clone();
+        WolfArchiveReader.KeyConvV8(encPayload, perFileKey, plainPayload.Length);
+
+        ulong nameTabStart = 64UL + (ulong)encPayload.Length;
+        byte[] darcHead = new byte[64];
+        BinaryPrimitives.WriteUInt16LittleEndian(darcHead.AsSpan(0, 2), WolfArchiveReader.MagicDx);
+        BinaryPrimitives.WriteUInt16LittleEndian(darcHead.AsSpan(2, 2), 8);
+        BinaryPrimitives.WriteUInt32LittleEndian(darcHead.AsSpan(4, 4), (uint)headBytes.Length);
+        BinaryPrimitives.WriteUInt64LittleEndian(darcHead.AsSpan(8, 8), 64UL);
+        BinaryPrimitives.WriteUInt64LittleEndian(darcHead.AsSpan(16, 8), nameTabStart);
+        BinaryPrimitives.WriteUInt64LittleEndian(darcHead.AsSpan(24, 8), fileTableRel);
+        BinaryPrimitives.WriteUInt64LittleEndian(darcHead.AsSpan(32, 8), dirTableRel);
+        BinaryPrimitives.WriteUInt32LittleEndian(darcHead.AsSpan(40, 4), 65001u);
+        BinaryPrimitives.WriteUInt32LittleEndian(darcHead.AsSpan(44, 4), WolfArchiveReader.FlagNoHeadPress | ((uint)cryptVersion << 16));
+        darcHead[48] = 0xFF;
+
+        using var outMs = new MemoryStream(64 + encPayload.Length + headBytes.Length);
+        outMs.Write(darcHead);
+        outMs.Write(encPayload);
+        outMs.Write(headBytes);
+        return outMs.ToArray();
+    }
+
+    private static byte[] BuildEncodedHuffmanPayload(ReadOnlySpan<byte> data)
+    {
+        ushort[] weights = new ushort[256];
+        foreach (byte b in data)
+            weights[b]++;
+
+        ulong[] nodeWeight = new ulong[511];
+        int[] parent = new int[511];
+        int[] child0 = new int[511];
+        int[] child1 = new int[511];
+        Array.Fill(parent, -1);
+        for (int i = 0; i < 256; i++) nodeWeight[i] = weights[i];
+        for (int nodeNum = 256; nodeNum < 511; nodeNum++)
+        {
+            int min1 = -1, min2 = -1;
+            for (int j = 0; j < nodeNum; j++)
+            {
+                if (parent[j] != -1) continue;
+                if (min1 == -1 || nodeWeight[min1] > nodeWeight[j]) { min2 = min1; min1 = j; }
+                else if (min2 == -1 || nodeWeight[min2] > nodeWeight[j]) { min2 = j; }
+            }
+            child0[nodeNum] = min1;
+            child1[nodeNum] = min2;
+            nodeWeight[nodeNum] = nodeWeight[min1] + nodeWeight[min2];
+            parent[min1] = nodeNum;
+            parent[min2] = nodeNum;
+        }
+
+        var headerBits = new List<int>(64 + 256 * 12);
+        void WriteHeaderMsb(uint val, int count)
+        {
+            for (int i = count - 1; i >= 0; i--)
+                headerBits.Add((int)((val >> i) & 1));
+        }
+
+        WriteHeaderMsb(15u, 6);
+        WriteHeaderMsb((uint)data.Length, 16);
+        WriteHeaderMsb(15u, 6);
+        WriteHeaderMsb(0u, 16);
+        for (int i = 0; i < 256; i++)
+        {
+            int diff = i == 0 ? weights[0] : weights[i] - weights[i - 1];
+            uint minus = diff < 0 ? 1u : 0u;
+            uint mag = (uint)Math.Abs(diff);
+            int bitNum = mag <= 3 ? 2 : mag <= 15 ? 4 : mag <= 63 ? 6 : mag <= 255 ? 8 : 16;
+            WriteHeaderMsb((uint)((bitNum / 2) - 1), 3);
+            WriteHeaderMsb(minus, 1);
+            WriteHeaderMsb(mag, bitNum);
+        }
+        while ((headerBits.Count & 7) != 0)
+            headerBits.Add(0);
+
+        var bodyBytes = new List<byte>();
+        int curByte = 0;
+        int bitPos = 0;
+        void WriteBodyLsb(int bit)
+        {
+            curByte |= (bit & 1) << bitPos;
+            bitPos++;
+            if (bitPos == 8)
+            {
+                bodyBytes.Add((byte)curByte);
+                curByte = 0;
+                bitPos = 0;
+            }
+        }
+
+        var path = new List<int>(32);
+        foreach (byte sym in data)
+        {
+            path.Clear();
+            int cur = sym;
+            while (cur != 510)
+            {
+                int p = parent[cur];
+                path.Add(child1[p] == cur ? 1 : 0);
+                cur = p;
+            }
+            for (int i = path.Count - 1; i >= 0; i--)
+                WriteBodyLsb(path[i]);
+        }
+        if (bitPos > 0)
+            bodyBytes.Add((byte)curByte);
+
+        byte[] result = new byte[(headerBits.Count / 8) + bodyBytes.Count];
+        for (int i = 0; i < headerBits.Count; i++)
+        {
+            if (headerBits[i] != 0)
+                result[i >> 3] |= (byte)(1 << (7 - (i & 7)));
+        }
+        bodyBytes.CopyTo(result, headerBits.Count / 8);
+        return result;
+    }
 }

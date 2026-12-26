@@ -2467,6 +2467,12 @@ func _on_session_map(map_id: int, leader_x: int, leader_y: int) -> void:
 	if not map_view.load_from_file(path, map_id):
 		status("map layer missing for map %d" % map_id)
 	map_view.set_leader_cell(Vector2i(leader_x, leader_y))
+	if assets != null:
+		assets.trim_buffer_pools()
+	if vm != null:
+		var vm_pak: Variant = vm.get("MediaPak")
+		if vm_pak != null and vm_pak.has_method("TrimBufferPool"):
+			vm_pak.call("TrimBufferPool")
 	_record_flight("MAP_CHANGE", "map=%d pos=%d,%d" % [map_id, leader_x, leader_y])
 	_prefetch_map_scene_textures(map_id)
 	status("map %d (%d,%d)" % [map_id, leader_x, leader_y])
@@ -3291,9 +3297,9 @@ static func redact_diagnostic_text(raw: String) -> String:
 	return _CrashFlightRecorder.redact_text(raw)
 
 
-func _record_flight(tag: String, detail: String = "") -> void:
+func _record_flight(tag: String, detail: String = "", flush: bool = true) -> void:
 	if flight_recorder != null:
-		flight_recorder.record(tag, detail, assets, true)
+		flight_recorder.record(tag, detail, assets, flush)
 
 
 func _on_large_texture_loaded(logical_path: String, decoded_bytes: int, dims: Vector2i) -> void:
@@ -3302,7 +3308,7 @@ func _on_large_texture_loaded(logical_path: String, decoded_bytes: int, dims: Ve
 		dims.x,
 		dims.y,
 		float(decoded_bytes) / (1024.0 * 1024.0),
-	])
+	], false)
 
 
 func _prefetch_map_scene_textures(_map_id: int) -> void:

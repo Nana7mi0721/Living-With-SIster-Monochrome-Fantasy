@@ -177,6 +177,22 @@ public sealed partial class EventVm
                 nameof(inst),
                 $"Restored instance id {inst.Id} is outside the valid range [1, {int.MaxValue - 1}].");
         }
+        if (inst.Wait.Kind is < WaitStateKind.None or > WaitStateKind.KeyInput)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(inst),
+                $"Restored instance wait kind {(int)inst.Wait.Kind} is outside the valid range [{(int)WaitStateKind.None}, {(int)WaitStateKind.KeyInput}].");
+        }
+        if (FindInstance(inst.Id) != null)
+        {
+            throw new InvalidOperationException(
+                $"Restored instance id {inst.Id} collides with an existing live instance.");
+        }
+        if (Instances.Count >= MaxInstances)
+        {
+            throw new InvalidOperationException(
+                $"Cannot restore instance {inst.Id}: instance limit ({MaxInstances}) reached.");
+        }
         Instances.Add(inst);
         if (inst.IsCommonEvent && inst.EventId == GameSpecificPatches.SaveUiCommonEventId) _saveUi131Count++;
         if (inst.Id >= _nextInstanceId) _nextInstanceId = inst.Id + 1;
@@ -760,6 +776,7 @@ public sealed partial class EventVm
     public int ReapFinished()
     {
         int woken = 0;
+        List<(Instance Inst, Instance? Parent)>? finished = null;
         for (int i = Instances.Count - 1; i >= 0; i--)
         {
             var inst = Instances[i];
@@ -776,20 +793,33 @@ public sealed partial class EventVm
                 PersistCommonSelf(inst, isForcedStop: false);
                 _enteredInstanceIds.Remove(inst.Id);
                 _autoKeysDelivered.Remove(inst.Id);
-                OnInstanceFinished?.Invoke(inst);
-
-                if (parent != null && parent.Wait.Kind == WaitStateKind.Child && parent.Wait.ChildId == inst.Id)
-                {
-                    parent.Wait.Clear();
-                    parent.JustResumedFromChild = true;
-                    woken++;
-                }
 
                 if (inst.IsCommonEvent
                     && inst.EventId == GameSpecificPatches.SaveUiCommonEventId
                     && _saveUi131Count > 0)
                     _saveUi131Count--;
                 RemoveInstanceAt(i);
+                finished ??= new List<(Instance, Instance?)>();
+                finished.Add((inst, parent));
+            }
+        }
+        if (finished != null)
+        {
+            for (int i = 0; i < finished.Count; i++)
+            {
+                var (inst, parent) = finished[i];
+                // Remove finished instances before invoking callbacks so re-entrant mutations cannot corrupt
+                // iteration, while keeping parent.Wait in Child state so observers still see the active caller.
+                OnInstanceFinished?.Invoke(inst);
+                if (parent != null
+                    && parent.Wait.Kind == WaitStateKind.Child
+                    && parent.Wait.ChildId == inst.Id
+                    && ReferenceEquals(FindInstance(parent.Id), parent))
+                {
+                    parent.Wait.Clear();
+                    parent.JustResumedFromChild = true;
+                    woken++;
+                }
             }
         }
         return woken;

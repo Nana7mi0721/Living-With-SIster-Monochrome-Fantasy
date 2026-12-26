@@ -952,6 +952,9 @@ public partial class SaveLoadTest : Node
         ngHarness.Session.AdvanceFrame();
         Check(ngHarness.Vm.Vm.Vars.Get(503) == 0 && ngHarness.Vm.Vm.Vars.Get(626) == 0,
             $"StartNewGameNow must skip System.json disk sync when ScriptedInput is true (got 503={ngHarness.Vm.Vm.Vars.Get(503)} 626={ngHarness.Vm.Vm.Vars.Get(626)})");
+        ngHarness.Session.StartTitle();
+        ngHarness.Vm.Vm.Vars.Set(503, 0);
+        ngHarness.Vm.Vm.Vars.Set(626, 0);
         ngHarness.Session.SetLiveInputMode(scripted: false);
         ngHarness.Session.QueueTeleport(0, 3, 0, 0, 0);
         ngHarness.Session.AdvanceFrame();
