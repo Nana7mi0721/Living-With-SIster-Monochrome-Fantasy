@@ -94,6 +94,31 @@ class MockAndroidImporter:
 		return next_local_export_result
 
 
+class MockTokenizedAndroidImporter:
+	extends MockAndroidImporter
+	signal save_exported_with_token(detail: String, token: int)
+	signal save_export_failed_with_token(reason: String, token: int)
+
+	func export_via_sharesheet_with_token(source_path: String, display_name: String, chooser_title: String, export_token: int) -> bool:
+		share_calls.append({
+			"source_path": source_path,
+			"display_name": display_name,
+			"chooser_title": chooser_title,
+			"token": export_token,
+			"existed": FileAccess.file_exists(source_path),
+		})
+		return next_share_result
+
+	func export_to_local_storage_with_token(source_path: String, display_name: String, export_token: int) -> bool:
+		local_export_calls.append({
+			"source_path": source_path,
+			"display_name": display_name,
+			"token": export_token,
+			"existed": FileAccess.file_exists(source_path),
+		})
+		return next_local_export_result
+
+
 class MockModsBridge:
 	extends Object
 	var import_calls: Array = []
@@ -2967,6 +2992,34 @@ func _test_transfer_and_modal_hardening(work_dir: String, failures: Array[String
 			if bool(bad_res.get("ok", false)):
 				failures.append("inspect_save_zip must reject local header vs central directory uncomp_size mismatch")
 
+	# Deflate bomb with forged small uncomp_size (both normal LFH and data-descriptor flags & 0x08)
+	# must be rejected via bounded streaming inflation without allocating the full expanded payload.
+	var bomb_plain := PackedByteArray()
+	bomb_plain.resize(40 * 1024 * 1024)
+	var bomb_zlib := bomb_plain.compress(FileAccess.COMPRESSION_DEFLATE)
+	var bomb_raw_deflate := bomb_zlib.slice(2, bomb_zlib.size() - 4)
+	var bomb_forged_zip := work_dir.path_join("deflate_forged_bomb.zip")
+	_write_bytes(bomb_forged_zip, _build_deflate_zip("save_01.json", bomb_raw_deflate, 128, _crc32(bomb_plain), false))
+	var bomb_forged_res := SaveTransferArchive.inspect_save_zip(bomb_forged_zip, save_dir, null)
+	if bool(bomb_forged_res.get("ok", false)):
+		failures.append("inspect_save_zip must reject Deflate ZIP bomb with forged small uncomp_size")
+
+	var bomb_dd_zip := work_dir.path_join("deflate_dd_bomb.zip")
+	_write_bytes(bomb_dd_zip, _build_deflate_zip("save_01.json", bomb_raw_deflate, 128, _crc32(bomb_plain), true))
+	var bomb_dd_res := SaveTransferArchive.inspect_save_zip(bomb_dd_zip, save_dir, null)
+	if bool(bomb_dd_res.get("ok", false)):
+		failures.append("inspect_save_zip must reject data-descriptor Deflate ZIP bomb with forged small uncomp_size")
+
+	# Valid Deflate ZIP with data-descriptor (flags & 0x08) must still inspect cleanly.
+	var legit_json := "{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"slot\":1,\"variables\":{},\"switches\":{}}".to_utf8_buffer()
+	var legit_zlib := legit_json.compress(FileAccess.COMPRESSION_DEFLATE)
+	var legit_raw_deflate := legit_zlib.slice(2, legit_zlib.size() - 4)
+	var legit_dd_zip := work_dir.path_join("deflate_dd_valid.zip")
+	_write_bytes(legit_dd_zip, _build_deflate_zip("save_01.json", legit_raw_deflate, legit_json.size(), _crc32(legit_json), true))
+	var legit_dd_res := SaveTransferArchive.inspect_save_zip(legit_dd_zip, save_dir, null)
+	if not bool(legit_dd_res.get("ok", false)):
+		failures.append("inspect_save_zip must accept valid Deflate ZIP with data-descriptor (got %s)" % str(legit_dd_res))
+
 	# Modals clamp within safe area, step back wizard views, and keep export tokens isolated.
 	var overlays = _PlayOverlays.new()
 	add_child(overlays)
@@ -3008,6 +3061,42 @@ func _test_transfer_and_modal_hardening(work_dir: String, failures: Array[String
 	if not DirAccess.dir_exists_absolute(new_dir) or not bool(overlays._android_export_state_snapshot().get("in_flight", false)):
 		failures.append("stale Android export callback must not disturb newer active export")
 	overlays._on_android_save_exported_for_token(11, "ok")
+
+	# Tokenized Android plugin signal wiring passes export_token and ignores stale callbacks over signals.
+	var tok_imp := MockTokenizedAndroidImporter.new()
+	overlays._android_feature_override = 1
+	overlays._ios_feature_override = 0
+	overlays._android_importer_override = tok_imp
+	var save_src := save_dir.path_join("save_01.json")
+	_write_bytes(save_src, "{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"slot\":1,\"variables\":{},\"switches\":{}}".to_utf8_buffer())
+	overlays._open_export_step2("single", 1)
+	overlays._on_export_format_chosen("native.json")
+	overlays._execute_android_sharesheet_export()
+	if tok_imp.share_calls.size() != 1 or int(tok_imp.share_calls[0].get("token", 0)) <= 0:
+		failures.append("tokenized sharesheet export must pass positive export_token (calls=%s)" % str(tok_imp.share_calls))
+	else:
+		var tok1 := int(tok_imp.share_calls[0].get("token", 0))
+		var dir1: String = overlays._android_export_temp_dir
+		overlays._retire_active_android_export(tok1)
+		overlays._execute_android_local_export()
+		if tok_imp.local_export_calls.size() != 1 or int(tok_imp.local_export_calls[0].get("token", 0)) <= tok1:
+			failures.append("tokenized local export must pass incremented export_token (calls=%s)" % str(tok_imp.local_export_calls))
+		else:
+			var tok2 := int(tok_imp.local_export_calls[0].get("token", 0))
+			var dir2: String = overlays._android_export_temp_dir
+			tok_imp.save_export_failed_with_token.emit("late failure", tok1)
+			if DirAccess.dir_exists_absolute(dir1):
+				failures.append("stale save_export_failed_with_token signal must clean retired export dir")
+			if not DirAccess.dir_exists_absolute(dir2) or not bool(overlays._android_export_state_snapshot().get("in_flight", false)):
+				failures.append("stale save_export_failed_with_token signal must not disturb active export")
+			tok_imp.save_exported_with_token.emit("saved ok", tok2)
+			if DirAccess.dir_exists_absolute(dir2) or bool(overlays._android_export_state_snapshot().get("in_flight", false)):
+				failures.append("matching save_exported_with_token signal must complete and clean active export")
+	overlays._disconnect_android_export_signals()
+	overlays._android_importer_override = null
+	overlays._android_feature_override = -1
+	overlays._ios_feature_override = -1
+	tok_imp.free()
 
 	# _reject_if_ios_picker_busy reports to _mods_status_label when requested for mods.
 	var mod_bridge := MockModsBridge.new()
@@ -3105,3 +3194,65 @@ func _create_file_link(link_path: String, target_path: String) -> bool:
 		return rc == 0
 	var posix_out: Array = []
 	return OS.execute("ln", ["-s", target_path, link_path], posix_out, true) == 0
+
+
+func _build_deflate_zip(entry_name: String, raw_deflate: PackedByteArray, declared_uncomp_size: int, crc: int, use_data_descriptor: bool) -> PackedByteArray:
+	var name_bytes := entry_name.to_utf8_buffer()
+	var flags := 0x0808 if use_data_descriptor else 0x0800
+	var lfh_crc := 0 if use_data_descriptor else crc
+	var lfh_comp := 0 if use_data_descriptor else raw_deflate.size()
+	var lfh_uncomp := 0 if use_data_descriptor else declared_uncomp_size
+
+	var body := PackedByteArray([0x50, 0x4B, 0x03, 0x04])
+	body.append_array(_u16le(20))
+	body.append_array(_u16le(flags))
+	body.append_array(_u16le(8))
+	body.append_array(_u16le(0))
+	body.append_array(_u16le(0))
+	body.append_array(_u32le(lfh_crc))
+	body.append_array(_u32le(lfh_comp))
+	body.append_array(_u32le(lfh_uncomp))
+	body.append_array(_u16le(name_bytes.size()))
+	body.append_array(_u16le(0))
+	body.append_array(name_bytes)
+	body.append_array(raw_deflate)
+	if use_data_descriptor:
+		body.append_array(PackedByteArray([0x50, 0x4B, 0x07, 0x08]))
+		body.append_array(_u32le(crc))
+		body.append_array(_u32le(raw_deflate.size()))
+		body.append_array(_u32le(declared_uncomp_size))
+
+	var cd_offset := body.size()
+	var cd := PackedByteArray([0x50, 0x4B, 0x01, 0x02])
+	cd.append_array(_u16le(20))
+	cd.append_array(_u16le(20))
+	cd.append_array(_u16le(flags))
+	cd.append_array(_u16le(8))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u32le(crc))
+	cd.append_array(_u32le(raw_deflate.size()))
+	cd.append_array(_u32le(declared_uncomp_size))
+	cd.append_array(_u16le(name_bytes.size()))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u16le(0))
+	cd.append_array(_u32le(0))
+	cd.append_array(_u32le(0))
+	cd.append_array(name_bytes)
+
+	var eocd := PackedByteArray([0x50, 0x4B, 0x05, 0x06])
+	eocd.append_array(_u16le(0))
+	eocd.append_array(_u16le(0))
+	eocd.append_array(_u16le(1))
+	eocd.append_array(_u16le(1))
+	eocd.append_array(_u32le(cd.size()))
+	eocd.append_array(_u32le(cd_offset))
+	eocd.append_array(_u16le(0))
+
+	var out := PackedByteArray()
+	out.append_array(body)
+	out.append_array(cd)
+	out.append_array(eocd)
+	return out

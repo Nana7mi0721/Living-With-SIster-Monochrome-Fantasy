@@ -1181,9 +1181,12 @@ public partial class LanSaveUploadServer : RefCounted
         long maxRequestBytesLimit = Interlocked.Read(ref _maxHttpRequestBytes);
         TimeSpan uploadTotalTimeout = TimeSpan.FromSeconds(
             maxRequestBytesLimit > DefaultMaxHttpRequestBytes ? 600 : MaxChunkedUploadTotalSeconds);
+        // Account bytes and advance idle activity strictly once at the bodyStream layer
+        // so slow-but-healthy large uploads are neither double-counted nor starved of TouchActivity.
         var throughputWatchdog = new LanUploadThroughputWatchdog(
             MinUploadThroughputWindowMs,
-            MinUploadThroughputBytesPerWindow);
+            MinUploadThroughputBytesPerWindow,
+            onWindowAdvanced: TouchActivity);
         using Stream bodyStream = isChunked
             ? new ChunkedHttpBodyStream(stream, initialBody, maxRequestBytesLimit, uploadTotalTimeout, throughputWatchdog)
             : new LanBoundedHttpBodyStream(stream, initialBody, contentLength, uploadTotalTimeout, throughputWatchdog);
@@ -1204,7 +1207,7 @@ public partial class LanSaveUploadServer : RefCounted
                 throw new UploadRejectException(leaseRes.RecommendedHttpStatus, leaseRes.RecommendedHttpReason, leaseRes.Error);
             }
 
-            var reader = new MultipartStreamReader(bodyStream, boundary, TouchActivity, throughputWatchdog);
+            var reader = new MultipartStreamReader(bodyStream, boundary, touchActivity: null, throughputWatchdog: null);
             if (!reader.MoveToFirstPart())
             {
                 throw new UploadRejectException(400, "Bad Request", "未解析到有效的 multipart 数据");

@@ -1290,6 +1290,7 @@ def _register_dispatched_run(
     started_utc = datetime.now(timezone.utc)
     dispatch_fn()
 
+    expected_branch = ref.removeprefix("refs/heads/") if ref is not None else None
     t0 = time.monotonic()
     while time.monotonic() - t0 < timeout_seconds:
         time.sleep(min(poll_interval, 5))
@@ -1298,7 +1299,7 @@ def _register_dispatched_run(
             rid = int(r["id"])
             if rid in existing_ids:
                 continue
-            if ref is not None and str(r.get("head_branch") or "") != ref:
+            if expected_branch is not None and str(r.get("head_branch") or "") != expected_branch:
                 continue
             created = _parse_iso_utc(str(r.get("created_at") or ""))
             if (created - started_utc).total_seconds() >= -30:

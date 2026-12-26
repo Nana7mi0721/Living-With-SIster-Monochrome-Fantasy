@@ -27,21 +27,36 @@ cleanup_gate() {
     return
   fi
   CLEANUP_DONE=1
-  local p
+  local p pgid_file pgid
+  local -a recorded_pgids=()
+  for pgid_file in "$ROOT_TEMP"/pgid_*; do
+    [ -f "$pgid_file" ] || continue
+    pgid="$(tr -d '[:space:]' < "$pgid_file" 2>/dev/null || true)"
+    case "$pgid" in
+      ''|*[!0-9]*) ;;
+      *) recorded_pgids+=("$pgid") ;;
+    esac
+  done
+  for pgid in "${recorded_pgids[@]+"${recorded_pgids[@]}"}"; do
+    kill -TERM -- "-$pgid" 2>/dev/null || kill -TERM "$pgid" 2>/dev/null || true
+  done
   for p in "${ACTIVE_PIDS[@]+"${ACTIVE_PIDS[@]}"}"; do
     if command -v pkill >/dev/null 2>&1; then
       pkill -TERM -P "$p" 2>/dev/null || true
     fi
-    kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true
+    kill -TERM "$p" 2>/dev/null || true
   done
-  if [ "${#ACTIVE_PIDS[@]}" -gt 0 ]; then
+  if [ "${#ACTIVE_PIDS[@]}" -gt 0 ] || [ "${#recorded_pgids[@]}" -gt 0 ]; then
     sleep 0.2
   fi
+  for pgid in "${recorded_pgids[@]+"${recorded_pgids[@]}"}"; do
+    kill -KILL -- "-$pgid" 2>/dev/null || kill -KILL "$pgid" 2>/dev/null || true
+  done
   for p in "${ACTIVE_PIDS[@]+"${ACTIVE_PIDS[@]}"}"; do
     if command -v pkill >/dev/null 2>&1; then
       pkill -KILL -P "$p" 2>/dev/null || true
     fi
-    kill -KILL -- "-$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true
+    kill -KILL "$p" 2>/dev/null || true
     wait "$p" 2>/dev/null || true
   done
   rm -rf "$ROOT_TEMP"
@@ -123,6 +138,21 @@ echo "[13/38] gdscript class cache"
   --mode import --timeout 60 --quiet \
   --log "$IMO/reports/gd_class_cache.log"
 
+# Wrap external commands inside a dedicated session/process group when setsid is available
+# so cleanup_gate and interrupt traps can terminate the full child tree without export -f.
+run_in_job_group() {
+  if [ -n "${LWSMF_JOB_PGID_FILE:-}" ] && command -v setsid >/dev/null 2>&1; then
+    local child_pid="" rc=0
+    setsid "$@" &
+    child_pid=$!
+    printf '%s\n' "$child_pid" > "$LWSMF_JOB_PGID_FILE"
+    wait "$child_pid" || rc=$?
+    rm -f "$LWSMF_JOB_PGID_FILE"
+    return "$rc"
+  fi
+  "$@"
+}
+
 run_godot_marker() {
   local label="$1"
   local scene="$2"
@@ -130,7 +160,7 @@ run_godot_marker() {
   local log="$4"
   local timeout_sec="${5:-60}"
   local t0=$SECONDS
-  if ! "$PYTHON" "$IMO/tools/run_godot_test.py" \
+  if ! run_in_job_group "$PYTHON" "$IMO/tools/run_godot_test.py" \
       --godot "$GODOT" --project "$IMO/godot" \
       --timeout "$timeout_sec" --quit-after 300 --quiet-pass \
       --marker "$marker" --log "$log" \
@@ -146,7 +176,7 @@ run_godot_marker() {
 job_m13_slot() {
   local slot="$1"
   local t0=$SECONDS
-  M13_SLOT="$slot" M13_DAYS=30 "$PYTHON" "$IMO/tools/run_godot_test.py" \
+  run_in_job_group env M13_SLOT="$slot" M13_DAYS=30 "$PYTHON" "$IMO/tools/run_godot_test.py" \
     --godot "$GODOT" --project "$IMO/godot" \
     --timeout 180 --quit-after 0 --quiet-pass \
     --marker "M13_MAINLINE_ENDINGS_TEST_OK slot=$slot" \
@@ -157,13 +187,13 @@ job_m13_slot() {
 
 job_35_m4_route() {
   local t0=$SECONDS
-  "$PYTHON" "$IMO/tools/run_godot_test.py" \
+  run_in_job_group "$PYTHON" "$IMO/tools/run_godot_test.py" \
     --godot "$GODOT" --project "$IMO/godot" \
     --timeout 90 --quit-after 300 --quiet-pass \
     --marker M4_FULL_ROUTE_TRACE_TEST_OK \
     --log "$IMO/reports/m4_full_route_test.log" \
     res://tests/M4FullRouteTraceTest.tscn
-  "$PYTHON" "$IMO/oracle/diff_route.py" \
+  run_in_job_group "$PYTHON" "$IMO/oracle/diff_route.py" \
     "$IMO/oracle/fixtures/m4_full_route_rust_trace.json.gz" \
     "$IMO/reports/csharp_m4_route_trace.json" \
     --report "$IMO/reports/m4_route_diff.json"
@@ -173,7 +203,7 @@ job_35_m4_route() {
   # ResumeOnChildReturn/parallel stepping/LoopVisualPainters all enabled) while the
   # compatibility switches remain disabled.
   local live_t0=$SECONDS
-  LWsmf_M4_LIVE_SEMANTICS=1 "$PYTHON" "$IMO/tools/run_godot_test.py" \
+  run_in_job_group env LWsmf_M4_LIVE_SEMANTICS=1 "$PYTHON" "$IMO/tools/run_godot_test.py" \
     --godot "$GODOT" --project "$IMO/godot" \
     --timeout 90 --quit-after 300 --quiet-pass \
     --marker M4_LIVE_SEMANTICS_TEST_OK \
@@ -184,13 +214,13 @@ job_35_m4_route() {
 
 job_27_main_route() {
   local t0=$SECONDS
-  "$PYTHON" "$IMO/tools/run_godot_test.py" \
+  run_in_job_group "$PYTHON" "$IMO/tools/run_godot_test.py" \
     --godot "$GODOT" --project "$IMO/godot" \
     --timeout 90 --quit-after 300 --quiet-pass \
     --marker ROUTE_TRACE_TEST_OK \
     --log "$IMO/reports/route_trace_test.log" \
     res://tests/RouteTraceTest.tscn
-  "$PYTHON" "$IMO/oracle/diff_route.py" \
+  run_in_job_group "$PYTHON" "$IMO/oracle/diff_route.py" \
     "$IMO/oracle/fixtures/main_route_rust_trace.json.gz" \
     "$IMO/reports/csharp_route_trace.json" \
     --report "$IMO/reports/route_trace_diff.json"
@@ -199,13 +229,13 @@ job_27_main_route() {
 
 job_19_oracle_step() {
   local t0=$SECONDS
-  "$PYTHON" "$IMO/tools/run_godot_test.py" \
+  run_in_job_group "$PYTHON" "$IMO/tools/run_godot_test.py" \
     --godot "$GODOT" --project "$IMO/godot" \
     --timeout 60 --quit-after 300 --quiet-pass \
     --marker ORACLE_STEP_TRACE_OK \
     --log "$IMO/reports/oracle_step_trace_test.log" \
     res://tests/OracleStepTraceTest.tscn
-  "$PYTHON" "$IMO/oracle/diff_trace.py" \
+  run_in_job_group "$PYTHON" "$IMO/oracle/diff_trace.py" \
     "$IMO/oracle/fixtures/samplemapa_event0_418_rust_trace.json" \
     "$IMO/reports/csharp_step_trace.json" \
     --report "$IMO/reports/step_trace_diff.json"
@@ -224,7 +254,7 @@ job_03_smoke() {
   do
     marker_args+=(--marker "$m")
   done
-  "$PYTHON" "$IMO/tools/run_godot_test.py" \
+  run_in_job_group "$PYTHON" "$IMO/tools/run_godot_test.py" \
     --godot "$GODOT" --project "$IMO/godot" \
     --timeout 60 --quit-after 300 --quiet-pass \
     "${marker_args[@]}" \
@@ -235,7 +265,7 @@ job_03_smoke() {
 
 job_04_save_import() {
   local t0=$SECONDS
-  "$PYTHON" "$IMO/tools/run_godot_test.py" \
+  run_in_job_group "$PYTHON" "$IMO/tools/run_godot_test.py" \
     --godot "$GODOT" --project "$IMO/godot" \
     --timeout 60 --quit-after 300 --quiet-pass \
     --marker SAVE_IMPORT_OK \
@@ -247,7 +277,7 @@ job_04_save_import() {
 
 job_05_trace_diff_cli() {
   local t0=$SECONDS
-  "$PYTHON" "$IMO/oracle/diff_trace.py" \
+  run_in_job_group "$PYTHON" "$IMO/oracle/diff_trace.py" \
     "$IMO/oracle/fixtures/ce42_reference_trace.json" \
     "$IMO/oracle/fixtures/ce42_reference_trace.json" \
     --report "$IMO/reports/trace_diff.json"
@@ -259,7 +289,7 @@ run_unified_gd_suite() {
   local suite_mode="$2"
   local log="$3"
   local t0=$SECONDS
-  if ! LWSMF_GD_SUITE="$suite_mode" "$PYTHON" "$IMO/tools/run_godot_test.py" \
+  if ! run_in_job_group env LWSMF_GD_SUITE="$suite_mode" "$PYTHON" "$IMO/tools/run_godot_test.py" \
       --godot "$GODOT" --project "$IMO/godot" \
       --timeout 180 --quit-after 0 --quiet-pass \
       --marker "UNIFIED_GD_TEST_RUNNER_OK" --log "$log" \
@@ -284,7 +314,7 @@ job_user_dir_lane() {
   fi
   if [ "${LWsmf_RENDER:-0}" = "1" ]; then
     local shot
-    LWsmf_RENDER=1 "$PYTHON" "$IMO/tools/run_godot_test.py" \
+    run_in_job_group env LWsmf_RENDER=1 "$PYTHON" "$IMO/tools/run_godot_test.py" \
       --godot "$GODOT" --project "$IMO/godot" \
       --user-dir "$ROOT_TEMP/render_dialog_user" \
       --timeout 60 --quit-after 300 --quiet-pass \
@@ -297,7 +327,7 @@ job_user_dir_lane() {
     echo "[17/38] DIALOG_DRAW_TEST_OK (windowed)"
 
     local shot_line shot_before shot_after
-    LWsmf_RENDER=1 "$PYTHON" "$IMO/tools/run_godot_test.py" \
+    run_in_job_group env LWsmf_RENDER=1 "$PYTHON" "$IMO/tools/run_godot_test.py" \
       --godot "$GODOT" --project "$IMO/godot" \
       --user-dir "$ROOT_TEMP/render_picture_user" \
       --timeout 60 --quit-after 300 --quiet-pass \
@@ -330,14 +360,31 @@ run_job_wrapper() {
   shift 2
   local job_save="$ROOT_TEMP/save_$idx"
   local job_log="$ROOT_TEMP/job_$idx.log"
+  local job_pgid_file="$ROOT_TEMP/pgid_$idx"
   mkdir -p "$job_save"
   local t0=$SECONDS rc=0
   # The job body must run outside any `if`/`||` context: bash disables `set -e` there, which
   # let a failing diff or grep in the middle of a job function be reported as success.
   set +e
-  ( set -e; LWsmf_SAVE_DIR="$job_save" "$@" ) > "$job_log" 2>&1
+  (
+    set -e
+    cleanup_job_pgid() {
+      local pgid=""
+      if [ -f "$job_pgid_file" ]; then
+        pgid="$(tr -d '[:space:]' < "$job_pgid_file" 2>/dev/null || true)"
+        case "$pgid" in
+          ''|*[!0-9]*) ;;
+          *) kill -TERM -- "-$pgid" 2>/dev/null || kill -TERM "$pgid" 2>/dev/null || true ;;
+        esac
+        rm -f "$job_pgid_file"
+      fi
+    }
+    trap cleanup_job_pgid INT TERM
+    LWsmf_SAVE_DIR="$job_save" LWSMF_JOB_PGID_FILE="$job_pgid_file" "$@"
+  ) > "$job_log" 2>&1
   rc=$?
   set -e
+  rm -f "$job_pgid_file"
   echo "$((SECONDS - t0)) $label" > "$ROOT_TEMP/time_$idx"
   if [ "$rc" -eq 0 ]; then
     cat "$job_log"
@@ -427,14 +474,7 @@ for i in "${!JOB_CMDS[@]}"; do
     reap_finished
   done
   IFS=$'\x1f' read -r -a cmd_parts <<< "${JOB_CMDS[$i]}"
-  if command -v setsid >/dev/null 2>&1; then
-    setsid bash -c '
-      set -euo pipefail
-      "$@"
-    ' _ run_job_wrapper "$i" "${JOB_LABELS[$i]}" "${cmd_parts[@]}" &
-  else
-    run_job_wrapper "$i" "${JOB_LABELS[$i]}" "${cmd_parts[@]}" &
-  fi
+  run_job_wrapper "$i" "${JOB_LABELS[$i]}" "${cmd_parts[@]}" &
   ACTIVE_PIDS+=("$!")
 done
 

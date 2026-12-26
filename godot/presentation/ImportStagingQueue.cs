@@ -3005,6 +3005,28 @@ public partial class ImportStagingQueue : RefCounted
         }
     }
 
+    public Godot.Collections.Dictionary InflateZipEntryBounded(
+        byte[] compressed,
+        int maxOutputBytes,
+        int expectedOutputBytes,
+        long expectedCrc32 = -1)
+    {
+        byte[] safeInput = compressed ?? Array.Empty<byte>();
+        bool ok = BoundedDeflateReader.TryInflateRawDeflate(
+            safeInput,
+            maxOutputBytes,
+            expectedOutputBytes,
+            expectedCrc32,
+            out byte[] data,
+            out string error);
+        return new Godot.Collections.Dictionary
+        {
+            ["ok"] = ok,
+            ["data"] = data,
+            ["error"] = error,
+        };
+    }
+
     private static void CleanupEmptyDir(string dirPath)
     {
         try

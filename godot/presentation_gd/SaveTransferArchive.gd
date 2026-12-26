@@ -3,11 +3,15 @@ extends RefCounted
 ## Cross-platform save archive validation, content-first inspection, transactional
 ## ZIP pack/unpack, URI staging, and atomic file writes.
 
+const _ImportStagingQueue := preload("res://presentation/ImportStagingQueue.cs")
+
 const SAVE_ARCHIVE_MAX_BYTES := 256 * 1024 * 1024
 const MOD_ARCHIVE_MAX_BYTES := 512 * 1024 * 1024
 const SAVE_ARCHIVE_MAX_CD_BYTES := 4 * 1024 * 1024
 const SAVE_ARCHIVE_MAX_ENTRIES := 256
 const SAVE_ARCHIVE_MAX_ENTRY_BYTES := 32 * 1024 * 1024
+const SAVE_ARCHIVE_MAX_DEFLATE_COMP_SLACK := 65536
+const SAVE_ARCHIVE_MAX_DEFLATE_RATIO := 1032
 const MAX_VISIBLE_SAVE_SLOTS := 32
 const URI_COPY_CHUNK_BYTES := 1024 * 1024
 const MAX_BACKUP_ARCHIVES := 5
@@ -811,12 +815,13 @@ static func _release_zip_snapshot(snap_path: String) -> void:
 		DirAccess.remove_absolute(snap_path)
 
 
-static func _read_zip_entry_checked(f: FileAccess, reader: ZIPReader, entry_name: String, meta: Dictionary, max_entry_bytes: int) -> Dictionary:
+static func _read_zip_entry_checked(f: FileAccess, entry_name: String, meta: Dictionary, max_entry_bytes: int, inflater: Object = null) -> Dictionary:
 	var declared_size := int(meta.get("uncomp_size", -1))
 	var comp_size := int(meta.get("comp_size", -1))
 	var method := int(meta.get("method", -1))
 	var data_offset := int(meta.get("data_offset", -1))
 	var cd_offset := int(meta.get("cd_offset", -1))
+	var expected_crc32 := int(meta.get("crc32", -1))
 	if declared_size < 0 or declared_size > max_entry_bytes:
 		return {"ok": false, "error": "单个文件超过 32 MiB 上限或目录不一致：%s" % _truncate_ui_name(entry_name)}
 	var data := PackedByteArray()
@@ -827,9 +832,26 @@ static func _read_zip_entry_checked(f: FileAccess, reader: ZIPReader, entry_name
 			f.seek(data_offset)
 			data = f.get_buffer(comp_size)
 	elif method == 8:
+		if comp_size < 0 or comp_size > max_entry_bytes + SAVE_ARCHIVE_MAX_DEFLATE_COMP_SLACK:
+			return {"ok": false, "error": "ZIP 条目压缩大小超出允许范围：%s" % _truncate_ui_name(entry_name)}
+		if data_offset < 0 or (cd_offset >= 0 and data_offset + comp_size > cd_offset):
+			return {"ok": false, "error": "ZIP 条目边界无效：%s" % _truncate_ui_name(entry_name)}
 		if declared_size == 0 and comp_size > 2:
 			return {"ok": false, "error": "检测到异常压缩条目：%s" % _truncate_ui_name(entry_name)}
-		data = reader.read_file(entry_name)
+		if declared_size > 0 and comp_size == 0:
+			return {"ok": false, "error": "检测到异常压缩条目：%s" % _truncate_ui_name(entry_name)}
+		f.seek(data_offset)
+		var comp_bytes := f.get_buffer(comp_size) if comp_size > 0 else PackedByteArray()
+		if comp_bytes.size() != comp_size:
+			return {"ok": false, "error": "读取 ZIP 压缩数据失败：%s" % _truncate_ui_name(entry_name)}
+		var helper: Object = inflater if inflater != null else _ImportStagingQueue.new()
+		if helper == null or not helper.has_method("InflateZipEntryBounded"):
+			return {"ok": false, "error": "ZIP 有界解压组件不可用：%s" % _truncate_ui_name(entry_name)}
+		var inflated: Dictionary = helper.call("InflateZipEntryBounded", comp_bytes, max_entry_bytes, declared_size, expected_crc32)
+		if not bool(inflated.get("ok", false)):
+			var err_msg := str(inflated.get("error", "ZIP 条目解压失败"))
+			return {"ok": false, "error": "%s：%s" % [err_msg, _truncate_ui_name(entry_name)]}
+		data = inflated.get("data", PackedByteArray())
 	else:
 		return {"ok": false, "error": "不支持的 ZIP 压缩方式：%s" % _truncate_ui_name(entry_name)}
 	if data.size() > max_entry_bytes:
@@ -991,8 +1013,10 @@ static func _preflight_zip_central_directory(zip_path: String) -> Dictionary:
 		var host_os := (version_made_by >> 8) & 0xFF
 		var flags := _u16le(cd_buf, pos + 8)
 		var comp_method := _u16le(cd_buf, pos + 10)
+		var cd_crc32 := _u32le(cd_buf, pos + 16)
 		var comp_size := _u32le(cd_buf, pos + 20)
 		var uncomp_size := _u32le(cd_buf, pos + 24)
+		var is_z64_entry := uncomp_size == 0xFFFFFFFF or comp_size == 0xFFFFFFFF
 		var name_len := _u16le(cd_buf, pos + 28)
 		var extra_len := _u16le(cd_buf, pos + 30)
 		var comment_len := _u16le(cd_buf, pos + 32)
@@ -1059,9 +1083,11 @@ static func _preflight_zip_central_directory(zip_path: String) -> Dictionary:
 			"entry_name": entry_name,
 			"flags": flags,
 			"comp_method": comp_method,
+			"crc32": cd_crc32,
 			"comp_size": comp_size,
 			"uncomp_size": uncomp_size,
 			"lfh_offset": lfh_offset,
+			"is_z64_entry": is_z64_entry,
 		})
 	if pos != cd_buf.size():
 		f.close()
@@ -1070,9 +1096,11 @@ static func _preflight_zip_central_directory(zip_path: String) -> Dictionary:
 		var entry_name: String = rec["entry_name"]
 		var flags: int = rec["flags"]
 		var comp_method: int = rec["comp_method"]
+		var cd_crc32: int = rec["crc32"]
 		var comp_size: int = rec["comp_size"]
 		var uncomp_size: int = rec["uncomp_size"]
 		var lfh_offset: int = rec["lfh_offset"]
+		var is_z64_entry: bool = bool(rec.get("is_z64_entry", false))
 		if (flags & 0x01) != 0:
 			f.close()
 			return {"ok": false, "error": "不支持加密的 ZIP 条目：%s" % _truncate_ui_name(entry_name)}
@@ -1082,9 +1110,19 @@ static func _preflight_zip_central_directory(zip_path: String) -> Dictionary:
 		if comp_size < 0 or comp_size > SAVE_ARCHIVE_MAX_BYTES:
 			f.close()
 			return {"ok": false, "error": "ZIP 条目压缩大小无效：%s" % _truncate_ui_name(entry_name)}
-		if uncomp_size == 0 and comp_method == 8 and comp_size > 2:
-			f.close()
-			return {"ok": false, "error": "检测到异常压缩条目：%s" % _truncate_ui_name(entry_name)}
+		if comp_method == 8:
+			if comp_size > SAVE_ARCHIVE_MAX_ENTRY_BYTES + SAVE_ARCHIVE_MAX_DEFLATE_COMP_SLACK:
+				f.close()
+				return {"ok": false, "error": "ZIP 条目压缩大小超出允许范围：%s" % _truncate_ui_name(entry_name)}
+			if uncomp_size == 0 and comp_size > 2:
+				f.close()
+				return {"ok": false, "error": "检测到异常压缩条目：%s" % _truncate_ui_name(entry_name)}
+			if uncomp_size > 0 and comp_size == 0:
+				f.close()
+				return {"ok": false, "error": "检测到异常压缩条目：%s" % _truncate_ui_name(entry_name)}
+			if uncomp_size > 1024 and comp_size > 0 and uncomp_size > comp_size * SAVE_ARCHIVE_MAX_DEFLATE_RATIO:
+				f.close()
+				return {"ok": false, "error": "检测到异常压缩比 ZIP 炸弹：%s" % _truncate_ui_name(entry_name)}
 		if lfh_offset < 0 or lfh_offset + 30 > cd_offset:
 			f.close()
 			return {"ok": false, "error": "ZIP 本地文件头偏移无效：%s" % _truncate_ui_name(entry_name)}
@@ -1095,6 +1133,7 @@ static func _preflight_zip_central_directory(zip_path: String) -> Dictionary:
 			return {"ok": false, "error": "ZIP 本地文件头签名无效：%s" % _truncate_ui_name(entry_name)}
 		var lfh_flags := _u16le(lfh, 6)
 		var lfh_method := _u16le(lfh, 8)
+		var lfh_crc32 := _u32le(lfh, 14)
 		var lfh_comp := _u32le(lfh, 18)
 		var lfh_uncomp := _u32le(lfh, 22)
 		var lfh_name_len := _u16le(lfh, 26)
@@ -1102,17 +1141,48 @@ static func _preflight_zip_central_directory(zip_path: String) -> Dictionary:
 		if lfh_method != comp_method:
 			f.close()
 			return {"ok": false, "error": "ZIP 本地头与中央目录不一致：%s" % _truncate_ui_name(entry_name)}
-		if (flags & 0x08) == 0 and (lfh_flags & 0x08) == 0:
+		if (flags & 0x08) != (lfh_flags & 0x08):
+			f.close()
+			return {"ok": false, "error": "ZIP 本地头与中央目录标志不一致：%s" % _truncate_ui_name(entry_name)}
+		var data_offset := lfh_offset + 30 + lfh_name_len + lfh_extra_len
+		if data_offset > cd_offset or comp_size > cd_offset - data_offset:
+			f.close()
+			return {"ok": false, "error": "ZIP 条目数据越界：%s" % _truncate_ui_name(entry_name)}
+		if (flags & 0x08) == 0:
+			if lfh_crc32 != cd_crc32:
+				f.close()
+				return {"ok": false, "error": "ZIP 本地头 CRC32 不一致：%s" % _truncate_ui_name(entry_name)}
 			if lfh_comp != 0xFFFFFFFF and lfh_comp != comp_size:
 				f.close()
 				return {"ok": false, "error": "ZIP 本地头压缩大小不一致：%s" % _truncate_ui_name(entry_name)}
 			if lfh_uncomp != 0xFFFFFFFF and lfh_uncomp != uncomp_size:
 				f.close()
 				return {"ok": false, "error": "ZIP 本地头解压大小不一致：%s" % _truncate_ui_name(entry_name)}
-		var data_offset := lfh_offset + 30 + lfh_name_len + lfh_extra_len
-		if data_offset > cd_offset or comp_size > cd_offset - data_offset:
-			f.close()
-			return {"ok": false, "error": "ZIP 条目数据越界：%s" % _truncate_ui_name(entry_name)}
+		else:
+			if (lfh_crc32 != 0 and lfh_crc32 != cd_crc32) \
+					or (lfh_comp != 0 and lfh_comp != 0xFFFFFFFF and lfh_comp != comp_size) \
+					or (lfh_uncomp != 0 and lfh_uncomp != 0xFFFFFFFF and lfh_uncomp != uncomp_size):
+				f.close()
+				return {"ok": false, "error": "ZIP 本地头数据描述符字段不一致：%s" % _truncate_ui_name(entry_name)}
+			var dd_offset := data_offset + comp_size
+			var dd_avail := cd_offset - dd_offset
+			var min_dd_bytes := 20 if is_z64_entry else 12
+			if dd_avail < min_dd_bytes:
+				f.close()
+				return {"ok": false, "error": "ZIP 数据描述符缺失或截断：%s" % _truncate_ui_name(entry_name)}
+			f.seek(dd_offset)
+			var dd_buf := f.get_buffer(mini(dd_avail, 24))
+			var has_dd_sig := dd_buf.size() >= 4 and dd_buf[0] == 0x50 and dd_buf[1] == 0x4B and dd_buf[2] == 0x07 and dd_buf[3] == 0x08
+			var dd_base := 4 if has_dd_sig else 0
+			if dd_buf.size() < dd_base + min_dd_bytes:
+				f.close()
+				return {"ok": false, "error": "ZIP 数据描述符截断：%s" % _truncate_ui_name(entry_name)}
+			var dd_crc := _u32le(dd_buf, dd_base)
+			var dd_comp := _u64le(dd_buf, dd_base + 4) if is_z64_entry else _u32le(dd_buf, dd_base + 4)
+			var dd_uncomp := _u64le(dd_buf, dd_base + 12) if is_z64_entry else _u32le(dd_buf, dd_base + 8)
+			if dd_crc != cd_crc32 or dd_comp != comp_size or dd_uncomp != uncomp_size:
+				f.close()
+				return {"ok": false, "error": "ZIP 数据描述符与中央目录不一致：%s" % _truncate_ui_name(entry_name)}
 		entry_meta[entry_name] = {
 			"uncomp_size": uncomp_size,
 			"comp_size": comp_size,
@@ -1120,6 +1190,7 @@ static func _preflight_zip_central_directory(zip_path: String) -> Dictionary:
 			"data_offset": data_offset,
 			"cd_offset": cd_offset,
 			"flags": flags,
+			"crc32": cd_crc32,
 		}
 	f.close()
 	return {"ok": true, "total_uncompressed": total_uncompressed, "entry_sizes": entry_sizes, "entry_meta": entry_meta}
@@ -1167,6 +1238,7 @@ static func _read_all_zip_entries_checked(zip_path: String, cd_check: Dictionary
 		return {"ok": false, "error": "压缩包内文件数量超过上限（256 项）"}
 	var cd_sizes: Dictionary = cd_check.get("entry_sizes", {})
 	var cd_meta: Dictionary = cd_check.get("entry_meta", {})
+	var inflater := _ImportStagingQueue.new()
 	var entry_bytes: Dictionary = {}
 	var total_uncompressed := 0
 	for entry_name in entries:
@@ -1184,7 +1256,7 @@ static func _read_all_zip_entries_checked(zip_path: String, cd_check: Dictionary
 		var leaf_lower := entry_name.replace("\\", "/").get_file().to_lower()
 		if leaf_lower == "config.rpgsave":
 			continue
-		var entry_read := _read_zip_entry_checked(raw_file, reader, entry_name, cd_meta.get(entry_name, {}), SAVE_ARCHIVE_MAX_ENTRY_BYTES)
+		var entry_read := _read_zip_entry_checked(raw_file, entry_name, cd_meta.get(entry_name, {}), SAVE_ARCHIVE_MAX_ENTRY_BYTES, inflater)
 		if not bool(entry_read.get("ok", false)):
 			reader.close()
 			raw_file.close()
@@ -2359,7 +2431,8 @@ static func apply_single_import_to_slot(inspect_info: Dictionary, path: String, 
 			if create_snapshot:
 				remove_dir_recursive(snap_dir)
 			return {"ok": false, "error": "无法打开压缩包", "imported": 0}
-		var save_read := _read_zip_entry_checked(raw_zip, reader, entry_name, cd_meta.get(entry_name, {}), SAVE_ARCHIVE_MAX_ENTRY_BYTES)
+		var inflater := _ImportStagingQueue.new()
+		var save_read := _read_zip_entry_checked(raw_zip, entry_name, cd_meta.get(entry_name, {}), SAVE_ARCHIVE_MAX_ENTRY_BYTES, inflater)
 		if not bool(save_read.get("ok", false)):
 			reader.close()
 			raw_zip.close()
@@ -2370,7 +2443,7 @@ static func apply_single_import_to_slot(inspect_info: Dictionary, path: String, 
 		var save_bytes: PackedByteArray = save_read["data"]
 		var thumb_bytes := PackedByteArray()
 		if not thumb_entry.is_empty():
-			var thumb_read := _read_zip_entry_checked(raw_zip, reader, thumb_entry, cd_meta.get(thumb_entry, {}), SAVE_ARCHIVE_MAX_ENTRY_BYTES)
+			var thumb_read := _read_zip_entry_checked(raw_zip, thumb_entry, cd_meta.get(thumb_entry, {}), SAVE_ARCHIVE_MAX_ENTRY_BYTES, inflater)
 			if bool(thumb_read.get("ok", false)):
 				thumb_bytes = thumb_read["data"]
 			else:
@@ -2379,7 +2452,7 @@ static func apply_single_import_to_slot(inspect_info: Dictionary, path: String, 
 		for z_entry in reader.get_files():
 			if not z_entry.ends_with("/") and is_valid_save_archive_entry(z_entry) \
 					and z_entry.replace("\\", "/").get_file().to_lower() == "global.rpgsave":
-				var g_read := _read_zip_entry_checked(raw_zip, reader, z_entry, cd_meta.get(z_entry, {}), SAVE_ARCHIVE_MAX_ENTRY_BYTES)
+				var g_read := _read_zip_entry_checked(raw_zip, z_entry, cd_meta.get(z_entry, {}), SAVE_ARCHIVE_MAX_ENTRY_BYTES, inflater)
 				if bool(g_read.get("ok", false)):
 					global_bytes = g_read["data"]
 				break

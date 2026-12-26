@@ -455,4 +455,61 @@ class AndroidExportAndSanitizerTest {
             sandbox.deleteRecursively()
         }
     }
+
+    @Test
+    fun exportTokenSignalRoutingAndPendingStorePreserveTokens() {
+        val sandbox = java.nio.file.Files.createTempDirectory("lwsmf_pending_token_").toFile()
+        try {
+            val storeFile = PendingLocalExportStore.storeFile(sandbox)
+            val tokenized = PendingLocalExport(
+                sourcePath = File(sandbox, "save_02.json").path,
+                safeName = "save_02.json",
+                mimeType = "application/json",
+                exportToken = 42,
+            )
+            PendingLocalExportStore.save(storeFile, tokenized)
+            val restored = PendingLocalExportStore.consume(storeFile)
+            assertEquals(tokenized, restored)
+            assertEquals(42, restored?.exportToken)
+
+            // Legacy JSON without export_token defaults cleanly to -1.
+            storeFile.writeText(
+                """{"source_path":"/cache/save_03.json","safe_name":"save_03.json","mime_type":"application/json"}""",
+            )
+            val legacy = PendingLocalExportStore.consume(storeFile)
+            assertEquals(-1, legacy?.exportToken)
+        } finally {
+            sandbox.deleteRecursively()
+        }
+
+        val okTok = AndroidExportHelpers.buildExportSignalEvent(
+            succeeded = true,
+            message = "已保存：/data/user/0/com.lwsmf.app/cache/save_01.json",
+            exportToken = 17,
+        )
+        assertEquals("save_exported_with_token", okTok.signalName)
+        assertTrue(okTok.tokenized)
+        assertEquals(17, okTok.exportToken)
+        assertFalse(okTok.message.contains("/data/user/0"))
+
+        val failTok = AndroidExportHelpers.buildExportSignalEvent(
+            succeeded = false,
+            message = "写入失败：/storage/emulated/0/Download/a.zip",
+            exportToken = 18,
+        )
+        assertEquals("save_export_failed_with_token", failTok.signalName)
+        assertTrue(failTok.tokenized)
+        assertEquals(18, failTok.exportToken)
+        assertFalse(failTok.message.contains("/storage/emulated/0"))
+
+        val okLegacy = AndroidExportHelpers.buildExportSignalEvent(true, "已保存", -1)
+        assertEquals("save_exported", okLegacy.signalName)
+        assertFalse(okLegacy.tokenized)
+        assertEquals(-1, okLegacy.exportToken)
+
+        val failLegacy = AndroidExportHelpers.buildExportSignalEvent(false, "已取消", 0)
+        assertEquals("save_export_failed", failLegacy.signalName)
+        assertFalse(failLegacy.tokenized)
+        assertEquals(-1, failLegacy.exportToken)
+    }
 }

@@ -849,8 +849,17 @@ def package_ios(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> int:
             run_step(["ditto", str(app_src), str(stage_dir / "Payload" / app_src.name)], cwd=repo_root, env=env)
 
             ipa_path = out_dir / f"LWSMF-{args.version}-ios-arm64.ipa"
-            ipa_path.unlink(missing_ok=True)
-            run_step(["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", "Payload", str(ipa_path)], cwd=stage_dir, env=env)
+            tmp_ipa = out_dir / f".{ipa_path.name}.{os.getpid()}.tmp"
+            tmp_ipa.unlink(missing_ok=True)
+            try:
+                run_step(
+                    ["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", "Payload", str(tmp_ipa)],
+                    cwd=stage_dir,
+                    env=env,
+                )
+                os.replace(tmp_ipa, ipa_path)
+            finally:
+                tmp_ipa.unlink(missing_ok=True)
             shutil.rmtree(stage_dir, ignore_errors=True)
             shutil.rmtree(derived_data, ignore_errors=True)
 

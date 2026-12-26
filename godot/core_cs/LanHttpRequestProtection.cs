@@ -231,17 +231,24 @@ internal sealed class LanUploadThroughputWatchdog
     private readonly long _windowMs;
     private readonly long _minBytesPerWindow;
     private readonly Func<long> _nowMs;
+    private readonly Action? _onWindowAdvanced;
     private long _windowStartMs;
     private long _bytesInWindow;
+
+    internal long TotalBytesRecorded { get; private set; }
+    internal long BytesInCurrentWindow => _bytesInWindow;
+    internal bool HasWindowAdvancedCallback => _onWindowAdvanced != null;
 
     internal LanUploadThroughputWatchdog(
         long windowMs = DefaultWindowMs,
         long minBytesPerWindow = DefaultMinBytesPerWindow,
-        Func<long>? nowMs = null)
+        Func<long>? nowMs = null,
+        Action? onWindowAdvanced = null)
     {
         _windowMs = Math.Max(1L, windowMs);
         _minBytesPerWindow = Math.Max(1L, minBytesPerWindow);
         _nowMs = nowMs ?? (() => Environment.TickCount64);
+        _onWindowAdvanced = onWindowAdvanced;
         _windowStartMs = _nowMs();
     }
 
@@ -251,6 +258,7 @@ internal sealed class LanUploadThroughputWatchdog
         if (bytesRead > 0)
         {
             _bytesInWindow += bytesRead;
+            TotalBytesRecorded += bytesRead;
         }
         long now = _nowMs();
         long elapsed = now - _windowStartMs;
@@ -265,6 +273,7 @@ internal sealed class LanUploadThroughputWatchdog
         _windowStartMs = now;
         _bytesInWindow = 0;
         windowAdvanced = true;
+        _onWindowAdvanced?.Invoke();
         return true;
     }
 
@@ -462,6 +471,7 @@ internal sealed class LanBoundedHttpBodyStream : Stream
             Buffer.BlockCopy(_initialBuffer, _initialPosition, buffer, offset, copy);
             _initialPosition += copy;
             _remaining -= copy;
+            _throughputWatchdog?.ThrowIfStalled(copy);
             return copy;
         }
 
@@ -501,6 +511,7 @@ internal sealed class LanBoundedHttpBodyStream : Stream
             _initialBuffer.AsMemory(_initialPosition, copy).CopyTo(buffer);
             _initialPosition += copy;
             _remaining -= copy;
+            _throughputWatchdog?.ThrowIfStalled(copy);
             return copy;
         }
 

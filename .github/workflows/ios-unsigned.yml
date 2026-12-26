@@ -229,7 +229,7 @@ jobs:
           gh_out = os.environ.get("GITHUB_OUTPUT", "").strip()
           if gh_out and artifact_head_sha:
               with open(gh_out, "a", encoding="utf-8") as fh:
-                  fh.write(f"template_head_sha={artifact_head_sha}\n")
+                  fh.write(f"head_sha={artifact_head_sha}\n")
           PY
           fi
           if [ ! -f dist/templates/ios/ios.zip ]; then
@@ -276,8 +276,10 @@ jobs:
               )
               gh_out = os.environ.get("GITHUB_OUTPUT", "").strip()
               if gh_out and head_sha:
-                  with open(gh_out, "a", encoding="utf-8") as fh:
-                      fh.write(f"head_sha={head_sha}\n")
+                  existing = Path(gh_out).read_text(encoding="utf-8") if Path(gh_out).is_file() else ""
+                  if not any(line.startswith("head_sha=") for line in existing.splitlines()):
+                      with open(gh_out, "a", encoding="utf-8") as fh:
+                          fh.write(f"head_sha={head_sha}\n")
           PY
 
       - name: Build engine-only unsigned IPA

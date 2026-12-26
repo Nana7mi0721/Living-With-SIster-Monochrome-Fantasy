@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
@@ -919,5 +920,166 @@ public sealed class LanAndStagingSecurityTests
             totalReadTimeout: TimeSpan.FromSeconds(5),
             throughputWatchdog: stalledWatchdog);
         Assert.Throws<IOException>(() => watched.Read(new byte[8], 0, 8));
+    }
+
+    [Fact]
+    public void LanUploadThroughputWatchdog_BodyStreamAccountsBytesOnceAndTriggersActivityAcrossWindows()
+    {
+        // Single-layer accounting: reading N bytes through LanBoundedHttpBodyStream records exactly N bytes
+        // (not 2N), and fails at minBytesPerWindow - 1 after the window expires.
+        long clock = 1_000;
+        int activityTouches = 0;
+        const int windowMs = 15_000;
+        const int minBytes = 64 * 1024;
+        var watchdog = new LanUploadThroughputWatchdog(
+            windowMs: windowMs,
+            minBytesPerWindow: minBytes,
+            nowMs: () => clock,
+            onWindowAdvanced: () => activityTouches++);
+
+        byte[] initialChunk = new byte[1024];
+        byte[] innerPayload = new byte[minBytes - 1 - initialChunk.Length];
+        using (var inner = new MemoryStream(innerPayload))
+        using (var body = new LanBoundedHttpBodyStream(
+            inner,
+            new ArraySegment<byte>(initialChunk),
+            contentLength: initialChunk.Length + innerPayload.Length,
+            totalReadTimeout: TimeSpan.FromMinutes(10),
+            throughputWatchdog: watchdog))
+        {
+            byte[] buf = new byte[4096];
+            int total = 0;
+            int read;
+            while ((read = body.Read(buf, 0, buf.Length)) > 0)
+            {
+                total += read;
+            }
+            Assert.Equal(minBytes - 1, total);
+            Assert.Equal(minBytes - 1, watchdog.TotalBytesRecorded);
+            Assert.Equal(minBytes - 1, watchdog.BytesInCurrentWindow);
+            Assert.Equal(0, activityTouches);
+        }
+
+        // Advancing past one window with minBytes - 1 recorded must stall (would pass if double-counted).
+        clock += windowMs;
+        Assert.False(watchdog.RecordBytesAndCheck(0, out _));
+        Assert.Equal(0, activityTouches);
+
+        // Slow-but-valid upload spanning 25 x 15 s = 375 s (> 300 s idle timeout) triggers TouchActivity
+        // on every window advance and never gets killed prematurely.
+        long longClock = 10_000;
+        int longTouches = 0;
+        var longWatchdog = new LanUploadThroughputWatchdog(
+            windowMs: windowMs,
+            minBytesPerWindow: minBytes,
+            nowMs: () => longClock,
+            onWindowAdvanced: () => longTouches++);
+        const int windows = 25;
+        byte[] largeBody = new byte[(windows + 1) * minBytes];
+        using (var inner = new MemoryStream(largeBody))
+        using (var body = new LanBoundedHttpBodyStream(
+            inner,
+            ArraySegment<byte>.Empty,
+            contentLength: largeBody.Length,
+            totalReadTimeout: TimeSpan.FromMinutes(10),
+            throughputWatchdog: longWatchdog))
+        {
+            byte[] buf = new byte[minBytes];
+            for (int w = 0; w < windows; w++)
+            {
+                Assert.Equal(minBytes, body.Read(buf, 0, minBytes));
+                longClock += windowMs;
+            }
+            // One final read after the 25th window triggers the 25th window advance.
+            Assert.Equal(minBytes, body.Read(buf, 0, minBytes));
+        }
+        Assert.Equal((long)(windows + 1) * minBytes, longWatchdog.TotalBytesRecorded);
+        Assert.Equal(windows, longTouches);
+
+        // Verify LanSaveUploadServer wires onWindowAdvanced: TouchActivity and does not double-wire MultipartStreamReader.
+        string godotRoot = FindGodotRoot();
+        string serverSrc = File.ReadAllText(Path.Combine(godotRoot, "presentation", "LanSaveUploadServer.cs"));
+        Assert.Contains("onWindowAdvanced: TouchActivity", serverSrc, StringComparison.Ordinal);
+        Assert.Contains("new MultipartStreamReader(bodyStream, boundary, touchActivity: null, throughputWatchdog: null)", serverSrc, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BoundedDeflateReader_InflatesValidPayloadAndAbortsForgedBombsWithoutUnboundedAllocation()
+    {
+        static byte[] RawDeflate(byte[] raw)
+        {
+            using var ms = new MemoryStream();
+            using (var ds = new DeflateStream(ms, CompressionLevel.SmallestSize, leaveOpen: true))
+            {
+                ds.Write(raw, 0, raw.Length);
+            }
+            return ms.ToArray();
+        }
+
+        byte[] sample = System.Text.Encoding.UTF8.GetBytes("{\"schema\":\"lwsmf.save\",\"slot\":1}");
+        byte[] compressedSample = RawDeflate(sample);
+        uint sampleCrc = BoundedDeflateReader.ComputeCrc32(sample);
+
+        Assert.True(BoundedDeflateReader.TryInflateRawDeflate(
+            compressedSample,
+            maxOutputBytes: 1024,
+            expectedOutputBytes: sample.Length,
+            expectedCrc32: sampleCrc,
+            out byte[] inflated,
+            out string err));
+        Assert.Equal("", err);
+        Assert.Equal(sample, inflated);
+
+        // CRC-32 mismatch must be rejected.
+        Assert.False(BoundedDeflateReader.TryInflateRawDeflate(
+            compressedSample,
+            maxOutputBytes: 1024,
+            expectedOutputBytes: sample.Length,
+            expectedCrc32: sampleCrc ^ 1u,
+            out _,
+            out _));
+
+        // Forged larger expected length must be rejected.
+        Assert.False(BoundedDeflateReader.TryInflateRawDeflate(
+            compressedSample,
+            maxOutputBytes: 1024,
+            expectedOutputBytes: sample.Length + 5,
+            expectedCrc32: sampleCrc,
+            out _,
+            out _));
+
+        // 48 MiB zero bomb compresses to ~48 KiB; forged expectedOutputBytes=128 or maxOutputBytes=1 MiB must abort immediately.
+        byte[] bombRaw = new byte[48 * 1024 * 1024];
+        byte[] bombDeflate = RawDeflate(bombRaw);
+        Assert.True(bombDeflate.Length < 256 * 1024);
+
+        Assert.False(BoundedDeflateReader.TryInflateRawDeflate(
+            bombDeflate,
+            maxOutputBytes: 32 * 1024 * 1024,
+            expectedOutputBytes: 128,
+            expectedCrc32: -1,
+            out byte[] forgedOut,
+            out string forgedErr));
+        Assert.Empty(forgedOut);
+        Assert.NotEmpty(forgedErr);
+
+        Assert.False(BoundedDeflateReader.TryInflateRawDeflate(
+            bombDeflate,
+            maxOutputBytes: 1024 * 1024,
+            expectedOutputBytes: -1,
+            expectedCrc32: -1,
+            out byte[] cappedOut,
+            out string cappedErr));
+        Assert.Empty(cappedOut);
+        Assert.NotEmpty(cappedErr);
+
+        // Corrupt deflate stream must fail cleanly without throwing.
+        Assert.False(BoundedDeflateReader.TryInflateRawDeflate(
+            new byte[] { 0xFF, 0xFF, 0xFF, 0xFF },
+            maxOutputBytes: 1024,
+            expectedOutputBytes: -1,
+            expectedCrc32: -1,
+            out _,
+            out _));
     }
 }

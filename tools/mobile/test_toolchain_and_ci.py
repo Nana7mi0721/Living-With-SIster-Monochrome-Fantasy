@@ -6,11 +6,13 @@ import http.server
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -909,6 +911,109 @@ class ToolchainAndCiTest(unittest.TestCase):
         self.assertIn('"$IS_DRAFT" != "true"', rel_wf)
         self.assertIn('"$ALLOW_PUBLISHED_OVERWRITE" != "true"', rel_wf)
         self.assertIn("Refusing to overwrite already-published Release", rel_wf)
+        self.assertNotIn("template_head_sha=", ios_wf)
+
+    def test_godot_check_setsid_runs_wrapper_in_shell_and_isolates_children(self) -> None:
+        script = (REPO_ROOT / "tools/godot_check.sh").read_text(encoding="utf-8")
+        self.assertNotIn("setsid bash -c", script)
+        self.assertIn("run_in_job_group()", script)
+        self.assertIn("LWSMF_JOB_PGID_FILE", script)
+        self.assertIn('run_job_wrapper "$i" "${JOB_LABELS[$i]}" "${cmd_parts[@]}" &', script)
+
+        bash_bin = shutil.which("bash")
+        if not bash_bin:
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shim_dir = root / "bin"
+            shim_dir.mkdir()
+            # Simulate a POSIX host where setsid exists on PATH; invoking unexported bash functions
+            # through setsid would exit 127, whereas run_in_job_group wraps only external commands.
+            setsid_shim = shim_dir / "setsid"
+            setsid_shim.write_text('#!/usr/bin/env bash\nexec "$@"\n', encoding="utf-8")
+            setsid_shim.chmod(0o755)
+            probe = root / "probe.sh"
+            probe.write_text(
+                "\n".join(
+                    [
+                        "set -euo pipefail",
+                        f'ROOT_TEMP="{root.as_posix()}/rt"',
+                        'mkdir -p "$ROOT_TEMP"',
+                        "run_in_job_group() {",
+                        '  if [ -n "${LWSMF_JOB_PGID_FILE:-}" ] && command -v setsid >/dev/null 2>&1; then',
+                        '    local child_pid="" rc=0',
+                        '    setsid "$@" &',
+                        '    child_pid=$!',
+                        '    printf "%s\\n" "$child_pid" > "$LWSMF_JOB_PGID_FILE"',
+                        '    wait "$child_pid" || rc=$?',
+                        '    rm -f "$LWSMF_JOB_PGID_FILE"',
+                        '    return "$rc"',
+                        "  fi",
+                        '  "$@"',
+                        "}",
+                        "sample_job() {",
+                        '  run_in_job_group env PROBE_VAL=ok true',
+                        "}",
+                        "run_job_wrapper() {",
+                        '  local idx="$1" label="$2"; shift 2',
+                        '  local job_pgid_file="$ROOT_TEMP/pgid_$idx"',
+                        '  ( set -e; LWSMF_JOB_PGID_FILE="$job_pgid_file" "$@" )',
+                        "}",
+                        'run_job_wrapper 0 "probe" sample_job &',
+                        "wait $!",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["PATH"] = f"{shim_dir}{os.pathsep}{env.get('PATH', '')}"
+            proc = subprocess.run([bash_bin, probe.as_posix()], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr} stdout={proc.stdout}")
+
+    def test_ios_packaging_atomicity_and_ref_prefix_stripping(self) -> None:
+        ios_packager_src = (REPO_ROOT / "tools/release/ios_packager.py").read_text(encoding="utf-8")
+        self.assertIn("os.replace(tmp_ipa, ipa_path)", ios_packager_src)
+        self.assertIn("tmp_ipa.unlink(missing_ok=True)", ios_packager_src)
+
+        ios_inject_src = (REPO_ROOT / "tools/mobile/ios_inject_data.py").read_text(encoding="utf-8")
+        self.assertIn('tempfile.mkdtemp(prefix="lwsmf-ios-pak-", dir=str(destination.parent))', ios_inject_src)
+
+        # _register_dispatched_run must match refs/heads/<branch> against GitHub's head_branch.
+        created = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        class FakeClient:
+            repo = "owner/repo"
+
+            def __init__(self) -> None:
+                self._calls = 0
+
+            def canonicalize_repo(self) -> None:
+                pass
+
+            def list_workflow_runs(self, workflow: str, event: str = "", per_page: int = 10) -> list[dict]:
+                self._calls += 1
+                if self._calls == 1:
+                    return []
+                return [
+                    {
+                        "id": 9901,
+                        "head_branch": "master",
+                        "created_at": created,
+                        "html_url": "https://github.com/owner/repo/actions/runs/9901",
+                    }
+                ]
+
+        rid, url, _ = github_ios_ci._register_dispatched_run(
+            FakeClient(),  # type: ignore[arg-type]
+            "ios-unsigned.yml",
+            ref="refs/heads/master",
+            dispatch_fn=lambda: None,
+            poll_interval=0,
+            timeout_seconds=5,
+        )
+        self.assertEqual(rid, 9901)
+        self.assertIn("9901", url)
 
 
 if __name__ == "__main__":

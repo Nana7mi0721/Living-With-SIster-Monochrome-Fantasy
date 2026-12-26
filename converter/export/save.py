@@ -64,8 +64,8 @@ def skip_object(r: Reader):
         _check_count(r, c, 3, "route")
         for _ in range(c):
             r.u8()
-            n1 = r.u8(); [r.u32() for _ in range(n1)]
-            n2 = r.u8(); [r.u8() for _ in range(n2)]
+            n1 = r.u8(); r.skip(n1 * 4)
+            n2 = r.u8(); r.skip(n2)
     for _ in range(6): r.u16()
     for _ in range(3): r.u8()
     c = r.u32()
@@ -152,16 +152,19 @@ def import_save_file(path: str, slot_index: int) -> dict:
     r.u8(); r.u32(); r.u32(); r.u32()
 
     r.u32(); r.u32(); r.u8()
-    c = r.u32(); _check_count(r, c, 4, "part2 list"); [r.mem_data(4) for _ in range(c)]
-    c = r.u32(); _check_count(r, c, 4, "part2 u32s"); [r.u32() for _ in range(c)]
+    c = r.u32(); _check_count(r, c, 4, "part2 list")
+    for _ in range(c):
+        r.mem_data(4)
+    c = r.u32(); _check_count(r, c, 4, "part2 u32s")
+    r.skip(c * 4)
     for _ in range(5): r.u32()
     for _ in range(6): r.u32()
     r.u16()
     r.mem_data(2); r.mem_data(2)
     r.u32()
     for _ in range(3): r.u32()
-    r.mem_data(2); [r.u32() for _ in range(3)]
-    r.mem_data(2); [r.u32() for _ in range(3)]
+    r.mem_data(2); r.skip(12)
+    r.mem_data(2); r.skip(12)
     r.mem_data(2); r.mem_data(2); r.u8()
     r.u8()
     for _ in range(3): r.mem_data(2)
@@ -176,7 +179,8 @@ def import_save_file(path: str, slot_index: int) -> dict:
     r.mem_data(4)
     c = r.u32()
     _check_count(r, c, 4, "part2 strings")
-    [r.mem_data(4) for _ in range(c)]
+    for _ in range(c):
+        r.mem_data(4)
 
     # SavePart2.h version trailer: 0x8D appends 272 B, 0x8E appends 276 B
     # (aligned with C# LegacySaveImporter; never Part1 bitmap length).
@@ -194,7 +198,7 @@ def import_save_file(path: str, slot_index: int) -> dict:
         gc = r.u32()
         _check_count(r, gc, 1, "part3 gc")
         for _ in range(gc):
-            per = r.u8(); [r.u32() for _ in range(per)]
+            per = r.u8(); r.skip(per * 4)
     v3 = r.u32()
     _check_count(r, v3, 4, "part3 v3")
     normal_vars = {}
@@ -206,28 +210,32 @@ def import_save_file(path: str, slot_index: int) -> dict:
             normal_vars = {str(j): words[j] for j in range(len(words))}
     v4 = r.u32()
     _check_count(r, v4, 4, "part3 v4")
-    [r.mem_data(4) for _ in range(v4)]
+    for _ in range(v4):
+        r.mem_data(4)
     v5 = r.u32()
     _check_count(r, v5, 1, "part3 v5")
     for _ in range(v5):
-        lc = r.u8(); [r.u32() for _ in range(lc)]
+        lc = r.u8(); r.skip(lc * 4)
     v6 = r.u32()
     _check_count(r, v6, 1, "part3 v6")
     for _ in range(v6):
-        sc = r.u8(); [r.mem_data(4) for _ in range(sc)]
+        sc = r.u8()
+        for _ in range(sc):
+            r.mem_data(4)
 
     # Part4
     skip_object(r)
     p4_c = r.u32()
     _check_count(r, p4_c, 4, "part4 objects")
-    [skip_object(r) for _ in range(p4_c)]
+    for _ in range(p4_c):
+        skip_object(r)
     r.u8(); r.u8()
     p4_v2 = r.u32()
     _check_count(r, p4_v2, 4, "part4 v2")
-    [r.u32() for _ in range(p4_v2)]
+    r.skip(p4_v2 * 4)
     p4_v3 = r.u32()
     _check_count(r, p4_v3, 8, "part4 v3")
-    [r.u64() for _ in range(p4_v3)]
+    r.skip(p4_v3 * 8)
 
     # Part5
     p5_v1 = r.u16()
@@ -258,7 +266,7 @@ def import_save_file(path: str, slot_index: int) -> dict:
             for _ in range(sub_count):
                 slen = r.u32()
                 _check_count(r, slen, 4, "part5 slen")
-                [r.u32() for _ in range(slen)]
+                r.skip(slen * 4)
             for _ in range(7): r.u32()
             pics.append({
                 "id": pic_id if pic_id < 0x80000000 else pic_id - 0x100000000,

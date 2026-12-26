@@ -35,7 +35,9 @@ class Reader:
         return out
 
     def skip(self, n: int) -> None:
-        self.take(n)
+        if n < 0 or self.remaining() < n:
+            raise WolfEof(f"eof at {self.pos}: want {n}, have {self.remaining()}")
+        self.pos += n
 
 # 整数（全部小端，无填充）。
     def u8(self) -> int:

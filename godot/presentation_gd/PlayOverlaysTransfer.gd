@@ -2274,9 +2274,23 @@ func _reject_if_android_export_busy() -> bool:
 	return true
 
 
+func _android_plugin_supports_tokenized_export(importer: Object, method_name: String) -> bool:
+	return _android_plugin_can_call(importer, method_name) \
+		and _android_plugin_can_connect(importer, "save_exported_with_token") \
+		and _android_plugin_can_connect(importer, "save_export_failed_with_token")
+
+
 func _connect_android_export_signals(importer: Object) -> void:
 	if importer == null or not is_instance_valid(importer):
 		return
+	if _android_plugin_can_connect(importer, "save_exported_with_token"):
+		var cb_tok_ok := Callable(self, "_on_android_save_exported_with_token")
+		if not importer.is_connected("save_exported_with_token", cb_tok_ok):
+			importer.connect("save_exported_with_token", cb_tok_ok)
+	if _android_plugin_can_connect(importer, "save_export_failed_with_token"):
+		var cb_tok_fail := Callable(self, "_on_android_save_export_failed_with_token")
+		if not importer.is_connected("save_export_failed_with_token", cb_tok_fail):
+			importer.connect("save_export_failed_with_token", cb_tok_fail)
 	if _android_plugin_can_connect(importer, "save_exported"):
 		var cb_ok := Callable(self, "_on_android_save_exported")
 		if not importer.is_connected("save_exported", cb_ok):
@@ -2316,6 +2330,14 @@ func _disconnect_android_export_signals() -> void:
 		if singleton != null and is_instance_valid(singleton):
 			importers.append(singleton)
 	for importer in importers:
+		if _android_plugin_can_connect(importer, "save_exported_with_token"):
+			var cb_tok_ok := Callable(self, "_on_android_save_exported_with_token")
+			if importer.is_connected("save_exported_with_token", cb_tok_ok):
+				importer.disconnect("save_exported_with_token", cb_tok_ok)
+		if _android_plugin_can_connect(importer, "save_export_failed_with_token"):
+			var cb_tok_fail := Callable(self, "_on_android_save_export_failed_with_token")
+			if importer.is_connected("save_export_failed_with_token", cb_tok_fail):
+				importer.disconnect("save_export_failed_with_token", cb_tok_fail)
 		if _android_plugin_can_connect(importer, "save_exported"):
 			var cb_ok := Callable(self, "_on_android_save_exported")
 			if importer.is_connected("save_exported", cb_ok):
@@ -2386,7 +2408,8 @@ func _execute_android_sharesheet_export() -> void:
 	if _reject_if_android_export_busy():
 		return
 	var android_importer := _get_android_importer()
-	if not _android_plugin_can_call(android_importer, "export_via_sharesheet"):
+	var use_tokenized := _android_plugin_supports_tokenized_export(android_importer, "export_via_sharesheet_with_token")
+	if not use_tokenized and not _android_plugin_can_call(android_importer, "export_via_sharesheet"):
 		if _transfer_status != null:
 			_transfer_status.text = "当前未启用完整导出插件，请改用「保存到手机目录」或「局域网扫码传档」。"
 		return
@@ -2397,7 +2420,10 @@ func _execute_android_sharesheet_export() -> void:
 	if temp_path.is_empty():
 		return
 	_set_android_export_state(true, "save", token)
-	if bool(android_importer.call("export_via_sharesheet", temp_path, default_name, "分享存档：%s" % default_name)):
+	var dispatched := bool(android_importer.call("export_via_sharesheet_with_token", temp_path, default_name, "分享存档：%s" % default_name, token)) \
+		if use_tokenized \
+		else bool(android_importer.call("export_via_sharesheet", temp_path, default_name, "分享存档：%s" % default_name))
+	if dispatched:
 		if _transfer_status != null:
 			_transfer_status.text = "正在调起系统分享面板..."
 	else:
@@ -2420,14 +2446,18 @@ func _execute_android_local_export() -> void:
 		return
 	var default_name := _pending_android_export_name
 	var android_importer := _get_android_importer()
-	if _android_plugin_can_call(android_importer, "export_to_local_storage"):
+	var use_tokenized := _android_plugin_supports_tokenized_export(android_importer, "export_to_local_storage_with_token")
+	if use_tokenized or _android_plugin_can_call(android_importer, "export_to_local_storage"):
 		_connect_android_export_signals(android_importer)
 		var token := _next_android_export_token()
 		var temp_path := _prepare_android_export_temp_file(_export_format_id, default_name, token)
 		if temp_path.is_empty():
 			return
 		_set_android_export_state(true, "save", token)
-		if bool(android_importer.call("export_to_local_storage", temp_path, default_name)):
+		var dispatched := bool(android_importer.call("export_to_local_storage_with_token", temp_path, default_name, token)) \
+			if use_tokenized \
+			else bool(android_importer.call("export_to_local_storage", temp_path, default_name))
+		if dispatched:
 			if _transfer_status != null:
 				_transfer_status.text = "请在系统文件管理器中选择保存目录..."
 		else:
@@ -2472,12 +2502,16 @@ func _share_exported_file_locked(source_path: String, display_name: String, choo
 		if _reject_if_android_export_busy():
 			return false
 		var android_importer := _get_android_importer()
-		if not _android_plugin_can_call(android_importer, "export_via_sharesheet"):
+		var use_tokenized := _android_plugin_supports_tokenized_export(android_importer, "export_via_sharesheet_with_token")
+		if not use_tokenized and not _android_plugin_can_call(android_importer, "export_via_sharesheet"):
 			return false
 		_connect_android_export_signals(android_importer)
 		var token := _next_android_export_token()
 		_set_android_export_state(true, export_kind, token)
-		if bool(android_importer.call("export_via_sharesheet", source_path, display_name, chooser_title)):
+		var dispatched := bool(android_importer.call("export_via_sharesheet_with_token", source_path, display_name, chooser_title, token)) \
+			if use_tokenized \
+			else bool(android_importer.call("export_via_sharesheet", source_path, display_name, chooser_title))
+		if dispatched:
 			return true
 		_set_android_export_state(false, "save", 0)
 		return false
@@ -2499,6 +2533,14 @@ func _on_android_save_exported(detail: String) -> void:
 
 func _on_android_save_export_failed(reason: String) -> void:
 	_handle_android_export_callback(false, reason, -1)
+
+
+func _on_android_save_exported_with_token(detail: String, token: int) -> void:
+	_handle_android_export_callback(true, detail, token)
+
+
+func _on_android_save_export_failed_with_token(reason: String, token: int) -> void:
+	_handle_android_export_callback(false, reason, token)
 
 
 func _on_android_save_exported_for_token(token: int, detail: String) -> void:

@@ -401,7 +401,8 @@ def inject(
             src_pak = (work_all_dir / "media.pak").resolve()
             if not src_pak.is_file() or src_pak.stat().st_size <= 0:
                 fail(f"missing or empty media.pak: {src_pak}")
-            lossless_tmp = Path(tempfile.mkdtemp(prefix="lwsmf-ios-pak-"))
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            lossless_tmp = Path(tempfile.mkdtemp(prefix="lwsmf-ios-pak-", dir=str(destination.parent)))
             repacked_pak = lossless_tmp / ("media-lossless.pak" if use_lossless else "media-copy.pak")
             pack_args = ["--from-pak", str(src_pak), "--out", str(repacked_pak)]
             if use_lossless:

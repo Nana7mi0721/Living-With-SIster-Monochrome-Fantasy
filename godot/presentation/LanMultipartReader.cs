@@ -14,7 +14,7 @@ public partial class LanSaveUploadServer : RefCounted
         private readonly Stream _body;
         private readonly byte[] _dashBoundary;
         private readonly byte[] _crlfDashBoundary;
-        private readonly Action _touchActivity;
+        private readonly Action? _touchActivity;
         private readonly LanUploadThroughputWatchdog? _throughputWatchdog;
         private readonly byte[] _buf;
         private int _pos;
@@ -26,7 +26,7 @@ public partial class LanSaveUploadServer : RefCounted
         public MultipartStreamReader(
             Stream body,
             string boundary,
-            Action touchActivity,
+            Action? touchActivity = null,
             LanUploadThroughputWatchdog? throughputWatchdog = null)
         {
             _body = body;
@@ -202,16 +202,16 @@ public partial class LanSaveUploadServer : RefCounted
         {
             if (_throughputWatchdog == null)
             {
-                _touchActivity();
+                _touchActivity?.Invoke();
                 return;
             }
             if (!_throughputWatchdog.RecordBytesAndCheck(bytesRead, out bool windowAdvanced))
             {
                 throw new IOException("upload minimum throughput not met");
             }
-            if (windowAdvanced)
+            if (windowAdvanced && !_throughputWatchdog.HasWindowAdvancedCallback)
             {
-                _touchActivity();
+                _touchActivity?.Invoke();
             }
         }
 
