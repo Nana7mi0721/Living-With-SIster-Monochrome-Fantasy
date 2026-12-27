@@ -5118,8 +5118,14 @@ func _test_display_fps_tiers_pacing_and_low_power_prefs(failures: Array[String])
 
 	# Frame pacing policy matrix.
 	var pol_match := DisplayAndHotkeyPrefs.compute_frame_pacing_policy(60, 60.0, true, true, false)
-	if int(pol_match["vsync_mode"]) != DisplayServer.VSYNC_ENABLED or int(pol_match["engine_max_fps"]) != 0 or bool(pol_match["use_win_pacer"]):
-		failures.append("60 Hz @ 60 fps must hand pacing to hardware VSync with max_fps=0 (got %s)" % str(pol_match))
+	if int(pol_match["vsync_mode"]) != DisplayServer.VSYNC_DISABLED or int(pol_match["engine_max_fps"]) != 0 or not bool(pol_match["use_win_pacer"]):
+		failures.append("60 Hz Windows windowed @ 60 fps must use DWM VSYNC_DISABLED + WindowsFramePacing (got %s)" % str(pol_match))
+	var pol_60_excl := DisplayAndHotkeyPrefs.compute_frame_pacing_policy(60, 60.0, true, true, true)
+	if int(pol_60_excl["vsync_mode"]) != DisplayServer.VSYNC_ENABLED or int(pol_60_excl["engine_max_fps"]) != 0 or bool(pol_60_excl["use_win_pacer"]):
+		failures.append("60 Hz exclusive fullscreen @ 60 fps must hand pacing to hardware VSync with max_fps=0 (got %s)" % str(pol_60_excl))
+	var pol_60_nonwin := DisplayAndHotkeyPrefs.compute_frame_pacing_policy(60, 60.0, false, true, false)
+	if int(pol_60_nonwin["vsync_mode"]) != DisplayServer.VSYNC_ENABLED or int(pol_60_nonwin["engine_max_fps"]) != 0 or bool(pol_60_nonwin["use_win_pacer"]):
+		failures.append("60 Hz non-Windows desktop @ 60 fps must keep hardware VSync with max_fps=0 (got %s)" % str(pol_60_nonwin))
 	var pol_240_win := DisplayAndHotkeyPrefs.compute_frame_pacing_policy(60, 240.0, true, true, false)
 	if int(pol_240_win["vsync_mode"]) != DisplayServer.VSYNC_DISABLED or int(pol_240_win["engine_max_fps"]) != 0 or not bool(pol_240_win["use_win_pacer"]):
 		failures.append("240 Hz Windows windowed @ 60 fps must use DWM VSYNC_DISABLED + WindowsFramePacing (got %s)" % str(pol_240_win))
@@ -5860,6 +5866,42 @@ func _test_accumulator_flight_folding_and_android_memory_diagnostics(script: GDS
 	var stall_res: Dictionary = script.step_fixed_accumulator(0.0, 0.5, 4)
 	if int(stall_res["steps"]) != 4 or int(stall_res["dropped"]) != 26:
 		failures.append("60Hz accumulator 0.5s stall expected steps=4 dropped=26 (got %s)" % str(stall_res))
+
+	# 60 Hz non-interpolated cadence lock suppresses 0/2-step beating under small jitter.
+	var lock_acc := 0.0
+	for jitter_dt in [0.0161, 0.0172, 0.0163, 0.0170, 0.0165, 0.0168]:
+		var lock_res: Dictionary = script.step_fixed_accumulator(lock_acc, jitter_dt, 4, true)
+		lock_acc = float(lock_res["accumulator"])
+		if int(lock_res["steps"]) != 1 or lock_acc != 0.0 or int(lock_res["dropped"]) != 0:
+			failures.append("60Hz single-step lock must absorb +/-2ms jitter (dt=%.4f got %s)" % [jitter_dt, str(lock_res)])
+	var lock_catchup: Dictionary = script.step_fixed_accumulator(0.0, 0.035, 4, true)
+	if int(lock_catchup["steps"]) != 2:
+		failures.append("60Hz single-step lock must still catch up 2 steps on a 35ms hitch (got %s)" % str(lock_catchup))
+
+	# Truncated WAV buffer sanitization clamps RIFF and data chunk sizes without losing valid audio.
+	var wav_valid := PackedByteArray()
+	wav_valid.resize(48)
+	wav_valid[0] = 0x52; wav_valid[1] = 0x49; wav_valid[2] = 0x46; wav_valid[3] = 0x46
+	wav_valid.encode_u32(4, 40)
+	wav_valid[8] = 0x57; wav_valid[9] = 0x41; wav_valid[10] = 0x56; wav_valid[11] = 0x45
+	wav_valid[12] = 0x66; wav_valid[13] = 0x6D; wav_valid[14] = 0x74; wav_valid[15] = 0x20
+	wav_valid.encode_u32(16, 16)
+	wav_valid.encode_u16(20, 1); wav_valid.encode_u16(22, 1)
+	wav_valid.encode_u32(24, 22050); wav_valid.encode_u32(28, 44100)
+	wav_valid.encode_u16(32, 2); wav_valid.encode_u16(34, 16)
+	wav_valid[36] = 0x64; wav_valid[37] = 0x61; wav_valid[38] = 0x74; wav_valid[39] = 0x61
+	wav_valid.encode_u32(40, 4)
+	var wav_trunc := wav_valid.duplicate()
+	wav_trunc.encode_u32(4, 43)
+	wav_trunc.encode_u32(40, 7)
+	var sanitized_wav := AssetDB.MediaSniffer.sanitize_wav_bytes(wav_trunc)
+	if sanitized_wav.decode_u32(4) != 40 or sanitized_wav.decode_u32(40) != 4:
+		failures.append("truncated WAV sanitizer must clamp RIFF/data sizes to buffer length (got riff=%d data=%d)" % [
+			sanitized_wav.decode_u32(4), sanitized_wav.decode_u32(40)
+		])
+	var decoded_wav := AssetDB.MediaSniffer.audio_from_bytes(wav_trunc, "wav")
+	if not (decoded_wav is AudioStreamWAV):
+		failures.append("sanitized truncated WAV must decode to AudioStreamWAV")
 
 	# 2. CrashFlightRecorder folds consecutive identical entries while preserving redaction and ring cap.
 	var fold_dir := ProjectSettings.globalize_path("user://flight_fold_test")

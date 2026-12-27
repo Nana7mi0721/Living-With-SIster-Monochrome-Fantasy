@@ -58,6 +58,10 @@ internal sealed class SaveSlotStore
     // Insertion-ordered key list backing the read cache; the tail is the most recently used slot.
     private readonly LinkedList<string> _saveReadCacheOrder = new();
     private readonly Dictionary<string, LinkedListNode<string>> _saveReadCacheOrderNodes = new(PathComparer);
+    // Per-frame stat cache avoids repeating OS FileInfo syscalls when CE94 probes the same
+    // save slots dozens of times within a single AdvanceFrame() step.
+    private readonly Dictionary<string, CachedSaveEntry> _frameStatHits = new(PathComparer);
+    private int _frameStatCacheDepth;
     private bool? _hasSaveCache;
 
     public SaveSlotStore(IVmSession vm, IGameSessionView view, string savePath)
@@ -251,8 +255,29 @@ internal sealed class SaveSlotStore
         }
     }
 
+    public void BeginFrameStatCache()
+    {
+        _frameStatCacheDepth++;
+    }
+
+    public void EndFrameStatCache()
+    {
+        if (_frameStatCacheDepth <= 0)
+        {
+            _frameStatCacheDepth = 0;
+            _frameStatHits.Clear();
+            return;
+        }
+        _frameStatCacheDepth--;
+        if (_frameStatCacheDepth == 0)
+        {
+            _frameStatHits.Clear();
+        }
+    }
+
     public void InvalidateSaveCache(string? path = null)
     {
+        _frameStatHits.Clear();
         if (string.IsNullOrEmpty(path))
         {
             ClearSaveReadCache();
@@ -286,6 +311,12 @@ internal sealed class SaveSlotStore
     {
         LastReadWasCacheHit = false;
         string key = NormalizeCacheKey(path);
+        if (_frameStatCacheDepth > 0 && _frameStatHits.TryGetValue(key, out CachedSaveEntry? frameCached))
+        {
+            LastReadWasCacheHit = true;
+            TouchSaveReadCache(key);
+            return frameCached;
+        }
         TryReadFileStamp(key, out bool mainExists, out long mainLen, out long mainTicks, out bool mainStampIoError);
         TryReadFileStamp(key + ".bak", out bool bakExists, out long bakLen, out long bakTicks, out bool bakStampIoError);
 
@@ -312,6 +343,10 @@ internal sealed class SaveSlotStore
         {
             LastReadWasCacheHit = true;
             TouchSaveReadCache(key);
+            if (_frameStatCacheDepth > 0)
+            {
+                _frameStatHits[key] = cached;
+            }
             return cached;
         }
 
@@ -359,6 +394,10 @@ internal sealed class SaveSlotStore
             Error = error,
         };
         StoreSaveReadCache(key, entry);
+        if (_frameStatCacheDepth > 0)
+        {
+            _frameStatHits[key] = entry;
+        }
         return entry;
     }
 

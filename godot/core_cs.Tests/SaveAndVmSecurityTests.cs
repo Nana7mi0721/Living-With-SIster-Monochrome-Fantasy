@@ -2749,4 +2749,61 @@ public sealed class SaveAndVmSecurityTests
         Assert.True(spawned!.IsParallel);
         Assert.Equal(42, spawned.Self.Get(Magic.SelfArgBase));
     }
+
+    [Fact]
+    public void SaveSlotStore_FrameStatCache_ReusesWithinFrameAndInvalidatesOnWriteOrEnd()
+    {
+        string tmp = CreateTempDir("frame_stat_cache");
+        try
+        {
+            string slotPath = Path.Combine(tmp, "save_01.json");
+            var vm = new TestVmSession();
+            var view = new TestGameView();
+            var store = new SaveSlotStore(vm, view, slotPath);
+
+            var initial = new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", PlayFrames = 100 };
+            Assert.True(store.WriteSlot(slotPath, 1, initial));
+
+            store.BeginFrameStatCache();
+            try
+            {
+                var first = store.ReadCachedSave(slotPath);
+                Assert.True(first.Exists);
+                Assert.Equal(100, first.State?.PlayFrames);
+                Assert.False(store.LastReadWasCacheHit);
+
+                // Second read in the same frame hits the per-frame stat cache without re-statting disk.
+                var second = store.ReadCachedSave(slotPath);
+                Assert.True(store.LastReadWasCacheHit);
+                Assert.Same(first, second);
+
+                // Writing a new version invalidates the per-frame stat cache immediately.
+                var updated = new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", PlayFrames = 250 };
+                Assert.True(store.WriteSlot(slotPath, 1, updated));
+                var afterWrite = store.ReadCachedSave(slotPath);
+                Assert.False(store.LastReadWasCacheHit);
+                Assert.Equal(250, afterWrite.State?.PlayFrames);
+
+                // Next read in the same frame hits again.
+                var afterWriteHit = store.ReadCachedSave(slotPath);
+                Assert.True(store.LastReadWasCacheHit);
+                Assert.Same(afterWrite, afterWriteHit);
+            }
+            finally
+            {
+                store.EndFrameStatCache();
+            }
+
+            // Outside the frame scope, external disk edits are detected on the next read.
+            var external = new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", PlayFrames = 999, SavedAt = "2026-12-27T00:00:01Z" };
+            SaveCodec.Write(slotPath, external);
+            var afterExternal = store.ReadCachedSave(slotPath);
+            Assert.False(store.LastReadWasCacheHit);
+            Assert.Equal(999, afterExternal.State?.PlayFrames);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
 }

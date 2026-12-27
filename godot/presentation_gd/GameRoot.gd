@@ -5,6 +5,8 @@ extends Control
 
 const STEP := 1.0 / 60.0
 const ACCUMULATOR_SNAP_EPSILON := 1e-12
+const ACCUMULATOR_60HZ_LOCK_TOLERANCE := 0.0021
+const IDLE_PREFETCH_UPLOAD_BUDGET_USEC := 2000
 const DEFAULT_MAX_STEPS := 4
 const MAX_STEPS_PER_FRAME := 8
 const MAX_TRANSITION_FREEZE_FRAMES := 180
@@ -39,6 +41,34 @@ const MAP_SCENE_PREFETCH_CANDIDATES: Array[String] = [
 	"Picture/speaker.png",
 	"Picture/policy.png",
 	"Picture/sub_button01.png",
+]
+const MAP_AUDIO_PREFETCH_CANDIDATES: Array[String] = [
+	"SystemFile/[SE]Cursor.ogg",
+]
+const NIGHT_UI_PREFETCH_CANDIDATES: Array[String] = [
+	"hscene/h_frame.png",
+	"hscene/h_bg_001.jpg",
+	"hscene/h_bg_002.png",
+	"hscene/h_bg_005.png",
+	"hscene/h_s04_pose01.png",
+	"hscene/h_s04_pose01_paja.png",
+	"hscene/h_s04_shortpants.png",
+	"hscene/h_s04_pose01_pantu01.png",
+	"hscene/pose_01.png",
+	"hscene/pose_02.png",
+	"hscene/pose_03.png",
+	"hscene/pose_04.png",
+	"hscene/pose_07.png",
+	"dlc_data/pose_10.png",
+	"cutin/cutin_193.png",
+	"Picture/endbutton.png",
+	"Picture/h_button_s01.png",
+	"Picture/h_button_s02.png",
+	"Picture/h_button_s03.png",
+	"Picture/h_button_s06.png",
+	"Picture/h_button_s07.png",
+	"Picture/hbutton_m37.png",
+	"Picture/sleeping_staus.png",
 ]
 const PERF_FPS_LEVELS := _DisplayAndHotkeyPrefs.PERF_FPS_LEVELS
 const PERF_FPS_LABELS := _DisplayAndHotkeyPrefs.PERF_FPS_LABELS
@@ -254,6 +284,8 @@ var _force_async_thumbnails := false
 var _bottom_safe_inset := 0.0
 var _save_arrow_hover_slot := 0
 var _save_slot_prefetch_queue: Array[String] = []
+var _idle_prefetch_queue: Array[String] = []
+var _boot_preload_started := false
 var _ios_override: int = -1
 var _last_restart_ok := false
 var _pending_post_import_refresh := false
@@ -266,6 +298,8 @@ var _active_import_batch_id := ""
 var _orphan_cleanup_task_id: int = -1
 var _use_packed_vm_bridge := false
 var _use_packed_key_eval := false
+var _use_packed_pictures := false
+var _vm_has_queued_pic_queries := false
 var _vm_has_wait_key_input := false
 var _live_wall_second_cache := -1
 var _live_wall_second_checked_ms := -1000
@@ -345,6 +379,20 @@ func _ready() -> void:
 		add_child(bootstrap)
 		return
 	if _should_use_boot_splash():
+		if SetupWizardScript.data_ready():
+			# Kick off background programs.json/database.json decompression before the
+			# splash frame renders so cold boot overlaps managed parsing with splash init.
+			_init_mod_vfs()
+			vm = VmController.new()
+			vm.StrictMode = true
+			_vm_has_wait_key_input = vm.has_method("IsWaitingForKeyInput")
+			vm.QueuePictureSignals = true
+			vm.name = "Vm"
+			vm.SetModVfs(mod_vfs)
+			vm.SetModCacheDir(AppPaths.mods_dir().path_join(".cache"))
+			if mod_vfs == null or not bool(mod_vfs.get("HasActiveScriptOverrides")):
+				vm.BeginBackgroundBootPreload("")
+			_boot_preload_started = true
 		_boot_splash = BootSplashOverlayScript.new()
 		_boot_splash.name = "BootSplashOverlay"
 		_boot_splash.process_mode = Node.PROCESS_MODE_PAUSABLE
@@ -407,18 +455,20 @@ func _start_game(staged: bool = false) -> void:
 	if flight_recorder == null:
 		flight_recorder = _CrashFlightRecorder.new()
 		flight_recorder.begin_session(true)
-	_init_mod_vfs()
-	# Start pure-managed programs.json + database.json preload on background threads before
-	# AssetDB scans disk/packs and Godot builds the UI tree.
-	vm = VmController.new()
-	vm.StrictMode = true
-	_vm_has_wait_key_input = vm.has_method("IsWaitingForKeyInput")
-	vm.QueuePictureSignals = true
-	vm.name = "Vm"
-	vm.SetModVfs(mod_vfs)
-	vm.SetModCacheDir(AppPaths.mods_dir().path_join(".cache"))
-	if mod_vfs == null or not bool(mod_vfs.get("HasActiveScriptOverrides")):
-		vm.BeginBackgroundBootPreload("")
+	if not _boot_preload_started:
+		_init_mod_vfs()
+		# Start pure-managed programs.json + database.json preload on background threads before
+		# AssetDB scans disk/packs and Godot builds the UI tree.
+		vm = VmController.new()
+		vm.StrictMode = true
+		_vm_has_wait_key_input = vm.has_method("IsWaitingForKeyInput")
+		vm.QueuePictureSignals = true
+		vm.name = "Vm"
+		vm.SetModVfs(mod_vfs)
+		vm.SetModCacheDir(AppPaths.mods_dir().path_join(".cache"))
+		if mod_vfs == null or not bool(mod_vfs.get("HasActiveScriptOverrides")):
+			vm.BeginBackgroundBootPreload("")
+	_boot_preload_started = false
 	# The Mod VFS is bound at construction so the asset indexes are built once.
 	assets = AssetDB.new("", null, null, "", mod_vfs)
 	assets.mod_asset_fallback.connect(_on_mod_asset_fallback)
@@ -578,6 +628,11 @@ func _start_game(staged: bool = false) -> void:
 		and vm.has_method("SetPackedInputEvalEnabled") \
 		and vm.has_method("BeginFrameInputWithKeyStatePacked") \
 		and vm.has_method("SyncPackedKeyState")
+	_use_packed_pictures = vm != null and vm.has_method("TakePicturesPacked")
+	_vm_has_queued_pic_queries = vm != null \
+		and vm.has_method("HasQueuedPictures") \
+		and vm.has_method("HasQueuedPictureForSlot") \
+		and vm.has_method("HasQueuedPictureInRange")
 	if _use_packed_key_eval:
 		vm.SetPackedInputEvalEnabled(true)
 		_sync_packed_key_state()
@@ -907,9 +962,24 @@ func is_idle_throttled() -> bool:
 	return _idle_throttle_active
 
 
-static func step_fixed_accumulator(acc: float, delta: float, step_budget: int = DEFAULT_MAX_STEPS) -> Dictionary:
+static func step_fixed_accumulator(
+		acc: float,
+		delta: float,
+		step_budget: int = DEFAULT_MAX_STEPS,
+		lock_single_step_at_60hz: bool = false
+	) -> Dictionary:
 	var max_steps := maxi(1, step_budget)
-	var next_acc := acc + maxf(delta, 0.0)
+	var clamped_delta := maxf(delta, 0.0)
+	if lock_single_step_at_60hz \
+			and acc < ACCUMULATOR_60HZ_LOCK_TOLERANCE \
+			and clamped_delta >= STEP - ACCUMULATOR_60HZ_LOCK_TOLERANCE \
+			and clamped_delta <= STEP + ACCUMULATOR_60HZ_LOCK_TOLERANCE:
+		return {
+			"steps": 1,
+			"accumulator": 0.0,
+			"dropped": 0,
+		}
+	var next_acc := acc + clamped_delta
 	var steps := 0
 	# Snap exact 1/60, 1/90, and 1/120 refresh fractions within 1e-12 s so long high-FPS
 	# runs accumulate zero ULP drift.
@@ -967,6 +1037,7 @@ func _process(delta: float) -> void:
 		overlays.poll_ios_file_picker()
 		overlays.poll_lan_upload_server()
 	_pump_save_slot_prefetch()
+	_pump_idle_asset_prefetches()
 	if message != null:
 		message.paused = _app_paused or _modal_window_open()
 	if _app_paused:
@@ -993,7 +1064,8 @@ func _process(delta: float) -> void:
 		if not _window_focused and not _is_headless() and Engine.max_fps > 0:
 			fps = maxi(1, mini(fps, Engine.max_fps))
 		var step_budget := DEFAULT_MAX_STEPS if fps >= 30 else clampi(ceili(60.0 / float(fps)) * 2, DEFAULT_MAX_STEPS, MAX_STEPS_PER_FRAME)
-		var step_res := step_fixed_accumulator(_accumulator, delta, step_budget)
+		var lock_60hz := (fps == 60) and (stage == null or not stage.is_visual_interpolation_enabled())
+		var step_res := step_fixed_accumulator(_accumulator, delta, step_budget, lock_60hz)
 		_accumulator = float(step_res["accumulator"])
 		var steps_to_run := int(step_res["steps"])
 		dropped_steps += int(step_res["dropped"])
@@ -1056,6 +1128,65 @@ func _process(delta: float) -> void:
 		if _joy_heartbeat_timer >= JOY_HEARTBEAT_POLL_SEC:
 			_joy_heartbeat_timer = 0.0
 			poll_joypad_connections(Input.get_connected_joypads())
+
+
+func _consume_picture_queue_packed(packed: Dictionary) -> bool:
+	if packed.is_empty():
+		return true
+	var count := int(packed.get("count", 0))
+	if count <= 0:
+		return true
+	var meta: PackedInt32Array = packed.get("meta", PackedInt32Array())
+	var files: PackedStringArray = packed.get("files", PackedStringArray())
+	var texts: PackedStringArray = packed.get("texts", PackedStringArray())
+	var args_offsets: PackedInt32Array = packed.get("args_offsets", PackedInt32Array())
+	var args_flat: PackedInt32Array = packed.get("args_flat", PackedInt32Array())
+	var anim_offsets: PackedInt32Array = packed.get("anim_offsets", PackedInt32Array())
+	var anim_flat: PackedInt32Array = packed.get("anim_flat", PackedInt32Array())
+	var is_ios_title := is_ios_platform() and phase == "title"
+	var track_only := bool(vm.TrackPicturesOnly)
+	for i in range(count):
+		var m := i * 7
+		var number := meta[m]
+		var action := meta[m + 1]
+		var anchor := meta[m + 2]
+		var kind := meta[m + 3]
+		var scale_mode := meta[m + 4]
+		var blend := meta[m + 5]
+		var bitflags := meta[m + 6]
+		var file := files[i]
+		var text := texts[i]
+		var a0 := args_offsets[i]
+		var a1 := args_offsets[i + 1]
+		var args: Array = []
+		if a1 > a0:
+			args.resize(a1 - a0)
+			for k in range(a1 - a0):
+				args[k] = args_flat[a0 + k]
+		var n0 := anim_offsets[i]
+		var n1 := anim_offsets[i + 1]
+		var animate: Array = []
+		if n1 > n0:
+			animate.resize(n1 - n0)
+			for k in range(n1 - n0):
+				animate[k] = anim_flat[n0 + k]
+		if is_ios_title and number == 5 and (action == 0 or action == 1):
+			action = 2
+			args = [0]
+		var flags := {
+			"scale_mode": scale_mode,
+			"keep_shift": (bitflags & 1) != 0,
+			"relative": (bitflags & 2) != 0,
+			"has_span": (bitflags & 4) != 0,
+			"blend": blend,
+		}
+		if track_only:
+			stage.track_picture(number, action, file, text, args, anchor, kind, animate, flags)
+		else:
+			stage.draw_picture(number, action, file, text, args, anchor, kind, animate, flags)
+	if _clean_scene_image != null and not _system_ui_visible():
+		_clean_scene_image = null
+	return true
 
 
 func _consume_picture_queue(queued: String) -> bool:
@@ -1239,8 +1370,7 @@ func advance_frame() -> void:
 			if defer_step:
 				stage.set_defer_render(false)
 			return
-		var queued := str(vm.TakePicturesJson())
-		_consume_picture_queue(queued)
+		_flush_pending_pictures()
 		var _p2 := Time.get_ticks_usec()
 		stage.tick()
 		var _p3 := Time.get_ticks_usec()
@@ -1253,8 +1383,7 @@ func advance_frame() -> void:
 			if defer_step:
 				stage.set_defer_render(false)
 			return
-		var queued := str(vm.TakePicturesJson())
-		_consume_picture_queue(queued)
+		_flush_pending_pictures()
 		stage.tick()
 	stage.tick_screen_tint()
 	if defer_step:
@@ -1532,6 +1661,13 @@ func _suppress_confirmed_action_until_release() -> void:
 func _flush_pending_pictures() -> void:
 	if vm == null:
 		return
+	if _vm_has_queued_pic_queries and not bool(vm.HasQueuedPictures()):
+		return
+	if _use_packed_pictures:
+		var packed: Dictionary = vm.TakePicturesPacked()
+		if not packed.is_empty():
+			_consume_picture_queue_packed(packed)
+		return
 	var queued := str(vm.TakePicturesJson())
 	if not queued.is_empty():
 		_consume_picture_queue(queued)
@@ -1539,7 +1675,8 @@ func _flush_pending_pictures() -> void:
 
 ## Opcode 124 host answer: the stage owns the measured geometry and hit boxes.
 func _picture_state(number: int, field: int, pointer: Vector2) -> Variant:
-	_flush_pending_pictures()
+	if not _vm_has_queued_pic_queries or bool(vm.HasQueuedPictureForSlot(number)):
+		_flush_pending_pictures()
 	return stage.picture_state(number, field, pointer)
 
 
@@ -1956,7 +2093,8 @@ func _transition_target_alpha() -> float:
 
 
 func _on_effect(kind: int, duration: int, args: Array) -> void:
-	_flush_pending_pictures()
+	if not _vm_has_queued_pic_queries or args.size() < 4 or bool(vm.HasQueuedPictureInRange(int(args[2]), int(args[3]))):
+		_flush_pending_pictures()
 	if not stage.effect(kind, duration, args):
 		if _env_value("LWSMF_TRACE_EFFECTS", "LWsmf_TRACE_EFFECTS") == "1":
 			status("effect kind=%d duration=%d (no target)" % [kind, duration])
@@ -2482,6 +2620,7 @@ func _reset_presentation_transient_state() -> void:
 	_clear_transition_overlays()
 	_clear_load_curtain()
 	_save_slot_prefetch_queue.clear()
+	_idle_prefetch_queue.clear()
 	_clean_scene_image = null
 	_reset_battle_skill1_prev_visible()
 	if stage != null:
@@ -2502,6 +2641,8 @@ func _on_load_completed() -> void:
 	_reset_presentation_transient_state()
 	_maybe_arm_load_curtain()
 	_arm_modal_release_guard()
+	if session != null and int(session.MapId) >= 0:
+		_prefetch_map_scene_textures(int(session.MapId))
 	if session != null and bool(session.LoadedFromBackup):
 		status("[SaveBackup] recovered from .bak fallback")
 		_show_toast("主存档已损坏，已自动从上一代备份恢复")
@@ -2514,7 +2655,12 @@ func _on_load_completed() -> void:
 
 func _on_clear_pictures() -> void:
 	if vm != null:
-		vm.TakePicturesJson()
+		if _use_packed_pictures:
+			vm.TakePicturesPacked()
+		else:
+			vm.TakePicturesJson()
+		if vm.has_method("InvalidatePictureStateCache"):
+			vm.InvalidatePictureStateCache()
 	_clean_scene_image = null
 	if stage != null:
 		stage.clear_pictures()
@@ -2522,6 +2668,8 @@ func _on_clear_pictures() -> void:
 
 func _on_restore_pictures(entries: Array) -> void:
 	_pending_post_import_refresh = false
+	if vm != null and vm.has_method("InvalidatePictureStateCache"):
+		vm.InvalidatePictureStateCache()
 	if overlays != null:
 		overlays.close_non_fault_modals()
 		overlays.clear_backlog()
@@ -3294,7 +3442,7 @@ func _on_large_texture_loaded(logical_path: String, decoded_bytes: int, dims: Ve
 	], false)
 
 
-func _prefetch_map_scene_textures(_map_id: int) -> void:
+func _prefetch_map_scene_textures(map_id: int) -> void:
 	if assets == null:
 		return
 	for candidate in MAP_SCENE_PREFETCH_CANDIDATES:
@@ -3302,6 +3450,47 @@ func _prefetch_map_scene_textures(_map_id: int) -> void:
 			continue
 		if assets.has_texture_candidate(candidate):
 			assets.prefetch_texture_async(candidate)
+	if assets.has_method("prefetch_audio_async"):
+		for aud_candidate in MAP_AUDIO_PREFETCH_CANDIDATES:
+			assets.prefetch_audio_async(aud_candidate)
+	# Late-night bedroom (Map 1005, 22:00..05:59) opens the Night UI with 23 uncached
+	# textures in two back-to-back frames; queue the common UI sheet for idle warmup
+	# without increasing daytime/evening bedroom memory footprint.
+	var hour := int(vm.GetVar(4)) if vm != null else -1
+	var is_late_night := hour >= 22 or (hour >= 0 and hour < 6)
+	if map_id == 1005 and is_late_night:
+		for night_tex in NIGHT_UI_PREFETCH_CANDIDATES:
+			if assets.has_cached(night_tex, "texture") or _idle_prefetch_queue.has(night_tex):
+				continue
+			if assets.has_texture_candidate(night_tex):
+				_idle_prefetch_queue.append(night_tex)
+		_pump_idle_asset_prefetches()
+
+
+func _pump_idle_asset_prefetches() -> void:
+	if assets == null or _app_paused or faulted:
+		return
+	if _transition_frames > 0 or _transition_freeze_active or _load_curtain_active or _load_curtain_fade_frames > 0:
+		return
+	if assets.has_method("has_ready_prefetches") and bool(assets.call("has_ready_prefetches")):
+		if assets.has_method("commit_ready_prefetches_budgeted"):
+			assets.call("commit_ready_prefetches_budgeted", 2, IDLE_PREFETCH_UPLOAD_BUDGET_USEC)
+		elif assets.has_method("commit_ready_prefetches"):
+			assets.call("commit_ready_prefetches", 2)
+	if _idle_prefetch_queue.is_empty():
+		return
+	var dispatched := 0
+	var has_cap_check := assets.has_method("can_accept_prefetch")
+	while not _idle_prefetch_queue.is_empty() and dispatched < 4:
+		var path := _idle_prefetch_queue[0]
+		if assets.has_cached(path, "texture"):
+			_idle_prefetch_queue.remove_at(0)
+			continue
+		if has_cap_check and not bool(assets.call("can_accept_prefetch")):
+			break
+		_idle_prefetch_queue.remove_at(0)
+		assets.prefetch_texture_async(path)
+		dispatched += 1
 
 
 func _on_mod_asset_fallback(mod_name: String, logical_path: String, kind: String) -> void:
@@ -5033,6 +5222,13 @@ func _prefetch_save_slot_assets(slot: int) -> void:
 			if p.is_empty() or assets.has_cached(p, "texture"):
 				continue
 			_save_slot_prefetch_queue.append(p)
+	if assets.has_method("prefetch_audio_async"):
+		var auds: Variant = (info as Dictionary).get("audio", [])
+		if auds is PackedStringArray or auds is Array:
+			for raw_aud in auds:
+				var ap := str(raw_aud)
+				if not ap.is_empty():
+					assets.prefetch_audio_async(ap)
 	_pump_save_slot_prefetch()
 
 

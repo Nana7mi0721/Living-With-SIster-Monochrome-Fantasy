@@ -1394,6 +1394,62 @@ func _test_malformed_effect_arrays_guarded(stage: PictureStage) -> void:
 	stage.clear_pictures()
 
 	_run_picture_delay_queue_tests()
+	_test_noop_redraw_hit_cache_and_deferred_hidden_restore(stage)
+
+
+func _test_noop_redraw_hit_cache_and_deferred_hidden_restore(stage: PictureStage) -> void:
+	stage.clear_pictures()
+	# Blank empty-file/empty-text slot produces zero size cleanly without placeholder fallback.
+	var blank_node: Control = stage.draw_picture(100000, 0, "", "", [0, 1, 1, 1, 0, 0, 0, 100, 0], 0, 0)
+	check(blank_node != null and blank_node.get_child_count() == 0 and stage.picture_rect(100000).size == Vector2.ZERO,
+		"empty-file/empty-text slot renders transparently with zero size")
+
+	# Identical static redraws short-circuit without re-running _render_picture_now.
+	var prev_prof: bool = stage._profile_enabled
+	stage._profile_enabled = true
+	var args_static := [0, 1, 1, 1, 255, 120, 80, 100, 0]
+	var first_node: Control = stage.draw_picture(1701, 0, "", "static hud", args_static, 0, 2)
+	var renders_after_first: int = stage._profile_render_now_count
+	var second_node: Control = stage.draw_picture(1701, 0, "", "static hud", args_static, 0, 2)
+	check(second_node == first_node and stage._profile_render_now_count == renders_after_first,
+		"identical static ShowPicture redraw short-circuits without dirtying CanvasItem")
+
+	# _hit_rect cache returns exact geometry and invalidates on Move, Effect, and Erase.
+	var rect_before: Rect2 = stage.picture_rect(1701)
+	check(is_equal_approx(rect_before.position.x, 120.0) and is_equal_approx(rect_before.position.y, 80.0),
+		"cached hit_rect reflects initial ShowPicture position")
+	stage.draw_picture(1701, 1, "", "", [0, 1, 1, 1, 255, 240, 160, 100, 0], 0, 2)
+	var rect_moved: Rect2 = stage.picture_rect(1701)
+	check(is_equal_approx(rect_moved.position.x, 240.0) and is_equal_approx(rect_moved.position.y, 160.0),
+		"hit_rect cache invalidates on Move")
+	stage.effect(2, 0, [0, 0, 1701, 1701, 15, -10, 0])
+	var rect_shifted: Rect2 = stage.picture_rect(1701)
+	check(is_equal_approx(rect_shifted.position.x, 255.0) and is_equal_approx(rect_shifted.position.y, 150.0),
+		"hit_rect cache invalidates on 290 shift effect")
+	stage.draw_picture(1701, 2, "", "", [0])
+	check(stage.picture_rect(1701) == Rect2(), "hit_rect cache invalidates on Erase")
+	stage._profile_enabled = prev_prof
+
+	# Restoring an uncached opacity=0 raster slot defers texture decode until opacity > 0.
+	if stage.assets != null and stage.assets.has_texture_candidate("SystemFile/WindowBase.png"):
+		stage.assets.invalidate("SystemFile/WindowBase.png")
+		stage.restore_pictures([
+			{
+				"number": 1702,
+				"file": "SystemFile/WindowBase.png",
+				"text": "",
+				"args": [0, 1, 1, 1, 0, 100, 100, 100, 0],
+				"anchor": 0,
+				"kind": 0,
+			}
+		])
+		check(stage.trimmed_texture_count() == 1 and not stage.assets.has_cached("SystemFile/WindowBase.png", "texture"),
+			"restore_pictures defers uncached opacity=0 raster texture decode")
+		stage.draw_picture(1702, 1, "", "", [0, 1, 1, 1, 255, 100, 100, 100, 0], 0, 0)
+		var restored_rect: Rect2 = stage.picture_rect(1702)
+		check(stage.trimmed_texture_count() == 0 and restored_rect.size.x > 0.0 and restored_rect.size.y > 0.0,
+			"deferred hidden restored picture loads real texture and base_size once opacity becomes non-zero")
+	stage.clear_pictures()
 
 
 func _run_picture_delay_queue_tests() -> void:

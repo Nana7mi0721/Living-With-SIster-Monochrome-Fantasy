@@ -333,6 +333,19 @@ public sealed class GameSession
     public void AdvanceFrame()
     {
         if (!_started || Phase == "failed") return;
+        _saveStore.BeginFrameStatCache();
+        try
+        {
+            AdvanceFrameCore();
+        }
+        finally
+        {
+            _saveStore.EndFrameStatCache();
+        }
+    }
+
+    private void AdvanceFrameCore()
+    {
         if (ScriptedInput)
         {
             if (_messageOpen) DismissMessage();

@@ -477,27 +477,37 @@ public partial class VmController : Node, IHost, IVmSession
 
     public void StepFrame()
     {
-        if (Map != null && ActionKeyRequested)
+        _insideStepFrame = true;
+        _pictureStateFrameCache.Clear();
+        try
         {
-            var candidates = Map.TriggerCandidates(true, false, LeaderX, LeaderY, LeaderFacing);
-            foreach (var candidate in candidates)
+            if (Map != null && ActionKeyRequested)
             {
-                if (Map.StartTriggerPage(candidate.State.Def.Id, candidate.Page, Vm))
+                var candidates = Map.TriggerCandidates(true, false, LeaderX, LeaderY, LeaderFacing);
+                foreach (var candidate in candidates)
                 {
-                    TriggeredPages++;
-                    break;
+                    if (Map.StartTriggerPage(candidate.State.Def.Id, candidate.Page, Vm))
+                    {
+                        TriggeredPages++;
+                        break;
+                    }
                 }
             }
-        }
-        ActionKeyRequested = false;
+            ActionKeyRequested = false;
 
-        Vm.StepFrame();
-        if (!Vm.ReturnToTitleRequested && !Vm.EndGameRequested)
-        {
-            Map?.StartPending(Vm);
-            TickDelayedPictures();
+            Vm.StepFrame();
+            if (!Vm.ReturnToTitleRequested && !Vm.EndGameRequested)
+            {
+                Map?.StartPending(Vm);
+                TickDelayedPictures();
+            }
+            _wheelDelta = 0;
         }
-        _wheelDelta = 0;
+        finally
+        {
+            _insideStepFrame = false;
+            _pictureStateFrameCache.Clear();
+        }
     }
 
     public void StepFrames(int count)
@@ -779,11 +789,158 @@ public partial class VmController : Node, IHost, IVmSession
     private readonly List<int> _pictureKeysToRemove = new();
     private int _pictureQueueCompactThreshold = MaxPictureQueueSize;
 
+    // Per-step PictureState cache keyed by (number << 8) | field; active only inside StepFrame()
+    // and invalidated whenever a picture/effect/transition/pointer mutation occurs.
+    private readonly Dictionary<long, int> _pictureStateFrameCache = new();
+    private bool _insideStepFrame;
+    private float _pictureStateCachePointerX;
+    private float _pictureStateCachePointerY;
+    private bool _pictureStateCacheHasPointer;
+
     /// <summary>Queue JSON picture commands; disable only for tests on the frozen signal.</summary>
     public bool QueuePictureSignals { get; set; } = true;
 
     /// <summary>Test hook: drain queued pictures into track-only state instead of drawing Controls.</summary>
     public bool TrackPicturesOnly { get; set; }
+
+    public bool HasQueuedPictures() => _pictureQueue.Count > 0;
+
+    public bool HasQueuedPictureForSlot(int slot)
+    {
+        int count = _pictureQueue.Count;
+        for (int i = 0; i < count; i++)
+        {
+            PictureCmd cmd = _pictureQueue[i];
+            if (cmd.HasSpan && TryGetSpanRange(cmd, out int lo, out int hi))
+            {
+                if (slot >= lo && slot <= hi) return true;
+            }
+            else if (cmd.Number == slot)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public bool HasQueuedPictureInRange(int lo, int hi)
+    {
+        int count = _pictureQueue.Count;
+        if (count == 0) return false;
+        int minSlot = Math.Min(lo, hi);
+        int maxSlot = Math.Max(lo, hi);
+        for (int i = 0; i < count; i++)
+        {
+            PictureCmd cmd = _pictureQueue[i];
+            if (cmd.HasSpan && TryGetSpanRange(cmd, out int spanLo, out int spanHi))
+            {
+                if (spanLo <= maxSlot && spanHi >= minSlot) return true;
+            }
+            else if (cmd.Number >= minSlot && cmd.Number <= maxSlot)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public void InvalidatePictureStateCache()
+    {
+        _pictureStateFrameCache.Clear();
+    }
+
+    private void InvalidatePictureStateCacheForCommand(PictureCmd cmd)
+    {
+        if (_pictureStateFrameCache.Count == 0) return;
+        if (cmd.HasSpan)
+        {
+            _pictureStateFrameCache.Clear();
+            return;
+        }
+        long baseKey = (long)cmd.Number << 8;
+        _pictureStateFrameCache.Remove(baseKey | 0L);
+        _pictureStateFrameCache.Remove(baseKey | 1L);
+        _pictureStateFrameCache.Remove(baseKey | 2L);
+        _pictureStateFrameCache.Remove(baseKey | 3L);
+        _pictureStateFrameCache.Remove(baseKey | 4L);
+        _pictureStateFrameCache.Remove(baseKey | 5L);
+        _pictureStateFrameCache.Remove(baseKey | 8L);
+        _pictureStateFrameCache.Remove(baseKey | 9L);
+        _pictureStateFrameCache.Remove(baseKey | 10L);
+    }
+
+    /// <summary>Drain queued picture commands as flat packed typed arrays (zero JSON churn).</summary>
+    public Godot.Collections.Dictionary TakePicturesPacked()
+    {
+        int count = _pictureQueue.Count;
+        if (count == 0)
+            return new Godot.Collections.Dictionary();
+
+        int totalArgs = 0;
+        int totalAnim = 0;
+        for (int i = 0; i < count; i++)
+        {
+            PictureCmd cmd = _pictureQueue[i];
+            if (cmd.Args != null) totalArgs += cmd.Args.Length;
+            if (cmd.Animate != null) totalAnim += cmd.Animate.Length;
+        }
+
+        var meta = new int[count * 7];
+        var files = new string[count];
+        var texts = new string[count];
+        var argsOffsets = new int[count + 1];
+        var argsFlat = totalArgs > 0 ? new int[totalArgs] : Array.Empty<int>();
+        var animOffsets = new int[count + 1];
+        var animFlat = totalAnim > 0 ? new int[totalAnim] : Array.Empty<int>();
+
+        int argWrite = 0;
+        int animWrite = 0;
+        for (int i = 0; i < count; i++)
+        {
+            PictureCmd cmd = _pictureQueue[i];
+            int m = i * 7;
+            meta[m] = cmd.Number;
+            meta[m + 1] = (int)cmd.Action;
+            meta[m + 2] = cmd.Anchor;
+            meta[m + 3] = cmd.Kind;
+            meta[m + 4] = cmd.ScaleMode;
+            meta[m + 5] = cmd.BlendMode;
+            meta[m + 6] = (cmd.KeepShift ? 1 : 0) | (cmd.Relative ? 2 : 0) | (cmd.HasSpan ? 4 : 0);
+            files[i] = cmd.File ?? string.Empty;
+            texts[i] = cmd.Text ?? string.Empty;
+
+            argsOffsets[i] = argWrite;
+            if (cmd.Args is { Length: > 0 } args)
+            {
+                Array.Copy(args, 0, argsFlat, argWrite, args.Length);
+                argWrite += args.Length;
+            }
+
+            animOffsets[i] = animWrite;
+            if (cmd.Animate is { Length: > 0 } anim)
+            {
+                Array.Copy(anim, 0, animFlat, animWrite, anim.Length);
+                animWrite += anim.Length;
+            }
+        }
+        argsOffsets[count] = argWrite;
+        animOffsets[count] = animWrite;
+
+        _pictureQueue.Clear();
+        _pictureQueueCompactThreshold = MaxPictureQueueSize;
+
+        return new Godot.Collections.Dictionary
+        {
+            ["count"] = count,
+            ["meta"] = meta,
+            ["files"] = files,
+            ["texts"] = texts,
+            ["args_offsets"] = argsOffsets,
+            ["args_flat"] = argsFlat,
+            ["anim_offsets"] = animOffsets,
+            ["anim_flat"] = animFlat,
+        };
+    }
 
     /// <summary>Drain queued picture commands as a JSON array (avoids managed Variant containers).</summary>
     public string TakePicturesJson()
@@ -889,6 +1046,7 @@ public partial class VmController : Node, IHost, IVmSession
     {
         _lastPictureAnchor = cmd.Anchor;
         _lastPictureKind = cmd.Kind;
+        InvalidatePictureStateCacheForCommand(cmd);
         int delay = GetPictureDelay(cmd);
         if (cmd.Action != PictureAction.DelayReset && delay > 0)
         {
@@ -1571,6 +1729,7 @@ public partial class VmController : Node, IHost, IVmSession
 
     public void Transition(int kind, int flags)
     {
+        _pictureStateFrameCache.Clear();
         EmitSignal(SignalName.TransitionRequested, kind, flags);
     }
 
@@ -1582,8 +1741,11 @@ public partial class VmController : Node, IHost, IVmSession
     public int? SaveLoad(SaveOp op) => SaveLoadHandler?.Invoke(op);
 
     /// <summary>151 ChangeColor: the argument is a palette index, so the colour layer maps it.</summary>
-    public void ChangeColor(int color, int frames) =>
+    public void ChangeColor(int color, int frames)
+    {
+        _pictureStateFrameCache.Clear();
         EmitSignal(SignalName.ColorChangeRequested, color, frames);
+    }
 
     /// <summary>174 ReturnToTitle: the VM unwinds its instances; the view restarts the title.</summary>
     public void ReturnToTitle() => EmitSignal(SignalName.ReturnToTitleRequested);
@@ -1596,11 +1758,33 @@ public partial class VmController : Node, IHost, IVmSession
     public int? PictureState(int number, int field)
     {
         if (_pictureStateTarget == null || !GodotObject.IsInstanceValid(_pictureStateTarget)) return null;
+        bool useCache = _insideStepFrame && (uint)field <= 0xFFu;
+        long cacheKey = ((long)number << 8) | ((uint)field & 0xFFu);
+        if (useCache)
+        {
+            if (!_pictureStateCacheHasPointer
+                || _pictureStateCachePointerX != PointerX
+                || _pictureStateCachePointerY != PointerY)
+            {
+                _pictureStateFrameCache.Clear();
+                _pictureStateCachePointerX = PointerX;
+                _pictureStateCachePointerY = PointerY;
+                _pictureStateCacheHasPointer = true;
+            }
+            else if (_pictureStateFrameCache.TryGetValue(cacheKey, out int cached))
+            {
+                return cached == int.MinValue ? null : cached;
+            }
+        }
         try
         {
             Variant answer = _pictureStateTarget.Call(_pictureStateMethod, number, field, new Vector2(PointerX, PointerY));
-            if (answer.VariantType != Variant.Type.Int) return null;
-            return answer.AsInt32();
+            int? resolved = answer.VariantType == Variant.Type.Int ? answer.AsInt32() : null;
+            if (useCache)
+            {
+                _pictureStateFrameCache[cacheKey] = resolved ?? int.MinValue;
+            }
+            return resolved;
         }
         catch (Exception ex)
         {
@@ -1706,6 +1890,8 @@ public partial class VmController : Node, IHost, IVmSession
     {
         _pictureStateTarget = target;
         _pictureStateMethod = method;
+        _pictureStateFrameCache.Clear();
+        _pictureStateCacheHasPointer = false;
     }
 
     public void ApplyInputPermission(uint raw) => Vm.ApplyInputPermission(raw);
@@ -2055,6 +2241,7 @@ public partial class VmController : Node, IHost, IVmSession
         _delayedPictures.Clear();
         _pictureQueue.Clear();
         _pictureQueueCompactThreshold = MaxPictureQueueSize;
+        _pictureStateFrameCache.Clear();
         _reservedEvents.Clear();
     }
     public void ResetDiagnostics() => Vm.ResetDiagnostics();
@@ -2089,6 +2276,8 @@ public partial class VmController : Node, IHost, IVmSession
         _delayedPictures.Clear();
         _pictureQueue.Clear();
         _pictureQueueCompactThreshold = MaxPictureQueueSize;
+        _pictureStateFrameCache.Clear();
+        _pictureStateCacheHasPointer = false;
         Vm.ReturnToTitleRequested = false;
         Vm.EndGameRequested = false;
         _packedHeldMask = 0;
@@ -2130,6 +2319,7 @@ public partial class VmController : Node, IHost, IVmSession
 
     public void Effect(int kind, int duration, int[] args)
     {
+        _pictureStateFrameCache.Clear();
         EmitSignal(SignalName.EffectRequested, kind, duration, args);
     }
 

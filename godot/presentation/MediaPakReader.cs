@@ -1529,11 +1529,78 @@ public partial class MediaPakReader : RefCounted
         return entry.Size <= MaxEntryBytes && entry.Offset <= len && entry.Size <= len - entry.Offset;
     }
 
+    /// <summary>
+    /// Clamps truncated RIFF/chunk sizes to the actual buffer length so retail WAV files with
+    /// off-by-few-bytes headers decode without triggering Godot's native truncation warning path.
+    /// Returns null when the input header already fits within <paramref name="span"/> (zero copy).
+    /// </summary>
+    internal static byte[]? TrySanitizeTruncatedWav(ReadOnlySpan<byte> span)
+    {
+        if (span.Length < 12)
+            return null;
+        if (span[0] != (byte)'R' || span[1] != (byte)'I' || span[2] != (byte)'F' || span[3] != (byte)'F'
+            || span[8] != (byte)'W' || span[9] != (byte)'A' || span[10] != (byte)'V' || span[11] != (byte)'E')
+        {
+            return null;
+        }
+
+        uint maxRiffSize = (uint)(span.Length - 8);
+        uint riffSize = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(4, 4));
+        bool needsClamp = riffSize > maxRiffSize;
+
+        if (!needsClamp)
+        {
+            int pos = 12;
+            while (pos + 8 <= span.Length)
+            {
+                uint chunkSize = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(pos + 4, 4));
+                long avail = (long)span.Length - (pos + 8);
+                if (chunkSize > avail)
+                {
+                    needsClamp = true;
+                    break;
+                }
+                long nextPos = (long)pos + 8L + chunkSize + ((chunkSize & 1u) != 0 ? 1L : 0L);
+                if (nextPos > span.Length || nextPos <= pos)
+                    break;
+                pos = (int)nextPos;
+            }
+        }
+
+        if (!needsClamp)
+            return null;
+
+        byte[] copy = span.ToArray();
+        if (riffSize > maxRiffSize)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(copy.AsSpan(4, 4), maxRiffSize);
+        }
+
+        int writePos = 12;
+        while (writePos + 8 <= copy.Length)
+        {
+            uint chunkSize = BinaryPrimitives.ReadUInt32LittleEndian(copy.AsSpan(writePos + 4, 4));
+            uint avail = (uint)(copy.Length - (writePos + 8));
+            if (chunkSize > avail)
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(copy.AsSpan(writePos + 4, 4), avail);
+                break;
+            }
+            long nextPos = (long)writePos + 8L + chunkSize + ((chunkSize & 1u) != 0 ? 1L : 0L);
+            if (nextPos > copy.Length || nextPos <= writePos)
+                break;
+            writePos = (int)nextPos;
+        }
+        return copy;
+    }
+
     internal static AudioStream? LoadWavFromBuffer(ReadOnlySpan<byte> span)
     {
+        byte[]? sanitized = TrySanitizeTruncatedWav(span);
+        ReadOnlySpan<byte> effective = sanitized != null ? sanitized.AsSpan() : span;
         // Local options dictionary avoids racing with Dispose() on another thread.
         using var options = new Godot.Collections.Dictionary();
-        return AudioStreamWav.LoadFromBuffer(span, options);
+        return AudioStreamWav.LoadFromBuffer(effective, options);
     }
 
     private byte[] RentBuffer(int size)

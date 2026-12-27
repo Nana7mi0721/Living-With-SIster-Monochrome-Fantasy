@@ -72,6 +72,7 @@ var _defer_render := false
 var _defer_render_depth := 0
 var _restoring_snapshot := false
 var _dirty_render_slots: Dictionary = {}
+var _hit_rect_cache: Dictionary = {}         # number -> cached Rect2 (invalidated on slot mutation)
 var _trimmed_texture_slots: Dictionary = {}  # number -> resolved_file
 var _cg_ui_hidden := false
 var _system_ui_capture_hidden := false
@@ -536,9 +537,7 @@ func draw_picture(number: int, action: int, file: String, text: String, args: Ar
 	args = _normalize_save1_autosave_label_args(number, kind, text, args, flags)
 	args = _normalize_save_preview_card_args(number, kind, args)
 
-	var prev_state: Dictionary = _states.get(number, {}).duplicate()
 	var prev_cmd: Dictionary = _cmds.get(number, {})
-	var prev_base: Vector2 = _base_sizes.get(number, prev_state.get("base_size", Vector2.ZERO))
 	# Only identical kind/file/text redraws directly; kind=2 text changes update in place when reusable.
 	var same_asset := not prev_cmd.is_empty() \
 		and int(prev_cmd.get("kind", -1)) == kind \
@@ -551,15 +550,21 @@ func draw_picture(number: int, action: int, file: String, text: String, args: Ar
 	if (redraws or text_update) and _can_reuse_picture(number, prev_cmd, args, kind):
 		var existing: Control = _pictures[number]
 		if existing != null and is_instance_valid(existing):
+			if redraws and _is_noop_static_redraw(number, prev_cmd, args, anchor, animate, flags):
+				return existing
 			if not text_update or _update_text_picture(existing, text):
+				var prev_state_reuse: Dictionary = _states.get(number, {}).duplicate()
 				if _trimmed_texture_slots.has(number):
 					_restore_trimmed_slot(number)
 				_base_sizes[number] = existing.get_meta("base_size", existing.size)
-				_states[number] = prev_state
-				_begin_draw(number, file, text, args, anchor, kind, animate, flags, prev_state)
+				_states[number] = prev_state_reuse
+				_begin_draw(number, file, text, args, anchor, kind, animate, flags, prev_state_reuse)
 				_store_cmd(number, 0, file, text, _resolved_move_args(number, args), anchor, kind, animate, flags)
 				_sync_system_ui_slot(number)
 				return existing
+
+	var prev_state: Dictionary = _states.get(number, {}).duplicate()
+	var prev_base: Vector2 = _base_sizes.get(number, prev_state.get("base_size", Vector2.ZERO))
 
 	if not _restoring_snapshot and not prev_cmd.is_empty():
 		args = _normalize_save_sd_swap_args(file, kind, args, flags, prev_cmd, prev_base, _preview_picture_base_size(file, kind, args))
@@ -589,6 +594,38 @@ func draw_picture(number: int, action: int, file: String, text: String, args: Ar
 	if not _restoring_snapshot and not file.is_empty():
 		_prefetch_adjacent_scene_textures(file)
 	return node
+
+
+func _is_noop_static_redraw(number: int, prev_cmd: Dictionary, args: Array, anchor: int, animate: Array, flags: Dictionary) -> bool:
+	if _trimmed_texture_slots.has(number) or _animating_slots.has(number) or _dirty_render_slots.has(number):
+		return false
+	if bool(flags.get("relative", false)) or _transition_duration(args) != 0:
+		return false
+	if int(prev_cmd.get("anchor", 0)) != anchor:
+		return false
+	if prev_cmd.get("args", []) != args:
+		return false
+	if prev_cmd.get("flags", {}) != flags:
+		return false
+	if prev_cmd.get("animate", []) != animate:
+		return false
+	var st: Dictionary = _states.get(number, {})
+	if st.is_empty() or bool(st.get("erase_after", false)) or bool(st.get("hidden", false)):
+		return false
+	if int(st.get("pattern_index", 1)) != maxi(1, _arg(args, 3, 1)):
+		return false
+	if not bool(flags.get("keep_shift", false)):
+		var sh: Variant = st.get("shift", null)
+		if sh is Array and (sh as Array).size() >= 2 and (int(sh[0]) != 0 or int(sh[1]) != 0):
+			return false
+	if (_arg(args, 10, 0) & _WolfConst.PIC_FLAG_TONE_MASK) != 0:
+		if st.get("tone", [100, 100, 100]) != _tone_from_args(args):
+			return false
+	var cur: Variant = st.get("current", null)
+	var tgt: Variant = st.get("target", null)
+	if not (cur is Dictionary) or not (tgt is Dictionary) or cur != tgt:
+		return false
+	return true
 
 
 func _can_reuse_picture(number: int, prev_cmd: Dictionary, args: Array, kind: int) -> bool:
@@ -696,6 +733,7 @@ func _free_picture(number: int) -> void:
 	_animating_slots.erase(number)
 	_visible_system_ui_slots.erase(number)
 	_dirty_render_slots.erase(number)
+	_hit_rect_cache.erase(number)
 	_trimmed_texture_slots.erase(number)
 	_clear_visual_slot(number)
 	if _pictures.has(number):
@@ -875,7 +913,9 @@ func _base_size_for(number: int, cmd: Dictionary = {}) -> Vector2:
 		return Vector2(_arg(args, 1, 0), _arg(args, 2, 0))
 	var holder: Control = _pictures.get(number)
 	if holder != null:
-		return holder.get_meta("base_size", holder.size)
+		var holder_base: Vector2 = holder.get_meta("base_size", holder.size)
+		if holder_base != Vector2.ZERO or not _trimmed_texture_slots.has(number):
+			return holder_base
 	var remembered: Vector2 = _base_sizes.get(number, Vector2.ZERO)
 	if remembered != Vector2.ZERO:
 		return remembered
@@ -1112,6 +1152,8 @@ static func _anchored_position(anchor: int, x: int, y: int, final_size: Vector2,
 
 
 func _hit_rect(number: int) -> Rect2:
+	if _hit_rect_cache.has(number):
+		return _hit_rect_cache[number]
 	var cmd: Dictionary = _cmds.get(number, {})
 	if cmd.is_empty():
 		return Rect2()
@@ -1152,6 +1194,7 @@ func _hit_rect(number: int) -> Rect2:
 		var delta := Vector2(target_w - rect.size.x, target_h - rect.size.y)
 		rect.position -= delta * 0.5
 		rect.size = Vector2(target_w, target_h)
+	_hit_rect_cache[number] = rect
 	return rect
 
 
@@ -1196,7 +1239,16 @@ func _build_picture(number: int, file: String, text: String, args: Array, anchor
 	var sys_spec := _PictureShapes.parse_sysgraphic(file) if is_window else {}
 	var texture: Texture2D = null
 	var resolved_file := file
-	if sys_spec.is_empty() and not file.is_empty() and assets != null:
+	var defer_hidden_restore := _restoring_snapshot \
+		and not is_window \
+		and sys_spec.is_empty() \
+		and not file.is_empty() \
+		and not file.strip_edges().begins_with("<") \
+		and _arg(args, 4, 255) == 0 \
+		and assets != null \
+		and not assets.has_cached(file, "texture") \
+		and assets.has_texture_candidate(file)
+	if not defer_hidden_restore and sys_spec.is_empty() and not file.is_empty() and assets != null:
 		texture = assets.texture(file)
 		# Fall back to the SystemGraphic banner when Picture/title* is absent in unpacked trees.
 		if texture == null and not is_window \
@@ -1213,6 +1265,25 @@ func _build_picture(number: int, file: String, text: String, args: Array, anchor
 		size = win_child.get_meta("window_size", win_child.size)
 		holder.add_child(win_child)
 		win_child.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	elif defer_hidden_restore:
+		# Defer decoding opacity=0 restored pictures until they become visible so save loads
+		# avoid synchronous image decodes and GPU uploads for off-screen/hidden UI slots.
+		var columns := maxi(1, _arg(args, 1, 1))
+		var rows := maxi(1, _arg(args, 2, 1))
+		size = Vector2.ZERO
+		holder.set_meta("split_columns", columns)
+		holder.set_meta("split_rows", rows)
+		holder.set_meta("resolved_file", resolved_file)
+		var rect := TextureRect.new()
+		rect.texture = null
+		rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		rect.stretch_mode = TextureRect.STRETCH_SCALE
+		rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		rect.use_parent_material = true
+		holder.add_child(rect)
+		rect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		holder.set_meta("texture_rect", rect)
+		_trimmed_texture_slots[number] = resolved_file
 	elif texture != null:
 		var columns := maxi(1, _arg(args, 1, 1))
 		var rows := maxi(1, _arg(args, 2, 1))
@@ -1253,6 +1324,8 @@ func _build_picture(number: int, file: String, text: String, args: Array, anchor
 		label.add_theme_color_override("font_color", Color(0, 0, 0, 0))
 		label.text = layout["text"]
 		holder.add_child(label)
+	elif file.is_empty() and text.is_empty() and (_arg(args, 4, 255) == 0 or kind == 2):
+		size = Vector2.ZERO
 	elif file.replace("\\", "/").to_lower().begins_with("save/"):
 		# Save-slot thumbnails absent for empty slots must stay transparent under blend=3.
 		size = Vector2.ZERO
@@ -1273,7 +1346,7 @@ func _build_picture(number: int, file: String, text: String, args: Array, anchor
 			label.use_parent_material = true
 			label.add_theme_font_size_override("font_size", 13)
 			holder.add_child(label)
-		else:
+		elif not file.is_empty():
 			push_warning("missing picture asset: %s (slot %d) left blank" % [file, number])
 
 	holder.set_meta("base_size", size)
@@ -1853,6 +1926,7 @@ func _lerp_pose(from: Dictionary, to: Dictionary, age: int, duration: int) -> Di
 
 
 func _render_picture(number: int) -> void:
+	_hit_rect_cache.erase(number)
 	if _defer_render:
 		_dirty_render_slots[number] = true
 		return
@@ -2180,13 +2254,29 @@ func _restore_trimmed_slot(number: int) -> bool:
 	if tex == null:
 		return false
 	var rect := rect_var as TextureRect
-	if node.has_meta("pattern_atlas") and node.get_meta("pattern_atlas") is AtlasTexture:
-		var atlas := node.get_meta("pattern_atlas") as AtlasTexture
+	var columns := maxi(1, int(node.get_meta("split_columns", 1)))
+	var rows := maxi(1, int(node.get_meta("split_rows", 1)))
+	var art_scale := assets.hd_scale(resolved_file) if assets != null else 1.0
+	var restored_base := _texture_cell_size(tex, columns, rows, art_scale)
+	node.set_meta("base_size", restored_base)
+	_base_sizes[number] = restored_base
+	if _states.has(number):
+		_states[number]["base_size"] = restored_base
+	_hit_rect_cache.erase(number)
+	if columns > 1 or rows > 1:
+		var atlas: AtlasTexture = null
+		if node.has_meta("pattern_atlas") and node.get_meta("pattern_atlas") is AtlasTexture:
+			atlas = node.get_meta("pattern_atlas") as AtlasTexture
+		else:
+			atlas = AtlasTexture.new()
+			node.set_meta("pattern_atlas", atlas)
 		atlas.atlas = tex
 		rect.texture = atlas
 		var state: Dictionary = _states.get(number, {})
 		if not state.is_empty():
 			_apply_pattern_cell(node, state)
+		else:
+			atlas.region = _cell_region(tex.get_size(), columns, rows, 1)
 	else:
 		rect.texture = tex
 	_trimmed_texture_slots.erase(number)
@@ -2223,6 +2313,7 @@ func clear_pictures() -> void:
 	_animating_slots.clear()
 	_visible_system_ui_slots.clear()
 	_dirty_render_slots.clear()
+	_hit_rect_cache.clear()
 	_trimmed_texture_slots.clear()
 	_prev_visual.clear()
 	_curr_visual.clear()
@@ -2425,5 +2516,6 @@ func _restore_pictures_inner(entries: Array) -> Dictionary:
 				_states[number] = st
 				_sync_animating_slot(number)
 				_sync_system_ui_slot(number)
+				_hit_rect_cache.erase(number)
 				_dirty_render_slots[number] = true
 	return {"tex_hits": tex_hits, "tex_misses": tex_misses}

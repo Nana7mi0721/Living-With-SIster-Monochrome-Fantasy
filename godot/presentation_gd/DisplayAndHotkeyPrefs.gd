@@ -281,21 +281,23 @@ static func compute_frame_pacing_policy(
 			"use_win_timer_period": false,
 		}
 	var safe_refresh := refresh_hz if (is_finite(refresh_hz) and refresh_hz > 0.0) else 60.0
+	if safe_refresh >= float(target) - REFRESH_RATE_TOLERANCE_HZ and is_windows and not is_exclusive_fullscreen:
+		# DWM composites windowed and borderless fullscreen frames without tearing on Windows;
+		# pre-present QPC pacing absorbs CPU variance before SwapBuffers at both matching (60 Hz)
+		# and high-refresh (90/120/240 Hz) rates instead of letting OpenGL wglSwapIntervalEXT(1)
+		# expose per-frame CPU deltas directly in Present intervals.
+		return {
+			"vsync_mode": DisplayServer.VSYNC_DISABLED,
+			"engine_max_fps": 0,
+			"use_win_pacer": true,
+			"use_win_timer_period": true,
+		}
 	if absf(safe_refresh - float(target)) <= REFRESH_RATE_TOLERANCE_HZ:
 		return {
 			"vsync_mode": DisplayServer.VSYNC_ENABLED,
 			"engine_max_fps": 0,
 			"use_win_pacer": false,
 			"use_win_timer_period": is_windows,
-		}
-	if safe_refresh > float(target) + REFRESH_RATE_TOLERANCE_HZ and is_windows and not is_exclusive_fullscreen:
-		# DWM composites windowed and borderless fullscreen frames without tearing on Windows;
-		# pre-present QPC pacing avoids Godot's post-present max_fps sleep turning CPU variance into Present jitter.
-		return {
-			"vsync_mode": DisplayServer.VSYNC_DISABLED,
-			"engine_max_fps": 0,
-			"use_win_pacer": true,
-			"use_win_timer_period": true,
 		}
 	return {
 		"vsync_mode": DisplayServer.VSYNC_ENABLED,

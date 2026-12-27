@@ -174,6 +174,46 @@ class MediaSniffer:
 			return null
 		return ImageTexture.create_from_image(image)
 
+	static func sanitize_wav_bytes(bytes: PackedByteArray) -> PackedByteArray:
+		var total_len := bytes.size()
+		if total_len < 12:
+			return bytes
+		if bytes[0] != 0x52 or bytes[1] != 0x49 or bytes[2] != 0x46 or bytes[3] != 0x46 \
+				or bytes[8] != 0x57 or bytes[9] != 0x41 or bytes[10] != 0x56 or bytes[11] != 0x45:
+			return bytes
+		var max_riff := total_len - 8
+		var riff_size := bytes.decode_u32(4)
+		var needs_clamp := riff_size > max_riff
+		if not needs_clamp:
+			var pos := 12
+			while pos + 8 <= total_len:
+				var chunk_size := bytes.decode_u32(pos + 4)
+				var avail := total_len - (pos + 8)
+				if chunk_size > avail:
+					needs_clamp = true
+					break
+				var next_pos := pos + 8 + chunk_size + (chunk_size & 1)
+				if next_pos > total_len or next_pos <= pos:
+					break
+				pos = next_pos
+		if not needs_clamp:
+			return bytes
+		var copy := bytes.duplicate()
+		if riff_size > max_riff:
+			copy.encode_u32(4, max_riff)
+		var write_pos := 12
+		while write_pos + 8 <= total_len:
+			var chunk_size := copy.decode_u32(write_pos + 4)
+			var avail := total_len - (write_pos + 8)
+			if chunk_size > avail:
+				copy.encode_u32(write_pos + 4, avail)
+				break
+			var next_pos := write_pos + 8 + chunk_size + (chunk_size & 1)
+			if next_pos > total_len or next_pos <= write_pos:
+				break
+			write_pos = next_pos
+		return copy
+
 	static func audio_from_bytes(bytes: PackedByteArray, fallback_ext: String = "") -> AudioStream:
 		if bytes.is_empty():
 			return null
@@ -183,7 +223,7 @@ class MediaSniffer:
 			"mp3":
 				return AudioStreamMP3.load_from_buffer(bytes)
 			"wav":
-				return AudioStreamWAV.load_from_buffer(bytes)
+				return AudioStreamWAV.load_from_buffer(sanitize_wav_bytes(bytes))
 		return null
 
 
@@ -257,6 +297,8 @@ var _prefetch_live_used_bytes: int = 0
 var _prefetch_live_budget_bytes: int = DEFAULT_BUDGET_BYTES
 var _inflight_decode: Dictionary = {}
 var _pending_images: Dictionary = {}
+var _inflight_audio_decode: Dictionary = {}
+var _pending_audio: Dictionary = {}
 var _pending_bytes: int = 0
 var _prefetch_task_ids: Array[int] = []
 var low_memory_count: int = 0
@@ -943,6 +985,18 @@ func audio(logical: String) -> AudioStream:
 		hits += 1
 		_touch(key)
 		return _cache[key]
+	var pre_aud := _take_pending_audio(key)
+	if not pre_aud.is_empty():
+		var pre_stream: AudioStream = pre_aud.get("stream", null)
+		if pre_stream != null:
+			var pre_aud_bytes := int(pre_aud.get("bytes", 0))
+			if bool(pre_aud.get("is_long", false)):
+				_store_long_audio(key, pre_stream, pre_aud_bytes)
+			else:
+				_store(key, pre_stream, pre_aud_bytes)
+			prefetch_hits += 1
+			hits += 1
+			return pre_stream
 	misses += 1
 	var norm_aud := _norm_key(logical)
 	var aud_fault_key := "audio:" + norm_aud
@@ -996,7 +1050,7 @@ func audio(logical: String) -> AudioStream:
 			file.close()
 		var ext := path.get_extension().to_lower()
 		var sniffed := _sniff_audio_format(header, ext)
-		if sniffed != ext:
+		if sniffed != ext or ext == "wav":
 			var bytes := FileAccess.get_file_as_bytes(path)
 			stream = _audio_from_bytes(bytes, sniffed)
 		else:
@@ -1005,8 +1059,6 @@ func audio(logical: String) -> AudioStream:
 					stream = AudioStreamOggVorbis.load_from_file(path)
 				"mp3":
 					stream = AudioStreamMP3.load_from_file(path)
-				"wav":
-					stream = AudioStreamWAV.load_from_file(path)
 	if stream == null:
 		_record_miss(logical)
 		return null
@@ -1386,7 +1438,7 @@ func prefetch_texture_async(logical: String) -> void:
 	var skip := _inflight_decode.has(key) \
 		or _pending_images.has(key) \
 		or _inflight_decode.size() >= MAX_PREFETCH_INFLIGHT \
-		or _pending_images.size() >= MAX_PREFETCH_PENDING \
+		or (_pending_images.size() + _inflight_decode.size()) >= MAX_PREFETCH_PENDING \
 		or (used_bytes + _pending_bytes) >= max_prefetch_bytes
 	_prefetch_mutex.unlock()
 	if skip:
@@ -1423,7 +1475,7 @@ func prefetch_texture_async(logical: String) -> void:
 	_prefetch_mutex.lock()
 	if _inflight_decode.has(key) or _pending_images.has(key) \
 			or _inflight_decode.size() >= MAX_PREFETCH_INFLIGHT \
-			or _pending_images.size() >= MAX_PREFETCH_PENDING \
+			or (_pending_images.size() + _inflight_decode.size()) >= MAX_PREFETCH_PENDING \
 			or (used_bytes + _pending_bytes) >= max_prefetch_bytes:
 		_prefetch_mutex.unlock()
 		return
@@ -1530,6 +1582,154 @@ func _trim_pending_prefetch_to(max_pending_bytes: int) -> int:
 	return dropped
 
 
+## Decode audio on WorkerThreadPool so common UI SEs and save-slot BGM/BGS are ready
+## without stalling the main thread on first playback.
+func prefetch_audio_async(logical: String) -> void:
+	_reap_completed_prefetch_tasks()
+	if logical.is_empty() or budget_bytes <= 0 or is_preload_suspended():
+		return
+	var norm_aud := _norm_key(logical)
+	if norm_aud.is_empty():
+		return
+	var key := _audio_cache_key(logical)
+	if (_long_audio_cache.has(key) and _long_audio_cache[key] is AudioStream) \
+			or (_cache.has(key) and _cache[key] is AudioStream):
+		return
+	var max_prefetch_bytes := int(floorf(float(budget_bytes) * PREFETCH_BUDGET_RATIO))
+	_prefetch_mutex.lock()
+	var skip := _inflight_audio_decode.has(key) \
+		or _pending_audio.has(key) \
+		or (_inflight_decode.size() + _inflight_audio_decode.size()) >= MAX_PREFETCH_INFLIGHT \
+		or _pending_audio.size() >= MAX_PREFETCH_PENDING \
+		or (used_bytes + _pending_bytes) >= max_prefetch_bytes
+	_prefetch_mutex.unlock()
+	if skip:
+		return
+
+	var source_kind := ""
+	var target_path := ""
+	var source_reader: Object = null
+	var is_long := _is_long_audio_key(logical)
+	var aud_fault_key := "audio:" + norm_aud
+	if mod_vfs != null and is_instance_valid(mod_vfs) and not _faulted_mod_assets.has(aud_fault_key) and mod_vfs.has_method("ReadAudioStream"):
+		var mod_aud_key := str(mod_vfs.call("ResolveAudioKey", logical)) if mod_vfs.has_method("ResolveAudioKey") else ""
+		if not mod_aud_key.is_empty():
+			source_kind = "mod"
+			target_path = logical
+			source_reader = mod_vfs
+			is_long = is_long or _is_long_audio_key(mod_aud_key)
+	if source_kind.is_empty():
+		var resolved := resolve(logical, "audio", true)
+		if resolved.is_empty():
+			return
+		is_long = is_long or _is_long_audio_path(resolved)
+		if resolved.begins_with(MEDIA_PREFIX):
+			if media_pak == null:
+				return
+			source_kind = "media"
+			target_path = resolved.substr(MEDIA_PREFIX.length())
+			source_reader = media_pak
+		else:
+			source_kind = "file"
+			target_path = resolved
+
+	_prefetch_mutex.lock()
+	if _inflight_audio_decode.has(key) or _pending_audio.has(key) \
+			or (_inflight_decode.size() + _inflight_audio_decode.size()) >= MAX_PREFETCH_INFLIGHT \
+			or _pending_audio.size() >= MAX_PREFETCH_PENDING \
+			or (used_bytes + _pending_bytes) >= max_prefetch_bytes:
+		_prefetch_mutex.unlock()
+		return
+	_inflight_audio_decode[key] = true
+	var task_epoch := _prefetch_epoch
+	var task_key_epoch := int(_prefetch_key_epochs.get(key, 0))
+	_prefetch_live_used_bytes = used_bytes
+	_prefetch_live_budget_bytes = budget_bytes
+	_prefetch_mutex.unlock()
+
+	var task_id := WorkerThreadPool.add_task(
+		_run_prefetch_audio_decode.bind(key, source_kind, target_path, source_reader, is_long, task_epoch, task_key_epoch),
+		false,
+		"AssetDB.prefetch_audio"
+	)
+	if task_id >= 0:
+		_prefetch_task_ids.append(task_id)
+	else:
+		_prefetch_mutex.lock()
+		_inflight_audio_decode.erase(key)
+		_prefetch_mutex.unlock()
+
+
+func _run_prefetch_audio_decode(
+		key: String,
+		source_kind: String,
+		target_path: String,
+		source_reader: Object,
+		is_long: bool,
+		task_epoch: int,
+		task_key_epoch: int
+	) -> void:
+	var stream: AudioStream = null
+	var raw_size := 0
+	match source_kind:
+		"mod":
+			if source_reader != null and source_reader.has_method("ReadAudioStream"):
+				stream = source_reader.call("ReadAudioStream", target_path)
+				if stream != null and source_reader.has_method("GetAudioEntrySize"):
+					raw_size = maxi(0, int(source_reader.call("GetAudioEntrySize", target_path)))
+		"media":
+			if source_reader != null:
+				if source_reader.has_method("ReadAudioStream"):
+					stream = source_reader.call("ReadAudioStream", target_path)
+					if stream != null and source_reader.has_method("GetEntrySize"):
+						raw_size = maxi(0, int(source_reader.call("GetEntrySize", target_path)))
+				elif source_reader.has_method("Read"):
+					var bytes: Variant = source_reader.call("Read", target_path)
+					if bytes is PackedByteArray and not (bytes as PackedByteArray).is_empty():
+						raw_size = (bytes as PackedByteArray).size()
+						stream = MediaSniffer.audio_from_bytes(bytes as PackedByteArray, target_path.get_extension())
+		"file":
+			var bytes := FileAccess.get_file_as_bytes(target_path)
+			if not bytes.is_empty():
+				raw_size = bytes.size()
+				stream = MediaSniffer.audio_from_bytes(bytes, target_path.get_extension())
+	if stream != null:
+		if "loop" in stream:
+			stream.set("loop", false)
+		if "loop_mode" in stream and stream is AudioStreamWAV:
+			(stream as AudioStreamWAV).loop_mode = AudioStreamWAV.LOOP_DISABLED
+	var aud_bytes := _audio_byte_size(stream, raw_size) if stream != null else 0
+	_prefetch_mutex.lock()
+	_inflight_audio_decode.erase(key)
+	var live_used := _prefetch_live_used_bytes
+	var live_budget := _prefetch_live_budget_bytes
+	if stream != null and task_epoch == _prefetch_epoch \
+			and int(_prefetch_key_epochs.get(key, 0)) == task_key_epoch \
+			and _pending_audio.size() < MAX_PREFETCH_PENDING \
+			and (is_long or (live_used + _pending_bytes + aud_bytes <= live_budget)):
+		_pending_audio[key] = {
+			"stream": stream,
+			"bytes": aud_bytes,
+			"is_long": is_long,
+		}
+		if not is_long:
+			_pending_bytes += aud_bytes
+	_prefetch_mutex.unlock()
+
+
+func _take_pending_audio(key: String) -> Dictionary:
+	_reap_completed_prefetch_tasks()
+	_prefetch_mutex.lock()
+	var entry: Dictionary = {}
+	if _pending_audio.has(key):
+		entry = _pending_audio[key]
+		_pending_audio.erase(key)
+		if not bool(entry.get("is_long", false)):
+			_pending_bytes = maxi(0, _pending_bytes - int(entry.get("bytes", 0)))
+	_prefetch_mutex.unlock()
+	return entry
+
+
 func _take_pending_prefetch(key: String) -> Dictionary:
 	_reap_completed_prefetch_tasks()
 	_prefetch_mutex.lock()
@@ -1546,8 +1746,9 @@ func _clear_pending_prefetch() -> int:
 	_reap_completed_prefetch_tasks()
 	_prefetch_mutex.lock()
 	_prefetch_epoch += 1
-	var dropped := _pending_images.size()
+	var dropped := _pending_images.size() + _pending_audio.size()
 	_pending_images.clear()
+	_pending_audio.clear()
 	_pending_bytes = 0
 	_prefetch_mutex.unlock()
 	return dropped
@@ -1584,9 +1785,17 @@ func has_pending_prefetch(logical: String) -> bool:
 
 func has_pending_prefetches() -> bool:
 	_prefetch_mutex.lock()
-	var any_ready := not _pending_images.is_empty() or not _inflight_decode.is_empty()
+	var any_ready := not _pending_images.is_empty() or not _inflight_decode.is_empty() \
+		or not _pending_audio.is_empty() or not _inflight_audio_decode.is_empty()
 	_prefetch_mutex.unlock()
 	return any_ready
+
+
+func has_ready_prefetches() -> bool:
+	_prefetch_mutex.lock()
+	var ready := not _pending_images.is_empty() or not _pending_audio.is_empty()
+	_prefetch_mutex.unlock()
+	return ready
 
 
 func can_accept_prefetch() -> bool:
@@ -1596,34 +1805,79 @@ func can_accept_prefetch() -> bool:
 	var max_prefetch_bytes := int(floorf(float(budget_bytes) * PREFETCH_BUDGET_RATIO))
 	_prefetch_mutex.lock()
 	var ok := _inflight_decode.size() < MAX_PREFETCH_INFLIGHT \
-		and _pending_images.size() < MAX_PREFETCH_PENDING \
+		and (_pending_images.size() + _inflight_decode.size()) < MAX_PREFETCH_PENDING \
 		and (used_bytes + _pending_bytes) < max_prefetch_bytes
 	_prefetch_mutex.unlock()
 	return ok
 
 
-## Promote up to [param max_items] worker-decoded images into the main texture LRU on the
-## main thread so subsequent async prefetch batches can decode without hitting MAX_PREFETCH_PENDING.
+## Promote up to [param max_items] worker-decoded images (and ready prefetched audio)
+## into the main LRU on the main thread so subsequent async prefetch batches can decode
+## without hitting MAX_PREFETCH_PENDING.
 func commit_ready_prefetches(max_items: int = 4) -> int:
+	return commit_ready_prefetches_budgeted(max_items, 0)
+
+
+## Time-budgeted variant of commit_ready_prefetches() for idle frame slicing.
+func commit_ready_prefetches_budgeted(max_items: int = 4, budget_usec: int = 0) -> int:
 	_reap_completed_prefetch_tasks()
 	var limit := maxi(1, max_items)
-	var ready_entries: Array[Dictionary] = []
-	_prefetch_mutex.lock()
-	var keys := _pending_images.keys()
-	var take_count := mini(limit, keys.size())
-	for i in take_count:
-		var k: String = str(keys[i])
-		var entry: Dictionary = _pending_images[k]
-		_pending_images.erase(k)
-		_pending_bytes = maxi(0, _pending_bytes - int(entry.get("bytes", 0)))
-		entry["_cache_key"] = k
-		ready_entries.append(entry)
-	if _pending_images.is_empty():
-		_pending_bytes = 0
-	_prefetch_mutex.unlock()
-
 	var committed := 0
-	for entry in ready_entries:
+
+	# Drain ready audio prefetches first (no GPU upload cost).
+	var ready_audio: Array[Dictionary] = []
+	_prefetch_mutex.lock()
+	if not _pending_audio.is_empty():
+		var akeys := _pending_audio.keys()
+		for ak in akeys:
+			var akey := str(ak)
+			var aentry: Dictionary = _pending_audio[akey]
+			_pending_audio.erase(akey)
+			if not bool(aentry.get("is_long", false)):
+				_pending_bytes = maxi(0, _pending_bytes - int(aentry.get("bytes", 0)))
+			aentry["_cache_key"] = akey
+			ready_audio.append(aentry)
+		if _pending_images.is_empty() and _pending_audio.is_empty():
+			_pending_bytes = 0
+	_prefetch_mutex.unlock()
+	for aentry in ready_audio:
+		var akey := str(aentry.get("_cache_key", ""))
+		var astream: AudioStream = aentry.get("stream", null)
+		if akey.is_empty() or astream == null:
+			continue
+		if (_long_audio_cache.has(akey) and _long_audio_cache[akey] is AudioStream) \
+				or (_cache.has(akey) and _cache[akey] is AudioStream):
+			continue
+		var abytes := int(aentry.get("bytes", 0))
+		if bool(aentry.get("is_long", false)):
+			_store_long_audio(akey, astream, abytes)
+		else:
+			_store(akey, astream, abytes)
+		prefetch_hits += 1
+		committed += 1
+
+	var start_usec := Time.get_ticks_usec() if budget_usec > 0 else 0
+	var tex_committed := 0
+	while tex_committed < limit:
+		if budget_usec > 0 and tex_committed > 0 and (Time.get_ticks_usec() - start_usec) >= budget_usec:
+			break
+		var entry: Dictionary = {}
+		_prefetch_mutex.lock()
+		if not _pending_images.is_empty():
+			var first_key := ""
+			for k in _pending_images:
+				first_key = str(k)
+				break
+			if not first_key.is_empty():
+				entry = _pending_images[first_key]
+				_pending_images.erase(first_key)
+				_pending_bytes = maxi(0, _pending_bytes - int(entry.get("bytes", 0)))
+				entry["_cache_key"] = first_key
+			if _pending_images.is_empty() and _pending_audio.is_empty():
+				_pending_bytes = 0
+		_prefetch_mutex.unlock()
+		if entry.is_empty():
+			break
 		var key: String = str(entry.get("_cache_key", ""))
 		if key.is_empty() or (_cache.has(key) and _cache[key] is Texture2D):
 			continue
@@ -1650,6 +1904,7 @@ func commit_ready_prefetches(max_items: int = 4) -> int:
 		_store(key, pre_tex, pre_bytes)
 		_emit_large_texture_if_needed(logical, pre_img, pre_bytes)
 		prefetch_hits += 1
+		tex_committed += 1
 		committed += 1
 	return committed
 
@@ -1663,20 +1918,26 @@ func pending_prefetch_count() -> int:
 
 func invalidate(logical: String) -> void:
 	var tex_key := _tex_cache_key(logical)
+	var aud_key := _audio_cache_key(logical)
 	_prefetch_mutex.lock()
-	# Only the invalidated key is retired: bumping the shared epoch here would
+	# Only the invalidated keys are retired: bumping the shared epoch here would
 	# discard every unrelated prefetch that is still decoding.
 	_prefetch_key_epoch_counter += 1
 	_prefetch_key_epochs[tex_key] = _prefetch_key_epoch_counter
+	_prefetch_key_epochs[aud_key] = _prefetch_key_epoch_counter
 	if _prefetch_key_epochs.size() > MAX_PREFETCH_KEY_EPOCHS:
 		_prune_prefetch_key_epochs()
 	if _pending_images.has(tex_key):
 		var old_entry: Dictionary = _pending_images[tex_key]
 		_pending_images.erase(tex_key)
 		_pending_bytes = maxi(0, _pending_bytes - int(old_entry.get("bytes", 0)))
+	if _pending_audio.has(aud_key):
+		var old_aud: Dictionary = _pending_audio[aud_key]
+		_pending_audio.erase(aud_key)
+		if not bool(old_aud.get("is_long", false)):
+			_pending_bytes = maxi(0, _pending_bytes - int(old_aud.get("bytes", 0)))
 	_prefetch_mutex.unlock()
 	_erase_cache_key(tex_key)
-	var aud_key := _audio_cache_key(logical)
 	_erase_cache_key(aud_key)
 	_long_audio_cache.erase(aud_key)
 	if _long_audio_sizes.has(aud_key):
