@@ -54,6 +54,10 @@ const _IosFilePickerBridge := preload("res://presentation/IosFilePickerBridge.cs
 const _LanSaveUploadServer := preload("res://presentation/LanSaveUploadServer.cs")
 const _LanPeerDiscovery := preload("res://presentation/LanPeerDiscovery.cs")
 const _LanPeerClient := preload("res://presentation/LanPeerClient.cs")
+const _SaveDeleteConfirmModal := preload("res://presentation_gd/SaveDeleteConfirmModal.gd")
+const _MobileQuickDrawerView := preload("res://presentation_gd/MobileQuickDrawerView.gd")
+const _SystemSettingsModalView := preload("res://presentation_gd/SystemSettingsModalView.gd")
+const _OverlayHudAndFaultView := preload("res://presentation_gd/OverlayHudAndFaultView.gd")
 
 const BACKLOG_LIMIT := 200
 const BACKLOG_LINE_STEP := 24
@@ -73,11 +77,7 @@ const FAULT_MODAL_Z_INDEX := 200
 
 var _toast_label: Label
 var _toast_action_btn: Button
-var _toast_action_cb: Callable = Callable()
 var _toast_until := 0
-var _joy_toast_root: PanelContainer
-var _joy_toast_label: Label
-var _joy_toast_until_ms := 0
 var _joy_toast_last_device := ""
 var _joy_toast_last_ms := -1
 var _joy_toast_show_count := 0
@@ -114,7 +114,6 @@ var _save_confirm_in_title := false
 var _save_delete_confirm_root: Control
 var _save_delete_confirm_label: Label
 var _save_delete_confirm_cancel_btn: Button
-var _save_delete_confirm_ok_btn: Button
 var _save_delete_confirm_open := false
 
 var _quit_confirm_root: Control
@@ -125,11 +124,7 @@ var _save_bar_root: PanelContainer
 var _save_bar_button: Button
 var _save_bar_quicksave_btn: Button
 var _save_bar_quickload_btn: Button
-var _save_bar_in_title := false
 var _save_bar_state_valid := false
-var _save_bar_last_visible := false
-var _save_bar_last_in_title := false
-var _save_bar_last_can_quick := false
 
 var _transfer_root: Control
 var _transfer_title: Label
@@ -271,12 +266,7 @@ var _drawer_panel: PanelContainer
 var _drawer_scroll: ScrollContainer
 var _drawer_tab: Button
 var _drawer_gameplay_box: VBoxContainer
-var _drawer_thumb_grid: GridContainer
-var _drawer_auto_row: HBoxContainer
-var _drawer_backlog_btn: Button
-var _drawer_auto_read_btn: Button
 var _drawer_auto_speed_btn: Button
-var _drawer_hide_ui_btn: Button
 var _drawer_transfer_btn: Button
 var _drawer_mods_btn: Button
 var _drawer_settings_btn: Button
@@ -285,45 +275,20 @@ var _drawer_quicksave_btn: Button
 var _drawer_quickload_btn: Button
 var _drawer_close_btn: Button
 var _auto_badge_root: PanelContainer
-var _auto_badge_label: Label
-var _auto_badge_active := false
-var _auto_badge_speed_label := "中"
 var _drawer_open := false
 var _touch_ui_enabled := false
-var _drawer_tab_context := "hidden"
 var _drawer_state_valid := false
-var _drawer_last_in_title := false
-var _drawer_last_can_quick := false
-var _drawer_last_perf_label := ""
-var _drawer_last_low_power_label := ""
-var _drawer_last_scale_label := ""
-var _drawer_last_tab_context := ""
-var _drawer_last_touch_ui_enabled := false
-var _drawer_last_open := false
-var _drawer_last_modal_open := false
-var _drawer_last_auto_read_enabled := false
-var _drawer_last_auto_speed_label := ""
-var _drawer_last_gamepad_swap := false
-var _drawer_last_gamepad_sens_label := ""
 var _drawer_gesture_card: PanelContainer
 var _drawer_gesture_dismissed := false
 var _mobile_hints_path := MOBILE_HINTS_PATH
-var _mobile_hints_loaded := false
 
 var _fault_root: Control
 var _fault_reason: Label
-var _fault_hint: Label
-var _fault_recover_button: Button
 var _fault_close_button: Button
-var _diagnostics_path := ""
 
 var _stats_root: PanelContainer
-var _stats_label: Label
-var _stats_open := false
 
 var _debug_root: PanelContainer
-var _debug_label: Label
-var _debug_open := false
 
 var _mods_root: Control
 var _mods_list_box: VBoxContainer
@@ -354,52 +319,30 @@ var _safe_boot_body_label: Label
 var _safe_boot_ok_btn: Button
 var _safe_boot_open := false
 var _centered_modal_shells: Array[Dictionary] = []
-var _bg_resume_banner: PanelContainer
-var _bg_resume_continue_btn: Button
-var _bg_resume_dismiss_btn: Button
-var _bg_resume_banner_visible := false
 var _cg_ui_hidden := false
 
 var _audio_root: Control
 var _audio_open := false
-var _audio_syncing := false
-var _audio_master_label: Label
 var _audio_master_slider: HSlider
-var _audio_master_value_label: Label
-var _audio_master_step := 5
-var _audio_sliders: Array[HSlider] = []
-var _audio_level_labels: Array[Label] = []
-var _audio_mute_btn: Button
 var _audio_close_btn: Button
-var _audio_levels: Array[int] = [10, 10, 10]
-var _audio_muted := false
 
 var _settings_root: Control
 var _settings_panel: PanelContainer
 var _settings_scroll: ScrollContainer
 var _settings_open := false
-var _settings_active_tab := "display"
-var _settings_tab_buttons: Dictionary = {}
-var _settings_tab_containers: Dictionary = {}
 var _settings_reset_btn: Button
 var _settings_close_btn: Button
-var _settings_refresh_subtitle: Label
-var _settings_fps_row: HBoxContainer
-var _settings_fps_buttons: Dictionary = {}
-var _settings_fps_tiers_cache: Array[int] = []
-var _settings_scale_buttons: Array[Button] = []
 var _settings_low_power_btn: Button
-var _settings_touch_double_tap_btn: Button
-var _settings_auto_speed_buttons: Array[Button] = []
 var _settings_gesture_toggle_btn: Button
 var _settings_gamepad_toggle_btn: Button
-var _settings_gamepad_body: VBoxContainer
 var _settings_gamepad_expanded := false
-var _settings_gamepad_user_toggled := false
-var _settings_gamepad_swap_buttons: Array[Button] = []
-var _settings_gamepad_sens_buttons: Array[Button] = []
 var _settings_status_label: Label
-var _settings_snapshot: Dictionary = {}
+
+
+var _save_delete_modal: _SaveDeleteConfirmModal
+var _drawer_view: _MobileQuickDrawerView
+var _settings_view: _SystemSettingsModalView
+var _hud_fault_view: _OverlayHudAndFaultView
 
 
 func _init() -> void:
@@ -410,319 +353,79 @@ func _init() -> void:
 	var ui_theme := Theme.new()
 	ui_theme.default_font = UiSkin.system_ui_font()
 	theme = ui_theme
+	_save_delete_modal = _SaveDeleteConfirmModal.new(self)
+	_drawer_view = _MobileQuickDrawerView.new(self)
+	_settings_view = _SystemSettingsModalView.new(self)
+	_hud_fault_view = _OverlayHudAndFaultView.new(self)
 	_build_toast()
 	_build_title_confirm()
 
 
 func _build_toast() -> void:
-	_toast_label = Label.new()
-	_toast_label.name = "Toast"
-	_toast_label.position = Vector2(112, 64)
-	_toast_label.size = Vector2(800, 44)
-	_toast_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_toast_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	_toast_label.add_theme_font_override("font", UiSkin.system_ui_font())
-	_toast_label.add_theme_font_size_override("font_size", 18)
-	_toast_label.add_theme_color_override("font_color", Color(1, 0.94, 0.75))
-	_toast_label.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.9))
-	_toast_label.add_theme_constant_override("outline_size", 4)
-	_toast_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_toast_label.focus_mode = Control.FOCUS_NONE
-	_toast_label.z_index = 95
-	_toast_label.visible = false
-	add_child(_toast_label)
-
-	_toast_action_btn = Button.new()
-	_toast_action_btn.name = "ToastActionButton"
-	_toast_action_btn.position = Vector2(432, 106)
-	_toast_action_btn.size = Vector2(160, 32)
-	_toast_action_btn.z_index = 96
-	_toast_action_btn.visible = false
-	_toast_action_btn.add_theme_font_override("font", UiSkin.system_ui_bold_font())
-	_toast_action_btn.add_theme_font_size_override("font_size", 14)
-	_toast_action_btn.pressed.connect(func() -> void:
-		var cb := _toast_action_cb
-		_toast_action_cb = Callable()
-		if _toast_action_btn != null:
-			_toast_action_btn.visible = false
-		if cb.is_valid():
-			cb.call()
-	)
-	add_child(_toast_action_btn)
-
+	_hud_fault_view.build_toast()
 
 func show_toast(text: String, duration_ms: int = 1500) -> void:
-	if _toast_label == null:
-		return
-	_toast_label.text = text
-	_toast_label.visible = not _cg_ui_hidden
-	_toast_action_cb = Callable()
-	if _toast_action_btn != null:
-		_toast_action_btn.visible = false
-	_toast_until = Time.get_ticks_msec() + maxi(1500, duration_ms)
-
+	_hud_fault_view.show_toast(text, duration_ms)
 
 func show_toast_with_action(text: String, action_label: String, callback: Callable, duration_ms: int = 5000) -> void:
-	if _toast_label == null:
-		return
-	_toast_label.text = text
-	_toast_label.visible = not _cg_ui_hidden
-	_toast_until = Time.get_ticks_msec() + maxi(1500, duration_ms)
-	if _toast_action_btn != null and not action_label.is_empty() and callback.is_valid():
-		_toast_action_btn.text = action_label
-		_toast_action_cb = callback
-		_toast_action_btn.position = Vector2(432.0, _toast_label.position.y + 42.0)
-		_toast_action_btn.visible = not _cg_ui_hidden
-	else:
-		_toast_action_cb = Callable()
-		if _toast_action_btn != null:
-			_toast_action_btn.visible = false
-
+	_hud_fault_view.show_toast_with_action(text, action_label, callback, duration_ms)
 
 func _build_joy_toast() -> void:
-	if _joy_toast_root != null:
-		return
-	_joy_toast_root = PanelContainer.new()
-	_joy_toast_root.name = "JoypadToast"
-	_joy_toast_root.z_index = 97
-	_joy_toast_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_joy_toast_root.focus_mode = Control.FOCUS_NONE
-	_joy_toast_root.visible = false
-	var pill := StyleBoxFlat.new()
-	pill.bg_color = Color(0.08, 0.10, 0.14, 0.88)
-	pill.border_color = Color(0.62, 0.78, 0.96, 0.85)
-	pill.set_border_width_all(1)
-	pill.set_corner_radius_all(10)
-	pill.content_margin_left = 14.0
-	pill.content_margin_right = 14.0
-	pill.content_margin_top = 5.0
-	pill.content_margin_bottom = 5.0
-	_joy_toast_root.add_theme_stylebox_override("panel", pill)
-	add_child(_joy_toast_root)
-
-	_joy_toast_label = Label.new()
-	_joy_toast_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_joy_toast_label.focus_mode = Control.FOCUS_NONE
-	_joy_toast_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_joy_toast_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	_joy_toast_label.add_theme_font_override("font", UiSkin.system_ui_font())
-	_joy_toast_label.add_theme_font_size_override("font_size", 14)
-	_joy_toast_label.add_theme_color_override("font_color", Color(0.94, 0.96, 1.0, 0.98))
-	_joy_toast_root.add_child(_joy_toast_label)
-	_layout_joy_toast()
-
+	_hud_fault_view.build_joy_toast()
 
 func _layout_joy_toast() -> void:
-	if _joy_toast_root == null:
-		return
-	var left_inset := float(_safe_insets.get("left", 0.0))
-	var right_inset := float(_safe_insets.get("right", 0.0))
-	var top_inset := float(_safe_insets.get("top", 0.0))
-	var avail_w := 1024.0 - left_inset - right_inset
-	var pill_w := clampf(_joy_toast_root.get_combined_minimum_size().x, 180.0, minf(480.0, avail_w - 32.0))
-	var pill_h := maxf(30.0, _joy_toast_root.get_combined_minimum_size().y)
-	var x := left_inset + (avail_w - pill_w) * 0.5
-	_joy_toast_root.position = Vector2(x, 14.0 + top_inset)
-	_joy_toast_root.size = Vector2(pill_w, pill_h)
-
+	_hud_fault_view.layout_joy_toast()
 
 func show_joypad_toast(connected: bool, device_name: String, now_ms: int = -1) -> void:
-	_build_joy_toast()
-	var clean_name := device_name.strip_edges()
-	if clean_name.is_empty():
-		clean_name = "手柄"
-	elif clean_name.length() > 28:
-		clean_name = clean_name.left(27) + "…"
-	var now := now_ms if now_ms >= 0 else Time.get_ticks_msec()
-	var is_same_device_jitter := clean_name == _joy_toast_last_device \
-		and _joy_toast_last_ms >= 0 \
-		and (now - _joy_toast_last_ms) >= 0 \
-		and (now - _joy_toast_last_ms) < JOY_TOAST_DEBOUNCE_MS
-	if not is_same_device_jitter:
-		_joy_toast_show_count += 1
-	_joy_toast_last_device = clean_name
-	_joy_toast_last_ms = now
-	_joy_toast_until_ms = now + JOY_TOAST_DURATION_MS
-	if _joy_toast_label != null:
-		_joy_toast_label.text = ("手柄已连接：%s" if connected else "手柄已断开：%s") % clean_name
-	if _joy_toast_root != null:
-		_joy_toast_root.visible = not _cg_ui_hidden
-		_joy_toast_root.reset_size()
-		_layout_joy_toast()
-
+	_hud_fault_view.show_joypad_toast(connected, device_name, now_ms)
 
 func joypad_toast_visible() -> bool:
-	return _joy_toast_root != null and _joy_toast_root.visible
-
+	return _hud_fault_view.joypad_toast_visible()
 
 func joypad_toast_text() -> String:
-	return _joy_toast_label.text if _joy_toast_label != null else ""
-
+	return _hud_fault_view.joypad_toast_text()
 
 func joypad_toast_node() -> Control:
-	return _joy_toast_root
-
+	return _hud_fault_view.joypad_toast_node()
 
 func joypad_toast_show_count() -> int:
-	return _joy_toast_show_count
-
+	return _hud_fault_view.joypad_toast_show_count()
 
 func tick_toast(now_ms: int = -1) -> void:
-	var now := now_ms if now_ms >= 0 else Time.get_ticks_msec()
-	if _toast_label != null and _toast_label.visible and now >= _toast_until:
-		_toast_label.visible = false
-		_toast_action_cb = Callable()
-		if _toast_action_btn != null:
-			_toast_action_btn.visible = false
-	if _joy_toast_root != null and _joy_toast_root.visible and now >= _joy_toast_until_ms:
-		_joy_toast_root.visible = false
-
+	_hud_fault_view.tick_toast(now_ms)
 
 func is_toast_active() -> bool:
-	return (_toast_label != null and _toast_label.visible) or (_joy_toast_root != null and _joy_toast_root.visible)
-
+	return _hud_fault_view.is_toast_active()
 
 func toast_action_button_visible() -> bool:
-	return _toast_action_btn != null and _toast_action_btn.visible
-
-
-# Background Survival Resume Banner (Title Screen).
+	return _hud_fault_view.toast_action_button_visible()
 
 func _build_bg_resume_banner() -> void:
-	if _bg_resume_banner != null:
-		return
-	_bg_resume_banner = PanelContainer.new()
-	_bg_resume_banner.name = "BgResumeBanner"
-	_bg_resume_banner.z_index = 96
-	_bg_resume_banner.mouse_filter = Control.MOUSE_FILTER_STOP
-	var style := StyleBoxFlat.new()
-	style.bg_color = Color(0.08, 0.11, 0.16, 0.92)
-	style.border_color = Color(0.45, 0.65, 0.90, 0.88)
-	style.set_border_width_all(1)
-	style.set_corner_radius_all(8)
-	style.set_content_margin_all(6)
-	_bg_resume_banner.add_theme_stylebox_override("panel", style)
-	var row := HBoxContainer.new()
-	row.add_theme_constant_override("separation", 10)
-	row.alignment = BoxContainer.ALIGNMENT_CENTER
-	_bg_resume_banner.add_child(row)
-
-	var lbl := Label.new()
-	lbl.text = "检测到上次后台进度"
-	lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	lbl.add_theme_font_override("font", UiSkin.system_ui_bold_font())
-	lbl.add_theme_font_size_override("font_size", 15)
-	lbl.add_theme_color_override("font_color", Color(0.95, 0.97, 1.0, 1.0))
-	row.add_child(lbl)
-
-	var boxes := _modal_button_boxes()
-	_bg_resume_continue_btn = Button.new()
-	_bg_resume_continue_btn.text = "继续游玩"
-	_style_modal_button(_bg_resume_continue_btn, boxes, Vector2(96, 28), 14)
-	_bg_resume_continue_btn.pressed.connect(func() -> void:
-		hide_bg_resume_banner()
-		bg_resume_continue_requested.emit()
-	)
-	row.add_child(_bg_resume_continue_btn)
-
-	_bg_resume_dismiss_btn = Button.new()
-	_bg_resume_dismiss_btn.text = "忽略"
-	_style_modal_button(_bg_resume_dismiss_btn, boxes, Vector2(68, 28), 14)
-	_bg_resume_dismiss_btn.pressed.connect(func() -> void:
-		hide_bg_resume_banner()
-		bg_resume_dismiss_requested.emit()
-	)
-	row.add_child(_bg_resume_dismiss_btn)
-
-	_bg_resume_banner.visible = false
-	add_child(_bg_resume_banner)
-	_layout_bg_resume_banner()
-
+	_hud_fault_view.build_bg_resume_banner()
 
 func _layout_bg_resume_banner() -> void:
-	if _bg_resume_banner == null:
-		return
-	var left_inset := float(_safe_insets.get("left", 0.0))
-	var right_inset := float(_safe_insets.get("right", 0.0))
-	var top_inset := float(_safe_insets.get("top", 0.0))
-	var avail_w := 1024.0 - left_inset - right_inset
-	var banner_w := clampf(avail_w - 180.0, 380.0, 560.0)
-	var banner_x := maxf(88.0 + left_inset, left_inset + (avail_w - banner_w) * 0.5)
-	_bg_resume_banner.position = Vector2(banner_x, 10.0 + top_inset)
-	_bg_resume_banner.size = Vector2(banner_w, 42.0)
-
+	_hud_fault_view.layout_bg_resume_banner()
 
 func show_bg_resume_banner() -> void:
-	_build_bg_resume_banner()
-	_bg_resume_banner_visible = true
-	_layout_bg_resume_banner()
-	if _bg_resume_banner != null:
-		_bg_resume_banner.visible = not is_modal_open() and not _cg_ui_hidden
-
+	_hud_fault_view.show_bg_resume_banner()
 
 func hide_bg_resume_banner() -> void:
-	_bg_resume_banner_visible = false
-	if _bg_resume_banner != null:
-		_bg_resume_banner.visible = false
-
+	_hud_fault_view.hide_bg_resume_banner()
 
 func sync_bg_resume_banner_visibility(allow_visible: bool) -> void:
-	if _bg_resume_banner == null:
-		return
-	_bg_resume_banner.visible = _bg_resume_banner_visible and allow_visible and not is_modal_open() and not _cg_ui_hidden
-
+	_hud_fault_view.sync_bg_resume_banner_visibility(allow_visible)
 
 func cg_ui_hidden() -> bool:
 	return _cg_ui_hidden
 
-
-## Hide/restore non-modal overlay HUDs, drawer tab, save bar, and transient toast for CG viewing.
 func set_cg_ui_hidden(hidden: bool) -> void:
-	if _cg_ui_hidden == hidden:
-		return
-	_cg_ui_hidden = hidden
-	_drawer_state_valid = false
-	_save_bar_state_valid = false
-	_layout_drawer()
-	if _save_bar_root != null and hidden:
-		_save_bar_root.visible = false
-	if _stats_root != null:
-		_stats_root.visible = _stats_open and not hidden
-	if _debug_root != null:
-		_debug_root.visible = _debug_open and not hidden
-	if _auto_badge_root != null:
-		_auto_badge_root.visible = _auto_badge_active and not hidden
-	if _bg_resume_banner != null and hidden:
-		_bg_resume_banner.visible = false
-	if hidden:
-		if _toast_label != null:
-			_toast_label.visible = false
-		if _toast_action_btn != null:
-			_toast_action_btn.visible = false
-		if _joy_toast_root != null:
-			_joy_toast_root.visible = false
-	else:
-		var now := Time.get_ticks_msec()
-		if _toast_label != null and now < _toast_until and not _toast_label.text.is_empty():
-			_toast_label.visible = true
-			if _toast_action_btn != null and _toast_action_cb.is_valid():
-				_toast_action_btn.visible = true
-		if _joy_toast_root != null and now < _joy_toast_until_ms and _joy_toast_label != null and not _joy_toast_label.text.is_empty():
-			_joy_toast_root.visible = true
-
+	_hud_fault_view.set_cg_ui_hidden(hidden)
 
 func bg_resume_banner_visible() -> bool:
-	return _bg_resume_banner != null and _bg_resume_banner.visible
-
+	return _hud_fault_view.bg_resume_banner_visible()
 
 func bg_resume_banner_rect() -> Rect2:
-	if _bg_resume_banner == null or not _bg_resume_banner.visible:
-		return Rect2()
-	return Rect2(_bg_resume_banner.position, _bg_resume_banner.size)
-
-
-# F9 Backlog.
+	return _hud_fault_view.bg_resume_banner_rect()
 
 func _build_backlog_overlay() -> void:
 	var shell := _create_modal_shell("MessageBacklog", 120, 0.78, Vector2.ZERO, false, [14, 14, 14, 14], 8, [60, 40, 60, 40])
@@ -1417,90 +1120,11 @@ func _layout_hud_overlays() -> void:
 # Fatal Fault Modal.
 
 func _build_fault_modal(has_save: bool) -> void:
-	var is_ios := _is_ios_platform()
-	if _fault_root != null:
-		_fault_root.visible = true
-		if _fault_recover_button != null:
-			_fault_recover_button.disabled = not has_save
-		if _fault_close_button != null:
-			_fault_close_button.visible = not is_ios
-			_fault_close_button.disabled = is_ios
-		return
-	var shell := _create_modal_shell("FaultModal", FAULT_MODAL_Z_INDEX, 0.72, Vector2(280.0, 130.0), false, [16, 16, 16, 16], 10)
-	_fault_root = shell["root"]
-	_fault_root.z_index = FAULT_MODAL_Z_INDEX
-	_fault_root.visible = true
-	var column: VBoxContainer = shell["column"]
-
-	var title := Label.new()
-	title.text = "运行错误：未实现的指令（Faulted）"
-	title.add_theme_font_size_override("font_size", 20)
-	column.add_child(title)
-
-	_fault_reason = Label.new()
-	_fault_reason.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_fault_reason.custom_minimum_size = Vector2(0, 56)
-	column.add_child(_fault_reason)
-
-	_fault_hint = Label.new()
-	_fault_hint.text = "存档槽已锁定：修复前不会写入任何存档；可先导出诊断包。"
-	_fault_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_fault_hint.add_theme_font_size_override("font_size", 14)
-	column.add_child(_fault_hint)
-
-	var buttons := GridContainer.new()
-	buttons.columns = 2
-	buttons.add_theme_constant_override("h_separation", 8)
-	buttons.add_theme_constant_override("v_separation", 8)
-	column.add_child(buttons)
-	var export_button := Button.new()
-	export_button.text = "导出诊断包"
-	export_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	export_button.pressed.connect(func() -> void: fault_export_requested.emit())
-	buttons.add_child(export_button)
-	var recover_button := Button.new()
-	recover_button.text = "回到最近存档（若存在）"
-	recover_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	recover_button.disabled = not has_save
-	recover_button.pressed.connect(func() -> void: fault_recover_requested.emit())
-	buttons.add_child(recover_button)
-	_fault_recover_button = recover_button
-	var restart_button := Button.new()
-	restart_button.text = "返回标题（放弃当前进度）"
-	restart_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	restart_button.pressed.connect(func() -> void: fault_restart_requested.emit())
-	buttons.add_child(restart_button)
-	var close_button := Button.new()
-	_fault_close_button = close_button
-	close_button.text = "隐藏（返回键重开）" if _touch_ui_enabled else "隐藏（Esc/F12/返回键 重开）"
-	close_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	close_button.visible = not is_ios
-	close_button.disabled = is_ios
-	close_button.pressed.connect(func() -> void:
-		if _is_ios_platform():
-			return
-		_fault_root.visible = false
-		fault_modal_closed.emit()
-	)
-	buttons.add_child(close_button)
-
+	_hud_fault_view.build_fault_modal(has_save)
 
 func show_fault_modal(reason: String, has_save: bool) -> void:
-	close_other_modals("fault")
-	_build_fault_modal(has_save)
-	if _fault_root != null:
-		_fault_root.z_index = FAULT_MODAL_Z_INDEX
-		_fault_root.visible = true
-	if _fault_reason != null:
-		_fault_reason.text = reason if not reason.is_empty() else "unhandled opcode"
-	if not _touch_ui_enabled and is_inside_tree():
-		if _fault_close_button != null and _fault_close_button.visible and not _fault_close_button.disabled:
-			_fault_close_button.grab_focus()
-		elif _fault_recover_button != null and not _fault_recover_button.disabled:
-			_fault_recover_button.grab_focus()
+	_hud_fault_view.show_fault_modal(reason, has_save)
 
-
-## Unified mutual-exclusion closer for regular overlays (never closes FaultModal).
 func close_other_modals(except_modal: String = "") -> void:
 	if except_modal != "mods_confirm" and _mods_confirm_open and has_method("close_mods_confirm"):
 		Callable(self, "close_mods_confirm").call()
@@ -1525,7 +1149,6 @@ func close_other_modals(except_modal: String = "") -> void:
 	if except_modal != "audio" and except_modal != "settings" and (_settings_open or _audio_open):
 		close_settings()
 
-
 func _record_joy_cancel_timestamp_for_host() -> void:
 	var host := get_parent()
 	if host == null:
@@ -1540,224 +1163,59 @@ func _record_joy_cancel_timestamp_for_host() -> void:
 			sibling.call("record_joy_cancel_timestamp")
 			return
 
-
 func hide_fault_modal() -> void:
-	if _fault_root != null:
-		_fault_root.visible = false
-
+	_hud_fault_view.hide_fault_modal()
 
 func fault_modal_visible() -> bool:
-	return _fault_root != null and _fault_root.visible
-
+	return _hud_fault_view.fault_modal_visible()
 
 func fault_recover_available() -> bool:
-	return _fault_recover_button != null and not _fault_recover_button.disabled
-
+	return _hud_fault_view.fault_recover_available()
 
 func set_fault_hint(text: String) -> void:
-	if _fault_hint != null:
-		_fault_hint.text = text
-
+	_hud_fault_view.set_fault_hint(text)
 
 func clear_diagnostics_path() -> void:
-	_diagnostics_path = ""
-
+	_hud_fault_view.clear_diagnostics_path()
 
 func diagnostics_path() -> String:
-	return _diagnostics_path
-
+	return _hud_fault_view.diagnostics_path()
 
 func export_diagnostics(lines: PackedStringArray, max_keep: int = 5) -> String:
-	var diag_dir_abs := ProjectSettings.globalize_path("user://diagnostics")
-	DirAccess.make_dir_recursive_absolute(diag_dir_abs)
-	var dt := Time.get_datetime_dict_from_system()
-	var stamp := "%04d%02d%02d_%02d%02d%02d" % [
-		int(dt.get("year", 2026)),
-		int(dt.get("month", 1)),
-		int(dt.get("day", 1)),
-		int(dt.get("hour", 0)),
-		int(dt.get("minute", 0)),
-		int(dt.get("second", 0)),
-	]
-	var leaf := "diag_%s.txt" % stamp
-	var path := "user://diagnostics/%s" % leaf
-	var seq := 1
-	while FileAccess.file_exists(path) and seq < 100:
-		leaf = "diag_%s_%02d.txt" % [stamp, seq]
-		path = "user://diagnostics/%s" % leaf
-		seq += 1
-	var redacted_lines := PackedStringArray()
-	redacted_lines.resize(lines.size())
-	for i in range(lines.size()):
-		redacted_lines[i] = _BaseCrashFlightRecorder.redact_text(lines[i])
-	var payload := "\n".join(redacted_lines) + "\n"
-	if not _SaveTransferArchive.write_text_atomic(path, payload):
-		set_fault_hint("诊断日志写入失败")
-		return ""
-	_prune_diagnostic_logs(diag_dir_abs, maxi(1, max_keep))
-	_diagnostics_path = path
-	set_fault_hint("已导出诊断日志：%s；存档槽在修复前保持锁定。" % leaf)
-	return path
-
+	return _hud_fault_view.export_diagnostics(lines, max_keep)
 
 static func _prune_diagnostic_logs(diag_dir_abs: String, max_keep: int) -> void:
-	var dir := DirAccess.open(diag_dir_abs)
-	if dir == null:
-		return
-	var names: Array[String] = []
-	dir.list_dir_begin()
-	var entry := dir.get_next()
-	while entry != "":
-		if not dir.current_is_dir() and entry.begins_with("diag_") and entry.ends_with(".txt"):
-			names.append(entry)
-		entry = dir.get_next()
-	dir.list_dir_end()
-	if names.size() <= max_keep:
-		return
-	names.sort()
-	var remove_count := names.size() - max_keep
-	for i in range(remove_count):
-		DirAccess.remove_absolute(diag_dir_abs.path_join(names[i]))
-
-
-# F2 Read-Only LWSMF Stats/Milestone Overlay.
+	_OverlayHudAndFaultView.prune_diagnostic_logs(diag_dir_abs, max_keep)
 
 func _build_stats_overlay() -> void:
-	_stats_root = PanelContainer.new()
-	_stats_root.name = "StatsOverlay"
-	_stats_root.z_index = 112
-	_stats_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_stats_root.position = Vector2(16, 16)
-	_stats_root.visible = false
-	add_child(_stats_root)
-	_layout_hud_overlays()
-
-	var margin := MarginContainer.new()
-	margin.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	for side in ["left", "top", "right", "bottom"]:
-		margin.add_theme_constant_override("margin_" + side, 10)
-	_stats_root.add_child(margin)
-
-	_stats_label = Label.new()
-	_stats_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_stats_label.add_theme_font_size_override("font_size", 14)
-	margin.add_child(_stats_label)
-
+	_hud_fault_view.build_stats_overlay()
 
 func stats_open() -> bool:
-	return _stats_open
-
+	return _hud_fault_view.stats_open()
 
 func toggle_stats(vm: VmController) -> bool:
-	if _stats_open:
-		close_stats()
-		return false
-	if _stats_root == null:
-		_build_stats_overlay()
-	_stats_open = true
-	_stats_root.visible = not _cg_ui_hidden
-	refresh_stats(vm)
-	return true
-
+	return _hud_fault_view.toggle_stats(vm)
 
 func close_stats() -> void:
-	_stats_open = false
-	if _stats_root != null:
-		_stats_root.visible = false
+	_hud_fault_view.close_stats()
 
-
-## Read-only snapshot of day/time and milestone variables; never mutates VM state.
 func refresh_stats(vm: VmController) -> void:
-	if not _stats_open or _stats_label == null or vm == null:
-		return
-	var day := vm.GetVar(160)
-	var v4 := vm.GetVar(4)
-	var v5 := vm.GetVar(5)
-	var v6 := vm.GetVar(6)
-	var parts := PackedStringArray([
-		"F2 状态/里程碑（只读）",
-		"Day V160=%d | Time V4=%d V5=%d V6=%d" % [day, v4, v5, v6],
-	])
-	var ms := PackedStringArray()
-	for var_id in MILESTONE_VARS:
-		ms.append("V%d=%d" % [var_id, vm.GetVar(var_id)])
-	parts.append(" ".join(ms))
-	_stats_label.text = "\n".join(parts)
-
-
-# F3 Runtime Debug Overlay.
+	_hud_fault_view.refresh_stats(vm)
 
 func _build_debug_overlay() -> void:
-	_debug_root = PanelContainer.new()
-	_debug_root.name = "DebugOverlay"
-	_debug_root.z_index = 112
-	_debug_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_debug_root.position = Vector2(680, 16)
-	_debug_root.custom_minimum_size = Vector2(328, 0)
-	_debug_root.visible = false
-	add_child(_debug_root)
-	_layout_hud_overlays()
-
-	var margin := MarginContainer.new()
-	margin.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	for side in ["left", "top", "right", "bottom"]:
-		margin.add_theme_constant_override("margin_" + side, 10)
-	_debug_root.add_child(margin)
-
-	_debug_label = Label.new()
-	_debug_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_debug_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_debug_label.add_theme_font_size_override("font_size", 13)
-	margin.add_child(_debug_label)
-
+	_hud_fault_view.build_debug_overlay()
 
 func debug_open() -> bool:
-	return _debug_open
-
+	return _hud_fault_view.debug_open()
 
 func toggle_debug() -> bool:
-	if _debug_open:
-		close_debug()
-		return false
-	if _debug_root == null:
-		_build_debug_overlay()
-	_debug_open = true
-	_debug_root.visible = not _cg_ui_hidden
-	return true
-
+	return _hud_fault_view.toggle_debug()
 
 func close_debug() -> void:
-	_debug_open = false
-	if _debug_root != null:
-		_debug_root.visible = false
-
+	_hud_fault_view.close_debug()
 
 func refresh_debug(fps: float, frame_count: int, phase_name: String, active_instances: String, pic_count: int, hover_pos: Vector2, mouse_seen: bool, assets: AssetDB, diag_line: String = "") -> void:
-	if not _debug_open or _debug_label == null:
-		return
-	var used_mb := float(assets.used_bytes) / (1024.0 * 1024.0) if assets != null else 0.0
-	var asset_misses := assets.misses if assets != null else 0
-	var ptr_text := "(%.0f, %.0f)" % [hover_pos.x, hover_pos.y] if mouse_seen else "(-1, -1)"
-	var inst_summary := active_instances if not active_instances.is_empty() else "none"
-	var lines := PackedStringArray([
-		"F3 Debug",
-		"FPS=%.0f  Frame=%d  Phase=%s" % [fps, frame_count, phase_name],
-		"Pics=%d  Hover=%s" % [pic_count, ptr_text],
-		"AssetDB=%.2f MB  Misses=%d" % [used_mb, asset_misses],
-		"Font=%s" % UiSkin.font_status(),
-		"Instances: %s" % inst_summary,
-	])
-	if not diag_line.is_empty():
-		lines.append(diag_line)
-	_debug_label.text = "\n".join(lines)
-
-
-# Save Overwrite & Quit Modals.
-
-static var _shared_modal_card_style: StyleBoxFlat = null
-static var _shared_modal_button_boxes: Dictionary = {}
-static var _shared_modal_danger_button_boxes: Dictionary = {}
-static var _shared_modal_active_segment_boxes: Dictionary = {}
+	_hud_fault_view.refresh_debug(fps, frame_count, phase_name, active_instances, pic_count, hover_pos, mouse_seen, assets, diag_line)
 
 
 static func _make_modal_style(bg: Color, border: Color, draw_bg: bool = true) -> StyleBoxFlat:
@@ -1960,50 +1418,7 @@ func _build_save_confirm() -> void:
 
 
 func _build_save_delete_confirm() -> void:
-	if _save_delete_confirm_root != null:
-		return
-	var shell := _create_modal_shell("SaveDeleteConfirm", 138, 0.76, Vector2(260.0, 118.0), true, [26, 22, 26, 22], 14)
-	_save_delete_confirm_root = shell["root"]
-	var column: VBoxContainer = shell["column"]
-
-	var title := Label.new()
-	title.text = "确认删除存档？"
-	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	title.add_theme_font_override("font", UiSkin.system_ui_bold_font())
-	title.add_theme_font_size_override("font_size", 24)
-	title.add_theme_color_override("font_color", Color(1.0, 0.80, 0.80, 1.0))
-	column.add_child(title)
-
-	_save_delete_confirm_label = Label.new()
-	_save_delete_confirm_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_save_delete_confirm_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	_save_delete_confirm_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_save_delete_confirm_label.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	_save_delete_confirm_label.add_theme_font_override("font", UiSkin.system_ui_font())
-	_save_delete_confirm_label.add_theme_font_size_override("font_size", 17)
-	_save_delete_confirm_label.add_theme_color_override("font_color", Color(0.90, 0.92, 0.96, 1.0))
-	column.add_child(_save_delete_confirm_label)
-
-	var buttons := HBoxContainer.new()
-	buttons.add_theme_constant_override("separation", 18)
-	buttons.alignment = BoxContainer.ALIGNMENT_CENTER
-	column.add_child(buttons)
-
-	_save_delete_confirm_cancel_btn = Button.new()
-	_save_delete_confirm_cancel_btn.name = "SaveDeleteCancelButton"
-	_save_delete_confirm_cancel_btn.text = "取消"
-	_style_modal_button(_save_delete_confirm_cancel_btn, _modal_button_boxes(), Vector2(140, 42), 17)
-	_save_delete_confirm_cancel_btn.pressed.connect(cancel_save_delete_confirm)
-	buttons.add_child(_save_delete_confirm_cancel_btn)
-
-	_save_delete_confirm_ok_btn = Button.new()
-	_save_delete_confirm_ok_btn.name = "SaveDeleteConfirmButton"
-	_save_delete_confirm_ok_btn.text = "确认删除"
-	_style_modal_button(_save_delete_confirm_ok_btn, _modal_danger_button_boxes(), Vector2(140, 42), 17)
-	_save_delete_confirm_ok_btn.add_theme_color_override("font_color", Color(1.0, 0.82, 0.82, 1.0))
-	_save_delete_confirm_ok_btn.pressed.connect(confirm_save_delete)
-	buttons.add_child(_save_delete_confirm_ok_btn)
-
+	_save_delete_modal.build()
 
 func save_confirm_open() -> bool:
 	return _save_confirm_open
@@ -2051,45 +1466,13 @@ func open_save_confirm(slot: int, pointer_pos: Vector2 = Vector2.ZERO, is_pointe
 
 
 func open_save_delete_confirm() -> bool:
-	if not _save_confirm_open or not _save_confirm_in_title or not _save_confirm_is_load_mode \
-			or not _save_confirm_slot_exists or _save_confirm_slot <= 0:
-		return false
-	if _save_confirm_delete_btn == null or not _save_confirm_delete_btn.visible:
-		return false
-	_build_save_delete_confirm()
-	if _save_delete_confirm_label != null:
-		_save_delete_confirm_label.text = "确认删除槽位 %02d？此操作不可撤销" % _save_confirm_slot
-	if _save_delete_confirm_root != null:
-		_save_delete_confirm_root.visible = true
-	_save_delete_confirm_open = true
-	if _save_delete_confirm_cancel_btn != null and is_inside_tree():
-		_save_delete_confirm_cancel_btn.grab_focus()
-	return true
-
+	return _save_delete_modal.open()
 
 func cancel_save_delete_confirm() -> void:
-	if not _save_delete_confirm_open:
-		return
-	_save_delete_confirm_open = false
-	if _save_delete_confirm_root != null:
-		_save_delete_confirm_root.visible = false
-	if not _touch_ui_enabled and _save_confirm_open and _save_confirm_cancel != null and is_inside_tree():
-		_save_confirm_cancel.grab_focus()
-
+	_save_delete_modal.cancel()
 
 func confirm_save_delete() -> bool:
-	if not _save_delete_confirm_open or not _save_confirm_open or not _save_confirm_in_title or _save_confirm_slot <= 0:
-		return false
-	var target_slot := _save_confirm_slot
-	_save_delete_confirm_open = false
-	if _save_delete_confirm_root != null:
-		_save_delete_confirm_root.visible = false
-	_save_confirm_open = false
-	if _save_confirm_root != null:
-		_save_confirm_root.visible = false
-	save_delete_confirmed.emit(target_slot)
-	return true
-
+	return _save_delete_modal.confirm()
 
 func cancel_save_overwrite() -> void:
 	cancel_save_delete_confirm()
@@ -2207,607 +1590,94 @@ func confirm_quit() -> bool:
 # Save-Page Extension Bar.
 
 func _build_save_page_bar() -> void:
-	if _save_bar_root != null:
-		return
-	_save_bar_root = PanelContainer.new()
-	_save_bar_root.name = "SavePageBar"
-	_save_bar_root.z_index = 96
-	_save_bar_root.visible = false
-	_save_bar_root.mouse_filter = Control.MOUSE_FILTER_STOP
-	var empty_panel := StyleBoxEmpty.new()
-	_save_bar_root.add_theme_stylebox_override("panel", empty_panel)
-	add_child(_save_bar_root)
+	_hud_fault_view.build_save_page_bar()
 
-	var vbox := VBoxContainer.new()
-	vbox.add_theme_constant_override("separation", 6)
-	vbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	vbox.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_save_bar_root.add_child(vbox)
-
-	var boxes := _modal_button_boxes()
-	_save_bar_button = Button.new()
-	_style_modal_button(_save_bar_button, boxes, Vector2(216, 44), 17)
-	_save_bar_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_save_bar_button.mouse_filter = Control.MOUSE_FILTER_STOP
-	_save_bar_button.focus_mode = Control.FOCUS_ALL
-	_save_bar_button.pressed.connect(func() -> void:
-		if _save_bar_in_title:
-			save_page_transfer_requested.emit()
-		else:
-			save_page_return_title_requested.emit()
-	)
-	vbox.add_child(_save_bar_button)
-
-	var quick_row := HBoxContainer.new()
-	quick_row.add_theme_constant_override("separation", 8)
-	quick_row.alignment = BoxContainer.ALIGNMENT_CENTER
-	quick_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	vbox.add_child(quick_row)
-
-	_save_bar_quicksave_btn = Button.new()
-	_save_bar_quicksave_btn.text = "快速存档"
-	_style_modal_button(_save_bar_quicksave_btn, boxes, Vector2(104, 36), 15)
-	_save_bar_quicksave_btn.mouse_filter = Control.MOUSE_FILTER_STOP
-	_save_bar_quicksave_btn.focus_mode = Control.FOCUS_ALL
-	_save_bar_quicksave_btn.pressed.connect(func() -> void:
-		save_page_quick_save_requested.emit()
-	)
-	quick_row.add_child(_save_bar_quicksave_btn)
-
-	_save_bar_quickload_btn = Button.new()
-	_save_bar_quickload_btn.text = "快速读档"
-	_style_modal_button(_save_bar_quickload_btn, boxes, Vector2(104, 36), 15)
-	_save_bar_quickload_btn.mouse_filter = Control.MOUSE_FILTER_STOP
-	_save_bar_quickload_btn.focus_mode = Control.FOCUS_ALL
-	_save_bar_quickload_btn.pressed.connect(func() -> void:
-		save_page_quick_load_requested.emit()
-	)
-	quick_row.add_child(_save_bar_quickload_btn)
-	_layout_save_page_bar()
-
-
-# Position the two-row shortcut bar between CE94's autosave notice (y=100..300)
-# and the shifted hover preview card (y=402..546), keeping clear of the right page arrow (x>=976).
 func _layout_save_page_bar() -> void:
-	if _save_bar_root == null:
-		return
-	var right_inset := float(_safe_insets.get("right", 0.0))
-	var bar_w := 216.0
-	var bar_h := 86.0
-	var bar_x := minf(732.0, 1008.0 - right_inset - bar_w)
-	_save_bar_root.position = Vector2(bar_x, 307.0)
-	_save_bar_root.size = Vector2(bar_w, bar_h)
-
+	_hud_fault_view.layout_save_page_bar()
 
 func update_save_page_bar(visible_flag: bool, in_title: bool, can_quick: bool = false) -> void:
-	if not visible_flag and _save_bar_root == null:
-		return
-	_build_save_page_bar()
-	if _save_bar_state_valid \
-			and _save_bar_last_visible == visible_flag \
-			and _save_bar_last_in_title == in_title \
-			and _save_bar_last_can_quick == can_quick:
-		return
-	_save_bar_state_valid = true
-	_save_bar_last_visible = visible_flag
-	_save_bar_last_in_title = in_title
-	_save_bar_last_can_quick = can_quick
-	_save_bar_in_title = in_title
-	if _save_bar_button != null:
-		_save_bar_button.text = "导入 / 导出存档" if in_title else "回到标题"
-	if _save_bar_quicksave_btn != null:
-		_save_bar_quicksave_btn.disabled = in_title or not can_quick
-	if _save_bar_quickload_btn != null:
-		_save_bar_quickload_btn.disabled = not can_quick
-	if _save_bar_root != null:
-		_save_bar_root.visible = visible_flag and not _cg_ui_hidden
-
+	_hud_fault_view.update_save_page_bar(visible_flag, in_title, can_quick)
 
 func save_page_bar_rect() -> Rect2:
-	if _save_bar_root == null or not _save_bar_root.visible:
-		return Rect2()
-	return Rect2(_save_bar_root.position, _save_bar_root.size)
+	return _hud_fault_view.save_page_bar_rect()
 
 
 # Mobile Quick Drawer (2-tier layout; DrawerTab stays fixed at 64x34 z=96).
 
 func _build_drawer() -> void:
-	if _drawer_root != null:
-		return
-	var boxes := _modal_button_boxes()
-	_drawer_tab = Button.new()
-	_drawer_tab.name = "DrawerTab"
-	_drawer_tab.text = "菜单"
-	_drawer_tab.z_index = 96
-	_style_modal_button(_drawer_tab, boxes, Vector2(64, 34), 16)
-	_drawer_tab.size = Vector2(64, 34)
-	_drawer_tab.visible = false
-	_drawer_tab.pressed.connect(toggle_drawer)
-	add_child(_drawer_tab)
-
-	_drawer_root = Control.new()
-	_drawer_root.name = "MobileQuickDrawer"
-	_drawer_root.z_index = 125
-	_drawer_root.mouse_filter = Control.MOUSE_FILTER_STOP
-	_drawer_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	_drawer_root.visible = false
-	add_child(_drawer_root)
-
-	var scrim := Button.new()
-	scrim.flat = true
-	scrim.text = ""
-	scrim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	scrim.pressed.connect(close_drawer)
-	_drawer_root.add_child(scrim)
-
-	_drawer_panel = PanelContainer.new()
-	_drawer_panel.add_theme_stylebox_override("panel", _make_modal_card_style())
-	_drawer_root.add_child(_drawer_panel)
-
-	var margin := MarginContainer.new()
-	margin.add_theme_constant_override("margin_left", 8)
-	margin.add_theme_constant_override("margin_right", 8)
-	margin.add_theme_constant_override("margin_top", 10)
-	margin.add_theme_constant_override("margin_bottom", 10)
-	_drawer_panel.add_child(margin)
-
-	var outer_col := VBoxContainer.new()
-	outer_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	outer_col.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	outer_col.add_theme_constant_override("separation", 8)
-	margin.add_child(outer_col)
-
-	var header := Label.new()
-	header.text = "快捷菜单"
-	header.add_theme_font_override("font", UiSkin.system_ui_bold_font())
-	header.add_theme_font_size_override("font_size", 18)
-	header.add_theme_color_override("font_color", Color(0.96, 0.97, 0.99, 1.0))
-	outer_col.add_child(header)
-
-	var scroll := ScrollContainer.new()
-	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
-	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	outer_col.add_child(scroll)
-	_drawer_scroll = scroll
-
-	var col := VBoxContainer.new()
-	col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	col.add_theme_constant_override("separation", 8)
-	scroll.add_child(col)
-
-	_drawer_gameplay_box = VBoxContainer.new()
-	_drawer_gameplay_box.name = "DrawerGameplaySection"
-	_drawer_gameplay_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_drawer_gameplay_box.add_theme_constant_override("separation", 8)
-	col.add_child(_drawer_gameplay_box)
-
-	_drawer_thumb_grid = GridContainer.new()
-	_drawer_thumb_grid.name = "DrawerThumbGrid"
-	_drawer_thumb_grid.columns = 2
-	_drawer_thumb_grid.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_drawer_thumb_grid.add_theme_constant_override("h_separation", 8)
-	_drawer_thumb_grid.add_theme_constant_override("v_separation", 8)
-	_drawer_gameplay_box.add_child(_drawer_thumb_grid)
-
-	_drawer_quicksave_btn = Button.new()
-	_drawer_quicksave_btn.text = "快存"
-	_drawer_quicksave_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_style_modal_button(_drawer_quicksave_btn, boxes, Vector2(110, 44), 15)
-	_drawer_quicksave_btn.pressed.connect(func() -> void: _emit_drawer_action("quick_save"))
-	_drawer_thumb_grid.add_child(_drawer_quicksave_btn)
-
-	_drawer_quickload_btn = Button.new()
-	_drawer_quickload_btn.text = "快读"
-	_drawer_quickload_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_style_modal_button(_drawer_quickload_btn, boxes, Vector2(110, 44), 15)
-	_drawer_quickload_btn.pressed.connect(func() -> void: _emit_drawer_action("quick_load"))
-	_drawer_thumb_grid.add_child(_drawer_quickload_btn)
-
-	_drawer_backlog_btn = Button.new()
-	_drawer_backlog_btn.text = "消息回顾"
-	_drawer_backlog_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_style_modal_button(_drawer_backlog_btn, boxes, Vector2(110, 44), 15)
-	_drawer_backlog_btn.pressed.connect(func() -> void: _emit_drawer_action("backlog"))
-	_drawer_thumb_grid.add_child(_drawer_backlog_btn)
-
-	_drawer_hide_ui_btn = Button.new()
-	_drawer_hide_ui_btn.text = "隐藏UI赏CG"
-	_drawer_hide_ui_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_style_modal_button(_drawer_hide_ui_btn, boxes, Vector2(110, 44), 14)
-	_drawer_hide_ui_btn.pressed.connect(func() -> void: _emit_drawer_action("hide_ui_cg"))
-	_drawer_thumb_grid.add_child(_drawer_hide_ui_btn)
-
-	_drawer_auto_row = HBoxContainer.new()
-	_drawer_auto_row.name = "DrawerAutoReadRow"
-	_drawer_auto_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_drawer_auto_row.add_theme_constant_override("separation", 6)
-	_drawer_gameplay_box.add_child(_drawer_auto_row)
-
-	_drawer_auto_read_btn = Button.new()
-	_drawer_auto_read_btn.text = "自动播放: 关"
-	_drawer_auto_read_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_style_modal_button(_drawer_auto_read_btn, boxes, Vector2(140, 44), 14)
-	_drawer_auto_read_btn.pressed.connect(func() -> void: _emit_drawer_action("toggle_auto_read"))
-	_drawer_auto_row.add_child(_drawer_auto_read_btn)
-
-	_drawer_auto_speed_btn = Button.new()
-	_drawer_auto_speed_btn.text = "速度: 中"
-	_style_modal_button(_drawer_auto_speed_btn, boxes, Vector2(82, 44), 14)
-	_drawer_auto_speed_btn.pressed.connect(func() -> void: _emit_drawer_action("auto_read_speed"))
-	_drawer_auto_row.add_child(_drawer_auto_speed_btn)
-
-	var mid_col := VBoxContainer.new()
-	mid_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	mid_col.add_theme_constant_override("separation", 6)
-	col.add_child(mid_col)
-
-	_drawer_transfer_btn = Button.new()
-	_drawer_transfer_btn.text = "存档导入/导出"
-	_drawer_transfer_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_style_modal_button(_drawer_transfer_btn, boxes, Vector2(0, 40), 15)
-	_drawer_transfer_btn.pressed.connect(func() -> void: _emit_drawer_action("save_transfer"))
-	mid_col.add_child(_drawer_transfer_btn)
-
-	_drawer_mods_btn = Button.new()
-	_drawer_mods_btn.text = "Mod 管理"
-	_drawer_mods_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_style_modal_button(_drawer_mods_btn, boxes, Vector2(0, 40), 15)
-	_drawer_mods_btn.pressed.connect(func() -> void: _emit_drawer_action("mod_manager"))
-	mid_col.add_child(_drawer_mods_btn)
-
-	_drawer_settings_btn = Button.new()
-	_drawer_settings_btn.text = "系统设置"
-	_drawer_settings_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_style_modal_button(_drawer_settings_btn, boxes, Vector2(0, 40), 15)
-	_drawer_settings_btn.pressed.connect(func() -> void: _emit_drawer_action("system_settings"))
-	mid_col.add_child(_drawer_settings_btn)
-
-	_drawer_title_btn = Button.new()
-	_drawer_title_btn.text = "返回标题"
-	_drawer_title_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_style_modal_button(_drawer_title_btn, boxes, Vector2(0, 40), 15)
-	_drawer_title_btn.pressed.connect(func() -> void: _emit_drawer_action("return_title"))
-	mid_col.add_child(_drawer_title_btn)
-
-	_drawer_close_btn = Button.new()
-	_drawer_close_btn.name = "DrawerCloseButton"
-	_drawer_close_btn.text = "收起菜单"
-	_drawer_close_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_style_modal_button(_drawer_close_btn, boxes, Vector2(0, 40), 15)
-	_drawer_close_btn.pressed.connect(close_drawer)
-	outer_col.add_child(_drawer_close_btn)
-
-	_apply_drawer_mode_visibility(_drawer_last_in_title)
-	_layout_drawer()
-
+	_drawer_view.build()
 
 func _apply_drawer_mode_visibility(in_title: bool) -> void:
-	if _drawer_gameplay_box != null:
-		_drawer_gameplay_box.visible = not in_title
-	if _drawer_mods_btn != null:
-		_drawer_mods_btn.visible = in_title
-	if _drawer_title_btn != null:
-		_drawer_title_btn.visible = not in_title
-
+	_drawer_view.apply_mode_visibility(in_title)
 
 func _layout_drawer() -> void:
-	var left_inset := float(_safe_insets.get("left", 0.0))
-	var top_inset := float(_safe_insets.get("top", 0.0))
-	var bottom_inset := float(_safe_insets.get("bottom", 0.0))
-	if _drawer_tab != null:
-		# Title header bar occupies y=0..28 -> place below at y=36..70; save header occupies y=0..68 -> center at y=17..51.
-		var base_y := 36.0 if _drawer_tab_context == "title" else 17.0
-		_drawer_tab.position = Vector2(12.0 + left_inset, maxf(base_y, 8.0 + top_inset))
-		_drawer_tab.size = Vector2(64.0, 34.0)
-		_drawer_tab.visible = _touch_ui_enabled and _drawer_tab_context != "hidden" and not _drawer_open and not is_modal_open() and not _cg_ui_hidden
-	if _drawer_panel != null:
-		_drawer_panel.position = Vector2(12.0 + left_inset, 12.0 + top_inset)
-		_drawer_panel.size = Vector2(252.0, maxf(180.0, 552.0 - top_inset - bottom_inset))
-
+	_drawer_view.layout()
 
 func _emit_drawer_action(action: String) -> void:
-	if action != "perf_tier" and action != "low_power_idle" and action != "scale_mode" and action != "auto_read_speed" \
-			and action != "gamepad_swap" and action != "gamepad_cursor_sens":
-		close_drawer()
-	drawer_action_requested.emit(action)
-
+	_drawer_view.emit_action(action)
 
 func set_touch_ui_enabled(enabled: bool) -> void:
-	_touch_ui_enabled = enabled
-	_drawer_state_valid = false
-	if enabled and _drawer_root == null:
-		_build_drawer()
-	_sync_gesture_guide_visibility()
-	_sync_touch_hint_labels()
-	_layout_drawer()
-
+	_drawer_view.set_touch_ui_enabled(enabled)
 
 func _build_drawer_gesture_card(parent_col: VBoxContainer) -> void:
-	_load_mobile_hints()
-	_drawer_gesture_card = PanelContainer.new()
-	_drawer_gesture_card.name = "DrawerGestureGuideCard"
-	var card_style := StyleBoxFlat.new()
-	card_style.bg_color = Color(0.10, 0.12, 0.16, 0.94)
-	card_style.border_color = Color(0.36, 0.42, 0.52, 0.85)
-	card_style.set_border_width_all(1)
-	card_style.set_corner_radius_all(4)
-	_drawer_gesture_card.add_theme_stylebox_override("panel", card_style)
-	parent_col.add_child(_drawer_gesture_card)
-
-	var card_margin := MarginContainer.new()
-	for side in ["left", "right"]:
-		card_margin.add_theme_constant_override("margin_" + side, 10)
-	for side in ["top", "bottom"]:
-		card_margin.add_theme_constant_override("margin_" + side, 8)
-	_drawer_gesture_card.add_child(card_margin)
-
-	var card_col := VBoxContainer.new()
-	card_col.add_theme_constant_override("separation", 4)
-	card_margin.add_child(card_col)
-
-	for tip in [
-		"单点：确认 / 对话推进",
-		"双指轻点 / 空白双击：取消 / 返回",
-		"长按：快进 / 长按学技能",
-		"双指下滑：开关快捷菜单",
-		"双指捏合 / 上滑：隐藏对话框看 CG",
-	]:
-		var lbl := Label.new()
-		lbl.text = tip
-		lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-		lbl.add_theme_font_override("font", UiSkin.system_ui_font())
-		lbl.add_theme_font_size_override("font_size", 13)
-		lbl.add_theme_color_override("font_color", Color(0.86, 0.90, 0.96, 1.0))
-		card_col.add_child(lbl)
-
-	var dismiss_btn := Button.new()
-	dismiss_btn.text = "收起提示"
-	dismiss_btn.custom_minimum_size = Vector2(0, 28)
-	dismiss_btn.add_theme_font_override("font", UiSkin.system_ui_font())
-	dismiss_btn.add_theme_font_size_override("font_size", 13)
-	dismiss_btn.pressed.connect(hide_gesture_guide_card)
-	card_col.add_child(dismiss_btn)
-	_sync_gesture_guide_visibility()
-
+	_drawer_view.build_gesture_card(parent_col)
 
 func _load_mobile_hints() -> void:
-	if _mobile_hints_loaded:
-		return
-	_mobile_hints_loaded = true
-	var cfg := ConfigFile.new()
-	if cfg.load(_mobile_hints_path) == OK:
-		_drawer_gesture_dismissed = bool(cfg.get_value("hints", "drawer_gesture_dismissed", false))
-	else:
-		_drawer_gesture_dismissed = false
-
+	_drawer_view.load_mobile_hints()
 
 func _save_mobile_hints() -> void:
-	var cfg := ConfigFile.new()
-	cfg.load(_mobile_hints_path)
-	cfg.set_value("hints", "drawer_gesture_dismissed", _drawer_gesture_dismissed)
-	_SaveTransferArchive.write_text_atomic(_mobile_hints_path, cfg.encode_to_text())
-
+	_drawer_view.save_mobile_hints()
 
 func _sync_gesture_guide_visibility() -> void:
-	var expanded := not _drawer_gesture_dismissed
-	if _drawer_gesture_card != null:
-		_drawer_gesture_card.visible = expanded
-	if _settings_gesture_toggle_btn != null:
-		_settings_gesture_toggle_btn.text = ("▼ 触控手势指南" if expanded else "▶ 触控手势指南")
-
+	_drawer_view.sync_gesture_guide_visibility()
 
 func set_mobile_hints_path(path: String) -> void:
-	_mobile_hints_path = path if not path.is_empty() else MOBILE_HINTS_PATH
-	_mobile_hints_loaded = false
-	_load_mobile_hints()
-	_sync_gesture_guide_visibility()
-
+	_drawer_view.set_mobile_hints_path(path)
 
 func gesture_guide_visible() -> bool:
-	return _drawer_gesture_card != null and _drawer_gesture_card.visible
-
+	return _drawer_view.gesture_guide_visible()
 
 func set_gesture_guide_dismissed(dismissed: bool, persist: bool = true) -> void:
-	_mobile_hints_loaded = true
-	_drawer_gesture_dismissed = dismissed
-	_sync_gesture_guide_visibility()
-	if persist:
-		_save_mobile_hints()
-
+	_drawer_view.set_gesture_guide_dismissed(dismissed, persist)
 
 func hide_gesture_guide_card() -> void:
-	set_gesture_guide_dismissed(true, true)
-
+	_drawer_view.hide_gesture_guide_card()
 
 func update_drawer_state(in_title: bool, can_quick: bool, perf_label: String, scale_label: String, tab_context: Variant = "hidden", auto_read_enabled: bool = false, auto_speed_label: String = "中", gamepad_swap: bool = false, gamepad_sens_label: String = "1.0x", low_power_label: String = "关") -> void:
-	if typeof(tab_context) == TYPE_BOOL:
-		_drawer_tab_context = ("title" if in_title else "save") if bool(tab_context) else "hidden"
-	else:
-		var ctx: String = tab_context if tab_context is String else str(tab_context)
-		_drawer_tab_context = ctx if (ctx == "title" or ctx == "save") else "hidden"
-	if _drawer_root == null:
-		_drawer_last_in_title = in_title
-		_drawer_last_can_quick = can_quick
-		_drawer_last_auto_read_enabled = auto_read_enabled
-		_drawer_last_auto_speed_label = auto_speed_label
-		return
-	var modal_open := is_modal_open()
-	if _drawer_state_valid \
-			and _drawer_last_in_title == in_title \
-			and _drawer_last_can_quick == can_quick \
-			and _drawer_last_perf_label == perf_label \
-			and _drawer_last_low_power_label == low_power_label \
-			and _drawer_last_scale_label == scale_label \
-			and _drawer_last_tab_context == _drawer_tab_context \
-			and _drawer_last_touch_ui_enabled == _touch_ui_enabled \
-			and _drawer_last_open == _drawer_open \
-			and _drawer_last_modal_open == modal_open \
-			and _drawer_last_auto_read_enabled == auto_read_enabled \
-			and _drawer_last_auto_speed_label == auto_speed_label \
-			and _drawer_last_gamepad_swap == gamepad_swap \
-			and _drawer_last_gamepad_sens_label == gamepad_sens_label:
-		return
-	_drawer_state_valid = true
-	_drawer_last_in_title = in_title
-	_drawer_last_can_quick = can_quick
-	_drawer_last_perf_label = perf_label
-	_drawer_last_low_power_label = low_power_label
-	_drawer_last_scale_label = scale_label
-	_drawer_last_tab_context = _drawer_tab_context
-	_drawer_last_touch_ui_enabled = _touch_ui_enabled
-	_drawer_last_open = _drawer_open
-	_drawer_last_modal_open = modal_open
-	_drawer_last_auto_read_enabled = auto_read_enabled
-	_drawer_last_auto_speed_label = auto_speed_label
-	_drawer_last_gamepad_swap = gamepad_swap
-	_drawer_last_gamepad_sens_label = gamepad_sens_label
-	_apply_drawer_mode_visibility(in_title)
-	if _drawer_auto_read_btn != null:
-		_drawer_auto_read_btn.disabled = in_title
-		_drawer_auto_read_btn.text = "自动播放: %s" % ("开" if auto_read_enabled else "关")
-	if _drawer_auto_speed_btn != null:
-		_drawer_auto_speed_btn.text = "速度: %s" % auto_speed_label
-	if _drawer_hide_ui_btn != null:
-		_drawer_hide_ui_btn.disabled = in_title
-	if _drawer_quicksave_btn != null:
-		_drawer_quicksave_btn.disabled = in_title or not can_quick
-	if _drawer_quickload_btn != null:
-		_drawer_quickload_btn.disabled = not can_quick
-	if _drawer_title_btn != null:
-		_drawer_title_btn.disabled = in_title
-	_layout_drawer()
-
+	_drawer_view.update_state(in_title, can_quick, perf_label, scale_label, tab_context, auto_read_enabled, auto_speed_label, gamepad_swap, gamepad_sens_label, low_power_label)
 
 func set_drawer_auto_speed_label(label: String) -> void:
-	_drawer_last_auto_speed_label = label
-	if _drawer_auto_speed_btn != null:
-		_drawer_auto_speed_btn.text = "速度: %s" % label
-
+	_drawer_view.set_auto_speed_label(label)
 
 func _build_auto_badge() -> void:
-	if _auto_badge_root != null:
-		return
-	_auto_badge_root = PanelContainer.new()
-	_auto_badge_root.name = "AutoReadBadge"
-	_auto_badge_root.z_index = 95
-	_auto_badge_root.mouse_filter = Control.MOUSE_FILTER_STOP
-	_auto_badge_root.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
-	_auto_badge_root.tooltip_text = "左键/轻点切换自动速度，右键关闭自动播放"
-	_auto_badge_root.visible = false
-	var pill := StyleBoxFlat.new()
-	pill.bg_color = Color(0.08, 0.11, 0.16, 0.78)
-	pill.border_color = Color(0.54, 0.84, 1.0, 0.85)
-	pill.set_border_width_all(1)
-	pill.set_corner_radius_all(11)
-	pill.content_margin_left = 10.0
-	pill.content_margin_right = 10.0
-	pill.content_margin_top = 4.0
-	pill.content_margin_bottom = 4.0
-	_auto_badge_root.add_theme_stylebox_override("panel", pill)
-	_auto_badge_root.gui_input.connect(_on_auto_badge_gui_input)
-	add_child(_auto_badge_root)
-
-	_auto_badge_label = Label.new()
-	_auto_badge_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_auto_badge_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_auto_badge_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	_auto_badge_label.add_theme_font_override("font", UiSkin.system_ui_bold_font())
-	_auto_badge_label.add_theme_font_size_override("font_size", 13)
-	_auto_badge_label.add_theme_color_override("font_color", Color(0.84, 0.96, 1.0, 0.96))
-	_auto_badge_label.text = "AUTO"
-	_auto_badge_root.add_child(_auto_badge_label)
-	_auto_badge_root.custom_minimum_size = Vector2(92.0, 28.0)
-	_auto_badge_root.size = Vector2(92.0, 28.0)
-	_layout_hud_overlays()
-
+	_hud_fault_view.build_auto_badge()
 
 func _on_auto_badge_gui_input(event: InputEvent) -> void:
-	if not auto_read_badge_visible() or is_modal_open() or _cg_ui_hidden:
-		return
-	if event is InputEventMouseButton:
-		var mb := event as InputEventMouseButton
-		if mb.device == InputEvent.DEVICE_ID_EMULATION or not mb.pressed:
-			return
-		if mb.button_index == MOUSE_BUTTON_LEFT:
-			auto_badge_speed_requested.emit()
-			if is_inside_tree() and get_viewport() != null:
-				get_viewport().set_input_as_handled()
-		elif mb.button_index == MOUSE_BUTTON_RIGHT:
-			auto_badge_disable_requested.emit()
-			if is_inside_tree() and get_viewport() != null:
-				get_viewport().set_input_as_handled()
-
+	_hud_fault_view.on_auto_badge_gui_input(event)
 
 func auto_read_badge_rect() -> Rect2:
-	if _auto_badge_root == null or not _auto_badge_root.visible or _cg_ui_hidden:
-		return Rect2()
-	var sz := _auto_badge_root.size
-	if sz.x <= 0.0 or sz.y <= 0.0:
-		sz = _auto_badge_root.custom_minimum_size
-	return Rect2(_auto_badge_root.position, sz)
-
+	return _hud_fault_view.auto_read_badge_rect()
 
 func set_auto_read_badge(active: bool, speed_label: String = "") -> void:
-	_auto_badge_active = active
-	if not speed_label.is_empty():
-		_auto_badge_speed_label = speed_label
-	if not active and _auto_badge_root == null:
-		return
-	_build_auto_badge()
-	if _auto_badge_label != null:
-		_auto_badge_label.text = "AUTO · %s" % _auto_badge_speed_label if not _auto_badge_speed_label.is_empty() else "AUTO"
-	if _auto_badge_root != null:
-		_auto_badge_root.visible = _auto_badge_active and not _cg_ui_hidden
-		_auto_badge_root.reset_size()
-		_layout_hud_overlays()
-
+	_hud_fault_view.set_auto_read_badge(active, speed_label)
 
 func auto_read_badge_visible() -> bool:
-	return _auto_badge_root != null and _auto_badge_root.visible
-
+	return _hud_fault_view.auto_read_badge_visible()
 
 func auto_read_badge_text() -> String:
-	return _auto_badge_label.text if _auto_badge_label != null else ""
-
+	return _hud_fault_view.auto_read_badge_text()
 
 func drawer_open() -> bool:
-	return _drawer_open
-
+	return _drawer_view.is_open()
 
 func open_drawer() -> void:
-	close_other_modals("drawer")
-	_build_drawer()
-	_apply_drawer_mode_visibility(_drawer_last_in_title)
-	if _drawer_root != null:
-		_drawer_root.visible = true
-	_drawer_open = true
-	_layout_drawer()
-	if not _touch_ui_enabled and is_inside_tree():
-		if _drawer_last_in_title and _drawer_transfer_btn != null and _drawer_transfer_btn.visible:
-			_drawer_transfer_btn.grab_focus()
-		elif _drawer_backlog_btn != null and _drawer_backlog_btn.visible:
-			_drawer_backlog_btn.grab_focus()
-
+	_drawer_view.open()
 
 func close_drawer() -> void:
-	if not _drawer_open:
-		return
-	_drawer_open = false
-	_reset_touch_scroll()
-	if _drawer_root != null:
-		_drawer_root.visible = false
-	_layout_drawer()
-	drawer_closed.emit()
-
+	_drawer_view.close()
 
 func toggle_drawer() -> void:
-	if _drawer_open:
-		close_drawer()
-	else:
-		open_drawer()
-
+	_drawer_view.toggle()
 
 func _is_ios_platform() -> bool:
 	if _ios_feature_override >= 0:
@@ -2824,799 +1694,103 @@ func _is_android_platform() -> bool:
 # System Settings Modal (4-tab unified settings: Display / Audio / Controls / Tools).
 
 static func retail_master_step(master_pct: int) -> int:
-	if master_pct <= 1:
-		return 0
-	return clampi(roundi(float(master_pct) / 20.0), 1, 6)
-
+	return _SystemSettingsModalView.retail_master_step(master_pct)
 
 static func retail_master_pct_for_step(step: int) -> int:
-	var clamped := clampi(step, 0, 6)
-	if clamped <= 0:
-		return 1
-	return clamped * 20
-
+	return _SystemSettingsModalView.retail_master_pct_for_step(step)
 
 static func format_retail_master_value(master_pct: int) -> String:
-	var step := retail_master_step(master_pct)
-	if step <= 0:
-		return "0 / 6（静音）"
-	return "%d / 6（%d%%）" % [step, clampi(master_pct, 0, 120)]
-
+	return _SystemSettingsModalView.format_retail_master_value(master_pct)
 
 static func format_retail_master_label(master_pct: int) -> String:
-	return "总音量（主音量 0–6 级）：%s" % format_retail_master_value(master_pct)
-
+	return _SystemSettingsModalView.format_retail_master_label(master_pct)
 
 func _style_segment_button(btn: Button, selected: bool, min_size: Vector2 = Vector2(0, 38), font_size: int = 14) -> void:
-	var boxes := _modal_active_segment_boxes() if selected else _modal_button_boxes()
-	_style_modal_button(btn, boxes, min_size, font_size)
-	btn.add_theme_font_override("font", UiSkin.system_ui_bold_font() if selected else UiSkin.system_ui_font())
-	btn.add_theme_color_override("font_color", Color(1.0, 1.0, 1.0, 1.0) if selected else Color(0.86, 0.89, 0.94, 1.0))
-
+	_settings_view._style_segment_button(btn, selected, min_size, font_size)
 
 func _make_settings_section_title(text: String) -> Label:
-	var lbl := Label.new()
-	lbl.text = text
-	lbl.add_theme_font_override("font", UiSkin.system_ui_bold_font())
-	lbl.add_theme_font_size_override("font_size", 15)
-	lbl.add_theme_color_override("font_color", Color(0.95, 0.96, 0.99, 1.0))
-	return lbl
-
+	return _settings_view._make_section_title(text)
 
 func _make_settings_hint_label(text: String) -> Label:
-	var lbl := Label.new()
-	lbl.text = text
-	lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	lbl.add_theme_font_override("font", UiSkin.system_ui_font())
-	lbl.add_theme_font_size_override("font_size", 12)
-	lbl.add_theme_color_override("font_color", Color(0.74, 0.78, 0.86, 1.0))
-	return lbl
-
+	return _settings_view._make_hint_label(text)
 
 func _build_audio_tab_content(col: VBoxContainer, boxes: Dictionary) -> void:
-	var slider_bg := _make_modal_style(Color(0.18, 0.20, 0.26, 1.0), Color(0.38, 0.42, 0.50, 0.9))
-	slider_bg.content_margin_top = 4
-	slider_bg.content_margin_bottom = 4
-	var slider_fill := _make_modal_style(Color(0.42, 0.68, 0.95, 1.0), Color(0.62, 0.82, 1.0, 1.0))
-	slider_fill.content_margin_top = 4
-	slider_fill.content_margin_bottom = 4
-	var master_fill := _make_modal_style(Color(0.86, 0.74, 0.42, 1.0), Color(0.98, 0.88, 0.60, 1.0))
-	master_fill.content_margin_top = 4
-	master_fill.content_margin_bottom = 4
-
-	var master_card := PanelContainer.new()
-	var card_style := _make_modal_style(Color(0.075, 0.082, 0.106, 0.92), Color(0.32, 0.35, 0.42, 0.75))
-	card_style.set_content_margin_all(10)
-	master_card.add_theme_stylebox_override("panel", card_style)
-	col.add_child(master_card)
-
-	var master_col := VBoxContainer.new()
-	master_col.add_theme_constant_override("separation", 6)
-	master_card.add_child(master_col)
-
-	_audio_master_label = Label.new()
-	_audio_master_label.text = format_retail_master_label(100)
-	_audio_master_label.add_theme_font_override("font", UiSkin.system_ui_bold_font())
-	_audio_master_label.add_theme_font_size_override("font_size", 15)
-	_audio_master_label.add_theme_color_override("font_color", Color(0.95, 0.92, 0.78, 1.0))
-	master_col.add_child(_audio_master_label)
-
-	var master_row := HBoxContainer.new()
-	master_row.add_theme_constant_override("separation", 8)
-	master_row.alignment = BoxContainer.ALIGNMENT_CENTER
-	master_col.add_child(master_row)
-
-	var master_minus_btn := Button.new()
-	master_minus_btn.text = "-"
-	_style_modal_button(master_minus_btn, boxes, Vector2(38, 36), 18)
-	master_minus_btn.pressed.connect(func() -> void: adjust_audio_master_step(-1))
-	master_row.add_child(master_minus_btn)
-
-	_audio_master_slider = HSlider.new()
-	_audio_master_slider.min_value = 0.0
-	_audio_master_slider.max_value = 6.0
-	_audio_master_slider.step = 1.0
-	_audio_master_slider.value = float(_audio_master_step)
-	_audio_master_slider.scrollable = true
-	_audio_master_slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_audio_master_slider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	_audio_master_slider.custom_minimum_size = Vector2(200, 32)
-	_audio_master_slider.add_theme_stylebox_override("slider", slider_bg)
-	_audio_master_slider.add_theme_stylebox_override("grabber_area", master_fill)
-	_audio_master_slider.add_theme_stylebox_override("grabber_area_highlight", master_fill)
-	_audio_master_slider.value_changed.connect(func(v: float) -> void:
-		if _audio_syncing:
-			return
-		set_audio_master_step(int(round(v)))
-	)
-	master_row.add_child(_audio_master_slider)
-
-	var master_plus_btn := Button.new()
-	master_plus_btn.text = "+"
-	_style_modal_button(master_plus_btn, boxes, Vector2(38, 36), 18)
-	master_plus_btn.pressed.connect(func() -> void: adjust_audio_master_step(1))
-	master_row.add_child(master_plus_btn)
-
-	_audio_master_value_label = Label.new()
-	_audio_master_value_label.text = format_retail_master_value(100)
-	_audio_master_value_label.custom_minimum_size = Vector2(118, 0)
-	_audio_master_value_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-	_audio_master_value_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	_audio_master_value_label.add_theme_font_override("font", UiSkin.system_ui_bold_font())
-	_audio_master_value_label.add_theme_font_size_override("font_size", 14)
-	_audio_master_value_label.add_theme_color_override("font_color", Color(0.95, 0.92, 0.78, 1.0))
-	master_row.add_child(_audio_master_value_label)
-
-	var master_hint := _make_settings_hint_label("总音量同步游戏内 7 级主音量与左上角喇叭方块；下方三轨 0–10 独立混音叠加生效，重启后保持。")
-	master_col.add_child(master_hint)
-
-	_audio_sliders.clear()
-	_audio_level_labels.clear()
-	var track_names: Array[String] = ["BGM 背景音乐", "BGS 环境音", "SE  音效"]
-
-	for ch in range(3):
-		var captured_ch := ch
-		var row := HBoxContainer.new()
-		row.add_theme_constant_override("separation", 8)
-		row.alignment = BoxContainer.ALIGNMENT_CENTER
-		col.add_child(row)
-
-		var name_lbl := Label.new()
-		name_lbl.text = track_names[ch]
-		name_lbl.custom_minimum_size = Vector2(114, 0)
-		name_lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-		name_lbl.add_theme_font_override("font", UiSkin.system_ui_font())
-		name_lbl.add_theme_font_size_override("font_size", 15)
-		name_lbl.add_theme_color_override("font_color", Color(0.92, 0.94, 0.98, 1.0))
-		row.add_child(name_lbl)
-
-		var minus_btn := Button.new()
-		minus_btn.text = "-"
-		_style_modal_button(minus_btn, boxes, Vector2(38, 36), 18)
-		minus_btn.pressed.connect(func() -> void: adjust_audio_track(captured_ch, -1))
-		row.add_child(minus_btn)
-
-		var slider := HSlider.new()
-		slider.min_value = 0.0
-		slider.max_value = 10.0
-		slider.step = 1.0
-		slider.value = float(_audio_levels[ch])
-		slider.scrollable = true
-		slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		slider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-		slider.custom_minimum_size = Vector2(180, 32)
-		slider.add_theme_stylebox_override("slider", slider_bg)
-		slider.add_theme_stylebox_override("grabber_area", slider_fill)
-		slider.add_theme_stylebox_override("grabber_area_highlight", slider_fill)
-		slider.value_changed.connect(func(v: float) -> void:
-			if _audio_syncing:
-				return
-			set_audio_track_level(captured_ch, int(round(v)))
-		)
-		row.add_child(slider)
-		_audio_sliders.append(slider)
-
-		var plus_btn := Button.new()
-		plus_btn.text = "+"
-		_style_modal_button(plus_btn, boxes, Vector2(38, 36), 18)
-		plus_btn.pressed.connect(func() -> void: adjust_audio_track(captured_ch, 1))
-		row.add_child(plus_btn)
-
-		var val_lbl := Label.new()
-		val_lbl.text = "%d / 10" % _audio_levels[ch]
-		val_lbl.custom_minimum_size = Vector2(62, 0)
-		val_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-		val_lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-		val_lbl.add_theme_font_override("font", UiSkin.system_ui_bold_font())
-		val_lbl.add_theme_font_size_override("font_size", 15)
-		val_lbl.add_theme_color_override("font_color", Color(0.92, 0.96, 1.0, 1.0))
-		row.add_child(val_lbl)
-		_audio_level_labels.append(val_lbl)
-
-	var mute_row := HBoxContainer.new()
-	mute_row.alignment = BoxContainer.ALIGNMENT_BEGIN
-	mute_row.add_theme_constant_override("separation", 10)
-	col.add_child(mute_row)
-
-	_audio_mute_btn = Button.new()
-	_audio_mute_btn.text = "一键静音"
-	_style_modal_button(_audio_mute_btn, boxes, Vector2(144, 38), 15)
-	_audio_mute_btn.pressed.connect(toggle_audio_mute)
-	mute_row.add_child(_audio_mute_btn)
-
+	_settings_view._build_audio_tab_content(col, boxes)
 
 func _build_settings_modal() -> void:
-	if _settings_root != null:
-		return
-	var shell := _create_modal_shell("SystemSettingsModal", 132, 0.72, Vector2(360.0, 238.0), true, [18, 14, 18, 14], 10)
-	_settings_root = shell["root"]
-	_audio_root = _settings_root
-	_settings_panel = shell["panel"]
-	_settings_panel.set_anchors_preset(Control.PRESET_TOP_LEFT)
-	var col: VBoxContainer = shell["column"]
-	var boxes := _modal_button_boxes()
-
-	# Top 4 equal-width tabs (44px high).
-	var tab_bar := HBoxContainer.new()
-	tab_bar.name = "SettingsTabBar"
-	tab_bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	tab_bar.add_theme_constant_override("separation", 6)
-	col.add_child(tab_bar)
-
-	_settings_tab_buttons.clear()
-	_settings_tab_containers.clear()
-	for spec in [
-		{"id": "display", "label": "画面"},
-		{"id": "audio", "label": "音频"},
-		{"id": "controls", "label": "操控"},
-		{"id": "tools", "label": "工具"},
-	]:
-		var tab_id: String = spec["id"]
-		var btn := Button.new()
-		btn.name = "SettingsTab_" + tab_id
-		btn.text = spec["label"]
-		btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		_style_segment_button(btn, tab_id == _settings_active_tab, Vector2(0, 44), 16)
-		btn.pressed.connect(func() -> void: select_settings_tab(tab_id))
-		tab_bar.add_child(btn)
-		_settings_tab_buttons[tab_id] = btn
-
-	_settings_scroll = ScrollContainer.new()
-	_settings_scroll.name = "SettingsContentScroll"
-	_settings_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	_settings_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
-	_settings_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_settings_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	col.add_child(_settings_scroll)
-
-	var content_root := VBoxContainer.new()
-	content_root.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	content_root.add_theme_constant_override("separation", 10)
-	_settings_scroll.add_child(content_root)
-
-	# Tab 1: Display.
-	var display_tab := VBoxContainer.new()
-	display_tab.name = "SettingsTabContent_display"
-	display_tab.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	display_tab.add_theme_constant_override("separation", 10)
-	content_root.add_child(display_tab)
-	_settings_tab_containers["display"] = display_tab
-
-	display_tab.add_child(_make_settings_section_title("帧率档位"))
-	_settings_refresh_subtitle = _make_settings_hint_label("当前设备最大刷新率：60 Hz")
-	display_tab.add_child(_settings_refresh_subtitle)
-	_settings_fps_row = HBoxContainer.new()
-	_settings_fps_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_settings_fps_row.add_theme_constant_override("separation", 6)
-	display_tab.add_child(_settings_fps_row)
-
-	display_tab.add_child(_make_settings_section_title("画面缩放"))
-	var scale_row := HBoxContainer.new()
-	scale_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	scale_row.add_theme_constant_override("separation", 8)
-	display_tab.add_child(scale_row)
-	_settings_scale_buttons.clear()
-	var scale_labels := ["整数倍", "邻近", "平滑"]
-	for idx in range(scale_labels.size()):
-		var captured_idx := idx
-		var sbtn := Button.new()
-		sbtn.text = scale_labels[idx]
-		sbtn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		_style_segment_button(sbtn, idx == 2, Vector2(0, 40), 15)
-		sbtn.pressed.connect(func() -> void: settings_scale_mode_selected.emit(captured_idx))
-		scale_row.add_child(sbtn)
-		_settings_scale_buttons.append(sbtn)
-
-	var lp_row := HBoxContainer.new()
-	lp_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	lp_row.add_theme_constant_override("separation", 12)
-	display_tab.add_child(lp_row)
-	var lp_text_col := VBoxContainer.new()
-	lp_text_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	lp_text_col.add_theme_constant_override("separation", 2)
-	lp_text_col.add_child(_make_settings_section_title("低功耗停帧"))
-	lp_text_col.add_child(_make_settings_hint_label("静止画面时自动降低刷新率以省电降热"))
-	lp_row.add_child(lp_text_col)
-	_settings_low_power_btn = Button.new()
-	_settings_low_power_btn.name = "SettingsLowPowerToggle"
-	_settings_low_power_btn.text = "关"
-	_style_segment_button(_settings_low_power_btn, false, Vector2(116, 40), 15)
-	_settings_low_power_btn.pressed.connect(func() -> void:
-		var next_val := not bool(_settings_snapshot.get("low_power_idle", false))
-		settings_low_power_toggled.emit(next_val)
-	)
-	lp_row.add_child(_settings_low_power_btn)
-
-	# Tab 2: Audio (reuses existing master + 3-track mixer).
-	var audio_tab := VBoxContainer.new()
-	audio_tab.name = "SettingsTabContent_audio"
-	audio_tab.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	audio_tab.add_theme_constant_override("separation", 10)
-	content_root.add_child(audio_tab)
-	_settings_tab_containers["audio"] = audio_tab
-	_build_audio_tab_content(audio_tab, boxes)
-
-	# Tab 3: Controls.
-	var controls_tab := VBoxContainer.new()
-	controls_tab.name = "SettingsTabContent_controls"
-	controls_tab.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	controls_tab.add_theme_constant_override("separation", 10)
-	content_root.add_child(controls_tab)
-	_settings_tab_containers["controls"] = controls_tab
-
-	var dt_row := HBoxContainer.new()
-	dt_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	dt_row.add_theme_constant_override("separation", 12)
-	controls_tab.add_child(dt_row)
-	var dt_text_col := VBoxContainer.new()
-	dt_text_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	dt_text_col.add_theme_constant_override("separation", 2)
-	dt_text_col.add_child(_make_settings_section_title("触控选项二次确认（防误触）"))
-	dt_text_col.add_child(_make_settings_hint_label("仅触控点击选项窗口生效：首次轻点高亮，2 秒内再点确认（默认关闭）"))
-	dt_row.add_child(dt_text_col)
-	_settings_touch_double_tap_btn = Button.new()
-	_settings_touch_double_tap_btn.name = "SettingsTouchDoubleTapToggle"
-	_settings_touch_double_tap_btn.text = "关"
-	_style_segment_button(_settings_touch_double_tap_btn, false, Vector2(116, 40), 15)
-	_settings_touch_double_tap_btn.pressed.connect(func() -> void:
-		var next_val := not bool(_settings_snapshot.get("touch_choice_double_tap", false))
-		settings_touch_double_tap_toggled.emit(next_val)
-	)
-	dt_row.add_child(_settings_touch_double_tap_btn)
-
-	controls_tab.add_child(_make_settings_section_title("自动播放速度"))
-	var auto_speed_row := HBoxContainer.new()
-	auto_speed_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	auto_speed_row.add_theme_constant_override("separation", 8)
-	controls_tab.add_child(auto_speed_row)
-	_settings_auto_speed_buttons.clear()
-	var speed_labels := ["慢", "中", "快"]
-	for sp_idx in range(speed_labels.size()):
-		var captured_sp := sp_idx
-		var sp_btn := Button.new()
-		sp_btn.text = speed_labels[sp_idx]
-		sp_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		_style_segment_button(sp_btn, sp_idx == 1, Vector2(0, 38), 15)
-		sp_btn.pressed.connect(func() -> void: settings_auto_read_speed_selected.emit(captured_sp))
-		auto_speed_row.add_child(sp_btn)
-		_settings_auto_speed_buttons.append(sp_btn)
-
-	_settings_gesture_toggle_btn = Button.new()
-	_settings_gesture_toggle_btn.name = "SettingsGestureGuideToggle"
-	_settings_gesture_toggle_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
-	_settings_gesture_toggle_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_style_modal_button(_settings_gesture_toggle_btn, boxes, Vector2(0, 36), 14)
-	_settings_gesture_toggle_btn.pressed.connect(func() -> void:
-		set_gesture_guide_dismissed(not _drawer_gesture_dismissed, true)
-	)
-	controls_tab.add_child(_settings_gesture_toggle_btn)
-	_build_drawer_gesture_card(controls_tab)
-
-	_settings_gamepad_toggle_btn = Button.new()
-	_settings_gamepad_toggle_btn.name = "SettingsGamepadToggle"
-	_settings_gamepad_toggle_btn.text = "▶ 手柄设置（试验性）"
-	_settings_gamepad_toggle_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
-	_settings_gamepad_toggle_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_style_modal_button(_settings_gamepad_toggle_btn, boxes, Vector2(0, 36), 14)
-	_settings_gamepad_toggle_btn.pressed.connect(func() -> void:
-		_settings_gamepad_user_toggled = true
-		_settings_gamepad_expanded = not _settings_gamepad_expanded
-		_sync_settings_gamepad_fold()
-	)
-	controls_tab.add_child(_settings_gamepad_toggle_btn)
-
-	_settings_gamepad_body = VBoxContainer.new()
-	_settings_gamepad_body.name = "SettingsGamepadBody"
-	_settings_gamepad_body.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_settings_gamepad_body.add_theme_constant_override("separation", 8)
-	_settings_gamepad_body.visible = false
-	controls_tab.add_child(_settings_gamepad_body)
-
-	var gp_swap_row := HBoxContainer.new()
-	gp_swap_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	gp_swap_row.add_theme_constant_override("separation", 8)
-	_settings_gamepad_body.add_child(gp_swap_row)
-	_settings_gamepad_swap_buttons.clear()
-	for pair in [["A 确认 (美式)", false], ["B 确认 (日系)", true]]:
-		var swap_val: bool = pair[1]
-		var gbtn := Button.new()
-		gbtn.text = pair[0]
-		gbtn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		_style_segment_button(gbtn, not swap_val, Vector2(0, 36), 14)
-		gbtn.pressed.connect(func() -> void: settings_gamepad_swap_selected.emit(swap_val))
-		gp_swap_row.add_child(gbtn)
-		_settings_gamepad_swap_buttons.append(gbtn)
-
-	_settings_gamepad_body.add_child(_make_settings_hint_label("手柄虚拟光标速度（试验性）"))
-	var gp_sens_row := HBoxContainer.new()
-	gp_sens_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	gp_sens_row.add_theme_constant_override("separation", 6)
-	_settings_gamepad_body.add_child(gp_sens_row)
-	_settings_gamepad_sens_buttons.clear()
-	for sens in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]:
-		var captured_sens: float = float(sens)
-		var sens_btn := Button.new()
-		sens_btn.text = ("%.1fx" if is_equal_approx(captured_sens * 10.0, roundf(captured_sens * 10.0)) else "%.2fx") % captured_sens
-		sens_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		_style_segment_button(sens_btn, is_equal_approx(captured_sens, 1.0), Vector2(0, 34), 13)
-		sens_btn.pressed.connect(func() -> void: settings_gamepad_sensitivity_selected.emit(captured_sens))
-		gp_sens_row.add_child(sens_btn)
-		_settings_gamepad_sens_buttons.append(sens_btn)
-
-	# Tab 4: Tools.
-	var tools_tab := VBoxContainer.new()
-	tools_tab.name = "SettingsTabContent_tools"
-	tools_tab.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	tools_tab.add_theme_constant_override("separation", 10)
-	content_root.add_child(tools_tab)
-	_settings_tab_containers["tools"] = tools_tab
-
-	var tool_actions := HBoxContainer.new()
-	tool_actions.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	tool_actions.add_theme_constant_override("separation", 10)
-	tools_tab.add_child(tool_actions)
-
-	var tools_mod_btn := Button.new()
-	tools_mod_btn.name = "SettingsToolsModManagerButton"
-	tools_mod_btn.text = "Mod 管理"
-	tools_mod_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_style_modal_button(tools_mod_btn, boxes, Vector2(0, 42), 15)
-	tools_mod_btn.pressed.connect(func() -> void:
-		close_settings()
-		drawer_action_requested.emit("mod_manager")
-	)
-	tool_actions.add_child(tools_mod_btn)
-
-	var tools_diag_btn := Button.new()
-	tools_diag_btn.name = "SettingsToolsExportDiagButton"
-	tools_diag_btn.text = "导出诊断日志"
-	tools_diag_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_style_modal_button(tools_diag_btn, boxes, Vector2(0, 42), 15)
-	tools_diag_btn.pressed.connect(func() -> void:
-		drawer_action_requested.emit("export_diagnostics")
-	)
-	tool_actions.add_child(tools_diag_btn)
-
-	tools_tab.add_child(_make_settings_section_title("运行状态摘要（只读）"))
-	var status_card := PanelContainer.new()
-	var status_style := _make_modal_style(Color(0.075, 0.082, 0.106, 0.92), Color(0.32, 0.35, 0.42, 0.75))
-	status_style.set_content_margin_all(12)
-	status_card.add_theme_stylebox_override("panel", status_style)
-	tools_tab.add_child(status_card)
-
-	_settings_status_label = Label.new()
-	_settings_status_label.name = "SettingsRuntimeStatusLabel"
-	_settings_status_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_settings_status_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_settings_status_label.add_theme_font_override("font", UiSkin.system_ui_font())
-	_settings_status_label.add_theme_font_size_override("font_size", 14)
-	_settings_status_label.add_theme_color_override("font_color", Color(0.86, 0.90, 0.96, 1.0))
-	_settings_status_label.text = "正在读取运行状态…"
-	status_card.add_child(_settings_status_label)
-
-	# Fixed footer bar.
-	var footer := HBoxContainer.new()
-	footer.alignment = BoxContainer.ALIGNMENT_END
-	footer.add_theme_constant_override("separation", 12)
-	col.add_child(footer)
-
-	_settings_reset_btn = Button.new()
-	_settings_reset_btn.name = "SettingsResetTabButton"
-	_settings_reset_btn.text = "恢复本页默认"
-	_style_modal_button(_settings_reset_btn, boxes, Vector2(150, 42), 15)
-	_settings_reset_btn.pressed.connect(reset_current_settings_tab)
-	footer.add_child(_settings_reset_btn)
-
-	_settings_close_btn = Button.new()
-	_settings_close_btn.name = "SettingsCloseButton"
-	_settings_close_btn.text = "关闭" if _touch_ui_enabled else "关闭（Esc）"
-	_style_modal_button(_settings_close_btn, boxes, Vector2(130, 42), 15)
-	_settings_close_btn.pressed.connect(close_settings)
-	footer.add_child(_settings_close_btn)
-	_audio_close_btn = _settings_close_btn
-
-	_layout_settings_modal()
-	select_settings_tab(_settings_active_tab)
-
+	_settings_view.build_settings_modal()
 
 func _build_audio_settings() -> void:
-	_build_settings_modal()
-
+	_settings_view.build_settings_modal()
 
 func _layout_settings_modal() -> void:
-	if _settings_panel == null:
-		return
-	var canvas := _canvas_size()
-	var left_inset := float(_safe_insets.get("left", 0.0))
-	var top_inset := float(_safe_insets.get("top", 0.0))
-	var right_inset := float(_safe_insets.get("right", 0.0))
-	var bottom_inset := float(_safe_insets.get("bottom", 0.0))
-	var safe_w := maxf(320.0, canvas.x - left_inset - right_inset)
-	var safe_h := maxf(240.0, canvas.y - top_inset - bottom_inset)
-	var panel_w := minf(720.0, maxf(300.0, safe_w - 24.0))
-	var panel_h := minf(476.0, maxf(220.0, safe_h - 24.0))
-	_settings_panel.position = Vector2(
-		clampf(left_inset + (safe_w - panel_w) * 0.5, left_inset, maxf(left_inset, canvas.x - right_inset - panel_w)),
-		clampf(top_inset + (safe_h - panel_h) * 0.5, top_inset, maxf(top_inset, canvas.y - bottom_inset - panel_h))
-	)
-	_settings_panel.size = Vector2(panel_w, panel_h)
-
+	_settings_view.layout_settings_modal()
 
 func _sync_settings_gamepad_fold() -> void:
-	if _settings_gamepad_body != null:
-		_settings_gamepad_body.visible = _settings_gamepad_expanded
-	if _settings_gamepad_toggle_btn != null:
-		_settings_gamepad_toggle_btn.text = ("▼ 手柄设置（试验性）" if _settings_gamepad_expanded else "▶ 手柄设置（试验性）")
-
+	_settings_view.sync_settings_gamepad_fold()
 
 func _rebuild_settings_fps_buttons(tiers: Array[int], active_fps: int) -> void:
-	if _settings_fps_row == null:
-		return
-	var normalized: Array[int] = tiers.duplicate()
-	if normalized.is_empty():
-		normalized = [60, 30, 15]
-	if _settings_fps_tiers_cache != normalized or _settings_fps_buttons.is_empty():
-		_settings_fps_tiers_cache = normalized.duplicate()
-		_settings_fps_buttons.clear()
-		for child in _settings_fps_row.get_children():
-			child.queue_free()
-		for tier in normalized:
-			var captured_fps: int = int(tier)
-			var fbtn := Button.new()
-			fbtn.name = "SettingsFps_%d" % captured_fps
-			fbtn.text = "%d fps" % captured_fps
-			fbtn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-			fbtn.pressed.connect(func() -> void: settings_fps_selected.emit(captured_fps))
-			_settings_fps_row.add_child(fbtn)
-			_settings_fps_buttons[captured_fps] = fbtn
-	for tier_key in _settings_fps_buttons.keys():
-		var btn: Button = _settings_fps_buttons[tier_key]
-		if btn != null and is_instance_valid(btn):
-			_style_segment_button(btn, int(tier_key) == active_fps, Vector2(0, 40), 14)
-
+	_settings_view.rebuild_settings_fps_buttons(tiers, active_fps)
 
 func _refresh_settings_ui() -> void:
-	if _settings_root == null:
-		return
-	var tiers_raw: Variant = _settings_snapshot.get("fps_tiers", [60, 30, 15])
-	var tiers: Array[int] = []
-	if tiers_raw is Array:
-		for item in tiers_raw:
-			tiers.append(int(item))
-	var active_fps := int(_settings_snapshot.get("target_fps", 60))
-	var max_hz := float(_settings_snapshot.get("max_refresh_hz", 60.0))
-	if _settings_refresh_subtitle != null:
-		_settings_refresh_subtitle.text = "当前设备最大刷新率：%d Hz" % maxi(1, int(round(max_hz)))
-	_rebuild_settings_fps_buttons(tiers, active_fps)
-
-	var scale_idx := clampi(int(_settings_snapshot.get("scale_mode_idx", 2)), 0, 2)
-	for idx in range(_settings_scale_buttons.size()):
-		_style_segment_button(_settings_scale_buttons[idx], idx == scale_idx, Vector2(0, 40), 15)
-
-	var lp_on := bool(_settings_snapshot.get("low_power_idle", false))
-	if _settings_low_power_btn != null:
-		_settings_low_power_btn.text = "已开启" if lp_on else "已关闭"
-		_style_segment_button(_settings_low_power_btn, lp_on, Vector2(116, 40), 15)
-
-	var dt_on := bool(_settings_snapshot.get("touch_choice_double_tap", false))
-	if _settings_touch_double_tap_btn != null:
-		_settings_touch_double_tap_btn.text = "已开启" if dt_on else "已关闭"
-		_style_segment_button(_settings_touch_double_tap_btn, dt_on, Vector2(116, 40), 15)
-
-	var auto_idx := clampi(int(_settings_snapshot.get("auto_read_speed", 1)), 0, 2)
-	for idx in range(_settings_auto_speed_buttons.size()):
-		_style_segment_button(_settings_auto_speed_buttons[idx], idx == auto_idx, Vector2(0, 38), 15)
-
-	var gp_swap := bool(_settings_snapshot.get("gamepad_swap", false))
-	if _settings_gamepad_swap_buttons.size() == 2:
-		_style_segment_button(_settings_gamepad_swap_buttons[0], not gp_swap, Vector2(0, 36), 14)
-		_style_segment_button(_settings_gamepad_swap_buttons[1], gp_swap, Vector2(0, 36), 14)
-
-	var gp_sens := float(_settings_snapshot.get("gamepad_sensitivity", 1.0))
-	var sens_levels := [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
-	for idx in range(mini(_settings_gamepad_sens_buttons.size(), sens_levels.size())):
-		_style_segment_button(_settings_gamepad_sens_buttons[idx], absf(gp_sens - float(sens_levels[idx])) < 0.03, Vector2(0, 34), 13)
-
-	if not _settings_gamepad_user_toggled:
-		_settings_gamepad_expanded = bool(_settings_snapshot.get("gamepad_connected", false))
-	_sync_settings_gamepad_fold()
-	_sync_gesture_guide_visibility()
-
-	if _settings_status_label != null:
-		var status_text := str(_settings_snapshot.get("runtime_status_text", ""))
-		if not status_text.is_empty():
-			_settings_status_label.text = status_text
-
+	_settings_view.refresh_settings_ui()
 
 func select_settings_tab(tab: String) -> void:
-	var target := tab if tab in ["display", "audio", "controls", "tools"] else "display"
-	_settings_active_tab = target
-	for tab_id in _settings_tab_buttons.keys():
-		var btn: Button = _settings_tab_buttons[tab_id]
-		if btn != null:
-			_style_segment_button(btn, str(tab_id) == target, Vector2(0, 44), 16)
-	for tab_id in _settings_tab_containers.keys():
-		var box: Control = _settings_tab_containers[tab_id]
-		if box != null:
-			box.visible = (str(tab_id) == target)
-	if _settings_reset_btn != null:
-		_settings_reset_btn.visible = target != "tools"
-		_settings_reset_btn.disabled = target == "tools"
-	if _settings_scroll != null:
-		_settings_scroll.scroll_vertical = 0
-
+	_settings_view.select_settings_tab(tab)
 
 func settings_open() -> bool:
-	return _settings_open
-
+	return _settings_view.settings_open()
 
 func settings_active_tab() -> String:
-	return _settings_active_tab
-
+	return _settings_view.settings_active_tab()
 
 func open_settings(tab: String = "display", snapshot: Dictionary = {}) -> void:
-	close_other_modals("settings")
-	_build_settings_modal()
-	_settings_gamepad_user_toggled = false
-	if not snapshot.is_empty():
-		update_settings_state(snapshot)
-	select_settings_tab(tab)
-	_layout_settings_modal()
-	if _settings_root != null:
-		_settings_root.visible = true
-	_settings_open = true
-	_audio_open = true
-	if not _touch_ui_enabled and _settings_close_btn != null and is_inside_tree():
-		_settings_close_btn.grab_focus()
-
+	_settings_view.open_settings(tab, snapshot)
 
 func update_settings_state(snapshot: Dictionary) -> void:
-	for k in snapshot.keys():
-		_settings_snapshot[k] = snapshot[k]
-	if snapshot.has("audio_mix") and snapshot["audio_mix"] is Dictionary:
-		var mix: Dictionary = snapshot["audio_mix"]
-		_audio_levels = [
-			clampi(int(mix.get("bgm", _audio_levels[0])), 0, 10),
-			clampi(int(mix.get("bgs", _audio_levels[1])), 0, 10),
-			clampi(int(mix.get("se", _audio_levels[2])), 0, 10),
-		]
-		_audio_muted = bool(mix.get("muted", _audio_muted))
-	var master_pct := int(snapshot.get("retail_master_pct", -1))
-	if _settings_root != null:
-		_refresh_settings_ui()
-		_refresh_audio_settings_ui(master_pct)
-
+	_settings_view.update_settings_state(snapshot)
 
 func reset_current_settings_tab() -> void:
-	if _settings_active_tab == "tools":
-		return
-	if _settings_active_tab == "audio":
-		reset_audio_mix_defaults()
-		return
-	settings_tab_reset_requested.emit(_settings_active_tab)
-
+	_settings_view.reset_current_settings_tab()
 
 func close_settings() -> void:
-	if not _settings_open and not _audio_open:
-		return
-	_settings_open = false
-	_audio_open = false
-	_reset_touch_scroll()
-	if _settings_root != null:
-		_settings_root.visible = false
-	settings_closed.emit()
-	audio_settings_closed.emit()
-
+	_settings_view.close_settings()
 
 func _refresh_audio_settings_ui(retail_master_pct: int = -1) -> void:
-	_audio_syncing = true
-	if retail_master_pct >= 0:
-		_audio_master_step = retail_master_step(retail_master_pct)
-		if _audio_master_label != null:
-			_audio_master_label.text = format_retail_master_label(retail_master_pct)
-		if _audio_master_slider != null:
-			_audio_master_slider.value = float(_audio_master_step)
-		if _audio_master_value_label != null:
-			_audio_master_value_label.text = format_retail_master_value(retail_master_pct)
-			_audio_master_value_label.add_theme_color_override(
-				"font_color",
-				Color(0.62, 0.64, 0.70, 1.0) if _audio_master_step <= 0 else Color(0.95, 0.92, 0.78, 1.0)
-			)
-	for ch in range(3):
-		var lvl := clampi(_audio_levels[ch], 0, 10)
-		if ch < _audio_sliders.size() and _audio_sliders[ch] != null:
-			_audio_sliders[ch].value = float(lvl)
-		if ch < _audio_level_labels.size() and _audio_level_labels[ch] != null:
-			_audio_level_labels[ch].text = "%d / 10" % lvl
-			_audio_level_labels[ch].add_theme_color_override(
-				"font_color",
-				Color(0.55, 0.58, 0.65, 1.0) if (_audio_muted or lvl == 0) else Color(0.92, 0.96, 1.0, 1.0)
-			)
-	if _audio_mute_btn != null:
-		_audio_mute_btn.text = "取消静音" if _audio_muted else "一键静音"
-		_audio_mute_btn.add_theme_color_override(
-			"font_color",
-			Color(1.0, 0.78, 0.45, 1.0) if _audio_muted else Color(0.92, 0.94, 0.98, 1.0)
-		)
-	_audio_syncing = false
-
+	_settings_view.refresh_audio_settings_ui(retail_master_pct)
 
 func _emit_audio_mix_changed() -> void:
-	audio_mix_changed.emit(_audio_levels[0], _audio_levels[1], _audio_levels[2], _audio_muted)
-
+	_settings_view.emit_audio_mix_changed()
 
 func audio_settings_open() -> bool:
-	return _settings_open or _audio_open
-
+	return _settings_view.audio_settings_open()
 
 func open_audio_settings(retail_master_pct: int, mix: Dictionary) -> void:
-	open_settings("audio", {
-		"retail_master_pct": retail_master_pct,
-		"audio_mix": mix,
-	})
-
+	_settings_view.open_audio_settings(retail_master_pct, mix)
 
 func update_audio_settings_display(retail_master_pct: int, mix: Dictionary) -> void:
-	if _settings_root == null:
-		return
-	_audio_levels = [
-		clampi(int(mix.get("bgm", _audio_levels[0])), 0, 10),
-		clampi(int(mix.get("bgs", _audio_levels[1])), 0, 10),
-		clampi(int(mix.get("se", _audio_levels[2])), 0, 10),
-	]
-	_audio_muted = bool(mix.get("muted", _audio_muted))
-	_refresh_audio_settings_ui(retail_master_pct)
-
+	_settings_view.update_audio_settings_display(retail_master_pct, mix)
 
 func close_audio_settings() -> void:
-	close_settings()
-
+	_settings_view.close_settings()
 
 func set_audio_master_step(step: int) -> void:
-	var clamped := clampi(step, 0, 6)
-	var pct := retail_master_pct_for_step(clamped)
-	if _audio_master_step == clamped and _audio_master_slider != null and int(round(_audio_master_slider.value)) == clamped:
-		return
-	_audio_master_step = clamped
-	_refresh_audio_settings_ui(pct)
-	audio_master_level_changed.emit(clamped)
-
+	_settings_view.set_audio_master_step(step)
 
 func adjust_audio_master_step(delta: int) -> void:
-	set_audio_master_step(_audio_master_step + delta)
-
+	_settings_view.adjust_audio_master_step(delta)
 
 func audio_master_step() -> int:
-	return _audio_master_step
-
+	return _settings_view.audio_master_step()
 
 func set_audio_track_level(channel: int, level: int) -> void:
-	if channel < 0 or channel >= 3:
-		return
-	var clamped := clampi(level, 0, 10)
-	if _audio_levels[channel] == clamped:
-		return
-	_audio_levels[channel] = clamped
-	_refresh_audio_settings_ui()
-	_emit_audio_mix_changed()
-
+	_settings_view.set_audio_track_level(channel, level)
 
 func adjust_audio_track(channel: int, delta: int) -> void:
-	if channel < 0 or channel >= 3:
-		return
-	set_audio_track_level(channel, _audio_levels[channel] + delta)
-
+	_settings_view.adjust_audio_track(channel, delta)
 
 func toggle_audio_mute() -> void:
-	_audio_muted = not _audio_muted
-	_refresh_audio_settings_ui()
-	_emit_audio_mix_changed()
-
+	_settings_view.toggle_audio_mute()
 
 func reset_audio_mix_defaults() -> void:
-	_audio_levels = [10, 10, 10]
-	_audio_muted = false
-	_refresh_audio_settings_ui()
-	_emit_audio_mix_changed()
-
-
+	_settings_view.reset_audio_mix_defaults()
