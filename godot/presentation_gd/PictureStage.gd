@@ -11,7 +11,7 @@ const _PictureShapes := preload("res://presentation_gd/PictureShapes.gd")
 const _PictureEffects := preload("res://presentation_gd/PictureEffects.gd")
 const _PictureTextLayout := preload("res://presentation_gd/PictureTextLayout.gd")
 const _PictureDelayQueue := preload("res://presentation_gd/PictureDelayQueue.gd")
-const _TextTokenizer := preload("res://presentation_gd/TextTokenizer.gd")
+const _PictureSlotTrimHelper := preload("res://presentation_gd/PictureSlotTrimHelper.gd")
 const _CrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
 
 const LAYER_MAP := 0
@@ -60,7 +60,10 @@ var _base_sizes: Dictionary = {}   # number -> unscaled hit-box source size
 var _states: Dictionary = {}       # number -> animation/effect state (fade, slide, 290)
 var _animating_slots: Dictionary = {}        # number -> true while _state_animating is true
 var _animating_scratch: Array[int] = []       # reusable copy of the animating slot set
-var _visible_system_ui_slots: Dictionary = {} # 12000..12599 slot -> true when rect.size.x > 0
+var _slot_trim := _PictureSlotTrimHelper.new()
+var _visible_system_ui_slots: Dictionary:
+	get:
+		return _slot_trim.visible_system_ui_slots
 var _polled_hit_slots: Dictionary = {}
 var _last_polled_hit_slots: Dictionary = {}
 var _hit_match_this_frame := false
@@ -73,7 +76,9 @@ var _defer_render_depth := 0
 var _restoring_snapshot := false
 var _dirty_render_slots: Dictionary = {}
 var _hit_rect_cache: Dictionary = {}         # number -> cached Rect2 (invalidated on slot mutation)
-var _trimmed_texture_slots: Dictionary = {}  # number -> resolved_file
+var _trimmed_texture_slots: Dictionary:
+	get:
+		return _slot_trim.trimmed_slots
 var _cg_ui_hidden := false
 var _system_ui_capture_hidden := false
 var _visual_interp_enabled := false
@@ -178,7 +183,7 @@ func set_system_ui_capture_hidden(hidden: bool) -> void:
 	_system_ui_capture_hidden = hidden
 	for slot_key in _pictures.keys():
 		var num := int(slot_key)
-		if num >= 12000 and num <= 12599:
+		if _PictureSlotTrimHelper.is_system_ui_slot(num):
 			if hidden:
 				var node: Control = _pictures[slot_key]
 				if node != null and is_instance_valid(node):
@@ -454,16 +459,14 @@ func flush_renders() -> void:
 
 
 func has_visible_system_ui() -> bool:
-	return not _visible_system_ui_slots.is_empty()
+	return _slot_trim.has_visible_system_ui()
 
 
 func _sync_system_ui_slot(number: int) -> void:
-	if number < 12000 or number >= 12600:
+	if not _PictureSlotTrimHelper.is_system_ui_slot(number):
 		return
-	if _cmds.has(number) and _hit_rect(number).size.x > 0.0:
-		_visible_system_ui_slots[number] = true
-	else:
-		_visible_system_ui_slots.erase(number)
+	var has_cmd := _cmds.has(number)
+	_slot_trim.sync_system_ui_slot(number, has_cmd, _hit_rect(number).size.x if has_cmd else 0.0)
 
 
 func _sync_animating_slot(number: int) -> void:
@@ -731,10 +734,9 @@ func _free_picture(number: int) -> void:
 	_base_sizes.erase(number)
 	_states.erase(number)
 	_animating_slots.erase(number)
-	_visible_system_ui_slots.erase(number)
 	_dirty_render_slots.erase(number)
 	_hit_rect_cache.erase(number)
-	_trimmed_texture_slots.erase(number)
+	_slot_trim.erase_slot(number)
 	_clear_visual_slot(number)
 	if _pictures.has(number):
 		var node: Control = _pictures[number]
@@ -931,47 +933,25 @@ func _base_size_for(number: int, cmd: Dictionary = {}) -> Vector2:
 
 
 func _texture_cell_size(texture: Texture2D, columns: int, rows: int, scale: float = 1.0) -> Vector2:
-	return _texture_cell_size_from(texture.get_size(), columns, rows) / maxf(scale, 1.0)
+	return _PictureSlotTrimHelper.texture_cell_size(texture, columns, rows, scale)
 
 
 func _cell_region(full: Vector2, columns: int, rows: int, pattern_cell: int) -> Rect2:
-	var cell := _texture_cell_size_from(full, columns, rows)
-	var index := maxi(1, pattern_cell) - 1
-	var column := index % maxi(1, columns)
-	var row := index / maxi(1, columns)
-	if row >= maxi(1, rows):
-		column = 0
-		row = 0
-	return Rect2(column * cell.x, row * cell.y, cell.x, cell.y)
+	return _PictureSlotTrimHelper.cell_region(full, columns, rows, pattern_cell)
 
 
 func _texture_cell_size_from(full: Vector2, columns: int, rows: int) -> Vector2:
-	if columns <= 1 and rows <= 1:
-		return full
-	var cell := Vector2(floor(full.x / maxi(1, columns)), floor(full.y / maxi(1, rows)))
-	if cell.x < 1.0 or cell.y < 1.0:
-		return full
-	return cell
+	return _PictureSlotTrimHelper.texture_cell_size_from(full, columns, rows)
 
 
 static func _is_save_sd_portrait_path(file: String) -> bool:
-	var norm := file.strip_edges().replace("\\", "/").to_lower()
-	while norm.begins_with("./") or norm.begins_with("../"):
-		norm = norm.substr(2) if norm.begins_with("./") else norm.substr(3)
-	return norm.begins_with("dlc_data/save_sd_")
+	return _PictureSlotTrimHelper.is_save_sd_portrait_path(file)
 
 
 func _preview_picture_base_size(file: String, kind: int, args: Array) -> Vector2:
-	if (kind != 0 and kind != 1) or file.is_empty() or assets == null or not _is_save_sd_portrait_path(file):
-		return Vector2.ZERO
-	var tex := assets.texture(file)
-	if tex == null:
-		return Vector2.ZERO
-	return _texture_cell_size(tex, maxi(1, _arg(args, 1, 1)), maxi(1, _arg(args, 2, 1)), assets.hd_scale(file))
+	return _PictureSlotTrimHelper.preview_picture_base_size(file, kind, args, assets)
 
 
-## CE94 precomputes 115px fit percentages for hero 0 (84x76), then swaps in a 200x200 SD
-## portrait; rebase percentages to preserve the measured target box.
 func _normalize_save_sd_swap_args(
 		file: String,
 		kind: int,
@@ -981,77 +961,15 @@ func _normalize_save_sd_swap_args(
 		prev_base: Vector2,
 		new_base: Vector2
 	) -> Array:
-	if (kind != 0 and kind != 1) or args.size() <= 7 or prev_cmd.is_empty():
-		return args
-	var prev_kind := int(prev_cmd.get("kind", -1))
-	if (prev_kind != 0 and prev_kind != 1) or not _is_save_sd_portrait_path(file):
-		return args
-	var prev_file := str(prev_cmd.get("file", ""))
-	if prev_file.is_empty() or prev_file == file or _is_save_sd_portrait_path(prev_file):
-		return args
-	if prev_base.x <= 0.0 or prev_base.y <= 0.0 or new_base.x <= 0.0 or new_base.y <= 0.0:
-		return args
-	if absf(prev_base.x - new_base.x) <= 1.0 and absf(prev_base.y - new_base.y) <= 1.0:
-		return args
-	var raw_sx := int(args[7])
-	if raw_sx == UNCHANGED or raw_sx == 0:
-		return args
-	var sx := UiSkin.unit(raw_sx)
-	if sx == 0:
-		return args
-	var out := args.duplicate()
-	var rebased_sx := maxi(1, int(round(absf(float(sx)) * prev_base.x / new_base.x)))
-	out[7] = -rebased_sx if sx < 0 else rebased_sx
-	if int(flags.get("scale_mode", 0)) == 3 and out.size() > 16:
-		var raw_sy := int(out[16])
-		if raw_sy != UNCHANGED and raw_sy != 0:
-			var rebased_sy := maxi(1, int(round(absf(float(raw_sy)) * prev_base.y / new_base.y)))
-			out[16] = -rebased_sy if raw_sy < 0 else rebased_sy
-	return out
+	return _PictureSlotTrimHelper.normalize_save_sd_swap_args(file, kind, args, flags, prev_cmd, prev_base, new_base)
 
 
 func _normalize_save1_autosave_label_args(number: int, kind: int, text: String, args: Array, _flags: Dictionary) -> Array:
-	# Retail CE94 uses (48,86) for save1 and (70,105) for save2..save4;
-	# align only the exact save1 origin so relative/move replays remain idempotent.
-	if _restoring_snapshot or number < 12000 or number > 12599:
-		return args
-	if (kind != 2 and kind != 4) or text.is_empty() or args.size() <= 6:
-		return args
-	if not text.contains("自动存档"):
-		return args
-	var plain := ""
-	for token in _TextTokenizer.tokenize(text):
-		if token.kind == _TextTokenizer.Kind.TEXT:
-			plain += token.text
-	if not plain.contains("save1自动存档"):
-		return args
-	var out := args.duplicate()
-	var raw_x := int(out[5])
-	var raw_y := int(out[6])
-	if raw_x == UNCHANGED or raw_y == UNCHANGED:
-		return args
-	if roundi(UiSkin.unit(raw_x)) != 48 or roundi(UiSkin.unit(raw_y)) != 86:
-		return args
-	out[5] = 70
-	out[6] = 105
-	return out
+	return _PictureSlotTrimHelper.normalize_save1_autosave_label_args(number, kind, text, args, _restoring_snapshot)
 
 
 func _normalize_save_preview_card_args(number: int, kind: int, args: Array) -> Array:
-	# Retail CE131 centers the 256x144 save hover preview (#12502) at (855,430) -> y=358..502.
-	# Shift only that exact origin down to y=474 (y=402..546) so the two-row SavePageBar
-	# (y=307..393) clears both CE94's autosave notice (y=100..300) and the preview thumbnail.
-	if _restoring_snapshot or number != 12502 or (kind != 0 and kind != 1) or args.size() <= 6:
-		return args
-	var raw_x := int(args[5])
-	var raw_y := int(args[6])
-	if raw_x == UNCHANGED or raw_y == UNCHANGED:
-		return args
-	if roundi(UiSkin.unit(raw_x)) != 855 or roundi(UiSkin.unit(raw_y)) != 430:
-		return args
-	var out := args.duplicate()
-	out[6] = 474
-	return out
+	return _PictureSlotTrimHelper.normalize_save_preview_card_args(number, kind, args, _restoring_snapshot)
 
 
 func picture_rect(number: int) -> Rect2:
@@ -1078,9 +996,7 @@ func is_picture_visible(number: int) -> bool:
 func has_visible_scene_picture() -> bool:
 	for raw_num in _cmds.keys():
 		var number := int(raw_num)
-		if (number >= 12000 and number <= 12599) \
-				or (number >= 15000 and number <= 15999) \
-				or (number >= 16000 and number <= 16999):
+		if _PictureSlotTrimHelper.is_transient_scene_excluded_slot(number):
 			continue
 		var st: Dictionary = _states.get(number, {})
 		if bool(st.get("hidden", false)) or bool(st.get("erase_after", false)):
@@ -1186,14 +1102,7 @@ func _hit_rect(number: int) -> Rect2:
 		position -= (next_size - size) * 0.5
 		size = next_size
 	position += _PictureEffects.effect_offset(state)
-	var rect := Rect2(position, size)
-	# Widen save/load page arrows symmetrically around their center for comfortable touch/pointer hits.
-	if (number == 12004 or number == 12005) and (rect.size.x > 0.0 or rect.size.y > 0.0):
-		var target_w := maxf(rect.size.x, 44.0)
-		var target_h := maxf(rect.size.y, 64.0)
-		var delta := Vector2(target_w - rect.size.x, target_h - rect.size.y)
-		rect.position -= delta * 0.5
-		rect.size = Vector2(target_w, target_h)
+	var rect := _PictureSlotTrimHelper.widen_save_arrow_hit_rect(number, Rect2(position, size))
 	_hit_rect_cache[number] = rect
 	return rect
 
@@ -1239,15 +1148,8 @@ func _build_picture(number: int, file: String, text: String, args: Array, anchor
 	var sys_spec := _PictureShapes.parse_sysgraphic(file) if is_window else {}
 	var texture: Texture2D = null
 	var resolved_file := file
-	var defer_hidden_restore := _restoring_snapshot \
-		and not is_window \
-		and sys_spec.is_empty() \
-		and not file.is_empty() \
-		and not file.strip_edges().begins_with("<") \
-		and _arg(args, 4, 255) == 0 \
-		and assets != null \
-		and not assets.has_cached(file, "texture") \
-		and assets.has_texture_candidate(file)
+	var defer_hidden_restore := _PictureSlotTrimHelper.should_defer_hidden_restore(
+		_restoring_snapshot, is_window, sys_spec, file, _arg(args, 4, 255), assets)
 	if not defer_hidden_restore and sys_spec.is_empty() and not file.is_empty() and assets != null:
 		texture = assets.texture(file)
 		# Fall back to the SystemGraphic banner when Picture/title* is absent in unpacked trees.
@@ -1266,24 +1168,8 @@ func _build_picture(number: int, file: String, text: String, args: Array, anchor
 		holder.add_child(win_child)
 		win_child.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	elif defer_hidden_restore:
-		# Defer decoding opacity=0 restored pictures until they become visible so save loads
-		# avoid synchronous image decodes and GPU uploads for off-screen/hidden UI slots.
-		var columns := maxi(1, _arg(args, 1, 1))
-		var rows := maxi(1, _arg(args, 2, 1))
 		size = Vector2.ZERO
-		holder.set_meta("split_columns", columns)
-		holder.set_meta("split_rows", rows)
-		holder.set_meta("resolved_file", resolved_file)
-		var rect := TextureRect.new()
-		rect.texture = null
-		rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-		rect.stretch_mode = TextureRect.STRETCH_SCALE
-		rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		rect.use_parent_material = true
-		holder.add_child(rect)
-		rect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-		holder.set_meta("texture_rect", rect)
-		_trimmed_texture_slots[number] = resolved_file
+		_slot_trim.setup_deferred_hidden_holder(holder, number, resolved_file, maxi(1, _arg(args, 1, 1)), maxi(1, _arg(args, 2, 1)))
 	elif texture != null:
 		var columns := maxi(1, _arg(args, 1, 1))
 		var rows := maxi(1, _arg(args, 2, 1))
@@ -2009,10 +1895,7 @@ func _render_picture_now(number: int) -> void:
 ## Save-page arrows are drawn as system graphics; only those slots need the file
 ## name check, so the command table is only consulted for them.
 func _is_save_page_arrow_file(number: int) -> bool:
-	var cmd: Dictionary = _cmds.get(number, {})
-	if cmd.is_empty():
-		return false
-	return str(cmd.get("file", "")).strip_edges().to_upper() in SAVE_ARROW_FILES
+	return _PictureSlotTrimHelper.is_save_page_arrow_file(_cmds.get(number, {}))
 
 
 func _update_text_picture(holder: Control, text: String) -> bool:
@@ -2046,13 +1929,11 @@ func has_visible_hit_in_slots(slots: Array[int], point: Vector2) -> bool:
 
 
 static func _is_hud_tint_ui_slot(number: int) -> bool:
-	return number == HUD_TOP_SLOT_MIN \
-		or (number >= 6100 and number <= 6299) \
-		or (number >= 10000 and number <= 10199)
+	return _PictureSlotTrimHelper.is_hud_tint_ui_slot(number)
 
 
 static func _is_screen_tint_ui(number: int) -> bool:
-	return _is_hud_tint_ui_slot(number) or number >= 12000
+	return _PictureSlotTrimHelper.is_screen_tint_ui(number)
 
 
 func _apply_pattern_cell(node: Control, state: Dictionary) -> void:
@@ -2194,108 +2075,24 @@ func clear_sysgraphic_cache() -> void:
 
 
 func _is_slot_hidden_for_trim(number: int, node: Control) -> bool:
-	var state: Dictionary = _states.get(number, {})
-	if state.is_empty():
-		return not node.visible
-	if bool(state.get("hidden", false)):
-		return true
-	var pose: Dictionary = state.get("current", {}) if state.get("current", null) is Dictionary else {}
-	if int(pose.get("opacity", 255)) <= 0:
-		return true
-	if int(pose.get("scale", 100)) == 0 or int(pose.get("scale_y", 100)) == 0:
-		return true
-	return not node.visible
+	return _PictureSlotTrimHelper.is_slot_hidden_for_trim(node, _states.get(number, {}))
 
 
 ## Drop hidden raster textures while preserving _cmds/_states so AssetDB can reclaim GPU/RAM.
 func trim_hidden_textures_for_background() -> int:
-	var trimmed := 0
-	for raw_num in _pictures.keys():
-		var number := int(raw_num)
-		if _trimmed_texture_slots.has(number):
-			continue
-		var node: Control = _pictures[number]
-		if node == null or not is_instance_valid(node):
-			continue
-		if not node.has_meta("texture_rect") or not node.has_meta("resolved_file"):
-			continue
-		if not _is_slot_hidden_for_trim(number, node):
-			continue
-		var resolved_file := str(node.get_meta("resolved_file", ""))
-		var rect_var: Variant = node.get_meta("texture_rect", null)
-		if resolved_file.is_empty() or not (rect_var is TextureRect) or not is_instance_valid(rect_var):
-			continue
-		var rect := rect_var as TextureRect
-		rect.texture = null
-		if node.has_meta("pattern_atlas"):
-			var atlas_var: Variant = node.get_meta("pattern_atlas", null)
-			if atlas_var is AtlasTexture:
-				(atlas_var as AtlasTexture).atlas = null
-		_trimmed_texture_slots[number] = resolved_file
-		trimmed += 1
-	return trimmed
+	return _slot_trim.trim_hidden_textures(_pictures, _states)
 
 
 func _restore_trimmed_slot(number: int) -> bool:
-	if not _trimmed_texture_slots.has(number):
-		return false
-	var resolved_file := str(_trimmed_texture_slots[number])
-	var node: Control = _pictures.get(number, null)
-	if node == null or not is_instance_valid(node):
-		_trimmed_texture_slots.erase(number)
-		return false
-	var rect_var: Variant = node.get_meta("texture_rect", null) if node.has_meta("texture_rect") else null
-	if not (rect_var is TextureRect) or not is_instance_valid(rect_var):
-		_trimmed_texture_slots.erase(number)
-		return false
-	if assets == null or resolved_file.is_empty():
-		return false
-	var tex := assets.texture(resolved_file)
-	if tex == null:
-		return false
-	var rect := rect_var as TextureRect
-	var columns := maxi(1, int(node.get_meta("split_columns", 1)))
-	var rows := maxi(1, int(node.get_meta("split_rows", 1)))
-	var art_scale := assets.hd_scale(resolved_file) if assets != null else 1.0
-	var restored_base := _texture_cell_size(tex, columns, rows, art_scale)
-	node.set_meta("base_size", restored_base)
-	_base_sizes[number] = restored_base
-	if _states.has(number):
-		_states[number]["base_size"] = restored_base
-	_hit_rect_cache.erase(number)
-	if columns > 1 or rows > 1:
-		var atlas: AtlasTexture = null
-		if node.has_meta("pattern_atlas") and node.get_meta("pattern_atlas") is AtlasTexture:
-			atlas = node.get_meta("pattern_atlas") as AtlasTexture
-		else:
-			atlas = AtlasTexture.new()
-			node.set_meta("pattern_atlas", atlas)
-		atlas.atlas = tex
-		rect.texture = atlas
-		var state: Dictionary = _states.get(number, {})
-		if not state.is_empty():
-			_apply_pattern_cell(node, state)
-		else:
-			atlas.region = _cell_region(tex.get_size(), columns, rows, 1)
-	else:
-		rect.texture = tex
-	_trimmed_texture_slots.erase(number)
-	return true
+	return _slot_trim.restore_trimmed_slot(number, _pictures, _base_sizes, _states, _hit_rect_cache, assets)
 
 
 func restore_trimmed_textures() -> int:
-	if _trimmed_texture_slots.is_empty():
-		return 0
-	var slots := _trimmed_texture_slots.keys()
-	var restored := 0
-	for raw_num in slots:
-		if _restore_trimmed_slot(int(raw_num)):
-			restored += 1
-	return restored
+	return _slot_trim.restore_all_trimmed(_pictures, _base_sizes, _states, _hit_rect_cache, assets)
 
 
 func trimmed_texture_count() -> int:
-	return _trimmed_texture_slots.size()
+	return _slot_trim.trimmed_count()
 
 
 func clear_pictures() -> void:
@@ -2311,10 +2108,9 @@ func clear_pictures() -> void:
 	_base_sizes.clear()
 	_states.clear()
 	_animating_slots.clear()
-	_visible_system_ui_slots.clear()
 	_dirty_render_slots.clear()
 	_hit_rect_cache.clear()
-	_trimmed_texture_slots.clear()
+	_slot_trim.clear()
 	_prev_visual.clear()
 	_curr_visual.clear()
 	_interp_slots.clear()
