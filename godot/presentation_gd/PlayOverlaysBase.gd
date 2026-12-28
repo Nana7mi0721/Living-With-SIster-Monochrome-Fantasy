@@ -1227,6 +1227,10 @@ static func _make_modal_style(bg: Color, border: Color, draw_bg: bool = true) ->
 	sb.set_corner_radius_all(2)
 	return sb
 
+static var _shared_modal_card_style: StyleBoxFlat = null
+static var _shared_modal_button_boxes: Dictionary = {}
+static var _shared_modal_danger_button_boxes: Dictionary = {}
+static var _shared_modal_active_segment_boxes: Dictionary = {}
 
 static func _make_modal_card_style() -> StyleBoxFlat:
 	if _shared_modal_card_style == null:
