@@ -296,7 +296,8 @@ def package_windows(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
     pkg_name = f"LWSMF-{args.version}-windows-x64"
     out_dir = repo_root / "dist" / pkg_name
     zip_out = repo_root / "dist" / f"{pkg_name}.zip"
-    stage_dir = repo_root / "dist" / f".{pkg_name}.staging.{os.getpid()}"
+    (repo_root / "dist").mkdir(parents=True, exist_ok=True)
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".{pkg_name}.staging.", dir=str(repo_root / "dist")))
     export_dir = repo_root / "godot/build/release"
     log_dir = repo_root / "work/out"
     export_log = log_dir / "package_release_export.log"
@@ -304,12 +305,11 @@ def package_windows(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
     import_log = log_dir / "package_release_import.log"
     preset_file = repo_root / "godot/export_presets.cfg"
     project_file = repo_root / "godot/project.godot"
-    icon_out = log_dir / f"release_icons.win.{os.getpid()}"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    icon_out = Path(tempfile.mkdtemp(prefix="release_icons.win.", dir=str(log_dir)))
     icon_stage = repo_root / "godot/assets/boot/generated"
     icon_stage_created = not icon_stage.is_dir()
-    media_overlay = log_dir / f"media_overlay.win.{os.getpid()}"
-
-    log_dir.mkdir(parents=True, exist_ok=True)
+    media_overlay = Path(tempfile.mkdtemp(prefix="media_overlay.win.", dir=str(log_dir)))
     (stage_dir / "game").mkdir(parents=True, exist_ok=True)
     stage_active = True
 

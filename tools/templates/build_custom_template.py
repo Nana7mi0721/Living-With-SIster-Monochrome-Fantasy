@@ -135,7 +135,8 @@ def inject_ios_static_lib(base_ios_zip: Path, custom_lib_a: Path, out_ios_zip: P
                     zout.writestr(clone, lib_bytes)
                     replaced += 1
                 else:
-                    zout.writestr(clone, zin.read(info))
+                    with zin.open(info, "r") as src_stream, zout.open(clone, "w") as dst_stream:
+                        shutil.copyfileobj(src_stream, dst_stream, length=1 << 20)
 
         if replaced != 1:
             raise RuntimeError(

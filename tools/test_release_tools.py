@@ -448,7 +448,7 @@ class ReleaseToolsTest(unittest.TestCase):
             apk = root / "dist/android/0.1.2/LWSMF-0.1.2-android-arm64.apk"
             apk.parent.mkdir(parents=True)
             with zipfile.ZipFile(apk, "w") as zf:
-                zf.writestr("lib/arm64-v8a/libgodot_android.so", b"\x00" * 1024)
+                zf.writestr("lib/arm64-v8a/libgodot_android.so", b"\x7fELF" + b"\x00" * 14 + b"\xb7\x00" + b"\x00" * 1004)
 
             commands: list[list[str]] = []
 

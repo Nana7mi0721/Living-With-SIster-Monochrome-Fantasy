@@ -44,8 +44,10 @@ def read_route(r: Reader) -> dict:
 def read_slot(r: Reader, pc: int) -> dict:
     param_count = r.u8()
     if param_count == 0:
-        r.u8()  # branch_depth：空槽也带
+        branch_depth = r.u8()  # branch_depth：空槽也带
         n = r.u8()
+        if branch_depth != 0 or n > 0:
+            r.warnings.append({"pos": r.pos, "pc": pc, "kind": "blank_slot_payload", "branch_depth": branch_depth, "strings": n})
         for _ in range(n):
             r.t_str_bytes()
         return make_slot(pc, 0, [], 0, [], None)

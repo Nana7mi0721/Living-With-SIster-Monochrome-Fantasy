@@ -29,6 +29,16 @@
 *.ipa
 *.keystore
 *.jks
+*.p12
+*.pfx
+*.p8
+*.mobileprovision
+*.sav
+*.sav.prev
+*.rpgsave
+*.rvdata2
+*.rxdata
+*.wolf
 
 # Python Caches & Temporary Scripts
 __pycache__/

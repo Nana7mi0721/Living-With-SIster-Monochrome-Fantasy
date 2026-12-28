@@ -30,8 +30,10 @@ CODE_COMMENT_EXTS = {".py", ".cs", ".gd", ".sh", ".kt", ".mm"}
 FORBIDDEN_EXTS = {
     ".wolf", ".sav", ".dump", ".tmp", ".bak",
     ".pak", ".mps", ".dat", ".project", ".apk", ".ipa",
-    ".keystore", ".jks", ".p12", ".mobileprovision", ".pem", ".key",
+    ".keystore", ".jks", ".p12", ".pfx", ".p8", ".mobileprovision", ".pem", ".key",
+    ".rpgsave", ".rvdata2", ".rxdata",
 }
+FORBIDDEN_DOUBLE_SUFFIXES = (".sav.prev",)
 ALLOWED_PAK_PREFIXES = ("godot/tests/fixtures/",)
 FORBIDDEN_PREFIXES = (
     "work/",
@@ -206,7 +208,7 @@ def check_no_forbidden_assets(rel_files: list[str]) -> list[str]:
         ext = p.suffix.lower()
         if any(rel.startswith(prefix) for prefix in FORBIDDEN_PREFIXES):
             errors.append(f"forbidden runtime/unpacked path tracked: {rel}")
-        elif ext in FORBIDDEN_EXTS:
+        elif ext in FORBIDDEN_EXTS or p.name.lower().endswith(FORBIDDEN_DOUBLE_SUFFIXES):
             if ext == ".pak" and any(rel.startswith(prefix) for prefix in ALLOWED_PAK_PREFIXES):
                 continue
             errors.append(f"forbidden asset/temp extension tracked: {rel}")

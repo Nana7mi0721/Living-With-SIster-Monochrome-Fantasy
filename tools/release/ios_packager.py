@@ -12,6 +12,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Sequence
@@ -849,8 +850,9 @@ def package_ios(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> int:
             run_step(["ditto", str(app_src), str(stage_dir / "Payload" / app_src.name)], cwd=repo_root, env=env)
 
             ipa_path = out_dir / f"LWSMF-{args.version}-ios-arm64.ipa"
-            tmp_ipa = out_dir / f".{ipa_path.name}.{os.getpid()}.tmp"
-            tmp_ipa.unlink(missing_ok=True)
+            _tmp_fd, _tmp_ipa_name = tempfile.mkstemp(prefix=f".{ipa_path.name}.", suffix=".tmp", dir=str(out_dir))
+            os.close(_tmp_fd)
+            tmp_ipa = Path(_tmp_ipa_name)
             try:
                 run_step(
                     ["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", "Payload", str(tmp_ipa)],

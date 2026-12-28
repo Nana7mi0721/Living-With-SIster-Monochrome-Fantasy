@@ -61,8 +61,6 @@ jobs:
           path: |
             dist/templates/windows
           key: custom-tpl-${{ env.GODOT_RELEASE }}-windows-x86_64-${{ hashFiles('tools/templates/build_custom_template.py', 'tools/templates/custom_2d_mono.py') }}
-          restore-keys: |
-            custom-tpl-${{ env.GODOT_RELEASE }}-windows-x86_64-
 
       - name: Log custom template cache status
         env:
@@ -223,7 +221,7 @@ jobs:
             echo "::error::sdkmanager not found under ANDROID_HOME=$SDK_ROOT" >&2
             exit 1
           fi
-          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;28.1.13356709" "platforms;android-35" "build-tools;35.0.0"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
@@ -237,8 +235,6 @@ jobs:
           path: |
             dist/templates/android
           key: custom-tpl-${{ env.GODOT_RELEASE }}-android-arm64-srcv2-${{ hashFiles('tools/templates/build_custom_template.py', 'tools/templates/custom_2d_mono.py') }}
-          restore-keys: |
-            custom-tpl-${{ env.GODOT_RELEASE }}-android-arm64-
 
       - name: Log custom template cache status
         env:
@@ -427,8 +423,6 @@ jobs:
           path: |
             dist/templates/ios
           key: custom-tpl-${{ env.GODOT_RELEASE }}-ios-arm64-${{ hashFiles('tools/templates/build_custom_template.py', 'tools/templates/custom_2d_mono.py') }}
-          restore-keys: |
-            custom-tpl-${{ env.GODOT_RELEASE }}-ios-arm64-
 
       - name: Log custom template cache status
         env:

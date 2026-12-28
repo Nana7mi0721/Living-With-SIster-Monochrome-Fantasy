@@ -444,7 +444,7 @@ func _worker_run(job: Dictionary) -> void:
 		source_file.close()
 		var direct_res := bool(entry.get("direct_res", false))
 		if direct_res:
-			if src_len < expected_bytes:
+			if src_len != expected_bytes:
 				_finish_worker(false, "安装包资源大小不符：%s" % staged)
 				return
 			if not expected_sha.is_empty():
@@ -793,10 +793,7 @@ static func _verify_file_match(path: String, expected_bytes: int, expected_sha: 
 		return false
 	var actual := f.get_length()
 	f.close()
-	if allow_larger:
-		if actual < expected_bytes:
-			return false
-	elif actual != expected_bytes:
+	if actual != expected_bytes:
 		return false
 	if not expected_sha.is_empty():
 		return _file_sha256(path) == expected_sha

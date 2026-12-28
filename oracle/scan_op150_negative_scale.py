@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import tempfile
 from collections import Counter
 from pathlib import Path
 
@@ -26,6 +28,7 @@ EXPECTED = {
 
 
 def signed32(value: int) -> int:
+    value &= 0xFFFFFFFF
     return value - 2**32 if value >= 2**31 else value
 
 
@@ -70,7 +73,11 @@ def main() -> int:
     args = parser.parse_args()
 
     source = Path(args.programs)
-    data = json.loads(source.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"OP150_NEGATIVE_SCALE_SCAN_ERROR {exc}")
+        return 2
     sites: list[dict] = []
     counts: Counter = Counter()
 
@@ -110,7 +117,15 @@ def main() -> int:
     }
     report_path = Path(args.report)
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{report_path.name}.", suffix=".tmp", dir=str(report_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(report, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_name, report_path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
 
     if failures:
         for failure in failures:

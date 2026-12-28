@@ -89,7 +89,7 @@ jobs:
             PRERELEASE_FLAG="--prerelease=false"
           fi
           if IS_DRAFT="$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
-            if [ "$IS_DRAFT" != "true" ] && [ "$ALLOW_PUBLISHED_OVERWRITE" != "true" ]; then
+            if [ "$IS_DRAFT" != "true" ] && { [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "$ALLOW_PUBLISHED_OVERWRITE" != "true" ]; }; then
               echo "ERROR: Refusing to overwrite already-published Release $TAG (isDraft=$IS_DRAFT). Re-run via workflow_dispatch with allow_published_overwrite=true to update it explicitly." >&2
               exit 1
             fi

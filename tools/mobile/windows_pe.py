@@ -157,6 +157,9 @@ def parse_pe(data: bytes | bytearray) -> PEInfo:
         raise PEFormatError("missing PE\\0\\0 signature")
 
     coff_off = e_lfanew + 4
+    machine = struct.unpack_from("<H", data, coff_off)[0]
+    if machine != 0x8664:
+        raise PEFormatError(f"unsupported PE COFF Machine (expected 0x8664): {machine:#x}")
     num_sections = struct.unpack_from("<H", data, coff_off + 2)[0]
     opt_size = struct.unpack_from("<H", data, coff_off + 16)[0]
     if num_sections == 0:
@@ -178,6 +181,10 @@ def parse_pe(data: bytes | bytearray) -> PEInfo:
 
     if opt_off + opt_size < data_dir_off + 24:
         raise PEFormatError("Optional Header too small for IMAGE_DIRECTORY_ENTRY_RESOURCE")
+
+    subsystem = struct.unpack_from("<H", data, opt_off + 68)[0]
+    if subsystem not in (2, 3):
+        raise PEFormatError(f"unexpected PE OptionalHeader.Subsystem: {subsystem}")
 
     num_rva = struct.unpack_from("<I", data, num_rva_off)[0]
     if num_rva <= 2:

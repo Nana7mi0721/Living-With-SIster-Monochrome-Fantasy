@@ -471,6 +471,18 @@ def verify_dist_artifacts(
         if so_tag != "定制 2D Mono 模板":
             rc_all = 1
             and_ok = False
+        try:
+            with zipfile.ZipFile(apk_path, "r") as azf:
+                if "lib/arm64-v8a/libgodot_android.so" in azf.namelist():
+                    with azf.open("lib/arm64-v8a/libgodot_android.so", "r") as sf:
+                        elf_hdr = sf.read(20)
+                    if len(elf_hdr) < 20 or elf_hdr[:4] != b"\x7fELF" or int.from_bytes(elf_hdr[18:20], "little") != 183:
+                        rc_all = 1
+                        and_ok = False
+                        ui.print("[bold red]✗ Android libgodot_android.so 不是有效的 ELF EM_AARCH64[/bold red]" if has_rich else "FAIL: Android libgodot_android.so not ELF EM_AARCH64")
+        except (OSError, zipfile.BadZipFile):
+            rc_all = 1
+            and_ok = False
         if icon_issues:
             rc_all = 1
             and_ok = False
@@ -500,7 +512,8 @@ def verify_dist_artifacts(
         with zipfile.ZipFile(ios_ipa, "r") as zf:
             bad = zf.testzip()
             names = zf.namelist()
-            has_pak = any(n.endswith("/work/all/media.pak") for n in names)
+            pak_matches = [n for n in names if n.startswith("Payload/") and n.count("/") == 4 and n.split("/")[1].endswith(".app") and n.endswith("/work/all/media.pak")]
+            has_pak = len(pak_matches) == 1 and zf.getinfo(pak_matches[0]).compress_type == zipfile.ZIP_STORED
         ios_icon_issues, ios_meta = verify_ios_ipa_icons(ios_ipa)
         if bad is not None or not has_pak:
             rc_all = 1

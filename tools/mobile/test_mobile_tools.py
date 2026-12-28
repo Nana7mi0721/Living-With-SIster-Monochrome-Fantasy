@@ -91,7 +91,7 @@ def _build_synthetic_ipa(ipa_path: Path, extra_member: str | None = None) -> Non
         exe_info = zipfile.ZipInfo("Payload/Lwsmf.app/Lwsmf")
         exe_info.create_system = 3
         exe_info.external_attr = (stat.S_IFREG | 0o755) << 16
-        zf.writestr(exe_info, b"\xcf\xfa\xed\xfe_stub_macho")
+        zf.writestr(exe_info, b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01_stub_macho")
 
         link_info = zipfile.ZipInfo("Payload/Lwsmf.app/Frameworks/Current")
         link_info.create_system = 3
@@ -184,6 +184,7 @@ def _build_synthetic_pe32_plus(trailing_pck: bytes = b"", lang_ids: tuple[int, .
     struct.pack_into("<HHIIIHH", pe_buf, coff_off, 0x8664, 1, 0, 0, 0, opt_size, 0x0022)
     opt_off = coff_off + 20
     struct.pack_into("<H", pe_buf, opt_off, windows_pe.PE32_PLUS_MAGIC)
+    struct.pack_into("<H", pe_buf, opt_off + 68, 2)
     struct.pack_into("<I", pe_buf, opt_off + 108, 16)
     struct.pack_into("<II", pe_buf, opt_off + 112 + 2 * 8, rsrc_rva, len(rsrc_buf))
 
@@ -2451,7 +2452,7 @@ class MobileToolsTest(unittest.TestCase):
         common_py = (REPO_ROOT / "tools/release/common.py").read_text(encoding="utf-8")
         self.assertIn("release_icons.android.{tag}", and_script)
         self.assertIn("release_icons.ios.{os.getpid()}", ios_script)
-        self.assertIn("release_icons.win.{os.getpid()}", win_script)
+        self.assertIn('tempfile.mkdtemp(prefix="release_icons.win."', win_script)
         self.assertIn("sln.unlink(missing_ok=True)", common_py)
         self.assertIn("slnx.unlink(missing_ok=True)", common_py)
         self.assertIn("temp_solution", ios_script)

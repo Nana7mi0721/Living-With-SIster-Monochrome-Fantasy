@@ -228,15 +228,21 @@ def diff_traces(base_data: Dict[str, Any], target_data: Dict[str, Any]) -> Trace
         t_step = target_steps[i]
 
         # Check step identity
-        for key in ["frame", "event_id", "pc", "op"]:
-            if b_step.get(key) != t_step.get(key):
+        for key in ["frame", "map_id", "event_id", "pc", "op"]:
+            bv = b_step.get(key)
+            tv = t_step.get(key)
+            if type(bv) is not type(tv) and (isinstance(bv, bool) or isinstance(tv, bool)):
+                mismatch = True
+            else:
+                mismatch = bv != tv
+            if mismatch:
                 ctx_start = max(0, i - 5)
                 ctx_end = min(total_expected, i + 6)
                 div = Divergence(
                     step=i + 1,
                     field=key,
-                    expected=b_step.get(key),
-                    actual=t_step.get(key),
+                    expected=bv,
+                    actual=tv,
                     context_expected=base_steps[ctx_start:ctx_end],
                     context_actual=target_steps[max(0, i - 5) : min(total_actual, i + 6)],
                 )
@@ -248,9 +254,23 @@ def diff_traces(base_data: Dict[str, Any], target_data: Dict[str, Any]) -> Trace
                     divergence=div,
                 )
 
-        # Check vars (string addr -> int32 value)
-        b_vars = {str(k): int(v) for k, v in b_step.get("vars", {}).items()}
-        t_vars = {str(k): int(v) for k, v in t_step.get("vars", {}).items()}
+        # Check vars (string addr -> int32 value) without conflating bool and int.
+        def _norm_vars(raw_vars: dict) -> dict:
+            out = {}
+            for k, v in raw_vars.items():
+                if isinstance(v, bool):
+                    out[str(k)] = ("bool", v)
+                elif isinstance(v, int):
+                    out[str(k)] = v
+                else:
+                    try:
+                        out[str(k)] = int(v)
+                    except (TypeError, ValueError):
+                        out[str(k)] = v
+            return out
+
+        b_vars = _norm_vars(b_step.get("vars", {}))
+        t_vars = _norm_vars(t_step.get("vars", {}))
         if b_vars != t_vars:
             ctx_start = max(0, i - 5)
             ctx_end = min(total_expected, i + 6)
@@ -370,8 +390,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             "header_diff": res.header_diff,
             "divergence": asdict(res.divergence) if res.divergence else None,
         }
-        with open(args.report, "w", encoding="utf-8") as f:
-            json.dump(report_data, f, indent=2, ensure_ascii=False)
+        import os
+        import tempfile
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{args.report.name}.", suffix=".tmp", dir=str(args.report.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(report_data, f, indent=2, ensure_ascii=False)
+            os.replace(tmp_name, args.report)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
 
     if args.summary_json:
         write_summary_json(args.summary_json, res)

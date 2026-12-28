@@ -1213,6 +1213,11 @@ def write_pak(entries: list[tuple[str, bytes]], out_path: Path) -> tuple[int, in
     ordered: list[tuple[str, bytes]] = []
     for rel, raw in sorted(entries, key=lambda kv: kv[0].lower()):
         norm = rel.replace("\\", "/").lstrip("/")
+        if len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha():
+            raise ValueError(f"Refusing drive-prefixed path in pak: {rel!r}")
+        parts = norm.split("/")
+        if any(seg in ("", ".", "..") for seg in parts):
+            raise ValueError(f"Refusing unsafe path segment in pak: {rel!r}")
         low = norm.lower()
         if low in seen:
             continue

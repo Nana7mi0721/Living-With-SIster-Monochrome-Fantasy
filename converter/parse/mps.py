@@ -245,6 +245,10 @@ def parse_map(data: bytes, file_name: str = "") -> dict:
         first_pixel = r.u32()
         out["has_tile_data"] = first_pixel != EMPTY_TILE
         if out["has_tile_data"]:
+            if out["width"] <= 0 or out["height"] <= 0:
+                raise MapFormatError(
+                    "%s: 非空图层存在非法尺寸 %dx%d" % (file_name, out["width"], out["height"])
+                )
             count = out["width"] * out["height"] * LAYER_COUNT
             pixels = count * 4
             try:

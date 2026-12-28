@@ -40,14 +40,12 @@ RUNTIME_FORBIDDEN_PCK_MARKERS = (
     b"res://tests/",
     b"res://tests_gd/",
 )
-RUNTIME_FORBIDDEN_IPA_PREFIXES = (
-    "payload/lwsmf.app/converter/",
-    "payload/lwsmf.app/core_cs.tests/",
-    "payload/lwsmf.app/docs/",
-    "payload/lwsmf.app/oracle/",
-    "payload/lwsmf.app/tests/",
-    "payload/lwsmf.app/tests_gd/",
-    "payload/lwsmf.app/tools/",
+RUNTIME_FORBIDDEN_IPA_PREFIX_RE = re.compile(
+    r"^payload/[^/]+\.app/(?:converter|core_cs\.tests|docs|oracle|tests|tests_gd|tools)/",
+    re.I,
+)
+RUNTIME_FORBIDDEN_IPA_EXTS = (
+    ".sav", ".sav.prev", ".wolf", ".keystore", ".jks", ".p12", ".pfx", ".pem", ".key",
 )
 STORED_EXTENSIONS = {".ipa", ".zip", ".pak", ".br", ".ogg", ".mp3", ".wav", ".webp", ".png", ".jpg", ".jpeg"}
 FONT_PAK_NAMES = {"lolita.ttf", "data/lolita.ttf"}
@@ -176,9 +174,21 @@ def validate_custom_engine_ipa(path: Path) -> list[str]:
         names = zf.namelist()
         for name in names:
             low_name = name.lower()
-            for prefix in RUNTIME_FORBIDDEN_IPA_PREFIXES:
-                if low_name.startswith(prefix):
-                    issues.append(f"engine IPA contains non-runtime payload: {name}")
+            if RUNTIME_FORBIDDEN_IPA_PREFIX_RE.match(low_name):
+                issues.append(f"engine IPA contains non-runtime payload: {name}")
+            if any(low_name.endswith(ext) for ext in RUNTIME_FORBIDDEN_IPA_EXTS):
+                issues.append(f"engine IPA contains forbidden file: {name}")
+        app_dirs = sorted({n.split("/", 2)[1] for n in names if n.startswith("Payload/") and n.count("/") >= 2 and n.split("/", 2)[1].endswith(".app")})
+        if len(app_dirs) == 1:
+            app_bin_stem = app_dirs[0][:-4]
+            bin_name = f"Payload/{app_dirs[0]}/{app_bin_stem}"
+            if bin_name in names:
+                with zf.open(bin_name, "r") as bf:
+                    hdr = bf.read(8)
+                if len(hdr) >= 8:
+                    magic_le, cputype_le = struct.unpack_from("<II", hdr, 0)
+                    if magic_le != 0xFEEDFACF or cputype_le != 0x0100000C:
+                        issues.append(f"engine IPA binary is not Mach-O arm64: {bin_name}")
         markers = [
             name
             for name in names
@@ -529,6 +539,9 @@ def inject(
                     for req in req_list:
                         if req not in check_names:
                             fail(f"output IPA missing injected entry: {req}")
+                    pak_info = check_zip.getinfo(f"{app_prefix}/work/all/media.pak")
+                    if pak_info.compress_type != zipfile.ZIP_STORED:
+                        fail(f"output IPA media.pak must be ZIP_STORED (got method={pak_info.compress_type})")
                     if rendered_icons:
                         plist_out = plistlib.loads(check_zip.read(info_plist_arc))
                         primary = (plist_out.get("CFBundleIcons") or {}).get("CFBundlePrimaryIcon") or {}

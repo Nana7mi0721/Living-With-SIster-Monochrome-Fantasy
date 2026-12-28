@@ -24,9 +24,15 @@ def _check(checks: list, name: str, got, want) -> None:
 
 def reconcile(doc: dict, baseline: dict) -> dict:
     checks = []
+    _check(checks, "programs.schema", doc.get("schema"), schema.SCHEMA_PROGRAMS)
+    _check(checks, "programs.schema_version", doc.get("schema_version"), schema.SCHEMA_VERSION)
     ce = doc.get("common_events") or []
     maps = doc.get("maps") or []
     map_progs = [ev for m in maps for ev in m.get("events") or []]
+    schema_errors: list[str] = []
+    for p in ce + map_progs:
+        schema_errors.extend(schema.validate_program(p))
+    _check(checks, "programs.schema_valid", len(schema_errors), 0)
 
     ce_stats = schema.count_slots(ce)
     me_stats = schema.count_slots(map_progs)

@@ -9,10 +9,11 @@ autotile_id = raw / 100000，>0 时低四位是四角模式，否则 raw 就是�
 """
 from __future__ import annotations
 
+import array
 import base64
 import json
 import os
-import struct
+import sys
 
 from .. import schema
 from ..parse import database, mps
@@ -22,7 +23,10 @@ MAP_SUFFIX = ".mps"
 
 
 def _b64_u32(values) -> str:
-    return base64.b64encode(struct.pack("<%dI" % len(values), *values)).decode("ascii")
+    arr = array.array("I", values)
+    if sys.byteorder != "little":
+        arr.byteswap()
+    return base64.b64encode(arr.tobytes()).decode("ascii")
 
 
 def build(root: str) -> tuple:

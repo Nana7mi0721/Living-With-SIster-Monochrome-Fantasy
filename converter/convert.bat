@@ -29,8 +29,21 @@ set "PY_VER_CHECK=import sys; raise SystemExit(0 if sys.version_info >= (3, 10) 
 set "RC=2"
 
 if not defined PYTHON_BIN goto :try_python
+setlocal EnableDelayedExpansion
+set "CAND_PY=!PYTHON_BIN:"=!"
+if "!CAND_PY!"=="" (
+    endlocal
+    goto :try_python
+)
+for %%M in ("&" "|" "^" "(" ")" "%%") do (
+    if not "!CAND_PY:%%~M=!"=="!CAND_PY!" (
+        endlocal
+        echo [convert.bat] 拒绝包含非法字符的 PYTHON_BIN
+        exit /b 2
+    )
+)
+endlocal
 set "CAND_PY=%PYTHON_BIN:"=%"
-if "%CAND_PY%"=="" goto :try_python
 set "CAND_EXT=%CAND_PY:~-4%"
 if /i "%CAND_EXT%"==".bat" goto :try_python_bin_batch
 if /i "%CAND_EXT%"==".cmd" goto :try_python_bin_batch

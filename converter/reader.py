@@ -13,12 +13,22 @@ class WolfEof(Exception):
 
 
 class Reader:
-    __slots__ = ("buf", "pos", "warnings")
+    __slots__ = ("buf", "pos", "warnings", "encoding", "strict_decode", "fallback_encoding")
 
-    def __init__(self, buf: bytes, pos: int = 0) -> None:
+    def __init__(
+        self,
+        buf: bytes,
+        pos: int = 0,
+        encoding: str = "utf-8",
+        strict_decode: bool = False,
+        fallback_encoding: str | None = None,
+    ) -> None:
         self.buf = buf
         self.pos = pos
         self.warnings: list = []
+        self.encoding = encoding
+        self.strict_decode = strict_decode
+        self.fallback_encoding = fallback_encoding
 
 # 位置。
     def remaining(self) -> int:
@@ -86,14 +96,25 @@ class Reader:
         return raw[:-1] if raw[-1:] == b"\x00" else raw
 
     def t_str(self) -> str:
-        return self.decode(self.t_str_bytes())
+        start_pos = self.pos
+        return self.decode(self.t_str_bytes(), start_pos=start_pos)
 
-    def decode(self, raw: bytes) -> str:
+    def decode(self, raw: bytes, start_pos: int | None = None) -> str:
+        pos = self.pos if start_pos is None else start_pos
         try:
-            return raw.decode("utf-8")
+            return raw.decode(self.encoding)
         except UnicodeDecodeError:
-            self.warnings.append({"pos": self.pos, "bytes": len(raw)})
-            return raw.decode("utf-8", "replace")
+            if self.fallback_encoding and not self.strict_decode:
+                try:
+                    decoded = raw.decode(self.fallback_encoding)
+                    self.warnings.append({"pos": pos, "bytes": len(raw), "encoding": self.fallback_encoding})
+                    return decoded
+                except UnicodeDecodeError:
+                    pass
+            if self.strict_decode:
+                raise
+            self.warnings.append({"pos": pos, "bytes": len(raw)})
+            return raw.decode(self.encoding, "replace")
 
     def t_str_array(self) -> list:
         n = self.check_count(self.u32(), 4, "t_str_array")

@@ -57,14 +57,17 @@ def _writable_problem(path: str) -> str | None:
 def _preflight_all(args) -> str | None:
     """stage all 的完整性与可写性检查；返回错误文本或 None。"""
     root = os.path.abspath(args.root)
-    if not os.path.isdir(root):
-        return f"root directory not found: {args.root}"
+    if os.path.islink(root) or not os.path.isdir(root):
+        return f"root directory not found or symlink: {args.root}"
     missing = [rel for rel in REQUIRED_BASICDATA
-               if not os.path.isfile(os.path.join(root, *rel.split("/")))]
+               if os.path.islink(os.path.join(root, *rel.split("/")))
+               or not os.path.isfile(os.path.join(root, *rel.split("/")))]
     if missing:
         return "missing required BasicData file(s) under {}: {}".format(
             root, ", ".join(missing))
     for label, path in (("out", args.out), ("reports", args.reports)):
+        if os.path.islink(path):
+            return f"{label} directory must not be a symlink: {path}"
         problem = _writable_problem(path)
         if problem:
             return f"{label} directory not writable: {path}: {problem}"
@@ -190,13 +193,27 @@ def _commit_stage_files(stage_dir: str, target_dir: str) -> None:
     if not staged_files:
         return
 
+    # Sweep stale temporary stage directories left by interrupted runs.
+    try:
+        for entry in os.listdir(target_dir):
+            if entry.startswith(".convert-stage-") or entry.startswith(".convert-backup-"):
+                stale_path = os.path.join(target_dir, entry)
+                if not os.path.islink(stale_path) and os.path.isdir(stale_path):
+                    shutil.rmtree(stale_path, ignore_errors=True)
+    except OSError:
+        pass
+
     backup_dir = tempfile.mkdtemp(prefix=".convert-backup-", dir=target_dir)
     replaced: list[tuple[str, str | None]] = []
+    created_dirs: list[str] = []
     try:
         for src in staged_files:
             rel = os.path.relpath(src, stage_dir)
             dst = os.path.join(target_dir, rel)
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            parent = os.path.dirname(dst)
+            if not os.path.exists(parent):
+                os.makedirs(parent, exist_ok=True)
+                created_dirs.append(parent)
             backup_path: str | None = None
             if os.path.exists(dst):
                 backup_path = os.path.join(backup_dir, rel)
@@ -211,6 +228,11 @@ def _commit_stage_files(stage_dir: str, target_dir: str) -> None:
                     os.replace(backup_path, dst)
                 elif os.path.exists(dst):
                     os.unlink(dst)
+            except OSError:
+                pass
+        for d in reversed(created_dirs):
+            try:
+                os.rmdir(d)
             except OSError:
                 pass
         raise

@@ -828,8 +828,12 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
                 gw = stage_dest / "gradlew"
                 if gw.is_file():
                     gw.chmod(0o755)
-                md5_hex = hashlib.md5(custom_android_src_zip.read_bytes()).hexdigest()
-                write_text_atomic(android_build_stage / ".build_version", f"{to_godot_path(custom_android_src_zip)} [{md5_hex}]\n")
+                sha_h = hashlib.sha256()
+                with custom_android_src_zip.open("rb") as _zf:
+                    for _chunk in iter(lambda: _zf.read(1 << 20), b""):
+                        sha_h.update(_chunk)
+                sha_hex = sha_h.hexdigest()
+                write_text_atomic(android_build_stage / ".build_version", f"{to_godot_path(custom_android_src_zip)} [{sha_hex}]\n")
                 os.replace(android_build_stage, android_build_dir)
 
             preset_env = dict(env)

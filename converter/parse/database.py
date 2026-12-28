@@ -25,7 +25,7 @@ TILE_SEPARATOR = 0xFF
 MAPTREE_MAGIC = b"\x00" * 10
 MAPTREE_VERSION = 0x90
 MAPTREE_FOOTER = 0xBC
-MAX_ZERO_FIELD_ROWS = 100_000
+MAX_ZERO_FIELD_ROWS = 1024
 
 
 def parse_game_dat(path: str) -> tuple[dict, list]:
@@ -146,11 +146,14 @@ def _parse_database_inner(path: str, r: Reader) -> tuple[dict, list]:
                     f"{path} row_count={row_count} exceeds remaining bytes ({r.remaining()} // {min_row_bytes})"
                 ) from exc
 
-        rows = []
-        for _ in range(row_count):
-            nums = [r.i32() for _ in range(num_cols)]
-            strs = [r.t_str() for _ in range(str_cols)]
-            rows.append({"numbers": nums, "strings": strs})
+        if field_count == 0:
+            rows = []
+        else:
+            rows = []
+            for _ in range(row_count):
+                nums = [r.i32() for _ in range(num_cols)]
+                strs = [r.t_str() for _ in range(str_cols)]
+                rows.append({"numbers": nums, "strings": strs})
 
         types.append({
             "data_id_method": data_id_method,

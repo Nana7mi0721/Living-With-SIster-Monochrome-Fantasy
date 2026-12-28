@@ -31,10 +31,15 @@ def build(root: str) -> tuple:
     _merge_unknown_opcodes(unknown_opcodes, ce.get("unknown_opcodes"))
 
     maps = []
+    seen_map_ids: dict[int, str] = {}
     map_dir = os.path.join(root, "MapData")
     names = sorted(n for n in os.listdir(map_dir) if n.lower().endswith(MAP_SUFFIX))
     for i, name in enumerate(names):
-        m = mps.load_map(os.path.join(map_dir, name), _map_id(name, i))
+        mid = _map_id(name, i)
+        if mid in seen_map_ids:
+            raise ValueError(f"duplicate map id {mid} for {seen_map_ids[mid]!r} and {name!r}")
+        seen_map_ids[mid] = name
+        m = mps.load_map(os.path.join(map_dir, name), mid)
         warnings += [{"where": name, **w} for w in m.get("warnings", [])]
         _merge_unknown_opcodes(unknown_opcodes, m.get("unknown_opcodes"))
         maps.append({

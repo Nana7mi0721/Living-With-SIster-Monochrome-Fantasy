@@ -41,7 +41,7 @@ FONT_PAK_NAMES = {"lolita.ttf", "data/lolita.ttf"}
 GAME_DATA_FILES = ("manifest.json", "programs.json", "database.json", "map_tiles.json")
 BROTLI_GAME_DATA_FILES = set(brotli_json.BROTLI_JSON_NAMES)
 PROJECT_FILES = ("CDataBase.project", "DataBase.project", "SysDatabase.project")
-FORBIDDEN_SAVE_RE = re.compile(r"^(savedata.*\.sav|save_\d+\.json|quicksave\.json|system\.json)(\.bak)?$", re.I)
+FORBIDDEN_SAVE_RE = re.compile(r"^(savedata.*\.sav(\.prev)?|save_\d+\.json|quicksave\.json|system\.json|.*\.(rpgsave|rvdata2|rxdata))(\.bak)?$", re.I)
 FORBIDDEN_APK_PREFIXES = (
     "assets/core_cs.tests/",
     "assets/converter/",
@@ -239,11 +239,13 @@ def cmd_stage(args: argparse.Namespace) -> int:
             rel_out = logical_out + suffix
             dst = stage_tmp / rel_out
             dst.parent.mkdir(parents=True, exist_ok=True)
+            file_sha = hashlib.sha256()
             if compact:
                 raw = _compact_json_bytes(src)
                 if args.brotli:
                     raw = brotli_json.compress_bytes(raw, quality=11)
                 digest_h.update(raw)
+                file_sha.update(raw)
                 dst.write_bytes(raw)
                 size_bytes = len(raw)
             else:
@@ -251,6 +253,7 @@ def cmd_stage(args: argparse.Namespace) -> int:
                 with dst.open("rb") as fh:
                     for chunk in iter(lambda: fh.read(1 << 20), b""):
                         digest_h.update(chunk)
+                        file_sha.update(chunk)
                 size_bytes = dst.stat().st_size
             digest_h.update(b"\0")
             staged_files.append(
@@ -258,6 +261,7 @@ def cmd_stage(args: argparse.Namespace) -> int:
                     "logical": logical_out,
                     "staged": rel_out,
                     "bytes": size_bytes,
+                    "sha256": file_sha.hexdigest(),
                     "direct_res": direct_res,
                 }
             )
@@ -272,12 +276,15 @@ def cmd_stage(args: argparse.Namespace) -> int:
             "payload_digest": digest,
             "files": staged_files,
         }
-        manifest_tmp = stage_tmp / (MANIFEST_FILENAME + ".tmp")
-        manifest_tmp.write_text(json.dumps(manifest_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        m_fd, m_tmp_name = tempfile.mkstemp(prefix=f".{MANIFEST_FILENAME}.", suffix=".tmp", dir=str(stage_tmp))
+        manifest_tmp = Path(m_tmp_name)
+        with os.fdopen(m_fd, "w", encoding="utf-8", newline="\n") as mf:
+            mf.write(json.dumps(manifest_obj, indent=2, ensure_ascii=False) + "\n")
         os.replace(manifest_tmp, stage_tmp / MANIFEST_FILENAME)
 
         if safe_dest.exists():
-            backup_tmp = safe_dest.with_name(f".{safe_dest.name}.bak.{os.getpid()}")
+            backup_tmp = Path(tempfile.mkdtemp(prefix=f".{safe_dest.name}.bak.", dir=str(safe_dest.parent)))
+            backup_tmp.rmdir()
             if backup_tmp.exists():
                 shutil.rmtree(backup_tmp, ignore_errors=True)
             os.replace(safe_dest, backup_tmp)

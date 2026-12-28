@@ -10,7 +10,9 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -103,8 +105,12 @@ def main() -> int:
     parser.add_argument("--report")
     args = parser.parse_args()
 
-    base_doc = load_document(Path(args.rust))
-    target_doc = load_document(Path(args.csharp))
+    try:
+        base_doc = load_document(Path(args.rust))
+        target_doc = load_document(Path(args.csharp))
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"ROUTE_DIFF_ERROR: failed to load trace: {exc}", file=sys.stderr)
+        return 2
     base = base_doc.get("steps", [])
     target = target_doc.get("steps", [])
     result = diff_steps(base, target)
@@ -121,9 +127,17 @@ def main() -> int:
         "divergence": result,
     }
     if args.report:
-        Path(args.report).write_text(
-            json.dumps(header, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        report_path = Path(args.report)
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{report_path.name}.", suffix=".tmp", dir=str(report_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(header, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_name, report_path)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
 
     if result is None:
         print(
