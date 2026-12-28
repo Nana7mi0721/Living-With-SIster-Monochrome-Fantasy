@@ -47,6 +47,11 @@ public static class PathRedactor
         (new Regex(@"/storage/[0-9A-Za-z]{4,12}(?:-[0-9A-Za-z]{4,12})+/?", RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
         (new Regex(@"(?:/mnt)?/sdcard/", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
         (new Regex(@"(?:/mnt)?/sdcard(?=$|[\s""'<>|,;\)\]])", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>"),
+        // macOS / Linux temporary sandbox folders.
+        (new Regex(@"/(?:private/)?var/folders/[^/\\\s""'<>|,;=()\[\]{}:]+/[^/\\\s""'<>|,;=()\[\]{}:]+/[^/\\\s""'<>|,;=()\[\]{}:]+/?", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        // URL-encoded path separators (%2F / %5C) in user home or drive paths.
+        (new Regex(@"\b[A-Za-z]:(?:%5C|%2F)+Users(?:%5C|%2F)+[^%\s""'<>|,;=()\[\]{}:]+(?:%5C|%2F)?", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
+        (new Regex(@"(?:%2F)(?:Users|home)(?:%2F)[^%\s""'<>|,;=()\[\]{}:]+(?:%2F)?", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "<USER_DIR>/"),
         // Credentials, LAN pairing tokens/PINs, Authorization, and Cookie headers.
         (new Regex(@"\btoken=[^&\s""'<>|;,\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "token=<REDACTED>"),
         (new Regex(@"\bpin=[^&\s""'<>|;,\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "pin=<REDACTED>"),
@@ -85,6 +90,7 @@ public static class PathRedactor
             }
             catch (RegexMatchTimeoutException)
             {
+                return "<REDACTED_ON_TIMEOUT>";
             }
         }
         return text;

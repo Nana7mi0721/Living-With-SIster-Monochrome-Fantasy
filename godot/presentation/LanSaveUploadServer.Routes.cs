@@ -91,8 +91,12 @@ public partial class LanSaveUploadServer
             : (!string.IsNullOrEmpty(queryToken) ? queryToken : headerToken);
 
         string activeToken;
+        bool tokenExpired;
         lock (_lifecycleLock)
         {
+            tokenExpired = IsTokenExpiredUnsafe();
+            if (tokenExpired)
+                _token = "";
             activeToken = _token;
         }
 
@@ -103,8 +107,13 @@ public partial class LanSaveUploadServer
             return true;
         }
 
-        if (!IsTokenValid(activeToken, providedToken))
+        if (tokenExpired || !IsTokenValid(activeToken, providedToken))
         {
+            lock (_lifecycleLock)
+            {
+                if (!tokenExpired && ++_consecutiveAuthFailures >= MaxConsecutiveTokenFailures)
+                    RotateTokenUnsafe();
+            }
             AuthFailureResult failure = _authFailures.RegisterFailure(remoteIp);
             if (failure.Locked)
             {
@@ -132,6 +141,7 @@ public partial class LanSaveUploadServer
         }
 
         _authFailures.Reset(remoteIp);
+        lock (_lifecycleLock) { _consecutiveAuthFailures = 0; }
         TouchActivity();
 
         if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase) && string.Equals(path, "/", StringComparison.Ordinal))
@@ -142,8 +152,11 @@ public partial class LanSaveUploadServer
             {
                 isModMode = string.Equals(_transferMode, "mod", StringComparison.OrdinalIgnoreCase);
             }
-            string html = BuildUploadPageHtml(activeToken, maxZipMiB, isModMode || maxZipMiB > 128);
-            await WriteHtmlResponseAsync(stream, 200, "OK", html, ct).ConfigureAwait(false);
+            byte[] nonceBytes = new byte[16];
+            System.Security.Cryptography.RandomNumberGenerator.Fill(nonceBytes);
+            string cspNonce = Convert.ToBase64String(nonceBytes);
+            string html = BuildUploadPageHtml(activeToken, maxZipMiB, isModMode || maxZipMiB > 128, cspNonce);
+            await WriteHtmlResponseAsync(stream, 200, "OK", html, ct, cspNonce).ConfigureAwait(false);
             return true;
         }
 

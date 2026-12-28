@@ -379,9 +379,10 @@ internal sealed class RetailSaveTransfer
             })
             {
                 string systemPath = _saveStore.ResolveSaveTarget(new SaveTarget(sysTarget));
-                if (SaveCodec.Exists(systemPath)
-                    && ExportSystemTargetToRetailSav(sysTarget, Path.Combine(stagingDir, outLeaf), label, out _))
+                if (SaveCodec.Exists(systemPath))
                 {
+                    if (!ExportSystemTargetToRetailSav(sysTarget, Path.Combine(stagingDir, outLeaf), label, out string sysErr))
+                    { error = sysErr; CleanupExportStagingDir(stagingDir); exportedCount = 0; return false; }
                     exportedCount++;
                 }
             }
@@ -471,29 +472,26 @@ internal sealed class RetailSaveTransfer
         {
             string fullDest = Path.GetFullPath(destDir);
             Directory.CreateDirectory(fullDest);
-            backupDir = Path.Combine(
-                fullDest,
-                ExportBackupDirMarker + Guid.NewGuid().ToString("N"));
+            backupDir = Path.Combine(fullDest, ExportBackupDirMarker + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(backupDir);
-
             string[] stagedFiles = Directory.GetFiles(stagingDir);
             Array.Sort(stagedFiles, StringComparer.Ordinal);
             foreach (string src in stagedFiles)
             {
+                if (!RegularFileIo.IsRegularFile(src)) throw new IOException("refusing non-regular staged export file");
                 string dst = Path.Combine(fullDest, Path.GetFileName(src));
                 string? backupPath = null;
                 if (File.Exists(dst))
                 {
+                    if ((File.GetAttributes(dst) & FileAttributes.ReparsePoint) != 0) throw new IOException("refusing reparse point export destination");
                     backupPath = Path.Combine(backupDir, Path.GetFileName(dst));
                     File.Move(dst, backupPath, overwrite: false);
                 }
-
                 int stateIndex = promotionStates.Count;
                 promotionStates.Add((dst, backupPath, false));
                 File.Move(src, dst, overwrite: false);
                 promotionStates[stateIndex] = (dst, backupPath, true);
             }
-
             CleanupExportStagingDir(backupDir);
             return true;
         }
@@ -505,25 +503,14 @@ internal sealed class RetailSaveTransfer
                 var state = promotionStates[i];
                 try
                 {
-                    if (state.NewFileInstalled && File.Exists(state.Destination))
-                    {
+                    if (state.NewFileInstalled && File.Exists(state.Destination) && (File.GetAttributes(state.Destination) & FileAttributes.ReparsePoint) == 0)
                         File.Delete(state.Destination);
-                    }
-                    if (!string.IsNullOrEmpty(state.BackupPath)
-                        && File.Exists(state.BackupPath))
-                    {
+                    if (!string.IsNullOrEmpty(state.BackupPath) && File.Exists(state.BackupPath) && (File.GetAttributes(state.BackupPath) & FileAttributes.ReparsePoint) == 0)
                         File.Move(state.BackupPath, state.Destination, overwrite: false);
-                    }
                 }
-                catch (Exception rollbackEx) when (rollbackEx is IOException or UnauthorizedAccessException)
-                {
-                    rollbackComplete = false;
-                }
+                catch (Exception rollbackEx) when (rollbackEx is IOException or UnauthorizedAccessException) { rollbackComplete = false; }
             }
-            if (rollbackComplete)
-            {
-                CleanupExportStagingDir(backupDir);
-            }
+            if (rollbackComplete) CleanupExportStagingDir(backupDir);
             error = "failed to move exported files into destination: " + ex.Message;
             if (!rollbackComplete)
             {

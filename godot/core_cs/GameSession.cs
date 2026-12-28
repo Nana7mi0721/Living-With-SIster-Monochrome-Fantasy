@@ -146,7 +146,7 @@ public sealed class GameSession
         _canStepParallelCallback = CanStepParallelInstanceImpl;
         _databaseCallback = _vm.Database;
         _queueGameLoadCallback = path => _pendingGameLoad = path;
-        _queueSystemLoadCallback = path => _pendingSystemLoads.Enqueue(path);
+        _queueSystemLoadCallback = path => { if (_pendingSystemLoads.Count < 64) _pendingSystemLoads.Enqueue(path); };
         _saveGameToCallback = SaveGameTo;
 
         _actionPressed = false;
@@ -155,8 +155,7 @@ public sealed class GameSession
         _vm.Vm.BlockOnKeyWait = true;
         _vm.Vm.RelativeCommonCalls = true;
         _vm.Vm.ResumeOnChildReturn = true;
-        _vm.Vm.ShouldSkipCall = ShouldSkipRedundantBedroomRefresh;
-        _vm.Vm.OnInstanceFinished = OnVmInstanceFinished;
+        _vm.Vm.ShouldSkipCall = ShouldSkipRedundantBedroomRefresh; _vm.Vm.OnInstanceFinished = OnVmInstanceFinished;
     }
 
     private bool CanStepParallelInstanceImpl(Instance inst) =>
@@ -445,7 +444,8 @@ public sealed class GameSession
             LoadGame();
             return;
         }
-        while (_teleports.Count > 0) ApplyTeleport(_teleports.Dequeue());
+        if (_teleports.Count > 0)
+        { PendingTeleport latest = _teleports.Dequeue(); while (_teleports.Count > 0) latest = _teleports.Dequeue(); ApplyTeleport(latest); }
         while (_pendingSystemLoads.Count > 0) _saveStore.LoadSystemData(_pendingSystemLoads.Dequeue());
     }
 
@@ -459,19 +459,10 @@ public sealed class GameSession
         int parallelCount = _mapRuntime.ParallelCount;
         int instCount = _vm.Vm.Instances.Count;
 
-        if (_hudInitialized
-            && _lastHudMapId == mapId
-            && _lastHudX == _leaderX
-            && _lastHudY == _leaderY
-            && _lastHudBlocked == blocked
-            && _lastHudHasSave == hasSave
-            && _lastHudEvents == eventCount
-            && _lastHudAutorun == autorunCount
-            && _lastHudParallel == parallelCount
-            && _lastHudInstances == instCount)
-        {
+        if (_hudInitialized && _lastHudMapId == mapId && _lastHudX == _leaderX && _lastHudY == _leaderY
+            && _lastHudBlocked == blocked && _lastHudHasSave == hasSave && _lastHudEvents == eventCount
+            && _lastHudAutorun == autorunCount && _lastHudParallel == parallelCount && _lastHudInstances == instCount)
             return;
-        }
 
         _hudInitialized = true;
         _lastHudMapId = mapId;
@@ -1928,9 +1919,10 @@ public sealed class GameSession
                 IsParallel = item.IsParallel,
                 RetainAfterFinish = item.RetainAfterFinish
             };
+            int blockCount = item.Program.Blocks.Count;
             inst.Wait.Kind = (WaitStateKind)saved.WaitKind;
             inst.Wait.Frames = saved.WaitFrames;
-            inst.Wait.Block = saved.WaitBlock;
+            inst.Wait.Block = saved.WaitBlock >= 0 && saved.WaitBlock < blockCount ? saved.WaitBlock : 0;
             inst.Wait.ChildId = saved.WaitChild;
             if (inst.Wait.Kind == WaitStateKind.KeyInput)
             {
@@ -1946,9 +1938,7 @@ public sealed class GameSession
             }
             inst.Self.Restore(saved.Self);
             foreach (SavedLoop loop in saved.Loops)
-            {
-                inst.Loops.Add(new LoopCtx { Block = loop.Block, Remaining = loop.Remaining });
-            }
+            { if (inst.Loops.Count >= 64 || loop.Block < 0 || loop.Block >= blockCount) break; inst.Loops.Add(new LoopCtx { Block = loop.Block, Remaining = loop.Remaining }); }
             if (_vm.Vm.Instances.Count >= EventVm.MaxInstances || _vm.Vm.FindInstance(inst.Id) != null)
             {
                 string detail = $"instance={saved.Id} kind={saved.Kind} event={saved.EventId} collision_or_limit";

@@ -1266,20 +1266,26 @@ public sealed class SaveAndVmSecurityTests
         {
             string target = Path.Combine(tmp, "save_01.json");
             File.WriteAllText(target, "{}");
-            string stage = target + ".stage.deadbeef";
-            string txbak = target + ".txbak.deadbeef";
+            const int deadPid = 999_999;
+            long oldUnixMs = DateTimeOffset.UtcNow.AddMinutes(-10).ToUnixTimeMilliseconds();
+            string stage = $"{target}.stage.{deadPid}.{oldUnixMs}.deadbeef";
+            string txbak = $"{target}.txbak.{deadPid}.{oldUnixMs}.deadbeef";
+            string unparseable = target + ".stage.deadbeef";
             string unrelated = Path.Combine(tmp, "keep.tmp");
             File.WriteAllText(stage, "stage");
             File.WriteAllText(txbak, "bak");
+            File.WriteAllText(unparseable, "keep");
             File.WriteAllText(unrelated, "keep");
             DateTime oldTime = DateTime.UtcNow.AddMinutes(-10);
             File.SetLastWriteTimeUtc(stage, oldTime);
             File.SetLastWriteTimeUtc(txbak, oldTime);
+            File.SetLastWriteTimeUtc(unparseable, oldTime);
 
             int removed = SaveBatchTransaction.CleanupStaleArtifacts(tmp);
             Assert.Equal(2, removed);
             Assert.False(File.Exists(stage));
             Assert.False(File.Exists(txbak));
+            Assert.True(File.Exists(unparseable));
             Assert.True(File.Exists(target));
             Assert.True(File.Exists(unrelated));
 

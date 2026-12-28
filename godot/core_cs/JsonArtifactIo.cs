@@ -23,8 +23,8 @@ internal static class JsonArtifactIo
         string brPath = full.EndsWith(".br", StringComparison.OrdinalIgnoreCase)
             ? full
             : full + ".br";
-        bool hasFull = File.Exists(full);
-        bool hasBr = File.Exists(brPath);
+        bool hasFull = RegularFileIo.IsRegularFile(full);
+        bool hasBr = RegularFileIo.IsRegularFile(brPath);
         if (hasFull && hasBr && !string.Equals(full, brPath, StringComparison.OrdinalIgnoreCase))
         {
             return File.GetLastWriteTimeUtc(full) > File.GetLastWriteTimeUtc(brPath)
@@ -43,8 +43,7 @@ internal static class JsonArtifactIo
     {
         if (maxDecompressedBytes <= 0)
             throw new ArgumentOutOfRangeException(nameof(maxDecompressedBytes), "Maximum decompressed bytes must be positive.");
-        EnsureRegularFile(resolvedPath);
-        Stream raw = new FileStream(resolvedPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        Stream raw = RegularFileIo.OpenRead(resolvedPath);
         if (!resolvedPath.EndsWith(".br", StringComparison.OrdinalIgnoreCase))
         {
             return raw;
@@ -59,21 +58,6 @@ internal static class JsonArtifactIo
             raw.Dispose();
             throw;
         }
-    }
-
-    private static void EnsureRegularFile(string path)
-    {
-        if (string.IsNullOrWhiteSpace(path))
-            throw new ArgumentException("Artifact path cannot be empty.", nameof(path));
-        var info = new FileInfo(path);
-        if (!info.Exists)
-            throw new FileNotFoundException("Artifact file not found.", Path.GetFileName(path));
-        if ((info.Attributes & FileAttributes.ReparsePoint) != 0 || info.LinkTarget != null)
-            throw new IOException($"Refusing to open symlink or reparse point: {Path.GetFileName(path)}");
-        if ((info.Attributes & FileAttributes.Directory) != 0)
-            throw new IOException($"Refusing to open directory as artifact: {Path.GetFileName(path)}");
-        if ((info.Attributes & FileAttributes.Device) != 0)
-            throw new IOException($"Refusing to open non-regular device file: {Path.GetFileName(path)}");
     }
 
     private sealed class BoundedReadStream : Stream

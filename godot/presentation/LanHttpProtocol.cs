@@ -258,13 +258,17 @@ public partial class LanSaveUploadServer : RefCounted
         return sb.ToString();
     }
 
-    private const string HtmlContentSecurityPolicyHeader =
-        "Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'\r\n";
+    private static string BuildHtmlContentSecurityPolicyHeader(string cspNonce)
+    {
+        if (string.IsNullOrEmpty(cspNonce))
+            return "Content-Security-Policy: default-src 'self'; script-src 'none'; style-src 'none'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'\r\n";
+        return $"Content-Security-Policy: default-src 'self'; script-src 'nonce-{cspNonce}'; style-src 'nonce-{cspNonce}'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'\r\n";
+    }
 
-    private static async Task WriteHtmlResponseAsync(NetworkStream stream, int statusCode, string reason, string html, CancellationToken ct)
+    private static async Task WriteHtmlResponseAsync(NetworkStream stream, int statusCode, string reason, string html, CancellationToken ct, string cspNonce = "")
     {
         byte[] body = AtomicFileIo.Utf8NoBom.GetBytes(html);
-        await WriteRawResponseAsync(stream, statusCode, reason, "text/html; charset=utf-8", body, ct, HtmlContentSecurityPolicyHeader).ConfigureAwait(false);
+        await WriteRawResponseAsync(stream, statusCode, reason, "text/html; charset=utf-8", body, ct, BuildHtmlContentSecurityPolicyHeader(cspNonce)).ConfigureAwait(false);
     }
 
     private static async Task WriteTextResponseAsync(NetworkStream stream, int statusCode, string reason, string text, CancellationToken ct)

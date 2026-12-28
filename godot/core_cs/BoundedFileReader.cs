@@ -31,27 +31,7 @@ internal static class BoundedFileReader
         }
         ArgumentOutOfRangeException.ThrowIfNegative(maxBytes);
 
-        FileAttributes attrs = File.GetAttributes(path);
-        if ((attrs & FileAttributes.ReparsePoint) != 0)
-        {
-            throw new IOException($"Refusing symbolic link or reparse point: {path}");
-        }
-        if ((attrs & (FileAttributes.Directory | FileAttributes.Device)) != 0)
-        {
-            throw new IOException($"Refusing non-regular file: {path}");
-        }
-
-        using var fs = new FileStream(
-            path,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.Read,
-            ChunkSize,
-            FileOptions.SequentialScan);
-        if (!fs.CanSeek)
-        {
-            throw new IOException($"Refusing non-regular non-seekable file: {path}");
-        }
+        using FileStream fs = RegularFileIo.OpenRead(path, ChunkSize, FileOptions.SequentialScan);
 
         using var ms = new MemoryStream();
         byte[] buffer = new byte[ChunkSize];

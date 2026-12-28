@@ -310,12 +310,14 @@ public sealed class GameDatabase
         _tables[container] = tables;
     }
 
+    private const long MaxProjectFileBytes = 32L * 1024L * 1024L;
+
     private void LoadProject(DbContainer container, string path)
     {
-        if (!File.Exists(path)) return;
+        if (!RegularFileIo.IsRegularFile(path)) return;
         try
         {
-            LoadProjectBytes(container, File.ReadAllBytes(path), path);
+            LoadProjectBytes(container, RegularFileIo.ReadAllBytesBounded(path, MaxProjectFileBytes), path);
         }
         catch (Exception ex)
         {
@@ -891,17 +893,18 @@ public sealed class GameDatabase
                 ? overlay
                 : TableNum(container, dbType, row, column));
 
-    private int FirstEmptyRowWithOverlay(DbContainer container, int dbType, int count, SavedDbOverlays? overlays) =>
-        FirstEmptyRowCore(
+    private int FirstEmptyRowWithOverlay(DbContainer container, int dbType, int count, SavedDbOverlays? overlays)
+    {
+        OverlayIndex? index = OverlayIndex.Build(overlays);
+        if (index != null)
+            return FirstEmptyRowWithIndex(container, dbType, count, index);
+        return FirstEmptyRowCore(
             container,
             dbType,
             count,
-            (row, column) => TryFindOverlayText(overlays, container, dbType, row, column, out string overlay)
-                ? overlay
-                : TableText(container, dbType, row, column),
-            (row, column) => TryFindOverlayNum(overlays, container, dbType, row, column, out int overlay)
-                ? overlay
-                : TableNum(container, dbType, row, column));
+            (row, column) => TableText(container, dbType, row, column),
+            (row, column) => TableNum(container, dbType, row, column));
+    }
 
     /// <summary>Current row count, including a runtime 250 row-count write.</summary>
     public int RowCount(DbContainer container, int dbType)
@@ -1039,17 +1042,39 @@ public sealed class GameDatabase
 
     private void SetRowCount(DbContainer container, int dbType, int count)
     {
+        const int FilterRebuildThreshold = 64;
         count = Math.Clamp(count, 0, MaxRowCount);
+        int prevCount = _rowCounts.TryGetValue((container, dbType), out int existing)
+            ? existing
+            : BaseRowCount(container, dbType);
         _rowCounts[(container, dbType)] = count;
-        foreach (var key in new List<(DbContainer, int, int, int)>(_cells.Keys))
+        if (count >= prevCount && _cells.Count < FilterRebuildThreshold && _texts.Count < FilterRebuildThreshold)
+            return;
+        if (_cells.Count > 0)
         {
-            if (key.Item1 == container && key.Item2 == dbType && key.Item3 >= count && key.Item3 >= 0)
-                _cells.Remove(key);
+            List<(DbContainer, int, int, int)>? staleCells = null;
+            foreach (var key in _cells.Keys)
+            {
+                if (key.Item1 == container && key.Item2 == dbType && key.Item3 >= count && key.Item3 >= 0)
+                    (staleCells ??= new()).Add(key);
+            }
+            if (staleCells != null)
+            {
+                foreach (var key in staleCells) _cells.Remove(key);
+            }
         }
-        foreach (var key in new List<(DbContainer, int, int, int)>(_texts.Keys))
+        if (_texts.Count > 0)
         {
-            if (key.Item1 == container && key.Item2 == dbType && key.Item3 >= count && key.Item3 >= 0)
-                RemoveOverlayText(key);
+            List<(DbContainer, int, int, int)>? staleTexts = null;
+            foreach (var key in _texts.Keys)
+            {
+                if (key.Item1 == container && key.Item2 == dbType && key.Item3 >= count && key.Item3 >= 0)
+                    (staleTexts ??= new()).Add(key);
+            }
+            if (staleTexts != null)
+            {
+                foreach (var key in staleTexts) RemoveOverlayText(key);
+            }
         }
     }
 
@@ -1067,8 +1092,15 @@ public sealed class GameDatabase
         }
         for (int column = 0; column < table.Fields.Length; column++)
         {
-            if (table.Fields[column].IsString) TrySetOverlayText((container, dbType, row, column), "");
-            else TrySetOverlayNum((container, dbType, row, column), 0);
+            if (table.Fields[column].IsString)
+            {
+                if (TableText(container, dbType, row, column).Length > 0)
+                    TrySetOverlayText((container, dbType, row, column), "");
+            }
+            else if (TableNum(container, dbType, row, column) != 0)
+            {
+                TrySetOverlayNum((container, dbType, row, column), 0);
+            }
         }
         return true;
     }

@@ -548,20 +548,23 @@ public sealed partial class ModVfs : IDisposable
                         {
                             long nextCapLong = Math.Min((long)poolBuf.Length * 2L, MaxEntryReadBytes);
                             if (nextCapLong <= total)
-                                return false;
+                            {
+                                Span<byte> probe = stackalloc byte[1];
+                                if (stream.Read(probe) > 0)
+                                    return false;
+                                break;
+                            }
                             byte[] grown = ArrayPool<byte>.Shared.Rent((int)nextCapLong);
                             poolBuf.AsSpan(0, total).CopyTo(grown);
                             ArrayPool<byte>.Shared.Return(poolBuf);
                             poolBuf = grown;
                         }
 
-                        int remaining = (int)Math.Min(poolBuf.Length - total, MaxEntryReadBytes - total + 1);
+                        int remaining = (int)Math.Min(poolBuf.Length - total, MaxEntryReadBytes - total);
                         int n = stream.Read(poolBuf, total, remaining);
                         if (n <= 0)
                             break;
                         total += n;
-                        if (total > MaxEntryReadBytes)
-                            return false;
                     }
                     if (total <= 0)
                         return false;

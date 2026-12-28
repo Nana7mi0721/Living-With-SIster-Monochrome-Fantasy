@@ -657,7 +657,7 @@ public partial class ImportStagingQueue
                 }
 
                 await fs.FlushAsync(ct).ConfigureAwait(false);
-                fs.Flush(flushToDisk: true);
+                await Task.Run(() => fs.Flush(flushToDisk: true), ct).ConfigureAwait(false);
             }
 
             if (totalWritten <= 0)

@@ -638,7 +638,7 @@ public partial class LanPeerDiscovery : RefCounted
                     {
                         await client.SendAsync(probeBytes, dest, ct).ConfigureAwait(false);
                     }
-                    catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+                    catch (SocketException)
                     {
                     }
                     catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)

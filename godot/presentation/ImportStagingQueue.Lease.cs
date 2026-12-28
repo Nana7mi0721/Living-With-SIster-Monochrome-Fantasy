@@ -475,8 +475,7 @@ public partial class ImportStagingQueue
                 foreach (string topFile in Directory.EnumerateFiles(canonicalRoot))
                 {
                     string name = Path.GetFileName(topFile);
-                    if (string.Equals(name, IndexFileName, StringComparison.OrdinalIgnoreCase)
-                        || name.StartsWith(IndexFileName + ".corrupt.", StringComparison.OrdinalIgnoreCase))
+                    if (string.Equals(name, IndexFileName, StringComparison.OrdinalIgnoreCase))
                     {
                         continue;
                     }

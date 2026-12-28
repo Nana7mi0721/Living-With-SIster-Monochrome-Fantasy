@@ -806,9 +806,8 @@ public sealed partial class ModVfs : IDisposable
                     return;
                 }
                 long maxAllowed = Math.Min(MaxEmbeddedWolfBytes, remainingBudget);
-                tempPath = Path.Combine(Path.GetTempPath(), $"lwsmf_wolf_{Environment.ProcessId}_{Guid.NewGuid():N}.tmp");
-                FileOptions options = OperatingSystem.IsWindows() ? FileOptions.DeleteOnClose : FileOptions.None;
-                tempFs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, bufferSize: 65536, options);
+                tempPath = CreatePrivateEmbeddedWolfTempPath();
+                tempFs = CreatePrivateEmbeddedWolfTempStream(tempPath);
                 byte[] copyBuf = ArrayPool<byte>.Shared.Rent(65536);
                 try
                 {
@@ -841,6 +840,18 @@ public sealed partial class ModVfs : IDisposable
                 tempFs.Seek(0, SeekOrigin.Begin);
                 reader = WolfArchiveReader.OpenStream(tempFs, leaveOpen: false);
                 tempFs = null;
+                if (!OperatingSystem.IsWindows())
+                {
+                    // POSIX keeps the opened inode alive after unlink so no spilled file remains visible.
+                    try
+                    {
+                        File.Delete(tempPath);
+                        tempPath = null;
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                    }
+                }
             }
 
             source.WolfArchives.Add(reader);
@@ -1033,6 +1044,78 @@ public sealed partial class ModVfs : IDisposable
         if (dot <= slash || dot < 0)
             return path;
         return path[..dot];
+    }
+
+    private static int _staleWolfTempDirsCleaned;
+
+    private static string CreatePrivateEmbeddedWolfTempPath()
+    {
+        if (Interlocked.Exchange(ref _staleWolfTempDirsCleaned, 1) == 0)
+            CleanupStaleEmbeddedWolfTempDirs();
+
+        string root = Path.GetTempPath();
+        if (!OperatingSystem.IsWindows())
+        {
+            string pidDir = Path.Combine(root, $"lwsmf_wolf_{Environment.ProcessId}");
+            Directory.CreateDirectory(pidDir);
+            try { File.SetUnixFileMode(pidDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException) { }
+            return Path.Combine(pidDir, $"{Guid.NewGuid():N}.tmp");
+        }
+        return Path.Combine(root, $"lwsmf_wolf_{Environment.ProcessId}_{Guid.NewGuid():N}.tmp");
+    }
+
+    private static FileStream CreatePrivateEmbeddedWolfTempStream(string tempPath)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            var opts = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.ReadWrite,
+                Share = FileShare.None,
+                BufferSize = 65536,
+                UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite,
+            };
+            return new FileStream(tempPath, opts);
+        }
+        return new FileStream(tempPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, bufferSize: 65536, FileOptions.DeleteOnClose);
+    }
+
+    private static void CleanupStaleEmbeddedWolfTempDirs()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+        try
+        {
+            string root = Path.GetTempPath();
+            const string prefix = "lwsmf_wolf_";
+            foreach (string dir in Directory.EnumerateDirectories(root, prefix + "*"))
+            {
+                string name = Path.GetFileName(dir);
+                if (!int.TryParse(name.AsSpan(prefix.Length), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int pid) || pid <= 0 || pid == Environment.ProcessId)
+                    continue;
+                if (IsProcessAlive(pid))
+                    continue;
+                try { Directory.Delete(dir, recursive: true); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static bool IsProcessAlive(int pid)
+    {
+        try
+        {
+            using var proc = System.Diagnostics.Process.GetProcessById(pid);
+            return !proc.HasExited;
+        }
+        catch (ArgumentException) { return false; }
+        catch (InvalidOperationException) { return false; }
+        catch { return true; }
     }
 
     private static int CountSlashes(string path)

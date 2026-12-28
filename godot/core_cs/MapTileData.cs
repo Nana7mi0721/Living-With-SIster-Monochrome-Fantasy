@@ -38,6 +38,11 @@ public sealed class MapTileData
 {
     public const int MaxMapDimension = 4096;
     public const int MaxCachedArtifacts = 8;
+    public const int MaxTilesets = 1024;
+    public const int MaxAutotilesPerTileset = 128;
+    public const int MaxPassabilityEntries = 65536;
+    public const int MaxMaps = 4096;
+    public const int MaxLayersPerMap = 8;
 
     private sealed class Cached
     {
@@ -79,7 +84,8 @@ public sealed class MapTileData
             if (resolved == null) return null;
             string key = Path.GetFullPath(resolved);
             var info = new FileInfo(key);
-            if (!info.Exists) return null;
+            if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0 || info.LinkTarget != null)
+                return null;
             MapTileData? baseData = null;
             ModTileOverlay? overlay;
             lock (CacheLock)
@@ -101,36 +107,54 @@ public sealed class MapTileData
             var data = new MapTileData();
             foreach (JsonElement element in root.GetProperty("tilesets").EnumerateArray())
             {
+                if (data.Tilesets.Count >= MaxTilesets)
+                    throw new InvalidDataException($"Tileset count exceeds limit ({MaxTilesets}).");
                 var autotiles = new List<string>();
                 if (element.TryGetProperty("autotiles", out JsonElement auto))
                 {
-                    foreach (JsonElement item in auto.EnumerateArray()) autotiles.Add(item.GetString() ?? "");
+                    foreach (JsonElement item in auto.EnumerateArray())
+                    {
+                        if (autotiles.Count >= MaxAutotilesPerTileset)
+                            throw new InvalidDataException($"Autotile count exceeds limit ({MaxAutotilesPerTileset}).");
+                        autotiles.Add(item.GetString() ?? "");
+                    }
                 }
+                uint[] passability = DecodeU32(element.GetProperty("passability").GetString() ?? "");
+                if (passability.Length > MaxPassabilityEntries)
+                    throw new InvalidDataException($"Passability entry count exceeds limit ({MaxPassabilityEntries}).");
                 data.Tilesets.Add(new MapTileset
                 {
                     Index = element.GetProperty("index").GetInt32(),
                     Name = element.TryGetProperty("name", out JsonElement name) ? name.GetString() ?? "" : "",
                     BaseImage = element.TryGetProperty("base_image", out JsonElement image) ? image.GetString() ?? "" : "",
                     Autotiles = autotiles,
-                    Passability = DecodeU32(element.GetProperty("passability").GetString() ?? "")
+                    Passability = passability
                 });
             }
 
             foreach (JsonElement element in root.GetProperty("maps").EnumerateArray())
             {
-                var layers = new List<uint[]>();
-                if (element.TryGetProperty("layers", out JsonElement layerArray))
-                {
-                    foreach (JsonElement layer in layerArray.EnumerateArray())
-                    {
-                        layers.Add(DecodeU32(layer.GetString() ?? ""));
-                    }
-                }
+                if (data.Maps.Count >= MaxMaps)
+                    throw new InvalidDataException($"Map count exceeds limit ({MaxMaps}).");
                 int mapId = element.GetProperty("id").GetInt32();
                 int width = element.GetProperty("width").GetInt32();
                 int height = element.GetProperty("height").GetInt32();
                 if (width < 0 || width > MaxMapDimension || height < 0 || height > MaxMapDimension)
                     throw new InvalidDataException($"Map {mapId} dimensions out of bounds ({width}x{height}).");
+                long expectedCells = (long)width * height;
+                var layers = new List<uint[]>();
+                if (element.TryGetProperty("layers", out JsonElement layerArray))
+                {
+                    foreach (JsonElement layer in layerArray.EnumerateArray())
+                    {
+                        if (layers.Count >= MaxLayersPerMap)
+                            throw new InvalidDataException($"Map {mapId} layer count exceeds limit ({MaxLayersPerMap}).");
+                        uint[] words = DecodeU32(layer.GetString() ?? "");
+                        if (words.Length != 0 && words.Length != expectedCells)
+                            throw new InvalidDataException($"Map {mapId} layer length {words.Length} does not match {width}x{height}.");
+                        layers.Add(words);
+                    }
+                }
                 data.Maps.Add(new MapTileEntry
                 {
                     Id = mapId,
@@ -260,6 +284,8 @@ public sealed class MapTileData
     {
         if (base64.Length == 0) return Array.Empty<uint>();
         byte[] bytes = Convert.FromBase64String(base64);
+        if ((bytes.Length & 3) != 0)
+            throw new InvalidDataException($"Encoded u32 array byte length {bytes.Length} is not 4-byte aligned.");
         var values = new uint[bytes.Length / 4];
         for (int i = 0; i < values.Length; i++)
         {

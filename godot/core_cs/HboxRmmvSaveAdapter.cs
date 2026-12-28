@@ -236,12 +236,23 @@ public sealed partial class HboxRmmvSaveAdapter : ISaveFormatAdapter
             LossManifest = losses
         };
 
+        List<int>? unmappedCommonIds = null;
         foreach (KeyValuePair<int, int> pair in commonVars)
         {
             if (HboxVariableMap.TryHboxToWolf(pair.Key, out int wolfId) && wolfId >= 0 && wolfId < state.Vars.Count)
             {
                 state.Vars[wolfId] = pair.Value;
             }
+            else if (HboxVariableMap.IsCommonVariable(pair.Key))
+            {
+                (unmappedCommonIds ??= new()).Add(pair.Key);
+            }
+        }
+        if (unmappedCommonIds is { Count: > 0 })
+        {
+            unmappedCommonIds.Sort();
+            losses.Categories.Add("unmapped_common_variable");
+            losses.Details.Add($"unmapped_common_variable: {string.Join(',', unmappedCommonIds)}");
         }
 
         SaveMigrator.Normalize(state);

@@ -721,12 +721,13 @@ public sealed class LanAndStagingSecurityTests
         Assert.Contains("window.history.replaceState(null, \"\", \"/\")", pageSrc, StringComparison.Ordinal);
 
         // Staging queue unlocks StageBytes/CleanupOrphanStagingDirs, tracks StagedBytes separately from ReservedBytes,
-        // and caches SHA-256 by (Length, LastWriteTimeUtc.Ticks).
+        // and verifies external batches by recomputing SHA-256 directly rather than trusting the metadata cache.
         string stagingSrc = string.Join("\n", Directory.GetFiles(presDir, "ImportStagingQueue*.cs").OrderBy(p => p, StringComparer.Ordinal).Select(File.ReadAllText));
         Assert.Contains("public long StagedBytes;", stagingSrc, StringComparison.Ordinal);
         Assert.Contains("DeletingBatchIds", stagingSrc, StringComparison.Ordinal);
-        Assert.Contains("FileSha256Cache.TryGet", stagingSrc, StringComparison.Ordinal);
-        Assert.Contains("FileSha256Cache.Set", stagingSrc, StringComparison.Ordinal);
+        string recoverySrc = File.ReadAllText(Path.Combine(presDir, "ImportStagingQueue.Recovery.cs"));
+        Assert.DoesNotContain("FileSha256Cache.TryGet", recoverySrc, StringComparison.Ordinal);
+        Assert.Contains("ComputeFileSha256", recoverySrc, StringComparison.Ordinal);
     }
 
     [Fact]

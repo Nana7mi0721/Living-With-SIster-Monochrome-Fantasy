@@ -85,6 +85,10 @@ public sealed partial class ModVfs : IDisposable
             }
             if (seg == "." || seg == "..")
                 return false;
+            if (seg.EndsWith('.') || seg.EndsWith(' '))
+                return false;
+            if (ModConfigStore.IsWindowsReservedName(seg))
+                return false;
             kept.Add(seg);
         }
         if (kept.Count == 0)
@@ -574,7 +578,13 @@ public sealed partial class ModVfs : IDisposable
                                 ? CompressionLevel.NoCompression
                                 : CompressionLevel.Fastest;
                             ZipArchiveEntry dstEntry = outArchive.CreateEntry(outEntryName, level);
-                            using var inStream = new FileStream(rawItems[i].RawLocator, FileMode.Open, FileAccess.Read, FileShare.Read);
+                            if (HasReparsePointInAncestorChain(sourcePath, rawItems[i].RawLocator)
+                                || !RegularFileIo.IsRegularFile(rawItems[i].RawLocator))
+                            {
+                                error = $"拒绝读取符号链接或非常规文件: {safeInner}";
+                                return false;
+                            }
+                            using var inStream = RegularFileIo.OpenRead(rawItems[i].RawLocator);
                             using Stream outStream = dstEntry.Open();
                             long copied = CopyBounded(inStream, outStream, Math.Min(MaxEmbeddedWolfBytes, remainingBudget));
                             totalExtractedBytes += copied;
@@ -591,7 +601,18 @@ public sealed partial class ModVfs : IDisposable
                 return false;
             }
 
-            File.Move(tempPath, destZipPath, overwrite: true);
+            if (File.Exists(destZipPath) && !RegularFileIo.IsRegularFile(destZipPath))
+            {
+                error = "拒绝覆盖符号链接或非常规目标文件";
+                return false;
+            }
+            string? destDirCheck = Path.GetDirectoryName(Path.GetFullPath(destZipPath));
+            if (!string.IsNullOrEmpty(destDirCheck) && HasReparsePointInAncestorChain(destDirCheck, Path.GetFullPath(destZipPath)))
+            {
+                error = "目标路径包含重解析点祖先目录";
+                return false;
+            }
+            AtomicFileIo.MoveWithRetry(tempPath, destZipPath);
             moved = true;
             return true;
         }

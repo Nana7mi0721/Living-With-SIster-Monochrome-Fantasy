@@ -130,7 +130,7 @@ public static class ModConfigStore
         return cleanStem + ext;
     }
 
-    private static bool IsWindowsReservedName(string stem)
+    internal static bool IsWindowsReservedName(string stem)
     {
         if (string.IsNullOrWhiteSpace(stem))
             return false;
@@ -180,12 +180,7 @@ public static class ModConfigStore
         {
             try
             {
-                if ((File.GetAttributes(configPath) & FileAttributes.ReparsePoint) != 0)
-                {
-                    parseCorrupted = true;
-                    return empty;
-                }
-                using var fs = new FileStream(configPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using FileStream fs = RegularFileIo.OpenRead(configPath, FileShare.ReadWrite | FileShare.Delete, 8192);
                 if (fs.CanSeek && fs.Length > MaxConfigBytes)
                 {
                     parseCorrupted = true;
@@ -474,7 +469,8 @@ public static class ModConfigStore
                     continue;
                 try
                 {
-                    if ((File.GetAttributes(entryPath) & FileAttributes.ReparsePoint) != 0)
+                    var entryInfo = new FileInfo(entryPath);
+                    if ((entryInfo.Attributes & FileAttributes.ReparsePoint) != 0 || entryInfo.LinkTarget != null)
                         continue;
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

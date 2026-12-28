@@ -302,7 +302,7 @@ internal sealed class SaveBatchTransaction
                 if (nowUtc - lastWriteUtc < StaleArtifactMinAge)
                     continue;
 
-                if (TryParseArtifactPid(name.AsSpan(markerEnd), out int pid) && IsProcessAlive(pid))
+                if (!TryParseArtifactPid(name.AsSpan(markerEnd), out int pid) || IsProcessAlive(pid))
                     continue;
 
                 try
@@ -342,6 +342,14 @@ internal sealed class SaveBatchTransaction
         if (secondDot <= 0) return false;
         ReadOnlySpan<char> pidSpan = suffix[..firstDot];
         ReadOnlySpan<char> tsSpan = rest[..secondDot];
+        ReadOnlySpan<char> nonceSpan = rest[(secondDot + 1)..];
+        if (nonceSpan.IsEmpty || nonceSpan.Length > 64) return false;
+        for (int i = 0; i < nonceSpan.Length; i++)
+        {
+            char c = nonceSpan[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-'))
+                return false;
+        }
         return int.TryParse(pidSpan, NumberStyles.None, CultureInfo.InvariantCulture, out pid)
             && pid > 0
             && long.TryParse(tsSpan, NumberStyles.None, CultureInfo.InvariantCulture, out long ts)

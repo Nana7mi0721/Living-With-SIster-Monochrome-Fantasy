@@ -68,7 +68,12 @@ public partial class LanSaveUploadServer : RefCounted
     private Task? _loopbackAcceptTask;
     private Task? _watchdogTask;
     private Task _pendingDrainTask = Task.CompletedTask;
+    private const long TokenTtlMs = 10 * 60 * 1000L;
+    private const int MaxConsecutiveTokenFailures = 10;
+
     private string _token = "";
+    private long _tokenIssuedAtTicksMs;
+    private int _consecutiveAuthFailures;
     private int _port;
     private int _clientIdSeq;
     private int _uploadedCount;
@@ -233,6 +238,8 @@ public partial class LanSaveUploadServer : RefCounted
                 _cts = cts;
                 _port = boundPort;
                 _token = token;
+                _tokenIssuedAtTicksMs = System.Environment.TickCount64;
+                _consecutiveAuthFailures = 0;
                 _resolvedStagingRoot = _stagingQueue.GetStagingRoot();
                 TouchActivity();
 
@@ -482,6 +489,8 @@ public partial class LanSaveUploadServer : RefCounted
         _watchdogTask = null;
         _port = 0;
         _token = "";
+        _tokenIssuedAtTicksMs = 0;
+        _consecutiveAuthFailures = 0;
         _authFailures.Clear();
         _activeClients.Clear();
         _clientTasks.Clear();
@@ -961,6 +970,17 @@ public partial class LanSaveUploadServer : RefCounted
             val = val * 10 + (span[i] - '0');
         }
         return val >= 1 && val <= 99;
+    }
+
+    private bool IsTokenExpiredUnsafe() =>
+        _tokenIssuedAtTicksMs > 0 && System.Environment.TickCount64 - _tokenIssuedAtTicksMs >= TokenTtlMs;
+
+    private void RotateTokenUnsafe()
+    {
+        _token = System.Security.Cryptography.RandomNumberGenerator.GetInt32(0, 1_000_000)
+            .ToString("D6", CultureInfo.InvariantCulture);
+        _tokenIssuedAtTicksMs = System.Environment.TickCount64;
+        _consecutiveAuthFailures = 0;
     }
 
     private static bool IsTokenValid(string expected, string provided)

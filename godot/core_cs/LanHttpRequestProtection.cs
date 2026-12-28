@@ -135,7 +135,8 @@ internal static class LanHttpRequestParser
             }
             catch (UriFormatException)
             {
-                continue;
+                value = "";
+                return false;
             }
             if (!string.Equals(key, paramName, StringComparison.Ordinal))
             {
@@ -156,6 +157,7 @@ internal static class LanHttpRequestParser
                 catch (UriFormatException)
                 {
                     value = "";
+                    return false;
                 }
             }
         }
@@ -183,7 +185,7 @@ internal static class LanHttpRequestParser
             }
             catch (UriFormatException)
             {
-                continue;
+                return "";
             }
             if (!string.Equals(key, paramName, StringComparison.Ordinal))
             {

@@ -156,26 +156,29 @@ public sealed class MapRuntime
     /// </summary>
     public static (int MinX, int MinY, int MaxX, int MaxY) ContactBox(MapEventState state, MapEventPage page)
     {
-        const int TilePx = 16;
-        const int ExtensionUnitPx = 8;
+        const long TilePx = 16;
+        const long ExtensionUnitPx = 8;
         bool square = (page.BehaviorOptions & 0x20) != 0;
-        int baseHalfW = TilePx / 2;
-        int baseHalfH = square ? TilePx / 2 : TilePx / 4;
-        int halfW = baseHalfW + page.CollisionWidth * ExtensionUnitPx;
-        int halfH = baseHalfH + page.CollisionHeight * ExtensionUnitPx;
-        int centerX = state.Def.X * TilePx + TilePx / 2;
-        int centerY = state.Def.Y * TilePx + TilePx / 2;
-        int minX = FloorDiv(centerX - halfW, TilePx);
-        int maxX = FloorDiv(centerX + halfW - 1, TilePx);
-        int minY = FloorDiv(centerY - halfH, TilePx);
-        int maxY = FloorDiv(centerY + halfH - 1, TilePx);
+        long baseHalfW = TilePx / 2;
+        long baseHalfH = square ? TilePx / 2 : TilePx / 4;
+        long halfW = baseHalfW + (long)page.CollisionWidth * ExtensionUnitPx;
+        long halfH = baseHalfH + (long)page.CollisionHeight * ExtensionUnitPx;
+        long centerX = (long)state.Def.X * TilePx + TilePx / 2;
+        long centerY = (long)state.Def.Y * TilePx + TilePx / 2;
+        int minX = ClampToInt(FloorDiv(centerX - halfW, TilePx));
+        int maxX = ClampToInt(FloorDiv(centerX + halfW - 1, TilePx));
+        int minY = ClampToInt(FloorDiv(centerY - halfH, TilePx));
+        int maxY = ClampToInt(FloorDiv(centerY + halfH - 1, TilePx));
         return (minX, minY, maxX, maxY);
     }
 
-    private static int FloorDiv(int numerator, int divisor)
+    private static int ClampToInt(long value) =>
+        (int)Math.Clamp(value, int.MinValue, int.MaxValue);
+
+    private static long FloorDiv(long numerator, long divisor)
     {
-        int q = numerator / divisor;
-        int r = numerator % divisor;
+        long q = numerator / divisor;
+        long r = numerator % divisor;
         if (r != 0 && (r < 0) != (divisor < 0)) q--;
         return q;
     }

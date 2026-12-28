@@ -203,10 +203,11 @@ public static class LzStringCodec
     {
         if (unitCount <= 0) return null;
 
-        const int MaxDictionaryEntries = 512 * 1024;
-        long maxDictionaryChars = Math.Max((long)maxOutputChars * 4L, 16L * 1024L * 1024L);
+        int maxDictionaryEntries = Math.Min(512 * 1024, Math.Max(64, maxOutputChars));
+        long maxDictionaryChars = Math.Max(1024L, (long)maxOutputChars * 4L);
         long dictionaryChars = 0;
-        string?[] dictionary = ArrayPool<string?>.Shared.Rent(256);
+        int initialRent = Math.Min(256, maxDictionaryEntries);
+        string?[] dictionary = ArrayPool<string?>.Shared.Rent(initialRent);
         int dictCount = 3;
         dictionary[0] = null;
         dictionary[1] = null;
@@ -248,11 +249,11 @@ public static class LzStringCodec
             bool TryAddDictionaryEntry(string text, out int addedIndex)
             {
                 addedIndex = -1;
-                if (dictCount >= MaxDictionaryEntries) return false;
+                if (dictCount >= maxDictionaryEntries) return false;
                 if (text.Length > maxDictionaryChars - dictionaryChars) return false;
                 if (dictCount == dictionary.Length)
                 {
-                    int nextSize = Math.Min(MaxDictionaryEntries, dictionary.Length * 2);
+                    int nextSize = Math.Min(maxDictionaryEntries, dictionary.Length * 2);
                     string?[] grown = ArrayPool<string?>.Shared.Rent(nextSize);
                     Array.Copy(dictionary, grown, dictCount);
                     ArrayPool<string?>.Shared.Return(dictionary, clearArray: true);

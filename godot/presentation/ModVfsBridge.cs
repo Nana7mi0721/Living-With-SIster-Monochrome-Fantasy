@@ -713,21 +713,8 @@ public partial class ModVfsBridge : RefCounted
             return ModImportJobResult.Fail(msg);
         }
 
-        ModZipInspectionResult inspect = ModVfs.InspectZipArchive(srcZipPath);
-        if (!inspect.Ok)
-        {
-            return ModImportJobResult.Fail(PathRedactor.Redact(inspect.Error));
-        }
-        if (inspect.HasSaveSignature)
-        {
-            return ModImportJobResult.Fail("该 ZIP 包含存档文件，请通过「存档导入 / 导出」导入");
-        }
-        if (!inspect.HasModSignature)
-        {
-            return ModImportJobResult.Fail("未在该 ZIP 中检测到已知 Mod 目录（如 Picture/cg/Hair/DLC_data）或字体文件");
-        }
-
         string writtenZipPath = "";
+        string tempZipCopy = "";
         lock (_modOpGate)
         {
             try
@@ -738,6 +725,41 @@ public partial class ModVfsBridge : RefCounted
                     return ModImportJobResult.Fail("拒绝导入到符号链接或重解析点 Mod 目录");
                 }
                 Directory.CreateDirectory(fullModsDir);
+
+                // Copy to a private temp file inside modsDir before inspecting to eliminate source TOCTOU.
+                tempZipCopy = Path.Combine(fullModsDir, $".import_tmp_{System.Environment.ProcessId}_{Guid.NewGuid():N}.zip");
+                using (FileStream srcFs = RegularFileIo.OpenRead(srcZipPath, bufferSize: 65536))
+                using (FileStream tmpFs = new(tempZipCopy, FileMode.CreateNew, System.IO.FileAccess.Write, FileShare.None, bufferSize: 65536))
+                {
+                    byte[] copyBuf = new byte[65536];
+                    long copied = 0;
+                    int n;
+                    while ((n = srcFs.Read(copyBuf, 0, copyBuf.Length)) > 0)
+                    {
+                        copied += n;
+                        if (copied > MaxModZipImportBytes)
+                            return ModImportJobResult.Fail("Mod 压缩包超过 512 MiB 上限");
+                        tmpFs.Write(copyBuf, 0, n);
+                    }
+                    if (copied <= 0)
+                        return ModImportJobResult.Fail("待导入的 Mod ZIP 为空文件");
+                    tmpFs.Flush(flushToDisk: true);
+                }
+
+                ModZipInspectionResult inspect = ModVfs.InspectZipArchive(tempZipCopy);
+                if (!inspect.Ok)
+                {
+                    return ModImportJobResult.Fail(PathRedactor.Redact(inspect.Error));
+                }
+                if (inspect.HasSaveSignature)
+                {
+                    return ModImportJobResult.Fail("该 ZIP 包含存档文件，请通过「存档导入 / 导出」导入");
+                }
+                if (!inspect.HasModSignature)
+                {
+                    return ModImportJobResult.Fail("未在该 ZIP 中检测到已知 Mod 目录（如 Picture/cg/Hair/DLC_data）或字体文件");
+                }
+
                 string rawName = string.IsNullOrWhiteSpace(displayName) ? Path.GetFileName(srcZipPath) : displayName;
                 string safeFileName = ModConfigStore.SanitizeModFileName(rawName, requireZipExtension: true);
                 string targetFileName = ResolveUniqueFileName(fullModsDir, safeFileName);
@@ -751,7 +773,8 @@ public partial class ModVfsBridge : RefCounted
                     return ModImportJobResult.Fail("Mod 导入目标路径不安全或包含重解析点祖先目录");
                 }
 
-                CopyFileAtomic(srcZipPath, targetFullPath);
+                AtomicFileIo.MoveWithRetry(tempZipCopy, targetFullPath);
+                tempZipCopy = "";
                 writtenZipPath = targetFullPath;
 
                 ModConfigFileDto cfg = ModConfigStore.SyncWithDirectory(modsDir);
@@ -807,6 +830,13 @@ public partial class ModVfsBridge : RefCounted
                 }
                 string msg = FormatIoError(nameof(ImportModZip), ex, "导入 Mod 失败: ", logErrors);
                 return ModImportJobResult.Fail(msg);
+            }
+            finally
+            {
+                if (!string.IsNullOrEmpty(tempZipCopy))
+                {
+                    try { if (File.Exists(tempZipCopy)) File.Delete(tempZipCopy); } catch { }
+                }
             }
         }
     }

@@ -497,47 +497,23 @@ public partial class ImportStagingQueue
                     return false;
                 }
 
-                long lastWriteTicks = info.LastWriteTimeUtc.Ticks;
-                if (FileSha256Cache.TryGet(canonicalFilePath, fileLength, lastWriteTicks, out string cachedSha, out string cachedMagic))
+                byte[] head = ReadHeadBytes(canonicalFilePath, MagicHeadBufferBytes);
+                long limit = IsZipMagic(head) ? MaxZipFileBytes : MaxRegularFileBytes;
+                if (fileLength > limit)
                 {
-                    long cachedLimit = string.Equals(cachedMagic, "zip", StringComparison.Ordinal)
-                        ? MaxZipFileBytes
-                        : MaxRegularFileBytes;
-                    if (fileLength > cachedLimit)
-                    {
-                        error = $"Staging 文件 {safeName} 超出大小上限";
-                        return false;
-                    }
-                    if (!string.IsNullOrWhiteSpace(file.Sha256)
-                        && !string.Equals(file.Sha256.Trim(), cachedSha, StringComparison.OrdinalIgnoreCase))
-                    {
-                        error = $"Staging 文件 {safeName} 哈希校验不匹配";
-                        return false;
-                    }
-                    magic = cachedMagic;
-                    sha = cachedSha;
+                    error = $"Staging 文件 {safeName} 超出大小上限";
+                    return false;
                 }
-                else
-                {
-                    byte[] head = ReadHeadBytes(canonicalFilePath, MagicHeadBufferBytes);
-                    long limit = IsZipMagic(head) ? MaxZipFileBytes : MaxRegularFileBytes;
-                    if (fileLength > limit)
-                    {
-                        error = $"Staging 文件 {safeName} 超出大小上限";
-                        return false;
-                    }
 
-                    magic = DetectMagic(head, safeName);
-                    string actualSha = ComputeFileSha256(canonicalFilePath);
-                    FileSha256Cache.Set(canonicalFilePath, fileLength, lastWriteTicks, actualSha, magic);
-                    if (!string.IsNullOrWhiteSpace(file.Sha256)
-                        && !string.Equals(file.Sha256.Trim(), actualSha, StringComparison.OrdinalIgnoreCase))
-                    {
-                        error = $"Staging 文件 {safeName} 哈希校验不匹配";
-                        return false;
-                    }
-                    sha = actualSha;
+                magic = DetectMagic(head, safeName);
+                string actualSha = ComputeFileSha256(canonicalFilePath);
+                if (!string.IsNullOrWhiteSpace(file.Sha256)
+                    && !string.Equals(file.Sha256.Trim(), actualSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    error = $"Staging 文件 {safeName} 哈希校验不匹配";
+                    return false;
                 }
+                sha = actualSha;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -573,11 +549,25 @@ public partial class ImportStagingQueue
 
     private static void BackupCorruptIndexBestEffort(string indexPath)
     {
+        const int MaxCorruptBackups = 3;
         try
         {
             long ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             string backupPath = $"{indexPath}.corrupt.{ts}";
             File.Move(indexPath, backupPath, overwrite: true);
+            string? dir = Path.GetDirectoryName(indexPath);
+            string prefix = Path.GetFileName(indexPath) + ".corrupt.";
+            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+            {
+                var backups = new List<string>(Directory.EnumerateFiles(dir, prefix + "*"));
+                backups.Sort(StringComparer.Ordinal);
+                while (backups.Count > MaxCorruptBackups)
+                {
+                    string oldest = backups[0];
+                    backups.RemoveAt(0);
+                    try { File.Delete(oldest); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                }
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

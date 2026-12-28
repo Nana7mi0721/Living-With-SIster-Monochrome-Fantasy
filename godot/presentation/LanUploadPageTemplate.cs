@@ -4,8 +4,9 @@ namespace Lwsmf.Presentation;
 
 public partial class LanSaveUploadServer : RefCounted
 {
-    internal static string BuildUploadPageHtml(string token, long maxZipMiB = 128, bool modMode = false)
+    internal static string BuildUploadPageHtml(string token, long maxZipMiB = 128, bool modMode = false, string cspNonce = "")
     {
+        string nonceAttr = string.IsNullOrEmpty(cspNonce) ? "" : $" nonce=\"{cspNonce}\"";
         string pageTitle = modMode ? "妹相随 ～黑白世界的缤纷冒险～ 局域网导入 Mod" : "妹相随 ～黑白世界的缤纷冒险～ 局域网传档";
         string heading = modMode ? "局域网导入 Mod" : "局域网存档上传";
         string hintText = modMode
@@ -22,7 +23,7 @@ public partial class LanSaveUploadServer : RefCounted
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>{{pageTitle}}</title>
-<style>
+<style{{nonceAttr}}>
   * { box-sizing: border-box; }
   body {
     margin: 0; padding: 20px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -94,7 +95,7 @@ public partial class LanSaveUploadServer : RefCounted
   <div id="progressWrap" class="progress-wrap"><div id="progressBar" class="progress-bar"></div></div>
   <div id="status" class="status">尚未选择文件</div>
 </div>
-<script>
+<script{{nonceAttr}}>
 (function() {
   var initialPageUrl = window.location.href;
   try {
