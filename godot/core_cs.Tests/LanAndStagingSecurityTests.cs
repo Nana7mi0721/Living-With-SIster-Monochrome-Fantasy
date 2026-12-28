@@ -334,7 +334,7 @@ public sealed class LanAndStagingSecurityTests
         Assert.Contains("touchActivity?.Invoke()", httpSrc, StringComparison.Ordinal);
         Assert.DoesNotContain("DateTime.UtcNow", httpSrc, StringComparison.Ordinal);
 
-        string serverSrc = File.ReadAllText(Path.Combine(presDir, "LanSaveUploadServer.cs"));
+        string serverSrc = string.Join("\n", Directory.GetFiles(presDir, "LanSaveUploadServer*.cs").OrderBy(p => p, StringComparer.Ordinal).Select(File.ReadAllText));
         Assert.Contains("MaxConcurrentClientsPerIp", serverSrc, StringComparison.Ordinal);
         Assert.Contains("TryAcquirePerIpSlot", serverSrc, StringComparison.Ordinal);
         Assert.Contains("_authFailures.RemainingLockoutMs(remoteIp)", serverSrc, StringComparison.Ordinal);
@@ -392,7 +392,7 @@ public sealed class LanAndStagingSecurityTests
         Assert.False(LanPeerDiscoveryProtocol.IsSafePeerModLeafName(".hidden.zip"));
 
         string godotRoot = FindGodotRoot();
-        string serverSrc = File.ReadAllText(Path.Combine(godotRoot, "presentation", "LanSaveUploadServer.cs"));
+        string serverSrc = string.Join("\n", Directory.GetFiles(Path.Combine(godotRoot, "presentation"), "LanSaveUploadServer*.cs").OrderBy(p => p, StringComparer.Ordinal).Select(File.ReadAllText));
         Assert.Contains("/api/peer/mods", serverSrc, StringComparison.Ordinal);
         Assert.Contains("/api/peer/mods/download", serverSrc, StringComparison.Ordinal);
         Assert.Contains("X-Pairing-Pin", serverSrc, StringComparison.Ordinal);
@@ -651,7 +651,7 @@ public sealed class LanAndStagingSecurityTests
         string presDir = Path.Combine(godotRoot, "presentation");
 
         // Peer mods list is throttled behind _pullSlots with cancellation and cache budget.
-        string serverSrc = File.ReadAllText(Path.Combine(presDir, "LanSaveUploadServer.cs"));
+        string serverSrc = string.Join("\n", Directory.GetFiles(presDir, "LanSaveUploadServer*.cs").OrderBy(p => p, StringComparer.Ordinal).Select(File.ReadAllText));
         int modsListIdx = serverSrc.IndexOf("private async Task HandlePeerModsListGetAsync(", StringComparison.Ordinal);
         int modsEvictIdx = serverSrc.IndexOf("private void EvictStaleModMetaCache(", StringComparison.Ordinal);
         Assert.True(modsListIdx > 0 && modsEvictIdx > modsListIdx);
@@ -999,7 +999,7 @@ public sealed class LanAndStagingSecurityTests
 
         // Verify LanSaveUploadServer wires onWindowAdvanced: TouchActivity and does not double-wire MultipartStreamReader.
         string godotRoot = FindGodotRoot();
-        string serverSrc = File.ReadAllText(Path.Combine(godotRoot, "presentation", "LanSaveUploadServer.cs"));
+        string serverSrc = string.Join("\n", Directory.GetFiles(Path.Combine(godotRoot, "presentation"), "LanSaveUploadServer*.cs").OrderBy(p => p, StringComparer.Ordinal).Select(File.ReadAllText));
         Assert.Contains("onWindowAdvanced: TouchActivity", serverSrc, StringComparison.Ordinal);
         Assert.Contains("new MultipartStreamReader(bodyStream, boundary, touchActivity: null, throughputWatchdog: null)", serverSrc, StringComparison.Ordinal);
     }
