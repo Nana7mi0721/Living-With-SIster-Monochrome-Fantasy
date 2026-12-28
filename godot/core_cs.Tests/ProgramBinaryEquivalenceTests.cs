@@ -299,6 +299,59 @@ public sealed class ProgramBinaryEquivalenceTests : IDisposable
         Assert.Throws<InvalidDataException>(() => ProgramBinaryCodec.LoadBootIndex(BinaryPath).ReadCommon(46));
     }
 
+    private GameSession LoadTitleMap(TestVmSession host)
+    {
+        foreach (var program in ProgramLoader.PreloadCommonEventsForBoot(BinaryPath).Values)
+            host.Vm.RegisterProgram(program);
+        string slot = Path.Combine(_dir, "save_01.json");
+        SaveCodec.Write(slot, new SaveState { MapId = 1008, MapFile = "TitleMap.mps" });
+        var session = new GameSession(host, new TestGameView(), BinaryPath, slot);
+        Assert.True(session.LoadGame());
+        return session;
+    }
+
+    [Fact]
+    public void CompletedSinglePageAutorunDoesNotRestartAfterReload()
+    {
+        var host = new TestVmSession();
+        var session = LoadTitleMap(host);
+        host.Vm.StepFrame();
+        session.MapRuntime!.StartPending(host.Vm);
+        Assert.Equal(17, host.Vm.Vars.Get(0));
+        Assert.Empty(host.Vm.Instances);
+
+        Assert.True(session.SaveGame());
+        Assert.True(session.LoadGame());
+        Assert.Empty(host.Vm.Instances);
+        Assert.Equal(1, Assert.Single(session.MapRuntime!.Events).Starts);
+    }
+
+    [Fact]
+    public void MalformedDeferredCommonEventLeavesLiveSessionIntactOnLoad()
+    {
+        byte[] bytes = File.ReadAllBytes(BinaryPath);
+        var body = ProgramBinaryCodec.LoadBootIndex(BinaryPath).Headers.Single(h => h.Id == 46).Body;
+        bytes[(int)body.Offset + body.Length - 1] = 127;
+        File.WriteAllBytes(BinaryPath, bytes);
+
+        var host = new TestVmSession();
+        var session = LoadTitleMap(host);
+        var running = Assert.Single(host.Vm.Instances);
+        host.Vm.Vars.Set(0, 42);
+        string slot = Path.Combine(_dir, "save_02.json");
+        SaveCodec.Write(slot, new SaveState
+        {
+            MapId = 3, MapFile = "MapData/Room.mps", Vars = [99],
+            Instances = [new SavedInstance { Id = 1, EventId = 46 }]
+        });
+
+        Assert.False(session.LoadGameFrom(slot));
+        Assert.Equal(SaveReadStatus.CorruptOrInvalid, session.LastLoadStatus);
+        Assert.Equal(1008, session.MapData!.Id);
+        Assert.Equal(42, host.Vm.Vars.Get(0));
+        Assert.Same(running, Assert.Single(host.Vm.Instances));
+    }
+
     private static void CompareArtifacts(string json, string binary, int events, int maps)
     {
         var expected = ProgramLoader.LoadCommonEvents(json, forceJson: true);

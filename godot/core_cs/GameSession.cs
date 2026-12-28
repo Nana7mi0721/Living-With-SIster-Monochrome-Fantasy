@@ -1281,25 +1281,28 @@ public sealed class GameSession
             return false;
         }
 
-        // Resolve the destination once before touching the live VM so a stale slot cannot strand play
-        // and EnterMap reuses the resolved definition without looking it up a second time.
-        MapDefinition? resolvedMap = ResolveMapDefinition(state.MapId);
-        if (resolvedMap == null)
+        bool RejectLoad(string error)
         {
             LastLoadStatus = SaveReadStatus.CorruptOrInvalid;
-            LastLoadError = $"map {state.MapId} missing from programs.json";
-            _view.SetStatus($"load failed: {LastLoadError}");
+            LastLoadError = error;
+            _view.SetStatus($"load failed: {error}");
             return false;
         }
 
-        // Structural gate before the rollback snapshot is paid for: an unusable slot
-        // must not cost a full live-state snapshot.
-        if (!SaveCodec.ValidateLoadShape(state))
+        // Resolve deferred programs before replacing the live VM, even when no rollback is available.
+        MapDefinition? resolvedMap = ResolveMapDefinition(state.MapId);
+        if (resolvedMap == null) return RejectLoad($"map {state.MapId} missing from programs.json");
+        if (!SaveCodec.ValidateLoadShape(state)) return RejectLoad($"{slotLabel} has an unusable save structure");
+        try
         {
-            LastLoadStatus = SaveReadStatus.CorruptOrInvalid;
-            LastLoadError = $"{slotLabel} has an unusable save structure";
-            _view.SetStatus($"load failed: {LastLoadError}");
-            return false;
+            foreach (SavedInstance saved in state.Instances)
+            {
+                if (saved.Kind != "map" || saved.Page < 0) _vm.Vm.GetProgram(saved.EventId);
+            }
+        }
+        catch (InvalidDataException)
+        {
+            return RejectLoad("failed to decode a saved common event");
         }
 
         SaveAuditReport audit = SaveSlotStore.CopyAudit(cached.Audit,

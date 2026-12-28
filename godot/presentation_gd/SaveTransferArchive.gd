@@ -464,7 +464,12 @@ static func _inspect_zip_snapshot(zip_path: String, save_dir: String = "", sessi
 			if not detected_formats.has("hbox.rmmv"):
 				detected_formats.append("hbox.rmmv")
 			continue
-		var data: PackedByteArray = _RetailBridge._read_staged_entry_bytes(entry_files, entry_name)
+		var entry_read := _RetailBridge._read_staged_entry_bytes(entry_files, entry_name)
+		if not entry_read["ok"]:
+			unregister_active_transfer_path(extract_stage)
+			remove_dir_recursive(extract_stage)
+			return entry_read
+		var data: PackedByteArray = entry_read["data"]
 
 		var thumb_slot := thumbnail_slot_from_name(leaf_lower)
 		if thumb_slot > 0:
@@ -637,12 +642,10 @@ static func inspect_import_file(path: String, session_ctrl: Object = null, save_
 	return _RetailBridge.inspect_single_import_file(path, kind, leaf_for_hint, session_ctrl)
 
 
-static func _snapshot_rollback_files(save_dir: String) -> PackedStringArray:
-	var result := PackedStringArray()
+static func _snapshot_rollback_files(save_dir: String, result: PackedStringArray) -> bool:
 	var dir := DirAccess.open(save_dir)
-	if dir == null:
-		return result
-	dir.list_dir_begin()
+	if dir == null or dir.list_dir_begin() != OK:
+		return false
 	var entry := dir.get_next()
 	while entry != "":
 		if not dir.current_is_dir():
@@ -659,7 +662,7 @@ static func _snapshot_rollback_files(save_dir: String) -> PackedStringArray:
 		entry = dir.get_next()
 	dir.list_dir_end()
 	result.sort()
-	return result
+	return true
 
 
 static func _snapshot_save_dir(save_dir: String) -> Dictionary:
@@ -669,7 +672,9 @@ static func _snapshot_save_dir(save_dir: String) -> Dictionary:
 	var snap_dir := ProjectSettings.globalize_path("user://cache/rollback_%d_%d" % [Time.get_ticks_usec(), randi() & 0xFFFF])
 	if DirAccess.make_dir_recursive_absolute(snap_dir) != OK:
 		return {"ok": false, "dir": snap_dir, "files": PackedStringArray(), "error": "无法创建回滚目录"}
-	var existing := _snapshot_rollback_files(save_dir)
+	var existing := PackedStringArray()
+	if not _snapshot_rollback_files(save_dir, existing):
+		return {"ok": false, "dir": snap_dir, "files": existing, "error": "无法列出存档目录"}
 	var ok := true
 	for name in existing:
 		var src := FileAccess.open(save_dir.path_join(name), FileAccess.READ)
@@ -701,8 +706,10 @@ static func _rollback_save_dir_detailed(save_dir: String, snap: Dictionary) -> D
 	if not bool(snap.get("ok", false)) or snap_dir.is_empty() or not DirAccess.dir_exists_absolute(snap_dir):
 		return {"ok": false, "error": "回滚快照不可用或已被删除", "snapshot_dir": snap_dir}
 	var orig_files: PackedStringArray = snap.get("files", PackedStringArray())
-	var current_files := _snapshot_rollback_files(save_dir)
+	var current_files := PackedStringArray()
 	var failed_steps: PackedStringArray = PackedStringArray()
+	if not _snapshot_rollback_files(save_dir, current_files):
+		failed_steps.append("无法列出存档目录")
 	for cur_name in current_files:
 		if not orig_files.has(cur_name):
 			if DirAccess.remove_absolute(save_dir.path_join(cur_name)) != OK:
@@ -926,10 +933,13 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 	var total_uncompressed := 0
 	var matched_session: Object = session_ctrl if _session_matches_save_dir(session_ctrl, save_dir) else null
 	if not global_rpgsave_entry.is_empty():
-		var global_bytes: PackedByteArray = _RetailBridge._read_staged_entry_bytes(entry_files, global_rpgsave_entry)
-		if global_bytes.size() > SAVE_ARCHIVE_MAX_ENTRY_BYTES:
+		var global_read := _RetailBridge._read_staged_entry_bytes(entry_files, global_rpgsave_entry)
+		if not global_read["ok"]:
+			fail_error = global_read["error"]
+		elif global_read["data"].size() > SAVE_ARCHIVE_MAX_ENTRY_BYTES:
 			fail_error = "单个文件超过 32 MiB 上限：%s" % _truncate_ui_name(global_rpgsave_entry)
 		else:
+			var global_bytes: PackedByteArray = global_read["data"]
 			total_uncompressed += global_bytes.size()
 			if total_uncompressed > SAVE_ARCHIVE_MAX_BYTES:
 				fail_error = "解压总大小超过 256 MiB 上限"
@@ -963,7 +973,11 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 				_append_unique_strings(issues, ["已跳过超出 %d 槽显示上限的存档 save_%02d" % [MAX_VISIBLE_SAVE_SLOTS, pre_slot]])
 				continue
 
-		var data: PackedByteArray = _RetailBridge._read_staged_entry_bytes(entry_files, entry_name)
+		var entry_read := _RetailBridge._read_staged_entry_bytes(entry_files, entry_name)
+		if not entry_read["ok"]:
+			fail_error = entry_read["error"]
+			break
+		var data: PackedByteArray = entry_read["data"]
 		if data.size() > SAVE_ARCHIVE_MAX_ENTRY_BYTES:
 			fail_error = "单个文件超过 32 MiB 上限：%s" % _truncate_ui_name(leaf)
 			break

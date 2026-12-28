@@ -888,7 +888,8 @@ static func _copy_tree_checked(src_dir: String, dst_dir: String) -> bool:
 	if dir == null:
 		return false
 	dir.include_hidden = true
-	dir.list_dir_begin()
+	if dir.list_dir_begin() != OK:
+		return false
 	var entry := dir.get_next()
 	var subdirs: Array[String] = []
 	var files: Array[String] = []
@@ -912,10 +913,11 @@ static func _copy_tree_checked(src_dir: String, dst_dir: String) -> bool:
 static func _preserve_save_trees(src_dir: String, dst_dir: String) -> bool:
 	var dir := DirAccess.open(src_dir)
 	if dir == null:
-		return true
+		return false
 	dir.include_hidden = true
 	var subdirs: Array[String] = []
-	dir.list_dir_begin()
+	if dir.list_dir_begin() != OK:
+		return false
 	var entry := dir.get_next()
 	while entry != "":
 		if entry != "." and entry != ".." and dir.current_is_dir():

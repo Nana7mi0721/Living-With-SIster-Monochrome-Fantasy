@@ -331,16 +331,18 @@ static func _cleanup_tracked_cache_dir(dir_path: String) -> void:
 		_ZipCodec.unregister_active_transfer_path(dir_path)
 
 
-static func _read_staged_entry_bytes(entry_files: Dictionary, entry_name: String) -> PackedByteArray:
-	var file_path := str(entry_files.get(entry_name, ""))
-	if file_path.is_empty() or not FileAccess.file_exists(file_path):
-		return PackedByteArray()
-	var f := FileAccess.open(file_path, FileAccess.READ)
-	if f == null:
-		return PackedByteArray()
-	var data := f.get_buffer(f.get_length())
+static func _read_staged_entry_bytes(entry_files: Dictionary, entry_name: String) -> Dictionary:
+	var entry: Dictionary = entry_files[entry_name]
+	var expected_len: int = entry["size"]
+	var f := FileAccess.open(entry["path"], FileAccess.READ)
+	if f == null or f.get_length() != expected_len:
+		return {"ok": false, "error": "无法读取暂存文件：%s" % _ZipCodec.truncate_ui_name(entry_name)}
+	var data := f.get_buffer(expected_len)
+	var read_err := f.get_error()
 	f.close()
-	return data
+	if read_err != OK or data.size() != expected_len:
+		return {"ok": false, "error": "读取暂存文件失败：%s" % _ZipCodec.truncate_ui_name(entry_name)}
+	return {"ok": true, "data": data}
 
 
 static func _validate_native_json_bytes_fallback(raw: PackedByteArray, is_system: bool) -> String:
@@ -419,7 +421,7 @@ static func extract_all_zip_entries_to_stage(zip_path: String, cd_check: Diction
 			reader.close()
 			raw_file.close()
 			return {"ok": false, "error": "写入 ZIP 解压暂存文件失败"}
-		entry_files[entry_name] = out_path
+		entry_files[entry_name] = {"path": out_path, "size": declared_size}
 	reader.close()
 	raw_file.close()
 	return {"ok": true, "entries": entries, "entry_files": entry_files}

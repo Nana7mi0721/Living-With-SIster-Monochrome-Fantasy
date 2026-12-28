@@ -449,7 +449,7 @@ public sealed class MapRuntime
             state.InstanceId = item.InstanceId is int iid && iid >= 0 ? iid : null;
             state.Runs = item.Runs;
             state.Starts = Math.Max(0, item.Starts);
-            state.StartsOnPage = item.StartsOnPage >= 0 && item.StartsOnPage < state.Def.Pages.Count ? item.StartsOnPage : 0;
+            state.StartsOnPage = Math.Max(0, item.StartsOnPage);
             state.SelfVars.Restore(item.Self);
         }
     }
