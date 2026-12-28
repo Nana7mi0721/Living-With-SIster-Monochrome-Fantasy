@@ -175,7 +175,7 @@ func show_joypad_toast(connected: bool, device_name: String, now_ms: int = -1) -
 	elif clean_name.length() > 28:
 		clean_name = clean_name.left(27) + "…"
 	var now := now_ms if now_ms >= 0 else Time.get_ticks_msec()
-	var is_same_device_jitter := clean_name == h._joy_toast_last_device \
+	var is_same_device_jitter: bool = clean_name == h._joy_toast_last_device \
 		and h._joy_toast_last_ms >= 0 \
 		and (now - h._joy_toast_last_ms) >= 0 \
 		and (now - h._joy_toast_last_ms) < JOY_TOAST_DEBOUNCE_MS
