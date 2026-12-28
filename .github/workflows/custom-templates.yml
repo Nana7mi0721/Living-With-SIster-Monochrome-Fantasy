@@ -200,7 +200,10 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Android SDK & NDK r28b
+      - name: Check Android template profile
+        run: python3 -m unittest tools/test_template_pruning.py
+
+      - name: Setup Android SDK & NDK r29
         shell: bash
         run: |
           set -euo pipefail
@@ -221,11 +224,12 @@ jobs:
             echo "::error::sdkmanager not found under ANDROID_HOME=$SDK_ROOT" >&2
             exit 1
           fi
-          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;28.1.13356709" "platforms;android-35" "build-tools;35.0.0"
+          # sdkmanager closes stdin once all licenses are accepted, sending SIGPIPE to yes.
+          { yes || true; } | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;29.0.14206865" "platforms;android-36" "build-tools;36.1.0"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=$SDK_ROOT/ndk/28.1.13356709" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$SDK_ROOT/ndk/29.0.14206865" >> "$GITHUB_ENV"
           echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
 
       - name: Restore custom template cache
@@ -330,6 +334,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
+          import io
           import os
           import zipfile
           from pathlib import Path
@@ -345,7 +350,9 @@ jobs:
               info = zf.getinfo(target)
               if info.file_size <= 0:
                   raise SystemExit(f"ERROR: {target} inside {apk} is empty")
-              print(f"ANDROID_TEMPLATE_VERIFY_OK apk={apk} bytes={apk.stat().st_size} lib_bytes={info.file_size}")
+              engine = zf.read(target)
+              print(f"ANDROID_TEMPLATE_VERIFY_OK apk={apk} bytes={apk.stat().st_size} "
+                    f"lib_bytes={info.file_size} lib_compressed_bytes={info.compress_size}")
           src_zip = Path("dist/templates/android/android_source.zip")
           if not src_zip.is_file():
               raise SystemExit(f"ERROR: missing Android source template: {src_zip}")
@@ -358,6 +365,10 @@ jobs:
               ):
                   if req not in src_names:
                       raise SystemExit(f"ERROR: {src_zip} missing {req}")
+              release_aar = zf.read("libs/release/godot-lib.template_release.aar")
+          with zipfile.ZipFile(io.BytesIO(release_aar)) as aar:
+              if aar.read("jni/arm64-v8a/libgodot_android.so") != engine:
+                  raise SystemExit("ERROR: Android release AAR and template APK contain different arm64 engines")
           head_sha = os.environ.get("HEAD_SHA", "").strip()
           print(f"ANDROID_SOURCE_VERIFY_OK zip={src_zip} bytes={src_zip.stat().st_size} head_sha={head_sha or 'unknown'}")
           gh_out = os.environ.get("GITHUB_OUTPUT", "").strip()

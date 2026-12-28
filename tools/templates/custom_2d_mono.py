@@ -1,29 +1,61 @@
-# Godot 4.7.2-stable SCons profile for LWSMF (2D + GLES3 gl_compatibility + .NET/Mono).
-#
-# Keeps Godot's C++ ClassDB 3D/Viewport bindings intact (disable_3d/physics_3d/navigation_3d
-# stay off) so official Godot.NET.Sdk 4.7.2 GodotSharp.dll assemblies initialize Viewport
-# without NativeMethodBindNotFoundException, while stripping unused Vulkan/D3D12/Metal,
-# AccessKit, XR, 3D authoring modules, and unused networking/media codecs.
+# GodotSharp 4.7.2 binds Viewport's 3D and physics methods even in 2D projects.
+# Keep disable_3d, disable_physics_* and disable_navigation_* unset.
 
 target = "template_release"
 module_mono_enabled = "yes"
 production = "yes"
 optimize = "size"
 debug_symbols = "no"
+separate_debug_symbols = "no"
 
-# Rendering: GL Compatibility (OpenGL 3 / GLES3) only.
 vulkan = "no"
 use_volk = "no"
-openxr = "no"
-
-# Accessibility: unused screen-reader bridge (AccessKit).
 accesskit = "no"
 
-# Unused 3D/XR/networking/media modules.
+# The dummy servers preserve the public API, including GameRoot's PhysicsServer2D.set_active().
+module_godot_physics_2d_enabled = "no"
+module_godot_physics_3d_enabled = "no"
+module_jolt_physics_enabled = "no"
+module_navigation_2d_enabled = "no"
+
+# These modules own ClassDB types exposed by GodotSharp, including NavigationMeshGenerator.
+module_navigation_3d_enabled = "yes"
+module_interactive_music_enabled = "yes"
+module_jsonrpc_enabled = "yes"
+module_visual_shader_enabled = "yes"
+
+# Save transfer needs Crypto and ZIP. Diagnostics use RegEx for path redaction.
+module_gdscript_enabled = "yes"
+module_mbedtls_enabled = "yes"
+module_regex_enabled = "yes"
+module_zip_enabled = "yes"
+
+# CJK shaping and system font fallback use the advanced text server and FreeType.
+module_freetype_enabled = "yes"
+module_text_server_adv_enabled = "yes"
+module_text_server_fb_enabled = "no"
+module_msdfgen_enabled = "no"
+module_svg_enabled = "no"
+
+# The media and mod loaders accept BMP, TGA and MP3. ASTC needs a CPU fallback.
+module_astcenc_enabled = "yes"
+module_bmp_enabled = "yes"
+module_jpg_enabled = "yes"
+module_mp3_enabled = "yes"
+module_ogg_enabled = "yes"
+module_tga_enabled = "yes"
+module_vorbis_enabled = "yes"
+module_webp_enabled = "yes"
+
+module_basis_universal_enabled = "no"
+module_bcdec_enabled = "no"
+module_betsy_enabled = "no"
 module_camera_enabled = "no"
 module_csg_enabled = "no"
+module_cvtt_enabled = "no"
 module_dds_enabled = "no"
 module_enet_enabled = "no"
+module_etcpak_enabled = "no"
 module_fbx_enabled = "no"
 module_gltf_enabled = "no"
 module_gridmap_enabled = "no"

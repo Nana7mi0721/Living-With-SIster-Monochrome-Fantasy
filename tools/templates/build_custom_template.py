@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -31,6 +32,7 @@ PLATFORM_FLAGS: dict[str, list[str]] = {
     "android": [
         "platform=android",
         "arch=arm64",
+        # Production's automatic LTO setting resolves to none on Android.
         "lto=thin",
         "swappy=no",
         "generate_apk=yes",
@@ -58,6 +60,20 @@ def build_scons_args(platform_name: str, jobs: int) -> list[str]:
         "module_mono_enabled=yes",
         *PLATFORM_FLAGS[platform_name],
     ]
+
+
+def verify_android_modules(header: str) -> None:
+    """Check the resolved SCons modules, including dependencies gated by can_build()."""
+    defines = set(header.splitlines())
+    mismatches = [
+        name
+        for name, value in runpy.run_path(str(DEFAULT_PROFILE)).items()
+        if name.startswith("module_")
+        and name.endswith("_enabled")
+        and (f"#define {name.upper()}" in defines) != (value == "yes")
+    ]
+    if mismatches:
+        raise RuntimeError(f"Android modules differ from the release profile: {', '.join(mismatches)}")
 
 
 def find_built_binary(bin_dir: Path, platform_name: str) -> Path:
@@ -176,6 +192,10 @@ def run_build(
 
     shutil.copy2(profile_path, godot_src / "custom.py")
     subprocess.run([scons_bin, *args], cwd=godot_src, check=True)
+
+    if platform_name == "android" and profile_path.resolve() == DEFAULT_PROFILE:
+        header = godot_src / "modules" / "modules_enabled.gen.h"
+        verify_android_modules(header.read_text(encoding="utf-8"))
 
     built = find_built_binary(godot_src / "bin", platform_name)
     out_dir.mkdir(parents=True, exist_ok=True)
