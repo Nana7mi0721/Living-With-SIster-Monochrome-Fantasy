@@ -244,7 +244,7 @@ public sealed class CoreCsTests
     }
 
     [Fact]
-    public void AuthFailureTracker_LocksPerClientAndGlobally()
+    public void AuthFailureTracker_LocksPerClientWithBackoffAndThrottlesGlobalBurstWithoutLockingInnocentClient()
     {
         long now = 1_000;
         var tracker = new AuthFailureTracker(perClientThreshold: 3, globalThreshold: 5, lockoutMs: 10_000, nowMs: () => now);
@@ -256,21 +256,29 @@ public sealed class CoreCsTests
         Assert.True(tracker.IsLocked("10.0.0.1"));
         Assert.False(tracker.IsLocked("10.0.0.2"));
 
+        // Exponential backoff doubles lockout duration on repeat offenses.
         now += 10_001;
         Assert.False(tracker.IsLocked("10.0.0.1"));
+        tracker.RegisterFailure("10.0.0.1");
+        tracker.RegisterFailure("10.0.0.1");
+        AuthFailureResult secondLock = tracker.RegisterFailure("10.0.0.1");
+        Assert.True(secondLock.Locked);
+        Assert.Equal(20_000, secondLock.RetryAfterMs);
 
+        // Global high-threshold burst throttles failing requests without hard-locking an unrelated innocent client.
         tracker.RegisterFailure("10.0.0.2");
         tracker.RegisterFailure("10.0.0.3");
         tracker.RegisterFailure("10.0.0.4");
         tracker.RegisterFailure("10.0.0.5");
-        Assert.True(tracker.RegisterFailure("10.0.0.6").Locked);
-        Assert.True(tracker.IsLocked("10.0.0.7"));
-
-        // A single client authenticating must not lift the global brute-force lock for other clients.
-        tracker.Reset("10.0.0.1");
-        Assert.True(tracker.IsLocked("10.0.0.7"));
-        tracker.Clear();
+        AuthFailureResult burst = tracker.RegisterFailure("10.0.0.6");
+        Assert.True(burst.Locked);
+        Assert.Equal(AuthFailureTracker.GlobalThrottleMs, burst.RetryAfterMs);
         Assert.False(tracker.IsLocked("10.0.0.7"));
+
+        tracker.Reset("10.0.0.1");
+        Assert.False(tracker.IsLocked("10.0.0.1"));
+        tracker.Clear();
+        Assert.Equal(0, tracker.GlobalFailureCount);
     }
 
     private static byte[] BuildDeltaBlob(

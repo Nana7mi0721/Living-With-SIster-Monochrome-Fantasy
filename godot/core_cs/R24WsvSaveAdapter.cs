@@ -604,6 +604,7 @@ public sealed class R24WsvSaveAdapter : ISaveFormatAdapter
             return true;
         }
 
+        var seenSlots = new HashSet<int>();
         for (int i = 1; i < lines.Length; i++)
         {
             string rawLine = lines[i];
@@ -614,6 +615,11 @@ public sealed class R24WsvSaveAdapter : ISaveFormatAdapter
                 if (!int.TryParse(slotToken, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedSlot) || parsedSlot < 0)
                 {
                     error = $"invalid WOLFSAVE-B1 slot header: {rawLine.Trim()}";
+                    return false;
+                }
+                if (!seenSlots.Add(parsedSlot))
+                {
+                    error = $"duplicate WOLFSAVE-B1 slot header: {parsedSlot}";
                     return false;
                 }
                 currentSlot = parsedSlot;
@@ -1034,6 +1040,17 @@ public sealed class R24WsvSaveAdapter : ISaveFormatAdapter
                 string val = state.StrVars[id];
                 if (string.IsNullOrEmpty(val)) continue;
                 doc.Strings[Magic.StrBase + id] = val;
+            }
+        }
+
+        if (state.SysStrVars != null)
+        {
+            int limit = Math.Min(state.SysStrVars.Count, Variables.MaxSlots);
+            for (int id = 0; id < limit; id++)
+            {
+                string val = state.SysStrVars[id];
+                if (string.IsNullOrEmpty(val)) continue;
+                doc.Strings[Magic.SysBase + Magic.SysStrOffset + id] = val;
             }
         }
 

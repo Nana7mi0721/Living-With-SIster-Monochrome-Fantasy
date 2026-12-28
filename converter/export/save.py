@@ -292,9 +292,9 @@ def import_save_file(path: str, slot_index: int) -> dict:
         cfg = [r.u32() for _ in range(cnt)] if cnt > 0 else []
         row_count = r.u32()
         if not cfg:
-            if row_count > 100_000:
-                raise ValueError(f"VarDB table {t}: empty cfg with excessive row_count={row_count}")
-            if row_count > 0:
+            if row_count > 1:
+                raise ValueError(f"VarDB table {t}: empty cfg cannot instantiate {row_count} rows")
+            if row_count == 1:
                 db_overrides.append(t)
             continue
         num_cols = sum(1 for def_val in cfg if def_val < 2000)
@@ -323,6 +323,8 @@ def import_save_file(path: str, slot_index: int) -> dict:
     end_byte = r.u8()
     if end_byte != 0x19:
         raise ValueError(f"Bad end byte 0x{end_byte:02X}")
+    if not r.at_end():
+        raise ValueError(f"Unexpected trailing bytes after 0x19 terminator: {r.remaining()}")
 
     secs = play_time_seconds
     s = secs % 60
@@ -394,4 +396,6 @@ def run(args) -> int:
     report_path = os.path.join(args.reports, "save_import.json")
     info = schema.write_artifact(report, report_path, "save_import.json")
     print(json.dumps({"written": info, "slots": len(slots)}, ensure_ascii=False))
+    if not slots or any(not s.get("checksum_ok", False) for s in slots):
+        return 1
     return 0

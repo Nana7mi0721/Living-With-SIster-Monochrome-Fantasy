@@ -34,10 +34,10 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Setup Python & SCons
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
 
@@ -50,13 +50,13 @@ jobs:
           arch: x64
 
       - name: Setup .NET 8 SDK
-        uses: actions/setup-dotnet@v5
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         with:
           dotnet-version: '8.0.x'
 
       - name: Restore custom template cache
         id: tpl-cache
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             dist/templates/windows
@@ -74,7 +74,7 @@ jobs:
 
       - name: Checkout Godot 4.7.2-stable source
         if: steps.tpl-cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: godotengine/godot
           ref: ${{ env.GODOT_RELEASE }}
@@ -92,7 +92,7 @@ jobs:
 
       - name: Save Windows custom template cache
         if: ${{ !cancelled() && steps.tpl-build.outcome == 'success' }}
-        uses: actions/cache/save@v5
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             dist/templates/windows
@@ -100,7 +100,7 @@ jobs:
 
       - name: Upload Windows custom template
         if: ${{ !cancelled() && (steps.tpl-cache.outputs.cache-hit == 'true' || steps.tpl-build.outcome == 'success') }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: lwsmf-custom-template-windows-x86_64
           path: dist/templates/windows/windows_release_x86_64.exe
@@ -186,10 +186,10 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Setup Python & SCons
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
 
@@ -197,7 +197,7 @@ jobs:
         run: python -m pip install --disable-pip-version-check scons==4.11.1
 
       - name: Setup JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -232,7 +232,7 @@ jobs:
 
       - name: Restore custom template cache
         id: tpl-cache
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             dist/templates/android
@@ -250,7 +250,7 @@ jobs:
 
       - name: Checkout Godot 4.7.2-stable source
         if: steps.tpl-cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: godotengine/godot
           ref: ${{ env.GODOT_RELEASE }}
@@ -372,7 +372,7 @@ jobs:
 
       - name: Save Android custom template cache
         if: ${{ !cancelled() && steps.tpl-android-verify.outcome == 'success' && (steps.tpl-build.outcome == 'success' || steps.tpl-cache.outputs.cache-hit != 'true') }}
-        uses: actions/cache/save@v5
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             dist/templates/android
@@ -380,7 +380,7 @@ jobs:
 
       - name: Upload Android custom template
         if: ${{ !cancelled() && steps.tpl-android-verify.outcome == 'success' && (steps.tpl-cache.outputs.cache-hit == 'true' || steps.tpl-build.outcome == 'success') }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: lwsmf-custom-template-android-arm64
           path: |
@@ -396,10 +396,10 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Setup Python & SCons
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
 
@@ -413,7 +413,7 @@ jobs:
           echo "$VENV_DIR/bin" >> "$GITHUB_PATH"
 
       - name: Setup .NET 8 SDK and iOS workload
-        uses: actions/setup-dotnet@v5
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         with:
           dotnet-version: '8.0.x'
 
@@ -422,7 +422,7 @@ jobs:
 
       - name: Restore custom template cache
         id: tpl-cache
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             dist/templates/ios
@@ -460,7 +460,7 @@ jobs:
 
       - name: Checkout Godot 4.7.2-stable source
         if: steps.tpl-cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: godotengine/godot
           ref: ${{ env.GODOT_RELEASE }}
@@ -479,7 +479,7 @@ jobs:
 
       - name: Save iOS custom template cache
         if: ${{ !cancelled() && steps.tpl-build.outcome == 'success' }}
-        uses: actions/cache/save@v5
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             dist/templates/ios
@@ -530,7 +530,7 @@ jobs:
 
       - name: Upload iOS custom template
         if: ${{ !cancelled() && steps.tpl-ios-verify.outcome == 'success' && (steps.tpl-cache.outputs.cache-hit == 'true' || steps.tpl-build.outcome == 'success') }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: lwsmf-custom-template-ios-arm64
           path: dist/templates/ios/ios.zip

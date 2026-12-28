@@ -2879,4 +2879,28 @@ public sealed class SaveAndVmSecurityTests
         Assert.Empty(snap.Texts);
         Assert.Null(GameDatabase.OverlayIndex.Build(badOverlays) is { } idx && (idx.Nums.Count > 0 || idx.Texts.Count > 0) ? idx : null);
     }
+
+    [Fact]
+    public void R24WsvSaveAdapter_RoundTripsSysStrVars_AndRejectsDuplicateB1Slots()
+    {
+        var state = new SaveState
+        {
+            MapId = 1005,
+            MapFile = "SampleMapA.mps",
+            SysStrVars = { "", "sys_value_one", "", "sys_value_three" },
+        };
+        R24WsvDocument doc = R24WsvSaveAdapter.FromSaveState(state);
+        Assert.Equal("sys_value_one", doc.Strings[Magic.SysBase + Magic.SysStrOffset + 1]);
+        SaveState restored = R24WsvSaveAdapter.ToSaveState(doc, new SaveImportContext(), out _, out _, out _);
+        Assert.Equal("sys_value_one", restored.SysStrVars[1]);
+        Assert.Equal("sys_value_three", restored.SysStrVars[3]);
+
+        string validWsv = R24WsvSaveAdapter.SerializeWsv(doc);
+        string dupPkg = "WOLFSAVE-PKG 1\n=slot 1\n" + validWsv + "=slot 1\n" + validWsv;
+        byte[] dupGz = R24WsvSaveAdapter.CompressGzip(System.Text.Encoding.UTF8.GetBytes(dupPkg));
+        string dupCrc = R24WsvSaveAdapter.ComputeCrc32Hex(dupGz);
+        string dupBundle = $"WOLFSAVE-B1 2 {dupCrc} {Convert.ToBase64String(dupGz)}";
+        Assert.False(R24WsvSaveAdapter.ParseB1(dupBundle, out _, out string dupErr));
+        Assert.Contains("duplicate", dupErr, StringComparison.OrdinalIgnoreCase);
+    }
 }

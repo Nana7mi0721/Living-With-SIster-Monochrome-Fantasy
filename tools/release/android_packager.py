@@ -49,7 +49,7 @@ from release.common import (  # noqa: E402
 )
 
 SAFE_PROXY_HOST_RE = re.compile(r"^(?:[A-Za-z0-9.-]+|\[?[0-9a-fA-F:]+\]?)$")
-SAFE_MIRROR_URL_RE = re.compile(r"^https?://[A-Za-z0-9._~:/?#@!()*+,;=%&-]+$")
+SAFE_MIRROR_URL_RE = re.compile(r"^https://[A-Za-z0-9._~:/?#@!()*+,;=%&-]+$")
 
 REQUIRED_APK_PERMS = (
     "android.permission.INTERNET",
@@ -91,8 +91,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.set_defaults(build_mode="debug")
     parser.add_argument("--keystore", default="", help="Android keystore path (.keystore / .jks).")
     parser.add_argument("--ks-user", default="androiddebugkey", help="Keystore alias.")
-    parser.add_argument("--ks-pass", default=os.environ.get("LWSMF_ANDROID_KS_PASS", "android"), help="Keystore password.")
-    parser.add_argument("--key-pass", default=os.environ.get("LWSMF_ANDROID_KEY_PASS", ""), help="Private-key password.")
+    parser.add_argument("--ks-pass", default=None, help="Keystore password (debug mode only; release mode requires LWSMF_KS_PASS / LWSMF_ANDROID_KS_PASS or *_FILE).")
+    parser.add_argument("--key-pass", default=None, help="Private-key password (debug mode only; release mode requires LWSMF_KEY_PASS / LWSMF_ANDROID_KEY_PASS or *_FILE).")
     parser.add_argument("--font", default="", help="Optional Lolita.ttf path.")
     parser.add_argument("--template", default="", help="Custom Android APK template path (auto-detected in release mode).")
     parser.add_argument("--gradle-build", action="store_true", default=True, help="Gradle build (always enabled).")
@@ -715,8 +715,58 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
             env["ANDROID_HOME"] = str(gradle_sdk_dir)
             env["ANDROID_SDK_ROOT"] = str(gradle_sdk_dir)
 
-        ks_pass = args.ks_pass
-        key_pass = args.key_pass or ks_pass
+        def _read_secret_file(env_name: str) -> str:
+            raw_path = os.environ.get(env_name, "").strip()
+            if not raw_path:
+                return ""
+            secret_path = Path(raw_path).expanduser()
+            if not secret_path.is_file():
+                raise RuntimeError(f"{env_name} does not point to a readable file: {secret_path}")
+            if os.name != "nt":
+                mode = secret_path.stat().st_mode & 0o777
+                if (mode & 0o077) != 0:
+                    raise RuntimeError(f"{env_name} file permissions too broad ({oct(mode)}); require 0600")
+            return secret_path.read_text(encoding="utf-8").rstrip("\r\n")
+
+        if build_mode == "release":
+            if args.ks_pass is not None or args.key_pass is not None:
+                print("ERROR: --ks-pass / --key-pass CLI flags are disabled in --release mode; use LWSMF_KS_PASS / LWSMF_ANDROID_KS_PASS or *_FILE", file=sys.stderr, flush=True)
+                return 2
+            ks_pass = (
+                os.environ.get("LWSMF_KS_PASS")
+                or os.environ.get("LWSMF_ANDROID_KS_PASS")
+                or _read_secret_file("LWSMF_KS_PASS_FILE")
+            )
+            if not ks_pass:
+                print("ERROR: release keystore password is required via LWSMF_KS_PASS, LWSMF_ANDROID_KS_PASS, or LWSMF_KS_PASS_FILE", file=sys.stderr, flush=True)
+                return 2
+            key_pass = (
+                os.environ.get("LWSMF_KEY_PASS")
+                or os.environ.get("LWSMF_ANDROID_KEY_PASS")
+                or _read_secret_file("LWSMF_KEY_PASS_FILE")
+                or ks_pass
+            )
+        else:
+            ks_pass = (
+                args.ks_pass
+                if args.ks_pass is not None
+                else (
+                    os.environ.get("LWSMF_KS_PASS")
+                    or os.environ.get("LWSMF_ANDROID_KS_PASS")
+                    or _read_secret_file("LWSMF_KS_PASS_FILE")
+                    or "android"
+                )
+            )
+            key_pass = (
+                args.key_pass
+                if args.key_pass is not None
+                else (
+                    os.environ.get("LWSMF_KEY_PASS")
+                    or os.environ.get("LWSMF_ANDROID_KEY_PASS")
+                    or _read_secret_file("LWSMF_KEY_PASS_FILE")
+                    or ks_pass
+                )
+            )
         if build_mode == "debug":
             sign_ks = normalize_cli_path(args.keystore, repo_root) if args.keystore.strip() else repo_root / "work/out/android/debug.keystore"
         else:

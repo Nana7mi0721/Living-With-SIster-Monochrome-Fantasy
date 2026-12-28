@@ -461,4 +461,20 @@ public partial class LanSaveUploadServer : RefCounted
 
         return results;
     }
+
+    internal static IPAddress ResolvePreferredPrivateBindAddress(string externalLanIpsJson = "")
+    {
+        List<(IPAddress LocalIp, IPAddress BroadcastIp)> targets = GetActiveSubnetBroadcastTargets(externalLanIpsJson);
+        foreach ((IPAddress localIp, _) in targets)
+        {
+            if (localIp.AddressFamily == AddressFamily.InterNetwork && LanPeerDiscoveryProtocol.IsRfc1918Ipv4(localIp))
+                return localIp;
+        }
+        return IPAddress.Loopback;
+    }
+
+    internal IPAddress GetPreferredBindAddressUnsafe()
+    {
+        return ResolvePreferredPrivateBindAddress(externalLanIpsJson: "");
+    }
 }

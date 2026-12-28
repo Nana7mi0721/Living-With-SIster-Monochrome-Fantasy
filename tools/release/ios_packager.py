@@ -542,8 +542,8 @@ def verify_app_security(app_src: Path, out_dir: Path) -> None:
             continue
         try:
             ent = plistlib.loads(ent_path.read_bytes())
-        except Exception:
-            continue
+        except Exception as exc:
+            raise RuntimeError(f"failed to parse entitlements plist {ent_path}: {exc}") from exc
         if not isinstance(ent, dict):
             continue
         for key in FORBIDDEN_ENTITLEMENTS:

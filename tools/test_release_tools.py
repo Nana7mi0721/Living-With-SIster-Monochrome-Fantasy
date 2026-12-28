@@ -69,7 +69,13 @@ class ReleaseToolsTest(unittest.TestCase):
         self.assertIn("dotnet-check:", ci_text)
         self.assertIn("android-plugin-test:", ci_text)
         self.assertIn("windows-latest", ci_text)
-        self.assertIn("actions/cache@v5", ci_text)
+        self.assertIn("actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5", ci_text)
+        for wf_name in ("ci.yml", "release-tag.yml", "ios-unsigned.yml", "custom-templates.yml"):
+            wf_text = (REPO_ROOT / ".github/workflows" / wf_name).read_text(encoding="utf-8")
+            for line in wf_text.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("uses:") or stripped.startswith("- uses:"):
+                    self.assertRegex(stripped, r"uses:\s+[^@\s]+@[0-9a-f]{40}(\s+#.*)?$", f"{wf_name}: {stripped}")
         self.assertIn(r"\.nuget\packages", ci_text)
         self.assertIn("permissions:\n  contents: read", ci_text)
         self.assertIn("python -m compileall -q tools converter oracle", ci_text)

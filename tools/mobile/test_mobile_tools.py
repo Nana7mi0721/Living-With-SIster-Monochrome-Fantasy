@@ -2460,7 +2460,7 @@ class MobileToolsTest(unittest.TestCase):
         ios_wf = (REPO_ROOT / ".github/workflows/ios-unsigned.yml").read_text(encoding="utf-8")
         self.assertIn("--allow-placeholder", ios_wf)
         self.assertNotIn("use_custom_template:", ios_wf)
-        self.assertIn("actions/cache/restore@v5", ios_wf)
+        self.assertIn("actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5", ios_wf)
         self.assertIn("path: dist/templates/ios", ios_wf)
         self.assertIn(
             "custom-tpl-${{ env.GODOT_RELEASE }}-ios-arm64-${{ hashFiles('tools/templates/build_custom_template.py', 'tools/templates/custom_2d_mono.py') }}",
@@ -2488,8 +2488,8 @@ class MobileToolsTest(unittest.TestCase):
         self.assertIn("new sln --format sln --name Lwsmf --output godot", tpl_wf)
         self.assertIn("rm -f godot/Lwsmf.sln godot/Lwsmf.slnx", tpl_wf)
         self.assertNotIn("--import --quit || true", tpl_wf)
-        self.assertEqual(tpl_wf.count("uses: actions/cache/restore@v5"), 3)
-        self.assertEqual(tpl_wf.count("uses: actions/cache/save@v5"), 3)
+        self.assertEqual(tpl_wf.count("uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5"), 3)
+        self.assertEqual(tpl_wf.count("uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5"), 3)
         self.assertLess(
             tpl_wf.index("Upload Windows custom template"),
             tpl_wf.index("Smoke-export Windows Desktop with custom template"),

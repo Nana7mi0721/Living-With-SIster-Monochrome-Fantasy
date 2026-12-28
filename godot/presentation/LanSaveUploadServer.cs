@@ -62,8 +62,10 @@ public partial class LanSaveUploadServer : RefCounted
     private int _disposed;
 
     private TcpListener? _listener;
+    private TcpListener? _loopbackListener;
     private CancellationTokenSource? _cts;
     private Task? _acceptTask;
+    private Task? _loopbackAcceptTask;
     private Task? _watchdogTask;
     private Task _pendingDrainTask = Task.CompletedTask;
     private string _token = "";
@@ -205,13 +207,21 @@ public partial class LanSaveUploadServer : RefCounted
             _authFailures.Clear();
 
             TcpListener? listener = null;
+            TcpListener? loopbackListener = null;
             try
             {
-                if (!TryBindBestListener(out listener, out int boundPort, out string errorCode, out string bindError)
+                IPAddress bindAddress = GetPreferredBindAddressUnsafe();
+                if (!TryBindBestListener(bindAddress, out listener, out int boundPort, out string errorCode, out string bindError)
                     || listener == null)
                 {
                     LastError = bindError;
                     return BuildStartFailureResult(LastError, errorCode);
+                }
+
+                // Bind loopback alongside the selected private LAN interface without exposing VPN/public NICs via Any.
+                if (!IPAddress.IsLoopback(bindAddress))
+                {
+                    TryBindSinglePort(IPAddress.Loopback, boundPort, out loopbackListener, out _);
                 }
 
                 string token = System.Security.Cryptography.RandomNumberGenerator.GetInt32(0, 1_000_000)
@@ -219,6 +229,7 @@ public partial class LanSaveUploadServer : RefCounted
 
                 var cts = new CancellationTokenSource();
                 _listener = listener;
+                _loopbackListener = loopbackListener;
                 _cts = cts;
                 _port = boundPort;
                 _token = token;
@@ -228,6 +239,11 @@ public partial class LanSaveUploadServer : RefCounted
                 var perIpCounts = new Dictionary<string, int>(StringComparer.Ordinal);
                 var perIpGate = new object();
                 _acceptTask = Task.Run(() => AcceptLoopAsync(listener, cts, perIpCounts, perIpGate));
+                if (loopbackListener != null)
+                {
+                    TcpListener lb = loopbackListener;
+                    _loopbackAcceptTask = Task.Run(() => AcceptLoopAsync(lb, cts, perIpCounts, perIpGate));
+                }
                 _watchdogTask = Task.Run(() => WatchdogLoopAsync(cts.Token));
 
                 List<(string Ip, string Source)> candidates = GetEffectiveLanCandidatesUnsafe();
@@ -259,6 +275,7 @@ public partial class LanSaveUploadServer : RefCounted
             {
                 StoppedServerResources res = DetachServerUnsafe();
                 try { listener?.Stop(); } catch { }
+                try { loopbackListener?.Stop(); } catch { }
                 _pendingDrainTask = ScheduleDrainAndDispose(res, _pendingDrainTask, disposeSemaphores: false);
                 string code = IsAccessDeniedSocketError(ex) ? "EACCES" : "SOCKET_ERROR";
                 LastError = code == "EACCES"
@@ -270,6 +287,7 @@ public partial class LanSaveUploadServer : RefCounted
             {
                 StoppedServerResources res = DetachServerUnsafe();
                 try { listener?.Stop(); } catch { }
+                try { loopbackListener?.Stop(); } catch { }
                 _pendingDrainTask = ScheduleDrainAndDispose(res, _pendingDrainTask, disposeSemaphores: false);
                 LastError = $"无法启动局域网上传服务: {PathRedactor.Redact(ex.Message)}";
                 return BuildStartFailureResult(LastError, "START_FAILED");
@@ -295,6 +313,7 @@ public partial class LanSaveUploadServer : RefCounted
     }
 
     private static bool TryBindBestListener(
+        IPAddress bindAddress,
         out TcpListener? listener,
         out int boundPort,
         out string errorCode,
@@ -309,7 +328,7 @@ public partial class LanSaveUploadServer : RefCounted
         for (int i = 0; i <= (ScanPortEnd - ScanPortStart) + 1; i++)
         {
             int candidatePort = i <= (ScanPortEnd - ScanPortStart) ? ScanPortStart + i : 0;
-            if (TryBindSinglePort(candidatePort, out TcpListener? cand, out SocketException? sockEx) && cand != null)
+            if (TryBindSinglePort(bindAddress, candidatePort, out TcpListener? cand, out SocketException? sockEx) && cand != null)
             {
                 listener = cand;
                 boundPort = ((IPEndPoint)cand.LocalEndpoint).Port;
@@ -334,46 +353,20 @@ public partial class LanSaveUploadServer : RefCounted
         return false;
     }
 
-    private static bool TryBindSinglePort(int port, out TcpListener? listener, out SocketException? socketError)
+    private static bool TryBindSinglePort(IPAddress bindAddress, int port, out TcpListener? listener, out SocketException? socketError)
     {
         listener = null;
         socketError = null;
 
-        TcpListener? dualCandidate = null;
-        try
-        {
-            dualCandidate = TcpListener.Create(port);
-            dualCandidate.Server.DualMode = true;
-            if (OperatingSystem.IsWindows())
-            {
-                dualCandidate.Server.ExclusiveAddressUse = true;
-            }
-            else
-            {
-                dualCandidate.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-            }
-            dualCandidate.Start();
-            listener = dualCandidate;
-            return true;
-        }
-        catch (SocketException ex)
-        {
-            try { dualCandidate?.Stop(); } catch { }
-            socketError = ex;
-            if (IsAccessDeniedSocketError(ex) || ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
-            {
-                return false;
-            }
-        }
-        catch (Exception ex) when (ex is PlatformNotSupportedException or NotSupportedException or InvalidOperationException)
-        {
-            try { dualCandidate?.Stop(); } catch { }
-        }
+        IPAddress effectiveBind = bindAddress.AddressFamily == AddressFamily.InterNetwork
+            && (IPAddress.IsLoopback(bindAddress) || LanPeerDiscoveryProtocol.IsRfc1918Ipv4(bindAddress))
+            ? bindAddress
+            : IPAddress.Loopback;
 
         TcpListener? v4Candidate = null;
         try
         {
-            v4Candidate = new TcpListener(IPAddress.Any, port);
+            v4Candidate = new TcpListener(effectiveBind, port);
             if (OperatingSystem.IsWindows())
             {
                 v4Candidate.Server.ExclusiveAddressUse = true;
@@ -459,7 +452,9 @@ public partial class LanSaveUploadServer : RefCounted
     {
         public CancellationTokenSource? Cts;
         public TcpListener? Listener;
+        public TcpListener? LoopbackListener;
         public Task? AcceptTask;
+        public Task? LoopbackAcceptTask;
         public Task? WatchdogTask;
         public TcpClient[] Clients = Array.Empty<TcpClient>();
         public Task[] ClientTasks = Array.Empty<Task>();
@@ -471,7 +466,9 @@ public partial class LanSaveUploadServer : RefCounted
         {
             Cts = _cts,
             Listener = _listener,
+            LoopbackListener = _loopbackListener,
             AcceptTask = _acceptTask,
+            LoopbackAcceptTask = _loopbackAcceptTask,
             WatchdogTask = _watchdogTask,
             Clients = new List<TcpClient>(_activeClients.Values).ToArray(),
             ClientTasks = new List<Task>(_clientTasks.Values).ToArray(),
@@ -479,7 +476,9 @@ public partial class LanSaveUploadServer : RefCounted
 
         _cts = null;
         _listener = null;
+        _loopbackListener = null;
         _acceptTask = null;
+        _loopbackAcceptTask = null;
         _watchdogTask = null;
         _port = 0;
         _token = "";
@@ -495,6 +494,10 @@ public partial class LanSaveUploadServer : RefCounted
         {
             try { res.Listener.Stop(); } catch { }
         }
+        if (res.LoopbackListener != null)
+        {
+            try { res.LoopbackListener.Stop(); } catch { }
+        }
         foreach (TcpClient c in res.Clients)
         {
             try { c.Close(); } catch { }
@@ -505,9 +508,10 @@ public partial class LanSaveUploadServer : RefCounted
 
     private Task ScheduleDrainAndDispose(StoppedServerResources res, Task priorDrainTask, bool disposeSemaphores)
     {
-        var toWait = new List<Task>(res.ClientTasks.Length + 3);
+        var toWait = new List<Task>(res.ClientTasks.Length + 4);
         if (!priorDrainTask.IsCompleted) toWait.Add(priorDrainTask);
         if (res.AcceptTask != null) toWait.Add(res.AcceptTask);
+        if (res.LoopbackAcceptTask != null) toWait.Add(res.LoopbackAcceptTask);
         if (res.WatchdogTask != null) toWait.Add(res.WatchdogTask);
         foreach (Task t in res.ClientTasks)
         {

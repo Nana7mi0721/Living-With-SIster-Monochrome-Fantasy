@@ -182,11 +182,12 @@ public sealed class LanAndStagingSecurityTests
         Assert.False(tracker.RegisterFailure("10.0.0.2").Locked);
         Assert.False(tracker.RegisterFailure("10.0.0.3").Locked);
         Assert.False(tracker.RegisterFailure("10.0.0.4").Locked);
-        AuthFailureResult globalLocked = tracker.RegisterFailure("10.0.0.5");
-        Assert.True(globalLocked.Locked);
-        Assert.Equal(1_000, globalLocked.RetryAfterMs);
+        AuthFailureResult globalThrottled = tracker.RegisterFailure("10.0.0.5");
+        Assert.True(globalThrottled.Locked);
+        Assert.Equal(1_000, globalThrottled.RetryAfterMs);
+        Assert.False(tracker.IsLocked("10.0.0.6"));
 
-        // RegisterFailure must reset an expired global lockout without a prior RemainingLockoutMs call.
+        // Sliding window decay clears prior failures without needing a separate global lock reset.
         now += 1_001;
         AuthFailureResult afterExpiry = tracker.RegisterFailure("10.0.0.6");
         Assert.False(afterExpiry.Locked);
@@ -204,6 +205,19 @@ public sealed class LanAndStagingSecurityTests
             Assert.True(capTracker.TrackedClientCount <= AuthFailureTracker.MaxTrackedClients);
         }
         Assert.Equal(AuthFailureTracker.MaxTrackedClients, capTracker.TrackedClientCount);
+
+        // When all tracked slots hold active lockouts, unknown IPs receive transient backoff without evicting active locks.
+        var fullLockTracker = new AuthFailureTracker(perClientThreshold: 1, globalThreshold: 100_000, lockoutMs: 30_000, nowMs: () => now);
+        for (int i = 0; i < AuthFailureTracker.MaxTrackedClients; i++)
+        {
+            Assert.True(fullLockTracker.RegisterFailure($"10.1.{i / 256}.{i % 256}").Locked);
+        }
+        AuthFailureResult overflow = fullLockTracker.RegisterFailure("10.99.99.99");
+        Assert.True(overflow.Locked);
+        Assert.Equal(AuthFailureTracker.TableFullBackoffMs, overflow.RetryAfterMs);
+        Assert.True(fullLockTracker.IsLocked("10.1.0.0"));
+        Assert.False(fullLockTracker.IsLocked("10.99.99.99"));
+        Assert.Equal(AuthFailureTracker.MaxTrackedClients, fullLockTracker.TrackedClientCount);
     }
 
     [Fact]
@@ -234,11 +248,10 @@ public sealed class LanAndStagingSecurityTests
             }
         }
 
-        Assert.True(tracker.IsLocked("10.0.0.4"));
-        Assert.Equal(60_000, tracker.RemainingLockoutMs("10.0.0.4"));
+        Assert.False(tracker.IsLocked("10.0.0.4"));
         AuthFailureResult fourthAttempt = tracker.RegisterFailure("10.0.0.4");
         Assert.True(fourthAttempt.Locked);
-        Assert.Equal(60_000, fourthAttempt.RetryAfterMs);
+        Assert.Equal(AuthFailureTracker.GlobalThrottleMs, fourthAttempt.RetryAfterMs);
     }
 
     [Fact]
@@ -592,8 +605,8 @@ public sealed class LanAndStagingSecurityTests
         }
         AuthFailureResult burstLocked = tracker.RegisterFailure("10.0.2.4");
         Assert.True(burstLocked.Locked);
-        Assert.Equal(10_000, burstLocked.RetryAfterMs);
-        Assert.True(tracker.IsLocked("10.0.2.99"));
+        Assert.Equal(AuthFailureTracker.GlobalThrottleMs, burstLocked.RetryAfterMs);
+        Assert.False(tracker.IsLocked("10.0.2.99"));
     }
 
     [Theory]

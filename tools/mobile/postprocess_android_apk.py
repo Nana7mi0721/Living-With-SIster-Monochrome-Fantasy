@@ -277,13 +277,44 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--keep-work", action="store_true")
     args = parser.parse_args(argv)
 
-    ks_pass = args.ks_pass if args.ks_pass is not None else os.environ.get("LWSMF_ANDROID_KS_PASS")
+    def _read_secret_file(env_name: str) -> str:
+        raw_path = os.environ.get(env_name, "").strip()
+        if not raw_path:
+            return ""
+        secret_path = Path(raw_path).expanduser()
+        if not secret_path.is_file():
+            fail(f"{env_name} does not point to a readable file: {secret_path}")
+        if os.name != "nt":
+            mode = secret_path.stat().st_mode & 0o777
+            if (mode & 0o077) != 0:
+                fail(f"{env_name} file permissions too broad ({oct(mode)}); require 0600")
+        return secret_path.read_text(encoding="utf-8").rstrip("\r\n")
+
+    if not args.debug_keystore and (args.ks_pass is not None or args.key_pass is not None):
+        fail("--ks-pass / --key-pass CLI flags are disabled without --debug-keystore; use LWSMF_KS_PASS / LWSMF_ANDROID_KS_PASS or *_FILE")
+    ks_pass = (
+        args.ks_pass
+        if args.ks_pass is not None
+        else (
+            os.environ.get("LWSMF_KS_PASS")
+            or os.environ.get("LWSMF_ANDROID_KS_PASS")
+            or _read_secret_file("LWSMF_KS_PASS_FILE")
+        )
+    )
     if not ks_pass:
         if args.debug_keystore:
             ks_pass = "android"
         else:
-            fail("keystore password is required; set LWSMF_ANDROID_KS_PASS or pass --debug-keystore for debug signing")
-    key_pass = args.key_pass if args.key_pass is not None else os.environ.get("LWSMF_ANDROID_KEY_PASS")
+            fail("keystore password is required; set LWSMF_KS_PASS / LWSMF_ANDROID_KS_PASS or pass --debug-keystore for debug signing")
+    key_pass = (
+        args.key_pass
+        if args.key_pass is not None
+        else (
+            os.environ.get("LWSMF_KEY_PASS")
+            or os.environ.get("LWSMF_ANDROID_KEY_PASS")
+            or _read_secret_file("LWSMF_KEY_PASS_FILE")
+        )
+    )
     if key_pass == "":
         key_pass = None
 

@@ -135,7 +135,7 @@ public partial class LanPeerDiscovery : RefCounted
             _saveCount = Math.Max(0, saveCount);
             _targetUdpPort = udpPort is >= 1 and <= 65535 ? udpPort : LanPeerDiscoveryProtocol.DiscoveryPort;
 
-            if (!TryCreateBoundUdpClient(_targetUdpPort, out UdpClient? client, out int actualPort, out string bindErr)
+            if (!TryCreateBoundUdpClient(_targetUdpPort, _allowLoopbackForTesting, out UdpClient? client, out int actualPort, out string bindErr)
                 || client == null)
             {
                 LastError = bindErr;
@@ -364,11 +364,14 @@ public partial class LanPeerDiscovery : RefCounted
         base.Dispose(disposing);
     }
 
-    private static bool TryCreateBoundUdpClient(int preferredPort, out UdpClient? client, out int boundPort, out string error)
+    private static bool TryCreateBoundUdpClient(int preferredPort, bool allowLoopbackForTesting, out UdpClient? client, out int boundPort, out string error)
     {
         client = null;
         boundPort = 0;
         error = "";
+        IPAddress bindAddr = allowLoopbackForTesting
+            ? IPAddress.Loopback
+            : LanSaveUploadServer.ResolvePreferredPrivateBindAddress();
 
         foreach (int candidatePort in new[] { preferredPort, 0 })
         {
@@ -381,7 +384,7 @@ public partial class LanPeerDiscovery : RefCounted
                 catch (SocketException) { }
                 catch (PlatformNotSupportedException) { }
                 udp.EnableBroadcast = true;
-                udp.Client.Bind(new IPEndPoint(IPAddress.Any, candidatePort));
+                udp.Client.Bind(new IPEndPoint(bindAddr, candidatePort));
                 boundPort = ((IPEndPoint)udp.Client.LocalEndPoint!).Port;
                 client = udp;
                 return true;

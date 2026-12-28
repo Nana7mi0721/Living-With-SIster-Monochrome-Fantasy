@@ -404,7 +404,7 @@ public sealed class R24WsvSaveAdapterTests
         byte[] dupGz = R24WsvSaveAdapter.CompressGzip(Encoding.UTF8.GetBytes(dupSlotPkg));
         string dupCrc = R24WsvSaveAdapter.ComputeCrc32Hex(dupGz);
         Assert.False(R24WsvSaveAdapter.ParseB1($"WOLFSAVE-B1 2 {dupCrc} {Convert.ToBase64String(dupGz)}", out _, out string dupErr));
-        Assert.Contains("count mismatch", dupErr, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("duplicate", dupErr, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

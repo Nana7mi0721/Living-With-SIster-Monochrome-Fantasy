@@ -359,7 +359,7 @@ class TestSaveImport(unittest.TestCase):
             ])
             stderr_cli = io.StringIO()
             with contextlib.redirect_stderr(stderr_cli):
-                self.assertEqual(save.run(args), 0)
+                self.assertEqual(save.run(args), 1)
             self.assertIn("checksum mismatch", stderr_cli.getvalue())
             with open(os.path.join(reports_dir, "save_import.json"), encoding="utf-8") as f:
                 report = json.load(f)
@@ -416,7 +416,7 @@ class TestSaveImport(unittest.TestCase):
             game_bad = os.path.join(tmp, "Game_bad.dat")
             with open(game_bad, "wb") as f:
                 f.write(database.GAME_MAGIC + b"\x55" + struct.pack("<I", 0x7FFFFFFF))
-            with self.assertRaises(WolfEof):
+            with self.assertRaises(ValueError):
                 database.parse_game_dat(game_bad)
 
             tile_bad = os.path.join(tmp, "Tile_bad.dat")
@@ -428,7 +428,7 @@ class TestSaveImport(unittest.TestCase):
                     + bytes([database.TILE_VERSION_210])
                     + struct.pack("<I", 0x7FFFFFFF)
                 )
-            with self.assertRaises(WolfEof):
+            with self.assertRaises(ValueError):
                 database.parse_tileset_file(tile_bad)
 
             maptree_bad = os.path.join(tmp, "MapTree_bad.dat")
@@ -438,7 +438,7 @@ class TestSaveImport(unittest.TestCase):
                     + bytes([database.MAPTREE_VERSION])
                     + struct.pack("<I", 0x7FFFFFFF)
                 )
-            with self.assertRaises(WolfEof):
+            with self.assertRaises(ValueError):
                 database.parse_maptree_file(maptree_bad)
 
     def test_wolf_08e_truncated_trailer_is_rejected_fail_closed(self):

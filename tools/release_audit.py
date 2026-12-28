@@ -240,6 +240,10 @@ def audit(
                 continue
         stats["assets"] += 1
 
+    forbidden_dist_suffixes = (
+        ".sav", ".sav.prev", ".wolf", ".keystore", ".jks",
+        ".p12", ".pfx", ".pem", ".key", ".bak", ".tmp",
+    )
     dist_text_exts = {
         ".txt", ".md", ".json", ".cfg", ".ini", ".bat", ".sh",
         ".ps1", ".log", ".xml", ".yml", ".yaml", ".csv",
@@ -249,8 +253,11 @@ def audit(
         if path.is_file():
             stats["files"] += 1
             stats["bytes"] += path.stat().st_size
+            rel_label = path.relative_to(dist).as_posix()
+            low_name = path.name.lower()
+            if any(low_name.endswith(sfx) for sfx in forbidden_dist_suffixes):
+                errors.append(f"forbidden file extension in dist: {rel_label}")
             if path.suffix.lower() in dist_text_exts:
-                rel_label = path.relative_to(dist).as_posix()
                 _scan_text_privacy(path, rel_label, errors, local_patterns)
 
     prog_path = dist / "game_data/programs.json"
@@ -367,6 +374,26 @@ def repo_scan(repo_root: Path) -> list[str]:
             candidates.append(rel)
 
     exclude_prefixes = ("docs/vendor/", "docs/review/", "docs/archive/")
+    forbidden_repo_suffixes = (
+        ".sav", ".sav.prev", ".wolf", ".keystore", ".jks", ".p12", ".pfx", ".pem", ".key",
+    )
+    sensitive_dirs = (
+        repo_root / "dist",
+        repo_root / "godot/mobile_data",
+        repo_root / "docs/vendor",
+        repo_root / "docs/review",
+        repo_root / "docs/archive",
+    )
+    for base_dir in sensitive_dirs:
+        if not base_dir.is_dir():
+            continue
+        for sp in sorted(base_dir.rglob("*")):
+            if not sp.is_file():
+                continue
+            low_name = sp.name.lower()
+            if any(low_name.endswith(sfx) for sfx in forbidden_repo_suffixes):
+                rel_sp = sp.relative_to(repo_root).as_posix()
+                errors.append(f"forbidden secret or copyrighted archive file: {rel_sp}")
     exclude_files = {"tools/local_privacy_patterns.txt", "tools/local.env.sh"}
     text_exts = {
         ".cs", ".gd", ".py", ".sh", ".ps1", ".cfg", ".godot", ".csproj",

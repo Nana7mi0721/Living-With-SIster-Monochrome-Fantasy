@@ -4,15 +4,20 @@ using System.Collections.Generic;
 namespace Lwsmf.Core;
 
 /// <summary>
-/// Thread-safe consecutive authentication failure tracker with per-client and global lockout windows.
+/// Thread-safe consecutive authentication failure tracker using per-client exponential backoff
+/// and a high-threshold global sliding-window throttle that never hard-locks innocent clients.
 /// </summary>
 public sealed class AuthFailureTracker
 {
     public const int MaxTrackedClients = 1024;
+    public const int MaxBackoffMultiplier = 8;
+    public const long TableFullBackoffMs = 5_000;
+    public const long GlobalThrottleMs = 2_000;
 
     private sealed class ClientState
     {
         public int ConsecutiveFailures;
+        public int LockoutTier;
         public bool HasLock;
         public long LockedUntilMs;
         public long LastSeenMs;
@@ -28,8 +33,6 @@ public sealed class AuthFailureTracker
     private readonly long _globalWindowMs;
     private readonly Queue<long> _globalFailureTimestamps = new();
     private int _globalFailures;
-    private bool _hasGlobalLock;
-    private long _globalLockedUntilMs;
     private long _nextSequence;
 
     public AuthFailureTracker(
@@ -65,22 +68,7 @@ public sealed class AuthFailureTracker
         string key = clientKey ?? "";
         lock (_gate)
         {
-            if (_hasGlobalLock)
-            {
-                if (_globalLockedUntilMs > now)
-                {
-                    return _globalLockedUntilMs - now;
-                }
-                _hasGlobalLock = false;
-                _globalLockedUntilMs = 0;
-                _globalFailureTimestamps.Clear();
-                _globalFailures = 0;
-            }
-            else
-            {
-                PruneGlobalFailuresLocked(now);
-            }
-
+            PruneGlobalFailuresLocked(now);
             if (!_clients.TryGetValue(key, out ClientState? state))
             {
                 return 0;
@@ -91,7 +79,9 @@ public sealed class AuthFailureTracker
                 {
                     return state.LockedUntilMs - now;
                 }
-                _clients.Remove(key);
+                state.HasLock = false;
+                state.LockedUntilMs = 0;
+                state.ConsecutiveFailures = 0;
             }
             return 0;
         }
@@ -103,21 +93,7 @@ public sealed class AuthFailureTracker
         string key = clientKey ?? "";
         lock (_gate)
         {
-            if (_hasGlobalLock)
-            {
-                if (_globalLockedUntilMs > now)
-                {
-                    return new AuthFailureResult(true, _globalLockedUntilMs - now, 0, _globalFailures);
-                }
-                _hasGlobalLock = false;
-                _globalLockedUntilMs = 0;
-                _globalFailureTimestamps.Clear();
-                _globalFailures = 0;
-            }
-            else
-            {
-                PruneGlobalFailuresLocked(now);
-            }
+            PruneGlobalFailuresLocked(now);
 
             if (_clients.TryGetValue(key, out ClientState? state))
             {
@@ -136,9 +112,12 @@ public sealed class AuthFailureTracker
             }
             else
             {
-                if (_clients.Count >= MaxTrackedClients)
+                if (_clients.Count >= MaxTrackedClients && !TryEvictExpiredOrUnlockedClientLocked(now))
                 {
-                    EvictExpiredOrOldestClientLocked(now);
+                    _globalFailureTimestamps.Enqueue(now);
+                    _globalFailures = _globalFailureTimestamps.Count;
+                    long fullRetryMs = Math.Min(_lockoutMs, TableFullBackoffMs);
+                    return new AuthFailureResult(true, fullRetryMs, 1, _globalFailures);
                 }
                 state = new ClientState();
                 _clients[key] = state;
@@ -149,24 +128,26 @@ public sealed class AuthFailureTracker
             state.ConsecutiveFailures++;
             _globalFailureTimestamps.Enqueue(now);
             _globalFailures = _globalFailureTimestamps.Count;
+
             bool locked = false;
+            long retryAfterMs = 0;
             if (state.ConsecutiveFailures >= _perClientThreshold)
             {
+                int mult = 1 << Math.Min(state.LockoutTier, 3);
+                long duration = _lockoutMs * Math.Min(mult, MaxBackoffMultiplier);
+                state.LockoutTier = Math.Min(state.LockoutTier + 1, 3);
                 state.HasLock = true;
-                state.LockedUntilMs = now + _lockoutMs;
+                state.LockedUntilMs = now + duration;
                 locked = true;
+                retryAfterMs = duration;
             }
-            if (_globalFailures >= _globalThreshold)
+            else if (_globalFailures >= _globalThreshold)
             {
-                _hasGlobalLock = true;
-                _globalLockedUntilMs = now + _lockoutMs;
+                // Apply a short transient throttle only to failing requests instead of hard-locking all clients.
                 locked = true;
+                retryAfterMs = Math.Min(_lockoutMs, GlobalThrottleMs);
             }
-            return new AuthFailureResult(
-                locked,
-                locked ? _lockoutMs : 0,
-                state.ConsecutiveFailures,
-                _globalFailures);
+            return new AuthFailureResult(locked, retryAfterMs, state.ConsecutiveFailures, _globalFailures);
         }
     }
 
@@ -179,15 +160,12 @@ public sealed class AuthFailureTracker
         _globalFailures = _globalFailureTimestamps.Count;
     }
 
-    private void EvictExpiredOrOldestClientLocked(long now)
+    private bool TryEvictExpiredOrUnlockedClientLocked(long now)
     {
         List<string>? expiredKeys = null;
         string? oldestUnlockedKey = null;
         long oldestUnlockedTime = long.MaxValue;
         long oldestUnlockedSeq = long.MaxValue;
-        string? oldestOverallKey = null;
-        long oldestOverallTime = long.MaxValue;
-        long oldestOverallSeq = long.MaxValue;
 
         foreach (KeyValuePair<string, ClientState> kv in _clients)
         {
@@ -201,21 +179,13 @@ public sealed class AuthFailureTracker
                 continue;
             }
 
-            if ((!entry.HasLock || entry.LockedUntilMs <= now)
+            if (!entry.HasLock
                 && (entry.LastSeenMs < oldestUnlockedTime
                     || (entry.LastSeenMs == oldestUnlockedTime && entry.Sequence < oldestUnlockedSeq)))
             {
                 oldestUnlockedKey = kv.Key;
                 oldestUnlockedTime = entry.LastSeenMs;
                 oldestUnlockedSeq = entry.Sequence;
-            }
-
-            if (entry.LastSeenMs < oldestOverallTime
-                || (entry.LastSeenMs == oldestOverallTime && entry.Sequence < oldestOverallSeq))
-            {
-                oldestOverallKey = kv.Key;
-                oldestOverallTime = entry.LastSeenMs;
-                oldestOverallSeq = entry.Sequence;
             }
         }
 
@@ -227,21 +197,23 @@ public sealed class AuthFailureTracker
             }
         }
 
-        if (_clients.Count >= MaxTrackedClients)
+        if (_clients.Count < MaxTrackedClients)
+            return true;
+
+        if (oldestUnlockedKey != null)
         {
-            string? evictKey = oldestUnlockedKey ?? oldestOverallKey;
-            if (evictKey != null)
-            {
-                _clients.Remove(evictKey);
-            }
+            _clients.Remove(oldestUnlockedKey);
+            return true;
         }
+
+        // Preserve every active locked client entry when the table is full of active lockouts.
+        return false;
     }
 
     public void Reset(string clientKey)
     {
         lock (_gate)
         {
-            // Only clear the authenticating client's counter; never lift a global brute-force lock.
             _clients.Remove(clientKey ?? "");
         }
     }
@@ -253,8 +225,6 @@ public sealed class AuthFailureTracker
             _clients.Clear();
             _globalFailureTimestamps.Clear();
             _globalFailures = 0;
-            _hasGlobalLock = false;
-            _globalLockedUntilMs = 0;
         }
     }
 
@@ -265,17 +235,7 @@ public sealed class AuthFailureTracker
             long now = _nowMs();
             lock (_gate)
             {
-                if (_hasGlobalLock && _globalLockedUntilMs <= now)
-                {
-                    _hasGlobalLock = false;
-                    _globalLockedUntilMs = 0;
-                    _globalFailureTimestamps.Clear();
-                    _globalFailures = 0;
-                }
-                else if (!_hasGlobalLock)
-                {
-                    PruneGlobalFailuresLocked(now);
-                }
+                PruneGlobalFailuresLocked(now);
                 return _globalFailures;
             }
         }

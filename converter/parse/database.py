@@ -32,6 +32,13 @@ def parse_game_dat(path: str) -> tuple[dict, list]:
     with open(path, "rb") as f:
         data = f.read()
     r = Reader(data)
+    try:
+        return _parse_game_dat_inner(r)
+    except WolfEof as exc:
+        raise ValueError(f"{path} truncated: {exc}") from exc
+
+
+def _parse_game_dat_inner(r: Reader) -> tuple[dict, list]:
     magic = r.take(len(GAME_MAGIC))
     if magic != GAME_MAGIC:
         raise ValueError(f"Game.dat bad magic: {magic!r}")
@@ -46,10 +53,14 @@ def parse_game_dat(path: str) -> tuple[dict, list]:
     u16_settings = [r.u16() for _ in range(u16_len)]
     random_a = r.u32()
     random_b = r.u32()
+    if r.remaining() < 1:
+        raise ValueError("Game.dat truncated before footer")
     static_randoms = list(r.take(r.remaining() - 1))
     footer = r.u8()
     if footer != GAME_FOOTER:
         raise ValueError(f"Game.dat bad footer: 0x{footer:02X}")
+    if not r.at_end():
+        raise ValueError(f"Game.dat trailing bytes after footer: {r.remaining()}")
     return {
         "version_header": version_header,
         "u8_settings": u8_settings,
@@ -66,6 +77,13 @@ def parse_database_file(path: str) -> tuple[dict, list]:
     with open(path, "rb") as f:
         data = f.read()
     r = Reader(data)
+    try:
+        return _parse_database_inner(path, r)
+    except WolfEof as exc:
+        raise ValueError(f"{path} truncated: {exc}") from exc
+
+
+def _parse_database_inner(path: str, r: Reader) -> tuple[dict, list]:
     magic = r.take(len(DB_MAGIC))
     if magic != DB_MAGIC:
         raise ValueError(f"{path} bad magic: {magic!r}")
@@ -111,7 +129,7 @@ def parse_database_file(path: str) -> tuple[dict, list]:
                 fields.append({"kind": "absent", "index": raw, "raw": raw})
 
         row_count = r.u32()
-        num_cols = sum(1 for f in fields if f["kind"] != "str")
+        num_cols = sum(1 for f in fields if f["kind"] == "num")
         str_cols = sum(1 for f in fields if f["kind"] == "str")
         if field_count == 0:
             total_zero_field_rows += row_count
@@ -144,6 +162,8 @@ def parse_database_file(path: str) -> tuple[dict, list]:
     footer = r.u8()
     if footer != DB_FOOTER:
         raise ValueError(f"{path} bad footer: 0x{footer:02X}")
+    if not r.at_end():
+        raise ValueError(f"{path} trailing bytes after footer: {r.remaining()}")
 
     return {
         "version": version,
@@ -156,6 +176,13 @@ def parse_tileset_file(path: str) -> tuple[list, list]:
     with open(path, "rb") as f:
         data = f.read()
     r = Reader(data)
+    try:
+        return _parse_tileset_inner(path, r)
+    except WolfEof as exc:
+        raise ValueError(f"{path} truncated: {exc}") from exc
+
+
+def _parse_tileset_inner(path: str, r: Reader) -> tuple[list, list]:
     magic = r.take(len(TILE_MAGIC))
     if magic != TILE_MAGIC:
         raise ValueError(f"{path} bad magic: {magic!r}")
@@ -199,6 +226,8 @@ def parse_tileset_file(path: str) -> tuple[list, list]:
     footer = r.u8()
     if footer != TILE_FOOTER:
         raise ValueError(f"{path} bad footer: 0x{footer:02X}")
+    if not r.at_end():
+        raise ValueError(f"{path} trailing bytes after footer: {r.remaining()}")
 
     return tilesets, r.warnings
 
@@ -207,6 +236,13 @@ def parse_maptree_file(path: str) -> tuple[dict, list]:
     with open(path, "rb") as f:
         data = f.read()
     r = Reader(data)
+    try:
+        return _parse_maptree_inner(path, r)
+    except WolfEof as exc:
+        raise ValueError(f"{path} truncated: {exc}") from exc
+
+
+def _parse_maptree_inner(path: str, r: Reader) -> tuple[dict, list]:
     pad = r.take(10)
     if pad != MAPTREE_MAGIC:
         raise ValueError(f"{path} bad header pad")
@@ -222,6 +258,8 @@ def parse_maptree_file(path: str) -> tuple[dict, list]:
     footer = r.u8()
     if footer != MAPTREE_FOOTER:
         raise ValueError(f"{path} bad footer: 0x{footer:02X}")
+    if not r.at_end():
+        raise ValueError(f"{path} trailing bytes after footer: {r.remaining()}")
     return {
         "version": version,
         "entry_count": entry_count,

@@ -29,7 +29,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Validate package version input
         env:
@@ -42,7 +42,7 @@ jobs:
           fi
 
       - name: Setup .NET 8 SDK and iOS workload
-        uses: actions/setup-dotnet@v5
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         with:
           dotnet-version: '8.0.x'
 
@@ -82,7 +82,7 @@ jobs:
 
       - name: Restore custom iOS 2D/GLES3+Mono template cache
         id: custom-ios-tpl
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: dist/templates/ios
           key: custom-tpl-${{ env.GODOT_RELEASE }}-ios-arm64-${{ hashFiles('tools/templates/build_custom_template.py', 'tools/templates/custom_2d_mono.py') }}
@@ -155,17 +155,24 @@ jobs:
           artifact_run_id = None
           artifact_digest = ""
           artifact_head_sha = ""
+          expected_sha_pin = os.environ.get("LWSMF_TEMPLATE_HEAD_SHA", "").strip().lower()
           for run in runs:
               run_id = run.get("id")
               head_branch = str(run.get("head_branch") or "")
+              head_sha = str(run.get("head_sha") or "").strip().lower()
               if not run_id or head_branch not in ("main", "master"):
+                  continue
+              if expected_sha_pin and head_sha != expected_sha_pin:
+                  continue
+              if len(head_sha) != 40 or any(c not in "0123456789abcdef" for c in head_sha):
                   continue
               conclusion = str(run.get("conclusion") or "")
               if conclusion != "success":
-                  # Allow a partial multi-platform run only if the iOS build job itself succeeded.
+                  # Allow a partial multi-platform run only if the exact iOS template build job succeeded.
                   jobs = get_json(f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/jobs?per_page=20").get("jobs") or []
                   ios_ok = any(
-                      "ios" in str(j.get("name") or "").lower() and str(j.get("conclusion") or "") == "success"
+                      str(j.get("name") or "") == "Build iOS arm64 2D/GLES3+Mono Template"
+                      and str(j.get("conclusion") or "") == "success"
                       for j in jobs
                   )
                   if not ios_ok:
@@ -176,7 +183,7 @@ jobs:
                       artifact_url = str(art.get("archive_download_url") or "")
                       artifact_run_id = run_id
                       artifact_digest = str(art.get("digest") or "").strip()
-                      artifact_head_sha = str(run.get("head_sha") or "").strip()
+                      artifact_head_sha = head_sha
                       break
               if artifact_url:
                   break
@@ -194,17 +201,18 @@ jobs:
               with opener.open(req, timeout=300) as resp, tmp_zip.open("wb") as out_fh:
                   shutil.copyfileobj(resp, out_fh, length=1024 * 1024)
 
-              if artifact_digest:
-                  if not artifact_digest.lower().startswith("sha256:"):
-                      raise SystemExit(f"unsupported fallback artifact digest algorithm: {artifact_digest}")
-                  expected_sha = artifact_digest.split(":", 1)[1].strip().lower()
-                  if len(expected_sha) != 64 or any(c not in "0123456789abcdef" for c in expected_sha):
-                      raise SystemExit(f"invalid fallback artifact digest format: {artifact_digest}")
-                  actual_sha = file_sha256(tmp_zip)
-                  if actual_sha != expected_sha:
-                      raise SystemExit(
-                          f"fallback artifact digest mismatch: expected={expected_sha} actual={actual_sha}"
-                      )
+              if not artifact_digest:
+                  raise SystemExit("fallback artifact digest is missing (fail-closed)")
+              if not artifact_digest.lower().startswith("sha256:"):
+                  raise SystemExit(f"unsupported fallback artifact digest algorithm: {artifact_digest}")
+              expected_sha = artifact_digest.split(":", 1)[1].strip().lower()
+              if len(expected_sha) != 64 or any(c not in "0123456789abcdef" for c in expected_sha):
+                  raise SystemExit(f"invalid fallback artifact digest format: {artifact_digest}")
+              actual_sha = file_sha256(tmp_zip)
+              if actual_sha != expected_sha:
+                  raise SystemExit(
+                      f"fallback artifact digest mismatch: expected={expected_sha} actual={actual_sha}"
+                  )
 
               with zipfile.ZipFile(tmp_zip, "r") as zf:
                   if "ios.zip" not in zf.namelist():
@@ -224,7 +232,7 @@ jobs:
           print(
               f"IOS_TEMPLATE_ARTIFACT_FALLBACK_OK run_id={artifact_run_id} "
               f"head_sha={artifact_head_sha or 'unknown'} bytes={target.stat().st_size} "
-              f"digest={'verified' if artifact_digest else 'absent'}"
+              f"digest=verified"
           )
           gh_out = os.environ.get("GITHUB_OUTPUT", "").strip()
           if gh_out and artifact_head_sha:
@@ -295,7 +303,7 @@ jobs:
           bash tools/package_ios.sh "${ARGS[@]}"
 
       - name: Upload engine-only IPA artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: LWSMF-${{ inputs.version }}-ios-arm64
           path: |
