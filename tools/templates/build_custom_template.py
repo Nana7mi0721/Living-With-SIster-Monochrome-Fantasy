@@ -78,12 +78,12 @@ def verify_android_modules(header: str) -> None:
 
 def find_built_binary(bin_dir: Path, platform_name: str) -> Path:
     if platform_name == "windows":
-        patterns = ("godot.windows.template_release.x86_64*.exe", "*windows*template_release*x86_64*.exe")
+        patterns = ("*windows*template_release*x86_64*.mono*.exe", "*windows*template_release*x86_64*.exe")
     elif platform_name == "android":
         # Godot's generateGodotMonoTemplates outputs android_monoRelease.apk when module_mono_enabled=yes.
-        patterns = ("android_monoRelease.apk", "android_release.apk", "android_mono*Release*.apk", "*android*release*.apk")
+        patterns = ("android_mono*Release*.apk", "android_release.apk", "*android*release*.apk")
     elif platform_name == "ios":
-        patterns = ("libgodot.ios.template_release.arm64*.a", "*ios*template_release*arm64*.a")
+        patterns = ("*ios*template_release*arm64*.mono*.a", "*ios*template_release*arm64*.a")
     else:
         raise ValueError(f"unsupported platform: {platform_name}")
 
@@ -93,6 +93,8 @@ def find_built_binary(bin_dir: Path, platform_name: str) -> Path:
             for p in bin_dir.glob(pat)
             if p.is_file() and ".console." not in p.name and "-unsigned." not in p.name
         )
+        if len(matches) > 1:
+            raise RuntimeError(f"Ambiguous {platform_name} templates: {', '.join(p.name for p in matches)}")
         if matches:
             return matches[0]
     existing = sorted(p.name for p in bin_dir.iterdir()) if bin_dir.is_dir() else []

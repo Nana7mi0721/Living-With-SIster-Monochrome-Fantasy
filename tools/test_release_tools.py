@@ -80,6 +80,7 @@ class ReleaseToolsTest(unittest.TestCase):
         self.assertIn("permissions:\n  contents: read", ci_text)
         self.assertIn("python -m compileall -q tools converter oracle", ci_text)
         self.assertIn("find tools -name '*.sh' -exec bash -n {} +", ci_text)
+        self.assertIn('{ yes || true; } | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null', ci_text)
         self.assertIn("pillow==", ci_text)
         self.assertIn("numpy==", ci_text)
 
@@ -513,6 +514,57 @@ class ReleaseToolsTest(unittest.TestCase):
             with mock.patch.object(Path, "is_symlink", autospec=True, side_effect=fake_symlink):
                 sym_errs = release_verify.verify_sha256_manifest(manifest, root)
             self.assertTrue(any("symlink" in e for e in sym_errs), sym_errs)
+
+    def test_android_packaging_preserves_existing_mobile_data(self) -> None:
+        from tools.release import android_packager
+
+        for flags, failure, expected in (
+            (["--dry-run"], None, 0),
+            (["--build-android-plugin"], None, 0),
+            ([], RuntimeError("preflight failed"), 1),
+            ([], None, 1),
+        ):
+            with self.subTest(flags=flags, failure=failure), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                marker = root / "godot/mobile_data/keep"
+                marker.parent.mkdir(parents=True)
+                marker.write_bytes(b"original")
+                (root / "media.pak").touch()
+                args = android_packager.parse_args([*flags, "--media-pak", "media.pak"])
+                run_step = mock.Mock(side_effect=failure)
+                with mock.patch("builtins.print"), mock.patch.multiple(
+                    android_packager,
+                    resolve_godot_bin=mock.Mock(return_value="godot"),
+                    resolve_dotnet_bin=mock.Mock(return_value="dotnet"),
+                    find_gradle_java_home=mock.Mock(return_value=None),
+                    _build_android_importer_plugin=mock.Mock(),
+                    run_step=run_step,
+                ):
+                    self.assertEqual(android_packager.package_android(args, root), expected)
+                self.assertFalse(any("stage" in call.args[0] for call in run_step.call_args_list))
+                self.assertEqual(marker.read_bytes(), b"original")
+
+    def test_temp_solution_removes_only_generated_files(self) -> None:
+        from tools.release import common
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sln = root / "godot/Lwsmf.sln"
+            sln.parent.mkdir()
+            slnx = sln.with_suffix(".slnx")
+            slnx.write_bytes(b"original")
+
+            def create_solution(cmd, **kwargs):
+                if cmd[1] == "new":
+                    sln.touch()
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch.object(common.subprocess, "run", side_effect=create_solution):
+                with common.temp_solution(root, "dotnet") as solution:
+                    self.assertEqual(solution, sln)
+                    self.assertTrue(sln.is_file())
+            self.assertFalse(sln.exists())
+            self.assertEqual(slnx.read_bytes(), b"original")
 
     def test_release_common_atomic_writes_and_template_dir_fallback(self) -> None:
         from tools.release import common as release_common

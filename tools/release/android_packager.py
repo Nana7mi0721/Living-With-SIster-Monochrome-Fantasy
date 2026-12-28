@@ -564,6 +564,7 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
 
     tag = f"{os.getpid()}.{uuid.uuid4().hex[:8]}"
     stage_dir = repo_root / "godot/mobile_data"
+    mobile_data_staged = False
     preset_file = repo_root / "godot/export_presets.cfg"
     project_file = repo_root / "godot/project.godot"
     plugin_dir = repo_root / "godot/addons/lwsmf_android_importer"
@@ -690,6 +691,11 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
             stage_cmd.extend(["--font", str(font_path)])
         if brotli:
             stage_cmd.append("--brotli")
+        try:
+            stage_dir.mkdir()
+        except FileExistsError as exc:
+            raise RuntimeError("Refusing to replace existing godot/mobile_data") from exc
+        mobile_data_staged = True
         run_step(stage_cmd, cwd=repo_root, env=env)
 
         print("== preparing Android icons ==", flush=True)
@@ -984,7 +990,8 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
         print(f"ERROR: {exc}", file=sys.stderr, flush=True)
         return 1
     finally:
-        shutil.rmtree(stage_dir, ignore_errors=True)
+        if mobile_data_staged:
+            shutil.rmtree(stage_dir, ignore_errors=True)
         shutil.rmtree(android_build_stage, ignore_errors=True)
         if android_build_bak.is_dir():
             stale_dir = android_build_dir.with_name(f".{android_build_dir.name}.stale.{tag}")

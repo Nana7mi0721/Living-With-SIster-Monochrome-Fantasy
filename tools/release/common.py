@@ -565,8 +565,12 @@ def temp_solution(repo_root: Path, dotnet_bin: str, env: dict[str, str] | None =
     godot_dir = repo_root / "godot"
     sln = godot_dir / "Lwsmf.sln"
     slnx = godot_dir / "Lwsmf.slnx"
-    created = False
-    if not sln.is_file():
+    if sln.is_file():
+        yield sln
+        return
+
+    cleanup = [path for path in (sln, slnx) if not path.exists()]
+    try:
         print("== creating temporary solution for Godot .NET export ==", flush=True)
         rc = subprocess.run(
             [dotnet_bin, "new", "sln", "--format", "sln", "--name", "Lwsmf", "--output", str(godot_dir)],
@@ -581,13 +585,13 @@ def temp_solution(repo_root: Path, dotnet_bin: str, env: dict[str, str] | None =
                 [dotnet_bin, "new", "sln", "--name", "Lwsmf", "--output", str(godot_dir)],
                 env=env,
             )
-        created = True
+        cleanup = [path for path in cleanup if path.is_file()]
         run_step([dotnet_bin, "sln", str(sln), "add", str(godot_dir / "Lwsmf.csproj")], env=env)
-    try:
         yield sln
     finally:
-        if created:
+        if sln in cleanup:
             sln.unlink(missing_ok=True)
+        if slnx in cleanup:
             slnx.unlink(missing_ok=True)
 
 

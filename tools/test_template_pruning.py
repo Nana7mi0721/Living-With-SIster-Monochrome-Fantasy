@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import configparser
 import runpy
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -77,6 +78,23 @@ class TemplatePruningTests(unittest.TestCase):
             builder.verify_android_modules(header.replace("#define MODULE_MP3_ENABLED\n", ""))
         with self.assertRaisesRegex(RuntimeError, "module_jolt_physics_enabled"):
             builder.verify_android_modules(header + "#define MODULE_JOLT_PHYSICS_ENABLED\n")
+
+    def test_template_selection_prefers_mono_and_rejects_ambiguous_builds(self) -> None:
+        for platform, stem, suffix in (
+            ("windows", "godot.windows.template_release.x86_64", ".exe"),
+            ("ios", "libgodot.ios.template_release.arm64", ".a"),
+        ):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp:
+                bin_dir = Path(tmp) / "bin"
+                bin_dir.mkdir()
+                (bin_dir / f"{stem}{suffix}").touch()
+                mono = bin_dir / f"{stem}.mono{suffix}"
+                mono.touch()
+                self.assertEqual(builder.find_built_binary(bin_dir, platform), mono)
+
+                (bin_dir / f"{stem}.other.mono{suffix}").touch()
+                with self.assertRaisesRegex(RuntimeError, "Ambiguous"):
+                    builder.find_built_binary(bin_dir, platform)
 
     def test_android_preset_keeps_gradle_disabled(self) -> None:
         presets = configparser.ConfigParser(interpolation=None)
