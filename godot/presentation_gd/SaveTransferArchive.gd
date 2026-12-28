@@ -886,8 +886,13 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 			remove_dir_recursive(extract_stage)
 			remove_dir_recursive(snap_dir)
 			return {"ok": false, "error": "无法创建存档回滚快照", "imported": 0, "backup_path": backup_path, "rolled_back": false}
-	var stage_dir := save_dir.path_join(".import_stage_%d" % Time.get_ticks_usec())
-	DirAccess.make_dir_recursive_absolute(stage_dir)
+	var stage_dir := save_dir.path_join(".import_stage_%d_%s" % [Time.get_ticks_usec(), _RetailBridge._rand_hex_suffix()])
+	if DirAccess.make_dir_recursive_absolute(stage_dir) != OK:
+		unregister_active_transfer_path(extract_stage)
+		remove_dir_recursive(extract_stage)
+		if create_snapshot:
+			remove_dir_recursive(snap_dir)
+		return {"ok": false, "error": "无法创建存档导入暂存目录", "imported": 0, "backup_path": backup_path, "rolled_back": false}
 	register_active_transfer_path(stage_dir)
 
 	# Import regular slot saves and thumbnails first, then system saves last so authoritative

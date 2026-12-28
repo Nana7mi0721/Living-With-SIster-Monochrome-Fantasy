@@ -516,15 +516,10 @@ public partial class VmController
     {
         try
         {
-            if ((File.GetAttributes(filePath) & FileAttributes.ReparsePoint) != 0)
-                return null;
-            using var fs = new FileStream(filePath, FileMode.Open, System.IO.FileAccess.Read, FileShare.Read);
-            if (fs.Length > MaxTextReadBytes) return null;
-            byte[] buf = new byte[(int)fs.Length];
-            fs.ReadExactly(buf);
+            byte[] buf = RegularFileIo.ReadAllBytesBounded(filePath, MaxTextReadBytes);
             return ModVfs.DecodeTextBytes(buf);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             return null;
         }

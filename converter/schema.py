@@ -150,6 +150,16 @@ def validate_program(p: dict) -> list:
     return errs
 
 
+def opcode_histogram(programs: list) -> dict[int, int]:
+    hist: dict[int, int] = {}
+    for p in programs:
+        for s in p.get("slots") or []:
+            op = s.get("op") or 0
+            if op:
+                hist[op] = hist.get(op, 0) + 1
+    return hist
+
+
 def count_slots(programs: list) -> dict:
     slots = blank = real = 0
     ops = set()

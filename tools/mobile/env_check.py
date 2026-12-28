@@ -200,6 +200,8 @@ def setup_debug_keystore(repo_root: Path) -> tuple[bool, str]:
     if not keytool:
         return False, "keytool not found (install JDK 17+ / Android Studio JDK)"
     ks_path.parent.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env["LWSMF_DEBUG_KS_PASS"] = "android"
     proc = subprocess.run(
         [
             keytool,
@@ -207,12 +209,12 @@ def setup_debug_keystore(repo_root: Path) -> tuple[bool, str]:
             "-v",
             "-keystore",
             str(ks_path),
-            "-storepass",
-            "android",
+            "-storepass:env",
+            "LWSMF_DEBUG_KS_PASS",
             "-alias",
             "androiddebugkey",
-            "-keypass",
-            "android",
+            "-keypass:env",
+            "LWSMF_DEBUG_KS_PASS",
             "-keyalg",
             "RSA",
             "-keysize",
@@ -222,6 +224,7 @@ def setup_debug_keystore(repo_root: Path) -> tuple[bool, str]:
             "-dname",
             "CN=Android Debug,O=Android,C=US",
         ],
+        env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",

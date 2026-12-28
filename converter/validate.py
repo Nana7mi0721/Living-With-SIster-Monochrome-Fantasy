@@ -8,13 +8,7 @@ from . import schema
 
 
 def _opcode_hist(programs: list) -> dict:
-    hist = {}
-    for p in programs:
-        for s in p.get("slots") or []:
-            op = s.get("op") or 0
-            if op:
-                hist[op] = hist.get(op, 0) + 1
-    return hist
+    return schema.opcode_histogram(programs)
 
 
 def _check(checks: list, name: str, got, want) -> None:

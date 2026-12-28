@@ -53,11 +53,7 @@ def build(root: str) -> tuple:
     map_progs = [ev for m in maps for ev in m["events"]]
     ce_stats = schema.count_slots(ce_progs)
     map_stats = schema.count_slots(map_progs)
-    ops = {}
-    for p in ce_progs + map_progs:
-        for s in p.get("slots") or []:
-            if s.get("op"):
-                ops[s["op"]] = ops.get(s["op"], 0) + 1
+    ops = schema.opcode_histogram(ce_progs + map_progs)
 
     doc = schema.envelope(schema.SCHEMA_PROGRAMS)
     doc.update({

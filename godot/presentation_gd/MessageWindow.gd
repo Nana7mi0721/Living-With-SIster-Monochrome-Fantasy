@@ -621,7 +621,7 @@ func _draw() -> void:
 		var show_count := mini(count, limit - start)
 		var text: String = batch["text"] if show_count == count else String(batch["text"]).substr(0, show_count)
 		var size: int = batch["size"]
-		var baseline := Vector2(batch["x"], batch["y"] + font.get_ascent(size))
+		var baseline := Vector2(batch["x"], batch["y"] + font.get_ascent(size)).round()
 		if baseline.y > rect.end.y - 2.0 or batch["y"] < rect.position.y - 4.0:
 			continue
 		var max_draw_w := maxf(16.0, rect.end.x - batch["x"] - 4.0)

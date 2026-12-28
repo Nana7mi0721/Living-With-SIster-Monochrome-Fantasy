@@ -973,7 +973,7 @@ public sealed partial class ModVfs : IDisposable
                     }
                 }
                 long step = 46L + nameLen + extraLen + commentLen;
-                if (step <= 46L && (nameLen + extraLen + commentLen) < 0)
+                if (step > cdEndLimit - pos)
                     break;
                 pos += step;
             }

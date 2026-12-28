@@ -560,6 +560,12 @@ def package_ios(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> int:
         print(f"ERROR: {exc}", file=sys.stderr, flush=True)
         return 2
 
+    if not args.unsigned:
+        preset_text = (repo_root / "godot/export_presets.cfg").read_text(encoding="utf-8") if (repo_root / "godot/export_presets.cfg").is_file() else ""
+        if 'application/app_store_team_id="XXXXXXXXXX"' in preset_text:
+            print("ERROR: placeholder iOS app_store_team_id='XXXXXXXXXX' in godot/export_presets.cfg must be replaced before signed export", file=sys.stderr, flush=True)
+            return 2
+
     media_pak_path = normalize_cli_path(args.media_pak, repo_root) if args.media_pak.strip() else None
     lossless = True if args.lossless is None else bool(args.lossless)
     delta = True if args.delta is None else bool(args.delta)
@@ -831,7 +837,7 @@ def package_ios(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> int:
             dyld_out = subprocess.run(["xcrun", "dyld_info", "-exports", str(app_bin)], capture_output=True, text=True, timeout=60, check=False).stdout
             syms_text = nm_out + "\n" + dyld_out
             for sym in REQUIRED_PICKER_SYMBOLS:
-                if sym not in syms_text:
+                if not re.search(rf"(?<![A-Za-z0-9_]){re.escape(sym)}(?![A-Za-z0-9_])", syms_text):
                     raise RuntimeError(f"iOS binary missing exported picker symbol: {sym} ({app_bin})")
 
             verify_app_security(app_src, out_dir)

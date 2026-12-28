@@ -968,7 +968,7 @@ public static class WolfDataLoader
 
     private static string? PrepareCacheDirectory(string? cacheRootDir, string profileHash)
     {
-        if (string.IsNullOrWhiteSpace(cacheRootDir) || string.IsNullOrWhiteSpace(profileHash))
+        if (string.IsNullOrWhiteSpace(cacheRootDir) || !IsValidHexProfileHash(profileHash))
             return null;
         try
         {
@@ -990,6 +990,19 @@ public static class WolfDataLoader
         {
             return null;
         }
+    }
+
+    private static bool IsValidHexProfileHash(string? value)
+    {
+        if (string.IsNullOrEmpty(value) || value.Length < 16 || value.Length > 64)
+            return false;
+        for (int i = 0; i < value.Length; i++)
+        {
+            char c = value[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+                return false;
+        }
+        return true;
     }
 
     private static byte[]? ReadBasicDataPayload(ModVfs vfs, string? cacheDir, string fileName)

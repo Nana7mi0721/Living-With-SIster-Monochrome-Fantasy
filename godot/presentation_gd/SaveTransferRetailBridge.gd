@@ -653,6 +653,8 @@ static func inspect_zip_json(entry_name: String, leaf: String, leaf_lower: Strin
 	var detected_formats: Array[String] = state["detected_formats"]
 	var issues: Array[String] = state["issues"]
 	var skipped_over_limit: Array[String] = state["skipped_over_limit"]
+	if not _ZipCodec.is_valid_utf8(data):
+		return "%s 不是有效的 UTF-8 JSON" % leaf
 	var json_text := data.get_string_from_utf8()
 	if session_ctrl != null and session_ctrl.has_method("ValidateSaveJson"):
 		var err := str(session_ctrl.call("ValidateSaveJson", json_text))

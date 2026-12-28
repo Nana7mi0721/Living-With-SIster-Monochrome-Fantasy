@@ -291,7 +291,8 @@ public partial class VmController
         _packedInputEvalActive = _packedInputEvalEnabled;
     }
 
-    /// <summary>10-element buffer: [0]=Faulted, [1]=Ok, [2]=Cancel, [3]=Wheel,
+    /// <summary>10-element reused buffer (single-frame borrowed contract; copy if retaining across frames):
+    /// [0]=Faulted, [1]=Ok, [2]=Cancel, [3]=Wheel,
     /// [4..6]=Sys100..102, [7]=Var357, [8]=HasSaveUi131, [9]=BasicAllDeny.</summary>
     public int[] EndFrameQueryPacked()
     {

@@ -82,7 +82,7 @@ public partial class GameSessionController : Node
     private readonly int[] _endFrameSessionPacked = new int[4];
 
     /// <summary>
-    /// Packed end-of-frame session query:
+    /// Packed end-of-frame session query (reused single-frame borrowed buffer; do not retain across frames):
     /// [0]=Frames, [1]=PhaseCode (0=boot, 1=title, 2=newgame, 3=bedroom, 4=failed),
     /// [2]=HasCommonEvent(131), [3]=BasicAllDeny.
     /// </summary>

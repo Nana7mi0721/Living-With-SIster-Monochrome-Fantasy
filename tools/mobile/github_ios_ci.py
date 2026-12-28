@@ -70,9 +70,14 @@ class _NoAuthCrossHostRedirectHandler(urllib.request.HTTPRedirectHandler):
         redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
         if redirected is None:
             return None
-        old_host = urllib.parse.urlparse(req.full_url).netloc.lower()
-        new_host = urllib.parse.urlparse(newurl).netloc.lower()
-        if old_host != new_host:
+        def _origin(url: str) -> tuple[str, str, int | None]:
+            parsed = urllib.parse.urlparse(url)
+            scheme = parsed.scheme.lower()
+            host = (parsed.hostname or "").lower()
+            port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80 if scheme == "http" else None)
+            return (scheme, host, port)
+
+        if _origin(req.full_url) != _origin(newurl):
             redirected.remove_header("Authorization")
             redirected.remove_header("Accept")
         return redirected

@@ -106,10 +106,11 @@ class PictureTextLabel:
 	var runs: Array = []  # Array of {text, pos, size, color, has_color, outline}
 
 	func _paint_span(draw_font: Font, pos: Vector2, text: String, px: int, col: Color, has_outline: bool, outline_color: Color) -> void:
+		var draw_pos := pos.round()
 		if has_outline:
 			var outline_px := PictureTextLayout.outline_size_for_px(px)
-			draw_string_outline(draw_font, pos, text, HORIZONTAL_ALIGNMENT_LEFT, -1, px, outline_px, outline_color)
-		draw_string(draw_font, pos, text, HORIZONTAL_ALIGNMENT_LEFT, -1, px, col)
+			draw_string_outline(draw_font, draw_pos, text, HORIZONTAL_ALIGNMENT_LEFT, -1, px, outline_px, outline_color)
+		draw_string(draw_font, draw_pos, text, HORIZONTAL_ALIGNMENT_LEFT, -1, px, col)
 
 	func _paint_square_gauge(draw_font: Font, x_cursor: float, baseline_y: float, px: int, filled: bool, col: Color, has_outline: bool, outline_color: Color) -> void:
 		var cell := float(px)

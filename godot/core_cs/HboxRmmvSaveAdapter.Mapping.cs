@@ -581,6 +581,12 @@ public sealed partial class HboxRmmvSaveAdapter
             {
                 bgsNode = CreateHboxAudioJsonObject(bgsName, entry);
             }
+            else
+            {
+                string warn = $"dropped conflicting dual-directory HBOX audio '{bgmName}' from channel {entry.Channel}";
+                warnings?.Add(warn);
+                Console.Error.WriteLine($"[HboxRmmvSaveAdapter] {warn}");
+            }
         }
 
         return (bgmNode, bgsNode);

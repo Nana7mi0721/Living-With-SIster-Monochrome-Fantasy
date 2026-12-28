@@ -151,7 +151,12 @@ public partial class VmController : Node, IHost, IVmSession
 
     private readonly VirtualGameDataIndex _virtualGameData = new();
 
-    public string LastError { get; private set; } = "";
+    private string _lastError = "";
+    public string LastError
+    {
+        get => Volatile.Read(ref _lastError);
+        private set => Volatile.Write(ref _lastError, value ?? "");
+    }
 
     public VmController()
     {
@@ -301,6 +306,16 @@ public partial class VmController : Node, IHost, IVmSession
             {
                 preloadedProgramsTask = _bootPreloadProgramsTask;
                 preloadedDbTask = _bootPreloadDatabaseTask;
+            }
+            if (preloadedProgramsTask == null && _bootPreloadProgramsTask != null)
+            {
+                Task<Dictionary<int, Program>> abandonedProg = _bootPreloadProgramsTask;
+                _ = abandonedProg.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            }
+            if (preloadedDbTask == null && _bootPreloadDatabaseTask != null)
+            {
+                Task<GameDatabase?> abandonedDb = _bootPreloadDatabaseTask;
+                _ = abandonedDb.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
             }
             _bootPreloadProgramsPath = "";
             _bootPreloadProgramsTask = null;

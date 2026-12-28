@@ -446,6 +446,22 @@ public sealed class R24WsvSaveAdapter : ISaveFormatAdapter
     }
 
     /// <summary>Parse and validate a single-slot <c>WOLFSAVE-Z1</c> text envelope. Rejects slot 0, CRC mismatches, and GZip bombs (&gt; 4 MiB).</summary>
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+    private static bool TryDecodeUtf8Strict(ReadOnlySpan<byte> bytes, out string text)
+    {
+        try
+        {
+            text = StrictUtf8.GetString(bytes);
+            return true;
+        }
+        catch (DecoderFallbackException)
+        {
+            text = "";
+            return false;
+        }
+    }
+
     public static bool ParseZ1(string text, out int slot, out R24WsvDocument? doc, out string error)
     {
         slot = 0;
@@ -497,7 +513,11 @@ public sealed class R24WsvSaveAdapter : ISaveFormatAdapter
             return false;
         }
 
-        string wsvText = AtomicFileIo.Utf8NoBom.GetString(rawBytes);
+        if (!TryDecodeUtf8Strict(rawBytes, out string wsvText))
+        {
+            error = "WOLFSAVE-Z1 body is not valid UTF-8";
+            return false;
+        }
         if (!ParseWsv(wsvText, out doc, out string wsvErr))
         {
             error = $"WOLFSAVE-Z1 body invalid: {wsvErr}";
@@ -562,7 +582,12 @@ public sealed class R24WsvSaveAdapter : ISaveFormatAdapter
             return false;
         }
 
-        string pkgText = StripBomAndNormalizeNewlines(AtomicFileIo.Utf8NoBom.GetString(rawBytes));
+        if (!TryDecodeUtf8Strict(rawBytes, out string pkgRaw))
+        {
+            error = "WOLFSAVE-B1 package is not valid UTF-8";
+            return false;
+        }
+        string pkgText = StripBomAndNormalizeNewlines(pkgRaw);
         string[] lines = pkgText.Split('\n');
         if (lines.Length == 0 || !string.Equals(lines[0].Trim(), "WOLFSAVE-PKG 1", StringComparison.Ordinal))
         {
@@ -1112,7 +1137,8 @@ public sealed class R24WsvSaveAdapter : ISaveFormatAdapter
         if (string.IsNullOrEmpty(kind))
             return SaveProbeResult.None();
 
-        string text = AtomicFileIo.Utf8NoBom.GetString(payload);
+        if (!TryDecodeUtf8Strict(payload, out string text))
+            return SaveProbeResult.None("R24 save payload is not valid UTF-8");
         if (kind == "wsv")
         {
             if (!ParseWsv(text, out R24WsvDocument? doc, out string err) || doc == null)
@@ -1213,7 +1239,8 @@ public sealed class R24WsvSaveAdapter : ISaveFormatAdapter
             return SaveImportResult.Fail("file is a multi-slot WOLFSAVE-B1 bundle; use ImportR24BundleToSaveDir", SaveIssueKind.UnsupportedContainer);
         }
 
-        string text = AtomicFileIo.Utf8NoBom.GetString(payload.Span);
+        if (!TryDecodeUtf8Strict(payload.Span, out string text))
+            return SaveImportResult.Fail("R24 save payload is not valid UTF-8", SaveIssueKind.InvalidField);
         R24WsvDocument? doc;
         string parseErr;
         if (kind == "z1")

@@ -130,6 +130,22 @@ public static class ModConfigStore
         return cleanStem + ext;
     }
 
+    private static string SanitizeMetadataText(string value, int maxLen)
+    {
+        if (string.IsNullOrEmpty(value))
+            return "";
+        var sb = new StringBuilder(Math.Min(value.Length, maxLen));
+        foreach (char ch in value)
+        {
+            if (sb.Length >= maxLen)
+                break;
+            if (char.IsControl(ch) || ch == '/' || ch == '\\')
+                continue;
+            sb.Append(ch);
+        }
+        return sb.ToString().Trim();
+    }
+
     internal static bool IsWindowsReservedName(string stem)
     {
         if (string.IsNullOrWhiteSpace(stem))
@@ -312,11 +328,15 @@ public static class ModConfigStore
             if (!seenSources.Add(entry.SourcePath))
                 continue;
 
-            string baseId = string.IsNullOrWhiteSpace(entry.Id) ? MakeModId(entry.SourcePath) : entry.Id.Trim();
+            string rawId = string.IsNullOrWhiteSpace(entry.Id) ? MakeModId(entry.SourcePath) : entry.Id.Trim();
+            string baseId = SanitizeMetadataText(rawId, 128);
+            if (string.IsNullOrEmpty(baseId)) baseId = MakeModId(entry.SourcePath);
             string uniqueId = EnsureUniqueId(baseId, seenIds);
-            string displayName = string.IsNullOrWhiteSpace(entry.Name)
+            string rawDisplayName = string.IsNullOrWhiteSpace(entry.Name)
                 ? DefaultDisplayName(entry.SourcePath)
                 : entry.Name.Trim();
+            string displayName = SanitizeMetadataText(rawDisplayName, 256);
+            if (string.IsNullOrEmpty(displayName)) displayName = DefaultDisplayName(entry.SourcePath);
 
             valid.Add(new ModEntryDto
             {

@@ -124,8 +124,9 @@ static func find_python_executable() -> String:
 	var candidates: Array[Array] = []
 	var env_py := OS.get_environment("PYTHON_BIN").strip_edges().trim_prefix("\"").trim_suffix("\"")
 	if not env_py.is_empty():
-		var lower_env := env_py.to_lower()
-		if not lower_env.ends_with(".bat") and not lower_env.ends_with(".cmd"):
+		var lower_env := env_py.replace("\\", "/").to_lower()
+		var in_untrusted_dir := lower_env.contains("/downloads/") or lower_env.contains("/temp/") or lower_env.contains("/tmp/")
+		if not in_untrusted_dir and not lower_env.ends_with(".bat") and not lower_env.ends_with(".cmd") and FileAccess.file_exists(env_py):
 			candidates.append([env_py, []])
 	if OS.get_name() == "Windows":
 		candidates.append(["python", []])

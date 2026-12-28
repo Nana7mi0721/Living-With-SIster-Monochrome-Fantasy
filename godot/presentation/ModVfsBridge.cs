@@ -142,7 +142,12 @@ public partial class ModVfsBridge : RefCounted
 
     internal ModVfs Inner => _vfs;
 
-    public string LastError { get; private set; } = "";
+    private string _lastError = "";
+    public string LastError
+    {
+        get => Volatile.Read(ref _lastError);
+        private set => Volatile.Write(ref _lastError, value ?? "");
+    }
     public int MountedModCount => _vfs.MountedModCount;
     public int FileCount => _vfs.FileCount;
     public int DirectoryCount => _vfs.DirectoryCount;
@@ -155,6 +160,7 @@ public partial class ModVfsBridge : RefCounted
         if (disposing)
         {
             _disposed = true;
+            _asyncModJobs.Clear();
             ClearModMetaCache();
             TrimCache();
             _vfs.Dispose();

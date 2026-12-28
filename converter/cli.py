@@ -137,7 +137,7 @@ def cmd_manifest(args) -> int:
         map_progs = [ev for m in maps for ev in m.get("events") or []]
         ce = schema.count_slots(ce_progs)
         me = schema.count_slots(map_progs)
-        ops = {s["op"] for p in ce_progs + map_progs for s in p.get("slots") or [] if s.get("op")}
+        ops = schema.opcode_histogram(ce_progs + map_progs)
         counts = {
             "common_events": ce["events"], "map_events": me["events"], "maps": len(maps),
             "slots": ce["slots"] + me["slots"],

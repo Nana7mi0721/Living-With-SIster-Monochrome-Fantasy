@@ -40,6 +40,7 @@ var _app_paused := false
 var _prev_master_muted := false
 var _paused_positions: Array[float] = [0.0, 0.0]
 var _paused_playing: Array[bool] = [false, false]
+var _stream_loop_defaults: Dictionary = {}
 var _deferred_plays: Dictionary = {}  # channel -> {file, volume, loop_point, tempo, frames}
 var _last_known_positions: Array[float] = [0.0, 0.0]
 var _last_output_device := ""
@@ -279,7 +280,9 @@ func reset() -> void:
 		_kill_tween(channel)
 		_players[channel].stream_paused = false
 		_players[channel].stop()
+		_restore_stream_loop_default(_players[channel].stream)
 		_players[channel].stream = null
+	_stream_loop_defaults.clear()
 	for channel in CHANNEL_COUNT:
 		_tracks[channel] = {}
 
@@ -508,8 +511,8 @@ func _acquire_long_stream(channel: int, file: String, loop_point: int, looping: 
 	var cached := _assets.audio(file)
 	if cached == null:
 		return null
-	# AssetDB caches one AudioStream per file. BGM/BGS need independent loop state, so
-	# duplicate before touching loop properties only when another active player holds it.
+	# AssetDB caches one AudioStream per file. BGM/BGS reuse it when idle and restore
+	# original loop properties on release; duplicate only when another active player holds it.
 	var other := 1 - channel
 	var shared_with_other := _players[other].stream == cached \
 		and (not _tracks[other].is_empty() or _players[other].playing)
@@ -525,8 +528,48 @@ func _acquire_long_stream(channel: int, file: String, loop_point: int, looping: 
 		var dup := cached.duplicate() as AudioStream
 		if dup != null:
 			stream = dup
+	else:
+		_snapshot_stream_loop_default(cached)
 	_apply_loop(stream, looping, loop_point)
 	return stream
+
+
+func _snapshot_stream_loop_default(stream: AudioStream) -> void:
+	if stream == null:
+		return
+	var sid := stream.get_instance_id()
+	if _stream_loop_defaults.has(sid):
+		return
+	var snap: Dictionary = {}
+	if "loop" in stream:
+		snap["loop"] = stream.get("loop")
+	if "loop_offset" in stream:
+		snap["loop_offset"] = stream.get("loop_offset")
+	if stream is AudioStreamWAV:
+		var wav := stream as AudioStreamWAV
+		snap["loop_mode"] = wav.loop_mode
+		snap["loop_begin"] = wav.loop_begin
+		snap["loop_end"] = wav.loop_end
+	_stream_loop_defaults[sid] = snap
+
+
+func _restore_stream_loop_default(stream: AudioStream) -> void:
+	if stream == null:
+		return
+	var sid := stream.get_instance_id()
+	if not _stream_loop_defaults.has(sid):
+		return
+	var snap: Dictionary = _stream_loop_defaults[sid]
+	_stream_loop_defaults.erase(sid)
+	if snap.has("loop") and "loop" in stream:
+		stream.set("loop", snap["loop"])
+	if snap.has("loop_offset") and "loop_offset" in stream:
+		stream.set("loop_offset", snap["loop_offset"])
+	if stream is AudioStreamWAV and snap.has("loop_mode"):
+		var wav := stream as AudioStreamWAV
+		wav.loop_mode = int(snap["loop_mode"])
+		wav.loop_begin = int(snap.get("loop_begin", 0))
+		wav.loop_end = int(snap.get("loop_end", 0))
 
 
 ## One entry per live long-form track (BGM/BGS), in SaveState order. Transient SE are omitted

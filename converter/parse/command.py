@@ -67,6 +67,14 @@ def read_slot(r: Reader, pc: int) -> dict:
     return make_slot(pc, op, params, branch_depth, strings, route)
 
 
+def signed_param(params: list, index: int, default: int = 0) -> int:
+    """Return params[index] interpreted as signed 32-bit two's-complement."""
+    if index < 0 or index >= len(params):
+        return default
+    val = int(params[index]) & 0xFFFFFFFF
+    return val - 0x100000000 if val >= 0x80000000 else val
+
+
 def param_status(params: list) -> dict:
     """210/211/300 的 param_status 位域：params[1]（紧随第一个 u32）。"""
     word = params[1] if len(params) > 1 else 0

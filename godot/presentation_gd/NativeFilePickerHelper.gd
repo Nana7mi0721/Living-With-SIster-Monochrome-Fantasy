@@ -208,7 +208,10 @@ func export_via_ios_picker(mode: String, default_name: String) -> bool:
 	cleanup_ios_export_temp()
 	var temp_dir := ProjectSettings.globalize_path("user://cache/transfer/ios_export_%d" % Time.get_ticks_usec())
 	DirAccess.make_dir_recursive_absolute(temp_dir)
-	var temp_path := temp_dir.path_join(default_name)
+	var safe_name := default_name.replace("\\", "/").get_file()
+	if safe_name.is_empty() or safe_name == "." or safe_name == "..":
+		safe_name = "lwsmf_saves.zip"
+	var temp_path := temp_dir.path_join(safe_name)
 	var export_ok := bool(Callable(h, "_execute_single_export").call(h._export_slot, h._export_format_id, temp_path, false)) \
 		if mode == "export_wizard_single" \
 		else bool(Callable(h, "_execute_all_export").call(h._export_format_id, temp_path, false))
@@ -533,7 +536,10 @@ func prepare_android_export_temp_file(format_id: String, default_name: String, e
 	var seq := export_token if export_token > 0 else next_android_export_token()
 	var temp_dir := ProjectSettings.globalize_path("user://cache/transfer/android_export_%d_%d" % [Time.get_ticks_usec(), seq])
 	DirAccess.make_dir_recursive_absolute(temp_dir)
-	var temp_path := temp_dir.path_join(default_name)
+	var safe_name := default_name.replace("\\", "/").get_file()
+	if safe_name.is_empty() or safe_name == "." or safe_name == "..":
+		safe_name = "lwsmf_saves.zip"
+	var temp_path := temp_dir.path_join(safe_name)
 	var export_ok := bool(Callable(h, "_execute_single_export").call(h._export_slot, format_id, temp_path, false)) \
 		if h._export_scope == "single" \
 		else bool(Callable(h, "_execute_all_export").call(format_id, temp_path, false))

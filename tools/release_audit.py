@@ -424,6 +424,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo-scan", action="store_true", help="scan tracked production/tool/core-doc files for leaks")
     parser.add_argument("--asset-audit", action="store_true", help="cross-check game_data/programs.json against work/all/media.pak")
     parser.add_argument("--strict", action="store_true", help="fail non-zero if --asset-audit finds any unreferenced/stub misses")
+    parser.add_argument("--allow-missing-assets", action="store_true", help="allow missing programs.json asset references in audit mode")
     args = parser.parse_args(argv)
 
     if args.asset_audit:
@@ -458,7 +459,7 @@ def main(argv: list[str] | None = None) -> int:
 
     dist = Path(args.dist).resolve()
     missing_prog_assets: list[str] = []
-    errors, stats = audit(dist, strict=args.strict, missing_out=missing_prog_assets)
+    errors, stats = audit(dist, strict=not args.allow_missing_assets, missing_out=missing_prog_assets)
     if missing_prog_assets:
         print(
             f"PROGRAM_ASSET_MISSING count={len(missing_prog_assets)} "

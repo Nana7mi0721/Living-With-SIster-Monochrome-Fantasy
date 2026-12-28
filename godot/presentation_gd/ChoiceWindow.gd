@@ -536,7 +536,7 @@ func _draw() -> void:
 		var baseline := Vector2(
 			row.position.x,
 			row.position.y + (row.size.y - text_height) * 0.5 + font.get_ascent(row_size)
-		)
+		).round()
 		var row_right := rect.end.x - PADDING_X
 		for run in runs:
 			if baseline.x >= row_right:

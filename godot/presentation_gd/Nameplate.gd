@@ -74,5 +74,5 @@ func _draw() -> void:
 	var baseline := Vector2(
 		rect.position.x + (rect.size.x - text_w) * 0.5,
 		rect.position.y + (rect.size.y - text_height) * 0.5 + font.get_ascent(FONT_SIZE)
-	)
+	).round()
 	draw_string(font, baseline, speaker, HORIZONTAL_ALIGNMENT_LEFT, -1, FONT_SIZE, COLOR)

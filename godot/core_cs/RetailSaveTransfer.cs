@@ -1722,6 +1722,7 @@ internal sealed class RetailSaveTransfer
         string thumbName = $"save{slot}.jpg";
         string? thumbSrc = ResolveExistingFileCaseInsensitive(saveDir, thumbName);
         if (thumbSrc == null) return 0;
+        RegularFileIo.EnsureRegularFile(thumbSrc);
 
         byte[] thumbBytes = BoundedFileReader.ReadBytes(thumbSrc, SaveCodec.MaxSaveBytes);
         string destPath = Path.Combine(destDir, thumbName);
@@ -1762,7 +1763,9 @@ internal sealed class RetailSaveTransfer
         {
             return null;
         }
-        string rawJson = AtomicFileIo.Utf8NoBom.GetString(raw);
+        string rawJson;
+        try { rawJson = new System.Text.UTF8Encoding(false, true).GetString(raw); }
+        catch (System.Text.DecoderFallbackException) { return null; }
         return HboxVariableMap.TryParseCommonVariables(rawJson, out Dictionary<int, int> vars, out _)
             ? vars
             : null;
@@ -1843,10 +1846,11 @@ internal sealed class RetailSaveTransfer
             return true;
         }
 
+        MapDefinition? byId = null;
         if (state.MapId > 0)
         {
             string mapPath = _vm.MapPath(state.MapId);
-            MapDefinition? byId = mapPath.Length > 0
+            byId = mapPath.Length > 0
                 ? ProgramLoader.LoadMap(_dataPath, mapPath, null)
                 : ProgramLoader.LoadMap(_dataPath, "", state.MapId);
             if (byId == null)
@@ -1862,6 +1866,11 @@ internal sealed class RetailSaveTransfer
             if (byFile == null)
             {
                 error = $"存档指向的地图文件（{state.MapFile}）在当前游戏数据中不存在，已拒绝导入。";
+                return false;
+            }
+            if (byId != null && !string.Equals(byId.File, byFile.File, StringComparison.OrdinalIgnoreCase))
+            {
+                error = $"存档地图 ID={state.MapId} 与地图文件（{state.MapFile}）不一致，已拒绝导入。";
                 return false;
             }
         }

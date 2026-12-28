@@ -514,7 +514,8 @@ internal sealed class SaveSlotStore
             foreach (string ext in new[] { ".jpg", ".png", ".bmp" })
             {
                 string thumbPath = Path.Combine(dir, $"save{slot}{ext}");
-                if (File.Exists(thumbPath)) AtomicFileIo.TryDelete(thumbPath);
+                if (File.Exists(thumbPath) && (File.GetAttributes(thumbPath) & FileAttributes.ReparsePoint) == 0)
+                    AtomicFileIo.TryDelete(thumbPath);
             }
 
             AtomicFileIo.FsyncParentDirectory(mainPath);

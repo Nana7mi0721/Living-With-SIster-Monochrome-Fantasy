@@ -107,13 +107,13 @@ class Reader:
             if self.fallback_encoding and not self.strict_decode:
                 try:
                     decoded = raw.decode(self.fallback_encoding)
-                    self.warnings.append({"pos": pos, "bytes": len(raw), "encoding": self.fallback_encoding})
+                    self.warnings.append({"kind": "utf8_decode", "pos": pos, "bytes": len(raw), "encoding": self.fallback_encoding})
                     return decoded
                 except UnicodeDecodeError:
                     pass
             if self.strict_decode:
                 raise
-            self.warnings.append({"pos": pos, "bytes": len(raw)})
+            self.warnings.append({"kind": "utf8_decode", "pos": pos, "bytes": len(raw)})
             return raw.decode(self.encoding, "replace")
 
     def t_str_array(self) -> list:

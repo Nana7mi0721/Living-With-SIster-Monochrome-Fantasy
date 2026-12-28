@@ -349,6 +349,6 @@ public sealed class BattleWiring
     {
         if (_menuQueue.Count > 0) return _menuQueue.Dequeue();
         int len = Math.Max(1, _schedule.Count);
-        return _schedule.Count == 0 ? ActingPartySlot : _schedule[_cursor % len];
+        return _schedule.Count == 0 ? ActingPartySlot : _schedule[(int)((uint)_cursor % (uint)len)];
     }
 }

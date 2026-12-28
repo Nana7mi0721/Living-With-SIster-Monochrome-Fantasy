@@ -810,6 +810,23 @@ public sealed class LanAndStagingSecurityTests
     }
 
     [Fact]
+    public void LanPeerModLeafName_RejectsTraversalAbsoluteDriveAndReservedNames()
+    {
+        Assert.True(LanPeerDiscoveryProtocol.IsSafePeerModLeafName("SampleColorMod.zip"));
+        Assert.False(LanPeerDiscoveryProtocol.IsSafePeerModLeafName("../evil.zip"));
+        Assert.False(LanPeerDiscoveryProtocol.IsSafePeerModLeafName("sub/mod.zip"));
+        Assert.False(LanPeerDiscoveryProtocol.IsSafePeerModLeafName("sub\\mod.zip"));
+        Assert.False(LanPeerDiscoveryProtocol.IsSafePeerModLeafName("/abs/mod.zip"));
+        Assert.False(LanPeerDiscoveryProtocol.IsSafePeerModLeafName("C:mod.zip"));
+        Assert.False(LanPeerDiscoveryProtocol.IsSafePeerModLeafName("CON.zip"));
+        Assert.False(LanPeerDiscoveryProtocol.IsSafePeerModLeafName("NUL.zip"));
+        Assert.False(LanPeerDiscoveryProtocol.IsSafePeerModLeafName("com1.zip"));
+        Assert.False(LanPeerDiscoveryProtocol.IsSafePeerModLeafName("lpt9.extra.zip"));
+        Assert.False(LanPeerDiscoveryProtocol.IsSafePeerModLeafName("bad..zip"));
+        Assert.False(LanPeerDiscoveryProtocol.IsSafePeerModLeafName("trailing .zip"));
+    }
+
+    [Fact]
     public void LanResponseCommitState_AndUploadLimits_EnforceContracts()
     {
         var state = new LanResponseCommitState();

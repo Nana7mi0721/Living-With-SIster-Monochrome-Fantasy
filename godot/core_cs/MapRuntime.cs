@@ -443,11 +443,13 @@ public sealed class MapRuntime
         foreach (var state in Events)
         {
             if (!byId.TryGetValue(state.Def.Id, out var item)) continue;
-            state.Active = item.Active;
-            state.InstanceId = item.InstanceId;
+            state.Active = item.Active is int activeIdx && activeIdx >= 0 && activeIdx < state.Def.Pages.Count
+                ? activeIdx
+                : null;
+            state.InstanceId = item.InstanceId is int iid && iid >= 0 ? iid : null;
             state.Runs = item.Runs;
-            state.Starts = item.Starts;
-            state.StartsOnPage = item.StartsOnPage;
+            state.Starts = Math.Max(0, item.Starts);
+            state.StartsOnPage = item.StartsOnPage >= 0 && item.StartsOnPage < state.Def.Pages.Count ? item.StartsOnPage : 0;
             state.SelfVars.Restore(item.Self);
         }
     }

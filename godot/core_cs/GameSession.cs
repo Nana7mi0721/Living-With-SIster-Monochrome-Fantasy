@@ -1191,7 +1191,7 @@ public sealed class GameSession
 
     public bool SaveGameToSlot(int slot, bool refreshUi = true)
     {
-        int clamped = Math.Max(1, slot);
+        int clamped = Math.Clamp(slot, 1, RetailSaveTransfer.MaxVisibleSaveSlots);
         string path = SlotSavePath(clamped);
         if (!SaveGameTo(path, clamped)) return false;
 
@@ -1212,7 +1212,7 @@ public sealed class GameSession
 
     public void RefreshSaveUiForSlot(int slot)
     {
-        int clamped = Math.Max(1, slot);
+        int clamped = Math.Clamp(slot, 1, RetailSaveTransfer.MaxVisibleSaveSlots);
         Instance? ce131 = null;
         foreach (Instance inst in _vm.Vm.Instances)
         {
@@ -1425,7 +1425,7 @@ public sealed class GameSession
         Frames = (int)Math.Clamp(state.PlayFrames, 0L, int.MaxValue);
         _leaderX = state.LeaderX;
         _leaderY = state.LeaderY;
-        _facing = state.Facing;
+        _facing = state.Facing is >= 0 and <= 3 or 4 or 6 or 8 ? state.Facing : 2;
         SaveMigrator.ApplyRetailPostLoadTriggerIfNeeded(state, audit);
         SaveMigrator.InspectSuspiciousLocks(state.Vars, audit);
         _vm.Vm.Vars.Restore(state.Vars, state.StrVars, state.SysVars, state.SysStrVars);

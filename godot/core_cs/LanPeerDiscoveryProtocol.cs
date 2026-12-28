@@ -154,7 +154,12 @@ public static class LanPeerDiscoveryProtocol
             return false;
         if (trimmed.Contains('/') || trimmed.Contains('\\') || trimmed.Contains('\0') || trimmed.Contains(".."))
             return false;
-        if (trimmed[0] == '.' || trimmed.Contains(':'))
+        if (trimmed[0] == '.' || trimmed.Contains(':') || trimmed.EndsWith(' '))
+            return false;
+        if (ModConfigStore.IsWindowsReservedName(trimmed))
+            return false;
+        string stem = trimmed[..^4];
+        if (stem.Length == 0 || stem.EndsWith('.') || stem.EndsWith(' '))
             return false;
         for (int i = 0; i < trimmed.Length; i++)
         {
