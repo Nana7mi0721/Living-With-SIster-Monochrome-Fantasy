@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.client
 import json
 import os
@@ -196,6 +197,38 @@ def _build_synthetic_pe32_plus(trailing_pck: bytes = b"", lang_ids: tuple[int, .
 
 
 class MobileToolsTest(unittest.TestCase):
+    def test_android_program_index_is_seekable_and_follows_json_in_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gd, wa = _make_fake_payload(root / "src")
+            binary = gd / "programs.lwsbin"
+            data = struct.pack("<8s5I4Q", b"LWSBIN01", 1, 0, 0, 0, 0, 60, 60, 60, 60)
+            binary.write_bytes(data)
+            dest = root / "stage"
+            for brotli in (False, True):
+                with self.subTest(brotli=brotli):
+                    args = ["stage", "--allow-temp", "--game-data", str(gd), "--work-all", str(wa),
+                            "--dest", str(dest)]
+                    self.assertEqual(android_data.main(args + (["--brotli"] if brotli else [])), 0)
+                    manifest = json.loads((dest / android_data.MANIFEST_FILENAME).read_bytes())
+                    files = {f["logical"]: f for f in manifest["files"]}
+                    logical = "game_data/programs.lwsbin"
+                    source = "game_data/programs.json" + (".br" if brotli else "")
+                    self.assertLess(list(files).index(source), list(files).index(logical))
+                    entry = files[logical]
+                    self.assertEqual(entry["staged"], logical + ".blob")
+                    self.assertFalse(entry["direct_res"])
+                    self.assertEqual(entry["bytes"], len(data))
+                    self.assertEqual(entry["sha256"], hashlib.sha256(data).hexdigest())
+                    self.assertEqual((dest / entry["staged"]).read_bytes(), data)
+                    self.assertEqual(manifest["payload_digest"],
+                                     android_data.payload_digest(android_data.collect_plan(gd, wa), brotli))
+                    apk = root / "index.apk"
+                    _build_valid_apk(apk, dest)
+                    self.assertEqual(android_data.main(["verify-apk", str(apk)]), 0)
+            os.utime(binary, (1, 1))
+            self.assertNotIn(binary, [src for _, src, _ in android_data.collect_plan(gd, wa)])
+
     def test_android_stage_and_verify_apk(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)

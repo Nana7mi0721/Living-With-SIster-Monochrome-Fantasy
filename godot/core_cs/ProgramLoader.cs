@@ -15,7 +15,7 @@ public static partial class ProgramLoader
     // Stream programs.json(.br) once per canonical path (keyed by size and mtime) via Utf8JsonReader
     // into compact C# dictionaries without materializing a ~50 MB JsonDocument DOM tree.
 
-    private sealed class ParsedMap
+    internal sealed class ParsedMap
     {
         public int Id;
         public string File = "";
@@ -30,6 +30,7 @@ public static partial class ProgramLoader
         public DateTime WriteTimeUtc;
         public Dictionary<int, Program> CommonEvents = new();
         public List<ParsedMap> Maps = new();
+        public ProgramBinaryCodec? Binary;
         public bool HasDeferredMaps;
         public long LastAccessSeq;
     }
@@ -57,15 +58,33 @@ public static partial class ProgramLoader
         get { lock (CacheLock) return _modOverlay?.ProfileHash ?? ""; }
     }
 
-    public static bool Exists(string jsonPath) => JsonArtifactIo.ResolvePath(jsonPath) != null;
+    public static bool Exists(string jsonPath) => ResolveProgramsPath(jsonPath) != null;
 
-    private static CachedPrograms? LoadArtifact(string jsonPath, bool deferNonTitleMaps = false)
+    private static bool IsBinary(string path) => path.EndsWith(".lwsbin", StringComparison.OrdinalIgnoreCase);
+
+    private static string? ResolveProgramsPath(string path, bool forceJson = false)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        if (IsBinary(path))
+            return !forceJson && RegularFileIo.IsRegularFile(path) ? Path.GetFullPath(path) : null;
+        string? json = JsonArtifactIo.ResolvePath(path);
+        if (forceJson || !Path.GetFileName(path).Equals("programs.json", StringComparison.OrdinalIgnoreCase))
+            return json;
+        string binary = Path.ChangeExtension(Path.GetFullPath(path), ".lwsbin");
+        if (RegularFileIo.IsRegularFile(binary)
+            && (json == null || File.GetLastWriteTimeUtc(binary) >= File.GetLastWriteTimeUtc(json)))
+            return binary;
+        return json;
+    }
+
+    private static CachedPrograms? LoadArtifact(string jsonPath, bool deferNonTitleMaps = false, bool forceJson = false)
     {
         try
         {
-            string? resolved = JsonArtifactIo.ResolvePath(jsonPath);
+            string? resolved = ResolveProgramsPath(jsonPath, forceJson);
             if (resolved == null) return null;
             string key = Path.GetFullPath(resolved);
+            if (IsBinary(key)) deferNonTitleMaps = false;
             var info = new FileInfo(key);
             if (!info.Exists) return null;
 
@@ -174,6 +193,14 @@ public static partial class ProgramLoader
         DateTime writeTimeUtc,
         bool deferNonTitleMaps)
     {
+        if (IsBinary(key))
+        {
+            return new CachedPrograms
+            {
+                Length = fileLength, WriteTimeUtc = writeTimeUtc,
+                Binary = ProgramBinaryCodec.LoadBootIndex(key)
+            };
+        }
         var commonEvents = new Dictionary<int, Program>(512);
         var maps = new List<ParsedMap>(16);
         int finalMapsOrdinal = -1;
@@ -432,21 +459,12 @@ public static partial class ProgramLoader
     /// page as its own coroutine (an Instance owns its Program), and event ids in a map
     /// collide with common-event ids.
     /// </remarks>
-    public static List<Program> LoadMapEvents(string jsonPath, string mapFile, int? mapId = null)
+    public static List<Program> LoadMapEvents(string jsonPath, string mapFile, int? mapId = null, bool forceJson = false)
     {
         WolfParsedMap? modMap = FindOverlayMap(mapFile, mapId);
         if (modMap != null)
             return new List<Program>(modMap.Events);
-        bool preferDeferred = IsTitleMapFile(mapFile);
-        var artifact = LoadArtifact(jsonPath, deferNonTitleMaps: preferDeferred);
-        if (artifact == null) return new List<Program>();
-        var entry = FindMap(artifact, mapFile, mapId);
-        if (entry != null && entry.EventsDeferred)
-        {
-            artifact = LoadArtifact(jsonPath, deferNonTitleMaps: false);
-            if (artifact == null) return new List<Program>();
-            entry = FindMap(artifact, mapFile, mapId);
-        }
+        var entry = LoadBaseMap(jsonPath, mapFile, mapId, forceJson);
         return entry != null ? new List<Program>(entry.Events) : new List<Program>();
     }
 
@@ -455,53 +473,60 @@ public static partial class ProgramLoader
     /// page grouping converter/parse/mps.py:302-348 performs: every page of an event is a
     /// separate entry in the artifact and is regrouped here by event id.
     /// </summary>
-    public static MapDefinition? LoadMap(string jsonPath, string mapFile, int? mapId = null)
+    public static MapDefinition? LoadMap(string jsonPath, string mapFile, int? mapId = null, bool forceJson = false)
     {
         WolfParsedMap? modMap = FindOverlayMap(mapFile, mapId);
         if (modMap != null)
             return modMap.Definition;
-        bool preferDeferred = IsTitleMapFile(mapFile);
-        var artifact = LoadArtifact(jsonPath, deferNonTitleMaps: preferDeferred);
+        return LoadBaseMap(jsonPath, mapFile, mapId, forceJson)?.Definition;
+    }
+
+    private static ParsedMap? LoadBaseMap(string jsonPath, string mapFile, int? mapId, bool forceJson)
+    {
+        var artifact = LoadArtifact(jsonPath, IsTitleMapFile(mapFile), forceJson);
         if (artifact == null) return null;
+        if (artifact.Binary is { } index) return index.ReadMap(mapFile, mapId);
         var entry = FindMap(artifact, mapFile, mapId);
         if (entry != null && entry.EventsDeferred)
         {
-            artifact = LoadArtifact(jsonPath, deferNonTitleMaps: false);
+            artifact = LoadArtifact(jsonPath, forceJson: forceJson);
             if (artifact == null) return null;
             entry = FindMap(artifact, mapFile, mapId);
         }
-        return entry?.Definition;
+        return entry;
     }
 
     /// <summary>First page of one map event, or null.</summary>
-    public static Program? LoadMapEvent(string jsonPath, string mapFile, int eventId)
+    public static Program? LoadMapEvent(string jsonPath, string mapFile, int eventId, bool forceJson = false)
     {
-        foreach (var prog in LoadMapEvents(jsonPath, mapFile))
+        foreach (var prog in LoadMapEvents(jsonPath, mapFile, forceJson: forceJson))
         {
             if (prog.Id == eventId) return prog;
         }
         return null;
     }
 
-    public static Dictionary<int, Program> LoadCommonEvents(string jsonPath)
+    public static Dictionary<int, Program> LoadCommonEvents(string jsonPath, bool forceJson = false)
     {
         ModProgramOverlay? overlay;
         lock (CacheLock) overlay = _modOverlay;
         if (overlay?.CommonEvents != null)
             return new Dictionary<int, Program>(overlay.CommonEvents);
-        var artifact = LoadArtifact(jsonPath, deferNonTitleMaps: false);
+        var artifact = LoadArtifact(jsonPath, forceJson: forceJson);
         if (artifact == null) return new Dictionary<int, Program>();
+        if (artifact.Binary is { } index) return index.LoadAllCommonEvents();
         return new Dictionary<int, Program>(artifact.CommonEvents);
     }
 
-    public static Program? LoadSingleCommonEvent(string jsonPath, int targetId)
+    public static Program? LoadSingleCommonEvent(string jsonPath, int targetId, bool forceJson = false)
     {
         ModProgramOverlay? overlay;
         lock (CacheLock) overlay = _modOverlay;
         if (overlay?.CommonEvents != null)
             return overlay.CommonEvents.TryGetValue(targetId, out var modProg) ? modProg : null;
-        var artifact = LoadArtifact(jsonPath, deferNonTitleMaps: false);
+        var artifact = LoadArtifact(jsonPath, forceJson: forceJson);
         if (artifact == null) return null;
+        if (artifact.Binary is { } index) return index.ReadCommon(targetId)?.Program;
         return artifact.CommonEvents.TryGetValue(targetId, out var prog) ? prog : null;
     }
 }

@@ -1,16 +1,27 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 
 namespace Lwsmf.Core;
 
 public static partial class ProgramLoader
 {
-    public static Dictionary<string, int> GetBaseMapIdsByFileName(string jsonPath)
+    // A VM can outlive the artifact cache or coexist with another VM using the same numeric IDs.
+    private static readonly ConditionalWeakTable<Program, ProgramBinaryCodec> DeferredPrograms = new();
+
+    internal static Program ResolveProgram(Program program) =>
+        DeferredPrograms.TryGetValue(program, out var index) ? index.ReadCommon(program.Id)!.Program : program;
+
+    internal static ProgramBinaryCodec? LoadBootIndex(string path) =>
+        LoadArtifact(path, deferNonTitleMaps: true)?.Binary;
+
+    public static Dictionary<string, int> GetBaseMapIdsByFileName(string jsonPath, bool forceJson = false)
     {
         var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        string? resolvedPrograms = JsonArtifactIo.ResolvePath(jsonPath);
+        string? resolvedPrograms = ResolveProgramsPath(jsonPath, forceJson);
         if (resolvedPrograms == null)
             return map;
         string cacheKey = Path.GetFullPath(resolvedPrograms);
@@ -29,6 +40,7 @@ public static partial class ProgramLoader
                     if (cached.Length == fileLength && cached.WriteTimeUtc == writeTimeUtc)
                     {
                         cached.LastAccessSeq = ++_cacheAccessSequence;
+                        if (cached.Binary is { } index) return index.MapIds();
                         foreach (var entry in cached.Maps)
                         {
                             string leaf = Path.GetFileName(entry.File.Replace('\\', '/'));
@@ -40,6 +52,7 @@ public static partial class ProgramLoader
                     Artifacts.Remove(cacheKey);
                 }
             }
+            if (IsBinary(cacheKey)) return ProgramBinaryCodec.LoadBootIndex(cacheKey).MapIds();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
@@ -150,19 +163,71 @@ public static partial class ProgramLoader
     }
 
     /// <summary>
-    /// Fast cold-boot preload: parses common events and TitleMap.mps immediately while deferring
-    /// event materialization for gameplay maps until idle warmup or first map entry.
+    /// The binary index provides every title and auto-event gate independently of command bodies.
     /// </summary>
-    public static Dictionary<int, Program> PreloadCommonEventsForBoot(string jsonPath)
+    public static Dictionary<int, Program> PreloadCommonEventsForBoot(string jsonPath, bool forceJson = false)
     {
         ModProgramOverlay? overlay;
         lock (CacheLock) overlay = _modOverlay;
         if (overlay?.CommonEvents != null)
             return new Dictionary<int, Program>(overlay.CommonEvents);
-        CachedPrograms? artifact = LoadArtifact(jsonPath, deferNonTitleMaps: true);
+        CachedPrograms? artifact = LoadArtifact(jsonPath, deferNonTitleMaps: true, forceJson: forceJson);
+        if (artifact?.Binary is { } index) return PreloadIndexedEvents(index);
         return artifact != null
             ? new Dictionary<int, Program>(artifact.CommonEvents)
             : new Dictionary<int, Program>();
+    }
+
+    private static Dictionary<int, Program> PreloadIndexedEvents(ProgramBinaryCodec index)
+    {
+        var programs = new Dictionary<int, Program>(index.CommonCount);
+        var titles = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var header in index.Headers)
+        {
+            var program = new Program
+            {
+                Id = header.Id, Title = header.Title,
+                RunCondition = header.Trigger, ConditionVariable = header.Variable,
+                ConditionOperator = header.Operator, ConditionValue = header.Value
+            };
+            DeferredPrograms.Add(program, index);
+            programs.Add(header.Id, program);
+            if (header.Title.Length != 0) titles.TryAdd(header.Title, header.Id);
+        }
+
+        // Limit speculative decoding even if an untrusted call graph fans out to every event.
+        const int maxBootSlots = 16384;
+        const int maxBootEvents = 96;
+        int bootSlots = 0;
+        var pending = new Queue<int>();
+        var scheduled = new HashSet<int>();
+        void Schedule(int id)
+        {
+            if (scheduled.Count < maxBootEvents && programs.ContainsKey(id) && scheduled.Add(id))
+                pending.Enqueue(id);
+        }
+
+        // The day sentinel runs on the first auto sync. TitleMap event 2 calls 549 before input.
+        Schedule(WolfIds.TitleMenu);
+        Schedule(38);
+        Schedule(549);
+        while (bootSlots < maxBootSlots && pending.TryDequeue(out int id))
+        {
+            var body = index.ReadCommon(id)!.Program;
+            programs[id] = body;
+            bootSlots += body.Len;
+            foreach (var slot in body.Slots)
+            {
+                if (slot.Opcode == 210 && slot.Params.Length != 0
+                    && !Magic.Decode(slot.Params[0]).IsStorage
+                    && EventVm.ResolveCallTarget(slot.Params[0], id, relative600: true) is int target)
+                    Schedule(target);
+                else if (slot.Opcode == 300 && slot.Strings.Length != 0
+                         && titles.TryGetValue(slot.Strings[0], out int named))
+                    Schedule(named);
+            }
+        }
+        return programs;
     }
 
     /// <summary>
@@ -171,18 +236,15 @@ public static partial class ProgramLoader
     /// </summary>
     public static bool WarmDeferredMaps(string jsonPath)
     {
-        string? resolved = JsonArtifactIo.ResolvePath(jsonPath);
-        if (resolved == null) return false;
-        string key = Path.GetFullPath(resolved);
-        lock (CacheLock)
+        var artifact = LoadArtifact(jsonPath);
+        if (artifact?.Binary is { } index)
         {
-            if (Artifacts.TryGetValue(key, out CachedPrograms? cached) && !cached.HasDeferredMaps)
-            {
-                cached.LastAccessSeq = ++_cacheAccessSequence;
-                return true;
-            }
+            index.ReadCommon(42);
+            index.ReadCommon(14);
+            index.ReadMap("Map003.mps");
+            index.ReadMap("SampleMapA.mps");
         }
-        return LoadArtifact(jsonPath, deferNonTitleMaps: false) != null;
+        return artifact != null;
     }
 
     private static void ReadMapIdsStreaming(ref Utf8StreamJsonReader reader, Dictionary<string, int> map)
@@ -323,6 +385,26 @@ public static partial class ProgramLoader
                 return entry;
         }
         return null;
+    }
+}
+
+/// <summary>
+/// Keyed program lookup resolves deferred binary bodies on demand while <c>Values</c>
+/// enumeration stays metadata-only for <see cref="AutoEvents"/>.
+/// </summary>
+public sealed class ProgramDictionary : Dictionary<int, Program>
+{
+    public new Program this[int key]
+    {
+        get => ProgramLoader.ResolveProgram(base[key]);
+        set => base[key] = value;
+    }
+
+    public new bool TryGetValue(int key, [MaybeNullWhen(false)] out Program value)
+    {
+        if (!base.TryGetValue(key, out value)) return false;
+        value = ProgramLoader.ResolveProgram(value);
+        return true;
     }
 }
 

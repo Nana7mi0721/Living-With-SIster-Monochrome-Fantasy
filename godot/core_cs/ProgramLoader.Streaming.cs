@@ -1128,28 +1128,6 @@ public static partial class ProgramLoader
         }
         rawEvents.Add(rawProgram);
 
-        if (!byId.TryGetValue(eventId, out var def))
-        {
-            if (pageCount < 0 || pageCount > MaxPagesPerEvent)
-                throw new InvalidDataException($"Map {mapId} event {eventId} page_count {pageCount} out of bounds (max {MaxPagesPerEvent}).");
-            def = new MapEventDef
-            {
-                Id = eventId,
-                Name = titleString ?? eventNameString ?? "",
-                X = x,
-                Y = y,
-                PageCount = pageCount,
-                Graphic = graphic
-            };
-            byId[eventId] = def;
-            mapEvents.Add(def);
-        }
-
-        if (pageIndex < 0) return;
-        if (pageIndex >= MaxPagesPerEvent)
-            throw new InvalidDataException($"Map {mapId} event {eventId} page {pageIndex} out of bounds (max {MaxPagesPerEvent - 1}).");
-        while (def.Pages.Count <= pageIndex) def.Pages.Add(new MapEventPage());
-
         var page = new MapEventPage
         {
             Page = pageIndex,
@@ -1167,10 +1145,37 @@ public static partial class ProgramLoader
                 page.Conditions[i] = pageConditions[i];
         }
 
-        // An instruction-less page is not a runnable program (map_runtime.rs collect_except).
-        if (realInstructions > 0)
-            page.Program = rawProgram;
+        AddMapPage(mapId, mapEvents, byId, rawProgram, titleString ?? eventNameString ?? "", x, y, pageCount, page);
+    }
 
-        def.Pages[pageIndex] = page;
+    internal static void AddMapPage(int mapId, List<MapEventDef> mapEvents, Dictionary<int, MapEventDef> byId,
+        Program rawProgram, string name, int x, int y, int pageCount, MapEventPage page)
+    {
+        int eventId = rawProgram.Id;
+        if (!byId.TryGetValue(eventId, out var def))
+        {
+            if (pageCount < 0 || pageCount > MaxPagesPerEvent)
+                throw new InvalidDataException($"Map {mapId} event {eventId} page_count {pageCount} out of bounds (max {MaxPagesPerEvent}).");
+            def = new MapEventDef
+            {
+                Id = eventId,
+                Name = name,
+                X = x,
+                Y = y,
+                PageCount = pageCount,
+                Graphic = page.Graphic
+            };
+            byId[eventId] = def;
+            mapEvents.Add(def);
+        }
+
+        if (page.Page < 0) return;
+        if (page.Page >= MaxPagesPerEvent)
+            throw new InvalidDataException($"Map {mapId} event {eventId} page {page.Page} out of bounds (max {MaxPagesPerEvent - 1}).");
+        while (def.Pages.Count <= page.Page) def.Pages.Add(new MapEventPage());
+        // Instruction-less pages remain in the raw program list but cannot run.
+        if (page.RealInstructions > 0)
+            page.Program = rawProgram;
+        def.Pages[page.Page] = page;
     }
 }

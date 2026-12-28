@@ -5,6 +5,7 @@ Adapts the proven APK packaging pattern to LWSMF's data contract:
 - Compacted JSON files (`game_data/{manifest,programs,database,map_tiles}.json`)
   are staged with `.blob` suffixes so Godot packs them cleanly as raw payloads.
 - Database schemas (`work/all/BasicData/*.project`) are staged with `.blob`.
+- A current programs.lwsbin is unpacked as a seekable file, even with --brotli.
 - `work/all/media.pak` is staged with `.blob.cfb` (so Android AssetManager keeps
   it STORED/uncompressed rather than deflating 400+ MB on APK build) and marked
   `"direct_res": true` in `mobile_data_manifest.json` for zero-copy `res://`
@@ -140,6 +141,15 @@ def collect_plan(
             fail(f"missing or empty game_data file: {src}")
         compact = name in ("programs.json", "database.json", "map_tiles.json")
         items.append((f"game_data/{name}", src, compact))
+
+    # Bootstrap copies entries in manifest order, assigning fresh modification times.
+    binary = gd / "programs.lwsbin"
+    if binary.is_symlink():
+        fail("refusing symlink programs.lwsbin")
+    if binary.is_file() and binary.stat().st_mtime_ns >= (gd / "programs.json").stat().st_mtime_ns:
+        if binary.stat().st_size == 0:
+            fail("empty programs.lwsbin")
+        items.append(("game_data/programs.lwsbin", binary, False))
 
     for name in PROJECT_FILES:
         src = wa / "BasicData" / name

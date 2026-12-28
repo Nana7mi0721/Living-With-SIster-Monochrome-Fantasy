@@ -105,7 +105,7 @@ public sealed partial class EventVm
     internal void InvalidateAutoEvents() => _stateVersion++;
     public WolfRng Rng { get; } = WolfRng.FromEnvironment();
     public List<Instance> Instances { get; } = new();
-    public Dictionary<int, Program> Programs { get; } = new();
+    public ProgramDictionary Programs { get; } = new();
     public ulong Frame { get; private set; }
     public IHost Host { get; set; } = new NullHost();
     /// <summary>Persistent CSelf bank per common event (exec.rs common_self).</summary>
