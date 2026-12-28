@@ -864,6 +864,7 @@ public sealed class WolfArchiveReader : IDisposable
                     int dirStepBudget = MaxEntries * 2;
                     WalkDirectoryV8(
                         headArr,
+                        headLen,
                         fileTabOffset: checked((int)fileTabRel),
                         dirTabOffset: checked((int)dirTabRel),
                         dirRelOffset: 0,
@@ -959,8 +960,10 @@ public sealed class WolfArchiveReader : IDisposable
 
                     var entries = new List<WolfArchiveEntry>();
                     long totalNameBytes = 0;
+                    int dirStepBudget = MaxEntries * 2;
                     WalkDirectoryV6(
                         working,
+                        headIntLen,
                         fileTabOffset: checked((int)fileTabRel),
                         dirTabOffset: checked((int)dirTabRel),
                         dirRelOffset: 0,
@@ -968,7 +971,8 @@ public sealed class WolfArchiveReader : IDisposable
                         visitedDirs: new HashSet<ulong>(),
                         depth: 0,
                         entries: entries,
-                        totalNameBytes: ref totalNameBytes);
+                        totalNameBytes: ref totalNameBytes,
+                        stepBudget: ref dirStepBudget);
 
                     IsEncrypted = encrypted;
                     _keyString = key;
@@ -999,6 +1003,7 @@ public sealed class WolfArchiveReader : IDisposable
 
     private void WalkDirectoryV8(
         byte[] head,
+        int headLen,
         int fileTabOffset,
         int dirTabOffset,
         ulong dirRelOffset,
@@ -1017,12 +1022,13 @@ public sealed class WolfArchiveReader : IDisposable
         if (!visitedDirs.Add(dirRelOffset))
             throw new InvalidDataException("DXArchive cyclic directory detected.");
 
+        ReadOnlySpan<byte> headSpan = head.AsSpan(0, headLen);
         int dirPos = checked(dirTabOffset + checked((int)dirRelOffset));
-        if (dirPos < dirTabOffset || dirPos + 32 > head.Length)
+        if (dirPos < dirTabOffset || dirPos + 32 > headLen)
             throw new InvalidDataException($"DXArchive v8 directory out of bounds: {dirPos}.");
 
-        ulong fileHeadNum = BinaryPrimitives.ReadUInt64LittleEndian(head.AsSpan(dirPos + 16, 8));
-        ulong fileHeadAddr = BinaryPrimitives.ReadUInt64LittleEndian(head.AsSpan(dirPos + 24, 8));
+        ulong fileHeadNum = BinaryPrimitives.ReadUInt64LittleEndian(headSpan.Slice(dirPos + 16, 8));
+        ulong fileHeadAddr = BinaryPrimitives.ReadUInt64LittleEndian(headSpan.Slice(dirPos + 24, 8));
         if (fileHeadNum > (ulong)MaxEntries)
             throw new InvalidDataException($"DXArchive v8 directory entry count exceeds limit: {fileHeadNum}.");
         if (dirTabOffset >= fileTabOffset && fileHeadNum > (ulong)((dirTabOffset - fileTabOffset) / 72))
@@ -1061,7 +1067,7 @@ public sealed class WolfArchiveReader : IDisposable
                 byte[][] childAncestors = new byte[ancestorsBottomUp.Length + 1][];
                 childAncestors[0] = upperBytes;
                 Array.Copy(ancestorsBottomUp, 0, childAncestors, 1, ancestorsBottomUp.Length);
-                WalkDirectoryV8(head, fileTabOffset, dirTabOffset, dataAddr, fullRel, childAncestors, visitedDirs, depth + 1, entries, ref totalNameBytes, ref stepBudget);
+                WalkDirectoryV8(head, headLen, fileTabOffset, dirTabOffset, dataAddr, fullRel, childAncestors, visitedDirs, depth + 1, entries, ref totalNameBytes, ref stepBudget);
             }
             else
             {
@@ -1082,6 +1088,7 @@ public sealed class WolfArchiveReader : IDisposable
 
     private void WalkDirectoryV6(
         byte[] head,
+        int headLen,
         int fileTabOffset,
         int dirTabOffset,
         ulong dirRelOffset,
@@ -1089,24 +1096,30 @@ public sealed class WolfArchiveReader : IDisposable
         HashSet<ulong> visitedDirs,
         int depth,
         List<WolfArchiveEntry> entries,
-        ref long totalNameBytes)
+        ref long totalNameBytes,
+        ref int stepBudget)
     {
         if (depth > 64)
             throw new InvalidDataException("DXArchive directory nesting exceeds 64 levels.");
+        if (--stepBudget < 0)
+            throw new InvalidDataException("DXArchive directory traversal step budget exceeded.");
         if (!visitedDirs.Add(dirRelOffset))
             throw new InvalidDataException("DXArchive cyclic directory detected.");
 
+        ReadOnlySpan<byte> headSpan = head.AsSpan(0, headLen);
         int dirPos = checked(dirTabOffset + checked((int)dirRelOffset));
-        if (dirPos < dirTabOffset || dirPos + 16 > head.Length)
+        if (dirPos < dirTabOffset || dirPos + 16 > headLen)
             throw new InvalidDataException($"DXArchive v{Version} directory out of bounds.");
 
-        uint fileHeadNum = BinaryPrimitives.ReadUInt32LittleEndian(head.AsSpan(dirPos + 8, 4));
-        uint fileHeadAddr = BinaryPrimitives.ReadUInt32LittleEndian(head.AsSpan(dirPos + 12, 4));
+        uint fileHeadNum = BinaryPrimitives.ReadUInt32LittleEndian(headSpan.Slice(dirPos + 8, 4));
+        uint fileHeadAddr = BinaryPrimitives.ReadUInt32LittleEndian(headSpan.Slice(dirPos + 12, 4));
         if (fileHeadNum > (uint)MaxEntries)
             throw new InvalidDataException($"DXArchive v{Version} entry count exceeds limit.");
 
         for (uint i = 0; i < fileHeadNum; i++)
         {
+            if (--stepBudget < 0)
+                throw new InvalidDataException("DXArchive directory traversal step budget exceeded.");
             if (entries.Count >= MaxEntries)
                 throw new InvalidDataException($"DXArchive total entries exceed limit ({MaxEntries}).");
 
@@ -1114,11 +1127,11 @@ public sealed class WolfArchiveReader : IDisposable
             if (fhPos < fileTabOffset || fhPos + 44 > dirTabOffset)
                 throw new InvalidDataException($"DXArchive v{Version} FILEHEAD out of bounds.");
 
-            uint nameAddr = BinaryPrimitives.ReadUInt32LittleEndian(head.AsSpan(fhPos + 0, 4));
-            uint attrs = BinaryPrimitives.ReadUInt32LittleEndian(head.AsSpan(fhPos + 4, 4));
-            uint dataAddr = BinaryPrimitives.ReadUInt32LittleEndian(head.AsSpan(fhPos + 32, 4));
-            uint dataSize = BinaryPrimitives.ReadUInt32LittleEndian(head.AsSpan(fhPos + 36, 4));
-            uint pressSize = BinaryPrimitives.ReadUInt32LittleEndian(head.AsSpan(fhPos + 40, 4));
+            uint nameAddr = BinaryPrimitives.ReadUInt32LittleEndian(headSpan.Slice(fhPos + 0, 4));
+            uint attrs = BinaryPrimitives.ReadUInt32LittleEndian(headSpan.Slice(fhPos + 4, 4));
+            uint dataAddr = BinaryPrimitives.ReadUInt32LittleEndian(headSpan.Slice(fhPos + 32, 4));
+            uint dataSize = BinaryPrimitives.ReadUInt32LittleEndian(headSpan.Slice(fhPos + 36, 4));
+            uint pressSize = BinaryPrimitives.ReadUInt32LittleEndian(headSpan.Slice(fhPos + 40, 4));
 
             (string origName, byte[] upperBytes) = ReadAndVerifyName(head, checked((int)nameAddr), fileTabOffset);
             if (!IsSafeArchiveSegment(origName))
@@ -1132,7 +1145,7 @@ public sealed class WolfArchiveReader : IDisposable
 
             if ((attrs & 0x10U) != 0)
             {
-                WalkDirectoryV6(head, fileTabOffset, dirTabOffset, dataAddr, fullRel, visitedDirs, depth + 1, entries, ref totalNameBytes);
+                WalkDirectoryV6(head, headLen, fileTabOffset, dirTabOffset, dataAddr, fullRel, visitedDirs, depth + 1, entries, ref totalNameBytes, ref stepBudget);
             }
             else
             {
@@ -1301,7 +1314,8 @@ public sealed class WolfArchiveReader : IDisposable
                     KeyConvV8(huffInSpan, perFileKey, (long)entry.DataSize);
                 bool splitC = HuffmanEncodeKB != 0xFF && entry.PressDataSize > (ulong)(hBytes * 2);
                 ulong maxHuffOutC = splitC ? (ulong)(hBytes * 2) : Math.Min(entry.PressDataSize, (ulong)MaxEntryBytes);
-                huffOut = HuffmanDecodePooled(huffInSpan, maxHuffOutC, long.MaxValue, out int huffOutLen);
+                long maxHuffStepsC = Math.Max(65536L, (long)Math.Min(maxHuffOutC, (ulong)MaxEntryBytes) * 64L);
+                huffOut = HuffmanDecodePooled(huffInSpan, maxHuffOutC, maxHuffStepsC, out int huffOutLen);
                 ReadOnlySpan<byte> huffOutSpan = huffOut != null ? huffOut.AsSpan(0, huffOutLen) : ReadOnlySpan<byte>.Empty;
 
                 if (splitC)
@@ -1351,10 +1365,11 @@ public sealed class WolfArchiveReader : IDisposable
                     KeyConvV8(huffInSpan, perFileKey, (long)entry.DataSize);
                 bool splitD = HuffmanEncodeKB != 0xFF && entry.DataSize > (ulong)(hBytes * 2);
                 ulong maxHuffOutD = splitD ? (ulong)(hBytes * 2) : Math.Min(entry.DataSize, (ulong)MaxEntryBytes);
+                long maxHuffStepsD = Math.Max(65536L, (long)Math.Min(maxHuffOutD, (ulong)MaxEntryBytes) * 64L);
 
                 if (splitD)
                 {
-                    huffOut = HuffmanDecodePooled(huffInSpan, maxHuffOutD, long.MaxValue, out int huffOutLen);
+                    huffOut = HuffmanDecodePooled(huffInSpan, maxHuffOutD, maxHuffStepsD, out int huffOutLen);
                     int outLen = expectedLen;
                     int midLen = checked(outLen - hBytes * 2);
                     long afterHuff = checked(dataOffset + huffLen);
@@ -1374,7 +1389,7 @@ public sealed class WolfArchiveReader : IDisposable
                 }
                 else
                 {
-                    decodedLen = HuffmanDecodeInto(huffInSpan, maxHuffOutD, long.MaxValue, outSpan);
+                    decodedLen = HuffmanDecodeInto(huffInSpan, maxHuffOutD, maxHuffStepsD, outSpan);
                 }
             }
             finally

@@ -5136,8 +5136,11 @@ func _test_display_fps_tiers_pacing_and_low_power_prefs(failures: Array[String])
 	if int(pol_30["vsync_mode"]) != DisplayServer.VSYNC_ENABLED or int(pol_30["engine_max_fps"]) != 30 or bool(pol_30["use_win_pacer"]):
 		failures.append("30 fps power-saving tier must keep VSYNC_ENABLED + max_fps=30 (got %s)" % str(pol_30))
 	var pol_mob := DisplayAndHotkeyPrefs.compute_frame_pacing_policy(120, 120.0, false, false, false)
-	if int(pol_mob["vsync_mode"]) != DisplayServer.VSYNC_ENABLED or int(pol_mob["engine_max_fps"]) != 120 or bool(pol_mob["use_win_pacer"]):
-		failures.append("mobile platform must keep VSYNC_ENABLED + max_fps=target (got %s)" % str(pol_mob))
+	if int(pol_mob["vsync_mode"]) != DisplayServer.VSYNC_ENABLED or int(pol_mob["engine_max_fps"]) != 0 or bool(pol_mob["use_win_pacer"]):
+		failures.append("mobile platform with matching refresh rate must keep VSYNC_ENABLED + max_fps=0 (got %s)" % str(pol_mob))
+	var pol_mob_high_hz := DisplayAndHotkeyPrefs.compute_frame_pacing_policy(60, 120.0, false, false, false)
+	if int(pol_mob_high_hz["vsync_mode"]) != DisplayServer.VSYNC_ENABLED or int(pol_mob_high_hz["engine_max_fps"]) != 60 or bool(pol_mob_high_hz["use_win_pacer"]):
+		failures.append("mobile platform with higher refresh rate must keep VSYNC_ENABLED + max_fps=target (got %s)" % str(pol_mob_high_hz))
 
 	# Platform defaults and persistence roundtrip for target_fps & low_power_idle_throttle.
 	var desktop_prefs := DisplayAndHotkeyPrefs.new()

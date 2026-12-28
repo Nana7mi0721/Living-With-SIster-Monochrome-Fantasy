@@ -19,6 +19,10 @@ public sealed class GameDatabase
     public const int RowClearColumn = -2;
     public const int ExtensionRowBase = 100;
     public const int MaxRowCount = 100_000;
+    public const int MaxColumnIndex = 4096;
+    public const int MaxOverlayEntries = 200_000;
+    public const int MaxOverlayTextChars = EventVm.MaxStringChars;
+    public const long MaxOverlayTotalTextBytes = 64L * 1024 * 1024;
     public const int MaxFirstEmptySteps = 100_000;
 
     /// <summary>Charge scan iterations to the caller's budget; false aborts the scan.</summary>
@@ -104,6 +108,7 @@ public sealed class GameDatabase
     private readonly Dictionary<(DbContainer, int, int, int), string> _texts = new();
     private readonly Dictionary<(DbContainer, int, int, int), int> _engineCells = new();
     private readonly Dictionary<(DbContainer, int, int, int), string> _engineTexts = new();
+    private long _overlayTextBytes;
 
     public string SourcePath { get; }
 
@@ -394,6 +399,52 @@ public sealed class GameDatabase
         _cells.Clear();
         _texts.Clear();
         _rowCounts.Clear();
+        _overlayTextBytes = 0;
+    }
+
+    private bool IsValidColumn(DbContainer container, int dbType, int column)
+    {
+        if (column < 0 || column > MaxColumnIndex)
+            return false;
+        int fieldCount = FieldCount(container, dbType);
+        return fieldCount < 0 || column < Math.Max(fieldCount, MaxColumnIndex + 1);
+    }
+
+    private void RemoveOverlayText((DbContainer, int, int, int) key)
+    {
+        if (_texts.Remove(key, out string? oldText) && oldText != null)
+            _overlayTextBytes = Math.Max(0L, _overlayTextBytes - oldText.Length * 2L);
+    }
+
+    private bool TrySetOverlayNum((DbContainer, int, int, int) key, int value)
+    {
+        bool exists = _cells.ContainsKey(key) || _texts.ContainsKey(key);
+        if (!exists && _cells.Count + _texts.Count >= MaxOverlayEntries)
+            return false;
+        _cells[key] = value;
+        RemoveOverlayText(key);
+        return true;
+    }
+
+    private bool TrySetOverlayText((DbContainer, int, int, int) key, string? value)
+    {
+        bool exists = _cells.ContainsKey(key) || _texts.ContainsKey(key);
+        if (!exists && _cells.Count + _texts.Count >= MaxOverlayEntries)
+            return false;
+        string safe = value ?? "";
+        if (safe.Length > MaxOverlayTextChars)
+            safe = safe.Substring(0, MaxOverlayTextChars);
+        long oldBytes = _texts.TryGetValue(key, out string? prev) && prev != null ? prev.Length * 2L : 0L;
+        long remainingBytes = MaxOverlayTotalTextBytes - _overlayTextBytes + oldBytes;
+        if (remainingBytes <= 0)
+            return false;
+        long maxCharsByBudget = remainingBytes / 2L;
+        if (safe.Length > maxCharsByBudget)
+            safe = safe.Substring(0, (int)maxCharsByBudget);
+        _cells.Remove(key);
+        _texts[key] = safe;
+        _overlayTextBytes = Math.Max(0L, _overlayTextBytes - oldBytes + safe.Length * 2L);
+        return true;
     }
 
     /// <summary>Capture all runtime op250 overlay writes in deterministic order for SaveState persistence.</summary>
@@ -473,7 +524,7 @@ public sealed class GameDatabase
         }
         foreach (var cell in overlays.Nums)
         {
-            if (cell.Container is < 0 or > 2 || cell.Type < 0 || cell.Row is < 0 or > MaxRowCount || cell.Column < 0) continue;
+            if (cell.Container is < 0 or > 2 || cell.Type < 0 || cell.Row is < 0 or > MaxRowCount || cell.Column is < 0 or > MaxColumnIndex) continue;
             var container = (DbContainer)cell.Container;
             var key = (container, cell.Type, cell.Row, cell.Column);
             if (!_engineCells.ContainsKey(key) && !_engineTexts.ContainsKey(key)
@@ -481,14 +532,16 @@ public sealed class GameDatabase
             {
                 continue;
             }
-            _cells[key] = cell.Value;
-            _texts.Remove(key);
+            if (!TrySetOverlayNum(key, cell.Value))
+                break;
         }
         foreach (var cell in overlays.Texts)
         {
-            if (cell.Container is < 0 or > 2 || cell.Type < 0 || cell.Row is < 0 or > MaxRowCount || cell.Column < 0) continue;
+            if (cell.Container is < 0 or > 2 || cell.Type < 0 || cell.Row is < 0 or > MaxRowCount || cell.Column is < 0 or > MaxColumnIndex) continue;
             var container = (DbContainer)cell.Container;
             string textVal = cell.Value ?? "";
+            if (textVal.Length > MaxOverlayTextChars)
+                textVal = textVal.Substring(0, MaxOverlayTextChars);
             var key = (container, cell.Type, cell.Row, cell.Column);
             if (!_engineCells.ContainsKey(key) && !_engineTexts.ContainsKey(key)
                 && TryTableText(container, cell.Type, cell.Row, cell.Column, out string baseText)
@@ -496,8 +549,8 @@ public sealed class GameDatabase
             {
                 continue;
             }
-            _texts[key] = textVal;
-            _cells.Remove(key);
+            if (!TrySetOverlayText(key, textVal))
+                break;
         }
     }
 
@@ -602,16 +655,33 @@ public sealed class GameDatabase
             {
                 foreach (var c in overlays.Nums)
                 {
-                    if (c.Container is < 0 or > 2 || c.Type < 0 || c.Row is < 0 or > MaxRowCount || c.Column < 0) continue;
+                    if (c.Container is < 0 or > 2 || c.Type < 0 || c.Row is < 0 or > MaxRowCount || c.Column is < 0 or > MaxColumnIndex) continue;
+                    if (idx.Nums.Count + idx.Texts.Count >= MaxOverlayEntries && !idx.Nums.ContainsKey(((DbContainer)c.Container, c.Type, c.Row, c.Column)))
+                        break;
                     idx.Nums[((DbContainer)c.Container, c.Type, c.Row, c.Column)] = c.Value;
                 }
             }
             if (overlays.Texts != null)
             {
+                long totalTextBytes = 0;
                 foreach (var c in overlays.Texts)
                 {
-                    if (c.Container is < 0 or > 2 || c.Type < 0 || c.Row is < 0 or > MaxRowCount || c.Column < 0) continue;
-                    idx.Texts[((DbContainer)c.Container, c.Type, c.Row, c.Column)] = c.Value ?? "";
+                    if (c.Container is < 0 or > 2 || c.Type < 0 || c.Row is < 0 or > MaxRowCount || c.Column is < 0 or > MaxColumnIndex) continue;
+                    var key = ((DbContainer)c.Container, c.Type, c.Row, c.Column);
+                    if (idx.Nums.Count + idx.Texts.Count >= MaxOverlayEntries && !idx.Texts.ContainsKey(key))
+                        break;
+                    string safe = c.Value ?? "";
+                    if (safe.Length > MaxOverlayTextChars)
+                        safe = safe.Substring(0, MaxOverlayTextChars);
+                    long oldBytes = idx.Texts.TryGetValue(key, out string? prev) && prev != null ? prev.Length * 2L : 0L;
+                    long remainingBytes = MaxOverlayTotalTextBytes - totalTextBytes + oldBytes;
+                    if (remainingBytes <= 0)
+                        break;
+                    long maxCharsByBudget = remainingBytes / 2L;
+                    if (safe.Length > maxCharsByBudget)
+                        safe = safe.Substring(0, (int)maxCharsByBudget);
+                    idx.Texts[key] = safe;
+                    totalTextBytes = Math.Max(0L, totalTextBytes - oldBytes + safe.Length * 2L);
                 }
             }
             return idx;
@@ -979,7 +1049,7 @@ public sealed class GameDatabase
         foreach (var key in new List<(DbContainer, int, int, int)>(_texts.Keys))
         {
             if (key.Item1 == container && key.Item2 == dbType && key.Item3 >= count && key.Item3 >= 0)
-                _texts.Remove(key);
+                RemoveOverlayText(key);
         }
     }
 
@@ -991,19 +1061,22 @@ public sealed class GameDatabase
         var table = tables[dbType];
         for (int column = 0; column < table.Fields.Length; column++)
         {
-            _cells.Remove((container, dbType, row, column));
-            _texts.Remove((container, dbType, row, column));
+            var key = (container, dbType, row, column);
+            _cells.Remove(key);
+            RemoveOverlayText(key);
         }
         for (int column = 0; column < table.Fields.Length; column++)
         {
-            if (table.Fields[column].IsString) _texts[(container, dbType, row, column)] = "";
-            else _cells[(container, dbType, row, column)] = 0;
+            if (table.Fields[column].IsString) TrySetOverlayText((container, dbType, row, column), "");
+            else TrySetOverlayNum((container, dbType, row, column), 0);
         }
         return true;
     }
 
     private bool SetNum(DbContainer container, int dbType, int row, int column, int value)
     {
+        if (!IsValidColumn(container, dbType, column))
+            return false;
         if (column >= 0 && column < FieldCount(container, dbType))
         {
             // A numeric write never overwrites a text cell that already has text,
@@ -1017,13 +1090,13 @@ public sealed class GameDatabase
                 if (text.Length > 0) return false;
             }
         }
-        _cells[(container, dbType, row, column)] = value;
-        _texts.Remove((container, dbType, row, column));
-        return true;
+        return TrySetOverlayNum((container, dbType, row, column), value);
     }
 
     private void SetText(DbContainer container, int dbType, int row, int column, string value)
     {
+        if (!IsValidColumn(container, dbType, column))
+            return;
         if (column >= 0 && column < FieldCount(container, dbType))
         {
             var field = _tables[container][dbType].Fields[column];
@@ -1037,8 +1110,7 @@ public sealed class GameDatabase
                 return;
             }
         }
-        _cells.Remove((container, dbType, row, column));
-        _texts[(container, dbType, row, column)] = value;
+        TrySetOverlayText((container, dbType, row, column), value);
     }
 
     private int FirstEmptyRow(DbContainer container, int dbType) =>

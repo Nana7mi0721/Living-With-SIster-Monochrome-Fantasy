@@ -358,7 +358,7 @@ internal object AndroidDisplayRefreshHelper {
         targetFps: Int,
         toleranceHz: Float = REFRESH_TOLERANCE_HZ,
     ): DisplayModeSpec? {
-        if (targetFps <= 60) {
+        if (targetFps < 60) {
             return null
         }
         val filtered = filterSameResolutionModes(modes, activeWidth, activeHeight)
@@ -382,7 +382,7 @@ internal object AndroidDisplayRefreshHelper {
         activeHeight: Int,
         targetFps: Int,
     ): TargetFrameRatePlan {
-        if (targetFps <= 60) {
+        if (targetFps <= 0) {
             return TargetFrameRatePlan(
                 preferredDisplayModeId = 0,
                 preferredRefreshRate = 0f,
@@ -393,8 +393,8 @@ internal object AndroidDisplayRefreshHelper {
         val target = targetFps.toFloat()
         return TargetFrameRatePlan(
             preferredDisplayModeId = matched?.modeId ?: 0,
-            preferredRefreshRate = target,
-            surfaceFrameRate = target,
+            preferredRefreshRate = if (targetFps >= 60) target else 0f,
+            surfaceFrameRate = if (targetFps >= 60) target else 0f,
         )
     }
 

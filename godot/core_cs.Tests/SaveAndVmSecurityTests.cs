@@ -2806,4 +2806,77 @@ public sealed class SaveAndVmSecurityTests
             Directory.Delete(tmp, recursive: true);
         }
     }
+
+    [Fact]
+    public void TextExpander_SharedBudgetAndUnclosedBrackets_TerminateCleanly()
+    {
+        var prog = new Program { Id = 1, Title = "test", SelfBase = 0 };
+        var inst = new Instance { Program = prog };
+        var vars = new Variables();
+        vars.SetStr(1, "\\s[1]");
+        int dbCalls = 0;
+        string selfNested = TextExpander.Expand("\\udb[\\s[1]:0:0]\\udb[\\s[1]:0:0]", inst, vars, (k, t, r, c) =>
+        {
+            dbCalls++;
+            return "1";
+        });
+        Assert.NotNull(selfNested);
+        Assert.True(dbCalls <= TextExpander.MaxTotalExpansions);
+
+        var unclosed = new System.Text.StringBuilder();
+        for (int i = 0; i < 4000; i++)
+            unclosed.Append("\\s[");
+        string unclosedOut = TextExpander.Expand(unclosed.ToString(), inst, vars);
+        Assert.Equal(unclosed.ToString(), unclosedOut);
+    }
+
+    [Fact]
+    public void Variables_TracksGlobalStringCharCount_AcrossStringsSysStringsAndSelfVars()
+    {
+        var vars = new Variables();
+        vars.SetStr(0, "abcde");
+        Assert.Equal(5, vars.TotalStringChars);
+        vars.SetSysStr(0, "xyz");
+        Assert.Equal(8, vars.TotalStringChars);
+        vars.SetStr(0, "a");
+        Assert.Equal(4, vars.TotalStringChars);
+        vars.Clear();
+        Assert.Equal(0, vars.TotalStringChars);
+
+        var self = new SelfVars();
+        self.SetStr(0, "hello");
+        Assert.Equal(5, self.TotalStringChars);
+        self.SetStr(0, "hi");
+        Assert.Equal(2, self.TotalStringChars);
+        var cloned = self.Clone();
+        Assert.Equal(2, cloned.TotalStringChars);
+    }
+
+    [Fact]
+    public void GameDatabase_RejectsOutOfRangeOverlayColumns_AndCapsTotalEntries()
+    {
+        var db = GameDatabase.CreateFromContainers(null, null, null);
+        var badOverlays = new SavedDbOverlays();
+        badOverlays.Nums.Add(new SavedDbNumCell
+        {
+            Container = (int)DbContainer.CData,
+            Type = 0,
+            Row = 0,
+            Column = GameDatabase.MaxColumnIndex + 10,
+            Value = 123
+        });
+        badOverlays.Texts.Add(new SavedDbTextCell
+        {
+            Container = (int)DbContainer.CData,
+            Type = 0,
+            Row = 0,
+            Column = GameDatabase.MaxColumnIndex + 1,
+            Value = "bad"
+        });
+        db.RestoreOverlays(badOverlays);
+        var snap = db.SnapshotOverlays();
+        Assert.Empty(snap.Nums);
+        Assert.Empty(snap.Texts);
+        Assert.Null(GameDatabase.OverlayIndex.Build(badOverlays) is { } idx && (idx.Nums.Count > 0 || idx.Texts.Count > 0) ? idx : null);
+    }
 }

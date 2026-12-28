@@ -142,6 +142,18 @@ public sealed partial class EventVm
     {
         value = ClampStringLength(value ?? "");
         var magic = Magic.Decode(raw);
+        if (value.Length > 0)
+        {
+            long selfChars = SumUniqueSelfStringChars(inst);
+            int oldLen = magic.Kind switch
+            {
+                MagicKind.StrVar => Vars.GetStr((int)magic.Index).Length,
+                MagicKind.SelfVar => inst.Self.GetStr((int)magic.Index).Length,
+                MagicKind.SysVar => Vars.GetSysStr(magic.IsSysStr ? (int)(magic.Index - Magic.SysStrOffset) : (int)magic.Index).Length,
+                _ => 0
+            };
+            value = Vars.ClampForExternalBudget(selfChars, oldLen, value);
+        }
         switch (magic.Kind)
         {
             case MagicKind.StrVar:
@@ -154,6 +166,18 @@ public sealed partial class EventVm
                 Vars.SetSysStr(magic.IsSysStr ? (int)(magic.Index - Magic.SysStrOffset) : (int)magic.Index, value);
                 break;
         }
+    }
+
+    private long SumUniqueSelfStringChars(Instance current)
+    {
+        long total = current.Self.TotalStringChars;
+        for (int i = 0; i < Instances.Count; i++)
+        {
+            SelfVars sv = Instances[i].Self;
+            if (!ReferenceEquals(sv, current.Self))
+                total += sv.TotalStringChars;
+        }
+        return total;
     }
 
     public static int BinaryOp(byte kind, int a, int b)

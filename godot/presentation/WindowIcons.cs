@@ -88,6 +88,46 @@ public partial class WindowIcons : RefCounted
         public IntPtr TaskbarIcon => Volatile.Read(ref _taskbarIcon);
         public IntPtr BigIcon => Volatile.Read(ref _bigIcon);
 
+        private static readonly object DeferredGate = new();
+        private static readonly System.Collections.Generic.List<IconHandleSet> DeferredSets = new();
+
+        static IconHandleSet()
+        {
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => FlushDeferred(forceDestroy: true);
+        }
+
+        private static void RegisterDeferred(IconHandleSet set)
+        {
+            lock (DeferredGate)
+            {
+                FlushDeferredLocked(forceDestroy: false);
+                if (!DeferredSets.Contains(set))
+                    DeferredSets.Add(set);
+            }
+        }
+
+        private static void FlushDeferred(bool forceDestroy)
+        {
+            lock (DeferredGate)
+            {
+                FlushDeferredLocked(forceDestroy);
+            }
+        }
+
+        private static void FlushDeferredLocked(bool forceDestroy)
+        {
+            for (int i = DeferredSets.Count - 1; i >= 0; i--)
+            {
+                IconHandleSet item = DeferredSets[i];
+                if (forceDestroy || !item.IsAnyTrackedWindowAlive())
+                {
+                    item.DestroyIcons();
+                    GC.SuppressFinalize(item);
+                    DeferredSets.RemoveAt(i);
+                }
+            }
+        }
+
         public void Release(bool restoreWindow)
         {
             IntPtr small = Volatile.Read(ref _smallIcon);
@@ -125,12 +165,17 @@ public partial class WindowIcons : RefCounted
                     }
                 }
                 DestroyIcons();
+                GC.SuppressFinalize(this);
             }
             else if (!IsAnyTrackedWindowAlive())
             {
                 DestroyIcons();
+                GC.SuppressFinalize(this);
             }
-            GC.SuppressFinalize(this);
+            else
+            {
+                RegisterDeferred(this);
+            }
         }
 
         public void DestroyWithoutRestore()

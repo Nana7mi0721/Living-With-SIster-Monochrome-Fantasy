@@ -18,6 +18,26 @@ static var _active_transfer_mutex := Mutex.new()
 static var _active_transfer_paths: Dictionary = {}
 
 
+static var _crc32_table: PackedInt64Array = PackedInt64Array()
+
+
+static func _compute_crc32(data: PackedByteArray) -> int:
+	if _crc32_table.is_empty():
+		_crc32_table.resize(256)
+		for i in range(256):
+			var c: int = i
+			for _bit in range(8):
+				if (c & 1) != 0:
+					c = (c >> 1) ^ 0xEDB88320
+				else:
+					c = c >> 1
+			_crc32_table[i] = c
+	var crc: int = 0xFFFFFFFF
+	for b in data:
+		crc = (_crc32_table[(crc ^ b) & 0xFF] ^ (crc >> 8)) & 0xFFFFFFFF
+	return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+
+
 static func create_inflater() -> Object:
 	return _ImportStagingQueue.new()
 
@@ -407,6 +427,12 @@ static func read_zip_entry_checked(f: FileAccess, entry_name: String, meta: Dict
 		if comp_size > 0:
 			f.seek(data_offset)
 			data = f.get_buffer(comp_size)
+			if data.size() != comp_size:
+				return {"ok": false, "error": "读取 ZIP 存储数据失败：%s" % truncate_ui_name(entry_name)}
+		if expected_crc32 >= 0:
+			var actual_crc32 := _compute_crc32(data)
+			if actual_crc32 != (expected_crc32 & 0xFFFFFFFF):
+				return {"ok": false, "error": "ZIP 条目 CRC32 校验失败：%s" % truncate_ui_name(entry_name)}
 	elif method == 8:
 		if comp_size < 0 or comp_size > max_entry_bytes + SAVE_ARCHIVE_MAX_DEFLATE_COMP_SLACK:
 			return {"ok": false, "error": "ZIP 条目压缩大小超出允许范围：%s" % truncate_ui_name(entry_name)}
@@ -668,6 +694,7 @@ static func preflight_zip_central_directory(zip_path: String) -> Dictionary:
 	if pos != cd_buf.size():
 		f.close()
 		return {"ok": false, "error": "ZIP 中央目录存在异常尾随字节"}
+	var entry_ranges: Array[Dictionary] = []
 	for rec in pending_lfh_checks:
 		var entry_name: String = rec["entry_name"]
 		var flags: int = rec["flags"]
@@ -724,6 +751,7 @@ static func preflight_zip_central_directory(zip_path: String) -> Dictionary:
 		if data_offset > cd_offset or comp_size > cd_offset - data_offset:
 			f.close()
 			return {"ok": false, "error": "ZIP 条目数据越界：%s" % truncate_ui_name(entry_name)}
+		var entry_end := data_offset + comp_size
 		if (flags & 0x08) == 0:
 			if lfh_crc32 != cd_crc32:
 				f.close()
@@ -759,6 +787,12 @@ static func preflight_zip_central_directory(zip_path: String) -> Dictionary:
 			if dd_crc != cd_crc32 or dd_comp != comp_size or dd_uncomp != uncomp_size:
 				f.close()
 				return {"ok": false, "error": "ZIP 数据描述符与中央目录不一致：%s" % truncate_ui_name(entry_name)}
+			entry_end = dd_offset + dd_base + min_dd_bytes
+		entry_ranges.append({
+			"start": lfh_offset,
+			"end": entry_end,
+			"name": entry_name,
+		})
 		entry_meta[entry_name] = {
 			"uncomp_size": uncomp_size,
 			"comp_size": comp_size,
@@ -768,6 +802,19 @@ static func preflight_zip_central_directory(zip_path: String) -> Dictionary:
 			"flags": flags,
 			"crc32": cd_crc32,
 		}
+	entry_ranges.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		var sa := int(a["start"])
+		var sb := int(b["start"])
+		if sa != sb:
+			return sa < sb
+		return int(a["end"]) < int(b["end"])
+	)
+	for r_idx in range(1, entry_ranges.size()):
+		var prev_range: Dictionary = entry_ranges[r_idx - 1]
+		var curr_range: Dictionary = entry_ranges[r_idx]
+		if int(prev_range["end"]) > int(curr_range["start"]):
+			f.close()
+			return {"ok": false, "error": "检测到重叠的 ZIP 条目区间：%s" % truncate_ui_name(str(curr_range["name"]))}
 	f.close()
 	return {"ok": true, "total_uncompressed": total_uncompressed, "entry_sizes": entry_sizes, "entry_meta": entry_meta}
 

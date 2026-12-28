@@ -113,8 +113,10 @@ internal sealed class SaveBatchTransaction
                 if (entry.RotateBackup)
                 {
                     string bakPath = entry.TargetPath + ".bak";
+                    EnsureSafeSavePath(bakPath, entry.TargetPath);
                     if (!_indexByPath.ContainsKey(bakPath) && File.Exists(entry.TargetPath))
                     {
+                        EnsureSafeSavePath(entry.TargetPath, entry.TargetPath);
                         byte[]? currentBytes = SaveCodec.TryReadBytes(entry.TargetPath);
                         if (currentBytes != null && SaveCodec.FromUtf8Bytes(currentBytes, stripBom: true) != null)
                         {
@@ -122,6 +124,7 @@ internal sealed class SaveBatchTransaction
                         }
                     }
                 }
+                EnsureSafeSavePath(entry.TargetPath, entry.TargetPath);
                 txEntries.Add(entry);
             }
 
@@ -135,6 +138,9 @@ internal sealed class SaveBatchTransaction
                 {
                     Directory.CreateDirectory(dir);
                 }
+                EnsureSafeSavePath(entry.TargetPath, entry.TargetPath);
+                EnsureSafeSavePath(entry.StagePath, entry.TargetPath);
+                EnsureSafeSavePath(entry.BackupPath, entry.TargetPath);
                 using (var stream = new FileStream(entry.StagePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
                     stream.Write(entry.Bytes, 0, entry.Bytes.Length);
@@ -151,9 +157,11 @@ internal sealed class SaveBatchTransaction
             {
                 StagedEntry entry = txEntries[i];
                 onBeforeCommit?.Invoke(entry.TargetPath);
+                EnsureSafeSavePath(entry.TargetPath, entry.TargetPath);
+                EnsureSafeSavePath(entry.StagePath, entry.TargetPath);
                 AtomicFileIo.MoveWithRetry(entry.StagePath, entry.TargetPath);
-                AtomicFileIo.FsyncParentDirectory(entry.TargetPath);
                 entry.Committed = true;
+                AtomicFileIo.FsyncParentDirectory(entry.TargetPath);
                 invalidateCache?.Invoke(entry.TargetPath);
             }
             committedAll = true;
@@ -402,8 +410,43 @@ internal sealed class SaveBatchTransaction
         return clean;
     }
 
+    private static void EnsureSafeSavePath(string candidatePath, string anchorPath)
+    {
+        string fullCandidate = Path.GetFullPath(candidatePath);
+        string fullAnchor = Path.GetFullPath(anchorPath);
+        string? saveDir = Path.GetDirectoryName(fullAnchor);
+        if (!string.IsNullOrEmpty(saveDir))
+        {
+            string fullSaveDir = Path.GetFullPath(saveDir);
+            string dirWithSep = fullSaveDir.EndsWith(Path.DirectorySeparatorChar)
+                ? fullSaveDir
+                : fullSaveDir + Path.DirectorySeparatorChar;
+            StringComparison cmp = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            if (!fullCandidate.StartsWith(dirWithSep, cmp))
+                throw new IOException($"Refusing save path outside target save directory: {RedactPathLabel(fullCandidate)}");
+            RejectReparsePointIfPresent(fullSaveDir);
+        }
+        RejectReparsePointIfPresent(fullCandidate);
+    }
+
+    private static void RejectReparsePointIfPresent(string path)
+    {
+        if (!File.Exists(path) && !Directory.Exists(path))
+            return;
+        FileAttributes attrs = File.GetAttributes(path);
+        if ((attrs & FileAttributes.ReparsePoint) != 0)
+            throw new IOException($"Refusing symlink or reparse point in save path: {RedactPathLabel(path)}");
+        FileSystemInfo info = Directory.Exists(path) ? new DirectoryInfo(path) : new FileInfo(path);
+        if (info.LinkTarget != null)
+            throw new IOException($"Refusing linked save path: {RedactPathLabel(path)}");
+    }
+
     private static void CopyFileAndFlush(string sourcePath, string destPath)
     {
+        RejectReparsePointIfPresent(sourcePath);
+        RejectReparsePointIfPresent(destPath);
         using var src = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         using var dst = new FileStream(destPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         src.CopyTo(dst);

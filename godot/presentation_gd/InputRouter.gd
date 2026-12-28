@@ -767,8 +767,11 @@ func _handle_screen_touch(st: InputEventScreenTouch) -> bool:
 		hide_virtual_cursor()
 	var clamped := st.position.clamp(Vector2.ZERO, LOGICAL_RECT.size)
 	if ui_touch_consumer.is_valid() and bool(ui_touch_consumer.call(clamped)):
-		clear_touch_state()
-		clear_confirm_hold()
+		if not _touch_session.release_finger(st.index) and not _touch_session.has_active_points():
+			clear_touch_state()
+		elif not _touch_session.has_active_points():
+			_touch_down_hover_only = false
+			clear_confirm_hold()
 		reset_double_tap_state()
 		return false
 	var now_ms := _now_msec()
@@ -797,6 +800,7 @@ func _handle_screen_touch(st: InputEventScreenTouch) -> bool:
 
 	if st.canceled:
 		clear_touch_state()
+		clear_confirm_hold()
 		reset_double_tap_state()
 		return true
 	_touch_session.release_point(st.index, clamped, now_ms)
@@ -872,8 +876,11 @@ func _handle_screen_drag(sd: InputEventScreenDrag) -> bool:
 		hide_virtual_cursor()
 	var clamped := sd.position.clamp(Vector2.ZERO, LOGICAL_RECT.size)
 	if ui_touch_consumer.is_valid() and bool(ui_touch_consumer.call(clamped)):
-		clear_touch_state()
-		clear_confirm_hold()
+		if not _touch_session.release_finger(sd.index) and not _touch_session.has_active_points():
+			clear_touch_state()
+		elif not _touch_session.has_active_points():
+			_touch_down_hover_only = false
+			clear_confirm_hold()
 		reset_double_tap_state()
 		return false
 	var now_ms := _now_msec()

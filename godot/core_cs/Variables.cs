@@ -7,11 +7,25 @@ namespace Lwsmf.Core;
 public sealed class Variables
 {
     public const int MaxSlots = 65536;
+    // Global UTF-16 character cap across strings, sysStrings, and tracked SelfVars (128 MiB).
+    public const long MaxTotalStringChars = 64L * 1024 * 1024;
 
     private readonly List<int> _nums = new();
     private readonly List<string> _strings = new();
     private readonly List<int> _sysNums = new();
     private readonly List<string> _sysStrings = new();
+    private long _stringChars;
+
+    public long TotalStringChars => _stringChars;
+
+    internal string ClampForExternalBudget(long externalChars, int oldLen, string? value)
+    {
+        string safe = value ?? "";
+        long remaining = MaxTotalStringChars - (_stringChars + externalChars) + oldLen;
+        if (remaining <= 0)
+            return "";
+        return safe.Length <= remaining ? safe : safe.Substring(0, (int)remaining);
+    }
 
     public int Get(int index) => index >= 0 && index < _nums.Count ? _nums[index] : 0;
 
@@ -28,7 +42,10 @@ public sealed class Variables
     {
         if (index < 0 || index >= MaxSlots) return;
         while (index >= _strings.Count) _strings.Add("");
-        _strings[index] = value ?? "";
+        int oldLen = _strings[index].Length;
+        string next = ClampForWrite(oldLen, value);
+        _strings[index] = next;
+        _stringChars += next.Length - oldLen;
     }
 
     public int GetSys(int index) => index >= 0 && index < _sysNums.Count ? _sysNums[index] : 0;
@@ -55,9 +72,19 @@ public sealed class Variables
     public void Restore(List<int>? nums, List<string>? strings, List<int>? sysNums, List<string>? sysStrings)
     {
         RestoreInts(_nums, nums);
-        RestoreStrings(_strings, strings);
+        _stringChars = 0;
+        _stringChars += RestoreStrings(_strings, strings, MaxTotalStringChars);
         RestoreInts(_sysNums, sysNums);
-        RestoreStrings(_sysStrings, sysStrings);
+        _stringChars += RestoreStrings(_sysStrings, sysStrings, Math.Max(0L, MaxTotalStringChars - _stringChars));
+    }
+
+    private string ClampForWrite(int oldLen, string? value)
+    {
+        string safe = value ?? "";
+        long remaining = MaxTotalStringChars - _stringChars + oldLen;
+        if (remaining <= 0)
+            return "";
+        return safe.Length <= remaining ? safe : safe.Substring(0, (int)remaining);
     }
 
     private static void RestoreInts(List<int> target, List<int>? source)
@@ -69,13 +96,28 @@ public sealed class Variables
         for (int i = 0; i < n; i++) target.Add(source[i]);
     }
 
-    private static void RestoreStrings(List<string> target, List<string>? source)
+    private static long RestoreStrings(List<string> target, List<string>? source, long budget)
     {
         target.Clear();
-        if (source == null) return;
+        if (source == null || budget <= 0) return 0;
         int n = Math.Min(source.Count, MaxSlots);
         target.EnsureCapacity(n);
-        for (int i = 0; i < n; i++) target.Add(source[i] ?? "");
+        long used = 0;
+        for (int i = 0; i < n; i++)
+        {
+            string s = source[i] ?? "";
+            long remaining = budget - used;
+            if (remaining <= 0)
+            {
+                target.Add("");
+                continue;
+            }
+            if (s.Length > remaining)
+                s = s.Substring(0, (int)remaining);
+            target.Add(s);
+            used += s.Length;
+        }
+        return used;
     }
 
     public string GetSysStr(int index) => index >= 0 && index < _sysStrings.Count ? _sysStrings[index] : "";
@@ -84,7 +126,10 @@ public sealed class Variables
     {
         if (index < 0 || index >= MaxSlots) return;
         while (index >= _sysStrings.Count) _sysStrings.Add("");
-        _sysStrings[index] = value ?? "";
+        int oldLen = _sysStrings[index].Length;
+        string next = ClampForWrite(oldLen, value);
+        _sysStrings[index] = next;
+        _stringChars += next.Length - oldLen;
     }
 }
 
@@ -94,6 +139,9 @@ public sealed class SelfVars
 
     private readonly int[] _nums = new int[TotalSlots];
     private readonly string[] _strings = new string[TotalSlots];
+    private long _stringChars;
+
+    public long TotalStringChars => _stringChars;
 
     public SelfVars()
     {
@@ -122,10 +170,15 @@ public sealed class SelfVars
 
     public void SetStr(int index, string value)
     {
-        if (index >= 0 && index < TotalSlots)
-        {
-            _strings[index] = value ?? "";
-        }
+        if (index < 0 || index >= TotalSlots) return;
+        int oldLen = _strings[index].Length;
+        string safe = value ?? "";
+        long remaining = Variables.MaxTotalStringChars - _stringChars + oldLen;
+        string next = remaining <= 0
+            ? ""
+            : (safe.Length <= remaining ? safe : safe.Substring(0, (int)remaining));
+        _strings[index] = next;
+        _stringChars += next.Length - oldLen;
     }
 
     /// <summary>Carry a finished page's self variables onto the event state.</summary>
@@ -133,6 +186,7 @@ public sealed class SelfVars
     {
         Array.Copy(other._nums, _nums, TotalSlots);
         Array.Copy(other._strings, _strings, TotalSlots);
+        _stringChars = other._stringChars;
     }
 
     public int[] SnapshotNums() => (int[])_nums.Clone();
@@ -147,10 +201,21 @@ public sealed class SelfVars
         Array.Clear(_nums);
         if (nums != null) Array.Copy(nums, _nums, Math.Min(nums.Length, TotalSlots));
         Array.Fill(_strings, "");
+        _stringChars = 0;
         if (strings != null)
         {
             int n = Math.Min(strings.Length, TotalSlots);
-            for (int i = 0; i < n; i++) _strings[i] = strings[i] ?? "";
+            for (int i = 0; i < n; i++)
+            {
+                string s = strings[i] ?? "";
+                long remaining = Variables.MaxTotalStringChars - _stringChars;
+                if (remaining <= 0)
+                    break;
+                if (s.Length > remaining)
+                    s = s.Substring(0, (int)remaining);
+                _strings[i] = s;
+                _stringChars += s.Length;
+            }
         }
     }
 

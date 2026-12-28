@@ -9,6 +9,16 @@ public static class TextExpander
 {
     public const int MaxExpandedChars = EventVm.MaxStringChars;
     public const int MaxRecursionDepth = 16;
+    public const int MaxTotalExpansions = 256;
+    public const int MaxTotalWork = 8 * 1024 * 1024;
+
+    private sealed class ExpandBudget
+    {
+        public int RemainingExpansions;
+        public int RemainingWork;
+        public readonly StringBuilder Scratch = new();
+        public HashSet<int>? FailedOpens;
+    }
 
     /// <summary>
     /// Expand variable and database escapes. <paramref name="readDb"/> receives the WOLF
@@ -16,11 +26,18 @@ public static class TextExpander
     /// text; without it the database escapes stay verbatim for a caller that cannot read cells.
     /// </summary>
     public static string Expand(string text, Instance inst, Variables vars,
-        Func<int, int, int, int, string>? readDb = null) =>
-        ExpandInternal(text, inst, vars, readDb, recursionDepth: 0);
+        Func<int, int, int, int, string>? readDb = null)
+    {
+        var budget = new ExpandBudget
+        {
+            RemainingExpansions = MaxTotalExpansions,
+            RemainingWork = MaxTotalWork,
+        };
+        return ExpandInternal(text, inst, vars, readDb, recursionDepth: 0, budget);
+    }
 
     private static string ExpandInternal(string text, Instance inst, Variables vars,
-        Func<int, int, int, int, string>? readDb, int recursionDepth)
+        Func<int, int, int, int, string>? readDb, int recursionDepth, ExpandBudget budget)
     {
         if (string.IsNullOrEmpty(text))
             return text;
@@ -28,27 +45,40 @@ public static class TextExpander
             return text.Substring(0, MaxExpandedChars);
         if (!text.Contains('\\'))
             return text;
-        if (recursionDepth >= MaxRecursionDepth)
+        if (recursionDepth >= MaxRecursionDepth || budget.RemainingExpansions <= 0 || budget.RemainingWork <= 0)
             return text;
 
-        const int maxExpansions = 64;
-        if (TryExpandSinglePass(text, inst, vars, readDb, recursionDepth, maxExpansions, out string singlePass))
-            return singlePass;
-
-        string current = text;
-        for (int pass = 0; pass < maxExpansions; pass++)
+        const int maxExpansionsPerCall = 64;
+        int callBudget = Math.Min(maxExpansionsPerCall, budget.RemainingExpansions);
+        HashSet<int>? prevFailedOpens = budget.FailedOpens;
+        budget.FailedOpens = null;
+        try
         {
-            if (!TryExpandOnce(current, inst, vars, readDb, recursionDepth, out string next, out bool truncated))
-                break;
-            current = next;
-            if (truncated)
-                break;
+            if (TryExpandSinglePass(text, inst, vars, readDb, recursionDepth, callBudget, budget, out string singlePass))
+                return singlePass;
+
+            string current = text;
+            for (int pass = 0; pass < callBudget; pass++)
+            {
+                if (budget.RemainingExpansions <= 0 || budget.RemainingWork <= 0)
+                    break;
+                budget.FailedOpens?.Clear();
+                if (!TryExpandOnce(current, inst, vars, readDb, recursionDepth, budget, out string next, out bool truncated))
+                    break;
+                current = next;
+                if (truncated)
+                    break;
+            }
+            return current;
         }
-        return current;
+        finally
+        {
+            budget.FailedOpens = prevFailedOpens;
+        }
     }
 
     private static bool TryExpandSinglePass(string text, Instance inst, Variables vars,
-        Func<int, int, int, int, string>? readDb, int recursionDepth, int maxExpansions, out string result)
+        Func<int, int, int, int, string>? readDb, int recursionDepth, int maxExpansions, ExpandBudget budget, out string result)
     {
         ReadOnlySpan<char> span = text.AsSpan();
         StringBuilder? sb = null;
@@ -60,10 +90,13 @@ public static class TextExpander
 
         while (i < span.Length)
         {
+            if (budget.RemainingWork <= 0)
+                break;
             int rel = span.Slice(i).IndexOf('\\');
             if (rel < 0)
                 break;
             int bs = i + rel;
+            budget.RemainingWork -= rel + 1;
 
             for (int k = scanBracketFrom; k < bs; k++)
             {
@@ -73,7 +106,7 @@ public static class TextExpander
             }
             scanBracketFrom = bs;
 
-            if (!TryParseEscape(span, bs, inst, vars, readDb, recursionDepth, out int end, out string replacement, out bool bodyHasBackslash))
+            if (!TryParseEscape(span, bs, inst, vars, readDb, recursionDepth, budget, out int end, out string replacement, out bool bodyHasBackslash))
             {
                 i = bs + 1;
                 continue;
@@ -82,7 +115,7 @@ public static class TextExpander
             // Escapes inside unclosed brackets, nested escapes, replacements introducing escapes,
             // or boundary limits fall back to the right-to-left loop so precedence, budget, and
             // truncation stay identical.
-            if (openBrackets > 0 || bodyHasBackslash || replacement.Contains('\\') || expansions >= maxExpansions)
+            if (openBrackets > 0 || bodyHasBackslash || replacement.Contains('\\') || expansions >= maxExpansions || budget.RemainingExpansions <= 0)
             {
                 result = text;
                 return false;
@@ -96,7 +129,12 @@ public static class TextExpander
                 return false;
             }
 
-            sb ??= new StringBuilder(Math.Min(MaxExpandedChars, Math.Max(text.Length, 32)));
+            if (sb == null)
+            {
+                sb = budget.Scratch;
+                sb.Clear();
+                sb.EnsureCapacity(Math.Min(MaxExpandedChars, Math.Max(text.Length, 32)));
+            }
             if (litLen > 0)
                 sb.Append(text, copyFrom, litLen);
             if (replacement.Length > 0)
@@ -106,6 +144,7 @@ public static class TextExpander
             scanBracketFrom = end;
             i = end;
             expansions++;
+            budget.RemainingExpansions--;
         }
 
         if (sb == null)
@@ -128,15 +167,26 @@ public static class TextExpander
     }
 
     private static bool TryExpandOnce(string text, Instance inst, Variables vars,
-        Func<int, int, int, int, string>? readDb, int recursionDepth, out string expanded, out bool truncated)
+        Func<int, int, int, int, string>? readDb, int recursionDepth, ExpandBudget budget, out string expanded, out bool truncated)
     {
         ReadOnlySpan<char> span = text.AsSpan();
-        for (int i = span.Length - 1; i >= 0; i--)
+        int searchEnd = span.Length;
+        while (searchEnd > 0)
         {
-            if (span[i] != '\\') continue;
-
-            if (TryParseEscape(span, i, inst, vars, readDb, recursionDepth, out int end, out string replacement, out _))
+            if (budget.RemainingWork <= 0)
+                break;
+            int i = span.Slice(0, searchEnd).LastIndexOf('\\');
+            if (i < 0)
             {
+                budget.RemainingWork -= searchEnd;
+                break;
+            }
+            budget.RemainingWork -= searchEnd - i;
+            searchEnd = i;
+
+            if (TryParseEscape(span, i, inst, vars, readDb, recursionDepth, budget, out int end, out string replacement, out _))
+            {
+                budget.RemainingExpansions--;
                 int prefixLen = Math.Min(i, MaxExpandedChars);
                 int remaining = MaxExpandedChars - prefixLen;
                 int replaceLen = Math.Min(replacement.Length, remaining);
@@ -145,7 +195,9 @@ public static class TextExpander
                 int suffixLen = Math.Min(suffixAvail, remaining);
                 truncated = prefixLen < i || replaceLen < replacement.Length || suffixLen < suffixAvail;
 
-                var sb = new StringBuilder(prefixLen + replaceLen + suffixLen);
+                var sb = budget.Scratch;
+                sb.Clear();
+                sb.EnsureCapacity(prefixLen + replaceLen + suffixLen);
                 if (prefixLen > 0)
                     sb.Append(text, 0, prefixLen);
                 if (replaceLen > 0)
@@ -163,7 +215,7 @@ public static class TextExpander
     }
 
     private static bool TryParseEscape(ReadOnlySpan<char> text, int start, Instance inst, Variables vars,
-        Func<int, int, int, int, string>? readDb, int recursionDepth, out int end, out string replacement,
+        Func<int, int, int, int, string>? readDb, int recursionDepth, ExpandBudget budget, out int end, out string replacement,
         out bool bodyHasBackslash)
     {
         end = start;
@@ -180,7 +232,7 @@ public static class TextExpander
         ReadOnlySpan<char> name = text.Slice(start + 1, j - (start + 1));
         if (j >= text.Length || text[j] != '[') return false;
 
-        int close = FindClose(text, j);
+        int close = FindClose(text, j, budget);
         if (close < 0) return false;
         ReadOnlySpan<char> body = text.Slice(j + 1, close - (j + 1));
         bodyHasBackslash = body.Contains('\\');
@@ -195,7 +247,7 @@ public static class TextExpander
             // A database escape is a cell read, not a colour: [type:row:column], each
             // field itself an expression.
             if (readDb == null) return false;
-            replacement = ReadDb(body, dbKind, inst, vars, readDb, recursionDepth);
+            replacement = ReadDb(body, dbKind, inst, vars, readDb, recursionDepth, budget);
             return true;
         }
 
@@ -248,7 +300,7 @@ public static class TextExpander
     /// zero so a nested escape such as \udb[\cself[90]:\cself[10]:8] keeps its fields.
     /// </summary>
     private static string ReadDb(ReadOnlySpan<char> body, int kind, Instance inst, Variables vars,
-        Func<int, int, int, int, string> readDb, int recursionDepth)
+        Func<int, int, int, int, string> readDb, int recursionDepth, ExpandBudget budget)
     {
         int start0 = 0, len0 = 0;
         int start1 = 0, len1 = 0;
@@ -258,6 +310,8 @@ public static class TextExpander
         int from = 0;
         for (int i = 0; i < body.Length; i++)
         {
+            if (--budget.RemainingWork < 0)
+                return "";
             char c = body[i];
             if (c == '\\')
             {
@@ -286,11 +340,11 @@ public static class TextExpander
             {
                 return int.TryParse(slice.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int direct) ? direct : 0;
             }
-            if (recursionDepth + 1 >= MaxRecursionDepth)
+            if (recursionDepth + 1 >= MaxRecursionDepth || budget.RemainingExpansions <= 0 || budget.RemainingWork <= 0)
             {
                 return 0;
             }
-            string field = ExpandInternal(slice.ToString(), inst, vars, readDb, recursionDepth + 1).Trim();
+            string field = ExpandInternal(slice.ToString(), inst, vars, readDb, recursionDepth + 1, budget).Trim();
             return int.TryParse(field, NumberStyles.Integer, CultureInfo.InvariantCulture, out int value) ? value : 0;
         }
 
@@ -301,23 +355,48 @@ public static class TextExpander
     }
 
     /// <summary>Matching ']' with bracket depth, skipping escaped characters.</summary>
-    private static int FindClose(ReadOnlySpan<char> text, int open)
+    private static int FindClose(ReadOnlySpan<char> text, int open, ExpandBudget budget)
     {
+        if (budget.FailedOpens != null && budget.FailedOpens.Contains(open))
+            return -1;
+        if (budget.RemainingWork <= 0)
+            return -1;
+
         int depth = 0;
+        List<int>? openStack = null;
         for (int i = open; i < text.Length; i++)
         {
+            if (--budget.RemainingWork < 0)
+                return -1;
             char c = text[i];
             if (c == '\\')
             {
                 i++;
                 continue;
             }
-            if (c == '[') depth++;
+            if (c == '[')
+            {
+                depth++;
+                if (depth > 1)
+                {
+                    openStack ??= new List<int> { open };
+                    openStack.Add(i);
+                }
+            }
             else if (c == ']')
             {
                 depth--;
+                if (openStack != null && openStack.Count > 0)
+                    openStack.RemoveAt(openStack.Count - 1);
                 if (depth == 0) return i;
             }
+        }
+        budget.FailedOpens ??= new HashSet<int>();
+        budget.FailedOpens.Add(open);
+        if (openStack != null)
+        {
+            for (int k = 0; k < openStack.Count; k++)
+                budget.FailedOpens.Add(openStack[k]);
         }
         return -1;
     }

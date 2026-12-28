@@ -147,6 +147,14 @@ class TouchSession extends RefCounted:
 		points.erase(index)
 		return true
 
+	func release_finger(index: int) -> bool:
+		if not points.has(index):
+			return false
+		points.erase(index)
+		if points.is_empty():
+			reset()
+		return true
+
 	func is_hold_steady(sidebar_open: bool, tap_max_dist: float, hold_cancel_dist: float) -> bool:
 		if sidebar_open or points.size() != 1 or max_fingers != 1:
 			return false

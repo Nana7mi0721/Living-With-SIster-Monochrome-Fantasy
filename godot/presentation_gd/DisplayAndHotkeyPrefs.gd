@@ -273,14 +273,15 @@ static func compute_frame_pacing_policy(
 		is_desktop: bool,
 		is_exclusive_fullscreen: bool
 	) -> Dictionary:
+	var safe_refresh := refresh_hz if (is_finite(refresh_hz) and refresh_hz > 0.0) else 60.0
 	if not is_desktop or target < 60:
+		var mobile_max_fps := 0 if (not is_desktop and absf(safe_refresh - float(target)) <= REFRESH_RATE_TOLERANCE_HZ) else target
 		return {
 			"vsync_mode": DisplayServer.VSYNC_ENABLED,
-			"engine_max_fps": target,
+			"engine_max_fps": mobile_max_fps,
 			"use_win_pacer": false,
 			"use_win_timer_period": false,
 		}
-	var safe_refresh := refresh_hz if (is_finite(refresh_hz) and refresh_hz > 0.0) else 60.0
 	if safe_refresh >= float(target) - REFRESH_RATE_TOLERANCE_HZ and is_windows and not is_exclusive_fullscreen:
 		# DWM composites windowed and borderless fullscreen frames without tearing on Windows;
 		# pre-present QPC pacing absorbs CPU variance before SwapBuffers at both matching (60 Hz)

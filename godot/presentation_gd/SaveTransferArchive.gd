@@ -617,6 +617,31 @@ static func inspect_import_file(path: String, session_ctrl: Object = null, save_
 	return _RetailBridge.inspect_single_import_file(path, kind, leaf_for_hint, session_ctrl)
 
 
+static func _snapshot_rollback_files(save_dir: String) -> PackedStringArray:
+	var result := PackedStringArray()
+	var dir := DirAccess.open(save_dir)
+	if dir == null:
+		return result
+	dir.list_dir_begin()
+	var entry := dir.get_next()
+	while entry != "":
+		if not dir.current_is_dir():
+			var lower := entry.to_lower()
+			var include_file := is_valid_save_archive_entry(entry)
+			if not include_file and lower.ends_with(".bak"):
+				var base_name := entry.substr(0, entry.length() - 4)
+				include_file = is_valid_save_archive_entry(base_name)
+			if not include_file and (lower.ends_with(".png") or lower.ends_with(".bmp")) and lower.begins_with("save"):
+				var stem := lower.substr(4, lower.length() - 8)
+				include_file = _is_ascii_digits(stem) and int(stem) >= 1 and int(stem) <= MAX_VISIBLE_SAVE_SLOTS
+			if include_file:
+				result.append(entry)
+		entry = dir.get_next()
+	dir.list_dir_end()
+	result.sort()
+	return result
+
+
 static func _snapshot_save_dir(save_dir: String) -> Dictionary:
 	var dir_err := _validate_save_dir(save_dir)
 	if not dir_err.is_empty():
@@ -624,7 +649,7 @@ static func _snapshot_save_dir(save_dir: String) -> Dictionary:
 	var snap_dir := ProjectSettings.globalize_path("user://cache/rollback_%d_%d" % [Time.get_ticks_usec(), randi() & 0xFFFF])
 	if DirAccess.make_dir_recursive_absolute(snap_dir) != OK:
 		return {"ok": false, "dir": snap_dir, "files": PackedStringArray(), "error": "无法创建回滚目录"}
-	var existing := save_transfer_files(save_dir)
+	var existing := _snapshot_rollback_files(save_dir)
 	var ok := true
 	for name in existing:
 		var src := FileAccess.open(save_dir.path_join(name), FileAccess.READ)
@@ -656,7 +681,7 @@ static func _rollback_save_dir_detailed(save_dir: String, snap: Dictionary) -> D
 	if not bool(snap.get("ok", false)) or snap_dir.is_empty() or not DirAccess.dir_exists_absolute(snap_dir):
 		return {"ok": false, "error": "回滚快照不可用或已被删除", "snapshot_dir": snap_dir}
 	var orig_files: PackedStringArray = snap.get("files", PackedStringArray())
-	var current_files := save_transfer_files(save_dir)
+	var current_files := _snapshot_rollback_files(save_dir)
 	var failed_steps: PackedStringArray = PackedStringArray()
 	for cur_name in current_files:
 		if not orig_files.has(cur_name):

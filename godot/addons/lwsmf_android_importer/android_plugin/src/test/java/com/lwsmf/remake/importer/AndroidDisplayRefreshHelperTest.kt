@@ -44,9 +44,9 @@ class AndroidDisplayRefreshHelperTest {
             DisplayModeSpec(modeId = 12, physicalWidth = 1440, physicalHeight = 3168, refreshRate = 120.0f),
         )
 
+        assertEquals(10, AndroidDisplayRefreshHelper.selectDisplayModeForTarget(modes, 1440, 3168, 60)?.modeId)
         assertEquals(11, AndroidDisplayRefreshHelper.selectDisplayModeForTarget(modes, 1440, 3168, 90)?.modeId)
         assertEquals(12, AndroidDisplayRefreshHelper.selectDisplayModeForTarget(modes, 1440, 3168, 120)?.modeId)
-        assertNull(AndroidDisplayRefreshHelper.selectDisplayModeForTarget(modes, 1440, 3168, 60))
         assertNull(AndroidDisplayRefreshHelper.selectDisplayModeForTarget(modes, 1440, 3168, 30))
     }
 
@@ -84,7 +84,7 @@ class AndroidDisplayRefreshHelperTest {
     }
 
     @Test
-    fun buildTargetFrameRatePlanResetsModeAndRatesAtOrBelow60() {
+    fun buildTargetFrameRatePlanMatches60AndResetsBelow60() {
         val modes = listOf(
             DisplayModeSpec(modeId = 1, physicalWidth = 1440, physicalHeight = 3168, refreshRate = 60.0f),
             DisplayModeSpec(modeId = 2, physicalWidth = 1440, physicalHeight = 3168, refreshRate = 90.0f),
@@ -96,7 +96,12 @@ class AndroidDisplayRefreshHelperTest {
         assertEquals(120.0f, highPlan.preferredRefreshRate, 0.001f)
         assertEquals(120.0f, highPlan.surfaceFrameRate, 0.001f)
 
-        for (lowTarget in listOf(60, 30, 15, 0)) {
+        val plan60 = AndroidDisplayRefreshHelper.buildTargetFrameRatePlan(modes, 1440, 3168, 60)
+        assertEquals(1, plan60.preferredDisplayModeId)
+        assertEquals(60.0f, plan60.preferredRefreshRate, 0.001f)
+        assertEquals(60.0f, plan60.surfaceFrameRate, 0.001f)
+
+        for (lowTarget in listOf(30, 15, 0)) {
             val resetPlan = AndroidDisplayRefreshHelper.buildTargetFrameRatePlan(modes, 1440, 3168, lowTarget)
             assertEquals(0, resetPlan.preferredDisplayModeId)
             assertEquals(0.0f, resetPlan.preferredRefreshRate, 0.001f)

@@ -432,28 +432,31 @@ public partial class ModVfsBridge : RefCounted
         LastError = "";
         if (string.IsNullOrWhiteSpace(modsDir) || string.IsNullOrWhiteSpace(modId))
             return false;
-        try
+        lock (_modOpGate)
         {
-            ModConfigFileDto cfg = ModConfigStore.SyncWithDirectory(modsDir);
-            bool changed = false;
-            foreach (ModEntryDto entry in cfg.Mods)
+            try
             {
-                if (string.Equals(entry.Id, modId, StringComparison.OrdinalIgnoreCase))
+                ModConfigFileDto cfg = ModConfigStore.SyncWithDirectory(modsDir);
+                bool changed = false;
+                foreach (ModEntryDto entry in cfg.Mods)
                 {
-                    entry.Enabled = enabled;
-                    changed = true;
-                    break;
+                    if (string.Equals(entry.Id, modId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        entry.Enabled = enabled;
+                        changed = true;
+                        break;
+                    }
                 }
+                if (!changed)
+                    return false;
+                ModConfigStore.Save(modsDir, cfg);
+                return true;
             }
-            if (!changed)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                RecordIoError(nameof(SetModEnabled), ex);
                 return false;
-            ModConfigStore.Save(modsDir, cfg);
-            return true;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            RecordIoError(nameof(SetModEnabled), ex);
-            return false;
+            }
         }
     }
 
@@ -462,28 +465,31 @@ public partial class ModVfsBridge : RefCounted
         LastError = "";
         if (string.IsNullOrWhiteSpace(modsDir) || string.IsNullOrWhiteSpace(modId))
             return false;
-        try
+        lock (_modOpGate)
         {
-            ModConfigFileDto cfg = ModConfigStore.SyncWithDirectory(modsDir);
-            bool changed = false;
-            foreach (ModEntryDto entry in cfg.Mods)
+            try
             {
-                if (string.Equals(entry.Id, modId, StringComparison.OrdinalIgnoreCase))
+                ModConfigFileDto cfg = ModConfigStore.SyncWithDirectory(modsDir);
+                bool changed = false;
+                foreach (ModEntryDto entry in cfg.Mods)
                 {
-                    entry.IgnoreScripts = ignoreScripts;
-                    changed = true;
-                    break;
+                    if (string.Equals(entry.Id, modId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        entry.IgnoreScripts = ignoreScripts;
+                        changed = true;
+                        break;
+                    }
                 }
+                if (!changed)
+                    return false;
+                ModConfigStore.Save(modsDir, cfg);
+                return true;
             }
-            if (!changed)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                RecordIoError(nameof(SetModIgnoreScripts), ex);
                 return false;
-            ModConfigStore.Save(modsDir, cfg);
-            return true;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            RecordIoError(nameof(SetModIgnoreScripts), ex);
-            return false;
+            }
         }
     }
 
@@ -495,27 +501,30 @@ public partial class ModVfsBridge : RefCounted
         LastError = "";
         if (string.IsNullOrWhiteSpace(modsDir) || string.IsNullOrWhiteSpace(modId) || delta == 0)
             return false;
-        try
+        lock (_modOpGate)
         {
-            ModConfigFileDto cfg = ModConfigStore.SyncWithDirectory(modsDir);
-            int idx = cfg.Mods.FindIndex(m => string.Equals(m.Id, modId, StringComparison.OrdinalIgnoreCase));
-            if (idx < 0)
-                return false;
-            int targetIdx = idx + (delta < 0 ? -1 : 1);
-            if (targetIdx < 0 || targetIdx >= cfg.Mods.Count)
-                return false;
+            try
+            {
+                ModConfigFileDto cfg = ModConfigStore.SyncWithDirectory(modsDir);
+                int idx = cfg.Mods.FindIndex(m => string.Equals(m.Id, modId, StringComparison.OrdinalIgnoreCase));
+                if (idx < 0)
+                    return false;
+                int targetIdx = idx + (delta < 0 ? -1 : 1);
+                if (targetIdx < 0 || targetIdx >= cfg.Mods.Count)
+                    return false;
 
-            ModEntryDto item = cfg.Mods[idx];
-            cfg.Mods.RemoveAt(idx);
-            cfg.Mods.Insert(targetIdx, item);
-            ModConfigStore.NormalizeOrdersDescending(cfg.Mods);
-            ModConfigStore.Save(modsDir, cfg);
-            return true;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            RecordIoError(nameof(MoveModOrder), ex);
-            return false;
+                ModEntryDto item = cfg.Mods[idx];
+                cfg.Mods.RemoveAt(idx);
+                cfg.Mods.Insert(targetIdx, item);
+                ModConfigStore.NormalizeOrdersDescending(cfg.Mods);
+                ModConfigStore.Save(modsDir, cfg);
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                RecordIoError(nameof(MoveModOrder), ex);
+                return false;
+            }
         }
     }
 
@@ -524,112 +533,115 @@ public partial class ModVfsBridge : RefCounted
         LastError = "";
         if (string.IsNullOrWhiteSpace(modsDir) || string.IsNullOrWhiteSpace(modId))
             return false;
-        bool wasMounted = false;
-        bool deleted = false;
-        ModConfigFileDto? latestCfg = null;
-        try
+        lock (_modOpGate)
         {
-            ModConfigFileDto cfg = ModConfigStore.SyncWithDirectory(modsDir);
-            latestCfg = cfg;
-            int idx = cfg.Mods.FindIndex(m => string.Equals(m.Id, modId, StringComparison.OrdinalIgnoreCase));
-            if (idx < 0)
-                return false;
-            ModEntryDto entry = cfg.Mods[idx];
-            if (!ModConfigStore.IsSafeRelativeSourcePath(entry.SourcePath))
+            bool wasMounted = false;
+            bool deleted = false;
+            ModConfigFileDto? latestCfg = null;
+            try
             {
-                LastError = "非法的 Mod 源路径";
-                return false;
-            }
-
-            string fullModsDir = Path.GetFullPath(modsDir);
-            string fullTarget = Path.GetFullPath(Path.Combine(fullModsDir, entry.SourcePath));
-            string rootWithSep = fullModsDir.EndsWith(Path.DirectorySeparatorChar)
-                ? fullModsDir
-                : fullModsDir + Path.DirectorySeparatorChar;
-            StringComparison cmp = OperatingSystem.IsWindows()
-                ? StringComparison.OrdinalIgnoreCase
-                : StringComparison.Ordinal;
-            if (!fullTarget.StartsWith(rootWithSep, cmp))
-            {
-                LastError = "Mod 源路径越界";
-                return false;
-            }
-
-            if (ModVfs.HasReparsePointInAncestorChain(fullModsDir, fullTarget))
-            {
-                LastError = "拒绝删除包含符号链接或重解析点祖先目录的 Mod 路径";
-                return false;
-            }
-
-            wasMounted = _vfs.GetModDiagnostics(modId).Mounted;
-            if (wasMounted)
-            {
-                // Close open ZIP handles only after path validation succeeds and only when target mod is mounted.
-                _vfs.Close();
-                Interlocked.Increment(ref _mountEpoch);
-            }
-
-            if (File.Exists(fullTarget))
-            {
-                if ((File.GetAttributes(fullTarget) & FileAttributes.ReparsePoint) != 0)
+                ModConfigFileDto cfg = ModConfigStore.SyncWithDirectory(modsDir);
+                latestCfg = cfg;
+                int idx = cfg.Mods.FindIndex(m => string.Equals(m.Id, modId, StringComparison.OrdinalIgnoreCase));
+                if (idx < 0)
+                    return false;
+                ModEntryDto entry = cfg.Mods[idx];
+                if (!ModConfigStore.IsSafeRelativeSourcePath(entry.SourcePath))
                 {
-                    LastError = "拒绝删除符号链接 Mod 文件";
+                    LastError = "非法的 Mod 源路径";
                     return false;
                 }
-                File.Delete(fullTarget);
-            }
-            else if (Directory.Exists(fullTarget))
-            {
-                if ((File.GetAttributes(fullTarget) & FileAttributes.ReparsePoint) != 0)
-                    Directory.Delete(fullTarget, recursive: false);
-                else
-                    Directory.Delete(fullTarget, recursive: true);
-            }
 
-            cfg.Mods.RemoveAt(idx);
-            ModConfigStore.NormalizeOrdersDescending(cfg.Mods);
-            ModConfigStore.Save(modsDir, cfg);
-            latestCfg = cfg;
-            ClearModMetaCache();
-            deleted = true;
-            return true;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            RecordIoError(nameof(DeleteMod), ex);
-            return false;
-        }
-        finally
-        {
-            if (wasMounted)
-            {
-                ModConfigFileDto? remountCfg = latestCfg;
-                if (!deleted && Directory.Exists(modsDir))
+                string fullModsDir = Path.GetFullPath(modsDir);
+                string fullTarget = Path.GetFullPath(Path.Combine(fullModsDir, entry.SourcePath));
+                string rootWithSep = fullModsDir.EndsWith(Path.DirectorySeparatorChar)
+                    ? fullModsDir
+                    : fullModsDir + Path.DirectorySeparatorChar;
+                StringComparison cmp = OperatingSystem.IsWindows()
+                    ? StringComparison.OrdinalIgnoreCase
+                    : StringComparison.Ordinal;
+                if (!fullTarget.StartsWith(rootWithSep, cmp))
                 {
-                    try
-                    {
-                        remountCfg = ModConfigStore.SyncWithDirectory(modsDir);
-                    }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                    {
-                    }
+                    LastError = "Mod 源路径越界";
+                    return false;
                 }
-                bool hasEnabled = false;
-                if (remountCfg != null)
+
+                if (ModVfs.HasReparsePointInAncestorChain(fullModsDir, fullTarget))
                 {
-                    foreach (ModEntryDto m in remountCfg.Mods)
+                    LastError = "拒绝删除包含符号链接或重解析点祖先目录的 Mod 路径";
+                    return false;
+                }
+
+                wasMounted = _vfs.GetModDiagnostics(modId).Mounted;
+                if (wasMounted)
+                {
+                    // Close open ZIP handles only after path validation succeeds and only when target mod is mounted.
+                    _vfs.Close();
+                    Interlocked.Increment(ref _mountEpoch);
+                }
+
+                if (File.Exists(fullTarget))
+                {
+                    if ((File.GetAttributes(fullTarget) & FileAttributes.ReparsePoint) != 0)
                     {
-                        if (m.Enabled)
+                        LastError = "拒绝删除符号链接 Mod 文件";
+                        return false;
+                    }
+                    File.Delete(fullTarget);
+                }
+                else if (Directory.Exists(fullTarget))
+                {
+                    if ((File.GetAttributes(fullTarget) & FileAttributes.ReparsePoint) != 0)
+                        Directory.Delete(fullTarget, recursive: false);
+                    else
+                        Directory.Delete(fullTarget, recursive: true);
+                }
+
+                cfg.Mods.RemoveAt(idx);
+                ModConfigStore.NormalizeOrdersDescending(cfg.Mods);
+                ModConfigStore.Save(modsDir, cfg);
+                latestCfg = cfg;
+                ClearModMetaCache();
+                deleted = true;
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                RecordIoError(nameof(DeleteMod), ex);
+                return false;
+            }
+            finally
+            {
+                if (wasMounted)
+                {
+                    ModConfigFileDto? remountCfg = latestCfg;
+                    if (!deleted && Directory.Exists(modsDir))
+                    {
+                        try
                         {
-                            hasEnabled = true;
-                            break;
+                            remountCfg = ModConfigStore.SyncWithDirectory(modsDir);
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
                         }
                     }
-                }
-                if ((!deleted || hasEnabled) && remountCfg != null)
-                {
-                    _vfs.Mount(modsDir, remountCfg);
-                    Interlocked.Increment(ref _mountEpoch);
+                    bool hasEnabled = false;
+                    if (remountCfg != null)
+                    {
+                        foreach (ModEntryDto m in remountCfg.Mods)
+                        {
+                            if (m.Enabled)
+                            {
+                                hasEnabled = true;
+                                break;
+                            }
+                        }
+                    }
+                    if ((!deleted || hasEnabled) && remountCfg != null)
+                    {
+                        _vfs.Mount(modsDir, remountCfg);
+                        Interlocked.Increment(ref _mountEpoch);
+                    }
                 }
             }
         }
