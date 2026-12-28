@@ -306,6 +306,125 @@ static func stage_format_export_dir(format_id: String, session_ctrl: Object, inc
 	return {"ok": true, "error": "", "stage_dir": stage_dir, "supported": true}
 
 
+static func _rand_hex_suffix() -> String:
+	var rng := Crypto.new()
+	var bytes := rng.generate_random_bytes(6)
+	return bytes.hex_encode()
+
+
+static func _make_tracked_cache_path(prefix: String, ext: String) -> String:
+	var p := ProjectSettings.globalize_path("user://cache/%s_%d_%s%s" % [prefix, Time.get_ticks_usec(), _rand_hex_suffix(), ext])
+	_ZipCodec.register_active_transfer_path(p)
+	return p
+
+
+static func _cleanup_tracked_cache_file(path: String) -> void:
+	if not path.is_empty():
+		if FileAccess.file_exists(path):
+			DirAccess.remove_absolute(path)
+		_ZipCodec.unregister_active_transfer_path(path)
+
+
+static func _cleanup_tracked_cache_dir(dir_path: String) -> void:
+	if not dir_path.is_empty():
+		_ZipCodec.remove_dir_recursive(dir_path)
+		_ZipCodec.unregister_active_transfer_path(dir_path)
+
+
+static func _read_staged_entry_bytes(entry_files: Dictionary, entry_name: String) -> PackedByteArray:
+	var file_path := str(entry_files.get(entry_name, ""))
+	if file_path.is_empty() or not FileAccess.file_exists(file_path):
+		return PackedByteArray()
+	var f := FileAccess.open(file_path, FileAccess.READ)
+	if f == null:
+		return PackedByteArray()
+	var data := f.get_buffer(f.get_length())
+	f.close()
+	return data
+
+
+static func _validate_native_json_bytes_fallback(raw: PackedByteArray, is_system: bool) -> String:
+	if raw.is_empty():
+		return "存档文件为空"
+	if not _ZipCodec.is_valid_utf8(raw):
+		return "存档不是有效的 UTF-8 JSON"
+	var parsed: Variant = JSON.parse_string(raw.get_string_from_utf8())
+	if not (parsed is Dictionary):
+		return "存档不是有效的 JSON 对象"
+	var dict := parsed as Dictionary
+	var expected_schema := "lwsmf.system" if is_system else "lwsmf.save"
+	if dict.has("schema") and str(dict.get("schema", "")) != expected_schema:
+		return "存档 schema 不匹配"
+	if not is_system and not dict.has("schema") and not dict.has("map_id") and not dict.has("vars"):
+		return "缺少必要存档字段"
+	return ""
+
+
+static func extract_all_zip_entries_to_stage(zip_path: String, cd_check: Dictionary, stage_dir: String) -> Dictionary:
+	var raw_file := FileAccess.open(zip_path, FileAccess.READ)
+	if raw_file == null:
+		return {"ok": false, "error": "无法解析 ZIP 压缩包"}
+	var reader := ZIPReader.new()
+	if reader.open(zip_path) != OK:
+		raw_file.close()
+		return {"ok": false, "error": "无法解析 ZIP 压缩包"}
+	var entries := reader.get_files()
+	if entries.is_empty():
+		reader.close()
+		raw_file.close()
+		return {"ok": false, "error": "压缩包为空"}
+	if entries.size() > _ZipCodec.SAVE_ARCHIVE_MAX_ENTRIES:
+		reader.close()
+		raw_file.close()
+		return {"ok": false, "error": "压缩包内文件数量超过上限（256 项）"}
+	if DirAccess.make_dir_recursive_absolute(stage_dir) != OK:
+		reader.close()
+		raw_file.close()
+		return {"ok": false, "error": "无法创建 ZIP 解压暂存目录"}
+	var cd_sizes: Dictionary = cd_check.get("entry_sizes", {})
+	var cd_meta: Dictionary = cd_check.get("entry_meta", {})
+	var inflater := _ZipCodec.create_inflater()
+	var entry_files: Dictionary = {}
+	var total_uncompressed := 0
+	var seq := 0
+	for entry_name in entries:
+		if entry_name.ends_with("/") or _ZipCodec.is_ignorable_save_archive_entry(entry_name):
+			continue
+		if not is_valid_save_archive_entry(entry_name):
+			reader.close()
+			raw_file.close()
+			return {"ok": false, "error": "压缩包包含不支持或非法的路径：%s" % _ZipCodec.truncate_ui_name(entry_name)}
+		var declared_size := int(cd_sizes.get(entry_name, -1))
+		if declared_size < 0 or declared_size > _ZipCodec.SAVE_ARCHIVE_MAX_ENTRY_BYTES:
+			reader.close()
+			raw_file.close()
+			return {"ok": false, "error": "单个文件超过 32 MiB 上限或目录不一致：%s" % _ZipCodec.truncate_ui_name(entry_name)}
+		var leaf_lower := entry_name.replace("\\", "/").get_file().to_lower()
+		if leaf_lower == "config.rpgsave":
+			continue
+		var entry_read := _ZipCodec.read_zip_entry_checked(raw_file, entry_name, cd_meta.get(entry_name, {}), _ZipCodec.SAVE_ARCHIVE_MAX_ENTRY_BYTES, inflater)
+		if not bool(entry_read.get("ok", false)):
+			reader.close()
+			raw_file.close()
+			return {"ok": false, "error": str(entry_read.get("error", "读取 ZIP 条目失败"))}
+		var data: PackedByteArray = entry_read["data"]
+		total_uncompressed += data.size()
+		if total_uncompressed > _ZipCodec.SAVE_ARCHIVE_MAX_BYTES:
+			reader.close()
+			raw_file.close()
+			return {"ok": false, "error": "解压总大小超过 256 MiB 上限"}
+		var out_path := stage_dir.path_join("e_%d_%s.bin" % [seq, _rand_hex_suffix()])
+		seq += 1
+		if not _ZipCodec.write_bytes_atomic(out_path, data):
+			reader.close()
+			raw_file.close()
+			return {"ok": false, "error": "写入 ZIP 解压暂存文件失败"}
+		entry_files[entry_name] = out_path
+	reader.close()
+	raw_file.close()
+	return {"ok": true, "entries": entries, "entry_files": entry_files}
+
+
 static func read_all_zip_entries_checked(zip_path: String, cd_check: Dictionary) -> Dictionary:
 	var raw_file := FileAccess.open(zip_path, FileAccess.READ)
 	if raw_file == null:
@@ -401,11 +520,11 @@ static func inspect_zip_hbox_bundle(entry_name: String, leaf: String, data: Pack
 	if seen_targets.has("hbox_localstorage.json"):
 		return "压缩包内存在冲突的目标文件：hbox_localstorage.json"
 	seen_targets["hbox_localstorage.json"] = true
-	var tmp_bundle := ProjectSettings.globalize_path("user://cache/inspect_hbox_%d.json" % Time.get_ticks_usec())
+	var tmp_bundle := _make_tracked_cache_path("inspect_hbox", ".json")
 	var bundle_probe: Dictionary = {}
 	if _ZipCodec.write_bytes_atomic(tmp_bundle, data):
 		bundle_probe = probe_via_session(tmp_bundle, session_ctrl)
-		DirAccess.remove_absolute(tmp_bundle)
+	_cleanup_tracked_cache_file(tmp_bundle)
 	var bundle_slots: Array[int] = []
 	var bundle_has_system := false
 	if not bundle_probe.is_empty():
@@ -480,11 +599,11 @@ static func inspect_zip_rpgsave(entry_name: String, leaf: String, leaf_lower: St
 		if not detected_formats.has("hbox.rmmv"):
 			detected_formats.append("hbox.rmmv")
 		return ""
-	var tmp_rpg := ProjectSettings.globalize_path("user://cache/inspect_%d.rpgsave" % Time.get_ticks_usec())
+	var tmp_rpg := _make_tracked_cache_path("inspect_rpg", ".rpgsave")
 	var rpg_probe: Dictionary = {}
 	if _ZipCodec.write_bytes_atomic(tmp_rpg, data):
 		rpg_probe = probe_via_session(tmp_rpg, session_ctrl)
-		DirAccess.remove_absolute(tmp_rpg)
+	_cleanup_tracked_cache_file(tmp_rpg)
 	if not rpg_probe.is_empty():
 		if not bool(rpg_probe.get("ok", false)):
 			return "%s 校验失败：%s" % [leaf, str(rpg_probe.get("error", "无效 .rpgsave"))]
@@ -585,17 +704,19 @@ static func inspect_zip_sav(entry_name: String, leaf: String, leaf_lower: String
 	var skipped_over_limit: Array[String] = state["skipped_over_limit"]
 	if data.size() <= 0x14:
 		return "%s 体积过小，不是有效的原版存档" % leaf
-	var tmp_sav := ProjectSettings.globalize_path("user://cache/inspect_%d.sav" % Time.get_ticks_usec())
+	var tmp_sav := _make_tracked_cache_path("inspect_sav", ".sav")
 	var sav_probe: Dictionary = {}
 	if _ZipCodec.write_bytes_atomic(tmp_sav, data):
 		sav_probe = probe_via_session(tmp_sav, session_ctrl)
 		if sav_probe.is_empty() and session_ctrl != null and session_ctrl.has_method("ValidateRetailSave"):
 			var sav_err := str(session_ctrl.call("ValidateRetailSave", tmp_sav))
-			DirAccess.remove_absolute(tmp_sav)
+			_cleanup_tracked_cache_file(tmp_sav)
 			if not sav_err.is_empty():
 				return "%s 校验失败：%s" % [leaf, sav_err]
 		else:
-			DirAccess.remove_absolute(tmp_sav)
+			_cleanup_tracked_cache_file(tmp_sav)
+	else:
+		_cleanup_tracked_cache_file(tmp_sav)
 	if not sav_probe.is_empty():
 		if not bool(sav_probe.get("ok", false)):
 			return "%s 校验失败：%s" % [leaf, str(sav_probe.get("error", "原版存档校验失败"))]
@@ -641,11 +762,11 @@ static func inspect_zip_wsv(entry_name: String, leaf: String, leaf_lower: String
 	var detected_formats: Array[String] = state["detected_formats"]
 	var issues: Array[String] = state["issues"]
 	var skipped_over_limit: Array[String] = state["skipped_over_limit"]
-	var tmp_wsv := ProjectSettings.globalize_path("user://cache/inspect_%d.wsv" % Time.get_ticks_usec())
+	var tmp_wsv := _make_tracked_cache_path("inspect_wsv", ".wsv")
 	var wsv_probe: Dictionary = {}
 	if _ZipCodec.write_bytes_atomic(tmp_wsv, data):
 		wsv_probe = probe_via_session(tmp_wsv, session_ctrl)
-		DirAccess.remove_absolute(tmp_wsv)
+	_cleanup_tracked_cache_file(tmp_wsv)
 	if not wsv_probe.is_empty():
 		if not bool(wsv_probe.get("ok", false)):
 			return "%s 校验失败：%s" % [leaf, str(wsv_probe.get("error", "无效 .wsv 存档"))]
@@ -920,24 +1041,29 @@ static func apply_single_zip_payload(
 	var notice := ""
 	if leaf_lower.ends_with(".json"):
 		if matched_session != null and matched_session.has_method("ImportSaveFileToSlot"):
-			var tmp_j := ProjectSettings.globalize_path("user://cache/single_%d.json" % Time.get_ticks_usec())
+			var tmp_j := _make_tracked_cache_path("single", ".json")
 			if _ZipCodec.write_bytes_atomic(tmp_j, save_bytes):
 				var jres := import_slot_file_via_session(tmp_j, target_slot, false, matched_session)
-				DirAccess.remove_absolute(tmp_j)
 				ok = bool(jres.get("ok", false))
 				err = str(jres.get("error", ""))
 				notice = str(jres.get("notice", ""))
 			else:
 				err = "暂存 JSON 存档失败"
+			_cleanup_tracked_cache_file(tmp_j)
 		else:
-			ok = not save_bytes.is_empty() and _ZipCodec.write_bytes_atomic(save_dir.path_join(target_json), save_bytes)
-			if not ok:
-				err = "写入 JSON 存档失败"
+			var fb_err := _validate_native_json_bytes_fallback(save_bytes, false)
+			if not fb_err.is_empty():
+				err = fb_err
+			else:
+				ok = _ZipCodec.write_bytes_atomic(save_dir.path_join(target_json), save_bytes)
+				if not ok:
+					err = "写入 JSON 存档失败"
 	else:
 		var ext := leaf_lower.get_extension()
 		if ext.is_empty():
 			ext = "bin"
-		var tmp_dir := ProjectSettings.globalize_path("user://cache/single_stage_%d" % Time.get_ticks_usec())
+		var tmp_dir := ProjectSettings.globalize_path("user://cache/single_stage_%d_%s" % [Time.get_ticks_usec(), _rand_hex_suffix()])
+		_ZipCodec.register_active_transfer_path(tmp_dir)
 		DirAccess.make_dir_recursive_absolute(tmp_dir)
 		var src_slot := slot_from_entry_name(leaf_lower)
 		var staged_name := ("file%d.rpgsave" % src_slot) if (ext == "rpgsave" and src_slot > 0) else ("single.%s" % ext)
@@ -951,5 +1077,5 @@ static func apply_single_zip_payload(
 			notice = str(sres.get("notice", ""))
 		else:
 			err = "暂存存档文件失败"
-		_ZipCodec.remove_dir_recursive(tmp_dir)
+		_cleanup_tracked_cache_dir(tmp_dir)
 	return {"ok": ok, "error": err, "notice": notice}

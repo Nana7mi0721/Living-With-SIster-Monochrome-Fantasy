@@ -223,6 +223,7 @@ static func available_fps_tiers(
 		var has_valid := false
 		var has_120 := false
 		var has_90 := false
+		var has_80 := false
 		for hz in supported_hz:
 			if not is_finite(hz) or hz <= 0.0:
 				continue
@@ -231,12 +232,16 @@ static func available_fps_tiers(
 				has_120 = true
 			if absf(hz - 90.0) <= REFRESH_RATE_TOLERANCE_HZ:
 				has_90 = true
+			if absf(hz - 80.0) <= REFRESH_RATE_TOLERANCE_HZ:
+				has_80 = true
 		if has_valid:
 			var tiers: Array[int] = []
 			if has_120:
 				tiers.append(120)
 			if has_90:
 				tiers.append(90)
+			if has_80:
+				tiers.append(80)
 			tiers.append(60)
 			tiers.append(30)
 			tiers.append(15)
@@ -799,6 +804,9 @@ func set_background_vsync_safe() -> void:
 	if _applied_vsync_mode != DisplayServer.VSYNC_ENABLED:
 		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_ENABLED)
 		_applied_vsync_mode = DisplayServer.VSYNC_ENABLED
+	_active_pacing_policy["vsync_mode"] = DisplayServer.VSYNC_ENABLED
+	_active_pacing_policy["engine_max_fps"] = 10
+	Engine.max_fps = 10
 
 
 func fit_window_to_usable_area() -> void:
@@ -891,9 +899,13 @@ func load_display_settings(host: Node, assets: Object, audio: Object = null, set
 		return
 	var cfg := ConfigFile.new()
 	if cfg.load(settings_path) != OK:
-		preferred_target_fps = 60
-		_sync_legacy_perf_tier()
 		low_power_idle_throttle = default_low_power_idle_throttle()
+		if is_mobile_effective() and not is_headless():
+			var tiers := available_fps_tiers(current_refresh_rate_hz(), effective_platform_kind(), supported_refresh_rates_hz())
+			preferred_target_fps = 60 if low_power_idle_throttle and tiers.has(60) else (int(tiers[0]) if not tiers.is_empty() else 60)
+		else:
+			preferred_target_fps = 60
+		_sync_legacy_perf_tier()
 		apply_audio_settings(audio)
 		if not is_headless():
 			fit_window_to_usable_area()

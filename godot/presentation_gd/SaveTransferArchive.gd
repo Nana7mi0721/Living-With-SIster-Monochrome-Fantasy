@@ -388,16 +388,20 @@ static func inspect_save_zip(zip_path: String, save_dir: String = "", session_ct
 	return res
 
 
-static func _inspect_zip_snapshot(zip_path: String, save_dir: String = "", session_ctrl: Object = null, collect_data: bool = false) -> Dictionary:
+static func _inspect_zip_snapshot(zip_path: String, save_dir: String = "", session_ctrl: Object = null, keep_stage: bool = false) -> Dictionary:
 	var cd_check := _preflight_zip_central_directory(zip_path)
 	if not bool(cd_check.get("ok", false)):
 		return {"ok": false, "error": str(cd_check.get("error", "无法解析 ZIP 压缩包"))}
 
-	var read_all := _read_all_zip_entries_checked(zip_path, cd_check)
+	var extract_stage := ProjectSettings.globalize_path("user://cache/zip_extract_%d_%s" % [Time.get_ticks_usec(), _RetailBridge._rand_hex_suffix()])
+	register_active_transfer_path(extract_stage)
+	var read_all := _RetailBridge.extract_all_zip_entries_to_stage(zip_path, cd_check, extract_stage)
 	if not bool(read_all.get("ok", false)):
+		unregister_active_transfer_path(extract_stage)
+		remove_dir_recursive(extract_stage)
 		return {"ok": false, "error": str(read_all.get("error", "无法解析 ZIP 压缩包"))}
 	var entries: PackedStringArray = read_all["entries"]
-	var entry_bytes: Dictionary = read_all["entry_bytes"]
+	var entry_files: Dictionary = read_all["entry_files"]
 
 	var slots: Array[int] = []
 	var slot_entries: Array[String] = []
@@ -433,17 +437,25 @@ static func _inspect_zip_snapshot(zip_path: String, save_dir: String = "", sessi
 		if entry_name.ends_with("/") or is_ignorable_save_archive_entry(entry_name):
 			continue
 		if not is_valid_save_archive_entry(entry_name):
+			unregister_active_transfer_path(extract_stage)
+			remove_dir_recursive(extract_stage)
 			return {"ok": false, "error": "压缩包包含不支持或非法的路径：%s" % _truncate_ui_name(entry_name)}
 		var declared_size := int(cd_sizes.get(entry_name, -1))
 		if declared_size < 0 or declared_size > SAVE_ARCHIVE_MAX_ENTRY_BYTES:
+			unregister_active_transfer_path(extract_stage)
+			remove_dir_recursive(extract_stage)
 			return {"ok": false, "error": "单个文件超过 32 MiB 上限或目录不一致：%s" % _truncate_ui_name(entry_name)}
 		var leaf := entry_name.replace("\\", "/").get_file()
 		var leaf_lower := leaf.to_lower()
 		if leaf_lower == "config.rpgsave":
 			if seen_targets.has("config.rpgsave"):
+				unregister_active_transfer_path(extract_stage)
+				remove_dir_recursive(extract_stage)
 				return {"ok": false, "error": "压缩包内存在冲突的目标文件：%s" % leaf}
 			seen_targets["config.rpgsave"] = true
 			if declared_size <= 0:
+				unregister_active_transfer_path(extract_stage)
+				remove_dir_recursive(extract_stage)
 				return {"ok": false, "error": "%s 为空文件" % leaf}
 			metadata_entries.append(entry_name)
 			var vn_cfg: PackedStringArray = state["valid_names"]
@@ -452,7 +464,7 @@ static func _inspect_zip_snapshot(zip_path: String, save_dir: String = "", sessi
 			if not detected_formats.has("hbox.rmmv"):
 				detected_formats.append("hbox.rmmv")
 			continue
-		var data: PackedByteArray = entry_bytes.get(entry_name, PackedByteArray())
+		var data: PackedByteArray = _RetailBridge._read_staged_entry_bytes(entry_files, entry_name)
 
 		var thumb_slot := thumbnail_slot_from_name(leaf_lower)
 		if thumb_slot > 0:
@@ -490,6 +502,8 @@ static func _inspect_zip_snapshot(zip_path: String, save_dir: String = "", sessi
 		elif leaf_lower.ends_with(".wsv"):
 			entry_err = _RetailBridge.inspect_zip_wsv(entry_name, leaf, leaf_lower, data, save_dir, session_ctrl, state)
 		if not entry_err.is_empty():
+			unregister_active_transfer_path(extract_stage)
+			remove_dir_recursive(extract_stage)
 			return {"ok": false, "error": entry_err}
 
 	var valid_names: PackedStringArray = state["valid_names"]
@@ -499,6 +513,8 @@ static func _inspect_zip_snapshot(zip_path: String, save_dir: String = "", sessi
 	var detected_format_label := str(state["detected_format_label"])
 	var has_any_save := not slot_entries.is_empty() or not system_entries.is_empty() or has_hbox_bundle or has_quicksave
 	if valid_names.is_empty() or not has_any_save:
+		unregister_active_transfer_path(extract_stage)
+		remove_dir_recursive(extract_stage)
 		if not skipped_over_limit.is_empty():
 			return {"ok": false, "error": "已跳过超出 %d 槽显示上限的存档 %s，未找到可导入的 1..%d 槽存档" % [
 				MAX_VISIBLE_SAVE_SLOTS, "、".join(skipped_over_limit), MAX_VISIBLE_SAVE_SLOTS
@@ -532,8 +548,12 @@ static func _inspect_zip_snapshot(zip_path: String, save_dir: String = "", sessi
 		"issues": issues,
 		"summary": str(state["summary"]),
 	}
-	if collect_data:
-		result["entry_bytes"] = entry_bytes
+	if keep_stage:
+		result["entry_files"] = entry_files
+		result["extract_stage"] = extract_stage
+	else:
+		unregister_active_transfer_path(extract_stage)
+		remove_dir_recursive(extract_stage)
 	return result
 
 
@@ -843,8 +863,10 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 	_release_zip_snapshot(snap_zip_path)
 	if not bool(check.get("ok", false)):
 		return check
-	var entry_bytes: Dictionary = check.get("entry_bytes", {})
-	check.erase("entry_bytes")
+	var entry_files: Dictionary = check.get("entry_files", {})
+	var extract_stage := str(check.get("extract_stage", ""))
+	check.erase("entry_files")
+	check.erase("extract_stage")
 
 	var backup_path := ""
 	if not save_transfer_files(save_dir).is_empty() and not backup_dir.is_empty():
@@ -860,6 +882,8 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 		snap = _snapshot_save_dir(save_dir)
 		snap_dir = str(snap.get("dir", ""))
 		if not bool(snap.get("ok", false)):
+			unregister_active_transfer_path(extract_stage)
+			remove_dir_recursive(extract_stage)
 			remove_dir_recursive(snap_dir)
 			return {"ok": false, "error": "无法创建存档回滚快照", "imported": 0, "backup_path": backup_path, "rolled_back": false}
 	var stage_dir := save_dir.path_join(".import_stage_%d" % Time.get_ticks_usec())
@@ -871,7 +895,7 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 	var regular_entries: Array[String] = []
 	var system_entries: Array[String] = []
 	var global_rpgsave_entry := ""
-	for raw_entry_name in entry_bytes.keys():
+	for raw_entry_name in entry_files.keys():
 		var entry_name := str(raw_entry_name)
 		if entry_name.ends_with("/") or is_ignorable_save_archive_entry(entry_name) or not is_valid_save_archive_entry(entry_name):
 			continue
@@ -897,7 +921,7 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 	var total_uncompressed := 0
 	var matched_session: Object = session_ctrl if _session_matches_save_dir(session_ctrl, save_dir) else null
 	if not global_rpgsave_entry.is_empty():
-		var global_bytes: PackedByteArray = entry_bytes.get(global_rpgsave_entry, PackedByteArray())
+		var global_bytes: PackedByteArray = _RetailBridge._read_staged_entry_bytes(entry_files, global_rpgsave_entry)
 		if global_bytes.size() > SAVE_ARCHIVE_MAX_ENTRY_BYTES:
 			fail_error = "单个文件超过 32 MiB 上限：%s" % _truncate_ui_name(global_rpgsave_entry)
 		else:
@@ -934,7 +958,7 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 				_append_unique_strings(issues, ["已跳过超出 %d 槽显示上限的存档 save_%02d" % [MAX_VISIBLE_SAVE_SLOTS, pre_slot]])
 				continue
 
-		var data: PackedByteArray = entry_bytes.get(entry_name, PackedByteArray())
+		var data: PackedByteArray = _RetailBridge._read_staged_entry_bytes(entry_files, entry_name)
 		if data.size() > SAVE_ARCHIVE_MAX_ENTRY_BYTES:
 			fail_error = "单个文件超过 32 MiB 上限：%s" % _truncate_ui_name(leaf)
 			break
@@ -1011,6 +1035,8 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 
 	unregister_active_transfer_path(stage_dir)
 	remove_dir_recursive(stage_dir)
+	unregister_active_transfer_path(extract_stage)
+	remove_dir_recursive(extract_stage)
 
 	if not fail_error.is_empty():
 		var rb := _rollback_save_dir_detailed(save_dir, snap) if create_snapshot else {"ok": false, "error": "", "snapshot_dir": ""}
@@ -1163,9 +1189,14 @@ static func apply_single_import_to_slot(inspect_info: Dictionary, path: String, 
 		var raw_bytes := f_raw.get_buffer(f_raw.get_length()) if f_raw != null else PackedByteArray()
 		if f_raw != null:
 			f_raw.close()
-		ok_file = not raw_bytes.is_empty() and write_bytes_atomic(save_dir.path_join(target_json), raw_bytes)
-		if not ok_file:
-			err_file = "写入 JSON 存档失败"
+		var fb_err := _RetailBridge._validate_native_json_bytes_fallback(raw_bytes, false)
+		if not fb_err.is_empty():
+			ok_file = false
+			err_file = fb_err
+		else:
+			ok_file = write_bytes_atomic(save_dir.path_join(target_json), raw_bytes)
+			if not ok_file:
+				err_file = "写入 JSON 存档失败"
 	else:
 		var is_sav := fmt_id == "steam.wolf" or fmt_id == "dlsite.wolf" or path.to_lower().ends_with(".sav")
 		var fres := _import_slot_file_via_session(path, target_slot, is_sav, matched_session)
@@ -1235,9 +1266,14 @@ static func apply_system_import(path: String, orig_leaf: String, save_dir: Strin
 			var raw := f_sys.get_buffer(f_sys.get_length()) if f_sys != null else PackedByteArray()
 			if f_sys != null:
 				f_sys.close()
-			ok = not raw.is_empty() and write_bytes_atomic(save_dir.path_join(sys_target), raw)
-			if not ok:
-				err = "写入系统档失败"
+			var fb_sys_err := _RetailBridge._validate_native_json_bytes_fallback(raw, true)
+			if not fb_sys_err.is_empty():
+				ok = false
+				err = fb_sys_err
+			else:
+				ok = write_bytes_atomic(save_dir.path_join(sys_target), raw)
+				if not ok:
+					err = "写入系统档失败"
 	else:
 		var res := _import_system_file_via_session(path, leaf_lower, sys_target, matched_session)
 		ok = bool(res.get("ok", false))

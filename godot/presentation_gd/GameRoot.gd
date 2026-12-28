@@ -1976,23 +1976,22 @@ func _notification(what: int) -> void:
 				_apply_performance_tier()
 		return
 	if what == NOTIFICATION_APPLICATION_FOCUS_IN or what == NOTIFICATION_WM_WINDOW_FOCUS_IN:
+		var was_paused := _app_paused
 		_restore_render_and_tree()
 		_app_paused = false
 		_window_focused = true
 		_idle_throttle_sec = 0.0
 		_idle_throttle_active = false
 		_audio_reconcile_timer = 0.0
+		if was_paused:
+			_clear_held_input()
+			_apply_safe_area()
 		if audio != null:
-			audio.resume_from_background()
-			audio.reconcile_audio_output()
-		if router != null:
-			router.reconcile_pointer_buttons(true)
-		_arm_modal_release_guard()
-		_apply_performance_tier(true)
+			audio.resume_from_background(); audio.reconcile_audio_output()
+		if router != null: router.reconcile_pointer_buttons(true)
+		_arm_modal_release_guard(); _apply_performance_tier(true)
 		if _pending_bootstrap_reload:
-			_pending_bootstrap_reload = false
-			get_tree().call_deferred("reload_current_scene")
-			return
+			_pending_bootstrap_reload = false; get_tree().call_deferred("reload_current_scene"); return
 		poll_pending_import_batches()
 		return
 	if what != NOTIFICATION_APPLICATION_FOCUS_OUT and what != NOTIFICATION_WM_WINDOW_FOCUS_OUT:

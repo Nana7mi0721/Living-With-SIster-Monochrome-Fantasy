@@ -11,6 +11,7 @@ var _auto_row: HBoxContainer
 var _backlog_btn: Button
 var _auto_read_btn: Button
 var _hide_ui_btn: Button
+var _edge_handle: Button
 var _tab_context := "hidden"
 var _last_in_title := false
 var _last_can_quick := false
@@ -53,6 +54,18 @@ func build() -> void:
 	h._drawer_tab.visible = false
 	h._drawer_tab.pressed.connect(toggle)
 	h.add_child(h._drawer_tab)
+
+	_edge_handle = Button.new()
+	_edge_handle.name = "DrawerEdgeHandle"
+	_edge_handle.text = ""
+	_edge_handle.tooltip_text = "右滑或点击打开菜单"
+	_edge_handle.z_index = 95
+	_edge_handle.modulate = Color(1.0, 1.0, 1.0, 0.25)
+	_edge_handle.flat = false
+	_edge_handle.focus_mode = Control.FOCUS_NONE
+	_edge_handle.visible = false
+	_edge_handle.pressed.connect(toggle)
+	h.add_child(_edge_handle)
 
 	h._drawer_root = Control.new()
 	h._drawer_root.name = "MobileQuickDrawer"
@@ -237,6 +250,13 @@ func layout() -> void:
 		h._drawer_tab.position = Vector2(12.0 + left_inset, maxf(base_y, 8.0 + top_inset))
 		h._drawer_tab.size = Vector2(64.0, 34.0)
 		h._drawer_tab.visible = h._touch_ui_enabled and _tab_context != "hidden" and not h._drawer_open and not h.is_modal_open() and not h._cg_ui_hidden
+	if _edge_handle != null:
+		var vp_h := 576.0
+		if h.get_viewport() != null:
+			vp_h = maxf(240.0, h.get_viewport().get_visible_rect().size.y)
+		_edge_handle.position = Vector2(left_inset, clampf((vp_h - 64.0) * 0.5, top_inset + 48.0, vp_h - bottom_inset - 80.0))
+		_edge_handle.size = Vector2(8.0, 64.0)
+		_edge_handle.visible = h._touch_ui_enabled and _tab_context == "hidden" and not h._drawer_open and not h.is_modal_open() and not h._cg_ui_hidden
 	if h._drawer_panel != null:
 		h._drawer_panel.position = Vector2(12.0 + left_inset, 12.0 + top_inset)
 		h._drawer_panel.size = Vector2(252.0, maxf(180.0, 552.0 - top_inset - bottom_inset))

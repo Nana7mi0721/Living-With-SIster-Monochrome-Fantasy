@@ -535,6 +535,18 @@ func _acquire_long_stream(channel: int, file: String, loop_point: int, looping: 
 func snapshot() -> Array[Dictionary]:
 	var result: Array[Dictionary] = []
 	for channel in [CHANNEL_BGM, CHANNEL_BGS]:
+		if _deferred_plays.has(channel):
+			var deferred: Dictionary = _deferred_plays[channel]
+			result.append({
+				"channel": channel,
+				"file": str(deferred.get("file", "")),
+				"volume": int(deferred.get("volume", 100)),
+				"loop": bool(deferred.get("loop", true)),
+				"loop_point": int(deferred.get("loop_point", 0)),
+				"tempo": _normalized_tempo(int(deferred.get("tempo", 100))),
+				"position_ms": 0,
+			})
+			continue
 		var track: Dictionary = _tracks[channel]
 		if track.is_empty():
 			continue

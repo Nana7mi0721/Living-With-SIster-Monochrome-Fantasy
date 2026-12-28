@@ -146,9 +146,14 @@ static func _redact_rules_cached() -> Array:
 		["/storage/[0-9A-Za-z]{4,12}(?:-[0-9A-Za-z]{4,12})+/?", "<USER_DIR>/"],
 		["(?i)(?:/mnt)?/sdcard/", "<USER_DIR>/"],
 		["(?i)(?:/mnt)?/sdcard(?=$|[\\s\"'<>|,;\\)\\]])", "<USER_DIR>"],
-		# RFC1918 private IPv4 addresses (10/8, 172.16/12, 192.168/16).
-		["(?<![0-9.])(?:10(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){3}|172\\.(?:1[6-9]|2\\d|3[01])(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){2}|192\\.168(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){2})(?![0-9.])", "<PRIVATE_IP>"],
-		# Credentials, LAN pairing PINs/tokens (query, JSON, colon, Chinese), Authorization, and USERNAME/USER leaks.
+		# RFC1918 private IPv4 (10/8, 172.16/12, 192.168/16), CGNAT (100.64/10), and APIPA (169.254/16).
+		["(?<![0-9.])(?:10(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){3}|172\\.(?:1[6-9]|2\\d|3[01])(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){2}|192\\.168(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){2}|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){2}|169\\.254(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){2})(?![0-9.])", "<PRIVATE_IP>"],
+		# IPv6 link-local (fe80::/10) and ULA (fc00::/7).
+		["(?i)(?<![0-9a-f:])(?:fe[89ab][0-9a-f]|f[cd][0-9a-f]{2}):[0-9a-f:]+(?![0-9a-f:])", "<PRIVATE_IP>"],
+		# Credentials, passwords, secrets, cookies, LAN pairing PINs/tokens, Authorization, and USERNAME/USER leaks.
+		["(?i)\\b(?:password|passwd|secret|cookie)\\s*[:=]\\s*[^\\s&\"'<>|;,\\)\\}\\]]+", "secret=<REDACTED>"],
+		["(?i)(\"(?:password|passwd|secret|cookie|set-cookie)\"\\s*:\\s*\")[^\"\\r\\n]*(\")", "$1<REDACTED>$2"],
+		["(?i)\\bset-cookie\\s*:\\s*[^\\r\\n\"'<>|\\)\\]]+", "Set-Cookie: <REDACTED>"],
 		["(?i)\\btoken=[^&\\s\"'<>|;,\\)\\]]+", "token=<REDACTED>"],
 		["(?i)\\bpin=[^&\\s\"'<>|;,\\)\\]]+", "pin=<REDACTED>"],
 		["(?i)\\bauthorization\\s*:\\s*(?:bearer\\s+|basic\\s+|token\\s+)?[^\\r\\n\"'<>|;,\\)\\]]+", "Authorization: <REDACTED>"],

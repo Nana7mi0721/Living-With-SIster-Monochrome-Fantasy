@@ -284,4 +284,6 @@ static func reconcile_stale_points(session: TouchSession, now_ms: int) -> bool:
 			stale.append(idx)
 	for idx in stale:
 		session.points.erase(idx)
+	if not stale.is_empty():
+		session.max_fingers = maxi(session.max_fingers, 3) if session.has_active_points() else 0
 	return not session.has_active_points()

@@ -325,8 +325,8 @@ static func _find_system_bold_face() -> Font:
 			continue
 		ff.oversampling = 0.0
 		ff.antialiasing = TextServer.FONT_ANTIALIASING_GRAY
-		ff.subpixel_positioning = TextServer.SUBPIXEL_POSITIONING_DISABLED
-		ff.hinting = TextServer.HINTING_NORMAL
+		ff.subpixel_positioning = TextServer.SUBPIXEL_POSITIONING_AUTO
+		ff.hinting = TextServer.HINTING_LIGHT
 		ff.generate_mipmaps = false
 		ff.allow_system_fallback = true
 		_sys_bold_face = ff
@@ -350,8 +350,8 @@ static func _make_system_font(bold: bool) -> Font:
 		sys.font_weight = 700
 	sys.allow_system_fallback = true
 	sys.antialiasing = TextServer.FONT_ANTIALIASING_GRAY
-	sys.subpixel_positioning = TextServer.SUBPIXEL_POSITIONING_DISABLED
-	sys.hinting = TextServer.HINTING_NORMAL
+	sys.subpixel_positioning = TextServer.SUBPIXEL_POSITIONING_AUTO
+	sys.hinting = TextServer.HINTING_LIGHT
 	if bold:
 		var fv := FontVariation.new()
 		fv.base_font = sys
@@ -365,8 +365,8 @@ static func _make_system_font(bold: bool) -> Font:
 static func _configure_font_file(ff: FontFile, bold: bool, strict: bool) -> Font:
 	ff.oversampling = 0.0
 	ff.antialiasing = TextServer.FONT_ANTIALIASING_GRAY
-	ff.subpixel_positioning = TextServer.SUBPIXEL_POSITIONING_DISABLED
-	ff.hinting = TextServer.HINTING_NORMAL
+	ff.subpixel_positioning = TextServer.SUBPIXEL_POSITIONING_AUTO
+	ff.hinting = TextServer.HINTING_LIGHT
 	ff.generate_mipmaps = false
 	ff.multichannel_signed_distance_field = false
 	ff.allow_system_fallback = not strict

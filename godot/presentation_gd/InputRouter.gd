@@ -814,10 +814,7 @@ func _handle_screen_touch(st: InputEventScreenTouch) -> bool:
 			_dispatch_single_finger_tap(clamped, now_ms)
 		elif tap_kind == &"two_finger_tap":
 			reset_double_tap_state()
-			last_input_source = "touch"
-			_right_click_latch = true
-			_touch_cancel_ttl = TOUCH_PULSE_TTL_FRAMES
-			cancel_pressed.emit()
+			trigger_cancel_pulse("touch")
 		else:
 			reset_double_tap_state()
 		clear_touch_state()

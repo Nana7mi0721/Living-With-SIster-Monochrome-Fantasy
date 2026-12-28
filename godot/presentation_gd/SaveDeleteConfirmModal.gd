@@ -103,7 +103,10 @@ func confirm() -> bool:
 	var h := _host()
 	if h == null:
 		return false
-	if not h._save_delete_confirm_open or not h._save_confirm_open or not h._save_confirm_in_title or h._save_confirm_slot <= 0:
+	if not h._save_delete_confirm_open or not h._save_confirm_open or not h._save_confirm_in_title \
+			or not h._save_confirm_is_load_mode or not h._save_confirm_slot_exists or h._save_confirm_slot <= 0:
+		return false
+	if h._save_confirm_delete_btn == null or not h._save_confirm_delete_btn.visible:
 		return false
 	var target_slot: int = h._save_confirm_slot
 	h._save_delete_confirm_open = false

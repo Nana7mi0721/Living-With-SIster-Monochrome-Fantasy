@@ -54,6 +54,10 @@ func on_lan_peer_code_submitted(submitted_text: String) -> void:
 		if h._transfer_status != null:
 			h._transfer_status.text = "尚未发现附近在线设备，请确认对方已打开局域网页面或点击「刷新扫描」。"
 		return
+	if h._lan_last_peers.size() > 1:
+		if h._transfer_status != null:
+			h._transfer_status.text = "发现多台在线设备，请直接点击下方目标设备按钮发起连接。"
+		return
 	var target: Dictionary = h._lan_last_peers[0] if h._lan_last_peers[0] is Dictionary else {}
 	if target.is_empty():
 		return
