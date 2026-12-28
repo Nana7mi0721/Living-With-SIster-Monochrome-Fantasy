@@ -6,7 +6,6 @@ extends Control
 const STEP := 1.0 / 60.0
 const ACCUMULATOR_SNAP_EPSILON := 1e-12
 const ACCUMULATOR_60HZ_LOCK_TOLERANCE := 0.0021
-const IDLE_PREFETCH_UPLOAD_BUDGET_USEC := 2000
 const DEFAULT_MAX_STEPS := 4
 const MAX_STEPS_PER_FRAME := 8
 const MAX_TRANSITION_FREEZE_FRAMES := 180
@@ -19,57 +18,25 @@ const BootSplashOverlayScript := preload("res://presentation_gd/BootSplashOverla
 const AppPaths := preload("res://presentation_gd/AppPaths.gd")
 const _WolfConst := preload("res://presentation_gd/WolfConst.gd")
 const _PlayOverlays := preload("res://presentation_gd/PlayOverlays.gd")
-const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive.gd")
 const _DisplayAndHotkeyPrefs := preload("res://presentation_gd/DisplayAndHotkeyPrefs.gd")
 const _CrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
 const _GamepadCursorOverlay := preload("res://presentation_gd/GamepadCursorOverlay.gd")
+const _GameTransitionHelper := preload("res://presentation_gd/GameTransitionHelper.gd")
+const _GameSafeBootAndModHelper := preload("res://presentation_gd/GameSafeBootAndModHelper.gd")
+const _GameSaveUiHitHelper := preload("res://presentation_gd/GameSaveUiHitHelper.gd")
+const _GameDiagnosticsHelper := preload("res://presentation_gd/GameDiagnosticsHelper.gd")
+const _GameImportAndSaveFlowHelper := preload("res://presentation_gd/GameImportAndSaveFlowHelper.gd")
+const _GameSettingsAndUxHelper := preload("res://presentation_gd/GameSettingsAndUxHelper.gd")
 const _WindowIconsScript := preload("res://presentation/WindowIcons.cs")
 const _WindowsFramePacingScript := preload("res://presentation/WindowsFramePacing.cs")
-const _ImportStagingQueue := preload("res://presentation/ImportStagingQueue.cs")
-const _IosFilePickerBridge := preload("res://presentation/IosFilePickerBridge.cs")
-const _ModVfsBridge := preload("res://presentation/ModVfsBridge.cs")
 
+const EmpiricalBlankTracker := _GameSaveUiHitHelper.EmpiricalBlankTracker
 const SCALE_MODES := _DisplayAndHotkeyPrefs.SCALE_MODES
 # Action/skill picture slots polled for execution in Map1005 Ev8 battle click logic.
 const BATTLE_TOUCH_ACTION_SLOTS: Array[int] = [3090, 3200, 3201, 3202, 3203, 3204, 3205, 3206]
-# Retail speaker icon (Map1005 Ev34/35: Picture/speaker.png at (4,53)) and adjacent 3-block volume meter.
-const SPEAKER_ICON_SLOT := 118
-const SPEAKER_METER_SLOT := 119
+const SPEAKER_ICON_SLOT := _GameSettingsAndUxHelper.SPEAKER_ICON_SLOT
+const SPEAKER_METER_SLOT := _GameSettingsAndUxHelper.SPEAKER_METER_SLOT
 const AUDIO_RECONCILE_POLL_SEC := 1.0
-const MAP_SCENE_PREFETCH_CANDIDATES: Array[String] = [
-	"hscene/header_bar.jpg",
-	"Picture/speaker.png",
-	"Picture/policy.png",
-	"Picture/sub_button01.png",
-]
-const MAP_AUDIO_PREFETCH_CANDIDATES: Array[String] = [
-	"SystemFile/[SE]Cursor.ogg",
-]
-const NIGHT_UI_PREFETCH_CANDIDATES: Array[String] = [
-	"hscene/h_frame.png",
-	"hscene/h_bg_001.jpg",
-	"hscene/h_bg_002.png",
-	"hscene/h_bg_005.png",
-	"hscene/h_s04_pose01.png",
-	"hscene/h_s04_pose01_paja.png",
-	"hscene/h_s04_shortpants.png",
-	"hscene/h_s04_pose01_pantu01.png",
-	"hscene/pose_01.png",
-	"hscene/pose_02.png",
-	"hscene/pose_03.png",
-	"hscene/pose_04.png",
-	"hscene/pose_07.png",
-	"dlc_data/pose_10.png",
-	"cutin/cutin_193.png",
-	"Picture/endbutton.png",
-	"Picture/h_button_s01.png",
-	"Picture/h_button_s02.png",
-	"Picture/h_button_s03.png",
-	"Picture/h_button_s06.png",
-	"Picture/h_button_s07.png",
-	"Picture/hbutton_m37.png",
-	"Picture/sleeping_staus.png",
-]
 const PERF_FPS_LEVELS := _DisplayAndHotkeyPrefs.PERF_FPS_LEVELS
 const PERF_FPS_LABELS := _DisplayAndHotkeyPrefs.PERF_FPS_LABELS
 const AUTO_READ_SPEED_LABELS := _DisplayAndHotkeyPrefs.AUTO_READ_SPEED_LABELS
@@ -83,151 +50,54 @@ const HOTKEYS_CONFIG_VERSION := _DisplayAndHotkeyPrefs.HOTKEYS_CONFIG_VERSION
 const DEFAULT_HOTKEYS := _DisplayAndHotkeyPrefs.DEFAULT_HOTKEYS
 const DEFAULT_APP_VERSION := "0.1.2"
 const SESSION_PHASE_NAMES: Array[String] = ["boot", "title", "newgame", "bedroom", "failed"]
+const IDLE_THROTTLE_DELAY_SEC := 0.5
+const IDLE_THROTTLE_FPS := 15
+const JOY_HEARTBEAT_POLL_SEC := 1.0
+const JOY_TOUCH_RESTORE_GRACE_SEC := _GameSettingsAndUxHelper.JOY_TOUCH_RESTORE_GRACE_SEC
+const CHOICE_HOVER_DEADZONE_SQ := 16.0
 
-
-class EmpiricalBlankTracker extends RefCounted:
-	var active := false
-	var dirty := false
-	var frames := 0
-	var phase := ""
-	var map_id := -1
-	var instances := ""
-	var slots := PackedInt32Array()
-
-	func clear() -> void:
-		active = false
-		dirty = false
-		frames = 0
-		phase = ""
-		map_id = -1
-		instances = ""
-		slots = PackedInt32Array()
-
-	func mark_dirty() -> void:
-		if active:
-			dirty = true
-
-	static func is_strict_nonempty_slot_subset(candidate: PackedInt32Array, baseline: PackedInt32Array) -> bool:
-		if candidate.is_empty() or candidate.size() >= baseline.size():
-			return false
-		for slot in candidate:
-			if not baseline.has(slot):
-				return false
-		return true
-
-	func update_after_frame(
-			stage: PictureStage,
-			cur_phase: String,
-			session: GameSessionController,
-			modal_open: bool,
-			drawer_open: bool,
-			save_ui_active: bool,
-			message: MessageWindow,
-			choice: ChoiceWindow
-		) -> void:
-		if not active:
-			return
-		frames += 1
-		if dirty:
-			return
-		if stage != null and stage.had_hit_match_this_frame():
-			dirty = true
-		elif cur_phase != phase:
-			dirty = true
-		elif session != null and (session.MapId != map_id or session.GetForegroundStackSignature() != instances):
-			dirty = true
-		elif frames <= 2 and stage != null:
-			var cur_slots := stage.foreground_slot_signature()
-			if cur_slots != slots:
-				# Moving off a hovered picture-menu button erases hover-preview slots while
-				# active hit polls remain; accept a shrunk subset instead of rejecting a tap.
-				if frames == 1 and stage.has_active_hit_polls() \
-						and is_strict_nonempty_slot_subset(cur_slots, slots):
-					slots = cur_slots
-				else:
-					dirty = true
-		if dirty:
-			return
-		if modal_open or drawer_open or save_ui_active:
-			dirty = true
-		elif message != null and message.is_open():
-			dirty = true
-		elif choice != null and choice.is_open and (not choice.is_offscreen_parked() or not choice.override_rects.is_empty()):
-			dirty = true
-
-	func record(cur_phase: String, session: GameSessionController, stage: PictureStage) -> void:
-		active = true
-		dirty = false
-		frames = 0
-		phase = cur_phase
-		map_id = session.MapId if session != null else -1
-		instances = session.GetForegroundStackSignature() if session != null else ""
-		slots = stage.foreground_slot_signature() if stage != null else PackedInt32Array()
-
-	func verify(point: Vector2, cur_phase: String, session: GameSessionController, stage: PictureStage) -> bool:
-		if not active or dirty or frames < 1:
-			return false
-		if stage != null and (stage.has_interactive_hit(point) or stage.had_hit_match_this_frame()):
-			return false
-		if cur_phase != phase:
-			return false
-		if session != null:
-			if session.MapId != map_id:
-				return false
-			if session.GetForegroundStackSignature() != instances:
-				return false
-		if frames <= 2 and stage != null and stage.foreground_slot_signature() != slots:
-			return false
-		return true
-
-static func _env_value(upper_name: String, legacy_name: String) -> String:
-	var val := OS.get_environment(upper_name)
-	if not val.is_empty():
-		return val
-	return OS.get_environment(legacy_name)
-
-
-func _invalidate_slot_thumbnails(slot: int) -> void:
-	if assets == null or slot <= 0:
-		return
-	for ext in [".jpg", ".png", ".bmp"]:
-		assets.invalidate_path("Save/save%d%s" % [slot, ext])
-		assets.invalidate_path("save/save%d%s" % [slot, ext])
-
-
-func _invalidate_thumbnail_file(logical: String, file_name: String) -> void:
-	if assets == null:
-		return
-	if not logical.is_empty():
-		assets.invalidate_path(logical)
-	if not file_name.is_empty():
-		assets.invalidate_path("Save/" + file_name)
-		assets.invalidate_path("save/" + file_name)
-		var slot := _SaveTransferArchive.thumbnail_slot_from_name(file_name)
-		if slot > 0:
-			_invalidate_slot_thumbnails(slot)
-
+var _transitions := _GameTransitionHelper.new()
+var _safe_boot := _GameSafeBootAndModHelper.new()
+var _save_ui_hit := _GameSaveUiHitHelper.new()
+var _diagnostics := _GameDiagnosticsHelper.new()
+var _import_save := _GameImportAndSaveFlowHelper.new()
+var _settings_ux := _GameSettingsAndUxHelper.new()
 
 var PROF := {}
 var _profile_enabled := _env_value("LWSMF_PROFILE", "LWsmf_PROFILE") == "1"
 var dropped_steps: int = 0
 var _mobile_heartbeat_timer: float = 0.0
-var _low_memory_events: int = 0
+var _low_memory_events: int:
+	get: return _diagnostics.low_memory_events
+	set(v): _diagnostics.low_memory_events = v
 var vm: VmController
 var session: GameSessionController
 var map_view: MapLayer
 var assets: AssetDB
-var _mounted_mod_count := 0
-var mod_vfs: Object = null:
-	set(value):
-		mod_vfs = value
-		_refresh_mounted_mod_count()
-var _safe_boot_triggered := false
-var _safe_boot_manual := false
-var _safe_boot_notice_shown := false
-var _startup_shift_held := false
-var _force_safe_boot_override: int = -1
-var _script_mod_hint_toast_shown := false
+var _mounted_mod_count: int:
+	get: return _safe_boot.mounted_mod_count
+	set(v): _safe_boot.mounted_mod_count = v
+var mod_vfs: Object:
+	get: return _safe_boot.mod_vfs
+	set(v): _safe_boot.mod_vfs = v
+var _safe_boot_triggered: bool:
+	get: return _safe_boot.safe_boot_triggered
+	set(v): _safe_boot.safe_boot_triggered = v
+var _safe_boot_manual: bool:
+	get: return _safe_boot.safe_boot_manual
+	set(v): _safe_boot.safe_boot_manual = v
+var _safe_boot_notice_shown: bool:
+	get: return _safe_boot.safe_boot_notice_shown
+	set(v): _safe_boot.safe_boot_notice_shown = v
+var _startup_shift_held: bool:
+	get: return _safe_boot.startup_shift_held
+	set(v): _safe_boot.startup_shift_held = v
+var _force_safe_boot_override: int:
+	get: return _safe_boot.force_safe_boot_override
+	set(v): _safe_boot.force_safe_boot_override = v
+var _script_mod_hint_toast_shown: bool:
+	get: return _safe_boot.script_mod_hint_toast_shown
+	set(v): _safe_boot.script_mod_hint_toast_shown = v
 var stage: PictureStage
 var message: MessageWindow
 var choice: ChoiceWindow
@@ -238,23 +108,38 @@ var overlays: PlayOverlays
 var gamepad_cursor: _GamepadCursorOverlay = null
 var flight_recorder: _CrashFlightRecorder = null
 
-# 161/162 full-screen fade: black ColorRect plus frozen TextureRect on the VM clock.
-var _transition_rect: ColorRect
-var _transition_freeze_rect: TextureRect
-var _transition_freeze_active := false
-var _transition_freeze_frames := 0
-var _vm_transition_probe_override: Object = null
+# 161/162 full-screen fade & load curtain state backed by GameTransitionHelper.
+var _transition_rect: ColorRect:
+	get: return _transitions.transition_rect
+	set(v): _transitions.transition_rect = v
+var _transition_freeze_rect: TextureRect:
+	get: return _transitions.transition_freeze_rect
+	set(v): _transitions.transition_freeze_rect = v
+var _transition_freeze_active: bool:
+	get: return _transitions.transition_freeze_active
+	set(v): _transitions.transition_freeze_active = v
+var _transition_freeze_frames: int:
+	get: return _transitions.transition_freeze_frames
+	set(v): _transitions.transition_freeze_frames = v
+var _vm_transition_probe_override: Object:
+	get: return _transitions.vm_transition_probe_override
+	set(v): _transitions.vm_transition_probe_override = v
 var _vm_trim_probe_override: Object = null
-var _transition_mode := 0
-var _transition_frames := 0
-var _transition_elapsed := 0
-var _prev_transition_alpha := 0.0
-var _curr_transition_alpha := 0.0
-var _transition_finalize_pending := false
-var _load_curtain_rect: ColorRect = null
-var _load_curtain_active := false
-var _load_curtain_frames := 0
-var _load_curtain_fade_frames := 0
+var _transition_mode: int:
+	get: return _transitions.transition_mode
+	set(v): _transitions.transition_mode = v
+var _transition_frames: int:
+	get: return _transitions.transition_frames
+	set(v): _transitions.transition_frames = v
+var _transition_elapsed: int:
+	get: return _transitions.transition_elapsed
+	set(v): _transitions.transition_elapsed = v
+var _load_curtain_active: bool:
+	get: return _transitions.load_curtain_active
+	set(v): _transitions.load_curtain_active = v
+var _load_curtain_fade_frames: int:
+	get: return _transitions.load_curtain_fade_frames
+	set(v): _transitions.load_curtain_fade_frames = v
 var _boot_splash: Control = null
 var _boot_splash_fading: Control = null
 
@@ -277,25 +162,31 @@ var _last_window_screen_id := -1
 var _last_window_mode := -1
 var _in_offscreen_capture := false
 var _viewport_grab_count := 0
-var _thumb_mutex := Mutex.new()
-var _thumb_generations: Dictionary = {}
-var _thumb_tasks: Dictionary = {}
-var _force_async_thumbnails := false
+var _force_async_thumbnails: bool:
+	get: return _import_save.force_async_thumbnails
+	set(v): _import_save.force_async_thumbnails = v
 var _bottom_safe_inset := 0.0
-var _save_arrow_hover_slot := 0
-var _save_slot_prefetch_queue: Array[String] = []
-var _idle_prefetch_queue: Array[String] = []
+var _save_slot_prefetch_queue: Array[String]:
+	get: return _import_save.save_slot_prefetch_queue
+	set(v): _import_save.save_slot_prefetch_queue = v
+var _idle_prefetch_queue: Array[String]:
+	get: return _import_save.idle_prefetch_queue
+	set(v): _import_save.idle_prefetch_queue = v
 var _boot_preload_started := false
 var _ios_override: int = -1
 var _last_restart_ok := false
-var _pending_post_import_refresh := false
-var _import_staging_queue: Object = null
-var _ios_import_bridge: Object = null
-var _android_importer_override: Object = null
-var _android_importer_signal_connected := false
-var _pending_import_batches: Array[Dictionary] = []
-var _active_import_batch_id := ""
-var _orphan_cleanup_task_id: int = -1
+var _pending_post_import_refresh: bool:
+	get: return _import_save.pending_post_import_refresh
+	set(v): _import_save.pending_post_import_refresh = v
+var _android_importer_override: Object:
+	get: return _import_save.android_importer_override
+	set(v): _import_save.android_importer_override = v
+var _pending_import_batches: Array[Dictionary]:
+	get: return _import_save.pending_import_batches
+	set(v): _import_save.pending_import_batches = v
+var _active_import_batch_id: String:
+	get: return _import_save.active_import_batch_id
+	set(v): _import_save.active_import_batch_id = v
 var _use_packed_vm_bridge := false
 var _use_packed_key_eval := false
 var _use_packed_pictures := false
@@ -305,38 +196,41 @@ var _live_wall_second_cache := -1
 var _live_wall_second_checked_ms := -1000
 var _use_o1_sys_ui := false
 var _stage_has_defer_render := false
-const IDLE_THROTTLE_DELAY_SEC := 0.5
-const IDLE_THROTTLE_FPS := 15
 var _idle_throttle_sec := 0.0
 var _idle_throttle_active := false
 var _audio_reconcile_timer := 0.0
-const JOY_HEARTBEAT_POLL_SEC := 1.0
-const JOY_TOUCH_RESTORE_GRACE_SEC := 1.5
 var _joy_heartbeat_timer := 0.0
-var _joy_connected_snapshot: Array[int] = []
-var _joy_touch_restore_grace_sec := -1.0
-var _touch_mode_before_joypad := false
-var _gamepad_screen_keep_on := false
-var _mobile_platform_override := -1
-var _retail_master_pct := 100
-var _mod_fallback_toast_shown := false
+var _joy_connected_snapshot: Array[int]:
+	get: return _settings_ux.joy_connected_snapshot
+	set(v): _settings_ux.joy_connected_snapshot = v
+var _joy_touch_restore_grace_sec: float:
+	get: return _settings_ux.joy_touch_restore_grace_sec
+	set(v): _settings_ux.joy_touch_restore_grace_sec = v
+var _touch_mode_before_joypad: bool:
+	get: return _settings_ux.touch_mode_before_joypad
+	set(v): _settings_ux.touch_mode_before_joypad = v
+var _gamepad_screen_keep_on: bool:
+	get: return _settings_ux.gamepad_screen_keep_on
+	set(v): _settings_ux.gamepad_screen_keep_on = v
+var _mobile_platform_override: int:
+	get: return _settings_ux.mobile_platform_override
+	set(v): _settings_ux.mobile_platform_override = v
+var _retail_master_pct: int:
+	get: return _settings_ux.retail_master_pct
+	set(v): _settings_ux.retail_master_pct = v
 var _hotkeys: Dictionary:
-	get:
-		return _prefs.hotkeys
-	set(value):
-		_prefs.hotkeys = value
+	get: return _prefs.hotkeys
+	set(value): _prefs.hotkeys = value
 
 # Row CE43 last painted; Sys20 mirrors it so a cursor move repaints the title menu.
 var _title_menu_cursor := -1
 var _title_menu_options := PackedStringArray()
-const CHOICE_HOVER_DEADZONE_SQ := 16.0
 var _choice_hover_lock_pos := Vector2(-1, -1)
 # Active CE264 speaker & position mode persist across consecutive 101 messages until cleared/changed.
 var _active_speaker := ""
 var _active_msg_pos_mode: int = _WolfConst.MSG_POS_BOTTOM
 var _clean_scene_image: Image
 var _action_input_pending := false
-var _empirical_blank := EmpiricalBlankTracker.new()
 var _battle_skill1_prev_visible := {3200: false, 3202: false}
 var _mobile_hover_toast_shown := {"shop": false, "status": false}
 
@@ -345,21 +239,36 @@ var frames := 0
 var auto_advance := false
 var user_auto_read_enabled := false
 var auto_read_speed: int:
-	get:
-		return _prefs.auto_read_speed
+	get: return _prefs.auto_read_speed
 	set(value):
 		_prefs.auto_read_speed = clampi(value, 0, AUTO_READ_SPEED_LABELS.size() - 1)
 		if overlays != null and user_auto_read_enabled:
 			overlays.set_auto_read_badge(true, auto_read_speed_label())
-var _auto_read_timer := 0.0
-var _auto_read_tracked_text := ""
-var _auto_read_char_count_text := ""
-var _auto_read_char_count := 0
+var _auto_read_timer: float:
+	get: return _settings_ux.auto_read_timer
+	set(v): _settings_ux.auto_read_timer = v
 var faulted := false
 var _accumulator := 0.0
-var _status_lines: Array[String] = []
-var _status_seq := 0
-var _recent_logs: Array[String] = []
+var _status_lines: Array[String]:
+	get: return _diagnostics.status_lines
+var _status_seq: int:
+	get: return _diagnostics.status_seq
+	set(v): _diagnostics.status_seq = v
+var _recent_logs: Array[String]:
+	get: return _diagnostics.recent_logs
+	set(v): _diagnostics.recent_logs = v
+
+
+static func _env_value(upper_name: String, legacy_name: String) -> String:
+	return _GameSafeBootAndModHelper.env_value(upper_name, legacy_name)
+
+
+func _invalidate_slot_thumbnails(slot: int) -> void:
+	_GameImportAndSaveFlowHelper.invalidate_slot_thumbnails(assets, slot)
+
+
+func _invalidate_thumbnail_file(logical: String, file_name: String) -> void:
+	_GameImportAndSaveFlowHelper.invalidate_thumbnail_file(assets, logical, file_name)
 
 
 func _ready() -> void:
@@ -491,32 +400,7 @@ func _start_game(staged: bool = false) -> void:
 	stage = PictureStage.new(assets)
 	add_child(stage)
 
-	_transition_rect = ColorRect.new()
-	# Above PictureStage (0..50), below front-end overlays (90+).
-	_transition_rect.z_index = 60
-	_transition_rect.color = Color(0, 0, 0, 0)
-	_transition_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_transition_rect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	_transition_rect.visible = false
-	add_child(_transition_rect)
-
-	_transition_freeze_rect = TextureRect.new()
-	_transition_freeze_rect.z_index = 60
-	_transition_freeze_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-	_transition_freeze_rect.stretch_mode = TextureRect.STRETCH_SCALE
-	_transition_freeze_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_transition_freeze_rect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	_transition_freeze_rect.visible = false
-	add_child(_transition_freeze_rect)
-
-	_load_curtain_rect = ColorRect.new()
-	_load_curtain_rect.name = "LoadCurtain"
-	_load_curtain_rect.z_index = 61
-	_load_curtain_rect.color = Color(0, 0, 0, 1)
-	_load_curtain_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_load_curtain_rect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	_load_curtain_rect.visible = false
-	add_child(_load_curtain_rect)
+	_transitions.setup_overlays(self)
 
 	message = MessageWindow.new(assets)
 	stage.layer(PictureStage.LAYER_MESSAGE_FRAME).add_child(message)
@@ -688,97 +572,29 @@ func _on_title_first_frame_idle() -> void:
 		vm.call("WarmDeferredMapsAsync", "")
 
 
+
 func _probe_shift_key_held() -> bool:
-	if _is_headless() or OS.has_feature("mobile"):
-		return false
-	return Input.is_key_pressed(KEY_SHIFT) or Input.is_physical_key_pressed(KEY_SHIFT)
+	return _GameSafeBootAndModHelper.probe_shift_key_held(_is_headless())
 
 
 func _is_force_safe_boot_requested() -> bool:
-	if _force_safe_boot_override >= 0:
-		return _force_safe_boot_override == 1
-	if _env_value("LWSMF_SAFE_BOOT", "LWsmf_SAFE_BOOT") == "1":
-		return true
-	return _startup_shift_held or _probe_shift_key_held()
+	return _safe_boot.is_force_safe_boot_requested(_is_headless())
 
 
 func _maybe_show_script_mod_hint_toast() -> void:
-	if _script_mod_hint_toast_shown or _safe_boot_triggered or overlays == null:
-		return
-	if phase != "title":
-		return
-	if OS.has_feature("mobile"):
-		return
-	if mod_vfs == null or not bool(mod_vfs.get("HasActiveScriptOverrides")):
-		return
-	_script_mod_hint_toast_shown = true
-	var key_name := OS.get_keycode_string(int(_hotkeys.get("save_transfer", KEY_F8)))
-	if key_name.is_empty():
-		key_name = "F8"
-	_show_toast("已加载脚本 Mod · 按 Shift+%s 可随时管理或卸载" % key_name, 5500)
+	_safe_boot.maybe_show_script_mod_hint_toast(phase, overlays, _hotkeys, Callable(self, "_show_toast"))
 
 
 func _refresh_mounted_mod_count() -> void:
-	if mod_vfs == null:
-		_mounted_mod_count = 0
-		return
-	var raw: Variant = mod_vfs.get("MountedModCount")
-	_mounted_mod_count = int(raw) if raw != null else 0
+	_safe_boot.refresh_mounted_mod_count()
 
 
 func _init_mod_vfs() -> void:
-	if mod_vfs != null and mod_vfs.has_method("Close"):
-		mod_vfs.call("Close")
-	mod_vfs = null
-	_safe_boot_triggered = false
-	_safe_boot_manual = false
-	_safe_boot_notice_shown = false
-	_script_mod_hint_toast_shown = false
-	if _ModVfsBridge == null:
-		UiSkin.set_mod_vfs(null)
-		return
-	var mods_dir := AppPaths.mods_dir()
-	var bridge: Object = _ModVfsBridge.new()
-	if bridge == null:
-		UiSkin.set_mod_vfs(null)
-		return
-	if _is_force_safe_boot_requested():
-		_safe_boot_triggered = true
-		_safe_boot_manual = true
-		bridge.call("ClearSafeBootMarker", mods_dir)
-		UiSkin.set_mod_vfs(null)
-		push_warning("[ModVfs] Safe Boot triggered manually (Shift held): skipped mounting mods")
-		return
-	if bool(bridge.call("HasSafeBootMarker", mods_dir)):
-		_safe_boot_triggered = true
-		bridge.call("ClearSafeBootMarker", mods_dir)
-		UiSkin.set_mod_vfs(null)
-		push_warning("[ModVfs] Safe Boot triggered: skipped mounting mods after previous abnormal startup")
-		return
-	if DirAccess.dir_exists_absolute(mods_dir) and bool(bridge.call("HasAnyEnabledMod", mods_dir)):
-		bridge.call("WriteSafeBootMarker", mods_dir)
-		bridge.call("MountFromModsDir", mods_dir, false)
-		var errs_var: Variant = bridge.call("GetMountErrors")
-		if errs_var is Array:
-			for err_item in errs_var:
-				push_warning("[ModVfs] %s" % str(err_item))
-		if int(bridge.get("MountedModCount")) > 0:
-			mod_vfs = bridge
-			UiSkin.set_mod_vfs(mod_vfs)
-			return
-		bridge.call("ClearSafeBootMarker", mods_dir)
-	UiSkin.set_mod_vfs(null)
+	_safe_boot.init_mod_vfs(_is_headless())
 
 
 func _clear_mod_safe_boot_marker() -> void:
-	var mods_dir := AppPaths.mods_dir()
-	if mod_vfs != null and mod_vfs.has_method("ClearSafeBootMarker"):
-		mod_vfs.call("ClearSafeBootMarker", mods_dir)
-		return
-	if _ModVfsBridge != null:
-		var bridge: Object = _ModVfsBridge.new()
-		if bridge != null and bridge.has_method("ClearSafeBootMarker"):
-			bridge.call("ClearSafeBootMarker", mods_dir)
+	_safe_boot.clear_mod_safe_boot_marker()
 
 
 func _build_overlays() -> void:
@@ -855,7 +671,7 @@ func _on_mobile_data_bootstrap_completed(ok: bool) -> void:
 
 
 func _exit_tree() -> void:
-	flush_pending_thumbnail_tasks()
+	_import_save.shutdown()
 	if _frame_pre_draw_connected and RenderingServer.frame_pre_draw.is_connected(_on_frame_pre_draw):
 		RenderingServer.frame_pre_draw.disconnect(_on_frame_pre_draw)
 	_frame_pre_draw_connected = false
@@ -865,11 +681,10 @@ func _exit_tree() -> void:
 	# Close the shared media pak pool and drop the dead instance weak references so the
 	# process does not keep the pack file and its readers alive after the scene is gone.
 	AssetDB.release_shared_media_pak()
-	if _orphan_cleanup_task_id >= 0:
-		WorkerThreadPool.wait_for_task_completion(_orphan_cleanup_task_id)
-		_orphan_cleanup_task_id = -1
 	if _window_icons != null and _window_icons.has_method("Release"):
 		_window_icons.call("Release")
+	_transitions.clear_refs()
+	_import_save.clear_refs()
 	if not _is_headless():
 		_set_gamepad_screen_keep_on(false)
 		OS.low_processor_usage_mode = false
@@ -1006,29 +821,11 @@ func dropped_step_count() -> int:
 
 
 func _format_android_memory_fragment(mem: Dictionary) -> String:
-	if mem.is_empty():
-		return ""
-	var avail_mb := float(int(mem.get("availMem", 0))) / (1024.0 * 1024.0)
-	var total_mb := float(int(mem.get("totalMem", 0))) / (1024.0 * 1024.0)
-	var thresh_mb := float(int(mem.get("threshold", 0))) / (1024.0 * 1024.0)
-	var low_flag := bool(mem.get("lowMemory", false))
-	return " android_mem=%.0f/%.0fMiB(thr=%.0fMiB,low=%s)" % [avail_mb, total_mb, thresh_mb, str(low_flag)]
+	return _GameDiagnosticsHelper.format_android_memory_fragment(mem)
 
 
 func _record_mobile_heartbeat() -> String:
-	var map_id: int = int(session.MapId) if session != null else -1
-	var low_mem_cnt: int = assets.low_memory_count if assets != null else _low_memory_events
-	var android_mem := _prefs.query_android_memory_info()
-	var detail := "phase=%s map=%d low_mem=%d dropped_steps=%d%s" % [
-		phase,
-		map_id,
-		low_mem_cnt,
-		dropped_steps,
-		_format_android_memory_fragment(android_mem),
-	]
-	if flight_recorder != null:
-		return flight_recorder.record("HEARTBEAT", detail, assets, true)
-	return detail
+	return _diagnostics.record_mobile_heartbeat(phase, session, assets, dropped_steps, _prefs, flight_recorder)
 
 
 func _process(delta: float) -> void:
@@ -1096,18 +893,7 @@ func _process(delta: float) -> void:
 		if overlays.stats_open():
 			overlays.refresh_stats(vm)
 		if overlays.debug_open():
-			var ptr := router.hover_position if router != null else Vector2.ZERO
-			var seen := router.mouse_seen if router != null else false
-			var inst_str := session.DescribeInstances() if session != null else ""
-			var pic_cnt := stage.picture_count() if stage != null else 0
-			var diag_line := ""
-			if session != null and vm != null and router != null:
-				diag_line = "Deny=basic:%d/dev:%s  Guard=modal:%s/act:%s  v295=%d" % [
-					int(session.BasicAllDeny), str(vm.DeviceDeny),
-					str(_modal_release_guard), str(router.action_entry_suppressed()),
-					int(vm.GetVar(295)),
-				]
-			overlays.refresh_debug(Engine.get_frames_per_second(), frames, phase, inst_str, pic_cnt, ptr, seen, assets, diag_line)
+			_diagnostics.refresh_debug_overlay(overlays, router, session, stage, vm, assets, phase, frames, _modal_release_guard)
 	if not _is_headless():
 		var want_low_proc := _can_use_low_processor_mode()
 		if OS.low_processor_usage_mode != want_low_proc:
@@ -1252,30 +1038,7 @@ func _system_ui_visible() -> bool:
 
 
 static func crop_image_to_content_rect(image: Image, vp_transform: Transform2D = Transform2D(), design_size: Vector2i = BASE_WINDOW_SIZE) -> Image:
-	if image == null or image.is_empty():
-		return image
-	var img_w := image.get_width()
-	var img_h := image.get_height()
-	if img_w <= 0 or img_h <= 0:
-		return image
-	var content_rect := Rect2i()
-	if vp_transform != Transform2D() and design_size.x > 0 and design_size.y > 0:
-		var p0 := vp_transform * Vector2.ZERO
-		var p1 := vp_transform * Vector2(design_size)
-		var rx := clampi(int(round(minf(p0.x, p1.x))), 0, img_w)
-		var ry := clampi(int(round(minf(p0.y, p1.y))), 0, img_h)
-		var rx2 := clampi(int(round(maxf(p0.x, p1.x))), 0, img_w)
-		var ry2 := clampi(int(round(maxf(p0.y, p1.y))), 0, img_h)
-		if rx2 > rx and ry2 > ry:
-			content_rect = Rect2i(rx, ry, rx2 - rx, ry2 - ry)
-	if content_rect.size.x <= 0 or content_rect.size.y <= 0:
-		var scale := minf(float(img_w) / float(design_size.x), float(img_h) / float(design_size.y))
-		var cw := clampi(int(round(float(design_size.x) * scale)), 1, img_w)
-		var ch := clampi(int(round(float(design_size.y) * scale)), 1, img_h)
-		content_rect = Rect2i((img_w - cw) / 2, (img_h - ch) / 2, cw, ch)
-	if content_rect.position == Vector2i.ZERO and content_rect.size == Vector2i(img_w, img_h):
-		return image
-	return image.get_region(content_rect)
+	return _GameTransitionHelper.crop_image_to_content_rect(image, vp_transform, design_size)
 
 
 func _grab_viewport_image() -> Image:
@@ -1511,7 +1274,7 @@ func _on_action() -> void:
 		message.confirm()
 		if user_auto_read_enabled:
 			_auto_read_timer = 0.0
-			_auto_read_tracked_text = "" if was_finished else message.full_text
+			_settings_ux.auto_read_tracked_text = "" if was_finished else message.full_text
 		if pointer:
 			if was_finished:
 				_arm_modal_release_guard(false)
@@ -1540,7 +1303,7 @@ func _advance_held_message() -> void:
 	message.confirm()
 	if user_auto_read_enabled:
 		_auto_read_timer = 0.0
-		_auto_read_tracked_text = "" if was_finished else message.full_text
+		_settings_ux.auto_read_tracked_text = "" if was_finished else message.full_text
 	if pointer:
 		if was_finished:
 			_arm_modal_release_guard(false)
@@ -1727,7 +1490,7 @@ func _on_message(text: String, face: int) -> void:
 	_wake_from_idle_throttle()
 	_mark_empirical_tap_dirty()
 	_auto_read_timer = 0.0
-	_auto_read_tracked_text = ""
+	_settings_ux.auto_read_tracked_text = ""
 	message.open(text, face if face > 0 else 0)
 	if vm != null and vm.MessageKeptForChoice:
 		message.attach_choice_window()
@@ -1746,7 +1509,7 @@ func _on_message_closed() -> void:
 	_wake_from_idle_throttle()
 	_mark_empirical_tap_dirty()
 	_auto_read_timer = 0.0
-	_auto_read_tracked_text = ""
+	_settings_ux.auto_read_tracked_text = ""
 	message.close()
 	# Hide visually between consecutive sentences without clearing _active_speaker.
 	if nameplate != null:
@@ -1794,70 +1557,25 @@ func _on_teleport(target: int, map_id: int, x: int, y: int, options: int) -> voi
 
 
 func _clear_transition_overlays() -> void:
-	_transition_frames = 0
-	_transition_elapsed = 0
-	_transition_mode = 0
-	_transition_finalize_pending = false
-	_transition_freeze_active = false
-	_transition_freeze_frames = 0
-	_prev_transition_alpha = 0.0
-	_curr_transition_alpha = 0.0
-	if _transition_rect != null:
-		_transition_rect.color.a = 0.0
-		_transition_rect.visible = false
-	if _transition_freeze_rect != null:
-		_transition_freeze_rect.modulate.a = 0.0
-		_transition_freeze_rect.visible = false
-		_transition_freeze_rect.texture = null
+	_transitions.clear_transition_overlays()
 
 
 func is_load_curtain_visible() -> bool:
-	return _load_curtain_rect != null and _load_curtain_rect.visible
+	return _transitions.is_load_curtain_visible()
 
 
 func _clear_load_curtain() -> void:
-	_load_curtain_active = false
-	_load_curtain_frames = 0
-	_load_curtain_fade_frames = 0
-	if _load_curtain_rect != null:
-		_load_curtain_rect.color.a = 0.0
-		_load_curtain_rect.visible = false
+	_transitions.clear_load_curtain()
 
 
 func _maybe_arm_load_curtain() -> void:
-	if _load_curtain_rect == null or stage == null or vm == null:
-		return
-	if stage.has_visible_scene_picture():
-		return
-	if vm.GetVar(302) != 2:
-		return
-	_load_curtain_active = true
-	_load_curtain_frames = 0
-	_load_curtain_fade_frames = 0
-	_load_curtain_rect.color = Color(0, 0, 0, 1.0)
-	_load_curtain_rect.visible = true
+	_transitions.maybe_arm_load_curtain(stage, vm)
 
 
 func _tick_load_curtain() -> void:
-	if _load_curtain_active:
-		_load_curtain_frames += 1
-		var scene_ready := stage != null and stage.has_visible_scene_picture()
-		if scene_ready or _load_curtain_frames >= MAX_LOAD_CURTAIN_FRAMES:
-			_load_curtain_active = false
-			if _load_curtain_rect == null or _is_headless() or LOAD_CURTAIN_FADE_FRAMES <= 0:
-				_clear_load_curtain()
-			else:
-				_load_curtain_fade_frames = LOAD_CURTAIN_FADE_FRAMES
-		return
-	if _load_curtain_fade_frames > 0:
-		_load_curtain_fade_frames -= 1
-		if _load_curtain_fade_frames <= 0:
-			_clear_load_curtain()
-		elif _load_curtain_rect != null:
-			_load_curtain_rect.color.a = float(_load_curtain_fade_frames) / float(LOAD_CURTAIN_FADE_FRAMES)
+	_transitions.tick_load_curtain(stage, _is_headless())
 
 
-## Battle two-step touch gate: keep single taps hover-only unless hitting an active action slot.
 func is_battle_touch_hover_only(point: Vector2) -> bool:
 	if router == null or not router.touch_mode:
 		return false
@@ -1980,116 +1698,23 @@ func _on_transition(kind: int, flags: int) -> void:
 	_wake_from_idle_throttle()
 	_mark_empirical_tap_dirty()
 	_flush_pending_pictures()
-	var phase_mode: int = vm.TransitionPhase if vm != null else 0
-	if phase_mode == 0:
-		status("transition kind=%d flags=%d (phase 0 no-op)" % [kind, flags])
-		return
-	if phase_mode == 1:
-		# 161 PrepareTransition: freeze current scene so 162 can crossfade without dipping to black.
-		_clear_transition_overlays()
-		var img := _grab_viewport_image()
-		if img != null and img.get_width() > 0 and img.get_height() > 0 and _transition_freeze_rect != null:
-			_transition_freeze_rect.texture = ImageTexture.create_from_image(img)
-			_transition_freeze_rect.modulate = Color.WHITE
-			_transition_freeze_rect.visible = true
-			_transition_freeze_active = true
-		status("transition prepare kind=%d flags=%d" % [kind, flags])
-		return
-	if kind < 0:
-		_clear_transition_overlays()
-		status("transition kind=%d flags=%d (hard cut)" % [kind, flags])
-		return
-	_transition_frames = maxi(1, flags & 0xFF)
-	_transition_elapsed = 0
-	_transition_finalize_pending = false
-	if phase_mode == 2:
-		_transition_mode = 1
-		_prev_transition_alpha = 1.0
-		_curr_transition_alpha = 1.0
-		if _transition_freeze_active and _transition_freeze_rect != null and _transition_freeze_rect.texture != null:
-			_transition_freeze_rect.visible = true
-			_transition_freeze_rect.modulate.a = 1.0
-			if _transition_rect != null:
-				_transition_rect.visible = false
-		elif _transition_rect != null:
-			_transition_rect.visible = true
-			_transition_rect.color.a = 1.0
-	else:
-		_transition_freeze_active = false
-		if _transition_freeze_rect != null:
-			_transition_freeze_rect.visible = false
-			_transition_freeze_rect.texture = null
-		_transition_mode = 0
-		_prev_transition_alpha = 0.0
-		_curr_transition_alpha = 0.0
-		if _transition_rect != null:
-			_transition_rect.visible = true
-			_transition_rect.color.a = 0.0
-	status("transition kind=%d flags=%d (fade %d frames)" % [kind, flags, _transition_frames])
+	_transitions.handle_transition(kind, flags, vm, Callable(self, "_grab_viewport_image"), Callable(self, "status"))
 
 
 func _apply_transition_interpolation(alpha: float) -> void:
-	if _transition_frames <= 0 and not _transition_finalize_pending:
-		return
-	var interp_alpha := lerpf(_prev_transition_alpha, _curr_transition_alpha, clampf(alpha, 0.0, 1.0))
-	_apply_transition_overlay_alpha(interp_alpha)
+	_transitions.apply_transition_interpolation(alpha)
 
 
 func _apply_transition_overlay_alpha(alpha: float) -> void:
-	if _transition_mode == 1:
-		if _transition_freeze_active and _transition_freeze_rect != null:
-			_transition_freeze_rect.modulate.a = alpha
-		elif _transition_rect != null:
-			_transition_rect.color.a = alpha
-	elif _transition_rect != null:
-		_transition_rect.color.a = alpha
+	_transitions.apply_transition_overlay_alpha(alpha)
 
 
-## Mode 0: black triangle wave 0 -> 1 -> 0; Mode 1: crossfade/fadeout 1 -> 0.
 func _tick_transition() -> void:
-	if _transition_frames <= 0:
-		if _transition_finalize_pending:
-			# The final sub-frame segment already reached the target alpha, so the
-			# overlays can go without leaving a half-faded frame behind.
-			_clear_transition_overlays()
-		if _transition_freeze_active:
-			_transition_freeze_frames += 1
-			var vm_probe: Object = _vm_transition_probe_override if _vm_transition_probe_override != null else vm
-			var idle := vm_probe == null or not bool(vm_probe.call("IsRunning"))
-			if not idle and vm_probe.has_method("IsForegroundBusy") and not bool(vm_probe.call("IsForegroundBusy")):
-				idle = true
-			if idle or _transition_freeze_frames >= MAX_TRANSITION_FREEZE_FRAMES:
-				_clear_transition_overlays()
-		return
-	_prev_transition_alpha = _curr_transition_alpha
-	_transition_elapsed += 1
-	if _transition_elapsed >= _transition_frames:
-		# Land on the target alpha and keep the overlay alive for the last
-		# sub-frame segment; clearing it right here would drop the overlay in a
-		# single frame on high-refresh displays.
-		_curr_transition_alpha = _transition_target_alpha()
-		_apply_transition_overlay_alpha(_curr_transition_alpha)
-		_transition_frames = 0
-		_transition_elapsed = 0
-		_transition_finalize_pending = true
-		return
-	var t := clampf(float(_transition_elapsed) / float(_transition_frames), 0.0, 1.0)
-	if _transition_mode == 1:
-		var alpha := 1.0 - t
-		_curr_transition_alpha = alpha
-		_apply_transition_overlay_alpha(alpha)
-	else:
-		var tri := 1.0 - absf(2.0 * t - 1.0)
-		_curr_transition_alpha = tri
-		_apply_transition_overlay_alpha(tri)
+	_transitions.tick_transition(vm)
 
 
-## Opacity the transition converges to once every frame of the fade has elapsed.
 func _transition_target_alpha() -> float:
-	var t := 1.0
-	if _transition_mode == 1:
-		return 1.0 - t
-	return 1.0 - absf(2.0 * t - 1.0)
+	return _transitions.transition_target_alpha()
 
 
 func _on_effect(kind: int, duration: int, args: Array) -> void:
@@ -2106,147 +1731,34 @@ func _on_pro_feature(kind: int, _milliseconds: int, path: String) -> void:
 
 
 func _bump_thumbnail_generation(task_key: String) -> int:
-	_thumb_mutex.lock()
-	var next_gen := int(_thumb_generations.get(task_key, 0)) + 1
-	_thumb_generations[task_key] = next_gen
-	_thumb_mutex.unlock()
-	return next_gen
+	return _import_save.bump_thumbnail_generation(task_key)
 
 
 func _is_thumbnail_generation_current(task_key: String, gen: int) -> bool:
-	_thumb_mutex.lock()
-	var current := int(_thumb_generations.get(task_key, 0)) == gen
-	_thumb_mutex.unlock()
-	return current
+	return _import_save.is_thumbnail_generation_current(task_key, gen)
 
 
 func _wait_thumbnail_task(task_key: String) -> void:
-	if not _thumb_tasks.has(task_key):
-		return
-	var entry: Variant = _thumb_tasks[task_key]
-	_thumb_tasks.erase(task_key)
-	var task_id := int(entry.get("id", -1)) if entry is Dictionary else int(entry)
-	if task_id >= 0:
-		WorkerThreadPool.wait_for_task_completion(task_id)
+	_import_save.wait_thumbnail_task(task_key)
 
 
 func flush_pending_thumbnail_tasks() -> void:
-	if _thumb_tasks.is_empty():
-		return
-	var keys := _thumb_tasks.keys()
-	for raw_key in keys:
-		_wait_thumbnail_task(str(raw_key))
+	_import_save.flush_pending_thumbnail_tasks()
 
 
 func _handle_save_thumbnail_request(kind: int, path: String, refresh_slot: int) -> void:
-	var logical := path.replace("\\", "/").strip_edges()
-	if not logical.to_lower().begins_with("save/"):
-		return
-	var rel_after_save := logical.substr(5)
-	if rel_after_save.is_empty() or rel_after_save.contains("/") or rel_after_save == "." or rel_after_save == "..":
-		return
-	var raw_name := logical.get_file()
-	var file_name := raw_name.to_lower()
-	if file_name.is_empty():
-		return
-	var ext := ("." + file_name.get_extension()) if not file_name.get_extension().is_empty() else ""
-	if ext not in [".png", ".jpg", ".bmp"]:
-		return
-	var directory: String = session.SaveDirectory
-	if directory.is_empty():
-		status("pro-feature %d: save directory unavailable" % kind)
-		return
-	var target: String = directory.path_join(file_name)
-	var task_key := target.replace("\\", "/").to_lower()
-	match kind:
-		0:
-			var image := _thumbnail_source_image()
-			if image == null:
-				status("save thumbnail failed: no viewport image")
-				return
-			var dir_error := DirAccess.make_dir_recursive_absolute(directory)
-			if dir_error != OK:
-				status("save thumbnail failed: %s" % error_string(dir_error))
-				return
-			# Supersede any prior in-flight write for this slot before waiting so stale work exits early.
-			var gen := _bump_thumbnail_generation(task_key)
-			_wait_thumbnail_task(task_key)
-			var run_async := (not _is_headless()) or _force_async_thumbnails
-			if run_async:
-				var task_id := WorkerThreadPool.add_task(
-					Callable(self, "_run_thumbnail_write_worker").bind(image, target, task_key, gen, logical, file_name, refresh_slot, true)
-				)
-				_thumb_tasks[task_key] = {"id": task_id, "gen": gen}
-			else:
-				_run_thumbnail_write_worker(image, target, task_key, gen, logical, file_name, refresh_slot, false)
-		3:
-			_bump_thumbnail_generation(task_key)
-			_wait_thumbnail_task(task_key)
-			if FileAccess.file_exists(target):
-				var delete_error := DirAccess.remove_absolute(target)
-				if delete_error != OK:
-					status("save thumbnail delete failed: %s" % error_string(delete_error))
-					return
-			if raw_name != file_name:
-				var raw_target: String = directory.path_join(raw_name)
-				if FileAccess.file_exists(raw_target):
-					var raw_delete_error := DirAccess.remove_absolute(raw_target)
-					if raw_delete_error != OK:
-						status("save thumbnail delete failed: %s" % error_string(raw_delete_error))
-						return
-			_invalidate_thumbnail_file(logical, file_name)
-			status("save thumbnail deleted: %s" % file_name)
+	_import_save.handle_save_thumbnail_request(
+		kind, path, refresh_slot, session, assets, _is_headless(),
+		Callable(self, "_thumbnail_source_image"), Callable(self, "status"),
+		self, _save_load_ui_active()
+	)
 
 
-func _run_thumbnail_write_worker(
-		image: Image,
-		target: String,
-		task_key: String,
-		gen: int,
-		logical: String,
-		file_name: String,
-		refresh_slot: int,
-		deferred_finish: bool
-	) -> void:
-	if not _is_thumbnail_generation_current(task_key, gen):
-		return
-	if image.get_width() != 1024 or image.get_height() != 576:
-		image.resize(1024, 576, Image.INTERPOLATE_BILINEAR)
-	if not _is_thumbnail_generation_current(task_key, gen):
-		return
-	var jpg_bytes := image.save_jpg_to_buffer(0.90)
-	var ok := false
-	if not jpg_bytes.is_empty() and _is_thumbnail_generation_current(task_key, gen):
-		ok = _SaveTransferArchive.write_bytes_atomic(target, jpg_bytes)
-	if not _is_thumbnail_generation_current(task_key, gen):
-		return
-	if deferred_finish:
-		call_deferred("_on_thumbnail_write_completed", task_key, gen, logical, file_name, ok, refresh_slot)
-	else:
-		_on_thumbnail_write_completed(task_key, gen, logical, file_name, ok, refresh_slot)
-
-
-func _on_thumbnail_write_completed(
-		task_key: String,
-		gen: int,
-		logical: String,
-		file_name: String,
-		ok: bool,
-		refresh_slot: int
-	) -> void:
-	if _thumb_tasks.has(task_key):
-		var entry: Variant = _thumb_tasks[task_key]
-		if entry is Dictionary and int(entry.get("gen", -1)) == gen:
-			_wait_thumbnail_task(task_key)
-	if not _is_thumbnail_generation_current(task_key, gen):
-		return
-	if not ok:
-		status("save thumbnail failed: %s" % file_name)
-		return
-	_invalidate_thumbnail_file(logical, file_name)
-	if refresh_slot > 0 and session != null and _save_load_ui_active():
-		session.RefreshSaveUiForSlot(refresh_slot)
-	status("save thumbnail written: %s" % file_name)
+func _on_thumbnail_write_completed(task_key: String, gen: int, logical: String, file_name: String, ok: bool, refresh_slot: int) -> void:
+	_import_save.on_thumbnail_write_completed(
+		task_key, gen, logical, file_name, ok, refresh_slot,
+		assets, session, _save_load_ui_active(), Callable(self, "status")
+	)
 
 
 func _thumbnail_source_image() -> Image:
@@ -2347,12 +1859,13 @@ func _trim_managed_memory(aggressive: bool) -> void:
 ## Drop held latches and buffered input on focus loss/pause, and route Android back key.
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_PREDELETE:
+		_import_save.shutdown()
 		if assets != null:
 			assets.set_mod_vfs(null)
 			assets.drain_prefetch_tasks()
-		if mod_vfs != null and mod_vfs.has_method("Close"):
-			mod_vfs.call("Close")
-		mod_vfs = null
+		_safe_boot.close_mod_vfs()
+		_transitions.clear_refs()
+		_import_save.clear_refs()
 		return
 	if what == NOTIFICATION_WM_CLOSE_REQUEST:
 		_set_gamepad_screen_keep_on(false)
@@ -3271,20 +2784,7 @@ func _sync_live_clock_if_windowed() -> void:
 
 
 func _apply_master_audio_volumes(bgm: int, bgs: int, se: int, v357: int) -> void:
-	if audio == null:
-		return
-	if bgm == 0 and bgs == 0 and se == 0 and v357 == 0:
-		_retail_master_pct = 100
-		audio.set_master_volumes(100, 100, 100)
-	else:
-		var fallback := v357 if v357 > 0 else 100
-		var eff_bgm := bgm if bgm > 0 else fallback
-		var eff_bgs := bgs if bgs > 0 else fallback
-		var eff_se := se if se > 0 else fallback
-		_retail_master_pct = eff_bgm
-		audio.set_master_volumes(eff_bgm, eff_bgs, eff_se)
-	if overlays != null and overlays.audio_settings_open():
-		overlays.update_audio_settings_display(_retail_master_pct, audio.user_mix())
+	_settings_ux.apply_master_audio_volumes(bgm, bgs, se, v357, audio, overlays)
 
 
 func _sync_master_audio_volumes() -> void:
@@ -3360,68 +2860,16 @@ func _release_modal_guard_if_free() -> void:
 
 
 func status(line: String, quiet: bool = false) -> void:
-	var clean_line := _CrashFlightRecorder.redact_text(line)
-	_status_seq += 1
-	_status_lines.append(clean_line)
-	while _status_lines.size() > 3:
-		_status_lines.pop_front()
-	_recent_logs.append(clean_line)
-	while _recent_logs.size() > 30:
-		_recent_logs.pop_front()
-	if not quiet:
-		print("[GameRoot] ", clean_line)
+	_diagnostics.status(line, quiet)
 
 
 func dump_diagnostic_snapshot(write_file: bool = true) -> String:
-	var inst_summary := session.DescribeInstances() if session != null else "none"
-	var miss_count := assets.misses if assets != null else 0
-	var miss_list := ", ".join(assets.miss_paths) if assets != null and not assets.miss_paths.is_empty() else "none"
-	var asset_stats: Dictionary = assets.memory_stats() if assets != null else {}
-	var asset_used := int(asset_stats.get("used_bytes", 0))
-	var asset_budget := int(asset_stats.get("budget_bytes", 0))
-	var asset_evictions := int(asset_stats.get("evictions", 0))
-	var asset_bg_trims := int(asset_stats.get("background_trims", 0))
-	var save_audit := "none"
-	if session != null and session.has_method("GetLastSaveAuditSummary"):
-		var raw_audit := str(session.call("GetLastSaveAuditSummary"))
-		if not raw_audit.is_empty():
-			save_audit = raw_audit
-	var ptr_pos := str(router.hover_position) if router != null else "(0, 0)"
-	var ptr_pressed := str(router.pointer_pressed) if router != null else "false"
-	var right_pressed := str(router.right_pressed) if router != null else "false"
-	var suppressed := str(router.action_entry_suppressed()) if router != null else "false"
-	var click_latched := str(router.click_latched()) if router != null else "false"
-	var leader_text := "%d,%d facing=%d" % [vm.LeaderX, vm.LeaderY, vm.LeaderFacing] if vm != null else "0,0 facing=0"
-	var pic_dump := stage.dump_pictures(write_file) if stage != null else "stage=null"
-	var recent := "\n".join(_recent_logs) if not _recent_logs.is_empty() else "none"
-	var mod_mounted := int(mod_vfs.get("MountedModCount")) if mod_vfs != null else 0
-	var mod_files := int(mod_vfs.get("FileCount")) if mod_vfs != null else 0
-	var mod_profile := str(mod_vfs.get("ScriptProfileHash")) if mod_vfs != null else ""
-	if mod_profile.is_empty():
-		mod_profile = "default"
-	var report := redact_diagnostic_text("\n".join([
-		"[Font] %s" % UiSkin.font_status(),
-		"[Mods] mounted=%d files=%d profile=%s safe_boot=%s" % [mod_mounted, mod_files, mod_profile, str(_safe_boot_triggered)],
-		"[Assets] misses=%d paths=[%s]" % [miss_count, miss_list],
-		"[AssetDB] used_bytes=%d budget_bytes=%d evictions=%d background_trims=%d low_memory_count=%d" % [
-			asset_used, asset_budget, asset_evictions, asset_bg_trims, int(asset_stats.get("low_memory_count", _low_memory_events))
-		],
-		"[SaveAudit] %s" % save_audit,
-		"[VM] phase=%s frames=%d dropped_steps=%d modal=%s leader=%s instances=%s" % [
-			phase, frames, dropped_steps, str(_modal_window_open()), leader_text, inst_summary
-		],
-		"[Input] hover=%s left=%s right=%s suppressed=%s click_latch=%s" % [
-			ptr_pos, ptr_pressed, right_pressed, suppressed, click_latched
-		],
-		"[PictureDump]\n%s" % pic_dump,
-		"[RecentLogs]\n%s" % recent,
-	]))
-	if write_file:
-		var f := FileAccess.open("user://diagnostic_snapshot.txt", FileAccess.WRITE)
-		if f != null:
-			f.store_string(report + "\n")
-			f.close()
-	return report
+	return _diagnostics.dump_diagnostic_snapshot(write_file, {
+		"session": session, "assets": assets, "router": router, "vm": vm,
+		"stage": stage, "mod_vfs": mod_vfs, "phase": phase, "frames": frames,
+		"dropped_steps": dropped_steps, "modal_open": _modal_window_open(),
+		"safe_boot_triggered": _safe_boot_triggered,
+	})
 
 
 static func redact_diagnostic_text(raw: String) -> String:
@@ -3435,88 +2883,32 @@ func _record_flight(tag: String, detail: String = "", flush: bool = true) -> voi
 
 func _on_large_texture_loaded(logical_path: String, decoded_bytes: int, dims: Vector2i) -> void:
 	_record_flight("LARGE_TEXTURE", "%s %dx%d %.2fMiB" % [
-		logical_path,
-		dims.x,
-		dims.y,
-		float(decoded_bytes) / (1024.0 * 1024.0),
+		logical_path, dims.x, dims.y, float(decoded_bytes) / (1024.0 * 1024.0),
 	], false)
 
 
 func _prefetch_map_scene_textures(map_id: int) -> void:
-	if assets == null:
-		return
-	for candidate in MAP_SCENE_PREFETCH_CANDIDATES:
-		if assets.has_cached(candidate, "texture"):
-			continue
-		if assets.has_texture_candidate(candidate):
-			assets.prefetch_texture_async(candidate)
-	if assets.has_method("prefetch_audio_async"):
-		for aud_candidate in MAP_AUDIO_PREFETCH_CANDIDATES:
-			assets.prefetch_audio_async(aud_candidate)
-	# Late-night bedroom (Map 1005, 22:00..05:59) opens the Night UI with 23 uncached
-	# textures in two back-to-back frames; queue the common UI sheet for idle warmup
-	# without increasing daytime/evening bedroom memory footprint.
-	var hour := int(vm.GetVar(4)) if vm != null else -1
-	var is_late_night := hour >= 22 or (hour >= 0 and hour < 6)
-	if map_id == 1005 and is_late_night:
-		for night_tex in NIGHT_UI_PREFETCH_CANDIDATES:
-			if assets.has_cached(night_tex, "texture") or _idle_prefetch_queue.has(night_tex):
-				continue
-			if assets.has_texture_candidate(night_tex):
-				_idle_prefetch_queue.append(night_tex)
-		_pump_idle_asset_prefetches()
+	var blocked := _app_paused or faulted or _transitions.is_active()
+	_import_save.prefetch_map_scene_textures(map_id, assets, vm, blocked)
 
 
 func _pump_idle_asset_prefetches() -> void:
-	if assets == null or _app_paused or faulted:
-		return
-	if _transition_frames > 0 or _transition_freeze_active or _load_curtain_active or _load_curtain_fade_frames > 0:
-		return
-	if assets.has_method("has_ready_prefetches") and bool(assets.call("has_ready_prefetches")):
-		if assets.has_method("commit_ready_prefetches_budgeted"):
-			assets.call("commit_ready_prefetches_budgeted", 2, IDLE_PREFETCH_UPLOAD_BUDGET_USEC)
-		elif assets.has_method("commit_ready_prefetches"):
-			assets.call("commit_ready_prefetches", 2)
-	if _idle_prefetch_queue.is_empty():
-		return
-	var dispatched := 0
-	var has_cap_check := assets.has_method("can_accept_prefetch")
-	while not _idle_prefetch_queue.is_empty() and dispatched < 4:
-		var path := _idle_prefetch_queue[0]
-		if assets.has_cached(path, "texture"):
-			_idle_prefetch_queue.remove_at(0)
-			continue
-		if has_cap_check and not bool(assets.call("can_accept_prefetch")):
-			break
-		_idle_prefetch_queue.remove_at(0)
-		assets.prefetch_texture_async(path)
-		dispatched += 1
+	var blocked := _app_paused or faulted or _transitions.is_active()
+	_import_save.pump_idle_asset_prefetches(assets, blocked)
 
 
 func _on_mod_asset_fallback(mod_name: String, logical_path: String, kind: String) -> void:
-	status("[ModFallback] kind=%s mod=%s path=%s" % [kind, mod_name, logical_path])
-	if not _mod_fallback_toast_shown:
-		_mod_fallback_toast_shown = true
-		_show_toast("部分 Mod 资源损坏，已自动回退原版")
+	_safe_boot.on_mod_asset_fallback(mod_name, logical_path, kind, Callable(self, "status"), Callable(self, "_show_toast"))
 
 
 func _check_faulted_mod_fonts() -> void:
-	var faulted_fonts := UiSkin.faulted_mod_fonts()
-	if faulted_fonts.is_empty():
-		return
-	for item in faulted_fonts:
-		status("[ModFallback] kind=font mod=%s path=%s" % [str(item.get("mod", "Mod")), str(item.get("path", ""))])
-	if not _mod_fallback_toast_shown:
-		_mod_fallback_toast_shown = true
-		_show_toast("部分 Mod 资源损坏，已自动回退原版")
+	_safe_boot.check_faulted_mod_fonts(Callable(self, "status"), Callable(self, "_show_toast"))
 
 
 func status_lines() -> Array[String]:
-	return _status_lines.duplicate()
+	return _diagnostics.get_status_lines()
 
 
-
-## Latch a core fault: close dialog, stop clock, lock save slots, and show diagnostics modal.
 func report_fault(reason: String) -> void:
 	if faulted:
 		return
@@ -3540,15 +2932,7 @@ func report_fault(reason: String) -> void:
 
 
 func _failure_reason() -> String:
-	var reason: String = vm.FaultReason if vm != null else ""
-	if not reason.is_empty():
-		return reason
-	var vm_err: String = str(vm.LastError) if vm != null else ""
-	if not vm_err.is_empty():
-		return vm_err
-	if not _status_lines.is_empty():
-		return _status_lines[-1]
-	return "session failed"
+	return _diagnostics.failure_reason(vm)
 
 
 func can_save() -> bool:
@@ -3568,147 +2952,24 @@ func diagnostics_path() -> String:
 
 
 func build_diagnostics_report() -> String:
-	var ver := str(ProjectSettings.get_setting("application/config/version", DEFAULT_APP_VERSION))
-	var eng_ver := Engine.get_version_info()
-	var godot_ver := "%d.%d.%d" % [int(eng_ver.get("major", 4)), int(eng_ver.get("minor", 0)), int(eng_ver.get("patch", 0))]
-	var win_size := DisplayServer.window_get_size() if not _is_headless() else Vector2i(1024, 576)
-	var safe_rect := DisplayServer.get_display_safe_area() if not _is_headless() else Rect2i()
-	var render_driver := str(ProjectSettings.get_setting("rendering/renderer/rendering_method", "gl_compatibility"))
-	var asset_stats: Dictionary = assets.memory_stats() if assets != null else {}
-	var faulted_assets := assets.faulted_mod_assets() if assets != null else []
-	var faulted_fonts := UiSkin.faulted_mod_fonts()
-	var total_mod_faults := faulted_assets.size() + faulted_fonts.size()
-	var save_audit := str(session.call("GetLastSaveAuditSummary")) if session != null and session.has_method("GetLastSaveAuditSummary") else "none"
-	var from_backup := bool(session.LoadedFromBackup) if session != null else false
-	var lines := PackedStringArray()
-	lines.append("=== LWSMF Diagnostic Report ===")
-	lines.append("version=%s godot=%s" % [ver, godot_ver])
-	lines.append("time=%s" % Time.get_datetime_string_from_system())
-	lines.append("os=%s model=%s res=%dx%d safe=%s" % [
-		OS.get_name(),
-		OS.get_model_name(),
-		win_size.x,
-		win_size.y,
-		str(safe_rect),
-	])
-	var supported_hz := _prefs.supported_refresh_rates_hz()
-	var supported_hz_parts := PackedStringArray()
-	for hz in supported_hz:
-		supported_hz_parts.append("%.2f" % hz)
-	lines.append("renderer=%s perf_tier=%s target_fps=%d max_fps=%d max_supported_hz=%.2f screen_hz=%.2f supported_hz=[%s]" % [
-		render_driver,
-		_prefs.perf_label(),
-		target_fps(),
-		Engine.max_fps,
-		_prefs.current_refresh_rate_hz(),
-		_prefs.raw_screen_refresh_rate_hz(),
-		",".join(supported_hz_parts),
-	])
-	lines.append("phase=%s frames=%d dropped_steps=%d faulted=%s reason=%s" % [
-		phase,
-		frames,
-		dropped_steps,
-		str(faulted),
-		vm.FaultReason if vm != null else "",
-	])
-	lines.append("vm_running=%s wait_msg=%s wait_choice=%s map=%d leader=%d,%d facing=%d" % [
-		str(vm.IsRunning() if vm != null else false),
-		str(vm.IsWaitingForMessage() if vm != null else false),
-		str(vm.IsWaitingForChoice() if vm != null else false),
-		int(session.MapId) if session != null else -1,
-		vm.LeaderX if vm != null else 0,
-		vm.LeaderY if vm != null else 0,
-		vm.LeaderFacing if vm != null else 0,
-	])
-	lines.append("instances=%s" % (session.DescribeInstances() if session != null else "none"))
-	lines.append("save_audit=%s loaded_from_backup=%s" % [save_audit, str(from_backup)])
-	lines.append("assetdb=platform:%s used:%d budget:%d cached:%d long_audio:%d evictions:%d bg_trims:%d prefetch_hits:%d low_memory_count:%d preload_suspended:%s" % [
-		str(asset_stats.get("platform", "desktop")),
-		int(asset_stats.get("used_bytes", 0)),
-		int(asset_stats.get("budget_bytes", 0)),
-		int(asset_stats.get("cached_entries", 0)),
-		int(asset_stats.get("long_audio_entries", 0)),
-		int(asset_stats.get("evictions", 0)),
-		int(asset_stats.get("background_trims", 0)),
-		int(asset_stats.get("prefetch_hits", 0)),
-		int(asset_stats.get("low_memory_count", _low_memory_events)),
-		str(bool(asset_stats.get("preload_suspended", false))),
-	])
-	var diag_android_mem := _prefs.query_android_memory_info()
-	if not diag_android_mem.is_empty():
-		lines.append("android_memory=avail:%d total:%d threshold:%d low_memory:%s" % [
-			int(diag_android_mem.get("availMem", 0)),
-			int(diag_android_mem.get("totalMem", 0)),
-			int(diag_android_mem.get("threshold", 0)),
-			str(bool(diag_android_mem.get("lowMemory", false))),
-		])
-	lines.append("font=%s" % UiSkin.font_status())
-	var mod_count := int(mod_vfs.get("MountedModCount")) if mod_vfs != null else 0
-	var mod_profile := str(mod_vfs.get("ScriptProfileHash")) if mod_vfs != null else ""
-	lines.append("mods=mounted:%d profile:%s safe_boot:%s faulted_assets:%d" % [
-		mod_count,
-		mod_profile if not mod_profile.is_empty() else "default",
-		str(_safe_boot_triggered),
-		total_mod_faults,
-	])
-	if mod_vfs != null and mod_vfs.has_method("GetModList"):
-		var raw_mods: Variant = mod_vfs.call("GetModList", AppPaths.mods_dir())
-		if raw_mods is Array:
-			for m in raw_mods:
-				if m is Dictionary and bool(m.get("enabled", false)):
-					lines.append("  mod name=%s order=%d ignore_scripts=%s mounted=%s files=%d" % [
-						str(m.get("name", "")),
-						int(m.get("order", 0)),
-						str(bool(m.get("ignore_scripts", false))),
-						str(bool(m.get("mounted", false))),
-						int(m.get("file_count", 0)),
-					])
-	if not faulted_assets.is_empty() or not faulted_fonts.is_empty():
-		lines.append("mod_fallbacks:")
-		for fa in faulted_assets:
-			lines.append("  [%s] mod=%s path=%s" % [str(fa.get("kind", "")), str(fa.get("mod", "")), str(fa.get("path", ""))])
-		for ff in faulted_fonts:
-			lines.append("  [font] mod=%s path=%s" % [str(ff.get("mod", "")), str(ff.get("path", ""))])
-	lines.append("recent_logs:")
-	var start_idx := maxi(0, _recent_logs.size() - 20)
-	if _recent_logs.is_empty():
-		lines.append("  (none)")
-	else:
-		for i in range(start_idx, _recent_logs.size()):
-			lines.append("  %s" % _recent_logs[i])
-	if flight_recorder != null:
-		for fl in flight_recorder.format_diagnostics_lines():
-			lines.append(fl)
-	return redact_diagnostic_text("\n".join(lines))
+	return _diagnostics.build_diagnostics_report({
+		"default_app_version": DEFAULT_APP_VERSION, "is_headless": _is_headless(),
+		"prefs": _prefs, "assets": assets, "session": session, "vm": vm,
+		"mod_vfs": mod_vfs, "flight_recorder": flight_recorder, "phase": phase,
+		"frames": frames, "dropped_steps": dropped_steps, "faulted": faulted,
+		"target_fps": target_fps(), "safe_boot_triggered": _safe_boot_triggered,
+	})
 
 
 func export_diagnostics(trigger_ui: bool = true) -> String:
 	if overlays == null:
 		return ""
-	var report := build_diagnostics_report()
-	var lines := PackedStringArray(report.split("\n"))
-	var path := overlays.export_diagnostics(lines, 5)
-	if path.is_empty():
-		return ""
-	if trigger_ui and not _is_headless():
-		DisplayServer.clipboard_set(report)
-		var abs_path := ProjectSettings.globalize_path(path)
-		var leaf := path.get_file()
-		if OS.has_feature("android") or is_ios_platform():
-			_show_toast("诊断日志已复制到剪贴板，可直接粘贴反馈")
-			overlays.share_exported_file(abs_path, leaf, "导出诊断日志", "diagnostics")
-		else:
-			var diag_dir_abs := ProjectSettings.globalize_path("user://diagnostics")
-			overlays.show_toast_with_action(
-				"诊断日志已复制到剪贴板，可直接粘贴反馈",
-				"打开诊断目录",
-				func() -> void: OS.shell_open(diag_dir_abs),
-				5000
-			)
-	return path
+	return _GameDiagnosticsHelper.export_diagnostics(
+		trigger_ui, overlays, _is_headless(), is_ios_platform(),
+		build_diagnostics_report(), Callable(self, "_show_toast")
+	)
 
 
-## Rebuild the session and return to the title screen after a fault without writing saves.
 func restart_after_fault() -> bool:
 	if not faulted:
 		return false
@@ -3920,13 +3181,7 @@ static func safe_area_insets(win_size: Vector2i, safe: Rect2i, base: Vector2i, i
 
 
 func _compute_drawer_tab_context(save_ui: bool) -> String:
-	if save_ui:
-		return "save"
-	if phase != "title":
-		return "hidden"
-	if (choice != null and choice.is_open) or _mounted_mod_count > 0:
-		return "title"
-	return "hidden"
+	return _GameSettingsAndUxHelper.compute_drawer_tab_context(save_ui, phase, choice, _mounted_mod_count)
 
 
 func _sync_mobile_and_overlay_state(delta: float) -> void:
@@ -4018,17 +3273,10 @@ func is_ui_hidden_for_cg() -> bool:
 
 
 func _can_hide_ui_for_cg() -> bool:
-	if _is_boot_splash_blocking() or faulted:
-		return false
-	if phase in ["boot", "failed", "setup", "bootstrap", "title"]:
-		return false
-	if _modal_window_open() or _save_load_ui_active():
-		return false
-	if _transition_frames > 0 or _transition_freeze_active or _load_curtain_active or _load_curtain_fade_frames > 0:
-		return false
-	if vm != null and vm.GetVar(340) == 1 and (vm.GetVar(350) == 0 or _battle_action_buttons_visible()):
-		return false
-	return true
+	return _GameSettingsAndUxHelper.can_hide_ui_for_cg(
+		_is_boot_splash_blocking(), faulted, phase, _modal_window_open(),
+		_save_load_ui_active(), _transitions.is_active(), vm, _battle_action_buttons_visible()
+	)
 
 
 func set_ui_hidden_for_cg(hidden: bool) -> bool:
@@ -4133,19 +3381,11 @@ func _on_joy_mute_toggled() -> void:
 
 
 func _is_mobile_platform() -> bool:
-	if _mobile_platform_override >= 0:
-		return _mobile_platform_override == 1
-	return OS.has_feature("mobile") or OS.has_feature("android") or OS.has_feature("ios")
+	return _settings_ux.is_mobile_platform()
 
 
 func _set_gamepad_screen_keep_on(active: bool) -> void:
-	if not _is_mobile_platform():
-		return
-	if _gamepad_screen_keep_on == active:
-		return
-	_gamepad_screen_keep_on = active
-	if not _is_headless():
-		DisplayServer.screen_set_keep_on(active)
+	_settings_ux.set_gamepad_screen_keep_on(active, _is_headless())
 
 
 func _on_joy_activity(_device: int) -> void:
@@ -4159,87 +3399,23 @@ func _on_virtual_cursor_updated(pos: Vector2, visible_flag: bool, alpha: float, 
 
 
 func _on_joy_connection_notice(connected: bool, device_name: String) -> void:
-	if overlays != null:
-		overlays.show_joypad_toast(connected, device_name)
-	if connected:
-		_joy_touch_restore_grace_sec = -1.0
-	else:
-		var remaining := router.joy_connected_count() if router != null else Input.get_connected_joypads().size()
-		if remaining <= 0:
-			_set_gamepad_screen_keep_on(false)
-			if _touch_mode_before_joypad or _is_mobile_platform():
-				_joy_touch_restore_grace_sec = JOY_TOUCH_RESTORE_GRACE_SEC
+	_settings_ux.on_joy_connection_notice(connected, device_name, overlays, router, _is_headless())
 
 
 func poll_joypad_connections(current_ids: Array) -> void:
-	if router == null:
-		return
-	if current_ids.is_empty() and _joy_connected_snapshot.is_empty():
-		return
-	if current_ids.size() == _joy_connected_snapshot.size():
-		var unchanged := true
-		for i in range(current_ids.size()):
-			if int(current_ids[i]) != _joy_connected_snapshot[i]:
-				unchanged = false
-				break
-		if unchanged:
-			return
-	var current_set: Dictionary = {}
-	for raw_id in current_ids:
-		current_set[int(raw_id)] = true
-	for prev_id in _joy_connected_snapshot:
-		if not current_set.has(prev_id):
-			router.handle_joy_connection_changed(prev_id, false)
-	for cur_id in current_set.keys():
-		if not _joy_connected_snapshot.has(cur_id):
-			router.handle_joy_connection_changed(int(cur_id), true)
-	_joy_connected_snapshot.clear()
-	for cur_id in current_set.keys():
-		_joy_connected_snapshot.append(int(cur_id))
+	_settings_ux.poll_joypad_connections(current_ids, router)
 
 
 func step_joypad_touch_grace(delta: float) -> void:
-	if _joy_touch_restore_grace_sec < 0.0 or delta <= 0.0:
-		return
-	_joy_touch_restore_grace_sec -= delta
-	if _joy_touch_restore_grace_sec > 0.0:
-		return
-	_joy_touch_restore_grace_sec = -1.0
-	if router == null or router.touch_mode:
-		return
-	var connected_now := router.joy_connected_count()
-	if connected_now <= 0 and (_is_headless() or Input.get_connected_joypads().is_empty()):
-		router.set_touch_mode_from_host(true)
+	_settings_ux.step_joypad_touch_grace(delta, router, _is_headless())
 
 
 func _sync_ui_input_map_gamepad_swap(swapped: bool) -> void:
-	var accept_btn := JOY_BUTTON_B if swapped else JOY_BUTTON_A
-	var cancel_btn := JOY_BUTTON_A if swapped else JOY_BUTTON_B
-	if InputMap.has_action("ui_accept"):
-		for ev in InputMap.action_get_events("ui_accept"):
-			if ev is InputEventJoypadButton and (ev as InputEventJoypadButton).button_index in [JOY_BUTTON_A, JOY_BUTTON_B]:
-				InputMap.action_erase_event("ui_accept", ev)
-		var acc := InputEventJoypadButton.new()
-		acc.button_index = accept_btn
-		acc.device = -1
-		InputMap.action_add_event("ui_accept", acc)
-	if InputMap.has_action("ui_cancel"):
-		for ev in InputMap.action_get_events("ui_cancel"):
-			if ev is InputEventJoypadButton and (ev as InputEventJoypadButton).button_index in [JOY_BUTTON_A, JOY_BUTTON_B]:
-				InputMap.action_erase_event("ui_cancel", ev)
-		var can := InputEventJoypadButton.new()
-		can.button_index = cancel_btn
-		can.device = -1
-		InputMap.action_add_event("ui_cancel", can)
+	_GameSettingsAndUxHelper.sync_ui_input_map_gamepad_swap(swapped)
 
 
 func _apply_gamepad_prefs() -> void:
-	if router != null:
-		router.gamepad_swap_confirm_cancel = _prefs.gamepad_swap_confirm_cancel
-		router.virtual_cursor_sensitivity = _prefs.gamepad_cursor_sensitivity
-	if overlays != null:
-		overlays.set_gamepad_swap_confirm_cancel(_prefs.gamepad_swap_confirm_cancel)
-	_sync_ui_input_map_gamepad_swap(_prefs.gamepad_swap_confirm_cancel)
+	_GameSettingsAndUxHelper.apply_gamepad_prefs(_prefs, router, overlays)
 
 
 func set_gamepad_swap_confirm_cancel(swapped: bool, show_feedback: bool = false) -> bool:
@@ -4287,29 +3463,15 @@ func set_touch_choice_double_tap(enabled: bool, show_feedback: bool = true) -> b
 
 
 func cycle_gamepad_cursor_sensitivity(show_feedback: bool = true) -> float:
-	var levels := _DisplayAndHotkeyPrefs.GAMEPAD_SENS_LEVELS
-	var next_idx := 0
-	for i in range(levels.size()):
-		if levels[i] > _prefs.gamepad_cursor_sensitivity + 0.01:
-			next_idx = i
-			break
-	return set_gamepad_cursor_sensitivity(levels[next_idx], show_feedback)
-
+	return set_gamepad_cursor_sensitivity(_GameSettingsAndUxHelper.next_gamepad_cursor_sensitivity(_prefs.gamepad_cursor_sensitivity), show_feedback)
 
 
 static func auto_read_pause_seconds(char_count: int, speed_idx: int) -> float:
-	var n := float(maxi(0, char_count))
-	match clampi(speed_idx, 0, 2):
-		0:
-			return minf(2.6, 0.55 + 0.030 * n)
-		2:
-			return minf(1.1, 0.18 + 0.012 * n)
-		_:
-			return minf(1.8, 0.35 + 0.020 * n)
+	return _GameSettingsAndUxHelper.auto_read_pause_seconds(char_count, speed_idx)
 
 
 static func auto_read_visible_char_count(raw_text: String) -> int:
-	return TextTokenizer.plain_text(TextTokenizer.tokenize(raw_text)).strip_edges().length()
+	return _GameSettingsAndUxHelper.auto_read_visible_char_count(raw_text)
 
 
 func auto_read_speed_label() -> String:
@@ -4322,7 +3484,7 @@ func set_user_auto_read_enabled(enabled: bool, show_feedback: bool = false) -> b
 			return false
 		user_auto_read_enabled = true
 		_auto_read_timer = 0.0
-		_auto_read_tracked_text = ""
+		_settings_ux.auto_read_tracked_text = ""
 		_wake_from_idle_throttle()
 		if overlays != null:
 			overlays.set_auto_read_badge(true, auto_read_speed_label())
@@ -4333,7 +3495,7 @@ func set_user_auto_read_enabled(enabled: bool, show_feedback: bool = false) -> b
 	var was_enabled := user_auto_read_enabled
 	user_auto_read_enabled = false
 	_auto_read_timer = 0.0
-	_auto_read_tracked_text = ""
+	_settings_ux.auto_read_tracked_text = ""
 	if overlays != null:
 		overlays.set_auto_read_badge(false, auto_read_speed_label())
 	if was_enabled and show_feedback:
@@ -4387,44 +3549,15 @@ func _on_auto_badge_disable_requested() -> void:
 
 
 func _is_auto_read_eligible() -> bool:
-	if not user_auto_read_enabled or auto_advance or faulted or _app_paused:
-		return false
-	if phase in ["boot", "setup", "bootstrap", "failed", "title"]:
-		return false
-	if _modal_window_open() or _ui_hidden_for_cg or _save_load_ui_active():
-		return false
-	if _transition_frames > 0 or _transition_freeze_active or _load_curtain_active or _load_curtain_fade_frames > 0:
-		return false
-	if choice != null and choice.is_open:
-		return false
-	if message == null or not message.is_open() or message.choice_attached():
-		return false
-	if not message.finished:
-		return false
-	return true
+	return _settings_ux.is_auto_read_eligible(
+		user_auto_read_enabled, auto_advance, faulted, _app_paused, phase,
+		_modal_window_open(), _ui_hidden_for_cg, _save_load_ui_active(),
+		_transitions.is_active(), choice, message
+	)
 
 
 func step_user_auto_read(delta: float) -> bool:
-	if not _is_auto_read_eligible():
-		if message == null or not message.is_open() or not user_auto_read_enabled:
-			_auto_read_timer = 0.0
-			_auto_read_tracked_text = ""
-		return false
-	var current_text := message.full_text
-	if _auto_read_tracked_text != current_text:
-		_auto_read_tracked_text = current_text
-		_auto_read_timer = 0.0
-	if _auto_read_char_count_text != current_text:
-		_auto_read_char_count_text = current_text
-		_auto_read_char_count = auto_read_visible_char_count(current_text)
-	_auto_read_timer += maxf(0.0, delta)
-	var target := auto_read_pause_seconds(_auto_read_char_count, auto_read_speed)
-	if _auto_read_timer < target:
-		return false
-	_auto_read_timer = 0.0
-	_auto_read_tracked_text = ""
-	message.confirm()
-	return true
+	return _settings_ux.step_user_auto_read(delta, _is_auto_read_eligible(), user_auto_read_enabled, auto_read_speed, message)
 
 
 func _on_touch_sidebar_swipe(open: bool) -> void:
@@ -4497,11 +3630,7 @@ func _on_drawer_action(action: String) -> void:
 
 
 func can_open_quick_ui() -> bool:
-	if faulted or phase in ["boot", "setup", "bootstrap", "failed"]:
-		return false
-	if _transition_frames > 0 or _transition_freeze_active or _load_curtain_active or _load_curtain_fade_frames > 0:
-		return false
-	return true
+	return _GameSettingsAndUxHelper.can_open_quick_ui(faulted, phase, _transitions.is_active())
 
 
 func open_save_transfer() -> void:
@@ -4525,25 +3654,7 @@ func open_mod_manager() -> void:
 ## Live hit rectangle of the retail in-game speaker icon (Map1005 Ev34/35 slot 118: Picture/speaker.png
 ## at (4,53) 25x25, plus adjacent volume meter slot 119 at (30,53), strictly left of policy.png x=40).
 func speaker_icon_hit_rect() -> Rect2:
-	if stage == null or faulted or _ui_hidden_for_cg or _system_ui_visible() or _modal_window_open():
-		return Rect2()
-	if not stage.is_picture_visible(SPEAKER_ICON_SLOT):
-		return Rect2()
-	var file_norm := stage.picture_file(SPEAKER_ICON_SLOT).replace("\\", "/").strip_edges().to_lower()
-	if not file_norm.ends_with("speaker.png"):
-		return Rect2()
-	var rect := stage.picture_rect(SPEAKER_ICON_SLOT)
-	if rect.size.x <= 0.0 or rect.size.y <= 0.0:
-		return Rect2()
-	if stage.is_picture_visible(SPEAKER_METER_SLOT):
-		var meter_rect := stage.picture_rect(SPEAKER_METER_SLOT)
-		if meter_rect.size.x > 0.0 and meter_rect.size.y > 0.0 and meter_rect.position.x < 40.0:
-			rect = rect.merge(meter_rect)
-	var min_x := maxf(0.0, rect.position.x - 4.0)
-	var min_y := maxf(38.0, rect.position.y - 4.0)
-	var max_x := minf(39.0, rect.end.x + 2.0)
-	var max_y := rect.end.y + 4.0
-	return Rect2(Vector2(min_x, min_y), Vector2(maxf(0.0, max_x - min_x), maxf(0.0, max_y - min_y)))
+	return _GameSettingsAndUxHelper.speaker_icon_hit_rect(stage, faulted, _ui_hidden_for_cg, _system_ui_visible(), _modal_window_open())
 
 
 func _try_open_audio_from_speaker_point(point: Vector2) -> bool:
@@ -4574,50 +3685,11 @@ func audio_settings_open() -> bool:
 
 
 func _format_settings_runtime_status() -> String:
-	var ver := str(ProjectSettings.get_setting("application/config/version", DEFAULT_APP_VERSION))
-	var plat := OS.get_name()
-	var res_vec := Vector2i(1024, 576) if _is_headless() else DisplayServer.window_get_size()
-	var refresh_hz := int(round(_prefs.current_refresh_rate_hz()))
-	var used_mb := float(assets.used_bytes) / (1024.0 * 1024.0) if assets != null else 0.0
-	var budget_mb := float(assets.budget_bytes) / (1024.0 * 1024.0) if assets != null else 0.0
-	var low_mem_cnt := int(assets.low_memory_count) if assets != null else 0
-	var lines := PackedStringArray([
-		"版本：v%s" % ver,
-		"平台 / 分辨率：%s · %d×%d" % [plat, res_vec.x, res_vec.y],
-		"帧率档位：%s（屏幕上限 %d Hz）" % [_prefs.perf_label(), maxi(1, refresh_hz)],
-		"资源缓存：%.1f / %.1f MB | 低内存触发：%d 次 | 丢步计数：%d" % [used_mb, budget_mb, low_mem_cnt, dropped_steps],
-	])
-	var android_mem := _prefs.query_android_memory_info()
-	if not android_mem.is_empty():
-		var avail_mb := float(int(android_mem.get("availMem", 0))) / (1024.0 * 1024.0)
-		var total_mb := float(int(android_mem.get("totalMem", 0))) / (1024.0 * 1024.0)
-		lines.append("系统可用内存：%.0f / %.0f MB（lowMemory=%s）" % [avail_mb, total_mb, str(bool(android_mem.get("lowMemory", false)))])
-	return "\n".join(lines)
+	return _GameDiagnosticsHelper.format_settings_runtime_status(DEFAULT_APP_VERSION, _is_headless(), _prefs, assets, dropped_steps)
 
 
 func _build_settings_snapshot() -> Dictionary:
-	var mix := audio.user_mix() if audio != null else {
-		"bgm": _prefs.audio_bgm_level,
-		"bgs": _prefs.audio_bgs_level,
-		"se": _prefs.audio_se_level,
-		"muted": _prefs.audio_muted,
-	}
-	var gp_connected := (router != null and router.joy_connected_count() > 0) or (not _is_headless() and not Input.get_connected_joypads().is_empty())
-	return {
-		"fps_tiers": _prefs.available_tiers_for_current_screen(),
-		"target_fps": _prefs.target_fps(),
-		"max_refresh_hz": _prefs.current_refresh_rate_hz(),
-		"scale_mode_idx": _prefs.scale_mode_idx,
-		"low_power_idle": _prefs.low_power_idle_throttle,
-		"retail_master_pct": _retail_master_pct,
-		"audio_mix": mix,
-		"touch_choice_double_tap": _prefs.touch_choice_double_tap,
-		"auto_read_speed": _prefs.auto_read_speed,
-		"gamepad_connected": gp_connected,
-		"gamepad_swap": _prefs.gamepad_swap_confirm_cancel,
-		"gamepad_sensitivity": _prefs.gamepad_cursor_sensitivity,
-		"runtime_status_text": _format_settings_runtime_status(),
-	}
+	return _settings_ux.build_settings_snapshot(_prefs, audio, router, _is_headless(), _format_settings_runtime_status())
 
 
 func _refresh_open_settings_modal() -> void:
@@ -4687,44 +3759,11 @@ func _on_audio_mix_changed(bgm_level: int, bgs_level: int, se_level: int, muted:
 
 
 static func speaker_meter_text_for_pct(master_pct: int) -> String:
-	if master_pct >= 100:
-		return "\\f[8]\\space[0]\\c[9]■\n■\n■"
-	if master_pct >= 80:
-		return "\\f[8]\\space[0]\\c[9]□\n■\n■"
-	if master_pct >= 60:
-		return "\\f[8]\\space[0]\\c[9]\n■\n■"
-	if master_pct >= 40:
-		return "\\f[8]\\space[0]\\c[9]\n□\n■"
-	if master_pct >= 20:
-		return "\\f[8]\\space[0]\\c[9]\n\n■"
-	return "\\f[8]\\space[0]\\c[9]\n\n"
+	return _GameSettingsAndUxHelper.speaker_meter_text_for_pct(master_pct)
 
 
 func set_retail_master_step(step: int, persist_system: bool = true) -> int:
-	var clamped := clampi(step, 0, 6)
-	var pct := PlayOverlaysBase.retail_master_pct_for_step(clamped)
-	if vm != null:
-		vm.SetVar(357, pct)
-		vm.SetSys(100, pct)
-		vm.SetSys(101, pct)
-		vm.SetSys(102, pct)
-	_apply_master_audio_volumes(pct, pct, pct, pct)
-	if stage != null:
-		var speaker_visible := stage.is_picture_visible(SPEAKER_ICON_SLOT) \
-			and stage.picture_file(SPEAKER_ICON_SLOT).replace("\\", "/").strip_edges().to_lower().ends_with("speaker.png")
-		if speaker_visible or stage.is_picture_visible(SPEAKER_METER_SLOT):
-			stage.draw_picture(
-				SPEAKER_METER_SLOT,
-				0,
-				"",
-				speaker_meter_text_for_pct(pct),
-				[0, 1, 1, 1, 255, 30, 53, 100, 0],
-				0,
-				2
-			)
-	if persist_system and session != null and not bool(session.ScriptedInput):
-		session.PersistRetailMasterVolume(pct)
-	return pct
+	return _settings_ux.set_retail_master_step(step, persist_system, vm, stage, audio, overlays, session)
 
 
 func _on_audio_master_level_changed(step: int) -> void:
@@ -4750,21 +3789,7 @@ func _on_mods_save_and_reload_requested() -> void:
 
 
 func _on_mods_reload_requested() -> void:
-	_startup_shift_held = false
-	if assets != null:
-		assets.set_mod_vfs(null)
-		assets.drain_prefetch_tasks()
-	if vm != null and vm.has_method("SetModVfs"):
-		vm.call("SetModVfs", null)
-	if mod_vfs != null and mod_vfs.has_method("Close"):
-		mod_vfs.call("Close")
-	mod_vfs = null
-	_clear_mod_safe_boot_marker()
-	UiSkin.set_mod_vfs(null)
-	if flight_recorder != null:
-		flight_recorder.record_clean_exit(assets)
-	if is_inside_tree():
-		get_tree().call_deferred("reload_current_scene")
+	_safe_boot.reload_mods(assets, vm, flight_recorder, self)
 
 
 func _on_save_transfer_imported(_count: int) -> void:
@@ -4799,57 +3824,35 @@ func _on_startup_import_init() -> void:
 
 
 func _ensure_import_staging_queue() -> Object:
-	if _import_staging_queue == null and _ImportStagingQueue != null:
-		_import_staging_queue = _ImportStagingQueue.new()
-	return _import_staging_queue
+	return _import_save.ensure_import_staging_queue()
 
 
 func _ensure_ios_import_bridge() -> Object:
-	if _ios_import_bridge != null:
-		return _ios_import_bridge
-	if overlays != null and overlays._ios_picker != null:
-		return overlays._ios_picker
-	if not is_ios_platform() or _IosFilePickerBridge == null:
-		return null
-	_ios_import_bridge = _IosFilePickerBridge.new()
-	return _ios_import_bridge
+	return _import_save.ensure_ios_import_bridge(is_ios_platform(), overlays)
 
 
 func _get_android_importer() -> Object:
-	if _android_importer_override != null:
-		return _android_importer_override
-	if Engine.has_singleton("LwsmfAndroidImporter"):
-		return Engine.get_singleton("LwsmfAndroidImporter")
-	return null
+	return _import_save.get_android_importer()
 
 
-# Godot 4 JNISingleton reports false for Java @UsedByGodot methods and plugin signals in has_method/has_signal.
 static func _is_jni_singleton(obj: Object) -> bool:
-	return obj != null and (obj.get_class() == "JNISingleton" or obj.is_class("JNISingleton"))
+	return _GameImportAndSaveFlowHelper.is_jni_singleton(obj)
 
 
 static func _android_plugin_can_call(obj: Object, method_name: String) -> bool:
-	return obj != null and (_is_jni_singleton(obj) or obj.has_method(method_name))
+	return _GameImportAndSaveFlowHelper.android_plugin_can_call(obj, method_name)
 
 
 static func _android_plugin_can_connect(obj: Object, signal_name: String) -> bool:
-	return obj != null and (_is_jni_singleton(obj) or obj.has_signal(signal_name))
+	return _GameImportAndSaveFlowHelper.android_plugin_can_connect(obj, signal_name)
 
 
 func _has_external_import_sources() -> bool:
-	return _ensure_ios_import_bridge() != null or _get_android_importer() != null
+	return _import_save.has_external_import_sources(is_ios_platform(), overlays)
 
 
 func _connect_android_importer_signal() -> void:
-	if _android_importer_signal_connected:
-		return
-	var imp := _get_android_importer()
-	if _android_plugin_can_connect(imp, "import_batch_ready"):
-		var cb := Callable(self, "_on_android_import_batch_ready")
-		if not imp.is_connected("import_batch_ready", cb):
-			if imp.connect("import_batch_ready", cb) != OK:
-				return
-		_android_importer_signal_connected = true
+	_import_save.connect_android_importer_signal(Callable(self, "_on_android_import_batch_ready"))
 
 
 func _on_android_import_batch_ready(_batch_id: String) -> void:
@@ -4857,112 +3860,29 @@ func _on_android_import_batch_ready(_batch_id: String) -> void:
 
 
 func _run_startup_orphan_cleanup() -> void:
-	var save_dir: String = str(session.SaveDirectory) if session != null else ""
-	_SaveTransferArchive.cleanup_stale_transfer_caches(save_dir)
-	var q := _ensure_import_staging_queue()
-	if q == null or not q.has_method("CleanupOrphanStagingDirs"):
-		return
-	var staging_root := str(q.call("GetStagingRoot")) if q.has_method("GetStagingRoot") else ""
-	if _is_headless():
-		q.call("CleanupOrphanStagingDirs", 24)
-		return
-	_orphan_cleanup_task_id = WorkerThreadPool.add_task(func() -> void:
-		var bg_q: Object = _ImportStagingQueue.new()
-		if not staging_root.is_empty() and bg_q.has_method("SetStagingRoot"):
-			bg_q.call("SetStagingRoot", staging_root)
-		bg_q.call("CleanupOrphanStagingDirs", 24)
-	)
+	_import_save.run_startup_orphan_cleanup(session, _is_headless())
 
 
 func poll_pending_import_batches() -> Array[Dictionary]:
-	var queue := _ensure_import_staging_queue()
-	if queue == null:
-		return []
-
-	var ios_bridge := _ensure_ios_import_bridge()
-	if ios_bridge != null and ios_bridge.has_method("PollPendingBatchJson"):
-		var ios_json := str(ios_bridge.call("PollPendingBatchJson"))
-		if not ios_json.is_empty() and queue.has_method("IngestExternalBatchJson"):
-			queue.call("IngestExternalBatchJson", ios_json)
-
-	_connect_android_importer_signal()
-	var android_imp := _get_android_importer()
-	if _android_plugin_can_call(android_imp, "poll_pending_batches"):
-		var android_json := str(android_imp.call("poll_pending_batches"))
-		if not android_json.is_empty() and android_json != "[]" and queue.has_method("IngestExternalBatchJson"):
-			queue.call("IngestExternalBatchJson", android_json)
-
-	var next_batches: Array[Dictionary] = []
-	if queue.has_method("PollPendingBatches"):
-		var raw_var: Variant = queue.call("PollPendingBatches")
-		if raw_var is Array:
-			for item in raw_var:
-				if item is Dictionary:
-					next_batches.append(item)
-	_pending_import_batches = next_batches
-	_try_present_pending_import_batch()
-	return _pending_import_batches
+	return _import_save.poll_pending_import_batches(
+		is_ios_platform(), overlays,
+		Callable(self, "_on_android_import_batch_ready"),
+		Callable(self, "_try_present_pending_import_batch")
+	)
 
 
 func _can_present_pending_import_batch() -> bool:
-	if faulted or session == null or overlays == null:
-		return false
-	if phase in ["boot", "bootstrap", "setup", "failed", "faulted"]:
-		return false
-	if _app_paused or _is_boot_splash_blocking():
-		return false
-	if _transition_frames > 0 or _transition_freeze_active or _load_curtain_active or _load_curtain_fade_frames > 0:
-		return false
-	var picker_owner: String = overlays.pending_picker_owner() if overlays.has_method("pending_picker_owner") else ""
-	if not picker_owner.is_empty() and overlays.has_method("is_blocking_modal_for_picker"):
-		if bool(overlays.call("is_blocking_modal_for_picker", picker_owner)):
-			return false
-	elif overlays.is_modal_open() or overlays.fault_modal_visible():
-		return false
-	if not _active_import_batch_id.is_empty():
-		return false
-	return true
+	return _import_save.can_present_pending_import_batch(
+		faulted, session, overlays, phase, _app_paused, _is_boot_splash_blocking(), _transitions.is_active()
+	)
 
 
 func _try_present_pending_import_batch() -> void:
-	if _pending_import_batches.is_empty() or not _can_present_pending_import_batch():
-		return
-	var next_batch: Dictionary = _pending_import_batches[0]
-	var batch_id := str(next_batch.get("batch_id", "")).strip_edges()
-	var picker_owner: String = overlays.pending_picker_owner() if overlays.has_method("pending_picker_owner") else ""
-	if overlays.has_method("clear_pending_picker_owner"):
-		overlays.call("clear_pending_picker_owner")
-	_active_import_batch_id = batch_id
-	_pending_post_import_refresh = false
-	if picker_owner == "mods" and overlays.mod_manager_open() and overlays.has_method("present_mod_import_batch"):
-		overlays.call("present_mod_import_batch", next_batch)
-		return
-	overlays.open_save_transfer_for_batch(next_batch, session.SaveDirectory, session)
+	_import_save.try_present_pending_import_batch(_can_present_pending_import_batch(), overlays, session)
 
 
 func ack_import_batch(batch_id: String) -> bool:
-	var clean_id := batch_id.strip_edges()
-	if clean_id.is_empty():
-		return false
-	if _active_import_batch_id == clean_id:
-		_active_import_batch_id = ""
-	var remaining: Array[Dictionary] = []
-	for item in _pending_import_batches:
-		if str(item.get("batch_id", "")) != clean_id:
-			remaining.append(item)
-	_pending_import_batches = remaining
-
-	var ok := true
-	var queue := _ensure_import_staging_queue()
-	if queue != null and queue.has_method("AckImportBatch"):
-		ok = bool(queue.call("AckImportBatch", clean_id)) and ok
-	var ios_bridge := _ensure_ios_import_bridge()
-	if ios_bridge != null and ios_bridge.has_method("AckPendingBatch"):
-		ios_bridge.call("AckPendingBatch", clean_id)
-	var android_imp := _get_android_importer()
-	if _android_plugin_can_call(android_imp, "ack_batch"):
-		android_imp.call("ack_batch", clean_id)
-	return ok
+	return _import_save.ack_import_batch(batch_id, is_ios_platform(), overlays)
 
 
 func _trigger_quick_save() -> void:
@@ -5017,245 +3937,84 @@ func _trigger_quick_load() -> void:
 
 
 func _save_load_ui_active() -> bool:
-	if session == null or stage == null:
-		return false
-	return session.HasCommonEvent(131) and _system_ui_visible()
+	return _GameSaveUiHitHelper.save_load_ui_active(session, stage, _system_ui_visible())
 
 
 func _save_load_hit_slot(pointer: Vector2) -> int:
-	if stage == null:
-		return -1
-	var slots := [12050, 12070, 12090, 12110]
-	for idx in slots.size():
-		var rect := stage.picture_rect(slots[idx])
-		if rect.size.x > 0.0 and rect.size.y > 0.0 and rect.has_point(pointer):
-			return idx
-	return -1
+	return _GameSaveUiHitHelper.save_load_hit_slot(stage, pointer)
 
 
 func _save_load_hit_arrow(pointer: Vector2) -> int:
-	if stage == null:
-		return 0
-	if stage.is_picture_visible(12004) and stage.picture_rect(12004).has_point(pointer):
-		return -1
-	if stage.is_picture_visible(12005) and stage.picture_rect(12005).has_point(pointer):
-		return 1
-	return 0
+	return _GameSaveUiHitHelper.save_load_hit_arrow(stage, pointer)
 
 
 func _sync_save_arrow_hover(save_ui: bool) -> void:
-	var want := 0
-	if save_ui and not _modal_window_open() and router != null and router.mouse_seen and not router.touch_mode:
-		var dir := _save_load_hit_arrow(router.hover_position)
-		want = 12004 if dir < 0 else (12005 if dir > 0 else 0)
-	if _save_arrow_hover_slot == want:
-		return
-	_save_arrow_hover_slot = want
-	if stage != null:
-		stage.set_save_arrow_hover(want)
-	if not _is_headless() and is_desktop_platform():
-		DisplayServer.cursor_set_shape(DisplayServer.CURSOR_POINTING_HAND if want != 0 else DisplayServer.CURSOR_ARROW)
+	_save_ui_hit.sync_save_arrow_hover(save_ui, _modal_window_open(), router, stage, _is_headless(), is_desktop_platform())
 
 
 func _trigger_save_page_turn(direction: int) -> void:
-	# Clear pointer latches before queuing wheel pulse because clear_pointer_latches() resets it.
-	if router != null:
-		router.clear_pointer_latches()
-		router.clear_click_latch()
-		router.suppress_action_until_release()
-	if vm != null:
-		vm.SetPointerHeld(false)
-	_sync_packed_key_state()
-	if router == null or session == null or direction == 0:
-		return
-	var cur_page: int = maxi(0, int(session.GetCommonEventSelf(131, 11)))
-	var total_pages: int = int(session.GetCommonEventSelf(131, 26))
-	if total_pages <= 0:
-		total_pages = 8
-	if (direction < 0 and cur_page > 0) or (direction > 0 and cur_page < total_pages - 1):
-		router.trigger_wheel_pulse(direction)
+	_GameSaveUiHitHelper.trigger_save_page_turn(direction, router, vm, session, Callable(self, "_sync_packed_key_state"))
 
 
 func _save_load_hit_interactive(pointer: Vector2) -> bool:
-	if _save_load_hit_slot(pointer) >= 0:
-		return true
-	if _save_load_hit_arrow(pointer) != 0:
-		return true
-	if overlays != null and overlays.save_page_bar_rect().has_point(pointer):
-		return true
-	return false
+	return _GameSaveUiHitHelper.save_load_hit_interactive(stage, overlays, pointer)
 
 
 func _choice_contains_point(point: Vector2) -> bool:
-	if choice == null or not choice.is_open:
-		return false
-	return choice.hits_any_row(point)
+	return _GameSaveUiHitHelper.choice_contains_point(choice, point)
 
 
 func _clear_empirical_tap() -> void:
-	_empirical_blank.clear()
+	_save_ui_hit.clear_empirical_tap()
 
 
 func _mark_empirical_tap_dirty() -> void:
-	_empirical_blank.mark_dirty()
+	_save_ui_hit.mark_empirical_tap_dirty()
 
 
 func _update_empirical_tap_after_frame() -> void:
-	_empirical_blank.update_after_frame(
-		stage,
-		phase,
-		session,
-		_modal_window_open(),
-		overlays != null and overlays.drawer_open(),
-		_save_load_ui_active(),
-		message,
-		choice
+	_save_ui_hit.update_empirical_tap_after_frame(
+		stage, phase, session, _modal_window_open(),
+		overlays != null and overlays.drawer_open(), _save_load_ui_active(), message, choice
 	)
 
 
 func _empirical_screen_supports_blank_cancel() -> bool:
-	if faulted or _modal_release_guard or _modal_window_open() or (overlays != null and overlays.drawer_open()):
-		return false
-	if choice != null and choice.is_open:
-		if not choice.is_offscreen_parked() or not choice.override_rects.is_empty():
-			return false
-		if not choice.allow_cancel:
-			return false
-	if message != null and message.is_open():
-		return false
-	if _save_load_ui_active():
-		return false
-	if vm != null and vm.GetVar(340) == 1 and (vm.GetVar(350) != 0 or not _battle_action_buttons_visible()):
-		return false
-	if session != null and (int(session.BasicAllDeny) & 2) != 0:
-		return false
-	return true
+	return _GameSaveUiHitHelper.empirical_screen_supports_blank_cancel(
+		faulted, _modal_release_guard, _modal_window_open(),
+		overlays != null and overlays.drawer_open(), choice, message,
+		_save_load_ui_active(), vm, _battle_action_buttons_visible(), session
+	)
 
 
-## Deterministic blank-space check: only open non-parked ChoiceWindow exteriors and blank Save UI areas.
 func is_touch_blank_space(point: Vector2) -> bool:
-	if faulted or _modal_window_open() or (overlays != null and overlays.drawer_open()):
-		return false
-	if choice != null and choice.is_open:
-		if choice.is_offscreen_parked() and choice.override_rects.is_empty():
-			return false
-		if session != null and (int(session.BasicAllDeny) & 2) != 0:
-			return false
-		return choice.allow_cancel and not _choice_contains_point(point)
-	if _save_load_ui_active():
-		if session != null and (int(session.BasicAllDeny) & 2) != 0:
-			return false
-		return not _save_load_hit_interactive(point)
-	return false
+	return _GameSaveUiHitHelper.is_touch_blank_space(
+		point, faulted, _modal_window_open(), overlays != null and overlays.drawer_open(),
+		choice, _save_load_ui_active(), session, stage, overlays
+	)
 
 
 func record_touch_action_tap(point: Vector2) -> bool:
-	_clear_empirical_tap()
-	if not _empirical_screen_supports_blank_cancel():
-		return false
-	if stage != null and stage.has_interactive_hit(point):
-		return false
-	_empirical_blank.record(phase, session, stage)
-	return true
+	return _save_ui_hit.record_touch_action_tap(point, _empirical_screen_supports_blank_cancel(), phase, session, stage)
 
 
 func is_empirical_blank_double_tap(point: Vector2) -> bool:
-	if not _empirical_screen_supports_blank_cancel():
-		return false
-	return _empirical_blank.verify(point, phase, session, stage)
+	return _save_ui_hit.is_empirical_blank_double_tap(point, _empirical_screen_supports_blank_cancel(), phase, session, stage)
 
 
 func _maybe_handle_save_ui_action(is_pointer: bool) -> bool:
-	if not _save_load_ui_active():
-		return false
-	if is_pointer:
-		if overlays != null and overlays.save_page_bar_rect().has_point(router.hover_position):
-			return true
-		var arrow_dir := _save_load_hit_arrow(router.hover_position)
-		if arrow_dir != 0:
-			_trigger_save_page_turn(arrow_dir)
-			return true
-		if not _save_load_hit_interactive(router.hover_position):
-			if (int(session.BasicAllDeny) & 2) == 0:
-				router.trigger_cancel_pulse(router.last_input_source)
-			return true
-	var is_load_mode: bool = (phase == "title") or (int(session.GetSaveSlotMode()) != 0)
-	var per_page: int = int(session.GetCommonEventSelf(131, 27))
-	if per_page <= 0:
-		per_page = 4
-	var row: int = _save_load_hit_slot(router.hover_position) if is_pointer else int(session.GetCommonEventSelf(131, 10))
-	if row < 0 or row >= per_page:
-		return false
-	var page: int = maxi(0, int(session.GetCommonEventSelf(131, 11)))
-	var slot: int = page * per_page + row + 1
-	var slot_exists: bool = bool(session.SlotExists(slot))
-	if router != null:
-		router.clear_pointer_latches()
-		router.clear_click_latch()
-		router.suppress_action_until_release()
-	if vm != null:
-		vm.SetPointerHeld(false)
-	_sync_packed_key_state()
-	if is_load_mode and not slot_exists:
-		return true
-	if overlays != null:
-		overlays.open_save_confirm(slot, router.hover_position, is_pointer, slot_exists, is_load_mode, phase == "title")
-	if slot_exists:
-		_prefetch_save_slot_assets(slot)
-	return true
+	return _GameSaveUiHitHelper.handle_save_ui_action(
+		is_pointer, _save_load_ui_active(), overlays, router, session, vm, stage, phase,
+		Callable(self, "_sync_packed_key_state"), Callable(self, "_prefetch_save_slot_assets")
+	)
 
 
 func _prefetch_save_slot_assets(slot: int) -> void:
-	_save_slot_prefetch_queue.clear()
-	if session != null and session.has_method("WarmMapTilesAsync"):
-		var tiles_path := AppPaths.package_root().path_join("game_data/map_tiles.json").simplify_path()
-		session.call("WarmMapTilesAsync", tiles_path)
-	if assets == null or session == null or not session.has_method("GetCachedSlotPrefetchAssets"):
-		return
-	var info: Variant = session.call("GetCachedSlotPrefetchAssets", slot)
-	if not (info is Dictionary):
-		return
-	var pics: Variant = (info as Dictionary).get("pictures", [])
-	if pics is PackedStringArray or pics is Array:
-		for raw_path in pics:
-			var p := str(raw_path)
-			if p.is_empty() or assets.has_cached(p, "texture"):
-				continue
-			_save_slot_prefetch_queue.append(p)
-	if assets.has_method("prefetch_audio_async"):
-		var auds: Variant = (info as Dictionary).get("audio", [])
-		if auds is PackedStringArray or auds is Array:
-			for raw_aud in auds:
-				var ap := str(raw_aud)
-				if not ap.is_empty():
-					assets.prefetch_audio_async(ap)
-	_pump_save_slot_prefetch()
+	_import_save.prefetch_save_slot_assets(slot, assets, session, overlays)
 
 
 func _pump_save_slot_prefetch() -> void:
-	if assets == null:
-		_save_slot_prefetch_queue.clear()
-		return
-	if overlays != null and not overlays.save_confirm_open():
-		if not _save_slot_prefetch_queue.is_empty():
-			_save_slot_prefetch_queue.clear()
-		return
-	if assets.has_method("commit_ready_prefetches"):
-		assets.call("commit_ready_prefetches", 4)
-	if _save_slot_prefetch_queue.is_empty():
-		return
-	var dispatched := 0
-	var has_cap_check := assets.has_method("can_accept_prefetch")
-	while not _save_slot_prefetch_queue.is_empty() and dispatched < 4:
-		var path := _save_slot_prefetch_queue[0]
-		if assets.has_cached(path, "texture"):
-			_save_slot_prefetch_queue.remove_at(0)
-			continue
-		if has_cap_check and not bool(assets.call("can_accept_prefetch")):
-			break
-		_save_slot_prefetch_queue.remove_at(0)
-		assets.prefetch_texture_async(path)
-		dispatched += 1
+	_import_save.pump_save_slot_prefetch(assets, overlays)
 
 
 func _on_save_slot_save_requested(slot: int, _pointer_pos: Vector2, _is_pointer: bool) -> void:
@@ -5303,18 +4062,7 @@ func _on_save_slot_delete_requested(slot: int) -> void:
 
 
 func _show_load_result_toast(default_msg: String) -> void:
-	var raw_warn: Variant = session.get("LastLoadWarning") if session != null else null
-	var warn := "" if raw_warn == null else str(raw_warn)
-	var from_backup := session != null and bool(session.LoadedFromBackup)
-	if not warn.is_empty():
-		# Preserve the 4500ms downgrade warning emitted by _on_load_completed() instead of overwriting it.
-		if from_backup:
-			_show_toast("主存档已损坏，已自动从上一代备份恢复；%s" % warn, 4500)
-		return
-	if from_backup:
-		_show_toast("主存档已损坏，已自动从上一代备份恢复")
-	else:
-		_show_toast(default_msg)
+	_GameImportAndSaveFlowHelper.show_load_result_toast(default_msg, session, Callable(self, "_show_toast"))
 
 
 func _on_quit_confirmed() -> void:
