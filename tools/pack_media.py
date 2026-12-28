@@ -12,6 +12,8 @@ Byte-exact wire format matching `godot/presentation/MediaPakReader.cs`:
 Supports both a loose retail asset directory (`--root`) and repacking an
 existing `media.pak` (`--from-pak`), with optional `--lossless` pixel-exact
 WebP repacking and `--delta` (`WOLFDLT2` Modes 1-3) inter-frame delta compression.
+`--android-astc` takes precedence over both for eligible textures. Existing
+delta chains and their CRC-bound bases are always preserved byte-for-byte.
 """
 from __future__ import annotations
 
@@ -21,7 +23,9 @@ import io
 import json
 import os
 import re
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import zlib
@@ -70,6 +74,17 @@ DELTA_MAX_PATCH_AREA_RATIO = 0.85
 DELTA_THUMB_SIZE = (32, 32)
 DELTA_TOP_K_CANDIDATES = 12
 DELTA_MAX_ENCODE_PER_TARGET = 3
+
+ASTC_MAGIC = b"WOLFASTC"
+ASTC_HEADER = struct.Struct("<8sBBBBII")
+ASTC_HEADER_SIZE = ASTC_HEADER.size
+ASTC_MIN_SIDE = 64
+ASTC_MAX_SIDE = 8192
+ASTCENC_REQUIRED = ("--android-astc requires astcenc. Pass --astcenc PATH, set LWSMF_ASTCENC "
+                    "or install astcenc on PATH.")
+ASTC_FINE_PREFIXES = ("systemgraphic/", "ficon/", "battleeffect/", "picture/status_", "picture/ui",
+                      "word/", "hword/", "balloonbase")
+ASTC_ART_PREFIXES = ("cg/", "fog_background/", "picture/", "scene/", "hscene/", "cutin/", "kagura/")
 
 MEDIA_EXTENSIONS = {
     ".png",
@@ -329,6 +344,108 @@ def collect_loose_entries(root: Path) -> list[tuple[str, Path]]:
             items.append((rel, full))
     items.sort(key=lambda kv: kv[0].lower())
     return items
+
+
+@dataclass(frozen=True)
+class AstcHeader:
+    width: int
+    height: int
+    block_size: int
+    has_alpha: bool
+    srgb: bool
+
+
+def _astc_payload_bytes(width: int, height: int, block_size: int) -> int:
+    if block_size not in (4, 6) or not (1 <= width <= ASTC_MAX_SIDE and 1 <= height <= ASTC_MAX_SIDE):
+        return 0
+    return ((width + block_size - 1) // block_size) * ((height + block_size - 1) // block_size) * 16
+
+
+def pack_astc_blob(width: int, height: int, block_size: int, blocks: bytes, *,
+                   has_alpha: bool = False, srgb: bool = True) -> bytes:
+    """Wrap raw 2D LDR blocks, with no .astc file header or mipmaps."""
+    expected = _astc_payload_bytes(width, height, block_size)
+    if not expected or len(blocks) != expected:
+        raise ValueError("invalid WOLFASTC dimensions, block size or payload length")
+    flags = (1 if has_alpha else 0) | (2 if srgb else 0)
+    return ASTC_HEADER.pack(ASTC_MAGIC, 1, block_size, flags, 0, width, height) + blocks
+
+
+def parse_astc_header(raw: bytes) -> AstcHeader | None:
+    """Validate the entire WOLFASTC entry including the exact block count."""
+    if len(raw) < ASTC_HEADER_SIZE:
+        return None
+    magic, version, block_size, flags, reserved, width, height = ASTC_HEADER.unpack_from(raw)
+    if magic != ASTC_MAGIC or version != 1 or flags > 3 or reserved:
+        return None
+    expected = _astc_payload_bytes(width, height, block_size)
+    if not expected or len(raw) != ASTC_HEADER_SIZE + expected:
+        return None
+    return AstcHeader(width, height, block_size, bool(flags & 1), bool(flags & 2))
+
+
+def _astc_eligible_size(width: int, height: int) -> bool:
+    return ASTC_MIN_SIDE <= width <= ASTC_MAX_SIDE and ASTC_MIN_SIDE <= height <= ASTC_MAX_SIDE
+
+
+def select_astc_block_size(rel: str, width: int = ASTC_MIN_SIDE, height: int = ASTC_MIN_SIDE) -> int | None:
+    """Return the preferred block footprint for an eligible texture."""
+    key = _norm_asset_key(rel)
+    if not key.endswith(TEXTURE_EXTENSIONS) or key.startswith("systemfile/") or not _astc_eligible_size(width, height):
+        return None
+    if key.startswith(ASTC_FINE_PREFIXES) or key.rsplit("/", 1)[-1].startswith("balloonbase"):
+        return 4
+    if key.startswith(ASTC_ART_PREFIXES):
+        return 6
+    return None
+
+
+def find_astcenc(explicit: str | None = None) -> str | None:
+    configured = explicit or os.environ.get("LWSMF_ASTCENC")
+    if configured:
+        return shutil.which(configured)
+    for name in ("astcenc", "astcenc-avx2", "astcenc-sse4.1"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def _read_astc_file(path: Path, width: int, height: int, block_size: int, has_alpha: bool) -> bytes:
+    # The .astc header uses three little-endian 24-bit dimensions, including depth.
+    expected_header = struct.pack("<IBBB", 0x5CA1AB13, block_size, block_size, 1)
+    expected_header += b"".join(side.to_bytes(3, "little") for side in (width, height, 1))
+    with path.open("rb") as stream:
+        if stream.read(16) != expected_header:
+            raise ValueError("astcenc returned an invalid .astc header or mismatched geometry")
+        blocks = stream.read(_astc_payload_bytes(width, height, block_size) + 1)
+    return pack_astc_blob(width, height, block_size, blocks, has_alpha=has_alpha)
+
+
+def _encode_astc_entry(rel: str, raw: bytes, encoder: str) -> bytes | None:
+    from PIL import Image
+
+    block_size = select_astc_block_size(rel)
+    if block_size is None:
+        return None
+    with Image.open(io.BytesIO(raw)) as image:
+        width, height = image.size
+        if not _astc_eligible_size(width, height) or getattr(image, "n_frames", 1) != 1:
+            return None
+        # Godot 4.7.2 Image supports LDR 4x4 and 8x8. Only 4x4 is in both format sets.
+        if block_size == 6:
+            block_size = 4
+        has_alpha = "A" in image.getbands() or "transparency" in image.info
+        with tempfile.TemporaryDirectory(prefix="lwsmf-astc-") as folder:
+            source = Path(folder) / "input.png"
+            output = Path(folder) / "output.astc"
+            with image.convert("RGBA" if has_alpha else "RGB") as pixels:
+                pixels.save(source, compress_level=0)
+            subprocess.run(
+                [encoder, "-cs", str(source), str(output), f"{block_size}x{block_size}", "-medium", "-j", "1", "-silent"],
+                check=True, capture_output=True,
+            )
+            return _read_astc_file(output, width, height, block_size, has_alpha)
 
 
 def _lossless_entry(rel: str, raw: bytes) -> tuple[str, bytes, str]:
@@ -632,7 +749,7 @@ def _prepare_delta_candidate(idx: int, rel: str, raw: bytes) -> _DeltaCandidate:
         raw=raw,
         is_lossless_src=is_lossless_src,
     )
-    if raw.startswith(DELTA_MAGIC):
+    if raw.startswith((DELTA_MAGIC, ASTC_MAGIC)):
         return cand
     if ext not in (".png", ".bmp", ".jpg", ".jpeg"):
         return cand
@@ -1150,6 +1267,7 @@ def _apply_delta_packing(
     jobs: int,
     jpg_tolerance: int = DELTA_DEFAULT_JPG_TOLERANCE,
     webp_method: int = 4,
+    min_side: int = 1,
 ) -> tuple[list[tuple[str, bytes]], int]:
     """Encode eligible repeated frames as bounded-depth WOLFDLT2 (Modes 1-3) deltas."""
     if _np is None:
@@ -1166,7 +1284,7 @@ def _apply_delta_packing(
     # Cross-directory same-dimension bucketing captures shared CG/UI frames across cg/, DLC_data/, 1.4.0/, Picture/.
     buckets: dict[tuple[int, int], list[_DeltaCandidate]] = {}
     for c in cands:
-        if c.eligible and c.idx not in preserved_deltas and c.idx not in protected_bases:
+        if c.eligible and min(c.width, c.height) >= min_side and c.idx not in preserved_deltas and c.idx not in protected_bases:
             buckets.setdefault((c.width, c.height), []).append(c)
 
     work_buckets = sorted([group for group in buckets.values() if len(group) >= 2], key=lambda g: -len(g))
@@ -1323,7 +1441,11 @@ def main(argv: list[str] | None = None) -> int:
         choices=[4, 5, 6],
         help="WebP lossless effort for large patches/roots under --delta (compact <=100k px patches always use 6; default: 4)",
     )
-    parser.add_argument("--jobs", type=int, default=max(1, min(8, os.cpu_count() or 4)), help="Worker threads for --lossless/--delta")
+    parser.add_argument("--android-astc", action="store_true",
+                        help="Encode eligible textures with astcenc before --lossless/--delta, preserving existing chains. "
+                             "Godot 4.7.2 uses 4x4 for both UI and large art.")
+    parser.add_argument("--astcenc", help="Path to astcenc (default: LWSMF_ASTCENC or PATH)")
+    parser.add_argument("--jobs", type=int, default=max(1, min(8, os.cpu_count() or 4)), help="Parallel media encoding workers")
     args = parser.parse_args(argv)
 
     if args.delta and not args.lossless:
@@ -1331,6 +1453,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.delta_jpg_tolerance < 0 or args.delta_jpg_tolerance > 2:
         print("PACK_MEDIA_ERROR --delta-jpg-tolerance must be in [0, 2]", file=sys.stderr)
+        return 2
+    if args.astcenc and not args.android_astc:
+        print("PACK_MEDIA_ERROR --astcenc requires --android-astc", file=sys.stderr)
+        return 2
+    encoder = find_astcenc(args.astcenc) if args.android_astc else None
+    if args.android_astc and not encoder:
+        print(f"PACK_MEDIA_ERROR {ASTCENC_REQUIRED}", file=sys.stderr)
         return 2
 
     if args.from_pak:
@@ -1373,25 +1502,38 @@ def main(argv: list[str] | None = None) -> int:
         ]
 
     orig_total = sum(len(d) for _, d in raw_items)
-    stats = {"webp_lossless": 0, "kept": 0, "delta": 0}
+    stats = {"webp_lossless": 0, "kept": 0, "delta": 0, "astc": 0}
 
-    if args.lossless:
+    if args.lossless or args.android_astc:
         try:
             import PIL.Image  # noqa: F401
         except ImportError:
-            print("PACK_MEDIA_ERROR --lossless requires Pillow (pip install pillow)", file=sys.stderr)
+            print("PACK_MEDIA_ERROR image repacking requires Pillow (pip install pillow)", file=sys.stderr)
             return 2
     if args.delta and _np is None:
         print("PACK_MEDIA_ERROR --delta requires NumPy (pip install numpy)", file=sys.stderr)
         return 2
 
-    if args.lossless:
+    if args.lossless or args.android_astc:
         repack_jpg_lossless = bool(args.delta and args.delta_mode == "exact")
         _existing_deltas, protected_base_indices = _collect_existing_delta_protection(raw_items)
 
-        def _lossless_worker(indexed_item: tuple[int, tuple[str, bytes]]) -> tuple[str, bytes, str]:
+        def _pack_worker(indexed_item: tuple[int, tuple[str, bytes]]) -> tuple[str, bytes, str]:
             idx, (rel, raw) = indexed_item
-            if idx in protected_base_indices:
+            if idx in protected_base_indices or raw.startswith(DELTA_MAGIC):
+                return rel, raw, "kept"
+            if raw.startswith(ASTC_MAGIC):
+                header = parse_astc_header(raw)
+                if header is None:
+                    raise ValueError("invalid existing WOLFASTC entry")
+                if encoder and header.block_size == 6:
+                    raise ValueError("Godot Image cannot import existing ASTC 6x6. Repack from the original images.")
+                return rel, raw, "astc"
+            if encoder:
+                encoded = _encode_astc_entry(rel, raw, encoder)
+                if encoded is not None:
+                    return rel, encoded, "astc"
+            if not args.lossless:
                 return rel, raw, "kept"
             if repack_jpg_lossless and os.path.splitext(rel.lower())[1] in (".jpg", ".jpeg"):
                 return _lossless_jpg_entry(rel, raw, method=4)
@@ -1399,11 +1541,21 @@ def main(argv: list[str] | None = None) -> int:
 
         indexed_items = list(enumerate(raw_items))
         del raw_items
-        if args.jobs > 1:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-                results = list(pool.map(_lossless_worker, indexed_items))
-        else:
-            results = [_lossless_worker(item) for item in indexed_items]
+        try:
+            if args.jobs > 1:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+                    results = list(pool.map(_pack_worker, indexed_items))
+            else:
+                results = [_pack_worker(item) for item in indexed_items]
+        except subprocess.CalledProcessError as exc:
+            print(f"PACK_MEDIA_ERROR astcenc exited with code {exc.returncode}", file=sys.stderr)
+            return 2
+        except OSError as exc:
+            print(f"PACK_MEDIA_ERROR media encoding I/O failure ({type(exc).__name__})", file=sys.stderr)
+            return 2
+        except ValueError as exc:
+            print(f"PACK_MEDIA_ERROR {exc}", file=sys.stderr)
+            return 2
         del indexed_items
         final_items: list[tuple[str, bytes]] = []
         for rel, data, kind in results:
@@ -1417,6 +1569,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.jobs,
                 jpg_tolerance=args.delta_jpg_tolerance,
                 webp_method=args.delta_webp_method,
+                min_side=ASTC_MIN_SIDE if args.android_astc else 1,
             )
             stats["delta"] = delta_count
     else:
@@ -1427,12 +1580,15 @@ def main(argv: list[str] | None = None) -> int:
     count, packed_raw = write_pak(final_items, args.out)
     pak_size = args.out.stat().st_size
     pack_mode = "lossless-delta" if args.delta else ("lossless" if args.lossless else "copy")
+    if args.android_astc:
+        pack_mode = "android-astc"
     print(
         f"PACK_MEDIA_OK entries={count} mode={pack_mode} lossless={args.lossless} "
         f"delta={args.delta} delta_mode={args.delta_mode if args.delta else 'none'} "
         f"extra={extra_added} pruned={pruned_count} "
         f"orig_bytes={orig_total} packed_bytes={packed_raw} pak_bytes={pak_size} "
         f"webp_lossless={stats['webp_lossless']} kept={stats['kept']} deltas={stats['delta']}"
+        + (f" astc={stats['astc']} footprint=4x4" if args.android_astc else "")
     )
     return 0
 

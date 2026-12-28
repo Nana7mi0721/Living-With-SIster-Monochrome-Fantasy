@@ -458,6 +458,7 @@ public partial class MediaPakReader : RefCounted
         file?.Dispose();
         _entries.Clear();
         _dirs.Clear();
+        _hasAstcEntries = false;
         _packPath = "";
         ClearLargeBufferPool();
         ClearBaseImageCache(incrementGeneration: true);
@@ -791,6 +792,8 @@ public partial class MediaPakReader : RefCounted
             }
 
             ReadOnlySpan<byte> span = rented.AsSpan(0, size);
+            if (WolfAstcHeader.HasMagic(span))
+                return ReadAstcImage(span, depth, entryGeneration, out error);
             if (WolfDeltaHeader.HasMagic(span))
             {
                 if (!WolfDeltaHeader.AllowsDelta(depth))

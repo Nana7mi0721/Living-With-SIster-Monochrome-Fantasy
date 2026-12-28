@@ -83,6 +83,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--version", default="0.1.2", help="Strict SemVer package version (default: 0.1.2).")
     parser.add_argument("--lossless", action="store_true", default=None, help="Repack media.pak with lossless WebP (default).")
     parser.add_argument("--delta", action="store_true", default=None, help="Enable WOLFDLT2 delta compression (default).")
+    parser.add_argument("--android-astc", action="store_true", help="Use ASTC for eligible textures when building media.pak.")
+    parser.add_argument("--astcenc", help="Path to astcenc for --android-astc (default: LWSMF_ASTCENC or PATH).")
     parser.add_argument("--brotli", action="store_true", default=None, help="Compress large game_data JSONs as .json.br (default).")
     parser.add_argument("--media-pak", default="", help="Prebuilt media.pak path.")
     mode = parser.add_mutually_exclusive_group()
@@ -496,7 +498,13 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
     lossless = True if args.lossless is None else bool(args.lossless)
     delta = True if args.delta is None else bool(args.delta)
     brotli = True if args.brotli is None else bool(args.brotli)
+    if args.astcenc and not args.android_astc:
+        print("ERROR: --astcenc requires --android-astc", file=sys.stderr, flush=True)
+        return 2
     if media_pak_path is not None:
+        if args.android_astc:
+            print("ERROR: --android-astc and --media-pak are mutually exclusive", file=sys.stderr, flush=True)
+            return 2
         if args.lossless is True:
             print("ERROR: --lossless and --media-pak are mutually exclusive", file=sys.stderr, flush=True)
             return 2
@@ -505,6 +513,16 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
             return 2
         lossless = False
         delta = False
+
+    astc_args: list[str] = []
+    if args.android_astc:
+        from pack_media import ASTCENC_REQUIRED, find_astcenc
+
+        encoder = find_astcenc(args.astcenc)
+        if not encoder:
+            print(f"ERROR: {ASTCENC_REQUIRED}", file=sys.stderr, flush=True)
+            return 2
+        astc_args = ["--android-astc", "--astcenc", str(Path(encoder).resolve())]
 
     if delta and not lossless:
         print("ERROR: --delta requires --lossless", file=sys.stderr, flush=True)
@@ -628,7 +646,10 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
             effective_pak = media_pak_path
         else:
             build_media_overlay(repo_root, media_overlay)
-            print("== building true-lossless media.pak for Android (delta=true) ==", flush=True)
+            if args.android_astc:
+                print("== building ASTC media.pak for Android (delta=true) ==", flush=True)
+            else:
+                print("== building true-lossless media.pak for Android (delta=true) ==", flush=True)
             lossless_pak.parent.mkdir(parents=True, exist_ok=True)
             run_step(
                 [
@@ -640,6 +661,7 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
                     str(lossless_pak),
                     "--lossless",
                     "--delta",
+                    *astc_args,
                     "--extra-root",
                     str(media_overlay),
                 ],

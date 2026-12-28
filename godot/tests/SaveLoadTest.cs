@@ -1823,6 +1823,55 @@ public partial class SaveLoadTest : Node
         GetTree().Quit(_failures == 0 ? 0 : 1);
     }
 
+    private static byte[] BuildAstcPayload(int width, int height, byte blockSize)
+    {
+        byte[] raw = new byte[WolfAstcHeader.HeaderSize + WolfAstcHeader.ExpectedPayloadBytes(width, height, blockSize)];
+        WolfAstcHeader.Magic.CopyTo(raw);
+        raw[8] = 1;
+        raw[9] = blockSize;
+        raw[10] = 3;
+        BinaryPrimitives.WriteUInt32LittleEndian(raw.AsSpan(12), (uint)width);
+        BinaryPrimitives.WriteUInt32LittleEndian(raw.AsSpan(16), (uint)height);
+        // LDR void-extent blocks encode constant opaque red using four little-endian UNORM16 channels.
+        ReadOnlySpan<byte> red = [0xfc, 0xfd, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 255, 255];
+        for (int offset = WolfAstcHeader.HeaderSize; offset < raw.Length; offset += 16)
+            red.CopyTo(raw.AsSpan(offset));
+        return raw;
+    }
+
+    private static void CheckWolfAstcImages(string path, byte[] expected)
+    {
+        using var reader = new MediaPakReader();
+        Check(reader.Open(path), $"ASTC fixture pack must open ({reader.LastError})");
+        foreach (string name in new[] { "cg/truncated.png", "cg/extra.png", "cg/bad_flags.png", "cg/delta.png" })
+        {
+            using Image? rejected = reader.ReadImage(name);
+            Check(rejected == null && reader.LastError.Contains("WOLFASTC"),
+                $"Invalid ASTC entry or delta base must be rejected ({name})");
+        }
+        Check(!reader.HasAstcEntries(), "Invalid ASTC entries must not activate the compressed texture budget");
+        using Image? art = reader.ReadImage("cg/art.png");
+        Check(art == null && reader.LastError.Contains("6x6"),
+            "Godot Image must reject unsupported 6x6 blocks without interpreting them as 4x4 or 8x8");
+        using Image? image = reader.ReadImage("picture/ui");
+        Check(image != null && image.GetWidth() == 16 && image.GetHeight() == 12
+            && image.IsCompressed() && image.GetFormat() == Image.Format.Astc4X4
+            && image.GetDataSize() == 192 && image.GetData().AsSpan().SequenceEqual(expected.AsSpan(20)),
+            $"WOLFASTC must preserve the exact compressed block grid ({reader.LastError})");
+        Check(reader.HasAstcEntries(), "A valid ASTC read must activate lazy pack detection");
+        using Image? upload = reader.ReadImageForUpload("picture/ui.png");
+        Check(upload != null && upload.GetWidth() == 16 && upload.GetHeight() == 12
+            && upload.IsCompressed() == reader.SupportsHardwareAstc(),
+            $"ASTC upload must match renderer capabilities ({reader.LastError})");
+        if (upload != null && !upload.IsCompressed())
+            Check(upload.GetPixel(0, 0).IsEqualApprox(Colors.Red), "ASTC software fallback must preserve constant red");
+        using Image? png = reader.ReadImageForUpload("systemfile/logo.png");
+        Check(png != null && !png.IsCompressed() && png.GetWidth() == 32 && png.GetHeight() == 32,
+            "PNG fallback must remain readable in a mixed ASTC pack");
+        reader.Close();
+        Check(!reader.HasAstcEntries(), "Closing a pack must reset lazy ASTC detection");
+    }
+
     private static void RunWolfDelta2Tests(string tempRoot)
     {
         static byte[] BuildDeltaPayload(
@@ -1925,6 +1974,22 @@ public partial class SaveLoadTest : Node
         patch1.SetPixel(2, 3, new Color(0.2f, 0.8f, 0.5f, 1.0f));
         expected1.BlitRect(patch1, new Rect2I(0, 0, 10, 8), new Vector2I(6, 5));
         byte[] patch1Webp = patch1.SaveWebpToBuffer(lossy: false, quality: 1.0f);
+
+        byte[] astcUi = BuildAstcPayload(16, 12, 4);
+        byte[] astcArt = BuildAstcPayload(13, 7, 6);
+        byte[] badFlags = (byte[])astcUi.Clone();
+        badFlags[10] = 4;
+        string astcPath = Path.Combine(tempRoot, "media.pak");
+        WriteWolfMpk1(astcPath, [
+            ("picture/ui.png", astcUi),
+            ("cg/art.png", astcArt),
+            ("cg/truncated.png", astcUi[..^1]),
+            ("cg/extra.png", [.. astcArt, 0]),
+            ("cg/bad_flags.png", badFlags),
+            ("cg/delta.png", BuildDeltaPayload("picture/ui.png", 16, 12, 0, 0, 10, 8, MediaPakReader.Crc32(astcUi), patch1Webp)),
+            ("systemfile/logo.png", base1Bytes),
+        ]);
+        CheckWolfAstcImages(astcPath, astcUi);
 
         // Depth 2: Mode 3 ZigZag residual over delta1, including hidden RGB under alpha=0.
         using var expectedDepth2 = (Image)expected1.Duplicate();

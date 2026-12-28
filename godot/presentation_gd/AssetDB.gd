@@ -18,6 +18,7 @@ const LARGE_TEXTURE_SIGNAL_BYTES := 4 * 1024 * 1024
 
 const DEFAULT_BUDGET_BYTES := 256 * 1024 * 1024
 const ANDROID_BUDGET_BYTES := 128 * 1024 * 1024
+const ANDROID_ASTC_BUDGET_BYTES := 64 * 1024 * 1024
 # 64 MB keeps texture memory well under Jetsam limits on 3 GB RAM iOS devices.
 const IOS_BUDGET_BYTES := 64 * 1024 * 1024
 const MOBILE_BUDGET_BYTES := ANDROID_BUDGET_BYTES
@@ -545,29 +546,8 @@ func _is_long_audio_path(resolved_path: String) -> bool:
 
 
 static func _image_byte_size(image: Image) -> int:
-	if image == null:
-		return 0
-	if not image.has_mipmaps():
-		var bpp := 0
-		match image.get_format():
-			Image.FORMAT_L8, Image.FORMAT_R8:
-				bpp = 1
-			Image.FORMAT_LA8, Image.FORMAT_RG8:
-				bpp = 2
-			Image.FORMAT_RGB8:
-				bpp = 3
-			Image.FORMAT_RGBA8, Image.FORMAT_RF:
-				bpp = 4
-			Image.FORMAT_RGF:
-				bpp = 8
-			Image.FORMAT_RGBF:
-				bpp = 12
-			Image.FORMAT_RGBAF:
-				bpp = 16
-		if bpp > 0:
-			return image.get_width() * image.get_height() * bpp
-	var data_size := image.get_data_size()
-	return data_size if data_size > 0 else image.get_width() * image.get_height() * 4
+	# Includes mipmaps and partial edge blocks for compressed textures.
+	return image.get_data_size() if image != null else 0
 
 
 func set_save_dir(path: String) -> void:
@@ -1296,13 +1276,7 @@ func hd_path(logical: String, skip_mod_check: bool = false) -> String:
 func _image_from_hd(path: String) -> Image:
 	if path.is_empty() or hd_pak == null:
 		return null
-	var image: Image = null
-	if hd_pak.has_method("ReadImage"):
-		image = hd_pak.ReadImage(path)
-	else:
-		var bytes = hd_pak.Read(path)
-		if bytes != null:
-			image = _image_from_bytes(bytes, path.get_extension())
+	var image := _read_packed_image(hd_pak, path)
 	if image == null:
 		_hd_verified.erase(path)
 		_hd_failed[path] = true
@@ -1347,10 +1321,19 @@ static func _image_from_file(path: String) -> Image:
 func _image_from_media(path: String) -> Image:
 	if media_pak == null:
 		return null
-	if media_pak.has_method("ReadImage"):
-		return media_pak.ReadImage(path.substr(MEDIA_PREFIX.length()))
-	var bytes := _bytes_from_media(path)
-	return _image_from_bytes(bytes, path.get_extension())
+	return _read_packed_image(media_pak, path.substr(MEDIA_PREFIX.length()))
+
+
+static func _read_packed_image(reader: Object, path: String) -> Image:
+	if reader is MediaPakReader:
+		return reader.ReadImageForUpload(path)
+	if reader.has_method("ReadImage"):
+		return reader.call("ReadImage", path)
+	if reader.has_method("Read"):
+		var bytes: Variant = reader.call("Read", path)
+		if bytes is PackedByteArray and not bytes.is_empty():
+			return _image_from_bytes(bytes, path.get_extension())
+	return null
 
 
 static func _audio_from_bytes(bytes: PackedByteArray, fallback_ext: String) -> AudioStream:
@@ -1525,12 +1508,7 @@ func _run_prefetch_decode(
 					image = source_reader.call("ReadImage", target_path)
 		"hd", "media":
 			if source_reader != null:
-				if source_reader.has_method("ReadImage"):
-					image = source_reader.call("ReadImage", target_path)
-				elif source_reader.has_method("Read"):
-					var bytes: Variant = source_reader.call("Read", target_path)
-					if bytes is PackedByteArray and not (bytes as PackedByteArray).is_empty():
-						image = MediaSniffer.image_from_bytes(bytes as PackedByteArray, target_path.get_extension())
+				image = _read_packed_image(source_reader, target_path)
 		"file":
 			image = AssetDB._image_from_file(target_path)
 	var img_bytes := AssetDB._image_byte_size(image) if image != null else 0
@@ -2069,6 +2047,9 @@ func _evict_to(target_bytes: int, min_entries: int) -> int:
 
 
 func _evict() -> void:
+	if budget_bytes == ANDROID_BUDGET_BYTES and memory_policy.platform_name == "android" \
+			and media_pak is MediaPakReader and media_pak.SupportsHardwareAstc() and media_pak.HasAstcEntries():
+		budget_bytes = ANDROID_ASTC_BUDGET_BYTES
 	_evict_to(budget_bytes, 1)
 
 
