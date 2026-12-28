@@ -1,0 +1,611 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text.Json;
+using Godot;
+
+namespace Lwsmf.Presentation;
+
+public partial class ImportStagingQueue
+{
+    public Godot.Collections.Array PollPendingBatches()
+    {
+        LastError = "";
+        var result = new Godot.Collections.Array();
+        if (!TryLoadValidIndex(out PendingImportsIndex index, out string err))
+        {
+            LastError = err;
+            return result;
+        }
+        if (!string.IsNullOrEmpty(err))
+        {
+            LastError = err;
+        }
+        foreach (ImportBatchPayload batch in index.Batches)
+        {
+            result.Add(BatchToGodotDictionary(batch));
+        }
+        return result;
+    }
+
+    public string PollPendingBatchesJson()
+    {
+        LastError = "";
+        if (!TryLoadValidIndex(out PendingImportsIndex index, out string err))
+        {
+            LastError = err;
+            return "";
+        }
+        if (!string.IsNullOrEmpty(err))
+        {
+            LastError = err;
+        }
+        return JsonSerializer.Serialize(index, PresentationJsonContext.SaveIndented.PendingImportsIndex);
+    }
+
+    public bool AckImportBatch(string batchId)
+    {
+        LastError = "";
+        if (!TryValidateBatchId(batchId, out string safeBatchId, out string idErr))
+        {
+            LastError = idErr;
+            return false;
+        }
+
+        string stagingRoot = GetStagingRoot();
+        string batchDir = Path.GetFullPath(Path.Combine(stagingRoot, safeBatchId));
+        if (!IsPathInsideDirectory(batchDir, stagingRoot))
+        {
+            LastError = "批次目录越界，拒绝清理";
+            return false;
+        }
+
+        lock (QueueLock)
+        {
+            PendingImportsIndex index;
+            try
+            {
+                index = ReadIndexUnsafe(stagingRoot);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                LastError = PathRedactor.Redact($"读取暂存队列索引失败，已取消确认清理: {ex.Message}");
+                return false;
+            }
+            index.Batches.RemoveAll(b => string.Equals(b.BatchId, safeBatchId, StringComparison.Ordinal));
+            if (Directory.Exists(stagingRoot) || index.Batches.Count > 0)
+            {
+                if (!TryWriteIndexUnsafe(stagingRoot, index, out string writeErr))
+                {
+                    LastError = writeErr;
+                    return false;
+                }
+            }
+
+            if (Directory.Exists(batchDir))
+            {
+                TryDeleteDirectory(batchDir);
+            }
+            FileSha256Cache.RemoveByDirectoryPrefix(batchDir);
+            MarkRootBaselineDirtyUnsafe(stagingRoot);
+        }
+
+        return true;
+    }
+
+    public int CleanupOrphanStagingDirs(int maxAgeHours = DefaultOrphanMaxAgeHours)
+    {
+        LastError = "";
+        string stagingRoot = GetStagingRoot();
+        if (!Directory.Exists(stagingRoot))
+        {
+            return 0;
+        }
+
+        int removedCount = 0;
+        DateTime cutoffUtc = maxAgeHours <= 0
+            ? DateTime.MaxValue
+            : DateTime.UtcNow - TimeSpan.FromHours(maxAgeHours);
+
+        HashSet<string> activeIds;
+        lock (QueueLock)
+        {
+            PendingImportsIndex index;
+            try
+            {
+                index = ReadIndexUnsafe(stagingRoot);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                LastError = PathRedactor.Redact($"读取暂存队列索引失败，跳过本次孤儿目录清理: {ex.Message}");
+                return 0;
+            }
+            activeIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (ImportBatchPayload batch in index.Batches)
+            {
+                if (!string.IsNullOrEmpty(batch.BatchId))
+                {
+                    activeIds.Add(batch.BatchId);
+                }
+            }
+
+            RootLedgerState ledger = GetRootLedgerUnsafe(stagingRoot);
+            foreach (string leasedBatchId in ledger.ActiveLeases.Keys)
+            {
+                activeIds.Add(leasedBatchId);
+            }
+        }
+
+        var candidateDirs = new List<(string DirName, string FullPath)>();
+        try
+        {
+            foreach (string subDir in Directory.EnumerateDirectories(stagingRoot))
+            {
+                string dirName = Path.GetFileName(subDir);
+                if (activeIds.Contains(dirName))
+                {
+                    continue;
+                }
+                if (!IsPathInsideDirectory(subDir, stagingRoot))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    var info = new DirectoryInfo(subDir);
+                    DateTime stamp = GetDirectoryLatestWriteTimeUtc(info);
+                    if (maxAgeHours <= 0 || stamp <= cutoffUtc)
+                    {
+                        candidateDirs.Add((dirName, subDir));
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Best-effort cleanup; active handles on another platform thread are skipped safely.
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            LastError = PathRedactor.Redact($"枚举暂存孤儿目录失败: {ex.Message}");
+        }
+
+        var confirmedDirs = new List<(string DirName, string FullPath)>();
+        if (candidateDirs.Count > 0)
+        {
+            lock (QueueLock)
+            {
+                PendingImportsIndex? latestIndex = null;
+                try
+                {
+                    latestIndex = ReadIndexUnsafe(stagingRoot);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    LastError = PathRedactor.Redact($"读取暂存队列索引失败，跳过本次孤儿目录清理: {ex.Message}");
+                    return 0;
+                }
+
+                var latestActive = new HashSet<string>(StringComparer.Ordinal);
+                foreach (ImportBatchPayload batch in latestIndex.Batches)
+                {
+                    if (!string.IsNullOrEmpty(batch.BatchId))
+                    {
+                        latestActive.Add(batch.BatchId);
+                    }
+                }
+                RootLedgerState ledger = GetRootLedgerUnsafe(stagingRoot);
+                foreach (string leasedBatchId in ledger.ActiveLeases.Keys)
+                {
+                    latestActive.Add(leasedBatchId);
+                }
+                foreach ((string dirName, string fullPath) in candidateDirs)
+                {
+                    if (!latestActive.Contains(dirName) && ledger.DeletingBatchIds.Add(dirName))
+                    {
+                        confirmedDirs.Add((dirName, fullPath));
+                    }
+                }
+            }
+        }
+
+        try
+        {
+            foreach ((_, string fullPath) in confirmedDirs)
+            {
+                try
+                {
+                    if (Directory.Exists(fullPath))
+                    {
+                        new DirectoryInfo(fullPath).Delete(recursive: true);
+                        FileSha256Cache.RemoveByDirectoryPrefix(fullPath);
+                        removedCount++;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Best-effort cleanup; active handles on another platform thread are skipped safely.
+                }
+            }
+        }
+        finally
+        {
+            if (confirmedDirs.Count > 0)
+            {
+                lock (QueueLock)
+                {
+                    RootLedgerState ledger = GetRootLedgerUnsafe(stagingRoot);
+                    foreach ((string dirName, _) in confirmedDirs)
+                    {
+                        ledger.DeletingBatchIds.Remove(dirName);
+                    }
+                    if (removedCount > 0)
+                    {
+                        ledger.BaselineDirty = true;
+                    }
+                }
+            }
+        }
+
+        try
+        {
+            foreach (string filePath in Directory.EnumerateFiles(stagingRoot))
+            {
+                string name = Path.GetFileName(filePath);
+                if (string.Equals(name, IndexFileName, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                if (!name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                try
+                {
+                    var info = new FileInfo(filePath);
+                    if (maxAgeHours <= 0 || info.LastWriteTimeUtc <= cutoffUtc)
+                    {
+                        info.Delete();
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            if (string.IsNullOrEmpty(LastError))
+            {
+                LastError = PathRedactor.Redact($"枚举暂存临时文件失败: {ex.Message}");
+            }
+        }
+
+        return removedCount;
+    }
+
+    private bool TryLoadValidIndex(out PendingImportsIndex validIndex, out string error)
+    {
+        validIndex = new PendingImportsIndex { SchemaVersion = CurrentSchemaVersion };
+        error = "";
+        string stagingRoot = GetStagingRoot();
+        List<ImportBatchPayload> snapshotBatches;
+        lock (QueueLock)
+        {
+            PendingImportsIndex raw;
+            try
+            {
+                raw = ReadIndexUnsafe(stagingRoot);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                error = PathRedactor.Redact($"读取暂存队列索引失败: {ex.Message}");
+                return false;
+            }
+            if (raw.Batches.Count == 0)
+            {
+                validIndex = raw;
+                return true;
+            }
+            snapshotBatches = new List<ImportBatchPayload>(raw.Batches);
+        }
+
+        var ready = new PendingImportsIndex { SchemaVersion = CurrentSchemaVersion };
+        var invalidSnapshots = new Dictionary<string, ImportBatchPayload>(StringComparer.Ordinal);
+        bool pruneNullOrEmptyIds = false;
+        string transientDiagnostic = "";
+        foreach (ImportBatchPayload batch in snapshotBatches)
+        {
+            bool ok;
+            ImportBatchPayload? validBatch = null;
+            string batchErr = "";
+            bool transientIoError = false;
+            try
+            {
+                ok = ValidateExternalBatch(batch, stagingRoot, out validBatch, out batchErr, out transientIoError);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                ok = false;
+                transientIoError = true;
+                batchErr = PathRedactor.Redact($"读取暂存批次失败（待下次轮询重试）: {ex.Message}");
+            }
+
+            if (ok && validBatch != null)
+            {
+                ready.Batches.Add(validBatch);
+            }
+            else if (transientIoError)
+            {
+                string safeDiag = PathRedactor.Redact(batchErr);
+                if (string.IsNullOrEmpty(transientDiagnostic))
+                {
+                    transientDiagnostic = safeDiag;
+                }
+                GD.PushWarning($"[ImportStagingQueue] {safeDiag}");
+            }
+            else
+            {
+                if (batch == null || string.IsNullOrEmpty(batch.BatchId))
+                {
+                    pruneNullOrEmptyIds = true;
+                }
+                else
+                {
+                    invalidSnapshots[batch.BatchId] = batch;
+                }
+            }
+        }
+
+        if (invalidSnapshots.Count > 0 || pruneNullOrEmptyIds)
+        {
+            lock (QueueLock)
+            {
+                try
+                {
+                    PendingImportsIndex latest = ReadIndexUnsafe(stagingRoot);
+                    int removed = latest.Batches.RemoveAll(b =>
+                    {
+                        if (b == null || string.IsNullOrEmpty(b.BatchId))
+                            return pruneNullOrEmptyIds;
+                        if (!invalidSnapshots.TryGetValue(b.BatchId, out ImportBatchPayload? snap))
+                            return false;
+                        return b.TimestampUtcMs == snap.TimestampUtcMs
+                            && (b.Files?.Count ?? 0) == (snap.Files?.Count ?? 0);
+                    });
+                    if (removed > 0)
+                    {
+                        TryWriteIndexUnsafe(stagingRoot, latest, out _);
+                        MarkRootBaselineDirtyUnsafe(stagingRoot);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+
+        validIndex = ready;
+        error = transientDiagnostic;
+        return true;
+    }
+
+    private bool ValidateExternalBatch(
+        ImportBatchPayload candidate,
+        string stagingRoot,
+        out ImportBatchPayload? validated,
+        out string error,
+        out bool transientIoError)
+    {
+        validated = null;
+        error = "";
+        transientIoError = false;
+        if (candidate == null)
+        {
+            error = "批次对象为空";
+            return false;
+        }
+        if (!TryValidateBatchId(candidate.BatchId, out string safeBatchId, out error))
+        {
+            return false;
+        }
+        if (candidate.Files == null || candidate.Files.Count == 0 || candidate.Files.Count > MaxFilesPerBatch)
+        {
+            error = $"批次 {safeBatchId} 文件数越界（允许 1..{MaxFilesPerBatch}）";
+            return false;
+        }
+
+        List<string> allowedRoots = GetAllowedStagingRoots(stagingRoot, candidate.Source);
+        var cleanFiles = new List<ImportBatchFilePayload>(candidate.Files.Count);
+        foreach (ImportBatchFilePayload file in candidate.Files)
+        {
+            if (file == null || string.IsNullOrWhiteSpace(file.StagingPath))
+            {
+                error = "批次文件缺少 staging_path";
+                return false;
+            }
+
+            string rawName = string.IsNullOrWhiteSpace(file.DisplayName)
+                ? Path.GetFileName(file.StagingPath)
+                : file.DisplayName;
+            if (!TrySanitizeFileName(rawName, out string safeName, out error))
+            {
+                return false;
+            }
+
+            string lexicalFilePath;
+            string canonicalFilePath;
+            try
+            {
+                lexicalFilePath = Path.GetFullPath(file.StagingPath);
+                canonicalFilePath = ResolveCanonicalPath(lexicalFilePath);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                error = PathRedactor.Redact($"非法路径: {ex.Message}");
+                return false;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                transientIoError = true;
+                error = PathRedactor.Redact($"暂存文件 {safeName} 路径解析暂时失败（待下次轮询重试）: {ex.Message}");
+                return false;
+            }
+
+            string? matchedRoot = FindContainingRoot(canonicalFilePath, allowedRoots);
+            if (matchedRoot == null)
+            {
+                error = "staging_path 越界，不在允许的 Staging 目录内";
+                return false;
+            }
+
+            if (HasReparsePointInsideRoot(matchedRoot, canonicalFilePath))
+            {
+                error = "拒绝 Staging 目录内的符号链接路径";
+                return false;
+            }
+
+            string? matchedLexicalRoot = FindContainingRoot(lexicalFilePath, allowedRoots);
+            if (matchedLexicalRoot != null && HasReparsePointInsideRoot(matchedLexicalRoot, lexicalFilePath))
+            {
+                error = "拒绝 Staging 目录内的符号链接路径";
+                return false;
+            }
+
+            long fileLength;
+            string magic;
+            string sha;
+            try
+            {
+                if (!File.Exists(canonicalFilePath))
+                {
+                    error = $"Staging 文件不存在: {safeName}";
+                    return false;
+                }
+
+                var info = new FileInfo(canonicalFilePath);
+                if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    error = "拒绝链接文件进入 Staging 队列";
+                    return false;
+                }
+                fileLength = info.Length;
+                if (fileLength <= 0)
+                {
+                    error = $"Staging 文件为空: {safeName}";
+                    return false;
+                }
+
+                long lastWriteTicks = info.LastWriteTimeUtc.Ticks;
+                if (FileSha256Cache.TryGet(canonicalFilePath, fileLength, lastWriteTicks, out string cachedSha, out string cachedMagic))
+                {
+                    long cachedLimit = string.Equals(cachedMagic, "zip", StringComparison.Ordinal)
+                        ? MaxZipFileBytes
+                        : MaxRegularFileBytes;
+                    if (fileLength > cachedLimit)
+                    {
+                        error = $"Staging 文件 {safeName} 超出大小上限";
+                        return false;
+                    }
+                    if (!string.IsNullOrWhiteSpace(file.Sha256)
+                        && !string.Equals(file.Sha256.Trim(), cachedSha, StringComparison.OrdinalIgnoreCase))
+                    {
+                        error = $"Staging 文件 {safeName} 哈希校验不匹配";
+                        return false;
+                    }
+                    magic = cachedMagic;
+                    sha = cachedSha;
+                }
+                else
+                {
+                    byte[] head = ReadHeadBytes(canonicalFilePath, MagicHeadBufferBytes);
+                    long limit = IsZipMagic(head) ? MaxZipFileBytes : MaxRegularFileBytes;
+                    if (fileLength > limit)
+                    {
+                        error = $"Staging 文件 {safeName} 超出大小上限";
+                        return false;
+                    }
+
+                    magic = DetectMagic(head, safeName);
+                    string actualSha = ComputeFileSha256(canonicalFilePath);
+                    FileSha256Cache.Set(canonicalFilePath, fileLength, lastWriteTicks, actualSha, magic);
+                    if (!string.IsNullOrWhiteSpace(file.Sha256)
+                        && !string.Equals(file.Sha256.Trim(), actualSha, StringComparison.OrdinalIgnoreCase))
+                    {
+                        error = $"Staging 文件 {safeName} 哈希校验不匹配";
+                        return false;
+                    }
+                    sha = actualSha;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                transientIoError = true;
+                error = PathRedactor.Redact($"暂存文件 {safeName} 暂时不可读（待下次轮询重试）: {ex.Message}");
+                return false;
+            }
+
+            cleanFiles.Add(new ImportBatchFilePayload
+            {
+                StagingPath = canonicalFilePath,
+                DisplayName = safeName,
+                DeclaredMime = string.IsNullOrWhiteSpace(file.DeclaredMime) ? "application/octet-stream" : file.DeclaredMime.Trim(),
+                DetectedMagic = magic,
+                SizeBytes = fileLength,
+                Sha256 = sha,
+            });
+        }
+
+        validated = new ImportBatchPayload
+        {
+            SchemaVersion = candidate.SchemaVersion > 0 ? candidate.SchemaVersion : CurrentSchemaVersion,
+            BatchId = safeBatchId,
+            Source = string.IsNullOrWhiteSpace(candidate.Source) ? "external" : candidate.Source.Trim(),
+            TimestampUtcMs = candidate.TimestampUtcMs > 0
+                ? candidate.TimestampUtcMs
+                : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            Files = cleanFiles,
+            Warnings = candidate.Warnings != null ? new List<string>(candidate.Warnings) : new List<string>(),
+        };
+        return true;
+    }
+
+    private static void BackupCorruptIndexBestEffort(string indexPath)
+    {
+        try
+        {
+            long ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            string backupPath = $"{indexPath}.corrupt.{ts}";
+            File.Move(indexPath, backupPath, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static DateTime GetDirectoryLatestWriteTimeUtc(DirectoryInfo dirInfo)
+    {
+        DateTime latest = dirInfo.LastWriteTimeUtc;
+        try
+        {
+            foreach (FileSystemInfo entry in dirInfo.EnumerateFileSystemInfos("*", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    if (entry.LastWriteTimeUtc > latest)
+                    {
+                        latest = entry.LastWriteTimeUtc;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+        return latest;
+    }
+}

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
@@ -265,7 +266,7 @@ public sealed class LanAndStagingSecurityTests
     public void ImportStagingQueue_EnforcesQuotas_UnlocksAroundSha256_AndRejectsMultiDotReservedNames()
     {
         string godotRoot = FindGodotRoot();
-        string queueSrc = File.ReadAllText(Path.Combine(godotRoot, "presentation", "ImportStagingQueue.cs"));
+        string queueSrc = string.Join("\n", Directory.GetFiles(Path.Combine(godotRoot, "presentation"), "ImportStagingQueue*.cs").OrderBy(p => p, StringComparer.Ordinal).Select(File.ReadAllText));
 
         Assert.Contains("public const int MaxPendingBatches = 16;", queueSrc, StringComparison.Ordinal);
         Assert.Contains("public const long MaxTotalStagingBytes = 1024L * 1024L * 1024L;", queueSrc, StringComparison.Ordinal);
@@ -343,7 +344,7 @@ public sealed class LanAndStagingSecurityTests
         Assert.Contains("ImportStagingQueue.TryCheckDiskSpace", serverSrc, StringComparison.Ordinal);
         Assert.Contains("Environment.TickCount64", serverSrc, StringComparison.Ordinal);
 
-        string stagingSrc = File.ReadAllText(Path.Combine(presDir, "ImportStagingQueue.cs"));
+        string stagingSrc = string.Join("\n", Directory.GetFiles(presDir, "ImportStagingQueue*.cs").OrderBy(p => p, StringComparer.Ordinal).Select(File.ReadAllText));
         Assert.Contains("RootLedgerState", stagingSrc, StringComparison.Ordinal);
         Assert.Contains("BatchLeaseState", stagingSrc, StringComparison.Ordinal);
         Assert.Contains("StagingOperationResult", stagingSrc, StringComparison.Ordinal);
@@ -406,7 +407,7 @@ public sealed class LanAndStagingSecurityTests
         Assert.Contains("x-upload-token", redactorSrc, StringComparison.Ordinal);
         Assert.Contains("x-pairing-pin", redactorSrc, StringComparison.Ordinal);
 
-        string stagingSrc = File.ReadAllText(Path.Combine(godotRoot, "presentation", "ImportStagingQueue.cs"));
+        string stagingSrc = string.Join("\n", Directory.GetFiles(Path.Combine(godotRoot, "presentation"), "ImportStagingQueue*.cs").OrderBy(p => p, StringComparer.Ordinal).Select(File.ReadAllText));
         Assert.Contains("HasReparsePointInsideRoot(canonicalRoot, batchDir)", stagingSrc, StringComparison.Ordinal);
 
         string bridgeSrc = File.ReadAllText(Path.Combine(godotRoot, "presentation", "ModVfsBridge.cs"));
@@ -708,7 +709,7 @@ public sealed class LanAndStagingSecurityTests
 
         // Staging queue unlocks StageBytes/CleanupOrphanStagingDirs, tracks StagedBytes separately from ReservedBytes,
         // and caches SHA-256 by (Length, LastWriteTimeUtc.Ticks).
-        string stagingSrc = File.ReadAllText(Path.Combine(presDir, "ImportStagingQueue.cs"));
+        string stagingSrc = string.Join("\n", Directory.GetFiles(presDir, "ImportStagingQueue*.cs").OrderBy(p => p, StringComparer.Ordinal).Select(File.ReadAllText));
         Assert.Contains("public long StagedBytes;", stagingSrc, StringComparison.Ordinal);
         Assert.Contains("DeletingBatchIds", stagingSrc, StringComparison.Ordinal);
         Assert.Contains("FileSha256Cache.TryGet", stagingSrc, StringComparison.Ordinal);

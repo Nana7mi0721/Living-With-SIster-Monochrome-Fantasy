@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text.RegularExpressions;
 using Lwsmf.Core;
 using Xunit;
@@ -156,7 +157,7 @@ public sealed class RedactionAndBridgeTests
         Assert.Contains("PathRedactor.Redact(error.Message)", mediaPak, StringComparison.Ordinal);
         Assert.Contains("PathRedactor.Redact(error)", mediaPak, StringComparison.Ordinal);
 
-        string stagingQueue = File.ReadAllText(Path.Combine(presDir, "ImportStagingQueue.cs"));
+        string stagingQueue = string.Join("\n", Directory.GetFiles(presDir, "ImportStagingQueue*.cs").OrderBy(p => p, StringComparer.Ordinal).Select(File.ReadAllText));
         Assert.Contains("PathRedactor.Redact($\"读取暂存队列索引失败，已取消确认清理: {ex.Message}\")", stagingQueue, StringComparison.Ordinal);
         Assert.Contains("PathRedactor.Redact($\"读取暂存队列索引失败，跳过本次孤儿目录清理: {ex.Message}\")", stagingQueue, StringComparison.Ordinal);
         Assert.Contains("PathRedactor.Redact($\"写入暂存队列索引失败: {ex.Message}\")", stagingQueue, StringComparison.Ordinal);
@@ -212,7 +213,7 @@ public sealed class RedactionAndBridgeTests
         Assert.Contains("catch (InvalidOperationException)", bridgeSrc, StringComparison.Ordinal);
         Assert.Contains("ArgumentException or PlatformNotSupportedException or NotSupportedException", bridgeSrc, StringComparison.Ordinal);
 
-        string stagingSrc = File.ReadAllText(Path.Combine(presDir, "ImportStagingQueue.cs"));
+        string stagingSrc = string.Join("\n", Directory.GetFiles(presDir, "ImportStagingQueue*.cs").OrderBy(p => p, StringComparer.Ordinal).Select(File.ReadAllText));
         Assert.Contains("private const int MaxFileNameUtf8Bytes = 200;", stagingSrc, StringComparison.Ordinal);
         Assert.Contains("TruncateUtf8Runes(", stagingSrc, StringComparison.Ordinal);
         Assert.Contains("Rune.DecodeFromUtf16", stagingSrc, StringComparison.Ordinal);
