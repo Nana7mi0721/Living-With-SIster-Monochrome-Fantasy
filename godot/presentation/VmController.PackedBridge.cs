@@ -296,17 +296,22 @@ public partial class VmController
     /// [4..6]=Sys100..102, [7]=Var357, [8]=HasSaveUi131, [9]=BasicAllDeny.</summary>
     public int[] EndFrameQueryPacked()
     {
-        _endFramePacked[0] = Faulted ? 1 : 0;
-        _endFramePacked[1] = ConsumeOkObserved() ? 1 : 0;
-        _endFramePacked[2] = ConsumeCancelObserved() ? 1 : 0;
-        _endFramePacked[3] = ConsumeWheelObserved() ? 1 : 0;
-        _endFramePacked[4] = Vm.Vars.GetSys(100);
-        _endFramePacked[5] = Vm.Vars.GetSys(101);
-        _endFramePacked[6] = Vm.Vars.GetSys(102);
-        _endFramePacked[7] = Vm.Vars.Get(357);
-        _endFramePacked[8] = Vm.HasSaveUi131 ? 1 : 0;
-        _endFramePacked[9] = unchecked((int)Vm.BasicAllDeny);
+        WriteEndFrameQuery(_endFramePacked);
         return _endFramePacked;
+    }
+
+    internal void WriteEndFrameQuery(Span<int> result)
+    {
+        result[0] = Faulted ? 1 : 0;
+        result[1] = ConsumeOkObserved() ? 1 : 0;
+        result[2] = ConsumeCancelObserved() ? 1 : 0;
+        result[3] = ConsumeWheelObserved() ? 1 : 0;
+        result[4] = Vm.Vars.GetSys(100);
+        result[5] = Vm.Vars.GetSys(101);
+        result[6] = Vm.Vars.GetSys(102);
+        result[7] = Vm.Vars.Get(357);
+        result[8] = Vm.HasSaveUi131 ? 1 : 0;
+        result[9] = unchecked((int)Vm.BasicAllDeny);
     }
 
     public void BeginFrameInput()

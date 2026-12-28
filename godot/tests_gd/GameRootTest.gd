@@ -1038,6 +1038,11 @@ func _ready() -> void:
 	_test_folded_opcode123_eval_and_resync(script, failures)
 	_test_mobile_modal_slider_and_cancel_gestures(failures)
 	_test_display_fps_tiers_pacing_and_low_power_prefs(failures)
+	_test_mobile_viewport_coordinates(script, failures)
+	_test_title_heap_compaction(script, failures)
+	_test_packed_step_parity(script, failures)
+	_test_overlay_dirty_state(script, failures)
+	_test_bedroom_status_prefetch(script, failures)
 	_test_save_thumbnail_lazy_capture_and_async_serialization(script, failures)
 	_test_subframe_visual_interpolation_and_hitboxes(failures)
 	_test_low_power_idle_toggle_and_drawer_behavior(script, failures)
@@ -5301,6 +5306,381 @@ func _test_display_fps_tiers_pacing_and_low_power_prefs(failures: Array[String])
 	android_retry.apply_performance_tier()
 	if retry_stub.calls != [120, 120] or android_retry._last_android_applied_fps != 120:
 		failures.append("subsequent Android apply_performance_tier must retry and cache 120 on success (calls=%s cached=%d)" % [str(retry_stub.calls), android_retry._last_android_applied_fps])
+
+	var previous_cap := Engine.max_fps
+	android_retry.set_preferred_target_fps(60)
+	retry_stub.rates = PackedFloat32Array([60.0, 120.0])
+	for sample in [[60.0, true, 0], [120.0, true, 0], [120.0, false, 60], [60.0, false, 0]]:
+		android_retry.screen_refresh_rate_override_hz = sample[0]
+		retry_stub.next_result = sample[1]
+		var policy := android_retry.apply_performance_tier(true, true)
+		if android_retry.max_supported_refresh_rate_hz() != 120.0 or android_retry.active_refresh_rate_hz() != sample[0] \
+				or retry_stub.calls.back() != 60 or policy.vsync_mode != DisplayServer.VSYNC_ENABLED \
+				or policy.engine_max_fps != sample[2] or Engine.max_fps != sample[2]:
+			failures.append("Android active Hz, native lock and FPS cap %s produced %s" % [sample, policy])
+	for target in [15, 30]:
+		var policy := DisplayAndHotkeyPrefs.compute_frame_pacing_policy(target, 120.0, false, false, false, true)
+		if policy.engine_max_fps != target:
+			failures.append("Android native rate reset must retain the %d fps engine cap" % target)
+	Engine.max_fps = previous_cap
+
+
+func _test_mobile_viewport_coordinates(script: GDScript, failures: Array[String]) -> void:
+	var prefs := DisplayAndHotkeyPrefs.new()
+	var win := Window.new()
+	win.size = Vector2i(3168, 1440)
+	win.content_scale_mode = Window.CONTENT_SCALE_MODE_CANVAS_ITEMS
+	win.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_EXPAND
+	win.content_scale_stretch = Window.CONTENT_SCALE_STRETCH_FRACTIONAL
+	win.content_scale_size = Vector2i(2048, 1152)
+	win.content_scale_factor = 2.0
+	prefs.platform_kind_override = "desktop"
+	prefs.apply_mobile_viewport_scaling(win)
+	if win.content_scale_mode != Window.CONTENT_SCALE_MODE_CANVAS_ITEMS or win.content_scale_factor != 2.0 \
+			or win.content_scale_aspect != Window.CONTENT_SCALE_ASPECT_EXPAND or win.content_scale_size != Vector2i(2048, 1152):
+		failures.append("desktop scaling must preserve the window's canvas, aspect, resolution and scale")
+	prefs.platform_kind_override = "android"
+	win.content_scale_mode = Window.CONTENT_SCALE_MODE_VIEWPORT
+	prefs.apply_mobile_viewport_scaling(win)
+	add_child(win)
+	var base := Vector2i(1024, 576)
+	if win.content_scale_mode != Window.CONTENT_SCALE_MODE_CANVAS_ITEMS or win.content_scale_factor != 1.0 \
+			or win.content_scale_aspect != Window.CONTENT_SCALE_ASPECT_KEEP or win.content_scale_size != base \
+			or win.get_visible_rect().size != Vector2(base):
+		failures.append("mobile text and input must use the 1024x576 design rect")
+	var transform := win.get_final_transform()
+	if not (transform * Vector2.ZERO).is_equal_approx(Vector2(304, 0)) \
+			or not (transform * Vector2(base)).is_equal_approx(Vector2(2864, 1440)):
+		failures.append("mobile aspect fit must preserve the centered 2560x1440 screen region")
+	var insets := DisplayAndHotkeyPrefs.safe_area_insets(win.size, Rect2i(254, 25, 2560, 1365), base)
+	if insets != {"left": 0.0, "top": 10.0, "right": 20.0, "bottom": 20.0}:
+		failures.append("display cutouts must first exclude pillarboxes, then scale to design units: %s" % insets)
+	for size in [base, Vector2i(2560, 1440)]:
+		var capture := Image.create(size.x, size.y, false, Image.FORMAT_RGBA8)
+		if script.crop_image_to_content_rect(capture, transform) != capture:
+			failures.append("a viewport capture must not crop out the screen bars a second time")
+	var router := InputRouter.new()
+	win.add_child(router)
+	var touch := InputEventScreenTouch.new()
+	touch.pressed = true
+	touch.position = Vector2(2700, 1290)
+	win.push_input(touch, false)
+	if not router.hover_position.is_equal_approx(Vector2(958.4, 516)):
+		failures.append("physical status tap must reach the logical button without extra scaling")
+	touch.pressed = false
+	win.push_input(touch, false)
+	var stage := PictureStage.new()
+	win.add_child(stage)
+	prefs.setup_mobile_scene(stage)
+	var scene := stage.layer(PictureStage.LAYER_MAP).get_viewport() as SubViewport
+	if scene == null or scene.size != base or not scene.gui_disable_input:
+		failures.append("mobile map and scene must use a 1024x576 render target without input")
+	stage.set_defer_render(true)
+	for slot in [6200, 150, 318, 90]:
+		stage.draw_picture(slot, 0, "<SQUARE>", "", [0, 20, 20, 1, 255, 0, 0, 100, 0], 0, 3)
+	stage.set_defer_render(false)
+	if stage.picture_node(150).get_viewport() != scene or stage.picture_node(90).get_index() >= stage.picture_node(150).get_index() \
+			or stage.picture_node(318).get_viewport() != win or stage.picture_node(6200).get_viewport() != win \
+			or stage.picture_node(318).get_index() >= stage.picture_node(6200).get_index():
+		failures.append("scene art and native HUD must preserve slot order on both sides of the split")
+	for row in 4:
+		var center := Vector2(512, 110 + 108 * row)
+		stage.draw_picture(12050 + 20 * row, 0, "<SQUARE>", "", [0, 520, 80, 1, 255, center.x, center.y, 100, 0], 1, 3)
+		touch.position = transform * center
+		touch.pressed = true
+		win.push_input(touch, false)
+		if GameSaveUiHitHelper.save_load_hit_slot(stage, router.hover_position) != row:
+			failures.append("physical touch missed logical save row %d" % row)
+		touch.pressed = false
+		win.push_input(touch, false)
+	win.free()
+
+
+class HeapCompactionProbe extends RefCounted:
+	var calls := 0
+
+	func CompactManagedHeap() -> void:
+		calls += 1
+
+
+func _test_title_heap_compaction(script: GDScript, failures: Array[String]) -> void:
+	var root = script.new()
+	add_child(root)
+	root._prefs.platform_kind_override = "desktop"
+	root._on_title_first_frame_idle()
+	if root._settings_ux._boot_heap_compacted:
+		failures.append("desktop startup must not compact the Android heap")
+	root._prefs.platform_kind_override = "android"
+	var splash := Control.new()
+	root.add_child(splash)
+	root._boot_splash = splash
+	root._on_title_first_frame_idle()
+	root._boot_splash = null
+	root._boot_splash_fading = splash
+	if root._settings_ux._boot_heap_compacted:
+		failures.append("title heap compaction must wait for the splash to leave the tree")
+	splash.free()
+	if not root._settings_ux._boot_heap_compacted:
+		failures.append("title heap compaction must run after the splash finishes fading")
+	var probe := HeapCompactionProbe.new()
+	root._settings_ux.compact_title_heap(probe, "title")
+	if probe.calls != 0:
+		failures.append("re-entering title must not rearm post-boot compaction")
+	var helper := GameSettingsAndUxHelper.new()
+	for phase in ["boot", "bedroom", "failed"]:
+		helper.compact_title_heap(probe, phase)
+	if probe.calls != 0:
+		failures.append("compaction must not run before title or during gameplay")
+	helper.compact_title_heap(probe, "title")
+	helper.compact_title_heap(probe, "title")
+	if probe.calls != 1:
+		failures.append("the first stable title must compact exactly once")
+	root.free()
+
+
+func _test_packed_step_parity(script: GDScript, failures: Array[String]) -> void:
+	var fast = script.new()
+	var split = script.new()
+	add_child(fast)
+	add_child(split)
+	fast._profile_enabled = false
+	split._profile_enabled = true
+	if not fast._use_packed_vm_bridge or not fast._use_packed_key_eval:
+		failures.append("the production frame loop must enable packed key evaluation")
+	for frame in 32:
+		for root in [fast, split]:
+			root.router.hover_position = Vector2(200 + frame, 220)
+			root.router.mouse_seen = true
+			if frame == 10:
+				root.router.trigger_action_pulse()
+			root.advance_frame()
+		if fast.frames != frame + 1 or fast.frames != split.frames or fast.phase != split.phase \
+				or fast.faulted or split.faulted or fast.router.held_mask(true) != split.router.held_mask(true) \
+				or fast.stage.picture_snapshots() != split.stage.picture_snapshots() \
+				or fast.stage._states != split.stage._states or fast.stage._defer_render_depth != 0:
+			failures.append("combined and profiled frame presentation diverged at frame %d" % frame)
+			break
+	if not fast.PROF.is_empty() or not split.PROF.has("stage_tick"):
+		failures.append("profiling must retain separate VM, picture and stage timings")
+	for root in [fast, split]:
+		root.vm.StopAll()
+		root.vm.SetSys(100, 31)
+		root.vm.SetSys(101, 42)
+		root.vm.SetSys(102, 53)
+		root.vm.SetVar(357, 64)
+		root.vm.StartEvent(131)
+	for mask in [0, InputRouter.MASK_OK, InputRouter.MASK_CANCEL]:
+		var packed: PackedInt32Array = fast.session.StepFramePacked(512, 230, true, false, false, -1, -1, mask, false, false, false)
+		split.vm.BeginFrameInputWithKeyStatePacked(512, 230, true, false, false, -1, -1, mask, false, false, false)
+		split.session.AdvanceFrame()
+		var query: PackedInt32Array = split.vm.EndFrameQueryPacked()
+		var summary: PackedInt32Array = split.session.EndFrameSessionPacked()
+		if packed.size() != 16 or packed.slice(0, 10) != query or packed.slice(10, 14) != summary \
+				or packed[14] != 0 or packed[15] != 0 or packed[10] != fast.session.Frames:
+			failures.append("packed input observations, audio, save UI, deny mask and session must match both legacy queries")
+		if fast.vm.ConsumeOkObserved() or fast.vm.ConsumeCancelObserved() or fast.vm.ConsumeWheelObserved():
+			failures.append("packed observations must be consumed exactly once")
+	fast.free()
+	split.free()
+
+
+class OverlaySyncProbe extends PlayOverlays:
+	var updates := Vector3i.ZERO
+
+	func update_save_page_bar(visible_flag: bool, in_title: bool, can_quick: bool = false) -> void:
+		updates.x += 1
+		super.update_save_page_bar(visible_flag, in_title, can_quick)
+
+	func update_drawer_state(in_title: bool, can_quick: bool, perf_label: String, scale_label: String,
+			tab_context: Variant = "hidden", auto_read_enabled: bool = false, auto_speed_label: String = "中",
+			gamepad_swap: bool = false, gamepad_sens_label: String = "1.0x", low_power_label: String = "关") -> void:
+		updates.y += 1
+		super.update_drawer_state(in_title, can_quick, perf_label, scale_label, tab_context, auto_read_enabled,
+			auto_speed_label, gamepad_swap, gamepad_sens_label, low_power_label)
+
+	func sync_bg_resume_banner_visibility(allow_visible: bool) -> void:
+		updates.z += 1
+		super.sync_bg_resume_banner_visibility(allow_visible)
+
+
+func _test_overlay_dirty_state(script: GDScript, failures: Array[String]) -> void:
+	var root = script.new()
+	add_child(root)
+	var original: PlayOverlays = root.overlays
+	var probe := OverlaySyncProbe.new()
+	root.add_child(probe)
+	root.overlays = probe
+	probe.set_touch_ui_enabled(true)
+	probe.show_bg_resume_banner()
+	root._sync_mobile_and_overlay_state(0.0)
+	for i in 30:
+		root._sync_mobile_and_overlay_state(root.STEP)
+	root._sync_mobile_and_overlay_state(0.0)
+	if probe.updates != Vector3i.ONE or not probe.bg_resume_banner_visible():
+		failures.append("static frames must skip all three overlay updates")
+	probe.open_drawer()
+	root._sync_mobile_and_overlay_state(0.0)
+	if not root.router.sidebar_open_hint or not root.router.modal_open_hint or probe.bg_resume_banner_visible():
+		failures.append("opening the drawer must immediately update router hints and hide resume")
+	probe.close_drawer()
+	root._sync_mobile_and_overlay_state(0.0)
+	if not probe.bg_resume_banner_visible() or root.router.modal_open_hint:
+		failures.append("closing the drawer must restore title resume immediately")
+	root.phase = "bedroom"
+	root._sync_mobile_and_overlay_state(0.0)
+	if probe.bg_resume_banner_visible() or probe._drawer_quicksave_btn.disabled:
+		failures.append("entering gameplay must hide resume and enable quick save")
+	root.user_auto_read_enabled = true
+	root._sync_mobile_and_overlay_state(0.0)
+	if not probe._drawer_view._last_auto_read_enabled:
+		failures.append("auto read must invalidate the drawer even if the phase is unchanged")
+	var prefs: DisplayAndHotkeyPrefs = root._prefs
+	for key in ["auto_read_speed", "scale_mode_idx", "preferred_target_fps", "gamepad_swap_confirm_cancel",
+			"gamepad_cursor_sensitivity", "low_power_idle_throttle"]:
+		var before := probe.updates
+		match key:
+			"auto_read_speed", "scale_mode_idx": prefs.set(key, (int(prefs.get(key)) + 1) % 3)
+			"preferred_target_fps": prefs.set(key, 30 if prefs.effective_target_fps() != 30 else 60)
+			"gamepad_cursor_sensitivity": prefs.set(key, 1.5 if prefs.gamepad_cursor_sensitivity != 1.5 else 1.0)
+			_: prefs.set(key, not prefs.get(key))
+		root._sync_mobile_and_overlay_state(0.0)
+		root._sync_mobile_and_overlay_state(0.0)
+		if probe.updates != before + Vector3i.ONE:
+			failures.append("preference %s must refresh the overlay exactly once" % key)
+	if probe._drawer_view._last_perf_label != prefs.perf_label() or probe._drawer_view._last_scale_label != prefs.scaling_mode_name() \
+			or probe._drawer_view._last_gamepad_sens_label != prefs.gamepad_sensitivity_label() \
+			or probe._drawer_view._last_auto_speed_label != prefs.auto_read_speed_label() \
+			or probe._drawer_view._last_low_power_label != prefs.low_power_idle_label():
+		failures.append("drawer labels must reflect current preferences")
+	root.vm.StartEvent(131)
+	root.stage.draw_picture(12050, 0, "<SQUARE>", "", [0, 200, 80, 1, 255, 512, 230, 100, 0], 1, 3)
+	root._sync_mobile_and_overlay_state(0.0)
+	if not root.router.touch_scroll_enabled or not probe._save_bar_root.visible or probe._drawer_view._last_tab_context != "save":
+		failures.append("entering the save grid must expose the page bar and save tab")
+	root._transition_frames = 1
+	root._sync_mobile_and_overlay_state(0.0)
+	if not probe._save_bar_quicksave_btn.disabled:
+		failures.append("a transition must disable quick actions without a phase change")
+	root._transition_frames = 0
+	root.faulted = true
+	root._sync_mobile_and_overlay_state(0.0)
+	root.faulted = false
+	root._sync_mobile_and_overlay_state(0.0)
+	if probe._save_bar_quicksave_btn.disabled:
+		failures.append("clearing a fault must restore quick actions on the next sync")
+	root.overlays = original
+	root.free()
+
+
+class BedroomPrefetchProbe extends AssetDB:
+	var requested: Array[String] = []
+	var cached: Array[String] = []
+	var missing := ""
+	var capacity := 0
+	var uploads := Vector2i.ZERO
+
+	func has_cached(logical: String, _kind: String = "any") -> bool:
+		return cached.has(logical)
+
+	func has_texture_candidate(logical: String) -> bool:
+		return logical != missing
+
+	func prefetch_texture_async(logical: String) -> void:
+		requested.append(logical)
+
+	func prefetch_audio_async(_logical: String) -> void:
+		pass
+
+	func can_accept_prefetch() -> bool:
+		return requested.size() < capacity
+
+	func has_ready_prefetches() -> bool:
+		return true
+
+	func commit_ready_prefetches_budgeted(max_items: int = 4, budget_usec: int = 0) -> int:
+		uploads = Vector2i(max_items, budget_usec)
+		return 0
+
+
+func _test_bedroom_status_prefetch(script: GDScript, failures: Array[String]) -> void:
+	var root = script.new()
+	add_child(root)
+	var original: AssetDB = root.assets
+	var probe := BedroomPrefetchProbe.new(AssetDB.fallback_root())
+	root.assets = probe
+	root.phase = "bedroom"
+	root.vm.SetVar(44, 6)
+	root.vm.SetVar(4, 12)
+	root._prefs.platform_kind_override = "desktop"
+	root._prefetch_map_scene_textures(1005)
+	if not root._idle_prefetch_queue.is_empty():
+		failures.append("daytime desktop loads must not queue mobile status textures")
+	root._prefs.platform_kind_override = "android"
+	var expected: Array[String] = ["Picture/status_02.png"]
+	var skills := {"a": range(1, 16), "b": range(1, 6), "c": [1, 2, 3, 4, 6],
+		"d": [1, 4, 5, 6, 7, 8, 10, 12, 14, 19, 20], "e": [1]}
+	for group in skills:
+		for number in skills[group]:
+			expected.append("Picture/skill_%s_%02d.png" % [group, number])
+	for hour in [12, 19, 23, 2]:
+		root._idle_prefetch_queue.clear()
+		root.vm.SetVar(4, hour)
+		root._prefetch_map_scene_textures(1005)
+		root._prefetch_map_scene_textures(1005)
+		var night: bool = hour >= 22 or hour < 6
+		var queued: Array = root._idle_prefetch_queue
+		if queued.slice(0, expected.size()) != expected or queued.size() != (61 if night else 38) \
+				or queued.has("hscene/h_frame.png") != night:
+			failures.append("bedroom status and late-night texture queue must be bounded and unique at hour %d" % hour)
+	root._prefetch_map_scene_textures(1006)
+	if not root._idle_prefetch_queue.is_empty():
+		failures.append("leaving the bedroom must discard unneeded status work")
+	root.vm.SetVar(4, 17)
+	root.vm.SetVar(44, 0)
+	probe.cached.append("Picture/skill_a_01.png")
+	probe.missing = "Picture/skill_d_20.png"
+	root._prefetch_map_scene_textures(1005)
+	probe.requested.clear()
+	if root._idle_prefetch_queue.front() != "Picture/status_01.png" or root._idle_prefetch_queue.size() != 36 \
+			or root._idle_prefetch_queue.has(probe.cached[0]) or root._idle_prefetch_queue.has(probe.missing):
+		failures.append("the alternate status panel must skip cached and missing skills")
+	root._pump_idle_asset_prefetches()
+	if not probe.requested.is_empty() or root._idle_prefetch_queue.size() != 36:
+		failures.append("a full worker pool must preserve queued status textures")
+	probe.capacity = 100
+	root._app_paused = true
+	root._pump_idle_asset_prefetches()
+	root._app_paused = false
+	root._transition_frames = 1
+	root._pump_idle_asset_prefetches()
+	root._transition_frames = 0
+	if not probe.requested.is_empty():
+		failures.append("paused and transitioning frames must not dispatch speculative decodes")
+	root._pump_idle_asset_prefetches()
+	if probe.requested.size() != 4 or root._idle_prefetch_queue.size() != 32 or probe.uploads != Vector2i(2, 2000):
+		failures.append("idle status work must retain the worker and frame upload budgets")
+	root._idle_prefetch_queue.clear()
+	probe.uploads = Vector2i.ZERO
+	root.open_backlog()
+	root._pump_idle_asset_prefetches()
+	root.close_backlog()
+	root.overlays.open_save_confirm(1, Vector2.ZERO, false, true, true)
+	root._pump_save_slot_prefetch()
+	root.overlays.close_non_fault_modals()
+	root.stage.draw_picture(12000, 0, "<SQUARE>", "", [0, 100, 80, 1, 255, 0, 0, 100, 0], 0, 3)
+	root._pump_idle_asset_prefetches()
+	root.stage.clear_pictures()
+	for panel in ["Picture/status_01.png", "Picture/status_02.png"]:
+		root.stage.draw_picture(150, 0, panel, "", [0, 1, 1, 1, 255, 0, 0, 100, 0], 0, 0)
+		root._pump_idle_asset_prefetches()
+	if probe.uploads != Vector2i.ZERO:
+		failures.append("modal, system and status UI must pause worker uploads after the queue drains")
+	root.stage.clear_pictures()
+	root._pump_idle_asset_prefetches()
+	if probe.uploads != Vector2i(2, 2000):
+		failures.append("pending worker uploads must resume on the next idle frame without new requests")
+	root.assets = original
+	root.free()
 
 
 func _test_save_thumbnail_lazy_capture_and_async_serialization(script: GDScript, failures: Array[String]) -> void:

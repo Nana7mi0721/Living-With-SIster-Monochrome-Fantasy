@@ -26,6 +26,7 @@ const LAYER_CHOICE_TEXT := 41
 const LAYER_CURSOR := 50
 const SCREEN_TINT_UI_PICTURE_Z := 3
 const HUD_TOP_SLOT_MIN := 6000
+const STATUS_TEXT_SLOT_MIN := 300
 
 const BAND_ORDER: Array[int] = [
 	LAYER_MAP,
@@ -46,6 +47,7 @@ const SAVE_ARROW_SLOTS: Array[int] = [12004, 12005]
 const SAVE_ARROW_FILES: Array[String] = ["<TRI-LEFT>", "<TRI-RIGHT>"]
 
 var assets: AssetDB
+var scene_pictures: Control
 var layers: Dictionary = {}
 var _screen_tint_overlay: ColorRect
 var _text_layout := _PictureTextLayout.new()
@@ -447,9 +449,7 @@ func set_defer_render(defer: bool) -> void:
 func flush_renders() -> void:
 	if _dirty_band_sort and not _defer_band_sort:
 		_dirty_band_sort = false
-		var band := layer(LAYER_SCENE_PICTURE)
-		if band != null and is_instance_valid(band):
-			_sort_band_by_number(band)
+		_sort_picture_bands()
 	if _dirty_render_slots.is_empty():
 		return
 	var slots := _dirty_render_slots.keys()
@@ -576,10 +576,8 @@ func draw_picture(number: int, action: int, file: String, text: String, args: Ar
 	if node == null:
 		push_warning("draw_picture %d produced no node kind=%d action=%d" % [number, kind, action])
 		return null
-	var band := layer(LAYER_SCENE_PICTURE)
-	if band == null or not is_instance_valid(band):
-		push_warning("draw_picture %d band missing (layers=%d)" % [number, layers.size()])
-		return null
+	# All slots above the status text must share its surface for paint order.
+	var band := scene_pictures if scene_pictures != null and number < STATUS_TEXT_SLOT_MIN else layer(LAYER_SCENE_PICTURE)
 	if _defer_band_sort:
 		band.add_child(node)
 	elif _defer_render:
@@ -830,7 +828,7 @@ func foreground_slot_signature() -> PackedInt32Array:
 	keys.sort()
 	for raw_num in keys:
 		var number := int(raw_num)
-		if _is_hud_tint_ui_slot(number):
+		if _PictureSlotTrimHelper.is_hud_tint_ui_slot(number):
 			continue
 		var st: Dictionary = _states.get(number, {})
 		if bool(st.get("hidden", false)) or bool(st.get("erase_after", false)):
@@ -879,6 +877,12 @@ func _insert_picture_sorted(band: Control, node: Control, number: int) -> void:
 	band.add_child(node)
 	if target_index < band.get_child_count() - 1:
 		band.move_child(node, target_index)
+
+
+func _sort_picture_bands() -> void:
+	if scene_pictures != null:
+		_sort_band_by_number(scene_pictures)
+	_sort_band_by_number(layer(LAYER_SCENE_PICTURE))
 
 
 func _sort_band_by_number(band: Control) -> void:
@@ -1928,10 +1932,6 @@ func has_visible_hit_in_slots(slots: Array[int], point: Vector2) -> bool:
 	return false
 
 
-static func _is_hud_tint_ui_slot(number: int) -> bool:
-	return _PictureSlotTrimHelper.is_hud_tint_ui_slot(number)
-
-
 static func _is_screen_tint_ui(number: int) -> bool:
 	return _PictureSlotTrimHelper.is_screen_tint_ui(number)
 
@@ -2219,9 +2219,8 @@ func restore_pictures(entries: Array) -> void:
 	var t2 := Time.get_ticks_usec() if _profile_enabled else 0
 	_restoring_snapshot = false
 	_defer_band_sort = false
-	var band := layer(LAYER_SCENE_PICTURE)
-	if band != null and is_instance_valid(band) and not entries.is_empty():
-		_sort_band_by_number(band)
+	if not entries.is_empty():
+		_sort_picture_bands()
 	var t3 := Time.get_ticks_usec() if _profile_enabled else 0
 	set_defer_render(false)
 	var t4 := Time.get_ticks_usec() if _profile_enabled else 0

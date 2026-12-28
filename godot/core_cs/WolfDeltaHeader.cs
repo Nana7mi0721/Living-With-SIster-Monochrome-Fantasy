@@ -32,6 +32,9 @@ public readonly record struct WolfDeltaHeader(
     public static bool HasMagic(ReadOnlySpan<byte> payload) =>
         payload.Length >= Magic.Length && payload[..Magic.Length].SequenceEqual(Magic);
 
+    internal static bool AllowsDelta(int ancestors, int baseDepth = 0) =>
+        ancestors + 1 + baseDepth <= MaxDeltaDepth;
+
     public static bool TryParse(
         ReadOnlySpan<byte> payload,
         out WolfDeltaHeader header,

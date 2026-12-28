@@ -22,6 +22,77 @@ var touch_mode_before_joypad := false
 var gamepad_screen_keep_on := false
 var mobile_platform_override := -1
 var retail_master_pct := 100
+var _boot_heap_compacted := false
+var _overlay_owner: PlayOverlays
+var _overlay_phase := ""
+var _save_ui := false
+var _modal_open := false
+var _drawer_open := false
+var _drawer_tab := ""
+var _can_quick := false
+var _faulted := false
+var _banner_visible := false
+var _cg_hidden := false
+var _touch_ui := false
+var _auto_read := false
+var _auto_speed := 0
+var _target_fps := 0
+var _scale_mode := 0
+var _swap_buttons := false
+var _cursor_sensitivity := 0.0
+var _low_power := false
+
+
+func compact_title_heap(session: Object, phase: String) -> void:
+	if _boot_heap_compacted or phase != "title" or session == null:
+		return
+	_boot_heap_compacted = true
+	session.CompactManagedHeap()
+
+
+func sync_overlays(
+		overlays: PlayOverlays, prefs: _DisplayAndHotkeyPrefs, phase: String,
+		save_ui: bool, modal: bool, can_quick: bool, tab: String, auto_read: bool, faulted: bool
+	) -> void:
+	var fps := prefs.effective_target_fps()
+	var drawer_open := overlays.drawer_open()
+	var cg_hidden := overlays.cg_ui_hidden()
+	# A lazily built drawer or save bar can invalidate its own state between frames.
+	if _overlay_owner == overlays and _overlay_phase == phase and _save_ui == save_ui \
+			and _modal_open == modal and _drawer_open == drawer_open and _drawer_tab == tab \
+			and _can_quick == can_quick and _faulted == faulted and _cg_hidden == cg_hidden \
+			and _touch_ui == overlays._touch_ui_enabled and _auto_read == auto_read \
+			and _auto_speed == prefs.auto_read_speed and _target_fps == fps \
+			and _scale_mode == prefs.scale_mode_idx and _swap_buttons == prefs.gamepad_swap_confirm_cancel \
+			and _cursor_sensitivity == prefs.gamepad_cursor_sensitivity and _low_power == prefs.low_power_idle_throttle \
+			and (overlays._drawer_root == null or overlays._drawer_state_valid) \
+			and (overlays._save_bar_root == null or overlays._save_bar_state_valid) \
+			and _banner_visible == overlays.bg_resume_banner_visible():
+		return
+	_overlay_owner = overlays
+	_overlay_phase = phase
+	_save_ui = save_ui
+	_modal_open = modal
+	_drawer_open = drawer_open
+	_drawer_tab = tab
+	_can_quick = can_quick
+	_faulted = faulted
+	_cg_hidden = cg_hidden
+	_touch_ui = overlays._touch_ui_enabled
+	_auto_read = auto_read
+	_auto_speed = prefs.auto_read_speed
+	_target_fps = fps
+	_scale_mode = prefs.scale_mode_idx
+	_swap_buttons = prefs.gamepad_swap_confirm_cancel
+	_cursor_sensitivity = prefs.gamepad_cursor_sensitivity
+	_low_power = prefs.low_power_idle_throttle
+	var in_title := phase == "title"
+	overlays.update_save_page_bar(save_ui and not modal, in_title, can_quick)
+	overlays.update_drawer_state(in_title, can_quick, prefs.perf_label(), prefs.scaling_mode_name(),
+		tab, auto_read, prefs.auto_read_speed_label(), _swap_buttons, prefs.gamepad_sensitivity_label(),
+		prefs.low_power_idle_label())
+	overlays.sync_bg_resume_banner_visibility(in_title and not save_ui and not faulted)
+	_banner_visible = overlays.bg_resume_banner_visible()
 
 
 func is_mobile_platform() -> bool:

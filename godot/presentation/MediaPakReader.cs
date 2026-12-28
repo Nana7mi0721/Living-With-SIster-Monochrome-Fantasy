@@ -37,8 +37,9 @@ public partial class MediaPakReader : RefCounted
     private const int MobileLargePoolMaxSlots = 1;
     private const int DesktopBaseImageCacheMaxSlots = 4;
     private const long DesktopBaseImageCacheMaxBytes = 8L * 1024 * 1024;
-    private const int MobileBaseImageCacheMaxSlots = 2;
-    private const long MobileBaseImageCacheMaxBytes = 6L * 1024 * 1024;
+    private const int MobileBaseImageCacheMaxSlots = 6;
+    private const long MobileBaseImageCacheMaxBytes = 16L * 1024 * 1024;
+    private static readonly string DeltaDepthError = $"delta chain exceeds maximum depth {WolfDeltaHeader.MaxDeltaDepth}";
     private const ulong MaxIndexBytes = 64UL * 1024 * 1024;
     private const ulong MaxEntryBytes = 256UL * 1024 * 1024;
     private const int MaxDecodedImageDimension = 8192;
@@ -166,6 +167,7 @@ public partial class MediaPakReader : RefCounted
     private sealed class BaseImageCacheEntry
     {
         public string Key = "";
+        public int DeltaDepth;
         public int Width;
         public int Height;
         public uint Crc;
@@ -592,7 +594,7 @@ public partial class MediaPakReader : RefCounted
     /// without mutating <see cref="LastError"/>.
     /// </summary>
     public Image? ReadImage(string name, out string? error) =>
-        ReadImageInternal(name, depth: 0, expectedCrc: null, ancestor0: null, ancestor1: null, ancestor2: null, out _, out error);
+        ReadImageInternal(name, depth: 0, expectedCrc: null, ancestor0: null, ancestor1: null, ancestor2: null, out _, out _, out error);
 
     private static bool MatchesAncestor(string path, string? a0, string? a1, string? a2) =>
         (a0 != null && string.Equals(path, a0, StringComparison.OrdinalIgnoreCase))
@@ -764,12 +766,13 @@ public partial class MediaPakReader : RefCounted
         string? ancestor1,
         string? ancestor2,
         out long entryGeneration,
+        out int resolvedDepth,
         out string? error)
     {
         entryGeneration = 0;
+        resolvedDepth = 0;
         error = null;
         WolfDeltaHeader deltaHeader = default;
-        bool isDelta = false;
         Entry entry;
         Image? patchOrFullImage;
 
@@ -790,9 +793,9 @@ public partial class MediaPakReader : RefCounted
             ReadOnlySpan<byte> span = rented.AsSpan(0, size);
             if (WolfDeltaHeader.HasMagic(span))
             {
-                if (depth >= WolfDeltaHeader.MaxDeltaDepth)
+                if (!WolfDeltaHeader.AllowsDelta(depth))
                 {
-                    error = PathRedactor.Redact($"delta chain exceeds maximum depth {WolfDeltaHeader.MaxDeltaDepth}: {entry.Path}");
+                    error = DeltaDepthError;
                     return null;
                 }
                 if (MatchesAncestor(entry.Path, ancestor0, ancestor1, ancestor2))
@@ -821,16 +824,10 @@ public partial class MediaPakReader : RefCounted
                         $"delta patch size mismatch in {entry.Path}: expected {deltaHeader.PatchWidth}x{deltaHeader.PatchHeight}, got {actualW}x{actualH}");
                     return null;
                 }
-                isDelta = true;
             }
             else
             {
-                patchOrFullImage = DecodeStandardImage(span, Path.GetExtension(entry.Path), entry.Path, out error);
-                if (patchOrFullImage == null)
-                {
-                    return null;
-                }
-                return patchOrFullImage;
+                return DecodeStandardImage(span, Path.GetExtension(entry.Path), entry.Path, out error);
             }
         }
         finally
@@ -838,10 +835,6 @@ public partial class MediaPakReader : RefCounted
             ReturnBuffer(rented);
         }
 
-        if (!isDelta || patchOrFullImage == null)
-        {
-            return null;
-        }
         using Image deltaPatch = patchOrFullImage;
 
         // Resolve delta base strictly inside the open media.pak instance and verify its index CRC-32.
@@ -873,37 +866,26 @@ public partial class MediaPakReader : RefCounted
             return null;
         }
 
-        string? nextA0 = depth == 0 ? entry.Path : ancestor0;
-        string? nextA1 = depth == 1 ? entry.Path : ancestor1;
-        string? nextA2 = depth == 2 ? entry.Path : ancestor2;
-
         string cacheKey = $"{baseEntry.Path}\0{baseEntry.Crc:X8}";
-        CachedBaseLookup lookup = TryGetCachedBaseRgba8(
-            cacheKey,
-            deltaHeader.CanvasWidth,
-            deltaHeader.CanvasHeight,
-            deltaHeader.BaseCrc32,
-            out byte[]? baseRgba8,
-            out int cachedW,
-            out int cachedH);
-
-        if (lookup == CachedBaseLookup.DimensionMismatch)
+        var cached = GetCachedBaseRgba8(cacheKey, deltaHeader, depth, out error);
+        if (error != null) return null;
+        byte[] baseRgba8;
+        if (cached != null)
         {
-            error = PathRedactor.Redact(
-                $"cached delta base size mismatch for {entry.Path}: expected {deltaHeader.CanvasWidth}x{deltaHeader.CanvasHeight}, got {cachedW}x{cachedH}");
-            return null;
+            resolvedDepth = cached.DeltaDepth + 1;
+            baseRgba8 = cached.Rgba8Data;
         }
-
-        if (lookup == CachedBaseLookup.Miss)
+        else
         {
             Image? decodedBase = ReadImageInternal(
                 baseEntry.Path,
                 depth + 1,
                 deltaHeader.BaseCrc32,
-                nextA0,
-                nextA1,
-                nextA2,
+                depth == 0 ? entry.Path : ancestor0,
+                depth == 1 ? entry.Path : ancestor1,
+                depth == 2 ? entry.Path : ancestor2,
                 out long baseGeneration,
+                out int baseDepth,
                 out error);
             if (decodedBase == null)
             {
@@ -920,6 +902,7 @@ public partial class MediaPakReader : RefCounted
                 return null;
             }
 
+            resolvedDepth = baseDepth + 1;
             long rgba8Bytes = (long)deltaHeader.CanvasWidth * deltaHeader.CanvasHeight * 4L;
             bool canCache = _baseImageCacheMaxSlots > 0
                 && _baseImageCacheMaxBytes > 0
@@ -941,6 +924,7 @@ public partial class MediaPakReader : RefCounted
                 deltaHeader.CanvasWidth,
                 deltaHeader.CanvasHeight,
                 deltaHeader.BaseCrc32,
+                baseDepth,
                 extracted,
                 baseGeneration);
 
@@ -959,12 +943,6 @@ public partial class MediaPakReader : RefCounted
             }
 
             decodedBase.Dispose();
-        }
-
-        if (baseRgba8 == null)
-        {
-            error = PathRedactor.Redact($"delta base cache returned empty buffer for {entry.Path}");
-            return null;
         }
 
         if (deltaHeader.Mode == WolfDeltaHeader.ModeRectPatchOverBase)
@@ -1291,45 +1269,34 @@ public partial class MediaPakReader : RefCounted
         return image;
     }
 
-    private enum CachedBaseLookup
+    private BaseImageCacheEntry? GetCachedBaseRgba8(
+        string cacheKey, in WolfDeltaHeader header, int depth, out string? error)
     {
-        Miss,
-        Hit,
-        DimensionMismatch
-    }
-
-    private CachedBaseLookup TryGetCachedBaseRgba8(
-        string cacheKey,
-        int expectedWidth,
-        int expectedHeight,
-        uint expectedCrc,
-        out byte[]? rgba8Data,
-        out int actualWidth,
-        out int actualHeight)
-    {
-        rgba8Data = null;
-        actualWidth = 0;
-        actualHeight = 0;
+        error = null;
         if (_baseImageCacheMaxSlots <= 0 || _baseImageCacheMaxBytes <= 0)
-            return CachedBaseLookup.Miss;
+            return null;
 
         lock (_baseCacheGate)
         {
             if (!_baseImageMap.TryGetValue(cacheKey, out LinkedListNode<BaseImageCacheEntry>? node))
-                return CachedBaseLookup.Miss;
+                return null;
 
             BaseImageCacheEntry entry = node.Value;
-            if (entry.Width != expectedWidth || entry.Height != expectedHeight || entry.Crc != expectedCrc)
+            if (!WolfDeltaHeader.AllowsDelta(depth, entry.DeltaDepth))
             {
-                actualWidth = entry.Width;
-                actualHeight = entry.Height;
-                return CachedBaseLookup.DimensionMismatch;
+                error = DeltaDepthError;
+                return null;
+            }
+            if (entry.Width != header.CanvasWidth || entry.Height != header.CanvasHeight || entry.Crc != header.BaseCrc32)
+            {
+                error = PathRedactor.Redact(
+                    $"cached delta base size mismatch for {header.BasePath}: expected {header.CanvasWidth}x{header.CanvasHeight}, got {entry.Width}x{entry.Height}");
+                return null;
             }
 
             _baseImageLru.Remove(node);
             _baseImageLru.AddLast(node);
-            rgba8Data = entry.Rgba8Data;
-            return CachedBaseLookup.Hit;
+            return entry;
         }
     }
 
@@ -1338,6 +1305,7 @@ public partial class MediaPakReader : RefCounted
         int width,
         int height,
         uint crc,
+        int deltaDepth,
         byte[] rgba8Data,
         long expectedGeneration)
     {
@@ -1361,6 +1329,7 @@ public partial class MediaPakReader : RefCounted
             var entry = new BaseImageCacheEntry
             {
                 Key = cacheKey,
+                DeltaDepth = deltaDepth,
                 Width = width,
                 Height = height,
                 Crc = crc,

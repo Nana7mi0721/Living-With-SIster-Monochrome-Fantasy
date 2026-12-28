@@ -6,6 +6,8 @@ extends Control
 
 const _AppPaths = preload("res://presentation_gd/AppPaths.gd")
 const _AssetDB = preload("res://presentation_gd/AssetDB.gd")
+const _PictureEffects = preload("res://presentation_gd/PictureEffects.gd")
+const _MessageWindow = preload("res://presentation_gd/MessageWindow.gd")
 
 const STATIC_PATH := "res://assets/boot/splash_static.png"
 const BASE_LOGO_STEM := "logo"
@@ -122,7 +124,49 @@ func _ready() -> void:
 
 	load_retail_textures(null)
 	_sync_reveal_geometry()
+	_warm_up_canvas()
 	set_process(true)
+
+
+func _warm_up_canvas() -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	# A SubViewport needs at least 2x2 pixels. The splash owns it even if freed before drawing.
+	var target := SubViewport.new()
+	target.size = Vector2i(2, 2)
+	target.disable_3d = true
+	target.gui_disable_input = true
+	target.render_target_update_mode = SubViewport.UPDATE_ONCE
+	add_child(target)
+	RenderingServer.frame_post_draw.connect(target.queue_free, CONNECT_ONE_SHOT)
+
+	var pixel := Image.create(1, 1, false, Image.FORMAT_RGBA8)
+	pixel.fill(Color.WHITE)
+	var texture := ImageTexture.create_from_image(pixel)
+	var effects := _PictureEffects.new()
+	for blend in [0, 1, 2, 3]:
+		var picture := TextureRect.new()
+		picture.texture = texture
+		picture.size = Vector2.ONE
+		picture.modulate = Color(0.8, 0.9, 1.0, 0.5)
+		effects.apply_blend(picture, blend)
+		target.add_child(picture)
+
+	var tint := ColorRect.new()
+	tint.size = Vector2.ONE
+	var multiply := CanvasItemMaterial.new()
+	multiply.blend_mode = CanvasItemMaterial.BLEND_MODE_MUL
+	tint.material = multiply
+	target.add_child(tint)
+
+	var bubble := ColorRect.new()
+	bubble.size = Vector2.ONE
+	var shader := Shader.new()
+	shader.code = _MessageWindow.BUBBLE_SDF_SHADER
+	var mask := ShaderMaterial.new()
+	mask.shader = shader
+	bubble.material = mask
+	target.add_child(bubble)
 
 
 ## Dynamically load `SystemFile/logo.{jpg,png,webp}` and `SystemFile/logo2.{jpg,png,webp}` from

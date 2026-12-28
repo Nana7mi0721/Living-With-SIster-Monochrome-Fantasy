@@ -859,8 +859,9 @@ public partial class VmController : Node, IHost, IVmSession
             GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false);
             return;
         }
-        System.Runtime.GCSettings.LargeObjectHeapCompactionMode =
-            System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+        if (!OperatingSystem.IsAndroid() && !OperatingSystem.IsIOS())
+            System.Runtime.GCSettings.LargeObjectHeapCompactionMode =
+                System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
     }
 

@@ -270,7 +270,7 @@ public sealed class MapRuntime
         return null;
     }
 
-    private static int ConditionValue(int raw, SelfVars selfVars, Variables vars)
+    private static int ConditionValue(int raw, SelfVars selfVars, VmVariables vars)
     {
         var magic = Magic.Decode(raw);
         return magic.Kind switch

@@ -14,9 +14,95 @@ public enum Signal
     EndGame
 }
 
+/// <summary>Numeric writes through the VM must invalidate condition caches, including bulk restores.</summary>
+public sealed class VmVariables
+{
+    private readonly EventVm _owner;
+    private readonly Variables _values = new();
+    private int[]? _borrowedGates;
+    private int _borrowedLength;
+
+    internal VmVariables(EventVm owner) => _owner = owner;
+
+    internal Variables RawReadOnly => _values;
+    internal bool HasBorrowedGates => _borrowedGates != null;
+
+    public int Get(int index) => _values.Get(index);
+    public int GetSys(int index) => _values.GetSys(index);
+
+    public void Set(int index, int value)
+    {
+        if ((uint)index < WolfIds.VarPollMax && Get(index) != value) _owner.InvalidateAutoEvents();
+        _values.Set(index, value);
+    }
+
+    public void SetSys(int index, int value)
+    {
+        if ((uint)index < Variables.MaxSlots && GetSys(index) != value) _owner.InvalidateAutoEvents();
+        _values.SetSys(index, value);
+    }
+
+    public void Clear() => Restore(null, null, null, null);
+
+    public void Restore(List<int>? nums, List<string>? strings, List<int>? sysNums, List<string>? sysStrings)
+    {
+        _owner.InvalidateAutoEvents();
+        _values.Restore(nums, strings, sysNums, sysStrings);
+    }
+
+    public long TotalStringChars => _values.TotalStringChars;
+    internal string ClampForExternalBudget(long externalChars, int oldLen, string? value) =>
+        _values.ClampForExternalBudget(externalChars, oldLen, value);
+    public string GetStr(int index) => _values.GetStr(index);
+    public string GetSysStr(int index) => _values.GetSysStr(index);
+    public void SetStr(int index, string value) => _values.SetStr(index, value);
+    public void SetSysStr(int index, string value) => _values.SetSysStr(index, value);
+    public List<int> SnapshotNums() => _values.SnapshotNums();
+    public List<int> SnapshotSysNums() => _values.SnapshotSysNums();
+    public List<string> SnapshotStrings() => _values.SnapshotStrings();
+    public List<string> SnapshotSysStrings() => _values.SnapshotSysStrings();
+    public ReadOnlySpan<int> NumsSpan => _values.NumsSpan;
+    public ReadOnlySpan<int> SysNumsSpan => _values.SysNumsSpan;
+    public ReadOnlySpan<string> StringsSpan => _values.StringsSpan;
+    public ReadOnlySpan<string> SysStringsSpan => _values.SysStringsSpan;
+
+    // Legacy consumers can retain and write through a Variables reference. Compare only
+    // the fixed numeric gate bank in that case, without hashing or walking event headers.
+    public static implicit operator Variables(VmVariables vars)
+    {
+        if (vars._borrowedGates == null)
+        {
+            vars._borrowedGates = new int[WolfIds.VarPollMax];
+            vars.CheckBorrowedGates();
+        }
+        return vars._values;
+    }
+
+    internal void CheckBorrowedGates()
+    {
+        if (_borrowedGates == null) return;
+        var nums = _values.NumsSpan;
+        var gates = nums[..Math.Min(nums.Length, WolfIds.VarPollMax)];
+        if (gates.SequenceEqual(_borrowedGates.AsSpan(0, _borrowedLength))) return;
+        gates.CopyTo(_borrowedGates);
+        _borrowedLength = gates.Length;
+        _owner.InvalidateAutoEvents();
+    }
+}
+
 public sealed partial class EventVm
 {
-    public Variables Vars { get; } = new();
+    public VmVariables Vars { get; }
+    private ulong _stateVersion;
+    public ulong StateVersion
+    {
+        get
+        {
+            Vars.CheckBorrowedGates();
+            return _stateVersion;
+        }
+    }
+    internal void InvalidateAutoEvents() => _stateVersion++;
     public WolfRng Rng { get; } = WolfRng.FromEnvironment();
     public List<Instance> Instances { get; } = new();
     public Dictionary<int, Program> Programs { get; } = new();
@@ -118,6 +204,7 @@ public sealed partial class EventVm
     public void RegisterProgram(Program program)
     {
         Programs[program.Id] = program;
+        InvalidateAutoEvents();
         if (!string.IsNullOrEmpty(program.Title)) _titleToId.TryAdd(program.Title, program.Id);
     }
 
@@ -194,6 +281,7 @@ public sealed partial class EventVm
                 $"Cannot restore instance {inst.Id}: instance limit ({MaxInstances}) reached.");
         }
         Instances.Add(inst);
+        InvalidateAutoEvents();
         if (inst.IsCommonEvent && inst.EventId == GameSpecificPatches.SaveUiCommonEventId) _saveUi131Count++;
         if (inst.Id >= _nextInstanceId) _nextInstanceId = inst.Id + 1;
     }
@@ -239,6 +327,7 @@ public sealed partial class EventVm
             inst.Self.CopyFrom(bank);
         }
         Instances.Add(inst);
+        InvalidateAutoEvents();
         if (inst.IsCommonEvent && program.Id == GameSpecificPatches.SaveUiCommonEventId) _saveUi131Count++;
         return inst;
     }
@@ -389,12 +478,13 @@ public sealed partial class EventVm
 
     public EventVm()
     {
+        Vars = new VmVariables(this);
         _readDbTextDelegate = ReadDbText;
     }
 
     public string Expand(string text, Instance inst)
     {
-        return TextExpander.Expand(text, inst, Vars, _readDbTextDelegate);
+        return TextExpander.Expand(text, inst, Vars.RawReadOnly, _readDbTextDelegate);
     }
 
     /// <summary>Database cell text for \cdb (0 = CData), \sdb (1 = Sys), and \udb (2 = Data) escapes.</summary>
@@ -655,6 +745,7 @@ public sealed partial class EventVm
     private void RemoveInstanceAt(int index)
     {
         Instances.RemoveAt(index);
+        InvalidateAutoEvents();
         if (_iterIndex >= 0 && index <= _iterIndex)
             _iterIndex--;
         if (_iterStart > 0 && index < _iterStart)
@@ -676,6 +767,7 @@ public sealed partial class EventVm
         _runCursor = 0;
         _saveUi131Count = 0;
         Instances.Clear();
+        InvalidateAutoEvents();
         if (_iterIndex >= 0) _iterIndex = -1;
         if (_iterStart >= 0) _iterStart = 0;
     }

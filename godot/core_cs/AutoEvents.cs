@@ -78,6 +78,12 @@ public sealed class AutoEvents
     private readonly Dictionary<int, int> _parallelFirstId = new();
     private readonly Dictionary<int, List<int>> _parallelExtraIds = new();
     private bool _hasExtraParallel;
+    private EventVm? _syncedVm;
+    private ulong _syncedVersion;
+    private int _syncedInstanceCount;
+    private int _syncedRunning;
+    private bool _syncedLoopVisualPainters;
+    internal int FullSyncCount { get; private set; }
 
     private AutoEvents(List<AutoEvent> events)
     {
@@ -144,6 +150,7 @@ public sealed class AutoEvents
     /// <summary>Rebuild the active parallel instance index from live VM coroutines (e.g. after save restore).</summary>
     public void RebindRunning(EventVm vm)
     {
+        _syncedVm = null;
         _running.Clear();
         var instances = vm.Instances;
         for (int i = 0; i < instances.Count; i++)
@@ -159,9 +166,22 @@ public sealed class AutoEvents
 
     public AutoSyncReport Sync(EventVm vm)
     {
+        if (!Enabled)
+        {
+            _syncedVm = null;
+            return new AutoSyncReport { Running = RunningCount(vm) };
+        }
+        if (ReferenceEquals(_syncedVm, vm) && _syncedVersion == vm.StateVersion
+            && _syncedLoopVisualPainters == LoopVisualPainters && _syncedInstanceCount == vm.Instances.Count)
+        {
+            return new AutoSyncReport { Running = _syncedRunning };
+        }
+
+        _syncedVm = null;
+        FullSyncCount++;
+        ulong version = vm.StateVersion;
         int started = 0, stopped = 0;
-        if (!Enabled) return new AutoSyncReport { Running = RunningCount(vm) };
-        CollectInstanceIndex(vm);
+        bool needsRecheck = CollectInstanceIndex(vm);
         for (int i = 0; i < _events.Count; i++)
         {
             var ev = _events[i];
@@ -173,6 +193,12 @@ public sealed class AutoEvents
             bool alive = _liveEventIds.Contains(ev.Id);
             bool before = _latched.TryGetValue(ev.Id, out bool latched) && latched;
             bool suppressed = _suppressedUntilFalse.Contains(ev.Id);
+            // A live coroutine can reach its end or clear its last wait without a variable write.
+            // Missing or rejected painters must also be retried on the next sync.
+            bool replay = LoopVisualPainters
+                ? ev.IsParallel && !suppressed && (ev.ResumeOnLoad || ev.Id != 38)
+                : ev.ResumeOnLoad;
+            needsRecheck |= now && replay;
             bool shouldStart;
             if (LoopVisualPainters)
             {
@@ -185,7 +211,6 @@ public sealed class AutoEvents
                 }
                 else
                 {
-                    bool replay = !suppressed && (ev.ResumeOnLoad || ev.Id != 38);
                     shouldStart = !alive && (replay ? now : (now && !before));
                 }
             }
@@ -247,11 +272,21 @@ public sealed class AutoEvents
             _latched[ev.Id] = now;
         }
         int running = stopped == 0 ? CountTrackedRunningFromIndex() : RunningCount(vm);
+        // Starts/stops can change the instance index while it is being consumed, including descendants.
+        if (!needsRecheck && version == vm.StateVersion)
+        {
+            _syncedVm = vm;
+            _syncedVersion = version;
+            _syncedLoopVisualPainters = LoopVisualPainters;
+            _syncedInstanceCount = vm.Instances.Count;
+            _syncedRunning = running;
+        }
         return new AutoSyncReport { Started = started, Stopped = stopped, Running = running };
     }
 
-    private void CollectInstanceIndex(EventVm vm)
+    private bool CollectInstanceIndex(EventVm vm)
     {
+        bool needsRecheck = false;
         _liveEventIds.Clear();
         _liveInstanceIds.Clear();
         _parallelFirstId.Clear();
@@ -265,6 +300,8 @@ public sealed class AutoEvents
         for (int i = 0; i < instances.Count; i++)
         {
             var inst = instances[i];
+            // A foreground instance can become a parallel orphan without leaving the VM.
+            if (!inst.IsParallel && _rebindEventIds.Contains(inst.EventId)) needsRecheck = true;
             if (!inst.IsCommonEvent) continue;
             _liveInstanceIds.Add(inst.Id);
             if (inst.Pc < inst.Program.Len || inst.Wait.Kind != WaitStateKind.None)
@@ -282,6 +319,7 @@ public sealed class AutoEvents
                 _hasExtraParallel = true;
             }
         }
+        return needsRecheck;
     }
 
     private int CountTrackedRunningFromIndex()

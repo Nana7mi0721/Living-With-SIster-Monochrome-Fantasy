@@ -20,6 +20,7 @@ public partial class GameSessionController : Node
     private string _savePath = "";
     private string _activeSaveProfile = "default";
     private bool _faultReported;
+    private int _bootHeapCompacted;
     private bool _reseedRngOnLoad;
     private bool _deterministicRng;
     private bool _autoBattleCommands;
@@ -80,6 +81,27 @@ public partial class GameSessionController : Node
     public uint BasicAllDeny => _session?.BasicAllDeny ?? 0;
 
     private readonly int[] _endFrameSessionPacked = new int[4];
+    private readonly int[] _stepFramePacked = new int[16];
+
+    /// <summary>
+    /// Borrowed until the next step. Slots 0–9 match EndFrameQueryPacked, 10–13 match
+    /// EndFrameSessionPacked, and 14–15 are reserved. Input observations are consumed once.
+    /// </summary>
+    public int[] StepFramePacked(
+        float pointerX, float pointerY, bool leftPressed, bool rightPressed, bool middlePressed,
+        int wheelNotch, int wallSecond, uint heldMask, bool cgInputBlocked, bool modalReleaseGuard,
+        bool scriptedInput)
+    {
+        if (_vm != null)
+        {
+            _vm.BeginFrameInputWithKeyStatePacked(pointerX, pointerY, leftPressed, rightPressed,
+                middlePressed, wheelNotch, wallSecond, heldMask, cgInputBlocked, modalReleaseGuard, scriptedInput);
+            AdvanceFrame();
+            _vm.WriteEndFrameQuery(_stepFramePacked);
+        }
+        WriteEndFrameSession(_stepFramePacked.AsSpan(10));
+        return _stepFramePacked;
+    }
 
     /// <summary>
     /// Packed end-of-frame session query (reused single-frame borrowed buffer; do not retain across frames):
@@ -88,8 +110,14 @@ public partial class GameSessionController : Node
     /// </summary>
     public int[] EndFrameSessionPacked()
     {
-        _endFrameSessionPacked[0] = _session?.Frames ?? 0;
-        _endFrameSessionPacked[1] = (_session?.Phase ?? "boot") switch
+        WriteEndFrameSession(_endFrameSessionPacked);
+        return _endFrameSessionPacked;
+    }
+
+    private void WriteEndFrameSession(Span<int> result)
+    {
+        result[0] = Frames;
+        result[1] = Phase switch
         {
             "boot" => 0,
             "title" => 1,
@@ -98,9 +126,8 @@ public partial class GameSessionController : Node
             "failed" => 4,
             _ => -1,
         };
-        _endFrameSessionPacked[2] = (_session != null && _session.HasCommonEvent(131)) ? 1 : 0;
-        _endFrameSessionPacked[3] = unchecked((int)(_session?.BasicAllDeny ?? 0u));
-        return _endFrameSessionPacked;
+        result[2] = HasCommonEvent(131) ? 1 : 0;
+        result[3] = unchecked((int)BasicAllDeny);
     }
 
     private const long MaxCrashLogBytes = 512L * 1024L;
@@ -172,6 +199,13 @@ public partial class GameSessionController : Node
         }
     }
 
+    /// <summary>Call after the boot splash fades. Rebuilding a session does not rearm compaction.</summary>
+    public void CompactManagedHeap()
+    {
+        if (Phase != "title" || Interlocked.Exchange(ref _bootHeapCompacted, 1) != 0) return;
+        TrimManagedMemory(aggressive: true);
+    }
+
     public void TrimManagedMemory(bool aggressive = false)
     {
         if (!aggressive)
@@ -184,8 +218,9 @@ public partial class GameSessionController : Node
             return;
         }
 
-        System.Runtime.GCSettings.LargeObjectHeapCompactionMode =
-            System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+        if (!OperatingSystem.IsAndroid() && !OperatingSystem.IsIOS())
+            System.Runtime.GCSettings.LargeObjectHeapCompactionMode =
+                System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
     }
 

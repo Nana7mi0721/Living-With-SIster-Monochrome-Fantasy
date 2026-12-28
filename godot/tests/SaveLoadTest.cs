@@ -1747,9 +1747,9 @@ public partial class SaveLoadTest : Node
             "MediaPakReader must resolve 2 large pool slots on desktop and 1 slot on mobile");
         Check(MediaPakReader.ResolveBaseImageCacheMaxSlots(false) == 4
               && MediaPakReader.ResolveBaseImageCacheMaxBytes(false) == 8L * 1024 * 1024
-              && MediaPakReader.ResolveBaseImageCacheMaxSlots(true) == 2
-              && MediaPakReader.ResolveBaseImageCacheMaxBytes(true) == 6L * 1024 * 1024,
-            "MediaPakReader base LRU must resolve 4 slots / 8 MiB on desktop and 2 slots / 6 MiB on mobile");
+              && MediaPakReader.ResolveBaseImageCacheMaxSlots(true) == 6
+              && MediaPakReader.ResolveBaseImageCacheMaxBytes(true) == 16L * 1024 * 1024,
+            "MediaPakReader base LRU must resolve 4 slots / 8 MiB on desktop and 6 slots / 16 MiB on mobile");
         using (var mobilePak = new MediaPakReader(MediaPakReader.ResolveLargePoolMaxSlots(true)))
         {
             Check(mobilePak.LargeBufferPoolCapacity == 1,
@@ -2048,6 +2048,21 @@ public partial class SaveLoadTest : Node
             ("cg/truncated.png", truncatedDelta),
         ]);
 
+        using (var mobile = new MediaPakReader(MediaPakReader.ResolveLargePoolMaxSlots(true)))
+        {
+            Check(mobile.Open(deltaPakPath), "Mobile delta depth fixture must open");
+            using var cold = mobile.ReadImage("cg/delta_d4.png", out string? coldError);
+            Check(cold == null && coldError == $"delta chain exceeds maximum depth {WolfDeltaHeader.MaxDeltaDepth}",
+                "Cold cache must reject a fourth delta");
+            using var middle = mobile.ReadImage("cg/delta_d2.png");
+            using var limit = mobile.ReadImage("cg/delta_d3.png");
+            Check(middle != null && limit != null && ImagesMatchExact(limit, expectedDepth3)
+                  && mobile.BaseImageCacheCount() == 3, "Warm bases must reconstruct the maximum legal depth");
+            using var warm = mobile.ReadImage("cg/delta_d4.png", out string? warmError);
+            Check(warm == null && warmError == coldError && mobile.BaseImageCacheCount() == 3,
+                "A cached delta chain must reject the same fourth delta without caching its parent");
+        }
+
         using var pak = new MediaPakReader(largePoolMaxSlots: 1, baseImageCacheMaxSlots: 2, baseImageCacheMaxBytes: 64 * 1024);
         Check(pak.Open(deltaPakPath), $"WOLFDLT2 fixture pak must open (err={pak.LastError})");
 
@@ -2077,11 +2092,13 @@ public partial class SaveLoadTest : Node
         Check(reconCross != null && reconCross.GetFormat() == Image.Format.Rgba8 && ImagesMatchExact(reconCross, expectedCross),
             $"WOLFDLT2 cross-format RGB8+RGBA8 blit must match expected pixels (err={pak.LastError})");
         Check(pak.BaseImageCacheCount() == 2,
-            $"Base cache must hold 2 entries up to mobile slot cap (got {pak.BaseImageCacheCount()})");
+            $"Base cache must hold 2 entries up to the fixture slot cap (got {pak.BaseImageCacheCount()})");
 
         using Image? recon3 = pak.ReadImage("cg/delta3.png");
         Check(recon3 != null && pak.BaseImageCacheCount() <= 2,
             $"Base cache must evict LRU entry when exceeding max slots (got {pak.BaseImageCacheCount()})");
+        Check(pak.BaseImageCacheBytes() == (24 * 24 + 16 * 16) * 4,
+            "Two slots must retain the recently reused 24x24 base and the new 16x16 base");
 
         pak.TrimBufferPool();
         Check(pak.BaseImageCacheCount() == 0 && pak.BaseImageCacheBytes() == 0,

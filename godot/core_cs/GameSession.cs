@@ -1684,6 +1684,7 @@ public sealed class GameSession
 
     private void ResetTransientSessionState()
     {
+        _vm.Vm.InvalidateAutoEvents();
         _vm.Vm.ResetInputPermissions();
         _vm.ResetDialogueState();
         _battleWiring.Reset();
@@ -2031,6 +2032,7 @@ public sealed class GameSession
         _vm.Map = null;
         _mapRuntime = null;
         _map = resolvedMap;
+        _vm.Vm.InvalidateAutoEvents();
 
         _ev4HasBedroomRefresh = false;
         _bedroomRefreshAnchors = GameSpecificPatches.TryFindBedroomRefreshAnchors(_map, out var anchors)

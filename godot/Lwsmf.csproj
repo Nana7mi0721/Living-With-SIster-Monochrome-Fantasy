@@ -23,6 +23,9 @@
   <ItemGroup Condition="'$(GodotTargetPlatform)' != 'android'">
     <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="5" />
   </ItemGroup>
+  <ItemGroup Condition="'$(GodotTargetPlatform)' == 'android'">
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="8" />
+  </ItemGroup>
 
   <ItemGroup>
     <Compile Remove="core_cs.Tests/**/*.cs" />

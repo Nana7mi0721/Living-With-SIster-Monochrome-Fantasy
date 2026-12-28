@@ -399,6 +399,7 @@ func _start_game(staged: bool = false) -> void:
 
 	stage = PictureStage.new(assets)
 	add_child(stage)
+	_prefs.setup_mobile_scene(stage)
 
 	_transitions.setup_overlays(self)
 
@@ -570,7 +571,12 @@ func _on_title_first_frame_idle() -> void:
 		session.call("WarmMapTilesAsync", tiles_path)
 	if vm != null and vm.has_method("WarmDeferredMapsAsync"):
 		vm.call("WarmDeferredMapsAsync", "")
-
+	if _prefs.effective_platform_kind() == "android":
+		var splash := _boot_splash if is_instance_valid(_boot_splash) else _boot_splash_fading
+		if is_instance_valid(splash) and splash.is_inside_tree():
+			await splash.tree_exited
+		if is_inside_tree() and not is_queued_for_deletion() and not faulted:
+			_settings_ux.compact_title_heap(session, phase)
 
 
 func _probe_shift_key_held() -> bool:
@@ -1098,16 +1104,27 @@ func advance_frame() -> void:
 	var right_p := router.right_frame_pressed() and not guarded
 	var middle_p := router.middle_frame_pressed() and not guarded
 	var wheel_n := 0 if _ui_hidden_for_cg else router.wheel_notch()
+	if stage != null:
+		stage.rotate_hit_polls()
+		if stage.is_visual_interpolation_enabled():
+			stage.begin_visual_step()
+	var defer_step := _stage_has_defer_render and stage != null
+	if defer_step:
+		stage.set_defer_render(true)
+	var combined := _use_packed_vm_bridge and _use_packed_key_eval and not _profile_enabled
+	var q: PackedInt32Array
 	if _use_packed_vm_bridge:
 		var wall_sec := _live_wall_second_or_neg1()
 		if _use_packed_key_eval:
 			var cg_blocked := _is_cg_input_blocked()
 			var scripted := session != null and bool(session.ScriptedInput)
 			var held := 0 if (scripted or cg_blocked or router == null) else router.held_mask(not _modal_release_guard)
-			vm.BeginFrameInputWithKeyStatePacked(
-				pointer.x, pointer.y, left_p, right_p, middle_p, wheel_n, wall_sec,
-				held, cg_blocked, _modal_release_guard, scripted
-			)
+			if combined:
+				q = session.StepFramePacked(pointer.x, pointer.y, left_p, right_p, middle_p, wheel_n,
+					wall_sec, held, cg_blocked, _modal_release_guard, scripted)
+			else:
+				vm.BeginFrameInputWithKeyStatePacked(pointer.x, pointer.y, left_p, right_p, middle_p,
+					wheel_n, wall_sec, held, cg_blocked, _modal_release_guard, scripted)
 		else:
 			vm.BeginFrameInputPacked(pointer.x, pointer.y, left_p, right_p, middle_p, wheel_n, wall_sec)
 	else:
@@ -1118,36 +1135,23 @@ func advance_frame() -> void:
 		vm.SetFrameWheel(wheel_n)
 		_sync_live_clock_if_windowed()
 		vm.BeginFrameInput()
-	if stage != null:
-		stage.rotate_hit_polls()
-		if stage.is_visual_interpolation_enabled():
-			stage.begin_visual_step()
-	var defer_step := _stage_has_defer_render and stage != null
-	if defer_step:
-		stage.set_defer_render(true)
+	var session_start := Time.get_ticks_usec() if _profile_enabled else 0
+	if not combined:
+		session.AdvanceFrame()
+	var pictures_start := Time.get_ticks_usec() if _profile_enabled else 0
+	if faulted:
+		if defer_step:
+			stage.set_defer_render(false)
+		return
+	# These presentation updates do not change the borrowed VM or session observations.
+	_flush_pending_pictures()
+	var tick_start := Time.get_ticks_usec() if _profile_enabled else 0
+	stage.tick()
 	if _profile_enabled:
-		var _p0 := Time.get_ticks_usec()
-		session.AdvanceFrame()
-		var _p1 := Time.get_ticks_usec()
-		if faulted:
-			if defer_step:
-				stage.set_defer_render(false)
-			return
-		_flush_pending_pictures()
-		var _p2 := Time.get_ticks_usec()
-		stage.tick()
-		var _p3 := Time.get_ticks_usec()
-		PROF["session"] = PROF.get("session", 0) + (_p1 - _p0)
-		PROF["pictures"] = PROF.get("pictures", 0) + (_p2 - _p1)
-		PROF["stage_tick"] = PROF.get("stage_tick", 0) + (_p3 - _p2)
-	else:
-		session.AdvanceFrame()
-		if faulted:
-			if defer_step:
-				stage.set_defer_render(false)
-			return
-		_flush_pending_pictures()
-		stage.tick()
+		var tick_end := Time.get_ticks_usec()
+		PROF["session"] = PROF.get("session", 0) + (pictures_start - session_start)
+		PROF["pictures"] = PROF.get("pictures", 0) + (tick_start - pictures_start)
+		PROF["stage_tick"] = PROF.get("stage_tick", 0) + (tick_end - tick_start)
 	stage.tick_screen_tint()
 	if defer_step:
 		stage.set_defer_render(false)
@@ -1157,11 +1161,13 @@ func advance_frame() -> void:
 	if _clean_scene_image != null and not _system_ui_visible():
 		_clean_scene_image = null
 	if _use_packed_vm_bridge:
-		var q: PackedInt32Array = vm.EndFrameQueryPacked()
-		var s: PackedInt32Array = session.EndFrameSessionPacked()
+		if not combined:
+			q = vm.EndFrameQueryPacked()
+		var s: PackedInt32Array = q if combined else session.EndFrameSessionPacked()
+		var offset := 10 if combined else 0
 		_apply_master_audio_volumes(q[4], q[5], q[6], q[7])
-		frames = s[0]
-		var pcode := s[1]
+		frames = s[offset]
+		var pcode := s[offset + 1]
 		phase = SESSION_PHASE_NAMES[pcode] if pcode >= 0 and pcode < SESSION_PHASE_NAMES.size() else session.Phase
 		_update_empirical_tap_after_frame()
 		if q[0] != 0:
@@ -2888,12 +2894,19 @@ func _on_large_texture_loaded(logical_path: String, decoded_bytes: int, dims: Ve
 
 func _prefetch_map_scene_textures(map_id: int) -> void:
 	var blocked := _app_paused or faulted or _transitions.is_active()
-	_import_save.prefetch_map_scene_textures(map_id, assets, vm, blocked)
+	_import_save.prefetch_map_scene_textures(map_id, assets, vm, blocked, _prefs.is_mobile_effective())
 
 
 func _pump_idle_asset_prefetches() -> void:
-	var blocked := _app_paused or faulted or _transitions.is_active()
-	_import_save.pump_idle_asset_prefetches(assets, blocked)
+	if assets == null or _app_paused or faulted or _transitions.is_active():
+		return
+	var uploads_ready := assets.has_ready_prefetches()
+	if not uploads_ready and _idle_prefetch_queue.is_empty():
+		return
+	if _prefs.is_mobile_effective() and (phase != "bedroom" or _modal_window_open() or _system_ui_visible() \
+			or stage.picture_file(150).begins_with("Picture/status_")):
+		return
+	_import_save.pump_idle_asset_prefetches(assets, uploads_ready)
 
 
 func _on_mod_asset_fallback(mod_name: String, logical_path: String, kind: String) -> void:
@@ -3184,33 +3197,20 @@ func _compute_drawer_tab_context(save_ui: bool) -> String:
 
 
 func _sync_mobile_and_overlay_state(delta: float) -> void:
+	_prefs.poll_safe_area_and_title_fps(delta, self, overlays)
 	var save_ui := _save_load_ui_active()
+	var modal := _modal_window_open()
 	_sync_save_arrow_hover(save_ui)
 	if router != null:
 		router.touch_scroll_enabled = (choice != null and choice.is_open) or save_ui
 		router.sidebar_open_hint = overlays != null and overlays.drawer_open()
-		router.modal_open_hint = _modal_window_open()
+		router.modal_open_hint = modal
 		router.joy_map_move_hint = map_view != null and map_view.visible \
-			and not _modal_window_open() and not save_ui and not _system_ui_visible() \
+			and not modal and not save_ui and not _system_ui_visible() \
 			and (choice == null or not choice.is_open) and (message == null or not message.is_open())
 	if overlays != null:
-		var can_quick := can_open_quick_ui()
-		overlays.update_save_page_bar(save_ui and not _modal_window_open(), phase == "title", can_quick)
-		var drawer_tab_ctx := _compute_drawer_tab_context(save_ui)
-		overlays.update_drawer_state(
-			phase == "title",
-			can_quick,
-			_prefs.perf_label(),
-			scaling_mode_name(),
-			drawer_tab_ctx,
-			user_auto_read_enabled,
-			auto_read_speed_label(),
-			_prefs.gamepad_swap_confirm_cancel,
-			_prefs.gamepad_sensitivity_label(),
-			_prefs.low_power_idle_label()
-		)
-		overlays.sync_bg_resume_banner_visibility(phase == "title" and not save_ui and not faulted)
-	_prefs.poll_safe_area_and_title_fps(delta, self, overlays)
+		_settings_ux.sync_overlays(overlays, _prefs, phase, save_ui, modal, can_open_quick_ui(),
+			_compute_drawer_tab_context(save_ui), user_auto_read_enabled, faulted)
 
 
 func _can_save_bg_resume() -> bool:
@@ -4009,11 +4009,11 @@ func _maybe_handle_save_ui_action(is_pointer: bool) -> bool:
 
 
 func _prefetch_save_slot_assets(slot: int) -> void:
-	_import_save.prefetch_save_slot_assets(slot, assets, session, overlays)
+	_import_save.prefetch_save_slot_assets(slot, assets, session, overlays, _prefs)
 
 
 func _pump_save_slot_prefetch() -> void:
-	_import_save.pump_save_slot_prefetch(assets, overlays)
+	_import_save.pump_save_slot_prefetch(assets, overlays, _prefs)
 
 
 func _on_save_slot_save_requested(slot: int, _pointer_pos: Vector2, _is_pointer: bool) -> void:

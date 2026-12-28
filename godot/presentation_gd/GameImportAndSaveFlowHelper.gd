@@ -18,6 +18,47 @@ const MAP_SCENE_PREFETCH_CANDIDATES: Array[String] = [
 const MAP_AUDIO_PREFETCH_CANDIDATES: Array[String] = [
 	"SystemFile/[SE]Cursor.ogg",
 ]
+# The bedroom status button opens the same panel at every hour. Skill visibility
+# depends on save progress, so speculative requests stay within a fixed set.
+const STATUS_SKILL_PREFETCH_CANDIDATES: Array[String] = [
+	"Picture/skill_a_01.png",
+	"Picture/skill_a_02.png",
+	"Picture/skill_a_03.png",
+	"Picture/skill_a_04.png",
+	"Picture/skill_a_05.png",
+	"Picture/skill_a_06.png",
+	"Picture/skill_a_07.png",
+	"Picture/skill_a_08.png",
+	"Picture/skill_a_09.png",
+	"Picture/skill_a_10.png",
+	"Picture/skill_a_11.png",
+	"Picture/skill_a_12.png",
+	"Picture/skill_a_13.png",
+	"Picture/skill_a_14.png",
+	"Picture/skill_a_15.png",
+	"Picture/skill_b_01.png",
+	"Picture/skill_b_02.png",
+	"Picture/skill_b_03.png",
+	"Picture/skill_b_04.png",
+	"Picture/skill_b_05.png",
+	"Picture/skill_c_01.png",
+	"Picture/skill_c_02.png",
+	"Picture/skill_c_03.png",
+	"Picture/skill_c_04.png",
+	"Picture/skill_c_06.png",
+	"Picture/skill_d_01.png",
+	"Picture/skill_d_04.png",
+	"Picture/skill_d_05.png",
+	"Picture/skill_d_06.png",
+	"Picture/skill_d_07.png",
+	"Picture/skill_d_08.png",
+	"Picture/skill_d_10.png",
+	"Picture/skill_d_12.png",
+	"Picture/skill_d_14.png",
+	"Picture/skill_d_19.png",
+	"Picture/skill_d_20.png",
+	"Picture/skill_e_01.png",
+]
 const NIGHT_UI_PREFETCH_CANDIDATES: Array[String] = [
 	"hscene/h_frame.png",
 	"hscene/h_bg_001.jpg",
@@ -269,7 +310,8 @@ func prefetch_map_scene_textures(
 		map_id: int,
 		assets: AssetDB,
 		vm: VmController,
-		blocked: bool
+		blocked: bool,
+		mobile: bool = false
 	) -> void:
 	if assets == null:
 		return
@@ -281,45 +323,47 @@ func prefetch_map_scene_textures(
 	if assets.has_method("prefetch_audio_async"):
 		for aud_candidate in MAP_AUDIO_PREFETCH_CANDIDATES:
 			assets.prefetch_audio_async(aud_candidate)
-	# Late-night bedroom (Map 1005, 22:00..05:59) opens the Night UI with 23 uncached
-	# textures in two back-to-back frames; queue the common UI sheet for idle warmup
-	# without increasing daytime/evening bedroom memory footprint.
+	if map_id != 1005:
+		if mobile:
+			idle_prefetch_queue.clear()
+		return
+	if mobile:
+		var panel := "Picture/status_02.png" if vm != null and vm.GetVar(44) >= 1 else "Picture/status_01.png"
+		_queue_idle_texture(assets, panel)
+		for skill in STATUS_SKILL_PREFETCH_CANDIDATES:
+			_queue_idle_texture(assets, skill)
 	var hour := int(vm.GetVar(4)) if vm != null else -1
 	var is_late_night := hour >= 22 or (hour >= 0 and hour < 6)
-	if map_id == 1005 and is_late_night:
+	if is_late_night:
 		for night_tex in NIGHT_UI_PREFETCH_CANDIDATES:
-			if assets.has_cached(night_tex, "texture") or idle_prefetch_queue.has(night_tex):
-				continue
-			if assets.has_texture_candidate(night_tex):
-				idle_prefetch_queue.append(night_tex)
-		pump_idle_asset_prefetches(assets, blocked)
+			_queue_idle_texture(assets, night_tex)
+		if not mobile and not blocked:
+			pump_idle_asset_prefetches(assets, assets.has_ready_prefetches())
 
 
-func pump_idle_asset_prefetches(assets: AssetDB, blocked: bool) -> void:
-	if assets == null or blocked:
-		return
-	if assets.has_method("has_ready_prefetches") and bool(assets.call("has_ready_prefetches")):
-		if assets.has_method("commit_ready_prefetches_budgeted"):
-			assets.call("commit_ready_prefetches_budgeted", 2, IDLE_PREFETCH_UPLOAD_BUDGET_USEC)
-		elif assets.has_method("commit_ready_prefetches"):
-			assets.call("commit_ready_prefetches", 2)
-	if idle_prefetch_queue.is_empty():
-		return
+func _queue_idle_texture(assets: AssetDB, path: String) -> void:
+	if not idle_prefetch_queue.has(path) and not assets.has_cached(path, "texture") \
+			and assets.has_texture_candidate(path):
+		idle_prefetch_queue.append(path)
+
+
+func pump_idle_asset_prefetches(assets: AssetDB, uploads_ready: bool) -> void:
+	if uploads_ready:
+		assets.commit_ready_prefetches_budgeted(2, IDLE_PREFETCH_UPLOAD_BUDGET_USEC)
 	var dispatched := 0
-	var has_cap_check := assets.has_method("can_accept_prefetch")
 	while not idle_prefetch_queue.is_empty() and dispatched < 4:
 		var path := idle_prefetch_queue[0]
 		if assets.has_cached(path, "texture"):
 			idle_prefetch_queue.remove_at(0)
 			continue
-		if has_cap_check and not bool(assets.call("can_accept_prefetch")):
+		if not assets.can_accept_prefetch():
 			break
 		idle_prefetch_queue.remove_at(0)
 		assets.prefetch_texture_async(path)
 		dispatched += 1
 
 
-func prefetch_save_slot_assets(slot: int, assets: AssetDB, session: GameSessionController, overlays: PlayOverlays) -> void:
+func prefetch_save_slot_assets(slot: int, assets: AssetDB, session: GameSessionController, overlays: PlayOverlays, prefs: DisplayAndHotkeyPrefs) -> void:
 	save_slot_prefetch_queue.clear()
 	if session != null and session.has_method("WarmMapTilesAsync"):
 		var tiles_path := AppPaths.package_root().path_join("game_data/map_tiles.json").simplify_path()
@@ -343,10 +387,10 @@ func prefetch_save_slot_assets(slot: int, assets: AssetDB, session: GameSessionC
 				var ap := str(raw_aud)
 				if not ap.is_empty():
 					assets.prefetch_audio_async(ap)
-	pump_save_slot_prefetch(assets, overlays)
+	pump_save_slot_prefetch(assets, overlays, prefs)
 
 
-func pump_save_slot_prefetch(assets: AssetDB, overlays: PlayOverlays) -> void:
+func pump_save_slot_prefetch(assets: AssetDB, overlays: PlayOverlays, prefs: DisplayAndHotkeyPrefs) -> void:
 	if assets == null:
 		save_slot_prefetch_queue.clear()
 		return
@@ -354,8 +398,9 @@ func pump_save_slot_prefetch(assets: AssetDB, overlays: PlayOverlays) -> void:
 		if not save_slot_prefetch_queue.is_empty():
 			save_slot_prefetch_queue.clear()
 		return
-	if assets.has_method("commit_ready_prefetches"):
-		assets.call("commit_ready_prefetches", 4)
+	# Save previews and idle requests share the ready queue. Only the idle pump may upload on mobile.
+	if not prefs.is_mobile_effective():
+		assets.commit_ready_prefetches(4)
 	if save_slot_prefetch_queue.is_empty():
 		return
 	var dispatched := 0

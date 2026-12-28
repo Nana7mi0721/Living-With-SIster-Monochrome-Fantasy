@@ -107,6 +107,8 @@ public sealed partial class EventVm
         switch (magic.Kind)
         {
             case MagicKind.SelfVar:
+                if (magic.Index < SelfVars.TotalSlots && inst.Self.Get((int)magic.Index) != value)
+                    InvalidateAutoEvents();
                 inst.Self.Set((int)magic.Index, value);
                 break;
             case MagicKind.Var:

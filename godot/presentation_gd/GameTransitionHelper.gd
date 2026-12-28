@@ -264,6 +264,9 @@ static func crop_image_to_content_rect(
 	if vp_transform != Transform2D() and design_size.x > 0 and design_size.y > 0:
 		var p0 := vp_transform * Vector2.ZERO
 		var p1 := vp_transform * Vector2(design_size)
+		# Godot adds the screen margins after capturing the render target.
+		if image.get_size() == design_size or (p1 - p0).is_equal_approx(Vector2(image.get_size())):
+			return image
 		var rx := clampi(int(round(minf(p0.x, p1.x))), 0, img_w)
 		var ry := clampi(int(round(minf(p0.y, p1.y))), 0, img_h)
 		var rx2 := clampi(int(round(maxf(p0.x, p1.x))), 0, img_w)
