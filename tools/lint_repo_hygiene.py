@@ -9,6 +9,7 @@ Replaces prose guardrails formerly maintained only in AGENTS.md:
   5. Sequential PATCH-NN registry validation in godot/core_cs/GameSpecificPatches.cs.
   6. No raw `godot --headless` invocations in scripts outside approved test/packaging wrappers.
   7. AGENTS.md and .github/workflows/ci.yml keep the critical verification commands aligned.
+  8. Non-test C#/GDScript source files stay within line-count caps (LEGACY_LINE_CAPS may only shrink).
 """
 from __future__ import annotations
 
@@ -77,6 +78,24 @@ PAST_NARRATIVE_RE = re.compile(
 )
 PATCH_ID_RE = re.compile(r"\bPATCH-(\d{2,})\b")
 RAW_GODOT_HEADLESS_RE = re.compile(r"\bgodot(?:4)?(?:\.exe)?\s+[^\n]*--headless\b", re.I)
+
+SOURCE_LINE_SCAN_ROOTS = (
+    "godot/core_cs/",
+    "godot/presentation/",
+    "godot/presentation_gd/",
+)
+SOURCE_LINE_EXTS = {".cs", ".gd"}
+MAX_SOURCE_LINES = 1800
+# Newly added helper files should stay at or below 1200 lines.
+LEGACY_LINE_CAPS: dict[str, int] = {
+    "godot/core_cs/GameSession.cs": 2104,
+    "godot/core_cs/RetailSaveTransfer.cs": 1944,
+    "godot/presentation/MediaPakReader.cs": 1975,
+    "godot/presentation_gd/AssetDB.gd": 2156,
+    "godot/presentation_gd/GameRoot.gd": 4127,
+    "godot/presentation_gd/PictureStage.gd": 2317,
+}
+
 AGENTS_CI_REQUIRED_SNIPPETS = (
     "lint_repo_hygiene.py",
     "lint_decisions.py",
@@ -301,6 +320,52 @@ def check_no_raw_godot_headless(repo_root: Path, rel_files: list[str]) -> list[s
     return errors
 
 
+def _count_file_lines(path: Path) -> int:
+    with path.open("rb") as fh:
+        return sum(1 for _ in fh)
+
+
+def _is_line_cap_target(rel: str) -> bool:
+    if not any(rel.startswith(prefix) for prefix in SOURCE_LINE_SCAN_ROOTS):
+        return False
+    p = Path(rel)
+    if p.suffix.lower() not in SOURCE_LINE_EXTS:
+        return False
+    return not p.stem.endswith(("Test", "Tests"))
+
+
+def check_source_line_caps(
+    repo_root: Path,
+    rel_files: list[str],
+    max_lines: int = MAX_SOURCE_LINES,
+    legacy_caps: dict[str, int] | None = None,
+) -> list[str]:
+    caps = LEGACY_LINE_CAPS if legacy_caps is None else legacy_caps
+    errors: list[str] = []
+    seen: set[str] = set()
+    for rel in rel_files:
+        if not _is_line_cap_target(rel):
+            continue
+        seen.add(rel)
+        full = repo_root / rel
+        if not full.is_file():
+            continue
+        count = _count_file_lines(full)
+        limit = caps.get(rel, max_lines)
+        if count > limit:
+            kind = "legacy line cap" if rel in caps else "max source line limit"
+            errors.append(f"{rel}: {count} lines exceeds {kind} ({limit})")
+    for rel in sorted(caps):
+        full = repo_root / rel
+        if not full.is_file():
+            errors.append(f"LEGACY_LINE_CAPS entry points to missing file: {rel}")
+        elif rel not in seen:
+            count = _count_file_lines(full)
+            if count > caps[rel]:
+                errors.append(f"{rel}: {count} lines exceeds legacy line cap ({caps[rel]})")
+    return errors
+
+
 def run_all_checks(repo_root: Path) -> list[str]:
     rel_files = list_repo_files(repo_root)
     errors: list[str] = []
@@ -311,6 +376,7 @@ def run_all_checks(repo_root: Path) -> list[str]:
     errors.extend(check_deviations_patch_sync(repo_root))
     errors.extend(check_no_raw_godot_headless(repo_root, rel_files))
     errors.extend(check_agents_ci_consistency(repo_root))
+    errors.extend(check_source_line_caps(repo_root, rel_files))
     return errors
 
 

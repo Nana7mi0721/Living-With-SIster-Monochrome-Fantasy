@@ -251,6 +251,59 @@ class TestRepoHygieneLint(unittest.TestCase):
             errs = lrh.check_no_raw_godot_headless(root, ["tools/rogue.sh"])
             self.assertEqual(len(errs), 1)
 
+    def test_source_line_caps_rejects_oversized_non_allowlisted_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_dir = root / "godot/presentation_gd"
+            src_dir.mkdir(parents=True)
+            (src_dir / "OversizedHelper.gd").write_text("var x = 1\n" * 12, encoding="utf-8")
+            (src_dir / "OversizedHelperTest.gd").write_text("var x = 1\n" * 20, encoding="utf-8")
+            errs = lrh.check_source_line_caps(
+                root,
+                ["godot/presentation_gd/OversizedHelper.gd", "godot/presentation_gd/OversizedHelperTest.gd"],
+                max_lines=10,
+                legacy_caps={},
+            )
+            self.assertEqual(len(errs), 1)
+            self.assertIn("OversizedHelper.gd", errs[0])
+            self.assertIn("12 lines exceeds max source line limit (10)", errs[0])
+
+    def test_source_line_caps_legacy_ratchet_allows_shrink_and_rejects_growth(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_dir = root / "godot/core_cs"
+            src_dir.mkdir(parents=True)
+            target = src_dir / "LegacySample.cs"
+            rel = "godot/core_cs/LegacySample.cs"
+            target.write_text("// line\n" * 15, encoding="utf-8")
+            self.assertEqual(
+                lrh.check_source_line_caps(root, [rel], max_lines=10, legacy_caps={rel: 15}),
+                [],
+            )
+            target.write_text("// line\n" * 12, encoding="utf-8")
+            self.assertEqual(
+                lrh.check_source_line_caps(root, [rel], max_lines=10, legacy_caps={rel: 15}),
+                [],
+            )
+            target.write_text("// line\n" * 16, encoding="utf-8")
+            errs = lrh.check_source_line_caps(root, [rel], max_lines=10, legacy_caps={rel: 15})
+            self.assertEqual(len(errs), 1)
+            self.assertIn("16 lines exceeds legacy line cap (15)", errs[0])
+
+    def test_source_line_caps_rejects_missing_legacy_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            missing = "godot/presentation/RemovedFile.cs"
+            errs = lrh.check_source_line_caps(
+                root,
+                [],
+                max_lines=10,
+                legacy_caps={missing: 20},
+            )
+            self.assertEqual(len(errs), 1)
+            self.assertIn("missing file", errs[0])
+            self.assertIn(missing, errs[0])
+
     def test_real_repo_passes(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
         self.assertEqual(lrh.run_all_checks(repo_root), [])
