@@ -1468,7 +1468,7 @@ public sealed class ModVfsAndArchiveTests
     public void ModVfs_UsesUnifiedCaseInsensitiveComparersForDuplicateAndLogicalTracking()
     {
         string godotRoot = FindGodotRoot();
-        string vfsSrc = File.ReadAllText(Path.Combine(godotRoot, "core_cs", "ModVfs.cs"));
+        string vfsSrc = string.Join("\n", System.Linq.Enumerable.Select(System.Linq.Enumerable.OrderBy(Directory.GetFiles(Path.Combine(godotRoot, "core_cs"), "ModVfs*.cs"), p => p, StringComparer.Ordinal), File.ReadAllText));
         Assert.Contains("var seenZipPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);", vfsSrc, StringComparison.Ordinal);
         Assert.Contains("var seenLogicalKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);", vfsSrc, StringComparison.Ordinal);
     }
