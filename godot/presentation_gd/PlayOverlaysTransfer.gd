@@ -3,14 +3,22 @@ extends "res://presentation_gd/PlayOverlaysBase.gd"
 
 const _CrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
 const _LanTransferPanelHelper := preload("res://presentation_gd/LanTransferPanelHelper.gd")
+const _NativeFilePickerHelper := preload("res://presentation_gd/NativeFilePickerHelper.gd")
 
 var _lan_transfer_helper: _LanTransferPanelHelper
+var _native_file_picker_helper: _NativeFilePickerHelper
 
 
 func _lan_helper() -> _LanTransferPanelHelper:
 	if _lan_transfer_helper == null:
 		_lan_transfer_helper = _LanTransferPanelHelper.new(self)
 	return _lan_transfer_helper
+
+
+func _native_picker_helper() -> _NativeFilePickerHelper:
+	if _native_file_picker_helper == null:
+		_native_file_picker_helper = _NativeFilePickerHelper.new(self)
+	return _native_file_picker_helper
 
 var _share_export_mutex := Mutex.new()
 var _android_export_state_mutex := Mutex.new()
@@ -1164,40 +1172,40 @@ func _get_existing_slots() -> Array[Dictionary]:
 
 
 static func _is_ios_import_temp_path(file_path: String) -> bool:
-	return _LanTransferPanelHelper.is_ios_import_temp_path(file_path)
+	return _NativeFilePickerHelper.is_ios_import_temp_path(file_path)
 
 static func _cleanup_temp_import_file(file_path: String) -> void:
-	_LanTransferPanelHelper.cleanup_temp_import_file(file_path)
+	_NativeFilePickerHelper.cleanup_temp_import_file(file_path)
 
 func _cleanup_ios_export_temp() -> void:
-	_lan_helper().cleanup_ios_export_temp()
+	_native_picker_helper().cleanup_ios_export_temp()
 
 func is_ios_picker_active() -> bool:
-	return _lan_helper().is_ios_picker_active()
+	return _native_picker_helper().is_ios_picker_active()
 
 func _reject_if_ios_picker_busy(target_panel: String = "") -> bool:
-	return _lan_helper().reject_if_ios_picker_busy(target_panel)
+	return _native_picker_helper().reject_if_ios_picker_busy(target_panel)
 
 func _get_android_importer() -> Object:
-	return _lan_helper().get_android_importer()
+	return _native_picker_helper().get_android_importer()
 
 static func _is_jni_singleton(obj: Object) -> bool:
-	return _LanTransferPanelHelper.is_jni_singleton(obj)
+	return _NativeFilePickerHelper.is_jni_singleton(obj)
 
 static func _android_plugin_can_call(obj: Object, method_name: String) -> bool:
-	return _LanTransferPanelHelper.android_plugin_can_call(obj, method_name)
+	return _NativeFilePickerHelper.android_plugin_can_call(obj, method_name)
 
 static func _android_plugin_can_connect(obj: Object, signal_name: String) -> bool:
-	return _LanTransferPanelHelper.android_plugin_can_connect(obj, signal_name)
+	return _NativeFilePickerHelper.android_plugin_can_connect(obj, signal_name)
 
 static func _read_ios_picker_error(picker: Object, fallback: String = "") -> String:
-	return _LanTransferPanelHelper.read_ios_picker_error(picker, fallback)
+	return _NativeFilePickerHelper.read_ios_picker_error(picker, fallback)
 
 func _ensure_ios_picker() -> Object:
-	return _lan_helper().ensure_ios_picker()
+	return _native_picker_helper().ensure_ios_picker()
 
 func poll_ios_file_picker() -> void:
-	_lan_helper().poll_ios_file_picker()
+	_native_picker_helper().poll_ios_file_picker()
 
 func _clear_pending_import() -> void:
 	if _pending_import_is_temp and not _pending_import_path.is_empty():
@@ -1243,10 +1251,10 @@ func _on_file_dialog_file_selected(path: String) -> void:
 
 ## iOS has no save-file dialog, so materialize the export locally and hand it to the system picker.
 func _export_via_ios_picker(mode: String, default_name: String) -> bool:
-	return _lan_helper().export_via_ios_picker(mode, default_name)
+	return _native_picker_helper().export_via_ios_picker(mode, default_name)
 
 func _open_file_dialog(mode: String, filters: PackedStringArray, default_name: String = "") -> void:
-	_lan_helper().open_file_dialog(mode, filters, default_name)
+	_native_picker_helper().open_file_dialog(mode, filters, default_name)
 
 func _on_transfer_import_pressed() -> void:
 	_open_file_dialog(
@@ -1256,64 +1264,64 @@ func _on_transfer_import_pressed() -> void:
 
 
 func _has_android_export_plugin() -> bool:
-	return _lan_helper().has_android_export_plugin()
+	return _native_picker_helper().has_android_export_plugin()
 
 func _refresh_android_export_options() -> void:
-	_lan_helper().refresh_android_export_options()
+	_native_picker_helper().refresh_android_export_options()
 
 func _cleanup_android_export_temp() -> void:
-	_lan_helper().cleanup_android_export_temp()
+	_native_picker_helper().cleanup_android_export_temp()
 
 func _retire_active_android_export(token: int) -> void:
-	_lan_helper().retire_active_android_export(token)
+	_native_picker_helper().retire_active_android_export(token)
 
 func _cleanup_retired_android_export_dirs() -> void:
-	_lan_helper().cleanup_retired_android_export_dirs()
+	_native_picker_helper().cleanup_retired_android_export_dirs()
 
 func _pop_retired_android_export_dir(expected_token: int = -1) -> String:
-	return _lan_helper().pop_retired_android_export_dir(expected_token)
+	return _native_picker_helper().pop_retired_android_export_dir(expected_token)
 
 func _reject_if_android_export_busy() -> bool:
-	return _lan_helper().reject_if_android_export_busy()
+	return _native_picker_helper().reject_if_android_export_busy()
 
 func _android_plugin_supports_tokenized_export(importer: Object, method_name: String) -> bool:
-	return _lan_helper().android_plugin_supports_tokenized_export(importer, method_name)
+	return _native_picker_helper().android_plugin_supports_tokenized_export(importer, method_name)
 
 func _connect_android_export_signals(importer: Object) -> void:
-	_lan_helper().connect_android_export_signals(importer)
+	_native_picker_helper().connect_android_export_signals(importer)
 
 func _on_android_import_failed(reason: String) -> void:
-	_lan_helper().on_android_import_failed(reason)
+	_native_picker_helper().on_android_import_failed(reason)
 
 func _disconnect_android_export_signals() -> void:
-	_lan_helper().disconnect_android_export_signals()
+	_native_picker_helper().disconnect_android_export_signals()
 
 func _next_android_export_token() -> int:
-	return _lan_helper().next_android_export_token()
+	return _native_picker_helper().next_android_export_token()
 
 func _set_android_export_state(in_flight: bool, kind: String = "", token: int = -1) -> void:
-	_lan_helper().set_android_export_state(in_flight, kind, token)
+	_native_picker_helper().set_android_export_state(in_flight, kind, token)
 
 func _android_export_state_snapshot() -> Dictionary:
-	return _lan_helper().android_export_state_snapshot()
+	return _native_picker_helper().android_export_state_snapshot()
 
 func _prepare_android_export_temp_file(format_id: String, default_name: String, export_token: int = -1) -> String:
-	return _lan_helper().prepare_android_export_temp_file(format_id, default_name, export_token)
+	return _native_picker_helper().prepare_android_export_temp_file(format_id, default_name, export_token)
 
 func _execute_android_sharesheet_export() -> void:
-	_lan_helper().execute_android_sharesheet_export()
+	_native_picker_helper().execute_android_sharesheet_export()
 
 func _has_native_file_dialog() -> bool:
-	return _lan_helper().has_native_file_dialog()
+	return _native_picker_helper().has_native_file_dialog()
 
 func _execute_android_local_export() -> void:
-	_lan_helper().execute_android_local_export()
+	_native_picker_helper().execute_android_local_export()
 
 func share_exported_file(source_path: String, display_name: String, chooser_title: String = "导出诊断日志", export_kind: String = "diagnostics") -> bool:
-	return _lan_helper().share_exported_file(source_path, display_name, chooser_title, export_kind)
+	return _native_picker_helper().share_exported_file(source_path, display_name, chooser_title, export_kind)
 
 func _share_exported_file_locked(source_path: String, display_name: String, chooser_title: String, export_kind: String) -> bool:
-	return _lan_helper().share_exported_file_locked(source_path, display_name, chooser_title, export_kind)
+	return _native_picker_helper().share_exported_file_locked(source_path, display_name, chooser_title, export_kind)
 
 func _on_android_save_exported(detail: String) -> void:
 	_handle_android_export_callback(true, detail, -1)
@@ -1334,4 +1342,4 @@ func _on_android_save_export_failed_for_token(token: int, reason: String) -> voi
 	_handle_android_export_callback(false, reason, token)
 
 func _handle_android_export_callback(succeeded: bool, message: String, callback_token: int) -> void:
-	_lan_helper().handle_android_export_callback(succeeded, message, callback_token)
+	_native_picker_helper().handle_android_export_callback(succeeded, message, callback_token)
