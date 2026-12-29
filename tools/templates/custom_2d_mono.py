@@ -4,7 +4,7 @@
 target = "template_release"
 module_mono_enabled = "yes"
 production = "yes"
-optimize = "size"
+optimize = "speed"
 debug_symbols = "no"
 separate_debug_symbols = "no"
 

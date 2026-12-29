@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -13,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from tools import brotli_json, extract_release_notes, generate_release_checksums, pack_media, release_audit
+from tools.release import ios_packager
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -722,6 +724,62 @@ class ReleaseToolsTest(unittest.TestCase):
             env = lint_decisions.sanitized_git_env()
         self.assertNotIn("GIT_CONFIG_COUNT", env)
         self.assertNotIn("GIT_CONFIG_KEY_0", env)
+
+
+class IosPickerTests(unittest.TestCase):
+    def test_linker_flags_preserve_picker_exports_once_per_configuration(self) -> None:
+        symbols = ios_packager.REQUIRED_PICKER_SYMBOLS + (
+            "lwsmf_ios_present_mod_import_picker",
+            "lwsmf_ios_get_last_picker_error",
+            "lwsmf_ios_handle_open_url",
+        )
+        for form, setting in (
+            ("array", 'OTHER_LDFLAGS = ("$(inherited)", "-ObjC", "-framework", "UIKit");'),
+            ("scalar", 'OTHER_LDFLAGS = "$(inherited) -ObjC -framework UIKit";'),
+            ("absent", ""),
+        ):
+            with self.subTest(form=form), tempfile.TemporaryDirectory() as tmp:
+                project = Path(tmp) / "project.pbxproj"
+                lib = Path("native/liblwsmf_ios_picker.a")
+                project.write_text(
+                    "isa = XCBuildConfiguration;\nbuildSettings = {\n"
+                    f"\tPRODUCT_NAME = Lwsmf;\n\t{setting}\n}};\n",
+                    encoding="utf-8",
+                )
+                self.assertEqual(ios_packager.patch_pbxproj_ldflags(project, lib), 1)
+                patched = project.read_text(encoding="utf-8")
+                self.assertEqual(patched.count("OTHER_LDFLAGS"), 1)
+                self.assertNotIn("-exported_symbol", patched)
+                flags = re.findall(r'"([^"]+)"', patched)
+                self.assertEqual(flags.count("$(inherited)"), 1)
+                if setting:
+                    self.assertEqual(flags.count("-ObjC"), 1)
+                pairs = list(zip(flags, flags[1:]))
+                self.assertEqual(flags.count("-force_load"), 1)
+                self.assertIn(("-force_load", "$(PROJECT_DIR)/native/liblwsmf_ios_picker.a"), pairs)
+                self.assertCountEqual(
+                    [value for flag, value in pairs if flag == "-framework"],
+                    ["UIKit", "Foundation", "UniformTypeIdentifiers", "Network"],
+                )
+                for sym in symbols:
+                    self.assertEqual(flags.count(f"-Wl,-u,_{sym}"), 1, sym)
+                ios_packager.patch_pbxproj_ldflags(project, lib)
+                self.assertEqual(project.read_text(encoding="utf-8"), patched)
+
+    def test_exported_picker_symbols_accept_nm_dyld_and_plain_names(self) -> None:
+        for prefix in ("00000001000042a0 T _", "0x000042A0 _", ""):
+            with self.subTest(prefix=prefix):
+                exports = "\n".join(prefix + sym for sym in ios_packager.REQUIRED_PICKER_SYMBOLS)
+                ios_packager.verify_exported_picker_symbols(exports, Path("Lwsmf"))
+
+    def test_exported_picker_symbols_reject_missing_or_inexact_names(self) -> None:
+        symbols = ios_packager.REQUIRED_PICKER_SYMBOLS
+        for sym in symbols:
+            for invalid in ("", f"__{sym}", f"_foo_{sym}", f"alt_{sym}", f"_{sym}_v2", f"{sym}_v2"):
+                with self.subTest(symbol=sym, invalid=invalid):
+                    exports = "\n".join(invalid if name == sym else f"_{name}" for name in symbols)
+                    with self.assertRaisesRegex(RuntimeError, f"missing exported picker symbol: {sym}"):
+                        ios_packager.verify_exported_picker_symbols(exports, "Lwsmf")
 
 
 class AndroidApkPublicationTests(unittest.TestCase):

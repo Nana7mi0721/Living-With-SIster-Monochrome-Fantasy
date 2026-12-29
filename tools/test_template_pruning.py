@@ -33,11 +33,11 @@ class TemplatePruningTests(unittest.TestCase):
         args = builder.build_scons_args("android", jobs=2)
         cls.android = dict(arg.split("=", 1) for arg in args if "=" in arg)
 
-    def test_release_uses_size_optimization_and_android_thin_lto(self) -> None:
+    def test_release_uses_speed_optimization_and_android_thin_lto(self) -> None:
         for key, value in {
             "target": "template_release",
             "production": "yes",
-            "optimize": "size",
+            "optimize": "speed",
             "debug_symbols": "no",
             "separate_debug_symbols": "no",
             "vulkan": "no",

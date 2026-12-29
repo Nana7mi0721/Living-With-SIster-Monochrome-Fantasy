@@ -55,6 +55,11 @@ REQUIRED_PICKER_SYMBOLS = (
     "lwsmf_ios_get_classified_lan_ips",
     "lwsmf_ios_get_max_refresh_rate_hz",
 )
+PRESERVED_PICKER_SYMBOLS = REQUIRED_PICKER_SYMBOLS + (
+    "lwsmf_ios_present_mod_import_picker",
+    "lwsmf_ios_get_last_picker_error",
+    "lwsmf_ios_handle_open_url",
+)
 FORBIDDEN_ENTITLEMENTS = (
     "com.apple.developer.networking.multicast",
     "com.apple.developer.kernel.increased-memory-limit",
@@ -161,24 +166,29 @@ def patch_pbxproj_ldflags(pbxproj_path: Path, picker_lib: Path) -> int:
     if not pbxproj_path.is_file():
         raise RuntimeError(f"project.pbxproj not found: {pbxproj_path}")
 
-    extra_items = [
-        '"-force_load"',
-        _pbx_quote_always("$(PROJECT_DIR)/native/liblwsmf_ios_picker.a"),
-        '"-framework"',
-        '"UIKit"',
-        '"-framework"',
-        '"Foundation"',
-        '"-framework"',
-        '"UniformTypeIdentifiers"',
-        '"-framework"',
-        '"Network"',
-    ]
+    required_pairs = (
+        ("-force_load", "$(PROJECT_DIR)/native/liblwsmf_ios_picker.a"),
+        ("-framework", "UIKit"),
+        ("-framework", "Foundation"),
+        ("-framework", "UniformTypeIdentifiers"),
+        ("-framework", "Network"),
+    )
+    # Dead-strip roots keep the picker reachable without restricting other global exports.
+    roots = [f"-Wl,-u,_{sym}" for sym in PRESERVED_PICKER_SYMBOLS]
+
+    def missing_items(flags: list[str]) -> list[str]:
+        pairs = set(zip(flags, flags[1:]))
+        missing = [] if "$(inherited)" in flags else ["$(inherited)"]
+        for pair in required_pairs:
+            if pair not in pairs:
+                missing.extend(pair)
+        missing.extend(root for root in roots if root not in flags)
+        return [_pbx_quote_always(flag) for flag in missing]
 
     def patch_build_settings(body: str) -> str:
         indent_match = re.search(r"(?m)^([ \t]+)[A-Za-z0-9_]+\s*=", body)
         indent = indent_match.group(1) if indent_match else "\t\t\t\t"
         item_indent = indent + "\t"
-        formatted_extra = "\n".join(f"{item_indent}{item}," for item in extra_items)
 
         arr_match = re.search(r"(?m)^([ \t]*)OTHER_LDFLAGS\s*=\s*\(", body)
         if arr_match:
@@ -187,12 +197,17 @@ def patch_pbxproj_ldflags(pbxproj_path: Path, picker_lib: Path) -> int:
             if not re.match(r"\s*;", body[close_paren + 1 :]):
                 raise ValueError("Malformed OTHER_LDFLAGS array in project.pbxproj")
             stripped = body[open_paren + 1 : close_paren].rstrip()
-            if stripped:
-                if not stripped.endswith(","):
-                    stripped += ","
-                new_inner = f"{stripped}\n{formatted_extra}\n{arr_match.group(1)}"
-            else:
-                new_inner = f"\n{formatted_extra}\n{arr_match.group(1)}"
+            lexer = shlex.shlex(stripped, posix=True)
+            lexer.whitespace += ","
+            lexer.whitespace_split = True
+            lexer.commenters = ""
+            extra_items = missing_items(list(lexer))
+            if not extra_items:
+                return body
+            formatted_extra = "\n".join(f"{item_indent}{item}," for item in extra_items)
+            if stripped and not stripped.endswith(","):
+                stripped += ","
+            new_inner = f"{stripped}\n{formatted_extra}\n{arr_match.group(1)}"
             return body[: open_paren + 1] + new_inner + body[close_paren:]
 
         scalar_match = re.search(r"(?m)^([ \t]*)OTHER_LDFLAGS\s*=\s*([^\n;]+);", body)
@@ -205,17 +220,13 @@ def patch_pbxproj_ldflags(pbxproj_path: Path, picker_lib: Path) -> int:
             else:
                 unquoted = raw_val
             tokens = shlex.split(unquoted) if unquoted else []
-            all_items = [_pbx_quote_always(tok) for tok in tokens] + extra_items
+            all_items = [_pbx_quote_always(tok) for tok in tokens] + missing_items(tokens)
             items_block = "\n".join(f"{val_indent}{item}," for item in all_items)
             replacement = f"{key_indent}OTHER_LDFLAGS = (\n{items_block}\n{key_indent});"
             return body[: scalar_match.start()] + replacement + body[scalar_match.end() :]
 
-        add_block = (
-            f"{indent}OTHER_LDFLAGS = (\n"
-            f'{item_indent}"$(inherited)",\n'
-            f"{formatted_extra}\n"
-            f"{indent});\n"
-        )
+        items_block = "\n".join(f"{item_indent}{item}," for item in missing_items([]))
+        add_block = f"{indent}OTHER_LDFLAGS = (\n{items_block}\n{indent});\n"
         tail_match = re.search(r"[ \t]*$", body)
         insert_at = tail_match.start() if tail_match else len(body)
         prefix = body[:insert_at]
@@ -528,6 +539,12 @@ def verify_launch_splash(out_dir: Path, expected_src: Path) -> None:
     print(f"IOS_SPLASH_VERIFY_OK imageset={imageset} matched={','.join(matched)}", flush=True)
 
 
+def verify_exported_picker_symbols(syms_text: str, app_bin: Path | str) -> None:
+    for sym in REQUIRED_PICKER_SYMBOLS:
+        if not re.search(rf"(?<![A-Za-z0-9_])_?{re.escape(sym)}(?![A-Za-z0-9_])", syms_text):
+            raise RuntimeError(f"iOS binary missing exported picker symbol: {sym} ({Path(app_bin).name})")
+
+
 def verify_app_security(app_src: Path, out_dir: Path) -> None:
     info_path = app_src / "Info.plist"
     if not info_path.is_file():
@@ -835,10 +852,7 @@ def package_ios(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> int:
 
             nm_out = subprocess.run(["xcrun", "nm", "-gU", str(app_bin)], capture_output=True, text=True, timeout=60, check=False).stdout
             dyld_out = subprocess.run(["xcrun", "dyld_info", "-exports", str(app_bin)], capture_output=True, text=True, timeout=60, check=False).stdout
-            syms_text = nm_out + "\n" + dyld_out
-            for sym in REQUIRED_PICKER_SYMBOLS:
-                if not re.search(rf"(?<![A-Za-z0-9_]){re.escape(sym)}(?![A-Za-z0-9_])", syms_text):
-                    raise RuntimeError(f"iOS binary missing exported picker symbol: {sym} ({app_bin})")
+            verify_exported_picker_symbols(nm_out + "\n" + dyld_out, app_bin)
 
             verify_app_security(app_src, out_dir)
 
