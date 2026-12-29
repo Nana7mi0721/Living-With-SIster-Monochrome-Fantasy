@@ -214,6 +214,8 @@ public sealed class GameSession
         return string.Join(" | ", parts);
     }
 
+    public bool HasForegroundInstance() => _vm.Vm.Instances.Exists(static inst => !inst.IsParallel);
+
     /// <summary>Stable foreground non-parallel event ID chain (excludes pc/wait ticks and parallel loops).</summary>
     public string GetForegroundStackSignature()
     {

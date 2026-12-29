@@ -300,8 +300,14 @@ func run_suite() -> bool:
 
 	# 17. Dual-layer volume model: retail 7-level master x user 3-track 0..10 (11-level) + one-click mute + fade Tween compatibility.
 	mixer.reset()
+	var masters := mixer._master_volumes
+	var levels := mixer._user_track_levels
 	mixer.set_master_volumes(80, 60, 120)
 	mixer.set_user_mix(5, 8, 4, false)
+	_expect(is_same(masters, mixer._master_volumes) and masters == [80, 60, 120],
+		"master volumes update all channels in place")
+	_expect(is_same(levels, mixer._user_track_levels) and levels == [5, 8, 4],
+		"user levels update all channels in place")
 	var mix_state := mixer.user_mix()
 	_expect(int(mix_state.get("bgm", -1)) == 5 and int(mix_state.get("bgs", -1)) == 8 \
 		and int(mix_state.get("se", -1)) == 4 and not bool(mix_state.get("muted", true)),
@@ -323,16 +329,33 @@ func run_suite() -> bool:
 	_expect(mixer.play(AudioManager.CHANNEL_BGM, "Sound/stub.wav", 80, 0, 100, 0), "bgm play with user mix")
 	_expect(is_equal_approx(mixer.player_for(AudioManager.CHANNEL_BGM).volume_db, expected_bgm_db),
 		"live BGM player applies composed dual-layer volume_db")
+	var live_bgm := mixer.player_for(AudioManager.CHANNEL_BGM)
+	mixer.set_master_volumes(50, 60, 120)
+	_expect(masters[AudioManager.CHANNEL_BGM] == 50 and is_equal_approx(live_bgm.volume_db, linear_to_db(0.8 * 0.5 * 0.5)),
+		"a single master change updates live gain")
+	mixer.set_user_mix(7, 8, 4, false)
+	_expect(levels[AudioManager.CHANNEL_BGM] == 7 and is_equal_approx(live_bgm.volume_db, linear_to_db(0.8 * 0.5 * 0.7)),
+		"a single user level change updates live gain")
+	mixer.set_master_volumes(80, 60, 120)
+	mixer.set_user_mix(5, 8, 4, false)
 	mixer.set_user_mix(5, 8, 4, true)
+	_expect(mixer._user_muted and levels == [5, 8, 4], "mute alone preserves track levels")
 	_expect(is_equal_approx(mixer.player_for(AudioManager.CHANNEL_BGM).volume_db, -60.0),
 		"one-click mute drops live BGM immediately to -60.0 dB")
 	mixer.set_user_mix(0, 8, 4, false)
 	_expect(is_equal_approx(mixer.player_for(AudioManager.CHANNEL_BGM).volume_db, -60.0),
 		"user level 0 drops live BGM to -60.0 dB without muting other tracks")
 	mixer.set_user_mix(10, 10, 10, false)
+	_expect(not mixer._user_muted and is_equal_approx(live_bgm.volume_db, linear_to_db(0.8 * 0.8)),
+		"raising BGM from zero restores live gain")
 	_expect(mixer.play(AudioManager.CHANNEL_BGM, "Sound/stub.wav", 100, 0, 100, 60), "fade-in BGM before set_user_mix")
 	var fade_player := mixer.player_for(AudioManager.CHANNEL_BGM)
 	var fade_db_before := fade_player.volume_db
+	var original_fade := mixer._tweens[AudioManager.CHANNEL_BGM]
+	mixer.set_master_volumes(80, 60, 120)
+	mixer.set_user_mix(10, 11, 99, false)
+	_expect(original_fade.is_valid() and mixer._tweens[AudioManager.CHANNEL_BGM] == original_fade,
+		"identical masters and equivalent clamped levels leave the active fade untouched")
 	mixer.set_user_mix(4, 10, 10, false)
 	_expect(mixer._tweens[AudioManager.CHANNEL_BGM] != null and mixer._tweens[AudioManager.CHANNEL_BGM].is_valid(),
 		"set_user_mix smoothly retargets active fade-in Tween instead of snapping")

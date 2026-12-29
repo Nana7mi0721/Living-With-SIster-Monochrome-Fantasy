@@ -22,6 +22,45 @@ public sealed class CoreCsTests
     }
 
     [Fact]
+    public void TextExpander_LiteralsReuseInputWithoutAllocating()
+    {
+        var vm = new EventVm();
+        var inst = vm.CreateInstance(Program.FromSlots(1, "Picture", []))!;
+        string text = new string('a', 64);
+        Assert.Null(TextExpander.Expand(null!, inst, vm.Vars));
+        Assert.Same(string.Empty, TextExpander.Expand(string.Empty, inst, vm.Vars));
+        Assert.Same(text, TextExpander.Expand(text, inst, vm.Vars));
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 1000; i++)
+            TextExpander.Expand(text, inst, vm.Vars);
+        Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - before);
+    }
+
+    [Fact]
+    public void TextExpander_TruncatesOversizedInputBeforeExpandingEscapes()
+    {
+        var vm = new EventVm();
+        var inst = vm.CreateInstance(Program.FromSlots(1, "Picture", []))!;
+        string limit = new string('x', TextExpander.MaxExpandedChars);
+        Assert.Same(limit, TextExpander.Expand(limit, inst, vm.Vars));
+        Assert.Equal(limit, TextExpander.Expand(limit + "y", inst, vm.Vars));
+        string escaped = @"\v[1]" + limit;
+        Assert.Equal(escaped[..TextExpander.MaxExpandedChars], TextExpander.Expand(escaped, inst, vm.Vars));
+    }
+
+    [Fact]
+    public void TextExpander_ExpandsVariablesAndNestedDatabaseCoordinates()
+    {
+        var vm = new EventVm();
+        var inst = vm.CreateInstance(Program.FromSlots(1, "Picture", []))!;
+        vm.Vars.Set(1, 42);
+        Assert.Equal("image_42", TextExpander.Expand(@"image_\v[1]", inst, vm.Vars));
+        Assert.Equal("2/3/42/5", TextExpander.Expand(@"\udb[3:\v[1]:5]", inst, vm.Vars,
+            static (kind, type, row, column) => $"{kind}/{type}/{row}/{column}"));
+    }
+
+    [Fact]
     public void RelativeCommonCalls_ResolveAgainstCaller()
     {
         // 600094 is absolute CE94 for legacy oracle traces, but caller-relative 264 in live mode.
@@ -1776,6 +1815,38 @@ public sealed class CoreCsTests
 
         Assert.Equal(1, observedPcDuringSave);
         Assert.Equal(77, vm.Vars.Get(10));
+    }
+
+    [Fact]
+    public void GameSession_HasForegroundInstanceMatchesStackSignatureWithoutAllocating()
+    {
+        var host = new FakeVmSession();
+        var session = new GameSession(host, new FakeGameSessionView(), "programs.json", "save_01.json");
+        var vm = host.Vm;
+        vm.RegisterProgram(Program.FromSlots(1, "Event", [Slot.Command(172)]));
+
+        void CheckForeground(bool expected)
+        {
+            Assert.Equal(expected, !string.IsNullOrEmpty(session.GetForegroundStackSignature()));
+            Assert.Equal(expected, session.HasForegroundInstance());
+        }
+
+        CheckForeground(false);
+        vm.StartEventWithArgs(1, [], [], parallel: true);
+        CheckForeground(false);
+        var foreground = vm.CreateInstance(1)!;
+        CheckForeground(true);
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 1000; i++)
+            session.HasForegroundInstance();
+        Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - before);
+
+        foreground.Pc = foreground.Program.Len;
+        Assert.False(vm.ForegroundBusy());
+        CheckForeground(true);
+        vm.StopAll();
+        CheckForeground(false);
     }
 
     [Fact]

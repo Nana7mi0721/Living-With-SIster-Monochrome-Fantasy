@@ -300,7 +300,13 @@ public partial class PresentationTest : Node
         AddChild(ctrl);
         string customSaveDir = Path.Combine(Path.GetTempPath(), "lwsmf-custom-save-" + Guid.NewGuid().ToString("N"));
         string customSavePath = Path.Combine(customSaveDir, "custom_01.json");
+        Check(!ctrl.HasForegroundInstance(), "A controller without a session has no foreground event");
         ctrl.Setup(bridge, uiStub, customSavePath);
+        var foreground = bridge.Vm.CreateInstance(dummyProg)!;
+        Check(ctrl.Call(GameSessionController.MethodName.HasForegroundInstance).AsBool(),
+            "Godot can query an active foreground event through the controller");
+        bridge.Vm.StopInstance(foreground.Id);
+        Check(!ctrl.HasForegroundInstance(), "Stopping the foreground event clears the controller flag");
         Check(Path.GetFullPath(ctrl.QuickSavePath()) == Path.GetFullPath(Path.Combine(customSaveDir, "quicksave.json")),
             "QuickSavePath must derive from custom _savePath");
         Check(ctrl.Rebuild() && ctrl.LastError.Length == 0, "Rebuild must clear LastError");
@@ -2343,10 +2349,36 @@ public partial class PresentationTest : Node
 
     private void RunPacingVfsAndRedactionRegressions()
     {
+        TestWindowsFramePacingSpinLead();
         TestWindowsFramePacingConcurrentDisposeStress();
         TestPathRedactorRuntimeCredentialsAndEnvDirs();
         TestMediaPakReaderConcurrentErrorIsolationAndStrictUtf8();
         TestModVfsBridgeConcurrentAudioErrorIsolation();
+    }
+
+    private void TestWindowsFramePacingSpinLead()
+    {
+        const long frequency = 1_000_000;
+        double lead = WindowsFramePacing.InitialSpinLeadSeconds;
+        double early = WindowsFramePacing.NextSpinLeadSeconds(lead, -100, frequency);
+        Check(early == WindowsFramePacing.NextSpinLeadSeconds(lead, 0, frequency),
+            "Early timer wakes count as zero overshoot");
+        Check(early < lead && early > lead * 0.95, "A single clean wake only eases the initial lead");
+
+        for (int i = 0; i < 240; i++)
+            lead = WindowsFramePacing.NextSpinLeadSeconds(lead, 150, frequency);
+        Check(lead >= 0.00050 && lead <= 0.00060, "Steady wake latency converges toward the sample plus margin");
+
+        lead = WindowsFramePacing.NextSpinLeadSeconds(lead, 14_000, 10_000_000);
+        Check(Math.Abs(lead - 0.00175) < 0.000001, "One late wake immediately covers the spike plus margin");
+        double eased = WindowsFramePacing.NextSpinLeadSeconds(lead, 150, frequency);
+        Check(eased < lead && eased > lead * 0.95, "The next clean wake preserves most of the spike protection");
+
+        lead = WindowsFramePacing.NextSpinLeadSeconds(eased, 20_000, frequency);
+        Check(lead == 0.00250, "A long stall caps the spin lead");
+        for (int i = 0; i < 600; i++)
+            lead = WindowsFramePacing.NextSpinLeadSeconds(lead, 0, frequency);
+        Check(lead == 0.00040, "Accurate timer wakes reach the minimum spin lead after a stall");
     }
 
     private void TestWindowsFramePacingConcurrentDisposeStress()

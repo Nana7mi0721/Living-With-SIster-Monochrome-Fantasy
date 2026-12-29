@@ -20,10 +20,12 @@ public partial class WindowsFramePacing : RefCounted
     private const uint TimerrNoError = 0;
     private const uint CreateWaitableTimerHighResolution = 0x00000002;
     private const uint TimerAllAccess = 0x001F0003;
-    private const double HighResSpinLeadSeconds = 0.00125;
-    private const double MinSpinLeadSeconds = 0.00085;
-    private const double MaxSpinLeadSeconds = 0.00160;
-    private const double SpinLeadOvershootAlpha = 0.10;
+    private const uint WaitObject0 = 0;
+    internal const double InitialSpinLeadSeconds = 0.00100;
+    private const double SpinSafetyMarginSeconds = 0.00035;
+    private const double MinSpinLeadSeconds = 0.00040;
+    private const double MaxSpinLeadSeconds = 0.00250;
+    private const double SpinLeadDecayAlpha = 0.0075;
     private const double FallbackSpinLeadSeconds = 0.00180;
 
     private static readonly object s_globalPeriodGate = new();
@@ -138,7 +140,7 @@ public partial class WindowsFramePacing : RefCounted
     private long _anchorTicks;
     private long _frameIndex;
     private int _scheduledFps;
-    private double _spinLeadOvershootSeconds;
+    private double _spinLeadSeconds;
     private bool _disposed;
 
     public bool IsActive => _resources.IsAcquired;
@@ -183,7 +185,7 @@ public partial class WindowsFramePacing : RefCounted
 
         SafeWaitHandle? timerHandle = null;
         bool addedRef = false;
-        long deadline;
+        long deadline, scheduleAnchor, spinLeadTicks;
         long freq = Stopwatch.Frequency;
         if (freq <= 0)
             return;
@@ -198,9 +200,7 @@ public partial class WindowsFramePacing : RefCounted
             long now = Stopwatch.GetTimestamp();
             if (_anchorTicks == 0 || _scheduledFps != targetFps)
             {
-                _anchorTicks = now;
-                _frameIndex = 0;
-                _scheduledFps = targetFps;
+                ResetScheduleLocked(now, targetFps);
                 return;
             }
 
@@ -214,8 +214,7 @@ public partial class WindowsFramePacing : RefCounted
                 long overshootTicks = now - deadline;
                 if (overshootTicks > periodTicks / 2)
                 {
-                    _anchorTicks = now;
-                    _frameIndex = 0;
+                    ResetScheduleLocked(now, targetFps);
                 }
                 else if (overshootTicks > 0)
                 {
@@ -227,12 +226,14 @@ public partial class WindowsFramePacing : RefCounted
                 return;
             }
 
+            scheduleAnchor = _anchorTicks;
+            spinLeadTicks = (long)(_spinLeadSeconds * freq);
             timerHandle = _resources.TryAcquireTimerHandle(out addedRef);
         }
 
         try
         {
-            WaitUntilTicks(deadline, freq, addedRef ? timerHandle : null);
+            WaitUntilTicks(deadline, freq, addedRef ? timerHandle : null, spinLeadTicks, scheduleAnchor);
         }
         finally
         {
@@ -241,7 +242,8 @@ public partial class WindowsFramePacing : RefCounted
         }
     }
 
-    private void WaitUntilTicks(long deadline, long freq, SafeWaitHandle? timerHandle)
+    private void WaitUntilTicks(long deadline, long freq, SafeWaitHandle? timerHandle,
+        long spinLeadTicks, long scheduleAnchor)
     {
         long remaining = deadline - Stopwatch.GetTimestamp();
         if (remaining <= 0)
@@ -250,17 +252,22 @@ public partial class WindowsFramePacing : RefCounted
         if (timerHandle != null)
         {
             IntPtr rawHandle = timerHandle.DangerousGetHandle();
-            long spinLeadTicks = (long)(SpinLeadSeconds() * freq);
             if (rawHandle != IntPtr.Zero && remaining > spinLeadTicks)
             {
                 long wakeTargetTicks = deadline - spinLeadTicks;
                 long sleepTicks = remaining - spinLeadTicks;
                 long dueTime100Ns = -(long)(((Int128)sleepTicks * 10_000_000L) / freq);
                 if (dueTime100Ns < 0
-                    && SetWaitableTimer(rawHandle, ref dueTime100Ns, 0, IntPtr.Zero, IntPtr.Zero, false))
+                    && SetWaitableTimer(rawHandle, ref dueTime100Ns, 0, IntPtr.Zero, IntPtr.Zero, false)
+                    && WaitForSingleObject(rawHandle, 200) == WaitObject0)
                 {
-                    WaitForSingleObject(rawHandle, 200);
-                    RecordWakeOvershoot(Stopwatch.GetTimestamp() - wakeTargetTicks, freq);
+                    long overshootTicks = Stopwatch.GetTimestamp() - wakeTargetTicks;
+                    lock (_gate)
+                    {
+                        // A reset during the wait starts a new schedule with its own lead.
+                        if (_anchorTicks == scheduleAnchor)
+                            _spinLeadSeconds = NextSpinLeadSeconds(_spinLeadSeconds, overshootTicks, freq);
+                    }
                 }
             }
         }
@@ -278,46 +285,23 @@ public partial class WindowsFramePacing : RefCounted
             Thread.SpinWait(16);
     }
 
-    // The high-resolution waitable timer occasionally wakes past its due time. The
-    // exponential average of that overshoot widens the spin lead so the deadline is
-    // still met, bounded by the fixed minimum/maximum so the busy wait stays cheap.
-    private double SpinLeadSeconds()
+    // Overshoot is relative to the timer target, so only the safety margin needs adding.
+    // Cover spikes on the very next frame and release the extra lead gradually.
+    internal static double NextSpinLeadSeconds(double currentLead, long overshootTicks, long freq)
     {
-        double overshoot;
-        lock (_gate)
-            overshoot = _spinLeadOvershootSeconds;
-        double lead = HighResSpinLeadSeconds + overshoot;
-        if (lead < MinSpinLeadSeconds)
-            return MinSpinLeadSeconds;
-        if (lead > MaxSpinLeadSeconds)
-            return MaxSpinLeadSeconds;
-        return lead;
+        double target = SpinSafetyMarginSeconds + Math.Max(0L, overshootTicks) / (double)freq;
+        double next = target >= currentLead
+            ? target
+            : currentLead + (target - currentLead) * SpinLeadDecayAlpha;
+        return Math.Clamp(next, MinSpinLeadSeconds, MaxSpinLeadSeconds);
     }
 
-    private void RecordWakeOvershoot(long overshootTicks, long freq)
+    private void ResetScheduleLocked(long anchorTicks = 0, int targetFps = 0)
     {
-        if (freq <= 0)
-            return;
-        double sample = (double)overshootTicks / freq;
-        if (sample < 0.0)
-            sample = 0.0;
-        lock (_gate)
-        {
-            double next = (_spinLeadOvershootSeconds * (1.0 - SpinLeadOvershootAlpha)) + (sample * SpinLeadOvershootAlpha);
-            double maxOvershoot = MaxSpinLeadSeconds - HighResSpinLeadSeconds;
-            if (next > maxOvershoot)
-                next = maxOvershoot;
-            if (next < 0.0)
-                next = 0.0;
-            _spinLeadOvershootSeconds = next;
-        }
-    }
-
-    private void ResetScheduleLocked()
-    {
-        _anchorTicks = 0;
+        _anchorTicks = anchorTicks;
         _frameIndex = 0;
-        _scheduledFps = 0;
+        _scheduledFps = targetFps;
+        _spinLeadSeconds = InitialSpinLeadSeconds;
     }
 
     protected override void Dispose(bool disposing)

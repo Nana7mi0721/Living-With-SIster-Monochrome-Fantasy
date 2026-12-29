@@ -28,6 +28,13 @@ public static class TextExpander
     public static string Expand(string text, Instance inst, Variables vars,
         Func<int, int, int, int, string>? readDb = null)
     {
+        if (string.IsNullOrEmpty(text))
+            return text;
+        if (text.Length > MaxExpandedChars)
+            return text.Substring(0, MaxExpandedChars);
+        if (!text.Contains('\\'))
+            return text;
+
         var budget = new ExpandBudget
         {
             RemainingExpansions = MaxTotalExpansions,
@@ -36,15 +43,10 @@ public static class TextExpander
         return ExpandInternal(text, inst, vars, readDb, recursionDepth: 0, budget);
     }
 
+    // Recursive calls only pass slices containing a backslash from an already bounded input.
     private static string ExpandInternal(string text, Instance inst, Variables vars,
         Func<int, int, int, int, string>? readDb, int recursionDepth, ExpandBudget budget)
     {
-        if (string.IsNullOrEmpty(text))
-            return text;
-        if (text.Length > MaxExpandedChars)
-            return text.Substring(0, MaxExpandedChars);
-        if (!text.Contains('\\'))
-            return text;
         if (recursionDepth >= MaxRecursionDepth || budget.RemainingExpansions <= 0 || budget.RemainingWork <= 0)
             return text;
 

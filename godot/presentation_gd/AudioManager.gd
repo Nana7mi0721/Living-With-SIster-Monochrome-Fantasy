@@ -726,10 +726,13 @@ static func volume_db(volume: int) -> float:
 
 
 func set_master_volumes(bgm: int, bgs: int, se: int) -> void:
-	var next: Array[int] = [bgm, bgs, se]
-	if _master_volumes == next:
+	if (_master_volumes[CHANNEL_BGM] == bgm
+			and _master_volumes[CHANNEL_BGS] == bgs
+			and _master_volumes[CHANNEL_SE] == se):
 		return
-	_master_volumes = next
+	_master_volumes[CHANNEL_BGM] = bgm
+	_master_volumes[CHANNEL_BGS] = bgs
+	_master_volumes[CHANNEL_SE] = se
 	_reapply_live_volumes()
 
 
@@ -740,22 +743,25 @@ func master_volumes() -> Array[int]:
 ## Independent presentation-layer 11-level (0..10) user mix + one-click mute.
 ## Composes multiplicatively with retail Sys[100..102] master levels without mutating VM state.
 func set_user_mix(bgm_level: int, bgs_level: int, se_level: int, muted: bool) -> void:
-	var next: Array[int] = [
-		clampi(bgm_level, USER_LEVEL_MIN, USER_LEVEL_MAX),
-		clampi(bgs_level, USER_LEVEL_MIN, USER_LEVEL_MAX),
-		clampi(se_level, USER_LEVEL_MIN, USER_LEVEL_MAX),
-	]
-	if _user_track_levels == next and _user_muted == muted:
+	var bgm := clampi(bgm_level, USER_LEVEL_MIN, USER_LEVEL_MAX)
+	var bgs := clampi(bgs_level, USER_LEVEL_MIN, USER_LEVEL_MAX)
+	var se := clampi(se_level, USER_LEVEL_MIN, USER_LEVEL_MAX)
+	if (_user_track_levels[CHANNEL_BGM] == bgm
+			and _user_track_levels[CHANNEL_BGS] == bgs
+			and _user_track_levels[CHANNEL_SE] == se
+			and _user_muted == muted):
 		return
 	var was_muted := _user_muted
 	var raised_from_zero := (
-		(_user_track_levels[CHANNEL_BGM] <= 0 and next[CHANNEL_BGM] > 0)
-		or (_user_track_levels[CHANNEL_BGS] <= 0 and next[CHANNEL_BGS] > 0)
+		(_user_track_levels[CHANNEL_BGM] <= 0 and bgm > 0)
+		or (_user_track_levels[CHANNEL_BGS] <= 0 and bgs > 0)
 	)
-	_user_track_levels = next
+	_user_track_levels[CHANNEL_BGM] = bgm
+	_user_track_levels[CHANNEL_BGS] = bgs
+	_user_track_levels[CHANNEL_SE] = se
 	_user_muted = muted
 	_reapply_live_volumes()
-	if ((was_muted and not _user_muted) or (not _user_muted and raised_from_zero)) and not _app_paused:
+	if (was_muted or raised_from_zero) and not _user_muted and not _app_paused:
 		reconcile_audio_output()
 
 
@@ -795,7 +801,7 @@ func _reapply_long_channel_volume(channel: int, player: AudioStreamPlayer, track
 
 
 func _reapply_live_volumes() -> void:
-	for channel in [CHANNEL_BGM, CHANNEL_BGS]:
+	for channel in _LONG_CHANNELS:
 		var player := _players[channel]
 		var track: Dictionary = _tracks[channel]
 		if track.is_empty():

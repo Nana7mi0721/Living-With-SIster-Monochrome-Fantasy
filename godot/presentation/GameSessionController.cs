@@ -74,6 +74,7 @@ public partial class GameSessionController : Node
 
     public string DescribeEvent(int eventId) => _session?.DescribeEvent(eventId) ?? "missing";
     public string DescribeInstances() => _session?.DescribeInstances() ?? "";
+    public bool HasForegroundInstance() => _session?.HasForegroundInstance() ?? false;
     public string GetForegroundStackSignature() => _session?.GetForegroundStackSignature() ?? "";
     public string GetLastSaveAuditSummary() => _session?.LastSaveAudit?.FormatSummary() ?? "none";
     public string LastImportNotice => PathRedactor.Redact(_session?.LastImportNotice ?? "");
