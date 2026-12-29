@@ -32,6 +32,7 @@ const IOS_BACKGROUND_TRIM_RATIO := 0.0
 const PREFETCH_BUDGET_RATIO := 0.85
 const MAX_PREFETCH_INFLIGHT := 4
 const MAX_PREFETCH_PENDING := 8
+const _ALL_TEXTURE_KEYS: Dictionary = {}
 const MAX_PREFETCH_KEY_EPOCHS := 512
 const MAX_MISS_CACHE_ENTRIES := 1024
 const ESTIMATED_AUDIO_BYTES_PER_SEC := 24 * 1024 # ~192 kbps fallback when encoded byte size is unknown
@@ -296,7 +297,7 @@ var _prefetch_key_epochs: Dictionary = {}   # texture cache key -> invalidation 
 var _prefetch_key_epoch_counter: int = 0
 var _prefetch_live_used_bytes: int = 0
 var _prefetch_live_budget_bytes: int = DEFAULT_BUDGET_BYTES
-var _inflight_decode: Dictionary = {}
+var _inflight_decode: Dictionary = {}  # key -> still wanted when the worker finishes
 var _pending_images: Dictionary = {}
 var _inflight_audio_decode: Dictionary = {}
 var _pending_audio: Dictionary = {}
@@ -1418,8 +1419,11 @@ func prefetch_texture_async(logical: String) -> void:
 		return
 	var max_prefetch_bytes := int(floorf(float(budget_bytes) * PREFETCH_BUDGET_RATIO))
 	_prefetch_mutex.lock()
-	var skip := _inflight_decode.has(key) \
-		or _pending_images.has(key) \
+	if _inflight_decode.has(key):
+		_inflight_decode[key] = true
+		_prefetch_mutex.unlock()
+		return
+	var skip := _pending_images.has(key) \
 		or _inflight_decode.size() >= MAX_PREFETCH_INFLIGHT \
 		or (_pending_images.size() + _inflight_decode.size()) >= MAX_PREFETCH_PENDING \
 		or (used_bytes + _pending_bytes) >= max_prefetch_bytes
@@ -1513,10 +1517,11 @@ func _run_prefetch_decode(
 			image = AssetDB._image_from_file(target_path)
 	var img_bytes := AssetDB._image_byte_size(image) if image != null else 0
 	_prefetch_mutex.lock()
+	var wanted: bool = _inflight_decode[key]
 	_inflight_decode.erase(key)
 	var live_used := _prefetch_live_used_bytes
 	var live_budget := _prefetch_live_budget_bytes
-	if image != null and task_epoch == _prefetch_epoch \
+	if wanted and image != null and task_epoch == _prefetch_epoch \
 			and int(_prefetch_key_epochs.get(key, 0)) == task_key_epoch \
 			and _pending_images.size() < MAX_PREFETCH_PENDING \
 			and (live_used + _pending_bytes + img_bytes <= live_budget):
@@ -1550,9 +1555,7 @@ func _trim_pending_prefetch_to(max_pending_bytes: int) -> int:
 			break
 		if oldest.is_empty():
 			break
-		var entry: Dictionary = _pending_images[oldest]
-		_pending_images.erase(oldest)
-		_pending_bytes = maxi(0, _pending_bytes - int(entry.get("bytes", 0)))
+		_pop_pending_image(oldest)
 		dropped += 1
 	if _pending_images.is_empty():
 		_pending_bytes = 0
@@ -1711,13 +1714,27 @@ func _take_pending_audio(key: String) -> Dictionary:
 func _take_pending_prefetch(key: String) -> Dictionary:
 	_reap_completed_prefetch_tasks()
 	_prefetch_mutex.lock()
-	var entry: Dictionary = {}
-	if _pending_images.has(key):
-		entry = _pending_images[key]
-		_pending_images.erase(key)
-		_pending_bytes = maxi(0, _pending_bytes - int(entry.get("bytes", 0)))
+	var entry := _pop_pending_image(key) if _pending_images.has(key) else {}
 	_prefetch_mutex.unlock()
 	return entry
+
+
+# Caller holds _prefetch_mutex.
+func _pop_pending_image(key: String) -> Dictionary:
+	var entry: Dictionary = _pending_images[key]
+	_pending_images.erase(key)
+	_pending_bytes = maxi(0, _pending_bytes - int(entry["bytes"]))
+	return entry
+
+
+func cancel_texture_prefetches(keys: Dictionary) -> void:
+	_prefetch_mutex.lock()
+	for key in keys:
+		if _inflight_decode.has(key):
+			_inflight_decode[key] = false
+		elif _pending_images.has(key):
+			_pop_pending_image(key)
+	_prefetch_mutex.unlock()
 
 
 func _clear_pending_prefetch() -> int:
@@ -1797,7 +1814,7 @@ func commit_ready_prefetches(max_items: int = 4) -> int:
 
 
 ## Time-budgeted variant of commit_ready_prefetches() for idle frame slicing.
-func commit_ready_prefetches_budgeted(max_items: int = 4, budget_usec: int = 0) -> int:
+func commit_ready_prefetches_budgeted(max_items: int = 4, budget_usec: int = 0, texture_keys: Dictionary = _ALL_TEXTURE_KEYS) -> int:
 	_reap_completed_prefetch_tasks()
 	var limit := maxi(1, max_items)
 	var committed := 0
@@ -1839,25 +1856,24 @@ func commit_ready_prefetches_budgeted(max_items: int = 4, budget_usec: int = 0) 
 	while tex_committed < limit:
 		if budget_usec > 0 and tex_committed > 0 and (Time.get_ticks_usec() - start_usec) >= budget_usec:
 			break
-		var entry: Dictionary = {}
+		var key := ""
+		var oldest := ""
 		_prefetch_mutex.lock()
-		if not _pending_images.is_empty():
-			var first_key := ""
-			for k in _pending_images:
-				first_key = str(k)
+		for candidate in _pending_images:
+			if texture_keys.is_empty() or texture_keys.has(candidate):
+				key = candidate
 				break
-			if not first_key.is_empty():
-				entry = _pending_images[first_key]
-				_pending_images.erase(first_key)
-				_pending_bytes = maxi(0, _pending_bytes - int(entry.get("bytes", 0)))
-				entry["_cache_key"] = first_key
-			if _pending_images.is_empty() and _pending_audio.is_empty():
-				_pending_bytes = 0
-		_prefetch_mutex.unlock()
-		if entry.is_empty():
+			if oldest.is_empty():
+				oldest = candidate
+		# A full queue of unrelated idle work must leave room for a preview decode.
+		if key.is_empty():
+			if _pending_images.size() == MAX_PREFETCH_PENDING:
+				_pop_pending_image(oldest)
+			_prefetch_mutex.unlock()
 			break
-		var key: String = str(entry.get("_cache_key", ""))
-		if key.is_empty() or (_cache.has(key) and _cache[key] is Texture2D):
+		var entry := _pop_pending_image(key)
+		_prefetch_mutex.unlock()
+		if _cache.has(key) and _cache[key] is Texture2D:
 			continue
 		var pre_img: Image = entry.get("image", null)
 		if pre_img == null:
@@ -1906,9 +1922,7 @@ func invalidate(logical: String) -> void:
 	if _prefetch_key_epochs.size() > MAX_PREFETCH_KEY_EPOCHS:
 		_prune_prefetch_key_epochs()
 	if _pending_images.has(tex_key):
-		var old_entry: Dictionary = _pending_images[tex_key]
-		_pending_images.erase(tex_key)
-		_pending_bytes = maxi(0, _pending_bytes - int(old_entry.get("bytes", 0)))
+		_pop_pending_image(tex_key)
 	if _pending_audio.has(aud_key):
 		var old_aud: Dictionary = _pending_audio[aud_key]
 		_pending_audio.erase(aud_key)

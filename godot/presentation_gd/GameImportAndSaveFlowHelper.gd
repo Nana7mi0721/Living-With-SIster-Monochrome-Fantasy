@@ -60,14 +60,14 @@ const STATUS_SKILL_PREFETCH_CANDIDATES: Array[String] = [
 	"Picture/skill_e_01.png",
 ]
 const NIGHT_UI_PREFETCH_CANDIDATES: Array[String] = [
+	"hscene/h_bg_002.png",
 	"hscene/h_frame.png",
 	"hscene/h_bg_001.jpg",
-	"hscene/h_bg_002.png",
-	"hscene/h_bg_005.png",
 	"hscene/h_s04_pose01.png",
 	"hscene/h_s04_pose01_paja.png",
 	"hscene/h_s04_shortpants.png",
 	"hscene/h_s04_pose01_pantu01.png",
+	"hscene/h_bg_005.png",
 	"hscene/pose_01.png",
 	"hscene/pose_02.png",
 	"hscene/pose_03.png",
@@ -85,11 +85,21 @@ const NIGHT_UI_PREFETCH_CANDIDATES: Array[String] = [
 	"Picture/sleeping_staus.png",
 ]
 
+# The battle event draws these before setting the battle-active variable.
+const BATTLE_ENTRY_PREFETCH_CANDIDATES: Array[String] = [
+	"cg/battle_bg1.png",
+	"Picture/battle_icon_08.png",
+	"Picture/icon_battle.png",
+	"Picture/battle_member01a.png",
+	"Picture/member_00_s.png",
+]
+
 var thumb_mutex := Mutex.new()
 var thumb_generations: Dictionary = {}
 var thumb_tasks: Dictionary = {}
 var force_async_thumbnails := false
 var save_slot_prefetch_queue: Array[String] = []
+var _save_slot_texture_keys: Dictionary = {}
 var idle_prefetch_queue: Array[String] = []
 var pending_post_import_refresh := false
 var import_staging_queue: Object = null
@@ -107,6 +117,7 @@ func shutdown() -> void:
 		WorkerThreadPool.wait_for_task_completion(orphan_cleanup_task_id)
 		orphan_cleanup_task_id = -1
 	save_slot_prefetch_queue.clear()
+	_save_slot_texture_keys.clear()
 	idle_prefetch_queue.clear()
 
 
@@ -320,25 +331,31 @@ func prefetch_map_scene_textures(
 			continue
 		if assets.has_texture_candidate(candidate):
 			assets.prefetch_texture_async(candidate)
-	if assets.has_method("prefetch_audio_async"):
-		for aud_candidate in MAP_AUDIO_PREFETCH_CANDIDATES:
-			assets.prefetch_audio_async(aud_candidate)
+	for aud_candidate in MAP_AUDIO_PREFETCH_CANDIDATES:
+		assets.prefetch_audio_async(aud_candidate)
+	if mobile:
+		idle_prefetch_queue.clear()
 	if map_id != 1005:
-		if mobile:
-			idle_prefetch_queue.clear()
 		return
+	var hour := int(vm.GetVar(4)) if vm != null else -1
+	if hour >= 22 or (hour >= 0 and hour < 6):
+		for night_tex in NIGHT_UI_PREFETCH_CANDIDATES:
+			_queue_idle_texture(assets, night_tex)
+		if not mobile and not blocked:
+			pump_idle_asset_prefetches(assets, assets.has_ready_prefetches())
 	if mobile:
 		var panel := "Picture/status_02.png" if vm != null and vm.GetVar(44) >= 1 else "Picture/status_01.png"
 		_queue_idle_texture(assets, panel)
 		for skill in STATUS_SKILL_PREFETCH_CANDIDATES:
 			_queue_idle_texture(assets, skill)
-	var hour := int(vm.GetVar(4)) if vm != null else -1
-	var is_late_night := hour >= 22 or (hour >= 0 and hour < 6)
-	if is_late_night:
-		for night_tex in NIGHT_UI_PREFETCH_CANDIDATES:
-			_queue_idle_texture(assets, night_tex)
-		if not mobile and not blocked:
-			pump_idle_asset_prefetches(assets, assets.has_ready_prefetches())
+
+
+func prefetch_battle_entry(assets: AssetDB) -> void:
+	for i in range(BATTLE_ENTRY_PREFETCH_CANDIDATES.size() - 1, -1, -1):
+		var path := BATTLE_ENTRY_PREFETCH_CANDIDATES[i]
+		idle_prefetch_queue.erase(path)
+		if not assets.has_cached(path, "texture") and assets.has_texture_candidate(path):
+			idle_prefetch_queue.push_front(path)
 
 
 func _queue_idle_texture(assets: AssetDB, path: String) -> void:
@@ -350,71 +367,62 @@ func _queue_idle_texture(assets: AssetDB, path: String) -> void:
 func pump_idle_asset_prefetches(assets: AssetDB, uploads_ready: bool) -> void:
 	if uploads_ready:
 		assets.commit_ready_prefetches_budgeted(2, IDLE_PREFETCH_UPLOAD_BUDGET_USEC)
+	_dispatch_prefetches(assets, idle_prefetch_queue)
+
+
+func _dispatch_prefetches(assets: AssetDB, queue: Array[String]) -> void:
 	var dispatched := 0
-	while not idle_prefetch_queue.is_empty() and dispatched < 4:
-		var path := idle_prefetch_queue[0]
+	while not queue.is_empty() and dispatched < 4:
+		var path := queue[0]
 		if assets.has_cached(path, "texture"):
-			idle_prefetch_queue.remove_at(0)
+			queue.remove_at(0)
 			continue
 		if not assets.can_accept_prefetch():
 			break
-		idle_prefetch_queue.remove_at(0)
+		queue.remove_at(0)
 		assets.prefetch_texture_async(path)
 		dispatched += 1
 
 
 func prefetch_save_slot_assets(slot: int, assets: AssetDB, session: GameSessionController, overlays: PlayOverlays, prefs: DisplayAndHotkeyPrefs) -> void:
-	save_slot_prefetch_queue.clear()
-	if session != null and session.has_method("WarmMapTilesAsync"):
-		var tiles_path := AppPaths.package_root().path_join("game_data/map_tiles.json").simplify_path()
-		session.call("WarmMapTilesAsync", tiles_path)
-	if assets == null or session == null or not session.has_method("GetCachedSlotPrefetchAssets"):
+	cancel_save_slot_prefetch(assets)
+	if assets == null or session == null:
 		return
-	var info: Variant = session.call("GetCachedSlotPrefetchAssets", slot)
-	if not (info is Dictionary):
-		return
-	var pics: Variant = (info as Dictionary).get("pictures", [])
-	if pics is PackedStringArray or pics is Array:
-		for raw_path in pics:
-			var p := str(raw_path)
-			if p.is_empty() or assets.has_cached(p, "texture"):
-				continue
-			save_slot_prefetch_queue.append(p)
-	if assets.has_method("prefetch_audio_async"):
-		var auds: Variant = (info as Dictionary).get("audio", [])
-		if auds is PackedStringArray or auds is Array:
-			for raw_aud in auds:
-				var ap := str(raw_aud)
-				if not ap.is_empty():
-					assets.prefetch_audio_async(ap)
+	var tiles_path := AppPaths.package_root().path_join("game_data/map_tiles.json").simplify_path()
+	session.WarmMapTilesAsync(tiles_path)
+	var info: Dictionary = session.GetCachedSlotPrefetchAssets(slot)
+	for path in info.get("pictures", []):
+		if not path.is_empty() and not assets.has_cached(path, "texture"):
+			save_slot_prefetch_queue.append(path)
+	for path in info.get("audio", []):
+		if not path.is_empty():
+			assets.prefetch_audio_async(path)
 	pump_save_slot_prefetch(assets, overlays, prefs)
 
 
+func cancel_save_slot_prefetch(assets: AssetDB) -> void:
+	save_slot_prefetch_queue.clear()
+	if not _save_slot_texture_keys.is_empty():
+		if assets != null:
+			assets.cancel_texture_prefetches(_save_slot_texture_keys)
+		_save_slot_texture_keys.clear()
+
+
 func pump_save_slot_prefetch(assets: AssetDB, overlays: PlayOverlays, prefs: DisplayAndHotkeyPrefs) -> void:
-	if assets == null:
-		save_slot_prefetch_queue.clear()
+	if assets == null or overlays == null or not overlays.save_confirm_open():
+		if not save_slot_prefetch_queue.is_empty() or not _save_slot_texture_keys.is_empty():
+			cancel_save_slot_prefetch(assets)
 		return
-	if overlays != null and not overlays.save_confirm_open():
-		if not save_slot_prefetch_queue.is_empty():
-			save_slot_prefetch_queue.clear()
-		return
-	# Save previews and idle requests share the ready queue. Only the idle pump may upload on mobile.
-	if not prefs.is_mobile_effective():
+	if prefs.is_mobile_effective():
+		# Keep ownership after dispatch so the last batch can upload or be cancelled.
+		if _save_slot_texture_keys.is_empty():
+			for path in save_slot_prefetch_queue:
+				_save_slot_texture_keys[AssetDB._tex_cache_key(path)] = true
+		if not _save_slot_texture_keys.is_empty() and assets.has_ready_prefetches():
+			assets.commit_ready_prefetches_budgeted(2, IDLE_PREFETCH_UPLOAD_BUDGET_USEC, _save_slot_texture_keys)
+	else:
 		assets.commit_ready_prefetches(4)
-	if save_slot_prefetch_queue.is_empty():
-		return
-	var dispatched := 0
-	var has_cap_check := assets.has_method("can_accept_prefetch")
-	while not save_slot_prefetch_queue.is_empty() and dispatched < 4:
-		var path := save_slot_prefetch_queue[0]
-		if assets.has_cached(path, "texture"):
-			save_slot_prefetch_queue.remove_at(0)
-			continue
-		if has_cap_check and not bool(assets.call("can_accept_prefetch")):
-			break
-		save_slot_prefetch_queue.remove_at(0)
-		assets.prefetch_texture_async(path)
-		dispatched += 1
+	_dispatch_prefetches(assets, save_slot_prefetch_queue)
 
 
 static func show_load_result_toast(default_msg: String, session: GameSessionController, toast_cb: Callable) -> void:

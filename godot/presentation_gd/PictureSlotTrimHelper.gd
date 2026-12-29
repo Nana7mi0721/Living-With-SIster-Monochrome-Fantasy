@@ -5,6 +5,7 @@ extends RefCounted
 
 const _TextTokenizer := preload("res://presentation_gd/TextTokenizer.gd")
 
+const STATUS_TEXT_SLOT_MIN := 300
 const HUD_TOP_SLOT_MIN := 6000
 const SYSTEM_UI_SLOT_MIN := 12000
 const SYSTEM_UI_SLOT_MAX := 12599
@@ -13,8 +14,31 @@ const SAVE_ARROW_SLOTS: Array[int] = [12004, 12005]
 const SAVE_ARROW_FILES: Array[String] = ["<TRI-LEFT>", "<TRI-RIGHT>"]
 const UNCHANGED := -1000000
 
+var _scene_viewport: SubViewport
 var visible_system_ui_slots: Dictionary = {}  # 12000..12599 slot -> true when rect.size.x > 0
 var trimmed_slots: Dictionary = {}            # number -> resolved_file
+
+
+func setup_scene_pictures(scene: SubViewport, band_z: int) -> Control:
+	_scene_viewport = scene
+	var band := Control.new()
+	band.z_index = band_z
+	scene.add_child(band)
+	band.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	# Insertions, removals (including clear and final erase), and paint order changes.
+	band.child_order_changed.connect(_request_scene_redraw)
+	scene.size_changed.connect(_request_scene_redraw)
+	return band
+
+
+func _request_scene_redraw() -> void:
+	if is_instance_valid(_scene_viewport):
+		_scene_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+
+
+func mark_scene_dirty(number: int) -> void:
+	if number < STATUS_TEXT_SLOT_MIN and _scene_viewport != null:
+		_request_scene_redraw()
 
 
 func clear() -> void:
@@ -289,6 +313,7 @@ func trim_hidden_textures(pictures: Dictionary, states: Dictionary) -> int:
 			if atlas_var is AtlasTexture:
 				(atlas_var as AtlasTexture).atlas = null
 		trimmed_slots[number] = resolved_file
+		mark_scene_dirty(number)
 		trimmed += 1
 	return trimmed
 
@@ -349,6 +374,7 @@ func restore_trimmed_slot(
 	else:
 		rect.texture = tex
 	trimmed_slots.erase(number)
+	mark_scene_dirty(number)
 	return true
 
 

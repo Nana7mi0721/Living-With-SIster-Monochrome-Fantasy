@@ -1231,14 +1231,15 @@ func _key_state(mask: int, auto_keys: int) -> int:
 ## Do not let the click/key that opened an event satisfy that event's own first poll.
 func _on_event_entered(event_id: int, _is_root: bool) -> void:
 	_mark_empirical_tap_dirty()
+	if event_id == 239 and _prefs.is_mobile_effective():
+		_import_save.prefetch_battle_entry(assets)
 	if router == null or (session != null and session.ScriptedInput):
 		return
 	if router.action_input_held():
 		router.suppress_action_until_release()
 		# Preserve single-frame EngineState(7) click edge during title boot except for Save/Item UIs.
-		if phase != "title" or event_id == 128 or event_id == 131:
-			if vm != null:
-				vm.SetPointerHeld(false)
+		if vm != null and (phase != "title" or event_id == 128 or event_id == 131):
+			vm.SetPointerHeld(false)
 		_sync_packed_key_state()
 
 
@@ -1247,7 +1248,6 @@ func start_event(event_id: int) -> bool:
 		return false
 	phase = "event"
 	return true
-
 
 
 func _on_action() -> void:
@@ -1633,7 +1633,7 @@ func _is_event_battle_confirm_hold_eligible() -> bool:
 	if vm.GetVar(340) == 1:
 		return vm.GetVar(350) != 0 \
 			or (not _battle_action_buttons_visible() and not stage.has_active_hit_polls())
-	return not session.GetForegroundStackSignature().is_empty() and not stage.has_active_hit_polls()
+	return session.HasForegroundInstance() and not stage.has_active_hit_polls()
 
 
 func _reset_battle_skill1_prev_visible() -> void:
@@ -1941,6 +1941,7 @@ func _notification(what: int) -> void:
 		return
 	if what == NOTIFICATION_APPLICATION_RESUMED:
 		_restore_render_and_tree()
+		_prefs.refresh_mobile_scene()
 		_app_paused = false
 		_window_focused = true
 		_idle_throttle_sec = 0.0
@@ -2067,8 +2068,7 @@ func _on_color_change(color: int, frames: int) -> void:
 ## Opcode 151 is a stage-wide multiply overlay; the map must not apply it a second time.
 func _sync_screen_tint() -> void:
 	if map_view != null:
-		map_view.modulate = Color.WHITE
-
+		map_view.set_map_modulate(Color.WHITE)
 
 
 func _on_session_status(line: String) -> void:
@@ -2137,7 +2137,7 @@ func _reset_presentation_transient_state() -> void:
 		overlays.clear_backlog()
 	_clear_transition_overlays()
 	_clear_load_curtain()
-	_save_slot_prefetch_queue.clear()
+	_import_save.cancel_save_slot_prefetch(assets)
 	_idle_prefetch_queue.clear()
 	_clean_scene_image = null
 	_reset_battle_skill1_prev_visible()

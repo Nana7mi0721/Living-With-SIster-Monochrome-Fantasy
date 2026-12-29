@@ -52,6 +52,7 @@ var _debug_visuals := OS.get_environment("LWsmf_SHOW_MAP_DEBUG") == "1"
 static var _shared_tileset: TileSet = null
 
 func _ready() -> void:
+	visibility_changed.connect(_request_scene_redraw)
 	custom_minimum_size = Vector2(SCREEN_SIZE)
 	size = Vector2(SCREEN_SIZE)
 	# PASS, not STOP: the map must not swallow clicks aimed at picture buttons drawn
@@ -59,6 +60,24 @@ func _ready() -> void:
 	mouse_filter = Control.MOUSE_FILTER_PASS
 	_ensure_leader()
 	_update_leader_position()
+
+
+func _request_scene_redraw() -> void:
+	var scene := get_viewport() as SubViewport
+	if scene != null:
+		scene.render_target_update_mode = SubViewport.UPDATE_ONCE
+
+
+func set_map_modulate(color: Color) -> void:
+	if modulate != color:
+		modulate = color
+		_request_scene_redraw()
+
+
+func set_debug_visuals(enabled: bool) -> void:
+	if _debug_visuals != enabled:
+		_debug_visuals = enabled
+		_build_tiles()
 
 
 func _ensure_leader() -> void:
@@ -90,10 +109,7 @@ func load_from_file(path: String, wanted_id: int) -> bool:
 		for layer_idx in next_bridge.LayerCount:
 			next_layers.append(PackedInt64Array(next_bridge.GetLayerWords(layer_idx)))
 
-	if _terrain_bridge != null and is_instance_valid(_terrain_bridge):
-		if _terrain_bridge.get_parent() == self:
-			remove_child(_terrain_bridge)
-		_terrain_bridge.queue_free()
+	_clear_terrain()
 	_terrain_bridge = next_bridge
 	add_child(_terrain_bridge)
 
@@ -103,10 +119,9 @@ func load_from_file(path: String, wanted_id: int) -> bool:
 	map_height = next_height
 	tileset_index = next_tileset
 	_layers = next_layers
+	_leader_cell = Vector2i(clampi(_leader_cell.x, 0, maxi(0, map_width - 1)), clampi(_leader_cell.y, 0, maxi(0, map_height - 1)))
 	_build_terrain()
 	_build_tiles()
-	_leader_cell = Vector2i(clampi(_leader_cell.x, 0, maxi(0, map_width - 1)), clampi(_leader_cell.y, 0, maxi(0, map_height - 1)))
-	_update_leader_position()
 	return true
 
 func _build_terrain() -> void:
@@ -193,18 +208,43 @@ func _palette_index(raw: int, bits: int) -> int:
 		return PALETTE.size() - 2
 	return 1 + int((raw ^ (raw >> 8) ^ (raw >> 16)) % (PALETTE.size() - 3))
 
-func _build_tiles() -> void:
+func _clear_terrain() -> void:
+	if _terrain_bridge != null:
+		remove_child(_terrain_bridge)
+		_terrain_bridge.queue_free()
+		_terrain_bridge = null
+
+
+func clear() -> void:
+	_clear_terrain()
+	map_id = 0
+	map_file = ""
+	map_width = 0
+	map_height = 0
+	tileset_index = 0
+	_layers.clear()
+	_bits.clear()
+	_origin = Vector2i.ZERO
+	_leader_cell = Vector2i.ZERO
+	_leader.hide()
+	_clear_tiles()
+
+
+func _clear_tiles() -> void:
 	for node in _tile_layers:
-		if is_instance_valid(node):
-			if node.get_parent() == self:
-				remove_child(node)
-			node.queue_free()
+		remove_child(node)
+		node.queue_free()
 	_tile_layers.clear()
+	_request_scene_redraw()
+
+
+func _build_tiles() -> void:
+	_clear_tiles()
 	_origin = Vector2i(
 		maxi(0, (SCREEN_SIZE.x - map_width * TILE_SIZE) / 2),
 		maxi(0, (SCREEN_SIZE.y - map_height * TILE_SIZE) / 2))
 	var show_tiles := _debug_visuals and visible
-	if show_tiles and _layers.is_empty() and _terrain_bridge != null and is_instance_valid(_terrain_bridge):
+	if show_tiles and _layers.is_empty() and _terrain_bridge != null:
 		for layer_idx in _terrain_bridge.LayerCount:
 			_layers.append(PackedInt64Array(_terrain_bridge.GetLayerWords(layer_idx)))
 	var tileset := _get_tileset() if show_tiles else null
@@ -250,8 +290,11 @@ func leader_cell() -> Vector2i:
 	return _leader_cell
 
 func set_leader_cell(cell: Vector2i) -> void:
-	_leader_cell = Vector2i(clampi(cell.x, 0, maxi(0, map_width - 1)), clampi(cell.y, 0, maxi(0, map_height - 1)))
-	_update_leader_position()
+	var next := Vector2i(clampi(cell.x, 0, maxi(0, map_width - 1)), clampi(cell.y, 0, maxi(0, map_height - 1)))
+	if next != _leader_cell:
+		_leader_cell = next
+		_update_leader_position()
+		_request_scene_redraw()
 
 func _update_leader_position() -> void:
 	if not is_instance_valid(_leader):

@@ -90,6 +90,7 @@ var title_fps_timer := 0.0
 var last_safe_area := Rect2i()
 var safe_area_poll_timer := 0.0
 var _mobile_scene_surface: TextureRect
+var _mobile_scene_viewport: SubViewport
 var _last_screen_id := -1
 var _last_active_refresh_hz := -1.0
 var _last_refresh_hz: float = -1.0:
@@ -843,12 +844,11 @@ func setup_mobile_scene(stage: PictureStage) -> void:
 	scene.size = BASE_WINDOW_SIZE
 	scene.disable_3d = true
 	scene.gui_disable_input = true
+	scene.render_target_update_mode = SubViewport.UPDATE_ONCE
+	_mobile_scene_viewport = scene
 	stage.add_child(scene)
 	stage.layer(PictureStage.LAYER_MAP).reparent(scene, false)
-	stage.scene_pictures = Control.new()
-	stage.scene_pictures.z_index = PictureStage.LAYER_SCENE_PICTURE
-	scene.add_child(stage.scene_pictures)
-	stage.scene_pictures.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	stage.setup_scene_pictures(scene)
 
 	var surface := TextureRect.new()
 	surface.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -868,8 +868,14 @@ func _sync_mobile_scene_filter() -> void:
 	_mobile_scene_surface.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST if nearest else CanvasItem.TEXTURE_FILTER_LINEAR
 
 
+func refresh_mobile_scene() -> void:
+	if is_instance_valid(_mobile_scene_viewport):
+		_mobile_scene_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+
+
 func apply_scaling_mode(host: Node) -> void:
 	_sync_mobile_scene_filter()
+	refresh_mobile_scene()
 	if is_headless() or host == null or not is_instance_valid(host) or not host.is_inside_tree():
 		return
 	var win := host.get_window()

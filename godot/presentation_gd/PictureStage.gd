@@ -26,7 +26,7 @@ const LAYER_CHOICE_TEXT := 41
 const LAYER_CURSOR := 50
 const SCREEN_TINT_UI_PICTURE_Z := 3
 const HUD_TOP_SLOT_MIN := 6000
-const STATUS_TEXT_SLOT_MIN := 300
+const STATUS_TEXT_SLOT_MIN := _PictureSlotTrimHelper.STATUS_TEXT_SLOT_MIN
 
 const BAND_ORDER: Array[int] = [
 	LAYER_MAP,
@@ -134,6 +134,10 @@ func _build_layers() -> void:
 	material.blend_mode = CanvasItemMaterial.BLEND_MODE_MUL
 	_screen_tint_overlay.material = material
 	add_child(_screen_tint_overlay)
+
+
+func setup_scene_pictures(scene: SubViewport) -> void:
+	scene_pictures = _slot_trim.setup_scene_pictures(scene, LAYER_SCENE_PICTURE)
 
 
 func layer(z_index: int) -> Control:
@@ -278,6 +282,7 @@ func apply_visual_interpolation(alpha: float) -> void:
 		node.scale = Vector2(sx, sy)
 		node.rotation = lerpf(float(p["rot"]), float(c["rot"]), a)
 		node.modulate = (p["mod"] as Color).lerp(c["mod"] as Color, a)
+		_slot_trim.mark_scene_dirty(slot)
 	if _screen_tint_interp_active:
 		_apply_screen_tint_visual(_prev_screen_tint.lerp(_curr_screen_tint, a))
 
@@ -315,6 +320,7 @@ func _apply_visual_snapshot(slot: int, snap: Dictionary) -> void:
 	node.scale = snap["scale"]
 	node.rotation = float(snap["rot"])
 	node.modulate = snap["mod"]
+	_slot_trim.mark_scene_dirty(slot)
 
 
 func _record_rendered_visual(number: int, node: Control) -> void:
@@ -897,7 +903,9 @@ func _sort_band_by_number(band: Control) -> void:
 	keys.sort()
 	var index := 0
 	for key in keys:
-		band.move_child(by_key[key], index)
+		var child: Node = by_key[key]
+		if child.get_index() != index:
+			band.move_child(child, index)
 		index += 1
 
 
@@ -942,14 +950,6 @@ func _texture_cell_size(texture: Texture2D, columns: int, rows: int, scale: floa
 
 func _cell_region(full: Vector2, columns: int, rows: int, pattern_cell: int) -> Rect2:
 	return _PictureSlotTrimHelper.cell_region(full, columns, rows, pattern_cell)
-
-
-func _texture_cell_size_from(full: Vector2, columns: int, rows: int) -> Vector2:
-	return _PictureSlotTrimHelper.texture_cell_size_from(full, columns, rows)
-
-
-static func _is_save_sd_portrait_path(file: String) -> bool:
-	return _PictureSlotTrimHelper.is_save_sd_portrait_path(file)
 
 
 func _preview_picture_base_size(file: String, kind: int, args: Array) -> Vector2:
@@ -1818,6 +1818,7 @@ func _lerp_pose(from: Dictionary, to: Dictionary, age: int, duration: int) -> Di
 func _render_picture(number: int) -> void:
 	_hit_rect_cache.erase(number)
 	if _defer_render:
+		_slot_trim.mark_scene_dirty(number)
 		_dirty_render_slots[number] = true
 		return
 	_render_picture_now(number)
@@ -1833,6 +1834,7 @@ func _render_picture_now(number: int) -> void:
 	var state: Dictionary = _states.get(number, {})
 	if node == null or not is_instance_valid(node) or state.is_empty():
 		return
+	_slot_trim.mark_scene_dirty(number)
 	node.z_index = SCREEN_TINT_UI_PICTURE_Z if _is_screen_tint_ui(number) else 0
 	if bool(state.get("hidden", false)):
 		node.visible = false
@@ -2072,10 +2074,6 @@ func dump_pictures(write_file: bool = true) -> String:
 func clear_sysgraphic_cache() -> void:
 	if _shapes != null:
 		_shapes.clear_cache()
-
-
-func _is_slot_hidden_for_trim(number: int, node: Control) -> bool:
-	return _PictureSlotTrimHelper.is_slot_hidden_for_trim(node, _states.get(number, {}))
 
 
 ## Drop hidden raster textures while preserving _cmds/_states so AssetDB can reclaim GPU/RAM.
