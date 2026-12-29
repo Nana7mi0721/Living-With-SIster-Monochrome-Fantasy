@@ -1040,6 +1040,7 @@ func _ready() -> void:
 	_test_display_fps_tiers_pacing_and_low_power_prefs(failures)
 	_test_mobile_viewport_coordinates(script, failures)
 	_test_title_heap_compaction(script, failures)
+	_test_device_poll_intervals(script, failures)
 	_test_packed_step_parity(script, failures)
 	_test_overlay_dirty_state(script, failures)
 	_test_bedroom_status_prefetch(script, failures)
@@ -5446,6 +5447,13 @@ func _test_title_heap_compaction(script: GDScript, failures: Array[String]) -> v
 	root._on_title_first_frame_idle()
 	if root._settings_ux._boot_heap_compacted:
 		failures.append("desktop startup must not compact the Android heap")
+	if not root._settings_ux._title_canvas_warmup_scheduled:
+		failures.append("desktop title must schedule canvas warmup without a splash")
+	if DisplayServer.get_name() == "headless" and BootSplashOverlay.warm_up_canvas(root):
+		failures.append("headless startup must skip the canvas viewport")
+	root.free()
+	root = script.new()
+	add_child(root)
 	root._prefs.platform_kind_override = "android"
 	var splash := Control.new()
 	root.add_child(splash)
@@ -5455,9 +5463,13 @@ func _test_title_heap_compaction(script: GDScript, failures: Array[String]) -> v
 	root._boot_splash_fading = splash
 	if root._settings_ux._boot_heap_compacted:
 		failures.append("title heap compaction must wait for the splash to leave the tree")
+	if root._settings_ux._title_canvas_warmup_scheduled:
+		failures.append("the canvas warmup delay must start after the splash exits")
 	splash.free()
 	if not root._settings_ux._boot_heap_compacted:
 		failures.append("title heap compaction must run after the splash finishes fading")
+	if not root._settings_ux._title_canvas_warmup_scheduled:
+		failures.append("the title must schedule canvas warmup when the splash exits")
 	var probe := HeapCompactionProbe.new()
 	root._settings_ux.compact_title_heap(probe, "title")
 	if probe.calls != 0:
@@ -5471,6 +5483,22 @@ func _test_title_heap_compaction(script: GDScript, failures: Array[String]) -> v
 	helper.compact_title_heap(probe, "title")
 	if probe.calls != 1:
 		failures.append("the first stable title must compact exactly once")
+	root.free()
+
+
+func _test_device_poll_intervals(script: GDScript, failures: Array[String]) -> void:
+	var root = script.new()
+	add_child(root)
+	root._prefs.low_power_idle_throttle = false
+	for platform in ["desktop", "android", "ios"]:
+		root._prefs.platform_kind_override = platform
+		for seconds in [1.0, 5.0]:
+			root._audio_reconcile_timer = seconds - 0.125
+			root._joy_heartbeat_timer = seconds - 0.125
+			root._process(0.125)
+			var expected: float = 0.0 if platform == "desktop" or seconds == 5.0 else seconds
+			if root._audio_reconcile_timer != expected or (not root._is_headless() and root._joy_heartbeat_timer != expected):
+				failures.append("%s device polls fired at the wrong interval after %s seconds" % [platform, seconds])
 	root.free()
 
 
@@ -5651,7 +5679,6 @@ func _test_bedroom_status_prefetch(script: GDScript, failures: Array[String]) ->
 	root._prefetch_map_scene_textures(1005)
 	if not root._idle_prefetch_queue.is_empty():
 		failures.append("daytime desktop loads must not queue mobile status textures")
-	root._prefs.platform_kind_override = "android"
 	var expected: Array[String] = ["Picture/status_02.png"]
 	var skills := {"a": range(1, 16), "b": range(1, 6), "c": [1, 2, 3, 4, 6],
 		"d": [1, 4, 5, 6, 7, 8, 10, 12, 14, 19, 20], "e": [1]}
@@ -5662,15 +5689,37 @@ func _test_bedroom_status_prefetch(script: GDScript, failures: Array[String]) ->
 	var first_frame := ["hscene/h_bg_002.png", "hscene/h_frame.png", "hscene/h_bg_001.jpg", "hscene/h_s04_pose01.png"]
 	if night_textures.slice(0, first_frame.size()) != first_frame:
 		failures.append("the first night batch must prioritize the background, frame and initial pose")
-	for hour in [12, 19, 21, 22, 23, 0, 2, 5, 6]:
+	probe.cached.assign(GameImportAndSaveFlowHelper.MAP_SCENE_PREFETCH_CANDIDATES)
+	probe.requested.clear()
+	for hour in 24:
 		root.vm.SetVar(4, hour)
+		root._idle_prefetch_queue.clear()
 		root._prefetch_map_scene_textures(1005)
-		root._prefetch_map_scene_textures(1005)
-		var night: bool = hour >= 22 or hour < 6
-		var queued: Array = root._idle_prefetch_queue
-		if queued != (night_textures + expected if night else expected) or queued.size() != (61 if night else 38) \
-				or queued.has("hscene/h_frame.png") != night:
-			failures.append("bedroom status and late-night texture queue must be bounded and unique at hour %d" % hour)
+		var night := hour >= 22 or hour < 6
+		if root._idle_prefetch_queue != (night_textures if night else []):
+			failures.append("desktop bedroom must only queue night textures at night (hour %d)" % hour)
+	probe.capacity = 4
+	root.vm.SetVar(4, 22)
+	root._prefetch_map_scene_textures(1005)
+	if probe.requested != first_frame or root._idle_prefetch_queue != night_textures.slice(4):
+		failures.append("desktop night entry must immediately dispatch the first pose batch")
+	root._prefs.platform_kind_override = "android"
+	probe.requested.clear()
+	probe.uploads = Vector2i.ZERO
+	root._app_paused = true
+	for progress in [0, 6]:
+		root.vm.SetVar(44, progress)
+		expected[0] = "Picture/status_01.png" if progress == 0 else "Picture/status_02.png"
+		for hour in 24:
+			root.vm.SetVar(4, hour)
+			root._prefetch_map_scene_textures(1005)
+			root._prefetch_map_scene_textures(1005)
+			var queued: Array = root._idle_prefetch_queue
+			if queued != expected or queued.size() != 38 or queued.has("hscene/h_frame.png"):
+				failures.append("mobile bedroom must queue only %s and 37 skills at hour %d" % [expected[0], hour])
+	if not probe.requested.is_empty() or probe.uploads != Vector2i.ZERO:
+		failures.append("blocked mobile bedroom entry must defer both dispatch and upload")
+	root._app_paused = false
 	root._on_event_entered(239, false)
 	root._on_event_entered(239, false)
 	var battle := GameImportAndSaveFlowHelper.BATTLE_ENTRY_PREFETCH_CANDIDATES
@@ -5679,6 +5728,16 @@ func _test_bedroom_status_prefetch(script: GDScript, failures: Array[String]) ->
 	root._prefetch_map_scene_textures(1006)
 	if not root._idle_prefetch_queue.is_empty():
 		failures.append("leaving the bedroom must discard unneeded status work")
+	probe.cached.clear()
+	for hour in [5, 12, 22]:
+		root.vm.SetVar(4, hour)
+		probe.requested.clear()
+		probe.uploads = Vector2i.ZERO
+		root._prefetch_map_scene_textures(1005)
+		if probe.requested.slice(0, 4) != expected.slice(0, 4) or root._idle_prefetch_queue != expected.slice(4) \
+				or probe.uploads != Vector2i(2, 2000):
+			failures.append("mobile map entry must immediately pump four status textures at hour %d" % hour)
+	probe.capacity = 0
 	root.vm.SetVar(4, 17)
 	root.vm.SetVar(44, 0)
 	probe.cached.append("Picture/skill_a_01.png")
@@ -5727,6 +5786,19 @@ func _test_bedroom_status_prefetch(script: GDScript, failures: Array[String]) ->
 	root.free()
 
 
+class SavePreviewProbe extends AssetDB:
+	var cancellations := 0
+	var upload_budget := Vector2i.ZERO
+
+	func cancel_texture_prefetches(keys: Dictionary) -> void:
+		cancellations += 1
+		super.cancel_texture_prefetches(keys)
+
+	func commit_ready_prefetches_budgeted(max_items: int = 4, budget_usec: int = 0, texture_keys: Dictionary = {}) -> int:
+		upload_budget = Vector2i(max_items, budget_usec)
+		return super.commit_ready_prefetches_budgeted(max_items, budget_usec, texture_keys)
+
+
 func _test_mobile_title_save_prefetch(script: GDScript, failures: Array[String]) -> void:
 	var root = script.new()
 	add_child(root)
@@ -5746,7 +5818,7 @@ func _test_mobile_title_save_prefetch(script: GDScript, failures: Array[String])
 			"map_file": "SampleMapA.mps", "vars": [], "str_vars": [], "sys_vars": [], "sys_str_vars": [], "pictures": pictures}))
 		save.close()
 	root.session.InvalidateSaveCache()
-	var db := AssetDB.new(base)
+	var db := SavePreviewProbe.new(base)
 	root.assets = db
 	for cycle in 3:
 		root.overlays.open_save_confirm(26, Vector2.ZERO, false, true, true, true)
@@ -5754,15 +5826,22 @@ func _test_mobile_title_save_prefetch(script: GDScript, failures: Array[String])
 		db.drain_prefetch_tasks()
 		if cycle == 0 and db.pending_prefetch_count() != 4:
 			failures.append("title preview must stage the first four images")
-		root._pump_save_slot_prefetch()
-		root.overlays.close_non_fault_modals()
+		if cycle == 0:
+			root.overlays.cancel_save_overwrite()
+			if db.pending_prefetch_count() != 0 or not root._save_slot_prefetch_queue.is_empty():
+				failures.append("explicit cancel must retire ready preview images before the next pump")
+		else:
+			root._pump_save_slot_prefetch()
+			if db.upload_budget != Vector2i(4, 6000):
+				failures.append("the static mobile save modal must use the four-texture, 6000 us budget")
+			root.overlays.close_non_fault_modals()
 		root._pump_save_slot_prefetch()
 		db.drain_prefetch_tasks()
 		if db.pending_prefetch_count() != 0 or db._pending_prefetch_bytes() != 0 or not root._save_slot_prefetch_queue.is_empty():
 			failures.append("cancel must retire ready and in-flight preview images on cycle %d" % cycle)
 
 	# Saturate the shared queue with unrelated work while title idle uploads are blocked.
-	db = AssetDB.new(base)
+	db = SavePreviewProbe.new(base)
 	root.assets = db
 	for i in range(5, 13):
 		db.prefetch_texture_async("Picture/preview26_%d.png" % i)
@@ -5776,7 +5855,7 @@ func _test_mobile_title_save_prefetch(script: GDScript, failures: Array[String])
 		var hits := db.prefetch_hits
 		root._pump_save_slot_prefetch()
 		root._pump_idle_asset_prefetches()
-		if db.prefetch_hits - hits > 2:
+		if db.prefetch_hits - hits > 4:
 			failures.append("mobile save preview exceeded the per-frame upload limit")
 	for i in 13:
 		if not db.has_cached("Picture/preview27_%d.png" % i, "texture"):
@@ -5786,6 +5865,50 @@ func _test_mobile_title_save_prefetch(script: GDScript, failures: Array[String])
 			failures.append("mobile preview must not upload unrelated idle textures")
 	root.overlays.close_non_fault_modals()
 	root._pump_save_slot_prefetch()
+
+	db = SavePreviewProbe.new(base)
+	root.assets = db
+	root.overlays.open_save_confirm(26, Vector2.ZERO, false, true, true, true)
+	root._prefetch_save_slot_assets(26)
+	db.drain_prefetch_tasks()
+	for i in range(4, 8):
+		db.prefetch_texture_async("Picture/preview26_%d.png" % i)
+	root.overlays.close_non_fault_modals()
+	root._import_save.prepare_confirmed_save_load(db)
+	root._pump_save_slot_prefetch()
+	root._reset_presentation_transient_state()
+	root._pump_save_slot_prefetch()
+	db.drain_prefetch_tasks()
+	if db.cancellations != 0 or db.pending_prefetch_count() < 4 or not root._save_slot_prefetch_queue.is_empty() \
+			or not root._import_save._save_slot_texture_keys.is_empty():
+		failures.append("confirmed load must release preview bookkeeping while preserving outstanding decodes")
+	for i in 8:
+		db.texture("Picture/preview26_%d.png" % i)
+	if db.prefetch_hits != 8 or db.misses != 0:
+		failures.append("the first post-load frame must hit all ready and newly completed preview images")
+
+	db = SavePreviewProbe.new(base)
+	root.assets = db
+	root.stage.assets = db
+	root.overlays.open_save_confirm(26, Vector2.ZERO, false, true, true, true)
+	root._prefetch_save_slot_assets(26)
+	root.overlays.open_save_confirm(27, Vector2.ZERO, false, true, true, true)
+	root._prefetch_save_slot_assets(27)
+	db.drain_prefetch_tasks()
+	if db.cancellations != 1 or db.has_pending_prefetch("Picture/preview26_0.png"):
+		failures.append("switching slots must retire the previous preview")
+	root._pump_save_slot_prefetch()
+	db.drain_prefetch_tasks()
+	if not root.overlays.confirm_save_load() or root.phase != "bedroom" or db.cancellations != 1 \
+			or db.prefetch_hits < 4 or db.hits < 4 or not root._save_slot_prefetch_queue.is_empty():
+		failures.append("Confirm Load must hand preview textures to the restored scene without cancellation")
+	db.drain_prefetch_tasks()
+	DirAccess.remove_absolute(root.session.SlotSavePath(26))
+	root.session.InvalidateSaveCache()
+	root._on_save_slot_load_requested(26)
+	if root._import_save._preserving_save_load_prefetch:
+		failures.append("a failed load without a completion callback must release the preview guard")
+	root.stage.assets = original
 	root.assets = original
 	for slot in [26, 27]:
 		DirAccess.remove_absolute(root.session.SlotSavePath(slot))

@@ -124,20 +124,19 @@ func _ready() -> void:
 
 	load_retail_textures(null)
 	_sync_reveal_geometry()
-	_warm_up_canvas()
 	set_process(true)
 
 
-func _warm_up_canvas() -> void:
+static func warm_up_canvas(host: Node) -> bool:
 	if DisplayServer.get_name() == "headless":
-		return
-	# A SubViewport needs at least 2x2 pixels. The splash owns it even if freed before drawing.
+		return false
+	# A SubViewport needs at least 2x2 pixels. The host owns it until the first draw.
 	var target := SubViewport.new()
 	target.size = Vector2i(2, 2)
 	target.disable_3d = true
 	target.gui_disable_input = true
 	target.render_target_update_mode = SubViewport.UPDATE_ONCE
-	add_child(target)
+	host.add_child(target)
 	RenderingServer.frame_post_draw.connect(target.queue_free, CONNECT_ONE_SHOT)
 
 	var pixel := Image.create(1, 1, false, Image.FORMAT_RGBA8)
@@ -167,6 +166,7 @@ func _warm_up_canvas() -> void:
 	mask.shader = shader
 	bubble.material = mask
 	target.add_child(bubble)
+	return true
 
 
 ## Dynamically load `SystemFile/logo.{jpg,png,webp}` and `SystemFile/logo2.{jpg,png,webp}` from

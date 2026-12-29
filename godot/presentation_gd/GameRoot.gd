@@ -36,7 +36,6 @@ const SCALE_MODES := _DisplayAndHotkeyPrefs.SCALE_MODES
 const BATTLE_TOUCH_ACTION_SLOTS: Array[int] = [3090, 3200, 3201, 3202, 3203, 3204, 3205, 3206]
 const SPEAKER_ICON_SLOT := _GameSettingsAndUxHelper.SPEAKER_ICON_SLOT
 const SPEAKER_METER_SLOT := _GameSettingsAndUxHelper.SPEAKER_METER_SLOT
-const AUDIO_RECONCILE_POLL_SEC := 1.0
 const PERF_FPS_LEVELS := _DisplayAndHotkeyPrefs.PERF_FPS_LEVELS
 const PERF_FPS_LABELS := _DisplayAndHotkeyPrefs.PERF_FPS_LABELS
 const AUTO_READ_SPEED_LABELS := _DisplayAndHotkeyPrefs.AUTO_READ_SPEED_LABELS
@@ -52,7 +51,6 @@ const DEFAULT_APP_VERSION := "0.1.2"
 const SESSION_PHASE_NAMES: Array[String] = ["boot", "title", "newgame", "bedroom", "failed"]
 const IDLE_THROTTLE_DELAY_SEC := 0.5
 const IDLE_THROTTLE_FPS := 15
-const JOY_HEARTBEAT_POLL_SEC := 1.0
 const JOY_TOUCH_RESTORE_GRACE_SEC := _GameSettingsAndUxHelper.JOY_TOUCH_RESTORE_GRACE_SEC
 const CHOICE_HOVER_DEADZONE_SQ := 16.0
 
@@ -571,12 +569,7 @@ func _on_title_first_frame_idle() -> void:
 		session.call("WarmMapTilesAsync", tiles_path)
 	if vm != null and vm.has_method("WarmDeferredMapsAsync"):
 		vm.call("WarmDeferredMapsAsync", "")
-	if _prefs.effective_platform_kind() == "android":
-		var splash := _boot_splash if is_instance_valid(_boot_splash) else _boot_splash_fading
-		if is_instance_valid(splash) and splash.is_inside_tree():
-			await splash.tree_exited
-		if is_inside_tree() and not is_queued_for_deletion() and not faulted:
-			_settings_ux.compact_title_heap(session, phase)
+	_settings_ux.schedule_title_canvas_warmup(self)
 
 
 func _probe_shift_key_held() -> bool:
@@ -613,7 +606,10 @@ func _build_overlays() -> void:
 	overlays.save_overwrite_confirmed.connect(_on_save_slot_save_requested)
 	overlays.save_load_confirmed.connect(_on_save_slot_load_requested)
 	overlays.save_delete_confirmed.connect(_on_save_slot_delete_requested)
-	overlays.save_overwrite_cancelled.connect(func() -> void: _arm_modal_release_guard())
+	overlays.save_overwrite_cancelled.connect(func() -> void:
+		_import_save.cancel_save_slot_prefetch(assets)
+		_arm_modal_release_guard()
+	)
 	overlays.quit_confirmed.connect(_on_quit_confirmed)
 	overlays.quit_cancelled.connect(func() -> void: _arm_modal_release_guard())
 	overlays.save_transfer_closed.connect(_on_save_transfer_closed)
@@ -900,82 +896,34 @@ func _process(delta: float) -> void:
 			overlays.refresh_stats(vm)
 		if overlays.debug_open():
 			_diagnostics.refresh_debug_overlay(overlays, router, session, stage, vm, assets, phase, frames, _modal_release_guard)
+	var mobile := _prefs.is_mobile_effective()
 	if not _is_headless():
 		var want_low_proc := _can_use_low_processor_mode()
 		if OS.low_processor_usage_mode != want_low_proc:
 			OS.low_processor_usage_mode = want_low_proc
 		_step_idle_throttle(delta)
-		if _prefs.is_mobile_effective() and not _idle_throttle_active:
+		if mobile and not _idle_throttle_active:
 			_mobile_heartbeat_timer += maxf(0.0, delta)
 			if _mobile_heartbeat_timer >= MOBILE_HEARTBEAT_INTERVAL_SEC:
 				_mobile_heartbeat_timer = 0.0
 				_record_mobile_heartbeat()
+	var fallback_poll_sec := 5.0 if mobile else 1.0
 	if not _idle_throttle_active and audio != null:
 		_audio_reconcile_timer += maxf(0.0, delta)
-		if _audio_reconcile_timer >= AUDIO_RECONCILE_POLL_SEC:
+		if _audio_reconcile_timer >= fallback_poll_sec:
 			_audio_reconcile_timer = 0.0
 			audio.reconcile_audio_output()
 	if not _is_headless() and not _idle_throttle_active and router != null:
 		_joy_heartbeat_timer += maxf(0.0, delta)
-		if _joy_heartbeat_timer >= JOY_HEARTBEAT_POLL_SEC:
+		if _joy_heartbeat_timer >= fallback_poll_sec:
 			_joy_heartbeat_timer = 0.0
 			poll_joypad_connections(Input.get_connected_joypads())
 
 
 func _consume_picture_queue_packed(packed: Dictionary) -> bool:
-	if packed.is_empty():
+	if packed.is_empty() or int(packed.get("count", 0)) <= 0:
 		return true
-	var count := int(packed.get("count", 0))
-	if count <= 0:
-		return true
-	var meta: PackedInt32Array = packed.get("meta", PackedInt32Array())
-	var files: PackedStringArray = packed.get("files", PackedStringArray())
-	var texts: PackedStringArray = packed.get("texts", PackedStringArray())
-	var args_offsets: PackedInt32Array = packed.get("args_offsets", PackedInt32Array())
-	var args_flat: PackedInt32Array = packed.get("args_flat", PackedInt32Array())
-	var anim_offsets: PackedInt32Array = packed.get("anim_offsets", PackedInt32Array())
-	var anim_flat: PackedInt32Array = packed.get("anim_flat", PackedInt32Array())
-	var is_ios_title := is_ios_platform() and phase == "title"
-	var track_only := bool(vm.TrackPicturesOnly)
-	for i in range(count):
-		var m := i * 7
-		var number := meta[m]
-		var action := meta[m + 1]
-		var anchor := meta[m + 2]
-		var kind := meta[m + 3]
-		var scale_mode := meta[m + 4]
-		var blend := meta[m + 5]
-		var bitflags := meta[m + 6]
-		var file := files[i]
-		var text := texts[i]
-		var a0 := args_offsets[i]
-		var a1 := args_offsets[i + 1]
-		var args: Array = []
-		if a1 > a0:
-			args.resize(a1 - a0)
-			for k in range(a1 - a0):
-				args[k] = args_flat[a0 + k]
-		var n0 := anim_offsets[i]
-		var n1 := anim_offsets[i + 1]
-		var animate: Array = []
-		if n1 > n0:
-			animate.resize(n1 - n0)
-			for k in range(n1 - n0):
-				animate[k] = anim_flat[n0 + k]
-		if is_ios_title and number == 5 and (action == 0 or action == 1):
-			action = 2
-			args = [0]
-		var flags := {
-			"scale_mode": scale_mode,
-			"keep_shift": (bitflags & 1) != 0,
-			"relative": (bitflags & 2) != 0,
-			"has_span": (bitflags & 4) != 0,
-			"blend": blend,
-		}
-		if track_only:
-			stage.track_picture(number, action, file, text, args, anchor, kind, animate, flags)
-		else:
-			stage.draw_picture(number, action, file, text, args, anchor, kind, animate, flags)
+	stage.consume_packed_pictures(packed, bool(vm.TrackPicturesOnly), is_ios_platform() and phase == "title")
 	if _clean_scene_image != null and not _system_ui_visible():
 		_clean_scene_image = null
 	return true
@@ -1964,7 +1912,9 @@ func _notification(what: int) -> void:
 		poll_pending_import_batches()
 		return
 	if what == NOTIFICATION_WM_SIZE_CHANGED:
-		if not _is_headless() and DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_MINIMIZED:
+		if _prefs.is_mobile_effective():
+			_on_window_size_changed()
+		elif not _is_headless() and DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_MINIMIZED:
 			_window_focused = false
 			_idle_throttle_sec = 0.0
 			_idle_throttle_active = false
@@ -1975,11 +1925,8 @@ func _notification(what: int) -> void:
 			# Keep minimized desktop throttle at 10 fps so 60Hz catch-up (6 steps <= MAX_STEPS_PER_FRAME=8) stays aligned with audio.
 			Engine.max_fps = 10
 		elif not _is_headless() and _window_focused and not _app_paused:
-			# Resizing the window keeps the pacing policy unless the window moved to
-			# another display or changed its fullscreen/borderless mode.
-			var screen_id := DisplayServer.window_get_current_screen()
-			var window_mode := DisplayServer.window_get_mode()
-			if screen_id != _last_window_screen_id or window_mode != _last_window_mode:
+			if DisplayServer.window_get_current_screen() != _last_window_screen_id \
+					or DisplayServer.window_get_mode() != _last_window_mode:
 				_apply_performance_tier()
 		return
 	if what == NOTIFICATION_APPLICATION_FOCUS_IN or what == NOTIFICATION_WM_WINDOW_FOCUS_IN:
@@ -2137,7 +2084,7 @@ func _reset_presentation_transient_state() -> void:
 		overlays.clear_backlog()
 	_clear_transition_overlays()
 	_clear_load_curtain()
-	_import_save.cancel_save_slot_prefetch(assets)
+	_import_save.reset_save_slot_prefetch(assets)
 	_idle_prefetch_queue.clear()
 	_clean_scene_image = null
 	_reset_battle_skill1_prev_visible()
@@ -2531,8 +2478,7 @@ static func integer_scale_fits(window_size: Vector2i, base_size: Vector2i) -> bo
 
 
 func _on_window_size_changed() -> void:
-	_prefs.apply_scaling_mode(self)
-	_apply_safe_area()
+	_prefs.on_window_size_changed(self)
 
 
 func _save_display_settings() -> void:
@@ -4033,7 +3979,10 @@ func _on_save_slot_save_requested(slot: int, _pointer_pos: Vector2, _is_pointer:
 
 func _on_save_slot_load_requested(slot: int) -> void:
 	_arm_modal_release_guard()
+	_import_save.prepare_confirmed_save_load(assets)
 	var loaded: bool = bool(session.LoadGameFrom(session.SlotSavePath(slot)))
+	if not loaded:
+		_import_save.cancel_save_slot_prefetch(assets)
 	frames = session.Frames
 	phase = session.Phase
 	_clear_empirical_tap()

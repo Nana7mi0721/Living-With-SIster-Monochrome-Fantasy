@@ -32,6 +32,30 @@ class MockSafeAreaHost:
 		apply_calls += 1
 
 
+class MobileDisplayHost extends _GameRoot:
+	var safe_area_calls := 0
+	var tier_calls := 0
+
+	func _ready() -> void:
+		set_process(false)
+
+	func _apply_safe_area() -> void:
+		safe_area_calls += 1
+
+	func _apply_performance_tier(_force_native_refresh_sync: bool = false) -> void:
+		tier_calls += 1
+		_prefs.update_refresh_rate_cache()
+
+
+class AndroidRateProbe extends RefCounted:
+	var calls := 0
+	var rates := PackedFloat32Array([120.0, 60.0])
+
+	func getSupportedRefreshRates() -> PackedFloat32Array:
+		calls += 1
+		return rates
+
+
 class MockAndroidImporter:
 	extends Object
 	var next_picker_result: bool = false
@@ -211,6 +235,7 @@ func run_suite() -> bool:
 	_test_save_transfer_archive_zip_security(temp_root.path_join("zipsec"), failures)
 	await _test_modal_touch_scroll_and_32_slot_limit(temp_root.path_join("bug2_4"), failures)
 	await _test_track_b_lan_export_and_review_fixes(temp_root.path_join("track_b"), failures)
+	await _test_mobile_display_refresh(failures)
 	await _test_lan_peer_discovery_and_pull(temp_root.path_join("lan_peer"), failures)
 	await _test_save_archive_hardening_and_mod_picker_routing(temp_root.path_join("archive_mod"), failures)
 	await _test_lan_client_bounds_and_mediapak_hardening(temp_root.path_join("lan_hardening"), failures)
@@ -1421,6 +1446,41 @@ func _test_track_b_lan_export_and_review_fixes(work_dir: String, failures: Array
 		sa_host.queue_free()
 
 	mock_android.free()
+
+
+func _test_mobile_display_refresh(failures: Array[String]) -> void:
+	var host := MobileDisplayHost.new()
+	add_child(host)
+	var prefs := host._prefs
+	var plugin := AndroidRateProbe.new()
+	prefs.platform_kind_override = "android"
+	prefs.android_plugin_override = plugin
+	prefs.screen_refresh_rate_override_hz = 60.0
+	prefs.update_refresh_rate_cache()
+	prefs.update_refresh_rate_cache()
+	if plugin.calls != 1 or prefs._last_refresh_hz != 120.0:
+		failures.append("Android active-rate sampling must reuse the supported modes from startup")
+	plugin.calls = 0
+	plugin.rates = PackedFloat32Array([90.0, 60.0])
+	prefs.screen_refresh_rate_override_hz = 90.0
+	prefs.last_safe_area = Rect2i(-1, -1, 1, 1)
+	for tick in 12:
+		prefs.poll_safe_area_and_title_fps(1.0, host, null)
+	if plugin.calls != 0 or host.safe_area_calls != 0 or host.tier_calls != 0 \
+			or prefs._last_active_refresh_hz != 60.0 or prefs._last_screen_id != -1:
+		failures.append("mobile polling must leave the screen, safe area and refresh rates untouched")
+	host._on_window_size_changed()
+	host.notification(NOTIFICATION_WM_SIZE_CHANGED)
+	await get_tree().process_frame
+	if host.safe_area_calls != 1 or host.tier_calls != 1 or plugin.calls != 1 \
+			or prefs._last_active_refresh_hz != 90.0 or prefs._last_refresh_hz != 90.0:
+		failures.append("paired mobile resize events must refresh safe area and display modes once")
+	prefs.screen_refresh_rate_override_hz = 60.0
+	host.notification(NOTIFICATION_WM_SIZE_CHANGED)
+	await get_tree().process_frame
+	if host.safe_area_calls != 2 or host.tier_calls != 2 or prefs._last_active_refresh_hz != 60.0:
+		failures.append("a standalone mobile size notification must refresh safe area and pacing")
+	host.free()
 
 
 func _make_synthetic_wolf_sav(size_bytes: int) -> PackedByteArray:

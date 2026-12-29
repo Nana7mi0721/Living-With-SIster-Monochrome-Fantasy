@@ -89,6 +89,7 @@ var show_title_fps := false
 var title_fps_timer := 0.0
 var last_safe_area := Rect2i()
 var safe_area_poll_timer := 0.0
+var _mobile_resize_pending := false
 var _mobile_scene_surface: TextureRect
 var _mobile_scene_viewport: SubViewport
 var _last_screen_id := -1
@@ -542,7 +543,7 @@ func _sample_max_supported_refresh_rate_hz(active_hz: float) -> float:
 		return refresh_rate_override_hz
 	var kind := effective_platform_kind()
 	if kind == "android":
-		var rates := query_supported_refresh_rates()
+		var rates := supported_refresh_rates_hz()
 		if not rates.is_empty():
 			return maxf(rates[0], active_hz)
 	elif kind == "ios":
@@ -1087,18 +1088,27 @@ func apply_safe_area(host: Node, overlays: Control) -> Dictionary:
 	return insets
 
 
-func _mobile_fps_cap_changed(active_hz: float) -> bool:
-	if not is_mobile_effective():
-		return false
-	var target := effective_target_fps()
-	var cap := int(_active_pacing_policy["engine_max_fps"])
-	# Background and idle limits belong to the lifecycle handler.
-	if cap != 0 and cap != target:
-		return false
-	return cap != _mobile_fps_cap(target, active_hz, _last_android_applied_fps == target)
+func on_window_size_changed(host: Node) -> void:
+	var mobile := is_mobile_effective()
+	if mobile:
+		# A fold or rotation can deliver both the window signal and the OS notification.
+		if _mobile_resize_pending:
+			return
+		_mobile_resize_pending = true
+		await host.get_tree().process_frame
+		_mobile_resize_pending = false
+		if not is_instance_valid(host) or not host.is_inside_tree() or host.is_queued_for_deletion():
+			return
+		_cached_supported_hz.clear()
+	apply_scaling_mode(host)
+	host._apply_safe_area()
+	if mobile and host._window_focused and not host._app_paused:
+		host._apply_performance_tier(true)
 
 
 func poll_safe_area_and_title_fps(delta: float, host: Node, overlays: Control) -> void:
+	if is_mobile_effective():
+		return
 	if not is_headless():
 		safe_area_poll_timer += delta
 		if safe_area_poll_timer >= 0.5:
@@ -1113,15 +1123,14 @@ func poll_safe_area_and_title_fps(delta: float, host: Node, overlays: Control) -
 				_refresh_poll_tick = 0
 				var active_hz := active_refresh_rate_hz()
 				var cur_hz := _sample_max_supported_refresh_rate_hz(active_hz)
-				if screen_changed or absf(cur_hz - _last_refresh_hz) > 0.5 or _mobile_fps_cap_changed(active_hz):
+				if screen_changed or absf(cur_hz - _last_refresh_hz) > 0.5:
 					_last_screen_id = cur_screen
 					_last_refresh_hz = cur_hz
 					if host != null and host.has_method("_apply_performance_tier"):
 						host.call("_apply_performance_tier")
 					else:
 						apply_performance_tier()
-			# Desktop windows only change safe area on resize/screen move; mobile polls cutouts continuously.
-			if is_mobile_effective() or screen_changed:
+			if screen_changed:
 				var current_safe := DisplayServer.get_display_safe_area()
 				if current_safe != last_safe_area:
 					if host != null and host.has_method("_apply_safe_area"):

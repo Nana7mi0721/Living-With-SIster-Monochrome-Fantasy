@@ -23,6 +23,7 @@ var gamepad_screen_keep_on := false
 var mobile_platform_override := -1
 var retail_master_pct := 100
 var _boot_heap_compacted := false
+var _title_canvas_warmup_scheduled := false
 var _overlay_owner: PlayOverlays
 var _overlay_phase := ""
 var _save_ui := false
@@ -41,6 +42,22 @@ var _scale_mode := 0
 var _swap_buttons := false
 var _cursor_sensitivity := 0.0
 var _low_power := false
+
+
+func schedule_title_canvas_warmup(host: Node) -> void:
+	var splash: Variant = host._boot_splash if is_instance_valid(host._boot_splash) else host._boot_splash_fading
+	if is_instance_valid(splash) and splash.is_inside_tree():
+		await splash.tree_exited
+	if not is_instance_valid(host) or not host.is_inside_tree() or host.is_queued_for_deletion() or host.faulted:
+		return
+	if host._prefs.effective_platform_kind() == "android":
+		compact_title_heap(host.session, host.phase)
+	if _title_canvas_warmup_scheduled:
+		return
+	_title_canvas_warmup_scheduled = true
+	await host.get_tree().create_timer(0.5, false).timeout
+	if is_instance_valid(host) and host.is_inside_tree() and not host.is_queued_for_deletion():
+		BootSplashOverlay.warm_up_canvas(host)
 
 
 func compact_title_heap(session: Object, phase: String) -> void:

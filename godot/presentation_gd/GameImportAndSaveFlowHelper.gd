@@ -9,6 +9,7 @@ const _ImportStagingQueue := preload("res://presentation/ImportStagingQueue.cs")
 const _IosFilePickerBridge := preload("res://presentation/IosFilePickerBridge.cs")
 
 const IDLE_PREFETCH_UPLOAD_BUDGET_USEC := 2000
+const SAVE_CONFIRM_MOBILE_UPLOAD_BUDGET_USEC := 6000
 const MAP_SCENE_PREFETCH_CANDIDATES: Array[String] = [
 	"hscene/header_bar.jpg",
 	"Picture/speaker.png",
@@ -100,6 +101,7 @@ var thumb_tasks: Dictionary = {}
 var force_async_thumbnails := false
 var save_slot_prefetch_queue: Array[String] = []
 var _save_slot_texture_keys: Dictionary = {}
+var _preserving_save_load_prefetch := false
 var idle_prefetch_queue: Array[String] = []
 var pending_post_import_refresh := false
 var import_staging_queue: Object = null
@@ -116,8 +118,7 @@ func shutdown() -> void:
 	if orphan_cleanup_task_id >= 0:
 		WorkerThreadPool.wait_for_task_completion(orphan_cleanup_task_id)
 		orphan_cleanup_task_id = -1
-	save_slot_prefetch_queue.clear()
-	_save_slot_texture_keys.clear()
+	_clear_save_slot_prefetch()
 	idle_prefetch_queue.clear()
 
 
@@ -326,6 +327,16 @@ func prefetch_map_scene_textures(
 	) -> void:
 	if assets == null:
 		return
+	if mobile:
+		idle_prefetch_queue.clear()
+	if mobile and map_id == 1005:
+		# Common map requests can occupy all four decode slots on a cold cache.
+		var panel := "Picture/status_02.png" if vm != null and vm.GetVar(44) >= 1 else "Picture/status_01.png"
+		_queue_idle_texture(assets, panel)
+		for skill in STATUS_SKILL_PREFETCH_CANDIDATES:
+			_queue_idle_texture(assets, skill)
+		if not blocked:
+			pump_idle_asset_prefetches(assets, assets.has_ready_prefetches())
 	for candidate in MAP_SCENE_PREFETCH_CANDIDATES:
 		if assets.has_cached(candidate, "texture"):
 			continue
@@ -333,21 +344,14 @@ func prefetch_map_scene_textures(
 			assets.prefetch_texture_async(candidate)
 	for aud_candidate in MAP_AUDIO_PREFETCH_CANDIDATES:
 		assets.prefetch_audio_async(aud_candidate)
-	if mobile:
-		idle_prefetch_queue.clear()
-	if map_id != 1005:
+	if mobile or map_id != 1005:
 		return
 	var hour := int(vm.GetVar(4)) if vm != null else -1
 	if hour >= 22 or (hour >= 0 and hour < 6):
 		for night_tex in NIGHT_UI_PREFETCH_CANDIDATES:
 			_queue_idle_texture(assets, night_tex)
-		if not mobile and not blocked:
+		if not blocked:
 			pump_idle_asset_prefetches(assets, assets.has_ready_prefetches())
-	if mobile:
-		var panel := "Picture/status_02.png" if vm != null and vm.GetVar(44) >= 1 else "Picture/status_01.png"
-		_queue_idle_texture(assets, panel)
-		for skill in STATUS_SKILL_PREFETCH_CANDIDATES:
-			_queue_idle_texture(assets, skill)
 
 
 func prefetch_battle_entry(assets: AssetDB) -> void:
@@ -400,15 +404,39 @@ func prefetch_save_slot_assets(slot: int, assets: AssetDB, session: GameSessionC
 	pump_save_slot_prefetch(assets, overlays, prefs)
 
 
-func cancel_save_slot_prefetch(assets: AssetDB) -> void:
+func _commit_save_slot_textures(assets: AssetDB) -> void:
+	if not _save_slot_texture_keys.is_empty() and assets.has_ready_prefetches():
+		assets.commit_ready_prefetches_budgeted(4, SAVE_CONFIRM_MOBILE_UPLOAD_BUDGET_USEC, _save_slot_texture_keys)
+
+
+func prepare_confirmed_save_load(assets: AssetDB) -> void:
+	_preserving_save_load_prefetch = true
+	_commit_save_slot_textures(assets)
+
+
+func _clear_save_slot_prefetch() -> void:
+	_preserving_save_load_prefetch = false
 	save_slot_prefetch_queue.clear()
-	if not _save_slot_texture_keys.is_empty():
-		if assets != null:
-			assets.cancel_texture_prefetches(_save_slot_texture_keys)
-		_save_slot_texture_keys.clear()
+	_save_slot_texture_keys.clear()
+
+
+func cancel_save_slot_prefetch(assets: AssetDB) -> void:
+	if assets != null and not _save_slot_texture_keys.is_empty():
+		assets.cancel_texture_prefetches(_save_slot_texture_keys)
+	_clear_save_slot_prefetch()
+
+
+func reset_save_slot_prefetch(assets: AssetDB) -> void:
+	# RestorePictures and the first post-load frame share the preview decodes.
+	if _preserving_save_load_prefetch:
+		_clear_save_slot_prefetch()
+	else:
+		cancel_save_slot_prefetch(assets)
 
 
 func pump_save_slot_prefetch(assets: AssetDB, overlays: PlayOverlays, prefs: DisplayAndHotkeyPrefs) -> void:
+	if _preserving_save_load_prefetch:
+		return
 	if assets == null or overlays == null or not overlays.save_confirm_open():
 		if not save_slot_prefetch_queue.is_empty() or not _save_slot_texture_keys.is_empty():
 			cancel_save_slot_prefetch(assets)
@@ -418,8 +446,7 @@ func pump_save_slot_prefetch(assets: AssetDB, overlays: PlayOverlays, prefs: Dis
 		if _save_slot_texture_keys.is_empty():
 			for path in save_slot_prefetch_queue:
 				_save_slot_texture_keys[AssetDB._tex_cache_key(path)] = true
-		if not _save_slot_texture_keys.is_empty() and assets.has_ready_prefetches():
-			assets.commit_ready_prefetches_budgeted(2, IDLE_PREFETCH_UPLOAD_BUDGET_USEC, _save_slot_texture_keys)
+		_commit_save_slot_textures(assets)
 	else:
 		assets.commit_ready_prefetches(4)
 	_dispatch_prefetches(assets, save_slot_prefetch_queue)
