@@ -136,22 +136,18 @@ public static partial class ProgramLoader
                 {
                     lock (CacheLock)
                     {
-                        // Never downgrade a fully materialized cache entry back to a deferred-maps entry.
-                        if (!Artifacts.TryGetValue(key, out CachedPrograms? existing)
-                            || existing.Length != fileLength
-                            || existing.WriteTimeUtc != writeTimeUtc
-                            || existing.HasDeferredMaps
-                            || !parsed.HasDeferredMaps)
+                        if (Artifacts.TryGetValue(key, out CachedPrograms? existing)
+                            && existing.Length == fileLength && existing.WriteTimeUtc == writeTimeUtc)
                         {
-                            EvictArtifactsIfNeededLocked(key);
-                            parsed.LastAccessSeq = ++_cacheAccessSequence;
-                            Artifacts[key] = parsed;
+                            // Only promote deferred maps. The VM already holds the published common programs.
+                            if (existing.HasDeferredMaps && !parsed.HasDeferredMaps)
+                                parsed.CommonEvents = existing.CommonEvents;
+                            else
+                                parsed = existing;
                         }
-                        else
-                        {
-                            existing.LastAccessSeq = ++_cacheAccessSequence;
-                            parsed = existing;
-                        }
+                        EvictArtifactsIfNeededLocked(key);
+                        parsed.LastAccessSeq = ++_cacheAccessSequence;
+                        Artifacts[key] = parsed;
                     }
                 }
                 ownedTcs?.TrySetResult(parsed);

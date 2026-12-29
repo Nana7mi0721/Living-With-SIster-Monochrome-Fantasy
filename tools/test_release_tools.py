@@ -8,10 +8,11 @@ import os
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
-from tools import extract_release_notes, generate_release_checksums, pack_media, release_audit
+from tools import brotli_json, extract_release_notes, generate_release_checksums, pack_media, release_audit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -435,7 +436,6 @@ class ReleaseToolsTest(unittest.TestCase):
             self.assertFalse(out_pak.exists())
 
     def test_verify_release_runs_zipalign_16kb_check_and_reports_skip_when_missing(self) -> None:
-        import zipfile
         from tools.release import verify as release_verify
 
         class _FakeUi:
@@ -589,6 +589,54 @@ class ReleaseToolsTest(unittest.TestCase):
             with mock.patch.object(release_common.env_check, "godot_templates_dir", return_value=tpl_dir):
                 found = release_common.resolve_android_source_zip(root)
             self.assertEqual(found, tpl_dir / "android_source.zip")
+
+    def test_windows_program_binary_stays_fresh_in_stage_and_zip(self) -> None:
+        from tools.release import win_packager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            source = src / "programs.json"
+            source.write_bytes(b'{ "common_events": [] }')
+            binary = src / "programs.lwsbin"
+            binary.write_bytes(b"program index")
+            stamp = 1_700_000_001_000_000_000
+            os.utime(source, ns=(stamp, stamp))
+            os.utime(binary, ns=(stamp, stamp))
+            for brotli in (False, True):
+                with self.subTest(brotli=brotli):
+                    package = root / ("compressed" if brotli else "plain")
+                    staged = package / "game_data"
+                    fallback = "programs.json.br" if brotli else "programs.json"
+                    self.assertEqual(brotli_json.stage_game_data_dir(src, staged, use_brotli=brotli), 2)
+                    staged_mtime = (staged / binary.name).stat().st_mtime_ns
+                    self.assertGreaterEqual(staged_mtime, (staged / fallback).stat().st_mtime_ns)
+                    archive = package.with_suffix(".zip")
+                    win_packager._create_zip_and_ledger(package, archive)
+                    with zipfile.ZipFile(archive) as zf:
+                        prefix = f"{package.name}/game_data/"
+                        self.assertEqual(zf.read(prefix + binary.name), binary.read_bytes())
+                        index = zf.getinfo(prefix + binary.name)
+                        self.assertGreaterEqual(index.date_time, zf.getinfo(prefix + fallback).date_time)
+
+    def test_windows_verifier_rejects_invalid_optional_program_binary(self) -> None:
+        from tools.release import verify
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            package, _ = verify.windows_dist_paths(root, "0.1.2")
+            package.parent.mkdir()
+            archive = package.with_name(f"{package.name}.zip")
+            prefix = f"{package.name}/game_data/"
+            for data, second, result in ((None, 0, 0), (b"index", 2, 0), (b"", 2, 1), (b"index", 0, 1)):
+                with self.subTest(data=data, second=second):
+                    with zipfile.ZipFile(archive, "w") as zf:
+                        zf.writestr(zipfile.ZipInfo(prefix + "programs.json", (2025, 1, 1, 0, 0, 2)), b"{}")
+                        if data is not None:
+                            info = zipfile.ZipInfo(prefix + "programs.lwsbin", (2025, 1, 1, 0, 0, second))
+                            zf.writestr(info, data)
+                    self.assertEqual(verify.verify_dist_artifacts(root, "0.1.2", mock.Mock(), mock.Mock()), result)
 
     def test_win_packager_render_iss_template_escapes_quotes_and_rejects_newlines(self) -> None:
         from tools.release import win_packager

@@ -211,6 +211,33 @@ public sealed class ProgramBinaryEquivalenceTests : IDisposable
     }
 
     [Fact]
+    public void JsonWarmupSharesBootProgramsUntilTheArtifactChanges()
+    {
+        File.Delete(BinaryPath);
+        var boot = ProgramLoader.PreloadCommonEventsForBoot(JsonPath);
+        var vm = Register(boot);
+        boot.Clear();
+
+        var replacement = Program.FromSlots(5, "override", []);
+        ProgramLoader.SetModOverlay(new ModProgramOverlay { CommonEvents = new() { [5] = replacement } });
+        Assert.True(ProgramLoader.WarmDeferredMaps(JsonPath));
+        Assert.Same(replacement, ProgramLoader.LoadSingleCommonEvent(JsonPath, 5));
+        ProgramLoader.ClearModOverlay();
+
+        Assert.Equal("gate", ProgramLoader.LoadMapEvent(JsonPath, "Room.mps", 8)!.Title);
+        var warmed = ProgramLoader.LoadCommonEvents(JsonPath);
+        Assert.Equal(7, warmed.Count);
+        foreach (var (id, program) in warmed)
+            Assert.Same(vm.GetProgram(id), program);
+
+        DateTime modified = File.GetLastWriteTimeUtc(JsonPath);
+        File.WriteAllText(JsonPath, FixtureJson.Replace("wake", "dawn"));
+        File.SetLastWriteTimeUtc(JsonPath, modified.AddMinutes(1));
+        Assert.Equal("dawn", ProgramLoader.LoadSingleCommonEvent(JsonPath, 5)!.Title);
+        Assert.Equal("wake", vm.GetProgram(5)!.Title);
+    }
+
+    [Fact]
     public void SiblingSelectionHonorsNewerJsonBrotliAndModOverrides()
     {
         const string changed = """{"common_events":[{"id":5,"title":"changed","slots":[]}],"maps":[]}""";

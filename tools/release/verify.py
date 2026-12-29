@@ -19,6 +19,7 @@ for _p in (str(TOOLS_DIR), str(MOBILE_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import brotli_json  # noqa: E402
 import env_check  # noqa: E402
 import generate_release_checksums  # noqa: E402
 import ios_inject_data  # noqa: E402
@@ -198,6 +199,9 @@ def verify_ios_ipa_icons(ipa_path: Path) -> tuple[list[str], dict[str, Any]]:
         app_prefix = f"Payload/{apps[0]}"
         meta["app_prefix"] = app_prefix
         meta["brotli_json"] = f"{app_prefix}/game_data/programs.json.br" in names
+        issue = brotli_json.program_binary_archive_issue(zf, f"{app_prefix}/game_data")
+        if issue:
+            issues.append(issue)
 
         plist_arc = f"{app_prefix}/Info.plist"
         if plist_arc not in names:
@@ -385,6 +389,11 @@ def verify_dist_artifacts(
         if win_zip.is_file():
             with zipfile.ZipFile(win_zip, "r") as zf:
                 bad_zip = zf.testzip()
+                issue = brotli_json.program_binary_archive_issue(zf, f"{win_dir.name}/game_data")
+            if issue:
+                rc_all = 1
+                win_ok = False
+                ui.print(f"FAIL Windows ZIP: {issue}")
             if bad_zip is not None:
                 rc_all = 1
                 win_ok = False
@@ -529,7 +538,7 @@ def verify_dist_artifacts(
                 rc_all = 1
                 ios_ok = False
                 for issue in ios_icon_issues:
-                    ui.print(f"[bold red]✗ iOS 图标验真失败: {issue}[/bold red]" if has_rich else f"FAIL iOS icon: {issue}")
+                    ui.print(f"[bold red]✗ iOS IPA 验真失败: {issue}[/bold red]" if has_rich else f"FAIL iOS IPA: {issue}")
             else:
                 ui.print("[bold green]✓ iOS IPA ZIP CRC、媒体包与正式 AppIcon 验真通过[/bold green]" if has_rich else "OK: iOS IPA verified")
         ios_sums = ios_ipa.parent / "SHA256SUMS.txt"

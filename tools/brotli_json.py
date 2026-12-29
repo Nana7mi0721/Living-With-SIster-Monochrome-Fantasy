@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 BROTLI_JSON_NAMES = ("programs.json", "database.json", "map_tiles.json")
@@ -109,7 +112,45 @@ def compact_json_bytes(src: Path) -> bytes:
     return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
+def fresh_program_binary(src_dir: Path) -> Path | None:
+    binary = src_dir / "programs.lwsbin"
+    try:
+        info = binary.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(info.st_mode):
+        raise SystemExit("refusing symlink programs.lwsbin")
+    if not stat.S_ISREG(info.st_mode) or info.st_mtime_ns < (src_dir / "programs.json").stat().st_mtime_ns:
+        return None
+    if not info.st_size:
+        raise SystemExit("empty programs.lwsbin")
+    return binary
+
+
+def program_binary_archive_issue(archive: zipfile.ZipFile, game_data: str) -> str | None:
+    binary = f"{game_data}/programs.lwsbin"
+    entries = [i for i in archive.infolist() if i.filename.rstrip("/") == binary]
+    if not entries:
+        return None
+    if len(entries) != 1:
+        return f"duplicate {binary}"
+    info = entries[0]
+    file_type = stat.S_IFMT(info.external_attr >> 16)
+    if info.is_dir() or info.external_attr & 0x10 or file_type not in (0, stat.S_IFREG):
+        return f"not a regular file: {binary}"
+    if not info.file_size:
+        return f"empty {binary}"
+    fallback = f"{game_data}/programs.json"
+    timestamps = [i.date_time for i in archive.infolist() if i.filename in (fallback, fallback + ".br")]
+    if not timestamps:
+        return f"missing {fallback} or {fallback}.br"
+    if info.date_time < max(timestamps):
+        return f"stale {binary}"
+    return None
+
+
 def stage_game_data_dir(src_dir: Path, dst_dir: Path, use_brotli: bool = False, quality: int = 11) -> int:
+    binary = fresh_program_binary(src_dir)
     dst_dir.mkdir(parents=True, exist_ok=True)
     written = 0
     for f in sorted(src_dir.glob("*.json")):
@@ -124,6 +165,16 @@ def stage_game_data_dir(src_dir: Path, dst_dir: Path, use_brotli: bool = False, 
         written += 1
     if written == 0:
         raise SystemExit(f"no json files found in {src_dir}")
+    if binary is not None:
+        staged = dst_dir / binary.name
+        if staged.is_symlink():
+            raise SystemExit("refusing symlink destination programs.lwsbin")
+        shutil.copyfile(binary, staged)
+        # ProgramLoader compares mtimes after extraction. Equal times survive ZIP's two-second resolution.
+        fallback = dst_dir / ("programs.json.br" if use_brotli else "programs.json")
+        stamp = fallback.stat().st_mtime_ns
+        os.utime(staged, ns=(stamp, stamp))
+        written += 1
     return written
 
 

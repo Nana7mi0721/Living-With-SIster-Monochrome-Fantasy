@@ -459,6 +459,88 @@ class MobileToolsTest(unittest.TestCase):
             self.assertEqual(zipalign.parent.name, "36.1.0")
             self.assertEqual(apksigner_jar.parent.parent.name, "36.1.0")
 
+    def test_ios_program_binary_follows_plain_and_brotli_fallback_in_ipa(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gd, wa = _make_fake_payload(root / "src")
+            binary = gd / "programs.lwsbin"
+            binary.write_bytes(b"program index")
+            stamp = 1_700_000_001_000_000_000
+            os.utime(gd / "programs.json", ns=(stamp, stamp))
+            os.utime(binary, ns=(stamp, stamp + 100))
+            ipa, out = root / "in.ipa", root / "out.ipa"
+            _build_synthetic_ipa(ipa)
+            prefix = "Payload/Lwsmf.app/game_data/"
+            for brotli in (False, True):
+                with self.subTest(brotli=brotli):
+                    ios_inject_data.inject(ipa, gd, wa, out, None, None, True, use_brotli=brotli)
+                    with zipfile.ZipFile(out) as zf:
+                        fallback = prefix + ("programs.json.br" if brotli else "programs.json")
+                        index = zf.getinfo(prefix + binary.name)
+                        self.assertEqual(zf.read(index), binary.read_bytes())
+                        self.assertGreaterEqual(index.date_time, zf.getinfo(fallback).date_time)
+                        self.assertLess(zf.namelist().index(fallback), zf.namelist().index(index.filename))
+
+    def test_packagers_keep_json_when_program_binary_is_absent_or_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gd, wa = _make_fake_payload(root / "src")
+            binary = gd / "programs.lwsbin"
+            stamp = 1_700_000_001_000_000_000
+            os.utime(gd / "programs.json", ns=(stamp, stamp))
+            ipa, out = root / "in.ipa", root / "out.ipa"
+            entry = "Payload/Lwsmf.app/game_data/programs.lwsbin"
+            _build_synthetic_ipa(ipa, extra_member=entry)
+            for case, data in (("absent", None), ("stale", b"old"), ("stale-empty", b"")):
+                if data is not None:
+                    binary.write_bytes(data)
+                    os.utime(binary, ns=(stamp, stamp - 100))
+                staged = root / case
+                brotli_json.stage_game_data_dir(gd, staged)
+                self.assertFalse((staged / binary.name).exists())
+                self.assertTrue((staged / "programs.json").is_file())
+                ios_inject_data.inject(ipa, gd, wa, out, None, None, True)
+                with zipfile.ZipFile(out) as zf:
+                    self.assertNotIn(entry, zf.namelist())
+                    self.assertIn("Payload/Lwsmf.app/game_data/programs.json", zf.namelist())
+
+    def test_packagers_reject_empty_or_symlink_program_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gd, wa = _make_fake_payload(root / "src")
+            binary = gd / "programs.lwsbin"
+
+            def assert_rejected(error: str) -> None:
+                with self.assertRaisesRegex(SystemExit, error):
+                    brotli_json.stage_game_data_dir(gd, root / "bad")
+                with self.assertRaisesRegex(SystemExit, error):
+                    ios_inject_data.collect_payload_files("Payload/Lwsmf.app", gd, wa, None, None)
+
+            binary.touch()
+            assert_rejected("empty")
+            with self.subTest("dangling symlink"):
+                binary.unlink()
+                try:
+                    binary.symlink_to("missing")
+                except OSError:
+                    self.skipTest("symlink creation unavailable")
+                assert_rejected("symlink")
+
+    def test_ios_verifier_rejects_empty_or_symlink_program_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ipa = Path(tmp) / "bad.ipa"
+            name = "Payload/Lwsmf.app/game_data/programs.lwsbin"
+            for kind, data in ((stat.S_IFREG, b""), (stat.S_IFLNK, b"target")):
+                _build_synthetic_ipa(ipa)
+                with zipfile.ZipFile(ipa, "a") as zf:
+                    zf.writestr(zipfile.ZipInfo("Payload/Lwsmf.app/game_data/programs.json"), b"{}")
+                    info = zipfile.ZipInfo(name)
+                    info.create_system = 3
+                    info.external_attr = (kind | 0o644) << 16
+                    zf.writestr(info, data)
+                issues, _ = release_tui.verify_ios_ipa_icons(ipa)
+                self.assertTrue(any(name in issue for issue in issues), issues)
+
     def test_ios_inject_preserves_modes_and_replaces_data(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)

@@ -319,7 +319,13 @@ def collect_payload_files(
         else:
             payload = src
             out_name = name
-        files[f"{app_prefix}/game_data/{out_name}"] = (payload, st.st_mtime, stat.S_IFREG | (st.st_mode & 0o777))
+        mode = stat.S_IFREG | (st.st_mode & 0o777)
+        files[f"{app_prefix}/game_data/{out_name}"] = (payload, st.st_mtime, mode)
+        if name == "programs.json":
+            binary = brotli_json.fresh_program_binary(gd)
+            if binary is not None:
+                # Use the fallback's timestamp so local DOS time conversion cannot reverse freshness.
+                files[f"{app_prefix}/game_data/programs.lwsbin"] = (binary, st.st_mtime, mode)
 
     for name in PROJECT_FILES:
         src = wa / "BasicData" / name
@@ -528,6 +534,9 @@ def inject(
                         fail("output IPA bundle mismatch")
                     prog_req = f"{app_prefix}/game_data/programs.json" + (".br" if use_brotli else "")
                     req_list = [prog_req, f"{app_prefix}/work/all/media.pak"]
+                    binary = f"{app_prefix}/game_data/programs.lwsbin"
+                    if binary in payload_files:
+                        req_list.append(binary)
                     if rendered_icons:
                         req_list.extend(
                             [
@@ -539,6 +548,9 @@ def inject(
                     for req in req_list:
                         if req not in check_names:
                             fail(f"output IPA missing injected entry: {req}")
+                    issue = brotli_json.program_binary_archive_issue(check_zip, f"{app_prefix}/game_data")
+                    if issue:
+                        fail(f"output IPA: {issue}")
                     pak_info = check_zip.getinfo(f"{app_prefix}/work/all/media.pak")
                     if pak_info.compress_type != zipfile.ZIP_STORED:
                         fail(f"output IPA media.pak must be ZIP_STORED (got method={pak_info.compress_type})")
