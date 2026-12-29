@@ -109,6 +109,141 @@ class AndroidDisplayRefreshHelperTest {
         }
     }
 
+    private class DispatchHost {
+        val ui = ArrayDeque<Runnable>()
+        val deferred = ArrayDeque<Runnable>()
+        var usable = true
+        private val coordinator = AndroidDisplayRefreshHelper.RefreshRateDispatchCoordinator()
+
+        fun dispatch(
+            isMainThread: Boolean = false,
+            applyAction: (onMissingSurface: () -> Unit) -> Boolean,
+        ) = coordinator.dispatch(
+            activity = this,
+            isMainThread = isMainThread,
+            isUsable = { it.usable },
+            postToUi = { host, task -> host.ui.addLast(task) },
+            postDeferred = { host, task -> host.deferred.addLast(task) },
+            applyAction = { _, onMissingSurface -> applyAction(onMissingSurface) },
+        )
+    }
+
+    @Test
+    fun mainThreadReturnsExactApplyResultWithoutPosting() {
+        val host = DispatchHost()
+        assertTrue(host.dispatch(isMainThread = true) { true })
+        assertFalse(host.dispatch(isMainThread = true) { missing ->
+            missing()
+            false
+        })
+        assertTrue(host.ui.isEmpty())
+        assertTrue(host.deferred.isEmpty())
+    }
+
+    @Test
+    fun backgroundDispatchReturnsBeforeUiRunsAndDoesNotRetryOtherFailures() {
+        val host = DispatchHost()
+        var calls = 0
+        assertTrue(host.dispatch {
+            calls++
+            false
+        })
+        assertEquals(0, calls)
+        host.ui.single().run()
+        assertEquals(1, calls)
+        assertTrue(host.deferred.isEmpty())
+    }
+
+    @Test
+    fun backgroundDispatchRejectsUnusableActivityAndRechecksBeforeApplying() {
+        val host = DispatchHost()
+        host.usable = false
+        assertFalse(host.dispatch { error("Unusable activity") })
+        assertTrue(host.ui.isEmpty())
+
+        host.usable = true
+        assertTrue(host.dispatch { error("Activity became unusable") })
+        host.usable = false
+        host.ui.single().run()
+        assertTrue(host.deferred.isEmpty())
+    }
+
+    @Test(timeout = 1000)
+    fun rapidRequestsReturnWithoutWaitingAndOnlyApplyLatestRate() {
+        val host = DispatchHost()
+        val applied = mutableListOf<Int>()
+        repeat(10) { index ->
+            assertTrue(host.dispatch { applied.add(index) })
+        }
+        assertTrue(applied.isEmpty())
+        host.ui.forEach { it.run() }
+        assertEquals(listOf(9), applied)
+        assertTrue(host.deferred.isEmpty())
+    }
+
+    @Test
+    fun missingSurfaceRetriesOnceWhetherOrNotTheSurfaceBecomesReady() {
+        for (readyOnRetry in listOf(true, false)) {
+            val host = DispatchHost()
+            var surfaceReady = false
+            val attempts = mutableListOf<Boolean>()
+            host.dispatch { missing ->
+                attempts.add(surfaceReady)
+                if (!surfaceReady) missing()
+                surfaceReady
+            }
+            host.ui.removeFirst().run()
+            assertEquals(listOf(false), attempts)
+            surfaceReady = readyOnRetry
+            host.deferred.removeFirst().run()
+            assertEquals(listOf(false, readyOnRetry), attempts)
+            assertTrue(host.ui.isEmpty())
+            assertTrue(host.deferred.isEmpty())
+        }
+    }
+
+    @Test
+    fun supersededDuringApplyDoesNotScheduleSurfaceRetry() {
+        val host = DispatchHost()
+        host.dispatch { missing ->
+            missing()
+            assertTrue(host.dispatch(isMainThread = true) { true })
+            false
+        }
+        host.ui.removeFirst().run()
+        assertTrue(host.deferred.isEmpty())
+    }
+
+    @Test
+    fun newerMainThreadRequestCancelsDeferredSurfaceRetry() {
+        val host = DispatchHost()
+        val applied = mutableListOf<Int>()
+        host.dispatch { missing ->
+            applied.add(60)
+            missing()
+            false
+        }
+        host.ui.removeFirst().run()
+        assertTrue(host.dispatch(isMainThread = true) { applied.add(120) })
+        host.deferred.single().run()
+        assertEquals(listOf(60, 120), applied)
+    }
+
+    @Test
+    fun deferredRetrySkipsActivityThatBecameUnusable() {
+        val host = DispatchHost()
+        var attempts = 0
+        host.dispatch { missing ->
+            attempts++
+            missing()
+            false
+        }
+        host.ui.removeFirst().run()
+        host.usable = false
+        host.deferred.single().run()
+        assertEquals(1, attempts)
+    }
+
     @Test
     fun applyTargetFrameRatePlanReturnsFalseWithoutValidSurfaceOnApi30Plus() {
         val plan = TargetFrameRatePlan(preferredDisplayModeId = 2, preferredRefreshRate = 120f, surfaceFrameRate = 120f)
