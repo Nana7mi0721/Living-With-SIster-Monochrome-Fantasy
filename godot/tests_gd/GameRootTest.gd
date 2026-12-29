@@ -5372,6 +5372,17 @@ func _test_mobile_viewport_coordinates(script: GDScript, failures: Array[String]
 	var stage := PictureStage.new()
 	win.add_child(stage)
 	prefs.setup_mobile_scene(stage)
+	var surface := prefs._mobile_scene_surface
+	if surface.texture_filter != CanvasItem.TEXTURE_FILTER_LINEAR:
+		failures.append("Fit-Linear must smooth the mobile scene at setup")
+	prefs.scale_mode_idx = 1
+	prefs.apply_scaling_mode(stage)
+	if surface.texture_filter != CanvasItem.TEXTURE_FILTER_NEAREST:
+		failures.append("switching to Fit-Nearest must update the existing mobile surface")
+	prefs.scale_mode_idx = 2
+	prefs.apply_scaling_mode(stage)
+	if surface.texture_filter != CanvasItem.TEXTURE_FILTER_LINEAR:
+		failures.append("switching back to Fit-Linear must restore mobile smoothing")
 	var scene := stage.layer(PictureStage.LAYER_MAP).get_viewport() as SubViewport
 	if scene == null or scene.size != base or not scene.gui_disable_input:
 		failures.append("mobile map and scene must use a 1024x576 render target without input")
@@ -5393,6 +5404,23 @@ func _test_mobile_viewport_coordinates(script: GDScript, failures: Array[String]
 			failures.append("physical touch missed logical save row %d" % row)
 		touch.pressed = false
 		win.push_input(touch, false)
+
+	var nearest_stage := PictureStage.new()
+	win.add_child(nearest_stage)
+	prefs.scale_mode_idx = 1
+	prefs.setup_mobile_scene(nearest_stage)
+	surface = prefs._mobile_scene_surface
+	if surface.texture_filter != CanvasItem.TEXTURE_FILTER_NEAREST:
+		failures.append("Fit-Nearest must use nearest sampling at mobile scene setup")
+	prefs.scale_mode_idx = 0
+	win.size = base
+	prefs.apply_scaling_mode(nearest_stage)
+	if surface.texture_filter != CanvasItem.TEXTURE_FILTER_LINEAR:
+		failures.append("Integer must use linear filtering below a 2x fit")
+	win.size = base * 2
+	prefs.apply_scaling_mode(nearest_stage)
+	if surface.texture_filter != CanvasItem.TEXTURE_FILTER_NEAREST:
+		failures.append("Integer must restore nearest filtering when 2x fits")
 	win.free()
 
 

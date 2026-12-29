@@ -229,6 +229,70 @@ class MobileToolsTest(unittest.TestCase):
             os.utime(binary, (1, 1))
             self.assertNotIn(binary, [src for _, src, _ in android_data.collect_plan(gd, wa)])
 
+    def test_verify_apk_checks_program_index_against_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gd, wa = _make_fake_payload(root / "src")
+            data = b"program index"
+            (gd / "programs.lwsbin").write_bytes(data)
+            dest = root / "stage"
+            self.assertEqual(android_data.main([
+                "stage", "--allow-temp", "--game-data", str(gd), "--work-all", str(wa), "--dest", str(dest),
+            ]), 0)
+            manifest_path = dest / android_data.MANIFEST_FILENAME
+            manifest = json.loads(manifest_path.read_bytes())
+            index = next(f for f in manifest["files"] if f["logical"] == "game_data/programs.lwsbin")
+            others = [f for f in manifest["files"] if f is not index]
+            blob = dest / index["staged"]
+            apk = root / "index.apk"
+            for asset in (manifest_path, blob):
+                with self.subTest(duplicate=asset.name):
+                    _build_valid_apk(apk, dest)
+                    with zipfile.ZipFile(apk, "a") as archive, self.assertWarns(UserWarning):
+                        archive.writestr(f"assets/mobile_data/{asset.relative_to(dest).as_posix()}", asset.read_bytes())
+                    self.assertEqual(android_data.main(["verify-apk", str(apk)]), 1)
+
+            for case, declarations, content, expected in (
+                ("valid", [index], data, 0),
+                ("optional size", [{k: v for k, v in index.items() if k != "bytes"}], data, 0),
+                ("absent from both", [], None, 0),
+                ("missing", [index], None, 1),
+                ("empty", [dict(index, bytes=0, sha256=hashlib.sha256(b"").hexdigest())], b"", 1),
+                ("truncated", [index], data[:-1], 1),
+                ("wrong size", [dict(index, bytes=len(data) + 1)], data, 1),
+                ("same-size corruption", [index], data.upper(), 1),
+                ("missing digest", [{k: v for k, v in index.items() if k != "sha256"}], data, 1),
+                ("bad digest", [dict(index, sha256="z" * 64)], data, 1),
+                ("wrong staged path", [dict(index, staged="wrong.blob")], data, 1),
+                ("wrong logical path", [dict(index, logical="wrong")], data, 1),
+                ("duplicate declaration", [index, index], data, 1),
+                ("undeclared", [], data, 1),
+            ):
+                with self.subTest(case=case):
+                    manifest["files"] = others + declarations
+                    manifest_path.write_bytes(json.dumps(manifest).encode())
+                    if content is None:
+                        blob.unlink(missing_ok=True)
+                    else:
+                        blob.write_bytes(content)
+                    _build_valid_apk(apk, dest)
+                    self.assertEqual(android_data.main(["verify-apk", str(apk)]), expected)
+
+    def test_verify_apk_rejects_invalid_mobile_manifest_without_program_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gd, wa = _make_fake_payload(root / "src")
+            dest = root / "stage"
+            self.assertEqual(android_data.main([
+                "stage", "--allow-temp", "--game-data", str(gd), "--work-all", str(wa), "--dest", str(dest),
+            ]), 0)
+            apk = root / "invalid.apk"
+            for raw in (b"{", b"[]", b"{}", b'{"files":{}}', b'{"files":[null]}', b'{"files":[{}]}'):
+                with self.subTest(manifest=raw):
+                    (dest / android_data.MANIFEST_FILENAME).write_bytes(raw)
+                    _build_valid_apk(apk, dest)
+                    self.assertEqual(android_data.main(["verify-apk", str(apk)]), 1)
+
     def test_android_stage_and_verify_apk(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -269,6 +333,7 @@ class MobileToolsTest(unittest.TestCase):
             self.assertEqual(android_data.main(["verify-apk", str(bad_apk)]), 1)
 
             for required_entry in (
+                "assets/mobile_data/mobile_data_manifest.json",
                 "assets/mobile_data/game_data/manifest.json.blob",
                 "assets/mobile_data/work/all/BasicData/CDataBase.project.blob",
                 "assets/mobile_data/work/all/BasicData/SysDatabase.project.blob",
@@ -2534,6 +2599,8 @@ class MobileToolsTest(unittest.TestCase):
         )
         expected_android_cache_key = (
             "custom-tpl-${{ env.GODOT_RELEASE }}-android-arm64-srcv2-"
+            "ndk-${{ env.ANDROID_NDK_VERSION }}-sdk-${{ env.ANDROID_SDK_PLATFORM }}-"
+            "build-tools-${{ env.ANDROID_BUILD_TOOLS_VERSION }}-"
             "${{ hashFiles('tools/templates/build_custom_template.py', 'tools/templates/custom_2d_mono.py') }}"
         )
         self.assertEqual(tpl_wf.count(f"key: {expected_android_cache_key}"), 2)

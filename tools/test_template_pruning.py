@@ -96,6 +96,28 @@ class TemplatePruningTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Ambiguous"):
                     builder.find_built_binary(bin_dir, platform)
 
+    def test_android_template_cache_tracks_installed_toolchain(self) -> None:
+        workflow = (REPO_ROOT / ".github/workflows/custom-templates.yml").read_text(encoding="utf-8")
+        android = workflow.split("  build-android:", 1)[1].split("  build-ios:", 1)[0]
+        job, steps = android.split("    steps:", 1)
+        install = next(line for line in steps.splitlines() if '"$SDKMANAGER" --sdk_root=' in line and "ndk;" in line)
+        self.assertIn('ANDROID_NDK_ROOT=$SDK_ROOT/ndk/${ANDROID_NDK_VERSION}', steps)
+        keys = []
+        for action in ("restore", "save"):
+            step, = (s for s in steps.split("      - name:") if f"uses: actions/cache/{action}@" in s)
+            key, = (line.strip() for line in step.splitlines() if line.strip().startswith("key:"))
+            keys.append(key)
+        self.assertEqual(keys[0], keys[1])
+        for package, variable, version in (
+            ("ndk", "ANDROID_NDK_VERSION", "29.0.14206865"),
+            ("platforms", "ANDROID_SDK_PLATFORM", "android-36"),
+            ("build-tools", "ANDROID_BUILD_TOOLS_VERSION", "36.1.0"),
+        ):
+            with self.subTest(package=package):
+                self.assertIn(f'{variable}: "{version}"', job)
+                self.assertIn(f'"{package};${{{variable}}}"', install)
+                self.assertIn("${{ env." + variable + " }}", keys[0])
+
     def test_android_preset_keeps_gradle_disabled(self) -> None:
         presets = configparser.ConfigParser(interpolation=None)
         presets.read(REPO_ROOT / "godot" / "export_presets.cfg", encoding="utf-8")

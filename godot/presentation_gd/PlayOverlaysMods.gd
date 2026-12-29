@@ -1014,12 +1014,11 @@ func present_mod_import_batch(batch: Dictionary) -> void:
 		_finish_mod_job(job_spec, res)
 
 
-func _on_mod_zip_file_selected(path: String) -> void:
+func _on_mod_zip_file_selected(path: String, staged_copy: bool = false) -> void:
 	_mods_picker_active = false
 	if path.is_empty():
 		return
 	var resolved_path := path
-	var is_temp := _is_ios_import_temp_path(path)
 	if path.begins_with("content://") or path.begins_with("res://") or path.begins_with("user://"):
 		var cache_dir := ProjectSettings.globalize_path("user://cache/transfer")
 		resolved_path = _SaveTransferArchive.stage_uri_to_temp_file(path, cache_dir, _SaveTransferArchive.MOD_ARCHIVE_MAX_BYTES)
@@ -1027,12 +1026,12 @@ func _on_mod_zip_file_selected(path: String) -> void:
 			if _mods_status_label != null:
 				_mods_status_label.text = "读取所选 Mod 文件失败或超过 512 MiB 大小限制。"
 			return
-		is_temp = true
+		staged_copy = true
 
 	var orig_leaf := path.get_file().uri_decode().get_file()
 	var bridge := _ensure_mods_bridge()
 	if bridge == null or (not bridge.has_method("ImportModZip") and not bridge.has_method("StartImportModZipAsync")):
-		if is_temp:
+		if staged_copy:
 			_cleanup_temp_import_file(resolved_path)
 		return
 
@@ -1042,7 +1041,7 @@ func _on_mod_zip_file_selected(path: String) -> void:
 		"mods_dir": _effective_mods_dir(),
 		"zip_path": resolved_path,
 		"display_name": orig_leaf,
-		"delete_temp": is_temp,
+		"delete_temp": staged_copy,
 		"use_transfer_cleanup": true,
 		"is_lan": false,
 	}

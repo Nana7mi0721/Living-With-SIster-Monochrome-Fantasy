@@ -89,6 +89,7 @@ var show_title_fps := false
 var title_fps_timer := 0.0
 var last_safe_area := Rect2i()
 var safe_area_poll_timer := 0.0
+var _mobile_scene_surface: TextureRect
 var _last_screen_id := -1
 var _last_active_refresh_hz := -1.0
 var _last_refresh_hz: float = -1.0:
@@ -851,13 +852,24 @@ func setup_mobile_scene(stage: PictureStage) -> void:
 
 	var surface := TextureRect.new()
 	surface.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	surface.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
 	surface.texture = scene.get_texture()
 	stage.add_child(surface)
 	surface.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_mobile_scene_surface = surface
+	_sync_mobile_scene_filter()
+
+
+func _sync_mobile_scene_filter() -> void:
+	if not is_instance_valid(_mobile_scene_surface):
+		return
+	var nearest := scale_mode_idx == 1
+	if scale_mode_idx == 0:
+		nearest = integer_scale_fits(_mobile_scene_surface.get_window().size, BASE_WINDOW_SIZE)
+	_mobile_scene_surface.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST if nearest else CanvasItem.TEXTURE_FILTER_LINEAR
 
 
 func apply_scaling_mode(host: Node) -> void:
+	_sync_mobile_scene_filter()
 	if is_headless() or host == null or not is_instance_valid(host) or not host.is_inside_tree():
 		return
 	var win := host.get_window()

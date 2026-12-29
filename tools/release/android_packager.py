@@ -487,6 +487,41 @@ def _verify_apk_manifest_with_aapt2(apk_path: Path) -> None:
     print(f"AAPT2_VERIFY_OK aapt2={aapt2} gradle_build=true", flush=True)
 
 
+def _publish_apk(tmp_apk: Path, apk_out: Path) -> None:
+    sha = sha256_file(tmp_apk)
+    size = tmp_apk.stat().st_size
+    # The APK and its checksum are separate atomic writes. Keep the old APK until both succeed.
+    previous = tmp_apk.with_suffix(".previous") if apk_out.exists() else None
+    if previous is not None:
+        try:
+            os.link(apk_out, previous)
+        except OSError:
+            # Removable filesystems such as exFAT do not support hard links.
+            previous.touch(exist_ok=False)
+            try:
+                shutil.copy2(apk_out, previous)
+            except BaseException:
+                previous.unlink()
+                raise
+    try:
+        os.replace(tmp_apk, apk_out)
+    except BaseException:
+        if previous is not None:
+            previous.unlink()
+        raise
+    try:
+        write_text_atomic(apk_out.parent / "SHA256SUMS.txt", f"{sha}  {apk_out.name}\n")
+    except BaseException:
+        if previous is not None:
+            os.replace(previous, apk_out)
+        else:
+            os.replace(apk_out, tmp_apk)
+        raise
+    if previous is not None:
+        previous.unlink()
+    print(f"ANDROID_PACKAGE_OK apk={apk_out} bytes={size} sha256={sha}", flush=True)
+
+
 def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> int:
     try:
         validate_semver_version(args.version)
@@ -560,6 +595,7 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
     out_dir = normalize_cli_path(args.out_dir, repo_root) if args.out_dir.strip() else repo_root / "dist/android" / args.version
     apk_name = f"LWSMF-{args.version}-android-arm64.apk"
     apk_out = out_dir / apk_name
+    tmp_apk: Path | None = None
     version_code = _version_code_from_semver(args.version)
 
     tag = f"{os.getpid()}.{uuid.uuid4().hex[:8]}"
@@ -637,11 +673,9 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
         if os.environ.get("ANDROID_DOTNET_ROOT"):
             env["DOTNET_ROOT"] = os.environ["ANDROID_DOTNET_ROOT"]
 
-        if apk_out.exists():
-            if not args.force:
-                print(f"ERROR: APK already exists (pass --force): {apk_out}", file=sys.stderr, flush=True)
-                return 2
-            apk_out.unlink()
+        if apk_out.exists() and not args.force:
+            print(f"ERROR: APK already exists (pass --force): {apk_out}", file=sys.stderr, flush=True)
+            return 2
 
         if media_pak_path is not None:
             effective_pak = media_pak_path
@@ -928,6 +962,10 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
                 cwd=repo_root,
                 env=env,
             )
+            with tempfile.NamedTemporaryFile(
+                dir=apk_out.parent, prefix=f".{apk_out.stem}.", suffix=".apk", delete=False,
+            ) as tmp:
+                tmp_apk = Path(tmp.name)
             run_step(
                 [
                     sys.executable,
@@ -944,13 +982,13 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
                     "300",
                     "--preserve-templates",
                     "--expect-file",
-                    str(apk_out),
+                    str(tmp_apk),
                     "--log",
                     str(export_log),
                     "--",
                     export_flag,
                     "Android",
-                    str(apk_out),
+                    str(tmp_apk),
                 ],
                 cwd=repo_root,
                 env=env,
@@ -958,13 +996,14 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
             check_godot_export_log_fatal(export_log, "Android export")
 
         print("== verifying exported APK ==", flush=True)
-        run_step([sys.executable, str(repo_root / "tools/mobile/android_data.py"), "verify-apk", str(apk_out)], cwd=repo_root, env=env)
+        verify_cmd = [sys.executable, str(repo_root / "tools/mobile/android_data.py"), "verify-apk", str(tmp_apk)]
+        run_step(verify_cmd, cwd=repo_root, env=env)
 
         print("== trimming, aligning, and signing APK ==", flush=True)
         post_cmd = [
             sys.executable,
             str(repo_root / "tools/mobile/postprocess_android_apk.py"),
-            str(apk_out),
+            str(tmp_apk),
             "--keystore",
             str(sign_ks),
             "--ks-user",
@@ -978,18 +1017,17 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
         run_step(post_cmd, cwd=repo_root, env=post_env)
 
         print("== verifying postprocessed APK ==", flush=True)
-        run_step([sys.executable, str(repo_root / "tools/mobile/android_data.py"), "verify-apk", str(apk_out)], cwd=repo_root, env=env)
-
-        _verify_apk_manifest_with_aapt2(apk_out)
-
-        sha = sha256_file(apk_out)
-        write_text_atomic(apk_out.parent / "SHA256SUMS.txt", f"{sha}  {apk_out.name}\n")
-        print(f"ANDROID_PACKAGE_OK apk={apk_out} bytes={apk_out.stat().st_size} sha256={sha}", flush=True)
+        run_step(verify_cmd, cwd=repo_root, env=env)
+        _verify_apk_manifest_with_aapt2(tmp_apk)
+        _publish_apk(tmp_apk, apk_out)
         return 0
-    except RuntimeError as exc:
+    except (RuntimeError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr, flush=True)
         return 1
     finally:
+        if tmp_apk is not None:
+            tmp_apk.unlink(missing_ok=True)
+            Path(f"{tmp_apk}.idsig").unlink(missing_ok=True)
         if mobile_data_staged:
             shutil.rmtree(stage_dir, ignore_errors=True)
         shutil.rmtree(android_build_stage, ignore_errors=True)

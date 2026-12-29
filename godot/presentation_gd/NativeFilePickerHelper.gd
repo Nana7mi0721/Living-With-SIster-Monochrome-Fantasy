@@ -20,21 +20,12 @@ func _host() -> Control:
 
 
 static func is_ios_import_temp_path(file_path: String) -> bool:
-	if file_path.is_empty():
-		return false
-	var norm := file_path.replace("\\", "/")
-	if norm.get_base_dir().get_file().begins_with("Lwsmf-import-"):
-		return true
-	var temp_dir := OS.get_temp_dir().replace("\\", "/").rstrip("/")
-	return not temp_dir.is_empty() and norm.begins_with(temp_dir + "/")
+	return file_path.replace("\\", "/").get_base_dir().get_file().begins_with("Lwsmf-import-")
 
 
 static func cleanup_temp_import_file(file_path: String) -> void:
-	if file_path.is_empty():
-		return
-	var parent_dir := file_path.get_base_dir()
-	if parent_dir.replace("\\", "/").get_file().begins_with("Lwsmf-import-"):
-		_SaveTransferArchive.remove_dir_recursive(parent_dir)
+	if is_ios_import_temp_path(file_path):
+		_SaveTransferArchive.remove_dir_recursive(file_path.get_base_dir())
 	elif FileAccess.file_exists(file_path):
 		DirAccess.remove_absolute(file_path)
 
@@ -145,11 +136,13 @@ func poll_ios_file_picker() -> void:
 		if raw_err == "原生桥接不可用":
 			raw_err = ""
 	var safe_err := _CrashFlightRecorder.redact_text(raw_err) if not raw_err.is_empty() else ""
+	# Only the iOS picker supplies a private import directory. Desktop dialogs return originals.
+	var staged_copy := is_ios_import_temp_path(path)
 	if mode == "import":
 		if status == 0 and not path.is_empty():
 			if h._transfer_open:
-				Callable(h, "_on_transfer_file_selected").call(path)
-			elif is_ios_import_temp_path(path):
+				Callable(h, "_on_transfer_file_selected").call(path, staged_copy)
+			elif staged_copy:
 				cleanup_temp_import_file(path)
 		elif status == 1:
 			if h._transfer_status != null:
@@ -161,8 +154,8 @@ func poll_ios_file_picker() -> void:
 	elif mode == "import_mod":
 		if status == 0 and not path.is_empty():
 			if h._mods_open:
-				Callable(h, "_on_mod_zip_file_selected").call(path)
-			elif is_ios_import_temp_path(path):
+				Callable(h, "_on_mod_zip_file_selected").call(path, staged_copy)
+			elif staged_copy:
 				cleanup_temp_import_file(path)
 		elif status == 1:
 			if h._mods_status_label != null:
@@ -190,9 +183,9 @@ func poll_ios_file_picker() -> void:
 		elif status != 1:
 			h.show_toast("诊断日志已复制到剪贴板")
 	else:
-		cleanup_ios_export_temp()
-		if is_ios_import_temp_path(path):
+		if mode == "abandoned" and h._ios_export_temp_dir.is_empty() and staged_copy:
 			cleanup_temp_import_file(path)
+		cleanup_ios_export_temp()
 
 
 ## iOS has no save-file dialog, so materialize the export locally and hand it to the system picker.

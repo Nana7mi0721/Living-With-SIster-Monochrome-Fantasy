@@ -24,6 +24,7 @@ import struct
 import sys
 import tempfile
 import zipfile
+import zlib
 from pathlib import Path, PurePosixPath
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -320,6 +321,54 @@ def cmd_stage(args: argparse.Namespace) -> int:
     return 0
 
 
+def _verify_program_index(zf: zipfile.ZipFile, infos: dict[str, zipfile.ZipInfo]) -> None:
+    manifest_name = f"assets/mobile_data/{MANIFEST_FILENAME}"
+    logical = "game_data/programs.lwsbin"
+    staged = logical + BLOB_SUFFIX
+    blob_name = f"assets/mobile_data/{staged}"
+    if len(infos) != len(zf.infolist()):
+        names = zf.namelist()
+        for name in (manifest_name, blob_name):
+            if names.count(name) > 1:
+                raise ValueError(f"duplicate APK asset: {name}")
+    manifest = json.loads(zf.read(manifest_name))
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), list):
+        raise ValueError("expected a files array")
+    index = None
+    for entry in manifest["files"]:
+        if not isinstance(entry, dict) or not all(
+            isinstance(entry.get(key), str) and entry[key] for key in ("logical", "staged")
+        ):
+            raise ValueError("invalid file entry")
+        if entry["logical"] == logical:
+            if entry["staged"] != staged or index is not None:
+                raise ValueError(f"invalid or duplicate declaration for {logical}")
+            index = entry
+        elif entry["staged"] == staged:
+            raise ValueError(f"incorrect logical path for {staged}")
+
+    info = infos.get(blob_name)
+    if index is None:
+        if info is not None:
+            raise ValueError(f"undeclared APK asset: {blob_name}")
+        return
+    if info is None or info.file_size == 0:
+        raise ValueError(f"missing or empty APK asset: {blob_name}")
+    if "bytes" in index and (type(index["bytes"]) is not int or index["bytes"] != info.file_size):
+        raise ValueError(f"byte count mismatch for {blob_name}")
+    expected = index.get("sha256")
+    if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", expected):
+        raise ValueError(f"missing or invalid sha256 for {logical}")
+    digest = hashlib.sha256()
+    with zf.open(info) as blob:
+        for chunk in iter(lambda: blob.read(1 << 20), b""):
+            digest.update(chunk)
+        if blob.tell() != info.file_size:
+            raise ValueError(f"truncated APK asset: {blob_name}")
+    if digest.hexdigest() != expected.lower():
+        raise ValueError(f"sha256 mismatch for {blob_name}")
+
+
 def cmd_verify_apk(args: argparse.Namespace) -> int:
     apk = args.apk.resolve()
     if not apk.is_file() or not zipfile.is_zipfile(apk):
@@ -328,14 +377,20 @@ def cmd_verify_apk(args: argparse.Namespace) -> int:
     errors: list[str] = []
     with zipfile.ZipFile(apk, "r") as zf:
         infos = {info.filename: info for info in zf.infolist()}
+        manifest_entry = f"assets/mobile_data/{MANIFEST_FILENAME}"
         required = [
-            f"assets/mobile_data/{MANIFEST_FILENAME}",
+            manifest_entry,
             f"assets/mobile_data/work/all/media.pak{MEDIA_BLOB_SUFFIX}",
             *(f"assets/mobile_data/work/all/BasicData/{name}{BLOB_SUFFIX}" for name in PROJECT_FILES),
         ]
         for req in required:
             if req not in infos or infos[req].file_size <= 0:
                 errors.append(f"missing or empty APK asset: {req}")
+        if manifest_entry in infos and infos[manifest_entry].file_size:
+            try:
+                _verify_program_index(zf, infos)
+            except (ValueError, zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, OSError) as exc:
+                errors.append(f"{MANIFEST_FILENAME}: {exc}")
         for name in GAME_DATA_FILES:
             plain = f"assets/mobile_data/game_data/{name}{BLOB_SUFFIX}"
             br = f"assets/mobile_data/game_data/{name}.br{BLOB_SUFFIX}"

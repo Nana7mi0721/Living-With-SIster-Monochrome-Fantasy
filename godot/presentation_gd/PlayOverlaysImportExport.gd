@@ -823,10 +823,10 @@ func _apply_multi_batch_items(items: Array[Dictionary], backup_dir: String) -> D
 	return {"ok": true, "count": imported, "error": "", "backup_path": backup_path}
 
 
-func _on_transfer_file_selected(path: String) -> void:
+func _on_transfer_file_selected(path: String, staged_copy: bool = false) -> void:
 	if _file_dialog_mode == "import_mod_zip":
 		if _mods_open and not path.is_empty():
-			Callable(self, "_on_mod_zip_file_selected").call(path)
+			Callable(self, "_on_mod_zip_file_selected").call(path, staged_copy)
 		return
 	if not _transfer_open or path.is_empty():
 		return
@@ -839,7 +839,6 @@ func _on_transfer_file_selected(path: String) -> void:
 
 	_clear_pending_import()
 	var resolved_path := path
-	var is_temp := _is_ios_import_temp_path(path)
 	if path.begins_with("content://") or path.begins_with("res://") or path.begins_with("user://"):
 		var cache_dir := ProjectSettings.globalize_path("user://cache/transfer")
 		resolved_path = stage_uri_to_temp_file(path, cache_dir)
@@ -847,7 +846,7 @@ func _on_transfer_file_selected(path: String) -> void:
 			if _transfer_status != null:
 				_transfer_status.text = "读取所选文件失败或文件超过大小限制。"
 			return
-		is_temp = true
+		staged_copy = true
 
 	var orig_leaf := path.get_file().uri_decode().get_file()
 	var info := inspect_import_file(resolved_path, _transfer_session, _transfer_save_dir, orig_leaf)
@@ -855,7 +854,7 @@ func _on_transfer_file_selected(path: String) -> void:
 		if has_method("_try_import_as_mod_zip"):
 			var mod_res: Dictionary = call("_try_import_as_mod_zip", resolved_path, orig_leaf)
 			if bool(mod_res.get("handled", false)):
-				if is_temp:
+				if staged_copy:
 					_cleanup_temp_import_file(resolved_path)
 				if bool(mod_res.get("ok", false)):
 					var mod_name := str(mod_res.get("name", orig_leaf))
@@ -874,14 +873,14 @@ func _on_transfer_file_selected(path: String) -> void:
 				elif _transfer_status != null:
 					_transfer_status.text = "Mod 导入失败：%s" % str(mod_res.get("error", "未知错误"))
 				return
-		if is_temp:
+		if staged_copy:
 			_cleanup_temp_import_file(resolved_path)
 		if _transfer_status != null:
 			_transfer_status.text = str(info.get("error", "存档校验失败"))
 		return
 
 	_pending_import_path = resolved_path
-	_pending_import_is_temp = is_temp
+	_pending_import_is_temp = staged_copy
 	_pending_orig_leaf = orig_leaf
 	_pending_import_info = info
 

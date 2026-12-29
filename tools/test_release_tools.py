@@ -2,6 +2,7 @@
 """Unit tests for release notes extraction, SHA256SUMS generation, and workflow contracts."""
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import subprocess
@@ -673,6 +674,131 @@ class ReleaseToolsTest(unittest.TestCase):
             env = lint_decisions.sanitized_git_env()
         self.assertNotIn("GIT_CONFIG_COUNT", env)
         self.assertNotIn("GIT_CONFIG_KEY_0", env)
+
+
+class AndroidApkPublicationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        (self.root / "godot").mkdir()
+        self.apk = self.root / "dist/android/1.2.3/LWSMF-1.2.3-android-arm64.apk"
+        self.apk.parent.mkdir(parents=True)
+        self.apk.write_bytes(b"original")
+        self.sums = self.apk.parent / "SHA256SUMS.txt"
+        self.sums.write_bytes(b"original checksums")
+
+    def _package(self, *flags: str, failure: str = "") -> int:
+        from tools.release import android_packager
+
+        self.steps = []
+        self.output = io.StringIO()
+        replace = os.replace
+
+        def step(name):
+            self.steps.append(name)
+            if name == failure:
+                if name in ("replace", "checksum"):
+                    raise OSError(f"{name} failed")
+                raise RuntimeError(f"{name} failed")
+
+        def run(cmd, **kwargs):
+            self.assertEqual(self.apk.read_bytes(), b"original")
+            if Path(cmd[1]).name == "pack_media.py":
+                step("repack")
+            elif "--expect-file" in cmd:
+                self.candidate = Path(cmd[-1])
+                self.assertEqual(self.candidate, Path(cmd[cmd.index("--expect-file") + 1]))
+                self.assertEqual(self.candidate.parent, self.apk.parent)
+                self.assertNotEqual(self.candidate, self.apk)
+                self.assertEqual(self.candidate.suffix, ".apk")
+                self.candidate.write_bytes(b"exported")
+                Path(f"{self.candidate}.idsig").touch()
+                step("export")
+            elif "verify-apk" in cmd:
+                self.assertEqual(Path(cmd[-1]), self.candidate)
+                step("verify signed" if self.candidate.read_bytes() == b"signed" else "verify exported")
+            elif Path(cmd[1]).name == "postprocess_android_apk.py":
+                self.assertEqual(Path(cmd[2]), self.candidate)
+                self.candidate.write_bytes(b"signed")
+                step("sign")
+
+        def verify_manifest(path):
+            self.assertEqual(path, self.candidate)
+            self.assertEqual(path.read_bytes(), b"signed")
+            self.assertEqual(self.apk.read_bytes(), b"original")
+            step("manifest")
+
+        def publish(src, dst):
+            if dst == self.apk and src == self.candidate:
+                self.assertEqual(self.apk.read_bytes(), b"original")
+                step("replace")
+            elif dst == self.sums:
+                self.assertEqual(self.apk.read_bytes(), b"signed")
+                step("checksum")
+            replace(src, dst)
+
+        args = android_packager.parse_args(["--version", "1.2.3", "--allow-placeholder", *flags])
+        with (
+            mock.patch.multiple(
+                android_packager,
+                resolve_godot_bin=mock.Mock(return_value="godot"),
+                resolve_dotnet_bin=mock.Mock(return_value="dotnet"),
+                find_gradle_java_home=mock.Mock(return_value=None),
+                resolve_android_source_zip=mock.Mock(return_value=None),
+                temp_solution=mock.MagicMock(),
+                build_media_overlay=mock.Mock(),
+                _build_android_importer_plugin=mock.Mock(),
+                _enable_android_importer_in_project_godot=mock.Mock(),
+                _verify_apk_manifest_with_aapt2=verify_manifest,
+                run_step=run,
+            ),
+            mock.patch.object(android_packager.env_check, "find_android_sdk", return_value=None),
+            mock.patch.object(os, "replace", side_effect=publish),
+            mock.patch("sys.stdout", self.output),
+            mock.patch("sys.stderr", self.output),
+        ):
+            result = android_packager.package_android(args, self.root)
+        self.assertCountEqual(self.apk.parent.iterdir(), [self.apk, self.sums])
+        return result
+
+    def test_force_preserves_release_on_failure(self) -> None:
+        for failure in ("repack", "export", "verify exported", "sign", "verify signed", "manifest", "replace", "checksum"):
+            with self.subTest(failure=failure):
+                self.assertEqual(self._package("--force", failure=failure), 1)
+                self.assertEqual(self.steps[-1], failure)
+                self.assertEqual(self.apk.read_bytes(), b"original")
+                self.assertEqual(self.sums.read_bytes(), b"original checksums")
+
+    def test_checksum_failure_restores_apk_without_hard_links(self) -> None:
+        with mock.patch.object(os, "link", side_effect=OSError("hard links unavailable")):
+            self.assertEqual(self._package("--force", failure="checksum"), 1)
+        self.assertEqual(self.steps[-1], "checksum")
+        self.assertEqual(self.apk.read_bytes(), b"original")
+        self.assertEqual(self.sums.read_bytes(), b"original checksums")
+
+    def test_force_replaces_only_after_verification(self) -> None:
+        self.assertEqual(self._package("--force"), 0)
+        self.assertEqual(self.steps, [
+            "repack", "export", "verify exported", "sign", "verify signed", "manifest", "replace", "checksum",
+        ])
+        self.assertEqual(self.apk.read_bytes(), b"signed")
+        sha = hashlib.sha256(b"signed").hexdigest()
+        self.assertEqual(self.sums.read_bytes(), f"{sha}  {self.apk.name}\n".encode())
+        self.assertIn(f"ANDROID_PACKAGE_OK apk={self.apk} bytes=6 sha256={sha}", self.output.getvalue())
+
+    def test_existing_apk_requires_force_before_repack(self) -> None:
+        self.assertEqual(self._package(), 2)
+        self.assertIn(f"ERROR: APK already exists (pass --force): {self.apk}", self.output.getvalue())
+        self.assertEqual(self.steps, [])
+        self.assertEqual(self.apk.read_bytes(), b"original")
+        self.assertEqual(self.sums.read_bytes(), b"original checksums")
+
+    def test_dry_run_reports_final_path_and_preserves_apk(self) -> None:
+        self.assertEqual(self._package("--force", "--dry-run"), 0)
+        self.assertIn(f"ANDROID_PACKAGE_DRY_RUN_OK out={self.apk}", self.output.getvalue())
+        self.assertEqual(self.steps, [])
+        self.assertEqual(self.apk.read_bytes(), b"original")
 
 
 if __name__ == "__main__":

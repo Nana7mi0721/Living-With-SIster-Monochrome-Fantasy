@@ -132,6 +132,17 @@ class MockModsBridge:
 		return {"ok": false, "error": "probe"}
 
 
+class MockIosImportPicker extends RefCounted:
+	var source: String
+	var staging_dir: String
+
+	func PollResult() -> Dictionary:
+		DirAccess.make_dir_absolute(staging_dir)
+		var path := staging_dir.path_join(source.get_file())
+		DirAccess.copy_absolute(source, path)
+		return {"status": 0, "path": path}
+
+
 class MockIosLanBridge:
 	extends Object
 	var privacy_alert_calls: int = 0
@@ -208,7 +219,7 @@ func run_suite() -> bool:
 	await _test_round4_save_archive_and_overlay_hardening(temp_root.path_join("round4_b3"), failures)
 	_test_save_archive_precision_dedup_and_bounds(temp_root.path_join("zip_precision"), failures)
 	await _test_mobile_pairing_input_mod_lan_and_error_surfacing(temp_root.path_join("mod_lan_ux"), failures)
-	await _test_fallback_file_dialog_mod_zip_routing(temp_root.path_join("fallback_dialog"), failures)
+	await _test_file_dialog_routing_and_ownership(temp_root.path_join("fallback_dialog"), failures)
 	await _test_transfer_and_modal_hardening(temp_root.path_join("modal_hardening"), failures)
 
 	_remove_tree(temp_root)
@@ -2888,18 +2899,57 @@ func _test_mobile_pairing_input_mod_lan_and_error_surfacing(work_dir: String, fa
 
 
 ## The fallback FileDialog routes by the recorded mode, mirroring the native dialog callback.
-func _test_fallback_file_dialog_mod_zip_routing(work_dir: String, failures: Array[String]) -> void:
-	DirAccess.make_dir_recursive_absolute(work_dir)
+func _test_file_dialog_routing_and_ownership(work_dir: String, failures: Array[String]) -> void:
+	var picker_dir := OS.get_temp_dir().path_join("lwsmf-picker-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()])
+	if DirAccess.make_dir_absolute(picker_dir) != OK:
+		failures.append("could not create the temporary picker directory")
+		return
 	var overlays = _PlayOverlays.new()
 	add_child(overlays)
 	var save_dir := work_dir.path_join("saves")
 	DirAccess.make_dir_recursive_absolute(save_dir)
-	var zip_path := work_dir.path_join("probe_mod.zip")
+	var mod_dir := picker_dir.path_join("Lwsmf-import-original")
+	DirAccess.make_dir_absolute(mod_dir)
+	var zip_path := mod_dir.path_join("probe_mod.zip")
 	_write_bytes(zip_path, "PK".to_utf8_buffer())
 
 	var bridge := MockModsBridge.new()
 	overlays._mods_bridge = bridge
 	overlays.open_save_transfer(save_dir, null)
+
+	var original := picker_dir.path_join("saves.zip")
+	_write_single_entry_zip(original, "save_01.json", "{\"schema\":\"lwsmf.save\",\"schema_version\":3,\"vars\":[0]}".to_utf8_buffer())
+	if _PlayOverlays._is_ios_import_temp_path(original):
+		failures.append("the OS temp directory alone must not identify an iOS picker copy")
+	overlays._file_dialog_mode = "import_any"
+	overlays._on_file_dialog_file_selected(original)
+	if overlays._pending_import_path != original or overlays._pending_import_is_temp:
+		failures.append("desktop FileDialog must treat a save in the OS temp directory as an original")
+	overlays._cancel_pending_import()
+	if not FileAccess.file_exists(original):
+		failures.append("cancelling import deleted the selected save archive")
+
+	var picker := MockIosImportPicker.new()
+	picker.source = original
+	picker.staging_dir = picker_dir.path_join("Lwsmf-import-staged")
+	overlays._ios_picker = picker
+	overlays._ios_picker_mode = "import"
+	overlays.poll_ios_file_picker()
+	if not overlays._pending_import_is_temp or not FileAccess.file_exists(overlays._pending_import_path):
+		failures.append("a staged archive must stay available until the pending import ends")
+	overlays._on_native_file_dialog_result(true, PackedStringArray([original]), 0)
+	if DirAccess.dir_exists_absolute(picker.staging_dir) or overlays._pending_import_is_temp:
+		failures.append("replacing a picker copy must release its directory and reset ownership")
+	overlays._confirm_single_slot_import()
+	if not FileAccess.file_exists(save_dir.path_join("save_01.json")) or not FileAccess.file_exists(original):
+		failures.append("completing a desktop import must write the slot and preserve the original archive")
+
+	overlays._ios_picker_mode = "import"
+	overlays.poll_ios_file_picker()
+	overlays._transfer_selected_slot = 2
+	overlays._confirm_single_slot_import()
+	if not FileAccess.file_exists(save_dir.path_join("save_02.json")) or DirAccess.dir_exists_absolute(picker.staging_dir):
+		failures.append("confirming an iOS import must write the slot and release the picker directory")
 
 	overlays._file_dialog_mode = "import_mod_zip"
 	overlays._mods_open = true
@@ -2908,6 +2958,14 @@ func _test_fallback_file_dialog_mod_zip_routing(work_dir: String, failures: Arra
 		failures.append("fallback FileDialog import_mod_zip must route to the Mod ZIP importer (calls=%d)" % bridge.import_calls.size())
 	elif str((bridge.import_calls[0] as Dictionary).get("zip_path", "")) != zip_path:
 		failures.append("fallback FileDialog must forward the selected path to the Mod ZIP importer")
+	if not FileAccess.file_exists(zip_path):
+		failures.append("a desktop Mod ZIP must survive even in a directory named like an iOS import")
+
+	picker.source = zip_path
+	overlays._ios_picker_mode = "import_mod"
+	overlays.poll_ios_file_picker()
+	if bridge.import_calls.size() != 2 or DirAccess.dir_exists_absolute(picker.staging_dir):
+		failures.append("finishing a Mod import must remove the iOS picker copy and its directory")
 
 	bridge.import_calls.clear()
 	overlays._file_dialog_mode = "import_any"
@@ -2919,6 +2977,8 @@ func _test_fallback_file_dialog_mod_zip_routing(work_dir: String, failures: Arra
 
 	overlays.queue_free()
 	await get_tree().process_frame
+	bridge.free()
+	_remove_tree(picker_dir)
 
 
 func _test_transfer_and_modal_hardening(work_dir: String, failures: Array[String]) -> void:
