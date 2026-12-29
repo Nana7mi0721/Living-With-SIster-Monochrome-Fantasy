@@ -42,6 +42,8 @@ const BAND_ORDER: Array[int] = [
 
 const SCREEN_SIZE := Vector2(1024, 576)
 const UNCHANGED := -1000000
+const POSE_ARG_INDEX := {"x": 5, "y": 6, "scale": 7, "scale_y": 16, "angle": 8, "opacity": 4}
+const EMPTY_DICT := {}
 const FADE_MAX := 600
 const SAVE_ARROW_SLOTS: Array[int] = [12004, 12005]
 const SAVE_ARROW_FILES: Array[String] = ["<TRI-LEFT>", "<TRI-RIGHT>"]
@@ -72,7 +74,8 @@ var _hit_match_this_frame := false
 var _last_frame_hit_match := false
 var _save_arrow_hover_slot := 0
 var _defer_band_sort := false
-var _dirty_band_sort := false
+var _dirty_scene_band_sort := false
+var _dirty_overlay_band_sort := false
 var _defer_render := false
 var _defer_render_depth := 0
 var _restoring_snapshot := false
@@ -453,9 +456,8 @@ func set_defer_render(defer: bool) -> void:
 
 
 func flush_renders() -> void:
-	if _dirty_band_sort and not _defer_band_sort:
-		_dirty_band_sort = false
-		_sort_picture_bands()
+	if not _defer_band_sort and (_dirty_scene_band_sort or _dirty_overlay_band_sort):
+		_sort_picture_bands(true)
 	if _dirty_render_slots.is_empty():
 		return
 	var slots := _dirty_render_slots.keys()
@@ -492,25 +494,36 @@ static func picture_number(node: Node) -> int:
 	return 0
 
 
-func _dispatch_picture_command(number: int, action: int, file: String, text: String, args: Array, anchor: int, kind: int, animate: Array, flags: Dictionary, defer_delay: bool, track_mode: bool) -> Dictionary:
+func consume_packed_pictures(packed: Dictionary, track_only: bool = false, suppress_ios_title_quit: bool = false) -> bool:
+	return _slot_trim.consume_packed_pictures(self, packed, track_only, suppress_ios_title_quit)
+
+
+func draw_picture(number: int, action: int, file: String, text: String, args: Array, anchor: int = 0, kind: int = -1, animate: Array = [], flags: Dictionary = {}, defer_delay: bool = true) -> Control:
+	return _dispatch_picture_command(number, action, file, text, args, anchor, kind, animate, flags, defer_delay, false)
+
+
+func track_picture(number: int, action: int, file: String, text: String, args: Array, anchor: int, kind: int, animate: Array = [], flags: Dictionary = {}, defer_delay: bool = true) -> void:
+	_dispatch_picture_command(number, action, file, text, args, anchor, kind, animate, flags, defer_delay, true)
+
+
+func _dispatch_picture_command(number: int, action: int, file: String, text: String, args: Array, anchor: int, kind: int, animate: Array, flags: Dictionary, defer_delay: bool, track_mode: bool) -> Control:
 	if action == 3:
 		_reset_delayed_pictures(number, args, flags)
-		return {"handled": true, "node": null}
+		return null
 	if defer_delay:
 		var delay := _picture_delay(action, args)
 		if delay > 0:
 			_queue_delayed_picture(number, action, file, text, args, anchor, kind, animate, flags, track_mode, delay)
-			return {"handled": true, "node": null}
+			return null
 	if action == 2:
 		# A zero-delay erase drops queued actions for that slot; a delayed Erase is queued
 		# itself and must not cancel actions queued behind it.
 		if _picture_delay(action, args) == 0:
 			_reset_pending_for_picture_range(number, _picture_endpoint(number, action, args, flags))
 		_start_erase(number, args, flags)
-		return {"handled": true, "node": null}
-	var norm_kind := kind
-	if norm_kind < 0:
-		norm_kind = 2 if file.is_empty() and not text.is_empty() else 0
+		return null
+	if kind < 0:
+		kind = 2 if file.is_empty() and not text.is_empty() else 0
 	if action == 1:
 		var first_node: Control = null
 		for slot in _move_slots(number, args, flags):
@@ -519,60 +532,51 @@ func _dispatch_picture_command(number: int, action: int, file: String, text: Str
 					continue
 			elif not _pictures.has(slot):
 				continue
-			var prev_slot_cmd: Dictionary = _cmds.get(slot, {})
+			var prev_slot_cmd: Dictionary = _cmds.get(slot, EMPTY_DICT)
 			var move_anchor := anchor
 			if move_anchor == 0 and not prev_slot_cmd.is_empty():
 				move_anchor = int(prev_slot_cmd.get("anchor", 0))
-			var moved := _merged_move(slot, file, text, args, move_anchor, norm_kind, flags)
-			var moved_args := _normalize_save1_autosave_label_args(slot, int(moved["kind"]), str(moved["text"]), moved["args"], flags)
-			moved_args = _normalize_save_preview_card_args(slot, int(moved["kind"]), moved_args)
+			var moved := _merged_move(slot, file, text, args, move_anchor, kind, flags)
+			var moved_args := _normalize_save_ui_args(slot, int(moved["kind"]), str(moved["text"]), moved["args"])
 			_begin_move(slot, str(moved["file"]), str(moved["text"]), moved_args, int(moved["anchor"]), int(moved["kind"]), animate, flags)
-			var cmd_args := _resolved_move_args(slot, moved_args)
-			_store_cmd(slot, 0, str(moved["file"]), str(moved["text"]), cmd_args, int(moved["anchor"]), int(moved["kind"]), animate, moved["flags"])
+			_store_cmd(slot, 0, str(moved["file"]), str(moved["text"]), moved_args, int(moved["anchor"]), int(moved["kind"]), animate, moved["flags"])
 			if track_mode and not _base_sizes.has(slot):
 				_base_sizes[slot] = Vector2(420, 140)
 			_sync_system_ui_slot(slot)
 			if not track_mode and first_node == null:
 				first_node = _pictures[slot]
-		return {"handled": true, "node": first_node}
-	return {"handled": false, "kind": norm_kind}
+		return first_node
+	args = _normalize_save_ui_args(number, kind, text, args)
+	if track_mode:
+		_track_draw(number, file, text, args, anchor, kind, animate, flags)
+		return null
+	return _draw_slot(number, action, file, text, args, anchor, kind, animate, flags)
 
 
-func draw_picture(number: int, action: int, file: String, text: String, args: Array, anchor: int = 0, kind: int = -1, animate: Array = [], flags: Dictionary = {}, defer_delay: bool = true) -> Control:
-	var dispatch := _dispatch_picture_command(number, action, file, text, args, anchor, kind, animate, flags, defer_delay, false)
-	if bool(dispatch["handled"]):
-		return dispatch["node"]
-	kind = int(dispatch["kind"])
-	args = _normalize_save1_autosave_label_args(number, kind, text, args, flags)
-	args = _normalize_save_preview_card_args(number, kind, args)
-
-	var prev_cmd: Dictionary = _cmds.get(number, {})
+func _draw_slot(number: int, action: int, file: String, text: String, args: Array, anchor: int, kind: int, animate: Array, flags: Dictionary) -> Control:
+	var prev_cmd: Dictionary = _cmds.get(number, EMPTY_DICT)
 	# Only identical kind/file/text redraws directly; kind=2 text changes update in place when reusable.
 	var same_asset := not prev_cmd.is_empty() \
 		and int(prev_cmd.get("kind", -1)) == kind \
 		and str(prev_cmd.get("file", "")) == file
 	var redraws := same_asset and str(prev_cmd.get("text", "")) == text
-	var text_update := same_asset \
-		and kind == 2 \
-		and not text.is_empty() \
-		and str(prev_cmd.get("text", "")) != text
+	var text_update := same_asset and kind == 2 and not text.is_empty() and not redraws
 	if (redraws or text_update) and _can_reuse_picture(number, prev_cmd, args, kind):
 		var existing: Control = _pictures[number]
-		if existing != null and is_instance_valid(existing):
-			if redraws and _is_noop_static_redraw(number, prev_cmd, args, anchor, animate, flags):
-				return existing
-			if not text_update or _update_text_picture(existing, text):
-				var prev_state_reuse: Dictionary = _states.get(number, {}).duplicate()
-				if _trimmed_texture_slots.has(number):
-					_restore_trimmed_slot(number)
-				_base_sizes[number] = existing.get_meta("base_size", existing.size)
-				_states[number] = prev_state_reuse
-				_begin_draw(number, file, text, args, anchor, kind, animate, flags, prev_state_reuse)
-				_store_cmd(number, 0, file, text, _resolved_move_args(number, args), anchor, kind, animate, flags)
-				_sync_system_ui_slot(number)
-				return existing
+		if redraws and _is_noop_static_redraw(number, prev_cmd, args, anchor, animate, flags):
+			return existing
+		if not text_update or _update_text_picture(existing, text):
+			var prev_state_reuse: Dictionary = _states.get(number, EMPTY_DICT).duplicate()
+			if _trimmed_texture_slots.has(number):
+				_restore_trimmed_slot(number)
+			_base_sizes[number] = existing.get_meta("base_size", existing.size)
+			_states[number] = prev_state_reuse
+			_begin_draw(number, file, text, args, anchor, kind, animate, flags, prev_state_reuse)
+			_store_cmd(number, 0, file, text, args, anchor, kind, animate, flags)
+			_sync_system_ui_slot(number)
+			return existing
 
-	var prev_state: Dictionary = _states.get(number, {}).duplicate()
+	var prev_state: Dictionary = _states.get(number, EMPTY_DICT).duplicate()
 	var prev_base: Vector2 = _base_sizes.get(number, prev_state.get("base_size", Vector2.ZERO))
 
 	if not _restoring_snapshot and not prev_cmd.is_empty():
@@ -584,11 +588,12 @@ func draw_picture(number: int, action: int, file: String, text: String, args: Ar
 		return null
 	# All slots above the status text must share its surface for paint order.
 	var band := scene_pictures if scene_pictures != null and number < STATUS_TEXT_SLOT_MIN else layer(LAYER_SCENE_PICTURE)
-	if _defer_band_sort:
+	if _defer_band_sort or _defer_render:
 		band.add_child(node)
-	elif _defer_render:
-		band.add_child(node)
-		_dirty_band_sort = true
+		if band == scene_pictures:
+			_dirty_scene_band_sort = true
+		else:
+			_dirty_overlay_band_sort = true
 	else:
 		_insert_picture_sorted(band, node, number)
 	_pictures[number] = node
@@ -596,7 +601,7 @@ func draw_picture(number: int, action: int, file: String, text: String, args: Ar
 	if redraws and not prev_state.is_empty():
 		_states[number] = prev_state
 	_begin_draw(number, file, text, args, anchor, kind, animate, flags, prev_state)
-	_store_cmd(number, 0, file, text, _resolved_move_args(number, args), anchor, kind, animate, flags)
+	_store_cmd(number, 0, file, text, args, anchor, kind, animate, flags)
 	_sync_system_ui_slot(number)
 	if not _restoring_snapshot and not file.is_empty():
 		_prefetch_adjacent_scene_textures(file)
@@ -610,13 +615,9 @@ func _is_noop_static_redraw(number: int, prev_cmd: Dictionary, args: Array, anch
 		return false
 	if int(prev_cmd.get("anchor", 0)) != anchor:
 		return false
-	if prev_cmd.get("args", []) != args:
+	if prev_cmd["args"] != args or prev_cmd["flags"] != flags or prev_cmd["animate"] != animate:
 		return false
-	if prev_cmd.get("flags", {}) != flags:
-		return false
-	if prev_cmd.get("animate", []) != animate:
-		return false
-	var st: Dictionary = _states.get(number, {})
+	var st: Dictionary = _states.get(number, EMPTY_DICT)
 	if st.is_empty() or bool(st.get("erase_after", false)) or bool(st.get("hidden", false)):
 		return false
 	if int(st.get("pattern_index", 1)) != maxi(1, _arg(args, 3, 1)):
@@ -626,8 +627,10 @@ func _is_noop_static_redraw(number: int, prev_cmd: Dictionary, args: Array, anch
 		if sh is Array and (sh as Array).size() >= 2 and (int(sh[0]) != 0 or int(sh[1]) != 0):
 			return false
 	if (_arg(args, 10, 0) & _WolfConst.PIC_FLAG_TONE_MASK) != 0:
-		if st.get("tone", [100, 100, 100]) != _tone_from_args(args):
-			return false
+		var tone: Array = st["tone"]
+		for i in 3:
+			if tone[i] != clampi(_arg(args, 13 + i, 100), 0, 200):
+				return false
 	var cur: Variant = st.get("current", null)
 	var tgt: Variant = st.get("target", null)
 	if not (cur is Dictionary) or not (tgt is Dictionary) or cur != tgt:
@@ -641,7 +644,7 @@ func _can_reuse_picture(number: int, prev_cmd: Dictionary, args: Array, kind: in
 	var node: Control = _pictures[number]
 	if node == null or not is_instance_valid(node) or node.get_parent() == null:
 		return false
-	var prev_args: Array = prev_cmd.get("args", [])
+	var prev_args: Array = prev_cmd["args"]
 	if kind == 3 or kind == 4:
 		var w_prev := _arg(prev_args, 1, 18)
 		var h_prev := _arg(prev_args, 2, 18)
@@ -657,8 +660,8 @@ func _can_reuse_picture(number: int, prev_cmd: Dictionary, args: Array, kind: in
 
 ## Merge Move with the existing draw identity, preserving UNCHANGED args and prior flags.
 func _merged_move(number: int, file: String, text: String, args: Array, anchor: int, kind: int, flags: Dictionary = {}) -> Dictionary:
-	var prev: Dictionary = _cmds.get(number, {})
-	var prev_args: Array = prev.get("args", [])
+	var prev: Dictionary = _cmds.get(number, EMPTY_DICT)
+	var prev_args: Array = prev["args"] if not prev.is_empty() else []
 	var merged_file := file if not file.is_empty() else str(prev.get("file", ""))
 	var merged_text := text if not text.is_empty() else str(prev.get("text", ""))
 	var merged_args: Array = args.duplicate() if not args.is_empty() else prev_args.duplicate()
@@ -677,8 +680,8 @@ func _merged_move(number: int, file: String, text: String, args: Array, anchor: 
 	var merged_kind := int(prev.get("kind", -1))
 	if merged_kind < 0:
 		merged_kind = kind if kind >= 0 else (2 if merged_file.is_empty() and not merged_text.is_empty() else 0)
-	var merged_flags: Dictionary = (prev.get("flags", {}) as Dictionary).duplicate()
-	for k in flags.keys():
+	var merged_flags: Dictionary = (prev.get("flags", EMPTY_DICT) as Dictionary).duplicate()
+	for k in flags:
 		if k == "relative":
 			continue
 		if k == "blend":
@@ -700,8 +703,8 @@ func _merged_move(number: int, file: String, text: String, args: Array, anchor: 
 ## Patch stored args with the resolved pose so restore replays geometry, not UNCHANGED sentinels.
 func _resolved_move_args(slot: int, base_args: Array) -> Array:
 	var out: Array = base_args.duplicate()
-	var state: Dictionary = _states.get(slot, {})
-	var target: Dictionary = state.get("target", {})
+	var state: Dictionary = _states.get(slot, EMPTY_DICT)
+	var target: Dictionary = state.get("target", EMPTY_DICT)
 	if target.is_empty():
 		return out
 	while out.size() < 8:
@@ -727,7 +730,7 @@ func _store_cmd(number: int, action: int, file: String, text: String, args: Arra
 		"action": action,
 		"file": file,
 		"text": text,
-		"args": args.duplicate(),
+		"args": _resolved_move_args(number, args),
 		"anchor": anchor,
 		"animate": animate.duplicate(),
 		"flags": flags.duplicate(),
@@ -872,9 +875,8 @@ func has_interactive_hit(point: Vector2) -> bool:
 func _insert_picture_sorted(band: Control, node: Control, number: int) -> void:
 	# WOLF paints slots in ascending slot-number order, independent of draw call order.
 	var target_index := band.get_child_count()
-	var children := band.get_children()
-	for i in children.size():
-		var child := children[i]
+	for i in target_index:
+		var child := band.get_child(i)
 		if not child.has_meta("slot_id") and not String(child.name).begins_with("Pic"):
 			continue
 		if picture_number(child) > number:
@@ -885,16 +887,22 @@ func _insert_picture_sorted(band: Control, node: Control, number: int) -> void:
 		band.move_child(node, target_index)
 
 
-func _sort_picture_bands() -> void:
-	if scene_pictures != null:
+func _sort_picture_bands(dirty_only: bool = false) -> void:
+	if scene_pictures != null and (_dirty_scene_band_sort or not dirty_only):
+		_dirty_scene_band_sort = false
 		_sort_band_by_number(scene_pictures)
-	_sort_band_by_number(layer(LAYER_SCENE_PICTURE))
+	if _dirty_overlay_band_sort or not dirty_only:
+		_dirty_overlay_band_sort = false
+		_sort_band_by_number(layer(LAYER_SCENE_PICTURE))
 
 
 func _sort_band_by_number(band: Control) -> void:
+	if _PictureSlotTrimHelper.band_is_sorted(band):
+		return
 	var keys: Array[int] = []
 	var by_key: Dictionary = {}
-	for child in band.get_children():
+	for i in band.get_child_count():
+		var child := band.get_child(i)
 		if not child.has_meta("slot_id") and not String(child.name).begins_with("Pic"):
 			continue
 		var slot := picture_number(child)
@@ -968,12 +976,10 @@ func _normalize_save_sd_swap_args(
 	return _PictureSlotTrimHelper.normalize_save_sd_swap_args(file, kind, args, flags, prev_cmd, prev_base, new_base)
 
 
-func _normalize_save1_autosave_label_args(number: int, kind: int, text: String, args: Array, _flags: Dictionary) -> Array:
-	return _PictureSlotTrimHelper.normalize_save1_autosave_label_args(number, kind, text, args, _restoring_snapshot)
-
-
-func _normalize_save_preview_card_args(number: int, kind: int, args: Array) -> Array:
-	return _PictureSlotTrimHelper.normalize_save_preview_card_args(number, kind, args, _restoring_snapshot)
+func _normalize_save_ui_args(number: int, kind: int, text: String, args: Array) -> Array:
+	if kind == 2 or kind == 4:
+		return _slot_trim.normalize_save1_autosave_label_args(number, kind, text, args, _restoring_snapshot)
+	return _slot_trim.normalize_save_preview_card_args(number, kind, args, _restoring_snapshot)
 
 
 func picture_rect(number: int) -> Rect2:
@@ -1111,15 +1117,9 @@ func _hit_rect(number: int) -> Rect2:
 	return rect
 
 
-func track_picture(number: int, action: int, file: String, text: String, args: Array, anchor: int, kind: int, animate: Array = [], flags: Dictionary = {}, defer_delay: bool = true) -> void:
-	var dispatch := _dispatch_picture_command(number, action, file, text, args, anchor, kind, animate, flags, defer_delay, true)
-	if bool(dispatch["handled"]):
-		return
-	kind = int(dispatch["kind"])
-	args = _normalize_save1_autosave_label_args(number, kind, text, args, flags)
-	args = _normalize_save_preview_card_args(number, kind, args)
-	var prev_state: Dictionary = _states.get(number, {}).duplicate()
-	var prev_cmd: Dictionary = _cmds.get(number, {})
+func _track_draw(number: int, file: String, text: String, args: Array, anchor: int, kind: int, animate: Array, flags: Dictionary) -> void:
+	var prev_state: Dictionary = _states.get(number, EMPTY_DICT).duplicate()
+	var prev_cmd: Dictionary = _cmds.get(number, EMPTY_DICT)
 	var prev_base: Vector2 = _base_sizes.get(number, prev_state.get("base_size", Vector2.ZERO))
 	var base := Vector2.ZERO
 	var sys_track := _PictureShapes.parse_sysgraphic(file) if (kind == 3 or kind == 4) else {}
@@ -1138,7 +1138,7 @@ func track_picture(number: int, action: int, file: String, text: String, args: A
 	args = _normalize_save_sd_swap_args(file, kind, args, flags, prev_cmd, prev_base, base)
 	_base_sizes[number] = base
 	_begin_draw(number, file, text, args, anchor, kind, animate, flags, prev_state)
-	_store_cmd(number, 0, file, text, _resolved_move_args(number, args), anchor, kind, animate, flags)
+	_store_cmd(number, 0, file, text, args, anchor, kind, animate, flags)
 	_sync_system_ui_slot(number)
 
 
@@ -1267,29 +1267,9 @@ func _apply_picture_geometry(holder: Control, number: int, _file: String, args: 
 	var scale := 0.0 if scale_percent == 0 else absf(scale_percent) / 100.0
 	var scale_y := 0.0 if scale_y_percent == 0 else absf(scale_y_percent) / 100.0
 	var final_size := base_size * Vector2(scale, scale_y)
-	var xform := _compute_slot_transform(
-		_anchored_position(anchor, x, y, final_size, scale_percent, scale_y_percent),
-		final_size,
-		scale_percent,
-		scale_y_percent,
-		angle_tenths
-	)
-	holder.size = xform["size"]
-	holder.position = xform["position"]
+	var pos := _anchored_position(anchor, x, y, final_size, scale_percent, scale_y_percent)
+	_PictureSlotTrimHelper.apply_slot_transform(holder, pos, final_size, scale_percent, scale_y_percent, angle_tenths)
 	holder.modulate = Color(1, 1, 1, clampf(opacity, 0, 255) / 255.0)
-	holder.pivot_offset = xform["pivot_offset"]
-	holder.scale = xform["scale"]
-	holder.rotation = float(xform["rotation"])
-
-
-static func _compute_slot_transform(pos: Vector2, size: Vector2, scale_x_pct: int, scale_y_pct: int, angle_tenths: int) -> Dictionary:
-	return {
-		"size": size,
-		"position": pos,
-		"pivot_offset": size * 0.5,
-		"scale": Vector2(-1.0 if scale_x_pct < 0 else 1.0, -1.0 if scale_y_pct < 0 else 1.0),
-		"rotation": deg_to_rad(float(angle_tenths) / 10.0),
-	}
 
 
 func _pose_from_args(args: Array, anchor: int, flags: Dictionary = {}) -> Dictionary:
@@ -1346,9 +1326,8 @@ func _apply_relative_pose(target: Dictionary, base: Dictionary, args: Array) -> 
 
 
 func _merge_unchanged(target: Dictionary, current: Dictionary, args: Array, flags: Dictionary = {}) -> void:
-	for entry in [[4, "opacity"], [5, "x"], [6, "y"], [7, "scale"], [8, "angle"], [16, "scale_y"]]:
-		var index: int = entry[0]
-		var key: String = entry[1]
+	for key in POSE_ARG_INDEX:
+		var index: int = POSE_ARG_INDEX[key]
 		if index >= args.size() or int(args[index]) == UNCHANGED:
 			target[key] = current.get(key, target[key])
 	var raw_blend := int(flags.get("blend", -1))
@@ -1442,9 +1421,8 @@ func _begin_draw(number: int, file: String, text: String, args: Array, anchor: i
 
 	var prev_cur: Dictionary = prev.get("current", {})
 	var independent_scale := int(flags.get("scale_mode", 0)) == 3
-	for entry in [[4, "opacity"], [5, "x"], [6, "y"], [7, "scale"], [8, "angle"], [16, "scale_y"]]:
-		var index: int = entry[0]
-		var key: String = entry[1]
+	for key in POSE_ARG_INDEX:
+		var index: int = POSE_ARG_INDEX[key]
 		var is_unchanged := index < args.size() and int(args[index]) == UNCHANGED
 		var inherit_scale_y := index == 16 and not independent_scale and args.size() > 7 and int(args[7]) == UNCHANGED
 		if is_unchanged or inherit_scale_y:
@@ -1806,12 +1784,10 @@ func _advance_picture(number: int) -> void:
 
 
 func _lerp_pose(from: Dictionary, to: Dictionary, age: int, duration: int) -> Dictionary:
-	var out: Dictionary = {}
-	for key in to.keys():
-		if key in ["x", "y", "scale", "scale_y", "angle", "opacity"]:
-			out[key] = int(round(lerpf(float(from.get(key, to[key])), float(to[key]), float(age) / float(duration))))
-		else:
-			out[key] = to[key]
+	var t := float(age) / float(duration)
+	var out := {"blend": to["blend"], "anchor": to["anchor"]}
+	for key in POSE_ARG_INDEX:
+		out[key] = roundi(lerpf(float(from.get(key, to[key])), float(to[key]), t))
 	return out
 
 
@@ -1831,7 +1807,7 @@ func _render_picture_now(number: int) -> void:
 	if _profile_enabled:
 		_profile_render_now_count += 1
 	var node: Control = _pictures.get(number, null)
-	var state: Dictionary = _states.get(number, {})
+	var state: Dictionary = _states.get(number, EMPTY_DICT)
 	if node == null or not is_instance_valid(node) or state.is_empty():
 		return
 	_slot_trim.mark_scene_dirty(number)
@@ -1871,12 +1847,7 @@ func _render_picture_now(number: int) -> void:
 		position -= (next_size - size) * 0.5
 		size = next_size
 	position += _PictureEffects.effect_offset(state)
-	var xform := _compute_slot_transform(position, size, scale_x_pct, scale_y_pct, int(pose.get("angle", 0)))
-	node.size = xform["size"]
-	node.position = xform["position"]
-	node.pivot_offset = xform["pivot_offset"]
-	node.scale = xform["scale"]
-	node.rotation = float(xform["rotation"])
+	_PictureSlotTrimHelper.apply_slot_transform(node, position, size, scale_x_pct, scale_y_pct, int(pose.get("angle", 0)))
 	var is_save_arrow := bool(node.get_meta("save_page_arrow", false))
 	if not is_save_arrow and (number == 12004 or number == 12005):
 		is_save_arrow = _is_save_page_arrow_file(number)
@@ -2115,7 +2086,8 @@ func clear_pictures() -> void:
 	_snap_visual_slots.clear()
 	_visual_step_prepared = false
 	_system_ui_capture_hidden = false
-	_dirty_band_sort = false
+	_dirty_scene_band_sort = false
+	_dirty_overlay_band_sort = false
 	_delay_queue.clear()
 	_polled_hit_slots.clear()
 	_last_polled_hit_slots.clear()
@@ -2217,8 +2189,7 @@ func restore_pictures(entries: Array) -> void:
 	var t2 := Time.get_ticks_usec() if _profile_enabled else 0
 	_restoring_snapshot = false
 	_defer_band_sort = false
-	if not entries.is_empty():
-		_sort_picture_bands()
+	_sort_picture_bands(true)
 	var t3 := Time.get_ticks_usec() if _profile_enabled else 0
 	set_defer_render(false)
 	var t4 := Time.get_ticks_usec() if _profile_enabled else 0

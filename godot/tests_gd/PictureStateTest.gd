@@ -859,6 +859,9 @@ func run_suite() -> bool:
 	_test_ce94_save_sd_swap_rebase(stage)
 	_test_save1_autosave_label_offset(stage)
 	_test_background_hidden_texture_trim_and_defer_batching(stage)
+	_test_packed_picture_commands(stage)
+	_test_packed_static_redraws(stage)
+	_test_deferred_band_sorting()
 	_test_mobile_scene_redraws(assets)
 	_test_picture_dump_redaction()
 	_test_malformed_effect_arrays_guarded(stage)
@@ -872,6 +875,184 @@ func run_suite() -> bool:
 		return true
 	print("PICTURE_STATE_TEST_FAIL %d/%d" % [checks - failures, checks])
 	return false
+
+
+func _packed_batch(commands: Array) -> Dictionary:
+	var meta := PackedInt32Array()
+	var files := PackedStringArray()
+	var texts := PackedStringArray()
+	var args_offsets := PackedInt32Array([0])
+	var args_flat := PackedInt32Array()
+	var anim_offsets := PackedInt32Array([0])
+	var anim_flat := PackedInt32Array()
+	for cmd in commands:
+		meta.append_array(PackedInt32Array(cmd[0]))
+		files.append(cmd[1])
+		texts.append(cmd[2])
+		args_flat.append_array(PackedInt32Array(cmd[3]))
+		args_offsets.append(args_flat.size())
+		anim_flat.append_array(PackedInt32Array(cmd[4]))
+		anim_offsets.append(anim_flat.size())
+	return {
+		"count": commands.size(), "meta": meta, "files": files, "texts": texts,
+		"args_offsets": args_offsets, "args_flat": args_flat,
+		"anim_offsets": anim_offsets, "anim_flat": anim_flat,
+	}
+
+
+func _test_packed_picture_commands(stage: PictureStage) -> void:
+	stage.clear_pictures()
+	check(stage.consume_packed_pictures({}) and stage.consume_packed_pictures({"count": 0}),
+		"empty packed batches need no buffers")
+	var square := [0, 20, 10, 1, 255, 30, 40, 100, 0]
+	var move := [2, 0, 0, 0, 155, 20, -10, 150, 450, 0, 0, 0, 0, 100, 100, 100, 50]
+	var delayed := [0, 8, 9, 1, 128, 55, 66, 125, 0, 0, 0, 1, 6103]
+	var batch := _packed_batch([
+		[[6100, 0, 1, 3, 0, 2, 1], "<SQUARE>", "", square, [8, 9]],
+		[[6101, 0, 0, 3, 0, 0, 0], "<SQUARE>", "", square, []],
+		[[6101, 1, 3, 0, 3, 1, 2], "", "", move, [4]],
+		[[6102, 0, 2, 3, 0, 2, 5], "<SQUARE>", "", delayed, [3, 2, 1]],
+		[[5, 0, 0, -1, 0, 0, 0], "", "quit", square, []],
+		[[6104, 0, 0, 3, 0, 0, 0], "<SQUARE>", "", square, [7]],
+		[[6104, 2, 0, 0, 0, 0, 0], "", "", [0], []],
+	])
+	check(stage.consume_packed_pictures(batch), "packed Draw, Move, delayed range and Erase succeed")
+	var first: Dictionary = stage._cmds[6100]
+	var flags := {"scale_mode": 0, "keep_shift": true, "relative": false, "has_span": false, "blend": 2}
+	check(first["args"] == square and first["animate"] == [8, 9] and first["flags"] == flags,
+		"Draw snapshot owns its arguments, animation and flags after shorter commands")
+	check(stage.picture_file(6101) == "<SQUARE>" and stage._cmds[6101]["animate"] == [4]
+			and stage._cmds[6101]["args"].slice(1, 9) == [20, 10, 1, 155, 50, 30, 150, 450],
+		"relative Move stores resolved geometry, reusing the original graphic and dimensions")
+	check(stage.picture_text(5) == "quit" and stage._cmds[5]["kind"] == 2 and stage._cmds[5]["animate"].is_empty(),
+		"unsuppressed slot 5 infers text kind and clears the previous animation")
+	check(not stage._cmds.has(6104) and stage.picture_node(6104) == null, "packed Erase removes the drawn slot")
+	check(stage._pending_pictures.size() == 2 and not stage._cmds.has(6102),
+		"packed span queues a separate delayed draw per slot")
+	var suppress := _packed_batch([
+		[[5, 1, 0, 0, 3, 2, 7], "", "", delayed, [1]],
+		[[6, 0, 0, 3, 0, 0, 0], "<SQUARE>", "", square, []],
+		[[5, 0, 0, 3, 0, 0, 0], "<SQUARE>", "", delayed, []],
+	])
+	stage.consume_packed_pictures(suppress, false, true)
+	check(not stage._cmds.has(5) and stage.picture_node(6) != null and stage._pending_pictures.size() == 2,
+		"iOS title rewrites delayed slot 5 Move and Draw to immediate single-slot erases")
+	for entry in stage._pending_pictures:
+		check(entry["args"] == delayed and entry["animate"] == [3, 2, 1] and entry["flags"] == flags,
+			"delay queue keeps independent buffers with the range flag cleared")
+	stage.tick()
+	var midpoint := {"x": 40, "y": 35, "scale": 125, "scale_y": 75, "angle": 225, "opacity": 205, "blend": 1, "anchor": 3}
+	check(stage._states[6101]["current"] == midpoint and not stage._cmds.has(6102),
+		"Move interpolates six fields and adopts target blend and anchor while the delay counts down")
+	stage.tick()
+	for slot in [6102, 6103]:
+		check(stage.picture_node(slot) != null and stage._cmds[slot]["args"] == delayed
+				and stage._cmds[slot]["animate"] == [3, 2, 1] and stage._cmds[slot]["flags"] == flags,
+			"delayed slot %d activates with its own original command" % slot)
+
+	stage.clear_pictures()
+	stage.consume_packed_pictures(batch, true)
+	stage.consume_packed_pictures(suppress, true, true)
+	stage.tick()
+	stage.tick()
+	check(stage._pictures.is_empty() and stage.picture_state(6101, 0) == 50 and stage.picture_state(6101, 1) == 30,
+		"track-only packed Move resolves without creating nodes")
+	check(stage._cmds[6100] == first and stage._cmds[6103]["args"] == delayed
+			and stage._cmds[6103]["animate"] == [3, 2, 1] and stage._cmds[6103]["flags"] == flags,
+		"track-only delayed activation preserves original buffers across batches")
+	check(not stage._cmds.has(5) and not stage._cmds.has(6104) and stage._cmds.has(6),
+		"track-only packed Erase and iOS suppression preserve unrelated slots")
+	stage.clear_pictures()
+
+
+func _test_packed_static_redraws(stage: PictureStage) -> void:
+	var commands := []
+	for i in 40:
+		var args := [0, 12, 12, 1, 255, 10 + i, 20, 100, 0, 0, WolfConst.PIC_FLAG_TONE_MASK, 0, 0, 90, 110, 100]
+		commands.append([[6200 + i, 0, 0, 3, 0, 0, i % 2], "<SQUARE>", "", args, [i]])
+	var batch := _packed_batch(commands)
+	stage.consume_packed_pictures(batch)
+	var first: Dictionary = stage._cmds[6200]
+	var args_buffer := stage._slot_trim._packed_args
+	var anim_buffer := stage._slot_trim._packed_anim
+	var flags_buffer := stage._slot_trim._packed_flags
+	var profile := stage._profile_enabled
+	stage._profile_enabled = true
+	var before := stage._profile_render_now_count
+	stage.consume_packed_pictures(batch)
+	check(stage._profile_render_now_count == before and is_same(first, stage._cmds[6200]),
+		"forty identical packed HUD redraws skip rendering and snapshot replacement")
+	check(is_same(args_buffer, stage._slot_trim._packed_args) and is_same(anim_buffer, stage._slot_trim._packed_anim)
+			and is_same(flags_buffer, stage._slot_trim._packed_flags), "packed batches reuse all three scratch containers")
+	check(not is_same(first["args"], args_buffer) and not is_same(first["animate"], anim_buffer)
+			and not is_same(first["flags"], flags_buffer), "stored command owns no scratch containers")
+	var save_ui := _packed_batch([
+		[[12051, 0, 0, 2, 0, 0, 0], "", "save1自动存档", [0, 1, 1, 1, 255, 48, 86, 100, 0], []],
+		[[12502, 0, 1, 0, 0, 0, 0], "SystemFile/WindowBase.png", "", [0, 1, 1, 1, 255, 855, 430, 25, 0], []],
+	])
+	stage.consume_packed_pictures(save_ui)
+	before = stage._profile_render_now_count
+	stage.consume_packed_pictures(save_ui)
+	check(stage._profile_render_now_count == before and stage.picture_state(12051, 1) == 105
+			and stage.picture_state(12502, 1) == 474 and save_ui["args_flat"][6] == 86 and save_ui["args_flat"][15] == 430,
+		"packed save UI normalizes each origin once without editing input or redrawing")
+	stage._profile_enabled = profile
+	stage.clear_pictures()
+
+
+func _band_numbers(band: Control) -> Array[int]:
+	var numbers: Array[int] = []
+	for node in band.get_children():
+		numbers.append(PictureStage.picture_number(node))
+	return numbers
+
+
+func _test_deferred_band_sorting() -> void:
+	var stage := PictureStage.new()
+	add_child(stage)
+	var scene := SubViewport.new()
+	stage.add_child(scene)
+	stage.setup_scene_pictures(scene)
+	var overlay := stage.layer(PictureStage.LAYER_SCENE_PICTURE)
+	var square := [0, 12, 12, 1, 255, 30, 40, 100, 0]
+	stage.set_defer_render(true)
+	for slot in [10, 299]:
+		stage.draw_picture(slot, 0, "<SQUARE>", "", square, 0, 3)
+	check(PictureSlotTrimHelper.band_is_sorted(stage.scene_pictures), "ascending deferred insertions need no sort")
+	stage.set_defer_render(false)
+	_check_scene_frame(scene, "initial scene rendered")
+	stage._sort_band_by_number(stage.scene_pictures)
+	_check_scene_frame(scene, "already sorted scene causes no redraw", false)
+
+	# An out-of-order sibling band makes any unwanted sort observable.
+	stage.scene_pictures.move_child(stage.picture_node(299), 0)
+	_check_scene_frame(scene, "manual scene reorder requests one frame")
+	stage.set_defer_render(true)
+	for slot in [6200, 300, 500]:
+		stage.draw_picture(slot, 0, "<SQUARE>", "", square, 0, 3)
+	check(stage._dirty_overlay_band_sort and not stage._dirty_scene_band_sort,
+		"deferred slots at and above 300 only dirty the overlay")
+	check(not PictureSlotTrimHelper.band_is_sorted(overlay), "out-of-order overlay needs a sort")
+	stage.set_defer_render(false)
+	check(_band_numbers(overlay) == [300, 500, 6200] and _band_numbers(stage.scene_pictures) == [299, 10],
+		"overlay flush orders only overlay slots")
+	_check_scene_frame(scene, "overlay flush leaves even an unsorted scene idle", false)
+
+	overlay.move_child(stage.picture_node(6200), 0)
+	stage.set_defer_render(true)
+	for slot in [250, 5]:
+		stage.draw_picture(slot, 0, "<SQUARE>", "", square, 0, 3)
+	check(stage._dirty_scene_band_sort and not stage._dirty_overlay_band_sort,
+		"deferred slots below 300 only dirty the scene")
+	stage.set_defer_render(false)
+	check(_band_numbers(stage.scene_pictures) == [5, 10, 250, 299] and _band_numbers(overlay) == [6200, 300, 500],
+		"scene flush orders only scene slots")
+	_check_scene_frame(scene, "scene sort and render request one frame")
+	stage.flush_renders()
+	check(not stage._dirty_scene_band_sort and not stage._dirty_overlay_band_sort
+			and _band_numbers(overlay) == [6200, 300, 500], "empty flush consumes no stale sort requests")
+	_check_scene_frame(scene, "empty flush leaves scene idle", false)
+	stage.free()
 
 
 func _check_scene_frame(scene: SubViewport, label: String, dirty: bool = true) -> void:

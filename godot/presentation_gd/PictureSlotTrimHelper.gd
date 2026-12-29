@@ -1,7 +1,6 @@
 class_name PictureSlotTrimHelper
 extends RefCounted
-## System UI slot classification, save-UI argument normalization, and hidden-slot texture
-## trim/restore state for PictureStage.
+## Packed commands, save-UI argument normalization, and texture trim/restore for PictureStage.
 
 const _TextTokenizer := preload("res://presentation_gd/TextTokenizer.gd")
 
@@ -17,6 +16,79 @@ const UNCHANGED := -1000000
 var _scene_viewport: SubViewport
 var visible_system_ui_slots: Dictionary = {}  # 12000..12599 slot -> true when rect.size.x > 0
 var trimmed_slots: Dictionary = {}            # number -> resolved_file
+var _packed_args: Array = []
+var _packed_anim: Array = []
+var _packed_flags: Dictionary = {}
+var _autosave_label := ""
+var _align_autosave_label := false
+
+
+static func _copy_packed_range(out: Array, flat: PackedInt32Array, offsets: PackedInt32Array, index: int) -> void:
+	var start := offsets[index]
+	out.resize(maxi(0, offsets[index + 1] - start))
+	for k in out.size():
+		out[k] = flat[start + k]
+
+
+func consume_packed_pictures(stage: PictureStage, packed: Dictionary, track_only: bool, suppress_ios_title_quit: bool) -> bool:
+	var count := int(packed.get("count", 0))
+	if count <= 0:
+		return true
+	var meta: PackedInt32Array = packed["meta"]
+	var files: PackedStringArray = packed["files"]
+	var texts: PackedStringArray = packed["texts"]
+	var args_offsets: PackedInt32Array = packed["args_offsets"]
+	var args_flat: PackedInt32Array = packed.get("args_flat", PackedInt32Array())
+	var anim_offsets: PackedInt32Array = packed["anim_offsets"]
+	var anim_flat: PackedInt32Array = packed.get("anim_flat", PackedInt32Array())
+	# Commands borrow these buffers until dispatch returns. Only the queue and slot snapshots keep copies.
+	for i in count:
+		var m := i * 7
+		var number := meta[m]
+		var action := meta[m + 1]
+		var anchor := meta[m + 2]
+		var kind := meta[m + 3]
+		var bits := meta[m + 6]
+		_packed_flags["scale_mode"] = meta[m + 4]
+		_packed_flags["keep_shift"] = (bits & 1) != 0
+		_packed_flags["relative"] = (bits & 2) != 0
+		_packed_flags["has_span"] = (bits & 4) != 0
+		_packed_flags["blend"] = meta[m + 5]
+		if suppress_ios_title_quit and number == 5 and (action == 0 or action == 1):
+			action = 2
+			_packed_args.resize(1)
+			_packed_args[0] = 0
+		else:
+			_copy_packed_range(_packed_args, args_flat, args_offsets, i)
+		_copy_packed_range(_packed_anim, anim_flat, anim_offsets, i)
+		if track_only:
+			stage.track_picture(number, action, files[i], texts[i], _packed_args, anchor, kind, _packed_anim, _packed_flags)
+		else:
+			stage.draw_picture(number, action, files[i], texts[i], _packed_args, anchor, kind, _packed_anim, _packed_flags)
+	return true
+
+
+static func band_is_sorted(band: Control) -> bool:
+	var previous := 0
+	var seen_other := false
+	for i in band.get_child_count():
+		var child := band.get_child(i)
+		if not child.has_meta("slot_id") and not String(child.name).begins_with("Pic"):
+			seen_other = true
+			continue
+		var slot := PictureStage.picture_number(child)
+		if seen_other or (i > 0 and slot < previous):
+			return false
+		previous = slot
+	return true
+
+
+static func apply_slot_transform(node: Control, pos: Vector2, size: Vector2, scale_x_pct: int, scale_y_pct: int, angle_tenths: int) -> void:
+	node.size = size
+	node.position = pos
+	node.pivot_offset = size * 0.5
+	node.scale = Vector2(-1.0 if scale_x_pct < 0 else 1.0, -1.0 if scale_y_pct < 0 else 1.0)
+	node.rotation = deg_to_rad(float(angle_tenths) / 10.0)
 
 
 func setup_scene_pictures(scene: SubViewport, band_z: int) -> Control:
@@ -193,7 +265,7 @@ static func normalize_save_sd_swap_args(
 	return out
 
 
-static func normalize_save1_autosave_label_args(number: int, kind: int, text: String, args: Array, restoring_snapshot: bool) -> Array:
+func normalize_save1_autosave_label_args(number: int, kind: int, text: String, args: Array, restoring_snapshot: bool) -> Array:
 	# Retail CE94 uses (48,86) for save1 and (70,105) for save2..save4;
 	# align only the exact save1 origin so relative/move replays remain idempotent.
 	if restoring_snapshot or not is_system_ui_slot(number):
@@ -202,25 +274,29 @@ static func normalize_save1_autosave_label_args(number: int, kind: int, text: St
 		return args
 	if not text.contains("自动存档"):
 		return args
-	var plain := ""
-	for token in _TextTokenizer.tokenize(text):
-		if token.kind == _TextTokenizer.Kind.TEXT:
-			plain += token.text
-	if not plain.contains("save1自动存档"):
-		return args
-	var out := args.duplicate()
-	var raw_x := int(out[5])
-	var raw_y := int(out[6])
+	var raw_x := int(args[5])
+	var raw_y := int(args[6])
 	if raw_x == UNCHANGED or raw_y == UNCHANGED:
 		return args
 	if roundi(UiSkin.unit(raw_x)) != 48 or roundi(UiSkin.unit(raw_y)) != 86:
 		return args
+	if text != _autosave_label:
+		var plain := ""
+		for token in _TextTokenizer.tokenize(text):
+			if token.kind == _TextTokenizer.Kind.TEXT:
+				plain += token.text
+		_autosave_label = text
+		_align_autosave_label = plain.contains("save1自动存档")
+	if not _align_autosave_label:
+		return args
+	# Only the packed decoder owns a writable argument buffer.
+	var out := args if is_same(args, _packed_args) else args.duplicate()
 	out[5] = 70
 	out[6] = 105
 	return out
 
 
-static func normalize_save_preview_card_args(number: int, kind: int, args: Array, restoring_snapshot: bool) -> Array:
+func normalize_save_preview_card_args(number: int, kind: int, args: Array, restoring_snapshot: bool) -> Array:
 	# Retail CE131 centers the 256x144 save hover preview (#12502) at (855,430) -> y=358..502.
 	# Shift only that exact origin down to y=474 (y=402..546) so the two-row SavePageBar
 	# (y=307..393) clears both CE94's autosave notice (y=100..300) and the preview thumbnail.
@@ -232,7 +308,7 @@ static func normalize_save_preview_card_args(number: int, kind: int, args: Array
 		return args
 	if roundi(UiSkin.unit(raw_x)) != 855 or roundi(UiSkin.unit(raw_y)) != 430:
 		return args
-	var out := args.duplicate()
+	var out := args if is_same(args, _packed_args) else args.duplicate()
 	out[6] = 474
 	return out
 
