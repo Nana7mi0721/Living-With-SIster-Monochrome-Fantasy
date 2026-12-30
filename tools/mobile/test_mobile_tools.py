@@ -2433,13 +2433,15 @@ class MobileToolsTest(unittest.TestCase):
             self.assertEqual(std_dir, t / "dist/LWSMF-0.3.0-windows-x64")
             self.assertEqual(std_setup, t / "dist/LWSMF-0.3.0-windows-x64-setup.exe")
 
-    def test_github_ios_ci_token_permissions_and_fallback_warning(self) -> None:
-        import io as _io
-
+    def test_github_ios_ci_token_permissions_and_artifact_version_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             # Token write creates file and on Unix enforces 0o600 permissions.
-            saved = github_ios_ci.save_local_github_token(t, "ghp_test_token")
+            with (
+                mock.patch.object(github_ios_ci, "_current_windows_user", return_value="fixture"),
+                mock.patch.object(github_ios_ci.subprocess, "run", return_value=subprocess.CompletedProcess(["icacls.exe"], 0)),
+            ):
+                saved = github_ios_ci.save_local_github_token(t, "ghp_test_token")
             self.assertEqual(saved.read_text(encoding="utf-8"), "ghp_test_token\n")
             if os.name != "nt":
                 self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
@@ -2482,24 +2484,23 @@ class MobileToolsTest(unittest.TestCase):
             self.assertEqual(json.loads(cfg_saved.read_text(encoding="utf-8"))["secret"], "rb_secret_payload")
             self.assertEqual(list((win_root / "work/out").glob(".*.tmp")), [])
 
-            # Version mismatch fallback prints an explicit WARN to stderr.
             fake_client = mock.Mock()
             fake_client.repo = "org/repo"
             fake_client.list_workflow_runs.return_value = [{"id": 42, "conclusion": "success"}]
             fake_client.list_run_artifacts.return_value = [
                 {"name": "LWSMF-0.1.0-ios-arm64", "archive_download_url": "https://example/art.zip", "size_in_bytes": 100}
             ]
-            expected_ipa = t / "LWSMF-0.1.0-ios-arm64.ipa"
-            stderr_buf = _io.StringIO()
             with (
-                mock.patch.object(github_ios_ci, "download_run_ipa", return_value=expected_ipa),
-                mock.patch.object(sys, "stderr", stderr_buf),
+                mock.patch.object(github_ios_ci, "download_run_ipa") as download,
+                self.assertRaisesRegex(github_ios_ci.GitHubCIError, "LWSMF-0.2.0-ios-arm64"),
             ):
-                ipa, run_id = github_ios_ci.fetch_latest_ios_ipa(fake_client, "0.2.0", t)
-            self.assertEqual((ipa, run_id), (expected_ipa, 42))
-            self.assertIn("WARN:", stderr_buf.getvalue())
-            self.assertIn("LWSMF-0.2.0-ios-arm64", stderr_buf.getvalue())
-            self.assertIn("LWSMF-0.1.0-ios-arm64", stderr_buf.getvalue())
+                github_ios_ci.fetch_latest_ios_ipa(fake_client, "0.2.0", t)
+            download.assert_not_called()
+            fake_client.list_run_artifacts.assert_called_once_with(42)
+            with self.assertRaisesRegex(github_ios_ci.GitHubCIError, "LWSMF-0.2.0-ios-arm64"):
+                github_ios_ci.download_run_ipa(fake_client, 42, "0.2.0", t)
+            fake_client.download_file.assert_not_called()
+            self.assertFalse((t / "LWSMF-0.1.0-ios-arm64.ipa").exists())
 
     def test_github_ios_ci_retries_truncated_responses_and_downloads(self) -> None:
         class FakeResponse:
@@ -2710,7 +2711,7 @@ class MobileToolsTest(unittest.TestCase):
         ci_wf = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         for target in (
             "python -m compileall -q tools converter oracle",
-            "find tools -name '*.sh' -exec bash -n {} +",
+            "find tools -name '*.sh' -exec bash -c 'status=0; for f do bash -n \"$f\" || status=1; done; exit \"$status\"' _ {} +",
             "-warnaserror",
             "GodotTargetPlatform=android",
         ):
@@ -2982,7 +2983,7 @@ class MobileToolsTest(unittest.TestCase):
         req_mock.assert_called_once_with(
             "POST",
             "/repos/org/repo/actions/workflows/ios-unsigned.yml/dispatches",
-            {"ref": "master", "inputs": {"version": "0.3.0"}},
+            {"ref": "master", "inputs": {"version": "0.3.0"}, "return_run_details": True},
         )
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -2999,6 +3000,7 @@ class MobileToolsTest(unittest.TestCase):
                     "name": "lwsmf-custom-template-windows-x86_64",
                     "archive_download_url": "https://example/win_tpl.zip",
                     "size_in_bytes": 13,
+                    "digest": "sha256:" + hashlib.sha256(art_zip.read_bytes()).hexdigest(),
                 }
             ]
             fake_client.download_file.side_effect = lambda _url, dest: shutil.copy2(art_zip, dest)
@@ -3039,7 +3041,7 @@ class MobileToolsTest(unittest.TestCase):
                 mock.patch.dict(
                     os.environ,
                     {"LWSMF_ANDROID_KS_PASS": "env_ks_pw", "LWSMF_ANDROID_KEY_PASS": "env_key_pw"},
-                    clear=False,
+                    clear=True,
                 ),
                 mock.patch.object(postprocess_android_apk, "find_build_tools", return_value=(zipalign, apksigner)),
                 mock.patch.object(postprocess_android_apk, "find_java", return_value="java"),
@@ -3546,10 +3548,8 @@ class MobileToolsTest(unittest.TestCase):
             client = mock.Mock()
             client.repo = "owner/repo"
             client.canonicalize_repo.return_value = "owner/repo"
-            client.list_workflow_runs.side_effect = [
-                [{"id": 100, "created_at": "2026-12-18T00:00:00Z", "head_branch": "master"}],
-                [{"id": 101, "created_at": "2099-01-01T00:00:00Z", "head_branch": "master", "html_url": "https://example.invalid/run/101"}],
-            ]
+            client.list_workflow_runs.return_value = [{"id": 100, "head_branch": "master"}]
+            client.dispatch_workflow.return_value = {"workflow_run_id": 101, "html_url": "https://example.invalid/run/101"}
             client.request_json.side_effect = [
                 (200, {"id": 101, "status": "in_progress", "conclusion": None, "html_url": "https://example.invalid/run/101"}),
                 (200, {"id": 101, "status": "completed", "conclusion": "success", "html_url": "https://example.invalid/run/101"}),

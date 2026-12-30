@@ -7,7 +7,7 @@ Before finishing, run the CI-aligned gates from `.github/workflows/ci.yml`:
 - `python3 tools/lint_decisions.py`
 - `python3 tools/release_audit.py --repo-scan`
 - `python3 -m compileall -q tools converter oracle`
-- `find tools -name '*.sh' -exec bash -n {} +`
+- `find tools -name '*.sh' -exec bash -c 'status=0; for f do bash -n "$f" || status=1; done; exit "$status"' _ {} +`
 - `python3 -m unittest discover -s converter/tests -p "test_*.py"`
 - `python3 -m unittest discover -s tools -p "test_*.py"`
 - `python3 -m unittest discover -s tools/mobile -p "test_*.py"`

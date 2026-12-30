@@ -97,6 +97,54 @@ def _resolve_android_mipmap_paths(apk_path: Path) -> dict[str, str]:
     return resolved
 
 
+_ANDROID_ENGINE = "lib/arm64-v8a/libgodot_android.so"
+_PHYSICS_3D = (b"GodotPhysicsServer3D", b"JoltPhysicsServer3D")
+_UNPRUNED_RENDERERS = (
+    b"SwappyVk_queuePresent",
+    b"RenderingDeviceDriverVulkan",
+    b"vkQueuePresentKHR",
+    b"OpenXRInterface",
+    b"RenderForwardClustered",
+    b"RenderForwardMobile",
+    b"RendererSceneRenderRD",
+)
+
+
+def _android_engine_issue(apk_path: Path) -> str | None:
+    try:
+        with zipfile.ZipFile(apk_path) as apk:
+            if apk.namelist().count(_ANDROID_ENGINE) != 1:
+                return f"Expected exactly one {_ANDROID_ENGINE}"
+            with apk.open(_ANDROID_ENGINE) as engine:
+                header = engine.read(20)
+                if (
+                    len(header) != 20
+                    or header[:4] != b"\x7fELF"
+                    or header[4:6] not in (b"\x02\x01", b"\x00\x00")
+                    or header[16:18] not in (b"\x03\x00", b"\x00\x00")
+                    or header[18:20] != b"\xb7\x00"
+                ):
+                    return "Android libgodot_android.so not ELF EM_AARCH64"
+                # Older custom GLES3 builds still include both 3D physics servers.
+                has_gles3 = has_physics_3d = False
+                overlap = max(map(len, _UNPRUNED_RENDERERS + _PHYSICS_3D)) - 1
+                tail = header
+                for chunk in iter(lambda: engine.read(1 << 20), b""):
+                    block = tail + chunk
+                    for marker in _UNPRUNED_RENDERERS:
+                        if marker in block:
+                            return f"Android template contains {marker.decode('ascii')}"
+                    has_gles3 = has_gles3 or b"GLES3" in block
+                    if not has_gles3 and not has_physics_3d:
+                        has_physics_3d = any(marker in block for marker in _PHYSICS_3D)
+                    tail = block[-overlap:]
+                if has_physics_3d and not has_gles3:
+                    return "Android template contains 3D physics without GLES3"
+    except (OSError, RuntimeError, zipfile.BadZipFile) as exc:
+        return f"Cannot verify Android engine ({type(exc).__name__})"
+    return None
+
+
 def verify_android_apk_icons(apk_path: Path) -> tuple[list[str], dict[str, Any]]:
     """Verify Android adaptive icon bounds/background and inspect template/Brotli metadata."""
     issues: list[str] = []
@@ -111,8 +159,8 @@ def verify_android_apk_icons(apk_path: Path) -> tuple[list[str], dict[str, Any]]
 
     with zipfile.ZipFile(apk_path, "r") as zf:
         names = set(zf.namelist())
-        if "lib/arm64-v8a/libgodot_android.so" in names:
-            meta["libgodot_bytes"] = zf.getinfo("lib/arm64-v8a/libgodot_android.so").file_size
+        if _ANDROID_ENGINE in names:
+            meta["libgodot_bytes"] = zf.getinfo(_ANDROID_ENGINE).file_size
         meta["brotli_json"] = any(n.endswith(".json.br.blob") for n in names)
 
         fg_name = next(
@@ -471,27 +519,17 @@ def verify_dist_artifacts(
                 else "SKIP: Android 16KB alignment check (zipalign not found)"
             )
         icon_issues, meta = verify_android_apk_icons(apk_path)
-        so_tag = "定制 2D Mono 模板" if 0 < meta["libgodot_bytes"] < 60 * 1024 * 1024 else "官方 Mono 模板"
+        engine_issue = _android_engine_issue(apk_path)
+        so_tag = "模板验真失败" if engine_issue else "定制 2D Mono 模板"
         ui.print(
             f"  Android APK 详情: libgodot_android.so={fmt_mb(meta['libgodot_bytes'])} ({so_tag}) | "
             f"Brotli={'开启' if meta['brotli_json'] else '未开启'} | "
             f"图标前景={meta['fg_bbox']} 背景={meta['bg_hex']}"
         )
-        if so_tag != "定制 2D Mono 模板":
+        if engine_issue:
             rc_all = 1
             and_ok = False
-        try:
-            with zipfile.ZipFile(apk_path, "r") as azf:
-                if "lib/arm64-v8a/libgodot_android.so" in azf.namelist():
-                    with azf.open("lib/arm64-v8a/libgodot_android.so", "r") as sf:
-                        elf_hdr = sf.read(20)
-                    if len(elf_hdr) < 20 or elf_hdr[:4] != b"\x7fELF" or int.from_bytes(elf_hdr[18:20], "little") != 183:
-                        rc_all = 1
-                        and_ok = False
-                        ui.print("[bold red]✗ Android libgodot_android.so 不是有效的 ELF EM_AARCH64[/bold red]" if has_rich else "FAIL: Android libgodot_android.so not ELF EM_AARCH64")
-        except (OSError, zipfile.BadZipFile):
-            rc_all = 1
-            and_ok = False
+            ui.print(f"[bold red]✗ {engine_issue}[/bold red]" if has_rich else f"FAIL: {engine_issue}")
         if icon_issues:
             rc_all = 1
             and_ok = False

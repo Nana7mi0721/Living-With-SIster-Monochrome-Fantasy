@@ -185,6 +185,16 @@ func _capture(vp: SubViewport, out_dir: String, name: String) -> bool:
 """
 
 
+CAPTURE_NAMES = (
+    "01_title_menu.png",
+    "02_dialog_nameplate.png",
+    "03_retail_save01_bedroom.png",
+    "04_save_load_ce94.png",
+    "05_retail_save08_late.png",
+    "06_retail_dlc_stage.png",
+)
+
+
 def find_retail_save_dir(repo_root: Path, explicit: str = "") -> Path | None:
     """Locate retail Save/ directory via explicit arg, env var, Steam registry, or repo fallback."""
     candidates: list[Path] = []
@@ -286,20 +296,22 @@ def main(argv: list[str] | None = None) -> int:
 
     repo_root = Path(__file__).resolve().parent.parent
     out_dir = (repo_root / args.out_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for stale in out_dir.glob("*.png"):
-        stale.unlink()
     godot = find_godot(repo_root)
     retail_save_dir = find_retail_save_dir(repo_root, args.retail_save_dir)
 
-    with tempfile.TemporaryDirectory() as tmp:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        tempfile.TemporaryDirectory(prefix=".visual-", dir=out_dir) as stage,
+    ):
+        capture_dir = Path(stage)
         tmp_path = Path(tmp)
         script_path = tmp_path / "capture_sheet.gd"
         script_path.write_text(GD_SCRIPT, encoding="utf-8")
         save_dir = tmp_path / "save"
         save_dir.mkdir()
         env = run_godot_test.prepare_isolated_user_env(tmp_path / "godot_user", os.environ, scrub_live_rng=True)
-        env["LWsmf_VISUAL_OUT"] = str(out_dir)
+        env["LWsmf_VISUAL_OUT"] = str(capture_dir)
         env["LWsmf_REPO_ROOT"] = str(repo_root)
         env["LWsmf_SAVE_DIR"] = str(save_dir)
         env["LWsmf_QUIET_HUD"] = "1"
@@ -345,12 +357,19 @@ def main(argv: list[str] | None = None) -> int:
             if line.startswith(("DLC_SAVE_LOADED", "ASSETS_CHECK")):
                 print(line)
 
-    captured = sorted((p.stem, p) for p in out_dir.glob("*.png") if p.name != "visual_contact_sheet.png")
-    if not captured:
-        print("No screenshots captured", file=sys.stderr)
-        return 1
-    sheet_path = out_dir / "visual_contact_sheet.png"
-    build_contact_sheet(captured, sheet_path)
+        paths = [capture_dir / name for name in CAPTURE_NAMES]
+        captured = [(p.stem, p) for p in paths if p.is_file() and not p.is_symlink()]
+        if not captured:
+            print("No screenshots captured", file=sys.stderr)
+            return 1
+        sheet_path = out_dir / "visual_contact_sheet.png"
+        staged_sheet = capture_dir / sheet_path.name
+        build_contact_sheet(captured, staged_sheet)
+        for _, path in captured:
+            path.replace(out_dir / path.name)
+        staged_sheet.replace(sheet_path)
+        for name in set(CAPTURE_NAMES) - {path.name for _, path in captured}:
+            (out_dir / name).unlink(missing_ok=True)
     print(f"VISUAL_CONTACT_SHEET_OK count={len(captured)} sheet={sheet_path}")
     return 0
 

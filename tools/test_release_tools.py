@@ -6,6 +6,7 @@ import hashlib
 import io
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -14,7 +15,8 @@ from pathlib import Path
 from unittest import mock
 
 from tools import brotli_json, extract_release_notes, generate_release_checksums, pack_media, release_audit
-from tools.release import ios_packager
+from tools import visual_regression
+from tools.release import ios_packager, verify
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -66,6 +68,34 @@ class ReleaseToolsTest(unittest.TestCase):
             self.assertEqual(len(errors), 1)
             self.assertIn("checksum mismatch", errors[0])
 
+    def test_ci_shell_gate_detects_syntax_error_in_second_script(self) -> None:
+        bash_bin = shutil.which("bash")
+        if not bash_bin:
+            self.skipTest("requires Bash")
+        ci = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        command = next(s.strip().removeprefix("run: ") for s in ci.splitlines() if "find tools -name" in s)
+        instructions = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn(f"`{command}`", instructions)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tools").mkdir()
+            for name in ("first script.sh", "second script.sh", "third script.sh"):
+                (root / "tools" / name).write_bytes(b"echo ok\n")
+
+            def bash(script):
+                return subprocess.run(
+                    [bash_bin, "-e", "-o", "pipefail", "-c", script],
+                    cwd=root, capture_output=True, timeout=15,
+                )
+
+            files = bash("find tools -name '*.sh' -print0").stdout.rstrip(b"\0").split(b"\0")
+            self.assertEqual(len(files), 3)
+            self.assertEqual(bash(command).returncode, 0)
+            (root / files[1].decode()).write_bytes(b"if true; then\n")
+            failure = bash(command)
+            self.assertNotEqual(failure.returncode, 0)
+            self.assertIn(files[1], failure.stderr)
+
     def test_ci_and_release_workflows_structure(self) -> None:
         ci_text = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertIn("python-and-lint:", ci_text)
@@ -83,7 +113,8 @@ class ReleaseToolsTest(unittest.TestCase):
         self.assertIn(r"\.nuget\packages", ci_text)
         self.assertIn("permissions:\n  contents: read", ci_text)
         self.assertIn("python -m compileall -q tools converter oracle", ci_text)
-        self.assertIn("find tools -name '*.sh' -exec bash -n {} +", ci_text)
+        self.assertIn("find tools -name '*.sh' -exec bash -c", ci_text)
+        self.assertIn('bash -n "$f" || status=1', ci_text)
         self.assertIn('{ yes || true; } | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null', ci_text)
         self.assertIn("pillow==", ci_text)
         self.assertIn("numpy==", ci_text)
@@ -724,6 +755,149 @@ class ReleaseToolsTest(unittest.TestCase):
             env = lint_decisions.sanitized_git_env()
         self.assertNotIn("GIT_CONFIG_COUNT", env)
         self.assertNotIn("GIT_CONFIG_KEY_0", env)
+
+
+class AndroidEngineTests(unittest.TestCase):
+    header = b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x03\x00\xb7\x00"
+    engine = "lib/arm64-v8a/libgodot_android.so"
+
+    def test_large_pruned_engine_passes_without_size_cutoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            apk = Path(tmp) / "large.apk"
+            with zipfile.ZipFile(apk, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+                with zf.open(self.engine, "w") as stream:
+                    stream.write(self.header + b"GLES3\x00GodotPhysicsServer3D\x00JoltPhysicsServer3D")
+                    for _ in range(61):
+                        stream.write(bytes(1 << 20))
+            self.assertIsNone(verify._android_engine_issue(apk))
+
+    def test_unpruned_renderers_are_rejected_across_read_boundaries(self) -> None:
+        for marker in (b"SwappyVk_queuePresent", b"RendererSceneRenderRD", b"OpenXRInterface"):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as tmp:
+                apk = Path(tmp) / "official.apk"
+                with zipfile.ZipFile(apk, "w") as zf:
+                    zf.writestr(self.engine, self.header + bytes((1 << 20) - 3) + marker)
+                self.assertIn(marker.decode("ascii"), verify._android_engine_issue(apk) or "")
+
+    def test_engine_must_be_present_and_aarch64_elf(self) -> None:
+        for data in (None, b"\x7fELF", bytes(18) + b"\xb7\x00", self.header[:-2] + b"\x3e\x00"):
+            with self.subTest(data=data), tempfile.TemporaryDirectory() as tmp:
+                apk = Path(tmp) / "invalid.apk"
+                with zipfile.ZipFile(apk, "w") as zf:
+                    if data is not None:
+                        zf.writestr(self.engine, data)
+                self.assertIsNotNone(verify._android_engine_issue(apk))
+
+    def test_physics_symbols_without_gles3_are_rejected(self) -> None:
+        for marker in (b"GodotPhysicsServer3D", b"JoltPhysicsServer3D"):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as tmp:
+                apk = Path(tmp) / "physics.apk"
+                with zipfile.ZipFile(apk, "w") as zf:
+                    zf.writestr(self.engine, self.header + marker)
+                self.assertIn("3D physics", verify._android_engine_issue(apk) or "")
+
+
+class VisualCaptureTests(unittest.TestCase):
+    def test_missing_executable_preserves_existing_pngs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            visual_regression, "find_godot", side_effect=FileNotFoundError
+        ):
+            unrelated = Path(tmp) / "notes.png"
+            previous = Path(tmp) / "01_title_menu.png"
+            for path in (unrelated, previous):
+                path.write_bytes(b"original")
+            with self.assertRaises(FileNotFoundError):
+                visual_regression.main(["--out-dir", tmp])
+            for path in (unrelated, previous):
+                self.assertEqual(path.read_bytes(), b"original")
+
+    def test_only_fresh_allowlisted_images_are_published_and_included_in_sheet(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "notes.png").write_bytes(b"unrelated")
+            (out / "06_retail_dlc_stage.png").write_bytes(b"stale")
+
+            def capture(*args, env, **kwargs):
+                stage = Path(env["LWsmf_VISUAL_OUT"])
+                self.assertEqual(stage.parent, out)
+                (stage / "01_title_menu.png").write_bytes(b"new")
+                (stage / "other.png").write_bytes(b"ignore")
+                proc = mock.Mock(returncode=0)
+                proc.communicate.return_value = ("VISUAL_REGRESSION_CAPTURE_OK", "")
+                return proc
+
+            def sheet(images, dest):
+                self.assertEqual([name for name, _ in images], ["01_title_menu"])
+                dest.write_bytes(b"sheet")
+
+            with (
+                mock.patch.object(visual_regression, "find_godot", return_value="stub"),
+                mock.patch.object(visual_regression, "find_retail_save_dir", return_value=None),
+                mock.patch.object(visual_regression.subprocess, "Popen", side_effect=capture),
+                mock.patch.object(visual_regression, "build_contact_sheet", side_effect=sheet),
+            ):
+                self.assertEqual(visual_regression.main(["--out-dir", tmp]), 0)
+            self.assertEqual(
+                {p.name: p.read_bytes() for p in out.iterdir()},
+                {"01_title_menu.png": b"new", "notes.png": b"unrelated", "visual_contact_sheet.png": b"sheet"},
+            )
+
+
+class IosPublicationTests(unittest.TestCase):
+    def test_force_export_failure_keeps_previous_release_and_removes_staging(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "dist/ios/1.2.3"
+            target.mkdir(parents=True)
+            old_ipa = target / "LWSMF-1.2.3-ios-arm64.ipa"
+            old_ipa.write_bytes(b"previous")
+            stub = root / "stub"
+            stub.touch()
+            args = ios_packager.parse_args([
+                "--force", "--version", "1.2.3", "--template", str(stub),
+                "--godot", str(stub), "--dotnet", str(stub),
+            ])
+            staged = []
+
+            def run(cmd, **kwargs):
+                if "--expect-file" in cmd:
+                    stage = Path(cmd[-1]).parent
+                    self.assertEqual(stage.parent, target.parent)
+                    self.assertNotEqual(stage, target)
+                    self.assertEqual(old_ipa.read_bytes(), b"previous")
+                    (stage / old_ipa.name).write_bytes(b"partial")
+                    staged.append(stage)
+                    raise RuntimeError("export failed")
+
+            with (
+                mock.patch.object(ios_packager.platform, "system", return_value="Darwin"),
+                mock.patch.object(ios_packager, "temp_solution"),
+                mock.patch.object(ios_packager, "patch_export_preset"),
+                mock.patch.object(ios_packager, "run_step", side_effect=run),
+                mock.patch.object(ios_packager, "_publish_ios_directory") as publish,
+                mock.patch("sys.stderr", new=io.StringIO()),
+            ):
+                self.assertEqual(ios_packager.package_ios(args, root), 1)
+            publish.assert_not_called()
+            self.assertEqual(len(staged), 1)
+            self.assertFalse(staged[0].exists())
+            self.assertEqual(old_ipa.read_bytes(), b"previous")
+            self.assertEqual(list(target.parent.iterdir()), [target])
+
+    def test_failed_directory_exchange_has_no_deletion_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "release"
+            stage = Path(tmp) / "staging"
+            target.mkdir()
+            stage.mkdir()
+            (target / "previous.ipa").write_bytes(b"original")
+            with mock.patch.object(ios_packager.ctypes, "CDLL") as library:
+                rename = library.return_value.renamex_np
+                rename.return_value = -1
+                with self.assertRaises(OSError):
+                    ios_packager._publish_ios_directory(stage, target, force=True)
+                rename.assert_called_once_with(os.fsencode(stage), os.fsencode(target), 2)
+            self.assertEqual((target / "previous.ipa").read_bytes(), b"original")
 
 
 class IosPickerTests(unittest.TestCase):

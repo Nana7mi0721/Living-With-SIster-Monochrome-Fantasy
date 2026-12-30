@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import os
 import platform
@@ -23,6 +24,7 @@ for _p in (str(TOOLS_DIR), str(MOBILE_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import ios_inject_data  # noqa: E402
 from release.common import (  # noqa: E402
     APP_LABEL_DEFAULT,
     REPO_ROOT,
@@ -570,6 +572,23 @@ def verify_app_security(app_src: Path, out_dir: Path) -> None:
     print(f"IOS_APP_SECURITY_VERIFY_OK app={app_src}", flush=True)
 
 
+def _publish_ios_directory(stage: Path, destination: Path, *, force: bool) -> None:
+    # Darwin can exchange two nonempty directories in one operation on the same volume.
+    rename_swap = 0x00000002
+    rename_excl = 0x00000004
+    flags = rename_excl
+    if force and destination.exists():
+        if destination.is_symlink() or not destination.is_dir():
+            raise RuntimeError("Refusing to replace a non-directory or symlink")
+        flags = rename_swap
+    rename = ctypes.CDLL(None, use_errno=True).renamex_np
+    rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(os.fsencode(stage), os.fsencode(destination), flags) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+
 def package_ios(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> int:
     try:
         validate_semver_version(args.version)
@@ -654,16 +673,15 @@ def package_ios(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> int:
     if out_dir.exists() and not args.force:
         print(f"ERROR: output dir exists (pass --force): {out_dir}", file=sys.stderr, flush=True)
         return 2
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     preset_file = repo_root / "godot/export_presets.cfg"
     icon_out = repo_root / f"work/out/release_icons.ios.{os.getpid()}"
     icon_stage = repo_root / "godot/assets/boot/generated"
     icon_stage_created = not icon_stage.is_dir()
-    privacy_stage = out_dir / ".generated_PrivacyInfo.xcprivacy"
     version_code = _version_code_from_semver(args.version)
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.stage-", dir=out_dir.parent))
+    privacy_stage = staging / ".generated_PrivacyInfo.xcprivacy"
 
     try:
         with backup_files((preset_file,)), temp_solution(repo_root, dotnet_bin, env=env):
@@ -707,7 +725,7 @@ def package_ios(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> int:
             print("== importing & exporting Godot iOS project ==", flush=True)
             import_log = repo_root / "work/out/package_ios_import.log"
             export_log = repo_root / "work/out/package_ios_export.log"
-            export_target = out_dir / "Lwsmf.xcodeproj"
+            export_target = staging / "Lwsmf.xcodeproj"
             run_step(
                 [
                     sys.executable,
@@ -758,14 +776,14 @@ def package_ios(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> int:
             )
             check_godot_export_log_fatal(export_log, "iOS")
 
-            xcodeproj = next((p for p in sorted(out_dir.rglob("*.xcodeproj")) if p.is_dir() and len(p.relative_to(out_dir).parts) <= 3), None)
+            xcodeproj = next((p for p in sorted(staging.rglob("*.xcodeproj")) if p.is_dir() and len(p.relative_to(staging).parts) <= 3), None)
             if xcodeproj is None:
-                raise RuntimeError(f".xcodeproj not found under {out_dir}")
+                raise RuntimeError(f".xcodeproj not found under {staging}")
 
             ios_picker_src = repo_root / "godot/platform/ios/LwsmfIosFilePicker.mm"
             if not ios_picker_src.is_file():
                 raise RuntimeError(f"iOS file picker source missing: {ios_picker_src}")
-            ios_native_dir = out_dir / "native"
+            ios_native_dir = staging / "native"
             ios_native_dir.mkdir(parents=True, exist_ok=True)
             ios_picker_obj = ios_native_dir / "LwsmfIosFilePicker.o"
             ios_picker_lib = ios_native_dir / "liblwsmf_ios_picker.a"
@@ -782,13 +800,13 @@ def package_ios(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> int:
             patch_pbxproj_ldflags(pbxproj, ios_picker_lib)
 
             print("== patching iOS Info.plist & PrivacyInfo.xcprivacy ==", flush=True)
-            patch_info_plists_and_privacy(out_dir, privacy_stage)
+            patch_info_plists_and_privacy(staging, privacy_stage)
 
             print("== registering PrivacyInfo.xcprivacy in Xcode project.pbxproj ==", flush=True)
-            register_privacy_in_pbxproj(pbxproj, out_dir)
+            register_privacy_in_pbxproj(pbxproj, staging)
 
             print("== verifying iOS launch screen SplashImage.imageset ==", flush=True)
-            verify_launch_splash(out_dir, repo_root / "godot/assets/boot/splash_static.png")
+            verify_launch_splash(staging, repo_root / "godot/assets/boot/splash_static.png")
 
             list_proc = subprocess.run(["xcodebuild", "-list", "-project", str(xcodeproj)], capture_output=True, text=True, timeout=60, check=True)
             schemes: list[str] = []
@@ -805,7 +823,7 @@ def package_ios(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> int:
             if not scheme:
                 raise RuntimeError("no Xcode scheme detected")
 
-            derived_data = out_dir / "DerivedData"
+            derived_data = staging / "DerivedData"
             print(f"== building unsigned Release .app (scheme={scheme}) ==", flush=True)
             run_step(
                 [
@@ -854,7 +872,7 @@ def package_ios(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> int:
             dyld_out = subprocess.run(["xcrun", "dyld_info", "-exports", str(app_bin)], capture_output=True, text=True, timeout=60, check=False).stdout
             verify_exported_picker_symbols(nm_out + "\n" + dyld_out, app_bin)
 
-            verify_app_security(app_src, out_dir)
+            verify_app_security(app_src, staging)
 
             if not (app_src / "PrivacyInfo.xcprivacy").is_file() and privacy_stage.is_file():
                 shutil.copy2(privacy_stage, app_src / "PrivacyInfo.xcprivacy")
@@ -863,14 +881,14 @@ def package_ios(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> int:
                 raise RuntimeError(f"PrivacyInfo.xcprivacy missing from built .app: {app_src}")
             write_text_atomic(app_src / "lwsmf_template.txt", "custom-2d-gles3-mono\n")
 
-            stage_dir = out_dir / "ipa-stage"
+            stage_dir = staging / "ipa-stage"
             if stage_dir.exists():
                 shutil.rmtree(stage_dir)
             (stage_dir / "Payload").mkdir(parents=True, exist_ok=True)
             run_step(["ditto", str(app_src), str(stage_dir / "Payload" / app_src.name)], cwd=repo_root, env=env)
 
-            ipa_path = out_dir / f"LWSMF-{args.version}-ios-arm64.ipa"
-            _tmp_fd, _tmp_ipa_name = tempfile.mkstemp(prefix=f".{ipa_path.name}.", suffix=".tmp", dir=str(out_dir))
+            ipa_path = staging / f"LWSMF-{args.version}-ios-arm64.ipa"
+            _tmp_fd, _tmp_ipa_name = tempfile.mkstemp(prefix=f".{ipa_path.name}.", suffix=".tmp", dir=str(staging))
             os.close(_tmp_fd)
             tmp_ipa = Path(_tmp_ipa_name)
             try:
@@ -885,8 +903,15 @@ def package_ios(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> int:
             shutil.rmtree(stage_dir, ignore_errors=True)
             shutil.rmtree(derived_data, ignore_errors=True)
 
+            issues = ios_inject_data.validate_custom_engine_ipa(ipa_path)
+            if issues:
+                raise RuntimeError("; ".join(issues))
+            with zipfile.ZipFile(ipa_path) as engine:
+                if engine.testzip() is not None:
+                    raise RuntimeError("Engine IPA failed CRC verification")
+            ipas = [ipa_path]
             if has_gd and has_wa:
-                inj_out = out_dir / f"LWSMF-{args.version}-ios-arm64-full.ipa"
+                inj_out = staging / f"LWSMF-{args.version}-ios-arm64-full.ipa"
                 inj_cmd = [
                     sys.executable,
                     str(repo_root / "tools/mobile/ios_inject_data.py"),
@@ -911,20 +936,24 @@ def package_ios(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> int:
                 if brotli:
                     inj_cmd.append("--brotli")
                 run_step(inj_cmd, cwd=repo_root, env=env)
-                (out_dir / "media-lossless.pak").unlink(missing_ok=True)
+                if not zipfile.is_zipfile(inj_out):
+                    raise RuntimeError("Missing or invalid injected IPA")
+                ipas.append(inj_out)
+                (staging / "media-lossless.pak").unlink(missing_ok=True)
 
-            ipas = sorted(out_dir.glob("*.ipa"))
-            write_text_atomic(out_dir / "SHA256SUMS.txt", "\n".join(f"{sha256_file(p)}  {p.name}" for p in ipas) + "\n")
-            print(f"IOS_PACKAGE_OK out={out_dir} ipa={ipa_path}", flush=True)
-            return 0
-    except RuntimeError as exc:
+            write_text_atomic(staging / "SHA256SUMS.txt", "\n".join(f"{sha256_file(p)}  {p.name}" for p in sorted(ipas)) + "\n")
+        _publish_ios_directory(staging, out_dir, force=args.force)
+    except (RuntimeError, OSError, zipfile.BadZipFile) as exc:
         print(f"ERROR: {exc}", file=sys.stderr, flush=True)
         return 1
     finally:
-        privacy_stage.unlink(missing_ok=True)
+        # After a swap the staging name owns the previous release.
+        shutil.rmtree(staging, ignore_errors=True)
         if icon_stage_created and icon_stage.exists():
             shutil.rmtree(icon_stage, ignore_errors=True)
         shutil.rmtree(icon_out, ignore_errors=True)
+    print(f"IOS_PACKAGE_OK out={out_dir} ipa={out_dir / ipa_path.name}", flush=True)
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:

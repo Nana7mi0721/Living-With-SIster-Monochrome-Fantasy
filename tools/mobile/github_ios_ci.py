@@ -36,7 +36,7 @@ import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Callable
 
 import ios_inject_data
 
@@ -987,19 +987,24 @@ class GitHubActionsClient:
         version: str = "0.1.2",
         *,
         inputs: dict[str, Any] | None = None,
-    ) -> None:
+    ) -> dict[str, Any] | None:
         payload_inputs = (
             dict(inputs)
             if inputs is not None
             else {"version": version}
         )
-        status, _ = self.request_json(
+        status, data = self.request_json(
             "POST",
             f"/repos/{self.repo}/actions/workflows/{workflow}/dispatches",
-            {"ref": ref, "inputs": payload_inputs},
+            {"ref": ref, "inputs": payload_inputs, "return_run_details": True},
         )
-        if status not in (200, 201, 204):
+        if status == 204:
+            return None
+        if status not in (200, 201):
             raise GitHubCIError(f"Unexpected status dispatching {workflow}: HTTP {status}")
+        if not isinstance(data, dict) or not re.fullmatch(r"[1-9][0-9]*", str(data.get("workflow_run_id"))):
+            raise GitHubCIError("Dispatch response has no valid workflow_run_id")
+        return data
 
     def describe_failed_steps(self, run_id: int) -> list[str]:
         try:
@@ -1033,9 +1038,11 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def _verify_artifact_digest(artifact_zip: Path, raw_digest: str) -> None:
+def _verify_artifact_digest(artifact_zip: Path, raw_digest: str, *, required: bool = False) -> None:
     digest = raw_digest.strip()
     if not digest:
+        if required:
+            raise GitHubCIError("Missing SHA-256 artifact digest")
         return
     if not digest.lower().startswith("sha256:"):
         raise GitHubCIError(f"Unsupported artifact digest algorithm: {digest}")
@@ -1118,21 +1125,9 @@ def _is_transient_poll_error(exc: GitHubCIError) -> bool:
     return any(f"(HTTP {code})" in msg for code in RETRYABLE_HTTP_STATUS)
 
 
-def _parse_iso_utc(text: str) -> datetime:
-    cleaned = text.strip().replace("Z", "+00:00")
-    return datetime.fromisoformat(cleaned)
-
-
 def _select_ipa_artifact(artifacts: list[dict[str, Any]], version: str) -> dict[str, Any] | None:
     expected = f"LWSMF-{version}-ios-arm64"
-    for art in artifacts:
-        if art.get("name") == expected:
-            return art
-    for art in artifacts:
-        name = str(art.get("name") or "")
-        if "ios" in name.lower():
-            return art
-    return artifacts[0] if artifacts else None
+    return next((art for art in artifacts if art.get("name") == expected and not art.get("expired")), None)
 
 
 def extract_ipa_from_artifact_zip(
@@ -1140,6 +1135,7 @@ def extract_ipa_from_artifact_zip(
     out_dir: Path,
     *,
     expected_digest: str = "",
+    expected_ipa_name: str | None = None,
     verify_checksums: bool = True,
 ) -> Path:
     _verify_artifact_digest(artifact_zip, expected_digest)
@@ -1159,6 +1155,8 @@ def extract_ipa_from_artifact_zip(
                     continue
                 is_ipa = name.lower().endswith(".ipa")
                 is_sums = name == "SHA256SUMS.txt"
+                if is_ipa and expected_ipa_name and (name != expected_ipa_name or staged_ipa is not None):
+                    raise GitHubCIError(f"Expected a single {expected_ipa_name} in artifact ZIP")
                 if not (is_ipa or is_sums):
                     continue
                 dest = out_dir / name
@@ -1212,7 +1210,7 @@ def download_run_ipa(
     arts = artifacts if artifacts is not None else client.list_run_artifacts(run_id)
     chosen = _select_ipa_artifact(arts, version)
     if chosen is None:
-        raise GitHubCIError(f"Workflow run {run_id} has no downloadable (unexpired) iOS IPA artifact")
+        raise GitHubCIError(f"Workflow run {run_id} has no active LWSMF-{version}-ios-arm64 artifact")
 
     dl_url = str(chosen.get("archive_download_url") or "")
     if not dl_url:
@@ -1228,6 +1226,7 @@ def download_run_ipa(
             art_zip,
             out_dir,
             expected_digest=str(chosen.get("digest") or ""),
+            expected_ipa_name=f"LWSMF-{version}-ios-arm64.ipa",
             verify_checksums=True,
         )
     engine_issues = ios_inject_data.validate_custom_engine_ipa(ipa)
@@ -1241,76 +1240,77 @@ def fetch_latest_ios_ipa(
     version: str,
     out_dir: Path,
     workflow: str = DEFAULT_WORKFLOW,
+    *,
+    ref: str | None = None,
 ) -> tuple[Path, int]:
     client.canonicalize_repo()
     runs = client.list_workflow_runs(workflow, status="completed", per_page=20)
     expected = f"LWSMF-{version}-ios-arm64"
-    fallback_run_id: int | None = None
-    fallback_arts: list[dict[str, Any]] | None = None
-    fallback_art_name = ""
 
     for run in runs:
         if run.get("conclusion") != "success":
             continue
+        if not _matches_run(run, ref, {"version": version}):
+            continue
         run_id = int(run["id"])
         arts = client.list_run_artifacts(run_id)
-        if not arts:
-            continue
-        if any(a.get("name") == expected for a in arts):
+        if _select_ipa_artifact(arts, version) is not None:
             ipa = download_run_ipa(client, run_id, version, out_dir, artifacts=arts)
             return ipa, run_id
-        if fallback_run_id is None:
-            fallback_run_id = run_id
-            fallback_arts = arts
-            chosen = _select_ipa_artifact(arts, version)
-            fallback_art_name = str(chosen.get("name") or "") if chosen else ""
-
-    if fallback_run_id is not None:
-        print(
-            f"WARN: no artifact matched expected version {expected!r}; "
-            f"falling back to run #{fallback_run_id} ({fallback_art_name or 'latest artifact'})",
-            file=sys.stderr,
-            flush=True,
-        )
-        ipa = download_run_ipa(client, fallback_run_id, version, out_dir, artifacts=fallback_arts)
-        return ipa, fallback_run_id
 
     raise GitHubCIError(
-        f"No completed successful {workflow} run with an active artifact found in {client.repo}. "
+        f"No completed successful {workflow} run with an active {expected} artifact found in {client.repo}. "
         "Trigger a new build first (--trigger)."
     )
+
+
+def _matches_run(run: dict[str, Any], ref: str | None, inputs: dict[str, str] | None) -> bool:
+    if run.get("event", "workflow_dispatch") != "workflow_dispatch":
+        return False
+    if ref is not None and run.get("head_branch") != re.sub(r"^refs/(heads|tags)/", "", ref):
+        return False
+    return inputs is None or "inputs" not in run or run["inputs"] == inputs
 
 
 def _register_dispatched_run(
     client: GitHubActionsClient,
     workflow: str,
     *,
-    ref: str | None = None,
-    dispatch_fn: Any,
+    ref: str,
+    expected_inputs: dict[str, str],
+    dispatch_fn: Callable[[], dict[str, Any] | None],
     poll_interval: int = 15,
     timeout_seconds: int = 180,
 ) -> tuple[int, str, float]:
     client.canonicalize_repo()
-    existing_ids = {int(r["id"]) for r in client.list_workflow_runs(workflow, event="workflow_dispatch", per_page=10)}
-    started_utc = datetime.now(timezone.utc)
-    dispatch_fn()
-
-    expected_branch = ref.removeprefix("refs/heads/") if ref is not None else None
+    previous = client.list_workflow_runs(workflow, event="workflow_dispatch", per_page=100)
+    last_id = max((int(r["id"]) for r in previous), default=0)
+    details = dispatch_fn()
     t0 = time.monotonic()
+    if details is not None:
+        # The returned ID is bound to this POST even when GitHub omits input metadata.
+        if not _matches_run(details, ref if "head_branch" in details else None, expected_inputs):
+            raise GitHubCIError("Dispatch response does not match the requested ref or inputs")
+        rid = int(details["workflow_run_id"])
+        run_url = str(details.get("html_url") or f"https://github.com/{client.repo}/actions/runs/{rid}")
+        print(f"Workflow run started: #{rid}  {run_url}", flush=True)
+        return rid, run_url, time.monotonic() - t0
+
+    # A legacy 204 response has no ID. Only explicit inputs can identify a candidate.
     while time.monotonic() - t0 < timeout_seconds:
         time.sleep(min(poll_interval, 5))
-        runs = client.list_workflow_runs(workflow, event="workflow_dispatch", per_page=10)
-        for r in runs:
-            rid = int(r["id"])
-            if rid in existing_ids:
-                continue
-            if expected_branch is not None and str(r.get("head_branch") or "") != expected_branch:
-                continue
-            created = _parse_iso_utc(str(r.get("created_at") or ""))
-            if (created - started_utc).total_seconds() >= -30:
-                run_url = str(r.get("html_url") or "")
-                print(f"Workflow run started: #{rid}  {run_url}", flush=True)
-                return rid, run_url, time.monotonic() - t0
+        runs = client.list_workflow_runs(workflow, event="workflow_dispatch", per_page=100)
+        matches = [
+            run for run in runs
+            if int(run["id"]) > last_id and _matches_run(run, ref, expected_inputs)
+        ]
+        if len(matches) > 1 or (matches and "inputs" not in matches[0]):
+            raise GitHubCIError("Cannot identify dispatched run without a unique ref and input match")
+        if matches:
+            rid = int(matches[0]["id"])
+            run_url = str(matches[0].get("html_url") or "")
+            print(f"Workflow run started: #{rid}  {run_url}", flush=True)
+            return rid, run_url, time.monotonic() - t0
         elapsed = int(time.monotonic() - t0)
         print(f"  waiting for GitHub Actions run to register... ({elapsed}s)", flush=True)
 
@@ -1323,6 +1323,8 @@ def _wait_for_workflow_run(
     run_id: int,
     *,
     run_url: str = "",
+    ref: str | None = None,
+    expected_inputs: dict[str, str] | None = None,
     poll_interval: int = 15,
     timeout_seconds: int = 3600,
     started_at: float | None = None,
@@ -1363,6 +1365,8 @@ def _wait_for_workflow_run(
             )
             continue
         consecutive_errors = 0
+        if current.get("id") != run_id or not _matches_run(current, ref, expected_inputs):
+            raise GitHubCIError(f"Workflow run #{run_id} does not match the requested ID, ref or inputs")
         if not run_url:
             run_url = str(current.get("html_url") or "")
         status = str(current.get("status") or "unknown")
@@ -1393,7 +1397,8 @@ def _dispatch_and_wait_workflow(
     workflow: str,
     ref: str,
     *,
-    dispatch_fn: Any,
+    expected_inputs: dict[str, str],
+    dispatch_fn: Callable[[], dict[str, Any] | None],
     poll_interval: int = 15,
     timeout_seconds: int = 3600,
     checkpoint_path: Path | None = None,
@@ -1403,6 +1408,7 @@ def _dispatch_and_wait_workflow(
         client,
         workflow,
         ref=ref,
+        expected_inputs=expected_inputs,
         dispatch_fn=dispatch_fn,
         poll_interval=poll_interval,
         timeout_seconds=min(timeout_seconds, 300),
@@ -1412,6 +1418,8 @@ def _dispatch_and_wait_workflow(
         workflow,
         run_id,
         run_url=run_url,
+        ref=ref,
+        expected_inputs=expected_inputs,
         poll_interval=poll_interval,
         timeout_seconds=timeout_seconds,
         started_at=t0,
@@ -1429,18 +1437,19 @@ def dispatch_ios_ipa_run(
     *,
     checkpoint_path: Path | None = None,
 ) -> tuple[int, str]:
-    def _dispatch() -> None:
+    def _dispatch() -> dict[str, Any] | None:
         print(
             f"Dispatching {workflow} on {client.repo}@{ref} "
             f"(version={version}, custom template required)...",
             flush=True,
         )
-        client.dispatch_workflow(workflow, ref, version)
+        return client.dispatch_workflow(workflow, ref, version)
 
     run_id, run_url, _ = _register_dispatched_run(
         client,
         workflow,
         ref=ref,
+        expected_inputs={"version": version},
         dispatch_fn=_dispatch,
         poll_interval=poll_interval,
         timeout_seconds=timeout_seconds,
@@ -1466,12 +1475,16 @@ def wait_and_download_ios_ipa(
     workflow: str = DEFAULT_WORKFLOW,
     poll_interval: int = 15,
     timeout_seconds: int = 3600,
+    *,
+    ref: str | None = None,
 ) -> tuple[Path, int]:
     client.canonicalize_repo()
     _wait_for_workflow_run(
         client,
         workflow,
         run_id,
+        ref=ref,
+        expected_inputs={"version": version},
         poll_interval=poll_interval,
         timeout_seconds=timeout_seconds,
         checkpoint_path=out_dir / "last_run.json",
@@ -1489,18 +1502,19 @@ def trigger_and_download_ios_ipa(
     poll_interval: int = 15,
     timeout_seconds: int = 3600,
 ) -> tuple[Path, int]:
-    def _dispatch() -> None:
+    def _dispatch() -> dict[str, Any] | None:
         print(
             f"Dispatching {workflow} on {client.repo}@{ref} "
             f"(version={version}, custom template required)...",
             flush=True,
         )
-        client.dispatch_workflow(workflow, ref, version)
+        return client.dispatch_workflow(workflow, ref, version)
 
     run_id, _ = _dispatch_and_wait_workflow(
         client,
         workflow,
         ref,
+        expected_inputs={"version": version},
         dispatch_fn=_dispatch,
         poll_interval=poll_interval,
         timeout_seconds=timeout_seconds,
@@ -1572,6 +1586,7 @@ def download_custom_templates(
         with tempfile.TemporaryDirectory(prefix=f"lwsmf-tpl-{plat}-") as tmp:
             art_zip = Path(tmp) / f"{safe_art}-run{run_id}.zip"
             client.download_file(dl_url, art_zip)
+            _verify_artifact_digest(art_zip, str(chosen.get("digest") or ""), required=True)
             downloaded[plat] = extract_template_from_artifact_zip(art_zip, filename, out_root / plat)
             if plat == "android":
                 try:
@@ -1631,14 +1646,15 @@ def trigger_and_download_custom_templates(
 ) -> tuple[dict[str, Path], int]:
     wanted = _normalize_template_platforms(platform)
 
-    def _dispatch() -> None:
+    def _dispatch() -> dict[str, Any] | None:
         print(f"Dispatching {workflow} on {client.repo}@{ref} (platform={platform})...", flush=True)
-        client.dispatch_workflow(workflow, ref, inputs={"platform": platform})
+        return client.dispatch_workflow(workflow, ref, inputs={"platform": platform})
 
     run_id, _ = _dispatch_and_wait_workflow(
         client,
         workflow,
         ref,
+        expected_inputs={"platform": platform},
         dispatch_fn=_dispatch,
         poll_interval=poll_interval,
         timeout_seconds=timeout_seconds,
@@ -1662,7 +1678,7 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--trigger-templates", action="store_true", help="Trigger custom-templates.yml, wait, and download artifacts")
     mode.add_argument("--status", action="store_true", help="Show detected repo/branch/token source and recent workflow runs")
     parser.add_argument("--repo", default=detected_repo or "", help="GitHub repository owner/name (default: git origin)")
-    parser.add_argument("--ref", default=detected_branch, help="Branch or tag ref for --trigger / --trigger-templates")
+    parser.add_argument("--ref", default=detected_branch, help="Branch or tag for dispatch, IPA lookup and run verification")
     parser.add_argument("--version", default="0.1.2", help="Package version input / expected artifact version")
     parser.add_argument("--template-platform", choices=("all", "windows", "android", "ios"), default="all", help="Target platform(s) for custom-templates.yml")
     parser.add_argument("--workflow", default=DEFAULT_WORKFLOW, help="Workflow file name")
@@ -1790,11 +1806,12 @@ def main(argv: list[str] | None = None) -> int:
                 args.version,
                 out_dir,
                 workflow=args.workflow,
+                ref=args.ref,
                 poll_interval=max(5, args.poll_interval),
                 timeout_seconds=max(60, ipa_timeout),
             )
         elif args.fetch_latest:
-            ipa, run_id = fetch_latest_ios_ipa(client, args.version, out_dir, workflow=args.workflow)
+            ipa, run_id = fetch_latest_ios_ipa(client, args.version, out_dir, workflow=args.workflow, ref=args.ref)
         else:
             ipa_timeout = args.timeout if args.timeout is not None else 3600
             ipa, run_id = trigger_and_download_ios_ipa(

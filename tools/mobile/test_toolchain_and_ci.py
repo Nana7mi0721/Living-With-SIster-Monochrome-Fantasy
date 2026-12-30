@@ -373,14 +373,18 @@ class ToolchainAndCiTest(unittest.TestCase):
             t = threading.Thread(target=server.serve_forever, daemon=True)
             t.start()
             try:
-                github_ios_ci.save_local_rayburst_config(
-                    root,
-                    secret="test-rb-secret",
-                    port=port,
-                    rpc_port=port + 1,
-                    download_dir=str(rb_dl_dir),
-                    enabled=True,
-                )
+                with (
+                    mock.patch.object(github_ios_ci, "_current_windows_user", return_value="fixture"),
+                    mock.patch.object(github_ios_ci.subprocess, "run", return_value=subprocess.CompletedProcess(["icacls.exe"], 0)),
+                ):
+                    github_ios_ci.save_local_rayburst_config(
+                        root,
+                        secret="test-rb-secret",
+                        port=port,
+                        rpc_port=port + 1,
+                        download_dir=str(rb_dl_dir),
+                        enabled=True,
+                    )
                 rb_cfg = github_ios_ci.resolve_rayburst_config(root)
                 self.assertTrue(rb_cfg.has_credentials)
                 self.assertEqual(rb_cfg.download_dir, str(rb_dl_dir))
@@ -487,7 +491,7 @@ class ToolchainAndCiTest(unittest.TestCase):
             ks = t / "debug.keystore"
             apk.write_bytes(b"")
             ks.write_bytes(b"")
-            with mock.patch.dict(os.environ, {"LWSMF_ANDROID_KS_PASS": "", "LWSMF_ANDROID_KEY_PASS": ""}, clear=False):
+            with mock.patch.dict(os.environ, {}, clear=True):
                 with mock.patch("sys.stderr", new=io.StringIO()):
                     with self.assertRaises(SystemExit) as ctx:
                         postprocess_android_apk.main([str(apk), "--keystore", str(ks)])
@@ -629,7 +633,7 @@ class ToolchainAndCiTest(unittest.TestCase):
                 out_dir = Path(seen_env["LWsmf_VISUAL_OUT"])
                 from PIL import Image
 
-                Image.new("RGB", (16, 16), (0, 0, 0)).save(out_dir / "shot.png")
+                Image.new("RGB", (16, 16), (0, 0, 0)).save(out_dir / "01_title_menu.png")
 
             class _FakeProc:
                 pid = 1234
@@ -671,6 +675,8 @@ class ToolchainAndCiTest(unittest.TestCase):
                 rc = visual_regression.main(["--out-dir", str(root / "vis_out")])
             self.assertEqual(rc, 0)
             self.assertEqual(len(seen_cmds), 1)
+            self.assertNotEqual(Path(seen_env["LWsmf_VISUAL_OUT"]), root / "vis_out")
+            self.assertTrue((root / "vis_out/01_title_menu.png").is_file())
             self.assertNotIn("WOLF_LIVE_RNG", seen_env)
             for key in ("APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "HOME", "USERPROFILE"):
                 self.assertNotEqual(seen_env[key], base_env[key])
@@ -754,6 +760,106 @@ class ToolchainAndCiTest(unittest.TestCase):
                     fake_client, 77, "0.1.2", root / "dl_bad", artifacts=[art_meta_bad]
                 )
 
+    def test_matching_artifact_label_cannot_publish_a_different_ipa_version(self) -> None:
+        import zipfile
+
+        def download(_url, dest):
+            with zipfile.ZipFile(dest, "w") as archive:
+                archive.writestr("LWSMF-1.0.1-ios-arm64.ipa", b"unexpected version")
+
+        client = mock.Mock()
+        client.download_file.side_effect = download
+        client.list_run_artifacts.return_value = [
+            {"name": "LWSMF-1.0.0-ios-arm64", "archive_download_url": "https://example.invalid/ipa.zip"}
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            with self.assertRaisesRegex(github_ios_ci.GitHubCIError, "LWSMF-1.0.0-ios-arm64.ipa"):
+                github_ios_ci.download_run_ipa(client, 34, "1.0.0", out)
+            self.assertEqual(list(out.iterdir()), [])
+
+    def test_dispatch_uses_returned_id_even_with_concurrent_runs_on_same_branch(self) -> None:
+        client = github_ios_ci.GitHubActionsClient("owner/repo", None)
+        response = {"workflow_run_id": 202, "html_url": "https://example.invalid/run/202"}
+        with (
+            mock.patch.object(client, "canonicalize_repo"),
+            mock.patch.object(client, "request_json", return_value=(200, response)) as request,
+            mock.patch.object(client, "list_workflow_runs", side_effect=[
+                [{"id": 200}],
+                [{"id": 203, "head_branch": "main", "inputs": {"version": "1.2.3"}}],
+            ]) as runs,
+        ):
+            result = github_ios_ci.dispatch_ios_ipa_run(client, "main", "1.2.3")
+        self.assertEqual(result, (202, response["html_url"]))
+        self.assertEqual(runs.call_count, 1)
+        request.assert_called_once_with(
+            "POST", "/repos/owner/repo/actions/workflows/ios-unsigned.yml/dispatches",
+            {"ref": "main", "inputs": {"version": "1.2.3"}, "return_run_details": True},
+        )
+
+    def test_legacy_dispatch_matches_branch_and_all_requested_inputs(self) -> None:
+        for inputs, wrong in (
+            ({"version": "1.2.3"}, {"version": "1.2.30"}),
+            ({"platform": "ios"}, {"platform": "all"}),
+        ):
+            client = mock.Mock(repo="owner/repo")
+            client.list_workflow_runs.side_effect = [
+                [{"id": 80}],
+                [
+                    {"id": 80, "head_branch": "main", "inputs": inputs},
+                    {"id": 84, "head_branch": "other", "inputs": inputs},
+                    {"id": 83, "head_branch": "main", "inputs": wrong},
+                    {"id": 82, "head_branch": "main", "inputs": inputs, "event": "push"},
+                    {"id": 81, "head_branch": "main", "inputs": inputs},
+                ],
+            ]
+            rid, _, _ = github_ios_ci._register_dispatched_run(
+                client, "build.yml", ref="refs/heads/main", expected_inputs=inputs,
+                dispatch_fn=lambda: None, poll_interval=0,
+            )
+            self.assertEqual(rid, 81)
+
+    def test_legacy_dispatch_rejects_ambiguous_and_unverifiable_runs(self) -> None:
+        run = {"id": 101, "head_branch": "main", "inputs": {"version": "1.0.0"}}
+        for candidates in ([run, dict(run, id=102)], [{"id": 103, "head_branch": "main"}]):
+            client = mock.Mock(repo="owner/repo")
+            client.dispatch_workflow.return_value = None
+            client.list_workflow_runs.side_effect = [[], candidates]
+            with self.assertRaisesRegex(github_ios_ci.GitHubCIError, "unique"):
+                github_ios_ci.dispatch_ios_ipa_run(client, "main", "1.0.0", poll_interval=0)
+            client.download_file.assert_not_called()
+
+    def test_run_metadata_mismatch_stops_before_download(self) -> None:
+        current = {"id": 51, "status": "completed", "conclusion": "success",
+                   "head_branch": "main", "inputs": {"version": "1.0.0"}}
+        for change in ({"id": 52}, {"head_branch": "dev"}, {"inputs": {"version": "1.0.1"}}):
+            client = mock.Mock(repo="owner/repo")
+            client.list_workflow_runs.return_value = []
+            client.dispatch_workflow.return_value = {"workflow_run_id": 51}
+            client.request_json.return_value = (200, {**current, **change})
+            with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(github_ios_ci.GitHubCIError, "match"):
+                github_ios_ci.trigger_and_download_ios_ipa(client, "main", "1.0.0", Path(tmp))
+            client.list_run_artifacts.assert_not_called()
+            client.download_file.assert_not_called()
+
+    def test_template_download_checks_digest_before_any_extraction(self) -> None:
+        client = mock.Mock()
+        client.download_file.side_effect = lambda _url, path: path.write_bytes(b"invalid archive")
+        for digest in (None, " ", "sha256:" + "0" * 64, "sha512:" + "0" * 128):
+            art = {"name": github_ios_ci.CUSTOM_TEMPLATE_ARTIFACTS["android"][0],
+                   "archive_download_url": "https://example.invalid/template.zip"}
+            if digest is not None:
+                art["digest"] = digest
+            with (
+                self.subTest(digest=digest),
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch.object(github_ios_ci, "extract_template_from_artifact_zip") as extract,
+            ):
+                with self.assertRaisesRegex(github_ios_ci.GitHubCIError, "digest"):
+                    github_ios_ci.download_custom_templates(client, 99, Path(tmp), ("android",), artifacts=[art])
+                extract.assert_not_called()
+                self.assertEqual(list(Path(tmp).iterdir()), [])
+
     def test_register_dispatched_run_filters_by_head_branch(self) -> None:
         client = mock.Mock()
         client.repo = "owner/repo"
@@ -766,7 +872,7 @@ class ToolchainAndCiTest(unittest.TestCase):
             ],
             [
                 {"id": 11, "head_branch": "feature/other", "created_at": "2099-01-01T00:00:00Z", "html_url": "https://example.invalid/11"},
-                {"id": 13, "head_branch": "release/0.1.2", "created_at": "2099-01-01T00:00:00Z", "html_url": "https://example.invalid/13"},
+                {"id": 13, "head_branch": "release/0.1.2", "inputs": {"version": "0.1.2"}, "html_url": "https://example.invalid/13"},
             ],
         ]
         with mock.patch.object(github_ios_ci.time, "sleep"):
@@ -774,6 +880,7 @@ class ToolchainAndCiTest(unittest.TestCase):
                 client,
                 "ios-unsigned.yml",
                 ref="release/0.1.2",
+                expected_inputs={"version": "0.1.2"},
                 dispatch_fn=lambda: None,
                 poll_interval=1,
                 timeout_seconds=30,
@@ -999,6 +1106,7 @@ class ToolchainAndCiTest(unittest.TestCase):
                     {
                         "id": 9901,
                         "head_branch": "master",
+                        "inputs": {"version": "0.1.2"},
                         "created_at": created,
                         "html_url": "https://github.com/owner/repo/actions/runs/9901",
                     }
@@ -1008,6 +1116,7 @@ class ToolchainAndCiTest(unittest.TestCase):
             FakeClient(),  # type: ignore[arg-type]
             "ios-unsigned.yml",
             ref="refs/heads/master",
+            expected_inputs={"version": "0.1.2"},
             dispatch_fn=lambda: None,
             poll_interval=0,
             timeout_seconds=5,

@@ -562,11 +562,13 @@ def build_rebuild_media_command(
     return cmd
 
 
+_URL_USERINFO = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/?#]+@")
+
+
 def _sanitize_text(text: str, secrets: list[str] | tuple[str, ...] = ()) -> str:
-    cleaned = text
-    for secret in secrets:
-        if secret and len(secret) >= 2:
-            cleaned = cleaned.replace(secret, "***")
+    cleaned = _URL_USERINFO.sub(r"\1***@", text)
+    for secret in sorted({s for s in secrets if s}, key=len, reverse=True):
+        cleaned = cleaned.replace(secret, "***")
     return cleaned
 
 
@@ -588,7 +590,7 @@ def format_cmd(cmd: list[str]) -> str:
             parts.append(f"{matched_prefix}=***")
             continue
         parts.append(shlex.quote(arg) if (" " in arg or "\t" in arg) else arg)
-    return " ".join(parts)
+    return _sanitize_text(" ".join(parts))
 
 
 def resolve_custom_template(
@@ -1057,6 +1059,10 @@ def extract_failure_diagnostics(lines: list[str]) -> list[str]:
 
 
 _SENSITIVE_ENV_KEYS = (
+    "LWSMF_KS_PASS",
+    "LWSMF_KEY_PASS",
+    "ANDROID_KEYSTORE_PASS",
+    "ANDROID_KEY_PASS",
     "LWSMF_ANDROID_KS_PASS",
     "LWSMF_ANDROID_KEY_PASS",
     "LWSMF_RAYBURST_SECRET",
@@ -1484,7 +1490,7 @@ def acquire_ios_ipa_via_ci(
             cfg.version,
         ]
         label = f"GitHub Actions 拉取最新 ios-unsigned.yml 引擎壳 ({cfg.version})"
-    if ref and mode != "wait":
+    if ref:
         cmd.extend(["--ref", ref])
     if rayburst_dir:
         cmd.extend(["--rayburst-dir", rayburst_dir])
@@ -1876,7 +1882,7 @@ def execute_targets(
                 t_ci0 = time.monotonic()
                 if dispatched_ios_run_id is not None:
                     got_ipa = acquire_ios_ipa_via_ci(
-                        repo_root, run_cfg, ui, mode="wait", run_id=dispatched_ios_run_id
+                        repo_root, run_cfg, ui, mode="wait", run_id=dispatched_ios_run_id, ref=ci_branch
                     )
                 else:
                     got_ipa = acquire_ios_ipa_via_ci(repo_root, run_cfg, ui, mode="trigger", ref=ci_branch)

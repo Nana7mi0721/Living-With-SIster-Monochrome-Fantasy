@@ -68,7 +68,7 @@ jobs:
 
       - name: Release Script Syntax Check
         shell: bash
-        run: find tools -name '*.sh' -exec bash -n {} +
+        run: find tools -name '*.sh' -exec bash -c 'status=0; for f do bash -n "$f" || status=1; done; exit "$status"' _ {} +
 
   dotnet-check:
     name: .NET C# Core Build & Unit Tests

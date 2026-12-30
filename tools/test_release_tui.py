@@ -1125,6 +1125,7 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                 return 777
 
             def fake_acquire(_repo_root: Path, _cfg: release_tui.ReleaseConfig, _ui: release_tui.UI, **kwargs: object) -> Path:
+                self.assertEqual(kwargs.get("ref"), "master")
                 seen_steps.append(("ios-ci-wait", [str(kwargs.get("mode")), str(kwargs.get("run_id"))]))
                 fetched_ipa.parent.mkdir(parents=True, exist_ok=True)
                 fetched_ipa.write_bytes(b"PK\x03\x04ci-ipa")
@@ -1286,6 +1287,20 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             release_tui.extract_failure_diagnostics(tb_lines),
             ["Traceback (most recent call last):"],
         )
+
+    def test_redaction_replaces_longer_overlapping_secrets_first(self) -> None:
+        for values in (["ABCD", "ABCDEF"], ["ABCDEF", "ABCD", "ABCD"]):
+            self.assertEqual(release_tui._sanitize_text("ABCDEF ABCD", values), "*** ***")
+
+    def test_redaction_hides_proxy_userinfo_in_logs_and_commands(self) -> None:
+        for scheme in ("http", "https", "socks5", "socks5h", "HTTP"):
+            host = "proxy.invalid:1080"
+            url = f"{scheme}://alice:p%40ss:word@{host}/path"
+            safe = f"{scheme}://***@{host}/path"
+            self.assertEqual(release_tui._sanitize_text(f"proxy={url} {url}"), f"proxy={safe} {safe}")
+            self.assertEqual(release_tui.format_cmd(["client", "--proxy", url]), f"client --proxy {safe}")
+        plain = "https://example.invalid/users/@me"
+        self.assertEqual(release_tui._sanitize_text(plain), plain)
 
     def test_secret_collection_redaction_and_non_shell_clear(self) -> None:
         env_tokens = {
