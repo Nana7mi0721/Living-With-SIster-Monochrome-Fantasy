@@ -992,46 +992,39 @@ public partial class ImportStagingQueue
     private static PendingImportsIndex ReadIndexUnsafe(string stagingRoot)
     {
         string indexPath = Path.Combine(stagingRoot, IndexFileName);
-        if (!File.Exists(indexPath))
+        string raw;
+        try
         {
-            return new PendingImportsIndex { SchemaVersion = CurrentSchemaVersion };
+            raw = File.ReadAllText(indexPath, AtomicFileIo.Utf8NoBom).Trim();
         }
-
-        string raw = File.ReadAllText(indexPath, AtomicFileIo.Utf8NoBom).Trim();
-        if (raw.Length == 0)
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
-            BackupCorruptIndexBestEffort(indexPath);
-            return new PendingImportsIndex { SchemaVersion = CurrentSchemaVersion };
+            return new PendingImportsIndex();
         }
 
         try
         {
-            if (raw[0] == '[')
-            {
-                List<ImportBatchPayload>? list = JsonSerializer.Deserialize(raw, PresentationJsonContext.Default.ListImportBatchPayload);
-                return new PendingImportsIndex
+            PendingImportsIndex? index = raw.StartsWith('[')
+                ? new PendingImportsIndex
                 {
-                    SchemaVersion = CurrentSchemaVersion,
-                    Batches = list ?? new List<ImportBatchPayload>(),
-                };
-            }
-
-            PendingImportsIndex? index = JsonSerializer.Deserialize(raw, PresentationJsonContext.Default.PendingImportsIndex);
-            if (index != null)
+                    Batches = JsonSerializer.Deserialize(raw, PresentationJsonContext.Default.ListImportBatchPayload)!,
+                }
+                : JsonSerializer.Deserialize(raw, PresentationJsonContext.Default.PendingImportsIndex);
+            if (index?.Batches != null && !index.Batches.Exists(static batch => batch == null))
             {
-                index.Batches ??= new List<ImportBatchPayload>();
                 if (index.SchemaVersion <= 0) index.SchemaVersion = CurrentSchemaVersion;
                 return index;
             }
-
-            BackupCorruptIndexBestEffort(indexPath);
-            return new PendingImportsIndex { SchemaVersion = CurrentSchemaVersion };
         }
         catch (JsonException)
         {
-            BackupCorruptIndexBestEffort(indexPath);
-            return new PendingImportsIndex { SchemaVersion = CurrentSchemaVersion };
         }
+
+        RootLedgerState ledger = GetRootLedgerUnsafe(stagingRoot);
+        ledger.IndexRecoveryPending = true;
+        ledger.BaselineDirty = true;
+        BackupCorruptIndexUnsafe(indexPath);
+        return new PendingImportsIndex();
     }
 
     private static bool TryWriteIndexUnsafe(string stagingRoot, PendingImportsIndex index, out string error)

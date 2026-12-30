@@ -8,6 +8,8 @@ namespace Lwsmf.Presentation;
 
 public partial class ImportStagingQueue
 {
+    internal Action? BeforeOrphanConfirmation { get; set; }
+
     public Godot.Collections.Array PollPendingBatches()
     {
         LastError = "";
@@ -62,6 +64,13 @@ public partial class ImportStagingQueue
 
         lock (QueueLock)
         {
+            RootLedgerState ledger = GetRootLedgerUnsafe(stagingRoot);
+            if (ledger.ActiveLeases.ContainsKey(safeBatchId) || ledger.DeletingBatchIds.Contains(safeBatchId))
+            {
+                LastError = "暂存批次正在写入或清理中，请稍后重试";
+                return false;
+            }
+
             PendingImportsIndex index;
             try
             {
@@ -93,6 +102,41 @@ public partial class ImportStagingQueue
         return true;
     }
 
+    private bool TryCollectProtectedBatchIdsUnsafe(string stagingRoot, out HashSet<string> activeIds)
+    {
+        activeIds = new HashSet<string>(RootLedgers.Comparer);
+        try
+        {
+            PendingImportsIndex index = ReadIndexUnsafe(stagingRoot);
+            RootLedgerState ledger = GetRootLedgerUnsafe(stagingRoot);
+            // New commits cannot recover lost references. Resume only with a clean index
+            // and all corrupt backups removed after recovery.
+            using var backups = Directory.EnumerateFiles(stagingRoot, IndexFileName + ".corrupt.*").GetEnumerator();
+            if (backups.MoveNext())
+                ledger.IndexRecoveryPending = true;
+            else if (File.Exists(Path.Combine(stagingRoot, IndexFileName)))
+                ledger.IndexRecoveryPending = false;
+            if (ledger.IndexRecoveryPending)
+            {
+                LastError = "暂存队列索引损坏，恢复完成前暂停孤儿目录清理";
+                return false;
+            }
+
+            foreach (ImportBatchPayload batch in index.Batches)
+            {
+                if (!string.IsNullOrEmpty(batch.BatchId))
+                    activeIds.Add(batch.BatchId);
+            }
+            activeIds.UnionWith(ledger.ActiveLeases.Keys);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            LastError = PathRedactor.Redact($"读取暂存队列索引失败，跳过本次孤儿目录清理: {ex.Message}");
+            return false;
+        }
+    }
+
     public int CleanupOrphanStagingDirs(int maxAgeHours = DefaultOrphanMaxAgeHours)
     {
         LastError = "";
@@ -110,30 +154,8 @@ public partial class ImportStagingQueue
         HashSet<string> activeIds;
         lock (QueueLock)
         {
-            PendingImportsIndex index;
-            try
-            {
-                index = ReadIndexUnsafe(stagingRoot);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                LastError = PathRedactor.Redact($"读取暂存队列索引失败，跳过本次孤儿目录清理: {ex.Message}");
+            if (!TryCollectProtectedBatchIdsUnsafe(stagingRoot, out activeIds))
                 return 0;
-            }
-            activeIds = new HashSet<string>(StringComparer.Ordinal);
-            foreach (ImportBatchPayload batch in index.Batches)
-            {
-                if (!string.IsNullOrEmpty(batch.BatchId))
-                {
-                    activeIds.Add(batch.BatchId);
-                }
-            }
-
-            RootLedgerState ledger = GetRootLedgerUnsafe(stagingRoot);
-            foreach (string leasedBatchId in ledger.ActiveLeases.Keys)
-            {
-                activeIds.Add(leasedBatchId);
-            }
         }
 
         var candidateDirs = new List<(string DirName, string FullPath)>();
@@ -174,32 +196,12 @@ public partial class ImportStagingQueue
         var confirmedDirs = new List<(string DirName, string FullPath)>();
         if (candidateDirs.Count > 0)
         {
+            BeforeOrphanConfirmation?.Invoke();
             lock (QueueLock)
             {
-                PendingImportsIndex? latestIndex = null;
-                try
-                {
-                    latestIndex = ReadIndexUnsafe(stagingRoot);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    LastError = PathRedactor.Redact($"读取暂存队列索引失败，跳过本次孤儿目录清理: {ex.Message}");
+                if (!TryCollectProtectedBatchIdsUnsafe(stagingRoot, out HashSet<string> latestActive))
                     return 0;
-                }
-
-                var latestActive = new HashSet<string>(StringComparer.Ordinal);
-                foreach (ImportBatchPayload batch in latestIndex.Batches)
-                {
-                    if (!string.IsNullOrEmpty(batch.BatchId))
-                    {
-                        latestActive.Add(batch.BatchId);
-                    }
-                }
                 RootLedgerState ledger = GetRootLedgerUnsafe(stagingRoot);
-                foreach (string leasedBatchId in ledger.ActiveLeases.Keys)
-                {
-                    latestActive.Add(leasedBatchId);
-                }
                 foreach ((string dirName, string fullPath) in candidateDirs)
                 {
                     if (!latestActive.Contains(dirName) && ledger.DeletingBatchIds.Add(dirName))
@@ -365,10 +367,13 @@ public partial class ImportStagingQueue
                 try
                 {
                     PendingImportsIndex latest = ReadIndexUnsafe(stagingRoot);
+                    RootLedgerState ledger = GetRootLedgerUnsafe(stagingRoot);
                     int removed = latest.Batches.RemoveAll(b =>
                     {
                         if (b == null || string.IsNullOrEmpty(b.BatchId))
                             return pruneNullOrEmptyIds;
+                        if (ledger.ActiveLeases.ContainsKey(b.BatchId))
+                            return false;
                         if (!invalidSnapshots.TryGetValue(b.BatchId, out ImportBatchPayload? snap))
                             return false;
                         return b.TimestampUtcMs == snap.TimestampUtcMs
@@ -547,14 +552,15 @@ public partial class ImportStagingQueue
         return true;
     }
 
-    private static void BackupCorruptIndexBestEffort(string indexPath)
+    private static void BackupCorruptIndexUnsafe(string indexPath)
     {
         const int MaxCorruptBackups = 3;
+        // The backup is also the durable recovery marker. A failed rename must prevent replacement.
+        long ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        string backupPath = $"{indexPath}.corrupt.{ts}";
+        File.Move(indexPath, backupPath, overwrite: true);
         try
         {
-            long ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            string backupPath = $"{indexPath}.corrupt.{ts}";
-            File.Move(indexPath, backupPath, overwrite: true);
             string? dir = Path.GetDirectoryName(indexPath);
             string prefix = Path.GetFileName(indexPath) + ".corrupt.";
             if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))

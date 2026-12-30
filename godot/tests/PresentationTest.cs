@@ -385,6 +385,8 @@ public partial class PresentationTest : Node
         TestTruncatedMultipartAndFaviconBypass();
         TestLanPeerClientZoneIdIpv6RestoresInFlight();
         TestImportQueueLockedBatchAndCorruptRename();
+        TestImportAckDuringLeasedAppend();
+        TestImportRecoveryDuringOrphanCleanup();
         TestPathRedactorAndMediaPakDimensionCap(bridge);
         TestModVfsBridgeLockedConfigFallbacks();
 
@@ -883,6 +885,131 @@ public partial class PresentationTest : Node
         {
             try { Directory.Delete(stageRoot, true); } catch (IOException) { }
         }
+    }
+
+    private void TestImportAckDuringLeasedAppend()
+    {
+        const string id = "leased_append";
+        string root = Path.Combine(_ownedSaveDir!, "leased_queue");
+        using var queue = new ImportStagingQueue();
+        queue.SetStagingRoot(root);
+        using var first = queue.StageBytes(id, "test", "first.bin", [1, 2]);
+        Check(first["ok"].AsBool(), "Initial staged batch must be committed before append");
+        string indexPath = Path.Combine(root, ImportStagingQueue.IndexFileName);
+        string original = File.ReadAllText(indexPath);
+        var batch = System.Text.Json.JsonSerializer.Deserialize(original,
+            PresentationJsonContext.Default.PendingImportsIndex)!.Batches.Single();
+        string firstPath = batch.Files.Single().StagingPath;
+
+        using (var lease = AcquireLeaseOrFail(root, id, out bool acquired))
+        {
+            Check(acquired && lease != null, "Append must hold a batch lease");
+            using var input = new MemoryStream([3, 4, 5]);
+            var append = ImportStagingQueue.StageStreamWithResult(input, root, id, "second.bin",
+                "application/octet-stream", input.Length);
+            Check(append.Ok && append.StagedFile != null, "Append must finish writing before ACK");
+            if (append.StagedFile == null) return;
+            batch.Files.Add(append.StagedFile);
+
+            bool ack = Task.Run(() => queue.AckImportBatch(id))
+                .WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            Check(!ack && queue.LastError.Length > 0, "Concurrent ACK must report a busy batch");
+            if (OperatingSystem.IsWindows())
+                Check(!queue.AckImportBatch(id.ToUpperInvariant()), "ACK must respect a leased directory's case aliases");
+            Check(File.ReadAllText(indexPath) == original && File.Exists(firstPath) && File.Exists(append.StagingPath),
+                "Refused ACK must preserve the index and both files before commit");
+            Check(queue.EnqueueBatchWithResult(batch).Ok, "Leased append must commit after refused ACK");
+            Check(!queue.AckImportBatch(id), "A committed batch remains busy until its lease is released");
+            var committed = System.Text.Json.JsonSerializer.Deserialize(queue.PollPendingBatchesJson(),
+                PresentationJsonContext.Default.PendingImportsIndex);
+            Check(committed?.Batches.SingleOrDefault()?.Files.Count == 2
+                && File.ReadAllBytes(firstPath).AsSpan().SequenceEqual(new byte[] { 1, 2 })
+                && File.ReadAllBytes(append.StagingPath).AsSpan().SequenceEqual(new byte[] { 3, 4, 5 }),
+                "The committed batch must reference both unchanged files");
+        }
+        Check(queue.AckImportBatch(id) && queue.LastError.Length == 0
+            && !Directory.Exists(Path.Combine(root, id)) && queue.PollPendingBatches().Count == 0,
+            "ACK after lease release must remove both the directory and index entry");
+    }
+
+    private void TestImportRecoveryDuringOrphanCleanup()
+    {
+        const string id = "pending";
+        string root = Path.Combine(_ownedSaveDir!, "recover_queue");
+        string batchDir = Path.Combine(root, id);
+        string indexPath = Path.Combine(root, ImportStagingQueue.IndexFileName);
+        DateTime aged = DateTime.UtcNow.AddHours(-ImportStagingQueue.DefaultOrphanMaxAgeHours - 2);
+        Directory.CreateDirectory(batchDir);
+        Directory.SetLastWriteTimeUtc(batchDir, aged);
+        using var queue = new ImportStagingQueue();
+        using var cleaner = new ImportStagingQueue();
+        queue.SetStagingRoot(root);
+        cleaner.SetStagingRoot(root);
+        using var scanned = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        var timeout = TimeSpan.FromSeconds(5);
+        cleaner.BeforeOrphanConfirmation = () =>
+        {
+            scanned.Set();
+            if (!resume.Wait(timeout)) throw new TimeoutException("Orphan confirmation was never released");
+        };
+        var cleanup = Task.Run(() => cleaner.CleanupOrphanStagingDirs());
+        string stagedPath;
+        try
+        {
+            Check(scanned.Wait(timeout), "An aged unindexed directory must reach orphan confirmation");
+            using var staged = queue.StageBytes(id, "test", "save.bin", [1, 2, 3]);
+            Check(staged["ok"].AsBool() && queue.PollPendingBatches().Count == 1,
+                "A new batch must be valid before index corruption");
+            stagedPath = staged["staging_path"].AsString();
+            File.SetLastWriteTimeUtc(stagedPath, aged);
+            Directory.SetLastWriteTimeUtc(batchDir, aged);
+            File.WriteAllText(indexPath, "{broken");
+            Check(queue.PollPendingBatches().Count == 0 && !File.Exists(indexPath),
+                "Polling must quarantine the broken index before orphan confirmation");
+        }
+        finally
+        {
+            resume.Set();
+        }
+        Check(cleanup.WaitAsync(timeout).GetAwaiter().GetResult() == 0 && File.Exists(stagedPath),
+            "Orphan confirmation must recheck recovery after the unlocked directory scan");
+        Check(queue.CleanupOrphanStagingDirs() == 0 && queue.LastError.Length > 0 && File.Exists(stagedPath),
+            "An aged pending batch must survive repeated cleanup during recovery");
+        if (!File.Exists(stagedPath)) return;
+
+        string backup = Directory.GetFiles(root, ImportStagingQueue.IndexFileName + ".corrupt.*").Single();
+        string coldRoot = Path.Combine(_ownedSaveDir!, "cold_queue");
+        string coldBatch = Path.Combine(coldRoot, id);
+        string coldFile = Path.Combine(coldBatch, "save.bin");
+        Directory.CreateDirectory(coldBatch);
+        File.Copy(stagedPath, coldFile);
+        File.SetLastWriteTimeUtc(coldFile, aged);
+        Directory.SetLastWriteTimeUtc(coldBatch, aged);
+        string coldBackup = Path.Combine(coldRoot, Path.GetFileName(backup));
+        File.Copy(backup, coldBackup);
+        using var cold = new ImportStagingQueue();
+        cold.SetStagingRoot(coldRoot);
+        Check(cold.CleanupOrphanStagingDirs() == 0 && File.Exists(coldFile),
+            "A fresh root ledger must detect the backup even with no current index");
+        using var next = cold.StageBytes("new_batch", "test", "new.bin", [4]);
+        Check(next["ok"].AsBool()
+            && cold.PollPendingBatches().Count == 1 && cold.AckImportBatch("new_batch"),
+            "Recovery must allow new batches to be staged, polled and acknowledged");
+        Check(cold.CleanupOrphanStagingDirs() == 0 && File.Exists(coldFile),
+            "A new empty index must not release the recovery hold");
+        File.Delete(coldBackup);
+        Check(cold.CleanupOrphanStagingDirs() == 1 && !Directory.Exists(coldBatch),
+            "A clean index with the recovery backup cleared must allow aged orphan cleanup");
+
+        string cleanRoot = Path.Combine(_ownedSaveDir!, "clean_queue");
+        string orphan = Path.Combine(cleanRoot, id);
+        Directory.CreateDirectory(orphan);
+        Directory.SetLastWriteTimeUtc(orphan, aged);
+        using var clean = new ImportStagingQueue();
+        clean.SetStagingRoot(cleanRoot);
+        Check(clean.CleanupOrphanStagingDirs() == 1 && !Directory.Exists(orphan),
+            "An unrelated clean empty queue must still reclaim aged orphans");
     }
 
     private void TestPathRedactorAndMediaPakDimensionCap(VmController bridge)

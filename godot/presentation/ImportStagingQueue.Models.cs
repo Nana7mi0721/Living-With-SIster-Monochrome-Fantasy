@@ -52,7 +52,7 @@ public sealed class PendingImportsIndex
     [JsonPropertyName("schema_version")]
     public int SchemaVersion { get; set; } = ImportStagingQueue.CurrentSchemaVersion;
 
-    [JsonPropertyName("batches")]
+    [JsonRequired, JsonPropertyName("batches")]
     public List<ImportBatchPayload> Batches { get; set; } = new();
 }
 
@@ -137,8 +137,9 @@ public partial class ImportStagingQueue
 
     private sealed class RootLedgerState
     {
-        public readonly Dictionary<string, BatchLeaseState> ActiveLeases = new(StringComparer.Ordinal);
-        public readonly HashSet<string> DeletingBatchIds = new(StringComparer.Ordinal);
+        public readonly Dictionary<string, BatchLeaseState> ActiveLeases = new(RootLedgers.Comparer);
+        public readonly HashSet<string> DeletingBatchIds = new(RootLedgers.Comparer);
+        public bool IndexRecoveryPending;
         public long NonLeasedUsedBytes;
         public bool BaselineDirty = true;
     }
