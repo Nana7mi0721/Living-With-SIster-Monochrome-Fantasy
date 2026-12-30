@@ -1680,6 +1680,186 @@ public sealed class CoreCsTests
     }
 
     [Fact]
+    public void SelfVars_ReadOnlyCopiesAndEqualWritesShareBothBanksWithoutAllocating()
+    {
+        var source = new SelfVars();
+        var copy = new SelfVars();
+        Assert.True(source.NumsSpan == copy.NumsSpan);
+        Assert.True(source.StringsSpan == copy.StringsSpan);
+        source.Set(0, 0);
+        source.SetStr(0, null!);
+        Assert.True(source.NumsSpan == copy.NumsSpan);
+        Assert.True(source.StringsSpan == copy.StringsSpan);
+
+        source.Set(17, 42);
+        source.SetStr(31, "abc");
+        string equalText = new string("abc".AsSpan());
+        copy.CopyFrom(source);
+        copy.SetStr(31, equalText);
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        int total = 0;
+        for (int i = 0; i < 600; i++)
+        {
+            copy.CopyFrom(source);
+            total += copy.Get(17) + copy.GetStr(31).Length;
+            copy.Set(17, 42);
+            source.SetStr(31, equalText);
+        }
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(600 * 45, total);
+        Assert.Equal(0L, allocated);
+        Assert.True(source.NumsSpan == copy.NumsSpan);
+        Assert.True(source.StringsSpan == copy.StringsSpan);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SelfVars_FirstWriterDetachesOnlyTheChangedBank(bool sourceWritesFirst)
+    {
+        var source = new SelfVars();
+        source.Restore([1, 2], ["one", "two"]);
+        var copy = new SelfVars();
+        copy.Restore([9], ["replaced"]);
+        copy.CopyFrom(source);
+        var first = sourceWritesFirst ? source : copy;
+        var second = sourceWritesFirst ? copy : source;
+        first.Set(0, 3);
+        Assert.True(first.NumsSpan != second.NumsSpan);
+        Assert.True(first.StringsSpan == second.StringsSpan);
+        Assert.Equal(1, second.Get(0));
+        first.SetStr(0, "four");
+        Assert.True(first.StringsSpan != second.StringsSpan);
+        Assert.Equal("one", second.GetStr(0));
+        Assert.Equal(6, second.TotalStringChars);
+        second.Set(1, 5);
+        second.SetStr(1, "");
+        Assert.Equal(2, first.Get(1));
+        Assert.Equal("two", first.GetStr(1));
+        Assert.Equal(7, first.TotalStringChars);
+        Assert.Equal(3, second.TotalStringChars);
+        var numbers = first.NumsSpan;
+        var strings = first.StringsSpan;
+        first.Set(0, -1);
+        first.SetStr(0, "six");
+        Assert.True(numbers == first.NumsSpan);
+        Assert.True(strings == first.StringsSpan);
+    }
+
+    [Fact]
+    public void SelfVars_CloneRestoreAndSparseRoundTripKeepSnapshotsIndependent()
+    {
+        var source = new SelfVars();
+        source.Restore([7, -3], ["a", null!]);
+        source.Set(SelfVars.TotalSlots - 1, 12);
+        source.SetStr(SelfVars.TotalSlots - 1, "last");
+        var clone = source.Clone();
+        Assert.True(clone.NumsSpan == source.NumsSpan);
+        Assert.True(clone.StringsSpan == source.StringsSpan);
+        int[] nums = clone.SnapshotNums();
+        string[] strings = clone.SnapshotStrings();
+        Assert.Equal(SelfVars.TotalSlots, nums.Length);
+        Assert.Equal(SelfVars.TotalSlots, strings.Length);
+        Assert.Equal("", strings[1]);
+        var packed = EventSelfVars.Pack(1, nums, strings);
+        clone.Restore(null, null);
+        Assert.Equal(0, clone.Get(0));
+        Assert.Equal("", clone.GetStr(0));
+        Assert.Equal(0, clone.TotalStringChars);
+        clone.Restore(packed);
+        nums[0] = 99;
+        strings[0] = "changed";
+        Assert.Equal(7, source.Get(0));
+        Assert.Equal("a", source.GetStr(0));
+        Assert.True(source.NumsSpan.SequenceEqual(clone.NumsSpan));
+        Assert.True(source.StringsSpan.SequenceEqual(clone.StringsSpan));
+        Assert.Equal(5, clone.TotalStringChars);
+        source.Restore(nums, strings);
+        nums[0] = 1;
+        strings[0] = "";
+        Assert.Equal(99, source.Get(0));
+        Assert.Equal("changed", source.GetStr(0));
+        Assert.Equal(11, source.TotalStringChars);
+        Assert.Equal("a", clone.GetStr(0));
+    }
+
+    [Fact]
+    public void SelfVars_ShortLivedReadOnlyInstancesNeverAllocatePerInstanceBanks()
+    {
+        var vm = new EventVm();
+        var program = Program.FromSlots(216, "reader", [Slot.Command(104)]);
+        var bank = vm.CommonSelf[program.Id] = new SelfVars();
+        bank.Restore([7], ["abc"]);
+        var numbers = bank.NumsSpan;
+        var strings = bank.StringsSpan;
+        vm.CreateInstance(program);
+        vm.StepFrame();
+
+        const int count = 600;
+        int shared = 0;
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < count; i++)
+        {
+            var inst = vm.CreateInstance(program)!;
+            if (inst.Self.NumsSpan == numbers && inst.Self.StringsSpan == strings) shared++;
+            vm.StepFrame();
+        }
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(count, shared);
+        Assert.Empty(vm.Instances);
+        Assert.True(bank.NumsSpan == numbers && bank.StringsSpan == strings);
+        Assert.True(allocated < count * SelfVars.TotalSlots * sizeof(int),
+            $"Read-only events allocated {allocated} bytes for {count} starts and completions.");
+    }
+
+    [Fact]
+    public void SelfVars_RestoreClampsToBudgetAndEqualTruncatedWritesKeepSharing()
+    {
+        string chunk = new string('a', EventVm.MaxStringChars);
+        int fullSlots = (int)(Variables.MaxTotalStringChars / chunk.Length);
+        var values = new string[fullSlots + 2];
+        Array.Fill(values, chunk);
+        values[0] = chunk[..^2];
+        var source = new SelfVars();
+        source.Restore(null, values);
+        Assert.Equal(Variables.MaxTotalStringChars, source.TotalStringChars);
+        Assert.Equal("aa", source.GetStr(fullSlots));
+        Assert.Equal("", source.GetStr(fullSlots + 1));
+        var copy = source.Clone();
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        copy.SetStr(fullSlots, "aab");
+        Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - before);
+        Assert.True(source.StringsSpan == copy.StringsSpan);
+        copy.SetStr(fullSlots, "bbb");
+        Assert.Equal("bb", copy.GetStr(fullSlots));
+        Assert.Equal("aa", source.GetStr(fullSlots));
+        Assert.Equal(Variables.MaxTotalStringChars, copy.TotalStringChars);
+    }
+
+    [Fact]
+    public void SelfVars_SharedStringsCountOncePerLiveInstanceAgainstTheVmBudget()
+    {
+        var vm = new EventVm();
+        var program = Program.FromSlots(72, "budget", []);
+        var bank = vm.CommonSelf[program.Id] = new SelfVars();
+        string chunk = new string('a', EventVm.MaxStringChars);
+        int slots = (int)(Variables.MaxTotalStringChars / (2 * chunk.Length));
+        for (int i = 0; i < slots; i++) bank.SetStr(i, chunk);
+        var first = vm.CreateInstance(program)!;
+        var second = vm.CreateInstance(program)!;
+        vm.StoreStr(first, Magic.SelfBase + slots, "test");
+        Assert.Equal("", first.Self.GetStr(slots));
+        Assert.True(first.Self.StringsSpan == second.Self.StringsSpan);
+        second.Self.SetStr(0, chunk[..^2]);
+        vm.StoreStr(first, Magic.SelfBase + slots, "test");
+        Assert.Equal("te", first.Self.GetStr(slots));
+        Assert.Equal("", second.Self.GetStr(slots));
+        Assert.Equal(Variables.MaxTotalStringChars, first.Self.TotalStringChars + second.Self.TotalStringChars);
+        Assert.Equal(Variables.MaxTotalStringChars / 2, bank.TotalStringChars);
+        Assert.True(first.Self.NumsSpan == second.Self.NumsSpan);
+    }
+
+    [Fact]
     public void EventSelfVars_MergesDenseAndSparseWithoutWipingDenseSlots()
     {
         var bank = new EventSelfVars

@@ -1774,7 +1774,7 @@ public sealed class SaveCompatibilityTests
     }
 
     [Fact]
-    public void GameSession_FailedOrFaultingLoad_RollsBackLiveStateAndSlotPrefetchPrioritizesVisible()
+    public void GameSession_FailedOrFaultingLoad_RollsBackLiveStateAndPrefetchesOnlyVisiblePictures()
     {
         string tempDir = AuditTestFixtures.CreateTempDir("session_rollback_prefetch");
         try
@@ -1862,10 +1862,10 @@ public sealed class SaveCompatibilityTests
             Assert.Equal(9, vm.Vm.Vars.Get(160));
             Assert.False(vm.Faulted);
 
-            // Slot prefetch lists visible non-synthetic pictures before hidden ones and omits transient UI.
             var (prefetchMapId, prefetchPics, prefetchAudio) = session.GetCachedSlotPrefetchAssets(1);
             Assert.Equal(1, prefetchMapId);
-            Assert.Equal(["cg/visible_bg.jpg", "cg/hidden_bg.jpg"], prefetchPics);
+            Assert.Equal(["cg/visible_bg.jpg"], prefetchPics);
+            Assert.DoesNotContain("cg/hidden_bg.jpg", prefetchPics);
             Assert.Equal(["BGM/home.ogg"], prefetchAudio);
 
             // Corrupt JSON load fails without mutating live map/vars/pictures.
@@ -1933,8 +1933,21 @@ public sealed class SaveCompatibilityTests
             SaveCodec.Write(Path.Combine(saveDir, "save_05.json"), hiddenAndTransient);
             var (slot5Map, slot5Pics, slot5Aud) = session.GetCachedSlotPrefetchAssets(5);
             Assert.Equal(1, slot5Map);
-            Assert.Equal(["cg/hidden_only.jpg"], slot5Pics);
+            Assert.Empty(slot5Pics);
             Assert.Empty(slot5Aud);
+
+            SaveState mixed = SampleState(6);
+            mixed.Pictures =
+            [
+                new SavedPicture { Number = 1, File = "cg/hero.png", Args = [0, 0, 0, 0, 0] },
+                new SavedPicture { Number = 2, File = "cg/room.png", Args = [0, 0, 0, 0, 255] },
+                new SavedPicture { Number = 3, File = "CG/Hero.png", Args = [0, 0, 0, 0, 1] },
+                new SavedPicture { Number = 4, File = "cg/room.png", Args = [0, 0, 0, 0, 64] },
+                new SavedPicture { Number = 5, File = "cg/overlay.png", Args = [] },
+            ];
+            SaveCodec.Write(session.SlotSavePath(6), mixed);
+            var (_, slot6Pics, _) = session.GetCachedSlotPrefetchAssets(6);
+            Assert.Equal(["cg/room.png", "CG/Hero.png", "cg/overlay.png"], slot6Pics);
         }
         finally
         {

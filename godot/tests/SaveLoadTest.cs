@@ -1747,10 +1747,10 @@ public partial class SaveLoadTest : Node
             "MediaPakReader must resolve 2 large pool slots on desktop and 1 slot on mobile");
         Check(MediaPakReader.ResolveBaseImageCacheMaxSlots(false) == 4
               && MediaPakReader.ResolveBaseImageCacheMaxBytes(false) == 8L * 1024 * 1024
-              && MediaPakReader.ResolveBaseImageCacheMaxSlots(true) == 6
-              && MediaPakReader.ResolveBaseImageCacheMaxBytes(true) == 16L * 1024 * 1024,
-            "MediaPakReader base LRU must resolve 4 slots / 8 MiB on desktop and 6 slots / 16 MiB on mobile");
-        using (var mobilePak = new MediaPakReader(MediaPakReader.ResolveLargePoolMaxSlots(true)))
+              && MediaPakReader.ResolveBaseImageCacheMaxSlots(true) == 3
+              && MediaPakReader.ResolveBaseImageCacheMaxBytes(true) == 8L * 1024 * 1024,
+            "MediaPakReader base LRU must resolve 4 desktop and 3 mobile slots with an 8 MiB budget");
+        using (var mobilePak = new MediaPakReader(isMobile: true))
         {
             Check(mobilePak.LargeBufferPoolCapacity == 1,
                 $"mobile MediaPakReader pool capacity must be 1 (got {mobilePak.LargeBufferPoolCapacity})");
@@ -1762,11 +1762,28 @@ public partial class SaveLoadTest : Node
             Check(reusedLarge.Length == 3 * 1024 * 1024 && mobilePak.RetainedLargeBufferCount() == 0,
                 "mobile MediaPakReader pool must retain the larger buffer across capped returns");
             mobilePak.ReturnScratchBuffer(reusedLarge);
+            const int mobileLimit = 4 * 1024 * 1024;
+            byte[] atLimit = mobilePak.RentScratchBuffer(mobileLimit);
+            mobilePak.ReturnScratchBuffer(atLimit);
+            byte[] temporaryScratch = mobilePak.RentScratchBuffer(mobileLimit + 1);
+            Check(temporaryScratch.Length >= mobileLimit + 1, "Mobile scratch must allow requests above 4 MiB");
+            mobilePak.ReturnScratchBuffer(temporaryScratch);
+            byte[] retained = mobilePak.RentScratchBuffer(mobileLimit);
+            Check(ReferenceEquals(atLimit, retained), "Oversized scratch must not displace the 4 MiB mobile buffer");
+            mobilePak.ReturnScratchBuffer(retained);
             vm.SetMediaPak(mobilePak);
             vm.TrimManagedMemory(false);
             Check(mobilePak.RetainedLargeBufferCount() == 0,
                 "VmController.TrimManagedMemory must trim retained MediaPakReader large buffers");
             vm.SetMediaPak(null);
+        }
+        using (var desktopPak = new MediaPakReader(isMobile: false))
+        {
+            const int desktopLimit = 16 * 1024 * 1024;
+            byte[] atLimit = desktopPak.RentScratchBuffer(desktopLimit);
+            desktopPak.ReturnScratchBuffer(atLimit);
+            Check(ReferenceEquals(atLimit, desktopPak.RentScratchBuffer(desktopLimit)),
+                "Desktop scratch must still reuse a 16 MiB buffer");
         }
 
         Check(ModVfsBridge.ResolveLargePoolMaxSlots(false) == 2
@@ -2113,8 +2130,10 @@ public partial class SaveLoadTest : Node
             ("cg/truncated.png", truncatedDelta),
         ]);
 
-        using (var mobile = new MediaPakReader(MediaPakReader.ResolveLargePoolMaxSlots(true)))
+        using (var mobile = new MediaPakReader(isMobile: true))
         {
+            Check(mobile.BaseImageCacheCapacity == 3 && mobile.BaseImageCacheBudgetBytes == 8L * 1024 * 1024,
+                "Mobile delta cache must retain at most three bases and 8 MiB");
             Check(mobile.Open(deltaPakPath), "Mobile delta depth fixture must open");
             using var cold = mobile.ReadImage("cg/delta_d4.png", out string? coldError);
             Check(cold == null && coldError == $"delta chain exceeds maximum depth {WolfDeltaHeader.MaxDeltaDepth}",
@@ -2126,6 +2145,20 @@ public partial class SaveLoadTest : Node
             using var warm = mobile.ReadImage("cg/delta_d4.png", out string? warmError);
             Check(warm == null && warmError == coldError && mobile.BaseImageCacheCount() == 3,
                 "A cached delta chain must reject the same fourth delta without caching its parent");
+            using var fourth = mobile.ReadImage("cg/delta3.png");
+            Check(fourth != null && mobile.BaseImageCacheCount() == 3
+                  && mobile.BaseImageCacheBytes() == (2 * 32 * 32 + 16 * 16) * 4,
+                "A fourth distinct base must evict one mobile cache entry");
+        }
+
+        using (var bounded = new MediaPakReader(1, 3, 24 * 24 * 4))
+        {
+            Check(bounded.Open(deltaPakPath), "Byte-bounded delta fixture must open");
+            using var fits = bounded.ReadImage("cg/delta_cross.png");
+            using var exceeds = bounded.ReadImage("cg/delta1.png");
+            Check(fits != null && exceeds != null && ImagesMatchExact(exceeds, expected1)
+                  && bounded.BaseImageCacheCount() == 1 && bounded.BaseImageCacheBytes() == 24 * 24 * 4,
+                "An oversized delta base must decode without evicting a base at the byte limit");
         }
 
         using var pak = new MediaPakReader(largePoolMaxSlots: 1, baseImageCacheMaxSlots: 2, baseImageCacheMaxBytes: 64 * 1024);

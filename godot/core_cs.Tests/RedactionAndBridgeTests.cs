@@ -313,6 +313,19 @@ public sealed class RedactionAndBridgeTests
     }
 
     [Fact]
+    public void PathRedactor_MasksEntireCookieLinesAndPreservesAdjacentHeaders()
+    {
+        string src = File.ReadAllText(Path.Combine(FindGodotRoot(), "presentation", "PathRedactor.cs"));
+        var rules = LoadPathRedactorRulesFromSource(src);
+        string headers = "cOoKiE:\ta=\"x\"; b=y; c=\"z\"\r\nSet-Cookie: d=\"u\"; Path=/; e=v\n"
+            + "Cookie: \r\nHost: local\nCookie: f=w; g=\"q\"";
+        string expected = "Cookie: <REDACTED>\r\nSet-Cookie: <REDACTED>\n"
+            + "Cookie: <REDACTED>\r\nHost: local\nCookie: <REDACTED>";
+        Assert.True(string.Equals(expected, ApplyPathRedactorRules(rules, headers), StringComparison.Ordinal),
+            "Header redaction must cover quoted values and all pairs up to each line break.");
+    }
+
+    [Fact]
     public void PathRedactor_RedactsExtendedEnvDirsBeforeUserProfile()
     {
         string godotRoot = FindGodotRoot();

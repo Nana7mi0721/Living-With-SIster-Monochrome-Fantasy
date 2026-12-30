@@ -62,8 +62,8 @@ public static class PathRedactor
         (new Regex(@"\bauthorization\s*:\s*(?:bearer\s+|basic\s+|token\s+)?[^\r\n""'<>|;,\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "Authorization: <REDACTED>"),
         (new Regex(@"\bx-upload-token\s*:\s*[^\r\n""'<>|;,\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "X-Upload-Token: <REDACTED>"),
         (new Regex(@"\bx-pairing-pin\s*:\s*[^\r\n""'<>|;,\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "X-Pairing-Pin: <REDACTED>"),
-        (new Regex(@"\bset-cookie\s*:\s*[^\r\n""'<>|\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "Set-Cookie: <REDACTED>"),
-        (new Regex(@"\bcookie\s*:\s*[^\r\n""'<>|\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "Cookie: <REDACTED>"),
+        (new Regex(@"\bset-cookie[ \t]*:[^\r\n]*", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "Set-Cookie: <REDACTED>"),
+        (new Regex(@"\bcookie[ \t]*:[^\r\n]*", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(200)), "Cookie: <REDACTED>"),
     };
 
     public static string Redact(string? detail)

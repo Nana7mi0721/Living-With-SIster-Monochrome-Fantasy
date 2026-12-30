@@ -137,55 +137,63 @@ public sealed class SelfVars
 {
     public const int TotalSlots = Magic.SelfGroups * Magic.SelfSlotsPerGroup; // 1000
 
-    private readonly int[] _nums = new int[TotalSlots];
-    private readonly string[] _strings = new string[TotalSlots];
+    private static readonly int[] EmptyNums = new int[TotalSlots];
+    private static readonly string[] EmptyStrings = new string[TotalSlots];
+
+    static SelfVars() => Array.Fill(EmptyStrings, "");
+
+    private int[] _nums = EmptyNums;
+    private string[] _strings = EmptyStrings;
+    private bool _ownsNums;
+    private bool _ownsStrings;
     private long _stringChars;
 
     public long TotalStringChars => _stringChars;
 
-    public SelfVars()
-    {
-        Array.Fill(_strings, "");
-    }
-
-    public int Get(int index)
-    {
-        if (index >= 0 && index < TotalSlots) return _nums[index];
-        return 0;
-    }
+    public int Get(int index) => (uint)index < TotalSlots ? _nums[index] : 0;
 
     public void Set(int index, int value)
     {
-        if (index >= 0 && index < TotalSlots)
+        if ((uint)index >= TotalSlots || _nums[index] == value) return;
+        if (!_ownsNums)
         {
-            _nums[index] = value;
+            _nums = (int[])_nums.Clone();
+            _ownsNums = true;
         }
+        _nums[index] = value;
     }
 
-    public string GetStr(int index)
-    {
-        if (index >= 0 && index < TotalSlots) return _strings[index];
-        return "";
-    }
+    public string GetStr(int index) => (uint)index < TotalSlots ? _strings[index] : "";
 
     public void SetStr(int index, string value)
     {
-        if (index < 0 || index >= TotalSlots) return;
-        int oldLen = _strings[index].Length;
-        string safe = value ?? "";
-        long remaining = Variables.MaxTotalStringChars - _stringChars + oldLen;
-        string next = remaining <= 0
-            ? ""
-            : (safe.Length <= remaining ? safe : safe.Substring(0, (int)remaining));
-        _strings[index] = next;
-        _stringChars += next.Length - oldLen;
+        if ((uint)index >= TotalSlots) return;
+        string old = _strings[index];
+        value ??= "";
+        if (value == old) return;
+        int remaining = (int)(Variables.MaxTotalStringChars - _stringChars + old.Length);
+        if (value.Length > remaining)
+        {
+            if (value.AsSpan(0, remaining).SequenceEqual(old)) return;
+            value = value[..remaining];
+        }
+        if (!_ownsStrings)
+        {
+            _strings = (string[])_strings.Clone();
+            _ownsStrings = true;
+        }
+        _strings[index] = value;
+        _stringChars += value.Length - old.Length;
     }
 
-    /// <summary>Carry a finished page's self variables onto the event state.</summary>
+    /// <summary>Both owners must detach the affected bank before changing a shared slot.</summary>
     public void CopyFrom(SelfVars other)
     {
-        Array.Copy(other._nums, _nums, TotalSlots);
-        Array.Copy(other._strings, _strings, TotalSlots);
+        if (ReferenceEquals(this, other)) return;
+        _nums = other._nums;
+        _strings = other._strings;
+        _ownsNums = other._ownsNums = false;
+        _ownsStrings = other._ownsStrings = false;
         _stringChars = other._stringChars;
     }
 
@@ -198,24 +206,20 @@ public sealed class SelfVars
 
     public void Restore(int[]? nums, string[]? strings)
     {
-        Array.Clear(_nums);
-        if (nums != null) Array.Copy(nums, _nums, Math.Min(nums.Length, TotalSlots));
-        Array.Fill(_strings, "");
+        _nums = EmptyNums;
+        _strings = EmptyStrings;
+        _ownsNums = _ownsStrings = false;
         _stringChars = 0;
+        if (nums != null)
+        {
+            int n = Math.Min(nums.Length, TotalSlots);
+            for (int i = 0; i < n; i++) Set(i, nums[i]);
+        }
         if (strings != null)
         {
             int n = Math.Min(strings.Length, TotalSlots);
-            for (int i = 0; i < n; i++)
-            {
-                string s = strings[i] ?? "";
-                long remaining = Variables.MaxTotalStringChars - _stringChars;
-                if (remaining <= 0)
-                    break;
-                if (s.Length > remaining)
-                    s = s.Substring(0, (int)remaining);
-                _strings[i] = s;
-                _stringChars += s.Length;
-            }
+            for (int i = 0; i < n && _stringChars < Variables.MaxTotalStringChars; i++)
+                SetStr(i, strings[i]);
         }
     }
 

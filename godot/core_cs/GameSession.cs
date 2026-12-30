@@ -846,7 +846,7 @@ public sealed class GameSession
     /// <summary>
     /// Collect unique non-synthetic texture and audio paths from a cached save slot so
     /// the presentation layer can decode them asynchronously while the load confirmation
-    /// dialog is open. Visible pictures (opacity != 0) are prioritized ahead of hidden slots.
+    /// dialog is open. Hidden pictures stay deferred until they become visible.
     /// </summary>
     public (int MapId, List<string> PictureFiles, List<string> AudioFiles) GetCachedSlotPrefetchAssets(int slot)
     {
@@ -859,21 +859,15 @@ public sealed class GameSession
         if (state == null) return (-1, pictures, audio);
 
         var seenPic = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var hiddenPics = new List<string>();
         for (int i = 0; i < state.Pictures.Count; i++)
         {
             SavedPicture? pic = state.Pictures[i];
             if (pic == null || SaveMigrator.IsTransientUiPicture(pic.Number)) continue;
+            if (pic.Args.Count > 4 && pic.Args[4] == 0) continue;
             string file = pic.File?.Trim() ?? "";
-            if (file.Length == 0 || file[0] == '<') continue;
-            if (!seenPic.Add(file)) continue;
-            bool visible = pic.Args.Count <= 4 || pic.Args[4] != 0;
-            if (visible)
+            if (file.Length > 0 && file[0] != '<' && seenPic.Add(file))
                 pictures.Add(file);
-            else
-                hiddenPics.Add(file);
         }
-        pictures.AddRange(hiddenPics);
 
         var seenAudio = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < state.Audio.Count; i++)

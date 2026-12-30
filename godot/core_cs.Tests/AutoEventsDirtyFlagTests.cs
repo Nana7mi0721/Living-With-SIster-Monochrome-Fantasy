@@ -305,6 +305,82 @@ public sealed class AutoEventsDirtyFlagTests
     }
 
     [Fact]
+    public void OverlappingPainterInstancesMatchEagerCopiesAcrossFrames()
+    {
+        const int id = 216;
+        static (EventVm Vm, AutoEvents Scheduler) Create(bool eager)
+        {
+            var vm = new EventVm();
+            var program = Program.FromSlots(id, "painter",
+            [
+                Slot.Command(121, [Magic.SelfBase, 1, 0, 0x100]),
+                Slot.Command(122, [Magic.SelfBase, 0x100], ["!"]),
+                Slot.Command(121, [Magic.VarBase + 4, Magic.SelfBase, 0, 0]),
+                Slot.Command(122, [Magic.StrBase, 1, Magic.SelfBase]),
+            ]);
+            program.RunCondition = 2;
+            program.ConditionOperator = 2;
+            program.ConditionVariable = Magic.VarBase + Gate;
+            program.ConditionValue = 1;
+            vm.RegisterProgram(program);
+            vm.Vars.Set(Gate, 1);
+            vm.CommonSelf[id] = new SelfVars();
+            vm.CommonSelf[id].Restore([1], ["a"]);
+            if (eager)
+                vm.OnInstanceFinished = inst => CopyDense(inst.Self, vm.CommonSelf[id]);
+            return (vm, AutoEvents.FromPrograms(vm.Programs.Values));
+        }
+
+        static void CopyDense(SelfVars from, SelfVars to) =>
+            to.Restore(from.SnapshotNums(), from.SnapshotStrings());
+
+        static AutoSyncReport Advance(EventVm vm, AutoEvents scheduler, int tick, bool eager)
+        {
+            var report = scheduler.Sync(vm);
+            if (eager && report.Started != 0) CopyDense(vm.CommonSelf[id], vm.Instances[^1].Self);
+            if (tick % 6 == 0)
+            {
+                var delayed = vm.CreateInstance(id)!;
+                if (eager) CopyDense(vm.CommonSelf[id], delayed.Self);
+                delayed.Wait.WaitForFrames(3);
+                ulong version = vm.StateVersion;
+                vm.StoreNum(delayed, Magic.SelfBase, delayed.Self.Get(0));
+                Assert.Equal(version, vm.StateVersion);
+                vm.StoreNum(delayed, Magic.SelfBase, 100 + tick);
+                Assert.Equal(version + 1, vm.StateVersion);
+                vm.StoreStr(delayed, Magic.SelfBase, "b");
+            }
+            vm.StepFrame();
+            return report;
+        }
+
+        var (actual, scheduler) = Create(false);
+        var (expected, reference) = Create(true);
+        for (int tick = 0; tick < 60; tick++)
+        {
+            Assert.Equal(Advance(expected, reference, tick, true), Advance(actual, scheduler, tick, false));
+            Assert.Equal(expected.StateVersion, actual.StateVersion);
+            Assert.Equal(reference.FullSyncCount, scheduler.FullSyncCount);
+            Assert.Equal(expected.Vars.Get(4), actual.Vars.Get(4));
+            Assert.Equal(expected.Vars.GetStr(0), actual.Vars.GetStr(0));
+            Assert.True(expected.CommonSelf[id].NumsSpan.SequenceEqual(actual.CommonSelf[id].NumsSpan));
+            Assert.True(expected.CommonSelf[id].StringsSpan.SequenceEqual(actual.CommonSelf[id].StringsSpan));
+            Assert.Equal(expected.CommonSelf[id].TotalStringChars, actual.CommonSelf[id].TotalStringChars);
+            Assert.Equal(expected.Instances.Select(i => (i.Id, i.Pc, i.Wait.Frames, i.Self.Get(0), i.Self.GetStr(0))),
+                actual.Instances.Select(i => (i.Id, i.Pc, i.Wait.Frames, i.Self.Get(0), i.Self.GetStr(0))));
+            if (tick == 0)
+            {
+                Assert.Equal(2, actual.Vars.Get(4));
+                Assert.Equal("a!", actual.Vars.GetStr(0));
+                var waiting = Assert.Single(actual.Instances);
+                Assert.Equal(100, waiting.Self.Get(0));
+                Assert.Equal("b", waiting.Self.GetStr(0));
+            }
+        }
+        Assert.True(scheduler.StartsFor(id) > 10);
+    }
+
+    [Fact]
     public void CachedSequenceMatchesForcedScansAcrossLoadsAndModeChanges()
     {
         int[] ids = [38, 216, 217, 240, 242, 243, 339, 404, 506];

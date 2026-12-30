@@ -32,13 +32,14 @@ public partial class MediaPakReader : RefCounted
     private const int StreamBlockSize = 64;
     private const int GodotReadChunkSize = 64 * 1024;
     private const int SharedPoolMaxBytes = 1024 * 1024;
-    private const int LargePoolMaxBytes = 16 * 1024 * 1024;
+    private const int DesktopLargePoolMaxBytes = 16 * 1024 * 1024;
+    private const int MobileLargePoolMaxBytes = 4 * 1024 * 1024;
     private const int DesktopLargePoolMaxSlots = 2;
     private const int MobileLargePoolMaxSlots = 1;
     private const int DesktopBaseImageCacheMaxSlots = 4;
     private const long DesktopBaseImageCacheMaxBytes = 8L * 1024 * 1024;
-    private const int MobileBaseImageCacheMaxSlots = 6;
-    private const long MobileBaseImageCacheMaxBytes = 16L * 1024 * 1024;
+    private const int MobileBaseImageCacheMaxSlots = 3;
+    private const long MobileBaseImageCacheMaxBytes = 8L * 1024 * 1024;
     private static readonly string DeltaDepthError = $"delta chain exceeds maximum depth {WolfDeltaHeader.MaxDeltaDepth}";
     private const ulong MaxIndexBytes = 64UL * 1024 * 1024;
     private const ulong MaxEntryBytes = 256UL * 1024 * 1024;
@@ -179,6 +180,7 @@ public partial class MediaPakReader : RefCounted
     private readonly object _largePoolGate = new();
     private readonly object _baseCacheGate = new();
     private readonly byte[]?[] _largeBufferPool;
+    private readonly int _largePoolMaxBytes;
     private readonly LinkedList<BaseImageCacheEntry> _baseImageLru = new();
     private readonly Dictionary<string, LinkedListNode<BaseImageCacheEntry>> _baseImageMap = new(StringComparer.Ordinal);
     private readonly int _baseImageCacheMaxSlots;
@@ -195,23 +197,19 @@ public partial class MediaPakReader : RefCounted
     {
     }
 
-    private MediaPakReader(bool isMobile) : this(
+    internal MediaPakReader(bool isMobile) : this(
         ResolveLargePoolMaxSlots(isMobile),
         ResolveBaseImageCacheMaxSlots(isMobile),
-        ResolveBaseImageCacheMaxBytes(isMobile))
+        ResolveBaseImageCacheMaxBytes(isMobile),
+        isMobile ? MobileLargePoolMaxBytes : DesktopLargePoolMaxBytes)
     {
     }
 
-    internal MediaPakReader(int largePoolMaxSlots) : this(
-        largePoolMaxSlots,
-        ResolveBaseImageCacheMaxSlots(largePoolMaxSlots <= MobileLargePoolMaxSlots),
-        ResolveBaseImageCacheMaxBytes(largePoolMaxSlots <= MobileLargePoolMaxSlots))
-    {
-    }
-
-    internal MediaPakReader(int largePoolMaxSlots, int baseImageCacheMaxSlots, long baseImageCacheMaxBytes)
+    internal MediaPakReader(int largePoolMaxSlots, int baseImageCacheMaxSlots, long baseImageCacheMaxBytes,
+        int largePoolMaxBytes = DesktopLargePoolMaxBytes)
     {
         _largeBufferPool = new byte[Math.Max(1, largePoolMaxSlots)][];
+        _largePoolMaxBytes = largePoolMaxBytes;
         _baseImageCacheMaxSlots = Math.Max(0, baseImageCacheMaxSlots);
         _baseImageCacheMaxBytes = Math.Max(0L, baseImageCacheMaxBytes);
     }
@@ -1580,7 +1578,7 @@ public partial class MediaPakReader : RefCounted
         if (size <= SharedPoolMaxBytes)
             return ArrayPool<byte>.Shared.Rent(size);
 
-        if (size <= LargePoolMaxBytes)
+        if (size <= _largePoolMaxBytes)
         {
             lock (_largePoolGate)
             {
@@ -1615,7 +1613,7 @@ public partial class MediaPakReader : RefCounted
             ArrayPool<byte>.Shared.Return(buf);
             return;
         }
-        if (buf.Length <= LargePoolMaxBytes)
+        if (buf.Length <= _largePoolMaxBytes)
         {
             lock (_largePoolGate)
             {
