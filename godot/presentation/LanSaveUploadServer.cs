@@ -182,6 +182,14 @@ public partial class LanSaveUploadServer : RefCounted
         }
     }
 
+    internal IPEndPoint? GetBoundEndpoint()
+    {
+        lock (_lifecycleLock)
+        {
+            return _listener?.LocalEndpoint as IPEndPoint;
+        }
+    }
+
     public string GetToken()
     {
         lock (_lifecycleLock)
@@ -215,16 +223,21 @@ public partial class LanSaveUploadServer : RefCounted
             TcpListener? loopbackListener = null;
             try
             {
-                IPAddress bindAddress = GetPreferredBindAddressUnsafe();
-                if (!TryBindBestListener(bindAddress, out listener, out int boundPort, out string errorCode, out string bindError)
-                    || listener == null)
+                var candidates = CaptureLanCandidates(
+                    _externalLanCandidates, OperatingSystem.IsAndroid(), OperatingSystem.IsIOS());
+                string bindError = "";
+                SocketError result = TryBindLanCandidates(candidates,
+                    address => TryBindBestListener(address, out listener, out bindError), out string source);
+                if (result != SocketError.Success || listener == null)
                 {
                     LastError = bindError;
-                    return BuildStartFailureResult(LastError, errorCode);
+                    return BuildStartFailureResult(LastError, result == SocketError.AccessDenied ? "EACCES" : "BIND_FAILED");
                 }
 
+                var endpoint = (IPEndPoint)listener.LocalEndpoint;
+                int boundPort = endpoint.Port;
                 // Bind loopback alongside the selected private LAN interface without exposing VPN/public NICs via Any.
-                if (!IPAddress.IsLoopback(bindAddress))
+                if (!IPAddress.IsLoopback(endpoint.Address))
                 {
                     TryBindSinglePort(IPAddress.Loopback, boundPort, out loopbackListener, out _);
                 }
@@ -253,30 +266,7 @@ public partial class LanSaveUploadServer : RefCounted
                 }
                 _watchdogTask = Task.Run(() => WatchdogLoopAsync(cts.Token));
 
-                List<(string Ip, string Source)> candidates = GetEffectiveLanCandidatesUnsafe();
-                var allUrls = new Godot.Collections.Array();
-                var urlSources = new Godot.Collections.Array();
-                foreach ((string ip, string source) in candidates)
-                {
-                    allUrls.Add($"http://{ip}:{boundPort}/?token={token}");
-                    urlSources.Add(source);
-                }
-                string primaryUrl = allUrls.Count > 0 ? allUrls[0].AsString() : "";
-                string primarySource = urlSources.Count > 0 ? urlSources[0].AsString() : "none";
-
-                return new Godot.Collections.Dictionary
-                {
-                    ["ok"] = true,
-                    ["url"] = primaryUrl,
-                    ["token"] = token,
-                    ["port"] = boundPort,
-                    ["all_urls"] = allUrls,
-                    ["url_sources"] = urlSources,
-                    ["has_lan_ip"] = !string.IsNullOrEmpty(primaryUrl),
-                    ["lan_source"] = primarySource,
-                    ["error_code"] = "",
-                    ["error"] = "",
-                };
+                return BuildStartSuccessResult(endpoint, source, token);
             }
             catch (SocketException ex)
             {
@@ -302,6 +292,33 @@ public partial class LanSaveUploadServer : RefCounted
         }
     }
 
+    internal static Godot.Collections.Dictionary BuildStartSuccessResult(IPEndPoint endpoint, string source, string token)
+    {
+        bool hasLanIp = !IPAddress.IsLoopback(endpoint.Address);
+        string url = hasLanIp ? $"http://{endpoint}/?token={token}" : "";
+        var urls = new Godot.Collections.Array();
+        var sources = new Godot.Collections.Array();
+        if (hasLanIp)
+        {
+            urls.Add(url);
+            sources.Add(source);
+        }
+
+        return new Godot.Collections.Dictionary
+        {
+            ["ok"] = true,
+            ["url"] = url,
+            ["token"] = token,
+            ["port"] = endpoint.Port,
+            ["all_urls"] = urls,
+            ["url_sources"] = sources,
+            ["has_lan_ip"] = hasLanIp,
+            ["lan_source"] = hasLanIp ? source : "none",
+            ["error_code"] = "",
+            ["error"] = "",
+        };
+    }
+
     private static Godot.Collections.Dictionary BuildStartFailureResult(string error, string errorCode)
     {
         return new Godot.Collections.Dictionary
@@ -319,45 +336,37 @@ public partial class LanSaveUploadServer : RefCounted
         };
     }
 
-    private static bool TryBindBestListener(
+    private static SocketError TryBindBestListener(
         IPAddress bindAddress,
         out TcpListener? listener,
-        out int boundPort,
-        out string errorCode,
         out string errorMessage)
     {
         listener = null;
-        boundPort = 0;
-        errorCode = "";
         errorMessage = "";
 
         SocketException? lastSocketEx = null;
         for (int i = 0; i <= (ScanPortEnd - ScanPortStart) + 1; i++)
         {
             int candidatePort = i <= (ScanPortEnd - ScanPortStart) ? ScanPortStart + i : 0;
-            if (TryBindSinglePort(bindAddress, candidatePort, out TcpListener? cand, out SocketException? sockEx) && cand != null)
-            {
-                listener = cand;
-                boundPort = ((IPEndPoint)cand.LocalEndpoint).Port;
-                return true;
-            }
+            if (TryBindSinglePort(bindAddress, candidatePort, out listener, out SocketException? sockEx))
+                return SocketError.Success;
             if (sockEx != null)
             {
                 lastSocketEx = sockEx;
                 if (IsAccessDeniedSocketError(sockEx))
                 {
-                    errorCode = "EACCES";
                     errorMessage = "缺少网络监听权限（EACCES），请确认已授予 INTERNET 网络权限";
-                    return false;
+                    return SocketError.AccessDenied;
                 }
+                if (sockEx.SocketErrorCode == SocketError.AddressNotAvailable)
+                    break;
             }
         }
 
-        errorCode = "BIND_FAILED";
         errorMessage = lastSocketEx != null
-            ? $"无法启动局域网上传服务（端口绑定失败）: {lastSocketEx.Message}"
+            ? $"无法启动局域网上传服务（端口绑定失败）: {PathRedactor.Redact(lastSocketEx.Message)}"
             : "无法启动局域网上传服务（端口绑定失败）";
-        return false;
+        return lastSocketEx?.SocketErrorCode ?? SocketError.SocketError;
     }
 
     private static bool TryBindSinglePort(IPAddress bindAddress, int port, out TcpListener? listener, out SocketException? socketError)

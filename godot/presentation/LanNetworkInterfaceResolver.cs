@@ -35,15 +35,22 @@ public partial class LanSaveUploadServer : RefCounted
         bool IsEthernet,
         bool HasGateway);
 
-    private List<(string Ip, string Source)> GetEffectiveLanCandidatesUnsafe()
+    internal static List<(string Ip, string Source)> CaptureLanCandidates(
+        IReadOnlyList<(string Ip, string Source)> externalCandidates,
+        bool isAndroid,
+        bool isIos,
+        IEnumerable<LanAdapterDescriptor>? adapters = null)
     {
-        if (_externalLanCandidates.Count > 0)
+        if (externalCandidates.Count > 0)
         {
-            return new List<(string Ip, string Source)>(_externalLanCandidates);
+            return [.. externalCandidates];
         }
 
-        bool isAndroid = OperatingSystem.IsAndroid();
-        bool isIos = OperatingSystem.IsIOS();
+        return SelectPreferredLanCandidates(adapters ?? CaptureLanAdapters(isAndroid), isAndroid, isIos);
+    }
+
+    private static List<LanAdapterDescriptor> CaptureLanAdapters(bool isAndroid)
+    {
         var descriptors = new List<LanAdapterDescriptor>();
         try
         {
@@ -134,7 +141,7 @@ public partial class LanSaveUploadServer : RefCounted
         {
         }
 
-        return SelectPreferredLanCandidates(descriptors, isAndroid, isIos);
+        return descriptors;
     }
 
     internal static List<(string Ip, string Source)> SelectPreferredLanCandidates(
@@ -462,19 +469,33 @@ public partial class LanSaveUploadServer : RefCounted
         return results;
     }
 
-    internal static IPAddress ResolvePreferredPrivateBindAddress(string externalLanIpsJson = "")
+    internal static IPAddress ResolvePreferredPrivateBindAddress(string externalLanIpsJson = "") =>
+        ResolvePreferredPrivateBindAddress(null, OperatingSystem.IsAndroid(), OperatingSystem.IsIOS(), externalLanIpsJson);
+
+    internal static IPAddress ResolvePreferredPrivateBindAddress(
+        IEnumerable<LanAdapterDescriptor>? adapters, bool isAndroid, bool isIos, string externalLanIpsJson = "")
     {
-        List<(IPAddress LocalIp, IPAddress BroadcastIp)> targets = GetActiveSubnetBroadcastTargets(externalLanIpsJson);
-        foreach ((IPAddress localIp, _) in targets)
-        {
-            if (localIp.AddressFamily == AddressFamily.InterNetwork && LanPeerDiscoveryProtocol.IsRfc1918Ipv4(localIp))
-                return localIp;
-        }
-        return IPAddress.Loopback;
+        var candidates = CaptureLanCandidates(ParseExternalLanCandidatesJson(externalLanIpsJson), isAndroid, isIos, adapters);
+        return candidates.Count > 0 ? IPAddress.Parse(candidates[0].Ip) : IPAddress.Loopback;
     }
 
-    internal IPAddress GetPreferredBindAddressUnsafe()
+    internal static SocketError TryBindLanCandidates(
+        IReadOnlyList<(string Ip, string Source)> candidates,
+        Func<IPAddress, SocketError> tryBind,
+        out string source)
     {
-        return ResolvePreferredPrivateBindAddress(externalLanIpsJson: "");
+        source = "none";
+        foreach ((string ip, string candidateSource) in candidates)
+        {
+            SocketError result = tryBind(IPAddress.Parse(ip));
+            if (result == SocketError.Success)
+            {
+                source = candidateSource;
+                return result;
+            }
+            if (result == SocketError.AccessDenied)
+                return result;
+        }
+        return tryBind(IPAddress.Loopback);
     }
 }

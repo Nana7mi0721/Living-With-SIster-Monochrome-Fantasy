@@ -405,6 +405,11 @@ public partial class PresentationTest : Node
 
         // 19. LAN SSRF allowlist, staging quota ledger & active lease, HTTP smuggling, per-IP cap, and discovery protections.
         TestRound5LanSecurityRegressions();
+        TestLanBindAndUrlFollowAdapterScores();
+        TestLanExternalCandidatePriorityAndFallback();
+        TestLanLoopbackOmitsAdvertisedUrls();
+        TestLanAccessDeniedStopsBinding();
+        TestPreferredPrivateBindAddressUsesAdapterScores();
     }
 
     private void TestLanPeerClientCancelHungStream()
@@ -2195,6 +2200,120 @@ public partial class PresentationTest : Node
         BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(14, 2), (ushort)height);
         buf[16] = 32;
         return buf;
+    }
+
+    private void TestLanBindAndUrlFollowAdapterScores()
+    {
+        void CheckAdapters(string first, string wifi, bool isAndroid, bool isIos)
+        {
+            int snapshots = 0;
+            IEnumerable<LanSaveUploadServer.LanAdapterDescriptor> Adapters()
+            {
+                snapshots++;
+                bool desktop = !isAndroid && !isIos;
+                yield return new(first, "", desktop ? "10.0.0.5" : "192.168.1.1", true, false, isAndroid, !isAndroid, false);
+                yield return new(wifi, "", "192.168.1.20", true, false, true, false, desktop);
+            }
+
+            var candidates = LanSaveUploadServer.CaptureLanCandidates([], isAndroid, isIos, Adapters());
+            CheckLanBinding(candidates, "192.168.1.20", "wifi");
+            Check(snapshots == 1 && candidates.Count == 2, $"{first}/{wifi} must use one snapshot of both adapters");
+        }
+
+        CheckAdapters("Ethernet", "Wi-Fi", isAndroid: false, isIos: false);
+        CheckAdapters("ap0", "wlan0", isAndroid: true, isIos: false);
+        CheckAdapters("bridge0", "en0", isAndroid: false, isIos: true);
+    }
+
+    private void TestLanExternalCandidatePriorityAndFallback()
+    {
+        var external = LanSaveUploadServer.ParseExternalLanCandidatesJson(
+            """{"hotspot":"172.20.10.1","wifi":"10.0.0.8"}""");
+        var candidates = LanSaveUploadServer.CaptureLanCandidates(external, isAndroid: false, isIos: true,
+            adapters: [new("en0", "", "192.168.1.20", true, false, true, false, true)]);
+        external.Clear();
+        CheckLanBinding(candidates, "10.0.0.8", "wifi");
+        CheckLanBinding(candidates, "172.20.10.1", "hotspot", "10.0.0.8");
+
+        var native = LanSaveUploadServer.ParseExternalLanCandidatesJson("""["10.0.0.9","192.168.1.30"]""");
+        CheckLanBinding(LanSaveUploadServer.CaptureLanCandidates(native, isAndroid: true, isIos: false, adapters: []),
+            "192.168.1.30", "native", "10.0.0.9");
+    }
+
+    private void TestLanLoopbackOmitsAdvertisedUrls()
+    {
+        var candidates = LanSaveUploadServer.SelectPreferredLanCandidates(
+            [new("eth0", "", "172.16.0.2", true, false, false, true, false),
+             new("eth1", "", "10.0.0.5", true, false, false, true, false)],
+            isAndroid: false, isIos: false);
+        CheckLanBinding(candidates, "127.0.0.1", "none", "10.0.0.5", "172.16.0.2");
+        CheckLanBinding([], "127.0.0.1", "none");
+    }
+
+    private void CheckLanBinding(IReadOnlyList<(string Ip, string Source)> candidates,
+        string expectedIp, string expectedSource, params string[] unavailableIps)
+    {
+        var attempts = new List<string>();
+        IPEndPoint? endpoint = null;
+        SocketError Bind(IPAddress address)
+        {
+            string ip = address.ToString();
+            attempts.Add(ip);
+            if (unavailableIps.Contains(ip))
+                return SocketError.AddressNotAvailable;
+            endpoint = new IPEndPoint(address, 18083);
+            return SocketError.Success;
+        }
+
+        SocketError result = LanSaveUploadServer.TryBindLanCandidates(candidates, Bind, out string source);
+        Check(attempts.SequenceEqual(unavailableIps.Append(expectedIp)), $"Unexpected bind order for {expectedSource}");
+        Check(result == SocketError.Success && endpoint?.Address.ToString() == expectedIp && source == expectedSource,
+            $"Listener must bind the first available {expectedSource} address");
+        if (endpoint == null)
+            return;
+
+        var start = LanSaveUploadServer.BuildStartSuccessResult(endpoint, source, "");
+        var urls = start["all_urls"].AsGodotArray();
+        var sources = start["url_sources"].AsGodotArray();
+        string url = start["url"].AsString();
+        bool hasLan = expectedIp != "127.0.0.1";
+        Check(start["ok"].AsBool() && start["port"].AsInt32() == 18083 && start["has_lan_ip"].AsBool() == hasLan
+            && start["lan_source"].AsString() == expectedSource, "LAN status must describe the bound endpoint");
+        if (hasLan)
+        {
+            Check(url.StartsWith($"http://{expectedIp}:18083/", StringComparison.Ordinal)
+                && urls.Count == 1 && urls[0].AsString() == url
+                && sources.Count == 1 && sources[0].AsString() == expectedSource,
+                $"Only the bound {expectedSource} address may appear in the QR URL and source lists");
+        }
+        else
+        {
+            Check(url == "" && urls.Count == 0 && sources.Count == 0, "Loopback must publish no LAN URLs or sources");
+        }
+    }
+
+    private void TestLanAccessDeniedStopsBinding()
+    {
+        int attempts = 0;
+        SocketError result = LanSaveUploadServer.TryBindLanCandidates(
+            [("192.168.1.20", "wifi"), ("172.20.10.1", "hotspot")],
+            _ => { attempts++; return SocketError.AccessDenied; }, out string source);
+        Check(result == SocketError.AccessDenied && attempts == 1 && source == "none",
+            "EACCES must stop binding before retrying another NIC or loopback");
+    }
+
+    private void TestPreferredPrivateBindAddressUsesAdapterScores()
+    {
+        LanSaveUploadServer.LanAdapterDescriptor[] adapters =
+        [
+            new("eth0", "", "192.168.1.20", true, false, false, true, false),
+            new("eth1", "", "10.0.0.5", true, false, false, true, true),
+        ];
+        IPAddress Resolve(string external = "") =>
+            LanSaveUploadServer.ResolvePreferredPrivateBindAddress(adapters, isAndroid: false, isIos: false, external);
+        Check(Resolve().ToString() == "10.0.0.5", "Discovery must prefer the gateway over the first private NIC");
+        Check(Resolve("""["172.16.0.8"]""").ToString() == "172.16.0.8", "Discovery must prefer a valid native address");
+        Check(Resolve("""["127.0.0.1"]""").ToString() == "10.0.0.5", "Invalid native addresses must fall back to NIC scoring");
     }
 
     private void TestRound5LanSecurityRegressions()

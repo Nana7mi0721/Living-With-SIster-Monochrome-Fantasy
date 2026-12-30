@@ -2565,41 +2565,42 @@ public partial class SaveImportTest : Node
             }
 
             // 2. External LAN candidates injection: iOS object + Android array + empty fallback.
-            server.SetExternalLanCandidatesJson("{\"wifi\":\"192.168.1.50\",\"hotspot\":\"172.20.10.1\"}");
+            bool MatchesExternalBinding(Godot.Collections.Dictionary start, List<(string Ip, string Source)> candidates)
+            {
+                IPEndPoint? endpoint = server.GetBoundEndpoint();
+                int port = start["port"].AsInt32();
+                if (!start["ok"].AsBool() || start["error_code"].AsString() != ""
+                    || endpoint == null || port <= 0 || port != endpoint.Port)
+                    return false;
+                var urls = start["all_urls"].AsGodotArray();
+                var sources = start["url_sources"].AsGodotArray();
+                string url = start["url"].AsString();
+                string source = start["lan_source"].AsString();
+                if (IPAddress.IsLoopback(endpoint.Address))
+                    return !start["has_lan_ip"].AsBool() && url == "" && source == "none" && urls.Count == 0 && sources.Count == 0;
+                return start["has_lan_ip"].AsBool() && candidates.Contains((endpoint.Address.ToString(), source))
+                    && url.StartsWith($"http://{endpoint.Address}:{port}/", StringComparison.Ordinal)
+                    && urls.Count == 1 && urls[0].AsString() == url && sources.Count == 1 && sources[0].AsString() == source;
+            }
+
+            const string iosJson = """{"wifi":"192.168.1.50","hotspot":"172.20.10.1"}""";
+            var iosCandidates = LanSaveUploadServer.ParseExternalLanCandidatesJson(iosJson);
+            server.SetExternalLanCandidatesJson(iosJson);
             Godot.Collections.Dictionary iosStart = server.StartServer();
-            if (!iosStart["ok"].AsBool()
-                || iosStart["error_code"].AsString() != ""
-                || iosStart["lan_source"].AsString() != "wifi"
-                || !iosStart["has_lan_ip"].AsBool()
-                || !iosStart["url"].AsString().StartsWith("http://192.168.1.50:", StringComparison.Ordinal))
+            if (iosCandidates.Count != 2 || iosCandidates[0] != ("192.168.1.50", "wifi")
+                || iosCandidates[1] != ("172.20.10.1", "hotspot") || !MatchesExternalBinding(iosStart, iosCandidates))
             {
-                GD.PrintErr($"LAN_UPLOAD_TEST_FAILED: StartServer iOS external candidates mismatch: error={iosStart["error"].AsString()}");
-                return false;
-            }
-            int boundPort = iosStart["port"].AsInt32();
-            if (boundPort <= 0)
-            {
-                GD.PrintErr($"LAN_UPLOAD_TEST_FAILED: invalid bound port {boundPort}");
-                return false;
-            }
-            var urls = iosStart["all_urls"].AsGodotArray();
-            var urlSources = iosStart["url_sources"].AsGodotArray();
-            if (urls.Count != 2 || urlSources.Count != 2
-                || urlSources[0].AsString() != "wifi"
-                || urlSources[1].AsString() != "hotspot"
-                || !urls[1].AsString().Contains("172.20.10.1", StringComparison.Ordinal))
-            {
-                GD.PrintErr("LAN_UPLOAD_TEST_FAILED: iOS external candidate order/sources mismatch");
+                GD.PrintErr($"LAN_UPLOAD_TEST_FAILED: iOS candidate order or binding mismatch: error={iosStart["error"].AsString()}");
                 return false;
             }
             server.StopServer();
 
-            server.SetExternalLanCandidatesJson("[\"10.0.0.8\",\"127.0.0.1\",\"169.254.1.2\"]");
+            const string androidJson = """["10.0.0.8","127.0.0.1","169.254.1.2"]""";
+            var androidCandidates = LanSaveUploadServer.ParseExternalLanCandidatesJson(androidJson);
+            server.SetExternalLanCandidatesJson(androidJson);
             Godot.Collections.Dictionary androidStart = server.StartServer();
-            if (!androidStart["ok"].AsBool()
-                || androidStart["lan_source"].AsString() != "native"
-                || androidStart["all_urls"].AsGodotArray().Count != 1
-                || !androidStart["url"].AsString().StartsWith("http://10.0.0.8:", StringComparison.Ordinal))
+            if (androidCandidates.Count != 1 || androidCandidates[0] != ("10.0.0.8", "native")
+                || !MatchesExternalBinding(androidStart, androidCandidates))
             {
                 GD.PrintErr("LAN_UPLOAD_TEST_FAILED: Android external candidates mismatch");
                 return false;
