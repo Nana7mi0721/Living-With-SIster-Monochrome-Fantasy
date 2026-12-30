@@ -662,7 +662,8 @@ public sealed partial class HboxRmmvSaveAdapter : ISaveFormatAdapter
     public static string BuildCommonJson(SaveState? systemState, IReadOnlyDictionary<int, int>? overrides = null)
     {
         var values = new Dictionary<int, int>(HboxVariableMap.CommonVariableIds.Length);
-        foreach (int id in HboxVariableMap.CommonVariableIds) values[id] = 0;
+        // Slot templates only fill gaps. An explicit zero in RPG Common resets shared progress.
+        foreach (int id in HboxVariableMap.CommonVariableIds) values[id] = overrides?.GetValueOrDefault(id) ?? 0;
 
         if (systemState != null
             && SaveCodec.TryDecodeBase64Bounded(systemState.OpaquePayloadBase64, SaveCodec.MaxSaveBytes, out byte[] rawBytes)
@@ -681,13 +682,6 @@ public sealed partial class HboxRmmvSaveAdapter : ISaveFormatAdapter
             }
             catch (DecoderFallbackException)
             {
-            }
-        }
-        if (overrides != null)
-        {
-            foreach (KeyValuePair<int, int> pair in overrides)
-            {
-                if (HboxVariableMap.IsCommonVariable(pair.Key)) values[pair.Key] = pair.Value;
             }
         }
 
@@ -717,7 +711,7 @@ public sealed partial class HboxRmmvSaveAdapter : ISaveFormatAdapter
     public static string EncodeCommonPayload(SaveState? systemState, IReadOnlyDictionary<int, int>? overrides = null) =>
         LzStringCodec.CompressToBase64(BuildCommonJson(systemState, overrides));
 
-    /// <summary>Collect shared <c>RPG Common</c> variable overrides (1425..1463) across slots 1..20.</summary>
+    /// <summary>Collect fallback <c>RPG Common</c> variable values (1425..1463) across slots 1..20.</summary>
     internal static Dictionary<int, int> CollectCommonOverrides(IReadOnlyDictionary<int, SaveState> slots)
     {
         var commonOverrides = new Dictionary<int, int>();

@@ -1987,6 +1987,91 @@ public sealed class SaveAndVmSecurityTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void InvalidSaveNeverReplacesThePrimaryOrRotatesItsBackup(bool staged)
+    {
+        string tmp = CreateTempDir("invalid_save");
+        try
+        {
+            string path = Path.Combine(tmp, "save_01.json");
+            SaveCodec.Write(path, new SaveState { PlayFrames = 101 });
+            SaveCodec.Write(path, new SaveState { PlayFrames = 202 });
+            byte[] primary = File.ReadAllBytes(path);
+            byte[] backup = File.ReadAllBytes(path + ".bak");
+            long hits = SaveCodec.VerifiedWriteRotationHits;
+            SaveState[] invalidStates =
+            [
+                new() { PlayFrames = (long)int.MaxValue + 1 },
+                new() { MapId = -1 },
+                new() { MapFile = "../map.mps" },
+                new() { Instances = [new() { Id = 1, ParentId = 2 }] },
+                new() { PlayFrames = -5, Instances = [new() { Id = 1, Self = null! }] },
+                new() { Audio = [new() { Tempo = 0 }, null!] },
+                new() { Vars = null! },
+                new() { CommonSelf = [new() { NumMap = new() { [SelfVars.TotalSlots] = 1 } }] },
+                new() { PendingAutoEvents = [-1] },
+                new() { PendingAutoEvents = [38, 38] },
+            ];
+            foreach (SaveState state in invalidStates)
+            {
+                Assert.False(SaveCodec.TryToBytes(state, out byte[] bytes, out string error));
+                Assert.Empty(bytes);
+                Assert.NotEmpty(error);
+                for (int i = 0; i < 2; i++)
+                {
+                    if (staged)
+                    {
+                        var transaction = new SaveBatchTransaction();
+                        Assert.Throws<IOException>(() => transaction.StageSave(path, state));
+                        transaction.Commit();
+                    }
+                    else
+                    {
+                        Assert.Throws<IOException>(() => SaveCodec.Write(path, state));
+                    }
+                    Assert.Equal(hits, SaveCodec.VerifiedWriteRotationHits);
+                    Assert.Equal(primary, File.ReadAllBytes(path));
+                    Assert.Equal(backup, File.ReadAllBytes(path + ".bak"));
+                    Assert.Equal(2, Directory.GetFiles(tmp).Length);
+                }
+            }
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void LegacyTimingDefaultsAreValidatedAndSerializedWithoutChangingTheCaller()
+    {
+        var state = new SaveState { PlayFrames = -5, Audio = [new() { Tempo = 0 }] };
+        Assert.True(SaveCodec.TryToBytes(state, out byte[] bytes, out string error), error);
+        using var document = System.Text.Json.JsonDocument.Parse(bytes);
+        Assert.Equal(0, document.RootElement.GetProperty("play_frames").GetInt64());
+        Assert.Equal(100, document.RootElement.GetProperty("audio")[0].GetProperty("tempo").GetInt32());
+        Assert.Equal(-5, state.PlayFrames);
+        Assert.Equal(0, state.Audio[0].Tempo);
+    }
+
+    [Fact]
+    public void PendingAutoEventsMustBeUniqueNonnegativeAndBoundedOnLoad()
+    {
+        var state = new SaveState { PendingAutoEvents = [0, 38] };
+        Assert.Equal(state.PendingAutoEvents, SaveCodec.FromBytes(SaveCodec.ToBytes(state))!.PendingAutoEvents);
+        state.PendingAutoEvents = [0, -1];
+        Assert.Null(SaveCodec.FromJson(SaveCodec.ToJson(state)));
+        state.PendingAutoEvents = [38, 38];
+        Assert.Null(SaveCodec.FromJson(SaveCodec.ToJson(state)));
+        state.PendingAutoEvents.Clear();
+        for (int id = 0; id < WolfDataLoader.MaxCommonEvents; id++) state.PendingAutoEvents.Add(id);
+        Assert.True(SaveCodec.Validate(state));
+        state.PendingAutoEvents.Add(WolfDataLoader.MaxCommonEvents);
+        Assert.Null(SaveCodec.FromJson(SaveCodec.ToJson(state)));
+    }
+
     [Fact]
     public void SaveCodec_WriteSerialized_HitsVerifiedStampFastPath_AndRefusesCorruptBakOverwrite()
     {
@@ -2200,40 +2285,88 @@ public sealed class SaveAndVmSecurityTests
             string slot5Path = store.SlotSavePath(5);
             SaveCodec.Write(slot5Path, new SaveState { MapId = 1005, MapFile = "SampleMapA.mps", PlayFrames = 1 });
 
+            const int workers = 4, iterations = 40, markerIndex = 10;
+            int writes = 0, confirmedWrites = 0, deletes = 0, missingDeletes = 0;
+            int reads = 0, missingReads = 0, ioErrors = 0;
+            void WriteMarker(int marker)
+            {
+                store.HandleSaveLoad(new SaveOp
+                {
+                    Opcode = 222,
+                    File = new SaveTarget(5),
+                    Address = Magic.VarBase + markerIndex,
+                    Value = marker,
+                }, 0, _ => { }, _ => { }, (_, _) => false);
+                // Opcode 222 returns null on both success and failure. Errors go to the view.
+                Assert.Empty(view.LastStatus);
+            }
+
             var tasks = new List<Task>();
-            for (int t = 0; t < 4; t++)
+            for (int t = 0; t < workers; t++)
             {
                 int worker = t;
                 tasks.Add(Task.Run(() =>
                 {
-                    for (int i = 0; i < 40; i++)
+                    for (int i = 0; i < iterations; i++)
                     {
+                        int marker = 0;
                         if ((worker + i) % 3 == 0)
                         {
-                            store.DeleteSlot(5);
+                            if (store.DeleteSlot(5)) Interlocked.Increment(ref deletes);
+                            else Interlocked.Increment(ref missingDeletes);
+                            Assert.Empty(view.LastStatus);
                         }
                         else
                         {
-                            store.HandleSaveLoad(
-                                new SaveOp
-                                {
-                                    Opcode = 222,
-                                    File = new SaveTarget(5),
-                                    Address = Magic.VarBase + 10,
-                                    Value = worker * 1000 + i,
-                                },
-                                i,
-                                _ => { },
-                                _ => { },
-                                (_, _) => false);
+                            marker = worker * iterations + i + 1;
+                            WriteMarker(marker);
+                            Interlocked.Increment(ref writes);
+                        }
+
+                        SaveReadResult read = SaveCodec.ReadWithSource(slot5Path);
+                        switch (read.Status)
+                        {
+                            case SaveReadStatus.Ok:
+                                Assert.Equal(SaveSlotSource.Main, read.Source);
+                                Assert.NotNull(read.State);
+                                int actual = read.State.Vars[markerIndex];
+                                Assert.InRange(actual, 1, workers * iterations);
+                                Interlocked.Increment(ref reads);
+                                // A competing write or delete can win the race to the next read.
+                                if (actual == marker) Interlocked.Increment(ref confirmedWrites);
+                                break;
+                            case SaveReadStatus.NotFound:
+                                Interlocked.Increment(ref missingReads);
+                                break;
+                            case SaveReadStatus.IoError:
+                                Interlocked.Increment(ref ioErrors);
+                                break;
+                            default:
+                                Assert.Fail($"Unexpected concurrent read status {read.Status}");
+                                break;
                         }
                     }
                 }));
             }
 
             await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.Equal(workers * iterations, writes + deletes + missingDeletes);
+            Assert.Equal(workers * iterations, reads + missingReads + ioErrors);
+            Assert.InRange(confirmedWrites, 1, writes);
+            Assert.True(deletes > 0);
+            Assert.True(reads > 0);
+            Assert.True(ioErrors < reads);
+
+            const int finalMarker = 987654;
+            WriteMarker(finalMarker);
+            Assert.True(File.Exists(slot5Path));
+            SaveState? primary = SaveCodec.FromBytes(File.ReadAllBytes(slot5Path));
+            Assert.NotNull(primary);
+            Assert.Equal(finalMarker, primary.Vars[markerIndex]);
             SaveReadResult finalRead = SaveCodec.ReadWithSource(slot5Path);
-            Assert.True(finalRead.Status is SaveReadStatus.Ok or SaveReadStatus.NotFound, finalRead.Error);
+            Assert.Equal(SaveReadStatus.Ok, finalRead.Status);
+            Assert.Equal(SaveSlotSource.Main, finalRead.Source);
+            Assert.Equal(finalMarker, finalRead.State!.Vars[markerIndex]);
         }
         finally
         {
@@ -2303,6 +2436,7 @@ public sealed class SaveAndVmSecurityTests
                 Texts = new List<SavedDbTextCell> { new() { Container = 0, Type = 1, Row = 2, Column = 4, Value = "orig" } },
             },
             Part1BitmapWords = [0x1111u, 0x2222u],
+            PendingAutoEvents = [38],
             LossManifest = new SaveLossManifest
             {
                 Categories = new List<string> { "cat" },
@@ -2345,6 +2479,7 @@ public sealed class SaveAndVmSecurityTests
         clone.DbOverlays.Nums[0].Value = 999;
         clone.DbOverlays.Texts[0].Value = "mutated";
         clone.Part1BitmapWords![0] = 0xDEADu;
+        clone.PendingAutoEvents![0] = 71;
         clone.LossManifest!.Categories[0] = "mut";
         clone.LossManifest.Details[0] = "mut_det";
         clone.InputState!.AutoKeysTtl = 9;
@@ -2374,6 +2509,7 @@ public sealed class SaveAndVmSecurityTests
         Assert.Equal(42, original.DbOverlays.Nums[0].Value);
         Assert.Equal("orig", original.DbOverlays.Texts[0].Value);
         Assert.Equal(0x1111u, original.Part1BitmapWords![0]);
+        Assert.Equal(38, original.PendingAutoEvents![0]);
         Assert.Equal("cat", original.LossManifest!.Categories[0]);
         Assert.Equal("det", original.LossManifest.Details[0]);
         Assert.Equal(4, original.InputState!.AutoKeysTtl);

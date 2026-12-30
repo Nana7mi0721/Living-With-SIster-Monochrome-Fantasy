@@ -345,6 +345,24 @@ public sealed class SaveState
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public SavedInputState? InputState { get; set; }
 
+    [JsonPropertyName("pending_auto_events")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<int>? PendingAutoEvents { get; set; }
+
+    // Match the loader's legacy timing defaults without mutating the caller or stripping
+    // transient pictures and audio before the load audit can account for them.
+    internal SaveState WithLegacyTimingDefaults()
+    {
+        if (Audio is not { Count: <= SaveCodec.MaxAudio } || Audio.Exists(a => a == null)) return this;
+        if (PlayFrames >= 0 && !Audio.Exists(a => a.Tempo == 0)) return this;
+        var copy = (SaveState)MemberwiseClone();
+        copy.PlayFrames = Math.Max(0, PlayFrames);
+        copy.Audio = CloneAudioList(Audio);
+        foreach (var track in copy.Audio)
+            if (track.Tempo == 0) track.Tempo = 100;
+        return copy;
+    }
+
     /// <summary>
     /// Deep-copies all mutable collections and nested objects so post-load normalization
     /// and runtime mutations never pollute cached slot snapshots.
@@ -371,6 +389,7 @@ public sealed class SaveState
             }
             : null;
         copy.DbOverlays = CloneDbOverlays(DbOverlays);
+        copy.PendingAutoEvents = PendingAutoEvents == null ? null : new List<int>(PendingAutoEvents);
         copy.Part1BitmapWords = Part1BitmapWords != null ? (uint[])Part1BitmapWords.Clone() : null;
         copy.LossManifest = LossManifest != null
             ? new SaveLossManifest
@@ -742,19 +761,19 @@ public static class SaveCodec
     /// </summary>
     internal static bool Validate(SaveState state, bool checkSurrogates)
     {
-        if (state == null) return false;
-        if (state.Schema != SaveState.SchemaName) return false;
-        if (state.SchemaVersion < 1 || state.SchemaVersion > SaveState.SchemaVersionNumber) return false;
+        if (!ValidateLoadShape(state)) return false;
         if (checkSurrogates && HasLoneSurrogates(state)) return false;
         if (!ValidVars(state.Vars, state.StrVars)) return false;
         if (!ValidVars(state.SysVars, state.SysStrVars)) return false;
         if (!ValidBanks(state.SelfVars) || !ValidBanks(state.CommonSelf)) return false;
-        if (state.Instances.Count > MaxInstances) return false;
-        if (state.MapEvents.Count > MaxInstances) return false;
         if (state.PlayFrames < 0 || state.PlayFrames > int.MaxValue) return false;
-        if (state.MapId < 0) return false;
-        if (state.MapFile.Length > 260 || state.SavedAt.Length > 64) return false;
-        if (!IsSafeAssetPath(state.MapFile)) return false;
+        if (state.PendingAutoEvents is { Count: > 0 } pending)
+        {
+            if (pending.Count > WolfDataLoader.MaxCommonEvents) return false;
+            var ids = new HashSet<int>();
+            foreach (int id in pending)
+                if (id < 0 || !ids.Add(id)) return false;
+        }
 
         var byId = new Dictionary<int, SavedInstance>(state.Instances.Count);
         foreach (var inst in state.Instances)
@@ -805,7 +824,7 @@ public static class SaveCodec
         var slots = new HashSet<int>();
         foreach (var pic in state.Pictures)
         {
-            if (pic == null) return false;
+            if (pic == null || pic.File == null || pic.Text == null || pic.Args == null) return false;
             if (!slots.Add(pic.Number)) return false;
             if (pic.Kind is < 0 or > 255) return false;
             if (pic.Action is < 0 or > 4) return false;
@@ -833,7 +852,7 @@ public static class SaveCodec
         var audioChannels = new HashSet<int>();
         foreach (var audio in state.Audio)
         {
-            if (audio == null) return false;
+            if (audio == null || audio.File == null) return false;
             if (audio.Channel is < 0 or > 2 || !audioChannels.Add(audio.Channel)) return false;
             if (audio.File.Length > 260 || !IsSafeAssetPath(audio.File)) return false;
             if (audio.Volume is < 0 or > 200) return false;
@@ -844,7 +863,7 @@ public static class SaveCodec
         if (state.Dialogue != null)
         {
             if (state.Dialogue.Message is { Length: > MaxDialogue }) return false;
-            if (state.Dialogue.Choices.Count > 64) return false;
+            if (state.Dialogue.Choices == null || state.Dialogue.Choices.Count > 64) return false;
             foreach (string choice in state.Dialogue.Choices)
             {
                 if (choice == null || choice.Length > MaxDialogue) return false;
@@ -852,6 +871,7 @@ public static class SaveCodec
         }
         if (state.DbOverlays != null)
         {
+            if (state.DbOverlays.RowCounts == null || state.DbOverlays.Nums == null || state.DbOverlays.Texts == null) return false;
             if (state.DbOverlays.RowCounts.Count > 4096) return false;
             if (state.DbOverlays.Nums.Count > 100_000 || state.DbOverlays.Texts.Count > 100_000) return false;
             foreach (var rc in state.DbOverlays.RowCounts)
@@ -993,7 +1013,7 @@ public static class SaveCodec
         if (inst.Page < -1) return false;
         if (inst.Kind is not ("ce" or "map")) return false;
         if (inst.SelfPolicy is int sp && sp is < 0 or > 2) return false;
-        if (inst.Loops.Count > 64) return false;
+        if (inst.Loops == null || inst.Loops.Count > 64) return false;
         foreach (var loop in inst.Loops)
         {
             if (loop == null || loop.Block < 0) return false;
@@ -1235,8 +1255,7 @@ public static class SaveCodec
         }
     }
 
-    /// <summary>Serialize strict UTF-8 within <see cref="MaxSaveBytes"/>, rejecting lone
-    /// surrogates and oversized payloads without unbounded buffering.</summary>
+    /// <summary>Validate before producing bytes eligible for staging or verified backup rotation.</summary>
     public static bool TryToBytes(SaveState? state, out byte[] bytes, out string error)
     {
         bytes = Array.Empty<byte>();
@@ -1248,6 +1267,12 @@ public static class SaveCodec
         if (HasLoneSurrogates(state))
         {
             error = "save state contains invalid lone UTF-16 surrogate";
+            return false;
+        }
+        state = state.WithLegacyTimingDefaults();
+        if (!Validate(state, checkSurrogates: false))
+        {
+            error = "save state failed schema or semantic validation";
             return false;
         }
         return TryToBytesValidated(state, out bytes, out error);

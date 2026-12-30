@@ -131,6 +131,34 @@ public sealed class SaveCompatibilityTests
         Assert.Equal(0, imported.State.Vars[0]);
     }
 
+    [Theory]
+    [InlineData("{\"1425\":5}", 5)]
+    [InlineData("{\"1425\":0}", 0)]
+    [InlineData("{}", 1)]
+    public void HboxBundleUsesSlotProgressOnlyForMissingSystemEntries(string variables, int expected)
+    {
+        var adapter = SaveFormatRegistry.HboxRmmv;
+        SaveImportResult system = adapter.ImportCommonJson(
+            $"{{\"gameVariables\":{variables}}}", new SaveImportContext { IsSystem = true });
+        Assert.True(system.Ok, system.Error);
+        SaveImportResult slot = adapter.ImportSlotJson(HboxRmmvSaveAdapter.BuildSlotJson(SampleState(1)),
+            new SaveImportContext { CommonVariables = new Dictionary<int, int> { [1425] = 1, [1426] = 7 } });
+        Assert.True(slot.Ok, slot.Error);
+
+        string bundle = HboxRmmvSaveAdapter.BuildLocalStorageBundleJson(
+            new Dictionary<int, SaveState> { [1] = slot.State! }, system.State, out int count);
+        Assert.Equal(1, count);
+        Assert.True(HboxRmmvSaveAdapter.TryParseBundle(bundle, out var slots, out string? common));
+        Assert.True(slots.ContainsKey(1));
+        Assert.NotNull(common);
+        string? json = LzStringCodec.DecompressFromBase64(common);
+        Assert.NotNull(json);
+        Assert.True(HboxVariableMap.TryParseCommonVariables(json, out var progress, out _));
+        Assert.Equal(expected, progress[1425]);
+        Assert.Equal(7, progress[1426]);
+        Assert.Equal(0, progress[1427]);
+    }
+
     [Fact]
     public void HboxImport_MapFileMatchesCanonicalRuntimeSaveFormat()
     {
@@ -457,6 +485,117 @@ public sealed class SaveCompatibilityTests
         }
 
         Assert.Equal(raw, File.ReadAllBytes(hboxPath));
+    }
+
+    [Fact]
+    public void SyntheticSaveMatrixPreservesMappedProgressAcrossEveryNativeBridge()
+    {
+        ISaveFormatAdapter[] formats =
+        [
+            SaveFormatRegistry.NativeJson, SaveFormatRegistry.SteamWolf, SaveFormatRegistry.DlsiteWolf,
+            SaveFormatRegistry.HboxRmmv, SaveFormatRegistry.R24Wsv
+        ];
+        var seed = new SaveState
+        {
+            MapId = 1006, MapFile = "SampleMapB.mps", LeaderX = 13, LeaderY = 27, Facing = 6,
+            PlayFrames = 7380, SavedAt = "2026-12-21T00:00:01Z",
+            Vars = new List<int>(new int[WolfIds.VarPollMax]),
+            StrVars = ["hero", "旅の記録"],
+            SysVars = [1, 8, 2000, 413, 227],
+            CommonSelf = [new() { Id = 42, NumMap = new() { [603] = 93 } }],
+        };
+        seed.Vars[WolfIds.VarDay] = 23;
+        seed.Vars[7] = 12345;
+        seed.Vars[503] = 3;
+        seed.Vars[550] = 5;
+        seed.Vars[626] = 8;
+        seed.Vars[548] = 17;
+
+        int executedCombinations = 0;
+        foreach (ISaveFormatAdapter source in formats)
+        {
+            SaveState imported = ConvertSyntheticSlot(seed, source, isSource: true);
+            SaveState native = ConvertSyntheticSlot(imported, SaveFormatRegistry.NativeJson);
+            foreach (ISaveFormatAdapter target in formats)
+            {
+                SaveState result = ConvertSyntheticSlot(native, target);
+                bool nativeOnly = source == SaveFormatRegistry.NativeJson && target == SaveFormatRegistry.NativeJson;
+                bool viaHbox = source == SaveFormatRegistry.HboxRmmv || target == SaveFormatRegistry.HboxRmmv;
+                Assert.Equal(nativeOnly ? (1006, "SampleMapB.mps", 13, 27, 6) : (1005, "SampleMapA.mps", 0, 0, 2),
+                    (result.MapId, result.MapFile, result.LeaderX, result.LeaderY, result.Facing));
+                Assert.Equal(7380, result.PlayFrames);
+                Assert.Equal(23, result.Vars[WolfIds.VarDay]);
+                Assert.Equal(12345, result.Vars[7]);
+                Assert.Equal((3, 5, 8), (result.Vars[503], result.Vars[550], result.Vars[626]));
+                Assert.Equal(viaHbox ? 0 : 17, result.Vars[548]);
+                Assert.Equal(viaHbox ? "" : "旅の記録", result.StrVars.ElementAtOrDefault(1) ?? "");
+                Assert.Equal(viaHbox ? (512, 240) : (413, 227),
+                    (result.SysVars[WolfIds.SysChoiceAnchorX], result.SysVars[WolfIds.SysChoiceAnchorY]));
+                if (viaHbox) Assert.Empty(result.CommonSelf);
+                else Assert.Equal(93, Assert.Single(result.CommonSelf, bank => bank.Id == 42).ExpandNums()[603]);
+                if (source == SaveFormatRegistry.HboxRmmv && (target == source || target == SaveFormatRegistry.NativeJson))
+                {
+                    var shared = HboxRmmvSaveAdapter.CollectCommonOverrides(new Dictionary<int, SaveState> { [1] = result });
+                    Assert.Equal(9, shared[1425]);
+                }
+                executedCombinations++;
+            }
+        }
+        Assert.True(executedCombinations > 0);
+        Assert.Equal(25, executedCombinations);
+    }
+
+    private static SaveState ConvertSyntheticSlot(SaveState input, ISaveFormatAdapter adapter, bool isSource = false)
+    {
+        SaveExportResult exported = adapter.Export(input, new SaveExportContext { SlotNumber = 1 });
+        Assert.True(exported.Ok, exported.Error);
+        byte[] payload = exported.Payload;
+        if (isSource && adapter == SaveFormatRegistry.R24Wsv)
+        {
+            // Unity runtime keys outside the WOLF variable banks have no native equivalent.
+            payload = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(payload) + "\nn 7000001 99\n");
+        }
+        var (detected, probe) = SaveFormatRegistry.Probe(payload);
+        Assert.Equal(SaveMatch.Exact, probe.Match);
+        Assert.Same(adapter, detected);
+        SaveImportResult imported = adapter.Import(payload, new SaveImportContext
+        {
+            SlotIndex = 1,
+            CommonVariables = isSource && adapter == SaveFormatRegistry.HboxRmmv
+                ? new Dictionary<int, int> { [1425] = 9 } : null,
+        });
+        Assert.True(imported.Ok, imported.Error);
+        SaveState state = Assert.IsType<SaveState>(imported.State);
+        Assert.Equal(SaveState.SchemaVersionNumber, state.SchemaVersion);
+        Assert.Equal(imported.Losses.Categories, state.LossManifest?.Categories ?? []);
+        switch (adapter.FormatId)
+        {
+            case SaveFormatIds.NativeJson:
+                Assert.Equal(input.SourceFormat ?? SaveFormatIds.NativeJson, state.SourceFormat);
+                Assert.Equal(input.LossManifest?.Categories ?? [], imported.Losses.Categories);
+                Assert.Equal(input.LossManifest?.Details ?? [], imported.Losses.Details);
+                Assert.Equal(input.OpaquePayloadBase64, state.OpaquePayloadBase64);
+                break;
+            case SaveFormatIds.SteamWolf:
+            case SaveFormatIds.DlsiteWolf:
+                Assert.Contains("map_position", imported.Losses.Categories);
+                Assert.Contains("event_instances", imported.Losses.Categories);
+                Assert.Contains("sys_vars_tail", imported.Losses.Categories);
+                Assert.DoesNotContain("string_vars", imported.Losses.Categories);
+                break;
+            case SaveFormatIds.HboxRmmv:
+                Assert.Contains("string_vars", exported.Losses.Categories);
+                Assert.Contains("map_position", imported.Losses.Categories);
+                Assert.Contains("hbox_switches", imported.Losses.Categories);
+                Assert.Contains("hbox_vars_unmapped", imported.Losses.Categories);
+                Assert.Contains("string_vars", imported.Losses.Categories);
+                break;
+            case SaveFormatIds.R24Wsv:
+                if (isSource) Assert.Equal(["r24_runtime_vars"], imported.Losses.Categories);
+                else Assert.Empty(imported.Losses.Categories);
+                break;
+        }
+        return state;
     }
 
     [Fact]
