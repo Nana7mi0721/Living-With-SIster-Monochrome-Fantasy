@@ -6,6 +6,7 @@ using System.Text.Json.Serialization;
 namespace Lwsmf.Core;
 
 [JsonSerializable(typeof(SaveState))]
+[JsonSerializable(typeof(SaveBatchTransaction.SaveBatchJournal))]
 [JsonSerializable(typeof(SaveLossManifest))]
 [JsonSerializable(typeof(SaveProbeOutputDto))]
 [JsonSerializable(typeof(SaveSlotSummaryDto))]

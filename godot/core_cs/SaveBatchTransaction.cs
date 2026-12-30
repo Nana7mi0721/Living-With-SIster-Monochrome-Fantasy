@@ -3,35 +3,64 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 
 namespace Lwsmf.Core;
 
-/// <summary>
-/// Stages a multi-file save batch to <c>.stage.&lt;guid&gt;</c> files, swaps targets atomically,
-/// and rolls back committed files in reverse order if any step fails.
-/// </summary>
+/// <summary>Stages save replacements with a durable undo journal and a single commit decision.</summary>
 internal sealed class SaveBatchTransaction
 {
-    private sealed class StagedEntry
+    private sealed record PendingWrite(string TargetPath, byte[] Bytes, bool RotateBackup);
+
+    internal sealed class StagedEntry
     {
         public required string TargetPath { get; init; }
-        public required byte[] Bytes { get; init; }
         public required string StagePath { get; init; }
         public required string BackupPath { get; init; }
-        public bool HasBackup { get; set; }
-        public bool Committed { get; set; }
-        public bool RollbackFailed { get; set; }
-        public bool RotateBackup { get; set; }
+        [JsonRequired] public bool HasBackup { get; set; }
+
+        internal byte[] Bytes { get; init; } = [];
+        internal bool Committed { get; set; }
+    }
+
+    internal sealed class SaveBatchJournal
+    {
+        public required int Version { get; init; }
+        public required int Pid { get; init; }
+        public required long CreatedUnixMs { get; init; }
+        public required string TransactionId { get; init; }
+        public required List<StagedEntry> Entries { get; init; }
+
+        internal string Suffix => FormattableString.Invariant($"{Pid}.{CreatedUnixMs}.{TransactionId}");
+        internal string Marker => Path.Combine(Path.GetDirectoryName(Entries[0].TargetPath)!, CommitPrefix + Suffix);
+
+        internal string[] LogPaths() => Entries.Select(e => Path.GetDirectoryName(e.TargetPath)!)
+            .Distinct(AtomicFileIo.PathComparer)
+            .Select((dir, i) => Path.Combine(dir, (i == 0 ? LogPrefix : PeerPrefix) + Suffix))
+            .ToArray();
+
+        internal void Add(string target, byte[] bytes) => Entries.Add(new StagedEntry
+        {
+            TargetPath = target,
+            StagePath = $"{target}.stage.{Suffix}",
+            BackupPath = $"{target}.txbak.{Suffix}",
+            Bytes = bytes,
+        });
     }
 
     internal const string RollbackFailedSuffix = ".rollback_failed";
+    private const string LogPrefix = "savebatch.txlog.";
+    private const string PeerPrefix = "savebatch.txpeer.";
+    private const string CommitPrefix = "savebatch.txcommit.";
+    private const int JournalVersion = 1;
+    private const int MaxJournalBytes = 1024 * 1024;
+    private const int MaxEntries = 1024;
     private static readonly TimeSpan StaleArtifactMinAge = TimeSpan.FromMinutes(5);
     private static readonly int[] RetryDelaysMs = [15, 45, 75];
-    private readonly int _pid = Environment.ProcessId;
-    private readonly long _createdUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-    private readonly string _txId = Guid.NewGuid().ToString("N");
-    private readonly List<StagedEntry> _entries = new();
+    private readonly List<PendingWrite> _entries = [];
     private readonly Dictionary<string, int> _indexByPath = new(AtomicFileIo.PathComparer);
 
     /// <summary>Stage a save slot or system JSON write along with its valid-slot <c>.bak</c> rotation.</summary>
@@ -53,215 +82,436 @@ internal sealed class SaveBatchTransaction
         {
             throw new IOException($"save JSON size out of bounds ({payload.Length} bytes, max {SaveCodec.MaxSaveBytes})");
         }
-        string fullPath = Path.GetFullPath(path);
-        StagedEntry entry = StageBytesCore(fullPath, payload);
-        entry.RotateBackup = true;
+        StageBytesCore(path, payload, rotateBackup: true);
     }
 
     /// <summary>Stage raw bytes for atomic replacement as part of this transaction.</summary>
-    public void StageBytes(string path, byte[] bytes) => _ = StageBytesCore(path, bytes);
+    public void StageBytes(string path, byte[] bytes) => StageBytesCore(path, bytes, rotateBackup: false);
 
-    private StagedEntry StageBytesCore(string path, byte[] bytes)
+    private void StageBytesCore(string path, byte[] bytes, bool rotateBackup)
     {
         if (string.IsNullOrWhiteSpace(path)) throw new ArgumentException("Target path cannot be empty.", nameof(path));
         ArgumentNullException.ThrowIfNull(bytes);
         string fullPath = Path.GetFullPath(path);
-        var entry = CreateEntry(fullPath, bytes);
-        if (_indexByPath.TryGetValue(fullPath, out int existingIndex))
-        {
-            _entries[existingIndex] = entry;
-        }
+        var write = new PendingWrite(fullPath, bytes, rotateBackup);
+        if (_indexByPath.TryAdd(fullPath, _entries.Count))
+            _entries.Add(write);
         else
-        {
-            _indexByPath[fullPath] = _entries.Count;
-            _entries.Add(entry);
-        }
-        return entry;
+            _entries[_indexByPath[fullPath]] = write;
     }
 
-    private StagedEntry CreateEntry(string fullPath, byte[] bytes) => new()
-    {
-        TargetPath = fullPath,
-        Bytes = bytes,
-        StagePath = $"{fullPath}.stage.{_pid}.{_createdUnixMs}.{_txId}",
-        BackupPath = $"{fullPath}.txbak.{_pid}.{_createdUnixMs}.{_txId}",
-    };
-
-    /// <summary>Write all staged files, commit them atomically, and roll back in reverse on any failure.</summary>
     public void Commit(Action<string>? invalidateCache = null, Action<string>? onBeforeCommit = null)
     {
         if (_entries.Count == 0) return;
 
-        var targetPaths = new List<string>(_entries.Count * 2);
-        for (int i = 0; i < _entries.Count; i++)
+        // Recovery can need different stripes. Finish it before acquiring the new batch's sorted lock set.
+        string[] directories = _entries.Select(e => Path.GetDirectoryName(e.TargetPath)!)
+            .Distinct(AtomicFileIo.PathComparer).ToArray();
+        foreach (string dir in directories)
         {
-            targetPaths.Add(_entries[i].TargetPath);
-            if (_entries[i].RotateBackup)
-                targetPaths.Add(_entries[i].TargetPath + ".bak");
+            RejectLinkedDirectories(dir);
+            if (Directory.Exists(dir) && !RecoverPendingTransactions(dir, invalidateCache))
+                throw new IOException("Cannot start a save batch while recovery is incomplete.");
         }
 
-        bool committedAll = false;
-        var txEntries = new List<StagedEntry>(_entries.Count * 2);
-        using var lockScope = AtomicFileIo.AcquirePathLocks(targetPaths);
+        var targets = new List<string>(directories);
+        foreach (PendingWrite write in _entries)
+        {
+            targets.Add(write.TargetPath);
+            if (write.RotateBackup) targets.Add(write.TargetPath + ".bak");
+        }
+        using var locks = AtomicFileIo.AcquirePathLocks(targets);
+        foreach (string dir in directories)
+        {
+            if (Directory.Exists(dir) && JournalFiles(dir).Any())
+                throw new IOException("Another save batch is pending in the save directory.");
+        }
+
+        SaveBatchJournal journal = SnapshotWrites();
+        string[] logs = journal.LogPaths();
         try
         {
-            // Snapshot valid .bak rotations inside the commit lock so concurrent writers cannot
-            // cause a stale backup snapshot taken during staging to overwrite a newer slot.
-            for (int i = 0; i < _entries.Count; i++)
+            foreach (StagedEntry entry in journal.Entries)
             {
-                StagedEntry entry = _entries[i];
-                if (entry.RotateBackup)
-                {
-                    string bakPath = entry.TargetPath + ".bak";
-                    EnsureSafeSavePath(bakPath, entry.TargetPath);
-                    if (!_indexByPath.ContainsKey(bakPath) && File.Exists(entry.TargetPath))
-                    {
-                        EnsureSafeSavePath(entry.TargetPath, entry.TargetPath);
-                        byte[]? currentBytes = SaveCodec.TryReadBytes(entry.TargetPath);
-                        if (currentBytes != null && SaveCodec.FromUtf8Bytes(currentBytes, stripBom: true) != null)
-                        {
-                            txEntries.Add(CreateEntry(bakPath, currentBytes));
-                        }
-                    }
-                }
-                EnsureSafeSavePath(entry.TargetPath, entry.TargetPath);
-                txEntries.Add(entry);
-            }
-
-            // Write staged payloads and flush rollback backups before touching any live target
-            // so the commit phase performs a single atomic replace per file without a missing-target window.
-            for (int i = 0; i < txEntries.Count; i++)
-            {
-                StagedEntry entry = txEntries[i];
-                string? dir = Path.GetDirectoryName(entry.TargetPath);
-                if (!string.IsNullOrEmpty(dir))
-                {
-                    Directory.CreateDirectory(dir);
-                }
-                EnsureSafeSavePath(entry.TargetPath, entry.TargetPath);
-                EnsureSafeSavePath(entry.StagePath, entry.TargetPath);
-                EnsureSafeSavePath(entry.BackupPath, entry.TargetPath);
-                using (var stream = new FileStream(entry.StagePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                {
-                    stream.Write(entry.Bytes, 0, entry.Bytes.Length);
-                    stream.Flush(flushToDisk: true);
-                }
-                if (File.Exists(entry.TargetPath))
+                Directory.CreateDirectory(Path.GetDirectoryName(entry.TargetPath)!);
+                ValidateEntry(entry, journal.Suffix);
+                WriteAndFlush(entry.StagePath, entry.Bytes);
+                if (FilePresent(entry.TargetPath))
                 {
                     CopyFileAndFlush(entry.TargetPath, entry.BackupPath);
                     entry.HasBackup = true;
                 }
             }
 
-            for (int i = 0; i < txEntries.Count; i++)
+            byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(journal, LwsmfJsonContext.Default.SaveBatchJournal);
+            if (bytes.Length > MaxJournalBytes) throw new IOException("Save batch journal too large.");
+
+            // Publish the anchor last. No target may change until every directory has a durable copy.
+            for (int i = logs.Length - 1; i >= 0; i--)
             {
-                StagedEntry entry = txEntries[i];
+                AtomicFileIo.FsyncParentDirectory(logs[i]);
+                Publish(logs[i], bytes);
+                AtomicFileIo.FsyncParentDirectory(logs[i]);
+            }
+
+            foreach (StagedEntry entry in journal.Entries)
+            {
                 onBeforeCommit?.Invoke(entry.TargetPath);
-                EnsureSafeSavePath(entry.TargetPath, entry.TargetPath);
-                EnsureSafeSavePath(entry.StagePath, entry.TargetPath);
-                AtomicFileIo.MoveWithRetry(entry.StagePath, entry.TargetPath);
-                entry.Committed = true;
-                AtomicFileIo.FsyncParentDirectory(entry.TargetPath);
+                ApplyStage(entry);
                 invalidateCache?.Invoke(entry.TargetPath);
             }
-            committedAll = true;
+            Publish(journal.Marker, "1"u8);
         }
         catch (Exception commitEx)
         {
-            List<Exception>? rollbackErrors = Rollback(txEntries, invalidateCache);
-            if (rollbackErrors is { Count: > 0 })
+            List<Exception> errors = Rollback(journal, invalidateCache, recovering: false);
+            if (errors.Count == 0)
             {
-                var all = new List<Exception>(1 + rollbackErrors.Count) { commitEx };
-                all.AddRange(rollbackErrors);
-                throw new IOException(
-                    $"{commitEx.Message} (rollback failed for {rollbackErrors.Count} file(s): {rollbackErrors[0].Message})",
-                    new AggregateException(all));
+                FinishRollback(journal, logs);
+                throw;
             }
-            throw;
+
+            foreach (StagedEntry entry in journal.Entries)
+                AtomicFileIo.TryDelete(entry.StagePath);
+            errors.Insert(0, commitEx);
+            throw new IOException(
+                $"{commitEx.Message} (rollback failed with {errors.Count - 1} error(s): {errors[1].Message})",
+                new AggregateException(errors));
+        }
+
+        // Once the marker is published, a cleanup failure must never trigger rollback.
+        AtomicFileIo.FsyncParentDirectory(journal.Marker);
+        FinishCommit(journal, logs);
+    }
+
+    private SaveBatchJournal SnapshotWrites()
+    {
+        var journal = new SaveBatchJournal
+        {
+            Version = JournalVersion,
+            Pid = Environment.ProcessId,
+            CreatedUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            TransactionId = Guid.NewGuid().ToString("N"),
+            Entries = [],
+        };
+        // Snapshot valid .bak rotations inside the same locks as the live slots.
+        foreach (PendingWrite write in _entries)
+        {
+            EnsureSafeSavePath(write.TargetPath, write.TargetPath);
+            if (write.RotateBackup)
+            {
+                string bakPath = write.TargetPath + ".bak";
+                EnsureSafeSavePath(bakPath, write.TargetPath);
+                if (!_indexByPath.ContainsKey(bakPath) && File.Exists(write.TargetPath))
+                {
+                    byte[]? current = SaveCodec.TryReadBytes(write.TargetPath);
+                    if (current != null && SaveCodec.FromUtf8Bytes(current, stripBom: true) != null)
+                        journal.Add(bakPath, current);
+                }
+            }
+            journal.Add(write.TargetPath, write.Bytes);
+        }
+        if (journal.Entries.Count > MaxEntries) throw new IOException("Too many save batch entries.");
+        return journal;
+    }
+
+    private static void WriteAndFlush(string path, ReadOnlySpan<byte> bytes)
+    {
+        using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        stream.Write(bytes);
+        stream.Flush(flushToDisk: true);
+    }
+
+    // AtomicFileIo.WriteBytes would acquire an additional, unordered stripe under the target locks.
+    private static void Publish(string path, ReadOnlySpan<byte> bytes)
+    {
+        string temp = path + ".tmp";
+        EnsureSafeSavePath(path, path);
+        EnsureSafeSavePath(temp, path);
+        try
+        {
+            WriteAndFlush(temp, bytes);
+            AtomicFileIo.MoveWithRetry(temp, path);
         }
         finally
         {
-            for (int i = 0; i < txEntries.Count; i++)
-            {
-                StagedEntry entry = txEntries[i];
-                TryDelete(entry.StagePath);
-                if (committedAll || !entry.RollbackFailed)
-                {
-                    TryDelete(entry.BackupPath);
-                }
-            }
+            AtomicFileIo.TryDelete(temp);
         }
     }
 
-    private static List<Exception>? Rollback(List<StagedEntry> txEntries, Action<string>? invalidateCache)
+    private static void ApplyStage(StagedEntry entry)
     {
-        List<Exception>? errors = null;
-        for (int i = txEntries.Count - 1; i >= 0; i--)
+        EnsureSafeSavePath(entry.TargetPath, entry.TargetPath);
+        EnsureSafeSavePath(entry.StagePath, entry.TargetPath);
+        AtomicFileIo.MoveWithRetry(entry.StagePath, entry.TargetPath);
+        entry.Committed = true;
+        AtomicFileIo.FsyncParentDirectory(entry.TargetPath);
+    }
+
+    private static List<Exception> Rollback(SaveBatchJournal journal, Action<string>? invalidateCache, bool recovering)
+    {
+        var errors = new List<Exception>();
+        for (int i = journal.Entries.Count - 1; i >= 0; i--)
         {
-            StagedEntry entry = txEntries[i];
-            if (!entry.Committed) continue;
+            StagedEntry entry = journal.Entries[i];
+            if (!recovering && !entry.Committed) continue;
+            int before = errors.Count;
             try
             {
+                ValidateEntry(entry, journal.Suffix);
                 if (entry.HasBackup)
                 {
-                    if (File.Exists(entry.BackupPath))
+                    // Keep the undo copy until the whole rollback is durable, including on a second crash.
+                    string backup = entry.BackupPath;
+                    if (!FilePresent(backup))
                     {
-                        AtomicFileIo.MoveWithRetry(entry.BackupPath, entry.TargetPath);
-                        AtomicFileIo.FsyncParentDirectory(entry.TargetPath);
+                        backup += RollbackFailedSuffix;
+                        if (!FilePresent(backup)) throw new IOException("rollback backup missing");
                     }
-                    else
-                    {
-                        entry.RollbackFailed = true;
-                        string label = RedactPathLabel(entry.TargetPath);
-                        string bakLabel = RedactPathLabel(entry.BackupPath);
-                        Console.Error.WriteLine(
-                            $"[SaveBatchTransaction] rollback backup missing for '{label}': '{bakLabel}'");
-                        errors ??= new List<Exception>();
-                        errors.Add(new IOException($"rollback backup missing for '{label}'"));
-                    }
+                    DeleteWithRetry(entry.StagePath);
+                    CopyFileAndFlush(backup, entry.StagePath);
+                    ApplyStage(entry);
                 }
-                else if (File.Exists(entry.TargetPath))
+                else
                 {
                     DeleteWithRetry(entry.TargetPath);
+                    AtomicFileIo.FsyncParentDirectory(entry.TargetPath);
                 }
             }
             catch (Exception ex)
             {
-                entry.RollbackFailed = true;
-                string preservedPath = MarkRollbackFailedBackup(entry.BackupPath);
-                string label = RedactPathLabel(entry.TargetPath);
-                string bakLabel = RedactPathLabel(preservedPath);
-                string safeMessage = RedactErrorMessage(ex.Message, entry);
-                Console.Error.WriteLine(
-                    $"[SaveBatchTransaction] rollback failed for '{label}' (backup preserved at '{bakLabel}'): {safeMessage}");
-                errors ??= new List<Exception>();
-                errors.Add(new IOException($"rollback failed for '{label}': {safeMessage}", ex));
+                errors.Add(RollbackError(entry, ex));
             }
-            invalidateCache?.Invoke(entry.TargetPath);
+            try
+            {
+                invalidateCache?.Invoke(entry.TargetPath);
+            }
+            catch (Exception ex)
+            {
+                errors.Add(RollbackError(entry, ex));
+            }
+            if (errors.Count != before && entry.HasBackup)
+                MarkRollbackFailedBackup(entry.BackupPath);
         }
         return errors;
     }
 
-    private static string MarkRollbackFailedBackup(string backupPath)
+    private static IOException RollbackError(StagedEntry entry, Exception ex)
     {
-        if (string.IsNullOrEmpty(backupPath) || !File.Exists(backupPath)) return backupPath;
+        string message = $"rollback failed for '{RedactPathLabel(entry.TargetPath)}': {RedactErrorMessage(ex.Message, entry)}";
+        Console.Error.WriteLine($"[SaveBatchTransaction] {message}");
+        return new IOException(message, ex);
+    }
+
+    private static void MarkRollbackFailedBackup(string backupPath)
+    {
         string markedPath = backupPath + RollbackFailedSuffix;
         try
         {
-            File.Move(backupPath, markedPath, overwrite: true);
-            return markedPath;
+            EnsureSafeSavePath(backupPath, backupPath);
+            EnsureSafeSavePath(markedPath, backupPath);
+            if (!File.Exists(backupPath) || File.Exists(markedPath)) return;
+            try
+            {
+                File.Move(backupPath, markedPath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // A locked backup may only allow creation of a separate protection marker.
+                WriteAndFlush(markedPath, []);
+            }
+            AtomicFileIo.FsyncParentDirectory(backupPath);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
         {
-            try
+            // The journal still protects the original backup.
+        }
+    }
+
+    private static void FinishRollback(SaveBatchJournal journal, string[] logs)
+    {
+        foreach (StagedEntry entry in journal.Entries)
+            DeleteWithRetry(entry.StagePath);
+        DeleteWithRetry(journal.Marker + ".tmp");
+        // With no commit marker, retire the journal before discarding any undo data.
+        RetireLogs(logs);
+        foreach (StagedEntry entry in journal.Entries)
+            DeleteBackups(entry);
+    }
+
+    private static void FinishCommit(SaveBatchJournal journal, string[] logs)
+    {
+        foreach (StagedEntry entry in journal.Entries)
+            DeleteBackups(entry);
+        // Removing the marker first would make a crash during cleanup look like an aborted batch.
+        RetireLogs(logs);
+        DeleteWithRetry(journal.Marker);
+        AtomicFileIo.FsyncParentDirectory(journal.Marker);
+    }
+
+    private static void DeleteBackups(StagedEntry entry)
+    {
+        DeleteWithRetry(entry.BackupPath);
+        DeleteWithRetry(entry.BackupPath + RollbackFailedSuffix);
+    }
+
+    private static void RetireLogs(string[] logs)
+    {
+        foreach (string log in logs)
+        {
+            DeleteWithRetry(log);
+            AtomicFileIo.FsyncParentDirectory(log);
+        }
+    }
+
+    private static IEnumerable<string> JournalFiles(string dir) =>
+        Directory.EnumerateFiles(dir, "savebatch.tx*").Where(path =>
+        {
+            string name = Path.GetFileName(path);
+            return (name.StartsWith(LogPrefix, AtomicFileIo.PathComparison)
+                || name.StartsWith(PeerPrefix, AtomicFileIo.PathComparison))
+                && !name.EndsWith(".tmp", AtomicFileIo.PathComparison);
+        });
+
+    private static string? SaveDirectory(string directoryOrFile)
+    {
+        if (string.IsNullOrWhiteSpace(directoryOrFile)) return null;
+        string full = Path.GetFullPath(directoryOrFile);
+        return Directory.Exists(full) ? Path.TrimEndingDirectorySeparator(full) : Path.GetDirectoryName(full);
+    }
+
+    /// <summary>Returns false if a dead owner's journal could not be safely resolved.</summary>
+    internal static bool RecoverPendingTransactions(string directoryOrFile, Action<string>? invalidateCache = null)
+    {
+        bool complete = true;
+        try
+        {
+            string? dir = SaveDirectory(directoryOrFile);
+            if (dir == null || !Directory.Exists(dir)) return true;
+            RejectLinkedDirectories(dir);
+            foreach (string path in JournalFiles(dir).ToArray())
             {
-                using var marker = new FileStream(markedPath, FileMode.Create, FileAccess.Write, FileShare.Read);
-                marker.Flush(flushToDisk: true);
+                try
+                {
+                    string name = Path.GetFileName(path);
+                    string suffix = name[(name.StartsWith(LogPrefix, AtomicFileIo.PathComparison)
+                        ? LogPrefix.Length : PeerPrefix.Length)..];
+                    if (!TryParseArtifactPid(suffix, out int pid))
+                        throw new IOException("Invalid journal name.");
+                    if (IsProcessAlive(pid)) continue;
+                    RecoverJournal(path, suffix, invalidateCache);
+                }
+                catch (Exception ex) when (IsRecoveryError(ex))
+                {
+                    complete = false;
+                    Console.Error.WriteLine($"[SaveBatchTransaction] recovery incomplete for '{RedactPathLabel(path)}'");
+                }
             }
-            catch (Exception markerEx) when (markerEx is IOException or UnauthorizedAccessException or NotSupportedException)
+            if (complete) RemoveAbandonedMetadata(dir);
+        }
+        catch (Exception ex) when (IsRecoveryError(ex))
+        {
+            return false;
+        }
+        return complete;
+    }
+
+    private static bool IsRecoveryError(Exception ex) =>
+        ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException or NotSupportedException;
+
+    private static void RecoverJournal(string path, string suffix, Action<string>? invalidateCache)
+    {
+        EnsureSafeSavePath(path, path);
+        byte[] bytes = BoundedFileReader.ReadBytes(path, MaxJournalBytes);
+        SaveBatchJournal? journal = JsonSerializer.Deserialize(bytes, LwsmfJsonContext.Default.SaveBatchJournal);
+        if (journal == null || journal.Version != JournalVersion || journal.Suffix != suffix
+            || !Guid.TryParseExact(journal.TransactionId, "N", out _)
+            || journal.Entries is not { Count: > 0 and <= MaxEntries })
+            throw new IOException("Invalid save batch journal.");
+
+        var targets = new HashSet<string>(AtomicFileIo.PathComparer);
+        foreach (StagedEntry entry in journal.Entries)
+        {
+            if (entry == null || !targets.Add(entry.TargetPath))
+                throw new IOException("Invalid or repeated save batch target.");
+            ValidateEntry(entry, suffix);
+        }
+
+        string[] logs = journal.LogPaths();
+        if (!logs.Contains(path, AtomicFileIo.PathComparer))
+            throw new IOException("Journal outside its transaction directories.");
+        using var locks = AtomicFileIo.AcquirePathLocks(targets.Concat(logs.Select(p => Path.GetDirectoryName(p)!)));
+        if (!FilePresent(path)) return;
+        foreach (string log in logs)
+        {
+            string dir = Path.GetDirectoryName(log)!;
+            RejectLinkedDirectories(dir);
+            if (!Directory.Exists(dir))
+                throw new IOException("A save batch directory is unavailable.");
+        }
+        // Peer copies can outlive an interrupted publication or retirement of the anchor.
+        if (!AtomicFileIo.PathComparer.Equals(path, logs[0]) && !FilePresent(logs[0]))
+        {
+            DeleteWithRetry(path);
+            AtomicFileIo.FsyncParentDirectory(path);
+            return;
+        }
+        // A path in untrusted JSON cannot by itself authorize changes in another directory.
+        foreach (string log in logs)
+        {
+            EnsureSafeSavePath(log, log);
+            if (!bytes.AsSpan().SequenceEqual(BoundedFileReader.ReadBytes(log, MaxJournalBytes)))
+                throw new IOException("Save batch journals disagree.");
+        }
+
+        // Other processes can also discover the same dead owner on startup.
+        using var ownership = RegularFileIo.OpenRead(logs[0], OperatingSystem.IsWindows() ? FileShare.Delete : FileShare.None);
+        EnsureSafeSavePath(journal.Marker, logs[0]);
+        if (FilePresent(journal.Marker))
+        {
+            foreach (StagedEntry entry in journal.Entries)
             {
+                ValidateEntry(entry, suffix);
+                if (FilePresent(entry.StagePath))
+                    ApplyStage(entry);
+                else
+                    RegularFileIo.EnsureRegularFile(entry.TargetPath);
+                try
+                {
+                    invalidateCache?.Invoke(entry.TargetPath);
+                }
+                catch (Exception ex)
+                {
+                    throw new IOException("Save batch cache invalidation failed.", ex);
+                }
             }
-            return backupPath;
+            FinishCommit(journal, logs);
+        }
+        else
+        {
+            if (Rollback(journal, invalidateCache, recovering: true).Count != 0)
+                throw new IOException("Incomplete save batch rollback.");
+            FinishRollback(journal, logs);
+        }
+    }
+
+    private static void RemoveAbandonedMetadata(string dir)
+    {
+        foreach (string path in Directory.EnumerateFiles(dir, "savebatch.tx*"))
+        {
+            string name = Path.GetFileName(path);
+            bool temp = name.EndsWith(".tmp", AtomicFileIo.PathComparison);
+            if (temp) name = name[..^4];
+            string prefix = name.StartsWith(CommitPrefix, AtomicFileIo.PathComparison) ? CommitPrefix
+                : temp && name.StartsWith(LogPrefix, AtomicFileIo.PathComparison) ? LogPrefix
+                : temp && name.StartsWith(PeerPrefix, AtomicFileIo.PathComparison) ? PeerPrefix : "";
+            if (prefix.Length == 0) continue;
+            string suffix = name[prefix.Length..];
+            if (!TryParseArtifactPid(suffix, out int pid) || IsProcessAlive(pid)) continue;
+            if (FilePresent(Path.Combine(dir, LogPrefix + suffix))
+                || FilePresent(Path.Combine(dir, PeerPrefix + suffix))) continue;
+            EnsureSafeSavePath(path, path);
+            DeleteWithRetry(path);
         }
     }
 
@@ -271,10 +521,8 @@ internal sealed class SaveBatchTransaction
     /// </summary>
     public static int CleanupStaleArtifacts(string directoryOrFile)
     {
-        if (string.IsNullOrWhiteSpace(directoryOrFile)) return 0;
-        string? dir = Directory.Exists(directoryOrFile)
-            ? directoryOrFile
-            : Path.GetDirectoryName(directoryOrFile);
+        if (!RecoverPendingTransactions(directoryOrFile)) return 0;
+        string? dir = SaveDirectory(directoryOrFile);
         if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) return 0;
         DateTime nowUtc = DateTime.UtcNow;
         int removed = 0;
@@ -283,7 +531,8 @@ internal sealed class SaveBatchTransaction
             foreach (string file in Directory.EnumerateFiles(dir))
             {
                 string name = Path.GetFileName(file);
-                if (name.Contains(RollbackFailedSuffix, StringComparison.Ordinal))
+                if (name.StartsWith("savebatch.tx", AtomicFileIo.PathComparison)
+                    || name.Contains(RollbackFailedSuffix, StringComparison.Ordinal))
                     continue;
                 int markerEnd = FindArtifactSuffixStart(name);
                 if (markerEnd < 0) continue;
@@ -305,8 +554,13 @@ internal sealed class SaveBatchTransaction
                 if (!TryParseArtifactPid(name.AsSpan(markerEnd), out int pid) || IsProcessAlive(pid))
                     continue;
 
+                string suffix = name[markerEnd..];
+                if (File.Exists(Path.Combine(dir, LogPrefix + suffix))
+                    || File.Exists(Path.Combine(dir, PeerPrefix + suffix))
+                    || File.Exists(Path.Combine(dir, CommitPrefix + suffix))) continue;
                 try
                 {
+                    EnsureSafeSavePath(file, file);
                     File.Delete(file);
                     removed++;
                 }
@@ -368,11 +622,8 @@ internal sealed class SaveBatchTransaction
         {
             return false;
         }
-        catch (InvalidOperationException)
-        {
-            return false;
-        }
-        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or UnauthorizedAccessException or NotSupportedException)
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or UnauthorizedAccessException
+                                   or NotSupportedException or InvalidOperationException)
         {
             // Fail closed when process liveness cannot be queried.
             return true;
@@ -385,8 +636,11 @@ internal sealed class SaveBatchTransaction
         {
             try
             {
-                if (!File.Exists(path)) return;
                 File.Delete(path);
+                return;
+            }
+            catch (DirectoryNotFoundException)
+            {
                 return;
             }
             catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException)
@@ -418,52 +672,78 @@ internal sealed class SaveBatchTransaction
         return clean;
     }
 
-    private static void EnsureSafeSavePath(string candidatePath, string anchorPath)
+    private static void ValidateEntry(StagedEntry entry, string suffix)
     {
-        string fullCandidate = Path.GetFullPath(candidatePath);
-        string fullAnchor = Path.GetFullPath(anchorPath);
-        string? saveDir = Path.GetDirectoryName(fullAnchor);
-        if (!string.IsNullOrEmpty(saveDir))
-        {
-            string fullSaveDir = Path.GetFullPath(saveDir);
-            string dirWithSep = fullSaveDir.EndsWith(Path.DirectorySeparatorChar)
-                ? fullSaveDir
-                : fullSaveDir + Path.DirectorySeparatorChar;
-            StringComparison cmp = OperatingSystem.IsWindows()
-                ? StringComparison.OrdinalIgnoreCase
-                : StringComparison.Ordinal;
-            if (!fullCandidate.StartsWith(dirWithSep, cmp))
-                throw new IOException($"Refusing save path outside target save directory: {RedactPathLabel(fullCandidate)}");
-            RejectReparsePointIfPresent(fullSaveDir);
-        }
-        RejectReparsePointIfPresent(fullCandidate);
+        string target = entry.TargetPath;
+        if (string.IsNullOrWhiteSpace(target) || !Path.IsPathFullyQualified(target)
+            || !string.Equals(Path.GetFullPath(target), target, StringComparison.Ordinal)
+            || entry.StagePath != $"{target}.stage.{suffix}"
+            || entry.BackupPath != $"{target}.txbak.{suffix}")
+            throw new IOException("Invalid transaction paths.");
+        string name = Path.GetFileName(target);
+        if (name.Length == 0 || name.StartsWith("savebatch.tx", AtomicFileIo.PathComparison)
+            || name.Contains(".stage.", AtomicFileIo.PathComparison)
+            || name.Contains(".txbak.", AtomicFileIo.PathComparison)
+            || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
+            || (OperatingSystem.IsWindows() && (name.EndsWith(' ') || name.EndsWith('.'))))
+            throw new IOException("Invalid transaction target.");
+        EnsureSafeSavePath(target, target);
+        EnsureSafeSavePath(entry.StagePath, target);
+        bool backupExists = EnsureSafeSavePath(entry.BackupPath, target);
+        bool markedExists = EnsureSafeSavePath(entry.BackupPath + RollbackFailedSuffix, target);
+        if (!entry.HasBackup && (backupExists || markedExists))
+            throw new IOException("Unexpected backup for new save batch target.");
     }
 
-    private static void RejectReparsePointIfPresent(string path)
+    private static bool EnsureSafeSavePath(string candidatePath, string anchorPath)
     {
-        if (!File.Exists(path) && !Directory.Exists(path))
-            return;
-        FileAttributes attrs = File.GetAttributes(path);
-        if ((attrs & FileAttributes.ReparsePoint) != 0)
-            throw new IOException($"Refusing symlink or reparse point in save path: {RedactPathLabel(path)}");
-        FileSystemInfo info = Directory.Exists(path) ? new DirectoryInfo(path) : new FileInfo(path);
-        if (info.LinkTarget != null)
+        string full = Path.GetFullPath(candidatePath);
+        string? dir = Path.GetDirectoryName(Path.GetFullPath(anchorPath));
+        if (string.IsNullOrEmpty(dir) || !AtomicFileIo.PathComparer.Equals(Path.GetDirectoryName(full), dir))
+            throw new IOException("Refusing save path outside target save directory.");
+        RejectReparsePointIfPresent(dir);
+        return RejectReparsePointIfPresent(full).HasValue;
+    }
+
+    private static void RejectLinkedDirectories(string dir)
+    {
+        for (string? current = dir; current != null; current = Path.GetDirectoryName(current))
+            RejectReparsePointIfPresent(current);
+    }
+
+    // File.Exists also returns false for inaccessible paths. Only absence permits a rollback decision.
+    private static bool FilePresent(string path)
+    {
+        FileAttributes? attrs = RejectReparsePointIfPresent(path);
+        if (attrs == null) return false;
+        if ((attrs & (FileAttributes.Directory | FileAttributes.Device)) != 0)
+            throw new IOException($"Expected regular save file: {RedactPathLabel(path)}");
+        return true;
+    }
+
+    private static FileAttributes? RejectReparsePointIfPresent(string path)
+    {
+        FileAttributes? attrs;
+        try
+        {
+            attrs = File.GetAttributes(path);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            attrs = null;
+        }
+        if ((attrs.HasValue && (attrs.Value & FileAttributes.ReparsePoint) != 0)
+            || new FileInfo(path).LinkTarget != null)
             throw new IOException($"Refusing linked save path: {RedactPathLabel(path)}");
+        return attrs;
     }
 
     private static void CopyFileAndFlush(string sourcePath, string destPath)
     {
-        RejectReparsePointIfPresent(sourcePath);
         RejectReparsePointIfPresent(destPath);
-        using var src = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var src = RegularFileIo.OpenRead(sourcePath, FileShare.ReadWrite);
         using var dst = new FileStream(destPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         src.CopyTo(dst);
         dst.Flush(flushToDisk: true);
-    }
-
-    private static void TryDelete(string path)
-    {
-        if (!File.Exists(path)) return;
-        try { File.Delete(path); } catch { }
     }
 }
