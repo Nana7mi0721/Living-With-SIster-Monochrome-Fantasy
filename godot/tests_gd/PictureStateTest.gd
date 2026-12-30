@@ -1062,11 +1062,11 @@ func _check_scene_frame(scene: SubViewport, label: String, dirty: bool = true) -
 	scene.render_target_update_mode = SubViewport.UPDATE_DISABLED
 
 
-func _check_scene_ticks(stage: PictureStage, scene: SubViewport, frames: int, label: String) -> void:
+func _check_scene_ticks(stage: PictureStage, scene: SubViewport, frames: int, label: String, interval: int = 1) -> void:
 	_check_scene_frame(scene, label + " starts")
 	for frame in frames:
 		stage.tick()
-		_check_scene_frame(scene, "%s tick %d" % [label, frame + 1])
+		_check_scene_frame(scene, "%s tick %d" % [label, frame + 1], (frame + 1) % interval == 0)
 	stage.tick()
 	_check_scene_frame(scene, label + " settles while HUD animation continues", false)
 
@@ -1154,7 +1154,7 @@ func _test_mobile_scene_redraws(assets: AssetDB) -> void:
 	stage.effect(2, 0, [2, 0, 101, 101, 6, 7, 0])
 	_check_scene_frame(scene, "instant shift refreshes scene")
 	stage.effect(3, 2, [3, 2, 101, 101, 5, 2, 3])
-	_check_scene_ticks(stage, scene, 6, "finite shake")
+	_check_scene_ticks(stage, scene, 6, "finite shake", 2)
 	stage.effect(7, 4, [7, 4, 101, 101, 10, 5, 0])
 	_check_scene_frame(scene, "breathing starts")
 	for frame in 5:
@@ -1177,7 +1177,7 @@ func _test_mobile_scene_redraws(assets: AssetDB) -> void:
 	stage.draw_picture(102, 0, "SystemFile/WindowBase.png", "", [0, 2, 1, 1, 255, 0, 0, 100, 0], 0, 0)
 	_check_scene_frame(scene, "split texture draws")
 	stage.effect(8, 2, [8, 2, 102, 102, 1, 2, 0])
-	_check_scene_ticks(stage, scene, 4, "pattern animation")
+	_check_scene_ticks(stage, scene, 4, "pattern animation", 2)
 	stage.draw_picture(102, 1, "", "", [0, 2, 1, 1, 0, 0, 0, 100, 0])
 	_check_scene_frame(scene, "transparent move refreshes scene")
 	check(stage.trim_hidden_textures_for_background() == 1, "hidden scene texture trimmed")
@@ -1208,7 +1208,46 @@ func _test_mobile_scene_redraws(assets: AssetDB) -> void:
 	stage.draw_picture(12000, 0, "<SQUARE>", "", square, 0, 3)
 	stage.clear_pictures()
 	_check_scene_frame(scene, "HUD-only erase and clear leave scene idle", false)
+	_test_discrete_scene_ticks(stage, scene, square)
 	stage.free()
+
+
+func _test_discrete_scene_ticks(stage: PictureStage, scene: SubViewport, square: Array) -> void:
+	for slot in [121, 122]:
+		stage.draw_picture(slot, 0, "<SQUARE>", "", square, 0, 3)
+	stage.effect(3, 30, [3, 30, 121, 122, 0, 1, 3])
+	_check_scene_frame(scene, "shake applies the first offset immediately")
+	check(stage.has_active_animations() and not stage.needs_continuous_visual_redraw(), "slow shake keeps the VM awake")
+	var initial := stage.picture_rect(121)
+	for frame in range(1, 91):
+		stage.set_defer_render(true)
+		stage.tick()
+		var dirty := frame % 30 == 0
+		check(stage._hit_rect_cache.has(121) != dirty, "shake hit cache at tick %d" % frame)
+		stage.set_defer_render(false)
+		_check_scene_frame(scene, "shake redraw at tick %d" % frame, dirty)
+		var shift := -1 if frame == 90 else (-2 if frame >= 30 and frame < 60 else 0)
+		check(stage.picture_rect(121).position.y == initial.position.y + shift, "shake hit position at tick %d" % frame)
+		check(stage.picture_node(122).position.y == initial.position.y + shift, "shake node position at tick %d" % frame)
+		if frame == 29:
+			var snap: Dictionary = stage.picture_snapshots()[0]
+			check(snap.effects_290.shake.elapsed == 29, "skipped redraws still advance saved shake time")
+	check(not stage.has_active_animations(), "finite shake ends on its last step")
+	stage.effect(7, 3, [7, 3, 121, 121, 5, 10, 3])
+	_check_scene_frame(scene, "breath starts")
+	for frame in range(1, 8):
+		stage.tick()
+		_check_scene_frame(scene, "breath with rest at tick %d" % frame, frame <= 3 or frame == 7)
+		if frame == 4:
+			check(not stage.needs_continuous_visual_redraw(), "resting breath permits redraw on demand")
+	stage.effect(7, 0, [7, 0, 121, 121, 0, 0, 0])
+	stage.effect(8, 2, [8, 2, 121, 121, 1, 1, 0])
+	_check_scene_ticks(stage, scene, 2, "same-cell pattern completion", 2)
+	stage.effect(3, 30, [3, 30, 121, 121, 0, 1, 100000])
+	stage.draw_picture(121, 1, "", "", [4, 1, 1, 1, 64, 50, 10, 100, 0])
+	check(stage.needs_continuous_visual_redraw(), "moving and fading override the shake interval")
+	_check_scene_ticks(stage, scene, 4, "continuous move and fade with shake")
+	check(not stage.needs_continuous_visual_redraw(), "only the discrete shake remains")
 
 
 func _check_multiply_alpha_fade() -> void:
@@ -1644,6 +1683,18 @@ func _test_background_hidden_texture_trim_and_defer_batching(stage: PictureStage
 	var restored := stage.restore_trimmed_textures()
 	check(restored == 1 and hid_rect.texture != null and stage.trimmed_texture_count() == 0,
 		"restore_trimmed_textures reloads remaining hidden slots on foreground resume")
+	var fading := stage.draw_picture(2103, 0, "SystemFile/WindowBase.png", "", [5, 1, 1, 1, 255, 120, 100, 100, 0])
+	var hidden_hit := stage.picture_rect(2101)
+	var before_trim := stage.picture_snapshots()
+	check(stage.trim_for_stable_bedroom() == 1 and hid_rect.texture == null, "stable trim releases zero-alpha textures")
+	check((fading.get_meta("texture_rect") as TextureRect).texture != null and vis_rect.texture != null,
+		"stable trim leaves visible and fading textures intact")
+	check(stage.picture_snapshots() == before_trim and stage.picture_rect(2101) == hidden_hit,
+		"stable trim preserves logical slots, snapshots and hit boxes")
+	stage.draw_picture(2101, 1, "", "", [2, 1, 1, 1, 255, 200, 100, 100, 0])
+	check(hid_rect.texture == null, "trimmed slot remains deferred at the start of a fade")
+	stage.tick()
+	check(hid_rect.texture != null and stage.trimmed_texture_count() == 0, "first visible fade tick recovers the texture")
 
 	# Nested set_defer_render batches same-frame updates & band sorting while queries stay current.
 	stage.clear_pictures()

@@ -104,8 +104,13 @@ func setup_scene_pictures(scene: SubViewport, band_z: int) -> Control:
 
 
 func _request_scene_redraw() -> void:
-	if is_instance_valid(_scene_viewport):
-		_scene_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+	if not is_instance_valid(_scene_viewport) or _scene_viewport.render_target_update_mode == SubViewport.UPDATE_ONCE:
+		return
+	_scene_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+	if OS.low_processor_usage_mode:
+		var canvas := _scene_viewport.get_parent() as CanvasItem
+		if canvas != null:
+			canvas.queue_redraw()
 
 
 func mark_scene_dirty(number: int) -> void:
@@ -350,6 +355,16 @@ func setup_deferred_hidden_holder(holder: Control, number: int, resolved_file: S
 	trimmed_slots[number] = resolved_file
 
 
+static func can_look_ahead(node: Control, state: Dictionary) -> bool:
+	if not node.visible or state.hidden or state.erase_after or state.current.opacity <= 0 \
+			or state.current.scale == 0 or state.current.scale_y == 0 or not node.has_meta("texture_rect"):
+		return false
+	var texture: Texture2D = (node.get_meta("texture_rect") as TextureRect).texture
+	if texture is AtlasTexture:
+		texture = (texture as AtlasTexture).atlas
+	return texture != null and texture.get_width() * texture.get_height() * 4 <= AssetDB.LARGE_TEXTURE_SIGNAL_BYTES
+
+
 static func is_slot_hidden_for_trim(node: Control, state: Dictionary) -> bool:
 	if state.is_empty():
 		return not node.visible
@@ -364,7 +379,7 @@ static func is_slot_hidden_for_trim(node: Control, state: Dictionary) -> bool:
 
 
 ## Drop hidden raster textures while preserving _cmds/_states so AssetDB can reclaim GPU/RAM.
-func trim_hidden_textures(pictures: Dictionary, states: Dictionary) -> int:
+func trim_hidden_textures(pictures: Dictionary, states: Dictionary, stable_only: bool = false) -> int:
 	var trimmed := 0
 	for raw_num in pictures.keys():
 		var number := int(raw_num)
@@ -376,7 +391,11 @@ func trim_hidden_textures(pictures: Dictionary, states: Dictionary) -> int:
 		if not node.has_meta("texture_rect") or not node.has_meta("resolved_file"):
 			continue
 		var state: Dictionary = states.get(number, {})
-		if not is_slot_hidden_for_trim(node, state):
+		if stable_only:
+			if state.is_empty() or state.current.opacity != 0 or state.fade > 0 or state.transition != null \
+					or state.tone_transition != null or node.modulate.a > 0.0:
+				continue
+		elif not is_slot_hidden_for_trim(node, state):
 			continue
 		var resolved_file := str(node.get_meta("resolved_file", ""))
 		var rect_var: Variant = node.get_meta("texture_rect", null)
@@ -389,7 +408,8 @@ func trim_hidden_textures(pictures: Dictionary, states: Dictionary) -> int:
 			if atlas_var is AtlasTexture:
 				(atlas_var as AtlasTexture).atlas = null
 		trimmed_slots[number] = resolved_file
-		mark_scene_dirty(number)
+		if not stable_only:
+			mark_scene_dirty(number)
 		trimmed += 1
 	return trimmed
 

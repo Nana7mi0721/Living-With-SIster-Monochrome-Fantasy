@@ -210,10 +210,10 @@ func run_suite() -> bool:
 		failures.append("default budget should be 256 MB")
 	if AssetDB.DEFAULT_LONG_AUDIO_BUDGET_BYTES != 32 * 1024 * 1024:
 		failures.append("default long audio budget should be 32 MB")
-	if AssetDB.IOS_LONG_AUDIO_BUDGET_BYTES != 16 * 1024 * 1024:
-		failures.append("iOS long audio budget should be 16 MB")
-	if AssetDB.ANDROID_BUDGET_BYTES != 128 * 1024 * 1024:
-		failures.append("Android budget should be 128 MB")
+	if AssetDB.IOS_LONG_AUDIO_BUDGET_BYTES != 12 * 1024 * 1024:
+		failures.append("iOS long audio budget should be 12 MiB")
+	if AssetDB.ANDROID_BUDGET_BYTES != 64 * 1024 * 1024:
+		failures.append("Android budget should be 64 MiB")
 	if AssetDB.IOS_BUDGET_BYTES != 64 * 1024 * 1024:
 		failures.append("iOS budget should be 64 MB")
 	if AssetDB.MOBILE_BUDGET_BYTES != AssetDB.ANDROID_BUDGET_BYTES:
@@ -345,10 +345,11 @@ func run_suite() -> bool:
 	var ios_policy := AssetDB.platform_memory_policy(false, true, true)
 	if desktop_policy.budget_bytes != AssetDB.DEFAULT_BUDGET_BYTES or not is_equal_approx(desktop_policy.background_trim_ratio, 1.0) or not desktop_policy.hd_enabled or desktop_policy.long_audio_budget_bytes != AssetDB.DEFAULT_LONG_AUDIO_BUDGET_BYTES:
 		failures.append("desktop MemoryPolicy must use 256 MiB, ratio 1.0, hd_enabled=true, 32 MiB long audio")
-	if android_policy.budget_bytes != AssetDB.ANDROID_BUDGET_BYTES or not is_equal_approx(android_policy.background_trim_ratio, 0.25) or android_policy.hd_enabled or android_policy.long_audio_budget_bytes != AssetDB.DEFAULT_LONG_AUDIO_BUDGET_BYTES:
-		failures.append("Android MemoryPolicy must use 128 MiB, ratio 0.25, hd_enabled=false, 32 MiB long audio")
+	if android_policy.budget_bytes != AssetDB.ANDROID_BUDGET_BYTES or not is_equal_approx(android_policy.background_trim_ratio, 0.25) or android_policy.hd_enabled or android_policy.long_audio_budget_bytes != 12 * 1024 * 1024:
+		failures.append("Android MemoryPolicy must use 64 MiB, ratio 0.25, hd_enabled=false, 12 MiB long audio")
 	if ios_policy.budget_bytes != AssetDB.IOS_BUDGET_BYTES or not is_equal_approx(ios_policy.background_trim_ratio, 0.0) or ios_policy.hd_enabled or ios_policy.long_audio_budget_bytes != AssetDB.IOS_LONG_AUDIO_BUDGET_BYTES:
-		failures.append("iOS MemoryPolicy must use 64 MiB, ratio 0.0, hd_enabled=false, 16 MiB long audio")
+		failures.append("iOS MemoryPolicy must use 64 MiB, ratio 0.0, hd_enabled=false, 12 MiB long audio")
+	_test_stable_cache_budgets(base, failures)
 
 	var desktop_db := AssetDB.new(base, AssetDB.MemoryPolicy.new("desktop", 16384, 1.0, true))
 	for i in 4:
@@ -473,6 +474,8 @@ func run_suite() -> bool:
 	for i in range(1, 4):
 		_write_silence_wav(bgm_dir.path_join("BGM/bgm_%d.wav" % i), 16)
 	_write_silence_wav(bgm_dir.path_join("DLC_data/bgm_dlc.wav"), 16)
+	_test_shared_decode_limits(bgm_dir, failures)
+	_test_texture_job_ownership(bgm_dir, failures)
 	var bgm_only_db := AssetDB.new(bgm_dir, AssetDB.MemoryPolicy.new("ios", 4096, 0.0, false))
 	if bgm_only_db.audio("BGM/bgm_1.wav") == null or bgm_only_db.audio("BGM/bgm_2.wav") == null or bgm_only_db.audio("BGM/bgm_3.wav") == null:
 		failures.append("BGM wav files should decode")
@@ -592,6 +595,7 @@ func run_suite() -> bool:
 		pimg.fill(Color(0.25, 0.5, 0.75, 1.0))
 		pimg.save_png(pre_dir.path_join("Picture").path_join(pre_name))
 	var pre_db := AssetDB.new(pre_dir, AssetDB.MemoryPolicy.new("desktop", 16 * 1024 * 1024, 1.0, false))
+	_test_adjacent_lookahead(pre_dir, failures)
 	pre_db.prefetch_texture_async("Picture/p1.png")
 	pre_db.drain_prefetch_tasks()
 	if not pre_db.has_pending_prefetch("Picture/p1.png") or pre_db.pending_prefetch_count() != 1:
@@ -833,6 +837,134 @@ func run_suite() -> bool:
 	for failure in failures:
 		print("ASSETDB_TEST_FAILED: ", failure)
 	return false
+
+
+func _test_stable_cache_budgets(base: String, failures: Array[String]) -> void:
+	const MIB := 1024 * 1024
+	var db := AssetDB.new(base, AssetDB.platform_memory_policy(true, false, true))
+	var live := ImageTexture.create_from_image(Image.create(4, 4, false, Image.FORMAT_RGBA8))
+	for key in ["SystemFile/logo.jpg", "SystemFile/logo2.png", "Picture/title01.jpg", "SystemGraphic/TitleGraphic.png"]:
+		db._store(AssetDB._tex_cache_key(key), live, 2 * MIB)
+	db._store("tex:picture/keep.png", live, 8 * MIB)
+	db.release_startup_textures()
+	if db.used_bytes != 8 * MIB or not db.has_cached("Picture/keep.png", "texture"):
+		failures.append("startup cleanup must release both logos and retired title art only")
+	for i in 6:
+		db._store("tex:scene%d" % i, live, 8 * MIB)
+	if db.trim_for_stable_bedroom() != 1 or db.used_bytes != 48 * MIB or db.budget_bytes != 64 * MIB:
+		failures.append("stable bedroom must trim LRU references to 48 MiB without lowering the hard limit")
+	if live.get_width() != 4 or db.has_cached("Picture/keep.png", "texture") or not db.has_cached("scene5", "texture"):
+		failures.append("the oldest cache reference may retire while live nodes retain their texture")
+	db.trim_for_stable_bedroom({121: "scene5"})
+	if db.has_cached("scene5", "texture") or db.used_bytes != 40 * MIB:
+		failures.append("large hidden slot references must retire even below the soft target")
+	db._store("tex:oversized", live, 65 * MIB)
+	if db.used_bytes > 64 * MIB or not db.has_cached("scene4", "texture"):
+		failures.append("one oversized resource must not exceed the mobile cache limit")
+	var desktop := AssetDB.new(base, AssetDB.platform_memory_policy(false, false, false))
+	desktop._store("tex:scene", live, 56 * MIB)
+	if desktop.trim_for_stable_bedroom() != 0 or desktop.used_bytes != 56 * MIB:
+		failures.append("desktop must keep its own cache policy when entering the bedroom")
+
+
+class _AudioSizeProbe extends RefCounted:
+	var reads := 0
+
+	func ReadAudioStream(_path: String) -> AudioStream:
+		reads += 1
+		return AudioStreamWAV.new()
+
+	func GetEntrySize(_path: String) -> int:
+		return 4 * 1024 * 1024
+
+
+func _test_shared_decode_limits(base: String, failures: Array[String]) -> void:
+	var db := AssetDB.new(base, AssetDB.platform_memory_policy(false, true, true))
+	var reader := _AudioSizeProbe.new()
+	db._run_prefetch_audio_decode("aud:bgm/large.wav", "media", "music", reader, true, db._prefetch_epoch, 0, 1024)
+	if reader.reads != 0 or db.has_pending_prefetches():
+		failures.append("an entry larger than the available long audio budget must be rejected before decode")
+	for i in 3:
+		var key := AssetDB._audio_cache_key("BGM/%d.wav" % i)
+		db._run_prefetch_audio_decode(key, "media", "music", reader, true, db._prefetch_epoch, 0)
+	if db._pending_audio.size() != 2 or db.memory_stats().pending_long_audio_bytes != 8 * 1024 * 1024 \
+			or db._pending_prefetch_bytes() != 0 or db.long_audio_used_bytes != 0:
+		failures.append("long audio pending bytes must cap at 8 MiB independently of both LRUs")
+	if db.audio("BGM/0.wav") == null or db._pending_long_audio_bytes != 4 * 1024 * 1024:
+		failures.append("on-demand playback must debit pending long audio exactly once")
+	db.invalidate("BGM/1.wav")
+	if db._pending_long_audio_bytes != 0 or not db._pending_audio.is_empty():
+		failures.append("invalidation must release pending long audio bytes")
+	db._run_prefetch_audio_decode("aud:bgm/2.wav", "media", "music", reader, true, db._prefetch_epoch, 0)
+	db.commit_ready_prefetches_budgeted(2, 2000)
+	if db._pending_long_audio_bytes != 0 or db.long_audio_used_bytes != 8 * 1024 * 1024:
+		failures.append("idle audio promotion must move charges between independent budgets")
+	db._run_prefetch_audio_decode("aud:bgm/3.wav", "media", "music", reader, true, db._prefetch_epoch, 0)
+	db.on_app_paused()
+	if db._pending_long_audio_bytes != 0 or db.has_ready_prefetches():
+		failures.append("pause must clear pending audio and byte accounting")
+	db._inflight_audio_decode = {"a": true, "b": true, "c": true}
+	db._inflight_decode["tex:d"] = AssetDB._Prefetch.TextureJob.new()
+	if db.can_accept_prefetch():
+		failures.append("one image and three audio decoders must saturate the shared pool")
+	db.prefetch_texture_async("Picture/keep.png")
+	db.prefetch_audio_async("BGM/bgm_1.wav")
+	db.drain_prefetch_tasks()
+	if db.has_ready_prefetches() or db._inflight_decode.size() + db._inflight_audio_decode.size() != 4:
+		failures.append("neither decoder may admit a fifth task")
+	db._inflight_audio_decode.erase("a")
+	if not db.can_accept_prefetch():
+		failures.append("releasing an audio slot must unblock texture dispatch")
+	db.prefetch_texture_async("Picture/keep.png")
+	db.drain_prefetch_tasks()
+	if not db.has_pending_prefetch("Picture/keep.png"):
+		failures.append("the fourth shared worker must accept a texture")
+	var full := AssetDB.new(base, AssetDB.MemoryPolicy.new("android", 4096, 0.25, false))
+	full.texture("Picture/keep.png")
+	full.prefetch_audio_async("BGM/bgm_1.wav")
+	full.drain_prefetch_tasks()
+	if full.used_bytes != 4096 or full._pending_long_audio_bytes <= 0 or full._pending_prefetch_bytes() != 0:
+		failures.append("a full texture cache must not consume the long audio pending budget")
+
+
+func _test_texture_job_ownership(base: String, failures: Array[String]) -> void:
+	var bridge := _LegacyModStub.new()
+	var logical := "Picture/keep.png"
+	bridge.images[logical.to_lower()] = Image.create(8, 8, false, Image.FORMAT_RGBA8)
+	var db := AssetDB.new(base, null, null, "", bridge)
+	var key := AssetDB._tex_cache_key(logical)
+	var queued := AssetDB._Prefetch.TextureJob.new()
+	db._inflight_decode[key] = queued
+	if db.texture(logical) == null or db._inflight_decode.has(key):
+		failures.append("synchronous takeover must retire a queued decode immediately")
+	db._run_prefetch_decode(key, logical, logical.to_lower(), "mod", logical, bridge, 0, 0, queued, false)
+	if bridge.read_calls != 1 or db.has_ready_prefetches() or db.used_bytes != 256:
+		failures.append("a retired worker must neither decode nor publish a second copy")
+	for i in 12:
+		db.invalidate(logical)
+		db.prefetch_texture_async(logical)
+		var tex := db.texture(logical)
+		db.drain_prefetch_tasks()
+		if tex == null or bridge.read_calls != i + 2 or db.has_pending_prefetches() or db._pending_prefetch_bytes() != 0:
+			failures.append("competing worker and synchronous draw must share one decode at iteration %d" % i)
+
+
+func _test_adjacent_lookahead(base: String, failures: Array[String]) -> void:
+	var small := Image.create(8, 8, false, Image.FORMAT_RGBA8)
+	var large := Image.create(1025, 1024, false, Image.FORMAT_RGBA8)
+	for i in 5:
+		var image := large if i == 2 else small
+		image.save_png(base.path_join("Picture/stand_test%d.png" % i))
+	var db := AssetDB.new(base)
+	var stage := PictureStage.new(db)
+	add_child(stage)
+	for i in [0, 1, 2, 3]:
+		var opacity := 0 if i == 0 else 255
+		stage.draw_picture(121, 0, "Picture/stand_test%d.png" % i, "", [0, 1, 1, 1, opacity, 0, 0, 100, 0])
+		db.drain_prefetch_tasks()
+		if db.has_pending_prefetch("Picture/stand_test%d.png" % (i + 1)) != (i == 3):
+			failures.append("only visible small sources and small adjacent textures qualify for lookahead at %d" % i)
+	stage.free()
 
 
 func _test_bounded_miss_and_font_caches(base: String, pack_path: String, failures: Array[String]) -> void:

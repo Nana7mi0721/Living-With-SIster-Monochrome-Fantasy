@@ -9,7 +9,7 @@ const _ImportStagingQueue := preload("res://presentation/ImportStagingQueue.cs")
 const _IosFilePickerBridge := preload("res://presentation/IosFilePickerBridge.cs")
 
 const IDLE_PREFETCH_UPLOAD_BUDGET_USEC := 2000
-const SAVE_CONFIRM_MOBILE_UPLOAD_BUDGET_USEC := 6000
+const ALL_TEXTURE_KEYS: Dictionary = {}
 const MAP_SCENE_PREFETCH_CANDIDATES: Array[String] = [
 	"hscene/header_bar.jpg",
 	"Picture/speaker.png",
@@ -103,6 +103,9 @@ var save_slot_prefetch_queue: Array[String] = []
 var _save_slot_texture_keys: Dictionary = {}
 var _preserving_save_load_prefetch := false
 var idle_prefetch_queue: Array[String] = []
+var pending_map_id := -1
+var map_ready_frame := -1
+var _upload_frame := -1
 var pending_post_import_refresh := false
 var import_staging_queue: Object = null
 var ios_import_bridge: Object = null
@@ -318,40 +321,33 @@ func on_thumbnail_write_completed(
 	status_cb.call("save thumbnail written: %s" % file_name)
 
 
-func prefetch_map_scene_textures(
-		map_id: int,
-		assets: AssetDB,
-		vm: VmController,
-		blocked: bool,
-		mobile: bool = false
-	) -> void:
-	if assets == null:
+func defer_map_prefetch(map_id: int) -> void:
+	if map_id == pending_map_id:
 		return
-	if mobile:
-		idle_prefetch_queue.clear()
-	if mobile and map_id == 1005:
-		# Common map requests can occupy all four decode slots on a cold cache.
-		var panel := "Picture/status_02.png" if vm != null and vm.GetVar(44) >= 1 else "Picture/status_01.png"
-		_queue_idle_texture(assets, panel)
-		for skill in STATUS_SKILL_PREFETCH_CANDIDATES:
-			_queue_idle_texture(assets, skill)
-		if not blocked:
-			pump_idle_asset_prefetches(assets, assets.has_ready_prefetches())
+	idle_prefetch_queue.clear()
+	pending_map_id = map_id
+	map_ready_frame = -1
+
+
+func begin_stable_map(assets: AssetDB, vm: VmController, stage: PictureStage, mobile: bool) -> void:
+	var map_id := pending_map_id
+	pending_map_id = -1
+	if map_id == 1005:
+		stage.trim_for_stable_bedroom()
 	for candidate in MAP_SCENE_PREFETCH_CANDIDATES:
-		if assets.has_cached(candidate, "texture"):
-			continue
-		if assets.has_texture_candidate(candidate):
-			assets.prefetch_texture_async(candidate)
-	for aud_candidate in MAP_AUDIO_PREFETCH_CANDIDATES:
-		assets.prefetch_audio_async(aud_candidate)
-	if mobile or map_id != 1005:
+		_queue_idle_texture(assets, candidate)
+	for candidate in MAP_AUDIO_PREFETCH_CANDIDATES:
+		assets.prefetch_audio_async(candidate)
+	if map_id != 1005:
 		return
 	var hour := int(vm.GetVar(4)) if vm != null else -1
-	if hour >= 22 or (hour >= 0 and hour < 6):
+	if not mobile and (hour >= 22 or (hour >= 0 and hour < 6)):
 		for night_tex in NIGHT_UI_PREFETCH_CANDIDATES:
 			_queue_idle_texture(assets, night_tex)
-		if not blocked:
-			pump_idle_asset_prefetches(assets, assets.has_ready_prefetches())
+	var panel := "Picture/status_02.png" if vm != null and vm.GetVar(44) >= 1 else "Picture/status_01.png"
+	_queue_idle_texture(assets, panel)
+	for skill in STATUS_SKILL_PREFETCH_CANDIDATES:
+		_queue_idle_texture(assets, skill)
 
 
 func prefetch_battle_entry(assets: AssetDB) -> void:
@@ -369,8 +365,10 @@ func _queue_idle_texture(assets: AssetDB, path: String) -> void:
 
 
 func pump_idle_asset_prefetches(assets: AssetDB, uploads_ready: bool) -> void:
+	if _preserving_save_load_prefetch or not _save_slot_texture_keys.is_empty():
+		return
 	if uploads_ready:
-		assets.commit_ready_prefetches_budgeted(2, IDLE_PREFETCH_UPLOAD_BUDGET_USEC)
+		_commit_frame_uploads(assets, ALL_TEXTURE_KEYS)
 	_dispatch_prefetches(assets, idle_prefetch_queue)
 
 
@@ -388,7 +386,7 @@ func _dispatch_prefetches(assets: AssetDB, queue: Array[String]) -> void:
 		dispatched += 1
 
 
-func prefetch_save_slot_assets(slot: int, assets: AssetDB, session: GameSessionController, overlays: PlayOverlays, prefs: DisplayAndHotkeyPrefs) -> void:
+func prefetch_save_slot_assets(slot: int, assets: AssetDB, session: GameSessionController, overlays: PlayOverlays) -> void:
 	cancel_save_slot_prefetch(assets)
 	if assets == null or session == null:
 		return
@@ -398,20 +396,23 @@ func prefetch_save_slot_assets(slot: int, assets: AssetDB, session: GameSessionC
 	for path in info.get("pictures", []):
 		if not path.is_empty() and not assets.has_cached(path, "texture"):
 			save_slot_prefetch_queue.append(path)
+			_save_slot_texture_keys[AssetDB._tex_cache_key(path)] = true
 	for path in info.get("audio", []):
 		if not path.is_empty():
 			assets.prefetch_audio_async(path)
-	pump_save_slot_prefetch(assets, overlays, prefs)
+	pump_save_slot_prefetch(assets, overlays)
 
 
-func _commit_save_slot_textures(assets: AssetDB) -> void:
-	if not _save_slot_texture_keys.is_empty() and assets.has_ready_prefetches():
-		assets.commit_ready_prefetches_budgeted(4, SAVE_CONFIRM_MOBILE_UPLOAD_BUDGET_USEC, _save_slot_texture_keys)
+func _commit_frame_uploads(assets: AssetDB, keys: Dictionary) -> void:
+	var frame := Engine.get_process_frames()
+	if frame == _upload_frame:
+		return
+	_upload_frame = frame
+	assets.commit_ready_prefetches_budgeted(2, IDLE_PREFETCH_UPLOAD_BUDGET_USEC, keys)
 
 
-func prepare_confirmed_save_load(assets: AssetDB) -> void:
+func prepare_confirmed_save_load(_assets: AssetDB) -> void:
 	_preserving_save_load_prefetch = true
-	_commit_save_slot_textures(assets)
 
 
 func _clear_save_slot_prefetch() -> void:
@@ -434,21 +435,15 @@ func reset_save_slot_prefetch(assets: AssetDB) -> void:
 		cancel_save_slot_prefetch(assets)
 
 
-func pump_save_slot_prefetch(assets: AssetDB, overlays: PlayOverlays, prefs: DisplayAndHotkeyPrefs) -> void:
+func pump_save_slot_prefetch(assets: AssetDB, overlays: PlayOverlays) -> void:
 	if _preserving_save_load_prefetch:
 		return
 	if assets == null or overlays == null or not overlays.save_confirm_open():
 		if not save_slot_prefetch_queue.is_empty() or not _save_slot_texture_keys.is_empty():
 			cancel_save_slot_prefetch(assets)
 		return
-	if prefs.is_mobile_effective():
-		# Keep ownership after dispatch so the last batch can upload or be cancelled.
-		if _save_slot_texture_keys.is_empty():
-			for path in save_slot_prefetch_queue:
-				_save_slot_texture_keys[AssetDB._tex_cache_key(path)] = true
-		_commit_save_slot_textures(assets)
-	else:
-		assets.commit_ready_prefetches(4)
+	if not _save_slot_texture_keys.is_empty() and assets.has_ready_prefetches():
+		_commit_frame_uploads(assets, _save_slot_texture_keys)
 	_dispatch_prefetches(assets, save_slot_prefetch_queue)
 
 

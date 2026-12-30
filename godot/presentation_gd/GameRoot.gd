@@ -564,6 +564,11 @@ func _start_game(staged: bool = false) -> void:
 
 func _on_title_first_frame_idle() -> void:
 	_refresh_bg_resume_banner_on_title()
+	var splash := _boot_splash if is_instance_valid(_boot_splash) else _boot_splash_fading
+	if is_instance_valid(splash) and splash.is_inside_tree():
+		splash.tree_exited.connect(assets.release_startup_textures, CONNECT_ONE_SHOT)
+	else:
+		assets.release_startup_textures()
 	if session != null and session.has_method("WarmMapTilesAsync"):
 		var tiles_path := AppPaths.package_root().path_join("game_data/map_tiles.json").simplify_path()
 		session.call("WarmMapTilesAsync", tiles_path)
@@ -717,7 +722,7 @@ func _can_use_low_processor_mode(allow_headless: bool = false) -> bool:
 		return false
 	if message != null and message.is_open() and (not message.finished or user_auto_read_enabled):
 		return false
-	if stage != null and stage.has_active_animations():
+	if stage != null and stage.needs_continuous_visual_redraw():
 		return false
 	if router != null and (router.is_confirm_hold_candidate() or router.is_touch_pointer_held() or router.has_active_touches() or router.has_active_joypad_motion_or_repeat()):
 		return false
@@ -735,6 +740,8 @@ func _can_idle_throttle(allow_headless: bool = false) -> bool:
 		return false
 	if not _idle_throttle_active and not allow_headless and Engine.max_fps == 0 \
 			and (_prefs == null or not _prefs.uses_managed_frame_pacing()):
+		return false
+	if stage != null and stage.has_active_animations():
 		return false
 	if not _can_use_low_processor_mode(allow_headless):
 		return false
@@ -1179,7 +1186,7 @@ func _key_state(mask: int, auto_keys: int) -> int:
 ## Do not let the click/key that opened an event satisfy that event's own first poll.
 func _on_event_entered(event_id: int, _is_root: bool) -> void:
 	_mark_empirical_tap_dirty()
-	if event_id == 239 and _prefs.is_mobile_effective():
+	if event_id == 239:
 		_import_save.prefetch_battle_entry(assets)
 	if router == null or (session != null and session.ScriptedInput):
 		return
@@ -1773,6 +1780,7 @@ func _attach_title_menu() -> void:
 	_title_menu_cursor = -1
 	session.SetTitleMenuVisible(true)
 	_sync_title_menu()
+	assets.release_startup_textures.call_deferred()
 
 
 ## Sys20 mirrors the highlighted row; CE43 reads it once per run, so cursor moves restart it.
@@ -2028,6 +2036,8 @@ func _on_map_cell_clicked(_cell: Vector2i) -> void:
 
 
 func _on_session_hud(x: int, y: int, text: String) -> void:
+	if OS.low_processor_usage_mode:
+		queue_redraw()
 	if map_view != null and map_view.visible:
 		map_view.set_leader_cell(Vector2i(x, y))
 	status(text, _env_value("LWSMF_VERBOSE_HUD", "LWsmf_VERBOSE_HUD") != "1")
@@ -2106,7 +2116,7 @@ func _on_load_completed() -> void:
 	_reset_presentation_transient_state()
 	_maybe_arm_load_curtain()
 	_arm_modal_release_guard()
-	if session != null and int(session.MapId) >= 0:
+	if session != null and int(session.MapId) >= 0 and int(session.MapId) != _import_save.pending_map_id:
 		_prefetch_map_scene_textures(int(session.MapId))
 	if session != null and bool(session.LoadedFromBackup):
 		status("[SaveBackup] recovered from .bak fallback")
@@ -2175,6 +2185,7 @@ func _mark_input_handled() -> void:
 func _input(event: InputEvent) -> void:
 	if not _is_headless() and OS.low_processor_usage_mode:
 		OS.low_processor_usage_mode = false
+		queue_redraw()
 	if event is InputEventKey or event is InputEventMouseButton or event is InputEventMouseMotion \
 			or event is InputEventScreenTouch or event is InputEventScreenDrag \
 			or event is InputEventJoypadButton or event is InputEventJoypadMotion:
@@ -2652,6 +2663,7 @@ func confirm_return_to_title() -> bool:
 
 
 func _reset_session_for_rebuild(clear_title_menu: bool = true) -> void:
+	_import_save.defer_map_prefetch(-1)
 	vm.StopAll()
 	vm.ResetDiagnostics()
 	vm.ResetPointer()
@@ -2839,19 +2851,28 @@ func _on_large_texture_loaded(logical_path: String, decoded_bytes: int, dims: Ve
 
 
 func _prefetch_map_scene_textures(map_id: int) -> void:
-	var blocked := _app_paused or faulted or _transitions.is_active()
-	_import_save.prefetch_map_scene_textures(map_id, assets, vm, blocked, _prefs.is_mobile_effective())
+	_import_save.defer_map_prefetch(map_id)
 
 
 func _pump_idle_asset_prefetches() -> void:
 	if assets == null or _app_paused or faulted or _transitions.is_active():
 		return
 	var uploads_ready := assets.has_ready_prefetches()
-	if not uploads_ready and _idle_prefetch_queue.is_empty():
+	var entering := _import_save.pending_map_id >= 0
+	if not entering and not uploads_ready and _idle_prefetch_queue.is_empty():
 		return
-	if _prefs.is_mobile_effective() and (phase != "bedroom" or _modal_window_open() or _system_ui_visible() \
-			or stage.picture_file(150).begins_with("Picture/status_")):
+	if _modal_window_open() or _system_ui_visible() or stage.picture_file(150).begins_with("Picture/status_"):
 		return
+	var mobile := _prefs.is_mobile_effective()
+	if (mobile or _import_save.pending_map_id == 1005) and phase != "bedroom":
+		return
+	if entering:
+		# Leave a full presentation frame to RestorePictures and the load curtain.
+		if _import_save.map_ready_frame < 0:
+			_import_save.map_ready_frame = Engine.get_process_frames() + 1
+		if Engine.get_process_frames() < _import_save.map_ready_frame:
+			return
+		_import_save.begin_stable_map(assets, vm, stage, mobile)
 	_import_save.pump_idle_asset_prefetches(assets, uploads_ready)
 
 
@@ -3727,9 +3748,10 @@ func _on_mod_imported(mod_name: String, _has_scripts: bool) -> void:
 
 
 func _on_mods_save_and_reload_requested() -> void:
-	if session != null and can_save():
-		if session.SaveQuick():
-			status("saved quicksave before mod reload")
+	if session == null or not can_save() or not session.SaveQuick():
+		_show_toast("保存失败，已取消 Mod 重载")
+		return
+	status("saved quicksave before mod reload")
 	_on_mods_reload_requested()
 
 
@@ -3955,11 +3977,11 @@ func _maybe_handle_save_ui_action(is_pointer: bool) -> bool:
 
 
 func _prefetch_save_slot_assets(slot: int) -> void:
-	_import_save.prefetch_save_slot_assets(slot, assets, session, overlays, _prefs)
+	_import_save.prefetch_save_slot_assets(slot, assets, session, overlays)
 
 
 func _pump_save_slot_prefetch() -> void:
-	_import_save.pump_save_slot_prefetch(assets, overlays, _prefs)
+	_import_save.pump_save_slot_prefetch(assets, overlays)
 
 
 func _on_save_slot_save_requested(slot: int, _pointer_pos: Vector2, _is_pointer: bool) -> void:

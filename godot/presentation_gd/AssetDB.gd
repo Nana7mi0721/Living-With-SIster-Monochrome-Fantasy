@@ -7,6 +7,7 @@ signal large_texture_loaded(logical_path: String, decoded_bytes: int, dims: Vect
 const AppPaths := preload("res://presentation_gd/AppPaths.gd")
 const MediaPakReader := preload("res://presentation/MediaPakReader.cs")
 const _CrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
+const _Prefetch := preload("res://presentation_gd/AssetPrefetchHelper.gd")
 const MEDIA_PREFIX := "media://"
 const MOD_PREFIX := "mod://"
 const MOD_LARGE_TEX_THRESHOLD_BYTES := 10 * 1024 * 1024
@@ -17,14 +18,16 @@ const LARGE_TEXTURE_SIGNAL_BYTES := 4 * 1024 * 1024
 ## Eviction drops only cache references, so assets attached to live nodes stay alive.
 
 const DEFAULT_BUDGET_BYTES := 256 * 1024 * 1024
-const ANDROID_BUDGET_BYTES := 128 * 1024 * 1024
-const ANDROID_ASTC_BUDGET_BYTES := 64 * 1024 * 1024
+const ANDROID_BUDGET_BYTES := 64 * 1024 * 1024
+const MOBILE_BEDROOM_TARGET_BYTES := 48 * 1024 * 1024
 # 64 MB keeps texture memory well under Jetsam limits on 3 GB RAM iOS devices.
 const IOS_BUDGET_BYTES := 64 * 1024 * 1024
 const MOBILE_BUDGET_BYTES := ANDROID_BUDGET_BYTES
 const LONG_AUDIO_CACHE_CAPACITY := 2
 const DEFAULT_LONG_AUDIO_BUDGET_BYTES := 32 * 1024 * 1024
-const IOS_LONG_AUDIO_BUDGET_BYTES := 16 * 1024 * 1024
+const MOBILE_LONG_AUDIO_BUDGET_BYTES := 12 * 1024 * 1024
+const IOS_LONG_AUDIO_BUDGET_BYTES := MOBILE_LONG_AUDIO_BUDGET_BYTES
+const LONG_AUDIO_PENDING_BUDGET_BYTES := 8 * 1024 * 1024
 const DESKTOP_BACKGROUND_TRIM_RATIO := 1.0
 const MOBILE_BACKGROUND_TRIM_RATIO := 0.25
 # iOS Jetsam treats backgrounded processes aggressively; drop cached non-active entries on pause.
@@ -32,7 +35,7 @@ const IOS_BACKGROUND_TRIM_RATIO := 0.0
 const PREFETCH_BUDGET_RATIO := 0.85
 const MAX_PREFETCH_INFLIGHT := 4
 const MAX_PREFETCH_PENDING := 8
-const _ALL_TEXTURE_KEYS: Dictionary = {}
+const _EMPTY_DICT: Dictionary = {}
 const MAX_PREFETCH_KEY_EPOCHS := 512
 const MAX_MISS_CACHE_ENTRIES := 1024
 const ESTIMATED_AUDIO_BYTES_PER_SEC := 24 * 1024 # ~192 kbps fallback when encoded byte size is unknown
@@ -62,8 +65,8 @@ class MemoryPolicy:
 		hd_enabled = p_hd_enabled
 		if p_long_audio_budget_bytes >= 0:
 			long_audio_budget_bytes = p_long_audio_budget_bytes
-		elif p_platform_name == "ios":
-			long_audio_budget_bytes = IOS_LONG_AUDIO_BUDGET_BYTES
+		elif p_platform_name == "ios" or p_platform_name == "android" or p_platform_name == "mobile":
+			long_audio_budget_bytes = MOBILE_LONG_AUDIO_BUDGET_BYTES
 		else:
 			long_audio_budget_bytes = DEFAULT_LONG_AUDIO_BUDGET_BYTES
 
@@ -297,11 +300,12 @@ var _prefetch_key_epochs: Dictionary = {}   # texture cache key -> invalidation 
 var _prefetch_key_epoch_counter: int = 0
 var _prefetch_live_used_bytes: int = 0
 var _prefetch_live_budget_bytes: int = DEFAULT_BUDGET_BYTES
-var _inflight_decode: Dictionary = {}  # key -> still wanted when the worker finishes
+var _inflight_decode: Dictionary = {}  # key -> TextureJob, protected by _prefetch_mutex
 var _pending_images: Dictionary = {}
 var _inflight_audio_decode: Dictionary = {}
 var _pending_audio: Dictionary = {}
 var _pending_bytes: int = 0
+var _pending_long_audio_bytes := 0
 var _prefetch_task_ids: Array[int] = []
 var low_memory_count: int = 0
 var _preload_suspended_until_msec: int = 0
@@ -385,7 +389,7 @@ static func platform_memory_policy(
 	if is_ios:
 		return MemoryPolicy.new("ios", IOS_BUDGET_BYTES, IOS_BACKGROUND_TRIM_RATIO, false, IOS_LONG_AUDIO_BUDGET_BYTES)
 	if is_android or is_mobile:
-		return MemoryPolicy.new("android", ANDROID_BUDGET_BYTES, MOBILE_BACKGROUND_TRIM_RATIO, false, DEFAULT_LONG_AUDIO_BUDGET_BYTES)
+		return MemoryPolicy.new("android", ANDROID_BUDGET_BYTES, MOBILE_BACKGROUND_TRIM_RATIO, false)
 	return MemoryPolicy.new("desktop", DEFAULT_BUDGET_BYTES, DESKTOP_BACKGROUND_TRIM_RATIO, true, DEFAULT_LONG_AUDIO_BUDGET_BYTES)
 
 
@@ -840,29 +844,8 @@ func texture(logical: String) -> Texture2D:
 		return _cache[key]
 	var prefetched := _take_pending_prefetch(key)
 	if not prefetched.is_empty():
-		var pre_img: Image = prefetched.get("image", null)
-		if pre_img != null:
-			var pre_bytes := int(prefetched.get("bytes", _image_byte_size(pre_img)))
-			var pre_source := str(prefetched.get("source", ""))
-			var pre_norm := str(prefetched.get("norm_log", _norm_key(logical)))
-			if pre_source == "hd":
-				var pre_hd_path := str(prefetched.get("hd_path", ""))
-				if not pre_hd_path.is_empty():
-					_hd_verified[pre_hd_path] = true
-			elif pre_source == "mod" and pre_bytes > MOD_LARGE_TEX_THRESHOLD_BYTES and not _logged_large_mod_textures.has(pre_norm):
-				_logged_large_mod_textures[pre_norm] = true
-				print("[MOD_LARGE_TEX] %s (%dx%d, %.2f MiB)" % [
-					logical,
-					pre_img.get_width(),
-					pre_img.get_height(),
-					float(pre_bytes) / (1024.0 * 1024.0),
-				])
-			var pre_tex := ImageTexture.create_from_image(pre_img)
-			_store(key, pre_tex, pre_bytes)
-			_emit_large_texture_if_needed(logical, pre_img, pre_bytes)
-			hits += 1
-			prefetch_hits += 1
-			return pre_tex
+		hits += 1
+		return _commit_prefetched_texture(key, prefetched, logical)
 	misses += 1
 	var norm_log := _norm_key(logical)
 	var tex_fault_key := "texture:" + norm_log
@@ -927,6 +910,20 @@ func texture(logical: String) -> Texture2D:
 	var tex := ImageTexture.create_from_image(image)
 	_store(key, tex, decoded_bytes)
 	_emit_large_texture_if_needed(logical, image, decoded_bytes)
+	return tex
+
+
+func _commit_prefetched_texture(key: String, entry: Dictionary, logical: String) -> Texture2D:
+	var image: Image = entry["image"]
+	var size := int(entry["bytes"])
+	prefetch_hits += 1
+	if entry["source"] == "mod":
+		return _commit_mod_texture(key, entry["norm_log"], logical, image)
+	if entry["source"] == "hd":
+		_hd_verified[entry["hd_path"]] = true
+	var tex := ImageTexture.create_from_image(image)
+	_store(key, tex, size)
+	_emit_large_texture_if_needed(logical, image, size)
 	return tex
 
 
@@ -1405,6 +1402,14 @@ func clear_preload_suspension() -> void:
 ## CPU-decode on WorkerThreadPool so texture() only uploads on the main thread. Skip when
 ## cached, inflight, suspended by low-memory circuit breaker, or at/above 85% of budget.
 func prefetch_texture_async(logical: String) -> void:
+	_prefetch_texture(logical, false)
+
+
+func prefetch_adjacent_texture(logical: String) -> void:
+	_prefetch_texture(logical, true)
+
+
+func _prefetch_texture(logical: String, lookahead: bool) -> void:
 	_reap_completed_prefetch_tasks()
 	if logical.is_empty() or budget_bytes <= 0 or is_preload_suspended():
 		return
@@ -1420,11 +1425,11 @@ func prefetch_texture_async(logical: String) -> void:
 	var max_prefetch_bytes := int(floorf(float(budget_bytes) * PREFETCH_BUDGET_RATIO))
 	_prefetch_mutex.lock()
 	if _inflight_decode.has(key):
-		_inflight_decode[key] = true
+		_inflight_decode[key].wanted = true
 		_prefetch_mutex.unlock()
 		return
 	var skip := _pending_images.has(key) \
-		or _inflight_decode.size() >= MAX_PREFETCH_INFLIGHT \
+		or _decode_pool_full() \
 		or (_pending_images.size() + _inflight_decode.size()) >= MAX_PREFETCH_PENDING \
 		or (used_bytes + _pending_bytes) >= max_prefetch_bytes
 	_prefetch_mutex.unlock()
@@ -1461,12 +1466,13 @@ func prefetch_texture_async(logical: String) -> void:
 
 	_prefetch_mutex.lock()
 	if _inflight_decode.has(key) or _pending_images.has(key) \
-			or _inflight_decode.size() >= MAX_PREFETCH_INFLIGHT \
+			or _decode_pool_full() \
 			or (_pending_images.size() + _inflight_decode.size()) >= MAX_PREFETCH_PENDING \
 			or (used_bytes + _pending_bytes) >= max_prefetch_bytes:
 		_prefetch_mutex.unlock()
 		return
-	_inflight_decode[key] = true
+	var job := _Prefetch.TextureJob.new()
+	_inflight_decode[key] = job
 	var task_epoch := _prefetch_epoch
 	var task_key_epoch := int(_prefetch_key_epochs.get(key, 0))
 	_prefetch_live_used_bytes = used_bytes
@@ -1474,11 +1480,12 @@ func prefetch_texture_async(logical: String) -> void:
 	_prefetch_mutex.unlock()
 
 	var task_id := WorkerThreadPool.add_task(
-		_run_prefetch_decode.bind(key, logical, norm_log, source_kind, target_path, source_reader, task_epoch, task_key_epoch),
+		_run_prefetch_decode.bind(key, logical, norm_log, source_kind, target_path, source_reader, task_epoch, task_key_epoch, job, lookahead),
 		false,
 		"AssetDB.prefetch"
 	)
 	if task_id >= 0:
+		job.task_id = task_id
 		_prefetch_task_ids.append(task_id)
 	else:
 		_prefetch_mutex.lock()
@@ -1487,54 +1494,47 @@ func prefetch_texture_async(logical: String) -> void:
 
 
 func _run_prefetch_decode(
-		key: String,
-		logical: String,
-		norm_log: String,
-		source_kind: String,
-		target_path: String,
-		source_reader: Object,
-		task_epoch: int,
-		task_key_epoch: int
+		key: String, logical: String, norm_log: String, source_kind: String,
+		target_path: String, source_reader: Object, task_epoch: int, task_key_epoch: int,
+		job: _Prefetch.TextureJob, lookahead: bool
 	) -> void:
-	var image: Image = null
-	match source_kind:
-		"mod":
-			if source_reader != null:
-				if source_reader.has_method("TryReadImage"):
-					var mod_res: Variant = source_reader.call("TryReadImage", target_path)
-					if mod_res is Dictionary:
-						var res_dict := mod_res as Dictionary
-						if str(res_dict.get("status", "")) == "ok":
-							var decoded: Variant = res_dict.get("image", null)
-							if decoded is Image:
-								image = decoded
-				elif source_reader.has_method("ReadImage"):
-					image = source_reader.call("ReadImage", target_path)
-		"hd", "media":
-			if source_reader != null:
-				image = _read_packed_image(source_reader, target_path)
-		"file":
-			image = AssetDB._image_from_file(target_path)
-	var img_bytes := AssetDB._image_byte_size(image) if image != null else 0
 	_prefetch_mutex.lock()
-	var wanted: bool = _inflight_decode[key]
-	_inflight_decode.erase(key)
-	var live_used := _prefetch_live_used_bytes
-	var live_budget := _prefetch_live_budget_bytes
-	if wanted and image != null and task_epoch == _prefetch_epoch \
-			and int(_prefetch_key_epochs.get(key, 0)) == task_key_epoch \
-			and _pending_images.size() < MAX_PREFETCH_PENDING \
-			and (live_used + _pending_bytes + img_bytes <= live_budget):
-		_pending_images[key] = {
-			"image": image,
-			"bytes": img_bytes,
-			"source": source_kind,
-			"hd_path": target_path if source_kind == "hd" else "",
-			"norm_log": norm_log,
-			"logical": logical,
-		}
-		_pending_bytes += img_bytes
+	if _inflight_decode.get(key) != job:
+		_prefetch_mutex.unlock()
+		return
+	if not job.wanted or not _prefetch_current(key, task_epoch, task_key_epoch):
+		_inflight_decode.erase(key)
+		_prefetch_mutex.unlock()
+		return
+	job.started = true
 	_prefetch_mutex.unlock()
+	var image := _Prefetch.decode_texture(source_kind, target_path, source_reader, lookahead)
+	var img_bytes := _image_byte_size(image)
+	_prefetch_mutex.lock()
+	if not job.claimed:
+		_inflight_decode.erase(key)
+	if image != null and (job.wanted or job.claimed) and _prefetch_current(key, task_epoch, task_key_epoch):
+		var entry := {"image": image, "bytes": img_bytes, "source": source_kind,
+			"hd_path": target_path if source_kind == "hd" else "", "norm_log": norm_log, "logical": logical}
+		if job.claimed:
+			job.result = entry
+		elif _pending_images.size() < MAX_PREFETCH_PENDING \
+				and (not lookahead or img_bytes <= _Prefetch.MAX_LOOKAHEAD_BYTES) \
+				and _prefetch_live_used_bytes + _pending_bytes + img_bytes <= _prefetch_live_budget_bytes:
+			_pending_images[key] = entry
+			_pending_bytes += img_bytes
+	_prefetch_mutex.unlock()
+
+
+# Caller holds _prefetch_mutex.
+func _prefetch_current(key: String, epoch: int, key_epoch: int) -> bool:
+	return epoch == _prefetch_epoch and int(_prefetch_key_epochs.get(key, 0)) == key_epoch
+
+
+func _decode_pool_full() -> bool:
+	# A queued task may still be retiring after its key passed to a synchronous draw.
+	return _prefetch_task_ids.size() >= MAX_PREFETCH_INFLIGHT \
+		or _inflight_decode.size() + _inflight_audio_decode.size() >= MAX_PREFETCH_INFLIGHT
 
 
 func _pending_prefetch_bytes() -> int:
@@ -1557,8 +1557,13 @@ func _trim_pending_prefetch_to(max_pending_bytes: int) -> int:
 			break
 		_pop_pending_image(oldest)
 		dropped += 1
-	if _pending_images.is_empty():
-		_pending_bytes = 0
+	if _pending_bytes > limit:
+		for key in _pending_audio.keys():
+			if _pending_bytes <= limit:
+				break
+			if not _pending_audio[key]["is_long"]:
+				_pop_pending_audio(key)
+				dropped += 1
 	_prefetch_mutex.unlock()
 	return dropped
 
@@ -1580,9 +1585,7 @@ func prefetch_audio_async(logical: String) -> void:
 	_prefetch_mutex.lock()
 	var skip := _inflight_audio_decode.has(key) \
 		or _pending_audio.has(key) \
-		or (_inflight_decode.size() + _inflight_audio_decode.size()) >= MAX_PREFETCH_INFLIGHT \
-		or _pending_audio.size() >= MAX_PREFETCH_PENDING \
-		or (used_bytes + _pending_bytes) >= max_prefetch_bytes
+		or _decode_pool_full() or _pending_audio.size() >= MAX_PREFETCH_PENDING
 	_prefetch_mutex.unlock()
 	if skip:
 		return
@@ -1616,12 +1619,14 @@ func prefetch_audio_async(logical: String) -> void:
 
 	_prefetch_mutex.lock()
 	if _inflight_audio_decode.has(key) or _pending_audio.has(key) \
-			or (_inflight_decode.size() + _inflight_audio_decode.size()) >= MAX_PREFETCH_INFLIGHT \
+			or _decode_pool_full() \
 			or _pending_audio.size() >= MAX_PREFETCH_PENDING \
-			or (used_bytes + _pending_bytes) >= max_prefetch_bytes:
+			or (is_long and _pending_long_audio_bytes >= LONG_AUDIO_PENDING_BUDGET_BYTES) \
+			or (not is_long and used_bytes + _pending_bytes >= max_prefetch_bytes):
 		_prefetch_mutex.unlock()
 		return
 	_inflight_audio_decode[key] = true
+	var available := LONG_AUDIO_PENDING_BUDGET_BYTES - _pending_long_audio_bytes
 	var task_epoch := _prefetch_epoch
 	var task_key_epoch := int(_prefetch_key_epochs.get(key, 0))
 	_prefetch_live_used_bytes = used_bytes
@@ -1629,7 +1634,7 @@ func prefetch_audio_async(logical: String) -> void:
 	_prefetch_mutex.unlock()
 
 	var task_id := WorkerThreadPool.add_task(
-		_run_prefetch_audio_decode.bind(key, source_kind, target_path, source_reader, is_long, task_epoch, task_key_epoch),
+		_run_prefetch_audio_decode.bind(key, source_kind, target_path, source_reader, is_long, task_epoch, task_key_epoch, available),
 		false,
 		"AssetDB.prefetch_audio"
 	)
@@ -1648,75 +1653,62 @@ func _run_prefetch_audio_decode(
 		source_reader: Object,
 		is_long: bool,
 		task_epoch: int,
-		task_key_epoch: int
+		task_key_epoch: int,
+		available: int = LONG_AUDIO_PENDING_BUDGET_BYTES
 	) -> void:
-	var stream: AudioStream = null
-	var raw_size := 0
-	match source_kind:
-		"mod":
-			if source_reader != null and source_reader.has_method("ReadAudioStream"):
-				stream = source_reader.call("ReadAudioStream", target_path)
-				if stream != null and source_reader.has_method("GetAudioEntrySize"):
-					raw_size = maxi(0, int(source_reader.call("GetAudioEntrySize", target_path)))
-		"media":
-			if source_reader != null:
-				if source_reader.has_method("ReadAudioStream"):
-					stream = source_reader.call("ReadAudioStream", target_path)
-					if stream != null and source_reader.has_method("GetEntrySize"):
-						raw_size = maxi(0, int(source_reader.call("GetEntrySize", target_path)))
-				elif source_reader.has_method("Read"):
-					var bytes: Variant = source_reader.call("Read", target_path)
-					if bytes is PackedByteArray and not (bytes as PackedByteArray).is_empty():
-						raw_size = (bytes as PackedByteArray).size()
-						stream = MediaSniffer.audio_from_bytes(bytes as PackedByteArray, target_path.get_extension())
-		"file":
-			var bytes := FileAccess.get_file_as_bytes(target_path)
-			if not bytes.is_empty():
-				raw_size = bytes.size()
-				stream = MediaSniffer.audio_from_bytes(bytes, target_path.get_extension())
-	if stream != null:
-		if "loop" in stream:
-			stream.set("loop", false)
-		if "loop_mode" in stream and stream is AudioStreamWAV:
-			(stream as AudioStreamWAV).loop_mode = AudioStreamWAV.LOOP_DISABLED
-	var aud_bytes := _audio_byte_size(stream, raw_size) if stream != null else 0
+	var entry := _Prefetch.decode_audio(source_kind, target_path, source_reader, is_long, available)
+	var size := int(entry.get("bytes", 0))
 	_prefetch_mutex.lock()
 	_inflight_audio_decode.erase(key)
-	var live_used := _prefetch_live_used_bytes
-	var live_budget := _prefetch_live_budget_bytes
-	if stream != null and task_epoch == _prefetch_epoch \
-			and int(_prefetch_key_epochs.get(key, 0)) == task_key_epoch \
-			and _pending_audio.size() < MAX_PREFETCH_PENDING \
-			and (is_long or (live_used + _pending_bytes + aud_bytes <= live_budget)):
-		_pending_audio[key] = {
-			"stream": stream,
-			"bytes": aud_bytes,
-			"is_long": is_long,
-		}
-		if not is_long:
-			_pending_bytes += aud_bytes
+	var fits := _pending_long_audio_bytes + size <= LONG_AUDIO_PENDING_BUDGET_BYTES if is_long \
+		else _prefetch_live_used_bytes + _pending_bytes + size <= _prefetch_live_budget_bytes
+	if entry.get("stream") != null and fits and _prefetch_current(key, task_epoch, task_key_epoch) \
+			and _pending_audio.size() < MAX_PREFETCH_PENDING:
+		_pending_audio[key] = entry
+		if is_long:
+			_pending_long_audio_bytes += size
+		else:
+			_pending_bytes += size
 	_prefetch_mutex.unlock()
 
 
 func _take_pending_audio(key: String) -> Dictionary:
 	_reap_completed_prefetch_tasks()
 	_prefetch_mutex.lock()
-	var entry: Dictionary = {}
-	if _pending_audio.has(key):
-		entry = _pending_audio[key]
-		_pending_audio.erase(key)
-		if not bool(entry.get("is_long", false)):
-			_pending_bytes = maxi(0, _pending_bytes - int(entry.get("bytes", 0)))
+	var entry := _pop_pending_audio(key) if _pending_audio.has(key) else {}
 	_prefetch_mutex.unlock()
+	return entry
+
+
+func _pop_pending_audio(key: String) -> Dictionary:
+	var entry: Dictionary = _pending_audio[key]
+	_pending_audio.erase(key)
+	if entry["is_long"]:
+		_pending_long_audio_bytes -= int(entry["bytes"])
+	else:
+		_pending_bytes -= int(entry["bytes"])
 	return entry
 
 
 func _take_pending_prefetch(key: String) -> Dictionary:
 	_reap_completed_prefetch_tasks()
 	_prefetch_mutex.lock()
-	var entry := _pop_pending_image(key) if _pending_images.has(key) else {}
+	if _pending_images.has(key):
+		var entry := _pop_pending_image(key)
+		_prefetch_mutex.unlock()
+		return entry
+	var job: _Prefetch.TextureJob = _inflight_decode.get(key)
+	if job != null:
+		_inflight_decode.erase(key)
+		job.claimed = true
 	_prefetch_mutex.unlock()
-	return entry
+	# Queued workers relinquish this key before decoding. Only an already running
+	# decoder owns the pixels needed by this synchronous draw.
+	if job != null and job.started:
+		WorkerThreadPool.wait_for_task_completion(job.task_id)
+		_prefetch_task_ids.erase(job.task_id)
+		return job.result
+	return _EMPTY_DICT
 
 
 # Caller holds _prefetch_mutex.
@@ -1731,7 +1723,7 @@ func cancel_texture_prefetches(keys: Dictionary) -> void:
 	_prefetch_mutex.lock()
 	for key in keys:
 		if _inflight_decode.has(key):
-			_inflight_decode[key] = false
+			_inflight_decode[key].wanted = false
 		elif _pending_images.has(key):
 			_pop_pending_image(key)
 	_prefetch_mutex.unlock()
@@ -1745,6 +1737,7 @@ func _clear_pending_prefetch() -> int:
 	_pending_images.clear()
 	_pending_audio.clear()
 	_pending_bytes = 0
+	_pending_long_audio_bytes = 0
 	_prefetch_mutex.unlock()
 	return dropped
 
@@ -1752,13 +1745,11 @@ func _clear_pending_prefetch() -> int:
 func _reap_completed_prefetch_tasks() -> void:
 	if _prefetch_task_ids.is_empty():
 		return
-	var remaining: Array[int] = []
-	for tid in _prefetch_task_ids:
+	for index in range(_prefetch_task_ids.size() - 1, -1, -1):
+		var tid := _prefetch_task_ids[index]
 		if WorkerThreadPool.is_task_completed(tid):
 			WorkerThreadPool.wait_for_task_completion(tid)
-		else:
-			remaining.append(tid)
-	_prefetch_task_ids = remaining
+			_prefetch_task_ids.remove_at(index)
 
 
 func drain_prefetch_tasks() -> void:
@@ -1799,7 +1790,7 @@ func can_accept_prefetch() -> bool:
 		return false
 	var max_prefetch_bytes := int(floorf(float(budget_bytes) * PREFETCH_BUDGET_RATIO))
 	_prefetch_mutex.lock()
-	var ok := _inflight_decode.size() < MAX_PREFETCH_INFLIGHT \
+	var ok := not _decode_pool_full() \
 		and (_pending_images.size() + _inflight_decode.size()) < MAX_PREFETCH_PENDING \
 		and (used_bytes + _pending_bytes) < max_prefetch_bytes
 	_prefetch_mutex.unlock()
@@ -1814,7 +1805,7 @@ func commit_ready_prefetches(max_items: int = 4) -> int:
 
 
 ## Time-budgeted variant of commit_ready_prefetches() for idle frame slicing.
-func commit_ready_prefetches_budgeted(max_items: int = 4, budget_usec: int = 0, texture_keys: Dictionary = _ALL_TEXTURE_KEYS) -> int:
+func commit_ready_prefetches_budgeted(max_items: int = 4, budget_usec: int = 0, texture_keys: Dictionary = _EMPTY_DICT) -> int:
 	_reap_completed_prefetch_tasks()
 	var limit := maxi(1, max_items)
 	var committed := 0
@@ -1826,10 +1817,7 @@ func commit_ready_prefetches_budgeted(max_items: int = 4, budget_usec: int = 0, 
 		var akeys := _pending_audio.keys()
 		for ak in akeys:
 			var akey := str(ak)
-			var aentry: Dictionary = _pending_audio[akey]
-			_pending_audio.erase(akey)
-			if not bool(aentry.get("is_long", false)):
-				_pending_bytes = maxi(0, _pending_bytes - int(aentry.get("bytes", 0)))
+			var aentry := _pop_pending_audio(akey)
 			aentry["_cache_key"] = akey
 			ready_audio.append(aentry)
 		if _pending_images.is_empty() and _pending_audio.is_empty():
@@ -1875,29 +1863,7 @@ func commit_ready_prefetches_budgeted(max_items: int = 4, budget_usec: int = 0, 
 		_prefetch_mutex.unlock()
 		if _cache.has(key) and _cache[key] is Texture2D:
 			continue
-		var pre_img: Image = entry.get("image", null)
-		if pre_img == null:
-			continue
-		var pre_bytes := int(entry.get("bytes", _image_byte_size(pre_img)))
-		var pre_source := str(entry.get("source", ""))
-		var pre_norm := str(entry.get("norm_log", ""))
-		var logical := str(entry.get("logical", pre_norm))
-		if pre_source == "hd":
-			var pre_hd_path := str(entry.get("hd_path", ""))
-			if not pre_hd_path.is_empty():
-				_hd_verified[pre_hd_path] = true
-		elif pre_source == "mod" and pre_bytes > MOD_LARGE_TEX_THRESHOLD_BYTES and not _logged_large_mod_textures.has(pre_norm):
-			_logged_large_mod_textures[pre_norm] = true
-			print("[MOD_LARGE_TEX] %s (%dx%d, %.2f MiB)" % [
-				logical,
-				pre_img.get_width(),
-				pre_img.get_height(),
-				float(pre_bytes) / (1024.0 * 1024.0),
-			])
-		var pre_tex := ImageTexture.create_from_image(pre_img)
-		_store(key, pre_tex, pre_bytes)
-		_emit_large_texture_if_needed(logical, pre_img, pre_bytes)
-		prefetch_hits += 1
+		_commit_prefetched_texture(key, entry, entry["logical"])
 		tex_committed += 1
 		committed += 1
 	return committed
@@ -1924,10 +1890,7 @@ func invalidate(logical: String) -> void:
 	if _pending_images.has(tex_key):
 		_pop_pending_image(tex_key)
 	if _pending_audio.has(aud_key):
-		var old_aud: Dictionary = _pending_audio[aud_key]
-		_pending_audio.erase(aud_key)
-		if not bool(old_aud.get("is_long", false)):
-			_pending_bytes = maxi(0, _pending_bytes - int(old_aud.get("bytes", 0)))
+		_pop_pending_audio(aud_key)
 	_prefetch_mutex.unlock()
 	_erase_cache_key(tex_key)
 	_erase_cache_key(aud_key)
@@ -1978,6 +1941,9 @@ func clear() -> void:
 
 
 func _store(key: String, resource: Resource, size_bytes: int) -> void:
+	if size_bytes > budget_bytes and memory_policy.platform_name != "desktop":
+		_erase_cache_key(key)
+		return
 	if _sizes.has(key):
 		used_bytes -= int(_sizes[key])
 	_cache.erase(key)
@@ -2061,10 +2027,30 @@ func _evict_to(target_bytes: int, min_entries: int) -> int:
 
 
 func _evict() -> void:
-	if budget_bytes == ANDROID_BUDGET_BYTES and memory_policy.platform_name == "android" \
-			and media_pak is MediaPakReader and media_pak.SupportsHardwareAstc() and media_pak.HasAstcEntries():
-		budget_bytes = ANDROID_ASTC_BUDGET_BYTES
-	_evict_to(budget_bytes, 1)
+	_evict_to(budget_bytes, 1 if memory_policy.platform_name == "desktop" else 0)
+
+
+func trim_for_stable_bedroom(hidden_slots: Dictionary = _EMPTY_DICT) -> int:
+	if memory_policy.platform_name == "desktop":
+		return 0
+	var released := 0
+	for slot in hidden_slots:
+		var key := _tex_cache_key(hidden_slots[slot])
+		if int(_sizes.get(key, 0)) > LARGE_TEXTURE_SIGNAL_BYTES:
+			_erase_cache_key(key)
+			evictions += 1
+			released += 1
+	return released + trim_to(mini(budget_bytes, MOBILE_BEDROOM_TARGET_BYTES))
+
+
+func release_startup_textures() -> void:
+	# The splash and live title nodes retain their own references until they exit.
+	for key in _cache.keys():
+		if key.begins_with("tex:systemfile/logo.") or key.begins_with("tex:systemfile/logo2.") \
+				or (key.begins_with("tex:picture/title") and _sizes[key] >= 1024 * 1024) \
+				or key.begins_with("tex:systemgraphic/titlegraphic."):
+			_erase_cache_key(key)
+			evictions += 1
 
 
 ## Evict LRU references to target; RefCounted ownership keeps live nodes/audio valid.
@@ -2125,6 +2111,9 @@ func on_low_memory() -> int:
 
 
 func memory_stats() -> Dictionary:
+	_prefetch_mutex.lock()
+	var pending_long := _pending_long_audio_bytes
+	_prefetch_mutex.unlock()
 	return {
 		"platform": memory_policy.platform_name if memory_policy != null else "desktop",
 		"used_bytes": used_bytes,
@@ -2138,6 +2127,7 @@ func memory_stats() -> Dictionary:
 		"long_audio_budget_bytes": long_audio_budget_bytes,
 		"pending_prefetch": pending_prefetch_count(),
 		"pending_bytes": _pending_prefetch_bytes(),
+		"pending_long_audio_bytes": pending_long,
 		"prefetch_hits": prefetch_hits,
 		"low_memory_count": low_memory_count,
 		"preload_suspended": is_preload_suspended(),

@@ -193,19 +193,36 @@ func apply_effect(state: Dictionary, kind: int, duration: int, args: Array) -> v
 				}
 
 
-## Advance one frame of 290 effects (flash/blink, shake, zoom, breath, pattern).
-func tick_effects(state: Dictionary) -> void:
-	var kept: Array = []
-	var expired_flash := false
-	for effect in state.get("effects", []):
-		var fx: Dictionary = effect
+static func needs_continuous_redraw(state: Dictionary) -> bool:
+	if state.fade > 0 or state.transition != null or state.tone_transition != null or not state.effects.is_empty():
+		return true
+	var zoom: Variant = state.zoom
+	if zoom != null and int(zoom.get("elapsed", 0)) < int(zoom.get("duration", 0)):
+		return true
+	var shake: Variant = state.shake
+	if shake != null and int(shake.get("period", 1)) <= 1:
+		return true
+	var pattern: Variant = state.pattern
+	if pattern != null and not pattern.get("done", false) and int(pattern.get("interval", 1)) <= 1 \
+			and pattern.get("from", 0) != pattern.get("to", 0):
+		return true
+	var breath: Variant = state.breath
+	if breath == null:
+		return false
+	var period := maxi(1, int(breath.get("period", 1)))
+	return period > 1 and int(breath.get("elapsed", 0)) % (period + maxi(0, int(breath.get("rest", 0)))) < period
+
+
+## Elapsed time belongs to the VM clock. Only changes in the sampled effect need painting.
+func tick_effects(state: Dictionary) -> bool:
+	var effects: Array = state.effects
+	var changed := not effects.is_empty()
+	for i in range(effects.size() - 1, -1, -1):
+		var fx: Dictionary = effects[i]
 		fx["age"] = int(fx.get("age", 0)) + 1
 		if int(fx.get("kind", 0)) != 5 and int(fx["age"]) >= int(fx.get("duration", 1)):
-			expired_flash = true
-			continue
-		kept.append(fx)
-	state["effects"] = kept
-	if expired_flash and kept.is_empty():
+			effects.remove_at(i)
+	if changed and effects.is_empty():
 		sync_zero_tone_visibility(state)
 	var shake: Variant = state.get("shake", null)
 	if shake != null:
@@ -214,21 +231,35 @@ func tick_effects(state: Dictionary) -> void:
 		var period := maxi(1, int(sh.get("period", 1)))
 		if int(sh.get("count", SHAKE_ENDLESS)) < SHAKE_ENDLESS and int(sh["elapsed"]) / period >= int(sh["count"]):
 			state["shake"] = null
+			changed = true
+		elif int(sh["elapsed"]) % period == 0:
+			changed = true
 	var zoom: Variant = state.get("zoom", null)
 	if zoom != null:
 		var z: Dictionary = zoom
-		z["elapsed"] = mini(int(z.get("duration", 0)), int(z.get("elapsed", 0)) + 1)
+		var elapsed := int(z.get("elapsed", 0))
+		z["elapsed"] = mini(int(z.get("duration", 0)), elapsed + 1)
+		changed = changed or z["elapsed"] != elapsed
 	var breath: Variant = state.get("breath", null)
 	if breath != null:
 		var b: Dictionary = breath
 		b["elapsed"] = int(b.get("elapsed", 0)) + 1
+		var period := maxi(1, int(b.get("period", 1)))
+		var cycle := period + maxi(0, int(b.get("rest", 0)))
+		var phase := int(b["elapsed"]) % cycle
+		# Entering rest resets growth. The first sample of the next cycle is also zero.
+		changed = changed or (period > 1 and (cycle == period or (phase > 0 and phase <= period)))
 	var pattern: Variant = state.get("pattern", null)
 	if pattern != null:
 		var p: Dictionary = pattern
 		p["elapsed"] = int(p.get("elapsed", 0)) + 1
 		if int(p["elapsed"]) >= maxi(1, int(p.get("interval", 1))):
 			p["elapsed"] = 0
-			step_pattern(p)
+			if not p.get("done", false):
+				var cell := int(p.get("cell", 0))
+				step_pattern(p)
+				changed = changed or p["cell"] != cell or bool(p.get("done", false))
+	return changed
 
 
 static func effect_offset(state: Dictionary) -> Vector2:
