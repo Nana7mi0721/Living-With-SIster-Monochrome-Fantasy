@@ -220,6 +220,18 @@ public sealed partial class ModVfs : IDisposable
         };
     }
 
+    internal string ComputeCurrentScriptProfileHash()
+    {
+        List<FileRecord> records;
+        long generation;
+        lock (_gate)
+        {
+            records = CollectActiveScriptRecordsUnsafe();
+            generation = _mountGeneration;
+        }
+        return ComputeScriptProfileHashV2(records, generation, out _);
+    }
+
     private string ComputeScriptProfileHashV2(
         List<FileRecord> activeScriptRecords,
         long mountGen,
@@ -258,6 +270,8 @@ public sealed partial class ModVfs : IDisposable
                     rec.LastWriteUtcTicks);
                 lock (_scriptHashCacheGate)
                 {
+                    if (_mountGeneration != mountGen)
+                        return "";
                     if (_scriptHashCache.TryGetValue(cacheKey, out byte[]? cached))
                     {
                         fileDigest = cached;
@@ -275,8 +289,11 @@ public sealed partial class ModVfs : IDisposable
                     Interlocked.Increment(ref _scriptHashCacheMisses);
                     if (canCache)
                     {
+                        BeforeScriptHashPublish?.Invoke();
                         lock (_scriptHashCacheGate)
                         {
+                            if (_mountGeneration != mountGen)
+                                return "";
                             if (_scriptHashCache.Count >= MaxScriptHashCacheEntries)
                                 _scriptHashCache.Clear();
                             _scriptHashCache[cacheKey] = fileDigest;
@@ -499,16 +516,25 @@ public sealed partial class ModVfs : IDisposable
             return false;
 
         byte[]? rented = null;
+        byte[]? poolBuf = null;
         try
         {
-            if (record.WolfArchive != null && record.WolfEntry != null)
+            if (record.WolfArchive != null && record.WolfEntry is { } wolf)
             {
-                return record.WolfArchive.TryReadEntryIntoBuffer(
-                    record.WolfEntry,
-                    rentBuffer,
-                    returnBuffer,
-                    out buffer,
-                    out length);
+                // The nested reader holds its own lock through both callbacks. Keep ownership here.
+                if (record.SizeBytes == 0
+                    || (wolf.PressDataSize != WolfArchiveReader.NoCompress && wolf.PressDataSize > WolfArchiveReader.MaxEntryBytes)
+                    || (wolf.HuffPressDataSize != WolfArchiveReader.NoCompress && wolf.HuffPressDataSize > WolfArchiveReader.MaxEntryBytes))
+                    return false;
+                byte[] destination = rentBuffer((int)record.SizeBytes);
+                rented = destination;
+                if (destination.Length < record.SizeBytes)
+                    return false;
+                if (!record.WolfArchive.TryReadEntryIntoBuffer(
+                    wolf, _ => destination, static _ => { }, out buffer, out length))
+                    return false;
+                rented = null;
+                return true;
             }
 
             if (!record.Source.IsZip)
@@ -516,18 +542,25 @@ public sealed partial class ModVfs : IDisposable
                 if (HasReparsePointInAncestorChain(record.Source.RootPath, record.RawLocator)
                     || (File.GetAttributes(record.RawLocator) & FileAttributes.ReparsePoint) != 0)
                     return false;
-                using var fs = new FileStream(record.RawLocator, FileMode.Open, FileAccess.Read, FileShare.Read);
-                if (fs.Length <= 0 || fs.Length > MaxEntryReadBytes)
-                    return false;
-                int size = (int)fs.Length;
-                rented = rentBuffer(size);
-                fs.ReadExactly(rented.AsSpan(0, size));
+                int size;
+                using (var fs = new FileStream(record.RawLocator, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    long fileLength = fs.Length;
+                    if (fileLength <= 0 || fileLength > MaxEntryReadBytes)
+                        return false;
+                    size = (int)fileLength;
+                    rented = rentBuffer(size);
+                    if (rented.Length < size)
+                        return false;
+                    fs.ReadExactly(rented.AsSpan(0, size));
+                }
                 buffer = rented;
                 length = size;
                 rented = null;
                 return true;
             }
 
+            int total = 0;
             lock (record.Source.ReadLock)
             {
                 ZipArchive? archive = record.Source.Archive;
@@ -538,49 +571,44 @@ public sealed partial class ModVfs : IDisposable
                     return false;
 
                 using Stream stream = entry.Open();
-                byte[] poolBuf = ArrayPool<byte>.Shared.Rent(16384);
-                try
+                poolBuf = ArrayPool<byte>.Shared.Rent(16384);
+                while (true)
                 {
-                    int total = 0;
-                    while (true)
+                    if (total >= poolBuf.Length)
                     {
-                        if (total >= poolBuf.Length)
+                        long nextCapLong = Math.Min((long)poolBuf.Length * 2L, MaxEntryReadBytes);
+                        if (nextCapLong <= total)
                         {
-                            long nextCapLong = Math.Min((long)poolBuf.Length * 2L, MaxEntryReadBytes);
-                            if (nextCapLong <= total)
-                            {
-                                Span<byte> probe = stackalloc byte[1];
-                                if (stream.Read(probe) > 0)
-                                    return false;
-                                break;
-                            }
-                            byte[] grown = ArrayPool<byte>.Shared.Rent((int)nextCapLong);
-                            poolBuf.AsSpan(0, total).CopyTo(grown);
-                            ArrayPool<byte>.Shared.Return(poolBuf);
-                            poolBuf = grown;
-                        }
-
-                        int remaining = (int)Math.Min(poolBuf.Length - total, MaxEntryReadBytes - total);
-                        int n = stream.Read(poolBuf, total, remaining);
-                        if (n <= 0)
+                            Span<byte> probe = stackalloc byte[1];
+                            if (stream.Read(probe) > 0)
+                                return false;
                             break;
-                        total += n;
+                        }
+                        byte[] grown = ArrayPool<byte>.Shared.Rent((int)nextCapLong);
+                        poolBuf.AsSpan(0, total).CopyTo(grown);
+                        ArrayPool<byte>.Shared.Return(poolBuf);
+                        poolBuf = grown;
                     }
-                    if (total <= 0)
-                        return false;
 
-                    rented = rentBuffer(total);
-                    poolBuf.AsSpan(0, total).CopyTo(rented);
-                    buffer = rented;
-                    length = total;
-                    rented = null;
-                    return true;
-                }
-                finally
-                {
-                    ArrayPool<byte>.Shared.Return(poolBuf);
+                    int remaining = (int)Math.Min(poolBuf.Length - total, MaxEntryReadBytes - total);
+                    int n = stream.Read(poolBuf, total, remaining);
+                    if (n <= 0)
+                        break;
+                    total += n;
                 }
             }
+
+            // The bounded snapshot survives archive disposal. Caller callbacks may reenter the VFS.
+            if (total <= 0)
+                return false;
+            rented = rentBuffer(total);
+            if (rented.Length < total)
+                return false;
+            poolBuf.AsSpan(0, total).CopyTo(rented);
+            buffer = rented;
+            length = total;
+            rented = null;
+            return true;
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ObjectDisposedException or OverflowException)
         {
@@ -588,6 +616,8 @@ public sealed partial class ModVfs : IDisposable
         }
         finally
         {
+            if (poolBuf != null)
+                ArrayPool<byte>.Shared.Return(poolBuf);
             if (rented != null)
                 returnBuffer(rented);
         }

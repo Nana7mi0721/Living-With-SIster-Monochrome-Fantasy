@@ -4,6 +4,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using Lwsmf.Core;
 using Xunit;
 using static Lwsmf.Core.Tests.AuditTestFixtures;
@@ -1519,6 +1521,120 @@ public sealed class ModVfsAndArchiveTests
     }
 
     [Fact]
+    public void ModVfs_ZipAudioReturnsOnlyFailedRentalsAndAllowsRetryAfterCancellation()
+    {
+        string tmp = CreateTempDir("zip_audio");
+        try
+        {
+            byte[] payload = [1, 2, 3, 4];
+            using (var zip = ZipFile.Open(Path.Combine(tmp, "audio.zip"), ZipArchiveMode.Create))
+                WriteZipEntry(zip, "Data/BGM/sample.ogg", payload);
+            using var vfs = new ModVfs();
+            vfs.Mount(tmp, new ModConfigFileDto
+            {
+                Mods = [new() { Id = "audio", SourcePath = "audio.zip", Enabled = true }],
+            });
+            const string path = "BGM/sample.ogg";
+            var returned = new List<byte[]>();
+            Assert.Throws<OperationCanceledException>(() => vfs.TryReadAudioBytes(path,
+                _ => throw new OperationCanceledException(), returned.Add, out _, out _, out _, out _));
+            Assert.Empty(returned);
+            byte[] shortBuffer = new byte[payload.Length - 1];
+            Assert.False(vfs.TryReadAudioBytes(path, _ => shortBuffer, returned.Add,
+                out byte[]? failed, out int failedLength, out _, out _));
+            Assert.Null(failed);
+            Assert.Equal(0, failedLength);
+            Assert.Same(shortBuffer, Assert.Single(returned));
+            Assert.True(vfs.TryReadAudioBytes(path, size => new byte[size], returned.Add,
+                out byte[]? result, out int length, out _, out _));
+            Assert.Equal(payload.Length, length);
+            Assert.Equal(payload, result);
+            Assert.Single(returned);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ModVfs_ZipBufferCallbackAllowsConcurrentCloseAndReentry(bool nestedWolf)
+    {
+        string tmp = CreateTempDir("zip_callback");
+        try
+        {
+            byte[] payload = new byte[40_000];
+            new Random(42).NextBytes(payload);
+            using (var zip = ZipFile.Open(Path.Combine(tmp, "textures.zip"), ZipArchiveMode.Create))
+            {
+                var entry = zip.CreateEntry(nestedWolf ? "Data/Picture.wolf" : "Data/Picture/img.png");
+                using Stream stream = entry.Open();
+                stream.Write(nestedWolf
+                    ? BuildMinimalUnencryptedV8Archive("img.png", (ulong)payload.Length,
+                        WolfArchiveReader.NoCompress, WolfArchiveReader.NoCompress, payload, 0xFF)
+                    : payload);
+            }
+
+            using var vfs = new ModVfs();
+            vfs.Mount(tmp, new ModConfigFileDto
+            {
+                Mods = [new() { Id = "textures", SourcePath = "textures.zip", Enabled = true }],
+            });
+            Assert.True(vfs.HasFile("Picture/img.png"));
+            var timeout = TimeSpan.FromSeconds(5);
+            var renting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var closed = new ManualResetEventSlim();
+            var close = Task.Run(async () =>
+            {
+                await renting.Task.WaitAsync(timeout);
+                vfs.Close();
+                closed.Set();
+            });
+            var read = Task.Run(() =>
+            {
+                byte[]? rented = null;
+                int returns = 0;
+                bool ok = vfs.TryReadTextureBytes("Picture/img.png", size =>
+                {
+                    renting.SetResult();
+                    Assert.True(closed.Wait(timeout), "Close was blocked by the buffer callback");
+                    Assert.Equal(0, vfs.FileCount);
+                    Assert.Equal(payload.Length, size);
+                    return rented = new byte[size];
+                }, returned =>
+                {
+                    Assert.Same(rented, returned);
+                    Assert.Equal(0, vfs.FileCount);
+                    returns++;
+                }, out byte[]? buffer, out int length, out _, out _);
+
+                if (nestedWolf)
+                {
+                    Assert.False(ok);
+                    Assert.Null(buffer);
+                    Assert.Equal(0, length);
+                    Assert.Equal(1, returns);
+                }
+                else
+                {
+                    Assert.True(ok);
+                    Assert.Same(rented, buffer);
+                    Assert.Equal(payload.Length, length);
+                    Assert.Equal(payload, buffer);
+                    Assert.Equal(0, returns);
+                }
+            });
+            await Task.WhenAll(read, close).WaitAsync(timeout + timeout);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
     public void ModVfs_NestedWolfTempFile_ReadsWithoutDoubleCopyAndCleansUpOnClose()
     {
         string tmp = CreateTempDir("nested_wolf_tmp");
@@ -1731,23 +1847,97 @@ public sealed class ModVfsAndArchiveTests
             Assert.Equal(1, vfs.ScriptHashCacheMisses);
             Assert.Equal(0, vfs.ScriptHashCacheHits);
 
-            // Remounting the unchanged entry hits the cache and keeps the exact hash.
-            vfs.Mount(tmp, cfg);
+            Assert.Equal(hash1, vfs.ComputeCurrentScriptProfileHash());
             Assert.Equal(hash1, vfs.ScriptProfileHash);
             Assert.Equal(1, vfs.ScriptHashCacheMisses);
             Assert.Equal(1, vfs.ScriptHashCacheHits);
 
-            // Updating file content/mtime invalidates the cache entry and changes the hash.
+            vfs.Mount(tmp, cfg);
+            Assert.Equal(hash1, vfs.ScriptProfileHash);
+            Assert.Equal(2, vfs.ScriptHashCacheMisses);
+            Assert.Equal(1, vfs.ScriptHashCacheHits);
+
             File.WriteAllBytes(cePath, [9, 8, 7, 6, 5, 4, 3, 2, 1]);
             File.SetLastWriteTimeUtc(cePath, new DateTime(2026, 1, 11, 0, 0, 0, DateTimeKind.Utc));
             vfs.Mount(tmp, cfg);
             string hash2 = vfs.ScriptProfileHash;
             Assert.NotEqual(hash1, hash2);
-            Assert.Equal(2, vfs.ScriptHashCacheMisses);
+            Assert.Equal(3, vfs.ScriptHashCacheMisses);
+            Assert.Equal(1, vfs.ScriptHashCacheHits);
+            vfs.Close();
+            Assert.Equal(0, vfs.ScriptHashCacheCount);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ModVfs_RemountReplacesSameMetadataHashEvenWhenOldDigestFinishesLate(bool delayOldDigest)
+    {
+        string tmp = CreateTempDir("script_remount");
+        using var vfs = new ModVfs();
+        using var release = new ManualResetEventSlim();
+        var computed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timeout = TimeSpan.FromSeconds(5);
+        Task oldMount = Task.CompletedTask;
+        try
+        {
+            string path = Path.Combine(tmp, "mod", "BasicData", "CommonEvent.dat");
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllBytes(path, "first"u8.ToArray());
+            DateTime stamp = File.GetLastWriteTimeUtc(path);
+            var cfg = new ModConfigFileDto
+            {
+                Mods = [new() { Id = "mod", SourcePath = "mod", Enabled = true }],
+            };
+            using var reference = new ModVfs();
+            reference.Mount(tmp, cfg);
+            string original = reference.ScriptProfileHash;
+            Assert.Equal(16, original.Length);
+            if (delayOldDigest)
+            {
+                vfs.BeforeScriptHashPublish = () =>
+                {
+                    computed.SetResult();
+                    Assert.True(release.Wait(timeout));
+                };
+                oldMount = Task.Run(() => vfs.Mount(tmp, cfg));
+                await computed.Task.WaitAsync(timeout);
+                vfs.BeforeScriptHashPublish = null;
+            }
+            else
+            {
+                vfs.Mount(tmp, cfg);
+                Assert.Equal(original, vfs.ScriptProfileHash);
+            }
+
+            byte[] replacement = "other"u8.ToArray();
+            Assert.Equal(new FileInfo(path).Length, replacement.LongLength);
+            File.WriteAllBytes(path, replacement);
+            File.SetLastWriteTimeUtc(path, stamp);
+            Assert.Equal(stamp, File.GetLastWriteTimeUtc(path));
+            using var fresh = new ModVfs();
+            fresh.Mount(tmp, cfg);
+            Assert.NotEqual(original, fresh.ScriptProfileHash);
+            Assert.Equal(reference.LegacyScriptProfileHash, fresh.LegacyScriptProfileHash);
+            vfs.Mount(tmp, cfg);
+            release.Set();
+            await oldMount.WaitAsync(timeout);
+
+            Assert.Equal(replacement, vfs.ReadBytes("BasicData/CommonEvent.dat"));
+            Assert.Equal(fresh.ScriptProfileHash, vfs.ScriptProfileHash);
+            Assert.Equal(fresh.ScriptProfileHash, vfs.ComputeCurrentScriptProfileHash());
+            Assert.Equal(1, vfs.ScriptHashCacheCount);
             Assert.Equal(1, vfs.ScriptHashCacheHits);
         }
         finally
         {
+            release.Set();
+            await oldMount.WaitAsync(timeout);
             Directory.Delete(tmp, recursive: true);
         }
     }

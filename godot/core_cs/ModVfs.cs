@@ -145,6 +145,7 @@ public sealed partial class ModVfs : IDisposable
 
     internal long ScriptHashCacheHits => Interlocked.Read(ref _scriptHashCacheHits);
     internal long ScriptHashCacheMisses => Interlocked.Read(ref _scriptHashCacheMisses);
+    internal Action? BeforeScriptHashPublish { get; set; }
     internal int ScriptHashCacheCount
     {
         get { lock (_scriptHashCacheGate) return _scriptHashCache.Count; }
@@ -215,10 +216,6 @@ public sealed partial class ModVfs : IDisposable
                 return;
             ClearUnsafe();
             _disposed = true;
-        }
-        lock (_scriptHashCacheGate)
-        {
-            _scriptHashCache.Clear();
         }
     }
 
@@ -532,7 +529,12 @@ public sealed partial class ModVfs : IDisposable
 
     private void ClearUnsafe()
     {
-        Interlocked.Increment(ref _mountGeneration);
+        // Cache publication and invalidation must observe the same generation under one lock.
+        lock (_scriptHashCacheGate)
+        {
+            Interlocked.Increment(ref _mountGeneration);
+            _scriptHashCache.Clear();
+        }
         foreach (MountedSource mount in _mounts)
             mount.Dispose();
         _mounts.Clear();
