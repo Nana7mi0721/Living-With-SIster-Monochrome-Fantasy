@@ -56,17 +56,13 @@ func run_suite() -> bool:
 	# 3b. Right and middle presses expose held state for opcode 124 fields 8/9; releases clear it.
 	if not _router.right_pressed:
 		failures.append("right press should latch right_pressed")
-	var right_release := _mouse(MOUSE_BUTTON_RIGHT)
-	right_release.pressed = false
-	_router.handle_event(right_release)
+	_router.handle_event(_mouse(MOUSE_BUTTON_RIGHT, false))
 	if _router.right_pressed:
 		failures.append("right release should clear right_pressed")
 	_router.handle_event(_mouse(MOUSE_BUTTON_MIDDLE))
 	if not _router.middle_pressed:
 		failures.append("middle press should latch middle_pressed")
-	var middle_release := _mouse(MOUSE_BUTTON_MIDDLE)
-	middle_release.pressed = false
-	_router.handle_event(middle_release)
+	_router.handle_event(_mouse(MOUSE_BUTTON_MIDDLE, false))
 	if _router.middle_pressed:
 		failures.append("middle release should clear middle_pressed")
 
@@ -138,9 +134,7 @@ func run_suite() -> bool:
 	_router.clear_frame_latches()
 	if (_router.held_mask() & InputRouter.MASK_OK) == 0:
 		failures.append("held left button must keep MASK_OK set across frames")
-	var left_release := _mouse(MOUSE_BUTTON_LEFT)
-	left_release.pressed = false
-	_router.handle_event(left_release)
+	_router.handle_event(_mouse(MOUSE_BUTTON_LEFT, false))
 	_router.clear_frame_latches()
 	if (_router.held_mask() & InputRouter.MASK_OK) != 0:
 		failures.append("releasing left button must clear MASK_OK")
@@ -177,9 +171,7 @@ func run_suite() -> bool:
 	_router.clear_frame_latches()
 	if (_router.held_mask() & InputRouter.MASK_CANCEL) == 0:
 		failures.append("a held right button should keep MASK_CANCEL set")
-	var release := _mouse(MOUSE_BUTTON_RIGHT)
-	release.pressed = false
-	_router.handle_event(release)
+	_router.handle_event(_mouse(MOUSE_BUTTON_RIGHT, false))
 	_router.clear_frame_latches()
 	if (_router.held_mask() & InputRouter.MASK_CANCEL) != 0:
 		failures.append("releasing the right button must clear MASK_CANCEL")
@@ -200,8 +192,7 @@ func run_suite() -> bool:
 		failures.append("sub-pixel motion (<1px) should not emit hover_changed")
 
 	# 14. A newly entered event masks the opening click until physical release.
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 	_router.handle_event(_mouse(MOUSE_BUTTON_LEFT))
 	if not _router.click_latched():
 		failures.append("test setup must latch the opening click")
@@ -212,9 +203,7 @@ func run_suite() -> bool:
 		failures.append("event entry must mask the opening click for 123")
 	if _router.left_frame_pressed():
 		failures.append("event entry must mask the opening click for 124")
-	var suppress_release := _mouse(MOUSE_BUTTON_LEFT)
-	suppress_release.pressed = false
-	_router.handle_event(suppress_release)
+	_router.handle_event(_mouse(MOUSE_BUTTON_LEFT, false))
 	if _router.action_entry_suppressed():
 		failures.append("releasing the opening click must end action suppression")
 	_router.handle_event(_mouse(MOUSE_BUTTON_LEFT))
@@ -224,18 +213,13 @@ func run_suite() -> bool:
 	_router.clear_suppression()
 	if _router.action_entry_suppressed():
 		failures.append("clear_suppression() must clear entry suppression after focus loss")
-	var final_left_release := _mouse(MOUSE_BUTTON_LEFT)
-	final_left_release.pressed = false
-	_router.handle_event(final_left_release)
+	_router.handle_event(_mouse(MOUSE_BUTTON_LEFT, false))
 
 	# 15. Fast click (press + release before advance_frame / suppress_action_until_release)
 	# must release entry suppression cleanly on clear_frame_latches() without swallowing the next click.
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 	_router.handle_event(_mouse(MOUSE_BUTTON_LEFT))
-	var fast_release := _mouse(MOUSE_BUTTON_LEFT)
-	fast_release.pressed = false
-	_router.handle_event(fast_release)
+	_router.handle_event(_mouse(MOUSE_BUTTON_LEFT, false))
 	_router.suppress_action_until_release()
 	if not _router.action_entry_suppressed():
 		failures.append("fast-click entry must arm suppression for the current frame")
@@ -259,8 +243,7 @@ func run_suite() -> bool:
 		failures.append("mask 145 must accept MASK_OK")
 
 	# 17. Physical button reconciliation clears stuck pointer_pressed when mouse-up was swallowed by UI.
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 	_router.handle_event(_mouse(MOUSE_BUTTON_LEFT))
 	_router.suppress_action_until_release()
 	_router.clear_frame_latches()
@@ -271,8 +254,7 @@ func run_suite() -> bool:
 		failures.append("reconcile_pointer_buttons must clear stuck pointer_pressed and suppression when physical button is up")
 
 	# 18. Wheel notch accumulates within one frame and clamps to [-12, 12].
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 	_router.handle_event(_mouse(MOUSE_BUTTON_WHEEL_UP))
 	_router.handle_event(_mouse(MOUSE_BUTTON_WHEEL_UP))
 	_router.handle_event(_mouse(MOUSE_BUTTON_WHEEL_UP))
@@ -418,8 +400,7 @@ func run_suite() -> bool:
 	stage.queue_free()
 
 	# 25. held_mask(false) strips keyboard MASK_OK and MASK_CANCEL while keeping directional bits.
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 	_router.scripted_key_mask = InputRouter.MASK_OK | InputRouter.MASK_CANCEL | InputRouter.MASK_UP
 	if (_router.held_mask(true) & (InputRouter.MASK_OK | InputRouter.MASK_CANCEL)) != (InputRouter.MASK_OK | InputRouter.MASK_CANCEL):
 		failures.append("held_mask(true) must preserve scripted MASK_OK | MASK_CANCEL")
@@ -429,8 +410,7 @@ func run_suite() -> bool:
 	_router.scripted_key_mask = -1
 
 	# 26. Mobile blank-space double-tap cancels without emitting action; desktop default never double-tap cancels.
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 	if not OS.has_feature("mobile") and not OS.has_feature("android") and not OS.has_feature("ios"):
 		if _router.mobile_double_tap_cancel_enabled:
 			failures.append("desktop default mobile_double_tap_cancel_enabled must be false")
@@ -440,8 +420,7 @@ func run_suite() -> bool:
 	var dt_cancels_before: int = _cancel
 	_router.mobile_double_tap_cancel_enabled = false
 	_tap_once(Vector2(100, 100))
-	_router.clock_msec_override = 1150
-	_tap_once(Vector2(110, 100))
+	_tap_once(Vector2(110, 100), 1150)
 	if _action != dt_actions_before + 2 or _cancel != dt_cancels_before:
 		failures.append("disabled mobile_double_tap_cancel_enabled must emit actions and never double-tap cancel (actions=%d cancels=%d)" % [_action - dt_actions_before, _cancel - dt_cancels_before])
 	_router.clear_frame_latches()
@@ -450,22 +429,18 @@ func run_suite() -> bool:
 	_router.reset_double_tap_state()
 	dt_actions_before = _action
 	dt_cancels_before = _cancel
-	_router.clock_msec_override = 2000
-	_tap_once(Vector2(100, 100))
+	_tap_once(Vector2(100, 100), 2000)
 	if _action != dt_actions_before or _cancel != dt_cancels_before or _router.click_latched() or (_router.held_mask() & (InputRouter.MASK_OK | InputRouter.MASK_CANCEL)) != 0:
 		failures.append("first mobile blank tap must not emit action/cancel or latch MASK_OK/MASK_CANCEL")
-	_router.clock_msec_override = 2250
-	_tap_once(Vector2(120, 110))
+	_tap_once(Vector2(120, 110), 2250)
 	if _cancel != dt_cancels_before + 1 or _action != dt_actions_before or _router.click_latched() or (_router.held_mask() & InputRouter.MASK_CANCEL) == 0 or (_router.held_mask() & InputRouter.MASK_OK) != 0:
 		failures.append("second blank tap within 320ms and 48px must emit cancel and latch MASK_CANCEL without action")
 	_router.clear_frame_latches()
 
 	dt_actions_before = _action
 	dt_cancels_before = _cancel
-	_router.clock_msec_override = 3000
-	_tap_once(Vector2(100, 100))
-	_router.clock_msec_override = 3321
-	_tap_once(Vector2(105, 100))
+	_tap_once(Vector2(100, 100), 3000)
+	_tap_once(Vector2(105, 100), 3321)
 	if _cancel != dt_cancels_before or _action != dt_actions_before:
 		failures.append("blank tap after > 320ms must not trigger cancel or action")
 	_router.clear_frame_latches()
@@ -473,10 +448,8 @@ func run_suite() -> bool:
 	_router.reset_double_tap_state()
 	dt_actions_before = _action
 	dt_cancels_before = _cancel
-	_router.clock_msec_override = 4000
-	_tap_once(Vector2(100, 100))
-	_router.clock_msec_override = 4100
-	_tap_once(Vector2(150, 100))
+	_tap_once(Vector2(100, 100), 4000)
+	_tap_once(Vector2(150, 100), 4100)
 	if _cancel != dt_cancels_before or _action != dt_actions_before:
 		failures.append("blank tap > 48px away must not trigger cancel or action")
 	_router.clear_frame_latches()
@@ -484,15 +457,12 @@ func run_suite() -> bool:
 	_router.reset_double_tap_state()
 	dt_actions_before = _action
 	dt_cancels_before = _cancel
-	_router.clock_msec_override = 5000
-	_tap_once(Vector2(100, 100))
-	_router.clock_msec_override = 5100
-	_tap_once(Vector2(600, 100))
+	_tap_once(Vector2(100, 100), 5000)
+	_tap_once(Vector2(600, 100), 5100)
 	if _action != dt_actions_before + 1 or _cancel != dt_cancels_before or not _router.click_latched() or (_router.held_mask() & InputRouter.MASK_OK) == 0:
 		failures.append("non-blank single tap must emit action and latch MASK_OK")
 	_router.clear_frame_latches()
-	_router.clock_msec_override = 5150
-	_tap_once(Vector2(100, 100))
+	_tap_once(Vector2(100, 100), 5150)
 	if _cancel != dt_cancels_before:
 		failures.append("non-blank tap must reset pending blank double-tap state")
 
@@ -508,19 +478,16 @@ func run_suite() -> bool:
 		return bool(emp_state["allow_cancel"])
 	dt_actions_before = _action
 	dt_cancels_before = _cancel
-	_router.clock_msec_override = 6000
-	_tap_once(Vector2(620, 220))
+	_tap_once(Vector2(620, 220), 6000)
 	if _action != dt_actions_before + 1 or _cancel != dt_cancels_before or int(emp_state["recorded"]) != 1:
 		failures.append("first non-deterministic tap must emit action and invoke recorder")
 	_router.clear_frame_latches()
-	_router.clock_msec_override = 6120
-	_tap_once(Vector2(625, 225))
+	_tap_once(Vector2(625, 225), 6120)
 	if _action != dt_actions_before + 2 or _cancel != dt_cancels_before:
 		failures.append("second tap must emit action when empirical verifier rejects blank cancel")
 	_router.clear_frame_latches()
 	emp_state["allow_cancel"] = true
-	_router.clock_msec_override = 6220
-	_tap_once(Vector2(625, 225))
+	_tap_once(Vector2(625, 225), 6220)
 	if _cancel != dt_cancels_before + 1 or _action != dt_actions_before + 2 or _router.click_latched() or (_router.held_mask() & InputRouter.MASK_CANCEL) == 0 or (_router.held_mask() & InputRouter.MASK_OK) != 0:
 		failures.append("second tap must emit cancel without action when empirical verifier confirms no-op")
 	_router.clear_frame_latches()
@@ -548,8 +515,7 @@ func run_suite() -> bool:
 	_router.reset_double_tap_state()
 
 	# 27. Save-page arrow wheel pulse TTL + PictureStage triangle visibility / alpha blend.
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 	_router.trigger_wheel_pulse(-1, 2)
 	if _router.wheel_notch() != 1:
 		failures.append("trigger_wheel_pulse(-1) must map to +1 (wheel up / prev page), got %d" % _router.wheel_notch())
@@ -591,8 +557,7 @@ func run_suite() -> bool:
 
 	# 28. Touch OK/Cancel pulses deliver EngineState(7/8) 2 -> 1 -> 0 so picture menus
 	#     polling held==1 (CE245/CE251/CE310) confirm and cancel reliably on mobile.
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 	bridge.ResetPointer()
 	_tap_once(Vector2(500, 260))
 	bridge.SetPointerPressed(_router.left_frame_pressed())
@@ -635,8 +600,7 @@ func run_suite() -> bool:
 		failures.append("touch cancel frame 2 must return EngineState(8)=1 and consume pulse (val=%d obs=%s)" % [es8_f2, str(obs_cancel_f2)])
 
 	# 29. PC (Enter / LMB) and Mobile (1-finger touch) hold-to-confirm fast-forward state machine.
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 	_router.handle_event(_key(KEY_ENTER))
 	var key_ticks: Array[int] = []
 	for f in range(1, 29):
@@ -648,9 +612,7 @@ func run_suite() -> bool:
 		failures.append("stop_barrier must immediately halt confirm hold")
 	if _router.step_confirm_hold(true, false):
 		failures.append("confirm hold must remain blocked after stop_barrier until physical release")
-	var enter_up := _key(KEY_ENTER)
-	enter_up.pressed = false
-	_router.handle_event(enter_up)
+	_router.handle_event(_key(KEY_ENTER, false))
 	_router.step_confirm_hold(false, false)
 
 	_router.handle_event(_mouse(MOUSE_BUTTON_LEFT))
@@ -661,9 +623,7 @@ func run_suite() -> bool:
 			lmb_ticks.append(f)
 	if lmb_ticks != [21, 24]:
 		failures.append("LMB hold must survive clear_pointer_latches(true) and fire on [21, 24] (got %s)" % str(lmb_ticks))
-	var lmb_up := _mouse(MOUSE_BUTTON_LEFT)
-	lmb_up.pressed = false
-	_router.handle_event(lmb_up)
+	_router.handle_event(_mouse(MOUSE_BUTTON_LEFT, false))
 	_router.step_confirm_hold(false, false)
 
 	_router.mobile_double_tap_cancel_enabled = true
@@ -691,20 +651,17 @@ func run_suite() -> bool:
 	if non_dlg_fired or _router.is_touch_hold_active():
 		failures.append("touch hold outside dialogue must never activate")
 	_router.handle_event(_touch(0, Vector2(400, 300), false))
-	_router.clock_msec_override = 9150
-	_tap_once(Vector2(405, 300))
+	_tap_once(Vector2(405, 300), 9150)
 	if _cancel != hold_cancels_before + 1:
 		failures.append("blank-space double-tap cancel must stay intact when dialogue_eligible=false")
 	_router.clock_msec_override = -1
 	_router.blank_space_predicate = Callable()
 	_router.mobile_double_tap_cancel_enabled = false
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 
 	# 30. Touch pointer hold (non-dialogue long press, e.g. skill learn gauge) holds OK continuously
 	#     across EngineState(7) == 2 -> 1 -> 1 -> 0 and suppresses the release tap.
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 	bridge.ResetPointer()
 	var ptr_hold_actions := _action
 	_router.handle_event(_touch(0, Vector2(640, 280), true))
@@ -760,12 +717,10 @@ func run_suite() -> bool:
 	_router.handle_event(_touch(0, follow_drag_pos, false))
 	if _action != hover_drag_actions or _router.touch_phase() != InputRouter.TouchSession.Phase.IDLE:
 		failures.append("releasing HOVER_DRAG must return to IDLE without emitting a click (actions=%d phase=%d)" % [_action - hover_drag_actions, _router.touch_phase()])
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 
 	# 31. Same-index re-entry after dropped touch_up self-heals single tap and pointer hold cleanly.
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 	_router.clock_msec_override = 1000
 	var reentry_actions := _action
 	var reentry_cancels := _cancel
@@ -800,8 +755,7 @@ func run_suite() -> bool:
 	_router.handle_event(_touch(0, Vector2(650, 290), false))
 	if _router.is_touch_pointer_held() or _router.touch_phase() != InputRouter.TouchSession.Phase.IDLE or _action != reentry_actions:
 		failures.append("releasing recovered POINTER_HOLD must return to IDLE without extra tap")
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 
 	# 32. Stationary POINTER_HOLD and CONFIRM_HOLD lasting >20s are never evicted or reset.
 	_router.clock_msec_override = 10000
@@ -822,8 +776,7 @@ func run_suite() -> bool:
 	_router.handle_event(_touch(0, Vector2(640, 280), false))
 	if _action != hold20_actions or _router.touch_phase() != InputRouter.TouchSession.Phase.IDLE:
 		failures.append("releasing fingers after interrupted >20s POINTER_HOLD must return to IDLE without phantom tap")
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 
 	_router.clock_msec_override = 40000
 	_router.handle_event(_touch(0, Vector2(400, 300), true))
@@ -837,8 +790,7 @@ func run_suite() -> bool:
 	if not _router.is_touch_hold_active() or _router.touch_phase() != InputRouter.TouchSession.Phase.CONFIRM_HOLD or hold20_advances != 2:
 		failures.append("stationary CONFIRM_HOLD >20s must stay active and keep advancing dialogue (active=%s phase=%d adv=%d)" % [str(_router.is_touch_hold_active()), _router.touch_phase(), hold20_advances])
 	_router.handle_event(_touch(0, Vector2(400, 300), false))
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 
 	# 33. Stale non-hold orphan finger (>15s) is swept on new press; fresh finger (<=15s) is kept;
 	#     FOCUS_OUT and APPLICATION_PAUSED atomically reset TouchSession.
@@ -881,8 +833,7 @@ func run_suite() -> bool:
 	if _router.has_active_touches() or _router.touch_phase() != InputRouter.TouchSession.Phase.IDLE:
 		failures.append("NOTIFICATION_APPLICATION_FOCUS_OUT must atomically reset TouchSession to IDLE")
 	_router.clock_msec_override = -1
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 
 	# 34. Two-step hover-only predicate suppresses touch confirmation outside skill buttons
 	#     while allowing confirmation on matching slots and desktop left clicks.
@@ -908,12 +859,9 @@ func run_suite() -> bool:
 	_router.handle_event(_mouse(MOUSE_BUTTON_LEFT))
 	if _action != desktop_actions_before + 1:
 		failures.append("desktop left click must bypass touch_tap_hover_only_predicate")
-	var desktop_up := _mouse(MOUSE_BUTTON_LEFT)
-	desktop_up.pressed = false
-	_router.handle_event(desktop_up)
+	_router.handle_event(_mouse(MOUSE_BUTTON_LEFT, false))
 	_router.touch_tap_hover_only_predicate = Callable()
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 
 	# 35. Battle press-time hover-only snapshot prevents mid-tap revealed skill buttons from misfiring.
 	var skill_visible := [false]
@@ -949,13 +897,11 @@ func run_suite() -> bool:
 	if _action != after_multi_actions + 1:
 		failures.append("multi-touch must reset press-time hover-only snapshot for subsequent taps")
 	_router.touch_tap_hover_only_predicate = Callable()
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 
 	# 36. Confirm-hold transition-frame grace period pauses without resetting or locking;
 	#     long gaps (>15 frames) reset cleanly without locking; genuine stop_barrier still locks.
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 	_router.handle_event(_touch(0, Vector2(400, 300), true))
 	# Hold 10 frames before a 5-frame inter-line gap; must resume from 10 and fire after 11 more frames.
 	for _f in range(10):
@@ -986,8 +932,7 @@ func run_suite() -> bool:
 	if _router.step_confirm_hold(true, false):
 		failures.append("confirm hold must stay locked after stop_barrier until release")
 	_router.handle_event(_touch(0, Vector2(400, 300), false))
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 
 	# Long non-eligible gap (>15 frames) without stop_barrier resets count without permanently blocking.
 	_router.handle_event(_key(KEY_ENTER))
@@ -1002,12 +947,9 @@ func run_suite() -> bool:
 			break
 	if after_long_gap_tick != InputRouter.CONFIRM_HOLD_DELAY_FRAMES:
 		failures.append("gap >15 frames without stop_barrier must reset count without locking (got %d)" % after_long_gap_tick)
-	var gap_enter_up := _key(KEY_ENTER)
-	gap_enter_up.pressed = false
-	_router.handle_event(gap_enter_up)
+	_router.handle_event(_key(KEY_ENTER, false))
 	_router.step_confirm_hold(false, false)
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 
 	# 37. emit_confirm_hold_pulse emits action_pressed with 2-frame TTL (2->1->0) without moving hover_position.
 	bridge.ResetPointer()
@@ -1032,8 +974,7 @@ func run_suite() -> bool:
 	var pulse_es7_3: int = bridge.EngineStateBridge(7)
 	if pulse_es7_1 != 2 or pulse_es7_2 != 1 or pulse_es7_3 != 0:
 		failures.append("emit_confirm_hold_pulse must deliver EngineState(7) 2->1->0 across 2-frame TTL (got %d,%d,%d)" % [pulse_es7_1, pulse_es7_2, pulse_es7_3])
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 
 	# 38. clear_wheel_latches clears frame wheel bits and notch immediately.
 	_router.touch_scroll_enabled = true
@@ -1046,8 +987,7 @@ func run_suite() -> bool:
 		failures.append("clear_wheel_latches must clear wheel_notch and wheel mask bits for the current frame")
 	_router.handle_event(_touch(0, Vector2(500, 240), false))
 	_router.touch_scroll_enabled = false
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 
 	# 39. Pinch-in and two-finger swipe-up emit touch_ui_hide_toggled strictly when drawer is closed.
 	var ui_hide_events: Array[int] = []
@@ -1105,8 +1045,7 @@ func run_suite() -> bool:
 		failures.append("two-finger swipe-up with drawer open must close drawer without toggling CG UI hide (hide=%d sidebar=%s)" % [ui_hide_events.size(), str(sidebar_events)])
 	_router.sidebar_open_hint = false
 	_router.clock_msec_override = -1
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 
 	# 40. Native joypad support (B3): D-pad, left-stick 0.45 deadzone, A/B confirm-hold,
 	#     LB/RB wheel paging, Y/X/Start/Back shortcut signals, Shift+A passthrough, and modal isolation.
@@ -1191,8 +1130,7 @@ func run_suite() -> bool:
 	# Modal isolation: with modal_open_hint=true, joypad buttons/stick must NOT leak into VM mask/wheel,
 	# X (CG hide) is blocked, while B (cancel), Y/Start/Back, and DPAD/LB navigation still emit.
 	_router.modal_open_hint = true
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 	var modal_act_before := _action
 	var modal_can_before := _cancel
 	var modal_cg_before: int = joy_cg[0]
@@ -1209,8 +1147,7 @@ func run_suite() -> bool:
 	if _cancel != modal_can_before + 1:
 		failures.append("modal_open_hint=true must still allow JOY_BUTTON_B cancel_pressed to close modal")
 	_router.modal_open_hint = false
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 
 	# Shift+A passes through InputRouter untouched so GameRoot can toggle Auto-Read without moving left.
 	_moves.clear()
@@ -1223,8 +1160,7 @@ func run_suite() -> bool:
 		failures.append("plain KEY_A must still emit left move (-1,0)")
 
 	# 41. G2: Multi-joypad single-active takeover (Last-Active-Input) + <=0.35 drift anti-hijack.
-	_router.clear_pointer_latches()
-	_router.clear_frame_latches()
+	_clear_input_latches()
 	_router.active_joypad_id = -1
 	_moves.clear()
 	_router.handle_event(_joy_btn(JOY_BUTTON_DPAD_RIGHT, true, 1))
@@ -1345,13 +1281,8 @@ func run_suite() -> bool:
 	var nr_dr: int = joy_drawer[0]
 	var nr_au: int = joy_audio[0]
 	var nr_mu: int = joy_mute[0]
-	_router.handle_event(_joy_btn(JOY_BUTTON_A, true))
-	_router.handle_event(_joy_btn(JOY_BUTTON_B, true))
-	_router.handle_event(_joy_btn(JOY_BUTTON_Y, true))
-	_router.handle_event(_joy_btn(JOY_BUTTON_X, true))
-	_router.handle_event(_joy_btn(JOY_BUTTON_START, true))
-	_router.handle_event(_joy_btn(JOY_BUTTON_BACK, true))
-	_router.handle_event(_joy_btn(JOY_BUTTON_LEFT_STICK, true))
+	for button in [JOY_BUTTON_A, JOY_BUTTON_B, JOY_BUTTON_Y, JOY_BUTTON_X, JOY_BUTTON_START, JOY_BUTTON_BACK, JOY_BUTTON_LEFT_STICK]:
+		_router.handle_event(_joy_btn(button, true))
 	for _nr in range(20):
 		_router.step_joypad_repeat(0.10)
 	if _action != nr_act + 1 or _cancel != nr_can + 1 \
@@ -1507,31 +1438,17 @@ func run_suite() -> bool:
 		if not active:
 			seen_sources_on_touch_exit.append(_router.last_input_source)
 	_router.touch_mode_changed.connect(touch_exit_cb)
-	# 47a. Joypad button
 	_router.clear_joypad_state()
 	_router.set_touch_mode_from_host(true)
 	_router.last_input_source = "touch"
 	_router.handle_event(_joy_btn(JOY_BUTTON_DPAD_RIGHT, true, 0))
 	_router.handle_event(_joy_btn(JOY_BUTTON_DPAD_RIGHT, false, 0))
-	# 47b. Joypad left stick
-	_router.clear_joypad_state()
-	_router.set_touch_mode_from_host(true)
-	_router.last_input_source = "touch"
-	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_X, 0.85, 0))
-	_router.handle_event(_joy_axis(JOY_AXIS_LEFT_X, 0.0, 0))
-	# 47c. Joypad right stick
-	_router.clear_joypad_state()
-	_router.set_touch_mode_from_host(true)
-	_router.last_input_source = "touch"
-	_router.handle_event(_joy_axis(JOY_AXIS_RIGHT_X, 0.85, 0))
-	_router.handle_event(_joy_axis(JOY_AXIS_RIGHT_X, 0.0, 0))
-	# 47d. Joypad trigger (RT)
-	_router.clear_joypad_state()
-	_router.set_touch_mode_from_host(true)
-	_router.last_input_source = "touch"
-	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_RIGHT, 0.90, 0))
-	_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_RIGHT, 0.0, 0))
-	# 47e. Keyboard & mouse exiting touch mode after stale joypad source must report keyboard/mouse (not joypad)
+	for axis in [JOY_AXIS_LEFT_X, JOY_AXIS_RIGHT_X, JOY_AXIS_TRIGGER_RIGHT]:
+		_router.clear_joypad_state()
+		_router.set_touch_mode_from_host(true)
+		_router.last_input_source = "touch"
+		_router.handle_event(_joy_axis(axis, 0.90 if axis == JOY_AXIS_TRIGGER_RIGHT else 0.85))
+		_router.handle_event(_joy_axis(axis, 0.0))
 	_router.clear_joypad_state()
 	_router.set_touch_mode_from_host(true)
 	_router.last_input_source = "joypad"
@@ -1544,9 +1461,7 @@ func run_suite() -> bool:
 	_router.set_touch_mode_from_host(true)
 	_router.last_input_source = "joypad"
 	_router.handle_event(_mouse(MOUSE_BUTTON_LEFT))
-	var mb_exit_up := _mouse(MOUSE_BUTTON_LEFT)
-	mb_exit_up.pressed = false
-	_router.handle_event(mb_exit_up)
+	_router.handle_event(_mouse(MOUSE_BUTTON_LEFT, false))
 	_router.touch_mode_changed.disconnect(touch_exit_cb)
 	var expected_exit_sources := ["joypad", "joypad", "joypad", "joypad", "keyboard", "mouse", "mouse"]
 	if seen_sources_on_touch_exit != expected_exit_sources:
@@ -1577,6 +1492,7 @@ func run_suite() -> bool:
 	if not saw_release_mb:
 		failures.append("_reset_joypad_controls while RT modal click is held must emit synthetic LEFT mouse release")
 	_router.virtual_cursor_emulated_event.disconnect(emu_cb)
+	_test_modal_button_release(failures)
 	_router.modal_open_hint = false
 
 	# 49. Release events penetrate input_blocked to clear held sets without firing new actions.
@@ -1785,6 +1701,37 @@ func run_suite() -> bool:
 	return _report(failures, "INPUT_ROUTER_TEST_OK")
 
 
+func _test_modal_button_release(failures: Array[String]) -> void:
+	var button := Button.new()
+	button.size = Vector2(160, 80)
+	add_child(button)
+	var clicks := [0]
+	button.pressed.connect(func() -> void: clicks[0] += 1)
+	for source in ["rt", "r3"]:
+		for action in ["disconnect", "focus_loss", "release"]:
+			clicks[0] = 0
+			_router.mouse_seen = true
+			_router.hover_position = button.get_global_rect().get_center()
+			_router.handle_event(_joy_axis(JOY_AXIS_RIGHT_X, 0.6))
+			_router.step_virtual_cursor(0.01)
+			_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_RIGHT, 1.0) if source == "rt" else _joy_btn(JOY_BUTTON_RIGHT_STICK, true))
+			if not button.button_pressed or not _router.has_joypad_button_held() or clicks[0] != 0:
+				failures.append("modal button must be held before %s via %s" % [action, source])
+			match action:
+				"disconnect":
+					_router.handle_joy_connection_changed(0, false)
+				"focus_loss":
+					_router.notification(Node.NOTIFICATION_WM_WINDOW_FOCUS_OUT)
+				"release":
+					_router.handle_event(_joy_axis(JOY_AXIS_TRIGGER_RIGHT, 0.0) if source == "rt" else _joy_btn(JOY_BUTTON_RIGHT_STICK, false))
+			if clicks[0] != (1 if action == "release" else 0) or button.button_pressed:
+				failures.append("%s via %s left button held or emitted %d clicks" % [action, source, clicks[0]])
+			if _router.has_joypad_button_held() or _router.is_joy_trigger_pressed(true) or _router.pointer_pressed:
+				failures.append("%s via %s must clear virtual button state" % [action, source])
+			_router.clear_joypad_state()
+	button.free()
+
+
 static func _joy_btn(button: JoyButton, pressed: bool, device_id: int = 0) -> InputEventJoypadButton:
 	var ev := InputEventJoypadButton.new()
 	ev.device = device_id
@@ -1801,7 +1748,14 @@ static func _joy_axis(axis: JoyAxis, value: float, device_id: int = 0) -> InputE
 	return ev
 
 
-func _tap_once(pos: Vector2) -> void:
+func _clear_input_latches() -> void:
+	_router.clear_pointer_latches()
+	_router.clear_frame_latches()
+
+
+func _tap_once(pos: Vector2, at_msec: int = -1) -> void:
+	if at_msec >= 0:
+		_router.clock_msec_override = at_msec
 	_router.handle_event(_touch(0, pos, true))
 	_router.handle_event(_touch(0, pos, false))
 
@@ -1821,17 +1775,17 @@ static func _drag(index: int, pos: Vector2) -> InputEventScreenDrag:
 	return event
 
 
-static func _key(code: Key) -> InputEventKey:
+static func _key(code: Key, pressed: bool = true) -> InputEventKey:
 	var event := InputEventKey.new()
 	event.keycode = code
-	event.pressed = true
+	event.pressed = pressed
 	return event
 
 
-static func _mouse(button: MouseButton) -> InputEventMouseButton:
+static func _mouse(button: MouseButton, pressed: bool = true) -> InputEventMouseButton:
 	var event := InputEventMouseButton.new()
 	event.button_index = button
-	event.pressed = true
+	event.pressed = pressed
 	return event
 
 

@@ -30,6 +30,7 @@ const JOY_CURSOR_MAX_SPEED := 620.0
 const JOY_CURSOR_IDLE_HIDE_SEC := 2.5
 const JOY_CURSOR_FADE_OUT_SEC := 0.25
 const JOY_CURSOR_MOUSE_TAKEOVER_PX := 6.0
+const CURSOR_CANCEL_POSITION := Vector2(-10000, -10000)
 const JOY_CURSOR_SENS_MIN := 0.5
 const JOY_CURSOR_SENS_MAX := 2.0
 const JOY_CANCEL_BACK_DEDUP_MS := 100
@@ -261,17 +262,22 @@ func wake_virtual_cursor(router: Node) -> void:
 	router.virtual_cursor_updated.emit(router.virtual_cursor_position, true, 1.0, pressed)
 
 
-func release_virtual_cursor_holds(router: Node) -> bool:
+func _cancel_emulated_clicks(router: Node) -> bool:
 	var released := false
 	if router._joy_emulated_left_rt:
-		release_virtual_left_click(router, "rt")
+		release_virtual_left_click(router, "rt", true)
 		released = true
 	if router._joy_emulated_left_r3:
-		release_virtual_left_click(router, "r3")
+		release_virtual_left_click(router, "r3", true)
 		released = true
 	if router._joy_emulated_right_lt:
-		release_virtual_right_click(router)
+		release_virtual_right_click(router, true)
 		released = true
+	return released
+
+
+func release_virtual_cursor_holds(router: Node) -> bool:
+	var released := _cancel_emulated_clicks(router)
 	if router._joy_virtual_left_held:
 		router._joy_virtual_left_held = false
 		router._joy_virtual_left_rt = false
@@ -288,11 +294,26 @@ func release_virtual_cursor_holds(router: Node) -> bool:
 	return released
 
 
-func _emit_virtual_cursor_pointer_release(router: Node, button_index: int) -> void:
-	var mb := _make_mouse_button(button_index, false, router.virtual_cursor_position)
-	if router.modal_open_hint:
-		push_emulated_modal_event(router, mb)
+func _release_modal_button(router: Node, button_index: int, cancel: bool) -> void:
+	if not cancel and not router.input_blocked:
+		push_emulated_modal_event(router, _make_mouse_button(button_index, false, router.virtual_cursor_position))
 		return
+	# BaseButton tracks the captured pointer's hit area on motion before release.
+	var motion := InputEventMouseMotion.new()
+	motion.position = CURSOR_CANCEL_POSITION
+	motion.global_position = CURSOR_CANCEL_POSITION
+	push_emulated_modal_event(router, motion)
+	var mb := _make_mouse_button(button_index, false, CURSOR_CANCEL_POSITION)
+	mb.canceled = true
+	push_emulated_modal_event(router, mb)
+
+
+func _emit_virtual_cursor_pointer_release(router: Node, button_index: int) -> void:
+	if router.modal_open_hint:
+		_release_modal_button(router, button_index, true)
+		return
+	var mb := _make_mouse_button(button_index, false, CURSOR_CANCEL_POSITION)
+	mb.canceled = true
 	mb.device = InputEvent.DEVICE_ID_EMULATION
 	router.virtual_cursor_emulated_dispatches += 1
 	router.virtual_cursor_emulated_event.emit(mb)
@@ -340,7 +361,7 @@ func press_virtual_left_click(router: Node, source: String) -> void:
 	router.action_pressed.emit()
 
 
-func release_virtual_left_click(router: Node, source: String) -> void:
+func release_virtual_left_click(router: Node, source: String, cancel: bool = false) -> void:
 	var was_emulated: bool = router._joy_emulated_left_rt if source == "rt" else router._joy_emulated_left_r3
 	if source == "rt":
 		router._joy_emulated_left_rt = false
@@ -349,7 +370,7 @@ func release_virtual_left_click(router: Node, source: String) -> void:
 		router._joy_emulated_left_r3 = false
 		router._joy_virtual_left_r3 = false
 	if was_emulated and not router._joy_emulated_left_rt and not router._joy_emulated_left_r3:
-		push_emulated_modal_event(router, _make_mouse_button(MOUSE_BUTTON_LEFT, false, router.virtual_cursor_position))
+		_release_modal_button(router, MOUSE_BUTTON_LEFT, cancel)
 	if router._joy_virtual_left_held and not router._joy_virtual_left_rt and not router._joy_virtual_left_r3:
 		router._joy_virtual_left_held = false
 		router.pointer_pressed = false
@@ -379,10 +400,10 @@ func press_virtual_right_click(router: Node) -> void:
 	router.cancel_pressed.emit()
 
 
-func release_virtual_right_click(router: Node) -> void:
+func release_virtual_right_click(router: Node, cancel: bool = false) -> void:
 	if router._joy_emulated_right_lt:
 		router._joy_emulated_right_lt = false
-		push_emulated_modal_event(router, _make_mouse_button(MOUSE_BUTTON_RIGHT, false, router.virtual_cursor_position))
+		_release_modal_button(router, MOUSE_BUTTON_RIGHT, cancel)
 	if router._joy_virtual_right_held:
 		router._joy_virtual_right_held = false
 		router.right_pressed = false
@@ -391,13 +412,7 @@ func release_virtual_right_click(router: Node) -> void:
 func reset_controls(router: Node, hide_cursor: bool) -> void:
 	if router.active_joypad_id >= 0 and not router._is_headless_runtime():
 		Input.stop_joy_vibration(router.active_joypad_id)
-	# Dispatch emulated mouse releases BEFORE clearing emulated flags so modal UI never sticks pressed.
-	if router._joy_emulated_left_rt:
-		release_virtual_left_click(router, "rt")
-	if router._joy_emulated_left_r3:
-		release_virtual_left_click(router, "r3")
-	if router._joy_emulated_right_lt:
-		release_virtual_right_click(router)
+	_cancel_emulated_clicks(router)
 	router._joy_held_buttons.clear()
 	router._joy_dpad_held.clear()
 	router._joy_shoulder_held.clear()
@@ -421,9 +436,6 @@ func reset_controls(router: Node, hide_cursor: bool) -> void:
 	if had_virtual_pointer:
 		router._click_latch = false
 		router._right_click_latch = false
-	router._joy_emulated_left_rt = false
-	router._joy_emulated_left_r3 = false
-	router._joy_emulated_right_lt = false
 	reset_dir_repeat()
 	reset_shoulder_repeat()
 	reset_triggers()

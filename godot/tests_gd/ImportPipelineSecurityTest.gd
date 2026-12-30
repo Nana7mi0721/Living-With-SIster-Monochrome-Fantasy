@@ -48,12 +48,20 @@ class MobileDisplayHost extends _GameRoot:
 
 
 class AndroidRateProbe extends RefCounted:
+	signal display_refresh_changed(active_hz: float)
+	signal frame_rate_sync_completed(target_fps: int, applied: bool, active_hz: float)
+
 	var calls := 0
 	var rates := PackedFloat32Array([120.0, 60.0])
+	var targets: Array[int] = []
 
 	func getSupportedRefreshRates() -> PackedFloat32Array:
 		calls += 1
 		return rates
+
+	func setTargetFrameRate(target_fps: int) -> bool:
+		targets.append(target_fps)
+		return true
 
 
 class MockAndroidImporter:
@@ -246,6 +254,7 @@ func run_suite() -> bool:
 	await _test_mobile_pairing_input_mod_lan_and_error_surfacing(temp_root.path_join("mod_lan_ux"), failures)
 	await _test_file_dialog_routing_and_ownership(temp_root.path_join("fallback_dialog"), failures)
 	await _test_transfer_and_modal_hardening(temp_root.path_join("modal_hardening"), failures)
+	_test_import_backup_and_export_failure_guards(temp_root.path_join("export_guards"), failures)
 
 	_remove_tree(temp_root)
 
@@ -1480,7 +1489,80 @@ func _test_mobile_display_refresh(failures: Array[String]) -> void:
 	await get_tree().process_frame
 	if host.safe_area_calls != 2 or host.tier_calls != 2 or prefs._last_active_refresh_hz != 60.0:
 		failures.append("a standalone mobile size notification must refresh safe area and pacing")
+
+	var previous_cap := Engine.max_fps
+	plugin.rates = PackedFloat32Array([120.0, 60.0])
+	prefs.query_supported_refresh_rates()
+	prefs.screen_refresh_rate_override_hz = 120.0
+	prefs.set_preferred_target_fps(60)
+	prefs.apply_performance_tier()
+	prefs.apply_performance_tier()
+	if plugin.targets != [60] or prefs._android_pending_fps != 60 or prefs._last_android_applied_fps != -1 \
+			or Engine.max_fps != 60 or prefs.active_pacing_policy().engine_max_fps != 60:
+		failures.append("a queued Android 60 fps request at 120 Hz must retain the cap and avoid duplicate requests")
+	if plugin.display_refresh_changed.get_connections().size() != 1 or plugin.frame_rate_sync_completed.get_connections().size() != 1:
+		failures.append("mobile startup, resize and repeated tier selection must bind each Android signal exactly once")
+	plugin.frame_rate_sync_completed.emit(90, true, 60.0)
+	if prefs._android_pending_fps != 60 or prefs._last_active_refresh_hz != 120.0 or Engine.max_fps != 60:
+		failures.append("a completion for another target must leave the pending Android request intact")
+	plugin.frame_rate_sync_completed.emit(60, true, 120.0)
+	prefs.apply_performance_tier()
+	if plugin.targets != [60] or prefs._android_pending_fps != -1 or Engine.max_fps != 60:
+		failures.append("successful Android calls with an unchanged 120 Hz display must keep the 60 fps cap")
+	prefs.apply_performance_tier(true, true)
+	plugin.frame_rate_sync_completed.emit(60, true, 60.0)
+	if prefs._last_android_applied_fps != 60 or prefs._last_active_refresh_hz != 60.0 \
+			or Engine.max_fps != 0 or not prefs.uses_managed_frame_pacing():
+		failures.append("confirmed 60 Hz must let VSync pace the Android 60 fps tier on its own")
+	prefs.apply_performance_tier()
+	if prefs.active_refresh_rate_hz() != 60.0 or Engine.max_fps != 0:
+		failures.append("reapplying a tier must not replace a native 60 Hz observation with stale screen data")
+
+	var mode_reads := plugin.calls
+	prefs.screen_refresh_rate_override_hz = 60.0
+	plugin.display_refresh_changed.emit(120.0)
+	if prefs._last_active_refresh_hz != 120.0 or Engine.max_fps != 60 or prefs.uses_managed_frame_pacing():
+		failures.append("LTPO returning to 120 Hz without a resize must restore the 60 fps cap")
+	prefs.apply_performance_tier()
+	if prefs.active_refresh_rate_hz() != 120.0 or Engine.max_fps != 60:
+		failures.append("stale screen data must not undo an LTPO increase on a repeated tier application")
+	plugin.display_refresh_changed.emit(60.0)
+	for tick in 12:
+		prefs.poll_safe_area_and_title_fps(1.0, host, null)
+	if prefs._last_active_refresh_hz != 60.0 or Engine.max_fps != 0 or not prefs.uses_managed_frame_pacing() \
+			or prefs.max_supported_refresh_rate_hz() != 120.0 or plugin.calls != mode_reads or plugin.targets != [60, 60] \
+			or host.tier_calls != 2 or host.safe_area_calls != 2:
+		failures.append("LTPO returning to 60 Hz must release the cap without polling modes, reapplying the tier or resizing")
+	host._idle_throttle_active = true
+	Engine.max_fps = 15
+	plugin.display_refresh_changed.emit(120.0)
+	if Engine.max_fps != 15 or prefs._last_active_refresh_hz != 120.0:
+		failures.append("Android refresh events must respect idle throttling while tracking the current Hz")
+	host._idle_throttle_active = false
+	prefs.apply_performance_tier(true, true)
+	plugin.frame_rate_sync_completed.emit(60, false, 120.0)
+	if prefs._last_android_applied_fps != -1 or prefs._android_pending_fps != -1 or Engine.max_fps != 60:
+		failures.append("an asynchronous Android failure must leave retry open and keep the cap")
+	prefs.apply_performance_tier()
+	if plugin.targets != [60, 60, 60, 60]:
+		failures.append("the next explicit tier application must retry a failed Android sync")
+
+	var report := host.build_diagnostics_report()
+	if DisplayAndHotkeyPrefs.is_headless():
+		if not report.contains("renderer=headless driver=headless"):
+			failures.append("headless diagnostics must distinguish both runtime fields from configured renderer settings")
+	else:
+		var renderer := RenderingServer.get_current_rendering_method()
+		var driver := RenderingServer.get_current_rendering_driver_name()
+		if not report.contains("renderer=%s driver=%s " % [
+				renderer if not renderer.is_empty() else "unavailable",
+				driver if not driver.is_empty() else "unavailable"]):
+			failures.append("diagnostics must identify the runtime rendering method and driver reported by RenderingServer")
 	host.free()
+	plugin.frame_rate_sync_completed.emit(60, true, 60.0)
+	if Engine.max_fps != 60:
+		failures.append("late Android completions must not change pacing after the host is freed")
+	Engine.max_fps = previous_cap
 
 
 func _make_synthetic_wolf_sav(size_bytes: int) -> PackedByteArray:
@@ -3376,3 +3458,50 @@ func _build_deflate_zip(entry_name: String, raw_deflate: PackedByteArray, declar
 	out.append_array(cd)
 	out.append_array(eocd)
 	return out
+
+
+func _test_import_backup_and_export_failure_guards(temp_root: String, failures: Array[String]) -> void:
+	DirAccess.make_dir_recursive_absolute(temp_root)
+
+	var old_dir := temp_root.path_join("protected")
+	var old_file := old_dir.path_join("System.json")
+	var incoming := temp_root.path_join("incoming.json")
+	var blocked := temp_root.path_join("blocked")
+	SaveTransferArchive.write_text_atomic(old_file, '{"vars":[1]}')
+	SaveTransferArchive.write_text_atomic(incoming, '{"vars":[2]}')
+	SaveTransferArchive.write_text_atomic(blocked, "file")
+	var guard := _PlayOverlays.new()
+	guard._transfer_save_dir = old_dir
+	var res_guard := guard._apply_multi_batch_items([{
+		"kind": "system", "path": incoming, "leaf": "System.json",
+		"info": {"format_id": "native.json"},
+	}], blocked)
+	guard.free()
+	if res_guard.ok or res_guard.count != 0 or not str(res_guard.error).contains("自动备份失败") \
+			or str(res_guard.error).contains(temp_root) or FileAccess.get_file_as_string(old_file) != '{"vars":[1]}':
+		failures.append("failed auto-backup must abort overwrite and preserve existing saves")
+
+	var pack_dir := temp_root.path_join("incomplete")
+	var part := temp_root.path_join("partial.zip")
+	SaveTransferArchive.write_text_atomic(pack_dir.path_join("save_01.json"), '{"vars":[1]}')
+	var packed := SaveTransferZipCodec.pack_files_to_zip(
+		pack_dir, PackedStringArray(["save_01.json", "save_02.json"]), part)
+	if packed.ok or packed.count != 0 or str(packed.error).is_empty() or FileAccess.file_exists(part):
+		failures.append("missing source file must fail ZIP packing and remove partial archive")
+
+	var uri_dir := temp_root.path_join("uri_saves")
+	var payload := '{"vars":[7]}'
+	SaveTransferArchive.write_text_atomic(uri_dir.path_join("save_01.json"), payload)
+	var failed := SaveTransferArchive.export_saves_zip(uri_dir, "content://invalid/private.zip")
+	var copy := str(failed.get("recovery_path", ""))
+	var reader := ZIPReader.new()
+	SaveTransferArchive.cleanup_stale_transfer_caches()
+	if failed.ok or not failed.get("recovery_kept", false) or not copy.begins_with("user://exports/recovery/") \
+			or str(failed.error).contains("content://") or not str(failed.error).contains(copy) \
+			or reader.open(copy) != OK:
+		failures.append("failed URI export must keep readable recovery ZIP and show redacted path")
+	else:
+		if reader.read_file("save_01.json") != payload.to_utf8_buffer():
+			failures.append("recovery ZIP must preserve original save bytes")
+		reader.close()
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(copy))

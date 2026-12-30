@@ -298,43 +298,42 @@ static func is_valid_utf8(bytes: PackedByteArray) -> bool:
 
 
 static func pack_files_to_zip(save_dir: String, files: PackedStringArray, tmp_zip: String) -> Dictionary:
+	const WRITE_ERROR := "写入压缩包失败（可能磁盘空间不足）"
+	if files.is_empty():
+		return {"ok": false, "error": "未能读取任何存档内容", "count": 0}
 	var packer := ZIPPacker.new()
 	if packer.open(tmp_zip) != OK:
 		return {"ok": false, "error": "无法创建压缩包文件", "count": 0}
-	var count := 0
+	var error := ""
 	for name in files:
 		var f := FileAccess.open(save_dir.path_join(name), FileAccess.READ)
 		if f == null:
-			continue
+			error = "无法打开待导出的存档文件"
+			break
 		var expected_len := f.get_length()
+		if expected_len < 0 or f.get_error() != OK:
+			f.close()
+			error = "无法读取存档文件大小"
+			break
 		var data := f.get_buffer(expected_len)
 		var read_err := f.get_error()
 		f.close()
 		if read_err != OK or data.size() != expected_len:
-			packer.close()
-			DirAccess.remove_absolute(tmp_zip)
-			return {"ok": false, "error": "读取存档文件失败：%s" % name, "count": 0}
+			error = "读取存档文件失败或内容不完整"
+			break
 		if packer.start_file(name) != OK:
-			packer.close()
-			DirAccess.remove_absolute(tmp_zip)
-			return {"ok": false, "error": "写入压缩包失败（可能磁盘空间不足）", "count": 0}
-		if packer.write_file(data) != OK:
-			packer.close_file()
-			packer.close()
-			DirAccess.remove_absolute(tmp_zip)
-			return {"ok": false, "error": "写入压缩包失败（可能磁盘空间不足）", "count": 0}
-		if packer.close_file() != OK:
-			packer.close()
-			DirAccess.remove_absolute(tmp_zip)
-			return {"ok": false, "error": "写入压缩包失败（可能磁盘空间不足）", "count": 0}
-		count += 1
-	if packer.close() != OK:
+			error = WRITE_ERROR
+			break
+		var write_err := packer.write_file(data)
+		if packer.close_file() != OK or write_err != OK:
+			error = WRITE_ERROR
+			break
+	if packer.close() != OK and error.is_empty():
+		error = WRITE_ERROR
+	if not error.is_empty():
 		DirAccess.remove_absolute(tmp_zip)
-		return {"ok": false, "error": "写入压缩包失败（可能磁盘空间不足）", "count": 0}
-	if count == 0:
-		DirAccess.remove_absolute(tmp_zip)
-		return {"ok": false, "error": "未能读取任何存档内容", "count": 0}
-	return {"ok": true, "error": "", "count": count}
+		return {"ok": false, "error": error, "count": 0}
+	return {"ok": true, "error": "", "count": files.size()}
 
 
 static func snapshot_zip_to_temp(zip_path: String) -> Dictionary:

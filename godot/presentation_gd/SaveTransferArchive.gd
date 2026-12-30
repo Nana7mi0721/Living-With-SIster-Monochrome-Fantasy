@@ -18,6 +18,7 @@ const URI_COPY_CHUNK_BYTES := 1024 * 1024
 const MAX_BACKUP_ARCHIVES := 5
 const MAX_UI_ENTRY_NAME_LEN := 64
 const RECOVERY_KEEP_MARKER := ".keep_recovery"
+const EXPORT_RECOVERY_DIR := "user://exports/recovery"
 
 
 static func _norm_abs_path(path: String) -> String:
@@ -134,10 +135,17 @@ static func remove_dir_recursive(dir_path: String) -> void:
 
 static func save_transfer_files(save_dir: String) -> PackedStringArray:
 	var result := PackedStringArray()
+	_list_save_files(save_dir, result)
+	return result
+
+
+static func _list_save_files(save_dir: String, result: PackedStringArray) -> String:
+	var dir_err := _validate_save_dir(save_dir)
+	if not dir_err.is_empty():
+		return dir_err
 	var dir := DirAccess.open(save_dir)
-	if dir == null:
-		return result
-	dir.list_dir_begin()
+	if dir == null or dir.list_dir_begin() != OK:
+		return "无法列出存档目录"
 	var entry := dir.get_next()
 	while entry != "":
 		if not dir.current_is_dir() and is_valid_save_archive_entry(entry):
@@ -145,7 +153,7 @@ static func save_transfer_files(save_dir: String) -> PackedStringArray:
 		entry = dir.get_next()
 	dir.list_dir_end()
 	result.sort()
-	return result
+	return ""
 
 
 static func _default_format_label(format_id: String) -> String:
@@ -258,73 +266,121 @@ static func stage_uri_to_temp_file(src_path: String, temp_dir: String, max_bytes
 	return dst_path
 
 
-## Stream a staged local file out to a SAF content:// or virtual URI destination.
+static func _stream_staged_bytes(src: FileAccess, dst: FileAccess, remaining: int, verify: bool) -> bool:
+	while remaining > 0:
+		var size := mini(remaining, URI_COPY_CHUNK_BYTES)
+		var buf := src.get_buffer(size)
+		if buf.size() != size or src.get_error() != OK:
+			return false
+		if verify:
+			if dst.get_buffer(size) != buf or dst.get_error() not in [OK, ERR_FILE_EOF]:
+				return false
+		elif not dst.store_buffer(buf) or dst.get_error() != OK:
+			return false
+		remaining -= size
+	if verify:
+		return dst.get_buffer(1).is_empty() and dst.eof_reached()
+	dst.flush()
+	return dst.get_error() == OK
+
+
 static func commit_staged_file_to_uri(staged_abs: String, dest_uri: String) -> bool:
 	if staged_abs.is_empty() or dest_uri.is_empty():
 		return false
 	var src := FileAccess.open(staged_abs, FileAccess.READ)
 	if src == null:
 		return false
-	var dst := FileAccess.open(dest_uri, FileAccess.WRITE)
-	if dst == null:
-		src.close()
+	var length := src.get_length()
+	if length <= 0 or src.get_error() != OK:
 		return false
-	var ok := true
-	while true:
-		var buf := src.get_buffer(URI_COPY_CHUNK_BYTES)
-		if buf.is_empty():
-			if not src.eof_reached():
-				ok = false
-			break
-		if not dst.store_buffer(buf) or dst.get_error() != OK:
-			ok = false
-			break
-		if src.eof_reached():
-			break
-	if ok:
-		dst.flush()
-	if dst.get_error() != OK:
-		ok = false
+	var is_content_uri := dest_uri.begins_with("content://")
+	var target := dest_uri if is_content_uri else ProjectSettings.globalize_path(dest_uri)
+	var output := target if is_content_uri else _unique_temp_path(target)
+	var dst := FileAccess.open(output, FileAccess.WRITE)
+	if dst == null:
+		return false
+	var ok := _stream_staged_bytes(src, dst, length, false)
 	dst.close()
+	# SAF close has no result. Reopen and compare the committed bytes before discarding the local copy.
+	ok = ok and not dst.is_open()
+	if ok:
+		src.seek(0)
+		dst = FileAccess.open(output, FileAccess.READ)
+		ok = dst != null and _stream_staged_bytes(src, dst, length, true)
+		if dst != null:
+			dst.close()
 	src.close()
-	if not ok and not dest_uri.begins_with("content://"):
-		var dest_abs := ProjectSettings.globalize_path(dest_uri) if dest_uri.contains("://") else dest_uri
-		if FileAccess.file_exists(dest_abs):
-			DirAccess.remove_absolute(dest_abs)
-	return ok
+	if is_content_uri:
+		return ok
+	if not ok:
+		DirAccess.remove_absolute(output)
+		return false
+	return _commit_part_file(output, target)
 
 
 static func export_saves_zip(save_dir: String, dest_zip: String) -> Dictionary:
-	var dir_err := _validate_save_dir(save_dir)
+	var files := PackedStringArray()
+	var dir_err := _list_save_files(save_dir, files)
 	if not dir_err.is_empty():
 		return {"ok": false, "error": dir_err, "count": 0, "path": ""}
-	var files := save_transfer_files(save_dir)
 	if files.is_empty():
 		return {"ok": false, "error": "当前存档目录没有可导出的存档文件", "count": 0, "path": ""}
+	return _export_listed_files(save_dir, files, dest_zip)
+
+
+static func _backup_failure(reason: String) -> Dictionary:
+	return {"ok": false, "backup_path": "", "error": "自动备份失败（%s），已取消导入，原存档未改动" % reason}
+
+
+static func create_import_backup(save_dir: String, backup_dir: String) -> Dictionary:
+	var files := PackedStringArray()
+	var dir_err := _list_save_files(save_dir, files)
+	if not dir_err.is_empty():
+		return _backup_failure(dir_err)
+	if files.is_empty():
+		return {"ok": true, "backup_path": ""}
+	if backup_dir.strip_edges().is_empty():
+		return _backup_failure("未指定备份目录")
+	var backup := _export_listed_files(save_dir, files, unique_backup_path(backup_dir))
+	if not backup.ok:
+		return _backup_failure(backup.error)
+	prune_backup_archives(backup_dir)
+	if not FileAccess.file_exists(backup.path):
+		return _backup_failure("未能保留备份文件")
+	return {"ok": true, "backup_path": backup.path}
+
+
+static func _export_listed_files(save_dir: String, files: PackedStringArray, dest_zip: String) -> Dictionary:
 	var is_content_uri := dest_zip.begins_with("content://")
 	var target_abs := dest_zip
+	var tmp_zip: String
 	if is_content_uri:
-		var transfer_dir := ProjectSettings.globalize_path("user://cache/transfer")
-		if DirAccess.make_dir_recursive_absolute(transfer_dir) != OK:
-			return {"ok": false, "error": "无法创建导出缓存目录", "count": 0, "path": ""}
-		target_abs = transfer_dir.path_join("export_%d.zip" % Time.get_ticks_usec())
+		var recovery_dir := ProjectSettings.globalize_path(EXPORT_RECOVERY_DIR)
+		if DirAccess.make_dir_recursive_absolute(recovery_dir) != OK:
+			return {"ok": false, "error": "无法创建导出恢复目录", "count": 0, "path": ""}
+		tmp_zip = recovery_dir.path_join("export_%d_%d_%d.zip" % [OS.get_process_id(), Time.get_ticks_usec(), randi()])
 	else:
 		if target_abs.contains("://"):
 			target_abs = ProjectSettings.globalize_path(target_abs)
 		if DirAccess.make_dir_recursive_absolute(target_abs.get_base_dir()) != OK:
 			return {"ok": false, "error": "无法创建导出目录", "count": 0, "path": ""}
-	var tmp_zip := _unique_temp_path(target_abs, "zip")
+		tmp_zip = _unique_temp_path(target_abs, "zip")
 	var pack_res := _ZipCodec.pack_files_to_zip(save_dir, files, tmp_zip)
 	if not bool(pack_res.get("ok", false)):
 		return {"ok": false, "error": str(pack_res.get("error", "写入压缩包失败")), "count": 0, "path": ""}
 	var count := int(pack_res.get("count", 0))
 	if is_content_uri:
-		var committed := commit_staged_file_to_uri(tmp_zip, dest_zip)
+		if not commit_staged_file_to_uri(tmp_zip, dest_zip):
+			var kept := FileAccess.file_exists(tmp_zip)
+			var recovery_path := EXPORT_RECOVERY_DIR.path_join(tmp_zip.get_file()) if kept else ""
+			var note := "恢复副本已保留于 %s" % recovery_path if kept else "未找到本地恢复副本"
+			return {
+				"ok": false, "count": 0, "path": "",
+				"error": "无法写入或验证目标文件，目标可能仅部分写入。%s" % note,
+				"recovery_kept": kept, "recovery_path": recovery_path,
+			}
 		DirAccess.remove_absolute(tmp_zip)
-		if not committed:
-			return {"ok": false, "error": "无法写入目标导出路径", "count": 0, "path": ""}
-		return {"ok": true, "error": "", "count": count, "path": dest_zip}
-	if not _commit_part_file(tmp_zip, target_abs):
+	elif not _commit_part_file(tmp_zip, target_abs):
 		return {"ok": false, "error": "无法写入目标导出路径", "count": 0, "path": ""}
 	return {"ok": true, "error": "", "count": count, "path": dest_zip}
 
@@ -876,12 +932,13 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 	check.erase("extract_stage")
 
 	var backup_path := ""
-	if not save_transfer_files(save_dir).is_empty() and not backup_dir.is_empty():
-		var bak_target := unique_backup_path(backup_dir)
-		var bak_res := export_saves_zip(save_dir, bak_target)
-		if bool(bak_res.get("ok", false)):
-			backup_path = str(bak_res.get("path", ""))
-			prune_backup_archives(backup_dir)
+	if create_snapshot or not backup_dir.is_empty():
+		var backup := create_import_backup(save_dir, backup_dir)
+		if not backup.ok:
+			unregister_active_transfer_path(extract_stage)
+			remove_dir_recursive(extract_stage)
+			return {"ok": false, "error": backup.error, "imported": 0, "backup_path": ""}
+		backup_path = backup.backup_path
 
 	var snap: Dictionary = {}
 	var snap_dir := ""

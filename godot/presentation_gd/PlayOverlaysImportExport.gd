@@ -725,13 +725,10 @@ func _inspect_multi_batch_files(files: Array, batch_warnings: Array[String]) -> 
 
 
 func _apply_multi_batch_items(items: Array[Dictionary], backup_dir: String) -> Dictionary:
-	var backup_path := ""
-	if not _save_transfer_files(_transfer_save_dir).is_empty() and not backup_dir.is_empty():
-		var bak := export_saves_zip(_transfer_save_dir, _SaveTransferArchive.unique_backup_path(backup_dir))
-		if bool(bak.get("ok", false)):
-			backup_path = str(bak.get("path", ""))
-			_SaveTransferArchive.prune_backup_archives(backup_dir)
-
+	var backup := _SaveTransferArchive.create_import_backup(_transfer_save_dir, backup_dir)
+	if not backup.ok:
+		return {"ok": false, "count": 0, "error": backup.error, "backup_path": ""}
+	var backup_path: String = backup.backup_path
 	var snap := _SaveTransferArchive._snapshot_save_dir(_transfer_save_dir)
 	if not bool(snap.get("ok", false)):
 		_SaveTransferArchive.remove_dir_recursive(str(snap.get("dir", "")))
@@ -898,103 +895,29 @@ func _confirm_batch_import() -> void:
 	var source_kind := str(_pending_import_info.get("source_kind", "zip"))
 	var mode := str(_pending_import_info.get("mode", "batch"))
 	var backup_dir := ProjectSettings.globalize_path("user://cache/backup")
-	var ok := false
-	var count := 0
-	var err := ""
-	var backup_path := ""
-	var rolled_back := true
-	var rollback_error := ""
-	var rollback_dir := ""
 	var batch_issues: Array[String] = _SaveTransferArchive._to_string_array(_pending_import_info.get("issues", []))
-
+	var result: Dictionary
 	if source_kind == "zip":
-		var res := apply_save_zip(_pending_import_path, _transfer_save_dir, backup_dir, _transfer_session)
-		ok = bool(res.get("ok", false))
-		count = int(res.get("imported", 0))
-		err = str(res.get("error", "导入失败"))
-		backup_path = str(res.get("backup_path", ""))
-		rolled_back = bool(res.get("rolled_back", true))
-		rollback_error = str(res.get("rollback_error", ""))
-		rollback_dir = str(res.get("rollback_dir", ""))
-		_SaveTransferArchive._append_unique_strings(batch_issues, _SaveTransferArchive._to_string_array(res.get("issues", [])))
-	elif source_kind == "hbox_bundle":
-		if not _save_transfer_files(_transfer_save_dir).is_empty():
-			var bak := export_saves_zip(_transfer_save_dir, _SaveTransferArchive.unique_backup_path(backup_dir))
-			if bool(bak.get("ok", false)):
-				backup_path = str(bak.get("path", ""))
-				_SaveTransferArchive.prune_backup_archives(backup_dir)
-		var hbox_snap := _SaveTransferArchive._snapshot_save_dir(_transfer_save_dir)
-		if not bool(hbox_snap.get("ok", false)):
-			_SaveTransferArchive.remove_dir_recursive(str(hbox_snap.get("dir", "")))
-			err = "无法创建存档回滚快照"
-		else:
-			var matched_session: Object = _transfer_session if _SaveTransferArchive._session_matches_save_dir(_transfer_session, _transfer_save_dir) else null
-			if matched_session != null and matched_session.has_method("ImportHboxBundleToSaveDir"):
-				count = int(matched_session.call("ImportHboxBundleToSaveDir", _pending_import_path))
-				ok = count > 0
-				if not ok:
-					var raw_err: Variant = matched_session.get("LastError")
-					err = str(raw_err) if raw_err != null else ""
-					if err.is_empty():
-						err = "存档包中未包含有效槽位"
-			else:
-				err = "当前会话不支持 HBOX 存档包导入"
-			if ok:
-				_SaveTransferArchive.remove_dir_recursive(str(hbox_snap.get("dir", "")))
-			else:
-				var hbox_rb := _SaveTransferArchive._rollback_save_dir_detailed(_transfer_save_dir, hbox_snap)
-				rolled_back = bool(hbox_rb.get("ok", false))
-				rollback_error = str(hbox_rb.get("error", ""))
-				rollback_dir = str(hbox_rb.get("snapshot_dir", ""))
-	elif source_kind == "r24_bundle":
-		if not _save_transfer_files(_transfer_save_dir).is_empty():
-			var bak_r24 := export_saves_zip(_transfer_save_dir, _SaveTransferArchive.unique_backup_path(backup_dir))
-			if bool(bak_r24.get("ok", false)):
-				backup_path = str(bak_r24.get("path", ""))
-				_SaveTransferArchive.prune_backup_archives(backup_dir)
-		var r24_snap := _SaveTransferArchive._snapshot_save_dir(_transfer_save_dir)
-		if not bool(r24_snap.get("ok", false)):
-			_SaveTransferArchive.remove_dir_recursive(str(r24_snap.get("dir", "")))
-			err = "无法创建存档回滚快照"
-		else:
-			var matched_r24_session: Object = _transfer_session if _SaveTransferArchive._session_matches_save_dir(_transfer_session, _transfer_save_dir) else null
-			if matched_r24_session != null and matched_r24_session.has_method("ImportR24BundleToSaveDir"):
-				count = int(matched_r24_session.call("ImportR24BundleToSaveDir", _pending_import_path))
-				ok = count > 0
-				if not ok:
-					var raw_r24_err: Variant = matched_r24_session.get("LastError")
-					err = str(raw_r24_err) if raw_r24_err != null else ""
-					if err.is_empty():
-						err = "Unity R24 存档包中未包含有效槽位"
-			else:
-				err = "当前会话不支持 Unity R24 存档包导入"
-			if ok:
-				_SaveTransferArchive.remove_dir_recursive(str(r24_snap.get("dir", "")))
-			else:
-				var r24_rb := _SaveTransferArchive._rollback_save_dir_detailed(_transfer_save_dir, r24_snap)
-				rolled_back = bool(r24_rb.get("ok", false))
-				rollback_error = str(r24_rb.get("error", ""))
-				rollback_dir = str(r24_rb.get("snapshot_dir", ""))
+		result = apply_save_zip(_pending_import_path, _transfer_save_dir, backup_dir, _transfer_session)
+		_SaveTransferArchive._append_unique_strings(batch_issues, _SaveTransferArchive._to_string_array(result.get("issues", [])))
+	elif source_kind in ["hbox_bundle", "r24_bundle"]:
+		result = _apply_multi_batch_items([{"kind": source_kind, "path": _pending_import_path}], backup_dir)
 	elif mode == "system_only":
-		var sres := _SaveTransferArchive.apply_system_import(_pending_import_path, _pending_orig_leaf, _transfer_save_dir, _transfer_session, _pending_import_info)
-		ok = bool(sres.get("ok", false))
-		count = int(sres.get("imported", 0))
-		err = str(sres.get("error", "系统档导入失败"))
-		rolled_back = bool(sres.get("rolled_back", true))
-		rollback_error = str(sres.get("rollback_error", ""))
-		rollback_dir = str(sres.get("rollback_dir", ""))
+		result = _apply_multi_batch_items([{
+			"kind": "system", "path": _pending_import_path, "leaf": _pending_orig_leaf, "info": _pending_import_info,
+		}], backup_dir)
 	elif source_kind == "multi_batch":
-		var mres := _apply_multi_batch_items(_pending_multi_items, backup_dir)
-		ok = bool(mres.get("ok", false))
-		count = int(mres.get("count", 0))
-		err = str(mres.get("error", "批量导入失败"))
-		backup_path = str(mres.get("backup_path", ""))
-		rolled_back = bool(mres.get("rolled_back", true))
-		rollback_error = str(mres.get("rollback_error", ""))
-		rollback_dir = str(mres.get("rollback_dir", ""))
+		result = _apply_multi_batch_items(_pending_multi_items, backup_dir)
 	else:
-		err = "不支持的批量导入来源"
+		result = {"ok": false, "error": "不支持的批量导入来源"}
 
+	var ok := bool(result.get("ok", false))
+	var count := int(result.get("count", result.get("imported", 0)))
+	var err := str(result.get("error", "导入失败"))
+	var backup_path := str(result.get("backup_path", ""))
+	var rolled_back := bool(result.get("rolled_back", true))
+	var rollback_error := str(result.get("rollback_error", ""))
+	var rollback_dir := str(result.get("rollback_dir", ""))
 	_clear_pending_import()
 	_refresh_transfer_listing()
 	_set_transfer_view("main")
