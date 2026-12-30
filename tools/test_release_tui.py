@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
 
@@ -196,6 +197,214 @@ class ReleasePackagerBatTest(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 2)
+
+
+class ReleaseTuiInputAndPlanTest(unittest.TestCase):
+    def setUp(self) -> None:
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.template = self.root / "template"
+        self.template.write_bytes(b"template")
+        self.env = {
+            "publish_missing": [], "publish_dir": self.root, "ios_icon_path": self.template,
+            "game_data_ok": True, "projects_ok": True, "loose_media_ready": True,
+            "media_pak": {"exists": True, "error": ""},
+            "godot": "godot", "dotnet_win": "dotnet", "dotnet_android": "dotnet",
+            "templates_dir": self.root, "java": "java", "keytool": "keytool", "android_sdk": self.root,
+            "custom_templates": {"windows": self.template, "android": self.template},
+            "github_repo": "owner/repo", "github_branch": "main", "github_token_sources": ["test"],
+        }
+        stack.enter_context(mock.patch.object(release_tui, "REPO_ROOT", self.root))
+        stack.enter_context(mock.patch.object(release_tui, "CONFIG_PATH", self.root / "config.json"))
+        stack.enter_context(mock.patch.dict(os.environ, {"LWSMF_ANDROID_KS_PASS": "", "LWSMF_ANDROID_KEY_PASS": ""}))
+        stack.enter_context(mock.patch.object(release_tui, "HAS_RICH", False))
+        self.out = stack.enter_context(mock.patch.object(sys, "stdout", io.StringIO()))
+        self.collect = stack.enter_context(mock.patch.object(release_tui, "collect_environment", return_value=self.env))
+        for method in ("clear", "render_dashboard", "render_menu"):
+            stack.enter_context(mock.patch.object(release_tui.UI, method))
+        self.actions = stack.enter_context(mock.patch.multiple(
+            release_tui, acquire_custom_templates_via_ci=mock.DEFAULT, acquire_ios_ipa_via_ci=mock.DEFAULT,
+            dispatch_ios_ipa_via_ci=mock.DEFAULT, ensure_shared_lossless_media_pak=mock.DEFAULT,
+            run_streaming_command=mock.DEFAULT, verify_dist_artifacts=mock.DEFAULT,
+            _persist_ios_engine_ipa=mock.DEFAULT, save_config=mock.DEFAULT,
+        ))
+        for name in ("save_local_github_token", "save_local_rayburst_config"):
+            self.actions[name] = stack.enter_context(mock.patch.object(release_tui.github_ios_ci, name))
+
+    def assert_no_actions(self) -> None:
+        for action in self.actions.values():
+            action.assert_not_called()
+
+    def test_prompts_distinguish_enter_from_eof_and_closed_stdin(self) -> None:
+        with mock.patch.object(sys, "stdin", io.StringIO("\n\n\n\n")) as stream:
+            self.assertEqual(release_tui.prompt_text("menu", "1"), "1")
+            self.assertTrue(release_tui.prompt_yes_no("confirm"))
+            self.assertFalse(release_tui.prompt_yes_no("confirm", False))
+            self.assertEqual(release_tui.prompt_secret("password"), "")
+            for closed in (False, True):
+                if closed:
+                    stream.close()
+                with self.assertRaises(EOFError):
+                    release_tui.prompt_text("menu", "1")
+                with self.assertRaises(EOFError):
+                    release_tui.prompt_yes_no("confirm")
+                with self.assertRaises(EOFError):
+                    release_tui.prompt_secret("password")
+        with (
+            mock.patch.object(sys, "stdin", io.StringIO()) as tty,
+            mock.patch.object(tty, "isatty", return_value=True),
+            mock.patch.object(release_tui.getpass, "getpass", side_effect=["", EOFError]),
+        ):
+            self.assertEqual(release_tui.prompt_secret("password"), "")
+            with self.assertRaises(EOFError):
+                release_tui.prompt_secret("password")
+
+    def test_menu_eof_exits_without_selecting_defaults_or_saving(self) -> None:
+        for answers in ("", "2\n", "3\n", "4\n", "4\n4\n2\nall\n", "4\n5\n4\n", "4\n6\n"):
+            with (
+                self.subTest(answers=answers),
+                mock.patch.object(sys, "stdin", io.StringIO(answers)),
+                mock.patch.object(release_tui, "execute_targets") as build,
+            ):
+                self.assertEqual(release_tui.main([]), 0)
+                build.assert_not_called()
+                self.assert_no_actions()
+
+    def test_menu_enter_selects_full_build_but_eof_cancels_confirmation(self) -> None:
+        with mock.patch.object(sys, "stdin", io.StringIO("\n")):
+            self.assertEqual(release_tui.interactive_loop(self.root), 0)
+        self.assertIn("IOS-CI", self.out.getvalue())
+        self.assertIn("已取消。", self.out.getvalue())
+        self.assertNotIn("按回车键返回主菜单", self.out.getvalue())
+        self.assert_no_actions()
+
+    def test_cli_decline_and_eof_skip_media_build_verification_and_smoke(self) -> None:
+        for answer in ("n\n", ""):
+            with self.subTest(answer=answer), mock.patch.object(sys, "stdin", io.StringIO(answer)):
+                rc = release_tui.main(["--build", "windows,android", "--verify", "--smoke-setup"])
+                self.assertEqual(rc, 130)
+                self.assertIn(str(release_tui.shared_lossless_media_pak_path(self.root)), self.out.getvalue())
+                self.assertIn("已取消。", self.out.getvalue())
+                self.assert_no_actions()
+
+    def test_password_eof_cancels_before_cli_downloads_or_build(self) -> None:
+        for answers in ("", "first\n"):
+            with self.subTest(answers=answers), mock.patch.object(sys, "stdin", io.StringIO(answers)):
+                rc = release_tui.main([
+                    "--build", "android,ios", "--trigger-templates", "--ios-ci-fetch", "--verify",
+                    "--android-mode", "release", "--android-keystore", str(self.template),
+                ])
+                self.assertEqual(rc, 130)
+                self.assertIn("已取消。", self.out.getvalue())
+                self.assert_no_actions()
+
+    def test_check_and_rebuild_flags_cannot_bypass_build_confirmation(self) -> None:
+        for flags in (["--check", "--trigger-templates"], ["--rebuild-media"]):
+            for answers in ("", "n\n"):
+                with (
+                    self.subTest(flags=flags, answers=answers),
+                    mock.patch.object(sys, "stdin", io.StringIO(answers)),
+                    mock.patch.object(release_tui.github_ios_ci, "detect_git_repo_and_branch", return_value=("org/repo", "main")),
+                ):
+                    self.assertEqual(release_tui.main(["--build", "windows", *flags]), 130)
+                    self.assert_no_actions()
+
+    def test_cancelled_ios_build_does_not_fetch_dispatch_or_persist_inputs(self) -> None:
+        ipa = self.root / "local.ipa"
+        _write_custom_engine_ipa(ipa)
+        self.env["ios_engine_ipas"] = [ipa]
+        for answers in ("1\nn\n", "2\nmain\n", "3\n\nn\n", "0\n"):
+            with self.subTest(answers=answers), mock.patch.object(sys, "stdin", io.StringIO(answers)):
+                cfg = release_tui.ReleaseConfig()
+                rc = release_tui.execute_targets(["ios"], cfg, self.root, release_tui.UI(), prompt_ios_source=True)
+                self.assertEqual(rc, 130)
+                self.assertEqual(cfg.ios_engine_ipa, "")
+                self.assert_no_actions()
+        self.env["github_token_sources"] = []
+        with mock.patch.object(sys, "stdin", io.StringIO("\npending\nn\n")):
+            self.assertEqual(release_tui.interactive_loop(self.root), 0)
+        self.assertNotIn("pending", self.out.getvalue())
+        self.assert_no_actions()
+
+    def test_confirmed_ci_downloads_are_rechecked_and_used_for_build(self) -> None:
+        ipa = self.root / "download.ipa"
+        _write_custom_engine_ipa(ipa)
+        self.collect.side_effect = [dict(self.env, custom_templates={}), self.env]
+        self.actions["acquire_custom_templates_via_ci"].return_value = {"windows": self.template}
+        self.actions["acquire_ios_ipa_via_ci"].return_value = ipa
+        self.actions["ensure_shared_lossless_media_pak"].return_value = self.root / "media.pak"
+        run = self.actions["run_streaming_command"]
+        run.return_value = (0, 0.1)
+        with mock.patch.object(sys, "stdin", io.StringIO("y\n")):
+            rc = release_tui.main([
+                "--build", "windows,ios", "--fetch-templates", "--template-platform", "windows",
+                "--ios-ci-trigger", "--ios-ci-ref", "test-ref",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.actions["acquire_custom_templates_via_ci"].call_args.kwargs["mode"], "fetch")
+        self.assertEqual(self.actions["acquire_ios_ipa_via_ci"].call_args.kwargs, {"mode": "trigger", "ref": "test-ref"})
+        self.actions["_persist_ios_engine_ipa"].assert_called_once_with(str(ipa))
+        self.assertIn(str(self.template), run.call_args_list[0].args[0])
+        self.assertIn(str(ipa), run.call_args_list[1].args[0])
+
+    def test_confirmed_build_uses_actual_shared_media_path_and_verifies(self) -> None:
+        actual = self.root / "actual.pak"
+        media = self.actions["ensure_shared_lossless_media_pak"]
+        media.return_value = actual
+        run = self.actions["run_streaming_command"]
+        run.return_value = (0, 0.1)
+        verify = self.actions["verify_dist_artifacts"]
+        verify.return_value = 0
+        for flags in ([], ["--yes"]):
+            with self.subTest(flags=flags), mock.patch.object(sys, "stdin", io.StringIO("" if flags else "\n")):
+                self.assertEqual(release_tui.main(["--build", "windows,android", "--smoke-setup", *flags]), 0)
+                media.assert_called_once()
+                self.assertEqual(run.call_count, 2)
+                for call in run.call_args_list:
+                    cmd = call.args[0]
+                    self.assertEqual(cmd[cmd.index("--media-pak") + 1], str(actual))
+                verify.assert_called_once()
+                self.assertTrue(verify.call_args.kwargs["smoke_setup"])
+                for action in (media, run, verify):
+                    action.reset_mock()
+
+    def test_plan_reports_all_requested_steps_without_running_them(self) -> None:
+        self.env["custom_templates"] = {}
+        for mode in ("fetch", "trigger"):
+            with self.subTest(mode=mode), mock.patch.object(release_tui, "execute_targets") as build:
+                self.out.seek(0)
+                self.out.truncate()
+                rc = release_tui.main([
+                    "--plan", "--build", "windows,android,ios", "--check", "--yes", "--rebuild-media",
+                    f"--{mode}-templates", "--template-platform", "windows", f"--ios-ci-{mode}",
+                    "--ios-ci-ref", "test-ref", "--rayburst-secret", "private-value", "--verify", "--smoke-setup",
+                ])
+                self.assertEqual(rc, 0)
+                output = self.out.getvalue()
+                for part in (
+                    f"PLAN TEMPLATES: --{mode}-templates --template-platform windows", "PLAN REBUILD_MEDIA:",
+                    "pack_media.py", f"PLAN IOS_CI: --ios-ci-{mode}", "--ios-ci-ref test-ref",
+                    "PLAN SHARED_MEDIA:", "PLAN windows:", "PLAN android:", "ANDROID_TRACK:", "PLAN ios:",
+                    "WARN:", "BLOCKER:", "PLAN VERIFY:", "--smoke-setup",
+                ):
+                    self.assertIn(part, output)
+                self.assertNotIn("private-value", output)
+                self.assertTrue(self.collect.call_args.kwargs["for_plan"])
+                build.assert_not_called()
+                self.assert_no_actions()
+
+    def test_plan_validates_targets_versions_config_and_exclusive_flags(self) -> None:
+        for invalid in (
+            ["--build", "unknown"], ["--build", ","], ["--version", "bad/ver"],
+            ["--media-pak", str(self.root / "missing.pak")], ["--fetch-templates", "--trigger-templates"],
+            ["--ios-ci-fetch", "--ios-ci-trigger"],
+        ):
+            with self.subTest(invalid=invalid), mock.patch.object(sys, "stderr", io.StringIO()) as errors:
+                self.assertEqual(release_tui.main(["--plan", "--rebuild-media", *invalid]), 2)
+                self.assertIn("ERROR:", errors.getvalue())
+                self.collect.assert_not_called()
+                self.assert_no_actions()
 
 
 class ReleaseTuiUpgradeTest(unittest.TestCase):

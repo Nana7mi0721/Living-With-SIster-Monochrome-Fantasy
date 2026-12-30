@@ -59,6 +59,7 @@ except ImportError:  # pragma: no cover - graceful fallback without rich
 
 CONFIG_PATH = REPO_ROOT / "work/out/release_tui_config.json"
 LOG_DIR = REPO_ROOT / "work/out/release_tui_logs"
+EXIT_CANCELLED = 130
 PUBLISH_FILES = toolchain_env.PUBLISH_FILES
 VALID_MEDIA_MODES = ("lossless", "copy")
 VALID_ANDROID_MODES = ("debug", "release")
@@ -331,7 +332,7 @@ def inspect_git_info(repo_root: Path) -> dict[str, Any]:
             timeout=15,
         ).strip()
         status = subprocess.check_output(
-            ["git", "-C", str(repo_root), "status", "--porcelain"],
+            ["git", "--no-optional-locks", "-C", str(repo_root), "status", "--porcelain"],
             text=True,
             stderr=subprocess.DEVNULL,
             timeout=15,
@@ -342,7 +343,7 @@ def inspect_git_info(repo_root: Path) -> dict[str, Any]:
     return info
 
 
-def collect_environment(repo_root: Path, version: str = "") -> dict[str, Any]:
+def collect_environment(repo_root: Path, version: str = "", *, for_plan: bool = False) -> dict[str, Any]:
     local_env = toolchain_env.parse_local_env_sh(repo_root)
     godot = env_check.find_godot_bin()
     if not godot and local_env.get("GODOT") and Path(local_env["GODOT"]).is_file():
@@ -382,8 +383,9 @@ def collect_environment(repo_root: Path, version: str = "") -> dict[str, Any]:
 
     ios_icon_path = publish_dir / "icon_mobile.jpg"
     gh_repo, gh_branch = github_ios_ci.detect_git_repo_and_branch(repo_root)
-    gh_token_sources = [label for _, label in github_ios_ci.iter_github_token_candidates(repo_root)]
-    rayburst_info = github_ios_ci.inspect_rayburst(repo_root)
+    # Planning must not contact credential helpers or the RayBurst service.
+    gh_token_sources = None if for_plan else [label for _, label in github_ios_ci.iter_github_token_candidates(repo_root)]
+    rayburst_info = {} if for_plan else github_ios_ci.inspect_rayburst(repo_root)
 
     custom_android_source = next(
         (
@@ -612,6 +614,8 @@ def build_platform_plan(
     cfg: ReleaseConfig,
     env_info: dict[str, Any],
     repo_root: Path,
+    *,
+    ios_ci_pending: bool = False,
 ) -> tuple[list[str], dict[str, str], list[str]]:
     """Construct (command, extra_env, warnings) for windows / android / ios."""
     cfg = cfg.normalized()
@@ -703,8 +707,11 @@ def build_platform_plan(
         return args, extra_env, warnings
 
     if target == "ios":
-        resolved_ipa = resolve_effective_ios_ipa(cfg, env_info)
-        ipa_path = Path(resolved_ipa) if resolved_ipa else None
+        if ios_ci_pending:
+            ipa_path = repo_root / "work/out/ios_ci" / cfg.version / f"LWSMF-{cfg.version}-ios-arm64.ipa"
+        else:
+            resolved_ipa = resolve_effective_ios_ipa(cfg, env_info)
+            ipa_path = Path(resolved_ipa) if resolved_ipa else None
         out_dir = repo_root / "dist/ios" / cfg.version
         out_ipa = out_dir / f"LWSMF-{cfg.version}-ios-arm64-full.ipa"
         args = [
@@ -730,7 +737,7 @@ def build_platform_plan(
         if env_info.get("font_path"):
             args.extend(["--font", str(env_info["font_path"])])
         args.append("--brotli")
-        if ipa_path is None or not ipa_path.is_file():
+        if not ios_ci_pending and (ipa_path is None or not ipa_path.is_file()):
             warnings.append("尚未指定 macOS CI 产出的无签名引擎壳 .ipa，可通过本小程序一键触发或拉取 ios-unsigned.yml")
         return args, extra_env, warnings
 
@@ -757,6 +764,7 @@ def validate_target_readiness(
     env_info: dict[str, Any],
     *,
     allow_ci_pending: bool = False,
+    template_pending: bool = False,
     allow_missing_android_password: bool = False,
 ) -> list[str]:
     blockers: list[str] = []
@@ -782,11 +790,11 @@ def validate_target_readiness(
     if target == "windows":
         if not env_info["dotnet_win"]:
             blockers.append("未检测到 .NET 8+ SDK（Windows 导出必需）")
-        if resolve_custom_template("windows", cfg, env_info) is None:
+        if not template_pending and resolve_custom_template("windows", cfg, env_info) is None:
             blockers.append("未找到 Windows 定制 2D Mono 模板，正式包禁止回退官方模板")
     elif target == "android":
         has_custom_android_src = bool(env_info.get("custom_android_source"))
-        if not has_custom_android_src and not env_info["templates_dir"]:
+        if not template_pending and not has_custom_android_src and not env_info["templates_dir"]:
             blockers.append("未检测到 android_source.zip 或 Godot 4.7.2.stable.mono 官方导出模板目录（请拉取定制模板或安装官方模板）")
         if not env_info["dotnet_android"]:
             blockers.append("未检测到 .NET 9+ SDK（Android 导出必需）")
@@ -794,7 +802,7 @@ def validate_target_readiness(
             blockers.append("未检测到 JDK (java/keytool)")
         if not env_info["android_sdk"]:
             blockers.append("未检测到 Android SDK (platform-tools & build-tools)")
-        if cfg.android_mode == "release" and resolve_custom_template("android", cfg, env_info) is None:
+        if not template_pending and cfg.android_mode == "release" and resolve_custom_template("android", cfg, env_info) is None:
             blockers.append("未找到 Android Release 定制 2D Mono 模板，正式包禁止回退官方模板")
         if cfg.android_mode == "release" and (not cfg.android_keystore or not Path(_normalize_native_path(cfg.android_keystore)).is_file()):
             blockers.append("Android Release 模式需要有效的 --keystore 文件路径")
@@ -809,7 +817,8 @@ def validate_target_readiness(
         if allow_ci_pending:
             if not env_info.get("github_repo"):
                 blockers.append("未检测到 GitHub 仓库（无法自动触发 ios-unsigned.yml）")
-            if not env_info.get("github_token_sources"):
+            sources = env_info.get("github_token_sources", [])
+            if sources is not None and not sources:
                 blockers.append("未检测到 GitHub Token（菜单 [4] 可配置 PAT，或设置 GITHUB_TOKEN / gh auth）")
         else:
             resolved_ipa = resolve_effective_ios_ipa(cfg, env_info)
@@ -951,10 +960,13 @@ class UI:
             else []
         )
         local_ipa_ok = bool(ios_ipa_path and ios_ipa_path.is_file() and not ios_ipa_issues)
-        gh_sources = env_info.get("github_token_sources") or []
+        gh_sources = env_info.get("github_token_sources")
+        auth_status = "未检查"
+        if gh_sources is not None:
+            auth_status = f"OK ({'/'.join(gh_sources)})" if gh_sources else "未配置（高级菜单 → iOS 可填 PAT）"
         rb_info = env_info.get("rayburst") or {}
         ios_parts = [
-            f"CI 鉴权={'OK (' + '/'.join(gh_sources) + ')' if gh_sources else '未配置（高级菜单 → iOS 可填 PAT）'}",
+            f"CI 鉴权={auth_status}",
             f"本地壳={'可用' if local_ipa_ok else ('损坏' if ios_ipa_issues else '未下载（[1] 会自动触发 CI）')}",
         ]
         if rb_info.get("enabled") and rb_info.get("reachable"):
@@ -1178,13 +1190,15 @@ def run_streaming_command(
     return rc, elapsed
 
 
+def _require_stdin() -> None:
+    if sys.stdin is None or sys.stdin.closed:
+        raise EOFError
+
+
 def prompt_text(label: str, default: str = "") -> str:
+    _require_stdin()
     suffix = f" [{default}]" if default else ""
-    try:
-        ans = input(f"{label}{suffix}: ").strip()
-    except EOFError:
-        return default
-    return ans if ans else default
+    return input(f"{label}{suffix}: ").strip() or default
 
 
 def _read_masked_secret_win32(prompt: str, getwch: Any, stream: Any) -> str:
@@ -1223,22 +1237,24 @@ def _read_masked_secret_win32(prompt: str, getwch: Any, stream: Any) -> str:
 
 
 def prompt_secret(label: str) -> str:
-    try:
-        if sys.platform == "win32" and sys.stdin.isatty() and sys.stdout.isatty():
-            import msvcrt
+    _require_stdin()
+    # getpass may read the controlling terminal even when stdin is an exhausted pipe.
+    if not sys.stdin.isatty():
+        line = sys.stdin.readline()
+        if not line:
+            raise EOFError
+        return line.strip()
+    if sys.platform == "win32" and sys.stdout.isatty():
+        import msvcrt
 
-            return _read_masked_secret_win32(f"{label}（输入显示 *）: ", msvcrt.getwch, sys.stdout).strip()
-        return getpass.getpass(f"{label}（输入时不回显，输完直接回车）: ").strip()
-    except EOFError:
-        return ""
+        return _read_masked_secret_win32(f"{label}（输入显示 *）: ", msvcrt.getwch, sys.stdout).strip()
+    return getpass.getpass(f"{label}（输入时不回显，输完直接回车）: ").strip()
 
 
 def prompt_yes_no(label: str, default: bool = True) -> bool:
+    _require_stdin()
     hint = "Y/n" if default else "y/N"
-    try:
-        ans = input(f"{label} ({hint}): ").strip().lower()
-    except EOFError:
-        return default
+    ans = input(f"{label} ({hint}): ").strip().lower()
     if not ans:
         return default
     return ans in ("y", "yes", "1", "true", "是")
@@ -1626,8 +1642,8 @@ def resolve_ios_engine_ipa_interactive(
     ui: UI,
     *,
     allow_skip: bool,
-) -> str:
-    """Interactive selector for obtaining or reusing the iOS engine-only IPA."""
+) -> tuple[str, str]:
+    """Select a source and its local path or CI ref without starting the build."""
     discovered: list[Path] = env_info.get("ios_engine_ipas") or []
     existing = resolve_effective_ios_ipa(cfg, env_info)
     default_branch = env_info.get("github_branch") or "master"
@@ -1644,31 +1660,21 @@ def resolve_ios_engine_ipa_interactive(
         pick = prompt_text("请选择 iOS 引擎壳获取方式", default_pick)
 
         if pick == "0":
-            return ""
+            return "skip", ""
         if pick == "1":
-            got = acquire_ios_ipa_via_ci(repo_root, cfg, ui, mode="fetch")
-            if got:
-                cfg.ios_engine_ipa = str(got)
-                _persist_ios_engine_ipa(str(got))
-                return str(got)
+            return "fetch", ""
         elif pick == "2":
-            ref = prompt_text("触发分支或 Tag", default_branch)
-            got = acquire_ios_ipa_via_ci(repo_root, cfg, ui, mode="trigger", ref=ref)
-            if got:
-                cfg.ios_engine_ipa = str(got)
-                _persist_ios_engine_ipa(str(got))
-                return str(got)
+            return "trigger", prompt_text("触发分支或 Tag", default_branch)
         elif pick == "3":
             entered = _prompt_ios_ipa_candidate(discovered, existing, ui)
             if entered and Path(_normalize_native_path(entered)).is_file():
-                cfg.ios_engine_ipa = entered
-                _persist_ios_engine_ipa(entered)
-                return entered
+                return "local", entered
             ui.print(f"[yellow]文件不存在: {entered}[/yellow]" if HAS_RICH else f"File not found: {entered}")
         elif pick == "4":
             pat = prompt_secret("粘贴 GitHub PAT（需 actions:read+write 与 contents:read，留空取消）")
             if pat:
                 saved = github_ios_ci.save_local_github_token(repo_root, pat)
+                env_info["github_token_sources"] = ["work/out/github_token.txt"]
                 ui.print(f"[green]✓ Token 已保存至 {saved}（已 .gitignore，不入库）[/green]" if HAS_RICH else f"Saved token to {saved}")
         elif pick == "5":
             _prompt_configure_rayburst(repo_root, ui)
@@ -1676,24 +1682,52 @@ def resolve_ios_engine_ipa_interactive(
             ui.print(f"[yellow]无效选项: {pick}[/yellow]" if HAS_RICH else f"Invalid choice: {pick}")
 
 
-def execute_targets(
+def _cancel_build(ui: UI) -> int:
+    ui.print("已取消。")
+    return EXIT_CANCELLED
+
+
+def _ci_plan_line(options: dict[str, Any], version: str, branch: str) -> str:
+    mode = options["mode"]
+    if "platform" in options:
+        name = "TEMPLATES"
+        flags = [f"--{mode}-templates", "--template-platform", options["platform"]]
+    else:
+        name = "IOS_CI"
+        flags = [f"--ios-ci-{mode}", "--version", version]
+    flags.extend(["--ios-ci-ref", options.get("ref") or branch])
+    if options.get("no_rayburst"):
+        flags.append("--no-rayburst")
+    elif options.get("rayburst_dir"):
+        flags.extend(["--rayburst-dir", options["rayburst_dir"]])
+    return f"PLAN {name}: {format_cmd(flags)}"
+
+
+@dataclass
+class _BuildPlan:
+    cfg: ReleaseConfig
+    ci_branch: str
+    commands: list[tuple[str, list[str], dict[str, str]]]
+
+
+def _prepare_targets(
     targets: list[str],
     cfg: ReleaseConfig,
     repo_root: Path,
     ui: UI,
-    auto_yes: bool = False,
+    auto_yes: bool,
     *,
-    prompt_ios_source: bool = False,
-    keep_going: bool = False,
-    trigger_ios_ci: bool = False,
-    ios_ci_ref: str = "",
-    verify_after: bool = False,
-) -> int:
+    prompt_ios_source: bool,
+    trigger_ios_ci: bool,
+    ios_ci_ref: str,
+    template_ci: dict[str, Any] | None,
+    ios_ci: dict[str, Any] | None,
+) -> _BuildPlan | int:
     env_info = collect_environment(repo_root, version=cfg.version)
     run_cfg = dataclasses.replace(cfg)
     ci_branch = ios_ci_ref.strip() or str(env_info.get("github_branch") or "master")
 
-    if "ios" in targets and not trigger_ios_ci:
+    if "ios" in targets and not trigger_ios_ci and not ios_ci:
         resolved_ipa = resolve_effective_ios_ipa(run_cfg, env_info)
         if resolved_ipa:
             run_cfg.ios_engine_ipa = resolved_ipa
@@ -1723,9 +1757,10 @@ def execute_targets(
             if prompt_yes_no("是否仅在本次构建中临时使用占位图标继续？（正式发布请选择 n 并先放入 _publish 素材）", default=False):
                 run_cfg.allow_placeholder_icons = True
             else:
-                ui.print("已取消本次构建。")
-                return 1
+                return _cancel_build(ui)
 
+    pat = ""
+    selected_ipa = ""
     if "ios" in targets and trigger_ios_ci:
         if not auto_yes and not env_info.get("github_token_sources"):
             ui.print(
@@ -1734,81 +1769,74 @@ def execute_targets(
                 else "No GitHub token found for triggering ios-unsigned.yml."
             )
             pat = prompt_secret("粘贴 GitHub PAT（需 actions:read+write 与 contents:read，留空取消）")
-            if pat:
-                saved = github_ios_ci.save_local_github_token(repo_root, pat)
-                ui.print(f"[green]✓ Token 已保存至 {saved}（已 .gitignore，不入库）[/green]" if HAS_RICH else f"Saved token to {saved}")
-                env_info = collect_environment(repo_root, version=cfg.version)
+            if not pat:
+                return _cancel_build(ui)
+            env_info = dict(env_info, github_token_sources=["prompt"])
         if int((env_info.get("git") or {}).get("dirty") or 0) > 0:
             ui.print(
                 f"[yellow]提示: 当前工作区有未提交改动；iOS CI 将基于远端分支 {ci_branch} 构建引擎壳。[/yellow]"
                 if HAS_RICH
                 else f"NOTE: workspace has uncommitted changes; iOS CI builds remote branch {ci_branch}."
             )
-    elif "ios" in targets and not auto_yes and (
+    elif "ios" in targets and not ios_ci and not auto_yes and (
         not run_cfg.ios_engine_ipa or not Path(_normalize_native_path(run_cfg.ios_engine_ipa)).is_file() or prompt_ios_source
     ):
-        selected_ipa = resolve_ios_engine_ipa_interactive(
+        source, value = resolve_ios_engine_ipa_interactive(
             run_cfg,
             env_info,
             repo_root,
             ui,
             allow_skip=len(targets) > 1,
         )
-        if selected_ipa:
-            run_cfg.ios_engine_ipa = selected_ipa
-            cfg.ios_engine_ipa = selected_ipa
-            _persist_ios_engine_ipa(selected_ipa)
-            env_info = collect_environment(repo_root, version=cfg.version)
+        if source == "local":
+            selected_ipa = run_cfg.ios_engine_ipa = value
+        elif source in ("fetch", "trigger"):
+            ios_ci = {"mode": source, "ref": value}
         elif len(targets) > 1:
             ui.print("[yellow]已跳过 iOS，继续其余平台。[/yellow]" if HAS_RICH else "Skipping iOS.")
             targets = [t for t in targets if t != "ios"]
         else:
-            return 0
+            return _cancel_build(ui)
 
     if not targets:
         return 1
 
-    # First pass catches structural blockers before asking for secrets. The password
-    # itself is deliberately excluded here, then checked again after the prompt.
-    for t in targets:
-        blockers = validate_target_readiness(
-            t,
-            run_cfg,
-            env_info,
-            allow_ci_pending=(trigger_ios_ci and t == "ios"),
-            allow_missing_android_password=True,
-        )
-        if blockers:
-            ui.print(f"[bold red]{t.upper()} 构建前检查未通过：[/bold red]" if HAS_RICH else f"{t.upper()} blocked:")
-            for b in blockers:
-                ui.print(f"  - {b}")
-            return 2
+    def ready(*, before_password: bool = False, downloaded: bool = False) -> bool:
+        for t in targets:
+            blockers = validate_target_readiness(
+                t, run_cfg, env_info,
+                allow_ci_pending=trigger_ios_ci or (not downloaded and bool(ios_ci)),
+                template_pending=not downloaded and bool(template_ci and template_ci["platform"] in ("all", t)),
+                allow_missing_android_password=before_password,
+            )
+            if blockers:
+                ui.print(f"[bold red]{t.upper()} 构建前检查未通过：[/bold red]" if HAS_RICH else f"{t.upper()} blocked:")
+                for b in blockers:
+                    ui.print(f"  - {b}")
+                return False
+        return True
 
-    if (
+    needs_password_prompt = (
         "android" in targets
         and run_cfg.android_mode == "release"
         and not auto_yes
         and not _is_default_debug_keystore(run_cfg)
-    ):
+    )
+    if not ready(before_password=needs_password_prompt):
+        return 2
+    if needs_password_prompt:
         if not (run_cfg.android_ks_pass or os.environ.get("LWSMF_ANDROID_KS_PASS", "")):
             run_cfg.android_ks_pass = prompt_secret("请输入 Android Release Keystore Password（仅存内存不落盘）")
         if run_cfg.android_ks_pass and not (run_cfg.android_key_pass or os.environ.get("LWSMF_ANDROID_KEY_PASS", "")):
             run_cfg.android_key_pass = prompt_secret("请输入 Key Password（留空同 Keystore Password）")
 
-    # Re-validate after collecting the password, still before building shared media.pak.
-    for t in targets:
-        blockers = validate_target_readiness(t, run_cfg, env_info, allow_ci_pending=(trigger_ios_ci and t == "ios"))
-        if blockers:
-            ui.print(f"[bold red]{t.upper()} 构建前检查未通过：[/bold red]" if HAS_RICH else f"{t.upper()} blocked:")
-            for b in blockers:
-                ui.print(f"  - {b}")
+        if not ready():
             return 2
 
-    if len(targets) >= 2 and not run_cfg.media_pak:
-        shared_pak = ensure_shared_lossless_media_pak(repo_root, ui, use_delta=True)
-        if shared_pak is None:
-            return 1
-        run_cfg.media_pak = str(shared_pak)
+    preview_cfg = dataclasses.replace(run_cfg)
+    shared_media = len(targets) >= 2 and not run_cfg.media_pak
+    if shared_media:
+        preview_cfg.media_pak = str(shared_lossless_media_pak_path(repo_root))
 
     ios_ci_cmd: list[str] = []
     if trigger_ios_ci and "ios" in targets:
@@ -1824,18 +1852,17 @@ def execute_targets(
 
     plans: list[tuple[str, list[str], dict[str, str]]] = []
     for t in targets:
-        if t == "ios" and trigger_ios_ci:
-            expected_ci_ipa = str(repo_root / "work/out/ios_ci" / run_cfg.version / f"LWSMF-{run_cfg.version}-ios-arm64.ipa")
-            preview_cfg = dataclasses.replace(run_cfg, ios_engine_ipa=expected_ci_ipa)
-            cmd, extra_env, warns = build_platform_plan("ios", preview_cfg, env_info, repo_root)
-            warns = [w for w in warns if "无签名引擎壳" not in w]
-        else:
-            cmd, extra_env, warns = build_platform_plan(t, run_cfg, env_info, repo_root)
+        cmd, extra_env, warns = build_platform_plan(
+            t, preview_cfg, env_info, repo_root, ios_ci_pending=trigger_ios_ci or bool(ios_ci)
+        )
         for w in warns:
             ui.print(f"[yellow]WARN ({t}): {w}[/yellow]" if HAS_RICH else f"WARN ({t}): {w}")
         plans.append((t, cmd, extra_env))
 
     ui.print(Rule("构建执行计划") if HAS_RICH else "\n=== 构建执行计划 ===")
+    for request in (template_ci, ios_ci):
+        if request:
+            ui.print(_ci_plan_line(request, cfg.version, ci_branch))
     for t, cmd, _ in plans:
         if t == "ios" and ios_ci_cmd:
             ci_note = f" [分支: {ci_branch}]"
@@ -1853,8 +1880,68 @@ def execute_targets(
         )
 
     if not auto_yes and not prompt_yes_no("确认开始执行以上发包任务？", default=True):
-        ui.print("已取消。")
-        return 0
+        return _cancel_build(ui)
+
+    if pat:
+        saved = github_ios_ci.save_local_github_token(repo_root, pat)
+        ui.print(f"[green]✓ Token 已保存至 {saved}（已 .gitignore，不入库）[/green]" if HAS_RICH else f"Saved token to {saved}")
+    if template_ci and not acquire_custom_templates_via_ci(repo_root, ui, **template_ci):
+        return 1
+    if ios_ci:
+        got_ipa = acquire_ios_ipa_via_ci(repo_root, run_cfg, ui, **ios_ci)
+        if not got_ipa:
+            return 1
+        selected_ipa = run_cfg.ios_engine_ipa = str(got_ipa)
+    if template_ci or ios_ci:
+        env_info = collect_environment(repo_root, version=cfg.version)
+        if not ready(downloaded=True):
+            return 2
+    if selected_ipa:
+        cfg.ios_engine_ipa = selected_ipa
+        _persist_ios_engine_ipa(selected_ipa)
+    if shared_media:
+        shared_pak = ensure_shared_lossless_media_pak(repo_root, ui, use_delta=True)
+        if shared_pak is None:
+            return 1
+        run_cfg.media_pak = str(shared_pak)
+    if template_ci or ios_ci or run_cfg.media_pak != preview_cfg.media_pak:
+        plans = []
+        for t in targets:
+            cmd, extra_env, _ = build_platform_plan(t, run_cfg, env_info, repo_root)
+            plans.append((t, cmd, extra_env))
+    return _BuildPlan(run_cfg, ci_branch, plans)
+
+
+def execute_targets(
+    targets: list[str],
+    cfg: ReleaseConfig,
+    repo_root: Path,
+    ui: UI,
+    auto_yes: bool = False,
+    *,
+    prompt_ios_source: bool = False,
+    keep_going: bool = False,
+    trigger_ios_ci: bool = False,
+    ios_ci_ref: str = "",
+    verify_after: bool = False,
+    template_ci: dict[str, Any] | None = None,
+    ios_ci: dict[str, Any] | None = None,
+    propagate_eof: bool = False,
+) -> int:
+    try:
+        plan = _prepare_targets(
+            targets, cfg, repo_root, ui, auto_yes,
+            prompt_ios_source=prompt_ios_source, trigger_ios_ci=trigger_ios_ci, ios_ci_ref=ios_ci_ref,
+            template_ci=template_ci, ios_ci=ios_ci,
+        )
+    except EOFError:
+        rc = _cancel_build(ui)
+        if propagate_eof:
+            raise
+        return rc
+    if isinstance(plan, int):
+        return plan
+    run_cfg, ci_branch, plans = plan.cfg, plan.ci_branch, plan.commands
 
     results: list[tuple[str, int, float]] = []
     dispatched_ios_run_id: int | None = None
@@ -2120,11 +2207,11 @@ def _advanced_menu_loop(cfg: ReleaseConfig, env_info: dict[str, Any], repo_root:
         if sub == "0":
             return cfg
         elif sub == "1":
-            execute_targets(["windows"], cfg, repo_root, ui)
+            execute_targets(["windows"], cfg, repo_root, ui, propagate_eof=True)
         elif sub == "2":
-            execute_targets(["android"], cfg, repo_root, ui)
+            execute_targets(["android"], cfg, repo_root, ui, propagate_eof=True)
         elif sub == "3":
-            execute_targets(["ios"], cfg, repo_root, ui, prompt_ios_source=True)
+            execute_targets(["ios"], cfg, repo_root, ui, prompt_ios_source=True, propagate_eof=True)
         elif sub == "4":
             ui.print("  [1] 拉取最近一次成功的 custom-templates.yml 三端定制模板")
             ui.print("  [2] 触发 custom-templates.yml 并等待下载")
@@ -2157,6 +2244,13 @@ def _advanced_menu_loop(cfg: ReleaseConfig, env_info: dict[str, Any], repo_root:
 
 
 def interactive_loop(repo_root: Path) -> int:
+    try:
+        return _main_menu_loop(repo_root)
+    except EOFError:
+        return 0
+
+
+def _main_menu_loop(repo_root: Path) -> int:
     ui = UI()
     cfg = load_config()
     while True:
@@ -2176,6 +2270,7 @@ def interactive_loop(repo_root: Path) -> int:
                 ui,
                 trigger_ios_ci=True,
                 verify_after=True,
+                propagate_eof=True,
             )
         elif choice == "2":
             cfg = _prompt_update_version(cfg, env_info, ui, repo_root)
@@ -2194,21 +2289,19 @@ def interactive_loop(repo_root: Path) -> int:
         else:
             ui.print(f"[yellow]无效选项: {choice}[/yellow]" if HAS_RICH else f"Invalid choice: {choice}")
 
-        try:
-            input("\n按回车键返回主菜单...")
-        except EOFError:
-            return 0
+        _require_stdin()
+        input("\n按回车键返回主菜单...")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="LWSMF 交互式三端无损发包控制台 (TUI / CLI)")
     parser.add_argument("--check", action="store_true", help="打印环境与素材状态仪表盘后退出")
     parser.add_argument("--plan", action="store_true", help="仅打印解析后的构建命令，不实际执行")
-    parser.add_argument("--build", default="", help="非交互批量构建目标，逗号分隔：windows,android,ios")
+    parser.add_argument("--build", help="非交互批量构建目标，逗号分隔：windows,android,ios")
     parser.add_argument("--verify", action="store_true", help="对当前版本 dist/ 产物执行统一验真（PE + audit + APK 图标/16KB + 哈希）")
     parser.add_argument("--smoke-setup", action="store_true", help="与 --verify 或 --build 联用：执行 Windows Setup 静默装卸烟测")
     parser.add_argument("--rebuild-media", action="store_true", help="按活体清单剪枝并重建 Modes 1-3 差分无损 work/all/media.pak")
-    parser.add_argument("--version", default="", help="覆盖版本号（如 0.1.0）")
+    parser.add_argument("--version", help="覆盖版本号（如 0.1.0）")
     parser.add_argument("--media-pak", default="", help="指定预构建的 media.pak 路径")
     parser.add_argument("--android-mode", choices=VALID_ANDROID_MODES, default="", help="Android 签名模式: debug 或 release")
     parser.add_argument("--android-keystore", default="", help="Android Release Keystore 路径")
@@ -2264,7 +2357,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.fetch_templates and args.trigger_templates:
         print("ERROR: --fetch-templates and --trigger-templates are mutually exclusive", file=sys.stderr)
         return 2
-    if args.version and not is_valid_version(args.version):
+    if args.version is not None and not is_valid_version(args.version):
         print(
             f"ERROR: 无效版本号 {args.version!r}：仅允许数字与点分段（可选 -suffix，如 0.1.0 / 0.1.0-rc1），禁止路径字符",
             file=sys.stderr,
@@ -2279,23 +2372,84 @@ def main(argv: list[str] | None = None) -> int:
         for err in cfg_errors:
             _safe_print(f"WARN: {err}", file=sys.stderr)
 
+    ci_options: dict[str, Any] = {"ref": args.ios_ci_ref}
+    if args.rayburst_secret:
+        ci_options["rayburst_secret"] = args.rayburst_secret
+    if args.rayburst_dir:
+        ci_options["rayburst_dir"] = args.rayburst_dir
+    if args.no_rayburst:
+        ci_options["no_rayburst"] = True
+    template_ci = ios_ci = None
     if args.fetch_templates or args.trigger_templates:
         mode = "trigger" if args.trigger_templates else "fetch"
-        tpl_kwargs: dict[str, Any] = {
-            "mode": mode,
-            "platform": args.template_platform,
-            "ref": args.ios_ci_ref,
-        }
-        if args.rayburst_secret:
-            tpl_kwargs["rayburst_secret"] = args.rayburst_secret
-        if args.rayburst_dir:
-            tpl_kwargs["rayburst_dir"] = args.rayburst_dir
-        if args.no_rayburst:
-            tpl_kwargs["no_rayburst"] = True
-        downloaded = acquire_custom_templates_via_ci(REPO_ROOT, ui, **tpl_kwargs)
-        if not downloaded:
+        template_ci = dict(ci_options, mode=mode, platform=args.template_platform)
+    if args.ios_ci_fetch or args.ios_ci_trigger:
+        ios_ci = dict(ci_options, mode="trigger" if args.ios_ci_trigger else "fetch")
+
+    if args.plan or args.build is not None:
+        requested = args.build if args.build is not None else "windows,android,ios"
+        targets = [t.strip().lower() for t in requested.split(",") if t.strip()]
+        invalid = [t for t in targets if t not in ("windows", "android", "ios")]
+        if not targets or invalid:
+            print(f"ERROR: unknown target(s): {', '.join(invalid) or '(empty)'}", file=sys.stderr)
+            return 2
+        if args.plan:
+            env_info = collect_environment(REPO_ROOT, version=cfg.version, for_plan=True)
+            ui.render_dashboard(cfg, env_info)
+            branch = env_info.get("github_branch") or "master"
+            if template_ci:
+                _safe_print(_ci_plan_line(template_ci, cfg.version, branch))
+            if args.rebuild_media:
+                _safe_print(f"PLAN REBUILD_MEDIA: {format_cmd(build_rebuild_media_command(REPO_ROOT))}")
+            if ios_ci:
+                _safe_print(_ci_plan_line(ios_ci, cfg.version, branch))
+            plan_cfg = dataclasses.replace(cfg)
+            if len(targets) >= 2 and not plan_cfg.media_pak:
+                plan_cfg.media_pak = str(shared_lossless_media_pak_path(REPO_ROOT))
+                _safe_print(f"PLAN SHARED_MEDIA: {plan_cfg.media_pak}")
+            for t in targets:
+                cmd, _, warns = build_platform_plan(t, plan_cfg, env_info, REPO_ROOT, ios_ci_pending=bool(ios_ci))
+                blockers = validate_target_readiness(t, cfg, env_info, allow_ci_pending=bool(ios_ci))
+                _safe_print(f"PLAN {t}: {format_cmd(cmd)}")
+                if t == "android":
+                    _safe_print(f"  ANDROID_TRACK: {android_track_label(plan_cfg)}")
+                for w in warns:
+                    _safe_print(f"  WARN: {w}")
+                for b in blockers:
+                    _safe_print(f"  BLOCKER: {b}")
+            if args.verify or args.smoke_setup:
+                smoke = " --smoke-setup" if args.smoke_setup else ""
+                _safe_print(f"PLAN VERIFY: --verify --version {cfg.version}{smoke}")
+            return 0
+
+        if not args.check and not args.rebuild_media:
+            rc = execute_targets(
+                targets, cfg, REPO_ROOT, ui, auto_yes=args.yes, keep_going=args.keep_going,
+                template_ci=template_ci, ios_ci=ios_ci,
+            )
+            if rc == 0 and (args.verify or args.smoke_setup):
+                return verify_dist_artifacts(repo_root=REPO_ROOT, cfg=cfg, ui=ui, smoke_setup=args.smoke_setup)
+            return rc
+
+        # --check and --rebuild-media terminate before execute_targets can ask for confirmation.
+        rebuild = args.rebuild_media and not args.check
+        if not args.yes and (template_ci or rebuild):
+            if template_ci:
+                _, branch = github_ios_ci.detect_git_repo_and_branch(REPO_ROOT)
+                _safe_print(_ci_plan_line(template_ci, cfg.version, branch))
+            if rebuild:
+                _safe_print(f"PLAN REBUILD_MEDIA: {format_cmd(build_rebuild_media_command(REPO_ROOT))}")
+            try:
+                confirmed = prompt_yes_no("确认开始执行以上发包任务？", default=True)
+            except EOFError:
+                return _cancel_build(ui)
+            if not confirmed:
+                return _cancel_build(ui)
+
+    if template_ci:
+        if not acquire_custom_templates_via_ci(REPO_ROOT, ui, **template_ci):
             return 1
-        if not args.check and not args.build and not args.plan and not args.verify and not args.ios_ci_fetch and not args.ios_ci_trigger:
+        if not args.check and not args.build and not args.verify and not ios_ci:
             return 0
 
     if args.check:
@@ -2308,64 +2462,17 @@ def main(argv: list[str] | None = None) -> int:
         rc, _ = run_streaming_command(cmd, {}, REPO_ROOT, "重建剪枝真无损 media.pak", ui)
         return rc
 
-    if args.ios_ci_fetch or args.ios_ci_trigger:
-        mode = "trigger" if args.ios_ci_trigger else "fetch"
-        ipa_kwargs: dict[str, Any] = {
-            "mode": mode,
-            "ref": args.ios_ci_ref,
-        }
-        if args.rayburst_secret:
-            ipa_kwargs["rayburst_secret"] = args.rayburst_secret
-        if args.rayburst_dir:
-            ipa_kwargs["rayburst_dir"] = args.rayburst_dir
-        if args.no_rayburst:
-            ipa_kwargs["no_rayburst"] = True
-        got_ipa = acquire_ios_ipa_via_ci(REPO_ROOT, cfg, ui, **ipa_kwargs)
+    if ios_ci:
+        got_ipa = acquire_ios_ipa_via_ci(REPO_ROOT, cfg, ui, **ios_ci)
         if not got_ipa:
             return 1
         cfg.ios_engine_ipa = str(got_ipa)
         _persist_ios_engine_ipa(str(got_ipa))
-        if not args.build and not args.plan and not args.verify:
+        if not args.verify:
             return 0
 
-    if args.verify and not args.build and not args.plan:
+    if args.verify:
         return verify_dist_artifacts(REPO_ROOT, cfg, ui, smoke_setup=args.smoke_setup)
-
-    if args.plan or args.build:
-        targets = [t.strip().lower() for t in (args.build or "windows,android,ios").split(",") if t.strip()]
-        invalid = [t for t in targets if t not in ("windows", "android", "ios")]
-        if invalid:
-            print(f"ERROR: unknown target(s): {', '.join(invalid)}", file=sys.stderr)
-            return 2
-        env_info = collect_environment(REPO_ROOT, version=cfg.version)
-        if args.plan:
-            ui.render_dashboard(cfg, env_info)
-            plan_cfg = dataclasses.replace(cfg)
-            if len(targets) >= 2 and not plan_cfg.media_pak:
-                plan_cfg.media_pak = str(shared_lossless_media_pak_path(REPO_ROOT))
-                _safe_print(f"PLAN SHARED_MEDIA: {plan_cfg.media_pak}")
-            for t in targets:
-                cmd, _, warns = build_platform_plan(t, plan_cfg, env_info, REPO_ROOT)
-                blockers = validate_target_readiness(t, cfg, env_info)
-                _safe_print(f"PLAN {t}: {format_cmd(cmd)}")
-                if t == "android":
-                    _safe_print(f"  ANDROID_TRACK: {android_track_label(plan_cfg)}")
-                for w in warns:
-                    _safe_print(f"  WARN: {w}")
-                for b in blockers:
-                    _safe_print(f"  BLOCKER: {b}")
-            return 0
-        rc = execute_targets(
-            targets,
-            cfg,
-            REPO_ROOT,
-            ui,
-            auto_yes=args.yes,
-            keep_going=args.keep_going,
-        )
-        if rc == 0 and (args.verify or args.smoke_setup):
-            return verify_dist_artifacts(repo_root=REPO_ROOT, cfg=cfg, ui=ui, smoke_setup=args.smoke_setup)
-        return rc
 
     try:
         return interactive_loop(REPO_ROOT)
