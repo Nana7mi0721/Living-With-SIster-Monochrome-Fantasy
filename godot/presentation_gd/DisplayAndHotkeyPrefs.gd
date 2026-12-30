@@ -66,6 +66,7 @@ var refresh_rate_override_hz: float = -1.0:
 var screen_refresh_rate_override_hz: float = -1.0:
 	set(value):
 		screen_refresh_rate_override_hz = value
+		_has_android_refresh_sample = false
 		_invalidate_target_fps_cache()
 var platform_mobile_override := -1:
 	set(value):
@@ -79,7 +80,8 @@ var android_plugin_override: Object = null:
 	set(value):
 		android_plugin_override = value
 		_cached_supported_hz = PackedFloat32Array()
-		_last_android_applied_fps = -1
+		reset_android_applied_frame_rate()
+		_bind_android_refresh_plugin(_get_android_refresh_plugin())
 		_invalidate_target_fps_cache()
 var ios_refresh_bridge_override: Object = null:
 	set(value):
@@ -99,6 +101,11 @@ var _last_refresh_hz: float = -1.0:
 		_last_refresh_hz = value
 		_invalidate_target_fps_cache()
 var _cached_supported_hz := PackedFloat32Array()
+var _mobile_display_host: WeakRef
+var _android_refresh_plugin: Object
+var _has_android_refresh_sample := false
+var _android_async_sync := false
+var _android_pending_fps := -1
 var _last_android_applied_fps: int = -1
 var _android_sync_fail_logged_fps: int = -1
 var _refresh_poll_tick := 0
@@ -473,13 +480,13 @@ func load_hotkeys(settings_path: String = HOTKEYS_SETTINGS_PATH) -> void:
 	hotkeys = parsed
 
 
-# Godot 4 JNISingleton reports false for @UsedByGodot methods in has_method().
+# JNISingleton does not reliably expose plugin methods or signals to introspection.
+static func _is_jni_singleton(obj: Object) -> bool:
+	return obj.get_class() == "JNISingleton" or obj.is_class("JNISingleton")
+
+
 static func _plugin_can_call(obj: Object, method_name: String) -> bool:
-	if obj == null:
-		return false
-	if obj.get_class() == "JNISingleton" or obj.is_class("JNISingleton"):
-		return true
-	return obj.has_method(method_name)
+	return obj != null and (_is_jni_singleton(obj) or obj.has_method(method_name))
 
 
 func _get_android_refresh_plugin() -> Object:
@@ -490,6 +497,58 @@ func _get_android_refresh_plugin() -> Object:
 	if Engine.has_singleton("LwsmfAndroidImporter"):
 		return Engine.get_singleton("LwsmfAndroidImporter")
 	return null
+
+
+func _bind_mobile_display(host: Node) -> void:
+	_mobile_display_host = weakref(host)
+	_bind_android_refresh_plugin(_get_android_refresh_plugin())
+
+
+func _bind_android_refresh_plugin(plugin: Object) -> void:
+	if plugin == _android_refresh_plugin:
+		return
+	if is_instance_valid(_android_refresh_plugin):
+		if _android_refresh_plugin.is_connected("display_refresh_changed", _on_android_display_refresh_changed):
+			_android_refresh_plugin.disconnect("display_refresh_changed", _on_android_display_refresh_changed)
+		if _android_refresh_plugin.is_connected("frame_rate_sync_completed", _on_android_frame_rate_sync_completed):
+			_android_refresh_plugin.disconnect("frame_rate_sync_completed", _on_android_frame_rate_sync_completed)
+	_android_refresh_plugin = plugin
+	_android_async_sync = false
+	if plugin == null:
+		return
+	var jni := _is_jni_singleton(plugin)
+	if jni or plugin.has_signal("display_refresh_changed"):
+		plugin.connect("display_refresh_changed", _on_android_display_refresh_changed)
+	_android_async_sync = jni or plugin.has_signal("frame_rate_sync_completed")
+	if _android_async_sync:
+		plugin.connect("frame_rate_sync_completed", _on_android_frame_rate_sync_completed)
+
+
+func _on_android_display_refresh_changed(active_hz: float) -> void:
+	if not is_finite(active_hz) or active_hz <= 0.0:
+		return
+	if _has_android_refresh_sample and is_equal_approx(active_hz, _last_active_refresh_hz):
+		return
+	_last_active_refresh_hz = active_hz
+	_has_android_refresh_sample = true
+	if _mobile_display_host != null:
+		var host: Node = _mobile_display_host.get_ref()
+		if host == null or not host.is_inside_tree() or host.is_queued_for_deletion() \
+				or not host._window_focused or host._app_paused or host.is_idle_throttled():
+			return
+	# Only the VSync cap depends on instantaneous Hz. Reapplying the tier would resample
+	# the screen and could submit another native request from its own completion.
+	var cap := _mobile_fps_cap(effective_target_fps(), active_hz, false)
+	_active_pacing_policy["engine_max_fps"] = cap
+	Engine.max_fps = cap
+
+
+func _on_android_frame_rate_sync_completed(target: int, applied: bool, active_hz: float) -> void:
+	if target != _android_pending_fps:
+		return
+	_android_pending_fps = -1
+	_last_android_applied_fps = target if applied else -1
+	_on_android_display_refresh_changed(active_hz)
 
 
 func query_supported_refresh_rates() -> PackedFloat32Array:
@@ -522,6 +581,8 @@ func _query_ios_max_refresh_rate_hz() -> float:
 
 
 func raw_screen_refresh_rate_hz() -> float:
+	if _has_android_refresh_sample:
+		return _last_active_refresh_hz
 	if is_finite(screen_refresh_rate_override_hz) and screen_refresh_rate_override_hz > 0.0:
 		return screen_refresh_rate_override_hz
 	if is_headless():
@@ -714,6 +775,8 @@ func gamepad_sensitivity_label() -> String:
 
 
 func reset_android_applied_frame_rate() -> void:
+	_has_android_refresh_sample = false
+	_android_pending_fps = -1
 	_last_android_applied_fps = -1
 	_android_sync_fail_logged_fps = -1
 
@@ -737,24 +800,32 @@ func query_android_memory_info() -> Dictionary:
 	return {}
 
 
+## Returns request acceptance. A queued request does not establish a display lock.
 func sync_android_target_frame_rate(target: int, force: bool = false) -> bool:
 	if effective_platform_kind() != "android" and android_plugin_override == null:
 		return false
-	if not force and _last_android_applied_fps == target:
+	if not force and (_last_android_applied_fps == target or _android_pending_fps == target):
 		return true
 	# A failed mode change can leave the surface and window at different rates.
 	_last_android_applied_fps = -1
+	_android_pending_fps = -1
 	var plugin := _get_android_refresh_plugin()
 	if not _plugin_can_call(plugin, "setTargetFrameRate"):
 		return false
-	var applied := bool(plugin.call("setTargetFrameRate", target))
-	if applied:
-		_last_android_applied_fps = target
+	_bind_android_refresh_plugin(plugin)
+	if _android_async_sync:
+		_android_pending_fps = target
+	var accepted := bool(plugin.call("setTargetFrameRate", target))
+	if accepted:
+		if not _android_async_sync:
+			_last_android_applied_fps = target
 		_android_sync_fail_logged_fps = -1
-	elif _android_sync_fail_logged_fps != target:
-		_android_sync_fail_logged_fps = target
-		push_warning("[DisplayAndHotkeyPrefs] Android setTargetFrameRate(%d) returned false; keeping retry open" % target)
-	return applied
+	else:
+		_android_pending_fps = -1
+		if _android_sync_fail_logged_fps != target:
+			_android_sync_fail_logged_fps = target
+			push_warning("[DisplayAndHotkeyPrefs] Android setTargetFrameRate(%d) returned false; keeping retry open" % target)
+	return accepted
 
 
 func apply_performance_tier(win_pacer_available: bool = true, force_native_refresh_sync: bool = false) -> Dictionary:
@@ -765,7 +836,9 @@ func apply_performance_tier(win_pacer_available: bool = true, force_native_refre
 	update_refresh_rate_cache()
 	_sync_legacy_perf_tier()
 	var target := effective_target_fps()
-	var android_rate_applied := sync_android_target_frame_rate(target, force_native_refresh_sync)
+	sync_android_target_frame_rate(target, force_native_refresh_sync)
+	var native_rate_locked := _last_android_applied_fps == target and (not _android_async_sync \
+			or absf(_last_active_refresh_hz - float(target)) <= REFRESH_RATE_TOLERANCE_HZ)
 	if headless and not mobile:
 		_active_pacing_policy = {
 			"vsync_mode": DisplayServer.VSYNC_ENABLED,
@@ -782,7 +855,7 @@ func apply_performance_tier(win_pacer_available: bool = true, force_native_refre
 		is_windows_platform(),
 		not mobile,
 		exclusive_fs,
-		android_rate_applied
+		native_rate_locked
 	)
 	if bool(policy["use_win_pacer"]) and not win_pacer_available:
 		policy["use_win_pacer"] = false
@@ -841,6 +914,7 @@ func apply_mobile_viewport_scaling(window: Window) -> void:
 func setup_mobile_scene(stage: PictureStage) -> void:
 	if not is_mobile_effective():
 		return
+	_bind_mobile_display(stage.get_parent())
 	var scene := SubViewport.new()
 	scene.size = BASE_WINDOW_SIZE
 	scene.disable_3d = true
@@ -1094,6 +1168,8 @@ func on_window_size_changed(host: Node) -> void:
 		# A fold or rotation can deliver both the window signal and the OS notification.
 		if _mobile_resize_pending:
 			return
+		_bind_mobile_display(host)
+		_has_android_refresh_sample = false
 		_mobile_resize_pending = true
 		await host.get_tree().process_frame
 		_mobile_resize_pending = false
@@ -1108,6 +1184,8 @@ func on_window_size_changed(host: Node) -> void:
 
 func poll_safe_area_and_title_fps(delta: float, host: Node, overlays: Control) -> void:
 	if is_mobile_effective():
+		if _mobile_display_host == null:
+			_bind_mobile_display(host)
 		return
 	if not is_headless():
 		safe_area_poll_timer += delta

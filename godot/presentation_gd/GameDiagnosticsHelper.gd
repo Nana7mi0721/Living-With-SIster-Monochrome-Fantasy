@@ -166,7 +166,7 @@ func failure_reason(vm: VmController) -> String:
 
 func build_diagnostics_report(ctx: Dictionary) -> String:
 	var default_ver := str(ctx.get("default_app_version", "0.1.2"))
-	var is_headless := bool(ctx.get("is_headless", false))
+	var is_headless := bool(ctx.get("is_headless", false)) or _DisplayAndHotkeyPrefs.is_headless()
 	var prefs: _DisplayAndHotkeyPrefs = ctx.get("prefs")
 	var assets: AssetDB = ctx.get("assets")
 	var session: GameSessionController = ctx.get("session")
@@ -185,9 +185,10 @@ func build_diagnostics_report(ctx: Dictionary) -> String:
 	var godot_ver := "%d.%d.%d" % [int(eng_ver.get("major", 4)), int(eng_ver.get("minor", 0)), int(eng_ver.get("patch", 0))]
 	var win_size := DisplayServer.window_get_size() if not is_headless else Vector2i(1024, 576)
 	var safe_rect := DisplayServer.get_display_safe_area() if not is_headless else Rect2i()
-	var render_driver := str(ProjectSettings.get_setting("rendering/renderer/rendering_method", "gl_compatibility"))
+	var renderer := "headless" if is_headless else RenderingServer.get_current_rendering_method()
+	var driver := "headless" if is_headless else RenderingServer.get_current_rendering_driver_name()
 	var asset_stats: Dictionary = assets.memory_stats() if assets != null else {}
-	var faulted_assets := assets.faulted_mod_assets() if assets != null else []
+	var faulted_assets: Array = assets.faulted_mod_assets() if assets != null else []
 	var faulted_fonts := UiSkin.faulted_mod_fonts()
 	var total_mod_faults := faulted_assets.size() + faulted_fonts.size()
 	var save_audit := str(session.call("GetLastSaveAuditSummary")) if session != null and session.has_method("GetLastSaveAuditSummary") else "none"
@@ -207,8 +208,9 @@ func build_diagnostics_report(ctx: Dictionary) -> String:
 	var supported_hz_parts := PackedStringArray()
 	for hz in supported_hz:
 		supported_hz_parts.append("%.2f" % hz)
-	lines.append("renderer=%s perf_tier=%s target_fps=%d max_fps=%d max_supported_hz=%.2f screen_hz=%.2f supported_hz=[%s]" % [
-		render_driver,
+	lines.append("renderer=%s driver=%s perf_tier=%s target_fps=%d max_fps=%d max_supported_hz=%.2f screen_hz=%.2f supported_hz=[%s]" % [
+		renderer if not renderer.is_empty() else "unavailable",
+		driver if not driver.is_empty() else "unavailable",
 		prefs.perf_label(),
 		target_fps_val,
 		Engine.max_fps,

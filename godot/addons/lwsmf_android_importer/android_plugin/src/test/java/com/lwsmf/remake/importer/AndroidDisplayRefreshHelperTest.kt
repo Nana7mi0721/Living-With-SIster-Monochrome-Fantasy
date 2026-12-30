@@ -109,21 +109,72 @@ class AndroidDisplayRefreshHelperTest {
         }
     }
 
+    @Test
+    fun displayListenerOnlyEmitsChangesToTheActiveDisplayUntilUnregistered() {
+        val rates = mutableListOf<Float>()
+        val monitor = AndroidDisplayRefreshHelper.DisplayRefreshMonitor { rates.add(it) }
+        var registrations = 0
+        var removals = 0
+        fun start(hz: Float) = monitor.start(hz, { registrations++ }, { removals++ })
+        start(60f)
+        start(90f)
+        monitor.onDisplayChanged(1, 2, 120f)
+        for (hz in listOf(0f, Float.NaN, Float.POSITIVE_INFINITY, 59.94f, 60.12f)) {
+            monitor.onDisplayChanged(2, 2, hz)
+        }
+        assertTrue(rates.isEmpty())
+        for (hz in listOf(60.2f, 120f, 119.9f, 120f, 60f)) {
+            monitor.onDisplayChanged(2, 2, hz)
+        }
+        assertEquals(listOf(60.2f, 120f, 60f), rates)
+        monitor.stop()
+        monitor.stop()
+        monitor.onDisplayChanged(2, 2, 120f)
+        assertEquals(3, rates.size)
+        assertEquals(1, registrations)
+        assertEquals(1, removals)
+        start(120f)
+        monitor.onDisplayChanged(3, 3, 60f)
+        assertEquals(listOf(60.2f, 120f, 60f, 60f), rates)
+        monitor.stop()
+        assertEquals(2, removals)
+    }
+
+    @Test
+    fun completionAndDisplayListenerShareTheLatestObservedRate() {
+        val rates = mutableListOf<Float>()
+        val monitor = AndroidDisplayRefreshHelper.DisplayRefreshMonitor { rates.add(it) }
+        monitor.start(120f, {}, {})
+        monitor.observeActiveRate(60f)
+        monitor.onDisplayChanged(1, 1, 59.94f)
+        monitor.onDisplayChanged(1, 1, 120f)
+        monitor.observeActiveRate(60f)
+        monitor.onDisplayChanged(1, 1, 120f)
+        assertEquals(listOf(60f, 120f, 60f, 120f), rates)
+    }
+
     private class DispatchHost {
         val ui = ArrayDeque<Runnable>()
         val deferred = ArrayDeque<Runnable>()
+        val completed = mutableListOf<Boolean>()
         var usable = true
-        private val coordinator = AndroidDisplayRefreshHelper.RefreshRateDispatchCoordinator()
+        var acceptUi = true
+        var acceptDeferred = true
+        val coordinator = AndroidDisplayRefreshHelper.RefreshRateDispatchCoordinator<DispatchHost>()
+
+        init {
+            coordinator.attach(this)
+        }
 
         fun dispatch(
             isMainThread: Boolean = false,
             applyAction: (onMissingSurface: () -> Unit) -> Boolean,
         ) = coordinator.dispatch(
-            activity = this,
             isMainThread = isMainThread,
             isUsable = { it.usable },
-            postToUi = { host, task -> host.ui.addLast(task) },
-            postDeferred = { host, task -> host.deferred.addLast(task) },
+            postToUi = { acceptUi && ui.add(it) },
+            postDeferred = { acceptDeferred && deferred.add(it) },
+            onCompleted = { host, applied -> host.completed.add(applied) },
             applyAction = { _, onMissingSurface -> applyAction(onMissingSurface) },
         )
     }
@@ -138,6 +189,7 @@ class AndroidDisplayRefreshHelperTest {
         })
         assertTrue(host.ui.isEmpty())
         assertTrue(host.deferred.isEmpty())
+        assertEquals(listOf(true, false), host.completed)
     }
 
     @Test
@@ -149,9 +201,64 @@ class AndroidDisplayRefreshHelperTest {
             false
         })
         assertEquals(0, calls)
+        assertTrue(host.completed.isEmpty())
         host.ui.single().run()
         assertEquals(1, calls)
         assertTrue(host.deferred.isEmpty())
+        assertEquals(listOf(false), host.completed)
+    }
+
+    @Test
+    fun rejectedInitialPostReturnsFalseAndRejectedRetryCompletesWithFailure() {
+        val host = DispatchHost()
+        host.acceptUi = false
+        assertFalse(host.dispatch { error("Rejected UI task") })
+        assertTrue(host.completed.isEmpty())
+        host.acceptUi = true
+        host.acceptDeferred = false
+        assertTrue(host.dispatch { missing ->
+            missing()
+            false
+        })
+        host.ui.single().run()
+        assertTrue(host.deferred.isEmpty())
+        assertEquals(listOf(false), host.completed)
+    }
+
+    @Test
+    fun destroyInvalidatesQueuedAndDeferredWorkEvenIfTheActivityStillLooksUsable() {
+        val host = DispatchHost()
+        host.dispatch { error("Destroyed before the UI pass") }
+        host.coordinator.invalidate()
+        assertFalse(host.dispatch { error("No attached Activity") })
+        host.coordinator.attach(host)
+        host.ui.removeFirst().run()
+        var attempts = 0
+        host.dispatch { missing ->
+            attempts++
+            missing()
+            false
+        }
+        host.ui.removeFirst().run()
+        host.coordinator.invalidate()
+        host.deferred.single().run()
+        assertEquals(1, attempts)
+        assertTrue(host.completed.isEmpty())
+        host.coordinator.attach(host)
+        assertTrue(host.dispatch { true })
+        host.ui.removeFirst().run()
+        assertEquals(listOf(true), host.completed)
+    }
+
+    @Test
+    fun replacingActivityCancelsPendingWorkWithoutApplyingToEitherWindow() {
+        val old = DispatchHost()
+        val replacement = DispatchHost()
+        old.dispatch { error("Old request must not migrate") }
+        old.coordinator.attach(replacement)
+        old.ui.single().run()
+        assertTrue(old.completed.isEmpty())
+        assertTrue(replacement.completed.isEmpty())
     }
 
     @Test
@@ -178,6 +285,7 @@ class AndroidDisplayRefreshHelperTest {
         assertTrue(applied.isEmpty())
         host.ui.forEach { it.run() }
         assertEquals(listOf(9), applied)
+        assertEquals(listOf(true), host.completed)
         assertTrue(host.deferred.isEmpty())
     }
 
@@ -194,9 +302,11 @@ class AndroidDisplayRefreshHelperTest {
             }
             host.ui.removeFirst().run()
             assertEquals(listOf(false), attempts)
+            assertTrue(host.completed.isEmpty())
             surfaceReady = readyOnRetry
             host.deferred.removeFirst().run()
             assertEquals(listOf(false, readyOnRetry), attempts)
+            assertEquals(listOf(readyOnRetry), host.completed)
             assertTrue(host.ui.isEmpty())
             assertTrue(host.deferred.isEmpty())
         }

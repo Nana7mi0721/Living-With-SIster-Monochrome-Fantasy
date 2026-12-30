@@ -7,9 +7,11 @@ import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
 import android.os.Looper
 import android.os.StatFs
 import android.provider.MediaStore
@@ -29,6 +31,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.OutputStream
+import java.lang.ref.WeakReference
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -313,34 +316,76 @@ internal object AndroidDisplayRefreshHelper {
     const val REFRESH_TOLERANCE_HZ = 1.5f
     private const val RATE_DEDUP_EPSILON_HZ = 0.15f
 
-    class RefreshRateDispatchCoordinator {
+    class DisplayRefreshMonitor(private val emit: (Float) -> Unit) {
+        private var unregister: (() -> Unit)? = null
+        private var lastHz = 0f
+
+        fun start(initialHz: Float, register: () -> Unit, unregister: () -> Unit) {
+            if (this.unregister != null) return
+            register()
+            this.unregister = unregister
+            lastHz = initialHz
+        }
+
+        fun onDisplayChanged(displayId: Int, activeId: Int, activeHz: Float) {
+            if (displayId == activeId) observeActiveRate(activeHz)
+        }
+
+        fun observeActiveRate(activeHz: Float) {
+            if (unregister == null || !activeHz.isFinite() || activeHz <= 0f) return
+            if (abs(activeHz - lastHz) <= RATE_DEDUP_EPSILON_HZ) return
+            lastHz = activeHz
+            emit(activeHz)
+        }
+
+        fun stop() {
+            val remove = unregister ?: return
+            unregister = null
+            remove()
+        }
+    }
+
+    class RefreshRateDispatchCoordinator<T : Any> {
         private val currentGeneration = AtomicLong()
+        @Volatile private var owner: WeakReference<T>? = null
+
+        fun attach(activity: T) {
+            owner = WeakReference(activity)
+        }
+
+        fun invalidate() {
+            owner = null
+            currentGeneration.incrementAndGet()
+        }
 
         // Off the UI thread, success means the request was queued. Only the first UI pass can defer it.
-        fun <T : Any> dispatch(
-            activity: T?,
+        fun dispatch(
             isMainThread: Boolean,
             isUsable: (T) -> Boolean,
-            postToUi: (T, Runnable) -> Unit,
-            postDeferred: (T, Runnable) -> Unit,
+            postToUi: (Runnable) -> Boolean,
+            postDeferred: (Runnable) -> Boolean = postToUi,
+            onCompleted: (T, Boolean) -> Unit,
             applyAction: (T, onMissingSurface: () -> Unit) -> Boolean,
         ): Boolean {
+            val requestOwner = owner ?: return false
             val generation = currentGeneration.incrementAndGet()
-            if (activity == null || !isUsable(activity)) return false
-            if (isMainThread) return applyAction(activity) {}
+            fun currentActivity(): T? {
+                if (generation != currentGeneration.get() || owner !== requestOwner) return null
+                return requestOwner.get()?.takeIf(isUsable)
+            }
 
-            fun isCurrent() = generation == currentGeneration.get() && isUsable(activity)
-            postToUi(activity, Runnable {
-                if (!isCurrent()) return@Runnable
+            fun applyOnUi(canDefer: Boolean): Boolean {
+                val activity = currentActivity() ?: return false
                 var missingSurface = false
                 val applied = applyAction(activity) { missingSurface = true }
-                if (!applied && missingSurface && isCurrent()) {
-                    postDeferred(activity, Runnable {
-                        if (isCurrent()) applyAction(activity) {}
-                    })
-                }
-            })
-            return true
+                if (currentActivity() !== activity) return false
+                if (!applied && missingSurface && canDefer && postDeferred { applyOnUi(false) }) return true
+                onCompleted(activity, applied)
+                return applied
+            }
+
+            if (isMainThread) return applyOnUi(false)
+            return currentActivity() != null && postToUi { applyOnUi(true) }
         }
     }
 
@@ -471,6 +516,13 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
         private val IMPORT_FAILED_SIGNAL = SignalInfo("import_failed", String::class.java)
         private val SAVE_EXPORTED_SIGNAL = SignalInfo("save_exported", String::class.java)
         private val SAVE_EXPORT_FAILED_SIGNAL = SignalInfo("save_export_failed", String::class.java)
+        private val DISPLAY_REFRESH_CHANGED = SignalInfo("display_refresh_changed", Float::class.javaObjectType)
+        private val FRAME_RATE_SYNC_COMPLETED = SignalInfo(
+            "frame_rate_sync_completed",
+            Int::class.javaObjectType,
+            Boolean::class.javaObjectType,
+            Float::class.javaObjectType,
+        )
         private val SAVE_EXPORTED_WITH_TOKEN_SIGNAL = SignalInfo(
             "save_exported_with_token",
             String::class.java,
@@ -484,7 +536,19 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
     }
 
     private val ioExecutorLifecycle = IoExecutorLifecycle()
-    private val refreshRateDispatch = AndroidDisplayRefreshHelper.RefreshRateDispatchCoordinator()
+    private val refreshHandler = Handler(Looper.getMainLooper())
+    private val refreshRateDispatch = AndroidDisplayRefreshHelper.RefreshRateDispatchCoordinator<Activity>()
+    private val refreshMonitor = AndroidDisplayRefreshHelper.DisplayRefreshMonitor {
+        emitSignal(DISPLAY_REFRESH_CHANGED, it)
+    }
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            val display = resolveActiveDisplay(activity ?: return) ?: return
+            refreshMonitor.onDisplayChanged(displayId, display.displayId, display.refreshRate)
+        }
+    }
     private val orphanSweepScheduled = AtomicBoolean(false)
     private val pendingLocalExport = AtomicReference<PendingLocalExport?>(null)
     private val lastImportError = AtomicReference("")
@@ -496,6 +560,8 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
         IMPORT_FAILED_SIGNAL,
         SAVE_EXPORTED_SIGNAL,
         SAVE_EXPORT_FAILED_SIGNAL,
+        DISPLAY_REFRESH_CHANGED,
+        FRAME_RATE_SYNC_COMPLETED,
         SAVE_EXPORTED_WITH_TOKEN_SIGNAL,
         SAVE_EXPORT_FAILED_WITH_TOKEN_SIGNAL,
     )
@@ -516,6 +582,21 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
     fun get_lan_ipv4_list(): String {
         val ctx = activity?.applicationContext ?: context ?: return "[]"
         return AndroidLanIpResolver.getLanIpv4ListJson(ctx)
+    }
+
+    override fun onMainCreate(activity: Activity?): View? {
+        val view = super.onMainCreate(activity)
+        if (activity == null) return view
+        refreshRateDispatch.attach(activity)
+        val manager = activity.applicationContext.getSystemService(DisplayManager::class.java)
+        if (manager != null) {
+            refreshMonitor.start(
+                initialHz = resolveActiveDisplay(activity)?.refreshRate ?: 0f,
+                register = { manager.registerDisplayListener(displayListener, refreshHandler) },
+                unregister = { manager.unregisterDisplayListener(displayListener) },
+            )
+        }
+        return view
     }
 
     private fun resolveActiveDisplay(activeActivity: Activity): Display? {
@@ -607,11 +688,15 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
     @UsedByGodot
     fun setTargetFrameRate(targetFps: Int): Boolean {
         return refreshRateDispatch.dispatch(
-            activity = activity,
             isMainThread = Looper.myLooper() == Looper.getMainLooper(),
-            isUsable = { isActivityUsable(it) && it.window != null },
-            postToUi = Activity::runOnUiThread,
-            postDeferred = { host, task -> host.window.decorView.post(task) },
+            isUsable = { it === activity && isActivityUsable(it) && it.window != null },
+            postToUi = refreshHandler::post,
+            onCompleted = { host, applied ->
+                // Surface.setFrameRate is a hint. Android may keep the old mode even after success.
+                val activeHz = resolveActiveDisplay(host)?.refreshRate ?: 0f
+                refreshMonitor.observeActiveRate(activeHz)
+                emitSignal(FRAME_RATE_SYNC_COMPLETED, targetFps, applied, activeHz)
+            },
         ) { activeActivity, onMissingSurface ->
             runCatching {
                 val window = activeActivity.window
@@ -1035,6 +1120,9 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
     }
 
     override fun onMainDestroy() {
+        refreshRateDispatch.invalidate()
+        refreshHandler.removeCallbacksAndMessages(null)
+        refreshMonitor.stop()
         val ctx = activity?.applicationContext ?: context
         if (ctx != null) {
             AndroidLanIpResolver.stopMonitor(ctx)
