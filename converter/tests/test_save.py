@@ -21,6 +21,9 @@ def _build_synthetic_save(
     play_time_seconds: int,
     file_version: int = 0x008C,
     trailer_bytes: bytes | None = None,
+    *,
+    encoding_marker: int = 0,
+    chip_image: bytes = b"",
 ) -> bytes:
     """构造仅包含解析所需最小字段的加密存档字节流。"""
     def pack_str_u16(text: str = "") -> bytes:
@@ -34,7 +37,7 @@ def _build_synthetic_save(
     # Part1
     body += b"\x00" * 12  # 3x u32
     body += struct.pack("<III", 0, 0, 0xFFFFFFFF)  # mw=0, mh=0, sentinel
-    body += struct.pack("<I", 0)  # chip_image
+    body += struct.pack("<I", len(chip_image)) + chip_image
     body += b"\x00" * (31 * 4)  # 31x mem_data(4) empty
     body += struct.pack("<II", 0, 0)  # vars2_c, obj_c
     body += b"\x00" * (11 * 4)  # 11x u32
@@ -83,12 +86,40 @@ def _build_synthetic_save(
     plain = bytearray(0x15) + body
     plain[0] = 0x12
     plain[3] = 0x34
+    plain[6] = encoding_marker
     plain[9] = 0x56
     plain[2] = sum(plain[0x14:]) & 0xFF
     return save.decrypt(bytes(plain))
 
 
 class TestSaveImport(unittest.TestCase):
+    def test_export_uses_each_save_header_for_cp932_and_utf8(self):
+        import contextlib
+        import io
+        import json
+        from converter import cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for slot, marker, encoding in ((1, 0x54, "cp932"), (2, 0x55, "utf-8")):
+                raw = _build_synthetic_save(
+                    0, encoding_marker=marker, chip_image="あ①".encode(encoding) + b"\x00"
+                )
+                with open(os.path.join(tmp, f"SaveData{slot:02d}.sav"), "wb") as f:
+                    f.write(raw)
+            args = cli.build_parser().parse_args(["save", "--save-dir", tmp, "--reports", tmp])
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(save.run(args), 0)
+            with open(os.path.join(tmp, "save_import.json"), encoding="utf-8") as f:
+                slots = json.load(f)["slots"]
+            self.assertEqual([s["recovered"]["map"]["chip_image"] for s in slots], ["あ①", "あ①"])
+
+    def test_invalid_save_string_reports_encoding_and_byte_offset(self):
+        for encoding, raw in (("cp932", b"\x82"), ("utf-8", b"\xe3")):
+            with self.subTest(encoding=encoding):
+                reader = save.Reader(b"\x03\x00a" + raw + b"\x00", encoding=encoding)
+                with self.assertRaisesRegex(ValueError, f"invalid {encoding} save string at 0x3"):
+                    reader.mem_data_str(2)
+
     def test_play_time_vars3_21_is_seconds_and_clamps_frames(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = os.path.join(tmp, "SaveData01.sav")
@@ -192,9 +223,9 @@ class TestSaveImport(unittest.TestCase):
             with self.assertRaises(ValueError):
                 database.parse_database_file(p_over)
 
-            # Cumulative zero-field rows across multiple types exceeding MAX_ZERO_FIELD_ROWS must be rejected.
             p_cum_zero = os.path.join(tmp, "cumulative_zero_fields.dat")
-            per_type_rows = database.MAX_ZERO_FIELD_ROWS // 2 + 1
+            per_type_rows = 4_096
+            type_count = 200_000 // per_type_rows + 1
             type_block = (
                 database.DB_TYPE_SEPARATOR
                 + struct.pack("<I", 0)  # data_id_method
@@ -206,14 +237,13 @@ class TestSaveImport(unittest.TestCase):
                 + bytes([0x01])
                 + database.DB_MAGIC_TYPE
                 + bytes([database.DB_VERSION])
-                + struct.pack("<I", 2)  # type_count = 2
-                + type_block
-                + type_block
+                + struct.pack("<I", type_count)
+                + type_block * type_count
                 + bytes([database.DB_FOOTER])
             )
             with open(p_cum_zero, "wb") as f:
                 f.write(payload_cum)
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, "total rows"):
                 database.parse_database_file(p_cum_zero)
 
     def test_save_reader_reuses_wolf_eof_and_schema_write_artifact_cleans_tmp(self):

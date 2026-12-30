@@ -38,6 +38,7 @@ class TraceDiffResult:
     matched_steps: int
     divergence: Optional[Divergence] = None
     header_diff: Optional[str] = None
+    invalid_input: bool = False
 
 
 def _parse_jsonl_lines(handle: Any, path: Path) -> Dict[str, Any]:
@@ -54,7 +55,9 @@ def _parse_jsonl_lines(handle: Any, path: Path) -> Dict[str, Any]:
         if header is None:
             if not isinstance(obj, dict):
                 raise ValueError(f"Expected JSON object header in {path} at line {lineno}")
-            header = dict(obj)
+            if "steps" in obj:
+                raise ValueError(f"JSONL header must not contain steps at line {lineno}")
+            header = obj
         else:
             if not isinstance(obj, dict):
                 raise ValueError(f"Expected JSON object step in {path} at line {lineno}")
@@ -94,6 +97,53 @@ def load_trace(path: Path) -> Dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"Trace root in {trace_path} must be a JSON object")
     return data
+
+
+def validate_document(data: dict, schema: str) -> None:
+    if not isinstance(data, dict) or data.get("schema") != schema:
+        raise ValueError(f"Invalid schema: expected {schema}")
+    if type(data.get("schema_version")) is not int or data["schema_version"] != 1:
+        raise ValueError("Expected schema_version 1")
+    route = schema == "wolf.route"
+    if route:
+        if not isinstance(data.get("route"), str) or not data["route"].strip():
+            raise ValueError("Expected a non-empty route name")
+        if type(data.get("frames")) is not int or data["frames"] <= 0:
+            raise ValueError("Expected a positive frames count")
+    else:
+        if type(data.get("event_id")) is not int or type(data.get("seed")) is not int:
+            raise ValueError("Expected integer event_id and seed")
+        if not isinstance(data.get("event_name"), str):
+            raise ValueError("Expected a string event_name")
+
+    steps = data.get("steps")
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("Expected a non-empty steps array")
+    if type(data.get("total_steps")) is not int or data["total_steps"] != len(steps):
+        raise ValueError(f"total_steps must equal the number of steps ({len(steps)})")
+
+    for index, step in enumerate(steps, 1):
+        if not isinstance(step, dict):
+            raise ValueError(f"Step {index} must be an object")
+        if type(step.get("step")) is not int or step["step"] != index:
+            raise ValueError(f"Expected step number {index}")
+        for key in ("frame", "event_id", "pc", "op"):
+            if type(step.get(key)) is not int:
+                raise ValueError(f"Step {index} must have an integer {key}")
+        if (route or "map_id" in step) and type(step.get("map_id")) is not int:
+            raise ValueError(f"Step {index} must have an integer map_id")
+        numbers = step.get("vars")
+        if not isinstance(numbers, dict) or any(type(v) is not int for v in numbers.values()):
+            raise ValueError(f"Step {index} vars must map addresses to integers")
+        strings = step.get("str_vars", {})
+        if not isinstance(strings, dict) or any(not isinstance(v, str) for v in strings.values()):
+            raise ValueError(f"Step {index} str_vars must map addresses to strings")
+        effects = step.get("effects")
+        if not isinstance(effects, list):
+            raise ValueError(f"Step {index} effects must be an array")
+        for effect in effects:
+            if not isinstance(effect, dict) or not isinstance(effect.get("kind"), str) or not effect["kind"]:
+                raise ValueError(f"Step {index} effects must be objects with a kind")
 
 
 def build_summary_payload(res: TraceDiffResult) -> Dict[str, Any]:
@@ -146,37 +196,15 @@ def write_summary_json(path: Path, res: TraceDiffResult) -> None:
         raise
 
 
-def normalize_effects(effects: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Keep the full effect payload: a missing key and an empty string are distinct.
-
-    This must stay aligned with oracle/diff_route.py so the single-event and route
-    oracles enforce the same effect contract.
-    """
-    return [dict(eff) for eff in effects]
-
-
 def diff_traces(base_data: Dict[str, Any], target_data: Dict[str, Any]) -> TraceDiffResult:
     """Compare two trace dictionaries field by field under the trace record contract."""
-    # 1. Header validations
-    if base_data.get("schema") != "wolf.trace" or target_data.get("schema") != "wolf.trace":
-        return TraceDiffResult(
-            ok=False,
-            total_expected=0,
-            total_actual=0,
-            matched_steps=0,
-            header_diff=f"Invalid schema: base={base_data.get('schema')}, target={target_data.get('schema')}",
-        )
+    try:
+        validate_document(base_data, "wolf.trace")
+        validate_document(target_data, "wolf.trace")
+    except ValueError as exc:
+        return TraceDiffResult(False, 0, 0, 0, header_diff=str(exc), invalid_input=True)
 
-    if base_data.get("schema_version") != target_data.get("schema_version"):
-        return TraceDiffResult(
-            ok=False,
-            total_expected=0,
-            total_actual=0,
-            matched_steps=0,
-            header_diff=f"Schema version mismatch: base={base_data.get('schema_version')}, target={target_data.get('schema_version')}",
-        )
-
-    if base_data.get("event_id") != target_data.get("event_id"):
+    if base_data["event_id"] != target_data["event_id"]:
         return TraceDiffResult(
             ok=False,
             total_expected=0,
@@ -185,8 +213,8 @@ def diff_traces(base_data: Dict[str, Any], target_data: Dict[str, Any]) -> Trace
             header_diff=f"Event ID mismatch: base={base_data.get('event_id')}, target={target_data.get('event_id')}",
         )
 
-    base_steps: List[Dict[str, Any]] = base_data.get("steps", [])
-    target_steps: List[Dict[str, Any]] = target_data.get("steps", [])
+    base_steps = base_data["steps"]
+    target_steps = target_data["steps"]
 
     total_expected = len(base_steps)
     total_actual = len(target_steps)
@@ -231,11 +259,7 @@ def diff_traces(base_data: Dict[str, Any], target_data: Dict[str, Any]) -> Trace
         for key in ["frame", "map_id", "event_id", "pc", "op"]:
             bv = b_step.get(key)
             tv = t_step.get(key)
-            if type(bv) is not type(tv) and (isinstance(bv, bool) or isinstance(tv, bool)):
-                mismatch = True
-            else:
-                mismatch = bv != tv
-            if mismatch:
+            if bv != tv:
                 ctx_start = max(0, i - 5)
                 ctx_end = min(total_expected, i + 6)
                 div = Divergence(
@@ -254,23 +278,8 @@ def diff_traces(base_data: Dict[str, Any], target_data: Dict[str, Any]) -> Trace
                     divergence=div,
                 )
 
-        # Check vars (string addr -> int32 value) without conflating bool and int.
-        def _norm_vars(raw_vars: dict) -> dict:
-            out = {}
-            for k, v in raw_vars.items():
-                if isinstance(v, bool):
-                    out[str(k)] = ("bool", v)
-                elif isinstance(v, int):
-                    out[str(k)] = v
-                else:
-                    try:
-                        out[str(k)] = int(v)
-                    except (TypeError, ValueError):
-                        out[str(k)] = v
-            return out
-
-        b_vars = _norm_vars(b_step.get("vars", {}))
-        t_vars = _norm_vars(t_step.get("vars", {}))
+        b_vars = b_step["vars"]
+        t_vars = t_step["vars"]
         if b_vars != t_vars:
             ctx_start = max(0, i - 5)
             ctx_end = min(total_expected, i + 6)
@@ -291,8 +300,8 @@ def diff_traces(base_data: Dict[str, Any], target_data: Dict[str, Any]) -> Trace
             )
 
         # Check string vars (address -> string value)
-        b_strs = {str(k): str(v) for k, v in b_step.get("str_vars", {}).items()}
-        t_strs = {str(k): str(v) for k, v in t_step.get("str_vars", {}).items()}
+        b_strs = b_step.get("str_vars", {})
+        t_strs = t_step.get("str_vars", {})
         if b_strs != t_strs:
             ctx_start = max(0, i - 5)
             ctx_end = min(total_expected, i + 6)
@@ -313,8 +322,8 @@ def diff_traces(base_data: Dict[str, Any], target_data: Dict[str, Any]) -> Trace
             )
 
         # Check effects
-        b_eff = normalize_effects(b_step.get("effects", []))
-        t_eff = normalize_effects(t_step.get("effects", []))
+        b_eff = b_step["effects"]
+        t_eff = t_step["effects"]
         if b_eff != t_eff:
             ctx_start = max(0, i - 5)
             ctx_end = min(total_expected, i + 6)
@@ -377,6 +386,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     res = diff_traces(base_data, target_data)
+    if res.invalid_input:
+        print(f"Error: invalid trace: {res.header_diff}", file=sys.stderr)
+        return 2
 
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)

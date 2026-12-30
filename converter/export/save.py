@@ -41,12 +41,12 @@ class Reader(BaseReader):
         return self.take(n)
 
     def mem_data_str(self, size: int) -> str:
-        b = self.mem_data(size)
-        if not b:
-            return ""
-        if b[-1:] == b"\x00":
-            b = b[:-1]
-        return b.decode("utf-8", "replace")
+        raw = self.mem_data(size)
+        try:
+            return raw.removesuffix(b"\x00").decode(self.encoding)
+        except UnicodeDecodeError as exc:
+            offset = self.pos - len(raw) + exc.start
+            raise ValueError(f"invalid {self.encoding} save string at 0x{offset:X}: {exc.reason}") from exc
 
 
 def _check_count(r: Reader, count: int, min_bytes: int, label: str) -> None:
@@ -101,7 +101,7 @@ def import_save_file(path: str, slot_index: int) -> dict:
             file=sys.stderr,
         )
 
-    r = Reader(dec, 0x15)
+    r = Reader(dec, 0x15, encoding="utf-8" if raw[6] == 0x55 else "cp932")
     _save_name = r.mem_data_str(2)
     file_version = r.u16()
 

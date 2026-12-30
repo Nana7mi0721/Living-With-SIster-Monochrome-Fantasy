@@ -8,28 +8,22 @@ to reproduce it.
 from __future__ import annotations
 
 import argparse
-import gzip
 import json
 import os
 import sys
 import tempfile
 from pathlib import Path
 
+if __package__:
+    from .diff_trace import load_trace, validate_document
+else:
+    from diff_trace import load_trace, validate_document
+
 
 def load_document(path):
-    if path.suffix == ".gz":
-        with gzip.open(path, "rt", encoding="utf-8") as handle:
-            return json.load(handle)
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def normalize_effects(effects):
-    """Keep the full effect payload: a missing key and an empty string are distinct.
-
-    This must stay aligned with oracle/diff_trace.py so both diff tools enforce
-    the same effect contract.
-    """
-    return [dict(effect) for effect in effects]
+    data = load_trace(path)
+    validate_document(data, "wolf.route")
+    return data
 
 
 def diff_steps(base, target):
@@ -46,8 +40,8 @@ def diff_steps(base, target):
                     "rust_step": b,
                     "csharp_step": t,
                 }
-        b_vars = {str(k): v for k, v in b.get("vars", {}).items()}
-        t_vars = {str(k): v for k, v in t.get("vars", {}).items()}
+        b_vars = b["vars"]
+        t_vars = t["vars"]
         if b_vars != t_vars:
             keys = sorted(set(b_vars) | set(t_vars))
             changed = {
@@ -64,8 +58,8 @@ def diff_steps(base, target):
                 "rust_step": b,
                 "csharp_step": t,
             }
-        b_strs = {str(k): str(v) for k, v in b.get("str_vars", {}).items()}
-        t_strs = {str(k): str(v) for k, v in t.get("str_vars", {}).items()}
+        b_strs = b.get("str_vars", {})
+        t_strs = t.get("str_vars", {})
         if b_strs != t_strs:
             return {
                 "index": index,
@@ -75,8 +69,8 @@ def diff_steps(base, target):
                 "rust_step": b,
                 "csharp_step": t,
             }
-        b_eff = normalize_effects(b.get("effects", []))
-        t_eff = normalize_effects(t.get("effects", []))
+        b_eff = b["effects"]
+        t_eff = t["effects"]
         if b_eff != t_eff:
             return {
                 "index": index,
@@ -98,21 +92,21 @@ def diff_steps(base, target):
     return None
 
 
-def main() -> int:
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("rust")
     parser.add_argument("csharp")
     parser.add_argument("--report")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     try:
         base_doc = load_document(Path(args.rust))
         target_doc = load_document(Path(args.csharp))
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         print(f"ROUTE_DIFF_ERROR: failed to load trace: {exc}", file=sys.stderr)
         return 2
-    base = base_doc.get("steps", [])
-    target = target_doc.get("steps", [])
+    base = base_doc["steps"]
+    target = target_doc["steps"]
     result = diff_steps(base, target)
 
     header = {

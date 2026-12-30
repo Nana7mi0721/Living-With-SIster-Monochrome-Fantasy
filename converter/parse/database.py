@@ -11,6 +11,10 @@ DB_FOOTER = 0xC2
 DB_TYPE_SEPARATOR = b"\xFE\xFF\xFF\xFF"
 STRING_START = 2000
 INT_START = 1000
+MAX_DB_ROWS_PER_TYPE = 65_536
+MAX_ZERO_FIELD_ROWS_PER_TYPE = 4_096
+MAX_TOTAL_DB_ROWS = 200_000
+MAX_TOTAL_DB_CELLS = 4_000_000
 
 GAME_MAGIC = b"\x00\x57\x00\x00\x4F\x4C\x00\x46\x4D"
 GAME_FOOTER = 0xC3
@@ -25,7 +29,6 @@ TILE_SEPARATOR = 0xFF
 MAPTREE_MAGIC = b"\x00" * 10
 MAPTREE_VERSION = 0x90
 MAPTREE_FOOTER = 0xBC
-MAX_ZERO_FIELD_ROWS = 1024
 
 
 def parse_game_dat(path: str) -> tuple[dict, list]:
@@ -103,7 +106,8 @@ def _parse_database_inner(path: str, r: Reader) -> tuple[dict, list]:
             f"{path} type_count={type_count} exceeds remaining bytes ({r.remaining()})"
         ) from exc
     types = []
-    total_zero_field_rows = 0
+    total_rows = 0
+    total_cells = 0
     for _ in range(type_count):
         sep = r.take(4)
         if sep != DB_TYPE_SEPARATOR:
@@ -118,40 +122,36 @@ def _parse_database_inner(path: str, r: Reader) -> tuple[dict, list]:
             raise ValueError(
                 f"{path} field_count={field_count} exceeds remaining bytes ({r.remaining()})"
             ) from exc
-        fields_raw = [r.u32() for _ in range(field_count)]
         fields = []
-        for raw in fields_raw:
+        str_cols = 0
+        for _ in range(field_count):
+            raw = r.u32()
             if raw >= STRING_START:
                 fields.append({"kind": "str", "index": raw - STRING_START, "raw": raw})
+                str_cols += 1
             elif raw >= INT_START:
                 fields.append({"kind": "num", "index": raw - INT_START, "raw": raw})
             else:
                 fields.append({"kind": "absent", "index": raw, "raw": raw})
 
         row_count = r.u32()
-        num_cols = sum(1 for f in fields if f["kind"] == "num")
-        str_cols = sum(1 for f in fields if f["kind"] == "str")
-        if field_count == 0:
-            total_zero_field_rows += row_count
-            if total_zero_field_rows > MAX_ZERO_FIELD_ROWS:
-                raise ValueError(
-                    f"{path} invalid type: field_count=0 with excessive cumulative row_count={total_zero_field_rows}"
-                )
-        min_row_bytes = num_cols * 4 + str_cols * 4
-        if min_row_bytes > 0:
-            try:
-                r.check_count(row_count, min_row_bytes, "database row_count")
-            except WolfEof as exc:
-                raise ValueError(
-                    f"{path} row_count={row_count} exceeds remaining bytes ({r.remaining()} // {min_row_bytes})"
-                ) from exc
+        row_limit = MAX_DB_ROWS_PER_TYPE if field_count else MAX_ZERO_FIELD_ROWS_PER_TYPE
+        if row_count > row_limit:
+            raise ValueError(f"{path} row_count={row_count} exceeds per-type limit {row_limit}")
+        total_rows += row_count
+        total_cells += row_count * field_count
+        if total_rows > MAX_TOTAL_DB_ROWS:
+            raise ValueError(f"{path} total rows exceed {MAX_TOTAL_DB_ROWS}")
+        if total_cells > MAX_TOTAL_DB_CELLS:
+            raise ValueError(f"{path} total cells exceed {MAX_TOTAL_DB_CELLS}")
 
-        if field_count == 0:
-            rows = []
-        else:
-            rows = []
+        rows = []
+        if field_count:
+            # An absent field still occupies an i32 before the string payloads.
+            num_cols = field_count - str_cols
+            r.check_count(row_count, field_count * 4, "database row_count")
             for _ in range(row_count):
-                nums = [r.i32() for _ in range(num_cols)]
+                nums = r.i32_array(num_cols)
                 strs = [r.t_str() for _ in range(str_cols)]
                 rows.append({"numbers": nums, "strings": strs})
 
