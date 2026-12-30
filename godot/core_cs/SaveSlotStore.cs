@@ -20,8 +20,6 @@ internal sealed class SaveSlotStore
         public bool Exists;
         public long MainLength;
         public long MainWriteTicks;
-        public long BakLength;
-        public long BakWriteTicks;
         public SaveState? State;
         private GameDatabase.OverlayIndex? _overlayIndex;
         private bool _overlayIndexBuilt;
@@ -317,82 +315,51 @@ internal sealed class SaveSlotStore
             TouchSaveReadCache(key);
             return frameCached;
         }
-        TryReadFileStamp(key, out bool mainExists, out long mainLen, out long mainTicks, out bool mainStampIoError);
-        TryReadFileStamp(key + ".bak", out bool bakExists, out long bakLen, out long bakTicks, out bool bakStampIoError);
 
-        if (mainStampIoError || bakStampIoError)
+        long mainLen, mainTicks;
+        bool missing;
+        try
         {
-            return new CachedSaveEntry
-            {
-                Exists = false,
-                MainLength = mainLen,
-                MainWriteTicks = mainTicks,
-                BakLength = bakLen,
-                BakWriteTicks = bakTicks,
-                State = null,
-                Status = SaveReadStatus.IoError,
-                Error = "unable to read save file metadata",
-            };
+            (mainLen, mainTicks) = ReadFileStamp(key);
+            missing = mainLen < 0 && ReadFileStamp(key + ".bak").Length < 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            InvalidateSaveCache(key);
+            return new CachedSaveEntry { Status = SaveReadStatus.IoError, Error = "unable to access save file" };
         }
 
         if (_saveReadCache.TryGetValue(key, out CachedSaveEntry? cached)
-            && cached.MainLength == mainLen
-            && cached.MainWriteTicks == mainTicks
-            && cached.BakLength == bakLen
-            && cached.BakWriteTicks == bakTicks)
+            && cached.MainLength == mainLen && cached.MainWriteTicks == mainTicks
+            && missing == !cached.Exists)
         {
             LastReadWasCacheHit = true;
             TouchSaveReadCache(key);
-            if (_frameStatCacheDepth > 0)
-            {
-                _frameStatHits[key] = cached;
-            }
+            if (_frameStatCacheDepth > 0) _frameStatHits[key] = cached;
             return cached;
         }
 
-        SaveState? state = null;
-        SaveSlotSource source = SaveSlotSource.None;
-        SaveAuditReport? audit = null;
-        SaveReadStatus status = SaveReadStatus.NotFound;
-        string error = "";
-        if (mainExists || bakExists)
-        {
-            SaveReadResult readResult = SaveCodec.ReadWithSource(key);
-            if (readResult.Status == SaveReadStatus.IoError)
-            {
-                // Do not populate _saveReadCache on transient I/O errors so later op221 probes retry.
-                return new CachedSaveEntry
-                {
-                    Exists = false,
-                    MainLength = mainLen,
-                    MainWriteTicks = mainTicks,
-                    BakLength = bakLen,
-                    BakWriteTicks = bakTicks,
-                    State = null,
-                    Status = SaveReadStatus.IoError,
-                    Error = readResult.Error ?? "",
-                };
-            }
-            state = readResult.State;
-            source = readResult.Source;
-            audit = readResult.Audit;
-            status = readResult.Status;
-            error = readResult.Error ?? "";
-        }
-
+        SaveReadResult read = missing
+            ? new SaveReadResult(null, SaveSlotSource.None)
+            : SaveCodec.ReadWithSource(key);
         var entry = new CachedSaveEntry
         {
-            Exists = state != null,
+            Exists = read.Ok,
             MainLength = mainLen,
             MainWriteTicks = mainTicks,
-            BakLength = bakLen,
-            BakWriteTicks = bakTicks,
-            State = state,
-            Source = source,
-            Audit = audit,
-            Status = status,
-            Error = error,
+            State = read.State,
+            Source = read.Source,
+            Audit = read.Audit,
+            Status = read.Status,
+            Error = read.Error,
         };
+        // A fallback or failed read cannot establish a reusable main-file snapshot.
+        if (!missing && (mainLen < 0 || read.Source != SaveSlotSource.Main))
+        {
+            InvalidateSaveCache(key);
+            return entry;
+        }
+
         StoreSaveReadCache(key, entry);
         if (_frameStatCacheDepth > 0)
         {
@@ -427,6 +394,7 @@ internal sealed class SaveSlotStore
 
     private void RemoveSaveReadCacheKey(string key)
     {
+        _frameStatHits.Remove(key);
         _saveReadCache.Remove(key);
         if (!_saveReadCacheOrderNodes.TryGetValue(key, out LinkedListNode<string>? node)) return;
         _saveReadCacheOrder.Remove(node);
@@ -440,28 +408,14 @@ internal sealed class SaveSlotStore
         _saveReadCacheOrderNodes.Clear();
     }
 
-    private static void TryReadFileStamp(string filePath, out bool exists, out long length, out long writeTicks, out bool ioError)
+    private static (long Length, long WriteTicks) ReadFileStamp(string path)
     {
-        try
-        {
-            var info = new FileInfo(filePath);
-            if (info.Exists)
-            {
-                exists = true;
-                length = info.Length;
-                writeTicks = info.LastWriteTimeUtc.Ticks;
-                ioError = false;
-                return;
-            }
-            ioError = false;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            ioError = true;
-        }
-        exists = false;
-        length = -1;
-        writeTicks = 0;
+        var info = new FileInfo(path);
+        // Exists suppresses access errors. Attributes returns -1 for a missing path.
+        if (info.Attributes == (FileAttributes)(-1)) return (-1, 0);
+        if ((info.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Device)) != 0)
+            throw new IOException("Refusing non-regular save file.");
+        return (info.Length, info.LastWriteTimeUtc.Ticks);
     }
 
     public string SlotSavePath(int slot) => ResolveSaveTarget(new SaveTarget(Math.Max(1, slot)));
@@ -639,6 +593,7 @@ internal sealed class SaveSlotStore
     {
         int clamped = Math.Clamp(pct, 1, 120);
         string path = ResolveSaveTarget(new SaveTarget("save/system.sav"));
+        using var lockScope = AtomicFileIo.AcquirePathLocks([path, path + ".bak"]);
         SaveReadResult read = SaveCodec.ReadWithSource(path);
         if (read.Status is SaveReadStatus.IoError or SaveReadStatus.CorruptOrInvalid)
         {
@@ -713,6 +668,7 @@ internal sealed class SaveSlotStore
         string systemPath = ResolveSaveTarget(new SaveTarget("Save/System.sav"));
         try
         {
+            using var lockScope = AtomicFileIo.AcquirePathLocks([systemPath, systemPath + ".bak"]);
             SaveReadResult read = SaveCodec.ReadWithSource(systemPath);
             if (read.State == null && read.Status != SaveReadStatus.NotFound)
             {

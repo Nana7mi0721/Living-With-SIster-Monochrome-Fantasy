@@ -1158,8 +1158,9 @@ public static class SaveCodec
         {
             var mainAudit = new SaveAuditReport { SourceKind = SaveAuditSource.NativeMain };
             (SaveState? main, SaveReadStatus mainStatus, string mainError) = ReadOneDetailed(path, mainAudit);
-            if (main != null)
-                return new SaveReadResult(main, SaveSlotSource.Main, mainAudit, SaveReadStatus.Ok, "");
+            if (mainStatus is not (SaveReadStatus.NotFound or SaveReadStatus.CorruptOrInvalid))
+                return new SaveReadResult(main, main == null ? SaveSlotSource.None : SaveSlotSource.Main,
+                    mainAudit, mainStatus, mainError);
 
             var backupAudit = new SaveAuditReport { SourceKind = SaveAuditSource.NativeBackupFallback };
             (SaveState? backup, SaveReadStatus bakStatus, string bakError) = ReadOneDetailed(path + ".bak", backupAudit);
@@ -1169,11 +1170,8 @@ public static class SaveCodec
             if (mainStatus == SaveReadStatus.NotFound && bakStatus == SaveReadStatus.NotFound)
                 return new SaveReadResult(null, SaveSlotSource.None, null, SaveReadStatus.NotFound, "");
 
-            if (mainStatus == SaveReadStatus.IoError || bakStatus == SaveReadStatus.IoError)
-            {
-                string err = mainStatus == SaveReadStatus.IoError ? mainError : bakError;
-                return new SaveReadResult(null, SaveSlotSource.None, null, SaveReadStatus.IoError, err);
-            }
+            if (bakStatus == SaveReadStatus.IoError)
+                return new SaveReadResult(null, SaveSlotSource.None, null, SaveReadStatus.IoError, bakError);
 
             string corruptErr = !string.IsNullOrEmpty(mainError) ? mainError : bakError;
             return new SaveReadResult(null, SaveSlotSource.None, null, SaveReadStatus.CorruptOrInvalid, corruptErr);
