@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
-import queue
+import queue  # noqa: F401
 import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 TOOLS_DIR = Path(__file__).resolve().parent
 MOBILE_DIR = TOOLS_DIR / "mobile"
@@ -25,8 +28,14 @@ for _p in (str(TOOLS_DIR), str(MOBILE_DIR)):
 import env_check  # noqa: E402
 import run_godot_test  # noqa: E402
 
-TEARDOWN_NOISE_RE = re.compile(r'export/android/shutdown_adb_on_exit')
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+EDITOR_SHUTDOWN_RE = re.compile(
+    r'ERROR: EditorSettings not instantiated yet when getting setting '
+    r'"export/android/(android_sdk_path|shutdown_adb_on_exit)"\.?'
+)
 IMPORT_DONE_RE = re.compile(r'\[ DONE \]\s+loading_editor_layout')
+EXPORT_DONE_RE = re.compile(r'\[ DONE \]\s+(?:savepack|export)')
+EXPORT_ERROR_RE = re.compile(r"\b(?:error(?:\s+[a-z]+\d+)?|fatal):", re.IGNORECASE)
 EXPORT_FATAL_PATTERNS = (
     re.compile(r"no solution file was found"),
     re.compile(r"Sdk not found"),
@@ -171,23 +180,63 @@ def _prepare_isolated_config(
     return env
 
 
-def _expected_outputs_ready(paths: list[Path]) -> bool:
-    if not paths:
-        return True
-    for p in paths:
-        if p.is_file() and p.stat().st_size > 0:
-            continue
-        if p.is_dir() and any(p.iterdir()):
-            continue
+class _FileStamp(NamedTuple):
+    size: int
+    mtime_ns: int
+    digest: bytes
+
+    def fresh_since(self, old: _FileStamp | None) -> bool:
+        return self.size > 0 and (
+            old is None
+            or self.mtime_ns > old.mtime_ns
+            or self.size != old.size
+            or self.digest != old.digest
+        )
+
+
+def _snapshot_output(path: Path) -> dict[Path, _FileStamp]:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return {}
+    if stat.S_ISDIR(info.st_mode):
+        # The iOS export target is an Xcode project directory.
+        files = {}
+        for child in path.iterdir():
+            if not child.is_symlink():
+                files.update(_snapshot_output(child))
+        return files
+    if not stat.S_ISREG(info.st_mode):
+        return {}
+
+    # Hash small files in full and bound I/O on multi-gigabyte packs.
+    block = 64 * 1024
+    with path.open("rb") as stream:
+        digest = hashlib.sha256(stream.read(block))
+        if info.st_size > block:
+            stream.seek(max(block, info.st_size - block))
+            digest.update(stream.read(block))
+    return {path: _FileStamp(info.st_size, info.st_mtime_ns, digest.digest())}
+
+
+def _expected_outputs_ready(before: dict[Path, dict[Path, _FileStamp]]) -> bool:
+    if not before:
         return False
+    for path, previous in before.items():
+        current = _snapshot_output(path)
+        if not any(stamp.fresh_since(previous.get(file)) for file, stamp in current.items()):
+            return False
     return True
 
 
-def _has_export_fatal(lines: list[str]) -> str | None:
-    for line in lines:
+def _has_export_fatal(lines: list[str], *, strict_errors: bool = False) -> str | None:
+    for raw in lines:
+        line = ANSI_RE.sub("", raw).strip()
         for pat in EXPORT_FATAL_PATTERNS:
             if pat.search(line):
                 return f"fatal export line ({pat.pattern}): {line}"
+        if strict_errors and EXPORT_ERROR_RE.search(line) and not EDITOR_SHUTDOWN_RE.fullmatch(line):
+            return f"fatal export line: {line}"
     return None
 
 
@@ -201,117 +250,64 @@ def _run_with_teardown_guard(
     expect_files: list[Path],
     quiet: bool,
 ) -> tuple[int, list[str], str]:
-    popen_kwargs: dict[str, object] = {}
-    if os.name == "nt":
-        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    else:
-        popen_kwargs["start_new_session"] = True
-
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-        env=env,
-        **popen_kwargs,
-    )
-    line_q: queue.Queue[str | None] = queue.Queue()
-
-    def _reader() -> None:
-        assert proc.stdout is not None
-        try:
-            for raw in proc.stdout:
-                line_q.put(raw.rstrip("\r\n"))
-        finally:
-            line_q.put(None)
-
-    thread = threading.Thread(target=_reader, daemon=True)
-    thread.start()
-
-    lines: list[str] = []
-    start = time.monotonic()
-    teardown_seen_at: float | None = None
-    killed_reason = ""
-    eof = False
-
     try:
-        while not eof:
-            now = time.monotonic()
-            if timeout_sec > 0 and (now - start) >= timeout_sec:
-                killed_reason = "timeout"
-                run_godot_test._kill_process_tree(proc)
-                break
-            if teardown_seen_at is not None and shutdown_grace_sec > 0 and (now - teardown_seen_at) >= shutdown_grace_sec:
-                killed_reason = "teardown_hang"
-                run_godot_test._kill_process_tree(proc)
-                break
+        before = {path: _snapshot_output(path) for path in expect_files} if mode == "export" else {}
+    except OSError:
+        return 1, [], "could not snapshot expected export outputs"
 
-            try:
-                item = line_q.get(timeout=0.1)
-            except queue.Empty:
-                if proc.poll() is not None and not thread.is_alive():
-                    eof = True
-                continue
+    completed = False
+    teardown_after_completion = False
 
-            if item is None:
-                eof = True
-                break
+    def on_line(raw: str) -> float | None:
+        nonlocal completed, teardown_after_completion
+        if not quiet:
+            print(raw, flush=True)
+        line = ANSI_RE.sub("", raw).strip()
+        if mode == "export" and EXPORT_DONE_RE.fullmatch(line):
+            completed = True
+            return None
+        if mode == "import" and IMPORT_DONE_RE.fullmatch(line):
+            completed = True
+        else:
+            shutdown = EDITOR_SHUTDOWN_RE.fullmatch(line)
+            if line != "export/android/shutdown_adb_on_exit" and not (
+                shutdown and shutdown.group(1) == "shutdown_adb_on_exit"
+            ):
+                return None
+            teardown_after_completion = completed
+        return shutdown_grace_sec if shutdown_grace_sec > 0 else None
 
-            lines.append(item)
-            if not quiet:
-                print(item, flush=True)
-
-            if TEARDOWN_NOISE_RE.search(item) or (mode == "import" and IMPORT_DONE_RE.search(item)):
-                if teardown_seen_at is None:
-                    teardown_seen_at = time.monotonic()
-    except BaseException:
-        run_godot_test._kill_process_tree(proc)
-        raise
-    finally:
-        thread.join(timeout=1.5)
-        if proc.stdout is not None:
-            proc.stdout.close()
-        while True:
-            try:
-                extra = line_q.get_nowait()
-            except queue.Empty:
-                break
-            if extra is not None:
-                lines.append(extra)
-                if not quiet:
-                    print(extra, flush=True)
-
-    rc = proc.wait()
-    fatal = _has_export_fatal(lines)
+    rc, lines, stopped = run_godot_test._run_process(
+        cmd, env=env, timeout_sec=timeout_sec, on_line=on_line
+    )
+    fatal = _has_export_fatal(lines, strict_errors=mode == "export")
+    if rc != 0 and stopped is None:
+        return rc, lines, fatal or f"exit={rc}"
     if fatal is not None:
         return 1, lines, fatal
+    if stopped == "incomplete cleanup":
+        return 124, lines, stopped
 
-    if killed_reason == "teardown_hang":
-        if mode == "import" or _expected_outputs_ready(expect_files):
+    try:
+        fresh = _expected_outputs_ready(before)
+    except OSError:
+        return 1, lines, "could not verify expected export outputs"
+
+    if stopped is not None:
+        import_done = mode == "import" and completed and stopped == "grace"
+        export_done = mode == "export" and teardown_after_completion and fresh
+        if import_done or export_done:
             print(
                 f"WARN: Godot hung during exit teardown after completing ({mode}); terminated cleanly.",
                 file=sys.stderr,
             )
             return 0, lines, ""
-        return 124, lines, "teardown hang before expected outputs were created"
+        if stopped == "timeout":
+            return 124, lines, f"timeout after {timeout_sec:.1f}s"
+        return 124, lines, "teardown hang without verified completion or fresh outputs"
 
-    if killed_reason == "timeout":
-        if mode == "export" and teardown_seen_at is not None and _expected_outputs_ready(expect_files):
-            print(
-                "WARN: Godot timed out during exit teardown after export outputs completed.",
-                file=sys.stderr,
-            )
-            return 0, lines, ""
-        return 124, lines, f"timeout after {timeout_sec:.1f}s"
-
-    if rc != 0:
-        return rc, lines, f"exit={rc}"
-    if mode == "export" and not _expected_outputs_ready(expect_files):
-        return 1, lines, "expected export output missing after Godot exited"
+    if before and not fresh:
+        return 1, lines, "expected export output missing, empty, or unchanged after Godot exited"
     return 0, lines, ""
 
 

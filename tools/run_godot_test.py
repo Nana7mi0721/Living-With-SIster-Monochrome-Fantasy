@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -33,6 +34,7 @@ FATAL_LINE_PATTERNS = (
 )
 
 TSCN_GD_RE = re.compile(r'path="(res://[^"]+\.gd)"')
+_JOB_EXIT_CODE = 124
 
 
 def _repo_root() -> Path:
@@ -147,40 +149,145 @@ def _discover_gd_scripts(project_dir: Path, targets: list[str], extra: list[str]
     return scripts
 
 
-def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is not None:
-        return
-    if os.name == "nt":
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes as win
+
+    _CREATE_SUSPENDED = 0x00000004
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+    _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+    _TH32CS_SNAPTHREAD = 0x00000004
+    _THREAD_SUSPEND_RESUME = 0x0002
+
+    class _BasicLimits(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", win.LARGE_INTEGER),
+            ("PerJobUserTimeLimit", win.LARGE_INTEGER),
+            ("LimitFlags", win.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", win.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", win.DWORD),
+            ("SchedulingClass", win.DWORD),
+        ]
+
+    class _ExtendedLimits(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _BasicLimits),
+            ("IoInfo", ctypes.c_ulonglong * 6),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    class _ThreadEntry(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", win.DWORD),
+            ("cntUsage", win.DWORD),
+            ("th32ThreadID", win.DWORD),
+            ("th32OwnerProcessID", win.DWORD),
+            ("tpBasePri", win.LONG),
+            ("tpDeltaPri", win.LONG),
+            ("dwFlags", win.DWORD),
+        ]
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    for _name, _result, _args in (
+        ("CreateJobObjectW", win.HANDLE, [win.LPVOID, win.LPCWSTR]),
+        ("SetInformationJobObject", win.BOOL, [win.HANDLE, ctypes.c_int, win.LPVOID, win.DWORD]),
+        ("AssignProcessToJobObject", win.BOOL, [win.HANDLE, win.HANDLE]),
+        ("TerminateJobObject", win.BOOL, [win.HANDLE, win.UINT]),
+        ("CloseHandle", win.BOOL, [win.HANDLE]),
+        ("CreateToolhelp32Snapshot", win.HANDLE, [win.DWORD, win.DWORD]),
+        ("Thread32First", win.BOOL, [win.HANDLE, ctypes.POINTER(_ThreadEntry)]),
+        ("Thread32Next", win.BOOL, [win.HANDLE, ctypes.POINTER(_ThreadEntry)]),
+        ("OpenThread", win.HANDLE, [win.DWORD, win.BOOL, win.DWORD]),
+        ("ResumeThread", win.DWORD, [win.HANDLE]),
+    ):
+        _fn = getattr(_kernel32, _name)
+        _fn.restype, _fn.argtypes = _result, _args
+
+    def _assign_windows_job(proc: subprocess.Popen[str]) -> int | None:
+        job = _kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        limits = _ExtendedLimits()
+        limits.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        assigned = False
+        try:
+            if _kernel32.SetInformationJobObject(
+                job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(limits), ctypes.sizeof(limits)
+            ):
+                assigned = _kernel32.AssignProcessToJobObject(job, proc._handle)
+            return job if assigned else None
+        finally:
+            if not assigned:
+                _kernel32.CloseHandle(job)
+
+    def _resume_windows_child(proc: subprocess.Popen[str]) -> None:
+        # Popen closes the primary thread handle. The suspended child cannot spawn before assignment.
+        snapshot = _kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPTHREAD, 0)
+        if snapshot == win.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            entry = _ThreadEntry()
+            entry.dwSize = ctypes.sizeof(entry)
+            found = _kernel32.Thread32First(snapshot, ctypes.byref(entry))
+            while found and entry.th32OwnerProcessID != proc.pid:
+                found = _kernel32.Thread32Next(snapshot, ctypes.byref(entry))
+            thread = _kernel32.OpenThread(_THREAD_SUSPEND_RESUME, False, entry.th32ThreadID) if found else None
+            if not thread:
+                if proc.poll() is not None:
+                    return
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                if _kernel32.ResumeThread(thread) == 0xFFFFFFFF:
+                    raise ctypes.WinError(ctypes.get_last_error())
+            finally:
+                _kernel32.CloseHandle(thread)
+        finally:
+            _kernel32.CloseHandle(snapshot)
+
+
+def _kill_process_tree(proc: subprocess.Popen[str], job: int | None = None) -> None:
+    # A process group or job can outlive its leader, even after poll() has reaped it.
+    if job is not None:
+        try:
+            _kernel32.TerminateJobObject(job, _JOB_EXIT_CODE)
+        finally:
+            _kernel32.CloseHandle(job)
+    elif os.name == "nt":
         try:
             subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=10,
+                timeout=1.0,
                 check=False,
             )
         except (OSError, subprocess.SubprocessError):
-            try:
-                proc.kill()
-            except OSError:
-                pass
+            pass
     else:
         try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            time.sleep(0.1)
             os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
+        except (ProcessLookupError, PermissionError):
+            pass
+    if proc.poll() is None:
+        try:
+            if job is None:
+                proc.kill()
+            proc.wait(timeout=0.5)
+        except (OSError, subprocess.TimeoutExpired):
             try:
                 proc.kill()
-            except ProcessLookupError:
+                proc.wait(timeout=0.2)
+            except (OSError, subprocess.TimeoutExpired):
                 pass
-    try:
-        proc.wait(timeout=3.0)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        try:
-            proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            pass
 
 
 def match_fatal_line(line: str) -> str | None:
@@ -191,20 +298,28 @@ def match_fatal_line(line: str) -> str | None:
     return None
 
 
-def _stream_run(
+def _run_process(
     cmd: list[str],
     *,
     env: dict[str, str],
     timeout_sec: float,
-    error_grace_sec: float,
-    detect_fatal: bool = True,
+    on_line: Callable[[str], float | None],
 ) -> tuple[int, list[str], str | None]:
+    """Stream merged output. The first grace duration requested by on_line starts a second deadline."""
     popen_kwargs: dict[str, object] = {}
     if os.name == "nt":
-        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | _CREATE_SUSPENDED
     else:
         popen_kwargs["start_new_session"] = True
 
+    line_q: queue.Queue[str] = queue.Queue()
+    stop_reading = threading.Event()
+    lines: list[str] = []
+    deadline = time.monotonic() + timeout_sec if timeout_sec > 0 else float("inf")
+    grace_deadline = float("inf")
+    stopped = None
+    job = None
+    thread = None
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
@@ -217,83 +332,90 @@ def _stream_run(
         env=env,
         **popen_kwargs,
     )
-    line_q: queue.Queue[str | None] = queue.Queue()
 
     def _reader() -> None:
+        # Only the reader may close this stream: close() can block on a pending buffered read.
         assert proc.stdout is not None
-        try:
+        with proc.stdout:
             for raw in proc.stdout:
+                if stop_reading.is_set():
+                    break
                 line_q.put(raw.rstrip("\r\n"))
-        finally:
-            line_q.put(None)
-
-    thread = threading.Thread(target=_reader, daemon=True)
-    thread.start()
-
-    lines: list[str] = []
-    start = time.monotonic()
-    fatal_reason: str | None = None
-    fatal_at: float | None = None
-    timed_out = False
-    eof = False
 
     try:
-        while not eof:
+        if os.name == "nt" and isinstance(getattr(proc, "_handle", None), int):
+            job = _assign_windows_job(proc)
+            _resume_windows_child(proc)
+        thread = threading.Thread(target=_reader, daemon=True)
+        thread.start()
+        # EOF and leader exit are independent when a descendant inherits the pipe.
+        while proc.poll() is None:
             now = time.monotonic()
-            if timeout_sec > 0 and (now - start) >= timeout_sec:
-                timed_out = True
-                _kill_process_tree(proc)
+            remaining = min(deadline, grace_deadline) - now
+            if remaining <= 0:
+                stopped = "timeout" if deadline <= grace_deadline else "grace"
                 break
-            if fatal_at is not None and (now - fatal_at) >= error_grace_sec:
-                _kill_process_tree(proc)
-                break
-
             try:
-                item = line_q.get(timeout=0.1)
+                line = line_q.get(timeout=min(0.05, remaining))
             except queue.Empty:
-                if proc.poll() is not None and not thread.is_alive():
-                    eof = True
                 continue
-
-            if item is None:
-                eof = True
-                break
-
-            lines.append(item)
-            if detect_fatal and fatal_reason is None:
-                matched = match_fatal_line(item)
-                if matched is not None:
-                    fatal_reason = matched
-                    fatal_at = time.monotonic()
-    except BaseException:
-        _kill_process_tree(proc)
-        raise
+            lines.append(line)
+            grace = on_line(line)
+            if grace is not None and grace_deadline == float("inf"):
+                grace_deadline = time.monotonic() + grace
     finally:
-        thread.join(timeout=1.5)
-        if proc.stdout is not None:
+        if job is None:
+            _kill_process_tree(proc)
+        else:
+            _kill_process_tree(proc, job)
+        if thread is not None and thread.ident is not None:
+            thread.join(timeout=0.5)
+            stop_reading.set()
+        elif proc.stdout is not None:
             proc.stdout.close()
+
     while True:
         try:
-            extra = line_q.get_nowait()
+            line = line_q.get_nowait()
         except queue.Empty:
             break
-        if extra is not None:
-            lines.append(extra)
-            if detect_fatal and fatal_reason is None:
-                matched = match_fatal_line(extra)
-                if matched is not None:
-                    fatal_reason = matched
+        lines.append(line)
+        on_line(line)
 
-    try:
-        rc = proc.wait(timeout=5.0)
-    except subprocess.TimeoutExpired:
-        _kill_process_tree(proc)
-        rc = proc.wait(timeout=2.0)
-    if timed_out:
+    if proc.returncode is None or thread.is_alive():
+        return 124, lines, "incomplete cleanup"
+    if stopped is not None and proc.returncode != 0:
+        # An independent failure can race the deadline or a SIGTERM handler.
+        killed_codes = (_JOB_EXIT_CODE,) if os.name == "nt" else (-signal.SIGTERM, -signal.SIGKILL)
+        if proc.returncode not in killed_codes:
+            stopped = None
+    return proc.returncode, lines, stopped
+
+
+def _stream_run(
+    cmd: list[str],
+    *,
+    env: dict[str, str],
+    timeout_sec: float,
+    error_grace_sec: float,
+    detect_fatal: bool = True,
+) -> tuple[int, list[str], str | None]:
+    fatal_reason: str | None = None
+
+    def on_line(line: str) -> float | None:
+        nonlocal fatal_reason
+        if detect_fatal and fatal_reason is None:
+            fatal_reason = match_fatal_line(line)
+            if fatal_reason is not None:
+                return error_grace_sec
+        return None
+
+    rc, lines, stopped = _run_process(cmd, env=env, timeout_sec=timeout_sec, on_line=on_line)
+    if stopped == "timeout":
         return 124, lines, f"timeout after {timeout_sec:.1f}s"
     if fatal_reason is not None:
         return 1, lines, fatal_reason
-    return rc, lines, None
+    return rc, lines, stopped
 
 
 def _write_log(log_path: Path | None, lines: list[str]) -> None:
