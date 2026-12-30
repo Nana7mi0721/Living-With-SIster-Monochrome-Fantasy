@@ -91,9 +91,8 @@ class ShareTrampolineActivity : Activity() {
                 worker.execute {
                     val outcome = runCatching {
                         UriStagingImporter.importFromIntentDetailed(appCtx, currentIntent, "android_share_trampoline")
-                    }.getOrElse { ex ->
-                        val detail = ex.message?.takeIf { it.isNotBlank() } ?: ex.javaClass.simpleName
-                        UriStagingImporter.ImportOutcome(null, "导入文件时发生异常：$detail")
+                    }.getOrElse {
+                        UriStagingImporter.ImportOutcome(null, "导入文件时发生异常，请重试")
                     }
                     val failureMessage = if (outcome.batch == null) {
                         AndroidDiagnosticRedactor.redactPaths(
@@ -103,7 +102,7 @@ class ShareTrampolineActivity : Activity() {
                         null
                     }
                     if (failureMessage != null) {
-                        runCatching { Log.w(TAG, "Share staging failed: $failureMessage") }
+                        runCatching { Log.w(TAG, "Share staging failed") }
                     }
                     val host = activityRef.get() ?: return@execute
                     host.runOnUiThread {
@@ -121,8 +120,8 @@ class ShareTrampolineActivity : Activity() {
                         }
                     }
                 }
-            } catch (e: RejectedExecutionException) {
-                runCatching { Log.w(TAG, "Share staging worker rejected task", e) }
+            } catch (_: RejectedExecutionException) {
+                runCatching { Log.w(TAG, "Share staging worker rejected task") }
                 finish()
             }
         } else {
@@ -131,6 +130,7 @@ class ShareTrampolineActivity : Activity() {
     }
 
     override fun onDestroy() {
+        // The importer owns the reservation until the running copy finishes, even after activity teardown.
         worker.shutdown()
         super.onDestroy()
     }

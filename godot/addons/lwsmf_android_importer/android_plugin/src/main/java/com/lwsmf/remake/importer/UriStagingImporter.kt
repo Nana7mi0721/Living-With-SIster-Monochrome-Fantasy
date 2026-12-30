@@ -17,6 +17,7 @@ import java.io.InputStream
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.CancellationException
 
 internal object UriStagingImporter {
     private const val TAG = "LwsmfUriStaging"
@@ -26,6 +27,62 @@ internal object UriStagingImporter {
     private const val MAGIC_HEAD_BYTES = 64
 
     private val queueLock = Any()
+    private val quotas = mutableMapOf<File, RootQuota>()
+
+    // Active directories are charged solely through their reservations, even during a partial write.
+    private class RootQuota(val root: File) {
+        val active = mutableMapOf<String, BatchReservation>()
+        val reservedBytes get() = active.values.sumOf { it.reservedBytes }
+        // Only publication, rollback, acknowledgement and cleanup change the inactive payload.
+        var diskBytes: Long? = null
+
+        fun remaining(limit: Long): Long {
+            val stored = diskBytes ?: computeStagingBytes(root, active.keys).also { diskBytes = it }
+            return limit - stored - reservedBytes
+        }
+
+        fun release(batchId: String) {
+            active.remove(batchId)
+            diskBytes = null
+            if (active.isEmpty()) quotas.remove(root)
+        }
+    }
+
+    internal class BatchReservation(
+        private val root: File,
+        private val limit: Long,
+        declaredBytes: Long,
+    ) {
+        val batchDir = File(root, UUID.randomUUID().toString())
+        var reservedBytes = declaredBytes.coerceAtLeast(0L)
+            private set
+
+        // One worker stages files in order. Preserve the declarations of all later files.
+        fun stageFile(
+            declaredBytes: Long,
+            copy: (reserveThrough: (Long) -> Unit) -> StagingSecurityPolicy.StagedFileEntry?,
+        ): StagingSecurityPolicy.StagedFileEntry? {
+            val otherBytes = reservedBytes - declaredBytes
+            val entry = copy { size ->
+                val extra = otherBytes + size - reservedBytes
+                if (extra > 0L) {
+                    synchronized(queueLock) {
+                        val quota = quotas.getValue(root)
+                        if (extra > quota.remaining(limit)) throw StagingQuotaExceededException()
+                        reservedBytes += extra
+                    }
+                }
+            }
+            synchronized(queueLock) {
+                reservedBytes = otherBytes + (entry?.sizeBytes ?: 0L)
+            }
+            return entry
+        }
+    }
+
+    internal fun inFlightBytes(stagingRoot: File): Long = synchronized(queueLock) {
+        quotas[stagingRoot.canonicalFile]?.reservedBytes ?: 0L
+    }
 
     fun extractUrisFromIntent(intent: Intent): List<Uri> {
         val collected = LinkedHashSet<Uri>()
@@ -134,14 +191,9 @@ internal object UriStagingImporter {
                 continue
             }
             val meta = queryUriMetadata(appCtx, uri)
-            preflightItems.add(PreflightUriItem(index = index, uri = uri, meta = meta))
-            if (meta.declaredSize in 1L..preflightUpperBound) {
-                declaredIncomingBytes = if (declaredIncomingBytes > Long.MAX_VALUE - meta.declaredSize) {
-                    Long.MAX_VALUE
-                } else {
-                    declaredIncomingBytes + meta.declaredSize
-                }
-            }
+            val declared = meta.declaredSize.takeIf { it in 1L..preflightUpperBound } ?: 0L
+            preflightItems.add(PreflightUriItem(index, uri, meta, declared))
+            declaredIncomingBytes += declared
         }
 
         if (preflightItems.isEmpty()) {
@@ -155,36 +207,29 @@ internal object UriStagingImporter {
                 indexFile = indexFile,
                 stagingRoot = stagingRoot,
                 declaredIncomingBytes = declaredIncomingBytes,
-                stageBatch = { remainingStagingBytes ->
-                    val batchId = UUID.randomUUID().toString()
-                    val batchDir = File(stagingRoot, batchId)
-                    if (!batchDir.mkdirs() && !batchDir.isDirectory) {
-                        Log.e(TAG, "Failed to create staging batch directory: ${batchDir.absolutePath}")
+                stageBatch = {
+                    if (!batchDir.mkdir()) {
                         warnings.add("创建临时暂存目录失败")
                         return@precheckAndStageBatch null
                     }
-                    if (!StagingSecurityPolicy.isWithinDirectory(batchDir, stagingRoot)) {
-                        batchDir.deleteRecursively()
-                        warnings.add("临时暂存目录路径非法")
-                        return@precheckAndStageBatch null
-                    }
-
                     val stagedFiles = mutableListOf<StagingSecurityPolicy.StagedFileEntry>()
                     var batchBytes = 0L
                     for (item in preflightItems) {
-                        val entry = stageSingleUri(
-                            context = appCtx,
-                            uri = item.uri,
-                            meta = item.meta,
-                            intentMime = intent.type,
-                            index = item.index,
-                            stagingRoot = stagingRoot,
-                            batchDir = batchDir,
-                            currentBatchBytes = batchBytes,
-                            remainingStagingBytes = remainingStagingBytes,
-                            warnings = warnings,
-                            mode = mode,
-                        )
+                        val entry = stageFile(item.reservedBytes) { reserveThrough ->
+                            stageSingleUri(
+                                context = appCtx,
+                                uri = item.uri,
+                                meta = item.meta,
+                                intentMime = intent.type,
+                                index = item.index,
+                                stagingRoot = stagingRoot,
+                                batchDir = batchDir,
+                                currentBatchBytes = batchBytes,
+                                reserveThrough = reserveThrough,
+                                warnings = warnings,
+                                mode = mode,
+                            )
+                        }
                         if (entry != null) {
                             stagedFiles.add(entry)
                             batchBytes += entry.sizeBytes
@@ -192,13 +237,12 @@ internal object UriStagingImporter {
                     }
 
                     if (stagedFiles.isEmpty()) {
-                        batchDir.deleteRecursively()
                         return@precheckAndStageBatch null
                     }
 
                     val payload = StagingSecurityPolicy.ImportBatchPayload(
                         schemaVersion = StagingSecurityPolicy.SCHEMA_VERSION,
-                        batchId = batchId,
+                        batchId = batchDir.name,
                         source = source,
                         timestampUtcMs = System.currentTimeMillis(),
                         files = stagedFiles,
@@ -210,36 +254,17 @@ internal object UriStagingImporter {
                     warnings.firstOrNull()?.takeIf { it.isNotBlank() } ?: "所选文件未通过安全校验"
                 },
             )
-        } catch (e: IOException) {
-            runCatching { Log.w(TAG, "Aborted staging queue append due to I/O error", e) }
+        } catch (_: IOException) {
+            runCatching { Log.w(TAG, "Aborted staging queue append due to I/O error") }
             ImportOutcome(null, "写入暂存队列失败，请重试")
         }
     }
 
-    internal fun checkStagingQuotaLocked(
-        indexFile: File,
-        stagingRoot: File,
-        incomingBytes: Long,
-        maxPendingBatches: Int = StagingSecurityPolicy.MAX_PENDING_BATCHES,
-        maxTotalStagingBytes: Long = StagingSecurityPolicy.MAX_TOTAL_STAGING_BYTES,
-        readText: (File) -> String = { it.readText(Charsets.UTF_8) },
-    ): Pair<Long, String?> {
-        val existing = readBatchesLocked(indexFile, readText)
-        if (existing.size >= maxPendingBatches) {
-            return 0L to "待处理导入队列已达上限（最多 $maxPendingBatches 批），请先回到游戏内处理现有文件"
-        }
-        val currentTotalBytes = computeStagingBytes(stagingRoot)
-        val maxMiB = maxTotalStagingBytes / (1024L * 1024L)
-        if (currentTotalBytes >= maxTotalStagingBytes) {
-            return 0L to "暂存空间总占用超出 ${maxMiB} MiB 上限，请先在游戏内处理或清空待导入文件"
-        }
-        val remaining = maxTotalStagingBytes - currentTotalBytes
-        val safeIncoming = incomingBytes.coerceAtLeast(0L)
-        if (safeIncoming > remaining) {
-            return 0L to "暂存空间总占用超出 ${maxMiB} MiB 上限，请先在游戏内处理或清空待导入文件"
-        }
-        return remaining to null
-    }
+    private fun queueFullMessage(limit: Int) =
+        "待处理导入队列已达上限（最多 $limit 批），请先回到游戏内处理现有文件"
+
+    private fun quotaExceededMessage(limit: Long) =
+        "暂存空间总占用超出 ${limit / (1024L * 1024L)} MiB 上限，请先在游戏内处理或清空待导入文件"
 
     internal fun precheckAndStageBatch(
         indexFile: File,
@@ -248,56 +273,77 @@ internal object UriStagingImporter {
         maxPendingBatches: Int = StagingSecurityPolicy.MAX_PENDING_BATCHES,
         maxTotalStagingBytes: Long = StagingSecurityPolicy.MAX_TOTAL_STAGING_BYTES,
         readText: (File) -> String = { it.readText(Charsets.UTF_8) },
-        stageBatch: (remainingStagingBytes: Long) -> Pair<File, StagingSecurityPolicy.ImportBatchPayload>?,
+        stageBatch: BatchReservation.(remainingStagingBytes: Long) -> Pair<File, StagingSecurityPolicy.ImportBatchPayload>?,
         onStageEmpty: () -> String = { "所选文件未通过安全校验" },
     ): ImportOutcome {
-        val remainingStagingBytes = synchronized(queueLock) {
-            val (remaining, quotaErr) = checkStagingQuotaLocked(
-                indexFile = indexFile,
-                stagingRoot = stagingRoot,
-                incomingBytes = declaredIncomingBytes,
-                maxPendingBatches = maxPendingBatches,
-                maxTotalStagingBytes = maxTotalStagingBytes,
-                readText = readText,
-            )
-            if (quotaErr != null) {
-                return ImportOutcome(null, quotaErr)
+        val root = stagingRoot.canonicalFile
+        val reservation = BatchReservation(root, maxTotalStagingBytes, declaredIncomingBytes)
+        val batchDir = reservation.batchDir
+        val quota: RootQuota
+        val remaining = synchronized(queueLock) {
+            quota = quotas[root] ?: RootQuota(root)
+            val existing = readBatchesLocked(indexFile, readText)
+            if (existing.size + quota.active.size >= maxPendingBatches) {
+                return ImportOutcome(null, queueFullMessage(maxPendingBatches))
             }
-            remaining
+            quota.diskBytes = null
+            val available = quota.remaining(maxTotalStagingBytes)
+            if (available <= 0L || reservation.reservedBytes > available) {
+                return ImportOutcome(null, quotaExceededMessage(maxTotalStagingBytes))
+            }
+            if (batchDir.exists() || !StagingSecurityPolicy.isWithinDirectory(batchDir, root)) {
+                return ImportOutcome(null, "临时暂存目录路径非法")
+            }
+            quotas[root] = quota
+            quota.active[batchDir.name] = reservation
+            available
         }
 
-        val staged = stageBatch(remainingStagingBytes)
-            ?: return ImportOutcome(null, onStageEmpty())
-        val (batchDir, payload) = staged
-        val batchBytes = payload.files.sumOf { it.sizeBytes.coerceAtLeast(0L) }
-
+        var staged: Pair<File, StagingSecurityPolicy.ImportBatchPayload>? = null
+        try {
+            staged = reservation.stageBatch(remaining)
+        } finally {
+            if (staged == null) {
+                synchronized(queueLock) {
+                    quota.release(batchDir.name)
+                    batchDir.deleteRecursively()
+                }
+            }
+        }
+        val (dir, payload) = staged ?: return ImportOutcome(null, onStageEmpty())
         synchronized(queueLock) {
-            val quotaErr = appendBatchWithQuotaLocked(
-                indexFile = indexFile,
-                stagingRoot = stagingRoot,
-                payload = payload,
-                newBatchBytes = batchBytes,
-                maxPendingBatches = maxPendingBatches,
-                maxTotalStagingBytes = maxTotalStagingBytes,
-                readText = readText,
-            )
-            if (quotaErr != null) {
-                batchDir.deleteRecursively()
-                return ImportOutcome(null, quotaErr)
+            var committed = false
+            try {
+                val quotaErr = appendBatchWithQuotaLocked(
+                    indexFile = indexFile,
+                    stagingRoot = root,
+                    payload = payload,
+                    newBatchBytes = payload.files.sumOf { it.sizeBytes.coerceAtLeast(0L) },
+                    maxPendingBatches = maxPendingBatches,
+                    maxTotalStagingBytes = maxTotalStagingBytes,
+                    readText = readText,
+                )
+                if (quotaErr != null) return ImportOutcome(null, quotaErr)
+                committed = true
+                return ImportOutcome(payload)
+            } finally {
+                quota.release(batchDir.name)
+                if (!committed) dir.deleteRecursively()
             }
         }
-        return ImportOutcome(payload, "")
     }
 
-    internal fun computeStagingBytes(stagingRoot: File): Long {
+    internal fun computeStagingBytes(stagingRoot: File, active: Set<String> = emptySet()): Long {
         if (!stagingRoot.isDirectory) return 0L
         var total = 0L
-        stagingRoot.walkTopDown().forEach { f ->
-            if (!f.isFile) return@forEach
-            // Queue metadata is not staged payload and must not consume the payload quota.
-            if (isStagingMetadataFile(f.name)) return@forEach
-            total += f.length().coerceAtLeast(0L)
-        }
+        stagingRoot.walkTopDown()
+            .onEnter { it.parentFile != stagingRoot || it.name !in active }
+            .onFail { _, error -> throw error }
+            .forEach { f ->
+                if (!f.isFile) return@forEach
+                if (f.parentFile == stagingRoot && isStagingMetadataFile(f.name)) return@forEach
+                total += f.length().coerceAtLeast(0L)
+            }
         return total
     }
 
@@ -316,15 +362,16 @@ internal object UriStagingImporter {
         readText: (File) -> String = { it.readText(Charsets.UTF_8) },
     ): String? {
         val existing = readBatchesLocked(indexFile, readText)
-        if (existing.size >= maxPendingBatches) {
-            return "待处理导入队列已达上限（最多 $maxPendingBatches 批），请先回到游戏内处理现有文件"
+        val root = stagingRoot.canonicalFile
+        // The completed directory is stable. Count it on disk while other writers stay reserved.
+        val otherWriters = quotas[root]?.active.orEmpty() - payload.batchId
+        if (existing.size + otherWriters.size >= maxPendingBatches) {
+            return queueFullMessage(maxPendingBatches)
         }
-        val currentTotalBytes = computeStagingBytes(stagingRoot)
-        // batchDir is already written under stagingRoot; compare currentTotalBytes (and guard against double count).
-        val effectiveTotal = maxOf(currentTotalBytes, newBatchBytes)
-        if (effectiveTotal > maxTotalStagingBytes) {
-            val maxMiB = maxTotalStagingBytes / (1024L * 1024L)
-            return "暂存空间总占用超出 ${maxMiB} MiB 上限，请先在游戏内处理或清空待导入文件"
+        val diskBytes = computeStagingBytes(root, otherWriters.keys)
+        val reservedBytes = otherWriters.values.sumOf { it.reservedBytes }
+        if (maxOf(diskBytes, newBatchBytes) > maxTotalStagingBytes - reservedBytes) {
+            return quotaExceededMessage(maxTotalStagingBytes)
         }
         existing.add(payload)
         StagingSecurityPolicy.atomicWriteText(
@@ -355,49 +402,55 @@ internal object UriStagingImporter {
                 val batches = readBatchesLocked(indexFile)
                 StagingSecurityPolicy.batchesToJsonArrayString(batches)
             }
-        } catch (e: IOException) {
-            runCatching { Log.w(TAG, "Transient I/O error polling pending_imports.json", e) }
+        } catch (_: IOException) {
+            runCatching { Log.w(TAG, "Transient I/O error polling pending_imports.json") }
             "[]"
         }
     }
 
     fun ackBatch(context: Context, batchId: String): Boolean {
+        return ackBatch(File(context.applicationContext.cacheDir, STAGING_ROOT_NAME), batchId)
+    }
+
+    internal fun ackBatch(stagingRoot: File, batchId: String): Boolean {
         val cleanId = batchId.trim()
         if (!StagingSecurityPolicy.isSafeBatchId(cleanId)) {
             return false
         }
-        val stagingRoot = File(context.applicationContext.cacheDir, STAGING_ROOT_NAME)
         val indexFile = File(stagingRoot, QUEUE_INDEX_FILE)
         val batchDir = File(stagingRoot, cleanId)
 
-        val removed = try {
+        return try {
             synchronized(queueLock) {
+                val quota = quotas[stagingRoot.canonicalFile]
+                if (quota?.active?.containsKey(cleanId) == true) return false
                 val existing = readBatchesLocked(indexFile)
-                val before = existing.size
                 val remaining = existing.filter { it.batchId != cleanId }
-                if (remaining.size != before) {
+                val removed = remaining.size != existing.size
+                if (removed) {
                     StagingSecurityPolicy.atomicWriteText(
                         indexFile,
                         StagingSecurityPolicy.batchesToJsonArrayString(remaining),
                     )
-                    true
-                } else {
-                    false
                 }
+                if (batchDir.exists() && StagingSecurityPolicy.isWithinDirectory(batchDir, stagingRoot)) {
+                    quota?.diskBytes = null
+                    batchDir.deleteRecursively()
+                }
+                removed
             }
-        } catch (e: IOException) {
-            runCatching { Log.w(TAG, "Aborted ackBatch due to transient I/O error", e) }
-            return false
+        } catch (_: IOException) {
+            runCatching { Log.w(TAG, "Aborted ackBatch due to transient I/O error") }
+            false
         }
-
-        if (batchDir.exists() && StagingSecurityPolicy.isWithinDirectory(batchDir, stagingRoot)) {
-            batchDir.deleteRecursively()
-        }
-        return removed
     }
 
     fun cleanupOrphanStagingDirs(context: Context, maxAgeHours: Int = 24): Int {
         val stagingRoot = File(context.applicationContext.cacheDir, STAGING_ROOT_NAME)
+        return cleanupOrphanStagingDirs(stagingRoot, maxAgeHours)
+    }
+
+    internal fun cleanupOrphanStagingDirs(stagingRoot: File, maxAgeHours: Int): Int {
         if (!stagingRoot.isDirectory) {
             return 0
         }
@@ -408,7 +461,9 @@ internal object UriStagingImporter {
         try {
             synchronized(queueLock) {
                 val indexFile = File(stagingRoot, QUEUE_INDEX_FILE)
-                val activeIds = readBatchesLocked(indexFile).map { it.batchId }.toSet()
+                val quota = quotas[stagingRoot.canonicalFile]
+                val activeIds = readBatchesLocked(indexFile).map { it.batchId }.toSet() + quota?.active?.keys.orEmpty()
+                quota?.diskBytes = null
                 val children = stagingRoot.listFiles() ?: return 0
                 for (child in children) {
                     if (child.name == QUEUE_INDEX_FILE) {
@@ -427,8 +482,8 @@ internal object UriStagingImporter {
                     }
                 }
             }
-        } catch (e: IOException) {
-            runCatching { Log.w(TAG, "Aborted orphan cleanup due to transient I/O error", e) }
+        } catch (_: IOException) {
+            runCatching { Log.w(TAG, "Aborted orphan cleanup due to transient I/O error") }
             return 0
         }
         return deleted
@@ -444,8 +499,8 @@ internal object UriStagingImporter {
         return try {
             val raw = readText(indexFile)
             StagingSecurityPolicy.parseBatchesJson(raw)
-        } catch (e: JSONException) {
-            runCatching { Log.w(TAG, "Corrupt pending_imports.json reset", e) }
+        } catch (_: JSONException) {
+            runCatching { Log.w(TAG, "Corrupt pending_imports.json reset") }
             backupCorruptIndexFile(indexFile)
             mutableListOf()
         }
@@ -463,7 +518,7 @@ internal object UriStagingImporter {
     }
 
     private data class UriMetadata(val displayName: String?, val declaredSize: Long)
-    private data class PreflightUriItem(val index: Int, val uri: Uri, val meta: UriMetadata)
+    private data class PreflightUriItem(val index: Int, val uri: Uri, val meta: UriMetadata, val reservedBytes: Long)
 
     private fun queryUriMetadata(context: Context, uri: Uri): UriMetadata {
         var displayName: String? = null
@@ -505,7 +560,7 @@ internal object UriStagingImporter {
         stagingRoot: File,
         batchDir: File,
         currentBatchBytes: Long,
-        remainingStagingBytes: Long,
+        reserveThrough: (Long) -> Unit,
         warnings: MutableList<String>,
         mode: StagingSecurityPolicy.ImportMode = StagingSecurityPolicy.ImportMode.SAVE,
     ): StagingSecurityPolicy.StagedFileEntry? {
@@ -520,7 +575,7 @@ internal object UriStagingImporter {
         val safeName = StagingSecurityPolicy.sanitizeDisplayName(meta.displayName, index, declaredMime)
         val preflightUpperBound = if (isModMode) StagingSecurityPolicy.MAX_MOD_ZIP_BYTES else StagingSecurityPolicy.MAX_SINGLE_ZIP_BYTES
         val batchCapBytes = if (isModMode) StagingSecurityPolicy.MAX_MOD_ZIP_BYTES else StagingSecurityPolicy.MAX_BATCH_BYTES
-        val remainingBatchBudget = minOf(batchCapBytes - currentBatchBytes, remainingStagingBytes - currentBatchBytes).coerceAtLeast(0L)
+        val remainingBatchBudget = batchCapBytes - currentBatchBytes
         val spaceRatioLabel = if (isModMode) "1.25" else "2.5"
         val maxMiB = preflightUpperBound / (1024L * 1024L)
 
@@ -558,8 +613,8 @@ internal object UriStagingImporter {
             // vivo/Funtouch providers sometimes reject openInputStream while allowing AssetFileDescriptor.
             afdToClose = resolver.openAssetFileDescriptor(uri, "r")
             afdToClose?.createInputStream()
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to open AssetFileDescriptor for URI", e)
+        } catch (_: Exception) {
+            Log.w(TAG, "Failed to open AssetFileDescriptor for URI")
             null
         } ?: run {
             afdToClose?.let { runCatching { it.close() } }
@@ -567,17 +622,46 @@ internal object UriStagingImporter {
             return null
         }
 
+        return try {
+            stageStream(
+                inputStream, destFile, declaredMime, meta.declaredSize, afdToClose?.length ?: -1L,
+                availableBytes, remainingBatchBudget, reserveThrough, warnings, mode,
+            )
+        } finally {
+            runCatching { inputStream.close() }
+            afdToClose?.let { runCatching { it.close() } }
+        }
+    }
+
+    internal fun stageStream(
+        inputStream: InputStream,
+        destFile: File,
+        declaredMime: String,
+        declaredSize: Long,
+        afdLen: Long,
+        availableBytes: Long,
+        remainingBatchBudget: Long,
+        reserveThrough: (Long) -> Unit,
+        warnings: MutableList<String>,
+        mode: StagingSecurityPolicy.ImportMode = StagingSecurityPolicy.ImportMode.SAVE,
+    ): StagingSecurityPolicy.StagedFileEntry? {
+        val isModMode = mode == StagingSecurityPolicy.ImportMode.MOD
+        val safeName = destFile.name
+        val preflightUpperBound = if (isModMode) StagingSecurityPolicy.MAX_MOD_ZIP_BYTES else StagingSecurityPolicy.MAX_SINGLE_ZIP_BYTES
+        val maxMiB = preflightUpperBound / (1024L * 1024L)
+        var accepted = false
         try {
-            val afdLen = afdToClose?.length ?: -1L
-            if (meta.declaredSize <= 0L && afdLen > 0L) {
+            if (afdLen > 0L && afdLen > declaredSize) {
                 if (afdLen > preflightUpperBound || afdLen > remainingBatchBudget) {
                     warnings.add("文件超过 $maxMiB MiB 上限：$safeName")
                     return null
                 }
                 if (!StagingSecurityPolicy.hasEnoughDiskSpace(availableBytes, afdLen, mode)) {
+                    val spaceRatioLabel = if (isModMode) "1.25" else "2.5"
                     warnings.add("可用存储空间不足（需 >= $spaceRatioLabel 倍文件大小）")
                     return null
                 }
+                reserveThrough(afdLen)
             }
 
             val buffer = ByteArray(STREAM_BUFFER_SIZE)
@@ -590,10 +674,10 @@ internal object UriStagingImporter {
 
             FileOutputStream(destFile).use { out ->
                 while (true) {
+                    if (Thread.currentThread().isInterrupted) throw CancellationException()
                     val read = inputStream.read(buffer)
-                    if (read <= 0) {
-                        break
-                    }
+                    if (read == -1) break
+                    if (read !in 1..buffer.size) throw IOException("Invalid stream read length")
                     if (headLen < MAGIC_HEAD_BYTES) {
                         val copyLen = minOf(read, MAGIC_HEAD_BYTES - headLen)
                         System.arraycopy(buffer, 0, headCapture, headLen, copyLen)
@@ -607,10 +691,10 @@ internal object UriStagingImporter {
                         if (isModMode && enforcedFileLimit <= 0L) {
                             throw InvalidModZipException("不是有效的 .zip 压缩包：$safeName")
                         }
-                        if (meta.declaredSize > enforcedFileLimit || afdLen > enforcedFileLimit) {
+                        if (declaredSize > enforcedFileLimit || afdLen > enforcedFileLimit) {
                             throw LimitExceededException("exceeded_size_cap")
                         }
-                        if (!isModMode && isZipHead && meta.declaredSize <= 0L && afdLen <= 0L) {
+                        if (!isModMode && isZipHead && declaredSize <= 0L && afdLen <= 0L) {
                             if (!StagingSecurityPolicy.hasEnoughDiskSpace(
                                     availableBytes = availableBytes,
                                     declaredSizeBytes = -1L,
@@ -626,6 +710,7 @@ internal object UriStagingImporter {
                     if (totalBytes > enforcedFileLimit || totalBytes > remainingBatchBudget) {
                         throw LimitExceededException("exceeded_size_cap")
                     }
+                    reserveThrough(totalBytes)
                     digest.update(buffer, 0, read)
                     out.write(buffer, 0, read)
                 }
@@ -633,7 +718,6 @@ internal object UriStagingImporter {
             }
 
             if (totalBytes <= 0L) {
-                destFile.delete()
                 warnings.add("跳过空文件: $safeName")
                 return null
             }
@@ -642,20 +726,17 @@ internal object UriStagingImporter {
             val magic = StagingSecurityPolicy.detectMagic(headSlice, destFile.name)
             if (isModMode) {
                 if (magic != "zip") {
-                    destFile.delete()
                     warnings.add("不是有效的 .zip 压缩包：$safeName")
                     return null
                 }
                 val zipErr = StagingSecurityPolicy.validateModZipArchiveSafety(destFile)
                 if (zipErr != null) {
-                    destFile.delete()
                     warnings.add("${StagingSecurityPolicy.formatStagingErrorReason(zipErr, mode)}：$safeName")
                     return null
                 }
             } else if (magic == "zip") {
                 val zipErr = StagingSecurityPolicy.validateZipArchiveSafety(destFile)
                 if (zipErr != null) {
-                    destFile.delete()
                     warnings.add("${StagingSecurityPolicy.formatStagingErrorReason(zipErr, mode)}：$safeName")
                     return null
                 }
@@ -668,28 +749,30 @@ internal object UriStagingImporter {
                 detectedMagic = magic,
                 sizeBytes = totalBytes,
                 sha256 = shaHex,
-            )
+            ).also { accepted = true }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: StagingQuotaExceededException) {
+            warnings.add("文件 $safeName 超出暂存空间限制")
+            return null
         } catch (e: InvalidModZipException) {
-            destFile.delete()
             warnings.add(e.message ?: "不是有效的 .zip 压缩包：$safeName")
             return null
         } catch (e: InsufficientSpaceException) {
-            destFile.delete()
             warnings.add(e.message ?: "可用存储空间不足：$safeName")
             return null
         } catch (_: LimitExceededException) {
-            destFile.delete()
             val limitMsg = if (isModMode) "文件超过 $maxMiB MiB 上限：$safeName" else "文件 $safeName 超过 256 MiB / 32 MiB 大小限制，已中止并清理半成品"
             warnings.add(limitMsg)
             return null
-        } catch (e: Exception) {
-            destFile.delete()
-            Log.w(TAG, "Failed staging URI $safeName", e)
+        } catch (_: Exception) {
+            runCatching { Log.w(TAG, "Failed staging URI") }
             warnings.add("拷贝文件失败，已清理半成品: $safeName")
             return null
         } finally {
-            runCatching { inputStream.close() }
-            afdToClose?.let { runCatching { it.close() } }
+            if (!accepted && destFile.exists() && !destFile.delete()) {
+                throw IOException("Failed to remove partial staging file")
+            }
         }
     }
 
@@ -758,6 +841,7 @@ internal object UriStagingImporter {
         return roots
     }
 
+    private class StagingQuotaExceededException : Exception()
     private class LimitExceededException(message: String) : Exception(message)
     private class InvalidModZipException(message: String) : Exception(message)
     private class InsufficientSpaceException(message: String) : Exception(message)
