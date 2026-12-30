@@ -4,6 +4,8 @@ using System.IO;
 using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 using Lwsmf.Core;
 using Xunit;
 using static Lwsmf.Core.Tests.AuditTestFixtures;
@@ -41,6 +43,105 @@ public sealed class ProgramLoaderModCacheTests
       ]
     }
     """;
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task InvalidatedParseCannotRepopulateTheArtifactCache(bool deferred, bool metadataOnly)
+    {
+        string dir = CreateTempDir("artifact_publish");
+        string path = Path.Combine(dir, "programs.json");
+        using var release = new ManualResetEventSlim();
+        var parsed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timeout = TimeSpan.FromSeconds(10);
+        ProgramLoader.ClearCache();
+        ProgramLoader.ClearModOverlay();
+        File.WriteAllText(path, SampleProgramsJson);
+        DateTime stamp = File.GetLastWriteTimeUtc(path);
+        ProgramLoader.BeforeArtifactPublish = _ =>
+        {
+            parsed.SetResult();
+            Assert.True(release.Wait(timeout));
+        };
+        var old = Task.Run(() => deferred ? ProgramLoader.PreloadCommonEventsForBoot(path) : ProgramLoader.LoadCommonEvents(path));
+        try
+        {
+            await parsed.Task.WaitAsync(timeout);
+            if (!metadataOnly) ProgramLoader.ClearCache();
+            File.WriteAllText(path, SampleProgramsJson.Replace("Boot", "Next"));
+            File.SetLastWriteTimeUtc(path, metadataOnly ? stamp.AddMinutes(1) : stamp);
+            ProgramLoader.BeforeArtifactPublish = null;
+            release.Set();
+            Assert.Equal("Boot", (await old.WaitAsync(timeout))[1].Title);
+            Assert.Equal(0, ProgramLoader.CachedArtifactCount);
+            Assert.Equal("Next", ProgramLoader.LoadCommonEvents(path)[1].Title);
+            Assert.Equal(1, ProgramLoader.CachedArtifactCount);
+        }
+        finally
+        {
+            release.Set();
+            ProgramLoader.BeforeArtifactPublish = null;
+            await old.WaitAsync(timeout);
+            ProgramLoader.ClearCache();
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SupersededLoadCannotJoinOrRemoveTheReplacement(bool clear)
+    {
+        string dir = CreateTempDir("artifact_owner");
+        string path = Path.Combine(dir, "programs.json");
+        ProgramLoader.ClearModOverlay();
+        ProgramLoader.ClearCache();
+        File.WriteAllText(path, SampleProgramsJson);
+        DateTime stamp = File.GetLastWriteTimeUtc(path);
+        using var releaseOld = new ManualResetEventSlim();
+        using var releaseNew = new ManualResetEventSlim();
+        var oldParsed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var newParsed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timeout = TimeSpan.FromSeconds(10);
+        int parses = 0;
+        ProgramLoader.BeforeArtifactPublish = _ =>
+        {
+            bool first = Interlocked.Increment(ref parses) == 1;
+            (first ? oldParsed : newParsed).SetResult();
+            Assert.True((first ? releaseOld : releaseNew).Wait(timeout));
+        };
+        var old = Task.Run(() => ProgramLoader.LoadSingleCommonEvent(path, 1));
+        Task<Program?>? fresh = null;
+        try
+        {
+            await oldParsed.Task.WaitAsync(timeout);
+            if (clear) ProgramLoader.ClearCache();
+            File.WriteAllText(path, SampleProgramsJson.Replace("Boot", "Next"));
+            File.SetLastWriteTimeUtc(path, clear ? stamp : stamp.AddMinutes(1));
+            fresh = Task.Run(() => ProgramLoader.LoadSingleCommonEvent(path, 1));
+            await newParsed.Task.WaitAsync(timeout);
+            releaseOld.Set();
+            Assert.Equal("Boot", (await old.WaitAsync(timeout))?.Title);
+            Assert.Equal(0, ProgramLoader.CachedArtifactCount);
+            releaseNew.Set();
+            Program? replacement = await fresh.WaitAsync(timeout);
+            Assert.Equal("Next", replacement?.Title);
+            Assert.Equal(1, ProgramLoader.CachedArtifactCount);
+            Assert.Same(replacement, ProgramLoader.LoadSingleCommonEvent(path, 1));
+            Assert.Equal(2, parses);
+        }
+        finally
+        {
+            releaseOld.Set();
+            releaseNew.Set();
+            ProgramLoader.BeforeArtifactPublish = null;
+            await old.WaitAsync(timeout);
+            if (fresh != null) await fresh.WaitAsync(timeout);
+            ProgramLoader.ClearCache();
+            Directory.Delete(dir, recursive: true);
+        }
+    }
 
     [Fact]
     public void GetBaseMapIdsByFileName_ReadsMapTilesWithoutPopulatingProgramOrTileCaches()

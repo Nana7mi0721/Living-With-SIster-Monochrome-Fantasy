@@ -15,17 +15,11 @@ public sealed class Variables
     private readonly List<int> _sysNums = new();
     private readonly List<string> _sysStrings = new();
     private long _stringChars;
+    private long _selfStringChars;
 
     public long TotalStringChars => _stringChars;
-
-    internal string ClampForExternalBudget(long externalChars, int oldLen, string? value)
-    {
-        string safe = value ?? "";
-        long remaining = MaxTotalStringChars - (_stringChars + externalChars) + oldLen;
-        if (remaining <= 0)
-            return "";
-        return safe.Length <= remaining ? safe : safe.Substring(0, (int)remaining);
-    }
+    internal long RemainingStringChars => MaxTotalStringChars - _stringChars - _selfStringChars;
+    internal void AdjustSelfStringChars(long delta) => _selfStringChars += delta;
 
     public int Get(int index) => index >= 0 && index < _nums.Count ? _nums[index] : 0;
 
@@ -72,16 +66,15 @@ public sealed class Variables
     public void Restore(List<int>? nums, List<string>? strings, List<int>? sysNums, List<string>? sysStrings)
     {
         RestoreInts(_nums, nums);
-        _stringChars = 0;
-        _stringChars += RestoreStrings(_strings, strings, MaxTotalStringChars);
+        _stringChars = RestoreStrings(_strings, strings, MaxTotalStringChars - _selfStringChars);
         RestoreInts(_sysNums, sysNums);
-        _stringChars += RestoreStrings(_sysStrings, sysStrings, Math.Max(0L, MaxTotalStringChars - _stringChars));
+        _stringChars += RestoreStrings(_sysStrings, sysStrings, RemainingStringChars);
     }
 
     private string ClampForWrite(int oldLen, string? value)
     {
         string safe = value ?? "";
-        long remaining = MaxTotalStringChars - _stringChars + oldLen;
+        long remaining = RemainingStringChars + oldLen;
         if (remaining <= 0)
             return "";
         return safe.Length <= remaining ? safe : safe.Substring(0, (int)remaining);
@@ -147,8 +140,37 @@ public sealed class SelfVars
     private bool _ownsNums;
     private bool _ownsStrings;
     private long _stringChars;
+    private Variables? _budget;
 
     public long TotalStringChars => _stringChars;
+    private long Remaining => _budget?.RemainingStringChars ?? Variables.MaxTotalStringChars - _stringChars;
+    internal bool IsAttached => _budget != null;
+
+    // Each live or persisted bank consumes its logical length even when the arrays are shared.
+    internal void Attach(Variables budget)
+    {
+        if (IsAttached) throw new InvalidOperationException("Self bank already belongs to a VM.");
+        _budget = budget;
+        if (_stringChars <= budget.RemainingStringChars)
+            budget.AdjustSelfStringChars(_stringChars);
+        else
+        {
+            _stringChars = 0;
+            RestoreStrings(_strings);
+        }
+    }
+
+    internal void Detach()
+    {
+        _budget!.AdjustSelfStringChars(-_stringChars);
+        _budget = null;
+    }
+
+    private void SetStringChars(long count)
+    {
+        _budget?.AdjustSelfStringChars(count - _stringChars);
+        _stringChars = count;
+    }
 
     public int Get(int index) => (uint)index < TotalSlots ? _nums[index] : 0;
 
@@ -171,7 +193,7 @@ public sealed class SelfVars
         string old = _strings[index];
         value ??= "";
         if (value == old) return;
-        int remaining = (int)(Variables.MaxTotalStringChars - _stringChars + old.Length);
+        int remaining = (int)(Remaining + old.Length);
         if (value.Length > remaining)
         {
             if (value.AsSpan(0, remaining).SequenceEqual(old)) return;
@@ -183,7 +205,7 @@ public sealed class SelfVars
             _ownsStrings = true;
         }
         _strings[index] = value;
-        _stringChars += value.Length - old.Length;
+        SetStringChars(_stringChars + value.Length - old.Length);
     }
 
     /// <summary>Both owners must detach the affected bank before changing a shared slot.</summary>
@@ -191,10 +213,15 @@ public sealed class SelfVars
     {
         if (ReferenceEquals(this, other)) return;
         _nums = other._nums;
-        _strings = other._strings;
         _ownsNums = other._ownsNums = false;
+        if (other._stringChars > Remaining + _stringChars)
+        {
+            RestoreStrings(other._strings);
+            return;
+        }
+        _strings = other._strings;
         _ownsStrings = other._ownsStrings = false;
-        _stringChars = other._stringChars;
+        SetStringChars(other._stringChars);
     }
 
     public int[] SnapshotNums() => (int[])_nums.Clone();
@@ -207,20 +234,24 @@ public sealed class SelfVars
     public void Restore(int[]? nums, string[]? strings)
     {
         _nums = EmptyNums;
-        _strings = EmptyStrings;
-        _ownsNums = _ownsStrings = false;
-        _stringChars = 0;
+        _ownsNums = false;
         if (nums != null)
         {
             int n = Math.Min(nums.Length, TotalSlots);
             for (int i = 0; i < n; i++) Set(i, nums[i]);
         }
-        if (strings != null)
-        {
-            int n = Math.Min(strings.Length, TotalSlots);
-            for (int i = 0; i < n && _stringChars < Variables.MaxTotalStringChars; i++)
-                SetStr(i, strings[i]);
-        }
+        RestoreStrings(strings);
+    }
+
+    private void RestoreStrings(string[]? strings)
+    {
+        _strings = EmptyStrings;
+        _ownsStrings = false;
+        SetStringChars(0);
+        if (strings == null) return;
+        int n = Math.Min(strings.Length, TotalSlots);
+        for (int i = 0; i < n && Remaining > 0; i++)
+            SetStr(i, strings[i]);
     }
 
     public SelfVars Clone()

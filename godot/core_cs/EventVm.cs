@@ -1,5 +1,7 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 
 namespace Lwsmf.Core;
 
@@ -51,8 +53,6 @@ public sealed class VmVariables
     }
 
     public long TotalStringChars => _values.TotalStringChars;
-    internal string ClampForExternalBudget(long externalChars, int oldLen, string? value) =>
-        _values.ClampForExternalBudget(externalChars, oldLen, value);
     public string GetStr(int index) => _values.GetStr(index);
     public string GetSysStr(int index) => _values.GetSysStr(index);
     public void SetStr(int index, string value) => _values.SetStr(index, value);
@@ -90,9 +90,70 @@ public sealed class VmVariables
     }
 }
 
+/// <summary>Only the VM may change membership, since each coroutine owns a budgeted bank.</summary>
+public sealed class VmInstances : IReadOnlyList<Instance>
+{
+    private readonly List<Instance> _items;
+    internal VmInstances(List<Instance> items) => _items = items;
+    public Instance this[int index] => _items[index];
+    public int Count => _items.Count;
+    public Instance? Find(Predicate<Instance> match) => _items.Find(match);
+    public bool Exists(Predicate<Instance> match) => _items.Exists(match);
+    public Instance[] ToArray() => _items.ToArray();
+    public List<Instance>.Enumerator GetEnumerator() => _items.GetEnumerator();
+    IEnumerator<Instance> IEnumerable<Instance>.GetEnumerator() => GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+}
+
+public sealed class CommonSelfBanks : IReadOnlyDictionary<int, SelfVars>
+{
+    private readonly Variables _budget;
+    private readonly Dictionary<int, SelfVars> _banks = new();
+
+    internal CommonSelfBanks(Variables budget) => _budget = budget;
+    public int Count => _banks.Count;
+    public IEnumerable<int> Keys => _banks.Keys;
+    public IEnumerable<SelfVars> Values => _banks.Values;
+    public bool ContainsKey(int id) => _banks.ContainsKey(id);
+    public bool TryGetValue(int id, [MaybeNullWhen(false)] out SelfVars bank) => _banks.TryGetValue(id, out bank);
+    public Dictionary<int, SelfVars>.Enumerator GetEnumerator() => _banks.GetEnumerator();
+    IEnumerator<KeyValuePair<int, SelfVars>> IEnumerable<KeyValuePair<int, SelfVars>>.GetEnumerator() => GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
+    public SelfVars this[int id]
+    {
+        get => _banks[id];
+        set
+        {
+            if (_banks.TryGetValue(id, out var previous))
+            {
+                if (ReferenceEquals(value, previous)) return;
+                previous.Detach();
+            }
+            var bank = value.IsAttached ? value.Clone() : value;
+            bank.Attach(_budget);
+            _banks[id] = bank;
+        }
+    }
+
+    public bool Remove(int id)
+    {
+        if (!_banks.Remove(id, out var bank)) return false;
+        bank.Detach();
+        return true;
+    }
+
+    public void Clear()
+    {
+        foreach (var bank in _banks.Values) bank.Detach();
+        _banks.Clear();
+    }
+}
+
 public sealed partial class EventVm
 {
     public VmVariables Vars { get; }
+    public long TotalStringChars => Variables.MaxTotalStringChars - Vars.RawReadOnly.RemainingStringChars;
     private ulong _stateVersion;
     public ulong StateVersion
     {
@@ -104,12 +165,13 @@ public sealed partial class EventVm
     }
     internal void InvalidateAutoEvents() => _stateVersion++;
     public WolfRng Rng { get; } = WolfRng.FromEnvironment();
-    public List<Instance> Instances { get; } = new();
+    private readonly List<Instance> _instances = new();
+    public VmInstances Instances { get; }
     public ProgramDictionary Programs { get; } = new();
     public ulong Frame { get; private set; }
     public IHost Host { get; set; } = new NullHost();
     /// <summary>Persistent CSelf bank per common event (exec.rs common_self).</summary>
-    public Dictionary<int, SelfVars> CommonSelf { get; } = new();
+    public CommonSelfBanks CommonSelf { get; }
     public const int MaxInstances = 4096;
     public int UnhandledOpcodeCount { get; private set; }
     public int RejectedSpawnCount { get; private set; }
@@ -280,7 +342,8 @@ public sealed partial class EventVm
             throw new InvalidOperationException(
                 $"Cannot restore instance {inst.Id}: instance limit ({MaxInstances}) reached.");
         }
-        Instances.Add(inst);
+        inst.Self.Attach(Vars.RawReadOnly);
+        _instances.Add(inst);
         InvalidateAutoEvents();
         if (inst.IsCommonEvent && inst.EventId == GameSpecificPatches.SaveUiCommonEventId) _saveUi131Count++;
         if (inst.Id >= _nextInstanceId) _nextInstanceId = inst.Id + 1;
@@ -320,13 +383,14 @@ public sealed partial class EventVm
             ReturnTo = returnTo,
             SelfPolicy = selfPolicy
         };
+        inst.Self.Attach(Vars.RawReadOnly);
         if (selfPolicy != SelfBankPolicy.Ephemeral
             && program.SelfBase == Program.CommonSelfBase
             && CommonSelf.TryGetValue(program.Id, out var bank))
         {
             inst.Self.CopyFrom(bank);
         }
-        Instances.Add(inst);
+        _instances.Add(inst);
         InvalidateAutoEvents();
         if (inst.IsCommonEvent && program.Id == GameSpecificPatches.SaveUiCommonEventId) _saveUi131Count++;
         return inst;
@@ -413,8 +477,10 @@ public sealed partial class EventVm
 
     /// <summary>Fold a stopped/finished bank back by <see cref="SelfBankPolicy"/>;
     /// a running instance never sees another instance's writes.</summary>
-    private void PersistCommonSelf(Instance inst, bool isForcedStop)
+    private void ReleaseSelf(Instance inst, bool isForcedStop)
     {
+        // Transfer capacity before copying into the persisted slot, even at the ceiling.
+        inst.Self.Detach();
         if (inst.Program.SelfBase != Program.CommonSelfBase) return;
         if (inst.SelfPolicy == SelfBankPolicy.Ephemeral) return;
         if (isForcedStop && inst.SelfPolicy == SelfBankPolicy.PersistentOnFinishOnly) return;
@@ -479,6 +545,8 @@ public sealed partial class EventVm
     public EventVm()
     {
         Vars = new VmVariables(this);
+        Instances = new VmInstances(_instances);
+        CommonSelf = new CommonSelfBanks(Vars.RawReadOnly);
         _readDbTextDelegate = ReadDbText;
     }
 
@@ -714,7 +782,7 @@ public sealed partial class EventVm
         for (int i = 0; i < Instances.Count; i++)
         {
             var other = Instances[i];
-            if (_stopDoomed.Contains(other.Id)) PersistCommonSelf(other, isForcedStop: true);
+            if (_stopDoomed.Contains(other.Id)) ReleaseSelf(other, isForcedStop: true);
         }
         for (int i = Instances.Count - 1; i >= 0; i--)
         {
@@ -744,7 +812,7 @@ public sealed partial class EventVm
 
     private void RemoveInstanceAt(int index)
     {
-        Instances.RemoveAt(index);
+        _instances.RemoveAt(index);
         InvalidateAutoEvents();
         if (_iterIndex >= 0 && index <= _iterIndex)
             _iterIndex--;
@@ -766,7 +834,8 @@ public sealed partial class EventVm
         _autoKeysDelivered.Clear();
         _runCursor = 0;
         _saveUi131Count = 0;
-        Instances.Clear();
+        foreach (var inst in _instances) inst.Self.Detach();
+        _instances.Clear();
         InvalidateAutoEvents();
         if (_iterIndex >= 0) _iterIndex = -1;
         if (_iterStart >= 0) _iterStart = 0;
@@ -882,7 +951,7 @@ public sealed partial class EventVm
                 }
 
                 // exec.rs reap_finished: capture the bank before dropping it.
-                PersistCommonSelf(inst, isForcedStop: false);
+                ReleaseSelf(inst, isForcedStop: false);
                 _enteredInstanceIds.Remove(inst.Id);
                 _autoKeysDelivered.Remove(inst.Id);
 

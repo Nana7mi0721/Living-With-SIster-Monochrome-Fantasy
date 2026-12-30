@@ -37,21 +37,34 @@ public static partial class ProgramLoader
 
     private static readonly Dictionary<string, CachedPrograms> Artifacts =
         new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-    private static readonly Dictionary<string, Task<CachedPrograms?>> InFlightFullLoads =
-        new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+    private sealed class ArtifactLoad(long generation, long length, DateTime writeTimeUtc, bool deferred)
+    {
+        public readonly long Generation = generation;
+        public readonly long Length = length;
+        public readonly DateTime WriteTimeUtc = writeTimeUtc;
+        public readonly bool Deferred = deferred;
+        public readonly TaskCompletionSource<CachedPrograms?> Completion =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private static readonly Dictionary<string, ArtifactLoad> InFlight = new(Artifacts.Comparer);
     private static readonly object CacheLock = new();
+    private static long _cacheGeneration;
     private static long _cacheAccessSequence;
     private static ModProgramOverlay? _modOverlay;
+    internal static Action<string>? BeforeArtifactPublish { get; set; }
 
     public static void SetModOverlay(ModProgramOverlay? overlay)
     {
-        lock (CacheLock) _modOverlay = overlay;
+        lock (CacheLock)
+        {
+            if (ReferenceEquals(_modOverlay, overlay)) return;
+            _modOverlay = overlay;
+            InvalidateLoadsLocked();
+        }
     }
 
-    public static void ClearModOverlay()
-    {
-        lock (CacheLock) _modOverlay = null;
-    }
+    public static void ClearModOverlay() => SetModOverlay(null);
 
     public static string ActiveModProfileHash
     {
@@ -90,8 +103,8 @@ public static partial class ProgramLoader
 
             long fileLength = info.Length;
             DateTime writeTimeUtc = info.LastWriteTimeUtc;
-            Task<CachedPrograms?>? sharedTask = null;
-            TaskCompletionSource<CachedPrograms?>? ownedTcs = null;
+            ArtifactLoad load;
+            bool join;
 
             lock (CacheLock)
             {
@@ -110,67 +123,57 @@ public static partial class ProgramLoader
                         Artifacts.Remove(key);
                     }
                 }
-                if (!deferNonTitleMaps)
+                if (InFlight.TryGetValue(key, out var pending)
+                    && pending.Generation == _cacheGeneration && pending.Length == fileLength
+                    && pending.WriteTimeUtc == writeTimeUtc && (deferNonTitleMaps || !pending.Deferred))
                 {
-                    if (InFlightFullLoads.TryGetValue(key, out sharedTask))
-                    {
-                        // Join the single in-flight full parse instead of decompressing programs.json twice.
-                    }
-                    else
-                    {
-                        ownedTcs = new TaskCompletionSource<CachedPrograms?>(TaskCreationOptions.RunContinuationsAsynchronously);
-                        InFlightFullLoads[key] = ownedTcs.Task;
-                    }
+                    load = pending;
+                    join = true;
+                }
+                else
+                {
+                    load = new ArtifactLoad(_cacheGeneration, fileLength, writeTimeUtc, deferNonTitleMaps);
+                    InFlight[key] = load;
+                    join = false;
                 }
             }
 
-            if (sharedTask != null)
-            {
-                return sharedTask.GetAwaiter().GetResult();
-            }
+            if (join) return load.Completion.Task.GetAwaiter().GetResult();
 
+            CachedPrograms? parsed = null;
             try
             {
-                CachedPrograms? parsed = ParseArtifactFromDisk(key, jsonPath, fileLength, writeTimeUtc, deferNonTitleMaps);
-                if (parsed != null)
+                parsed = ParseArtifactFromDisk(key, jsonPath, fileLength, writeTimeUtc, deferNonTitleMaps);
+                if (parsed == null) return null;
+                BeforeArtifactPublish?.Invoke(key);
+                info.Refresh();
+                lock (CacheLock)
                 {
-                    lock (CacheLock)
+                    if (!OwnsLoadLocked(key, load) || !info.Exists
+                        || info.Length != load.Length || info.LastWriteTimeUtc != load.WriteTimeUtc)
+                        return parsed;
+                    if (Artifacts.TryGetValue(key, out CachedPrograms? existing)
+                        && existing.Length == fileLength && existing.WriteTimeUtc == writeTimeUtc)
                     {
-                        if (Artifacts.TryGetValue(key, out CachedPrograms? existing)
-                            && existing.Length == fileLength && existing.WriteTimeUtc == writeTimeUtc)
-                        {
-                            // Only promote deferred maps. The VM already holds the published common programs.
-                            if (existing.HasDeferredMaps && !parsed.HasDeferredMaps)
-                                parsed.CommonEvents = existing.CommonEvents;
-                            else
-                                parsed = existing;
-                        }
-                        EvictArtifactsIfNeededLocked(key);
-                        parsed.LastAccessSeq = ++_cacheAccessSequence;
-                        Artifacts[key] = parsed;
+                        // Only promote deferred maps. The VM already holds the published common programs.
+                        if (existing.HasDeferredMaps && !parsed.HasDeferredMaps)
+                            parsed.CommonEvents = existing.CommonEvents;
+                        else
+                            parsed = existing;
                     }
+                    EvictArtifactsIfNeededLocked(key);
+                    parsed.LastAccessSeq = ++_cacheAccessSequence;
+                    Artifacts[key] = parsed;
                 }
-                ownedTcs?.TrySetResult(parsed);
                 return parsed;
-            }
-            catch
-            {
-                ownedTcs?.TrySetResult(null);
-                throw;
             }
             finally
             {
-                if (ownedTcs != null)
+                lock (CacheLock)
                 {
-                    lock (CacheLock)
-                    {
-                        if (InFlightFullLoads.TryGetValue(key, out Task<CachedPrograms?>? current)
-                            && ReferenceEquals(current, ownedTcs.Task))
-                        {
-                            InFlightFullLoads.Remove(key);
-                        }
-                    }
+                    if (OwnsLoadLocked(key, load)) InFlight.Remove(key);
                 }
+                load.Completion.TrySetResult(parsed);
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException
@@ -180,6 +183,15 @@ public static partial class ProgramLoader
             Console.Error.WriteLine($"[ProgramLoader] failed to read {SafeLogFileName(jsonPath, "programs.json")}: {ex.GetType().Name}");
             return null;
         }
+    }
+
+    private static bool OwnsLoadLocked(string key, ArtifactLoad load) =>
+        load.Generation == _cacheGeneration && InFlight.GetValueOrDefault(key) == load;
+
+    private static void InvalidateLoadsLocked()
+    {
+        _cacheGeneration++;
+        InFlight.Clear();
     }
 
     private static CachedPrograms? ParseArtifactFromDisk(
@@ -287,7 +299,7 @@ public static partial class ProgramLoader
         lock (CacheLock)
         {
             Artifacts.Clear();
-            InFlightFullLoads.Clear();
+            InvalidateLoadsLocked();
             _cacheAccessSequence = 0;
         }
     }

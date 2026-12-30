@@ -127,24 +127,61 @@ public sealed class AutoEvents
         return new AutoEvents(events);
     }
 
+    // A VM step can raise a gate after the last scheduler sync of the saved frame.
+    internal List<int>? SnapshotPendingAutoEvents(EventVm vm)
+    {
+        List<int>? pending = null;
+        foreach (var ev in _events)
+        {
+            if (!_latched.GetValueOrDefault(ev.Id) && ConditionMet(ev.Operator, ConditionValue(vm, ev.Variable), ev.Value))
+                (pending ??= new()).Add(ev.Id);
+        }
+        return pending;
+    }
+
+    internal void RestoreAfterLoad(EventVm vm, IReadOnlyList<int>? pendingAutoEvents)
+    {
+        if (pendingAutoEvents == null || pendingAutoEvents.Count == 0)
+        {
+            PrimeLatched(vm);
+            return;
+        }
+        if (Enabled) SeedLatches(vm, new HashSet<int>(pendingAutoEvents));
+    }
+
     /// <summary>Seed the latched state after a load, rebind restored parallel instances, then replay HUD painters once.</summary>
     public void PrimeLatched(EventVm vm)
     {
         if (!Enabled) return;
+        SeedLatches(vm, null);
+        Sync(vm);
+    }
+
+    private void SeedLatches(EventVm vm, HashSet<int>? pending)
+    {
         RebindRunning(vm);
         CollectInstanceIndex(vm);
         _suppressedUntilFalse.Clear();
         foreach (var ev in _events)
         {
+            if (pending != null && pending.Contains(ev.Id))
+            {
+                _latched[ev.Id] = false;
+                continue;
+            }
             bool now = ConditionMet(ev.Operator, ConditionValue(vm, ev.Variable), ev.Value);
             _latched[ev.Id] = now;
-            if (!ev.ResumeOnLoad && !IsLiveLoadResumeExempt(vm, ev.Id)
-                && now && !_liveEventIds.Contains(ev.Id))
+            if (!now || _liveEventIds.Contains(ev.Id)) continue;
+            if (!ev.ResumeOnLoad && !IsLiveLoadResumeExempt(vm, ev.Id))
             {
                 _suppressedUntilFalse.Add(ev.Id);
             }
+            else if (pending != null && ev.ResumeOnLoad)
+            {
+                // A full sync here would consume pending edges before the next frame.
+                TryStart(vm, ev.Id);
+            }
         }
-        Sync(vm);
     }
 
     /// <summary>Rebuild the active parallel instance index from live VM coroutines (e.g. after save restore).</summary>
@@ -222,16 +259,7 @@ public sealed class AutoEvents
             }
             if (shouldStart)
             {
-                var inst = vm.CreateInstance(ev.Id);
-                if (inst != null)
-                {
-                    inst.IsParallel = true;
-                    _running[ev.Id] = inst.Id;
-                    _liveInstanceIds.Add(inst.Id);
-                    _starts[ev.Id] = StartsFor(ev.Id) + 1;
-                    started++;
-                    TraceStart(ev.Id, inst.Id);
-                }
+                if (TryStart(vm, ev.Id)) started++;
             }
             else if (!now)
             {
@@ -282,6 +310,18 @@ public sealed class AutoEvents
             _syncedRunning = running;
         }
         return new AutoSyncReport { Started = started, Stopped = stopped, Running = running };
+    }
+
+    private bool TryStart(EventVm vm, int eventId)
+    {
+        var inst = vm.CreateInstance(eventId);
+        if (inst == null) return false;
+        inst.IsParallel = true;
+        _running[eventId] = inst.Id;
+        _liveInstanceIds.Add(inst.Id);
+        _starts[eventId] = StartsFor(eventId) + 1;
+        TraceStart(eventId, inst.Id);
+        return true;
     }
 
     private bool CollectInstanceIndex(EventVm vm)

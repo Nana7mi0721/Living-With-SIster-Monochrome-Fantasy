@@ -657,6 +657,7 @@ public sealed class GameSession
             PlayFrames = Frames,
             MapId = _map.Id,
             MapFile = _map.File,
+            PendingAutoEvents = EnsureAutoEvents().SnapshotPendingAutoEvents(_vm.Vm),
             LeaderX = _leaderX,
             LeaderY = _leaderY,
             Facing = _facing,
@@ -1286,7 +1287,7 @@ public sealed class GameSession
         }
 
         // Resolve deferred programs before replacing the live VM, even when no rollback is available.
-        MapDefinition? resolvedMap = ResolveMapDefinition(state.MapId);
+        MapDefinition? resolvedMap = ResolveSavedMap(state);
         if (resolvedMap == null) return RejectLoad($"map {state.MapId} missing from programs.json");
         if (!SaveCodec.ValidateLoadShape(state)) return RejectLoad($"{slotLabel} has an unusable save structure");
         try
@@ -1427,6 +1428,7 @@ public sealed class GameSession
         _facing = state.Facing is >= 0 and <= 3 or 4 or 6 or 8 ? state.Facing : 2;
         SaveMigrator.ApplyRetailPostLoadTriggerIfNeeded(state, audit);
         SaveMigrator.InspectSuspiciousLocks(state.Vars, audit);
+        _vm.Vm.CommonSelf.Clear();
         _vm.Vm.Vars.Restore(state.Vars, state.StrVars, state.SysVars, state.SysStrVars);
         if (!isRollback && ReseedRngOnLoad && !DeterministicRng)
         {
@@ -1443,7 +1445,6 @@ public sealed class GameSession
             _vm.Vm.Rng.RestoreState(state.RngState, state.RngEventState, state.RngEventSeed, state.RngDraws);
         }
         _vm.RestoreDbOverlays(state.DbOverlays);
-        _vm.Vm.CommonSelf.Clear();
         foreach (var saved in state.CommonSelf)
         {
             var bank = new SelfVars();
@@ -1462,7 +1463,9 @@ public sealed class GameSession
         long emStart = ProfileEnabled ? Stopwatch.GetTimestamp() : 0;
         EnterMap(state.MapId, selfVars, state, skipEventId: null, audit: audit, preResolvedMap: preResolvedMap);
         if (ProfileEnabled) _lastEnterMapTicks = Stopwatch.GetTimestamp() - emStart;
-        EnsureAutoEvents().PrimeLatched(_vm.Vm);
+        bool isNative = string.IsNullOrEmpty(state.SourceFormat)
+            || string.Equals(state.SourceFormat, SaveFormatIds.NativeJson, StringComparison.Ordinal);
+        EnsureAutoEvents().RestoreAfterLoad(_vm.Vm, isNative ? state.PendingAutoEvents : null);
         if (SaveMigrator.NeedsLateNightHudRefresh(state) && _vm.Vm.GetProgram(331) != null)
         {
             _vm.Vm.CreateInstance(331);
@@ -1496,6 +1499,11 @@ public sealed class GameSession
             _view.SetStatus($"{failurePrefix}: kept map {rollback.MapId} at {rollback.LeaderX},{rollback.LeaderY}");
         }
     }
+
+    private MapDefinition? ResolveSavedMap(SaveState state) =>
+        ProgramLoader.LoadMap(_dataPath, "", state.MapId)
+        ?? (state.MapFile.Length > 0 ? ProgramLoader.LoadMap(_dataPath, state.MapFile) : null)
+        ?? ResolveMapDefinition(state.MapId);
 
     /// <summary>Resolve a SystemDB map row or artifact id into its MapDefinition.</summary>
     private MapDefinition? ResolveMapDefinition(int mapRowId)
@@ -1645,6 +1653,7 @@ public sealed class GameSession
             SaveMigrator.ApplyRetailPostLoadVars(numbers, audit);
             SaveMigrator.InspectSuspiciousLocks(numbers, audit);
             List<int> sysVars = RetailSaveTransfer.BuildRetailSysVarsList(data);
+            _vm.Vm.CommonSelf.Clear();
             _vm.Vm.Vars.Restore(numbers, data.StringVars, sysVars, null);
             _vm.Vm.Rng.RestoreState(WolfRng.DefaultSeed, WolfRng.EventSeedDefault, WolfRng.EventSeedDefault, 0UL);
             if (ReseedRngOnLoad && !DeterministicRng)
@@ -1652,7 +1661,6 @@ public sealed class GameSession
                 _vm.Vm.Rng.ReseedEventFromClock();
             }
 
-            _vm.Vm.CommonSelf.Clear();
             foreach (KeyValuePair<int, SelfVars> bank in RetailSaveTransfer.BuildCommonSelfFromRetail(data))
             {
                 _vm.Vm.CommonSelf[bank.Key] = bank.Value;
@@ -1777,12 +1785,12 @@ public sealed class GameSession
         List<int> savedSysNums = _vm.Vm.Vars.SnapshotSysNums();
         List<string> savedSysStrings = _vm.Vm.Vars.SnapshotSysStrings();
         _vm.ResetSessionState();
+        _vm.Vm.CommonSelf.Clear();
         _vm.Vm.Vars.Restore(savedNums, savedStrings, savedSysNums, savedSysStrings);
         if (!ScriptedInput) _saveStore.SyncPersistentSystemVarsFromDisk();
         ResetTransientSessionState();
         // AutoEvents is session-scoped; re-arming here would replay event 38 and shift IDs.
         _vm.ResetDiagnostics();
-        _vm.Vm.CommonSelf.Clear();
         _vm.Map = null;
         _mapRuntime = null;
         _map = null;
@@ -2012,7 +2020,7 @@ public sealed class GameSession
     {
         // Opcode 130 carries a SystemDB row, not the artifact map id; resolve the file first
         // so a missing destination leaves the live VM, dialogue, and map state untouched.
-        MapDefinition? resolvedMap = preResolvedMap ?? ResolveMapDefinition(mapId);
+        MapDefinition? resolvedMap = preResolvedMap ?? (restore == null ? ResolveMapDefinition(mapId) : ResolveSavedMap(restore));
         if (resolvedMap == null)
         {
             _view.SetStatus($"map {mapId} missing from programs.json");

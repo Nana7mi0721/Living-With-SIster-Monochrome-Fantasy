@@ -144,18 +144,6 @@ public sealed partial class EventVm
     {
         value = ClampStringLength(value ?? "");
         var magic = Magic.Decode(raw);
-        if (value.Length > 0)
-        {
-            long selfChars = SumUniqueSelfStringChars(inst);
-            int oldLen = magic.Kind switch
-            {
-                MagicKind.StrVar => Vars.GetStr((int)magic.Index).Length,
-                MagicKind.SelfVar => inst.Self.GetStr((int)magic.Index).Length,
-                MagicKind.SysVar => Vars.GetSysStr(magic.IsSysStr ? (int)(magic.Index - Magic.SysStrOffset) : (int)magic.Index).Length,
-                _ => 0
-            };
-            value = Vars.ClampForExternalBudget(selfChars, oldLen, value);
-        }
         switch (magic.Kind)
         {
             case MagicKind.StrVar:
@@ -168,18 +156,6 @@ public sealed partial class EventVm
                 Vars.SetSysStr(magic.IsSysStr ? (int)(magic.Index - Magic.SysStrOffset) : (int)magic.Index, value);
                 break;
         }
-    }
-
-    private long SumUniqueSelfStringChars(Instance current)
-    {
-        long total = current.Self.TotalStringChars;
-        for (int i = 0; i < Instances.Count; i++)
-        {
-            SelfVars sv = Instances[i].Self;
-            if (!ReferenceEquals(sv, current.Self))
-                total += sv.TotalStringChars;
-        }
-        return total;
     }
 
     public static int BinaryOp(byte kind, int a, int b)
@@ -708,36 +684,44 @@ public sealed partial class EventVm
         rest = text.Substring(nl + 1);
     }
 
-    private static int FirstUnitLen(ReadOnlySpan<char> text)
+    private static int UnitHeadLength(ReadOnlySpan<char> text, out bool opensArgument)
     {
-        if (text.IsEmpty)
-            return 0;
+        opensArgument = false;
         if (text[0] != '\\')
             return char.IsHighSurrogate(text[0]) && text.Length > 1 && char.IsLowSurrogate(text[1]) ? 2 : 1;
 
         int nameEnd = 1;
         while (nameEnd < text.Length && char.IsAsciiLetter(text[nameEnd]))
             nameEnd++;
-        if (nameEnd == 1)
-            return 1;
-        if (nameEnd < text.Length && text[nameEnd] == '[')
-        {
-            int relClose = text.Slice(nameEnd + 1).IndexOf(']');
-            if (relClose >= 0)
-                return nameEnd + 1 + relClose + 1;
-        }
+        opensArgument = nameEnd > 1 && nameEnd < text.Length && text[nameEnd] == '[';
         return nameEnd;
+    }
+
+    private static int FirstUnitLen(ReadOnlySpan<char> text)
+    {
+        if (text.IsEmpty) return 0;
+        int head = UnitHeadLength(text, out bool opensArgument);
+        if (!opensArgument) return head;
+        int close = text[(head + 1)..].IndexOf(']');
+        return close < 0 ? head : head + 2 + close;
     }
 
     private static int LastUnitStart(string text)
     {
-        ReadOnlySpan<char> span = text.AsSpan();
-        int end = 0;
+        int open = -1;
         int last = 0;
-        while (end < span.Length)
+        for (int pos = 0; pos < text.Length;)
         {
-            last = end;
-            end += FirstUnitLen(span.Slice(end));
+            // The first ']' closes the outer escape. Until then each head is a
+            // possible final unit if the argument turns out to be unterminated.
+            last = pos;
+            if (open >= 0 && text[pos] == ']')
+            {
+                last = open;
+                open = -1;
+            }
+            pos += UnitHeadLength(text.AsSpan(pos), out bool opensArgument);
+            if (opensArgument && open < 0) open = last;
         }
         return last;
     }

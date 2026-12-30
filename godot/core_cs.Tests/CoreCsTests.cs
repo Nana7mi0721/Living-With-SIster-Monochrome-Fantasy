@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Text;
@@ -1783,6 +1784,61 @@ public sealed class CoreCsTests
         Assert.Equal("a", clone.GetStr(0));
     }
 
+    private static (string Remainder, string Unit) PopStringUnit(string text, int mode)
+    {
+        var vm = new EventVm();
+        vm.Vars.SetStr(0, text);
+        var inst = vm.CreateInstance(Program.FromSlots(1, "split", [
+            Slot.Command(122, [Magic.StrBase + 1, mode, Magic.StrBase])
+        ]))!;
+        int budget = 1;
+        vm.StepInstance(inst, ref budget);
+        return (vm.Vars.GetStr(0), vm.Vars.GetStr(1));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("plain")]
+    [InlineData("字😀")]
+    [InlineData(@"ab\")]
+    [InlineData(@"\\")]
+    [InlineData(@"\name")]
+    [InlineData(@"abc\c[1]")]
+    [InlineData(@"A\c[1]😀\n[]Z")]
+    [InlineData(@"\a[\a[\a[")]
+    [InlineData(@"\a[\a[1]")]
+    [InlineData(@"\a[1]\a[2]\a[")]
+    [InlineData(@"\a[\a[\name")]
+    [InlineData(@"\a[abc😀")]
+    [InlineData(@"\a[\a[]]\a[1]x\9")]
+    public void LastUnitMatchesRepeatedFirstUnitSplits(string text)
+    {
+        for (int end = 0; end <= text.Length; end++)
+        {
+            string input = text[..end];
+            string rest = input, last = "";
+            while (rest.Length > 0)
+            {
+                int length = rest.Length;
+                (rest, last) = PopStringUnit(rest, 0x0401);
+                Assert.True(rest.Length < length);
+            }
+            Assert.Equal((input[..(input.Length - last.Length)], last), PopStringUnit(input, 0x0501));
+        }
+    }
+
+    [Fact]
+    public void LastUnitScansLongUnclosedArgumentsInLinearTime()
+    {
+        string input = new StringBuilder().Insert(0, @"\a[", 340_000).ToString();
+        var timer = Stopwatch.StartNew();
+        var (rest, last) = PopStringUnit(input, 0x0501);
+        timer.Stop();
+        Assert.Equal("[", last);
+        Assert.Equal(input[..^1], rest);
+        Assert.True(timer.Elapsed < TimeSpan.FromSeconds(1), $"Unclosed argument scan took {timer.Elapsed}.");
+    }
+
     [Fact]
     public void SelfVars_ShortLivedReadOnlyInstancesNeverAllocatePerInstanceBanks()
     {
@@ -1837,13 +1893,14 @@ public sealed class CoreCsTests
     }
 
     [Fact]
-    public void SelfVars_SharedStringsCountOncePerLiveInstanceAgainstTheVmBudget()
+    public void SelfVars_SharedStringsCountOncePerLiveAndPersistedBank()
     {
         var vm = new EventVm();
         var program = Program.FromSlots(72, "budget", []);
         var bank = vm.CommonSelf[program.Id] = new SelfVars();
         string chunk = new string('a', EventVm.MaxStringChars);
-        int slots = (int)(Variables.MaxTotalStringChars / (2 * chunk.Length));
+        int slots = (int)(Variables.MaxTotalStringChars / (3 * chunk.Length));
+        vm.Vars.SetSysStr(0, chunk);
         for (int i = 0; i < slots; i++) bank.SetStr(i, chunk);
         var first = vm.CreateInstance(program)!;
         var second = vm.CreateInstance(program)!;
@@ -1854,9 +1911,187 @@ public sealed class CoreCsTests
         vm.StoreStr(first, Magic.SelfBase + slots, "test");
         Assert.Equal("te", first.Self.GetStr(slots));
         Assert.Equal("", second.Self.GetStr(slots));
-        Assert.Equal(Variables.MaxTotalStringChars, first.Self.TotalStringChars + second.Self.TotalStringChars);
-        Assert.Equal(Variables.MaxTotalStringChars / 2, bank.TotalStringChars);
+        Assert.Equal(Variables.MaxTotalStringChars, first.Self.TotalStringChars + second.Self.TotalStringChars
+            + bank.TotalStringChars + vm.Vars.TotalStringChars);
+        Assert.Equal(slots * chunk.Length, bank.TotalStringChars);
         Assert.True(first.Self.NumsSpan == second.Self.NumsSpan);
+    }
+
+    private static void FillGlobalStrings(EventVm vm, int free)
+    {
+        string chunk = new('g', EventVm.MaxStringChars);
+        int slots = (int)(Variables.MaxTotalStringChars / chunk.Length);
+        for (int i = 0; i < slots - 1; i++) vm.Vars.SetStr(i, chunk);
+        vm.Vars.SetSysStr(0, chunk[..^free]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CallArgumentsAndOpcodeWritesUseRemainingVmCapacity(bool opcodeCall)
+    {
+        var vm = new EventVm();
+        FillGlobalStrings(vm, 3);
+        vm.RegisterProgram(Program.FromSlots(7, "child", []));
+        Instance child;
+        if (opcodeCall)
+        {
+            var parent = vm.CreateInstance(Program.FromSlots(8, "parent", [
+                Slot.Command(210, [500_007, 0x3020, 0, 0], ["", "abcd", "ef"])
+            ]))!;
+            int budget = 1;
+            Assert.Equal(Signal.Call, vm.StepInstance(parent, ref budget));
+            child = vm.FindInstance(parent.Wait.ChildId)!;
+        }
+        else
+        {
+            child = vm.StartEventWithArgs(7, [], ["abcd", "ef"])!;
+        }
+        Assert.Equal("abc", child.Self.GetStr(Magic.SelfArgBase + 5));
+        Assert.Empty(child.Self.GetStr(Magic.SelfArgBase + 6));
+        Assert.Equal(Variables.MaxTotalStringChars, vm.TotalStringChars);
+        vm.StoreStr(child, Magic.SelfBase + 5, "blocked");
+        Assert.Empty(child.Self.GetStr(5));
+        Variables alias = vm.Vars;
+        alias.SetStr(80, "blocked");
+        Assert.Empty(alias.GetStr(80));
+        vm.StopAll();
+        vm.Vars.SetStr(80, "free");
+        Assert.Equal("fre", vm.Vars.GetStr(80));
+    }
+
+    [Fact]
+    public void CompletedCommonBanksShareOneLimitAndReleaseReplacedValues()
+    {
+        var vm = new EventVm();
+        string chunk = new('x', EventVm.MaxStringChars);
+        for (int id = 1; id <= 65; id++)
+        {
+            vm.RegisterProgram(Program.FromSlots(id, "write", []));
+            vm.StartEventWithArgs(id, [], [chunk]);
+            vm.ReapFinished();
+        }
+        Assert.Empty(vm.Instances);
+        Assert.Equal(Variables.MaxTotalStringChars, vm.TotalStringChars);
+        Assert.Same(chunk, vm.CommonSelf[64].GetStr(Magic.SelfArgBase + 5));
+        Assert.Equal(0, vm.CommonSelf[65].TotalStringChars);
+        vm.Vars.SetSysStr(0, "blocked");
+        Assert.Empty(vm.Vars.GetSysStr(0));
+        var old = vm.CommonSelf[1];
+        vm.CommonSelf[1] = new SelfVars();
+        old.SetStr(0, "detached");
+        vm.StartEventWithArgs(65, [], [chunk]);
+        vm.StopCommonEvents(65);
+        Assert.Same(chunk, vm.CommonSelf[65].GetStr(Magic.SelfArgBase + 5));
+        Assert.Equal(Variables.MaxTotalStringChars, vm.TotalStringChars);
+        vm.CommonSelf.Clear();
+        Assert.Equal(0, vm.TotalStringChars);
+        vm.Vars.SetSysStr(0, "available");
+        Assert.Equal("available", vm.Vars.GetSysStr(0));
+    }
+
+    [Fact]
+    public void RestoreCopyStopAndCompletionBalanceTheSharedBudget()
+    {
+        var vm = new EventVm();
+        FillGlobalStrings(vm, 9);
+        var program = Program.FromSlots(7, "copy", []);
+        var bank = vm.CommonSelf[7] = new SelfVars();
+        bank.Restore([42], ["abcdef"]);
+        var live = vm.CreateInstance(program)!;
+        Assert.Equal("abc", live.Self.GetStr(0));
+        Assert.Equal(42, live.Self.Get(0));
+        Assert.Equal("abcdef", bank.GetStr(0));
+        vm.ReapFinished();
+        Assert.Same(bank, vm.CommonSelf[7]);
+        Assert.Equal("abc", bank.GetStr(0));
+        Assert.Equal(Variables.MaxTotalStringChars - 6, vm.TotalStringChars);
+        var restored = new Instance { Id = 50, EventId = 7, Program = program, SelfPolicy = SelfBankPolicy.PersistentOnFinishOnly };
+        restored.Self.Restore(null, ["1234", "56789"]);
+        vm.RestoreInstance(restored);
+        Assert.Equal("56", restored.Self.GetStr(1));
+        Assert.Equal(Variables.MaxTotalStringChars, vm.TotalStringChars);
+        vm.StopInstance(50);
+        restored.Self.SetStr(1, "");
+        Assert.Equal(Variables.MaxTotalStringChars - 6, vm.TotalStringChars);
+        bank.Restore(null, ["1234567890"]);
+        Assert.Equal("123456789", bank.GetStr(0));
+        vm.Vars.Clear();
+        Assert.Equal(9, vm.TotalStringChars);
+        vm.CommonSelf.Remove(7);
+        Assert.Equal(0, vm.TotalStringChars);
+    }
+
+    [Fact]
+    public void LoadingAndResettingASessionReleaseThePreviousBanks()
+    {
+        string dir = AuditTestFixtures.CreateTempDir("session_strings");
+        try
+        {
+            string data = Path.Combine(dir, "programs.json");
+            File.WriteAllText(data, """
+                { "common_events": [], "maps": [
+                    { "id": 1005, "file": "A.mps", "width": 5, "height": 5, "events": [] },
+                    { "id": 1008, "file": "TitleMap.mps", "width": 5, "height": 5,
+                      "events": [{ "id": 2, "page": 0, "page_count": 1, "slots": [{ "op": 0 }] }] }
+                ] }
+                """);
+            string slot = Path.Combine(dir, "save_01.json");
+            var host = new FakeVmSession();
+            var vm = host.Vm;
+            vm.RegisterProgram(Program.FromSlots(7, "waiting", [Slot.Command(180, [10])]));
+            var session = new GameSession(host, new FakeGameSessionView(), data, slot);
+            SaveCodec.Write(slot, new SaveState { MapId = 1005, MapFile = "A.mps", StrVars = ["abc"], SysStrVars = ["de"] });
+            Assert.True(session.LoadGameFrom(slot));
+            vm.StartEventWithArgs(7, [], ["live"]);
+            vm.CommonSelf[7] = new SelfVars();
+            vm.CommonSelf[7].SetStr(0, "bank");
+            Assert.True(session.SaveGameTo(slot));
+            vm.StopAll();
+            vm.Vars.Clear();
+            var full = new string[64];
+            Array.Fill(full, new string('x', EventVm.MaxStringChars));
+            vm.CommonSelf[7].Restore(null, full);
+            Assert.Equal(Variables.MaxTotalStringChars, vm.TotalStringChars);
+            Assert.True(session.LoadGameFrom(slot));
+            Assert.Equal(13, vm.TotalStringChars);
+            Assert.Equal("abc", vm.Vars.GetStr(0));
+            Assert.Equal("de", vm.Vars.GetSysStr(0));
+            Assert.Equal("bank", vm.CommonSelf[7].GetStr(0));
+            Assert.Equal("live", Assert.Single(vm.Instances).Self.GetStr(Magic.SelfArgBase + 5));
+            Assert.True(session.StartTitle());
+            Assert.Equal(0, vm.TotalStringChars);
+            FillGlobalStrings(vm, 0);
+            Assert.Equal(Variables.MaxTotalStringChars, vm.Vars.TotalStringChars);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void EmptySelfBanksStaySharedAcrossSpawnsWithNoRemainingCapacity()
+    {
+        var vm = new EventVm();
+        FillGlobalStrings(vm, 0);
+        var empty = new SelfVars();
+        vm.RegisterProgram(Program.FromSlots(7, "empty", []));
+        string[] args = ["blocked"];
+        vm.StartEventWithArgs(7, [], args);
+        vm.StopAll();
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        int shared = 0;
+        for (int i = 0; i < 512; i++)
+        {
+            var inst = vm.StartEventWithArgs(7, [], args)!;
+            if (empty.NumsSpan == inst.Self.NumsSpan && empty.StringsSpan == inst.Self.StringsSpan) shared++;
+            vm.StopAll();
+        }
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(512, shared);
+        Assert.True(allocated < 512 * 512, $"Empty spawns allocated {allocated} bytes.");
+        Assert.Equal(Variables.MaxTotalStringChars, vm.TotalStringChars);
     }
 
     [Fact]
@@ -2688,7 +2923,13 @@ public sealed class CoreCsTests
         public void StartReservedEvent() { }
         public void StopAll() => Vm.StopAll();
         public void ResetDiagnostics() => Vm.ResetDiagnostics();
-        public void ResetSessionState() => Vm.ResetInputPermissions();
+        public void ResetSessionState()
+        {
+            Vm.StopAll();
+            Vm.CommonSelf.Clear();
+            Vm.Vars.Clear();
+            Vm.ResetInputPermissions();
+        }
         public void ReturnToTitle() { }
         public bool IsWaitingForChoice() => false;
         public bool IsWaitingForMessage() => false;

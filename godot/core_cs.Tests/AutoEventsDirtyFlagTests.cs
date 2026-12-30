@@ -231,19 +231,201 @@ public sealed class AutoEventsDirtyFlagTests
         Assert.Equal(1, scheduler.Sync(second).Running);
     }
 
+    private static string WriteMaps(string dir)
+    {
+        string path = Path.Combine(dir, "programs.json");
+        File.WriteAllText(path, """
+            { "common_events": [], "maps": [
+                { "id": 1005, "file": "A.mps", "width": 5, "height": 5, "events": [] },
+                { "id": 1006, "file": "B.mps", "width": 5, "height": 5, "events": [] }
+            ] }
+            """);
+        return path;
+    }
+
+    [Fact]
+    public void SavedMapsPreferArtifactIdsAndTeleportsPreferSystemRows()
+    {
+        string dir = CreateTempDir("saved_map");
+        try
+        {
+            string slot = Path.Combine(dir, "save_01.json");
+            var host = new TestVmSession { MapPathOverride = id => id == 1005 ? "MapData/B.mps" : "" };
+            var session = new GameSession(host, new TestGameView(), WriteMaps(dir), slot);
+            SaveCodec.Write(slot, new SaveState { MapId = 1005, MapFile = "A.mps" });
+            Assert.True(session.LoadGameFrom(slot));
+            Assert.Equal(1005, session.MapData?.Id);
+            var snapshot = session.BuildSaveState()!;
+            Assert.Equal("A.mps", snapshot.MapFile);
+            session.QueueTeleport(-1, 1005, 1, 1, 0);
+            session.AdvanceFrame();
+            Assert.Equal(1006, session.MapData?.Id);
+            Assert.True(session.RestoreAfterFailedLoad(snapshot));
+            Assert.Equal(1005, session.MapData?.Id);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(38, false)]
+    [InlineData(71, true)]
+    [InlineData(242, true)]
+    public void NativeLoadRetainsThePendingEdgeAndDoesNotRepeatItAfterConsumption(int eventId, bool legacy)
+    {
+        string dir = CreateTempDir("native_gates");
+        try
+        {
+            string data = WriteMaps(dir);
+            string slot = Path.Combine(dir, "save_01.json");
+            SaveCodec.Write(slot, new SaveState { MapId = 1006, MapFile = "B.mps" });
+
+            (GameSession Session, EventVm Vm) Load()
+            {
+                var host = new TestVmSession();
+                Register(host.Vm, eventId, command: Slot.Command(121, [Magic.VarBase + 4, 1, 0, 0x100]));
+                var session = new GameSession(host, new TestGameView(), data, slot) { LegacyOracleCompatMode = legacy };
+                Assert.True(session.LoadGameFrom(slot));
+                return (session, host.Vm);
+            }
+
+            var (continuous, vm) = Load();
+            vm.CreateInstance(Program.FromSlots(90, "set gate", [Slot.Command(121, [Magic.VarBase + Gate, 1, 0, 0])]));
+            continuous.AdvanceFrame();
+            // TestVmSession leaves VM stepping to the test after the scheduler has synced.
+            vm.StepFrame();
+            Assert.Equal(1, vm.Vars.Get(Gate));
+            Assert.Equal(0, continuous.AutoEventStarts(eventId));
+            Assert.True(continuous.SaveGameTo(slot));
+            SaveState saved = Assert.IsType<SaveState>(SaveCodec.Read(slot));
+            Assert.Null(saved.SourceFormat);
+            Assert.Null(saved.OpaquePayloadBase64);
+            Assert.Equal([eventId], saved.PendingAutoEvents);
+            var (resumed, restored) = Load();
+            Assert.Equal(0, resumed.AutoEventStarts(eventId));
+            continuous.AdvanceFrame();
+            vm.StepFrame();
+            resumed.AdvanceFrame();
+            restored.StepFrame();
+            Assert.Equal(1, continuous.AutoEventStarts(eventId));
+            Assert.Equal(1, resumed.AutoEventStarts(eventId));
+            Assert.Equal(1, vm.Vars.Get(4));
+            Assert.Equal(vm.Vars.Get(4), restored.Vars.Get(4));
+            Assert.True(resumed.SaveGameTo(slot));
+            Assert.DoesNotContain("pending_auto_events", File.ReadAllText(slot));
+            var (consumed, after) = Load();
+            consumed.AdvanceFrame();
+            after.StepFrame();
+            Assert.Equal(0, consumed.AutoEventStarts(eventId));
+            Assert.Equal(1, after.Vars.Get(4));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void RestoringPendingEventsReplaysOnlyTheAlreadyLatchedHudPainter()
+    {
+        var vm = new EventVm();
+        foreach (int id in new[] { 217, 216, 71, 38 }) Register(vm, id);
+        var scheduler = AutoEvents.FromPrograms(vm.Programs.Values);
+        scheduler.LoopVisualPainters = true;
+        vm.Vars.Set(Gate, 1);
+        scheduler.RestoreAfterLoad(vm, [217, 38]);
+
+        Assert.Equal([38, 217], scheduler.SnapshotPendingAutoEvents(vm));
+        Assert.Equal(216, Assert.Single(vm.Instances).EventId);
+        Assert.Equal(2, scheduler.Sync(vm).Started);
+        Assert.Null(scheduler.SnapshotPendingAutoEvents(vm));
+        Assert.Equal(1, scheduler.StartsFor(38));
+        Assert.Equal(1, scheduler.StartsFor(216));
+        Assert.Equal(1, scheduler.StartsFor(217));
+        Assert.Equal(0, scheduler.StartsFor(71));
+    }
+
+    [Theory]
+    [InlineData("", 1)]
+    [InlineData(SaveFormatIds.NativeJson, 1)]
+    [InlineData(SaveFormatIds.HboxRmmv, 0)]
+    public void OnlyNativeSavesCanRequestAPendingAutoEvent(string source, int expectedStarts)
+    {
+        string dir = CreateTempDir("pending_gates");
+        try
+        {
+            string slot = Path.Combine(dir, "save_01.json");
+            SaveCodec.Write(slot, new SaveState
+            {
+                MapId = 1006, MapFile = "B.mps", SourceFormat = source,
+                Vars = [0, 0, 0, 1], PendingAutoEvents = [38],
+            });
+            var host = new TestVmSession();
+            Register(host.Vm, 38);
+            var session = new GameSession(host, new TestGameView(), WriteMaps(dir), slot);
+            Assert.True(session.LoadGameFrom(slot));
+            Assert.Equal(0, session.AutoEventStarts(38));
+            session.AdvanceFrame();
+            Assert.Equal(expectedStarts, session.AutoEventStarts(38));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(SaveFormatIds.NativeJson)]
+    [InlineData(SaveFormatIds.SteamWolf)]
+    [InlineData(SaveFormatIds.DlsiteWolf)]
+    [InlineData(SaveFormatIds.HboxRmmv)]
+    [InlineData(SaveFormatIds.R24Wsv)]
+    public void SavesWithoutNativeLatchesStaySuppressedUntilTheGateDrops(string? source)
+    {
+        string dir = CreateTempDir("legacy_gates");
+        try
+        {
+            string data = WriteMaps(dir);
+            string slot = Path.Combine(dir, "save_01.json");
+            SaveCodec.Write(slot, new SaveState
+            {
+                MapId = 1006, MapFile = "B.mps", SourceFormat = source, Vars = [0, 0, 0, 1]
+            });
+            var host = new TestVmSession();
+            Register(host.Vm, 71);
+            var session = new GameSession(host, new TestGameView(), data, slot);
+            Assert.True(session.LoadGameFrom(slot));
+            session.AdvanceFrame();
+            Assert.Equal(0, session.AutoEventStarts(71));
+            Assert.True(session.SaveGameTo(slot));
+            var next = new TestVmSession();
+            Register(next.Vm, 71);
+            session = new GameSession(next, new TestGameView(), data, slot);
+            Assert.True(session.LoadGameFrom(slot));
+            session.AdvanceFrame();
+            Assert.Equal(0, session.AutoEventStarts(71));
+            next.Vm.Vars.Set(Gate, 0);
+            session.AdvanceFrame();
+            next.Vm.Vars.Set(Gate, 1);
+            session.AdvanceFrame();
+            Assert.Equal(1, session.AutoEventStarts(71));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
     [Fact]
     public void LoadingAndTeleportingInvalidateEvenWithIdenticalGlobals()
     {
         string dir = CreateTempDir("map_gates");
         try
         {
-            string dataPath = Path.Combine(dir, "programs.json");
-            File.WriteAllText(dataPath, """
-                { "common_events": [], "maps": [
-                    { "id": 1005, "file": "A.mps", "width": 5, "height": 5, "events": [] },
-                    { "id": 1006, "file": "B.mps", "width": 5, "height": 5, "events": [] }
-                ] }
-                """);
+            string dataPath = WriteMaps(dir);
             string slot = Path.Combine(dir, "save_01.json");
             SaveCodec.Write(slot, new SaveState { MapId = 1005, MapFile = "A.mps", Vars = [0, 0, 0, 1] });
             var host = new TestVmSession();
