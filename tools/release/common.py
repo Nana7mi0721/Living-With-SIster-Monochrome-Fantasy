@@ -37,8 +37,40 @@ GODOT_EXPORT_FATAL_RE = re.compile(
     r"ERROR: Project export for preset|ERROR: 导出:|BUILD FAILED"
 )
 
+_JVM_SECRET_RE = re.compile(
+    r"(?i)(-D[^\s=]*(?:password|pass|proxyuser)[^\s=]*=)(?:\"[^\"]*\"|'[^']*'|[^\s]+)"
+)
+_LONG_PASS_OPTION_RE = re.compile(r"(?i)(--(?:ks-pass|key-pass)(?:=|\s+))(?:pass:)?[^\s]+")
+_PASS_VALUE_RE = re.compile(r"(?i)\bpass:[^\s]+")
+_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]+:[^/@\s]*@")
+
 WINDOWS_APP_NAME = "妹相随～黑白世界的缤纷冒险～"
 APP_LABEL_DEFAULT = "妹相随"
+
+
+def redact_sensitive_text(value: str) -> str:
+    """Redact credentials that can appear in command lines or tool output."""
+    redacted = _JVM_SECRET_RE.sub(r"\1***", value)
+    redacted = _LONG_PASS_OPTION_RE.sub(r"\1***", redacted)
+    redacted = _PASS_VALUE_RE.sub("pass:***", redacted)
+    return _URL_USERINFO_RE.sub(r"\1***:***@", redacted)
+
+
+def redact_command(cmd: Sequence[str]) -> str:
+    parts: list[str] = []
+    redact_next = False
+    for raw in cmd:
+        arg = str(raw)
+        if redact_next:
+            parts.append("***")
+            redact_next = False
+            continue
+        if arg.lower() in ("--ks-pass", "--key-pass"):
+            parts.append(arg)
+            redact_next = True
+            continue
+        parts.append(redact_sensitive_text(arg))
+    return " ".join(parts)
 
 
 def validate_semver_version(version: str) -> None:
@@ -433,19 +465,20 @@ def run_step(
             rc = proc.returncode
         except subprocess.TimeoutExpired as exc:
             if check:
-                raise RuntimeError(f"command timed out after {exc.timeout}s: {' '.join(cmd)}") from exc
+                raise RuntimeError(f"command timed out after {exc.timeout}s: {redact_command(cmd)}") from exc
             return 124
         if check and rc != 0:
-            raise RuntimeError(f"command failed (exit={rc}): {' '.join(cmd)}")
+            raise RuntimeError(f"command failed (exit={rc}): {redact_command(cmd)}")
         return rc
 
     log_path.parent.mkdir(parents=True, exist_ok=True)
     mode = "a" if append_log else "w"
     with log_path.open(mode, encoding="utf-8", errors="replace") as log_file:
         def _emit(line: str) -> None:
-            sys.stdout.write(line + "\n")
+            safe_line = redact_sensitive_text(line)
+            sys.stdout.write(safe_line + "\n")
             sys.stdout.flush()
-            log_file.write(line + "\n")
+            log_file.write(safe_line + "\n")
 
         rc, _interrupted, timed_out = run_streaming_popen(
             cmd,
@@ -455,9 +488,9 @@ def run_step(
             on_line=_emit,
         )
     if check and timed_out:
-        raise RuntimeError(f"command timed out after {timeout}s: {' '.join(cmd)}")
+        raise RuntimeError(f"command timed out after {timeout}s: {redact_command(cmd)}")
     if check and rc != 0:
-        raise RuntimeError(f"command failed (exit={rc}): {' '.join(cmd)}")
+        raise RuntimeError(f"command failed (exit={rc}): {redact_command(cmd)}")
     return rc
 
 
@@ -604,14 +637,17 @@ def backup_files(paths: Sequence[Path]) -> Iterator[None]:
     try:
         yield
     finally:
+        restore_errors: list[str] = []
         for p, data in snapshots:
             try:
                 if data is None:
                     p.unlink(missing_ok=True)
                 else:
                     write_bytes_atomic(p, data)
-            except OSError:
-                pass
+            except Exception as exc:  # noqa: BLE001 - restoration failure must be visible
+                restore_errors.append(f"{p}: {exc}")
+        if restore_errors:
+            raise RuntimeError("failed to restore temporary files: " + "; ".join(restore_errors))
 
 
 def build_media_overlay(repo_root: Path, overlay_dir: Path) -> Path:

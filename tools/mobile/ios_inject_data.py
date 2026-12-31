@@ -68,6 +68,18 @@ IOS_ICON_SPECS: tuple[tuple[str, int], ...] = (
 )
 IOS_IPHONE_ICON_FILES = ["AppIcon60x60", "AppIcon40x40", "AppIcon29x29", "AppIcon20x20"]
 IOS_IPAD_ICON_FILES = ["AppIcon60x60", "AppIcon76x76", "AppIcon83.5x83.5", "AppIcon40x40", "AppIcon29x29", "AppIcon20x20"]
+MACH_O_MAGICS = frozenset(
+    {
+        0xFEEDFACE,
+        0xCEFAEDFE,
+        0xFEEDFACF,
+        0xCFFAEDFE,
+        0xCAFEBABE,
+        0xBEBAFECA,
+        0xCAFEBABF,
+        0xBFBAFECA,
+    }
+)
 
 
 def render_ios_app_icons(icon_path: Path) -> dict[str, bytes]:
@@ -166,7 +178,20 @@ def app_prefix_from_names(names: list[str]) -> str:
     return f"Payload/{next(iter(apps))}"
 
 
-def validate_custom_engine_ipa(path: Path) -> list[str]:
+def _extract_ipa_version(path: Path | str) -> str | None:
+    name = Path(path).name
+    match = re.match(r"^LWSMF-(.+)-ios-[^/\\]+(?:-full)?\.ipa$", name, re.I)
+    return match.group(1) if match else None
+
+
+def _ios_version_code(version: str) -> int | None:
+    match = re.match(r"^(\d+)\.(\d+)\.(\d+)", version.strip())
+    if not match:
+        return None
+    return int(match.group(1)) * 10000 + int(match.group(2)) * 100 + int(match.group(3))
+
+
+def validate_custom_engine_ipa(path: Path, expected_version: str | None = None) -> list[str]:
     issues: list[str] = []
     if not path.is_file() or not zipfile.is_zipfile(path):
         return [f"engine IPA is missing or invalid: {path}"]
@@ -178,17 +203,65 @@ def validate_custom_engine_ipa(path: Path) -> list[str]:
                 issues.append(f"engine IPA contains non-runtime payload: {name}")
             if any(low_name.endswith(ext) for ext in RUNTIME_FORBIDDEN_IPA_EXTS):
                 issues.append(f"engine IPA contains forbidden file: {name}")
-        app_dirs = sorted({n.split("/", 2)[1] for n in names if n.startswith("Payload/") and n.count("/") >= 2 and n.split("/", 2)[1].endswith(".app")})
-        if len(app_dirs) == 1:
-            app_bin_stem = app_dirs[0][:-4]
-            bin_name = f"Payload/{app_dirs[0]}/{app_bin_stem}"
-            if bin_name in names:
-                with zf.open(bin_name, "r") as bf:
-                    hdr = bf.read(8)
-                if len(hdr) >= 8:
-                    magic_le, cputype_le = struct.unpack_from("<II", hdr, 0)
-                    if magic_le != 0xFEEDFACF or cputype_le != 0x0100000C:
-                        issues.append(f"engine IPA binary is not Mach-O arm64: {bin_name}")
+        app_dirs = sorted(
+            {
+                parts[1]
+                for name in names
+                for parts in [name.rstrip("/").split("/")]
+                if len(parts) >= 2 and parts[0].lower() == "payload" and parts[1].lower().endswith(".app")
+            }
+        )
+        if len(app_dirs) != 1:
+            issues.append(f"engine IPA must contain exactly one Payload/*.app bundle (found {len(app_dirs)})")
+        else:
+            app_prefix = f"Payload/{app_dirs[0]}"
+            info_plist_name = f"{app_prefix}/Info.plist"
+            plist_data: dict[str, object] | None = None
+            if info_plist_name not in names:
+                issues.append(f"engine IPA is missing {info_plist_name}")
+            else:
+                try:
+                    raw_plist = zf.read(info_plist_name)
+                    decoded_plist = plistlib.loads(raw_plist)
+                    if not isinstance(decoded_plist, dict):
+                        raise ValueError("root is not a dictionary")
+                    plist_data = decoded_plist
+                except (OSError, plistlib.InvalidFileException, ValueError, TypeError) as exc:
+                    issues.append(f"engine IPA has invalid {info_plist_name}: {exc}")
+
+            if plist_data is not None:
+                executable = plist_data.get("CFBundleExecutable")
+                if not isinstance(executable, str) or not executable.strip():
+                    issues.append(f"engine IPA {info_plist_name} has no non-empty CFBundleExecutable")
+                else:
+                    executable_name = executable.strip()
+                    executable_path = f"{app_prefix}/{executable_name}"
+                    if executable_path not in names:
+                        issues.append(f"engine IPA executable is missing: {executable_path}")
+                    else:
+                        executable_info = zf.getinfo(executable_path)
+                        if executable_info.is_dir() or executable_info.file_size <= 0:
+                            issues.append(f"engine IPA executable is empty: {executable_path}")
+                        else:
+                            with zf.open(executable_path, "r") as executable_stream:
+                                magic = executable_stream.read(4)
+                            if len(magic) != 4 or int.from_bytes(magic, "big") not in MACH_O_MAGICS:
+                                issues.append(f"engine IPA executable is not Mach-O: {executable_path}")
+
+                if expected_version:
+                    short_version = plist_data.get("CFBundleShortVersionString")
+                    if str(short_version or "").strip() != expected_version.strip():
+                        issues.append(
+                            f"engine IPA version mismatch: expected {expected_version}, "
+                            f"found CFBundleShortVersionString={short_version!r}"
+                        )
+                    expected_code = _ios_version_code(expected_version)
+                    bundle_version = str(plist_data.get("CFBundleVersion") or "").strip()
+                    if expected_code is not None and bundle_version != str(expected_code):
+                        issues.append(
+                            f"engine IPA build version mismatch: expected CFBundleVersion={expected_code}, "
+                            f"found {bundle_version or '<missing>'}"
+                        )
         markers = [
             name
             for name in names
@@ -373,6 +446,7 @@ def inject(
     use_lossless: bool = False,
     use_delta: bool = False,
     icon_path: Path | None = None,
+    expected_version: str | None = None,
 ) -> Path:
     if use_lossless and media_pak_override is not None:
         fail("--lossless and --media-pak are mutually exclusive")
@@ -383,13 +457,13 @@ def inject(
     source = ipa.resolve()
     if not source.is_file() or not zipfile.is_zipfile(source):
         fail(f"input IPA is missing or not a valid ZIP archive: {ipa}")
-    engine_issues = validate_custom_engine_ipa(source)
-    if engine_issues:
-        fail("; ".join(engine_issues))
-
     if output.is_symlink():
         fail(f"refusing symlink output IPA: {output}")
     destination = output.resolve()
+    target_version = (expected_version or _extract_ipa_version(destination) or "").strip() or None
+    engine_issues = validate_custom_engine_ipa(source, expected_version=target_version)
+    if engine_issues:
+        fail("; ".join(engine_issues))
     if destination == source and not dry_run:
         fail("output IPA must differ from input IPA")
     if destination.exists() and not force and not dry_run:
@@ -589,6 +663,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--font", type=Path, default=None)
     parser.add_argument("--allow-missing-font", action="store_true", help="Allow IPA injection without Lolita.ttf")
     parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--version", default="", help="Expected engine version, used to validate cached IPA metadata")
     parser.add_argument("--brotli", action="store_true", help="Compress large game_data JSONs as .json.br")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -613,6 +688,7 @@ def main(argv: list[str] | None = None) -> int:
         use_lossless=args.lossless,
         use_delta=args.delta,
         icon_path=args.icon,
+        expected_version=args.version.strip() or None,
     )
     return 0
 

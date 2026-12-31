@@ -95,11 +95,26 @@ def _build_valid_apk(apk_path: Path, staged_dir: Path, skip_entry: str | None = 
 
 
 def _build_synthetic_ipa(ipa_path: Path, extra_member: str | None = None) -> None:
+    version = ios_inject_data._extract_ipa_version(ipa_path) or "0.1.2"
+    parts = version.split(".")[:3]
+    bundle_version = str(int(parts[0]) * 10000 + int(parts[1]) * 100 + int(parts[2])) if len(parts) == 3 and all(part.isdigit() for part in parts) else "1"
     with zipfile.ZipFile(ipa_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         dir_info = zipfile.ZipInfo("Payload/Lwsmf.app/")
         dir_info.create_system = 3
         dir_info.external_attr = ((stat.S_IFDIR | 0o755) << 16) | 0x10
         zf.writestr(dir_info, b"")
+
+        zf.writestr(
+            "Payload/Lwsmf.app/Info.plist",
+            plistlib.dumps(
+                {
+                    "CFBundleExecutable": "Lwsmf",
+                    "CFBundleShortVersionString": version,
+                    "CFBundleVersion": bundle_version,
+                },
+                fmt=plistlib.FMT_BINARY,
+            ),
+        )
 
         exe_info = zipfile.ZipInfo("Payload/Lwsmf.app/Lwsmf")
         exe_info.create_system = 3
@@ -816,6 +831,18 @@ class MobileToolsTest(unittest.TestCase):
             ) -> Path:
                 path = root / name
                 with zipfile.ZipFile(path, "w") as zf:
+                    zf.writestr(
+                        "Payload/Lwsmf.app/Info.plist",
+                        plistlib.dumps(
+                            {
+                                "CFBundleExecutable": "Lwsmf",
+                                "CFBundleShortVersionString": "0.1.2",
+                                "CFBundleVersion": "102",
+                            },
+                            fmt=plistlib.FMT_BINARY,
+                        ),
+                    )
+                    zf.writestr("Payload/Lwsmf.app/Lwsmf", b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01engine")
                     if marker is not None:
                         zf.writestr("Payload/Lwsmf.app/lwsmf_template.txt", marker)
                     if pck is not None:
@@ -2438,7 +2465,18 @@ class MobileToolsTest(unittest.TestCase):
 
             in_ipa = t / "engine.ipa"
             with zipfile.ZipFile(in_ipa, "w") as zf:
-                zf.writestr("Payload/Lwsmf.app/Info.plist", b"plist")
+                zf.writestr(
+                    "Payload/Lwsmf.app/Info.plist",
+                    plistlib.dumps(
+                        {
+                            "CFBundleExecutable": "Lwsmf",
+                            "CFBundleShortVersionString": "0.1.2",
+                            "CFBundleVersion": "102",
+                        },
+                        fmt=plistlib.FMT_BINARY,
+                    ),
+                )
+                zf.writestr("Payload/Lwsmf.app/Lwsmf", b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01engine")
                 zf.writestr(
                     "Payload/Lwsmf.app/lwsmf_template.txt",
                     ios_inject_data.CUSTOM_TEMPLATE_MARKER_CONTENT,
@@ -2513,6 +2551,9 @@ class MobileToolsTest(unittest.TestCase):
             Image.new("RGB", (600, 400), (210, 140, 90)).save(icon_src, format="JPEG", quality=95)
 
             orig_plist = {
+                "CFBundleExecutable": "Lwsmf",
+                "CFBundleShortVersionString": "0.1.0",
+                "CFBundleVersion": "100",
                 "CFBundleIdentifier": "com.lwsmf.remake",
                 "CFBundleDisplayName": "妹相随",
                 "CFBundleIconName": "AppIcon",
@@ -2532,6 +2573,7 @@ class MobileToolsTest(unittest.TestCase):
             in_ipa = t / "LWSMF-0.1.0-ios-arm64.ipa"
             with zipfile.ZipFile(in_ipa, "w") as zf:
                 zf.writestr("Payload/Lwsmf.app/Info.plist", plistlib.dumps(orig_plist, fmt=plistlib.FMT_BINARY))
+                zf.writestr("Payload/Lwsmf.app/Lwsmf", b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01engine")
                 zf.writestr(
                     "Payload/Lwsmf.app/lwsmf_template.txt",
                     ios_inject_data.CUSTOM_TEMPLATE_MARKER_CONTENT,
@@ -3978,7 +4020,18 @@ class MobileToolsTest(unittest.TestCase):
 
             ipa = t / "in.ipa"
             with zipfile.ZipFile(ipa, "w") as zf:
-                zf.writestr("Payload/Lwsmf.app/Info.plist", b"plist")
+                zf.writestr(
+                    "Payload/Lwsmf.app/Info.plist",
+                    plistlib.dumps(
+                        {
+                            "CFBundleExecutable": "Lwsmf",
+                            "CFBundleShortVersionString": "0.1.2",
+                            "CFBundleVersion": "102",
+                        },
+                        fmt=plistlib.FMT_BINARY,
+                    ),
+                )
+                zf.writestr("Payload/Lwsmf.app/Lwsmf", b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01engine")
                 zf.writestr("Payload/Lwsmf.app/Lwsmf.pck", b"GDPC\x02\x00\x00\x00")
                 zf.writestr(
                     f"Payload/Lwsmf.app/{ios_inject_data.CUSTOM_TEMPLATE_MARKER_NAME}",
@@ -4137,6 +4190,86 @@ class MobileToolsTest(unittest.TestCase):
             with mock.patch.object(zipfile.ZipFile, "read", autospec=True, side_effect=guarded_read):
                 issues = ios_inject_data.validate_custom_engine_ipa(ipa)
             self.assertTrue(any("addons/godot_ai/" in issue for issue in issues), issues)
+
+    def test_ios_validate_custom_engine_ipa_requires_single_app_and_macho_executable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            valid_plist = plistlib.dumps(
+                {
+                    "CFBundleExecutable": "Lwsmf",
+                    "CFBundleShortVersionString": "0.1.2",
+                    "CFBundleVersion": "102",
+                },
+                fmt=plistlib.FMT_BINARY,
+            )
+            macho_arm64 = b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01engine"
+
+            def _make(name: str, entries: dict[str, bytes]) -> Path:
+                p = t / name
+                with zipfile.ZipFile(p, "w") as zf:
+                    for arc, data in entries.items():
+                        zf.writestr(arc, data)
+                return p
+
+            zero_app = _make("zero.ipa", {"Payload/readme.txt": b"hi"})
+            self.assertTrue(
+                any("exactly one Payload/*.app" in msg for msg in ios_inject_data.validate_custom_engine_ipa(zero_app))
+            )
+
+            two_apps = _make(
+                "two.ipa",
+                {
+                    "Payload/A.app/Info.plist": valid_plist,
+                    "Payload/A.app/Lwsmf": macho_arm64,
+                    "Payload/B.app/Info.plist": valid_plist,
+                    "Payload/B.app/Lwsmf": macho_arm64,
+                },
+            )
+            self.assertTrue(
+                any("exactly one Payload/*.app" in msg for msg in ios_inject_data.validate_custom_engine_ipa(two_apps))
+            )
+
+            missing_exec = _make(
+                "no_exec.ipa",
+                {
+                    "Payload/Lwsmf.app/Info.plist": valid_plist,
+                    "Payload/Lwsmf.app/Lwsmf.pck": b"GDPC\x02\x00\x00\x00",
+                    f"Payload/Lwsmf.app/{ios_inject_data.CUSTOM_TEMPLATE_MARKER_NAME}": ios_inject_data.CUSTOM_TEMPLATE_MARKER_CONTENT,
+                },
+            )
+            self.assertTrue(
+                any("executable is missing" in msg for msg in ios_inject_data.validate_custom_engine_ipa(missing_exec))
+            )
+
+            non_macho = _make(
+                "bad_magic.ipa",
+                {
+                    "Payload/Lwsmf.app/Info.plist": valid_plist,
+                    "Payload/Lwsmf.app/Lwsmf": b"NOT_A_MACHO_BINARY",
+                    "Payload/Lwsmf.app/Lwsmf.pck": b"GDPC\x02\x00\x00\x00",
+                    f"Payload/Lwsmf.app/{ios_inject_data.CUSTOM_TEMPLATE_MARKER_NAME}": ios_inject_data.CUSTOM_TEMPLATE_MARKER_CONTENT,
+                },
+            )
+            self.assertTrue(
+                any("not Mach-O" in msg for msg in ios_inject_data.validate_custom_engine_ipa(non_macho))
+            )
+
+            good_ipa = _make(
+                "LWSMF-0.1.2-ios-arm64.ipa",
+                {
+                    "Payload/Lwsmf.app/Info.plist": valid_plist,
+                    "Payload/Lwsmf.app/Lwsmf": macho_arm64,
+                    "Payload/Lwsmf.app/Lwsmf.pck": b"GDPC\x02\x00\x00\x00",
+                    f"Payload/Lwsmf.app/{ios_inject_data.CUSTOM_TEMPLATE_MARKER_NAME}": ios_inject_data.CUSTOM_TEMPLATE_MARKER_CONTENT,
+                },
+            )
+            self.assertEqual(ios_inject_data.validate_custom_engine_ipa(good_ipa, expected_version="0.1.2"), [])
+            self.assertTrue(
+                any(
+                    "version mismatch" in msg
+                    for msg in ios_inject_data.validate_custom_engine_ipa(good_ipa, expected_version="0.1.3")
+                )
+            )
 
 
 if __name__ == "__main__":

@@ -849,8 +849,8 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
                 "Android",
                 "--set",
                 f"package/name={APP_LABEL_DEFAULT}",
-                "--set",
-                f"version/name={args.version}",
+                "--set-from-env",
+                "version/name=LWSMF_PRESET_VERSION_NAME",
                 "--set-raw",
                 f"version/code={version_code}",
                 "--set-raw",
@@ -898,35 +898,17 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
                 write_text_atomic(android_build_stage / ".build_version", f"{to_godot_path(custom_android_src_zip)} [{sha_hex}]\n")
                 os.replace(android_build_stage, android_build_dir)
 
+            preset_cmd.extend(["--set-raw", "package/signed=false"])
             preset_env = dict(env)
-            preset_env["LWSMF_PRESET_KS_PASS"] = ks_pass
-            if build_mode == "debug":
-                preset_cmd.extend(
-                    [
-                        "--set",
-                        f"keystore/debug={to_godot_path(sign_ks)}",
-                        "--set",
-                        f"keystore/debug_user={args.ks_user}",
-                        "--set-from-env",
-                        "keystore/debug_password=LWSMF_PRESET_KS_PASS",
-                    ]
-                )
-                if args.key_pass and args.key_pass != ks_pass:
-                    preset_cmd.extend(["--set-raw", "package/signed=false"])
-            else:
-                preset_cmd.extend(
-                    [
-                        "--set",
-                        f"keystore/release={to_godot_path(sign_ks)}",
-                        "--set",
-                        f"keystore/release_user={args.ks_user}",
-                    ]
-                )
-                if args.key_pass and args.key_pass != ks_pass:
-                    preset_cmd.extend(["--set-raw", "package/signed=false"])
-                else:
-                    preset_cmd.extend(["--set-from-env", "keystore/release_password=LWSMF_PRESET_KS_PASS"])
-
+            preset_env["LWSMF_PRESET_VERSION_NAME"] = args.version
+            for secret_name in (
+                "LWSMF_KS_PASS",
+                "LWSMF_ANDROID_KS_PASS",
+                "LWSMF_KEY_PASS",
+                "LWSMF_ANDROID_KEY_PASS",
+                "LWSMF_PRESET_KS_PASS",
+            ):
+                preset_env.pop(secret_name, None)
             run_step(preset_cmd, cwd=repo_root, env=preset_env)
 
             print(f"== exporting Android APK ({build_mode}) ==", flush=True)

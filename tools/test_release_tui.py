@@ -32,7 +32,22 @@ from converter.export.programs import encode_lwsbin  # noqa: E402
 
 def _write_custom_engine_ipa(path: Path, pck: bytes = b"GDPC") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    version = release_tui._extract_ipa_version(str(path)) or "0.1.2"
+    parts = version.split(".")[:3]
+    bundle_version = str(int(parts[0]) * 10000 + int(parts[1]) * 100 + int(parts[2])) if len(parts) == 3 and all(part.isdigit() for part in parts) else "1"
     with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr(
+            "Payload/Lwsmf.app/Info.plist",
+            plistlib.dumps(
+                {
+                    "CFBundleExecutable": "Lwsmf",
+                    "CFBundleShortVersionString": version,
+                    "CFBundleVersion": bundle_version,
+                },
+                fmt=plistlib.FMT_BINARY,
+            ),
+        )
+        zf.writestr("Payload/Lwsmf.app/Lwsmf", b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01engine")
         zf.writestr(
             "Payload/Lwsmf.app/lwsmf_template.txt",
             ios_inject_data.CUSTOM_TEMPLATE_MARKER_CONTENT,
@@ -490,7 +505,7 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "work/all").mkdir(parents=True)
-            ipa = root / "engine.ipa"
+            ipa = root / "LWSMF-0.2.0-ios-arm64.ipa"
             _write_custom_engine_ipa(ipa)
             out_ipa = root / "dist/ios/0.2.0/LWSMF-0.2.0-ios-arm64-full.ipa"
             out_ipa.parent.mkdir(parents=True)
@@ -630,10 +645,14 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             ios_dir.mkdir(parents=True)
             ios_ipa = ios_dir / "LWSMF-0.1.0-ios-arm64-full.ipa"
             plist = {
+                "CFBundleExecutable": "Lwsmf",
+                "CFBundleShortVersionString": "0.1.0",
+                "CFBundleVersion": "100",
                 "CFBundleIcons": {"CFBundlePrimaryIcon": {"CFBundleIconFiles": ["AppIcon60x60"]}},
                 "CFBundleIcons~ipad": {"CFBundlePrimaryIcon": {"CFBundleIconFiles": ["AppIcon76x76"]}},
             }
             with zipfile.ZipFile(ios_ipa, "w") as zf:
+                zf.writestr("Payload/Lwsmf.app/Lwsmf", b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01engine")
                 zf.writestr("Payload/Lwsmf.app/work/all/media.pak", b"WOLFMPK1")
                 zf.writestr(
                     "Payload/Lwsmf.app/lwsmf_template.txt",
@@ -1656,6 +1675,38 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
 
             src = (REPO_ROOT / "tools/run_godot_headless.py").read_text(encoding="utf-8")
             self.assertIn("signal.signal(signal.SIGTERM, _on_sigterm)", src)
+
+    def test_ios_readiness_blocks_mismatched_cached_engine_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ipa_012 = root / "work/out/ios_ci/0.1.2/LWSMF-0.1.2-ios-arm64.ipa"
+            _write_custom_engine_ipa(ipa_012)
+            env_info = {
+                "game_data_ok": True,
+                "android_game_data_ok": True,
+                "projects_ok": True,
+                "media_pak": {"exists": True, "bytes": 100, "entries": 1, "has_mapchip": False, "error": ""},
+                "publish_dir": root / "_publish",
+                "publish_present": list(release_tui.PUBLISH_FILES),
+                "publish_missing": [],
+                "ios_engine_ipas": [ipa_012],
+                "ios_icon_path": root / "icon.jpg",
+                "custom_templates": {"windows": None, "android": None, "ios": None},
+            }
+            cfg_mismatch = release_tui.ReleaseConfig(
+                version="0.1.3",
+                ios_engine_ipa=str(ipa_012),
+                allow_placeholder_icons=True,
+            )
+            blockers = release_tui.validate_target_readiness("ios", cfg_mismatch, env_info)
+            self.assertTrue(any("version mismatch" in b for b in blockers), blockers)
+
+            cfg_match = release_tui.ReleaseConfig(
+                version="0.1.2",
+                ios_engine_ipa=str(ipa_012),
+                allow_placeholder_icons=True,
+            )
+            self.assertEqual(release_tui.validate_target_readiness("ios", cfg_match, env_info), [])
 
 
 if __name__ == "__main__":

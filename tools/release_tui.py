@@ -720,6 +720,8 @@ def build_platform_plan(
             sys.executable,
             str(repo_root / "tools/mobile/ios_inject_data.py"),
             str(ipa_path) if ipa_path else "<engine-only-unsigned.ipa>",
+            "--version",
+            cfg.version,
             "--game-data",
             str(repo_root / "game_data"),
             "--work-all",
@@ -831,7 +833,7 @@ def validate_target_readiness(
             if ipa_path is None or not ipa_path.is_file():
                 blockers.append("未提供 macOS CI 生成的 iOS 无签名引擎壳 .ipa 文件（可用 --ios-ci-fetch / --ios-ci-trigger 自动获取）")
             else:
-                blockers.extend(ios_inject_data.validate_custom_engine_ipa(ipa_path))
+                blockers.extend(ios_inject_data.validate_custom_engine_ipa(ipa_path, expected_version=cfg.version))
         if not env_info.get("ios_icon_path") and not cfg.allow_placeholder_icons:
             blockers.append("缺失 work/all/_publish/icon_mobile.jpg（iOS 正式应用图标必需）")
     return blockers

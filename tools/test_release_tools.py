@@ -490,6 +490,85 @@ class ReleaseToolsTest(unittest.TestCase):
                 errors,
             )
 
+    def test_release_audit_lossless_mapchip_pruning_and_json_brotli_privacy(self) -> None:
+        import json
+        import brotli_json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp) / "dist"
+            for name in release_audit.REQUIRED_FILES:
+                path = dist / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"{}")
+            gd = dist / "game_data"
+            (gd / "programs.json").write_text("{}", encoding="utf-8")
+            (gd / "database.json").write_text("{}", encoding="utf-8")
+            (gd / "map_tiles.json").write_text("{}", encoding="utf-8")
+            (gd / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "assets": [
+                            {"logical": "MapChip/town.png"},
+                            {"logical": "Picture/hero.png"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            webp_stub = b"RIFF\x0c\x00\x00\x00WEBP\x00\x00\x00\x00"
+            pack_media.write_pak([("Picture/hero.png", webp_stub)], dist / "work/all/media.pak")
+
+            # Auto-detected lossless WebP media.pak allows pruned MapChip entries without --lossless.
+            errors_auto, _ = release_audit.audit(dist, strict=True)
+            self.assertEqual(errors_auto, [])
+
+            # Non-MapChip missing assets must still fail strict manifest audit.
+            (gd / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "assets": [
+                            {"logical": "MapChip/town.png"},
+                            {"logical": "Picture/hero.png"},
+                            {"logical": "Picture/missing.png"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            errors_missing, _ = release_audit.audit(dist, strict=True)
+            self.assertTrue(
+                any("Picture/missing.png" in err for err in errors_missing),
+                errors_missing,
+            )
+
+            # Non-WebP copy media.pak rejects missing MapChip unless lossless=True is requested.
+            (gd / "manifest.json").write_text(
+                json.dumps({"assets": [{"logical": "MapChip/town.png"}, {"logical": "Picture/hero.png"}]}),
+                encoding="utf-8",
+            )
+            pack_media.write_pak([("Picture/hero.png", b"\x89PNG\r\n\x1a\n")], dist / "work/all/media.pak")
+            errors_copy, _ = release_audit.audit(dist, strict=True)
+            self.assertTrue(any("MapChip/town.png" in err for err in errors_copy), errors_copy)
+            errors_forced, _ = release_audit.audit(dist, strict=True, lossless=True)
+            self.assertEqual(errors_forced, [])
+
+            # Decoded JSON string scan catches backslash-escaped paths in plain JSON and Brotli .json.br.
+            escaped_win_home = "C:" + "\\Users\\" + "alice\\Documents\\secret.txt"
+            (gd / "database.json").write_text(json.dumps({"source": escaped_win_home}), encoding="utf-8")
+            (gd / "map_tiles.json").unlink()
+            (gd / "map_tiles.json.br").write_bytes(
+                brotli_json.compress_bytes(json.dumps({"origin": escaped_win_home}).encode("utf-8"))
+            )
+            errors_priv, _ = release_audit.audit(dist, strict=True, lossless=True)
+            self.assertTrue(
+                any("privacy/path leak" in err and "database.json" in err for err in errors_priv),
+                errors_priv,
+            )
+            self.assertTrue(
+                any("privacy/path leak" in err and "map_tiles.json.br" in err for err in errors_priv),
+                errors_priv,
+            )
+
     def test_pack_media_write_pak_rejects_path_exceeding_u16_utf8_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out_pak = Path(tmp) / "too_long.pak"
@@ -653,6 +732,42 @@ class ReleaseToolsTest(unittest.TestCase):
             with mock.patch.object(release_common.env_check, "godot_templates_dir", return_value=tpl_dir):
                 found = release_common.resolve_android_source_zip(root)
             self.assertEqual(found, tpl_dir / "android_source.zip")
+
+    def test_release_common_redacts_command_credentials_and_surfaces_restore_failure(self) -> None:
+        from tools.release import common as release_common
+
+        command = [
+            "java",
+            "-Dhttps.proxyPassword=https-password",
+            "-Dhttp.proxyPassword=http-password",
+            "-Dhttp.proxyUser=proxy-user",
+            "--ks-pass",
+            "pass:keystore-password",
+            "--key-pass=pass:key-password",
+            "http://proxy-user:url-password@example.com",
+        ]
+        redacted = release_common.redact_command(command)
+        for value in ("https-password", "http-password", "proxy-user", "keystore-password", "key-password", "url-password"):
+            self.assertNotIn(value, redacted)
+        self.assertIn("***", redacted)
+
+        with mock.patch.object(
+            release_common.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(command, 1),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "command failed") as failure:
+                release_common.run_step(command)
+        for value in ("https-password", "http-password", "proxy-user", "keystore-password", "key-password", "url-password"):
+            self.assertNotIn(value, str(failure.exception))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "export_presets.cfg"
+            target.write_bytes(b"original")
+            with mock.patch.object(release_common, "write_bytes_atomic", side_effect=OSError("restore failed")):
+                with self.assertRaisesRegex(RuntimeError, "failed to restore temporary files"):
+                    with release_common.backup_files((target,)):
+                        target.write_bytes(b"temporary")
 
     def test_windows_program_binary_stays_fresh_in_stage_and_zip(self) -> None:
         from tools.release import win_packager
@@ -998,6 +1113,7 @@ class AndroidApkPublicationTests(unittest.TestCase):
         self.apk.write_bytes(b"original")
         self.sums = self.apk.parent / "SHA256SUMS.txt"
         self.sums.write_bytes(b"original checksums")
+        self.preset_commands: list[tuple[list[str], dict[str, str] | None]] = []
 
     def _package(self, *flags: str, failure: str = "") -> int:
         from tools.release import android_packager
@@ -1015,7 +1131,10 @@ class AndroidApkPublicationTests(unittest.TestCase):
 
         def run(cmd, **kwargs):
             self.assertEqual(self.apk.read_bytes(), b"original")
-            if Path(cmd[1]).name == "pack_media.py":
+            if Path(cmd[1]).name == "export_preset_template.py":
+                env_arg = kwargs.get("env")
+                self.preset_commands.append((list(cmd), dict(env_arg) if isinstance(env_arg, dict) else None))
+            elif Path(cmd[1]).name == "pack_media.py":
                 step("repack")
             elif "--expect-file" in cmd:
                 self.candidate = Path(cmd[-1])
@@ -1110,6 +1229,32 @@ class AndroidApkPublicationTests(unittest.TestCase):
         self.assertIn(f"ANDROID_PACKAGE_DRY_RUN_OK out={self.apk}", self.output.getvalue())
         self.assertEqual(self.steps, [])
         self.assertEqual(self.apk.read_bytes(), b"original")
+
+    def test_android_export_preset_is_unsigned_and_contains_no_signing_credentials(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "LWSMF_KS_PASS": "keystore-password",
+                "LWSMF_ANDROID_KS_PASS": "android-keystore-password",
+                "LWSMF_KEY_PASS": "key-password",
+                "LWSMF_ANDROID_KEY_PASS": "android-key-password",
+            },
+            clear=False,
+        ):
+            self.assertEqual(self._package("--force"), 0)
+        self.assertEqual(len(self.preset_commands), 1)
+        preset_cmd, preset_env = self.preset_commands[0]
+        preset_text = " ".join(preset_cmd)
+        self.assertIn("package/signed=false", preset_text)
+        self.assertNotIn("keystore/debug=", preset_text)
+        self.assertNotIn("keystore/release=", preset_text)
+        self.assertNotIn("keystore/debug_password", preset_text)
+        self.assertNotIn("keystore/release_password", preset_text)
+        for value in ("keystore-password", "android-keystore-password", "key-password", "android-key-password"):
+            self.assertNotIn(value, preset_text)
+        assert preset_env is not None
+        for name in ("LWSMF_KS_PASS", "LWSMF_ANDROID_KS_PASS", "LWSMF_KEY_PASS", "LWSMF_ANDROID_KEY_PASS"):
+            self.assertNotIn(name, preset_env)
 
 
 if __name__ == "__main__":

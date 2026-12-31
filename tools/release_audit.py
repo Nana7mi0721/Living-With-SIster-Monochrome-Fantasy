@@ -144,10 +144,51 @@ def _scan_text_privacy(
                 errors.append(f"privacy/path leak ({label}) at {rel_label}:{lineno}")
 
 
+def _scan_decoded_json_privacy(
+    data: object,
+    rel_label: str,
+    errors: list[str],
+    patterns: list[tuple[str, re.Pattern[str]]],
+) -> None:
+    def walk(node: object) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                walk(key)
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+        elif isinstance(node, str):
+            for label, pattern in patterns:
+                if pattern.search(node):
+                    errors.append(f"privacy/path leak ({label}) at {rel_label}:1")
+
+    walk(data)
+
+
+def _scan_json_privacy(
+    path: Path,
+    rel_label: str,
+    errors: list[str],
+    patterns: list[tuple[str, re.Pattern[str]]],
+) -> bool:
+    try:
+        if path.name.lower().endswith(".json.br"):
+            raw = brotli_json.decompress_bytes(path.read_bytes()).decode("utf-8")
+        else:
+            raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, UnicodeError, ValueError):
+        return False
+    _scan_decoded_json_privacy(data, rel_label, errors, patterns)
+    return True
+
+
 def audit(
     dist: Path,
     strict: bool = False,
     missing_out: list[str] | None = None,
+    lossless: bool | None = None,
 ) -> tuple[list[str], dict[str, int]]:
     errors: list[str] = []
     stats = {"files": 0, "bytes": 0, "pak_entries": 0, "assets": 0}
@@ -193,14 +234,20 @@ def audit(
                 errors.append(f"Lwsmf.pck contains excluded dev content matching {needle.decode('utf-8')}")
 
     pak_paths: set[str] = set()
+    pak_is_lossless = False
     pak_file = dist / "work/all/media.pak"
     if pak_file.is_file():
         try:
             entries = read_pak_entries(pak_file)
             stats["pak_entries"] = len(entries)
             pak_paths = {rel.replace("\\", "/").lower() for rel, _ in entries}
+            pak_is_lossless = any(
+                (len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP") or raw.startswith(b"WOLFDLT")
+                for _, raw in entries
+            )
         except Exception as exc:  # noqa: BLE001 - report corrupted pack cleanly
             errors.append(f"invalid work/all/media.pak: {exc}")
+    allow_pruned_mapchip = pak_is_lossless if lossless is None else bool(lossless)
 
     manifest_path = dist / "game_data/manifest.json"
     manifest: dict = {}
@@ -247,6 +294,9 @@ def audit(
                 errors.append(f"manifest project missing: work/all/{logical}")
             stats["assets"] += 1
             continue
+        if allow_pruned_mapchip and low.startswith("mapchip/"):
+            stats["assets"] += 1
+            continue
         ext = Path(low).suffix
         if ext in MEDIA_EXTS or not ext:
             if not any((low + probe) in pak_paths for probe in PROBE_EXTENSIONS):
@@ -271,7 +321,13 @@ def audit(
             low_name = path.name.lower()
             if any(low_name.endswith(sfx) for sfx in forbidden_dist_suffixes):
                 errors.append(f"forbidden file extension in dist: {rel_label}")
-            if path.suffix.lower() in dist_text_exts:
+            patterns = PRIVACY_PATTERNS if not local_patterns else [*PRIVACY_PATTERNS, *local_patterns]
+            if low_name.endswith(".json.br"):
+                _scan_json_privacy(path, rel_label, errors, patterns)
+            elif path.suffix.lower() == ".json":
+                if not _scan_json_privacy(path, rel_label, errors, patterns):
+                    _scan_text_privacy(path, rel_label, errors, local_patterns)
+            elif path.suffix.lower() in dist_text_exts:
                 _scan_text_privacy(path, rel_label, errors, local_patterns)
 
     prog_path = dist / "game_data/programs.json"
@@ -439,6 +495,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--asset-audit", action="store_true", help="cross-check game_data/programs.json against work/all/media.pak")
     parser.add_argument("--strict", action="store_true", help="fail non-zero if --asset-audit finds any unreferenced/stub misses")
     parser.add_argument("--allow-missing-assets", action="store_true", help="allow missing programs.json asset references in audit mode")
+    parser.add_argument("--lossless", action="store_true", help="apply pack_media.py lossless MapChip pruning when checking the manifest")
     args = parser.parse_args(argv)
 
     if args.asset_audit:
@@ -473,7 +530,12 @@ def main(argv: list[str] | None = None) -> int:
 
     dist = Path(args.dist).resolve()
     missing_prog_assets: list[str] = []
-    errors, stats = audit(dist, strict=not args.allow_missing_assets, missing_out=missing_prog_assets)
+    errors, stats = audit(
+        dist,
+        strict=not args.allow_missing_assets,
+        missing_out=missing_prog_assets,
+        lossless=True if args.lossless else None,
+    )
     if missing_prog_assets:
         print(
             f"PROGRAM_ASSET_MISSING count={len(missing_prog_assets)} "
