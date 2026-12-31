@@ -89,6 +89,7 @@ public partial class ModVfsBridge : RefCounted
     private readonly byte[]?[] _largeBufferPool;
     private long _mountEpoch;
     private int _nextAsyncJobId;
+    private int _reservedAsyncModJobs;
     private volatile bool _disposed;
 
     public ModVfsBridge() : this(IsMobileRuntime())
@@ -1010,24 +1011,44 @@ public partial class ModVfsBridge : RefCounted
         }
     }
 
+    private bool TryReserveAsyncModJobSlot()
+    {
+        while (true)
+        {
+            int cur = Volatile.Read(ref _reservedAsyncModJobs);
+            if (cur >= MaxConcurrentAsyncModJobs)
+                return false;
+            if (Interlocked.CompareExchange(ref _reservedAsyncModJobs, cur + 1, cur) == cur)
+                return true;
+        }
+    }
+
+    private void ReleaseAsyncModJobSlot() => Interlocked.Decrement(ref _reservedAsyncModJobs);
+
     public int StartImportModZipAsync(string modsDir, string srcZipPath, string displayName = "")
     {
         if (_disposed
             || string.IsNullOrWhiteSpace(modsDir)
             || string.IsNullOrWhiteSpace(srcZipPath)
-            || _asyncModJobs.Count >= MaxConcurrentAsyncModJobs)
+            || !TryReserveAsyncModJobSlot())
         {
             return -1;
         }
         int jobId = Interlocked.Increment(ref _nextAsyncJobId);
         if (jobId <= 0)
+        {
+            ReleaseAsyncModJobSlot();
             return -1;
+        }
         string modsDirCopy = modsDir;
         string srcZipCopy = srcZipPath;
         string displayCopy = displayName ?? "";
         Task<ModImportJobResult> task = Task.Run(() => ImportModZipCore(modsDirCopy, srcZipCopy, displayCopy, logErrors: false));
         if (!_asyncModJobs.TryAdd(jobId, task))
+        {
+            ReleaseAsyncModJobSlot();
             return -1;
+        }
         return jobId;
     }
 
@@ -1037,19 +1058,25 @@ public partial class ModVfsBridge : RefCounted
             || string.IsNullOrWhiteSpace(modsDir)
             || string.IsNullOrWhiteSpace(modId)
             || string.IsNullOrWhiteSpace(patchDir)
-            || _asyncModJobs.Count >= MaxConcurrentAsyncModJobs)
+            || !TryReserveAsyncModJobSlot())
         {
             return -1;
         }
         int jobId = Interlocked.Increment(ref _nextAsyncJobId);
         if (jobId <= 0)
+        {
+            ReleaseAsyncModJobSlot();
             return -1;
+        }
         string modsDirCopy = modsDir;
         string modIdCopy = modId;
         string patchDirCopy = patchDir;
         Task<ModImportJobResult> task = Task.Run(() => ExtractNestedPatchZipCore(modsDirCopy, modIdCopy, patchDirCopy, logErrors: false));
         if (!_asyncModJobs.TryAdd(jobId, task))
+        {
+            ReleaseAsyncModJobSlot();
             return -1;
+        }
         return jobId;
     }
 
@@ -1078,6 +1105,7 @@ public partial class ModVfsBridge : RefCounted
                 ["result"] = BuildImportError("异步 Mod 任务结果已被读取"),
             };
         }
+        ReleaseAsyncModJobSlot();
 
         ModImportJobResult res;
         try

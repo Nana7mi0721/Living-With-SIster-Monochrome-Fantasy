@@ -598,8 +598,8 @@ def package_ios(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> int:
 
     if not args.unsigned:
         preset_text = (repo_root / "godot/export_presets.cfg").read_text(encoding="utf-8") if (repo_root / "godot/export_presets.cfg").is_file() else ""
-        if 'application/app_store_team_id="XXXXXXXXXX"' in preset_text:
-            print("ERROR: placeholder iOS app_store_team_id='XXXXXXXXXX' in godot/export_presets.cfg must be replaced before signed export", file=sys.stderr, flush=True)
+        if 'application/app_store_team_id="XXXXXXXXXX"' in preset_text or 'application/app_store_team_id=""' in preset_text:
+            print("ERROR: iOS app_store_team_id in godot/export_presets.cfg must be set before signed export", file=sys.stderr, flush=True)
             return 2
 
     media_pak_path = normalize_cli_path(args.media_pak, repo_root) if args.media_pak.strip() else None
@@ -868,9 +868,13 @@ def package_ios(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> int:
             if not app_bin.is_file():
                 raise RuntimeError(f".app executable missing: {app_bin}")
 
-            nm_out = subprocess.run(["xcrun", "nm", "-gU", str(app_bin)], capture_output=True, text=True, timeout=60, check=False).stdout
-            dyld_out = subprocess.run(["xcrun", "dyld_info", "-exports", str(app_bin)], capture_output=True, text=True, timeout=60, check=False).stdout
-            verify_exported_picker_symbols(nm_out + "\n" + dyld_out, app_bin)
+            nm_res = subprocess.run(["xcrun", "nm", "-gU", str(app_bin)], capture_output=True, text=True, timeout=60, check=False)
+            dyld_res = subprocess.run(["xcrun", "dyld_info", "-exports", str(app_bin)], capture_output=True, text=True, timeout=60, check=False)
+            if nm_res.returncode != 0 and nm_res.stderr:
+                print(f"WARN: xcrun nm exited {nm_res.returncode}: {nm_res.stderr.strip()}", file=sys.stderr, flush=True)
+            if dyld_res.returncode != 0 and dyld_res.stderr:
+                print(f"WARN: xcrun dyld_info exited {dyld_res.returncode}: {dyld_res.stderr.strip()}", file=sys.stderr, flush=True)
+            verify_exported_picker_symbols(nm_res.stdout + "\n" + dyld_res.stdout, app_bin)
 
             verify_app_security(app_src, staging)
 
@@ -942,6 +946,10 @@ def package_ios(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> int:
                 run_step(inj_cmd, cwd=repo_root, env=env)
                 if not zipfile.is_zipfile(inj_out):
                     raise RuntimeError("Missing or invalid injected IPA")
+                with zipfile.ZipFile(inj_out) as injected_zf:
+                    bad_member = injected_zf.testzip()
+                    if bad_member is not None:
+                        raise RuntimeError(f"Injected IPA failed CRC verification: {bad_member}")
                 ipas.append(inj_out)
                 (staging / "media-lossless.pak").unlink(missing_ok=True)
 

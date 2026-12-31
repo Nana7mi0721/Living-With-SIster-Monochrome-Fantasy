@@ -711,6 +711,9 @@ func _on_worker_finished() -> void:
 	completed.emit(true)
 
 
+var _last_progress_tenths := -1
+
+
 func _set_progress(done_bytes: int, total_bytes: int = -1) -> void:
 	var eff_total := _total_bytes if total_bytes < 0 else total_bytes
 	var ratio := 1.0 if eff_total <= 0 else clampf(float(done_bytes) / float(eff_total), 0.0, 1.0)
@@ -719,10 +722,13 @@ func _set_progress(done_bytes: int, total_bytes: int = -1) -> void:
 	if _bar != null:
 		_bar.value = 100.0 * ratio
 	if _status != null and eff_total > 0:
-		_status.text = "已准备 %.1f / %.1f MB" % [
-			float(done_bytes) / 1048576.0,
-			float(eff_total) / 1048576.0,
-		]
+		var tenths := int(round((float(done_bytes) / 1048576.0) * 10.0))
+		if tenths != _last_progress_tenths:
+			_last_progress_tenths = tenths
+			_status.text = "已准备 %.1f / %.1f MB" % [
+				float(done_bytes) / 1048576.0,
+				float(eff_total) / 1048576.0,
+			]
 
 
 static func _resolve_root_abs(root: String) -> String:

@@ -651,7 +651,9 @@ public sealed partial class HboxRmmvSaveAdapter : ISaveFormatAdapter
             }
             writer.WriteEndArray();
         }
-        return StrictUtf8.GetString(ms.ToArray());
+        return ms.TryGetBuffer(out ArraySegment<byte> seg)
+            ? StrictUtf8.GetString(seg.AsSpan())
+            : StrictUtf8.GetString(ms.ToArray());
     }
 
     /// <summary>Encode <c>RPG Global</c> plain JSON with LZString Base64.</summary>
@@ -704,7 +706,9 @@ public sealed partial class HboxRmmvSaveAdapter : ISaveFormatAdapter
             writer.WriteNumber("@c", 1);
             writer.WriteEndObject();
         }
-        return StrictUtf8.GetString(ms.ToArray());
+        return ms.TryGetBuffer(out ArraySegment<byte> seg)
+            ? StrictUtf8.GetString(seg.AsSpan())
+            : StrictUtf8.GetString(ms.ToArray());
     }
 
     /// <summary>Encode <c>RPG Common</c> JsonEx string with LZString Base64.</summary>

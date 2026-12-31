@@ -66,13 +66,28 @@ internal static class BoundedDeflateReader
             ? Math.Min(maxOutputBytes, expectedOutputBytes)
             : maxOutputBytes;
 
-        byte[] inputCopy = compressed.Length == 0 ? Array.Empty<byte>() : compressed.ToArray();
+        byte[]? pooledInput = null;
+        byte[]? exactOutput = null;
         byte[] chunk = ArrayPool<byte>.Shared.Rent(ChunkBytes);
         try
         {
-            using var src = new MemoryStream(inputCopy, writable: false);
+            int inputLen = compressed.Length;
+            byte[] inputBuf;
+            if (inputLen == 0)
+            {
+                inputBuf = Array.Empty<byte>();
+            }
+            else
+            {
+                pooledInput = ArrayPool<byte>.Shared.Rent(inputLen);
+                compressed.CopyTo(pooledInput);
+                inputBuf = pooledInput;
+            }
+            using var src = new MemoryStream(inputBuf, 0, inputLen, writable: false);
             using var deflate = new DeflateStream(src, CompressionMode.Decompress, leaveOpen: false);
-            using var dst = new MemoryStream(Math.Min(hardLimit, ChunkBytes));
+            using MemoryStream? dst = expectedOutputBytes >= 0 ? null : new MemoryStream(Math.Min(hardLimit, ChunkBytes));
+            if (expectedOutputBytes >= 0)
+                exactOutput = expectedOutputBytes == 0 ? Array.Empty<byte>() : new byte[expectedOutputBytes];
 
             int total = 0;
             uint crc = 0xFFFFFFFFu;
@@ -90,16 +105,24 @@ internal static class BoundedDeflateReader
                     break;
                 }
 
-                int toRead = Math.Min(ChunkBytes, remaining);
-                int read = deflate.Read(chunk, 0, toRead);
-                if (read <= 0)
+                int read;
+                if (exactOutput != null)
                 {
-                    break;
+                    read = deflate.Read(exactOutput, total, remaining);
+                    if (read <= 0)
+                        break;
+                    for (int i = 0; i < read; i++)
+                        crc = Crc32Table[(crc ^ exactOutput[total + i]) & 0xFFu] ^ (crc >> 8);
                 }
-                dst.Write(chunk, 0, read);
-                for (int i = 0; i < read; i++)
+                else
                 {
-                    crc = Crc32Table[(crc ^ chunk[i]) & 0xFFu] ^ (crc >> 8);
+                    int toRead = Math.Min(ChunkBytes, remaining);
+                    read = deflate.Read(chunk, 0, toRead);
+                    if (read <= 0)
+                        break;
+                    dst!.Write(chunk, 0, read);
+                    for (int i = 0; i < read; i++)
+                        crc = Crc32Table[(crc ^ chunk[i]) & 0xFFu] ^ (crc >> 8);
                 }
                 total += read;
             }
@@ -120,7 +143,7 @@ internal static class BoundedDeflateReader
                 }
             }
 
-            output = dst.ToArray();
+            output = exactOutput ?? dst!.ToArray();
             return true;
         }
         catch (InvalidDataException)
@@ -136,6 +159,7 @@ internal static class BoundedDeflateReader
         finally
         {
             ArrayPool<byte>.Shared.Return(chunk);
+            if (pooledInput != null) ArrayPool<byte>.Shared.Return(pooledInput);
         }
     }
 }

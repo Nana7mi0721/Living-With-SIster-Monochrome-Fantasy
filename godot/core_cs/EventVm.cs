@@ -763,18 +763,35 @@ public sealed partial class EventVm
 
     private void StopDoomedSet()
     {
-        bool grew = true;
-        while (grew)
+        if (Instances.Count > 1 && _stopDoomed.Count > 0)
         {
-            grew = false;
+            Dictionary<int, List<int>>? childrenByParent = null;
             for (int i = 0; i < Instances.Count; i++)
             {
                 var other = Instances[i];
-                if (_stopDoomed.Contains(other.Id)) continue;
-                if (other.ParentId.HasValue && _stopDoomed.Contains(other.ParentId.Value))
+                if (!other.ParentId.HasValue) continue;
+                int parentId = other.ParentId.Value;
+                childrenByParent ??= new Dictionary<int, List<int>>();
+                if (!childrenByParent.TryGetValue(parentId, out List<int>? children))
                 {
-                    _stopDoomed.Add(other.Id);
-                    grew = true;
+                    children = new List<int>(2);
+                    childrenByParent[parentId] = children;
+                }
+                children.Add(other.Id);
+            }
+            if (childrenByParent != null)
+            {
+                var frontier = new Queue<int>(_stopDoomed);
+                while (frontier.Count > 0)
+                {
+                    int parentId = frontier.Dequeue();
+                    if (!childrenByParent.TryGetValue(parentId, out List<int>? children)) continue;
+                    for (int i = 0; i < children.Count; i++)
+                    {
+                        int childId = children[i];
+                        if (_stopDoomed.Add(childId))
+                            frontier.Enqueue(childId);
+                    }
                 }
             }
         }

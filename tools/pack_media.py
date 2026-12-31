@@ -483,14 +483,18 @@ def _lossless_entry(rel: str, raw: bytes) -> tuple[str, bytes, str]:
             if icc_profile:
                 save_args["icc_profile"] = icc_profile
             source.save(out, **save_args)
+            source.close()
             candidate = out.getvalue()
+            out.close()
             if len(candidate) >= len(raw):
                 return rel, raw, "kept"
         with Image.open(io.BytesIO(candidate)) as check:
-            if check.convert(mode).tobytes() != expected_pixels:
-                return rel, raw, "kept"
+            with check.convert(mode) as verified:
+                if verified.tobytes() != expected_pixels:
+                    return rel, raw, "kept"
         return rel, candidate, "webp_lossless"
-    except Exception:
+    except Exception as exc:
+        print(f"PACK_MEDIA_WARN lossless repack skipped for {rel}: {type(exc).__name__}", file=sys.stderr)
         return rel, raw, "kept"
 
 
@@ -1268,12 +1272,15 @@ def _apply_delta_packing(
     jpg_tolerance: int = DELTA_DEFAULT_JPG_TOLERANCE,
     webp_method: int = 4,
     min_side: int = 1,
+    protection: tuple[set[int], set[int]] | None = None,
 ) -> tuple[list[tuple[str, bytes]], int]:
     """Encode eligible repeated frames as bounded-depth WOLFDLT2 (Modes 1-3) deltas."""
     if _np is None:
         raise RuntimeError("NumPy is required for --delta mode (pip install numpy)")
 
-    preserved_deltas, protected_bases = _collect_existing_delta_protection(items)
+    preserved_deltas, protected_bases = (
+        protection if protection is not None else _collect_existing_delta_protection(items)
+    )
 
     if jobs > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
@@ -1570,6 +1577,7 @@ def main(argv: list[str] | None = None) -> int:
                 jpg_tolerance=args.delta_jpg_tolerance,
                 webp_method=args.delta_webp_method,
                 min_side=ASTC_MIN_SIDE if args.android_astc else 1,
+                protection=(_existing_deltas, protected_base_indices),
             )
             stats["delta"] = delta_count
     else:

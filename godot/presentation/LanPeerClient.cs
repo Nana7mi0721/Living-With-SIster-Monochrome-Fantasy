@@ -218,37 +218,49 @@ public partial class LanPeerClient : RefCounted
         Error = PathRedactor.Redact(error),
     };
 
-    private static SocketsHttpHandler CreatePeerHttpHandler(bool allowLoopback) => new()
-    {
-        UseProxy = false,
-        AllowAutoRedirect = false,
-        ConnectTimeout = ConnectTimeout,
-        ConnectCallback = async (context, connectCt) =>
+    private static readonly System.Net.Http.HttpClient SharedLanHttpClient = CreateSharedHttpClient(allowLoopback: false);
+    private static readonly System.Net.Http.HttpClient SharedLoopbackHttpClient = CreateSharedHttpClient(allowLoopback: true);
+
+    private static System.Net.Http.HttpClient GetSharedHttpClient(bool allowLoopback) =>
+        allowLoopback ? SharedLoopbackHttpClient : SharedLanHttpClient;
+
+    private static System.Net.Http.HttpClient CreateSharedHttpClient(bool allowLoopback) => new(
+        new SocketsHttpHandler
         {
-            if (!LanPeerDiscoveryProtocol.TryParseRfc1918Ipv4(context.DnsEndPoint.Host, out IPAddress targetIp, out _, allowLoopback))
+            UseProxy = false,
+            AllowAutoRedirect = false,
+            ConnectTimeout = ConnectTimeout,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+            ConnectCallback = async (context, connectCt) =>
             {
-                throw new HttpRequestException("仅支持连接局域网私网 IPv4 地址");
-            }
-            var socket = new System.Net.Sockets.Socket(
-                System.Net.Sockets.AddressFamily.InterNetwork,
-                System.Net.Sockets.SocketType.Stream,
-                System.Net.Sockets.ProtocolType.Tcp)
-            {
-                NoDelay = true,
-            };
-            try
-            {
-                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(connectCt);
-                timeoutCts.CancelAfter(ConnectTimeout);
-                await socket.ConnectAsync(new IPEndPoint(targetIp, context.DnsEndPoint.Port), timeoutCts.Token).ConfigureAwait(false);
-                return new System.Net.Sockets.NetworkStream(socket, ownsSocket: true);
-            }
-            catch
-            {
-                socket.Dispose();
-                throw;
-            }
+                if (!LanPeerDiscoveryProtocol.TryParseRfc1918Ipv4(context.DnsEndPoint.Host, out IPAddress targetIp, out _, allowLoopback))
+                {
+                    throw new HttpRequestException("仅支持连接局域网私网 IPv4 地址");
+                }
+                var socket = new System.Net.Sockets.Socket(
+                    System.Net.Sockets.AddressFamily.InterNetwork,
+                    System.Net.Sockets.SocketType.Stream,
+                    System.Net.Sockets.ProtocolType.Tcp)
+                {
+                    NoDelay = true,
+                };
+                try
+                {
+                    using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(connectCt);
+                    timeoutCts.CancelAfter(ConnectTimeout);
+                    await socket.ConnectAsync(new IPEndPoint(targetIp, context.DnsEndPoint.Port), timeoutCts.Token).ConfigureAwait(false);
+                    return new System.Net.Sockets.NetworkStream(socket, ownsSocket: true);
+                }
+                catch
+                {
+                    socket.Dispose();
+                    throw;
+                }
+            },
         },
+        disposeHandler: true)
+    {
+        Timeout = Timeout.InfiniteTimeSpan,
     };
 
     private async Task FetchPeerModListAsync(
@@ -265,8 +277,7 @@ public partial class LanPeerClient : RefCounted
         CancellationToken pullCt = totalCts.Token;
         try
         {
-            using var handler = CreatePeerHttpHandler(allowLoopback);
-            using var http = new System.Net.Http.HttpClient(handler) { Timeout = RequestTimeout };
+            System.Net.Http.HttpClient http = GetSharedHttpClient(allowLoopback);
             string url = $"http://{host}:{port}/api/peer/mods";
             using var req = new HttpRequestMessage(HttpMethod.Get, url);
             req.Headers.Add("X-Upload-Token", token);
@@ -378,8 +389,7 @@ public partial class LanPeerClient : RefCounted
             string fullDestDir = Path.GetFullPath(destDir);
             Directory.CreateDirectory(fullDestDir);
 
-            using var handler = CreatePeerHttpHandler(allowLoopback);
-            using var http = new System.Net.Http.HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+            System.Net.Http.HttpClient http = GetSharedHttpClient(allowLoopback);
             string url = $"http://{host}:{port}/api/peer/mods/download?name={Uri.EscapeDataString(modName)}";
             using var req = new HttpRequestMessage(HttpMethod.Get, url);
             req.Headers.Add("X-Upload-Token", token);
@@ -533,43 +543,7 @@ public partial class LanPeerClient : RefCounted
         bool batchCommitted = false;
         try
         {
-            using var handler = new SocketsHttpHandler
-            {
-                UseProxy = false,
-                AllowAutoRedirect = false,
-                ConnectTimeout = ConnectTimeout,
-                ConnectCallback = async (context, connectCt) =>
-                {
-                    if (!LanPeerDiscoveryProtocol.TryParseRfc1918Ipv4(context.DnsEndPoint.Host, out IPAddress targetIp, out _, allowLoopback))
-                    {
-                        throw new HttpRequestException("仅支持连接局域网私网 IPv4 地址");
-                    }
-                    var socket = new System.Net.Sockets.Socket(
-                        System.Net.Sockets.AddressFamily.InterNetwork,
-                        System.Net.Sockets.SocketType.Stream,
-                        System.Net.Sockets.ProtocolType.Tcp)
-                    {
-                        NoDelay = true,
-                    };
-                    try
-                    {
-                        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(connectCt);
-                        timeoutCts.CancelAfter(ConnectTimeout);
-                        await socket.ConnectAsync(new IPEndPoint(targetIp, context.DnsEndPoint.Port), timeoutCts.Token).ConfigureAwait(false);
-                        return new System.Net.Sockets.NetworkStream(socket, ownsSocket: true);
-                    }
-                    catch
-                    {
-                        socket.Dispose();
-                        throw;
-                    }
-                },
-            };
-            using var http = new System.Net.Http.HttpClient(handler)
-            {
-                Timeout = RequestTimeout,
-            };
-
+            System.Net.Http.HttpClient http = GetSharedHttpClient(allowLoopback);
             string baseUrl = $"http://{host}:{port}";
 
             // Step 1: Verify pairing code & read peer metadata via /api/meta (hard cap 64 KiB).

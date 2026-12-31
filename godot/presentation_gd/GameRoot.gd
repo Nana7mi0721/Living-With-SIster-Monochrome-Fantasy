@@ -688,7 +688,7 @@ func _exit_tree() -> void:
 	_transitions.clear_refs()
 	if not _is_headless():
 		_set_gamepad_screen_keep_on(false)
-		OS.low_processor_usage_mode = false
+		if OS.low_processor_usage_mode: OS.low_processor_usage_mode = false
 		if is_desktop_platform():
 			DisplayServer.cursor_set_shape(DisplayServer.CURSOR_ARROW)
 
@@ -1874,7 +1874,7 @@ func _notification(what: int) -> void:
 		elif not _is_headless():
 			_release_frame_pacing()
 			_prefs.set_background_vsync_safe()
-			OS.low_processor_usage_mode = false
+			if OS.low_processor_usage_mode: OS.low_processor_usage_mode = false
 			Engine.max_fps = 10
 		return
 	if what == NOTIFICATION_OS_MEMORY_WARNING:
@@ -1928,7 +1928,7 @@ func _notification(what: int) -> void:
 			_idle_throttle_active = false
 			_release_frame_pacing()
 			_prefs.set_background_vsync_safe()
-			OS.low_processor_usage_mode = false
+			if OS.low_processor_usage_mode: OS.low_processor_usage_mode = false
 			_last_window_mode = DisplayServer.WINDOW_MODE_MINIMIZED
 			# Keep minimized desktop throttle at 10 fps so 60Hz catch-up (6 steps <= MAX_STEPS_PER_FRAME=8) stays aligned with audio.
 			Engine.max_fps = 10
@@ -1965,7 +1965,7 @@ func _notification(what: int) -> void:
 	if not _is_headless() and is_desktop_platform():
 		_release_frame_pacing()
 		_prefs.set_background_vsync_safe()
-		OS.low_processor_usage_mode = false
+		if OS.low_processor_usage_mode: OS.low_processor_usage_mode = false
 		Engine.max_fps = 10
 
 
@@ -3114,7 +3114,7 @@ func set_low_power_idle_throttle(enabled: bool, show_feedback: bool = true) -> b
 	_prefs.low_power_idle_throttle = enabled
 	if not enabled:
 		if not _is_headless():
-			OS.low_processor_usage_mode = false
+			if OS.low_processor_usage_mode: OS.low_processor_usage_mode = false
 		_wake_from_idle_throttle()
 	_save_display_settings()
 	if show_feedback:
@@ -3715,7 +3715,7 @@ func _on_settings_tab_reset_requested(tab: String) -> void:
 			_apply_performance_tier()
 			if not _prefs.low_power_idle_throttle:
 				if not _is_headless():
-					OS.low_processor_usage_mode = false
+					if OS.low_processor_usage_mode: OS.low_processor_usage_mode = false
 				_wake_from_idle_throttle()
 			_save_display_settings()
 			_show_toast("已恢复画面页默认设置")

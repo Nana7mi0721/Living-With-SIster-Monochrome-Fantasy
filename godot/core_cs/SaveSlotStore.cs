@@ -491,10 +491,25 @@ internal sealed class SaveSlotStore
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
         {
+            bool rolledBack = false;
             if (bakTombstone != null && File.Exists(bakTombstone) && !File.Exists(bakPath))
-                try { File.Move(bakTombstone, bakPath); } catch { }
+            {
+                try { File.Move(bakTombstone, bakPath); rolledBack = true; }
+                catch (Exception rbEx) when (rbEx is IOException or UnauthorizedAccessException)
+                {
+                    Console.Error.WriteLine($"[SaveSlotStore] backup rollback failed for slot {slot:00}: {rbEx.GetType().Name}");
+                }
+            }
             if (mainTombstone != null && File.Exists(mainTombstone) && !File.Exists(mainPath))
-                try { File.Move(mainTombstone, mainPath); } catch { }
+            {
+                try { File.Move(mainTombstone, mainPath); rolledBack = true; }
+                catch (Exception rbEx) when (rbEx is IOException or UnauthorizedAccessException)
+                {
+                    Console.Error.WriteLine($"[SaveSlotStore] main rollback failed for slot {slot:00}: {rbEx.GetType().Name}");
+                }
+            }
+            if (rolledBack)
+                AtomicFileIo.FsyncParentDirectory(mainPath);
             InvalidateSaveCache(mainPath);
             InvalidateSaveCache(bakPath);
             _view.SetStatus($"delete slot {slot:00} failed: {ex.Message}");

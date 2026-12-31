@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -72,13 +73,31 @@ internal sealed class SaveBatchTransaction
     private readonly List<PendingWrite> _entries = [];
     private readonly Dictionary<string, int> _indexByPath = new(AtomicFileIo.PathComparer);
 
+    [DllImport("libc", EntryPoint = "geteuid")]
+    private static extern uint PosixGetEuid();
+
     internal static string DirectoryLeasePath(string directory)
     {
         string normalized = AtomicFileIo.NormalizePathKey(directory);
         if (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS())
             normalized = normalized.ToUpperInvariant();
         byte[] digest = SHA256.HashData(Encoding.UTF8.GetBytes(normalized));
-        return Path.Combine(Path.GetTempPath(), ".lwsmf-savebatch", Convert.ToHexString(digest) + DirectoryLeaseSuffix);
+        string leaseDir = OperatingSystem.IsWindows()
+            ? Path.Combine(Path.GetTempPath(), ".lwsmf-savebatch")
+            : Path.Combine(Path.GetTempPath(), $".lwsmf-savebatch-{TryGetPosixUid()}");
+        return Path.Combine(leaseDir, Convert.ToHexString(digest) + DirectoryLeaseSuffix);
+    }
+
+    private static string TryGetPosixUid()
+    {
+        try
+        {
+            return PosixGetEuid().ToString(CultureInfo.InvariantCulture);
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return "user";
+        }
     }
 
     internal static IDisposable AcquireForMutation(string path)
@@ -195,12 +214,16 @@ internal sealed class SaveBatchTransaction
                 AtomicFileIo.FsyncParentDirectory(logs[i]);
             }
 
+            var committedDirs = new HashSet<string>(AtomicFileIo.PathComparer);
             foreach (StagedEntry entry in journal.Entries)
             {
                 onBeforeCommit?.Invoke(entry.TargetPath);
-                ApplyStage(entry);
+                ApplyStage(entry, fsyncParent: false);
+                committedDirs.Add(Path.GetDirectoryName(entry.TargetPath)!);
                 invalidateCache?.Invoke(entry.TargetPath);
             }
+            foreach (string dir in committedDirs)
+                AtomicFileIo.FsyncParentDirectory(Path.Combine(dir, ".sync"));
             Publish(journal.Marker, "1"u8);
         }
         catch (Exception commitEx)
@@ -280,13 +303,14 @@ internal sealed class SaveBatchTransaction
         }
     }
 
-    private static void ApplyStage(StagedEntry entry)
+    private static void ApplyStage(StagedEntry entry, bool fsyncParent = true)
     {
         EnsureSafeSavePath(entry.TargetPath, entry.TargetPath);
         EnsureSafeSavePath(entry.StagePath, entry.TargetPath);
         AtomicFileIo.MoveWithRetry(entry.StagePath, entry.TargetPath);
         entry.Committed = true;
-        AtomicFileIo.FsyncParentDirectory(entry.TargetPath);
+        if (fsyncParent)
+            AtomicFileIo.FsyncParentDirectory(entry.TargetPath);
     }
 
     private static List<Exception> Rollback(SaveBatchJournal journal, Action<string>? invalidateCache, bool recovering)

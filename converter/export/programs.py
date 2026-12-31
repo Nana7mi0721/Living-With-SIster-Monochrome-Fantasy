@@ -133,6 +133,11 @@ class _Payload:
 
 def encode_lwsbin(doc: dict) -> bytes:
     """Index offsets are absolute. Map ordinal i owns string ID i for file lookup."""
+    return b"".join(_encode_lwsbin_parts(doc))
+
+
+def _encode_lwsbin_parts(doc: dict) -> tuple[bytes, bytearray, bytearray, bytearray]:
+    """Build lwsbin segments without materializing a second contiguous buffer."""
     payload = _Payload()
     maps = sorted(doc.get("maps", []), key=lambda m: m["id"])
     events = sorted(doc.get("common_events", []), key=lambda e: e["id"])
@@ -170,16 +175,17 @@ def encode_lwsbin(doc: dict) -> bytes:
     for layout, rows in ((_COMMON_INDEX, common_index), (_MAP_INDEX, map_index)):
         for pid, start, *fields in rows:
             index.extend(layout.pack(pid, data_at + start, *fields))
-    return b"".join((header, pool, index, payload.data))
+    return header, pool, index, payload.data
 
 
 def write_lwsbin(doc: dict, path: str) -> None:
-    data = encode_lwsbin(doc)
+    parts = _encode_lwsbin_parts(doc)
     directory = os.path.dirname(os.path.abspath(path))
     fd, name = tempfile.mkstemp(dir=directory)
     try:
         with os.fdopen(fd, "wb") as out:
-            out.write(data)
+            for part in parts:
+                out.write(part)
             out.flush()
             os.fsync(out.fileno())
         os.replace(name, path)

@@ -3997,6 +3997,13 @@ class MobileToolsTest(unittest.TestCase):
             for d in view_filters[0].findall("data")
             if f"{{{ns['android']}}}mimeType" in d.attrib
         }
+        view_schemes = {
+            d.attrib.get(f"{{{ns['android']}}}scheme")
+            for d in view_filters[0].findall("data")
+            if f"{{{ns['android']}}}scheme" in d.attrib
+        }
+        self.assertNotIn("file", view_schemes)
+        self.assertIn("content", view_schemes)
         self.assertNotIn("android.intent.category.BROWSABLE", view_cats)
         self.assertNotIn("*/*", view_mimes)
         self.assertIn("application/zip", view_mimes)
@@ -4005,7 +4012,12 @@ class MobileToolsTest(unittest.TestCase):
         self.assertEqual(len(send_filters), 2)
         for sf in send_filters:
             sf_mimes = {d.attrib.get(f"{{{ns['android']}}}mimeType") for d in sf.findall("data")}
-            self.assertIn("*/*", sf_mimes)
+            self.assertNotIn("*/*", sf_mimes)
+            self.assertIn("application/zip", sf_mimes)
+            self.assertIn("application/x-zip-compressed", sf_mimes)
+            self.assertIn("application/json", sf_mimes)
+            self.assertIn("application/octet-stream", sf_mimes)
+            self.assertIn("text/plain", sf_mimes)
 
         mm_text = (REPO_ROOT / "godot/platform/ios/LwsmfIosFilePicker.mm").read_text(encoding="utf-8")
         self.assertIn("picker presentation timed out or was dismissed before appearing", mm_text)

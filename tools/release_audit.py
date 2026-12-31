@@ -222,16 +222,30 @@ def audit(
 
     pck_path = dist / "game/Lwsmf.pck"
     if pck_path.is_file():
-        pck_bytes = pck_path.read_bytes()
-        for needle in (
+        needles = (
             b"core_cs.Tests/",
             b"addons/godot_ai",
             b"res://tests/",
             b"res://tests_gd/",
             b"mobile_data/",
-        ):
-            if needle in pck_bytes:
-                errors.append(f"Lwsmf.pck contains excluded dev content matching {needle.decode('utf-8')}")
+        )
+        found: set[bytes] = set()
+        chunk_size = 1024 * 1024
+        overlap = max(len(n) for n in needles) - 1
+        tail = b""
+        with pck_path.open("rb") as pck_fh:
+            while len(found) < len(needles):
+                chunk = pck_fh.read(chunk_size)
+                if not chunk:
+                    break
+                buf = tail + chunk
+                for needle in needles:
+                    if needle not in found and needle in buf:
+                        found.add(needle)
+                        errors.append(
+                            f"Lwsmf.pck contains excluded dev content matching {needle.decode('utf-8')}"
+                        )
+                tail = buf[-overlap:] if overlap > 0 else b""
 
     pak_paths: set[str] = set()
     pak_is_lossless = False
@@ -472,8 +486,10 @@ def repo_scan(repo_root: Path) -> list[str]:
         ".kt", ".kts", ".java", ".js", ".html", ".css", ".ini", ".gradle", ".swift",
         ".xml", ".properties", ".pro", ".mm", ".m", ".h",
         ".tmpl", ".iss", ".csv", ".ct", ".import", ".uid",
+        ".env", ".plist", ".entitlements", ".pbxproj", ".xcconfig",
+        ".props", ".targets", ".sln",
     }
-    text_names = {".editorconfig", ".gitattributes", ".gitignore"}
+    text_names = {".editorconfig", ".gitattributes", ".gitignore", ".env"}
     extra_patterns = _load_local_privacy_patterns(repo_root, errors)
     for rel in candidates:
         if not rel:

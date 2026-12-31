@@ -499,7 +499,7 @@ internal object AndroidDisplayRefreshHelper {
         return TargetFrameRatePlan(
             preferredDisplayModeId = matched?.modeId ?: 0,
             preferredRefreshRate = if (targetFps >= 60) target else 0f,
-            surfaceFrameRate = if (targetFps >= 60) target else 0f,
+            surfaceFrameRate = target,
         )
     }
 
@@ -527,7 +527,9 @@ internal object AndroidDisplayRefreshHelper {
         }
         val rate = plan.surfaceFrameRate
         val fixedSource = rate > 0f
-        return runCatching { applySurfaceFrameRate(rate, fixedSource, fixedSource) }.getOrDefault(false)
+        // Preserve CHANGE_FRAME_RATE_ALWAYS for explicit >=60 Hz locks so 120 Hz panels do not ignore 60 Hz caps.
+        val changeAlways = rate >= 60f
+        return runCatching { applySurfaceFrameRate(rate, fixedSource, changeAlways) }.getOrDefault(false)
     }
 }
 
@@ -1170,8 +1172,15 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
             emitSaveExportFailed(reason, pending.exportToken)
         } ?: return
         try {
-            @Suppress("DEPRECATION")
-            val providers = context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_PROVIDERS).providers
+            val providers = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageInfo(
+                    context.packageName,
+                    PackageManager.PackageInfoFlags.of(PackageManager.GET_PROVIDERS.toLong()),
+                ).providers
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_PROVIDERS).providers
+            }
             val selfAuthorities = providers.orEmpty().flatMap { it.authority.orEmpty().split(';') }.toSet()
             val error = AndroidExportHelpers.exportDestinationError(
                 destUri.scheme, destUri.authority, context.packageName, selfAuthorities,

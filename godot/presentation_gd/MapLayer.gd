@@ -230,7 +230,8 @@ func clear() -> void:
 	_bits.clear()
 	_origin = Vector2i.ZERO
 	_leader_cell = Vector2i.ZERO
-	_leader.hide()
+	if _leader != null:
+		_leader.hide()
 	_clear_tiles()
 
 

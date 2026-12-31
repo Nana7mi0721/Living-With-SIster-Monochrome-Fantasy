@@ -736,6 +736,48 @@ static func _snapshot_rollback_files(save_dir: String, result: PackedStringArray
 	return true
 
 
+static func _copy_file_streaming_atomic(src_path: String, dst_path: String) -> bool:
+	const COPY_CHUNK := 65536
+	var src := FileAccess.open(src_path, FileAccess.READ)
+	if src == null:
+		return false
+	var expected_len := src.get_length()
+	if expected_len < 0 or src.get_error() != OK:
+		src.close()
+		return false
+	var part_path: String = _ZipCodec.unique_temp_path(dst_path, "copy")
+	var dst := FileAccess.open(part_path, FileAccess.WRITE)
+	if dst == null:
+		src.close()
+		return false
+	var copied := 0
+	var ok := true
+	while copied < expected_len:
+		var want := mini(COPY_CHUNK, expected_len - copied)
+		var buf := src.get_buffer(want)
+		var read_err := src.get_error()
+		if buf.size() != want or (read_err != OK and read_err != ERR_FILE_EOF):
+			ok = false
+			break
+		if not dst.store_buffer(buf) or dst.get_error() != OK:
+			ok = false
+			break
+		copied += buf.size()
+	if ok:
+		dst.flush()
+		if dst.get_error() != OK or copied != expected_len:
+			ok = false
+	src.close()
+	dst.close()
+	if not ok:
+		DirAccess.remove_absolute(part_path)
+		return false
+	if not _ZipCodec.commit_part_file(part_path, dst_path):
+		DirAccess.remove_absolute(part_path)
+		return false
+	return true
+
+
 static func _snapshot_save_dir(save_dir: String) -> Dictionary:
 	var dir_err := _validate_save_dir(save_dir)
 	if not dir_err.is_empty():
@@ -745,20 +787,17 @@ static func _snapshot_save_dir(save_dir: String) -> Dictionary:
 		return {"ok": false, "dir": snap_dir, "files": PackedStringArray(), "error": "无法创建回滚目录"}
 	var existing := PackedStringArray()
 	if not _snapshot_rollback_files(save_dir, existing):
-		return {"ok": false, "dir": snap_dir, "files": existing, "error": "无法列出存档目录"}
+		remove_dir_recursive(snap_dir)
+		return {"ok": false, "dir": "", "files": existing, "error": "无法列出存档目录"}
 	var ok := true
 	for name in existing:
-		var src := FileAccess.open(save_dir.path_join(name), FileAccess.READ)
-		if src == null:
+		if not _copy_file_streaming_atomic(save_dir.path_join(name), snap_dir.path_join(name)):
 			ok = false
 			break
-		var raw := src.get_buffer(src.get_length())
-		var read_ok := src.get_error() == OK or src.eof_reached()
-		src.close()
-		if not read_ok or not write_bytes_atomic(snap_dir.path_join(name), raw):
-			ok = false
-			break
-	return {"ok": ok, "dir": snap_dir, "files": existing, "error": "" if ok else "快照复制失败"}
+	if not ok:
+		remove_dir_recursive(snap_dir)
+		return {"ok": false, "dir": "", "files": existing, "error": "快照复制失败"}
+	return {"ok": true, "dir": snap_dir, "files": existing, "error": ""}
 
 
 static func mark_recovery_snapshot_keep(snap_dir: String) -> bool:
@@ -786,15 +825,7 @@ static func _rollback_save_dir_detailed(save_dir: String, snap: Dictionary) -> D
 			if DirAccess.remove_absolute(save_dir.path_join(cur_name)) != OK:
 				failed_steps.append("删除新增文件失败：%s" % cur_name)
 	for orig_name in orig_files:
-		var src_path := snap_dir.path_join(orig_name)
-		var src := FileAccess.open(src_path, FileAccess.READ)
-		if src == null:
-			failed_steps.append("读取快照失败：%s" % orig_name)
-			continue
-		var raw := src.get_buffer(src.get_length())
-		var read_ok := src.get_error() == OK or src.eof_reached()
-		src.close()
-		if not read_ok or not write_bytes_atomic(save_dir.path_join(orig_name), raw):
+		if not _copy_file_streaming_atomic(snap_dir.path_join(orig_name), save_dir.path_join(orig_name)):
 			failed_steps.append("恢复文件失败：%s" % orig_name)
 	if failed_steps.is_empty():
 		remove_dir_recursive(snap_dir)

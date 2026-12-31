@@ -120,6 +120,8 @@ func recycle(holder: Control) -> void:
 		child.runs = []
 		child.text = ""
 		child.remove_theme_font_size_override(&"font_size")
+		child.add_theme_constant_override(&"outline_size", 0)
+		child.add_theme_color_override(&"font_color", Color(0, 0, 0, 0))
 		text.append(holder)
 	else:
 		holder.queue_free()

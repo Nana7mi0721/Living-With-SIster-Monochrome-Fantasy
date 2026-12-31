@@ -909,7 +909,7 @@ public sealed class WolfArchiveReader : IDisposable
 
     private void ParseV6OrV7()
     {
-        int headerLen = Version == 7 ? 28 : 28;
+        const int headerLen = 28;
         if (_stream.Length < headerLen)
             throw new InvalidDataException($"DXArchive v{Version} header truncated.");
 
@@ -1113,8 +1113,12 @@ public sealed class WolfArchiveReader : IDisposable
 
         uint fileHeadNum = BinaryPrimitives.ReadUInt32LittleEndian(headSpan.Slice(dirPos + 8, 4));
         uint fileHeadAddr = BinaryPrimitives.ReadUInt32LittleEndian(headSpan.Slice(dirPos + 12, 4));
-        if (fileHeadNum > (uint)MaxEntries)
+        if (fileHeadNum > (uint)MaxEntries || fileHeadNum > (uint)(MaxEntries - entries.Count))
             throw new InvalidDataException($"DXArchive v{Version} entry count exceeds limit.");
+        int fileTableStart = checked(fileTabOffset + checked((int)fileHeadAddr));
+        if (fileTableStart < fileTabOffset || fileTableStart > dirTabOffset
+            || (long)fileHeadNum * 44L > dirTabOffset - fileTableStart)
+            throw new InvalidDataException($"DXArchive v{Version} FILEHEAD table out of bounds.");
 
         for (uint i = 0; i < fileHeadNum; i++)
         {
@@ -1503,8 +1507,8 @@ public sealed class WolfArchiveReader : IDisposable
     {
         if (destination.Length < 0 || destination.Length > MaxEntryBytes)
             throw new InvalidDataException($"Read length out of bounds: {destination.Length}.");
-        if (offset < 0 || offset + destination.Length > _stream.Length)
-            throw new InvalidDataException($"Read span [{offset}..{offset + destination.Length}) exceeds archive length {_stream.Length}.");
+        if (offset < 0 || destination.Length > _stream.Length || offset > _stream.Length - destination.Length)
+            throw new InvalidDataException($"Read span [{offset}..{offset + (long)destination.Length}) exceeds archive length {_stream.Length}.");
         _stream.Seek(offset, SeekOrigin.Begin);
         _stream.ReadExactly(destination);
     }

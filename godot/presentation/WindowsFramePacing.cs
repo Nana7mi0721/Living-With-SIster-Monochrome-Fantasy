@@ -105,21 +105,21 @@ public partial class WindowsFramePacing : RefCounted
 
         public bool IsAcquired => Volatile.Read(ref _periodAcquired) != 0;
 
-        public void Release()
+        public void Release(bool fromFinalizer = false)
         {
             CloseTimerHandle();
-            ReleasePeriodIfHeld();
+            ReleasePeriodIfHeld(fromFinalizer);
         }
 
         public void DisposeFinal()
         {
-            Release();
+            Release(fromFinalizer: false);
             GC.SuppressFinalize(this);
         }
 
         ~NativeResources()
         {
-            Release();
+            Release(fromFinalizer: true);
         }
 
         private void CloseTimerHandle()
@@ -128,9 +128,13 @@ public partial class WindowsFramePacing : RefCounted
             handle?.Dispose();
         }
 
-        private void ReleasePeriodIfHeld()
+        private void ReleasePeriodIfHeld(bool fromFinalizer)
         {
-            if (Interlocked.Exchange(ref _periodAcquired, 0) == 1)
+            if (Interlocked.Exchange(ref _periodAcquired, 0) != 1)
+                return;
+            if (fromFinalizer)
+                ThreadPool.UnsafeQueueUserWorkItem(static _ => ReleaseGlobalPeriod(), null);
+            else
                 ReleaseGlobalPeriod();
         }
     }
@@ -346,7 +350,7 @@ public partial class WindowsFramePacing : RefCounted
         else
         {
             Volatile.Write(ref _disposed, true);
-            _resources.Release();
+            _resources.Release(fromFinalizer: true);
         }
         base.Dispose(disposing);
     }

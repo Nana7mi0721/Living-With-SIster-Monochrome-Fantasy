@@ -13,7 +13,7 @@ on:
       - 'tools/templates/**'
       - '.github/workflows/custom-templates.yml'
 
-# Action pinning policy: official GitHub actions/* track major tags; third-party actions pin full commit SHAs.
+# Action pinning policy: all GitHub Actions (including actions/*) are pinned to full 40-char commit SHAs.
 permissions:
   contents: read
 

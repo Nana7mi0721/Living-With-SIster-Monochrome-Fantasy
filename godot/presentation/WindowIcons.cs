@@ -706,8 +706,24 @@ public partial class WindowIcons : RefCounted
         int desiredHeight,
         uint flags);
 
-    [DllImport("user32.dll", EntryPoint = "SendMessageW", SetLastError = true)]
-    private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+    private static IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam)
+    {
+        SendMessageTimeoutW(window, message, wParam, lParam, SmtoAbortIfHung, SendMessageTimeoutMs, out IntPtr result);
+        return result;
+    }
+
+    private const uint SmtoAbortIfHung = 0x0002;
+    private const uint SendMessageTimeoutMs = 200;
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", SetLastError = true)]
+    private static extern IntPtr SendMessageTimeoutW(
+        IntPtr window,
+        uint message,
+        IntPtr wParam,
+        IntPtr lParam,
+        uint fuFlags,
+        uint uTimeout,
+        out IntPtr lpdwResult);
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetAncestor(IntPtr window, uint flags);

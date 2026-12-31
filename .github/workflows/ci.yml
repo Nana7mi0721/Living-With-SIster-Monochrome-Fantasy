@@ -6,7 +6,7 @@ on:
   pull_request:
     branches: [ master, main ]
 
-# Action pinning policy: official GitHub actions/* track major tags; third-party actions pin full commit SHAs.
+# Action pinning policy: all GitHub Actions (including actions/*) are pinned to full 40-char commit SHAs.
 permissions:
   contents: read
 
@@ -158,7 +158,7 @@ jobs:
               "https://github.com/godotengine/godot/releases/download/${GODOT_RELEASE}/Godot_v${GODOT_RELEASE}_mono_export_templates.tpz"
             printf '%s  %s\n' "$GODOT_EXPORT_TEMPLATES_SHA256" "$TMP_TPZ" | sha256sum -c -
             python3 - "$TMP_TPZ" "$BOOTSTRAP_DIR" <<'PY'
-          import io, sys, zipfile
+          import shutil, sys, tempfile, zipfile
           from pathlib import Path
 
           tpz = Path(sys.argv[1])
@@ -170,15 +170,18 @@ jobs:
               "gradle/wrapper/gradle-wrapper.properties",
               "libs/release/godot-lib.template_release.aar",
           )
-          with zipfile.ZipFile(tpz, "r") as outer:
-              inner_bytes = outer.read("templates/android_source.zip")
-          with zipfile.ZipFile(io.BytesIO(inner_bytes), "r") as zf:
-              for m in members:
-                  dst = out / m
-                  dst.parent.mkdir(parents=True, exist_ok=True)
-                  dst.write_bytes(zf.read(m))
-                  if m == "gradlew":
-                      dst.chmod(0o755)
+          with tempfile.NamedTemporaryFile(suffix=".zip") as tmp_inner:
+              with zipfile.ZipFile(tpz, "r") as outer, outer.open("templates/android_source.zip") as src:
+                  shutil.copyfileobj(src, tmp_inner, length=1024 * 1024)
+              tmp_inner.flush()
+              with zipfile.ZipFile(tmp_inner.name, "r") as zf:
+                  for m in members:
+                      dst = out / m
+                      dst.parent.mkdir(parents=True, exist_ok=True)
+                      with zf.open(m) as in_fh, dst.open("wb") as out_fh:
+                          shutil.copyfileobj(in_fh, out_fh, length=1024 * 1024)
+                      if m == "gradlew":
+                          dst.chmod(0o755)
           PY
             rm -f "$TMP_TPZ"
           fi

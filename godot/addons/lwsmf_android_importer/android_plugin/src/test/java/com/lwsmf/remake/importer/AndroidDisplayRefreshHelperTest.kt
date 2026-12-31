@@ -102,11 +102,27 @@ class AndroidDisplayRefreshHelperTest {
         assertEquals(60.0f, plan60.surfaceFrameRate, 0.001f)
 
         for (lowTarget in listOf(30, 15, 0)) {
-            val resetPlan = AndroidDisplayRefreshHelper.buildTargetFrameRatePlan(modes, 1440, 3168, lowTarget)
-            assertEquals(0, resetPlan.preferredDisplayModeId)
-            assertEquals(0.0f, resetPlan.preferredRefreshRate, 0.001f)
-            assertEquals(0.0f, resetPlan.surfaceFrameRate, 0.001f)
+            val lowPlan = AndroidDisplayRefreshHelper.buildTargetFrameRatePlan(modes, 1440, 3168, lowTarget)
+            assertEquals(0, lowPlan.preferredDisplayModeId)
+            assertEquals(0.0f, lowPlan.preferredRefreshRate, 0.001f)
+            assertEquals(lowTarget.toFloat(), lowPlan.surfaceFrameRate, 0.001f)
         }
+        val recordedChangeAlways = mutableListOf<Boolean>()
+        AndroidDisplayRefreshHelper.applyTargetFrameRatePlan(
+            requiresSurfaceApi = true,
+            plan = plan60,
+            applyWindowAttributes = { true },
+            hasValidSurface = { true },
+            applySurfaceFrameRate = { _, _, changeAlways -> recordedChangeAlways.add(changeAlways); true },
+        )
+        AndroidDisplayRefreshHelper.applyTargetFrameRatePlan(
+            requiresSurfaceApi = true,
+            plan = AndroidDisplayRefreshHelper.buildTargetFrameRatePlan(modes, 1440, 3168, 30),
+            applyWindowAttributes = { true },
+            hasValidSurface = { true },
+            applySurfaceFrameRate = { _, _, changeAlways -> recordedChangeAlways.add(changeAlways); true },
+        )
+        assertEquals(listOf(true, false), recordedChangeAlways)
     }
 
     @Test

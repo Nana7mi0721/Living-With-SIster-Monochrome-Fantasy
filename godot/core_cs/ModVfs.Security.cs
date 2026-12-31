@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
@@ -516,7 +517,8 @@ public sealed partial class ModVfs : IDisposable
                     if (!IsSafeArchiveEntryPath(rel, out string safeRel) || IsIgnorableEntry(safeRel))
                         continue;
                     long size = 0;
-                    try { size = new FileInfo(filePath).Length; } catch { }
+                    try { size = new FileInfo(filePath).Length; }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
                     rawItems.Add((safeRel, filePath, size));
                 }
                 rawItems.Sort((a, b) => string.Compare(a.SafeRel, b.SafeRel, StringComparison.OrdinalIgnoreCase));
@@ -637,17 +639,24 @@ public sealed partial class ModVfs : IDisposable
 
     private static long CopyBounded(Stream input, Stream output, long maxBytes)
     {
-        byte[] buf = new byte[65536];
-        long total = 0;
-        int n;
-        while ((n = input.Read(buf, 0, buf.Length)) > 0)
+        byte[] buf = ArrayPool<byte>.Shared.Rent(65536);
+        try
         {
-            total += n;
-            if (total > maxBytes)
-                throw new InvalidDataException($"条目解压后超过上限 ({maxBytes} bytes)");
-            output.Write(buf, 0, n);
+            long total = 0;
+            int n;
+            while ((n = input.Read(buf, 0, buf.Length)) > 0)
+            {
+                total += n;
+                if (total > maxBytes)
+                    throw new InvalidDataException($"条目解压后超过上限 ({maxBytes} bytes)");
+                output.Write(buf, 0, n);
+            }
+            return total;
         }
-        return total;
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+        }
     }
 
     public static void InspectDirectoryHeuristics(
@@ -819,67 +828,81 @@ public sealed partial class ModVfs : IDisposable
         }
         int searchLen = (int)Math.Min(len, 22 + 65535);
         long searchStart = len - searchLen;
-        byte[] tail = new byte[searchLen];
-        fs.Position = searchStart;
-        fs.ReadExactly(tail);
+        byte[] tailBuf = ArrayPool<byte>.Shared.Rent(searchLen);
         int eocdOff = -1;
-        for (int i = searchLen - 22; i >= 0; i--)
+        ushort thisDisk;
+        ushort cdStartDisk;
+        ushort diskEntries;
+        ushort totalEntries;
+        uint cdSize32;
+        uint cdOffset32;
+        try
         {
-            if (tail[i] == 0x50 && tail[i + 1] == 0x4B && tail[i + 2] == 0x05 && tail[i + 3] == 0x06)
+            Span<byte> tail = tailBuf.AsSpan(0, searchLen);
+            fs.Position = searchStart;
+            fs.ReadExactly(tail);
+            for (int i = searchLen - 22; i >= 0; i--)
             {
-                ushort commentLen = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(i + 20, 2));
-                if (i + 22 + commentLen <= searchLen)
+                if (tail[i] == 0x50 && tail[i + 1] == 0x4B && tail[i + 2] == 0x05 && tail[i + 3] == 0x06)
                 {
-                    long candidateAbs = searchStart + i;
-                    ushort candThisDisk = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(i + 4, 2));
-                    ushort candCdStartDisk = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(i + 6, 2));
-                    ushort candDiskEntries = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(i + 8, 2));
-                    ushort candTotalEntries = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(i + 10, 2));
-                    uint candCdSize32 = BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(i + 12, 4));
-                    uint candCdOffset32 = BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(i + 16, 4));
-                    bool candIsZip64 = candThisDisk == 0xFFFF
-                        || candTotalEntries == 0xFFFF
-                        || candCdOffset32 == 0xFFFFFFFF;
-                    bool candHasAmbiguousSentinel = !candIsZip64
-                        && (candCdStartDisk == 0xFFFF
-                            || candDiskEntries == 0xFFFF
-                            || candCdSize32 == 0xFFFFFFFF);
-                    bool boundsValid;
-                    if (candIsZip64)
+                    ushort commentLen = BinaryPrimitives.ReadUInt16LittleEndian(tail.Slice(i + 20, 2));
+                    if (i + 22 + commentLen <= searchLen)
                     {
-                        boundsValid = TryReadZip64Eocd(fs, candidateAbs, out _, out ulong z64CdSize, out ulong z64CdOffset, out long z64Off)
-                            && z64CdOffset <= (ulong)z64Off
-                            && z64CdSize <= (ulong)z64Off - z64CdOffset;
-                    }
-                    else if (candHasAmbiguousSentinel)
-                    {
-                        boundsValid = (ulong)candCdOffset32 <= (ulong)candidateAbs;
-                    }
-                    else
-                    {
-                        boundsValid = (ulong)candCdOffset32 <= (ulong)candidateAbs
-                            && (ulong)candCdSize32 <= (ulong)candidateAbs - (ulong)candCdOffset32;
-                    }
-                    if (boundsValid)
-                    {
-                        eocdOff = i;
-                        break;
+                        long candidateAbs = searchStart + i;
+                        ushort candThisDisk = BinaryPrimitives.ReadUInt16LittleEndian(tail.Slice(i + 4, 2));
+                        ushort candCdStartDisk = BinaryPrimitives.ReadUInt16LittleEndian(tail.Slice(i + 6, 2));
+                        ushort candDiskEntries = BinaryPrimitives.ReadUInt16LittleEndian(tail.Slice(i + 8, 2));
+                        ushort candTotalEntries = BinaryPrimitives.ReadUInt16LittleEndian(tail.Slice(i + 10, 2));
+                        uint candCdSize32 = BinaryPrimitives.ReadUInt32LittleEndian(tail.Slice(i + 12, 4));
+                        uint candCdOffset32 = BinaryPrimitives.ReadUInt32LittleEndian(tail.Slice(i + 16, 4));
+                        bool candIsZip64 = candThisDisk == 0xFFFF
+                            || candTotalEntries == 0xFFFF
+                            || candCdOffset32 == 0xFFFFFFFF;
+                        bool candHasAmbiguousSentinel = !candIsZip64
+                            && (candCdStartDisk == 0xFFFF
+                                || candDiskEntries == 0xFFFF
+                                || candCdSize32 == 0xFFFFFFFF);
+                        bool boundsValid;
+                        if (candIsZip64)
+                        {
+                            boundsValid = TryReadZip64Eocd(fs, candidateAbs, out _, out ulong z64CdSize, out ulong z64CdOffset, out long z64Off)
+                                && z64CdOffset <= (ulong)z64Off
+                                && z64CdSize <= (ulong)z64Off - z64CdOffset;
+                        }
+                        else if (candHasAmbiguousSentinel)
+                        {
+                            boundsValid = (ulong)candCdOffset32 <= (ulong)candidateAbs;
+                        }
+                        else
+                        {
+                            boundsValid = (ulong)candCdOffset32 <= (ulong)candidateAbs
+                                && (ulong)candCdSize32 <= (ulong)candidateAbs - (ulong)candCdOffset32;
+                        }
+                        if (boundsValid)
+                        {
+                            eocdOff = i;
+                            break;
+                        }
                     }
                 }
             }
+            if (eocdOff < 0)
+            {
+                fs.Position = 0;
+                error = "ZIP 归档格式无效（缺少有效的 EOCD 记录）";
+                return false;
+            }
+            thisDisk = BinaryPrimitives.ReadUInt16LittleEndian(tail.Slice(eocdOff + 4, 2));
+            cdStartDisk = BinaryPrimitives.ReadUInt16LittleEndian(tail.Slice(eocdOff + 6, 2));
+            diskEntries = BinaryPrimitives.ReadUInt16LittleEndian(tail.Slice(eocdOff + 8, 2));
+            totalEntries = BinaryPrimitives.ReadUInt16LittleEndian(tail.Slice(eocdOff + 10, 2));
+            cdSize32 = BinaryPrimitives.ReadUInt32LittleEndian(tail.Slice(eocdOff + 12, 4));
+            cdOffset32 = BinaryPrimitives.ReadUInt32LittleEndian(tail.Slice(eocdOff + 16, 4));
         }
-        if (eocdOff < 0)
+        finally
         {
-            fs.Position = 0;
-            error = "ZIP 归档格式无效（缺少有效的 EOCD 记录）";
-            return false;
+            ArrayPool<byte>.Shared.Return(tailBuf);
         }
-        ushort thisDisk = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(eocdOff + 4, 2));
-        ushort cdStartDisk = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(eocdOff + 6, 2));
-        ushort diskEntries = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(eocdOff + 8, 2));
-        ushort totalEntries = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(eocdOff + 10, 2));
-        uint cdSize32 = BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(eocdOff + 12, 4));
-        uint cdOffset32 = BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(eocdOff + 16, 4));
         bool isZip64 = thisDisk == 0xFFFF
             || totalEntries == 0xFFFF
             || cdOffset32 == 0xFFFFFFFF;

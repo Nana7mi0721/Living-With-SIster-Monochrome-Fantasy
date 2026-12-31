@@ -234,6 +234,10 @@ static func pack_files_to_zip(save_dir: String, files: PackedStringArray, tmp_zi
 			f.close()
 			error = "无法读取存档文件大小"
 			break
+		if expected_len > SAVE_ARCHIVE_MAX_ENTRY_BYTES:
+			f.close()
+			error = "单个文件超过 32 MiB 上限"
+			break
 		var data := f.get_buffer(expected_len)
 		var read_err := f.get_error()
 		f.close()
@@ -749,15 +753,11 @@ static func read_single_zip_import_entries(
 	global_entry_name: String = ""
 ) -> Dictionary:
 	var raw_zip := FileAccess.open(snap_zip_path, FileAccess.READ)
-	var reader := ZIPReader.new()
-	if raw_zip == null or reader.open(snap_zip_path) != OK:
-		if raw_zip != null:
-			raw_zip.close()
+	if raw_zip == null:
 		return {"ok": false, "error": "无法打开压缩包"}
 	var inflater: Object = _Scripts.import_staging_queue.new()
 	var save_read := read_zip_entry_checked(raw_zip, entry_name, cd_meta.get(entry_name, {}), SAVE_ARCHIVE_MAX_ENTRY_BYTES, inflater)
 	if not bool(save_read.get("ok", false)):
-		reader.close()
 		raw_zip.close()
 		return {"ok": false, "error": str(save_read.get("error", "读取存档条目失败"))}
 	var save_bytes: PackedByteArray = save_read["data"]
@@ -774,7 +774,8 @@ static func read_single_zip_import_entries(
 		var g_read := read_zip_entry_checked(raw_zip, global_entry_name, cd_meta.get(global_entry_name, {}), SAVE_ARCHIVE_MAX_ENTRY_BYTES, inflater)
 		if bool(g_read.get("ok", false)):
 			global_bytes = g_read["data"]
-	reader.close()
+		else:
+			issues.append("包内 global.rpgsave 校验失败，已跳过")
 	raw_zip.close()
 	if save_bytes.size() > SAVE_ARCHIVE_MAX_ENTRY_BYTES or thumb_bytes.size() > SAVE_ARCHIVE_MAX_ENTRY_BYTES \
 			or global_bytes.size() > SAVE_ARCHIVE_MAX_ENTRY_BYTES:

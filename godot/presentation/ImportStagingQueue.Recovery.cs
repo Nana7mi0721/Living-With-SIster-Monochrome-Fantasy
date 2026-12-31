@@ -62,6 +62,8 @@ public partial class ImportStagingQueue
             return false;
         }
 
+        string? deleteTarget = null;
+        bool trackedDeleting = false;
         lock (QueueLock)
         {
             RootLedgerState ledger = GetRootLedgerUnsafe(stagingRoot);
@@ -93,10 +95,40 @@ public partial class ImportStagingQueue
 
             if (Directory.Exists(batchDir))
             {
-                TryDeleteDirectory(batchDir);
+                ledger.DeletingBatchIds.Add(safeBatchId);
+                trackedDeleting = true;
+                string pendingDel = Path.Combine(stagingRoot, $".deleting.{safeBatchId}.{Guid.NewGuid():N}");
+                try
+                {
+                    Directory.Move(batchDir, pendingDel);
+                    deleteTarget = pendingDel;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    deleteTarget = batchDir;
+                }
             }
             FileSha256Cache.RemoveByDirectoryPrefix(batchDir);
             MarkRootBaselineDirtyUnsafe(stagingRoot);
+        }
+
+        if (deleteTarget != null)
+        {
+            try
+            {
+                TryDeleteDirectory(deleteTarget);
+            }
+            finally
+            {
+                if (trackedDeleting)
+                {
+                    lock (QueueLock)
+                    {
+                        GetRootLedgerUnsafe(stagingRoot).DeletingBatchIds.Remove(safeBatchId);
+                        MarkRootBaselineDirtyUnsafe(stagingRoot);
+                    }
+                }
+            }
         }
 
         return true;
