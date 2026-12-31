@@ -12,25 +12,14 @@ const MAX_TRANSITION_FREEZE_FRAMES := 180
 const MAX_LOAD_CURTAIN_FRAMES := 30
 const LOAD_CURTAIN_FADE_FRAMES := 1
 const MOBILE_HEARTBEAT_INTERVAL_SEC := 45.0
-const SetupWizardScript := preload("res://presentation_gd/SetupWizard.gd")
-const MobileDataBootstrapScript := preload("res://presentation_gd/MobileDataBootstrap.gd")
+const _Scripts := preload("res://presentation_gd/DeferredScripts.gd")
 const BootSplashOverlayScript := preload("res://presentation_gd/BootSplashOverlay.gd")
 const AppPaths := preload("res://presentation_gd/AppPaths.gd")
 const _WolfConst := preload("res://presentation_gd/WolfConst.gd")
-const _PlayOverlays := preload("res://presentation_gd/PlayOverlays.gd")
 const _DisplayAndHotkeyPrefs := preload("res://presentation_gd/DisplayAndHotkeyPrefs.gd")
-const _CrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
-const _GamepadCursorOverlay := preload("res://presentation_gd/GamepadCursorOverlay.gd")
 const _GameTransitionHelper := preload("res://presentation_gd/GameTransitionHelper.gd")
-const _GameSafeBootAndModHelper := preload("res://presentation_gd/GameSafeBootAndModHelper.gd")
-const _GameSaveUiHitHelper := preload("res://presentation_gd/GameSaveUiHitHelper.gd")
-const _GameDiagnosticsHelper := preload("res://presentation_gd/GameDiagnosticsHelper.gd")
-const _GameImportAndSaveFlowHelper := preload("res://presentation_gd/GameImportAndSaveFlowHelper.gd")
 const _GameSettingsAndUxHelper := preload("res://presentation_gd/GameSettingsAndUxHelper.gd")
-const _WindowIconsScript := preload("res://presentation/WindowIcons.cs")
-const _WindowsFramePacingScript := preload("res://presentation/WindowsFramePacing.cs")
 
-const EmpiricalBlankTracker := _GameSaveUiHitHelper.EmpiricalBlankTracker
 const SCALE_MODES := _DisplayAndHotkeyPrefs.SCALE_MODES
 # Action/skill picture slots polled for execution in Map1005 Ev8 battle click logic.
 const BATTLE_TOUCH_ACTION_SLOTS: Array[int] = [3090, 3200, 3201, 3202, 3203, 3204, 3205, 3206]
@@ -54,11 +43,36 @@ const IDLE_THROTTLE_FPS := 15
 const JOY_TOUCH_RESTORE_GRACE_SEC := _GameSettingsAndUxHelper.JOY_TOUCH_RESTORE_GRACE_SEC
 const CHOICE_HOVER_DEADZONE_SQ := 16.0
 
+static var SetupWizardScript: GDScript:
+	get: return _Scripts.setup_wizard
+static var MobileDataBootstrapScript: GDScript:
+	get: return _Scripts.mobile_data_bootstrap
+static var EmpiricalBlankTracker: GDScript:
+	get: return _Scripts.game_save_ui_hit_helper.EmpiricalBlankTracker
+
 var _transitions := _GameTransitionHelper.new()
-var _safe_boot := _GameSafeBootAndModHelper.new()
-var _save_ui_hit := _GameSaveUiHitHelper.new()
-var _diagnostics := _GameDiagnosticsHelper.new()
-var _import_save := _GameImportAndSaveFlowHelper.new()
+var _safe_boot_instance: RefCounted
+var _safe_boot: RefCounted:
+	get:
+		if _safe_boot_instance == null:
+			_safe_boot_instance = _Scripts.game_safe_boot_and_mod_helper.new()
+		return _safe_boot_instance
+var _save_ui_hit: RefCounted:
+	get:
+		if _save_ui_hit == null:
+			_save_ui_hit = _Scripts.game_save_ui_hit_helper.new()
+		return _save_ui_hit
+var _diagnostics: RefCounted:
+	get:
+		if _diagnostics == null:
+			_diagnostics = _Scripts.game_diagnostics_helper.new()
+		return _diagnostics
+var _import_save_instance: RefCounted
+var _import_save: RefCounted:
+	get:
+		if _import_save_instance == null:
+			_import_save_instance = _Scripts.game_import_and_save_flow_helper.new()
+		return _import_save_instance
 var _settings_ux := _GameSettingsAndUxHelper.new()
 
 var PROF := {}
@@ -102,9 +116,9 @@ var choice: ChoiceWindow
 var nameplate: Nameplate
 var router: InputRouter
 var audio: AudioManager
-var overlays: PlayOverlays
-var gamepad_cursor: _GamepadCursorOverlay = null
-var flight_recorder: _CrashFlightRecorder = null
+var overlays: Control
+var gamepad_cursor: CanvasLayer
+var flight_recorder: RefCounted
 
 # 161/162 full-screen fade & load curtain state backed by GameTransitionHelper.
 var _transition_rect: ColorRect:
@@ -170,7 +184,6 @@ var _save_slot_prefetch_queue: Array[String]:
 var _idle_prefetch_queue: Array[String]:
 	get: return _import_save.idle_prefetch_queue
 	set(v): _import_save.idle_prefetch_queue = v
-var _boot_preload_started := false
 var _ios_override: int = -1
 var _last_restart_ok := false
 var _pending_post_import_refresh: bool:
@@ -258,15 +271,15 @@ var _recent_logs: Array[String]:
 
 
 static func _env_value(upper_name: String, legacy_name: String) -> String:
-	return _GameSafeBootAndModHelper.env_value(upper_name, legacy_name)
+	return AppPaths.env_value(upper_name, legacy_name)
 
 
 func _invalidate_slot_thumbnails(slot: int) -> void:
-	_GameImportAndSaveFlowHelper.invalidate_slot_thumbnails(assets, slot)
+	_Scripts.game_import_and_save_flow_helper.invalidate_slot_thumbnails(assets, slot)
 
 
 func _invalidate_thumbnail_file(logical: String, file_name: String) -> void:
-	_GameImportAndSaveFlowHelper.invalidate_thumbnail_file(assets, logical, file_name)
+	_Scripts.game_import_and_save_flow_helper.invalidate_thumbnail_file(assets, logical, file_name)
 
 
 func _ready() -> void:
@@ -276,8 +289,7 @@ func _ready() -> void:
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	# GameRoot spans the full 1024x576 viewport; IGNORE lets mouse events reach InputRouter.
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_startup_shift_held = _probe_shift_key_held()
-	if MobileDataBootstrapScript.needs_bootstrap():
+	if AppPaths.is_android() and MobileDataBootstrapScript.needs_bootstrap():
 		phase = "bootstrap"
 		var bootstrap = MobileDataBootstrapScript.new()
 		bootstrap.name = "MobileDataBootstrap"
@@ -286,20 +298,8 @@ func _ready() -> void:
 		add_child(bootstrap)
 		return
 	if _should_use_boot_splash():
-		if SetupWizardScript.data_ready():
-			# Kick off background programs.json/database.json decompression before the
-			# splash frame renders so cold boot overlaps managed parsing with splash init.
-			_init_mod_vfs()
-			vm = VmController.new()
-			vm.StrictMode = true
-			_vm_has_wait_key_input = vm.has_method("IsWaitingForKeyInput")
-			vm.QueuePictureSignals = true
-			vm.name = "Vm"
-			vm.SetModVfs(mod_vfs)
-			vm.SetModCacheDir(AppPaths.mods_dir().path_join(".cache"))
-			if mod_vfs == null or not bool(mod_vfs.get("HasActiveScriptOverrides")):
-				vm.BeginBackgroundBootPreload("")
-			_boot_preload_started = true
+		if AppPaths.data_ready():
+			_begin_boot_preload()
 		_boot_splash = BootSplashOverlayScript.new()
 		_boot_splash.name = "BootSplashOverlay"
 		_boot_splash.process_mode = Node.PROCESS_MODE_PAUSABLE
@@ -310,13 +310,23 @@ func _ready() -> void:
 	_start_game(false)
 
 
+func _begin_boot_preload() -> void:
+	_startup_shift_held = _probe_shift_key_held()
+	_init_mod_vfs()
+	vm = VmController.new()
+	vm.StrictMode = true
+	_vm_has_wait_key_input = vm.has_method("IsWaitingForKeyInput")
+	vm.QueuePictureSignals = true
+	vm.name = "Vm"
+	vm.SetModVfs(mod_vfs)
+	vm.SetModCacheDir(AppPaths.mods_dir().path_join(".cache"))
+	if mod_vfs == null or not bool(mod_vfs.get("HasActiveScriptOverrides")):
+		vm.BeginBackgroundBootPreload("")
+
+
 func _should_use_boot_splash() -> bool:
-	if _is_headless():
-		return false
-	# Defer boot only when GameRoot is launched as the top-level main scene; test harnesses
-	# mount GameRoot as a child node and expect synchronous session setup in _ready().
-	var tree := get_tree()
-	return tree != null and get_parent() == tree.root
+	# Test harnesses mount GameRoot as a child and need synchronous startup.
+	return not _is_headless() and is_inside_tree() and get_parent() == get_tree().root
 
 
 func _is_boot_splash_blocking() -> bool:
@@ -350,7 +360,7 @@ func _dismiss_boot_splash(duration: float = 0.25) -> void:
 
 
 func _start_game(staged: bool = false) -> void:
-	if not SetupWizardScript.data_ready():
+	if vm == null and not AppPaths.data_ready():
 		_dismiss_boot_splash(0.0)
 		phase = "setup"
 		var wizard = SetupWizardScript.new()
@@ -360,22 +370,10 @@ func _start_game(staged: bool = false) -> void:
 		add_child(wizard)
 		return
 	if flight_recorder == null:
-		flight_recorder = _CrashFlightRecorder.new()
+		flight_recorder = _Scripts.crash_flight_recorder.new()
 		flight_recorder.begin_session(true)
-	if not _boot_preload_started:
-		_init_mod_vfs()
-		# Start pure-managed programs.json + database.json preload on background threads before
-		# AssetDB scans disk/packs and Godot builds the UI tree.
-		vm = VmController.new()
-		vm.StrictMode = true
-		_vm_has_wait_key_input = vm.has_method("IsWaitingForKeyInput")
-		vm.QueuePictureSignals = true
-		vm.name = "Vm"
-		vm.SetModVfs(mod_vfs)
-		vm.SetModCacheDir(AppPaths.mods_dir().path_join(".cache"))
-		if mod_vfs == null or not bool(mod_vfs.get("HasActiveScriptOverrides")):
-			vm.BeginBackgroundBootPreload("")
-	_boot_preload_started = false
+	if vm == null:
+		_begin_boot_preload()
 	# The Mod VFS is bound at construction so the asset indexes are built once.
 	assets = AssetDB.new("", null, null, "", mod_vfs)
 	assets.mod_asset_fallback.connect(_on_mod_asset_fallback)
@@ -438,25 +436,16 @@ func _start_game(staged: bool = false) -> void:
 	router.joy_activity.connect(_on_joy_activity)
 	router.virtual_cursor_updated.connect(_on_virtual_cursor_updated)
 
-	gamepad_cursor = _GamepadCursorOverlay.new()
-	add_child(gamepad_cursor)
 	if not _is_headless():
 		_joy_connected_snapshot.clear()
 		for dev_id in Input.get_connected_joypads():
 			_joy_connected_snapshot.append(int(dev_id))
+		if not _joy_connected_snapshot.is_empty():
+			_ensure_gamepad_cursor()
 
 	choice.chosen.connect(_on_choice_chosen)
 	message.confirm_requested.connect(_on_message_confirm)
 
-	if vm == null:
-		vm = VmController.new()
-		vm.StrictMode = true
-		_vm_has_wait_key_input = vm.has_method("IsWaitingForKeyInput")
-		# Drain Picture() through TakePicturesJson to avoid cross-language Variant payload churn.
-		vm.QueuePictureSignals = true
-		vm.name = "Vm"
-		vm.SetModVfs(mod_vfs)
-		vm.SetModCacheDir(AppPaths.mods_dir().path_join(".cache"))
 	vm.SetKeyStateProvider(self, "_key_state")
 	vm.SetPictureStateProvider(self, "_picture_state")
 	vm.SetMediaPak(assets.media_pak)
@@ -484,8 +473,6 @@ func _start_game(staged: bool = false) -> void:
 	_load_display_settings()
 	_apply_safe_area()
 	_apply_windows_window_icons()
-	_refresh_windows_window_icons.call_deferred(0.25)
-	_refresh_windows_window_icons.call_deferred(1.0)
 
 	vm.connect("SoundRequested", _on_sound)
 	vm.connect("MessageOptionsChanged", _on_message_options_changed)
@@ -525,8 +512,8 @@ func _start_game(staged: bool = false) -> void:
 	if not vm.LoadPrograms(""):
 		_dismiss_boot_splash(0.0)
 		phase = "failed"
-		var load_err: String = str(vm.LastError) if vm != null else ""
-		var fail_msg := "加载游戏脚本失败：%s" % load_err if not load_err.is_empty() else "GameRoot: programs.json missing"
+		var load_err: String = vm.LastError
+		var fail_msg := "加载游戏脚本失败：%s" % load_err if not load_err.is_empty() else "GameRoot: game programs missing"
 		status(fail_msg)
 		push_error(fail_msg)
 		report_fault(fail_msg)
@@ -569,16 +556,13 @@ func _on_title_first_frame_idle() -> void:
 		splash.tree_exited.connect(assets.release_startup_textures, CONNECT_ONE_SHOT)
 	else:
 		assets.release_startup_textures()
-	if session != null and session.has_method("WarmMapTilesAsync"):
-		var tiles_path := AppPaths.package_root().path_join("game_data/map_tiles.json").simplify_path()
-		session.call("WarmMapTilesAsync", tiles_path)
-	if vm != null and vm.has_method("WarmDeferredMapsAsync"):
-		vm.call("WarmDeferredMapsAsync", "")
+	session.WarmMapTilesAsync(AppPaths.game_data_dir().path_join("map_tiles.json"))
+	vm.WarmDeferredMapsAsync("")
 	_settings_ux.schedule_title_canvas_warmup(self)
 
 
 func _probe_shift_key_held() -> bool:
-	return _GameSafeBootAndModHelper.probe_shift_key_held(_is_headless())
+	return _Scripts.game_safe_boot_and_mod_helper.probe_shift_key_held(_is_headless())
 
 
 func _is_force_safe_boot_requested() -> bool:
@@ -602,7 +586,7 @@ func _clear_mod_safe_boot_marker() -> void:
 
 
 func _build_overlays() -> void:
-	overlays = _PlayOverlays.new()
+	overlays = _Scripts.play_overlays.new()
 	add_child(overlays)
 	overlays.backlog_closed.connect(func() -> void: _arm_modal_release_guard())
 	overlays.drawer_closed.connect(func() -> void: _arm_modal_release_guard())
@@ -678,7 +662,8 @@ func _on_mobile_data_bootstrap_completed(ok: bool) -> void:
 
 
 func _exit_tree() -> void:
-	_import_save.shutdown()
+	if _import_save_instance != null:
+		_import_save_instance.shutdown()
 	if _frame_pre_draw_connected and RenderingServer.frame_pre_draw.is_connected(_on_frame_pre_draw):
 		RenderingServer.frame_pre_draw.disconnect(_on_frame_pre_draw)
 	_frame_pre_draw_connected = false
@@ -691,7 +676,6 @@ func _exit_tree() -> void:
 	if _window_icons != null and _window_icons.has_method("Release"):
 		_window_icons.call("Release")
 	_transitions.clear_refs()
-	_import_save.clear_refs()
 	if not _is_headless():
 		_set_gamepad_screen_keep_on(false)
 		OS.low_processor_usage_mode = false
@@ -830,7 +814,7 @@ func dropped_step_count() -> int:
 
 
 func _format_android_memory_fragment(mem: Dictionary) -> String:
-	return _GameDiagnosticsHelper.format_android_memory_fragment(mem)
+	return _Scripts.game_diagnostics_helper.format_android_memory_fragment(mem)
 
 
 func _record_mobile_heartbeat() -> String:
@@ -842,8 +826,8 @@ func _process(delta: float) -> void:
 		overlays.tick_toast()
 		overlays.poll_ios_file_picker()
 		overlays.poll_lan_upload_server()
-	_pump_save_slot_prefetch()
-	_pump_idle_asset_prefetches()
+		_pump_save_slot_prefetch()
+		_pump_idle_asset_prefetches()
 	if message != null:
 		message.paused = _app_paused or _modal_window_open()
 	if _app_paused:
@@ -1821,13 +1805,14 @@ func _trim_managed_memory(aggressive: bool) -> void:
 ## Drop held latches and buffered input on focus loss/pause, and route Android back key.
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_PREDELETE:
-		_import_save.shutdown()
+		if _import_save_instance != null:
+			_import_save_instance.shutdown()
 		if assets != null:
 			assets.set_mod_vfs(null)
 			assets.drain_prefetch_tasks()
-		_safe_boot.close_mod_vfs()
+		if _safe_boot_instance != null:
+			_safe_boot_instance.close_mod_vfs()
 		_transitions.clear_refs()
-		_import_save.clear_refs()
 		return
 	if what == NOTIFICATION_WM_CLOSE_REQUEST:
 		_set_gamepad_screen_keep_on(false)
@@ -2499,7 +2484,7 @@ func _save_display_settings() -> void:
 
 
 func _apply_windows_window_icons() -> void:
-	if _is_headless() or not OS.has_feature("windows") or OS.get_name() != "Windows":
+	if _is_headless() or not _DisplayAndHotkeyPrefs.is_windows_platform():
 		return
 	if not FileAccess.file_exists(WINDOW_DOCKBAR_ICON) or not FileAccess.file_exists(WINDOW_CORNER_ICON):
 		return
@@ -2507,7 +2492,7 @@ func _apply_windows_window_icons() -> void:
 	if hwnd == 0:
 		return
 	if _window_icons == null:
-		_window_icons = _WindowIconsScript.new()
+		_window_icons = _Scripts.window_icons.new()
 	var ok: bool = bool(_window_icons.call(
 		"Apply",
 		hwnd,
@@ -2516,10 +2501,12 @@ func _apply_windows_window_icons() -> void:
 	))
 	if not ok:
 		push_warning("Windows taskbar/window icon application failed")
+	_refresh_windows_window_icons.call_deferred(0.25)
+	_refresh_windows_window_icons.call_deferred(1.0)
 
 
 func _refresh_windows_window_icons(delay: float) -> void:
-	if _is_headless() or not OS.has_feature("windows") or OS.get_name() != "Windows" or _window_icons == null or not is_inside_tree():
+	if _window_icons == null or not is_inside_tree():
 		return
 	await get_tree().create_timer(delay).timeout
 	if not is_inside_tree():
@@ -2533,7 +2520,7 @@ func _init_windows_frame_pacing() -> void:
 	if _is_headless() or not _DisplayAndHotkeyPrefs.is_windows_platform():
 		return
 	if _frame_pacing == null:
-		_frame_pacing = _WindowsFramePacingScript.new()
+		_frame_pacing = _Scripts.windows_frame_pacing.new()
 		_frame_pacing_wait_callable = Callable(_frame_pacing, "WaitForNextFrame")
 		_frame_pacing_wait_ready = _frame_pacing_wait_callable.is_valid()
 	if not _frame_pre_draw_connected and not RenderingServer.frame_pre_draw.is_connected(_on_frame_pre_draw):
@@ -2836,7 +2823,7 @@ func dump_diagnostic_snapshot(write_file: bool = true) -> String:
 
 
 static func redact_diagnostic_text(raw: String) -> String:
-	return _CrashFlightRecorder.redact_text(raw)
+	return _Scripts.crash_flight_recorder.redact_text(raw)
 
 
 func _record_flight(tag: String, detail: String = "", flush: bool = true) -> void:
@@ -2858,7 +2845,7 @@ func _pump_idle_asset_prefetches() -> void:
 	if assets == null or _app_paused or faulted or _transitions.is_active():
 		return
 	var uploads_ready := assets.has_ready_prefetches()
-	var entering := _import_save.pending_map_id >= 0
+	var entering: bool = _import_save.pending_map_id >= 0
 	if not entering and not uploads_ready and _idle_prefetch_queue.is_empty():
 		return
 	if _modal_window_open() or _system_ui_visible() or stage.picture_file(150).begins_with("Picture/status_"):
@@ -2943,7 +2930,7 @@ func build_diagnostics_report() -> String:
 func export_diagnostics(trigger_ui: bool = true) -> String:
 	if overlays == null:
 		return ""
-	return _GameDiagnosticsHelper.export_diagnostics(
+	return _Scripts.game_diagnostics_helper.export_diagnostics(
 		trigger_ui, overlays, _is_headless(), is_ios_platform(),
 		build_diagnostics_report(), Callable(self, "_show_toast")
 	)
@@ -3354,17 +3341,29 @@ func _set_gamepad_screen_keep_on(active: bool) -> void:
 	_settings_ux.set_gamepad_screen_keep_on(active, _is_headless())
 
 
+func _ensure_gamepad_cursor() -> void:
+	if gamepad_cursor == null:
+		gamepad_cursor = _Scripts.gamepad_cursor_overlay.new()
+		add_child(gamepad_cursor)
+
+
 func _on_joy_activity(_device: int) -> void:
+	_ensure_gamepad_cursor()
 	_joy_touch_restore_grace_sec = -1.0
 	_set_gamepad_screen_keep_on(true)
 
 
 func _on_virtual_cursor_updated(pos: Vector2, visible_flag: bool, alpha: float, pressed: bool) -> void:
-	if gamepad_cursor != null:
-		gamepad_cursor.update_cursor(pos, visible_flag and not _ui_hidden_for_cg, alpha, pressed)
+	if gamepad_cursor == null:
+		if not visible_flag:
+			return
+		_ensure_gamepad_cursor()
+	gamepad_cursor.update_cursor(pos, visible_flag and not _ui_hidden_for_cg, alpha, pressed)
 
 
 func _on_joy_connection_notice(connected: bool, device_name: String) -> void:
+	if connected:
+		_ensure_gamepad_cursor()
 	_settings_ux.on_joy_connection_notice(connected, device_name, overlays, router, _is_headless())
 
 
@@ -3651,7 +3650,7 @@ func audio_settings_open() -> bool:
 
 
 func _format_settings_runtime_status() -> String:
-	return _GameDiagnosticsHelper.format_settings_runtime_status(DEFAULT_APP_VERSION, _is_headless(), _prefs, assets, dropped_steps)
+	return _Scripts.game_diagnostics_helper.format_settings_runtime_status(DEFAULT_APP_VERSION, _is_headless(), _prefs, assets, dropped_steps)
 
 
 func _build_settings_snapshot() -> Dictionary:
@@ -3803,15 +3802,15 @@ func _get_android_importer() -> Object:
 
 
 static func _is_jni_singleton(obj: Object) -> bool:
-	return _GameImportAndSaveFlowHelper.is_jni_singleton(obj)
+	return _Scripts.game_import_and_save_flow_helper.is_jni_singleton(obj)
 
 
 static func _android_plugin_can_call(obj: Object, method_name: String) -> bool:
-	return _GameImportAndSaveFlowHelper.android_plugin_can_call(obj, method_name)
+	return _Scripts.game_import_and_save_flow_helper.android_plugin_can_call(obj, method_name)
 
 
 static func _android_plugin_can_connect(obj: Object, signal_name: String) -> bool:
-	return _GameImportAndSaveFlowHelper.android_plugin_can_connect(obj, signal_name)
+	return _Scripts.game_import_and_save_flow_helper.android_plugin_can_connect(obj, signal_name)
 
 
 func _has_external_import_sources() -> bool:
@@ -3904,15 +3903,15 @@ func _trigger_quick_load() -> void:
 
 
 func _save_load_ui_active() -> bool:
-	return _GameSaveUiHitHelper.save_load_ui_active(session, stage, _system_ui_visible())
+	return _Scripts.game_save_ui_hit_helper.save_load_ui_active(session, stage, _system_ui_visible())
 
 
 func _save_load_hit_slot(pointer: Vector2) -> int:
-	return _GameSaveUiHitHelper.save_load_hit_slot(stage, pointer)
+	return _Scripts.game_save_ui_hit_helper.save_load_hit_slot(stage, pointer)
 
 
 func _save_load_hit_arrow(pointer: Vector2) -> int:
-	return _GameSaveUiHitHelper.save_load_hit_arrow(stage, pointer)
+	return _Scripts.game_save_ui_hit_helper.save_load_hit_arrow(stage, pointer)
 
 
 func _sync_save_arrow_hover(save_ui: bool) -> void:
@@ -3920,15 +3919,15 @@ func _sync_save_arrow_hover(save_ui: bool) -> void:
 
 
 func _trigger_save_page_turn(direction: int) -> void:
-	_GameSaveUiHitHelper.trigger_save_page_turn(direction, router, vm, session, Callable(self, "_sync_packed_key_state"))
+	_Scripts.game_save_ui_hit_helper.trigger_save_page_turn(direction, router, vm, session, Callable(self, "_sync_packed_key_state"))
 
 
 func _save_load_hit_interactive(pointer: Vector2) -> bool:
-	return _GameSaveUiHitHelper.save_load_hit_interactive(stage, overlays, pointer)
+	return _Scripts.game_save_ui_hit_helper.save_load_hit_interactive(stage, overlays, pointer)
 
 
 func _choice_contains_point(point: Vector2) -> bool:
-	return _GameSaveUiHitHelper.choice_contains_point(choice, point)
+	return _Scripts.game_save_ui_hit_helper.choice_contains_point(choice, point)
 
 
 func _clear_empirical_tap() -> void:
@@ -3947,7 +3946,7 @@ func _update_empirical_tap_after_frame() -> void:
 
 
 func _empirical_screen_supports_blank_cancel() -> bool:
-	return _GameSaveUiHitHelper.empirical_screen_supports_blank_cancel(
+	return _Scripts.game_save_ui_hit_helper.empirical_screen_supports_blank_cancel(
 		faulted, _modal_release_guard, _modal_window_open(),
 		overlays != null and overlays.drawer_open(), choice, message,
 		_save_load_ui_active(), vm, _battle_action_buttons_visible(), session
@@ -3955,7 +3954,7 @@ func _empirical_screen_supports_blank_cancel() -> bool:
 
 
 func is_touch_blank_space(point: Vector2) -> bool:
-	return _GameSaveUiHitHelper.is_touch_blank_space(
+	return _Scripts.game_save_ui_hit_helper.is_touch_blank_space(
 		point, faulted, _modal_window_open(), overlays != null and overlays.drawer_open(),
 		choice, _save_load_ui_active(), session, stage, overlays
 	)
@@ -3970,7 +3969,7 @@ func is_empirical_blank_double_tap(point: Vector2) -> bool:
 
 
 func _maybe_handle_save_ui_action(is_pointer: bool) -> bool:
-	return _GameSaveUiHitHelper.handle_save_ui_action(
+	return _Scripts.game_save_ui_hit_helper.handle_save_ui_action(
 		is_pointer, _save_load_ui_active(), overlays, router, session, vm, stage, phase,
 		Callable(self, "_sync_packed_key_state"), Callable(self, "_prefetch_save_slot_assets")
 	)
@@ -4032,7 +4031,7 @@ func _on_save_slot_delete_requested(slot: int) -> void:
 
 
 func _show_load_result_toast(default_msg: String) -> void:
-	_GameImportAndSaveFlowHelper.show_load_result_toast(default_msg, session, Callable(self, "_show_toast"))
+	_Scripts.game_import_and_save_flow_helper.show_load_result_toast(default_msg, session, Callable(self, "_show_toast"))
 
 
 func _on_quit_confirmed() -> void:
@@ -4068,7 +4067,7 @@ func handle_back_request() -> String:
 		_arm_modal_release_guard()
 		return "cg_ui_restored"
 	if overlays != null and overlays.is_modal_open():
-		var was_drawer := overlays.drawer_open()
+		var was_drawer: bool = overlays.drawer_open()
 		if overlays.close_topmost_modal():
 			_arm_modal_release_guard()
 		return "drawer_closed" if was_drawer else "modal_closed"

@@ -4,6 +4,8 @@ extends RefCounted
 ## res:// is a real project directory in the editor, but a virtual PCK prefix in
 ## exported builds; package data lives beside the executable there.
 
+const DATA_FILES := ["manifest.json", "programs.json", "database.json", "map_tiles.json"]
+const BROTLI_CAPABLE_FILES := ["programs.json", "database.json", "map_tiles.json"]
 const MOBILE_DATA_ROOT := "user://mobile_data"
 const MOBILE_MODS_ROOT := "user://mods"
 
@@ -68,3 +70,28 @@ static func mods_dir() -> String:
 		return env_override.simplify_path()
 	var user_mods := ProjectSettings.globalize_path(MOBILE_MODS_ROOT)
 	return resolve_mods_dir(is_android(), is_ios(), package_root(), user_mods)
+
+
+static func missing_data_files_in(base_dir: String) -> Array[String]:
+	var missing: Array[String] = []
+	for name in DATA_FILES:
+		var path := base_dir.path_join(name)
+		if FileAccess.file_exists(path):
+			continue
+		if name in BROTLI_CAPABLE_FILES and FileAccess.file_exists(path + ".br"):
+			continue
+		if name == "programs.json" and FileAccess.file_exists(base_dir.path_join("programs.lwsbin")):
+			continue
+		missing.append(path)
+	return missing
+
+
+static func data_ready() -> bool:
+	return missing_data_files_in(game_data_dir()).is_empty()
+
+
+static func env_value(upper_name: String, legacy_name: String) -> String:
+	var val := OS.get_environment(upper_name)
+	if not val.is_empty():
+		return val
+	return OS.get_environment(legacy_name)

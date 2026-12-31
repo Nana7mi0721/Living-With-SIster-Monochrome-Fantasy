@@ -4,12 +4,17 @@ extends RefCounted
 ## hit-testing, retail audio master volume step, settings modal snapshot/reset, and
 ## drawer/CG-hide UX policies for GameRoot.
 
+const _Scripts := preload("res://presentation_gd/DeferredScripts.gd")
 const _DisplayAndHotkeyPrefs := preload("res://presentation_gd/DisplayAndHotkeyPrefs.gd")
 
 # Retail speaker icon (Map1005 Ev34/35: Picture/speaker.png at (4,53)) and adjacent 3-block volume meter.
 const SPEAKER_ICON_SLOT := 118
 const SPEAKER_METER_SLOT := 119
 const JOY_TOUCH_RESTORE_GRACE_SEC := 1.5
+# TitleMap and CE549 finish the initial wait and logo fade after 52 logic frames.
+const TITLE_FADE_END_FRAME := 52
+const TITLE_CANVAS_DELAY_SEC := 1.5
+const TITLE_COMPACTION_GAP_SEC := 0.5
 const AUTO_READ_SPEED_LABELS := _DisplayAndHotkeyPrefs.AUTO_READ_SPEED_LABELS
 
 var auto_read_timer := 0.0
@@ -24,7 +29,7 @@ var mobile_platform_override := -1
 var retail_master_pct := 100
 var _boot_heap_compacted := false
 var _title_canvas_warmup_scheduled := false
-var _overlay_owner: PlayOverlays
+var _overlay_owner: Control
 var _overlay_phase := ""
 var _save_ui := false
 var _modal_open := false
@@ -44,20 +49,34 @@ var _cursor_sensitivity := 0.0
 var _low_power := false
 
 
+static func _title_intro_active(host: Variant) -> bool:
+	return is_instance_valid(host) and host.is_inside_tree() and not host.is_queued_for_deletion() \
+		and not host.faulted and host.phase == "title" and host._title_menu_cursor < 0
+
+
 func schedule_title_canvas_warmup(host: Node) -> void:
 	var splash: Variant = host._boot_splash if is_instance_valid(host._boot_splash) else host._boot_splash_fading
 	if is_instance_valid(splash) and splash.is_inside_tree():
 		await splash.tree_exited
-	if not is_instance_valid(host) or not host.is_inside_tree() or host.is_queued_for_deletion() or host.faulted:
-		return
-	if host._prefs.effective_platform_kind() == "android":
-		compact_title_heap(host.session, host.phase)
-	if _title_canvas_warmup_scheduled:
+	if _title_canvas_warmup_scheduled or not _title_intro_active(host):
 		return
 	_title_canvas_warmup_scheduled = true
-	await host.get_tree().create_timer(0.5, false).timeout
-	if is_instance_valid(host) and host.is_inside_tree() and not host.is_queued_for_deletion():
-		BootSplashOverlay.warm_up_canvas(host)
+	var tree := host.get_tree()
+	await tree.create_timer(TITLE_CANVAS_DELAY_SEC, false).timeout
+	# Dropped ticks and modal pauses can leave the logic clock behind the timer.
+	while _title_intro_active(host) and host.frames < TITLE_FADE_END_FRAME:
+		await tree.create_timer(0.1, false).timeout
+	if not _title_intro_active(host):
+		return
+	_warm_up_title_canvas(host)
+	if host._prefs.effective_platform_kind() == "android":
+		await tree.create_timer(TITLE_COMPACTION_GAP_SEC, false).timeout
+		if _title_intro_active(host) and host.frames >= TITLE_FADE_END_FRAME:
+			compact_title_heap(host.session, host.phase)
+
+
+func _warm_up_title_canvas(host: Node) -> void:
+	BootSplashOverlay.warm_up_canvas(host)
 
 
 func compact_title_heap(session: Object, phase: String) -> void:
@@ -68,12 +87,12 @@ func compact_title_heap(session: Object, phase: String) -> void:
 
 
 func sync_overlays(
-		overlays: PlayOverlays, prefs: _DisplayAndHotkeyPrefs, phase: String,
+		overlays: Control, prefs: _DisplayAndHotkeyPrefs, phase: String,
 		save_ui: bool, modal: bool, can_quick: bool, tab: String, auto_read: bool, faulted: bool
 	) -> void:
 	var fps := prefs.effective_target_fps()
-	var drawer_open := overlays.drawer_open()
-	var cg_hidden := overlays.cg_ui_hidden()
+	var drawer_open: bool = overlays.drawer_open()
+	var cg_hidden: bool = overlays.cg_ui_hidden()
 	# A lazily built drawer or save bar can invalidate its own state between frames.
 	if _overlay_owner == overlays and _overlay_phase == phase and _save_ui == save_ui \
 			and _modal_open == modal and _drawer_open == drawer_open and _drawer_tab == tab \
@@ -131,7 +150,7 @@ func set_gamepad_screen_keep_on(active: bool, is_headless: bool) -> void:
 func on_joy_connection_notice(
 		connected: bool,
 		device_name: String,
-		overlays: PlayOverlays,
+		overlays: Control,
 		router: InputRouter,
 		is_headless: bool
 	) -> void:
@@ -209,7 +228,7 @@ static func sync_ui_input_map_gamepad_swap(swapped: bool) -> void:
 		InputMap.action_add_event("ui_cancel", can)
 
 
-static func apply_gamepad_prefs(prefs: _DisplayAndHotkeyPrefs, router: InputRouter, overlays: PlayOverlays) -> void:
+static func apply_gamepad_prefs(prefs: _DisplayAndHotkeyPrefs, router: InputRouter, overlays: Control) -> void:
 	if router != null:
 		router.gamepad_swap_confirm_cancel = prefs.gamepad_swap_confirm_cancel
 		router.virtual_cursor_sensitivity = prefs.gamepad_cursor_sensitivity
@@ -392,7 +411,7 @@ func apply_master_audio_volumes(
 		se: int,
 		v357: int,
 		audio: AudioManager,
-		overlays: PlayOverlays
+		overlays: Control
 	) -> void:
 	if audio == null:
 		return
@@ -416,11 +435,11 @@ func set_retail_master_step(
 		vm: VmController,
 		stage: PictureStage,
 		audio: AudioManager,
-		overlays: PlayOverlays,
+		overlays: Control,
 		session: GameSessionController
 	) -> int:
 	var clamped := clampi(step, 0, 6)
-	var pct := PlayOverlaysBase.retail_master_pct_for_step(clamped)
+	var pct: int = _Scripts.play_overlays.retail_master_pct_for_step(clamped)
 	if vm != null:
 		vm.SetVar(357, pct)
 		vm.SetSys(100, pct)

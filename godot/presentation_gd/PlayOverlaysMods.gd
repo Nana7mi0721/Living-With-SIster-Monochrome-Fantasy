@@ -3,7 +3,6 @@ extends "res://presentation_gd/PlayOverlaysImportExport.gd"
 ## Mod Manager modal, Safe Boot recovery notice, and smart Mod .zip import routing.
 
 const _AppPathsMods := preload("res://presentation_gd/AppPaths.gd")
-const _ModVfsBridgeScript := preload("res://presentation/ModVfsBridge.cs")
 
 var _mods_expanded_ids: Dictionary = {}
 var _active_mod_job: Dictionary = {}
@@ -209,8 +208,8 @@ func _finish_mod_job(job_spec: Dictionary, res: Dictionary) -> void:
 
 
 func _ensure_mods_bridge() -> Object:
-	if _mods_bridge == null and _ModVfsBridgeScript != null:
-		_mods_bridge = _ModVfsBridgeScript.new()
+	if _mods_bridge == null:
+		_mods_bridge = _Scripts.mod_vfs_bridge.new()
 	return _mods_bridge
 
 

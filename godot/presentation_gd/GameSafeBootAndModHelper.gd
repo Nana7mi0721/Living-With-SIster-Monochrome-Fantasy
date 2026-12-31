@@ -4,8 +4,7 @@ extends RefCounted
 ## mounted Mod count tracking, and script/asset fallback notices for GameRoot.
 
 const AppPaths := preload("res://presentation_gd/AppPaths.gd")
-const _CrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
-const _ModVfsBridge := preload("res://presentation/ModVfsBridge.cs")
+const _Scripts := preload("res://presentation_gd/DeferredScripts.gd")
 
 var mounted_mod_count := 0
 var mod_vfs: Object = null:
@@ -22,10 +21,7 @@ var mod_fallback_toast_shown := false
 
 
 static func env_value(upper_name: String, legacy_name: String) -> String:
-	var val := OS.get_environment(upper_name)
-	if not val.is_empty():
-		return val
-	return OS.get_environment(legacy_name)
+	return AppPaths.env_value(upper_name, legacy_name)
 
 
 static func probe_shift_key_held(is_headless: bool) -> bool:
@@ -44,7 +40,7 @@ func is_force_safe_boot_requested(is_headless: bool) -> bool:
 
 func maybe_show_script_mod_hint_toast(
 		phase: String,
-		overlays: PlayOverlays,
+		overlays: Control,
 		hotkeys: Dictionary,
 		toast_cb: Callable
 	) -> void:
@@ -79,15 +75,13 @@ func init_mod_vfs(is_headless: bool) -> void:
 	safe_boot_manual = false
 	safe_boot_notice_shown = false
 	script_mod_hint_toast_shown = false
-	if _ModVfsBridge == null:
-		UiSkin.set_mod_vfs(null)
-		return
 	var mods_dir := AppPaths.mods_dir()
-	var bridge: Object = _ModVfsBridge.new()
-	if bridge == null:
+	var force_safe_boot := is_force_safe_boot_requested(is_headless)
+	if not DirAccess.dir_exists_absolute(mods_dir) and not force_safe_boot:
 		UiSkin.set_mod_vfs(null)
 		return
-	if is_force_safe_boot_requested(is_headless):
+	var bridge: Object = _Scripts.mod_vfs_bridge.new()
+	if force_safe_boot:
 		safe_boot_triggered = true
 		safe_boot_manual = true
 		bridge.call("ClearSafeBootMarker", mods_dir)
@@ -100,7 +94,7 @@ func init_mod_vfs(is_headless: bool) -> void:
 		UiSkin.set_mod_vfs(null)
 		push_warning("[ModVfs] Safe Boot triggered: skipped mounting mods after previous abnormal startup")
 		return
-	if DirAccess.dir_exists_absolute(mods_dir) and bool(bridge.call("HasAnyEnabledMod", mods_dir)):
+	if bool(bridge.call("HasAnyEnabledMod", mods_dir)):
 		bridge.call("WriteSafeBootMarker", mods_dir)
 		bridge.call("MountFromModsDir", mods_dir, false)
 		var errs_var: Variant = bridge.call("GetMountErrors")
@@ -120,10 +114,9 @@ func clear_mod_safe_boot_marker() -> void:
 	if mod_vfs != null and mod_vfs.has_method("ClearSafeBootMarker"):
 		mod_vfs.call("ClearSafeBootMarker", mods_dir)
 		return
-	if _ModVfsBridge != null:
-		var bridge: Object = _ModVfsBridge.new()
-		if bridge != null and bridge.has_method("ClearSafeBootMarker"):
-			bridge.call("ClearSafeBootMarker", mods_dir)
+	if DirAccess.dir_exists_absolute(mods_dir):
+		var bridge: Object = _Scripts.mod_vfs_bridge.new()
+		bridge.call("ClearSafeBootMarker", mods_dir)
 
 
 func close_mod_vfs() -> void:
@@ -159,7 +152,7 @@ func check_faulted_mod_fonts(status_cb: Callable, toast_cb: Callable) -> void:
 func reload_mods(
 		assets: AssetDB,
 		vm: VmController,
-		flight_recorder: _CrashFlightRecorder,
+		flight_recorder: RefCounted,
 		host: Node
 	) -> void:
 	startup_shift_held = false

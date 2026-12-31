@@ -200,7 +200,7 @@ public partial class GameSessionController : Node
         }
     }
 
-    /// <summary>Call after the boot splash fades. Rebuilding a session does not rearm compaction.</summary>
+    /// <summary>Blocking collection for the fully visible title logo hold. Rebuilds do not rearm it.</summary>
     public void CompactManagedHeap()
     {
         if (Phase != "title" || Interlocked.Exchange(ref _bootHeapCompacted, 1) != 0) return;

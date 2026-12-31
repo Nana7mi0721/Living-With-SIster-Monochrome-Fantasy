@@ -67,6 +67,8 @@ func _ready() -> void:
 	if script == null:
 		failures.append("GameRoot.gd did not load")
 	else:
+		_test_lazy_title_helpers(script, failures)
+		await _test_title_heap_compaction(script, failures)
 		var root = script.new()
 		add_child(root)
 		if root.phase != "title":
@@ -1039,7 +1041,6 @@ func _ready() -> void:
 	_test_mobile_modal_slider_and_cancel_gestures(failures)
 	_test_display_fps_tiers_pacing_and_low_power_prefs(failures)
 	_test_mobile_viewport_coordinates(script, failures)
-	_test_title_heap_compaction(script, failures)
 	_test_device_poll_intervals(script, failures)
 	_test_packed_step_parity(script, failures)
 	_test_overlay_dirty_state(script, failures)
@@ -4464,6 +4465,7 @@ func _test_deep_review_gd_p0_p1_p2(script, failures: Array[String]) -> void:
 	if not drain_vfs.closed or not drain_vfs.assets_vfs_was_null_on_close or not drain_vfs.pending_tasks_empty_on_close:
 		failures.append("_on_mods_reload_requested must clear AssetDB mod_vfs and drain prefetch tasks before closing mod_vfs")
 	reload_probe.free()
+	drain_vfs.free()
 
 	# 29. Non-16:9 viewport image cropping removes black letterbox/pillarbox bars; setup phase blocks F5/F4/F11.
 	var wide_img := Image.create(2400, 1080, false, Image.FORMAT_RGB8)
@@ -5450,11 +5452,56 @@ func _test_mobile_viewport_coordinates(script: GDScript, failures: Array[String]
 	win.free()
 
 
+func _test_lazy_title_helpers(script: GDScript, failures: Array[String]) -> void:
+	var root = script.new()
+	if root._safe_boot_instance != null or root._import_save_instance != null:
+		failures.append("constructing a root must leave boot and import helpers uninitialized")
+	add_child(root)
+	root.overlays.poll_lan_upload_server()
+	root.overlays.poll_ios_file_picker()
+	if root.overlays._lan_transfer_helper != null or root.overlays._native_file_picker_helper != null:
+		failures.append("idle title polling must not initialize transfer helpers")
+	root._on_virtual_cursor_updated(Vector2.ZERO, false, 0.0, false)
+	if root._joy_connected_snapshot.is_empty() and root.gamepad_cursor != null:
+		failures.append("a hidden cursor update must not create a gamepad overlay")
+	root.router.joy_connection_notice.emit(true, "test")
+	var cursor: CanvasLayer = root.gamepad_cursor
+	root.router.joy_activity.emit(0)
+	if cursor == null or root.gamepad_cursor != cursor:
+		failures.append("gamepad connection and activity must share a single cursor")
+	root.free()
+
+
 class HeapCompactionProbe extends RefCounted:
 	var calls := 0
 
 	func CompactManagedHeap() -> void:
 		calls += 1
+
+
+class TitleWarmupProbe extends GameSettingsAndUxHelper:
+	var canvas_calls := 0
+	var leave_on_warmup := false
+
+	func _warm_up_title_canvas(host: Node) -> void:
+		canvas_calls += 1
+		if leave_on_warmup:
+			host.phase = "bedroom"
+
+
+class TitleHost extends Node:
+	var _boot_splash: Node
+	var _boot_splash_fading: Node
+	var _title_menu_cursor := -1
+	var _prefs := DisplayAndHotkeyPrefs.new()
+	var session := HeapCompactionProbe.new()
+	var phase := "title"
+	var frames := 90
+	var faulted := false
+	var helper := TitleWarmupProbe.new()
+
+	func _init() -> void:
+		_prefs.platform_kind_override = "android"
 
 
 func _test_title_heap_compaction(script: GDScript, failures: Array[String]) -> void:
@@ -5489,10 +5536,70 @@ func _test_title_heap_compaction(script: GDScript, failures: Array[String]) -> v
 	splash.free()
 	if root.assets.has_cached("SystemFile/logo.jpg", "texture") or logo.get_size() != Vector2(8, 8):
 		failures.append("splash exit releases the startup cache without invalidating live references")
-	if not root._settings_ux._boot_heap_compacted:
-		failures.append("title heap compaction must run after the splash finishes fading")
+	if root._settings_ux._boot_heap_compacted:
+		failures.append("splash exit must not compact during the title logo fade")
 	if not root._settings_ux._title_canvas_warmup_scheduled:
 		failures.append("the title must schedule canvas warmup when the splash exits")
+	# Keep the real-time timers within the headless runner's frame budget.
+	var original_fps := Engine.max_fps
+	Engine.max_fps = 60
+	root.set_process(false)
+	for tick in range(90):
+		root.advance_frame()
+	var active := TitleHost.new()
+	var slow := TitleHost.new()
+	var left := TitleHost.new()
+	var detached := TitleHost.new()
+	var fault := TitleHost.new()
+	var skipped := TitleHost.new()
+	var interrupted := TitleHost.new()
+	var deleted := TitleHost.new()
+	var hosts := [active, slow, left, detached, fault, skipped, interrupted, deleted]
+	var fading := Control.new()
+	add_child(fading)
+	for host in hosts:
+		add_child(host)
+		host._boot_splash_fading = fading
+		host.helper.schedule_title_canvas_warmup(host)
+	fading.free()
+	active.helper.schedule_title_canvas_warmup(active)
+	slow.frames = 51
+	left.phase = "newgame"
+	remove_child(detached)
+	fault.faulted = true
+	skipped._title_menu_cursor = 0
+	interrupted.helper.leave_on_warmup = true
+	var deleted_helper := deleted.helper
+	var deleted_session := deleted.session
+	hosts.erase(deleted)
+	deleted.queue_free()
+	if active.helper.canvas_calls != 0 or active.session.calls != 0:
+		failures.append("splash exit must only schedule title work")
+	await get_tree().create_timer(1.0).timeout
+	if active.helper.canvas_calls != 0 or active.session.calls != 0:
+		failures.append("canvas and heap must stay idle throughout the title fade")
+	await get_tree().create_timer(0.7).timeout
+	if active.helper.canvas_calls != 1 or active.session.calls != 0:
+		failures.append("the visible logo hold must warm the canvas before heap compaction")
+	if slow.helper.canvas_calls != 0 or slow.session.calls != 0:
+		failures.append("wall time alone cannot end a delayed title fade")
+	slow.frames = 52
+	await get_tree().create_timer(0.8).timeout
+	for host in [active, slow]:
+		if host.helper.canvas_calls != 1 or host.session.calls != 1:
+			failures.append("the stable title must warm the canvas and compact exactly once")
+	for host in [left, detached, fault, skipped]:
+		if host.helper.canvas_calls != 0 or host.session.calls != 0:
+			failures.append("abandoned title work must skip both deferred steps")
+	if deleted_helper.canvas_calls != 0 or deleted_session.calls != 0:
+		failures.append("deleting the host must cancel both deferred steps")
+	if interrupted.helper.canvas_calls != 1 or interrupted.session.calls != 0:
+		failures.append("leaving title between steps must cancel compaction")
+	for host in hosts:
+		host.free()
+	Engine.max_fps = original_fps
+	if not root._settings_ux._boot_heap_compacted:
+		failures.append("title heap compaction must run after the splash and logo fades")
 	var probe := HeapCompactionProbe.new()
 	root._settings_ux.compact_title_heap(probe, "title")
 	if probe.calls != 0:

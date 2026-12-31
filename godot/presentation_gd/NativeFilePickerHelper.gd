@@ -4,7 +4,7 @@ extends RefCounted
 
 const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive.gd")
 const _CrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
-const _IosFilePickerBridge := preload("res://presentation/IosFilePickerBridge.cs")
+const _Scripts := preload("res://presentation_gd/DeferredScripts.gd")
 
 var _host_ref: WeakRef
 
@@ -99,10 +99,10 @@ func ensure_ios_picker() -> Object:
 		return null
 	if h._ios_picker != null:
 		return h._ios_picker
-	if not h._is_ios_platform() or _IosFilePickerBridge == null:
+	if not h._is_ios_platform():
 		h._ios_picker_last_error = ""
 		return null
-	var bridge: Object = _IosFilePickerBridge.new()
+	var bridge: Object = _Scripts.ios_file_picker_bridge.new()
 	if bridge == null:
 		h._ios_picker_last_error = "无法初始化系统文件选择器桥接"
 		return null

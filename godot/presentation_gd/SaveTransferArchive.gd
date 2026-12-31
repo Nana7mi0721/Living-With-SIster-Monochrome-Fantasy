@@ -3,8 +3,17 @@ extends RefCounted
 ## Cross-platform save archive validation, content-first inspection, transactional
 ## ZIP pack/unpack, URI staging, and atomic file writes.
 
-const _ZipCodec := preload("res://presentation_gd/SaveTransferZipCodec.gd")
-const _RetailBridge := preload("res://presentation_gd/SaveTransferRetailBridge.gd")
+static var _ZipCodec: GDScript:
+	get:
+		if _ZipCodec == null:
+			_ZipCodec = load("res://presentation_gd/SaveTransferZipCodec.gd")
+		return _ZipCodec
+
+static var _RetailBridge: GDScript:
+	get:
+		if _RetailBridge == null:
+			_RetailBridge = load("res://presentation_gd/SaveTransferRetailBridge.gd")
+		return _RetailBridge
 
 const SAVE_ARCHIVE_MAX_BYTES := 256 * 1024 * 1024
 const MOD_ARCHIVE_MAX_BYTES := 512 * 1024 * 1024
@@ -185,7 +194,7 @@ static func _hbox_bundle_slots(d: Dictionary) -> Array[int]:
 
 
 static func export_retail_sav_zip(dest_zip: String, session_ctrl: Object) -> Dictionary:
-	var staged := _RetailBridge.stage_retail_sav_export_dir(session_ctrl)
+	var staged: Dictionary = _RetailBridge.stage_retail_sav_export_dir(session_ctrl)
 	if not bool(staged.get("ok", false)):
 		return {"ok": false, "error": str(staged.get("error", "当前存档目录没有可导出的槽位")), "count": 0, "path": ""}
 	var stage_dir := str(staged.get("stage_dir", ""))
@@ -195,7 +204,7 @@ static func export_retail_sav_zip(dest_zip: String, session_ctrl: Object) -> Dic
 
 
 static func export_format_zip(format_id: String, dest_zip_path: String, session_ctrl: Object, include_thumbnails: bool = true) -> Dictionary:
-	var staged := _RetailBridge.stage_format_export_dir(format_id, session_ctrl, include_thumbnails)
+	var staged: Dictionary = _RetailBridge.stage_format_export_dir(format_id, session_ctrl, include_thumbnails)
 	if bool(staged.get("supported", false)):
 		if not bool(staged.get("ok", false)):
 			return {"ok": false, "error": str(staged.get("error", "当前存档目录没有可导出的槽位")), "count": 0, "path": ""}
@@ -365,7 +374,7 @@ static func _export_listed_files(save_dir: String, files: PackedStringArray, des
 		if DirAccess.make_dir_recursive_absolute(target_abs.get_base_dir()) != OK:
 			return {"ok": false, "error": "无法创建导出目录", "count": 0, "path": ""}
 		tmp_zip = _unique_temp_path(target_abs, "zip")
-	var pack_res := _ZipCodec.pack_files_to_zip(save_dir, files, tmp_zip)
+	var pack_res: Dictionary = _ZipCodec.pack_files_to_zip(save_dir, files, tmp_zip)
 	if not bool(pack_res.get("ok", false)):
 		return {"ok": false, "error": str(pack_res.get("error", "写入压缩包失败")), "count": 0, "path": ""}
 	var count := int(pack_res.get("count", 0))
@@ -451,7 +460,7 @@ static func _inspect_zip_snapshot(zip_path: String, save_dir: String = "", sessi
 
 	var extract_stage := ProjectSettings.globalize_path("user://cache/zip_extract_%d_%s" % [Time.get_ticks_usec(), _RetailBridge._rand_hex_suffix()])
 	register_active_transfer_path(extract_stage)
-	var read_all := _RetailBridge.extract_all_zip_entries_to_stage(zip_path, cd_check, extract_stage)
+	var read_all: Dictionary = _RetailBridge.extract_all_zip_entries_to_stage(zip_path, cd_check, extract_stage)
 	if not bool(read_all.get("ok", false)):
 		unregister_active_transfer_path(extract_stage)
 		remove_dir_recursive(extract_stage)
@@ -520,7 +529,7 @@ static func _inspect_zip_snapshot(zip_path: String, save_dir: String = "", sessi
 			if not detected_formats.has("hbox.rmmv"):
 				detected_formats.append("hbox.rmmv")
 			continue
-		var entry_read := _RetailBridge._read_staged_entry_bytes(entry_files, entry_name)
+		var entry_read: Dictionary = _RetailBridge._read_staged_entry_bytes(entry_files, entry_name)
 		if not entry_read["ok"]:
 			unregister_active_transfer_path(extract_stage)
 			remove_dir_recursive(extract_stage)
@@ -990,7 +999,7 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 	var total_uncompressed := 0
 	var matched_session: Object = session_ctrl if _session_matches_save_dir(session_ctrl, save_dir) else null
 	if not global_rpgsave_entry.is_empty():
-		var global_read := _RetailBridge._read_staged_entry_bytes(entry_files, global_rpgsave_entry)
+		var global_read: Dictionary = _RetailBridge._read_staged_entry_bytes(entry_files, global_rpgsave_entry)
 		if not global_read["ok"]:
 			fail_error = global_read["error"]
 		elif global_read["data"].size() > SAVE_ARCHIVE_MAX_ENTRY_BYTES:
@@ -1030,7 +1039,7 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 				_append_unique_strings(issues, ["已跳过超出 %d 槽显示上限的存档 save_%02d" % [MAX_VISIBLE_SAVE_SLOTS, pre_slot]])
 				continue
 
-		var entry_read := _RetailBridge._read_staged_entry_bytes(entry_files, entry_name)
+		var entry_read: Dictionary = _RetailBridge._read_staged_entry_bytes(entry_files, entry_name)
 		if not entry_read["ok"]:
 			fail_error = entry_read["error"]
 			break
@@ -1084,7 +1093,7 @@ static func apply_save_zip(zip_path: String, save_dir: String, backup_dir: Strin
 				if pre_slot > MAX_VISIBLE_SAVE_SLOTS:
 					_append_unique_strings(issues, ["已跳过超出 %d 槽显示上限的存档 save_%02d" % [MAX_VISIBLE_SAVE_SLOTS, pre_slot]])
 					continue
-			var fmt_res := _RetailBridge.apply_zip_format_entry(stage_dir, leaf, leaf_lower, data, matched_session, imported)
+			var fmt_res: Dictionary = _RetailBridge.apply_zip_format_entry(stage_dir, leaf, leaf_lower, data, matched_session, imported)
 			if not bool(fmt_res.get("ok", false)):
 				fail_error = str(fmt_res.get("error", "导入存档失败"))
 				break
@@ -1206,10 +1215,10 @@ static func apply_single_import_to_slot(inspect_info: Dictionary, path: String, 
 				if create_snapshot:
 					remove_dir_recursive(snap_dir)
 				return {"ok": false, "error": "缩略图超过 32 MiB 上限或目录不一致", "imported": 0}
-		var global_entry := _ZipCodec.find_global_rpgsave_entry(snap_zip_path)
+		var global_entry: String = _ZipCodec.find_global_rpgsave_entry(snap_zip_path)
 		if not global_entry.is_empty() and not is_valid_save_archive_entry(global_entry):
 			global_entry = ""
-		var zip_entries := _ZipCodec.read_single_zip_import_entries(snap_zip_path, entry_name, thumb_entry, cd_meta, global_entry)
+		var zip_entries: Dictionary = _ZipCodec.read_single_zip_import_entries(snap_zip_path, entry_name, thumb_entry, cd_meta, global_entry)
 		_release_zip_snapshot(snap_zip_path)
 		if not bool(zip_entries.get("ok", false)):
 			if create_snapshot:
@@ -1219,7 +1228,7 @@ static func apply_single_import_to_slot(inspect_info: Dictionary, path: String, 
 		var save_bytes: PackedByteArray = zip_entries.get("save_bytes", PackedByteArray())
 		var thumb_bytes: PackedByteArray = zip_entries.get("thumb_bytes", PackedByteArray())
 		var global_bytes: PackedByteArray = zip_entries.get("global_bytes", PackedByteArray())
-		var pay_res := _RetailBridge.apply_single_zip_payload(save_dir, target_json, target_slot, entry_name, save_bytes, global_bytes, matched_session)
+		var pay_res: Dictionary = _RetailBridge.apply_single_zip_payload(save_dir, target_json, target_slot, entry_name, save_bytes, global_bytes, matched_session)
 		var ok := bool(pay_res.get("ok", false))
 		var err := str(pay_res.get("error", ""))
 		notice = str(pay_res.get("notice", ""))
@@ -1265,7 +1274,7 @@ static func apply_single_import_to_slot(inspect_info: Dictionary, path: String, 
 		var raw_bytes := f_raw.get_buffer(f_raw.get_length()) if f_raw != null else PackedByteArray()
 		if f_raw != null:
 			f_raw.close()
-		var fb_err := _RetailBridge._validate_native_json_bytes_fallback(raw_bytes, false)
+		var fb_err: String = _RetailBridge._validate_native_json_bytes_fallback(raw_bytes, false)
 		if not fb_err.is_empty():
 			ok_file = false
 			err_file = fb_err
@@ -1342,7 +1351,7 @@ static func apply_system_import(path: String, orig_leaf: String, save_dir: Strin
 			var raw := f_sys.get_buffer(f_sys.get_length()) if f_sys != null else PackedByteArray()
 			if f_sys != null:
 				f_sys.close()
-			var fb_sys_err := _RetailBridge._validate_native_json_bytes_fallback(raw, true)
+			var fb_sys_err: String = _RetailBridge._validate_native_json_bytes_fallback(raw, true)
 			if not fb_sys_err.is_empty():
 				ok = false
 				err = fb_sys_err

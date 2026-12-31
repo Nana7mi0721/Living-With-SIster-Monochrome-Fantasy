@@ -9,8 +9,8 @@ signal setup_completed
 
 const AppPaths := preload("res://presentation_gd/AppPaths.gd")
 const _CrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
-const DATA_FILES := ["manifest.json", "programs.json", "database.json", "map_tiles.json"]
-const BROTLI_CAPABLE_FILES := ["programs.json", "database.json", "map_tiles.json"]
+const DATA_FILES := AppPaths.DATA_FILES
+const BROTLI_CAPABLE_FILES := AppPaths.BROTLI_CAPABLE_FILES
 const LOG_TAIL_MAX_BYTES := 8192
 const RETAIL_FILES := [
 	"BasicData/CommonEvent.dat",
@@ -56,15 +56,7 @@ static func converter_dir() -> String:
 
 
 static func missing_data_files_in(base_dir: String) -> Array[String]:
-	var missing: Array[String] = []
-	for name in DATA_FILES:
-		var path := base_dir.path_join(name)
-		if FileAccess.file_exists(path):
-			continue
-		if name in BROTLI_CAPABLE_FILES and FileAccess.file_exists(path + ".br"):
-			continue
-		missing.append(path)
-	return missing
+	return AppPaths.missing_data_files_in(base_dir)
 
 
 static func missing_data_files() -> Array[String]:
@@ -72,7 +64,7 @@ static func missing_data_files() -> Array[String]:
 
 
 static func data_ready() -> bool:
-	return missing_data_files().is_empty()
+	return AppPaths.data_ready()
 
 
 ## The converter expects the unpacked Data root (the folder that contains BasicData/ and

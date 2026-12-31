@@ -3,7 +3,7 @@ extends RefCounted
 ## Desktop/mobile display settings, window sizing, safe-area inset calculation,
 ## performance tier selection, and versioned hotkeys.cfg persistence.
 
-const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive.gd")
+const _AtomicFiles := preload("res://presentation_gd/AtomicFiles.gd")
 
 const SCALE_MODES: Array[String] = ["Integer", "Fit-Nearest", "Fit-Linear"]
 const ALL_FPS_TIERS: Array[int] = [120, 90, 80, 60, 30, 15]
@@ -475,7 +475,7 @@ func load_hotkeys(settings_path: String = HOTKEYS_SETTINGS_PATH) -> void:
 	var parsed := parse_hotkeys_text(text, DEFAULT_HOTKEYS, meta)
 	if not explicit_path and int(meta.get("version", 0)) < HOTKEYS_CONFIG_VERSION:
 		hotkeys = DEFAULT_HOTKEYS.duplicate()
-		_SaveTransferArchive.write_text_atomic(settings_path, format_hotkeys_text(hotkeys))
+		_AtomicFiles.write_text_atomic(settings_path, format_hotkeys_text(hotkeys))
 		return
 	hotkeys = parsed
 
@@ -1017,7 +1017,7 @@ func save_display_settings(assets: Object, settings_path: String = DISPLAY_SETTI
 	cfg.set_value("gameplay", "touch_choice_double_tap", touch_choice_double_tap)
 	cfg.set_value("gamepad", "swap_confirm_cancel", gamepad_swap_confirm_cancel)
 	cfg.set_value("gamepad", "cursor_sensitivity", clampf(gamepad_cursor_sensitivity, 0.5, 2.0))
-	_SaveTransferArchive.write_text_atomic(settings_path, cfg.encode_to_text())
+	_AtomicFiles.write_text_atomic(settings_path, cfg.encode_to_text())
 
 
 func load_display_settings(host: Node, assets: Object, audio: Object = null, settings_path: String = DISPLAY_SETTINGS_PATH, allow_headless: bool = false) -> void:

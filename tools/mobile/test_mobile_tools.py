@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import http.client
+import io
 import json
 import os
 import plistlib
@@ -197,24 +198,37 @@ def _build_synthetic_pe32_plus(trailing_pck: bytes = b"", lang_ids: tuple[int, .
 
 
 class MobileToolsTest(unittest.TestCase):
-    def test_android_program_index_is_seekable_and_follows_json_in_manifest(self) -> None:
+    def test_android_fresh_program_index_replaces_json_and_is_seekable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             gd, wa = _make_fake_payload(root / "src")
             binary = gd / "programs.lwsbin"
             data = struct.pack("<8s5I4Q", b"LWSBIN01", 1, 0, 0, 0, 0, 60, 60, 60, 60)
             binary.write_bytes(data)
+            stamp = (gd / "programs.json").stat().st_mtime_ns
+            os.utime(binary, ns=(stamp, stamp))
+            logical = "game_data/programs.lwsbin"
+            plan = android_data.collect_plan(gd, wa)
+            self.assertEqual([item for item in plan if item[0].startswith("game_data/programs.")],
+                             [(logical, binary, False)])
             dest = root / "stage"
             for brotli in (False, True):
                 with self.subTest(brotli=brotli):
-                    args = ["stage", "--allow-temp", "--game-data", str(gd), "--work-all", str(wa),
-                            "--dest", str(dest)]
-                    self.assertEqual(android_data.main(args + (["--brotli"] if brotli else [])), 0)
+                    args = ["--game-data", str(gd), "--work-all", str(wa)]
+                    if brotli:
+                        args.append("--brotli")
+                    with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                        self.assertEqual(android_data.main(["plan", *args]), 0)
+                    self.assertIn(logical + ".blob", output.getvalue())
+                    self.assertNotIn("programs.json", output.getvalue())
+                    self.assertEqual(android_data.main(["stage", *args, "--allow-temp", "--dest", str(dest)]), 0)
                     manifest = json.loads((dest / android_data.MANIFEST_FILENAME).read_bytes())
                     files = {f["logical"]: f for f in manifest["files"]}
-                    logical = "game_data/programs.lwsbin"
-                    source = "game_data/programs.json" + (".br" if brotli else "")
-                    self.assertLess(list(files).index(source), list(files).index(logical))
+                    for fallback in ("game_data/programs.json", "game_data/programs.json.br"):
+                        self.assertNotIn(fallback, files)
+                        self.assertFalse((dest / (fallback + ".blob")).exists())
+                    tiles = "game_data/map_tiles.json" + (".br" if brotli else "")
+                    self.assertLess(list(files).index(tiles), list(files).index(logical))
                     entry = files[logical]
                     self.assertEqual(entry["staged"], logical + ".blob")
                     self.assertFalse(entry["direct_res"])
@@ -222,12 +236,65 @@ class MobileToolsTest(unittest.TestCase):
                     self.assertEqual(entry["sha256"], hashlib.sha256(data).hexdigest())
                     self.assertEqual((dest / entry["staged"]).read_bytes(), data)
                     self.assertEqual(manifest["payload_digest"],
-                                     android_data.payload_digest(android_data.collect_plan(gd, wa), brotli))
+                                     android_data.payload_digest(plan, brotli))
                     apk = root / "index.apk"
                     _build_valid_apk(apk, dest)
                     self.assertEqual(android_data.main(["verify-apk", str(apk)]), 0)
+                    for required in ("manifest.json", "database.json", "map_tiles.json"):
+                        with self.subTest(required=required):
+                            name = required + (".br" if brotli and required != "manifest.json" else "")
+                            _build_valid_apk(apk, dest, skip_entry=f"assets/mobile_data/game_data/{name}.blob")
+                            self.assertEqual(android_data.main(["verify-apk", str(apk)]), 1)
+            os.utime(binary, ns=(stamp, stamp + 1_000_000_000))
+            self.assertEqual(android_data.collect_plan(gd, wa), plan)
             os.utime(binary, (1, 1))
             self.assertNotIn(binary, [src for _, src, _ in android_data.collect_plan(gd, wa)])
+
+    def test_android_program_index_without_source_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gd, wa = _make_fake_payload(root / "src")
+            (gd / "programs.json").unlink()
+            binary = gd / "programs.lwsbin"
+            binary.write_bytes(b"program index")
+            dest = root / "stage"
+            self.assertIn(("game_data/programs.lwsbin", binary, False), android_data.collect_plan(gd, wa))
+            self.assertEqual(android_data.main([
+                "stage", "--allow-temp", "--game-data", str(gd), "--work-all", str(wa), "--dest", str(dest),
+            ]), 0)
+            apk = root / "index.apk"
+            _build_valid_apk(apk, dest)
+            self.assertEqual(android_data.main(["verify-apk", str(apk)]), 0)
+            binary.unlink()
+            with self.assertRaises(SystemExit):
+                android_data.collect_plan(gd, wa)
+
+    def test_android_absent_or_stale_program_index_uses_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gd, wa = _make_fake_payload(root / "src")
+            dest = root / "stage"
+            apk = root / "fallback.apk"
+            binary = gd / "programs.lwsbin"
+            for stale in (False, True):
+                if stale:
+                    binary.write_bytes(b"old index")
+                    os.utime(binary, (1, 1))
+                for brotli in (False, True):
+                    with self.subTest(stale=stale, brotli=brotli):
+                        plan = android_data.collect_plan(gd, wa)
+                        self.assertIn(("game_data/programs.json", gd / "programs.json", True), plan)
+                        self.assertNotIn(binary, [src for _, src, _ in plan])
+                        args = ["stage", "--allow-temp", "--game-data", str(gd), "--work-all", str(wa), "--dest", str(dest)]
+                        if brotli:
+                            args.append("--brotli")
+                        self.assertEqual(android_data.main(args), 0)
+                        fallback = "programs.json.br.blob" if brotli else "programs.json.blob"
+                        self.assertEqual(list((dest / "game_data").glob("programs.*")), [dest / "game_data" / fallback])
+                        _build_valid_apk(apk, dest)
+                        self.assertEqual(android_data.main(["verify-apk", str(apk)]), 0)
+                        _build_valid_apk(apk, dest, skip_entry=f"assets/mobile_data/game_data/{fallback}")
+                        self.assertEqual(android_data.main(["verify-apk", str(apk)]), 1)
 
     def test_verify_apk_checks_program_index_against_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -255,8 +322,9 @@ class MobileToolsTest(unittest.TestCase):
             for case, declarations, content, expected in (
                 ("valid", [index], data, 0),
                 ("optional size", [{k: v for k, v in index.items() if k != "bytes"}], data, 0),
-                ("absent from both", [], None, 0),
+                ("neither index nor JSON", [], None, 1),
                 ("missing", [index], None, 1),
+                ("not unpacked", [dict(index, direct_res=True)], data, 1),
                 ("empty", [dict(index, bytes=0, sha256=hashlib.sha256(b"").hexdigest())], b"", 1),
                 ("truncated", [index], data[:-1], 1),
                 ("wrong size", [dict(index, bytes=len(data) + 1)], data, 1),
@@ -277,6 +345,63 @@ class MobileToolsTest(unittest.TestCase):
                         blob.write_bytes(content)
                     _build_valid_apk(apk, dest)
                     self.assertEqual(android_data.main(["verify-apk", str(apk)]), expected)
+
+    def test_verify_apk_json_fallback_cannot_mask_invalid_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gd, wa = _make_fake_payload(root / "src")
+            dest = root / "stage"
+            self.assertEqual(android_data.main([
+                "stage", "--allow-temp", "--game-data", str(gd), "--work-all", str(wa), "--dest", str(dest),
+            ]), 0)
+            apk = root / "legacy.apk"
+            manifest_path = dest / android_data.MANIFEST_FILENAME
+            manifest = json.loads(manifest_path.read_bytes())
+            logical = "game_data/programs.lwsbin"
+            data = b"index"
+            blob = dest / (logical + ".blob")
+            blob.write_bytes(data)
+            _build_valid_apk(apk, dest)
+            self.assertEqual(android_data.main(["verify-apk", str(apk)]), 1)
+            manifest["files"].append({
+                "logical": logical, "staged": logical + ".blob", "bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(), "direct_res": False,
+            })
+            manifest_path.write_bytes(json.dumps(manifest).encode())
+            _build_valid_apk(apk, dest)
+            self.assertEqual(android_data.main(["verify-apk", str(apk)]), 0)
+            blob.write_bytes(data.upper())
+            _build_valid_apk(apk, dest)
+            self.assertEqual(android_data.main(["verify-apk", str(apk)]), 1)
+            _build_valid_apk(apk, dest, skip_entry=f"assets/mobile_data/{logical}.blob")
+            self.assertEqual(android_data.main(["verify-apk", str(apk)]), 1)
+            with zipfile.ZipFile(apk, "a") as archive:
+                link = zipfile.ZipInfo(f"assets/mobile_data/{logical}.blob")
+                link.create_system = 3
+                link.external_attr = (stat.S_IFLNK | 0o777) << 16
+                archive.writestr(link, data)
+            self.assertEqual(android_data.main(["verify-apk", str(apk)]), 1)
+
+    def test_verify_apk_rejects_duplicate_or_undeclared_program_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gd, wa = _make_fake_payload(root / "src")
+            dest = root / "stage"
+            self.assertEqual(android_data.main([
+                "stage", "--allow-temp", "--game-data", str(gd), "--work-all", str(wa), "--dest", str(dest),
+            ]), 0)
+            apk = root / "duplicate.apk"
+            _build_valid_apk(apk, dest)
+            with zipfile.ZipFile(apk, "a") as archive, self.assertWarns(UserWarning):
+                archive.writestr("assets/mobile_data/game_data/programs.json.blob", b"{}")
+            self.assertEqual(android_data.main(["verify-apk", str(apk)]), 1)
+            manifest_path = dest / android_data.MANIFEST_FILENAME
+            manifest = json.loads(manifest_path.read_bytes())
+            entry = next(item for item in manifest["files"] if item["logical"] == "game_data/programs.json")
+            manifest["files"].remove(entry)
+            manifest_path.write_bytes(json.dumps(manifest).encode())
+            _build_valid_apk(apk, dest)
+            self.assertEqual(android_data.main(["verify-apk", str(apk)]), 1)
 
     def test_verify_apk_rejects_invalid_mobile_manifest_without_program_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -511,6 +636,9 @@ class MobileToolsTest(unittest.TestCase):
             binary = gd / "programs.lwsbin"
 
             def assert_rejected(error: str) -> None:
+                with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr, self.assertRaises(SystemExit):
+                    android_data.collect_plan(gd, wa)
+                self.assertIn(error, stderr.getvalue())
                 with self.assertRaisesRegex(SystemExit, error):
                     brotli_json.stage_game_data_dir(gd, root / "bad")
                 with self.assertRaisesRegex(SystemExit, error):

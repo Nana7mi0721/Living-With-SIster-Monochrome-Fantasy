@@ -2,7 +2,7 @@ class_name MobileQuickDrawerView
 extends RefCounted
 ## Two-tier MobileQuickDrawer construction, safe-area layout, thumb grid, auto-play row, and gesture guide persistence.
 
-const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive.gd")
+const _AtomicFiles := preload("res://presentation_gd/AtomicFiles.gd")
 const MOBILE_HINTS_PATH := "user://mobile_hints.cfg"
 
 var _host_ref: WeakRef
@@ -355,7 +355,7 @@ func save_mobile_hints() -> void:
 	var cfg := ConfigFile.new()
 	cfg.load(h._mobile_hints_path)
 	cfg.set_value("hints", "drawer_gesture_dismissed", h._drawer_gesture_dismissed)
-	_SaveTransferArchive.write_text_atomic(h._mobile_hints_path, cfg.encode_to_text())
+	_AtomicFiles.write_text_atomic(h._mobile_hints_path, cfg.encode_to_text())
 
 
 func sync_gesture_guide_visibility() -> void:

@@ -12,7 +12,7 @@ const _PictureEffects := preload("res://presentation_gd/PictureEffects.gd")
 const _PictureTextLayout := preload("res://presentation_gd/PictureTextLayout.gd")
 const _PictureDelayQueue := preload("res://presentation_gd/PictureDelayQueue.gd")
 const _PictureSlotTrimHelper := preload("res://presentation_gd/PictureSlotTrimHelper.gd")
-const _CrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
+const _Scripts := preload("res://presentation_gd/DeferredScripts.gd")
 
 const LAYER_MAP := 0
 const LAYER_SCENE_PICTURE := 10
@@ -2016,7 +2016,7 @@ func dump_pictures(write_file: bool = true) -> String:
 					if not root.is_empty() and norm_res.begins_with(root + "/"):
 						resolved_str = norm_res.substr(root.length() + 1)
 					else:
-						resolved_str = _CrashFlightRecorder.redact_text(res_path)
+						resolved_str = _Scripts.crash_flight_recorder.redact_text(res_path)
 				if _trimmed_texture_slots.has(number):
 					tex_size_str = "trimmed"
 				elif node != null and is_instance_valid(node) and node.has_meta("texture_rect"):
@@ -2036,7 +2036,7 @@ func dump_pictures(write_file: bool = true) -> String:
 			int(number), file_label, kind, anchor, blend, tone_s, corr_s, opacity, str(rect),
 			resolved_str, tex_size_str, hd_scale_str, split_str, base_size_str, scale_str
 		])
-	var text := _CrashFlightRecorder.redact_text("\n".join(lines))
+	var text: String = _Scripts.crash_flight_recorder.redact_text("\n".join(lines))
 	print("[PictureDump]\n%s" % text)
 	if write_file:
 		var f := FileAccess.open("user://picture_dump.txt", FileAccess.WRITE)

@@ -9,7 +9,7 @@ extends Control
 signal completed(ok: bool)
 
 const _BootSplashOverlayScript = preload("res://presentation_gd/BootSplashOverlay.gd")
-const _SaveTransferArchiveScript = preload("res://presentation_gd/SaveTransferArchive.gd")
+const _AtomicFiles := preload("res://presentation_gd/AtomicFiles.gd")
 
 const SOURCE_ROOT := "res://mobile_data"
 const TARGET_ROOT := "user://mobile_data"
@@ -483,16 +483,16 @@ func _worker_run(job: Dictionary) -> void:
 			_finish_worker(false, "无法从上次中断的备份恢复数据目录。")
 			return
 	if DirAccess.dir_exists_absolute(prev_abs):
-		_SaveTransferArchiveScript.remove_dir_recursive(prev_abs)
+		_AtomicFiles.remove_dir_recursive(prev_abs)
 	if DirAccess.dir_exists_absolute(staging_abs):
-		_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+		_AtomicFiles.remove_dir_recursive(staging_abs)
 	if DirAccess.make_dir_recursive_absolute(staging_abs) != OK:
 		_finish_worker(false, "无法创建数据暂存目录。")
 		return
 
 	for raw_item in copy_jobs:
 		if _is_abort_requested():
-			_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+			_AtomicFiles.remove_dir_recursive(staging_abs)
 			return
 		var item: Dictionary = raw_item
 		var logical: String = item["logical"]
@@ -504,19 +504,19 @@ func _worker_run(job: Dictionary) -> void:
 		var expected_sha: String = item.get("expected_sha256", "")
 
 		if DirAccess.make_dir_recursive_absolute(dir_abs) != OK:
-			_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+			_AtomicFiles.remove_dir_recursive(staging_abs)
 			_finish_worker(false, "无法创建数据目录：%s" % logical.get_base_dir())
 			return
 
 		var src := FileAccess.open(src_path, FileAccess.READ)
 		if src == null:
-			_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+			_AtomicFiles.remove_dir_recursive(staging_abs)
 			_finish_worker(false, "无法读取安装包资源：%s" % staged)
 			return
 		var dst := FileAccess.open(dst_abs, FileAccess.WRITE)
 		if dst == null:
 			src.close()
-			_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+			_AtomicFiles.remove_dir_recursive(staging_abs)
 			_finish_worker(false, "无法写入数据，可能是存储空间不足。")
 			return
 
@@ -524,7 +524,7 @@ func _worker_run(job: Dictionary) -> void:
 		if hasher != null and hasher.start(HashingContext.HASH_SHA256) != OK:
 			src.close()
 			dst.close()
-			_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+			_AtomicFiles.remove_dir_recursive(staging_abs)
 			_finish_worker(false, "无法初始化数据摘要校验：%s" % logical)
 			return
 
@@ -533,7 +533,7 @@ func _worker_run(job: Dictionary) -> void:
 			if _is_abort_requested():
 				src.close()
 				dst.close()
-				_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+				_AtomicFiles.remove_dir_recursive(staging_abs)
 				return
 			var to_read := remaining if remaining < CHUNK_BYTES else CHUNK_BYTES
 			var chunk: PackedByteArray = src.get_buffer(to_read)
@@ -541,19 +541,19 @@ func _worker_run(job: Dictionary) -> void:
 			if chunk.size() != to_read or (src_err != OK and src_err != ERR_FILE_EOF):
 				src.close()
 				dst.close()
-				_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+				_AtomicFiles.remove_dir_recursive(staging_abs)
 				_finish_worker(false, "读取安装包资源失败：%s" % logical)
 				return
 			if not dst.store_buffer(chunk) or dst.get_error() != OK:
 				src.close()
 				dst.close()
-				_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+				_AtomicFiles.remove_dir_recursive(staging_abs)
 				_finish_worker(false, "写入数据失败，可能是存储空间不足。")
 				return
 			if hasher != null and hasher.update(chunk) != OK:
 				src.close()
 				dst.close()
-				_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+				_AtomicFiles.remove_dir_recursive(staging_abs)
 				_finish_worker(false, "更新数据摘要校验失败：%s" % logical)
 				return
 			remaining -= chunk.size()
@@ -566,69 +566,69 @@ func _worker_run(job: Dictionary) -> void:
 		src.close()
 		dst.close()
 		if flush_err != OK:
-			_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+			_AtomicFiles.remove_dir_recursive(staging_abs)
 			_finish_worker(false, "刷新数据文件失败：%s" % logical)
 			return
 
 		var file := FileAccess.open(dst_abs, FileAccess.READ)
 		if file == null:
-			_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+			_AtomicFiles.remove_dir_recursive(staging_abs)
 			_finish_worker(false, "解压后文件缺失：%s" % logical)
 			return
 		var actual := file.get_length()
 		file.close()
 		if actual != expected_bytes:
-			_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+			_AtomicFiles.remove_dir_recursive(staging_abs)
 			_finish_worker(false, "解压后文件大小不符：%s" % logical)
 			return
 		if hasher != null:
 			var actual_sha := hasher.finish().hex_encode().to_lower()
 			if actual_sha != expected_sha:
-				_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+				_AtomicFiles.remove_dir_recursive(staging_abs)
 				_finish_worker(false, "解压后文件摘要校验失败：%s" % logical)
 				return
 
 	for raw_direct in direct_checks:
 		if _is_abort_requested():
-			_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+			_AtomicFiles.remove_dir_recursive(staging_abs)
 			return
 		var d_item: Dictionary = raw_direct
 		var d_sha: String = str(d_item.get("expected_sha256", ""))
 		if not d_sha.is_empty():
 			var actual_d_sha := _file_sha256(str(d_item.get("src_path", "")))
 			if actual_d_sha != d_sha:
-				_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+				_AtomicFiles.remove_dir_recursive(staging_abs)
 				_finish_worker(false, "安装包资源摘要校验失败：%s" % str(d_item.get("staged", "")))
 				return
 
 	if _is_abort_requested():
-		_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+		_AtomicFiles.remove_dir_recursive(staging_abs)
 		return
 	if DirAccess.dir_exists_absolute(target_abs):
 		if not _preserve_save_trees(target_abs, staging_abs):
-			_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+			_AtomicFiles.remove_dir_recursive(staging_abs)
 			_finish_worker(false, "备份现有存档目录失败。")
 			return
 
 	_prune_stale_files(staging_abs, manifest)
 
 	if not _write_text_atomic_abs(job["manifest_dst_abs"], manifest_text):
-		_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+		_AtomicFiles.remove_dir_recursive(staging_abs)
 		_finish_worker(false, "无法写入 mobile_data 清单。")
 		return
 	if not _write_text_atomic_abs(job["marker_dst_abs"], version + "\n"):
-		_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+		_AtomicFiles.remove_dir_recursive(staging_abs)
 		_finish_worker(false, "无法写入数据版本标记。")
 		return
 	# The worker already verified every copied file and every direct resource, so the
 	# final gate only checks the staged manifest and the version marker.
 	if not _staging_markers_present(job_source_root, staging_abs, version):
-		_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+		_AtomicFiles.remove_dir_recursive(staging_abs)
 		_finish_worker(false, "暂存数据完整性校验失败。")
 		return
 
 	if _is_abort_requested():
-		_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+		_AtomicFiles.remove_dir_recursive(staging_abs)
 		return
 	var swap_res := _swap_staging_dir(staging_abs, target_abs, prev_abs, bool(job.get("simulate_swap_fail", false)))
 	if not bool(swap_res.get("ok", false)):
@@ -940,9 +940,9 @@ static func _swap_staging_dir(staging_abs: String, target_abs: String, prev_abs:
 	var had_target := DirAccess.dir_exists_absolute(target_abs)
 	if had_target:
 		if DirAccess.dir_exists_absolute(prev_abs):
-			_SaveTransferArchiveScript.remove_dir_recursive(prev_abs)
+			_AtomicFiles.remove_dir_recursive(prev_abs)
 		if DirAccess.rename_absolute(target_abs, prev_abs) != OK:
-			_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+			_AtomicFiles.remove_dir_recursive(staging_abs)
 			return {"ok": false, "error": "无法备份现有数据目录以进行原子升级。"}
 	else:
 		var parent_dir := target_abs.get_base_dir()
@@ -953,7 +953,7 @@ static func _swap_staging_dir(staging_abs: String, target_abs: String, prev_abs:
 		var rolled_back := false
 		if had_target and DirAccess.dir_exists_absolute(prev_abs):
 			rolled_back = DirAccess.rename_absolute(prev_abs, target_abs) == OK
-		_SaveTransferArchiveScript.remove_dir_recursive(staging_abs)
+		_AtomicFiles.remove_dir_recursive(staging_abs)
 		if had_target:
 			return {
 				"ok": false,
@@ -961,7 +961,7 @@ static func _swap_staging_dir(staging_abs: String, target_abs: String, prev_abs:
 			}
 		return {"ok": false, "error": "无法激活已准备的数据目录。"}
 	if had_target and DirAccess.dir_exists_absolute(prev_abs):
-		_SaveTransferArchiveScript.remove_dir_recursive(prev_abs)
+		_AtomicFiles.remove_dir_recursive(prev_abs)
 	return {"ok": true, "error": ""}
 
 
@@ -1025,11 +1025,11 @@ static func _prune_dir(abs_dir: String, rel_prefix: String, keep: Dictionary) ->
 
 
 static func _write_text_atomic(target_path: String, content: String) -> bool:
-	return _SaveTransferArchiveScript.write_text_atomic(target_path, content)
+	return _AtomicFiles.write_text_atomic(target_path, content)
 
 
 static func _write_text_atomic_abs(target_abs: String, content: String) -> bool:
-	return _SaveTransferArchiveScript.write_text_atomic(target_abs, content)
+	return _AtomicFiles.write_text_atomic(target_abs, content)
 
 
 func _fail(message: String) -> void:

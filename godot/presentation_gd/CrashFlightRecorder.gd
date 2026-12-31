@@ -5,7 +5,7 @@ extends RefCounted
 ## lifecycle milestones, snapshots prior unclean exits to user://last_crash_flight.log,
 ## and redacts host/user paths before persistence and diagnostic export.
 
-const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive.gd")
+const _AtomicFiles := preload("res://presentation_gd/AtomicFiles.gd")
 
 const DEFAULT_FLIGHT_LOG_PATH := "user://flight_recorder.log"
 const DEFAULT_LAST_CRASH_PATH := "user://last_crash_flight.log"
@@ -340,7 +340,7 @@ func begin_session(persist_snapshot: bool = true) -> bool:
 				prev_lines.pop_front()
 			_last_unclean_log = _cap_lines_to_bytes(prev_lines, MAX_FILE_BYTES).strip_edges()
 			if persist_snapshot and not _last_unclean_log.is_empty():
-				_SaveTransferArchive.write_text_atomic(last_crash_path, _last_unclean_log + "\n")
+				_AtomicFiles.write_text_atomic(last_crash_path, _last_unclean_log + "\n")
 
 	if _last_unclean_log.is_empty() and FileAccess.file_exists(last_crash_path):
 		var saved_raw := _read_log_tail(last_crash_path, MAX_FILE_BYTES)
@@ -405,7 +405,7 @@ func flush_to_disk() -> bool:
 	var payload := _cap_lines_to_bytes(_entries, MAX_FILE_BYTES)
 	if payload.is_empty():
 		return false
-	if _SaveTransferArchive.write_text_atomic(flight_log_path, payload):
+	if _AtomicFiles.write_text_atomic(flight_log_path, payload):
 		_flush_count += 1
 		return true
 	return false

@@ -3,12 +3,7 @@ extends RefCounted
 ## LAN QR upload server polling, peer discovery, and peer transfer UI.
 
 const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive.gd")
-const _NativeFilePickerHelper := preload("res://presentation_gd/NativeFilePickerHelper.gd")
-const _QrCodeGenerator := preload("res://presentation_gd/QrCodeGenerator.gd")
-const _IosFilePickerBridge := preload("res://presentation/IosFilePickerBridge.cs")
-const _LanSaveUploadServer := preload("res://presentation/LanSaveUploadServer.cs")
-const _LanPeerDiscovery := preload("res://presentation/LanPeerDiscovery.cs")
-const _LanPeerClient := preload("res://presentation/LanPeerClient.cs")
+const _Scripts := preload("res://presentation_gd/DeferredScripts.gd")
 
 var _host_ref: WeakRef
 
@@ -146,8 +141,8 @@ func ensure_lan_server() -> Object:
 	var h := _host()
 	if h == null:
 		return null
-	if h._lan_server == null and _LanSaveUploadServer != null:
-		h._lan_server = _LanSaveUploadServer.new()
+	if h._lan_server == null:
+		h._lan_server = _Scripts.lan_save_upload_server.new()
 	if h._lan_server != null and not h._lan_staging_root_override.is_empty() and h._lan_server.has_method("SetStagingRoot"):
 		h._lan_server.call("SetStagingRoot", h._lan_staging_root_override)
 	return h._lan_server
@@ -161,10 +156,10 @@ func get_ios_lan_bridge() -> Object:
 		return h._ios_lan_bridge_override
 	if h._ios_picker != null:
 		return h._ios_picker
-	if not h._is_ios_platform() or _IosFilePickerBridge == null:
+	if not h._is_ios_platform():
 		return null
 	if h._ios_lan_bridge == null:
-		h._ios_lan_bridge = _IosFilePickerBridge.new()
+		h._ios_lan_bridge = _Scripts.ios_file_picker_bridge.new()
 	return h._ios_lan_bridge
 
 
@@ -173,7 +168,7 @@ func start_android_lan_monitor() -> void:
 	if h == null or h._lan_android_monitoring or not h._is_android_platform():
 		return
 	var android_importer: Object = h._get_android_importer()
-	if _NativeFilePickerHelper.android_plugin_can_call(android_importer, "start_lan_ip_monitor"):
+	if _Scripts.native_file_picker_helper.android_plugin_can_call(android_importer, "start_lan_ip_monitor"):
 		android_importer.call("start_lan_ip_monitor")
 		h._lan_android_monitoring = true
 
@@ -184,7 +179,7 @@ func stop_android_lan_monitor() -> void:
 		return
 	h._lan_android_monitoring = false
 	var android_importer: Object = h._get_android_importer()
-	if _NativeFilePickerHelper.android_plugin_can_call(android_importer, "stop_lan_ip_monitor"):
+	if _Scripts.native_file_picker_helper.android_plugin_can_call(android_importer, "stop_lan_ip_monitor"):
 		android_importer.call("stop_lan_ip_monitor")
 
 
@@ -227,7 +222,7 @@ func start_lan_qr_session() -> void:
 	if h._is_android_platform():
 		start_android_lan_monitor()
 		var android_importer: Object = h._get_android_importer()
-		if _NativeFilePickerHelper.android_plugin_can_call(android_importer, "get_lan_ipv4_list"):
+		if _Scripts.native_file_picker_helper.android_plugin_can_call(android_importer, "get_lan_ipv4_list"):
 			var cand_json := str(android_importer.call("get_lan_ipv4_list")).strip_edges()
 			if not cand_json.is_empty() and srv.has_method("SetExternalLanCandidatesJson"):
 				external_ips_json = cand_json
@@ -337,11 +332,11 @@ func start_lan_discovery(srv: Object, http_port: int, external_ips_json: String)
 	if h == null:
 		return
 	stop_lan_discovery_and_client()
-	if http_port <= 0 or _LanPeerDiscovery == null:
+	if http_port <= 0:
 		refresh_lan_peers_ui([])
 		return
 	if h._lan_peer_discovery == null:
-		h._lan_peer_discovery = _LanPeerDiscovery.new()
+		h._lan_peer_discovery = _Scripts.lan_peer_discovery.new()
 	var plat := "ios" if h._is_ios_platform() else ("android" if h._is_android_platform() else OS.get_name().to_lower())
 	var app_ver := str(ProjectSettings.get_setting("application/config/version", "0.1.2"))
 	var save_files := _SaveTransferArchive.save_transfer_files(h._transfer_save_dir)
@@ -583,8 +578,8 @@ func on_lan_view_peer_mods_pressed(peer_ip: String, peer_port: int, peer_name: S
 		if h._transfer_status != null:
 			h._transfer_status.text = "请先在右侧输入框填入「%s」屏幕上的 6 位数字配对码。" % peer_name
 		return
-	if h._lan_peer_client == null and _LanPeerClient != null:
-		h._lan_peer_client = _LanPeerClient.new()
+	if h._lan_peer_client == null:
+		h._lan_peer_client = _Scripts.lan_peer_client.new()
 	if h._lan_peer_client == null or not h._lan_peer_client.has_method("StartFetchPeerModList"):
 		if h._transfer_status != null:
 			h._transfer_status.text = "无法初始化局域网客户端。"
@@ -615,8 +610,8 @@ func on_lan_download_peer_mod_pressed(peer_ip: String, peer_port: int, peer_name
 		if h._transfer_status != null:
 			h._transfer_status.text = "请输入对方屏幕上的 6 位数字配对码。"
 		return
-	if h._lan_peer_client == null and _LanPeerClient != null:
-		h._lan_peer_client = _LanPeerClient.new()
+	if h._lan_peer_client == null:
+		h._lan_peer_client = _Scripts.lan_peer_client.new()
 	if h._lan_peer_client == null or not h._lan_peer_client.has_method("StartDownloadPeerMod"):
 		if h._transfer_status != null:
 			h._transfer_status.text = "无法初始化局域网客户端。"
@@ -643,8 +638,8 @@ func on_lan_pull_peer_pressed(peer_ip: String, peer_port: int, peer_name: String
 		if h._transfer_status != null:
 			h._transfer_status.text = "请先在右侧输入框填入「%s」屏幕上的 6 位数字配对码。" % peer_name
 		return
-	if h._lan_peer_client == null and _LanPeerClient != null:
-		h._lan_peer_client = _LanPeerClient.new()
+	if h._lan_peer_client == null:
+		h._lan_peer_client = _Scripts.lan_peer_client.new()
 	if h._lan_peer_client == null or not h._lan_peer_client.has_method("StartPullFromPeer"):
 		if h._transfer_status != null:
 			h._transfer_status.text = "无法初始化局域网客户端。"
@@ -676,7 +671,7 @@ func apply_selected_lan_url() -> void:
 	var cur_host := extract_url_host(cur_url)
 	var source_tag := str(h._lan_ip_labels.get(cur_host, ""))
 	if h._lan_qr_texture_rect != null:
-		h._lan_qr_texture_rect.texture = _QrCodeGenerator.create_texture(cur_url, 1, 4)
+		h._lan_qr_texture_rect.texture = _Scripts.qr_code_generator.create_texture(cur_url, 1, 4)
 	if h._lan_url_label != null:
 		h._lan_url_label.text = cur_url + (("  " + source_tag) if not source_tag.is_empty() else "")
 	if h._lan_nic_label != null:

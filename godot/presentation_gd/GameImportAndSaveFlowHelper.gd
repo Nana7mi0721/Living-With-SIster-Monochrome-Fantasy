@@ -3,10 +3,9 @@ extends RefCounted
 ## Async save thumbnail worker/invalidation, asset prefetch queues, quick save/load,
 ## and external iOS/Android/staging import batch orchestration for GameRoot.
 
+const _AtomicFiles := preload("res://presentation_gd/AtomicFiles.gd")
 const AppPaths := preload("res://presentation_gd/AppPaths.gd")
-const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive.gd")
-const _ImportStagingQueue := preload("res://presentation/ImportStagingQueue.cs")
-const _IosFilePickerBridge := preload("res://presentation/IosFilePickerBridge.cs")
+const _Scripts := preload("res://presentation_gd/DeferredScripts.gd")
 
 const IDLE_PREFETCH_UPLOAD_BUDGET_USEC := 2000
 const ALL_TEXTURE_KEYS: Dictionary = {}
@@ -123,6 +122,7 @@ func shutdown() -> void:
 		orphan_cleanup_task_id = -1
 	_clear_save_slot_prefetch()
 	idle_prefetch_queue.clear()
+	clear_refs()
 
 
 func clear_refs() -> void:
@@ -148,7 +148,7 @@ static func invalidate_thumbnail_file(assets: AssetDB, logical: String, file_nam
 	if not file_name.is_empty():
 		assets.invalidate_path("Save/" + file_name)
 		assets.invalidate_path("save/" + file_name)
-		var slot := _SaveTransferArchive.thumbnail_slot_from_name(file_name)
+		var slot: int = _Scripts.save_transfer_archive.thumbnail_slot_from_name(file_name)
 		if slot > 0:
 			invalidate_slot_thumbnails(assets, slot)
 
@@ -285,7 +285,7 @@ func run_thumbnail_write_worker(
 	var jpg_bytes := image.save_jpg_to_buffer(0.90)
 	var ok := false
 	if not jpg_bytes.is_empty() and is_thumbnail_generation_current(task_key, gen):
-		ok = _SaveTransferArchive.write_bytes_atomic(target, jpg_bytes)
+		ok = _AtomicFiles.write_bytes_atomic(target, jpg_bytes)
 	if not is_thumbnail_generation_current(task_key, gen):
 		return
 	if deferred_finish and host != null:
@@ -386,7 +386,7 @@ func _dispatch_prefetches(assets: AssetDB, queue: Array[String]) -> void:
 		dispatched += 1
 
 
-func prefetch_save_slot_assets(slot: int, assets: AssetDB, session: GameSessionController, overlays: PlayOverlays) -> void:
+func prefetch_save_slot_assets(slot: int, assets: AssetDB, session: GameSessionController, overlays: Control) -> void:
 	cancel_save_slot_prefetch(assets)
 	if assets == null or session == null:
 		return
@@ -435,7 +435,7 @@ func reset_save_slot_prefetch(assets: AssetDB) -> void:
 		cancel_save_slot_prefetch(assets)
 
 
-func pump_save_slot_prefetch(assets: AssetDB, overlays: PlayOverlays) -> void:
+func pump_save_slot_prefetch(assets: AssetDB, overlays: Control) -> void:
 	if _preserving_save_load_prefetch:
 		return
 	if assets == null or overlays == null or not overlays.save_confirm_open():
@@ -463,19 +463,19 @@ static func show_load_result_toast(default_msg: String, session: GameSessionCont
 
 
 func ensure_import_staging_queue() -> Object:
-	if import_staging_queue == null and _ImportStagingQueue != null:
-		import_staging_queue = _ImportStagingQueue.new()
+	if import_staging_queue == null:
+		import_staging_queue = _Scripts.import_staging_queue.new()
 	return import_staging_queue
 
 
-func ensure_ios_import_bridge(is_ios: bool, overlays: PlayOverlays) -> Object:
+func ensure_ios_import_bridge(is_ios: bool, overlays: Control) -> Object:
 	if ios_import_bridge != null:
 		return ios_import_bridge
 	if overlays != null and overlays._ios_picker != null:
 		return overlays._ios_picker
-	if not is_ios or _IosFilePickerBridge == null:
+	if not is_ios:
 		return null
-	ios_import_bridge = _IosFilePickerBridge.new()
+	ios_import_bridge = _Scripts.ios_file_picker_bridge.new()
 	return ios_import_bridge
 
 
@@ -500,7 +500,7 @@ static func android_plugin_can_connect(obj: Object, signal_name: String) -> bool
 	return obj != null and (is_jni_singleton(obj) or obj.has_signal(signal_name))
 
 
-func has_external_import_sources(is_ios: bool, overlays: PlayOverlays) -> bool:
+func has_external_import_sources(is_ios: bool, overlays: Control) -> bool:
 	return ensure_ios_import_bridge(is_ios, overlays) != null or get_android_importer() != null
 
 
@@ -517,7 +517,7 @@ func connect_android_importer_signal(callback: Callable) -> void:
 
 func run_startup_orphan_cleanup(session: GameSessionController, is_headless: bool) -> void:
 	var save_dir: String = str(session.SaveDirectory) if session != null else ""
-	_SaveTransferArchive.cleanup_stale_transfer_caches(save_dir)
+	_Scripts.save_transfer_archive.cleanup_stale_transfer_caches(save_dir)
 	var q := ensure_import_staging_queue()
 	if q == null or not q.has_method("CleanupOrphanStagingDirs"):
 		return
@@ -525,8 +525,9 @@ func run_startup_orphan_cleanup(session: GameSessionController, is_headless: boo
 	if is_headless:
 		q.call("CleanupOrphanStagingDirs", 24)
 		return
+	var queue_script := _Scripts.import_staging_queue
 	orphan_cleanup_task_id = WorkerThreadPool.add_task(func() -> void:
-		var bg_q: Object = _ImportStagingQueue.new()
+		var bg_q: Object = queue_script.new()
 		if not staging_root.is_empty() and bg_q.has_method("SetStagingRoot"):
 			bg_q.call("SetStagingRoot", staging_root)
 		bg_q.call("CleanupOrphanStagingDirs", 24)
@@ -535,7 +536,7 @@ func run_startup_orphan_cleanup(session: GameSessionController, is_headless: boo
 
 func poll_pending_import_batches(
 		is_ios: bool,
-		overlays: PlayOverlays,
+		overlays: Control,
 		connect_cb: Callable,
 		present_cb: Callable
 	) -> Array[Dictionary]:
@@ -571,7 +572,7 @@ func poll_pending_import_batches(
 func can_present_pending_import_batch(
 		faulted: bool,
 		session: GameSessionController,
-		overlays: PlayOverlays,
+		overlays: Control,
 		phase: String,
 		app_paused: bool,
 		splash_blocking: bool,
@@ -594,7 +595,7 @@ func can_present_pending_import_batch(
 	return true
 
 
-func try_present_pending_import_batch(can_present: bool, overlays: PlayOverlays, session: GameSessionController) -> void:
+func try_present_pending_import_batch(can_present: bool, overlays: Control, session: GameSessionController) -> void:
 	if pending_import_batches.is_empty() or not can_present:
 		return
 	var next_batch: Dictionary = pending_import_batches[0]
@@ -610,7 +611,7 @@ func try_present_pending_import_batch(can_present: bool, overlays: PlayOverlays,
 	overlays.open_save_transfer_for_batch(next_batch, session.SaveDirectory, session)
 
 
-func ack_import_batch(batch_id: String, is_ios: bool, overlays: PlayOverlays) -> bool:
+func ack_import_batch(batch_id: String, is_ios: bool, overlays: Control) -> bool:
 	var clean_id := batch_id.strip_edges()
 	if clean_id.is_empty():
 		return false

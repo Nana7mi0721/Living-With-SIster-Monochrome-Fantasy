@@ -2,7 +2,7 @@ class_name OverlayHudAndFaultView
 extends RefCounted
 ## Non-modal status HUDs (toast, joypad toast, resume banner, auto badge, F2/F3 overlays) and FaultModal with diagnostics export.
 
-const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive.gd")
+const _AtomicFiles := preload("res://presentation_gd/AtomicFiles.gd")
 const _BaseCrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
 const MILESTONE_VARS := [40, 42, 44, 53, 503, 531, 550]
 const JOY_TOAST_DURATION_MS := 2200
@@ -631,7 +631,7 @@ func export_diagnostics(lines: PackedStringArray, max_keep: int = 5) -> String:
 	for i in range(lines.size()):
 		redacted_lines[i] = _BaseCrashFlightRecorder.redact_text(lines[i])
 	var payload := "\n".join(redacted_lines) + "\n"
-	if not _SaveTransferArchive.write_text_atomic(path, payload):
+	if not _AtomicFiles.write_text_atomic(path, payload):
 		set_fault_hint("诊断日志写入失败")
 		return ""
 	prune_diagnostic_logs(diag_dir_abs, maxi(1, max_keep))

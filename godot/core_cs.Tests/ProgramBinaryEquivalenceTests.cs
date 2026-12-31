@@ -194,6 +194,23 @@ public sealed class ProgramBinaryEquivalenceTests : IDisposable
     }
 
     [Fact]
+    public void BinaryOnlyBootResolvesTheCanonicalJsonPathForEventsAndMaps()
+    {
+        File.Delete(JsonPath);
+        Assert.Equal(BinaryPath, Assert.Single(Directory.GetFiles(_dir)));
+        Assert.True(ProgramLoader.Exists(JsonPath));
+        var boot = ProgramLoader.PreloadCommonEventsForBoot(JsonPath);
+        Assert.Equal(7, boot.Count);
+        Assert.Equal("menu", boot[WolfIds.TitleMenu].Title);
+        Assert.NotEmpty(boot[WolfIds.TitleMenu].Slots);
+        var ids = ProgramLoader.GetBaseMapIdsByFileName(JsonPath);
+        Assert.Equal(1008, ids["TitleMap.mps"]);
+        Assert.Equal(3, ids["Room.mps"]);
+        Assert.Equal(1008, ProgramLoader.LoadMap(JsonPath, "TitleMap.mps")!.Id);
+        Assert.Equal("gate", ProgramLoader.LoadMapEvent(JsonPath, "Room.mps", 8)!.Title);
+    }
+
+    [Fact]
     public void WarmupKeepsUnrelatedRecordsDeferredAndSupportsBinaryOnlyInstallations()
     {
         File.Delete(JsonPath);

@@ -2,22 +2,21 @@ class_name PlayOverlaysTransfer
 extends "res://presentation_gd/PlayOverlaysBase.gd"
 
 const _CrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
-const _LanTransferPanelHelper := preload("res://presentation_gd/LanTransferPanelHelper.gd")
-const _NativeFilePickerHelper := preload("res://presentation_gd/NativeFilePickerHelper.gd")
+const _Scripts := preload("res://presentation_gd/DeferredScripts.gd")
 
-var _lan_transfer_helper: _LanTransferPanelHelper
-var _native_file_picker_helper: _NativeFilePickerHelper
+var _lan_transfer_helper: RefCounted
+var _native_file_picker_helper: RefCounted
 
 
-func _lan_helper() -> _LanTransferPanelHelper:
+func _lan_helper() -> RefCounted:
 	if _lan_transfer_helper == null:
-		_lan_transfer_helper = _LanTransferPanelHelper.new(self)
+		_lan_transfer_helper = _Scripts.lan_transfer_panel_helper.new(self)
 	return _lan_transfer_helper
 
 
-func _native_picker_helper() -> _NativeFilePickerHelper:
+func _native_picker_helper() -> RefCounted:
 	if _native_file_picker_helper == null:
-		_native_file_picker_helper = _NativeFilePickerHelper.new(self)
+		_native_file_picker_helper = _Scripts.native_file_picker_helper.new(self)
 	return _native_file_picker_helper
 
 var _share_export_mutex := Mutex.new()
@@ -997,14 +996,16 @@ func close_save_transfer() -> void:
 
 
 func _exit_tree() -> void:
-	_disconnect_android_export_signals()
 	_reset_touch_scroll()
-	stop_lan_upload_server()
-	_ios_picker_mode = ""
-	_cleanup_ios_export_temp()
-	_set_android_export_state(false, "save")
-	_cleanup_android_export_temp()
-	_cleanup_retired_android_export_dirs()
+	if _lan_transfer_helper != null:
+		stop_lan_upload_server()
+	if _native_file_picker_helper != null:
+		_disconnect_android_export_signals()
+		_ios_picker_mode = ""
+		_cleanup_ios_export_temp()
+		_set_android_export_state(false, "save")
+		_cleanup_android_export_temp()
+		_cleanup_retired_android_export_dirs()
 	_clear_pending_import()
 
 
@@ -1066,7 +1067,7 @@ func _stop_android_lan_monitor() -> void:
 	_lan_helper().stop_android_lan_monitor()
 
 static func _extract_url_host(url: String) -> String:
-	return _LanTransferPanelHelper.extract_url_host(url)
+	return _Scripts.lan_transfer_panel_helper.extract_url_host(url)
 
 func _start_lan_qr_session() -> void:
 	_lan_helper().start_lan_qr_session()
@@ -1084,7 +1085,7 @@ func _on_lan_rescan_pressed() -> void:
 	_lan_helper().on_lan_rescan_pressed()
 
 static func _format_lan_mod_size(size_bytes: int) -> String:
-	return _LanTransferPanelHelper.format_lan_mod_size(size_bytes)
+	return _Scripts.lan_transfer_panel_helper.format_lan_mod_size(size_bytes)
 
 func _clear_selected_peer_mods_view() -> void:
 	_lan_helper().clear_selected_peer_mods_view()
@@ -1117,7 +1118,8 @@ func stop_lan_upload_server(reason_status: String = "") -> void:
 	_lan_helper().stop_lan_upload_server(reason_status)
 
 func poll_lan_upload_server() -> void:
-	_lan_helper().poll_lan_upload_server()
+	if _lan_server_active or _lan_discovery_active or _lan_peer_client != null:
+		_lan_helper().poll_lan_upload_server()
 
 func _refresh_transfer_listing() -> void:
 	if _transfer_list == null:
@@ -1172,10 +1174,10 @@ func _get_existing_slots() -> Array[Dictionary]:
 
 
 static func _is_ios_import_temp_path(file_path: String) -> bool:
-	return _NativeFilePickerHelper.is_ios_import_temp_path(file_path)
+	return _Scripts.native_file_picker_helper.is_ios_import_temp_path(file_path)
 
 static func _cleanup_temp_import_file(file_path: String) -> void:
-	_NativeFilePickerHelper.cleanup_temp_import_file(file_path)
+	_Scripts.native_file_picker_helper.cleanup_temp_import_file(file_path)
 
 func _cleanup_ios_export_temp() -> void:
 	_native_picker_helper().cleanup_ios_export_temp()
@@ -1190,22 +1192,23 @@ func _get_android_importer() -> Object:
 	return _native_picker_helper().get_android_importer()
 
 static func _is_jni_singleton(obj: Object) -> bool:
-	return _NativeFilePickerHelper.is_jni_singleton(obj)
+	return _Scripts.native_file_picker_helper.is_jni_singleton(obj)
 
 static func _android_plugin_can_call(obj: Object, method_name: String) -> bool:
-	return _NativeFilePickerHelper.android_plugin_can_call(obj, method_name)
+	return _Scripts.native_file_picker_helper.android_plugin_can_call(obj, method_name)
 
 static func _android_plugin_can_connect(obj: Object, signal_name: String) -> bool:
-	return _NativeFilePickerHelper.android_plugin_can_connect(obj, signal_name)
+	return _Scripts.native_file_picker_helper.android_plugin_can_connect(obj, signal_name)
 
 static func _read_ios_picker_error(picker: Object, fallback: String = "") -> String:
-	return _NativeFilePickerHelper.read_ios_picker_error(picker, fallback)
+	return _Scripts.native_file_picker_helper.read_ios_picker_error(picker, fallback)
 
 func _ensure_ios_picker() -> Object:
 	return _native_picker_helper().ensure_ios_picker()
 
 func poll_ios_file_picker() -> void:
-	_native_picker_helper().poll_ios_file_picker()
+	if not _ios_picker_mode.is_empty():
+		_native_picker_helper().poll_ios_file_picker()
 
 func _clear_pending_import() -> void:
 	if _pending_import_is_temp and not _pending_import_path.is_empty():

@@ -29,6 +29,15 @@ func run_suite() -> bool:
 				fh.close()
 		if not script.missing_data_files_in(br_dir).is_empty():
 			failures.append("missing_data_files_in must accept .json.br payloads")
+		var binary_path := br_dir.path_join("programs.lwsbin")
+		DirAccess.remove_absolute(br_dir.path_join("programs.json.br"))
+		if not _write_bytes(binary_path, PackedByteArray([0x4c, 0x57, 0x53])):
+			failures.append("binary readiness fixture write failed")
+		if not script.missing_data_files_in(br_dir).is_empty():
+			failures.append("programs.lwsbin alone must satisfy program readiness")
+		DirAccess.remove_absolute(binary_path)
+		if script.missing_data_files_in(br_dir) != [br_dir.path_join("programs.json")]:
+			failures.append("missing all program formats must report the canonical path once")
 		_remove_tree(br_dir)
 		var good_root := ProjectSettings.globalize_path("res://").path_join("../work/all").simplify_path()
 		if not DirAccess.dir_exists_absolute(good_root):
@@ -318,6 +327,24 @@ func _test_mobile_bootstrap(failures: Array[String]) -> void:
 				or FileAccess.file_exists(bootstrap_script.target_manifest_path(target_root) + ".part"):
 			failures.append("atomic write must not leave .part files behind")
 	bootstrap.queue_free()
+
+	var binary := PackedByteArray([0x4c, 0x57, 0x53, 0x00, 0xff])
+	manifest.staging_version = "binary"
+	manifest.files[0] = {"logical": "game_data/programs.lwsbin", "staged": "game_data/programs.lwsbin.blob", "bytes": binary.size()}
+	_write_bytes(source_root.path_join("game_data/programs.lwsbin.blob"), binary)
+	_write_bytes(bootstrap_script.source_manifest_path(source_root), JSON.stringify(manifest).to_utf8_buffer())
+	var binary_boot = bootstrap_script.new()
+	binary_boot.source_root = source_root
+	binary_boot.target_root = target_root
+	binary_boot.show_ui = false
+	add_child(binary_boot)
+	var staged: bool = await binary_boot.completed
+	if not staged or bootstrap_script.needs_bootstrap(true, source_root, target_root):
+		failures.append("binary-only program manifest must stage and pass the next launch check")
+	if FileAccess.file_exists(target_root.path_join("game_data/programs.json")) \
+			or FileAccess.get_file_as_bytes(target_root.path_join("game_data/programs.lwsbin")) != binary:
+		failures.append("binary staging must replace the old JSON payload and preserve all bytes")
+	binary_boot.queue_free()
 
 	# Missing manifest on Android triggers mobile bootstrap prompt instead of falling back to SetupWizard,
 	# and retrying after restoring the manifest succeeds cleanly.
