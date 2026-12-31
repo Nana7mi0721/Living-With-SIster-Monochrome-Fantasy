@@ -222,6 +222,9 @@ public sealed class SavedDialogue
     [JsonPropertyName("message")] public string? Message { get; set; }
     [JsonPropertyName("choices")] public List<string> Choices { get; set; } = new();
     [JsonPropertyName("allow_cancel")] public bool AllowCancel { get; set; } = true;
+    [JsonPropertyName("pending_choice_index")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? PendingChoiceIndex { get; set; }
 }
 
 public sealed class SavedDbNumCell
@@ -386,6 +389,7 @@ public sealed class SaveState
                 Message = Dialogue.Message,
                 Choices = Dialogue.Choices != null ? new List<string>(Dialogue.Choices) : new List<string>(),
                 AllowCancel = Dialogue.AllowCancel,
+                PendingChoiceIndex = Dialogue.PendingChoiceIndex,
             }
             : null;
         copy.DbOverlays = CloneDbOverlays(DbOverlays);
@@ -864,6 +868,7 @@ public static class SaveCodec
         {
             if (state.Dialogue.Message is { Length: > MaxDialogue }) return false;
             if (state.Dialogue.Choices == null || state.Dialogue.Choices.Count > 64) return false;
+            if (state.Dialogue.PendingChoiceIndex is int index && (uint)index >= (uint)state.Dialogue.Choices.Count) return false;
             foreach (string choice in state.Dialogue.Choices)
             {
                 if (choice == null || choice.Length > MaxDialogue) return false;

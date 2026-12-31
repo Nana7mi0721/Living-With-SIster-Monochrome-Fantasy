@@ -534,14 +534,8 @@ func _start_game(staged: bool = false) -> void:
 	_check_faulted_mod_fonts()
 	if overlays != null and session != null:
 		overlays.set_transfer_context(str(session.SaveDirectory), session)
-	if _safe_boot_triggered and not _safe_boot_notice_shown:
-		_safe_boot_notice_shown = true
-		if not _is_headless() and overlays != null:
-			var safe_save_dir: String = str(session.SaveDirectory) if session != null else ""
-			overlays.show_safe_boot_notice(AppPaths.mods_dir(), mod_vfs, _safe_boot_manual, safe_save_dir, session)
-		elif overlays != null:
-			var safe_toast := "已通过安全模式启动（跳过全部 Mod 并回退原版）" if _safe_boot_manual else "上次 Mod 加载异常，已临时禁用全部 Mod 回退原版"
-			_show_toast(safe_toast, 5000)
+	if _safe_boot_triggered:
+		_try_show_safe_boot_notice(_is_headless())
 	else:
 		_maybe_show_script_mod_hint_toast()
 	if _boot_splash != null:
@@ -573,6 +567,20 @@ func _is_force_safe_boot_requested() -> bool:
 
 func _maybe_show_script_mod_hint_toast() -> void:
 	_safe_boot.maybe_show_script_mod_hint_toast(phase, overlays, _hotkeys, Callable(self, "_show_toast"))
+
+
+func _try_show_safe_boot_notice(headless: bool) -> void:
+	if _safe_boot_notice_shown or overlays == null:
+		return
+	if headless:
+		var safe_toast := "已通过安全模式启动（跳过全部 Mod 并回退原版）" if _safe_boot_manual else "上次 Mod 加载异常，已临时禁用全部 Mod 回退原版"
+		_show_toast(safe_toast, 5000)
+	else:
+		# A modal pauses the title tick that releases the splash.
+		if frames < 1 or _boot_splash != null or is_instance_valid(_boot_splash_fading) or _modal_window_open():
+			return
+		overlays.show_safe_boot_notice(AppPaths.mods_dir(), mod_vfs, _safe_boot_manual, str(session.SaveDirectory), session)
+	_safe_boot_notice_shown = true
 
 
 func _refresh_mounted_mod_count() -> void:
@@ -881,6 +889,8 @@ func _process(delta: float) -> void:
 	_sync_title_menu()
 	if _boot_splash != null and frames >= 1 and bool(_boot_splash.call("is_reveal_complete")):
 		_dismiss_boot_splash(0.25)
+	if _safe_boot_triggered and not _safe_boot_notice_shown:
+		_try_show_safe_boot_notice(_is_headless())
 	_sync_mobile_and_overlay_state(delta)
 	if not _pending_import_batches.is_empty():
 		_try_present_pending_import_batch()

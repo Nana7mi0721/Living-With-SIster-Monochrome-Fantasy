@@ -35,6 +35,8 @@ public interface IVmSession
     bool IsWaitingForChoice();
     bool IsWaitingForMessage();
     string[] GetCurrentChoices();
+    ChoiceReply? PendingChoiceReply => null;
+    void RestoreChoiceReply(int index, string[] choices) => SelectChoice(index);
     void SelectChoice(int index);
     void CancelChoice();
     void DismissMessage();
@@ -81,7 +83,7 @@ public interface IGameSessionView
 
 /// <summary>Owns map state, the frame clock, and teleport queue while orchestrating title,
 /// new game, and save/load; storage/conversion delegate to SaveSlotStore/RetailSaveTransfer.</summary>
-public sealed class GameSession
+public sealed partial class GameSession
 {
     private readonly IVmSession _vm;
     private readonly IGameSessionView _view;
@@ -768,20 +770,7 @@ public sealed class GameSession
             forRollback ? _view.SnapshotPicturesForRollback() : _view.SnapshotPictures());
         state.Audio.AddRange(_view.SnapshotAudio());
         state.DbOverlays = _vm.SnapshotDbOverlays();
-
-        if (hasMessageWait && _view.HasMessage)
-        {
-            state.Dialogue = new SavedDialogue { Message = _view.MessageText };
-        }
-        else if (hasChoiceWait && _vm.IsWaitingForChoice())
-        {
-            state.Dialogue = new SavedDialogue
-            {
-                Message = _messageOpen && _view.HasMessage ? _view.MessageText : "",
-                Choices = new List<string>(_vm.GetCurrentChoices()),
-                AllowCancel = ChoiceAllowsCancel
-            };
-        }
+        state.Dialogue = CaptureDialogue(hasMessageWait, hasChoiceWait);
 
         return state;
     }
@@ -1358,35 +1347,6 @@ public sealed class GameSession
         }
         return true;
     }
-
-    private void RestoreLoadedDialogue(SaveState state)
-    {
-        if (state.Dialogue == null) return;
-        bool messageWait = false;
-        bool choiceWait = false;
-        var instances = _vm.Vm.Instances;
-        for (int i = 0; i < instances.Count; i++)
-        {
-            var kind = instances[i].Wait.Kind;
-            if (kind == WaitStateKind.Message) messageWait = true;
-            else if (kind == WaitStateKind.Choice) choiceWait = true;
-        }
-        if (messageWait && !string.IsNullOrEmpty(state.Dialogue.Message))
-        {
-            _vm.RestoreDialogue(state.Dialogue.Message, Array.Empty<string>());
-        }
-        else if (choiceWait && state.Dialogue.Choices.Count > 0)
-        {
-            _vm.RestoreDialogue(state.Dialogue.Message, state.Dialogue.Choices.ToArray(),
-                state.Dialogue.AllowCancel);
-        }
-        else if (choiceWait)
-        {
-        // Resolve a label-less legacy choice wait instead of leaving an invisible modal gate.
-            _vm.CancelChoice();
-        }
-    }
-
 
     /// <summary>220/221/222 entry point. Null means the VM has nothing to store back.</summary>
     public int? HandleSaveLoad(SaveOp op) =>

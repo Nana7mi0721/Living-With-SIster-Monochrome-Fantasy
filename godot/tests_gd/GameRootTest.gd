@@ -71,6 +71,7 @@ func _ready() -> void:
 		_test_lazy_title_helpers(script, failures)
 		_test_map_picture_cancellation(script, failures)
 		await _test_title_heap_compaction(script, failures)
+		await _test_safe_boot_notice(script, failures)
 		var root = script.new()
 		add_child(root)
 		if root.phase != "title":
@@ -5735,6 +5736,89 @@ func _test_title_heap_compaction(script: GDScript, failures: Array[String]) -> v
 	helper.compact_title_heap(probe, "title")
 	if probe.calls != 1:
 		failures.append("the first stable title must compact exactly once")
+	root.free()
+
+
+class WindowedSafeBootRoot extends "res://presentation_gd/GameRoot.gd":
+	func _should_use_boot_splash() -> bool:
+		return true
+
+	func _try_show_safe_boot_notice(_headless: bool) -> void:
+		super._try_show_safe_boot_notice(false)
+
+
+func _test_safe_boot_notice(script: GDScript, failures: Array[String]) -> void:
+	var mods_dir := ProjectSettings.globalize_path("user://safe_boot_notice_mods")
+	var previous := OS.get_environment("LWSMF_MODS_DIR")
+	OS.set_environment("LWSMF_MODS_DIR", mods_dir)
+	await _test_windowed_safe_boot_notice(true, failures)
+	var bridge := ModVfsBridge.new()
+	bridge.WriteSafeBootMarker(mods_dir)
+	await _test_windowed_safe_boot_notice(false, failures)
+	if bridge.HasSafeBootMarker(mods_dir):
+		failures.append("safe boot must clear the previous startup marker")
+	if DisplayServer.get_name() == "headless":
+		var headless = script.new()
+		headless._force_safe_boot_override = 1
+		add_child(headless)
+		if not headless.overlays.is_toast_active() or headless._modal_window_open():
+			failures.append("headless safe boot must immediately show a toast without blocking")
+		headless._process(headless.STEP)
+		if headless.frames < 1 or headless.overlays.safe_boot_notice_open():
+			failures.append("headless safe boot must keep advancing without a deferred modal")
+		headless.free()
+	OS.set_environment("LWSMF_MODS_DIR", previous)
+	_remove_test_tree(mods_dir)
+
+
+func _test_windowed_safe_boot_notice(manual: bool, failures: Array[String]) -> void:
+	var trigger := "Shift" if manual else "stale Mod marker"
+	var root := WindowedSafeBootRoot.new()
+	root._force_safe_boot_override = int(manual)
+	add_child(root)
+	root.set_process(false)
+	for tick in 4:
+		if root.phase != "boot":
+			break
+		await get_tree().process_frame
+	var splash := root._boot_splash
+	if root.phase != "title" or not is_instance_valid(splash) or not root._safe_boot_triggered or root._safe_boot_manual != manual:
+		failures.append("%s startup must reach title with the boot splash active" % trigger)
+		root.free()
+		return
+	if root.frames != 0 or not root._is_boot_splash_blocking() or root._modal_window_open() or root._safe_boot_notice_shown:
+		failures.append("safe boot must leave the first title tick unblocked")
+	root._process(root.STEP)
+	if root.frames != 1 or root._boot_splash != null or root.router.input_blocked or root._boot_splash_fading != splash:
+		failures.append("safe boot must advance frame one, release input and start dismissing the splash")
+		root.free()
+		return
+	if root.overlays.safe_boot_notice_open() or root._safe_boot_notice_shown:
+		failures.append("the notice must wait for the splash fade to finish")
+	await splash.tree_exited
+	await get_tree().process_frame
+	if not manual:
+		root.open_backlog()
+		root._process(root.STEP)
+		if not root.backlog_open() or root._safe_boot_notice_shown:
+			failures.append("a busy overlay must leave the safe-boot notice pending")
+		root.close_backlog()
+	root._process(root.STEP)
+	if not root.overlays.safe_boot_notice_open() or not root._modal_window_open() or root.overlays._mods_safe_boot_manual != manual:
+		failures.append("the %s safe-boot notice must open after the splash exits" % trigger)
+	var paused_at := root.frames
+	root._process(root.STEP)
+	if root.frames != paused_at:
+		failures.append("the visible safe-boot notice must pause the title")
+	for pressed in [true, false]:
+		var confirm := InputEventKey.new()
+		confirm.keycode = KEY_ENTER
+		confirm.pressed = pressed
+		get_viewport().push_input(confirm)
+	root._process(root.STEP)
+	root._process(root.STEP)
+	if root._modal_window_open() or not root._safe_boot_notice_shown or root.frames <= paused_at:
+		failures.append("Enter must dismiss the notice once and let the title continue")
 	root.free()
 
 

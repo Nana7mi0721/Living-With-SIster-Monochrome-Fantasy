@@ -2264,6 +2264,157 @@ public sealed class CoreCsTests
         CheckForeground(false);
     }
 
+    private sealed class ChoiceGame : IDisposable
+    {
+        private readonly string _dir = AuditTestFixtures.CreateTempDir("choice");
+        private readonly Program _route;
+        private string Programs => Path.Combine(_dir, "programs.json");
+        private string SlotPath => Path.Combine(_dir, "save_01.json");
+
+        public ChoiceGame(bool allowCancel = false)
+        {
+            File.WriteAllText(Programs, """
+                { "common_events": [], "maps": [
+                    { "id": 1005, "file": "A.mps", "width": 5, "height": 5, "events": [] }
+                ] }
+                """);
+            SaveCodec.Write(SlotPath, new SaveState { MapId = 1005, MapFile = "A.mps" });
+            _route = Program.FromSlots(7, "Route", [
+                Slot.Command(101, [], ["Which way?"]),
+                Slot.Command(102, [allowCancel ? 2 : 0x12], ["Left", "Right"]),
+                Slot.Command(401, [2]),
+                Slot.Command(121, [Magic.VarBase + 1, 11, 0, 0]),
+                Slot.Command(401, [3]),
+                Slot.Command(121, [Magic.VarBase + 1, 22, 0, 0]),
+                Slot.Command(421),
+                Slot.Command(121, [Magic.VarBase + 1, 33, 0, 0]),
+                Slot.Command(499),
+            ]);
+        }
+
+        public (GameSession Session, FakeVmSession Host) Start(bool resume = false)
+        {
+            var host = new FakeVmSession();
+            var session = new GameSession(host, new FakeGameSessionView(), Programs, SlotPath);
+            host.Session = session;
+            host.Vm.RegisterProgram(_route);
+            if (resume)
+            {
+                Assert.True(session.LoadBgResume());
+            }
+            else
+            {
+                Assert.True(session.LoadGameFrom(SlotPath));
+                host.Vm.CreateInstance(_route.Id);
+                session.AdvanceFrame();
+                Assert.True(session.HasChoices);
+            }
+            Assert.NotEqual("title", session.Phase);
+            Assert.Equal(WaitStateKind.Choice, Assert.Single(host.Vm.Instances).Wait.Kind);
+            return (session, host);
+        }
+
+        public void Dispose() => Directory.Delete(_dir, recursive: true);
+    }
+
+    [Theory]
+    [InlineData(0, 11)]
+    [InlineData(1, 22)]
+    public void BackgroundResume_DeliversUnpolledChoiceOnceEvenAfterAnotherPause(int index, int expected)
+    {
+        using var game = new ChoiceGame();
+        var (session, host) = game.Start();
+        session.PickChoice(index);
+        Assert.False(host.IsWaitingForChoice());
+        Assert.True(session.SaveBgResume());
+        Assert.Equal(WaitStateKind.Choice, Assert.Single(host.Vm.Instances).Wait.Kind);
+        Assert.Equal(index, host.PendingChoiceReply?.Index);
+        Assert.Equal(0, host.Vm.Vars.Get(1));
+
+        var (restored, restoredHost) = game.Start(resume: true);
+        Assert.False(restored.HasChoices);
+        Assert.False(restoredHost.IsWaitingForChoice());
+        Assert.Equal(index, restoredHost.PendingChoiceReply?.Index);
+        Assert.True(restored.SaveBgResume());
+        var (resumed, resumedHost) = game.Start(resume: true);
+        resumed.AdvanceFrame();
+        Assert.Equal(expected, resumedHost.Vm.Vars.Get(1));
+        Assert.False(resumedHost.Vm.ForegroundBusy());
+        Assert.Null(resumedHost.PendingChoiceReply);
+    }
+
+    [Fact]
+    public void BackgroundResume_PreservesAnUnpolledCancellation()
+    {
+        using var game = new ChoiceGame(allowCancel: true);
+        var (session, _) = game.Start();
+        Assert.True(session.ChoiceAllowsCancel);
+        session.CancelChoice();
+        Assert.True(session.SaveBgResume());
+        var (resumed, host) = game.Start(resume: true);
+        Assert.False(resumed.HasChoices);
+        Assert.True(host.PendingChoiceReply?.IsCancel);
+        resumed.AdvanceFrame();
+        Assert.Equal(33, host.Vm.Vars.Get(1));
+        Assert.False(host.Vm.ForegroundBusy());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void BackgroundResume_CancelsChoiceWithoutDialogueOrLabels(bool missingDialogue)
+    {
+        using var game = new ChoiceGame();
+        var (session, _) = game.Start();
+        var state = Assert.IsType<SaveState>(session.BuildSaveState());
+        state.Dialogue = missingDialogue ? null : new SavedDialogue();
+        SaveCodec.Write(session.BgResumePath(), state);
+
+        var (resumed, host) = game.Start(resume: true);
+        Assert.False(resumed.HasChoices);
+        resumed.AdvanceFrame();
+        Assert.Equal(33, host.Vm.Vars.Get(1));
+        Assert.False(host.Vm.ForegroundBusy());
+        Assert.Null(host.PendingChoiceReply);
+    }
+
+    [Fact]
+    public void BackgroundResume_ReopensUnansweredChoiceWithPromptAndCancelPolicy()
+    {
+        using var game = new ChoiceGame();
+        var (session, _) = game.Start();
+        Assert.True(session.SaveBgResume());
+        var (resumed, host) = game.Start(resume: true);
+        resumed.AdvanceFrame();
+        Assert.True(resumed.HasChoices);
+        Assert.True(host.IsWaitingForChoice());
+        Assert.False(resumed.ChoiceAllowsCancel);
+        Assert.Equal(new[] { "Left", "Right" }, host.GetCurrentChoices());
+        Assert.Equal("Which way?", resumed.BuildSaveState()?.Dialogue?.Message);
+        Assert.Equal(WaitStateKind.Choice, Assert.Single(host.Vm.Instances).Wait.Kind);
+        resumed.PickChoice(1);
+        resumed.AdvanceFrame();
+        Assert.Equal(22, host.Vm.Vars.Get(1));
+        Assert.False(host.Vm.ForegroundBusy());
+    }
+
+    [Fact]
+    public void SaveCodec_PendingChoiceIndexIsOptionalAndBoundedBySavedLabels()
+    {
+        var dialogue = new SavedDialogue { Choices = ["Left", "Right"] };
+        var state = new SaveState { MapId = 1005, MapFile = "A.mps", Dialogue = dialogue };
+        string open = SaveCodec.ToJson(state);
+        Assert.DoesNotContain("pending_choice_index", open);
+        Assert.Null(Assert.IsType<SavedDialogue>(SaveCodec.FromJson(open)?.Dialogue).PendingChoiceIndex);
+        dialogue.PendingChoiceIndex = 0;
+        Assert.Equal(0, SaveCodec.FromBytes(SaveCodec.ToBytes(state))?.Dialogue?.PendingChoiceIndex);
+        foreach (int invalid in new[] { -1, 2, int.MaxValue })
+        {
+            dialogue.PendingChoiceIndex = invalid;
+            Assert.Null(SaveCodec.FromJson(SaveCodec.ToJson(state)));
+        }
+    }
+
     [Fact]
     public void GameSession_RecoveryProtectsBgResumeAndPersistsInputAndSelfPolicyAndWarnsDroppedCoroutines()
     {
@@ -2906,8 +3057,11 @@ public sealed class CoreCsTests
         public override int? SaveLoad(SaveOp op) => _onSaveLoad(op);
     }
 
-    private sealed class FakeVmSession : IVmSession
+    private sealed class FakeVmSession : NullHost, IVmSession
     {
+        private string[] _choices = [];
+        public FakeVmSession() => Vm.Host = this;
+        public GameSession? Session { get; set; }
         public EventVm Vm { get; } = new();
         public MapRuntime? Map { get; set; }
         public int LeaderX { get; set; }
@@ -2919,7 +3073,7 @@ public sealed class CoreCsTests
         public bool ActionKeyRequested { get; set; }
         public bool Faulted => Vm.Faulted;
         public string FaultReason => Vm.FaultReason ?? "";
-        public void StepFrame() { }
+        public void StepFrame() => Vm.StepFrame();
         public void StartReservedEvent() { }
         public void StopAll() => Vm.StopAll();
         public void ResetDiagnostics() => Vm.ResetDiagnostics();
@@ -2930,15 +3084,44 @@ public sealed class CoreCsTests
             Vm.Vars.Clear();
             Vm.ResetInputPermissions();
         }
-        public void ReturnToTitle() { }
-        public bool IsWaitingForChoice() => false;
+
+        public bool ChoiceAllowsCancel { get; private set; } = true;
+        public ChoiceReply? PendingChoiceReply { get; private set; }
+        public override void ShowMessage(string text, int? face) => Session?.ShowMessage(text, face ?? -1);
+        public override void ShowChoices(string[] options, bool allowCancel)
+        {
+            _choices = options;
+            ChoiceAllowsCancel = allowCancel;
+            PendingChoiceReply = null;
+            Session?.ShowChoices(options);
+        }
+        public bool IsWaitingForChoice() => _choices.Length > 0 && PendingChoiceReply == null;
         public bool IsWaitingForMessage() => false;
-        public string[] GetCurrentChoices() => Array.Empty<string>();
-        public void SelectChoice(int index) { }
-        public void CancelChoice() { }
+        public string[] GetCurrentChoices() => _choices;
+        public void RestoreChoiceReply(int index, string[] choices)
+        {
+            _choices = choices;
+            SelectChoice(index);
+        }
+        public void SelectChoice(int index) => PendingChoiceReply = ChoiceReply.Select(index);
+        public void CancelChoice() => PendingChoiceReply = ChoiceReply.Cancel;
+        public override ChoiceReply? ChoiceMade()
+        {
+            var reply = PendingChoiceReply;
+            if (reply != null) ResetDialogueState();
+            return reply;
+        }
+        public void ResetDialogueState()
+        {
+            _choices = [];
+            PendingChoiceReply = null;
+        }
         public void DismissMessage() { }
-        public void RestoreDialogue(string? message, string[] choices, bool allowCancel = true) { }
-        public DbValue? Database(DbOp op) => null;
+        public void RestoreDialogue(string? message, string[] choices, bool allowCancel = true)
+        {
+            if (!string.IsNullOrEmpty(message)) ShowMessage(message, null);
+            if (choices.Length > 0) ShowChoices(choices, allowCancel);
+        }
         public void ApplySavedCells(IReadOnlyList<LegacySaveImporter.DatabaseCell> cells) { }
         public void ApplySavedTextCells(IReadOnlyList<LegacySaveImporter.DatabaseTextCell> cells) { }
         public Func<SaveOp, int?>? SaveLoadHandler { get; set; }
@@ -2950,8 +3133,8 @@ public sealed class CoreCsTests
         public void SetStatus(string text) => LastStatus = text;
         public void SetMapHud(int leaderX, int leaderY, string text) { }
         public void ShowMap(MapDefinition map, MapRuntime runtime, int leaderX, int leaderY) { }
-        public void ShowMessage(string text, int face) { }
-        public void HideMessage() { }
+        public void ShowMessage(string text, int face) => MessageText = text;
+        public void HideMessage() => MessageText = "";
         public void ShowChoices(string[] options, int selected) { }
         public void HideChoices() { }
         public void ClearPictures() { }
@@ -2959,7 +3142,7 @@ public sealed class CoreCsTests
         public IReadOnlyList<SavedPicture> SnapshotPictures() => Array.Empty<SavedPicture>();
         public void RestoreAudio(IReadOnlyList<SavedAudio> audio) { }
         public IReadOnlyList<SavedAudio> SnapshotAudio() => Array.Empty<SavedAudio>();
-        public bool HasMessage => false;
-        public string MessageText => "";
+        public bool HasMessage => MessageText.Length > 0;
+        public string MessageText { get; private set; } = "";
     }
 }

@@ -548,6 +548,15 @@ public partial class VmController : Node, IHost, IVmSession
         }
     }
 
+    ChoiceReply? IVmSession.PendingChoiceReply => _pendingChoiceReply;
+
+    void IVmSession.RestoreChoiceReply(int index, string[] choices)
+    {
+        // Keep labels for another snapshot without emitting a second selection signal.
+        _currentChoices = choices;
+        _pendingChoiceReply = ChoiceReply.Select(index);
+    }
+
     public void SelectChoice(int index)
     {
         ChoiceAllowsCancel = true;
