@@ -946,6 +946,11 @@ func _sync_mobile_scene_filter() -> void:
 func refresh_mobile_scene() -> void:
 	if is_instance_valid(_mobile_scene_viewport):
 		_mobile_scene_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+		if OS.low_processor_usage_mode:
+			var scene := _mobile_scene_viewport
+			var canvas := scene.get_parent() as CanvasItem
+			if canvas != null:
+				canvas.queue_redraw()
 
 
 func apply_scaling_mode(host: Node) -> void:

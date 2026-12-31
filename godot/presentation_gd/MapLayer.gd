@@ -66,6 +66,10 @@ func _request_scene_redraw() -> void:
 	var scene := get_viewport() as SubViewport
 	if scene != null:
 		scene.render_target_update_mode = SubViewport.UPDATE_ONCE
+		if OS.low_processor_usage_mode:
+			var canvas := scene.get_parent() as CanvasItem
+			if canvas != null:
+				canvas.queue_redraw()
 
 
 func set_map_modulate(color: Color) -> void:

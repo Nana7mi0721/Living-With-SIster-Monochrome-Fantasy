@@ -1369,6 +1369,20 @@ func _test_mobile_scene_redraws(assets: AssetDB) -> void:
 	stage.clear_pictures()
 	_check_scene_frame(scene, "HUD-only erase and clear leave scene idle", false)
 	_test_discrete_scene_ticks(stage, scene, square)
+	var redraw_source := FileAccess.get_file_as_string("res://presentation_gd/PictureSlotTrimHelper.gd")
+	var redraw_start := redraw_source.find("func _request_scene_redraw() -> void:")
+	var redraw_end := redraw_source.find("\n\nfunc mark_scene_dirty", redraw_start)
+	var redraw_func := redraw_source.substr(redraw_start, redraw_end - redraw_start)
+	check(not redraw_func.contains("render_target_update_mode =="),
+		"scene redraw never short-circuits while UPDATE_ONCE is already armed")
+	var previous_low_processor_usage_mode := OS.low_processor_usage_mode
+	OS.low_processor_usage_mode = true
+	scene.render_target_update_mode = SubViewport.UPDATE_ONCE
+	stage._slot_trim.mark_scene_dirty(10)
+	check(scene.render_target_update_mode == SubViewport.UPDATE_ONCE,
+		"low-power scene slot redraw runs while the viewport is already armed")
+	OS.low_processor_usage_mode = previous_low_processor_usage_mode
+	_check_scene_frame(scene, "low-power scene slot redraw requests a frame")
 	stage.free()
 
 

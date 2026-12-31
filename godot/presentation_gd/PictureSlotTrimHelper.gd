@@ -142,7 +142,7 @@ func setup_scene_pictures(scene: SubViewport, band_z: int) -> Control:
 
 
 func _request_scene_redraw() -> void:
-	if not is_instance_valid(_scene_viewport) or _scene_viewport.render_target_update_mode == SubViewport.UPDATE_ONCE:
+	if not is_instance_valid(_scene_viewport):
 		return
 	_scene_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 	if OS.low_processor_usage_mode:

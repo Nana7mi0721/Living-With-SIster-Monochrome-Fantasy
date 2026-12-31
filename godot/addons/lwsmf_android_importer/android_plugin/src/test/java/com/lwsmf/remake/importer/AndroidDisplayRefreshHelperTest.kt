@@ -174,7 +174,7 @@ class AndroidDisplayRefreshHelperTest {
             isUsable = { it.usable },
             postToUi = { acceptUi && ui.add(it) },
             postDeferred = { acceptDeferred && deferred.add(it) },
-            onCompleted = { host, applied -> host.completed.add(applied) },
+            onCompleted = { _, applied -> completed.add(applied) },
             applyAction = { _, onMissingSurface -> applyAction(onMissingSurface) },
         )
     }
@@ -257,7 +257,7 @@ class AndroidDisplayRefreshHelperTest {
         old.dispatch { error("Old request must not migrate") }
         old.coordinator.attach(replacement)
         old.ui.single().run()
-        assertTrue(old.completed.isEmpty())
+        assertEquals(listOf(false), old.completed)
         assertTrue(replacement.completed.isEmpty())
     }
 
@@ -273,6 +273,22 @@ class AndroidDisplayRefreshHelperTest {
         host.usable = false
         host.ui.single().run()
         assertTrue(host.deferred.isEmpty())
+    }
+
+    @Test
+    fun queuedDispatchCompletesWithFailureWhenActivityBecomesUnusable() {
+        val host = DispatchHost()
+        var attempts = 0
+        assertTrue(host.dispatch {
+            attempts++
+            true
+        })
+        host.usable = false
+        host.ui.removeFirst().run()
+        assertEquals(0, attempts)
+        assertTrue(host.ui.isEmpty())
+        assertTrue(host.deferred.isEmpty())
+        assertEquals(listOf(false), host.completed)
     }
 
     @Test(timeout = 1000)

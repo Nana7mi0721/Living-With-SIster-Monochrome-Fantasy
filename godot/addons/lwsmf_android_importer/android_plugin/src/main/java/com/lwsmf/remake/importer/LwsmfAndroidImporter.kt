@@ -387,7 +387,7 @@ internal object AndroidDisplayRefreshHelper {
             isUsable: (T) -> Boolean,
             postToUi: (Runnable) -> Boolean,
             postDeferred: (Runnable) -> Boolean = postToUi,
-            onCompleted: (T, Boolean) -> Unit,
+            onCompleted: (T?, Boolean) -> Unit,
             applyAction: (T, onMissingSurface: () -> Unit) -> Boolean,
         ): Boolean {
             val requestOwner = owner ?: return false
@@ -398,10 +398,17 @@ internal object AndroidDisplayRefreshHelper {
             }
 
             fun applyOnUi(canDefer: Boolean): Boolean {
-                val activity = currentActivity() ?: return false
+                val activity = currentActivity()
+                if (activity == null) {
+                    if (generation == currentGeneration.get()) onCompleted(null, false)
+                    return false
+                }
                 var missingSurface = false
                 val applied = applyAction(activity) { missingSurface = true }
-                if (currentActivity() !== activity) return false
+                if (currentActivity() !== activity) {
+                    if (generation == currentGeneration.get()) onCompleted(null, false)
+                    return false
+                }
                 if (!applied && missingSurface && canDefer && postDeferred { applyOnUi(false) }) return true
                 onCompleted(activity, applied)
                 return applied
@@ -716,7 +723,7 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
             postToUi = refreshHandler::post,
             onCompleted = { host, applied ->
                 // Surface.setFrameRate is a hint. Android may keep the old mode even after success.
-                val activeHz = resolveActiveDisplay(host)?.refreshRate ?: 0f
+                val activeHz = host?.let { resolveActiveDisplay(it)?.refreshRate } ?: 0f
                 refreshMonitor.observeActiveRate(activeHz)
                 emitSignal(FRAME_RATE_SYNC_COMPLETED, targetFps, applied, activeHz)
             },
