@@ -64,6 +64,13 @@ public sealed class R24WsvSaveAdapterTests
         return programsPath;
     }
 
+    private static string BuildB1WithSlotBody(string body)
+    {
+        string package = "WOLFSAVE-PKG 1\n=slot 1\n" + body;
+        byte[] gzip = R24WsvSaveAdapter.CompressGzip(Encoding.UTF8.GetBytes(package));
+        return $"WOLFSAVE-B1 1 {R24WsvSaveAdapter.ComputeCrc32Hex(gzip)} {Convert.ToBase64String(gzip)}";
+    }
+
     [Fact]
     public void GoldenSampleB1_VerifiesGzipCrc32AndAllThreeRealSlots()
     {
@@ -292,6 +299,76 @@ public sealed class R24WsvSaveAdapterTests
         Assert.Equal("新前缀值", exported.Strings[3000002]);
         Assert.False(exported.Strings.ContainsKey(2000001));
         Assert.False(exported.Strings.ContainsKey(2000002));
+    }
+
+    [Fact]
+    public void R24ParsersRejectDocumentsWithoutRecognizedDataAndPreserveExistingSlots()
+    {
+        string[] invalidWsvBodies =
+        [
+            "WOLFSAVE 1\n",
+            "WOLFSAVE 1\n\n\t\n",
+            "WOLFSAVE 1\nunknown_key value\n",
+            " \t\r\n",
+        ];
+
+        foreach (string body in invalidWsvBodies)
+        {
+            Assert.False(R24WsvSaveAdapter.ParseWsv(body, out R24WsvDocument? doc, out string parseError));
+            Assert.Null(doc);
+            Assert.False(string.IsNullOrWhiteSpace(parseError));
+
+            (ISaveFormatAdapter? adapter, SaveProbeResult probe) = SaveFormatRegistry.Probe(
+                Encoding.UTF8.GetBytes(body),
+                new SaveProbeContext { FileName = "empty.wsv" });
+            Assert.Equal(SaveMatch.None, probe.Match);
+            Assert.Null(adapter);
+        }
+
+        Assert.Throws<InvalidDataException>(() => R24WsvSaveAdapter.ToSaveState(
+            new R24WsvDocument(), new SaveImportContext(), out _, out _, out _));
+
+        string tempDir = AuditTestFixtures.CreateTempDir("r24_empty_documents");
+        try
+        {
+            string dataDir = Path.Combine(tempDir, "game_data");
+            string saveDir = Path.Combine(tempDir, "saves");
+            Directory.CreateDirectory(dataDir);
+            Directory.CreateDirectory(saveDir);
+            string programsPath = WriteMinimalProgramsJson(dataDir);
+            string slotPath = Path.Combine(saveDir, "save_01.json");
+            File.WriteAllText(slotPath, "existing-slot", Encoding.UTF8);
+            var session = new GameSession(new TestVmSession(), new TestGameView(), programsPath, slotPath);
+
+            string wsvPath = Path.Combine(tempDir, "empty.wsv");
+            File.WriteAllText(wsvPath, invalidWsvBodies[2], new UTF8Encoding(false));
+            Assert.False(session.ImportSaveFileToSlot(wsvPath, 1, out string wsvError));
+            Assert.False(string.IsNullOrWhiteSpace(wsvError));
+            Assert.Equal("existing-slot", File.ReadAllText(slotPath, Encoding.UTF8));
+
+            foreach (string body in invalidWsvBodies[..3])
+            {
+                string bundlePath = Path.Combine(tempDir, "empty-bundle.txt");
+                File.WriteAllText(bundlePath, BuildB1WithSlotBody(body), new UTF8Encoding(false));
+                Assert.False(session.ImportR24BundleToSaveDir(bundlePath, out int importedCount, out string bundleError));
+                Assert.Equal(0, importedCount);
+                Assert.Contains("recognized save data", bundleError, StringComparison.OrdinalIgnoreCase);
+                Assert.Equal("existing-slot", File.ReadAllText(slotPath, Encoding.UTF8));
+            }
+        }
+        finally
+        {
+            ProgramLoader.ClearCache();
+            Directory.Delete(tempDir, recursive: true);
+        }
+
+        foreach (string body in invalidWsvBodies[..3])
+        {
+            string bundle = BuildB1WithSlotBody(body);
+            Assert.False(R24WsvSaveAdapter.ParseB1(bundle, out R24BundleDocument? parsed, out string error));
+            Assert.Null(parsed);
+            Assert.Contains("recognized save data", error, StringComparison.OrdinalIgnoreCase);
+        }
     }
 
     [Fact]

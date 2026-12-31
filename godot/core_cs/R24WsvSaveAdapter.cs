@@ -26,6 +26,7 @@ public sealed class R24WsvDocument
     public Dictionary<int, int> Sv { get; } = new();
     public Dictionary<int, int> Numbers { get; } = new();
     public Dictionary<int, string> Strings { get; } = new();
+    internal bool HasRecognizedSaveData { get; set; }
 }
 
 /// <summary>Parsed representation of a Unity R24 <c>WOLFSAVE-B1</c> multi-slot bundle.</summary>
@@ -232,6 +233,7 @@ public sealed class R24WsvSaveAdapter : ISaveFormatAdapter
         }
 
         var result = new R24WsvDocument();
+        bool recognizedData = false;
         for (int lineIdx = 1; lineIdx < lines.Length; lineIdx++)
         {
             string line = lines[lineIdx].Trim();
@@ -246,47 +248,78 @@ public sealed class R24WsvSaveAdapter : ISaveFormatAdapter
                     {
                         result.Event = evVal;
                         result.HasEvent = true;
+                        recognizedData = true;
                     }
                     break;
                 case "pc":
                     if (int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int pcVal))
+                    {
                         result.Pc = pcVal;
+                        recognizedData = true;
+                    }
                     break;
                 case "hub":
                     if (int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int hubVal))
+                    {
                         result.Hub = hubVal;
+                        recognizedData = true;
+                    }
                     break;
                 case "rounds":
                     if (int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int roundsVal))
+                    {
                         result.Rounds = roundsVal;
+                        recognizedData = true;
+                    }
                     break;
                 case "play":
                     if (int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int playVal))
+                    {
                         result.PlaySeconds = Math.Max(0, playVal);
+                        recognizedData = true;
+                    }
                     break;
                 case "scene":
                     if (int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int sceneVal))
+                    {
                         result.Scene = sceneVal;
+                        recognizedData = true;
+                    }
                     break;
                 case "bgmvol":
                     if (int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int volVal))
+                    {
                         result.BgmVolume = Math.Clamp(volVal, 0, 100);
+                        recognizedData = true;
+                    }
                     break;
                 case "time":
                     if (parts.Length >= 3)
+                    {
                         result.Time = parts[1] + " " + parts[2];
+                        recognizedData = true;
+                    }
                     break;
                 case "created":
                     if (parts.Length >= 3)
+                    {
                         result.Created = parts[1] + " " + parts[2];
+                        recognizedData = true;
+                    }
                     break;
                 case "bgm":
                     if (TryDecodeBase64Utf8(parts[1], out string bgmPath))
+                    {
                         result.Bgm = bgmPath;
+                        recognizedData = true;
+                    }
                     break;
                 case "db":
                     if (parts.Length >= 3 && TryDecodeBase64Utf8(parts[2], out string dbVal))
+                    {
                         result.Db[parts[1]] = dbVal;
+                        recognizedData = true;
+                    }
                     break;
                 case "s":
                     if (parts.Length >= 3
@@ -294,6 +327,7 @@ public sealed class R24WsvSaveAdapter : ISaveFormatAdapter
                         && TryDecodeBase64Utf8(parts[2], out string sVal))
                     {
                         result.Strings[sKey] = sVal;
+                        recognizedData = true;
                     }
                     break;
                 case "n":
@@ -302,6 +336,7 @@ public sealed class R24WsvSaveAdapter : ISaveFormatAdapter
                         && int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out int nVal))
                     {
                         result.Numbers[nKey] = nVal;
+                        recognizedData = true;
                     }
                     break;
                 case "sv":
@@ -310,6 +345,7 @@ public sealed class R24WsvSaveAdapter : ISaveFormatAdapter
                         && int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out int svVal))
                     {
                         result.Sv[svKey] = svVal;
+                        recognizedData = true;
                     }
                     break;
                 case "title":
@@ -323,6 +359,12 @@ public sealed class R24WsvSaveAdapter : ISaveFormatAdapter
             }
         }
 
+        if (!recognizedData)
+        {
+            error = "R24 .wsv contains no recognized save data fields";
+            return false;
+        }
+        result.HasRecognizedSaveData = true;
         doc = result;
         return true;
     }
@@ -613,17 +655,17 @@ public sealed class R24WsvSaveAdapter : ISaveFormatAdapter
             string body = currentBody.ToString();
             currentBody.Clear();
             inSlot = false;
+            if (!ParseWsv(body, out R24WsvDocument? slotDoc, out string parseErr) || slotDoc == null)
+            {
+                flushErr = $"WOLFSAVE-B1 slot {currentSlot} invalid: {parseErr}";
+                return false;
+            }
             if (currentSlot == 0)
             {
                 result.SkippedSlotZero = true;
                 skippedSlotZeroCount++;
                 if (!result.SkippedSlots.Contains(0)) result.SkippedSlots.Add(0);
                 return true;
-            }
-            if (!ParseWsv(body, out R24WsvDocument? slotDoc, out string parseErr) || slotDoc == null)
-            {
-                flushErr = $"WOLFSAVE-B1 slot {currentSlot} invalid: {parseErr}";
-                return false;
             }
             result.Slots[currentSlot] = slotDoc;
             return true;
@@ -719,6 +761,8 @@ public sealed class R24WsvSaveAdapter : ISaveFormatAdapter
         out List<SaveIssue> issues)
     {
         ArgumentNullException.ThrowIfNull(doc);
+        if (!HasMeaningfulSaveData(doc))
+            throw new InvalidDataException("R24 document contains no recognized save data fields");
         audit = new SaveAuditReport { SourceKind = SaveAuditSource.RetailImport };
         losses = new SaveLossManifest();
         issues = new List<SaveIssue>();
@@ -952,6 +996,24 @@ public sealed class R24WsvSaveAdapter : ISaveFormatAdapter
         SaveMigrator.InspectSuspiciousLocks(state.Vars, audit);
         return state;
     }
+
+    private static bool HasMeaningfulSaveData(R24WsvDocument doc) =>
+        doc.HasRecognizedSaveData
+        || doc.HasEvent
+        || doc.Event != 0
+        || doc.Pc != 0
+        || doc.Hub != -1
+        || doc.Rounds != 0
+        || !string.IsNullOrWhiteSpace(doc.Time)
+        || doc.PlaySeconds != 0
+        || !string.IsNullOrWhiteSpace(doc.Created)
+        || doc.Scene != 0
+        || !string.IsNullOrWhiteSpace(doc.Bgm)
+        || doc.BgmVolume != 70
+        || doc.Db.Count > 0
+        || doc.Sv.Count > 0
+        || doc.Numbers.Count > 0
+        || doc.Strings.Count > 0;
 
     /// <summary>Convert an LWSMF <see cref="SaveState"/> into a canonical <see cref="R24WsvDocument"/>.</summary>
     public static R24WsvDocument FromSaveState(SaveState state, DateTime? nowOverride = null)
