@@ -842,48 +842,46 @@ func _on_transfer_file_selected(path: String, staged_copy: bool = false) -> void
 
 	_clear_pending_import()
 	var resolved_path := path
-	if path.begins_with("content://") or path.begins_with("res://") or path.begins_with("user://"):
+	# Preview and confirmation must read the same private copy.
+	if not staged_copy:
 		var cache_dir := ProjectSettings.globalize_path("user://cache/transfer")
 		resolved_path = stage_uri_to_temp_file(path, cache_dir)
 		if resolved_path.is_empty():
 			if _transfer_status != null:
 				_transfer_status.text = "读取所选文件失败或文件超过大小限制。"
 			return
-		staged_copy = true
+		_SaveTransferArchive.register_active_transfer_path(resolved_path)
 
 	var orig_leaf := path.get_file().uri_decode().get_file()
 	var info := inspect_import_file(resolved_path, _transfer_session, _transfer_save_dir, orig_leaf)
 	if not bool(info.get("ok", false)):
+		var mod_res: Dictionary = {}
 		if has_method("_try_import_as_mod_zip"):
-			var mod_res: Dictionary = call("_try_import_as_mod_zip", resolved_path, orig_leaf)
-			if bool(mod_res.get("handled", false)):
-				if staged_copy:
-					_cleanup_temp_import_file(resolved_path)
-				if bool(mod_res.get("ok", false)):
-					var mod_name := str(mod_res.get("name", orig_leaf))
-					var has_scripts := bool(mod_res.get("has_scripts", false))
-					var status_text := str(mod_res.get("status_text", ""))
-					if _transfer_status != null:
-						if not status_text.is_empty():
-							_transfer_status.text = status_text
-						else:
-							_transfer_status.text = (
-								"已识别并导入脚本 Mod「%s」，请打开「Mod 管理」重载或重启生效。" % mod_name
-								if has_scripts
-								else "已识别并导入纯资产 Mod「%s」（原版存档直接互通），请打开「Mod 管理」重载或重启生效。" % mod_name
-							)
-					show_toast("已导入 Mod：%s" % mod_name)
-				elif _transfer_status != null:
-					_transfer_status.text = "Mod 导入失败：%s" % str(mod_res.get("error", "未知错误"))
-				return
-		if staged_copy:
-			_cleanup_temp_import_file(resolved_path)
-		if _transfer_status != null:
-			_transfer_status.text = str(info.get("error", "存档校验失败"))
+			mod_res = call("_try_import_as_mod_zip", resolved_path, orig_leaf)
+		_cleanup_temp_import_file(resolved_path)
+		if not bool(mod_res.get("handled", false)):
+			if _transfer_status != null:
+				_transfer_status.text = str(info.get("error", "存档校验失败"))
+		elif bool(mod_res.get("ok", false)):
+			var mod_name := str(mod_res.get("name", orig_leaf))
+			var has_scripts := bool(mod_res.get("has_scripts", false))
+			var status_text := str(mod_res.get("status_text", ""))
+			if _transfer_status != null:
+				if not status_text.is_empty():
+					_transfer_status.text = status_text
+				else:
+					_transfer_status.text = (
+						"已识别并导入脚本 Mod「%s」，请打开「Mod 管理」重载或重启生效。" % mod_name
+						if has_scripts
+						else "已识别并导入纯资产 Mod「%s」（原版存档直接互通），请打开「Mod 管理」重载或重启生效。" % mod_name
+					)
+			show_toast("已导入 Mod：%s" % mod_name)
+		elif _transfer_status != null:
+			_transfer_status.text = "Mod 导入失败：%s" % str(mod_res.get("error", "未知错误"))
 		return
 
 	_pending_import_path = resolved_path
-	_pending_import_is_temp = staged_copy
+	_pending_import_is_temp = true
 	_pending_orig_leaf = orig_leaf
 	_pending_import_info = info
 

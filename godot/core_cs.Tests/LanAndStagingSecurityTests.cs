@@ -41,6 +41,14 @@ public sealed class LanAndStagingSecurityTests
         public readonly object Queue = CreatePresentationInstance("ImportStagingQueue");
         public readonly Func<string, Func<string>, Func<string, bool>, bool, bool> Ingest;
         private readonly PropertyInfo _quota;
+        public string IndexPath => Path.Combine(Root, "pending_imports.json");
+        public int Cleanup() => Bind<Func<int, int>>(Queue, "CleanupOrphanStagingDirs")(0);
+
+        public object Ledger => Queue.GetType()
+            .GetMethod("GetRootLedgerUnsafe", BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, [Root])!;
+
+        public bool RecoveryPending => (bool)Ledger.GetType().GetField("IndexRecoveryPending")!.GetValue(Ledger)!;
 
         public StagingFixture()
         {
@@ -72,6 +80,102 @@ public sealed class LanAndStagingSecurityTests
             _quota.SetValue(null, null);
             Directory.Delete(Root, recursive: true);
         }
+    }
+
+    [Theory]
+    [InlineData("""{"batches":null}""")]
+    [InlineData("""{"batches":[null]}""")]
+    [InlineData("""{"schema_version":-1,"batches":[]}""")]
+    [InlineData("""{"schema_version":2,"batches":[]}""")]
+    [InlineData("""[{"files":[{"staging_path":"x"}]}]""")]
+    [InlineData("""[{"batch_id":"","files":[{"staging_path":"x"}]}]""")]
+    [InlineData("""[{"batch_id":" pending ","files":[{"staging_path":"x"}]}]""")]
+    [InlineData("""[{"batch_id":"../pending","files":[{"staging_path":"x"}]}]""")]
+    [InlineData("""[{"batch_id":"a\\b","files":[{"staging_path":"x"}]}]""")]
+    [InlineData("""[{"batch_id":"same","files":[{"staging_path":"x"}]},{"batch_id":"same","files":[{"staging_path":"y"}]}]""")]
+    [InlineData("""[{"batch_id":"pending","files":null}]""")]
+    [InlineData("""[{"batch_id":"pending"}]""")]
+    [InlineData("""[{"batch_id":"pending","files":[]}]""")]
+    [InlineData("""[{"batch_id":"pending","files":[null]}]""")]
+    [InlineData("""[{"batch_id":"pending","files":[{}]}]""")]
+    [InlineData("""[{"batch_id":"pending","files":[{"staging_path":""}]}]""")]
+    [InlineData("""[{"batch_id":"pending","files":[{"staging_path":"  "}]}]""")]
+    public void StagingIndex_InvalidStructureQuarantinesOriginalAndSuspendsDirectCleanup(string json)
+    {
+        using var staging = new StagingFixture();
+        staging.Batch("pending", "save.json");
+        staging.Batch("unreferenced", "other.json");
+        File.WriteAllText(staging.IndexPath, json);
+        object ledger = staging.Ledger;
+        var dirty = ledger.GetType().GetField("BaselineDirty")!;
+        dirty.SetValue(ledger, false);
+
+        Assert.Equal(0, staging.Cleanup());
+        Assert.True(staging.RecoveryPending);
+        Assert.True((bool)dirty.GetValue(ledger)!);
+        Assert.False(File.Exists(staging.IndexPath));
+        string backup = Assert.Single(Directory.GetFiles(staging.Root, "pending_imports.json.corrupt.*"));
+        Assert.Equal(json, File.ReadAllText(backup));
+        Assert.Equal(0, staging.Cleanup());
+        Assert.Equal("{}", File.ReadAllText(Path.Combine(staging.Root, "pending", "data.json")));
+        Assert.True(File.Exists(Path.Combine(staging.Root, "unreferenced", "data.json")));
+    }
+
+    [Fact]
+    public void StagingIndex_PollQuarantinesWholeSnapshotUntilCleanIndexAndBackupRemoval()
+    {
+        using var staging = new StagingFixture();
+        string batch = staging.Batch("pending", "save.json");
+        string valid = $$"""{"batches":[{{batch}}]}""";
+        File.WriteAllText(staging.IndexPath, $$"""{"batches":[{{batch}},{"batch_id":"broken","files":null}]}""");
+        Assert.Empty(staging.PendingIds());
+        Assert.True(staging.RecoveryPending);
+        string backup = Assert.Single(Directory.GetFiles(staging.Root, "pending_imports.json.corrupt.*"));
+        File.WriteAllText(staging.IndexPath, """{"batches":[]}""");
+        Assert.Equal(0, staging.Cleanup());
+        Assert.True(staging.RecoveryPending);
+        File.Delete(staging.IndexPath);
+        File.Delete(backup);
+        Assert.Equal(0, staging.Cleanup());
+        Assert.True(staging.RecoveryPending);
+
+        File.WriteAllText(staging.IndexPath, valid);
+        staging.Batch("orphan", "other.json");
+        Assert.Equal(1, staging.Cleanup());
+        Assert.False(staging.RecoveryPending);
+        Assert.Equal(["pending"], staging.PendingIds());
+        Assert.False(Directory.Exists(Path.Combine(staging.Root, "orphan")));
+    }
+
+    [Theory]
+    [InlineData("""[BATCH]""")]
+    [InlineData("""{"schema_version":0,"batches":[BATCH]}""")]
+    [InlineData("""{"schema_version":1,"batches":[BATCH]}""")]
+    public void StagingIndex_LegacyAndCurrentIndexesProtectOnlyPendingBatches(string format)
+    {
+        using var staging = new StagingFixture();
+        string batch = staging.Batch("pending_1-A", "save.json");
+        staging.Batch("orphan", "other.json");
+        File.WriteAllText(staging.IndexPath, format.Replace("BATCH", batch, StringComparison.Ordinal));
+        Assert.Equal(1, staging.Cleanup());
+        Assert.False(Directory.Exists(Path.Combine(staging.Root, "orphan")));
+        Assert.Equal(["pending_1-A"], staging.PendingIds());
+        Assert.False(staging.RecoveryPending);
+        Assert.Empty(Directory.GetFiles(staging.Root, "*.corrupt.*"));
+    }
+
+    [Fact]
+    public void StagingIndex_ConfirmationRescansForStructuralCorruptionBeforeDeletion()
+    {
+        using var staging = new StagingFixture();
+        staging.Batch("pending", "save.json");
+        File.WriteAllText(staging.IndexPath, "[]");
+        Action corrupt = () => File.WriteAllText(staging.IndexPath, """[{"batch_id":""}]""");
+        staging.Queue.GetType().GetProperty("BeforeOrphanConfirmation", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(staging.Queue, corrupt);
+        Assert.Equal(0, staging.Cleanup());
+        Assert.True(staging.RecoveryPending);
+        Assert.True(File.Exists(Path.Combine(staging.Root, "pending", "data.json")));
     }
 
     [Theory]

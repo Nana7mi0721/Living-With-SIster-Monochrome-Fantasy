@@ -126,10 +126,23 @@ class MockAndroidImporter:
 		return next_local_export_result
 
 
-class MockTokenizedAndroidImporter:
+class MockTokenizedLocalImporter:
 	extends MockAndroidImporter
 	signal save_exported_with_token(detail: String, token: int)
 	signal save_export_failed_with_token(reason: String, token: int)
+
+	func export_to_local_storage_with_token(source_path: String, display_name: String, export_token: int) -> bool:
+		local_export_calls.append({
+			"source_path": source_path,
+			"display_name": display_name,
+			"token": export_token,
+			"existed": FileAccess.file_exists(source_path),
+		})
+		return next_local_export_result
+
+
+class MockTokenizedAndroidImporter:
+	extends MockTokenizedLocalImporter
 
 	func export_via_sharesheet_with_token(source_path: String, display_name: String, chooser_title: String, export_token: int) -> bool:
 		share_calls.append({
@@ -140,15 +153,6 @@ class MockTokenizedAndroidImporter:
 			"existed": FileAccess.file_exists(source_path),
 		})
 		return next_share_result
-
-	func export_to_local_storage_with_token(source_path: String, display_name: String, export_token: int) -> bool:
-		local_export_calls.append({
-			"source_path": source_path,
-			"display_name": display_name,
-			"token": export_token,
-			"existed": FileAccess.file_exists(source_path),
-		})
-		return next_local_export_result
 
 
 class MockModsBridge:
@@ -240,9 +244,13 @@ func run_suite() -> bool:
 	_test_lan_upload_server(temp_root.path_join("lan"), failures)
 	_test_lan_save_batches_reject_mods(temp_root.path_join("lan_save_mods"), failures)
 	_test_android_export_scene_exit(temp_root.path_join("android_exit"), failures)
+	_test_legacy_android_export_ownership(temp_root.path_join("legacy_export"), failures)
+	_test_desktop_zip_confirmation_uses_preview_snapshot(temp_root.path_join("desktop_zip"), failures)
+	_test_desktop_mod_fallback_releases_snapshot(temp_root.path_join("desktop_mod"), failures)
 	_test_single_zip_thumbnail_source_slot(temp_root.path_join("slot_thumbnails"), failures)
 	_test_qr_code_generator(failures)
 	_test_ios_and_overlays(temp_root.path_join("overlays"), failures)
+	_test_zip_local_header_matches_central_directory(temp_root.path_join("zip_headers"), failures)
 	_test_save_transfer_archive_zip_security(temp_root.path_join("zipsec"), failures)
 	await _test_modal_touch_scroll_and_32_slot_limit(temp_root.path_join("bug2_4"), failures)
 	await _test_track_b_lan_export_and_review_fixes(temp_root.path_join("track_b"), failures)
@@ -782,6 +790,72 @@ func _test_lan_save_batches_reject_mods(work_dir: String, failures: Array[String
 	overlays.free()
 
 
+func _test_desktop_zip_confirmation_uses_preview_snapshot(work_dir: String, failures: Array[String]) -> void:
+	var payload := '{"schema":"lwsmf.save","schema_version":3,"vars":[1]}'.to_utf8_buffer()
+	var other_payload := '{"schema":"lwsmf.save","schema_version":3,"vars":[2]}'.to_utf8_buffer()
+	var replacement := _build_stored_zip([{"name": "save_02.json", "data": other_payload}])
+	var original := work_dir.path_join("selected.zip")
+	var cache := ProjectSettings.globalize_path("user://cache/transfer")
+	for batch: bool in [false, true]:
+		var view := "import_batch_confirm" if batch else "import_slot_pick"
+		var save_dir := work_dir.path_join(view)
+		DirAccess.make_dir_recursive_absolute(save_dir)
+		var entries: Array[Dictionary] = [{"name": "save_01.json", "data": payload}]
+		if batch:
+			entries.append({"name": "quicksave.json", "data": payload})
+		var preview := _build_stored_zip(entries)
+		_write_bytes(original, preview)
+		var overlays := _PlayOverlays.new()
+		add_child(overlays)
+		overlays.open_save_transfer(save_dir)
+		overlays._on_transfer_file_selected(original)
+		var snapshot := overlays._pending_import_path
+		if overlays.save_transfer_view() != view or overlays._pending_import_info.get("slots") != [1] \
+				or overlays._pending_orig_leaf != original.get_file():
+			failures.append("%s must preview the original name and only slot 1" % view)
+		_write_bytes(original, replacement)
+		SaveTransferArchive.cleanup_stale_transfer_caches()
+		if not overlays._pending_import_is_temp or snapshot.get_base_dir() != cache \
+				or not FileAccess.file_exists(snapshot) or FileAccess.get_file_as_bytes(snapshot) != preview:
+			failures.append("%s must keep the preview bytes in private staging until confirmation" % view)
+		if batch:
+			overlays._confirm_batch_import()
+		else:
+			overlays._confirm_single_slot_import()
+		var slot := save_dir.path_join("save_01.json")
+		if not FileAccess.file_exists(slot) or FileAccess.get_file_as_bytes(slot) != payload \
+				or FileAccess.file_exists(save_dir.path_join("save_02.json")):
+			failures.append("%s must apply only the previewed slot after the selected ZIP changes" % view)
+		if FileAccess.file_exists(save_dir.path_join("quicksave.json")) != batch:
+			failures.append("%s must preserve the previewed quicksave selection" % view)
+		if not FileAccess.file_exists(original) or FileAccess.get_file_as_bytes(original) != replacement:
+			failures.append("%s must leave the replacement ZIP intact" % view)
+		if FileAccess.file_exists(snapshot) or SaveTransferArchive._is_active_transfer_path(snapshot) \
+				or not overlays._pending_import_path.is_empty() or overlays._pending_import_is_temp:
+			failures.append("%s must release the pending snapshot on completion" % view)
+		overlays.free()
+
+
+func _test_desktop_mod_fallback_releases_snapshot(work_dir: String, failures: Array[String]) -> void:
+	var overlays := _PlayOverlays.new()
+	add_child(overlays)
+	overlays._mods_dir = work_dir.path_join("mods")
+	DirAccess.make_dir_recursive_absolute(overlays._mods_dir)
+	overlays.open_save_transfer(work_dir)
+	var cache := ProjectSettings.globalize_path("user://cache/transfer")
+	var before := DirAccess.get_files_at(cache)
+	var original := work_dir.path_join("sample.zip")
+	_write_single_entry_zip(original, "Data/Picture/sample.png", Image.create(2, 2, false, Image.FORMAT_RGB8).save_png_to_buffer())
+	overlays._on_transfer_file_selected(original)
+	if not FileAccess.file_exists(overlays._mods_dir.path_join("sample.zip")) or not FileAccess.file_exists(original):
+		failures.append("desktop Mod fallback must install under the original name and preserve the selected ZIP")
+	_write_bytes(original, "invalid".to_utf8_buffer())
+	overlays._on_transfer_file_selected(original)
+	if not FileAccess.file_exists(original) or not overlays._pending_import_path.is_empty() or DirAccess.get_files_at(cache) != before:
+		failures.append("Mod fallback and rejected files must release their private snapshots and preserve the originals")
+	overlays.free()
+
+
 func _test_single_zip_thumbnail_source_slot(work_dir: String, failures: Array[String]) -> void:
 	var save_dir := work_dir.path_join("saves")
 	DirAccess.make_dir_recursive_absolute(save_dir)
@@ -894,6 +968,66 @@ func _test_android_export_scene_exit(save_dir: String, failures: Array[String]) 
 		failures.append("a tokenless completion after scene exit must release its source")
 	replacement.free()
 	legacy.free()
+
+
+func _test_legacy_android_export_ownership(save_dir: String, failures: Array[String]) -> void:
+	DirAccess.make_dir_recursive_absolute(save_dir)
+	var source := save_dir.path_join("save_01.json")
+	_write_bytes(source, '{"schema":"lwsmf.save","schema_version":3,"vars":[1]}'.to_utf8_buffer())
+	var importer := MockTokenizedLocalImporter.new()
+	var overlays := _android_export_overlay(save_dir, importer)
+	overlays._execute_android_local_export()
+	var token := overlays._android_export_token
+	var token_dir := overlays._android_export_temp_dir
+	importer.save_export_failed.emit("unmatched")
+	if token <= 0 or not overlays._android_export_in_flight or not DirAccess.dir_exists_absolute(token_dir):
+		failures.append("an unsolicited tokenless failure must leave the active tokenized export intact")
+	overlays.close_save_transfer()
+	overlays.open_save_transfer(save_dir)
+	overlays._execute_android_sharesheet_export()
+	var legacy_dir := overlays._android_export_temp_dir
+	importer.save_exported.emit("done")
+	if overlays._android_export_in_flight or DirAccess.dir_exists_absolute(legacy_dir) or not DirAccess.dir_exists_absolute(token_dir):
+		failures.append("an active tokenless callback must release its own directory before an older tokenized export")
+	overlays._execute_android_sharesheet_export()
+	legacy_dir = overlays._android_export_temp_dir
+	overlays.close_save_transfer()
+	overlays.open_save_transfer(save_dir)
+	overlays._execute_android_local_export()
+	overlays._execute_android_sharesheet_export()
+	if overlays.share_exported_file(source, "diag.txt") or importer.local_export_calls.size() != 1 or importer.share_calls.size() != 2:
+		failures.append("an outstanding legacy callback must block local, share and diagnostic exports after reopening")
+	if not DirAccess.dir_exists_absolute(legacy_dir) or not DirAccess.dir_exists_absolute(token_dir):
+		failures.append("closing the panel must retain both native export sources")
+	overlays._handle_android_export_callback(true, "done", 0)
+	if overlays._reject_if_android_export_busy() or DirAccess.dir_exists_absolute(legacy_dir) or SaveTransferArchive._is_active_transfer_path(legacy_dir):
+		failures.append("a zero-token completion must release the legacy operation and its directory")
+	importer.save_exported.emit("duplicate")
+	if not DirAccess.dir_exists_absolute(token_dir) or not SaveTransferArchive._is_active_transfer_path(token_dir):
+		failures.append("tokenless callbacks must leave an older retired tokenized export intact")
+	if not overlays.share_exported_file(source, "diag.txt"):
+		failures.append("legacy diagnostics must be dispatchable after the previous operation completes")
+	overlays.close_save_transfer()
+	if not overlays._reject_if_android_export_busy():
+		failures.append("a legacy diagnostic share must remain busy without a temporary directory")
+	importer.save_export_failed.emit("cancelled")
+	if overlays._reject_if_android_export_busy() or not FileAccess.file_exists(source) or not DirAccess.dir_exists_absolute(token_dir):
+		failures.append("diagnostic cancellation must preserve both the caller's source and the retired export")
+	overlays.open_save_transfer(save_dir)
+	overlays._execute_android_sharesheet_export()
+	legacy_dir = overlays._android_export_temp_dir
+	overlays.free()
+	var replacement := _android_export_overlay(save_dir, importer)
+	if not replacement._reject_if_android_export_busy() or not DirAccess.dir_exists_absolute(legacy_dir):
+		failures.append("detached legacy ownership must survive even when the importer also supports tokens")
+	importer.save_export_failed.emit("cancelled")
+	if replacement._reject_if_android_export_busy() or DirAccess.dir_exists_absolute(legacy_dir) or not DirAccess.dir_exists_absolute(token_dir):
+		failures.append("detached tokenless failure must release only the legacy directory")
+	importer.save_exported_with_token.emit("done", token)
+	if DirAccess.dir_exists_absolute(token_dir) or SaveTransferArchive._is_active_transfer_path(token_dir):
+		failures.append("the detached tokenized export must remain addressable by its original token")
+	replacement.free()
+	importer.free()
 
 
 func _test_qr_code_generator(failures: Array[String]) -> void:
@@ -1060,6 +1194,42 @@ func _test_save_transfer_archive_zip_security(zip_dir: String, failures: Array[S
 	var bomb_res: Dictionary = SaveTransferArchive.inspect_save_zip(bomb_zip, save_dir, null)
 	if bool(bomb_res.get("ok", true)):
 		failures.append("SaveTransferArchive.inspect_save_zip must reject >32 MiB Zip Bomb entry")
+
+
+func _test_zip_local_header_matches_central_directory(work_dir: String, failures: Array[String]) -> void:
+	DirAccess.make_dir_recursive_absolute(work_dir)
+	var path := work_dir.path_join("headers.zip")
+	var name_bytes := "save_01.json".to_utf8_buffer()
+	var valid := _build_stored_zip([{"name_bytes": name_bytes, "data": "{}".to_utf8_buffer()}])
+	_write_bytes(path, valid)
+	if not SaveTransferZipCodec.preflight_zip_central_directory(path).get("ok", false):
+		failures.append("matching UTF-8 names and flags must pass ZIP preflight")
+	var changed := valid.duplicate()
+	changed[30] = "S".unicode_at(0)
+	_write_bytes(path, changed)
+	if SaveTransferZipCodec.preflight_zip_central_directory(path).get("ok", true):
+		failures.append("ZIP preflight must compare raw local filename bytes even for case-only differences")
+	for length: int in [name_bytes.size() - 1, 0xffff]:
+		changed = valid.duplicate()
+		changed.encode_u16(26, length)
+		_write_bytes(path, changed)
+		if SaveTransferZipCodec.preflight_zip_central_directory(path).get("ok", true):
+			failures.append("ZIP preflight must reject inconsistent or out-of-bounds local name length %d" % length)
+	var cd_offset := valid.decode_u32(valid.size() - 6)
+	for flag: int in [0x0001, 0x0008, 0x0040, 0x0800, 0x2000]:
+		for offset: int in [6, cd_offset + 8]:
+			changed = valid.duplicate()
+			changed.encode_u16(offset, 0x0800 ^ flag)
+			_write_bytes(path, changed)
+			if SaveTransferZipCodec.preflight_zip_central_directory(path).get("ok", true):
+				failures.append("ZIP preflight must reject mismatched flag 0x%04x at offset %d" % [flag, offset])
+		if flag in [0x0001, 0x0040, 0x2000]:
+			changed = valid.duplicate()
+			changed.encode_u16(6, 0x0800 | flag)
+			changed.encode_u16(cd_offset + 8, 0x0800 | flag)
+			_write_bytes(path, changed)
+			if SaveTransferZipCodec.preflight_zip_central_directory(path).get("ok", true):
+				failures.append("ZIP preflight must reject encryption flag 0x%04x even if both headers agree" % flag)
 
 
 func _test_modal_touch_scroll_and_32_slot_limit(work_dir: String, failures: Array[String]) -> void:
@@ -2491,7 +2661,7 @@ func _test_b4_overlays_isolation_and_mutex(work_dir: String, failures: Array[Str
 		failures.append("share_exported_file must succeed once idle and set _android_export_in_flight")
 	if ov.share_exported_file(diag_file, "diag.txt"):
 		failures.append("second concurrent share_exported_file must be blocked by in-flight mutex")
-	ov._android_export_in_flight = false
+	mock_imp.save_exported.emit("done")
 
 	ov.queue_free()
 	await get_tree().process_frame
@@ -3221,9 +3391,13 @@ func _test_file_dialog_routing_and_ownership(work_dir: String, failures: Array[S
 		failures.append("the OS temp directory alone must not identify an iOS picker copy")
 	overlays._file_dialog_mode = "import_any"
 	overlays._on_file_dialog_file_selected(original)
-	if overlays._pending_import_path != original or overlays._pending_import_is_temp:
-		failures.append("desktop FileDialog must treat a save in the OS temp directory as an original")
+	var snapshot: String = overlays._pending_import_path
+	if snapshot == original or not overlays._pending_import_is_temp or not FileAccess.file_exists(snapshot) \
+			or FileAccess.get_file_as_bytes(snapshot) != FileAccess.get_file_as_bytes(original):
+		failures.append("desktop FileDialog must own a separate copy of a save selected in the OS temp directory")
 	overlays._cancel_pending_import()
+	if FileAccess.file_exists(snapshot) or SaveTransferArchive._is_active_transfer_path(snapshot):
+		failures.append("cancelling import must remove and unregister the desktop snapshot")
 	if not FileAccess.file_exists(original):
 		failures.append("cancelling import deleted the selected save archive")
 
@@ -3236,9 +3410,13 @@ func _test_file_dialog_routing_and_ownership(work_dir: String, failures: Array[S
 	if not overlays._pending_import_is_temp or not FileAccess.file_exists(overlays._pending_import_path):
 		failures.append("a staged archive must stay available until the pending import ends")
 	overlays._on_native_file_dialog_result(true, PackedStringArray([original]), 0)
-	if DirAccess.dir_exists_absolute(picker.staging_dir) or overlays._pending_import_is_temp:
-		failures.append("replacing a picker copy must release its directory and reset ownership")
+	snapshot = overlays._pending_import_path
+	if DirAccess.dir_exists_absolute(picker.staging_dir) or not overlays._pending_import_is_temp \
+			or snapshot == original or not FileAccess.file_exists(snapshot):
+		failures.append("replacing a picker copy must release its directory and transfer ownership to the desktop snapshot")
 	overlays._confirm_single_slot_import()
+	if FileAccess.file_exists(snapshot) or SaveTransferArchive._is_active_transfer_path(snapshot):
+		failures.append("confirming a desktop import must remove and unregister the replacement snapshot")
 	if not FileAccess.file_exists(save_dir.path_join("save_01.json")) or not FileAccess.file_exists(original):
 		failures.append("completing a desktop import must write the slot and preserve the original archive")
 

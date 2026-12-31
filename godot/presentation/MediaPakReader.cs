@@ -185,6 +185,7 @@ public partial class MediaPakReader : RefCounted
     private readonly Dictionary<string, LinkedListNode<BaseImageCacheEntry>> _baseImageMap = new(StringComparer.Ordinal);
     private readonly int _baseImageCacheMaxSlots;
     private readonly long _baseImageCacheMaxBytes;
+    private readonly bool _isMobile;
     private long _baseImageCacheBytes;
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _dirs = new(StringComparer.OrdinalIgnoreCase);
@@ -203,6 +204,7 @@ public partial class MediaPakReader : RefCounted
         ResolveBaseImageCacheMaxBytes(isMobile),
         isMobile ? MobileLargePoolMaxBytes : DesktopLargePoolMaxBytes)
     {
+        _isMobile = isMobile;
     }
 
     internal MediaPakReader(int largePoolMaxSlots, int baseImageCacheMaxSlots, long baseImageCacheMaxBytes,
@@ -592,20 +594,25 @@ public partial class MediaPakReader : RefCounted
     /// Thread-safe image decode overload that reports any failure through <paramref name="error"/>
     /// without mutating <see cref="LastError"/>.
     /// </summary>
-    public Image? ReadImage(string name, out string? error) =>
-        ReadImageInternal(name, depth: 0, expectedCrc: null, ancestor0: null, ancestor1: null, ancestor2: null, out _, out _, out error);
+    public Image? ReadImage(string name, out string? error)
+    {
+        using var budget = new MediaPakDecodeBudget(_isMobile);
+        return ReadImageInternal(name, budget, 0, null, null, null, null, out _, out _, out error);
+    }
 
     private static bool MatchesAncestor(string path, string? a0, string? a1, string? a2) =>
         (a0 != null && string.Equals(path, a0, StringComparison.OrdinalIgnoreCase))
         || (a1 != null && string.Equals(path, a1, StringComparison.OrdinalIgnoreCase))
         || (a2 != null && string.Equals(path, a2, StringComparison.OrdinalIgnoreCase));
 
-    private static void ApplyMaskedPatchRgba8(Span<byte> dst, Image patch, WolfDeltaHeader hdr)
+    private static byte[] TakePatchPixels(Image patch)
     {
         if (patch.GetFormat() != Image.Format.Rgba8)
             patch.Convert(Image.Format.Rgba8);
-        byte[] src = patch.GetData();
-        ApplyMaskedPatchRgba8(dst, src, hdr.CanvasWidth, hdr.PatchX, hdr.PatchY, hdr.PatchWidth, hdr.PatchHeight);
+        byte[] pixels = patch.GetData();
+        // Release native pixels before allocating another full canvas.
+        patch.Dispose();
+        return pixels;
     }
 
     internal static void ApplyMaskedPatchRgba8(
@@ -666,12 +673,12 @@ public partial class MediaPakReader : RefCounted
         }
     }
 
-    private static void ApplyResidualPatchRgba8(Span<byte> dst, Image patch, WolfDeltaHeader hdr)
+    private static void ApplyPixelPatch(Span<byte> dst, byte[] src, WolfDeltaHeader hdr)
     {
-        if (patch.GetFormat() != Image.Format.Rgba8)
-            patch.Convert(Image.Format.Rgba8);
-        byte[] src = patch.GetData();
-        ApplyResidualPatchRgba8(dst, src, hdr.CanvasWidth, hdr.PatchX, hdr.PatchY, hdr.PatchWidth, hdr.PatchHeight);
+        if (hdr.Mode == WolfDeltaHeader.ModeMaskedPatchOverBase)
+            ApplyMaskedPatchRgba8(dst, src, hdr.CanvasWidth, hdr.PatchX, hdr.PatchY, hdr.PatchWidth, hdr.PatchHeight);
+        else
+            ApplyResidualPatchRgba8(dst, src, hdr.CanvasWidth, hdr.PatchX, hdr.PatchY, hdr.PatchWidth, hdr.PatchHeight);
     }
 
     internal static void ApplyResidualPatchRgba8(
@@ -729,36 +736,37 @@ public partial class MediaPakReader : RefCounted
         }
     }
 
-    private Image ApplyDeltaToOwnedImage(Image canvas, Image patch, WolfDeltaHeader hdr)
+    private static Image ApplyDeltaToOwnedImage(Image canvas, Image patch, WolfDeltaHeader hdr)
     {
-        if (hdr.Mode == WolfDeltaHeader.ModeRectPatchOverBase)
+        if (hdr.Mode != WolfDeltaHeader.ModeRectPatchOverBase)
         {
-            if (canvas.GetFormat() != patch.GetFormat())
+            byte[] src = TakePatchPixels(patch);
+            byte[] dst;
+            using (canvas)
             {
-                canvas.Convert(Image.Format.Rgba8);
-                patch.Convert(Image.Format.Rgba8);
+                if (canvas.GetFormat() != Image.Format.Rgba8)
+                    canvas.Convert(Image.Format.Rgba8);
+                dst = canvas.GetData();
             }
-            canvas.BlitRect(
-                patch,
-                new Rect2I(0, 0, hdr.PatchWidth, hdr.PatchHeight),
-                new Vector2I(hdr.PatchX, hdr.PatchY));
+            ApplyPixelPatch(dst, src, hdr);
+            return Image.CreateFromData(hdr.CanvasWidth, hdr.CanvasHeight, false, Image.Format.Rgba8, dst);
         }
-        else
+
+        if (canvas.GetFormat() != patch.GetFormat())
         {
-            if (canvas.GetFormat() != Image.Format.Rgba8)
-                canvas.Convert(Image.Format.Rgba8);
-            byte[] dst = canvas.GetData();
-            if (hdr.Mode == WolfDeltaHeader.ModeMaskedPatchOverBase)
-                ApplyMaskedPatchRgba8(dst, patch, hdr);
-            else
-                ApplyResidualPatchRgba8(dst, patch, hdr);
-            canvas.SetData(hdr.CanvasWidth, hdr.CanvasHeight, false, Image.Format.Rgba8, dst);
+            canvas.Convert(Image.Format.Rgba8);
+            patch.Convert(Image.Format.Rgba8);
         }
+        canvas.BlitRect(patch, new Rect2I(0, 0, hdr.PatchWidth, hdr.PatchHeight), new Vector2I(hdr.PatchX, hdr.PatchY));
         return canvas;
     }
 
+    private bool CanCacheBase(WolfDeltaHeader header) =>
+        _baseImageCacheMaxSlots > 0 && (long)header.CanvasWidth * header.CanvasHeight * 4 <= _baseImageCacheMaxBytes;
+
     private Image? ReadImageInternal(
         string name,
+        MediaPakDecodeBudget budget,
         int depth,
         uint? expectedCrc,
         string? ancestor0,
@@ -773,7 +781,7 @@ public partial class MediaPakReader : RefCounted
         error = null;
         WolfDeltaHeader deltaHeader = default;
         Entry entry;
-        Image? patchOrFullImage;
+        Image? patch;
 
         byte[]? rented = null;
         try
@@ -809,26 +817,22 @@ public partial class MediaPakReader : RefCounted
                     error = PathRedactor.Redact($"invalid delta header in {entry.Path}: {parseError}");
                     return null;
                 }
-                ReadOnlySpan<byte> patchSpan = span.Slice(deltaHeader.PatchOffset);
-                patchOrFullImage = DecodeStandardImage(patchSpan, "", $"{entry.Path} (patch)", out error);
-                if (patchOrFullImage == null)
+                if (!AreImageDimensionsWithinCap(deltaHeader.CanvasWidth, deltaHeader.CanvasHeight))
                 {
+                    error = "delta canvas exceeds dimension/pixel cap";
                     return null;
                 }
-                if (patchOrFullImage.GetWidth() != deltaHeader.PatchWidth
-                    || patchOrFullImage.GetHeight() != deltaHeader.PatchHeight)
-                {
-                    int actualW = patchOrFullImage.GetWidth();
-                    int actualH = patchOrFullImage.GetHeight();
-                    patchOrFullImage.Dispose();
-                    error = PathRedactor.Redact(
-                        $"delta patch size mismatch in {entry.Path}: expected {deltaHeader.PatchWidth}x{deltaHeader.PatchHeight}, got {actualW}x{actualH}");
+                if (!budget.TryReserveDelta(deltaHeader.CanvasWidth, deltaHeader.CanvasHeight,
+                    deltaHeader.PatchWidth, deltaHeader.PatchHeight, CanCacheBase(deltaHeader), out error))
                     return null;
-                }
+                patch = DecodeStandardImage(span[deltaHeader.PatchOffset..], "", $"{entry.Path} (patch)",
+                    budget, out error, (deltaHeader.PatchWidth, deltaHeader.PatchHeight));
+                if (patch == null)
+                    return null;
             }
             else
             {
-                return DecodeStandardImage(span, Path.GetExtension(entry.Path), entry.Path, out error);
+                return DecodeStandardImage(span, Path.GetExtension(entry.Path), entry.Path, budget, out error);
             }
         }
         finally
@@ -836,7 +840,7 @@ public partial class MediaPakReader : RefCounted
             ReturnBuffer(rented);
         }
 
-        using Image deltaPatch = patchOrFullImage;
+        using Image deltaPatch = patch;
 
         // Resolve delta base strictly inside the open media.pak instance and verify its index CRC-32.
         Entry? baseEntry;
@@ -880,6 +884,7 @@ public partial class MediaPakReader : RefCounted
         {
             Image? decodedBase = ReadImageInternal(
                 baseEntry.Path,
+                budget,
                 depth + 1,
                 deltaHeader.BaseCrc32,
                 depth == 0 ? entry.Path : ancestor0,
@@ -904,13 +909,7 @@ public partial class MediaPakReader : RefCounted
             }
 
             resolvedDepth = baseDepth + 1;
-            long rgba8Bytes = (long)deltaHeader.CanvasWidth * deltaHeader.CanvasHeight * 4L;
-            bool canCache = _baseImageCacheMaxSlots > 0
-                && _baseImageCacheMaxBytes > 0
-                && rgba8Bytes > 0
-                && rgba8Bytes <= _baseImageCacheMaxBytes;
-
-            if (!canCache)
+            if (!CanCacheBase(deltaHeader))
             {
                 return ApplyDeltaToOwnedImage(decodedBase, deltaPatch, deltaHeader);
             }
@@ -930,18 +929,7 @@ public partial class MediaPakReader : RefCounted
                 baseGeneration);
 
             if (deltaHeader.Mode == WolfDeltaHeader.ModeRectPatchOverBase)
-            {
-                // Cache miss already holds an unshared RGBA8 Image; blit directly to avoid an extra full-image copy.
-                if (deltaPatch.GetFormat() != Image.Format.Rgba8)
-                {
-                    deltaPatch.Convert(Image.Format.Rgba8);
-                }
-                decodedBase.BlitRect(
-                    deltaPatch,
-                    new Rect2I(0, 0, deltaHeader.PatchWidth, deltaHeader.PatchHeight),
-                    new Vector2I(deltaHeader.PatchX, deltaHeader.PatchY));
-                return decodedBase;
-            }
+                return ApplyDeltaToOwnedImage(decodedBase, deltaPatch, deltaHeader);
 
             decodedBase.Dispose();
         }
@@ -954,15 +942,7 @@ public partial class MediaPakReader : RefCounted
                 false,
                 Image.Format.Rgba8,
                 baseRgba8);
-            if (deltaPatch.GetFormat() != Image.Format.Rgba8)
-            {
-                deltaPatch.Convert(Image.Format.Rgba8);
-            }
-            canvas.BlitRect(
-                deltaPatch,
-                new Rect2I(0, 0, deltaHeader.PatchWidth, deltaHeader.PatchHeight),
-                new Vector2I(deltaHeader.PatchX, deltaHeader.PatchY));
-            return canvas;
+            return ApplyDeltaToOwnedImage(canvas, deltaPatch, deltaHeader);
         }
 
         int canvasBytes = checked(deltaHeader.CanvasWidth * deltaHeader.CanvasHeight * 4);
@@ -972,14 +952,7 @@ public partial class MediaPakReader : RefCounted
             scratch = RentBuffer(canvasBytes);
             Span<byte> dstSpan = scratch.AsSpan(0, canvasBytes);
             baseRgba8.AsSpan(0, canvasBytes).CopyTo(dstSpan);
-            if (deltaHeader.Mode == WolfDeltaHeader.ModeMaskedPatchOverBase)
-            {
-                ApplyMaskedPatchRgba8(dstSpan, deltaPatch, deltaHeader);
-            }
-            else
-            {
-                ApplyResidualPatchRgba8(dstSpan, deltaPatch, deltaHeader);
-            }
+            ApplyPixelPatch(dstSpan, TakePatchPixels(deltaPatch), deltaHeader);
             Image canvas = Image.CreateFromData(
                 deltaHeader.CanvasWidth,
                 deltaHeader.CanvasHeight,
@@ -1003,8 +976,13 @@ public partial class MediaPakReader : RefCounted
         return width * height <= MaxDecodedImagePixels;
     }
 
-    internal static bool TryValidateImageHeaderDimensions(ReadOnlySpan<byte> span, string format, out string error)
+    internal static bool TryValidateImageHeaderDimensions(ReadOnlySpan<byte> span, string format, out string error) =>
+        TryReadImageDimensions(span, format, out _, out error);
+
+    private static bool TryReadImageDimensions(ReadOnlySpan<byte> span, string format,
+        out (int Width, int Height) dimensions, out string error)
     {
+        dimensions = default;
         error = "";
         string fmt = (format ?? "").TrimStart('.').ToLowerInvariant();
         switch (fmt)
@@ -1025,6 +1003,7 @@ public partial class MediaPakReader : RefCounted
                     error = $"exceeds dimension/pixel cap ({pngW}x{pngH})";
                     return false;
                 }
+                dimensions = ((int)pngW, (int)pngH);
                 return true;
 
             case "webp":
@@ -1080,6 +1059,7 @@ public partial class MediaPakReader : RefCounted
                     error = $"exceeds dimension/pixel cap ({webpW}x{webpH})";
                     return false;
                 }
+                dimensions = ((int)webpW, (int)webpH);
                 return true;
 
             case "jpg":
@@ -1148,6 +1128,7 @@ public partial class MediaPakReader : RefCounted
                             error = $"exceeds dimension/pixel cap ({jpgW}x{jpgH})";
                             return false;
                         }
+                        dimensions = (jpgW, jpgH);
                         return true;
                     }
                     if (pos + segLen > span.Length)
@@ -1201,6 +1182,7 @@ public partial class MediaPakReader : RefCounted
                     error = $"exceeds dimension/pixel cap ({bmpW}x{bmpH})";
                     return false;
                 }
+                dimensions = ((int)bmpW, (int)bmpH);
                 return true;
 
             case "tga":
@@ -1216,6 +1198,7 @@ public partial class MediaPakReader : RefCounted
                     error = $"exceeds dimension/pixel cap ({tgaW}x{tgaH})";
                     return false;
                 }
+                dimensions = (tgaW, tgaH);
                 return true;
 
             default:
@@ -1224,24 +1207,23 @@ public partial class MediaPakReader : RefCounted
         }
     }
 
-    private static bool ValidateHeaderDimensionsBeforeDecode(ReadOnlySpan<byte> span, string format, string label, out string? error)
-    {
-        if (!TryValidateImageHeaderDimensions(span, format, out string dimError))
-        {
-            error = PathRedactor.Redact($"image {label} ({format}) {dimError}");
-            return false;
-        }
-        error = null;
-        return true;
-    }
-
-    private static Image? DecodeStandardImage(ReadOnlySpan<byte> span, string fallbackExtension, string label, out string? error)
+    private static Image? DecodeStandardImage(ReadOnlySpan<byte> span, string fallbackExtension, string label,
+        MediaPakDecodeBudget budget, out string? error, (int Width, int Height)? expectedPatch = null)
     {
         string format = SniffImageFormat(span, fallbackExtension);
-        if (!ValidateHeaderDimensionsBeforeDecode(span, format, label, out error))
+        if (!TryReadImageDimensions(span, format, out var dimensions, out string dimError))
         {
+            error = PathRedactor.Redact($"image {label} ({format}) {dimError}");
             return null;
         }
+        if (expectedPatch is { } patch && dimensions != patch)
+        {
+            error = "delta patch size mismatch";
+            return null;
+        }
+        if (expectedPatch == null && !budget.TryReserveCanvas(dimensions.Width, dimensions.Height, out error))
+            return null;
+
         var image = new Image();
         Error err = format switch
         {
@@ -1260,10 +1242,10 @@ public partial class MediaPakReader : RefCounted
         }
         int width = image.GetWidth();
         int height = image.GetHeight();
-        if (!AreImageDimensionsWithinCap(width, height))
+        if ((width, height) != dimensions)
         {
             image.Dispose();
-            error = PathRedactor.Redact($"decoded image {label} ({format}) exceeds dimension/pixel cap ({width}x{height})");
+            error = PathRedactor.Redact($"decoded image {label} ({format}) size differs from header ({width}x{height})");
             return null;
         }
         error = null;

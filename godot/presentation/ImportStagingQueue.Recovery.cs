@@ -107,14 +107,14 @@ public partial class ImportStagingQueue
         activeIds = new HashSet<string>(RootLedgers.Comparer);
         try
         {
-            PendingImportsIndex index = ReadIndexUnsafe(stagingRoot);
+            PendingImportsIndex index = ReadIndexUnsafe(stagingRoot, out bool readValidIndex);
             RootLedgerState ledger = GetRootLedgerUnsafe(stagingRoot);
             // New commits cannot recover lost references. Resume only with a clean index
             // and all corrupt backups removed after recovery.
             using var backups = Directory.EnumerateFiles(stagingRoot, IndexFileName + ".corrupt.*").GetEnumerator();
             if (backups.MoveNext())
                 ledger.IndexRecoveryPending = true;
-            else if (File.Exists(Path.Combine(stagingRoot, IndexFileName)))
+            else if (readValidIndex)
                 ledger.IndexRecoveryPending = false;
             if (ledger.IndexRecoveryPending)
             {
@@ -123,10 +123,7 @@ public partial class ImportStagingQueue
             }
 
             foreach (ImportBatchPayload batch in index.Batches)
-            {
-                if (!string.IsNullOrEmpty(batch.BatchId))
-                    activeIds.Add(batch.BatchId);
-            }
+                activeIds.Add(batch.BatchId);
             activeIds.UnionWith(ledger.ActiveLeases.Keys);
             return true;
         }
@@ -315,7 +312,6 @@ public partial class ImportStagingQueue
 
         var ready = new PendingImportsIndex { SchemaVersion = CurrentSchemaVersion };
         var invalidSnapshots = new Dictionary<string, ImportBatchPayload>(StringComparer.Ordinal);
-        bool pruneNullOrEmptyIds = false;
         string transientDiagnostic = "";
         foreach (ImportBatchPayload batch in snapshotBatches)
         {
@@ -349,18 +345,11 @@ public partial class ImportStagingQueue
             }
             else
             {
-                if (batch == null || string.IsNullOrEmpty(batch.BatchId))
-                {
-                    pruneNullOrEmptyIds = true;
-                }
-                else
-                {
-                    invalidSnapshots[batch.BatchId] = batch;
-                }
+                invalidSnapshots[batch.BatchId] = batch;
             }
         }
 
-        if (invalidSnapshots.Count > 0 || pruneNullOrEmptyIds)
+        if (invalidSnapshots.Count > 0)
         {
             lock (QueueLock)
             {
@@ -370,14 +359,12 @@ public partial class ImportStagingQueue
                     RootLedgerState ledger = GetRootLedgerUnsafe(stagingRoot);
                     int removed = latest.Batches.RemoveAll(b =>
                     {
-                        if (b == null || string.IsNullOrEmpty(b.BatchId))
-                            return pruneNullOrEmptyIds;
                         if (ledger.ActiveLeases.ContainsKey(b.BatchId))
                             return false;
                         if (!invalidSnapshots.TryGetValue(b.BatchId, out ImportBatchPayload? snap))
                             return false;
                         return b.TimestampUtcMs == snap.TimestampUtcMs
-                            && (b.Files?.Count ?? 0) == (snap.Files?.Count ?? 0);
+                            && b.Files.Count == snap.Files.Count;
                     });
                     if (removed > 0)
                     {

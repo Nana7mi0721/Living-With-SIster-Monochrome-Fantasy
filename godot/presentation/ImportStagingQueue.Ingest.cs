@@ -1038,8 +1038,29 @@ public partial class ImportStagingQueue
             yield return item;
     }
 
-    private static PendingImportsIndex ReadIndexUnsafe(string stagingRoot)
+    private static bool HasValidIndexStructure(PendingImportsIndex index)
     {
+        if (index.Batches == null || index.SchemaVersion is < 0 or > CurrentSchemaVersion)
+            return false;
+
+        var ids = new HashSet<string>(RootLedgers.Comparer);
+        foreach (ImportBatchPayload batch in index.Batches)
+        {
+            if (batch == null || !TryValidateBatchId(batch.BatchId, out string id, out _)
+                || id != batch.BatchId || !ids.Add(id)
+                || batch.Files is not { Count: > 0 and <= MaxFilesPerBatch }
+                || batch.Files.Exists(static file => file == null || string.IsNullOrWhiteSpace(file.StagingPath)))
+                return false;
+        }
+        return true;
+    }
+
+    private static PendingImportsIndex ReadIndexUnsafe(string stagingRoot) =>
+        ReadIndexUnsafe(stagingRoot, out _);
+
+    private static PendingImportsIndex ReadIndexUnsafe(string stagingRoot, out bool readValidIndex)
+    {
+        readValidIndex = false;
         string indexPath = Path.Combine(stagingRoot, IndexFileName);
         string raw;
         try
@@ -1059,9 +1080,10 @@ public partial class ImportStagingQueue
                     Batches = JsonSerializer.Deserialize(raw, PresentationJsonContext.Default.ListImportBatchPayload)!,
                 }
                 : JsonSerializer.Deserialize(raw, PresentationJsonContext.Default.PendingImportsIndex);
-            if (index?.Batches != null && !index.Batches.Exists(static batch => batch == null))
+            if (index != null && HasValidIndexStructure(index))
             {
-                if (index.SchemaVersion <= 0) index.SchemaVersion = CurrentSchemaVersion;
+                if (index.SchemaVersion == 0) index.SchemaVersion = CurrentSchemaVersion;
+                readValidIndex = true;
                 return index;
             }
         }

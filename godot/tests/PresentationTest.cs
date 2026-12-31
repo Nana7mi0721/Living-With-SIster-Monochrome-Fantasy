@@ -393,6 +393,7 @@ public partial class PresentationTest : Node
         TestImportAckDuringLeasedAppend();
         TestImportRecoveryDuringOrphanCleanup();
         TestPathRedactorAndMediaPakDimensionCap(bridge);
+        TestDeltaDecodeBudget();
         TestModVfsBridgeLockedConfigFallbacks();
 
         // 17. PathRedactor JSON/case-insensitive rules, LanPeerDiscovery TriggerScanNow+Stop stress,
@@ -1550,6 +1551,61 @@ public partial class PresentationTest : Node
         finally
         {
             try { Directory.Delete(pakDir, true); } catch (IOException) { }
+        }
+    }
+
+    private void TestDeltaDecodeBudget()
+    {
+        static byte[] Delta(string name, byte[] basis, byte[] patch, ushort width, ushort height, bool fullPatch)
+        {
+            byte[] path = Encoding.UTF8.GetBytes(name);
+            byte[] data = new byte[WolfDeltaHeader.HeaderSize + path.Length + patch.Length];
+            WolfDeltaHeader.Magic.CopyTo(data);
+            data[8] = WolfDeltaHeader.ModeMaskedPatchOverBase;
+            BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(10), (ushort)path.Length);
+            BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(12), width);
+            BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(14), height);
+            BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(20), fullPatch ? width : (ushort)1);
+            BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(22), fullPatch ? height : (ushort)1);
+            BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(24), MediaPakReader.Crc32(basis));
+            path.CopyTo(data, WolfDeltaHeader.HeaderSize);
+            patch.CopyTo(data, WolfDeltaHeader.HeaderSize + path.Length);
+            return data;
+        }
+
+        byte[] expected = [11, 22, 33, 255];
+        using var pixel = Image.CreateFromData(1, 1, false, Image.Format.Rgba8, expected);
+        byte[] png = pixel.SavePngToBuffer();
+        using var blank = Image.CreateFromData(1, 1, false, Image.Format.Rgba8, new byte[4]);
+        byte[] basis = blank.SavePngToBuffer();
+        byte[] large = Delta("base.png", basis, BuildPngIhdr(8192, 4095), 8192, 4095, true);
+        byte[] outer = Delta("large.png", large, png, 8192, 4095, false);
+        byte[] mismatch = Delta("base.png", basis, BuildPngIhdr(8192, 4096), 1, 1, false);
+        byte[] normal = Delta("base.png", basis, png, 1, 1, true);
+        string packPath = Path.Combine(_ownedSaveDir!, "decode-budget.pak");
+        WriteSyntheticMediaPak(packPath, [
+            ("base.png", basis, MediaPakReader.Crc32(basis)),
+            ("large.png", large, MediaPakReader.Crc32(large)),
+            ("outer.png", outer, MediaPakReader.Crc32(outer)),
+            ("mismatch.png", mismatch, MediaPakReader.Crc32(mismatch)),
+            ("normal.png", normal, MediaPakReader.Crc32(normal)),
+        ]);
+
+        using var mobile = new MediaPakReader(isMobile: true);
+        Check(mobile.Open(packPath), "Mobile delta budget fixture must open");
+        using var rejected = mobile.ReadImage("outer.png", out string? error);
+        Check(rejected == null && error?.Contains("decode memory budget") == true,
+            "The inner patch must exceed the chain budget before reaching the PNG decoder");
+        using var invalid = mobile.ReadImage("mismatch.png", out error);
+        Check(invalid == null && error?.Contains("patch size mismatch") == true,
+            "Patch headers must match the reserved dimensions before decoding");
+        using var uncached = new MediaPakReader(1, 0, 0);
+        Check(uncached.Open(packPath), "Uncached delta fixture must open");
+        foreach (var reader in new[] { mobile, mobile, uncached })
+        {
+            using var output = reader.ReadImage("normal.png", out error);
+            Check(error == null && output != null && output.GetData().SequenceEqual(expected),
+                "Cached and owned canvases must reconstruct masked pixels after a failed decode");
         }
     }
 

@@ -5,11 +5,14 @@ extends RefCounted
 const _SaveTransferArchive := preload("res://presentation_gd/SaveTransferArchive.gd")
 const _CrashFlightRecorder := preload("res://presentation_gd/CrashFlightRecorder.gd")
 const _Scripts := preload("res://presentation_gd/DeferredScripts.gd")
+const _LEGACY_TOKEN := 0
 
 # The Android importer outlives scenes. A late callback must never match a new scene's export.
 static var _export_token_mutex := Mutex.new()
 static var _export_sequence := 0
 static var _detached_exports: Dictionary = {}
+# Tokenless callbacks identify only the importer, even after the transfer panel closes.
+static var _legacy_exports: Dictionary = {}
 
 var _host_ref: WeakRef
 
@@ -31,8 +34,10 @@ static func is_ios_import_temp_path(file_path: String) -> bool:
 static func cleanup_temp_import_file(file_path: String) -> void:
 	if is_ios_import_temp_path(file_path):
 		_SaveTransferArchive.remove_dir_recursive(file_path.get_base_dir())
-	elif FileAccess.file_exists(file_path):
-		DirAccess.remove_absolute(file_path)
+	else:
+		_SaveTransferArchive.unregister_active_transfer_path(file_path)
+		if FileAccess.file_exists(file_path):
+			DirAccess.remove_absolute(file_path)
 
 
 func cleanup_ios_export_temp() -> void:
@@ -328,12 +333,18 @@ func refresh_android_export_options() -> void:
 			else "当前未启用完整导出插件，「系统分享」已隐藏，请点击「保存到手机目录」。"
 
 
+static func _remove_android_export_dir(dir_path: String) -> void:
+	if dir_path.is_empty():
+		return
+	_SaveTransferArchive.unregister_active_transfer_path(dir_path)
+	_SaveTransferArchive.remove_dir_recursive(dir_path)
+
+
 func cleanup_android_export_temp() -> void:
 	var h := _host()
-	if h == null or h._android_export_temp_dir.is_empty():
+	if h == null:
 		return
-	_SaveTransferArchive.unregister_active_transfer_path(h._android_export_temp_dir)
-	_SaveTransferArchive.remove_dir_recursive(h._android_export_temp_dir)
+	_remove_android_export_dir(h._android_export_temp_dir)
 	h._android_export_temp_dir = ""
 
 
@@ -341,26 +352,29 @@ func retire_active_android_export(token: int) -> void:
 	var h := _host()
 	if h == null:
 		return
-	if not h._android_export_temp_dir.is_empty():
+	if token > 0 and not h._android_export_temp_dir.is_empty():
 		var dir_path: String = h._android_export_temp_dir
 		h._android_retired_export_dirs.append(dir_path)
 		h._android_retired_export_tokens.append({"token": token, "dir": dir_path})
-		h._android_export_temp_dir = ""
+	h._android_export_temp_dir = ""
 	set_android_export_state(false, "save", 0)
 
 
 func detach_android_exports() -> void:
 	var h := _host()
-	if h == null or h._android_retired_export_tokens.is_empty():
-		return
 	var importer := get_android_importer()
-	if importer == null:
+	if h == null or importer == null:
 		return
 	var id := importer.get_instance_id()
+	var legacy := _take_legacy_export(importer)
+	if legacy.is_empty() and h._android_retired_export_tokens.is_empty():
+		return
 	if not _detached_exports.has(id):
 		_detached_exports[id] = {}
 		_set_detached_export_callbacks(importer, true)
 	var pending: Dictionary = _detached_exports[id]
+	if not legacy.is_empty():
+		pending[_LEGACY_TOKEN] = legacy["dir"]
 	for entry in h._android_retired_export_tokens:
 		pending[entry["token"]] = entry["dir"]
 	h._android_retired_export_tokens.clear()
@@ -368,10 +382,11 @@ func detach_android_exports() -> void:
 
 
 static func _set_detached_export_callbacks(importer: Object, enabled: bool) -> void:
-	var tokenized := android_plugin_can_connect(importer, "save_exported_with_token")
-	var callback := _finish_detached_export.bind(importer) if tokenized else _finish_detached_export.bind(-1, importer)
-	for signal_name in ["save_exported", "save_export_failed"]:
-		var event: String = signal_name + ("_with_token" if tokenized else "")
+	for event: String in ["save_exported", "save_export_failed", "save_exported_with_token", "save_export_failed_with_token"]:
+		if not android_plugin_can_connect(importer, event):
+			continue
+		var callback := _finish_detached_export.bind(importer) if event.ends_with("_with_token") \
+			else _finish_detached_export.bind(_LEGACY_TOKEN, importer)
 		if enabled:
 			importer.connect(event, callback)
 		else:
@@ -381,14 +396,13 @@ static func _set_detached_export_callbacks(importer: Object, enabled: bool) -> v
 static func _finish_detached_export(_message: String, token: int, importer: Object) -> void:
 	var id := importer.get_instance_id()
 	var pending: Dictionary = _detached_exports[id]
-	if token < 0:
-		token = pending.keys()[0]
+	if token <= 0:
+		token = _LEGACY_TOKEN
 	if not pending.has(token):
 		return
 	var dir_path: String = pending[token]
 	pending.erase(token)
-	_SaveTransferArchive.unregister_active_transfer_path(dir_path)
-	_SaveTransferArchive.remove_dir_recursive(dir_path)
+	_remove_android_export_dir(dir_path)
 	if pending.is_empty():
 		_set_detached_export_callbacks(importer, false)
 		_detached_exports.erase(id)
@@ -399,37 +413,21 @@ func cleanup_retired_android_export_dirs() -> void:
 	if h == null:
 		return
 	h._android_retired_export_tokens.clear()
-	while not h._android_retired_export_dirs.is_empty():
-		var dir_path: String = h._android_retired_export_dirs.pop_front()
-		if not dir_path.is_empty():
-			_SaveTransferArchive.unregister_active_transfer_path(dir_path)
-			_SaveTransferArchive.remove_dir_recursive(dir_path)
+	for dir_path in h._android_retired_export_dirs:
+		_remove_android_export_dir(dir_path)
+	h._android_retired_export_dirs.clear()
 
 
 func pop_retired_android_export_dir(expected_token: int = -1) -> String:
 	var h := _host()
-	if h == null:
+	if h == null or expected_token <= 0:
 		return ""
-	if expected_token >= 0:
-		for i in range(h._android_retired_export_tokens.size()):
-			var entry: Dictionary = h._android_retired_export_tokens[i]
-			if int(entry.get("token", -1)) == expected_token:
-				var match_dir := str(entry.get("dir", ""))
-				h._android_retired_export_tokens.remove_at(i)
-				var dir_idx: int = h._android_retired_export_dirs.find(match_dir)
-				if dir_idx >= 0:
-					h._android_retired_export_dirs.remove_at(dir_idx)
-				return match_dir
-		return ""
-	if not h._android_retired_export_tokens.is_empty():
-		var oldest: Dictionary = h._android_retired_export_tokens.pop_front()
-		var old_dir := str(oldest.get("dir", ""))
-		var old_idx: int = h._android_retired_export_dirs.find(old_dir)
-		if old_idx >= 0:
-			h._android_retired_export_dirs.remove_at(old_idx)
-		return old_dir
-	if not h._android_retired_export_dirs.is_empty():
-		return h._android_retired_export_dirs.pop_front()
+	for i in range(h._android_retired_export_tokens.size()):
+		var entry: Dictionary = h._android_retired_export_tokens[i]
+		if entry["token"] == expected_token:
+			h._android_retired_export_tokens.remove_at(i)
+			h._android_retired_export_dirs.erase(entry["dir"])
+			return entry["dir"]
 	return ""
 
 
@@ -438,8 +436,8 @@ func reject_if_android_export_busy() -> bool:
 	if h == null:
 		return false
 	var importer := get_android_importer()
-	var waiting_for_legacy := importer != null and _detached_exports.has(importer.get_instance_id()) \
-		and not android_plugin_can_connect(importer, "save_exported_with_token")
+	var id := importer.get_instance_id() if importer != null else 0
+	var waiting_for_legacy: bool = _legacy_exports.has(id) or _detached_exports.get(id, {}).has(_LEGACY_TOKEN)
 	if not waiting_for_legacy and not bool(android_export_state_snapshot().get("in_flight", false)):
 		return false
 	if h._transfer_status != null:
@@ -540,6 +538,21 @@ func next_android_export_token() -> int:
 	return token
 
 
+func _begin_android_export(importer: Object, token: int, kind: String, temp_dir: String = "") -> void:
+	if token == _LEGACY_TOKEN:
+		_legacy_exports[importer.get_instance_id()] = {"owner": get_instance_id(), "dir": temp_dir}
+	set_android_export_state(true, kind, token)
+
+
+func _take_legacy_export(importer: Object) -> Dictionary:
+	var id := importer.get_instance_id()
+	var legacy: Dictionary = _legacy_exports.get(id, {})
+	if legacy.get("owner") != get_instance_id():
+		return {}
+	_legacy_exports.erase(id)
+	return legacy
+
+
 func set_android_export_state(in_flight: bool, kind: String = "", token: int = -1) -> void:
 	var h := _host()
 	if h == null:
@@ -608,11 +621,11 @@ func execute_android_sharesheet_export() -> void:
 		return
 	connect_android_export_signals(android_importer)
 	var default_name: String = h._pending_android_export_name
-	var token := next_android_export_token()
+	var token := next_android_export_token() if use_tokenized else _LEGACY_TOKEN
 	var temp_path := prepare_android_export_temp_file(h._export_format_id, default_name, token)
 	if temp_path.is_empty():
 		return
-	set_android_export_state(true, "save", token)
+	_begin_android_export(android_importer, token, "save", h._android_export_temp_dir)
 	var dispatched := bool(android_importer.call("export_via_sharesheet_with_token", temp_path, default_name, "分享存档：%s" % default_name, token)) \
 		if use_tokenized \
 		else bool(android_importer.call("export_via_sharesheet", temp_path, default_name, "分享存档：%s" % default_name))
@@ -620,8 +633,7 @@ func execute_android_sharesheet_export() -> void:
 		if h._transfer_status != null:
 			h._transfer_status.text = "正在调起系统分享面板..."
 	else:
-		set_android_export_state(false, "save", 0)
-		cleanup_android_export_temp()
+		_finish_android_export(token)
 		if h._transfer_status != null:
 			h._transfer_status.text = "无法打开系统分享面板，请尝试「保存到手机目录」或「局域网扫码传档」。"
 
@@ -646,11 +658,11 @@ func execute_android_local_export() -> void:
 	var use_tokenized := android_plugin_supports_tokenized_export(android_importer, "export_to_local_storage_with_token")
 	if use_tokenized or android_plugin_can_call(android_importer, "export_to_local_storage"):
 		connect_android_export_signals(android_importer)
-		var token := next_android_export_token()
+		var token := next_android_export_token() if use_tokenized else _LEGACY_TOKEN
 		var temp_path := prepare_android_export_temp_file(h._export_format_id, default_name, token)
 		if temp_path.is_empty():
 			return
-		set_android_export_state(true, "save", token)
+		_begin_android_export(android_importer, token, "save", h._android_export_temp_dir)
 		var dispatched := bool(android_importer.call("export_to_local_storage_with_token", temp_path, default_name, token)) \
 			if use_tokenized \
 			else bool(android_importer.call("export_to_local_storage", temp_path, default_name))
@@ -658,8 +670,7 @@ func execute_android_local_export() -> void:
 			if h._transfer_status != null:
 				h._transfer_status.text = "请在系统文件管理器中选择保存目录..."
 		else:
-			set_android_export_state(false, "save", 0)
-			cleanup_android_export_temp()
+			_finish_android_export(token)
 			if h._transfer_status != null:
 				h._transfer_status.text = "无法调起系统目录保存，请尝试「局域网扫码传档」。"
 		return
@@ -706,14 +717,14 @@ func share_exported_file_locked(source_path: String, display_name: String, choos
 		if not use_tokenized and not android_plugin_can_call(android_importer, "export_via_sharesheet"):
 			return false
 		connect_android_export_signals(android_importer)
-		var token := next_android_export_token()
-		set_android_export_state(true, export_kind, token)
+		var token := next_android_export_token() if use_tokenized else _LEGACY_TOKEN
+		_begin_android_export(android_importer, token, export_kind)
 		var dispatched := bool(android_importer.call("export_via_sharesheet_with_token", source_path, display_name, chooser_title, token)) \
 			if use_tokenized \
 			else bool(android_importer.call("export_via_sharesheet", source_path, display_name, chooser_title))
 		if dispatched:
 			return true
-		set_android_export_state(false, "save", 0)
+		_finish_android_export(token)
 		return false
 	if h._is_ios_platform():
 		if reject_if_ios_picker_busy():
@@ -727,31 +738,37 @@ func share_exported_file_locked(source_path: String, display_name: String, choos
 	return false
 
 
+func _finish_android_export(callback_token: int) -> String:
+	var h := _host()
+	var snapshot := android_export_state_snapshot()
+	if callback_token <= 0:
+		var importer := get_android_importer()
+		if importer == null:
+			return ""
+		var legacy := _take_legacy_export(importer)
+		if legacy.is_empty():
+			return ""
+		_remove_android_export_dir(legacy["dir"])
+		if not snapshot["in_flight"] or snapshot["token"] != _LEGACY_TOKEN:
+			return ""
+		if h._android_export_temp_dir == legacy["dir"]:
+			h._android_export_temp_dir = ""
+	elif callback_token != snapshot["token"]:
+		_remove_android_export_dir(pop_retired_android_export_dir(callback_token))
+		return ""
+	else:
+		cleanup_android_export_temp()
+	set_android_export_state(false, "save", 0)
+	return snapshot["kind"]
+
+
 func handle_android_export_callback(succeeded: bool, message: String, callback_token: int) -> void:
 	var h := _host()
 	if h == null:
 		return
-	var snapshot := android_export_state_snapshot()
-	var active_in_flight := bool(snapshot.get("in_flight", false))
-	var active_token := int(snapshot.get("token", 0))
-	if callback_token > 0 and callback_token != active_token:
-		var stale_dir := pop_retired_android_export_dir(callback_token)
-		if not stale_dir.is_empty():
-			_SaveTransferArchive.unregister_active_transfer_path(stale_dir)
-			_SaveTransferArchive.remove_dir_recursive(stale_dir)
+	var kind := _finish_android_export(callback_token)
+	if kind.is_empty():
 		return
-	if callback_token < 0 and (not h._android_retired_export_tokens.is_empty() or not h._android_retired_export_dirs.is_empty()):
-		if active_in_flight and not h._android_export_temp_dir.is_empty():
-			var retired_dir := pop_retired_android_export_dir(-1)
-			if not retired_dir.is_empty():
-				_SaveTransferArchive.unregister_active_transfer_path(retired_dir)
-				_SaveTransferArchive.remove_dir_recursive(retired_dir)
-			return
-	var kind := str(snapshot.get("kind", "save"))
-	set_android_export_state(false, "save", 0)
-	cleanup_android_export_temp()
-	if callback_token < 0:
-		cleanup_retired_android_export_dirs()
 	if kind == "diagnostics":
 		h.show_toast("诊断日志已调起系统分享" if succeeded else "诊断日志已复制到剪贴板")
 		return

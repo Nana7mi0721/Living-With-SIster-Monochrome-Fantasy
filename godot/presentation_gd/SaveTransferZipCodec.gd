@@ -12,6 +12,8 @@ const SAVE_ARCHIVE_MAX_ENTRIES := 256
 const SAVE_ARCHIVE_MAX_ENTRY_BYTES := 32 * 1024 * 1024
 const SAVE_ARCHIVE_MAX_DEFLATE_COMP_SLACK := 65536
 const SAVE_ARCHIVE_MAX_DEFLATE_RATIO := 1032
+const ZIP_ENCRYPTION_FLAGS := 0x0001 | 0x0040 | 0x2000
+const ZIP_DESCRIPTOR_AND_UTF8_FLAGS := 0x0008 | 0x0800
 const URI_COPY_CHUNK_BYTES := 1024 * 1024
 const MAX_UI_ENTRY_NAME_LEN := 64
 
@@ -547,11 +549,11 @@ static func preflight_zip_central_directory(zip_path: String) -> Dictionary:
 		if name_len <= 0:
 			f.close()
 			return {"ok": false, "error": "ZIP 条目文件名为空"}
-		var raw_name := cd_buf.slice(pos + 46, pos + 46 + name_len)
-		if raw_name.has(0) or not is_valid_utf8(raw_name):
+		var raw_name_bytes := cd_buf.slice(pos + 46, pos + 46 + name_len)
+		if raw_name_bytes.has(0) or not is_valid_utf8(raw_name_bytes):
 			f.close()
 			return {"ok": false, "error": "ZIP 条目包含无效 UTF-8 文件名"}
-		var entry_name := raw_name.get_string_from_utf8()
+		var entry_name := raw_name_bytes.get_string_from_utf8()
 		var mode_type := (ext_attr >> 16) & 0xF000
 		if (host_os == 3 or host_os == 19 or mode_type == 0xA000) and mode_type == 0xA000:
 			f.close()
@@ -583,6 +585,17 @@ static func preflight_zip_central_directory(zip_path: String) -> Dictionary:
 					break
 				ex_pos = data_pos + hlen
 		pos = next_pos
+		pending_lfh_checks.append({
+			"entry_name": entry_name,
+			"raw_name_bytes": raw_name_bytes,
+			"flags": flags,
+			"comp_method": comp_method,
+			"crc32": cd_crc32,
+			"comp_size": comp_size,
+			"uncomp_size": uncomp_size,
+			"lfh_offset": lfh_offset,
+			"is_z64_entry": is_z64_entry,
+		})
 		if entry_name.ends_with("/"):
 			continue
 		if uncomp_size < 0 or uncomp_size > SAVE_ARCHIVE_MAX_ENTRY_BYTES:
@@ -593,26 +606,13 @@ static func preflight_zip_central_directory(zip_path: String) -> Dictionary:
 			f.close()
 			return {"ok": false, "error": "解压总大小超过 256 MiB 上限"}
 		entry_sizes[entry_name] = uncomp_size
-		var leaf_lower := entry_name.replace("\\", "/").get_file().to_lower()
-		# config.rpgsave is metadata-only and never decompressed.
-		if leaf_lower == "config.rpgsave":
-			continue
-		pending_lfh_checks.append({
-			"entry_name": entry_name,
-			"flags": flags,
-			"comp_method": comp_method,
-			"crc32": cd_crc32,
-			"comp_size": comp_size,
-			"uncomp_size": uncomp_size,
-			"lfh_offset": lfh_offset,
-			"is_z64_entry": is_z64_entry,
-		})
 	if pos != cd_buf.size():
 		f.close()
 		return {"ok": false, "error": "ZIP 中央目录存在异常尾随字节"}
 	var entry_ranges: Array[Dictionary] = []
 	for rec in pending_lfh_checks:
 		var entry_name: String = rec["entry_name"]
+		var raw_name_bytes: PackedByteArray = rec["raw_name_bytes"]
 		var flags: int = rec["flags"]
 		var comp_method: int = rec["comp_method"]
 		var cd_crc32: int = rec["crc32"]
@@ -620,29 +620,7 @@ static func preflight_zip_central_directory(zip_path: String) -> Dictionary:
 		var uncomp_size: int = rec["uncomp_size"]
 		var lfh_offset: int = rec["lfh_offset"]
 		var is_z64_entry: bool = bool(rec.get("is_z64_entry", false))
-		if (flags & 0x01) != 0:
-			f.close()
-			return {"ok": false, "error": "不支持加密的 ZIP 条目：%s" % truncate_ui_name(entry_name)}
-		if comp_method != 0 and comp_method != 8:
-			f.close()
-			return {"ok": false, "error": "不支持的 ZIP 压缩方式：%s" % truncate_ui_name(entry_name)}
-		if comp_size < 0 or comp_size > SAVE_ARCHIVE_MAX_BYTES:
-			f.close()
-			return {"ok": false, "error": "ZIP 条目压缩大小无效：%s" % truncate_ui_name(entry_name)}
-		if comp_method == 8:
-			if comp_size > SAVE_ARCHIVE_MAX_ENTRY_BYTES + SAVE_ARCHIVE_MAX_DEFLATE_COMP_SLACK:
-				f.close()
-				return {"ok": false, "error": "ZIP 条目压缩大小超出允许范围：%s" % truncate_ui_name(entry_name)}
-			if uncomp_size == 0 and comp_size > 2:
-				f.close()
-				return {"ok": false, "error": "检测到异常压缩条目：%s" % truncate_ui_name(entry_name)}
-			if uncomp_size > 0 and comp_size == 0:
-				f.close()
-				return {"ok": false, "error": "检测到异常压缩条目：%s" % truncate_ui_name(entry_name)}
-			if uncomp_size > 1024 and comp_size > 0 and uncomp_size > comp_size * SAVE_ARCHIVE_MAX_DEFLATE_RATIO:
-				f.close()
-				return {"ok": false, "error": "检测到异常压缩比 ZIP 炸弹：%s" % truncate_ui_name(entry_name)}
-		if lfh_offset < 0 or lfh_offset + 30 > cd_offset:
+		if lfh_offset < 0 or lfh_offset > cd_offset - 30:
 			f.close()
 			return {"ok": false, "error": "ZIP 本地文件头偏移无效：%s" % truncate_ui_name(entry_name)}
 		f.seek(lfh_offset)
@@ -660,13 +638,41 @@ static func preflight_zip_central_directory(zip_path: String) -> Dictionary:
 		if lfh_method != comp_method:
 			f.close()
 			return {"ok": false, "error": "ZIP 本地头与中央目录不一致：%s" % truncate_ui_name(entry_name)}
-		if (flags & 0x08) != (lfh_flags & 0x08):
+		if ((flags | lfh_flags) & ZIP_ENCRYPTION_FLAGS) != 0:
+			f.close()
+			return {"ok": false, "error": "不支持加密的 ZIP 条目：%s" % truncate_ui_name(entry_name)}
+		if ((flags ^ lfh_flags) & ZIP_DESCRIPTOR_AND_UTF8_FLAGS) != 0:
 			f.close()
 			return {"ok": false, "error": "ZIP 本地头与中央目录标志不一致：%s" % truncate_ui_name(entry_name)}
+		if comp_size < 0 or comp_size > SAVE_ARCHIVE_MAX_BYTES:
+			f.close()
+			return {"ok": false, "error": "ZIP 条目压缩大小无效：%s" % truncate_ui_name(entry_name)}
 		var data_offset := lfh_offset + 30 + lfh_name_len + lfh_extra_len
 		if data_offset > cd_offset or comp_size > cd_offset - data_offset:
 			f.close()
 			return {"ok": false, "error": "ZIP 条目数据越界：%s" % truncate_ui_name(entry_name)}
+		if lfh_name_len != raw_name_bytes.size() or f.get_buffer(lfh_name_len) != raw_name_bytes:
+			f.close()
+			return {"ok": false, "error": "ZIP 本地头与中央目录文件名不一致：%s" % truncate_ui_name(entry_name)}
+		# Directories and config.rpgsave require consistent headers but no decompression.
+		if entry_name.ends_with("/") or entry_name.replace("\\", "/").get_file().to_lower() == "config.rpgsave":
+			continue
+		if comp_method != 0 and comp_method != 8:
+			f.close()
+			return {"ok": false, "error": "不支持的 ZIP 压缩方式：%s" % truncate_ui_name(entry_name)}
+		if comp_method == 8:
+			if comp_size > SAVE_ARCHIVE_MAX_ENTRY_BYTES + SAVE_ARCHIVE_MAX_DEFLATE_COMP_SLACK:
+				f.close()
+				return {"ok": false, "error": "ZIP 条目压缩大小超出允许范围：%s" % truncate_ui_name(entry_name)}
+			if uncomp_size == 0 and comp_size > 2:
+				f.close()
+				return {"ok": false, "error": "检测到异常压缩条目：%s" % truncate_ui_name(entry_name)}
+			if uncomp_size > 0 and comp_size == 0:
+				f.close()
+				return {"ok": false, "error": "检测到异常压缩条目：%s" % truncate_ui_name(entry_name)}
+			if uncomp_size > 1024 and comp_size > 0 and uncomp_size > comp_size * SAVE_ARCHIVE_MAX_DEFLATE_RATIO:
+				f.close()
+				return {"ok": false, "error": "检测到异常压缩比 ZIP 炸弹：%s" % truncate_ui_name(entry_name)}
 		var entry_end := data_offset + comp_size
 		if (flags & 0x08) == 0:
 			if lfh_crc32 != cd_crc32:
