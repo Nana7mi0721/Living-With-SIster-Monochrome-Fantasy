@@ -6063,7 +6063,7 @@ func _test_bedroom_status_prefetch(script: GDScript, failures: Array[String]) ->
 		root._idle_prefetch_queue.clear()
 		root._prefetch_map_scene_textures(1005)
 		_next_idle_prefetch_frame(root)
-		var night := hour >= 22 or hour < 6
+		var night: bool = int(hour) >= 22 or int(hour) < 6
 		if root._idle_prefetch_queue != (night_textures + expected if night else expected):
 			failures.append("desktop must include status at every hour and night textures only at night (hour %d)" % hour)
 	probe.capacity = 4
@@ -6081,6 +6081,8 @@ func _test_bedroom_status_prefetch(script: GDScript, failures: Array[String]) ->
 	if not root._idle_prefetch_queue.is_empty() or not probe.requested.is_empty() or probe.uploads != Vector2i.ZERO:
 		failures.append("blocked mobile bedroom entry must defer both dispatch and upload")
 	root._app_paused = false
+	probe.budget_bytes = AssetDB.ANDROID_BUDGET_BYTES
+	probe.used_bytes = 21 * 1024 * 1024
 	probe.capacity = 0
 	for progress in [0, 6]:
 		root.vm.SetVar(44, progress)
@@ -6091,13 +6093,15 @@ func _test_bedroom_status_prefetch(script: GDScript, failures: Array[String]) ->
 			root._prefetch_map_scene_textures(1005)
 			_next_idle_prefetch_frame(root)
 			var queued: Array = root._idle_prefetch_queue
-			if queued != expected or queued.size() != 38 or queued.has("hscene/h_frame.png"):
-				failures.append("mobile bedroom must queue only %s and 37 skills at hour %d" % [expected[0], hour])
+			var night: bool = int(hour) >= 22 or int(hour) < 6
+			var want: Array = night_textures + expected if night else expected
+			if queued != want:
+				failures.append("mobile bedroom with budget headroom must match expected queue at hour %d" % hour)
 	if not probe.requested.is_empty() or probe.uploads != Vector2i(2, 2000):
 		failures.append("a full worker pool must allow bounded uploads without starting new decodes")
 	root._on_event_entered(239, false)
 	root._on_event_entered(239, false)
-	if root._idle_prefetch_queue != battle + expected or battle.size() > 8 or battle.front() != "cg/battle_bg1.png":
+	if root._idle_prefetch_queue != battle + night_textures + expected or battle.size() > 8 or battle.front() != "cg/battle_bg1.png":
 		failures.append("battle entry must prioritize one bounded batch before the battle flag changes")
 	root._prefetch_map_scene_textures(1006)
 	if root.stage._node_pool.warming:
@@ -6114,9 +6118,30 @@ func _test_bedroom_status_prefetch(script: GDScript, failures: Array[String]) ->
 		if not probe.requested.is_empty() or probe.uploads != Vector2i.ZERO:
 			failures.append("mobile first frame must leave decode and upload capacity to the restore")
 		_next_idle_prefetch_frame(root)
-		if probe.requested.slice(0, 4) != expected.slice(0, 4) or root._idle_prefetch_queue != expected.slice(4) \
+		var night: bool = int(hour) >= 22 or int(hour) < 6
+		var expected_dispatch: Array = first_frame if night else expected.slice(0, 4)
+		var expected_rest: Array = night_textures.slice(4) + expected if night else expected.slice(4)
+		if probe.requested.slice(0, 4) != expected_dispatch or root._idle_prefetch_queue != expected_rest \
 				or probe.uploads != Vector2i(2, 2000):
-			failures.append("stable mobile map must pump four status textures at hour %d" % hour)
+			failures.append("stable mobile map must pump four prioritized textures at hour %d" % hour)
+	probe.capacity = 0
+	root.vm.SetVar(4, 22)
+	probe.used_bytes = int(probe.budget_bytes * 0.70)
+	root._prefetch_map_scene_textures(1005)
+	_next_idle_prefetch_frame(root)
+	if root._idle_prefetch_queue != expected or root._idle_prefetch_queue.size() != 38 \
+			or root._idle_prefetch_queue.has("hscene/h_frame.png"):
+		failures.append("mobile night UI prefetch must skip when used_bytes reaches 70% budget")
+	probe.used_bytes = 0
+	probe.on_low_memory()
+	root._prefetch_map_scene_textures(1005)
+	_next_idle_prefetch_frame(root)
+	if root._idle_prefetch_queue != expected or root._idle_prefetch_queue.size() != 38 \
+			or root._idle_prefetch_queue.has("hscene/h_frame.png"):
+		failures.append("mobile night UI prefetch must skip while preload is suspended")
+	probe._preload_suspended_until_msec = 0
+	probe.used_bytes = 0
+	probe.budget_bytes = AssetDB.DEFAULT_BUDGET_BYTES
 	probe.capacity = 0
 	root.vm.SetVar(4, 17)
 	root.vm.SetVar(44, 0)
@@ -6971,6 +6996,37 @@ func _test_accumulator_flight_folding_and_android_memory_diagnostics(script: GDS
 	if not disk_txt.contains("同上再重复 2 次") or disk_txt.contains("secret_user"):
 		failures.append("flushed flight log must keep folded repeat suffix and redaction")
 
+	# 2b. Async heartbeat flush persists latest payload and cannot race past synchronous CLEAN_EXIT.
+	var async_dir := ProjectSettings.globalize_path("user://flight_async_test")
+	DirAccess.make_dir_recursive_absolute(async_dir)
+	var async_log := async_dir.path_join("flight_recorder.log")
+	var async_crash := async_dir.path_join("last_crash_flight.log")
+	var async_rec := _CrashFlightRecorder.new(async_log, async_crash)
+	async_rec.begin_session(false)
+	async_rec.record("HEARTBEAT", "seq=1", null, false)
+	async_rec.flush_to_disk_async()
+	async_rec.record("HEARTBEAT", "seq=2", null, false)
+	async_rec.flush_to_disk_async()
+	async_rec.wait_for_async_flush()
+	var async_disk := FileAccess.get_file_as_string(async_log)
+	if async_rec.flush_count() < 1 or not async_disk.contains("seq=2"):
+		failures.append("async flight flush must persist the latest heartbeat payload (count=%d)" % async_rec.flush_count())
+	for seq in range(3, 8):
+		async_rec.record("HEARTBEAT", "seq=%d" % seq, null, false)
+		async_rec.flush_to_disk_async()
+	async_rec.record_clean_exit(null)
+	var exit_disk := FileAccess.get_file_as_string(async_log)
+	if not exit_disk.strip_edges().ends_with("[CLEAN_EXIT] graceful"):
+		failures.append("synchronous CLEAN_EXIT must not be overwritten by async heartbeat flush")
+	var verify_clean := _CrashFlightRecorder.new(async_log, async_crash)
+	if verify_clean.begin_session(false):
+		failures.append("begin_session must treat async heartbeat + CLEAN_EXIT log as clean")
+	if FileAccess.file_exists(async_log):
+		DirAccess.remove_absolute(async_log)
+	if FileAccess.file_exists(async_crash):
+		DirAccess.remove_absolute(async_crash)
+	DirAccess.remove_absolute(async_dir)
+
 	# 3. Android on-demand getMemoryInfo, mobile heartbeat, low_memory_count, and dropped_steps diagnostics.
 	var root := Control.new()
 	root.set_script(script)
@@ -6993,6 +7049,8 @@ func _test_accumulator_flight_folding_and_android_memory_diagnostics(script: GDS
 	var diag: String = str(root.build_diagnostics_report())
 	if not diag.contains("dropped_steps=7") or not diag.contains("low_memory_count:1") or not diag.contains("android_memory=avail:2147483648"):
 		failures.append("build_diagnostics_report must include dropped_steps, low_memory_count, and android_memory")
+	if root.flight_recorder != null:
+		root.flight_recorder.wait_for_async_flush()
 	remove_child(root)
 	root.queue_free()
 

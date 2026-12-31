@@ -14,6 +14,7 @@ const SAVE_ARROW_FILES: Array[String] = ["<TRI-LEFT>", "<TRI-RIGHT>"]
 const UNCHANGED := -1000000
 
 var _scene_viewport: SubViewport
+var _last_redraw_frame: int = -1
 var visible_system_ui_slots: Dictionary = {}  # 12000..12599 slot -> true when rect.size.x > 0
 var trimmed_slots: Dictionary = {}            # number -> resolved_file
 var _packed_args: Array = []
@@ -131,19 +132,29 @@ static func apply_slot_transform(node: Control, pos: Vector2, size: Vector2, sca
 
 func setup_scene_pictures(scene: SubViewport, band_z: int) -> Control:
 	_scene_viewport = scene
+	_last_redraw_frame = -1
 	var band := Control.new()
 	band.z_index = band_z
 	scene.add_child(band)
 	band.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	# Insertions, removals (including clear and final erase), and paint order changes.
 	band.child_order_changed.connect(_request_scene_redraw)
-	scene.size_changed.connect(_request_scene_redraw)
+	scene.size_changed.connect(_on_scene_size_changed)
 	return band
+
+
+func _on_scene_size_changed() -> void:
+	_last_redraw_frame = -1
+	_request_scene_redraw()
 
 
 func _request_scene_redraw() -> void:
 	if not is_instance_valid(_scene_viewport):
 		return
+	var frame := Engine.get_process_frames()
+	if frame == _last_redraw_frame:
+		return
+	_last_redraw_frame = frame
 	_scene_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 	if OS.low_processor_usage_mode:
 		var canvas := _scene_viewport.get_parent() as CanvasItem
@@ -159,6 +170,7 @@ func mark_scene_dirty(number: int) -> void:
 func clear() -> void:
 	visible_system_ui_slots.clear()
 	trimmed_slots.clear()
+	_last_redraw_frame = -1
 
 
 func erase_slot(number: int) -> void:

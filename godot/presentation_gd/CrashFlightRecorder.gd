@@ -26,6 +26,20 @@ var _clean_exit_recorded: bool = false
 var _last_entry_key: String = ""
 var _last_entry_base: String = ""
 var _last_repeat_count: int = 0
+var _io_mutex := Mutex.new()
+var _async_task_id: int = -1
+var _worker_active: bool = false
+var _pending_async_path: String = ""
+var _pending_async_payload: String = ""
+var _has_pending_async: bool = false
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE:
+		if _async_task_id >= 0:
+			var tid := _async_task_id
+			_async_task_id = -1
+			WorkerThreadPool.wait_for_task_completion(tid)
 
 
 func _init(
@@ -317,6 +331,7 @@ static func _format_memory_summary(assets: Object) -> String:
 
 ## Inspect the prior session log at cold startup; snapshot unclean exits to last_crash_path.
 func begin_session(persist_snapshot: bool = true) -> bool:
+	wait_for_async_flush()
 	_start_msec = Time.get_ticks_msec()
 	_entries.clear()
 	_clean_exit_recorded = false
@@ -401,12 +416,87 @@ func record_clean_exit(assets: Object = null) -> void:
 	record(CLEAN_EXIT_TAG, "graceful", assets, true)
 
 
-func flush_to_disk() -> bool:
+func _resolve_log_path() -> String:
+	var clean := flight_log_path.strip_edges()
+	if clean.is_empty():
+		return ""
+	return ProjectSettings.globalize_path(clean) if clean.contains("://") else clean
+
+
+func wait_for_async_flush() -> void:
+	_io_mutex.lock()
+	var tid := _async_task_id
+	_async_task_id = -1
+	_io_mutex.unlock()
+	if tid >= 0:
+		WorkerThreadPool.wait_for_task_completion(tid)
+
+
+func _drain_async_flushes() -> void:
+	while true:
+		_io_mutex.lock()
+		if not _has_pending_async:
+			_worker_active = false
+			_io_mutex.unlock()
+			return
+		var target := _pending_async_path
+		var payload := _pending_async_payload
+		_has_pending_async = false
+		_pending_async_payload = ""
+		_io_mutex.unlock()
+		if _AtomicFiles.write_text_atomic(target, payload):
+			_io_mutex.lock()
+			_flush_count += 1
+			_io_mutex.unlock()
+
+
+func flush_to_disk_async() -> bool:
 	var payload := _cap_lines_to_bytes(_entries, MAX_FILE_BYTES)
-	if payload.is_empty():
+	var target_path := _resolve_log_path()
+	if payload.is_empty() or target_path.is_empty():
 		return false
-	if _AtomicFiles.write_text_atomic(flight_log_path, payload):
+	_io_mutex.lock()
+	_pending_async_path = target_path
+	_pending_async_payload = payload
+	_has_pending_async = true
+	if _worker_active:
+		_io_mutex.unlock()
+		return true
+	_worker_active = true
+	var old_id := _async_task_id
+	_async_task_id = -1
+	_io_mutex.unlock()
+	if old_id >= 0:
+		WorkerThreadPool.wait_for_task_completion(old_id)
+	var tid := WorkerThreadPool.add_task(_drain_async_flushes)
+	if tid < 0:
+		_io_mutex.lock()
+		_worker_active = false
+		_io_mutex.unlock()
+		return false
+	_io_mutex.lock()
+	_async_task_id = tid
+	_io_mutex.unlock()
+	return true
+
+
+func flush_to_disk() -> bool:
+	_io_mutex.lock()
+	_has_pending_async = false
+	_pending_async_payload = ""
+	var tid := _async_task_id
+	_async_task_id = -1
+	_io_mutex.unlock()
+	if tid >= 0:
+		WorkerThreadPool.wait_for_task_completion(tid)
+	var payload := _cap_lines_to_bytes(_entries, MAX_FILE_BYTES)
+	var target_path := _resolve_log_path()
+	if payload.is_empty() or target_path.is_empty():
+		return false
+	if _AtomicFiles.write_text_atomic(target_path, payload):
+		_io_mutex.lock()
 		_flush_count += 1
+		_io_mutex.unlock()
 		return true
 	return false
 
@@ -424,7 +514,10 @@ func last_unclean_exit_log() -> String:
 
 
 func flush_count() -> int:
-	return _flush_count
+	_io_mutex.lock()
+	var count := _flush_count
+	_io_mutex.unlock()
+	return count
 
 
 func format_diagnostics_lines() -> PackedStringArray:

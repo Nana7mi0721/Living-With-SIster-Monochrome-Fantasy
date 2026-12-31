@@ -59,7 +59,9 @@ func record_mobile_heartbeat(
 		format_android_memory_fragment(android_mem),
 	]
 	if flight_recorder != null:
-		return flight_recorder.record("HEARTBEAT", detail, assets, true)
+		var line := flight_recorder.record("HEARTBEAT", detail, assets, false)
+		flight_recorder.flush_to_disk_async()
+		return line
 	return detail
 
 

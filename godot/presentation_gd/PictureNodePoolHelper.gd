@@ -2,9 +2,9 @@ extends RefCounted
 
 const _Layout := preload("res://presentation_gd/PictureTextLayout.gd")
 const RASTER_TARGET := 48
-const TEXT_TARGET := 12
+const TEXT_TARGET := 48
 const RASTER_CAP := 64
-const TEXT_CAP := 20
+const TEXT_CAP := 64
 const SLOT_META := [&"resolved_file", &"split_columns", &"split_rows", &"pattern_atlas",
 	&"base_size", &"save_page_arrow", &"slot_id"]
 
@@ -26,7 +26,7 @@ func warm_step() -> void:
 	_last_frame = frame
 	for i in mini(4, RASTER_TARGET - raster.size()):
 		raster.append(_new_raster())
-	if text.size() < TEXT_TARGET:
+	for i in mini(4, TEXT_TARGET - text.size()):
 		text.append(_new_text())
 	arm()
 

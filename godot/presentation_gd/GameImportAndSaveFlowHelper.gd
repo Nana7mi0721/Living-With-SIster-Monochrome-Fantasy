@@ -338,7 +338,7 @@ func defer_map_prefetch(map_id: int) -> void:
 	map_ready_frame = -1
 
 
-func begin_stable_map(assets: AssetDB, vm: VmController, stage: PictureStage, mobile: bool) -> void:
+func begin_stable_map(assets: AssetDB, vm: VmController, stage: PictureStage, _mobile: bool) -> void:
 	var map_id := pending_map_id
 	pending_map_id = -1
 	if map_id == 1005:
@@ -350,7 +350,9 @@ func begin_stable_map(assets: AssetDB, vm: VmController, stage: PictureStage, mo
 	if map_id != 1005:
 		return
 	var hour := int(vm.GetVar(4)) if vm != null else -1
-	if not mobile and (hour >= 22 or (hour >= 0 and hour < 6)):
+	var allow_night_prefetch := assets != null and not assets.is_preload_suspended() \
+		and assets.budget_bytes > 0 and assets.used_bytes < int(assets.budget_bytes * 0.70)
+	if allow_night_prefetch and (hour >= 22 or (hour >= 0 and hour < 6)):
 		for night_tex in NIGHT_UI_PREFETCH_CANDIDATES:
 			_queue_idle_texture(assets, night_tex)
 	var panel := "Picture/status_02.png" if vm != null and vm.GetVar(44) >= 1 else "Picture/status_01.png"

@@ -863,7 +863,7 @@ func run_suite() -> bool:
 	_test_packed_static_redraws(stage)
 	_test_picture_state_snapshot(stage)
 	_test_deferred_band_sorting()
-	_test_mobile_scene_redraws(assets)
+	await _test_mobile_scene_redraws(assets)
 	await _test_bedroom_picture_pool(assets)
 	_test_picture_dump_redaction()
 	_test_malformed_effect_arrays_guarded(stage)
@@ -943,7 +943,7 @@ func _test_bedroom_picture_pool(assets: AssetDB) -> void:
 		await get_tree().process_frame
 		stage.tick()
 		stage.tick()
-		check(pool.raster.size() == step * 4 and pool.text.size() == step, "one bounded warm step per frame")
+		check(pool.raster.size() == step * 4 and pool.text.size() == step * 4, "one bounded warm step per frame")
 		check(not stage.has_active_animations() and not stage.needs_continuous_visual_redraw()
 			and scene.render_target_update_mode == SubViewport.UPDATE_DISABLED, "warming leaves the scene asleep")
 	check(not pool.warming and stage.picture_count() == 0, "warm holders stay off both picture bands")
@@ -962,7 +962,7 @@ func _test_bedroom_picture_pool(assets: AssetDB) -> void:
 		var node := stage.draw_picture(6100 + i, 0, "", "label %d" % i, args, 1, 2, [], flags)
 		check(ids.get(node.get_instance_id()) == node.get_child(0).get_instance_id(), "text reuses both nodes")
 	stage.set_defer_render(false)
-	check(pool.raster.size() == 8 and pool.text.is_empty() and not pool.warming, "display consumes the warm reserve")
+	check(pool.raster.size() == 8 and pool.text.size() == 36 and not pool.warming, "display consumes the warm reserve")
 	var overlay := stage.layer(PictureStage.LAYER_SCENE_PICTURE)
 	for i in 52:
 		var number := 280 + i if i < 40 else 6100 + i - 40
@@ -992,7 +992,7 @@ func _test_bedroom_picture_pool(assets: AssetDB) -> void:
 	plain.self_modulate = Color.BLUE
 	plain.set_meta("save_page_arrow", true)
 	stage.clear_pictures()
-	check(pool.raster.size() == 48 and pool.text.size() == 12, "clear returns every pooled slot")
+	check(pool.raster.size() == 48 and pool.text.size() == 48, "clear returns every pooled slot")
 	for holder in pool.raster + pool.text:
 		check(holder.get_parent() == null and holder.visible and holder.material == null
 			and holder.modulate == Color.WHITE and holder.self_modulate == Color.WHITE and holder.z_index == 0
@@ -1019,12 +1019,12 @@ func _test_bedroom_picture_pool(assets: AssetDB) -> void:
 	stage.clear_pictures()
 	for i in 65:
 		stage.draw_picture(300 + i, 0, file, "", [0, 1, 1, 1, 255, 0, 0, 100], 0, 0)
-	for i in 21:
+	for i in 65:
 		stage.draw_picture(400 + i, 0, "", "text", [0, 1, 1, 1, 255, 0, 0, 100], 0, 2)
-	var overflow := [stage.picture_node(364).get_instance_id(), stage.picture_node(420).get_instance_id()]
+	var overflow := [stage.picture_node(364).get_instance_id(), stage.picture_node(464).get_instance_id()]
 	stage.clear_pictures()
 	await get_tree().process_frame
-	check(pool.raster.size() == 64 and pool.text.size() == 20
+	check(pool.raster.size() == 64 and pool.text.size() == 64
 		and not is_instance_id_valid(overflow[0]) and not is_instance_id_valid(overflow[1]), "excess holders are freed")
 	stage.free()
 	for id in ids:
@@ -1220,6 +1220,9 @@ func _check_scene_frame(scene: SubViewport, label: String, dirty: bool = true) -
 	check(scene.render_target_update_mode == expected, label)
 	# Simulate the renderer consuming the request, including under the headless driver.
 	scene.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	var stage := scene.get_parent() as PictureStage
+	if stage != null:
+		stage._slot_trim._last_redraw_frame = -1
 
 
 func _check_scene_ticks(stage: PictureStage, scene: SubViewport, frames: int, label: String, interval: int = 1) -> void:
@@ -1383,6 +1386,33 @@ func _test_mobile_scene_redraws(assets: AssetDB) -> void:
 		"low-power scene slot redraw runs while the viewport is already armed")
 	OS.low_processor_usage_mode = previous_low_processor_usage_mode
 	_check_scene_frame(scene, "low-power scene slot redraw requests a frame")
+	await get_tree().process_frame
+	var f1 := Engine.get_process_frames()
+	scene.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	stage._slot_trim._last_redraw_frame = -1
+	stage._slot_trim.mark_scene_dirty(10)
+	check(scene.render_target_update_mode == SubViewport.UPDATE_ONCE and stage._slot_trim._last_redraw_frame == f1,
+		"first scene redraw request on a frame arms UPDATE_ONCE")
+	scene.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	stage._slot_trim.mark_scene_dirty(11)
+	stage.scene_pictures.emit_signal("child_order_changed")
+	check(scene.render_target_update_mode == SubViewport.UPDATE_DISABLED,
+		"repeated scene redraw requests on the same frame are deduplicated")
+	scene.size = Vector2i(512, 288)
+	check(scene.render_target_update_mode == SubViewport.UPDATE_ONCE,
+		"scene resize resets same-frame dedup and re-arms UPDATE_ONCE")
+	scene.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	stage._slot_trim.clear()
+	stage._slot_trim.mark_scene_dirty(10)
+	check(scene.render_target_update_mode == SubViewport.UPDATE_ONCE,
+		"slot trim clear resets same-frame dedup and re-arms UPDATE_ONCE")
+	await get_tree().process_frame
+	var f2 := Engine.get_process_frames()
+	check(f2 > f1, "process_frame advances frame counter")
+	scene.render_target_update_mode = SubViewport.UPDATE_ONCE
+	stage._slot_trim.mark_scene_dirty(10)
+	check(stage._slot_trim._last_redraw_frame == f2 and scene.render_target_update_mode == SubViewport.UPDATE_ONCE,
+		"next frame re-arms redraw even when UPDATE_ONCE remains set")
 	stage.free()
 
 
