@@ -128,6 +128,8 @@ class AstcPackingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()):
             root = Path(tmp)
             encoder = str(root / "mock encoder.exe")
+            tpl = root / "android_release.apk"
+            tpl.write_bytes(b"tpl")
             args = android_packager.parse_args(["--android-astc", "--astcenc", encoder])
             with patch.object(media.shutil, "which", return_value=None):
                 self.assertEqual(android_packager.package_android(args, root), 2)
@@ -137,6 +139,7 @@ class AstcPackingTests(unittest.TestCase):
                 patch.object(media.shutil, "which", return_value=encoder),
                 patch.object(android_packager, "resolve_godot_bin", return_value="godot"),
                 patch.object(android_packager, "resolve_dotnet_bin", return_value="dotnet"),
+                patch.object(android_packager, "resolve_custom_template", return_value=tpl),
                 patch.object(android_packager, "resolve_font_path", return_value=None),
                 patch.object(android_packager, "make_dotnet_env", return_value={}),
                 patch.object(android_packager, "build_media_overlay"),

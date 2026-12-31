@@ -259,17 +259,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--ks-pass",
         default=None,
-        help="Keystore password (prefer LWSMF_ANDROID_KS_PASS env var; required unless --debug-keystore is set)",
+        help="Disabled for CLI; prefer LWSMF_ANDROID_KS_PASS env var or LWSMF_KS_PASS_FILE",
     )
     parser.add_argument(
         "--key-pass",
         default=None,
         help="Private-key password (prefer LWSMF_ANDROID_KEY_PASS env var; default: same as keystore password)",
-    )
-    parser.add_argument(
-        "--debug-keystore",
-        action="store_true",
-        help="Allow default Android debug keystore password ('android') when password is unset",
     )
     parser.add_argument("--java", default=None)
     parser.add_argument("--android-sdk", type=Path, default=None)
@@ -290,30 +285,19 @@ def main(argv: list[str] | None = None) -> int:
                 fail(f"{env_name} file permissions too broad ({oct(mode)}); require 0600")
         return secret_path.read_text(encoding="utf-8").rstrip("\r\n")
 
-    if not args.debug_keystore and (args.ks_pass is not None or args.key_pass is not None):
-        fail("--ks-pass / --key-pass CLI flags are disabled without --debug-keystore; use LWSMF_KS_PASS / LWSMF_ANDROID_KS_PASS or *_FILE")
+    if args.ks_pass is not None or args.key_pass is not None:
+        fail("--ks-pass / --key-pass CLI flags are disabled; use LWSMF_KS_PASS / LWSMF_ANDROID_KS_PASS or *_FILE")
     ks_pass = (
-        args.ks_pass
-        if args.ks_pass is not None
-        else (
-            os.environ.get("LWSMF_KS_PASS")
-            or os.environ.get("LWSMF_ANDROID_KS_PASS")
-            or _read_secret_file("LWSMF_KS_PASS_FILE")
-        )
+        os.environ.get("LWSMF_KS_PASS")
+        or os.environ.get("LWSMF_ANDROID_KS_PASS")
+        or _read_secret_file("LWSMF_KS_PASS_FILE")
     )
     if not ks_pass:
-        if args.debug_keystore:
-            ks_pass = "android"
-        else:
-            fail("keystore password is required; set LWSMF_KS_PASS / LWSMF_ANDROID_KS_PASS or pass --debug-keystore for debug signing")
+        fail("keystore password is required; set LWSMF_KS_PASS or LWSMF_ANDROID_KS_PASS")
     key_pass = (
-        args.key_pass
-        if args.key_pass is not None
-        else (
-            os.environ.get("LWSMF_KEY_PASS")
-            or os.environ.get("LWSMF_ANDROID_KEY_PASS")
-            or _read_secret_file("LWSMF_KEY_PASS_FILE")
-        )
+        os.environ.get("LWSMF_KEY_PASS")
+        or os.environ.get("LWSMF_ANDROID_KEY_PASS")
+        or _read_secret_file("LWSMF_KEY_PASS_FILE")
     )
     if key_pass == "":
         key_pass = None

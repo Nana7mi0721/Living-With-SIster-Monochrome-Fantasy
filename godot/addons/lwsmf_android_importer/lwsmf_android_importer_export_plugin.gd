@@ -2,7 +2,6 @@
 extends EditorPlugin
 
 const PLUGIN_NAME := "LwsmfAndroidImporter"
-const AAR_DEBUG_PATH := "res://addons/lwsmf_android_importer/bin/debug/lwsmf_android_importer-debug.aar"
 const AAR_RELEASE_PATH := "res://addons/lwsmf_android_importer/bin/release/lwsmf_android_importer-release.aar"
 const CORE_KTX_DEPENDENCY := "androidx.core:core-ktx:1.15.0"
 
@@ -30,14 +29,11 @@ class _LwsmfAndroidExportPlugin extends EditorExportPlugin:
 	func _get_android_libraries(platform: EditorExportPlatform, debug: bool) -> PackedStringArray:
 		if not (platform is EditorExportPlatformAndroid):
 			return PackedStringArray()
-		var primary := AAR_DEBUG_PATH if debug else AAR_RELEASE_PATH
-		if FileAccess.file_exists(primary):
-			return PackedStringArray([primary])
-		var fallback := AAR_RELEASE_PATH if debug else AAR_DEBUG_PATH
-		if FileAccess.file_exists(fallback):
-			push_warning("LwsmfAndroidImporter: %s not found, falling back to %s" % [primary, fallback])
-			return PackedStringArray([fallback])
-		push_warning("LwsmfAndroidImporter: prebuilt AAR not found at %s; run tools/package_android.sh --gradle-build to compile it." % primary)
+		if debug:
+			push_warning("LwsmfAndroidImporter: debug export is unsupported; use a Release export.")
+		if FileAccess.file_exists(AAR_RELEASE_PATH):
+			return PackedStringArray([AAR_RELEASE_PATH])
+		push_warning("LwsmfAndroidImporter: prebuilt AAR not found at %s; run python tools/release/android_packager.py --build-android-plugin to compile it." % AAR_RELEASE_PATH)
 		return PackedStringArray()
 
 	func _get_android_dependencies(platform: EditorExportPlatform, _debug: bool) -> PackedStringArray:

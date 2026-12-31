@@ -236,6 +236,13 @@ class ReleaseTuiInputAndPlanTest(unittest.TestCase):
         stack.enter_context(mock.patch.dict(os.environ, {"LWSMF_ANDROID_KS_PASS": "", "LWSMF_ANDROID_KEY_PASS": ""}))
         stack.enter_context(mock.patch.object(release_tui, "HAS_RICH", False))
         self.out = stack.enter_context(mock.patch.object(sys, "stdout", io.StringIO()))
+        self.default_cfg = release_tui.ReleaseConfig(
+            version="0.1.2",
+            android_keystore=str(self.template),
+            android_ks_user="releasealias",
+            android_ks_pass="pw",
+        )
+        stack.enter_context(mock.patch.object(release_tui, "load_config", return_value=self.default_cfg))
         self.collect = stack.enter_context(mock.patch.object(release_tui, "collect_environment", return_value=self.env))
         for method in ("clear", "render_dashboard", "render_menu"):
             stack.enter_context(mock.patch.object(release_tui.UI, method))
@@ -309,7 +316,7 @@ class ReleaseTuiInputAndPlanTest(unittest.TestCase):
             with self.subTest(answers=answers), mock.patch.object(sys, "stdin", io.StringIO(answers)):
                 rc = release_tui.main([
                     "--build", "android,ios", "--trigger-templates", "--ios-ci-fetch", "--verify",
-                    "--android-mode", "release", "--android-keystore", str(self.template),
+                    "--android-keystore", str(self.template),
                 ])
                 self.assertEqual(rc, 130)
                 self.assertIn("已取消。", self.out.getvalue())
@@ -422,8 +429,49 @@ class ReleaseTuiInputAndPlanTest(unittest.TestCase):
                 self.collect.assert_not_called()
                 self.assert_no_actions()
 
-
 class ReleaseTuiUpgradeTest(unittest.TestCase):
+    def test_dashboard_and_android_preflight_agree_when_keytool_missing(self) -> None:
+        template = Path("template.apk")
+        env_info: dict = {
+            "git": {"branch": "master", "commit": "abc1234", "dirty": 0},
+            "godot": "godot", "dotnet_win": "dotnet", "dotnet_android": "dotnet",
+            "android_sdk": "sdk", "java": "java", "keytool": None,
+            "iscc": "iscc", "chinese_isl": "zh.isl", "debug_keystore": True,
+            "custom_templates": {"windows": template, "android": template, "ios": template},
+            "media_pak": {"exists": True, "bytes": 1024, "error": ""},
+            "publish_missing": [], "publish_dir": ".", "publish_present": [],
+            "ios_icon_path": None, "custom_android_source": template,
+            "game_data_ok": True, "android_game_data_ok": True, "projects_ok": True,
+            "templates_dir": ".", "github_repo": "o/r", "github_branch": "master",
+            "github_token_sources": ["env"], "version": "0.1.2",
+        }
+        rows: list[tuple[str, str, str]] = []
+        table = mock.MagicMock()
+        table.add_row.side_effect = lambda label, status, detail: rows.append((label, str(status), str(detail)))
+        with (
+            mock.patch.object(release_tui, "HAS_RICH", True),
+            mock.patch.object(release_tui, "Table", return_value=table),
+            mock.patch.object(release_tui, "Panel", return_value="panel"),
+        ):
+            ui = release_tui.UI()
+            ui.render_dashboard(release_tui.ReleaseConfig(), env_info)
+        env_row = next(r for r in rows if r[0] == "本机环境")
+        self.assertIn("MISSING", env_row[1])
+        self.assertIn("JDK", env_row[2])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            pak = t / "media.pak"
+            ks = t / "release.keystore"
+            ks.write_bytes(b"ks")
+            pak.write_bytes(b"pak")
+            env_info["custom_templates"]["android"] = t / "android_release.apk"
+            env_info["custom_templates"]["android"].write_bytes(b"tpl")
+            cfg = release_tui.ReleaseConfig(android_keystore=str(ks), android_ks_pass="pw", media_pak=str(pak))
+            env_info["media_pak"] = {"exists": True, "bytes": 3, "error": ""}
+            blockers = release_tui.validate_target_readiness("android", cfg, env_info)
+        self.assertTrue(any("未检测到 JDK (java/keytool)" in b for b in blockers))
+
     def test_version_validation_mutex_and_atomic_save(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -566,7 +614,15 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             # keep_going=True runs second target even when first fails.
             prebuilt_pak = root / "prebuilt.pak"
             prebuilt_pak.write_bytes(b"pak")
-            cfg_kg = release_tui.ReleaseConfig(version="0.2.0", media_pak=str(prebuilt_pak), ios_engine_ipa=str(ipa))
+            ks_file = root / "release.keystore"
+            ks_file.write_bytes(b"ks")
+            cfg_kg = release_tui.ReleaseConfig(
+                version="0.2.0",
+                media_pak=str(prebuilt_pak),
+                ios_engine_ipa=str(ipa),
+                android_keystore=str(ks_file),
+                android_ks_pass="pw",
+            )
             fake_env_ok = dict(fake_env)
             fake_env_ok["publish_missing"] = []
             fake_env_ok["ios_icon_path"] = ipa
@@ -827,13 +883,16 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                 "common_events": [{"id": 9, "title": "Start", "slots": [{"op": 0}]}],
                 "maps": [{"id": 1, "file": "Map001.mps", "name": "Map", "width": 10, "height": 12}],
             })
-            cfg = release_tui.ReleaseConfig(version="0.1.0", android_mode="debug")
+            ks_file = root / "release.keystore"
+            ks_file.write_bytes(b"ks")
+            cfg = release_tui.ReleaseConfig(version="0.1.0", android_keystore=str(ks_file), android_ks_pass="pw")
             for payload, ready in ((data, True), (data[:10], False), (data[:-1], False), (b"X" + data[1:], False)):
                 with self.subTest(length=len(payload)):
                     (gd / "programs.lwsbin").write_bytes(payload)
                     env = release_tui.collect_environment(root, for_plan=True)
                     env.update(projects_ok=True, media_pak={"exists": True, "error": ""}, godot="godot",
-                               templates_dir=root, java="java", keytool="keytool", android_sdk=root)
+                               templates_dir=root, java="java", keytool="keytool", android_sdk=root,
+                               publish_missing=[], publish_dir=root, custom_templates={"windows": None, "android": ks_file, "ios": None})
                     self.assertFalse(env["game_data_ok"])
                     blockers = release_tui.validate_target_readiness("android", cfg, env)
                     if ready:
@@ -841,7 +900,7 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                     else:
                         self.assertTrue(any("programs.lwsbin" in item for item in blockers), blockers)
 
-    def test_android_debug_vs_release_icon_policy_and_apk_png_support(self) -> None:
+    def test_android_release_icon_policy_and_apk_png_support(self) -> None:
         from PIL import Image
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -880,39 +939,46 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                 "github_token_sources": [],
             }
 
-            debug_cfg = release_tui.ReleaseConfig(version="0.1.0", android_mode="debug", allow_placeholder_icons=False)
-            self.assertEqual(release_tui.validate_target_readiness("android", debug_cfg, fake_env), [])
-            _, _, debug_warns = release_tui.build_platform_plan("android", debug_cfg, fake_env, root)
-            self.assertTrue(any("icon_mobile.jpg" in w for w in debug_warns))
-
-            no_official_env = {**fake_env, "templates_dir": None}
-            debug_no_official = release_tui.validate_target_readiness("android", debug_cfg, no_official_env)
-            self.assertTrue(any("官方导出模板目录" in blocker for blocker in debug_no_official))
-
-            custom_src_env = {**fake_env, "templates_dir": None, "custom_android_source": root / "android_source.zip"}
-            self.assertEqual(release_tui.validate_target_readiness("android", debug_cfg, custom_src_env), [])
-
-            ui = release_tui.UI()
-            with (
-                mock.patch.object(release_tui, "collect_environment", return_value=fake_env),
-                mock.patch.object(release_tui, "run_streaming_command", return_value=(0, 0.1)) as run_mock,
-                mock.patch.object(ui, "print"),
-            ):
-                rc_dbg = release_tui.execute_targets(["android"], debug_cfg, root, ui, auto_yes=True)
-            self.assertEqual(rc_dbg, 0)
-            self.assertEqual(run_mock.call_count, 1)
-
             ks = root / "rel.keystore"
             ks.write_bytes(b"ks")
             rel_cfg = release_tui.ReleaseConfig(
                 version="0.1.0",
-                android_mode="release",
                 android_keystore=str(ks),
                 android_ks_pass="pw",
                 allow_placeholder_icons=False,
             )
             rel_blockers = release_tui.validate_target_readiness("android", rel_cfg, fake_env)
             self.assertTrue(any("icon_mobile.jpg" in b for b in rel_blockers))
+
+            with_icon_env = {**fake_env, "publish_missing": [], "ios_icon_path": fake_env["ios_icon_path"] or "icon_mobile.jpg"}
+            self.assertEqual(release_tui.validate_target_readiness("android", rel_cfg, with_icon_env), [])
+            and_cmd, and_env, warns = release_tui.build_platform_plan("android", rel_cfg, with_icon_env, root)
+            self.assertIn("--release", and_cmd)
+            self.assertIn("--template", and_cmd)
+            self.assertNotIn("--debug", and_cmd)
+            self.assertNotIn("--ks-pass", and_cmd)
+            self.assertEqual(and_env["LWSMF_ANDROID_KS_PASS"], "pw")
+            self.assertEqual(warns, [])
+
+            custom_tpl_cfg = release_tui.ReleaseConfig(
+                version="0.1.0",
+                android_keystore=str(ks),
+                android_ks_pass="pw",
+                allow_placeholder_icons=True,
+            )
+            self.assertEqual(release_tui.validate_target_readiness("android", custom_tpl_cfg, fake_env), [])
+            ui = release_tui.UI()
+            with (
+                mock.patch.object(release_tui, "collect_environment", return_value=fake_env),
+                mock.patch.object(release_tui, "run_streaming_command", return_value=(0, 0.1)) as run_mock,
+                mock.patch.object(ui, "print"),
+            ):
+                rc_rel = release_tui.execute_targets(["android"], custom_tpl_cfg, root, ui, auto_yes=True)
+            self.assertEqual(rc_rel, 0)
+            self.assertEqual(run_mock.call_count, 1)
+
+            no_tpl_env = {**fake_env, "custom_templates": {"windows": None, "android": None, "ios": None}}
+            self.assertTrue(any("定制" in b for b in release_tui.validate_target_readiness("android", custom_tpl_cfg, no_tpl_env)))
 
             # verify_android_apk_icons accepts both .png and .webp adaptive icons.
             for ext in ("png", "webp"):
@@ -977,7 +1043,6 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             # Missing keystore is a structural blocker: never ask for a password first.
             cfg_missing_ks = release_tui.ReleaseConfig(
                 version="0.1.2",
-                android_mode="release",
                 allow_placeholder_icons=True,
             )
             printed: list[str] = []
@@ -999,7 +1064,6 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             keystore.write_bytes(b"ks")
             cfg_no_pass = release_tui.ReleaseConfig(
                 version="0.1.2",
-                android_mode="release",
                 android_keystore=str(keystore),
                 allow_placeholder_icons=True,
             )
@@ -1032,7 +1096,6 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             dbg_ks.write_bytes(b"ks")
             cfg_dbg_ks = release_tui.ReleaseConfig(
                 version="0.1.2",
-                android_mode="release",
                 android_keystore=str(dbg_ks),
                 android_ks_user="androiddebugkey",
                 allow_placeholder_icons=True,
@@ -1053,7 +1116,9 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
             self.assertEqual(rc_dbg_ks, 0)
             dbg_secret_mock.assert_not_called()
             dbg_run_mock.assert_called_once()
-            self.assertNotIn("LWSMF_ANDROID_KS_PASS", dbg_run_mock.call_args.args[1])
+            dbg_env = dbg_run_mock.call_args.args[1]
+            self.assertEqual(dbg_env.get("LWSMF_ANDROID_KS_PASS"), "android")
+            self.assertEqual(dbg_env.get("LWSMF_ANDROID_KEY_PASS"), "android")
 
     def test_win32_masked_secret_echoes_asterisks_and_ignores_special_keys(self) -> None:
         stream = io.StringIO()
@@ -1067,16 +1132,19 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
         with self.assertRaises(EOFError):
             release_tui._read_masked_secret_win32("p: ", lambda: "\x1a", io.StringIO())
 
-    def test_android_signing_menu_never_persists_release_without_keystore(self) -> None:
+    def test_android_signing_menu_updates_keystore_without_persisting_passwords(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             env_info = {"ios_engine_ipas": []}
             ui = release_tui.UI()
 
-            # Switching from debug to release with a blank path must leave debug intact.
+            ks = root / "release.jks"
+            ks.write_bytes(b"ks")
+
+            # Configuring a release keystore stores path/alias only, never the password on disk.
             with (
-                mock.patch.object(release_tui, "prompt_text", side_effect=["3", "", "0"]),
-                mock.patch.object(release_tui, "prompt_secret") as secret_mock,
+                mock.patch.object(release_tui, "prompt_text", side_effect=["3", str(ks), "releasealias", "0"]),
+                mock.patch.object(release_tui, "prompt_secret", side_effect=["mem-ks-pass", "mem-key-pass"]) as secret_mock,
                 mock.patch.object(release_tui, "save_config") as save_mock,
                 mock.patch.object(ui, "print"),
             ):
@@ -1085,31 +1153,38 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                     env_info,
                     ui,
                 )
-            self.assertEqual(cfg_blank.android_mode, "debug")
-            secret_mock.assert_not_called()
-            self.assertEqual(save_mock.call_count, 1)
-            self.assertEqual(save_mock.call_args.args[0].android_mode, "debug")
+            self.assertEqual(cfg_blank.android_keystore, str(ks))
+            self.assertEqual(cfg_blank.android_ks_user, "releasealias")
+            self.assertEqual(cfg_blank.android_ks_pass, "mem-ks-pass")
+            self.assertEqual(secret_mock.call_count, 2)
+            self.assertGreaterEqual(save_mock.call_count, 1)
+            saved_cfg = save_mock.call_args_list[-1].args[0]
+            self.assertEqual(saved_cfg.android_keystore, str(ks))
 
-            # An existing contradictory release+blank config is repaired by toggling back.
+            # Legacy config JSON with android_mode="debug" is ignored and never written back.
+            legacy_path = root / "legacy_config.json"
+            legacy_path.write_text(
+                json.dumps({"version": "0.1.2", "android_mode": "debug", "android_keystore": str(ks)}) + "\n",
+                encoding="utf-8",
+            )
+            loaded = release_tui.load_config(legacy_path)
+            self.assertFalse(hasattr(loaded, "android_mode"))
+            self.assertEqual(loaded.android_keystore, str(ks))
+            release_tui.save_config(loaded, legacy_path)
+            self.assertNotIn("android_mode", json.loads(legacy_path.read_text(encoding="utf-8")))
+
+            # Clearing the keystore via blank input resets signing fields.
             with (
-                mock.patch.object(release_tui, "prompt_text", side_effect=["3", "0"]),
+                mock.patch.object(release_tui, "prompt_text", side_effect=["3", "", "0"]),
                 mock.patch.object(release_tui, "prompt_secret") as secret_mock2,
                 mock.patch.object(release_tui, "save_config") as save_mock2,
                 mock.patch.object(ui, "print"),
             ):
-                cfg_repaired = release_tui.edit_config_interactive(
-                    release_tui.ReleaseConfig(
-                        version="0.1.2",
-                        android_mode="release",
-                        android_ks_pass="stale-secret",
-                    ),
-                    env_info,
-                    ui,
-                )
-            self.assertEqual(cfg_repaired.android_mode, "debug")
-            self.assertEqual(cfg_repaired.android_ks_pass, "")
+                cfg_cleared = release_tui.edit_config_interactive(cfg_blank, env_info, ui)
+            self.assertEqual(cfg_cleared.android_keystore, "")
+            self.assertEqual(cfg_cleared.android_ks_pass, "")
             secret_mock2.assert_not_called()
-            self.assertEqual(save_mock2.call_args.args[0].android_mode, "debug")
+            self.assertEqual(save_mock2.call_args_list[-1].args[0].android_keystore, "")
 
     def test_godot_runner_fatal_patterns_and_toolchain_delegation(self) -> None:
         import run_godot_headless
@@ -1396,7 +1471,15 @@ class ReleaseTuiUpgradeTest(unittest.TestCase):
                     out_ipa.write_bytes(b"PK\x03\x04full-ipa")
                 return 0, 0.05
 
-            cfg = release_tui.ReleaseConfig(version="0.1.1", allow_placeholder_icons=True, ios_engine_ipa="")
+            ks_file = root / "release.keystore"
+            ks_file.write_bytes(b"ks")
+            cfg = release_tui.ReleaseConfig(
+                version="0.1.1",
+                allow_placeholder_icons=True,
+                ios_engine_ipa="",
+                android_keystore=str(ks_file),
+                android_ks_pass="pw",
+            )
             ui = release_tui.UI()
             with (
                 mock.patch.object(release_tui, "CONFIG_PATH", cfg_file),

@@ -224,6 +224,73 @@ class ToolchainAndCiTest(unittest.TestCase):
                     keytool_exe.resolve(),
                 )
 
+    def test_find_jdk_tool_falls_back_to_gradle_env_jbr_and_scan_roots(self) -> None:
+        from release import android_packager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe_name = "java.exe" if os.name == "nt" else "java"
+            kt_name = "keytool.exe" if os.name == "nt" else "keytool"
+
+            gradle_jdk = root / "gradle_jdk"
+            (gradle_jdk / "bin").mkdir(parents=True)
+            (gradle_jdk / "bin" / exe_name).write_bytes(b"")
+            (gradle_jdk / "bin" / kt_name).write_bytes(b"")
+
+            jbr_root = root / "Android/Android Studio/jbr"
+            (jbr_root / "bin").mkdir(parents=True)
+            (jbr_root / "bin" / exe_name).write_bytes(b"")
+            (jbr_root / "bin" / kt_name).write_bytes(b"")
+
+            vendor_root = root / "Java/jdk-21"
+            (vendor_root / "bin").mkdir(parents=True)
+            (vendor_root / "bin" / kt_name).write_bytes(b"")
+            (vendor_root / "bin" / exe_name).write_bytes(b"")
+
+            clean_env = {
+                "GRADLE_JAVA_HOME": "",
+                "JAVA_HOME": "",
+                "ProgramFiles": str(root),
+                "ProgramW6432": "",
+                "LOCALAPPDATA": "",
+                "PATH": "",
+            }
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch.object(env_check, "godot_editor_setting", return_value=None),
+                mock.patch.object(toolchain_env, "parse_local_env_sh", return_value={}),
+            ):
+                # Missing JAVA_HOME: ProgramFiles vendor scan finds jdk-21 even without java on PATH.
+                self.assertEqual(
+                    Path(env_check.find_jdk_tool("java", root) or "").resolve(),
+                    (vendor_root / "bin" / exe_name).resolve(),
+                )
+
+                # GRADLE_JAVA_HOME takes priority and supplies keytool.
+                os.environ["GRADLE_JAVA_HOME"] = str(gradle_jdk)
+                self.assertEqual(
+                    Path(env_check.find_jdk_tool("keytool", root) or "").resolve(),
+                    (gradle_jdk / "bin" / kt_name).resolve(),
+                )
+
+                # Stale GRADLE_JAVA_HOME falls through to other candidates instead of returning None.
+                os.environ["GRADLE_JAVA_HOME"] = str(root / "nonexistent_jdk")
+                self.assertEqual(
+                    Path(env_check.find_jdk_tool("java", root) or "").resolve(),
+                    (vendor_root / "bin" / exe_name).resolve(),
+                )
+
+                # Stale GRADLE_JAVA_HOME falls through to jbr when vendor scan is absent.
+                for tool_file in ("java" + (".exe" if os.name == "nt" else ""), "keytool" + (".exe" if os.name == "nt" else "")):
+                    (vendor_root / "bin" / tool_file).unlink()
+                self.assertEqual(
+                    Path(env_check.find_jdk_tool("java", root) or "").resolve(),
+                    (jbr_root / "bin" / exe_name).resolve(),
+                )
+
+            # find_gradle_java_home and find_jdk_tool draw from the same candidate list.
+            self.assertIn("env_check.jdk_home_candidates", (Path(android_packager.__file__).read_text(encoding="utf-8")))
+
     def test_env_check_android_prefers_dotnet9_and_reports_plugin_sdk(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -482,13 +549,13 @@ class ToolchainAndCiTest(unittest.TestCase):
             self.assertTrue(any("PLAYER_GUIDE.md" in e for e in leaks), leaks)
             self.assertTrue(any("docs/notes.md" in e for e in leaks), leaks)
 
-    def test_postprocess_android_apk_requires_password_unless_debug_keystore(self) -> None:
+    def test_postprocess_android_apk_requires_password_for_release_keystores(self) -> None:
         import postprocess_android_apk
 
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             apk = t / "a.apk"
-            ks = t / "debug.keystore"
+            ks = t / "release.keystore"
             apk.write_bytes(b"")
             ks.write_bytes(b"")
             with mock.patch.dict(os.environ, {}, clear=True):
@@ -497,14 +564,20 @@ class ToolchainAndCiTest(unittest.TestCase):
                         postprocess_android_apk.main([str(apk), "--keystore", str(ks)])
                 self.assertNotEqual(ctx.exception.code, 0)
 
-                with (
-                    mock.patch.object(postprocess_android_apk, "find_build_tools", return_value=(t / "zipalign", t / "apksigner.jar")),
-                    mock.patch.object(postprocess_android_apk, "find_java", return_value="java"),
-                    mock.patch.object(postprocess_android_apk, "postprocess", return_value=0) as pp_mock,
-                ):
-                    rc = postprocess_android_apk.main([str(apk), "--keystore", str(ks), "--debug-keystore"])
-                    self.assertEqual(rc, 0)
-                    self.assertEqual(pp_mock.call_args.kwargs["ks_pass"], "android")
+                with mock.patch("sys.stderr", new=io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx_debug_flag:
+                        postprocess_android_apk.main([str(apk), "--keystore", str(ks), "--debug-keystore"])
+                self.assertNotEqual(ctx_debug_flag.exception.code, 0)
+
+            with (
+                mock.patch.dict(os.environ, {"LWSMF_ANDROID_KS_PASS": "android"}, clear=True),
+                mock.patch.object(postprocess_android_apk, "find_build_tools", return_value=(t / "zipalign", t / "apksigner.jar")),
+                mock.patch.object(postprocess_android_apk, "find_java", return_value="java"),
+                mock.patch.object(postprocess_android_apk, "postprocess", return_value=0) as pp_mock,
+            ):
+                rc = postprocess_android_apk.main([str(apk), "--keystore", str(ks)])
+                self.assertEqual(rc, 0)
+                self.assertEqual(pp_mock.call_args.kwargs["ks_pass"], "android")
 
     def test_github_ios_ci_sanitizes_ext_filename_and_tightens_acl(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -87,16 +87,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--astcenc", help="Path to astcenc for --android-astc (default: LWSMF_ASTCENC or PATH).")
     parser.add_argument("--brotli", action="store_true", default=None, help="Compress large game_data JSONs as .json.br (default).")
     parser.add_argument("--media-pak", default="", help="Prebuilt media.pak path.")
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--debug", action="store_const", const="debug", dest="build_mode", help="Export debug APK (default).")
-    mode.add_argument("--release", action="store_const", const="release", dest="build_mode", help="Export release APK (requires --keystore).")
-    parser.set_defaults(build_mode="debug")
+    parser.add_argument("--release", action="store_true", default=True, help="Export release APK (always enabled; retained for compatibility).")
     parser.add_argument("--keystore", default="", help="Android keystore path (.keystore / .jks).")
     parser.add_argument("--ks-user", default="androiddebugkey", help="Keystore alias.")
-    parser.add_argument("--ks-pass", default=None, help="Keystore password (debug mode only; release mode requires LWSMF_KS_PASS / LWSMF_ANDROID_KS_PASS or *_FILE).")
-    parser.add_argument("--key-pass", default=None, help="Private-key password (debug mode only; release mode requires LWSMF_KEY_PASS / LWSMF_ANDROID_KEY_PASS or *_FILE).")
+    parser.add_argument("--ks-pass", default=None, help="Disabled; pass keystore password via LWSMF_KS_PASS / LWSMF_ANDROID_KS_PASS or *_FILE.")
+    parser.add_argument("--key-pass", default=None, help="Disabled; pass key password via LWSMF_KEY_PASS / LWSMF_ANDROID_KEY_PASS or *_FILE.")
     parser.add_argument("--font", default="", help="Optional Lolita.ttf path.")
-    parser.add_argument("--template", default="", help="Custom Android APK template path (auto-detected in release mode).")
+    parser.add_argument("--template", default="", help="Custom Android release APK template path (auto-detected by default).")
     parser.add_argument("--gradle-build", action="store_true", default=True, help="Gradle build (always enabled).")
     parser.add_argument("--build-android-plugin", action="store_true", help="Compile LwsmfAndroidImporter AARs + run Kotlin tests, then exit.")
     parser.add_argument("--skip-plugin-build", action="store_true", help="Reuse prebuilt AARs in godot/addons/lwsmf_android_importer/bin/.")
@@ -128,38 +125,11 @@ def _java_major(java_exe: Path) -> int:
 
 
 def find_gradle_java_home() -> Path | None:
-    candidates: list[Path] = []
-    local_env = toolchain_env.parse_local_env_sh(REPO_ROOT)
-    for env_name in ("GRADLE_JAVA_HOME", "JAVA_HOME"):
-        raw = os.environ.get(env_name, "").strip() or local_env.get(env_name, "").strip()
-        if raw:
-            candidates.append(Path(toolchain_env.msys_to_native_path(raw)))
-
-    scan_roots: list[Path] = []
-    if os.name == "nt":
-        pf_roots: list[str] = []
-        for pf_env in ("ProgramFiles", "ProgramW6432"):
-            pf = os.environ.get(pf_env, "").strip()
-            if pf and pf not in pf_roots:
-                pf_roots.append(pf)
-        if not pf_roots:
-            pf_roots.append("C:/Program Files")
-        for pf in pf_roots:
-            for vendor in ("Java", "Eclipse Adoptium", "Microsoft", "Zulu", "Amazon Corretto"):
-                scan_roots.append(Path(pf) / vendor)
-    else:
-        scan_roots.extend((Path("/usr/lib/jvm"), Path("/Library/Java/JavaVirtualMachines")))
-
-    for root in scan_roots:
-        if root.is_dir():
-            for child in sorted(root.iterdir(), reverse=True):
-                candidates.append(child / "Contents/Home" if (child / "Contents/Home").is_dir() else child)
-
+    candidates = env_check.jdk_home_candidates(REPO_ROOT)
     for tool_name in ("java", "javac"):
         which_bin = shutil.which(tool_name)
         if which_bin:
             candidates.append(Path(which_bin).resolve().parent.parent)
-
     fallback: Path | None = None
     seen: set[str] = set()
     exe_name = "java.exe" if os.name == "nt" else "java"
@@ -222,7 +192,6 @@ def _build_android_importer_plugin(repo_root: Path, bootstrap_dir: Path) -> None
         "gradlew.bat",
         "gradle/wrapper/gradle-wrapper.jar",
         "gradle/wrapper/gradle-wrapper.properties",
-        "libs/debug/godot-lib.template_debug.aar",
         "libs/release/godot-lib.template_release.aar",
     )
     with zipfile.ZipFile(android_src_zip, "r") as zf:
@@ -268,24 +237,20 @@ def _build_android_importer_plugin(repo_root: Path, bootstrap_dir: Path) -> None
         f"-PgodotLibAar={rel_aar}",
         "--console=plain",
         *gradle_cli_args,
-        "test",
-        "assembleDebug",
+        "testReleaseUnitTest",
         "assembleRelease",
         "--no-daemon",
     ]
     run_step(cmd, cwd=bootstrap_dir, env=env)
 
     aar_out_dir = plugin_gradle_dir / "build/outputs/aar"
-    dbg_aar = next((p for p in sorted(aar_out_dir.glob("*-debug.aar")) if p.is_file()), None)
     rel_out_aar = next((p for p in sorted(aar_out_dir.glob("*-release.aar")) if p.is_file()), None)
-    if dbg_aar is None or rel_out_aar is None:
-        raise RuntimeError(f"expected debug/release AARs missing in {aar_out_dir}")
+    if rel_out_aar is None:
+        raise RuntimeError(f"expected release AAR missing in {aar_out_dir}")
 
-    (plugin_dir / "bin/debug").mkdir(parents=True, exist_ok=True)
     (plugin_dir / "bin/release").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(dbg_aar, plugin_dir / "bin/debug/lwsmf_android_importer-debug.aar")
     shutil.copy2(rel_out_aar, plugin_dir / "bin/release/lwsmf_android_importer-release.aar")
-    print("  staged AARs: bin/debug/lwsmf_android_importer-debug.aar, bin/release/lwsmf_android_importer-release.aar", flush=True)
+    print("  staged AARs: bin/release/lwsmf_android_importer-release.aar", flush=True)
 
 
 def _enable_android_importer_in_project_godot(project_file: Path) -> None:
@@ -563,30 +528,6 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
         print("ERROR: --delta requires --lossless", file=sys.stderr, flush=True)
         return 2
 
-    build_mode = args.build_mode
-    template_path: Path | None = None
-    if build_mode == "debug" and args.template.strip():
-        template_path = normalize_cli_path(args.template, repo_root)
-        if "release" in template_path.name.lower():
-            print(
-                f"ERROR: cannot pass release template ({args.template}) in --debug mode; use --release or omit --template",
-                file=sys.stderr,
-                flush=True,
-            )
-            return 2
-        print(f"WARN: custom --template ({args.template}) passed in --debug mode; ensure it matches target=template_debug", file=sys.stderr, flush=True)
-    elif build_mode == "release":
-        template_path = resolve_custom_template(repo_root, "android", args.template)
-        if template_path is None:
-            print(
-                "ERROR: custom Android release 2D Mono template is required; use --template FILE or place it under work/out/templates/android/",
-                file=sys.stderr,
-                flush=True,
-            )
-            return 2
-        if not args.template.strip():
-            print(f"== auto-detected custom Android template: {template_path} ==", flush=True)
-
     if media_pak_path is not None and not media_pak_path.is_file():
         print(f"ERROR: media.pak not found: {args.media_pak}", file=sys.stderr, flush=True)
         return 2
@@ -621,6 +562,17 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
             _build_android_importer_plugin(repo_root, plugin_bootstrap_dir)
             print("ANDROID_PLUGIN_BUILD_OK", flush=True)
             return 0
+
+        template_path = resolve_custom_template(repo_root, "android", args.template)
+        if template_path is None or not template_path.is_file():
+            print(
+                "ERROR: custom Android release 2D Mono template is required; use --template FILE or place it under work/out/templates/android/",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+        if not args.template.strip():
+            print(f"== auto-detected custom Android template: {template_path} ==", flush=True)
 
         godot_bin = resolve_godot_bin(repo_root)
         dotnet_bin = resolve_dotnet_bin(repo_root, min_major=9)
@@ -658,7 +610,7 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
             return 0
 
         run_step(
-            [sys.executable, str(repo_root / "tools/mobile/env_check.py"), "--target", "android", "--strict", "--setup-debug-keystore"],
+            [sys.executable, str(repo_root / "tools/mobile/env_check.py"), "--target", "android", "--strict"],
             cwd=repo_root,
             env=preflight_env,
         )
@@ -748,10 +700,7 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
         ]
         if args.allow_placeholder or os.environ.get("LWSMF_ALLOW_PLACEHOLDER_ICONS") == "1":
             icon_cmd.append("--allow-placeholder")
-        elif build_mode == "debug" and not (publish_src / "icon_mobile.jpg").is_file():
-            print(f"WARN: {publish_src / 'icon_mobile.jpg'} not found in --debug mode; falling back to placeholder icons", file=sys.stderr, flush=True)
-            icon_cmd.append("--allow-placeholder")
-        elif build_mode == "release" and not (publish_src / "icon_mobile.jpg").is_file():
+        elif not (publish_src / "icon_mobile.jpg").is_file():
             print(
                 f"ERROR: {publish_src / 'icon_mobile.jpg'} not found in --release mode (pass --allow-placeholder for non-release builds)",
                 file=sys.stderr,
@@ -762,7 +711,7 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
 
         out_dir.mkdir(parents=True, exist_ok=True)
         if args.skip_plugin_build:
-            plugin_aar = plugin_dir / f"bin/{build_mode}/lwsmf_android_importer-{build_mode}.aar"
+            plugin_aar = plugin_dir / "bin/release/lwsmf_android_importer-release.aar"
             if not plugin_aar.is_file():
                 print(f"ERROR: prebuilt plugin AAR not found (--skip-plugin-build): {plugin_aar}", file=sys.stderr, flush=True)
                 return 2
@@ -790,52 +739,27 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
                     raise RuntimeError(f"{env_name} file permissions too broad ({oct(mode)}); require 0600")
             return secret_path.read_text(encoding="utf-8").rstrip("\r\n")
 
-        if build_mode == "release":
-            if args.ks_pass is not None or args.key_pass is not None:
-                print("ERROR: --ks-pass / --key-pass CLI flags are disabled in --release mode; use LWSMF_KS_PASS / LWSMF_ANDROID_KS_PASS or *_FILE", file=sys.stderr, flush=True)
-                return 2
-            ks_pass = (
-                os.environ.get("LWSMF_KS_PASS")
-                or os.environ.get("LWSMF_ANDROID_KS_PASS")
-                or _read_secret_file("LWSMF_KS_PASS_FILE")
-            )
-            if not ks_pass:
+        if args.ks_pass is not None or args.key_pass is not None:
+            print("ERROR: --ks-pass / --key-pass CLI flags are disabled; use LWSMF_KS_PASS / LWSMF_ANDROID_KS_PASS or *_FILE", file=sys.stderr, flush=True)
+            return 2
+        sign_ks = normalize_cli_path(args.keystore, repo_root) if args.keystore.strip() else repo_root / "work/out/android/debug.keystore"
+        ks_pass = (
+            os.environ.get("LWSMF_KS_PASS")
+            or os.environ.get("LWSMF_ANDROID_KS_PASS")
+            or _read_secret_file("LWSMF_KS_PASS_FILE")
+        )
+        if not ks_pass:
+            if sign_ks.name.lower() == "debug.keystore" and args.ks_user == "androiddebugkey":
+                ks_pass = "android"
+            else:
                 print("ERROR: release keystore password is required via LWSMF_KS_PASS, LWSMF_ANDROID_KS_PASS, or LWSMF_KS_PASS_FILE", file=sys.stderr, flush=True)
                 return 2
-            key_pass = (
-                os.environ.get("LWSMF_KEY_PASS")
-                or os.environ.get("LWSMF_ANDROID_KEY_PASS")
-                or _read_secret_file("LWSMF_KEY_PASS_FILE")
-                or ks_pass
-            )
-        else:
-            ks_pass = (
-                args.ks_pass
-                if args.ks_pass is not None
-                else (
-                    os.environ.get("LWSMF_KS_PASS")
-                    or os.environ.get("LWSMF_ANDROID_KS_PASS")
-                    or _read_secret_file("LWSMF_KS_PASS_FILE")
-                    or "android"
-                )
-            )
-            key_pass = (
-                args.key_pass
-                if args.key_pass is not None
-                else (
-                    os.environ.get("LWSMF_KEY_PASS")
-                    or os.environ.get("LWSMF_ANDROID_KEY_PASS")
-                    or _read_secret_file("LWSMF_KEY_PASS_FILE")
-                    or ks_pass
-                )
-            )
-        if build_mode == "debug":
-            sign_ks = normalize_cli_path(args.keystore, repo_root) if args.keystore.strip() else repo_root / "work/out/android/debug.keystore"
-        else:
-            if not args.keystore.strip():
-                print("ERROR: --release requires --keystore", file=sys.stderr, flush=True)
-                return 2
-            sign_ks = normalize_cli_path(args.keystore, repo_root)
+        key_pass = (
+            os.environ.get("LWSMF_KEY_PASS")
+            or os.environ.get("LWSMF_ANDROID_KEY_PASS")
+            or _read_secret_file("LWSMF_KEY_PASS_FILE")
+            or ks_pass
+        )
 
         with backup_files((preset_file, project_file)), temp_solution(repo_root, dotnet_bin, env=env):
             _enable_android_importer_in_project_godot(project_file)
@@ -867,7 +791,7 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
 
             android_src_zip = resolve_android_source_zip(repo_root)
             if android_src_zip is not None and android_src_zip.is_file():
-                custom_tpl_for_zip = template_path if (build_mode == "release" and template_path is not None) else None
+                custom_tpl_for_zip = template_path
                 if custom_tpl_for_zip is not None:
                     print("== synthesizing custom android_source.zip with D-85 template ==", flush=True)
                 _prepare_gradle_android_source_zip(android_src_zip, custom_tpl_for_zip, custom_android_src_zip, gradle_jdk)
@@ -911,11 +835,9 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
                 preset_env.pop(secret_name, None)
             run_step(preset_cmd, cwd=repo_root, env=preset_env)
 
-            print(f"== exporting Android APK ({build_mode}) ==", flush=True)
-            dotnet_cfg = "ExportRelease" if build_mode == "release" else "ExportDebug"
-            export_flag = "--export-release" if build_mode == "release" else "--export-debug"
+            print("== exporting Android APK (release) ==", flush=True)
             run_step(
-                [dotnet_bin, "build", str(repo_root / "godot/Lwsmf.csproj"), "-c", dotnet_cfg, "-p:GodotTargetPlatform=android", "-v:minimal"],
+                [dotnet_bin, "build", str(repo_root / "godot/Lwsmf.csproj"), "-c", "ExportRelease", "-p:GodotTargetPlatform=android", "-v:minimal"],
                 cwd=repo_root,
                 env=env,
             )
@@ -968,7 +890,7 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
                     "--log",
                     str(export_log),
                     "--",
-                    export_flag,
+                    "--export-release",
                     "Android",
                     str(tmp_apk),
                 ],
@@ -991,8 +913,6 @@ def package_android(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> in
             "--ks-user",
             args.ks_user,
         ]
-        if build_mode == "debug":
-            post_cmd.append("--debug-keystore")
         post_env = dict(env)
         post_env["LWSMF_ANDROID_KS_PASS"] = ks_pass
         post_env["LWSMF_ANDROID_KEY_PASS"] = key_pass

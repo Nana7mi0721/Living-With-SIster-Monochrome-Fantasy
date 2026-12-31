@@ -674,6 +674,9 @@ class ReleaseToolsTest(unittest.TestCase):
                 marker.parent.mkdir(parents=True)
                 marker.write_bytes(b"original")
                 (root / "media.pak").touch()
+                tpl = root / "work/out/templates/android/android_release.apk"
+                tpl.parent.mkdir(parents=True, exist_ok=True)
+                tpl.write_bytes(b"tpl")
                 args = android_packager.parse_args([*flags, "--media-pak", "media.pak"])
                 run_step = mock.Mock(side_effect=failure)
                 with mock.patch("builtins.print"), mock.patch.multiple(
@@ -681,6 +684,7 @@ class ReleaseToolsTest(unittest.TestCase):
                     resolve_godot_bin=mock.Mock(return_value="godot"),
                     resolve_dotnet_bin=mock.Mock(return_value="dotnet"),
                     find_gradle_java_home=mock.Mock(return_value=None),
+                    resolve_custom_template=mock.Mock(return_value=tpl),
                     _build_android_importer_plugin=mock.Mock(),
                     run_step=run_step,
                 ):
@@ -1114,8 +1118,15 @@ class AndroidApkPublicationTests(unittest.TestCase):
         self.sums = self.apk.parent / "SHA256SUMS.txt"
         self.sums.write_bytes(b"original checksums")
         self.preset_commands: list[tuple[list[str], dict[str, str] | None]] = []
+        self.release_tpl = self.root / "work/out/templates/android/android_release.apk"
+        self.release_tpl.parent.mkdir(parents=True)
+        self.release_tpl.write_bytes(b"tpl")
+        self.keystore = self.root / "release.jks"
+        self.keystore.write_bytes(b"ks")
 
     def _package(self, *flags: str, failure: str = "") -> int:
+        captured: list[list[str]] = []
+        self.last_run_commands = captured
         from tools.release import android_packager
 
         self.steps = []
@@ -1130,6 +1141,7 @@ class AndroidApkPublicationTests(unittest.TestCase):
                 raise RuntimeError(f"{name} failed")
 
         def run(cmd, **kwargs):
+            captured.append(list(cmd))
             self.assertEqual(self.apk.read_bytes(), b"original")
             if Path(cmd[1]).name == "export_preset_template.py":
                 env_arg = kwargs.get("env")
@@ -1168,7 +1180,9 @@ class AndroidApkPublicationTests(unittest.TestCase):
                 step("checksum")
             replace(src, dst)
 
-        args = android_packager.parse_args(["--version", "1.2.3", "--allow-placeholder", *flags])
+        args = android_packager.parse_args(
+            ["--version", "1.2.3", "--allow-placeholder", "--keystore", str(self.keystore), *flags]
+        )
         with (
             mock.patch.multiple(
                 android_packager,
@@ -1176,6 +1190,7 @@ class AndroidApkPublicationTests(unittest.TestCase):
                 resolve_dotnet_bin=mock.Mock(return_value="dotnet"),
                 find_gradle_java_home=mock.Mock(return_value=None),
                 resolve_android_source_zip=mock.Mock(return_value=None),
+                resolve_custom_template=mock.Mock(return_value=self.release_tpl),
                 temp_solution=mock.MagicMock(),
                 build_media_overlay=mock.Mock(),
                 _build_android_importer_plugin=mock.Mock(),
@@ -1185,6 +1200,11 @@ class AndroidApkPublicationTests(unittest.TestCase):
             ),
             mock.patch.object(android_packager.env_check, "find_android_sdk", return_value=None),
             mock.patch.object(os, "replace", side_effect=publish),
+            mock.patch.dict(
+                os.environ,
+                getattr(self, "env_override", None) or {"LWSMF_ANDROID_KS_PASS": "unit-test-ks"},
+                clear=False,
+            ),
             mock.patch("sys.stdout", self.output),
             mock.patch("sys.stderr", self.output),
         ):
@@ -1216,6 +1236,20 @@ class AndroidApkPublicationTests(unittest.TestCase):
         sha = hashlib.sha256(b"signed").hexdigest()
         self.assertEqual(self.sums.read_bytes(), f"{sha}  {self.apk.name}\n".encode())
         self.assertIn(f"ANDROID_PACKAGE_OK apk={self.apk} bytes=6 sha256={sha}", self.output.getvalue())
+
+    def test_packager_rejects_debug_flag_and_exports_release_only(self) -> None:
+        from tools.release import android_packager
+
+        with self.assertRaises(SystemExit):
+            android_packager.parse_args(["--debug"])
+
+        rc = self._package("--force", "--release")
+        self.assertEqual(rc, 0)
+        flat = [" ".join(c) for c in self.last_run_commands]
+        self.assertFalse(any("--export-debug" in line or "ExportDebug" in line for line in flat))
+        self.assertTrue(any("--export-release" in line for line in flat))
+        self.assertTrue(any("ExportRelease" in line and "android" in line for line in flat))
+        self.assertFalse(any("--debug-keystore" in line for line in flat))
 
     def test_existing_apk_requires_force_before_repack(self) -> None:
         self.assertEqual(self._package(), 2)
@@ -1256,6 +1290,59 @@ class AndroidApkPublicationTests(unittest.TestCase):
         for name in ("LWSMF_KS_PASS", "LWSMF_ANDROID_KS_PASS", "LWSMF_KEY_PASS", "LWSMF_ANDROID_KEY_PASS"):
             self.assertNotIn(name, preset_env)
 
+    def test_plugin_build_stages_release_aar_only_and_runs_release_tasks(self) -> None:
+        import zipfile
+        from tools.release import android_packager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_zip = root / "android_source.zip"
+            with zipfile.ZipFile(src_zip, "w") as zf:
+                zf.writestr("gradlew", b"#!/bin/sh\n")
+                zf.writestr("gradlew.bat", b"@echo off\n")
+                zf.writestr("gradle/wrapper/gradle-wrapper.jar", b"jar")
+                zf.writestr("gradle/wrapper/gradle-wrapper.properties", b"dist")
+                zf.writestr("libs/release/godot-lib.template_release.aar", b"rel-aar")
+            java_home = root / "jdk21"
+            (java_home / "bin").mkdir(parents=True)
+            java_exe = java_home / "bin" / ("java.exe" if os.name == "nt" else "java")
+            java_exe.write_bytes(b"java")
+            sdk = root / "sdk"
+            (sdk / "platform-tools").mkdir(parents=True)
+
+            captured_cmds: list[list[str]] = []
+
+            def fake_run(cmd, **_kwargs):
+                captured_cmds.append(list(cmd))
+                aar_dir = root / "godot/addons/lwsmf_android_importer/android_plugin/build/outputs/aar"
+                aar_dir.mkdir(parents=True, exist_ok=True)
+                (aar_dir / "lwsmf_android_importer-release.aar").write_bytes(b"built-release-aar")
+                return 0
+
+            with (
+                mock.patch.object(android_packager, "resolve_android_source_zip", return_value=src_zip),
+                mock.patch.object(android_packager.env_check, "find_android_sdk", return_value=str(sdk)),
+                mock.patch.object(android_packager, "find_gradle_java_home", return_value=java_home),
+                mock.patch.object(android_packager, "_java_major", return_value=21),
+                mock.patch.object(android_packager, "run_step", side_effect=fake_run),
+                mock.patch("builtins.print"),
+            ):
+                android_packager._build_android_importer_plugin(root, root / "bootstrap")
+
+            self.assertEqual(len(captured_cmds), 1)
+            gradle_cmd = captured_cmds[0]
+            self.assertIn("testReleaseUnitTest", gradle_cmd)
+            self.assertIn("assembleRelease", gradle_cmd)
+            self.assertNotIn("assembleDebug", gradle_cmd)
+            self.assertNotIn("testDebugUnitTest", gradle_cmd)
+            self.assertNotIn("test", gradle_cmd)
+            self.assertTrue((root / "godot/addons/lwsmf_android_importer/bin/release/lwsmf_android_importer-release.aar").is_file())
+            self.assertFalse((root / "godot/addons/lwsmf_android_importer/bin/debug").exists())
+
+    def test_android_release_password_enforced_for_formal_keystore(self) -> None:
+        self.env_override = {"LWSMF_KS_PASS": "", "LWSMF_ANDROID_KS_PASS": "", "LWSMF_KS_PASS_FILE": ""}
+        self.assertEqual(self._package("--force"), 2)
+        self.assertIn("release keystore password is required", self.output.getvalue())
 
 if __name__ == "__main__":
     unittest.main()

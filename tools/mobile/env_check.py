@@ -155,24 +155,64 @@ def find_android_sdk(repo_root: Path | None = None) -> str | None:
     return None
 
 
-def find_jdk_tool(name: str, repo_root: Path | None = None) -> str | None:
+def jdk_home_candidates(repo_root: Path | None = None) -> list[Path]:
     root = find_repo_root() if repo_root is None else repo_root
     local_env = toolchain_env.parse_local_env_sh(root)
-    for raw in (os.environ.get("JAVA_HOME", "").strip(), local_env.get("JAVA_HOME", "").strip()):
-        java_home = toolchain_env.msys_to_native_path(raw)
-        if not java_home:
-            continue
-        for ext in ("", ".exe"):
-            cand = Path(java_home) / "bin" / (name + ext)
-            if cand.is_file():
-                return str(cand)
-    configured = toolchain_env.msys_to_native_path((godot_editor_setting("export/android/java_sdk_path") or "").strip())
+    candidates: list[Path] = []
+    for env_name in ("GRADLE_JAVA_HOME", "JAVA_HOME"):
+        for raw in (os.environ.get(env_name, "").strip(), local_env.get(env_name, "").strip()):
+            if raw:
+                candidates.append(Path(toolchain_env.msys_to_native_path(raw)))
+    configured = (godot_editor_setting("export/android/java_sdk_path") or "").strip()
     if configured:
-        for ext in ("", ".exe"):
-            cand = Path(configured) / "bin" / (name + ext)
-            if cand.is_file():
-                return str(cand)
-    return shutil.which(name)
+        candidates.append(Path(toolchain_env.msys_to_native_path(configured)))
+
+    scan_roots: list[Path] = []
+    if os.name == "nt":
+        pf_roots: list[str] = []
+        for pf_env in ("ProgramFiles", "ProgramW6432"):
+            pf = os.environ.get(pf_env, "").strip()
+            if pf and pf not in pf_roots:
+                pf_roots.append(pf)
+        if not pf_roots:
+            pf_roots.append("C:/Program Files")
+        for pf in pf_roots:
+            for vendor in ("Java", "Eclipse Adoptium", "Microsoft", "Zulu", "Amazon Corretto"):
+                scan_roots.append(Path(pf) / vendor)
+        for pf in pf_roots:
+            scan_roots.append(Path(pf) / "Android/Android Studio/jbr")
+        local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_appdata:
+            scan_roots.append(Path(local_appdata) / "Programs/Android Studio/jbr")
+    else:
+        scan_roots.extend((Path("/usr/lib/jvm"), Path("/Library/Java/JavaVirtualMachines")))
+
+    for scan_root in scan_roots:
+        if not scan_root.is_dir():
+            continue
+        try:
+            children = sorted(scan_root.iterdir(), reverse=True)
+        except OSError:
+            continue
+        if (scan_root / "bin").is_dir():
+            candidates.append(scan_root)
+        for child in children:
+            candidates.append(child / "Contents/Home" if (child / "Contents/Home").is_dir() else child)
+    return candidates
+
+
+def find_jdk_tool(name: str, repo_root: Path | None = None) -> str | None:
+    root = find_repo_root() if repo_root is None else repo_root
+    ext = ".exe" if os.name == "nt" else ""
+    for java_home in jdk_home_candidates(root):
+        cand = java_home / "bin" / (name + ext)
+        if cand.is_file():
+            return str(cand)
+    for suffix in (name + ext,):
+        found = shutil.which(suffix)
+        if found:
+            return found
+    return None
 
 
 def parse_export_presets(cfg_path: Path) -> dict[str, dict[str, str]]:

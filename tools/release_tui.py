@@ -62,7 +62,6 @@ LOG_DIR = REPO_ROOT / "work/out/release_tui_logs"
 EXIT_CANCELLED = 130
 PUBLISH_FILES = toolchain_env.PUBLISH_FILES
 VALID_MEDIA_MODES = ("lossless", "copy")
-VALID_ANDROID_MODES = ("debug", "release")
 SECRET_CONFIG_FIELDS = frozenset({"android_ks_pass", "android_key_pass"})
 SENSITIVE_CLI_FLAGS = frozenset({"--ks-pass", "--key-pass", "--token", "--rayburst-secret", "--rayburst-rpc-secret"})
 VERSION_RE = re.compile(r"^\d+(?:\.\d+){1,3}(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$")
@@ -95,7 +94,6 @@ class ReleaseConfig:
     win_template: str = ""
     android_template: str = ""
     media_pak: str = ""
-    android_mode: str = "debug"
     android_keystore: str = ""
     android_ks_user: str = "androiddebugkey"
     android_ks_pass: str = ""
@@ -105,14 +103,12 @@ class ReleaseConfig:
 
     def normalized(self) -> "ReleaseConfig":
         ver = self.version.strip() or "0.1.2"
-        am = self.android_mode if self.android_mode in VALID_ANDROID_MODES else "debug"
         return ReleaseConfig(
             version=ver,
             win_installer=bool(self.win_installer),
             win_template=self.win_template.strip(),
             android_template=self.android_template.strip(),
             media_pak=self.media_pak.strip(),
-            android_mode=am,
             android_keystore=self.android_keystore.strip(),
             android_ks_user=self.android_ks_user.strip() or "androiddebugkey",
             android_ks_pass=self.android_ks_pass,
@@ -672,20 +668,28 @@ def build_platform_plan(
             extra_env["ANDROID_DOTNET_ROOT"] = str(Path(dn).resolve().parent)
 
         args = [sys.executable, "-m", "release.android_packager", "--version", cfg.version, "--force"]
-        if cfg.android_mode == "release":
-            args.append("--release")
-            if cfg.android_keystore:
-                args.extend(["--keystore", str(cfg.android_keystore)])
-            args.extend(["--ks-user", cfg.android_ks_user])
-            # Pass keystore passwords only via child process environment, never CLI args.
-            ks_pass = cfg.android_ks_pass or os.environ.get("LWSMF_ANDROID_KS_PASS", "")
-            key_pass = cfg.android_key_pass or os.environ.get("LWSMF_ANDROID_KEY_PASS", "")
-            if ks_pass:
-                extra_env["LWSMF_ANDROID_KS_PASS"] = ks_pass
-            if key_pass:
-                extra_env["LWSMF_ANDROID_KEY_PASS"] = key_pass
-        else:
-            args.append("--debug")
+        args.append("--release")
+        if cfg.android_keystore:
+            args.extend(["--keystore", str(cfg.android_keystore)])
+        args.extend(["--ks-user", cfg.android_ks_user])
+        # Pass keystore passwords only via child process environment, never CLI args.
+        ks_pass = (
+            cfg.android_ks_pass
+            or os.environ.get("LWSMF_KS_PASS", "")
+            or os.environ.get("LWSMF_ANDROID_KS_PASS", "")
+        )
+        key_pass = (
+            cfg.android_key_pass
+            or os.environ.get("LWSMF_KEY_PASS", "")
+            or os.environ.get("LWSMF_ANDROID_KEY_PASS", "")
+        )
+        if not ks_pass and _is_default_debug_keystore(cfg):
+            ks_pass = "android"
+            key_pass = key_pass or "android"
+        if ks_pass:
+            extra_env["LWSMF_ANDROID_KS_PASS"] = ks_pass
+        if key_pass:
+            extra_env["LWSMF_ANDROID_KEY_PASS"] = key_pass
 
         if cfg.media_pak:
             args.extend(["--media-pak", str(cfg.media_pak)])
@@ -693,17 +697,13 @@ def build_platform_plan(
             args.extend(["--lossless", "--delta"])
         args.append("--brotli")
 
-        # Android custom template is built with target=template_release and only applies to release mode.
-        if cfg.android_mode == "release":
-            and_tpl = resolve_custom_template("android", cfg, env_info)
-            if and_tpl:
-                args.extend(["--template", str(and_tpl)])
-            else:
-                warnings.append("未找到 Android Release 定制 2D Mono 模板，正式构建将被阻断")
+        and_tpl = resolve_custom_template("android", cfg, env_info)
+        if and_tpl:
+            args.extend(["--template", str(and_tpl)])
+        else:
+            warnings.append("未找到 Android Release 定制 2D Mono 模板，正式构建将被阻断")
         if cfg.allow_placeholder_icons:
             args.append("--allow-placeholder")
-        elif cfg.android_mode != "release" and "icon_mobile.jpg" in env_info.get("publish_missing", []):
-            warnings.append("缺失 work/all/_publish/icon_mobile.jpg，Android Debug 构建将回退使用项目默认图标")
         args.append("--gradle-build")
         _inject_system_proxy_env(extra_env)
         return args, extra_env, warnings
@@ -749,8 +749,6 @@ def build_platform_plan(
 
 
 def _strict_publish_files_for_target(target: str, cfg: ReleaseConfig) -> tuple[str, ...]:
-    if target == "android" and cfg.android_mode != "release":
-        return ()
     return toolchain_env.PLATFORM_PUBLISH_FILES.get(target, PUBLISH_FILES)
 
 
@@ -809,15 +807,18 @@ def validate_target_readiness(
             blockers.append("未检测到 JDK (java/keytool)")
         if not env_info["android_sdk"]:
             blockers.append("未检测到 Android SDK (platform-tools & build-tools)")
-        if not template_pending and cfg.android_mode == "release" and resolve_custom_template("android", cfg, env_info) is None:
+        if not template_pending and resolve_custom_template("android", cfg, env_info) is None:
             blockers.append("未找到 Android Release 定制 2D Mono 模板，正式包禁止回退官方模板")
-        if cfg.android_mode == "release" and (not cfg.android_keystore or not Path(_normalize_native_path(cfg.android_keystore)).is_file()):
+        if not cfg.android_keystore or not Path(_normalize_native_path(cfg.android_keystore)).is_file():
             blockers.append("Android Release 模式需要有效的 --keystore 文件路径")
         if (
-            cfg.android_mode == "release"
-            and not allow_missing_android_password
+            not allow_missing_android_password
             and not _is_default_debug_keystore(cfg)
-            and not (cfg.android_ks_pass or os.environ.get("LWSMF_ANDROID_KS_PASS", ""))
+            and not (
+                cfg.android_ks_pass
+                or os.environ.get("LWSMF_KS_PASS", "")
+                or os.environ.get("LWSMF_ANDROID_KS_PASS", "")
+            )
         ):
             blockers.append("Android Release 模式需要 Keystore 密码（设置 LWSMF_ANDROID_KS_PASS 或交互输入）")
     elif target == "ios":
@@ -904,7 +905,7 @@ class UI:
             "无损差分",
             "Brotli",
             "Win 安装包+ZIP" if cfg.win_installer else "Win 仅 ZIP",
-            f"Android {cfg.android_mode.upper()}",
+            "Android RELEASE",
             "正式图标" if not cfg.allow_placeholder_icons else "允许占位图标",
         ]
         status_table.add_row(
@@ -922,7 +923,7 @@ class UI:
             env_missing.append(".NET (Android)")
         if not env_info["android_sdk"]:
             env_missing.append("Android SDK")
-        if not env_info["java"]:
+        if not env_info["java"] or not env_info["keytool"]:
             env_missing.append("JDK")
         inno_ok = bool(env_info["iscc"] and env_info["chinese_isl"])
         if env_missing:
@@ -930,7 +931,11 @@ class UI:
         elif cfg.win_installer and not inno_ok:
             env_detail = "核心工具齐备（Inno Setup 或简体中文包缺失，Windows 将仅产出 ZIP）"
         else:
-            ks_note = "debug.keystore 已就绪" if env_info["debug_keystore"] else "debug.keystore 首次导出自动生成"
+            ks_note = (
+                f"签名 Keystore: {Path(_normalize_native_path(cfg.android_keystore)).name}"
+                if cfg.android_keystore
+                else "未配置签名 Keystore（菜单 [4] -> [5] 设置）"
+            )
             env_detail = f"Godot / .NET / Android SDK / JDK / Inno Setup 齐备（{ks_note}）"
         status_table.add_row(
             "本机环境",
@@ -1333,14 +1338,15 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
             if rb_info.get("enabled") and rb_info.get("reachable")
             else ("已禁用" if not rb_info.get("enabled", True) else f"未就绪 ({rb_info.get('detail') or '未配置'})")
         )
-        if cfg.android_mode == "release":
-            android_signing_label = f"release ({cfg.android_keystore or '缺少 keystore，无法构建'})"
-        else:
-            android_signing_label = "debug (自动调试密钥)"
+        android_signing_label = (
+            f"Release 签名（{cfg.android_keystore}，alias={cfg.android_ks_user}）"
+            if cfg.android_keystore
+            else "Release 签名（未设置 Keystore，点击配置）"
+        )
         options = [
             f"[1] 版本号                  : {cfg.version}",
             f"[2] Windows Inno Setup 安装 : {'开启（ZIP + Setup）' if cfg.win_installer else '关闭（仅便携 ZIP）'}",
-            f"[3] Android 构建签名模式    : {android_signing_label}",
+            f"[3] Android Release 签名    : {android_signing_label}",
             f"[4] iOS 引擎壳 IPA 路径     : {ipa_label}",
             f"[5] 缺失 _publish 允许占位  : {'允许（仅测试）' if cfg.allow_placeholder_icons else '禁止（正式发包推荐）'}",
             f"[6] RayBurst 下载加速       : {rb_label}",
@@ -1370,23 +1376,23 @@ def edit_config_interactive(cfg: ReleaseConfig, env_info: dict[str, Any], ui: UI
         elif choice == "2":
             cfg.win_installer = not cfg.win_installer
         elif choice == "3":
-            if cfg.android_mode == "release":
-                cfg.android_mode = "debug"
+            entered_keystore = prompt_text("Release Keystore 路径（.jks/.keystore，留空清除签名配置）", cfg.android_keystore).strip()
+            normalized_keystore = _normalize_native_path(entered_keystore)
+            if not entered_keystore:
+                cfg.android_keystore = ""
+                cfg.android_ks_user = "androiddebugkey"
                 cfg.android_ks_pass = ""
                 cfg.android_key_pass = ""
+            elif not normalized_keystore or not Path(normalized_keystore).is_file():
+                ui.print(
+                    "[red]Keystore 文件不存在，未保存本次签名修改。[/red]"
+                    if HAS_RICH
+                    else "Keystore file not found; signing settings unchanged."
+                )
+                continue
             else:
-                entered_keystore = prompt_text("Release Keystore 路径 (.jks/.keystore，留空取消)", cfg.android_keystore)
-                normalized_keystore = _normalize_native_path(entered_keystore)
-                if not normalized_keystore or not Path(normalized_keystore).is_file():
-                    ui.print(
-                        "[red]Release Keystore 不存在，已保持 debug 模式。请先生成 .jks/.keystore 再切换。[/red]"
-                        if HAS_RICH
-                        else "Release keystore not found; keeping debug mode."
-                    )
-                    continue
-                cfg.android_mode = "release"
-                cfg.android_keystore = entered_keystore.strip()
-                cfg.android_ks_user = prompt_text("Keystore Alias", cfg.android_ks_user)
+                cfg.android_keystore = entered_keystore
+                cfg.android_ks_user = prompt_text("Keystore Alias", cfg.android_ks_user).strip() or "androiddebugkey"
                 if _is_default_debug_keystore(cfg):
                     cfg.android_ks_pass = ""
                     cfg.android_key_pass = ""
@@ -1825,16 +1831,23 @@ def _prepare_targets(
 
     needs_password_prompt = (
         "android" in targets
-        and run_cfg.android_mode == "release"
         and not auto_yes
         and not _is_default_debug_keystore(run_cfg)
+        and not (
+            run_cfg.android_ks_pass
+            or os.environ.get("LWSMF_KS_PASS", "")
+            or os.environ.get("LWSMF_ANDROID_KS_PASS", "")
+        )
     )
     if not ready(before_password=needs_password_prompt):
         return 2
     if needs_password_prompt:
-        if not (run_cfg.android_ks_pass or os.environ.get("LWSMF_ANDROID_KS_PASS", "")):
-            run_cfg.android_ks_pass = prompt_secret("请输入 Android Release Keystore Password（仅存内存不落盘）")
-        if run_cfg.android_ks_pass and not (run_cfg.android_key_pass or os.environ.get("LWSMF_ANDROID_KEY_PASS", "")):
+        run_cfg.android_ks_pass = prompt_secret("请输入 Android Release Keystore Password（仅存内存不落盘）")
+        if run_cfg.android_ks_pass and not (
+            run_cfg.android_key_pass
+            or os.environ.get("LWSMF_KEY_PASS", "")
+            or os.environ.get("LWSMF_ANDROID_KEY_PASS", "")
+        ):
             run_cfg.android_key_pass = prompt_secret("请输入 Key Password（留空同 Keystore Password）")
 
         if not ready():
@@ -2310,8 +2323,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--rebuild-media", action="store_true", help="按活体清单剪枝并重建 Modes 1-3 差分无损 work/all/media.pak")
     parser.add_argument("--version", help="覆盖版本号（如 0.1.0）")
     parser.add_argument("--media-pak", default="", help="指定预构建的 media.pak 路径")
-    parser.add_argument("--android-mode", choices=VALID_ANDROID_MODES, default="", help="Android 签名模式: debug 或 release")
-    parser.add_argument("--android-keystore", default="", help="Android Release Keystore 路径")
+    parser.add_argument("--android-keystore", default="", help="Android Release Keystore 路径（必填或通过配置菜单设置）")
     parser.add_argument("--android-ks-user", default="", help="Android Keystore Alias")
     parser.add_argument("--no-installer", action="store_true", help="关闭 Windows Inno Setup 安装包")
     parser.add_argument("--win-template", default="", help="显式指定 Windows 定制模板路径")
@@ -2340,8 +2352,6 @@ def main(argv: list[str] | None = None) -> int:
         cfg.version = args.version
     if args.media_pak:
         cfg.media_pak = args.media_pak
-    if args.android_mode:
-        cfg.android_mode = args.android_mode
     if args.android_keystore:
         cfg.android_keystore = args.android_keystore
     if args.android_ks_user:

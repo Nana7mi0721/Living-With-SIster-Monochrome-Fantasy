@@ -1829,7 +1829,10 @@ class MobileToolsTest(unittest.TestCase):
         self.assertIn("make_dotnet_env", android_script)
         self.assertIn("ANDROID_DOTNET_ROOT", android_script)
         self.assertIn("version/code={version_code}", android_script)
-        self.assertIn('build_mode == "release"', android_script)
+        self.assertIn('"ExportRelease"', android_script)
+        self.assertIn('"--export-release"', android_script)
+        self.assertNotIn("--export-debug", android_script)
+        self.assertNotIn('build_mode == "debug"', android_script)
 
         game_root = (REPO_ROOT / "godot/presentation_gd/GameRoot.gd").read_text(encoding="utf-8")
         self.assertIn("icon_pc_dockbar.bin", game_root)
@@ -2352,6 +2355,11 @@ class MobileToolsTest(unittest.TestCase):
                 "github_branch": "master",
                 "github_token_sources": ["git-credential"],
             }
+            ks_file = t / "release.keystore"
+            ks_file.write_bytes(b"ks")
+            cfg.android_keystore = str(ks_file)
+            cfg.android_ks_user = "releasealias"
+            cfg.android_ks_pass = "android-test-ks"
             cfg.ios_engine_ipa = str(ipa_in)
 
             win_cmd, win_env, win_warns = release_tui.build_platform_plan("windows", cfg, fake_env, REPO_ROOT)
@@ -2368,15 +2376,15 @@ class MobileToolsTest(unittest.TestCase):
             self.assertIn("--lossless", and_cmd)
             self.assertIn("--delta", and_cmd)
             self.assertIn("--brotli", and_cmd)
-            self.assertIn("--debug", and_cmd)
-            self.assertNotIn("--template", and_cmd)
+            self.assertIn("--release", and_cmd)
+            self.assertNotIn("--debug", and_cmd)
+            self.assertIn("--template", and_cmd)
             self.assertNotIn("--slim", and_cmd)
             self.assertEqual(and_warns, [])
             self.assertEqual(and_env["ANDROID_DOTNET"], "/fake/dotnet9")
 
             and_rel_cfg = release_tui.ReleaseConfig(
                 version="0.2.0",
-                android_mode="release",
                 android_keystore=str(t / "rel.keystore"),
                 android_ks_pass="ks-secret",
                 android_key_pass="key-secret",
@@ -2407,13 +2415,13 @@ class MobileToolsTest(unittest.TestCase):
 
             no_tpl_env = dict(fake_env)
             no_tpl_env["custom_templates"] = {"windows": None, "android": None, "ios": None}
-            no_tpl_cfg = release_tui.ReleaseConfig(version="0.2.0")
+            no_tpl_cfg = release_tui.ReleaseConfig(version="0.2.0", android_keystore=str(ks_file), android_ks_pass="pw")
             win_no_tpl_cmd, _, _ = release_tui.build_platform_plan("windows", no_tpl_cfg, no_tpl_env, REPO_ROOT)
-            and_debug_cmd, _, _ = release_tui.build_platform_plan("android", no_tpl_cfg, no_tpl_env, REPO_ROOT)
+            and_no_tpl_cmd, _, _ = release_tui.build_platform_plan("android", no_tpl_cfg, no_tpl_env, REPO_ROOT)
             self.assertNotIn("--official-template", win_no_tpl_cmd)
             self.assertNotIn("--template", win_no_tpl_cmd)
-            self.assertNotIn("--official-template", and_debug_cmd)
-            self.assertNotIn("--template", and_debug_cmd)
+            self.assertNotIn("--official-template", and_no_tpl_cmd)
+            self.assertNotIn("--template", and_no_tpl_cmd)
             self.assertTrue(
                 any("定制" in b for b in release_tui.validate_target_readiness("windows", no_tpl_cfg, no_tpl_env))
             )
@@ -2660,7 +2668,6 @@ class MobileToolsTest(unittest.TestCase):
             cfg_file = t / "release_tui_config.json"
             cfg = release_tui.ReleaseConfig(
                 version="0.3.0",
-                android_mode="release",
                 android_keystore=str(t / "release.keystore"),
                 android_ks_user="releasekey",
                 android_ks_pass="super-secret-ks",
@@ -3400,7 +3407,7 @@ class MobileToolsTest(unittest.TestCase):
         self.assertIn("to_godot_path", common_py)
         self.assertIn("from release.common import", and_py)
         self.assertIn('"android"', and_py)
-        self.assertIn("cannot pass release template", and_py)
+        self.assertIn("custom Android release 2D Mono template is required", and_py)
         self.assertIn("LWSMF_ANDROID_KS_PASS", and_py)
 
         ios_py = (REPO_ROOT / "tools/release/ios_packager.py").read_text(encoding="utf-8")
@@ -3545,7 +3552,9 @@ class MobileToolsTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            default_cfg = release_tui.ReleaseConfig()
+            ks_file = t / "release.keystore"
+            ks_file.write_bytes(b"ks")
+            default_cfg = release_tui.ReleaseConfig(android_keystore=str(ks_file), android_ks_pass="pw")
             self.assertEqual(
                 release_tui.android_track_label(default_cfg),
                 "Gradle + LwsmfAndroidImporter v2 插件",
@@ -3817,7 +3826,7 @@ class MobileToolsTest(unittest.TestCase):
         self.assertIn("ShareTrampolineActivity", and_py)
         self.assertIn("android:screenOrientation", and_py)
         self.assertIn("building true-lossless media.pak for Android (delta=true)", and_py)
-        self.assertIn("not found in --debug mode; falling back to placeholder icons", and_py)
+        self.assertNotIn("not found in --debug mode; falling back to placeholder icons", and_py)
         self.assertIn("not found in --release mode", and_py)
 
         self.assertIn("backup_files((preset_file,))", ios_py)
