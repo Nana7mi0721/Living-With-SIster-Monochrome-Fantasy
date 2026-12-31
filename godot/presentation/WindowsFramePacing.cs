@@ -229,6 +229,17 @@ public partial class WindowsFramePacing : RefCounted
         if (timerHandle != null)
         {
             timerOvershoot = WaitForTimer(timerHandle, remaining, spinLeadTicks, deadline, freq);
+            // If the waitable timer timed out or failed early, sleep down to the spin window
+            // instead of busy-waiting for hundreds of milliseconds.
+            if (!timerOvershoot.HasValue)
+            {
+                long fallbackSpinLeadTicks = Math.Max(spinLeadTicks, (long)(FallbackSpinLeadSeconds * freq));
+                while (!Volatile.Read(ref _disposed) && (remaining = deadline - Stopwatch.GetTimestamp()) > fallbackSpinLeadTicks)
+                {
+                    int sleepMs = (int)((remaining - fallbackSpinLeadTicks) * 1000L / freq);
+                    Thread.Sleep(Math.Clamp(sleepMs, 1, 50));
+                }
+            }
         }
         else
         {

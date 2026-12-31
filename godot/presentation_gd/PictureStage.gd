@@ -2074,9 +2074,9 @@ func trim_hidden_textures_for_background() -> int:
 
 
 func trim_for_stable_bedroom() -> int:
-	_node_pool.arm()
 	var count := _slot_trim.trim_hidden_textures(_pictures, _states, true)
 	assets.trim_for_stable_bedroom(_trimmed_texture_slots)
+	_node_pool.arm(not assets.is_preload_suspended())
 	return count
 
 

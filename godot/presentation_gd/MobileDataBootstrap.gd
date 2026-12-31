@@ -448,6 +448,7 @@ func _worker_run(job: Dictionary) -> void:
 				_finish_worker(false, "安装包资源大小不符：%s" % staged)
 				return
 			if not expected_sha.is_empty():
+				scan_total_bytes += src_len
 				direct_checks.append({
 					"staged": staged,
 					"src_path": source_path,
@@ -595,7 +596,10 @@ func _worker_run(job: Dictionary) -> void:
 		var d_item: Dictionary = raw_direct
 		var d_sha: String = str(d_item.get("expected_sha256", ""))
 		if not d_sha.is_empty():
-			var actual_d_sha := _file_sha256(str(d_item.get("src_path", "")))
+			var actual_d_sha := _file_sha256_abortable(str(d_item.get("src_path", "")))
+			if actual_d_sha.is_empty() and _is_abort_requested():
+				_AtomicFiles.remove_dir_recursive(staging_abs)
+				return
 			if actual_d_sha != d_sha:
 				_AtomicFiles.remove_dir_recursive(staging_abs)
 				_finish_worker(false, "安装包资源摘要校验失败：%s" % str(d_item.get("staged", "")))
@@ -762,6 +766,20 @@ static func _is_valid_sha256_hex(hex_str: String) -> bool:
 
 
 static func _file_sha256(path: String) -> String:
+	return _file_sha256_impl(path, Callable(), Callable())
+
+
+func _file_sha256_abortable(path: String) -> String:
+	return _file_sha256_impl(path, Callable(self, "_is_abort_requested"), Callable(self, "_add_copied_progress"))
+
+
+func _add_copied_progress(n: int) -> void:
+	_mutex.lock()
+	_copied_bytes = mini(_copied_bytes + n, _total_bytes) if _total_bytes > 0 else (_copied_bytes + n)
+	_mutex.unlock()
+
+
+static func _file_sha256_impl(path: String, should_abort: Callable, on_progress: Callable) -> String:
 	var f := FileAccess.open(path, FileAccess.READ)
 	if f == null:
 		return ""
@@ -771,6 +789,9 @@ static func _file_sha256(path: String) -> String:
 		return ""
 	var remaining := f.get_length()
 	while remaining > 0:
+		if should_abort.is_valid() and bool(should_abort.call()):
+			f.close()
+			return ""
 		var to_read := remaining if remaining < CHUNK_BYTES else CHUNK_BYTES
 		var buf := f.get_buffer(to_read)
 		var err := f.get_error()
@@ -781,6 +802,8 @@ static func _file_sha256(path: String) -> String:
 			f.close()
 			return ""
 		remaining -= buf.size()
+		if on_progress.is_valid():
+			on_progress.call(buf.size())
 	f.close()
 	return ctx.finish().hex_encode().to_lower()
 

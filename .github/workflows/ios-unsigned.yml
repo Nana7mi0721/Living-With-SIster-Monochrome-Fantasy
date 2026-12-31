@@ -105,6 +105,7 @@ jobs:
           import json
           import os
           import shutil
+          import subprocess
           import urllib.parse
           import urllib.request
           import zipfile
@@ -156,16 +157,35 @@ jobs:
           artifact_digest = ""
           artifact_head_sha = ""
           expected_sha_pin = os.environ.get("LWSMF_TEMPLATE_HEAD_SHA", "").strip().lower()
+          current_templates_tree = subprocess.check_output(
+              ["git", "rev-parse", "HEAD:tools/templates"], text=True
+          ).strip().lower() if not expected_sha_pin else ""
           for run in runs:
               run_id = run.get("id")
               head_branch = str(run.get("head_branch") or "")
               head_sha = str(run.get("head_sha") or "").strip().lower()
               if not run_id or head_branch not in ("main", "master"):
                   continue
-              if expected_sha_pin and head_sha != expected_sha_pin:
-                  continue
               if len(head_sha) != 40 or any(c not in "0123456789abcdef" for c in head_sha):
                   continue
+              if expected_sha_pin:
+                  if head_sha != expected_sha_pin:
+                      continue
+              else:
+                  # Fail closed: require matching tools/templates tree SHA before reusing a fallback template.
+                  try:
+                      contents = get_json(f"https://api.github.com/repos/{repo}/contents/tools?ref={head_sha}")
+                      run_tree = next(
+                          (str(item.get("sha") or "").strip().lower()
+                           for item in (contents if isinstance(contents, list) else [])
+                           if str(item.get("name") or "") == "templates" and str(item.get("type") or "") == "dir"),
+                          "",
+                      )
+                  except Exception as exc:
+                      print(f"skipping template run {run_id}: unable to verify tools/templates tree ({exc})")
+                      continue
+                  if not current_templates_tree or run_tree != current_templates_tree:
+                      continue
               conclusion = str(run.get("conclusion") or "")
               if conclusion != "success":
                   # Allow a partial multi-platform run only if the exact iOS template build job succeeded.

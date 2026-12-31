@@ -160,21 +160,37 @@ public partial class ModVfsBridge : RefCounted
         if (disposing)
         {
             _disposed = true;
-            _asyncModJobs.Clear();
-            ClearModMetaCache();
-            TrimCache();
-            _vfs.Dispose();
-            Interlocked.Increment(ref _mountEpoch);
+            var pending = new System.Collections.Generic.List<Task>(_asyncModJobs.Count);
+            foreach (var kv in _asyncModJobs)
+            {
+                if (_asyncModJobs.TryRemove(kv.Key, out Task<ModImportJobResult>? task))
+                    pending.Add(task);
+            }
+            if (pending.Count > 0)
+            {
+                try { Task.WaitAll(pending.ToArray(), TimeSpan.FromSeconds(5)); }
+                catch (AggregateException) { }
+            }
+            lock (_modOpGate)
+            {
+                ClearModMetaCache();
+                TrimCache();
+                _vfs.Dispose();
+                Interlocked.Increment(ref _mountEpoch);
+            }
         }
         base.Dispose(disposing);
     }
 
     public void Close()
     {
-        ClearModMetaCache();
-        TrimCache();
-        _vfs.Close();
-        Interlocked.Increment(ref _mountEpoch);
+        lock (_modOpGate)
+        {
+            ClearModMetaCache();
+            TrimCache();
+            _vfs.Close();
+            Interlocked.Increment(ref _mountEpoch);
+        }
     }
 
     private void ClearModMetaCache()
@@ -205,37 +221,43 @@ public partial class ModVfsBridge : RefCounted
 
     public bool HasAnyEnabledMod(string modsDir)
     {
-        LastError = "";
-        if (string.IsNullOrWhiteSpace(modsDir) || !Directory.Exists(modsDir))
-            return false;
-        if (!TrySyncConfig(modsDir, nameof(HasAnyEnabledMod), out ModConfigFileDto cfg))
-            return false;
-        foreach (ModEntryDto entry in cfg.Mods)
+        lock (_modOpGate)
         {
-            if (entry.Enabled)
-                return true;
+            LastError = "";
+            if (string.IsNullOrWhiteSpace(modsDir) || !Directory.Exists(modsDir))
+                return false;
+            if (!TrySyncConfig(modsDir, nameof(HasAnyEnabledMod), out ModConfigFileDto cfg))
+                return false;
+            foreach (ModEntryDto entry in cfg.Mods)
+            {
+                if (entry.Enabled)
+                    return true;
+            }
+            return false;
         }
-        return false;
     }
 
     public bool MountFromModsDir(string modsDir, bool skipAll = false)
     {
-        LastError = "";
-        if (string.IsNullOrWhiteSpace(modsDir) || !Directory.Exists(modsDir))
+        lock (_modOpGate)
         {
-            _vfs.Close();
+            LastError = "";
+            if (string.IsNullOrWhiteSpace(modsDir) || !Directory.Exists(modsDir))
+            {
+                _vfs.Close();
+                Interlocked.Increment(ref _mountEpoch);
+                return false;
+            }
+            if (!TrySyncConfig(modsDir, nameof(MountFromModsDir), out ModConfigFileDto cfg))
+            {
+                _vfs.Close();
+                Interlocked.Increment(ref _mountEpoch);
+                return false;
+            }
+            _vfs.Mount(modsDir, cfg, skipAll);
             Interlocked.Increment(ref _mountEpoch);
-            return false;
+            return _vfs.MountedModCount > 0;
         }
-        if (!TrySyncConfig(modsDir, nameof(MountFromModsDir), out ModConfigFileDto cfg))
-        {
-            _vfs.Close();
-            Interlocked.Increment(ref _mountEpoch);
-            return false;
-        }
-        _vfs.Mount(modsDir, cfg, skipAll);
-        Interlocked.Increment(ref _mountEpoch);
-        return _vfs.MountedModCount > 0;
     }
 
     public Godot.Collections.Array GetMountErrors()
@@ -268,6 +290,12 @@ public partial class ModVfsBridge : RefCounted
     }
 
     public Godot.Collections.Array GetModList(string modsDir)
+    {
+        lock (_modOpGate)
+            return GetModListLocked(modsDir);
+    }
+
+    private Godot.Collections.Array GetModListLocked(string modsDir)
     {
         LastError = "";
         var list = new Godot.Collections.Array();

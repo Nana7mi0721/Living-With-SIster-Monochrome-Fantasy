@@ -426,10 +426,6 @@ static func _preflight_zip_central_directory(zip_path: String) -> Dictionary:
 	return _ZipCodec.preflight_zip_central_directory(zip_path)
 
 
-static func _read_all_zip_entries_checked(zip_path: String, cd_check: Dictionary) -> Dictionary:
-	return _RetailBridge.read_all_zip_entries_checked(zip_path, cd_check)
-
-
 static func _check_single_file_size(path: String) -> Dictionary:
 	var f := FileAccess.open(path, FileAccess.READ)
 	if f == null:

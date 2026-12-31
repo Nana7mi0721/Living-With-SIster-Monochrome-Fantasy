@@ -1623,6 +1623,18 @@ class PackagingBoundaryTests(unittest.TestCase):
         self.assertIn("--icon", inj_cmd)
         self.assertEqual(inj_cmd[inj_cmd.index("--icon") + 1], str(icon_file))
 
+    def test_release_audit_fails_closed_on_corrupt_brotli_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp)
+            gd = dist / "game_data"
+            gd.mkdir(parents=True)
+            (gd / "programs.json.br").write_bytes(b"not-valid-brotli")
+            errors, _ = release_audit.audit(dist, strict=False)
+            self.assertTrue(
+                any("programs.json.br" in e for e in errors),
+                f"expected corrupt .json.br failure, got: {errors}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1809,46 +1809,46 @@ func commit_ready_prefetches(max_items: int = 4) -> int:
 	return commit_ready_prefetches_budgeted(max_items, 0)
 
 
+var _tex_budget_deferred := false
+
 ## Time-budgeted variant of commit_ready_prefetches() for idle frame slicing.
 func commit_ready_prefetches_budgeted(max_items: int = 4, budget_usec: int = 0, texture_keys: Dictionary = _EMPTY_DICT) -> int:
 	_reap_completed_prefetch_tasks()
 	var limit := maxi(1, max_items)
-	var committed := 0
-
-	# Drain ready audio prefetches first (no GPU upload cost).
-	var ready_audio: Array[Dictionary] = []
-	_prefetch_mutex.lock()
-	if not _pending_audio.is_empty():
-		var akeys := _pending_audio.keys()
-		for ak in akeys:
-			var akey := str(ak)
-			var aentry := _pop_pending_audio(akey)
-			aentry["_cache_key"] = akey
-			ready_audio.append(aentry)
-		if _pending_images.is_empty() and _pending_audio.is_empty():
-			_pending_bytes = 0
-	_prefetch_mutex.unlock()
-	for aentry in ready_audio:
-		var akey := str(aentry.get("_cache_key", ""))
-		var astream: AudioStream = aentry.get("stream", null)
-		if akey.is_empty() or astream == null:
-			continue
-		if (_long_audio_cache.has(akey) and _long_audio_cache[akey] is AudioStream) \
-				or (_cache.has(akey) and _cache[akey] is AudioStream):
-			continue
-		var abytes := int(aentry.get("bytes", 0))
-		if bool(aentry.get("is_long", false)):
-			_store_long_audio(akey, astream, abytes)
-		else:
-			_store(akey, astream, abytes)
-		prefetch_hits += 1
-		committed += 1
-
 	var start_usec := Time.get_ticks_usec() if budget_usec > 0 else 0
+	var committed := 0
 	var tex_committed := 0
-	while tex_committed < limit:
-		if budget_usec > 0 and tex_committed > 0 and (Time.get_ticks_usec() - start_usec) >= budget_usec:
+	while committed < limit:
+		var over_budget := budget_usec > 0 and (Time.get_ticks_usec() - start_usec) >= budget_usec
+		if over_budget and tex_committed > 0:
 			break
+		var aentry := {}
+		if not over_budget:
+			_prefetch_mutex.lock()
+			if not _pending_audio.is_empty():
+				var akey := str(_pending_audio.keys()[0])
+				aentry = _pop_pending_audio(akey)
+				aentry["_cache_key"] = akey
+			_prefetch_mutex.unlock()
+		if not aentry.is_empty():
+			var akey := str(aentry.get("_cache_key", ""))
+			var astream: AudioStream = aentry.get("stream", null)
+			if not akey.is_empty() and astream != null \
+					and not (_long_audio_cache.has(akey) and _long_audio_cache[akey] is AudioStream) \
+					and not (_cache.has(akey) and _cache[akey] is AudioStream):
+				var abytes := int(aentry.get("bytes", 0))
+				if bool(aentry.get("is_long", false)): _store_long_audio(akey, astream, abytes)
+				else: _store(akey, astream, abytes)
+				prefetch_hits += 1
+				committed += 1
+			continue
+		if over_budget and not _tex_budget_deferred and texture_keys.is_empty():
+			_prefetch_mutex.lock()
+			var backlog := _pending_images.size()
+			_prefetch_mutex.unlock()
+			if backlog > 0 and backlog < (MAX_PREFETCH_PENDING / 2):
+				_tex_budget_deferred = true
+				break
 		var key := ""
 		var oldest := ""
 		_prefetch_mutex.lock()
@@ -1856,18 +1856,16 @@ func commit_ready_prefetches_budgeted(max_items: int = 4, budget_usec: int = 0, 
 			if texture_keys.is_empty() or texture_keys.has(candidate):
 				key = candidate
 				break
-			if oldest.is_empty():
-				oldest = candidate
+			if oldest.is_empty(): oldest = candidate
 		# A full queue of unrelated idle work must leave room for a preview decode.
 		if key.is_empty():
-			if _pending_images.size() == MAX_PREFETCH_PENDING:
-				_pop_pending_image(oldest)
+			if _pending_images.size() == MAX_PREFETCH_PENDING: _pop_pending_image(oldest)
 			_prefetch_mutex.unlock()
 			break
 		var entry := _pop_pending_image(key)
 		_prefetch_mutex.unlock()
-		if _cache.has(key) and _cache[key] is Texture2D:
-			continue
+		_tex_budget_deferred = false
+		if _cache.has(key) and _cache[key] is Texture2D: continue
 		_commit_prefetched_texture(key, entry, entry["logical"])
 		tex_committed += 1
 		committed += 1

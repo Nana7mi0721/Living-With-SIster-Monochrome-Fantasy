@@ -473,15 +473,16 @@ public sealed partial class ModVfs : IDisposable
 
             if (!record.Source.IsZip)
             {
-                if (HasReparsePointInAncestorChain(record.Source.RootPath, record.RawLocator)
-                    || (File.GetAttributes(record.RawLocator) & FileAttributes.ReparsePoint) != 0)
-                    return null;
-                using var fs = new FileStream(record.RawLocator, FileMode.Open, FileAccess.Read, FileShare.Read);
+                using var fs = RegularFileIo.OpenRead(
+                    record.RawLocator,
+                    FileShare.Read,
+                    verifiedRoot: record.Source.RootPath);
                 if (fs.Length > maxBytes)
                     return null;
-                byte[] buf = new byte[(int)fs.Length];
-                fs.ReadExactly(buf);
-                return buf;
+                return ReadBoundedBytes(
+                    fs,
+                    (int)Math.Min(Math.Max(0, fs.Length), Math.Min(maxBytes, MaxInitialStreamBufferBytes)),
+                    maxBytes);
             }
 
             lock (record.Source.ReadLock)
@@ -539,11 +540,11 @@ public sealed partial class ModVfs : IDisposable
 
             if (!record.Source.IsZip)
             {
-                if (HasReparsePointInAncestorChain(record.Source.RootPath, record.RawLocator)
-                    || (File.GetAttributes(record.RawLocator) & FileAttributes.ReparsePoint) != 0)
-                    return false;
                 int size;
-                using (var fs = new FileStream(record.RawLocator, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (var fs = RegularFileIo.OpenRead(
+                    record.RawLocator,
+                    FileShare.Read,
+                    verifiedRoot: record.Source.RootPath))
                 {
                     long fileLength = fs.Length;
                     if (fileLength <= 0 || fileLength > MaxEntryReadBytes)

@@ -459,26 +459,27 @@ internal object UriStagingImporter {
 
         var deleted = 0
         try {
-            synchronized(queueLock) {
+            val activeIds = synchronized(queueLock) {
                 val indexFile = File(stagingRoot, QUEUE_INDEX_FILE)
                 val quota = quotas[stagingRoot.canonicalFile]
-                val activeIds = readBatchesLocked(indexFile).map { it.batchId }.toSet() + quota?.active?.keys.orEmpty()
+                val ids = readBatchesLocked(indexFile).map { it.batchId }.toSet() + quota?.active?.keys.orEmpty()
                 quota?.diskBytes = null
-                val children = stagingRoot.listFiles() ?: return 0
-                for (child in children) {
-                    if (child.name == QUEUE_INDEX_FILE) {
-                        continue
+                ids
+            }
+            val children = stagingRoot.listFiles() ?: return 0
+            for (child in children) {
+                if (child.name == QUEUE_INDEX_FILE) {
+                    continue
+                }
+                if (child.name.startsWith("$QUEUE_INDEX_FILE.tmp.") && child.lastModified() < cutoffMs) {
+                    if (StagingSecurityPolicy.isWithinDirectory(child, stagingRoot) && child.delete()) {
+                        deleted++
                     }
-                    if (child.name.startsWith("$QUEUE_INDEX_FILE.tmp.") && child.lastModified() < cutoffMs) {
-                        if (child.delete()) {
-                            deleted++
-                        }
-                        continue
-                    }
-                    if (child.isDirectory && child.name !in activeIds && child.lastModified() < cutoffMs) {
-                        if (StagingSecurityPolicy.isWithinDirectory(child, stagingRoot) && child.deleteRecursively()) {
-                            deleted++
-                        }
+                    continue
+                }
+                if (child.isDirectory && child.name !in activeIds && child.lastModified() < cutoffMs) {
+                    if (StagingSecurityPolicy.isWithinDirectory(child, stagingRoot) && child.deleteRecursively()) {
+                        deleted++
                     }
                 }
             }

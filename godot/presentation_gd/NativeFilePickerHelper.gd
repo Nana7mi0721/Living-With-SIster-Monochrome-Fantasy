@@ -31,9 +31,49 @@ static func is_ios_import_temp_path(file_path: String) -> bool:
 	return file_path.replace("\\", "/").get_base_dir().get_file().begins_with("Lwsmf-import-")
 
 
+static func _normalize_abs_path(raw: String) -> String:
+	var norm := raw.replace("\\", "/").simplify_path()
+	if norm.length() > 1:
+		norm = norm.trim_suffix("/")
+	return norm
+
+
+static func _is_within_allowed_temp_root(file_path: String) -> bool:
+	var candidate := _normalize_abs_path(file_path)
+	if candidate.is_empty():
+		return false
+	if _SaveTransferArchive._is_active_transfer_path(candidate):
+		return true
+	var ios_temp := is_ios_import_temp_path(candidate)
+	if ios_temp and _SaveTransferArchive._is_active_transfer_path(candidate.get_base_dir()):
+		return true
+	var roots: Array[String] = [
+		OS.get_cache_dir(),
+		OS.get_user_data_dir().path_join("cache"),
+	]
+	if ios_temp:
+		roots.append(OS.get_user_data_dir())
+	for raw_root in roots:
+		var root := _normalize_abs_path(raw_root)
+		if root.is_empty():
+			continue
+		var prefix := root + "/"
+		if OS.has_feature("windows"):
+			if candidate.to_lower().begins_with(prefix.to_lower()):
+				return true
+		elif candidate.begins_with(prefix):
+			return true
+	return false
+
+
 static func cleanup_temp_import_file(file_path: String) -> void:
+	if not _is_within_allowed_temp_root(file_path):
+		_SaveTransferArchive.unregister_active_transfer_path(file_path)
+		return
 	if is_ios_import_temp_path(file_path):
-		_SaveTransferArchive.remove_dir_recursive(file_path.get_base_dir())
+		var base_dir := file_path.get_base_dir()
+		_SaveTransferArchive.unregister_active_transfer_path(base_dir)
+		_SaveTransferArchive.remove_dir_recursive(base_dir)
 	else:
 		_SaveTransferArchive.unregister_active_transfer_path(file_path)
 		if FileAccess.file_exists(file_path):
@@ -148,6 +188,8 @@ func poll_ios_file_picker() -> void:
 	var safe_err := _CrashFlightRecorder.redact_text(raw_err) if not raw_err.is_empty() else ""
 	# Only the iOS picker supplies a private import directory. Desktop dialogs return originals.
 	var staged_copy := is_ios_import_temp_path(path)
+	if staged_copy and status == 0 and not path.is_empty():
+		_SaveTransferArchive.register_active_transfer_path(path.get_base_dir())
 	if mode == "import":
 		if status == 0 and not path.is_empty():
 			if h._transfer_open:

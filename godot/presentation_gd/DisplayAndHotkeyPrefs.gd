@@ -878,6 +878,8 @@ func set_background_vsync_safe() -> void:
 		_applied_vsync_mode = DisplayServer.VSYNC_ENABLED
 	_active_pacing_policy["vsync_mode"] = DisplayServer.VSYNC_ENABLED
 	_active_pacing_policy["engine_max_fps"] = 10
+	_active_pacing_policy["use_win_pacer"] = false
+	_active_pacing_policy["use_win_timer_period"] = false
 	Engine.max_fps = 10
 
 

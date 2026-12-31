@@ -178,7 +178,7 @@ def _scan_json_privacy(
         else:
             raw = path.read_text(encoding="utf-8")
         data = json.loads(raw)
-    except (OSError, UnicodeError, ValueError):
+    except (OSError, UnicodeError, ValueError, RuntimeError, subprocess.SubprocessError):
         return False
     _scan_decoded_json_privacy(data, rel_label, errors, patterns)
     return True
@@ -323,7 +323,8 @@ def audit(
                 errors.append(f"forbidden file extension in dist: {rel_label}")
             patterns = PRIVACY_PATTERNS if not local_patterns else [*PRIVACY_PATTERNS, *local_patterns]
             if low_name.endswith(".json.br"):
-                _scan_json_privacy(path, rel_label, errors, patterns)
+                if not _scan_json_privacy(path, rel_label, errors, patterns):
+                    errors.append(f"failed to scan brotli JSON for privacy: {rel_label}")
             elif path.suffix.lower() == ".json":
                 if not _scan_json_privacy(path, rel_label, errors, patterns):
                     _scan_text_privacy(path, rel_label, errors, local_patterns)

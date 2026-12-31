@@ -106,11 +106,7 @@ public sealed partial class ModVfs : IDisposable
 
         try
         {
-            if ((File.GetAttributes(zipPath) & FileAttributes.ReparsePoint) != 0)
-            {
-                return new ModZipInspectionResult { Ok = false, Error = "拒绝符号链接 Mod ZIP" };
-            }
-            using var fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using var fs = RegularFileIo.OpenRead(zipPath, FileShare.Read);
             if (!TryPreflightZipEntryCount(fs, MaxZipEntriesPerArchive, out string preflightErr, out Encoding zipEncoding))
             {
                 return new ModZipInspectionResult { Ok = false, Error = preflightErr };
@@ -407,12 +403,7 @@ public sealed partial class ModVfs : IDisposable
                     error = "源 Mod ZIP 不存在";
                     return false;
                 }
-                if ((File.GetAttributes(sourcePath) & FileAttributes.ReparsePoint) != 0)
-                {
-                    error = "拒绝符号链接 Mod ZIP";
-                    return false;
-                }
-                using var fs = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                using var fs = RegularFileIo.OpenRead(sourcePath, FileShare.Read);
                 if (!TryPreflightZipEntryCount(fs, MaxZipEntriesPerArchive, out string preflightErr, out Encoding zipEncoding))
                 {
                     error = preflightErr;

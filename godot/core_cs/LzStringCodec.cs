@@ -14,19 +14,40 @@ public static class LzStringCodec
     /// <summary>Default output ceiling (4M UTF-16 chars = 8 MiB) guarding against zip-bomb payloads.</summary>
     public const int DefaultMaxOutputChars = 4 * 1024 * 1024;
 
+    private static readonly string[] SingleCharStrings = BuildSingleCharStrings();
+
+    private static string[] BuildSingleCharStrings()
+    {
+        var table = new string[256];
+        for (int i = 0; i < table.Length; i++)
+            table[i] = ((char)i).ToString();
+        return table;
+    }
+
+    private static string CharToString(int ch) =>
+        (uint)ch < (uint)SingleCharStrings.Length ? SingleCharStrings[ch] : ((char)ch).ToString();
+
     /// <summary>Compress a UTF-16 string into LZString Base64 matching <c>js/libs/lz-string.js</c>.</summary>
     public static string CompressToBase64(string input)
     {
         ArgumentNullException.ThrowIfNull(input);
         List<ushort> units = CompressUnits(input);
-        byte[] raw = new byte[units.Count * 2];
-        for (int i = 0; i < units.Count; i++)
+        int byteLen = units.Count * 2;
+        byte[] raw = ArrayPool<byte>.Shared.Rent(byteLen);
+        try
         {
-            ushort u = units[i];
-            raw[i * 2] = (byte)(u >> 8);
-            raw[i * 2 + 1] = (byte)(u & 0xFF);
+            for (int i = 0; i < units.Count; i++)
+            {
+                ushort u = units[i];
+                raw[i * 2] = (byte)(u >> 8);
+                raw[i * 2 + 1] = (byte)(u & 0xFF);
+            }
+            return Convert.ToBase64String(raw, 0, byteLen);
         }
-        return Convert.ToBase64String(raw);
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(raw);
+        }
     }
 
     /// <summary>
@@ -89,12 +110,15 @@ public static class LzStringCodec
         || ch == '/'
         || ch == '=';
 
+    private readonly record struct TrieEdge(int Parent, char Ch);
+
     private static List<ushort> CompressUnits(string input)
     {
-        // Ordinal compares raw UTF-16 code units, preserving unpaired surrogates identically to JS strings.
-        var dictionary = new Dictionary<string, int>(StringComparer.Ordinal);
-        var dictionaryToCreate = new HashSet<string>(StringComparer.Ordinal);
-        string w = "";
+        // Integer-keyed trie avoids per-character string concatenation while preserving
+        // exact UTF-16 code unit ordering (including unpaired surrogates).
+        var edges = new Dictionary<TrieEdge, int>(Math.Min(4096, Math.Max(64, input.Length)));
+        var pendingSingles = new HashSet<int>();
+        var firstChars = new List<char>(Math.Min(1024, Math.Max(32, input.Length / 2))) { '\0', '\0', '\0' };
         int enlargeIn = 2;
         int dictSize = 3;
         int numBits = 2;
@@ -121,11 +145,11 @@ public static class LzStringCodec
             }
         }
 
-        void EmitToken(string token)
+        void EmitToken(int nodeId)
         {
-            if (dictionaryToCreate.Contains(token))
+            if (pendingSingles.Remove(nodeId))
             {
-                int first = token[0];
+                int first = firstChars[nodeId];
                 if (first < 256)
                 {
                     WriteBits(0, numBits);
@@ -142,11 +166,10 @@ public static class LzStringCodec
                     enlargeIn = 1 << numBits;
                     numBits++;
                 }
-                dictionaryToCreate.Remove(token);
             }
             else
             {
-                WriteBits(dictionary[token], numBits);
+                WriteBits(nodeId, numBits);
             }
 
             enlargeIn--;
@@ -157,30 +180,41 @@ public static class LzStringCodec
             }
         }
 
+        int wNode = 0;
         for (int i = 0; i < input.Length; i++)
         {
-            string c = input.Substring(i, 1);
-            if (!dictionary.ContainsKey(c))
+            char c = input[i];
+            var singleEdge = new TrieEdge(0, c);
+            if (!edges.TryGetValue(singleEdge, out int cNode))
             {
-                dictionary[c] = dictSize++;
-                dictionaryToCreate.Add(c);
+                cNode = dictSize++;
+                edges[singleEdge] = cNode;
+                firstChars.Add(c);
+                pendingSingles.Add(cNode);
             }
 
-            string wc = w + c;
-            if (dictionary.ContainsKey(wc))
+            if (wNode == 0)
             {
-                w = wc;
+                wNode = cNode;
                 continue;
             }
 
-            EmitToken(w);
-            dictionary[wc] = dictSize++;
-            w = c;
+            var wcEdge = new TrieEdge(wNode, c);
+            if (edges.TryGetValue(wcEdge, out int wcNode))
+            {
+                wNode = wcNode;
+                continue;
+            }
+
+            EmitToken(wNode);
+            edges[wcEdge] = dictSize++;
+            firstChars.Add(firstChars[wNode]);
+            wNode = cNode;
         }
 
-        if (w.Length > 0)
+        if (wNode != 0)
         {
-            EmitToken(w);
+            EmitToken(wNode);
         }
 
         // End-of-stream marker (2) followed by zero-bit padding to complete the final 16-bit word.
@@ -216,7 +250,7 @@ public static class LzStringCodec
         {
             int enlargeIn = 4;
             int numBits = 3;
-            var result = new StringBuilder();
+            var result = new StringBuilder(Math.Min(maxOutputChars, Math.Max(64, unitCount * 3)));
             int position = 32768;
             int index = 1;
             int current = units[0];
@@ -272,13 +306,13 @@ public static class LzStringCodec
             {
                 int ch = ReadBits(8);
                 if (overread) return null;
-                entry = ((char)ch).ToString();
+                entry = CharToString(ch);
             }
             else if (code == 1)
             {
                 int ch = ReadBits(16);
                 if (overread) return null;
-                entry = ((char)ch).ToString();
+                entry = CharToString(ch);
             }
             else if (code == 2)
             {

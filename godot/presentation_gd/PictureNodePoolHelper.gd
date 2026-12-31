@@ -14,8 +14,20 @@ var warming := false
 var _last_frame := -1
 
 
-func arm() -> void:
-	warming = raster.size() < RASTER_TARGET or text.size() < TEXT_TARGET
+var _raster_target := RASTER_TARGET
+var _trim_suppressed := false
+
+
+func set_mobile_low_memory(low_mem: bool) -> void:
+	_raster_target = 24 if low_mem else RASTER_TARGET
+	_trim_suppressed = low_mem
+
+
+func arm(allow: bool = true) -> void:
+	if not allow or _trim_suppressed:
+		warming = false
+		return
+	warming = raster.size() < _raster_target or text.size() < TEXT_TARGET
 
 
 func warm_step() -> void:
@@ -24,7 +36,7 @@ func warm_step() -> void:
 	if frame == _last_frame:
 		return
 	_last_frame = frame
-	for i in mini(4, RASTER_TARGET - raster.size()):
+	for i in mini(4, _raster_target - raster.size()):
 		raster.append(_new_raster())
 	for i in mini(4, TEXT_TARGET - text.size()):
 		text.append(_new_text())

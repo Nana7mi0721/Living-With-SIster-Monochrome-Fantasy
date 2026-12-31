@@ -897,12 +897,19 @@ public sealed class SaveAndVmSecurityTests
             if (symlinkCreated)
             {
                 Assert.Throws<IOException>(() => BoundedFileReader.ReadBytes(linkPath, SaveCodec.MaxSaveBytes));
+                Assert.Throws<IOException>(() => RegularFileIo.OpenRead(linkPath, verifiedRoot: tmp));
                 SaveReadResult linkRead = SaveCodec.ReadWithSource(linkPath);
                 Assert.False(linkRead.Ok);
                 Assert.Equal(SaveReadStatus.IoError, linkRead.Status);
 
                 SaveProbeOutputDto linkProbe = SaveFormatRegistry.ProbeFile(linkPath);
                 Assert.False(linkProbe.Ok);
+            }
+            string outsideSibling = Path.Combine(Path.GetDirectoryName(tmp)!, Path.GetFileName(tmp) + "_escape.json");
+            Assert.Throws<IOException>(() => RegularFileIo.OpenRead(outsideSibling, verifiedRoot: tmp));
+            using (FileStream okStream = RegularFileIo.OpenRead(targetFile, verifiedRoot: tmp))
+            {
+                Assert.True(okStream.CanRead);
             }
         }
         finally

@@ -427,60 +427,6 @@ static func extract_all_zip_entries_to_stage(zip_path: String, cd_check: Diction
 	return {"ok": true, "entries": entries, "entry_files": entry_files}
 
 
-static func read_all_zip_entries_checked(zip_path: String, cd_check: Dictionary) -> Dictionary:
-	var raw_file := FileAccess.open(zip_path, FileAccess.READ)
-	if raw_file == null:
-		return {"ok": false, "error": "无法解析 ZIP 压缩包"}
-	var reader := ZIPReader.new()
-	if reader.open(zip_path) != OK:
-		raw_file.close()
-		return {"ok": false, "error": "无法解析 ZIP 压缩包"}
-	var entries := reader.get_files()
-	if entries.is_empty():
-		reader.close()
-		raw_file.close()
-		return {"ok": false, "error": "压缩包为空"}
-	if entries.size() > _ZipCodec.SAVE_ARCHIVE_MAX_ENTRIES:
-		reader.close()
-		raw_file.close()
-		return {"ok": false, "error": "压缩包内文件数量超过上限（256 项）"}
-	var cd_sizes: Dictionary = cd_check.get("entry_sizes", {})
-	var cd_meta: Dictionary = cd_check.get("entry_meta", {})
-	var inflater := _ZipCodec.create_inflater()
-	var entry_bytes: Dictionary = {}
-	var total_uncompressed := 0
-	for entry_name in entries:
-		if entry_name.ends_with("/") or _ZipCodec.is_ignorable_save_archive_entry(entry_name):
-			continue
-		if not is_valid_save_archive_entry(entry_name):
-			reader.close()
-			raw_file.close()
-			return {"ok": false, "error": "压缩包包含不支持或非法的路径：%s" % _ZipCodec.truncate_ui_name(entry_name)}
-		var declared_size := int(cd_sizes.get(entry_name, -1))
-		if declared_size < 0 or declared_size > _ZipCodec.SAVE_ARCHIVE_MAX_ENTRY_BYTES:
-			reader.close()
-			raw_file.close()
-			return {"ok": false, "error": "单个文件超过 32 MiB 上限或目录不一致：%s" % _ZipCodec.truncate_ui_name(entry_name)}
-		var leaf_lower := entry_name.replace("\\", "/").get_file().to_lower()
-		if leaf_lower == "config.rpgsave":
-			continue
-		var entry_read := _ZipCodec.read_zip_entry_checked(raw_file, entry_name, cd_meta.get(entry_name, {}), _ZipCodec.SAVE_ARCHIVE_MAX_ENTRY_BYTES, inflater)
-		if not bool(entry_read.get("ok", false)):
-			reader.close()
-			raw_file.close()
-			return {"ok": false, "error": str(entry_read.get("error", "读取 ZIP 条目失败"))}
-		var data: PackedByteArray = entry_read["data"]
-		total_uncompressed += data.size()
-		if total_uncompressed > _ZipCodec.SAVE_ARCHIVE_MAX_BYTES:
-			reader.close()
-			raw_file.close()
-			return {"ok": false, "error": "解压总大小超过 256 MiB 上限"}
-		entry_bytes[entry_name] = data
-	reader.close()
-	raw_file.close()
-	return {"ok": true, "entries": entries, "entry_bytes": entry_bytes}
-
-
 static func _append_valid_name(state: Dictionary, leaf: String) -> void:
 	var vn: PackedStringArray = state["valid_names"]
 	vn.append(leaf)

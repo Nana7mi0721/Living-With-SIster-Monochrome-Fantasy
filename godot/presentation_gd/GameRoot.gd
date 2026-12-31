@@ -1864,7 +1864,7 @@ func _notification(what: int) -> void:
 		if assets != null:
 			assets.on_app_paused()
 		_trim_managed_memory(aggressive_bg)
-		_record_flight("APP_PAUSED", "phase=%s bg_ios=%s" % [phase, str(aggressive_bg)])
+		_record_flight("APP_PAUSED", "phase=%s bg_ios=%s" % [phase, str(aggressive_bg)], false)
 		# Stop GPU submissions and tree ticks on mobile background to avoid iOS GPU/watchdog termination.
 		if OS.has_feature("ios") or OS.has_feature("android"):
 			if not _is_headless():
@@ -1908,7 +1908,7 @@ func _notification(what: int) -> void:
 		if audio != null:
 			audio.resume_from_background()
 			audio.reconcile_audio_output()
-		_record_flight("APP_RESUMED", "phase=%s" % phase)
+		_record_flight("APP_RESUMED", "phase=%s" % phase, false)
 		_apply_safe_area()
 		if overlays != null:
 			overlays.poll_ios_file_picker()
@@ -2069,7 +2069,7 @@ func _on_session_map(map_id: int, leader_x: int, leader_y: int) -> void:
 		var vm_pak: Variant = vm.get("MediaPak")
 		if vm_pak != null and vm_pak.has_method("TrimBufferPool"):
 			vm_pak.call("TrimBufferPool")
-	_record_flight("MAP_CHANGE", "map=%d pos=%d,%d" % [map_id, leader_x, leader_y])
+	_record_flight("MAP_CHANGE", "map=%d pos=%d,%d" % [map_id, leader_x, leader_y], false)
 	_prefetch_map_scene_textures(map_id)
 	status("map %d (%d,%d)" % [map_id, leader_x, leader_y])
 
@@ -2845,6 +2845,8 @@ static func redact_diagnostic_text(raw: String) -> String:
 func _record_flight(tag: String, detail: String = "", flush: bool = true) -> void:
 	if flight_recorder != null:
 		flight_recorder.record(tag, detail, assets, flush)
+		if not flush:
+			flight_recorder.flush_to_disk_async()
 
 
 func _on_large_texture_loaded(logical_path: String, decoded_bytes: int, dims: Vector2i) -> void:
