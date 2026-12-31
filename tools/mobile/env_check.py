@@ -155,18 +155,7 @@ def find_android_sdk(repo_root: Path | None = None) -> str | None:
     return None
 
 
-def jdk_home_candidates(repo_root: Path | None = None) -> list[Path]:
-    root = find_repo_root() if repo_root is None else repo_root
-    local_env = toolchain_env.parse_local_env_sh(root)
-    candidates: list[Path] = []
-    for env_name in ("GRADLE_JAVA_HOME", "JAVA_HOME"):
-        for raw in (os.environ.get(env_name, "").strip(), local_env.get(env_name, "").strip()):
-            if raw:
-                candidates.append(Path(toolchain_env.msys_to_native_path(raw)))
-    configured = (godot_editor_setting("export/android/java_sdk_path") or "").strip()
-    if configured:
-        candidates.append(Path(toolchain_env.msys_to_native_path(configured)))
-
+def _jdk_scan_roots() -> list[Path]:
     scan_roots: list[Path] = []
     if os.name == "nt":
         pf_roots: list[str] = []
@@ -186,8 +175,22 @@ def jdk_home_candidates(repo_root: Path | None = None) -> list[Path]:
             scan_roots.append(Path(local_appdata) / "Programs/Android Studio/jbr")
     else:
         scan_roots.extend((Path("/usr/lib/jvm"), Path("/Library/Java/JavaVirtualMachines")))
+    return scan_roots
 
-    for scan_root in scan_roots:
+
+def jdk_home_candidates(repo_root: Path | None = None) -> list[Path]:
+    root = find_repo_root() if repo_root is None else repo_root
+    local_env = toolchain_env.parse_local_env_sh(root)
+    candidates: list[Path] = []
+    for env_name in ("GRADLE_JAVA_HOME", "JAVA_HOME"):
+        for raw in (os.environ.get(env_name, "").strip(), local_env.get(env_name, "").strip()):
+            if raw:
+                candidates.append(Path(toolchain_env.msys_to_native_path(raw)))
+    configured = (godot_editor_setting("export/android/java_sdk_path") or "").strip()
+    if configured:
+        candidates.append(Path(toolchain_env.msys_to_native_path(configured)))
+
+    for scan_root in _jdk_scan_roots():
         if not scan_root.is_dir():
             continue
         try:

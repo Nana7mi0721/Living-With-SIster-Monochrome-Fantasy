@@ -259,6 +259,11 @@ class ToolchainAndCiTest(unittest.TestCase):
                 mock.patch.dict(os.environ, clean_env, clear=True),
                 mock.patch.object(env_check, "godot_editor_setting", return_value=None),
                 mock.patch.object(toolchain_env, "parse_local_env_sh", return_value={}),
+                mock.patch.object(
+                    env_check,
+                    "_jdk_scan_roots",
+                    return_value=[root / "Java", root / "Android/Android Studio/jbr"],
+                ),
             ):
                 # Missing JAVA_HOME: ProgramFiles vendor scan finds jdk-21 even without java on PATH.
                 self.assertEqual(
