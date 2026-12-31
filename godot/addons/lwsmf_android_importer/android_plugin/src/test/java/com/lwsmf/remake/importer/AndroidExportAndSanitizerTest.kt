@@ -11,11 +11,56 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.net.URI
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class AndroidExportAndSanitizerTest {
+    private fun destinationError(raw: String, hasWriteGrant: () -> Boolean): String? {
+        val uri = URI(raw)
+        return AndroidExportHelpers.exportDestinationError(
+            uri.scheme, uri.authority, "com.lwsmf.remake", setOf("private.alias"), hasWriteGrant,
+        )
+    }
+
+    @Test
+    fun exportRejectsNonContentAndSelfProvidersBeforeCheckingPermission() {
+        val userSeparator = '@'
+        for (raw in listOf(
+            "file:///storage/emulated/0/Download/save.json",
+            "https://example.org/save.json",
+            "content:///missing-authority",
+            "content://com.lwsmf.remake/save",
+            "content://COM.LWSMF.REMAKE.saveshare.fileprovider/save",
+            "content://0${userSeparator}com.lwsmf.remake.fileprovider/save",
+            "content://private.alias/save",
+        )) {
+            assertFalse(raw, destinationError(raw) { error("unexpected permission check") }.isNullOrBlank())
+        }
+    }
+
+    @Test
+    fun exportRequiresWriteGrantForExternalDocument() {
+        val destination = "content://com.android.externalstorage.documents/document/primary%3ADownload%2Fsave.json"
+        assertTrue(destinationError(destination) { false }?.contains("写入权限") == true)
+        assertNull(destinationError(destination) { true })
+    }
+
+    @Test
+    fun exportDoesNotRetryPermissionFailuresWithAnotherMode() {
+        val attempted = mutableListOf<String>()
+        try {
+            AndroidExportHelpers.openOutputStreamWithFallback { mode ->
+                attempted.add(mode)
+                throw SecurityException()
+            }
+            fail("Expected the provider's permission failure")
+        } catch (_: SecurityException) {
+            assertEquals(listOf("wt"), attempted)
+        }
+    }
+
     private fun assertValidUtf16AndUtf8(value: String, maxUtf8Bytes: Int) {
         val utf8 = value.toByteArray(Charsets.UTF_8)
         assertTrue("UTF-8 byte length ${utf8.size} exceeds $maxUtf8Bytes", utf8.size <= maxUtf8Bytes)

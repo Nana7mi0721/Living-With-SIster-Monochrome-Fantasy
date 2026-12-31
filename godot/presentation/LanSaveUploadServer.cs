@@ -125,8 +125,8 @@ public partial class LanSaveUploadServer : RefCounted
         lock (_lifecycleLock)
         {
             _transferMode = isMod ? "mod" : "save";
+            SetAllowLargeModUploads(isMod);
         }
-        SetAllowLargeModUploads(isMod);
     }
 
     public void SetDeviceIdentity(string deviceName, string platform, string appVersion)

@@ -11,17 +11,6 @@ namespace Lwsmf.Presentation;
 
 public partial class LanSaveUploadServer
 {
-    /// <summary>Staged ZIP ceiling for the active transfer mode; save mode must not accept Mod-sized archives.</summary>
-    private long GetMaxZipBytesForCurrentMode()
-    {
-        bool isModMode;
-        lock (_lifecycleLock)
-        {
-            isModMode = string.Equals(_transferMode, "mod", StringComparison.OrdinalIgnoreCase);
-        }
-        return LanUploadLimits.GetMaxZipBytes(isModMode);
-    }
-
     private void TouchActivity()
     {
         Interlocked.Exchange(ref _lastActivityTicksMs, System.Environment.TickCount64);
@@ -138,6 +127,8 @@ public partial class LanSaveUploadServer
         NetworkStream stream,
         Dictionary<string, string> headers,
         ArraySegment<byte> initialBody,
+        bool isModMode,
+        long maxRequestBytesLimit,
         CancellationToken ct)
     {
         if (!headers.TryGetValue("Content-Type", out string? contentType)
@@ -169,8 +160,7 @@ public partial class LanSaveUploadServer
                 return;
             }
 
-            long maxRequestBytes = Interlocked.Read(ref _maxHttpRequestBytes);
-            if (contentLength > maxRequestBytes)
+            if (contentLength > maxRequestBytesLimit)
             {
                 await WriteJsonResponseAsync(stream, 413, "Content Too Large", new LanUploadResponseDto
                 {
@@ -204,7 +194,6 @@ public partial class LanSaveUploadServer
             return;
         }
 
-        long maxRequestBytesLimit = Interlocked.Read(ref _maxHttpRequestBytes);
         TimeSpan uploadTotalTimeout = TimeSpan.FromSeconds(
             maxRequestBytesLimit > DefaultMaxHttpRequestBytes ? 600 : MaxChunkedUploadTotalSeconds);
         // Account bytes and advance idle activity strictly once at the bodyStream layer
@@ -282,6 +271,10 @@ public partial class LanSaveUploadServer
                     {
                         throw new UploadRejectException(400, "Bad Request", nameErr);
                     }
+                    if (isModMode && !safeName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new UploadRejectException(400, "Bad Request", "Mod 模式仅允许上传 .zip 压缩包");
+                    }
 
                     using Stream partStream = reader.OpenPartBodyStream();
                     StagingOperationResult stageRes = ImportStagingQueue.StageStreamWithResult(
@@ -291,12 +284,16 @@ public partial class LanSaveUploadServer
                         safeName,
                         string.IsNullOrWhiteSpace(partMime) ? "application/octet-stream" : partMime,
                         -1,
-                        GetMaxZipBytesForCurrentMode());
+                        LanUploadLimits.GetMaxZipBytes(isModMode));
                     if (!stageRes.Ok || stageRes.StagedFile == null)
                     {
                         throw new UploadRejectException(stageRes.RecommendedHttpStatus, stageRes.RecommendedHttpReason, stageRes.Error);
                     }
                     ImportBatchFilePayload stagedFile = stageRes.StagedFile;
+                    if (isModMode && stagedFile.DetectedMagic != "zip")
+                    {
+                        throw new UploadRejectException(400, "Bad Request", "Mod 文件缺少 ZIP 文件头");
+                    }
 
                     if (stagedFile.DetectedMagic == "unknown")
                     {

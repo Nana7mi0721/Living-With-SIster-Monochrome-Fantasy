@@ -7,12 +7,14 @@ import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.os.StatFs
 import android.provider.MediaStore
 import android.view.Display
@@ -102,6 +104,23 @@ internal class IoExecutorLifecycle(
 }
 
 internal object AndroidExportHelpers {
+    fun exportDestinationError(
+        scheme: String?,
+        authority: String?,
+        packageName: String,
+        selfAuthorities: Set<String>,
+        hasWriteGrant: () -> Boolean,
+    ): String? {
+        if (scheme != "content") return "导出目标必须是 content:// 文档"
+        val blocked = StagingSecurityPolicy.isUriBlocked(
+            scheme, authority, path = null, packageName, selfAuthorities, privateRoots = emptyList(),
+        )
+        if (blocked == "self_provider_uri") return "不能导出到应用自身的文件提供程序"
+        if (blocked != null) return "导出目标的文档提供程序无效"
+        if (!hasWriteGrant()) return "未获得目标文档的写入权限，请重新选择保存位置"
+        return null
+    }
+
     fun tryResolveCanonicalSourcePath(
         sourceFile: File,
         canonicalizer: (File) -> String = { it.canonicalPath },
@@ -191,7 +210,11 @@ internal object AndroidExportHelpers {
     ): OutputStream {
         val stream = try {
             openWithMode("wt")
-        } catch (_: Exception) {
+        } catch (_: java.io.FileNotFoundException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        } catch (_: UnsupportedOperationException) {
             null
         } ?: openWithMode("w")
         return stream ?: throw IllegalStateException("openOutputStream returned null")
@@ -1140,6 +1163,20 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
             emitSaveExportFailed(reason, pending.exportToken)
         } ?: return
         try {
+            @Suppress("DEPRECATION")
+            val providers = context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_PROVIDERS).providers
+            val selfAuthorities = providers.orEmpty().flatMap { it.authority.orEmpty().split(';') }.toSet()
+            val error = AndroidExportHelpers.exportDestinationError(
+                destUri.scheme, destUri.authority, context.packageName, selfAuthorities,
+            ) {
+                context.checkUriPermission(
+                    destUri, Process.myPid(), Process.myUid(), Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+            if (error != null) {
+                emitSaveExportFailed(error, pending.exportToken)
+                return
+            }
             val resolver = context.contentResolver
             val out = AndroidExportHelpers.openOutputStreamWithFallback { mode ->
                 resolver.openOutputStream(destUri, mode)
@@ -1156,9 +1193,10 @@ class LwsmfAndroidImporter(godot: Godot) : GodotPlugin(godot) {
                 target.flush()
             }
             emitSaveExported("已保存到手机目录：${pending.safeName}", pending.exportToken)
+        } catch (_: SecurityException) {
+            emitSaveExportFailed("目标文档拒绝写入，请重新选择保存位置", pending.exportToken)
         } catch (e: Exception) {
-            val detail = e.message?.takeIf { it.isNotBlank() } ?: "unknown"
-            emitSaveExportFailed("写入目标文件失败：$detail", pending.exportToken)
+            emitSaveExportFailed("写入目标文件失败：${e.javaClass.simpleName}", pending.exportToken)
         }
     }
 

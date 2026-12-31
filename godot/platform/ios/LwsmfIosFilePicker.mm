@@ -163,6 +163,21 @@ static NSString *LwsmfTruncateUtf8Scalars(NSString *input, NSUInteger maxBytes) 
     return out;
 }
 
+static BOOL LwsmfHasWindowsDeviceStem(NSString *name) {
+    NSRange dot = [name rangeOfString:@"."];
+    NSString *stem = dot.location == NSNotFound ? name : [name substringToIndex:dot.location];
+    stem = [stem stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].uppercaseString;
+    if ([stem isEqualToString:@"CON"] || [stem isEqualToString:@"PRN"]
+        || [stem isEqualToString:@"AUX"] || [stem isEqualToString:@"NUL"]) {
+        return YES;
+    }
+    if (stem.length == 4 && ([stem hasPrefix:@"COM"] || [stem hasPrefix:@"LPT"])) {
+        unichar digit = [stem characterAtIndex:3];
+        return digit >= '1' && digit <= '9';
+    }
+    return NO;
+}
+
 static NSString *LwsmfSanitizeFilename(NSString *rawName, NSString *fallback) {
     static constexpr NSUInteger kMaxFilenameUtf8Bytes = 200;
     if (rawName == nil || rawName.length == 0) {
@@ -175,23 +190,29 @@ static NSString *LwsmfSanitizeFilename(NSString *rawName, NSString *fallback) {
     }
     NSMutableString *cleaned = [NSMutableString stringWithCapacity:leaf.length];
     NSCharacterSet *controlChars = [NSCharacterSet controlCharacterSet];
+    NSCharacterSet *reservedChars = [NSCharacterSet characterSetWithCharactersInString:@"<>:\"/\\|?*"];
     for (NSUInteger i = 0; i < leaf.length; i++) {
         unichar ch = [leaf characterAtIndex:i];
         if ([controlChars characterIsMember:ch] || ch == 0) {
             continue;
         }
-        if (ch == '/' || ch == '\\' || ch == ':') {
+        if ([reservedChars characterIsMember:ch]) {
             [cleaned appendString:@"_"];
         } else {
             [cleaned appendFormat:@"%C", ch];
         }
     }
-    NSString *trimmed = [cleaned stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSMutableCharacterSet *edges = [[NSCharacterSet whitespaceAndNewlineCharacterSet] mutableCopy];
+    [edges addCharactersInString:@"."];
+    NSString *trimmed = [cleaned stringByTrimmingCharactersInSet:edges];
     while ([trimmed containsString:@".."]) {
         trimmed = [trimmed stringByReplacingOccurrencesOfString:@".." withString:@"_"];
     }
-    if (trimmed.length == 0 || [trimmed isEqualToString:@"."] || [trimmed isEqualToString:@".."]) {
+    if (trimmed.length == 0) {
         return fallback;
+    }
+    if (LwsmfHasWindowsDeviceStem(trimmed)) {
+        trimmed = [@"_" stringByAppendingString:trimmed];
     }
     // Strip any unpaired UTF-16 surrogates even when total length is small.
     NSUInteger utf8Bytes = [trimmed lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
@@ -206,7 +227,8 @@ static NSString *LwsmfSanitizeFilename(NSString *rawName, NSString *fallback) {
             NSUInteger extBytes = [ext lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
             if (extBytes >= 2 && extBytes <= 32) {
                 NSString *stem = [trimmed substringToIndex:dotRange.location];
-                NSString *cutStem = LwsmfTruncateUtf8Scalars(stem, kMaxFilenameUtf8Bytes - extBytes);
+                NSString *cutStem = [LwsmfTruncateUtf8Scalars(stem, kMaxFilenameUtf8Bytes - extBytes)
+                    stringByTrimmingCharactersInSet:edges];
                 if (cutStem.length > 0) {
                     trimmed = [cutStem stringByAppendingString:ext];
                 } else {
@@ -219,15 +241,15 @@ static NSString *LwsmfSanitizeFilename(NSString *rawName, NSString *fallback) {
             trimmed = LwsmfTruncateUtf8Scalars(trimmed, kMaxFilenameUtf8Bytes);
         }
     }
-    trimmed = [trimmed stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (trimmed.length == 0 || [trimmed isEqualToString:@"."] || [trimmed isEqualToString:@".."]) {
+    trimmed = [trimmed stringByTrimmingCharactersInSet:edges];
+    if (trimmed.length == 0 || LwsmfHasWindowsDeviceStem(trimmed)) {
         return fallback;
     }
     return trimmed;
 }
 
 static BOOL LwsmfIsSafeBatchId(NSString *batchId) {
-    if (batchId == nil || batchId.length == 0 || batchId.length > 128) {
+    if (batchId == nil || batchId.length == 0 || batchId.length > 64) {
         return NO;
     }
     for (NSUInteger i = 0; i < batchId.length; i++) {
@@ -2069,14 +2091,24 @@ LWSMF_IOS_EXPORT int lwsmf_ios_poll_pending_batch(char *out_buf, int buf_len) {
                 return 0;
             }
 
-            NSDictionary *firstBatch = sPendingBatches.firstObject;
-            NSError *err = nil;
-            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:firstBatch
-                                                               options:NSJSONWritingWithoutEscapingSlashes
-                                                                 error:&err];
-            if (jsonData == nil || err != nil) {
+            // Keep snapshots stable for managed acknowledgement and within the bridge's 4 MiB buffer.
+            NSData *jsonData = nil;
+            while (sPendingBatches.count > 0) {
+                NSDictionary *firstBatch = sPendingBatches.firstObject;
+                NSError *err = nil;
+                jsonData = [NSJSONSerialization dataWithJSONObject:firstBatch
+                    options:NSJSONWritingWithoutEscapingSlashes | NSJSONWritingSortedKeys error:&err];
+                if (jsonData != nil && err == nil && jsonData.length < 4U * 1024U * 1024U) {
+                    break;
+                }
                 [sPendingBatches removeObjectAtIndex:0];
-                LwsmfSavePendingBatchesLocked();
+                if (!LwsmfSavePendingBatchesLocked()) {
+                    [sPendingBatches insertObject:firstBatch atIndex:0];
+                    return 0;
+                }
+                jsonData = nil;
+            }
+            if (jsonData == nil) {
                 return 0;
             }
 
@@ -2106,7 +2138,6 @@ LWSMF_IOS_EXPORT int lwsmf_ios_ack_pending_batch(const char *batch_id) {
         }
 
         BOOL removed = NO;
-        BOOL saveFailed = NO;
         @synchronized(LwsmfStagingLock()) {
             if (!LwsmfLoadPendingBatchesLocked()) {
                 return 0;
@@ -2128,13 +2159,12 @@ LWSMF_IOS_EXPORT int lwsmf_ios_ack_pending_batch(const char *batch_id) {
                         removed = YES;
                     } else {
                         [sPendingBatches insertObject:foundBatch atIndex:foundIndex];
-                        saveFailed = YES;
                     }
                 }
             }
         }
 
-        if (saveFailed) {
+        if (!removed) {
             return 0;
         }
 
@@ -2144,11 +2174,10 @@ LWSMF_IOS_EXPORT int lwsmf_ios_ack_pending_batch(const char *batch_id) {
             NSFileManager *fm = [NSFileManager defaultManager];
             if ([fm fileExistsAtPath:batchDir]) {
                 [fm removeItemAtPath:batchDir error:nil];
-                removed = YES;
             }
         }
 
-        return removed ? 1 : 0;
+        return 1;
     }
 }
 

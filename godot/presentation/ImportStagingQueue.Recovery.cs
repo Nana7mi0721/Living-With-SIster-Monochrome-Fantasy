@@ -397,7 +397,7 @@ public partial class ImportStagingQueue
     }
 
     private bool ValidateExternalBatch(
-        ImportBatchPayload candidate,
+        ImportBatchPayload? candidate,
         string stagingRoot,
         out ImportBatchPayload? validated,
         out string error,
@@ -421,7 +421,7 @@ public partial class ImportStagingQueue
             return false;
         }
 
-        List<string> allowedRoots = GetAllowedStagingRoots(stagingRoot, candidate.Source);
+        List<string> allowedRoots = GetAllowedStagingRoots(stagingRoot);
         var cleanFiles = new List<ImportBatchFilePayload>(candidate.Files.Count);
         foreach (ImportBatchFilePayload file in candidate.Files)
         {
@@ -465,14 +465,14 @@ public partial class ImportStagingQueue
                 return false;
             }
 
-            if (HasReparsePointInsideRoot(matchedRoot, canonicalFilePath))
+            if (CheckReparsePointsInsideRoot(matchedRoot, canonicalFilePath))
             {
                 error = "拒绝 Staging 目录内的符号链接路径";
                 return false;
             }
 
             string? matchedLexicalRoot = FindContainingRoot(lexicalFilePath, allowedRoots);
-            if (matchedLexicalRoot != null && HasReparsePointInsideRoot(matchedLexicalRoot, lexicalFilePath))
+            if (matchedLexicalRoot != null && CheckReparsePointsInsideRoot(matchedLexicalRoot, lexicalFilePath))
             {
                 error = "拒绝 Staging 目录内的符号链接路径";
                 return false;
@@ -483,19 +483,19 @@ public partial class ImportStagingQueue
             string sha;
             try
             {
-                if (!File.Exists(canonicalFilePath))
+                FileAttributes attributes = File.GetAttributes(canonicalFilePath);
+                if ((attributes & FileAttributes.Directory) != 0)
                 {
-                    error = $"Staging 文件不存在: {safeName}";
+                    error = "拒绝目录进入 Staging 文件队列";
                     return false;
                 }
 
-                var info = new FileInfo(canonicalFilePath);
-                if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
+                if ((attributes & FileAttributes.ReparsePoint) != 0)
                 {
                     error = "拒绝链接文件进入 Staging 队列";
                     return false;
                 }
-                fileLength = info.Length;
+                fileLength = new FileInfo(canonicalFilePath).Length;
                 if (fileLength <= 0)
                 {
                     error = $"Staging 文件为空: {safeName}";
@@ -519,6 +519,11 @@ public partial class ImportStagingQueue
                     return false;
                 }
                 sha = actualSha;
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                error = $"Staging 文件不存在: {safeName}";
+                return false;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {

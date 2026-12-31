@@ -13,16 +13,99 @@ public partial class ImportStagingQueue
 {
     public bool IngestExternalBatchJson(string rawJson)
     {
-        LastError = "";
-        if (string.IsNullOrWhiteSpace(rawJson))
+        if (OperatingSystem.IsIOS())
         {
-            return true;
+            using var picker = new IosFilePickerBridge();
+            return IngestNativeBatches(rawJson, picker.PollPendingBatchJson, picker.AckPendingBatch, oneAtATime: true);
         }
+        if (OperatingSystem.IsAndroid() && Godot.Engine.HasSingleton("LwsmfAndroidImporter"))
+        {
+            var importer = Godot.Engine.GetSingleton("LwsmfAndroidImporter");
+            return IngestNativeBatches(rawJson,
+                () => importer.Call("poll_pending_batches").AsString(),
+                id => importer.Call("ack_batch", id).AsBool(), oneAtATime: false);
+        }
+        LastError = "";
+        return IngestBatchSnapshot(rawJson, out _);
+    }
 
-        List<ImportBatchPayload>? parsedBatches;
+    internal bool IngestNativeBatches(string rawJson, Func<string> poll, Func<string, bool> acknowledge, bool oneAtATime)
+    {
+        LastError = "";
+        for (int i = 0; i < MaxPendingBatches && !string.IsNullOrWhiteSpace(rawJson); i++)
+        {
+            IngestBatchSnapshot(rawJson, out HashSet<string> terminalIds);
+            if (terminalIds.Count == 0)
+                break;
+
+            // Native acknowledgement deletes staged files. Only acknowledge the exact snapshot still pending.
+            if (!string.Equals(rawJson, poll(), StringComparison.Ordinal))
+            {
+                LastError = "原生导入队列已变化，待下次轮询重试";
+                return false;
+            }
+            foreach (string id in terminalIds)
+            {
+                if (!acknowledge(id))
+                {
+                    LastError = "无法确认已拒绝的原生导入批次，待下次轮询重试";
+                    return false;
+                }
+            }
+            if (!oneAtATime)
+                break;
+            rawJson = poll();
+        }
+        return LastError.Length == 0;
+    }
+
+    private bool IngestBatchSnapshot(string rawJson, out HashSet<string> terminalIds)
+    {
+        terminalIds = new HashSet<string>(StringComparer.Ordinal);
+        if (string.IsNullOrWhiteSpace(rawJson))
+            return true;
+
+        string stagingRoot = GetStagingRoot();
+        var validated = new List<ImportBatchPayload>();
+        var retainedIds = new HashSet<string>(StringComparer.Ordinal);
         try
         {
-            parsedBatches = ParseBatchInputJson(rawJson);
+            foreach (JsonElement item in EnumerateBatchInput(rawJson))
+            {
+                string? id = item.ValueKind == JsonValueKind.Object
+                    && item.TryGetProperty("batch_id", out JsonElement key) && key.ValueKind == JsonValueKind.String
+                    ? key.GetString() : null;
+                bool transient = false;
+                string err;
+                try
+                {
+                    var candidate = item.Deserialize(PresentationJsonContext.Default.ImportBatchPayload);
+                    if (ValidateExternalBatch(candidate, stagingRoot, out ImportBatchPayload? cleanBatch, out err, out transient)
+                        && cleanBatch != null)
+                    {
+                        validated.Add(cleanBatch);
+                        retainedIds.Add(cleanBatch.BatchId);
+                        continue;
+                    }
+                }
+                catch (JsonException ex)
+                {
+                    err = $"外部导入批次格式无效: {ex.Message}";
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    transient = true;
+                    err = $"读取待导入批次文件失败（稍后重试）: {ex.Message}";
+                }
+                LastError = PathRedactor.Redact(err);
+                if (TryValidateBatchId(id, out string safeId, out _) && id == safeId)
+                {
+                    if (transient)
+                        retainedIds.Add(safeId);
+                    else
+                        terminalIds.Add(safeId);
+                }
+            }
         }
         catch (JsonException ex)
         {
@@ -30,34 +113,9 @@ public partial class ImportStagingQueue
             return false;
         }
 
-        if (parsedBatches == null || parsedBatches.Count == 0)
-        {
-            return true;
-        }
-
-        string stagingRoot = GetStagingRoot();
-        var validated = new List<ImportBatchPayload>(parsedBatches.Count);
-        foreach (ImportBatchPayload candidate in parsedBatches)
-        {
-            bool valid;
-            string err;
-            try
-            {
-                valid = ValidateExternalBatch(candidate, stagingRoot, out ImportBatchPayload? cleanBatch, out err, out _);
-                if (valid && cleanBatch != null)
-                {
-                    validated.Add(cleanBatch);
-                    continue;
-                }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                LastError = PathRedactor.Redact($"读取待导入批次文件失败（稍后重试）: {ex.Message}");
-                return false;
-            }
-            LastError = PathRedactor.Redact(err);
-            return false;
-        }
+        terminalIds.ExceptWith(retainedIds);
+        if (validated.Count == 0)
+            return LastError.Length == 0;
 
         lock (QueueLock)
         {
@@ -88,7 +146,7 @@ public partial class ImportStagingQueue
             MarkRootBaselineDirtyUnsafe(stagingRoot);
         }
 
-        return true;
+        return LastError.Length == 0;
     }
 
     public Godot.Collections.Dictionary StageBytes(
@@ -961,32 +1019,23 @@ public partial class ImportStagingQueue
         return span[i..];
     }
 
-    private static List<ImportBatchPayload>? ParseBatchInputJson(string rawJson)
+    private static IEnumerable<JsonElement> EnumerateBatchInput(string rawJson)
     {
-        string trimmed = rawJson.Trim();
-        if (trimmed.Length == 0)
+        using JsonDocument doc = JsonDocument.Parse(rawJson);
+        JsonElement root = doc.RootElement;
+        if (root.ValueKind == JsonValueKind.Object)
         {
-            return null;
+            if (!root.TryGetProperty("batches", out JsonElement batches))
+            {
+                yield return root;
+                yield break;
+            }
+            root = batches;
         }
-        if (trimmed[0] == '[')
-        {
-            return JsonSerializer.Deserialize(trimmed, PresentationJsonContext.Default.ListImportBatchPayload);
-        }
-
-        using JsonDocument doc = JsonDocument.Parse(trimmed);
-        if (doc.RootElement.ValueKind != JsonValueKind.Object)
-        {
+        if (root.ValueKind != JsonValueKind.Array)
             throw new JsonException("JSON root must be an object or array.");
-        }
-
-        if (doc.RootElement.TryGetProperty("batches", out _))
-        {
-            PendingImportsIndex? idx = JsonSerializer.Deserialize(trimmed, PresentationJsonContext.Default.PendingImportsIndex);
-            return idx?.Batches;
-        }
-
-        ImportBatchPayload? single = JsonSerializer.Deserialize(trimmed, PresentationJsonContext.Default.ImportBatchPayload);
-        return single != null ? [single] : null;
+        foreach (JsonElement item in root.EnumerateArray())
+            yield return item;
     }
 
     private static PendingImportsIndex ReadIndexUnsafe(string stagingRoot)

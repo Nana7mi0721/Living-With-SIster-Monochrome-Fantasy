@@ -17,6 +17,8 @@ public partial class LanSaveUploadServer
         string modsDir;
         lock (_lifecycleLock)
         {
+            if (_transferMode != "mod")
+                return 0;
             modsDir = _modsDirectory;
         }
         if (string.IsNullOrWhiteSpace(modsDir) || !Directory.Exists(modsDir))
@@ -78,8 +80,8 @@ public partial class LanSaveUploadServer
         }
 
         bool isUploadPath = string.Equals(path, "/upload", StringComparison.Ordinal);
-        bool isMetaPath = string.Equals(path, "/api/meta", StringComparison.Ordinal);
-        bool isPullPath = string.Equals(path, "/api/pull/saves.zip", StringComparison.Ordinal);
+        bool isMetaPath = path is "/api/meta" or "/api/peer/meta";
+        bool isPullPath = path is "/api/pull/saves.zip" or "/api/pull-saves";
         bool isPeerModsPath = string.Equals(path, "/api/peer/mods", StringComparison.Ordinal);
         bool isPeerModsDownloadPath = string.Equals(path, "/api/peer/mods/download", StringComparison.Ordinal);
         bool isApiPath = isUploadPath || isMetaPath || isPullPath || isPeerModsPath || isPeerModsDownloadPath;
@@ -92,12 +94,18 @@ public partial class LanSaveUploadServer
 
         string activeToken;
         bool tokenExpired;
+        bool isModMode;
+        string sharedDirectory;
+        long maxRequestBytes;
         lock (_lifecycleLock)
         {
             tokenExpired = IsTokenExpiredUnsafe();
             if (tokenExpired)
                 _token = "";
             activeToken = _token;
+            isModMode = _transferMode == "mod";
+            sharedDirectory = isModMode ? _modsDirectory : _saveDirectory;
+            maxRequestBytes = Interlocked.Read(ref _maxHttpRequestBytes);
         }
 
         long remainingLockoutMs = _authFailures.RemainingLockoutMs(remoteIp);
@@ -142,16 +150,20 @@ public partial class LanSaveUploadServer
 
         _authFailures.Reset(remoteIp);
         lock (_lifecycleLock) { _consecutiveAuthFailures = 0; }
+        if (isModMode ? isPullPath : isPeerModsPath || isPeerModsDownloadPath)
+        {
+            await WriteJsonResponseAsync(stream, 403, "Forbidden", new LanUploadResponseDto
+            {
+                Ok = false,
+                Error = "当前传输模式不允许此操作",
+            }, ct).ConfigureAwait(false);
+            return true;
+        }
         TouchActivity();
 
         if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase) && string.Equals(path, "/", StringComparison.Ordinal))
         {
-            long maxZipMiB = Interlocked.Read(ref _maxHttpRequestBytes) > DefaultMaxHttpRequestBytes ? 512 : 128;
-            bool isModMode;
-            lock (_lifecycleLock)
-            {
-                isModMode = string.Equals(_transferMode, "mod", StringComparison.OrdinalIgnoreCase);
-            }
+            long maxZipMiB = maxRequestBytes > DefaultMaxHttpRequestBytes ? 512 : 128;
             byte[] nonceBytes = new byte[16];
             System.Security.Cryptography.RandomNumberGenerator.Fill(nonceBytes);
             string cspNonce = Convert.ToBase64String(nonceBytes);
@@ -162,31 +174,32 @@ public partial class LanSaveUploadServer
 
         if (string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase) && isUploadPath)
         {
-            await HandleUploadPostAsync(stream, headers, initialBody, ct).ConfigureAwait(false);
+            await HandleUploadPostAsync(stream, headers, initialBody, isModMode,
+                isModMode ? maxRequestBytes : DefaultMaxHttpRequestBytes, ct).ConfigureAwait(false);
             return true;
         }
 
         if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase) && isMetaPath)
         {
-            await HandlePeerMetaGetAsync(stream, ct).ConfigureAwait(false);
+            await HandlePeerMetaGetAsync(stream, isModMode, sharedDirectory, ct).ConfigureAwait(false);
             return true;
         }
 
         if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase) && isPullPath)
         {
-            await HandlePullSavesZipGetAsync(stream, ct).ConfigureAwait(false);
+            await HandlePullSavesZipGetAsync(stream, sharedDirectory, ct).ConfigureAwait(false);
             return true;
         }
 
         if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase) && isPeerModsPath)
         {
-            await HandlePeerModsListGetAsync(stream, ct).ConfigureAwait(false);
+            await HandlePeerModsListGetAsync(stream, sharedDirectory, ct).ConfigureAwait(false);
             return true;
         }
 
         if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase) && isPeerModsDownloadPath)
         {
-            await HandlePeerModDownloadGetAsync(stream, rawQuery, ct).ConfigureAwait(false);
+            await HandlePeerModDownloadGetAsync(stream, sharedDirectory, rawQuery, ct).ConfigureAwait(false);
             return true;
         }
 
@@ -200,25 +213,21 @@ public partial class LanSaveUploadServer
         return true;
     }
 
-    private async Task HandlePeerMetaGetAsync(NetworkStream stream, CancellationToken ct)
+    private async Task HandlePeerMetaGetAsync(NetworkStream stream, bool isModMode, string sharedDirectory, CancellationToken ct)
     {
-        string saveDir;
-        string modsDir;
         string deviceName;
         string platform;
         string appVersion;
         lock (_lifecycleLock)
         {
-            saveDir = _saveDirectory;
-            modsDir = _modsDirectory;
             deviceName = _deviceName;
             platform = _platform;
             appVersion = _appVersion;
         }
 
-        List<string> files = CollectNativeTransferableSaveFileNames(saveDir);
+        List<string> files = isModMode ? [] : CollectNativeTransferableSaveFileNames(sharedDirectory);
         int slotCount = CountSlotSaveFiles(files);
-        int modCount = CollectShareableModZipNames(modsDir).Count;
+        int modCount = isModMode ? CollectShareableModZipNames(sharedDirectory).Count : 0;
         var dto = new LanPeerMetaDto
         {
             Ok = true,
@@ -234,7 +243,7 @@ public partial class LanSaveUploadServer
         await WriteMetaJsonResponseAsync(stream, dto, ct).ConfigureAwait(false);
     }
 
-    private async Task HandlePeerModsListGetAsync(NetworkStream stream, CancellationToken ct)
+    private async Task HandlePeerModsListGetAsync(NetworkStream stream, string modsDir, CancellationToken ct)
     {
         bool acquiredPullSlot;
         try
@@ -257,12 +266,10 @@ public partial class LanSaveUploadServer
 
         try
         {
-            string modsDir;
             string deviceName;
             string platform;
             lock (_lifecycleLock)
             {
-                modsDir = _modsDirectory;
                 deviceName = _deviceName;
                 platform = _platform;
             }
@@ -337,14 +344,8 @@ public partial class LanSaveUploadServer
         }
     }
 
-    private async Task HandlePeerModDownloadGetAsync(NetworkStream stream, string rawQuery, CancellationToken ct)
+    private async Task HandlePeerModDownloadGetAsync(NetworkStream stream, string modsDir, string rawQuery, CancellationToken ct)
     {
-        string modsDir;
-        lock (_lifecycleLock)
-        {
-            modsDir = _modsDirectory;
-        }
-
         string requestedName = LanHttpRequestParser.ExtractQueryParam(rawQuery, "name").Trim();
         if (!LanPeerDiscoveryProtocol.IsSafePeerModLeafName(requestedName))
         {
@@ -625,13 +626,11 @@ public partial class LanSaveUploadServer
         return true;
     }
 
-    private async Task HandlePullSavesZipGetAsync(NetworkStream stream, CancellationToken ct)
+    private async Task HandlePullSavesZipGetAsync(NetworkStream stream, string saveDir, CancellationToken ct)
     {
-        string saveDir;
         string stagingRoot;
         lock (_lifecycleLock)
         {
-            saveDir = _saveDirectory;
             stagingRoot = _resolvedStagingRoot;
         }
         if (string.IsNullOrWhiteSpace(stagingRoot))

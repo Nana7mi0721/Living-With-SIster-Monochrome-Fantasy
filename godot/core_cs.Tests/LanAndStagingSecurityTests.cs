@@ -4,6 +4,11 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Lwsmf.Core;
@@ -14,6 +19,231 @@ namespace Lwsmf.Core.Tests;
 
 public sealed class LanAndStagingSecurityTests
 {
+    // The core test project has no Godot dependency. Exercise the Release handlers without constructing native RefCounted objects.
+    private static object CreatePresentationInstance(string name)
+    {
+        string bin = Path.Combine(FindGodotRoot(), ".godot", "mono", "temp", "bin", "Release");
+        Assembly.LoadFrom(Path.Combine(bin, "GodotSharp.dll"));
+        var assembly = Assembly.LoadFrom(Path.Combine(bin, "Lwsmf.dll"));
+        Type type = assembly.GetType("Lwsmf.Presentation." + name, throwOnError: true)!;
+        object instance = RuntimeHelpers.GetUninitializedObject(type);
+        GC.SuppressFinalize(instance);
+        return instance;
+    }
+
+    private static T Bind<T>(object target, string name) where T : Delegate =>
+        target.GetType().GetMethod(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!
+            .CreateDelegate<T>(target);
+
+    private sealed class StagingFixture : IDisposable
+    {
+        public readonly string Root = CreateTempDir("staging");
+        public readonly object Queue = CreatePresentationInstance("ImportStagingQueue");
+        public readonly Func<string, Func<string>, Func<string, bool>, bool, bool> Ingest;
+        private readonly PropertyInfo _quota;
+
+        public StagingFixture()
+        {
+            Bind<Action<string>>(Queue, "SetStagingRoot")(Root);
+            _quota = Queue.GetType().GetProperty("MaxTotalStagingBytesOverrideForTesting", BindingFlags.Static | BindingFlags.NonPublic)!;
+            _quota.SetValue(null, 1024L * 1024L);
+            Ingest = Bind<Func<string, Func<string>, Func<string, bool>, bool, bool>>(Queue, "IngestNativeBatches");
+        }
+
+        public string Batch(string id, string displayName)
+        {
+            string file = Path.Combine(Directory.CreateDirectory(Path.Combine(Root, id)).FullName, "data.json");
+            File.WriteAllText(file, "{}");
+            string path = JsonSerializer.Serialize(file, LwsmfJsonContext.Default.String);
+            return $$"""
+                {"batch_id":"{{id}}","files":[{"staging_path":{{path}},"display_name":"{{displayName}}"}]}
+                """;
+        }
+
+        public string[] PendingIds()
+        {
+            using var doc = JsonDocument.Parse(Bind<Func<string>>(Queue, "PollPendingBatchesJson")());
+            return doc.RootElement.GetProperty("batches").EnumerateArray()
+                .Select(item => item.GetProperty("batch_id").GetString()!).ToArray();
+        }
+
+        public void Dispose()
+        {
+            _quota.SetValue(null, null);
+            Directory.Delete(Root, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("CON.sav")]
+    [InlineData("nul.json")]
+    [InlineData("com1.zip")]
+    [InlineData("LPT9.rpgsave")]
+    [InlineData("con .sav")]
+    [InlineData("aux.tar.gz")]
+    public void NativeQueue_AcknowledgesOnlyReservedHeadAndIngestsNextBatchImmediately(string name)
+    {
+        using var staging = new StagingFixture();
+        var pending = new Queue<string>([staging.Batch("bad", name), staging.Batch("next", "_" + name)]);
+        string Poll() => pending.Peek();
+        bool Ack(string id)
+        {
+            Assert.Equal("bad", id);
+            pending.Dequeue();
+            return true;
+        }
+
+        Assert.False(staging.Ingest(Poll(), Poll, Ack, true));
+        Assert.Single(pending);
+        Assert.Equal(["next"], staging.PendingIds());
+        Assert.True(staging.Ingest(Poll(), Poll, Ack, true));
+        Assert.Equal(["next"], staging.PendingIds());
+    }
+
+    [Fact]
+    public void NativeQueue_MixedArraySkipsMalformedBatchesAndRetainsTransientFilesForRetry()
+    {
+        using var staging = new StagingFixture();
+        string reserved = staging.Batch("reserved", "Con.sav");
+        string busy = staging.Batch("busy", "save_01.json");
+        string valid = staging.Batch("ready", "save_02.json");
+        string snapshot = $$"""[{{reserved}},{"batch_id":"malformed","files":42},{{busy}},{{valid}}]""";
+        var acked = new List<string>();
+        using (File.Open(Path.Combine(staging.Root, "busy", "data.json"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.False(staging.Ingest(snapshot, () => snapshot, id => { acked.Add(id); return true; }, false));
+            Assert.Equal(["malformed", "reserved"], acked.OrderBy(id => id));
+            Assert.Equal(["ready"], staging.PendingIds());
+        }
+        Assert.True(staging.Ingest(busy, () => busy, _ => throw new InvalidOperationException(), false));
+        Assert.Equal(["ready", "busy"], staging.PendingIds());
+    }
+
+    [Fact]
+    public void NativeQueue_DoesNotAcknowledgeStaleSnapshotsOrDiscardValidSiblingsWithTheSameId()
+    {
+        using var staging = new StagingFixture();
+        string rejected = staging.Batch("same", "prn.sav");
+        string valid = staging.Batch("same", "SaveData01.sav");
+        bool UnexpectedAck(string id) => throw new InvalidOperationException(id);
+        Assert.False(staging.Ingest(rejected, () => valid, UnexpectedAck, true));
+        string mixed = $"[{rejected},{valid}]";
+        Assert.False(staging.Ingest(mixed, () => mixed, UnexpectedAck, false));
+        Assert.Equal(["same"], staging.PendingIds());
+    }
+
+    private sealed class LanFixture : IDisposable
+    {
+        private readonly StagingFixture _staging = new();
+        private readonly SemaphoreSlim _pullSlots = new(2);
+        private readonly object _server = CreatePresentationInstance("LanSaveUploadServer");
+        private readonly Func<NetworkStream, string, CancellationToken, Task<bool>> _handle;
+        private readonly string _pin;
+
+        public LanFixture(string mode)
+        {
+            FieldInfo Field(string name) => _server.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!;
+            Field("_lifecycleLock").SetValue(_server, new object());
+            Field("_pullSlots").SetValue(_server, _pullSlots);
+            Field("_stagingQueue").SetValue(_server, _staging.Queue);
+            foreach (string name in new[] { "_completedBatches", "_modMetaCache", "_authFailures" })
+            {
+                var field = Field(name);
+                object[] args = name == "_authFailures" ? [10, 30, 60_000L, null!, 0L] : [];
+                field.SetValue(_server, Activator.CreateInstance(field.FieldType, args));
+            }
+            Bind<Action>(_server, "RotateTokenUnsafe")();
+            _pin = Bind<Func<string>>(_server, "GetToken")();
+            Bind<Action<int>>(_server, "SetHeaderReadTimeoutMs")(5000);
+            Bind<Action<string>>(_server, "SetStagingRoot")(_staging.Root);
+            var saves = Directory.CreateDirectory(Path.Combine(_staging.Root, "saves"));
+            var mods = Directory.CreateDirectory(Path.Combine(_staging.Root, "mods"));
+            File.WriteAllText(Path.Combine(saves.FullName, "save_01.json"), "{}");
+            using (var archive = ZipFile.Open(Path.Combine(mods.FullName, "sample.zip"), ZipArchiveMode.Create))
+            using (var entry = archive.CreateEntry("Picture/test.png").Open())
+                entry.WriteByte(1);
+            Bind<Action<string>>(_server, "SetSaveDirectory")(saves.FullName);
+            Bind<Action<string>>(_server, "SetModsDirectory")(mods.FullName);
+            Bind<Action<string>>(_server, "SetTransferMode")(mode);
+            _handle = Bind<Func<NetworkStream, string, CancellationToken, Task<bool>>>(_server, "HandleHttpRequestAsync");
+        }
+
+        public async Task<string> Request(string path, int status, string? fileName = null, long? declaredBytes = null)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            using var client = new TcpClient();
+            await client.ConnectAsync((IPEndPoint)listener.LocalEndpoint, timeout.Token);
+            using var peer = await listener.AcceptTcpClientAsync(timeout.Token);
+            string method = fileName == null ? "GET" : "POST";
+            string request = $"{method} {path} HTTP/1.1\r\nHost: localhost\r\nX-Pairing-Pin: {_pin}\r\n";
+            if (fileName != null)
+            {
+                string body = $"--part\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{fileName}\"\r\n\r\n{{}}\r\n--part--\r\n";
+                request += $"Content-Type: multipart/form-data; boundary=part\r\nContent-Length: {declaredBytes ?? body.Length}\r\n\r\n{body}";
+            }
+            else
+                request += "\r\n";
+            await client.GetStream().WriteAsync(Encoding.ASCII.GetBytes(request), timeout.Token);
+            Assert.True(await _handle(peer.GetStream(), "127.0.0.1", timeout.Token));
+            peer.Client.Shutdown(SocketShutdown.Send);
+            using var reader = new StreamReader(client.GetStream());
+            string response = await reader.ReadToEndAsync(timeout.Token);
+            Assert.StartsWith($"HTTP/1.1 {status} ", response);
+            string[] parts = response.Split("\r\n\r\n", 2);
+            if (status != 200)
+            {
+                Assert.Contains("application/json", parts[0]);
+                using var error = JsonDocument.Parse(parts[1]);
+                Assert.False(error.RootElement.GetProperty("ok").GetBoolean());
+                Assert.NotEmpty(error.RootElement.GetProperty("error").GetString()!);
+            }
+            return parts[1];
+        }
+
+        public void Dispose()
+        {
+            _pullSlots.Dispose();
+            _staging.Dispose();
+        }
+    }
+
+    [Theory]
+    [InlineData("save")]
+    [InlineData("mod")]
+    public async Task LanServer_BothDirectoriesConfigured_OnlyExposesActiveMode(string mode)
+    {
+        using var server = new LanFixture(mode);
+        bool mods = mode == "mod";
+        foreach (string path in new[] { "/api/meta", "/api/peer/meta" })
+        {
+            var meta = JsonSerializer.Deserialize(await server.Request(path, 200), LwsmfJsonContext.Default.LanPeerMetaDto);
+            Assert.NotNull(meta);
+            Assert.True(meta.Ok);
+            Assert.Equal(mods ? 0 : 1, meta.SaveCount);
+            Assert.Equal(mods ? 1 : 0, meta.ModCount);
+            Assert.Equal(mods ? Array.Empty<string>() : ["save_01.json"], meta.Files);
+        }
+        await server.Request("/api/peer/mods", mods ? 200 : 403);
+        await server.Request("/api/peer/mods/download?name=sample.zip", mods ? 200 : 403);
+        await server.Request("/api/pull-saves", mods ? 403 : 200);
+        await server.Request("/api/pull/saves.zip", mods ? 403 : 200);
+    }
+
+    [Fact]
+    public async Task LanServer_UploadEnforcesModZipAndSaveSizeCeilings()
+    {
+        using (var modServer = new LanFixture("mod"))
+        {
+            await modServer.Request("/upload", 400, "data.json");
+            await modServer.Request("/upload", 400, "fake.zip");
+        }
+        using var saveServer = new LanFixture("save");
+        await saveServer.Request("/upload", 413, "large.zip", 133L * 1024 * 1024);
+        await saveServer.Request("/upload", 200, "save_01.json");
+    }
+
     [Fact]
     public void LanPullGenerationGate_CompleteExecution_ResetsInFlightWithoutClobberingNewerPull()
     {

@@ -455,6 +455,18 @@ public partial class ImportStagingQueue : RefCounted
 
     private static bool HasReparsePointInsideRoot(string matchedRoot, string candidateFilePath)
     {
+        try
+        {
+            return CheckReparsePointsInsideRoot(matchedRoot, candidateFilePath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return true;
+        }
+    }
+
+    private static bool CheckReparsePointsInsideRoot(string matchedRoot, string candidateFilePath)
+    {
         StringComparison cmp = OperatingSystem.IsWindows()
             ? StringComparison.OrdinalIgnoreCase
             : StringComparison.Ordinal;
@@ -470,39 +482,31 @@ public partial class ImportStagingQueue : RefCounted
                 return false;
             }
 
-            if (Directory.Exists(cur))
+            if (Directory.Exists(cur) && (File.GetAttributes(cur) & FileAttributes.ReparsePoint) != 0)
             {
-                try
-                {
-                    if ((File.GetAttributes(cur) & FileAttributes.ReparsePoint) != 0)
-                    {
-                        return true;
-                    }
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    return true;
-                }
+                return true;
             }
             cur = Path.GetDirectoryName(cur);
         }
         return false;
     }
 
-    private List<string> GetAllowedStagingRoots(string primaryStagingRoot, string? source)
+    private static List<string> GetAllowedStagingRoots(string primaryStagingRoot)
     {
         var roots = new List<string>();
         AddAllowedRootWithAliases(roots, primaryStagingRoot);
 
+        if (!OperatingSystem.IsIOS() && !OperatingSystem.IsAndroid())
+            return roots;
+
         string userDir = OS.GetUserDataDir();
         if (!string.IsNullOrWhiteSpace(userDir))
         {
-            string src = source ?? "";
-            if (OperatingSystem.IsIOS() || src.StartsWith("ios_", StringComparison.OrdinalIgnoreCase))
+            if (OperatingSystem.IsIOS())
             {
                 AddAllowedRootWithAliases(roots, Path.Combine(userDir, "..", "Library", "Caches", "ImportStaging"));
             }
-            if (OperatingSystem.IsAndroid() || src.StartsWith("android_", StringComparison.OrdinalIgnoreCase))
+            else
             {
                 AddAllowedRootWithAliases(roots, Path.Combine(userDir, "..", "cache", "import_staging"));
             }

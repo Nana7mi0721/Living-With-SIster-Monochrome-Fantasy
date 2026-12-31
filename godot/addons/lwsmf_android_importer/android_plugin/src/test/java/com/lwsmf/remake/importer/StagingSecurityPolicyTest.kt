@@ -19,6 +19,33 @@ class StagingSecurityPolicyTest {
     val tempFolder = TemporaryFolder()
 
     @Test
+    fun pendingQueueSkipsIdsThatCannotBeAcknowledged() {
+        val oversized = "x".repeat(65)
+        val index = """[{"batch_id":"$oversized"},{"batch_id":"../bad"},{"batch_id":"ready"}]"""
+        assertEquals(listOf("ready"), StagingSecurityPolicy.parseBatchesJson(index).map { it.batchId })
+    }
+
+    @Test
+    fun sanitizeDisplayNamePrefixesWindowsDevicesBeforeTheFirstDot() {
+        for (name in listOf("CON.sav", "nul.json", "com1.zip", "LPT9.rpgsave", "con .sav", "aux.tar.gz", "PrN")) {
+            assertEquals("_$name", StagingSecurityPolicy.sanitizeDisplayName(name, 0))
+        }
+        assertEquals("_NUL", StagingSecurityPolicy.sanitizeDisplayName(" NUL . ", 0))
+        assertEquals("_con.sav", StagingSecurityPolicy.sanitizeDisplayName("con.sav. ", 0))
+        for (name in listOf("COM0.zip", "LPT10.sav", "console.json", "_CON.sav", "save.AUX.json")) {
+            assertEquals(name, StagingSecurityPolicy.sanitizeDisplayName(name, 0))
+        }
+    }
+
+    @Test
+    fun reservedPrefixFitsUtf8LimitAndPreservesFinalExtension() {
+        val safe = StagingSecurityPolicy.sanitizeDisplayName("CoM4." + "档".repeat(80) + ".sav", 0)
+        assertTrue(safe.startsWith("_CoM4."))
+        assertTrue(safe.endsWith(".sav"))
+        assertTrue(safe.toByteArray(Charsets.UTF_8).size <= StagingSecurityPolicy.MAX_DISPLAY_NAME_UTF8_BYTES)
+    }
+
+    @Test
     fun sanitizeDisplayNameRejectsTraversalAndControlChars() {
         assertEquals("imported_1.dat", StagingSecurityPolicy.sanitizeDisplayName(null, 0, null))
         assertEquals("imported_1.dat", StagingSecurityPolicy.sanitizeDisplayName("..", 0, null))

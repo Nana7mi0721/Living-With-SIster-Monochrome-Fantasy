@@ -28,6 +28,7 @@ internal object StagingSecurityPolicy {
     const val MIN_FREE_BYTES_UNKNOWN_SIZE_SAVE_ZIP = 640L * 1024L * 1024L
     const val MIN_FREE_BYTES_UNKNOWN_SIZE_MOD = 640L * 1024L * 1024L
     const val MAX_DISPLAY_NAME_UTF8_BYTES = 200
+    private val WINDOWS_DEVICE_STEM = Regex("CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", RegexOption.IGNORE_CASE)
 
     enum class ImportMode {
         SAVE,
@@ -97,11 +98,14 @@ internal object StagingSecurityPolicy {
             }
             idx += charCount
         }
-        var cleaned = cleanedBuilder.toString().trim().trim('.')
-        if (cleaned.isEmpty() || cleaned == "." || cleaned == ".." || cleaned.contains("..")) {
+        var cleaned = cleanedBuilder.toString().trim { it == '.' || it.isWhitespace() }
+        if (cleaned.isEmpty() || cleaned.contains("..")) {
             return fallback
         }
 
+        if (WINDOWS_DEVICE_STEM.matches(cleaned.substringBefore('.').trimEnd())) {
+            cleaned = "_$cleaned"
+        }
         if (cleaned.toByteArray(Charsets.UTF_8).size > MAX_DISPLAY_NAME_UTF8_BYTES) {
             val dotIdx = cleaned.lastIndexOf('.')
             if (dotIdx in 1 until cleaned.length - 1) {
@@ -121,7 +125,8 @@ internal object StagingSecurityPolicy {
             } else {
                 cleaned = truncateUtf8Scalars(cleaned, MAX_DISPLAY_NAME_UTF8_BYTES).trimEnd('.')
             }
-            if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
+            cleaned = cleaned.trimEnd { it == '.' || it.isWhitespace() }
+            if (cleaned.isEmpty() || WINDOWS_DEVICE_STEM.matches(cleaned.substringBefore('.').trimEnd())) {
                 return fallback
             }
         }
@@ -784,7 +789,7 @@ internal object StagingSecurityPolicy {
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
             val batchId = obj.optString("batch_id", "").trim()
-            if (batchId.isEmpty()) {
+            if (!isSafeBatchId(batchId)) {
                 continue
             }
             val files = mutableListOf<StagedFileEntry>()
@@ -829,7 +834,7 @@ internal object StagingSecurityPolicy {
     }
 
     fun isSafeBatchId(batchId: String): Boolean {
-        if (batchId.isBlank() || batchId.length > 96) {
+        if (batchId.isBlank() || batchId.length > 64) {
             return false
         }
         if (batchId == "." || batchId == ".." || batchId.contains("..")) {
